@@ -1,4 +1,4 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: memory-framebuffer window backend on a virtual clock, with event
  * injection and a line-oriented script runner for deterministic UI tests. */
 #include <stdio.h>
@@ -7,6 +7,7 @@
 
 #include "base/safe_alloc.h"
 #include "gui/draw.h"
+#include "gui/backend_contract.h"
 #include "gui_internal.h"
 
 #include "platform/time_compat.h"
@@ -84,10 +85,7 @@ static bool hl_clip_set(struct gui_window *w, const char *utf8, size_t len)
 static size_t hl_clip_get(struct gui_window *w, char *buf, size_t cap)
 {
     struct headless *h = hl(w);
-    size_t n = h->clip_len < cap - 1 ? h->clip_len : cap - 1;
-    memcpy(buf, h->clip, n);
-    buf[n] = 0;
-    return n;
+    return gpar_clip_copy(buf, cap, h->clip, h->clip_len);
 }
 
 const struct gui_backend_ops gui_backend_headless = {
@@ -106,13 +104,9 @@ bool gui_headless_inject(struct gui_window *w, const struct gui_event *ev)
 void gui_headless_set_size(struct gui_window *w, int32_t pw, int32_t ph,
                            float scale)
 {
-    if (!w || w->kind != GUI_BACKEND_HEADLESS || pw <= 0 || ph <= 0) return;
-    w->w = pw;
-    w->h = ph;
-    if (scale > 0.0f) w->scale = scale;
-    struct gui_event e = { .type = GUI_EV_RESIZE,
-                           .size = { pw, ph, w->scale } };
-    gui_ring_push(w, &e);
+    if (!w || w->kind != GUI_BACKEND_HEADLESS) return;
+    /* Script size commands use zero as the keep-current-scale sentinel. */
+    (void)gui_geometry_apply(w, pw, ph, scale == 0.0f ? w->scale : scale);
 }
 
 /* w->be is the backend's private state: only a headless window has a struct

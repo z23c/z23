@@ -11,6 +11,9 @@ GUI_SRCS := $(if $(ZCL_HOST_WINDOWS),$(GUI_ALL_SRCS),$(filter-out $(GUI_DIR)/src
 ifneq ($(filter Darwin,$(ZCL_HOST_OS)),Darwin)
 GUI_SRCS := $(filter-out $(GUI_DIR)/src/window_cocoa.c,$(GUI_SRCS))
 endif
+ifneq ($(ZCL_HOST_OS),Linux)
+GUI_SRCS := $(filter-out $(GUI_DIR)/src/window_x11%.c,$(GUI_SRCS))
+endif
 # Platform modules the gui and the wallet program need: allocation, cleansing,
 # JSON, the PNG encoder and SHA3. No node, core or engine source.
 GUI_DEP_SRCS := platform/modules/base/src/safe_alloc.c platform/modules/base/src/cleanse.c \

@@ -4123,8 +4123,10 @@ TEST_LINT_SELECTION_SRCS = $(if $(ZCL_HOST_WINDOWS),,$(LINTC_PREMISE_CORE_SRCS) 
 # binaries via windows-acceptance.
 # appb_bundle also supplies a registered harness group. Its acceptance row
 # selects the same function as main with -Dtest_appb_bundle=main.
+# The GUI contract fixture shares its main-free group with a standalone
+# program whose main lives in the module-local wrapper.
 ZCL_WINDOWS_ACCEPTANCE_MONOLITH_EXCLUDES = $(if $(ZCL_HOST_WINDOWS),\
-	$(filter-out tests/harness/src/test_appb_bundle.c,\
+	$(filter-out tests/harness/src/test_appb_bundle.c tests/harness/src/test_gui_backend_contract.c,\
 	$(filter tests/harness/src/%,\
 	$(foreach t,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
 	$(ZCL_WINDOWS_ACCEPTANCE_$(t)_SOURCES)))),)

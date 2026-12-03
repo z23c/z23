@@ -1,4 +1,4 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: private backend vtable, event ring and timer table of gui windows. */
 #ifndef ZCL_GUI_INTERNAL_H
 #define ZCL_GUI_INTERNAL_H
@@ -34,6 +34,9 @@ struct gui_backend_ops {
 };
 
 extern const struct gui_backend_ops gui_backend_headless;
+#if defined(__linux__)
+extern const struct gui_backend_ops gui_backend_x11;
+#endif
 #if defined(__APPLE__)
 extern const struct gui_backend_ops gui_backend_cocoa;
 #endif
@@ -68,12 +71,17 @@ struct gui_window {
     enum gui_surface_kind surface;
     struct gui_event ring[GUI_RING_CAP];
     size_t head, count;
+    bool close_pending; /* Full geometry-only ring must retain its paired tail. */
     struct gui_timer timers[GUI_TIMER_CAP];
     int32_t w, h; /* client size, physical px */
     int32_t min_w, min_h;
     float scale;
     uint32_t *fb;
     int32_t fb_w, fb_h;
+    /* Latest native geometry waits until its entire event batch can commit. */
+    bool geometry_pending;
+    int32_t pending_w, pending_h;
+    float pending_scale;
     atomic_bool wake_pending;
     void *be;     /* backend state */
     void *be_gl;  /* GL state (win32) */
@@ -97,6 +105,9 @@ void gui_live_tick(struct gui_window *w);
 
 /* Backends call this from the thread that pumps events. */
 void gui_ring_push(struct gui_window *w, const struct gui_event *ev);
+/* Transactional geometry: CPU allocation and ring capacity precede publication.
+ * CPU frames are bounded to 256 MiB; GL geometry allocates no CPU frame. */
+bool gui_geometry_apply(struct gui_window *w, int32_t pw, int32_t ph, float scale);
 /* Virtual clock used by the headless backend. */
 void gui_virtual_clock_set(bool on);
 void gui_virtual_clock_advance(uint64_t ns);

@@ -1,4 +1,4 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: Darwin CPU window. AppKit, libobjc and CoreFoundation are loaded
  * at runtime so gui_window_open can present a frame without a new link
  * dependency. Other hosts compile only the stub. */
@@ -12,6 +12,7 @@ int gui_cocoa_backend_compiled_here(void)
 
 #include "base/safe_alloc.h"
 #include "gui/draw.h"
+#include "gui/backend_contract.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -53,6 +54,8 @@ struct cocoa_win {
     unsigned long saved_style;
     bool fullscreen;
     bool presented;
+    struct gpar_click click;
+    uint8_t clicks;
 };
 
 static struct cocoa_api g_api;
@@ -256,6 +259,7 @@ static struct gui_window *cocoa_for_delegate(cocoa_id delegate)
 }
 
 static void cocoa_sync_size(struct gui_window *w);
+static struct cocoa_win *cocoa_state(const struct gui_window *w);
 
 static signed char cocoa_should_close(cocoa_id self, cocoa_SEL cmd, cocoa_id sender)
 {
@@ -277,6 +281,31 @@ static void cocoa_did_resize(cocoa_id self, cocoa_SEL cmd, cocoa_id note)
     if (w) cocoa_sync_size(w);
 }
 
+static void cocoa_did_focus(cocoa_id self, cocoa_SEL cmd, cocoa_id note)
+{
+    struct gui_window *w = cocoa_for_delegate(self);
+    (void)note;
+    if (!w) return;
+    bool gained = cmd == cocoa_sel("windowDidBecomeKey:");
+    struct cocoa_win *c = cocoa_state(w);
+    if (!gained && c) {
+        c->click = (struct gpar_click){0};
+        c->clicks = 0;
+    }
+    struct gui_event event = { .type = GUI_EV_FOCUS, .focus = { gained } };
+    gui_ring_push(w, &event);
+}
+
+static bool cocoa_focus_methods(cocoa_Class klass)
+{
+    void *imp;
+    void (*method)(cocoa_id, cocoa_SEL, cocoa_id) = cocoa_did_focus;
+    if (sizeof imp != sizeof method) return false;
+    memcpy(&imp, &method, sizeof imp);
+    return g_api.add_method(klass, cocoa_sel("windowDidBecomeKey:"), imp, "v@:@") &&
+           g_api.add_method(klass, cocoa_sel("windowDidResignKey:"), imp, "v@:@");
+}
+
 static bool cocoa_delegate_class(void)
 {
     static cocoa_Class klass;
@@ -296,6 +325,9 @@ static bool cocoa_delegate_class(void)
         return false;
     if (!g_api.add_method(made, cocoa_sel("windowDidResize:"), resize_imp, "v@:@"))
         return false;
+    if (!g_api.add_method(made, cocoa_sel("windowDidChangeBackingProperties:"),
+                          resize_imp, "v@:@")) return false;
+    if (!cocoa_focus_methods(made)) return false;
     g_api.register_class(made);
     klass = made;
     return true;
@@ -368,20 +400,13 @@ static int32_t cocoa_round_px(double v)
 static void cocoa_apply_size(struct gui_window *w, struct cocoa_rect bounds, double scale)
 {
     int32_t pw, ph;
-    struct gui_event ev = { .type = GUI_EV_RESIZE };
+    /* Keep AppKit's established 4x scale and 8192px conversion limits. */
     if (!(scale > 0.0) || scale > 4.0) scale = 1.0;
     pw = cocoa_round_px(bounds.w * scale);
     ph = cocoa_round_px(bounds.h * scale);
     if (pw < 1 || ph < 1) return;
     if (w->w > 0 && (pw > w->w * 4 || ph > w->h * 4)) return;
-    if (pw == w->w && ph == w->h && w->scale == (float)scale) return;
-    w->w = pw;
-    w->h = ph;
-    w->scale = (float)scale;
-    ev.size.w = pw;
-    ev.size.h = ph;
-    ev.size.scale = w->scale;
-    gui_ring_push(w, &ev);
+    (void)gui_geometry_apply(w, pw, ph, (float)scale);
 }
 
 static void cocoa_sync_size(struct gui_window *w)
@@ -525,20 +550,11 @@ static bool cocoa_commit_view(struct gui_window *w, struct cocoa_win *c)
     struct cocoa_rect bounds = cocoa_bounds(c->view);
     double scale = cocoa_double(c->window, "backingScaleFactor");
     int32_t pw, ph;
-    struct gui_event ev = { .type = GUI_EV_RESIZE };
     if (!(scale > 0.0) || scale > 4.0) scale = 1.0;
     pw = cocoa_round_px(bounds.w * scale);
     ph = cocoa_round_px(bounds.h * scale);
     if (pw < 1 || ph < 1) return false;
-    if (pw == w->w && ph == w->h && w->scale == (float)scale) return true;
-    w->w = pw;
-    w->h = ph;
-    w->scale = (float)scale;
-    ev.size.w = pw;
-    ev.size.h = ph;
-    ev.size.scale = (float)scale;
-    gui_ring_push(w, &ev);
-    return true;
+    return gui_geometry_apply(w, pw, ph, (float)scale) || w->geometry_pending;
 }
 
 static unsigned long g_present_saved;
@@ -757,9 +773,9 @@ static void cocoa_point_px(struct gui_window *w, cocoa_id ev, int32_t *x, int32_
     struct cocoa_win *c = cocoa_state(w);
     struct cocoa_rect bounds = cocoa_bounds(c->view);
     struct cocoa_point p = cocoa_convert(c->view, cocoa_location(ev));
-    double scale = w->scale > 0.0f ? (double)w->scale : 1.0;
-    *x = cocoa_round_px(p.x * scale);
-    *y = cocoa_round_px((bounds.h - p.y) * scale);
+    /* Pointer positions may be outside the client area during a drag. */
+    *x = gpar_physical(p.x, w->scale);
+    *y = gpar_physical(bounds.h - p.y, w->scale);
 }
 
 static bool cocoa_is_move(unsigned long type)
@@ -770,13 +786,6 @@ static bool cocoa_is_move(unsigned long type)
 static bool cocoa_is_down(unsigned long type)
 {
     return type == 1 || type == 3 || type == 25;
-}
-
-static uint8_t cocoa_button(unsigned long type)
-{
-    if (type == 3 || type == 4 || type == 7) return 2;
-    if (type == 25 || type == 26) return 3;
-    return 1;
 }
 
 static void cocoa_mouse(struct gui_window *w, cocoa_id ev, unsigned long type)
@@ -796,8 +805,17 @@ static void cocoa_mouse(struct gui_window *w, cocoa_id ev, unsigned long type)
     out.button.x = x;
     out.button.y = y;
     out.button.down = cocoa_is_down(type);
-    out.button.button = cocoa_button(type);
-    out.button.clicks = (uint8_t)cocoa_long(ev, "clickCount");
+    out.button.button = gpar_button(GPAR_COCOA, (uint32_t)cocoa_ulong(ev, "buttonNumber"));
+    if (!out.button.button) return;
+    struct cocoa_win *c = cocoa_state(w);
+    if (out.button.down) {
+        double seconds = cocoa_double(g_api.get_class("NSEvent"), "doubleClickInterval");
+        if (!(seconds > 0.0) || seconds > 60.0) seconds = 0.5;
+        struct gpar_click_policy policy = { (uint64_t)(seconds * 1000000000.0), 4, 4 };
+        c->clicks = gpar_click_count(&c->click, &policy, gui_now_ns(), x, y,
+                                     out.button.button);
+    }
+    out.button.clicks = c->clicks ? c->clicks : 1;
     gui_ring_push(w, &out);
 }
 
@@ -829,30 +847,26 @@ static void cocoa_key(struct gui_window *w, cocoa_id ev, bool down)
     cocoa_id chars = cocoa_msg(ev, "charactersIgnoringModifiers");
     const char *utf8 = chars ? cocoa_utf8(chars, "UTF8String") : NULL;
     unsigned short code = (unsigned short)cocoa_ulong(ev, "keyCode");
-    struct gui_event out = {0};
-    out.type = GUI_EV_KEY;
-    out.mods = cocoa_mods(cocoa_ulong(ev, "modifierFlags"));
+    struct gui_event out = gpar_key_event(GPAR_COCOA, code, code,
+        cocoa_mods(cocoa_ulong(ev, "modifierFlags")), down, cocoa_bool(ev, "isARepeat") != 0);
+    /* Printable shortcuts follow the active layout, rather than key positions. */
     out.key.key = cocoa_key_of(code, utf8);
-    out.key.scancode = code;
-    out.key.down = down;
-    out.key.repeat = down && cocoa_bool(ev, "isARepeat") != 0;
-    gui_ring_push(w, &out);
+    if (out.key.key != GUI_KEY_NONE) gui_ring_push(w, &out);
     if (down) cocoa_text(w, ev, out.mods);
 }
 
 static void cocoa_wheel(struct gui_window *w, cocoa_id ev)
 {
-    struct gui_event out = { .type = GUI_EV_MOUSE_WHEEL };
+    struct gui_event out;
     double (*fn)(cocoa_id, cocoa_SEL);
     int32_t x = 0, y = 0;
     memcpy(&fn, &g_api.msg, sizeof fn);
     cocoa_point_px(w, ev, &x, &y);
-    out.wheel.x = x;
-    out.wheel.y = y;
-    out.wheel.dy = gui_wheel_notch((float)fn(ev, cocoa_sel("scrollingDeltaY")),
-                                   cocoa_bool(ev, "hasPreciseScrollingDeltas") != 0);
-    out.mods = cocoa_mods(cocoa_ulong(ev, "modifierFlags"));
-    gui_ring_push(w, &out);
+    if (gpar_wheel_event(GPAR_COCOA, (float)fn(ev, cocoa_sel("scrollingDeltaX")),
+                         (float)fn(ev, cocoa_sel("scrollingDeltaY")),
+                         cocoa_bool(ev, "hasPreciseScrollingDeltas") != 0,
+                         x, y, cocoa_mods(cocoa_ulong(ev, "modifierFlags")), &out))
+        gui_ring_push(w, &out);
 }
 
 static void cocoa_translate(struct gui_window *w, cocoa_id ev)
@@ -1276,11 +1290,7 @@ static size_t cocoa_clip_get(struct gui_window *w, char *buf, size_t cap)
         str = get(board, cocoa_sel("stringForType:"), type);
     }
     utf8 = str ? cocoa_utf8(str, "UTF8String") : NULL;
-    if (utf8) {
-        n = strlen(utf8);
-        if (n >= cap) n = cap - 1u;
-        memcpy(buf, utf8, n);
-    }
+    if (utf8) n = gpar_clip_copy(buf, cap, utf8, strlen(utf8));
     buf[n] = '\0';
     cocoa_release(type);
     cocoa_release(pool);
@@ -1452,6 +1462,24 @@ int gui_cocoa_cursor(void)
     cocoa_release(pool);
     return kind;
 }
+
+#if defined(ZCL_TESTING)
+/* Exercise the same delegate entrypoints AppKit registered, without changing
+ * the desktop's key window or destroying a fixture window. */
+void gui_cocoa_test_focus(struct gui_window *w, bool gained)
+{
+    struct cocoa_win *c = cocoa_state(w);
+    if (!c) return;
+    cocoa_did_focus(c->delegate, cocoa_sel(gained ? "windowDidBecomeKey:" :
+                                         "windowDidResignKey:"), NULL);
+}
+
+void gui_cocoa_test_close(struct gui_window *w)
+{
+    struct cocoa_win *c = cocoa_state(w);
+    if (c) (void)cocoa_should_close(c->delegate, cocoa_sel("windowShouldClose:"), c->window);
+}
+#endif
 
 const struct gui_backend_ops gui_backend_cocoa = {
     .open = cocoa_open,

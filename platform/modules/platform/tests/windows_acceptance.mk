@@ -41,6 +41,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	file_service_transport \
 	format_attribute \
 	glob_match \
+	gui_backend_contract \
 	gui_gl_smoke \
 	gui_window \
 	headless_run \
@@ -508,19 +509,33 @@ ZCL_WINDOWS_ACCEPTANCE_glob_match_SOURCES := \
 # linked directly; opengl32 is loaded at run time and the smoke test prints
 # "SKIP gui_gl_smoke: <reason>" (exit 0) where no GL is available.
 ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS := \
-	$(wildcard platform/modules/gui/src/*.c) \
+	$(filter-out platform/modules/gui/src/window_x11%.c,$(wildcard platform/modules/gui/src/*.c)) \
 	platform/modules/platform/src/clock.c \
 	platform/modules/base/src/safe_alloc.c platform/modules/base/src/cleanse.c \
 	platform/modules/json/src/json.c platform/modules/util/src/png_writer.c \
 	platform/modules/sha3/src/sha3.c
+ZCL_WINDOWS_ACCEPTANCE_GUI_HEADERS := \
+	platform/modules/gui/src/gui_internal.h \
+	platform/modules/gui/include/gui/backend_contract.h \
+	platform/modules/gui/include/gui/window.h \
+	platform/modules/gui/include/gui/draw.h
+ZCL_WINDOWS_ACCEPTANCE_gui_backend_contract_SOURCES := \
+	platform/modules/gui/tests/gui_backend_contract_windows_acceptance.c \
+	tests/harness/src/test_gui_backend_contract.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS)
+ZCL_WINDOWS_ACCEPTANCE_gui_backend_contract_FLAGS := -Iplatform/modules/gui/include
+ZCL_WINDOWS_ACCEPTANCE_gui_backend_contract_LIBDEPS := $(ZCL_WINDOWS_ACCEPTANCE_GUI_HEADERS)
+ZCL_WINDOWS_ACCEPTANCE_gui_backend_contract_LIBS := -luser32 -lgdi32 -lshell32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_gui_window_SOURCES := \
 	platform/modules/gui/tests/gui_window_windows_acceptance.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS)
 ZCL_WINDOWS_ACCEPTANCE_gui_window_LIBS := -luser32 -lgdi32 -lshell32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_gui_window_LIBDEPS := $(ZCL_WINDOWS_ACCEPTANCE_GUI_HEADERS)
 ZCL_WINDOWS_ACCEPTANCE_gui_gl_smoke_SOURCES := \
 	platform/modules/gui/tests/gui_gl_windows_acceptance.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS)
 ZCL_WINDOWS_ACCEPTANCE_gui_gl_smoke_LIBS := -luser32 -lgdi32 -lshell32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_gui_gl_smoke_LIBDEPS := $(ZCL_WINDOWS_ACCEPTANCE_GUI_HEADERS)
 # The whole z23-wallet pipeline on the headless backend against a fixture node on
 # loopback: real Winsock, worker thread, model, layout, paint and a PNG shot.
 ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_SOURCES := \
@@ -532,6 +547,7 @@ ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_SOURCES := \
 	$(ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS)
 ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_FLAGS := -Icontexts/commons/packages/zutf8/include
 ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBS := -luser32 -lgdi32 -lshell32 -lws2_32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBDEPS := $(ZCL_WINDOWS_ACCEPTANCE_GUI_HEADERS)
 # ── The Windows-only headless process launcher ──────────────────────────────
 # tools/dev/windows_headless_run.c is NOT a platform-seam acceptance program
 # like every other row here: it is a standalone TOOL. Its

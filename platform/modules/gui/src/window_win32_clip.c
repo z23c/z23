@@ -1,4 +1,4 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: Win32 clipboard (CF_UNICODETEXT) and UTF-8 to UTF-16 conversion
  * used by the window backend. Split from window_win32.c to keep each file
  * small; compiles with and without UNICODE (every API is the W form). */
@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "base/safe_alloc.h"
+#include "gui/backend_contract.h"
 #include "gui_internal.h"
 
 /* Always NUL-terminates out (cap >= 1); returns the UTF-16 unit count. */
@@ -57,18 +58,32 @@ bool gui_win32_clip_set(void *hwnd, const char *utf8, size_t len)
     return ok;
 }
 
+static size_t clip_copy_wide(const wchar_t *wide, size_t units, char *buf, size_t cap)
+{
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, NULL, 0, NULL, NULL);
+    if (bytes <= 0) return 0;
+    char *utf8 = zcl_malloc((size_t)bytes + 1, "gui_clip_utf8");
+    if (!utf8) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, (int)units, utf8, bytes, NULL, NULL);
+    size_t copied = 0;
+    if (n > 0) copied = gpar_clip_copy(buf, cap, utf8, (size_t)n);
+    free(utf8);
+    return copied;
+}
+
 size_t gui_win32_clip_get(void *hwnd, char *buf, size_t cap)
 {
     size_t out = 0;
+    if (!buf || cap == 0) return 0;
     buf[0] = 0;
     if (!OpenClipboard((HWND)hwnd)) return 0;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     const wchar_t *p = h ? (const wchar_t *)GlobalLock(h) : NULL;
     if (p) {
-        size_t wl = wcsnlen(p, GUI_CLIP_CAP);
-        int n = WideCharToMultiByte(CP_UTF8, 0, p, (int)wl, buf, (int)cap - 1, NULL, NULL);
-        out = n > 0 ? (size_t)n : 0;
-        buf[out] = 0;
+        size_t units = GlobalSize(h) / sizeof(wchar_t);
+        if (units > GUI_CLIP_CAP) units = GUI_CLIP_CAP;
+        size_t wl = wcsnlen(p, units);
+        out = clip_copy_wide(p, wl, buf, cap);
         GlobalUnlock(h);
     }
     CloseClipboard();

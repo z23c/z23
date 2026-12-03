@@ -1,4 +1,4 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: Win32 window backend (user32 + gdi32 only): per-monitor DPI v2,
  * message pump with zero idle CPU, UTF-16 text input, CPU framebuffer
  * presented with SetDIBitsToDevice, clipboard, cursor, fullscreen and raw
@@ -15,6 +15,7 @@
 
 #include "base/safe_alloc.h"
 #include "gui/ui.h"
+#include "gui/backend_contract.h"
 #include "gui_internal.h"
 
 #define WM_GUI_WAKE (WM_APP + 1)
@@ -27,7 +28,6 @@
 #define CURSOR_IBEAM MAKEINTRESOURCEW(32513)
 #define CURSOR_WAIT MAKEINTRESOURCEW(32514)
 #define CURSOR_HAND MAKEINTRESOURCEW(32649)
-#define WHEEL_STEP 120.0f
 
 struct w32 {
     HWND hwnd;
@@ -37,12 +37,12 @@ struct w32 {
     WINDOWPLACEMENT saved;
     DWORD saved_style;
     wchar_t hi_surrogate;
-    DWORD last_click_ms;
-    int32_t last_x, last_y;
-    uint8_t last_button, clicks;
+    struct gpar_click click;
+    uint8_t clicks;
     enum gui_mouse_mode mouse_mode;
     bool raw_registered, cursor_hidden;
     bool modal; /* inside the OS size/move loop */
+    bool dpi_changing; /* SetWindowPos sends WM_SIZE synchronously. */
     enum gui_cursor cursor;
 };
 
@@ -96,27 +96,15 @@ static uint32_t cur_mods(void)
 
 static enum gui_key map_vk(WPARAM vk)
 {
-    static const struct { WPARAM vk; enum gui_key key; } k_vk[] = {
-        { VK_TAB, GUI_KEY_TAB }, { VK_RETURN, GUI_KEY_ENTER }, { VK_ESCAPE, GUI_KEY_ESCAPE },
-        { VK_BACK, GUI_KEY_BACKSPACE }, { VK_DELETE, GUI_KEY_DELETE }, { VK_LEFT, GUI_KEY_LEFT },
-        { VK_RIGHT, GUI_KEY_RIGHT }, { VK_UP, GUI_KEY_UP }, { VK_DOWN, GUI_KEY_DOWN },
-        { VK_HOME, GUI_KEY_HOME }, { VK_END, GUI_KEY_END }, { VK_PRIOR, GUI_KEY_PAGE_UP },
-        { VK_NEXT, GUI_KEY_PAGE_DOWN }, { VK_SPACE, GUI_KEY_SPACE },
-    };
-    for (size_t i = 0; i < sizeof(k_vk) / sizeof(k_vk[0]); i++)
-        if (k_vk[i].vk == vk) return k_vk[i].key;
-    if (vk >= VK_F1 && vk <= VK_F12) return (enum gui_key)(GUI_KEY_F1 + (vk - VK_F1));
-    if (vk >= 'A' && vk <= 'Z') return (enum gui_key)(GUI_KEY_A + (vk - 'A'));
-    if (vk >= '0' && vk <= '9') return (enum gui_key)(GUI_KEY_0 + (vk - '0'));
-    return GUI_KEY_NONE;
+    return gpar_lookup_key(GPAR_WIN32, (uint32_t)vk);
 }
 
 static void push_key(struct gui_window *w, WPARAM vk, LPARAM lp, bool down)
 {
     enum gui_key k = map_vk(vk);
     if (k == GUI_KEY_NONE) return;
-    struct gui_event e = { .type = GUI_EV_KEY, .mods = cur_mods(),
-        .key = { k, (uint32_t)((lp >> 16) & 0xFF), down, down && (lp & (1 << 30)) } };
+    struct gui_event e = gpar_key_event(GPAR_WIN32, (uint32_t)vk,
+        (uint32_t)((lp >> 16) & 0xFF), cur_mods(), down, (lp & (1 << 30)) != 0);
     gui_ring_push(w, &e);
 }
 
@@ -147,16 +135,14 @@ static void on_button(struct gui_window *w, LPARAM lp, uint8_t button, bool down
     struct w32 *s = st(w);
     int32_t x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
     uint8_t clicks = 1;
+    button = gpar_button(GPAR_WIN32, button);
+    if (!button) return;
     if (down) {
-        DWORD now = GetTickCount();
-        int dx = GetSystemMetrics(SM_CXDOUBLECLK) / 2, dy = GetSystemMetrics(SM_CYDOUBLECLK) / 2;
-        if (s->last_button == button && now - s->last_click_ms <= GetDoubleClickTime() &&
-            abs(x - s->last_x) <= dx && abs(y - s->last_y) <= dy && s->clicks < 3)
-            clicks = (uint8_t)(s->clicks + 1);
-        s->last_click_ms = now;
-        s->last_x = x;
-        s->last_y = y;
-        s->last_button = button;
+        struct gpar_click_policy policy = {
+            (uint64_t)GetDoubleClickTime() * 1000000u,
+            GetSystemMetrics(SM_CXDOUBLECLK) / 2, GetSystemMetrics(SM_CYDOUBLECLK) / 2
+        };
+        clicks = gpar_click_count(&s->click, &policy, gui_now_ns(), x, y, button);
         s->clicks = clicks;
         SetCapture(s->hwnd);
     } else {
@@ -174,10 +160,11 @@ static void on_wheel(struct gui_window *w, WPARAM wp, LPARAM lp, bool horizontal
 {
     POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     ScreenToClient(st(w)->hwnd, &p);
-    float d = (float)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_STEP;
-    struct gui_event e = { .type = GUI_EV_MOUSE_WHEEL, .mods = cur_mods(),
-        .wheel = { p.x, p.y, horizontal ? d : 0.0f, horizontal ? 0.0f : d } };
-    gui_ring_push(w, &e);
+    float d = (float)GET_WHEEL_DELTA_WPARAM(wp);
+    struct gui_event e;
+    if (gpar_wheel_event(GPAR_WIN32, horizontal ? d : 0.0f,
+                         horizontal ? 0.0f : d, false, p.x, p.y, cur_mods(), &e))
+        gui_ring_push(w, &e);
 }
 
 static void on_raw_input(struct gui_window *w, LPARAM lp)
@@ -194,27 +181,26 @@ static void on_raw_input(struct gui_window *w, LPARAM lp)
 
 static void on_size(struct gui_window *w, WPARAM wp)
 {
-    if (wp == SIZE_MINIMIZED) return;
+    if (wp == SIZE_MINIMIZED || st(w)->dpi_changing) return;
     RECT rc;
-    GetClientRect(st(w)->hwnd, &rc);
-    int32_t cw = rc.right - rc.left, ch = rc.bottom - rc.top;
-    if (cw <= 0 || ch <= 0 || (cw == w->w && ch == w->h)) return;
-    w->w = cw;
-    w->h = ch;
-    struct gui_event e = { .type = GUI_EV_RESIZE, .size = { cw, ch, w->scale } };
-    gui_ring_push(w, &e);
+    if (GetClientRect(st(w)->hwnd, &rc))
+        (void)gui_geometry_apply(w, rc.right - rc.left, rc.bottom - rc.top,
+                                 (float)st(w)->dpi / 96.0f);
 }
 
 static void on_dpi(struct gui_window *w, WPARAM wp, LPARAM lp)
 {
     struct w32 *s = st(w);
     s->dpi = HIWORD(wp) ? HIWORD(wp) : 96;
-    w->scale = (float)s->dpi / 96.0f;
     const RECT *r = (const RECT *)lp;
+    s->dpi_changing = true;
     SetWindowPos(s->hwnd, NULL, r->left, r->top, r->right - r->left,
                  r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-    struct gui_event e = { .type = GUI_EV_SCALE, .size = { w->w, w->h, w->scale } };
-    gui_ring_push(w, &e);
+    s->dpi_changing = false;
+    RECT rc;
+    if (GetClientRect(s->hwnd, &rc))
+        (void)gui_geometry_apply(w, rc.right - rc.left, rc.bottom - rc.top,
+                                 (float)s->dpi / 96.0f);
 }
 
 static void blit(struct gui_window *w, HDC dc, struct gui_rect r)
@@ -277,6 +263,22 @@ static void on_minmax(struct gui_window *w, HWND h, LPARAM lp)
 }
 
 static void push_simple(struct gui_window *w, struct gui_event e) { gui_ring_push(w, &e); }
+static bool w32_mouse_mode(struct gui_window *w, enum gui_mouse_mode mode);
+
+static void on_focus(struct gui_window *w, bool gained)
+{
+    struct w32 *s = st(w);
+    if (!gained) {
+        s->hi_surrogate = 0;
+        s->click = (struct gpar_click){0};
+        s->clicks = 0;
+        if (GetCapture() == s->hwnd) ReleaseCapture();
+        if (s->mouse_mode == GUI_MOUSE_RELATIVE) ClipCursor(NULL);
+    } else if (s->mouse_mode == GUI_MOUSE_RELATIVE) {
+        (void)w32_mouse_mode(w, s->mouse_mode);
+    }
+    push_simple(w, (struct gui_event){ .type = GUI_EV_FOCUS, .focus = { gained } });
+}
 
 /* The OS runs its own loop while the user drags a border or the title bar:
  * the app loop is starved, so a timer ticks the live hook (render, drain
@@ -300,6 +302,7 @@ static LRESULT size_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, bool *h
     *handled = true;
     switch (m) {
     case WM_SIZE:
+        if (st(w)->dpi_changing) return 0;
         on_size(w, wp);
         if (st(w)->modal) gui_live_tick(w);
         return 0;
@@ -325,10 +328,6 @@ static LRESULT win_msg(struct gui_window *w, HWND h, UINT m, WPARAM wp, LPARAM l
     case WM_PAINT: on_paint(w, h); return 0;
     case WM_DPICHANGED: on_dpi(w, wp, lp); return 0;
     case WM_GETMINMAXINFO: on_minmax(w, h, lp); return 0;
-    case WM_SETFOCUS:
-    case WM_KILLFOCUS:
-        push_simple(w, (struct gui_event){ .type = GUI_EV_FOCUS, .focus = { m == WM_SETFOCUS } });
-        return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) != HTCLIENT) break;
         SetCursor(st(w)->mouse_mode == GUI_MOUSE_NORMAL ? LoadCursorW(NULL, cursor_id(st(w)->cursor)) : NULL);
@@ -398,6 +397,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     struct gui_window *w = (struct gui_window *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!w || !w->be) return DefWindowProcW(h, m, wp, lp);
+    if (m == WM_SETFOCUS || m == WM_KILLFOCUS) {
+        on_focus(w, m == WM_SETFOCUS);
+        return 0;
+    }
     bool handled = false;
     LRESULT r = size_msg(w, h, m, wp, &handled);
     if (!handled) r = win_msg(w, h, m, wp, lp, &handled);

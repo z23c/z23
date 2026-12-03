@@ -1,11 +1,13 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: backend selection, event ring, timers, wake, CPU frame, PNG and
  * SHA3 of frames shared by every window backend. */
 #include "gui_internal.h"
+#include "gui/backend_contract.h"
 
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
@@ -54,48 +56,36 @@ static void set_err(char *err, size_t cap, const char *msg)
     if (err && cap) snprintf(err, cap, "%s", msg);
 }
 
-/* AUTO becomes the host window. Cocoa and Win32 stay explicit requests, and
- * each one fails closed where it was not built. */
+/* Resolve only the compiled host adapter; unknown enum values fail closed. */
 static bool gui_backend_resolve(enum gui_backend_kind *kind,
                                 enum gui_surface_kind surface,
                                 const struct gui_backend_ops **ops,
                                 char *err, size_t cap)
 {
 #if defined(_WIN32)
-    if (*kind == GUI_BACKEND_AUTO) *kind = GUI_BACKEND_WIN32;
+    enum gui_backend_kind host = GUI_BACKEND_WIN32;
+    const struct gui_backend_ops *native = &gui_backend_win32;
 #elif defined(__APPLE__)
-    if (*kind == GUI_BACKEND_AUTO) *kind = GUI_BACKEND_COCOA;
-#endif
-    if (*kind == GUI_BACKEND_AUTO || *kind == GUI_BACKEND_X11) {
-        set_err(err, cap,
-                "no window backend on this platform; use --backend=headless");
-        return false;
-    }
-    if (*kind == GUI_BACKEND_HEADLESS && surface == GUI_SURFACE_GL) {
-        set_err(err, cap, "GL surfaces are not available on the headless backend");
-        return false;
-    }
-    if (*kind == GUI_BACKEND_COCOA && surface == GUI_SURFACE_GL) {
-        set_err(err, cap, "GL surfaces are not available on the cocoa backend");
-        return false;
-    }
-    *ops = &gui_backend_headless;
-#if defined(_WIN32)
-    if (*kind == GUI_BACKEND_WIN32) *ops = &gui_backend_win32;
+    enum gui_backend_kind host = GUI_BACKEND_COCOA;
+    const struct gui_backend_ops *native = &gui_backend_cocoa;
+#elif defined(__linux__)
+    enum gui_backend_kind host = GUI_BACKEND_X11;
+    const struct gui_backend_ops *native = &gui_backend_x11;
 #else
-    if (*kind == GUI_BACKEND_WIN32) {
-        set_err(err, cap, "the win32 backend is not built on this platform");
+    enum gui_backend_kind host = GUI_BACKEND_AUTO;
+    const struct gui_backend_ops *native = NULL;
+#endif
+    if (*kind == GUI_BACKEND_AUTO) *kind = host;
+    *ops = *kind == GUI_BACKEND_HEADLESS ? &gui_backend_headless : native;
+    if (*kind != GUI_BACKEND_HEADLESS && *kind != host) *ops = NULL;
+    if (!*ops) {
+        set_err(err, cap, "requested window backend is not built on this platform");
         return false;
     }
-#endif
-#if defined(__APPLE__)
-    if (*kind == GUI_BACKEND_COCOA) *ops = &gui_backend_cocoa;
-#else
-    if (*kind == GUI_BACKEND_COCOA) {
-        set_err(err, cap, "the cocoa backend is not built on this platform");
+    if (surface == GUI_SURFACE_GL && *kind != GUI_BACKEND_WIN32) {
+        set_err(err, cap, "GL surfaces are not available on this backend");
         return false;
     }
-#endif
     return true;
 }
 
@@ -126,6 +116,7 @@ bool gui_window_open(const struct gui_window_desc *d, struct gui_window **out,
         free(w);
         return false;
     }
+    if (kind != GUI_BACKEND_HEADLESS) gui_virtual_clock_set(false);
     *out = w;
     return true;
 }
@@ -138,23 +129,115 @@ void gui_window_close(struct gui_window *w)
     free(w);
 }
 
+static void ring_full_close(struct gui_window *w, const struct gui_event *ev)
+{
+    for (size_t i = w->count; i > 0; i--) {
+        size_t at = (w->head + i - 1) % GUI_RING_CAP;
+        if (w->ring[at].type == GUI_EV_SCALE || w->ring[at].type == GUI_EV_RESIZE)
+            continue;
+        w->ring[at] = *ev;
+        return;
+    }
+    w->close_pending = true;
+}
+
 void gui_ring_push(struct gui_window *w, const struct gui_event *ev)
 {
     struct gui_event e = *ev;
     if (!e.time_ns) e.time_ns = gui_now_ns();
     if (w->count == GUI_RING_CAP) {
-        /* Full: coalesce into the newest same-kind move or resize, else
-         * drop; a close request always replaces the newest entry. */
+        /* Full: coalesce a same-kind tail; preserve geometry pairs when
+         * retaining close requests. Other events may be dropped. */
         size_t last = (w->head + w->count - 1) % GUI_RING_CAP;
-        if (e.type == GUI_EV_CLOSE ||
-            ((e.type == GUI_EV_MOUSE_MOVE || e.type == GUI_EV_MOUSE_RELATIVE ||
+        if (e.type == GUI_EV_CLOSE) {
+            ring_full_close(w, &e);
+            return;
+        }
+        if ((e.type == GUI_EV_MOUSE_MOVE || e.type == GUI_EV_MOUSE_RELATIVE ||
               e.type == GUI_EV_RESIZE) &&
-             w->ring[last].type == e.type))
+             w->ring[last].type == e.type)
             w->ring[last] = e;
         return;
     }
     w->ring[(w->head + w->count) % GUI_RING_CAP] = e;
     w->count++;
+}
+
+/* CPU surfaces share a checked physical-pixel budget across adapters. Native
+ * Cocoa conversion additionally keeps its 8192 px / 4x policy at the seam. */
+static bool geometry_valid(const struct gui_window *w, int32_t pw, int32_t ph,
+                           float scale)
+{
+    if (pw <= 0 || ph <= 0 || !isfinite(scale) || scale <= 0) return false;
+    if (w->surface == GUI_SURFACE_GL) return true;
+    if (pw > INT16_MAX || ph > INT16_MAX) return false;
+    return (uint64_t)pw * (uint64_t)ph <= (256u * 1024u * 1024u) / 4u;
+}
+
+static bool geometry_frame(struct gui_window *w, int32_t pw, int32_t ph)
+{
+    if (w->surface == GUI_SURFACE_GL) return true;
+    if (w->fb && w->fb_w == pw && w->fb_h == ph) return true;
+    uint32_t *fb = zcl_calloc((size_t)pw * (size_t)ph, sizeof *fb,
+                              "gui_framebuffer");
+    if (!fb) {
+        fprintf(stderr, "gui: geometry allocation refused for %dx%d\n", pw, ph);
+        return false;
+    }
+    free(w->fb);
+    w->fb = fb;
+    w->fb_w = pw;
+    w->fb_h = ph;
+    return true;
+}
+
+static struct gpar_batch geometry_events(const struct gui_window *w,
+                                         int32_t pw, int32_t ph, float scale)
+{
+    struct gpar_batch batch = {0};
+    struct gpar_geometry before = {.frame = {.w = w->w, .h = w->h},
+                                    .scale = w->scale};
+    struct gpar_geometry after = {{pw, ph, (size_t)pw * 4,
+                                    (size_t)pw * (size_t)ph * 4}, scale};
+    if (w->surface != GUI_SURFACE_GL) {
+        (void)gpar_geometry_transition(&before, &after, &batch);
+        return batch;
+    }
+    if (scale != w->scale)
+        batch.events[batch.count++] = (struct gui_event){
+            .type = GUI_EV_SCALE, .size = {pw, ph, scale}};
+    if (pw != w->w || ph != w->h)
+        batch.events[batch.count++] = (struct gui_event){
+            .type = GUI_EV_RESIZE, .size = {pw, ph, scale}};
+    return batch;
+}
+
+static bool geometry_capacity(const struct gui_window *w,
+                               const struct gpar_batch *batch)
+{
+    if (GUI_RING_CAP - w->count >= batch->count) return true;
+    if (batch->count != 1 || batch->events[0].type != GUI_EV_RESIZE) return false;
+    size_t last = (w->head + w->count - 1) % GUI_RING_CAP;
+    size_t prev = (last + GUI_RING_CAP - 1) % GUI_RING_CAP;
+    return w->ring[last].type == GUI_EV_RESIZE && w->ring[prev].type != GUI_EV_SCALE;
+}
+
+bool gui_geometry_apply(struct gui_window *w, int32_t pw, int32_t ph, float scale)
+{
+    if (!w || !geometry_valid(w, pw, ph, scale)) return false;
+    w->pending_w = pw;
+    w->pending_h = ph;
+    w->pending_scale = scale;
+    struct gpar_batch batch = geometry_events(w, pw, ph, scale);
+    w->geometry_pending = true;
+    if (!geometry_capacity(w, &batch)) return false;
+    if (!geometry_frame(w, pw, ph)) return false;
+    w->w = pw;
+    w->h = ph;
+    w->scale = scale;
+    w->geometry_pending = false;
+    for (size_t i = 0; i < batch.count; i++) gui_ring_push(w, &batch.events[i]);
+    return true;
 }
 
 bool gui_window_timer_set(struct gui_window *w, uint32_t id, uint32_t ms,
@@ -208,6 +291,11 @@ static bool timers_expire(struct gui_window *w, uint64_t now)
 
 static bool pop(struct gui_window *w, struct gui_event *ev)
 {
+    if (w->close_pending) {
+        w->close_pending = false;
+        if (ev) *ev = (struct gui_event){.type = GUI_EV_CLOSE, .time_ns = gui_now_ns()};
+        return true;
+    }
     if (!w->count) return false;
     if (ev) *ev = w->ring[w->head];
     w->head = (w->head + 1) % GUI_RING_CAP;
@@ -220,6 +308,7 @@ static bool pop(struct gui_window *w, struct gui_event *ev)
 static int64_t wait_budget(const struct gui_window *w, int64_t remain,
                            uint64_t now)
 {
+    if (w->geometry_pending && (remain < 0 || remain > 16)) remain = 16;
     for (size_t i = 0; i < GUI_TIMER_CAP; i++) {
         if (!w->timers[i].used) continue;
         int64_t d = w->timers[i].due_ns > now
@@ -237,6 +326,9 @@ bool gui_window_wait(struct gui_window *w, int32_t timeout_ms,
     uint64_t start = gui_now_ns();
     bool waited = false;
     for (;;) {
+        if (w->geometry_pending)
+            (void)gui_geometry_apply(w, w->pending_w, w->pending_h,
+                                     w->pending_scale);
         if (pop(w, ev)) return true;
         if (atomic_exchange(&w->wake_pending, false)) {
             if (ev)
@@ -274,14 +366,7 @@ void gui_live_tick(struct gui_window *w)
 
 bool gui_rect_clip_frame(struct gui_rect *r, int32_t w, int32_t h)
 {
-    if (!r || w <= 0 || h <= 0 || r->w <= 0 || r->h <= 0) return false;
-    int64_t x0 = r->x < 0 ? 0 : r->x, y0 = r->y < 0 ? 0 : r->y;
-    int64_t x1 = (int64_t)r->x + r->w, y1 = (int64_t)r->y + r->h;
-    if (x1 > w) x1 = w;
-    if (y1 > h) y1 = h;
-    if (x1 <= x0 || y1 <= y0) return false;
-    *r = (struct gui_rect){ (int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0) };
-    return true;
+    return r && gpar_clip_dirty(*r, w, h, r);
 }
 
 int32_t gui_dib_src_y(int32_t fb_h, const struct gui_rect *r)
@@ -347,22 +432,10 @@ size_t gui_clipboard_get_text(struct gui_window *w, char *buf, size_t cap)
 
 bool gui_cpu_acquire(struct gui_window *w, struct gui_cpu_frame *out)
 {
-    if (!w || !out || w->surface != GUI_SURFACE_CPU || w->w <= 0 || w->h <= 0)
-        return false;
-    if (!w->fb || w->fb_w != w->w || w->fb_h != w->h) {
-        uint32_t *fb = zcl_calloc((size_t)w->w * (size_t)w->h, 4,
-                                  "gui_framebuffer");
-        if (!fb) {
-            fprintf(stderr, "gui: cannot allocate %dx%d framebuffer\n", w->w,
-                    w->h);
-            return false;
-        }
-        free(w->fb);
-        w->fb = fb;
-        w->fb_w = w->w;
-        w->fb_h = w->h;
-    }
-    *out = (struct gui_cpu_frame){ w->fb, w->fb_w, w->fb_h, w->fb_w, w->scale };
+    if (!w || !out || w->surface != GUI_SURFACE_CPU) return false;
+    if (!geometry_valid(w, w->w, w->h, w->scale)) return false;
+    if (!geometry_frame(w, w->w, w->h)) return false;
+    *out = (struct gui_cpu_frame){w->fb, w->fb_w, w->fb_h, w->fb_w, w->scale};
     return true;
 }
 

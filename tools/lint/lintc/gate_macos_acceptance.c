@@ -62,7 +62,7 @@ static const char k_matrix[] = "engine/composition/platform/macos_capabilities.d
 static const char k_catalog[] = "tools/dev/test_group_catalog.def";
 static const char k_release_cutter[] =
     "platform/packaging/release/build_release.sh";
-enum { MAC_EXPECTED_GROUPS = 43 };
+enum { MAC_EXPECTED_GROUPS = 44 };
 
 static const char k_expected_caps[] =
     "arm_acceleration hot_activation kqueue launchd node noise "
@@ -70,14 +70,15 @@ static const char k_expected_caps[] =
     "scheduler_qos snapshot_export tor wallet";
 static const char k_expected_required[] =
     "test_binary_staleness test_cold_join_sovereign test_crypto "
-    "test_dev_platform test_os_proc test_rng test_self_backtrace test_sqlite";
+    "test_dev_platform test_gui_backend_contract test_os_proc test_rng "
+    "test_self_backtrace test_sqlite";
 static const char k_expected_union[] =
     "test_arm_hw_tiers,test_binary_ab_fallback,test_binary_staleness,"
     "test_blake2b_batch_parity,test_boot_shutdown_marker_persistence,"
     "test_chacha20_isa_parity,test_cold_join_sovereign,test_confine,"
     "test_crypto,test_dev_activation,test_dev_platform,"
     "test_directory_watcher,test_encoding,test_fast_sync_coins_export,"
-    "test_hw_profile,test_net,test_noise_nk_handshake,"
+    "test_gui_backend_contract,test_hw_profile,test_net,test_noise_nk_handshake,"
     "test_noise_transport_parity,test_noise_xx_handshake,test_os_proc,"
     "test_os_sandbox,test_platform_toolchain,test_rng,test_rpc,"
     "test_sandbox_process_budget,test_self_backtrace,test_service_state,"
@@ -197,8 +198,8 @@ static int mac_validate_required(const char *matrix_text,
         mac_die(r, "required test set yielded no groups");
         return 1;
     }
-    if (vs->required.n_used != 8) {
-        mac_die(r, "required test set drift: expected 8 rows; observed %d",
+    if (vs->required.n_used != 9) {
+        mac_die(r, "required test set drift: expected 9 rows; observed %d",
                vs->required.n_used);
         return 1;
     }
