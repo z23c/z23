@@ -12,6 +12,7 @@
  * declaration local so adding the oracle does not invalidate every translation
  * unit that includes the shared test catalog. */
 extern int test_sha512_isa_parity(void);
+extern int test_bech32m(void);
 extern int test_make_lint_gates_heavy_03(void);
 extern int test_chain_reorg_adoption(void);
 extern int test_json_pointer(void);
@@ -2342,6 +2343,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_domain_wallet_mnemonic();
     *failures += test_domain_encoding_base58();
     *failures += test_domain_encoding_bech32();
+    *failures += test_bech32m();
     *failures += test_block_log_file();
     *failures += test_block_log_legacy();
     *failures += test_https_deferred_start();
