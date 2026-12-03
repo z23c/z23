@@ -34,6 +34,7 @@
 #include "platform/time_compat.h"
 #include "util/util.h"
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +56,22 @@ static const char *flag_or_env(const char *flag, const char *from_env)
 
 /* "<ipv4>:<port>". Both halves are required — see the header note on why the
  * interface is not defaulted. */
+static bool parse_listen_port(const char *text, uint16_t *port)
+{
+    if (!text[0])
+        return false;
+    for (const char *p = text; *p; p++)
+        if (*p < '0' || *p > '9')
+            return false;
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(text, &end, 10);
+    if (errno == ERANGE || *end || parsed < 1 || parsed > 65535)
+        return false;
+    *port = (uint16_t)parsed;
+    return true;
+}
+
 static bool parse_listen(const char *spec, char *ip, size_t ip_size, uint16_t *port)
 {
     const char *colon = strrchr(spec, ':');
@@ -65,11 +82,7 @@ static bool parse_listen(const char *spec, char *ip, size_t ip_size, uint16_t *p
         return false;
     memcpy(ip, spec, ip_len);
     ip[ip_len] = '\0';
-    long parsed = strtol(colon + 1, NULL, 10);
-    if (parsed <= 0 || parsed > 65535)
-        return false;
-    *port = (uint16_t)parsed;
-    return true;
+    return parse_listen_port(colon + 1, port);
 }
 
 /* Publication flag for everything the arming thread builds.
@@ -122,6 +135,13 @@ static bool beta6_inband_message_hook(struct msg_processor *mp, struct p2p_node 
 }
 
 #ifdef ZCL_TESTING
+bool boot_beta6_bootstrap_test_parse_listen(const char *spec, uint16_t *port);
+bool boot_beta6_bootstrap_test_parse_listen(const char *spec, uint16_t *port)
+{
+    char ip[64];
+    return parse_listen(spec, ip, sizeof(ip), port);
+}
+
 static _Atomic(const _Atomic bool *) g_test_hold;
 
 void boot_beta6_bootstrap_test_set_hold(const _Atomic bool *hold)

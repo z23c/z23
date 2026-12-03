@@ -32,6 +32,7 @@
 #include "util/safe_alloc.h"
 #include "util/log_macros.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,9 +85,12 @@ static bool rfc_parse_port(const char *port_s, uint16_t *out)
     *out = FS_PORT;
     if (!port_s || !port_s[0])
         return true;
+    if (port_s[0] < '0' || port_s[0] > '9')
+        return false;
     char *end = NULL;
+    errno = 0;
     long p = strtol(port_s, &end, 10);
-    if (!end || *end != '\0' || p < 1 || p > 65535)
+    if (errno == ERANGE || !end || *end != '\0' || p < 1 || p > 65535)
         return false;
     *out = (uint16_t)p;
     return true;
@@ -234,6 +238,29 @@ static bool rfc_parse_bundle_endpoint(struct zcl_command_reply *reply,
     return true;
 }
 
+/* Parse before narrowing: neither conversion overflow nor a wrapped chunk
+ * count may turn an invalid commitment into a different artifact. The
+ * manifest validator below enforces the tighter ROM_SEED_MAX_CHUNKS bound. */
+static bool rfc_parse_size(const char *text, struct rom_fetch_manifest *m)
+{
+    if (text[0] < '0' || text[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || parsed == 0 ||
+        parsed > UINT64_MAX)
+        return false;
+    uint64_t sz = (uint64_t)parsed;
+    uint64_t chunks = (sz - 1u) / (uint64_t)ROM_SEED_CHUNK_SIZE + 1u;
+    if (chunks > UINT32_MAX)
+        return false;
+    m->size_bytes = sz;
+    m->chunk_size = ROM_SEED_CHUNK_SIZE;
+    m->num_chunks = (uint32_t)chunks;
+    return true;
+}
+
 /* Parses the operator-committed artifact identity — chunk_root, whole_sha3,
  * size, optional filename — into `m`, checks it against the ROM artifact
  * bounds and derives the fallback filename. Each failure sets the
@@ -274,22 +301,15 @@ static bool rfc_parse_committed_manifest(struct zcl_command_reply *reply,
                                RFC_SUBSYS);
         return false;
     }
-    {
-        char *end = NULL;
-        unsigned long long sz = strtoull(size_s, &end, 10);
-        if (!end || *end != '\0' || sz == 0) {
-            zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
-                                   ZCL_COMMAND_EXIT_INVALID, "BAD_SIZE",
-                                   "parse", false, false,
-                                   "input.size must be a positive decimal "
-                                   "byte count", RFC_SUBSYS);
-            return false;
-        }
-        m->size_bytes = (uint64_t)sz;
+    if (!rfc_parse_size(size_s, m)) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_INVALID, "BAD_SIZE",
+                               "parse", false, false,
+                               "input.size must be a positive decimal "
+                               "byte count with representable chunking",
+                               RFC_SUBSYS);
+        return false;
     }
-    m->chunk_size = ROM_SEED_CHUNK_SIZE;
-    m->num_chunks =
-        (uint32_t)((m->size_bytes + m->chunk_size - 1) / m->chunk_size);
     if (filename[0]) {
         if (strlen(filename) >= sizeof(m->filename)) {
             zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,

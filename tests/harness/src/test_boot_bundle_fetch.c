@@ -1501,6 +1501,20 @@ static int case_seed_set(void)
         ctx.n_connect_peers = 1;
         ASSERT(boot_bundle_fetch_seed_count(&ctx) == 1);
 
+        /* Invalid decimal suffixes remain literal host text, never an alias
+         * for the bare peer or a request to substitute the P2P port. */
+        ctx.file_service_peer = "peer:19034";
+        ctx.connect_peers[0] = "peer:+8033";
+        ASSERT(boot_bundle_fetch_seed_count(&ctx) == 2);
+        ctx.connect_peers[0] = "peer: 8033";
+        ASSERT(boot_bundle_fetch_seed_count(&ctx) == 2);
+        ctx.file_service_peer = "peer:+8033";
+        ctx.connect_peers[0] = "peer";
+        ASSERT(boot_bundle_fetch_seed_count(&ctx) == 2);
+        ctx.file_service_peer = "peer: 8033";
+        ASSERT(boot_bundle_fetch_seed_count(&ctx) == 2);
+        ctx.file_service_peer = NULL;
+
         /* The dead-sink shape every isolated fixture on this box uses. */
         ctx.connect_peers[0] = "127.0.0.1:39099";
         ASSERT(boot_bundle_fetch_seed_count(&ctx) == 0);

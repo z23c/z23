@@ -14,6 +14,7 @@
 #include "net/rom_fetch.h"
 #include "util/log_macros.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,22 @@ void bbf_add_peer_at_port(struct rom_fetch_peer *peers, size_t *np, size_t cap,
     (*np)++;
 }
 
+static bool bbf_parse_port_str(const char *text, uint16_t *port)
+{
+    if (!text || !text[0])
+        return false;
+    for (const char *p = text; *p; p++)
+        if (*p < '0' || *p > '9')
+            return false;
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(text, &end, 10);
+    if (errno == ERANGE || *end || parsed < 1 || parsed > 65535)
+        return false;
+    *port = (uint16_t)parsed;
+    return true;
+}
+
 void bbf_add_peer(struct rom_fetch_peer *peers, size_t *np, size_t cap,
                   const char *host_port)
 {
@@ -76,14 +93,8 @@ void bbf_add_peer(struct rom_fetch_peer *peers, size_t *np, size_t cap,
     /* A trailing ":<port>" overrides FS_PORT (operator/test convenience). Split
      * on the LAST ':' only when the suffix is a pure decimal port. */
     char *colon = strrchr(host, ':');
-    if (colon && colon[1]) {
-        char *end = NULL;
-        long p = strtol(colon + 1, &end, 10);
-        if (end && *end == '\0' && p >= 1 && p <= 65535) {
-            port = (uint16_t)p;
-            *colon = '\0';
-        }
-    }
+    if (colon && bbf_parse_port_str(colon + 1, &port))
+        *colon = '\0';
     bbf_add_peer_at_port(peers, np, cap, host, port);
 }
 
@@ -94,11 +105,8 @@ static bool bbf_names_a_port(const char *host_port)
     if (!host_port || !host_port[0])
         return false;
     const char *colon = strrchr(host_port, ':');
-    if (!colon || !colon[1])
-        return false;
-    char *end = NULL;
-    long p = strtol(colon + 1, &end, 10);
-    return end && *end == '\0' && p >= 1 && p <= 65535;
+    uint16_t port;
+    return colon && bbf_parse_port_str(colon + 1, &port);
 }
 
 /* True if `host` is already in the seed set under ANY port. An explicit
@@ -114,19 +122,15 @@ static bool bbf_host_already_seeded(const struct rom_fetch_peer *peers,
     return false;
 }
 
-/* Copy host_port into host, dropping a trailing ":<port>" when strtol (base
- * 10) consumes the whole suffix and it lies in 1..65535. */
+/* Copy host_port into host, dropping a trailing pure decimal port. */
 static void bbf_copy_connect_host(char *host, size_t hostsz,
                                   const char *host_port)
 {
     snprintf(host, hostsz, "%s", host_port);
     char *host_colon = strrchr(host, ':');
-    if (host_colon) {
-        char *end = NULL;
-        long p = strtol(host_colon + 1, &end, 10);
-        if (end && *end == '\0' && p >= 1 && p <= 65535)
-            *host_colon = '\0';
-    }
+    uint16_t port;
+    if (host_colon && bbf_parse_port_str(host_colon + 1, &port))
+        *host_colon = '\0';
 }
 
 /* Derive a file-service seed from ONE `-connect=` value.
@@ -170,14 +174,11 @@ static bool bbf_add_connect_seed(struct rom_fetch_peer *peers, size_t *np,
     }
 
     const char *port_colon = strrchr(host_port, ':');
-    if (!port_colon || !port_colon[1])
-        return false;
-    char *end = NULL;
-    long p = strtol(port_colon + 1, &end, 10);
-    if (!end || *end != '\0' || p < 1 || p > 65535)
+    uint16_t port;
+    if (!port_colon || !bbf_parse_port_str(port_colon + 1, &port))
         return false;
 
-    if (p == BBF_MAINNET_P2P_PORT) {
+    if (port == BBF_MAINNET_P2P_PORT) {
         LOG_INFO(BBFS_SUBSYS,
                  "-connect=%s names the default mainnet P2P port — seeding "
                  "file-service at %s:%u (pass -fileservice=HOST[:PORT] to "

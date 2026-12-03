@@ -317,10 +317,38 @@ static size_t bg_ask_manifest(struct bg_rig *rig, unsigned char *out, size_t cap
     return bg_capture(rig, out, cap);
 }
 
+bool boot_beta6_bootstrap_test_parse_listen(const char *spec, uint16_t *port);
+
+static int test_listen_ports(void)
+{
+    int failures = 0;
+    TEST("bootstrap listen ports require decimal digits in 1..65535") {
+        static const char *const invalid[] = {
+            "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536",
+            "127.0.0.1:+8033", "127.0.0.1:-8033", "127.0.0.1: 8033",
+            "127.0.0.1:8033 ", "127.0.0.1:8033junk", "127.0.0.1:8033:1x",
+            "127.0.0.1:99999999999999999999",
+            "127.0.0.1:9999999999999999999999999999999999999999"
+        };
+        uint16_t port = 0;
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+            ASSERT(!boot_beta6_bootstrap_test_parse_listen(invalid[i], &port));
+        ASSERT(boot_beta6_bootstrap_test_parse_listen("127.0.0.1:1", &port));
+        ASSERT_EQ(port, 1);
+        ASSERT(boot_beta6_bootstrap_test_parse_listen("127.0.0.1:65535", &port));
+        ASSERT_EQ(port, 65535);
+        ASSERT(boot_beta6_bootstrap_test_parse_listen("127.0.0.1:8033", &port));
+        ASSERT_EQ(port, 8033);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_beta6_bootstrap(void);
 int test_beta6_bootstrap(void)
 {
-    int failures = 0;
+    int failures = test_listen_ports();
 
     /* ─────────────────────────── wire codec ─────────────────────────── */
 
