@@ -2163,6 +2163,58 @@ static int dlx_status_ancestor_case(void)
     return failures;
 }
 
+static bool dlx_proof_handoff(const struct dlx_call *c, const char *root,
+                              const char *local, const char *base)
+{
+    const struct json_value *mine = json_get(&c->reply.data, "mine");
+    const struct json_value *req = json_get(mine, "proof_status_request");
+    const struct json_value *input = json_get(req, "input");
+    return req && !strcmp(json_get_str(json_get(req, "command")), "dev.proof.status") &&
+        !strcmp(json_get_str(json_get(input, "root")), root) &&
+        !strcmp(json_get_str(json_get(input, "local_commit")), local) &&
+        !strcmp(json_get_str(json_get(input, "remote_base")), base);
+}
+
+static int dlx_status_proof_handoff_case(void)
+{
+    int failures = 0;
+    struct dlx_rig rig;
+    struct dlx_call c;
+    char root[4096], local[64], base[64], later[64];
+    TEST("land status: compact proof handoff belongs only to the selected flight") {
+        ASSERT(dlx_pm_start(&rig, "status_proof_handoff"));
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *flight = json_get(&c.reply.data, "in_flight");
+        const struct json_value *step = json_get(flight, "proof_step");
+        ASSERT(step && json_get_int(json_get(flight, "seq")) == 1);
+        ASSERT(snprintf(root, sizeof(root), "%s", json_get_str(json_get(step, "root"))) > 0);
+        ASSERT(snprintf(local, sizeof(local), "%s", json_get_str(json_get(step, "local_commit"))) > 0);
+        ASSERT(snprintf(base, sizeof(base), "%s", json_get_str(json_get(step, "remote_base"))) > 0);
+        dlx_end(&c);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 1) && json_push_kv_bool(&c.input, "poll", true));
+        ASSERT(dlx_run(&c) && dlx_ok(&c) && dlx_proof_handoff(&c, root, local, base));
+        dlx_end(&c);
+        ASSERT(dlx_commit(rig.clone, "handoff-later.txt", "later\n", later));
+        dlx_submit(&c, &rig, later);
+        ASSERT(dlx_run(&c) && dlx_ok(&c) && dlx_int(&c, "seq") == 2);
+        dlx_end(&c);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 2) && json_push_kv_bool(&c.input, "poll", true));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT(!json_get(json_get(&c.reply.data, "mine"), "proof_status_request"));
+        dlx_end(&c);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 999) && json_push_kv_bool(&c.input, "poll", true));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT(!json_get(json_get(&c.reply.data, "mine"), "proof_status_request"));
+        dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
 int test_dev_land_status_observation(void)
 {
     int failures = 0;
@@ -2203,6 +2255,7 @@ int test_dev_land_status_observation(void)
     if (opened) dlx_end(&call);
     dlx_restore();
     failures += dlx_status_ancestor_case();
+    failures += dlx_status_proof_handoff_case();
     return failures;
 }
 #endif
