@@ -86,7 +86,8 @@ int board_push_match(struct push_round *r, const uint8_t to[32], struct push_pee
 
 /* ── boot_fleet_board_push.c ─────────────────────────────────────────── */
 
-/* Count `n` posts not pushed for `why`, logged rate limited. */
+/* Count `n` posts not pushed for `why`, logged rate limited.
+ * Invalid reasons are ignored before any indexing or logging. */
 void board_push_skip(enum fleet_board_push_skip why, uint64_t n);
 /* A push to this peer is still waiting for its receipt. */
 bool board_push_out_live(const uint8_t peer_static[32]);
@@ -94,7 +95,8 @@ bool board_push_out_live(const uint8_t peer_static[32]);
 bool board_push_session_unsupported(const uint8_t peer_static[32],
                                     const struct noise_transport_snapshot *snap);
 /* Add the round's resolved post to `p`'s push: PUSH_OK, PUSH_HOLD when the
- * push is full, or the skip reason. */
+ * push is full, PUSH_UNASKED when already batched (a no-op), or the skip
+ * reason. */
 int board_push_batch_add(struct push_round *r, struct push_peer *p,
                          const struct push_queued *q);
 /* Keep `q` for the next round while `p`'s push is open, within

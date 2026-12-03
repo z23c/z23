@@ -215,6 +215,8 @@ static bool push_log_due(enum push_log_kind kind, uint64_t *skipped)
  * and did not are logged, rate limited. */
 void board_push_skip(enum fleet_board_push_skip why, uint64_t n)
 {
+    if ((unsigned)why >= (unsigned)FLEET_BOARD_PUSH_SKIPS)
+        return;
     push_bump(&g_skipped[why], n);
     uint64_t skipped = 0;
     /* An ineligible addressee is logged, with the check it failed, by

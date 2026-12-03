@@ -117,6 +117,8 @@ static void fanout_offer(struct push_round *r, const struct push_queued *q,
         return;
     if (step == PUSH_OK)
         step = board_push_batch_add(r, p, q);
+    if (step == PUSH_UNASKED)
+        return;
     if (step == PUSH_OK)
         atomic_fetch_add_explicit(&g_fanout, 1, memory_order_relaxed);
     else if (step == PUSH_HOLD)

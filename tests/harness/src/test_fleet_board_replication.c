@@ -37,6 +37,8 @@
 #include "util/fleet_role_check.h"
 #include "dev/fleet_roles.h"
 #include "../../../engine/composition/src/boot_fleet_board_rpc_internal.h"
+#include "../../../engine/composition/src/boot_fleet_board_frame_internal.h"
+#include "../../../engine/composition/src/boot_fleet_board_push_round_internal.h"
 
 #include <stdio.h>
 #include <sqlite3.h>
@@ -1744,6 +1746,95 @@ static int test_rep_fanout_measure(void)
     return failures;
 }
 
+/* Exercise the duplicate result directly and through the production fan-out
+ * walk. A cached eligible judgment isolates batching from session discovery.
+ * Caller-owned storage avoids allocation and needs no failure cleanup. */
+static int test_rep_push_duplicate_batch(void)
+{
+    int failures = 0;
+    static struct push_round round;
+    static struct push_peer peer;
+    static struct db_fleet_board_post row;
+    static uint8_t frame[FLEET_BOARD_PUSH_MAX];
+    static uint8_t saved[FLEET_BOARD_PUSH_MAX];
+    struct push_queued queued = {0};
+    struct boot_fleet_board_fleet_counts before, after;
+    uint8_t seed[32], pk[32];
+    unsigned records = 0;
+
+    memset(&round, 0, sizeof round);
+    memset(&peer, 0, sizeof peer);
+    memset(&row, 0, sizeof row);
+    round.row = &row;
+    round.peers = &peer;
+    round.n_peers = 1;
+    peer.lead = &peer;
+    peer.fan_ready = PUSH_OK;
+    peer.fan_to[0] = 1; /* differs from queued.host */
+    peer.frame = frame;
+    peer.len = FLEET_BOARD_PUSH_HEAD;
+    board_push_begin(frame);
+
+    TEST("fleet board push: duplicate batching keeps one copy without skips") {
+        fb_test_identity(7, seed, pk);
+        fb_test_compose(&row.post, FLEET_BOARD_KIND_NOTE, "s91",
+                        "duplicate batch", 2001, 3600);
+        fb_test_scope(&row.post, FLEET_BOARD_SCOPE_FLEET, "");
+        ASSERT_EQ(fleet_board_post_sign(&row.post, seed, pk), FLEET_BOARD_OK);
+        memcpy(queued.id, row.post.id, sizeof queued.id);
+        boot_fleet_board_fleet_counts(&before);
+
+        ASSERT_EQ(board_push_batch_add(&round, &peer, &queued), PUSH_OK);
+        size_t len = peer.len;
+        memcpy(saved, frame, len);
+        ASSERT_EQ(board_push_batch_add(&round, &peer, &queued), PUSH_UNASKED);
+
+        board_push_fanout(&round, &queued, NULL, NULL);
+        boot_fleet_board_fleet_counts(&after);
+
+        ASSERT_EQ(peer.n, 1);
+        ASSERT_EQ(peer.len, len);
+        ASSERT_EQ(memcmp(frame, saved, len), 0);
+        ASSERT(board_push_valid(frame, peer.len, &records));
+        ASSERT_EQ(records, 1u);
+        ASSERT_EQ(round.n_held, (size_t)0);
+        ASSERT_EQ(after.push_fanout, before.push_fanout);
+        ASSERT_EQ(memcmp(after.push_skipped, before.push_skipped,
+                         sizeof before.push_skipped), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_rep_push_skip_bounds(void)
+{
+    int failures = 0;
+    static const int invalid[] = {
+        -1, PUSH_OK, PUSH_HOLD, PUSH_UNASKED, INT_MAX
+    };
+    struct boot_fleet_board_fleet_counts before, after;
+
+    TEST("fleet board push: invalid skip reasons leave counters unchanged") {
+        boot_fleet_board_fleet_counts(&before);
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
+            board_push_skip((enum fleet_board_push_skip)invalid[i], 1);
+        boot_fleet_board_fleet_counts(&after);
+        ASSERT_EQ(memcmp(after.push_skipped, before.push_skipped,
+                         sizeof before.push_skipped), 0);
+
+        /* Positive controls retain both valid boundaries. */
+        board_push_skip(FLEET_BOARD_PUSH_SKIP_NOT_OWN, 1);
+        board_push_skip(FLEET_BOARD_PUSH_SKIP_EXPIRED, 1);
+        before.push_skipped[FLEET_BOARD_PUSH_SKIP_NOT_OWN]++;
+        before.push_skipped[FLEET_BOARD_PUSH_SKIP_EXPIRED]++;
+        boot_fleet_board_fleet_counts(&after);
+        ASSERT_EQ(memcmp(after.push_skipped, before.push_skipped,
+                         sizeof before.push_skipped), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_fleet_board_replication(void)
 {
     return test_rep_happy_path() + test_rep_restart_midway() +
@@ -1759,5 +1850,6 @@ int test_fleet_board_replication(void)
            test_rep_public_relay_two_hops() + test_rep_public_relay_cycle() +
            test_rep_public_relay_flood_bound() + test_rep_fanout_eligible() +
            test_rep_fanout_ineligible() + test_rep_fanout_pull_repairs() +
-           test_rep_fanout_held_counted() + test_rep_fanout_measure();
+           test_rep_fanout_held_counted() + test_rep_fanout_measure() +
+           test_rep_push_duplicate_batch() + test_rep_push_skip_bounds();
 }
