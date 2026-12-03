@@ -2650,6 +2650,52 @@ static pid_t pj_orphan_pause(int *ready)
     return *ready ? (pid_t)grand : -1;
 }
 
+static int pj_t_run_decimal_fields(void)
+{
+    int failures = 0;
+    struct pj_fixture f;
+    struct vcs_swarm_engine *prev = vcs_swarm_engine_global();
+    bool ready = pj_open(&f);
+    TEST("plugin journey: run records require unsigned decimal pid and start token") {
+        static const char *bad[] = {"-1", "+1", " 1", "-18446744073709551615"};
+        char dir[1600], path[1700], line[256], generation[129];
+        struct plugin_run_registration reg;
+        bool registered = false, live = false;
+        uint64_t token = 0;
+        ASSERT(ready);
+        ASSERT(pj_join(dir, sizeof(dir), f.plugins, PJ_NAME));
+        ASSERT(mkdir(dir, 0700) == 0);
+        ASSERT(pj_join(path, sizeof(path), dir, "run"));
+        memset(generation, 'a', sizeof(generation) - 1);
+        generation[sizeof(generation) - 1] = '\0';
+        ASSERT(os_proc_pid_start_token((uint64_t)getpid(), &token));
+        ASSERT_EQ(plugin_store_run_register(f.plugins, PJ_NAME,
+                  (uint64_t)getpid(), token, generation), PLUGIN_OK);
+        ASSERT_EQ(plugin_store_run_query(f.plugins, PJ_NAME, &reg,
+                  &registered, &live), PLUGIN_OK);
+        ASSERT(registered && live);
+        ASSERT_EQ(reg.pid, (uint64_t)getpid());
+        ASSERT_EQ(reg.start_token, token);
+        ASSERT_STR_EQ(reg.generation, generation);
+        for (size_t field = 0; field < 2; ++field) {
+            for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+                int n = snprintf(line, sizeof(line), "%s %s %s\n",
+                                 field == 0 ? bad[i] : "1",
+                                 field == 1 ? bad[i] : "1", generation);
+                ASSERT(n > 0 && (size_t)n < sizeof(line));
+                ASSERT(pj_write(path, (const uint8_t *)line, (size_t)n));
+                ASSERT_EQ(plugin_store_run_query(f.plugins, PJ_NAME, &reg,
+                          &registered, &live), PLUGIN_ERR_UNINSTALL_LAYOUT);
+                ASSERT(!registered && !live);
+            }
+        }
+        PASS();
+    } _test_next:;
+    pj_close(&f);
+    vcs_swarm_engine_set_global(prev);
+    return failures;
+}
+
 static int pj_t_stop(void)
 {
     int failures = 0;
@@ -2753,6 +2799,7 @@ int test_plugin_journey(void)
     failures += pj_t_reproduce_file_name();
     failures += pj_t_resident();
     failures += pj_t_stop();
+    failures += pj_t_run_decimal_fields();
 #endif
     return failures;
 }

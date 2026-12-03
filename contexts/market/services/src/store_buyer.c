@@ -23,6 +23,7 @@
 #include "net/tor_integration.h" // shape-layer-ok:remote-buyer-rides-the-onion-fetch
 #include "util/safe_alloc.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -259,8 +260,13 @@ static bool sb_strict_ll(const char *s, long long lo, long long hi,
 {
     char *end = NULL;
     long long v;
-    if (!s || !s[0])
+    if (!s)
         return false; // raw-return-ok:empty field is the refused-challenge outcome, named by the caller
+    const char *digits = s;
+    if (lo < 0 && s[0] == '-')
+        digits++;
+    if (digits[0] < '0' || digits[0] > '9')
+        return false; // raw-return-ok:nondecimal prefix refuses the seller challenge
     errno = 0;
     v = strtoll(s, &end, 10);
     if (errno == ERANGE || end == s || *end != '\0' || v < lo || v > hi)
@@ -376,12 +382,26 @@ static bool sb_scrape_order_id(const char *page, int64_t *out)
     if (!p)
         return false;
     p += strlen("Order #");
+    if (p[0] < '0' || p[0] > '9')
+        return false;
+    errno = 0;
     v = strtoll(p, &end, 10);
-    if (!end || end == p || v <= 0)
+    if (errno == ERANGE || !end || end == p || v <= 0)
+        return false;
+    if (isalnum((unsigned char)*end) || *end == '_')
         return false;
     *out = (int64_t)v;
     return true;
 }
+
+#ifdef ZCL_TESTING
+/* Exercise the exact payment-page parser without a network seller. */
+bool store_buyer_test_scrape_order_id(const char *page, int64_t *out);
+bool store_buyer_test_scrape_order_id(const char *page, int64_t *out)
+{
+    return sb_scrape_order_id(page, out);
+}
+#endif
 
 static struct zcl_result sb_record_local_purchase(
     const char *datadir, int64_t product_id, int64_t order_id,

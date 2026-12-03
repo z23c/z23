@@ -858,6 +858,27 @@ static int zs_corrupt_chunk_object(const char *dd, const char *lic)
 
 /* ══ 3. downloads: exact bytes + attachment semantics ════════════════ */
 
+static int zs_bad_chunk_indices(const char *dd, const char *root_hex)
+{
+    static const char *bad[] = {
+        "", "+0", " 0", "-18446744073709551616", "999999999999999999999",
+        "0abc", "1000001", "65",
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        for (unsigned coord = 0; coord < 2; coord++) {
+            char route[192];
+            size_t len = 0;
+            snprintf(route, sizeof(route), "/zcode/download/%s/%s/%s",
+                     root_hex, coord ? "0" : bad[i], coord ? bad[i] : "0");
+            const char *r = zs_get(dd, route, &len);
+            ZS_CHECK("malformed chunk coordinate: 404",
+                     len > 0 && strstr(r, "HTTP/1.1 404") == r);
+        }
+    }
+    return failures;
+}
+
 static int t_downloads(const char *dd, const char *root_hex,
                        const char *lic)
 {
@@ -901,6 +922,7 @@ static int t_downloads(const char *dd, const char *root_hex,
     ZS_CHECK("download chunk 0/9: 404",
              len > 0 && strstr(r, "HTTP/1.1 404") == r);
 
+    failures += zs_bad_chunk_indices(dd, root_hex);
     int corrupt_ok = zs_corrupt_chunk_object(dd, lic);
     snprintf(route, sizeof(route), "/zcode/download/%s/0/0", root_hex);
     r = zs_get(dd, route, &len);

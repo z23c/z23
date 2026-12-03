@@ -303,6 +303,29 @@ static bool tsb_parse_product_cases(void)
 
 /* A seller-supplied challenge is bounded and parsed strictly before the
  * buyer spends any work on it. */
+bool store_buyer_test_scrape_order_id(const char *page, int64_t *out);
+
+static bool tsb_order_ids_strict(void)
+{
+    static const struct { const char *page; bool ok; } cases[] = {
+        { "Order #9999999999999999999999", false },
+        { "Order #+5", false }, { "Order # 5", false },
+        { "Order #5abc", false }, { "Order #5_", false },
+        { "Order #0", false }, { "Order #", false },
+        { "Order #42", true }, { "Order #42</h1>", true },
+        { "Order #42 ", true }, { "Order #42\n", true },
+        { "Order #42,", true }, { "Order #42.", true },
+        { "Order #42)", true },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int64_t id = -1;
+        bool got = store_buyer_test_scrape_order_id(cases[i].page, &id);
+        if (got != cases[i].ok || id != (got ? 42 : -1))
+            return false;
+    }
+    return true;
+}
+
 static bool tsb_pow_params_bounded(void)
 {
     static const struct { const char *ts, *bits; bool ok; } cases[] = {
@@ -312,6 +335,10 @@ static bool tsb_pow_params_bounded(void)
         { "1700000000", "", false },   { "1700000000", "12x", false },
         { "abc", "12", false },        { "", "12", false },
         { "99999999999999999999", "12", false },
+        { "1700000000", "+16", false },
+        { "1700000000", " 16", false },
+        { "+1700000000", "16", false },
+        { " 1700000000", "16", false },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         int64_t ts = 0;
@@ -328,7 +355,7 @@ static bool tsb_pow_params_bounded(void)
             return false;
         }
     }
-    return true;
+    return tsb_order_ids_strict();
 }
 
 /* Only a true retry of an unpaid order may refresh a row whose remote order

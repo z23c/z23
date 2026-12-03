@@ -34,6 +34,7 @@
 #include "vcs/package_swarm_node.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -671,19 +672,28 @@ static size_t zs_chunk_response(uint8_t *bytes, size_t bytes_len,
 /* Serve one chunk as an attachment, rehashed against the manifest-
  * committed SHA3-256 before a single byte is emitted (the store's
  * rehash-on-read discipline). */
+static bool zs_parse_index(const char *s, unsigned long max, unsigned long *out)
+{
+    if (!s || s[0] < '0' || s[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v > max)
+        return false;
+    *out = v;
+    return true;
+}
+
 static size_t zs_download_chunk(const char *zcode_dir, const char *root_hex,
                                 const char *file_str,
                                 const char *chunk_str, bool sliced,
                                 size_t offset, uint8_t *resp,
                                 size_t max)
 {
-    char *end = NULL;
-    unsigned long file_index = strtoul(file_str, &end, 10);
-    if (!end || *end != '\0' || file_index > 1000000UL)
-        return zcode_view_package_not_found(root_hex, resp, max);
-    end = NULL;
-    unsigned long chunk_index = strtoul(chunk_str, &end, 10);
-    if (!end || *end != '\0' || chunk_index > 64UL)
+    unsigned long file_index, chunk_index;
+    if (!zs_parse_index(file_str, 1000000UL, &file_index) ||
+        !zs_parse_index(chunk_str, 64UL, &chunk_index))
         return zcode_view_package_not_found(root_hex, resp, max);
 
     /* The manifest is the chunk-hash authority. */
@@ -695,8 +705,10 @@ static size_t zs_download_chunk(const char *zcode_dir, const char *root_hex,
     /* Read the CAS object named by the committed hash. */
     char hash_hex[65];
     zcl_hex_encode(committed, 32, hash_hex);
-    snprintf(path, sizeof(path), "%s/cas/sha3/%02x/%s", zcode_dir,
+    int pn = snprintf(path, sizeof(path), "%s/cas/sha3/%02x/%s", zcode_dir,
              committed[0], hash_hex);
+    if (pn < 0 || (size_t)pn >= sizeof(path))
+        return zcode_view_package_not_found(root_hex, resp, max);
     uint8_t *bytes = NULL;
     size_t bytes_len = 0;
     if (!zs_read_object(path, VCS_PACKAGE_CHUNK_BYTES, &bytes, &bytes_len))

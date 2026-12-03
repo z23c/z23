@@ -47,6 +47,8 @@ static bool ps_run_split(char *line, char **pid, char **token, char **gen)
 /* A decimal u64 above zero and within max, with no trailing bytes. */
 static bool ps_run_u64(const char *s, uint64_t max, uint64_t *out)
 {
+    if (!s || s[0] < '0' || s[0] > '9')
+        return false;
     char *end = NULL;
     errno = 0;
     unsigned long long v = strtoull(s, &end, 10);
