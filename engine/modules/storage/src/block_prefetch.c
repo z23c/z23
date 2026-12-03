@@ -10,9 +10,10 @@
  * not-resident probe issue a blocking pread to pull the frame into the page
  * cache (optionally retaining the raw bytes in a bounded LRU).
  *
- * Thread model: the worker is the SOLE writer of the LRU (guarded by g_lru_mu
- * so cross-thread readers — block_prefetch_lru_get, the dumper — see a
- * consistent snapshot) and of the frontier. Stats are plain atomics. The
+ * Thread model: the worker stores and the pressure sink shrinks the LRU,
+ * guarded by g_lru_mu so cross-thread readers — block_prefetch_lru_get, the
+ * dumper — see a consistent snapshot. Only the worker advances the frontier.
+ * Stats are plain atomics. The
  * worker never blocks the fold; the fold never calls into the worker on its
  * hot path. */
 
@@ -26,6 +27,7 @@
 #include "platform/positioned_file.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
+#include "util/mem_pressure.h"
 #include "util/safe_alloc.h"
 #include "util/supervisor.h"
 #include "util/thread_registry.h"
@@ -120,6 +122,29 @@ static void bp_lru_evict_oldest_locked(void)
     }
     g_lru_count--;
 }
+
+/* Only derived raw bodies are discarded. No I/O, chain locks or g_mu: the
+ * pressure registry can invoke this while lifecycle code uses g_mu. */
+static void bp_pressure_shrink(enum mem_pressure_level level, void *ctx)
+{
+    (void)ctx;
+    if (level < MEM_HIGH)
+        return;
+    pthread_mutex_lock(&g_lru_mu);
+    if (level == MEM_CRITICAL) {
+        bp_lru_clear_locked();
+    } else {
+        int drop = (g_lru_count + 1) / 2;
+        for (int i = 0; i < drop; i++)
+            bp_lru_evict_oldest_locked();
+    }
+    pthread_mutex_unlock(&g_lru_mu);
+}
+
+static struct mem_pressure_sink g_bp_pressure_sink = {
+    .name = "block_prefetch_lru",
+    .shrink = bp_pressure_shrink,
+};
 
 /* Retain a copy of `bytes[0..len)` for `pos`, evicting oldest entries until it
  * fits inside the byte budget. No-op when the budget is 0 or a single body
@@ -409,6 +434,7 @@ bool block_prefetch_start(const char *datadir,
                           block_prefetch_cursor_fn cursor_fn, void *cursor_user,
                           block_prefetch_pos_fn pos_fn, void *pos_user)
 {
+    (void)mem_pressure_register_sink(&g_bp_pressure_sink);
     struct block_prefetch_config local;
     if (cfg)
         local = *cfg;

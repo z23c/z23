@@ -28,6 +28,8 @@
 #include "json/json.h"
 #include "platform/time_compat.h"
 #include "platform/file_advice.h"
+#include "platform/os_proc.h"
+#include "util/mem_pressure.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -453,6 +455,91 @@ static int t_profile_frames(void)
     return ok ? 0 : 1;
 }
 
+/* Wait for retention, not the warmed counter (incremented before LRU store). */
+static bool bpt_wait_retained(size_t count)
+{
+    int64_t deadline = platform_time_monotonic_us() + 30000000;
+    while (block_prefetch_lru_count() != count) {
+        if (platform_time_monotonic_us() >= deadline)
+            return false;
+        struct timespec ts = { .tv_nsec = 2000000L };
+        nanosleep(&ts, NULL); /* real-clock: bounded wait for asynchronous fixture retention */
+    }
+    return true;
+}
+
+static void bpt_pressure_tick(int64_t used)
+{
+    struct os_proc_mem forced = {
+        .rss_bytes = used, .vsize_bytes = used,
+        .cgroup_current = -1, .cgroup_high = -1, .cgroup_max = -1,
+        .sys_total_bytes = 1000, .sys_avail_bytes = 1000 - used,
+    };
+    os_proc_mem_set_override(&forced);
+    mem_pressure_poll_tick();
+}
+
+/* Repeated fixture runs also prove registration survives registry reset. */
+static int t_pressure_shrink(int count)
+{
+    int failures = 0;
+    block_prefetch_stop();
+    mem_pressure_reset_for_testing();
+    char dir[256];
+    bpt_make_dir(dir, sizeof(dir));
+    struct bpt_ctx ctx = { .n = count, .gap_at = -1, .bad_file_at = -1 };
+    uint8_t bodies[BPT_NBLOCKS][4096];
+    ssize_t lengths[BPT_NBLOCKS];
+
+    TEST_CASE("pressure: nominal/elevated retain, high halves, critical clears") {
+        for (int i = 0; i < count; i++) {
+            disk_block_pos_init(&ctx.pos[i]); /* allocate distinct append frames */
+            ASSERT(bpt_write_block(dir, &ctx.pos[i], 5000 + i));
+        }
+        struct block_prefetch_config cfg = bpt_cfg(4u * 1024u * 1024u);
+        cfg.force_warm = true;
+        ASSERT(block_prefetch_start(dir, &cfg, bpt_cursor, &ctx, bpt_pos, &ctx));
+        ASSERT(bpt_wait_retained((size_t)count));
+        size_t before = block_prefetch_lru_bytes();
+        for (int i = 0; i < count; i++) {
+            lengths[i] = block_prefetch_lru_get(&ctx.pos[i], bodies[i], sizeof(bodies[i]));
+            ASSERT(lengths[i] > 0);
+        }
+        bpt_pressure_tick(100);
+        ASSERT(mem_pressure_current() == MEM_NOMINAL);
+        ASSERT(block_prefetch_lru_count() == (size_t)count);
+        ASSERT(block_prefetch_lru_bytes() == before);
+        bpt_pressure_tick(600);
+        ASSERT(mem_pressure_current() == MEM_ELEVATED);
+        ASSERT(block_prefetch_lru_count() == (size_t)count);
+        ASSERT(block_prefetch_lru_bytes() == before);
+        bpt_pressure_tick(800);
+        ASSERT(mem_pressure_current() == MEM_HIGH);
+        ASSERT(block_prefetch_lru_count() == (size_t)(count / 2));
+        ASSERT(block_prefetch_lru_bytes() <= before / 2);
+        for (int i = 0; i < count; i++) {
+            uint8_t body[4096];
+            ssize_t len = block_prefetch_lru_get(&ctx.pos[i], body, sizeof(body));
+            if (i < (count + 1) / 2) {
+                ASSERT(len == -1);
+            } else {
+                ASSERT(len == lengths[i]);
+                ASSERT(memcmp(body, bodies[i], (size_t)len) == 0);
+            }
+        }
+        bpt_pressure_tick(950);
+        ASSERT(mem_pressure_current() == MEM_CRITICAL);
+        ASSERT(block_prefetch_lru_count() == 0);
+        ASSERT(block_prefetch_lru_bytes() == 0);
+    } TEST_END
+
+    block_prefetch_stop();
+    mem_pressure_reset_for_testing();
+    os_proc_mem_set_override(NULL);
+    bpt_cleanup(dir);
+    return failures;
+}
+
 int test_block_prefetch(void);
 int test_block_prefetch(void)
 {
@@ -464,6 +551,8 @@ int test_block_prefetch(void)
     failures += t_misspath_failsafe();
     failures += t_warm_microbench();
     failures += t_profile_frames();
+    failures += t_pressure_shrink(11);
+    failures += t_pressure_shrink(1);
     block_prefetch_stop();        /* leave no worker running for sibling groups */
     return failures;
 }
