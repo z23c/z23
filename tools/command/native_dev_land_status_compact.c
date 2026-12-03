@@ -261,6 +261,11 @@ static bool dlsc_mine_outcome(struct json_value *obj, const struct dl_row *row)
             json_push_kv_str(obj, "outcome_action", next));
 }
 
+static bool dlsc_proof_field(const struct json_value *value)
+{
+    return value && value->type == JSON_STR && json_get_str(value)[0];
+}
+
 /* Only the selected flight head owns this exact proof pair. */
 static bool dlsc_mine_proof(struct json_value *obj, const struct json_value *flight,
                             const struct dlsc_hit *hit, enum dlsc_where where)
@@ -272,9 +277,8 @@ static bool dlsc_mine_proof(struct json_value *obj, const struct json_value *fli
     const struct json_value *root = json_get(step, "root");
     const struct json_value *local = json_get(step, "local_commit");
     const struct json_value *base = json_get(step, "remote_base");
-    if (!root || root->type != JSON_STR || !json_get_str(root)[0] ||
-        !local || local->type != JSON_STR || !json_get_str(local)[0] ||
-        !base || base->type != JSON_STR || !json_get_str(base)[0]) return true;
+    if (!dlsc_proof_field(root) || !dlsc_proof_field(local) ||
+        !dlsc_proof_field(base)) return true;
     struct json_value request = {0}, input = {0};
     json_set_object(&request); json_set_object(&input);
     bool ok = json_push_kv(&input, "root", root) &&
@@ -304,10 +308,9 @@ static bool dlsc_mine_action(struct json_value *obj, const struct json_value *da
     const struct json_value *flight = json_get(data, "in_flight");
     const struct json_value *seq = flight ? json_get(flight, "seq") : NULL;
     const struct json_value *phase = flight ? json_get(flight, "phase") : NULL;
-    return dlsc_mine_proof(obj, flight, hit, w) &&
-           ((w != DLSC_QUEUED && w != DLSC_IN_FLIGHT) || !seq ||
-            (json_push_kv(obj, "in_flight_seq", seq) &&
-             (!phase || json_push_kv(obj, "in_flight_phase", phase))));
+    return (w != DLSC_QUEUED && w != DLSC_IN_FLIGHT) || !seq ||
+           (json_push_kv(obj, "in_flight_seq", seq) &&
+            (!phase || json_push_kv(obj, "in_flight_phase", phase)));
 }
 
 static bool dlsc_token_fields(struct json_value *item, const struct engine_attempt_usage *u)
@@ -414,6 +417,7 @@ bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
          dlsc_mine_train(&obj, train) &&
          dlsc_mine_publication(&obj, hit, w) &&
          dlsc_mine_action(&obj, data, hit, w, train) &&
+         dlsc_mine_proof(&obj, json_get(data, "in_flight"), hit, w) &&
          dlsc_attempts(&obj, hit, w) &&
          json_push_kv(data, "mine", &obj);
     json_free(&obj);
