@@ -118,6 +118,74 @@ void gui_box(struct gui_tree *t, const char *id, enum gui_dir dir,
     push(t, n);
 }
 
+void gui_split(struct gui_tree *t, const char *id, enum gui_dir dir)
+{
+    if (!id || !*id) { fail(t, "split needs an id"); return; }
+    if (dir != GUI_ROW && dir != GUI_COL) { fail(t, "invalid split direction"); return; }
+    struct gui_node *n = add(t, GUI_SPLIT, id, GS_BODY);
+    if (!n) return;
+    n->dir = dir;
+    push(t, n);
+}
+
+void gui_tabs(struct gui_tree *t, const char *id)
+{
+    gui_box(t, id, GUI_ROW, GS_NAV);
+    if (!t->error[0]) t->nodes[t->cur].kind = GUI_TABS;
+}
+
+void gui_tab(struct gui_tree *t, const char *id, const char *label,
+             const char *action, bool selected)
+{
+    if (t->cur == GUI_NONE || t->nodes[t->cur].kind != GUI_TABS) {
+        fail(t, "tab needs an open strip");
+        return;
+    }
+    if (!id || !*id) { fail(t, "tab needs an id"); return; }
+    gui_button(t, id, selected ? GS_NAV_ACTIVE : GS_NAV, label, action);
+}
+
+static void guisp_validate_split(struct gui_tree *t, const struct gui_node *n)
+{
+    if (n->first == GUI_NONE || n->first == n->last ||
+        t->nodes[n->first].next != n->last) {
+        fail(t, "split needs exactly two panes");
+        return;
+    }
+    if (t->nodes[n->first].kind == GUI_DIALOG || t->nodes[n->last].kind == GUI_DIALOG)
+        fail(t, "dialog cannot be a split pane");
+}
+
+static void guisp_validate_tabs(struct gui_tree *t, const struct gui_node *n)
+{
+    if (n->first == GUI_NONE) return;
+    unsigned selected = 0;
+    for (uint16_t c = n->first; c != GUI_NONE; c = t->nodes[c].next) {
+        const struct gui_node *tab = &t->nodes[c];
+        if (tab->kind != GUI_BUTTON || !tab->id[0] ||
+            (tab->style != GS_NAV && tab->style != GS_NAV_ACTIVE)) {
+            fail(t, "invalid tab header");
+            return;
+        }
+        selected += tab->style == GS_NAV_ACTIVE;
+    }
+    if (selected != 1) fail(t, "tab strip needs one selected header");
+}
+
+static void guisp_validate_tree(struct gui_tree *t)
+{
+    unsigned splits = 0;
+    for (uint16_t i = 0; i < t->count && !t->error[0]; ++i) {
+        const struct gui_node *n = &t->nodes[i];
+        if (n->kind == GUI_SPLIT) {
+            if (++splits > GUI_MAX_SPLITS) fail(t, "too many splits");
+            else guisp_validate_split(t, n);
+        } else if (n->kind == GUI_TABS) {
+            guisp_validate_tabs(t, n);
+        }
+    }
+}
+
 void gui_end(struct gui_tree *t)
 {
     if (t->error[0]) return;
@@ -133,11 +201,17 @@ void gui_text(struct gui_tree *t, const char *id, enum gui_style style,
     if (n) n->text_off = arena_put(t, utf8, &n->text_len);
 }
 
+static void add_bound(struct gui_tree *t, enum gui_kind kind, const char *id,
+                      enum gui_style style, const char *bind)
+{
+    struct gui_node *n = add(t, kind, id, style);
+    if (n && !put_str(n->bind, sizeof(n->bind), bind)) fail(t, "bind key too long");
+}
+
 void gui_text_bind(struct gui_tree *t, const char *id, enum gui_style style,
                    const char *bind)
 {
-    struct gui_node *n = add(t, GUI_TEXT, id, style);
-    if (n && !put_str(n->bind, sizeof(n->bind), bind)) fail(t, "bind key too long");
+    add_bound(t, GUI_TEXT, id, style, bind);
 }
 
 void gui_button(struct gui_tree *t, const char *id, enum gui_style style,
@@ -186,8 +260,7 @@ void gui_table(struct gui_tree *t, const char *id, const char *bind,
 
 void gui_progress(struct gui_tree *t, const char *id, const char *bind)
 {
-    struct gui_node *n = add(t, GUI_PROGRESS, id, GS_BODY);
-    if (n && !put_str(n->bind, sizeof(n->bind), bind)) fail(t, "bind key too long");
+    add_bound(t, GUI_PROGRESS, id, GS_BODY, bind);
 }
 
 void gui_qr(struct gui_tree *t, const char *id, const char *bind, int16_t side,
@@ -238,10 +311,8 @@ void gui_flag(struct gui_tree *t, uint16_t f)
     t->nodes[t->count - 1].flags |= f;
 }
 
-bool gui_tree_end(struct gui_tree *t, char *err, size_t cap)
+static void validate_duplicate_ids(struct gui_tree *t)
 {
-    if (!t->error[0] && t->cur != GUI_NONE) fail(t, "unclosed box");
-    if (!t->error[0] && t->root == GUI_NONE) fail(t, "empty tree");
     for (uint16_t i = 0; !t->error[0] && i < t->count; i++) {
         if (!t->nodes[i].id[0]) continue;
         for (uint16_t j = (uint16_t)(i + 1u); j < t->count; j++)
@@ -250,6 +321,14 @@ bool gui_tree_end(struct gui_tree *t, char *err, size_t cap)
                 break;
             }
     }
+}
+
+bool gui_tree_end(struct gui_tree *t, char *err, size_t cap)
+{
+    if (!t->error[0] && t->cur != GUI_NONE) fail(t, "unclosed box");
+    if (!t->error[0] && t->root == GUI_NONE) fail(t, "empty tree");
+    guisp_validate_tree(t);
+    validate_duplicate_ids(t);
     if (t->error[0]) {
         if (err && cap) snprintf(err, cap, "%s", t->error);
         return false;
@@ -273,7 +352,7 @@ int gui_tree_find(const struct gui_tree *t, const char *id)
 /* ---- dump ------------------------------------------------------------ */
 
 static const char *const k_kind[] = { "box", "text", "button", "input", "table",
-    "progress", "qr", "tabs", "spacer", "dialog", "menu" };
+    "progress", "qr", "tabs", "spacer", "dialog", "menu", "split" };
 static const char *const k_style[GS_COUNT] = { "screen", "card", "card_warn",
     "title", "body", "muted", "hero", "amount", "badge_private", "badge_public",
     "badge_danger", "button", "button_primary", "button_danger", "input",
@@ -306,19 +385,18 @@ struct dump { char *buf; size_t cap, len; };
 static void emit(struct dump *d, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void emit(struct dump *d, const char *fmt, ...)
 {
+    size_t left = d->len < d->cap ? d->cap - d->len : 0;
     va_list ap;
     va_start(ap, fmt);
-    if (d->len < d->cap) {
-        int n = vsnprintf(d->buf + d->len, d->cap - d->len, fmt, ap);
-        if (n > 0) d->len += (size_t)n;
-    }
+    int n = vsnprintf(left ? d->buf + d->len : NULL, left, fmt, ap);
     va_end(ap);
+    if (n > 0) d->len += (size_t)n;
 }
 
 /* Kind, id, direction, input kind, style and the numeric attributes. */
 static void dump_layout_attrs(struct dump *d, const struct gui_node *n)
 {
-    if (n->kind == GUI_BOX || n->kind == GUI_DIALOG) emit(d, " dir=%s", n->dir == GUI_ROW ? "row" : "col");
+    if (n->kind == GUI_BOX || n->kind == GUI_DIALOG || n->kind == GUI_SPLIT) emit(d, " dir=%s", n->dir == GUI_ROW ? "row" : "col");
     if (n->kind == GUI_INPUT) emit(d, " input=%s max=%u", k_ikind[n->ikind], n->max_bytes);
     emit(d, " style=%s", gui_style_name(n->style));
     if (n->gap) emit(d, " gap=%d", n->gap);
@@ -329,24 +407,49 @@ static void dump_layout_attrs(struct dump *d, const struct gui_node *n)
     if (n->align) emit(d, " align=%s", k_align[n->align]);
 }
 
+static void guisp_dump_string(struct dump *d, const char *s, bool token)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        unsigned c = *p;
+        if (c == '\\' || c == '"') emit(d, "\\%c", (int)c);
+        else if (c < 32 || c == 127 || (token && strchr(" #=/", (int)c)))
+            emit(d, "\\x%02x", c);
+        else emit(d, "%c", (int)c);
+    }
+}
+
+static void guisp_dump_attr(struct dump *d, const char *prefix, const char *s)
+{
+    if (!*s) return;
+    emit(d, "%s", prefix);
+    guisp_dump_string(d, s, true);
+}
+
 /* Flags, bindings, columns and text. */
 static void dump_content_attrs(struct dump *d, const struct gui_tree *t, const struct gui_node *n)
 {
     for (size_t k = 0; k < sizeof(k_flags) / sizeof(k_flags[0]); k++)
         if (n->flags & k_flags[k].f) emit(d, " %s", k_flags[k].n);
-    if (n->bind[0]) emit(d, " bind=%s", n->bind);
-    if (n->action[0]) emit(d, " action=%s", n->action);
-    for (uint8_t c = 0; c < n->ncols; c++)
-        emit(d, " col=%s/%d%s%s", n->cols[c].label, n->cols[c].width, n->cols[c].right ? "r" : "",
+    guisp_dump_attr(d, " bind=", n->bind);
+    guisp_dump_attr(d, " action=", n->action);
+    for (uint8_t c = 0; c < n->ncols; ++c) {
+        emit(d, " col=");
+        guisp_dump_string(d, n->cols[c].label, true);
+        emit(d, "/%d%s%s", n->cols[c].width, n->cols[c].right ? "r" : "",
              n->cols[c].sortable ? "s" : "");
-    if (n->text_len) emit(d, " \"%s\"", gui_tree_text(t, n));
+    }
+    if (n->text_len) {
+        emit(d, " \"");
+        guisp_dump_string(d, gui_tree_text(t, n), false);
+        emit(d, "\"");
+    }
 }
 
 static void dump_node(const struct gui_tree *t, uint16_t i, struct dump *d)
 {
     const struct gui_node *n = &t->nodes[i];
     emit(d, "%*s%s", n->depth * 2, "", k_kind[n->kind]);
-    if (n->id[0]) emit(d, "#%s", n->id);
+    guisp_dump_attr(d, "#", n->id);
     dump_layout_attrs(d, n);
     dump_content_attrs(d, t, n);
     emit(d, "\n");
@@ -412,15 +515,9 @@ static int data_add_key(struct gui_data *d, const char *key)
     return at;
 }
 
-bool gui_ui_set(struct gui_ui *ui, const char *key, const char *value)
+static bool data_update(struct gui_data *d, int at, const char *key,
+                        const char *value, size_t len)
 {
-    struct gui_data *d = &ui->data;
-    size_t len = value ? strlen(value) : 0;
-    if (!key || strlen(key) >= GUI_ID_MAX || len > 4096) return false;
-    int at = data_find(d, key);
-    if (at >= 0 && d->e[at].len == len && !memcmp(d->pool + d->e[at].off, value, len))
-        return false;
-    if (at < 0 && (at = data_add_key(d, key)) < 0) return false;
     if (len > d->e[at].cap) {
         if (d->used + len + 1 > GUI_DATA_BYTES) {
             d->e[at].len = 0;
@@ -436,6 +533,20 @@ bool gui_ui_set(struct gui_ui *ui, const char *key, const char *value)
     if (len) memcpy(d->pool + d->e[at].off, value, len);
     d->pool[d->e[at].off + len] = 0;
     d->e[at].len = (uint16_t)len;
+    return true;
+}
+
+bool gui_ui_set(struct gui_ui *ui, const char *key, const char *value)
+{
+    struct gui_data *d = &ui->data;
+    if (!value) value = "";
+    size_t len = strlen(value);
+    if (!key || strlen(key) >= GUI_ID_MAX || len > 4096) return false;
+    int at = data_find(d, key);
+    if (at >= 0 && d->e[at].len == len && !memcmp(d->pool + d->e[at].off, value, len))
+        return false;
+    if (at < 0 && (at = data_add_key(d, key)) < 0) return false;
+    if (!data_update(d, at, key, value, len)) return false;
     ui->layout_dirty = true;
     return true;
 }

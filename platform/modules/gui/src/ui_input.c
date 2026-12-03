@@ -44,18 +44,10 @@ void gui_ui_set_window(struct gui_ui *ui, struct gui_window *w) { ui->win = w; }
 
 void gui_ui_set_scale(struct gui_ui *ui, float scale)
 {
-    if (scale > 0.0f && scale != ui->scale) {
+    if (scale > 0.0f && scale <= 16.0f && scale != ui->scale) {
         ui->scale = scale;
         ui->layout_dirty = true;
     }
-}
-
-void gui_ui_rebind(struct gui_ui *ui)
-{
-    ui->layout_dirty = true;
-    if (gui_tree_find(ui->tree, ui->focus) < 0) ui->focus[0] = 0;
-    if (gui_tree_find(ui->tree, ui->hover) < 0) ui->hover[0] = 0;
-    if (gui_tree_find(ui->tree, ui->pressed) < 0) ui->pressed[0] = 0;
 }
 
 void gui_ui_mark_rect(struct gui_ui *ui, struct gui_rect r)
@@ -117,29 +109,24 @@ bool gui_ui_wants_blink(const struct gui_ui *ui)
 
 /* ---- scope, visibility, hit testing ---------------------------------- */
 
-static bool node_visible(const struct gui_tree *t, uint16_t i)
+static bool gui_ancestors_clear(const struct gui_tree *t, uint16_t i, uint16_t flags)
 {
     for (; i != GUI_NONE; i = t->nodes[i].parent)
-        if (t->nodes[i].flags & GUI_F_HIDDEN) return false;
+        if (t->nodes[i].flags & flags) return false;
     return true;
+}
+
+bool gui_node_visible(const struct gui_tree *t, uint16_t i)
+{
+    return gui_ancestors_clear(t, i, GUI_F_HIDDEN);
 }
 
 static int open_dialog(const struct gui_tree *t)
 {
     int found = -1;
     for (uint16_t i = 0; i < t->count; i++)
-        if (t->nodes[i].kind == GUI_DIALOG && node_visible(t, i)) found = i;
+        if (t->nodes[i].kind == GUI_DIALOG && gui_node_visible(t, i)) found = i;
     return found;
-}
-
-bool gui_ui_context_press(const struct gui_ui *ui, const struct gui_event *ev, const char *id)
-{
-    if (!ui || !ev || !id || ev->type != GUI_EV_MOUSE_BUTTON || ev->button.button != 2 || !ev->button.down)
-        return false;
-    const struct gui_tree *t = ui->tree;
-    int at = gui_tree_find(t, id);
-    return at >= 0 && node_visible(t, (uint16_t)at) && open_dialog(t) < 0 &&
-           gui_rect_contains(t->nodes[at].frame, ev->button.x, ev->button.y);
 }
 
 static bool in_scope(const struct gui_tree *t, uint16_t i, int dialog)
@@ -155,15 +142,119 @@ static bool interactive(const struct gui_node *n)
     return (n->flags & GUI_F_FOCUSABLE) && !(n->flags & GUI_F_DISABLED);
 }
 
+static bool guisp_enabled(const struct gui_tree *t, uint16_t i)
+{
+    return gui_ancestors_clear(t, i, GUI_F_DISABLED);
+}
+
+static bool guisp_available(const struct gui_tree *t, uint16_t i, int dialog)
+{
+    return gui_node_visible(t, i) && guisp_enabled(t, i) && in_scope(t, i, dialog);
+}
+
+static int guisp_focus_target(struct gui_ui *ui, int dialog)
+{
+    const struct gui_tree *t = ui->tree;
+    int f = gui_tree_find(t, ui->focus);
+    if (f >= 0 && interactive(&t->nodes[f]) && guisp_available(t, (uint16_t)f, dialog))
+        return f;
+    ui->focus[0] = 0;
+    return -1;
+}
+
+static bool guisp_pointer_path(const struct gui_tree *t, uint16_t i, int32_t x, int32_t y)
+{
+    while (t->nodes[i].kind != GUI_DIALOG) {
+        uint16_t parent = t->nodes[i].parent;
+        if (parent == GUI_NONE) break;
+        if (t->nodes[parent].kind == GUI_SPLIT &&
+            !gui_rect_contains(t->nodes[i].frame, x, y)) return false;
+        i = parent;
+    }
+    return true;
+}
+
+static bool guisp_pointer_target(const struct gui_ui *ui, uint16_t i, int32_t x, int32_t y)
+{
+    const struct gui_node *n = &ui->tree->nodes[i];
+    if (!guisp_pointer_path(ui->tree, i, x, y)) return false;
+    if (n->kind == GUI_SPLIT) {
+        struct gui_rect bar = gui_split_geometry(ui, n, n->frame).divider;
+        return gui_rect_contains(bar, x, y);
+    }
+    return interactive(n) && gui_rect_contains(n->frame, x, y);
+}
+
+static const struct gui_node *guisp_captured(struct gui_ui *ui)
+{
+    unsigned token = ui->split_capture;
+    if (!token || token > GUI_MAX_SPLITS || !ui->win_focused) return NULL;
+    const struct gui_tree *t = ui->tree;
+    int at = gui_tree_find(t, ui->splits[token - 1].id);
+    if (at < 0 || !guisp_available(t, (uint16_t)at, open_dialog(t))) return NULL;
+    const struct gui_node *n = &t->nodes[at];
+    if (n->kind != GUI_SPLIT) return NULL;
+    struct gui_rect bar = gui_split_geometry(ui, n, n->frame).divider;
+    return bar.w > 0 && bar.h > 0 ? n : NULL;
+}
+
+void gui_split_revalidate(struct gui_ui *ui)
+{
+    if (ui->split_capture && !guisp_captured(ui)) ui->split_capture = 0;
+}
+
+static bool guisp_capture_event(struct gui_ui *ui, const struct gui_event *ev)
+{
+    if (!ui->split_capture) return false;
+    bool release = ev->type == GUI_EV_MOUSE_BUTTON &&
+                   ev->button.button == 1 && !ev->button.down;
+    const struct gui_node *n = guisp_captured(ui);
+    if (!n || (ev->type == GUI_EV_FOCUS && !ev->focus.gained)) {
+        ui->split_capture = 0;
+        return release;
+    }
+    if (release) {
+        ui->last_mx = ev->button.x;
+        ui->last_my = ev->button.y;
+        gui_split_move(ui, n, ev->button.x, ev->button.y);
+        ui->split_capture = 0;
+        return true;
+    }
+    if (ev->type != GUI_EV_MOUSE_MOVE) return false;
+    ui->last_mx = ev->move.x;
+    ui->last_my = ev->move.y;
+    gui_split_move(ui, n, ev->move.x, ev->move.y);
+    return true;
+}
+
+void gui_ui_rebind(struct gui_ui *ui)
+{
+    ui->layout_dirty = true;
+    gui_split_sync(ui);
+    (void)guisp_focus_target(ui, open_dialog(ui->tree));
+    if (gui_tree_find(ui->tree, ui->hover) < 0) ui->hover[0] = 0;
+    if (gui_tree_find(ui->tree, ui->pressed) < 0) ui->pressed[0] = 0;
+}
+
+bool gui_ui_context_press(const struct gui_ui *ui, const struct gui_event *ev, const char *id)
+{
+    if (!ui || !ev || !id || ev->type != GUI_EV_MOUSE_BUTTON || ev->button.button != 2 || !ev->button.down)
+        return false;
+    const struct gui_tree *t = ui->tree;
+    int at = gui_tree_find(t, id);
+    return at >= 0 && open_dialog(t) < 0 &&
+           guisp_available(t, (uint16_t)at, -1) &&
+           guisp_pointer_path(t, (uint16_t)at, ev->button.x, ev->button.y) &&
+           gui_rect_contains(t->nodes[at].frame, ev->button.x, ev->button.y);
+}
+
 static int hit_test(const struct gui_ui *ui, int32_t x, int32_t y)
 {
     const struct gui_tree *t = ui->tree;
     int dialog = open_dialog(t), found = -1;
     for (uint16_t i = 0; i < t->count; i++) {
-        const struct gui_node *n = &t->nodes[i];
-        if (!interactive(n) || !gui_rect_contains(n->frame, x, y)) continue;
-        if (!node_visible(t, i) || !in_scope(t, i, dialog)) continue;
-        found = i;
+        if (guisp_available(t, i, dialog) && guisp_pointer_target(ui, i, x, y))
+            found = i;
     }
     return found;
 }
@@ -189,8 +280,7 @@ static void focus_step(struct gui_ui *ui, bool back)
     for (int k = 1; k <= count; k++) {
         int i = back ? (cur < 0 ? count - k : ((cur - k) % count + count) % count)
                      : (cur < 0 ? k - 1 : (cur + k) % count);
-        if (interactive(&t->nodes[i]) && node_visible(t, (uint16_t)i) &&
-            in_scope(t, (uint16_t)i, dialog)) {
+        if (interactive(&t->nodes[i]) && guisp_available(t, (uint16_t)i, dialog)) {
             pick = i;
             break;
         }
@@ -213,8 +303,18 @@ static bool fire_default(struct gui_ui *ui, struct gui_action *out)
     int dialog = open_dialog(t);
     for (uint16_t i = 0; i < t->count; i++)
         if (t->nodes[i].kind == GUI_BUTTON && (t->nodes[i].flags & GUI_F_DEFAULT) &&
-            interactive(&t->nodes[i]) && node_visible(t, i) && in_scope(t, i, dialog))
+            interactive(&t->nodes[i]) && guisp_available(t, i, dialog))
             return fire(&t->nodes[i], out);
+    return false;
+}
+
+static bool guisp_text_key(struct gui_ui *ui, const struct gui_event *ev,
+                           const struct gui_node *n)
+{
+    if (ev->key.key == GUI_KEY_C && (ev->mods & GUI_MOD_CTRL) && ui->win) {
+        const char *s = n->bind[0] ? gui_ui_get(ui, n->bind) : gui_tree_text(ui->tree, n);
+        gui_clipboard_set_text(ui->win, s, strlen(s));
+    }
     return false;
 }
 
@@ -231,11 +331,7 @@ static bool key_on_focus(struct gui_ui *ui, const struct gui_event *ev, struct g
     case GUI_TABLE:
         return gui_ui_table_key(ui, n, ev, out);
     case GUI_TEXT:
-        if (k == GUI_KEY_C && (ev->mods & GUI_MOD_CTRL) && ui->win) {
-            const char *s = n->bind[0] ? gui_ui_get(ui, n->bind) : gui_tree_text(ui->tree, n);
-            gui_clipboard_set_text(ui->win, s, strlen(s));
-        }
-        return false;
+        return guisp_text_key(ui, ev, n);
     default: return false;
     }
 }
@@ -250,8 +346,8 @@ static bool on_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_act
     }
     int dialog = open_dialog(ui->tree);
     if (k == GUI_KEY_ESCAPE && dialog >= 0) return fire(&ui->tree->nodes[dialog], out);
-    int f = gui_tree_find(ui->tree, ui->focus);
-    if (f >= 0 && in_scope(ui->tree, (uint16_t)f, dialog)) {
+    int f = guisp_focus_target(ui, dialog);
+    if (f >= 0) {
         ui->kbd_focus = true;
         if (key_on_focus(ui, ev, &ui->tree->nodes[f], out)) return true;
         if (ui->tree->nodes[f].kind != GUI_BUTTON || k != GUI_KEY_ENTER) return false;
@@ -288,6 +384,40 @@ static bool on_right_button(struct gui_ui *ui, const struct gui_event *ev, struc
     return gui_ui_table_menu(ui, n, ev->button.x, ev->button.y, out);
 }
 
+static bool guisp_primary_down(struct gui_ui *ui, const struct gui_event *ev,
+                                struct gui_action *out, int h)
+{
+    if (h < 0) {
+        int dialog = open_dialog(ui->tree);
+        if (dialog < 0) set_focus(ui, "", false);
+        else if (gui_ui_is_popup(&ui->tree->nodes[dialog])) return fire(&ui->tree->nodes[dialog], out);
+        return false;
+    }
+    struct gui_node *n = &ui->tree->nodes[h];
+    if (n->kind == GUI_SPLIT) {
+        (void)gui_split_start(ui, n, ev->button.x, ev->button.y);
+        return false;
+    }
+    set_focus(ui, n->id, false);
+    snprintf(ui->pressed, sizeof(ui->pressed), "%s", n->id);
+    gui_ui_mark_rect(ui, n->frame);
+    if (n->kind == GUI_INPUT) {
+        gui_ui_input_click(ui, n, ev->button.x, (ev->mods & GUI_MOD_SHIFT) != 0);
+        if (ev->button.clicks >= 2) {
+            struct gui_event all = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL,
+                                     .key = { GUI_KEY_A, 0, true, false } };
+            (void)gui_ui_text_key(ui, &all, n);
+        }
+    }
+    if (n->kind == GUI_TABLE) {
+        out->row = ev->button.clicks >= 2 ? -2 : -1; /* -2 asks the table for "<bind>.open" */
+        bool fired = gui_ui_table_click(ui, n, ev->button.x, ev->button.y, out);
+        if (!fired) out->row = -1;
+        return fired;
+    }
+    return false;
+}
+
 static bool on_button(struct gui_ui *ui, const struct gui_event *ev, struct gui_action *out)
 {
     ui->last_mx = ev->button.x;
@@ -295,33 +425,7 @@ static bool on_button(struct gui_ui *ui, const struct gui_event *ev, struct gui_
     if (ev->button.button == 2) return on_right_button(ui, ev, out);
     if (ev->button.button != 1) return false;
     int h = hit_test(ui, ev->button.x, ev->button.y);
-    if (ev->button.down) {
-        if (h < 0) {
-            int dialog = open_dialog(ui->tree);
-            if (dialog < 0) set_focus(ui, "", false);
-            else if (gui_ui_is_popup(&ui->tree->nodes[dialog])) return fire(&ui->tree->nodes[dialog], out);
-            return false;
-        }
-        struct gui_node *n = &ui->tree->nodes[h];
-        set_focus(ui, n->id, false);
-        snprintf(ui->pressed, sizeof(ui->pressed), "%s", n->id);
-        gui_ui_mark_rect(ui, n->frame);
-        if (n->kind == GUI_INPUT) {
-            gui_ui_input_click(ui, n, ev->button.x, (ev->mods & GUI_MOD_SHIFT) != 0);
-            if (ev->button.clicks >= 2) {
-                struct gui_event all = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL,
-                                         .key = { GUI_KEY_A, 0, true, false } };
-                (void)gui_ui_text_key(ui, &all, n);
-            }
-        }
-        if (n->kind == GUI_TABLE) {
-            out->row = ev->button.clicks >= 2 ? -2 : -1; /* -2 asks the table for "<bind>.open" */
-            bool fired = gui_ui_table_click(ui, n, ev->button.x, ev->button.y, out);
-            if (!fired) out->row = -1;
-            return fired;
-        }
-        return false;
-    }
+    if (ev->button.down) return guisp_primary_down(ui, ev, out, h);
     int p = gui_tree_find(ui->tree, ui->pressed);
     ui->pressed[0] = 0;
     if (p < 0) return false;
@@ -329,19 +433,24 @@ static bool on_button(struct gui_ui *ui, const struct gui_event *ev, struct gui_
     return h == p && ui->tree->nodes[p].kind == GUI_BUTTON && fire(&ui->tree->nodes[p], out);
 }
 
+static bool guisp_text_event(struct gui_ui *ui, const struct gui_event *ev)
+{
+    int f = guisp_focus_target(ui, open_dialog(ui->tree));
+    if (f >= 0 && ui->tree->nodes[f].kind == GUI_INPUT &&
+        !(ev->mods & GUI_MOD_CTRL))
+        (void)gui_ui_text_insert(ui, &ui->tree->nodes[f], ev->text.codepoint);
+    return false;
+}
+
 bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev, struct gui_action *out)
 {
     memset(out, 0, sizeof(*out));
     out->row = -1;
+    if (ui->layout_dirty) gui_ui_layout(ui, ui->w, ui->h);
+    if (guisp_capture_event(ui, ev)) return false;
     switch (ev->type) {
     case GUI_EV_KEY: return on_key(ui, ev, out);
-    case GUI_EV_TEXT: {
-        int f = gui_tree_find(ui->tree, ui->focus);
-        if (f >= 0 && ui->tree->nodes[f].kind == GUI_INPUT &&
-            !(ev->mods & GUI_MOD_CTRL))
-            (void)gui_ui_text_insert(ui, &ui->tree->nodes[f], ev->text.codepoint);
-        return false;
-    }
+    case GUI_EV_TEXT: return guisp_text_event(ui, ev);
     case GUI_EV_MOUSE_MOVE: on_move(ui, ev->move.x, ev->move.y); return false;
     case GUI_EV_MOUSE_BUTTON: return on_button(ui, ev, out);
     case GUI_EV_MOUSE_WHEEL: {

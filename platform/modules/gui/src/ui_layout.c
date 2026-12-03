@@ -24,7 +24,11 @@ bool gui_ui_table_row_rect(struct gui_ui *ui, const struct gui_node *n, int64_t 
 
 int32_t gui_px(const struct gui_ui *ui, int32_t logical)
 {
-    return (int32_t)lroundf((float)logical * ui->scale);
+    if (!(ui->scale > 0) || !isfinite(ui->scale)) return 0;
+    double value = (double)logical * (double)ui->scale;
+    if (value >= INT32_MAX) return INT32_MAX;
+    if (value <= INT32_MIN) return INT32_MIN;
+    return (int32_t)round(value);
 }
 
 int32_t gui_ui_text_px(const struct gui_ui *ui, enum gui_style st)
@@ -281,10 +285,42 @@ static void measure_box(struct gui_ui *ui, struct gui_node *n, int32_t avail_w)
     n->nat_h = 2 * pad + (col ? main_sum : cross_max);
 }
 
+static int32_t guisp_natural(int64_t content, int32_t pad)
+{
+    int64_t value = content + 2 * (int64_t)pad;
+    if (value <= 0) return 0;
+    return value > INT32_MAX ? INT32_MAX : (int32_t)value;
+}
+
+static void guisp_measure(struct gui_ui *ui, struct gui_node *n, int32_t width)
+{
+    struct gui_split_parts p = gui_split_geometry(ui, n, (struct gui_rect){0, 0, width, 0});
+    int64_t main = 0, cross = 0;
+    unsigned count = 0;
+    bool row = n->dir == GUI_ROW;
+    unsigned cursor = 0, k;
+    uint16_t child;
+    while (gui_split_next(ui->tree, n, &cursor, &k, &child)) {
+        struct gui_node *ch = &ui->tree->nodes[child];
+        if (!visible(ch)) continue;
+        measure(ui, child, p.pane[k].w);
+        main += row ? ch->nat_w : ch->nat_h;
+        int32_t size = row ? ch->nat_h : ch->nat_w;
+        if (cross < size) cross = size;
+        ++count;
+    }
+    if (count == 2) main += gui_px(ui, 6);
+    int32_t pad = n->pad > 0 ? gui_px(ui, n->pad) : 0;
+    n->nat_w = guisp_natural(row ? main : cross, pad);
+    n->nat_h = guisp_natural(row ? cross : main, pad);
+}
+
 static void measure(struct gui_ui *ui, uint16_t i, int32_t avail_w)
 {
     struct gui_node *n = &ui->tree->nodes[i];
-    if (n->kind == GUI_BOX || n->kind == GUI_DIALOG) measure_box(ui, n, avail_w);
+    if (n->kind == GUI_SPLIT) guisp_measure(ui, n, avail_w);
+    else if (n->kind == GUI_BOX || n->kind == GUI_DIALOG || n->kind == GUI_TABS)
+        measure_box(ui, n, avail_w);
     else measure_leaf(ui, n, avail_w);
     if (n->w && n->kind != GUI_INPUT && n->kind != GUI_TABLE) n->nat_w = gui_px(ui, n->w);
     if (n->h && n->kind != GUI_TABLE) n->nat_h = gui_px(ui, n->h);
@@ -374,7 +410,17 @@ static void arrange(struct gui_ui *ui, uint16_t i, struct gui_rect fr)
 {
     struct gui_node *n = &ui->tree->nodes[i];
     n->frame = fr;
-    if (n->kind == GUI_BOX) arrange_children(ui, n, fr, 0);
+    if (n->kind == GUI_BOX || n->kind == GUI_TABS) arrange_children(ui, n, fr, 0);
+    if (n->kind == GUI_SPLIT) {
+        struct gui_split_parts p = gui_split_geometry(ui, n, fr);
+        unsigned cursor = 0, k;
+        uint16_t child;
+        while (gui_split_next(ui->tree, n, &cursor, &k, &child)) {
+            struct gui_node *ch = &ui->tree->nodes[child];
+            ch->frame = p.pane[k];
+            if (visible(ch)) arrange(ui, child, p.pane[k]);
+        }
+    }
 }
 
 /* ---- dialogs and drop-down popups ---- */
@@ -443,7 +489,7 @@ static void layout_dialogs(struct gui_ui *ui, uint16_t i)
     for (uint16_t c = t->nodes[i].first; c != GUI_NONE; c = t->nodes[c].next) {
         if (t->nodes[c].flags & GUI_F_HIDDEN) continue;
         if (t->nodes[c].kind == GUI_DIALOG) layout_dialog(ui, c);
-        else if (t->nodes[c].kind == GUI_BOX) layout_dialogs(ui, c);
+        else if (t->nodes[c].first != GUI_NONE) layout_dialogs(ui, c);
     }
 }
 
@@ -452,10 +498,12 @@ void gui_ui_layout(struct gui_ui *ui, int32_t w, int32_t h)
     struct gui_tree *t = ui->tree;
     ui->w = w;
     ui->h = h;
-    if (t->root == GUI_NONE) return;
+    gui_split_sync(ui);
+    if (t->root == GUI_NONE) { gui_split_revalidate(ui); return; }
     measure(ui, t->root, w);
     arrange(ui, t->root, (struct gui_rect){ 0, 0, w, h });
     layout_dialogs(ui, t->root);
+    gui_split_revalidate(ui);
     ui->layout_dirty = false;
     ui->dirty[0] = (struct gui_rect){ 0, 0, w, h };
     ui->ndirty = 1; /* a relayout repaints and presents everything */

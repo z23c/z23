@@ -26,9 +26,10 @@
 enum gui_kind {
     GUI_BOX, GUI_TEXT, GUI_BUTTON, GUI_INPUT, GUI_TABLE, GUI_PROGRESS,
     GUI_QR,
-    GUI_TABS, /* reserved: nav rail is built from buttons in M1 */
+    GUI_TABS, /* native action-emitting tab strip */
     GUI_SPACER, GUI_DIALOG,
-    GUI_MENU  /* reserved: context menus land with the Activity screen */
+    GUI_MENU, /* reserved: context menus land with the Activity screen */
+    GUI_SPLIT
 };
 
 /* Closed style vocabulary; markup may only name these tokens. */
@@ -190,8 +191,28 @@ struct gui_table_state {
     int64_t wheel_milli; /* leftover thousandths of a row */
 };
 
+#define GUI_MAX_SPLITS 8u
+#define GUI_SPLIT_INK UINT32_C(0xb8bec7)
+
+struct gui_split_state {
+    char id[GUI_ID_MAX];
+    uint16_t permille;
+};
+
+struct gui_split_parts {
+    struct gui_rect pane[2], divider;
+};
+
+void gui_split(struct gui_tree *t, const char *id, enum gui_dir dir);
+void gui_tabs(struct gui_tree *t, const char *id);
+void gui_tab(struct gui_tree *t, const char *id, const char *label,
+             const char *action, bool selected);
+
 struct gui_ui {
     struct gui_tree *tree;
+    struct gui_split_state splits[GUI_MAX_SPLITS];
+    uint8_t split_capture; /* slot + 1 */
+    int32_t split_grab;
     struct gui_data data;
     struct gui_input_state inputs[GUI_MAX_INPUTS];
     struct gui_table_state tables_st[4];
@@ -208,6 +229,20 @@ struct gui_ui {
     uint64_t toast_until_ns;
     int32_t last_mx, last_my;
 };
+
+void gui_split_sync(struct gui_ui *ui);
+int gui_split_lookup(const struct gui_ui *ui, const char *id);
+struct gui_split_parts gui_split_geometry(const struct gui_ui *ui,
+                                          const struct gui_node *n,
+                                          struct gui_rect frame);
+bool gui_split_start(struct gui_ui *ui, const struct gui_node *n,
+                     int32_t x, int32_t y);
+void gui_split_move(struct gui_ui *ui, const struct gui_node *n,
+                    int32_t x, int32_t y);
+bool gui_node_visible(const struct gui_tree *t, uint16_t i);
+void gui_split_revalidate(struct gui_ui *ui);
+bool gui_split_next(const struct gui_tree *t, const struct gui_node *n,
+                    unsigned *cursor, unsigned *pane, uint16_t *child);
 
 struct gui_ui *gui_ui_new(struct gui_tree *tree);
 void gui_ui_free(struct gui_ui *ui);

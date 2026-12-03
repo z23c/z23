@@ -419,7 +419,7 @@ void gui_ui_input_paint(struct gui_ui *ui, struct gui_surface *s, struct gui_nod
     gui_fill_round_rect(s, n->frame, rad, focused ? ACCENT : c.th->border);
     gui_fill_round_rect(s, (struct gui_rect){ n->frame.x + 1, n->frame.y + 1, n->frame.w - 2,
                         n->frame.h - 2 }, rad > 0 ? rad - 1 : 0, c.th->bg);
-    gui_clip_push(s, c.inner);
+    if (!gui_clip_push(s, c.inner)) return;
     if (!c.len)
         gui_text_draw(s, c.th->font, c.px, c.inner.x, c.inner.y + c.asc, gui_tree_text(ui->tree, n),
                       n->text_len, gui_rgb(0x8a, 0x92, 0xa0));

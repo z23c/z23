@@ -199,7 +199,7 @@ endif
 # can be shown to draw identical pixels: make z23-wallet-release-goldens. Each
 # test_gui*.c / test_z23wallet*.c that defines its own test_<name>() entry runs.
 Z23WALLET_GOLDEN_DIR := $(Z23WALLET_OBJ_DIR)/goldens
-Z23WALLET_GOLDEN_SRCS := $(sort $(wildcard tests/harness/src/test_gui.c tests/harness/src/test_z23wallet*.c)) \
+Z23WALLET_GOLDEN_SRCS := $(sort $(wildcard tests/harness/src/test_gui.c tests/harness/src/test_gui_split.c tests/harness/src/test_z23wallet*.c)) \
 	tests/harness/src/z23wallet_mock_node.c
 Z23WALLET_GOLDEN_OBJS := $(patsubst tests/harness/src/%.c,$(Z23WALLET_GOLDEN_DIR)/%.o,$(Z23WALLET_GOLDEN_SRCS)) \
 	$(Z23WALLET_GOLDEN_DIR)/main.o

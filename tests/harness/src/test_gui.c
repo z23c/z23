@@ -651,6 +651,8 @@ static void test_draw_gallery(void)
  * GDI counts source rows from the bottom, so a partial present of rows y..y+h-1
  * must start at fb_h - y - h. The review probe showed rows 467..503 on screen
  * where 22..58 were asked for when ySrc was y. */
+bool gui_split_mirrored_rows(void);
+bool gui_split_pool_intact(const struct gui_ui *ui);
 static void test_present_geometry(void)
 {
     struct gui_rect full = { 0, 0, 320, 200 }, mid = { 20, 20, 60, 40 }, top = { 0, 0, 10, 10 },
@@ -659,12 +661,7 @@ static void test_present_geometry(void)
     CHECK("a middle rectangle starts at fb_h - y - h", gui_dib_src_y(200, &mid) == 140);
     CHECK("the top rows are the last source rows", gui_dib_src_y(200, &top) == 190);
     CHECK("the bottom rows are the first source rows", gui_dib_src_y(200, &bot) == 0);
-    bool mirrored_ok = true;
-    for (int32_t y = 0; y < 200; y += 7) { /* the last row asked for, counted from the bottom */
-        struct gui_rect r = { 0, y, 4, 200 - y };
-        mirrored_ok = mirrored_ok && gui_dib_src_y(200, &r) == 0 &&
-                      gui_dib_src_y(200, &(struct gui_rect){ 0, y, 4, 1 }) == 199 - y;
-    }
+    bool mirrored_ok = gui_split_mirrored_rows();
     CHECK("source rows mirror the top-down rows over the whole frame", mirrored_ok);
 
     struct gui_rect r = { -5, -5, 20, 20 };
@@ -709,13 +706,7 @@ static void test_data_pool_exact(void)
     CHECK("the new key is stored after compaction", set_empty && !strcmp(gui_ui_get(ui, "extra.empty"), ""));
     CHECK("another new key with a value fits", gui_ui_set(ui, "extra.v", "v") && !strcmp(gui_ui_get(ui, "extra.v"), "v") &&
           ui->data.used <= GUI_DATA_BYTES);
-    bool intact = true;
-    for (int i = 0; i < 8; i++) {
-        char key[16];
-        snprintf(key, sizeof(key), "fill.%d", i);
-        const char *g = gui_ui_get(ui, key);
-        intact = intact && g[0] == 'a' + i && strlen(g) == (i < 7 ? 4096u : 4080u);
-    }
+    bool intact = gui_split_pool_intact(ui);
     CHECK("the older values survive compaction", intact);
     memset(val, 'z', 4096);
     val[4096] = 0;
@@ -1357,10 +1348,12 @@ static void test_cocoa_fullscreen_wide(void)
 #endif
 }
 
+int gui_split_tests(void);
 int test_gui(void)
 {
     printf("\n=== gui ===\n");
     g_fail = 0;
+    g_fail += gui_split_tests();
     test_wheel_notch();
     test_wheel_small();
     test_cocoa_auto();

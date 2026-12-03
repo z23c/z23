@@ -191,7 +191,11 @@ static void button_hot(enum gui_style st, bool pressed, struct gui_theme_entry *
 static void button_state(struct gui_ui *ui, const struct gui_node *n, struct gui_theme_entry *th)
 {
     bool pressed = is_id(ui->pressed, n), hover = is_id(ui->hover, n);
-    if (n->flags & GUI_F_DISABLED) button_disabled(n, th);
+    if (n->flags & GUI_F_DISABLED) {
+        button_disabled(n, th);
+        if (n->parent != GUI_NONE && ui->tree->nodes[n->parent].kind == GUI_TABS)
+            th->fg = GUI_SPLIT_INK;
+    }
     else if (pressed || hover) button_hot(n->style, pressed, th);
 }
 
@@ -339,17 +343,38 @@ static void paint_box_panel(struct gui_ui *ui, struct gui_surface *s, const stru
 
 static void paint_node(struct gui_ui *ui, struct gui_surface *s, uint16_t i);
 
+static void guisp_paint(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
+{
+    struct gui_split_parts p = gui_split_geometry(ui, n, n->frame);
+    unsigned cursor = 0, k;
+    uint16_t child;
+    while (gui_split_next(ui->tree, n, &cursor, &k, &child)) {
+        if (p.pane[k].w <= 0 || p.pane[k].h <= 0) continue;
+        if (!gui_clip_push(s, p.pane[k])) continue;
+        paint_node(ui, s, child);
+        gui_clip_pop(s);
+    }
+    gui_fill_rect(s, p.divider, GUI_SPLIT_INK);
+}
+
 static void paint_box(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
 {
     paint_box_panel(ui, s, n);
     for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) paint_node(ui, s, c);
 }
 
+static bool paint_node_visible(const struct gui_surface *s, const struct gui_node *n)
+{
+    return !(n->flags & GUI_F_HIDDEN) && n->kind != GUI_DIALOG &&
+           gui_rect_intersect(n->frame, s->clip, NULL);
+}
+
 static void paint_node(struct gui_ui *ui, struct gui_surface *s, uint16_t i)
 {
     struct gui_node *n = &ui->tree->nodes[i];
-    if ((n->flags & GUI_F_HIDDEN) || n->kind == GUI_DIALOG) return;
-    if (!gui_rect_intersect(n->frame, s->clip, NULL)) return;
+    if (!paint_node_visible(s, n)) return;
+    if (n->kind == GUI_SPLIT) { guisp_paint(ui, s, n); return; }
+    if (n->kind == GUI_TABS) { paint_box(ui, s, n); return; }
     switch (n->kind) {
     case GUI_BOX: paint_box(ui, s, n); break;
     case GUI_TEXT: paint_text(ui, s, n); break;
@@ -407,7 +432,7 @@ static void paint_all(struct gui_ui *ui, struct gui_surface *s)
     if (t->root == GUI_NONE) return;
     paint_node(ui, s, t->root);
     for (uint16_t i = 0; i < t->count; i++)
-        if (t->nodes[i].kind == GUI_DIALOG && !(t->nodes[i].flags & GUI_F_HIDDEN))
+        if (t->nodes[i].kind == GUI_DIALOG && gui_node_visible(t, i))
             paint_dialog(ui, s, i);
     paint_toast(ui, s);
 }
@@ -416,7 +441,7 @@ void gui_ui_paint(struct gui_ui *ui, struct gui_surface *s,
                   const struct gui_rect *dirty, size_t n)
 {
     if (n == 0) {
-        gui_clip_push(s, (struct gui_rect){ 0, 0, s->w, s->h });
+        if (!gui_clip_push(s, (struct gui_rect){0, 0, s->w, s->h})) return;
         paint_all(ui, s);
         gui_clip_pop(s);
         return;
