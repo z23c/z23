@@ -8,6 +8,7 @@
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -947,4 +948,234 @@ enum mesh_capability_proto_error mesh_capability_frame_v1_decode(
     if (error != MESH_CAPABILITY_PROTO_OK)
         memset(out, 0, sizeof(*out));
     return error;
+}
+
+static const char capability_pq_domain[] = "z23.mesh.capability.pq.v1";
+static const uint8_t capability_pq_header[8] = {'Z', 'C', 'P', 'Q', 1, 0, 1, 0};
+
+struct capability_pq_range {
+    const void *bytes;
+    size_t size;
+};
+
+/* Subtract addresses in order, avoiding overflowing end-address arithmetic. */
+static bool capability_pq_overlap(struct capability_pq_range a,
+                                  struct capability_pq_range b)
+{
+    if (!a.bytes || !a.size || !b.bytes || !b.size)
+        return false;
+    uintptr_t ap = (uintptr_t)a.bytes, bp = (uintptr_t)b.bytes;
+    return ap <= bp ? bp - ap < a.size : ap - bp < b.size;
+}
+
+static bool capability_pq_aliases(const struct capability_pq_range outputs[2],
+                                  const struct capability_pq_range *inputs,
+                                  size_t count)
+{
+    if (capability_pq_overlap(outputs[0], outputs[1]))
+        return true;
+    for (size_t i = 0; i < count; ++i)
+        for (size_t j = 0; j < 2; ++j)
+            if (capability_pq_overlap(outputs[j], inputs[i]))
+                return true;
+    return false;
+}
+
+static bool capability_pq_component_byte(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '.';
+}
+
+static bool capability_pq_target_valid(const char target[64])
+{
+    size_t length = 0, separators = 0, component = 0;
+    while (length < MESH_CAPABILITY_PQ_TARGET_BYTES && target[length]) {
+        unsigned char c = (unsigned char)target[length++];
+        if (c == '-') {
+            if (!component)
+                return false;
+            ++separators;
+            component = 0;
+        } else {
+            if (!capability_pq_component_byte(c))
+                return false;
+            ++component;
+        }
+    }
+    if (length == MESH_CAPABILITY_PQ_TARGET_BYTES || !component || separators < 2)
+        return false;
+    return zcl_bytes_all_zero((const uint8_t *)target + length,
+                              MESH_CAPABILITY_PQ_TARGET_BYTES - length);
+}
+
+static enum mesh_capability_proto_error capability_pq_limits(
+    const struct mesh_capability_pq *cap)
+{
+    if (!cap->slots || cap->slots > MESH_CAPABILITY_MAX_CONCURRENCY)
+        return MESH_CAPABILITY_PROTO_LIMIT;
+    if (!cap->roles || (cap->roles & ~MESH_CAPABILITY_PQ_ROLE_KNOWN))
+        return MESH_CAPABILITY_PROTO_FIELD;
+    if (!cap->target_count || cap->target_count > MESH_CAPABILITY_PQ_TARGET_MAX)
+        return MESH_CAPABILITY_PROTO_LIMIT;
+    return MESH_CAPABILITY_PROTO_OK;
+}
+
+static enum mesh_capability_proto_error capability_pq_shape(
+    const struct mesh_capability_pq *cap)
+{
+    enum mesh_capability_proto_error error = capability_pq_limits(cap);
+    if (error != MESH_CAPABILITY_PROTO_OK)
+        return error;
+    for (size_t i = 0; i < cap->target_count; ++i) {
+        if (!capability_pq_target_valid(cap->targets[i]))
+            return MESH_CAPABILITY_PROTO_FIELD;
+        if (i && memcmp(cap->targets[i - 1], cap->targets[i],
+                         MESH_CAPABILITY_PQ_TARGET_BYTES) >= 0)
+            return MESH_CAPABILITY_PROTO_FIELD;
+    }
+    size_t unused = MESH_CAPABILITY_PQ_TARGET_MAX - cap->target_count;
+    if (unused && !zcl_bytes_all_zero(
+            (const uint8_t *)cap->targets[cap->target_count],
+            unused * MESH_CAPABILITY_PQ_TARGET_BYTES))
+        return MESH_CAPABILITY_PROTO_FIELD;
+    return MESH_CAPABILITY_PROTO_OK;
+}
+
+static void capability_pq_payload(const struct mesh_capability_pq *cap,
+    const uint8_t pk[48], uint64_t issued, uint64_t expires, uint8_t wire[600])
+{
+    memset(wire, 0, MESH_CAPABILITY_PQ_PAYLOAD_BYTES);
+    memcpy(wire, capability_pq_header, sizeof(capability_pq_header));
+    zcl_write_u64_le(wire + 8, issued);
+    zcl_write_u64_le(wire + 16, expires);
+    zcl_write_u32_le(wire + 24, cap->slots);
+    zcl_write_u32_le(wire + 28, cap->roles);
+    wire[32] = cap->target_count;
+    memcpy(wire + 40, cap->targets, sizeof(cap->targets));
+    memcpy(wire + 552, pk, MESH_CAPABILITY_PQ_PK_BYTES);
+}
+
+static enum mesh_capability_proto_error capability_pq_sign_buffers(
+    const struct mesh_capability_pq *cap, const uint8_t pk[48],
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (!cap || !pk || !sk || !out || !out_len)
+        return MESH_CAPABILITY_PROTO_NULL;
+    const struct capability_pq_range outputs[] = {
+        {out, out_cap}, {out_len, sizeof(*out_len)},
+    };
+    const struct capability_pq_range inputs[] = {
+        {cap, sizeof(*cap)}, {pk, 48}, {sk, 96},
+    };
+    if (capability_pq_aliases(outputs, inputs, 3))
+        return MESH_CAPABILITY_PROTO_FIELD;
+    if (out_cap < MESH_CAPABILITY_PQ_WIRE_BYTES)
+        return MESH_CAPABILITY_PROTO_SIZE;
+    return MESH_CAPABILITY_PROTO_OK;
+}
+
+enum mesh_capability_proto_error mesh_capability_pq_sign(
+    const struct mesh_capability_pq *cap, const uint8_t pk[48],
+    const uint8_t sk[96], uint64_t issued_at, uint64_t expires_at,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    enum mesh_capability_proto_error error = capability_pq_sign_buffers(
+        cap, pk, sk, out, out_cap, out_len);
+    if (error != MESH_CAPABILITY_PROTO_OK)
+        return error;
+    error = capability_pq_shape(cap);
+    if (error != MESH_CAPABILITY_PROTO_OK)
+        return error;
+    if (issued_at > expires_at)
+        return MESH_CAPABILITY_PROTO_TIME;
+    if (!zcl_bytes_any_set(pk, 48) || memcmp(pk, sk + 48, 48) != 0)
+        return MESH_CAPABILITY_PROTO_KEY_MISMATCH;
+    uint8_t wire[MESH_CAPABILITY_PQ_WIRE_BYTES];
+    capability_pq_payload(cap, pk, issued_at, expires_at, wire);
+    size_t sig_len = 0;
+    bool signed_ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        capability_pq_domain, wire, MESH_CAPABILITY_PQ_PAYLOAD_BYTES, sk, 96,
+        wire + MESH_CAPABILITY_PQ_PAYLOAD_BYTES,
+        MESH_CAPABILITY_PQ_SIGNATURE_BYTES, &sig_len);
+    if (signed_ok && sig_len == MESH_CAPABILITY_PQ_SIGNATURE_BYTES)
+        signed_ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            capability_pq_domain, wire, MESH_CAPABILITY_PQ_PAYLOAD_BYTES,
+            pk, 48, wire + MESH_CAPABILITY_PQ_PAYLOAD_BYTES, sig_len);
+    else
+        signed_ok = false;
+    if (signed_ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return signed_ok ? MESH_CAPABILITY_PROTO_OK : MESH_CAPABILITY_PROTO_SIGNATURE;
+}
+
+static enum mesh_capability_proto_error capability_pq_decode(
+    const uint8_t *wire, uint64_t now_unix, struct mesh_capability_pq *cap)
+{
+    if (memcmp(wire, capability_pq_header, 4) != 0)
+        return MESH_CAPABILITY_PROTO_MAGIC;
+    if (zcl_read_u16_le(wire + 4) != 1)
+        return MESH_CAPABILITY_PROTO_VERSION_INVALID;
+    if (wire[6] != 1 || wire[7] || !zcl_bytes_all_zero(wire + 33, 7))
+        return MESH_CAPABILITY_PROTO_FLAGS;
+    uint64_t issued = zcl_read_u64_le(wire + 8);
+    uint64_t expires = zcl_read_u64_le(wire + 16);
+    if (issued > expires || now_unix < issued || now_unix > expires)
+        return MESH_CAPABILITY_PROTO_TIME;
+    cap->slots = zcl_read_u32_le(wire + 24);
+    cap->roles = zcl_read_u32_le(wire + 28);
+    cap->target_count = wire[32];
+    memcpy(cap->targets, wire + 40, sizeof(cap->targets));
+    return capability_pq_shape(cap);
+}
+
+static enum mesh_capability_proto_error capability_pq_verify_buffers(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_pk_opt[48], struct mesh_capability_pq *cap_out,
+    uint8_t signer_pk_out[48])
+{
+    if (!wire || !cap_out || !signer_pk_out)
+        return MESH_CAPABILITY_PROTO_NULL;
+    const struct capability_pq_range outputs[] = {
+        {cap_out, sizeof(*cap_out)}, {signer_pk_out, 48},
+    };
+    const struct capability_pq_range inputs[] = {
+        {wire, wire_len}, {expected_pk_opt, 48},
+    };
+    if (capability_pq_aliases(outputs, inputs, 2))
+        return MESH_CAPABILITY_PROTO_FIELD;
+    if (wire_len != MESH_CAPABILITY_PQ_WIRE_BYTES)
+        return MESH_CAPABILITY_PROTO_SIZE;
+    return MESH_CAPABILITY_PROTO_OK;
+}
+
+enum mesh_capability_proto_error mesh_capability_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now_unix,
+    const uint8_t expected_pk_opt[48], struct mesh_capability_pq *cap_out,
+    uint8_t signer_pk_out[48])
+{
+    enum mesh_capability_proto_error error = capability_pq_verify_buffers(
+        wire, wire_len, expected_pk_opt, cap_out, signer_pk_out);
+    if (error != MESH_CAPABILITY_PROTO_OK)
+        return error;
+    struct mesh_capability_pq cap = {0};
+    error = capability_pq_decode(wire, now_unix, &cap);
+    if (error != MESH_CAPABILITY_PROTO_OK)
+        return error;
+    const uint8_t *pk = wire + 552;
+    if (!zcl_bytes_any_set(pk, 48))
+        return MESH_CAPABILITY_PROTO_KEY_MISMATCH;
+    if (expected_pk_opt && memcmp(pk, expected_pk_opt, 48) != 0)
+        return MESH_CAPABILITY_PROTO_KEY_MISMATCH;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            capability_pq_domain, wire, MESH_CAPABILITY_PQ_PAYLOAD_BYTES,
+            pk, 48, wire + MESH_CAPABILITY_PQ_PAYLOAD_BYTES,
+            MESH_CAPABILITY_PQ_SIGNATURE_BYTES))
+        return MESH_CAPABILITY_PROTO_SIGNATURE;
+    memcpy(cap_out, &cap, sizeof(cap));
+    memcpy(signer_pk_out, pk, 48);
+    return MESH_CAPABILITY_PROTO_OK;
 }

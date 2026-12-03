@@ -4,6 +4,9 @@
 #include "test/test_core.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "session/mesh_capability_proto.h"
@@ -549,6 +552,226 @@ static int signature_and_root_refusal(void)
     return failures;
 }
 
+/* S355 uses real deterministic FIPS 205 fixtures, never transport keys. */
+struct capability_pq_fixture {
+    struct mesh_capability_pq cap;
+    alignas(size_t) uint8_t pk[48], sk[96];
+    alignas(size_t) uint8_t wire[MESH_CAPABILITY_PQ_WIRE_BYTES + 1];
+    size_t len;
+};
+
+static bool capability_pq_fixture_init(struct capability_pq_fixture *f)
+{
+    uint8_t seed[72];
+    memset(f, 0, sizeof(*f));
+    memset(seed, 0x35, sizeof(seed));
+    enum zcl_slhdsa_status status = zcl_slhdsa_keygen_internal(
+        ZCL_SLHDSA_SHAKE_192S, seed, sizeof(seed), f->pk, 48, f->sk, 96);
+    memory_cleanse(seed, sizeof(seed));
+    f->cap.slots = 3;
+    f->cap.roles = 7;
+    f->cap.target_count = 2;
+    memcpy(f->cap.targets[0], "aarch64-linux-gnu", 18);
+    memcpy(f->cap.targets[1], "x86_64-linux-gnu", 17);
+    return status == ZCL_SLHDSA_OK;
+}
+
+static int capability_pq_roundtrip(void)
+{
+    int failures = 0;
+    struct capability_pq_fixture f;
+    TEST_CASE("PQ capability real FIPS205 roundtrip and inclusive freshness") {
+        struct mesh_capability_pq got;
+        uint8_t signer[48], wrong[48];
+        ASSERT(capability_pq_fixture_init(&f));
+        ASSERT_EQ(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len), MESH_CAPABILITY_PROTO_OK);
+        ASSERT_EQ(f.len, MESH_CAPABILITY_PQ_WIRE_BYTES);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 100, f.pk,
+            &got, signer), MESH_CAPABILITY_PROTO_OK);
+        ASSERT_EQ(got.slots, f.cap.slots);
+        ASSERT_EQ(got.roles, f.cap.roles);
+        ASSERT_EQ(got.target_count, f.cap.target_count);
+        ASSERT(memcmp(got.targets, f.cap.targets, sizeof(got.targets)) == 0);
+        ASSERT(memcmp(signer, f.pk, 48) == 0);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 200, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_OK);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 99, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_TIME);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 201, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_TIME);
+        memcpy(wrong, f.pk, 48); wrong[0] ^= 1;
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 150, wrong,
+            &got, signer), MESH_CAPABILITY_PROTO_KEY_MISMATCH);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len - 1, 150, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_SIZE);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len + 1, 150, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_SIZE);
+    } TEST_END
+    memory_cleanse(f.sk, sizeof(f.sk));
+    return failures;
+}
+
+static int capability_pq_tamper(void)
+{
+    int failures = 0;
+    struct capability_pq_fixture f;
+    TEST_CASE("PQ capability binds every payload byte and signature regions") {
+        struct mesh_capability_pq got;
+        uint8_t signer[48];
+        ASSERT(capability_pq_fixture_init(&f));
+        ASSERT_EQ(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len), MESH_CAPABILITY_PROTO_OK);
+        /* Every capability, framing, timestamp and signer byte is bound. */
+        for (size_t i = 0; i < MESH_CAPABILITY_PQ_PAYLOAD_BYTES; i++) {
+            f.wire[i] ^= 1;
+            ASSERT(mesh_capability_pq_verify(f.wire, f.len, 150, NULL,
+                &got, signer) != MESH_CAPABILITY_PROTO_OK);
+            f.wire[i] ^= 1;
+        }
+        const size_t offsets[] = {600, 624, 1000,
+            MESH_CAPABILITY_PQ_WIRE_BYTES - 1};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            f.wire[offsets[i]] ^= 1;
+            ASSERT(mesh_capability_pq_verify(f.wire, f.len, 150, NULL,
+                &got, signer) != MESH_CAPABILITY_PROTO_OK);
+            f.wire[offsets[i]] ^= 1;
+        }
+        size_t sig_len = 0;
+        ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.mesh.other.pq.v1", f.wire, MESH_CAPABILITY_PQ_PAYLOAD_BYTES,
+            f.sk, 96, f.wire + MESH_CAPABILITY_PQ_PAYLOAD_BYTES,
+            MESH_CAPABILITY_PQ_SIGNATURE_BYTES, &sig_len));
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 150, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_SIGNATURE);
+    } TEST_END
+    memory_cleanse(f.sk, sizeof(f.sk));
+    return failures;
+}
+
+static int capability_pq_invalid(void)
+{
+    int failures = 0;
+    struct capability_pq_fixture f;
+    TEST_CASE("PQ capability rejects noncanonical records and aliases") {
+        struct mesh_capability_pq trial;
+        ASSERT(capability_pq_fixture_init(&f));
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 201, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.wire, MESH_CAPABILITY_PQ_WIRE_BYTES - 1, &f.len) != MESH_CAPABILITY_PROTO_OK);
+        uint8_t zero[48] = {0};
+        ASSERT(mesh_capability_pq_sign(&f.cap, zero, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        trial = f.cap; trial.slots = 0;
+        ASSERT(mesh_capability_pq_sign(&trial, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        trial = f.cap; trial.roles = 8;
+        ASSERT(mesh_capability_pq_sign(&trial, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        trial = f.cap; trial.targets[0][63] = 'x';
+        ASSERT(mesh_capability_pq_sign(&trial, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        trial = f.cap; memcpy(trial.targets[1], trial.targets[0], 64);
+        ASSERT(mesh_capability_pq_sign(&trial, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        trial = f.cap; trial.targets[2][0] = 'x';
+        ASSERT(mesh_capability_pq_sign(&trial, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.sk, MESH_CAPABILITY_PQ_WIRE_BYTES, &f.len) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), (size_t *)f.sk) != MESH_CAPABILITY_PROTO_OK);
+    } TEST_END
+    memory_cleanse(f.sk, sizeof(f.sk));
+    return failures;
+}
+
+static int capability_pq_edges(void)
+{
+    int failures = 0;
+    struct capability_pq_fixture f;
+    uint8_t saved[96];
+    TEST_CASE("PQ capability equal times key mismatch and output isolation") {
+        struct mesh_capability_pq got;
+        uint8_t signer[48];
+        ASSERT(capability_pq_fixture_init(&f));
+        memcpy(saved, f.sk, sizeof(saved));
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 0, 0,
+            f.sk, MESH_CAPABILITY_PQ_WIRE_BYTES, &f.len) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(memcmp(saved, f.sk, sizeof(saved)) == 0);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 0, 0,
+            f.wire, sizeof(f.wire), (size_t *)f.sk) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(memcmp(saved, f.sk, sizeof(saved)) == 0);
+        memory_cleanse(saved, sizeof(saved));
+        f.pk[0] ^= 1;
+        ASSERT_EQ(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 0, 0,
+            f.wire, sizeof(f.wire), &f.len), MESH_CAPABILITY_PROTO_KEY_MISMATCH);
+        f.pk[0] ^= 1;
+        ASSERT_EQ(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 0, 0,
+            f.wire, sizeof(f.wire), &f.len), MESH_CAPABILITY_PROTO_OK);
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 0, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_verify(f.wire, f.len, 0, NULL,
+            &got, (uint8_t *)&got) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_verify(f.wire, f.len, 0, NULL,
+            &got, f.wire) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_verify(f.wire, f.len, 0, f.pk,
+            &got, f.pk) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_verify(NULL, f.len, 0, NULL,
+            &got, signer) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_sign(NULL, f.pk, f.sk, 0, 0,
+            f.wire, sizeof(f.wire), &f.len) != MESH_CAPABILITY_PROTO_OK);
+    } TEST_END
+    memory_cleanse(f.sk, sizeof(f.sk));
+    memory_cleanse(saved, sizeof(saved));
+    return failures;
+}
+
+static int capability_pq_atomic(void)
+{
+    int failures = 0;
+    struct capability_pq_fixture f;
+    TEST_CASE("PQ capability failures preserve outputs and refuse partial aliases") {
+        struct mesh_capability_pq got, sentinel;
+        uint8_t signer[48], sentinel_pk[48];
+        ASSERT(capability_pq_fixture_init(&f));
+        memset(f.wire, 0xa5, sizeof(f.wire));
+        f.len = 73;
+        ASSERT_EQ(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 200, 100,
+            f.wire, sizeof(f.wire), &f.len), MESH_CAPABILITY_PROTO_TIME);
+        ASSERT_EQ(f.len, 73u);
+        for (size_t i = 0; i < sizeof(f.wire); i++) ASSERT_EQ(f.wire[i], 0xa5);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            (uint8_t *)&f.cap, MESH_CAPABILITY_PQ_WIRE_BYTES, &f.len) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.pk, MESH_CAPABILITY_PQ_WIRE_BYTES, &f.len) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), (size_t *)f.wire) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT_EQ(mesh_capability_pq_sign(&f.cap, f.pk, f.sk, 100, 200,
+            f.wire, sizeof(f.wire), &f.len), MESH_CAPABILITY_PROTO_OK);
+        memset(&sentinel, 0xa5, sizeof(sentinel));
+        memcpy(&got, &sentinel, sizeof(got));
+        memset(sentinel_pk, 0xa5, sizeof(sentinel_pk));
+        memcpy(signer, sentinel_pk, sizeof(signer));
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 201, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_TIME);
+        ASSERT(memcmp(&got, &sentinel, sizeof(got)) == 0);
+        ASSERT(memcmp(signer, sentinel_pk, sizeof(signer)) == 0);
+        ASSERT(mesh_capability_pq_verify(f.wire, f.len, 150, NULL,
+            (struct mesh_capability_pq *)f.wire, signer) != MESH_CAPABILITY_PROTO_OK);
+        ASSERT(mesh_capability_pq_verify(f.wire, f.len, 150, (uint8_t *)&got,
+            &got, signer) != MESH_CAPABILITY_PROTO_OK);
+        f.wire[f.len - 1] ^= 1;
+        ASSERT_EQ(mesh_capability_pq_verify(f.wire, f.len, 150, NULL,
+            &got, signer), MESH_CAPABILITY_PROTO_SIGNATURE);
+        ASSERT(memcmp(&got, &sentinel, sizeof(got)) == 0);
+        ASSERT(memcmp(signer, sentinel_pk, sizeof(signer)) == 0);
+    } TEST_END
+    memory_cleanse(f.sk, sizeof(f.sk));
+    return failures;
+}
+
 int test_mesh_capability_proto(void)
 {
     int failures = 0;
@@ -559,6 +782,11 @@ int test_mesh_capability_proto(void)
     failures += lifecycle_field_refusal();
     failures += reserved_bytes_refusal();
     failures += signature_and_root_refusal();
+    failures += capability_pq_roundtrip();
+    failures += capability_pq_tamper();
+    failures += capability_pq_invalid();
+    failures += capability_pq_edges();
+    failures += capability_pq_atomic();
     return failures;
 }
 

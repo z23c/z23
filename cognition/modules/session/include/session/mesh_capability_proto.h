@@ -262,4 +262,45 @@ enum mesh_capability_proto_error mesh_capability_frame_v1_decode(
     struct mesh_capability_frame_view_v1 *out, const uint8_t *wire,
     size_t wire_len);
 
+/* Hash-only factory advertisement. This is discovery metadata, not a grant.
+ * Targets are sorted, unique, lowercase triples with zero-filled tails and
+ * unused rows. Each has at least three nonempty '-' separated components;
+ * component bytes are a-z, 0-9, '_' or '.'. */
+#define MESH_CAPABILITY_PQ_TARGET_MAX 8u
+#define MESH_CAPABILITY_PQ_TARGET_BYTES 64u
+#define MESH_CAPABILITY_PQ_PK_BYTES 48u
+#define MESH_CAPABILITY_PQ_SK_BYTES 96u
+#define MESH_CAPABILITY_PQ_SIGNATURE_BYTES 16224u
+#define MESH_CAPABILITY_PQ_PAYLOAD_BYTES 600u
+#define MESH_CAPABILITY_PQ_WIRE_BYTES 16824u
+#define MESH_CAPABILITY_PQ_ROLE_BUILD 1u
+#define MESH_CAPABILITY_PQ_ROLE_TEST 2u
+#define MESH_CAPABILITY_PQ_ROLE_REPRODUCE 4u
+#define MESH_CAPABILITY_PQ_ROLE_KNOWN 7u
+
+struct mesh_capability_pq {
+    uint32_t slots;
+    uint32_t roles;
+    uint8_t target_count;
+    char targets[MESH_CAPABILITY_PQ_TARGET_MAX][MESH_CAPABILITY_PQ_TARGET_BYTES];
+};
+
+/* Fixed canonical wire: ZCPQ, le16 version=1, alg=1, zero reserved byte;
+ * le64 issued@8, expires@16; le32 slots@24, roles@28; count@32;
+ * seven zero reserved bytes@33; target rows@40; signer pk@552; signature@600.
+ * Signature is the SHAKE-192s envelope with domain z23.mesh.capability.pq.v1.
+ * Freshness is inclusive: issued <= now <= expires. Zero times are allowed.
+ * Outputs remain untouched on failure. All outputs must be disjoint from
+ * each other and all inputs (including the entire advertised out capacity).
+ * Aliases return FIELD. The optional pin may be NULL; other pointers may not.
+ */
+enum mesh_capability_proto_error mesh_capability_pq_sign(
+    const struct mesh_capability_pq *cap, const uint8_t pk[48],
+    const uint8_t sk[96], uint64_t issued_at, uint64_t expires_at,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+enum mesh_capability_proto_error mesh_capability_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now_unix,
+    const uint8_t expected_pk_opt[48], struct mesh_capability_pq *cap_out,
+    uint8_t signer_pk_out[48]);
+
 #endif /* ZCL_SESSION_MESH_CAPABILITY_PROTO_H */
