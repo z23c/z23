@@ -7,8 +7,11 @@
 
 static void show(FILE *output, const char *name, const char *text, zurl_span s,
                  bool present) {
-  if (present)
-    fprintf(output, "  %s: %.*s\n", name, (int)s.len, text + s.off);
+  if (present) {
+    fprintf(output, "  %s: ", name);
+    (void)fwrite(text + s.off, 1, s.len, output);
+    fputc('\n', output);
+  }
 }
 
 static int cli_run(int argc, char **argv, FILE *output) {

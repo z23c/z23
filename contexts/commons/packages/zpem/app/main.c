@@ -53,6 +53,53 @@ static uint8_t *read_all(FILE *f, size_t *out_len)
     return finish_input(f, buf, len, out_len);
 }
 
+static int encode_input(const char *label, const uint8_t *data, size_t len, FILE *output)
+{
+    size_t cap = zpem_encoded_len(len, strlen(label));
+    if (!cap) { fprintf(stderr, "zpem: %s\n", zpem_err_str(ZPEM_ERR_RANGE)); return 1; }
+    char *out = malloc(cap);
+    if (!out) return 1;
+    size_t out_len = 0;
+    zpem_err e = zpem_encode(label, strlen(label), data, len, out, cap, &out_len);
+    int status = 0;
+    if (e != ZPEM_OK) {
+        fprintf(stderr, "zpem: %s\n", zpem_err_str(e));
+        status = 1;
+    } else if (fwrite(out, 1, out_len, output) != out_len) {
+        perror("zpem: write output");
+        status = 1;
+    }
+    free(out);
+    return status;
+}
+
+static int decode_input(const uint8_t *data, size_t len, FILE *output)
+{
+    char *scratch = malloc(len ? len : 1);
+    uint8_t *der = malloc(len ? len : 1);
+    if (!scratch || !der) { free(scratch); free(der); return 1; }
+    size_t der_len = 0;
+    zpem_block blk;
+    zpem_err e = zpem_read((const char *)data, len, scratch, len,
+                           der, len, &der_len, &blk);
+    if (e == ZPEM_OK && blk.consumed != len) e = ZPEM_ERR_FORMAT;
+    int status = 0;
+    if (e != ZPEM_OK) {
+        fprintf(stderr, "zpem: %s\n", zpem_err_str(e));
+        status = 1;
+    } else {
+        fprintf(stderr, "zpem: label %.*s, %zu bytes decoded\n",
+                (int)blk.label_len, blk.label, der_len);
+        if (fwrite(der, 1, der_len, output) != der_len) {
+            perror("zpem: write output");
+            status = 1;
+        }
+    }
+    free(scratch);
+    free(der);
+    return status;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2 || (strcmp(argv[1], "encode") != 0 &&
@@ -60,57 +107,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: zpem <encode LABEL|decode>\n");
         return 2;
     }
-
+    bool encode = strcmp(argv[1], "encode") == 0;
+    if ((encode && argc != 3) || (!encode && argc != 2)) {
+        fprintf(stderr, "usage: zpem <encode LABEL|decode>\n");
+        return 2;
+    }
     size_t len = 0;
     uint8_t *data = read_all(stdin, &len);
     if (!data) { perror("zpem: read input"); return 1; }
-
-    if (strcmp(argv[1], "encode") == 0) {
-        if (argc != 3) {
-            fprintf(stderr, "usage: zpem encode LABEL\n");
-            free(data);
-            return 2;
-        }
-        size_t cap = zpem_encoded_len(len, strlen(argv[2]));
-        if (cap == 0) {
-            fprintf(stderr, "zpem: %s\n", zpem_err_str(ZPEM_ERR_RANGE));
-            free(data);
-            return 1;
-        }
-        char *out = malloc(cap);
-        if (!out) { free(data); return 1; }
-        size_t out_len = 0;
-        zpem_err e = zpem_encode(argv[2], strlen(argv[2]), data, len,
-                                 out, cap, &out_len);
-        if (e != ZPEM_OK) {
-            fprintf(stderr, "zpem: %s\n", zpem_err_str(e));
-            free(out);
-            free(data);
-            return 1;
-        }
-        fwrite(out, 1, out_len, stdout);
-        free(out);
-    } else {
-        char *scratch = malloc(len ? len : 1);
-        uint8_t *der = malloc(len ? len : 1);
-        if (!scratch || !der) { free(scratch); free(der); free(data); return 1; }
-        size_t der_len = 0;
-        zpem_block blk;
-        zpem_err e = zpem_read((const char *)data, len, scratch, len,
-                               der, len, &der_len, &blk);
-        if (e != ZPEM_OK) {
-            fprintf(stderr, "zpem: %s\n", zpem_err_str(e));
-            free(scratch);
-            free(der);
-            free(data);
-            return 1;
-        }
-        fprintf(stderr, "zpem: label %.*s, %zu bytes decoded\n",
-                (int)blk.label_len, blk.label, der_len);
-        fwrite(der, 1, der_len, stdout);
-        free(scratch);
-        free(der);
-    }
+    int status = encode ? encode_input(argv[2], data, len, stdout) : decode_input(data, len, stdout);
     free(data);
-    return 0;
+    if (fflush(stdout) != 0) { perror("zpem: write output"); status = 1; }
+    return status;
 }

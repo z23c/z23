@@ -74,7 +74,7 @@ zpem_err zpem_decode(const zpem_block *blk, char *scratch, size_t scratch_cap,
                      uint8_t *der_out, size_t der_cap, size_t *der_len);
 
 /* One-shot convenience: parse the block at pem[0..n) and decode it.
- * On success *consumed (if non-NULL) reports the block's wire bytes. */
+ * On success blk (if non-NULL) reports the block's wire bytes. */
 zpem_err zpem_read(const char *pem, size_t n, char *scratch, size_t scratch_cap,
                    uint8_t *der_out, size_t der_cap, size_t *der_len,
                    zpem_block *blk);

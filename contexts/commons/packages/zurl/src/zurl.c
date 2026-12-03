@@ -23,7 +23,7 @@ static bool is_sub_delim(unsigned char c) {
 
 /* A percent-encoding run at text[i] (must start with '%'). */
 static bool pct_ok(const char *text, size_t len, size_t i) {
-  return i + 2 < len && is_hex((unsigned char)text[i + 1]) &&
+  return i < len && len - i >= 3 && is_hex((unsigned char)text[i + 1]) &&
          is_hex((unsigned char)text[i + 2]);
 }
 
@@ -69,6 +69,89 @@ static bool parse_scheme(const char *text, size_t len, zurl *out, size_t *i) {
   return true;
 }
 
+static bool parse_ipv4(const char *text, size_t host_start, size_t host_end);
+
+/* RFC 3986 IPvFuture: v 1*HEXDIG "." 1*(unreserved / sub-delims / ":"). */
+static bool ipvfuture_tail(const char *text, size_t i, size_t end) {
+  if (i == end) return false;
+  for (; i < end; i++) {
+    unsigned char c = (unsigned char)text[i];
+    if (!is_unreserved(c) && !is_sub_delim(c) && c != ':') return false;
+  }
+  return true;
+}
+
+static bool ipvfuture(const char *text, size_t i, size_t end) {
+  if (i == end || (text[i] != 'v' && text[i] != 'V')) return false;
+  size_t start = ++i;
+  while (i < end && is_hex((unsigned char)text[i])) i++;
+  return i != start && i < end && text[i] == '.' &&
+         ipvfuture_tail(text, i + 1, end);
+}
+
+/* Count 16-bit groups, allowing one :: and a final dotted IPv4 address. */
+static bool ipv6_ipv4(const char *text, size_t start, size_t end) {
+  if (!parse_ipv4(text, start, end)) return false;
+  for (size_t k = start; k < end; k++)
+    if (text[k] == '0' && (k == start || text[k - 1] == '.') &&
+        k + 1 < end && is_digit((unsigned char)text[k + 1])) return false;
+  return true;
+}
+
+static bool ipv6_group(const char *text, size_t start, size_t end,
+                       unsigned *groups) {
+  size_t n = end - start;
+  if (memchr(text + start, '.', n)) {
+    if (!ipv6_ipv4(text, start, end)) return false;
+    *groups += 2;
+    return true;
+  }
+  if (n == 0 || n > 4) return false;
+  for (size_t k = start; k < end; k++)
+    if (!is_hex((unsigned char)text[k])) return false;
+  (*groups)++;
+  return true;
+}
+
+static bool ipv6_separator(const char *text, size_t *i, size_t end,
+                           bool *compressed) {
+  (*i)++;
+  if (*i == end) return false;
+  if (text[*i] == ':') {
+    if (*compressed) return false;
+    *compressed = true;
+    (*i)++;
+  }
+  return true;
+}
+
+static bool ipv6_prefix(const char *text, size_t *i, size_t end,
+                        bool *compressed) {
+  if (*i == end) return false;
+  if (text[*i] == ':') {
+    if (end - *i < 2 || text[*i + 1] != ':') return false;
+    *compressed = true;
+    *i += 2;
+  }
+  return true;
+}
+
+static bool ipv6(const char *text, size_t i, size_t end) {
+  unsigned groups = 0;
+  bool compressed = false;
+  if (!ipv6_prefix(text, &i, end, &compressed)) return false;
+  while (i < end) {
+    size_t start = i;
+    while (i < end && text[i] != ':') i++;
+    bool dotted = memchr(text + start, '.', i - start) != NULL;
+    if ((dotted && i != end) || !ipv6_group(text, start, i, &groups) ||
+        groups > 8) return false;
+    if (i == end) break;
+    if (!ipv6_separator(text, &i, end, &compressed)) return false;
+  }
+  return compressed ? groups < 8 : groups == 8;
+}
+
 /* Bracketed IP literal at host_start: sets the host end and any port span. */
 static bool parse_ip_literal(const char *text, size_t host_start,
                              size_t auth_end, zurl *out, size_t *host_end,
@@ -78,12 +161,8 @@ static bool parse_ip_literal(const char *text, size_t host_start,
     return false;
   *host_end = (size_t)(close - text) + 1;
   out->host_is_ip_literal = true;
-  /* literal body: hex digits, ':', '.', and zone id "%..." */
-  for (size_t k = host_start + 1; k + 1 < *host_end; k++) {
-    unsigned char c = (unsigned char)text[k];
-    if (!(is_hex(c) || c == ':' || c == '.'))
-      return false;
-  }
+  if (!ipv6(text, host_start + 1, *host_end - 1) &&
+      !ipvfuture(text, host_start + 1, *host_end - 1)) return false;
   if (*host_end < auth_end && text[*host_end] == ':') {
     *has_port = true;
     *port_span = (zurl_span){*host_end + 1, auth_end - *host_end - 1};
@@ -289,11 +368,11 @@ bool zurl_parse(const char *text, zurl *out) {
 
 size_t zurl_copy(const char *text, const zurl_span *span, char *out,
                  size_t cap) {
-  if (!text || !span)
+  if (!text || !span || span->len > SIZE_MAX - span->off)
     return SIZE_MAX;
-  for (size_t k = 0; k < span->len; k++) {
-    if (out && k < cap)
-      out[k] = text[span->off + k];
+  if (out && cap) {
+    size_t n = span->len < cap ? span->len : cap;
+    if (n) memmove(out, text + span->off, n);
   }
   return span->len;
 }

@@ -3,6 +3,7 @@
 #include "zpem/zpem.h"
 
 #include <stdbool.h>
+#include <stdckdint.h>
 #include <string.h>
 
 #include "zbase64/zbase64.h"
@@ -32,13 +33,14 @@ size_t zpem_encoded_len(size_t der_len, size_t label_len)
 {
     if (label_len == 0 || label_len > ZPEM_MAX_LABEL) return 0;
     size_t b64 = zbase64_encode_len(der_len);
-    if (b64 == 0 && der_len > 0) return 0;
+    if (b64 == SIZE_MAX) return 0;
     size_t lines = b64 / 64 + (b64 % 64 ? 1 : 0);
     if (lines == 0) lines = 1; /* empty body still gets its newline */
     /* "-----BEGIN "+L+"-----\n" + b64+lines + "-----END "+L+"-----\n" */
     size_t fixed = 11 + 6 + 9 + 6; /* markers and their newlines */
-    if (b64 > SIZE_MAX - fixed - 2 * label_len - lines) return 0;
-    return fixed + 2 * label_len + b64 + lines;
+    size_t total = fixed + 2 * label_len;
+    if (ckd_add(&total, total, b64) || ckd_add(&total, total, lines)) return 0;
+    return total;
 }
 
 zpem_err zpem_encode(const char *label, size_t label_len,
@@ -207,7 +209,8 @@ zpem_err zpem_parse(const char *pem, size_t n, zpem_block *blk)
 zpem_err zpem_decode(const zpem_block *blk, char *scratch, size_t scratch_cap,
                      uint8_t *der_out, size_t der_cap, size_t *der_len)
 {
-    if (!blk || !scratch || !der_out) return ZPEM_ERR_ARG;
+    if (!blk || !scratch || !der_out || !der_len ||
+        (blk->b64_len && !blk->b64)) return ZPEM_ERR_ARG;
     if (scratch_cap < blk->b64_len) return ZPEM_ERR_CAP;
     size_t m = 0;
     for (size_t i = 0; i < blk->b64_len; i++) {
