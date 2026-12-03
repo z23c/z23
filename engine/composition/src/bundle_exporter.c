@@ -309,6 +309,9 @@ static int64_t bx_env_i64(const char *name, int64_t dflt)
     const char *v = getenv(name);
     if (!v || !*v)
         return dflt;
+    const char *digits = v[0] == '-' ? v + 1 : v;
+    if (digits[0] < '0' || digits[0] > '9')
+        return dflt;
     errno = 0;
     char *end = NULL;
     long long parsed = strtoll(v, &end, 10);

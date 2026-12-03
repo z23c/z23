@@ -18,6 +18,8 @@
  * Touches no consensus predicate. */
 
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
+#include "config/boot_mint_anchor_drive.h"
 #include "net/rom_seed.h"
 #include "config/bundle_exporter.h"
 #include "config/consensus_state_producer_receipt.h"
@@ -687,9 +689,32 @@ static int test_bx_mint_gate_source_rung_intact(void)
     return failures;
 }
 
+static int test_mint_rebuild_wait_strict_decimal(void)
+{
+    int failures = 0;
+    struct fixture_env saved = {0};
+    TEST("mint rebuild wait: malformed decimal keeps the one-hour default") {
+        const char *key = "ZCL_MINT_REBUILD_WAIT_MAX_S";
+        const char *invalid[] = {"10m", "+10", " 10", "999999999999999999999"};
+        ASSERT(fixture_env_save(&saved, key));
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            ASSERT(setenv(key, invalid[i], 1) == 0);
+            ASSERT_EQ(mint_rebuild_wait_max_s(), 3600);
+        }
+        ASSERT(setenv(key, "120", 1) == 0);
+        ASSERT_EQ(mint_rebuild_wait_max_s(), 120);
+        ASSERT(setenv(key, "0", 1) == 0);
+        ASSERT_EQ(mint_rebuild_wait_max_s(), 0);
+        PASS();
+    } _test_next:;
+    if (!fixture_env_restore(&saved)) failures++;
+    return failures;
+}
+
 int test_bundle_publish_serve(void)
 {
     int failures = 0;
+    failures += test_mint_rebuild_wait_strict_decimal();
     failures += test_bps_serves_both();
     failures += test_bps_serves_header_seed_in_a_big_datadir();
     failures += test_bps_refuses_corrupt();

@@ -54,11 +54,12 @@ struct ros_pair {
 uint32_t rom_fetch_orphan_sweep_horizon_sec(void)
 {
     const char *env = getenv("ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC");
-    if (!env || !env[0])
+    if (!env || env[0] < '0' || env[0] > '9')
         return ROM_FETCH_ORPHAN_HORIZON_SEC_DEFAULT;
     char *end = NULL;
+    errno = 0;
     long v = strtol(env, &end, 10);
-    if (end && *end == '\0' && v > 0 && v <= (long)UINT32_MAX)
+    if (errno != ERANGE && end && *end == '\0' && v > 0 && v <= (long)UINT32_MAX)
         return (uint32_t)v;
     LOG_WARN(ROS_SUBSYS,
              "ignoring invalid ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC='%s' — "

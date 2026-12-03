@@ -12,6 +12,7 @@
 #include "storage/coins_ram.h"
 #include "storage/progress_store.h"
 
+#include <errno.h>
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,11 +53,12 @@ void mint_drive_nap_ms(long ms)
 int mint_rebuild_wait_max_s(void)
 {
     const char *e = getenv("ZCL_MINT_REBUILD_WAIT_MAX_S");
-    if (!e || !e[0])
+    if (!e || e[0] < '0' || e[0] > '9')
         return MINT_REBUILD_WAIT_DEFAULT_S;
     char *end = NULL;
+    errno = 0;
     long v = strtol(e, &end, 10);
-    if (end == e || v < 0 || v > INT32_MAX)
+    if (errno == ERANGE || !end || *end != '\0' || v < 0 || v > INT32_MAX)
         return MINT_REBUILD_WAIT_DEFAULT_S;
     return (int)v;
 }

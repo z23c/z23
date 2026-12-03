@@ -15,6 +15,7 @@
 
 #include "platform/clock.h"
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 
 #include "config/rom_fetch_orphan_sweep.h"
 #include "net/rom_fetch.h"
@@ -354,10 +355,12 @@ static int test_orphan_sweep_empty_datadir(void)
 static int test_orphan_sweep_horizon_flag(void)
 {
     int failures = 0;
+    struct fixture_env saved = {0};
     TEST("rom_fetch_orphan_sweep: ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC sets the "
          "horizon, and a zero/negative/malformed value is ignored rather "
          "than obeyed") {
-        (void)unsetenv("ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC");
+        ASSERT(fixture_env_save(&saved, "ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC"));
+        ASSERT(unsetenv("ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC") == 0);
         ASSERT_EQ(rom_fetch_orphan_sweep_horizon_sec(),
                   (uint32_t)ROM_FETCH_ORPHAN_HORIZON_SEC_DEFAULT);
 
@@ -375,9 +378,9 @@ static int test_orphan_sweep_horizon_flag(void)
         ASSERT_EQ(rom_fetch_orphan_sweep_horizon_sec(),
                   (uint32_t)ROM_FETCH_ORPHAN_HORIZON_SEC_DEFAULT);
 
-        (void)unsetenv("ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC");
         PASS();
     } _test_next:;
+    if (!fixture_env_restore(&saved)) failures++;
     return failures;
 }
 
@@ -446,9 +449,11 @@ static bool os_mk_bundles(const char *tag, char *dd_out, char *bundles_out)
 static int test_orphan_sweep_horizon_edges(void)
 {
     int failures = 0;
+    struct fixture_env saved = {0};
     TEST("rom_fetch_orphan_sweep: horizon value 1 and 4294967295 are taken "
          "as written, 4294967296 and an empty value fall back") {
         const char *k = "ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC";
+        ASSERT(fixture_env_save(&saved, k));
         ASSERT(setenv(k, "7", 1) == 0);
         ASSERT_EQ(rom_fetch_orphan_sweep_horizon_sec(), 7u);
         ASSERT(setenv(k, "1", 1) == 0);
@@ -461,9 +466,9 @@ static int test_orphan_sweep_horizon_edges(void)
         ASSERT(setenv(k, "", 1) == 0);
         ASSERT_EQ(rom_fetch_orphan_sweep_horizon_sec(),
                   (uint32_t)ROM_FETCH_ORPHAN_HORIZON_SEC_DEFAULT);
-        (void)unsetenv(k);
         PASS();
     } _test_next:;
+    if (!fixture_env_restore(&saved)) failures++;
     return failures;
 }
 
@@ -881,6 +886,27 @@ static int test_orphan_sweep_no_fd_leak(void)
     return failures;
 }
 
+static int test_orphan_sweep_strict_decimal(void)
+{
+    int failures = 0;
+    struct fixture_env saved = {0};
+    TEST("rom_fetch_orphan_sweep: strict decimal horizon overrides only") {
+        const char *key = "ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC";
+        const char *invalid[] = {"+60", " 60", "60s", "999999999999999999999"};
+        ASSERT(fixture_env_save(&saved, key));
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            ASSERT(setenv(key, invalid[i], 1) == 0);
+            ASSERT_EQ(rom_fetch_orphan_sweep_horizon_sec(),
+                      (uint32_t)ROM_FETCH_ORPHAN_HORIZON_SEC_DEFAULT);
+        }
+        ASSERT(setenv(key, "60", 1) == 0);
+        ASSERT_EQ(rom_fetch_orphan_sweep_horizon_sec(), 60u);
+        PASS();
+    } _test_next:;
+    if (!fixture_env_restore(&saved)) failures++;
+    return failures;
+}
+
 static int rom_fetch_orphan_sweep_gap_tests(void)
 {
     int failures = 0;
@@ -905,6 +931,7 @@ int test_rom_fetch_orphan_sweep(void)
     failures += test_orphan_sweep_horizon_protects();
     failures += test_orphan_sweep_empty_datadir();
     failures += test_orphan_sweep_horizon_flag();
+    failures += test_orphan_sweep_strict_decimal();
     failures += rom_fetch_orphan_sweep_gap_tests();
     return failures;
 }

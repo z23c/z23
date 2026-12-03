@@ -152,11 +152,12 @@ static void checkpoint_wal(sqlite3 *db, const char *when)
 long bip_page_cache_kib(void)
 {
     const char *e = getenv("ZCL_BIP_PAGE_CACHE_KIB");
-    if (!e)
+    if (!e || e[0] < '0' || e[0] > '9')
         return (long)BIP_PAGE_CACHE_KIB;
     char *end = NULL;
+    errno = 0;
     long n = strtol(e, &end, 10);
-    if (end != e && *end == '\0' && n >= 2048 && n <= 4194304)
+    if (errno != ERANGE && end && *end == '\0' && n >= 2048 && n <= 4194304)
         return n;
     LOG_WARN("block_index_projection",
              "ignoring ZCL_BIP_PAGE_CACHE_KIB=%s "
