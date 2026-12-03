@@ -453,6 +453,127 @@ const char *const *engine_registry_resume_argv(const char *name)
     return v ? v->resume_argv : NULL;
 }
 
+static bool engine_url_bytes_valid(const char *url)
+{
+    for (size_t i = 0; i <= 2048; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c == 0)
+            return true;
+        if (c < 0x21 || c > 0x7e || c == '{' || c == '}')
+            return false;
+    }
+    return false;
+}
+
+static bool engine_url_port_valid(const char *port, const char *end)
+{
+    if (port == end)
+        return true;
+    if (*port++ != ':' || port == end)
+        return false;
+    unsigned value = 0;
+    for (; port < end; port++) {
+        if (*port < '0' || *port > '9')
+            return false;
+        value = value * 10 + (unsigned)(*port - '0');
+        if (value > 65535)
+            return false;
+    }
+    return value != 0;
+}
+
+static bool engine_url_ipv4_valid(const char *text, const char *end)
+{
+    for (unsigned part = 0; part < 4; part++) {
+        const char *start = text;
+        unsigned value = 0;
+        while (text < end && *text >= '0' && *text <= '9') {
+            value = value * 10 + (unsigned)(*text++ - '0');
+            if (value > 255)
+                return false;
+        }
+        if (text == start || text - start > 3)
+            return false;
+        if (part == 3)
+            return text == end;
+        if (text == end || *text++ != '.')
+            return false;
+    }
+    return false;
+}
+
+static unsigned engine_url_ipv6_group(const char **cursor, const char *end)
+{
+    const char *text = *cursor;
+    size_t n = strspn(text, "0123456789abcdefABCDEF");
+    if (text[n] == '.') {
+        *cursor = end;
+        return engine_url_ipv4_valid(text, end) ? 2 : 0;
+    }
+    if (n == 0 || n > 4)
+        return 0;
+    text += n;
+    if (text < end) {
+        if (*text != ':' || text + 1 == end)
+            return 0;
+        if (text[1] != ':')
+            text++;
+    }
+    *cursor = text;
+    return 1;
+}
+
+static bool engine_url_ipv6_valid(const char *text, const char *end)
+{
+    unsigned groups = 0;
+    bool compressed = false;
+    while (text < end) {
+        if (*text == ':') {
+            if (compressed || end - text < 2 || text[1] != ':')
+                return false;
+            compressed = true;
+            text += 2;
+            continue;
+        }
+        unsigned count = engine_url_ipv6_group(&text, end);
+        if (count == 0)
+            return false;
+        groups += count;
+    }
+    return compressed ? groups < 8 : groups == 8;
+}
+
+static bool engine_url_authority_valid(const char *host, const char *end)
+{
+    if (host == end || memchr(host, '@', (size_t)(end - host)))
+        return false;
+    if (*host == '[') {
+        const char *close = memchr(host, ']', (size_t)(end - host));
+        if (!close || close == host + 1)
+            return false;
+        if (!engine_url_ipv6_valid(host + 1, close))
+            return false;
+        return engine_url_port_valid(close + 1, end);
+    }
+    size_t n = strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                            "0123456789-._~!$&'()*+,;=%");
+    if (n == 0)
+        return false;
+    return engine_url_port_valid(host + n, end);
+}
+
+/* Bound the scan before parsing; retain complete endpoints up to 2048 bytes. */
+static bool engine_https_url_valid(const char *url)
+{
+    if (!url || strncmp(url, "https://", 8) != 0)
+        return false;
+    if (!engine_url_bytes_valid(url))
+        return false;
+    const char *host = url + 8;
+    const char *end = host + strcspn(host, "/?#");
+    return engine_url_authority_valid(host, end);
+}
+
 const char *engine_endpoint(const struct engine_vendor *v)
 {
     if (!v)
@@ -463,7 +584,7 @@ const char *engine_endpoint(const struct engine_vendor *v)
          * http:// endpoint has made a mistake this table will not carry out
          * for them, and silently sending a prompt in cleartext is a worse
          * outcome than ignoring the variable. */
-        if (over && strncmp(over, "https://", 8) == 0 && over[8] != '\0')
+        if (engine_https_url_valid(over))
             return over;
     }
     return v->url;

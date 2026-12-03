@@ -107,6 +107,79 @@ static const char k_planted_key[] =
 
 /* ── 1. the registry ─────────────────────────────────────────────────── */
 
+static int case_endpoint_values(const struct engine_vendor *vendor)
+{
+    int failures = 0;
+    const struct engine_vendor v = *vendor;
+    static const char *const valid[] = {
+        "https://api.example.com/v1/chat", "https://127.0.0.1:8443/v1",
+        "https://[::1]:8443/v1", "https://host?query=1", "https://host#part",
+        "https://[2001:db8:0:1:2:3:4:5]/v1", "https://[::]/",
+        "https://[::ffff:127.0.0.1]/v1",
+    };
+    static const char *const invalid[] = {
+        "", "http://host/v1", "https://", "https:///path", "https://:443",
+        "https://?", "https://#", "https://user@host/v1",
+        "https://user:pass@host/", "https://host/v1\r\nX: 1",
+        "https://host with space", "https://host/{a,b}", "https://host/}",
+        "https://host/\t", "https://host/\001", "https://host/\177",
+        "https://host/\200", "https://[]/", "https://[::1/v1",
+        "https://host:", "https://host:abc", "https://host:65536",
+        "https://host:0", "https://host\\evil/v1", "HTTPS://host/v1",
+        "https://[:::]/", "https://[:]/", "https://[12345::]/",
+        "https://[1:2:3:4:5:6:7:8:9]/", "https://[1:2:3]/",
+        "https://[::ffff:256.0.0.1]/", "https://[1::2::3]/",
+    };
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        EN_CHECK(valid[i], setenv(v.url_env, valid[i], 1) == 0
+                 && strcmp(engine_endpoint(&v), valid[i]) == 0);
+    }
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        EN_CHECK("invalid endpoint falls back", setenv(v.url_env, invalid[i], 1) == 0
+                 && engine_endpoint(&v) == v.url);
+    }
+    return failures;
+}
+
+static int case_endpoint_length(const struct engine_vendor *vendor)
+{
+    int failures = 0;
+    const struct engine_vendor v = *vendor;
+    char long_url[2050];
+    memset(long_url, 'a', sizeof(long_url));
+    memcpy(long_url, "https://host/", 13);
+    long_url[2048] = '\0';
+    EN_CHECK("2048-byte endpoint is honored", setenv(v.url_env, long_url, 1) == 0
+             && strcmp(engine_endpoint(&v), long_url) == 0);
+    long_url[2048] = 'a';
+    long_url[2049] = '\0';
+    EN_CHECK("2049-byte endpoint falls back", setenv(v.url_env, long_url, 1) == 0
+             && engine_endpoint(&v) == v.url);
+    EN_CHECK("null vendor is safe", engine_endpoint(NULL) == NULL);
+    return failures;
+}
+
+static int case_endpoint_overrides(void)
+{
+    int failures = 0;
+    /* A private variable leaves operator/provider configuration untouched. */
+    const struct engine_vendor v = {
+        .url = "https://fallback.example/v1",
+        .url_env = "Z23_TEST_S119_ENDPOINT",
+    };
+    const char *saved = getenv(v.url_env);
+    char saved_value[4096];
+    if (saved && strlen(saved) >= sizeof(saved_value))
+        return 1;
+    if (saved)
+        memcpy(saved_value, saved, strlen(saved) + 1);
+    failures += case_endpoint_values(&v);
+    failures += case_endpoint_length(&v);
+    EN_CHECK("environment restored", (saved ? setenv(v.url_env, saved_value, 1)
+                                           : unsetenv(v.url_env)) == 0);
+    return failures;
+}
+
 static int case_registry(void)
 {
     int failures = 0;
@@ -7107,6 +7180,7 @@ int test_engine(void)
 {
     int failures = 0;
     failures += case_registry();
+    failures += case_endpoint_overrides();
     failures += case_request();
     failures += case_hostile();
     failures += case_response_error_text();
