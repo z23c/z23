@@ -188,18 +188,24 @@ bool snapsync_is_peer_blacklisted(const struct snapshot_sync_service *svc,
 
     int64_t now = snapsync_now_us_internal();
     int64_t expiry_us = SNAPSYNC_BLACKLIST_SECS * 1000000LL;
+    bool found = false;
 
+    snapsync_service_lock_internal();
     for (int i = 0; i < svc->blacklist_count; i++) {
         if (svc->blacklist[i].peer_id == peer_id &&
-            (now - svc->blacklist[i].blacklisted_at_us) < expiry_us)
-            return true;
+            (now - svc->blacklist[i].blacklisted_at_us) < expiry_us) {
+            found = true;
+            break;
+        }
     }
-    return false;
+    snapsync_service_unlock_internal();
+    return found;
 }
 
 /* Enter peer_id with this start time; an entry that already runs longer keeps
- * its time, so no caller can shorten a blacklist. */
-static void snapsync_blacklist_from(struct snapshot_sync_service *svc,
+ * its time, so no caller can shorten a blacklist. Caller holds the service
+ * lock, including the FlyClient cooldown path in snapshot_verify.c. */
+static void snapsync_blacklist_from_locked(struct snapshot_sync_service *svc,
                                     uint32_t peer_id, int64_t now,
                                     int64_t started_at_us)
 {
@@ -239,7 +245,9 @@ void snapsync_blacklist_peer(struct snapshot_sync_service *svc,
 
     int64_t now = snapsync_now_us_internal();
 
-    snapsync_blacklist_from(svc, peer_id, now, now);
+    snapsync_service_lock_internal();
+    snapsync_blacklist_from_locked(svc, peer_id, now, now);
+    snapsync_service_unlock_internal();
 }
 
 /* The same list, with the start time set back so the entry lapses after the
@@ -254,7 +262,8 @@ void snapsync_cool_down_peer_internal(struct snapshot_sync_service *svc,
     int64_t set_back_us =
         (SNAPSYNC_BLACKLIST_SECS - SNAPSYNC_STAND_DOWN_COOLDOWN_SECS) * 1000000LL;
 
-    snapsync_blacklist_from(svc, peer_id, now, now - set_back_us);
+    /* This internal entry point is called with the service lock held. */
+    snapsync_blacklist_from_locked(svc, peer_id, now, now - set_back_us);
 }
 
 /* ── Init / Reset ────────────────────────────────────────── */

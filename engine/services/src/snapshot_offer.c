@@ -161,6 +161,35 @@ struct zcl_result snapsync_build_local_recovery_manifest(struct node_db *ndb,
 
 /* ── Accept Offer ────────────────────────────────────────── */
 
+/* No service lock here: counting the mirror can scan SQLite pages. An
+ * unreadable count must never masquerade as an empty UTXO set. */
+static bool snapsync_offer_utxos_allowed(struct node_db *ndb,
+                                         bool allow_populated_utxos)
+{
+    int64_t utxo_count = 0;
+    struct snapshot_store_sqlite_ctx sctx;
+    struct snapshot_store_port store = {0};
+
+    if (!ndb)
+        return true;
+    if (!snapsync_bind_store_internal(&sctx, ndb, &store).ok ||
+        !store.utxo_count(store.self, &utxo_count)) {
+        LOG_WARN("snapshot_sync", "offer rejected: cannot read UTXO count");
+        return false;
+    }
+    if (utxo_count > 100000 && !allow_populated_utxos) {
+        LOG_WARN("snapshot_sync", "offer rejected: %lld UTXOs already imported",
+                 (long long)utxo_count);
+        return false;
+    }
+    return true;
+}
+
+static bool snapsync_offer_size_valid(int32_t height, uint64_t num_utxos)
+{
+    return height > 0 && num_utxos > 0 && num_utxos <= 100000000ULL;
+}
+
 static bool snapsync_accept_offer_internal(struct snapshot_sync_service *svc,
                                            int32_t height,
                                            uint64_t num_utxos,
@@ -172,7 +201,7 @@ static bool snapsync_accept_offer_internal(struct snapshot_sync_service *svc,
 {
     snapsync_service_lock_internal();
     if (!svc || !utxo_root || !block_hash || svc->state != SNAPSYNC_IDLE
-        || height <= 0 || num_utxos == 0 || num_utxos > 100000000ULL) {
+        || !snapsync_offer_size_valid(height, num_utxos)) {
         snapsync_service_unlock_internal();
         return false;
     }
@@ -184,18 +213,15 @@ static bool snapsync_accept_offer_internal(struct snapshot_sync_service *svc,
      * coins_best_block but produces very few UTXOs — not a real set.
      * Only skip if the UTXO count indicates a genuine snapshot import
      * (100K+ UTXOs from file sync or a previous P2P snapshot). */
-    if (svc->ndb && svc->ndb->open) {
-        int64_t utxo_count = 0;
-        struct snapshot_store_sqlite_ctx sctx;
-        struct snapshot_store_port store = {0};
-        if (snapsync_bind_store_internal(&sctx, svc->ndb, &store).ok)
-            (void)store.utxo_count(store.self, &utxo_count);
-        if (utxo_count > 100000 && !allow_populated_utxos) {
-            printf("[snapsync] Skipping P2P snapshot — %lld UTXOs already "
-                   "imported\n", (long long)utxo_count);
-            snapsync_service_unlock_internal();
-            return false;
-        }
+    struct node_db *ndb = svc->ndb && svc->ndb->open ? svc->ndb : NULL;
+    snapsync_service_unlock_internal();
+    if (!snapsync_offer_utxos_allowed(ndb, allow_populated_utxos))
+        return false;  // raw-return-ok:utxo-query-helper-logs-the-rejection
+
+    snapsync_service_lock_internal();
+    if (svc->state != SNAPSYNC_IDLE) {
+        snapsync_service_unlock_internal();
+        return false;
     }
 
     memcpy(svc->offered_utxo_root, utxo_root, 32);
@@ -469,7 +495,13 @@ enum snapsync_offer_result snapsync_handle_offer(
                params->peer_id, prior_peer_id,
                (unsigned long long)prior_received);
         snapsync_reset(svc);
-    } else if (current_state != SNAPSYNC_IDLE) {
+    }
+    /* Reset runs database work without the service lock. Neither that reset
+     * nor the earlier observation reserves IDLE for this offer. */
+    snapsync_service_lock_internal();
+    current_state = svc->state;
+    snapsync_service_unlock_internal();
+    if (current_state != SNAPSYNC_IDLE) {
         (void)block_source_policy_snapshot_offer_allowed(
             params->our_height,
             params->height,

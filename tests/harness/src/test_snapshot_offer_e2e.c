@@ -42,6 +42,7 @@
 #include "net/protocol.h"
 #include "net/snapshot_sync_contract.h"
 #include "services/snapshot_offer_anchor.h"
+#include "services/snapshot_sync_state.h"
 #include "storage/coins_kv.h"
 #include "storage/progress_store.h"
 #include "storage/utxo_mirror_schema.h"
@@ -51,8 +52,11 @@
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 #include "validation/txmempool.h"
+#include "../../../engine/services/src/snapshot_sync_internal.h"
 
+#include <pthread.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -302,10 +306,7 @@ static bool e2e_setup(void)
     char b_path[300];
 
     memset(&g, 0, sizeof(g));
-    snprintf(g.dir, sizeof(g.dir), "./test-tmp/offer_e2e_%d_XXXXXX",
-             (int)getpid());
-    (void)mkdir("./test-tmp", 0755);
-    if (!mkdtemp(g.dir))
+    if (!test_mkdtemp(g.dir, sizeof(g.dir), "offer_e2e"))
         return false;
     snprintf(g.db_path, sizeof(g.db_path), "%s/node.db", g.dir);
     snprintf(b_path, sizeof(b_path), "%s/node_b.db", g.dir);
@@ -851,12 +852,251 @@ static int e2e_case_genesis_cursor_refuses(void)
     return failures;
 }
 
+static void offer_lock_params(struct snapshot_offer_params *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->height = 10000;
+    p->peer_tip_height = 10010;
+    p->peer_id = 42;
+    p->num_utxos = 1;
+    p->total_bytes = 80;
+    p->protocol_version = FAST_SYNC_PROTOCOL_VERSION;
+    p->snapshot_schema_version = FAST_SYNC_SNAPSHOT_SCHEMA_VERSION;
+    memset(p->block_hash, 0x11, 32);
+    memset(p->utxo_root, 0x22, 32);
+    memset(p->mmr_root, 0x33, 32);
+    memset(p->mmb_root, 0x44, 32);
+    memset(p->chain_work, 0x55, 32);
+}
+
+static int offer_count_deny(void *ctx, int action, const char *arg1,
+                            const char *arg2, const char *db,
+                            const char *trigger)
+{
+    (void)ctx;
+    (void)arg2;
+    (void)db;
+    (void)trigger;
+    return action == SQLITE_READ && arg1 && strcmp(arg1, "utxos") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int offer_case_count_error(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST("offer lock: unreadable UTXO count fails closed") {
+        struct snapshot_sync_service svc;
+        struct snapshot_offer_params p;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        snapsync_init(&svc, &ndb);
+        offer_lock_params(&p);
+        ASSERT(sqlite3_set_authorizer(ndb.db, offer_count_deny, NULL) == SQLITE_OK);
+        enum snapsync_offer_result result = snapsync_handle_offer(&svc, &p);
+        bool recovery_ok = snapsync_request_recovery(&svc, p.height, &p).ok;
+        sqlite3_set_authorizer(ndb.db, NULL, NULL);
+        ASSERT(result == SNAPSYNC_OFFER_REJECTED_BUSY);
+        ASSERT(!recovery_ok);
+        ASSERT(svc.state == SNAPSYNC_IDLE);
+        ASSERT(svc.serving_peer_id == 0);
+        ASSERT(snapsync_handle_offer(&svc, &p) == SNAPSYNC_OFFER_ACCEPTED);
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    return failures;
+}
+
+struct offer_count_trace {
+    struct snapshot_sync_service *svc;
+    sqlite3 *db;
+    bool interrupt;
+    int hits;
+    enum snapshot_sync_state observed;
+};
+
+/* SQLite calls this in the count itself. Reading service state here proves
+ * the non-recursive service mutex is released; no timing assertion is needed.
+ * The transition models another service operation winning during the scan. */
+static int offer_count_trace_cb(unsigned type, void *ctx, void *stmt, void *sql)
+{
+    struct offer_count_trace *t = ctx;
+    (void)type;
+    (void)stmt;
+    if (!sql || strcmp(sql, "SELECT COUNT(*) FROM utxos") != 0)
+        return 0;
+    t->hits++;
+    t->observed = snapsync_get_service_state(t->svc);
+    if (t->interrupt) {
+        sqlite3_interrupt(t->db);
+    } else {
+        snapsync_service_lock_internal();
+        t->svc->state = SNAPSYNC_VERIFYING;
+        t->svc->serving_peer_id = 99;
+        t->svc->received_utxos = 17;
+        snapsync_service_unlock_internal();
+    }
+    return 0;
+}
+
+static int offer_case_count_trace(bool interrupt)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST(interrupt ? "offer lock: interrupted UTXO count fails closed"
+                   : "offer lock: state transition during count stays busy") {
+        struct snapshot_sync_service svc;
+        struct snapshot_offer_params p;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        snapsync_init(&svc, &ndb);
+        offer_lock_params(&p);
+        svc.offered_height = 777;
+        struct offer_count_trace trace = {
+            .svc = &svc, .db = ndb.db, .interrupt = interrupt,
+            .observed = SNAPSYNC_FAILED,
+        };
+        ASSERT(sqlite3_trace_v2(ndb.db, SQLITE_TRACE_STMT,
+                                offer_count_trace_cb, &trace) == SQLITE_OK);
+        enum snapsync_offer_result result = snapsync_handle_offer(&svc, &p);
+        sqlite3_trace_v2(ndb.db, 0, NULL, NULL);
+        ASSERT(trace.hits == 1);
+        ASSERT(trace.observed == SNAPSYNC_IDLE);
+        ASSERT(result == SNAPSYNC_OFFER_REJECTED_BUSY);
+        ASSERT(svc.state == (interrupt ? SNAPSYNC_IDLE : SNAPSYNC_VERIFYING));
+        ASSERT(svc.offered_height == 777);
+        ASSERT(svc.serving_peer_id == (interrupt ? 0u : 99u));
+        ASSERT(svc.received_utxos == (interrupt ? 0u : 17u));
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int offer_case_busy_and_reconnect(void)
+{
+    int failures = 0;
+    TEST("offer lock: busy offers preserve state and failed reconnect stays failed") {
+        struct snapshot_sync_service svc;
+        struct snapshot_offer_params p;
+        struct node_db closed = {0};
+        snapsync_init(&svc, &closed);
+        offer_lock_params(&p);
+        svc.serving_peer_id = 7;
+        svc.received_utxos = 19;
+        static const enum snapshot_sync_state busy[] = {
+            SNAPSYNC_NEGOTIATING, SNAPSYNC_RECEIVING, SNAPSYNC_VERIFYING,
+            SNAPSYNC_COMPLETE, SNAPSYNC_FAILED,
+        };
+        for (size_t i = 0; i < sizeof(busy) / sizeof(busy[0]); i++) {
+            svc.state = busy[i];
+            p.peer_id = 7; /* Same peer cannot reset an active exchange. */
+            ASSERT(snapsync_handle_offer(&svc, &p) == SNAPSYNC_OFFER_REJECTED_BUSY);
+            ASSERT(svc.state == busy[i]);
+            ASSERT(svc.serving_peer_id == 7);
+            ASSERT(svc.received_utxos == 19);
+        }
+        svc.state = SNAPSYNC_RECEIVING;
+        p.peer_id = 42;
+        ASSERT(snapsync_handle_offer(&svc, &p) == SNAPSYNC_OFFER_REJECTED_BUSY);
+        ASSERT(svc.state == SNAPSYNC_FAILED);
+        ASSERT(svc.serving_peer_id == 7);
+        ASSERT(svc.received_utxos == 19);
+
+        /* With no database cleanup to fail, a different peer can reconnect. */
+        snapsync_init(&svc, NULL);
+        svc.state = SNAPSYNC_RECEIVING;
+        svc.serving_peer_id = 7;
+        ASSERT(snapsync_handle_offer(&svc, &p) == SNAPSYNC_OFFER_ACCEPTED);
+        ASSERT(svc.state == SNAPSYNC_NEGOTIATING);
+        ASSERT(svc.serving_peer_id == 42);
+        snapsync_reset(&svc);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+struct offer_blacklist_worker {
+    struct snapshot_sync_service *svc;
+    atomic_bool *start;
+    uint32_t peer_id;
+    bool ok;
+};
+
+static void *offer_blacklist_run(void *arg)
+{
+    struct offer_blacklist_worker *w = arg;
+    struct snapshot_offer_params p;
+    offer_lock_params(&p);
+    p.peer_id = w->peer_id;
+    while (!atomic_load(w->start)) { }
+    w->ok = true;
+    for (int i = 0; i < 256; i++) {
+        snapsync_blacklist_peer(w->svc, w->peer_id);
+        if (!snapsync_is_peer_blacklisted(w->svc, w->peer_id) ||
+            snapsync_handle_offer(w->svc, &p) != SNAPSYNC_OFFER_REJECTED_BLACKLISTED)
+            w->ok = false;
+    }
+    return NULL;
+}
+
+static int offer_case_concurrent_blacklist(void)
+{
+    int failures = 0;
+    TEST("offer lock: concurrent blacklist add lookup and rejection") {
+        enum { workers = 4 };
+        struct snapshot_sync_service svc;
+        struct offer_blacklist_worker w[workers];
+        pthread_t tids[workers];
+        atomic_bool start = false;
+        int created = 0;
+        bool joined = true;
+        snapsync_init(&svc, NULL);
+        for (int i = 0; i < workers; i++) {
+            w[i] = (struct offer_blacklist_worker){
+                .svc = &svc, .start = &start, .peer_id = (uint32_t)i + 1,
+            };
+            if (pthread_create(&tids[i], NULL, offer_blacklist_run, &w[i]) != 0)
+                break;
+            created++;
+        }
+        atomic_store(&start, true);
+        for (int i = 0; i < created; i++)
+            joined = (pthread_join(tids[i], NULL) == 0) && joined;
+        ASSERT(created == workers);
+        ASSERT(joined);
+        ASSERT(svc.blacklist_count == workers);
+        for (int i = 0; i < workers; i++) {
+            ASSERT(w[i].ok);
+            ASSERT(snapsync_is_peer_blacklisted(&svc, w[i].peer_id));
+        }
+        /* Verification already holds the non-recursive mutex on this path.
+         * A cooldown must preserve an existing longer stall blacklist. */
+        int64_t prior = svc.blacklist[0].blacklisted_at_us;
+        uint32_t peer = svc.blacklist[0].peer_id;
+        snapsync_service_lock_internal();
+        snapsync_cool_down_peer_internal(&svc, peer);
+        snapsync_cool_down_peer_internal(&svc, 8);
+        snapsync_service_unlock_internal();
+        ASSERT(svc.blacklist[0].blacklisted_at_us == prior);
+        ASSERT(snapsync_is_peer_blacklisted(&svc, 8));
+        ASSERT(!snapsync_is_peer_blacklisted(&svc, 42));
+        snapsync_reset(&svc);
+        ASSERT(snapsync_is_peer_blacklisted(&svc, peer));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_snapshot_offer_e2e(void)
 {
     int failures = 0;
     /* Both fixtures model running nodes; keep the real startup serving gate. */
     bool saved_running = app_test_set_running(true);
 
+    failures += offer_case_count_error();
+    failures += offer_case_count_trace(true);
+    failures += offer_case_count_trace(false);
+    failures += offer_case_busy_and_reconnect();
+    failures += offer_case_concurrent_blacklist();
     failures += e2e_case_genesis_cursor_refuses();
 
     failures += e2e_case_honest_offer_is_staged_and_contained();
