@@ -24,7 +24,7 @@ size_t zhtml_escape(char *dst, size_t cap, const void *src, size_t n) {
   const unsigned char *p = src;
   size_t i, len = 0;
   if (p == NULL && n != 0) return SIZE_MAX;
-  if (n > ZHTML_MAX) return SIZE_MAX;
+  if (n > ZHTML_MAX || n > (SIZE_MAX - 1) / 6) return SIZE_MAX;
   for (i = 0; i < n; i++) {
     switch (p[i]) {
     case '&': len = zhtml__emit_str(dst, cap, len, "&amp;"); break;
@@ -157,7 +157,7 @@ size_t zhtml_unescape(char *dst, size_t cap, const void *src, size_t n) {
   const unsigned char *p = src;
   size_t i = 0, len = 0;
   if (p == NULL && n != 0) return SIZE_MAX;
-  if (n > ZHTML_MAX) return SIZE_MAX;
+  if (n > ZHTML_MAX || n == SIZE_MAX) return SIZE_MAX;
   while (i < n) {
     if (p[i] == '&') {
       len = zhtml__entity(dst, cap, len, p, n, &i);

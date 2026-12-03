@@ -265,20 +265,36 @@ typedef struct {
   size_t len;
 } fmtr;
 
-static void emit(fmtr *f, const char *s) {
-  while (*s) {
-    if (f->out && f->len + 1 < f->cap) f->out[f->len] = *s;
+static void emit_n(fmtr *f, const char *s, size_t limit) {
+  for (size_t i = 0; i < limit && s[i]; i++) {
+    if (f->out && f->len < f->cap && f->cap - f->len > 1)
+      f->out[f->len] = s[i];
     f->len++;
-    s++;
   }
 }
 
-static int needs_quote(const char *v) {
-  size_t i;
+static void emit(fmtr *f, const char *s) {
+  emit_n(f, s, strlen(s));
+}
+
+static int needs_quote(const char *v, size_t cap) {
   if (!v[0]) return 1;
-  for (i = 0; v[i]; i++)
+  for (size_t i = 0; i < cap && v[i]; i++)
     if (!is_token_char((unsigned char)v[i])) return 1;
   return 0;
+}
+
+static void emit_value(fmtr *f, const char *v, size_t cap) {
+  if (!needs_quote(v, cap)) {
+    emit_n(f, v, cap);
+    return;
+  }
+  emit(f, "\"");
+  for (size_t i = 0; i < cap && v[i]; i++) {
+    if (v[i] == '"' || v[i] == '\\') emit(f, "\\");
+    emit_n(f, v + i, 1);
+  }
+  emit(f, "\"");
 }
 
 size_t zmime_format_content_type(const zmime_content_type *ct, char *out,
@@ -292,27 +308,14 @@ size_t zmime_format_content_type(const zmime_content_type *ct, char *out,
   f.out = out;
   f.cap = cap;
   f.len = 0;
-  emit(&f, ct->type);
+  emit_n(&f, ct->type, sizeof ct->type);
   emit(&f, "/");
-  emit(&f, ct->subtype);
+  emit_n(&f, ct->subtype, sizeof ct->subtype);
   for (i = 0; i < ct->nparams && i < 8; i++) {
     emit(&f, "; ");
-    emit(&f, ct->params[i].name);
+    emit_n(&f, ct->params[i].name, sizeof ct->params[i].name);
     emit(&f, "=");
-    if (needs_quote(ct->params[i].value)) {
-      const char *v = ct->params[i].value;
-      emit(&f, "\"");
-      for (; *v; v++) {
-        if (*v == '"' || *v == '\\') emit(&f, "\\");
-        {
-          char ch[2] = {*v, 0};
-          emit(&f, ch);
-        }
-      }
-      emit(&f, "\"");
-    } else {
-      emit(&f, ct->params[i].value);
-    }
+    emit_value(&f, ct->params[i].value, sizeof ct->params[i].value);
   }
   if (f.out && f.cap) f.out[f.len < f.cap ? f.len : f.cap - 1] = '\0';
   return f.len;

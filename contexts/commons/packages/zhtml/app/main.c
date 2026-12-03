@@ -96,6 +96,26 @@ static int do_stream(int un) {
   return 0;
 }
 
+static int write_arguments(int argc, char **argv, int un) {
+  int rc = 0;
+  for (int i = 2; i < argc; i++) {
+    static char buf[6 * ZHTML_MAX + 1];
+    size_t n = strlen(argv[i]);
+    size_t need = un ? zhtml_unescape(buf, sizeof buf, argv[i], n)
+                     : zhtml_escape(buf, sizeof buf, argv[i], n);
+    if (need == SIZE_MAX || need >= sizeof buf) {
+      fprintf(stderr, "zhtml: %s: bad input\n", un ? "unescape" : "escape");
+      rc = 1;
+      continue;
+    }
+    if (fwrite(buf, 1, need, stdout) != need || putchar('\n') == EOF) {
+      fprintf(stderr, "zhtml: write error\n");
+      return 1;
+    }
+  }
+  return rc;
+}
+
 int main(int argc, char **argv) {
   int un;
   if (argc < 2) {
@@ -109,23 +129,10 @@ int main(int argc, char **argv) {
   }
   if (binary_stream(stdout)) return 1;
   if (argc == 2 && binary_stream(stdin)) return 1;
-  if (argc > 2) {
-    int i, rc = 0;
-    for (i = 2; i < argc; i++) {
-      static char buf[ZHTML_MAX + 8];
-      size_t n = strlen(argv[i]);
-      size_t need = un ? zhtml_unescape(buf, sizeof(buf), argv[i], n)
-                       : zhtml_escape(buf, sizeof(buf), argv[i], n);
-      if (need == SIZE_MAX || need >= sizeof(buf)) {
-        fprintf(stderr, "zhtml: %s: bad input '%s'\n",
-                un ? "unescape" : "escape", argv[i]);
-        rc = 1;
-        continue;
-      }
-      if (fwrite(buf, 1, need, stdout) != need) return 1;
-      putchar('\n');
-    }
-    return rc;
+  int rc = argc > 2 ? write_arguments(argc, argv, un) : do_stream(un);
+  if (fflush(stdout) != 0) {
+    fprintf(stderr, "zhtml: write error\n");
+    return 1;
   }
-  return do_stream(un);
+  return rc;
 }

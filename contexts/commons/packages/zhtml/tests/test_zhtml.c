@@ -14,14 +14,25 @@ static FILE *real_sink(void) { return stdout; }
 #endif
 
 static FILE *cli_source, *cli_sink;
+static int fail_cli_flush, fail_cli_newline;
+static int cli_flush(FILE *stream) {
+  if (fail_cli_flush) return EOF;
+  return fflush(stream);
+}
+static int cli_newline(int ch) {
+  if (fail_cli_newline) return EOF;
+  return fputc(ch, cli_sink);
+}
 #undef stdin
 #undef stdout
 #define stdin cli_source
 #define stdout cli_sink
-#define putchar(c) fputc((c), cli_sink)
+#define putchar(c) cli_newline(c)
+#define fflush cli_flush
 #define main zhtml_cli_main
 #include "../app/main.c"
 #undef main
+#undef fflush
 #undef putchar
 #undef stdout
 #undef stdin
@@ -294,6 +305,53 @@ static void test_cli_read_error(void) {
   if (output) CHECK(fclose(output) == 0);
 }
 
+static void test_cli_output_errors(void) {
+  char *args[] = {"zhtml", "escape", "ok", NULL};
+  fail_cli_flush = 1;
+  CHECK(cli_case("", 0, args, 3, 1, NULL, 0) == 0);
+  fail_cli_flush = 0;
+  fail_cli_newline = 1;
+  CHECK(cli_case("", 0, args, 3, 1, NULL, 0) == 0);
+  fail_cli_newline = 0;
+  CHECK(cli_case("", 0, args, 3, 0, "ok\n", 3) == 0);
+  char *stream[] = {"zhtml", "escape", NULL};
+  fail_cli_flush = 1;
+  CHECK(cli_case("", 0, stream, 2, 1, NULL, 0) == 0);
+  fail_cli_flush = 0;
+}
+
+static void test_cli_expanded_argument(void) {
+  static char input[ZHTML_MAX + 1];
+  memset(input, '"', ZHTML_MAX);
+  char *args[] = {"zhtml", "escape", input, NULL};
+  cli_source = tmpfile(); cli_sink = tmpfile();
+  if (cli_source && cli_sink) {
+    CHECK(zhtml_cli_main(3, args) == 0);
+    CHECK(ftell(cli_sink) == (long)(6 * ZHTML_MAX + 1));
+    rewind(cli_sink);
+    for (size_t i = 0; i < ZHTML_MAX; i++) {
+      char entity[6];
+      CHECK(fread(entity, 1, sizeof entity, cli_sink) == sizeof entity);
+      CHECK(memcmp(entity, "&quot;", sizeof entity) == 0);
+    }
+    CHECK(fgetc(cli_sink) == '\n' && fgetc(cli_sink) == EOF);
+  } else CHECK(false);
+  if (cli_source) CHECK(fclose(cli_source) == 0);
+  if (cli_sink) CHECK(fclose(cli_sink) == 0);
+}
+
+static void test_byte_bounds(void) {
+  char out[8];
+  const unsigned char bytes[] = {0, 0x80, 0xff, '&'};
+  CHECK(zhtml_escape(out, sizeof out, bytes, sizeof bytes) == 8);
+  CHECK(memcmp(out, "\0\x80\xff&amp", 7) == 0 && out[7] == 0);
+  CHECK(zhtml_escape(NULL, 0, bytes, SIZE_MAX) == SIZE_MAX);
+  CHECK(zhtml_unescape(NULL, 0, bytes, SIZE_MAX) == SIZE_MAX);
+  char one = 'x';
+  CHECK(zhtml_escape(&one, 1, "&", 1) == 5 && one == 0);
+  CHECK(zhtml_unescape(&one, 1, "&#x10ffff;", 10) == 4 && one == 0);
+}
+
 #if defined(_WIN32)
 struct win_cli_fds {
   int input[2], output[2], saved[2], mode[2];
@@ -382,6 +440,9 @@ int main(int argc, char **argv) {
   test_cli_entity_bounds();
   test_cli_controls();
   test_cli_read_error();
+  test_cli_output_errors();
+  test_cli_expanded_argument();
+  test_byte_bounds();
   test_numeric_leading_zero_range();
   test_kat();
   test_roundtrip();

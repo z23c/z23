@@ -7,8 +7,12 @@ references, emitting UTF-8.
 
 Strict by design: unknown entities, bare `&`, malformed or
 out-of-range numeric references, lone surrogates, and control
-characters (other than tab/LF/CR) are errors (`SIZE_MAX`), never
+character references (other than tab/LF/CR) are errors (`SIZE_MAX`), never
 silently passed through.
+
+Raw bytes, including NUL and non-ASCII bytes, are preserved; lengths count
+bytes rather than C strings. Escape output is suitable for text and quoted
+attributes. URL schemes and UTF-8 validity must be checked by the caller.
 
 ## Convention
 

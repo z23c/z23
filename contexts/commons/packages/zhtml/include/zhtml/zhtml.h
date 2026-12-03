@@ -25,7 +25,10 @@ extern "C" {
 #define ZHTML_MAX 65535u
 #endif
 
-/* Escape src[0..n) for HTML text/attribute context. */
+/* Escape src[0..n) for HTML text/quoted attribute context. Raw bytes,
+ * including embedded NUL and non-ASCII bytes, are preserved. This does
+ * not validate UTF-8 or filter URL schemes; callers must validate URLs
+ * separately before escaping them for an attribute. */
 size_t zhtml_escape(char *dst, size_t cap, const void *src, size_t n);
 
 /* Unescape src[0..n): named (amp lt gt quot apos) and numeric

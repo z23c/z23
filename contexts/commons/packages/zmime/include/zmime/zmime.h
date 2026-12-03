@@ -57,7 +57,8 @@ int zmime_parse_content_type(const char *s, size_t len,
                              zmime_content_type *out);
 
 /* Rebuild a canonical header value from a parsed structure.
- * snprintf-style: returns would-be length, NUL-terminates if cap>0. */
+ * snprintf-style: returns would-be length, NUL-terminates if out and cap
+ * are nonzero. Fields without a NUL are limited to their array bounds. */
 size_t zmime_format_content_type(const zmime_content_type *ct, char *out,
                                  size_t cap);
 

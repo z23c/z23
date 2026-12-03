@@ -9,6 +9,24 @@
 #include <stdio.h>
 #include <string.h>
 
+static int mock_puts_result, mock_flush_result;
+static size_t mock_output_len;
+static int mock_puts(const char *s) {
+  mock_output_len = strlen(s);
+  return mock_puts_result;
+}
+static int mock_flush(FILE *stream) {
+  (void)stream;
+  return mock_flush_result;
+}
+#define puts mock_puts
+#define fflush mock_flush
+#define main zmime_cli_main
+#include "../app/main.c"
+#undef main
+#undef fflush
+#undef puts
+
 static int failures = 0;
 
 #define CHECK(cond)                                                     \
@@ -254,7 +272,60 @@ static void test_quoted_byte_edges(void) {
         ct.params[0].value[0] == '\t' && ct.params[0].value[1] == '\0');
 }
 
+static void test_format_bounds(void) {
+  zmime_content_type ct;
+  char buf[1536];
+  char tiny[4] = {'x', 'x', 'x', 'x'};
+  memset(&ct, 'a', sizeof ct);
+  ct.nparams = 8;
+  for (size_t i = 0; i < 8; i++)
+    memset(ct.params[i].value, '"', sizeof ct.params[i].value);
+  size_t len = zmime_format_content_type(&ct, buf, sizeof buf);
+  CHECK(len == 64 + 1 + 64 + 8 * (2 + 32 + 1 + 2 + 2 * 64));
+  CHECK(strlen(buf) == len);
+  CHECK(zmime_format_content_type(&ct, tiny, sizeof tiny) == len);
+  CHECK(memcmp(tiny, "aaa\0", sizeof tiny) == 0);
+  CHECK(zmime_format_content_type(&ct, NULL, 42) == len);
+}
+
+static void test_cli(void) {
+  char input[1024] = "a/b";
+  char value[64];
+  char *args[] = {"zmime", input, NULL};
+  memset(value, 'x', sizeof value - 1);
+  value[sizeof value - 1] = '\0';
+  size_t pos = 3;
+  for (size_t i = 0; i < 8; i++) {
+    int n = snprintf(input + pos, sizeof input - pos, "; p=%s", value);
+    CHECK(n > 0 && (size_t)n < sizeof input - pos);
+    pos += (size_t)n;
+  }
+  mock_puts_result = 0;
+  mock_flush_result = 0;
+  CHECK(zmime_cli_main(2, args) == 0);
+  CHECK(mock_output_len == strlen(input) && mock_output_len > 512);
+  mock_puts_result = EOF;
+  CHECK(zmime_cli_main(2, args) == 1);
+  mock_puts_result = 0;
+  mock_flush_result = EOF;
+  CHECK(zmime_cli_main(2, args) == 1);
+  mock_flush_result = 0;
+}
+
+static void test_input_lengths(void) {
+  zmime_content_type ct;
+  const char embedded[] = {'a', '/', 'b', '\0', ';', 'x', '=', 'y'};
+  CHECK(zmime_parse_content_type(embedded, 3, &ct));
+  CHECK(!zmime_parse_content_type(embedded, sizeof embedded, &ct));
+  CHECK(zmime_to_extension("text/html-extra", 9) != NULL);
+  CHECK(zmime_to_extension("text/html-extra", 15) == NULL);
+  CHECK(strcmp(zmime_from_extension("htmljunk", 4), "text/html") == 0);
+}
+
 int main(void) {
+  test_cli();
+  test_input_lengths();
+  test_format_bounds();
   test_quoted_byte_edges();
   test_application_registry();
   test_registry();
