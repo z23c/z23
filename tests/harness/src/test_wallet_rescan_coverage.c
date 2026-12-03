@@ -64,6 +64,7 @@
 #include "controllers/wallet_scan.h"
 #include "controllers/wallet_helpers.h"
 #include "core/core_io.h"
+#include "base/hex.h"
 #include "encoding/utilstrencodings.h"
 #include "config/boot_cursor_state.h"
 #include "config/boot_internal.h"
@@ -698,27 +699,23 @@ static int wrc_accounting_bad_fee(struct wrc_f *f, const char *label)
     return failures;
 }
 
-static bool wrc_detail_hex_matches(struct rpc_table *tbl, const char *expected)
+static bool wrc_detail_hex_matches(struct rpc_table *tbl, const char *txid, const char *expected)
 {
     struct json_value params = {0}, id = {0}, result = {0};
     json_set_array(&params);
-    json_set_str(&id, "dc709d8120537253fd42d9f95fca2f9597b3cb6b9a4a48e7027d3254bd532e68");
+    json_set_str(&id, txid);
     bool ok = json_push_back(&params, &id) && rpc_table_execute(tbl, "gettransaction", &params, &result);
-    const char *hex = json_get_str(json_get(&result, "hex"));
-    ok = ok && hex && strcmp(hex, expected) == 0;
+    const struct json_value *hex = json_get(&result, "hex");
+    ok = expected ? ok && hex && strcmp(json_get_str(hex), expected) == 0 : !ok && !hex;
     json_free(&result);
     json_free(&id);
     json_free(&params);
     return ok;
 }
 
-static int wrc_detail_hex(struct wrc_f *f, struct wallet *original)
+static int wrc_detail_wire_paths(struct wrc_f *f, struct wallet *original, const char *wire,
+                                 const char *txid, bool release2)
 {
-    /* Wire bytes and ID independently returned by beta15 on regtest. */
-    static const char wire[] =
-        "01000000010000000000000000000000000000000000000000000000000000000000000000"
-        "ffffffff03510101ffffffff01807c814a000000001976a9146f4e18a8e511f6e461afac6e"
-        "a7fe3b4f23ccd7a888ac00000000";
     int failures = 0;
     struct wallet *w = zcl_calloc(1, sizeof(*w), "gettransaction.fixture");
     if (!w) return 1;
@@ -729,21 +726,35 @@ static int wrc_detail_hex(struct wrc_f *f, struct wallet *original)
     struct wallet_tx entry = {0};
     transaction_init(&entry.tx);
     bool decoded = decode_hex_tx(&entry.tx, wire);
-    if (decoded) transaction_compute_hash(&entry.tx);
-    WRC_CHECK("in-memory gettransaction preserves beta15 wire",
-              decoded && wallet_add_to_wallet(w, &entry) && wrc_detail_hex_matches(f->tbl, wire));
+
+    WRC_CHECK("in-memory gettransaction preserves reference wire",
+              decoded && wallet_add_to_wallet(w, &entry) && wrc_detail_hex_matches(f->tbl, txid, wire));
+    if (release2) {
+        chain_params_select(CHAIN_MAIN);
+        WRC_CHECK("ordinary profile rejects retained Ironwood memory wire",
+                  wrc_detail_hex_matches(f->tbl, txid, NULL));
+        WRC_CHECK("restore Release2", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2));
+    }
     struct node_db db;
     bool opened = node_db_open(&db, ":memory:");
     WRC_CHECK("gettransaction fixture database opened", opened);
     if (opened) {
-        uint8_t raw[(sizeof(wire) - 1) / 2];
-        struct db_wallet_tx row = {.raw_tx = raw, .raw_tx_len = sizeof(raw), .time_received = 1};
+        size_t size = strlen(wire) / 2;
+        uint8_t *raw = zcl_malloc(size, "gettransaction.fixture.raw");
+        struct db_wallet_tx row = {.raw_tx = raw, .raw_tx_len = size, .time_received = 1};
         memcpy(row.txid, entry.tx.hash.data, sizeof(row.txid));
         rpc_wallet_set_state(original, f->ms, f->datadir, f->ws, f->mempool, NULL);
         rpc_wallet_set_node_db(&db);
-        WRC_CHECK("database gettransaction preserves beta15 wire",
-                  decoded && ParseHex(wire, raw, sizeof(raw)) == sizeof(raw) &&
-                  db_wallet_tx_save(&db, &row) && wrc_detail_hex_matches(f->tbl, wire));
+        WRC_CHECK("database gettransaction preserves reference wire",
+                  decoded && raw && ParseHex(wire, raw, size) == size &&
+                  db_wallet_tx_save(&db, &row) && wrc_detail_hex_matches(f->tbl, txid, wire));
+        if (release2) {
+            chain_params_select(CHAIN_MAIN);
+            WRC_CHECK("ordinary profile rejects retained Ironwood database wire",
+                      wrc_detail_hex_matches(f->tbl, txid, NULL));
+            WRC_CHECK("restore Release2", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2));
+        }
+        free(raw);
         rpc_wallet_set_node_db(NULL);
         node_db_close(&db);
     }
@@ -753,6 +764,17 @@ static int wrc_detail_hex(struct wrc_f *f, struct wallet *original)
     wallet_free(w);
     free(w);
     return failures;
+}
+
+static int wrc_detail_hex(struct wrc_f *f, struct wallet *original)
+{
+    /* Wire bytes and ID independently returned by beta15 on regtest. */
+    static const char wire[] =
+        "01000000010000000000000000000000000000000000000000000000000000000000000000"
+        "ffffffff03510101ffffffff01807c814a000000001976a9146f4e18a8e511f6e461afac6e"
+        "a7fe3b4f23ccd7a888ac00000000";
+    return wrc_detail_wire_paths(f, original, wire,
+        "dc709d8120537253fd42d9f95fca2f9597b3cb6b9a4a48e7027d3254bd532e68", false);
 }
 
 static int wrc_accounting_history(struct wrc_f *f, struct wallet *original)
@@ -3501,6 +3523,38 @@ static bool wrc_v6_read_withdrawal(struct transaction *tx)
     return transaction_v6_decode_prefix(tx, &s, n) && !stream_remaining(&s);
 }
 
+static int wrc_detail_release2(struct wrc_f *f, struct wallet *original)
+{
+    int failures = 0;
+    struct transaction sample, frame;
+    transaction_init(&sample);
+    transaction_init(&frame);
+    bool ok = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+              wrc_v6_read_withdrawal(&sample);
+    if (ok) {
+        const struct chain_research_descriptor *profile = chain_research_profile_current();
+        zcl_write_u32_le(sample.v6_wire.data + 8, profile->release->signing_branch_id);
+        struct byte_stream bytes;
+        stream_init_from_data(&bytes, sample.v6_wire.data, sample.v6_wire.size);
+        ok = wallet_tx_read_wire(&frame, &bytes);
+    }
+    WRC_CHECK("decode independent Release2 fixture", ok);
+    if (ok) {
+        char id[65];
+        uint256_get_hex(&frame.hash, id);
+        char *hex = zcl_malloc(frame.v6_wire.size * 2 + 1, "gettransaction.fixture.hex");
+        WRC_CHECK("allocate public fixture hex", hex != NULL);
+        if (hex) {
+            zcl_hex_encode(frame.v6_wire.data, frame.v6_wire.size, hex);
+            failures += wrc_detail_wire_paths(f, original, hex, id, true);
+            free(hex);
+        }
+    }
+    transaction_free(&sample);
+    transaction_free(&frame);
+    chain_params_select(CHAIN_MAIN);
+    return failures;
+}
 static bool wrc_release2_reframe(struct transaction *tx)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
@@ -4069,6 +4123,7 @@ int test_wallet_rescan_coverage(void)
         failures += wrc_accounting_boundary(&f, w1);
         failures += wrc_accounting_history(&f, w1);
         failures += wrc_detail_hex(&f, w1);
+        failures += wrc_detail_release2(&f, w1);
         failures += wrc_accounting_shielded_funded(&f, w1);
     }
     rpc_wallet_set_state(w1, &ms, datadir, &ws, &mempool, NULL);

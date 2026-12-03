@@ -10,6 +10,7 @@
 #include "controllers/wallet_activity.h"
 #include "views/format_helpers.h"
 #include "wallet/wallet.h"
+#include "wallet/wallet_public_frame.h"
 #include "wallet/wallet_sqlite.h"
 #include "chain/chainparams.h"
 #include "config/runtime.h"
@@ -579,12 +580,12 @@ bool wallet_db_tx_deserialize(const struct db_wallet_tx *dbtx,
     struct byte_stream s;
     stream_init_from_data(&s, dbtx->raw_tx, dbtx->raw_tx_len);
     transaction_init(tx);
-    if (!transaction_deserialize(tx, &s)) {
+    if (!wallet_tx_read_wire(tx, &s) || stream_remaining(&s) ||
+        memcmp(dbtx->txid, tx->hash.data, sizeof(dbtx->txid))) {
         transaction_free(tx);
         LOG_FAIL("wallet", "wallet_db_tx_deserialize: deserialize failed (raw_tx_len=%zu)", dbtx->raw_tx_len);
     }
 
-    transaction_compute_hash(tx);
     return true;
 }
 

@@ -8,12 +8,13 @@
 
 #include "controllers/wallet_controller_internal.h"
 #include "base/hex.h"
+#include "wallet/wallet_public_frame.h"
 
 static bool wallet_detail_append_hex(struct json_value *result, const struct transaction *tx)
 {
     struct byte_stream wire;
     stream_init(&wire, 256);
-    bool ok = transaction_serialize(tx, &wire) && !wire.error &&
+    bool ok = wallet_tx_write_wire(tx, &wire) && !wire.error &&
               wire.size > 0 && wire.size <= (SIZE_MAX - 1) / 2;
     if (ok) {
         char *hex = zcl_malloc(2 * wire.size + 1, "gettransaction.hex");

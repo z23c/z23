@@ -204,14 +204,6 @@ static bool wsql_tx_reference_invalid(const struct wallet_tx *wtx, bool v2, int 
                   (!confirmed && wtx->confirms != 0));
 }
 
-static bool wsql_write_tx_bytes(const struct transaction *tx, struct byte_stream *bs)
-{
-    if (!tx->v6_wire.data && !tx->v6_wire.size)
-        return transaction_serialize(tx, bs);
-    return wallet_public_frame_checked(tx) &&
-        stream_write_bytes(bs, tx->v6_wire.data, tx->v6_wire.size);
-}
-
 bool wsql_write_tx_reference(struct wallet_sqlite *ws,
                               const struct wallet_tx *wtx, bool v2, int reference)
 {
@@ -220,7 +212,7 @@ bool wsql_write_tx_reference(struct wallet_sqlite *ws,
 
     struct byte_stream bs;
     stream_init(&bs, 512);
-    if (!wsql_write_tx_bytes(&wtx->tx, &bs)) { stream_free(&bs); return false; }
+    if (!wallet_tx_write_wire(&wtx->tx, &bs)) { stream_free(&bs); return false; }
 
     sqlite3_stmt *s = ws->stmt_tx_write;
     sqlite3_reset(s);
@@ -305,15 +297,6 @@ static bool wsql_stage_append(struct wsql_tx_stage *stage, struct wallet_tx *row
     return true;
 }
 
-static bool wsql_decode_row_tx(struct transaction *tx, struct byte_stream *bs)
-{
-    if (!transaction_v6_decode_is_prefix(bs))
-        return transaction_deserialize(tx, bs);
-    return wallet_public_frame_profile_eligible() &&
-        transaction_v6_decode_prefix(tx, bs, MAX_BLOCK_SIZE) &&
-        stream_remaining(bs) == 0 && wallet_public_frame_checked(tx);
-}
-
 static bool wsql_stage_read_row(sqlite3_stmt *s, int reference, struct wsql_tx_stage *stage)
 {
     struct wallet_tx row = {0};
@@ -326,7 +309,7 @@ static bool wsql_stage_read_row(sqlite3_stmt *s, int reference, struct wsql_tx_s
     row.from_me = sqlite3_column_int(s, 5) != 0;
     struct byte_stream bs; stream_init_from_data(&bs, raw, (size_t)raw_len);
     transaction_init(&row.tx);
-    bool ok = wsql_decode_row_tx(&row.tx, &bs);
+    bool ok = wallet_tx_read_wire(&row.tx, &bs);
     if (ok) ok = !memcmp(id, row.tx.hash.data, 32);
     row.used = true;
     if (ok) ok = wsql_stage_append(stage, &row);
@@ -348,7 +331,7 @@ static bool wsql_stage_read_legacy_row(sqlite3_stmt *s, struct wsql_tx_stage *st
     struct byte_stream bs; stream_init_from_data(&bs, raw, (size_t)raw_len);
     transaction_init(&row.tx);
     bool is_v6 = transaction_v6_decode_is_prefix(&bs);
-    bool decoded = wsql_decode_row_tx(&row.tx, &bs);
+    bool decoded = wallet_tx_read_wire(&row.tx, &bs);
     bool ok = !is_v6 || decoded;
     if (is_v6 && decoded) {
         const void *id = sqlite3_column_blob(s, 0);
