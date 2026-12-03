@@ -1957,7 +1957,7 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
     int failures = 0;
     struct dlt_call c;
     char rail[900], absent[900], rc[900], rc2[900];
-    char text[2048], want[1200];
+    char text[2048];
     const struct zcl_dlr_verify_seam seam = {rail, dlt_rvf_spawn};
     const struct zcl_dlr_verify_seam norail = {absent, dlt_rvf_spawn};
     (void)snprintf(rail, sizeof(rail), "%s/rail-stub", r->base);
@@ -1974,6 +1974,7 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
      * cache, then agent-verify, every launch through the rail with the
      * host's derived -jN. */
     char gjobs[16] = "-j1", pre[900], prefix[1600], lint[400], av[400];
+    char want[sizeof(prefix) + sizeof(lint) + sizeof(av)];
     (void)platform_build_jobs_arg(gjobs);
     (void)snprintf(pre, sizeof(pre), "%s --wait --project z23 make %s", rail,
                    gjobs);
@@ -2115,7 +2116,8 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         ASSERT(g_rvf.calls == 6);
         ASSERT(g_rvf.first_ms == 7200 * 1000); /* the gate's own default */
-        (void)snprintf(want, sizeof(want), "%s%s%s", prefix, lint, av);
+        int want_n = snprintf(want, sizeof(want), "%s%s%s", prefix, lint, av);
+        ASSERT(want_n > 0 && (size_t)want_n < sizeof(want));
         ASSERT_STR_EQ(g_rvf.log, want);
         ASSERT(dlt_slurp(rc, text, sizeof(text)));
         ASSERT(strstr(text, "bundle_sha256,bundle_verify,head,base,lint,"
@@ -2409,6 +2411,7 @@ static struct {
     int offer_calls;
     int post_calls;
     bool fail_post;
+    bool omit_peer;
     char post_kind[32];
     char post_scope[32];
     char post_agent[64];
@@ -2438,7 +2441,8 @@ static void dlt_stub_bundle_offer(const struct zcl_command_request *rq,
     (void)json_push_kv_str(&rp->data, "root", DLT_OFF_ROOT);
     (void)json_push_kv_str(&rp->data, "sha256", hex);
     (void)json_push_kv_int(&rp->data, "size", (int64_t)st.st_size);
-    (void)json_push_kv_str(&rp->data, "onion", DLT_OFF_PEER);
+    if (!g_dlt_off.omit_peer)
+        (void)json_push_kv_str(&rp->data, "onion", DLT_OFF_PEER);
     (void)json_push_kv_bool(&rp->data, "pinned", true);
 }
 
@@ -2486,6 +2490,38 @@ static void dlt_call_offer(struct dlt_call *c, const struct dlt_rig *r,
     zcl_native_handle_dev_land_remote(&c->request, &c->reply);
 }
 
+/* Compare the whole advertisement to the durable manifest, including the
+ * identities restored when a failed post reuses an existing bundle. */
+static bool dlt_offer_ready_matches(const char *bundle, const char *note,
+                                     bool peer)
+{
+    char path[960], text[2048], expected[1024];
+    struct stat st;
+    struct json_value doc;
+    if (snprintf(path, sizeof(path), "%s.offer.json", bundle) >= (int)sizeof(path) ||
+        !dlt_slurp(path, text, sizeof(text)) || stat(bundle, &st) != 0)
+        return false;
+    json_init(&doc);
+    bool ok = json_read(&doc, text, strlen(text));
+    const char *commit = json_get_str(json_get(&doc, "commit"));
+    const char *base = json_get_str(json_get(&doc, "base"));
+    const char *lane = json_get_str(json_get(&doc, "lane"));
+    const char *sha = json_get_str(json_get(&doc, "bundle_sha256"));
+    if (ok && commit && base && lane && sha) {
+        int n = snprintf(expected, sizeof(expected),
+            "READY root=%s sha256=%s size=%lld%s%s commit=%s base=%s lane=%s\nNote: %s [precheck skipped]",
+            DLT_OFF_ROOT, sha, (long long)st.st_size,
+            peer ? " peer=" : "", peer ? DLT_OFF_PEER : "",
+            commit, base, lane, note);
+        ok = n > 0 && (size_t)n < sizeof(expected) &&
+             !strcmp(expected, g_dlt_off.post_text);
+    } else {
+        ok = false;
+    }
+    json_free(&doc);
+    return ok;
+}
+
 static int dlt_send_offer_cases(void)
 {
     int failures = 0;
@@ -2504,7 +2540,7 @@ static int dlt_send_offer_cases(void)
     TEST("land.send --offer: publishes private scope=fleet READY with zero SSH") {
         memset(&g_dlt_off, 0, sizeof(g_dlt_off));
         (void)snprintf(b1, sizeof(b1), "%s/priv.bundle", r.base);
-        dlt_call_offer(&c, &r, one, b1, NULL, "s1b");
+        dlt_call_offer(&c, &r, one, b1, NULL, "review commit=abc base=bad lane=other");
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(access(r.log, F_OK) != 0);
         ASSERT_EQ(g_dlt_off.offer_calls, 1);
@@ -2518,7 +2554,8 @@ static int dlt_send_offer_cases(void)
         ASSERT(strstr(g_dlt_off.post_text, DLT_OFF_ROOT) != NULL);
         ASSERT(strstr(g_dlt_off.post_text, hex1) != NULL);
         ASSERT(strstr(g_dlt_off.post_text, DLT_OFF_PEER) != NULL);
-        ASSERT(strstr(g_dlt_off.post_text, "s1b") != NULL);
+        ASSERT(strstr(g_dlt_off.post_text, "review commit=abc base=bad lane=other") != NULL);
+        ASSERT(dlt_offer_ready_matches(b1, "review commit=abc base=bad lane=other", true));
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "scope")), "fleet");
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "root")), DLT_OFF_ROOT);
         ASSERT(!json_get_bool(json_get(&c.reply.data, "reused_bundle")));
@@ -2530,6 +2567,7 @@ static int dlt_send_offer_cases(void)
         struct stat st1, st2;
         memset(&g_dlt_off, 0, sizeof(g_dlt_off));
         g_dlt_off.fail_post = true;
+        g_dlt_off.omit_peer = true;
         (void)snprintf(b2, sizeof(b2), "%s/retry.bundle", r.base);
         dlt_call_offer(&c, &r, one, b2, NULL, "retry-note");
         ASSERT(dlt_refused(&c, "SEND_BOARD_POST_FAILED"));
@@ -2540,6 +2578,8 @@ static int dlt_send_offer_cases(void)
         ASSERT(ff != NULL);
         ASSERT_STR_EQ(json_get_str(json_get(ff, "bundle_sha256")), hex1);
         ASSERT_STR_EQ(json_get_str(json_get(ff, "root")), DLT_OFF_ROOT);
+        ASSERT(dlt_offer_ready_matches(b2, "retry-note", false));
+        ASSERT_STR_EQ(json_get_str(json_get(ff, "ready")), g_dlt_off.post_text);
         dlt_end(&c);
         /* Retry against the same bundle_out: exact inode + sha256 preserved. */
         g_dlt_off.fail_post = false;
@@ -2553,6 +2593,7 @@ static int dlt_send_offer_cases(void)
         ASSERT(json_get_bool(json_get(&c.reply.data, "reused_bundle")));
         ASSERT_STR_EQ(g_dlt_off.post_scope, "fleet");
         ASSERT(!g_dlt_off.post_has_room);
+        ASSERT(dlt_offer_ready_matches(b2, "retry-note", false));
         dlt_end(&c);
         /* Tampered existing bundle refuses SEND_BUNDLE_EXISTS without clobbering. */
         ASSERT(dlt_flip(b2, b2));

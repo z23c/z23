@@ -1653,14 +1653,14 @@ static bool dlr_offer_format_ready(const struct dlr_send *s,
 {
     int n;
     if (peer && peer[0])
-        n = snprintf(ready, cap, "READY root=%s sha256=%s size=%lld peer=%s %s %.10s%s%s",
-                     root, s->bsha, (long long)size, peer, s->lane, s->sha,
-                     s->note && s->note[0] ? " " : "",
+        n = snprintf(ready, cap, "READY root=%s sha256=%s size=%lld peer=%s commit=%s base=%s lane=%s%s%s",
+                     root, s->bsha, (long long)size, peer, s->sha, s->base, s->lane,
+                     s->note && s->note[0] ? "\nNote: " : "",
                      s->note && s->note[0] ? s->note : "");
     else
-        n = snprintf(ready, cap, "READY root=%s sha256=%s size=%lld %s %.10s%s%s",
-                     root, s->bsha, (long long)size, s->lane, s->sha,
-                     s->note && s->note[0] ? " " : "",
+        n = snprintf(ready, cap, "READY root=%s sha256=%s size=%lld commit=%s base=%s lane=%s%s%s",
+                     root, s->bsha, (long long)size, s->sha, s->base, s->lane,
+                     s->note && s->note[0] ? "\nNote: " : "",
                      s->note && s->note[0] ? s->note : "");
     return n > 0 && (size_t)n < cap;
 }

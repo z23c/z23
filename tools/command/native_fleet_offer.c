@@ -215,11 +215,28 @@ static bool offer_transport_valid(const struct offer_fields *f)
          zcl_fleet_bundle_peer_is_noise(f->peer, NULL));
 }
 
+static const char *offer_native_header_end(const char *text)
+{
+    const char *end = strchr(text, '\n');
+    return !strncmp(text, "READY root=", 11) && end &&
+           !strncmp(end, "\nNote: ", 7) ? end : NULL;
+}
+
 static bool offer_parse(const char *text, struct offer_fields *f, const char **error)
 {
+    /* Native senders put complete pins on one header line and preserve the
+     * user's free text after this signed boundary. Legacy offers still scan
+     * their whole text, including when their first line lacks source pins. */
+    enum { COMPLETE_HEADER_PINS = 1 | 2 | 4 | 16 | 32 | 64 };
+    const char *end = offer_native_header_end(text);
     memset(f, 0, sizeof(*f));
     for (const char *p = text; *p;) {
-        while (*p && isspace((unsigned char)*p)) p++;
+        while (*p && isspace((unsigned char)*p) && p != end) p++;
+        if (p == end) {
+            if ((f->seen & COMPLETE_HEADER_PINS) == COMPLETE_HEADER_PINS) break;
+            end = NULL;
+            continue;
+        }
         const char *start = p;
         while (*p && !isspace((unsigned char)*p)) p++;
         if (p != start && !offer_token(f, start, (size_t)(p - start))) return false;

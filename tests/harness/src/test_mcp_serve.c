@@ -2886,14 +2886,22 @@ static int case_fleet_offer_manifest(const char *home, const char *checkout)
         ASSERT(ms_offer_fixture(8, "READY bundle_root=" MS_HEX64 " sha256=" MS_HEX64 " announced=9", 0));
         ASSERT(ms_offer_fixture(9, "READY parser-lane |" MS_OFFER_TRANSPORT MS_OFFER_SOURCE, 0));
         ASSERT(ms_offer_fixture(10, "READY parser-lane |" MS_OFFER_TRANSPORT MS_OFFER_SOURCE " lane=other-lane", 0));
+        ASSERT(ms_offer_fixture(11, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23"
+            MS_OFFER_SOURCE " lane=parser-lane\nNote: review commit=abc base=bad lane=other root=bad sha256=bad size=0 peer=bad", 0));
+        ASSERT(ms_offer_fixture(12, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23"
+            MS_OFFER_SOURCE " lane=parser-lane commit=" MS_HEX40 "\nNote: review", 0));
+        ASSERT(ms_offer_fixture(13, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23"
+            "\nNote: commit=bad", 0));
+        ASSERT(ms_offer_fixture(14, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23"
+            MS_OFFER_SOURCE " lane=parser-lane   \nNote: commit=bad", 0));
         int port = 0;
         stub = ms_stub_start(dd, &port);
         ASSERT(stub > 0 && ms_start_node(&m, home, checkout, dd, port, err));
-        for (size_t i = 0; i < 11; i++) {
+        for (size_t i = 0; i < 15; i++) {
             snprintf(args, sizeof args, "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\"%s}",
                 g_ms_offer_ids[i], checkout, i == 0 ? ",\"scope\":\"public\"" : "");
             ASSERT(ms_tool(&m, (int)i + 40, "z23_fleet_offer", args));
-            if (i == 0 || i == 1 || i == 7 || i == 9) {
+            if (i == 0 || i == 1 || i == 7 || i == 9 || i == 11 || i == 14) {
                 ASSERT(has(&m, "\"isError\":false"));
                 ASSERT(has(&m, "fleet.bundle.fetch"));
                 ASSERT(has(&m, "zcl.dev_land_offer.v1") == (i != 1));
@@ -2921,6 +2929,9 @@ static int case_fleet_offer_manifest(const char *home, const char *checkout)
         ASSERT(ms_tool(&m, 64, "z23_run", args));
         ASSERT(has(&m, "\"isError\":false"));
         ASSERT(has(&m, "READY parser-lane:"));
+        snprintf(args, sizeof args, "{\"path\":\"fleet.board.show\",\"input\":{\"id\":\"%s\"}}", g_ms_offer_ids[11]);
+        ASSERT(ms_tool(&m, 66, "z23_run", args));
+        ASSERT(has(&m, "review commit=abc base=bad lane=other"));
         ASSERT_EQ(ms_finish(&m), 0);
         ASSERT(ms_stop_child(&stub));
     } TEST_END
