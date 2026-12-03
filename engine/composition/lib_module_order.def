@@ -92,6 +92,7 @@ LIB_MODULE("fleetfacts")
 LIB_MODULE("receipt")
 /* Bounded wire cursors depend only on base fixed-width byte helpers. */
 LIB_MODULE("codec")
+LIB_MODULE("factoryproof")
 /* RV64IM hart core for the in-binary emulator. It includes only its own header
  * and the standard integer types, so it sits at no rank above any other module. */
 LIB_MODULE("rvemu")

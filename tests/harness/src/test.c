@@ -1167,6 +1167,7 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_base_foundation(void);
       *failures += test_base_foundation(); }
     { extern int test_codec_cursor(void); *failures += test_codec_cursor(); }
+    { extern int test_factoryproof(void); *failures += test_factoryproof(); }
     { extern int test_rvemu(void); *failures += test_rvemu(); }
     { extern int test_rvuser(void); *failures += test_rvuser(); }
     { extern int test_test_fdt(void); *failures += test_test_fdt(); }
