@@ -181,6 +181,24 @@ is unavailable, it falls back to overdue and says why.
 `overdue_worker_directives` counts only overdue. Directives carry no deadline.
 `directive_queue[]` groups open directives by recipient and evidence state,
 with the oldest age in `age_s`.
+A verified board reply is reported separately in `board_replies[]`: `board_reply_seen`
+identifies a signed reply, and `board_answered` means its verified signer is the
+named recipient. Neither establishes mail delivery, acknowledgment or completion.
+`board_answered_count` is separate from mail counts; each recipient queue row
+also counts its board answers without changing its mail state or blocker. The board page and reply
+truncation fields state whether the bounded observation is partial. Follow the
+`fleet.board.private` continuation in `missing[]` to inspect more posts.
+When a compact snapshot has little space and observes neither a private post
+nor a vital, `budget_truncated.fleet=1` defers the unavailable fleet details.
+Use `z23 fleet steer brief --all` to inspect the roster and source diagnostics.
+`machine_summary` shows bounded verified roster and signed observation rows;
+a brief-only grant receives withheld route and machine identity fields. A
+`local_queue_retired` observation names an intentionally retired local queue;
+check the owning queue and any typed landing evidence in the brief.
+<!-- claim: symbol-present fmc_board_reply_note tools/command/native_fleet_steer.c # verified board reply observation -->
+<!-- claim: symbol-present fmc_brief_machines tools/command/native_fleet_steer.c # bounded machine summary -->
+<!-- claim: symbol-present fmc_land_is_retired tools/command/native_fleet_steer.c # retired local queue marker -->
+
 In the full reply (`all=true`, not `changes_only`), `stale_policy_s` is the
 72-hour planning threshold. `stale_class` and `stale_observation` describe
 only locally observed evidence, with `stale_remote_state` always `UNKNOWN`.

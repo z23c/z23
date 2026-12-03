@@ -336,6 +336,7 @@
 #include "command/native_fleet.h"
 #include "session/fleet_wiki_entry.h"
 #include "command/native_fleet_steer_compact.h"
+#include "command/native_fleet_steer_machines.h"
 #include "command/native_fleet_steer_tasks.h"
 #include "command/native_fleet_typed_index.h"
 #include "command/native_devagent_mail_projection.h"
@@ -374,6 +375,8 @@
 #endif
 
 bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
+bool zcl_fmc_board_post_verify(const struct json_value *item);
+bool zcl_fmc_retired_land_marker(const char *path);
 bool zcl_fmc_export_refs(struct json_value *refs);
 const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref);
 void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline);
@@ -442,6 +445,7 @@ static const char *const fmc_observation_names[FMC_OBS_COUNT] = {
 #define FMC_CLOSE_PREFIX "closed by sender:"
 #define FMC_OWNER_ENV "ZCL_FLEET_OWNER_NAMES"
 #define FMC_REPLY_SOFT_BUDGET 49152u
+#define FMC_COMPACT_TELEMETRY_BUDGET 7900u
 /* Leave time after board observation for local projection/serialization. */
 #define FMC_BRIEF_FINISH_RESERVE_MS 50
 /* Sessions: A, B, C, D always, plus other presence-<label> roles, at most
@@ -2739,7 +2743,7 @@ struct fmc_worker {
 struct fmc_dq_entry {
     char to[FMC_NAME_MAX + 1];
     const char *state;
-    long long open;
+    long long open, board_answered;
     long long oldest_age_s;
 };
 
@@ -3324,6 +3328,7 @@ struct fmc_caller {
 };
 
 struct fmc_emit_ctx {
+    const struct fmc_ledger_view *ledger;
     const struct fmc_caller *caller;
     long long now;
     const struct fmc_roster *ro;
@@ -4030,6 +4035,7 @@ static bool fmc_directive_queue_emit(struct json_value *data,
              json_push_kv_str(&e, "state", t->q[i].state) &&
              fmc_put_known_int(&e, "age_s", t->q[i].oldest_age_s) &&
              json_push_kv_int(&e, "open", t->q[i].open) &&
+             json_push_kv_int(&e, "board_answered", t->q[i].board_answered) &&
              fmc_put_known_int(&e, "oldest_age_s", t->q[i].oldest_age_s) &&
              json_push_back(&q, &e);
         json_free(&e);
@@ -4230,6 +4236,19 @@ static bool fmc_stale_blocker(struct json_value *blockers,
         (void)fmc_push_distinct(blockers, b, FMC_BLOCKER_CAP);
     return true;
 }
+
+#ifdef ZCL_TESTING
+bool zcl_fleet_steer_test_stale_blocker(struct json_value *blockers);
+bool zcl_fleet_steer_test_stale_blocker(struct json_value *blockers)
+{
+    struct fmc_row row = {0};
+    struct fmc_export ex = {0};
+    row.stream = "outbox.jsonl"; row.ref = "fixture"; row.to = "receiver";
+    row.row_offset = 0;
+    json_set_array(blockers);
+    return fmc_stale_blocker(blockers, &row, 200, true, &ex, "overdue", NULL);
+}
+#endif
 
 /* One line for the stale directives not spelled out, and how many of all
  * the stale ones wait behind this box's own export cursor. */
@@ -5609,8 +5628,20 @@ static void fmc_landing_note(struct fmc_landings *l,
     l->n++;
 }
 
+struct fmc_board_entry {
+    const struct json_value *post;
+    char signer[128], row_sha3[65];
+};
+
 /* Everything the mail walk writes into, so each row is one call. */
 struct fmc_mail_ctx {
+    bool (*board_resolve)(const char *, char *, size_t);
+    struct fmc_board_entry board[20];
+    size_t board_count;
+    long long board_answered;
+    bool board_reply_cut;
+    struct json_value *board_replies;
+    char resident[64];
     /* The brief's reply frame: every mail helper's scratch comes from it. */
     struct zcl_frame *fr;
     bool projection_failed;
@@ -5765,12 +5796,13 @@ static void fmc_cand_from_outcomes(struct zcl_fmc_cand_reg *cand,
 
 /* One open directive into directive_queue[], grouped by recipient. */
 static void fmc_dq_note(struct fmc_directive_tally *t, const char *to,
-                        const char *state, long long age)
+                        const char *state, long long age, bool board_answered)
 {
     for (size_t i = 0; i < t->nq; i++) {
         if (strcmp(t->q[i].to, to) != 0 || strcmp(t->q[i].state, state) != 0)
             continue;
         t->q[i].open++;
+        t->q[i].board_answered += board_answered;
         if (age > t->q[i].oldest_age_s)
             t->q[i].oldest_age_s = age;
         return;
@@ -5783,12 +5815,13 @@ static void fmc_dq_note(struct fmc_directive_tally *t, const char *to,
     (void)snprintf(e->to, sizeof(e->to), "%s", to);
     e->state = state;
     e->open = 1;
+    e->board_answered = board_answered;
     e->oldest_age_s = age;
 }
 
 static void fmc_tally_note(struct fmc_directive_tally *t,
                            const struct fmc_dstatus *st,
-                           const struct fmc_row *v, long long age, bool open)
+                           const struct fmc_row *v, long long age, bool open, bool board_answered)
 {
     t->scanned++;
     t->answered += strcmp(st->state, "answered") == 0;
@@ -5808,9 +5841,32 @@ static void fmc_tally_note(struct fmc_directive_tally *t,
         const char *state = !strcmp(st->state, "no_receiver") ||
                             !strcmp(st->state, "carriage_blocked") ||
                             !strcmp(st->state, "overdue") ? st->state : "queued";
-        fmc_dq_note(t, v->to, state, age);
+        fmc_dq_note(t, v->to, state, age, board_answered);
     }
 }
+
+#ifdef ZCL_TESTING
+const char *zcl_fleet_steer_test_board_queue_state(bool board_answered);
+const char *zcl_fleet_steer_test_board_queue_state(bool board_answered)
+{
+    struct fmc_directive_tally tally = {0};
+    struct fmc_dstatus status = {0};
+    struct fmc_row row = {0};
+    status.cls = "worker"; status.state = "overdue"; row.to = "fixture";
+    fmc_tally_note(&tally, &status, &row, 200, true, board_answered);
+    return tally.nq == 1 ? tally.q[0].state : "";
+}
+long long zcl_fleet_steer_test_board_queue_answered(bool board_answered);
+long long zcl_fleet_steer_test_board_queue_answered(bool board_answered)
+{
+    struct fmc_directive_tally tally = {0};
+    struct fmc_dstatus status = {0};
+    struct fmc_row row = {0};
+    status.cls = "worker"; status.state = "overdue"; row.to = "fixture";
+    fmc_tally_note(&tally, &status, &row, 200, true, board_answered);
+    return tally.nq == 1 ? tally.q[0].board_answered : -1;
+}
+#endif
 
 /* An open directive's work[] line, which the compact brief never cuts. */
 static void fmc_open_work_note(struct fmc_mail_ctx *c, const struct fmc_row *v,
@@ -5845,6 +5901,143 @@ static bool fmc_classify_stale(struct fmc_mail_ctx *c, const struct fmc_row *v,
     return stale;
 }
 
+static void fmc_board_parent_hash(struct fmc_mail_ctx *c, struct fmc_board_entry *e)
+{
+    const struct json_value *post = e->post;
+    const char *text = fmc_row_field(post, "text"), *ref = fmc_row_field(post, "ref");
+    uint8_t id[32], zero[32] = {0};
+    size_t n = strlen(text);
+    char raw[FLEET_BOARD_WIKI_TEXT_MAX + 2];
+    struct dev_mail_locator loc;
+    if (!c->resident[0] || strcmp(e->signer, c->resident) ||
+        strcmp(fmc_row_field(post, "kind"), "note") ||
+        strcmp(fmc_row_field(post, "receipt"), "z23.mail.v1") ||
+        !zcl_hex_decode_lower(ref, id, sizeof(id)) || memcmp(id, zero, sizeof(id)) ||
+        n + 2 > sizeof(raw)) return;
+    memcpy(raw, text, n); raw[n] = '\n'; raw[n + 1] = '\0';
+    if (dvm_projection_parse(raw, n + 1, "outbox.jsonl", 0, &loc, NULL))
+        (void)snprintf(e->row_sha3, sizeof(e->row_sha3), "%s", loc.sha3);
+}
+
+/* Resolve signed post identities and parent row hashes once, before mail. */
+static bool fmc_board_prepare(struct fmc_mail_ctx *c, const struct json_value *posts)
+{
+    bool complete = true;
+    for (size_t i = 0; posts && i < json_size(posts) && i < 20; i++) {
+        if (platform_time_monotonic_ms() >= c->deadline) return false;
+        const struct json_value *post = json_at(posts, i);
+        struct fmc_board_entry *e = &c->board[c->board_count++];
+        e->post = post;
+        const char *host = fmc_row_field(post, "host");
+        if (!c->board_resolve || !c->board_resolve(host, e->signer, sizeof(e->signer))) {
+            complete = false; continue;
+        }
+        fmc_board_parent_hash(c, e);
+    }
+    return complete && (!posts || json_size(posts) <= 20);
+}
+
+static bool fmc_board_reply_seen(const struct json_value *rows, const char *parent, const char *reply)
+{
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *v = json_at(rows, i);
+        if (!strcmp(fmc_row_field(v, "parent_id"), parent) &&
+            !strcmp(fmc_row_field(v, "reply_id"), reply)) return true;
+    }
+    return false;
+}
+
+static void fmc_board_reply_emit(struct fmc_mail_ctx *c, const struct fmc_row *row,
+                                 const struct fmc_board_entry *r, const char *id,
+                                 const char *rid, bool recipient)
+{
+    if (fmc_board_reply_seen(c->board_replies, id, rid)) return;
+    if (json_size(c->board_replies) >= 8) { c->board_reply_cut = true; return; }
+    struct json_value v = {0};
+    json_set_object(&v);
+    bool ok = json_push_kv_str(&v, "directive_ref", row->ref) &&
+        json_push_kv_str(&v, "parent_id", id) && json_push_kv_str(&v, "reply_id", rid) &&
+        json_push_kv_str(&v, "responding_host", fmc_row_field(r->post, "host")) &&
+        json_push_kv_str(&v, "responding_agent", fmc_row_field(r->post, "agent")) &&
+        json_push_kv_str(&v, "responding_receiver", r->signer) &&
+        json_push_kv_bool(&v, "board_reply_seen", true) &&
+        json_push_kv_bool(&v, "board_answered", recipient) &&
+        json_push_back(c->board_replies, &v);
+    json_free(&v);
+    if (!ok) c->projection_failed = true;
+}
+
+static bool fmc_board_reply_note(struct fmc_mail_ctx *c, const struct fmc_row *row)
+{
+    bool answered = false;
+    if (strcmp(row->stream, "outbox.jsonl")) return false;
+    for (size_t i = 0; i < c->board_count; i++) {
+        const struct fmc_board_entry *parent = &c->board[i];
+        if (!parent->row_sha3[0] || strcmp(parent->row_sha3, row->row_sha3)) continue;
+        const char *id = fmc_row_field(parent->post, "id");
+        for (size_t j = 0; j < c->board_count; j++) {
+            const struct fmc_board_entry *r = &c->board[j];
+            const char *rid = fmc_row_field(r->post, "id");
+            const char *kind = fmc_row_field(r->post, "kind");
+            if (!r->signer[0] || !strcmp(rid, id) ||
+                (strcmp(kind, "note") && strcmp(kind, "result")) ||
+                strcmp(fmc_row_field(r->post, "ref"), id)) continue;
+            bool recipient = !strcmp(r->signer, row->to);
+            answered = answered || recipient;
+            fmc_board_reply_emit(c, row, r, id, rid, recipient);
+        }
+    }
+    return answered;
+}
+
+#ifdef ZCL_TESTING
+bool zcl_fleet_steer_test_board_replies(const struct json_value *posts,
+    const struct json_value *directive, const char *resident,
+    bool (*resolve)(const char *, char *, size_t), struct json_value *out,
+    bool *answered, bool *complete, bool *truncated);
+bool zcl_fleet_steer_test_board_replies(const struct json_value *posts,
+    const struct json_value *directive, const char *resident,
+    bool (*resolve)(const char *, char *, size_t), struct json_value *out,
+    bool *answered, bool *complete, bool *truncated)
+{
+    struct fmc_mail_ctx c = {0};
+    struct fmc_row row;
+    struct json_value verified = {0};
+    if (!posts || posts->type != JSON_ARR || !resident || !out || !answered ||
+        !complete || !truncated || !fmc_row_parse(directive, &row)) return false;
+    json_set_array(out);
+    json_set_array(&verified);
+    bool all = true;
+    for (size_t i = 0; i < json_size(posts); i++) {
+        const struct json_value *post = json_at(posts, i);
+        if (!zcl_fmc_board_post_verify(post)) { all = false; continue; }
+        if (!json_push_back(&verified, post)) { json_free(&verified); return false; }
+    }
+    c.deadline = INT64_MAX;
+    c.board_resolve = resolve;
+    c.board_replies = out;
+    (void)snprintf(c.resident, sizeof(c.resident), "%s", resident);
+    *complete = fmc_board_prepare(&c, &verified) && all;
+    *answered = fmc_board_reply_note(&c, &row);
+    *truncated = c.board_reply_cut;
+    json_free(&verified);
+    return !c.projection_failed;
+}
+#endif
+
+static void fmc_directive_observe(struct fmc_mail_ctx *c, const struct fmc_row *v,
+                                  const struct json_value *rows,
+                                  const struct fmc_dstatus *st, bool open)
+{
+    if (!c->observations || !c->ro || !open || strcmp(st->cls, "worker")) return;
+    struct fmc_dstatus observed_st = *st;
+    if (fmc_typed_read_indexed(rows, v, c->typed_index) &&
+        !strcmp(observed_st.state, "queued")) observed_st.state = "acked";
+    enum fmc_observation obs = fmc_observe_stale(v, rows, &observed_st, c->now,
+                                                 &c->ex, &c->scan);
+    if (obs != FMC_OBS_NONE) c->ro->dt.observed[obs]++;
+}
+
 /* One scanned directive, its evidence class, tally and bounded blocker. */
 static void fmc_directive_scan(struct fmc_mail_ctx *c, const struct fmc_row *v,
                                const struct json_value *rows)
@@ -5859,19 +6052,12 @@ static void fmc_directive_scan(struct fmc_mail_ctx *c, const struct fmc_row *v,
                           c->typed_index);
     fmc_directive_window(&st, past);
     bool open = fmc_dstate_open(st.state);
-    if (c->observations && c->ro && open && !strcmp(st.cls, "worker")) {
-        struct fmc_dstatus observed_st = st;
-        if (fmc_typed_read_indexed(rows, v, c->typed_index) &&
-            !strcmp(observed_st.state, "queued"))
-            observed_st.state = "acked";
-        enum fmc_observation obs = fmc_observe_stale(v, rows, &observed_st, c->now,
-                                                     &c->ex, &c->scan);
-        if (obs != FMC_OBS_NONE)
-            c->ro->dt.observed[obs]++;
-    }
+    fmc_directive_observe(c, v, rows, &st, open);
     bool stale = fmc_classify_stale(c, v, rows, &st, open, age, &box);
+    bool board_answered = fmc_board_reply_note(c, v);
+    if (board_answered) c->board_answered++;
     if (c->ro)
-        fmc_tally_note(&c->ro->dt, &st, v, age, open);
+        fmc_tally_note(&c->ro->dt, &st, v, age, open, board_answered);
     fmc_open_work_note(c, v, open);
     if (!stale ||
         !fmc_stale_blocker(c->blockers, v, age, c->stale < FMC_STALE_BLOCKER_CAP,
@@ -6741,6 +6927,56 @@ static void fmc_board_observe(const struct zcl_command_request *req,
     obs->sub.ran = true;
 }
 
+static void fmc_private_next(const struct json_value *data, bool consumed,
+                             char *next, size_t cap)
+{
+    const struct json_value *more = json_get(data, "has_more");
+    const struct json_value *at = json_get(data, "next_created_at");
+    const struct json_value *id = json_get(data, "next_id");
+    uint8_t decoded[32];
+    if (consumed && json_get_bool(more) && at && at->type == JSON_INT &&
+        json_get_int(at) > 0 && id && id->type == JSON_STR &&
+        zcl_hex_decode_lower(json_get_str(id), decoded, sizeof(decoded)))
+        (void)snprintf(next, cap, "z23 fleet board list --scope=fleet --before_created_at=%lld --before_id=%s",
+                       (long long)json_get_int(at), json_get_str(id));
+}
+
+/* One bounded private page; absent or unverifiable rows never prove absence. */
+static bool fmc_private_board(const struct zcl_command_request *req,
+                              int64_t deadline, struct json_value *posts,
+                              struct json_value *missing)
+{
+    struct fmc_sub sub;
+    bool complete = false, consumed = true;
+    char next[256] = "z23 fleet board list --scope=fleet";
+    json_set_array(posts);
+    fmc_sub_begin(&sub, "zcl.fleet_board_list.v1", req, "fleet.board.list");
+    if (!sub.valid || !fmc_sub_input(&sub, "{\"scope\":\"fleet\",\"limit\":20}"))
+        goto done;
+    zcl_native_fleet_board_list_until(&sub.request, &sub.reply, deadline);
+    sub.ran = true;
+    if (!fmc_sub_ok(&sub)) goto done;
+    const struct json_value *rows = json_get(&sub.reply.data, "posts");
+    const struct json_value *more = json_get(&sub.reply.data, "has_more");
+    if (!rows || rows->type != JSON_ARR || !more || more->type != JSON_BOOL)
+        goto done;
+    complete = !json_get_bool(more);
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *post = json_at(rows, i);
+        if (platform_time_monotonic_ms() >= deadline) {
+            complete = false; consumed = false; break;
+        }
+        if (!zcl_fmc_board_post_verify(post)) { complete = false; continue; }
+        if (!json_push_back(posts, post)) { complete = false; consumed = false; break; }
+    }
+    fmc_private_next(&sub.reply.data, consumed, next, sizeof(next));
+done:
+    if (!complete) fmc_note_missing_next(missing, "fleet.board.private",
+                                         "partial_or_unavailable", 0, next, 0);
+    fmc_sub_end(&sub);
+    return complete;
+}
+
 /* Name the unread rest of the open queue: reason more_open_posts, the exact
  * next command with the reply's own cursor, never a page loop in the brief. */
 static void fmc_board_note_more(const struct json_value *data,
@@ -6834,6 +7070,7 @@ static void fmc_brief_board(struct fmc_board_observation *obs,
 
 struct fmc_ledger_view {
     long long boxes, rows, max_age, unknown_ages, overflow;
+    struct json_value latest;
 };
 
 static void fmc_ledger_ages(const struct json_value *data,
@@ -6862,14 +7099,16 @@ static void fmc_brief_ledger(const struct zcl_command_request *req,
 {
     struct fmc_sub sub;
     int64_t t0, t1;
-    *view = (struct fmc_ledger_view){-1, -1, -1, -1, -1};
+    *view = (struct fmc_ledger_view){.boxes = -1, .rows = -1, .max_age = -1,
+        .unknown_ages = -1, .overflow = -1};
+    json_init(&view->latest);
     fmc_sub_begin(&sub, "zcl.fleet_ledger_status.v1", req, "fleet.ledger.status");
     if (!sub.valid) {
         fmc_note_missing(missing, "fleet.ledger", "unknown_sibling", 0);
         fmc_sub_end(&sub);
         return;
     }
-    if (!fmc_sub_input(&sub, "{}")) {
+    if (!fmc_sub_input(&sub, "{\"vitals\":true}")) {
         fmc_note_missing(missing, "fleet.ledger", "input_encode", 0);
         fmc_sub_end(&sub);
         return;
@@ -6887,6 +7126,8 @@ static void fmc_brief_ledger(const struct zcl_command_request *req,
     view->boxes = fmc_sub_int(&sub, "boxes", -1);
     view->rows = fmc_sub_int(&sub, "rows_loaded", -1);
     fmc_ledger_ages(&sub.reply.data, view);
+    if (!json_copy_checked(&view->latest, &sub.reply.data))
+        fmc_note_missing(missing, "fleet.ledger", "projection_failed", 0);
     fmc_sub_end(&sub);
 }
 
@@ -6959,16 +7200,28 @@ static const char *fmc_landings_next(const struct fmc_landings *l)
 /* Read the owning status leaves exactly once. Status only: never step,
  * ensure, wait, retry, reap or take a scheduler lock while rendering. A
  * status that could not be read says where a landing is still seen. */
+static bool fmc_land_is_retired(void)
+{
+    char root[4096], path[4160];
+    if (!platform_state_root_existing(root, sizeof(root))) return false;
+    int n = snprintf(path, sizeof(path), "%s/land", root);
+    return n > 0 && (size_t)n < sizeof(path) && zcl_fmc_retired_land_marker(path);
+}
+
 static bool fmc_land_read(const struct zcl_command_request *req,
     struct fmc_sub *sub, struct json_value *missing, bool *complete,
     const struct fmc_landings *landings)
 {
     fmc_sub_begin(sub, "zcl.dev_land.v1", req, "dev.land");
     const char *unavailable = fmc_snapshot_source("land/queue.jsonl", false);
+    if (unavailable && !strcmp(unavailable, "source_parent_not_directory") &&
+        fmc_land_is_retired()) unavailable = "local_queue_retired";
     if (complete) *complete = unavailable == NULL;
     if (unavailable) {
-        fmc_note_missing_next(missing, "dev.land", unavailable, 0,
-                              fmc_landings_next(landings), 0);
+        const char *next = fmc_landings_next(landings);
+        if (!strcmp(unavailable, "local_queue_retired") && !next)
+            next = "the local queue is retired; check R1 dev land status for the owning queue";
+        fmc_note_missing_next(missing, "dev.land", unavailable, 0, next, 0);
         if (strcmp(unavailable, "source_missing") != 0) return false;
     }
     if (sub->valid && fmc_sub_input(sub, "{\"action\":\"status\",\"json\":true}")) {
@@ -7123,6 +7376,51 @@ static bool fmc_fit_member(struct json_value *data, struct json_value *trunc,
     return true;
 }
 
+static bool fmc_summary_fit(struct json_value *data, struct json_value *trunc, size_t budget)
+{
+    if (json_write(data, NULL, 0) <= budget) return true;
+    struct json_value *summary = (struct json_value *)json_get(data, "machine_summary");
+    if (!summary) return true;
+    json_set_object(summary);
+    return json_push_kv_bool(summary, "machines_partial", true) &&
+           json_push_kv_str(summary, "source_locator", "z23 fleet machines; z23 fleet ledger status --vitals; z23 fleet board list --scope=fleet") &&
+           fmc_trunc_add(trunc, "machine_summary", 1);
+}
+
+/* Compact machine rows own their observations, so remove complete rows only. */
+static void fmc_machine_fit(struct json_value *data, size_t budget)
+{
+    struct json_value *summary = (struct json_value *)json_get(data, "machine_summary");
+    if (!summary || summary->type != JSON_OBJ) return;
+    struct json_value *partial = (struct json_value *)json_get(summary, "machines_partial");
+    const char *const keys[] = {"unbound_vitals", "machines"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        struct json_value *rows = (struct json_value *)json_get(summary, keys[i]);
+        while (rows && rows->type == JSON_ARR && rows->num_children &&
+               json_write(data, NULL, 0) > budget) {
+            json_free(&rows->children[--rows->num_children]);
+            if (partial) json_set_bool(partial, true);
+        }
+    }
+}
+
+/* Optional observations use the space left by the original snapshot. */
+static bool fmc_observations_fit(struct json_value *data, struct json_value *trunc,
+                                 size_t budget)
+{
+    if (json_get_bool(json_get(data, "compact")) && budget > FMC_COMPACT_TELEMETRY_BUDGET)
+        budget = FMC_COMPACT_TELEMETRY_BUDGET;
+    fmc_machine_fit(data, budget);
+    if (!fmc_summary_fit(data, trunc, budget) ||
+        !fmc_fit_member(data, trunc, "board_replies", budget))
+        return false;
+    if (json_get(trunc, "board_replies")) {
+        struct json_value *cut = (struct json_value *)json_get(data, "board_replies_truncated");
+        if (cut) json_set_bool(cut, true);
+    }
+    return true;
+}
+
 static bool fmc_fit_budget(struct json_value *data, size_t budget, bool forward)
 {
     static const char *const order[] = {
@@ -7141,17 +7439,21 @@ static bool fmc_fit_budget(struct json_value *data, size_t budget, bool forward)
     json_free(&empty);
     struct json_value *trunc = (struct json_value *)json_get(data, "budget_truncated");
     if (!ok || !trunc || trunc->type != JSON_OBJ) return false;
+    if (!fmc_observations_fit(data, trunc, budget)) return false;
     for (i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
         if (forward && !strcmp(keys[i], "changes") &&
             !fmc_directory_fit(data, trunc, budget)) return false;
         if (!fmc_fit_member(data, trunc, keys[i], budget)) return false;
     }
-    return ok && (forward || fmc_directory_fit(data, trunc, budget));
+    return forward || fmc_directory_fit(data, trunc, budget);
 }
 
 struct fmc_brief_lists {
     struct json_value agents, work, blockers, candidates, changes, missing;
     struct json_value capacity, evidence, post_ids, outcomes, open_work;
+    struct json_value private_posts, private_missing, board_replies;
+    bool private_complete, board_reply_cut;
+    long long board_answered;
     /* candidates[] is emitted FROM this registry; the array above stays
      * only as the buffer zcl_fmc_cand_emit fills. landings is the same
      * kind of store for the typed landing notes the mail pass read. */
@@ -7164,7 +7466,8 @@ static void fmc_lists_init(struct fmc_brief_lists *l)
 {
     struct json_value *arrs[] = {&l->agents,   &l->work,    &l->blockers,
                                  &l->candidates, &l->changes, &l->missing,
-                                 &l->post_ids, &l->outcomes, &l->open_work};
+                                 &l->post_ids, &l->outcomes, &l->open_work,
+                                 &l->private_posts, &l->private_missing, &l->board_replies};
     size_t i;
     for (i = 0; i < sizeof(arrs) / sizeof(arrs[0]); i++) {
         json_init(arrs[i]);
@@ -7174,6 +7477,9 @@ static void fmc_lists_init(struct fmc_brief_lists *l)
     json_set_object(&l->capacity);
     json_init(&l->evidence);
     json_set_object(&l->evidence);
+    l->private_complete = false;
+    l->board_reply_cut = false;
+    l->board_answered = 0;
     zcl_fmc_cand_init(&l->cand);
     fmc_landings_init(&l->landings);
     zcl_fmc_tasks_init(&l->tasks);
@@ -7185,7 +7491,8 @@ static void fmc_lists_free(struct fmc_brief_lists *l)
     struct json_value *all[] = {&l->agents,   &l->work,     &l->blockers,
                                 &l->candidates, &l->changes, &l->missing,
                                 &l->capacity, &l->evidence, &l->post_ids,
-                                &l->outcomes, &l->open_work};
+                                &l->outcomes, &l->open_work, &l->private_posts,
+                                &l->private_missing, &l->board_replies};
     size_t i;
     for (i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         json_free(all[i]);
@@ -7750,6 +8057,72 @@ static void fmc_brief_finalize(const struct zcl_command_request *req,
     reply->exit_code = 0;
 }
 
+static bool fmc_brief_machines(struct zcl_command_reply *reply,
+                               const struct fmc_brief_lists *lists,
+                               const struct fmc_emit_ctx *ec)
+{
+    if (!fmc_routes_allowed(ec->caller))
+        return json_push_kv_str(&reply->data, "machine_scope", "withheld");
+    struct json_value roster = {0};
+    struct zcl_fmc_machines view;
+    zcl_fmc_machines_init(&view);
+    bool roster_ok = zcl_fmc_roster_read_existing(&roster);
+    const struct json_value *workers = json_get(&reply->data, "workers");
+    bool worker_complete = json_get_bool(json_get(&reply->data, "workers_total_exact")) &&
+                           !json_get_bool(json_get(&reply->data, "workers_truncated"));
+    bool ok = zcl_fmc_machines_project_latest(&view,
+        roster_ok ? &roster : NULL, &ec->ledger->latest,
+        workers, worker_complete, &lists->private_posts, lists->private_complete,
+        zcl_devagent_boardmail_peer_name, ec->now, ZCL_FMC_MACHINE_FRESH_S) &&
+        zcl_fmc_machines_emit_compact(&view, &reply->data, 2500);
+    json_free(&roster);
+    zcl_fmc_machines_free(&view);
+    return ok;
+}
+
+static bool fmc_defer_fleet(const struct json_value *data, const struct fmc_brief_lists *l,
+                            const struct fmc_ledger_view *ledger)
+{
+    return json_get_bool(json_get(data, "compact")) && json_size(&l->private_missing) &&
+           !json_size(&l->private_posts) && !json_size(json_get(&ledger->latest, "vitals")) &&
+           json_write(data, NULL, 0) + json_write(&l->private_missing, NULL, 0) >
+               FMC_COMPACT_TELEMETRY_BUDGET;
+}
+
+static bool fmc_note_deferred_fleet(struct json_value *data)
+{
+    struct json_value cut = {0};
+    json_set_object(&cut);
+    bool ok = json_push_kv_int(&cut, "fleet", 1) && json_push_kv(data, "budget_truncated", &cut);
+    json_free(&cut);
+    return ok;
+}
+
+static bool fmc_brief_board_summary(struct zcl_command_reply *reply,
+                                    const struct fmc_brief_lists *l,
+                                    const struct fmc_emit_ctx *ec,
+                                    const struct fmc_mail_view *mv)
+{
+    if (mv && mv->forward) return true;
+    if (fmc_defer_fleet(&reply->data, l, ec->ledger)) return fmc_note_deferred_fleet(&reply->data);
+    struct json_value *missing = (struct json_value *)json_get(&reply->data, "missing");
+    if (!missing || missing->type != JSON_ARR) return false;
+    for (size_t i = 0; i < json_size(&l->private_missing); i++)
+        if (!json_push_back(missing, json_at(&l->private_missing, i))) return false;
+    return json_push_kv_str(&reply->data, "board_scope", fmc_routes_allowed(ec->caller) ? "verified_fleet" : "withheld") &&
+        json_push_kv(&reply->data, "board_replies", &l->board_replies) &&
+        json_push_kv_bool(&reply->data, "board_page_complete", l->private_complete) &&
+        json_push_kv_int(&reply->data, "board_answered_count", l->board_answered) &&
+        json_push_kv_bool(&reply->data, "board_replies_truncated", l->board_reply_cut) &&
+        fmc_brief_machines(reply, l, ec);
+}
+
+static bool fmc_brief_landing_needed(const struct fmc_mail_view *mv,
+                                     const struct fmc_landings *landings)
+{
+    return !mv || !mv->forward || landings->n > 0;
+}
+
 static bool fmc_brief_view(struct zcl_command_reply *reply, struct fmc_brief_lists *l,
                            struct fmc_roster *ro, const struct fmc_emit_ctx *ec,
                            bool changes_only, const struct fmc_mail_view *mv)
@@ -7782,7 +8155,7 @@ static bool fmc_brief_view(struct zcl_command_reply *reply, struct fmc_brief_lis
          * read a typed landing note: its budget is the caller's, and an
          * empty list with three counts would spend seventy-six bytes of
          * it. */
-        if ((!mv || !mv->forward || l->landings.n > 0) &&
+        if (fmc_brief_landing_needed(mv, &l->landings) &&
             !fmc_landings_emit(&reply->data, &l->landings)) {
             fmc_fail(reply, "BRIEF_PROJECTION_FAILED",
                      "landing observations could not be copied", "json");
@@ -7804,6 +8177,7 @@ static bool fmc_brief_compacts(const struct zcl_command_request *req,
 static bool fmc_brief_snapshot_tail(const struct zcl_command_request *req,
                                     struct zcl_command_reply *reply,
                                     struct fmc_brief_lists *l,
+                                    const struct fmc_emit_ctx *ec,
                                     const struct fmc_mail_view *mv)
 {
     if (!fmc_brief_tasks_emit(l, reply)) return false;
@@ -7812,12 +8186,14 @@ static bool fmc_brief_snapshot_tail(const struct zcl_command_request *req,
         return false;
     }
     /* A caller's own limit keeps its changes count. */
-    if (!fmc_brief_compacts(req, mv) ||
-        zcl_fmc_brief_compact(&reply->scratch, &reply->data,
-                              !json_get(req->input, "limit"),
-                              &l->open_work))
-        return true;
-    fmc_fail(reply, "BRIEF_PROJECTION_FAILED", "compact brief could not be copied", "all");
+    if (fmc_brief_compacts(req, mv) &&
+        !zcl_fmc_brief_compact(&reply->scratch, &reply->data,
+                               !json_get(req->input, "limit"), &l->open_work)) {
+        fmc_fail(reply, "BRIEF_PROJECTION_FAILED", "compact brief could not be copied", "all");
+        return false;
+    }
+    if (fmc_brief_board_summary(reply, l, ec, mv)) return true;
+    fmc_fail(reply, "BRIEF_PROJECTION_FAILED", "machine evidence could not be copied", "fleet.machines");
     return false;
 }
 
@@ -7851,7 +8227,7 @@ static void fmc_brief_reply(const struct zcl_command_request *req, struct zcl_co
         fmc_fail(reply, "BRIEF_PROJECTION_FAILED", "missing metadata could not be copied", "json");
         return;
     }
-    if (!changes_only && !fmc_brief_snapshot_tail(req, reply, l, mv)) return;
+    if (!changes_only && !fmc_brief_snapshot_tail(req, reply, l, ec, mv)) return;
     fmc_brief_finalize(req, reply, mv, !changes_only, ec->qv->tok_last);
 }
 
@@ -8112,6 +8488,27 @@ static bool fmc_full_observations(const struct zcl_command_request *req,
     return !changes_only && json_get_bool(json_get(req->input, "all"));
 }
 
+static void fmc_private_setup(const struct zcl_command_request *req,
+                              const struct fmc_caller *who, int64_t deadline,
+                              struct fmc_brief_lists *l, struct fmc_mail_ctx *mc)
+{
+    if (!fmc_routes_allowed(who)) return;
+    char resume[4096];
+    if (fmc_brief_resume(req, resume, sizeof(resume)) != 0) return;
+    l->private_complete = fmc_private_board(req, deadline, &l->private_posts, &l->private_missing);
+    struct json_value names = {0};
+    bool truncated = false;
+    json_set_array(&names);
+    (void)zcl_devagent_boardmail_directory_with_self(&names, &truncated,
+                                                    mc->resident, sizeof(mc->resident));
+    json_free(&names);
+    if (!fmc_board_prepare(mc, &l->private_posts)) {
+        l->private_complete = false;
+        fmc_note_missing_next(&l->private_missing, "fleet.board.private", "identity_or_budget_partial", 0,
+                              "z23 fleet board list --scope=fleet", 0);
+    }
+}
+
 static void fmc_do_brief(const struct zcl_command_request *req,
                          struct zcl_command_reply *reply,
                          const struct fmc_caller *who)
@@ -8142,14 +8539,17 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     memset(&mv, 0, sizeof(mv));
     json_init(&mv.skipped_spans);
     json_set_array(&mv.skipped_spans);
-    fmc_board_observe(req, observation_deadline_ms, &board);
     memset(&mc, 0, sizeof(mc));
     mc.fr = &reply->scratch;
+    mc.board_replies = &l.board_replies;
     mc.observations = fmc_full_observations(req, changes_only);
     ro.dt.observations = mc.observations;
     json_init(&mc.refs);
     json_init(&mc.carriage);
     mc.deadline = observation_deadline_ms;
+    mc.board_resolve = zcl_devagent_boardmail_peer_name;
+    fmc_private_setup(req, who, observation_deadline_ms, &l, &mc);
+    fmc_board_observe(req, observation_deadline_ms, &board);
     mc.agents = &l.agents;
     mc.work = &l.work;
     mc.open_work = &l.open_work;
@@ -8175,6 +8575,8 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     ro.dt.carriage = &mc.carriage;
     ro.dt.forward_page = mv.forward;
     ro.window_cut = mv.window_cut;
+    l.board_answered = mc.board_answered;
+    l.board_reply_cut = mc.board_reply_cut;
     fmc_brief_queue(req, &l.work, &l.cand, &l.missing,
                     &qv, &l.outcomes, &l.tasks);
     fmc_brief_land(req, &l.tasks, &l.missing, changes_only, mc.landings);
@@ -8189,6 +8591,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     lo.mail_ok = mv.ok;
     fmc_intake_read(&lo);
     fmc_roster_local(&ro, &qv, &lo);
+    ec.ledger = &ledger;
     ec.now = mc.now;
     ec.caller = who;
     ec.ro = &ro;
@@ -8209,6 +8612,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     json_free(&mc.refs);
     json_free(&mc.carriage);
     json_free(&mv.skipped_spans);
+    json_free(&ledger.latest);
     fmc_lists_free(&l);
     fmc_roster_free(&ro);
 }

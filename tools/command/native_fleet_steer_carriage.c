@@ -1,18 +1,29 @@
 /* purpose: bounded read-only evidence for fleet steer directive carriage. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
+#include "base/hex.h"
 #include "command/native_command.h"
 #include "command/native_devagent.h"
 #include "command/native_fleet_presence.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
 #include "platform/state_root.h"
+#include "platform/time_compat.h"
+#include "session/fleet_board_proto.h"
 #include "util/log_macros.h"
 
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+bool zcl_fmc_board_post_verify(const struct json_value *item);
+bool zcl_fmc_retired_land_marker(const char *path);
 bool zcl_fmc_export_refs(struct json_value *refs);
 const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref);
 void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline);
@@ -99,11 +110,19 @@ const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref)
 }
 
 static bool carriage_rpc(const char *method, const char *params, int64_t deadline,
-                         struct json_value *out)
+                         struct json_value *out, bool *expired)
 {
+    *expired = platform_time_monotonic_ms() >= deadline;
+    if (*expired) return false;
+    struct zcl_native_rpc_target target;
+    zcl_native_rpc_target_enter(&target, ZCL_NATIVE_RPC_CARRY);
     zcl_native_bridge_ensure_rpc();
     char *raw = node_rpc_call_until(method, params, 100, deadline);
+    zcl_native_rpc_target_leave(&target);
     bool ok = raw && json_read(out, raw, strlen(raw)) && out->type == JSON_OBJ;
+    const struct json_value *code = ok ? json_get(json_get(out, "error"), "code") : NULL;
+    *expired = code && code->type == JSON_INT &&
+               json_get_int(code) == NODE_RPC_DEADLINE_EXPIRED;
     free(raw);
     return ok;
 }
@@ -152,29 +171,36 @@ static const char *carriage_unavailable(bool board_ok, bool dht_ok,
     return NULL;
 }
 
+static bool carriage_project(struct json_value *out, const struct json_value *c,
+                             const struct json_value *dht, const char *why)
+{
+    bool ok = true;
+    if (c && c->type == JSON_OBJ) {
+        const struct json_value *peers = json_get(c, "peers");
+        if (peers && peers->type == JSON_ARR) ok = json_push_kv(out, "peers", peers);
+        ok = ok && carriage_skips(out, c);
+    }
+    if (dht && dht->type == JSON_OBJ) ok = ok && json_push_kv(out, "dht", dht);
+    if (why) ok = ok && json_push_kv_str(out, "unavailable", why);
+    return ok;
+}
+
 void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline)
 {
     struct json_value board, identity;
     json_init(&board);
     json_init(&identity);
     json_set_object(out);
-    bool board_ok = carriage_rpc("fleet_board", "[{\"op\":\"status\"}]", deadline, &board);
-    bool dht_ok = carriage_rpc("dumpstate", "[\"machine_identity\"]", deadline, &identity);
+    bool board_expired = false, dht_expired = false;
+    bool board_ok = carriage_rpc("fleet_board", "[{\"op\":\"status\"}]", deadline, &board, &board_expired);
     const struct json_value *c = json_get(&board, "carriage");
+    bool board_has_carriage = board_ok && carriage_board_ok(&board) && c && c->type == JSON_OBJ;
+    bool dht_ok = board_has_carriage && carriage_rpc("dumpstate", "[\"machine_identity\"]", deadline, &identity, &dht_expired);
     const struct json_value *dht = json_get(json_get(&identity, "state"), "authenticated_dht");
     const char *why = carriage_unavailable(board_ok, dht_ok, &board, dht);
-    bool ok = true;
-    if (c && c->type == JSON_OBJ) {
-        const struct json_value *peers = json_get(c, "peers");
-        if (peers && peers->type == JSON_ARR)
-            ok = json_push_kv(out, "peers", peers);
-        ok = ok && carriage_skips(out, c);
-    }
-    if (dht && dht->type == JSON_OBJ)
-        ok = ok && json_push_kv(out, "dht", dht);
-    if (why)
-        ok = ok && json_push_kv_str(out, "unavailable", why);
-    if (!ok)
+    if (board_expired || (board_has_carriage && dht_expired))
+        why = "observation deadline exhausted";
+    if (!carriage_project(out, c, dht, why))
         LOG_WARN("fleet.steer", "carriage evidence projection incomplete");
     json_free(&board);
     json_free(&identity);
@@ -264,4 +290,99 @@ bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *t
                      ref, to, cause,
                      behind ? "; row sits behind this box's board mail export" : "", next);
     return n > 0 && (size_t)n < cap;
+}
+
+static const char *board_field(const struct json_value *post, const char *name)
+{
+    const struct json_value *v = json_get(post, name);
+    return v && v->type == JSON_STR ? json_get_str(v) : NULL;
+}
+
+static bool board_copy(char *dst, size_t cap, const char *src)
+{
+    if (!src || strlen(src) >= cap) return false;
+    memcpy(dst, src, strlen(src) + 1);
+    return true;
+}
+
+/* Verify the exact signed fleet-scope fields before using board evidence. */
+static bool board_numbers(const struct json_value *item, struct fleet_board_post *p,
+                          const char *text)
+{
+    const struct json_value *created = json_get(item, "created_at");
+    const struct json_value *ttl = json_get(item, "ttl"), *len = json_get(item, "text_len");
+    if (!created || created->type != JSON_INT || json_get_int(created) < 0 ||
+        !ttl || ttl->type != JSON_INT || json_get_int(ttl) < 0 ||
+        (uint64_t)json_get_int(ttl) > UINT32_MAX || !len || len->type != JSON_INT ||
+        json_get_int(len) < 0 || (uint64_t)json_get_int(len) != strlen(text)) return false;
+    p->created_at = (uint64_t)json_get_int(created);
+    p->ttl = (uint32_t)json_get_int(ttl);
+    p->text_len = (uint32_t)json_get_int(len);
+    return true;
+}
+
+static bool board_identity(const struct json_value *item, struct fleet_board_post *p)
+{
+    const char *id = board_field(item, "id"), *ref = board_field(item, "ref");
+    const char *host = board_field(item, "host"), *sig = board_field(item, "signature");
+    return id && ref && host && sig &&
+        zcl_hex_decode_lower(id, p->id, sizeof(p->id)) &&
+        zcl_hex_decode_lower(ref, p->ref, sizeof(p->ref)) &&
+        zcl_hex_decode_lower(host, p->host_pubkey, sizeof(p->host_pubkey)) &&
+        zcl_hex_decode_lower(sig, p->signature, sizeof(p->signature));
+}
+
+bool zcl_fmc_board_post_verify(const struct json_value *item)
+{
+    struct fleet_board_post p = {0};
+    const char *kind = board_field(item, "kind"), *scope = board_field(item, "scope");
+    const char *text = board_field(item, "text"), *agent = board_field(item, "agent");
+    const char *receipt = board_field(item, "receipt");
+    if (!kind || !scope || strcmp(scope, "fleet") || !text || !agent) return false;
+    return fleet_board_kind_from_name(kind, &p.kind) &&
+        fleet_board_scope_from_name(scope, &p.scope) &&
+        board_copy(p.agent, sizeof(p.agent), agent) &&
+        board_copy(p.receipt, sizeof(p.receipt), receipt ? receipt : "") &&
+        board_copy(p.text, sizeof(p.text), text) && board_numbers(item, &p, text) &&
+        board_identity(item, &p) && fleet_board_post_verify(&p) == FLEET_BOARD_OK;
+}
+
+
+#if !defined(_WIN32) && defined(O_NOFOLLOW)
+static bool marker_read(int fd, char *bytes, size_t size)
+{
+    size_t used = 0;
+    while (used < size) {
+        ssize_t n = read(fd, bytes + used, size - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        used += (size_t)n;
+    }
+    char extra; ssize_t n;
+    do { n = read(fd, &extra, 1); } while (n < 0 && errno == EINTR);
+    return n == 0;
+}
+#endif
+
+/* This exact local marker records the intentionally retired R2 queue. */
+bool zcl_fmc_retired_land_marker(const char *path)
+{
+#if defined(_WIN32) || !defined(O_NOFOLLOW)
+    (void)path;
+    return false;
+#else
+    static const char marker[] = "RETIRED 2026-10-22: r2 runs no land queue. The single land queue is on r1; see ~/.local/state/z23/dev/land-archive-20261022/RETIRED.txt\n";
+    if (!path) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    char bytes[sizeof(marker)];
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size == (off_t)(sizeof(marker) - 1);
+    ok = ok && marker_read(fd, bytes, sizeof(marker) - 1);
+    ok = ok && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+         st.st_size == (off_t)(sizeof(marker) - 1);
+    if (close(fd) != 0) ok = false;
+    return ok && !memcmp(bytes, marker, sizeof(marker) - 1);
+#endif
 }

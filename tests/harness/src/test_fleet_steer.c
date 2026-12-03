@@ -24,10 +24,12 @@
 #include "chainlog/chainlog.h"
 #include "crypto/ed25519.h"
 #include "fleet_enrol.h"
+#include "session/fleet_board_proto.h"
 #include "fleetledger/fleet_ledger.h"
 #include "command/native_devagent.h"
 #include "command/native_fleet.h"
 #include "command/native_fleet_presence.h"
+#include "command/native_fleet_steer_machines.h"
 #include "config/command_catalog.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
@@ -98,6 +100,7 @@ static bool g_fmx_isolated;
 static bool g_fmx_route_ready;
 static bool g_fmx_leave_route_unknown;
 static bool fmx_plant_roster(char signer_hex[65]);
+static void fmx_key_byte(uint8_t byte, uint8_t seed[32], uint8_t pub[32]);
 #if defined(_WIN32)
 static wchar_t g_fmx_saved_root[32768];
 #else
@@ -1105,6 +1108,12 @@ static int fmx_t_brief_empty(void)
         char untouched[600];
         struct stat st;
         (void)snprintf(untouched, sizeof(untouched), "%s/z23", g_fmx_state);
+        ASSERT(lstat(untouched, &st) != 0 && errno == ENOENT);
+#endif
+        struct json_value existing_roster = {0};
+        ASSERT(!zcl_fmc_roster_read_existing(&existing_roster));
+        json_free(&existing_roster);
+#if !defined(_WIN32)
         ASSERT(lstat(untouched, &st) != 0 && errno == ENOENT);
 #endif
         fmx_brief(&b, NULL, 0);
@@ -8914,6 +8923,8 @@ static int fmx_t_export_stall(void)
         ASSERT(fmx_blocker_has(&g, "directive stall-ref to node-b: no receiver "
                                    "presence on record since it was sent"));
         ASSERT(!fmx_blocker_has(&g, "behind this box's board mail export"));
+        ASSERT_STR_EQ(fmx_str(&g, "machine_scope"), "withheld");
+        ASSERT_STR_EQ(fmx_str(&g, "board_scope"), "withheld");
         fmx_end(&g);
         /* The cursor past every row: nothing waits and nothing is said. */
         fmx_cursor(st.head + st.behind);
@@ -11238,9 +11249,9 @@ static int64_t fmx_board_clock(void *self) { (void)self; return g_fmx_board_now;
 static void fmx_board_expire(void) { g_fmx_board_now += INT64_C(10000000000); }
 static char *fmx_board_rpc(const char *method, const char *params)
 {
-    (void)params;
     if (strcmp(method, "fleet_board")) return NULL;
     g_fmx_board_calls++;
+    (void)params;
     return strdup("{\"ok\":true,\"has_more\":false,\"posts\":[{\"id\":\"board-id\",\"kind\":\"note\",\"agent\":\"board-agent\",\"text\":\"hello\"}]}");
 }
 
@@ -11278,10 +11289,83 @@ static int fmx_t_board_deadline(void)
 }
 
 static const char *g_fmx_board_body;
+static int g_fmx_signed_open, g_fmx_signed_fleet;
 static char *fmx_board_body_rpc(const char *method, const char *params)
 {
-    (void)params;
+    if (!strcmp(method, "fleet_board") && strstr(params, "\"open\":true")) g_fmx_signed_open++;
+    if (!strcmp(method, "fleet_board") && strstr(params, "\"scope\":\"fleet\"")) g_fmx_signed_fleet++;
     return strcmp(method, "fleet_board") ? NULL : strdup(g_fmx_board_body);
+}
+
+static void fmx_signed_parent(struct fleet_board_post *p, const uint8_t *ref)
+{
+    if (ref) memcpy(p->ref, ref, 32);
+    else (void)snprintf(p->receipt, sizeof(p->receipt), "z23.mail.v1");
+}
+
+static bool fmx_signed_board_row(struct json_value *row, uint8_t seed_byte,
+                                 uint8_t kind, const char *text,
+                                 const uint8_t *ref, uint8_t *id_out)
+{
+    uint8_t seed[32], pub[32];
+    fmx_key_byte(seed_byte, seed, pub);
+    struct fleet_board_post p = {0};
+    p.kind = kind; p.scope = FLEET_BOARD_SCOPE_FLEET;
+    p.created_at = 1796240000; p.ttl = 86400;
+    (void)snprintf(p.agent, sizeof(p.agent), "fixture");
+    (void)snprintf(p.text, sizeof(p.text), "%s", text); p.text_len = (uint32_t)strlen(p.text);
+    fmx_signed_parent(&p, ref);
+    if (fleet_board_post_sign(&p, seed, pub) != FLEET_BOARD_OK) return false;
+    if (id_out) memcpy(id_out, p.id, 32);
+    char id[65], parent[65], host[65], sig[129];
+    zcl_hex_encode(p.id, 32, id); zcl_hex_encode(p.ref, 32, parent);
+    zcl_hex_encode(p.host_pubkey, 32, host); zcl_hex_encode(p.signature, 64, sig);
+    json_set_object(row);
+    bool ok = json_push_kv_str(row, "id", id) && json_push_kv_str(row, "ref", parent) &&
+        json_push_kv_str(row, "host", host) && json_push_kv_str(row, "signature", sig) &&
+        json_push_kv_str(row, "kind", kind == FLEET_BOARD_KIND_NOTE ? "note" : "result");
+    ok = json_push_kv_str(row, "scope", "fleet") && json_push_kv_str(row, "agent", p.agent) && ok;
+    ok = json_push_kv_str(row, "receipt", p.receipt) && json_push_kv_str(row, "text", p.text) && ok;
+    ok = json_push_kv_int(row, "text_len", p.text_len) && json_push_kv_int(row, "created_at", (int64_t)p.created_at) && ok;
+    return json_push_kv_int(row, "ttl", p.ttl) && ok;
+}
+
+static int fmx_t_signed_unable_stays_overdue(void)
+{
+    int failures = 0;
+    TEST("steer: signed unable reply is visible without clearing overdue blocker") {
+        struct fmx_stall stall; struct fmx_call call;
+        struct json_value parent = {0}, reply = {0}, rows = {0}, body = {0};
+        static char wire[16384]; uint8_t parent_id[32];
+        const char *raw = "{\"seq\":7,\"ts\":\"2026-01-01T00:00:02Z\",\"from\":\"" FMX_SENDER "\","
+                          "\"to\":\"node-b\",\"kind\":\"directive\",\"body\":\"do the thing\",\"ref\":\"stall-ref\"}";
+        fmx_isolate("signed_unable"); fmx_prime_mail();
+        ASSERT(fmx_stall_fixture(&stall));
+        struct json_value roster = {0};
+        ASSERT(zcl_fmc_roster_read_existing(&roster));
+        ASSERT_EQ(json_get_int(json_get(&roster, "total")), 2);
+        ASSERT_EQ(json_size(json_get(&roster, "machines")), 2);
+        json_free(&roster);
+        ASSERT(fmx_signed_board_row(&parent, 0x21, FLEET_BOARD_KIND_NOTE, raw, NULL, parent_id));
+        ASSERT(fmx_signed_board_row(&reply, 0x62, FLEET_BOARD_KIND_RESULT, "unable", parent_id, NULL));
+        json_set_array(&rows); json_set_object(&body);
+        ASSERT(json_push_back(&rows, &parent) && json_push_back(&rows, &reply));
+        ASSERT(json_push_kv_bool(&body, "ok", true) && json_push_kv_bool(&body, "has_more", false));
+        ASSERT(json_push_kv(&body, "posts", &rows));
+        ASSERT(json_write(&body, wire, sizeof(wire)) < sizeof(wire));
+        g_fmx_board_body = wire; g_fmx_signed_open = 0; g_fmx_signed_fleet = 0;
+        node_rpc_client_set_test_hook(fmx_board_body_rpc);
+        ASSERT(fmx_brief_ok(&call));
+        ASSERT_EQ(g_fmx_signed_open, 1);
+        ASSERT_EQ(g_fmx_signed_fleet, 1);
+        const struct json_value *observed = fmx_arr(&call, "board_replies");
+        ASSERT(observed && json_size(observed) == 1);
+        ASSERT(json_get_bool(json_get(json_at(observed, 0), "board_answered")));
+        ASSERT(fmx_blocker_has(&call, "directive stall-ref to node-b"));
+        fmx_end(&call); json_free(&body); json_free(&rows); json_free(&reply); json_free(&parent);
+        node_rpc_client_set_test_hook(fmx_no_node); fmx_restore(); PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node); fmx_restore(); return failures;
 }
 
 static int fmx_t_board_evidence_failures(void)
@@ -13087,6 +13171,9 @@ static int fmx_t_brief_compact_default(void)
                        json_write(&d.reply.data.children[i], NULL, 0));
         }
         ASSERT(json_write(&d.reply.data, NULL, 0) < 8000u);
+        ASSERT_EQ(fmx_wint(fmx_get(&d, "budget_truncated"), "fleet"), 1);
+        ASSERT(fmx_get(&d, "machine_summary") == NULL);
+        ASSERT(fmx_get(&f, "machine_summary") != NULL);
         ASSERT(json_write(&f.reply.data, NULL, 0) > 8000u);
         fmx_end(&d);
         fmx_end(&f);
@@ -13858,11 +13945,27 @@ static bool fmx_compat_measurements(struct json_value *data)
     return true;
 }
 
-/* Remove only the six added keys, and only at their documented locations. */
+/* Project the historical keys; additive board and machine fields are checked separately. */
+static bool fmx_compat_additive(const char *key)
+{
+    return !strcmp(key, "board_scope") || !strcmp(key, "board_replies") ||
+           !strcmp(key, "board_page_complete") || !strcmp(key, "board_answered_count") ||
+           !strcmp(key, "board_replies_truncated") || !strcmp(key, "machine_summary") ||
+           !strcmp(key, "machine_scope");
+}
+
+static bool fmx_compat_private_row(const struct json_value *row)
+{
+    const struct json_value *source = json_get(row, "source");
+    return source && source->type == JSON_STR &&
+           !strcmp(json_get_str(source), "fleet.board.private");
+}
+
 static bool fmx_compat_skip(const char *key, int level)
 {
+    if (level == 6 && !strcmp(key, "board_answered")) return true;
     if (level == 0)
-        return !strcmp(key, "stale_policy_s") ||
+        return fmx_compat_additive(key) || !strcmp(key, "stale_policy_s") ||
                !strcmp(key, "stale_observed_worker_directives") ||
                !strcmp(key, "stale_counts");
     if (level == 3)
@@ -13874,6 +13977,9 @@ static bool fmx_compat_skip(const char *key, int level)
 
 static int fmx_compat_level(int level, const char *key)
 {
+    if (level == 0 && key && !strcmp(key, "missing")) return 4;
+    if (level == 0 && key && !strcmp(key, "directive_queue")) return 5;
+    if (level == 5) return 6;
     if (level == 0 && key && !strcmp(key, "changes")) return 1;
     if (level == 1) return 2;
     if (level == 2 && key && !strcmp(key, "reply")) return 3;
@@ -13890,6 +13996,7 @@ static bool fmx_compat_copy(struct json_value *dst, const struct json_value *src
     for (size_t i = 0; i < src->num_children; i++) {
         struct json_value child;
         const char *key = src->type == JSON_OBJ ? src->keys[i] : NULL;
+        if (level == 4 && !key && fmx_compat_private_row(&src->children[i])) continue;
         if (key && fmx_compat_skip(key, level)) continue;
         int next = fmx_compat_level(level, key);
         json_init(&child);
@@ -13949,13 +14056,21 @@ static int fmx_t_observed_compat(void)
         ASSERT(strstr(text, "\"stale_policy_s\":") == NULL);
         ASSERT(strstr(text, "\"stale_observed_worker_directives\":") == NULL);
         ASSERT(strstr(text, "\"stale_counts\":") == NULL);
-        ASSERT(fmx_compat_digest(&d.reply.data, digest));
+        ASSERT(fmx_get(&d, "machine_summary") != NULL);
+        ASSERT(fmx_get(&d, "board_scope") != NULL);
+        ASSERT(fmx_get(&d, "board_replies") != NULL);
+        ASSERT(fmx_compat_copy(&comparable, &d.reply.data, 0));
+        ASSERT(fmx_compat_digest(&comparable, digest));
+        json_free(&comparable); json_init(&comparable);
         ASSERT_STR_EQ(digest, "5cb651aa0a8f3ee29fab0fe09ad5221c786cec865422d0e9834ec59d849f15b6");
         fmx_end(&d);
         ASSERT(fmx_brief_ok(&b));
         ASSERT(fmx_blocker_has(&b, "directive older to silent-worker:"));
         ASSERT_EQ(fmx_wint(fmx_get(&b, "cost"), "reply_bytes"),
                   (long long)json_write(&b.reply.data, NULL, 0));
+        ASSERT(fmx_get(&b, "machine_summary") != NULL);
+        ASSERT(fmx_get(&b, "board_scope") != NULL);
+        ASSERT(fmx_get(&b, "board_replies") != NULL);
         ASSERT(fmx_compat_copy(&comparable, &b.reply.data, 0));
         ASSERT(fmx_compat_measurements(&comparable));
         ASSERT(fmx_compat_digest(&comparable, digest));
@@ -14525,6 +14640,7 @@ int test_fleet_steer(void)
     failures += fmx_t_forward_boundary();
     failures += fmx_t_forward_fault();
     failures += fmx_t_board_deadline();
+    failures += fmx_t_signed_unable_stays_overdue();
     failures += fmx_t_board_evidence_failures();
     failures += fmx_t_board_refusal_reason();
     failures += fmx_t_board_budget_recovery();
