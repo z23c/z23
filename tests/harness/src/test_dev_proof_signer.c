@@ -1332,9 +1332,12 @@ static int test_dps_observation(void)
 }
 #endif
 
+int dev_proof_signer_pq_test_run(void);
+
 int test_dev_proof_signer(void)
 {
     int failures = 0;
+    failures += dev_proof_signer_pq_test_run();
     failures += test_dps_round_trip();
 #if !defined(_WIN32)
     failures += test_dps_observation();

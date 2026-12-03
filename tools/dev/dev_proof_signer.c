@@ -3,6 +3,7 @@
  *          receipts. See dev_proof_signer.h for the contract. */
 
 #include "dev_proof_signer.h"
+#include "dev_proof_signer_pq.h"
 
 #include "base/cleanse.h"
 #include "base/hex.h"
@@ -16,6 +17,7 @@
 #include "platform/state_root.h"
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,6 +45,81 @@ enum signer_seed_state {
 static void signer_why(const char **why, const char *token)
 {
     if (why) *why = token;
+}
+
+static _Atomic int crypto_policy = ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED;
+
+void zcl_dev_proof_crypto_policy_set(enum zcl_dev_proof_crypto_policy policy)
+{
+    atomic_store(&crypto_policy, policy == ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED
+                                 ? policy : ZCL_DEV_PROOF_CRYPTO_HASH_PQ_ONLY);
+}
+
+enum zcl_dev_proof_crypto_policy zcl_dev_proof_crypto_policy_get(void)
+{
+    return (enum zcl_dev_proof_crypto_policy)atomic_load(&crypto_policy);
+}
+
+bool zcl_dev_proof_crypto_policy_parse(const char *value,
+                                       enum zcl_dev_proof_crypto_policy *out)
+{
+    if (!value || !out) return false;
+    if (!strcmp(value, "HASH_PQ_ONLY") || !strcmp(value, "hash_pq_only"))
+        *out = ZCL_DEV_PROOF_CRYPTO_HASH_PQ_ONLY;
+    else if (!strcmp(value, "LEGACY_ALLOWED") || !strcmp(value, "legacy_allowed"))
+        *out = ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED;
+    else
+        return false;
+    return true;
+}
+
+static bool legacy_enabled(const char **why)
+{
+    if (zcl_dev_proof_crypto_policy_get() == ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED)
+        return true;
+    signer_why(why, "legacy_ed25519_disabled");
+    return false;
+}
+
+static bool signer_overlap(const void *left, size_t left_len,
+                           const void *right, size_t right_len)
+{
+    uintptr_t a = (uintptr_t)left, b = (uintptr_t)right;
+    if (!left || !right || !left_len || !right_len) return false;
+    return a <= b ? b - a < left_len : a - b < right_len;
+}
+
+static bool signer_range_valid(const void *ptr, size_t len)
+{
+    return !len || (ptr && len <= UINTPTR_MAX - (uintptr_t)ptr);
+}
+
+static bool signer_can_clear(uint8_t *out, size_t size,
+                             const uint8_t *message, size_t len, const char **why)
+{
+    return signer_range_valid(out, size) &&
+           !signer_overlap(message, len, out, size) &&
+           !signer_overlap(why, sizeof(*why), out, size);
+}
+
+static bool signer_prepare_outputs(const uint8_t *message, size_t len,
+                                   uint8_t *pubkey, uint8_t *signature,
+                                   const char **why)
+{
+    const size_t pk_size = ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES;
+    const size_t sig_size = ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES;
+    bool shared = signer_overlap(pubkey, pk_size, signature, sig_size);
+    bool clear_pk = !shared && signer_can_clear(pubkey, pk_size, message, len, why);
+    bool clear_sig = !shared && signer_can_clear(signature, sig_size, message, len, why);
+    if (clear_pk) memset(pubkey, 0, pk_size);
+    if (clear_sig) memset(signature, 0, sig_size);
+    if (signer_overlap(why, sizeof(*why), message, len) ||
+        signer_overlap(why, sizeof(*why), pubkey, pk_size) ||
+        signer_overlap(why, sizeof(*why), signature, sig_size))
+        return false;
+    bool valid = clear_pk && clear_sig && signer_range_valid(message, len);
+    signer_why(why, valid ? NULL : WHY_ARGUMENTS);
+    return valid;
 }
 
 static bool signer_dir(char *out, size_t cap, bool create)
@@ -233,13 +310,9 @@ bool zcl_dev_proof_signer_sign(
 {
     uint8_t seed[SIGNER_SEED_BYTES];
     bool have = false;
-    signer_why(why, NULL);
-    if ((!message && message_len) || !pubkey || !signature) {
-        signer_why(why, WHY_ARGUMENTS);
-        LOG_FAIL(SIGNER_DOMAIN, "sign needs a message and both outputs");
-    }
-    memset(pubkey, 0, ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES);
-    memset(signature, 0, ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES);
+    if (!signer_prepare_outputs(message, message_len, pubkey, signature, why))
+        return false;
+    if (!legacy_enabled(why)) return false;
     if (!signer_seed_load(seed, true, &have, why))
         return false;
     if (!have) {
@@ -266,6 +339,7 @@ bool zcl_dev_proof_signer_lend_seed(
         signer_why(why, WHY_ARGUMENTS);
         return false;
     }
+    if (!legacy_enabled(why)) return false;
     if (!signer_seed_load(seed, true, &have, why)) return false;
     if (!have) {
         memory_cleanse(seed, sizeof(seed));
@@ -423,6 +497,7 @@ bool zcl_dev_proof_signer_verify(
         signer_why(why, WHY_ARGUMENTS);
         LOG_FAIL(SIGNER_DOMAIN, "verify needs a message, a key and a signature");
     }
+    if (!legacy_enabled(why)) return false;
     if (!zcl_dev_proof_signer_public(own, &own_present, why))
         return false; /* a key file this box cannot read is not a shrug */
     bool trusted = own_present &&

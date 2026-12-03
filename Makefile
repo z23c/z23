@@ -1376,7 +1376,7 @@ DEV_ONLY_SRCS = tools/dev/devloop_cli.c tools/dev/devloop_cycle.c \
 	tools/dev/dev_source_identity.c tools/dev/dev_git_tree.c tools/dev/dev_proof.c \
 	tools/dev/dev_proof_retry_evidence.c \
 	tools/dev/dev_proof_budget.c \
-	tools/dev/dev_proof_receipt.c tools/dev/dev_proof_signer.c \
+	tools/dev/dev_proof_receipt.c tools/dev/dev_proof_signer.c tools/dev/dev_proof_signer_pq.c \
 	tools/dev/dev_proof_remote.c \
 	tools/dev/dev_proof_coverage.c \
 	tools/dev/dev_proof_observation.c tools/dev/dev_proof_observation_walk.c \
@@ -4072,7 +4072,7 @@ TEST_DEV_EXECUTOR_SRCS = tools/contrib_inbox_process.c tools/dev/devloop_cycle.c
 	tools/dev/devloop_action_root.c tools/dev/devloop_action_root_store.c tools/dev/devloop_app_image_closure.c \
 	tools/dev/dev_proof.c tools/dev/dev_proof_budget.c \
 	tools/dev/dev_proof_retry_evidence.c \
-	tools/dev/dev_proof_receipt.c tools/dev/dev_proof_signer.c \
+	tools/dev/dev_proof_receipt.c tools/dev/dev_proof_signer.c tools/dev/dev_proof_signer_pq.c \
 	tools/dev/dev_proof_remote.c \
 	tools/dev/dev_proof_coverage.c \
 	tools/dev/dev_proof_observation.c tools/dev/dev_proof_observation_walk.c \
@@ -14462,7 +14462,8 @@ GIT_HOOK_DIR = $(abspath $(BUILD_DIR)/githooks)
 GIT_HOOK_SRCS = tools/dev/z23_git_hook.c tools/dev/dev_proof_coverage.c \
 	tools/dev/dev_proof_observation_walk.c \
 	tools/dev/dev_proof_receipt.c \
-	tools/dev/dev_proof_signer.c \
+	tools/dev/dev_proof_signer.c tools/dev/dev_proof_signer_pq.c \
+	$(wildcard platform/modules/slhdsa/src/*.c) \
 	core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
 	platform/modules/sha3/src/sha3.c \
 	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
@@ -14477,7 +14478,8 @@ GIT_HOOK_SRCS = tools/dev/z23_git_hook.c tools/dev/dev_proof_coverage.c \
 # hook binary that refuses current receipts as newer than itself.
 GIT_HOOK_HDRS = tools/dev/dev_proof_coverage.h \
 	tools/dev/dev_proof_observation_walk.h tools/dev/dev_proof_receipt.h \
-	tools/dev/dev_proof_signer.h
+	tools/dev/dev_proof_signer.h tools/dev/dev_proof_signer_pq.h \
+	platform/modules/slhdsa/include/slhdsa/slhdsa.h
 GIT_HOOK_LIBS =
 LINK_INPUTS_SRCS = tools/dev/dev_link_inputs.c tools/dev/dev_link_inputs_capture.c \
 	platform/modules/json/src/json.c core/modules/crypto/src/sha256.c \
@@ -14512,7 +14514,7 @@ endif
 GIT_HOOK_CFLAGS = -std=$(ZCL_C_STD) -O2 -Wall -Wextra -Werror -pedantic \
 	$(ZCL_WARN_EXTRA_GATES) $(HARDEN_CFLAGS) -D_POSIX_C_SOURCE=200809L \
 	$(ZCL_PLATFORM_CPPFLAGS) -ffunction-sections -fdata-sections \
-	-Itools/dev -Iplatform/modules/base/include -Iplatform/modules/sha3/include \
+	-Itools/dev -Iplatform/modules/slhdsa/include -Iplatform/modules/base/include -Iplatform/modules/sha3/include \
 	-Iplatform/modules/platform/include -Iplatform/modules/support/include \
 	-Iplatform/modules/util/include -Icore/modules/crypto/include \
 	$(GIT_HOOK_WINDOWS_INCLUDES)
