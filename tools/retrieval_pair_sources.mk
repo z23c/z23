@@ -26,6 +26,7 @@ cognition/modules/codeindex/src/codeindex_merkle.c \
 cognition/modules/codeindex/src/codeindex_merkle_decode.c \
 cognition/modules/codeindex/src/codeindex_merkle_inventory.c \
 cognition/modules/codeindex/src/codeindex_merkle_settled.c \
+cognition/modules/codeindex/src/codeindex_merkle_snapshot.c \
 cognition/modules/codeindex/src/codeindex_merkle_snapshot_windows.c \
 cognition/modules/codeindex/src/codeindex_merkle_sources.c \
 cognition/modules/codeindex/src/codeindex_owner.c \

@@ -32,6 +32,15 @@ struct merkle_snapshot {
     uint32_t                nnodes;
 };
 
+struct ci_merkle {
+    struct merkle_leaf_rec *leaves;
+    uint32_t                nleaves;
+    struct merkle_node_rec *nodes; /* sorted by path; index 0 is the root ("") */
+    uint32_t                nnodes;
+    struct zcl_sha3_digest  root;
+};
+
+bool merkle_snapshot_save(const char *root, const struct ci_merkle *m);
 void merkle_snapshot_free(struct merkle_snapshot *s);
 bool merkle_snapshot_load(const char *root, struct merkle_snapshot *out,
                           bool *found);

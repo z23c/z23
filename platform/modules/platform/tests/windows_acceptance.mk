@@ -261,6 +261,7 @@ ZCL_WINDOWS_ACCEPTANCE_codeindex_freshness_SOURCES := \
 	cognition/modules/codeindex/src/codeindex_merkle_inventory.c \
 	cognition/modules/codeindex/src/codeindex_merkle_sources.c \
 	cognition/modules/codeindex/src/codeindex_merkle_settled.c \
+	cognition/modules/codeindex/src/codeindex_merkle_snapshot.c \
 	cognition/modules/codeindex/src/codeindex_merkle_snapshot_windows.c \
 	platform/modules/platform/src/directory_compat.c \
 	platform/modules/platform/src/directory_transaction.c \

@@ -19,7 +19,6 @@
 # real per-arm implementation is intentional and has no
 # external caller relying on a single symbol. Adding a row is
 # not a fix.
-cognition/modules/codeindex/src/codeindex_merkle.c	ci_merkle_forget
 cognition/modules/session/src/agent_broker_spawn.c	agent_broker_spawn_confined
 cognition/modules/session/src/agent_confined.c	agent_confined_allowed_syscalls
 cognition/modules/session/src/agent_confined.c	agent_confined_enter
