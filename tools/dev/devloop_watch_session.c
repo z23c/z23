@@ -472,8 +472,11 @@ static int64_t session_name_pid(const char *name)
     char *end = NULL;
     if (!name || name[0] < '1' || name[0] > '9')
         return 0;
+    errno = 0;
     long long value = strtoll(name, &end, 10);
-    return end && *end == 0 && value > 1 && value <= INT_MAX ? value : 0;
+    if (errno == ERANGE || end == name || *end || value <= 1 || value > INT32_MAX)
+        return 0;
+    return value;
 }
 
 /* Visit each record under `root` with its judged state. A visitor returns

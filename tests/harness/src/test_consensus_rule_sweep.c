@@ -747,10 +747,46 @@ static int sweep_check_pinned_schedule(const struct chain_params *cp,
     return failures;
 }
 
+static bool sweep_cli_rejects(const char *value)
+{
+    const char *bin = getenv("ZCL_CONSENSUS_RULE_SWEEP_BIN");
+    if (!bin || !*bin) bin = "build/bin/consensus_rule_sweep";
+    char arg[128];
+    if (snprintf(arg, sizeof(arg), "--tip=%s", value) >= (int)sizeof(arg))
+        return false;
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        execl(bin, bin, arg, (char *)NULL);
+        _exit(127);
+    }
+    int status = tool_digest_wait_child(pid);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 1;
+}
+
+static int sweep_check_numeric_cli(void)
+{
+    int failures = 0;
+    const char *bin = getenv("ZCL_CONSENSUS_RULE_SWEEP_BIN");
+    if (!bin || !*bin) bin = "build/bin/consensus_rule_sweep";
+    if (access(bin, X_OK) != 0) {
+        printf("consensus_rule_sweep: numeric CLI NOT RUN (standalone tool absent)\n");
+        return 0;
+    }
+    static const char *const bad[] = {
+        "", "10abc", "-1", "+1", " 1", "\t1", "1 ",
+        "2147483648", "999999999999999999999999999999999999"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CRS_CHECK("malformed numeric CLI refuses", sweep_cli_rejects(bad[i]));
+    return failures;
+}
+
 static int test_consensus_rule_sweep_platform_arm(void)
 {
     int failures = 0;
     printf("consensus_rule_sweep (forward-facing consensus schedule digest)\n");
+    failures += sweep_check_numeric_cli();
 
     chain_params_select(CHAIN_MAIN);
     const struct chain_params *cp = chain_params_get();

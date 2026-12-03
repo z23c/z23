@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #endif
 #include <limits.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,9 +276,13 @@ static int devloop_cli_app_simulate(const char **args, int nargs)
     uint64_t seed = UINT64_C(0x534f4349414c0001);
     if (nargs == 4) {
         char *end = NULL;
-        seed = strtoull(args[3], &end, 0);
-        if (!end || *end)
+        if (args[3][0] < '0' || args[3][0] > '9')
             return 2;
+        errno = 0;
+        unsigned long long value = strtoull(args[3], &end, 0);
+        if (errno == ERANGE || end == args[3] || *end || value > UINT64_MAX)
+            return 2;
+        seed = (uint64_t)value;
     }
     return zcl_devloop_app_simulate(args[2], seed);
 }

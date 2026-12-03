@@ -284,15 +284,12 @@ static pid_t proc_session_id(pid_t pid, char *state_out)
 
 static pid_t proc_entry_pid(const char *name)
 {
-    const unsigned char *p = (const unsigned char *)name;
-    if (!*p)
+    if (!name || name[0] < '0' || name[0] > '9')
         return 0;
-    for (; *p; p++)
-        if (!isdigit(*p))
-            return 0;
     char *end = NULL;
+    errno = 0;
     long value = strtol(name, &end, 10);
-    if (!end || *end || value <= 1 || value > INT_MAX)
+    if (errno == ERANGE || end == name || *end || value < 1 || value > INT32_MAX)
         return 0;
     return (pid_t)value;
 }
@@ -419,11 +416,12 @@ static void process_output_wait(int fd, int budget_ms)
 {
 #ifdef ZCL_TESTING
     const char *report = getenv("ZCL_DEVLOOP_TEST_WAIT_REPORT_FD");
-    if (report) {
+    if (report && report[0] >= '0' && report[0] <= '9') {
         char *end = NULL;
+        errno = 0;
         long target = strtol(report, &end, 10);
         int observation[2] = {fd, budget_ms};
-        if (*report && !*end && target >= 0 && target <= INT_MAX)
+        if (errno != ERANGE && end != report && !*end && target >= 0 && target <= INT32_MAX)
             { long ign_ = (long)write((int)target, observation, sizeof(observation)); (void)ign_; }
     }
 #endif

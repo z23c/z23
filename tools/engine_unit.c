@@ -320,6 +320,18 @@ static bool numeric_flag(const char *a)
 
 /* One numeric value. False when it is refused, and the caller reports it.
  * --timeout and --gate-timeout are range-checked in main(). */
+static bool parse_timeout_value(const char *v, int *out)
+{
+    if (*v < '0' || *v > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(v, &end, 10);
+    if (errno == ERANGE || *end != '\0' || value > UNIT_MAX_TIMEOUT)
+        return false;
+    *out = (int)value;
+    return true;
+}
+
 static bool parse_numeric_option(const char *flag, const char *v,
                                  struct unit_opts *o)
 {
@@ -330,9 +342,9 @@ static bool parse_numeric_option(const char *flag, const char *v,
         return engine_cli_turns_parse(v, &o->cli_turns);
     }
     if (strcmp(flag, "--timeout") == 0)
-        o->timeout_s = atoi(v);
+        return parse_timeout_value(v, &o->timeout_s);
     else if (strcmp(flag, "--gate-timeout") == 0)
-        o->gate_timeout_s = atoi(v);
+        return parse_timeout_value(v, &o->gate_timeout_s);
     else
         o->max_cost_usd = atof(v);
     return true;

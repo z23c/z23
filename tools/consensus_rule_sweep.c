@@ -42,6 +42,7 @@
 #include "consensus_rule_sweep.h"
 
 #include <inttypes.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,8 +85,9 @@ static bool parse_i32(const char *s, int32_t *out)
             return false;
     }
     char *end = NULL;
+    errno = 0;
     long long v = strtoll(s, &end, 10);
-    if (!end || *end != '\0')
+    if (errno == ERANGE || !end || *end != '\0')
         return false;
     if (v < 0 || v > INT32_MAX)
         return false;

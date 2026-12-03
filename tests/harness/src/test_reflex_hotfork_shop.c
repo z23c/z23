@@ -39,6 +39,8 @@ struct rhs_saved {
     char reputation_out[PATH_MAX];
     char zcode_out[PATH_MAX];
     char tmp[PATH_MAX];
+    char feedback_token[128];
+    int has_feedback_token;
     int has_root, has_bin, has_status, has_reputation, has_zcode, has_tmp;
 };
 
@@ -62,6 +64,9 @@ static void rhs_save(struct rhs_saved *s)
     rhs_keep(s->zcode_out, sizeof s->zcode_out,
              "ZCL_REFLEX_ZCODE_WORK_ACCEPTANCE_OUTPUT", &s->has_zcode);
     rhs_keep(s->tmp, sizeof s->tmp, "TMPDIR", &s->has_tmp);
+    rhs_keep(s->feedback_token, sizeof s->feedback_token,
+             "RHS_FEEDBACK_TOKEN", &s->has_feedback_token);
+    unsetenv("RHS_FEEDBACK_TOKEN");
 }
 
 static void rhs_putenv(const char *name, const char *value, int has)
@@ -81,6 +86,7 @@ static void rhs_restore_env(const struct rhs_saved *s)
                s->has_reputation);
     rhs_putenv("ZCL_REFLEX_ZCODE_WORK_ACCEPTANCE_OUTPUT", s->zcode_out, s->has_zcode);
     rhs_putenv("TMPDIR", s->tmp, s->has_tmp);
+    rhs_putenv("RHS_FEEDBACK_TOKEN", s->feedback_token, s->has_feedback_token);
 }
 
 static int rhs_mkdir(const char *path)
@@ -182,8 +188,8 @@ static int rhs_stub(const char *path, const char *state)
         "  if [ \"$n\" = 2 ]; then ev=WATCH; fi\n"
         "  if [ \"$n\" = 4 ]; then ev=STORY_RED; obs=$OBS_R; detail=gap; sid=shop-red; fi\n"
         "  epoch=$((3 + n))\n"
-        "  printf '{\"ok\":true,\"data\":{\"event\":\"%s\",\"epoch\":%s,\"feedback_class\":\"HOT_FORK\",\"story_fixture_id\":\"%s\",\"story_adapter\":\"%s\",\"story_timeout_ms\":1000,\"forbidden_effect_mask\":\"git|github|make|shell|sqlite|dht|network|publication|full_link|full_suite\",\"candidate_bytes_executed\":true,\"runtime_published\":false,\"feedback_us\":10,\"candidate_object_root\":\"%s\",\"candidate_module_root\":\"%s\",\"loaded_mapping_root\":\"%s\",\"story_root\":\"%s\",\"story_fixture_root\":\"%s\",\"observation_root\":\"%s\",\"story_id\":\"%s\",\"story_detail\":\"%s\"}}\\n' \\\n"
-        "    \"$ev\" \"$epoch\" \"$RHS_STORY\" \"$RHS_STORY\" \"$OBJ\" \"$MOD\" \"$MOD\" \"$SROOT\" \"$FROOT\" \"$obs\" \"$sid\" \"$detail\"\n"
+        "  printf '{\"ok\":true,\"data\":{\"event\":\"%s\",\"epoch\":%s,\"feedback_class\":\"HOT_FORK\",\"story_fixture_id\":\"%s\",\"story_adapter\":\"%s\",\"story_timeout_ms\":1000,\"forbidden_effect_mask\":\"git|github|make|shell|sqlite|dht|network|publication|full_link|full_suite\",\"candidate_bytes_executed\":true,\"runtime_published\":false,\"feedback_us\":%s,\"candidate_object_root\":\"%s\",\"candidate_module_root\":\"%s\",\"loaded_mapping_root\":\"%s\",\"story_root\":\"%s\",\"story_fixture_root\":\"%s\",\"observation_root\":\"%s\",\"story_id\":\"%s\",\"story_detail\":\"%s\"}}\\n' \\\n"
+        "    \"$ev\" \"$epoch\" \"$RHS_STORY\" \"$RHS_STORY\" \"${RHS_FEEDBACK_TOKEN-10}\" \"$OBJ\" \"$MOD\" \"$MOD\" \"$SROOT\" \"$FROOT\" \"$obs\" \"$sid\" \"$detail\"\n"
         "  exit 0\n"
         "fi\n"
         "if [ \"$2 $3\" = \"loop wait\" ]; then\n"
@@ -553,6 +559,40 @@ static int test_rhs_nomut(const char *root)
     return failures;
 }
 
+static int test_rhs_numeric_tokens(const char *root)
+{
+    int failures = 0;
+    char err[1024], out[1024], path[PATH_MAX];
+    static const char *const tokens[] = {
+        "10abc", "-1", "+1", "9223372036854775808",
+        "9999999999999999999999999999999999999999", "", "1.0", "1e0",
+        "10 abc", "10\tgarbage",
+        "10", " \t10 \r\n"
+    };
+    TEST("hotfork numeric fields reject malformed tokens and retain JSON whitespace") {
+        ASSERT(rhs_tree(root) == 0);
+        for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+            ASSERT(rhs_arm(root, "contexts/market/controllers/src/shop_native_handler.c",
+                           k_status_body, "shop-status-view-contract.v1",
+                           "ZCL_REFLEX_SHOP_STATUS_ACCEPTANCE_OUTPUT") == 0);
+            ASSERT(setenv("RHS_FEEDBACK_TOKEN", tokens[i], 1) == 0);
+            int rc = rhs_capture(zcl_reflex_hotfork_shop_status,
+                                 out, sizeof out, err, sizeof err);
+            ASSERT_EQ(rc, i < 10 ? 2 : 0);
+            ASSERT(snprintf(path, sizeof path, "%s/receipt.json", root) > 0);
+            ASSERT_EQ(access(path, F_OK) == 0, i >= 10);
+            ASSERT(snprintf(path, sizeof path,
+                            "%s/contexts/market/controllers/src/shop_native_handler.c",
+                            root) > 0);
+            ASSERT(rhs_same(path, k_status_body));
+        }
+        PASS();
+    }
+    _test_next:;
+    unsetenv("RHS_FEEDBACK_TOKEN");
+    return failures;
+}
+
 int test_reflex_hotfork_shop(void);
 int test_reflex_hotfork_shop(void)
 {
@@ -569,6 +609,7 @@ int test_reflex_hotfork_shop(void)
     failures += test_rhs_nomut(root);
     failures += test_rhs_stop(root);
     failures += test_rhs_empty_output(root);
+    failures += test_rhs_numeric_tokens(root);
     rhs_restore_env(&saved);
     unsetenv("RHS_STORY");
     if (failures == 0)

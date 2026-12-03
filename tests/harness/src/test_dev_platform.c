@@ -12629,6 +12629,8 @@ static int test_hotfork_shape_built_extent(void)
             "1 9999999999999999999999999999999999999999 3 4\n",
             "1 2 3 9999999999999999999999999999999999999999\n",
             "-1 2 3 4\n", "1 -2 3 4\n", "1 2 3x 4\n",
+            "+1 2 3 4\n", "1 +2 3 4\n", "1 2 +3 4\n",
+            "1 2 3 +4\n", "10abc 2 3 4\n", "1 2 3 10abc\n",
         };
         struct stat st = {.st_dev = 1, .st_ino = 2};
         for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {

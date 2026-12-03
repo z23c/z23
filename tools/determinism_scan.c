@@ -36,6 +36,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1163,6 +1164,30 @@ struct scan_opts {
 
 /* Reads one --name=value argument into o. Returns false for an argument this
  * tool does not know; the caller answers that with usage. */
+static bool scan_decimal(const char *text, long max, long *out)
+{
+    if (*text < '0' || *text > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno == ERANGE || *end != '\0' || value > max) return false;
+    *out = value;
+    return true;
+}
+
+static bool parse_numeric_option(struct scan_opts *o, const char *arg)
+{
+    long value;
+    if (strncmp(arg, "--jobs=", 7) == 0) {
+        if (!scan_decimal(arg + 7, 64, &value) || value == 0) return false;
+        o->jobs = (int)value;
+        return true;
+    }
+    if (strncmp(arg, "--max-load-delta=", 17) == 0)
+        return scan_decimal(arg + 17, LONG_MAX, &o->max_load_delta);
+    return false;
+}
+
 static bool parse_option(struct scan_opts *o, const char *arg)
 {
     if (strncmp(arg, "--profile=", 10) == 0)       o->profile = arg + 10;
@@ -1174,10 +1199,7 @@ static bool parse_option(struct scan_opts *o, const char *arg)
     else if (strncmp(arg, "--profiles=", 11) == 0) o->profiles = arg + 11;
     else if (strncmp(arg, "--baseline=", 11) == 0) o->baseline = arg + 11;
     else if (strncmp(arg, "--alt-tmp=", 10) == 0)  o->alt_tmp = arg + 10;
-    else if (strncmp(arg, "--jobs=", 7) == 0)      o->jobs = atoi(arg + 7);
-    else if (strncmp(arg, "--max-load-delta=", 17) == 0)
-        o->max_load_delta = atol(arg + 17);
-    else return false;
+    else return parse_numeric_option(o, arg);
     return true;
 }
 

@@ -226,9 +226,13 @@ static bool parse_long_flag(const char *arg, const char *name, long *out)
     size_t nlen = strlen(name);
     if (strncmp(arg, name, nlen) != 0) return false;
     if (arg[nlen] != '=') return false;
+    const char *value = arg + nlen + 1;
+    if (*value < '0' || *value > '9') return false;
     char *end = NULL;
-    long v = strtol(arg + nlen + 1, &end, 10);
-    if (end == arg + nlen + 1) return false;
+    errno = 0;
+    long v = strtol(value, &end, 10);
+    if (errno == ERANGE || *end != '\0') return false;
+    if (strcmp(name, "--seed") != 0 && v > INT_MAX) return false;
     *out = v;
     return true;
 }

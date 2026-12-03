@@ -645,29 +645,48 @@ static bool shape_record_built(const char *kept, const struct stat *st)
     return ok;
 }
 
+static bool shape_built_unsigned(const char *text, unsigned long long *out)
+{
+    char *end;
+    if (text[0] < '0' || text[0] > '9') return false;
+    errno = 0;
+    *out = strtoull(text, &end, 10);
+    return errno != ERANGE && end != text && !*end;
+}
+
+/* Unix seconds can precede the epoch; the other stored fields cannot. */
+static bool shape_built_seconds(const char *text, long long *out)
+{
+    char *end;
+    const char *digits = text + (text[0] == '-');
+    if (digits[0] < '0' || digits[0] > '9') return false;
+    errno = 0;
+    *out = strtoll(text, &end, 10);
+    return errno != ERANGE && end != text && !*end &&
+           (long long)(time_t)*out == *out;
+}
+
+static bool shape_built_nanoseconds(const char *text, long *out)
+{
+    char *end;
+    if (text[0] < '0' || text[0] > '9') return false;
+    errno = 0;
+    *out = strtol(text, &end, 10);
+    return errno != ERANGE && end != text && !*end &&
+           *out >= 0 && *out <= 999999999;
+}
+
 static bool shape_built_numbers(char fields[4][128],
                                 unsigned long long *dev,
                                 unsigned long long *ino,
                                 long long *sec, long *nsec)
 {
-    char *end;
-    *dev = 0;
-    *ino = 0;
-    *sec = 0;
-    *nsec = 0;
-    if (fields[0][0] == '-' || fields[1][0] == '-') return false;
-    errno = 0;
-    *dev = strtoull(fields[0], &end, 10);
-    if (errno == ERANGE || end == fields[0] || *end) return false;
-    errno = 0;
-    *ino = strtoull(fields[1], &end, 10);
-    if (errno == ERANGE || end == fields[1] || *end) return false;
-    errno = 0;
-    *sec = strtoll(fields[2], &end, 10);
-    if (errno == ERANGE || end == fields[2] || *end) return false;
-    errno = 0;
-    *nsec = strtol(fields[3], &end, 10);
-    return errno != ERANGE && end != fields[3] && !*end;
+    return shape_built_unsigned(fields[0], dev) &&
+           shape_built_unsigned(fields[1], ino) &&
+           (unsigned long long)(dev_t)*dev == *dev &&
+           (unsigned long long)(ino_t)*ino == *ino &&
+           shape_built_seconds(fields[2], sec) &&
+           shape_built_nanoseconds(fields[3], nsec);
 }
 
 /* The build time recorded for the kept object `kept` (stated as `st`);

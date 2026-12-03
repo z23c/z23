@@ -2821,15 +2821,8 @@ static bool rr_plan_matches_sources(const struct zcl_devloop_plan *plan,
     return true;
 }
 
-static bool rr_summary_value(const char *summary, const char *key,
-                             uint32_t *out)
+static bool rr_summary_number(const char *at, uint32_t *out)
 {
-    if (!summary || !key || !out) return false;
-    const char *line = strstr(summary, "SUITE VERDICT ");
-    if (!line) return false;
-    const char *at = strstr(line, key);
-    if (!at) return false;
-    at += strlen(key);
     if (*at < '0' || *at > '9') return false;
     errno = 0;
     char *end = NULL;
@@ -2839,6 +2832,16 @@ static bool rr_summary_value(const char *summary, const char *key,
         return false;
     *out = (uint32_t)value;
     return true;
+}
+
+static bool rr_summary_value(const char *summary, const char *key,
+                             uint32_t *out)
+{
+    if (!summary || !key || !out) return false;
+    const char *line = strstr(summary, "SUITE VERDICT ");
+    if (!line) return false;
+    const char *at = strstr(line, key);
+    return at && rr_summary_number(at + strlen(key), out);
 }
 
 static bool rr_group_list_contains(const char *groups, const char *group)

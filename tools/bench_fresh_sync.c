@@ -21,6 +21,37 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <limits.h>
+
+static bool decimal_long(const char *text, const char **end, long *out)
+{
+    const char *digits = *text == '-' ? text + 1 : text;
+    if (*digits < '0' || *digits > '9') return false;
+    char *tail = NULL;
+    errno = 0;
+    long value = strtol(text, &tail, 10);
+    if (errno == ERANGE) return false;
+    *end = tail;
+    *out = value;
+    return true;
+}
+
+static int command_count(const char *text)
+{
+    const char *end;
+    long value;
+    if (*text < '0' || *text > '9') return -1;
+    if (!decimal_long(text, &end, &value)) return -1;
+    if (*end == '\n') end++;
+    if (*end != '\0' || value > INT_MAX) return -1;
+    return (int)value;
+}
+
+/* JSON whitespace belongs to the container grammar, not the number. */
+static const char *json_space(const char *text)
+{
+    return text + strspn(text, " \t\r\n");
+}
 
 #define PORT       8047
 #define RPCPORT    18247
@@ -107,40 +138,46 @@ static long json_get_int(const char *json, const char *key)
     const char *p = strstr(json, needle);
     if (!p) return -1;
     p += strlen(needle);
-    return atol(p);
+    long value;
+    const char *end;
+    if (!decimal_long(json_space(p), &end, &value)) return -1;
+    end = json_space(end);
+    if (*end != ',' && *end != '}' && *end != ']') return -1;
+    return value;
 }
 
 /* Check if a string appears in the log file */
 static bool log_contains(const char *logfile, const char *pattern)
 {
     char cmd[512];
-    char buf[16];
+    char buf[16] = {0};
     snprintf(cmd, sizeof(cmd), "grep -c '%s' '%s' 2>/dev/null", pattern, logfile);
     run_cmd(cmd, buf, sizeof(buf));
-    return atoi(buf) > 0;
+    return command_count(buf) > 0;
 }
 
 /* Check if HTTPS explorer is responding */
 static bool explorer_responding(void)
 {
-    char buf[256];
+    char buf[256] = {0};
     char cmd[256];
     snprintf(cmd, sizeof(cmd),
         "curl -sk 'https://127.0.0.1:%d/explorer' 2>/dev/null | grep -c 'Latest Blocks'",
         HTTPSPORT);
     run_cmd(cmd, buf, sizeof(buf));
-    return atoi(buf) > 0;
+    return command_count(buf) > 0;
 }
 
 static int explorer_page_size(const char *path)
 {
-    char buf[32];
+    char buf[32] = {0};
     char cmd[256];
     snprintf(cmd, sizeof(cmd),
         "curl -sk 'https://127.0.0.1:%d%s' 2>/dev/null | wc -c",
         HTTPSPORT, path);
     run_cmd(cmd, buf, sizeof(buf));
-    return atoi(buf);
+    /* BSD wc pads its decimal count with leading spaces. */
+    return command_count(buf + strspn(buf, " \t"));
 }
 
 /* Build the timestamped datadir path under $HOME. */

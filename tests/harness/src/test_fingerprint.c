@@ -915,11 +915,104 @@ static int fx_parser_link(const char *dir)
     return failures;
 }
 
+static int fx_numeric_results(const char *dir)
+{
+    int failures = 0;
+    char path[PATH_MAX + 32];
+    snprintf(path, sizeof path, "%s/numeric-results.txt", dir);
+    const char *bad[] = {
+        "+0000000000000010000000000000002",
+        "-0000000000000010000000000000002",
+        "000000000000000g0000000000000002",
+        "000000000000000 0000000000000002",
+    };
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        char row[256];
+        struct fp_obs obs = { .state = FP_S_CRASH, .h1 = 7, .h2 = 8 };
+        snprintf(row, sizeof row, "0 OK %s 9 fx_rot|fixture.c:1|s(s,s,)\n", bad[k]);
+        bool ok = fx_write(dir, "numeric-results.txt", row);
+        fp_parse_results(path, &obs, 1);
+        FX_PARSER_CHECK("malformed hash preserves observation",
+                        ok && obs.state == FP_S_CRASH && obs.h1 == 7 && obs.h2 == 8);
+    }
+    struct fp_obs obs = {0};
+    bool ok = fx_write(dir, "numeric-results.txt",
+                       "0 OK FFFFFFFFFFFFFFFF0000000000000002 9\n");
+    fp_parse_results(path, &obs, 1);
+    FX_PARSER_CHECK("full-width uppercase hash accepted",
+                    ok && obs.state == FP_S_OK && obs.h1 == UINT64_MAX && obs.h2 == 2);
+    return failures;
+}
+
+static int fx_numeric_result_label(const char *dir)
+{
+    int failures = 0;
+    char path[PATH_MAX + 32];
+    snprintf(path, sizeof path, "%s/labeled-results.txt", dir);
+    struct fp_obs obs = {0};
+    bool ok = fx_write(dir, "labeled-results.txt",
+                       "0 OK 00000000000000010000000000000002 9 fx_rot|fixture.c:1|s(s,s,)\n");
+    fp_parse_results(path, &obs, 1);
+    FX_PARSER_CHECK("authentic emitter label accepted",
+                    ok && obs.state == FP_S_OK && obs.h1 == 1 && obs.h2 == 2);
+    ok = fx_write(dir, "labeled-results.txt",
+                  "0 OK 00000000000000030000000000000004 9 fx_rot|fixture.c:1|s(s,s,) extra\n");
+    fp_parse_results(path, &obs, 1);
+    FX_PARSER_CHECK("extra token rejected atomically", ok && obs.h1 == 1 && obs.h2 == 2);
+    return failures;
+}
+
+static int fx_numeric_diagnostics(const char *dir)
+{
+    int failures = 0;
+    struct fp_env env = {0};
+    snprintf(env.work, sizeof env.work, "%s", dir);
+    unsigned char disabled[1] = {0};
+    bool ok = fx_write(dir, "fp_probes_0.map", "0 10\n");
+    ok = fx_write(dir, "fp_probes_0.err",
+                   "fp_probes_0.c:+20: error: sign\n"
+                   "fp_probes_0.c: 20: error: space\n"
+                   "fp_probes_0.c:20junk: error: suffix\n"
+                   "fp_probes_0.c:99999999999999999999999: error: range\n") && ok;
+    long n = fp_prune_group(&env, 0, NULL, 1, disabled, "");
+    FX_PARSER_CHECK("invalid compiler lines cannot disable probes",
+                    ok && n == -1 && disabled[0] == 0);
+    struct fp_link_prune_state s = {0};
+    const char *line = "fp_probes_2junk.o: in function `fp_p_3junk'";
+    fp_link_context(&s, line, strstr(line, "in function `"));
+    FX_PARSER_CHECK("invalid linker suffix clears attribution",
+                    s.in_group == -1 && s.in_probe == -1);
+    line = "fp_probes_2.o: in function `fp_p_3'";
+    fp_link_context(&s, line, strstr(line, "in function `"));
+    FX_PARSER_CHECK("valid linker delimiters retained", s.in_group == 2 && s.in_probe == 3);
+    return failures;
+}
+
+static int fx_numeric_jobs(void)
+{
+    int failures = 0;
+    const char *bad[] = {"", "0", "+1", "-1", " 1", "1x", "2147483648",
+                         "99999999999999999999999"};
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        struct fp_scan_state s = { .env.jobs = 8 };
+        char arg[128];
+        snprintf(arg, sizeof arg, "--jobs=%s", bad[k]);
+        int rc = fp_option_rest(&s, arg);
+        FX_PARSER_CHECK("invalid jobs leaves state unchanged", rc == 2 && s.env.jobs == 8);
+    }
+    struct fp_scan_state s = {0};
+    int rc = fp_option_rest(&s, "--jobs=2147483647");
+    FX_PARSER_CHECK("jobs int boundary accepted", rc == 0 && s.env.jobs == INT_MAX);
+    return failures;
+}
+
 static int fx_parser_fixtures(void)
 {
     char dir[PATH_MAX];
     test_make_tmpdir(dir, sizeof dir, "fingerprint", "parsers");
     int failures = fx_parser_collect(dir) + fx_parser_group(dir) + fx_parser_link(dir);
+    failures += fx_numeric_results(dir) + fx_numeric_diagnostics(dir) + fx_numeric_jobs();
+    failures += fx_numeric_result_label(dir);
     if (test_rm_rf_recursive(dir) != 0) failures++;
     return failures;
 }

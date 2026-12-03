@@ -42,10 +42,12 @@
 #include "fingerprint/fp_runtime.h"
 
 #include "base/safe_alloc.h"
+#include "base/hex.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +60,24 @@
 #define FP_MAX_ARGS       8192
 #define FP_PRUNE_ROUNDS     16
 #define FP_CFG_COUNT         5
+
+/* Diagnostic numbers have a known delimiter; options end at NUL. */
+static bool fp_decimal(const char *text, char delimiter, long *out)
+{
+    if (*text < '0' || *text > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno == ERANGE || *end != delimiter) return false;
+    *out = value;
+    return true;
+}
+
+static long fp_diagnostic_number(const char *text, char delimiter)
+{
+    long value;
+    return text && fp_decimal(text, delimiter, &value) ? value : -1;
+}
 
 /* The generated stub unit is the ONE translation unit built without LTO, and
  * that is a correctness requirement rather than a speed one. A stub defines a
@@ -295,6 +315,18 @@ static long fp_group_marker(const long *marks, size_t nmark, long ln)
     return best;
 }
 
+static long fp_disable_marker(const long *marks, const unsigned long *idx,
+                              size_t nmark, long ln, size_t n_cands,
+                              unsigned char *disabled)
+{
+    long best = fp_group_marker(marks, nmark, ln);
+    if (best < 0) return 0;
+    size_t which = (size_t)idx[(size_t)best];
+    if (which >= n_cands || disabled[which]) return 0;
+    disabled[which] = 1u;
+    return 1;
+}
+
 /* Attribute compiler errors in one group back to individual probes. Returns
  * the number newly disabled; -1 means the whole group must go (the failure
  * was in the include block, before any probe). */
@@ -307,7 +339,6 @@ static long fp_prune_group(const struct fp_env *e, size_t g,
     static unsigned long idx[FP_MAX_CANDS];
     size_t nmark = 0;
     long newly = 0;
-    bool any = false;
     snprintf(map, sizeof map, "%s/fp_probes_%zu.map", e->work, g);
     if (!fp_group_load_map(map, marks, idx, &nmark)) return -1;
     snprintf(err, sizeof err, "%s/fp_probes_%zu%s.err", e->work, g, suffix);
@@ -317,20 +348,13 @@ static long fp_prune_group(const struct fp_env *e, size_t g,
     while (fgets(line, sizeof line, fh) != NULL) {
         const char *p = strstr(line, tag);
         if (p == NULL || strstr(line, "error") == NULL) continue;
-        long ln = strtol(p + strlen(tag), NULL, 10);
-        any = true;
-        long best = fp_group_marker(marks, nmark, ln);
-        if (best >= 0) {
-            size_t which = (size_t)idx[(size_t)best];
-            if (which < n_cands && !disabled[which]) {
-                disabled[which] = 1u;
-                newly++;
-            }
-        }
+        long ln = fp_diagnostic_number(p + strlen(tag), ':');
+        if (ln < 0) continue;
+        newly += fp_disable_marker(marks, idx, nmark, ln, n_cands, disabled);
     }
     fclose(fh);
     (void)cands;
-    if (!any || newly == 0) return -1;
+    if (newly == 0) return -1;
     return newly;
 }
 
@@ -548,9 +572,9 @@ static void fp_link_context(struct fp_link_prune_state *s, const char *line,
                             const char *p)
 {
     const char *o = strstr(line, "fp_probes_");
-    s->in_group = o ? strtol(o + strlen("fp_probes_"), NULL, 10) : -1;
+    s->in_group = fp_diagnostic_number(o ? o + strlen("fp_probes_") : NULL, '.');
     p += strlen("in function `");
-    s->in_probe = strncmp(p, "fp_p_", 5) == 0 ? strtol(p + 5, NULL, 10) : -1;
+    s->in_probe = fp_diagnostic_number(strncmp(p, "fp_p_", 5) == 0 ? p + 5 : NULL, '\'');
 }
 
 static void fp_link_undefined(struct fp_link_prune_state *s, const char *name)
@@ -600,45 +624,62 @@ static long fp_prune_link(const char *errpath, const struct fp_candidate *cands,
 
 /* ── result parsing ──────────────────────────────────────────────────── */
 
+static bool fp_result_label(const char *label)
+{
+    const char *path = strchr(label, '|');
+    if (!path || path == label) return false;
+    const char *shape = strchr(path + 1, '|');
+    if (!shape || shape == path + 1 || !shape[1]) return false;
+    if (strchr(shape + 1, '|')) return false;
+    return true;
+}
+
+static bool fp_result_ok(const char *line, struct fp_obs *obs)
+{
+    char index[64], verb[32], hex[64], distinct[64], label[1024], extra[2];
+    unsigned char bytes[16];
+    long d;
+    int fields = sscanf(line, "%63s %31s %63s %63s %1023s %1s", index,
+                        verb, hex, distinct, label, extra);
+    if (fields != 4 && fields != 5) return false;
+    if (fields == 5 && !fp_result_label(label)) return false;
+    if (!fp_decimal(distinct, '\0', &d) || (unsigned long)d > UINT_MAX)
+        return false;
+    if (!zcl_hex_decode(hex, bytes, sizeof bytes)) return false;
+    struct fp_obs value = { .state = FP_S_OK, .distinct = (unsigned)d };
+    for (size_t k = 0; k < 8; k++) {
+        value.h1 = (value.h1 << 8) | bytes[k];
+        value.h2 = (value.h2 << 8) | bytes[k + 8];
+    }
+    *obs = value;
+    return true;
+}
+
+static void fp_result_line(const char *line, struct fp_obs *obs, size_t cap)
+{
+    char index[64], verb[32];
+    long i;
+    if (*line < '0' || *line > '9') return;
+    if (sscanf(line, "%63s %31s", index, verb) != 2) return;
+    if (!fp_decimal(index, '\0', &i) || (size_t)i >= cap) return;
+    if (strcmp(verb, "OK") == 0)
+        (void)fp_result_ok(line, &obs[i]);
+    else if (strcmp(verb, "CRASH") == 0)
+        obs[i].state = FP_S_CRASH;
+    else if (strcmp(verb, "TIMEOUT") == 0)
+        obs[i].state = FP_S_TIMEOUT;
+    else if (strcmp(verb, "SKIP") == 0 || strcmp(verb, "ERR") == 0)
+        obs[i].state = FP_S_SKIP;
+}
+
 static void fp_parse_results(const char *path, struct fp_obs *obs, size_t cap)
 {
     FILE *fh = fopen(path, "r");
     char line[1024];
     if (fh == NULL)
         return;
-    while (fgets(line, sizeof line, fh) != NULL) {
-        unsigned long i;
-        char verb[32];
-        char hex[64];
-        unsigned d = 0;
-        if (sscanf(line, "%lu %31s", &i, verb) != 2 || i >= cap)
-            continue;
-        if (strcmp(verb, "OK") == 0) {
-            if (sscanf(line, "%lu %31s %63s %u", &i, verb, hex, &d) != 4)
-                continue;
-            if (strlen(hex) != 32u)
-                continue;
-            obs[i].state = FP_S_OK;
-            obs[i].distinct = d;
-            {
-                char half[17];
-                memcpy(half, hex, 16); half[16] = '\0';
-                obs[i].h1 = strtoull(half, NULL, 16);
-                memcpy(half, hex + 16, 16); half[16] = '\0';
-                obs[i].h2 = strtoull(half, NULL, 16);
-            }
-        } else if (strcmp(verb, "CRASH") == 0) {
-            obs[i].state = FP_S_CRASH;
-        } else if (strcmp(verb, "TIMEOUT") == 0) {
-            obs[i].state = FP_S_TIMEOUT;
-        } else if (strcmp(verb, "SKIP") == 0 || strcmp(verb, "ERR") == 0) {
-            obs[i].state = FP_S_SKIP;
-        }
-        /* Anything else is not a result row and is IGNORED rather than
-         * recorded. Treating an unrecognised line as a verdict is how a
-         * stray diagnostic overwrites a real probe's observation with
-         * "skipped" and quietly shrinks the coverage number. */
-    }
+    while (fgets(line, sizeof line, fh) != NULL)
+        fp_result_line(line, obs, cap);
     fclose(fh);
 }
 
@@ -724,8 +765,14 @@ static int fp_option_rest(struct fp_scan_state *s, const char *a)
         s->env.libs = zcl_strdup(a + 7, "fp.libs");
     else if (strncmp(a, "--files-from=", 13) == 0)
         s->list = a + 13;
-    else if (strncmp(a, "--jobs=", 7) == 0)
-        s->env.jobs = atoi(a + 7);
+    else if (strncmp(a, "--jobs=", 7) == 0) {
+        long jobs;
+        if (!fp_decimal(a + 7, '\0', &jobs) || jobs < 1 || jobs > INT_MAX) {
+            fprintf(stderr, "fpscan: invalid --jobs value '%s'\n", a + 7);
+            return 2;
+        }
+        s->env.jobs = (int)jobs;
+    }
     else if (strcmp(a, "--select-only") == 0)
         s->select_only = true;
     else if (strcmp(a, "--no-source-include") == 0)

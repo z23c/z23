@@ -398,23 +398,35 @@ static int rhs_str(const char *json, size_t n, const char *key, char *out, size_
     return 0;
 }
 
+static bool rhs_number_delimiter(const char *p, const char *limit)
+{
+    while (p < limit && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+        p++;
+    return p == limit || *p == ',' || *p == '}' || *p == ']';
+}
+
+/* These fields are logical epochs, durations, identities and counts. */
+static int rhs_number_token(const char *p, const char *limit, char buf[32])
+{
+    size_t i = 0;
+    if (!p || *p < '0' || *p > '9')
+        return -1;
+    while (p < limit && *p >= '0' && *p <= '9' && i + 1 < 32)
+        buf[i++] = *p++;
+    buf[i] = '\0';
+    return rhs_number_delimiter(p, limit) ? 0 : -1;
+}
+
 static int rhs_i64(const char *json, size_t n, const char *key, long long *out)
 {
     const char *p = rhs_value(json, n, key);
     char buf[32];
     char *end = NULL;
-    int i = 0;
-    if (p == NULL)
+    if (rhs_number_token(p, json + n, buf) != 0)
         return -1;
-    if (*p == '-' && i + 1 < (int)sizeof buf)
-        buf[i++] = *p++;
-    if (p == NULL || !isdigit((unsigned char)*p))
-        return -1;
-    while (isdigit((unsigned char)*p) && i + 1 < (int)sizeof buf)
-        buf[i++] = *p++;
-    buf[i] = '\0';
+    errno = 0;
     *out = strtoll(buf, &end, 10);
-    if (end == buf)
+    if (errno == ERANGE || end == buf || *end)
         return -1;
     return 0;
 }
