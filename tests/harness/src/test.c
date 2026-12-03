@@ -1648,6 +1648,7 @@ static void run_full_suite_consensus_edges(int *failures)
     *failures += test_native_api_contract();
     *failures += test_leaf_smoke();
     *failures += test_path_util();
+    { extern int test_path_norm(void); *failures += test_path_norm(); }
     *failures += test_compiler_diag();
     *failures += test_source_edits();
     *failures += test_metric_alerts();
