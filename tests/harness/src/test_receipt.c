@@ -616,11 +616,32 @@ static int case_enum_narrowing(void)
     return failures;
 }
 
+static int case_invalid_material_claim(void)
+{
+    int failures = 0;
+    struct zcl_proof_receipt r;
+    if (!build_pass(&r)) return 1;
+    char observed[ZCL_RECEIPT_TOOLCHAIN_MAX + 1];
+    memset(observed, 'x', sizeof observed - 1);
+    observed[sizeof observed - 1] = '\0';
+    memset(r.toolchain, 'x', sizeof r.toolchain);
+    RC_CHECK("unterminated claim is not material even with matching bytes",
+        !zcl_receipt_refutation_is_material(&r, g_root, observed, r.env_class));
+    RC_CHECK("unterminated claim cannot corroborate",
+        zcl_receipt_corroborate(&r, g_vec, 131) == ZCL_RECEIPT_UNVERIFIED);
+    if (!build_pass(&r)) return failures + 1;
+    r.version = 0;
+    RC_CHECK("invalid claim version is not material",
+        !zcl_receipt_refutation_is_material(&r, g_root, r.toolchain, r.env_class));
+    return failures;
+}
+
 int test_receipt(void);
 int test_receipt(void)
 {
     int failures = 0;
     fixtures_init();
+    failures += case_invalid_material_claim();
     failures += case_canonical();
     failures += case_refusal_is_clean();
     failures += case_structural_refusals();

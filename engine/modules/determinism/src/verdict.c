@@ -158,11 +158,22 @@ static const struct outcome_word k_outcome_words[] = {
     {"UNOBSERVED (", 12, ZCL_DET_OUTCOME_UNOBSERVED},
 };
 
+static bool fail_outcome_is_valid(const char *s)
+{
+    if (strncmp(s, "FAIL", 4) != 0) return false;
+    const char *tail = s + 4;
+    if (*tail == '\0' || *tail == '\r' || *tail == '\n') return true;
+    if (*tail != ' ' && *tail != '\t') return false;
+    return strncmp(skip_space(tail), "at ", 3) == 0;
+}
+
 /* The first outcome word that begins s, or NULL when s starts with none. */
 static const struct outcome_word *match_outcome_word(const char *s)
 {
     const size_t n = sizeof(k_outcome_words) / sizeof(k_outcome_words[0]);
     for (size_t i = 0; i < n; i++) {
+        if (k_outcome_words[i].outcome == ZCL_DET_OUTCOME_FAIL &&
+            !fail_outcome_is_valid(s)) continue;
         if (strncmp(s, k_outcome_words[i].prefix, k_outcome_words[i].len) == 0)
             return &k_outcome_words[i];
     }
@@ -227,7 +238,7 @@ static bool line_is_bare_outcome(const char *line, enum zcl_det_outcome *out,
         *out = ZCL_DET_OUTCOME_PASS;
         return true;
     }
-    if (strncmp(p, "FAIL", 4) == 0) {
+    if (fail_outcome_is_valid(p)) {
         *out = ZCL_DET_OUTCOME_FAIL;
         extract_locator(p + 4, locator, locator_cap);
         return true;

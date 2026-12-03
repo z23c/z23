@@ -142,12 +142,14 @@ static bool offsets_reserve(uint64_t **arr, size_t *cap, size_t need)
 {
     if (need <= *cap)
         return true;
-    size_t nc = *cap ? *cap * 2 : 64;
+    size_t nc = *cap ? *cap : 64;
     while (nc < need) {
         if (nc > SIZE_MAX / 2)
             LOG_FAIL("chainlog", "offset table too large: %zu", nc);
         nc *= 2;
     }
+    if (nc > SIZE_MAX / sizeof **arr)
+        LOG_FAIL("chainlog", "offset table allocation too large: %zu", nc);
     uint64_t *na = zcl_realloc(*arr, nc * sizeof *na, "chainlog_offsets");
     if (!na)
         LOG_FAIL("chainlog", "offset table grow to %zu failed", nc);
@@ -194,6 +196,31 @@ static enum zcl_chainlog_status scan_frame_prefix(struct platform_private_file *
     return ZCL_CHAINLOG_OK;
 }
 
+/* Extended crash tails can read as zeros. Inspect the entire suffix with
+ * bounded scratch; a nonzero byte or failed read preserves the evidence. */
+static bool tail_all_zero(struct platform_private_file *f, uint64_t size,
+                          uint64_t at, uint8_t *scratch)
+{
+    while (at < size) {
+        size_t n = (size - at > ZCL_CHAINLOG_PAYLOAD_MAX)
+            ? ZCL_CHAINLOG_PAYLOAD_MAX : (size_t)(size - at);
+        if (!platform_private_file_read_at(f, scratch, n, at)) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (scratch[i] != 0) return false;
+        at += n;
+    }
+    return true;
+}
+
+static bool zero_crash_tail(struct platform_private_file *f, uint64_t size,
+    uint64_t at, const uint8_t prefix[PRE], uint8_t *scratch)
+{
+    return zcl_read_u32_be(prefix) == 0 &&
+        zcl_read_u64_be(prefix + 4) == 0 &&
+        zcl_read_u32_be(prefix + 12) == 0 &&
+        tail_all_zero(f, size, at, scratch);
+}
+
 /* Read one frame's payload, stored chain value and sentinel; check them;
  * and, once the frame proves committed and intact, fold it into `chain`,
  * `rep` and the offset table. Sets *stop when this frame begins the
@@ -221,7 +248,7 @@ static enum zcl_chainlog_status scan_accept_frame(struct platform_private_file *
         /* Uncommitted. Only the LAST frame can be: a crash cannot commit
          * a frame after failing to commit an earlier one, so anything
          * else means the file was cut or spliced. */
-        if (at + need != size) {
+        if (at + need != size && !zero_crash_tail(f, size, at, prefix, scratch)) {
             rep->first_bad_seq = seq;
             return ZCL_CHAINLOG_UNCOMMITTED_GAP;
         }
@@ -562,14 +589,13 @@ enum zcl_chainlog_status zcl_chainlog_read(struct zcl_chainlog *log,
     uint32_t plen = zcl_read_u32_be(prefix + 12);
     if (plen > ZCL_CHAINLOG_PAYLOAD_MAX)
         return ZCL_CHAINLOG_FORMAT;
-    *len = plen;
-    if (kind)
-        *kind = zcl_read_u32_be(prefix);
-
     enum zcl_chainlog_status st =
         read_reverify_frame(log, seq, at, plen, prefix);
     if (st != ZCL_CHAINLOG_OK)
         return st;
+    *len = plen;
+    if (kind)
+        *kind = zcl_read_u32_be(prefix);
     return read_copy_payload(buf, cap, log->scratch, plen);
 }
 

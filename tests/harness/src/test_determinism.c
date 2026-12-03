@@ -1106,6 +1106,7 @@ static void rc_fill_distinct(struct zcl_det_receipt *r)
     fill_receipt(r);
     (void)zcl_det_receipt_set_commit(
         r, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    memset(r->group, 0, sizeof(r->group));
     snprintf(r->group, sizeof(r->group), "g");
     r->verdict = ZCL_DET_CLASS_NONDETERMINISTIC;
     r->perturbations = 0x0102u;
@@ -1492,9 +1493,98 @@ static int test_perturbation_names(void)
     return failures;
 }
 
+static int test_fail_word_boundaries(void)
+{
+    int failures = 0;
+    TEST("FAILURES and FAILED chatter preserve the open check and its real outcome") {
+        struct zcl_det_stream s;
+        struct zcl_det_check c;
+        uint8_t got[32], want[32];
+        uint32_t count = 0;
+        uint64_t dangling = 0;
+        zcl_det_stream_begin(&s);
+        ASSERT(zcl_det_stream_line(&s, "alpha... working\n"));
+        ASSERT(zcl_det_stream_line(&s, "FAILURES: 0\n"));
+        ASSERT(zcl_det_stream_line(&s, "FAILED probe retry\n"));
+        ASSERT(s.has_pending);
+        ASSERT(zcl_det_stream_line(&s, "OK\n"));
+        ASSERT(zcl_det_stream_finish(&s, got, &count, &dangling));
+        ASSERT_EQ(count, 1u);
+        ASSERT_EQ(dangling, 0llu);
+        zcl_det_stream_begin(&s);
+        ASSERT(zcl_det_stream_line(&s, "alpha... OK\n"));
+        ASSERT(zcl_det_stream_finish(&s, want, &count, &dangling));
+        ASSERT(memcmp(got, want, sizeof got) == 0);
+        ASSERT(!zcl_det_parse_check_line("alpha... FAILURES: 0\n", &c));
+        ASSERT(!zcl_det_parse_check_line("alpha... FAILED\n", &c));
+        ASSERT(!zcl_det_parse_check_line("alpha... FAIL chatter\n", &c));
+        ASSERT(zcl_det_parse_check_line("alpha... FAIL\r\n", &c));
+        ASSERT(zcl_det_parse_check_line("alpha... FAIL\tat a.c:1\n", &c));
+        ASSERT_STR_EQ(c.locator, "a.c:1");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_receipt_canonical_text(void)
+{
+    int failures = 0;
+    TEST("receipt encode and decode reject the same noncanonical group bytes") {
+        const unsigned char bad[] = {0x1f, 0x7f, 0x80, 0xff};
+        struct zcl_det_receipt r, back;
+        uint8_t wire[ZCL_DET_RECEIPT_SIZE];
+        size_t len = 99;
+        for (size_t i = 0; i < sizeof bad; ++i) {
+            fill_receipt(&r);
+            r.group[1] = (char)bad[i];
+            ASSERT(!zcl_det_receipt_encode(&r, wire, sizeof wire, &len));
+            ASSERT_EQ(len, (size_t)99);
+            rc_wire(wire);
+            ASSERT(!rc_decode_with(wire, RC_GROUP_OFF + 1, bad[i]));
+        }
+        fill_receipt(&r);
+        r.group[sizeof r.group - 1] = 'x';
+        ASSERT(!zcl_det_receipt_encode(&r, wire, sizeof wire, &len));
+        ASSERT_EQ(len, (size_t)99);
+        rc_wire(wire);
+        ASSERT(!rc_decode_with(wire, RC_GROUP_OFF + ZCL_DET_GROUP_MAX - 1, 'x'));
+        fill_receipt(&r);
+        r.group[0] = ' '; r.group[1] = '~';
+        ASSERT(zcl_det_receipt_encode(&r, wire, sizeof wire, &len));
+        ASSERT(zcl_det_receipt_decode(wire, len, &back));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_receipt_empty_runs(void)
+{
+    int failures = 0;
+    TEST("receipt: empty measured runs refuse decode and never corroborate") {
+        struct zcl_det_receipt r, back, measured;
+        fill_receipt(&r);
+        measured = r;
+        r.check_count = 0;
+        uint8_t wire[ZCL_DET_RECEIPT_SIZE];
+        size_t len = 0;
+        ASSERT(zcl_det_receipt_encode(&r, wire, sizeof wire, &len));
+        ASSERT(!zcl_det_receipt_decode(wire, len, &back));
+        ASSERT_EQ((int)rc_check(&r, &r, NULL, 0), (int)ZCL_DET_INDETERMINATE);
+        ASSERT_EQ((int)rc_check(&r, &measured, NULL, 0), (int)ZCL_DET_INDETERMINATE);
+        ASSERT_EQ((int)rc_check(&measured, &r, NULL, 0), (int)ZCL_DET_INDETERMINATE);
+        r.verdict = ZCL_DET_CLASS_UNKNOWN;
+        r.reason = ZCL_DET_UNKNOWN_NO_VECTOR;
+        ASSERT(zcl_det_receipt_encode(&r, wire, sizeof wire, &len));
+        ASSERT(zcl_det_receipt_decode(wire, len, &back));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_determinism(void)
 {
-    return test_vector_detects_the_three_failures() +
+    return test_fail_word_boundaries() + test_receipt_canonical_text() +
+           test_receipt_empty_runs() + test_vector_detects_the_three_failures() +
            test_no_false_accusation() +
            test_outcome_on_a_later_line() +
            test_stream_refuses_to_guess() +

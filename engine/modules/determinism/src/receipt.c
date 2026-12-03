@@ -47,17 +47,23 @@ bool zcl_det_receipt_set_commit(struct zcl_det_receipt *r, const char *hex)
  * Reading it back requires the fill to be all-NUL, so the mapping between a
  * name and its bytes is one-to-one and a decoder cannot be handed two
  * different encodings of the same receipt. */
+static bool fixed_text_valid(const char *s, size_t width)
+{
+    size_t n = strnlen(s, width);
+    if (n == 0 || n == width) return false;
+    for (size_t i = 0; i < n; ++i)
+        if ((unsigned char)s[i] < 0x20 || (unsigned char)s[i] >= 0x7F)
+            return false;
+    for (size_t i = n; i < width; ++i)
+        if (s[i] != '\0') return false;
+    return true;
+}
+
 static bool write_fixed_text(struct zcl_codec_writer *w, const char *s,
                              size_t width)
 {
-    uint8_t field[ZCL_DET_GROUP_MAX];
-    if (width > sizeof(field)) return false;
-    size_t n = strnlen(s, width);
-    if (n == 0) return false;     /* decode refuses an empty id: write none */
-    if (n == width) return false; /* no room for the terminator: refuse */
-    memset(field, 0, width);
-    memcpy(field, s, n);
-    return zcl_codec_write_bytes(w, field, width);
+    if (!fixed_text_valid(s, width)) return false;
+    return zcl_codec_write_bytes(w, (const uint8_t *)s, width);
 }
 
 static bool read_fixed_text(struct zcl_codec_reader *rd, char *out,
@@ -66,16 +72,8 @@ static bool read_fixed_text(struct zcl_codec_reader *rd, char *out,
     uint8_t field[ZCL_DET_GROUP_MAX];
     if (width > sizeof(field)) return false;
     if (!zcl_codec_read_bytes(rd, field, width)) return false;
-    size_t n = 0;
-    while (n < width && field[n] != 0) n++;
-    if (n == 0) return false;            /* empty group id is not a record */
-    if (n == width) return false;        /* unterminated */
-    for (size_t i = n; i < width; i++)
-        if (field[i] != 0) return false; /* non-canonical padding */
-    for (size_t i = 0; i < n; i++)
-        if (field[i] < 0x20 || field[i] >= 0x7F) return false;
-    memcpy(out, field, n);
-    out[n] = '\0';
+    if (!fixed_text_valid((const char *)field, width)) return false;
+    memcpy(out, field, width);
     return true;
 }
 
@@ -104,7 +102,9 @@ bool zcl_det_receipt_encode(const struct zcl_det_receipt *r, uint8_t *out,
     if (!r || !out) LOG_FAIL("determinism", "null receipt or output buffer");
     if (out_cap < ZCL_DET_RECEIPT_SIZE)
         LOG_FAIL("determinism", "receipt buffer %zu < %u bytes", out_cap,
-                 ZCL_DET_RECEIPT_SIZE);
+                 (unsigned)ZCL_DET_RECEIPT_SIZE);
+    if (!fixed_text_valid(r->group, sizeof(r->group)))
+        LOG_FAIL("determinism", "receipt group is not canonical text");
 
     struct zcl_codec_writer w;
     zcl_codec_writer_init(&w, out, ZCL_DET_RECEIPT_SIZE);
@@ -119,7 +119,7 @@ bool zcl_det_receipt_encode(const struct zcl_det_receipt *r, uint8_t *out,
     if (written != ZCL_DET_RECEIPT_SIZE)
         LOG_FAIL("determinism",
                  "receipt encoded %zu bytes, the pinned layout is %u", written,
-                 ZCL_DET_RECEIPT_SIZE);
+                 (unsigned)ZCL_DET_RECEIPT_SIZE);
     if (out_len) *out_len = written;
     return true;
 }
@@ -141,12 +141,8 @@ static bool read_receipt_fields(struct zcl_codec_reader *rd,
     return ok;
 }
 
-static bool receipt_verdict_valid(const struct zcl_det_receipt *r)
+static bool receipt_reason_valid(const struct zcl_det_receipt *r)
 {
-    if (r->verdict < ZCL_DET_CLASS_DETERMINISTIC ||
-        r->verdict > ZCL_DET_CLASS_TIMING_SENSITIVE)
-        LOG_FAIL("determinism", "receipt verdict %u out of range",
-                 (unsigned)r->verdict);
     if (r->reason > ZCL_DET_UNKNOWN_PARTIAL)
         LOG_FAIL("determinism", "receipt reason %u out of range",
                  (unsigned)r->reason);
@@ -158,6 +154,18 @@ static bool receipt_verdict_valid(const struct zcl_det_receipt *r)
     } else if (r->reason != ZCL_DET_UNKNOWN_NONE) {
         LOG_FAIL("determinism", "measured receipt carries an unknown-reason");
     }
+    return true;
+}
+
+static bool receipt_verdict_valid(const struct zcl_det_receipt *r)
+{
+    if (r->check_count == 0 && r->verdict != ZCL_DET_CLASS_UNKNOWN)
+        LOG_FAIL("determinism", "measured receipt covers no checks");
+    if (r->verdict < ZCL_DET_CLASS_DETERMINISTIC ||
+        r->verdict > ZCL_DET_CLASS_TIMING_SENSITIVE)
+        LOG_FAIL("determinism", "receipt verdict %u out of range",
+                 (unsigned)r->verdict);
+    if (!receipt_reason_valid(r)) return false;
     /* Exactly the two verdicts that mean "it varied" may name a splitting
      * perturbation, and both MUST name one. A DETERMINISTIC or UNKNOWN
      * receipt carrying a cause, or a varying receipt carrying none, is a
@@ -183,7 +191,7 @@ bool zcl_det_receipt_decode(const uint8_t *bytes, size_t len,
     if (!bytes || !out) LOG_FAIL("determinism", "null receipt bytes or output");
     if (len != ZCL_DET_RECEIPT_SIZE)
         LOG_FAIL("determinism", "receipt is %zu bytes, the layout is %u", len,
-                 ZCL_DET_RECEIPT_SIZE);
+                 (unsigned)ZCL_DET_RECEIPT_SIZE);
 
     struct zcl_codec_reader rd;
     zcl_codec_reader_init(&rd, bytes, len);
@@ -201,7 +209,7 @@ bool zcl_det_receipt_decode(const uint8_t *bytes, size_t len,
     if (!ok) LOG_FAIL("determinism", "receipt version unreadable");
     if (r.version != ZCL_DET_RECEIPT_VERSION)
         LOG_FAIL("determinism", "receipt version %u, this build speaks %u",
-                 (unsigned)r.version, ZCL_DET_RECEIPT_VERSION);
+                 (unsigned)r.version, (unsigned)ZCL_DET_RECEIPT_VERSION);
 
     ok = read_receipt_fields(&rd, &r);
     if (!ok) LOG_FAIL("determinism", "receipt decode: %s",
@@ -226,6 +234,10 @@ static bool receipt_identity_matches(
     const struct zcl_det_receipt *claim, const struct zcl_det_receipt *fresh,
     char *why, size_t why_cap)
 {
+    if (claim->check_count == 0 || fresh->check_count == 0) {
+        say(why, why_cap, "one side covers no checks");
+        return false;
+    }
     if (claim->version != fresh->version) {
         say(why, why_cap, "receipt versions differ");
         return false;

@@ -684,9 +684,9 @@ static int check_read_prefix_refusals(struct zcl_chainlog *log)
                  ZCL_CHAINLOG_FORMAT && got == 0);
     cl_read_fault = CL_READ_SHORTEN;
     got = 777;
-    CL_CHECK("a broken frame retains its unverified decoded length",
+    CL_CHECK("a broken frame never publishes its unverified decoded length",
              zcl_chainlog_read(log, 2, NULL, small, sizeof small, &got) ==
-                 ZCL_CHAINLOG_BROKEN_CHAIN && got == 7);
+                 ZCL_CHAINLOG_BROKEN_CHAIN && got == 0);
     cl_read_fault = CL_READ_NORMAL;
     char full[8] = {0};
     got = 777;
@@ -1161,10 +1161,57 @@ static int case_open_diagnostics(void)
     return failures;
 }
 
+static int case_zero_crash_tail(size_t tail, bool corrupt)
+{
+    int failures = 0;
+    char dir[256], path[320];
+    test_make_tmpdir(dir, sizeof dir, "chainlog", "zero_tail");
+    (void)snprintf(path, sizeof path, "%s/log", dir);
+    uint8_t head[32];
+    CL_CHECK("zero tail fixture", build_log(path, k_stream_a, 1, head));
+    long committed = file_size(path);
+    struct platform_private_file f;
+    platform_private_file_init(&f);
+    uint8_t *zeros = zcl_calloc(tail, 1, "test_zero_tail");
+    if (!zeros) { test_cleanup_tmpdir(dir); return failures + 1; }
+    zeros[tail - 1] = corrupt ? 1 : 0;
+    CL_CHECK("zero tail written", platform_private_file_open_locked_wait(path, &f) &&
+        platform_private_file_write_at(&f, zeros, tail, (uint64_t)committed) &&
+        platform_private_file_flush(&f));
+    platform_private_file_close(&f);
+    free(zeros);
+    struct zcl_chainlog_report rep;
+    enum zcl_chainlog_status want = corrupt ? ZCL_CHAINLOG_UNCOMMITTED_GAP : ZCL_CHAINLOG_OK;
+    CL_CHECK("zero tail audit verdict", zcl_chainlog_verify(path, k_stream_a, &rep) == want);
+    CL_CHECK("zero tail audit preserves suffix", file_size(path) == committed + (long)tail);
+    struct zcl_chainlog *log = zcl_chainlog_open(path, k_stream_a, &rep);
+    CL_CHECK("zero tail reopen verdict", rep.status == want);
+    if (!corrupt) {
+        CL_CHECK("zero tail recovered", log != NULL);
+        CL_CHECK("zero tail fully reported", rep.torn_bytes == tail);
+        CL_CHECK("committed history retained", rep.records == 1);
+        CL_CHECK("committed head retained", memcmp(rep.head, head, sizeof head) == 0);
+        CL_CHECK("zero tail discarded", file_size(path) == committed);
+        uint64_t seq = 0;
+        CL_CHECK("append resumes after zero tail", zcl_chainlog_append(log, 2, "x", 1,
+            &seq, NULL) == ZCL_CHAINLOG_OK && seq == 2);
+    } else {
+        CL_CHECK("nonzero suffix refuses open", log == NULL);
+        CL_CHECK("nonzero suffix preserves evidence", file_size(path) == committed + (long)tail);
+    }
+    zcl_chainlog_close(log);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_chainlog(void)
 {
     int failures = 0;
     failures += case_dense_sequence();
+    failures += case_zero_crash_tail(65, false);
+    failures += case_zero_crash_tail(ZCL_CHAINLOG_PAYLOAD_MAX + 65u, false);
+    failures += case_zero_crash_tail(65, true);
+    failures += case_zero_crash_tail(ZCL_CHAINLOG_PAYLOAD_MAX + 65u, true);
     failures += case_open_diagnostics();
     failures += case_failed_append();
     failures += case_observation_lock();

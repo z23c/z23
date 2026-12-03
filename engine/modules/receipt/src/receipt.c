@@ -314,6 +314,8 @@ bool zcl_receipt_refutation_is_material(const struct zcl_proof_receipt *claim,
                                         const char *observed_toolchain,
                                         const char *observed_env_class)
 {
+    if (!zcl_receipt_is_valid(claim))
+        return false;
     if (!claim || !observed_source_root || !observed_toolchain ||
         !observed_env_class)
         return false;
