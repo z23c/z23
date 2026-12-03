@@ -553,7 +553,7 @@ static void push_round_peers(struct push_round *r)
 
 /* Build what resolving an entry needs, once a round. False when memory ran
  * out. */
-static bool push_round_ready(struct push_round *r)
+bool board_push_round_ready(struct push_round *r)
 {
     if (r->ready)
         return true;
@@ -652,25 +652,6 @@ int board_push_batch_add(struct push_round *r, struct push_peer *p,
     return p->n == 0 ? FLEET_BOARD_PUSH_SKIP_TOO_LARGE : PUSH_HOLD;
 }
 
-/* A post waits for the next tick while its peer's push is open, for at most
- * FLEET_BOARD_PUSH_WAIT_S; then it is left to the pull. */
-void board_push_hold(struct push_round *r, const struct push_queued *q,
-                     const struct push_peer *p)
-{
-    if (r->now < q->queued || r->now - q->queued >= FLEET_BOARD_PUSH_WAIT_S ||
-        r->n_held >= FLEET_BOARD_PUSH_QUEUE_MAX) {
-        board_push_skip(FLEET_BOARD_PUSH_SKIP_BUSY, 1);
-        return;
-    }
-    struct push_queued *h = &r->held[r->n_held++];
-    *h = *q;
-    h->fanout = false; /* held for one peer: never fanned out again */
-    if (p) {
-        h->waiting = true;
-        memcpy(h->waiting_peer, p->row.peer_noise_pubkey, 32);
-    }
-}
-
 static int push_addressed(struct push_round *r, const struct push_queued *q,
                           struct push_peer **out, uint8_t roster[32], bool *matched)
 {
@@ -700,13 +681,14 @@ static int push_addressed(struct push_round *r, const struct push_queued *q,
     return step;
 }
 
-static void push_offer(struct push_round *r, const struct push_queued *q)
+void board_push_offer_addressed(struct push_round *r,
+                                  const struct push_queued *q)
 {
     if (q->waiting && board_push_out_live(q->waiting_peer)) {
         board_push_hold(r, q, NULL);
         return;
     }
-    if (!push_round_ready(r)) {
+    if (!board_push_round_ready(r)) {
         board_push_skip(FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, 1);
         return;
     }
@@ -801,7 +783,7 @@ static size_t push_send_round(struct boot_svc_ctx *svc, struct node_db *store,
     r->store = store;
     r->now = now;
     for (size_t i = 0; i < n; i++)
-        push_offer(r, &taken[i]);
+        board_push_offer(r, &taken[i]);
     uint64_t before = atomic_load_explicit(&g_opened, memory_order_relaxed);
     for (size_t i = 0; i < r->n_peers; i++)
         if (r->peers[i].n > 0)

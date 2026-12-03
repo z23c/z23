@@ -88,6 +88,69 @@ static int fanout_judge(const struct push_round *r, struct push_peer *lead)
     return board_push_out_live(noise) ? PUSH_HOLD : PUSH_OK;
 }
 
+/* A post waits for the next tick while its peer's push is open, for at most
+ * FLEET_BOARD_PUSH_WAIT_S; then it is left to the pull. */
+void board_push_hold(struct push_round *r, const struct push_queued *q,
+                     const struct push_peer *p)
+{
+    if (r->now < q->queued || r->now - q->queued >= FLEET_BOARD_PUSH_WAIT_S ||
+        r->n_held >= FLEET_BOARD_PUSH_QUEUE_MAX) {
+        board_push_skip(FLEET_BOARD_PUSH_SKIP_BUSY, 1);
+        return;
+    }
+    struct push_queued *h = &r->held[r->n_held++];
+    *h = *q;
+    h->fanout = false; /* held for one peer: never fanned out again */
+    if (p) {
+        h->waiting = true;
+        memcpy(h->waiting_peer, p->row.peer_noise_pubkey, 32);
+    }
+}
+
+/* A held roster offer never enters addressed resolution or paired fallback.
+ * Check age before any dispatch, including when its old stream has closed. */
+static void push_offer_roster_held(struct push_round *r,
+                                  const struct push_queued *q)
+{
+    struct noise_transport_snapshot expected = {0};
+    uint8_t to[32];
+
+    if (r->now < q->queued ||
+        (uint64_t)r->now - (uint64_t)q->queued >= FLEET_BOARD_PUSH_WAIT_S) {
+        board_push_skip(FLEET_BOARD_PUSH_SKIP_BUSY, 1);
+        return;
+    }
+    if (!board_push_round_ready(r)) {
+        board_push_skip(FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, 1);
+        return;
+    }
+    int step = board_push_resolve(r, q, to);
+    if (step != PUSH_OK) {
+        board_push_skip((enum fleet_board_push_skip)step, 1);
+        return;
+    }
+    memcpy(expected.transcript_hash, q->waiting_transcript, 32);
+    expected.connection_generation = q->waiting_generation;
+    int opened = boot_fleet_board_roster_push_offer_bound(
+        r->svc, q->waiting_peer, &r->row->post, &expected, to);
+    if (opened == 2)
+        board_push_hold(r, q, NULL);
+    else if (opened == 1)
+        board_push_fanout_sent();
+    else
+        board_push_skip(opened < 0 ? FLEET_BOARD_PUSH_SKIP_UNSUPPORTED
+                                  : FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, 1);
+}
+
+void board_push_offer(struct push_round *r, const struct push_queued *q)
+{
+    if (q->roster_wait) {
+        push_offer_roster_held(r, q);
+        return;
+    }
+    board_push_offer_addressed(r, q);
+}
+
 /* Wait for `p`'s open push as an entry addressed to the key it was judged
  * for, so the next round offers the post to that peer alone. */
 static void fanout_hold(struct push_round *r, const struct push_queued *q,
@@ -127,30 +190,67 @@ static void fanout_offer(struct push_round *r, const struct push_queued *q,
         board_push_skip((enum fleet_board_push_skip)step, 1);
 }
 
-/* Would the roster answer serve a pull from `noise` now, on the session it
- * holds with this box? Its key must not be `host`, the post's author. */
-static bool fanout_roster_serves(struct net_manager *nm,
-                                 struct node_db *pairings,
-                                 const uint8_t noise[32],
-                                 const uint8_t host[32])
+/* The pull's authority on this exact session, excluding the author.
+ * Return the proved board key for a session-bound offer or hold. */
+static bool fanout_roster_serves(
+    struct node_db *pairings, const uint8_t noise[32],
+    const uint8_t host[32], const struct noise_transport_snapshot *snap,
+    uint8_t key[32])
 {
-    struct noise_transport_snapshot snap;
-    memset(&snap, 0, sizeof snap);
-    struct p2p_node *node = boot_mesh_find_session_peer(nm, noise, &snap);
-    if (!node)
-        return false;
-    p2p_node_release(node);
-    uint8_t key[32];
     return fleet_board_roster_session_standing(
-               pairings, board_db(), noise, snap.transcript_hash,
-               snap.connection_generation, board_now(), key) &&
+               pairings, board_db(), noise, snap->transcript_hash,
+               snap->connection_generation, board_now(), key) &&
            memcmp(key, host, 32) != 0 && board_push_may_read(key);
 }
 
-/* Roster peers this post's OPEN did not take. A session already known
- * unsupported is left to the pull and is not counted again. A learned peer
- * with a live session sets *live even when this post is not offered to it. */
-static size_t fanout_roster_missed(struct push_round *r, const uint8_t host[32],
+/* Retain this recipient and session only. The original enqueue time
+ * remains the deadline authority; an ordinary addressed retry is forbidden. */
+static void fanout_roster_hold(
+    struct push_round *r, const struct push_queued *q,
+    const uint8_t noise[32], const uint8_t key[32],
+    const struct noise_transport_snapshot *snap)
+{
+    struct push_queued one = *q;
+
+    one.fanout = false;
+    one.fanned = true;
+    one.has_to = true;
+    memcpy(one.to, key, 32);
+    one.waiting = true;
+    memcpy(one.waiting_peer, noise, 32);
+    one.roster_wait = true;
+    memcpy(one.waiting_transcript, snap->transcript_hash, 32);
+    one.waiting_generation = snap->connection_generation;
+    one.retry = false;
+    board_push_hold(r, &one, NULL);
+}
+
+/* A busy eligible offer waits in the existing bounded queue rather than
+ * being counted as an unpushed roster offer. */
+static size_t fanout_roster_offer(
+    struct push_round *r, const struct push_queued *q,
+    struct node_db *pairings, const uint8_t noise[32],
+    const struct noise_transport_snapshot *snap)
+{
+    uint8_t key[32];
+
+    if (!fanout_roster_serves(pairings, noise, q->host, snap, key))
+        return 0;
+    int opened = r->row
+        ? boot_fleet_board_roster_push_offer_bound(
+              r->svc, noise, &r->row->post, snap, key)
+        : 0;
+    if (opened == 2) {
+        fanout_roster_hold(r, q, noise, key, snap);
+        return 0;
+    }
+    return opened == 0;
+}
+
+/* Unsupported sessions remain the pull's work. Busy sessions retain a
+ * bounded offer tied to the session whose standing was checked. */
+static size_t fanout_roster_missed(struct push_round *r,
+                                  const struct push_queued *q,
                                   const uint8_t *done, bool *live)
 {
     struct node_db *pairings = app_runtime_node_db();
@@ -160,24 +260,18 @@ static size_t fanout_roster_missed(struct push_round *r, const uint8_t host[32],
     if (!nm || !pairings || !app_runtime_node_db_handle_open(pairings))
         return 0;
     uint8_t noise[FLEET_BOARD_FLEET_PEERS_MAX][32];
-    size_t n = fleet_board_roster_learned_peers(noise,
-                                                FLEET_BOARD_FLEET_PEERS_MAX);
+    size_t n = fleet_board_roster_learned_peers(
+        noise, FLEET_BOARD_FLEET_PEERS_MAX);
     size_t missed = 0;
     for (size_t i = 0; i < n; i++) {
         struct noise_transport_snapshot snap;
-        int opened;
-        if (done && memcmp(done, noise[i], 32) == 0) continue;
+        if (done && memcmp(done, noise[i], 32) == 0)
+            continue;
         if (fanout_link(r, noise[i], &snap) ==
             FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED)
             continue;
         *live = true;
-        if (!fanout_roster_serves(nm, pairings, noise[i], host))
-            continue;
-        opened = r->row ? boot_fleet_board_roster_push_offer(
-                              r->svc, noise[i], &r->row->post)
-                        : 0;
-        if (opened == 0)
-            missed++;
+        missed += fanout_roster_offer(r, q, pairings, noise[i], &snap);
     }
     return missed;
 }
@@ -197,7 +291,7 @@ void board_push_fanout(struct push_round *r, const struct push_queued *q,
                 FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED)
             live = true;
     }
-    missed = fanout_roster_missed(r, q->host, roster_done, &live);
+    missed = fanout_roster_missed(r, q, roster_done, &live);
     if (missed > 0)
         atomic_fetch_add_explicit(&g_fanout_roster_unpushed, missed,
                                   memory_order_relaxed);

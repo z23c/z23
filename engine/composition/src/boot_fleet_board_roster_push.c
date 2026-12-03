@@ -622,32 +622,21 @@ static bool rp_target_allowed(const uint8_t peer[32],
            (!target || memcmp(proved, target, 32) == 0) && board_push_may_read(proved);
 }
 
-static int rp_offer(struct boot_svc_ctx *svc, const uint8_t peer[32],
-                    const struct fleet_board_post *post,
-                    const struct noise_transport_snapshot *expected,
-                    const uint8_t target[32])
+static int rp_open_post(const uint8_t peer[32],
+                         const struct fleet_board_post *post,
+                         const struct noise_transport_snapshot *snap,
+                         const uint8_t target[32])
 {
-    struct noise_transport_snapshot snap;
-    struct fleet_board_roster_bind bind;
-    struct rp_live live = { peer, false };
+    struct fleet_board_roster_bind bind = {0};
     struct rp_out_state *out;
     uint8_t proof[FLEET_BOARD_ROSTER_PROOF_BYTES];
     uint8_t *wire = NULL;
     size_t wlen = 0;
     uint64_t id = 0;
     enum mesh_stream_refusal opened;
-    memset(&snap, 0, sizeof snap);
-    memset(&bind, 0, sizeof bind);
-    if (!g_enabled || !post || !rp_peer_ready(svc, peer, expected, &snap))
-        return 0;
-    if (rp_unsupported(peer, snap.transcript_hash, snap.connection_generation))
-        return -1;
-    mesh_stream_visit(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME, rp_live_visit, &live);
-    if (live.found)
-        return target ? 2 : 0;
-    if (!rp_target_allowed(peer, &snap, target)) return 0;
-    memcpy(bind.transcript_hash, snap.transcript_hash, 32);
-    bind.connection_generation = snap.connection_generation;
+
+    memcpy(bind.transcript_hash, snap->transcript_hash, 32);
+    bind.connection_generation = snap->connection_generation;
     bind.after = FLEET_BOARD_ROSTER_PUSH_AFTER;
     if (!board_network_genesis(bind.network_genesis) ||
         !fleet_board_roster_proof_make(FLEET_BOARD_ROSTER_SIDE_PUSH, &bind,
@@ -661,19 +650,42 @@ static int rp_offer(struct boot_svc_ctx *svc, const uint8_t peer[32],
     }
     out->n = 1;
     memcpy(out->ids[0], post->id, 32);
-    if (!rp_target_allowed(peer, &snap, target)) { free(wire); free(out); return 0; }
-    opened = mesh_stream_open_bound(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME, peer, &snap,
-                                    FLEET_BOARD_PUSH_WINDOW, wire, wlen, out, &id);
+    if (!rp_target_allowed(peer, snap, target)) {
+        free(wire);
+        free(out);
+        return 0;
+    }
+    opened = mesh_stream_open_bound(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME,
+                                    peer, snap, FLEET_BOARD_PUSH_WINDOW,
+                                    wire, wlen, out, &id);
     free(wire);
     if (opened == MESH_STREAM_OK)
         return 1;
     free(out);
     if (opened == MESH_STREAM_REFUSED_SERVICE_UNKNOWN) {
-        rp_mark_unsupported(peer, snap.transcript_hash,
-                            snap.connection_generation);
+        rp_mark_unsupported(peer, snap->transcript_hash,
+                            snap->connection_generation);
         return -1;
     }
     return 0;
+}
+
+static int rp_offer(struct boot_svc_ctx *svc, const uint8_t peer[32],
+                    const struct fleet_board_post *post,
+                    const struct noise_transport_snapshot *expected,
+                    const uint8_t target[32])
+{
+    struct noise_transport_snapshot snap = {0};
+
+    if (!g_enabled || !post || !rp_peer_ready(svc, peer, expected, &snap))
+        return 0;
+    if (rp_unsupported(peer, snap.transcript_hash, snap.connection_generation))
+        return -1;
+    if (!rp_target_allowed(peer, &snap, target))
+        return 0;
+    if (boot_fleet_board_roster_push_out_live(peer))
+        return 2;
+    return rp_open_post(peer, post, &snap, target);
 }
 
 int boot_fleet_board_roster_push_offer(struct boot_svc_ctx *svc,

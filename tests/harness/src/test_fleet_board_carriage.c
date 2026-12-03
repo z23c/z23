@@ -696,6 +696,314 @@ static size_t frc_offer(struct fbw *w, const char *text, int64_t at,
     return boot_fleet_board_fleet_test_push_send_at(&w->svc, &w->a, at);
 }
 
+enum frc_burst_mode {
+    FRC_BURST_OK,
+    FRC_BURST_REVOKED,
+    FRC_BURST_READ_DENIED,
+    FRC_BURST_SESSION_LOST,
+    FRC_BURST_GENERATION,
+    FRC_BURST_TRANSCRIPT,
+    FRC_BURST_DEADLINE,
+    FRC_BURST_LAST_SECOND,
+    FRC_BURST_MODES
+};
+
+struct frc_burst_fixture {
+    struct fbw w;
+    struct p2p_node *competing;
+    struct send_segment *competing_q;
+    struct p2p_node *nodes[3];
+    struct noise_transport_snapshot original;
+    bool original_valid;
+    struct fleet_board_post posts[2];
+};
+
+static bool frc_burst_prepare(struct frc_burst_fixture *f)
+{
+    struct fbw *w = &f->w;
+    size_t frames = 0;
+
+    boot_fleet_board_fleet_test_bind_authority(&w->f.term_peer.delegation,
+                                               w->f.genesis, FBW_NOW);
+    boot_fleet_board_fleet_test_bind(&w->a);
+    fbr_install(FBR_ROOT, false);
+    if (!frc_plant(&w->a, &w->b, "answerbox", FBR_MEMBER, FBW_NOW) ||
+        !frc_plant(&w->a, &w->b, "askbox", FBR_PEER, FBW_NOW))
+        return false;
+    fleet_board_roster_forget();
+    frc_boxes(FBR_PEER, FBR_MEMBER);
+    if (frc_pull(w, &w->b, &frames) == SIZE_MAX)
+        return false;
+    f->original_valid =
+        noise_transport_snapshot(w->f.res_term, &f->original);
+    return f->original_valid;
+}
+
+static bool frc_burst_enqueue(struct frc_burst_fixture *f, size_t i)
+{
+    struct fbw *w = &f->w;
+    uint8_t own[32];
+    const int64_t at = 2501 + (int64_t)i;
+    const char *text = i == 0 ? "roster burst first" : "roster burst held";
+
+    /* Enqueue uses board_now(), not the send_at argument. */
+    boot_fleet_board_fleet_test_bind_authority(&w->f.term_peer.delegation,
+                                               w->f.genesis, at);
+    fbr_key(FBR_MEMBER, own);
+    if (!fbw_post(&w->a, FBR_MEMBER, FLEET_BOARD_SCOPE_FLEET, text,
+                  at, FBC_TTL, at, &f->posts[i]))
+        return false;
+    if (boot_fleet_board_fleet_push_enqueue_all(&f->posts[i], own, NULL) !=
+        FLEET_BOARD_PUSH_HINT_NONE)
+        return false;
+    return boot_fleet_board_fleet_test_push_send_at(
+               &w->svc, &w->a, at) == 0;
+}
+
+/* Introduce a second eligible route only after the burst has been held. */
+static bool frc_burst_competing(struct frc_burst_fixture *f)
+{
+    struct fbw *w = &f->w;
+    struct net_address addr = {0};
+    struct noise_transport_snapshot snap;
+    uint8_t target[32], proved[32];
+
+    addr.svc.port = 18035;
+    f->competing = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr,
+                                   "burst-competing", false);
+    if (!f->competing)
+        return false;
+    f->competing->transport = w->f.res_status;
+    f->competing->state = PEER_HANDSHAKE_COMPLETE;
+    f->competing_q = mesh_loop_sentinel(f->competing);
+    if (!f->competing_q ||
+        !noise_transport_snapshot(f->competing->transport, &snap))
+        return false;
+    fbr_key(FBR_PEER, target);
+    fleet_board_roster_learn(snap.remote_static, target, snap.transcript_hash,
+                             snap.connection_generation);
+    f->nodes[0] = w->asker;
+    f->nodes[1] = w->answerer;
+    f->nodes[2] = f->competing;
+    w->nm.nodes = f->nodes;
+    w->nm.num_nodes = 3;
+    return fleet_board_roster_session_standing(
+               &w->f.ndb, &w->a, snap.remote_static, snap.transcript_hash,
+               snap.connection_generation, 2502, proved) &&
+           memcmp(proved, target, 32) == 0;
+}
+
+/* Drain every candidate outbound queue, even if its frame would fail to
+ * decode. mesh_loop_take accounts sealed bytes before decoder acceptance. */
+static void frc_burst_drain(struct frc_burst_fixture *f)
+{
+    struct fbw *w = &f->w;
+
+    mesh_loop_discard(w->answerer, w->answer_q, w->f.term_peer.ini);
+    mesh_loop_discard(w->asker, w->ask_q, w->f.res_term);
+    mesh_loop_discard(f->competing, f->competing_q, w->f.status_peer.ini);
+}
+
+static void frc_burst_change(struct frc_burst_fixture *f,
+                              enum frc_burst_mode mode)
+{
+    struct fbw *w = &f->w;
+    struct noise_transport_snapshot snap;
+    uint8_t target[32];
+
+    switch (mode) {
+    case FRC_BURST_REVOKED:
+        frc_revoke(FBR_PEER);
+        break;
+    case FRC_BURST_READ_DENIED:
+        g_fbw_deny_read = true;
+        break;
+    case FRC_BURST_SESSION_LOST:
+        f->nodes[1] = f->competing;
+        w->nm.num_nodes = 2;
+        break;
+    case FRC_BURST_GENERATION:
+    case FRC_BURST_TRANSCRIPT:
+        zcl_mutex_lock(&w->f.res_term->lock);
+        if (mode == FRC_BURST_GENERATION)
+            w->f.res_term->connection_generation ^= UINT64_C(1);
+        else
+            w->f.res_term->transcript_hash[0] ^= 1;
+        zcl_mutex_unlock(&w->f.res_term->lock);
+        if (noise_transport_snapshot(w->f.res_term, &snap)) {
+            fbr_key(FBR_PEER, target);
+            fleet_board_roster_learn(
+                snap.remote_static, target, snap.transcript_hash,
+                snap.connection_generation);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void frc_burst_restore(struct frc_burst_fixture *f)
+{
+    struct fbw *w = &f->w;
+    uint8_t target[32];
+
+    g_fbw_deny_read = false;
+    frc_unrevoke();
+    w->nm.nodes = w->nodes;
+    w->nm.num_nodes = 2;
+    if (!f->original_valid)
+        return;
+    zcl_mutex_lock(&w->f.res_term->lock);
+    memcpy(w->f.res_term->transcript_hash,
+           f->original.transcript_hash, 32);
+    w->f.res_term->connection_generation =
+        f->original.connection_generation;
+    zcl_mutex_unlock(&w->f.res_term->lock);
+    fbr_key(FBR_PEER, target);
+    fleet_board_roster_learn(
+        f->original.remote_static, target, f->original.transcript_hash,
+        f->original.connection_generation);
+}
+
+static void frc_burst_close(struct frc_burst_fixture *f)
+{
+    frc_burst_restore(f);
+    if (f->competing) {
+        mesh_loop_free_queue(f->competing, f->competing_q);
+        free(f->competing_q);
+        f->competing->transport = NULL;
+        p2p_node_free(f->competing);
+    }
+    boot_fleet_board_fleet_test_roster_identity(1, NULL, NULL);
+    boot_fleet_board_fleet_test_roster_identity(2, NULL, NULL);
+    boot_fleet_board_fleet_test_roster_identity(
+        (int)FLEET_BOARD_ROSTER_SIDE_PUSH, NULL, NULL);
+    fbr_uninstall();
+    fbw_close(&f->w);
+    zcl_fleet_role_checker_install_permissive_for_testing();
+}
+
+static int frc_burst_case(enum frc_burst_mode mode)
+{
+    static const char *const names[FRC_BURST_MODES] = {
+        "roster burst delivers the held post exactly once",
+        "roster burst sends zero bytes after roster revocation",
+        "roster burst sends zero bytes after read-role revocation",
+        "roster burst cannot reroute after original session loss",
+        "roster burst refuses a replacement session generation",
+        "roster burst refuses a replacement session transcript",
+        "roster burst sends zero bytes at the ten-second boundary",
+        "roster burst still delivers at the ninth second",
+    };
+    int failures = 0;
+    static struct frc_burst_fixture f;
+    struct boot_fleet_board_fleet_counts before, after;
+    struct zcl_fleet_role_checker checker = {
+        .allow = fbw_role_check, .name = "fleet-board-burst-test"
+    };
+    const bool healthy =
+        mode == FRC_BURST_OK || mode == FRC_BURST_LAST_SECOND;
+    int64_t retry_at = 2503;
+
+    memset(&f, 0, sizeof f);
+    g_fbw_deny_read = false;
+    zcl_fleet_role_checker_install(&checker);
+    bool opened = fbw_open(&f.w);
+    TEST(names[mode]) {
+        ASSERT(opened);
+        ASSERT(frc_burst_prepare(&f));
+        boot_fleet_board_fleet_counts(&before);
+        ASSERT(frc_burst_enqueue(&f, 0));
+        ASSERT(frc_burst_enqueue(&f, 1));
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)1);
+        boot_fleet_board_fleet_counts(&after);
+        ASSERT_EQ(after.push_fanout_roster_unpushed,
+                  before.push_fanout_roster_unpushed);
+
+        ASSERT_EQ(frc_to_asker(&f.w), (size_t)1);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b),
+                  (size_t)1);
+        ASSERT(db_fleet_board_have(&f.w.b, f.posts[0].id));
+        ASSERT(!db_fleet_board_have(&f.w.b, f.posts[1].id));
+        ASSERT(frc_burst_competing(&f));
+
+        /* The receipt is queued, but the original sender stream is live
+         * at the instant authority/session state changes. */
+        ASSERT(boot_fleet_board_roster_push_out_live(
+            f.original.remote_static));
+
+        /* Revocations happen while the first stream remains live.
+         * Session-token changes happen after its receipt is consumed. */
+        if (mode == FRC_BURST_REVOKED ||
+            mode == FRC_BURST_READ_DENIED)
+            frc_burst_change(&f, mode);
+        ASSERT(frc_to_answerer(&f.w) >= 1);
+        ASSERT(!boot_fleet_board_roster_push_out_live(
+            f.original.remote_static));
+        frc_burst_drain(&f);
+        if (mode != FRC_BURST_REVOKED &&
+            mode != FRC_BURST_READ_DENIED)
+            frc_burst_change(&f, mode);
+
+        if (mode == FRC_BURST_DEADLINE)
+            retry_at = 2512; /* original second enqueue was at 2502 */
+        if (mode == FRC_BURST_LAST_SECOND)
+            retry_at = 2511;
+        boot_fleet_board_fleet_test_bind_authority(
+            &f.w.f.term_peer.delegation, f.w.f.genesis, retry_at);
+        uint64_t bytes = mesh_loop_wire_bytes();
+        (void)boot_fleet_board_fleet_test_push_send_at(
+            &f.w.svc, &f.w.a, retry_at);
+
+        if (healthy) {
+            ASSERT_EQ(frc_to_asker(&f.w), (size_t)1);
+            ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b),
+                      (size_t)1);
+            ASSERT(db_fleet_board_have(&f.w.b, f.posts[1].id));
+            ASSERT(frc_to_answerer(&f.w) >= 1);
+            frc_burst_drain(&f);
+            ASSERT(mesh_loop_wire_bytes() > bytes);
+            boot_fleet_board_fleet_counts(&after);
+            ASSERT_EQ(after.push_fanout, before.push_fanout + 1);
+        } else {
+            /* Includes the competing queue even when a fallback frame
+             * would be refused or would not decode on the original peer. */
+            frc_burst_drain(&f);
+            ASSERT_EQ(mesh_loop_wire_bytes(), bytes);
+            ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b),
+                      (size_t)0);
+            ASSERT(!db_fleet_board_have(&f.w.b, f.posts[1].id));
+        }
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+
+        /* Restore authority and the original session. A terminated hold
+         * must not resurrect; session cases are still inside the deadline. */
+        frc_burst_restore(&f);
+        boot_fleet_board_fleet_test_bind_authority(
+            &f.w.f.term_peer.delegation, f.w.f.genesis, retry_at + 1);
+        bytes = mesh_loop_wire_bytes();
+        (void)boot_fleet_board_fleet_test_push_send_at(
+            &f.w.svc, &f.w.a, retry_at + 1);
+        frc_burst_drain(&f);
+        ASSERT_EQ(mesh_loop_wire_bytes(), bytes);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b),
+                  (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        PASS();
+    } _test_next:;
+    frc_burst_close(&f);
+    return failures;
+}
+
+static int frc_burst_cases(void)
+{
+    int failures = 0;
+
+    for (unsigned i = 0; i < FRC_BURST_MODES; i++)
+        failures += frc_burst_case((enum frc_burst_mode)i);
+    return failures;
+}
+
 static int frc_addressed_cases(void)
 {
     int failures = 0;
@@ -843,6 +1151,7 @@ int test_fleet_board_carriage(void)
     failures += fbc_disabled_roster_active();
     failures += fbc_disabled_roster_revoked();
     failures += frc_addressed_cases();
+    failures += frc_burst_cases();
     board_carriage_test_reset();
     return failures;
 }

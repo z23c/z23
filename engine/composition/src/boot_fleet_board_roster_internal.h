@@ -134,18 +134,19 @@ void boot_fleet_board_wake_forget(void);
 struct fleet_board_post;
 
 /* Roster push (boot_fleet_board_roster_push.c). register runs from the wake
- * registration, so the fleet file does not grow a second call. offer is one
- * post to one roster peer: 1 when the OPEN is queued, 0 when it was not and
- * the fan-out should count the peer, -1 when the session is already known
- * unsupported and the pull carries the post. tick commits one received push
- * into `store` and closes that stream with the push receipt. */
+ * registration. Offers return 1 when the OPEN is queued, 2 when an eligible
+ * peer's outbound stream is busy, 0 when no OPEN was queued for another
+ * reason, and -1 when the session is already known unsupported. A held
+ * fan-out offer retains its original deadline, Noise identity, transcript,
+ * generation and board key; it never falls back to addressed routing.
+ * tick commits one received push into `store` and closes with its receipt. */
 bool boot_fleet_board_roster_push_register(void);
 void boot_fleet_board_roster_push_forget(void);
 int boot_fleet_board_roster_push_offer(struct boot_svc_ctx *svc,
                                        const uint8_t peer[32],
                                        const struct fleet_board_post *post);
-/* An addressed offer binds the checked session and target key. Return 2
- * while that peer has a live push, so its caller may hold within the queue bound. */
+/* Bind an offer to this exact live session and board key. Standing and read
+ * authority are checked before reporting busy and again before OPEN. */
 struct noise_transport_snapshot;
 int boot_fleet_board_roster_push_offer_bound(
     struct boot_svc_ctx *svc, const uint8_t peer[32],

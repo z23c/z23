@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: The push's sending round as its two files share it: the queue
- * entry, the per-peer table a round builds and the steps that judge, batch
- * and hold a post, defined in boot_fleet_board_push.c, and the fan-out walk
+ * entry, the per-peer table a round builds and the steps that judge
+ * and batch a post, defined in boot_fleet_board_push.c, and the fan-out walk
  * over every connected peer, in boot_fleet_board_push_fanout.c. Nothing
  * outside the push half includes this. */
 
@@ -36,6 +36,9 @@ struct push_queued {
     uint8_t to[32];
     bool waiting; /* held once already: the peer it was meant for */
     uint8_t waiting_peer[32];
+    bool roster_wait; /* fan-out held for this exact roster session */
+    uint8_t waiting_transcript[32];
+    uint64_t waiting_generation;
     bool retry; /* explicit one-recipient result reoffer */
     bool fanout; /* also offered to every connected peer a pull would serve */
     bool fanned; /* held by the fan-out for one peer: counted when it rides */
@@ -91,6 +94,8 @@ int board_push_match(struct push_round *r, const uint8_t to[32], struct push_pee
 void board_push_skip(enum fleet_board_push_skip why, uint64_t n);
 /* A push to this peer is still waiting for its receipt. */
 bool board_push_out_live(const uint8_t peer_static[32]);
+void board_push_offer_addressed(struct push_round *r, const struct push_queued *q);
+bool board_push_round_ready(struct push_round *r);
 /* This session answered the push type as an older node does. */
 bool board_push_session_unsupported(const uint8_t peer_static[32],
                                     const struct noise_transport_snapshot *snap);
@@ -99,12 +104,14 @@ bool board_push_session_unsupported(const uint8_t peer_static[32],
  * reason. */
 int board_push_batch_add(struct push_round *r, struct push_peer *p,
                          const struct push_queued *q);
+
+/* ── boot_fleet_board_push_fanout.c ──────────────────────────────────── */
+
 /* Keep `q` for the next round while `p`'s push is open, within
  * FLEET_BOARD_PUSH_WAIT_S of its queueing; else it is left to the pull. */
 void board_push_hold(struct push_round *r, const struct push_queued *q,
                      const struct push_peer *p);
-
-/* ── boot_fleet_board_push_fanout.c ──────────────────────────────────── */
+void board_push_offer(struct push_round *r, const struct push_queued *q);
 
 /* Offer the round's resolved post `q` to every lead peer but `done` (the
  * addressed push's peer, or NULL): connected, served by the pull's own
