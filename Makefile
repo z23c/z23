@@ -2798,6 +2798,7 @@ PRESENTATION_PACKAGE_SRCS := \
 	contexts/explorer/modules/presentation/src/presentation_form_model.c \
 	contexts/explorer/modules/presentation/src/presentation_input.c \
 	contexts/explorer/modules/presentation/src/canvas.c \
+	contexts/explorer/modules/presentation/src/canvas_chart.c \
 	contexts/explorer/modules/presentation/src/model.c \
 	contexts/explorer/modules/presentation/src/model_text.c \
 	contexts/explorer/modules/presentation/src/model_render.c \
@@ -2816,6 +2817,7 @@ PRESENTATION_PACKAGE_OBJS := \
 	$(PRESENTATION_BUILD_DIR)/presentation_form_model.o \
 	$(PRESENTATION_BUILD_DIR)/presentation_input.o \
 	$(PRESENTATION_BUILD_DIR)/canvas.o \
+	$(PRESENTATION_BUILD_DIR)/canvas_chart.o \
 	$(PRESENTATION_BUILD_DIR)/model.o \
 	$(PRESENTATION_BUILD_DIR)/model_text.o \
 	$(PRESENTATION_BUILD_DIR)/model_render.o \
@@ -2986,6 +2988,13 @@ $(PRESENTATION_BUILD_DIR)/zclassic_brand.o: \
 	$(CC) $(PRESENTATION_PACKAGE_CFLAGS) -c \
 		contexts/explorer/modules/presentation/src/zclassic_brand.c \
 		-o $(PRESENTATION_BUILD_DIR)/zclassic_brand.o
+
+$(PRESENTATION_BUILD_DIR)/canvas_chart.o: \
+	contexts/explorer/modules/presentation/src/canvas_chart.c \
+	contexts/explorer/modules/presentation/include/presentation/canvas_chart.h \
+	contexts/explorer/modules/presentation/include/presentation/canvas.h
+	@mkdir -p $(PRESENTATION_BUILD_DIR)
+	$(CC) $(PRESENTATION_PACKAGE_CFLAGS) -c $< -o $@
 
 $(PRESENTATION_BUILD_DIR)/canvas.o: \
 	contexts/explorer/modules/presentation/src/canvas.c \
@@ -3162,6 +3171,7 @@ presentation-portability: presentation-demo
 			contexts/explorer/modules/presentation/src/presentation_form_model.c \
 			contexts/explorer/modules/presentation/src/presentation_input.c \
 			contexts/explorer/modules/presentation/src/canvas.c \
+			contexts/explorer/modules/presentation/src/canvas_chart.c \
 			contexts/explorer/modules/presentation/src/model.c \
 			contexts/explorer/modules/presentation/src/model_text.c \
 			contexts/explorer/modules/presentation/src/model_render.c \

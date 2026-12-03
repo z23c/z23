@@ -1222,6 +1222,8 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_z23wallet_activity(void); *failures += test_z23wallet_activity(); }
     { extern int test_z23android(void); *failures += test_z23android(); }
     { extern int test_qr(void); *failures += test_qr(); }
+    { extern int test_canvas_chart(void); *failures += test_canvas_chart(); }
+    { extern int test_presentation(void); *failures += test_presentation(); }
     { extern int test_shared_validators_zcl_address(void);
       *failures += test_shared_validators_zcl_address(); }
     *failures += test_script();
