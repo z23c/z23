@@ -90,4 +90,18 @@ bool storage_memory_profile_set(bool steady);
  * (folding) until the first steady request. */
 bool storage_memory_profile_is_steady(void);
 
+/* Caller-owned registration, alive until unregister returns. Registry lock
+ * precedes callback connection locks: never register/unregister under those
+ * locks. Callbacks must not reenter the registry. No model dependency here.
+ * A valid, previously unregistered client is linked even if its initial
+ * apply fails (false): unregister it on open failure, or keep it for retry.
+ * Unregister returns whether the client was linked. */
+struct storage_memory_profile_client {
+    struct storage_memory_profile_client *next;
+    bool (*apply)(void *context, bool steady);
+    void *context;
+};
+bool storage_memory_profile_register(struct storage_memory_profile_client *client);
+bool storage_memory_profile_unregister(struct storage_memory_profile_client *client);
+
 #endif

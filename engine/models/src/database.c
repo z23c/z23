@@ -20,6 +20,7 @@
 #include "util/db_txn_trace.h"
 #include "util/hw_profile.h"
 #include "models/database.h"
+#include "storage/memory_profile.h"
 #include "models/database_lifetime.h"
 #include "models/database_owner_lease.h"
 #include "models/database_internal.h"
@@ -36,6 +37,28 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Real typed objects avoid aliasing opaque bytes in the public model header.
+ * Slot lock -> registry lock -> connection lock; callbacks never take the
+ * slot lock. A context remains reserved until unregister drains callbacks. */
+enum { NODE_DB_MEMORY_PROFILE_MAX_CLIENTS = 64 };
+static pthread_mutex_t db_profile_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct storage_memory_profile_client db_profile_slots[NODE_DB_MEMORY_PROFILE_MAX_CLIENTS];
+
+static bool db_unregister_memory_profile(struct node_db *ndb, bool release)
+{
+    pthread_mutex_lock(&db_profile_slots_lock);
+    bool found = false;
+    for (size_t i = 0; i < NODE_DB_MEMORY_PROFILE_MAX_CLIENTS; i++) {
+        struct storage_memory_profile_client *client = &db_profile_slots[i];
+        if (client->context != ndb) continue;
+        found = storage_memory_profile_unregister(client);
+        if (release) *client = (struct storage_memory_profile_client){0};
+        break;
+    }
+    pthread_mutex_unlock(&db_profile_slots_lock);
+    return found;
+}
 
 static int64_t db_now_seconds(void)
 {
@@ -580,7 +603,7 @@ bool node_db_apply_readonly_tuning(sqlite3 *db)
     if (!db)
         LOG_FAIL("db", "readonly tuning requires an open SQLite handle");
     char pragma[64];
-    (void)snprintf(pragma, sizeof(pragma), "PRAGMA mmap_size=%lld",
+    (void)snprintf(pragma, sizeof(pragma), "PRAGMA cache_size=-512;PRAGMA mmap_size=%lld",
                    (long long)node_db_recommended_mmap_bytes());
     return db_exec_checked(db, pragma, "readonly_mmap_tuning") == SQLITE_OK;
 }
@@ -643,6 +666,50 @@ static void db_set_pragmas(sqlite3 *db)
         (long long)ZCL_NODE_DB_JOURNAL_SIZE_LIMIT);
     sqlite3_exec(db, sql, NULL, NULL, NULL);
     sqlite3_busy_timeout(db, ZCL_NODE_DB_BUSY_TIMEOUT_MS);
+}
+
+static bool db_apply_memory_profile(void *context, bool steady)
+{
+    struct node_db *ndb = context;
+    bool locked = node_db_lock_connection_and_state(ndb);
+    bool ok = true;
+    if (!ndb->turbo_mode) {
+        int64_t cache = node_db_budget_cache_kib();
+        if (steady) cache = storage_memory_profile_steady_cache_kib(cache);
+        char sql[128];
+        /* Mutable node.db must retain its SIGBUS-prevention mmap=0 policy. */
+        snprintf(sql, sizeof(sql), "PRAGMA cache_size=-%lld;PRAGMA mmap_size=0;%s",
+                 (long long)cache, steady ? "PRAGMA shrink_memory" : "");
+        ok = db_exec_checked(ndb->db, sql, "memory_profile") == SQLITE_OK;
+    }
+    node_db_unlock_state_and_connection(ndb, locked);
+    return ok;
+}
+
+static bool db_register_memory_profile(struct node_db *ndb)
+{
+    pthread_mutex_lock(&db_profile_slots_lock);
+    bool ok = false;
+    /* Checked-close refusal keeps its slot reserved for re-registration. */
+    for (size_t i = 0; i < NODE_DB_MEMORY_PROFILE_MAX_CLIENTS; i++) {
+        if (db_profile_slots[i].context != ndb) continue;
+        ok = storage_memory_profile_register(&db_profile_slots[i]);
+        pthread_mutex_unlock(&db_profile_slots_lock);
+        return ok;
+    }
+    for (size_t i = 0; i < NODE_DB_MEMORY_PROFILE_MAX_CLIENTS; i++) {
+        struct storage_memory_profile_client *client = &db_profile_slots[i];
+        if (client->context) continue;
+        client->apply = db_apply_memory_profile;
+        client->context = ndb;
+        ok = storage_memory_profile_register(client);
+        pthread_mutex_unlock(&db_profile_slots_lock);
+        return ok;
+    }
+    pthread_mutex_unlock(&db_profile_slots_lock);
+    LOG_ERROR("db", "memory profile client slots exhausted (limit=%d)",
+              NODE_DB_MEMORY_PROFILE_MAX_CLIENTS);
+    return false;
 }
 
 /* The db_long_op_progress struct + the maintenance-op progress/registry
@@ -1032,6 +1099,22 @@ static bool db_boot_staging_cleanup(struct node_db *ndb, const char *path,
                "snapshot_staging_state_boot_cleanup", path) == SQLITE_OK;
 }
 
+static bool db_finish_open(struct node_db *ndb, const char *path, bool boot_ceremony)
+{
+    /* Staging recovery belongs to boot, never a runtime reopen. */
+    if (!db_boot_staging_cleanup(ndb, path, boot_ceremony))
+        return node_db_open_abort(ndb);
+    if (!prepare_statements(ndb))
+        return node_db_open_abort(ndb);
+    ndb->open = true;
+    db_register_all_validators();
+    zcl_db_txn_trace_register(ndb->db, "node_db");
+    node_db_note_activity(ndb, "open", SQLITE_OK);
+    if (db_register_memory_profile(ndb)) return true;
+    node_db_close(ndb);
+    return false;
+}
+
 /* Shared open path. boot_ceremony=true is the one-time boot open (quick_check +
  * migration banner + staging cleanup); false is a runtime reopen that skips all
  * three and names itself (see node_db_open_runtime). */
@@ -1081,18 +1164,7 @@ static bool node_db_open_impl(struct node_db *ndb, const char *path,
 
     if (!db_build_schema_with_repair(ndb, path, boot_ceremony, schema_attempt))
         return node_db_open_abort(ndb);
-    /* Crash recovery: staged snapshot rows are never authoritative across
-     * process lifetimes. BOOT-only (a reopen must not re-run it every cycle). */
-    if (!db_boot_staging_cleanup(ndb, path, boot_ceremony))
-        return node_db_open_abort(ndb);
-    if (!prepare_statements(ndb))
-        return node_db_open_abort(ndb);
-
-    ndb->open = true;
-    db_register_all_validators();                  /* idempotent per process */
-    zcl_db_txn_trace_register(ndb->db, "node_db"); /* ZCL_DB_TXN_TRACE opt-in */
-    node_db_note_activity(ndb, "open", SQLITE_OK);
-    return true;
+    return db_finish_open(ndb, path, boot_ceremony);
 }
 
 bool node_db_open(struct node_db *ndb, const char *path)
@@ -1236,6 +1308,7 @@ void node_db_close(struct node_db *ndb)
 {
     if (!ndb)
         return;
+    db_unregister_memory_profile(ndb, true);
     if (!ndb->open) {
         node_db_state_destroy(ndb);
         return;
@@ -1294,7 +1367,9 @@ bool node_db_close_checked(struct node_db *ndb)
 {
     if (!ndb)
         LOG_FAIL("db", "node_db_close_checked: handle is required");
+    bool profiled = db_unregister_memory_profile(ndb, false);
     if (!ndb->open || !ndb->db) {
+        db_unregister_memory_profile(ndb, true);
         node_db_state_destroy(ndb);
         return true;
     }
@@ -1315,9 +1390,12 @@ bool node_db_close_checked(struct node_db *ndb)
 #endif
         close_rc = sqlite3_close(ndb->db);
     db_lifetime_scope_leave(&close_scope);
-    if (close_rc != SQLITE_OK)
+    if (close_rc != SQLITE_OK) {
+        if (profiled) (void)db_register_memory_profile(ndb);
         LOG_FAIL("db", "node_db_close_checked: sqlite3_close rc=%d; handle "
                  "and lease retained", close_rc);
+    }
+    db_unregister_memory_profile(ndb, true);
     ndb->db = NULL;
     ndb->open = false;
     node_db_state_destroy(ndb);

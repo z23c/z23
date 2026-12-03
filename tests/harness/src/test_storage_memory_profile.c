@@ -16,9 +16,12 @@
 #include "util/hw_profile.h"
 #include "platform/clock.h"
 #include "supervisors/staged_sync_supervisor.h"
+#include "models/database.h"
+#include "models/database_internal.h"
 
 #include <sqlite3.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -272,6 +275,106 @@ static int mp_check_retry_transition(void)
     return failures;
 }
 
+static int mp_node_switches(struct node_db *ndb)
+{
+    int failures = 0;
+    int64_t folding = mp_pragma(ndb->db, "PRAGMA cache_size");
+    int64_t schema = mp_pragma(ndb->db, "PRAGMA schema_version");
+    MP_CHECK("node folding budget", folding == -node_db_budget_cache_kib());
+    MP_CHECK("node steady switch", storage_memory_profile_set(true));
+    MP_CHECK("node steady cache", mp_pragma(ndb->db, "PRAGMA cache_size") ==
+        -storage_memory_profile_steady_cache_kib(-folding));
+    MP_CHECK("node mutable mmap stays disabled", mp_pragma(ndb->db, "PRAGMA mmap_size") == 0);
+    MP_CHECK("node schema unchanged", mp_pragma(ndb->db, "PRAGMA schema_version") == schema);
+    MP_CHECK("node folding switch", storage_memory_profile_set(false));
+    MP_CHECK("node folding restored", mp_pragma(ndb->db, "PRAGMA cache_size") == folding);
+    return failures;
+}
+
+static int mp_node_turbo(struct node_db *ndb)
+{
+    int failures = 0;
+    MP_CHECK("node enters turbo", node_db_ibd_turbo_mode(ndb));
+    int64_t cache = mp_pragma(ndb->db, "PRAGMA cache_size");
+    int64_t sync = mp_pragma(ndb->db, "PRAGMA synchronous");
+    int64_t wal = mp_pragma(ndb->db, "PRAGMA wal_autocheckpoint");
+    MP_CHECK("node turbo budget", cache == -node_db_turbo_cache_kib());
+    MP_CHECK("node steady requested during turbo", storage_memory_profile_set(true));
+    MP_CHECK("node turbo PRAGMAs untouched", mp_pragma(ndb->db, "PRAGMA cache_size") == cache &&
+        mp_pragma(ndb->db, "PRAGMA synchronous") == sync &&
+        mp_pragma(ndb->db, "PRAGMA wal_autocheckpoint") == wal);
+    MP_CHECK("node returns to normal", node_db_normal_mode(ndb));
+    MP_CHECK("node normal honors pending steady", mp_pragma(ndb->db, "PRAGMA cache_size") ==
+        -storage_memory_profile_steady_cache_kib(node_db_budget_cache_kib()));
+    MP_CHECK("node normal mmap still disabled", mp_pragma(ndb->db, "PRAGMA mmap_size") == 0);
+    return failures;
+}
+
+struct mp_node_toggle_sync { atomic_bool stop; atomic_int iterations; };
+static void *mp_node_toggle(void *context)
+{
+    struct mp_node_toggle_sync *sync = context;
+    do {
+        storage_memory_profile_set(true);
+        storage_memory_profile_set(false);
+        atomic_fetch_add(&sync->iterations, 1);
+    } while (!atomic_load(&sync->stop));
+    /* Always exercise the registry after the main thread closed the handle. */
+    storage_memory_profile_set(true);
+    return NULL;
+}
+
+static int mp_node_checked_close(struct node_db *ndb)
+{
+    int failures = 0;
+    node_db_test_fail_next_checked_close();
+    MP_CHECK("node checked close refusal retains handle", !node_db_close_checked(ndb) && ndb->open);
+    MP_CHECK("node retained handle still registered", storage_memory_profile_set(false));
+    MP_CHECK("node retained handle folding restored", mp_pragma(ndb->db, "PRAGMA cache_size") ==
+        -node_db_budget_cache_kib());
+    return failures;
+}
+
+static int mp_node_lifecycle(const char *path, struct node_db *ndb)
+{
+    int failures = 0;
+    node_db_close(ndb);
+    MP_CHECK("node closed profile safe", storage_memory_profile_set(true));
+    MP_CHECK("node reopen inherits steady", node_db_open(ndb, path));
+    if (!ndb->open) return failures;
+    MP_CHECK("node reopened cache capped", mp_pragma(ndb->db, "PRAGMA cache_size") ==
+        -storage_memory_profile_steady_cache_kib(node_db_budget_cache_kib()));
+    failures += mp_node_checked_close(ndb);
+    struct mp_node_toggle_sync sync = {0};
+    pthread_t thread;
+    int rc = pthread_create(&thread, NULL, mp_node_toggle, &sync);
+    MP_CHECK("node concurrent profile thread", rc == 0);
+    if (rc == 0) while (atomic_load(&sync.iterations) < 2) sched_yield();
+    node_db_close(ndb);
+    atomic_store(&sync.stop, true);
+    if (rc == 0) pthread_join(thread, NULL);
+    MP_CHECK("node close unregisters before stack reuse", storage_memory_profile_set(false));
+    return failures;
+}
+
+static int mp_check_node(void)
+{
+    int failures = 0;
+    char dir[256], path[320];
+    test_make_tmpdir(dir, sizeof(dir), "storage_memory_profile", "node");
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    struct node_db ndb;
+    MP_CHECK("node fixture opens", node_db_open(&ndb, path));
+    if (ndb.open) {
+        failures += mp_node_switches(&ndb);
+        failures += mp_node_turbo(&ndb);
+        failures += mp_node_lifecycle(path, &ndb);
+    }
+    storage_memory_profile_set(false);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_storage_memory_profile(void);
 int test_storage_memory_profile(void)
 {
@@ -279,6 +382,7 @@ int test_storage_memory_profile(void)
     int failures = 0;
     failures += mp_check_retry_deadline();
     failures += mp_check_retry_transition();
+    failures += mp_check_node();
     failures += mp_check_publication();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "storage_memory_profile", "main");

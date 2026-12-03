@@ -10,8 +10,49 @@
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <pthread.h>
 
 static _Atomic bool g_steady;
+static pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct storage_memory_profile_client *g_clients;
+
+bool storage_memory_profile_register(struct storage_memory_profile_client *client)
+{
+    if (!client || !client->apply) return false;
+    pthread_mutex_lock(&g_clients_lock);
+    for (struct storage_memory_profile_client *c = g_clients; c; c = c->next) {
+        if (c == client) { pthread_mutex_unlock(&g_clients_lock); return false; }
+    }
+    bool ok = client->apply(client->context, atomic_load(&g_steady));
+    client->next = g_clients;
+    g_clients = client;
+    pthread_mutex_unlock(&g_clients_lock);
+    return ok;
+}
+
+bool storage_memory_profile_unregister(struct storage_memory_profile_client *client)
+{
+    if (!client) return false;
+    pthread_mutex_lock(&g_clients_lock);
+    struct storage_memory_profile_client **link = &g_clients;
+    while (*link && *link != client) link = &(*link)->next;
+    bool found = *link != NULL;
+    if (found) *link = client->next;
+    client->next = NULL;
+    pthread_mutex_unlock(&g_clients_lock);
+    return found;
+}
+
+static bool memory_profile_apply_clients(bool steady)
+{
+    pthread_mutex_lock(&g_clients_lock);
+    atomic_store(&g_steady, steady);
+    bool ok = true;
+    for (struct storage_memory_profile_client *c = g_clients; c; c = c->next)
+        if (!c->apply(c->context, steady)) ok = false;
+    pthread_mutex_unlock(&g_clients_lock);
+    return ok;
+}
 static atomic_flag g_cache_guard = ATOMIC_FLAG_INIT;
 static bool g_cache_valid;
 static struct storage_cache_snapshot g_cache_snapshot;
@@ -113,7 +154,7 @@ bool storage_memory_profile_set(bool steady)
     int pr = progress_store_apply_memory_profile(steady, &mmap, &cache_kib);
     int jr = projection_store_apply_memory_profile(steady, &p_mmap, &p_cache);
     int conns = (pr > 0) + (jr > 0);
-    atomic_store(&g_steady, steady);
+    bool clients_ok = memory_profile_apply_clients(steady);
     /* mmap/cache reported are the kernel connection's (the largest); the
      * projection connection is capped by the same ceilings. */
     fprintf(stderr,  // obs-ok:storage-memory-profile
@@ -121,5 +162,5 @@ bool storage_memory_profile_set(bool steady)
             "connections\n",
             steady ? "steady" : "folding", (long long)mmap,
             (long long)cache_kib * 1024, conns);
-    return pr >= 0 && jr >= 0;
+    return pr >= 0 && jr >= 0 && clients_ok;
 }

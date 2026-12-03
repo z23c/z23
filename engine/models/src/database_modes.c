@@ -16,6 +16,7 @@
 #include "util/log_macros.h"
 #include "models/activerecord.h"
 #include "models/database.h"
+#include "storage/memory_profile.h"
 #include "models/database_lifetime.h"
 #include "models/database_internal.h"
 #include "models/database_progress.h"
@@ -387,7 +388,7 @@ static bool turbo_fold_log(struct node_db *ndb)
     return false;
 }
 
-bool node_db_ibd_turbo_mode(struct node_db *ndb)
+static bool db_ibd_turbo_mode_locked(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) return false;
     /* Turbo-mode PRAGMAs are performance optimisations, not integrity
@@ -448,12 +449,25 @@ bool node_db_ibd_turbo_mode(struct node_db *ndb)
     return true;
 }
 
+bool node_db_ibd_turbo_mode(struct node_db *ndb)
+{
+    if (!ndb || !ndb->open) return false;
+    sqlite3_mutex *mutex = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(mutex);
+    bool ok = db_ibd_turbo_mode_locked(ndb);
+    sqlite3_mutex_leave(mutex);
+    return ok;
+}
+
 bool node_db_restore_cache_size(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) return false;
     char sql[48];
+    int64_t cache = node_db_budget_cache_kib();
+    if (storage_memory_profile_is_steady())
+        cache = storage_memory_profile_steady_cache_kib(cache);
     snprintf(sql, sizeof(sql), "PRAGMA cache_size=-%lld",
-             (long long)node_db_budget_cache_kib());
+             (long long)cache);
     return db_exec_checked(ndb->db, sql, "restore_cache_size") == SQLITE_OK;
 }
 
@@ -472,7 +486,7 @@ int node_db_synchronous_level(struct node_db *ndb)
     return level;
 }
 
-bool node_db_normal_mode(struct node_db *ndb)
+static bool db_normal_mode_locked(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) return false;
     bool ok = db_exec_checked(ndb->db, "PRAGMA synchronous=NORMAL",
@@ -501,6 +515,16 @@ bool node_db_normal_mode(struct node_db *ndb)
            deferred ? "index rebuild left for the next open"
                     : "indexes rebuilt");
     return true;
+}
+
+bool node_db_normal_mode(struct node_db *ndb)
+{
+    if (!ndb || !ndb->open) return false;
+    sqlite3_mutex *mutex = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(mutex);
+    bool ok = db_normal_mode_locked(ndb);
+    sqlite3_mutex_leave(mutex);
+    return ok;
 }
 
 /* Size-triggered passive checkpoint for bulk/turbo runs — see database.h.
