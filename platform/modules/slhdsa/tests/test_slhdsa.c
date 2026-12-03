@@ -269,7 +269,18 @@ static int check_vectors(void)
 
 /* Round trips, bit flips, validation --------------------------------- */
 
-static uint8_t g_pk[48], g_sk[96], g_sig[SLHT_MAX_SIG], g_bad[SLHT_MAX_SIG];
+static uint8_t g_pk[ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE],
+    g_sk[ZCL_SLHDSA_MAX_SECRET_KEY_SIZE], g_sig[SLHT_MAX_SIG],
+    g_bad[SLHT_MAX_SIG];
+
+static const char *param_label(enum zcl_slhdsa_param param)
+{
+    if (param == ZCL_SLHDSA_SHAKE_128S)
+        return "128s";
+    if (param == ZCL_SLHDSA_SHAKE_192S)
+        return "192s";
+    return "256s";
+}
 
 static double now_ms(void)
 {
@@ -355,11 +366,20 @@ static int check_validation(enum zcl_slhdsa_param param, const uint8_t *msg)
     CHECK(zcl_slhdsa_sign(param, g_sk, kl, msg, 4, nullptr, 0, failing_random_fn, nullptr, g_bad, sl) == ZCL_SLHDSA_ERR_RANDOM);
     CHECK(g_bad[0] == 0 && g_bad[sl - 1] == 0);
     CHECK(zcl_slhdsa_sign(param, g_sk, kl, msg, 4, nullptr, 0, nullptr, nullptr, g_bad, sl) == ZCL_SLHDSA_ERR_ARGUMENT);
-    memset(g_bad, 0xA5, 144);
-    CHECK(zcl_slhdsa_keygen(param, failing_random_fn, nullptr, g_bad, pl, g_bad + 48, kl) == ZCL_SLHDSA_ERR_RANDOM);
-    CHECK(g_bad[0] == 0 && g_bad[48] == 0);
-    CHECK(zcl_slhdsa_keygen(param, prng_fn, nullptr, g_bad, pl - 1, g_bad + 48, kl) == ZCL_SLHDSA_ERR_LENGTH);
-    CHECK(zcl_slhdsa_keygen_internal(param, g_sk, 5, g_bad, pl, g_bad + 48, kl) == ZCL_SLHDSA_ERR_LENGTH);
+    memset(g_bad, 0xA5,
+           ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE + ZCL_SLHDSA_MAX_SECRET_KEY_SIZE);
+    CHECK(zcl_slhdsa_keygen(param, failing_random_fn, nullptr, g_bad, pl,
+                            g_bad + ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE, kl) ==
+          ZCL_SLHDSA_ERR_RANDOM);
+    CHECK(g_bad[0] == 0 && g_bad[pl - 1] == 0 &&
+          g_bad[ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE] == 0 &&
+          g_bad[ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE + kl - 1] == 0);
+    CHECK(zcl_slhdsa_keygen(param, prng_fn, nullptr, g_bad, pl - 1,
+                            g_bad + ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE, kl) ==
+          ZCL_SLHDSA_ERR_LENGTH);
+    CHECK(zcl_slhdsa_keygen_internal(param, g_sk, 5, g_bad, pl,
+                                     g_bad + ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE,
+                                     kl) == ZCL_SLHDSA_ERR_LENGTH);
     CHECK(zcl_slhdsa_sign_internal(param, g_sk, kl, msg, 4, g_pk, 1, g_bad, sl) == ZCL_SLHDSA_ERR_LENGTH);
     return 0;
 }
@@ -379,7 +399,7 @@ static int check_param(enum zcl_slhdsa_param param)
     t0 = now_ms();
     CHECK(zcl_slhdsa_verify(param, g_pk, pl, msg, sizeof(msg), ctx, sizeof(ctx), g_sig, sl) == ZCL_SLHDSA_OK);
     printf("timing SHAKE-%s: sign %.1f ms, verify %.2f ms (printed, not asserted)\n",
-           param == ZCL_SLHDSA_SHAKE_128S ? "128s" : "192s", sign_ms, now_ms() - t0);
+           param_label(param), sign_ms, now_ms() - t0);
     /* Deterministic signing repeats; hedged signing differs and verifies. */
     CHECK(zcl_slhdsa_sign_deterministic(param, g_sk, kl, msg, sizeof(msg), ctx, sizeof(ctx), sig2, sl) == ZCL_SLHDSA_OK);
     CHECK(memcmp(sig2, g_sig, sl) == 0);
@@ -402,8 +422,15 @@ static int check_param(enum zcl_slhdsa_param param)
 int main(void)
 {
     prng_state = 7;
+    CHECK(zcl_slhdsa_public_key_size(ZCL_SLHDSA_SHAKE_256S) ==
+          ZCL_SLHDSA_SHAKE_256S_PUBLIC_KEY_SIZE);
+    CHECK(zcl_slhdsa_secret_key_size(ZCL_SLHDSA_SHAKE_256S) ==
+          ZCL_SLHDSA_SHAKE_256S_SECRET_KEY_SIZE);
+    CHECK(zcl_slhdsa_signature_size(ZCL_SLHDSA_SHAKE_256S) ==
+          ZCL_SLHDSA_SHAKE_256S_SIGNATURE_SIZE);
     if (check_vectors() || check_param(ZCL_SLHDSA_SHAKE_128S) ||
-        check_param(ZCL_SLHDSA_SHAKE_192S))
+        check_param(ZCL_SLHDSA_SHAKE_192S) ||
+        check_param(ZCL_SLHDSA_SHAKE_256S))
         return 1;
     printf("slhdsa test passed\n");
     return 0;

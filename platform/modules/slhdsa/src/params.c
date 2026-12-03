@@ -16,6 +16,7 @@
 static const struct slh_params table[] = {
     [ZCL_SLHDSA_SHAKE_128S] = SLH_PARAMS(16, 63, 7, 12, 14, 30),
     [ZCL_SLHDSA_SHAKE_192S] = SLH_PARAMS(24, 63, 7, 14, 17, 39),
+    [ZCL_SLHDSA_SHAKE_256S] = SLH_PARAMS(32, 64, 8, 14, 22, 47),
 };
 
 const struct slh_params *slh_params_get(enum zcl_slhdsa_param param)

@@ -9,10 +9,10 @@
 #include <string.h>
 
 enum {
-    SLH_MAX_N = 24,
-    SLH_MAX_LEN = 51,   /* WOTS+ chains: 2n + 3 */
-    SLH_MAX_K = 17,
-    SLH_MAX_M = 39,
+    SLH_MAX_N = 32,
+    SLH_MAX_LEN = 67,   /* WOTS+ chains: 2n + 3 */
+    SLH_MAX_K = 22,
+    SLH_MAX_M = 47,
     SLH_LG_W = 4,
     SLH_W = 16,
     SLH_LEN2 = 3,

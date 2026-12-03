@@ -6,7 +6,9 @@
 
 #include "base/cleanse.h"
 
-static_assert(ZCL_SLHDSA_MAX_SIGNATURE_SIZE == 16224, "max signature");
+static_assert(ZCL_SLHDSA_MAX_SIGNATURE_SIZE ==
+                  ZCL_SLHDSA_SHAKE_256S_SIGNATURE_SIZE,
+              "max signature");
 
 /* Splits the H_msg digest into FORS message, tree index and leaf index
  * (Algorithm 19 lines 5-9). */
@@ -172,11 +174,13 @@ static enum zcl_slhdsa_status sign_external(
     if (!p || !random || !sig)
         return ZCL_SLHDSA_ERR_ARGUMENT;
     if (!random(random_ctx, opt_rand, p->n)) {
+        memory_cleanse(opt_rand, sizeof(opt_rand));
         memory_cleanse(sig, sig_len);
         return ZCL_SLHDSA_ERR_RANDOM;
     }
     st = sign_external(param, sk, sk_len, msg, msg_len, ctx, ctx_len, opt_rand,
                        sig, sig_len);
+    memory_cleanse(opt_rand, sizeof(opt_rand));
     if (st != ZCL_SLHDSA_OK)
         memory_cleanse(sig, sig_len);
     return st;
