@@ -21,6 +21,7 @@
 
 #include <sqlite3.h>
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -246,10 +247,11 @@ static bool grow(void)
 /* ── lifecycle ───────────────────────────────────────────────────────── */
 static long init_env_long(const char *v, long lo, long hi, long dflt)
 {
-    if (!v || !v[0]) return dflt;
+    if (!v || v[0] < '0' || v[0] > '9') return dflt;
     char *end = NULL;
+    errno = 0;
     long n = strtol(v, &end, 10);
-    if (end == v || n < lo) return dflt;
+    if (errno == ERANGE || end == v || *end != '\0' || n < lo) return dflt;
     return n > hi ? hi : n;
 }
 

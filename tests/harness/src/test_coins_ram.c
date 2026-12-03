@@ -22,6 +22,7 @@
 #include "storage/coins_ram.h"
 #include "storage/progress_store.h"
 #include "util/stage.h"
+#include "util/log_level.h"
 
 #include <sqlite3.h>
 #include <stdint.h>
@@ -30,6 +31,7 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #define CR_CHECK(name, expr) do {                                       \
     if (expr) { printf("  coins_ram: %s... OK\n", (name)); }            \
@@ -961,6 +963,70 @@ static int cr_uaf_writer_thread_contract(void)
     return failures;
 }
 
+/* Read the actual initialized limits from the existing init diagnostic, without
+ * exposing private configuration through a new production API. */
+static bool cr_capture_env_init(sqlite3 *db, char *out, size_t cap)
+{
+    out[0] = '\0';
+    FILE *log = tmpfile();
+    if (!log) return false;
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) { fclose(log); return false; }
+    if (dup2(fileno(log), STDERR_FILENO) < 0) {
+        close(saved); fclose(log); return false;
+    }
+    enum zcl_log_level level = zcl_log_level_get();
+    zcl_log_level_set(ZCL_LOG_INFO);
+    bool ok = coins_ram_init(db, 0, coins_kv_set_applied_height_in_tx);
+    zcl_log_level_set(level);
+    fflush(stderr);
+    if (dup2(saved, STDERR_FILENO) < 0) ok = false;
+    if (close(saved) != 0) ok = false;
+    rewind(log);
+    size_t n = fread(out, 1, cap - 1, log);
+    out[n] = '\0';
+    if (ferror(log)) ok = false;
+    if (fclose(log) != 0) ok = false;
+    coins_ram_shutdown();
+    return ok;
+}
+
+static int cr_env_limits(void)
+{
+    int failures = 0;
+    /* Defaults: COINS_RAM_DEFAULT_MAX_SLOTS and COINS_RAM_DEFAULT_FLUSH_EVERY.
+     * Pin the complete diagnostic suffix so a disabled or clamped guard fails. */
+    static const struct { const char *slots, *flush, *want; } cases[] = {
+        { "0abc", "100blocks", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { " 0", "+10", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { "+0", " 10", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { "100k", "0", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { "-5", "99999999999999999999999", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { "99999999999999999999999", "", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { "", "", "flush every 50000 blocks, high-water 3145728 live slots" },
+        { "0", "5000", "flush every 5000 blocks, high-water 0 live slots" },
+        { "64000001", "5000001", "flush every 5000000 blocks, high-water 64000000 live slots" },
+    };
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char log[2048];
+        CR_CHECK("env: set max slots", setenv("ZCL_FOLD_INRAM_MAX_SLOTS", cases[i].slots, 1) == 0);
+        CR_CHECK("env: set flush cadence", setenv("ZCL_FOLD_INRAM_FLUSH_EVERY", cases[i].flush, 1) == 0);
+        CR_CHECK("env: capture initialized limits", cr_capture_env_init(db, log, sizeof(log)));
+        printf("  coins_ram: env case %zu: slots='%s' flush='%s'\n", i, cases[i].slots, cases[i].flush);
+        CR_CHECK("env: exact initialized limits", strstr(log, cases[i].want) != NULL);
+    }
+    CR_CHECK("env: unset max slots", unsetenv("ZCL_FOLD_INRAM_MAX_SLOTS") == 0);
+    CR_CHECK("env: unset flush cadence", unsetenv("ZCL_FOLD_INRAM_FLUSH_EVERY") == 0);
+    CR_CHECK("env: close", sqlite3_close(db) == SQLITE_OK);
+    return failures;
+}
+
 int test_coins_ram(void);
 int test_coins_ram(void)
 {
@@ -968,6 +1034,7 @@ int test_coins_ram(void)
 
     /* Force the flag ON before the first coins_ram_enabled() (cached once). */
     setenv("ZCL_FOLD_INRAM", "1", 1);
+    failures += cr_env_limits();
 
     char dir[256];
     sqlite3 *db = NULL;
