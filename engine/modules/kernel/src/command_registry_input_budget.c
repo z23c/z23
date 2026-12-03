@@ -46,6 +46,21 @@
 
 #include <string.h>
 
+/* Preview dimensions are integers in both discovery and dispatch. */
+static bool command_registry_preview_descriptor(
+    const struct zcl_command_spec *spec, const char *key,
+    struct zcl_command_input_descriptor *out)
+{
+    if (strcmp(spec->path, "app.run.preview") ||
+        (strcmp(key, "width") && strcmp(key, "height")))
+        return false;
+    out->type = JSON_INT;
+    out->minimum = 1;
+    out->maximum = 2048;
+    out->allows_string = false;
+    return true;
+}
+
 /* Leaf-scoped descriptor specials that predate the general type tables. */
 bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
     const char *key, struct zcl_command_input_descriptor *out)
@@ -65,7 +80,8 @@ bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spe
         (!strcmp(spec->path, "ops.host.gc") && !strcmp(key, "epoch"))) {
         out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
     }
-    return command_registry_mcp_telemetry_descriptor(spec, key, out);
+    return command_registry_preview_descriptor(spec, key, out) ||
+           command_registry_mcp_telemetry_descriptor(spec, key, out);
 }
 
 /* Match the node inbox RPC's numeric transport bounds. Caller zeroes out. */

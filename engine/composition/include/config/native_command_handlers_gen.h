@@ -158,6 +158,7 @@ void zcl_native_handle_app_toolchain_verify(const struct zcl_command_request *, 
 void zcl_native_handle_app_profile_get(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_app_profile_set(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_app_profile_check(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_app_preview(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zpay_compose(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zpay_inspect(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_qr_show(const struct zcl_command_request *, struct zcl_command_reply *);

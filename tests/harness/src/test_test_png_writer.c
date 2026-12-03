@@ -291,7 +291,6 @@ static int pngw_check_rgb_data(FILE *f, const uint8_t *expected, size_t filtered
 static int pngw_test_crc(void)
 {
     int failures = 0;
-    /* ───────────────────────── crc32_init / crc32_update ───────────────────────── */
     {
         PNGW_CHECK("crc32: empty input is the XOR identity (0)",
                    crc32_update(0, (const uint8_t *)"", 0) == 0);
@@ -300,10 +299,7 @@ static int pngw_test_crc(void)
                    crc32_update(0, (const uint8_t *)"123456789", 9) ==
                        0xCBF43926u);
 
-        /* Chaining: two calls (crc-over-part1 fed as the seed for
-         * crc-over-part2) must equal a single call over the whole
-         * buffer — this is exactly the pattern write_chunk relies on
-         * (crc over type, then chained crc over data). */
+        /* PNG chunks chain the CRC of their type and payload. */
         const char *whole = "1234567890abcdef";
         uint32_t whole_crc =
             crc32_update(0, (const uint8_t *)whole, strlen(whole));
@@ -315,11 +311,7 @@ static int pngw_test_crc(void)
         PNGW_CHECK("crc32: known-answer 16-byte chained result == 0x5CA32739",
                    whole_crc == 0x5CA32739u);
 
-        /* crc32_init() is idempotent behind the lazy-init guard inside
-         * crc32_update; calling it directly a second time must not
-         * perturb already-computed table entries. */
-        crc32_init();
-        crc32_init();
+        /* The immutable table requires no first-use initialization. */
         PNGW_CHECK("crc32: table[0] == 0 (n=0 stays 0 through 8 shift rounds)",
                    crc32_table[0] == 0);
         PNGW_CHECK("crc32: table[1] == 0x77073096 (CRC-32/ISO-HDLC entry)",

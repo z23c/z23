@@ -1905,6 +1905,7 @@ ZCL_TEST_GROUP(resident_launch)
  * exact frames, typed timeout with a reaped process group, reply cap,
  * duplicate ids and edited images refused before spawn. */
 ZCL_TEST_GROUP(app_playtest_session)
+ZCL_TEST_GROUP(app_preview)
 ZCL_TEST_GROUP(resident_capability_image)
 /* Product acceptance contract for the resident-launch CONSUMER, driven
  * against C's landed app.invoke.package slice: installs REAL packages

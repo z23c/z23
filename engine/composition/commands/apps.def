@@ -898,3 +898,19 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_profile_check)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.run.preview", "app.run", "app.preview", "Preview",
+    "Render demo to a new PNG in a private directory. Returns RGB8 SHA3-256, "
+    "size, path and painted widget count. Default 640x400.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,preview,png", "zcl.app_preview.input.v1", "zcl.app_preview.v1",
+    "target,width,height,out", "target,out",
+    "z23 app preview --target=demo --out=private/frame.png",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_preview)
