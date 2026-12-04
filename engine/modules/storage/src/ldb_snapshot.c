@@ -30,6 +30,18 @@ static void set_err(char *buf, size_t cap, const char *fmt, ...)
 }
 
 #if !defined(_WIN32)
+/* Never let a shortened path select a different file for copy or removal. */
+static int snapshot_path(char *out, size_t cap, const char *dir,
+                         const char *name)
+{
+    int n = snprintf(out, cap, "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= cap) {
+        LOG_WARN("ldb_snapshot", "snapshot path too long");
+        return -1;
+    }
+    return 0;
+}
+
 /* Read up to `cap-1` bytes from `path` into `buf`, NUL-terminate.
  * Returns number of bytes read (>= 0), or -1 on error. */
 static ssize_t slurp_small(const char *path, char *buf, size_t cap)
@@ -160,13 +172,15 @@ static int copy_dir_entries(DIR *d, const char *src_dir, const char *dst_dir,
 {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0) continue;
-        if (strcmp(de->d_name, "..") == 0) continue;
-        if (strcmp(de->d_name, "LOCK") == 0) continue;
+        if (!name_is_ldb(de->d_name) && !is_metadata_name(de->d_name))
+            continue;
 
         char src_p[2048], dst_p[2048];
-        snprintf(src_p, sizeof(src_p), "%s/%s", src_dir, de->d_name);
-        snprintf(dst_p, sizeof(dst_p), "%s/%s", dst_dir, de->d_name);
+        if (snapshot_path(src_p, sizeof(src_p), src_dir, de->d_name) != 0 ||
+            snapshot_path(dst_p, sizeof(dst_p), dst_dir, de->d_name) != 0) {
+            set_err(err, err_sz, "snapshot entry path too long");
+            return 2;
+        }
 
         char sub_err[256] = {0};
         if (name_is_ldb(de->d_name)) {
@@ -205,7 +219,8 @@ void ldb_snapshot_destroy(const char *dst_dir)
         if (strcmp(de->d_name, ".") == 0) continue;
         if (strcmp(de->d_name, "..") == 0) continue;
         char p[2048];
-        snprintf(p, sizeof(p), "%s/%s", dst_dir, de->d_name);
+        if (snapshot_path(p, sizeof(p), dst_dir, de->d_name) != 0)
+            continue;
         (void)unlink(p);
     }
     closedir(d);
@@ -237,6 +252,13 @@ bool ldb_snapshot_make(const char *src_dir,
         return false;
     }
 
+    char src_current_path[2048];
+    if (snapshot_path(src_current_path, sizeof(src_current_path),
+                      src_dir, "CURRENT") != 0) {
+        set_err(err_msg, err_sz, "CURRENT path too long");
+        LOG_FAIL("ldb_snapshot", "CURRENT path too long");
+    }
+
     /* Wipe stale dst. */
     ldb_snapshot_destroy(dst_dir);
 
@@ -248,9 +270,6 @@ bool ldb_snapshot_make(const char *src_dir,
     }
 
     /* Read CURRENT before/after to detect MANIFEST rotation race. */
-    char src_current_path[2048];
-    snprintf(src_current_path, sizeof(src_current_path),
-             "%s/CURRENT", src_dir);
     char current_before[256] = {0};
     if (slurp_small(src_current_path, current_before,
                     sizeof(current_before)) <= 0) {

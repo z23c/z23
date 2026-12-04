@@ -703,6 +703,81 @@ static int ls_check_dst_unwritable(const char *src, const char *dst)
     return failures;
 }
 
+/* /./ padding reaches the fixed path-buffer boundary without deep fixtures. */
+static void ls_padded_path(char out[2100], const char *dir, size_t target)
+{
+    size_t n = strlen(dir);
+    memcpy(out, dir, n);
+    while (n + 2 <= target) {
+        out[n++] = '/';
+        out[n++] = '.';
+    }
+    out[n] = '\0';
+}
+
+static int ls_check_current_path_limit(const char *src, const char *dst)
+{
+    int failures = 0;
+    char padded[2100], err[128];
+    LS_CHECK("ordinary snapshot still copies CURRENT",
+             ldb_snapshot_make(src, dst, err, sizeof(err)) &&
+             ls_exists(dst, "CURRENT"));
+    ls_padded_path(padded, src, 2046);
+    LS_CHECK("oversized CURRENT path refuses before wiping destination",
+             !ldb_snapshot_make(padded, dst, err, sizeof(err)) &&
+             strcmp(err, "CURRENT path too long") == 0 &&
+             ls_exists(dst, "CURRENT"));
+    return failures;
+}
+
+static int ls_check_entry_path_limits(const char *src, const char *dst)
+{
+    int failures = 0;
+    char padded[2100], err[128];
+    ls_padded_path(padded, src, 2020);
+    LS_CHECK("truncated source entry path is refused",
+             !ldb_snapshot_make(padded, dst, err, sizeof(err)) &&
+             strcmp(err, "snapshot entry path too long") == 0);
+    LS_CHECK("padded destination staged", mkdir(dst, 0700) == 0);
+    ls_padded_path(padded, dst, 2020);
+    LS_CHECK("truncated destination entry path is refused",
+             !ldb_snapshot_make(src, padded, err, sizeof(err)) &&
+             strcmp(err, "snapshot entry path too long") == 0);
+    return failures;
+}
+
+static int ls_check_path_truncation(const char *src, const char *dst)
+{
+    int failures = 0;
+    char padded[2100], manifest[101];
+    memset(manifest, 'x', sizeof(manifest) - 1);
+    memcpy(manifest, "MANIFEST-", 9);
+    manifest[100] = '\0';
+    bool staged = mkdir(src, 0700) == 0 && mkdir(dst, 0700) == 0 &&
+                  ls_write_file(src, "CURRENT", 1, 1);
+    LS_CHECK("path-boundary fixture staged", staged);
+    if (!staged) return failures;
+    struct stat st;
+    ls_padded_path(padded, src, 2046);
+    if (stat(padded, &st) != 0) {
+        printf("ldb_snapshot: path-boundary cases skipped (host path limit)\n");
+        ldb_snapshot_destroy(src);
+        ldb_snapshot_destroy(dst);
+        return failures;
+    }
+    failures += ls_check_current_path_limit(src, dst);
+    LS_CHECK("long metadata name staged", ls_write_file(src, manifest, 1, 2));
+    failures += ls_check_entry_path_limits(src, dst);
+    ls_padded_path(padded, dst, 2020);
+    /* Cleanup must skip unrepresentable entries, leaving their bytes intact. */
+    LS_CHECK("long cleanup entry staged", ls_write_file(dst, manifest, 1, 3));
+    ldb_snapshot_destroy(padded);
+    LS_CHECK("oversized cleanup entry remains intact", ls_exists(dst, manifest));
+    ldb_snapshot_destroy(src);
+    ldb_snapshot_destroy(dst);
+    return failures;
+}
+
 static int ldb_snapshot_edge_tests(const char *scratch)
 {
     int failures = 0;
@@ -719,6 +794,7 @@ static int ldb_snapshot_edge_tests(const char *scratch)
     failures += ls_check_dst_unwritable(src, dst);
     test_rm_rf(src);
     test_rm_rf(dst);
+    failures += ls_check_path_truncation(src, dst);
     return failures;
 }
 
