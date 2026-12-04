@@ -7,12 +7,21 @@
  * full launch/cancel cycle leaves neither descriptors nor children behind.
  * The real spawn path runs on POSIX (Linux fexecve proof, macOS suspended
  * CodeDirectory proof); Windows asserts the named refusal.
+ *
+ * The consumer side (package_resident) is held to the same standard: an
+ * installed artifact with a malformed digest, a path-escaping or symbolic
+ * link locator, a manifest that was never initialised, or a NULL argument
+ * is refused BY NAME before anything is staged or spawned, and every
+ * refusal leaves no descriptor, child or staged byte behind.
  */
 #include "test/test_core.h"
 
 #include "base/hex.h"
+#include "platform/os_sandbox.h"
 #include "platform/positioned_file.h"
 #include "platform/resident_launch.h"
+#include "services/package_resident.h"
+#include "services/package_resident_manifest.h"
 #include "sha3/sha3.h"
 
 #include <errno.h>
@@ -402,6 +411,552 @@ static int rl_swap_refusal_checks(const char *dir)
     return failures;
 }
 
+/* ── Installed-app admission and fail-closed launch (package_resident) ────
+ *
+ * Wave 6 hardening of the consumer side of the seam. A refused admission
+ * must be NAMED, must precede every side effect (nothing staged, copied,
+ * hashed or removed) and must leave the owner exactly as _init left it. The
+ * staging counter is the production unit's own ZCL_TESTING seam: a refusal
+ * that stages first and cleans up afterwards cannot pass. A refused
+ * confined launch must leave no child and no descriptor behind, and the
+ * owner's later close must remove every staged byte. */
+static unsigned rl_staging_attempts(void)
+{
+    extern unsigned package_resident_snapshot_attempts_for_testing(void);
+    return package_resident_snapshot_attempts_for_testing();
+}
+
+/* Stage `source` as the installed program `path` and build an artifact
+ * whose acceptance record was captured from that very file. */
+static bool rl_artifact_for(const char *source, const char *path,
+                            struct package_resident_artifact *artifact)
+{
+    size_t plain_size = 0;
+    memset(artifact, 0, sizeof(*artifact));
+    int written = snprintf(artifact->locator, sizeof(artifact->locator),
+                           "%s", path);
+    return rl_copy_padded(source, path, 0, &plain_size) && written > 0 &&
+           (size_t)written < sizeof(artifact->locator) &&
+           rl_accept_of(path, &artifact->accepted);
+}
+
+/* True when `refused` is the named refusal `tag`, raised without staging
+ * anything and leaving the owner exactly as _init did. Nothing may run
+ * between prepare() returning and this check. */
+static bool rl_refused_cleanly(const struct package_resident *app,
+                               const struct zcl_result *refused,
+                               const char *tag, unsigned attempts)
+{
+    return !refused->ok && refused->message[0] &&
+           strstr(refused->message, tag) != NULL &&
+           rl_staging_attempts() == attempts &&
+           !app->artifact.locator[0] &&
+           !app->artifact.accepted.image_sha3_hex[0] &&
+           !app->snapshot_directory[0] && !app->snapshot_image[0] &&
+           !app->snapshot_lease.held && !app->launch.spawned &&
+           app->launch.pinned_native == (uintptr_t)-1;
+}
+
+/* One admission refusal, judged and printed under one name. */
+static int rl_admission_case(const struct package_resident_artifact *artifact,
+                             const char *tag, const char *what)
+{
+    int failures = 0;
+    struct package_resident app;
+    package_resident_init(&app);
+    unsigned attempts = rl_staging_attempts();
+    struct zcl_result refused = package_resident_prepare(&app, artifact);
+    bool clean = rl_refused_cleanly(&app, &refused, tag, attempts);
+    bool closed = package_resident_close(&app).ok;
+    if (!clean || !closed)
+        fprintf(stderr, "resident admission: %s: %s (closed=%d)\n", what,
+                refused.message, (int)closed);
+    RL_CHECK(what, clean && closed);
+    return failures;
+}
+
+/* 64 characters each; the canonical alphabet is [0-9a-f] only. */
+static const char rl_digest_zero[] =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+static const char rl_digest_upper[] =
+    "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+static const char rl_digest_nonhex[] =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg";
+
+/* A malformed digest is refused BY NAME and BEFORE one byte is staged:
+ * empty, truncated, non-hex, non-canonical (uppercase) and the all-zero
+ * placeholder a zero-filled record carries. */
+static int rl_digest_refusals(const struct package_resident_artifact *good,
+                              int fds)
+{
+    static const char *const malformed[] = {
+        "", "abc", rl_digest_zero, rl_digest_upper, rl_digest_nonhex,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+    };
+    int failures = 0;
+    char what[128];
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i) {
+        struct package_resident_artifact artifact = *good;
+        memset(artifact.accepted.image_sha3_hex, 0,
+               sizeof(artifact.accepted.image_sha3_hex));
+        (void)snprintf(artifact.accepted.image_sha3_hex,
+                       sizeof(artifact.accepted.image_sha3_hex), "%s",
+                       malformed[i]);
+        (void)snprintf(what, sizeof(what),
+                       "prepare refuses malformed digest case %zu by name before staging",
+                       i + 1u);
+        failures += rl_admission_case(&artifact, "resident-artifact-digest", what);
+    }
+    /* No terminator anywhere in the 65-byte field: the longest malformed
+     * shape, and the one a strlen() would read past. */
+    struct package_resident_artifact artifact = *good;
+    memset(artifact.accepted.image_sha3_hex, 'a',
+           sizeof(artifact.accepted.image_sha3_hex));
+    failures += rl_admission_case(&artifact, "resident-artifact-digest",
+        "prepare refuses an unterminated digest field by name before staging");
+    RL_CHECK("digest refusals leaked no descriptor", rl_open_fd_count() == fds);
+    return failures;
+}
+
+static int rl_size_refusals(const struct package_resident_artifact *good,
+                            int fds)
+{
+    int failures = 0;
+    struct package_resident_artifact artifact = *good;
+    artifact.accepted.image_size = 0;
+    failures += rl_admission_case(&artifact, "resident-artifact-size",
+        "prepare refuses a zero image size by name before staging");
+    artifact = *good;
+    artifact.accepted.image_size = 64u * 1024u * 1024u + 1u;
+    failures += rl_admission_case(&artifact, "resident-artifact-size",
+        "prepare refuses an oversized image by name before staging");
+    RL_CHECK("size refusals leaked no descriptor", rl_open_fd_count() == fds);
+    return failures;
+}
+
+static bool rl_same_file(const char *a, const char *b)
+{
+    struct stat left, right;
+    return stat(a, &left) == 0 && stat(b, &right) == 0 &&
+           left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+/* Repeat the containing directory after ".." to resolve to the same image. */
+static bool rl_with_dotdot(const char *path, char *out, size_t cap)
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return false;
+    const char *parent = slash;
+    while (parent > path && parent[-1] != '/') --parent;
+    int written = snprintf(out, cap, "%.*s/../%s", (int)(slash - path), path, parent);
+    return written > 0 && (size_t)written < cap && rl_same_file(path, out);
+}
+
+/* A cwd-relative home for a copy of the fixture: ./test-tmp/<name>_<pid>.
+ * The harness tmp root may sit off the cwd (ZCL_TEST_TMPROOT), so a relative
+ * locator cannot be derived from the group's own directory. */
+static bool rl_relative_image_path(char *relative, size_t cap)
+{
+    char directory[96];
+    int written = snprintf(directory, sizeof(directory),
+                           "test-tmp/resident_launch_relative_%d", (int)getpid());
+    if (written <= 0 || (size_t)written >= sizeof(directory)) return false;
+    if (mkdir("test-tmp", 0700) != 0 && errno != EEXIST) return false;
+    if (mkdir(directory, 0700) != 0) return false;
+    written = snprintf(relative, cap, "%s/image", directory);
+    return written > 0 && (size_t)written < cap;
+}
+
+/* Remove the copy and the directory rl_relative_image_path() created. */
+static void rl_unstage_relative(const char *relative)
+{
+    char *directory;
+    (void)unlink(relative);
+    char *slash = strrchr(relative, '/');
+    if (!slash) return;
+    directory = strndup(relative, (size_t)(slash - relative));
+    if (!directory) return;
+    (void)rmdir(directory);
+    free(directory);
+}
+
+/* Path escapes that still name the accepted bytes: the digest would match,
+ * so only the shape of the locator can refuse them. */
+static int rl_locator_shape_refusals(const struct package_resident_artifact *good,
+                                     int fds)
+{
+    static const char tag[] = "resident-artifact-locator";
+    int failures = 0;
+    struct package_resident_artifact artifact = *good;
+    char other[1024];
+    bool staged = rl_relative_image_path(other, sizeof(other)) &&
+                  rl_artifact_for("build/fixtures/rcc_child", other, &artifact);
+    RL_CHECK("stage the accepted bytes at a cwd-relative locator", staged);
+    if (staged) {
+        failures += rl_admission_case(&artifact, tag,
+            "prepare refuses a relative locator even though the bytes match");
+        rl_unstage_relative(other);
+    }
+    bool escaping = rl_with_dotdot(good->locator, other, sizeof(other));
+    RL_CHECK("derive a '..' locator of the same bytes", escaping);
+    if (escaping) {
+        artifact = *good;
+        (void)snprintf(artifact.locator, sizeof(artifact.locator), "%s", other);
+        failures += rl_admission_case(&artifact, tag,
+            "prepare refuses a '..' path escape even though the bytes match");
+    }
+    artifact = *good;
+    artifact.locator[0] = '\0';
+    failures += rl_admission_case(&artifact, tag,
+        "prepare refuses an empty locator by name before staging");
+    memset(artifact.locator, 'x', sizeof(artifact.locator));
+    failures += rl_admission_case(&artifact, tag,
+        "prepare refuses an unterminated locator field by name before staging");
+    RL_CHECK("locator shape refusals leaked no descriptor",
+             rl_open_fd_count() == fds);
+    return failures;
+}
+
+/* Locators that name something other than a regular installed file. */
+static int rl_locator_object_refusals(const char *dir,
+                                      const struct package_resident_artifact *good,
+                                      int fds)
+{
+    static const char tag[] = "resident-artifact-locator";
+    int failures = 0;
+    char link[1024];
+    (void)snprintf(link, sizeof(link), "%s/installed-link", dir);
+    RL_CHECK("plant a symbolic link to the accepted bytes",
+             symlink(good->locator, link) == 0);
+    struct package_resident_artifact artifact = *good;
+    (void)snprintf(artifact.locator, sizeof(artifact.locator), "%s", link);
+    failures += rl_admission_case(&artifact, tag,
+        "prepare refuses a symbolic-link locator even though the bytes match");
+    (void)snprintf(artifact.locator, sizeof(artifact.locator), "%s", dir);
+    failures += rl_admission_case(&artifact, tag,
+        "prepare refuses a directory locator by name before staging");
+    (void)snprintf(artifact.locator, sizeof(artifact.locator), "%s/absent", dir);
+    failures += rl_admission_case(&artifact, tag,
+        "prepare refuses a missing locator by name before staging");
+    (void)unlink(link);
+    RL_CHECK("locator object refusals leaked no descriptor",
+             rl_open_fd_count() == fds);
+    return failures;
+}
+
+static int rl_locator_parent_refusal(const char *dir,
+    const struct package_resident_artifact *good, int fds)
+{
+    int failures = 0;
+    char link[1024];
+    (void)snprintf(link, sizeof(link), "%s/parent-link", dir);
+    bool linked = symlink("installed", link) == 0;
+    struct package_resident_artifact artifact = *good;
+    int written = snprintf(artifact.locator, sizeof(artifact.locator), "%s/image", link);
+    bool resolves = linked && written > 0 && (size_t)written < sizeof(artifact.locator) &&
+                    rl_same_file(artifact.locator, good->locator);
+    RL_CHECK("symlinked parent resolves to the original installed image", resolves);
+    if (resolves)
+        failures += rl_admission_case(&artifact, "resident-artifact-locator",
+            "prepare refuses a symlinked parent even though the bytes match");
+    if (linked) (void)unlink(link);
+    RL_CHECK("symlinked parent refusal leaked no descriptor", rl_open_fd_count() == fds);
+    return failures;
+}
+
+/* The positive control that makes every refusal above meaningful: the same
+ * bytes by their plain absolute path are admitted, staged exactly once,
+ * re-verified for reuse and removed by close; a well-formed digest of OTHER
+ * bytes is still refused once the staged copy has been hashed. */
+static int rl_admission_control(const struct package_resident_artifact *good,
+                                int fds)
+{
+    int failures = 0;
+    struct package_resident app;
+    struct stat st;
+    package_resident_init(&app);
+    unsigned attempts = rl_staging_attempts();
+    struct zcl_result prepared = package_resident_prepare(&app, good);
+    char directory[sizeof(app.snapshot_directory)];
+    (void)snprintf(directory, sizeof(directory), "%s", app.snapshot_directory);
+    RL_CHECK("control: the well-formed artifact prepares and stages exactly once",
+             prepared.ok && rl_staging_attempts() == attempts + 1u &&
+             app.snapshot_image[0]);
+    RL_CHECK("control: the independent snapshot re-verifies for reuse",
+             package_resident_prepare_reuse(&app, good).ok);
+    bool closed = package_resident_close(&app).ok;
+    RL_CHECK("control: close removes the staged snapshot, directory and lease",
+             closed && lstat(directory, &st) != 0 && errno == ENOENT &&
+             !app.snapshot_lease.held && !app.snapshot_image[0]);
+
+    struct package_resident_artifact other = *good;
+    other.accepted.image_sha3_hex[0] =
+        other.accepted.image_sha3_hex[0] == '0' ? '1' : '0';
+    package_resident_init(&app);
+    struct zcl_result refused = package_resident_prepare(&app, &other);
+    bool released = package_resident_close(&app).ok;
+    RL_CHECK("a well-formed digest of other bytes is refused and released",
+             !refused.ok && strstr(refused.message, "resident-snapshot-refused") != NULL &&
+             released && !app.snapshot_image[0] && !app.snapshot_lease.held);
+    RL_CHECK("the control cycle leaked no descriptor", rl_open_fd_count() == fds);
+    return failures;
+}
+
+/* True where the host can arm the Linux sandbox. This gates the behavioural
+ * control only: every refusal below holds on every POSIX host. */
+static bool rl_confined_host(void)
+{
+#if defined(__linux__)
+    return os_sandbox_landlock_abi() >= 1 && os_sandbox_seccomp_supported();
+#else
+    return false;
+#endif
+}
+
+/* Every confined run below gets the same generous budget; the fixture exits
+ * at once, so the budget only bounds a regression. */
+static struct zcl_result rl_run_confined(struct package_resident *app,
+    const struct package_resident_manifest *manifest, const char *const *args,
+    size_t n_args, struct package_resident_exit *exit_out)
+{
+    return package_resident_run_confined(app, manifest, args, n_args, 20000,
+                                         exit_out);
+}
+
+static int rl_confined_argument_checks(struct package_resident *app, int fds)
+{
+    int failures = 0;
+    struct package_resident_manifest manifest;
+    struct package_resident_exit exit_out;
+    /* The same vector with and without the hole: "exit" with no argument
+     * exits 0, so a silently truncated argv LOOKS like a clean run. */
+    static const char *const plain[] = {"exit", "7"};
+    static const char *const holed[] = {"exit", NULL, "7"};
+    static const char *const many[PACKAGE_RESIDENT_MANIFEST_ARGS + 1u] = {
+        "exit", "7"};
+    package_resident_manifest_init(&manifest);
+    struct zcl_result ran = rl_run_confined(app, &manifest, plain, 2, &exit_out);
+    if (rl_confined_host()) {
+        RL_CHECK("confined control: a well-formed argument vector runs to exit 7",
+                 ran.ok && exit_out.exited && exit_out.code == 7);
+        /* Run-to-exit: the reaped child leaves the parent's IPC end without
+         * a reader. It must be gone now, or a repeat run on this owner
+         * overwrites and leaks it. */
+        RL_CHECK("a completed run releases its IPC end and leaves no descriptor behind",
+                 app->launch.ipc_native == (uintptr_t)-1 && rl_open_fd_count() == fds);
+    } else {
+        printf("resident_launch: confined control... SKIP (this host cannot arm the sandbox)\n");
+    }
+
+    struct zcl_result refused = rl_run_confined(app, &manifest, holed, 3, &exit_out);
+    RL_CHECK("a NULL argument is refused by name, never a silently truncated argv",
+             !refused.ok && strstr(refused.message, "args[1]") != NULL);
+    RL_CHECK("the refused launch left no child and no descriptor",
+             !app->launch.spawned && rl_open_fd_count() == fds);
+    refused = package_resident_run_confined(app, &manifest, plain, 2, 0, &exit_out);
+    RL_CHECK("a zero timeout is refused before any process",
+             !refused.ok && !app->launch.spawned);
+    refused = package_resident_run_confined(app, &manifest, plain, 2,
+        PACKAGE_RESIDENT_RUN_TIMEOUT_MAX_MS + 1u, &exit_out);
+    RL_CHECK("an over-maximum timeout is refused before any process",
+             !refused.ok && !app->launch.spawned);
+    refused = rl_run_confined(app, &manifest, many,
+                              PACKAGE_RESIDENT_MANIFEST_ARGS + 1u, &exit_out);
+    RL_CHECK("too many arguments are refused before any process",
+             !refused.ok && !app->launch.spawned);
+    return failures;
+}
+
+static int rl_confined_manifest_checks(struct package_resident *app,
+                                       const char *dir, int fds)
+{
+    int failures = 0;
+    struct package_resident_manifest manifest, zero;
+    struct package_resident_exit exit_out;
+    static const char *const plain[] = {"exit", "7"};
+    char link[1024];
+    (void)snprintf(link, sizeof(link), "%s/grant-link", dir);
+    /* Never _init'ed: every limit is 0 and every grant absent. */
+    memset(&zero, 0, sizeof(zero));
+    struct zcl_result refused = rl_run_confined(app, &zero, plain, 2, &exit_out);
+    RL_CHECK("a zero-initialized manifest is refused by name before any process",
+             !refused.ok && strstr(refused.message, "resident-manifest") != NULL &&
+             !app->launch.spawned);
+    package_resident_manifest_init(&manifest);
+    manifest.rlimits.cpu_seconds = 0;
+    refused = rl_run_confined(app, &manifest, plain, 2, &exit_out);
+    RL_CHECK("a zero CPU limit is refused by name, never run",
+             !refused.ok && strstr(refused.message, "resident-manifest") != NULL &&
+             !app->launch.spawned);
+    RL_CHECK("plant a symbolic-link grant", symlink(dir, link) == 0);
+    package_resident_manifest_init(&manifest);
+    manifest.read_paths[0] = link;
+    manifest.n_read = 1;
+    refused = rl_run_confined(app, &manifest, plain, 2, &exit_out);
+    RL_CHECK("a symbolic-link grant is refused before any process",
+             !refused.ok && !app->launch.spawned);
+    manifest.read_paths[0] = "/etc/../etc";
+    refused = rl_run_confined(app, &manifest, plain, 2, &exit_out);
+    RL_CHECK("a '..' grant is refused before any process",
+             !refused.ok && !app->launch.spawned);
+    RL_CHECK("the refused manifests left no child and no descriptor",
+             !app->launch.spawned && rl_open_fd_count() == fds);
+    (void)unlink(link);
+    return failures;
+}
+
+/* One translator call: its result and how many grant descriptors it left
+ * open. Whatever it opened is released before returning, so a check that
+ * fails (or a manifest the translator wrongly admits) cannot leak into the
+ * descriptor counts of the checks after it. */
+static struct zcl_result rl_profile_call(const struct package_resident_manifest *manifest,
+    const char *image, struct package_resident_confinement *conf, size_t *opened)
+{
+    memset(conf, 0, sizeof(*conf));
+    struct zcl_result built = package_resident_manifest_profile(manifest, image, conf);
+    *opened = conf->n_grant_fds;
+    package_resident_confinement_release(conf);
+    return built;
+}
+
+/* The translator rejects a zero-filled manifest and preserves explicit
+ * zero file-size limits. */
+static int rl_profile_limit_checks(const char *image)
+{
+    static const char *const names[] = {"as_bytes", "cpu_seconds", "nofile"};
+    int failures = 0;
+    struct package_resident_manifest manifest;
+    struct package_resident_confinement conf;
+    size_t opened = 0;
+    char what[96];
+    memset(&manifest, 0, sizeof(manifest));
+    struct zcl_result refused = rl_profile_call(&manifest, image, &conf, &opened);
+    RL_CHECK("profile: a zero-initialized manifest is refused by name and opens nothing",
+             !refused.ok && strstr(refused.message, "resident-manifest") != NULL && opened == 0);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        uint64_t *const fields[] = {&manifest.rlimits.as_bytes, &manifest.rlimits.cpu_seconds,
+                                    &manifest.rlimits.nofile};
+        package_resident_manifest_init(&manifest);
+        *fields[i] = 0;
+        struct zcl_result r = rl_profile_call(&manifest, image, &conf, &opened);
+        (void)snprintf(what, sizeof(what), "profile: a zero %s limit is refused by name", names[i]);
+        RL_CHECK(what, !r.ok && strstr(r.message, "resident-manifest") != NULL && opened == 0);
+    }
+    package_resident_manifest_init(&manifest);
+    manifest.rlimits.fsize_bytes = 0;
+    struct zcl_result built = rl_profile_call(&manifest, image, &conf, &opened);
+    if (built.ok || rl_confined_host())
+        RL_CHECK("profile: an explicit zero file-size limit is accepted and preserved",
+                 built.ok && conf.profile.rlimits.fsize_bytes == 0);
+    else
+        RL_CHECK("profile: a zero file-size limit reaches the grant-pinning refusal",
+                 !built.ok && strstr(built.message, "grant-pinning-unavailable") != NULL &&
+                 opened == 0);
+    return failures;
+}
+
+/* The translator itself, grants: a relative, '..' or symbolic-link path is
+ * refused without leaving a descriptor open; the plain manifest still builds
+ * the full confinement, owning exactly the image grant. */
+static int rl_profile_checks(const char *dir, const char *image, int fds)
+{
+    int failures = 0;
+    struct package_resident_manifest manifest;
+    struct package_resident_confinement conf;
+    size_t opened = 0;
+    char link[1024];
+    (void)snprintf(link, sizeof(link), "%s/profile-link", dir);
+    RL_CHECK("plant a symbolic-link grant for the translator",
+             symlink(image, link) == 0);
+    failures += rl_profile_limit_checks(image);
+    package_resident_manifest_init(&manifest);
+    manifest.read_paths[0] = link;
+    manifest.n_read = 1;
+    struct zcl_result refused = rl_profile_call(&manifest, image, &conf, &opened);
+    RL_CHECK("profile: a symbolic-link grant is refused and leaves no descriptor open",
+             !refused.ok && opened == 0 && rl_open_fd_count() == fds);
+    manifest.read_paths[0] = "relative/grant";
+    refused = rl_profile_call(&manifest, image, &conf, &opened);
+    RL_CHECK("profile: a relative grant is refused", !refused.ok);
+    manifest.read_paths[0] = "/etc/../etc";
+    refused = rl_profile_call(&manifest, image, &conf, &opened);
+    RL_CHECK("profile: a '..' grant is refused", !refused.ok);
+    manifest.n_read = 0;
+    struct zcl_result built = rl_profile_call(&manifest, image, &conf, &opened);
+    if (rl_confined_host())
+        RL_CHECK("profile: the plain manifest still builds nnp, Landlock and seccomp",
+                 built.ok && opened == 1 && conf.profile.no_new_privs &&
+                 conf.profile.landlock && conf.profile.seccomp);
+    else
+        printf("resident_launch: profile build... SKIP (this host cannot pin grants)\n");
+    RL_CHECK("profile checks leaked no descriptor", rl_open_fd_count() == fds);
+    (void)unlink(link);
+    return failures;
+}
+
+/* The launch side of fail-closed: each refusal leaves the owner usable, and
+ * the close that follows removes every staged byte and descriptor. */
+static int rl_confined_checks(const struct package_resident_artifact *good,
+                              const char *dir)
+{
+    int failures = 0;
+    struct package_resident app, spare;
+    struct package_resident_manifest manifest;
+    struct package_resident_exit exit_out;
+    struct stat st;
+    static const char *const plain[] = {"exit", "7"};
+    char directory[sizeof(app.snapshot_directory)];
+    package_resident_init(&app);
+    struct zcl_result prepared = package_resident_prepare(&app, good);
+    (void)snprintf(directory, sizeof(directory), "%s", app.snapshot_directory);
+    RL_CHECK("confined: the admitted artifact prepares", prepared.ok);
+    int fds = rl_open_fd_count();
+    failures += rl_confined_argument_checks(&app, fds);
+    failures += rl_confined_manifest_checks(&app, dir, fds);
+    package_resident_manifest_init(&manifest);
+    struct zcl_result again = rl_run_confined(&app, &manifest, plain, 2, &exit_out);
+    if (rl_confined_host())
+        RL_CHECK("the owner still runs to exit 7 after its refusals",
+                 again.ok && exit_out.code == 7);
+    struct zcl_result twice = package_resident_prepare(&app, good);
+    RL_CHECK("a prepared owner refuses a second prepare and keeps its snapshot",
+             !twice.ok && strcmp(app.snapshot_directory, directory) == 0 &&
+             lstat(app.snapshot_image, &st) == 0);
+    package_resident_init(&spare);
+    RL_CHECK("start on an unprepared owner is refused by name",
+             !package_resident_start(&spare).ok && !spare.launch.spawned);
+    RL_CHECK("close on a never-prepared owner is a clean no-op",
+             package_resident_close(&spare).ok);
+    bool closed = package_resident_close(&app).ok;
+    RL_CHECK("close after the refused launches removes every staged byte and descriptor",
+             closed && lstat(directory, &st) != 0 && errno == ENOENT &&
+             !app.snapshot_lease.held && rl_open_fd_count() == fds - 1);
+    return failures;
+}
+
+static int rl_package_admission_checks(const char *dir)
+{
+    int failures = 0;
+    char installed[512], image[640];
+    (void)snprintf(installed, sizeof(installed), "%s/installed", dir);
+    (void)snprintf(image, sizeof(image), "%s/image", installed);
+    RL_CHECK("lay out an installed-program directory", mkdir(installed, 0700) == 0);
+    /* The static-PIE confined fixture: the only image a confined run admits. */
+    struct package_resident_artifact good;
+    RL_CHECK("stage the static fixture as an installed program with its acceptance record",
+             rl_artifact_for("build/fixtures/rcc_child", image, &good));
+    int fds = rl_open_fd_count();
+    failures += rl_admission_control(&good, fds);
+    failures += rl_digest_refusals(&good, fds);
+    failures += rl_size_refusals(&good, fds);
+    failures += rl_locator_shape_refusals(&good, fds);
+    failures += rl_locator_object_refusals(dir, &good, fds);
+    failures += rl_locator_parent_refusal(dir, &good, fds);
+    failures += rl_profile_checks(dir, image, fds);
+    failures += rl_confined_checks(&good, dir);
+    return failures;
+}
+
 /* Child-only redirection is tested in a forked fixture so fd 3 can be
  * occupied deliberately without replacing a descriptor in the harness. */
 static bool rl_stdio_unchanged(const struct stat before[3], const int flags[3])
@@ -629,6 +1184,7 @@ int test_resident_launch(void)
     failures += rl_refusal_checks(fixture, &accepted);
     failures += rl_codec_checks(fixture, &accepted);
     failures += rl_swap_refusal_checks(dir);
+    failures += rl_package_admission_checks(dir);
     failures += rl_cycle_checks();
     failures += rl_stdio_checks(dir);
     test_rm_rf(dir);

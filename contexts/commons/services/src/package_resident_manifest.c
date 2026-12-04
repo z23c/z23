@@ -102,8 +102,14 @@ static struct zcl_result prm_path_check(const char *path, const char *what)
         return ZCL_ERR(-1, "resident-manifest: %s path may not contain '..'", what);
 #if !defined(_WIN32)
     struct stat st;
-    if (stat(path, &st) != 0)
+    if (lstat(path, &st) != 0)
         return ZCL_ERR(-1, "resident-manifest: %s path does not exist: %s", what, path);
+    /* lstat, not stat: a grant names the object itself. The kernel repeats
+     * this for EVERY component when the grant is pinned (openat2 with
+     * RESOLVE_NO_SYMLINKS), so a link in the last component is refused here
+     * by name instead of as a bare ELOOP there. */
+    if (S_ISLNK(st.st_mode))
+        return ZCL_ERR(-1, "resident-manifest: %s path is a symbolic link; name the object by its real path: %s", what, path);
 #endif
     return ZCL_OK;
 }
@@ -155,10 +161,20 @@ static bool prm_limits_unbounded(const struct os_sandbox_rlimits *l)
            l->nofile == OS_SANDBOX_RLIMIT_KEEP;
 }
 
+/* Zero AS, CPU or NOFILE prevents useful execution and also identifies a
+ * zero-filled manifest. Zero FSIZE is a valid restriction on file growth. */
+static struct zcl_result prm_limits_check(const struct os_sandbox_rlimits *l)
+{
+    if (l->as_bytes == 0 || l->cpu_seconds == 0 || l->nofile == 0)
+        return ZCL_ERR(-1, "resident-manifest: as_bytes, cpu_seconds and nofile must be positive finite limits or KEEP (call package_resident_manifest_init)");
+    return ZCL_OK;
+}
+
 /* Finite limits are mandatory; leaving one untouched is an explicit, logged
  * opt-out or a refusal. Children are refused outright (no containment yet). */
 static struct zcl_result prm_policy_check(const struct package_resident_manifest *m)
 {
+    ZCL_CHECK(prm_limits_check(&m->rlimits));
     if (m->allow_children)
         return ZCL_ERR(-1, "resident-manifest: allow_children refused: descendant containment (cgroup or subreaper kill-all) is not implemented");
     if (!prm_limits_unbounded(&m->rlimits)) return ZCL_OK;
@@ -234,7 +250,9 @@ struct zcl_result package_resident_manifest_profile(
     struct os_sandbox_rlimits limits = m->rlimits;
     ZCL_CHECK(prm_thread_budget(&limits));
     memset(out, 0, sizeof(*out));
-    (void)snprintf(out->image_path, sizeof(out->image_path), "%s", image_path);
+    int copied = snprintf(out->image_path, sizeof(out->image_path), "%s", image_path);
+    if (copied < 0 || (size_t)copied >= sizeof(out->image_path))
+        return ZCL_ERR(-1, "resident-manifest: image path does not fit its buffer");
     size_t n = 0;
     out->rules[n++] = (struct os_sandbox_path_rule){
         .path = out->image_path, .allow_read = true, .allow_execute = true};
@@ -336,6 +354,41 @@ static struct zcl_result prm_spawn(struct package_resident *app,
     }
     return ZCL_OK;
 }
+
+/* Run-to-exit: once the child is reaped the parent's IPC end has no reader.
+ * The seam adopts a NEW end on every spawn, so an end left open here would be
+ * overwritten, and leaked, by a repeat run on this owner. It is forgotten so
+ * resident_launch_close() never closes it a second time. */
+static struct zcl_result prm_release_ipc(struct resident_launch *launch)
+{
+    if (launch->ipc_native == UINTPTR_MAX) return ZCL_OK;
+    int fd = (int)launch->ipc_native;
+    launch->ipc_native = (uintptr_t)-1;
+    if (close(fd) != 0)
+        return ZCL_ERR(-1, "resident-confined-ipc-close: descriptor %d: %s", fd, strerror(errno));
+    return ZCL_OK;
+}
+
+/* Every argument must be a string: a NULL entry would end the child's argv
+ * early and silently drop every argument after it. */
+static struct zcl_result prm_args_check(const char *const *args, size_t n_args)
+{
+    for (size_t i = 0; i < n_args; ++i)
+        if (!args[i])
+            return ZCL_ERR(-1, "resident-confined: args[%zu] is NULL; the argument vector would be silently truncated", i);
+    return ZCL_OK;
+}
+
+/* Everything a run needs before a profile is built or a process exists. */
+static struct zcl_result prm_run_inputs_check(const struct package_resident *app,
+    const char *const *args, size_t n_args, uint32_t timeout_ms)
+{
+    if (!app || app->launch.spawned || !app->snapshot_image[0] ||
+        n_args > PACKAGE_RESIDENT_MANIFEST_ARGS || (n_args && !args) ||
+        timeout_ms == 0 || timeout_ms > PACKAGE_RESIDENT_RUN_TIMEOUT_MAX_MS)
+        return ZCL_ERR(-1, "resident-confined: prepared unused app, bounded args and timeout required");
+    return prm_args_check(args, n_args);
+}
 #endif
 
 struct zcl_result package_resident_run_confined(
@@ -347,10 +400,8 @@ struct zcl_result package_resident_run_confined(
     (void)app; (void)m; (void)args; (void)n_args; (void)timeout_ms; (void)out;
     return ZCL_ERR(-1, "resident-unavailable: confined launch is not qualified on Windows");
 #else
-    if (!app || !out || app->launch.spawned || !app->snapshot_image[0] ||
-        n_args > PACKAGE_RESIDENT_MANIFEST_ARGS || (n_args && !args) ||
-        timeout_ms == 0 || timeout_ms > PACKAGE_RESIDENT_RUN_TIMEOUT_MAX_MS)
-        return ZCL_ERR(-1, "resident-confined: prepared unused app, bounded args and timeout required");
+    if (!out) return ZCL_ERR(-1, "resident-confined: an exit record is required");
+    ZCL_CHECK(prm_run_inputs_check(app, args, n_args, timeout_ms));
     memset(out, 0, sizeof(*out));
     uint64_t began_ns = 0;
     if (!prm_now_ns(&began_ns)) {
@@ -373,6 +424,6 @@ struct zcl_result package_resident_run_confined(
         return waited;
     }
     app->launch.spawned = false; /* reaped here: close must not cancel */
-    return ZCL_OK;
+    return prm_release_ipc(&app->launch);
 #endif
 }
