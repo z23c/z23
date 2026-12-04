@@ -139,7 +139,7 @@ static int rederive_frontier_check(sqlite3 *db, int cursor, bool has_work)
         return -1;  // raw-return-ok:caller-logs-error
     if (found && applied == cursor) return 1;
     LOG_WARN("stage_rederive", "[stage_rederive] coins frontier refusal: "
-             "utxo_cursor=%d coins_applied=%d found=%d", cursor, applied, (int)found);
+             "utxo_cursor=%d coins_applied=%d found=%d; recovery paused because the saved coin height is missing or differs from sync progress; inspect these heights and the preceding storage diagnostics before retrying recovery", cursor, applied, (int)found);
     return 0;
 }
 
@@ -149,9 +149,9 @@ static bool rederive_frontier_refusal(sqlite3 *db, int frontier,
     int rc = sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     progress_store_tx_unlock();
     if (rc != SQLITE_OK)
-        LOG_FAIL("stage_rederive", "stage_rederive_range: frontier refusal rollback failed");
+        LOG_FAIL("stage_rederive", "stage_rederive_range: frontier refusal rollback failed; could not close the recovery transaction; inspect the preceding database diagnostics before retrying recovery");
     if (frontier < 0)
-        LOG_FAIL("stage_rederive", "stage_rederive_range: coins frontier read failed");
+        LOG_FAIL("stage_rederive", "stage_rederive_range: coins frontier read failed; could not read the saved coin height needed for recovery; check the preceding database diagnostics before retrying recovery");
     if (out) out->refused_coin_frontier = true;
     return true; /* clean refusal; no mutation */
 }

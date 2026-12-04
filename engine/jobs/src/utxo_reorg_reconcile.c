@@ -47,7 +47,7 @@ bool utxo_reorg_record_write(sqlite3 *db, const struct utxo_reorg_record *r)
         uint64_t repeats = 0;
         if (log_throttle_should_emit(&throttle, 0, platform_time_wall_unix(),
                                      60, &repeats))
-            LOG_WARN("utxo_apply", "reorg record already pending; refusing fork=%d first=%d last=%d",
+            LOG_WARN("utxo_apply", "reorg record already pending; refusing fork=%d first=%d last=%d; an earlier chain change still needs follow-up processing; wait for it to finish before retrying this chain change",
                      r->fork_height, r->first_height, r->last_height);
         return false;
     }
@@ -59,7 +59,7 @@ bool utxo_reorg_record_write(sqlite3 *db, const struct utxo_reorg_record *r)
     memcpy(data + 44, r->last_hash, 32);
     bool ok = progress_meta_set_in_tx(db, REORG_KEY, data, sizeof(data));
     if (!ok)
-        LOG_WARN("utxo_apply", "reorg record write failed fork=%d first=%d last=%d",
+        LOG_WARN("utxo_apply", "reorg record write failed fork=%d first=%d last=%d; could not save follow-up work for this chain change; check the preceding database diagnostics before retrying",
                  r->fork_height, r->first_height, r->last_height);
     return ok;
 }
@@ -72,7 +72,7 @@ static bool record_refuse(unsigned reason, const char *detail)
     uint64_t repeats = 0;
     if (log_throttle_should_emit(&throttles[reason], 0,
                                  platform_time_wall_unix(), 60, &repeats))
-        LOG_WARN("utxo_apply", "reorg record %s: %s; nothing deleted; report key repeats=%llu",
+        LOG_WARN("utxo_apply", "reorg record %s: %s; nothing deleted; report key repeats=%llu; saved chain-change follow-up work could not be read safely; include this key and the preceding database diagnostics when reporting stalled sync",
                  REORG_KEY, detail, (unsigned long long)repeats);
     return false;
 }
@@ -110,7 +110,7 @@ bool utxo_reorg_reconcile_blocks_finalize(sqlite3 *db)
     bool blocked = utxo_reorg_reconcile_is_bound() &&
         (!db || !utxo_reorg_record_pending(db, &pending) || pending);
     if (blocked && !atomic_exchange(&g_gate_logged, true))
-        LOG_WARN("tip_finalize", "finalization held for %s", REORG_KEY);
+        LOG_WARN("tip_finalize", "finalization held for %s; chain-change follow-up work is pending or its saved status could not be read; wait for processing to finish, and check preceding database diagnostics if sync stays paused", REORG_KEY);
     if (!blocked) atomic_store(&g_gate_logged, false);
     return blocked;
 }
@@ -142,7 +142,7 @@ bool utxo_reorg_reconcile_consume(sqlite3 *db, bool relay)
         uint64_t repeats = 0;
         if (!ok && log_throttle_should_emit(&throttle, 0,
                 platform_time_wall_unix(), 60, &repeats))
-            LOG_WARN("utxo_apply", "reorg reconcile pending fork=%d first=%d last=%d",
+            LOG_WARN("utxo_apply", "reorg reconcile pending fork=%d first=%d last=%d; chain-change follow-up processing or removal of its completed record failed; check the preceding diagnostics if sync stays paused",
                      r.fork_height, r.first_height, r.last_height);
     }
     pthread_mutex_unlock(&g_consume_lock);

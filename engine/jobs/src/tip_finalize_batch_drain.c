@@ -26,7 +26,7 @@ bool tip_finalize_batch_window_move(struct main_state *ms,
                                     struct block_index *tip)
 {
     if (!ms || !tip)
-        LOG_FAIL("tip_finalize", "batch window move missing state/tip");
+        LOG_FAIL("tip_finalize", "batch window move missing state/tip; cannot update the active chain window without node state and a target block; report this diagnostic if sync remains stalled");
     if (!g_window_batch_active)
         return active_chain_move_window_tip(&ms->chain_active, tip);
     g_window_batch_ms = ms;
