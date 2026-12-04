@@ -70,7 +70,7 @@ enum fleet_board_lookup_status db_fleet_board_thread_scan(
 
     sqlite3_stmt *stmt = NULL;
     if (!QB_PREPARE(ndb, &q, stmt)) {
-        LOG_WARN("fleet.board", "thread prepare failed: %s", qb_error(&q));
+        LOG_WARN("fleet.board", "Could not open this conversation. Try again; if this continues, share this detail with support: %s", qb_error(&q));
         return FLEET_BOARD_LOOKUP_ERROR;
     }
 
@@ -84,6 +84,6 @@ enum fleet_board_lookup_status db_fleet_board_thread_scan(
     free(row);
 
     if (status == FLEET_BOARD_LOOKUP_ERROR)
-        LOG_WARN("fleet.board", "thread integrity/read/projection failed");
+        LOG_WARN("fleet.board", "Could not read the complete conversation. Try again; if this continues, share this log with support.");
     return status;
 }

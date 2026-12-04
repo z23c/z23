@@ -15,7 +15,7 @@ bool db_parity_sample_validate(const struct db_parity_sample *s,
 {
     ar_errors_clear(errors);
     if (!s) {
-        validates_custom(errors, false, "record", "null sample");
+        validates_custom(errors, false, "record", "is missing; provide a comparison result to save");
         return !ar_errors_any(errors);
     }
     validates_non_negative(errors, s, ts);

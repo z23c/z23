@@ -134,7 +134,7 @@ static bool apply_single_migration(struct node_db *ndb,
 {
     /* Wrap in transaction for atomicity */
     if (!node_db_begin(ndb)) {
-        fprintf(stderr, "[migrate] v%d: BEGIN failed\n", m->version);
+        fprintf(stderr, "[migrate] v%d: BEGIN failed. Could not start the database update; try again when the database is available.\n", m->version);
         return false;
     }
 
@@ -175,7 +175,7 @@ static bool apply_single_migration(struct node_db *ndb,
     }
 
     if (!node_db_commit(ndb)) {
-        fprintf(stderr, "[migrate] v%d: COMMIT failed\n", m->version);
+        fprintf(stderr, "[migrate] v%d: COMMIT failed. Could not finish the database update; share this log with support before trying again.\n", m->version);
         node_db_rollback(ndb);
         return false;
     }
