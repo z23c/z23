@@ -48,6 +48,7 @@ struct hub_cl {
     struct mesh_terminal_hub_client_result *res;
     struct hub_rx rx;
     struct hub_wfd wfd;           /* the screen; every write attempt is non-blocking */
+    int event_fd;                /* borrowed; -1 stops polling after EOF or error */
     uint8_t in[MESH_TERMINAL_HUB_FRAME_MAX];
     bool in_eof;
     bool wrote;
@@ -73,7 +74,7 @@ static int hub_cl_wait_out(struct hub_cl *c, bool watch, int64_t deadline)
 {
     struct pollfd pfd[2] = {
         { .fd = c->wfd.fd, .events = POLLOUT },
-        { .fd = watch ? c->cfg->event_fd : -1, .events = POLLIN },
+        { .fd = watch ? c->event_fd : -1, .events = POLLIN },
     };
     int64_t left = deadline - platform_time_monotonic_ms();
     int ready = left <= 0 && !watch ? 0 : poll(pfd, 2, watch ? -1 : (int)left);
@@ -315,7 +316,9 @@ static void hub_cl_send_resize(struct hub_cl *c)
 static void hub_cl_event(struct hub_cl *c)
 {
     char ev[8];
-    ssize_t n = read(c->cfg->event_fd, ev, sizeof ev);
+    ssize_t n = read(c->event_fd, ev, sizeof ev);
+    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+        c->event_fd = -1;
     for (ssize_t i = 0; i < n; i++) {
         if (ev[i] == 'W') {
             hub_cl_send_resize(c);
@@ -334,7 +337,7 @@ static void hub_cl_run(struct hub_cl *c)
         struct pollfd pfd[3] = {
             { .fd = c->cfg->net_fd, .events = POLLIN },
             { .fd = c->in_eof ? -1 : c->cfg->in_fd, .events = POLLIN },
-            { .fd = c->cfg->event_fd, .events = POLLIN },
+            { .fd = c->event_fd, .events = POLLIN },
         };
         if (poll(pfd, 3, -1) < 0 && errno != EINTR)
             { hub_cl_fail(c, 6, "INTERNAL", "poll failed"); return; }
@@ -351,7 +354,7 @@ static void hub_client_run_arm(
     const struct mesh_terminal_hub_client_cfg *cfg,
     struct mesh_terminal_hub_client_result *result)
 {
-    struct hub_cl c = { .cfg = cfg, .res = result };
+    struct hub_cl c = { .cfg = cfg, .res = result, .event_fd = cfg->event_fd };
     memset(result, 0, sizeof(*result));
     hub_socket_nosigpipe(cfg->net_fd); /* once per socket; no-op on Linux */
     if (!hub_wfd_sink_bounded(cfg->out_fd)) {

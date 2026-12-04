@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -238,11 +239,110 @@ static int portable_refusal_case(void)
 }
 #endif
 
+static bool portable_client_window(void *ctx, uint16_t *cols, uint16_t *rows)
+{
+    (void)ctx;
+    *cols = 132;
+    *rows = 43;
+    return true;
+}
+
+static void portable_client_run(int fd, int events, int input, int output, int report)
+{
+    struct mesh_terminal_hub_client_cfg cfg = {
+        .net_fd = fd, .in_fd = input, .out_fd = output, .event_fd = events, .quiet = true,
+        .handshake_ms = 2000, .name = "portable-client", .window = portable_client_window,
+    };
+    struct mesh_terminal_hub_client_result result;
+    mesh_terminal_hub_client_run(&cfg, &result);
+    _exit(write(report, &result, sizeof result) == (ssize_t)sizeof result ? 0 : 1);
+}
+
+static bool portable_ready_and_resize(int fd, int events)
+{
+    const uint8_t challenge[1 + MESH_TERMINAL_HUB_NONCE_BYTES] = { MESH_TERMINAL_HUB_VERSION, 7 };
+    const uint8_t resize[] = { 0, 132, 0, 43 };
+    struct hub_rx rx = { 0 };
+    uint8_t type;
+    const uint8_t *payload;
+    size_t len;
+    if (!hub_io_send_frame(fd, MESH_TERMINAL_HUB_CHALLENGE, challenge, sizeof challenge) ||
+        hub_rx_wait(&rx, fd, 2000, &type, &payload, &len) != HUB_WAIT_FRAME ||
+        type != MESH_TERMINAL_HUB_HELLO)
+        return false;
+    hub_rx_consume(&rx, len);
+    if (!hub_io_send_frame(fd, MESH_TERMINAL_HUB_READY, NULL, 0) ||
+        hub_rx_wait(&rx, fd, 2000, &type, &payload, &len) != HUB_WAIT_FRAME ||
+        type != MESH_TERMINAL_HUB_DATA || len != 1 || payload[0] != 4)
+        return false;
+    hub_rx_consume(&rx, len);
+    return write(events, "W", 1) == 1 &&
+           hub_rx_wait(&rx, fd, 2000, &type, &payload, &len) == HUB_WAIT_FRAME &&
+           type == MESH_TERMINAL_HUB_RESIZE && len == sizeof resize &&
+           memcmp(payload, resize, sizeof resize) == 0;
+}
+
+static bool portable_exit_with_closed_events(int fd, int events, int report, pid_t pid)
+{
+    struct mesh_terminal_hub_client_result result = { 0 };
+    struct pollfd ready = { .fd = report, .events = POLLIN };
+    const uint8_t ending[] = { MESH_TERMINAL_CLOSE_WORKER_EXITED, MESH_TERMINAL_HUB_EXIT_HAS_CODE, 37, 0 };
+    bool resized = portable_ready_and_resize(fd, events);
+    close(events);
+    /* Give the client a bounded window to poll the closed pipe before EXIT. */
+    bool received = resized && poll(&ready, 1, 50) == 0 &&
+                    hub_io_send_frame(fd, MESH_TERMINAL_HUB_EXIT, ending, sizeof ending) &&
+                    poll(&ready, 1, 2000) > 0 &&
+                    read(report, &result, sizeof result) == (ssize_t)sizeof result;
+    if (!received)
+        kill(pid, SIGKILL);
+    int status;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           received && result.exit_code == 37 && result.code[0] == '\0';
+}
+
+static int portable_client_case(void)
+{
+    int sv[2] = { -1, -1 }, events[2] = { -1, -1 }, report[2] = { -1, -1 };
+    int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int output = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    bool ok = false;
+    if (hub_socketpair_cloexec(sv) != 0) {
+        sv[0] = -1;
+        sv[1] = -1;
+    }
+    if (input >= 0 && output >= 0 && sv[0] >= 0 &&
+        hub_pipe_cloexec_nonblock(events) == 0 && hub_pipe_cloexec_nonblock(report) == 0) {
+        hub_socket_nosigpipe(sv[0]);
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(sv[0]);
+            close(events[1]);
+            close(report[0]);
+            portable_client_run(sv[1], events[0], input, output, report[1]);
+        }
+        if (pid > 0) {
+            close(sv[1]);
+            sv[1] = -1;
+            close(report[1]);
+            report[1] = -1;
+            ok = portable_exit_with_closed_events(sv[0], events[1], report[0], pid);
+            events[1] = -1;
+        }
+    }
+    const int fds[] = { input, output, sv[0], sv[1], events[0], events[1], report[0], report[1] };
+    for (size_t i = 0; i < sizeof fds / sizeof fds[0]; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+    return pcheck(0, ok, "portable client: stdin EOF, resize, and remote exit 37 after event-pipe EOF");
+}
+
 int test_mesh_terminal_hub_fifo_bounds(void);
 
 static int portable_cases(void)
 {
-    int failures = portable_flag_cases() + portable_accept_cases() + test_mesh_terminal_hub_fifo_bounds();
+    int failures = portable_flag_cases() + portable_accept_cases() +
+                   portable_client_case() + test_mesh_terminal_hub_fifo_bounds();
 #if defined(__linux__)
     failures = pcheck(failures, hub_confinement_supported(),
                       "portable: Linux has the Landlock+seccomp cage, so serve is allowed to start a shell");
