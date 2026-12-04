@@ -105,7 +105,7 @@ static bool fc_fetch_source_roots(const struct vcs_package_manifest *manifest,
               memcmp(derived, root, 32) == 0;
     if (!ok) {
         (void)snprintf(err, err_cap,
-                       "source manifest does not root to the given root");
+                       "Source package does not match the requested package ID. Check the ID and source store.");
     }
     return ok;
 }
@@ -143,7 +143,7 @@ static bool fc_fetch_destination_is_complete(struct vcs_package_store *dst,
     if (!vcs_package_store_package_status(dst, root, &status) ||
         !status.complete) {
         (void)snprintf(err, err_cap,
-                       "carrier incomplete in destination store");
+                       "Cache transfer is incomplete. Check that the source has all package chunks, then retry.");
         return false;
     }
     return true;

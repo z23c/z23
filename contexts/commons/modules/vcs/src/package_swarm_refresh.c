@@ -34,7 +34,8 @@ void vcs_swarm_refresh_moved_store(struct vcs_swarm_engine *engine,
     engine->refresh_refused_at = now;
     if (engine->refresh_refused)
         LOG_WARN(SWARM_LOG,
-                 "store refresh after foreign writer refused at generation "
-                 "%llu; retrying in %us or when the store moves again",
+                 "Could not refresh the package list after another app updated "
+                 "the store (generation %llu). Retrying automatically in %us "
+                 "or when the store changes again.",
                  (unsigned long long)disk, SWARM_REFRESH_RETRY_S);
 }

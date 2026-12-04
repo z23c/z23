@@ -135,8 +135,8 @@ int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
     (void)engine;
     if (!announce_budget_open(peer)) {
         SWARM_DROP(VCS_SWARM_DROP_ANNOUNCE_FULL,
-                   "announce deferred: this peer's hourly unique-root budget "
-                   "is spent; the oldest send leaves the window later");
+                   "Package announcement deferred: this peer's hourly limit "
+                   "has been reached. Wait for capacity in the hourly limit before retrying.");
         return -1;
     }
     for (size_t i = 0; i < peer->announced_count; i++)
@@ -152,8 +152,8 @@ int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
             return (int)i;
     }
     SWARM_DROP(VCS_SWARM_DROP_ANNOUNCE_FULL,
-               "announce skipped: session inventory is full and every "
-               "remembered root is still on the shelf");
+               "Package announcement skipped: this connection's package list is full. "
+               "A new connection can advertise the current package selection.");
     return -1;
 }
 
