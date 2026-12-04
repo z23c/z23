@@ -72,6 +72,10 @@ static int find_slot(const char *table)
 void db_register_validator(const char *table, db_validator_fn fn)
 {
     if (!table || !table[0]) return;
+    /* A truncated key would register a different table and allow duplicate
+     * entries on repeated registration of the original name. */
+    size_t table_len = strlen(table);
+    if (table_len >= sizeof(g_validators[0].table)) return;
     int idx = find_slot(table);
     if (fn == NULL) {
         /* Unregister */
@@ -86,9 +90,7 @@ void db_register_validator(const char *table, db_validator_fn fn)
         return;
     }
     if (g_validator_count >= DB_VALIDATOR_MAX) return;
-    snprintf(g_validators[g_validator_count].table,
-             sizeof(g_validators[g_validator_count].table),
-             "%s", table);
+    memcpy(g_validators[g_validator_count].table, table, table_len + 1);
     g_validators[g_validator_count].fn = fn;
     g_validator_count++;
 }

@@ -291,6 +291,36 @@ static int test_registry_register(void)
     return failures;
 }
 
+static int test_registry_name_bounds(void)
+{
+    int failures = 0;
+    TEST("validator table names must fit without truncation") {
+        char exact[48];
+        char overlong[49];
+        memset(exact, 'a', sizeof(exact) - 1);
+        exact[sizeof(exact) - 1] = '\0';
+        memset(overlong, 'a', sizeof(overlong) - 1);
+        overlong[sizeof(overlong) - 1] = '\0';
+        db_validator_reset();
+        db_register_validator(overlong, stub_fail);
+        db_register_validator(overlong, stub_fail);
+        ASSERT(db_validator_count() == 0);
+        ASSERT(!db_validator_has(exact));
+        ASSERT(!db_validator_has(overlong));
+        db_register_validator(exact, stub_pass);
+        ASSERT(db_validator_count() == 1);
+        ASSERT(strcmp(db_validator_table_at(0), exact) == 0);
+        db_register_validator(overlong, stub_fail);
+        db_register_validator(overlong, NULL);
+        ASSERT(db_validator_count() == 1);
+        ASSERT(db_run_validators_for(exact, "row", NULL, 0));
+        db_register_validator(exact, NULL);
+        ASSERT(db_validator_count() == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_registry_duplicate_replaces(void)
 {
     int failures = 0;
@@ -661,6 +691,7 @@ int test_db_validators(void)
     /* Registry primitives */
     failures += test_registry_empty();
     failures += test_registry_register();
+    failures += test_registry_name_bounds();
     failures += test_registry_duplicate_replaces();
     failures += test_registry_unregister();
     failures += test_registry_unknown_pass();
