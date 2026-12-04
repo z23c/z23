@@ -124,7 +124,7 @@ void storage_memory_profile_log_cache(void)
     (void)cache_publish(&sample);
     struct storage_cache_usage usage = sample.usage;
     fprintf(stderr,  // obs-ok:storage-memory-profile
-            "[storage] sqlite cache used: progress_state=%s progress_bytes=%lld projection_state=%s projection_bytes=%lld\n",
+            "[storage] Database cache memory in use: progress_state=%s progress_bytes=%lld projection_state=%s projection_bytes=%lld\n",
             cache_state_name(usage.progress.state), (long long)usage.progress.bytes,
             cache_state_name(usage.projection.state), (long long)usage.projection.bytes);
 }
@@ -158,9 +158,9 @@ bool storage_memory_profile_set(bool steady)
     /* mmap/cache reported are the kernel connection's (the largest); the
      * projection connection is capped by the same ceilings. */
     fprintf(stderr,  // obs-ok:storage-memory-profile
-            "[storage] memory profile %s: mmap=%lld cache=%lld on %d "
+            "[storage] Database memory settings (%s): mmap=%lld cache=%lld on %d "
             "connections\n",
-            steady ? "steady" : "folding", (long long)mmap,
+            steady ? "following new blocks" : "processing chain history", (long long)mmap,
             (long long)cache_kib * 1024, conns);
     return pr >= 0 && jr >= 0 && clients_ok;
 }

@@ -361,7 +361,8 @@ static bool open_all_tables(struct ldbr_db *db, char **err)
             }
             if (!t) {
                 *err = terr ? terr
-                            : ldb_errf("ldb: table %llu (level %d) is missing",
+                            : ldb_errf("ldb: table %llu (level %d) is missing; "
+                                       "check that all database files were copied",
                                        (unsigned long long)l->files[i].number,
                                        lv);
                 return false;

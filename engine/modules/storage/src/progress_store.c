@@ -975,14 +975,16 @@ bool progress_store_set_sync_mode(bool ibd)
     progress_store_tx_unlock();
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:progress-store-lifecycle
-                "[progress_store] set_sync_mode(%s) failed: %s\n",
+                "[progress_store] Could not change database write timing (%s). "
+                "Check the database error: %s\n",
                 pragma, err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
     }
     if (err) sqlite3_free(err);
     fprintf(stderr,  // obs-ok:progress-store-lifecycle
-            "[progress_store] %s (%s)\n", pragma, ibd ? "IBD" : "at-tip");
+            "[progress_store] %s (%s)\n", pragma,
+            ibd ? "catching up with the chain" : "following new blocks");
     return true;
 }
 
