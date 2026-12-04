@@ -64,7 +64,7 @@ void init_ai_characters(int count) {
         ai->active = true;
     }
     
-    printf("Spawned %d AI characters\n", g_num_active_characters);
+    printf("Added %d computer-controlled characters to the world.\n", g_num_active_characters);
 }
 
 static void think_ai(ai_character_t* ai, void* buildings UNUSED, int building_count) {

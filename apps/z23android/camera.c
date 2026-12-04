@@ -162,7 +162,7 @@ static bool choose_size(struct camera_scan *r, const char *id, char *error, size
         ACameraMetadata_getConstEntry(metadata, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &entry) == ACAMERA_OK &&
         zapp_camera_choose_size(entry.data.i32, entry.count, DEFAULT_WIDTH, DEFAULT_HEIGHT, &r->width, &r->height);
     if (metadata) ACameraMetadata_free(metadata);
-    if (!ok) snprintf(error, error_cap, "This camera has no compatible YUV preview size.");
+    if (!ok) snprintf(error, error_cap, "This camera cannot provide a preview for scanning. Paste an address instead.");
     return ok;
 }
 static bool open_capture(struct camera_scan *r, const char *id, uintptr_t sequence)

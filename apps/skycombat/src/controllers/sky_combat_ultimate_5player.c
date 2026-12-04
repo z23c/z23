@@ -108,9 +108,9 @@ static void game_destroy(ultimate_game_t* game) {
 
 static void print_intro_banner(void) {
     printf("\n=== SKY_COMBAT: 5 PLAYER ULTIMATE ===\n\n");
-    printf("You are GREEN. Fight 4 AI enemies!\n");
+    printf("Your aircraft is green. Face four computer-controlled opponents!\n");
     printf("\nCONTROLS:\n");
-    printf("  WASD/Arrows - Turn/Pitch\n");
+    printf("  WASD or arrow keys - Turn and tilt your aircraft up or down\n");
     printf("  Space - Fire\n");
     printf("  Shift - Boost\n");
     printf("  1-5 - Switch camera to follow different aircraft\n");
