@@ -22,6 +22,7 @@ int test_verify_receiver(void) { return 0; }
 #include "verify/fixed_result_source.h"
 #include "test/verify_contract_fixture.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -1157,6 +1158,66 @@ static int vrt_test_cold_record(struct vrt_fx *f)
     return failures;
 }
 
+static size_t vrt_fd_count(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) return 0;
+    size_t count = 0;
+    while (readdir(dir)) count++;
+    return closedir(dir) == 0 ? count : 0;
+}
+
+static bool vrt_cold_compile(struct vrt_fx *f, const char *reason)
+{
+    struct zcl_verify_receiver r;
+    struct stat st;
+    size_t before = vrt_fd_count();
+    vrt_prepare(f, &r);
+    bool cold = vrt_is(&r, ZCL_VERIFY_RECEIVER_COLD, reason) && r.lock_fd < 0;
+    bool absent = lstat(f->work, &st) < 0 && errno == ENOENT;
+    bool no_fds = before != 0 && vrt_fd_count() == before;
+    bool cleared = setenv(ZCL_VERIFY_RECEIVER_ENV, f->work, 1) == 0 &&
+                   setenv("ZCC_LOG", f->work, 1) == 0 &&
+                   zcl_verify_receiver_env_apply(&r) &&
+                   !getenv(ZCL_VERIFY_RECEIVER_ENV) && !getenv("ZCC_LOG");
+    (void)zcl_verify_receiver_env_clear();
+    zcl_verify_receiver_release(&r);
+
+    const struct vrt_zcc_env verified = {.verified = true};
+    char out[ZCL_FR_TARGET_LEN + 1u];
+    unsigned launches = vrt_launches(f);
+    bool compiled = vrt_zcc(f, '0', &verified, out) == 0 &&
+                    vrt_launches(f) == launches + 1u && vrt_obj_is(f, out, &f->obj);
+    return cold && absent && no_fds && cleared && compiled;
+}
+
+static int vrt_test_artifact_refusals(struct vrt_fx *f)
+{
+    int failures = 0;
+    TEST("verify receiver: invalid store artifacts fall back without staging outputs") {
+        char dir[PATH_MAX], object[PATH_MAX], donor[PATH_MAX], unknown[PATH_MAX];
+        ASSERT(vrt_path(dir, f->key_dir, f->pass_name));
+        ASSERT(vrt_path(object, dir, "object.o"));
+        ASSERT(vrt_path(donor, f->probe, "donor.o"));
+        ASSERT(vrt_path(unknown, f->key_dir, "unknown-child"));
+        ASSERT(f->obj.n > 1u);
+        ASSERT(vrt_write(object, f->obj.p, f->obj.n - 1u, 0644));
+        bool truncated = vrt_cold_compile(f, "contract_receipt_artifact_mismatch");
+        ASSERT(unlink(object) == 0 && symlink(donor, object) == 0);
+        bool linked = vrt_cold_compile(f, "store_file_unreadable");
+        ASSERT(unlink(object) == 0 && vrt_write(object, f->obj.p, f->obj.n, 0644));
+        ASSERT(vrt_write(unknown, "", 0u, 0600));
+        bool extra = vrt_cold_compile(f, "store_child_unknown");
+        ASSERT(unlink(unknown) == 0);
+
+        ASSERT(truncated);
+        ASSERT(linked);
+        ASSERT(extra);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int vrt_test_cold_source(struct vrt_fx *f)
 {
     int failures = 0;
@@ -1719,6 +1780,39 @@ static int vrt_test_timing_suite(struct vrt_fx *f)
     return failures;
 }
 
+static int vrt_test_renamed_cold_work(struct vrt_fx *f)
+{
+    int failures = 0;
+    TEST("verify receiver: cold cleanup empties the original work directory after rename") {
+        static const char script[] =
+            "#!/bin/sh\n"
+            "mv ../work ../moved-work || exit 1\n"
+            ": > ../moved-work/pp.i\n";
+        char compiler[PATH_MAX], moved[PATH_MAX];
+        ASSERT(vrt_path(compiler, f->bin, "rename-work-cc"));
+        ASSERT(vrt_path(moved, f->root, "moved-work"));
+        ASSERT(vrt_write(compiler, script, sizeof(script) - 1u, 0700));
+        const char *saved = f->fixture.compiler;
+        f->fixture.compiler = compiler;
+        bool cold = vrt_cold(f, "receiver_preprocess_empty");
+        f->fixture.compiler = saved;
+        ASSERT(cold);
+        ASSERT(rmdir(moved) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int vrt_test_cold_suite(struct vrt_fx *f)
+{
+    int failures = vrt_test_cold_trust(f);
+    if (!failures) failures += vrt_test_renamed_cold_work(f);
+    if (!failures) failures += vrt_test_cold_record(f);
+    if (!failures) failures += vrt_test_artifact_refusals(f);
+    if (!failures) failures += vrt_test_cold_source(f);
+    return failures;
+}
+
 int test_verify_receiver(void)
 {
     int failures = 0;
@@ -1731,9 +1825,7 @@ int test_verify_receiver(void)
     } _test_next:;
     if (!failures) failures += vrt_test_hit(f);
     if (!failures) failures += vrt_test_pin_equals_receiver(f);
-    if (!failures) failures += vrt_test_cold_trust(f);
-    if (!failures) failures += vrt_test_cold_record(f);
-    if (!failures) failures += vrt_test_cold_source(f);
+    if (!failures) failures += vrt_test_cold_suite(f);
     if (!failures) failures += vrt_test_block(f);
     if (!failures) failures += vrt_test_depfile_admission(f);
     if (!failures) failures += vrt_test_depfile_after_make(f);

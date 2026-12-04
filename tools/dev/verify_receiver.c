@@ -13,7 +13,6 @@
 #include "verify/fixed_result_contract.h"
 #include "verify/fixed_result_source.h"
 
-#include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "platform/fd_path.h"
 #include "platform/time_compat.h"
@@ -61,6 +60,14 @@ struct vr_ctx {
 #endif
 };
 
+static bool vr_digest_equal(const void *left, const void *right, size_t len)
+{
+    const uint8_t *a = left, *b = right;
+    volatile unsigned diff = 0;
+    for (size_t i = 0; i < len; i++) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
+
 static void vr_init(struct zcl_verify_receiver *r)
 {
     memset(r, 0, sizeof(*r));
@@ -95,38 +102,130 @@ static int64_t vr_cpu_us(int who)
 
 /* Remove only the names this receiver writes; anything else keeps the
  * directory and refuses, so a planted entry is never silently adopted. */
-static bool vr_work_clear(const char *work)
+static bool vr_work_unlink_files(int fd)
 {
-    int fd = open(work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(k_vr_work_names) /
+                           sizeof(k_vr_work_names[0]); i++) {
+        const char *name = k_vr_work_names[i];
+        if (unlinkat(fd, name, 0) != 0 && errno != ENOENT) {
+            fprintf(stderr, "verify receiver: cannot unlink work file %s: %s\n",
+                    name, strerror(errno));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static bool vr_work_remove(int parent_fd, const char *leaf)
+{
+    int fd = openat(parent_fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                             O_CLOEXEC);
     if (fd < 0) return errno == ENOENT;
     struct stat st;
     bool ok = fstat(fd, &st) == 0 && st.st_uid == geteuid();
-    for (size_t i = 0; ok && i < sizeof(k_vr_work_names) /
-                                     sizeof(k_vr_work_names[0]); i++)
-        if (unlinkat(fd, k_vr_work_names[i], 0) != 0 && errno != ENOENT)
-            ok = false;
+    ok = ok && vr_work_unlink_files(fd);
     (void)close(fd);
-    return ok && rmdir(work) == 0;
+    return ok && unlinkat(parent_fd, leaf, AT_REMOVEDIR) == 0;
+}
+
+static int vr_directory_open(const char *path)
+{
+    int root = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0 || path[1] == 0) return root;
+    int fd = zcl_fr_open_beneath(root, path + 1);
+    (void)close(root);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode))) {
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int vr_work_parent(const char *work, const char **leaf)
+{
+    char parent[PATH_MAX];
+    if (!work || work[0] != '/' || strstr(work, "//")) return -1;
+    const char *slash = strrchr(work, '/');
+    *leaf = slash + 1;
+    if (!**leaf || strcmp(*leaf, ".") == 0 || strcmp(*leaf, "..") == 0)
+        return -1;
+    int n = snprintf(parent, sizeof(parent), "%.*s", (int)(slash - work), work);
+    if (n < 0 || (size_t)n >= sizeof(parent)) return -1;
+    return vr_directory_open(n ? parent : "/");
+}
+
+static void vr_work_clear(const char *work)
+{
+    const char *leaf;
+    int parent = vr_work_parent(work, &leaf);
+    if (parent < 0 || !vr_work_remove(parent, leaf))
+        fprintf(stderr, "verify receiver: cannot clear work directory %s\n",
+                work);
+    if (parent >= 0) (void)close(parent);
+}
+
+static void vr_work_clear_open(int fd, const char *work)
+{
+    const char *leaf;
+    struct stat opened, named;
+    (void)vr_work_unlink_files(fd);
+    int parent = vr_work_parent(work, &leaf);
+    bool matches = parent >= 0 && fstat(fd, &opened) == 0 &&
+                   fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+                   opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+    if (close(fd) != 0)
+        fprintf(stderr, "verify receiver: cannot close work directory %s: %s\n",
+                work, strerror(errno));
+    if (!matches || unlinkat(parent, leaf, AT_REMOVEDIR) != 0)
+        fprintf(stderr, "verify receiver: cannot remove work directory %s: %s\n",
+                work, matches ? strerror(errno) : "original directory unavailable");
+    if (parent >= 0 && close(parent) != 0)
+        fprintf(stderr, "verify receiver: cannot close parent of %s: %s\n",
+                work, strerror(errno));
+}
+
+static bool vr_work_create(struct vr_ctx *c, const char *work)
+{
+    const char *leaf;
+    int parent = vr_work_parent(work, &leaf);
+    if (parent < 0) return false;
+    if (vr_work_remove(parent, leaf) && mkdirat(parent, leaf, 0700) == 0) {
+        c->work_fd = openat(parent, leaf, O_RDONLY | O_DIRECTORY |
+                                        O_NOFOLLOW | O_CLOEXEC);
+        if (c->work_fd < 0) (void)unlinkat(parent, leaf, AT_REMOVEDIR);
+    }
+    (void)close(parent);
+    return c->work_fd >= 0;
+}
+
+static bool vr_generation_open(struct vr_ctx *c)
+{
+    const char *path = c->generation;
+    char *generation = c->r->generation;
+    size_t cap = sizeof(c->r->generation);
+    size_t len = path ? strnlen(path, cap) : 0;
+    if (!len || len == cap || path[0] != '/' || strstr(path, "//") ||
+        (len > 1u && path[len - 1u] == '/'))
+        return false;
+    c->gen_fd = vr_directory_open(path);
+    if (c->gen_fd < 0) return false;
+    memcpy(generation, path, len + 1u);
+    return true;
 }
 
 static const char *vr_work_fresh(struct vr_ctx *c, const char *work)
 {
     struct zcl_verify_receiver *r = c->r;
-    char parent[PATH_MAX];
-    if (!work || work[0] != '/' ||
-        snprintf(r->work, sizeof(r->work), "%s", work) >= (int)sizeof(r->work))
-        return "receiver_work_unsafe";
+    size_t len = work ? strnlen(work, sizeof(r->work)) : 0;
+    if (!len || len == sizeof(r->work)) return "receiver_work_unsafe";
     size_t g = strlen(r->generation);
     if (strncmp(work, r->generation, g) == 0 &&
-        (work[g] == '/' || work[g] == 0))
+        (work[g] == '/' || work[g] == 0 || g == 1u))
         return "receiver_work_inside_generation";
-    if (!vr_work_clear(work) || mkdir(work, 0700) != 0)
-        return "receiver_work_unsafe";
-    c->work_fd = open(work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (c->work_fd < 0 || !realpath(work, parent) ||
-        (strncmp(parent, r->generation, g) == 0 &&
-         (parent[g] == '/' || parent[g] == 0)))
-        return "receiver_work_unsafe";
+    if (!vr_work_create(c, work)) return "receiver_work_unsafe";
+    memcpy(r->work, work, len + 1u);
     return NULL;
 }
 
@@ -150,7 +249,7 @@ static const char *vr_measure(struct vr_ctx *c)
                                              r->input_count,
                                              r->source_content);
     if (why) return why;
-    return memcmp(r->source_content, c->pins.source_content, 32u) == 0
+    return vr_digest_equal(r->source_content, c->pins.source_content, 32u)
                ? NULL : "receiver_source_content_mismatch";
 }
 
@@ -201,11 +300,24 @@ static bool vr_write_argv(const struct vr_ctx *c)
     return ok;
 }
 
+/* The lookup key binds the independently measured preprocessing digest. */
+static bool vr_store_key_ok(const struct vr_ctx *c,
+                            const struct zcl_verify_store_result *s)
+{
+    const struct zcl_verify_attest_expected *e = &c->expected.expected;
+    char key[ZCL_VERIFY_ATTEST_STORE_KEY_HEX];
+    zcl_verify_attest_store_key_hex(&e->toolchain_id, &e->argv_norm,
+                                    &e->recorded_cwd, c->pp_sha3,
+                                    e->closure_sha3, key);
+    return vr_digest_equal(s->store_key, key, sizeof(key));
+}
+
 /* The donor depfile names the donor's epoch target; everything after it
  * must equal this generation's own fresh depfile, byte for byte. */
 static const char *vr_admit(struct vr_ctx *c, struct zcl_verify_store_result *s)
 {
     struct zcl_verify_receiver *r = c->r;
+    if (!vr_store_key_ok(c, s)) return "receiver_store_key_mismatch";
     if (s->depfile_len <= VR_TARGET_LEN ||
         zcl_fr_target_check((const char *)s->depfile, VR_TARGET_LEN) ||
         s->depfile_len - VR_TARGET_LEN != r->dep_tail_len ||
@@ -257,14 +369,10 @@ static void vr_lookup(struct vr_ctx *c)
 static void vr_prepare_common(struct vr_ctx *c, const char *work)
 {
     struct zcl_verify_receiver *r = c->r;
-    const char *why = c->generation && realpath(c->generation, r->generation)
-                          ? NULL : "receiver_generation_unreadable";
+    const char *why = vr_generation_open(c) ? NULL
+                                            : "receiver_generation_unreadable";
     if (!why) why = vr_profile_load(&c->profile_raw, r->generation, &c->profile);
     if (!why) why = vr_work_fresh(c, work);
-    if (!why) {
-        c->gen_fd = open(r->generation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (c->gen_fd < 0) why = "receiver_generation_unreadable";
-    }
     if (!why) why = vr_measure(c);
     if (!why) why = vr_expect(c);
     if (why) {
@@ -297,13 +405,20 @@ static struct vr_ctx *vr_ctx_new(struct zcl_verify_receiver *r,
 static void vr_ctx_done(struct vr_ctx *c, struct zcl_verify_receiver *r)
 {
     if (c) {
-        if (c->work_fd >= 0) (void)close(c->work_fd);
+        if (c->work_fd >= 0) {
+            if (r->verdict == ZCL_VERIFY_RECEIVER_ADMITTED) {
+                (void)close(c->work_fd);
+            } else {
+                vr_work_clear_open(c->work_fd, r->work);
+                r->work[0] = 0;
+            }
+        }
         if (c->gen_fd >= 0) (void)close(c->gen_fd);
         free(c->profile_raw.p);
         free(c->dep.p);
         free(c);
     }
-    if (r->verdict != ZCL_VERIFY_RECEIVER_ADMITTED) vr_unlock(r);
+    if (r->verdict != ZCL_VERIFY_RECEIVER_ADMITTED) zcl_verify_receiver_release(r);
     r->wall_us = platform_time_monotonic_us() - r->wall_us;
     r->cpu_us = vr_cpu_us(RUSAGE_SELF) + vr_cpu_us(RUSAGE_CHILDREN) -
                 r->cpu_us;
@@ -347,10 +462,9 @@ static const char *vr_fixture_pins(const struct zcl_verify_receiver_fixture *f,
                                    struct zcl_fixed_result_v2_roots *out)
 {
     char dir[PATH_MAX];
-    if (!f || !f->site_anchor ||
-        snprintf(dir, sizeof(dir), "%s/etc/z23verify", f->site_anchor) >=
-            (int)sizeof(dir))
-        return "store_pins_path_unsafe";
+    if (!f || !f->site_anchor) return "store_pins_path_unsafe";
+    int n = snprintf(dir, sizeof(dir), "%s/etc/z23verify", f->site_anchor);
+    if (n < 0 || (size_t)n >= sizeof(dir)) return "store_pins_path_unsafe";
     return zcl_verify_store_pins_load_fixture(dir, (unsigned)geteuid(),
                                               (unsigned)geteuid(), out);
 }
@@ -383,15 +497,20 @@ bool zcl_verify_receiver_env_apply(const struct zcl_verify_receiver *r)
     char log[PATH_MAX];
     if (!r || r->verdict != ZCL_VERIFY_RECEIVER_ADMITTED)
         return zcl_verify_receiver_env_clear();
-    return snprintf(log, sizeof(log), "%s/%s", r->work,
-                    ZCL_VERIFY_RECEIVER_LOG) < (int)sizeof(log) &&
-           setenv(ZCL_VERIFY_RECEIVER_ENV, r->work, 1) == 0 &&
-           setenv("ZCC_LOG", log, 1) == 0;
+    int n = snprintf(log, sizeof(log), "%s/%s", r->work,
+                     ZCL_VERIFY_RECEIVER_LOG);
+    if (n >= 0 && (size_t)n < sizeof(log) &&
+        setenv("ZCC_LOG", log, 1) == 0 &&
+        setenv(ZCL_VERIFY_RECEIVER_ENV, r->work, 1) == 0)
+        return true;
+    (void)zcl_verify_receiver_env_clear();
+    return false;
 }
 
 bool zcl_verify_receiver_env_clear(void)
 {
-    return unsetenv(ZCL_VERIFY_RECEIVER_ENV) == 0 && unsetenv("ZCC_LOG") == 0;
+    bool ok = unsetenv(ZCL_VERIFY_RECEIVER_ENV) == 0;
+    return unsetenv("ZCC_LOG") == 0 && ok;
 }
 
 /* ── After the step ────────────────────────────────────────────────────── */
@@ -418,12 +537,14 @@ static bool vr_token_ok(const char *s, size_t n)
 static void vr_log_miss(struct vr_log *l, const char *detail)
 {
     static const char admitted[] = "admitted:";
-    const char *token = detail + sizeof(admitted) - 1u;
     if (strncmp(detail, "verified:", 9) == 0)
         l->launches++;
     else if (strncmp(detail, admitted, sizeof(admitted) - 1u) == 0 &&
-             !l->miss[0] && vr_token_ok(token, strlen(token)))
-        (void)snprintf(l->miss, sizeof(l->miss), "%s", token);
+             !l->miss[0]) {
+        const char *token = detail + sizeof(admitted) - 1u;
+        size_t len = strlen(token);
+        if (vr_token_ok(token, len)) memcpy(l->miss, token, len + 1u);
+    }
 }
 
 /* A served target the driver must recheck; one it cannot record blocks. */
@@ -454,7 +575,8 @@ static void vr_log_line(struct vr_log *l, char *line)
 static void vr_log_read(const struct zcl_verify_receiver *r, struct vr_log *l)
 {
     memset(l, 0, sizeof(*l));
-    int fd = open(r->work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (!r->work[0]) return;
+    int fd = vr_directory_open(r->work);
     struct vr_bytes b = {0};
     if (fd < 0 ||
         vr_read_at(fd, ZCL_VERIFY_RECEIVER_LOG, VR_LOG_MAX, &b) != NULL) {
@@ -475,7 +597,7 @@ static bool vr_is_admitted_object(const struct zcl_verify_receiver *r,
 {
     uint8_t hash[32];
     zcl_sha3_256(obj->p, obj->n, hash);
-    return obj->n == r->obj_len && memcmp(hash, r->obj_sha3, 32u) == 0;
+    return obj->n == r->obj_len && vr_digest_equal(hash, r->obj_sha3, 32u);
 }
 
 /* The depfile beside `output` must be this exact target followed by the
@@ -573,7 +695,7 @@ static const char *vr_consumed(struct zcl_verify_receiver *r,
                                const struct vr_log *l)
 {
     if (l->invalid) return l->invalid;
-    int gen_fd = open(r->generation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int gen_fd = vr_directory_open(r->generation);
     if (gen_fd < 0) return "receiver_generation_unreadable";
     const char *why = NULL;
     for (size_t i = 0; !why && i < l->served_count; i++)
@@ -582,7 +704,7 @@ static const char *vr_consumed(struct zcl_verify_receiver *r,
     uint8_t now[32];
     if (!why && (zcl_verify_receiver_source_content(gen_fd, r->inputs,
                                                     r->input_count, now) ||
-                 memcmp(now, r->source_content, 32u) != 0))
+                 !vr_digest_equal(now, r->source_content, 32u)))
         why = "receiver_source_changed";
     (void)close(gen_fd);
     return why;
@@ -602,9 +724,11 @@ static void vr_admitted_verdict(struct zcl_verify_receiver *r,
         vr_set(r, ZCL_VERIFY_RECEIVER_BLOCK, why);
         r->bytes = 0;
     } else if (l->served_count == 0) {
-        (void)snprintf(r->reason_buf, sizeof(r->reason_buf), "admitted_%s",
-                       l->miss);
-        vr_set(r, ZCL_VERIFY_RECEIVER_COLD, r->reason_buf);
+        int n = snprintf(r->reason_buf, sizeof(r->reason_buf), "admitted_%s",
+                         l->miss);
+        vr_set(r, ZCL_VERIFY_RECEIVER_COLD,
+               n >= 0 && (size_t)n < sizeof(r->reason_buf)
+                   ? r->reason_buf : "admitted_miss");
         r->bytes = 0;
     } else {
         vr_set(r, ZCL_VERIFY_RECEIVER_HIT, NULL);
@@ -654,11 +778,13 @@ bool zcl_verify_receiver_phases_write(const struct zcl_verify_receiver *r,
     if (!r || !phases_path || !phases_path[0] ||
         !zcl_verify_receiver_admit_text(r, admit, sizeof(admit)))
         return false;
-    (void)snprintf(value, sizeof(value), "%u", r->launches_avoided);
-    (void)snprintf(cost, sizeof(cost),
-                   "wall_us=%lld cpu_us=%lld bytes=%llu compile_launches=%u",
-                   (long long)r->wall_us, (long long)r->cpu_us,
-                   (unsigned long long)r->bytes, r->compile_launches);
+    int n = snprintf(value, sizeof(value), "%u", r->launches_avoided);
+    if (n < 0 || (size_t)n >= sizeof(value)) return false;
+    n = snprintf(cost, sizeof(cost),
+                 "wall_us=%lld cpu_us=%lld bytes=%llu compile_launches=%u",
+                 (long long)r->wall_us, (long long)r->cpu_us,
+                 (unsigned long long)r->bytes, r->compile_launches);
+    if (n < 0 || (size_t)n >= sizeof(cost)) return false;
     return zcl_dev_proof_phase_note(phases_path, "object_reuse_admit", admit) &&
            zcl_dev_proof_phase_note(phases_path, "compile_launches_avoided",
                                     value) &&
@@ -674,7 +800,7 @@ void zcl_verify_receiver_release(struct zcl_verify_receiver *r)
     zcl_verify_receiver_paths_free(r->inputs, r->input_count);
     r->inputs = NULL;
     r->input_count = 0;
-    if (r->work[0]) (void)vr_work_clear(r->work);
+    if (r->work[0]) vr_work_clear(r->work);
     r->work[0] = 0;
 }
 
