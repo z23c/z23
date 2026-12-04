@@ -89,7 +89,7 @@ bool authority_receipt_running_binary_digest(uint8_t out[32])
         !platform_positioned_file_open(&file, path) ||
         !platform_positioned_file_snapshot(&file, &before)) {
         platform_positioned_file_close(&file);
-        LOG_WARN(AR_SUBSYS, "running executable validated open failed");
+        LOG_WARN(AR_SUBSYS, "Cannot open and check the running program file; check that it is still present and readable.");
         return false;
     }
     struct sha3_256_ctx ctx;
@@ -103,7 +103,7 @@ bool authority_receipt_running_binary_digest(uint8_t out[32])
         ar_snapshots_equal(&before, &after);
     platform_positioned_file_close(&file);
     if (!ok)
-        LOG_FAIL(AR_SUBSYS, "running executable digest failed");
+        LOG_FAIL(AR_SUBSYS, "Cannot verify the running program file; check that it is readable and has not changed, then retry.");
     sha3_256_finalize(&ctx, out);
     return true;
 }

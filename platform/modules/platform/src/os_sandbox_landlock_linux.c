@@ -272,11 +272,11 @@ struct zcl_result os_sandbox_landlock_restrict_policy(
                        "nothing was applied", abi);
 #ifndef ZCL_HAVE_LANDLOCK
     return ZCL_ERR(OS_SANDBOX_ERR_LANDLOCK_UNAVAILABLE,
-                   "Landlock headers absent at build time");
+                   "This build lacks Linux file-access protection (Landlock); use a build with Landlock support.");
 #else
     if (abi < 1)
         return ZCL_ERR(OS_SANDBOX_ERR_LANDLOCK_UNAVAILABLE,
-                       "Landlock unavailable on this kernel (ABI probe failed)");
+                       "Linux file-access protection (Landlock) is unavailable; check that your kernel and host allow Landlock.");
     struct ll_ruleset_attr attr = {
         .handled_access_fs = ll_fs_handled_for_abi(abi),
         .handled_access_net = p->restrict_tcp ? LL_NET_TCP : 0,
@@ -288,7 +288,7 @@ struct zcl_result os_sandbox_landlock_restrict_policy(
                                   attr_size, 0);
     if (ruleset_fd < 0)
         return ZCL_ERR(OS_SANDBOX_ERR_LANDLOCK_SYSCALL,
-                       "landlock_create_ruleset failed errno=%d (%s)",
+                       "Cannot prepare Linux access restrictions; check host sandbox support and available resources. errno=%d (%s)",
                        errno, strerror(errno));
     struct zcl_result added = ll_add_rules(ruleset_fd, p,
                                            attr.handled_access_fs);

@@ -206,12 +206,12 @@ static bool join_slots_path(const char *slots_dir, const char *base,
                             char *error, size_t error_size)
 {
     if (!slots_dir || !slots_dir[0] || !component_valid(base)) {
-        set_error(error, error_size, "invalid slots path");
+        set_error(error, error_size, "Cannot locate the stored program: provide a folder and a simple file name.");
         return false;
     }
     int n = snprintf(out, out_size, "%s/%s", slots_dir, base);
     if (n < 0 || (size_t)n >= out_size) {
-        set_error(error, error_size, "slots path is too long");
+        set_error(error, error_size, "The stored program path is too long; choose a shorter folder or file name.");
         return false;
     }
     return true;
