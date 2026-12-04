@@ -47,7 +47,7 @@ static void ns_lock(void)
      * the zero-initialized object before its platform initialization. */
     if (pthread_once(&g_ns_lock_once, ns_lock_init_once) != 0) {
         LOG_ERROR("network_monitor",
-                  "netsplit lock one-time initialization failed");
+                  "Cannot initialize the network partition monitor lock; the node must stop. Restart the node and report this error if it recurs.");
         abort();
     }
     zcl_mutex_lock(&g_ns.lock);
@@ -367,7 +367,7 @@ bool network_monitor_netsplit_dump_state_json(struct json_value *out,
 {
     (void)key;
     if (!out)
-        LOG_FAIL("network_monitor", "dump_state_json: out is NULL");
+        LOG_FAIL("network_monitor", "Cannot show network partition diagnostics: no output object was supplied. The caller must provide one.");
     json_set_object(out);
 
     struct network_partition_view pv;

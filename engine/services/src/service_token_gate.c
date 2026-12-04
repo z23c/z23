@@ -169,7 +169,7 @@ bool service_token_gate_dump_state_json(struct json_value *out,
                                         const char *key)
 {
     if (!out)
-        LOG_RETURN(false, GATE_LOG, "dump_state: out is NULL");
+        LOG_RETURN(false, GATE_LOG, "Cannot show service access requirements: no output object was supplied. The caller must provide one.");
     json_set_object(out);
     (void)json_push_kv_str(out, "schema", ZCL_SERVICE_BINDING_SCHEMA_NAME);
     (void)json_push_kv_str(out, "ledger", "zslp_ledger");

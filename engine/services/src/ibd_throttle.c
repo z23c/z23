@@ -197,7 +197,7 @@ struct zcl_result ibd_throttle_start(const struct ibd_throttle_config *cfg)
     pthread_mutex_lock(&g_it.lock);
     if (g_it.running) {
         pthread_mutex_unlock(&g_it.lock);
-        return ZCL_ERR(-1, "start called but throttle already running");
+        return ZCL_ERR(-1, "The block sync rate limiter is already running. Stop it before starting it again.");
     }
     g_it.running        = true;
     g_it.blocks_per_sec = resolved.blocks_per_sec;
