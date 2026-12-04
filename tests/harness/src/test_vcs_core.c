@@ -37,7 +37,10 @@
 #include "vcs/vcs_manifest.h"
 #include "vcs/vcs_object.h"
 #include "vcs/package_content.h"
-#include "vcs/package_manifest.h"
+#include "vcs/package_manifest_pq.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/package_recipe.h"
 #include "vcs/package_prepare.h"
 #include "util/file_tree_ops.h"
@@ -2700,6 +2703,280 @@ static int package_parse_aggregate_limits(void)
     return failures;
 }
 
+static int t_package_manifest_pq_roundtrip(
+    struct vcs_package_manifest_pq *envelope, const uint8_t sk[96],
+    uint8_t *wire)
+{
+    int failures = 0;
+    size_t len = 0;
+    struct vcs_package_manifest_pq parsed;
+    VC_CHECK("package PQ: sign", vcs_package_manifest_pq_sign(
+        envelope, sk, 96, wire, VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES, &len));
+    VC_CHECK("package PQ: exact wire size", len == 16480u);
+    if (len != VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES)
+        return failures + 1;
+    VC_CHECK("package PQ: pinned verify", vcs_package_manifest_pq_verify(
+        wire, len, envelope->maintainer_pk, 48, &parsed));
+    VC_CHECK("package PQ: unpinned verify", vcs_package_manifest_pq_verify(
+        wire, len, NULL, 0, &parsed));
+    VC_CHECK("package PQ: decoded fields",
+        memcmp(parsed.manifest_root, envelope->manifest_root, 32) == 0 &&
+        memcmp(parsed.source_root, envelope->source_root, 32) == 0 &&
+        memcmp(parsed.abi_hash, envelope->abi_hash, 32) == 0 &&
+        memcmp(parsed.maintainer_pk, envelope->maintainer_pk, 48) == 0 &&
+        parsed.authored_at_unix == envelope->authored_at_unix &&
+        parsed.dep_count == envelope->dep_count &&
+        parsed.manifest_flags == envelope->manifest_flags &&
+        memcmp(parsed.version_tag, envelope->version_tag, 32) == 0 &&
+        memcmp(parsed.package_name, envelope->package_name, 64) == 0 &&
+        memcmp(parsed.signature, wire + 256, 16224) == 0);
+    uint8_t again[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES];
+    size_t again_len = 0;
+    VC_CHECK("package PQ: deterministic signature", vcs_package_manifest_pq_sign(
+        envelope, sk, 96, again, sizeof(again), &again_len) &&
+        again_len == len && memcmp(wire, again, len) == 0);
+    uint8_t wrong_pin[48];
+    memcpy(wrong_pin, envelope->maintainer_pk, 48);
+    wrong_pin[0] ^= 1;
+    VC_CHECK("package PQ: wrong maintainer pin", !vcs_package_manifest_pq_verify(
+        wire, len, wrong_pin, 48, &parsed));
+    VC_CHECK("package PQ: pin requires exact size", !vcs_package_manifest_pq_verify(
+        wire, len, wrong_pin, 47, &parsed) &&
+        !vcs_package_manifest_pq_verify(wire, len, NULL, 48, &parsed));
+    VC_CHECK("package PQ: domain separation", !zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, "z23.commons.package_manifest.pq.v2",
+        wire, 256, envelope->maintainer_pk, 48, wire + 256, 16224));
+    return failures;
+}
+
+static int t_package_manifest_pq_tamper(const uint8_t *wire)
+{
+    int failures = 0;
+    uint8_t changed[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES + 1];
+    struct vcs_package_manifest_pq parsed;
+    /* One mutation in every committed field and at both signature ends. */
+    static const size_t offsets[] = {
+        0, 32, 64, 96, 144, 152, 156, 160, 192, 256, 16479
+    };
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        memcpy(changed, wire, VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES);
+        changed[offsets[i]] ^= 1;
+        VC_CHECK("package PQ: committed field tamper rejected",
+            !vcs_package_manifest_pq_verify(changed,
+                VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES, NULL, 0, &parsed));
+    }
+    memcpy(changed, wire, VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES);
+    changed[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES] = 0;
+    VC_CHECK("package PQ: truncation and trailing byte rejected",
+        !vcs_package_manifest_pq_verify(wire, 0, NULL, 0, &parsed) &&
+        !vcs_package_manifest_pq_verify(wire, 255, NULL, 0, &parsed) &&
+        !vcs_package_manifest_pq_verify(wire,
+            VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES - 1, NULL, 0, &parsed) &&
+        !vcs_package_manifest_pq_verify(changed, sizeof(changed), NULL, 0, &parsed));
+    return failures;
+}
+
+static int t_package_manifest_pq_strings(
+    const struct vcs_package_manifest_pq *valid, const uint8_t sk[96])
+{
+    int failures = 0;
+    struct vcs_package_manifest_pq bad;
+    uint8_t out[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES];
+    size_t len = 0;
+    static const unsigned char invalid[] = { ' ', '+', '@', ':', '\\', 0x80 };
+    for (size_t i = 0; i < sizeof(invalid); i++) {
+        bad = *valid;
+        bad.version_tag[0] = (char)invalid[i];
+        VC_CHECK("package PQ: invalid version alphabet", !vcs_package_manifest_pq_sign(
+            &bad, sk, 96, out, sizeof(out), &len));
+        bad = *valid;
+        bad.package_name[0] = (char)invalid[i];
+        VC_CHECK("package PQ: invalid name alphabet", !vcs_package_manifest_pq_sign(
+            &bad, sk, 96, out, sizeof(out), &len));
+    }
+    for (unsigned field = 0; field < 2; field++) {
+        bad = *valid;
+        char *s = field ? bad.package_name : bad.version_tag;
+        size_t n = field ? sizeof(bad.package_name) : sizeof(bad.version_tag);
+        memset(s, 'a', n);
+        VC_CHECK("package PQ: unterminated string", !vcs_package_manifest_pq_sign(
+            &bad, sk, 96, out, sizeof(out), &len));
+        memset(s, 0, n);
+        VC_CHECK("package PQ: empty string", !vcs_package_manifest_pq_sign(
+            &bad, sk, 96, out, sizeof(out), &len));
+        s[0] = 'a'; s[2] = 'a';
+        VC_CHECK("package PQ: nonzero padding", !vcs_package_manifest_pq_sign(
+            &bad, sk, 96, out, sizeof(out), &len));
+    }
+    bad = *valid; bad.package_name[0] = 'A';
+    VC_CHECK("package PQ: name lowercase only", !vcs_package_manifest_pq_sign(
+        &bad, sk, 96, out, sizeof(out), &len));
+    return failures;
+}
+
+static int t_package_manifest_pq_boundaries(
+    const struct vcs_package_manifest_pq *valid, const uint8_t sk[96])
+{
+    int failures = 0;
+    struct vcs_package_manifest_pq boundary = *valid, parsed;
+    uint8_t wire[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES + 8];
+    size_t len = 19;
+    memset(boundary.version_tag, 'Z', sizeof(boundary.version_tag) - 1);
+    memset(boundary.package_name, 'z', sizeof(boundary.package_name) - 1);
+    boundary.authored_at_unix = UINT64_MAX;
+    boundary.dep_count = UINT32_MAX;
+    boundary.manifest_flags = UINT32_MAX;
+    memset(wire, 0xa5, sizeof(wire));
+    VC_CHECK("package PQ: maximum strings and unsigned integers",
+        vcs_package_manifest_pq_sign(&boundary, sk, 96, wire, sizeof(wire), &len) &&
+        len == VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES &&
+        vcs_package_manifest_pq_verify(wire, len, NULL, 0, &parsed) &&
+        parsed.authored_at_unix == UINT64_MAX && parsed.dep_count == UINT32_MAX &&
+        parsed.manifest_flags == UINT32_MAX);
+    VC_CHECK("package PQ: capacity tail untouched", wire[16480] == 0xa5);
+    uint8_t saved[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES + 8];
+    memcpy(saved, wire, sizeof(saved));
+    boundary.maintainer_pk[0] ^= 1;
+    VC_CHECK("package PQ: failed sign publishes nothing",
+        !vcs_package_manifest_pq_sign(&boundary, sk, 96, wire, sizeof(wire), &len) &&
+        len == 0 && memcmp(wire, saved, sizeof(wire)) == 0);
+    struct vcs_package_manifest_pq before;
+    memset(&parsed, 0x5a, sizeof(parsed));
+    memcpy(&before, &parsed, sizeof(before));
+    wire[16479] ^= 1;
+    VC_CHECK("package PQ: failed verify preserves output",
+        !vcs_package_manifest_pq_verify(wire, 16480, NULL, 0, &parsed) &&
+        memcmp(&parsed, &before, sizeof(parsed)) == 0);
+    return failures;
+}
+
+/* Every alias view has full backing storage, including the wire-sized view;
+ * this also keeps GCC's object-size diagnostics meaningful under -Werror. */
+union vc_pq_alias {
+    struct vcs_package_manifest_pq envelope;
+    uint8_t bytes[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES + 128];
+    size_t length;
+};
+
+static int t_package_manifest_pq_alias(
+    const struct vcs_package_manifest_pq *valid, const uint8_t sk[96],
+    const uint8_t *wire)
+{
+    int failures = 0;
+    union vc_pq_alias a, b;
+    uint8_t out[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES + 128];
+    size_t len = 77;
+    a.envelope = *valid;
+    memcpy(b.bytes, sk, 96);
+    VC_CHECK("package PQ: sign output overlaps envelope",
+        !vcs_package_manifest_pq_sign(&a.envelope, sk, 96,
+            a.bytes, sizeof(a.bytes), &len));
+    VC_CHECK("package PQ: sign output overlaps secret",
+        !vcs_package_manifest_pq_sign(valid, b.bytes, 96,
+            b.bytes, sizeof(b.bytes), &len));
+    VC_CHECK("package PQ: sign inputs overlap",
+        !vcs_package_manifest_pq_sign(&a.envelope, a.bytes, 96,
+            out, sizeof(out), &len));
+    VC_CHECK("package PQ: full output capacity protects length",
+        !vcs_package_manifest_pq_sign(valid, sk, 96, a.bytes,
+            sizeof(a.bytes), (size_t *)(void *)(a.bytes + 16480)));
+    VC_CHECK("package PQ: length overlaps envelope",
+        !vcs_package_manifest_pq_sign(&a.envelope, sk, 96, out,
+            sizeof(out), &a.length));
+    VC_CHECK("package PQ: length overlaps secret",
+        !vcs_package_manifest_pq_sign(valid, b.bytes, 96, out,
+            sizeof(out), &b.length));
+    VC_CHECK("package PQ: insufficient capacity",
+        !vcs_package_manifest_pq_sign(valid, sk, 96, out, 16479, &len));
+    VC_CHECK("package PQ: wrong secret length",
+        !vcs_package_manifest_pq_sign(valid, sk, 95, out, sizeof(out), &len));
+    uint8_t wrong_sk[96];
+    memcpy(wrong_sk, sk, sizeof(wrong_sk)); wrong_sk[0] ^= 1;
+    VC_CHECK("package PQ: self verification rejects inconsistent secret",
+        !vcs_package_manifest_pq_sign(valid, wrong_sk, 96, out, sizeof(out), &len));
+    memory_cleanse(wrong_sk, sizeof(wrong_sk));
+    memcpy(a.bytes, wire, 16480);
+    VC_CHECK("package PQ: verify output overlaps wire",
+        !vcs_package_manifest_pq_verify(a.bytes, 16480, NULL, 0, &a.envelope));
+    VC_CHECK("package PQ: verify pin overlaps wire",
+        !vcs_package_manifest_pq_verify(a.bytes, 16480, a.bytes + 96, 48, &b.envelope));
+    memcpy(b.bytes, valid->maintainer_pk, 48);
+    VC_CHECK("package PQ: verify output overlaps pin",
+        !vcs_package_manifest_pq_verify(wire, 16480, b.bytes, 48, &b.envelope));
+    const uint8_t *wrapped = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 15u);
+    VC_CHECK("package PQ: wrapped wire range",
+        !vcs_package_manifest_pq_verify(wrapped, 16480, NULL, 0, &b.envelope));
+    VC_CHECK("package PQ: wrapped output capacity",
+        !vcs_package_manifest_pq_sign(valid, sk, 96, out, SIZE_MAX, &len));
+    VC_CHECK("package PQ: wrapped secret range",
+        !vcs_package_manifest_pq_sign(valid, wrapped, 96, out, sizeof(out), &len));
+    VC_CHECK("package PQ: null inputs",
+        !vcs_package_manifest_pq_sign(NULL, sk, 96, out, sizeof(out), &len) &&
+        !vcs_package_manifest_pq_sign(valid, NULL, 96, out, sizeof(out), &len) &&
+        !vcs_package_manifest_pq_sign(valid, sk, 96, NULL, sizeof(out), &len) &&
+        !vcs_package_manifest_pq_sign(valid, sk, 96, out, sizeof(out), NULL) &&
+        !vcs_package_manifest_pq_verify(NULL, 16480, NULL, 0, &b.envelope) &&
+        !vcs_package_manifest_pq_verify(wire, 16480, NULL, 0, NULL) &&
+        !vcs_package_manifest_pq_matches_manifest(NULL, NULL));
+    memory_cleanse(b.bytes, sizeof(b.bytes));
+    return failures;
+}
+
+static int t_package_manifest_pq(void)
+{
+    int failures = 0;
+    struct vcs_package_manifest_pq envelope = {0};
+    uint8_t seed[72], sk[96], wire[VCS_PACKAGE_MANIFEST_PQ_WIRE_BYTES];
+    for (size_t i = 0; i < sizeof(seed); i++) seed[i] = (uint8_t)(i + 1);
+    bool keyed = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof(seed), envelope.maintainer_pk, 48, sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof(seed));
+    VC_CHECK("package PQ: seeded SHAKE-192s fixture", keyed);
+    if (keyed) {
+        struct vcs_package_manifest manifest;
+        vcs_package_manifest_init(&manifest);
+        VC_CHECK("package PQ: manifest root", vcs_package_manifest_root(
+            &manifest, envelope.manifest_root));
+        memset(envelope.source_root, 0x23, 32);
+        memset(envelope.abi_hash, 0x44, 32);
+        envelope.authored_at_unix = UINT64_C(0x0102030405060708);
+        envelope.dep_count = 3;
+        envelope.manifest_flags = 0x23;
+        memcpy(envelope.version_tag, "V1.2_3-rc", 10);
+        memcpy(envelope.package_name, "org/demo.pkg_v1-2", 17);
+        failures += t_package_manifest_pq_roundtrip(&envelope, sk, wire);
+        failures += t_package_manifest_pq_tamper(wire);
+        failures += t_package_manifest_pq_strings(&envelope, sk);
+        failures += t_package_manifest_pq_boundaries(&envelope, sk);
+        failures += t_package_manifest_pq_alias(&envelope, sk, wire);
+        VC_CHECK("package PQ: matches manifest", vcs_package_manifest_pq_matches_manifest(
+            &envelope, &manifest));
+        VC_CHECK("package PQ: change manifest", vcs_package_manifest_add(
+            &manifest, "new.c", VCS_PACKAGE_MODE_FILE, 0, NULL, 0));
+        VC_CHECK("package PQ: mismatch manifest", !vcs_package_manifest_pq_matches_manifest(
+            &envelope, &manifest));
+        VC_CHECK("package PQ: add second file", vcs_package_manifest_add(
+            &manifest, "z.c", VCS_PACKAGE_MODE_FILE, 0, NULL, 0));
+        VC_CHECK("package PQ: nonempty matching root", vcs_package_manifest_root(
+            &manifest, envelope.manifest_root) &&
+            vcs_package_manifest_pq_matches_manifest(&envelope, &manifest));
+        struct vcs_package_file swap = manifest.files[0];
+        manifest.files[0] = manifest.files[1]; manifest.files[1] = swap;
+        VC_CHECK("package PQ: unordered manifest rejected without sorting",
+            !vcs_package_manifest_pq_matches_manifest(&envelope, &manifest));
+        swap = manifest.files[0];
+        manifest.files[0] = manifest.files[1]; manifest.files[1] = swap;
+        char *saved_path = manifest.files[1].path;
+        manifest.files[1].path = manifest.files[0].path;
+        VC_CHECK("package PQ: duplicate manifest paths rejected",
+            !vcs_package_manifest_pq_matches_manifest(&envelope, &manifest));
+        manifest.files[1].path = saved_path;
+        vcs_package_manifest_free(&manifest);
+    }
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
 static int t_package_manifest(void)
 {
     int failures = 0;
@@ -2989,6 +3266,7 @@ static int t_package_manifest(void)
              should_stay_null == NULL && should_stay_zero == 0);
 
     failures += t_package_manifest_source_scale();
+    failures += t_package_manifest_pq();
 
     free(duplicate_wire);
     vcs_package_manifest_free(&duplicate_fixture);
