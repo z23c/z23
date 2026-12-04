@@ -337,20 +337,20 @@ static bool run_prompt(struct connection *c, const char *prompt, char *answer,
 {
     char thread[128] = "";
     int64_t now = now_ms();
-    if (now < 0) { *error = "Conversation deadline unavailable."; return false; }
+    if (now < 0) { *error = "Could not set a time limit for this conversation. Try again."; return false; }
     c->deadline = now + 90000;
     *error = "Could not safely configure local Codex."; if (!prepare_codex(c)) return false;
-    *error = "A managed ChatGPT login is required."; if (!account(c)) return false;
-    *error = "Codex could not start a thread."; if (!thread_start(c, thread, sizeof(thread))) return false;
-    *error = "Codex could not start the turn."; if (!turn_start(c, thread, prompt)) return false;
-    *error = "Codex could not complete the turn."; return turn_result(c, thread, answer, cap) && active(c);
+    *error = "Sign in to Codex on the laptop with your managed ChatGPT account, then try again."; if (!account(c)) return false;
+    *error = "Codex could not start a conversation. Try again."; if (!thread_start(c, thread, sizeof(thread))) return false;
+    *error = "Codex could not start answering your message. Try again."; if (!turn_start(c, thread, prompt)) return false;
+    *error = "Codex could not finish answering your message. Try again."; return turn_result(c, thread, answer, cap) && active(c);
 }
 
 static bool relay_answer(int peer_fd, const char *prompt, char *answer, size_t cap,
                          const char **error)
 {
     struct connection *c = calloc(1, sizeof(*c));
-    if (!c) { *error = "Not enough memory for conversation."; return false; }
+    if (!c) { *error = "There is not enough memory to start a conversation. Close unused apps on the laptop and try again."; return false; }
     c->in = -1; c->out = -1; c->peer_fd = peer_fd;
     bool ok = run_prompt(c, prompt, answer, cap, error);
     stop(c);

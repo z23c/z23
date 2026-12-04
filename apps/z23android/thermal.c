@@ -56,13 +56,13 @@ bool zapp_thermal_start(bool (*on_status)(int status, void *ctx), void *ctx)
         return false;
     AThermalManager *manager = AThermal_acquireManager();
     if (!manager) {
-        __android_log_print(ANDROID_LOG_WARN, "z23", "thermal manager unavailable");
+        __android_log_print(ANDROID_LOG_WARN, "z23", "Android's temperature service is unavailable. Try reopening the app.");
         return false;
     }
     g_known = false;
     g_listener = (struct zapp_thermal_listener){.on_status = on_status, .ctx = ctx};
     if (AThermal_registerThermalStatusListener(manager, native_status, &g_listener) != 0) {
-        __android_log_print(ANDROID_LOG_WARN, "z23", "thermal listener registration failed");
+        __android_log_print(ANDROID_LOG_WARN, "z23", "Could not listen for temperature changes. Try reopening the app.");
         AThermal_releaseManager(manager);
         return false;
     }
@@ -72,7 +72,7 @@ bool zapp_thermal_start(bool (*on_status)(int status, void *ctx), void *ctx)
     pthread_mutex_lock(&g_lock);
     const AThermalStatus status = AThermal_getCurrentThermalStatus(manager);
     if (status == ATHERMAL_STATUS_ERROR)
-        __android_log_print(ANDROID_LOG_WARN, "z23", "thermal status unavailable");
+        __android_log_print(ANDROID_LOG_WARN, "z23", "Android could not report the phone's temperature status. Waiting for an update.");
     else {
         g_known = true;
         g_last = (int)status;
@@ -97,7 +97,7 @@ void zapp_thermal_stop(void)
     if (!g_manager)
         return;
     if (AThermal_unregisterThermalStatusListener(g_manager, native_status, &g_listener) != 0) {
-        __android_log_print(ANDROID_LOG_WARN, "z23", "thermal listener still registered");
+        __android_log_print(ANDROID_LOG_WARN, "z23", "Could not stop listening for temperature changes. The temperature service is still in use.");
         return;
     }
     AThermal_releaseManager(g_manager);

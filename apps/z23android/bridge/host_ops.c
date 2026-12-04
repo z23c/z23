@@ -110,12 +110,12 @@ static void errors_text(const struct json_value *data, char *text, size_t cap)
 static void plan_text(const char *host, const struct json_value *data, char *text, size_t cap)
 {
     const struct json_value *height = json_get(data, "height_now"), *up = json_get(data, "uptime_s_now");
-    char now[96] = "The node is not answering.";
+    char now[96] = "The node's current status is unavailable.";
     if (height && height->type == JSON_INT && up && up->type == JSON_INT)
-        snprintf(now, sizeof(now), "It is at height %lld, running for %lld s.",
+        snprintf(now, sizeof(now), "Block height %lld; running for %lld seconds.",
                  (long long)json_get_int(height), (long long)json_get_int(up));
     else if (height && height->type == JSON_INT)
-        snprintf(now, sizeof(now), "It is at height %lld.", (long long)json_get_int(height));
+        snprintf(now, sizeof(now), "Block height %lld.", (long long)json_get_int(height));
     snprintf(text, cap, "Restart the z23 node on %s? %s Nothing changes until you confirm.", host, now);
 }
 static bool slot_state(const char *state)
