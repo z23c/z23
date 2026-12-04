@@ -149,7 +149,9 @@ static void index_scan_shard(const char *repo_root, const char *path,
     DIR *dir = opendir(path);
     if (!dir) {
         index->complete = false;
-        LOG_ERROR(INDEX_LOG, "cannot open CAS shard %s", path);
+        LOG_ERROR(INDEX_LOG,
+                  "Could not read stored publication records in %s; "
+                  "check that the directory exists and is readable.", path);
         return;
     }
     struct dirent *de;

@@ -691,7 +691,9 @@ enum zendp_result zendp_fetch_from(struct vcs_package_store *store,
     enum vcs_blob_result br =
         vcs_blob_get_from(store, entry.root, wire, sizeof(wire), &wire_len);
     if (br != VCS_BLOB_OK)
-        LOG_RETURN(ZENDP_ERR_BLOB, ZEP_LOG, "fetch: blob get refused: %s",
+        LOG_RETURN(ZENDP_ERR_BLOB, ZEP_LOG,
+                   "Could not read the saved endpoint record: %s. "
+                   "Check package store access and fetch the record again.",
                    vcs_blob_result_string(br));
 
     struct zid_doc doc;

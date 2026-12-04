@@ -445,7 +445,9 @@ enum zdesc_result zdesc_fetch_from(struct vcs_package_store *store,
     enum vcs_blob_result br =
         vcs_blob_get_from(store, entry.root, wire, sizeof(wire), &wire_len);
     if (br != VCS_BLOB_OK)
-        LOG_RETURN(ZDESC_ERR_BLOB, ZDS_LOG, "fetch: blob get refused: %s",
+        LOG_RETURN(ZDESC_ERR_BLOB, ZDS_LOG,
+                   "Could not read the saved descriptor: %s. "
+                   "Check package store access and fetch the record again.",
                    vcs_blob_result_string(br));
 
     struct zdesc desc;
