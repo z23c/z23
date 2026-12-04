@@ -39,20 +39,27 @@ bool mmb_leaf_store_validate(struct mmb_leaf_store *store,
                              struct ar_errors *errors);
 
 /* Open or create the leaf store at the given path.
- * If file exists, validates size and mmap's it.
- * Returns true on success. */
+ * If file exists, it must be a regular file holding a whole number of
+ * leaves, and it is validated and mmap'd. A torn or non-regular file, one
+ * that cannot be opened, or whose leaves cannot be mapped, is refused:
+ * returns false and the store stays closed. */
 bool mmb_leaf_store_open(struct mmb_leaf_store *store, const char *path);
 
-/* Close and unmap the store. */
+/* Close and unmap the store. A NULL or already-closed store is ignored. */
 void mmb_leaf_store_close(struct mmb_leaf_store *store);
 
 /* Append a leaf hash. Extends the file by 32 bytes.
- * Must be called in order (leaf 0, 1, 2, ...). */
+ * Must be called in order (leaf 0, 1, 2, ...). False, with the file as it
+ * was, when the leaf cannot be written whole; the file's torn tail is taken
+ * back, or the store closed when that is refused. A backing file that is no
+ * longer a whole number of leaves closes the store. */
 bool mmb_leaf_store_append(struct mmb_leaf_store *store,
                            const uint8_t hash[32]);
 
 /* Repair one existing leaf in place without changing the descriptor cursor.
- * The index must already exist; callers remap after a repair batch. */
+ * The index must already exist; callers remap after a repair batch. A repair
+ * that cannot write the whole leaf puts the committed bytes back, or closes
+ * the store when it cannot. */
 bool mmb_leaf_store_write_at(struct mmb_leaf_store *store, uint64_t index,
                              const uint8_t hash[32]);
 
@@ -77,17 +84,23 @@ size_t mmb_leaf_store_release_residency(struct mmb_leaf_store *store);
 
 /* Rebuild from block index: iterate all blocks, compute leaf hashes,
  * write to file. Called at startup if file is missing or short.
- * Returns number of leaves written. */
+ * Returns number of leaves written. A rebuild that cannot truncate the file
+ * leaves the store showing what was committed, or closes it when even that
+ * is impossible. */
 uint64_t mmb_leaf_store_rebuild(struct mmb_leaf_store *store,
                                 const void *chain_active);
 
 /* Leaf hash for one active-chain height, the single construction shared by
- * rebuild and extend. False when the height has no block index or hash. */
+ * rebuild and extend. False when the height has no block index or hash, and
+ * when a boundary utxo_root that may exist cannot be read back: the leaf is
+ * then never built from an unknown root. Nothing is written to out on false. */
 bool mmb_leaf_store_hash_at(const void *chain_active, int height,
                             uint8_t out[32]);
 
 /* Append leaves for heights [from_height, tip] to a store whose existing
- * content is a valid prefix. Returns the number of leaves appended. */
+ * content is a valid prefix. Returns the number of leaves appended. Heights
+ * without a leaf are skipped; the run stops at the first leaf that cannot be
+ * built or written and keeps every whole leaf before it. */
 uint64_t mmb_leaf_store_extend(struct mmb_leaf_store *store,
                                const void *chain_active, int from_height);
 

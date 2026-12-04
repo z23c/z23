@@ -14,6 +14,7 @@
 #include "platform/positioned_io.h"
 #include "util/log_macros.h"
 #include "validation/chainstate.h"
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -30,11 +31,28 @@
 #define ZCL_LEAF_STORE_OPEN_FLAGS (O_RDWR | O_CREAT)
 #endif
 
+#define MMB_LEAF_BATCH 128u
+/* Largest leaf index whose 32 bytes still end inside a signed off_t. */
+#define MMB_LEAF_INDEX_LIMIT ((((uint64_t)INT64_MAX) - 32u) / 32u)
+
 static void mmb_leaf_store_unmap(struct mmb_leaf_store *store)
 {
     platform_read_mapping_close(&store->mapping);
     store->map = NULL;
     store->capacity = 0;
+}
+
+/* Fail closed. The backing file can no longer be trusted through this
+ * handle: a torn write that could not be taken back, or a file that is no
+ * longer a whole number of leaves. Nothing may append to it or read from it
+ * again, so the handle closes instead of guessing. */
+static void mmb_leaf_store_invalidate(struct mmb_leaf_store *store)
+{
+    mmb_leaf_store_unmap(store);
+    if (store->fd >= 0 && close(store->fd) != 0)
+        LOG_ERROR("mmb_leaf_store", "close failed for %s", store->path);
+    store->fd = -1;
+    store->open = false;
 }
 
 static bool mmb_leaf_store_map(struct mmb_leaf_store *store, size_t size)
@@ -52,8 +70,10 @@ static bool mmb_leaf_store_map(struct mmb_leaf_store *store, size_t size)
 static bool mmb_leaf_store_sync(struct mmb_leaf_store *store)
 {
     if (!store->dirty) return true;
-    if (platform_data_sync(store->fd) != 0)
+    if (platform_data_sync(store->fd) != 0) {
         LOG_FAIL("mmb_leaf_store", "data sync failed for %s", store->path);
+        return false;
+    }
     store->dirty = false;
     return true;
 }
@@ -61,6 +81,7 @@ static bool mmb_leaf_store_sync(struct mmb_leaf_store *store)
 bool mmb_leaf_store_validate(struct mmb_leaf_store *store,
                              struct ar_errors *errors)
 {
+    if (!store || !errors) return false;
     ar_errors_clear(errors);
     validates_string_present(errors, store->path, "path");
     if (ar_errors_any(errors))
@@ -74,6 +95,37 @@ bool mmb_leaf_store_validate(struct mmb_leaf_store *store,
                          "must be a multiple of 32 bytes (leaf hash size)");
     }
     return !ar_errors_any(errors);
+}
+
+/* Adopt the content already at the open descriptor. A fresh or empty file is
+ * an empty store. Anything else must be a regular file holding a whole
+ * number of leaves that can be mapped. A torn file, or one whose leaves
+ * cannot be read back, refuses the open: the store never answers "open"
+ * with nothing readable behind it. */
+static bool mmb_leaf_store_attach(struct mmb_leaf_store *store)
+{
+    struct stat st;
+    if (fstat(store->fd, &st) != 0) {
+        LOG_ERROR("mmb_leaf_store", "fstat failed for %s", store->path);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        LOG_ERROR("mmb_leaf_store", "%s is not a regular file", store->path);
+        return false;
+    }
+    if (st.st_size <= 0) return true;
+    if ((st.st_size % 32) != 0) {
+        LOG_ERROR("mmb_leaf_store", "%s holds a partial leaf (%lld bytes)",
+                  store->path, (long long)st.st_size);
+        return false;
+    }
+    if ((uintmax_t)st.st_size > SIZE_MAX ||
+        !mmb_leaf_store_map(store, (size_t)st.st_size)) {
+        LOG_ERROR("mmb_leaf_store", "mmap failed for %s", store->path);
+        return false;
+    }
+    store->num_leaves = (uint64_t)st.st_size / 32;
+    return true;
 }
 
 bool mmb_leaf_store_open(struct mmb_leaf_store *store, const char *path)
@@ -97,14 +149,9 @@ bool mmb_leaf_store_open(struct mmb_leaf_store *store, const char *path)
     if (store->fd < 0) {
         LOG_FAIL("mmb_leaf_store", "mmb_leaf_store: cannot open %s", path);
     }
-
-    struct stat st;
-    if (fstat(store->fd, &st) == 0 && st.st_size > 0) {
-        store->num_leaves = (uint64_t)st.st_size / 32;
-        if ((uintmax_t)st.st_size > SIZE_MAX ||
-            !mmb_leaf_store_map(store, (size_t)st.st_size)) {
-            LOG_WARN("mmb_leaf_store", "mmb_leaf_store: mmap failed for %s", path);
-        }
+    if (!mmb_leaf_store_attach(store)) {
+        mmb_leaf_store_invalidate(store);
+        return false;
     }
 
     store->open = true;
@@ -113,38 +160,65 @@ bool mmb_leaf_store_open(struct mmb_leaf_store *store, const char *path)
 
 void mmb_leaf_store_close(struct mmb_leaf_store *store)
 {
-    if (!store->open) return;
+    if (!store || !store->open) return;
     mmb_leaf_store_unmap(store);
     if (store->fd >= 0) {
         (void)mmb_leaf_store_sync(store);
-        close(store->fd);
+        if (close(store->fd) != 0)
+            LOG_ERROR("mmb_leaf_store", "close failed for %s", store->path);
         store->fd = -1;
     }
     store->open = false;
 }
 
+/* End offset of the backing file, where the next leaf goes. The end must be
+ * a leaf boundary with room for one more leaf: a leaf written behind a torn
+ * tail would shift every later index. Any other answer closes the store and
+ * returns -1. */
+static off_t mmb_leaf_store_end(struct mmb_leaf_store *store)
+{
+    off_t end = lseek(store->fd, 0, SEEK_END);
+    if (end >= 0 && (end % 32) == 0 &&
+        (uintmax_t)end <= (uintmax_t)INT64_MAX - 32u)
+        return end;
+    LOG_ERROR("mmb_leaf_store",
+              "append refused: %s ends at %lld bytes, not on a leaf boundary",
+              store->path, (long long)end);
+    mmb_leaf_store_invalidate(store);
+    return -1;
+}
+
+/* Take back everything past `size` after a torn write. When the kernel
+ * refuses, the store closes: a torn tail must never be appended past or
+ * read back. */
+static void mmb_leaf_store_rollback(struct mmb_leaf_store *store, off_t size)
+{
+    if (zcl_ftruncate(store->fd, size) == 0 &&
+        lseek(store->fd, size, SEEK_SET) >= 0)
+        return;
+    LOG_ERROR("mmb_leaf_store",
+              "rollback to %lld bytes failed for %s; store closed",
+              (long long)size, store->path);
+    mmb_leaf_store_invalidate(store);
+}
+
 bool mmb_leaf_store_append(struct mmb_leaf_store *store,
                            const uint8_t hash[32])
 {
-    if (!store->open || store->fd < 0) return false;
+    if (!store || !store->open || store->fd < 0 || !hash) return false;
 
     mmb_leaf_store_unmap(store);
 
-    off_t original_size = lseek(store->fd, 0, SEEK_END);
+    off_t original_size = mmb_leaf_store_end(store);
     if (original_size < 0) return false;
 
     size_t written = 0;
     while (written < 32u) {
         ssize_t w = write(store->fd, hash + written, 32u - written);
         if (w <= 0) {
-            if (zcl_ftruncate(store->fd, original_size) != 0 ||
-                lseek(store->fd, original_size, SEEK_SET) < 0) {
-                /* The rollback failed: the file may hold a torn tail, so no
-                 * later append or read may trust this handle again. */
-                close(store->fd);
-                store->fd = -1;
-                store->open = false;
-            }
+            LOG_ERROR("mmb_leaf_store", "append wrote %zu of 32 bytes to %s",
+                      written, store->path);
+            mmb_leaf_store_rollback(store, original_size);
             return false;
         }
         written += (size_t)w;
@@ -155,17 +229,47 @@ bool mmb_leaf_store_append(struct mmb_leaf_store *store,
     return true;
 }
 
+/* pwrite until all 32 bytes are in place or the kernel refuses. Returns how
+ * many bytes from the start of the leaf were written. */
+static size_t mmb_leaf_positioned_bytes(int fd, const uint8_t *bytes,
+                                         uint64_t offset)
+{
+    size_t written = 0;
+    while (written < 32u) {
+        int64_t n = platform_positioned_write(fd, bytes + written,
+                                              32u - written, offset + written);
+        if (n <= 0) break;
+        written += (size_t)n;
+    }
+    return written;
+}
+
 bool mmb_leaf_store_write_at(struct mmb_leaf_store *store, uint64_t index,
                              const uint8_t hash[32])
 {
     if (!store || !store->open || store->fd < 0 || !hash ||
-        index >= store->num_leaves || index > UINT64_MAX / 32u)
+        index >= store->num_leaves || index > MMB_LEAF_INDEX_LIMIT)
         return false;
-    int64_t wrote = platform_positioned_write(store->fd, hash, 32u,
-                                               index * 32u);
-    if (wrote != 32) return false;
-    store->dirty = true;
-    return true;
+    uint64_t offset = index * 32u;
+    /* The committed leaf is read before it is overwritten: a repair that
+     * could not give the old bytes back on failure does not start. */
+    uint8_t old[32];
+    if (platform_positioned_read(store->fd, old, 32u, offset) != 32)
+        return false;
+    size_t written = mmb_leaf_positioned_bytes(store->fd, hash, offset);
+    if (written == 32u) {
+        store->dirty = true;
+        return true;
+    }
+    /* Torn repair: put back at least the bytes the failed write moved. */
+    LOG_ERROR("mmb_leaf_store",
+              "leaf repair at index %llu wrote %zu of 32 bytes to %s",
+              (unsigned long long)index, written, store->path);
+    if (written == 0 ||
+        mmb_leaf_positioned_bytes(store->fd, old, offset) >= written)
+        return false;
+    mmb_leaf_store_invalidate(store);
+    return false;
 }
 
 bool mmb_leaf_store_remap(struct mmb_leaf_store *store)
@@ -221,6 +325,31 @@ size_t mmb_leaf_store_release_residency(struct mmb_leaf_store *store)
                                                store->mapping.size);
 }
 
+/* What one active-chain height yields for the leaf store. */
+enum mmb_leaf_lookup_result {
+    MMB_LEAF_LOOKUP_ERROR = -1,  /* a boundary root that may exist is unreadable */
+    MMB_LEAF_LOOKUP_ABSENT = 0,  /* no block index or hash at this height */
+    MMB_LEAF_LOOKUP_OK = 1
+};
+
+/* Boundary utxo_root for one height: 1 read, 0 when none applies or none was
+ * recorded (the zero sentinel is then the recorded truth), -1 when a root
+ * that may exist could not be read back. */
+static int mmb_leaf_boundary_root(int height, uint8_t utxo_root[32])
+{
+    if (height <= 0 || height % MMR_COMMITMENT_INTERVAL != 0)
+        return 0;
+    sqlite3 *pdb = progress_store_db();
+    bool found = false;
+    if (!pdb || !coins_kv_boundary_root_get(pdb, height, utxo_root, &found)) {
+        LOG_ERROR("mmb_leaf_store",
+                  "boundary utxo_root for height %d cannot be read", height);
+        return MMB_LEAF_LOOKUP_ERROR;
+    }
+    if (!found) memset(utxo_root, 0, 32);
+    return 1;
+}
+
 /* The single construction of one MMB leaf hash from the active chain.
  *
  * The same leaf is also built by rpc_blockchain_mmb_catchup
@@ -228,16 +357,22 @@ size_t mmb_leaf_store_release_residency(struct mmb_leaf_store *store)
  * requires all of them to stamp the IDENTICAL boundary utxo_root. Those two
  * keep their own copies; if this construction changes, change them too.
  *
- * Returns false (nothing written to out) when the height has no block index or
- * no hash: the caller skips it, so a store index is NOT always the height. */
-bool mmb_leaf_store_hash_at(const void *chain_active_ptr, int height,
-                            uint8_t out[32])
+ * Three answers, so no caller has to use a leaf it does not have:
+ *  - ABSENT: the height has no block index, no hash, or a window slot that
+ *    names another height. The caller skips it, so a store index is NOT
+ *    always the height.
+ *  - ERROR: a boundary root that may exist could not be read. That is not
+ *    "never recorded": the zero sentinel would then stand in for a root the
+ *    live path did stamp. No leaf is built.
+ *  - OK: out holds the leaf hash.
+ * Nothing is written to out for ABSENT or ERROR. */
+static int mmb_leaf_lookup(const struct active_chain *chain, int height,
+                           uint8_t out[32])
 {
-    if (!chain_active_ptr || !out || height < 0) return false;
-    const struct active_chain *chain =
-        (const struct active_chain *)chain_active_ptr;
+    if (!chain || !out || height < 0) return MMB_LEAF_LOOKUP_ABSENT;
     const struct block_index *bi = active_chain_at(chain, height);
-    if (!bi || !bi->phashBlock) return false;
+    if (!bi || !bi->phashBlock || bi->nHeight != height)
+        return MMB_LEAF_LOOKUP_ABSENT;
 
     /* Reproduce the boundary utxo_root the live connect path recorded so a
      * rebuilt leaf hash is byte-identical to it (the store keeps only the
@@ -245,13 +380,8 @@ bool mmb_leaf_store_hash_at(const void *chain_active_ptr, int height,
      * sentinel: that height's hash matches what the live path produced
      * before it had a root, never a forged binding. */
     uint8_t utxo_root[32] = {0};
-    sqlite3 *pdb = progress_store_db();
-    if (pdb && bi->nHeight > 0 &&
-        bi->nHeight % MMR_COMMITMENT_INTERVAL == 0) {
-        bool found = false;
-        coins_kv_boundary_root_get(pdb, bi->nHeight, utxo_root, &found);
-        if (!found) memset(utxo_root, 0, 32);
-    }
+    if (mmb_leaf_boundary_root(bi->nHeight, utxo_root) < 0)
+        return MMB_LEAF_LOOKUP_ERROR;
 
     struct mmb_leaf leaf;
     mmb_leaf_from_block(&leaf,
@@ -261,17 +391,23 @@ bool mmb_leaf_store_hash_at(const void *chain_active_ptr, int height,
         (const uint8_t *)bi->nChainWork.pn,
         utxo_root);
     mmb_hash_leaf(&leaf, out);
-    return true;
+    return MMB_LEAF_LOOKUP_OK;
 }
 
-#define MMB_LEAF_BATCH 128u
+bool mmb_leaf_store_hash_at(const void *chain_active_ptr, int height,
+                            uint8_t out[32])
+{
+    return mmb_leaf_lookup((const struct active_chain *)chain_active_ptr,
+                           height, out) == MMB_LEAF_LOOKUP_OK;
+}
 
-/* Commit complete leaves even on a short write; roll back any torn leaf.
- * A failed rollback invalidates the handle exactly as single append does. */
+/* Commit a batch of leaves at the end of the file. Whole leaves that land
+ * stay, and a torn one is taken back. False when the batch did not all
+ * land; the caller must not offer the same batch again. */
 static bool mmb_leaf_flush(struct mmb_leaf_store *store, const uint8_t *bytes,
                            size_t leaves, uint64_t *count)
 {
-    off_t original = lseek(store->fd, 0, SEEK_END);
+    off_t original = mmb_leaf_store_end(store);
     if (original < 0) return false;
     size_t written = 0, total = leaves * 32u;
     while (written < total) {
@@ -279,24 +415,71 @@ static bool mmb_leaf_flush(struct mmb_leaf_store *store, const uint8_t *bytes,
         if (n <= 0) break;
         written += (size_t)n;
     }
-    size_t complete = written / 32u;
-    if (written != total &&
-        (zcl_ftruncate(store->fd, original + (off_t)(complete * 32u)) != 0 ||
-         lseek(store->fd, original + (off_t)(complete * 32u), SEEK_SET) < 0)) {
-        close(store->fd);
-        store->fd = -1;
-        store->open = false;
-        return false;
-    }
+    size_t complete = written == total ? leaves : written / 32u;
     store->num_leaves += complete;
     *count += complete;
     if (complete) store->dirty = true;
-    return written == total;
+    if (written == total) return true;
+    LOG_ERROR("mmb_leaf_store", "batch append wrote %zu of %zu bytes to %s",
+              written, total, store->path);
+    mmb_leaf_store_rollback(store, original + (off_t)(complete * 32u));
+    return false;
+}
+
+/* Append the leaves for heights [from_height, tip] in order, skipping the
+ * heights that have no leaf. The run stops at the first leaf that cannot be
+ * built or written and keeps every whole leaf before it. */
+static uint64_t mmb_leaf_store_write_range(struct mmb_leaf_store *store,
+                                           const struct active_chain *chain,
+                                           int from_height, int tip)
+{
+    uint64_t count = 0;
+    uint8_t batch[MMB_LEAF_BATCH * 32u];
+    size_t used = 0;
+    /* uint32_t: at a tip of INT_MAX the last h++ would overflow an int. */
+    for (uint32_t u = (uint32_t)from_height; u <= (uint32_t)tip; u++) {
+        int h = (int)u;
+        int lookup = mmb_leaf_lookup(chain, h, batch + used * 32u);
+        if (lookup == MMB_LEAF_LOOKUP_ABSENT) continue;
+        if (lookup < 0) {
+            LOG_ERROR("mmb_leaf_store",
+                      "append run stopped at h=%d: boundary utxo_root "
+                      "unreadable (%s)", h, store->path);
+            break;
+        }
+        used++;
+        if (used < MMB_LEAF_BATCH) continue;
+        bool flushed = mmb_leaf_flush(store, batch, used, &count);
+        used = 0;
+        if (!flushed) {
+            LOG_ERROR("mmb_leaf_store",
+                      "append run stopped at h=%d: write failed (%s)",
+                      h, store->path);
+            break;
+        }
+    }
+    if (used && !mmb_leaf_flush(store, batch, used, &count))
+        LOG_ERROR("mmb_leaf_store",
+                  "append run: last %zu leaves not written to %s",
+                  used, store->path);
+    return count;
+}
+
+/* Restore the read-only view after a run of appends. An empty file has
+ * nothing to map. A file that cannot be mapped back is logged, never
+ * hidden: every read then answers NULL. */
+static void mmb_leaf_store_remap_after_write(struct mmb_leaf_store *store)
+{
+    if (store->open && store->num_leaves > 0 &&
+        !mmb_leaf_store_remap(store))
+        LOG_ERROR("mmb_leaf_store", "remap failed after writing %s",
+                  store->path);
 }
 
 /* Append the leaves for heights [from_height, tip] to the open store. The
  * caller guarantees the existing store is a valid prefix. Returns the number
- * of leaves appended (heights without a block index are skipped). */
+ * of leaves appended: heights without a leaf are skipped, and the run stops
+ * at the first leaf that cannot be built or written. */
 uint64_t mmb_leaf_store_extend(struct mmb_leaf_store *store,
                                const void *chain_active_ptr,
                                int from_height)
@@ -304,73 +487,54 @@ uint64_t mmb_leaf_store_extend(struct mmb_leaf_store *store,
     if (!store || !store->open || store->fd < 0 || !chain_active_ptr ||
         from_height < 0)
         return 0;
-    int height = active_chain_height(
-        (const struct active_chain *)chain_active_ptr);
+    const struct active_chain *chain =
+        (const struct active_chain *)chain_active_ptr;
+    int height = active_chain_height(chain);
     if (height < from_height) return 0;
 
     mmb_leaf_store_unmap(store);
-    uint64_t count = 0;
-    uint8_t batch[MMB_LEAF_BATCH * 32u];
-    size_t used = 0;
-    for (int h = from_height; h <= height; h++) {
-        if (!mmb_leaf_store_hash_at(chain_active_ptr, h, batch + used * 32u)) continue;
-        used++;
-        if (used == MMB_LEAF_BATCH && !mmb_leaf_flush(store, batch, used, &count)) {
-            LOG_ERROR("mmb_leaf_store", "extend: append failed at h=%d (%s)",
-                      h, store->path);
-            used = 0;
-            break;
-        }
-        if (used == MMB_LEAF_BATCH) used = 0;
-    }
-    if (used) (void)mmb_leaf_flush(store, batch, used, &count);
+    uint64_t count = mmb_leaf_store_write_range(store, chain, from_height,
+                                                height);
     /* The remap boundary is also the durability boundary for the extension. */
-    if (count > 0) (void)mmb_leaf_store_remap(store);
+    mmb_leaf_store_remap_after_write(store);
     return count;
 }
 
 uint64_t mmb_leaf_store_rebuild(struct mmb_leaf_store *store,
                                 const void *chain_active_ptr)
 {
-    if (!store || !store->open || !chain_active_ptr) return 0;
+    if (!store || !store->open || store->fd < 0 || !chain_active_ptr)
+        return 0;
 
     const struct active_chain *chain =
         (const struct active_chain *)chain_active_ptr;
     int height = active_chain_height(chain);
     if (height < 0) return 0;
 
-    /* Unmap existing data */
+    /* Unmap before the truncate: a page of a mapping cut down by ftruncate
+     * raises SIGBUS on its next read. */
     mmb_leaf_store_unmap(store);
-
-    /* Truncate and rewrite */
-    if (zcl_ftruncate(store->fd, 0) != 0) return 0;
-    lseek(store->fd, 0, SEEK_SET);
+    if (zcl_ftruncate(store->fd, 0) != 0) {
+        LOG_ERROR("mmb_leaf_store",
+                  "rebuild cannot truncate %s; committed leaves kept",
+                  store->path);
+        /* Show the committed file again, or close if that is impossible. */
+        if (store->num_leaves > 0 && !mmb_leaf_store_remap(store))
+            mmb_leaf_store_invalidate(store);
+        return 0;
+    }
     store->num_leaves = 0;
     store->dirty = true;
 
-    uint64_t count = 0;
-    uint8_t batch[MMB_LEAF_BATCH * 32u];
-    size_t used = 0;
     int64_t t0 = platform_time_monotonic_us();
-
-    for (int h = 0; h <= height; h++) {
-        if (!mmb_leaf_store_hash_at(chain, h, batch + used * 32u)) continue;
-        used++;
-        if (used == MMB_LEAF_BATCH) {
-            bool ok = mmb_leaf_flush(store, batch, used, &count);
-            used = 0;
-            if (!ok) break;
-        }
-    }
-    if (used) (void)mmb_leaf_flush(store, batch, used, &count);
-
+    uint64_t count = mmb_leaf_store_write_range(store, chain, 0, height);
     int64_t elapsed = (platform_time_monotonic_us() - t0) / 1000000LL;
 
     printf("[mmb_leaf_store] Built %llu leaf hashes in %llds (%s)\n",
            (unsigned long long)count, (long long)elapsed, store->path);
 
     /* The remap boundary is also the durability boundary for the rebuild. */
-    if (count > 0) (void)mmb_leaf_store_remap(store);
+    mmb_leaf_store_remap_after_write(store);
 
     return count;
 }

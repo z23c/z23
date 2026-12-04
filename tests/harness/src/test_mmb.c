@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -356,6 +357,7 @@ static int test_mmb_leaf_batches(void)
     TEST("mmb leaf store: multiple batches preserve skipped heights and tail") {
         char dir[PATH_MAX];
         test_make_tmpdir(dir, sizeof(dir), "mmb_batches", "dir");
+        ASSERT(progress_store_open(dir));
         struct mmb_chain_fixture fx;
         struct mmb_leaf_store store;
         ASSERT(mmb_chain_fixture_init(&fx, 390));
@@ -365,6 +367,7 @@ static int test_mmb_leaf_batches(void)
         ASSERT(mmb_fixture_matches(&store, &fx, 390));
         mmb_leaf_store_close(&store);
         mmb_chain_fixture_free(&fx);
+        progress_store_close();
         test_cleanup_tmpdir(dir);
         PASS();
     } _test_next:;
@@ -376,7 +379,8 @@ static int mmb_short_write_child(const char *dir)
 {
     struct mmb_chain_fixture fx;
     struct mmb_leaf_store store;
-    if (!mmb_chain_fixture_init(&fx, 300) ||
+    if (!progress_store_open(dir) ||
+        !mmb_chain_fixture_init(&fx, 300) ||
         !mmb_open_fresh_store(&store, dir, "short.bin")) return 1;
     struct rlimit limit = {128u * 32u + 45u, 128u * 32u + 45u};
     if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return 1;
@@ -389,6 +393,7 @@ static int mmb_short_write_child(const char *dir)
          mmb_fixture_matches(&store, &fx, 129);
     mmb_leaf_store_close(&store);
     mmb_chain_fixture_free(&fx);
+    progress_store_close();
     return ok ? 0 : 1;
 }
 
@@ -409,6 +414,468 @@ static int test_mmb_leaf_short_write(void)
     return failures;
 }
 #endif
+
+/* ── Leaf store refusals and failure preservation ─────────── */
+
+/* The first `count` leaves of the fixture, appended one at a time in
+ * height order. */
+static bool mmb_append_fixture_leaves(struct mmb_leaf_store *store,
+                                      const struct mmb_chain_fixture *fx,
+                                      int count)
+{
+    for (int h = 0; h < count; h++) {
+        uint8_t hash[32];
+        if (!mmb_leaf_store_hash_at(&fx->chain, h, hash) ||
+            !mmb_leaf_store_append(store, hash))
+            return false;
+    }
+    return store->num_leaves == (uint64_t)count;
+}
+
+/* The first `count` leaves of both open stores are the same bytes. */
+static bool mmb_stores_equal_prefix(const struct mmb_leaf_store *a,
+                                    const struct mmb_leaf_store *b,
+                                    uint64_t count)
+{
+    return count > 0 && a->num_leaves >= count && b->num_leaves >= count &&
+           memcmp(mmb_leaf_store_get(a, 0), mmb_leaf_store_get(b, 0),
+                  (size_t)count * 32u) == 0;
+}
+
+static int test_mmb_leaf_store_bounds(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store: heights and indices outside the chain or store are refused") {
+        char dir[PATH_MAX];
+        test_make_tmpdir(dir, sizeof(dir), "mmb_bounds", "dir");
+        struct mmb_chain_fixture fx;
+        struct mmb_leaf_store store;
+        ASSERT(mmb_chain_fixture_init(&fx, 40));
+        ASSERT(mmb_open_fresh_store(&store, dir, "bounds.bin"));
+        ASSERT(mmb_leaf_store_rebuild(&store, &fx.chain) == 40);
+
+        /* An index at or past the last leaf, or one whose byte offset fits
+         * no file, reads nothing and rewrites nothing. */
+        uint8_t hash[32], first[32], sentinel[32];
+        memset(hash, 0x33, sizeof(hash));
+        memset(sentinel, 0x66, sizeof(sentinel));
+        ASSERT(mmb_leaf_store_get(&store, 39) != NULL);
+        memcpy(first, mmb_leaf_store_get(&store, 0), sizeof(first));
+        ASSERT(mmb_leaf_store_get(&store, 40) == NULL);
+        ASSERT(mmb_leaf_store_get(&store, UINT64_MAX) == NULL);
+        ASSERT(mmb_leaf_store_get(&store, UINT64_MAX / 32u) == NULL);
+        ASSERT(mmb_leaf_store_get(NULL, 0) == NULL);
+        ASSERT(!mmb_leaf_store_write_at(&store, 40, hash));
+        ASSERT(!mmb_leaf_store_write_at(&store, UINT64_MAX, hash));
+        ASSERT(!mmb_leaf_store_write_at(&store, UINT64_MAX / 32u, hash));
+        ASSERT(!mmb_leaf_store_write_at(&store, 0, NULL));
+        ASSERT(!mmb_leaf_store_write_at(NULL, 0, hash));
+        ASSERT(store.num_leaves == 40);
+        ASSERT(memcmp(mmb_leaf_store_get(&store, 0), first, 32) == 0);
+
+        /* A window slot that names another height is no leaf for this
+         * height: a leaf built from it would sit at the wrong index. */
+        fx.bi[7].nHeight = 8;
+        ASSERT(!mmb_leaf_store_hash_at(&fx.chain, 7, hash));
+        fx.bi[7].nHeight = 7;
+        ASSERT(mmb_leaf_store_hash_at(&fx.chain, 7, hash));
+
+        /* A negative, past-tip or NULL request builds no leaf and leaves
+         * the caller's buffer alone. */
+        memcpy(hash, sentinel, sizeof(hash));
+        ASSERT(!mmb_leaf_store_hash_at(&fx.chain, -1, hash));
+        ASSERT(!mmb_leaf_store_hash_at(&fx.chain, 40, hash));
+        ASSERT(!mmb_leaf_store_hash_at(NULL, 0, hash));
+        ASSERT(!mmb_leaf_store_hash_at(&fx.chain, 0, NULL));
+        ASSERT(memcmp(hash, sentinel, 32) == 0);
+
+        /* The same refusals append nothing and leave the open store as it
+         * was, map included. */
+        ASSERT(mmb_leaf_store_extend(&store, &fx.chain, -1) == 0);
+        ASSERT(mmb_leaf_store_extend(&store, &fx.chain, INT_MAX) == 0);
+        ASSERT(mmb_leaf_store_extend(NULL, &fx.chain, 0) == 0);
+        ASSERT(mmb_leaf_store_extend(&store, NULL, 0) == 0);
+        ASSERT(mmb_leaf_store_rebuild(NULL, &fx.chain) == 0);
+        ASSERT(mmb_leaf_store_rebuild(&store, NULL) == 0);
+        ASSERT(store.open && store.num_leaves == 40);
+        ASSERT(mmb_leaf_store_get(&store, 39) != NULL);
+        ASSERT(memcmp(mmb_leaf_store_get(&store, 0), first, 32) == 0);
+
+        mmb_leaf_store_close(&store);
+        mmb_chain_fixture_free(&fx);
+        test_cleanup_tmpdir(dir);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#if !defined(_WIN32)
+/* 0 while every call refuses a NULL record without faulting. Each runs in
+ * a child: a fault must surface as a failed check, not as a dead suite. */
+static int mmb_null_record_child(int call)
+{
+    uint8_t hash[32] = {0};
+    struct ar_errors errors;
+    if (call == 0) return mmb_leaf_store_append(NULL, hash) ? 1 : 0;
+    if (call == 1) { mmb_leaf_store_close(NULL); return 0; }
+    return mmb_leaf_store_validate(NULL, &errors) ? 1 : 0;
+}
+
+static bool mmb_null_record_refused(int call)
+{
+    pid_t child = fork();
+    if (child == 0) _exit(mmb_null_record_child(call));
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child &&
+           WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
+static int test_mmb_leaf_store_null_record(void)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    TEST("mmb leaf store: a NULL record is refused, never dereferenced") {
+        ASSERT(mmb_null_record_refused(0));
+        ASSERT(mmb_null_record_refused(1));
+        ASSERT(mmb_null_record_refused(2));
+        PASS();
+    } _test_next:;
+#else
+    (void)failures;
+#endif
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int test_mmb_leaf_store_open_refuses_malformed_file(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store: open refuses a torn or non-regular backing file") {
+        char dir[PATH_MAX], path[512];
+        test_make_tmpdir(dir, sizeof(dir), "mmb_malformed", "dir");
+        snprintf(path, sizeof(path), "%s/torn.bin", dir);
+
+        /* Two whole leaves and a torn 13-byte tail. */
+        uint8_t bytes[77];
+        memset(bytes, 0x5a, sizeof(bytes));
+        FILE *f = fopen(path, "wb");
+        ASSERT(f != NULL);
+        ASSERT(fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes));
+        ASSERT(fclose(f) == 0);
+
+        struct mmb_leaf_store store;
+        ASSERT(!mmb_leaf_store_open(&store, path));
+        ASSERT(!store.open && store.fd < 0 && store.num_leaves == 0);
+        struct stat st;
+        ASSERT(stat(path, &st) == 0 && st.st_size == (off_t)sizeof(bytes));
+
+        /* The same file with the tail removed is a store again. */
+        ASSERT(truncate(path, 64) == 0);
+        ASSERT(mmb_leaf_store_open(&store, path));
+        ASSERT(store.num_leaves == 2);
+        ASSERT(memcmp(mmb_leaf_store_get(&store, 1), bytes + 32, 32) == 0);
+        mmb_leaf_store_close(&store);
+
+        /* A character device holds no leaves: it must not come back as an
+         * open store that accepts writes nothing will ever hold. */
+        ASSERT(!mmb_leaf_store_open(&store, "/dev/null"));
+        ASSERT(!store.open && store.fd < 0);
+        mmb_leaf_store_close(&store);
+        test_cleanup_tmpdir(dir);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_mmb_leaf_store_torn_tail(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store: a backing file that lost leaf alignment is refused, not appended past") {
+        char dir[PATH_MAX], path[512];
+        test_make_tmpdir(dir, sizeof(dir), "mmb_torn", "dir");
+        struct mmb_chain_fixture fx;
+        struct mmb_leaf_store single, batch;
+        uint8_t hash[32];
+        memset(hash, 0x11, sizeof(hash));
+        ASSERT(mmb_chain_fixture_init(&fx, 60));
+        ASSERT(mmb_open_fresh_store(&single, dir, "single.bin"));
+        ASSERT(mmb_append_fixture_leaves(&single, &fx, 2));
+        ASSERT(mmb_open_fresh_store(&batch, dir, "batch.bin"));
+        ASSERT(mmb_append_fixture_leaves(&batch, &fx, 2));
+
+        /* Something outside the store cuts both files to 2 leaves and
+         * 7 bytes. */
+        snprintf(path, sizeof(path), "%s", single.path);
+        ASSERT(truncate(single.path, 71) == 0);
+        ASSERT(truncate(batch.path, 71) == 0);
+
+        /* Neither append path writes a leaf behind the torn tail. */
+        ASSERT(!mmb_leaf_store_append(&single, hash));
+        ASSERT(mmb_leaf_store_extend(&batch, &fx.chain, 2) == 0);
+        struct stat st;
+        ASSERT(stat(single.path, &st) == 0 && st.st_size == 71);
+        ASSERT(stat(batch.path, &st) == 0 && st.st_size == 71);
+
+        /* A store that met a torn file is closed, and reopening the file
+         * refuses it again: nothing was repaired in place. */
+        ASSERT(!single.open && single.fd < 0);
+        ASSERT(!batch.open && batch.fd < 0);
+        mmb_leaf_store_close(&single);
+        mmb_leaf_store_close(&batch);
+        ASSERT(!mmb_leaf_store_open(&single, path));
+        mmb_leaf_store_close(&single);
+        mmb_chain_fixture_free(&fx);
+        test_cleanup_tmpdir(dir);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Swap the store's descriptor for a read-only one on the same file, so the
+ * next write or truncate through the store fails in the kernel. */
+static bool mmb_swap_readonly_fd(struct mmb_leaf_store *store)
+{
+    int ro = open(store->path, O_RDONLY);
+    if (ro < 0) return false;
+    close(store->fd);
+    store->fd = ro;
+    return true;
+}
+
+static int test_mmb_leaf_store_rebuild_truncate_refused(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store: a rebuild that cannot truncate keeps the committed leaves readable") {
+        char dir[PATH_MAX];
+        test_make_tmpdir(dir, sizeof(dir), "mmb_notrunc", "dir");
+        struct mmb_chain_fixture fx;
+        struct mmb_leaf_store store;
+        ASSERT(mmb_chain_fixture_init(&fx, 60));
+        ASSERT(mmb_open_fresh_store(&store, dir, "keep.bin"));
+        ASSERT(mmb_leaf_store_rebuild(&store, &fx.chain) == 60);
+        uint8_t first[32];
+        ASSERT(mmb_leaf_store_get(&store, 0) != NULL);
+        memcpy(first, mmb_leaf_store_get(&store, 0), sizeof(first));
+
+        /* A read-only descriptor makes the truncate fail before anything
+         * is rewritten. */
+        ASSERT(mmb_swap_readonly_fd(&store));
+        ASSERT(mmb_leaf_store_rebuild(&store, &fx.chain) == 0);
+
+        /* The store still shows exactly what was committed. */
+        ASSERT(store.open && store.num_leaves == 60);
+        ASSERT(mmb_leaf_store_get(&store, 59) != NULL);
+        ASSERT(memcmp(mmb_leaf_store_get(&store, 0), first, 32) == 0);
+        struct stat st;
+        ASSERT(fstat(store.fd, &st) == 0 && st.st_size == 60 * 32);
+        mmb_leaf_store_close(&store);
+        mmb_chain_fixture_free(&fx);
+        test_cleanup_tmpdir(dir);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* The whole content of `path` is exactly these bytes. */
+static bool mmb_file_is(const char *path, const uint8_t *bytes, size_t len)
+{
+    uint8_t buf[5 * 32];
+    if (len > sizeof(buf)) return false;
+    int fd = open(path, O_RDONLY);
+    bool same = fd >= 0 && read(fd, buf, len) == (ssize_t)len &&
+                lseek(fd, 0, SEEK_END) == (off_t)len &&
+                memcmp(buf, bytes, len) == 0;
+    if (fd >= 0) close(fd);
+    return same;
+}
+
+/* 164 bytes: the sixth leaf (bytes 160..191) gets 4 bytes in before the
+ * kernel refuses. The store must take them back off. */
+static int mmb_append_short_child(const char *dir)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/short_append.bin", dir);
+    unlink(path);
+    struct mmb_chain_fixture fx;
+    struct mmb_leaf_store store;
+    if (!mmb_chain_fixture_init(&fx, 5) || !mmb_leaf_store_open(&store, path) ||
+        mmb_leaf_store_rebuild(&store, &fx.chain) != 5) return 1;
+    uint8_t before[5 * 32], fresh[32];
+    memcpy(before, store.map, sizeof(before));
+    memset(fresh, 0xee, sizeof(fresh));
+
+    struct rlimit limit = {164, 164};
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return 1;
+    bool refused = !mmb_leaf_store_append(&store, fresh);
+    bool kept = mmb_leaf_store_remap(&store) && store.num_leaves == 5 &&
+                memcmp(store.map, before, sizeof(before)) == 0;
+    mmb_leaf_store_close(&store);
+    bool intact = mmb_file_is(path, before, sizeof(before));
+    mmb_chain_fixture_free(&fx);
+    return refused && kept && intact ? 0 : 1;
+}
+
+/* 100 bytes: repairing leaf 3 (bytes 96..127) may move 4 of its bytes
+ * before the kernel refuses. The committed leaf must come back. */
+static int mmb_write_at_short_child(const char *dir)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/short_repair.bin", dir);
+    unlink(path);
+    struct mmb_chain_fixture fx;
+    struct mmb_leaf_store store;
+    if (!mmb_chain_fixture_init(&fx, 5) || !mmb_leaf_store_open(&store, path) ||
+        mmb_leaf_store_rebuild(&store, &fx.chain) != 5) return 1;
+    uint8_t before[5 * 32], fresh[32];
+    memcpy(before, store.map, sizeof(before));
+    memset(fresh, 0xee, sizeof(fresh));
+
+    struct rlimit limit = {100, 100};
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return 1;
+    bool refused = !mmb_leaf_store_write_at(&store, 3, fresh);
+    mmb_leaf_store_close(&store);
+    bool intact = mmb_file_is(path, before, sizeof(before));
+    mmb_chain_fixture_free(&fx);
+    return refused && intact ? 0 : 1;
+}
+
+/* The file-size limit belongs to one child: the suite keeps its own. */
+static bool mmb_child_passes(int (*child)(const char *dir), const char *tag)
+{
+    char dir[PATH_MAX];
+    test_make_tmpdir(dir, sizeof(dir), "mmb_persist", tag);
+    pid_t pid = fork();
+    if (pid == 0) _exit(child(dir));
+    int status = 0;
+    bool ok = pid > 0 && waitpid(pid, &status, 0) == pid &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    test_cleanup_tmpdir(dir);
+    return ok;
+}
+#endif
+
+static int test_mmb_leaf_store_failed_writes_preserve(void)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    TEST("mmb leaf store: a refused write leaves the committed leaves as they were") {
+        ASSERT(mmb_child_passes(mmb_append_short_child, "append"));
+        ASSERT(mmb_child_passes(mmb_write_at_short_child, "repair"));
+        PASS();
+    } _test_next:;
+#else
+    (void)failures;
+#endif
+    return failures;
+}
+
+/* Remove the boundary-root table so a boundary root read fails while its
+ * statement is prepared, which is not the same answer as "not recorded". */
+static bool mmb_drop_boundary_roots(void)
+{
+    progress_store_tx_lock();
+    int rc = sqlite3_exec(progress_store_db(), "DROP TABLE progress_meta",
+                          NULL, NULL, NULL);
+    progress_store_tx_unlock();
+    return rc == SQLITE_OK;
+}
+
+static bool mmb_restore_boundary_roots(const uint8_t root[32])
+{
+    return progress_meta_table_ensure(progress_store_db()) &&
+           coins_kv_boundary_root_set(progress_store_db(), 100, root);
+}
+
+/* Runs while the table is gone. One verdict, so the caller can put the
+ * table back before judging it. */
+static bool mmb_unreadable_root_checks(struct mmb_chain_fixture *fx,
+                                       const struct mmb_leaf_store *ref,
+                                       struct mmb_leaf_store *part)
+{
+    uint8_t out[32], sentinel[32];
+    memset(sentinel, 0x66, sizeof(sentinel));
+    memcpy(out, sentinel, sizeof(out));
+    bool ok = !mmb_leaf_store_hash_at(&fx->chain, 100, out) &&
+              memcmp(out, sentinel, sizeof(out)) == 0 &&
+              mmb_leaf_store_hash_at(&fx->chain, 101, out);
+    /* The run stops before height 100: no zero-sentinel leaf stands in for
+     * a root that may exist, and heights 90..99 keep their true leaves. */
+    ok = ok && mmb_leaf_store_extend(part, &fx->chain, 90) == 10 &&
+         part->num_leaves == 100 && mmb_stores_equal_prefix(part, ref, 100);
+    ok = ok && mmb_leaf_store_rebuild(part, &fx->chain) == 100 &&
+         mmb_stores_equal_prefix(part, ref, 100);
+    return ok;
+}
+
+static int test_mmb_leaf_store_missing_progress_db(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store: a closed progress DB refuses positive boundary leaves") {
+        char dir[PATH_MAX];
+        test_make_tmpdir(dir, sizeof(dir), "mmb_no_progress_db", "dir");
+        struct mmb_chain_fixture fx;
+        ASSERT(mmb_chain_fixture_init(&fx, 102));
+        ASSERT(progress_store_open(dir));
+        progress_store_close();
+
+        uint8_t out[32], sentinel[32];
+        memset(sentinel, 0x66, sizeof(sentinel));
+        memcpy(out, sentinel, sizeof(out));
+        bool refused = !mmb_leaf_store_hash_at(&fx.chain, 100, out) &&
+                       memcmp(out, sentinel, sizeof(out)) == 0;
+        bool other_heights = mmb_leaf_store_hash_at(&fx.chain, 0, out) &&
+                             mmb_leaf_store_hash_at(&fx.chain, 101, out);
+        mmb_chain_fixture_free(&fx);
+        test_cleanup_tmpdir(dir);
+        ASSERT(refused);
+        ASSERT(other_heights);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_mmb_leaf_store_unreadable_boundary_root(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store: an unreadable boundary root stops the run before that height") {
+        char dir[PATH_MAX];
+        test_make_tmpdir(dir, sizeof(dir), "mmb_root", "dir");
+        ASSERT(progress_store_open(dir));
+        uint8_t root[32];
+        memset(root, 0xa7, sizeof(root));
+        ASSERT(coins_kv_boundary_root_set(progress_store_db(), 100, root));
+
+        /* Reference: the same chain with every root readable. */
+        struct mmb_chain_fixture fx;
+        struct mmb_leaf_store ref, part;
+        ASSERT(mmb_chain_fixture_init(&fx, 250));
+        ASSERT(mmb_open_fresh_store(&ref, dir, "ref.bin"));
+        ASSERT(mmb_open_fresh_store(&part, dir, "part.bin"));
+        ASSERT(mmb_leaf_store_rebuild(&ref, &fx.chain) == 250);
+        ASSERT(mmb_append_fixture_leaves(&part, &fx, 90));
+
+        ASSERT(mmb_drop_boundary_roots());
+        bool ok = mmb_unreadable_root_checks(&fx, &ref, &part);
+        /* The table comes back whatever the checks found. */
+        bool restored = mmb_restore_boundary_roots(root);
+        /* With the root readable again the run resumes from the true
+         * prefix and ends equal to the reference. */
+        bool resumed = restored &&
+                       mmb_leaf_store_extend(&part, &fx.chain, 100) == 150 &&
+                       mmb_stores_equal_prefix(&part, &ref, 250);
+        mmb_leaf_store_close(&part);
+        mmb_leaf_store_close(&ref);
+        mmb_chain_fixture_free(&fx);
+        progress_store_close();
+        test_cleanup_tmpdir(dir);
+        ASSERT(restored);
+        ASSERT(ok);
+        ASSERT(resumed);
+        PASS();
+    } _test_next:;
+    return failures;
+}
 
 /* ── Rich leaf tests ──────────────────────────────────────── */
 
@@ -959,6 +1426,16 @@ int test_mmb(void)
 #if !defined(_WIN32)
     failures += test_mmb_leaf_short_write();
 #endif
+    failures += test_mmb_leaf_store_bounds();
+    failures += test_mmb_leaf_store_null_record();
+#if !defined(_WIN32)
+    failures += test_mmb_leaf_store_open_refuses_malformed_file();
+    failures += test_mmb_leaf_store_torn_tail();
+    failures += test_mmb_leaf_store_rebuild_truncate_refused();
+    failures += test_mmb_leaf_store_failed_writes_preserve();
+#endif
+    failures += test_mmb_leaf_store_unreadable_boundary_root();
+    failures += test_mmb_leaf_store_missing_progress_db();
 
     /* Rich leaf */
     failures += test_mmb_leaf_deterministic();

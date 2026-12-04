@@ -425,8 +425,13 @@ static int mmb_reconcile_checks(void)
     int failures = 0;
     char dir[PATH_MAX];
     test_make_tmpdir(dir, sizeof(dir), "boot_mmb_reconcile", "dir");
-    failures += mmb_reconcile_guard_checks(dir);
-    failures += mmb_boot_prepare_warm_checks(dir);
+    bool opened = progress_store_open(dir);
+    BFC_CHECK("reconcile progress database opens", opened);
+    if (opened) {
+        failures += mmb_reconcile_guard_checks(dir);
+        failures += mmb_boot_prepare_warm_checks(dir);
+        progress_store_close();
+    }
     test_cleanup_tmpdir(dir);
     return failures;
 }
@@ -967,10 +972,15 @@ static int boot_flyclient_gap_checks(void)
     failures += gap_reconcile_guards(dir);
     failures += gap_reconcile_one_block(dir);
     failures += gap_proof_checks(dir);
-    failures += gap_failed_prefix_checks(dir);
-    failures += gap_legacy_catchup(dir);
-    failures += gap_legacy_stops(dir);
-    failures += mmb_large_validation_checks(dir);
+    bool opened = progress_store_open(dir);
+    BFC_CHECK("legacy and validation progress database opens", opened);
+    if (opened) {
+        failures += gap_failed_prefix_checks(dir);
+        failures += gap_legacy_catchup(dir);
+        failures += gap_legacy_stops(dir);
+        failures += mmb_large_validation_checks(dir);
+        progress_store_close();
+    }
     test_cleanup_tmpdir(dir);
     return failures;
 }
