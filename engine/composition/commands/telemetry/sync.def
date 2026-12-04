@@ -22,7 +22,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.sync", "ops.telemetry",
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.sync.summary", "ops.telemetry.sync", "",
-    "Sync posture and the current bottleneck",
+    "Show sync progress and what is slowing it down.",
     "One typed sync snapshot taken at call time and rendered at the requested "
     "view: the proven height H*, the gap to the network tip, the stage ladder "
     "and the fold rate, each leaf carrying its own presence, source and "
@@ -44,7 +44,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.sync.stages", "ops.telemetry.sync", "",
-    "Every reducer stage cursor",
+    "Show how far each step of syncing has progressed.",
     "One typed sync snapshot taken at call time, projected into one row per "
     "ladder rung: the rung's name, the field-table group it lives in, every "
     "field that rung publishes (cursor, counters, step EWMA) and the loudest "

@@ -10,7 +10,7 @@ ZCL_COMMAND_BRANCH("work", "",
 
 ZCL_COMMAND_READY_READ(
     "work.list", "work", "card",
-    "List the owner's public work cards with their derived state",
+    "List the owner's public tasks and show their current status.",
     "Reads the `need` posts in public room `work` that the owner key signed "
     "and returns, for each card that satisfies zcl.work_card.v1, its id, name, "
     "level, a 160-byte outcome preview and its state: open; claimed "

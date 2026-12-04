@@ -26,7 +26,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.metaverse", "ops.telemetry",
  * lock, opens no file, and needs no running node. */
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.metaverse.properties", "ops.telemetry.metaverse", "",
-    "Which kinds of digital property this build can project, and which it cannot",
+    "Show which types of digital property this build can read.",
     "The typed metaverse telemetry document, read at call time from the "
     "compiled-in property-kind vocabulary and its adapter registry — not from "
     "a directory, so it needs neither a datadir nor a running node and cannot "

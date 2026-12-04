@@ -41,7 +41,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "vault.show", "vault", "",
-    "Itemize the holdings inside one asset class",
+    "List individual holdings for one type of asset.",
     "The individual holdings inside ONE asset class, projected from the vault "
     "read model at call time and capped by `limit` — a bounded page, with "
     "`items_truncated` set whenever the class holds more than was rendered. "

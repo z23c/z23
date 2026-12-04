@@ -27,7 +27,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.network", "ops.telemetry",
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.network.summary", "ops.telemetry.network", "",
-    "Connectivity posture",
+    "Show the node's network connection health.",
     "The typed network snapshot at the summary tier, collected in-process at call time: peer counts against the compiled outbound floor, the dial funnel, onion posture and negotiated transport. Health is judged over every leaf, not just the ones shown. A leaf this process could not read reports null with a reason token and folds to health unknown — never a zero.",
     ZCL_COMMAND_LIST_BUDGET,
     "telemetry,network,summary,peers,reachability",
@@ -41,7 +41,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.network.peers", "ops.telemetry.network", "",
-    "Peer aggregate",
+    "Show connection totals for other nodes on the network.",
     "The typed network snapshot's peer group at full detail, collected in-process at call time: live counts by direction and state, the compiled outbound floor and whether it is met, IPv4 group diversity, connection-age extremes, and the dial-to-handshake funnel since boot. An AGGREGATE — the peer set is unbounded, so per-peer rows stay on `ops state --subsystem=connman`.",
     ZCL_COMMAND_LIST_BUDGET,
     "telemetry,network,peers,connections,floor",
