@@ -175,9 +175,9 @@ static bool db_migrate_checked_feature(struct node_db *ndb, int version,
     if (ok) ok = node_db_commit(ndb);
     if (!ok) {
         if (!node_db_rollback(ndb))
-            LOG_ERROR("db", "migrate: v%d %s and rollback failed", version, name);
+            LOG_ERROR("db", "Database upgrade %d (%s) failed, and its changes could not be undone. Keep the database and ask for help before trying again.", version, name);
         else
-            LOG_ERROR("db", "migrate: v%d %s failed; rolled back", version, name);
+            LOG_ERROR("db", "Database upgrade %d (%s) failed; its changes were undone. Check the database error above before trying again.", version, name);
     }
     return ok;
 }

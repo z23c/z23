@@ -108,7 +108,7 @@ static bool migration_schema_object_matches(
             &stmt, NULL) != SQLITE_OK || !stmt) {
         if (stmt)
             sqlite3_finalize(stmt);
-        LOG_FAIL("db", "migrate v29: cannot inspect schema object %s",
+        LOG_FAIL("db", "Could not check database table or index %s for upgrade 29. Check the database error above before trying again.",
                  name ? name : "(null)");
     }
     bool matches = false;
@@ -116,7 +116,7 @@ static bool migration_schema_object_matches(
                                     normalized_sql, &matches);
     sqlite3_finalize(stmt);
     if (!matches || rc != SQLITE_DONE)
-        LOG_FAIL("db", "migrate v29: schema object %s is absent or incompatible",
+        LOG_FAIL("db", "Database table or index %s is missing or has an unexpected format for upgrade 29. Keep the database and ask for help before trying again.",
                  name);
     return true;
 }

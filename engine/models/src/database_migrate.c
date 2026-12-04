@@ -435,7 +435,7 @@ static bool db_migrate_finish_step(struct node_db *ndb, int32_t version, int32_t
 bool db_migrate_persist_version_floor(struct node_db *ndb, int32_t version, int32_t floor)
 {
     if (!node_db_begin(ndb)) {
-        LOG_ERROR("db", "migrate: cannot begin marker transaction for schema version %d", (int)version);
+        LOG_ERROR("db", "Could not start saving database upgrade version %d. Check the database error above before trying again.", (int)version);
         return false;
     }
     return db_migrate_finish_step(ndb, version, floor, true);
