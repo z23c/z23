@@ -62,6 +62,11 @@ static inline bool platform_socket_runtime_init(void)
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+/* Darwin hides this socket option with strict POSIX feature selection.
+ * Its stable kernel ABI is still available to standalone portable callers. */
+#if defined(__APPLE__) && !defined(SO_NOSIGPIPE)
+#define SO_NOSIGPIPE 0x1022
+#endif
 typedef int platform_socket_t;
 typedef struct pollfd platform_socket_pollfd;
 #define PLATFORM_SOCKET_INVALID (-1)
@@ -136,6 +141,46 @@ static inline int platform_socket_wait_writable_many(
 #define PLATFORM_IPV4_ADDRESS_TEXT_SIZE 16U
 #define PLATFORM_IPV6_ADDRESS_TEXT_SIZE 46U
 
+/* Protect Darwin sends even when MSG_NOSIGNAL is unavailable or not used.
+ * Establish this invariant before publishing accepted and wake sockets too.
+ * Failure closes the descriptor and preserves the option error. */
+static inline platform_socket_t platform_socket_prepare(platform_socket_t sock)
+{
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+    if (sock < 0) return PLATFORM_SOCKET_INVALID;
+    int enabled = 1;
+    if (setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+                   sizeof(enabled)) != 0) {
+        int saved_errno = errno;
+        close(sock);
+        errno = saved_errno;
+        return PLATFORM_SOCKET_INVALID;
+    }
+#endif
+    return sock;
+}
+
+#if !defined(_WIN32) && !defined(__linux__)
+static inline platform_socket_t platform_socket_open_posix(int domain, int type,
+    int protocol, bool close_on_exec, bool nonblocking)
+{
+    int fd = platform_socket_prepare(socket(domain, type, protocol));
+    if (fd < 0) return PLATFORM_SOCKET_INVALID;
+    int descriptor_flags = fcntl(fd, F_GETFD);
+    int status_flags = fcntl(fd, F_GETFL);
+    if (descriptor_flags >= 0 && status_flags >= 0 &&
+        (!close_on_exec ||
+         fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) == 0) &&
+        (!nonblocking ||
+         fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) == 0))
+        return fd;
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return PLATFORM_SOCKET_INVALID;
+}
+#endif
+
 static inline platform_socket_t platform_socket_open(int domain, int type,
                                                       int protocol,
                                                       bool close_on_exec,
@@ -162,21 +207,8 @@ static inline platform_socket_t platform_socket_open(int domain, int type,
     if (nonblocking) flags |= SOCK_NONBLOCK;
     return socket(domain, flags, protocol);
 #else
-    int fd = socket(domain, type, protocol);
-    if (fd < 0)
-        return -1;
-    int descriptor_flags = fcntl(fd, F_GETFD);
-    int status_flags = fcntl(fd, F_GETFL);
-    if (descriptor_flags >= 0 && status_flags >= 0 &&
-        (!close_on_exec ||
-         fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC) == 0) &&
-        (!nonblocking ||
-         fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) == 0))
-        return fd;
-    int saved_errno = errno;
-    close(fd);
-    errno = saved_errno;
-    return -1;
+    return platform_socket_open_posix(domain, type, protocol,
+                                      close_on_exec, nonblocking);
 #endif
 }
 
@@ -268,7 +300,7 @@ static inline platform_socket_t platform_socket_accept(
     return accepted;
 #else
     socklen_t size = (socklen_t)*address_size;
-    int accepted = accept(sock, address, &size);
+    int accepted = platform_socket_prepare(accept(sock, address, &size));
     if (accepted >= 0) *address_size = (size_t)size;
     return accepted;
 #endif
@@ -290,16 +322,30 @@ static inline bool platform_socket_pair_peer_matches(platform_socket_t client,
 }
 #endif
 
+#if !defined(_WIN32)
+static inline bool platform_socket_pair_posix(platform_socket_t pair[2])
+{
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return false;
+    for (size_t i = 0; i < 2; ++i) {
+        pair[i] = platform_socket_prepare(pair[i]);
+        if (pair[i] >= 0) continue;
+        int saved_errno = errno;
+        close(pair[1 - i]);
+        pair[0] = pair[1] = PLATFORM_SOCKET_INVALID;
+        errno = saved_errno;
+        return false;
+    }
+    return true;
+}
+#endif
+
 /* Connected, process-local stream pair. Windows has no socketpair(); build
  * the equivalent over the IPv4 loopback and verify that accept returned the
  * exact client endpoint we created, so another local process cannot splice
  * itself into the pair. */
-static inline bool platform_socket_pair(platform_socket_t pair[2])
-{
-    if (!pair) return false;
-    pair[0] = PLATFORM_SOCKET_INVALID;
-    pair[1] = PLATFORM_SOCKET_INVALID;
 #if defined(_WIN32)
+static inline bool platform_socket_pair_windows(platform_socket_t pair[2])
+{
     platform_socket_t listener = platform_socket_open(AF_INET, SOCK_STREAM, 0,
                                                        true, false);
     platform_socket_t client = PLATFORM_SOCKET_INVALID;
@@ -333,8 +379,18 @@ fail:
     if (client != PLATFORM_SOCKET_INVALID) platform_socket_close(client);
     if (accepted != PLATFORM_SOCKET_INVALID) platform_socket_close(accepted);
     return false;
+}
+#endif
+
+static inline bool platform_socket_pair(platform_socket_t pair[2])
+{
+    if (!pair) return false;
+    pair[0] = PLATFORM_SOCKET_INVALID;
+    pair[1] = PLATFORM_SOCKET_INVALID;
+#if defined(_WIN32)
+    return platform_socket_pair_windows(pair);
 #else
-    return socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0;
+    return platform_socket_pair_posix(pair);
 #endif
 }
 

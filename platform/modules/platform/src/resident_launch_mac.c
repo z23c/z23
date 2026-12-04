@@ -22,6 +22,7 @@
 
 #include "platform/os_proc.h"
 #include "platform/positioned_file.h"
+#include "platform/socket_compat.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -261,10 +262,9 @@ static bool rl_mac_attest(pid_t pid, const unsigned char expected[20],
     return true;
 }
 
-bool resident_spawn_darwin(struct resident_launch *launch,
-                           char *const argv[], char *const envp[],
-                           struct resident_receipt *receipt,
-                           char *error, size_t error_size)
+static bool rl_mac_prepare_image(struct resident_launch *launch,
+                                 fsignatures_t *signature, char locator[PATH_MAX],
+                                 char *error, size_t error_size)
 {
     struct platform_positioned_file *file =
         (struct platform_positioned_file *)(void *)launch->pinned_native;
@@ -288,25 +288,35 @@ bool resident_spawn_darwin(struct resident_launch *launch,
                     "pinned image has no exact native code signature");
         return false;
     }
-    fsignatures_t signature = {0};
-    signature.fs_file_start = 0;
-    signature.fs_blob_start = (void *)(uintptr_t)signature_offset;
-    signature.fs_blob_size = signature_size;
-    signature.fs_fsignatures_size = sizeof(signature);
-    if (fcntl(exec_fd, F_ADDFILESIGS_INFO, &signature) != 0) {
+    signature->fs_file_start = 0;
+    signature->fs_blob_start = (void *)(uintptr_t)signature_offset;
+    signature->fs_blob_size = signature_size;
+    signature->fs_fsignatures_size = sizeof(*signature);
+    if (fcntl(exec_fd, F_ADDFILESIGS_INFO, signature) != 0) {
         rl_mac_fail(error, error_size,
                     "descriptor CodeDirectory query failed");
         return false;
     }
-    char locator[PATH_MAX];
     if (!resident_launch_revalidate(launch, error, error_size)) return false;
     if (fcntl(exec_fd, F_GETPATH, locator) != 0) {
         rl_mac_fail(error, error_size, "locator path query failed");
         return false;
     }
+    return true;
+}
+
+bool resident_spawn_darwin(struct resident_launch *launch,
+                           char *const argv[], char *const envp[],
+                           struct resident_receipt *receipt,
+                           char *error, size_t error_size)
+{
+    fsignatures_t signature = {0};
+    char locator[PATH_MAX];
+    if (!rl_mac_prepare_image(launch, &signature, locator, error, error_size))
+        return false;
 
     int ipc[2] = {-1, -1};
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ipc) != 0) {
+    if (!platform_socket_pair(ipc)) {
         rl_mac_fail(error, error_size, "IPC channel creation failed");
         return false;
     }
