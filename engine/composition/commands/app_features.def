@@ -104,7 +104,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_zpay_inspect)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.qr.show", "app.qr", "", "Show a payload as a native QR window",
+    "app.qr.show", "app.qr", "", "Show your text or payment link as a QR code in a window.",
     "Launches a portable C QR window through the warm same-binary presentation "
     "host, retaining the detached reviewed child as a portable fallback. The "
     "bounded payload crosses only length-framed local IPC or framed stdin, "
@@ -159,7 +159,7 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "app.presentation.status", "app.presentation", "",
-    "Show canonical node facts in a native C23 status card",
+    "Show your node's status in a window using facts from the node.",
     "Reads the target node's canonical status, full health projection, wallet "
     "backup snapshot, and bounded ZCODE worker-capacity snapshot, then builds "
     "one closed renderer-neutral model. Every row is labeled NODE FACT. The "

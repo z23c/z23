@@ -53,7 +53,7 @@ ZCL_COMMAND_BRANCH("metaverse.agent", "metaverse",
 
 ZCL_COMMAND_READY_READ(
     "metaverse.agent.status", "metaverse.agent", "",
-    "What confinement the agent broker actually achieved",
+    "Show the safety restrictions recorded for the agent.",
     "The confined-agent broker's recorded state for one broker directory: the "
     "broker and agent pids, the socket, the SO_PEERCRED identity the broker "
     "accepted, the grant's id and fingerprint (never the grant itself), and the "
@@ -481,7 +481,7 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_READ(
     "metaverse.build.status", "metaverse.build", "",
-    "Read one durable build and its ordered actions",
+    "Show a saved build's progress and its steps in order.",
     "Opens node.db strictly read-only and returns the job lifecycle plus its "
     "bounded, sequence-ordered immutable actions, named outcomes, worker "
     "bindings, output roots, and last errors.",
