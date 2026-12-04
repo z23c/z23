@@ -7072,11 +7072,12 @@ static int gpt_check_calls(bool ran, const char *calls, const char *model,
                            bool edited)
 {
     int failures = 0;
+    char model_arg[128];
+    (void)snprintf(model_arg, sizeof(model_arg), "\n-m\n%s\n", model);
     EN_CHECK("the fake codex was launched", ran);
     EN_CHECK("codex got exec, its model, the low effort and workspace-write",
              ran && strncmp(calls, "exec\n-C\n", 8) == 0 &&
-             strstr(calls, "\n-m\n") != NULL &&
-             strstr(calls, model) != NULL &&
+             strstr(calls, model_arg) != NULL &&
              strstr(calls, "model_reasoning_effort=\"low\"\n") != NULL &&
              strstr(calls, "workspace-write\n") != NULL);
     EN_CHECK("the edit landed in the worktree", edited);
@@ -7139,6 +7140,42 @@ static int case_gpt_dispatch_e2e(void)
         failures += gpt_check_receipt(receipt, ledger, ids[i]);
     }
     return failures;
+}
+
+static int case_gpt_62_sol_registry(void)
+{
+    int failures = 0;
+    const struct engine_vendor *v = engine_by_id("gpt-6.2-sol");
+    EN_CHECK("gpt-6.2-sol resolves", v != NULL);
+    if (v) {
+        EN_CHECK("gpt-6.2-sol pins the Codex model",
+                 v->default_model && strcmp(v->default_model, "gpt-6.2-sol") == 0);
+        EN_CHECK("gpt-6.2-sol is a subscription CLI",
+                 v->program && strcmp(v->program, "codex") == 0 &&
+                 v->wire == ENGINE_WIRE_LOCAL_CLI && !engine_needs_key(v));
+        EN_CHECK("gpt-6.2-sol requires spend consent and is opt-in",
+                 v->costs_money && !v->is_default);
+    }
+    const char *const argv[] = { ENGINE_UNIT_BIN, "--list", NULL };
+    char output[8192];
+    EN_CHECK("engine-unit --list describes gpt-6.2-sol as SPENDS",
+             engine_test_run_unit(NULL, argv, output, sizeof(output), NULL) == 0 &&
+             strstr(output, "\n  gpt-6.2-sol OpenAI GPT-6.2 Sol "
+                            "(installed agent CLI, subscription auth, low effort) SPENDS\n"));
+    return failures;
+}
+
+static int case_gpt_62_sol_dispatch(void)
+{
+    char calls[4096], receipt[8192], ledger[2048], envd[65536];
+    bool edited = false;
+    const bool ran = gpt_dispatch_run("gpt-6.2-sol", calls, sizeof(calls),
+                                     receipt, sizeof(receipt), ledger,
+                                     sizeof(ledger), envd, sizeof(envd),
+                                     &edited);
+    return gpt_check_calls(ran, calls, "gpt-6.2-sol", edited) +
+           gpt_check_env(ran, envd) +
+           gpt_check_receipt(receipt, ledger, "gpt-6.2-sol");
 }
 #endif
 
@@ -7262,6 +7299,8 @@ int test_engine(void)
     failures += case_engine_unit_scrub_env_e2e();
     failures += case_engine_unit_codex_review_e2e();
     failures += case_claude_ledger_row_e2e();
+    failures += case_gpt_62_sol_registry();
+    failures += case_gpt_62_sol_dispatch();
     failures += case_gpt_dispatch_e2e();
 #endif
     failures += case_review_findings_not_verdict();

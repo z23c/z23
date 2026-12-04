@@ -419,6 +419,21 @@ static const struct engine_vendor k_engine_vendors[] = {
         .costs_money   = false,
         .max_retries   = 0,
     },
+    {
+        .id            = "gpt-6.2-sol",
+        .display       = "OpenAI GPT-6.2 Sol (installed agent CLI, subscription auth, low effort)",
+        .url           = NULL,
+        .default_model = "gpt-6.2-sol",
+        .program       = "codex",
+        .start_argv    = k_gpt_cli_start_argv,
+        .report_start_argv = k_gpt_cli_report_argv,
+        .cli_prompt    = ENGINE_CLI_PROMPT_ARG,
+        .report_format = ENGINE_CLI_OUTPUT_CODEX_LAST_MESSAGE,
+        .wire          = ENGINE_WIRE_LOCAL_CLI,
+        .delivery      = ENGINE_DELIVERS_EDITS,
+        .costs_money   = true,
+        .max_retries   = 1,
+    },
 };
 
 static const size_t k_engine_count =
