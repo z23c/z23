@@ -62,9 +62,9 @@ job_result_t proof_validate_upstream_verdict_refuse(
 {
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "height=%d script_validate_log ok=%d is outside canonical "
-             "{0,1}; proof validation holds until script validation "
-             "re-publishes an exact typed verdict",
+             "height=%d script_validate_log ok=%d is not a valid result "
+             "(expected 0 or 1); proof validation is paused. Re-run "
+             "script_validate for the selected block to replace this record",
              height, verdict);
     if (!ctx)
         return JOB_FATAL;
@@ -91,7 +91,8 @@ job_result_t proof_validate_upstream_evidence_refuse(
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
              "height=%d script_validate_log success evidence=%s, expected=%s; "
-             "proof validation holds instead of crossing validation profiles",
+             "proof validation is paused. Resume the matching offline "
+             "producer or replay script_validate",
              height, mint_validation_evidence_status(got),
              mint_validation_evidence_status(expected));
     if (!ctx || !blocker_init(&ctx->blocker,

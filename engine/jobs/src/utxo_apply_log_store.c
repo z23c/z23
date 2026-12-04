@@ -21,7 +21,7 @@ static bool add_column_if_missing(sqlite3 *db, const char *alter_sql)
         return true;
     bool dup = err && strstr(err, "duplicate column name") != NULL;
     if (!dup)
-        LOG_WARN("utxo_apply", "[utxo_apply] schema alter failed: %s",
+        LOG_WARN("utxo_apply", "[utxo_apply] Cannot update the application log format; check database access and free disk space: %s",
                  err ? err : "(no message)");
     if (err) sqlite3_free(err);
     return dup;
@@ -44,7 +44,7 @@ bool utxo_apply_log_ensure_schema(sqlite3 *db)
         ")";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("utxo_apply", "[utxo_apply] schema ensure failed: %s", err ? err : "(no message)");
+        LOG_WARN("utxo_apply", "[utxo_apply] Cannot create the application log; check database access and free disk space: %s", err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
     }
@@ -66,7 +66,7 @@ bool utxo_apply_log_ensure_schema(sqlite3 *db)
             "CREATE INDEX IF NOT EXISTS idx_utxo_apply_log_ok0 "
             "  ON utxo_apply_log(height) WHERE ok = 0",
             NULL, NULL, &ierr) != SQLITE_OK)
-        LOG_WARN("utxo_apply", "[utxo_apply] ok=0 index create failed: %s",
+        LOG_WARN("utxo_apply", "[utxo_apply] ok=0 index create failed; log inspection may be slower. Check database access and free disk space: %s",
                  ierr ? ierr : "(no message)");
     if (ierr) sqlite3_free(ierr);
     bool ok = stage_row_itag_backfill(db, "utxo_apply_log");
@@ -131,7 +131,7 @@ bool utxo_apply_log_insert(sqlite3 *db, int height, const char *status, bool ok,
         "VALUES (?,?,?,?,?,?,?,?,?,?)",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
-        LOG_WARN("utxo_apply", "[utxo_apply] prepare insert failed: %s", sqlite3_errmsg(db));
+        LOG_WARN("utxo_apply", "[utxo_apply] Cannot prepare to save the application log record; check the database error below: %s", sqlite3_errmsg(db));
         return false;
     }
     sqlite3_bind_int64(stmt, 1, (sqlite3_int64)height);
@@ -153,7 +153,7 @@ bool utxo_apply_log_insert(sqlite3 *db, int height, const char *status, bool ok,
     rc = sqlite3_step(stmt);  // raw-sql-ok:progress-kv-kernel-store
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
-        LOG_WARN("utxo_apply", "[utxo_apply] insert height=%d rc=%d", height, rc);
+        LOG_WARN("utxo_apply", "[utxo_apply] Cannot save the application log record: height=%d rc=%d; check database access and free disk space", height, rc);
         return false;
     }
     /* Runs under the caller's progress-store write lock (stage_run_once / the

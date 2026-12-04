@@ -72,7 +72,7 @@ void stage_log_rows_seed(struct sqlite3 *db, const char *table)
     char sql[128];
     int n = snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s", e->table);
     if (n <= 0 || n >= (int)sizeof(sql)) {
-        LOG_WARN("stage_log_rows", "seed: sql overflow for %s", e->table);
+        LOG_WARN("stage_log_rows", "Cannot count stored job records: query for %s is too long; report this software error", e->table);
         return;
     }
 
@@ -83,7 +83,7 @@ void stage_log_rows_seed(struct sqlite3 *db, const char *table)
         if (sqlite3_step(st) == SQLITE_ROW)  // raw-sql-ok:progress-kv-kernel-store
             count = sqlite3_column_int64(st, 0);
     } else {
-        LOG_WARN("stage_log_rows", "seed: prepare failed for %s: %s",
+        LOG_WARN("stage_log_rows", "Cannot count stored job records for %s; check the database error below before retrying: %s",
                  e->table, sqlite3_errmsg(db));
     }
     sqlite3_finalize(st);
