@@ -343,13 +343,16 @@ int vcs_tree_capture_into(const char *scan_root, const char *object_store_root,
 {
     if (!scan_root || !scan_root[0] || !object_store_root ||
         !object_store_root[0] || !out_tree_hash)
-        LOG_ERR("vcs", "null arg to tree_capture_into");
+        LOG_ERR("vcs", "Source capture needs source and storage directory paths "
+                "and a result buffer. Provide them, then retry.");
     if (!vcs_object_store_init(scan_root) ||
         !vcs_object_store_init(object_store_root))
-        LOG_ERR("vcs", "source object store init failed");
+        LOG_ERR("vcs", "Source capture could not prepare object storage. "
+                "Check both directory paths, write permissions and free space.");
     struct vcs_index *idx = vcs_index_open(scan_root);
     if (!idx)
-        LOG_ERR("vcs", "source index open failed");
+        LOG_ERR("vcs", "Source capture could not open the source index. "
+                "Check that the source directory is accessible and writable.");
     int result = tree_capture_from(scan_root, idx, object_store_root,
                                    out_tree_hash);
     vcs_index_close(idx);

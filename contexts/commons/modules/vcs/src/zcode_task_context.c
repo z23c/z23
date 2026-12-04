@@ -17,20 +17,25 @@ const char *vcs_zcode_task_context_error_string(
     case VCS_ZCODE_TASK_CONTEXT_OK: return "ok";
     case VCS_ZCODE_TASK_CONTEXT_NULL: return "null argument";
     case VCS_ZCODE_TASK_CONTEXT_TASK_WIRE:
-        return "task wire does not parse";
+        return "The task data could not be read. Request a fresh task package "
+               "from its publisher.";
     case VCS_ZCODE_TASK_CONTEXT_TASK_EXPIRED:
         return "task fails validation at the given time (expired or not "
                "yet valid)";
     case VCS_ZCODE_TASK_CONTEXT_GOAL:
         return "goal bytes are malformed or do not hash to task.goal_root";
     case VCS_ZCODE_TASK_CONTEXT_POLICY_WIRE:
-        return "proof policy wire does not parse";
+        return "The task's proof requirements could not be read. Request a "
+               "fresh task package from its publisher.";
     case VCS_ZCODE_TASK_CONTEXT_POLICY_MISMATCH:
         return "proof policy roots somewhere other than "
                "task.proof_policy_root";
     case VCS_ZCODE_TASK_CONTEXT_MANIFEST:
-        return "package is not the fixed three-file task-context carrier";
-    case VCS_ZCODE_TASK_CONTEXT_STORE: return "package store refused";
+        return "The task package is invalid or does not have the required "
+               "three-file layout. Request a fresh task package from its publisher.";
+    case VCS_ZCODE_TASK_CONTEXT_STORE:
+        return "The task package could not be read or saved. Check that its "
+               "local storage is accessible and has free space, then retry.";
     case VCS_ZCODE_TASK_CONTEXT_TASK_MISMATCH:
         return "context proves a different task than the expected root";
     }

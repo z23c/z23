@@ -481,7 +481,8 @@ static bool store_paths(const char *datadir, char directory[1400],
 {
   if (!datadir || !datadir[0]) {
     (void)store_error(error, error_capacity, VCS_ZCODE_DHT_RECORD_STORE_IO,
-                      "record store datadir is missing");
+                      "No data directory was provided for discovery records. "
+                      "Choose a data directory, then retry.");
     return false;
   }
   char zcode[1300];
@@ -489,7 +490,8 @@ static bool store_paths(const char *datadir, char directory[1400],
   if (n <= 0 || (size_t)n >= sizeof(zcode) ||
       !platform_private_directory_ensure(zcode)) {
     (void)store_error(error, error_capacity, VCS_ZCODE_DHT_RECORD_STORE_IO,
-                      "cannot create zcode directory");
+                      "The zcode storage directory could not be prepared. "
+                      "Check the data directory's path, permissions and free space.");
     return false;
   }
   n = snprintf(directory, 1400, "%s/%s", datadir,
@@ -497,14 +499,16 @@ static bool store_paths(const char *datadir, char directory[1400],
   if (n <= 0 || n >= 1400 ||
       !platform_private_directory_ensure(directory)) {
     (void)store_error(error, error_capacity, VCS_ZCODE_DHT_RECORD_STORE_IO,
-                      "cannot create DHT record directory");
+                      "The discovery record directory could not be prepared. "
+                      "Check the data directory's path, permissions and free space.");
     return false;
   }
   n = snprintf(path, 1500, "%s/%s", datadir,
                VCS_ZCODE_DHT_RECORD_STORE_FILE);
   if (n <= 0 || n >= 1500) {
     (void)store_error(error, error_capacity, VCS_ZCODE_DHT_RECORD_STORE_IO,
-                      "DHT record path too long");
+                      "The discovery record path is too long. "
+                      "Choose a shorter data directory path, then retry.");
     return false;
   }
   return true;
