@@ -663,7 +663,9 @@ void pv_lookahead_stop(void)
     pvla_reset_locked();
     pthread_mutex_unlock(&g_mu);
     LOG_INFO("pv_lookahead",
-             "[pv_lookahead] stopped (hits=%llu misses=%llu)",
+             "[pv_lookahead] Background proof checks have stopped "
+             "(hits=%llu misses=%llu). Hits count reused block results; "
+             "misses count cache lookups without a ready result.",
              (unsigned long long)atomic_load(&g_hit_total),
              (unsigned long long)atomic_load(&g_miss_total));
 }

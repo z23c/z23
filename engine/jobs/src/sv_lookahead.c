@@ -381,7 +381,9 @@ void sv_lookahead_stop(void)
     g_n_threads = 0;
     svla_reset_locked();
     pthread_mutex_unlock(&g_mu);
-    LOG_INFO("sv_lookahead", "[sv_lookahead] stopped (hits=%llu misses=%llu)",
+    LOG_INFO("sv_lookahead", "[sv_lookahead] Background script checks have stopped "
+             "(hits=%llu misses=%llu). Hits count reused block results; "
+             "misses count cache lookups without a ready result.",
              (unsigned long long)atomic_load(&g_hit_total),
              (unsigned long long)atomic_load(&g_miss_total));
 }

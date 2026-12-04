@@ -50,7 +50,8 @@ static bool log_row_parent_match(sqlite3 *db, int height,
             "SELECT parent_hash FROM header_admit_log WHERE height=?",
             -1, &st, NULL) != SQLITE_OK) {
         LOG_WARN("header_admit",
-                 "[header_admit] forward-parent prepare failed: %s",
+                 "[header_admit] Cannot prepare the saved parent-block lookup "
+                 "for header sync. If this persists, check the database error: %s",
                  sqlite3_errmsg(db));
         return false;
     }
@@ -64,7 +65,8 @@ static bool log_row_parent_match(sqlite3 *db, int height,
             memcmp(blob, expected_parent->data, 32) == 0;
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("header_admit",
-                 "[header_admit] forward-parent step failed rc=%d: %s",
+                 "[header_admit] Cannot read the saved parent block for header "
+                 "sync. If this persists, check the database error rc=%d: %s",
                  rc, sqlite3_errmsg(db));
         sqlite3_finalize(st);
         return false;
@@ -87,7 +89,8 @@ static bool log_row_hash_match(sqlite3 *db, int height,
             "SELECT hash FROM header_admit_log WHERE height=?",
             -1, &st, NULL) != SQLITE_OK) {
         LOG_WARN("header_admit",
-                 "[header_admit] replay-parent prepare failed: %s",
+                 "[header_admit] Cannot prepare the saved block-hash lookup "
+                 "for replay. If this persists, check the database error: %s",
                  sqlite3_errmsg(db));
         return false;
     }
@@ -101,7 +104,8 @@ static bool log_row_hash_match(sqlite3 *db, int height,
             memcmp(blob, expected_hash->data, 32) == 0;
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("header_admit",
-                 "[header_admit] replay-parent step failed rc=%d: %s",
+                 "[header_admit] Cannot read the saved block hash for replay. "
+                 "If this persists, check the database error rc=%d: %s",
                  rc, sqlite3_errmsg(db));
         sqlite3_finalize(st);
         return false;
