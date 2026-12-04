@@ -10,12 +10,12 @@
 const char *ztoml_err_str(ztoml_err e) {
   switch (e) {
   case ZTOML_OK: return "ok";
-  case ZTOML_ERR_ARG: return "invalid argument";
-  case ZTOML_ERR_RANGE: return "bound exceeded";
-  case ZTOML_ERR_SYNTAX: return "syntax error";
-  case ZTOML_ERR_BADVALUE: return "invalid value";
+  case ZTOML_ERR_ARG: return "Required information for reading this TOML document is missing.";
+  case ZTOML_ERR_RANGE: return "This TOML document exceeds a supported size or nesting limit.";
+  case ZTOML_ERR_SYNTAX: return "This TOML document contains formatting that could not be read.";
+  case ZTOML_ERR_BADVALUE: return "This TOML number is outside the supported range.";
   }
-  return "unknown error";
+  return "An unrecognized TOML error occurred.";
 }
 
 static ztoml_err ztoml__fail(ztoml *t, ztoml_err e, size_t off) {

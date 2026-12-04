@@ -172,15 +172,15 @@ const char *zcsv_status_str(zcsv_status st) {
   case ZCSV_OK:
     return "ok";
   case ZCSV_ERR_FIELD_TOO_LONG:
-    return "row exceeded row-data scratch bound";
+    return "This CSV row is too long for the available space.";
   case ZCSV_ERR_TOO_MANY_FIELDS:
-    return "row exceeded field-count scratch bound";
+    return "This CSV row has more fields than the available space allows.";
   case ZCSV_ERR_STRAY_QUOTE:
-    return "stray quote outside a quoted field";
+    return "Quotes in this CSV field are misplaced. Check the field's opening and closing quotes.";
   case ZCSV_ERR_UNTERMINATED:
-    return "unterminated quoted field";
+    return "A quoted CSV field is missing its closing quote.";
   }
-  return "unknown";
+  return "An unrecognized CSV error occurred.";
 }
 
 size_t zcsv_header_index(const zcsv_field *header, size_t nfields,

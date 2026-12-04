@@ -7,10 +7,10 @@
 const char *zpath_err_str(zpath_err e) {
   switch (e) {
   case ZPATH_OK: return "ok";
-  case ZPATH_ERR_ARG: return "invalid argument";
-  case ZPATH_ERR_RANGE: return "bound exceeded";
+  case ZPATH_ERR_ARG: return "A required path was not provided.";
+  case ZPATH_ERR_RANGE: return "This path is longer than the supported limit.";
   }
-  return "unknown error";
+  return "An unrecognized path error occurred.";
 }
 
 /* Length of s, or SIZE_MAX when s is NULL or longer than ZPATH_MAX. */
