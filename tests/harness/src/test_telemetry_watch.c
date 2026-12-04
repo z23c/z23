@@ -343,6 +343,74 @@ static int check_diff_ignores_the_sample_clock(void)
     return failures;
 }
 
+static int check_diff_missing_table(struct telemetry_domain_schema *schema,
+                                    const void *a, const void *b,
+                                    struct telemetry_watch_record *rec)
+{
+    int failures = 0;
+    struct telemetry_leaf *leaf = (struct telemetry_leaf *)schema->leaves;
+    leaf->value_off = 0;
+    leaf->meta_off = 1;
+    TW_CHECK("[watch] a misaligned metadata offset is skipped",
+             telemetry_watch_diff(schema, a, b, rec) == 0 && rec->changed_truncated);
+    schema->leaves = NULL;
+    TW_CHECK("[watch] a missing leaf table is reported",
+             telemetry_watch_diff(schema, a, b, rec) == 0 && rec->changed_truncated);
+    schema->leaves = leaf;
+    schema->leaf_count = SIZE_MAX;
+    TW_CHECK("[watch] an overflowing descriptor count is refused before walking",
+             telemetry_watch_diff(schema, a, b, rec) == 0 && rec->changed_truncated);
+    return failures;
+}
+
+static int check_diff_invalid_descriptors(void)
+{
+    int failures = 0;
+    struct tw_snapshot { int64_t value; struct telemetry_leaf_meta meta; };
+    struct tw_snapshot a = {.meta.presence = TELEMETRY_PRESENT};
+    struct tw_snapshot b = {.value = 1, .meta.presence = TELEMETRY_PRESENT};
+    char key[TELEMETRY_WATCH_FIELD_MAX + 1];
+    memset(key, 'k', sizeof key - 1);
+    key[sizeof key - 1] = '\0';
+    struct telemetry_leaf leaf = {
+        .group = "values", .key = key, .ctype = TLC_I64,
+        .value_off = offsetof(struct tw_snapshot, value),
+        .meta_off = offsetof(struct tw_snapshot, meta),
+    };
+    struct telemetry_domain_schema schema = {
+        .snapshot_size = sizeof a, .leaves = &leaf, .leaf_count = 1,
+    };
+    struct telemetry_watch_record rec = {0};
+    TW_CHECK("[watch] a shortened key reports truncation",
+             telemetry_watch_diff(&schema, &a, &b, &rec) == 1 &&
+             rec.changed_count == 1 && rec.changed_truncated &&
+             strlen(rec.changed_fields[0]) == TELEMETRY_WATCH_FIELD_MAX - 1);
+    leaf.key = NULL;
+    TW_CHECK("[watch] a missing key is skipped and reported",
+             telemetry_watch_diff(&schema, &a, &b, &rec) == 0 && rec.changed_truncated);
+    leaf.key = "value";
+    leaf.group = "";
+    TW_CHECK("[watch] an empty group is skipped and reported",
+             telemetry_watch_diff(&schema, &a, &b, &rec) == 0 && rec.changed_truncated);
+    leaf.group = "values";
+    leaf.value_off = SIZE_MAX;
+    TW_CHECK("[watch] an overflowing value offset is skipped",
+             telemetry_watch_diff(&schema, &a, &b, &rec) == 0 && rec.changed_truncated);
+    failures += check_diff_missing_table(&schema, &a, &b, &rec);
+    return failures;
+}
+
+static int check_maximum_cursor(void)
+{
+    int failures = 0;
+    telemetry_watch_restart();
+    struct telemetry_watch_batch batch;
+    TW_CHECK("[watch] maximum cursor is safely reported ahead",
+             telemetry_watch_read(UINT64_MAX, 0, 1, &batch) &&
+             batch.since_ahead && batch.count == 0 && !batch.gap);
+    return failures;
+}
+
 /* ── 6: the batch is bounded BEFORE it is built ───────────────────────── */
 
 /* Drive the real leaf and measure what it produced. An over-budget reply is
@@ -609,6 +677,8 @@ int test_telemetry_watch(void)
     failures += check_overrun_ring_reports_the_gap();
     failures += check_epoch_changes_across_restart();
     failures += check_diff_ignores_the_sample_clock();
+    failures += check_diff_invalid_descriptors();
+    failures += check_maximum_cursor();
     failures += check_reply_fits_its_budget();
     failures += check_coverage_is_declared();
     for (unsigned mode = 0; mode < 4; mode++) failures += check_sampling_ownership(mode);

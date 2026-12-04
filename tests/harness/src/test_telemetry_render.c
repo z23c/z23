@@ -1060,6 +1060,109 @@ static int check_truncation_is_visible_at_every_tier(void)
     return failures;
 }
 
+static int check_descriptor_input_guards(void)
+{
+    int failures = 0;
+    struct tr_text_snapshot snap = {0};
+    struct telemetry_domain_schema bad = k_text_schema;
+    struct telemetry_domain_verdict verdict;
+    bad.leaves = NULL;
+    TR_CHECK("[render] missing leaf table refused",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    bad = k_text_schema;
+    bad.groups = NULL;
+    TR_CHECK("[render] missing group table refused",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    bad = k_text_schema;
+    bad.leaf_count = SIZE_MAX;
+    TR_CHECK("[render] overflowing table size refused before walking",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    bad = k_text_schema;
+    bad.domain = NULL;
+    TR_CHECK("[render] NULL domain refused",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    bad.domain = "";
+    TR_CHECK("[render] empty domain refused",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    struct telemetry_leaf leaf = k_text_leaves[0];
+    bad = k_text_schema;
+    bad.leaves = &leaf;
+    leaf.key = NULL;
+    TR_CHECK("[render] NULL leaf key refused",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    leaf = k_text_leaves[0];
+    leaf.meta_off = 1;
+    TR_CHECK("[render] unaligned metadata refused",
+             !telemetry_evaluate(&bad, &snap, &verdict));
+    alignas(struct telemetry_leaf_meta) unsigned char storage[sizeof snap + 1] = {0};
+    struct json_value doc;
+    json_init(&doc);
+    TR_CHECK("[render] unaligned snapshot base refused by render",
+             !telemetry_render(&k_text_schema, storage + 1, TLV_FULL, NULL, &doc));
+    TR_CHECK("[render] unaligned snapshot base refused by evaluate",
+             !telemetry_evaluate(&k_text_schema, storage + 1, &verdict));
+    json_free(&doc);
+    return failures;
+}
+
+static int check_text_capacity_edges(void)
+{
+    int failures = 0;
+    char buf[2] = {'x', 'y'};
+    struct telemetry_leaf_meta meta = {0};
+    telemetry_set_text_impl(buf, 0, &meta, "abc", TELEMETRY_SRC_CONFIG);
+    TR_CHECK("[render] zero capacity leaves output untouched", buf[0] == 'x');
+    telemetry_set_text_impl(NULL, 1, &meta, "abc", TELEMETRY_SRC_CONFIG);
+    telemetry_set_text_impl(buf, sizeof buf, NULL, "abc", TELEMETRY_SRC_CONFIG);
+    TR_CHECK("[render] NULL metadata leaves output untouched", buf[0] == 'x');
+    telemetry_set_text_impl(buf, 1, &meta, "a", TELEMETRY_SRC_CONFIG);
+    TR_CHECK("[render] one byte capacity terminates and reports truncation",
+             buf[0] == '\0' && buf[1] == 'y' && meta.presence == TELEMETRY_TRUNCATED);
+    telemetry_set_text_impl(buf, sizeof buf, &meta, "", TELEMETRY_SRC_CONFIG);
+    TR_CHECK("[render] empty text is a present value", meta.presence == TELEMETRY_PRESENT);
+    return failures;
+}
+
+static int check_reply_argument_edges(void)
+{
+    int failures = 0;
+    struct tr_text_snapshot snap = {0};
+    struct json_value doc;
+    json_init(&doc);
+    struct telemetry_reply_fit fit;
+    TR_CHECK("[reply] NULL schema refused",
+             !telemetry_reply_render_fitting(NULL, &snap, TLV_FULL, 0, &doc, &fit));
+    TR_CHECK("[reply] NULL snapshot refused",
+             !telemetry_reply_render_fitting(&k_text_schema, NULL, TLV_FULL, 0, &doc, &fit));
+    TR_CHECK("[reply] NULL document refused",
+             !telemetry_reply_render_fitting(&k_text_schema, &snap, TLV_FULL, 0, NULL, &fit));
+    TR_CHECK("[reply] NULL fit refused",
+             !telemetry_reply_render_fitting(&k_text_schema, &snap, TLV_FULL, 0, &doc, NULL));
+    bool ok = telemetry_reply_render_fitting(&k_text_schema, &snap, TLV_FULL, 0, &doc, &fit);
+    TR_CHECK("[reply] zero frame reports measured overflow", ok && !fit.fits && fit.bytes > 0);
+    ok = telemetry_reply_render_fitting(&k_text_schema, &snap, TLV_FULL, SIZE_MAX, &doc, &fit);
+    TR_CHECK("[reply] maximum frame fits without arithmetic wrap", ok && fit.fits);
+    json_free(&doc);
+    return failures;
+}
+
+static int check_legacy_reason_capacity(void)
+{
+    int failures = 0;
+    struct tr_text_snapshot snap = {0};
+    char domain[256];
+    memset(domain, 'd', sizeof domain - 1);
+    domain[sizeof domain - 1] = '\0';
+    struct telemetry_domain_schema schema = k_text_schema;
+    schema.domain = domain;
+    struct json_value doc;
+    json_init(&doc);
+    TR_CHECK("[render] overflowing fallback reason fails instead of publishing truncation",
+             !telemetry_render(&schema, &snap, TLV_FULL, NULL, &doc));
+    json_free(&doc);
+    return failures;
+}
+
 int test_telemetry_render(void)
 {
     int failures = 0;
@@ -1079,6 +1182,10 @@ int test_telemetry_render(void)
     failures += check_view_parse();
     failures += check_group_filter();
     failures += check_text_setter();
+    failures += check_descriptor_input_guards();
+    failures += check_text_capacity_edges();
+    failures += check_legacy_reason_capacity();
+    failures += check_reply_argument_edges();
     printf("=== telemetry_render: %d failures ===\n", failures);
     return failures;
 }

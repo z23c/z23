@@ -114,6 +114,10 @@ uint64_t telemetry_watch_publish(const struct telemetry_watch_record *rec)
     pthread_mutex_lock(&g_lock);
     if (g_epoch == 0)
         watch_mint_epoch_locked();
+    if (g_seq == UINT64_MAX) {
+        pthread_mutex_unlock(&g_lock);
+        LOG_RETURN(0, "telemetry_watch", "publish: sequence exhausted");
+    }
     g_seq++;
     struct telemetry_watch_record *slot =
         &g_ring[(size_t)((g_seq - 1) % TELEMETRY_WATCH_RING_CAP)];
@@ -147,6 +151,30 @@ static const char *watch_reason(const struct telemetry_watch_batch *b)
     if (b->count == 0)
         return "no_change_recorded_after_this_sequence";
     return "every_change_after_this_sequence_delivered";
+}
+
+static uint64_t watch_first_locked(uint64_t effective,
+                                   struct telemetry_watch_batch *out)
+{
+    uint64_t first = effective < g_seq ? effective + 1u : 0u;
+    if (first != 0 && g_held > 0 && first < out->oldest_sequence) {
+        out->gap = true;
+        out->dropped_count = out->oldest_sequence - first;
+        out->lost_from = first;
+        out->lost_until = out->oldest_sequence;
+        first = out->oldest_sequence;
+    }
+    return first;
+}
+
+static void watch_copy_locked(uint64_t first, size_t max_records,
+                               struct telemetry_watch_batch *out)
+{
+    for (uint64_t s = first; s != 0 && s <= g_seq && out->count < max_records; s++) {
+        out->records[out->count] =
+            g_ring[(size_t)((s - 1) % TELEMETRY_WATCH_RING_CAP)];
+        out->count++;
+    }
 }
 
 bool telemetry_watch_read(uint64_t since, uint64_t since_epoch,
@@ -190,22 +218,9 @@ bool telemetry_watch_read(uint64_t since, uint64_t since_epoch,
         effective = g_seq;
     }
 
-    uint64_t first = effective + 1u;
-    if (g_held > 0 && first < out->oldest_sequence) {
-        out->gap = true;
-        out->dropped_count = out->oldest_sequence - first;
-        /* [lost_from, lost_until) is the hole. lost_until is the first
-         * sequence still held, which is where the batch resumes. */
-        out->lost_from = first;
-        out->lost_until = out->oldest_sequence;
-        first = out->oldest_sequence;
-    }
+    uint64_t first = watch_first_locked(effective, out);
 
-    for (uint64_t s = first; s <= g_seq && out->count < max_records; s++) {
-        out->records[out->count] =
-            g_ring[(size_t)((s - 1) % TELEMETRY_WATCH_RING_CAP)];
-        out->count++;
-    }
+    watch_copy_locked(first, max_records, out);
 
     if (out->count > 0) {
         out->next_since = out->records[out->count - 1].sequence;
@@ -261,6 +276,44 @@ static bool watch_leaf_changed(const struct telemetry_leaf *lf,
     return false;
 }
 
+/* Descriptors are normally generated, but the public diff accepts a schema
+ * from its caller. Reject malformed rows before using either offset. */
+static size_t watch_leaf_width(const struct telemetry_leaf *lf)
+{
+    if (!lf->group || !lf->group[0] || !lf->key || !lf->key[0])
+        return 0;
+    switch (lf->ctype) {
+    case TLC_I64: return sizeof(int64_t);
+    case TLC_BOOL: return sizeof(bool);
+    case TLC_TEXT: return TELEMETRY_TEXT_MAX;
+    }
+    return 0;
+}
+
+static bool watch_leaf_valid(const struct telemetry_domain_schema *schema,
+                             const struct telemetry_leaf *lf,
+                             const void *prev, const void *cur)
+{
+    size_t width = watch_leaf_width(lf);
+    if (!width)
+        return false;
+    if (lf->value_off > schema->snapshot_size ||
+        width > schema->snapshot_size - lf->value_off ||
+        lf->meta_off > schema->snapshot_size ||
+        sizeof(struct telemetry_leaf_meta) > schema->snapshot_size - lf->meta_off)
+        return false;
+    size_t align = alignof(struct telemetry_leaf_meta);
+    return lf->meta_off % align == 0 && (uintptr_t)prev % align == 0 &&
+           (uintptr_t)cur % align == 0;
+}
+
+static bool watch_diff_table_fits(const struct telemetry_domain_schema *schema)
+{
+    return !(schema->leaf_count && !schema->leaves) &&
+           schema->leaf_count <= UINT32_MAX &&
+           schema->leaf_count <= SIZE_MAX / sizeof *schema->leaves;
+}
+
 size_t telemetry_watch_diff(const struct telemetry_domain_schema *schema,
                             const void *prev, const void *cur,
                             struct telemetry_watch_record *rec)
@@ -273,8 +326,17 @@ size_t telemetry_watch_diff(const struct telemetry_domain_schema *schema,
     rec->changed_truncated = false;
     memset(rec->changed_fields, 0, sizeof rec->changed_fields);
 
+    if (!watch_diff_table_fits(schema)) {
+        rec->changed_truncated = true;
+        return 0;
+    }
+
     for (size_t i = 0; i < schema->leaf_count; i++) {
         const struct telemetry_leaf *lf = &schema->leaves[i];
+        if (!watch_leaf_valid(schema, lf, prev, cur)) {
+            rec->changed_truncated = true;
+            continue;
+        }
         if (strcmp(lf->group, TELEMETRY_WATCH_SELF_GROUP) == 0)
             continue; /* describes the sample, not the node — see the header */
         if (!watch_leaf_changed(lf, prev, cur))
@@ -283,8 +345,10 @@ size_t telemetry_watch_diff(const struct telemetry_domain_schema *schema,
         if (rec->changed_count < TELEMETRY_WATCH_FIELDS_MAX) {
             char *dst = rec->changed_fields[rec->changed_count];
             size_t n = strlen(lf->key);
-            if (n >= TELEMETRY_WATCH_FIELD_MAX)
+            if (n >= TELEMETRY_WATCH_FIELD_MAX) {
                 n = TELEMETRY_WATCH_FIELD_MAX - 1;
+                rec->changed_truncated = true;
+            }
             memcpy(dst, lf->key, n);
             dst[n] = '\0';
             rec->changed_count++;

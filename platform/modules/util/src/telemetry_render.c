@@ -191,11 +191,44 @@ static size_t leaf_width(enum telemetry_ctype c)
 /* Every offset the render walk will dereference, proved inside snapshot_size
  * before anything is read. Subtraction rather than addition so a hostile or
  * corrupt offset cannot wrap. */
+static bool render_tables_fit(const struct telemetry_domain_schema *s)
+{
+    if ((s->leaf_count && !s->leaves) || (s->group_count && !s->groups))
+        LOG_FAIL("telemetry_render", "descriptor table is NULL");
+    if (s->leaf_count > SIZE_MAX / sizeof *s->leaves ||
+        s->group_count > SIZE_MAX / sizeof *s->groups)
+        LOG_FAIL("telemetry_render", "descriptor count overflows table size");
+    return true;
+}
+
+static bool render_schema_shape(const struct telemetry_domain_schema *s)
+{
+    if (!s->domain || !s->domain[0] || !s->schema_id || !s->schema_id[0])
+        LOG_FAIL("telemetry_render", "domain and schema id required");
+    if (!render_tables_fit(s))
+        return false;
+    for (size_t i = 0; i < s->group_count; i++) {
+        if (!s->groups[i].name || !s->groups[i].name[0])
+            LOG_FAIL("telemetry_render", "group name required");
+    }
+    return true;
+}
+
+static bool render_leaf_named(const struct telemetry_leaf *lf)
+{
+    return lf->group && lf->group[0] && lf->key && lf->key[0] &&
+           lf->path && lf->path[0];
+}
+
 static bool prove_offsets(const struct telemetry_domain_schema *s)
 {
+    if (!render_schema_shape(s))
+        return false;
     const size_t meta_w = sizeof(struct telemetry_leaf_meta);
     for (size_t i = 0; i < s->leaf_count; i++) {
         const struct telemetry_leaf *lf = &s->leaves[i];
+        if (!render_leaf_named(lf))
+            LOG_FAIL("telemetry_render", "leaf names required");
         size_t w = leaf_width(lf->ctype);
         if (w == 0)
             LOG_FAIL("telemetry_render",
@@ -214,6 +247,8 @@ static bool prove_offsets(const struct telemetry_domain_schema *s)
                      "snapshot_size %zu",
                      s->domain, lf->path, lf->meta_off, meta_w,
                      s->snapshot_size);
+        if (lf->meta_off % alignof(struct telemetry_leaf_meta) != 0)
+            LOG_FAIL("telemetry_render", "unaligned leaf metadata");
     }
     return true;
 }
@@ -456,9 +491,10 @@ bool telemetry_evaluate(const struct telemetry_domain_schema *schema,
     memset(out, 0, sizeof *out);
     if (!schema || !snapshot)
         LOG_FAIL("telemetry_render", "evaluate: schema and snapshot required");
+    if ((uintptr_t)snapshot % alignof(struct telemetry_leaf_meta) != 0)
+        LOG_FAIL("telemetry_render", "evaluate: unaligned snapshot");
     if (!prove_offsets(schema))
-        LOG_FAIL("telemetry_render", "evaluate: domain %s has an out-of-bounds "
-                 "descriptor table", schema->domain);
+        LOG_FAIL("telemetry_render", "evaluate: invalid descriptor table");
     return eval_domain(schema, snapshot, out);
 }
 
@@ -685,8 +721,11 @@ static bool push_legacy_health(struct json_value *out, const char *domain,
     const char *state = telemetry_health_name(v->state);
     char reason[224];
     int n = snprintf(reason, sizeof reason, "%s:%s:%s", domain, state, worst);
-    if (n < 0 || (size_t)n >= sizeof reason)
-        snprintf(reason, sizeof reason, "%s:%s:path_truncated", domain, state);
+    if (n < 0 || (size_t)n >= sizeof reason) {
+        n = snprintf(reason, sizeof reason, "%s:%s:path_truncated", domain, state);
+        if (n < 0 || (size_t)n >= sizeof reason)
+            LOG_FAIL("telemetry_render", "legacy health reason exceeds capacity");
+    }
     /* diag_push_health returns void (the legacy shape), so the attachment is
      * confirmed by reading the key back rather than by a return value. */
     diag_push_health(out, v->state == TELEMETRY_HEALTH_OK, reason);
@@ -784,11 +823,12 @@ bool telemetry_render(const struct telemetry_domain_schema *schema,
     json_set_object(out);
     if (!schema || !snapshot)
         LOG_FAIL("telemetry_render", "render: schema and snapshot required");
+    if ((uintptr_t)snapshot % alignof(struct telemetry_leaf_meta) != 0)
+        LOG_FAIL("telemetry_render", "render: unaligned snapshot");
     view = normalize_render_view(view);
     only_group = normalize_only_group(only_group);
     if (!prove_offsets(schema))
-        LOG_FAIL("telemetry_render", "render: domain %s has an out-of-bounds "
-                 "descriptor table", schema->domain);
+        LOG_FAIL("telemetry_render", "render: invalid descriptor table");
 
     struct telemetry_domain_verdict verdict;
     if (!eval_domain(schema, snapshot, &verdict))
