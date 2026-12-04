@@ -78,6 +78,6 @@ int main(int argc, char **argv) {
   int status = validate_input(argc, argv);
   int result = finish_output(ZUTF8_CLI_STDOUT, status);
   if (result != status)
-    fputs("zutf8: output error\n", ZUTF8_CLI_STDERR);
+    fputs("zutf8: output error; check the output file or pipe and available space\n", ZUTF8_CLI_STDERR);
   return finish_output(ZUTF8_CLI_STDERR, result);
 }

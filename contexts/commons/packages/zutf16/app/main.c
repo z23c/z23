@@ -52,7 +52,7 @@ static size_t utf16_complete_prefix(const unsigned char *in, size_t n) {
 }
 
 static int invalid_input(int to16) {
-  fprintf(stderr, "zutf16: invalid %s input\n", to16 ? "UTF-8" : "UTF-16");
+  fprintf(stderr, "zutf16: invalid %s input; check the source encoding and that the input is complete\n", to16 ? "UTF-8" : "UTF-16");
   return 1;
 }
 
