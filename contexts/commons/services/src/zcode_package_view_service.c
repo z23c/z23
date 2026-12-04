@@ -9,14 +9,22 @@
 #include <stdio.h>
 #include <string.h>
 
-#define COPY_FIELD(dst_, src_) \
-    (void)snprintf((dst_), sizeof(dst_), "%s", (src_))
-
-static bool render_entry(const struct vcs_package_index_entry *entry,
-                         struct zcode_package_view_entry_v1 *out)
+static bool copy_text(char *dst, size_t capacity, const char *src, size_t bound)
 {
-    if (!entry || !out) return false;
-    memset(out, 0, sizeof(*out));
+    const char *end = memchr(src, '\0', bound);
+    if (!end) return false;
+    size_t length = (size_t)(end - src);
+    if (length >= capacity) return false;
+    memcpy(dst, src, length + 1u);
+    return true;
+}
+
+#define COPY_FIELD(dst_, src_) \
+    if (!copy_text((dst_), sizeof(dst_), (src_), sizeof(src_))) return false
+
+static bool copy_entry_text(const struct vcs_package_index_entry *entry,
+                            struct zcode_package_view_entry_v1 *out)
+{
     COPY_FIELD(out->release_id, entry->release_id_hex);
     COPY_FIELD(out->package_root, entry->package_root_hex);
     COPY_FIELD(out->name, entry->name);
@@ -27,6 +35,15 @@ static bool render_entry(const struct vcs_package_index_entry *entry,
     COPY_FIELD(out->reward_address, entry->reward_address);
     COPY_FIELD(out->parent_root, entry->parent_root_hex);
     COPY_FIELD(out->znam, entry->znam);
+    return true;
+}
+
+static bool render_entry(const struct vcs_package_index_entry *entry,
+                         struct zcode_package_view_entry_v1 *out)
+{
+    if (!entry || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!copy_entry_text(entry, out)) return false;
     out->publisher_sequence = entry->publisher_sequence;
     out->has_parent = entry->has_parent;
     out->has_znam = entry->has_znam;

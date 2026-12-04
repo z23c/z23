@@ -509,10 +509,59 @@ static bool candidate_package_guide(
     return true;
 }
 
+/* S602 bounds regressions: also run by the standalone sanitizer driver. */
+static bool s602_package_bounds(void)
+{
+    const struct zcode_package_view_service_v1 *service =
+        zcode_package_view_service_builtin();
+    struct vcs_package_index_entry entry = {0};
+    struct zcode_package_view_entry_v1 out;
+    if (service->render_entry(NULL, &out) || service->render_entry(&entry, NULL))
+        return false;
+#define FIELD(field_) { offsetof(struct vcs_package_index_entry, field_), sizeof(entry.field_) }
+    const struct { size_t offset, size; } fields[] = {
+        FIELD(release_id_hex), FIELD(package_root_hex), FIELD(name),
+        FIELD(semver), FIELD(license), FIELD(publisher_hex), FIELD(chain_id),
+        FIELD(reward_address), FIELD(parent_root_hex), FIELD(znam)
+    };
+#undef FIELD
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        memset(&entry, 0, sizeof(entry));
+        char *field = (char *)&entry + fields[i].offset;
+        memset(field, 'x', fields[i].size);
+        if (service->render_entry(&entry, &out) || out.valid) return false;
+        field[fields[i].size - 1u] = '\0';
+        if (!service->render_entry(&entry, &out)) return false;
+    }
+    return true;
+}
+
+static bool s602_moderation_bounds(void)
+{
+    const struct zcode_moderation_view_service_v1 *service =
+        zcode_moderation_view_service_builtin();
+    struct vcs_zcode_family_policy_v1 policy = {
+        .max_dependency_objects = 1, .max_extracted_bytes = 1
+    };
+    struct zcode_moderation_policy_view_v1 out;
+    char root[66];
+    memset(root, 'a', sizeof(root));
+    root[65] = '\0';
+    if (service->render_policy(&policy, root, &out) || out.valid) return false;
+    root[64] = '\0';
+    if (!service->render_policy(&policy, root, &out) || !out.valid) return false;
+    if (service->render_policy(NULL, root, &out)) return false;
+    if (service->render_policy(&policy, NULL, &out)) return false;
+    if (service->render_policy(&policy, root, NULL)) return false;
+    return true;
+}
+/* End S602 bounds regressions. */
+
 static int t_zcode_package_view(void)
 {
     int failures = 0;
     TEST("package presentation swaps while package authority stays static") {
+        ASSERT(s602_package_bounds());
         zcl_hotswap_service_reset();
         const struct zcode_package_view_service_v1 *builtin =
             zcode_package_view_service_builtin();
@@ -655,6 +704,7 @@ static int t_zcode_moderation_view(void)
 {
     int failures = 0;
     TEST("Family policy presentation swaps while enforcement stays static") {
+        ASSERT(s602_moderation_bounds());
         zcl_hotswap_service_reset();
         const struct zcode_moderation_view_service_v1 *builtin =
             zcode_moderation_view_service_builtin();

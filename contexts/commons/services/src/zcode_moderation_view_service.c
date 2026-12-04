@@ -16,8 +16,10 @@ static bool render_policy(const struct vcs_zcode_family_policy_v1 *policy,
     if (!policy || !policy_root_hex || !out)
         return false;
     memset(out, 0, sizeof(*out));
-    (void)snprintf(out->policy_root, sizeof(out->policy_root), "%s",
-                   policy_root_hex);
+    int written = snprintf(out->policy_root, sizeof(out->policy_root), "%s",
+                           policy_root_hex);
+    if (written < 0 || (size_t)written >= sizeof(out->policy_root))
+        return false;
     out->excluded_reason_mask = policy->excluded_reason_mask;
     out->max_dependency_objects = policy->max_dependency_objects;
     out->max_extracted_bytes = policy->max_extracted_bytes;
