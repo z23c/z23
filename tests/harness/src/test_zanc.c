@@ -18,6 +18,71 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <limits.h>
+
+static int zanc_model_bounds_failures(void)
+{
+    sqlite3 *db = NULL;
+    struct node_db ndb = {0};
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) return 1;
+    ndb.db = db;
+    ndb.open = true;
+    int rc = sqlite3_exec(db,
+        "CREATE TABLE zanc_anchors(txid BLOB, height INTEGER, hash_type INTEGER, digest BLOB, label TEXT);"
+        "INSERT INTO zanc_anchors VALUES(zeroblob(32),1,1,zeroblob(32),'ok')",
+        NULL, NULL, NULL);
+    struct zanc_anchor row;
+    int failures = rc != SQLITE_OK;
+    failures += db_zanc_list(&ndb, &row, 1) != 1;
+    failures += db_zanc_list(&ndb, NULL, 0) != 0;
+    failures += db_zanc_list(&ndb, &row, SIZE_MAX) != 0;
+    failures += db_zanc_list_by_label_prefix(&ndb, "", &row, SIZE_MAX, 0) != 0;
+    failures += db_zanc_list_by_label_prefix(&ndb, "", &row, 1, SIZE_MAX) != 0;
+    failures += db_zanc_list_by_label_prefix(&ndb, "", &row, 1, (size_t)INT_MAX + 1) != 0;
+    failures += db_zanc_list_by_label_prefix(&ndb, "", &row, 1, 0) != 1;
+    failures += sqlite3_close(db) != SQLITE_OK;
+    printf("ZANC model pagination bounds: %d failure(s)\n", failures);
+    return failures;
+}
+
+static int zanc_model_label_bounds_failures(void)
+{
+    sqlite3 *db = NULL;
+    struct node_db ndb = {0};
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) return 1;
+    ndb.db = db;
+    ndb.open = true;
+    int rc = sqlite3_exec(db,
+        "CREATE TABLE zanc_anchors(txid BLOB, height INTEGER, hash_type INTEGER, digest BLOB, label TEXT);"
+        "INSERT INTO zanc_anchors VALUES(zeroblob(32),1,1,zeroblob(32),'ok')",
+        NULL, NULL, NULL);
+    int failures = rc != SQLITE_OK;
+    char label[ZANC_LABEL_MAX + 2];
+    memset(label, 'a', sizeof(label));
+    const int lengths[] = {ZANC_LABEL_MAX, ZANC_LABEL_MAX + 1, 3};
+    struct zanc_anchor row;
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        sqlite3_stmt *stmt = NULL;
+        if (i == 2) label[1] = 0;
+        rc = sqlite3_prepare_v2(db, "UPDATE zanc_anchors SET label=?", -1, &stmt, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_bind_text(stmt, 1, label, lengths[i], SQLITE_TRANSIENT);
+        if (rc == SQLITE_OK) rc = sqlite3_step(stmt);
+        failures += rc != SQLITE_DONE;
+        failures += sqlite3_finalize(stmt) != SQLITE_OK;
+        int count = db_zanc_list(&ndb, &row, 1);
+        failures += count != (i == 0 ? 1 : 0);
+        if (i == 0) failures += strlen(row.label) != ZANC_LABEL_MAX;
+    }
+    failures += sqlite3_exec(db, "UPDATE zanc_anchors SET label=x'6f6b'",
+                            NULL, NULL, NULL) != SQLITE_OK;
+    failures += db_zanc_list(&ndb, &row, 1) != 0;
+    failures += sqlite3_exec(db, "UPDATE zanc_anchors SET label=NULL",
+                            NULL, NULL, NULL) != SQLITE_OK;
+    failures += db_zanc_list(&ndb, &row, 1) != 0;
+    failures += sqlite3_close(db) != SQLITE_OK;
+    printf("ZANC model label bounds: %d failure(s)\n", failures);
+    return failures;
+}
 
 static bool open_test_zanc_db(sqlite3 **db_out, struct node_db *ndb_out)
 {
@@ -551,6 +616,8 @@ static int zanc_integer_input_failures(void)
 int test_zanc(void)
 {
     int failures = 0;
+    failures += zanc_model_bounds_failures();
+    failures += zanc_model_label_bounds_failures();
     failures += zanc_integer_input_failures();
     printf("\n=== ZANC Tests ===\n");
 

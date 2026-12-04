@@ -9,6 +9,7 @@
 #include "util/log_macros.h"
 
 #include <sqlite3.h>
+#include <limits.h>
 #include <string.h>
 
 DEFINE_MODEL_CALLBACKS(zanc)
@@ -80,8 +81,15 @@ static bool row_to_zanc(sqlite3_stmt *s, struct zanc_anchor *out)
     out->hash_type = (uint8_t)sqlite3_column_int(s, 2);
     if (!read_zanc_blob(s, 3, out->digest, 32, "digest"))
         LOG_FAIL("zanc", "zanc_anchors.digest rejected");
+    if (sqlite3_column_type(s, 4) != SQLITE_TEXT)
+        LOG_FAIL("zanc", "zanc_anchors.label is not text");
     const char *label = (const char *)sqlite3_column_text(s, 4);
-    if (label) snprintf(out->label, sizeof(out->label), "%s", label);
+    int length = sqlite3_column_bytes(s, 4);
+    if (!label ||
+        length < 0 || (size_t)length >= sizeof(out->label) ||
+        memchr(label, 0, (size_t)length))
+        LOG_FAIL("zanc", "zanc_anchors.label is not bounded text");
+    memcpy(out->label, label, (size_t)length);
     return true;
 }
 
@@ -105,6 +113,9 @@ bool db_zanc_find_by_digest(struct node_db *ndb, uint8_t hash_type,
 int db_zanc_list(struct node_db *ndb, struct zanc_anchor *out, size_t max)
 {
     if (!ndb || !ndb->open) return 0;
+    if (max == 0) return 0;
+    if (max > INT_MAX)
+        LOG_RETURN(0, "zanc", "db_zanc_list: limit exceeds supported row count");
     if (!out && max > 0)
         LOG_RETURN(0, "zanc", "db_zanc_list: out is NULL");
 
@@ -125,6 +136,8 @@ int db_zanc_list_by_label_prefix(struct node_db *ndb, const char *prefix,
     if (!out && max > 0)
         LOG_RETURN(0, "zanc", "db_zanc_list_by_label_prefix: out is NULL");
     if (max == 0) return 0;
+    if (max > INT_MAX || offset > INT64_MAX)
+        LOG_RETURN(0, "zanc", "db_zanc_list_by_label_prefix: pagination exceeds supported range");
 
     const char *pfx = prefix ? prefix : "";
     int pfx_len = (int)strnlen(pfx, ZANC_LABEL_MAX + 1);
@@ -141,6 +154,6 @@ int db_zanc_list_by_label_prefix(struct node_db *ndb, const char *prefix,
         AR_BIND_INT(s, 1, pfx_len);
         AR_BIND_TEXT(s, 2, pfx);
         AR_BIND_INT(s, 3, (int)max);
-        AR_BIND_INT(s, 4, (int)offset),
+        AR_BIND_INT(s, 4, (int64_t)offset),
         if (!row_to_zanc(s, &out[count])) continue);
 }
