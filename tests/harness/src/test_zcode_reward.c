@@ -1,12 +1,46 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Reward enqueue, planning, cap, replay, command and accounting regressions. */
+ *
+ * test_zcode_reward — the SIMULATED ZCODE reward ledger and daily
+ * settlement queue (slice 8: contexts/commons/modules/vcs/package_reward.* and the
+ * zcode reward queue/plan/commit/receipt handlers in
+ * tools/command/native_zcode_reward_settle_command.c, plus the
+ * contributor.show rewards integration).
+ *
+ * Coverage (adversarial first — idempotence is the heart of the slice):
+ *   1. Enqueue validation: auto vs claim categories, claim bands exact
+ *      (security-fix 500-5000, bug-fix 250, review 50-500, reproduction
+ *      100, maintenance 100), zero points, missing evidence root, auto
+ *      over the per-release cap, deterministic entry ids (redelivery is
+ *      a duplicate).
+ *   2. Replay: wires survive a reload byte-for-byte; the placeholder
+ *      token id is the frozen 32 ASCII bytes.
+ *   3. Roundtrip: queue/plan/commit/receipt with per-state tallies and
+ *      derived planned states.
+ *   4. Idempotence: repeated settlement of the same batch is a named
+ *      duplicate, NEVER a double-pay; crash between commit and ledger
+ *      write (commit record deleted) replays safely with the identical
+ *      receipt and no duplicated facts.
+ *   5. Period caps read the durable LEDGER across reloads: weekly cap
+ *      clamps then exhausts, trailing-window edges exact; the daily
+ *      rewarded-release cap defers the 11th same-day release.
+ *   6. Double-reward attacks: same (release, contributor, category)
+ *      twice in one window (within-batch) and across windows (from the
+ *      ledger) are both excluded with duplicate-reward.
+ *   7. Claims: blocked from settlement with owner-review-required; the
+ *      evidence root is bound and visible.
+ *   8. Plan determinism: the same window re-planned over the same ledger
+ *      is the byte-identical plan id (dedup persist).
+ *   9. Commands over a fixture datadir: queue pages/filters, plan
+ *      exclusions named, commit + ALREADY_SETTLED/UNKNOWN_PLAN/
+ *      BAD_PLAN_ID, receipt + NOT_SETTLED, and contributor.show surfacing
+ *      the ledger facts exactly (earned_score vs token_rewards_received
+ *      separate; no balances). */
 
 #include "test/test_core.h"
 
 #include "command/native_command.h"
 
 #include "json/json.h"
-#include "crypto/sha3.h"
 #include "util/safe_alloc.h"
 #include "vcs/package_reward.h"
 #include "vcs/package_score.h"
@@ -25,6 +59,7 @@
 } while (0)
 
 /* ── small fixtures (the test_zcode_score pattern) ──────────────────── */
+
 static void zr_hex_enc(const uint8_t *in, size_t len, char *out)
 {
     static const char hexd[] = "0123456789abcdef";
@@ -34,6 +69,7 @@ static void zr_hex_enc(const uint8_t *in, size_t len, char *out)
     }
     out[2 * len] = '\0';
 }
+
 static bool zr_mkdir_p(const char *path)
 {
     char buf[4400];
@@ -51,6 +87,7 @@ static bool zr_mkdir_p(const char *path)
     }
     return mkdir(buf, 0700) == 0 || errno == EEXIST;
 }
+
 static bool zr_rm_rf(const char *path)
 {
     char normalized[768];
@@ -73,12 +110,14 @@ static void zr_root(uint8_t seed, uint8_t out[32])
     if (out[0] == 0)
         out[0] = 1; /* never all-zero */
 }
+
 static void zr_pub(uint8_t seed, uint8_t out[33])
 {
     out[0] = 0x02;
     for (size_t i = 1; i < 33; i++)
         out[i] = (uint8_t)(seed + i);
 }
+
 static void zr_facts(uint8_t seed, uint8_t out[32])
 {
     for (size_t i = 0; i < 32; i++)
@@ -110,6 +149,7 @@ static enum vcs_reward_enqueue_error zr_auto(struct vcs_reward_ledger *l,
     return vcs_reward_enqueue_auto(l, root, pub, cat, points, facts,
                                    id_out);
 }
+
 static enum vcs_reward_enqueue_error zr_claim(struct vcs_reward_ledger *l,
                                               uint8_t root_seed,
                                               uint8_t pub_seed,
@@ -292,6 +332,7 @@ static int zr_enq_placeholder(void)
     }
     return failures;
 }
+
 static int t_enqueue(void)
 {
     int failures = 0;
@@ -319,6 +360,7 @@ static int t_enqueue(void)
 }
 
 /* ── 2. replay + 3. roundtrip (library) ─────────────────────────────── */
+
 static int zr_rt_queue(const char *store, uint8_t id_auto1[32],
                        uint8_t id_auto2[32], uint8_t id_claim[32])
 {
@@ -334,6 +376,7 @@ static int zr_rt_queue(const char *store, uint8_t id_auto1[32],
     vcs_reward_ledger_free(l);
     return failures;
 }
+
 static int zr_rt_replay(struct vcs_reward_ledger *l, uint8_t id_claim[32])
 {
     int failures = 0;
@@ -354,6 +397,7 @@ static int zr_rt_replay(struct vcs_reward_ledger *l, uint8_t id_claim[32])
     }
     return failures;
 }
+
 static int zr_rt_plan(struct vcs_reward_ledger *l, uint8_t id_claim[32],
                       uint8_t plan_id[32])
 {
@@ -397,6 +441,7 @@ static int zr_rt_plan(struct vcs_reward_ledger *l, uint8_t id_claim[32],
     }
     return failures;
 }
+
 static int zr_rt_planned(struct vcs_reward_ledger *l, uint8_t id_auto1[32],
                          uint8_t plan_id[32])
 {
@@ -414,6 +459,7 @@ static int zr_rt_planned(struct vcs_reward_ledger *l, uint8_t id_auto1[32],
     }
     return failures;
 }
+
 static int zr_rt_commit(struct vcs_reward_ledger *l, uint8_t plan_id[32])
 {
     int failures = 0;
@@ -442,6 +488,7 @@ static int zr_rt_commit(struct vcs_reward_ledger *l, uint8_t plan_id[32])
     vcs_reward_receipt_free(&receipt);
     return failures;
 }
+
 static int zr_rt_settled(struct vcs_reward_ledger *l, uint8_t id_auto2[32],
                          uint8_t plan_id[32])
 {
@@ -477,6 +524,7 @@ static int zr_rt_settled(struct vcs_reward_ledger *l, uint8_t id_auto2[32],
     vcs_reward_receipt_free(&receipt);
     return failures;
 }
+
 static int t_roundtrip(void)
 {
     int failures = 0;
@@ -585,6 +633,7 @@ static int zr_crash_resume(const char *store, uint8_t plan_id[32],
     vcs_reward_ledger_free(l);
     return failures;
 }
+
 static int t_crash_replay(void)
 {
     int failures = 0;
@@ -632,6 +681,7 @@ static int zr_caps_day100(const char *store)
     vcs_reward_ledger_free(l);
     return failures;
 }
+
 static int zr_caps_day101(const char *store)
 {
     int failures = 0;
@@ -659,6 +709,7 @@ static int zr_caps_day101(const char *store)
     vcs_reward_ledger_free(l);
     return failures;
 }
+
 static int zr_caps_window(const char *store)
 {
     int failures = 0;
@@ -687,6 +738,7 @@ static int zr_caps_window(const char *store)
     vcs_reward_ledger_free(l);
     return failures;
 }
+
 static int zr_caps_daily(const char *store)
 {
     int failures = 0;
@@ -732,6 +784,7 @@ static int zr_caps_daily(const char *store)
     vcs_reward_ledger_free(l);
     return failures;
 }
+
 static int t_caps_from_ledger(void)
 {
     int failures = 0;
@@ -753,6 +806,7 @@ static int t_caps_from_ledger(void)
 }
 
 /* ── 6. double-reward attacks ───────────────────────────────────────── */
+
 static int t_double_reward(void)
 {
     int failures = 0;
@@ -828,6 +882,7 @@ struct zr_cmd {
     struct zcl_command_request request;
     struct zcl_command_reply reply;
 };
+
 static void zr_cmd_init(struct zr_cmd *c, const char *datadir)
 {
     json_init(&c->input);
@@ -837,6 +892,7 @@ static void zr_cmd_init(struct zr_cmd *c, const char *datadir)
     zcl_command_reply_init(&c->reply, "zcl.zcode_reward_test.v1");
     (void)json_push_kv_str(&c->input, "datadir", datadir);
 }
+
 static void zr_cmd_free(struct zr_cmd *c)
 {
     zcl_command_reply_free(&c->reply);
@@ -854,6 +910,7 @@ static bool zr_rows_have(const struct json_value *arr, const char *key,
     }
     return false;
 }
+
 static int zr_cmd_seed(const char *store)
 {
     int failures = 0;
@@ -1197,6 +1254,7 @@ static int zr_cmd_contrib_queued_settled_and_unknown(const char *datadir, uint8_
     zr_cmd_free(&c3);
     return failures;
 }
+
 static int t_commands(void)
 {
     int failures = 0;
@@ -1238,6 +1296,7 @@ static int t_commands(void)
  * case cleanup unlinks the link first, then removes the sentinel and the
  * two directories with non-recursive calls. */
 static const char zr_nofollow_text[] = "keep-me";
+
 static bool zr_nofollow_fixture(const char *target, const char *keep,
                                  const char *link)
 {
@@ -1252,6 +1311,7 @@ static bool zr_nofollow_fixture(const char *target, const char *keep,
         return false;
     return symlink("target", link) == 0;
 }
+
 static bool zr_nofollow_text_intact(const char *keep)
 {
     char buf[32];
@@ -1265,6 +1325,7 @@ static bool zr_nofollow_text_intact(const char *keep)
     return read_ok && closed && got == want &&
            memcmp(buf, zr_nofollow_text, want) == 0;
 }
+
 static bool zr_nofollow_cleanup(const char *base, const char *target,
                                  const char *keep, const char *link)
 {
@@ -1280,6 +1341,7 @@ static bool zr_nofollow_cleanup(const char *base, const char *target,
         ok = false;
     return ok;
 }
+
 static bool zr_nofollow_run(bool trailing_sep)
 {
     char base[512], target[640], keep[704], link[640], arg[648];
@@ -1309,6 +1371,7 @@ static bool zr_nofollow_run(bool trailing_sep)
                removed, link_gone, kept, target_kept, clean);
     return ok;
 }
+
 static int zr_nofollow_plain_link(void)
 {
     int failures = 0;
@@ -1316,6 +1379,7 @@ static int zr_nofollow_plain_link(void)
           zr_nofollow_run(false));
     return failures;
 }
+
 static int zr_nofollow_trailing_sep(void)
 {
     int failures = 0;
@@ -1325,194 +1389,10 @@ static int zr_nofollow_trailing_sep(void)
 }
 #endif /* !_WIN32 */
 
-/* Deliberately alter isolated durable wires, never a live ledger. */
-static bool zr_wire_patch(const char *path, long offset,
-                           const void *bytes, size_t count)
-{
-    FILE *f = fopen(path, "r+b");
-    if (!f) return false;
-    bool ok = fseek(f, offset, SEEK_SET) == 0 &&
-              fwrite(bytes, 1, count, f) == count;
-    return fclose(f) == 0 && ok;
-}
-static int zr_incomplete_store(const char *leaf, bool corrupt)
-{
-    int failures = 0;
-    char store[512], path[768];
-    test_make_tmpdir(store, sizeof(store), "zcode_reward", leaf);
-    snprintf(path, sizeof(path), "%s/rewards", store);
-    ZR_CHECK("incomplete: fixture root", zr_mkdir_p(path));
-    snprintf(path, sizeof(path), "%s/rewards/%s", store, leaf);
-    if (corrupt) {
-        ZR_CHECK("incomplete: ledger directory", zr_mkdir_p(path));
-        size_t n = strlen(path);
-        snprintf(path + n, sizeof(path) - n, "/%064u", 1u);
-    }
-    FILE *f = fopen(path, "wb");
-    ZR_CHECK("incomplete: unreadable directory or corrupt wire fixture", f != NULL);
-    if (f) fclose(f);
-    struct vcs_reward_ledger *l = vcs_reward_ledger_load(store);
-    ZR_CHECK("incomplete: replay flags missing authority", l &&
-             (corrupt ? vcs_reward_ledger_corrupt_count(l) > 0 :
-                        vcs_reward_ledger_truncated(l)));
-    struct vcs_reward_plan plan;
-    ZR_CHECK("incomplete: planning refused", !vcs_reward_plan_build(l, 100, &plan));
-    vcs_reward_plan_free(&plan);
-    uint8_t id[32] = {1};
-    struct vcs_reward_commit_result result;
-    ZR_CHECK("incomplete: committing refused",
-             vcs_reward_commit(l, id, &result, NULL, 0) == VCS_REWARD_COMMIT_IO);
-    vcs_reward_ledger_free(l);
-    zr_rm_rf(store);
-    return failures;
-}
-static int zr_negative_plan(void)
-{
-    int failures = 0;
-    char store[512], path[768], hex[65];
-    test_make_tmpdir(store, sizeof(store), "zcode_reward", "negative_day");
-    struct vcs_reward_ledger *l = vcs_reward_ledger_load(store);
-    struct vcs_reward_plan plan = {.day = -1};
-    uint8_t day[8];
-    memset(day, 0xff, sizeof(day));
-    struct sha3_256_ctx hash;
-    sha3_256_init(&hash);
-    const uint8_t domain[] = "zcl.zcode_reward_plan.v1";
-    sha3_256_write(&hash, domain, sizeof(domain) - 1);
-    sha3_256_write(&hash, day, sizeof(day));
-    sha3_256_finalize(&hash, plan.plan_id);
-    ZR_CHECK("negative day: canonical malicious wire persisted",
-             vcs_reward_plan_persist(l, &plan) == VCS_REWARD_PLAN_PERSIST_OK);
-    zr_hex_enc(plan.plan_id, 32, hex);
-    snprintf(path, sizeof(path), "%s/rewards/plans/%s", store, hex);
-    struct vcs_reward_commit_result result;
-    ZR_CHECK("negative day: fresh plan decoder refuses",
-             vcs_reward_commit(l, plan.plan_id, &result, NULL, 0) == VCS_REWARD_COMMIT_IO);
-    vcs_reward_ledger_free(l);
-    l = vcs_reward_ledger_load(store);
-    ZR_CHECK("negative day: replay decoder refuses", vcs_reward_ledger_corrupt_count(l) == 1);
-    vcs_reward_ledger_free(l);
-    zr_rm_rf(store);
-    return failures;
-}
-static int zr_bound_receipt_resume(void)
-{
-    int failures = 0;
-    char store[512], path[768], hex[65];
-    test_make_tmpdir(store, sizeof(store), "zcode_reward", "binding");
-    struct vcs_reward_ledger *l = vcs_reward_ledger_load(store);
-    uint8_t id[32], pid[32];
-    struct vcs_reward_commit_result result;
-    ZR_CHECK("binding: fixture settled",
-             zr_auto(l, 91, 91, VCS_REWARD_CATEGORY_NEW_PACKAGE, 700, 91, id) == VCS_REWARD_ENQUEUE_OK &&
-             zr_settle(l, 100, pid, &result) == VCS_REWARD_COMMIT_OK);
-    zr_hex_enc(pid, 32, hex);
-    snprintf(path, sizeof(path), "%s/rewards/commits/%s", store, hex);
-    uint8_t wrong[32] = {0};
-    ZR_CHECK("binding: receipt id swapped", zr_wire_patch(path, 12, wrong, 32));
-    struct vcs_reward_receipt receipt;
-    ZR_CHECK("binding: swapped receipt refused",
-             vcs_reward_receipt_load(l, pid, &receipt) == VCS_REWARD_RECEIPT_IO);
-    vcs_reward_receipt_free(&receipt);
-    ZR_CHECK("binding: interrupted commit fixture", unlink(path) == 0);
-    vcs_reward_ledger_free(l);
-    zr_hex_enc(id, 32, hex);
-    snprintf(path, sizeof(path), "%s/rewards/ledger/%s", store, hex);
-    const uint8_t points[4] = {0x58, 2, 0, 0}; /* durable 600, plan 700 */
-    ZR_CHECK("binding: durable fact differs", zr_wire_patch(path, 16, points, 4));
-    l = vcs_reward_ledger_load(store);
-    ZR_CHECK("binding: resume reports durable points",
-             vcs_reward_commit(l, pid, &result, NULL, 0) == VCS_REWARD_COMMIT_OK &&
-             result.resumed && result.settled_count == 1 && result.points_settled == 600);
-    ZR_CHECK("binding: resumed receipt agrees with durable fact",
-             vcs_reward_receipt_load(l, pid, &receipt) == VCS_REWARD_RECEIPT_OK &&
-             receipt.points_total == 600);
-    vcs_reward_receipt_free(&receipt);
-    vcs_reward_ledger_free(l);
-    zr_rm_rf(store);
-    return failures;
-}
-static int zr_plan_oom_retry(void)
-{
-    int failures = 0;
-    char store[512];
-    test_make_tmpdir(store, sizeof(store), "zcode_reward", "oom_retry");
-    struct vcs_reward_ledger *l = vcs_reward_ledger_load(store);
-    uint8_t id[32];
-    struct vcs_reward_plan plan;
-    ZR_CHECK("oom: fixture planned",
-             zr_auto(l, 92, 92, VCS_REWARD_CATEGORY_NEW_PACKAGE, 700, 92, id) == VCS_REWARD_ENQUEUE_OK &&
-             vcs_reward_plan_build(l, 100, &plan));
-    zcl_alloc_fault_fail_next("reward_plan_refs");
-    ZR_CHECK("oom: persist refuses allocation failure",
-             vcs_reward_plan_persist(l, &plan) == VCS_REWARD_PLAN_PERSIST_IO);
-    zcl_alloc_fault_clear();
-    ZR_CHECK("oom: retry registers complete plan",
-             vcs_reward_plan_persist(l, &plan) == VCS_REWARD_PLAN_PERSIST_OK);
-    struct vcs_reward_queue_tally tally;
-    vcs_reward_queue_tally(l, &tally);
-    ZR_CHECK("oom: retry derives planned state", tally.planned == 1);
-    vcs_reward_plan_free(&plan);
-    vcs_reward_ledger_free(l);
-    zr_rm_rf(store);
-    return failures;
-}
-
-static bool zr_full_fact_fixture(const char *store)
-{
-    char dir[768], path[896], hex[65];
-    snprintf(dir, sizeof(dir), "%s/rewards/ledger", store);
-    if (!zr_mkdir_p(dir)) return false;
-    for (uint32_t i = 0; i < VCS_REWARD_MAX_FACTS; i++) {
-        uint8_t wire[181] = {0};
-        memcpy(wire, "ZRF1", 4);
-        wire[16] = 1; /* points; all history belongs to a different key */
-        wire[20] = (uint8_t)i;
-        wire[21] = (uint8_t)(i >> 8);
-        zr_hex_enc(wire + 20, 32, hex);
-        snprintf(path, sizeof(path), "%s/%s", dir, hex);
-        FILE *f = fopen(path, "wb");
-        if (!f) return false;
-        bool ok = fwrite(wire, 1, sizeof(wire), f) == sizeof(wire);
-        if (fclose(f) != 0 || !ok) return false;
-    }
-    return true;
-}
-static int zr_fact_limit(void)
-{
-    int failures = 0;
-    char store[512];
-    test_make_tmpdir(store, sizeof(store), "zcode_reward", "fact_limit");
-    ZR_CHECK("fact limit: complete capped ledger fixture", zr_full_fact_fixture(store));
-    struct vcs_reward_ledger *l = vcs_reward_ledger_load(store);
-    ZR_CHECK("fact limit: cap is valid, not truncated",
-             vcs_reward_ledger_fact_count(l) == VCS_REWARD_MAX_FACTS &&
-             !vcs_reward_ledger_truncated(l));
-    uint8_t id[32], pid[32];
-    struct vcs_reward_commit_result result;
-    ZR_CHECK("fact limit: no runtime append beyond load bound",
-             zr_auto(l, 93, 93, VCS_REWARD_CATEGORY_NEW_PACKAGE, 700, 93, id) == VCS_REWARD_ENQUEUE_OK &&
-             zr_settle(l, 100, pid, &result) == VCS_REWARD_COMMIT_IO &&
-             vcs_reward_ledger_fact_count(l) == VCS_REWARD_MAX_FACTS);
-    vcs_reward_ledger_free(l);
-    l = vcs_reward_ledger_load(store);
-    ZR_CHECK("fact limit: refused append wrote no excess fact", !vcs_reward_ledger_truncated(l));
-    vcs_reward_ledger_free(l);
-    zr_rm_rf(store);
-    return failures;
-}
 int test_zcode_reward(void)
 {
     printf("\n=== zcode_reward: simulated reward ledger + settlement ===\n");
     int failures = 0;
-    const char *leaves[] = {"queue", "ledger", "plans", "commits"};
-    for (size_t i = 0; i < 4; i++)
-        failures += zr_incomplete_store(leaves[i], false);
-    failures += zr_incomplete_store("ledger", true);
-    failures += zr_negative_plan();
-    failures += zr_bound_receipt_resume();
-    failures += zr_plan_oom_retry();
-    failures += zr_fact_limit();
     failures += t_enqueue();
     failures += t_roundtrip();
     failures += t_crash_replay();

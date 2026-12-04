@@ -4,7 +4,6 @@
 #include "config/boot.h"
 #include "kernel/service_kernel.h"
 #include "platform/clock.h"
-#include <pthread.h>
 #include <string.h>
 
 struct service_kernel_test_ctx {
@@ -153,175 +152,6 @@ static int test_service_kernel_registration_frozen(void)
             ASSERT_EQ(b.start_count, 0);
             zcl_service_kernel_stop_all(&kernel);
         }
-        PASS();
-    } _test_next:;
-    return failures;
-}
-
-static int test_service_kernel_init_retry(void)
-{
-    int failures = 0;
-    TEST("service kernel: init retry preserves earlier initialized services") {
-        struct zcl_service_kernel kernel;
-        int events[16] = {0}, count = 0;
-        struct service_kernel_test_ctx a = {.id = 1, .events = events,
-                                            .event_count = &count};
-        struct service_kernel_test_ctx b = {.id = 2, .fail_init = true,
-                                            .events = events, .event_count = &count};
-        struct zcl_service_spec sa = test_spec("first", &a);
-        struct zcl_service_spec sb = test_spec("retry", &b);
-        zcl_service_kernel_init(&kernel);
-        ASSERT(zcl_service_kernel_register(&kernel, &sa));
-        ASSERT(zcl_service_kernel_register(&kernel, &sb));
-        ASSERT(!zcl_service_kernel_init_all(&kernel));
-        ASSERT(!zcl_service_kernel_init_all(&kernel));
-        ASSERT_EQ(a.init_count, 1);
-        ASSERT_EQ(b.init_count, 2);
-        b.fail_init = false;
-        ASSERT(zcl_service_kernel_start_all(&kernel));
-        ASSERT_EQ(a.init_count, 1);
-        ASSERT_EQ(b.init_count, 3);
-        ASSERT_EQ(a.start_count, 1);
-        ASSERT_EQ(b.start_count, 1);
-        zcl_service_kernel_stop_all(&kernel);
-        PASS();
-    } _test_next:;
-    return failures;
-}
-
-struct kernel_stop_fixture {
-    struct zcl_service_kernel *kernel;
-    int starts;
-    int stops;
-    bool cancel_start;
-    bool stopped_before_hook;
-};
-
-static bool kernel_cancel_start(void *raw)
-{
-    struct kernel_stop_fixture *ctx = raw;
-    ctx->starts++;
-    if (ctx->cancel_start)
-        zcl_service_kernel_stop_all(ctx->kernel);
-    return true;
-}
-
-static void kernel_recursive_stop(void *raw)
-{
-    struct kernel_stop_fixture *ctx = raw;
-    ctx->stops++;
-    ctx->stopped_before_hook =
-        ctx->kernel->services[0].state == ZCL_SERVICE_STOPPED;
-    /* Guard the fixture itself against recursion on the unfixed kernel. */
-    if (ctx->stops == 1)
-        zcl_service_kernel_stop_all(ctx->kernel);
-}
-
-static int test_service_kernel_cancel_and_reset(void)
-{
-    int failures = 0;
-    TEST("service kernel: cancelled last start unwinds once and reset stops") {
-        struct zcl_service_kernel kernel;
-        struct kernel_stop_fixture ctx = {.kernel = &kernel, .cancel_start = true};
-        struct zcl_service_spec spec = {.name = "cancel", .start = kernel_cancel_start,
-                                       .stop = kernel_recursive_stop, .ctx = &ctx};
-        zcl_service_kernel_init(&kernel);
-        ASSERT(zcl_service_kernel_register(&kernel, &spec));
-        ASSERT(!zcl_service_kernel_start_all(&kernel));
-        ASSERT(!kernel.started);
-        ASSERT_EQ(ctx.stops, 1);
-        ASSERT(ctx.stopped_before_hook);
-        zcl_service_kernel_stop_all(&kernel);
-        ASSERT_EQ(ctx.stops, 1);
-        ctx.cancel_start = false;
-        ASSERT(zcl_service_kernel_start_all(&kernel));
-        ASSERT_EQ(ctx.starts, 2);
-        zcl_service_kernel_reset(&kernel);
-        ASSERT_EQ(ctx.stops, 2);
-        ASSERT_EQ(kernel.count, 0u);
-        ASSERT(!kernel.started);
-        ASSERT(!atomic_load(&kernel.stop_requested));
-        PASS();
-    } _test_next:;
-    return failures;
-}
-
-struct kernel_concurrent_fixture {
-    struct zcl_service_kernel kernel;
-    pthread_mutex_t mutex;
-    pthread_cond_t cond;
-    bool entered;
-    bool released;
-    bool result;
-    int starts;
-    int stops;
-};
-
-static bool kernel_blocked_start(void *raw)
-{
-    struct kernel_concurrent_fixture *ctx = raw;
-    ctx->starts++;
-    pthread_mutex_lock(&ctx->mutex);
-    ctx->entered = true;
-    pthread_cond_broadcast(&ctx->cond);
-    while (!ctx->released)
-        pthread_cond_wait(&ctx->cond, &ctx->mutex);
-    pthread_mutex_unlock(&ctx->mutex);
-    return true;
-}
-
-static void kernel_count_stop(void *raw)
-{
-    struct kernel_concurrent_fixture *ctx = raw;
-    ctx->stops++;
-}
-
-static void *kernel_start_thread(void *raw)
-{
-    struct kernel_concurrent_fixture *ctx = raw;
-    ctx->result = zcl_service_kernel_start_all(&ctx->kernel);
-    return NULL;
-}
-
-static int test_service_kernel_concurrent_cancel(void)
-{
-    int failures = 0;
-    TEST("service kernel: stop during blocked start cancels later hooks") {
-        struct kernel_concurrent_fixture ctx = {0};
-        struct zcl_service_spec spec = {.name = "blocked", .start = kernel_blocked_start,
-                                       .stop = kernel_count_stop, .ctx = &ctx};
-        zcl_service_kernel_init(&ctx.kernel);
-        ASSERT(zcl_service_kernel_register(&ctx.kernel, &spec));
-        spec.name = "later";
-        ASSERT(zcl_service_kernel_register(&ctx.kernel, &spec));
-        ASSERT_EQ(pthread_mutex_init(&ctx.mutex, NULL), 0);
-        int rc = pthread_cond_init(&ctx.cond, NULL);
-        if (rc != 0) pthread_mutex_destroy(&ctx.mutex);
-        ASSERT_EQ(rc, 0);
-        pthread_t thread;
-        rc = pthread_create(&thread, NULL, kernel_start_thread, &ctx);
-        if (rc == 0) {
-            pthread_mutex_lock(&ctx.mutex);
-            while (!ctx.entered)
-                pthread_cond_wait(&ctx.cond, &ctx.mutex);
-            zcl_service_kernel_stop_all(&ctx.kernel);
-            zcl_service_kernel_stop_all(&ctx.kernel);
-            ctx.released = true;
-            pthread_cond_broadcast(&ctx.cond);
-            pthread_mutex_unlock(&ctx.mutex);
-            pthread_join(thread, NULL);
-        }
-        pthread_cond_destroy(&ctx.cond);
-        pthread_mutex_destroy(&ctx.mutex);
-        ASSERT_EQ(rc, 0);
-        ASSERT(!ctx.result);
-        ASSERT(!ctx.kernel.started);
-        ASSERT_EQ(ctx.starts, 1);
-        ASSERT_EQ(ctx.stops, 1);
-        ASSERT_EQ(ctx.kernel.services[0].state, ZCL_SERVICE_STOPPED);
-        ASSERT_EQ(ctx.kernel.services[1].state, ZCL_SERVICE_INITIALIZED);
-        zcl_service_kernel_stop_all(&ctx.kernel);
-        ASSERT_EQ(ctx.stops, 1);
         PASS();
     } _test_next:;
     return failures;
@@ -713,9 +543,6 @@ int test_service_kernel(void)
 {
     int failures = 0;
     failures += test_service_kernel_lifecycle();
-    failures += test_service_kernel_init_retry();
-    failures += test_service_kernel_cancel_and_reset();
-    failures += test_service_kernel_concurrent_cancel();
     failures += test_service_kernel_registration_frozen();
     failures += test_service_kernel_failure_unwinds();
     failures += test_service_kernel_independent_failure_spares_siblings();

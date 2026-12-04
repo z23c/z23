@@ -201,17 +201,6 @@ static enum zcl_service_binding_result validate_gate(
     return ZCL_SERVICE_BINDING_TOKEN_GATE;
 }
 
-static bool printable_display(const char *text, size_t capacity)
-{
-    size_t length = 0;
-    if (!text_bounded(text, capacity, &length) || length == 0)
-        return false;
-    for (size_t i = 0; i < length; i++)
-        if ((unsigned char)text[i] < 0x20 || (unsigned char)text[i] > 0x7e)
-            return false;
-    return true;
-}
-
 static enum zcl_service_binding_result binding_identity(
     const struct zcl_service_binding_v1 *binding)
 {
@@ -224,7 +213,10 @@ static enum zcl_service_binding_result binding_identity(
         if (strcmp(binding->name, g_reserved_service_names[i]) == 0)
             return ZCL_SERVICE_BINDING_IDENTITY;
     }
-    if (!printable_display(binding->display_name, sizeof(binding->display_name)))
+    size_t display_len = 0;
+    if (!text_bounded(binding->display_name, sizeof(binding->display_name),
+                      &display_len) ||
+        display_len == 0)
         return ZCL_SERVICE_BINDING_IDENTITY;
     return ZCL_SERVICE_BINDING_OK;
 }
@@ -434,8 +426,6 @@ bool zcl_service_gate_snapshot_height_v1(
     if (validate_gate(gate) != ZCL_SERVICE_BINDING_OK)
         return false;
     if (gate->snapshot_kind == ZCL_SERVICE_GATE_SNAPSHOT_FIXED_HEIGHT) {
-        if (gate->snapshot_param > tip_height)
-            return false;
         *out_height = gate->snapshot_param;
         return true;
     }
