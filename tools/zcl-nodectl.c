@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -118,6 +119,7 @@ static void copy_cstr(char *dst, size_t dst_sz, const char *src)
 
 static bool read_line_file(const char *path, char *out, size_t out_sz)
 {
+    if (!path || !out || out_sz == 0 || out_sz > INT_MAX) return false;
     FILE *fp = fopen(path, "r");
     if (!fp) return false;
     if (!fgets(out, (int)out_sz, fp)) {
@@ -183,16 +185,19 @@ static void base64_encode(const unsigned char *src, size_t len,
                           char *out, size_t out_sz)
 {
     size_t i = 0, o = 0;
-    while (i < len && o + 4 < out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!src && len) return;
+    while (i < len && out_sz - o > 4) {
         uint32_t v = (uint32_t)src[i] << 16;
-        int remain = (int)(len - i);
+        size_t remain = len - i;
         if (remain > 1) v |= (uint32_t)src[i + 1] << 8;
         if (remain > 2) v |= src[i + 2];
         out[o++] = b64_table[(v >> 18) & 0x3f];
         out[o++] = b64_table[(v >> 12) & 0x3f];
         out[o++] = (remain > 1) ? b64_table[(v >> 6) & 0x3f] : '=';
         out[o++] = (remain > 2) ? b64_table[v & 0x3f] : '=';
-        i += 3;
+        i += remain < 3 ? remain : 3;
     }
     out[o] = '\0';
 }
@@ -224,6 +229,7 @@ static int connect_local(int port)
 
 static bool recv_all(int fd, char *out, size_t out_sz)
 {
+    if (!out || out_sz == 0) return false;
     size_t used = 0;
     ssize_t n;
     while (used + 1 < out_sz) {
@@ -253,6 +259,7 @@ static bool rpc_call_json(struct rpc_target *target,
     char response[MAX_BUF];
     char *body_start;
 
+    if (!body_out || body_out_sz == 0) return false;
     if (!auth_ready(target)) return false;
     snprintf(auth_raw, sizeof(auth_raw), "%s:%s", target->auth.user, target->auth.pass);
     base64_encode((const unsigned char *)auth_raw, strlen(auth_raw), auth_b64, sizeof(auth_b64));
@@ -285,7 +292,9 @@ static bool rpc_call_json(struct rpc_target *target,
     body_start = strstr(response, "\r\n\r\n");
     if (!body_start) return false;
     body_start += 4;
-    snprintf(body_out, body_out_sz, "%s", body_start);
+    size_t body_len = strlen(body_start);
+    if (body_len >= body_out_sz) return false;
+    memcpy(body_out, body_start, body_len + 1);
     return true;
 }
 
@@ -303,7 +312,9 @@ static bool rpc_ready(struct rpc_target *target, int tries)
 static const char *json_find_key(const char *json, const char *key)
 {
     static char needle[128];
-    snprintf(needle, sizeof(needle), "\"%s\":", key);
+    if (!json || !key) return NULL;
+    int n = snprintf(needle, sizeof(needle), "\"%s\":", key);
+    if (n < 0 || (size_t)n >= sizeof(needle)) return NULL;
     return strstr(json, needle);
 }
 
@@ -340,6 +351,7 @@ static bool json_get_bool(const char *json, const char *key, bool *out)
 
 static bool json_get_string(const char *json, const char *key, char *out, size_t out_sz)
 {
+    if (!out || out_sz == 0) return false;
     const char *p = json_find_key(json, key);
     const char *start;
     const char *end;
@@ -353,7 +365,7 @@ static bool json_get_string(const char *json, const char *key, char *out, size_t
     end = strchr(start, '"');
     if (!end) return false;
     len = (size_t)(end - start);
-    if (len >= out_sz) len = out_sz - 1;
+    if (len >= out_sz) return false;
     memcpy(out, start, len);
     out[len] = '\0';
     return true;
@@ -361,6 +373,7 @@ static bool json_get_string(const char *json, const char *key, char *out, size_t
 
 static int run_cmd_capture(const char *const argv[], char *out, size_t out_sz)
 {
+    if (!argv || !argv[0] || !out || out_sz == 0) return -1;
     int pipefd[2];
     pid_t pid;
     int status;

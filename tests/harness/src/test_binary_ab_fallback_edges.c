@@ -26,6 +26,141 @@
  * test executable is the promoted image in the env cases; it is compared to
  * the slot byte for byte. */
 
+#if !defined(_WIN32)
+/* Exercise private courier helpers without adding a production API. The
+ * standalone driver selects these same cases without the full node harness. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#define main ab_bounds_nodectl_entry
+#define nodectl_bundle_stage ab_bounds_bundle_stage
+static int ab_bounds_nodectl_entry(int argc, char **argv);
+static int ab_bounds_bundle_stage(int argc, char **argv);
+#include "../../../tools/zcl-nodectl.c"
+#include "../../../tools/zcl_nodectl_bundle.c"
+#undef nodectl_bundle_stage
+#undef main
+
+static int ab_bounds_strings(void)
+{
+    char out[5] = "KEEP";
+    const char *json = "{\"k\":\"abcd\"}";
+    if (json_get_string(json, "k", out, 0) || strcmp(out, "KEEP") ||
+        json_get_string(json, "k", NULL, 5) ||
+        json_get_string(NULL, "k", out, sizeof(out)) ||
+        json_get_string(json, NULL, out, sizeof(out)) ||
+        json_get_string(json, "k", out, 4) || strcmp(out, "KEEP") ||
+        !json_get_string(json, "k", out, sizeof(out)) || strcmp(out, "abcd")) return 1;
+    char key[160]; memset(key, 'k', sizeof(key) - 1); key[sizeof(key) - 1] = 0;
+    if (json_find_key(json, key)) return 1;
+    puts("S635 JSON output and key bounds: PASS");
+    return 0;
+}
+
+static int ab_bounds_file(void)
+{
+    char out[5] = "X";
+    if (read_line_file(NULL, out, sizeof(out)) ||
+        read_line_file("unused", NULL, sizeof(out)) ||
+        read_line_file("unused", out, 0) ||
+        read_line_file("unused", out, (size_t)INT_MAX + 1) || out[0] != 'X') return 1;
+    puts("S635 file output capacity and integer conversion: PASS");
+    return 0;
+}
+
+static int ab_bounds_base64(void)
+{
+    char out[9] = "KEEP";
+    base64_encode((const unsigned char *)"abc", 3, out, 0);
+    if (strcmp(out, "KEEP")) return 1;
+    base64_encode(NULL, 0, NULL, 0);
+    base64_encode(NULL, 1, out, sizeof(out));
+    if (out[0]) return 1;
+    base64_encode((const unsigned char *)"abc", 3, out, 4);
+    if (out[0]) return 1;
+    base64_encode((const unsigned char *)"abc", 3, out, 5);
+    if (strcmp(out, "YWJj")) return 1;
+    base64_encode((const unsigned char *)"abc", (size_t)INT_MAX + 1, out, 5);
+    if (strcmp(out, "YWJj")) return 1;
+    base64_encode((const unsigned char *)"abcd", 4, out, sizeof(out));
+    if (strcmp(out, "YWJjZA==")) return 1;
+    base64_encode((const unsigned char *)"a", 1, out, sizeof(out));
+    if (strcmp(out, "YQ==")) return 1;
+    puts("S635 Base64 zero, exact and padded capacities: PASS");
+    return 0;
+}
+
+static int ab_bounds_io(void)
+{
+    char out[5] = "KEEP";
+    const char *args[] = {"/usr/bin/printf", "abcd", NULL};
+    if (recv_all(-1, out, 0) || recv_all(-1, NULL, sizeof(out)) ||
+        run_cmd_capture(args, out, 0) != -1 || strcmp(out, "KEEP") ||
+        run_cmd_capture(args, NULL, sizeof(out)) != -1 ||
+        run_cmd_capture(NULL, out, sizeof(out)) != -1) return 1;
+    if (run_cmd_capture(args, out, sizeof(out)) != 0 || strcmp(out, "abcd")) return 1;
+    puts("S635 process output bounds: PASS");
+    return 0;
+}
+
+static int ab_bounds_receive(void)
+{
+    char out[5]; int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return 1;
+    bool sent = send(sockets[0], "abcd", 4, 0) == 4;
+    close(sockets[0]);
+    bool received = recv_all(sockets[1], out, sizeof(out));
+    close(sockets[1]);
+    if (!sent || !received || strcmp(out, "abcd")) return 1;
+    puts("S635 receive exact capacity: PASS");
+    return 0;
+}
+
+static void ab_bounds_rpc_serve(int listener)
+{
+    int peer = accept(listener, NULL, NULL);
+    if (peer < 0) _exit(1);
+    char request[2048];
+    const char response[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+    bool ok = recv(peer, request, sizeof(request), 0) > 0 &&
+        send(peer, response, sizeof(response) - 1, 0) == (ssize_t)(sizeof(response) - 1);
+    close(peer); close(listener); _exit(ok ? 0 : 1);
+}
+
+static int ab_bounds_rpc_case(size_t cap, bool expected)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) return 1;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) ||
+        getsockname(listener, (struct sockaddr *)&addr, &len) || listen(listener, 1)) {
+        close(listener); return 1;
+    }
+    pid_t child = fork();
+    if (child < 0) { close(listener); return 1; }
+    if (!child) ab_bounds_rpc_serve(listener);
+    struct rpc_target target = {.port = ntohs(addr.sin_port), .auth = {.user = "u", .pass = "p"}};
+    char out[5] = "KEEP";
+    bool ok = rpc_call_json(&target, "getinfo", "[]", out, cap);
+    close(listener);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 1;
+    return ok != expected || strcmp(out, expected ? "abcd" : "KEEP");
+}
+
+static int ab_nodectl_bounds(void)
+{
+    (void)ab_bounds_nodectl_entry;
+    int failures = ab_bounds_strings() + ab_bounds_file() + ab_bounds_base64() +
+        ab_bounds_io() + ab_bounds_receive() + ab_bounds_rpc_case(5, true) +
+        ab_bounds_rpc_case(4, false);
+    if (!failures) puts("S635 RPC exact capacity and truncation refusal: PASS");
+    return failures;
+}
+#endif
+
+#if !defined(Z23_S635_STANDALONE)
 #include "test/test_core.h"
 #include "services/binary_ab_fallback.h"
 #include "config/cli_lane_defaults.h"
@@ -1154,7 +1289,7 @@ int ab_edges_contract(const char *dir);
 
 int ab_edges_contract(const char *dir)
 {
-    int failures = 0;
+    int failures = ab_nodectl_bounds();
     char mut[1100], cur[1200], lastgood[1200], streak[1200];
     snprintf(mut, sizeof(mut), "%s/edges", dir);
     if (mkdir(mut, 0700) != 0) {
@@ -1202,3 +1337,4 @@ int ab_edges_contract(const char *dir)
 }
 
 #endif
+#endif /* !Z23_S635_STANDALONE */
