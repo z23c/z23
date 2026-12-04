@@ -89,8 +89,8 @@ static struct zcl_result ntd_missing_verifier(bool kept)
     return ZCL_ERR(NTD_VERIFIER_MISSING, "tasks: the confined package verifier is unavailable on Windows; your selection and tasks are unchanged");
 #else
     return kept
-        ? ZCL_ERR(NTD_VERIFIER_MISSING, "tasks: install the confined package verifier to reopen your kept program; your selection and tasks are unchanged")
-        : ZCL_ERR(NTD_VERIFIER_MISSING, "tasks: install the confined package verifier before previewing");
+        ? ZCL_ERR(NTD_VERIFIER_MISSING, "tasks: the safety checker (package verifier) is missing. Install it beside z23 to reopen your saved program; your selection and tasks are unchanged")
+        : ZCL_ERR(NTD_VERIFIER_MISSING, "tasks: the safety checker (package verifier) is missing. Install it beside z23, then try the preview again");
 #endif
 }
 

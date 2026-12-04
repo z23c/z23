@@ -122,7 +122,7 @@ void zcl_native_handle_zcode_package_checkout(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID,
                                "MISSING_DESTINATION", "normalize", false,
-                               false, "destination is required", command);
+                               false, "Choose a new folder for the package files and provide its path as destination.", command);
         return;
     }
     struct vcs_package_store *store = vcs_package_store_open(
@@ -131,7 +131,7 @@ void zcl_native_handle_zcode_package_checkout(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "NO_STORE",
                                "execute", false, false,
-                               "the package store failed to open", datadir);
+                               "The package store could not be opened. Check that your data directory is accessible.", datadir);
         return;
     }
     struct vcs_package_checkout_metrics metrics;

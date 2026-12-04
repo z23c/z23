@@ -125,12 +125,12 @@ static const char *zsx_root_reject_detail(const struct json_value *input,
     }
     if (is_repro) {
         if (!zsx_root_ok(zsx_str(input, "method_root")))
-            return "a reproduction requires method_root";
+            return "To repeat a result, provide method_root: the method's 64-character lowercase hexadecimal hash.";
     } else if (!zsx_root_ok(zsx_str(input, "study_root")) ||
                !zsx_root_ok(zsx_str(input, "task_root")) ||
                !zsx_root_ok(zsx_str(input, "candidate_root")) ||
                !zsx_root_ok(zsx_str(input, "method_root"))) {
-        return "a benchmark run requires study_root, task_root, candidate_root, and method_root";
+        return "To run a benchmark, provide study_root, task_root, candidate_root, and method_root as 64-character lowercase hexadecimal hashes.";
     }
     return NULL;
 }
