@@ -188,14 +188,14 @@ struct zcl_result zcode_lane_find(
     struct vcs_zcode_lane_receipt_v1 receipt;
     if (!ndb || !ndb->open || !workspace || !source_root_sha3 || !out ||
         !db_zcode_lane_latest(ndb, source_root_sha3, &row))
-        return ZCL_ERR(-1, "zcode-lane-not-found");
+        return ZCL_ERR(-1, "zcode-lane-not-found: cannot find the saved progress; check the workspace, source ID, and open database");
     if (!lane_load_receipt(workspace, row.receipt_id, &receipt) ||
         !lane_row_matches_receipt(&row, &receipt))
-        return ZCL_ERR(-1, "zcode-lane-projection-or-cas-corrupt");
+        return ZCL_ERR(-1, "zcode-lane-projection-or-cas-corrupt: saved progress could not be verified; check the workspace and its stored receipt before continuing");
     struct zcode_lane_view_result_v1 view;
     uint32_t generation = 0;
     if (!lane_view_resolve(row.lane, &view, &generation))
-        return ZCL_ERR(-1, "zcode-lane-view-mismatch");
+        return ZCL_ERR(-1, "zcode-lane-view-mismatch: saved progress could not be displayed; check that the installed tools support this progress stage");
     lane_status_from_row(&row, &view, generation, out);
     return ZCL_OK;
 }

@@ -27,17 +27,17 @@ bool muse_run_write_atomic(const char *path, const char *text)
     size_t n;
     if (!text || !platform_private_destination_resolve(path, destination,
             sizeof(destination), parent, sizeof(parent))) {
-        fprintf(stderr, "muse_run: invalid evidence destination\n");
+        fprintf(stderr, "muse_run: cannot save run details; check the destination folder and the text to save\n");
         return false;
     }
     if (snprintf(tmp, sizeof(tmp), "%s.tmp-%d-%u", destination,
             (int)getpid(), atomic_fetch_add(&sequence, 1u)) >= (int)sizeof(tmp)) {
-        fprintf(stderr, "muse_run: evidence staging path too long\n");
+        fprintf(stderr, "muse_run: cannot save run details; choose a shorter destination path\n");
         return false;
     }
     f = fopen(tmp, "wbx");
     if (!f) {
-        fprintf(stderr, "muse_run: evidence staging refused: %s\n", tmp);
+        fprintf(stderr, "muse_run: cannot create a temporary file; check folder permissions and free space: %s\n", tmp);
         return false;
     }
     n = strlen(text);
@@ -46,12 +46,12 @@ bool muse_run_write_atomic(const char *path, const char *text)
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp, destination) != 0) {
         (void)unlink(tmp);
-        fprintf(stderr, "muse_run: evidence replacement refused: %s\n", path);
+        fprintf(stderr, "muse_run: could not finish saving run details; check folder permissions and free space: %s\n", path);
         return false;
     }
     /* After replacement, refusal means directory persistence is unconfirmed. */
     ok = platform_private_parent_flush(parent);
-    if (!ok) fprintf(stderr, "muse_run: evidence directory flush refused: %s\n", parent);
+    if (!ok) fprintf(stderr, "muse_run: run details were replaced, but saving them to disk could not be confirmed; check storage before relying on them: %s\n", parent);
     return ok;
 }
 

@@ -406,7 +406,7 @@ static void mr_audit_row(struct muse_audit *a, char *line)
     if (arrow) {
         *arrow = '\0';
         if (!muse_dequote(line)) {
-            mr_unreadable(a, "malformed quoting on a rename source path");
+            mr_unreadable(a, "Git returned an unreadable original filename for a renamed file; check git status before retrying");
             return;
         }
         mr_audit_path(a, line);
