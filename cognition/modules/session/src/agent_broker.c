@@ -121,8 +121,8 @@ static void agent_broker_bind_refuse_unregistered(char *why, size_t why_cap)
 {
     if (why && why_cap)
         snprintf(why, why_cap,
-                 "no property provider is registered: this broker has no "
-                 "authority and no property surface");
+                 "No property service is connected, so this agent cannot "
+                 "access properties. Connect a property service before starting the session.");
 }
 #endif
 

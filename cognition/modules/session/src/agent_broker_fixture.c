@@ -101,7 +101,7 @@ static bool fixture_query(void *ctx, const struct mvap_request *req,
 {
     (void)ctx;
     if (!req || !out)
-        LOG_FAIL(FIXTURE_TAG, "null argument in fixture query");
+        LOG_FAIL(FIXTURE_TAG, "Cannot read demo properties: provide a request and a place to store the result");
     return fixture_resolve(req, out);
 }
 
@@ -110,7 +110,7 @@ static bool fixture_plan(void *ctx, const struct mvap_request *req,
 {
     (void)ctx;
     if (!req || !out)
-        LOG_FAIL(FIXTURE_TAG, "null argument in fixture plan");
+        LOG_FAIL(FIXTURE_TAG, "Cannot plan a demo action: provide a request and a place to store the plan");
     return fixture_resolve(req, out);
 }
 
@@ -201,7 +201,7 @@ static bool build_demo_grant(struct agent_grant *g)
     memset(g, 0, sizeof(*g));
     uint8_t r[8];
     if (!rng_fill(r, sizeof(r)))
-        LOG_FAIL(FIXTURE_TAG, "rng_fill refused: cannot mint a demo grant id");
+        LOG_FAIL(FIXTURE_TAG, "Cannot create demo permissions: secure random bytes are unavailable; check the system random source before retrying");
     char id[17];
     zcl_hex_encode(r, sizeof(r), id);
     snprintf(g->grant_id, sizeof(g->grant_id), "%s", id);

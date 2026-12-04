@@ -73,10 +73,10 @@ bool agent_grant_add_property(struct agent_grant *g,
                               const uint8_t id[MVAP_PROPERTY_ID_LEN])
 {
     if (!g || !id)
-        LOG_FAIL(GRANT_TAG, "null argument g=%p id=%p", (void *)g,
+        LOG_FAIL(GRANT_TAG, "Cannot add a property: provide both a permission grant and a property ID (g=%p id=%p)", (void *)g,
                  (const void *)id);
     if (g->n_properties >= AGENT_GRANT_MAX_PROPS)
-        LOG_FAIL(GRANT_TAG, "grant %s already holds the maximum %d properties",
+        LOG_FAIL(GRANT_TAG, "Permission grant %s already includes the limit of %d properties; use a grant with fewer properties before adding another",
                  g->grant_id, AGENT_GRANT_MAX_PROPS);
     memcpy(g->properties[g->n_properties], id, MVAP_PROPERTY_ID_LEN);
     g->n_properties++;
