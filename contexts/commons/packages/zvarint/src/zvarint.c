@@ -89,10 +89,10 @@ const char *zvarint_err_str(zvarint_err e)
 {
     switch (e) {
     case ZVARINT_OK:              return "ok";
-    case ZVARINT_ERR_NULL:        return "null argument";
+    case ZVARINT_ERR_NULL:        return "Required input or output is missing.";
     case ZVARINT_ERR_TRUNCATED:   return "buffer ended mid-varint";
-    case ZVARINT_ERR_OVERFLOW:    return "more than 64 payload bits";
-    case ZVARINT_ERR_NONCANONICAL: return "non-canonical encoding";
+    case ZVARINT_ERR_OVERFLOW:    return "The encoded number is too large for a 64-bit value.";
+    case ZVARINT_ERR_NONCANONICAL: return "The number uses extra bytes; use its shortest encoding.";
     }
     return "unknown error";
 }

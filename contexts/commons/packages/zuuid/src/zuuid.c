@@ -161,10 +161,10 @@ const char *zuuid_err_str(zuuid_err e)
 {
     switch (e) {
     case ZUUID_OK:           return "ok";
-    case ZUUID_ERR_NULL:     return "null argument";
+    case ZUUID_ERR_NULL:     return "Required input or output is missing.";
     case ZUUID_ERR_FORMAT:   return "not a UUID shape";
-    case ZUUID_ERR_BAD_CHAR: return "non-hex digit";
-    case ZUUID_ERR_RNG:      return "random source failed";
+    case ZUUID_ERR_BAD_CHAR: return "Use only digits 0-9 and letters A-F (either case) in UUID fields.";
+    case ZUUID_ERR_RNG:      return "Could not get random bytes to create a UUID.";
     }
     return "unknown error";
 }

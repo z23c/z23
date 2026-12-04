@@ -157,7 +157,7 @@ const char *zbase58_err_str(zbase58_err e)
 {
     switch (e) {
     case ZBASE58_OK:          return "ok";
-    case ZBASE58_ERR_NULL:    return "null argument";
+    case ZBASE58_ERR_NULL:    return "Required input or output is missing.";
     case ZBASE58_ERR_SMALL:   return "output buffer too small";
     case ZBASE58_ERR_BAD_CHAR: return "character outside Base58 alphabet";
     }
