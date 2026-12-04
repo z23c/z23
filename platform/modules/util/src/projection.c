@@ -36,14 +36,14 @@ static bool prime_snapshot(sqlite3 *db)
 {
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, "SELECT 1", -1, &stmt, NULL) != SQLITE_OK) {
-        fprintf(stderr, "[projection] prime prepare: %s\n",  // obs-ok:projection-prime-failure
+        fprintf(stderr, "[projection] Could not prepare the database snapshot check; retry the read: %s\n",  // obs-ok:projection-prime-failure
                 sqlite3_errmsg(db));
         return false;
     }
     int rc = sqlite3_step(stmt);  // raw-sql-ok:kernel-primitive
     sqlite3_finalize(stmt);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        fprintf(stderr, "[projection] prime step: rc=%d %s\n",  // obs-ok:projection-prime-failure
+        fprintf(stderr, "[projection] Could not complete the database snapshot check; retry the read: rc=%d %s\n",  // obs-ok:projection-prime-failure
                 rc, sqlite3_errmsg(db));
         return false;
     }

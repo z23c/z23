@@ -129,16 +129,16 @@ static struct zcl_result copy_prepare_destination(int in, int out,
 {
     struct stat src_st, dst_st;
     if (fstat(in, &src_st) != 0)
-        return ZCL_ERR(-1, "fstat src failed: %s: %s", src_disp,
+        return ZCL_ERR(-1, "Could not check the source file; check access and retry: %s: %s", src_disp,
                        strerror(errno));
     if (fstat(out, &dst_st) != 0)
-        return ZCL_ERR(-1, "fstat dst failed: %s: %s", dst_disp,
+        return ZCL_ERR(-1, "Could not check the destination file; check access and retry: %s: %s", dst_disp,
                        strerror(errno));
     if (src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino)
         return ZCL_ERR(-1, "refusing same-inode copy: %s -> %s",
                        src_disp, dst_disp);
     if (ftruncate(out, 0) != 0)
-        return ZCL_ERR(-1, "truncate dst failed: %s: %s", dst_disp,
+        return ZCL_ERR(-1, "Could not clear the destination file for copying; check write access and retry: %s: %s", dst_disp,
                        strerror(errno));
     return ZCL_OK;
 }

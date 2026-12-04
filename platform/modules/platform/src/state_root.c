@@ -126,7 +126,7 @@ static bool state_root_base_from_known_folder(char base[32768])
     memcpy(&folder, &get_symbol, sizeof(folder));
     memcpy(&release, &free_symbol, sizeof(release));
     if (!folder || !release)
-        fprintf(stderr, "state_root: Windows folder API unavailable\n");
+        fprintf(stderr, "state_root: Could not locate your Windows app data folder. Set ZCL_STATE_ROOT to a private folder you can write to, then retry.\n");
     PWSTR wide = NULL;
     int n = 0;
     if (folder && release &&
