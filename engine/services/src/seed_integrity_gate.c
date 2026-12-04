@@ -65,7 +65,9 @@ static void gate_refuse(int height, const char *fmt, ...)
     va_end(ap);
 
     LOG_WARN("validation_pack",
-             "[validation_pack] SEED REFUSED at h=%d: %s", height, reason);
+             "[validation_pack] Cannot use this starting chain state at "
+             "h=%d: %s. Check the validation details before trying another "
+             "source for the starting state.", height, reason);
     struct blocker_record rec;
     if (blocker_init(&rec, "seed.linkage_gate", "validation_pack",
                      BLOCKER_PERMANENT, reason) &&

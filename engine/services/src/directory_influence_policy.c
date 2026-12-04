@@ -111,8 +111,8 @@ bool directory_influence_observe(bool netsplit_suspected, int32_t our_height,
             atomic_store(&g_onset_height, -1);
             blocker_clear(DIRECTORY_INFLUENCE_BLOCKER_ID);
             LOG_INFO("directory_influence",
-                     "network no longer contested — directory influence "
-                     "restored (degraded mode off)");
+                     "The network split warning has cleared. Peer discovery "
+                     "can use directory entries again; no action is needed.");
         }
         return true;
     }

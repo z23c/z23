@@ -140,7 +140,8 @@ bool syncsvc_header_band_continue(const struct active_chain *chain,
     band_cursor_advance(last_header);
 
     LOG_INFO("headers",
-             "header band backfill: continuing from h=%d (island_root=%d)",
+             "Filling a gap in downloaded block headers: continuing from "
+             "h=%d (island_root=%d). Sync is making progress; let it continue.",
              last_header->nHeight, island_root->nHeight);
     return true;
 }
