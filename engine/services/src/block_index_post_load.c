@@ -232,7 +232,7 @@ void promote_best_header_after_load(struct main_state *ms,
         } else
 #endif
         LOG_WARN("block_index",
-                 "loader: best-header promotion rejected code=%s h=%d",
+                 "loader: Could not select the latest known block header during startup; check the node health report for details. code=%s h=%d",
                  csr_result_name(prc), best->nHeight);
     }
 
@@ -249,7 +249,7 @@ void promote_best_header_after_load(struct main_state *ms,
                                                    "loader_best_header");
         if (!r.ok)
             LOG_WARN("block_index",
-                     "loader: best-header window seat failed h=%d: %s",
+                     "loader: Could not update the active chain view during startup; check the node health report for details. h=%d: %s",
                      best->nHeight, r.message);
     }
 }

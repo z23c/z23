@@ -84,7 +84,7 @@ void bic_write_envelope(struct node_db *ndb, int64_t row_count,
             "VALUES (1,?,?,strftime('%s','now'))",
             -1, &ins, NULL) != SQLITE_OK || !ins) {
         LOG_WARN("boot_index",
-                 "boot-index: envelope insert prepare failed: %s",
+                 "boot-index: Could not prepare to save the startup cache integrity record. Check available disk space and database access: %s",
                  sqlite3_errmsg(ndb->db));
         return;
     }
@@ -92,7 +92,7 @@ void bic_write_envelope(struct node_db *ndb, int64_t row_count,
         sqlite3_bind_blob(ins, 2, digest, 32, SQLITE_STATIC) != SQLITE_OK ||
         AR_STEP_WRITE(ins) != SQLITE_DONE)
         LOG_WARN("boot_index",
-                 "boot-index: envelope insert failed: %s",
+                 "boot-index: Could not save the startup cache integrity record. Check available disk space and database access: %s",
                  sqlite3_errmsg(ndb->db));
     sqlite3_finalize(ins);
 }
@@ -156,12 +156,12 @@ void bic_demote(struct node_db *ndb, int64_t row_count,
         if (ar_exec_write_sql(ndb->db, "DELETE FROM block_index_cache") !=
             SQLITE_OK)
             LOG_WARN("boot_index",
-                     "block_index_cache: demotion DELETE failed: %s",
+                     "block_index_cache: Could not discard the startup cache after an integrity mismatch. Check database access: %s",
                      sqlite3_errmsg(ndb->db));
         if (ar_exec_write_sql(ndb->db,
                 "DELETE FROM block_index_cache_envelope") != SQLITE_OK)
             LOG_WARN("boot_index",
-                     "block_index_cache_envelope: demotion DELETE failed: %s",
+                     "block_index_cache_envelope: Could not discard the startup cache integrity record after a mismatch. Check database access: %s",
                      sqlite3_errmsg(ndb->db));
     }
 }

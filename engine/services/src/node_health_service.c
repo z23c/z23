@@ -591,11 +591,14 @@ static void health_collect_utxo_count(struct node_health_snapshot *snapshot,
         if (log_throttle_should_emit(&warn, 1, now,
                                      UTXO_COUNT_REFRESH_WARN_SECS, &reps)) {
             if (have_good)
-                LOG_WARN("health", "[health] utxo count refresh failed on both "
-                         "handles; serving the last good value");
+                LOG_WARN("health", "[health] Could not refresh the unspent coin "
+                         "count from either database connection; showing the last "
+                         "known count. Check node health again after sync progresses.");
             else
-                LOG_WARN("health", "[health] utxo count refresh failed on both "
-                         "handles; no good value yet, serving 0");
+                LOG_WARN("health", "[health] Could not refresh the unspent coin "
+                         "count from either database connection; showing 0 because "
+                         "no count is available yet. This does not mean there are "
+                         "no coins. Check node health again after sync progresses.");
         }
         return;
     }
