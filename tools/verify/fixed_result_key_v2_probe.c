@@ -222,16 +222,23 @@ static bool source_profile_mutations(struct fixture *f)
 int main(void)
 {
     struct fixture f = {0};
-    if (!setup(&f)) return fprintf(stderr, "fixture_setup_failed\n"), 2;
-    if (!initial_and_epoch(&f)) return fprintf(stderr, "epoch_failed\n"), 2;
-    if (!fd_path_checks(&f)) return fprintf(stderr, "fd_paths_failed\n"), 2;
+    if (!setup(&f)) return fprintf(stderr, "fixture_setup_failed\n"
+        "Could not prepare the key-format check. Run from the repository root with the pinned compile profile available.\n"), 2;
+    if (!initial_and_epoch(&f)) return fprintf(stderr, "epoch_failed\n"
+        "The baseline key or build-epoch check failed. Review key construction and epoch normalization before retrying.\n"), 2;
+    if (!fd_path_checks(&f)) return fprintf(stderr, "fd_paths_failed\n"
+        "A file-descriptor path check failed. Review path normalization and rejection of incomplete paths before retrying.\n"), 2;
     if (!output_path_rejections(&f))
-        return fprintf(stderr, "output_paths_failed\n"), 2;
+        return fprintf(stderr, "output_paths_failed\n"
+            "An unsupported output path was not rejected as expected. Review output-path validation before retrying.\n"), 2;
     if (!invocation_rejections(&f))
-        return fprintf(stderr, "invocation_failed\n"), 2;
-    if (!root_mutations(&f)) return fprintf(stderr, "roots_failed\n"), 2;
+        return fprintf(stderr, "invocation_failed\n"
+            "An unsupported compiler invocation was not rejected as expected. Review argument and environment validation before retrying.\n"), 2;
+    if (!root_mutations(&f)) return fprintf(stderr, "roots_failed\n"
+        "Changed verification inputs did not produce the expected key or rejection. Review input binding and validation before retrying.\n"), 2;
     if (!source_profile_mutations(&f))
-        return fprintf(stderr, "source_profile_failed\n"), 2;
+        return fprintf(stderr, "source_profile_failed\n"
+            "The changed source or compile profile did not pass the rejection check. Review source and profile validation before retrying.\n"), 2;
     char closure[65];
     zcl_hex_encode(f.baseline.expected.closure_sha3, 32, closure);
     printf("fixed_result_v2_format_green=1 closure_sha3=%s "
