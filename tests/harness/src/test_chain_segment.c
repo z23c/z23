@@ -532,11 +532,41 @@ static int cs_filename_parsing(void)
     return failures;
 }
 
+static int cs_store_directory_bounds(void)
+{
+    int failures = 0;
+    char dir[3074], err[64];
+    /* A slash-only name would resolve to a real directory if truncated. */
+    memset(dir, '/', sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = '\0';
+    for (size_t n = 3072; n <= 3073; n++) {
+        dir[n] = '\0';
+        struct chain_segment_store *store = NULL;
+        err[0] = '\0';
+        enum cseg_status st = chain_segment_store_open(dir, &store, err, sizeof(err));
+        CS_CHECK("oversized directory refused with diagnostic",
+                 st == CSEG_ERR_ARG && store == NULL && err[0] != '\0');
+        chain_segment_store_close(store);
+        char sentinel = 'x';
+        st = chain_segment_store_open(dir, &store, &sentinel, 0);
+        CS_CHECK("zero-capacity diagnostic left untouched",
+                 st == CSEG_ERR_ARG && store == NULL && sentinel == 'x');
+        chain_segment_store_close(store);
+        st = chain_segment_store_open(dir, &store, NULL, sizeof(err));
+        CS_CHECK("null diagnostic accepted",
+                 st == CSEG_ERR_ARG && store == NULL);
+        chain_segment_store_close(store);
+        dir[n] = '/';
+    }
+    return failures;
+}
+
 int test_chain_segment(void);
 int test_chain_segment(void)
 {
     printf("\n=== chain_segment tests ===\n");
     int failures = 0;
+    failures += cs_store_directory_bounds();
     failures += cs_filename_parsing();
     failures += cs_index_bounds();
     failures += cs_roundtrip_read_back();

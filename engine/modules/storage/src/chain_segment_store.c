@@ -163,11 +163,17 @@ enum cseg_status chain_segment_store_open(const char *dir,
     if (!dir || !out) { css_set_err(err, errlen, "null dir/out"); return CSEG_ERR_ARG; }
     *out = NULL;
 
-    struct chain_segment_store *s = zcl_malloc(sizeof(*s), "css/open");
+    struct chain_segment_store *s;
+    size_t dirlen = strlen(dir);
+    if (dirlen >= sizeof(s->dir)) {
+        css_set_err(err, errlen, "segment directory name too long");
+        return CSEG_ERR_ARG;
+    }
+    s = zcl_malloc(sizeof(*s), "css/open");
     if (!s) { css_set_err(err, errlen, "alloc store"); return CSEG_ERR_IO; }
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->lock, NULL);
-    snprintf(s->dir, sizeof(s->dir), "%s", dir);
+    memcpy(s->dir, dir, dirlen + 1);
 
     enum cseg_status st = css_scan(s, err, errlen);
     if (st != CSEG_OK) {
