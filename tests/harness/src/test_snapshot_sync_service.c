@@ -38,7 +38,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void build_snapshot_chunk(struct byte_stream *s)
+static void build_snapshot_chunk_at_height(struct byte_stream *s,
+                                           uint32_t height)
 {
     const uint8_t txid[32] = {
         0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
@@ -60,10 +61,15 @@ static void build_snapshot_chunk(struct byte_stream *s)
     stream_write_bytes(s, txid, sizeof(txid));
     stream_write_u32_le(s, 2);
     stream_write_u64_le(s, 5000000000ULL);
-    stream_write_u32_le(s, 345678);
+    stream_write_u32_le(s, height);
     stream_write_u8(s, 0);
     stream_write_u8(s, (uint8_t)sizeof(script));
     stream_write_bytes(s, script, sizeof(script));
+}
+
+static void build_snapshot_chunk(struct byte_stream *s)
+{
+    build_snapshot_chunk_at_height(s, 345678);
 }
 
 static int test_snapshot_offer_trust_policy(void)
@@ -1542,6 +1548,50 @@ static int test_snapshot_sync_service_chunk_apply_failure_fails_closed(void)
     return failures;
 }
 
+static int test_snapshot_sync_service_chunk_height_high_bit(void)
+{
+    int failures = 0;
+
+    TEST("snapshot chunk height with the high bit set is refused") {
+        struct snapshot_sync_service svc;
+        struct node_db ndb;
+        struct db_service dbsvc;
+        struct app_runtime_context runtime;
+        struct byte_stream chunk;
+
+        memset(&svc, 0, sizeof(svc));
+        memset(&runtime, 0, sizeof(runtime));
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        db_service_init(&dbsvc);
+        ASSERT(db_service_attach(&dbsvc, &ndb));
+        ASSERT(db_service_start(&dbsvc));
+
+        runtime.db_service = &dbsvc;
+        app_runtime_set_current(&runtime);
+
+        snapsync_init(&svc, &ndb);
+        svc.state = SNAPSYNC_NEGOTIATING;
+        svc.start_time_us = 1;
+        svc.offered_count = 1;
+        svc.serving_peer_id = 7;
+
+        ASSERT(snapsync_begin_receive(&svc).ok);
+        /* 0x80000000: the old decoder shifted this byte into the sign bit. */
+        build_snapshot_chunk_at_height(&chunk, 0x80000000u);
+        ASSERT(snapsync_apply_chunk(&svc, chunk.data, chunk.size) < 0);
+        ASSERT(svc.state == SNAPSYNC_FAILED);
+        ASSERT(svc.received_utxos == 0);
+
+        stream_free(&chunk);
+        app_runtime_set_current(NULL);
+        db_service_stop(&dbsvc);
+        node_db_close(&ndb);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
 static int test_snapshot_accept_offer_with_few_utxos(void)
 {
     int failures = 0;
@@ -2432,6 +2482,7 @@ int test_snapshot_sync_service(void)
     failures += test_snapshot_sync_service_boot_discards_staging();
     failures += test_snapshot_sync_service_finalize_mismatch();
     failures += test_snapshot_sync_service_chunk_apply_failure_fails_closed();
+    failures += test_snapshot_sync_service_chunk_height_high_bit();
     failures += test_snapshot_accept_offer_with_few_utxos();
     failures += test_snapshot_accept_offer_with_real_utxos();
     failures += test_snapshot_recovery_request_allows_populated_utxos();

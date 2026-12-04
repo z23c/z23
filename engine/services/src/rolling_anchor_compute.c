@@ -33,6 +33,8 @@
 #include "storage/disk_block_io.h"
 #include "validation/chainstate.h"
 
+#include <limits.h>
+
 int ra_compile_time_end(void)
 {
     if (g_sha3_windows_count == 0) return -1; // raw-return-ok:sentinel-no-compile-time-windows
@@ -47,6 +49,34 @@ void ra_file_digest(const uint8_t *body, size_t body_len,
     sha3_256(body, body_len, out);
 }
 
+/* Absorb one block at height h into ctx. False leaves the stream and
+ * block released; the caller records h. */
+static bool ra_window_absorb_block(struct main_state *ms, const char *datadir,
+                                   int h, struct sha3_256_ctx *ctx,
+                                   struct byte_stream *s)
+{
+    struct block_index *bi = active_chain_at(&ms->chain_active, h);
+    struct block blk;
+
+    if (!bi || bi->nFile < 0 || !(bi->nStatus & BLOCK_HAVE_DATA))
+        return false; /* raw-return-ok:caller-records-failure-height */
+    block_init(&blk);
+    if (!read_block_from_disk_index_pread(&blk, bi, datadir)) {
+        block_free(&blk);
+        return false; /* raw-return-ok:caller-records-failure-height */
+    }
+    s->size = 0;
+    s->read_pos = 0;
+    s->error = false;
+    if (!block_serialize(&blk, s)) {
+        block_free(&blk);
+        return false; /* raw-return-ok:caller-records-failure-height */
+    }
+    sha3_256_write(ctx, s->data, s->size);
+    block_free(&blk);
+    return true;
+}
+
 /* Caller holds lock. Compute SHA3 over heights [start_h..start_h+999]
  * by reading each block from disk via active_chain. Returns true if
  * every block was read; false on any I/O failure. */
@@ -56,44 +86,29 @@ bool ra_compute_window_hash(struct main_state *ms,
                              uint8_t out_hash[32],
                              int *out_failure_height)
 {
-    *out_failure_height = -1;
-    if (!ms || !datadir || !datadir[0])
-        return false;
-
     struct sha3_256_ctx ctx;
-    sha3_256_init(&ctx);
-
     struct byte_stream s;
-    stream_init(&s, 4096);
-
     bool ok = true;
-    for (int h = start_h; h < start_h + (int)SHA3_WINDOW_SIZE; h++) {
-        struct block_index *bi = active_chain_at(&ms->chain_active, h);
-        if (!bi || bi->nFile < 0 ||
-            !(bi->nStatus & BLOCK_HAVE_DATA)) {
-            *out_failure_height = h;
+    int window_end;
+
+    if (out_failure_height)
+        *out_failure_height = -1;
+    /* start_h + SHA3_WINDOW_SIZE is signed overflow above INT_MAX - 1000.
+     * A null out pointer is refused before any write. */
+    if (!ms || !datadir || !datadir[0] || !out_hash ||
+        start_h > INT_MAX - (int)SHA3_WINDOW_SIZE)
+        return false; /* raw-return-ok:window-hash-predicate */
+
+    sha3_256_init(&ctx);
+    stream_init(&s, 4096);
+    window_end = start_h + (int)SHA3_WINDOW_SIZE;
+    for (int h = start_h; h < window_end; h++) {
+        if (!ra_window_absorb_block(ms, datadir, h, &ctx, &s)) {
+            if (out_failure_height)
+                *out_failure_height = h;
             ok = false;
             break;
         }
-        struct block blk;
-        block_init(&blk);
-        if (!read_block_from_disk_index_pread(&blk, bi, datadir)) {
-            block_free(&blk);
-            *out_failure_height = h;
-            ok = false;
-            break;
-        }
-        s.size = 0;
-        s.read_pos = 0;
-        s.error = false;
-        if (!block_serialize(&blk, &s)) {
-            block_free(&blk);
-            *out_failure_height = h;
-            ok = false;
-            break;
-        }
-        sha3_256_write(&ctx, s.data, s.size);
-        block_free(&blk);
     }
     stream_free(&s);
     if (ok) sha3_256_finalize(&ctx, out_hash);

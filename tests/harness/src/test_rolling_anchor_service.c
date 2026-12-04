@@ -331,6 +331,13 @@ static int ra_window_hash_envelope_checks(void)
             (int32_t)SHA3_WINDOW_SIZE - 1, NULL);
     RA_CHECK("window_hash_ending_at: NULL out is a named failure",
              !null_out.ok && null_out.message[0] != '\0');
+    /* end_h = -2147483001 is window-aligned: (end_h+1) % 1000 == 0, and
+     * end_h - 999 is below INT32_MIN. The subtraction must not overflow. */
+    struct zcl_result overflow =
+        rolling_anchor_window_hash_ending_at((int32_t)-2147483001, out);
+    RA_CHECK("window_hash_ending_at: start below INT32_MIN fails closed",
+             !overflow.ok && overflow.code == -3 &&
+                 overflow.message[0] != '\0');
     return failures;
 }
 

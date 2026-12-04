@@ -760,6 +760,36 @@ static int nc_case_onion_render(void)
     return failures;
 }
 
+static int nc_case_render_addr_bounds(void)
+{
+    int failures = 0;
+
+    printf("  render_addr rejects a short or empty buffer... ");
+    {
+        struct net_address clear = mk_addr(1, true, false, 9, 8033);
+        char tiny[4];
+        char untouched[4];
+
+        memset(tiny, 'Z', sizeof(tiny));
+        NC_CHECK(!network_crawler_render_addr(&clear, NULL, 8));
+        memset(untouched, 'Z', sizeof(untouched));
+        NC_CHECK(!network_crawler_render_addr(&clear, untouched, 0));
+        NC_CHECK(untouched[0] == 'Z');
+        NC_CHECK(!network_crawler_render_addr(&clear, tiny, sizeof(tiny)));
+        NC_CHECK(tiny[0] == '\0');
+
+        struct net_address onion = mk_onion(0x11, 8033);
+        char short_onion[16];
+        memset(short_onion, 'Z', sizeof(short_onion));
+        NC_CHECK(!network_crawler_render_addr(&onion, short_onion,
+                                              sizeof(short_onion)));
+        NC_CHECK(short_onion[0] == '\0');
+        printf("done\n");
+    }
+
+    return failures;
+}
+
 static int nc_case_not_probed_fold(void)
 {
     int failures = 0;
@@ -1118,6 +1148,7 @@ int test_network_crawler(void)
     failures += nc_case_dumper_eclipse();
     failures += nc_case_eclipse_condition();
     failures += nc_case_onion_render();
+    failures += nc_case_render_addr_bounds();
     failures += nc_case_not_probed_fold();
     failures += nc_case_onion_phase();
     failures += nc_case_onion_not_probed();

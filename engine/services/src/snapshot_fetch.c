@@ -31,7 +31,9 @@
 #include "util/trace.h"
 
 #include "snapshot_sync_internal.h"
+#include "base/serialize_le.h"
 
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -305,21 +307,35 @@ static uint64_t snapsync_chunk_read_le(const uint8_t *p, size_t nbytes)
     return v;
 }
 
+/* True when [pos, pos+need) lies inside chunk_len. Size_t addition wraps,
+ * so the check is need <= len && pos <= len - need. */
+static bool snapsync_chunk_have(size_t chunk_len, size_t pos, size_t need)
+{
+    return need <= chunk_len && pos <= chunk_len - need;
+}
+
 /* Decode the fixed 48-byte entry prefix (txid, vout, value, height) and
- * advance *pos past it. The caller has checked that 48 bytes remain. */
-static void snapsync_chunk_read_fixed(const uint8_t *chunk_data, size_t *pos, struct db_utxo *u)
+ * advance *pos past it. The caller has checked that 48 bytes remain.
+ * Height is a signed chain height: a uint32 above INT_MAX is refused
+ * before any conversion to int. */
+static bool snapsync_chunk_read_fixed(const uint8_t *chunk_data, size_t *pos,
+                                     struct db_utxo *u)
 {
     size_t p = *pos;
+    uint32_t height;
 
     memcpy(u->txid, chunk_data + p, 32); p += 32;
     u->vout = (uint32_t)snapsync_chunk_read_le(chunk_data + p, 4);
     p += 4;
     u->value = (int64_t)snapsync_chunk_read_le(chunk_data + p, 8);
     p += 8;
-    u->height = (int)(chunk_data[p] | (chunk_data[p+1] << 8) |
-                (chunk_data[p+2] << 16) | (chunk_data[p+3] << 24));
+    height = zcl_read_u32_le(chunk_data + p);
+    if (height > (uint32_t)INT_MAX)
+        return false; /* raw-return-ok:caller-logs-height-out-of-range */
+    u->height = (int)height;
     p += 4;
     *pos = p;
+    return true;
 }
 
 /* Extra bytes that follow a script-length prefix byte: 2 for 253, 4 for 254. */
@@ -391,6 +407,54 @@ static bool snapsync_chunk_commit_batch(struct snapshot_sync_service *svc, bool 
     return true;
 }
 
+/* Parse one staging entry at *pos. Returns 1, or -1 after logging. */
+static int snapsync_apply_one_entry(struct snapshot_sync_service *svc,
+                                    const uint8_t *chunk_data,
+                                    size_t chunk_len, size_t *pos,
+                                    uint32_t index)
+{
+    struct db_utxo u;
+    uint64_t slen;
+    size_t ext;
+
+    if (!snapsync_chunk_have(chunk_len, *pos, 48))
+        LOG_ERR("snapshot_sync", "apply_chunk: truncated entry %u at pos %zu (need 48, have %zu)", index, *pos, chunk_len);
+
+    memset(&u, 0, sizeof(u));
+    if (!snapsync_chunk_read_fixed(chunk_data, pos, &u))
+        LOG_ERR("snapshot_sync", "apply_chunk: height out of int range, entry %u", index);
+
+    if (*pos >= chunk_len)
+        LOG_ERR("snapshot_sync", "apply_chunk: truncated at coinbase flag, entry %u pos %zu", index, *pos);
+    u.is_coinbase = (chunk_data[(*pos)++] != 0);
+
+    if (*pos >= chunk_len)
+        LOG_ERR("snapshot_sync", "apply_chunk: truncated at script varint, entry %u pos %zu", index, *pos);
+    slen = chunk_data[(*pos)++];
+    ext = snapsync_chunk_varint_ext(slen);
+    if (ext && !snapsync_chunk_have(chunk_len, *pos, ext)) {
+        if (ext == 2)
+            LOG_ERR("snapshot_sync", "apply_chunk: truncated at 2-byte varint, entry %u pos %zu", index, *pos);
+        else
+            LOG_ERR("snapshot_sync", "apply_chunk: truncated at 4-byte varint, entry %u pos %zu", index, *pos);
+    }
+    slen = snapsync_chunk_varint_value(chunk_data, pos, slen, ext);
+    if (slen > (uint64_t)SIZE_MAX ||
+        !snapsync_chunk_have(chunk_len, *pos, (size_t)slen))
+        LOG_ERR("snapshot_sync", "apply_chunk: script overflows chunk, entry %u pos %zu slen %llu", index, *pos, (unsigned long long)slen);
+
+    u.script = (uint8_t *)(chunk_data + *pos);
+    u.script_len = (size_t)slen;
+    *pos += (size_t)slen;
+
+    u.script_type = utxo_classify_script(u.script, u.script_len,
+                                         u.address_hash, &u.has_address);
+
+    if (!snapsync_insert_staging_raw(svc->ndb, &u))
+        LOG_ERR("snapshot_sync", "apply_chunk: staging insert failed at entry %u vout=%u", index, u.vout);
+    return 1;
+}
+
 static int snapsync_apply_chunk_local(struct snapshot_sync_service *svc,
                                       const uint8_t *chunk_data,
                                       size_t chunk_len)
@@ -412,35 +476,10 @@ static int snapsync_apply_chunk_local(struct snapshot_sync_service *svc,
         LOG_ERR("snapshot_sync", "apply_chunk: bad entry count %u", entries);
 
     for (uint32_t i = 0; i < entries; i++) {
-        if (pos + 48 > chunk_len) LOG_ERR("snapshot_sync", "apply_chunk: truncated entry %u at pos %zu (need 48, have %zu)", i, pos, chunk_len);
-
-        struct db_utxo u;
-        memset(&u, 0, sizeof(u));
-        snapsync_chunk_read_fixed(chunk_data, &pos, &u);
-
-        if (pos >= chunk_len) LOG_ERR("snapshot_sync", "apply_chunk: truncated at coinbase flag, entry %u pos %zu", i, pos);
-        u.is_coinbase = (chunk_data[pos++] != 0);
-
-        if (pos >= chunk_len) LOG_ERR("snapshot_sync", "apply_chunk: truncated at script varint, entry %u pos %zu", i, pos);
-        uint64_t slen = chunk_data[pos++];
-        size_t ext = snapsync_chunk_varint_ext(slen);
-        if (ext && pos + ext > chunk_len) {
-            if (ext == 2) LOG_ERR("snapshot_sync", "apply_chunk: truncated at 2-byte varint, entry %u pos %zu", i, pos);
-            else LOG_ERR("snapshot_sync", "apply_chunk: truncated at 4-byte varint, entry %u pos %zu", i, pos);
-        }
-        slen = snapsync_chunk_varint_value(chunk_data, &pos, slen, ext);
-        if (pos + slen > chunk_len) LOG_ERR("snapshot_sync", "apply_chunk: script overflows chunk, entry %u pos %zu slen %llu", i, pos, (unsigned long long)slen);
-
-        u.script = (uint8_t *)(chunk_data + pos);
-        u.script_len = (size_t)slen;
-        pos += slen;
-
-        u.script_type = utxo_classify_script(u.script, u.script_len,
-                                             u.address_hash, &u.has_address);
-
-        if (!snapsync_insert_staging_raw(svc->ndb, &u))
-            LOG_ERR("snapshot_sync", "apply_chunk: staging insert failed at entry %u vout=%u", i, u.vout);
-        applied++;
+        int one = snapsync_apply_one_entry(svc, chunk_data, chunk_len, &pos, i);
+        if (one < 0)
+            return -1; /* raw-return-ok:apply-one-entry-logged */
+        applied += one;
     }
 
     if (!snapsync_chunk_account(svc, applied, &commit_batch, &received,

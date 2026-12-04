@@ -393,17 +393,30 @@ static bool ra_note_window_read_failure(int sealed_end,
     return false;
 }
 /* First window start after current_end (>= 0 here), or -1 when it is not
- * window aligned. */
+ * window aligned. current_end + 1 is not representable at INT_MAX. */
 static int ra_first_window_start(int current_end)
 {
-    int next_start = ((current_end + 1) / (int)SHA3_WINDOW_SIZE) *
-                     (int)SHA3_WINDOW_SIZE;
+    int next_start;
+
+    if (current_end >= INT_MAX)
+        return -1; /* raw-return-ok:not an error, the caller extends nothing */
+    next_start = ((current_end + 1) / (int)SHA3_WINDOW_SIZE) *
+                 (int)SHA3_WINDOW_SIZE;
     if (next_start <= current_end) {
         /* Should be exactly current_end + 1, but be defensive. */
         next_start = current_end + 1;
         if (next_start % SHA3_WINDOW_SIZE != 0) return -1; /* raw-return-ok:not an error, the caller extends nothing */
     }
     return next_start;
+}
+
+/* End height of the window starting at next_start. INT_MAX means the end
+ * does not fit in int; extend_if_due's immutable-tip compare then stops. */
+static int ra_window_last_height(int next_start)
+{
+    if (next_start > INT_MAX - ((int)SHA3_WINDOW_SIZE - 1))
+        return INT_MAX;
+    return next_start + (int)SHA3_WINDOW_SIZE - 1;
 }
 
 enum ra_commit_status {
@@ -419,7 +432,13 @@ static enum ra_commit_status ra_commit_window(int next_start,
 {
     pthread_mutex_lock(&g_ra.lock);
     if (g_ra.count == g_ra.capacity) {
-        int new_cap = g_ra.capacity ? g_ra.capacity * 2 : 16;
+        int new_cap;
+
+        if (g_ra.capacity > INT_MAX / 2) {
+            pthread_mutex_unlock(&g_ra.lock);
+            return RA_COMMIT_NOMEM;
+        }
+        new_cap = g_ra.capacity ? g_ra.capacity * 2 : 16;
         struct ra_record *r =
             zcl_realloc(g_ra.windows,
                         (size_t)new_cap * sizeof(*r),
@@ -470,7 +489,7 @@ int rolling_anchor_extend_if_due(struct main_state *ms,
     if (next_start < 0) return 0;
     int extended = 0;
     while (extended < cap) {
-        int last_h_in_win = next_start + (int)SHA3_WINDOW_SIZE - 1;
+        int last_h_in_win = ra_window_last_height(next_start);
         if (last_h_in_win > zcl_immutable_height(tip)) {
             atomic_fetch_add(&g_ra.total_skipped_depth, 1);
             break;
@@ -529,9 +548,12 @@ struct zcl_result rolling_anchor_window_hash_ending_at(int32_t end_h,
      * ending at end_h has end_h+1 a multiple of SHA3_WINDOW_SIZE. */
     if (((int64_t)end_h + 1) % (int)SHA3_WINDOW_SIZE != 0)
         return ZCL_ERR(-2, "window_hash_ending_at: end_h=%d not window-end", end_h);
-    int32_t start_height = end_h - (int)SHA3_WINDOW_SIZE + 1;
-    if (start_height < 0)
+    /* end_h - 999 overflows int32 when end_h is a negative window end near
+     * INT32_MIN (for example -2147483001). Compute the start in int64. */
+    int64_t start64 = (int64_t)end_h - (int64_t)SHA3_WINDOW_SIZE + 1;
+    if (start64 < 0 || start64 > (int64_t)INT32_MAX)
         return ZCL_ERR(-3, "window_hash_ending_at: end_h=%d start<0", end_h);
+    int32_t start_height = (int32_t)start64;
     pthread_mutex_lock(&g_ra.lock);
     /* Compile-time prefix windows first (g_sha3_windows is start-indexed). */
     int compile_end = ra_compile_time_end();
@@ -749,7 +771,13 @@ struct zcl_result rolling_anchor_test_commit_window(int32_t start_height,
                        start_height, expected_start);
     }
     if (g_ra.count == g_ra.capacity) {
-        int new_capacity = g_ra.capacity ? g_ra.capacity * 2 : 16;
+        int new_capacity;
+
+        if (g_ra.capacity > INT_MAX / 2) {
+            pthread_mutex_unlock(&g_ra.lock);
+            return ZCL_ERR(-1, "rolling_anchor test commit: capacity overflow");
+        }
+        new_capacity = g_ra.capacity ? g_ra.capacity * 2 : 16;
         struct ra_record *windows = zcl_realloc(
             g_ra.windows, (size_t)new_capacity * sizeof(*windows),
             "rolling_anchor.test.windows");

@@ -277,13 +277,21 @@ bool network_crawler_render_addr(const struct net_address *addr,
         return false;
     if (net_addr_is_tor(&addr->svc.addr)) {
         char host[NCRAWL_ONION_HOST_LEN + 1];
+        int n;
+
         if (!ncrawl_onion_hostname(&addr->svc.addr, host, sizeof(host)))
             return false; // raw-return-ok:unrenderable-onion-becomes-NOT_PROBED
-        return snprintf(out, out_size, "%s:%u", host, addr->svc.port) > 0 &&
-               out[0] != '\0';
+        n = snprintf(out, out_size, "%s:%u", host, addr->svc.port);
+        if (n > 0 && (size_t)n < out_size)
+            return true;
+        out[0] = '\0';
+        return false; // raw-return-ok:truncated-render-is-not-an-address
     }
-    net_service_to_string(&addr->svc, out, out_size);
-    return out[0] != '\0';
+    int n = net_service_to_string(&addr->svc, out, out_size);
+    if (n > 0 && (size_t)n < out_size)
+        return true;
+    out[0] = '\0';
+    return false; // raw-return-ok:truncated-render-is-not-an-address
 }
 
 bool network_crawler_onion_probe_available(void)
