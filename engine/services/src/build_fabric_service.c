@@ -204,7 +204,7 @@ struct zcl_result build_fabric_worker_capability_check(
     const char *capabilities, const char *wanted)
 {
     if (!bf_capability_has(capabilities, wanted))
-        return ZCL_ERR(-1, "worker lacks requested build capability");
+        return ZCL_ERR(-1, "This worker cannot run the requested build. Choose a worker that supports this build type.");
     return ZCL_OK;
 }
 

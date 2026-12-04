@@ -454,7 +454,7 @@ struct zcl_result bfat_cached_tool_hashes(
     if (!bfat_sha3_file(desc->compiler_driver, driver_sha3) ||
         !bfat_sha3_file(desc->compiler_backend, backend_sha3) ||
         !bfat_sha3_file(desc->assembler, assembler_sha3))
-        return ZCL_ERR(-1, "executor-toolchain-cache-stale: tool bytes");
+        return ZCL_ERR(-1, "executor-toolchain-cache-stale: tool bytes. The saved build tools could not be read. Ask the host operator to check the tool installation, then retry the build.");
     return ZCL_OK;
 }
 
