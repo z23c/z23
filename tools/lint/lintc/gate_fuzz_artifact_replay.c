@@ -59,9 +59,9 @@ int far_floor(struct far_ctx *c, int count, int flr, const char *hint)
         return 0;
     fprintf(c->err, "%s: FATAL — scan set is '%d' (< floor %d).\n", k_far_gate,
             count, flr);
-    fputs("  The scan producer (find/glob/grep) returned too little; a\n", c->err);
-    fputs("  scanned dir/file was likely renamed, moved, or deleted.\n", c->err);
-    fputs("  Refusing to report 'clean' off a hollow (empty) scan.\n", c->err);
+    fputs("  Too few files were found to check this reliably.\n", c->err);
+    fputs("  Check whether a scanned file or directory was moved or deleted.\n", c->err);
+    fputs("  Restore the expected inputs or update the scan paths before retrying.\n", c->err);
     fprintf(c->err, "  %s\n", hint);
     return 2;
 }

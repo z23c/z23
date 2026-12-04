@@ -215,9 +215,11 @@ static int abr_enter_root(void)
     char root[ABR_PATH];
     struct stat st;
     if (cic_repo_root(root, sizeof root) || chdir(root) != 0)
-        return abr_fatal("cannot enter the repository root");
+        return abr_fatal("cannot enter the repository root; run this check from "
+                         "a Z23 checkout you can access");
     if (stat(ABR_BUNDLER, &st) != 0 || !S_ISREG(st.st_mode))
-        return abr_fatal("bundler not found at %s", ABR_BUNDLER);
+        return abr_fatal("bundler not found at %s; restore this tracked script "
+                         "before retrying", ABR_BUNDLER);
     return ABR_OK;
 }
 
@@ -244,11 +246,13 @@ static int abr_work(struct abr_ctx *c, int selftest)
     char tmpl[ABR_PATH];
     const char *tmpdir = env_or("TMPDIR", ABR_TMP_DEFAULT);
     if (csr_mkdirs(tmpdir) != 0 || abr_pathf(tmpl, "%s/zcl-app-bundle-repro.XXXXXX", tmpdir))
-        return abr_fatal("could not create a temp dir");
+        return abr_fatal("could not create a temp dir; check free space and "
+                         "write access to TMPDIR (or the default temp directory)");
     if (lsc_install() != 0)
         return abr_fatal("could not install the signal handlers");
     if (!mkdtemp(tmpl))
-        return abr_fatal("could not create a temp dir");
+        return abr_fatal("could not create a temp dir; check free space and "
+                         "write access to TMPDIR (or the default temp directory)");
     memcpy(c->tmp, tmpl, sizeof c->tmp);
     rc = selftest ? abr_selftest_darwin(c) : abr_prove(c);
     if (rc == ABR_OK && !selftest)

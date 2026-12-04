@@ -385,12 +385,16 @@ static int ccp_table(const struct ccp_opts *o, const struct ccp_meas *meas,
 int ccp_core(const struct ccp_opts *o)
 {
     if (!lct_readable(o->baseline) || lintc_is_dir(o->baseline)) {
-        fprintf(o->err, "baseline not found: %s\n", o->baseline);
+        fprintf(o->err, "baseline not found: %s\n"
+                "Check that the baseline is a readable file; use --baseline=PATH "
+                "if it is stored elsewhere.\n", o->baseline);
         return 2;
     }
     if (!o->bench_file && access(o->binary, X_OK) != 0) {
         fprintf(o->err, "binary not found/executable: %s "
-                "(build first: make zclassic23)\n", o->binary);
+                "(build first: make zclassic23)\n"
+                "Check that the file exists and is executable; use --binary=PATH "
+                "to select another build.\n", o->binary);
         return 2;
     }
     fprintf(o->out, "crypto-perf gate: measuring %s (margin=%s, history=%s)\n",
