@@ -57,11 +57,11 @@ static int read_values(long long *v, size_t capacity, size_t *n) {
     int rc = read_integer(&look, &value);
     if (rc == 0) return 0;
     if (rc == -2) {
-      fprintf(stderr, "zsort: input read failed\n");
+      fprintf(stderr, "zsort: input read failed; check the source file or pipe and try again.\n");
       return 1;
     }
     if (rc < 0 || *n == capacity) {
-      fprintf(stderr, "zsort: invalid integer or input capacity exceeded\n");
+      fprintf(stderr, "zsort: invalid integer or input capacity exceeded; use whole numbers within the signed 64-bit range and at most 1048576 values.\n");
       return 2;
     }
     v[(*n)++] = value;
@@ -74,7 +74,7 @@ static int print_values(const long long *v, const size_t *perm, size_t n) {
   }
   if (!n || (fflush(stdout) == 0 && !ferror(stdout))) return 0;
 failed:
-  fprintf(stderr, "zsort: output write failed\n");
+  fprintf(stderr, "zsort: output write failed; check the destination file or pipe.\n");
   return 1;
 }
 
@@ -91,7 +91,10 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "--index") == 0) {
       index = 1;
     } else {
-      fprintf(stderr, "usage: zsort [--stable] [--index] < ints\n");
+      fprintf(stderr, "usage: zsort [--stable] [--index] < ints\n"
+                      "Sort whole numbers from standard input in ascending order, one per output line.\n"
+                      "--stable keeps equal values in input order; --index uses the index-sorting mode.\n"
+                      "Example: zsort < numbers.txt\n");
       return 2;
     }
   }

@@ -19,7 +19,9 @@ static int do_one(int enc, const char *s)
         : zpuny_decode_utf8(s, strlen(s), out, sizeof out, &n);
     if (st != ZPUNY_OK) {
         fprintf(stderr, "zpuny: %s: %s\n", s,
-                st == ZPUNY_OVERFLOW ? "label too long" : "bad input");
+                st == ZPUNY_OVERFLOW
+                    ? "label too long; try a shorter label"
+                    : "bad input; use UTF-8 text with enc or a Punycode label with dec");
         return 1;
     }
     printf("%.*s\n", (int)n, out);
@@ -29,7 +31,10 @@ static int do_one(int enc, const char *s)
 int main(int argc, char **argv)
 {
     if (argc < 2 || (strcmp(argv[1], "enc") != 0 && strcmp(argv[1], "dec") != 0)) {
-        fprintf(stderr, "usage: zpuny enc|dec [label]...\n");
+        fprintf(stderr, "usage: zpuny enc|dec [label]...\n"
+                        "Use enc to convert a UTF-8 label to Punycode, or dec to convert it back.\n"
+                        "Give labels as arguments, or send one label per line on standard input.\n"
+                        "Example: zpuny dec bcher-kva\n");
         return 2;
     }
     int enc = argv[1][0] == 'e';
