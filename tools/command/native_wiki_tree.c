@@ -64,8 +64,8 @@ bool wk_fail_path(struct zcl_command_reply *reply, enum wk_status st,
 {
     if (st == WK_ESCAPES)
         wk_fail(reply, code ? "OUTSIDE_CODE" : "OUTSIDE_DOCS",
-                code ? "path resolves outside the repository"
-                     : "path resolves outside docs/", field);
+                code ? "This path points outside the repository. Choose a path inside the repository, including any symbolic link target."
+                     : "This path points outside docs/. Choose a path inside docs/, including any symbolic link target.", field);
     else if (st == WK_EXCLUDED)
         wk_fail(reply, "EXCLUDED_PATH", "the source tree does not serve "
                 "dot directories, build, test-tmp, dist, docs or vendor "

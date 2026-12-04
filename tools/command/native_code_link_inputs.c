@@ -12,11 +12,11 @@ void zcl_native_handle_code_link_inputs(const struct zcl_command_request *reques
     if (!zcl_link_inputs_relative(path) || strlen(path) > 1024) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
             ZCL_COMMAND_EXIT_INVALID, "INVALID_PATH", "normalize", false, false,
-            "code link-inputs requires a normalized repo-relative path", "");
+            "Give code link-inputs a path relative to the repository root, such as tools/command/native_code_command.c. Use / separators, omit . and .. segments, and keep the path within 1024 bytes.", "");
         return;
     }
     if (!zcl_link_inputs_query(zcl_native_source_root(request), path, &reply->data))
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
             ZCL_COMMAND_EXIT_INTERNAL, "LINK_INPUTS_FAILED", "render", false, false,
-            "cannot render bounded observed link inputs", "");
+            "Could not prepare the observed link-input report. Retry the command.", "");
 }

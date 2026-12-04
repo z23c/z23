@@ -75,7 +75,7 @@ struct codeindex *code_open(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_OPEN",
                                "dispatch", true, false,
-                               "could not open or rebuild the code index",
+                               "Could not open or rebuild the code index. Check that the source root is readable and its .codeindex directory is writable, then retry.",
                                zcl_native_source_root(request));
     }
     return ci;
@@ -93,7 +93,7 @@ struct codeindex *code_open_source_view(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_OPEN",
                                "dispatch", true, false,
-                               "could not open or rebuild the source index",
+                               "Could not open or rebuild the source index. Check that the source root is readable and its .codeindex directory is writable, then retry.",
                                zcl_native_source_root(request));
     }
     return ci;
@@ -491,7 +491,7 @@ void zcl_native_handle_code_tests(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_PATH",
                                "normalize", false, false,
-                               "code tests requires a repo-relative path", "");
+                               "Choose a file to find its test group. Give code tests a path relative to the repository root, such as tools/command/native_code_command.c.", "");
         return;
     }
 
