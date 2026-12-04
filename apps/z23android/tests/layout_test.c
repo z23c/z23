@@ -236,7 +236,57 @@ static void card_fields(void)
     card_paths(&card);
     card_cuts(&card);
     assert(zapp_card_is(&card, "clip") && !zapp_card_is(&card, "phone") && !zapp_card_is(NULL, "clip"));
+    assert(!zapp_card_is(&card, NULL));
     json_free(&card);
+}
+/* A truncated expected schema must never match a card's complete schema. */
+static void long_card_kind(void)
+{
+    char kind[ZAPP_NAME_CAP + 1], schema[ZAPP_NAME_CAP];
+    memset(kind, 'a', sizeof(kind) - 1); kind[sizeof(kind) - 1] = 0;
+    memcpy(schema, "zcl.", 4);
+    memset(schema + 4, 'a', sizeof(schema) - 5); schema[sizeof(schema) - 1] = 0;
+    struct json_value card;
+    json_init(&card);
+    json_set_object(&card);
+    assert(json_push_kv_str(&card, "schema", schema));
+    assert(!zapp_card_is(&card, kind));
+    json_free(&card);
+}
+static void long_card_schema(void)
+{
+    char kind[ZAPP_NAME_CAP - 12], schema[ZAPP_NAME_CAP + 1];
+    memset(kind, 'a', sizeof(kind) - 1); kind[sizeof(kind) - 1] = 0;
+    int n = snprintf(schema, sizeof(schema), "zcl.%s_card.v1", kind);
+    assert(n == ZAPP_NAME_CAP - 1);
+    struct json_value card;
+    json_init(&card); json_set_object(&card);
+    assert(json_push_kv_str(&card, "schema", schema));
+    assert(zapp_card_is(&card, kind));
+    json_free(&card);
+    schema[n] = 'x'; schema[n + 1] = 0;
+    json_init(&card); json_set_object(&card);
+    assert(json_push_kv_str(&card, "schema", schema));
+    assert(!zapp_card_is(&card, kind));
+    json_free(&card);
+}
+static void write_file(const char *path, const char *text);
+static void null_read_arguments(const char *scratch)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/null-args.json", scratch);
+    write_file(path, "{}");
+    size_t length = 0;
+    assert(!zapp_layout_read(NULL, &length, reason, sizeof(reason)));
+    assert(strstr(reason, "required"));
+    assert(!zapp_layout_read(path, NULL, reason, sizeof(reason)));
+    char *data = zapp_layout_read(path, &length, NULL, 160);
+    assert(data && length == 2 && !strcmp(data, "{}"));
+    free(data);
+    assert(unlink(path) == 0);
+    assert(!zapp_layout_read(scratch, &length, NULL, 160));
+    assert(!zapp_layout_read("/nonexistent/home.json", &length, NULL, 160));
+    assert(zapp_layout_text_lines(NULL, 3) == 0);
 }
 /* home.json comes from shared storage: only a regular file within the size limit is read, never through a link. */
 static void write_file(const char *path, const char *text)
@@ -319,6 +369,7 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     read_checks(argv[1]);
+    null_read_arguments(argv[1]);
     replaced_layout_same_mtime(argv[1]);
     valid_layout();
     unknown_fields_are_ignored();
@@ -330,6 +381,8 @@ int main(int argc, char **argv)
     size_limit();
     malformed_documents();
     card_fields();
+    long_card_kind();
+    long_card_schema();
     text_lines();
     puts("layout tests passed");
     return 0;

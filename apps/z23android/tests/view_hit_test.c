@@ -64,6 +64,7 @@ static void hidden_view_takes_no_tap(void)
 
 int main(void)
 {
+    assert(!zapp_view_hit(NULL, 0.0f, 0.0f));
     scrolled_out_button_takes_no_tap();
     partly_visible_button_takes_its_visible_part();
     visible_part_is_moved_into_the_window();

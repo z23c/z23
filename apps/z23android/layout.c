@@ -225,15 +225,30 @@ bool zapp_card_field(const struct json_value *card, const char *path, char *out,
 }
 bool zapp_card_is(const struct json_value *card, const char *kind)
 {
-    char schema[ZAPP_NAME_CAP];
-    if (!zapp_card_field(card, "schema", schema, sizeof(schema))) return false;
+    if (!kind) return false;
+    const struct json_value *schema = card ? json_get(card, "schema") : NULL;
+    if (!schema || schema->type != JSON_STR || !schema->val.s) return false;
     char expected[ZAPP_NAME_CAP];
-    snprintf(expected, sizeof(expected), "zcl.%s_card.v1", kind);
-    return !strcmp(schema, expected);
+    int n = snprintf(expected, sizeof(expected), "zcl.%s_card.v1", kind);
+    if (n < 0 || (size_t)n >= sizeof(expected)) return false;
+    return !strcmp(schema->val.s, expected);
 }
 
+static char *read_regular(int fd, size_t size, char *reason, size_t reason_cap)
+{
+    char *data = calloc(size + 1, 1);
+    if (!data) { snprintf(reason, reason_cap, "out of memory"); return NULL; }
+    size_t got = 0;
+    ssize_t n;
+    while (got < size && (n = read(fd, data + got, size - got)) > 0) got += (size_t)n;
+    if (got != size) { snprintf(reason, reason_cap, "cannot read the file"); free(data); return NULL; }
+    return data;
+}
 char *zapp_layout_read(const char *path, size_t *length, char *reason, size_t reason_cap)
 {
+    char fallback[160];
+    if (!reason) { reason = fallback; reason_cap = sizeof(fallback); }
+    if (!path || !length) { snprintf(reason, reason_cap, "path and length are required"); return NULL; }
     struct stat info;
     char *data = NULL;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -241,19 +256,16 @@ char *zapp_layout_read(const char *path, size_t *length, char *reason, size_t re
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) snprintf(reason, reason_cap, "it is not a regular file");
     else if (info.st_size < 0 || (uintmax_t)info.st_size > ZAPP_LAYOUT_MAX_BYTES)
         snprintf(reason, reason_cap, "it is larger than %u bytes", ZAPP_LAYOUT_MAX_BYTES);
-    else if (!(data = malloc((size_t)info.st_size + 1))) snprintf(reason, reason_cap, "out of memory");
     else {
-        size_t got = 0;
-        ssize_t n;
-        while (got < (size_t)info.st_size && (n = read(fd, data + got, (size_t)info.st_size - got)) > 0) got += (size_t)n;
-        if (got != (size_t)info.st_size) { snprintf(reason, reason_cap, "cannot read the file"); free(data); data = NULL; }
-        else { data[got] = 0; *length = got; }
+        data = read_regular(fd, (size_t)info.st_size, reason, reason_cap);
+        if (data) *length = (size_t)info.st_size;
     }
     close(fd);
     return data;
 }
 int zapp_layout_text_lines(const struct zapp_node *node, int wrapped)
 {
+    if (!node) return 0;
     if (node->lines > 0) return node->lines;
     if (wrapped <= 0) return 0;
     return node->max_lines > 0 && wrapped > node->max_lines ? node->max_lines : wrapped;
