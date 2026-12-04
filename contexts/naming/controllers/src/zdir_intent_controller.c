@@ -65,10 +65,10 @@ static struct zcl_result zdic_build_register_script(
     size_t expected = ZDIR_INTENT_KEY_OFFSET +
                       (has_key ? ZDIR_PUBKEY_LEN : 0);
     if (request->semantics_len != expected)
-        return ZCL_ERR(-3, "ZDIR register semantic length is invalid");
+        return ZCL_ERR(-3, "Directory registration details are incomplete; create a new registration request");
     if (known) {
         if (!previous->owner_address[0])
-            return ZCL_ERR(-4, "ZDIR row has no provable owner");
+            return ZCL_ERR(-4, "The directory entry has no verified owner; check its registration before updating it");
         snprintf(owner, ONION_DIRECTORY_ADDRESS_MAX, "%s",
                  previous->owner_address);
     }
@@ -86,13 +86,13 @@ static struct zcl_result zdic_build_deregister_script(
 {
     if (request->semantics[0] != 0 ||
         request->semantics_len != ZDIR_INTENT_KEY_OFFSET)
-        return ZCL_ERR(-5, "ZDIR deregister semantic payload is invalid");
+        return ZCL_ERR(-5, "Directory removal details are invalid; create a new removal request");
     if (!known)
-        return ZCL_ERR(-6, "ZDIR hostname is not registered");
+        return ZCL_ERR(-6, "This address is not registered in the directory; check the address before removing it");
     if (strcmp(previous->status, ONION_DIRECTORY_STATUS_RETIRED) == 0)
-        return ZCL_ERR(-7, "ZDIR hostname is already retired");
+        return ZCL_ERR(-7, "This address has already been removed from the directory; no removal is needed");
     if (!previous->owner_address[0])
-        return ZCL_ERR(-8, "ZDIR row has no provable owner");
+        return ZCL_ERR(-8, "The directory entry has no verified owner; check its registration before removing it");
     snprintf(owner, ONION_DIRECTORY_ADDRESS_MAX, "%s",
              previous->owner_address);
     *script_len = zdir_build_deregister(script, capacity, hostname);

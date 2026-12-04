@@ -139,7 +139,7 @@ static bool znin_check_response(struct json_value *body,
     if (znin_rpc_error(body, &error) || body->type != JSON_OBJ) {
         char message[256];
         snprintf(message, sizeof(message), "%s",
-                 error && error[0] ? error : "znam_intent reported an error");
+                 error && error[0] ? error : "The name request failed; check the node connection and request details");
         json_free(body);
         znin_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
                   "ZNAM_INTENT_REFUSED", "execute", message, "znam_intent");
@@ -150,7 +150,7 @@ static bool znin_check_response(struct json_value *body,
     if (!status || strcmp(status, expected) != 0) {
         char message[192];
         snprintf(message, sizeof(message),
-                 "ZNAM intent expected %s, got %s", expected,
+                 "The name request is incomplete (expected %s, received %s); check its status before trying again", expected,
                  status && status[0] ? status : "absent");
         json_free(body);
         znin_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,

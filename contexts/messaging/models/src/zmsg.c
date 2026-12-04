@@ -79,7 +79,7 @@ bool db_zmsg_validate(const struct zmsg_message *msg,
 {
     ar_errors_clear(errors);
     if (!msg) {
-        ar_errors_add(errors, "msg", "is NULL");
+        ar_errors_add(errors, "msg", "is missing; provide a message to save");
         return false;
     }
 
@@ -87,7 +87,7 @@ bool db_zmsg_validate(const struct zmsg_message *msg,
 
     validates_custom(errors,
         memcmp(msg->msg_id, zero32, 32) != 0,
-        "msg_id", "can't be all zero (pre-compute via zmsg_compute_id)");
+        "msg_id", "is missing; create a message ID before saving");
     validates_presence_of(errors, msg, sender);
     validates_presence_of(errors, msg, recipient);
     validates_presence_of(errors, msg, body);
