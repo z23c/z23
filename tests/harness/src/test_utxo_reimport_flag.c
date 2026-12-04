@@ -57,10 +57,56 @@ static void urf_write_byte(const char *path, char c)
     }
 }
 
+static int urf_check_path_bounds(void)
+{
+    int failures = 0;
+    char dir[PATH_MAX];
+    if (!urf_make_tmpdir(dir, sizeof(dir)))
+        return 1;
+    char padded[601];
+    size_t len = strlen(dir);
+    if (len > 496) {
+        rmdir(dir);
+        return 1;
+    }
+    memcpy(padded, dir, len);
+    memset(padded + len, '/', sizeof(padded) - len - 1);
+    padded[496] = '\0';
+    URF_CHECK("maximum fitting marker path writes", utxo_reimport_flag_set(padded));
+    URF_CHECK("maximum fitting marker path clears", utxo_reimport_flag_check_and_clear(padded));
+
+    /* One byte too long: the old implementation used needs_reimpor. */
+    padded[496] = '/';
+    padded[497] = '\0';
+    char decoy[PATH_MAX + 32];
+    int n = snprintf(decoy, sizeof(decoy), "%s/needs_reimpor", dir);
+    if (n < 0 || (size_t)n >= sizeof(decoy)) {
+        rmdir(dir);
+        return failures + 1;
+    }
+    urf_write_byte(decoy, '0');
+    URF_CHECK("truncated-path fixture exists", urf_file_exists(decoy));
+    URF_CHECK("one-byte overflow write rejected", !utxo_reimport_flag_set(padded));
+    FILE *f = fopen(decoy, "r");
+    int byte = f ? fgetc(f) : EOF;
+    if (f) fclose(f);
+    URF_CHECK("rejected write preserves adjacent file", byte == '0');
+    urf_write_byte(decoy, '1');
+    URF_CHECK("one-byte overflow read rejected", !utxo_reimport_flag_check_and_clear(padded));
+    URF_CHECK("rejected read preserves adjacent file", urf_file_exists(decoy));
+    memset(padded + 497, '/', sizeof(padded) - 498);
+    padded[600] = '\0';
+    URF_CHECK("oversized datadir write rejected", !utxo_reimport_flag_set(padded));
+    URF_CHECK("oversized datadir read rejected", !utxo_reimport_flag_check_and_clear(padded));
+    remove(decoy);
+    rmdir(dir);
+    return failures;
+}
+
 int test_utxo_reimport_flag(void)
 {
     printf("\n=== utxo_reimport_flag tests ===\n");
-    int failures = 0;
+    int failures = urf_check_path_bounds();
 
     /* ── 1. Absent flag → false, no side effect ─────────────────── */
     {

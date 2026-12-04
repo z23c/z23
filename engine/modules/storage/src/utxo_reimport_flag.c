@@ -12,14 +12,24 @@
 #include <stdio.h>
 #include <string.h>
 
-bool utxo_reimport_flag_check_and_clear(const char *datadir)
+static bool reimport_flag_path(const char *datadir, char *out, size_t cap)
 {
     if (!datadir)
         return false;
+    int n = snprintf(out, cap, "%s/needs_reimport", datadir);
+    if (n < 0 || (size_t)n >= cap) {
+        fprintf(stderr,  // obs-ok:storage-primitive-error
+                "[storage] utxo_reimport_flag: marker path too long or formatting failed\n");
+        return false;
+    }
+    return true;
+}
 
+bool utxo_reimport_flag_check_and_clear(const char *datadir)
+{
     char flag_path[512];
-    snprintf(flag_path, sizeof(flag_path),
-             "%s/needs_reimport", datadir);
+    if (!reimport_flag_path(datadir, flag_path, sizeof(flag_path)))
+        return false;
 
     FILE *flag = fopen(flag_path, "r");
     if (!flag)
@@ -44,12 +54,9 @@ bool utxo_reimport_flag_check_and_clear(const char *datadir)
 
 bool utxo_reimport_flag_set(const char *datadir)
 {
-    if (!datadir)
-        return false;
-
     char flag_path[512];
-    snprintf(flag_path, sizeof(flag_path),
-             "%s/needs_reimport", datadir);
+    if (!reimport_flag_path(datadir, flag_path, sizeof(flag_path)))
+        return false;
 
     FILE *flag = fopen(flag_path, "w");
     if (!flag) {
