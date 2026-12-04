@@ -134,13 +134,16 @@ static void lab_err_reply(struct zcl_command_reply *reply, enum lab_err err)
 {
     switch (err) {
     case LAB_E_NOT_FOUND:
-        lab_fail(reply, "LAB_FILE_NOT_FOUND", "load", "the source file does not exist");
+        lab_fail(reply, "LAB_FILE_NOT_FOUND", "load", "the source file does not exist; check the path or try "
+                 "z23 lab run tests/fixtures/lab/hello.c");
         break;
     case LAB_E_TOO_LARGE:
         lab_fail(reply, "LAB_TOO_LARGE", "load", "the source exceeds 262144 bytes");
         break;
     case LAB_E_NO_COMPILER:
-        lab_fail(reply, "LAB_NO_COMPILER", "toolchain", "no `cc` was found on PATH");
+        lab_fail(reply, "LAB_NO_COMPILER", "toolchain", "no `cc` was found on PATH; install a C23 compiler: Debian/Ubuntu: "
+                 "sudo apt install build-essential; macOS: xcode-select --install "
+                 "(running lab needs Linux)");
         break;
     case LAB_E_UNSUPPORTED:
         lab_fail(reply, "LAB_UNSUPPORTED", "load", "the lab runs on Linux hosts only");
@@ -157,7 +160,8 @@ static void lab_err_reply(struct zcl_command_reply *reply, enum lab_err err)
         break;
     default:
         lab_fail(reply, "LAB_BAD_FILE", "load",
-                 "the source must be a .c path naming a regular file you own");
+                 "the source must be a .c path naming a regular file you own; "
+                 "save C source as hello.c, not hello.cpp or hello.txt");
         break;
     }
 }
@@ -248,6 +252,9 @@ void lab_unconfined(struct zcl_command_reply *reply)
     lab_fail(reply, "LAB_UNCONFINED", "confine",
              "Landlock and seccomp cannot be applied on this host, so the "
              "program was not run; compile_only still works");
+    snprintf(reply->error.next_action, sizeof(reply->error.next_action),
+             "Use --compile_only=true to check C without running it, or use a "
+             "Linux host with Landlock and seccomp; the run profile cannot be relaxed.");
 }
 
 /* ── cache ──────────────────────────────────────────────────────────── */
@@ -481,6 +488,55 @@ static void lab_run_dispatch(struct lab_ctx *ctx, const struct lab_req *req,
         lab_run_execute(ctx, req, reply);
 }
 
+/* Guidance is added after publication, including on a cache hit; stored
+ * receipts and their confinement evidence stay byte-for-byte unchanged. */
+static bool lab_field_true(const struct json_value *value, const char *key)
+{
+    const struct json_value *field = json_get(value, key);
+    return field && field->type == JSON_BOOL && json_get_bool(field);
+}
+
+static const char *lab_run_result_hint(const struct json_value *data,
+                                      const struct json_value *run)
+{
+    const struct json_value *sanitizer = json_get(data, "sanitizer");
+    if (json_get_int(json_get(sanitizer, "findings")) > 0)
+        return "The sanitizer found a memory or undefined-behavior error. Fix data.sanitizer.first, then run again.";
+    if (json_get_int(json_get(run, "signal")) > 0)
+        return "The program was stopped by a signal; check data.run.signal_name and stderr. "
+               "The sandbox blocks network access, fork and access outside its allowed files.";
+    if (json_get_int(json_get(run, "exit_code")) != 0)
+        return "The program returned a nonzero exit code. Check data.run.stderr and the program's return statement, then retry.";
+    return "The program finished successfully. Edit your .c file and repeat your lab run command to try a change.";
+}
+
+
+static bool lab_run_guidance(struct json_value *data, bool compile_only)
+{
+    const struct json_value *compile = json_get(data, "compile");
+    const struct json_value *run = json_get(data, "run");
+    if (!compile)
+        return true;
+    const char *hint = NULL;
+    if (!lab_field_true(compile, "ok"))
+        hint = "Fix the source at data.compile.diagnostics, then repeat your lab run command";
+    else if (lab_field_true(run, "timed_out"))
+        hint = "The program exceeded its time limit and was stopped. Check for a loop "
+               "or raise --timeout_ms (maximum 60000), for example --timeout_ms=10000; the sandbox stays on.";
+    else if (lab_field_true(run, "disk_exceeded"))
+        hint = "The program exceeded its private workdir limit (64 MiB). Write less "
+               "temporary data; the run profile keeps this limit fixed.";
+    else if (compile_only)
+        hint = "Compilation is complete. Omit --compile_only=true to run the program in the sandbox.";
+    else if (!lab_field_true(run, "ran"))
+        hint = "The program could not be started. Check available memory and lab state directory access, then retry.";
+    else
+        hint = lab_run_result_hint(data, run);
+    if (!hint)
+        return true;
+    return json_push_kv_str(data, "next_action", hint);
+}
+
 /* lab.run into reply. With ctx NULL the leaf owns the context it loads; a
  * caller that passes its own ctx has loaded the source (as lab.promote does
  * before lab.test) and closes it with lab_ctx_close. */
@@ -508,12 +564,8 @@ void lab_run_context(const struct zcl_command_request *request,
     if (own)
         lab_ctx_close(ctx);
     lab_deps_free(req.deps);
-    const struct json_value *compile = json_get(&reply->data, "compile");
-    const struct json_value *compiled = compile ? json_get(compile, "ok") : NULL;
-    if (reply->status == ZCL_COMMAND_STATUS_PASSED && compiled &&
-        compiled->type == JSON_BOOL && !json_get_bool(compiled) &&
-        !json_push_kv_str(&reply->data, "next_action",
-                         "Fix the source at data.compile.diagnostics, then repeat your lab run command"))
+    if (reply->status == ZCL_COMMAND_STATUS_PASSED &&
+        !lab_run_guidance(&reply->data, req.compile_only))
         lab_fail(reply, "LAB_ALLOC", "serialize", "the guidance could not be built");
 }
 

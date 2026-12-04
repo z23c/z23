@@ -205,14 +205,19 @@ static bool lab_case_known_keys(const struct json_value *o)
     return true;
 }
 
+static bool lab_case_name_ok(const struct json_value *name)
+{
+    return name && name->type == JSON_STR && json_get_str(name)[0] &&
+           strlen(json_get_str(name)) <= LAB_NAME_MAX;
+}
+
 static bool lab_case_fields_ok(const struct json_value *o)
 {
     const struct json_value *name = json_get(o, "name");
     const struct json_value *in = json_get(o, "stdin");
     const struct json_value *out = json_get(o, "expect_stdout");
     const struct json_value *ex = json_get(o, "expect_exit");
-    if (!name || name->type != JSON_STR || !json_get_str(name)[0] ||
-        strlen(json_get_str(name)) > LAB_NAME_MAX)
+    if (!lab_case_name_ok(name))
         return false;
     if (in && (in->type != JSON_STR || strlen(json_get_str(in)) > LAB_STDIN_MAX))
         return false;
@@ -289,6 +294,14 @@ static void lab_cases_free(struct lab_cases *cs)
     json_free(&cs->doc);
 }
 
+static void lab_cases_guidance(struct zcl_command_reply *reply)
+{
+    snprintf(reply->error.next_action, sizeof(reply->error.next_action),
+             "Start with cases=[{\"name\":\"hello\",\"expect_exit\":0}]. "
+             "Use 1..256 named cases; a cases file must be a regular "
+             "file you own, not a symlink, and at most 1 MiB.");
+}
+
 bool lab_cases_snapshot(const struct zcl_command_request *request,
                         struct lab_case_snapshot *cases, struct zcl_command_reply *reply)
 {
@@ -297,6 +310,7 @@ bool lab_cases_snapshot(const struct zcl_command_request *request,
     if (!lab_cases_open(request, &cs) || !lab_cases_parse(&cs)) {
         lab_cases_free(&cs);
         lab_fail(reply, "LAB_BAD_CASES", "normalize", "cases must be a valid nonempty case array");
+        lab_cases_guidance(reply);
         return false;
     }
     cases->parsed = cs.doc;
@@ -711,6 +725,13 @@ static bool lab_test_normalize(const struct zcl_command_request *request,
                             &r->deps, reply);
 }
 
+static bool lab_test_read(struct lab_ctx *ctx, const char *source,
+                           const char *file, struct zcl_command_reply *reply)
+{
+    return source ? lab_ctx_read_inline(ctx, source, reply)
+                  : lab_ctx_read(ctx, file, reply);
+}
+
 void lab_test_context(const struct zcl_command_request *request,
                             struct lab_ctx *ctx, struct zcl_command_reply *reply,
                             const struct json_value *parsed)
@@ -729,8 +750,8 @@ void lab_test_context(const struct zcl_command_request *request,
         lab_fail(reply, "LAB_BAD_CASES", "normalize",
                  "cases is a JSON array of 1..256 objects with name, and "
                  "optional stdin, args, expect_stdout, expect_exit (0..255)");
-    } else if (!own_ctx || (source ? lab_ctx_read_inline(ctx, source, reply)
-                                   : lab_ctx_read(ctx, file, reply))) {
+        lab_cases_guidance(reply);
+    } else if (!own_ctx || lab_test_read(ctx, source, file, reply)) {
         if (!lab_root_test(ctx, &cs, r.sanitize, r.timeout_ms, r.mem_mb, r.deps))
             lab_fail(reply, "LAB_ALLOC", "root", "the lab could not allocate");
         else if (r.fresh || !lab_cache_serve(ctx, reply)) {
