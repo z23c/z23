@@ -43,9 +43,11 @@ struct zcl_result snapshot_manifest_parse(struct snapshot_manifest *out,
                                 struct byte_stream *s,
                                 enum snapshot_manifest_result *result)
 {
+    struct snapshot_manifest decoded;
+
     if (result)
         *result = SNAPSHOT_MANIFEST_OK;
-    if (!out || !s) {
+    if (!out) {
         if (result)
             *result = SNAPSHOT_MANIFEST_NULL_ARG;
         return ZCL_ERR(-1, "snapshot_manifest_parse: null arg out=%p s=%p",
@@ -53,7 +55,16 @@ struct zcl_result snapshot_manifest_parse(struct snapshot_manifest *out,
     }
 
     memset(out, 0, sizeof(*out));
-    if (!snapshot_manifest_read_fields(out, s)) {
+    if (!s || (s->size > 0 && !s->data)) {
+        if (result)
+            *result = SNAPSHOT_MANIFEST_NULL_ARG;
+        return ZCL_ERR(-1, "snapshot_manifest_parse: null arg out=%p s=%p",
+                       (void *)out, (void *)s);
+    }
+
+    memset(&decoded, 0, sizeof(decoded));
+    if (s->size > s->capacity ||
+        !snapshot_manifest_read_fields(&decoded, s)) {
         if (result)
             *result = SNAPSHOT_MANIFEST_TRUNCATED;
         return ZCL_ERR(-2,
@@ -68,7 +79,25 @@ struct zcl_result snapshot_manifest_parse(struct snapshot_manifest *out,
                        "snapshot_manifest_parse: trailing bytes pos=%zu/%zu",
                        s->read_pos, s->size);
     }
+    *out = decoded;
     return ZCL_OK;
+}
+
+static bool snapshot_manifest_digest_equal(const uint8_t a[32],
+                                           const uint8_t b[32])
+{
+    uint8_t difference = 0;
+
+    for (size_t i = 0; i < 32; i++)
+        difference |= (uint8_t)(a[i] ^ b[i]);
+    return difference == 0;
+}
+
+static bool snapshot_manifest_digest_is_zero(const uint8_t digest[32])
+{
+    static const uint8_t zero[32];
+
+    return snapshot_manifest_digest_equal(digest, zero);
 }
 
 static enum snapshot_manifest_result snapshot_manifest_validate_common(
@@ -87,11 +116,11 @@ static enum snapshot_manifest_result snapshot_manifest_validate_common(
         return SNAPSHOT_MANIFEST_STALE_SCHEMA;
     if (!zcl_is_snapshot_anchor_acceptable(m->height, m->peer_tip_height))
         return SNAPSHOT_MANIFEST_UNFINAL;
-    if (zcl_chainwork_is_zero(m->chain_work))
+    if (snapshot_manifest_digest_is_zero(m->chain_work))
         return SNAPSHOT_MANIFEST_WEAK_WORK;
-    if (zcl_chainwork_is_zero(m->mmr_root))
+    if (snapshot_manifest_digest_is_zero(m->mmr_root))
         return SNAPSHOT_MANIFEST_NO_MMR;
-    if (zcl_chainwork_is_zero(m->mmb_root))
+    if (snapshot_manifest_digest_is_zero(m->mmb_root))
         return SNAPSHOT_MANIFEST_NO_MMB;
     return SNAPSHOT_MANIFEST_OK;
 }

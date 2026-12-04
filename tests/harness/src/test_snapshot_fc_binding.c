@@ -34,6 +34,7 @@
 #include "net/protocol.h"
 #include "net/snapshot_sync_contract.h"
 #include "platform/clock.h"
+#include "services/snapshot_manifest.h"
 #include "sync/sync_state.h"
 #include "util/safe_alloc.h"
 #include "validation/main_state.h"
@@ -1177,10 +1178,265 @@ static int fcb_case_cooldown_keeps_stall_blacklist(void)
     return failures;
 }
 
+#define FCB_MANIFEST_WIRE_BYTES 192u
+#define FCB_MANIFEST_MAX_UTXOS 100000000ULL
+#define FCB_MANIFEST_MAX_TOTAL_BYTES (100ULL * 1024ULL * 1024ULL * 1024ULL)
+
+static void fcb_valid_manifest(struct snapshot_manifest *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->height = 10000;
+    m->peer_tip_height = 10010;
+    m->num_utxos = 1234;
+    m->total_bytes = 5678;
+    m->protocol_version = FAST_SYNC_PROTOCOL_VERSION;
+    m->snapshot_schema_version = FAST_SYNC_SNAPSHOT_SCHEMA_VERSION;
+    memset(m->block_hash, 0x11, 32);
+    memset(m->utxo_root, 0x22, 32);
+    memset(m->mmr_root, 0x33, 32);
+    memset(m->mmb_root, 0x44, 32);
+    memset(m->chain_work, 0x55, 32);
+}
+
+static bool fcb_write_manifest(struct byte_stream *wire,
+                               const struct snapshot_manifest *m)
+{
+    return stream_write_i32_le(wire, m->height) &&
+           stream_write_bytes(wire, m->block_hash, 32) &&
+           stream_write_bytes(wire, m->utxo_root, 32) &&
+           stream_write_bytes(wire, m->mmr_root, 32) &&
+           stream_write_u64_le(wire, m->num_utxos) &&
+           stream_write_u64_le(wire, m->total_bytes) &&
+           stream_write_bytes(wire, m->mmb_root, 32) &&
+           stream_write_u32_le(wire, m->protocol_version) &&
+           stream_write_u32_le(wire, m->snapshot_schema_version) &&
+           stream_write_i32_le(wire, m->peer_tip_height) &&
+           stream_write_bytes(wire, m->chain_work, 32);
+}
+
+static bool fcb_parse_manifest(const struct byte_stream *wire, size_t size,
+                               struct snapshot_manifest *m,
+                               enum snapshot_manifest_result *result)
+{
+    struct byte_stream in;
+    bool ok;
+
+    stream_init_from_data(&in, wire->data, size);
+    ok = snapshot_manifest_parse(m, &in, result).ok;
+    stream_free(&in);
+    return ok;
+}
+
+static bool fcb_manifest_is_zero(const struct snapshot_manifest *m)
+{
+    const uint8_t *bytes = (const uint8_t *)m;
+    uint8_t any = 0;
+
+    for (size_t i = 0; i < sizeof(*m); i++)
+        any |= bytes[i];
+    return any == 0;
+}
+
+static bool fcb_manifest_rejected_at(const struct byte_stream *wire, size_t size,
+                                     enum snapshot_manifest_result expected)
+{
+    struct snapshot_manifest decoded;
+    enum snapshot_manifest_result result = SNAPSHOT_MANIFEST_OK;
+    bool ok;
+
+    memset(&decoded, 0xA5, sizeof(decoded));
+    ok = fcb_parse_manifest(wire, size, &decoded, &result);
+    return !ok && result == expected && fcb_manifest_is_zero(&decoded);
+}
+
+static int fcb_case_manifest_rejects_bad_frames(void)
+{
+    int failures = 0;
+    struct byte_stream wire;
+
+    stream_init(&wire, FCB_MANIFEST_WIRE_BYTES + 1u);
+    TEST("snapshot manifest: exact framing, every truncation, and trailing "
+         "garbage fail closed without partial output") {
+        struct snapshot_manifest m;
+        struct snapshot_manifest decoded;
+        enum snapshot_manifest_result result = SNAPSHOT_MANIFEST_OK;
+        bool truncated = true;
+
+        fcb_valid_manifest(&m);
+        ASSERT(fcb_write_manifest(&wire, &m));
+        ASSERT(wire.size == FCB_MANIFEST_WIRE_BYTES);
+        ASSERT(fcb_parse_manifest(&wire, wire.size, &decoded, &result));
+        ASSERT(result == SNAPSHOT_MANIFEST_OK);
+        ASSERT(decoded.height == m.height);
+        ASSERT(decoded.mmb_root[31] == m.mmb_root[31]);
+        for (size_t cut = 0; cut < FCB_MANIFEST_WIRE_BYTES; cut++) {
+            truncated &= fcb_manifest_rejected_at(
+                &wire, cut, SNAPSHOT_MANIFEST_TRUNCATED);
+        }
+        bool appended = stream_write_u8(&wire, 0xFF);
+        bool trailing = appended && fcb_manifest_rejected_at(
+            &wire, wire.size, SNAPSHOT_MANIFEST_TRAILING_BYTES);
+        ASSERT(truncated);
+        ASSERT(appended);
+        ASSERT(trailing);
+        PASS();
+    } _test_next:;
+    stream_free(&wire);
+    return failures;
+}
+
+static int fcb_case_manifest_rejects_bad_stream_state(void)
+{
+    int failures = 0;
+
+    TEST("snapshot manifest: null arguments and invalid stream state are "
+         "rejected without exposing output") {
+        struct snapshot_manifest decoded;
+        enum snapshot_manifest_result result = SNAPSHOT_MANIFEST_OK;
+        struct byte_stream empty = {0};
+        struct byte_stream missing_data = {
+            .size = FCB_MANIFEST_WIRE_BYTES,
+            .capacity = FCB_MANIFEST_WIRE_BYTES,
+        };
+        uint8_t byte = 0;
+        struct byte_stream short_buffer = {
+            .data = &byte,
+            .size = FCB_MANIFEST_WIRE_BYTES,
+            .capacity = 1,
+        };
+        struct byte_stream bad_cursor = {
+            .data = &byte,
+            .size = 1,
+            .capacity = 1,
+            .read_pos = 2,
+        };
+
+        memset(&decoded, 0xA5, sizeof(decoded));
+        ASSERT(!snapshot_manifest_parse(&decoded, NULL, &result).ok);
+        ASSERT(result == SNAPSHOT_MANIFEST_NULL_ARG);
+        ASSERT(fcb_manifest_is_zero(&decoded));
+        ASSERT(!snapshot_manifest_parse(NULL, &empty, &result).ok);
+        ASSERT(result == SNAPSHOT_MANIFEST_NULL_ARG);
+        memset(&decoded, 0xA5, sizeof(decoded));
+        ASSERT(!snapshot_manifest_parse(&decoded, &missing_data, &result).ok);
+        ASSERT(result == SNAPSHOT_MANIFEST_NULL_ARG);
+        ASSERT(fcb_manifest_is_zero(&decoded));
+        memset(&decoded, 0xA5, sizeof(decoded));
+        ASSERT(!snapshot_manifest_parse(&decoded, &short_buffer, &result).ok);
+        ASSERT(result == SNAPSHOT_MANIFEST_TRUNCATED);
+        ASSERT(fcb_manifest_is_zero(&decoded));
+        memset(&decoded, 0xA5, sizeof(decoded));
+        ASSERT(!snapshot_manifest_parse(&decoded, &bad_cursor, &result).ok);
+        ASSERT(result == SNAPSHOT_MANIFEST_TRUNCATED);
+        ASSERT(fcb_manifest_is_zero(&decoded));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fcb_case_manifest_range_limits(void)
+{
+    int failures = 0;
+
+    TEST("snapshot manifest: negative and overflowing heights, counts, and "
+         "sizes stay outside the accepted range") {
+        struct snapshot_manifest m;
+
+        fcb_valid_manifest(&m);
+        m.num_utxos = FCB_MANIFEST_MAX_UTXOS;
+        m.total_bytes = FCB_MANIFEST_MAX_TOTAL_BYTES;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_OK);
+        m.height = -1;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        m.height = INT32_MIN;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        fcb_valid_manifest(&m);
+        m.peer_tip_height = -1;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_UNFINAL);
+        fcb_valid_manifest(&m);
+        m.num_utxos = 0;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        m.num_utxos = FCB_MANIFEST_MAX_UTXOS + 1ULL;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        m.num_utxos = UINT64_MAX;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        fcb_valid_manifest(&m);
+        m.total_bytes = 0;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        m.total_bytes = FCB_MANIFEST_MAX_TOTAL_BYTES + 1ULL;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        m.total_bytes = UINT64_MAX;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_RANGE);
+        fcb_valid_manifest(&m);
+        m.height = INT32_MAX;
+        m.peer_tip_height = INT32_MAX;
+        ASSERT(snapshot_manifest_validate_offer(&m, INT32_MAX) ==
+               SNAPSHOT_MANIFEST_NOT_AHEAD);
+        fcb_valid_manifest(&m);
+        ASSERT(snapshot_manifest_validate_recovery(&m, 0) ==
+               SNAPSHOT_MANIFEST_RANGE);
+        ASSERT(snapshot_manifest_validate_recovery(&m, INT32_MIN) ==
+               SNAPSHOT_MANIFEST_RANGE);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fcb_case_manifest_single_bit_zero_roots(void)
+{
+    int failures = 0;
+
+    TEST("snapshot manifest: the last bit distinguishes a commitment from an "
+         "all-zero root or work digest") {
+        struct snapshot_manifest m;
+
+        fcb_valid_manifest(&m);
+        memset(m.mmr_root, 0, 32);
+        m.mmr_root[31] = 1;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_OK);
+        m.mmr_root[31] = 0;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_NO_MMR);
+        fcb_valid_manifest(&m);
+        memset(m.mmb_root, 0, 32);
+        m.mmb_root[31] = 1;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_OK);
+        m.mmb_root[31] = 0;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_NO_MMB);
+        fcb_valid_manifest(&m);
+        memset(m.chain_work, 0, 32);
+        m.chain_work[31] = 1;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) == SNAPSHOT_MANIFEST_OK);
+        m.chain_work[31] = 0;
+        ASSERT(snapshot_manifest_validate_offer(&m, 0) ==
+               SNAPSHOT_MANIFEST_WEAK_WORK);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fcb_case_single_bit_offered_mmb_root(void)
+{
+    int failures = 0;
+
+    TEST("fc binding: a single-bit offered MMB root mismatch is a forgery") {
+        ASSERT(fcb_setup(FCB_WORK_ABOVE_FLOOR));
+        g.svc.fc_challenge.mmb_root[31] ^= 0x01;
+        ASSERT(fcb_refused_as_forgery(fcb_verify()));
+        PASS();
+    } _test_next:;
+    fcb_teardown();
+    return failures;
+}
+
 int test_snapshot_fc_binding(void)
 {
     int failures = 0;
 
+    failures += fcb_case_manifest_rejects_bad_frames();
+    failures += fcb_case_manifest_rejects_bad_stream_state();
+    failures += fcb_case_manifest_range_limits();
+    failures += fcb_case_manifest_single_bit_zero_roots();
+    failures += fcb_case_single_bit_offered_mmb_root();
     failures += fcb_case_honest_proof_passes();
     failures += fcb_case_tampered_field(
         "fc binding: a leaf with a different block hash, under target with a "
