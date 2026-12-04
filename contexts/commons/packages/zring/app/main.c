@@ -23,7 +23,9 @@ static bool parse_capacity(const char *arg, size_t max, size_t *cap) {
   char *end = NULL;
   long c = strtol(arg, &end, 10);
   if (end == arg || *end != '\0' || c < 1 || c > (long)max) {
-    fprintf(stderr, "zring: bad capacity (1..%zu)\n", max);
+    fprintf(stderr, "zring: bad capacity (1..%zu)\n"
+            "Choose a buffer size in bytes within this range.\n"
+            "Example: zring 16 < input.bin > output.bin\n", max);
     return false;
   }
   *cap = (size_t)c;

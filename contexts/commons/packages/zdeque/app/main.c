@@ -77,7 +77,10 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || (strcmp(argv[1], "reverse") != 0 &&
                      strcmp(argv[1], "rotate") != 0)) {
-        fprintf(stderr, "usage: zdeque <reverse|rotate N>\n");
+        fprintf(stderr, "usage: zdeque <reverse|rotate N>\n"
+                "Read lines from standard input and print them in a new order.\n"
+                "Use reverse for last line first, or rotate N to move N lines from front to back.\n"
+                "Example: zdeque rotate 1 < lines.txt\n");
         return 2;
     }
 
@@ -98,7 +101,9 @@ int main(int argc, char **argv)
     /* rotate N */
     long rot;
     if (!parse_rotation(argc, argv, &rot)) {
-        fprintf(stderr, "usage: zdeque rotate N\n");
+        fprintf(stderr, "usage: zdeque rotate N\n"
+                "Choose a whole-number rotation, such as zdeque rotate 1 < lines.txt.\n"
+                "A negative N moves lines from back to front.\n");
         return 2;
     }
     size_t sz = zdeque_size(&dq);

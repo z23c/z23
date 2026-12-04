@@ -76,7 +76,10 @@ static int finish_output(const struct cli_state *state, int rc)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: zpq <push N|pop|peek|len>...\n");
+        fprintf(stderr, "usage: zpq <push N|pop|peek|len>...\n"
+                "Process commands from left to right: push adds an integer; pop prints and removes the smallest.\n"
+                "Use peek to print the smallest without removing it, or len to print the count.\n"
+                "Example: zpq push 3 push 1 pop\n");
         return 2;
     }
 
