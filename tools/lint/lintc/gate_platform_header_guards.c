@@ -353,7 +353,7 @@ static int phg_load_wincat(const char *root, int floor, FILE *err)
     int uniq = 0;
     for (int i = 0; i < w.n; i++)
         if (uniq == 0 || strcmp(g_phg_win[uniq - 1], g_phg_win[i]))
-            strcpy(g_phg_win[uniq++], g_phg_win[i]);
+            memmove(g_phg_win[uniq++], g_phg_win[i], strlen(g_phg_win[i]) + 1);
     if (uniq < floor) {
         fprintf(err,
                 "%s: FATAL — %s yielded only %d source(s) (floor %d).\n"
