@@ -94,9 +94,9 @@ static struct zcl_result proof_event_store(
     struct node_db *ndb, struct db_build_proof_event *event)
 {
     if (!db_build_proof_event_root(event, event->event_root))
-        return ZCL_ERR(-1, "async proof event root derivation failed");
+        return ZCL_ERR(-1, "Could not identify this background verification update. Check the request details before trying again.");
     if (!db_build_proof_event_save(ndb, event))
-        return ZCL_ERR(-1, "async proof event persistence failed");
+        return ZCL_ERR(-1, "Could not save the background verification update. Check free disk space and database access, then try again.");
     return ZCL_OK;
 }
 
@@ -138,11 +138,11 @@ static struct zcl_result proof_transition_state_complete(
     const struct db_build_proof_event *out, const char *state)
 {
     if (proof_state_needs_peer(state) && out->peer_id == 0)
-        return ZCL_ERR(-1, "%s requires a selected peer", state);
+        return ZCL_ERR(-1, "%s needs a selected peer. Choose a peer to continue background verification.", state);
     if (proof_state_needs_context(state) && !out->context_root_sha3[0])
-        return ZCL_ERR(-1, "%s requires the exact context root", state);
+        return ZCL_ERR(-1, "%s needs the verification input fingerprint. Provide the exact context root to continue.", state);
     if (proof_state_needs_receipt(state) && !out->receipt_root_sha3[0])
-        return ZCL_ERR(-1, "%s requires a signed receipt root", state);
+        return ZCL_ERR(-1, "%s needs signed verification evidence. Provide the signed receipt root to continue.", state);
     return ZCL_OK;
 }
 

@@ -48,10 +48,10 @@ static struct zcl_result persist_text(struct node_db *ndb, const char *key,
                                       const char *val)
 {
     if (!ndb || !key || !val)
-        return ZCL_ERR(-1, "persist_text: null arg key=%s",
+        return ZCL_ERR(-1, "Could not save sync-source settings: required information is missing. Check the database, setting name and value. key=%s",
                        key ? key : "(null)");
     if (!node_db_state_set(ndb, key, val, strlen(val) + 1))
-        return ZCL_ERR(-2, "persist_text: node_db_state_set failed key=%s",
+        return ZCL_ERR(-2, "Could not save sync-source settings. Check free disk space and database write access, then try again. key=%s",
                        key);
     return ZCL_OK;
 }

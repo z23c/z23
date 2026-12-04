@@ -64,7 +64,7 @@ static __attribute__((unused)) struct zcl_result build_fabric_worker_capabilitie
                      VCS_BUILD_ACTION_KIND_FUZZ_V1,
                      VCS_BUILD_ACTION_KIND_PACKAGE_V1);
     if (n <= 0 || (size_t)n >= out_len)
-        return ZCL_ERR(-1, "worker capabilities string too long");
+        return ZCL_ERR(-1, "Worker setup details exceed the supported size. Use a compatible Z23 version.");
     return ZCL_OK;
 }
 
@@ -80,7 +80,7 @@ struct zcl_result build_fabric_worker_capabilities_for_test(
 static struct zcl_result bfw_create_key(const char *path, uint8_t seed[32])
 {
     if (!zcl_random_secret_bytes(seed, 32, "zbuild_worker_key"))
-        return ZCL_ERR(-1, "worker key CSPRNG failed");
+        return ZCL_ERR(-1, "Could not generate a secure worker identity. Try again when system randomness is available.");
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         OPENSSL_cleanse(seed, 32);
@@ -92,7 +92,7 @@ static struct zcl_result bfw_create_key(const char *path, uint8_t seed[32])
     OPENSSL_cleanse(seed, 32);
     if (!ok) {
         (void)unlink(path);
-        return ZCL_ERR(-1, "durable worker key write failed");
+        return ZCL_ERR(-1, "Could not safely save the worker identity. Check free disk space and data-folder write access, then try again.");
     }
     return ZCL_OK;
 }
@@ -115,7 +115,7 @@ static struct zcl_result bfw_read_private_seed(int fd, uint8_t seed[32])
     close(fd);
     if (off != 32) {
         OPENSSL_cleanse(seed, 32);
-        return ZCL_ERR(-1, "worker key read was truncated");
+        return ZCL_ERR(-1, "Could not read the complete worker identity. Check that its file is intact and readable before trying again.");
     }
     return ZCL_OK;
 }
