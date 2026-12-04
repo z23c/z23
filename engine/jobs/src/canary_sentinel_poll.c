@@ -54,7 +54,8 @@ void canary_sentinel_poll_register(void)
     atomic_store(&g_id, id);
     if (id == SUPERVISOR_INVALID_ID) {
         LOG_WARN("canary_sentinel_poll",
-                 "[canary_sentinel_poll] WARN register failed");
+                 "[canary_sentinel_poll] Canary result monitoring could not be scheduled. "
+                 "Run dumpstate supervisor to inspect background job registration.");
     }
 }
 

@@ -58,7 +58,9 @@ void header_probe_poll_register(void)
         supervisor_register_in_domain(g_net_sup, &g_contract);
     atomic_store(&g_id, id);
     if (id == SUPERVISOR_INVALID_ID) {
-        LOG_WARN("header_probe_poll", "[header_probe_poll] WARN register failed");
+        LOG_WARN("header_probe_poll",
+                 "[header_probe_poll] Header catch-up checks could not be scheduled. "
+                 "Run dumpstate supervisor to inspect background job registration.");
     }
 }
 

@@ -54,7 +54,8 @@ void soak_attestation_poll_register(void)
     atomic_store(&g_id, id);
     if (id == SUPERVISOR_INVALID_ID) {
         LOG_WARN("soak_attest_poll",
-                 "[soak_attest_poll] WARN supervisor register failed");
+                 "[soak_attest_poll] Periodic soak attestations could not be scheduled. "
+                 "Run dumpstate supervisor to inspect background job registration.");
     }
 }
 
