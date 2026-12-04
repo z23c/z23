@@ -33,7 +33,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.agents", "ops.telemetry",
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.agents.sessions", "ops.telemetry.agents", "",
-    "Agent session population",
+    "Show agent session counts and grant ages.",
     "Read live from the running node at call time: how many agent grant rows "
     "exist and how many are usable, revoked, expired or malformed, how many "
     "distinct principals hold one, and the oldest usable grant's age — counts "
@@ -51,7 +51,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.agents.grants", "ops.telemetry.agents", "",
-    "What the usable grants permit",
+    "Show spending limits and expiry for usable grants.",
     "Read live from the running node at call time: across the grants that "
     "would authorize a spend right now, how many bound no destination, how "
     "many never expire, the widest per-transaction and per-window caps in "

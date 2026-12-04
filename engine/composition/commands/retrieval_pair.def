@@ -1,6 +1,6 @@
 ZCL_COMMAND_DEV_READ(
     "dev.retrieval.benchmark", "dev.retrieval", "",
-    "Compare literal, BM25, and identifier-graph file retrieval",
+    "Compare three ways to find relevant source files.",
     "An observational, native-only comparison over one exact ZVCS manifest "
     "root. The unchanged production goal selector is projected to unique "
     "files beside a BM25 index and a bounded rare identifier-atom/observed "
@@ -28,7 +28,7 @@ ZCL_COMMAND_DEV_READ(
 
 ZCL_COMMAND_DEV_READ(
     "dev.retrieval.pair", "dev.retrieval", "",
-    "Measure one frozen retrieval profile pair",
+    "Evaluate two saved search profiles on the same source snapshot.",
     "Loads one bounded retrieval_pair_artifact.v1 from the workspace CAS, "
     "verifies SHA3-256 of its exact bytes against artifact_root, parses the "
     "existing canonical profile, heuristic, study, policy, task, candidate "

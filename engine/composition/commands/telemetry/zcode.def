@@ -15,7 +15,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.zcode", "ops.telemetry",
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.zcode.summary", "ops.telemetry.zcode", "",
-    "ZCODE store posture",
+    "Show package storage usage and status.",
     "Read live from the running node at call time from the typed zcode snapshot, at the normal view: whether package hosting is configured on, whether a store is open, its quota, the tracked-package and CAS-chunk counts, the declared manifest bytes of the tracked set, the eviction / orphan-reclaim / quota-rejection counters, the last release acceptance outcome, and whether the swarm engine is up. The store is read under a trylock: a lost race renders those leaves null with reason package_store_busy rather than zero, and a store that is not open renders them not_applicable — check completeness.complete before comparing two calls.",
     /* LIST rather than the RESULT default. This is a per-leaf table, not a
      * scalar: it carries a value plane, per-leaf provenance for every leaf
@@ -38,7 +38,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_PLANNED_READ(
     "ops.telemetry.zcode.swarm", "ops.telemetry.zcode", "",
-    "Swarm participation",
+    "Peer sharing statistics are not available yet.",
     "Will report how many peers this node is seeding to and fetching from and the verified-byte throughput of each; the swarm engine keeps those counts behind its own mutex and publishes none of them lock-free, so the leaf fails closed today.", 0,
     "telemetry,zcode,swarm,seed,fetch,peers",
     "zcl.command.empty_input.v1", "zcl.telemetry.zcode.swarm.v1", "", "",
