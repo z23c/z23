@@ -367,9 +367,9 @@ static void review_report(int result, enum zapp_review_stage stage, const char *
     else if (result == ZAPP_REVIEW_CANCELED || stage == ZAPP_STAGE_CANCELED) review_message("Review canceled. Nothing was run.", false);
     else if (stage == ZAPP_STAGE_EMPTY) review_message("The selected file is empty. Choose a signed app file.", false);
     else if (stage == ZAPP_STAGE_TOO_LARGE) review_message("The selected file is too large to review (64 MiB maximum).", false);
-    else if (stage != ZAPP_STAGE_OK || result == ZAPP_REVIEW_FILE_UNAVAILABLE) review_message("Could not read or stage the file. Check private storage and try again.", false);
+    else if (stage != ZAPP_STAGE_OK || result == ZAPP_REVIEW_FILE_UNAVAILABLE) review_message("Could not open or copy the file for review. Check your phone's free storage, then choose the file again.", false);
     else if (result == ZAPP_REVIEW_REFUSED) review_message("Could not verify this signed file. Nothing was run.", false);
-    else review_message("The verifier could not start or finish. Try a full Z23 build and review again.", false);
+    else review_message("Z23 could not finish checking this file. Try again. If this keeps happening, update Z23 and review the file again.", false);
 }
 static void review_process(struct review_job *job, int input)
 {

@@ -273,11 +273,11 @@ static void screen_colors(bool dark, uint32_t *body, uint32_t *text,
 static bool draw_identity(blue_bagl_canvas *image, const blue_host_gui_facts *facts,
                           int *y, int step, uint32_t text, uint32_t body,
                           blue_bagl_font font) {
-    return draw_pair(image, "Link", facts->connection, y, step, text, body,
+    return draw_pair(image, "Connection", facts->connection, y, step, text, body,
                      font) &&
            draw_pair(image, "App", facts->app_name, y, step, text, body,
                      font) &&
-           draw_pair(image, "Identity", facts->app_version, y, step, text,
+           draw_pair(image, "Version", facts->app_version, y, step, text,
                      body, font);
 }
 

@@ -294,7 +294,7 @@ static bool microphone_allowed(JNIEnv *env, jobject activity)
     (*env)->PopLocalFrame(env, NULL);
     if (!granted) {
         request_permission(env, activity, "android.permission.RECORD_AUDIO");
-        zapp_native_ui_update(env, "Microphone permission required. After granting access, press Talk again.", NULL);
+        zapp_native_ui_update(env, "Allow microphone access to use your voice. Then tap Talk again.", NULL);
     }
     return granted;
 }
