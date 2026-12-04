@@ -677,11 +677,11 @@ static bool zcl_app_manifest_v1_tables_ok(
     if ((m->required_capabilities & ~host_caps) != 0)
         return reject(why, why_sz, "required host capability is unavailable");
     if (m->route_count > 0 && !m->routes)
-        return reject(why, why_sz, "route table missing");
+        return reject(why, why_sz, "The app declares web routes but has no route definitions. Ask the app developer for a corrected build.");
     if (m->topic_count > 0 && !m->topics)
-        return reject(why, why_sz, "topic table missing");
+        return reject(why, why_sz, "The app declares message topics but has no topic definitions. Ask the app developer for a corrected build.");
     if (!m->self_test || !m->quiesce)
-        return reject(why, why_sz, "self-test or quiescence hook missing");
+        return reject(why, why_sz, "The app is missing its self-check or safe-pause function. Ask the app developer for a corrected build.");
     return true;
 }
 

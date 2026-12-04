@@ -120,15 +120,15 @@ static bool path_is_under(const char *path, const char *directory)
 static int path_lexical_check(const char *so_path, char *why, size_t why_sz)
 {
     if (so_path[0] != '/') {
-        if (why) snprintf(why, why_sz, "path must be absolute");
+        if (why) snprintf(why, why_sz, "Use the full module path, starting with '/'.");
         return 1;
     }
     if (strstr(so_path, "..")) {
-        if (why) snprintf(why, why_sz, "path must not contain '..'");
+        if (why) snprintf(why, why_sz, "Use a module path without '..'; parent-directory references are not allowed.");
         return 1;
     }
     if (!has_suffix(so_path, ".so")) {
-        if (why) snprintf(why, why_sz, "path must end in .so");
+        if (why) snprintf(why, why_sz, "Choose a module file whose name ends in .so.");
         return 1;
     }
     return 0;
@@ -141,7 +141,7 @@ static int path_location_check(const char *so_path, char *why, size_t why_sz)
 {
     char real[PATH_MAX];
     if (!realpath(so_path, real)) {
-        if (why) snprintf(why, why_sz, "realpath failed");
+        if (why) snprintf(why, why_sz, "Cannot resolve the module path. Check that the file exists and its folders are accessible.");
         return 1;
     }
     char real_tmp[PATH_MAX];
@@ -151,7 +151,7 @@ static int path_location_check(const char *so_path, char *why, size_t why_sz)
     if (!under_tmp && !under_build) {
         if (why)
             snprintf(why, why_sz,
-                     "resolved path %s not under /tmp or build/hotswap",
+                     "The module path %s is outside the allowed staging folders. Place the module under /tmp or build/hotswap and try again.",
                      real);
         return 1;
     }

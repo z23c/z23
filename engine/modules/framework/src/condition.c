@@ -147,7 +147,7 @@ bool condition_register(const struct condition *cond)
     if (!cond || !cond->name || !cond->name[0] ||
         !cond->detect || !cond->remedy || !cond->witness) {
         fprintf(stderr,  // obs-ok:condition-register-fail
-                "[condition_engine] reject invalid condition registration\n");
+                "[condition_engine] Cannot enable an automatic recovery check: its name or required checks are missing. Report this to the app developer.\n");
         return false;
     }
 
@@ -155,14 +155,14 @@ bool condition_register(const struct condition *cond)
     if (condition_find_locked(cond->name) >= 0) {
         pthread_mutex_unlock(&g_condition_mu);
         fprintf(stderr,  // obs-ok:condition-register-dup
-                "[condition_engine] duplicate condition name=%s\n",
+                "[condition_engine] Cannot enable another automatic recovery check with the same name; ask the app developer to use a unique name. name=%s\n",
                 cond->name);
         return false;
     }
     if (g_condition_count >= CONDITION_MAX_REGISTRY) {
         pthread_mutex_unlock(&g_condition_mu);
         fprintf(stderr,  // obs-ok:condition-register-full
-                "[condition_engine] registry full cap=%d\n",
+                "[condition_engine] Cannot add an automatic recovery check: the limit has been reached. Ask the app developer to review the registered checks. cap=%d\n",
                 CONDITION_MAX_REGISTRY);
         return false;
     }
