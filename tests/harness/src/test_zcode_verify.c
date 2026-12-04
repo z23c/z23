@@ -91,6 +91,9 @@
 #include "util/util.h"
 #include "vcs/blob_store.h"
 #include "vcs/package_attest.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "vcs/package_attest_transport.h"
 #include "vcs/package_store.h"
 #include "vcs/source_package_checkout.h"
@@ -662,6 +665,186 @@ static bool zv_codec_error_names(void)
                       (enum vcs_package_attest_error)34), "unknown-error") == 0 &&
            strcmp(vcs_package_attest_error_string(
                       (enum vcs_package_attest_error)65535), "unknown-error") == 0;
+}
+
+static int zv_pq_fresh(struct vcs_package_attest_pq a, uint8_t *wire)
+{
+    int failures = 0;
+    uint8_t pin[48];
+    struct vcs_package_attest_pq out, sentinel;
+    memset(&sentinel, 0xa5, sizeof(sentinel));
+    ZV_CHECK("pq: inclusive freshness",
+        vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 100, NULL, NULL) &&
+        vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 200, NULL, NULL) &&
+        !vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 99, NULL, NULL) &&
+        !vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 201, NULL, NULL));
+    memcpy(pin, a.attester_pk, 48); pin[0] ^= 1;
+    memset(&sentinel, 0xa5, sizeof(sentinel)); out = sentinel;
+    ZV_CHECK("pq: wrong pin preserves output",
+        !vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 150, pin, &out) &&
+        memcmp(&out, &sentinel, sizeof(out)) == 0);
+    return failures;
+}
+
+static int zv_pq_length(uint8_t *wire)
+{
+    int failures = 0;
+    uint8_t bad[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES + 1];
+    bool lengths = true;
+    for (size_t n = 0; n < VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES; ++n)
+        lengths &= !vcs_package_attest_pq_verify(wire, n, 150, NULL, NULL);
+    memcpy(bad, wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES); bad[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES] = 0;
+    ZV_CHECK("pq: every truncation and trailing byte", lengths &&
+        !vcs_package_attest_pq_verify(bad, sizeof(bad), 150, NULL, NULL));
+    return failures;
+}
+
+static int zv_pq_tamper(uint8_t *wire)
+{
+    int failures = 0;
+    uint8_t bad[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES + 1];
+    struct vcs_package_attest_pq out, sentinel;
+    memset(&sentinel, 0xa5, sizeof(sentinel));
+    static const size_t offsets[] = {0, 8, 9, 10, 11, 74, 75, 138,
+        139, 171, 203, 211, 219, 267, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES - 1};
+    bool tamper = true;
+    for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); ++i) {
+        memcpy(bad, wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES); bad[offsets[i]] ^= 1;
+        out = sentinel;
+        tamper &= !vcs_package_attest_pq_verify(bad, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 150, NULL, &out);
+        tamper &= memcmp(&out, &sentinel, sizeof(out)) == 0;
+    }
+    ZV_CHECK("pq: all wire regions authenticated and failure output untouched", tamper);
+    return failures;
+}
+
+static int zv_pq_domain(struct vcs_package_attest_pq a, const uint8_t *sk, uint8_t *wire)
+{
+    int failures = 0;
+    uint8_t bad[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES + 1];
+    ZV_CHECK("pq: domain separated", !zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, "z23.commons.package_attest.pq.v2",
+        wire, VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, a.attester_pk, 48,
+        wire + VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, 16224));
+    memcpy(bad, wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES);
+    size_t n = 0;
+    bool foreign = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+    "z23.commons.package_attest.pq.v2", bad, VCS_PACKAGE_ATTEST_PQ_BODY_BYTES,
+    sk, 96, bad + VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, 16224, &n);
+    ZV_CHECK("pq: foreign domain replay rejected", foreign &&
+    !vcs_package_attest_pq_verify(bad, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 150, NULL, NULL));
+    return failures;
+}
+
+static int zv_pq_matches(struct vcs_package_attest_pq a)
+{
+    int failures = 0;
+    ZV_CHECK("pq: tuple only", vcs_package_attest_pq_matches(&a,
+        a.package_name, a.target_triple, a.source_root, a.artifact_sha3) &&
+        !vcs_package_attest_pq_matches(&a, "other", a.target_triple,
+            a.source_root, a.artifact_sha3));
+    ZV_CHECK("pq: mismatched target", !vcs_package_attest_pq_matches(&a,
+    a.package_name, "arm64-linux-gnu", a.source_root, a.artifact_sha3));
+    uint8_t other[32] = {0};
+    ZV_CHECK("pq: mismatched source", !vcs_package_attest_pq_matches(&a,
+    a.package_name, a.target_triple, other, a.artifact_sha3));
+    ZV_CHECK("pq: mismatched artifact", !vcs_package_attest_pq_matches(&a,
+    a.package_name, a.target_triple, a.source_root, other));
+    ZV_CHECK("pq: null tuple", !vcs_package_attest_pq_matches(NULL,
+    a.package_name, a.target_triple, a.source_root, a.artifact_sha3));
+    return failures;
+}
+
+static int zv_pq_aliases(uint8_t *wire)
+{
+    int failures = 0;
+    struct vcs_package_attest_pq out;
+    ZV_CHECK("pq: verifier rejects all pairwise aliases",
+        !vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 150, wire + 219, NULL) &&
+        !vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 150, NULL,
+            (struct vcs_package_attest_pq *)(void *)wire) &&
+        !vcs_package_attest_pq_verify(wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES, 150,
+            out.attester_pk, &out));
+    return failures;
+}
+
+static int zv_pq_reject(struct vcs_package_attest_pq a, const uint8_t *sk)
+{
+    int failures = 0;
+    uint8_t bad[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES + 1];
+    memset(bad, 0xa5, sizeof(bad));
+    struct vcs_package_attest_pq invalid = a;
+    invalid.package_name[63] = 'x';
+    ZV_CHECK("pq: name padding sign rejection", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    invalid = a; memset(invalid.source_root, 0, 32);
+    ZV_CHECK("pq: zero root sign rejection", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    invalid = a; memset(invalid.artifact_sha3, 0, 32);
+    ZV_CHECK("pq: zero artifact sign rejection", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    invalid = a; memset(invalid.attester_pk, 0, 48);
+    ZV_CHECK("pq: zero key sign rejection", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    invalid = a; invalid.expires_at_unix = 99;
+    ZV_CHECK("pq: inverted time sign rejection", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    invalid = a; invalid.attester_pk[0] ^= 1;
+    ZV_CHECK("pq: public-secret mismatch", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    invalid = a; memcpy(invalid.target_triple, "amd64--gnu", 11);
+    ZV_CHECK("pq: target grammar", !vcs_package_attest_pq_sign(&invalid, sk, bad));
+    bool untouched = true;
+    for (size_t i = 0; i < sizeof(bad); ++i) untouched &= bad[i] == 0xa5;
+    ZV_CHECK("pq: all rejected signs preserve wire", untouched);
+    return failures;
+}
+
+static int zv_pq_sign_alias(struct vcs_package_attest_pq a, uint8_t *sk)
+{
+    int failures = 0;
+    uint8_t bad[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES];
+    ZV_CHECK("pq: signer rejects aliases",
+    !vcs_package_attest_pq_sign((const struct vcs_package_attest_pq *)(const void *)bad, sk, bad) &&
+    !vcs_package_attest_pq_sign(&a, bad, bad) &&
+    !vcs_package_attest_pq_sign(&a, (const uint8_t *)(const void *)&a, bad));
+    memset(bad, 0xa5, sizeof(bad));
+    sk[0] ^= 1;
+    ZV_CHECK("pq: corrupt secret self verification fails", !vcs_package_attest_pq_sign(&a, sk, bad));
+    sk[0] ^= 1;
+    bool untouched = true;
+    for (size_t i = 0; i < sizeof(bad); ++i) untouched &= bad[i] == 0xa5;
+    ZV_CHECK("pq: self verification failure preserves wire", untouched);
+    return failures;
+}
+
+/* No assertion in this function jumps past secret cleanup. */
+static int zv_pq_attest(void)
+{
+    int failures = 0;
+    uint8_t seed[72], sk[96] = {0}, wire[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES];
+    struct vcs_package_attest_pq a = {0}, out;
+    memset(seed, 0x53, sizeof(seed));
+    memcpy(a.package_name, "fixture_pkg-1.0", sizeof("fixture_pkg-1.0"));
+    memcpy(a.target_triple, "x86_64-linux-gnu", sizeof("x86_64-linux-gnu"));
+    memset(a.source_root, 1, 32);
+    memset(a.artifact_sha3, 2, 32);
+    a.attested_at_unix = 100;
+    a.expires_at_unix = 200;
+    bool ready = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof(seed), a.attester_pk, 48, sk, 96) == ZCL_SLHDSA_OK;
+    ZV_CHECK("pq: fixture key", ready);
+    bool signed_ok = ready && vcs_package_attest_pq_sign(&a, sk, wire);
+    ZV_CHECK("pq: sign and roundtrip", signed_ok &&
+        vcs_package_attest_pq_verify(wire, sizeof(wire), 150, a.attester_pk, &out) &&
+        memcmp(&a, &out, sizeof(a)) == 0);
+    if (signed_ok) {
+        failures += zv_pq_fresh(a, wire);
+        failures += zv_pq_length(wire);
+        failures += zv_pq_tamper(wire);
+        failures += zv_pq_domain(a, sk, wire);
+        failures += zv_pq_matches(a);
+        failures += zv_pq_aliases(wire);
+        failures += zv_pq_reject(a, sk);
+        failures += zv_pq_sign_alias(a, sk);
+    }
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(seed, sizeof(seed));
+    return failures;
 }
 
 static int t_codec(void)
@@ -5640,6 +5823,7 @@ int test_zcode_verify(void)
     printf("\n=== zcode_verify: external verifier attestations ===\n");
     int failures = 0;
     failures += t_codec();
+    failures += zv_pq_attest();
     failures += t_signature();
     failures += t_policy();
     failures += t_quorum();

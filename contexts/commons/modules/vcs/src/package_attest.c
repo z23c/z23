@@ -8,6 +8,8 @@
  * zclassic23-package-verify program. */
 
 #include "vcs/package_attest.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include "crypto/sha3.h"
 #include "util/log_macros.h"
@@ -667,4 +669,156 @@ bool vcs_package_attest_matches(const struct vcs_package_attest *a,
            memcmp(a->package_root, b->package_root, 32) == 0 &&
            memcmp(a->release_id, b->release_id, 32) == 0 &&
            memcmp(a->recipe_root, b->recipe_root, 32) == 0;
+}
+
+/* PQ attestations deliberately share neither wire nor signing domain with v1. */
+
+static const uint8_t attest_pq_magic[8] = {'Z','2','3','A','P','Q','\r','\n'};
+
+static bool attest_pq_overlap(const void *a, size_t an, const void *b, size_t bn)
+{
+    if (!a || !b) return false;
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x <= y ? y - x < an : x - y < bn;
+}
+
+static bool attest_pq_nonzero(const uint8_t *p, size_t n)
+{
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; ++i) acc |= p[i];
+    return acc != 0;
+}
+
+static bool attest_pq_char(unsigned char c, bool target)
+{
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    if (c == '-') return true;
+    if (c == '_') return true;
+    if (target) return false;
+    return (c >= 'A' && c <= 'Z') || c == '.';
+}
+
+static bool attest_pq_target(const char *s, size_t len)
+{
+    size_t hyphens = 0;
+    if (s[0] == '-' || s[len - 1] == '-') return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '-') {
+            if (i > 0 && s[i - 1] == '-') return false;
+            ++hyphens;
+        }
+    }
+    return hyphens == 2;
+}
+
+static bool attest_pq_string(const char s[64], bool target)
+{
+    size_t len = strnlen(s, 64);
+    if (len == 0 || len == 64) return false;
+    for (size_t i = 0; i < len; ++i)
+        if (!attest_pq_char((unsigned char)s[i], target)) return false;
+    for (size_t i = len; i < 64; ++i)
+        if (s[i] != 0) return false;
+    return !target || attest_pq_target(s, len);
+}
+
+static bool attest_pq_valid(const struct vcs_package_attest_pq *a)
+{
+    return attest_pq_string(a->package_name, false) &&
+        attest_pq_string(a->target_triple, true) &&
+        attest_pq_nonzero(a->source_root, 32) &&
+        attest_pq_nonzero(a->artifact_sha3, 32) &&
+        attest_pq_nonzero(a->attester_pk, 48) &&
+        a->attested_at_unix <= a->expires_at_unix;
+}
+
+static void attest_pq_encode(const struct vcs_package_attest_pq *a, uint8_t *w)
+{
+    memcpy(w, attest_pq_magic, 8);
+    vcs_wr_u16le(w + 8, 1);
+    w[10] = ZCL_SLHDSA_ENV_SHAKE_192S;
+    memcpy(w + 11, a->package_name, 64);
+    memcpy(w + 75, a->target_triple, 64);
+    memcpy(w + 139, a->source_root, 32);
+    memcpy(w + 171, a->artifact_sha3, 32);
+    vcs_wr_u64le(w + 203, a->attested_at_unix);
+    vcs_wr_u64le(w + 211, a->expires_at_unix);
+    memcpy(w + 219, a->attester_pk, 48);
+}
+
+static bool attest_pq_decode(const uint8_t *w, struct vcs_package_attest_pq *a)
+{
+    if (memcmp(w, attest_pq_magic, 8) || vcs_rd_u16le(w + 8) != 1 ||
+        w[10] != ZCL_SLHDSA_ENV_SHAKE_192S) return false;
+    memcpy(a->package_name, w + 11, 64);
+    memcpy(a->target_triple, w + 75, 64);
+    memcpy(a->source_root, w + 139, 32);
+    memcpy(a->artifact_sha3, w + 171, 32);
+    a->attested_at_unix = vcs_rd_u64le(w + 203);
+    a->expires_at_unix = vcs_rd_u64le(w + 211);
+    memcpy(a->attester_pk, w + 219, 48);
+    return attest_pq_valid(a);
+}
+
+bool vcs_package_attest_pq_sign(const struct vcs_package_attest_pq *a,
+    const uint8_t sk[96], uint8_t wire[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES])
+{
+    if (!a || !sk || !wire) return false;
+    if (attest_pq_overlap(a, sizeof(*a), sk, 96) ||
+        attest_pq_overlap(a, sizeof(*a), wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES) ||
+        attest_pq_overlap(sk, 96, wire, VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES)) return false;
+    if (!attest_pq_valid(a) || memcmp(a->attester_pk, sk + 48, 48)) return false;
+    uint8_t candidate[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES];
+    attest_pq_encode(a, candidate);
+    size_t n = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_PACKAGE_ATTEST_PQ_DOMAIN, candidate, VCS_PACKAGE_ATTEST_PQ_BODY_BYTES,
+        sk, 96, candidate + VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, 16224, &n);
+    if (ok) ok = n == 16224 && zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_PACKAGE_ATTEST_PQ_DOMAIN,
+        candidate, VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, a->attester_pk, 48,
+        candidate + VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, n);
+    if (ok) memcpy(wire, candidate, sizeof(candidate));
+    memory_cleanse(candidate, sizeof(candidate));
+    return ok;
+}
+
+static bool attest_pq_current(const struct vcs_package_attest_pq *a,
+    uint64_t now, const uint8_t *pin)
+{
+    if (now < a->attested_at_unix || now > a->expires_at_unix) return false;
+    return !pin || memcmp(pin, a->attester_pk, 48) == 0;
+}
+
+bool vcs_package_attest_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now, const uint8_t pinned_key[48], struct vcs_package_attest_pq *out)
+{
+    if (!wire || wire_len != VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES) return false;
+    if (attest_pq_overlap(wire, wire_len, pinned_key, 48) ||
+        attest_pq_overlap(wire, wire_len, out, sizeof(*out)) ||
+        attest_pq_overlap(pinned_key, 48, out, sizeof(*out))) return false;
+    struct vcs_package_attest_pq a = {0};
+    bool ok = attest_pq_decode(wire, &a);
+    if (ok) ok = attest_pq_current(&a, now, pinned_key);
+    if (ok) ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_PACKAGE_ATTEST_PQ_DOMAIN, wire, VCS_PACKAGE_ATTEST_PQ_BODY_BYTES,
+        a.attester_pk, 48, wire + VCS_PACKAGE_ATTEST_PQ_BODY_BYTES, 16224);
+    if (ok && out) memcpy(out, &a, sizeof(a));
+    memory_cleanse(&a, sizeof(a));
+    return ok;
+}
+
+bool vcs_package_attest_pq_matches(const struct vcs_package_attest_pq *a,
+    const char *package_name, const char *target_triple,
+    const uint8_t source_root[32], const uint8_t artifact_sha3[32])
+{
+    if (!a || !package_name || !target_triple || !source_root || !artifact_sha3)
+        return false;
+    size_t pn = strnlen(package_name, 64), tn = strnlen(target_triple, 64);
+    return pn < 64 && tn < 64 &&
+        memcmp(a->package_name, package_name, pn + 1) == 0 &&
+        memcmp(a->target_triple, target_triple, tn + 1) == 0 &&
+        memcmp(a->source_root, source_root, 32) == 0 &&
+        memcmp(a->artifact_sha3, artifact_sha3, 32) == 0;
 }

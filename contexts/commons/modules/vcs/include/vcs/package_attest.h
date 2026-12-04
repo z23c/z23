@@ -237,4 +237,42 @@ enum vcs_package_attest_error vcs_package_attest_verify(
 bool vcs_package_attest_matches(const struct vcs_package_attest *a,
                                 const struct vcs_package_attest *b);
 
+/* Independent HASH_PQ_ONLY format; legacy v1 above is unchanged. Wire is
+ * "Z23APQ\r\n", le16(1), u8(1 = SHAKE-192s), package_name[64], target_triple[64],
+ * source_root[32], artifact_sha3[32], le64(attested_at_unix), le64(expires_at_unix),
+ * attester_pk[48], signature[16224]. The envelope signs the first 267 bytes
+ * under DOMAIN (without its C NUL). Strings have 1..63 characters followed
+ * by zero padding: name uses ASCII letters, digits, '.', '_' and '-'; target
+ * uses lowercase letters/digits/underscores and exactly two nonadjacent hyphens.
+ * Roots/key are nonzero and attested_at_unix <= expires_at_unix. */
+#define VCS_PACKAGE_ATTEST_PQ_DOMAIN "z23.commons.package_attest.pq.v1"
+#define VCS_PACKAGE_ATTEST_PQ_BODY_BYTES 267u
+#define VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES 16491u
+struct vcs_package_attest_pq {
+    char package_name[64];
+    char target_triple[64];
+    uint8_t source_root[32];
+    uint8_t artifact_sha3[32];
+    uint64_t attested_at_unix;
+    uint64_t expires_at_unix;
+    uint8_t attester_pk[48];
+};
+/* No allocation. All supplied buffers must be pairwise disjoint (including
+ * optional pin/output). Outputs remain untouched on every failure. Signing
+ * requires the 96-byte secret's public half to equal attester_pk and checks
+ * its new signature before publishing. Verification requires exact length,
+ * inclusive attested_at_unix <= now <= expires_at_unix and an optional exact key pin.
+ * A NULL verification output is permitted. matches compares only the name,
+ * target, source root and artifact digest; callers must verify first. */
+[[nodiscard]] bool vcs_package_attest_pq_sign(
+    const struct vcs_package_attest_pq *attest, const uint8_t sk[96],
+    uint8_t wire[VCS_PACKAGE_ATTEST_PQ_WIRE_BYTES]);
+[[nodiscard]] bool vcs_package_attest_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now,
+    const uint8_t pinned_key[48], struct vcs_package_attest_pq *out);
+[[nodiscard]] bool vcs_package_attest_pq_matches(
+    const struct vcs_package_attest_pq *verified, const char *package_name,
+    const char *target_triple, const uint8_t source_root[32],
+    const uint8_t artifact_sha3[32]);
+
 #endif /* ZCL_VCS_PACKAGE_ATTEST_H */
