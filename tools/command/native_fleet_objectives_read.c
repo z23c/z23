@@ -293,7 +293,9 @@ static bool obj_scan_outcomes(const char *path, struct obj_outcomes_stats *out,
     }
     if (fclose(fp) != 0 || status < 0) {
         memset(out, 0, sizeof *out);
-        (void)snprintf(reason, reason_cap, "incomplete outcomes file %s", path);
+        (void)snprintf(reason, reason_cap,
+                       "Could not read complete outcome records. Check for read "
+                       "errors or invalid JSON records, then retry. File: %s", path);
         return false;
     }
     return true;

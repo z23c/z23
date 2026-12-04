@@ -650,7 +650,8 @@ void zcl_native_handle_fleet_mission_board(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_FAILED, "MISSION_BOARD_FAILED",
                                "execute", false, false,
-                               "the board could not be assembled",
+                               "Could not prepare the mission board because memory "
+                               "or display space was insufficient. Retry with a smaller limit.",
                                "allocation or screen bound");
     }
     free(b);

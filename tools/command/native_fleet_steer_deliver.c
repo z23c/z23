@@ -313,7 +313,9 @@ static void fd_deliver_run(const struct zcl_command_request *request,
     const char *err;
     int root = -1;
     if (!request || !request->input) {
-        fd_fail(reply, "BAD_INPUT", "request.input was missing", 0, false);
+        fd_fail(reply, "BAD_INPUT",
+                "The upload request has no input. Supply the upload fields "
+                "in request.input, then retry.", 0, false);
         return;
     }
     err = fd_parse(request->input, &d);
