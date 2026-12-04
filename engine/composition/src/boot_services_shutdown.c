@@ -67,13 +67,13 @@ static size_t shutdown_exclude_parked_maint(pthread_t *excluded, size_t count)
 
 static void shutdown_stop_frontend_services(struct boot_svc_ctx *svc)
 {
-    printf("[shutdown] stopping frontend services\n");
+    printf("[shutdown] stopping remote commands, the block explorer, and Tor services\n");
     boot_frontend_async_stop(); /* join the start thread before the kernel stops */
     boot_rpc_retry_disarm(&svc->frontend_kernel);
     zcl_service_kernel_stop_all(&svc->frontend_kernel);
     /* No frontend RPC can retain this boot-owned pointer after shutdown. */
     rpc_blockchain_set_ballot_catalog_pin(NULL);
-    printf("[shutdown] frontend services stopped\n");
+    printf("[shutdown] remote commands, the block explorer, and Tor services stopped\n");
 }
 
 /* One indented shutdown sub-stage line, same shape as the [boot] sub-marks. */
@@ -118,8 +118,8 @@ static void shutdown_bind_saved_flat_timed(
                ? id->row_count * 1000ULL / (uint64_t)ms : id->row_count),
            block_index_projection_last_bind_threads(bip));
     if (!bound)
-        LOG_WARN("shutdown", "block index flat/projection bind refused; "
-                 "next boot will use the full integrity scan");
+        LOG_WARN("shutdown", "Could not match the saved block index to the database; "
+                 "the next startup will check its integrity with a full scan. This may take longer.");
 }
 
 /* PASSIVE checkpoint right after the flat bind, so the TRUNCATE in the later

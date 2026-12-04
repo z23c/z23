@@ -62,7 +62,7 @@ static void frontend_run(struct boot_svc_ctx *svc)
 #endif
     boot_configure_frontend_rpc(svc);
     if (!frontend_start_body(svc)) {
-        LOG_WARN("frontend", "frontend services failed to start; serving DEGRADED (RPC/explorer/Tor may be unavailable)");
+        LOG_WARN("frontend", "Some services could not start: remote commands (RPC), the block explorer, or Tor may be unavailable. The node will keep syncing. Check the earlier startup messages for the cause.");
         event_emitf(EV_BOOT_ACTIVATE, 0,
                     "degraded_serving frontend_services_unavailable");
         service_state_advance(SERVICE_STATE_DEGRADED_SERVING,
@@ -116,7 +116,7 @@ void boot_frontend_async_start(struct boot_svc_ctx *svc)
         g_fe_thread_started = true;
         return;
     }
-    LOG_WARN("frontend", "frontend start thread failed to spawn; starting inline");
+    LOG_WARN("frontend", "Could not start services in the background; starting them now. Startup may take a little longer.");
     frontend_run(svc);
 }
 

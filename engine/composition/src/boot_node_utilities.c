@@ -357,7 +357,7 @@ void app_start_metrics(bool mining)
     svc->metrics->external_gauges = boot_metrics_external_gauges;
     svc->metrics->external_gauges_ctx = svc;
     if (!metrics_start(svc->metrics))
-        fprintf(stderr, "WARNING: failed to start metrics thread\n");
+        fprintf(stderr, "WARNING: Could not start performance monitoring. Metrics will be unavailable for this run.\n");
 }
 
 /* Stop the metrics thread. */
