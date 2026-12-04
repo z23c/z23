@@ -18,7 +18,6 @@
  */
 
 #include "base/result.h"
-#include "base/text_fit.h"
 #include "crypto/sha3.h"
 #include "models/wallet_backup_receipt.h"
 #include "platform/directory_compat.h"
@@ -466,6 +465,52 @@ bool wallet_backup_dump_state_json(struct json_value *out, const char *key)
 /* Rotation / listing (wallet_backup_list, wallet_backup_rotate) live
  * in wallet_backup_rotation.c. */
 /* ── Synchronous entry points ───────────────────────────────── */
+static struct zcl_result wbs_retire_plaintext_locked(const char *path)
+{
+    if (unlink(path) != 0)
+        return ZCL_ERR(-15,
+                       "encrypted backup plaintext could not be retired: %s",
+                       strerror(errno));
+    if (!platform_private_parent_flush(g_wbs.cfg.backup_dir))
+        return ZCL_ERR(-15,
+                       "encrypted backup plaintext retirement directory sync failed");
+    return ZCL_OK;
+}
+
+static struct zcl_result wbs_encrypt_backup_locked(const char *path)
+{
+    char enc_path[sizeof(g_wbs.last_path)];
+    size_t plen = strlen(path);
+    size_t slen = strlen(WALLET_BACKUP_FILENAME_SUFFIX);
+    int base = plen >= slen ? (int)(plen - slen) : (int)plen;
+    int len = snprintf(enc_path, sizeof(enc_path), "%.*s%s", base, path,
+                       WALLET_BACKUP_FILENAME_SUFFIX_ENC);
+    struct zcl_result res;
+    const char *reason = "encrypt_failed";
+    if (len < 0 || (size_t)len >= sizeof(enc_path))
+        res = ZCL_ERR(-12, "encrypted backup path is too long");
+    else
+        res = wallet_backup_encrypt_file(path, enc_path,
+                                         g_wbs.cfg.encrypt_password);
+    if (res.ok) {
+        memcpy(g_wbs.last_path, enc_path, (size_t)len + 1);
+        reason = "plaintext_retirement_failed";
+        res = wbs_retire_plaintext_locked(path);
+        if (res.ok) {
+            reason = "encrypted_receipt_failed";
+            res = wbs_record_encrypted_authority_locked(enc_path);
+        }
+    }
+    if (!res.ok) {
+        g_wbs.total_failures++;
+        snprintf(g_wbs.last_error, sizeof(g_wbs.last_error), "%s", res.message);
+        LOG_WARN("wallet_backup", "%s: %s", reason, res.message);
+        event_emitf(EV_WALLET_BACKUP_FAILED, 0, "reason=%s detail=%s",
+                    reason, res.message);
+    }
+    return res;
+}
+
 static struct zcl_result wbs_run_one_locked(void)
 {
     int64_t started_ms = platform_time_monotonic_ms();
@@ -492,64 +537,15 @@ static struct zcl_result wbs_run_one_locked(void)
         struct stat st;
         g_wbs.last_size_bytes =
             stat(path, &st) == 0 ? (int64_t)st.st_size : -1;
-        /* Encryption step. Order: write → verify rowcount (both done
-         * inside wallet_backup_run_once, on the plaintext) → encrypt →
-         * unlink plaintext → rotate. An encrypt failure KEEPS the
-         * verified plaintext — never delete the only fresh backup —
-         * and reports loudly instead. */
         if (g_wbs.cfg.encrypt && g_wbs.cfg.encrypt_password &&
-            *g_wbs.cfg.encrypt_password) {
-            char enc_path[576];
-            size_t plen = strlen(path);
-            size_t slen = strlen(WALLET_BACKUP_FILENAME_SUFFIX);
-            int base = plen >= slen ? (int)(plen - slen) : (int)plen;
-            snprintf(enc_path, sizeof(enc_path), "%.*s%s", base, path,
-                     WALLET_BACKUP_FILENAME_SUFFIX_ENC);
-            struct zcl_result er = wallet_backup_encrypt_file(
-                path, enc_path, g_wbs.cfg.encrypt_password);
-            if (er.ok) {
-                if (unlink(path) != 0)
-                    LOG_WARN("wallet_backup",
-                             "encrypt: unlink plaintext %s failed: %s",
-                             path, strerror(errno));
-                snprintf(g_wbs.last_path, sizeof(g_wbs.last_path),
-                         "%.511s", enc_path);
-                struct zcl_result receipt =
-                    wbs_record_encrypted_authority_locked(enc_path);
-                if (!receipt.ok) {
-                    g_wbs.total_failures++;
-                    snprintf(g_wbs.last_error, sizeof(g_wbs.last_error),
-                             "%s", receipt.message);
-                    LOG_WARN("wallet_backup", "%s", receipt.message);
-                    event_emitf(EV_WALLET_BACKUP_FAILED, 0,
-                                "reason=encrypted_receipt_failed detail=%s",
-                                receipt.message);
-                    res = receipt;
-                }
-            } else {
-                g_wbs.total_failures++;
-                /* "encrypt_failed: " (16) + er.message (up to
-                 * ZCL_RESULT_MSG_MAX-1 = 255) is 271 bytes into a 256-byte
-                 * field. Mark and log the overflow instead of handing the
-                 * operator a wallet-backup failure reason that stops mid-word. */
-                char full[16 + ZCL_RESULT_MSG_MAX];
-                snprintf(full, sizeof(full), "encrypt_failed: %s", er.message);
-                (void)zcl_text_fit(g_wbs.last_error, sizeof(g_wbs.last_error),
-                                   full, "wallet_backup",
-                                   "wallet_backup.last_error");
-                LOG_WARN("wallet_backup",
-                         "encrypt failed, keeping plaintext %s: %s",
-                         path, er.message);
-                event_emitf(EV_WALLET_BACKUP_FAILED, 0,
-                            "path=%s reason=encrypt_failed detail=%s",
-                            path, er.message);
-            }
+            *g_wbs.cfg.encrypt_password)
+            res = wbs_encrypt_backup_locked(path);
+        if (res.ok) {
+            int max = g_wbs.cfg.max_versions > 0
+                ? g_wbs.cfg.max_versions
+                : WALLET_BACKUP_DEFAULT_MAX_VERSIONS;
+            (void)wallet_backup_rotate(g_wbs.cfg.backup_dir, max);
         }
-        /* Rotate after success — never lose the newest backup. */
-        int max = g_wbs.cfg.max_versions > 0
-            ? g_wbs.cfg.max_versions
-            : WALLET_BACKUP_DEFAULT_MAX_VERSIONS;
-        (void)wallet_backup_rotate(g_wbs.cfg.backup_dir, max);
     } else {
         g_wbs.total_failures++;
         snprintf(g_wbs.last_error, sizeof(g_wbs.last_error), "%s", err);
@@ -596,7 +592,7 @@ struct zcl_result wallet_backup_now_encrypted(const char *password)
         strcmp(g_wbs.last_path + path_len - suffix_len,
                WALLET_BACKUP_FILENAME_SUFFIX_ENC) == 0;
     pthread_mutex_unlock(&g_wbs.lock);
-    if (!encrypted)
+    if (res.ok && !encrypted)
         return ZCL_ERR(-12,
             "backup_now_encrypted: verified encrypted backup was not created");
     return res;

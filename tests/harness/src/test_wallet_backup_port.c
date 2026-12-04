@@ -33,6 +33,8 @@
 
 #include "test/test_core.h"
 #include "platform/private_directory.h"
+#include "platform/private_file.h"
+#include "base/safe_alloc.h"
 
 #include "adapters/outbound/persistence/wallet_backup_store_sqlite.h"
 #include "adapters/outbound/persistence/wallet_restore_store_sqlite.h"
@@ -43,6 +45,9 @@
 #include "platform/private_directory.h"
 #endif
 
+#include <dirent.h>
+#include <errno.h>
+#include <pthread.h>
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -221,6 +226,229 @@ static int wbp_service_backup(struct node_db *ndb, int seeded)
     test_cleanup_tmpdir(svc_dir);
     return failures;
 }
+
+static const uint8_t wbp_existing_ciphertext[] = {0x57, 0x42, 0x45, 0x31,
+                                                  0x00, 0xa5, 0xff};
+
+static bool wbp_seed_ciphertext(const char *path)
+{
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_create(path, &file))
+        return false;
+    bool ok = platform_private_file_write_at(
+        &file, wbp_existing_ciphertext, sizeof(wbp_existing_ciphertext), 0);
+    platform_private_file_close(&file);
+    return ok;
+}
+
+static bool wbp_ciphertext_unchanged(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    uint8_t bytes[sizeof(wbp_existing_ciphertext) + 1];
+    size_t size = fread(bytes, 1, sizeof(bytes), file);
+    bool ok = !ferror(file) && size == sizeof(wbp_existing_ciphertext) &&
+        memcmp(bytes, wbp_existing_ciphertext, size) == 0;
+    fclose(file);
+    return ok;
+}
+
+static bool wbp_collision_staging_retired(const char *path)
+{
+    DIR *dir = opendir(path);
+    if (!dir)
+        return false;
+    size_t entries = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
+            entries++;
+    }
+    bool only_ciphertext = errno == 0 && entries == 1;
+    return closedir(dir) == 0 && only_ciphertext;
+}
+
+static int wbp_encrypt_collision(const char *source)
+{
+    int failures = 0;
+    char dir[256], enc[512];
+    snprintf(dir, sizeof(dir), WBP_DIR "/wbp_%d_collision", (int)getpid());
+    snprintf(enc, sizeof(enc), "%s/exists.sqlite.enc", dir);
+    bool ready = platform_private_directory_ensure(dir) &&
+        wbp_seed_ciphertext(enc);
+    WBP_CHECK("encrypted collision fixture is private", ready);
+    if (ready) {
+        struct zcl_result result = wallet_backup_encrypt_file(source, enc, "pw");
+        WBP_CHECK("encrypt refuses existing ciphertext", !result.ok);
+        WBP_CHECK("existing ciphertext is byte-for-byte intact",
+                  wbp_ciphertext_unchanged(enc));
+        WBP_CHECK("encrypted collision retires its staging file",
+                  wbp_collision_staging_retired(dir));
+    }
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static pthread_mutex_t wbp_startup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wbp_startup_done = PTHREAD_COND_INITIALIZER;
+static bool wbp_startup_completed;
+
+static void wbp_observe_startup_run(void)
+{
+    pthread_mutex_lock(&wbp_startup_lock);
+    wbp_startup_completed = true;
+    pthread_cond_signal(&wbp_startup_done);
+    pthread_mutex_unlock(&wbp_startup_lock);
+}
+
+static bool wbp_wait_startup_run(void)
+{
+    int rc = 0;
+    pthread_mutex_lock(&wbp_startup_lock);
+    while (!wbp_startup_completed && rc == 0)
+        rc = pthread_cond_wait(&wbp_startup_done, &wbp_startup_lock);
+    pthread_mutex_unlock(&wbp_startup_lock);
+
+    struct wallet_backup_status status;
+    wallet_backup_status_snapshot(&status);
+    return rc == 0 && status.last_error[0] == '\0';
+}
+
+static int wbp_encryption_failure(const char *old)
+{
+    int failures = 0;
+    bool seeded = wbp_seed_ciphertext(old);
+    WBP_CHECK("seed older backup before encryption failure", seeded);
+    if (!seeded)
+        return failures;
+
+    zcl_alloc_fault_fail_next("wallet_backup encrypt_buf");
+    struct zcl_result res = wallet_backup_now();
+    WBP_CHECK("encryption allocation fault fired",
+              zcl_alloc_fault_armed_label() == NULL);
+    zcl_alloc_fault_clear();
+    WBP_CHECK("backup propagates encryption failure", !res.ok && res.code == -3);
+    WBP_CHECK("encryption failure preserves older backup",
+              wbp_ciphertext_unchanged(old));
+    wbp_rm(old);
+    return failures;
+}
+
+static int wbp_receipt_failure(struct node_db *ndb, const char *old)
+{
+    int failures = 0;
+    bool seeded = wbp_seed_ciphertext(old);
+    WBP_CHECK("seed older backup before receipt failure", seeded);
+    if (!seeded)
+        return failures;
+
+    bool armed = sqlite3_exec(ndb->db,
+        "CREATE TEMP TRIGGER wbp_refuse_receipt "
+        "BEFORE INSERT ON wallet_backup_receipts BEGIN "
+        "SELECT RAISE(ABORT,'fixture refuses backup receipt'); END",
+        NULL, NULL, NULL) == SQLITE_OK;
+    WBP_CHECK("arm encrypted receipt write failure", armed);
+    if (armed) {
+        struct zcl_result res = wallet_backup_now();
+        WBP_CHECK("backup propagates receipt write failure",
+                  !res.ok && strcmp(res.message,
+                      "encrypted backup receipt could not be persisted") == 0);
+        WBP_CHECK("receipt failure preserves older backup",
+                  wbp_ciphertext_unchanged(old));
+        WBP_CHECK("remove receipt fault", sqlite3_exec(ndb->db,
+            "DROP TRIGGER temp.wbp_refuse_receipt",
+            NULL, NULL, NULL) == SQLITE_OK);
+    }
+    wbp_rm(old);
+    return failures;
+}
+
+static int wbp_service_failure_retention(struct node_db *ndb)
+{
+    int failures = 0;
+    char dir[256], old[512];
+    snprintf(dir, sizeof(dir), WBP_DIR "/wbp_%d_retention", (int)getpid());
+    snprintf(old, sizeof(old), "%s/wallet_backup_1_000000.sqlite.enc", dir);
+    struct wallet_backup_config cfg;
+    wallet_backup_config_defaults(&cfg);
+    cfg.backup_dir = dir;
+    cfg.interval_seconds = 3600;
+    cfg.max_versions = 1;
+    cfg.encrypt = true;
+    cfg.encrypt_password = "pw";
+
+    wbp_startup_completed = false;
+    wallet_backup_test_set_after_run_hook(wbp_observe_startup_run);
+    bool started = wallet_backup_start(&cfg, ndb).ok;
+    WBP_CHECK("start encrypted backup service", started);
+    if (started) {
+        bool ready = wbp_wait_startup_run();
+        WBP_CHECK("startup backup completed before injecting faults", ready);
+        if (ready) {
+            failures += wbp_encryption_failure(old);
+            failures += wbp_receipt_failure(ndb, old);
+        }
+        wallet_backup_stop();
+    }
+    wallet_backup_test_set_after_run_hook(NULL);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+#ifndef _WIN32
+static int wbp_encrypted_path_overflow(struct node_db *ndb)
+{
+    int failures = 0;
+    char dir[256], padded_dir[473], old[512];
+    snprintf(dir, sizeof(dir), WBP_DIR "/wbp_%d_long_path", (int)getpid());
+    snprintf(old, sizeof(old), "%s/wallet_backup_1_000000.sqlite.enc", dir);
+    size_t dir_len = strlen(dir);
+    memcpy(padded_dir, dir, dir_len);
+    /* Exercise the reported path bound without long filesystem components. */
+    memset(padded_dir + dir_len, '/', sizeof(padded_dir) - dir_len - 1);
+    padded_dir[sizeof(padded_dir) - 1] = '\0';
+    bool ready = platform_private_directory_ensure(dir);
+    WBP_CHECK("long backup path fixture is private", ready);
+    if (!ready)
+        return failures;
+
+    struct wallet_backup_config cfg;
+    wallet_backup_config_defaults(&cfg);
+    cfg.backup_dir = padded_dir;
+    cfg.interval_seconds = 3600;
+    cfg.max_versions = 1;
+    wbp_startup_completed = false;
+    wallet_backup_test_set_after_run_hook(wbp_observe_startup_run);
+    bool started = wallet_backup_start(&cfg, ndb).ok;
+    WBP_CHECK("start service with long plaintext path", started);
+    if (started) {
+        bool primed = wbp_wait_startup_run() && wbp_seed_ciphertext(old);
+        WBP_CHECK("long plaintext backup fits and older ciphertext exists",
+                  primed);
+        if (primed) {
+            struct zcl_result res = wallet_backup_now_encrypted("pw");
+            struct wallet_backup_status status;
+            wallet_backup_status_snapshot(&status);
+            WBP_CHECK("encrypted path overflow reports its cause",
+                      !res.ok && res.code == -12 &&
+                      strcmp(res.message, "encrypted backup path is too long") == 0);
+            WBP_CHECK("encrypted path overflow keeps the plaintext",
+                      strlen(status.last_path) == sizeof(status.last_path) - 1 &&
+                      access(status.last_path, F_OK) == 0);
+            WBP_CHECK("encrypted path overflow skips receipt and rotation",
+                      status.last_encrypted_path[0] == '\0' &&
+                      wbp_ciphertext_unchanged(old));
+        }
+        wallet_backup_stop();
+    }
+    wallet_backup_test_set_after_run_hook(NULL);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+#endif
 
 struct wbp_restore_fault { sqlite3 *db; const char *table; int hits; };
 
@@ -505,6 +733,11 @@ int test_wallet_backup_port(void)
               all_keys_identical);
 
     failures += wbp_service_backup(&ndb, seeded);
+    failures += wbp_encrypt_collision(src_db_path);
+    failures += wbp_service_failure_retention(&ndb);
+#ifndef _WIN32
+    failures += wbp_encrypted_path_overflow(&ndb);
+#endif
 
     /* ---- NULL / bad-arg guards ---- */
     {

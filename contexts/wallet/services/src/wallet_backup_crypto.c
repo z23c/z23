@@ -223,14 +223,28 @@ static bool wbs_staging_bytes_flushed(struct platform_private_file *staging,
            platform_private_file_authority_flush(staging);
 }
 
-/* Publish bytes through a unique owner-private sibling and a durable,
- * handle-bound replacement. Existing destinations must already be private
- * regular files; links/reparse points fail closed. */
-static bool wbs_write_file_atomic(const char *path,
-                                   const uint8_t *buf, size_t len)
+static struct zcl_result wbs_retire_failed_staging(
+    struct platform_private_file *staging, const char *path,
+    int write_error, const char *reason)
+{
+    if (platform_private_file_retire(staging, path))
+        return ZCL_ERR(write_error, "write_file_atomic: %s", reason);
+    platform_private_file_close(staging);
+    LOG_WARN("wallet_backup",
+             "write_file_atomic: %s; could not retire orphan staging file %s",
+             reason, path);
+    return ZCL_ERR(write_error,
+                   "write_file_atomic: %s; staging cleanup failed", reason);
+}
+
+/* Publish bytes through a unique, flushed owner-private sibling. Ciphertext
+ * requires a fresh destination. Decryption can replace a private file. */
+static struct zcl_result wbs_write_file_atomic(
+    const char *path, const uint8_t *buf, size_t len,
+    bool allow_replace, int write_error)
 {
     if (!path || (!buf && len > 0))
-        LOG_FAIL("wallet_backup", "write_file_atomic: NULL path or buf");
+        return ZCL_ERR(write_error, "write_file_atomic: NULL path or buf");
 
     char destination[1024], parent[1024];
     /* The message names the next action, not just the symptom. "not a safe
@@ -242,41 +256,43 @@ static bool wbs_write_file_atomic(const char *path,
     if (!platform_private_destination_resolve(path, destination,
                                               sizeof(destination), parent,
                                               sizeof(parent)))
-        LOG_FAIL("wallet_backup",
+        return ZCL_ERR(write_error,
                  "write_file_atomic: cannot resolve the parent directory of "
                  "'%s' — pass an ABSOLUTE path and create the parent first "
                  "(a relative destination, or a relative -datadir=, lands "
                  "here)", path);
 
-    if (wbs_destination_refused(destination))
-        LOG_FAIL("wallet_backup",
+    if (allow_replace && wbs_destination_refused(destination))
+        return ZCL_ERR(write_error,
                  "write_file_atomic: destination is not private/no-reparse");
 
     char tmp[1100];
     struct platform_private_file staging;
     int staged = wbs_open_private_staging(destination, tmp, &staging);
     if (staged == 1)
-        LOG_FAIL("wallet_backup", "write_file_atomic: path too long (%s)",
+        return ZCL_ERR(write_error, "write_file_atomic: path too long (%s)",
                  path);
     if (staged == 2)
-        LOG_FAIL("wallet_backup",
+        return ZCL_ERR(write_error,
                  "write_file_atomic: private staging creation failed");
 
     if (!wbs_staging_bytes_flushed(&staging, buf, len)) {
-        (void)platform_private_file_retire(&staging, tmp);
-        platform_private_file_close(&staging);
-        LOG_FAIL("wallet_backup", "write_file_atomic: durable write failed");
+        return wbs_retire_failed_staging(&staging, tmp, write_error,
+                                         "durable write failed");
     }
-    if (!platform_private_file_replace(
-            &staging, tmp, destination)) {
-        (void)platform_private_file_retire(&staging, tmp);
-        platform_private_file_close(&staging);
-        LOG_FAIL("wallet_backup", "write_file_atomic: atomic replace failed");
-    }
+    bool exists = false;
+    bool published = allow_replace
+        ? platform_private_file_replace(&staging, tmp, destination)
+        : platform_private_file_publish_no_clobber(
+              &staging, tmp, destination, &exists);
+    if (!published || exists)
+        return wbs_retire_failed_staging(
+            &staging, tmp, write_error, exists ? "destination already exists"
+                                                : "atomic publication failed");
     if (!platform_private_parent_flush(parent))
-        LOG_FAIL("wallet_backup",
-                 "write_file_atomic: parent durability barrier failed");
-    return true;
+        return ZCL_ERR(write_error,
+                       "write_file_atomic: parent durability barrier failed");
+    return ZCL_OK;
 }
 
 struct zcl_result wallet_backup_encrypt_file(const char *src_path,
@@ -347,11 +363,10 @@ struct zcl_result wallet_backup_encrypt_file(const char *src_path,
         return ZCL_ERR(-4, "encrypt_file: AEAD encryption failed for %s", src_path);
     }
 
-    bool wrote = wbs_write_file_atomic(dst_path, out, out_len);
+    struct zcl_result write = wbs_write_file_atomic(
+        dst_path, out, out_len, false, -5);
     free(out);
-    if (!wrote)
-        return ZCL_ERR(-5, "encrypt_file: failed to write %s", dst_path);
-    return ZCL_OK;
+    return write;
 }
 
 /* True when src_path, dst_path, or password is NULL, or password is empty. */
@@ -459,10 +474,9 @@ struct zcl_result wallet_backup_decrypt_file(const char *src_path,
         return ZCL_ERR(-8, "decrypt_file: AEAD decryption failed for %s", src_path);
     }
 
-    bool wrote = wbs_write_file_atomic(dst_path, plain, plain_len);
+    struct zcl_result write = wbs_write_file_atomic(
+        dst_path, plain, plain_len, true, -9);
     if (plain) memory_cleanse(plain, plain_len);
     free(plain);
-    if (!wrote)
-        return ZCL_ERR(-9, "decrypt_file: failed to write %s", dst_path);
-    return ZCL_OK;
+    return write;
 }
