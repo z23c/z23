@@ -494,7 +494,9 @@ static int spc_require_inputs(const char *def_path, const char *cat_path, const 
 static int spc_report(int nf, int row_count, const char *faults)
 {
     if (nf > 0) {
-        if (printf("[check_specialists] FAIL — specialist catalog has false rows:\n%s\n",
+        if (printf("[check_specialists] FAIL — specialist catalog has entries that do not match the source tree.\n"
+                   "Fix the entries listed below in the configured specialists definition file;\n"
+                   "check each territory path, gate name and test group against the current source.\n%s\n",
                    faults) < 0)
             return die("z23-lint: write failed\n", "");
         return 1;

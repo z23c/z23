@@ -504,7 +504,8 @@ static int snf_pass_all(struct snf_pass *p, char *const *files, int nfiles)
 
 static int snf_fail_block(const struct snf_pass *p)
 {
-    if (snf_out(p->err, "\nFAIL: docs hand-pin a fact with a live source.\n"))
+    if (snf_out(p->err, "\nFAIL: documentation includes a fixed number for a value that can change.\n"
+                       "Update the lines listed above using the guidance below.\n"))
         return 2;
     if (p->bin > 0 &&
         snf_out(p->err,
@@ -512,8 +513,8 @@ static int snf_fail_block(const struct snf_pass *p)
                 "self-contained C23 binary\")\n"
                 "               or quote the derived value from "
                 "tools/dev/binary_size.c.\n"
-                "               (NOT baseline-exemptible — this is the "
-                "owner's named case.)\n"))
+                "               Binary-size claims cannot be exempted through "
+                "the baseline; update the wording instead.\n"))
         return 2;
     if (p->hgt > 0 &&
         snf_out(p->err,

@@ -495,7 +495,9 @@ static void ru_report_diff(const unsigned char *a, size_t la,
         i++;
     }
     printf(RU ": MISMATCH: the two MANIFEST files differ at line %zu "
-           "(byte %zu; sizes %zu and %zu)\n", line, i, la, lb);
+           "(byte %zu; sizes %zu and %zu)\n"
+           "Compare the MANIFEST entries at that line to find which toolchain "
+           "or artifact differs, then check its build inputs and flags.\n", line, i, la, lb);
 }
 
 /* Pure: OR_OK when the two MANIFEST texts are byte-identical, else OR_MISMATCH.
