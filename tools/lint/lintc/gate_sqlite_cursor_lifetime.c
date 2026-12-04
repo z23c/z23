@@ -199,7 +199,7 @@ static void scl_macro(struct scl *s, const char *name)
             continue;
         fprintf(s->out,
                 "%s:%d: %s returns while sqlite cursor '%s' is live "
-                "(stepped, not finalized)\n",
+                "(stepped, not finalized); finalize or reset it before this macro to release the database read snapshot.\n",
                 s->path, s->lineno, name, s->vars[i].name);
         s->hits++;
         return;

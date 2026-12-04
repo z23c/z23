@@ -79,13 +79,13 @@ static int avs_append(char *value, size_t cap, const char *tok)
     size_t used = strlen(value), add = strlen(tok);
     if (used) {
         if (used + 1 + add + 1 > cap)
-            return die("z23-lint: derived buffer overflow\n", "");
+            return die("z23-lint: derived buffer overflow — ARENA_VIEW_INCLUDES exceeds the lint buffer; shorten the include list in Makefile.\n", "");
         value[used++] = ' ';
         memcpy(value + used, tok, add + 1);
         return 0;
     }
     if (add + 1 > cap)
-        return die("z23-lint: derived buffer overflow\n", "");
+        return die("z23-lint: derived buffer overflow — ARENA_VIEW_INCLUDES exceeds the lint buffer; shorten the include list in Makefile.\n", "");
     memcpy(value, tok, add + 1);
     return 0;
 }

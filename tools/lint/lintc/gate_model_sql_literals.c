@@ -208,7 +208,7 @@ static int msl_check_roots_exist(char roots[][RS_PATH], int n)
     for (int i = 0; i < n; i++) {
         struct stat st;
         if (stat(roots[i], &st) != 0) {
-            fprintf(stderr, "%s: FATAL — scan root '%s' does not exist\n",
+            fprintf(stderr, "%s: FATAL — scan root '%s' does not exist; check the scan-root override and run from a complete checkout.\n",
                    k_msl_gate, roots[i]);
             return 2;
         }
