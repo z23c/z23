@@ -681,13 +681,16 @@ int zcl_watcher_session_stop(const char *repo, const char *bin,
     (void)repo;
     (void)bin;
     (void)fixture;
-    fputs("watcher session selftest: unavailable on Windows\n", stdout);
+    fputs("watcher session selftest: unavailable on Windows. Run this check "
+          "on a supported POSIX host.\n", stdout);
     return 2;
 #else
     const char *use_bin = NULL;
     const char *use_fix = NULL;
     if (wss_paths(repo, bin, fixture, &use_bin, &use_fix) != 0) {
-        fprintf(stderr, "watcher session selftest: repo is required\n");
+        fprintf(stderr, "watcher session selftest: repo is required. Provide "
+                        "the checkout path, or explicit dev binary and "
+                        "fixture paths that fit the path buffers.\n");
         return 2;
     }
     return wss_go(use_bin, use_fix);

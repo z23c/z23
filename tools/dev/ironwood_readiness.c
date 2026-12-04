@@ -659,17 +659,17 @@ static void execute_replay(struct replay *r, const char *make) {
 }
 static int replay(void) {
   if (mkdir("build", 0755) && errno != EEXIST) {
-    perror("build");
+    perror("ironwood replay: cannot create build; check checkout permissions and free space");
     return 1;
   }
   if (mkdir("build/ironwood-replay", 0755) && errno != EEXIST) {
-    perror("replay directory");
+    perror("ironwood replay: cannot create build/ironwood-replay; check directory permissions and free space");
     return 1;
   }
   struct replay r = {.dir = REPLAY_DIR_TEMPLATE,
                      .failure = "source_before"};
   if (!mkdtemp(r.dir)) {
-    perror("mkdtemp");
+    perror("ironwood replay: cannot create a private evidence directory in build/ironwood-replay; check permissions and free space");
     return 1;
   }
   printf("Ironwood replay evidence: %s\n", r.dir);

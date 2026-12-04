@@ -97,7 +97,9 @@ static bool gate_automatic_identity(const char *datadir, uint8_t pub[32],
         !vcs_zcode_dht_online_key_load(datadir, seed, pub, error,
                                        sizeof error)) {
         if (why)
-            *why = "this machine has no online key to sign an automatic grant";
+            *why = "this machine has no online key to sign an automatic grant. "
+                   "Check that this node is using the intended data directory "
+                   "and that its online key is available";
         return false;
     }
     return true;
