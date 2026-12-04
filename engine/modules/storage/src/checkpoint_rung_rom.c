@@ -19,7 +19,7 @@ bool checkpoint_rung_from_rom_checkpoint(const struct rom_state_checkpoint *cp,
 {
     if (!cp || !out)
         LOG_FAIL("checkpoint_rung",
-                 "from_rom_checkpoint: NULL arg (cp=%p out=%p)",
+                 "Cannot load checkpoint: required input or output is missing (cp=%p out=%p). Report this error with your Z23 version.",
                  (const void *)cp, (const void *)out);
     memset(out, 0, sizeof(*out));
     out->format_version = cp->format_version;
@@ -29,7 +29,7 @@ bool checkpoint_rung_from_rom_checkpoint(const struct rom_state_checkpoint *cp,
          out->format_version != CHECKPOINT_RUNG_VERSION_V2) ||
         (out->format_version == CHECKPOINT_RUNG_VERSION_V2 &&
          (out->sprout_pool_total < 0 || out->sapling_pool_total < 0)))
-        LOG_FAIL("checkpoint_rung", "from_rom_checkpoint: invalid version or pool totals");
+        LOG_FAIL("checkpoint_rung", "Cannot load checkpoint: unsupported format version or negative shielded pool totals. Report this error with your Z23 version.");
     out->height = cp->height;
     memcpy(out->block_hash, cp->block_hash, 32);
     memcpy(out->utxo_root, cp->utxo_root, 32);

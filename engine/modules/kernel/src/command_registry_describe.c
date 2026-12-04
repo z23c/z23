@@ -112,7 +112,7 @@ static bool menu_header(struct json_value *root, const char *wanted,
            json_push_kv_str(root, "path", wanted[0] ? wanted : "root") &&
            json_push_kv_str(root, "summary",
                             node ? node->summary
-                                 : "Z23 sovereign command interface") &&
+                                 : "Z23 commands: choose a command to see help") &&
            json_push_kv_str(root, "registry_digest", digest);
 }
 

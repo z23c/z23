@@ -75,14 +75,14 @@ bool zcl_det_classify(const struct zcl_det_observation *obs,
                       struct zcl_det_verdict *out)
 {
     if (!obs || !order || !out)
-        LOG_FAIL("determinism", "null observations, order or verdict");
+        LOG_FAIL("determinism", "Cannot compare test runs: results, run order or output is missing. Report this error with your Z23 version.");
     if (n == 0 || n > 32)
-        LOG_FAIL("determinism", "perturbation count %zu out of range 1..32", n);
+        LOG_FAIL("determinism", "Cannot compare %zu test runs: provide between 1 and 32 runs.", n);
     /* Slot 0 is the reference. Refuse rather than compare against whatever
      * happens to be first: every split below is "differs from slot 0", and if
      * slot 0 is not BASE that sentence means something else. */
     if (order[0] != ZCL_DET_P_BASE)
-        LOG_FAIL("determinism", "slot 0 must be BASE, got %s",
+        LOG_FAIL("determinism", "Cannot compare test runs: put the BASE reference run first; found %s instead.",
                  zcl_det_perturbation_name(order[0]));
 
     memset(out, 0, sizeof(*out));
