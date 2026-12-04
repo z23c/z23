@@ -243,7 +243,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return timings_selftest();
     if (argc > 2 || (argc == 2 && strncmp(argv[1], "--lint-total=", 13))) {
-        fputs("usage: timings [--lint-total=N|--self-test]\n", stderr); return 2;
+        fputs("usage: timings [--lint-total=N|--self-test]\n"
+              "Run without arguments to view recorded timings. Use --lint-total=N to set the expected lint gate count, or --self-test to check the timing report itself.\n", stderr); return 2;
     }
     const char *cache = getenv("ZCL_TIMINGS_CACHE");
     if (!cache || !*cache) cache = ".cache";

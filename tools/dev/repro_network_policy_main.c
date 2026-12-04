@@ -14,7 +14,7 @@ int main(void)
 {
     char root[PATH_MAX];
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "repro_network_policy_selftest: FAIL: cannot locate the checkout\n");
+        fprintf(stderr, "repro_network_policy_selftest: FAIL: cannot locate the checkout; keep this executable in its checkout's build/bin directory and retry.\n");
         return 1;
     }
     return zcl_repro_network_policy(root);

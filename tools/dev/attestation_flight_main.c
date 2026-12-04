@@ -13,13 +13,13 @@
 int main(void)
 {
 #if defined(_WIN32)
-    fprintf(stderr, "attestation-flight-acceptance: unavailable on Windows\n");
+    fprintf(stderr, "attestation-flight-acceptance: unavailable on Windows; run this acceptance check from a Linux or macOS checkout.\n");
     return 2;
 #else
     char dir[PATH_MAX];
     if (zcl_dev_script_dir(dir, sizeof dir) != 0) {
         fprintf(stderr,
-                "attestation-flight-acceptance: cannot locate tools/dev\n");
+                "attestation-flight-acceptance: cannot locate tools/dev; keep this executable in its checkout's build/bin directory and retry.\n");
         return 2;
     }
     return zcl_attestation_flight_launch(dir);
