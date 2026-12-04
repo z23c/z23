@@ -7,7 +7,11 @@
 
 #include "vcs/package_verify_policy.h"
 
+#include "base/cleanse.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -363,4 +367,328 @@ void vcs_verify_evaluate(const struct vcs_verify_candidate *candidates,
     out->verified = out->quorum_reached &&
                     vcs_package_attest_result_is_pass(best_class);
     free(signer_store);
+}
+
+/* ── FIPS 205 SLH-DSA-SHAKE-192s signed verify policy ──────────────── */
+
+static_assert(VCS_VERIFY_POLICY_PQ_PK_BYTES ==
+                  ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
+              "the policy authority key is a SLH-DSA-SHAKE-192s public key");
+static_assert(VCS_VERIFY_POLICY_PQ_SK_BYTES ==
+                  ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
+              "the signing key is a SLH-DSA-SHAKE-192s secret key");
+static_assert(VCS_VERIFY_POLICY_PQ_SIG_BYTES ==
+                  ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+              "the policy signature is a SLH-DSA-SHAKE-192s signature");
+static_assert(VCS_VERIFY_POLICY_PQ_ALG_SLHDSA_SHAKE_192S ==
+                  (uint32_t)ZCL_SLHDSA_ENV_SHAKE_192S,
+              "the wire alg byte is the envelope parameter set");
+static_assert(VCS_VERIFY_POLICY_PQ_BODY_BYTES ==
+                  VCS_VERIFY_POLICY_PQ_MAGIC_BYTES + 2u +
+                      2u * VCS_VERIFY_POLICY_PQ_ROOT_BYTES +
+                      VCS_VERIFY_POLICY_PQ_PK_BYTES + 2u * 4u + 3u * 8u +
+                      4u + VCS_VERIFY_POLICY_PQ_NAME_BYTES,
+              "the body is exactly the documented fields");
+static_assert(sizeof(VCS_VERIFY_POLICY_PQ_DOMAIN) - 1u <= 64u,
+              "the domain fits the envelope limit");
+
+/* Wire offsets of the body fields. */
+enum {
+    PQ_OFF_VERSION = 6,
+    PQ_OFF_ALG = 7,
+    PQ_OFF_POLICY_ROOT = 8,
+    PQ_OFF_TOOLCHAIN_ROOT = 40,
+    PQ_OFF_AUTHORITY_PK = 72,
+    PQ_OFF_MIN_REPRODUCERS = 120,
+    PQ_OFF_MIN_REVIEWERS = 124,
+    PQ_OFF_MAX_ARTIFACT = 128,
+    PQ_OFF_EFFECTIVE = 136,
+    PQ_OFF_EXPIRES = 144,
+    PQ_OFF_FLAGS = 152,
+    PQ_OFF_NAME = 156,
+};
+
+const char *vcs_verify_policy_pq_error_string(
+    enum vcs_verify_policy_pq_error error)
+{
+    static const char *const names[] = {
+        [VCS_VERIFY_POLICY_PQ_OK] = "ok",
+        [VCS_VERIFY_POLICY_PQ_ERR_NULL] = "null-argument",
+        [VCS_VERIFY_POLICY_PQ_ERR_ALIAS] = "alias-or-address-wrap",
+        [VCS_VERIFY_POLICY_PQ_ERR_CAPACITY] = "output-capacity",
+        [VCS_VERIFY_POLICY_PQ_ERR_KEY] = "authority-key",
+        [VCS_VERIFY_POLICY_PQ_ERR_WIRE] = "wire",
+        [VCS_VERIFY_POLICY_PQ_ERR_FIELD] = "policy-field",
+        [VCS_VERIFY_POLICY_PQ_ERR_FLAGS] = "policy-flags",
+        [VCS_VERIFY_POLICY_PQ_ERR_NAME] = "policy-name",
+        [VCS_VERIFY_POLICY_PQ_ERR_PIN] = "authority-pin",
+        [VCS_VERIFY_POLICY_PQ_ERR_FRESHNESS] = "freshness",
+        [VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE] = "signature-invalid",
+    };
+    size_t index = (size_t)error;
+    if (index >= sizeof names / sizeof names[0] || !names[index])
+        return "unknown-error";
+    return names[index];
+}
+
+/* One buffer extent. An empty extent takes part in no overlap. */
+struct pq_span {
+    const void *base;
+    size_t len;
+};
+
+/* False when an extent would wrap the address space or two non-empty
+ * extents share a byte. */
+static bool pq_spans_disjoint(const struct pq_span *spans, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        const uintptr_t a = (uintptr_t)spans[i].base;
+        if (a > UINTPTR_MAX - spans[i].len)
+            return false;
+        for (size_t j = 0; j < i; j++) {
+            const uintptr_t b = (uintptr_t)spans[j].base;
+            if (spans[i].len == 0u || spans[j].len == 0u)
+                continue;
+            if (a < b + spans[j].len && b < a + spans[i].len)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool pq_nonzero(const uint8_t *bytes, size_t len)
+{
+    uint8_t acc = 0;
+    for (size_t i = 0; i < len; i++)
+        acc |= bytes[i];
+    return acc != 0;
+}
+
+static bool pq_name_valid(const char name[VCS_VERIFY_POLICY_PQ_NAME_BYTES])
+{
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
+    const char *nul = memchr(name, '\0', VCS_VERIFY_POLICY_PQ_NAME_BYTES);
+    const char *end = name + VCS_VERIFY_POLICY_PQ_NAME_BYTES;
+    if (nul == NULL || nul == name)
+        return false;
+    if (strspn(name, alphabet) != (size_t)(nul - name))
+        return false;
+    for (const char *c = nul + 1; c != end; c++)
+        if (*c != '\0')
+            return false;
+    return true;
+}
+
+static enum vcs_verify_policy_pq_error pq_validate(
+    const struct vcs_verify_policy_pq *p)
+{
+    if (!pq_nonzero(p->policy_root, VCS_VERIFY_POLICY_PQ_ROOT_BYTES) ||
+        !pq_nonzero(p->allowed_toolchain_root,
+                    VCS_VERIFY_POLICY_PQ_ROOT_BYTES) ||
+        !pq_nonzero(p->authority_pk, VCS_VERIFY_POLICY_PQ_PK_BYTES) ||
+        p->min_reproducers == 0u || p->min_reviewers == 0u ||
+        p->max_artifact_bytes == 0u ||
+        p->effective_at_unix > p->expires_at_unix)
+        return VCS_VERIFY_POLICY_PQ_ERR_FIELD;
+    if ((p->policy_flags & ~VCS_VERIFY_POLICY_PQ_FLAG_KNOWN) != 0u)
+        return VCS_VERIFY_POLICY_PQ_ERR_FLAGS;
+    return pq_name_valid(p->policy_name)
+               ? VCS_VERIFY_POLICY_PQ_OK
+               : VCS_VERIFY_POLICY_PQ_ERR_NAME;
+}
+
+static void pq_write_body(const struct vcs_verify_policy_pq *p,
+                          uint8_t *b)
+{
+    memcpy(b, VCS_VERIFY_POLICY_PQ_MAGIC, VCS_VERIFY_POLICY_PQ_MAGIC_BYTES);
+    b[PQ_OFF_VERSION] = VCS_VERIFY_POLICY_PQ_VERSION;
+    b[PQ_OFF_ALG] = VCS_VERIFY_POLICY_PQ_ALG_SLHDSA_SHAKE_192S;
+    memcpy(b + PQ_OFF_POLICY_ROOT, p->policy_root,
+           VCS_VERIFY_POLICY_PQ_ROOT_BYTES);
+    memcpy(b + PQ_OFF_TOOLCHAIN_ROOT, p->allowed_toolchain_root,
+           VCS_VERIFY_POLICY_PQ_ROOT_BYTES);
+    memcpy(b + PQ_OFF_AUTHORITY_PK, p->authority_pk,
+           VCS_VERIFY_POLICY_PQ_PK_BYTES);
+    zcl_write_u32_le(b + PQ_OFF_MIN_REPRODUCERS, p->min_reproducers);
+    zcl_write_u32_le(b + PQ_OFF_MIN_REVIEWERS, p->min_reviewers);
+    zcl_write_u64_le(b + PQ_OFF_MAX_ARTIFACT, p->max_artifact_bytes);
+    zcl_write_u64_le(b + PQ_OFF_EFFECTIVE, p->effective_at_unix);
+    zcl_write_u64_le(b + PQ_OFF_EXPIRES, p->expires_at_unix);
+    zcl_write_u32_le(b + PQ_OFF_FLAGS, p->policy_flags);
+    memcpy(b + PQ_OFF_NAME, p->policy_name, VCS_VERIFY_POLICY_PQ_NAME_BYTES);
+}
+
+static void pq_read_body(const uint8_t *b, struct vcs_verify_policy_pq *p)
+{
+    memcpy(p->policy_root, b + PQ_OFF_POLICY_ROOT,
+           VCS_VERIFY_POLICY_PQ_ROOT_BYTES);
+    memcpy(p->allowed_toolchain_root, b + PQ_OFF_TOOLCHAIN_ROOT,
+           VCS_VERIFY_POLICY_PQ_ROOT_BYTES);
+    memcpy(p->authority_pk, b + PQ_OFF_AUTHORITY_PK,
+           VCS_VERIFY_POLICY_PQ_PK_BYTES);
+    p->min_reproducers = zcl_read_u32_le(b + PQ_OFF_MIN_REPRODUCERS);
+    p->min_reviewers = zcl_read_u32_le(b + PQ_OFF_MIN_REVIEWERS);
+    p->max_artifact_bytes = zcl_read_u64_le(b + PQ_OFF_MAX_ARTIFACT);
+    p->effective_at_unix = zcl_read_u64_le(b + PQ_OFF_EFFECTIVE);
+    p->expires_at_unix = zcl_read_u64_le(b + PQ_OFF_EXPIRES);
+    p->policy_flags = zcl_read_u32_le(b + PQ_OFF_FLAGS);
+    memcpy(p->policy_name, b + PQ_OFF_NAME, VCS_VERIFY_POLICY_PQ_NAME_BYTES);
+}
+
+/* Header, fields and every field rule, without the signature. */
+static enum vcs_verify_policy_pq_error pq_parse(
+    const uint8_t *wire, struct vcs_verify_policy_pq *out)
+{
+    const uint8_t version = VCS_VERIFY_POLICY_PQ_VERSION;
+    const uint8_t alg = VCS_VERIFY_POLICY_PQ_ALG_SLHDSA_SHAKE_192S;
+    if (memcmp(wire, VCS_VERIFY_POLICY_PQ_MAGIC,
+               VCS_VERIFY_POLICY_PQ_MAGIC_BYTES) != 0 ||
+        wire[PQ_OFF_VERSION] != version || wire[PQ_OFF_ALG] != alg)
+        return VCS_VERIFY_POLICY_PQ_ERR_WIRE;
+    pq_read_body(wire, out);
+    return pq_validate(out);
+}
+
+/* The authority pin (NULL skips it) and the validity window. */
+static enum vcs_verify_policy_pq_error pq_gate(
+    const struct vcs_verify_policy_pq *p, const uint8_t *pin,
+    uint64_t now_unix)
+{
+    if (pin &&
+        memcmp(pin, p->authority_pk, VCS_VERIFY_POLICY_PQ_PK_BYTES) != 0)
+        return VCS_VERIFY_POLICY_PQ_ERR_PIN;
+    if (now_unix < p->effective_at_unix || now_unix > p->expires_at_unix)
+        return VCS_VERIFY_POLICY_PQ_ERR_FRESHNESS;
+    return VCS_VERIFY_POLICY_PQ_OK;
+}
+
+static enum vcs_verify_policy_pq_error pq_sign_args_ok(
+    const struct vcs_verify_policy_pq *policy, const uint8_t *pk,
+    size_t pk_len, const uint8_t *sk, size_t sk_len, uint8_t *out,
+    size_t out_cap, const size_t *out_len)
+{
+    if (!policy || !pk || !sk || !out || !out_len)
+        return VCS_VERIFY_POLICY_PQ_ERR_NULL;
+    const struct pq_span spans[] = {
+        { policy, sizeof *policy }, { pk, pk_len }, { sk, sk_len },
+        { out, out_cap },           { out_len, sizeof *out_len },
+    };
+    if (!pq_spans_disjoint(spans, 5u))
+        return VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    if (out_cap < VCS_VERIFY_POLICY_PQ_WIRE_BYTES)
+        return VCS_VERIFY_POLICY_PQ_ERR_CAPACITY;
+    return VCS_VERIFY_POLICY_PQ_OK;
+}
+
+/* pk is the policy's authority and the public key embedded in sk. */
+static enum vcs_verify_policy_pq_error pq_sign_keys_ok(
+    const struct vcs_verify_policy_pq *policy, const uint8_t *pk,
+    size_t pk_len, const uint8_t *sk, size_t sk_len)
+{
+    if (pk_len != VCS_VERIFY_POLICY_PQ_PK_BYTES ||
+        sk_len != VCS_VERIFY_POLICY_PQ_SK_BYTES ||
+        memcmp(policy->authority_pk, pk, VCS_VERIFY_POLICY_PQ_PK_BYTES) != 0 ||
+        memcmp(pk, sk + VCS_VERIFY_POLICY_PQ_PK_BYTES,
+               VCS_VERIFY_POLICY_PQ_PK_BYTES) != 0)
+        return VCS_VERIFY_POLICY_PQ_ERR_KEY;
+    return VCS_VERIFY_POLICY_PQ_OK;
+}
+
+enum vcs_verify_policy_pq_error vcs_verify_policy_pq_sign(
+    const struct vcs_verify_policy_pq *policy,
+    const uint8_t *pk, size_t pk_len,
+    const uint8_t *sk, size_t sk_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    enum vcs_verify_policy_pq_error err =
+        pq_sign_args_ok(policy, pk, pk_len, sk, sk_len, out, out_cap, out_len);
+    if (err != VCS_VERIFY_POLICY_PQ_OK)
+        return err;
+    err = pq_validate(policy);
+    if (err != VCS_VERIFY_POLICY_PQ_OK)
+        return err;
+    err = pq_sign_keys_ok(policy, pk, pk_len, sk, sk_len);
+    if (err != VCS_VERIFY_POLICY_PQ_OK)
+        return err;
+
+    uint8_t body[VCS_VERIFY_POLICY_PQ_BODY_BYTES];
+    uint8_t sig[VCS_VERIFY_POLICY_PQ_SIG_BYTES];
+    size_t sig_len = 0;
+    pq_write_body(policy, body);
+    const bool ok =
+        zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+                                 VCS_VERIFY_POLICY_PQ_DOMAIN, body,
+                                 sizeof body, sk, sk_len, sig, sizeof sig,
+                                 &sig_len) &&
+        sig_len == sizeof sig &&
+        zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                                   VCS_VERIFY_POLICY_PQ_DOMAIN, body,
+                                   sizeof body, pk, pk_len, sig, sig_len);
+    if (ok) {
+        memcpy(out, body, sizeof body);
+        memcpy(out + sizeof body, sig, sizeof sig);
+        *out_len = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    }
+    memory_cleanse(body, sizeof body);
+    memory_cleanse(sig, sizeof sig);
+    return ok ? VCS_VERIFY_POLICY_PQ_OK : VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE;
+}
+
+enum vcs_verify_policy_pq_error vcs_verify_policy_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now_unix,
+    const uint8_t *expected_authority_pk_opt,
+    struct vcs_verify_policy_pq *out)
+{
+    if (!wire || !out)
+        return VCS_VERIFY_POLICY_PQ_ERR_NULL;
+    const struct pq_span spans[] = {
+        { wire, wire_len },
+        { expected_authority_pk_opt,
+          expected_authority_pk_opt ? VCS_VERIFY_POLICY_PQ_PK_BYTES : 0u },
+        { out, sizeof *out },
+    };
+    if (!pq_spans_disjoint(spans, 3u))
+        return VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    if (wire_len != VCS_VERIFY_POLICY_PQ_WIRE_BYTES)
+        return VCS_VERIFY_POLICY_PQ_ERR_WIRE;
+    struct vcs_verify_policy_pq parsed;
+    memset(&parsed, 0, sizeof parsed);
+    enum vcs_verify_policy_pq_error err = pq_parse(wire, &parsed);
+    if (err != VCS_VERIFY_POLICY_PQ_OK)
+        return err;
+    err = pq_gate(&parsed, expected_authority_pk_opt, now_unix);
+    if (err != VCS_VERIFY_POLICY_PQ_OK)
+        return err;
+    const uint8_t *sig = wire + VCS_VERIFY_POLICY_PQ_BODY_BYTES;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                                    VCS_VERIFY_POLICY_PQ_DOMAIN, wire,
+                                    VCS_VERIFY_POLICY_PQ_BODY_BYTES,
+                                    parsed.authority_pk,
+                                    VCS_VERIFY_POLICY_PQ_PK_BYTES, sig,
+                                    VCS_VERIFY_POLICY_PQ_SIG_BYTES))
+        return VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE;
+    /* Zero first: a struct copy may leave padding alone, and a verified
+     * policy must not carry indeterminate bytes. */
+    memset(out, 0, sizeof *out);
+    *out = parsed;
+    return VCS_VERIFY_POLICY_PQ_OK;
+}
+
+bool vcs_verify_policy_pq_allows_build(
+    const struct vcs_verify_policy_pq *policy,
+    const uint8_t toolchain_root[VCS_VERIFY_POLICY_PQ_ROOT_BYTES],
+    uint32_t reproducers, uint32_t reviewers, uint64_t artifact_bytes,
+    uint64_t now_unix)
+{
+    if (!policy || !toolchain_root)
+        return false;
+    if (memcmp(policy->allowed_toolchain_root, toolchain_root,
+               VCS_VERIFY_POLICY_PQ_ROOT_BYTES) != 0)
+        return false;
+    return pq_validate(policy) == VCS_VERIFY_POLICY_PQ_OK &&
+           policy->effective_at_unix <= now_unix &&
+           now_unix <= policy->expires_at_unix &&
+           reproducers >= policy->min_reproducers &&
+           reviewers >= policy->min_reviewers &&
+           artifact_bytes <= policy->max_artifact_bytes;
 }

@@ -17,6 +17,13 @@
  *      verifies; unapproved keys, self-verification, duplicate signers,
  *      and non-matching attestations are all named and never counted;
  *      a quorum on a FAIL class is not "verified".
+ *   2a. The FIPS 205 SLH-DSA-SHAKE-192s signed verify policy
+ *      (vcs_verify_policy_pq_*): the hand-written canonical body, an
+ *      envelope signature over exactly that body, exact wire length,
+ *      every field rule, inclusive freshness, the authority pin decided
+ *      ahead of the signature, alias/wrap/NULL refusals that leave every
+ *      output untouched, self-verification before anything is written,
+ *      and the pure allows_build predicate.
  *   3. zcode package verify: verified quorum report over a fixture store,
  *      NO_APPROVED_VERIFIERS without the local allowlist, UNKNOWN_PACKAGE,
  *      BAD_ROOT, and the not-quite-quorum states; plus the reproduction
@@ -77,6 +84,7 @@
 #include "command/native_command.h"
 #include "command/native_zcode_discovery.h"
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "config/boot_zcode_dht_publish_gate.h"
 #include "controllers/rpc_client.h"
@@ -87,6 +95,8 @@
 #include "keys/pubkey.h"
 #include "platform/time_compat.h"
 #include "sha3/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "util/spawn.h"
 #include "util/util.h"
 #include "vcs/blob_store.h"
@@ -924,6 +934,1093 @@ static int t_signature(void)
 
 /* ── 2. policy + quorum ─────────────────────────────────────────────── */
 
+/* ── 2a. FIPS 205 SLH-DSA-SHAKE-192s signed verify policy ─────────────
+ * Two authorities are derived from fixed keygen seeds. Authority A signs
+ * the main policy; authority B signs one built from boundary values. Field
+ * rules run on edited copies of a signed wire, which works because verify
+ * decides length, header, fields, pin and window before the signature. */
+
+static_assert(VCS_VERIFY_POLICY_PQ_SIG_BYTES ==
+                  ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+              "the policy signature has the SLH-DSA-SHAKE-192s size");
+static_assert(VCS_VERIFY_POLICY_PQ_PK_BYTES ==
+                  ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
+              "the policy authority key has the SLH-DSA-SHAKE-192s size");
+static_assert(VCS_VERIFY_POLICY_PQ_SK_BYTES ==
+                  ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
+              "the signing key has the SLH-DSA-SHAKE-192s size");
+static_assert(VCS_VERIFY_POLICY_PQ_BODY_BYTES == 220u &&
+                  VCS_VERIFY_POLICY_PQ_WIRE_BYTES == 16444u,
+              "the wire is the 220-byte body plus the signature");
+
+/* Wire offsets, restated as an oracle independent of the codec. */
+enum {
+    ZV_PQ_VERSION = 6,
+    ZV_PQ_ALG = 7,
+    ZV_PQ_POLICY_ROOT = 8,
+    ZV_PQ_TOOLCHAIN_ROOT = 40,
+    ZV_PQ_AUTHORITY_PK = 72,
+    ZV_PQ_MIN_REPRODUCERS = 120,
+    ZV_PQ_MIN_REVIEWERS = 124,
+    ZV_PQ_MAX_ARTIFACT = 128,
+    ZV_PQ_EFFECTIVE = 136,
+    ZV_PQ_EXPIRES = 144,
+    ZV_PQ_FLAGS = 152,
+    ZV_PQ_NAME = 156
+};
+
+/* An instant inside the main policy's window [1000, 2000]; the boundary
+ * policy is valid at exactly this instant. */
+#define ZV_PQ_NOW 1500u
+/* Every output byte, and every output length, holds this pattern before a
+ * refusal is expected; a refusal must leave it there. */
+#define ZV_PQ_FILL 0xa5u
+#define ZV_PQ_LEN_FILL ((size_t)0xa5a5a5a5a5a5a5a5ull)
+
+struct zv_pq_keys {
+    uint8_t pk[VCS_VERIFY_POLICY_PQ_PK_BYTES];
+    uint8_t sk[VCS_VERIFY_POLICY_PQ_SK_BYTES];
+};
+
+struct zv_pq_ctx {
+    struct zv_pq_keys authority_a;
+    struct zv_pq_keys authority_b;
+    struct vcs_verify_policy_pq policy; /* authority_a's, carried in wire */
+    uint8_t wire[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    struct vcs_verify_policy_pq boundary; /* authority_b's, in boundary_wire */
+    uint8_t boundary_wire[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+};
+
+static bool zv_pq_all(const uint8_t *bytes, size_t len, uint8_t value)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != value)
+            return false;
+    return true;
+}
+
+/* A deterministic SLH-DSA-SHAKE-192s key pair from a patterned keygen seed. */
+static bool zv_pq_keygen(struct zv_pq_keys *keys, uint8_t seed)
+{
+    uint8_t keygen_seed[ZCL_SLHDSA_SHAKE_192S_KEYGEN_SEED_SIZE];
+    for (size_t i = 0; i < sizeof keygen_seed; i++)
+        keygen_seed[i] = (uint8_t)(seed + i);
+    memset(keys, 0, sizeof *keys);
+    bool ok = zcl_slhdsa_keygen_internal(
+                  ZCL_SLHDSA_SHAKE_192S, keygen_seed, sizeof keygen_seed,
+                  keys->pk, sizeof keys->pk, keys->sk,
+                  sizeof keys->sk) == ZCL_SLHDSA_OK;
+    memory_cleanse(keygen_seed, sizeof keygen_seed);
+    return ok;
+}
+
+static bool zv_pq_sign(const struct vcs_verify_policy_pq *policy,
+                       const struct zv_pq_keys *authority, uint8_t *wire,
+                       size_t cap, size_t *wire_len)
+{
+    return vcs_verify_policy_pq_sign(
+               policy, authority->pk, sizeof authority->pk, authority->sk,
+               sizeof authority->sk, wire, cap,
+               wire_len) == VCS_VERIFY_POLICY_PQ_OK &&
+           *wire_len == VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+}
+
+/* The main policy: a name over every character class, all four known
+ * flags, and the window [1000, 2000]. */
+static void zv_pq_main_policy(struct vcs_verify_policy_pq *policy,
+                              const struct zv_pq_keys *authority)
+{
+    memset(policy, 0, sizeof *policy);
+    zv_pattern_root(0x10, policy->policy_root);
+    zv_pattern_root(0x40, policy->allowed_toolchain_root);
+    memcpy(policy->authority_pk, authority->pk, sizeof policy->authority_pk);
+    policy->min_reproducers = 2;
+    policy->min_reviewers = 1;
+    policy->max_artifact_bytes = 1u << 20;
+    policy->effective_at_unix = 1000;
+    policy->expires_at_unix = 2000;
+    policy->policy_flags = VCS_VERIFY_POLICY_PQ_FLAG_KNOWN;
+    snprintf(policy->policy_name, sizeof policy->policy_name,
+             "commons.default_2026-v1");
+}
+
+/* The boundary policy: a 63-byte name, both minimums and the maximum at
+ * their largest value, no flag, and a window valid at one instant. */
+static void zv_pq_boundary_policy(struct vcs_verify_policy_pq *policy,
+                                  const struct zv_pq_keys *authority)
+{
+    memset(policy, 0, sizeof *policy);
+    zv_pattern_root(0x70, policy->policy_root);
+    zv_pattern_root(0x20, policy->allowed_toolchain_root);
+    memcpy(policy->authority_pk, authority->pk, sizeof policy->authority_pk);
+    policy->min_reproducers = UINT32_MAX;
+    policy->min_reviewers = UINT32_MAX;
+    policy->max_artifact_bytes = UINT64_MAX;
+    policy->effective_at_unix = ZV_PQ_NOW;
+    policy->expires_at_unix = ZV_PQ_NOW;
+    memset(policy->policy_name, 'a', VCS_VERIFY_POLICY_PQ_NAME_BYTES - 1);
+}
+
+static bool zv_pq_ctx_init(struct zv_pq_ctx *ctx)
+{
+    size_t wire_len = 0;
+    memset(ctx, 0, sizeof *ctx);
+    if (!zv_pq_keygen(&ctx->authority_a, 0x5a) ||
+        !zv_pq_keygen(&ctx->authority_b, 0x2b))
+        return false;
+    zv_pq_main_policy(&ctx->policy, &ctx->authority_a);
+    zv_pq_boundary_policy(&ctx->boundary, &ctx->authority_b);
+    return zv_pq_sign(&ctx->policy, &ctx->authority_a, ctx->wire,
+                      sizeof ctx->wire, &wire_len) &&
+           zv_pq_sign(&ctx->boundary, &ctx->authority_b, ctx->boundary_wire,
+                      sizeof ctx->boundary_wire, &wire_len);
+}
+
+static bool zv_pq_same(const struct vcs_verify_policy_pq *a,
+                       const struct vcs_verify_policy_pq *b)
+{
+    return memcmp(a->policy_root, b->policy_root,
+                  VCS_VERIFY_POLICY_PQ_ROOT_BYTES) == 0 &&
+           memcmp(a->allowed_toolchain_root, b->allowed_toolchain_root,
+                  VCS_VERIFY_POLICY_PQ_ROOT_BYTES) == 0 &&
+           memcmp(a->authority_pk, b->authority_pk,
+                  VCS_VERIFY_POLICY_PQ_PK_BYTES) == 0 &&
+           a->min_reproducers == b->min_reproducers &&
+           a->min_reviewers == b->min_reviewers &&
+           a->max_artifact_bytes == b->max_artifact_bytes &&
+           a->effective_at_unix == b->effective_at_unix &&
+           a->expires_at_unix == b->expires_at_unix &&
+           a->policy_flags == b->policy_flags &&
+           memcmp(a->policy_name, b->policy_name,
+                  VCS_VERIFY_POLICY_PQ_NAME_BYTES) == 0;
+}
+
+static bool zv_pq_verify_ok(const uint8_t *wire, uint64_t now,
+                            const uint8_t *pin)
+{
+    struct vcs_verify_policy_pq out;
+    memset(&out, ZV_PQ_FILL, sizeof out);
+    return vcs_verify_policy_pq_verify(
+               wire, VCS_VERIFY_POLICY_PQ_WIRE_BYTES, now, pin,
+               &out) == VCS_VERIFY_POLICY_PQ_OK;
+}
+
+/* verify() refuses with `want` and leaves *out exactly as it found it. */
+static bool zv_pq_verify_refuses(const uint8_t *wire, size_t wire_len,
+                                 uint64_t now, const uint8_t *pin,
+                                 enum vcs_verify_policy_pq_error want)
+{
+    struct vcs_verify_policy_pq out;
+    memset(&out, ZV_PQ_FILL, sizeof out);
+    return vcs_verify_policy_pq_verify(wire, wire_len, now, pin,
+                                       &out) == want &&
+           zv_pq_all((const uint8_t *)&out, sizeof out, ZV_PQ_FILL);
+}
+
+/* The same, for an edited copy of a signed wire when no pin is supplied. */
+static bool zv_pq_copy_refuses(const uint8_t *copy,
+                               enum vcs_verify_policy_pq_error want)
+{
+    return zv_pq_verify_refuses(copy, VCS_VERIFY_POLICY_PQ_WIRE_BYTES,
+                                ZV_PQ_NOW, NULL, want);
+}
+
+/* A copy of the signed wire with one byte replaced. */
+static void zv_pq_with_byte(const uint8_t *wire, uint8_t *copy,
+                            size_t offset, uint8_t value)
+{
+    memcpy(copy, wire, VCS_VERIFY_POLICY_PQ_WIRE_BYTES);
+    copy[offset] = value;
+}
+
+/* A copy of the signed wire with `len` bytes zeroed from `offset`. */
+static void zv_pq_zeroed(const uint8_t *wire, uint8_t *copy, size_t offset,
+                         size_t len)
+{
+    memcpy(copy, wire, VCS_VERIFY_POLICY_PQ_WIRE_BYTES);
+    memset(copy + offset, 0, len);
+}
+
+/* The main wire's 220-byte body, written out by hand. */
+static void zv_pq_expected_body(
+    uint8_t *body, const uint8_t authority_pk[VCS_VERIFY_POLICY_PQ_PK_BYTES])
+{
+    static const char name[] = "commons.default_2026-v1";
+    memset(body, 0, VCS_VERIFY_POLICY_PQ_BODY_BYTES);
+    memcpy(body, "Z23VPQ", VCS_VERIFY_POLICY_PQ_MAGIC_BYTES);
+    body[ZV_PQ_VERSION] = 1;
+    body[ZV_PQ_ALG] = 1;
+    for (size_t i = 0; i < VCS_VERIFY_POLICY_PQ_ROOT_BYTES; i++) {
+        body[ZV_PQ_POLICY_ROOT + i] = (uint8_t)(0x10 + i);
+        body[ZV_PQ_TOOLCHAIN_ROOT + i] = (uint8_t)(0x40 + i);
+    }
+    memcpy(body + ZV_PQ_AUTHORITY_PK, authority_pk,
+           VCS_VERIFY_POLICY_PQ_PK_BYTES);
+    body[ZV_PQ_MIN_REPRODUCERS] = 2;
+    body[ZV_PQ_MIN_REVIEWERS] = 1;
+    body[ZV_PQ_MAX_ARTIFACT + 2] = 0x10; /* 2^20 */
+    body[ZV_PQ_EFFECTIVE] = 0xe8;        /* 1000 */
+    body[ZV_PQ_EFFECTIVE + 1] = 0x03;
+    body[ZV_PQ_EXPIRES] = 0xd0;          /* 2000 */
+    body[ZV_PQ_EXPIRES + 1] = 0x07;
+    body[ZV_PQ_FLAGS] = 0x0f;
+    memcpy(body + ZV_PQ_NAME, name, sizeof name);
+}
+
+/* The signature verifies over exactly the 220-byte body under the policy
+ * domain, and over nothing else. */
+static bool zv_pq_envelope_binds(
+    const uint8_t *wire,
+    const uint8_t body[VCS_VERIFY_POLICY_PQ_BODY_BYTES],
+    const uint8_t pk[VCS_VERIFY_POLICY_PQ_PK_BYTES])
+{
+    const uint8_t *sig = wire + VCS_VERIFY_POLICY_PQ_BODY_BYTES;
+    const size_t body_len = VCS_VERIFY_POLICY_PQ_BODY_BYTES;
+    return zcl_slhdsa_envelope_verify(
+               ZCL_SLHDSA_ENV_SHAKE_192S, VCS_VERIFY_POLICY_PQ_DOMAIN, body,
+               body_len, pk, VCS_VERIFY_POLICY_PQ_PK_BYTES, sig,
+               VCS_VERIFY_POLICY_PQ_SIG_BYTES) &&
+           !zcl_slhdsa_envelope_verify(
+               ZCL_SLHDSA_ENV_SHAKE_192S, "z23.commons.verify_policy.pq.v2",
+               body, body_len, pk, VCS_VERIFY_POLICY_PQ_PK_BYTES, sig,
+               VCS_VERIFY_POLICY_PQ_SIG_BYTES) &&
+           !zcl_slhdsa_envelope_verify(
+               ZCL_SLHDSA_ENV_SHAKE_256S, VCS_VERIFY_POLICY_PQ_DOMAIN, body,
+               body_len, pk, VCS_VERIFY_POLICY_PQ_PK_BYTES, sig,
+               VCS_VERIFY_POLICY_PQ_SIG_BYTES) &&
+           !zcl_slhdsa_envelope_verify(
+               ZCL_SLHDSA_ENV_SHAKE_192S, VCS_VERIFY_POLICY_PQ_DOMAIN, body,
+               body_len - 1, pk, VCS_VERIFY_POLICY_PQ_PK_BYTES, sig,
+               VCS_VERIFY_POLICY_PQ_SIG_BYTES) &&
+           !zcl_slhdsa_envelope_verify(
+               ZCL_SLHDSA_ENV_SHAKE_192S, VCS_VERIFY_POLICY_PQ_DOMAIN, wire,
+               body_len + 1, pk, VCS_VERIFY_POLICY_PQ_PK_BYTES, sig,
+               VCS_VERIFY_POLICY_PQ_SIG_BYTES);
+}
+
+/* Whether sign() refuses with `want` and leaves *out_len and every watched
+ * byte at the sentinel. */
+static bool zv_pq_sign_refuses(
+    const struct vcs_verify_policy_pq *policy, const uint8_t *pk,
+    size_t pk_len, const uint8_t *sk, size_t sk_len, uint8_t *out,
+    size_t out_cap, size_t *out_len, const void *watched, size_t watched_len,
+    enum vcs_verify_policy_pq_error want)
+{
+    const enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_sign(
+        policy, pk, pk_len, sk, sk_len, out, out_cap, out_len);
+    return err == want && *out_len == ZV_PQ_LEN_FILL &&
+           zv_pq_all(watched, watched_len, ZV_PQ_FILL);
+}
+
+/* One storage block whose members overlap on purpose. */
+union zv_pq_alias {
+    uint8_t bytes[VCS_VERIFY_POLICY_PQ_WIRE_BYTES + 64];
+    struct {
+        uint8_t head[64];
+        struct vcs_verify_policy_pq policy;
+    } inner;
+    uint8_t pk[VCS_VERIFY_POLICY_PQ_PK_BYTES];
+};
+
+union zv_pq_out {
+    uint8_t bytes[VCS_VERIFY_POLICY_PQ_WIRE_BYTES +
+                  sizeof(struct vcs_verify_policy_pq)];
+    struct {
+        uint8_t wire[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+        struct vcs_verify_policy_pq policy;
+    } after;
+    struct {
+        struct vcs_verify_policy_pq policy;
+        uint8_t wire[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    } before;
+    struct vcs_verify_policy_pq policy;
+    uint8_t pk[VCS_VERIFY_POLICY_PQ_PK_BYTES];
+    uint8_t sk[VCS_VERIFY_POLICY_PQ_SK_BYTES];
+    size_t len;
+};
+
+static int zv_pq_wire_is_canonical(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    uint8_t expected[VCS_VERIFY_POLICY_PQ_BODY_BYTES];
+    zv_pq_expected_body(expected, ctx->authority_a.pk);
+    ZV_CHECK("pq policy: sign writes the canonical little-endian body",
+             memcmp(ctx->wire, expected, sizeof expected) == 0);
+    ZV_CHECK("pq policy: the signature binds exactly that body",
+             zv_pq_envelope_binds(ctx->wire, expected, ctx->authority_a.pk));
+    ZV_CHECK("pq policy: the domain is valid for the envelope",
+             zcl_slhdsa_envelope_domain_valid(VCS_VERIFY_POLICY_PQ_DOMAIN));
+    return failures;
+}
+
+static int zv_pq_verify_roundtrip(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    struct vcs_verify_policy_pq parsed;
+    memset(&parsed, ZV_PQ_FILL, sizeof parsed);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_verify(
+        ctx->wire, sizeof ctx->wire, ZV_PQ_NOW, NULL, &parsed);
+    ZV_CHECK("pq policy: verify publishes the signed fields",
+             err == VCS_VERIFY_POLICY_PQ_OK &&
+             zv_pq_same(&parsed, &ctx->policy));
+    err = vcs_verify_policy_pq_verify(ctx->wire, sizeof ctx->wire, ZV_PQ_NOW,
+                                      ctx->authority_a.pk, &parsed);
+    ZV_CHECK("pq policy: the matching authority pin is accepted",
+             err == VCS_VERIFY_POLICY_PQ_OK &&
+             zv_pq_same(&parsed, &ctx->policy));
+    return failures;
+}
+
+static int zv_pq_verify_length(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const enum vcs_verify_policy_pq_error wire =
+        VCS_VERIFY_POLICY_PQ_ERR_WIRE;
+    const size_t whole = sizeof ctx->wire;
+    ZV_CHECK("pq policy: verify refuses a truncated wire",
+             zv_pq_verify_refuses(ctx->wire, 0, ZV_PQ_NOW, NULL, wire) &&
+             zv_pq_verify_refuses(ctx->wire, VCS_VERIFY_POLICY_PQ_BODY_BYTES,
+                                  ZV_PQ_NOW, NULL, wire) &&
+             zv_pq_verify_refuses(ctx->wire, whole - 1, ZV_PQ_NOW, NULL,
+                                  wire));
+    ZV_CHECK("pq policy: verify refuses a wire with trailing bytes",
+             zv_pq_verify_refuses(ctx->wire, whole + 1, ZV_PQ_NOW, NULL,
+                                  wire));
+    return failures;
+}
+
+static int zv_pq_verify_header(const struct zv_pq_ctx *ctx)
+{
+    static const struct {
+        const char *name;
+        size_t offset;
+        uint8_t value;
+    } cases[] = {
+        { "a changed first magic byte", 0, 'Y' },
+        { "a changed last magic byte", 5, 'X' },
+        { "another version", ZV_PQ_VERSION, 2 },
+        { "another signature parameter set", ZV_PQ_ALG, 2 },
+        { "a zero algorithm byte", ZV_PQ_ALG, 0 },
+    };
+    int failures = 0;
+    uint8_t copy[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    char label[96];
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        zv_pq_with_byte(ctx->wire, copy, cases[i].offset, cases[i].value);
+        snprintf(label, sizeof label,
+                 "pq policy: verify refuses %s as a wire error", cases[i].name);
+        ZV_CHECK(label,
+                 zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_WIRE));
+    }
+    return failures;
+}
+
+static int zv_pq_verify_fields(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const enum vcs_verify_policy_pq_error field =
+        VCS_VERIFY_POLICY_PQ_ERR_FIELD;
+    uint8_t copy[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    zv_pq_zeroed(ctx->wire, copy, ZV_PQ_POLICY_ROOT,
+                 VCS_VERIFY_POLICY_PQ_ROOT_BYTES);
+    ZV_CHECK("pq policy: a zero policy_root is refused",
+             zv_pq_copy_refuses(copy, field));
+    zv_pq_zeroed(ctx->wire, copy, ZV_PQ_TOOLCHAIN_ROOT,
+                 VCS_VERIFY_POLICY_PQ_ROOT_BYTES);
+    ZV_CHECK("pq policy: a zero allowed_toolchain_root is refused",
+             zv_pq_copy_refuses(copy, field));
+    zv_pq_zeroed(ctx->wire, copy, ZV_PQ_AUTHORITY_PK,
+                 VCS_VERIFY_POLICY_PQ_PK_BYTES);
+    ZV_CHECK("pq policy: a zero authority_pk is refused",
+             zv_pq_copy_refuses(copy, field));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_MIN_REPRODUCERS, 0);
+    ZV_CHECK("pq policy: min_reproducers below 1 is refused",
+             zv_pq_copy_refuses(copy, field));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_MIN_REVIEWERS, 0);
+    ZV_CHECK("pq policy: min_reviewers below 1 is refused",
+             zv_pq_copy_refuses(copy, field));
+    zv_pq_zeroed(ctx->wire, copy, ZV_PQ_MAX_ARTIFACT, 8);
+    ZV_CHECK("pq policy: a zero max_artifact_bytes is refused",
+             zv_pq_copy_refuses(copy, field));
+    return failures;
+}
+
+static int zv_pq_verify_window_and_flags(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    uint8_t copy[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    /* effective_at_unix = 2001: one past expires_at_unix = 2000. */
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_EFFECTIVE, 0xd1);
+    copy[ZV_PQ_EFFECTIVE + 1] = 0x07;
+    ZV_CHECK("pq policy: a window that ends before it begins is refused",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_FIELD));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_FLAGS, 0x10);
+    ZV_CHECK("pq policy: an unknown low flag bit is refused",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_FLAGS));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_FLAGS + 3, 0x80);
+    ZV_CHECK("pq policy: an unknown high flag bit is refused",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_FLAGS));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_FLAGS, 0x01);
+    ZV_CHECK("pq policy: a changed but valid flag is left to the signature",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    return failures;
+}
+
+static int zv_pq_verify_names(const struct zv_pq_ctx *ctx)
+{
+    static const struct {
+        const char *name;
+        size_t offset;
+        uint8_t value;
+    } cases[] = {
+        { "an empty name", ZV_PQ_NAME, 0 },
+        { "a leading uppercase letter", ZV_PQ_NAME, 'C' },
+        { "an uppercase letter inside the name", ZV_PQ_NAME + 8, 'D' },
+        { "a space", ZV_PQ_NAME + 8, ' ' },
+        { "a slash", ZV_PQ_NAME + 8, '/' },
+        { "a control byte", ZV_PQ_NAME + 8, '\n' },
+        { "a non-ASCII byte", ZV_PQ_NAME + 8, 0xff },
+    };
+    int failures = 0;
+    uint8_t copy[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    char label[96];
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        zv_pq_with_byte(ctx->wire, copy, cases[i].offset, cases[i].value);
+        snprintf(label, sizeof label,
+                 "pq policy: verify refuses a name with %s", cases[i].name);
+        ZV_CHECK(label,
+                 zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_NAME));
+    }
+    /* The 64 bytes hold no terminator. */
+    memcpy(copy, ctx->wire, sizeof copy);
+    memset(copy + ZV_PQ_NAME, 'a', VCS_VERIFY_POLICY_PQ_NAME_BYTES);
+    ZV_CHECK("pq policy: an unterminated 64-byte name is refused",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_NAME));
+    /* The terminator is followed by a non-zero byte. */
+    zv_pq_with_byte(ctx->wire, copy,
+                    ZV_PQ_NAME + VCS_VERIFY_POLICY_PQ_NAME_BYTES - 1, 'x');
+    ZV_CHECK("pq policy: a non-zero name tail is refused",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_NAME));
+    /* "commons.default_2026-v2": another valid name. */
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_NAME + 22, '2');
+    ZV_CHECK("pq policy: a changed but valid name is left to the signature",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    return failures;
+}
+
+static int zv_pq_verify_freshness(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const enum vcs_verify_policy_pq_error stale =
+        VCS_VERIFY_POLICY_PQ_ERR_FRESHNESS;
+    const size_t whole = sizeof ctx->wire;
+    ZV_CHECK("pq policy: the window is inclusive at both ends",
+             zv_pq_verify_ok(ctx->wire, 1000, NULL) &&
+             zv_pq_verify_ok(ctx->wire, 2000, NULL));
+    ZV_CHECK("pq policy: verify refuses the instant before and after it",
+             zv_pq_verify_refuses(ctx->wire, whole, 999, NULL, stale) &&
+             zv_pq_verify_refuses(ctx->wire, whole, 2001, NULL, stale) &&
+             zv_pq_verify_refuses(ctx->wire, whole, 0, NULL, stale) &&
+             zv_pq_verify_refuses(ctx->wire, whole, UINT64_MAX, NULL,
+                                  stale));
+    return failures;
+}
+
+static int zv_pq_verify_pin(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const enum vcs_verify_policy_pq_error pin = VCS_VERIFY_POLICY_PQ_ERR_PIN;
+    const size_t whole = sizeof ctx->wire;
+    const size_t other = sizeof ctx->boundary_wire;
+    uint8_t pin_bytes[VCS_VERIFY_POLICY_PQ_PK_BYTES];
+    memcpy(pin_bytes, ctx->authority_a.pk, sizeof pin_bytes);
+    pin_bytes[sizeof pin_bytes - 1] ^= 1;
+    ZV_CHECK("pq policy: a pin one bit off is refused",
+             zv_pq_verify_refuses(ctx->wire, whole, ZV_PQ_NOW, pin_bytes,
+                                  pin));
+    memset(pin_bytes, 0, sizeof pin_bytes);
+    ZV_CHECK("pq policy: an all-zero pin is refused",
+             zv_pq_verify_refuses(ctx->wire, whole, ZV_PQ_NOW, pin_bytes,
+                                  pin));
+    /* Authority B's policy is validly signed; A's pin must still refuse it. */
+    ZV_CHECK("pq policy: another authority's signed policy fails this pin",
+             zv_pq_verify_refuses(ctx->boundary_wire, other, ZV_PQ_NOW,
+                                  ctx->authority_a.pk, pin));
+    return failures;
+}
+
+/* A pin selects among validly signed policies and is decided before the
+ * signature is verified. */
+static int zv_pq_verify_pin_order(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const enum vcs_verify_policy_pq_error pin = VCS_VERIFY_POLICY_PQ_ERR_PIN;
+    const size_t whole = sizeof ctx->wire;
+    const size_t other = sizeof ctx->boundary_wire;
+    struct vcs_verify_policy_pq parsed;
+    uint8_t copy[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    memset(&parsed, ZV_PQ_FILL, sizeof parsed);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_verify(
+        ctx->boundary_wire, other, ZV_PQ_NOW, ctx->authority_b.pk, &parsed);
+    ZV_CHECK("pq policy: another authority's signed policy passes its own pin",
+             err == VCS_VERIFY_POLICY_PQ_OK &&
+             zv_pq_same(&parsed, &ctx->boundary));
+    ZV_CHECK("pq policy: a signed policy is accepted when no pin is requested",
+             zv_pq_verify_ok(ctx->boundary_wire, ZV_PQ_NOW, NULL));
+    /* min_reproducers 2 -> 3: a valid edit, so the signature is what fails. */
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_MIN_REPRODUCERS, 3);
+    ZV_CHECK("pq policy: a pin mismatch is named before the signature",
+             zv_pq_verify_refuses(copy, whole, ZV_PQ_NOW, ctx->authority_b.pk,
+                                  pin));
+    ZV_CHECK("pq policy: the matching pin lets the bad signature be named",
+             zv_pq_verify_refuses(copy, whole, ZV_PQ_NOW, ctx->authority_a.pk,
+                                  VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    return failures;
+}
+
+static int zv_pq_verify_signature(const struct zv_pq_ctx *ctx)
+{
+    static const size_t offsets[] = {
+        0, 1, 8000, 16000, VCS_VERIFY_POLICY_PQ_SIG_BYTES - 1
+    };
+    int failures = 0;
+    uint8_t copy[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    char label[96];
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+        const size_t at = VCS_VERIFY_POLICY_PQ_BODY_BYTES + offsets[i];
+        zv_pq_with_byte(ctx->wire, copy, at, (uint8_t)(ctx->wire[at] ^ 0x80));
+        snprintf(label, sizeof label,
+                 "pq policy: verify refuses a signature with byte %zu flipped",
+                 offsets[i]);
+        ZV_CHECK(label,
+                 zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    }
+    /* Edits that satisfy every field rule: only the signature can tell. */
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_POLICY_ROOT, 0x99);
+    ZV_CHECK("pq policy: a changed policy_root is left to the signature",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_TOOLCHAIN_ROOT, 0x99);
+    ZV_CHECK("pq policy: a changed toolchain root is left to the signature",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_AUTHORITY_PK,
+                    (uint8_t)(ctx->wire[ZV_PQ_AUTHORITY_PK] ^ 1));
+    ZV_CHECK("pq policy: a swapped authority key is left to the signature",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    zv_pq_with_byte(ctx->wire, copy, ZV_PQ_MIN_REPRODUCERS, 3);
+    ZV_CHECK("pq policy: a stricter minimum is left to the signature",
+             zv_pq_copy_refuses(copy, VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE));
+    return failures;
+}
+
+static int zv_pq_verify_boundary(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    struct vcs_verify_policy_pq parsed;
+    const size_t whole = sizeof ctx->boundary_wire;
+    memset(&parsed, ZV_PQ_FILL, sizeof parsed);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_verify(
+        ctx->boundary_wire, whole, ZV_PQ_NOW, NULL, &parsed);
+    ZV_CHECK("pq policy: a 63-byte name, the largest bounds and no flag verify",
+             err == VCS_VERIFY_POLICY_PQ_OK && zv_pq_same(&parsed, &ctx->boundary));
+    ZV_CHECK("pq policy: a one-instant window is valid at that instant only",
+             zv_pq_verify_refuses(ctx->boundary_wire, whole, ZV_PQ_NOW - 1, NULL,
+                                  VCS_VERIFY_POLICY_PQ_ERR_FRESHNESS) &&
+             zv_pq_verify_refuses(ctx->boundary_wire, whole, ZV_PQ_NOW + 1, NULL,
+                                  VCS_VERIFY_POLICY_PQ_ERR_FRESHNESS));
+    return failures;
+}
+
+static int zv_pq_verify_alias(void)
+{
+    int failures = 0;
+    const size_t whole = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    const enum vcs_verify_policy_pq_error alias =
+        VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    union zv_pq_alias u;
+    struct vcs_verify_policy_pq out;
+    memset(&out, ZV_PQ_FILL, sizeof out);
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_verify(
+        u.bytes, whole, ZV_PQ_NOW, NULL, &u.inner.policy);
+    ZV_CHECK("pq policy: verify refuses an output inside the wire",
+             err == alias && zv_pq_all(u.bytes, sizeof u.bytes, ZV_PQ_FILL));
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    err = vcs_verify_policy_pq_verify(u.bytes + 32, whole, ZV_PQ_NOW, NULL,
+                                      &u.inner.policy);
+    ZV_CHECK("pq policy: verify refuses an output that partly overlaps the wire",
+             err == alias && zv_pq_all(u.bytes, sizeof u.bytes, ZV_PQ_FILL));
+    err = vcs_verify_policy_pq_verify(u.bytes, whole, ZV_PQ_NOW, u.pk, &out);
+    ZV_CHECK("pq policy: verify refuses a pin inside the wire",
+             err == alias && zv_pq_all(u.bytes, sizeof u.bytes, ZV_PQ_FILL) &&
+             zv_pq_all((const uint8_t *)&out, sizeof out, ZV_PQ_FILL));
+    return failures;
+}
+
+static int zv_pq_verify_null_and_wrap(void)
+{
+    int failures = 0;
+    const size_t whole = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    const enum vcs_verify_policy_pq_error null = VCS_VERIFY_POLICY_PQ_ERR_NULL;
+    const enum vcs_verify_policy_pq_error alias =
+        VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    union zv_pq_alias u;
+    struct vcs_verify_policy_pq out;
+    memset(&out, ZV_PQ_FILL, sizeof out);
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_verify(
+        NULL, whole, ZV_PQ_NOW, NULL, &out);
+    ZV_CHECK("pq policy: verify refuses a NULL wire",
+             err == null && zv_pq_all((const uint8_t *)&out, sizeof out, ZV_PQ_FILL));
+    err = vcs_verify_policy_pq_verify(u.bytes, whole, ZV_PQ_NOW, NULL, NULL);
+    ZV_CHECK("pq policy: verify refuses a NULL output", err == null);
+    err = vcs_verify_policy_pq_verify(
+        (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 64), 128, ZV_PQ_NOW, NULL,
+        &out);
+    ZV_CHECK("pq policy: verify refuses an extent that wraps the address space",
+             err == alias && zv_pq_all((const uint8_t *)&out, sizeof out, ZV_PQ_FILL));
+    err = vcs_verify_policy_pq_verify(u.bytes, SIZE_MAX, ZV_PQ_NOW, NULL, &out);
+    ZV_CHECK("pq policy: verify refuses a length that wraps before its size is judged",
+             err == alias && zv_pq_all((const uint8_t *)&out, sizeof out, ZV_PQ_FILL));
+    return failures;
+}
+
+static int zv_pq_sign_null(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *k = &ctx->authority_a;
+    const enum vcs_verify_policy_pq_error null = VCS_VERIFY_POLICY_PQ_ERR_NULL;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    memset(out, ZV_PQ_FILL, sizeof out);
+    bool ok = zv_pq_sign_refuses(NULL, k->pk, sizeof k->pk, k->sk, sizeof k->sk,
+                                 out, sizeof out, &out_len, out, sizeof out, null);
+    ok &= zv_pq_sign_refuses(&ctx->policy, NULL, VCS_VERIFY_POLICY_PQ_PK_BYTES,
+                             k->sk, sizeof k->sk, out, sizeof out, &out_len, out,
+                             sizeof out, null);
+    ok &= zv_pq_sign_refuses(&ctx->policy, k->pk, sizeof k->pk, NULL,
+                             VCS_VERIFY_POLICY_PQ_SK_BYTES, out, sizeof out,
+                             &out_len, out, sizeof out, null);
+    ok &= zv_pq_sign_refuses(&ctx->policy, k->pk, sizeof k->pk, k->sk,
+                             sizeof k->sk, NULL, sizeof out, &out_len, out,
+                             sizeof out, null);
+    ok &= vcs_verify_policy_pq_sign(&ctx->policy, k->pk, sizeof k->pk, k->sk,
+                                    sizeof k->sk, out, sizeof out, NULL) == null;
+    ZV_CHECK("pq policy: sign refuses each missing argument and writes nothing", ok);
+    return failures;
+}
+
+/* Inputs live inside the output buffer. Each is a true copy, so only the
+ * alias rule stands between the call and a successful signature. */
+static int zv_pq_sign_alias(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *k = &ctx->authority_a;
+    const size_t whole = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    const enum vcs_verify_policy_pq_error alias =
+        VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    union zv_pq_out u;
+    size_t out_len = ZV_PQ_LEN_FILL;
+    const uint8_t *tail = u.bytes + sizeof u.policy;
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    memcpy(&u.policy, &ctx->policy, sizeof u.policy);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_sign(
+        &u.policy, k->pk, sizeof k->pk, k->sk, sizeof k->sk, u.bytes, whole,
+        &out_len);
+    ZV_CHECK("pq policy: sign refuses a policy inside the output",
+             err == alias && out_len == ZV_PQ_LEN_FILL &&
+             zv_pq_all(tail, sizeof u.bytes - sizeof u.policy, ZV_PQ_FILL));
+    memcpy(&u.pk, k->pk, sizeof u.pk);
+    err = vcs_verify_policy_pq_sign(&ctx->policy, u.pk, sizeof u.pk, k->sk,
+                                    sizeof k->sk, u.bytes, whole, &out_len);
+    ZV_CHECK("pq policy: sign refuses a public key inside the output",
+             err == alias && out_len == ZV_PQ_LEN_FILL &&
+             zv_pq_all(tail, sizeof u.bytes - sizeof u.policy, ZV_PQ_FILL));
+    memcpy(&u.sk, k->sk, sizeof u.sk);
+    err = vcs_verify_policy_pq_sign(&ctx->policy, k->pk, sizeof k->pk, u.sk,
+                                    sizeof u.sk, u.bytes, whole, &out_len);
+    memory_cleanse(u.sk, sizeof u.sk);
+    ZV_CHECK("pq policy: sign refuses a secret key inside the output",
+             err == alias && out_len == ZV_PQ_LEN_FILL &&
+             zv_pq_all(tail, sizeof u.bytes - sizeof u.policy, ZV_PQ_FILL));
+    return failures;
+}
+
+/* Output against output, an input against the length output, and the full
+ * declared capacity rather than the bytes the wire needs. */
+static int zv_pq_sign_extents(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *k = &ctx->authority_a;
+    const size_t whole = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    const enum vcs_verify_policy_pq_error alias =
+        VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    union zv_pq_out u;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    memset(out, ZV_PQ_FILL, sizeof out);
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_sign(
+        &ctx->policy, k->pk, sizeof k->pk, k->sk, sizeof k->sk, u.bytes, whole,
+        &u.len);
+    ZV_CHECK("pq policy: sign refuses a length output inside the output",
+             err == alias && zv_pq_all(u.bytes, sizeof u.bytes, ZV_PQ_FILL));
+    memcpy(&u.policy, &ctx->policy, sizeof u.policy);
+    err = vcs_verify_policy_pq_sign(&u.policy, k->pk, sizeof k->pk, k->sk,
+                                    sizeof k->sk, out, sizeof out, &u.len);
+    ZV_CHECK("pq policy: sign refuses a length output inside the policy",
+             err == alias && zv_pq_all(out, sizeof out, ZV_PQ_FILL));
+    memcpy(&u.after.policy, &ctx->policy, sizeof u.after.policy);
+    err = vcs_verify_policy_pq_sign(&u.after.policy, k->pk, sizeof k->pk, k->sk,
+                                    sizeof k->sk, u.bytes, sizeof u.bytes,
+                                    &out_len);
+    ZV_CHECK("pq policy: sign judges the whole declared output capacity",
+             err == alias && out_len == ZV_PQ_LEN_FILL);
+    return failures;
+}
+
+/* Buffers that touch without sharing a byte are not aliases, and an extent
+ * that would wrap the address space is refused before its length is. */
+static int zv_pq_sign_adjacent_and_wrap(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *k = &ctx->authority_a;
+    const size_t whole = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    const enum vcs_verify_policy_pq_error alias =
+        VCS_VERIFY_POLICY_PQ_ERR_ALIAS;
+    union zv_pq_out u;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    memcpy(&u.after.policy, &ctx->policy, sizeof u.after.policy);
+    u.after.policy.min_reviewers = 0;
+    /* Adjacent is fine; the field rule is what stops this call. */
+    enum vcs_verify_policy_pq_error err = vcs_verify_policy_pq_sign(
+        &u.after.policy, k->pk, sizeof k->pk, k->sk, sizeof k->sk,
+        u.after.wire, whole, &out_len);
+    ZV_CHECK("pq policy: sign accepts an output that ends where the policy begins",
+             err == VCS_VERIFY_POLICY_PQ_ERR_FIELD &&
+             zv_pq_all(u.bytes, whole, ZV_PQ_FILL));
+    memset(&u, ZV_PQ_FILL, sizeof u);
+    memcpy(&u.before.policy, &ctx->policy, sizeof u.before.policy);
+    u.before.policy.min_reviewers = 0;
+    err = vcs_verify_policy_pq_sign(&u.before.policy, k->pk, sizeof k->pk, k->sk,
+                                    sizeof k->sk, u.before.wire, whole, &out_len);
+    ZV_CHECK("pq policy: sign accepts an output that begins where the policy ends",
+             err == VCS_VERIFY_POLICY_PQ_ERR_FIELD &&
+             zv_pq_all(u.bytes + sizeof u.before.policy, whole, ZV_PQ_FILL));
+    memset(out, ZV_PQ_FILL, sizeof out);
+    bool ok = zv_pq_sign_refuses(&ctx->policy, k->pk, sizeof k->pk, k->sk,
+                                 sizeof k->sk, out, SIZE_MAX, &out_len, out,
+                                 sizeof out, alias);
+    ok &= zv_pq_sign_refuses(&ctx->policy, k->pk, SIZE_MAX, k->sk,
+                             sizeof k->sk, out, sizeof out, &out_len, out,
+                             sizeof out, alias);
+    ok &= zv_pq_sign_refuses(&ctx->policy, k->pk, sizeof k->pk, k->sk, SIZE_MAX,
+                             out, sizeof out, &out_len, out, sizeof out, alias);
+    ZV_CHECK("pq policy: sign refuses an extent that wraps the address space", ok);
+    return failures;
+}
+
+static int zv_pq_sign_keys(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *a = &ctx->authority_a;
+    const struct zv_pq_keys *b = &ctx->authority_b;
+    const size_t pk = VCS_VERIFY_POLICY_PQ_PK_BYTES;
+    const size_t sk = VCS_VERIFY_POLICY_PQ_SK_BYTES;
+    const enum vcs_verify_policy_pq_error key = VCS_VERIFY_POLICY_PQ_ERR_KEY;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    memset(out, ZV_PQ_FILL, sizeof out);
+    bool ok = zv_pq_sign_refuses(&ctx->policy, a->pk, pk - 1, a->sk, sk, out,
+                                 sizeof out, &out_len, out, sizeof out, key);
+    ok &= zv_pq_sign_refuses(&ctx->policy, a->pk, pk, a->sk, sk - 1, out,
+                             sizeof out, &out_len, out, sizeof out, key);
+    /* The policy names authority A. */
+    ok &= zv_pq_sign_refuses(&ctx->policy, b->pk, pk, a->sk, sk, out,
+                             sizeof out, &out_len, out, sizeof out, key);
+    ok &= zv_pq_sign_refuses(&ctx->policy, b->pk, pk, b->sk, sk, out,
+                             sizeof out, &out_len, out, sizeof out, key);
+    /* sk[48..96) no longer equals pk. */
+    struct zv_pq_keys broken = *a;
+    broken.sk[sk - 1] ^= 1;
+    ok &= zv_pq_sign_refuses(&ctx->policy, a->pk, pk, broken.sk, sk, out,
+                             sizeof out, &out_len, out, sizeof out, key);
+    memory_cleanse(broken.sk, sizeof broken.sk);
+    ZV_CHECK("pq policy: sign refuses a wrong key length or another key", ok);
+    return failures;
+}
+
+static void zv_pq_patch(struct vcs_verify_policy_pq *policy, size_t offset,
+                        size_t len, uint64_t value)
+{
+    if (len == sizeof(uint32_t)) {
+        const uint32_t narrow = (uint32_t)value;
+        memcpy((uint8_t *)policy + offset, &narrow, sizeof narrow);
+    } else if (len == sizeof value) {
+        memcpy((uint8_t *)policy + offset, &value, sizeof value);
+    } else {
+        memset((uint8_t *)policy + offset, (int)(value & 0xffu), len);
+    }
+}
+
+static int zv_pq_sign_field_rules(const struct zv_pq_ctx *ctx)
+{
+    static const struct {
+        const char *name;
+        size_t offset;
+        size_t len;
+        uint64_t value;
+        enum vcs_verify_policy_pq_error want;
+    } cases[] = {
+        { "a zero policy_root",
+          offsetof(struct vcs_verify_policy_pq, policy_root),
+          VCS_VERIFY_POLICY_PQ_ROOT_BYTES, 0, VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "a zero allowed_toolchain_root",
+          offsetof(struct vcs_verify_policy_pq, allowed_toolchain_root),
+          VCS_VERIFY_POLICY_PQ_ROOT_BYTES, 0, VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "a zero authority_pk",
+          offsetof(struct vcs_verify_policy_pq, authority_pk),
+          VCS_VERIFY_POLICY_PQ_PK_BYTES, 0, VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "min_reproducers below 1",
+          offsetof(struct vcs_verify_policy_pq, min_reproducers), 4, 0,
+          VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "min_reviewers below 1",
+          offsetof(struct vcs_verify_policy_pq, min_reviewers), 4, 0,
+          VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "a zero max_artifact_bytes",
+          offsetof(struct vcs_verify_policy_pq, max_artifact_bytes), 8, 0,
+          VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "a window that ends before it begins",
+          offsetof(struct vcs_verify_policy_pq, effective_at_unix), 8, 2001,
+          VCS_VERIFY_POLICY_PQ_ERR_FIELD },
+        { "an unknown low flag bit",
+          offsetof(struct vcs_verify_policy_pq, policy_flags), 4, 0x10,
+          VCS_VERIFY_POLICY_PQ_ERR_FLAGS },
+        { "an unknown high flag bit",
+          offsetof(struct vcs_verify_policy_pq, policy_flags), 4, 0x80000000,
+          VCS_VERIFY_POLICY_PQ_ERR_FLAGS },
+        { "an empty policy_name",
+          offsetof(struct vcs_verify_policy_pq, policy_name), 1, 0,
+          VCS_VERIFY_POLICY_PQ_ERR_NAME },
+        { "a policy_name with an uppercase letter",
+          offsetof(struct vcs_verify_policy_pq, policy_name), 1, 'C',
+          VCS_VERIFY_POLICY_PQ_ERR_NAME },
+        { "an unterminated policy_name",
+          offsetof(struct vcs_verify_policy_pq, policy_name),
+          VCS_VERIFY_POLICY_PQ_NAME_BYTES, 'a', VCS_VERIFY_POLICY_PQ_ERR_NAME },
+        { "a non-zero policy_name tail",
+          offsetof(struct vcs_verify_policy_pq, policy_name) +
+              VCS_VERIFY_POLICY_PQ_NAME_BYTES - 1,
+          1, 'x', VCS_VERIFY_POLICY_PQ_ERR_NAME },
+    };
+    int failures = 0;
+    const struct zv_pq_keys *a = &ctx->authority_a;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    char label[96];
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        struct vcs_verify_policy_pq policy = ctx->policy;
+        zv_pq_patch(&policy, cases[i].offset, cases[i].len, cases[i].value);
+        memset(out, ZV_PQ_FILL, sizeof out);
+        out_len = ZV_PQ_LEN_FILL;
+        snprintf(label, sizeof label, "pq policy: sign refuses a policy with %s",
+                 cases[i].name);
+        ZV_CHECK(label,
+                 zv_pq_sign_refuses(&policy, a->pk, sizeof a->pk, a->sk,
+                                    sizeof a->sk, out, sizeof out, &out_len, out,
+                                    sizeof out, cases[i].want));
+    }
+    return failures;
+}
+
+static int zv_pq_sign_self_verifies(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *a = &ctx->authority_a;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    memset(out, ZV_PQ_FILL, sizeof out);
+    /* SK.seed no longer grows the trees the embedded public key commits to,
+     * so every key check passes and the signature verifies nowhere. */
+    struct zv_pq_keys broken = *a;
+    broken.sk[0] ^= 0xff;
+    const bool refused = zv_pq_sign_refuses(
+        &ctx->policy, broken.pk, sizeof broken.pk, broken.sk,
+        sizeof broken.sk, out, sizeof out, &out_len, out, sizeof out,
+        VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE);
+    memory_cleanse(broken.sk, sizeof broken.sk);
+    ZV_CHECK("pq policy: a signature that fails self-verification is never written",
+             refused);
+    return failures;
+}
+
+static int zv_pq_sign_room(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct zv_pq_keys *a = &ctx->authority_a;
+    const size_t whole = VCS_VERIFY_POLICY_PQ_WIRE_BYTES;
+    uint8_t out[VCS_VERIFY_POLICY_PQ_WIRE_BYTES];
+    uint8_t room[VCS_VERIFY_POLICY_PQ_WIRE_BYTES + 64];
+    size_t out_len = ZV_PQ_LEN_FILL;
+    memset(out, ZV_PQ_FILL, sizeof out);
+    memset(room, ZV_PQ_FILL, sizeof room);
+    ZV_CHECK("pq policy: sign refuses an output one byte below the wire size",
+             zv_pq_sign_refuses(&ctx->policy, a->pk, sizeof a->pk, a->sk,
+                                sizeof a->sk, out, whole - 1, &out_len, out,
+                                sizeof out, VCS_VERIFY_POLICY_PQ_ERR_CAPACITY));
+    /* The boundary policy again, into a larger buffer. */
+    const bool again = zv_pq_sign(&ctx->boundary, &ctx->authority_b, room,
+                                  sizeof room, &out_len);
+    ZV_CHECK("pq policy: signing is deterministic and stops at the wire size",
+             again && memcmp(room, ctx->boundary_wire, whole) == 0 &&
+             zv_pq_all(room + whole, sizeof room - whole, ZV_PQ_FILL));
+    return failures;
+}
+
+static int zv_pq_allows_tuple(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct vcs_verify_policy_pq *p = &ctx->policy;
+    const uint8_t *toolchain = p->allowed_toolchain_root;
+    const uint64_t most = 1u << 20; /* max_artifact_bytes */
+    /* min_reproducers 2, min_reviewers 1. */
+    ZV_CHECK("pq policy: a build on every bound is admitted",
+             vcs_verify_policy_pq_allows_build(p, toolchain, 2, 1, most,
+                                               ZV_PQ_NOW) &&
+             vcs_verify_policy_pq_allows_build(p, toolchain, 5000, 5000, 1,
+                                               ZV_PQ_NOW));
+    ZV_CHECK("pq policy: one missing reproducer or reviewer is refused",
+             !vcs_verify_policy_pq_allows_build(p, toolchain, 1, 1, most,
+                                                ZV_PQ_NOW) &&
+             !vcs_verify_policy_pq_allows_build(p, toolchain, 2, 0, most,
+                                                ZV_PQ_NOW));
+    ZV_CHECK("pq policy: one artifact byte over the maximum is refused",
+             vcs_verify_policy_pq_allows_build(p, toolchain, 2, 1, most,
+                                               ZV_PQ_NOW) &&
+             !vcs_verify_policy_pq_allows_build(p, toolchain, 2, 1, most + 1,
+                                                ZV_PQ_NOW));
+    return failures;
+}
+
+static int zv_pq_allows_refuses(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct vcs_verify_policy_pq *p = &ctx->policy;
+    uint8_t other[VCS_VERIFY_POLICY_PQ_ROOT_BYTES];
+    memcpy(other, p->allowed_toolchain_root, sizeof other);
+    other[sizeof other - 1] ^= 1;
+    ZV_CHECK("pq policy: another toolchain root is refused",
+             !vcs_verify_policy_pq_allows_build(p, other, 2, 1, 1, ZV_PQ_NOW));
+    ZV_CHECK("pq policy: nothing is admitted outside the window",
+             !vcs_verify_policy_pq_allows_build(p, p->allowed_toolchain_root, 2,
+                                                1, 1, 999) &&
+             !vcs_verify_policy_pq_allows_build(p, p->allowed_toolchain_root, 2,
+                                                1, 1, 2001));
+    ZV_CHECK("pq policy: a missing policy or toolchain root decides nothing",
+             !vcs_verify_policy_pq_allows_build(NULL, p->allowed_toolchain_root,
+                                                2, 1, 1, ZV_PQ_NOW) &&
+             !vcs_verify_policy_pq_allows_build(p, NULL, 2, 1, 1, ZV_PQ_NOW));
+    return failures;
+}
+
+static int zv_pq_allows_boundaries(const struct zv_pq_ctx *ctx)
+{
+    int failures = 0;
+    const struct vcs_verify_policy_pq *b = &ctx->boundary;
+    const uint8_t *toolchain = b->allowed_toolchain_root;
+    ZV_CHECK("pq policy: the largest bounds admit only the largest tuple",
+             vcs_verify_policy_pq_allows_build(b, toolchain, UINT32_MAX,
+                                               UINT32_MAX, UINT64_MAX,
+                                               ZV_PQ_NOW) &&
+             !vcs_verify_policy_pq_allows_build(b, toolchain, UINT32_MAX - 1,
+                                                UINT32_MAX, UINT64_MAX,
+                                                ZV_PQ_NOW) &&
+             !vcs_verify_policy_pq_allows_build(b, toolchain, UINT32_MAX,
+                                                UINT32_MAX - 1, UINT64_MAX,
+                                                ZV_PQ_NOW) &&
+             !vcs_verify_policy_pq_allows_build(b, toolchain, UINT32_MAX,
+                                                UINT32_MAX, UINT64_MAX,
+                                                ZV_PQ_NOW + 1));
+    /* Nobody signed or verified this struct: it admits nothing, not even
+     * the tuple it literally contains, at time zero. */
+    struct vcs_verify_policy_pq zero;
+    uint8_t zero_root[VCS_VERIFY_POLICY_PQ_ROOT_BYTES] = { 0 };
+    memset(&zero, 0, sizeof zero);
+    ZV_CHECK("pq policy: a zeroed policy admits nothing",
+             !vcs_verify_policy_pq_allows_build(&zero, zero_root, 0, 0, 0, 0));
+    return failures;
+}
+
+static int zv_pq_error_strings(void)
+{
+    int failures = 0;
+    const unsigned last = (unsigned)VCS_VERIFY_POLICY_PQ_ERR_SIGNATURE;
+    bool named = true;
+    bool distinct = true;
+    for (unsigned e = 0; e <= last; e++) {
+        const char *text =
+            vcs_verify_policy_pq_error_string((enum vcs_verify_policy_pq_error)e);
+        if (text == NULL) {
+            named = false;
+            continue;
+        }
+        named &= text[0] != '\0';
+        for (unsigned f = e + 1; f <= last; f++)
+            distinct &=
+                strcmp(text,
+                       vcs_verify_policy_pq_error_string(
+                           (enum vcs_verify_policy_pq_error)f)) != 0;
+    }
+    ZV_CHECK("pq policy: every refusal has its own non-empty name",
+             named && distinct);
+    ZV_CHECK("pq policy: an unknown refusal is named as unknown",
+             strcmp(vcs_verify_policy_pq_error_string(
+                        (enum vcs_verify_policy_pq_error)(last + 1)),
+                    "unknown-error") == 0);
+    return failures;
+}
+
+static int zv_pq_suite(void)
+{
+    int failures = 0;
+    struct zv_pq_ctx ctx;
+    const bool ready = zv_pq_ctx_init(&ctx);
+    ZV_CHECK("pq policy: both authorities sign their fixture policy", ready);
+    if (ready) {
+        failures += zv_pq_wire_is_canonical(&ctx);
+        failures += zv_pq_verify_roundtrip(&ctx);
+        failures += zv_pq_verify_length(&ctx);
+        failures += zv_pq_verify_header(&ctx);
+        failures += zv_pq_verify_fields(&ctx);
+        failures += zv_pq_verify_window_and_flags(&ctx);
+        failures += zv_pq_verify_names(&ctx);
+        failures += zv_pq_verify_freshness(&ctx);
+        failures += zv_pq_verify_pin(&ctx);
+        failures += zv_pq_verify_pin_order(&ctx);
+        failures += zv_pq_verify_signature(&ctx);
+        failures += zv_pq_verify_boundary(&ctx);
+        failures += zv_pq_verify_alias();
+        failures += zv_pq_verify_null_and_wrap();
+        failures += zv_pq_sign_null(&ctx);
+        failures += zv_pq_sign_alias(&ctx);
+        failures += zv_pq_sign_extents(&ctx);
+        failures += zv_pq_sign_adjacent_and_wrap(&ctx);
+        failures += zv_pq_sign_keys(&ctx);
+        failures += zv_pq_sign_field_rules(&ctx);
+        failures += zv_pq_sign_self_verifies(&ctx);
+        failures += zv_pq_sign_room(&ctx);
+        failures += zv_pq_allows_tuple(&ctx);
+        failures += zv_pq_allows_refuses(&ctx);
+        failures += zv_pq_allows_boundaries(&ctx);
+    }
+    failures += zv_pq_error_strings();
+    /* Unconditional: the fixture secret keys never outlive this suite. */
+    memory_cleanse(ctx.authority_a.sk, sizeof ctx.authority_a.sk);
+    memory_cleanse(ctx.authority_b.sk, sizeof ctx.authority_b.sk);
+    return failures;
+}
+
 static int t_policy(void)
 {
     int failures = 0;
@@ -995,6 +2092,7 @@ static int t_policy(void)
                    err == VCS_VERIFIER_POLICY_ERR_TOO_MANY;
     }
     ZV_CHECK("policy: 64-key bound", bound_ok);
+    failures += zv_pq_suite();
     return failures;
 }
 
