@@ -161,7 +161,9 @@ job_result_t stage_memory_hold_note(struct stage_memory_hold *h,
     if (!blocker_init(out, id, stage, BLOCKER_PERMANENT, reason)) {
         LOG_WARN("stage_db_fault",
                  "[stage_db_fault] could not name %s height=%lld — latching "
-                 "JOB_FATAL rather than holding unnamed", id, (long long)height);
+                 "JOB_FATAL rather than holding unnamed; this job cannot "
+                 "continue without a recorded blocker. Check earlier blocker "
+                 "messages for the recording failure.", id, (long long)height);
         return JOB_FATAL;
     }
     out->retry_budget = -1;

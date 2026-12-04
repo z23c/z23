@@ -31,7 +31,9 @@ static bool refuse(const char *reason)
     uint64_t repeats = 0;
     if (log_throttle_should_emit(&throttle, 0, platform_time_wall_unix(),
                                  60, &repeats))
-        LOG_WARN("header_admit", "[header_admit] fork adoption refused: %s repeats=%llu",
+        LOG_WARN("header_admit", "[header_admit] fork adoption refused: %s repeats=%llu; "
+                 "the current chain is kept. If sync remains stalled, "
+                 "check the reason above and earlier recovery messages.",
                  reason, (unsigned long long)repeats);
     return true;
 }

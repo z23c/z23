@@ -52,7 +52,9 @@ void utxo_parity_poll_register(void)
         supervisor_register_in_domain(g_chain_sup, &g_contract);
     atomic_store(&g_id, id);
     if (id == SUPERVISOR_INVALID_ID) {
-        LOG_WARN("utxo_parity_poll", "[utxo_parity_poll] WARN register failed");
+        LOG_WARN("utxo_parity_poll", "[utxo_parity_poll] WARN register failed; "
+                 "periodic UTXO consistency checks are not scheduled. "
+                 "Check earlier supervisor messages for the registration failure.");
     }
 }
 
