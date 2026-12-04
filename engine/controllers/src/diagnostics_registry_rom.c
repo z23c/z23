@@ -186,6 +186,7 @@ bool rom_dump_state_json(struct json_value *out, const char *key)
     json_free(&projections);
 
     diag_push_health(out, cp != NULL,
-                     cp != NULL ? "" : "compiled SHA3 UTXO checkpoint missing");
+                     cp != NULL ? "" : "This build is missing its built-in SHA3 UTXO checkpoint. "
+                         "Ask the person who manages this node to check the installed build.");
     return true;
 }

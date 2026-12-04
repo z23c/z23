@@ -70,8 +70,8 @@ const char *node_status_reason_summary(enum node_status_reason reason)
 {
     const struct reason_row *row = reason_row(reason);
     return row ? row->summary
-               : "node status reason is out of range - treat as needing an "
-                 "operator";
+               : "We could not identify the node's status. Ask the person "
+                 "who manages this node to check its diagnostics.";
 }
 
 const char *node_status_reason_name(enum node_status_reason reason)

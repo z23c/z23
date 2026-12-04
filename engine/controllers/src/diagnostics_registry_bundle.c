@@ -166,21 +166,21 @@ static void bundle_format_recommendation(char *rec, size_t rec_sz,
     if (verdict == BUNDLE_FRESH_UNKNOWN) {
         snprintf(rec, rec_sz, "%s",
                  !bundle_present
-                     ? "no utxo-seed-<h>.snapshot in datadir; nothing to keep "
-                       "fresh (fresh installs use P2P IBD)"
-                     : "network header tip not known yet (still starting / no "
-                       "peers); staleness undetermined");
+                     ? "No utxo-seed-<h>.snapshot file was found in the node's data "
+                       "folder. New installs download the chain from peers instead."
+                     : "The latest network block header is not known yet, so snapshot "
+                       "freshness cannot be checked. Wait for startup to finish and check peer connections.");
     } else {
         const char *advice =
             verdict == BUNDLE_FRESH_OK
-                ? "bundle is current"
+                ? "the snapshot is current; no update is needed"
                 : (verdict == BUNDLE_FRESH_AGING
-                       ? "consider re-minting a tip-fresh bundle soon"
-                       : "re-mint a tip-fresh bundle now (see "
-                         "tools/mint_v2_snapshot.c runbook)");
+                       ? "consider creating a newer snapshot soon"
+                       : "create a newer snapshot to reduce catch-up time; see "
+                         "tools/mint_v2_snapshot.c for instructions");
         snprintf(rec, rec_sz,
-                 "bundle seed h=%lld is %lld blocks below header tip h=%lld "
-                 "(~%llds fresh-install catch-up at %d blk/s) — %s",
+                 "Snapshot height %lld is %lld blocks behind network header height %lld "
+                 "(about %lld seconds to catch up on a new install at %d blocks/second) — %s",
                  seed_h, gap, header_tip, est,
                  ZCL_BUNDLE_CATCHUP_BLOCKS_PER_SEC, advice);
     }
