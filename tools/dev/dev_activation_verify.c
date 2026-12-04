@@ -127,18 +127,24 @@ void dev_activation_quarantine(const struct dev_activation_txn *txn,
     int n = snprintf(marker, sizeof(marker), "%s/%s.json", txn->rejected_dir,
                      txn->candidate_generation);
     if (n <= 0 || (size_t)n >= sizeof(marker)) {
-        fprintf(stderr, "[dev-activation] quarantine marker path overflow\n");
+        fprintf(stderr, "[dev-activation] Cannot record the rejected build: "
+                        "the record path is too long. Use a shorter "
+                        "development directory path and retry.\n");
         return;
     }
     n = snprintf(marker_tmp, sizeof(marker_tmp), "%s/.%s.%ld", txn->rejected_dir,
                  txn->candidate_generation, (long)getpid());
     if (n <= 0 || (size_t)n >= sizeof(marker_tmp)) {
-        fprintf(stderr, "[dev-activation] quarantine tmp path overflow\n");
+        fprintf(stderr, "[dev-activation] Cannot record the rejected build: "
+                        "the temporary record path is too long. Use a shorter "
+                        "development directory path and retry.\n");
         return;
     }
     FILE *f = fopen(marker_tmp, "w");
     if (!f) {
-        fprintf(stderr, "[dev-activation] quarantine open %s: %s\n", marker_tmp,
+        fprintf(stderr, "[dev-activation] Cannot create the rejected-build "
+                        "record at %s: %s. Check directory permissions and "
+                        "free space before retrying.\n", marker_tmp,
                 strerror(errno));
         return;
     }
@@ -153,7 +159,9 @@ void dev_activation_quarantine(const struct dev_activation_txn *txn,
     fclose(f);
     if (rename(marker_tmp, marker) != 0) {
         (void)unlink(marker_tmp);
-        fprintf(stderr, "[dev-activation] quarantine rename failed: %s\n",
+        fprintf(stderr, "[dev-activation] Cannot save the rejected-build "
+                        "record: %s. Check directory permissions and "
+                        "free space before retrying.\n",
                 strerror(errno));
     }
 }

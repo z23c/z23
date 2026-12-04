@@ -236,7 +236,8 @@ int zcl_seed_anchor_snapshot(void)
 #if defined(_WIN32)
     fprintf(stdout,
             "[seed-anchor-snapshot] datadir staging is unavailable "
-            "on Windows — skip\n");
+            "on Windows — skip. Setup can continue. To stage a snapshot "
+            "with this helper, use a supported Unix-like host.\n");
     return 0;
 #else
     return sas_run();

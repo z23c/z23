@@ -24,7 +24,8 @@
 
 static const char k_usage[] =
     "rom-bundle-replicate: copy a verified consensus-state bundle and its\n"
-    "replay receipt to a second directory and prove the copy by SHA3-256.\n"
+    "replay receipt to another directory, then check that the copied files\n"
+    "match the originals using SHA3-256.\n"
     "\n"
     "Usage:\n"
     "  rom-bundle-replicate --bundle=PATH --receipt=PATH --dest=DIR\n"
@@ -390,7 +391,10 @@ static int rbr_verify(const struct rbr_job *job, const char *dest_bundle,
     }
     if (!fail)
         return 0;
-    fprintf(stderr, "FAIL: rom-bundle-replicate — copy not verified, see mismatches above\n");
+    fprintf(stderr, "FAIL: rom-bundle-replicate — copy not verified. "
+                    "The copied files differ from the originals; see the "
+                    "mismatches above. Check the source and destination "
+                    "files before retrying; do not use this copy yet.\n");
     return 1;
 }
 
