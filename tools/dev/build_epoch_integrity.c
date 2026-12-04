@@ -99,9 +99,10 @@ static int bei_write_span(int fd, const char *text, size_t len)
 static int bei_line(int fd, char *out, size_t cap)
 {
     size_t n = 0;
-    if (cap < 2)
+    if (out == NULL || cap < 2)
         return -1;
-    while (n + 1 < cap) {
+    out[0] = '\0';
+    for (;;) {
         unsigned char b = 0;
         ssize_t got = read(fd, &b, 1);
         if (got < 0) {
@@ -111,6 +112,11 @@ static int bei_line(int fd, char *out, size_t cap)
         }
         if (got == 0 || b == '\n')
             break;
+        /* A prefix must never become a complete cache-key component. */
+        if (b == '\0' || n == cap - 1) {
+            out[0] = '\0';
+            return -1;
+        }
         out[n++] = (char)b;
     }
     out[n] = '\0';

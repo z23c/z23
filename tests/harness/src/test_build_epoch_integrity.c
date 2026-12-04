@@ -2,6 +2,10 @@
  * purpose: Drive zcl_build_epoch_integrity through a miss, a cache hit,
  *          a changed input, and a fail-open key. */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "test/test_core.h"
 #include "test/host_tool_capture.h"
 
@@ -14,6 +18,81 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Private copies permit boundary tests without launching build probes. */
+#if !defined(_WIN32)
+static int bei_integrity_under_test(const char *repo);
+#define k_rels bei_source_rels
+#define zcl_build_epoch_integrity bei_integrity_under_test
+#include "../../../tools/dev/build_epoch_integrity.c"
+#undef zcl_build_epoch_integrity
+#undef k_rels
+
+#include "platform/os_proc.h"
+#include "dev_script_dir.h"
+static int bei_checkout_root(char *out, size_t cap);
+static int bei_script_dir(char *out, size_t cap);
+static void bei_chomp(char *text);
+static bool bei_exe_path(char *out, size_t cap)
+{
+    static const char path[] = "/checkout/build/bin/probe";
+    if (cap < sizeof path)
+        return false;
+    memcpy(out, path, sizeof path);
+    return true;
+}
+
+#define os_proc_exe_path bei_exe_path
+#define zcl_dev_checkout_root bei_checkout_root
+#define zcl_dev_script_dir bei_script_dir
+#define zcl_dev_chomp bei_chomp
+#include "../../../tools/dev/dev_script_dir.c"
+#undef zcl_dev_chomp
+#undef zcl_dev_script_dir
+#undef zcl_dev_checkout_root
+#undef os_proc_exe_path
+
+static int bei_read_fixture(const char *data, size_t len, char *out, size_t cap)
+{
+    int ends[2];
+    if (pipe(ends) != 0)
+        return -2;
+    int written = bei_write_span(ends[1], data, len);
+    close(ends[1]);
+    int rc = written == 0 ? bei_line(ends[0], out, cap) : -2;
+    close(ends[0]);
+    return rc;
+}
+
+static int test_bei_boundaries(void)
+{
+    int failures = 0;
+    (void)bei_integrity_under_test;
+    (void)bei_chomp;
+    TEST("cache lines reject truncation and embedded NUL; paths validate capacity") {
+        char line[4];
+        char path[sizeof "/checkout/tools/dev"];
+        ASSERT_EQ(bei_read_fixture("abc\n", 4, line, sizeof line), 0);
+        ASSERT_STR_EQ(line, "abc");
+        ASSERT_EQ(bei_read_fixture("abc", 3, line, sizeof line), 0);
+        ASSERT_STR_EQ(line, "abc");
+        ASSERT_EQ(bei_read_fixture("abcd\n", 5, line, sizeof line), -1);
+        ASSERT_STR_EQ(line, "");
+        ASSERT_EQ(bei_read_fixture("a\0b\n", 4, line, sizeof line), -1);
+        ASSERT_EQ(bei_read_fixture("a", 1, NULL, sizeof line), -1);
+        ASSERT_EQ(bei_read_fixture("a", 1, line, 0), -1);
+        ASSERT_EQ(bei_read_fixture("a", 1, line, 1), -1);
+        ASSERT_EQ(bei_script_dir(NULL, sizeof path), -1);
+        ASSERT_EQ(bei_script_dir(path, 0), -1);
+        ASSERT_EQ(bei_script_dir(path, sizeof path - 1), -1);
+        ASSERT_EQ(bei_script_dir(path, sizeof path), 0);
+        ASSERT_STR_EQ(path, "/checkout/tools/dev");
+        PASS();
+    }
+    _test_next:;
+    return failures;
+}
+#endif
 
 static const char *const k_rels[] = {
     "tools/dev/build-epoch-selftest.sh",
@@ -471,6 +550,9 @@ int test_build_epoch_integrity(void)
 {
     char root[PATH_MAX];
     int failures = 0;
+#if !defined(_WIN32)
+    failures += test_bei_boundaries();
+#endif
     unsetenv("ZCL_BUILD_EPOCH_CACHE_DIR");
     test_make_tmpdir(root, sizeof root, "build_epoch_integrity", "root");
     failures += test_bei_usage(root);

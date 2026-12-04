@@ -42,9 +42,13 @@ int zcl_dev_checkout_root(char *out, size_t cap)
 int zcl_dev_script_dir(char *out, size_t cap)
 {
     char root[PATH_MAX];
+    int n;
+    if (!out || cap == 0)
+        return -1;
     if (zcl_dev_checkout_root(root, sizeof root) != 0)
         return -1;
-    if (snprintf(out, cap, "%s/tools/dev", root) >= (int)cap)
+    n = snprintf(out, cap, "%s/tools/dev", root);
+    if (n < 0 || (size_t)n >= cap)
         return -1;
     return 0;
 }
