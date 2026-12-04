@@ -182,7 +182,7 @@ bool cold_start_receipt_write(const char *datadir, enum cold_start_stage stage,
         LOG_FAIL(COLD_START_SUBSYS, "receipt write: empty datadir");
     char dir[PATH_MAX];
     if (cold_start_receipt_dir_path(datadir, dir, sizeof(dir)) < 0)
-        LOG_FAIL(COLD_START_SUBSYS, "receipt write: coldstart dir path too long");
+        LOG_FAIL(COLD_START_SUBSYS, "Cannot save startup progress: the data folder path is too long. Choose a shorter data folder path.");
     if (!platform_private_directory_ensure(dir))
         LOG_FAIL(COLD_START_SUBSYS, "receipt write: private directory refused");
     char path[PATH_MAX];
@@ -208,11 +208,11 @@ bool cold_start_receipt_write(const char *datadir, enum cold_start_stage stage,
     if (staged < 0)
         LOG_FAIL(COLD_START_SUBSYS, "receipt write: tmp path too long");
     if (staged == 0)
-        LOG_FAIL(COLD_START_SUBSYS, "receipt write: staging create failed");
+        LOG_FAIL(COLD_START_SUBSYS, "Cannot save startup progress: could not create a temporary file. Check free disk space and data folder permissions.");
     int stored = cold_start_receipt_commit(&staging, content, (size_t)cn, tmp,
                                            resolved, parent);
     if (stored != 0)
-        LOG_FAIL(COLD_START_SUBSYS, "receipt write: durable replacement failed");
+        LOG_FAIL(COLD_START_SUBSYS, "Cannot safely save startup progress. Check free disk space and data folder permissions before trying again.");
     LOG_INFO(COLD_START_SUBSYS, "stage '%s' %s receipt written (%s)",
              cold_start_stage_name(stage), refused ? "REFUSAL" : "success", path);
     return true;

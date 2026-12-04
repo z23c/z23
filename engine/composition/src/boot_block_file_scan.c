@@ -294,7 +294,7 @@ static long scan_worker_override(void)
             requested > 0) {
             return requested;
         }
-        fprintf(stderr, "scan: ignoring invalid ZCL_BLOCK_SCAN_WORKERS=%s\n",
+        fprintf(stderr, "scan: ignoring invalid ZCL_BLOCK_SCAN_WORKERS=%s; use a positive whole number or unset it to choose automatically\n",
                 override);
     }
     return 0;

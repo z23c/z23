@@ -447,9 +447,9 @@ void boot_endpoint_records_start_revalidation(void)
     atomic_store(&g_reval_sup_id, id);
     if (id == SUPERVISOR_INVALID_ID) {
         LOG_WARN(BER_LOG,
-                 "revalidation: supervisor register failed; a key revoked "
-                 "mid-run would keep being advertised until its record "
-                 "expires — not starting unsupervised");
+                 "Could not start monitored peer address checks. A peer address "
+                 "may still be shared after its key is revoked, until the record "
+                 "expires. Check the logs and restart to try again.");
         return;
     }
     supervisor_tick(id);
@@ -468,8 +468,9 @@ void boot_endpoint_records_start_revalidation(void)
         atomic_store(&g_reval_running, false);
         supervisor_child_complete(id);
         LOG_WARN(BER_LOG,
-                 "revalidation: worker spawn failed (%d); accepted records "
-                 "keep their boot-time chain verdict until restart", rc);
+                 "Could not start background peer address checks (%d). Saved "
+                 "records keep their startup verification result until restart. "
+                 "Check the logs and restart to try again.", rc);
     }
 }
 
