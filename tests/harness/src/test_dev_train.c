@@ -31,6 +31,31 @@
 
 /* ── fixture helpers ──────────────────────────────────────────────────── */
 
+/* S757 focused regression: also run by the lightweight standalone driver. */
+static int dvt_git_bounds_regression(void)
+{
+    const char *version[] = {"--version", NULL};
+    char untouched = 'x';
+    int failures = 0;
+    failures += zcl_dev_train_git(NULL, version, &untouched, 0, 5000) != 0;
+    failures += untouched != 'x';
+    failures += zcl_dev_train_git(NULL, version, NULL, 0, 5000) != 0;
+    failures += zcl_dev_train_git(NULL, version, NULL, 99, 5000) != 0;
+    failures += zcl_dev_train_git(NULL, NULL, NULL, 0, 5000) != -1;
+    const char *args[20];
+    for (size_t i = 0; i < 19; ++i) args[i] = "--no-pager";
+    args[17] = "--version"; args[18] = NULL;
+    failures += zcl_dev_train_git(NULL, args, NULL, 0, 5000) != 0;
+    args[17] = "--no-pager"; args[18] = "--version"; args[19] = NULL;
+    failures += zcl_dev_train_git(NULL, args, NULL, 0, 5000) != -1;
+    args[15] = "--version"; args[16] = NULL;
+    failures += zcl_dev_train_git(".", args, NULL, 0, 5000) != 0;
+    args[15] = "--no-pager"; args[16] = "--version"; args[17] = NULL;
+    failures += zcl_dev_train_git(".", args, NULL, 0, 5000) != -1;
+    return failures;
+}
+/* End S757 focused regression. */
+
 static bool dvt_git(const char *dir, const char *const args[])
 {
     const char *argv[32];
@@ -678,6 +703,7 @@ int test_dev_train(void);
 int test_dev_train(void)
 {
     int failures = dvt_cli_name_boundary() + dvt_cli_production_route();
+    failures += dvt_git_bounds_regression();
     /* dev.train.build/check run `make` through zcl_devloop_process_run(),
      * which refuses to exec in a test binary unless the fixture opts in. */
     (void)setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1);

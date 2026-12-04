@@ -52,19 +52,25 @@ int zcl_dev_train_git(const char *dir, const char *const args[], char *out,
 {
     const char *argv[20];
     size_t n = 0;
-    static char scratch[1];
+    char scratch[1];
+    if (!args)
+        return -1;
     argv[n++] = "git";
     if (dir && dir[0]) {
         argv[n++] = "-C";
         argv[n++] = dir;
     }
-    for (size_t i = 0; args[i] && n + 1 < sizeof(argv) / sizeof(argv[0]); i++)
+    for (size_t i = 0; args[i]; i++) {
+        if (n + 1 >= sizeof(argv) / sizeof(argv[0]))
+            return -1;
         argv[n++] = args[i];
+    }
     argv[n] = NULL;
-    if (out && out_cap)
+    bool capture = out && out_cap;
+    if (capture)
         out[0] = '\0';
-    return zcl_spawn_capture(argv, out ? out : scratch,
-                             out ? out_cap : sizeof(scratch), timeout_ms);
+    return zcl_spawn_capture(argv, capture ? out : scratch,
+                             capture ? out_cap : sizeof(scratch), timeout_ms);
 }
 
 bool zcl_dev_train_is_dir(const char *path)
