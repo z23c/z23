@@ -140,9 +140,9 @@ static const char *node_details_verdict(const struct zapp_view *view)
     bool known = view->node_height >= 0 && view->node_reference > 0;
     if (known && view->chain_state == ZAPP_CHAIN_CURRENT)
         return "No more than 2 blocks behind.";
-    if (known && view->chain_state == ZAPP_CHAIN_BEHIND) return "Node is behind the reference.";
-    if (view->chain_state == ZAPP_CHAIN_UNCONFIRMED) return "Cannot confirm sync.";
-    return "Sync status unknown.";
+    if (known && view->chain_state == ZAPP_CHAIN_BEHIND) return "Node is behind the reference. Leave the node running to catch up.";
+    if (view->chain_state == ZAPP_CHAIN_UNCONFIRMED) return "Cannot confirm sync. Check your connection and check again shortly.";
+    return "Sync status unknown. Wait for the node and network reference to report their block numbers.";
 }
 
 /* The details surface contains only explicit node fields, never wallet or assistant text. */

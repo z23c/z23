@@ -177,7 +177,7 @@ void transition_to_flying(character_state_t* character, const game_building_t* b
         character->is_flying = true;
         character->is_grounded = false;
         character->vy = 10.0f;  /* Initial upward velocity */
-        printf("Character transitioned to FLYING mode!\n");
+        printf("You are now flying.\n");
     }
 }
 
@@ -207,7 +207,7 @@ void generate_city_block(game_building_t** buildings, int* count) {
     }
     
     printf("\nGenerated city block with %d buildings\n", idx);
-    printf("All buildings validated for 3D walkable interiors!\n");
+    printf("City buildings are ready, with space to walk inside.\n");
 }
 
 /* Main proof system - this MUST compile or game won't build */
@@ -264,8 +264,8 @@ int main() {
     free(warehouse);
     free(city_buildings);
     
-    printf("\n✅ All 3D building specifications proven and validated!\n");
-    printf("The game can now build with guaranteed 3D walkable buildings.\n");
+    printf("\nBuilding and movement checks finished.\n");
+    printf("This demo checked building interiors, jumping and the switch to flying.\n");
     
     return 0;
 }

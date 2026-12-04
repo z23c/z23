@@ -117,5 +117,5 @@ void generate_city_block(game_building_t** buildings, int* count) {
     }
     
     printf("\nGenerated city block with %d buildings\n", idx);
-    printf("All buildings validated for 3D walkable interiors!\n");
+    printf("City buildings are ready, with space to walk inside.\n");
 }
