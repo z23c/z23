@@ -658,7 +658,7 @@ static int zk_cc_main(struct zk_job *job)
         (int)sizeof main_c)
         return zk_fail("source path is too long");
     if (zk_exec(job->output, argv, NULL) != 0)
-        return zk_fail("main.c compile failed");
+        return zk_fail("main.c compile failed; check the compiler output above and use Z23KERNEL_CC to select a compiler with C23 and RISC-V support");
     return 0;
 }
 
@@ -679,7 +679,7 @@ static int zk_cc_entry(struct zk_job *job)
     if (snprintf(entry, sizeof entry, "%s/entry.S", job->source) >= (int)sizeof entry)
         return zk_fail("source path is too long");
     if (zk_exec(job->output, argv, NULL) != 0)
-        return zk_fail("entry.S compile failed");
+        return zk_fail("entry.S compile failed; check the assembler output above and use Z23KERNEL_CC to select a compiler with RISC-V support");
     return 0;
 }
 
@@ -703,7 +703,7 @@ static int zk_link(struct zk_job *job)
                     "main.o",
                     NULL};
     if (zk_exec(job->output, argv, NULL) != 0)
-        return zk_fail("link failed");
+        return zk_fail("link failed; check the linker output above and use Z23KERNEL_LD to select a linker supporting elf64lriscv");
     return 0;
 }
 

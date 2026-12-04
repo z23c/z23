@@ -24,7 +24,9 @@ static int srr_fail2(const char *prefix, const char *make_groups,
                      const char *manifest)
 {
     fprintf(stderr,
-            "secure-release-regressions-selftest: FAIL: %s make=%s manifest=%s\n",
+            "secure-release-regressions-selftest: FAIL: %s make=%s manifest=%s\n"
+            "The Makefile and regression manifest list different test groups. "
+            "Compare both lists with the test catalog and resolve the difference before retrying.\n",
             prefix, make_groups, manifest);
     return 1;
 }

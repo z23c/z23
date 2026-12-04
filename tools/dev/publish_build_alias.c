@@ -114,7 +114,9 @@ static int pba_field(const struct zcl_publish_alias *req, const char *text,
     char buf[128];
     if (pba_hex64(text))
         return 0;
-    (void)snprintf(buf, sizeof buf, "%s is not lowercase SHA-256", what);
+    (void)snprintf(buf, sizeof buf,
+                   "%s is not lowercase SHA-256; supply the full 64-character lowercase digest",
+                   what);
     pba_msg(req->err_fd, buf);
     return -1;
 }
@@ -144,7 +146,7 @@ static int pba_ids(const struct zcl_publish_alias *req)
     if (pba_field(req, req->source_id, "source id") != 0)
         return -1;
     if (!req->complete || strcmp(req->complete, "1") != 0) {
-        pba_msg(req->err_fd, "source capture is incomplete");
+        pba_msg(req->err_fd, "source capture is incomplete; capture the full source identity before publishing this alias");
         return -1;
     }
     if (pba_field(req, req->mutation, "mutation token") != 0)
