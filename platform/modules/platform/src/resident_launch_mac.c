@@ -205,7 +205,7 @@ static bool rl_mac_suspended_spawn(int ipc_child, int logfd, bool desktop_signal
     int rc = rl_mac_spawn_actions(&actions, ipc_child, logfd);
     if (rc != 0) {
         errno = rc;
-        rl_mac_fail(error, error_size, "spawn file-actions setup failed");
+        rl_mac_fail(error, error_size, "cannot prepare the program's input and output; close unused programs and try again");
         return false;
     }
     posix_spawnattr_t attributes;
@@ -213,7 +213,7 @@ static bool rl_mac_suspended_spawn(int ipc_child, int logfd, bool desktop_signal
     if (rc != 0) {
         posix_spawn_file_actions_destroy(&actions);
         errno = rc;
-        rl_mac_fail(error, error_size, "suspended spawn setup failed");
+        rl_mac_fail(error, error_size, "cannot prepare the program for a checked launch; close unused programs and try again");
         return false;
     }
     rc = rl_mac_spawn_attributes(&attributes, desktop_signals);
@@ -221,7 +221,7 @@ static bool rl_mac_suspended_spawn(int ipc_child, int logfd, bool desktop_signal
         posix_spawn_file_actions_destroy(&actions);
         posix_spawnattr_destroy(&attributes);
         errno = rc;
-        rl_mac_fail(error, error_size, "suspended spawn setup failed");
+        rl_mac_fail(error, error_size, "cannot prepare the program for a checked launch; close unused programs and try again");
         return false;
     }
     rc = posix_spawn(pid_out, locator, &actions, &attributes, argv, envp);
@@ -229,7 +229,7 @@ static bool rl_mac_suspended_spawn(int ipc_child, int logfd, bool desktop_signal
     posix_spawn_file_actions_destroy(&actions);
     if (rc != 0) {
         errno = rc;
-        rl_mac_fail(error, error_size, "suspended spawn failed");
+        rl_mac_fail(error, error_size, "cannot start the program for verification; check its path and permissions, then try again");
         return false;
     }
     return true;
