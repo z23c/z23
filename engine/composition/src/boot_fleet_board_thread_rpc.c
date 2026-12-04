@@ -205,8 +205,9 @@ static void thread_read_error(struct json_value *result,
                  "no summary or page is available");
     else
         fb_error(result, "BOARD_READ_FAILED",
-                 "the complete thread failed integrity/read/projection; "
-                 "no summary or page is available");
+                 "The complete conversation could not be read and checked, so "
+                 "no summary or page is available. Try again; if this continues, "
+                 "check the node logs for details.");
 }
 
 #ifdef ZCL_TESTING

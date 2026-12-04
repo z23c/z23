@@ -120,7 +120,8 @@ bool boot_zcode_dht_publication_snapshot_rpc(
         !snapshot_root(in, "semantic_root", pointer.root) ||
         !snapshot_root(in, "transport_root", provider.root)) {
         snapshot_error(result, "INVALID_PUBLICATION_SNAPSHOT",
-                       "canonical namespace, semantic_root and transport_root required");
+                       "Enter a namespace of 1-31 characters using lowercase letters, digits, '.', '-' or '_', "
+                       "and provide semantic_root and transport_root as 64 lowercase hexadecimal characters each.");
         return true;
     }
     struct vcs_zcode_dht_record pointers[VCS_ZCODE_DHT_RECORDS_PER_FRAME];

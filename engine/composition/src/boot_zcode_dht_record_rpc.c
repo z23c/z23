@@ -495,7 +495,8 @@ static bool rpc_record_poll(const struct json_value *params, bool help,
   if (!record_parse_capability(in, lookup_token, owner_token)) {
     record_rpc_error(
         result, "INVALID_LOOKUP_CAPABILITY",
-        "lookup_id and owner_token must be canonical 32-hex values");
+        "Provide lookup_id and owner_token from the lookup's initial reply; "
+        "each must contain 32 lowercase hexadecimal characters.");
     return true;
   }
   struct vcs_zcode_dht_time now = record_public_now();
@@ -507,7 +508,8 @@ static bool rpc_record_poll(const struct json_value *params, bool help,
     zcl_mutex_unlock(&g_record_public_lock);
     record_rpc_error(
         result, "LOOKUP_UNKNOWN",
-        "lookup capability is unknown, expired, or not owned");
+        "This lookup was not found, has expired, or belongs to another caller. "
+        "Start a new lookup and use its lookup_id and owner_token.");
     return true;
   }
   if (!entry->cached && !boot_zcode_dht_record_discovery_poll(
@@ -516,7 +518,8 @@ static bool rpc_record_poll(const struct json_value *params, bool help,
     memset(entry, 0, sizeof(*entry));
     zcl_mutex_unlock(&g_record_public_lock);
     record_rpc_error(result, "LOOKUP_INTERRUPTED",
-                     "DHT service restarted during record discovery");
+                     "The record search stopped because the discovery service restarted. "
+                     "Start a new lookup to try again.");
     return true;
   }
   if (entry->result.state != VCS_ZCODE_DHT_RECORD_OPERATION_PENDING &&
@@ -544,7 +547,8 @@ static bool rpc_record_cancel(const struct json_value *params, bool help,
   if (!record_parse_capability(in, lookup_token, owner_token)) {
     record_rpc_error(
         result, "INVALID_LOOKUP_CAPABILITY",
-        "lookup_id and owner_token must be canonical 32-hex values");
+        "Provide lookup_id and owner_token from the lookup's initial reply; "
+        "each must contain 32 lowercase hexadecimal characters.");
     return true;
   }
   struct vcs_zcode_dht_time now = record_public_now();
@@ -556,7 +560,8 @@ static bool rpc_record_cancel(const struct json_value *params, bool help,
     zcl_mutex_unlock(&g_record_public_lock);
     record_rpc_error(
         result, "LOOKUP_UNKNOWN",
-        "lookup capability is unknown, expired, or not owned");
+        "This lookup was not found, has expired, or belongs to another caller. "
+        "Check the lookup_id and owner_token from the lookup's initial reply.");
     return true;
   }
   if (!entry->cached)
