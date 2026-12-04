@@ -575,7 +575,7 @@ static int acr_go(const char *repo, int argc, char **argv)
         if (loaded == -2)
             return 1;
         if (loaded != 0) {
-            fprintf(stderr, "agent-clear-stale-reindex: path does not fit\n");
+            fprintf(stderr, "agent-clear-stale-reindex: a configuration value is too long. Use a shorter checkout or development data path, and check the ZCL_AGENT_DEV_* and ZCL_AGENT_CLEAR_STALE_REINDEX_AGENT_TIMEOUT settings.\n");
             return 2;
         }
     }

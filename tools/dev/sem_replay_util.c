@@ -114,7 +114,7 @@ static void child_setup(const char *cwd, int out_fd, int err_fd,
                         char *const env[])
 {
     if (cwd != NULL && chdir(cwd) != 0) {
-        fprintf(stderr, "sem-replay: chdir %s: %s\n", cwd, strerror(errno));
+        fprintf(stderr, "sem-replay: cannot enter working directory %s: %s. Check that the directory exists and you can access it.\n", cwd, strerror(errno));
         _exit(126);
     }
     if (out_fd >= 0)
@@ -132,7 +132,7 @@ static int wait_child(pid_t pid, double t0, struct sr_cost *cost)
     memset(&ru, 0, sizeof(ru));
     while (wait4(pid, &status, 0, &ru) < 0) {
         if (errno != EINTR) {
-            fprintf(stderr, "sem-replay: wait4: %s\n", strerror(errno));
+            fprintf(stderr, "sem-replay: cannot collect the child process result: %s. Retry the replay before relying on its results.\n", strerror(errno));
             return -1;
         }
     }
@@ -150,7 +150,7 @@ static int open_log(const char *log)
         return -1;
     int fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0)
-        fprintf(stderr, "sem-replay: open %s: %s\n", log, strerror(errno));
+        fprintf(stderr, "sem-replay: cannot open log file %s: %s. Check that its parent directory exists and the file is writable.\n", log, strerror(errno));
     return fd;
 }
 

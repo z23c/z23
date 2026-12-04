@@ -300,7 +300,7 @@ static int cpr_selftest(void)
     char b[65];
     int rc;
     if (cpr_sha_bytes("epoch-a", a) != 0 || cpr_sha_bytes("epoch-b", b) != 0) {
-        fprintf(stderr, "c23-portable-release: selftest FAILED \xe2\x80\x94 sha256sum\n");
+        fprintf(stderr, "c23-portable-release: selftest FAILED \xe2\x80\x94 could not hash the test inputs. Check that sha256sum is installed and available on PATH, then retry.\n");
         return 1;
     }
     if (zcl_c23_portable_release_verify(a, a, a) != 0)
@@ -309,14 +309,14 @@ static int cpr_selftest(void)
     if (rc == 0 || rc < 0) {
         fprintf(stderr,
                 "c23-portable-release: selftest FAILED \xe2\x80\x94 "
-                "expected non-zero from: verify mismatch epoch\n");
+                "could not confirm rejection of a source change during the build. Check the source-identity verifier before releasing.\n");
         return 1;
     }
     rc = cpr_verify_quiet(a, a, b);
     if (rc == 0 || rc < 0) {
         fprintf(stderr,
                 "c23-portable-release: selftest FAILED \xe2\x80\x94 "
-                "expected non-zero from: verify mismatch baked\n");
+                "could not confirm rejection of a node built from different source. Check the source-identity verifier before releasing.\n");
         return 1;
     }
     printf("c23-portable-release: selftest PASS\n");
