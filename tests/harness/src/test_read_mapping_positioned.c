@@ -12,9 +12,15 @@
 
 #include "platform/positioned_file.h"
 #include "platform/read_mapping.h"
+#include "platform/positioned_io.h"
+#include "platform/file_stream.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -138,9 +144,109 @@ static int reverse_window_probe(const char *fixture)
     return ok ? 0 : 1;
 }
 
+
+/* Exercise rejection before any OS call, plus real short I/O and cursor
+ * independence. tmpfile owns the fixture and removes it on close. */
+static bool platform_invalid_error(void)
+{
+#ifdef _WIN32
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+#else
+    return errno == EINVAL;
+#endif
+}
+
+static bool positioned_invalid_ranges(int fd)
+{
+    const uint64_t offsets[] = {INT64_MAX, INT64_MAX - 1, UINT64_MAX, 0};
+    const size_t sizes[] = {1, 2, 1, SIZE_MAX};
+    char byte = 0;
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        errno = 0;
+        if (platform_positioned_read(fd, &byte, sizes[i], offsets[i]) != -1)
+            return false;
+        if (!platform_invalid_error()) return false;
+        if (platform_positioned_write(fd, &byte, sizes[i], offsets[i]) != -1)
+            return false;
+        if (!platform_invalid_error()) return false;
+    }
+    return true;
+}
+
+static bool positioned_null_arguments(int fd)
+{
+    if (platform_positioned_read(fd, NULL, 1, 0) != -1) return false;
+    if (platform_positioned_write(fd, NULL, 1, 0) != -1) return false;
+    if (platform_positioned_read(-1, NULL, 0, 0) != -1) return false;
+    if (platform_positioned_write(-1, NULL, 0, 0) != -1) return false;
+    if (platform_positioned_read(fd, NULL, 0, 0) != 0) return false;
+    return platform_positioned_write(fd, NULL, 0, 0) == 0;
+}
+
+static bool mapping_failure_clean(const struct platform_read_mapping *mapping)
+{
+    return !mapping->data && !mapping->size && !mapping->native_mapping;
+}
+
+static bool mapping_invalid_requests(int fd)
+{
+    struct platform_read_mapping mapping = {0};
+    const size_t sizes[] = {0, SIZE_MAX};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        if (!platform_read_mapping_open(&mapping, fd, 1)) return false;
+        if (platform_read_mapping_open(&mapping, fd, sizes[i])) return false;
+        if (!mapping_failure_clean(&mapping)) return false;
+    }
+    if (!platform_read_mapping_open(&mapping, fd, 1)) return false;
+    if (platform_read_mapping_open_positioned(&mapping, NULL, 1)) return false;
+    if (!mapping_failure_clean(&mapping)) return false;
+    struct platform_positioned_file invalid = {.native = UINTPTR_MAX};
+    if (platform_read_mapping_open_positioned(&mapping, &invalid, 1)) return false;
+    if (platform_read_mapping_open(&mapping, -1, 1)) return false;
+    return mapping_failure_clean(&mapping);
+}
+
+static bool stream_invalid_arguments(void)
+{
+    errno = 0;
+    if (platform_file_stream_fd(NULL) != -1) return false;
+    if (errno != EINVAL) return false;
+    errno = 0;
+    if (platform_file_stream_open_read(NULL)) return false;
+    if (errno != EINVAL) return false;
+    errno = 0;
+    if (platform_file_stream_open_read("")) return false;
+    return errno == EINVAL;
+}
+
+static bool positioned_short_io_probe(int fd, FILE *stream)
+{
+    char bytes[4] = {0};
+    if (platform_positioned_write(fd, "abc", 3, 0) != 3) return false;
+    if (platform_positioned_read(fd, bytes, sizeof(bytes), 0) != 3) return false;
+    if (memcmp(bytes, "abc", 3) != 0) return false;
+    if (platform_positioned_read(fd, bytes, 1, 3) != 0) return false;
+    return ftell(stream) == 0;
+}
+
+static int platform_io_bounds_probe(void)
+{
+    FILE *stream = tmpfile();
+    if (!stream) return 1;
+    int fd = platform_file_stream_fd(stream);
+    bool ok = positioned_invalid_ranges(fd);
+    ok = positioned_null_arguments(fd) && ok;
+    ok = positioned_short_io_probe(fd, stream) && ok;
+    ok = mapping_invalid_requests(fd) && ok;
+    ok = stream_invalid_arguments() && ok;
+    if (fclose(stream) != 0) ok = false;
+    printf("platform_io_bounds: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_read_mapping_positioned(void)
 {
-    int failures = 0;
+    int failures = platform_io_bounds_probe();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "read_mapping_positioned", "agree");
     char fixture[512];

@@ -5,6 +5,12 @@
 #include "platform/positioned_io.h"
 
 #include <limits.h>
+#include <stdbool.h>
+
+static bool positioned_range_valid(uint64_t offset, size_t size, uint64_t limit)
+{
+    return offset <= limit && size <= limit - offset;
+}
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -13,11 +19,19 @@
 #include <windows.h>
 #include <io.h>
 
+static bool positioned_windows_valid(int fd, const void *data, size_t size,
+                                     uint64_t offset)
+{
+    if (fd >= 0 && (data || !size) && size <= UINT32_MAX &&
+        positioned_range_valid(offset, size, INT64_MAX)) return true;
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
+}
+
 int64_t platform_positioned_write(int fd, const void *data, size_t size,
                                   uint64_t offset)
 {
-    if (fd < 0 || (!data && size) || size > UINT32_MAX || offset > INT64_MAX)
-        return -1;
+    if (!positioned_windows_valid(fd, data, size, offset)) return -1;
     if (!size) return 0;
     intptr_t native = _get_osfhandle(fd);
     if (native == -1) return -1;
@@ -42,8 +56,7 @@ int64_t platform_positioned_write(int fd, const void *data, size_t size,
 int64_t platform_positioned_read(int fd, void *data, size_t size,
                                  uint64_t offset)
 {
-    if (fd < 0 || (!data && size) || size > UINT32_MAX || offset > INT64_MAX)
-        return -1;
+    if (!positioned_windows_valid(fd, data, size, offset)) return -1;
     if (!size) return 0;
     intptr_t native = _get_osfhandle(fd);
     if (native == -1) return -1;
@@ -70,12 +83,20 @@ int64_t platform_positioned_read(int fd, void *data, size_t size,
 #include <sys/types.h>
 #include <unistd.h>
 
+/* off_t may be narrower than the public 64-bit offset. */
+#define POSITIONED_OFF_MAX _Generic((off_t)0, \
+    signed char: SCHAR_MAX, short: SHRT_MAX, int: INT_MAX, \
+    long: LONG_MAX, long long: LLONG_MAX)
+
 int64_t platform_positioned_write(int fd, const void *data, size_t size,
                                   uint64_t offset)
 {
-    if (fd < 0 || (!data && size) || offset > INT64_MAX ||
-        size > (size_t)SSIZE_MAX)
+    if (fd < 0 || (!data && size) ||
+        !positioned_range_valid(offset, size, POSITIONED_OFF_MAX) ||
+        size > (size_t)SSIZE_MAX) {
+        errno = EINVAL;
         return -1;
+    }
     ssize_t wrote;
     do {
         wrote = pwrite(fd, data, size, (off_t)offset);
@@ -86,9 +107,12 @@ int64_t platform_positioned_write(int fd, const void *data, size_t size,
 int64_t platform_positioned_read(int fd, void *data, size_t size,
                                  uint64_t offset)
 {
-    if (fd < 0 || (!data && size) || offset > INT64_MAX ||
-        size > (size_t)SSIZE_MAX)
+    if (fd < 0 || (!data && size) ||
+        !positioned_range_valid(offset, size, POSITIONED_OFF_MAX) ||
+        size > (size_t)SSIZE_MAX) {
+        errno = EINVAL;
         return -1;
+    }
     ssize_t read_count;
     do {
         read_count = pread(fd, data, size, (off_t)offset);

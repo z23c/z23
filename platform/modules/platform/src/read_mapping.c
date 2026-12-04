@@ -47,6 +47,26 @@ void platform_read_mapping_observe_for_testing(
 }
 #endif
 
+static bool read_mapping_invalid(void)
+{
+#if defined(_WIN32)
+    SetLastError(ERROR_INVALID_PARAMETER);
+#else
+    errno = EINVAL;
+#endif
+    return false;
+}
+
+static bool read_mapping_size_valid(size_t size)
+{
+    uint64_t limit = INT64_MAX;
+#if !defined(_WIN32)
+    limit = _Generic((off_t)0, signed char: SCHAR_MAX, short: SHRT_MAX,
+                     int: INT_MAX, long: LONG_MAX, long long: LLONG_MAX);
+#endif
+    return size != 0 && size <= limit && size <= PTRDIFF_MAX;
+}
+
 void platform_read_mapping_init(struct platform_read_mapping *mapping)
 {
     if (!mapping) return;
@@ -58,8 +78,9 @@ void platform_read_mapping_init(struct platform_read_mapping *mapping)
 bool platform_read_mapping_open(struct platform_read_mapping *mapping,
                                 int fd, size_t size)
 {
-    if (!mapping || fd < 0 || size == 0) return false;
     platform_read_mapping_close(mapping);
+    if (!mapping || fd < 0 || !read_mapping_size_valid(size))
+        return read_mapping_invalid();
 
 #if defined(_WIN32)
     intptr_t raw_handle = _get_osfhandle(fd);
@@ -92,12 +113,12 @@ bool platform_read_mapping_open_positioned(
     struct platform_read_mapping *mapping,
     const struct platform_positioned_file *file, size_t size)
 {
-    if (!file) return false;
-#if defined(_WIN32)
-    if (!mapping || file->native == (uintptr_t)INVALID_HANDLE_VALUE ||
-        size == 0)
-        return false;
     platform_read_mapping_close(mapping);
+    if (!mapping || !file || !read_mapping_size_valid(size))
+        return read_mapping_invalid();
+#if defined(_WIN32)
+    if (!file->native || file->native == (uintptr_t)INVALID_HANDLE_VALUE)
+        return read_mapping_invalid();
     HANDLE section = CreateFileMappingW((HANDLE)file->native, NULL,
                                         PAGE_READONLY, 0, 0, NULL);
     if (!section) return false;
@@ -111,6 +132,7 @@ bool platform_read_mapping_open_positioned(
     mapping->size = size;
     return true;
 #else
+    if (file->native > INT_MAX) return read_mapping_invalid();
     return platform_read_mapping_open(mapping, (int)file->native, size);
 #endif
 }
@@ -152,7 +174,7 @@ bool platform_read_mapping_advise_reverse(
     size_t *start, size_t *end)
 {
     if (!mapping || !mapping->data || offset >= mapping->size || !window ||
-        !start || !end) return false;
+        !start || !end) return read_mapping_invalid();
 #if defined(_WIN32)
     SYSTEM_INFO info;
     GetSystemInfo(&info);
