@@ -186,6 +186,10 @@ int fp_index_top_causes(struct fp_index *ix, enum fp_verdict v,
 {
     size_t i;
     int n = 0;
+    if (ix == NULL || cap < 0 || (cap > 0 && (name == NULL || count == NULL)))
+        return -1;
+    if (cap == 0)
+        return 0;
     if (ix->ncauses > 1)
         qsort(ix->causes, ix->ncauses, sizeof *ix->causes, fp_cmp_cause);
     for (i = 0; i < ix->ncauses && n < cap; i++) {
@@ -211,11 +215,21 @@ static int fp_cmp_cand(const void *a, const void *b)
     return strcmp(x->name, y->name);
 }
 
+static bool fp_selection_args_valid(const struct fp_index *ix,
+                                     const struct fp_candidate *out,
+                                     size_t cap, const size_t *tally)
+{
+    return ix != NULL && tally != NULL && (cap == 0 || out != NULL);
+}
+
 long fp_index_select(struct fp_index *ix, struct fp_candidate *out, size_t cap,
                      size_t *tally)
 {
     size_t i;
     size_t n = 0;
+
+    if (!fp_selection_args_valid(ix, out, cap, tally))
+        return -1;
 
     for (i = 0; i < (size_t)FP_V_COUNT; i++)
         tally[i] = 0;

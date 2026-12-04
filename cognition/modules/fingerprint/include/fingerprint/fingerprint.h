@@ -228,7 +228,8 @@ void fp_index_allow_source_route(struct fp_index *ix, bool on);
 
 /* Judge every scanned definition. Fills `out` with the candidates (up to
  * `cap`) and `tally` with the per-verdict counts (FP_V_COUNT entries).
- * Returns the candidate count, or -1 on error. */
+ * Returns the candidate count, or -1 on error. `ix` and `tally` are required;
+ * `out` may be NULL only when `cap` is zero. */
 long fp_index_select(struct fp_index *ix, struct fp_candidate *out, size_t cap,
                      size_t *tally);
 
@@ -237,7 +238,9 @@ long fp_index_select(struct fp_index *ix, struct fp_candidate *out, size_t cap,
  * into a work item, because the commonest unresolved call target is either
  * the next entry the pure-primitive allowlist is missing or a real impurity
  * worth knowing about. Fills up to `cap` rows and returns the count. Valid
- * only after fp_index_select. */
+ * only after fp_index_select. Returns -1 for a NULL index, negative capacity,
+ * or missing output arrays with positive capacity. Zero capacity permits
+ * NULL output arrays and returns zero without sorting the causes. */
 int fp_index_top_causes(struct fp_index *ix, enum fp_verdict v,
                         char (*name)[FP_MAX_NAME], size_t *count, int cap);
 

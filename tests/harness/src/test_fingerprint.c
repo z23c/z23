@@ -491,6 +491,34 @@ static int fx_check_selection_accounting(const struct fp_candidate *cands,
     return failures;
 }
 
+/* Invalid output buffers must be rejected before scanning or sorting. */
+static int fx_selection_bounds(struct fp_index *ix)
+{
+    struct fp_candidate candidate;
+    char names[1][FP_MAX_NAME] = {{0}};
+    size_t counts[1] = {0};
+    size_t tally[FP_V_COUNT];
+    int failures = 0;
+    failures += fp_index_select(NULL, &candidate, 1, tally) != -1;
+    failures += fp_index_select(ix, &candidate, 1, NULL) != -1;
+    failures += fp_index_select(ix, NULL, 1, tally) != -1;
+    failures += fp_index_select(ix, NULL, 0, tally) != 0;
+    size_t total = 0;
+    for (size_t i = 0; i < FP_V_COUNT; i++) total += tally[i];
+    failures += total != fp_index_function_count(ix);
+    failures += fp_index_top_causes(NULL, FP_V_UNRESOLVED_CALL,
+                                    names, counts, 1) != -1;
+    failures += fp_index_top_causes(ix, FP_V_UNRESOLVED_CALL,
+                                    NULL, counts, 1) != -1;
+    failures += fp_index_top_causes(ix, FP_V_UNRESOLVED_CALL,
+                                    names, NULL, 1) != -1;
+    failures += fp_index_top_causes(ix, FP_V_UNRESOLVED_CALL,
+                                    names, counts, -1) != -1;
+    failures += fp_index_top_causes(ix, FP_V_UNRESOLVED_CALL,
+                                    NULL, NULL, 0) != 0;
+    return failures;
+}
+
 /* ── candidate selection over a real fixture tree ── */
 static int fx_extent_number_check(const char *extent, const char *token,
                                    bool macro)
@@ -579,6 +607,7 @@ static int fx_scan_fixture_tree(void)
         failures += fx_check_candidate_routing(cands, n);
         failures += fx_check_filelocal_impurity(cands, n, tally);
         failures += fx_check_selection_accounting(cands, n, tally, ix);
+        failures += fx_selection_bounds(ix);
     }
 
     free(cands);
