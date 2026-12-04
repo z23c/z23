@@ -105,8 +105,8 @@ bool rpc_http_queue_admit(struct rpc_conn conn)
 
     if (reclaimed > 0) {
         fprintf(stderr,  // obs-ok:helper-context-logged
-                "RPC server: admission queue was full; reclaimed %zu "
-                "abandoned connection(s)\n", reclaimed);
+                "RPC server: the connection queue was full; cleared %zu "
+                "closed or expired connection(s) to make room for new requests\n", reclaimed);
     }
     return admitted;
 }

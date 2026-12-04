@@ -126,7 +126,7 @@ bool async_queue_add_worker(struct async_rpc_queue *q)
             started = true;
             thread_liveness_register(&g_async_rpc_liveness, "zcl_async_rpc", 0, 0);
         } else {
-            perror("async_queue_add_worker: thread_registry_spawn");
+            perror("RPC server: could not start a background worker; check available system resources");
         }
     }
     zcl_mutex_unlock(&q->lock);

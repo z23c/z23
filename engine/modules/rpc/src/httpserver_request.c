@@ -360,7 +360,8 @@ static bool http_post_framing_valid(struct rpc_conn *conn,
     char errbuf[256];
     size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
         RPC_INVALID_REQUEST,
-        invalid ? "Invalid request framing" : "Request body too large",
+        invalid ? "Cannot read this request: check the Content-Length header and send without Transfer-Encoding"
+                : "Request body is too large; send a smaller request",
         NULL, NULL);
     rpc_conn_send_response(conn, invalid ? 400 : 413,
         invalid ? "Bad Request" : "Payload Too Large", errbuf, elen);
