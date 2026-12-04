@@ -103,7 +103,7 @@ struct zcl_goal_result zcl_goals_spend_measure(
     struct spend_scan s;
     if (!reg)
         return zcl_goal_make(ZCL_GOAL_UNMEASURED,
-                             "card: pass the live command registry to G11",
+                             "Provide the current command registry, then retry the spend check.",
                              "no command registry was given");
     s = spend_scan_registry(reg);
     if (s.leaves == 0)

@@ -46,7 +46,7 @@ static void gn_rss_note(const struct zcl_objective_value *rss, char *out,
     if (rss->measured)
         (void)snprintf(out, cap, "rss %lld MB", (long long)rss->value);
     else
-        (void)snprintf(out, cap, "rss unmeasured");
+        (void)snprintf(out, cap, "memory use unavailable; check z23 status");
 }
 
 /* Grades the measured lag. Never pass: at most partial, with the evidence

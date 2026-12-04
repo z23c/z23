@@ -32,7 +32,7 @@ static char *taken_read_fixture(const char *path, char *why, size_t cap)
     char *buf;
     size_t got;
     if (!fp) {
-        taken_why(why, cap, "cannot read the worktree list file");
+        taken_why(why, cap, "Cannot open the worktree list file. Check its path and read permissions.");
         return NULL;
     }
     buf = zcl_malloc(TAKEN_TEXT_MAX + 1u, "fleet_objectives_taken");
