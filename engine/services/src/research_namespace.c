@@ -24,12 +24,12 @@ struct zcl_result research_namespace_read(struct research_namespace *out,
     size_t i;
 
     if (!out)
-        return ZCL_ERR(-1, "Missing namespace");
+        return ZCL_ERR(-1, "Cannot read address prefixes: provide an output structure.");
     if (hrp_cap == 0 || hrp_cap > RESEARCH_NAMESPACE_HRP_CAP)
         return ZCL_ERR(-2, "Namespace cap refused");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain)
-        return ZCL_ERR(-3, "Research namespace missing");
+        return ZCL_ERR(-3, "Ironwood address prefixes are unavailable. Check that this build includes the research profile.");
     chain = d->chain;
     for (i = 0; i < RESEARCH_NAMESPACE_HRP_COUNT; i++) {
         size_t n = strlen(chain->bech32HRPs[i]);
@@ -39,7 +39,7 @@ struct zcl_result research_namespace_read(struct research_namespace *out,
     prefix = chain->base58Prefixes[B58_PUBKEY_ADDRESS];
     prefix_len = chain->base58PrefixLengths[B58_PUBKEY_ADDRESS];
     if (prefix_len != RESEARCH_NAMESPACE_PREFIX_LEN)
-        return ZCL_ERR(-5, "Pubkey prefix refused");
+        return ZCL_ERR(-5, "Ironwood public address prefix has an unsupported length. Check the research profile definition.");
     for (i = 0; i < RESEARCH_NAMESPACE_HRP_COUNT; i++) {
         size_t n = strlen(chain->bech32HRPs[i]);
         memcpy(out->hrp[i], chain->bech32HRPs[i], n + 1);

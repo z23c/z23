@@ -14,10 +14,10 @@ struct zcl_result research_listen_read(int *listen_port, size_t *seed_count,
     const char *hrp;
     size_t n;
     if (!listen_port || !seed_count || !payment_hrp)
-        return ZCL_ERR(-1, "Missing listen identity");
+        return ZCL_ERR(-1, "Cannot read listen settings: provide port, seed count, and payment prefix outputs.");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain || !d->base)
-        return ZCL_ERR(-2, "Research listen identity missing");
+        return ZCL_ERR(-2, "Ironwood listen settings are unavailable. Check that this build includes the research profile.");
     hrp = d->chain->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS];
     n = strlen(hrp);
     if (n == 0 || n + 1 > payment_hrp_cap)

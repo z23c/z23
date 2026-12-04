@@ -18,12 +18,12 @@ struct zcl_result research_network_read(char *network_id, size_t network_id_cap,
     size_t n;
 
     if (!network_id || !founders_count)
-        return ZCL_ERR(-1, "Missing network");
+        return ZCL_ERR(-1, "Cannot read network settings: provide network name and founders reward count outputs.");
     if (network_id_cap == 0)
-        return ZCL_ERR(-2, "Network cap refused");
+        return ZCL_ERR(-2, "Cannot copy the network name: provide a nonempty output buffer.");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain)
-        return ZCL_ERR(-3, "Research network missing");
+        return ZCL_ERR(-3, "Ironwood network settings are unavailable. Check that this build includes the research profile.");
     id = d->chain->strNetworkID;
     n = strlen(id);
     if (n == 0 || n + 1 > network_id_cap)
