@@ -38,7 +38,8 @@ static int apply_indexed(zvec *v, const char *op)
         const char *colon;
         if (!parse_index(op + 7, ':', &index, &colon)) goto bad_index;
         if (!zvec_insert(v, index, (void *)(colon + 1))) {
-            fprintf(stderr, "zvec: insert failed\n");
+            fprintf(stderr, "zvec: insert failed\n"
+                    "Use an index from 0 to the current number of items. If it is valid, try fewer items to reduce memory use.\n");
             return 1;
         }
     } else if (strncmp(op, "remove:", 7) == 0) {
@@ -50,7 +51,8 @@ static int apply_indexed(zvec *v, const char *op)
     } else return -1;
     return 0;
 bad_index:
-    fprintf(stderr, "zvec: invalid index\n");
+    fprintf(stderr, "zvec: invalid index\n"
+            "Use a nonnegative whole-number index, starting at 0, such as insert:0:hello or remove:0.\n");
     return 2;
 }
 

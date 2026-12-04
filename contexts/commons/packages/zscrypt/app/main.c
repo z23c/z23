@@ -24,7 +24,10 @@ int main(int argc, char **argv)
     uint8_t dk[32];
 
     if (argc < 2 || argc > 4) {
-        fprintf(stderr, "usage: %s <passphrase> [salt] [N]\n", argv[0]);
+        fprintf(stderr, "usage: %s <passphrase> [salt] [N]\n"
+                "Create a scrypt hash from a passphrase; quote text containing spaces.\n"
+                "The default salt is 'zscrypt'. N controls the work required and defaults to 16384.\n"
+                "Choose a power of two greater than 1 for N, such as 16384.\n", argv[0]);
         return 2;
     }
     const char *salt = argc > 2 ? argv[2] : "zscrypt";
@@ -37,7 +40,8 @@ int main(int argc, char **argv)
     int rc = zscrypt(argv[1], strlen(argv[1]), salt, strlen(salt),
                      n, 8, 1, dk, sizeof dk);
     if (rc != 0) {
-        fprintf(stderr, "scrypt failed (%d)\n", rc);
+        fprintf(stderr, "scrypt failed (%d)\n"
+                "Check that N is a power of two greater than 1 and fits available memory; try 16384.\n", rc);
         return 1;
     }
     for (size_t i = 0; i < sizeof dk; i++)

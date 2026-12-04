@@ -44,17 +44,22 @@ static int parse_options(int argc, char **argv, uint64_t *counter,
 int main(int argc, char **argv)
 {
     if (argc < 3 || argc > 5) {
-        fprintf(stderr, "usage: zotp SECRET COUNTER [COUNT [DIGITS]]\n");
+        fprintf(stderr, "usage: zotp SECRET COUNTER [COUNT [DIGITS]]\n"
+                "Print one-time codes from a text secret and a starting counter.\n"
+                "Use nonnegative whole numbers; COUNT defaults to 1 and DIGITS to 6.\n"
+                "Example: zotp example-secret 0 3 6\n");
         return 2;
     }
     uint64_t counter;
     unsigned count, digits;
     if (!parse_options(argc, argv, &counter, &count, &digits)) {
-        fprintf(stderr, "zotp: invalid decimal counter/count or digits (6..9)\n");
+        fprintf(stderr, "zotp: invalid decimal counter/count or digits (6..9)\n"
+                "Use nonnegative whole numbers for COUNTER and COUNT, and 6 to 9 for DIGITS.\n");
         return 2;
     }
     if (count > 0 && (uint64_t)(count - 1) > UINT64_MAX - counter) {
-        fprintf(stderr, "zotp: counter range exceeds UINT64_MAX\n");
+        fprintf(stderr, "zotp: counter range exceeds UINT64_MAX\n"
+                "Use a smaller starting counter or request fewer codes.\n");
         return 2;
     }
 
