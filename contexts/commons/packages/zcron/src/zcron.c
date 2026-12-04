@@ -194,7 +194,7 @@ static int parse_field(parser *ps, int lo, int hi, unsigned bit_base,
 
 static int field_separator(parser *ps) {
   if (ps->p >= ps->end || (*ps->p != ' ' && *ps->p != '\t')) {
-    perr(ps, "expected whitespace between fields");
+    perr(ps, "Separate schedule fields with a space or tab.");
     return 0;
   }
   return 1;

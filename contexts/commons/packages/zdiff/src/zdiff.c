@@ -144,9 +144,9 @@ zdiff_status zdiff_texts(const char *old_text, size_t old_len,
 const char *zdiff_status_name(zdiff_status st) {
   switch (st) {
   case ZDIFF_OK: return "ok";
-  case ZDIFF_ARG: return "arg";
+  case ZDIFF_ARG: return "Required comparison data is missing.";
   case ZDIFF_BOUND: return "bound";
-  case ZDIFF_SPACE: return "space";
+  case ZDIFF_SPACE: return "There is not enough buffer space to compare these texts.";
   }
-  return "unknown";
+  return "The text comparison could not be completed: unknown error.";
 }

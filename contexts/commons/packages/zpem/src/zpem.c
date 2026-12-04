@@ -234,12 +234,12 @@ const char *zpem_err_str(zpem_err e)
 {
     switch (e) {
     case ZPEM_OK: return "ok";
-    case ZPEM_ERR_ARG: return "null argument";
-    case ZPEM_ERR_RANGE: return "size out of range";
-    case ZPEM_ERR_CAP: return "buffer too small";
-    case ZPEM_ERR_FORMAT: return "malformed or truncated PEM";
-    case ZPEM_ERR_LABEL: return "illegal label";
-    case ZPEM_ERR_BASE64: return "invalid base64 body";
+    case ZPEM_ERR_ARG: return "Required PEM input or output storage is missing.";
+    case ZPEM_ERR_RANGE: return "The PEM label or data is too large to process.";
+    case ZPEM_ERR_CAP: return "There is not enough buffer space for the PEM data.";
+    case ZPEM_ERR_FORMAT: return "The PEM data is incomplete or incorrectly formatted.";
+    case ZPEM_ERR_LABEL: return "The PEM label contains characters or spacing that are not allowed.";
+    case ZPEM_ERR_BASE64: return "The PEM body is not valid Base64 data.";
     }
-    return "unknown error";
+    return "The PEM operation could not be completed: unknown error.";
 }
