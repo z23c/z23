@@ -216,7 +216,7 @@ static void board_refusal_log(enum boot_fleet_board_stage stage,
                               const char *why)
 {
     char line[512];
-    LOG_WARN("fleet.board", "fleet pull refused: %s",
+    LOG_WARN("fleet.board", "Could not retrieve shared board updates: %s",
              boot_fleet_board_stage_line(stage, why, line, sizeof line));
 }
 

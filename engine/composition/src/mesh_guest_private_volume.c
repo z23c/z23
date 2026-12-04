@@ -7,7 +7,7 @@
 static bool volume_refuse(struct zcl_machine_private_volume *v, const char *phase)
 {
     if (v != NULL) v->failed = true;
-    LOG_WARN("machine.volume", "retained private volume refused during %s", phase);
+    LOG_WARN("machine.volume", "Guest disk access stopped (%s). Check that its file is accessible, private, and unchanged before trying again.", phase);
     return false;
 }
 

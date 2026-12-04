@@ -9,7 +9,7 @@
 #define GE_WIRE_BYTES 264u
 static bool ge_refuse(const char *phase)
 {
-    LOG_WARN("guest.enrollment", "public enrollment refused during %s", phase);
+    LOG_WARN("guest.enrollment", "Guest setup could not be verified (%s). Check the saved guest setup record and launch settings before trying again.", phase);
     return false;
 }
 static bool ge_nonzero(const uint8_t bytes[32])
