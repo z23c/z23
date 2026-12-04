@@ -11,7 +11,8 @@
 static int finish_output(int written)
 {
     if (written < 0 || fflush(stdout) != 0 || ferror(stdout)) {
-        fputs("zmd5: output write failed\n", stderr);
+        fputs("zmd5: output write failed\n"
+              "Check that the output file or receiving program can accept the hashes, then try again.\n", stderr);
         return 1;
     }
     return 0;
@@ -38,7 +39,8 @@ int main(int argc, char **argv)
     if (argc < 2) {
         char hex[ZMD5_HEX_LEN + 1];
         if (digest_stream(stdin, hex) != 0) {
-            fprintf(stderr, "zmd5: error reading stdin\n");
+            fprintf(stderr, "zmd5: error reading stdin\n"
+                            "Check that the input file or sending program can be read, then try again.\n");
             return 1;
         }
         return finish_output(printf("%s\n", hex));
@@ -47,13 +49,15 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         FILE *f = fopen(argv[i], "rb");
         if (!f) {
-            fprintf(stderr, "zmd5: cannot open %s\n", argv[i]);
+            fprintf(stderr, "zmd5: cannot open %s\n"
+                            "Check the file path and read permissions, then try again.\n", argv[i]);
             rc = 1;
             continue;
         }
         char hex[ZMD5_HEX_LEN + 1];
         if (digest_stream(f, hex) != 0) {
-            fprintf(stderr, "zmd5: error reading %s\n", argv[i]);
+            fprintf(stderr, "zmd5: error reading %s\n"
+                            "Check that this is a readable file, then try again.\n", argv[i]);
             rc = 1;
         } else {
             rc |= finish_output(printf("%s  %s\n", hex, argv[i]));
