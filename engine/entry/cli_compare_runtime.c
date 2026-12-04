@@ -42,6 +42,7 @@ bool cli_compare_scope_begin(void *context)
 
 bool cli_compare_scope_end(void *context)
 {
+    if (!context) return false;
 #if !defined(_WIN32)
     struct cli_compare_signals *s = context;
     if (!s->acquired) return true;
@@ -70,7 +71,7 @@ bool cli_compare_reserve(void *context, unsigned count,
     struct cli_compare_signals *s = context;
     if (!slots) return false;
     *slots = NULL;
-    if (!s->acquired || s->reserved || count != ZCL_COMMAND_CLEANUP_SLOTS_MAX) return false;
+    if (!s || !s->acquired || s->reserved || count != ZCL_COMMAND_CLEANUP_SLOTS_MAX) return false;
     s->reserved = true; *slots = s->slots; return true;
 #else
     (void)context; (void)count;
@@ -81,6 +82,7 @@ bool cli_compare_reserve(void *context, unsigned count,
 
 bool cli_compare_cleanup(void *context)
 {
+    if (!context) return false;
 #if !defined(_WIN32)
     struct cli_compare_signals *s = context; bool ok = true;
     for (unsigned i = 0; i < ZCL_COMMAND_CLEANUP_SLOTS_MAX; i++) {

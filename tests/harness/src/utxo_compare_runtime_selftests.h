@@ -333,9 +333,28 @@ static bool ucrt_isolated_case(unsigned mode, enum ucrt_fault_kind kind, unsigne
     int status = 0; bool reaped = ucrt_finish_child(child, &status);
     return reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+static bool ucrt_null_context_case(void)
+{
+    struct cli_compare_signals state = {0};
+    struct zcl_command_cleanup_slot *slots = state.slots;
+    bool reserved = ucrt_reserve(NULL, ZCL_COMMAND_CLEANUP_SLOTS_MAX, &slots);
+    return !reserved && !slots && !ucrt_scope_begin(NULL) &&
+           !ucrt_scope_end(NULL) && !ucrt_cleanup(NULL);
+}
+static bool ucrt_invalid_reserve_case(void)
+{
+    struct cli_compare_signals state = {0};
+    state.acquired = true;
+    struct zcl_command_cleanup_slot *slots = state.slots;
+    bool reserved = ucrt_reserve(&state, 0, &slots);
+    bool missing_output = ucrt_reserve(&state, ZCL_COMMAND_CLEANUP_SLOTS_MAX, NULL);
+    return !reserved && !missing_output && !slots && !state.reserved;
+}
 static int csi_compare_runtime_cases(void)
 {
     int failures = 0;
+    CSI_CHECK("standalone callbacks refuse NULL contexts", ucrt_null_context_case());
+    CSI_CHECK("standalone reserve refuses zero count and NULL output without mutation", ucrt_invalid_reserve_case());
     CSI_CHECK("standalone actual scope observes real SIGINT and restores inherited state", ucrt_signal_case(SIGINT));
     CSI_CHECK("standalone actual scope observes real SIGTERM and restores inherited state", ucrt_signal_case(SIGTERM));
     const enum ucrt_fault_kind begin_kind[] = {UCRT_MASK, UCRT_ACTION, UCRT_ACTION, UCRT_MASK};
