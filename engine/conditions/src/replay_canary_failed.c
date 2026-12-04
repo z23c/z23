@@ -27,7 +27,10 @@ static enum condition_remedy_result remedy_replay_canary_failed(void)
 #endif
 
     LOG_WARN("condition", "[condition:replay_canary_failed] %d FAIL "
-             "sentinel(s): %s action=operator_escalation",
+             "sentinel(s): %s action=operator_escalation; "
+             "A chain replay check failed and needs operator attention. "
+             "Review the check results above and rerun the failed check after "
+             "addressing the cause. Only a passing result clears this warning.",
              fails, detail[0] ? detail : "-");
 
     /* A replay-canary FAIL means the binary could not honestly re-derive the

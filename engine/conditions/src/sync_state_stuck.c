@@ -52,7 +52,12 @@ static enum condition_remedy_result remedy_sync_state_stuck(void)
     enum sync_state state = (enum sync_state)atomic_load(&g_state_at_detect);
     struct connman *cm = sync_monitor_connman();
     int peer_max = cm ? connman_max_peer_height(cm) : -1;
-    LOG_WARN("condition", "[condition:sync_state_stuck] state=%s age=%llds height=%d " "peer_max=%d action=kick_fsm", sync_state_name(state), (long long)atomic_load(&g_age_at_detect), atomic_load(&g_height_at_detect), peer_max);
+    LOG_WARN("condition", "[condition:sync_state_stuck] state=%s age=%llds height=%d "
+             "peer_max=%d action=kick_fsm; Sync has stayed in the same stage "
+             "for at least 10 minutes. Trying header download again. "
+             "If this continues, check peer connections and recent sync warnings.",
+             sync_state_name(state), (long long)atomic_load(&g_age_at_detect),
+             atomic_load(&g_height_at_detect), peer_max);
     event_emitf(EV_TIP_STALE, 0, "state=%s since=%lld our_h=%d peer_max=%d",
                 sync_state_name(state), (long long)atomic_load(&g_age_at_detect),
                 atomic_load(&g_height_at_detect), peer_max);

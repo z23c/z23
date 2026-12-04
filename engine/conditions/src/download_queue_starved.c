@@ -117,7 +117,13 @@ static bool detect_download_queue_starved(void)
 
 static enum condition_remedy_result remedy_download_queue_starved(void)
 {
-    LOG_WARN("condition", "[condition:download_queue_starved] in_flight=%llu queued=%llu " "age=%llds action=kick_refill", (unsigned long long)atomic_load(&g_inflight_at_detect), (unsigned long long)atomic_load(&g_queued_at_detect), (long long)atomic_load(&g_age_at_detect));
+    LOG_WARN("condition", "[condition:download_queue_starved] in_flight=%llu queued=%llu "
+             "age=%llds action=kick_refill; Too few block downloads are active "
+             "while work is waiting. Asking sync to request more blocks. "
+             "If this continues, check peer connections and recent download warnings.",
+             (unsigned long long)atomic_load(&g_inflight_at_detect),
+             (unsigned long long)atomic_load(&g_queued_at_detect),
+             (long long)atomic_load(&g_age_at_detect));
     sync_monitor_kick_local_sync("condition:download_queue_starved");
 #ifdef ZCL_TESTING
     atomic_fetch_add(&g_test_remedy_calls, 1);
