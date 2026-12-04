@@ -5,7 +5,9 @@
 #include "vcs/zcode_benchmark_receipt.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
 #include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/signed_evidence.h"
 
 #include <string.h>
@@ -478,4 +480,201 @@ bool vcs_zcode_environment_policy_v1_accepts(
                sizeof(policy->required_timer_source)) != 0)
         return false;
     return true;
+}
+
+/* ── authenticated benchmark observations ──────────────────────────── */
+
+static const uint8_t benchmark_pq_magic[8] = {'Z','C','B','R','P','Q','1','\n'};
+static_assert(ZCODE_BENCHMARK_RECEIPT_PQ_ALG == ZCL_SLHDSA_ENV_SHAKE_192S);
+static_assert(ZCODE_BENCHMARK_RECEIPT_PQ_WIRE_BYTES ==
+    ZCODE_BENCHMARK_RECEIPT_PQ_PREFIX_BYTES +
+    ZCODE_BENCHMARK_RECEIPT_PQ_SIGNATURE_BYTES);
+
+struct benchmark_pq_range {
+    const void *data;
+    size_t size;
+};
+
+static bool benchmark_pq_disjoint(const struct benchmark_pq_range *ranges,
+                                  size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)ranges[i].data;
+        if (ranges[i].size && ranges[i].size - 1 > UINTPTR_MAX - a)
+            return false;
+        for (size_t j = i + 1; j < count; ++j) {
+            uintptr_t b = (uintptr_t)ranges[j].data;
+            if (!ranges[i].size || !ranges[j].size) continue;
+            if (a <= b ? b - a < ranges[i].size : a - b < ranges[j].size)
+                return false;
+        }
+    }
+    return true;
+}
+
+/* A triple has at least three nonempty lowercase alphanumeric/underscore
+ * components, single hyphen separators, a NUL and a zero tail. */
+static bool benchmark_pq_triple(const char triple[64])
+{
+    bool component = false;
+    size_t hyphens = 0;
+    size_t i = 0;
+    for (; i < 64 && triple[i]; ++i) {
+        unsigned char c = (unsigned char)triple[i];
+        if (c == '-') {
+            if (!component) return false;
+            component = false;
+            ++hyphens;
+        } else {
+            if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789_", c))
+                return false;
+            component = true;
+        }
+    }
+    if (!component || hyphens < 2 || i == 64) return false;
+    return !zcl_bytes_any_set((const uint8_t *)triple + i, 64 - i);
+}
+
+static bool benchmark_pq_valid(const struct zcode_benchmark_receipt_pq *r)
+{
+    if (!r) return false;
+    if (!root_nonzero(r->candidate_root) || !root_nonzero(r->artifact_root) ||
+        !root_nonzero(r->suite_root)) return false;
+    if (!zcl_bytes_any_set(r->runner_pk, sizeof r->runner_pk)) return false;
+    if (!r->sample_count || !r->median_ns || !r->p99_ns) return false;
+    if (r->median_ns > r->p99_ns) return false;
+    if (r->metric_flags & ~ZCODE_BENCHMARK_RECEIPT_PQ_METRIC_KNOWN_MASK)
+        return false;
+    return benchmark_pq_triple(r->target_triple);
+}
+
+static void benchmark_pq_encode(const struct zcode_benchmark_receipt_pq *r,
+                                 uint8_t *wire)
+{
+    size_t off = 0;
+    put_bytes(wire, &off, benchmark_pq_magic, 8);
+    put_u16(wire, &off, ZCODE_BENCHMARK_RECEIPT_PQ_VERSION);
+    put_u16(wire, &off, ZCODE_BENCHMARK_RECEIPT_PQ_ALG);
+    put_bytes(wire, &off, r->candidate_root, 32);
+    put_bytes(wire, &off, r->artifact_root, 32);
+    put_bytes(wire, &off, r->suite_root, 32);
+    put_bytes(wire, &off, r->runner_pk, 48);
+    put_u64(wire, &off, r->recorded_at_unix);
+    zcl_write_u32_le(wire + off, r->sample_count);
+    off += 4;
+    put_u64(wire, &off, r->median_ns);
+    put_u64(wire, &off, r->p99_ns);
+    zcl_write_u32_le(wire + off, r->metric_flags);
+    off += 4;
+    put_bytes(wire, &off, r->target_triple, 64);
+}
+
+static bool benchmark_pq_decode(const uint8_t *wire,
+                                struct zcode_benchmark_receipt_pq *r)
+{
+    if (memcmp(wire, benchmark_pq_magic, 8)) return false;
+    size_t off = 8;
+    if (get_u16(wire, &off) != ZCODE_BENCHMARK_RECEIPT_PQ_VERSION)
+        return false;
+    if (get_u16(wire, &off) != ZCODE_BENCHMARK_RECEIPT_PQ_ALG)
+        return false;
+    get_bytes(wire, &off, r->candidate_root, 32);
+    get_bytes(wire, &off, r->artifact_root, 32);
+    get_bytes(wire, &off, r->suite_root, 32);
+    get_bytes(wire, &off, r->runner_pk, 48);
+    r->recorded_at_unix = get_u64(wire, &off);
+    r->sample_count = zcl_read_u32_le(wire + off);
+    off += 4;
+    r->median_ns = get_u64(wire, &off);
+    r->p99_ns = get_u64(wire, &off);
+    r->metric_flags = zcl_read_u32_le(wire + off);
+    off += 4;
+    get_bytes(wire, &off, r->target_triple, 64);
+    return benchmark_pq_valid(r);
+}
+
+static bool benchmark_pq_authentic(const uint8_t *wire, const uint8_t pk[48])
+{
+    return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_BENCHMARK_RECEIPT_PQ_DOMAIN, wire,
+        ZCODE_BENCHMARK_RECEIPT_PQ_PREFIX_BYTES, pk, 48,
+        wire + ZCODE_BENCHMARK_RECEIPT_PQ_PREFIX_BYTES,
+        ZCODE_BENCHMARK_RECEIPT_PQ_SIGNATURE_BYTES);
+}
+
+static bool benchmark_pq_sign_inputs(
+    const struct zcode_benchmark_receipt_pq *r, const uint8_t *pk,
+    const uint8_t *sk, uint8_t *out, size_t cap, size_t *length)
+{
+    if (!r || !pk || !sk || !out || !length) return false;
+    const struct benchmark_pq_range ranges[] = {
+        {r, sizeof *r}, {pk, 48}, {sk, 96}, {out, cap},
+        {length, sizeof *length}
+    };
+    if (!benchmark_pq_disjoint(ranges, sizeof ranges / sizeof ranges[0]))
+        return false;
+    if (cap < ZCODE_BENCHMARK_RECEIPT_PQ_WIRE_BYTES) return false;
+    if (!benchmark_pq_valid(r)) return false;
+    return !memcmp(pk, r->runner_pk, 48) && !memcmp(pk, sk + 48, 48);
+}
+
+bool zcode_benchmark_receipt_pq_sign(
+    const struct zcode_benchmark_receipt_pq *receipt,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (!benchmark_pq_sign_inputs(receipt, pk, sk, out, out_cap, out_len))
+        return false;
+    uint8_t wire[ZCODE_BENCHMARK_RECEIPT_PQ_WIRE_BYTES];
+    size_t signature_len = 0;
+    benchmark_pq_encode(receipt, wire);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_BENCHMARK_RECEIPT_PQ_DOMAIN, wire,
+        ZCODE_BENCHMARK_RECEIPT_PQ_PREFIX_BYTES, sk, 96,
+        wire + ZCODE_BENCHMARK_RECEIPT_PQ_PREFIX_BYTES,
+        ZCODE_BENCHMARK_RECEIPT_PQ_SIGNATURE_BYTES, &signature_len);
+    if (ok) ok = signature_len == ZCODE_BENCHMARK_RECEIPT_PQ_SIGNATURE_BYTES;
+    if (ok) ok = benchmark_pq_authentic(wire, pk);
+    if (ok) {
+        memcpy(out, wire, sizeof wire);
+        *out_len = sizeof wire;
+    }
+    memory_cleanse(wire, sizeof wire);
+    return ok;
+}
+
+bool zcode_benchmark_receipt_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_runner_pk[48],
+    struct zcode_benchmark_receipt_pq *out)
+{
+    if (!wire || !out) return false;
+    if (wire_len != ZCODE_BENCHMARK_RECEIPT_PQ_WIRE_BYTES) return false;
+    const struct benchmark_pq_range ranges[] = {
+        {wire, wire_len}, {expected_runner_pk, expected_runner_pk ? 48 : 0},
+        {out, sizeof *out}
+    };
+    if (!benchmark_pq_disjoint(ranges, sizeof ranges / sizeof ranges[0]))
+        return false;
+    struct zcode_benchmark_receipt_pq parsed = {0};
+    bool ok = benchmark_pq_decode(wire, &parsed);
+    if (ok && expected_runner_pk)
+        ok = memcmp(expected_runner_pk, parsed.runner_pk, 48) == 0;
+    if (ok) ok = benchmark_pq_authentic(wire, parsed.runner_pk);
+    if (ok) *out = parsed;
+    memory_cleanse(&parsed, sizeof parsed);
+    return ok;
+}
+
+bool zcode_benchmark_receipt_pq_within_budget(
+    const struct zcode_benchmark_receipt_pq *receipt,
+    const uint8_t expected_candidate_root[32],
+    uint64_t median_budget_ns, uint64_t p99_budget_ns)
+{
+    if (!expected_candidate_root || !benchmark_pq_valid(receipt)) return false;
+    if (!median_budget_ns || !p99_budget_ns) return false;
+    if (memcmp(receipt->candidate_root, expected_candidate_root, 32))
+        return false;
+    return receipt->median_ns <= median_budget_ns &&
+           receipt->p99_ns <= p99_budget_ns;
 }

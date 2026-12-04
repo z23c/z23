@@ -208,4 +208,56 @@ bool vcs_zcode_environment_policy_v1_accepts(
     const struct vcs_zcode_environment_policy_v1 *policy,
     const struct vcs_zcode_hardware_profile_v1 *profile);
 
+/* Authenticated observations, not acceptance decisions. Canonical wire:
+ * "ZCBRPQ1\n" (8), version u16, algorithm u16, candidate/artifact/suite
+ * roots (32 each), runner key (48), recorded_at_unix u64, sample_count u32,
+ * median_ns u64, p99_ns u64, metric_flags u32, target_triple (64), signature
+ * (16224). Integers are LE. The signature covers the complete 252-byte
+ * prefix under the frozen domain. Triple components are nonempty lowercase
+ * ASCII alphanumeric/underscore strings separated by single hyphens (at
+ * least two),
+ * followed by a NUL and zero tail. */
+#define ZCODE_BENCHMARK_RECEIPT_PQ_VERSION 1u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_ALG 1u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_PREFIX_BYTES 252u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_WIRE_BYTES 16476u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_DOMAIN "z23.zcode.benchmark_receipt.pq.v1"
+/* Optional metric annotations; unknown bits are never accepted. */
+#define ZCODE_BENCHMARK_RECEIPT_PQ_METRIC_MEDIAN 1u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_METRIC_P99 2u
+#define ZCODE_BENCHMARK_RECEIPT_PQ_METRIC_KNOWN_MASK 3u
+
+struct zcode_benchmark_receipt_pq {
+    uint8_t candidate_root[32];
+    uint8_t artifact_root[32];
+    uint8_t suite_root[32];
+    uint8_t runner_pk[48];
+    uint64_t recorded_at_unix;
+    uint32_t sample_count;
+    uint64_t median_ns;
+    uint64_t p99_ns;
+    uint32_t metric_flags;
+    char target_triple[64];
+};
+
+/* All five pointer argument ranges must be pairwise disjoint, including the entire
+ * out_cap range. Outputs are untouched on failure. Keys are SHAKE-192s. */
+bool zcode_benchmark_receipt_pq_sign(
+    const struct zcode_benchmark_receipt_pq *receipt,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out,
+    size_t out_cap, size_t *out_len);
+/* Optional pin; all three ranges must be pairwise disjoint. Exact wire length
+ * is required. out is untouched on failure. */
+bool zcode_benchmark_receipt_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_runner_pk[48],
+    struct zcode_benchmark_receipt_pq *out);
+/* Use only a receipt obtained from successful verification. Zero budgets
+ * fail closed; both positive inclusive limits and candidate must match. */
+bool zcode_benchmark_receipt_pq_within_budget(
+    const struct zcode_benchmark_receipt_pq *receipt,
+    const uint8_t expected_candidate_root[32],
+    uint64_t median_budget_ns, uint64_t p99_budget_ns);
+
 #endif /* ZCL_VCS_ZCODE_BENCHMARK_RECEIPT_H */

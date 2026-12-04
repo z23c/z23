@@ -43,6 +43,9 @@
 #include "test/test_core.h"
 
 #include "base/hex.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "models/database.h"
 #include "platform/os_sandbox.h"
 #include "services/zcode_benchmark_executor.h"
@@ -62,6 +65,333 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* The PQ codec is portable; exercise it even where execution is refused. */
+#define ZBPQ_BYTES 16476u
+#define ZBPQ_PREFIX 252u
+#define ZBPQ_EXPECT(expr) do { if (!(expr)) { \
+    fprintf(stderr, "benchmark PQ line %d: %s\n", __LINE__, #expr); return false; \
+} } while (0)
+
+static void zbpq_fixture(struct zcode_benchmark_receipt_pq *r, const uint8_t *pk)
+{
+    memset(r, 0, sizeof(*r));
+    memset(r->candidate_root, 1, 32);
+    memset(r->artifact_root, 2, 32);
+    memset(r->suite_root, 3, 32);
+    memcpy(r->runner_pk, pk, 48);
+    r->recorded_at_unix = 1234;
+    r->sample_count = 16;
+    r->median_ns = 100;
+    r->p99_ns = 200;
+    r->metric_flags = ZCODE_BENCHMARK_RECEIPT_PQ_METRIC_KNOWN_MASK;
+    memcpy(r->target_triple, "x86_64-unknown-linux-gnu", 24);
+}
+
+static bool zbpq_refused(const uint8_t *wire, size_t len, const uint8_t *pin)
+{
+    struct zcode_benchmark_receipt_pq out, before;
+    memset(&out, 0xa5, sizeof(out));
+    memcpy(&before, &out, sizeof(out));
+    return !zcode_benchmark_receipt_pq_verify(wire, len, pin, &out) &&
+           memcmp(&out, &before, sizeof(out)) == 0;
+}
+
+static bool zbpq_wire_refusals(uint8_t *wire, const uint8_t *pk)
+{
+    /* Every prefix byte belongs to a signed field; every signature segment
+     * is covered without requiring thousands of expensive verifications. */
+    static const size_t positions[] = {
+        0, 7, 8, 9, 10, 11, 12, 43, 44, 75, 76, 107, 108, 155,
+        156, 163, 164, 167, 168, 175, 176, 183, 184, 187, 188, 211,
+        212, 251, 252, 276, 1024, 8192, ZBPQ_BYTES - 1
+    };
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); ++i) {
+        wire[positions[i]] ^= 1;
+        ZBPQ_EXPECT(zbpq_refused(wire, ZBPQ_BYTES, pk));
+        wire[positions[i]] ^= 1;
+    }
+    static const size_t lengths[] = {0, 1, 8, 12, 251, 252, 253, ZBPQ_BYTES - 1,
+                                   ZBPQ_BYTES + 1};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i)
+        ZBPQ_EXPECT(zbpq_refused(wire, lengths[i], pk));
+    uint8_t wrong[48];
+    memcpy(wrong, pk, sizeof(wrong));
+    wrong[0] ^= 1;
+    ZBPQ_EXPECT(zbpq_refused(wire, ZBPQ_BYTES, wrong));
+    ZBPQ_EXPECT(zbpq_refused(NULL, ZBPQ_BYTES, pk));
+    return true;
+}
+
+static void zbpq_invalid_text(struct zcode_benchmark_receipt_pq *r, unsigned variant)
+{
+    static const char *const triples[] = {
+        "X86_64-linux-gnu", "-x86_64-linux-gnu", "x86_64-linux-gnu-",
+        "x86_64--linux-gnu", "x86_64-linux"
+    };
+    switch (variant) {
+    case 0: r->target_triple[0] = '/'; break;
+    case 1: memset(r->target_triple, 'a', sizeof(r->target_triple)); break;
+    case 2: r->target_triple[25] = 'a'; break;
+    case 3: r->target_triple[0] = 0; break;
+    case 4: r->runner_pk[0] ^= 1; break;
+    default:
+        memset(r->target_triple, 0, sizeof(r->target_triple));
+        memcpy(r->target_triple, triples[variant - 5], strlen(triples[variant - 5]));
+        break;
+    }
+}
+
+static bool zbpq_bad_fields(const struct zcode_benchmark_receipt_pq *good,
+                           const uint8_t *pk, const uint8_t *sk)
+{
+    uint8_t wire[ZBPQ_BYTES], before[ZBPQ_BYTES];
+    memset(before, 0xa5, sizeof(before));
+    for (unsigned variant = 0; variant < 18; ++variant) {
+        struct zcode_benchmark_receipt_pq r = *good;
+        switch (variant) {
+        case 0: memset(r.candidate_root, 0, 32); break;
+        case 1: memset(r.artifact_root, 0, 32); break;
+        case 2: memset(r.suite_root, 0, 32); break;
+        case 3: memset(r.runner_pk, 0, 48); break;
+        case 4: r.sample_count = 0; break;
+        case 5: r.median_ns = 0; break;
+        case 6: r.p99_ns = r.median_ns - 1; break;
+        case 7: r.metric_flags = UINT32_MAX; break;
+        default: zbpq_invalid_text(&r, variant - 8); break;
+        }
+        memcpy(wire, before, sizeof(wire));
+        size_t n = 99;
+        ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(&r, pk, sk, wire, sizeof(wire), &n));
+        ZBPQ_EXPECT(n == 99 && !memcmp(wire, before, sizeof(wire)));
+    }
+    return true;
+}
+
+static bool zbpq_budget(const struct zcode_benchmark_receipt_pq *good)
+{
+    struct zcode_benchmark_receipt_pq r = *good;
+    uint8_t wrong[32] = {9};
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_within_budget(&r, r.candidate_root, 100, 200));
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_within_budget(&r, r.candidate_root, UINT64_MAX, UINT64_MAX));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_within_budget(&r, r.candidate_root, 99, 200));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_within_budget(&r, r.candidate_root, 100, 199));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_within_budget(&r, wrong, 100, 200));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_within_budget(NULL, wrong, 100, 200));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_within_budget(&r, NULL, 100, 200));
+    r.sample_count = 0;
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_within_budget(&r, r.candidate_root, 100, 200));
+    return true;
+}
+
+/* Five nonempty ranges: receipt, pk, sk, full output capacity, length.
+ * Relocate each pair into one aligned arena; refusal must preserve it all. */
+static bool zbpq_sign_aliases(const struct zcode_benchmark_receipt_pq *r,
+                             const uint8_t *pk, const uint8_t *sk)
+{
+    static_assert(sizeof(struct zcode_benchmark_receipt_pq) <= 256);
+    union { max_align_t align; uint8_t bytes[18000]; } arena, before;
+    static const size_t offsets[][5] = {
+        {0, 96, 576, 1024, 17600}, /* receipt / pk */
+        {0, 512, 0, 1024, 17600}, /* receipt / sk (roots are valid key bytes) */
+        {0, 17600, 17664, 0, 17984}, /* receipt / output */
+        {0, 512, 576, 1024, 144}, /* receipt / length (recorded_at) */
+        {0, 624, 576, 1024, 17600}, /* pk / sk public tail */
+        {17600, 0, 17856, 0, 17984}, /* pk / output */
+        {0, 512, 576, 1024, 512}, /* pk / length */
+        {17600, 17856, 0, 0, 17984}, /* sk / output */
+        {0, 512, 576, 1024, 576}, /* sk / length */
+        {17600, 17856, 17904, 0, 0} /* output / length */
+    };
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        memset(arena.bytes, 0xa5, sizeof(arena.bytes));
+        memcpy(arena.bytes + offsets[i][0], r, sizeof(*r));
+        memcpy(arena.bytes + offsets[i][2], sk, 96);
+        memcpy(arena.bytes + offsets[i][1], pk, 48);
+        memcpy(&before, &arena, sizeof(arena));
+        bool accepted = zcode_benchmark_receipt_pq_sign(
+            (const struct zcode_benchmark_receipt_pq *)(arena.bytes + offsets[i][0]),
+            arena.bytes + offsets[i][1], arena.bytes + offsets[i][2],
+            arena.bytes + offsets[i][3], ZBPQ_BYTES,
+            (size_t *)(arena.bytes + offsets[i][4]));
+        bool untouched = memcmp(&arena, &before, sizeof(arena)) == 0;
+        memory_cleanse(&arena, sizeof(arena));
+        memory_cleanse(&before, sizeof(before));
+        ZBPQ_EXPECT(!accepted && untouched);
+    }
+    /* An input just past the wire still intersects advertised capacity. */
+    memcpy(arena.bytes + ZBPQ_BYTES, pk, 48);
+    size_t n = 77;
+    memcpy(&before, &arena, sizeof(arena));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, arena.bytes + ZBPQ_BYTES,
+        sk, arena.bytes, sizeof(arena.bytes), &n));
+    ZBPQ_EXPECT(n == 77 && !memcmp(&arena, &before, sizeof(arena)));
+    return true;
+}
+
+static bool zbpq_verify_aliases(uint8_t *wire, const uint8_t *pk)
+{
+    struct zcode_benchmark_receipt_pq out, before;
+    uint8_t saved[ZBPQ_BYTES];
+    memcpy(saved, wire, sizeof(saved));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_verify(wire, ZBPQ_BYTES, pk,
+        (struct zcode_benchmark_receipt_pq *)wire));
+    ZBPQ_EXPECT(!memcmp(saved, wire, sizeof(saved)));
+    memset(&out, 0xa5, sizeof(out));
+    memcpy(&out, pk, 48);
+    memcpy(&before, &out, sizeof(out));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_verify(wire, ZBPQ_BYTES,
+        (const uint8_t *)&out, &out));
+    ZBPQ_EXPECT(!memcmp(&out, &before, sizeof(out)));
+    ZBPQ_EXPECT(zbpq_refused(wire, ZBPQ_BYTES, wire + 108));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_verify(wire, ZBPQ_BYTES, pk, NULL));
+    return true;
+}
+
+static bool zbpq_sign_bounds(const struct zcode_benchmark_receipt_pq *r,
+                            const uint8_t *pk, const uint8_t *sk)
+{
+    uint8_t wire[ZBPQ_BYTES], before[ZBPQ_BYTES];
+    memset(wire, 0xa5, sizeof(wire));
+    memcpy(before, wire, sizeof(wire));
+    size_t n = 77;
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, pk, sk, wire, sizeof(wire) - 1, &n));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(NULL, pk, sk, wire, sizeof(wire), &n));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, NULL, sk, wire, sizeof(wire), &n));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, pk, NULL, wire, sizeof(wire), &n));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, pk, sk, NULL, sizeof(wire), &n));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, pk, sk, wire, sizeof(wire), NULL));
+    ZBPQ_EXPECT(!zcode_benchmark_receipt_pq_sign(r, pk, sk, wire, SIZE_MAX, &n));
+    ZBPQ_EXPECT(n == 77 && !memcmp(wire, before, sizeof(wire)));
+    return true;
+}
+
+static bool zbpq_signed_invalid(const uint8_t *good, const uint8_t *pk,
+                                const uint8_t *sk)
+{
+    static const struct { size_t at, count; uint8_t value; } cases[] = {
+        {12, 32, 0}, {44, 32, 0}, {76, 32, 0}, {108, 48, 0},
+        {164, 4, 0}, {168, 8, 0}, {176, 8, 0}, {187, 1, 0x80},
+        {188, 1, '/'}, {213, 1, 'x'}
+    };
+    uint8_t wire[ZBPQ_BYTES];
+    static const char domain[] = ZCODE_BENCHMARK_RECEIPT_PQ_DOMAIN;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        memcpy(wire, good, sizeof(wire));
+        memset(wire + cases[i].at, cases[i].value, cases[i].count);
+        size_t signature_len = 0;
+        ZBPQ_EXPECT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            domain, wire, ZBPQ_PREFIX, sk, 96, wire + ZBPQ_PREFIX,
+            ZBPQ_BYTES - ZBPQ_PREFIX, &signature_len));
+        ZBPQ_EXPECT(signature_len == ZBPQ_BYTES - ZBPQ_PREFIX);
+        ZBPQ_EXPECT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            domain, wire, ZBPQ_PREFIX, pk, 48, wire + ZBPQ_PREFIX, signature_len));
+        ZBPQ_EXPECT(zbpq_refused(wire, sizeof(wire), NULL));
+    }
+    return true;
+}
+
+static bool zbpq_bad_secret(const struct zcode_benchmark_receipt_pq *r,
+                            const uint8_t *pk, const uint8_t *sk)
+{
+    uint8_t secret[96], wire[ZBPQ_BYTES], before[ZBPQ_BYTES];
+    for (unsigned variant = 0; variant < 2; ++variant) {
+        memcpy(secret, sk, sizeof(secret));
+        secret[variant * 48] ^= 1;
+        memset(wire, 0xa5, sizeof(wire));
+        memcpy(before, wire, sizeof(wire));
+        size_t n = 77;
+        bool signed_ok = zcode_benchmark_receipt_pq_sign(r, pk, secret, wire, sizeof(wire), &n);
+        memory_cleanse(secret, sizeof(secret));
+        ZBPQ_EXPECT(!signed_ok && n == 77 && !memcmp(wire, before, sizeof(wire)));
+    }
+    return true;
+}
+
+static bool zbpq_prefix(const uint8_t *wire, const uint8_t *pk)
+{
+    static const uint8_t header[12] = {'Z','C','B','R','P','Q','1','\n',1,0,1,0};
+    static const uint8_t metrics[32] = {
+        0xd2, 4, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0,
+        100, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0
+    };
+    ZBPQ_EXPECT(!memcmp(wire, header, sizeof(header)));
+    for (size_t i = 0; i < 96; ++i)
+        ZBPQ_EXPECT(wire[12 + i] == i / 32 + 1);
+    ZBPQ_EXPECT(!memcmp(wire + 108, pk, 48));
+    ZBPQ_EXPECT(!memcmp(wire + 156, metrics, sizeof(metrics)));
+    ZBPQ_EXPECT(!memcmp(wire + 188, "x86_64-unknown-linux-gnu", 24));
+    for (size_t i = 212; i < 252; ++i)
+        ZBPQ_EXPECT(wire[i] == 0);
+    return true;
+}
+
+static bool zbpq_three_component(const uint8_t *pk, const uint8_t *sk)
+{
+    struct zcode_benchmark_receipt_pq r, out;
+    uint8_t wire[ZBPQ_BYTES];
+    size_t n = 0;
+    zbpq_fixture(&r, pk);
+    memset(r.target_triple, 0, sizeof(r.target_triple));
+    memcpy(r.target_triple, "x86_64-linux-gnu", sizeof("x86_64-linux-gnu"));
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_sign(&r, pk, sk, wire, sizeof(wire), &n));
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_verify(wire, n, pk, &out));
+    ZBPQ_EXPECT(!strcmp(out.target_triple, "x86_64-linux-gnu"));
+    return true;
+}
+
+static bool zbpq_roundtrip(const uint8_t *sk)
+{
+    struct zcode_benchmark_receipt_pq r, out;
+    uint8_t wire[ZBPQ_BYTES + 1], repeat[ZBPQ_BYTES];
+    size_t n = 0, m = 0;
+    uint8_t pk[48];
+    memcpy(pk, sk + 48, sizeof(pk));
+    zbpq_fixture(&r, pk);
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_sign(&r, pk, sk, wire, ZBPQ_BYTES, &n));
+    ZBPQ_EXPECT(n == ZBPQ_BYTES);
+    ZBPQ_EXPECT(zbpq_prefix(wire, pk));
+    ZBPQ_EXPECT(zbpq_three_component(pk, sk));
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_verify(wire, n, pk, &out));
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_sign(&out, pk, sk, repeat, sizeof(repeat), &m));
+    ZBPQ_EXPECT(m == n && !memcmp(wire, repeat, n));
+    ZBPQ_EXPECT(zcode_benchmark_receipt_pq_verify(wire, n, NULL, &out));
+    ZBPQ_EXPECT(zbpq_wire_refusals(wire, pk));
+    ZBPQ_EXPECT(zbpq_bad_fields(&r, pk, sk));
+    ZBPQ_EXPECT(zbpq_sign_aliases(&r, pk, sk));
+    ZBPQ_EXPECT(zbpq_sign_bounds(&r, pk, sk));
+    ZBPQ_EXPECT(zbpq_verify_aliases(wire, pk));
+    ZBPQ_EXPECT(zbpq_budget(&out));
+    ZBPQ_EXPECT(zbpq_signed_invalid(wire, pk, sk));
+    ZBPQ_EXPECT(zbpq_bad_secret(&r, pk, sk));
+    static const char wrong_domain[] = "z23.zcode.benchmark_receipt.pq.v0";
+    size_t signature_len = 0;
+    ZBPQ_EXPECT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        wrong_domain, wire, ZBPQ_PREFIX, sk, 96, wire + ZBPQ_PREFIX,
+        ZBPQ_BYTES - ZBPQ_PREFIX, &signature_len));
+    ZBPQ_EXPECT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        wrong_domain, wire, ZBPQ_PREFIX, pk, 48, wire + ZBPQ_PREFIX, signature_len));
+    ZBPQ_EXPECT(zbpq_refused(wire, n, pk));
+    return true;
+}
+
+static int test_zbpq_receipts(void)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0};
+    TEST("zcode benchmark: portable FIPS205 PQ receipt boundaries") {
+        ASSERT(zcl_hex_decode_lower(
+            "8732621860e9a6e1887be55f7af692b98eb4c10b2599f94a"
+            "d5cc9d6470d8b21136158e8b1710f1fbe03eced37ed4ac68"
+            "53fc64d46d7e1653ebbb36ed5fbc12c6e7cef3cb756482c8"
+            "c620452e864e8497e1b38a7b04449219acd9e4393f9c88ef", sk, sizeof(sk)));
+        ASSERT(zbpq_roundtrip(sk));
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
 #if !defined(_WIN32)
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -1529,5 +1859,5 @@ static int test_zcode_benchmark_exec_platform_arm(void)
 
 int test_zcode_benchmark_exec(void)
 {
-    return test_zcode_benchmark_exec_platform_arm();
+    return test_zbpq_receipts() + test_zcode_benchmark_exec_platform_arm();
 }
