@@ -417,7 +417,7 @@ static int format_default_data_dir(const char *home, char *out, size_t out_size)
     static_assert(sizeof(folder) == sizeof(symbol), "Windows folder symbol width");
     memcpy(&folder, &symbol, sizeof(folder));
     if (!folder)
-        fprintf(stderr, "util: Windows roaming-folder API unavailable\n");
+        fprintf(stderr, "util: Cannot find the Windows app data folder; using the ZClassic folder in the current directory. Use -datadir to choose a data folder.\n");
     HRESULT status = folder ? folder(NULL, CSIDL_APPDATA, NULL, 0, path) : E_FAIL;
     if (shell) FreeLibrary(shell);
     if (status == S_OK)

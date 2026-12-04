@@ -32,10 +32,9 @@ static struct zcl_result unavailable(const char *mechanism)
 {
 #if defined(_WIN32)
     return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
-                   "%s is unavailable: Windows package/agent execution "
-                   "remains disabled until restricted-token, Job Object, "
-                   "low-integrity, resource-limit, and network-denial "
-                   "sandbox acceptance passes",
+                   "%s is unavailable: running packages and agents on Windows "
+                   "is disabled while safety protections are being verified. "
+                   "Use a supported Linux system for this task.",
                    mechanism);
 #else
     return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,

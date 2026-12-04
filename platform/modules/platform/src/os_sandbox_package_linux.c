@@ -50,7 +50,8 @@ struct zcl_result os_sandbox_package_restrict(
     if (os_sandbox_package_confinement() ==
         OS_SANDBOX_PACKAGE_CONFINEMENT_NONE)
         return ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
-                       "package confinement is unavailable");
+                       "Package safety protections are unavailable on this system. "
+                       "Use a Linux system with Landlock support to run this package safely.");
     return os_sandbox_landlock_restrict(rules, n_rules);
 }
 
