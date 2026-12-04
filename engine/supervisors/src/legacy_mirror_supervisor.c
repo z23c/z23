@@ -132,7 +132,7 @@ bool legacy_mirror_supervisor_start(int cadence_secs)
     atomic_store(&g_legacy_mirror_consecutive_failures, 0);
     atomic_store(&g_legacy_mirror_stall_events, 0);
     if (!supervisor_start())
-        LOG_FAIL("legacy_mirror", "legacy_mirror_supervisor_start failed");
+        LOG_FAIL("legacy_mirror", "legacy_mirror_supervisor_start failed — could not start background monitoring of the optional zclassicd reference node; check earlier errors for the cause");
 
     supervisor_child_id id =
         atomic_load(&g_legacy_mirror_supervisor_id);
@@ -155,7 +155,7 @@ bool legacy_mirror_supervisor_start(int cadence_secs)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_chain_sup, &g_legacy_mirror_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        LOG_FAIL("legacy_mirror", "legacy_mirror_supervisor_register failed");
+        LOG_FAIL("legacy_mirror", "legacy_mirror_supervisor_register failed — could not enable background monitoring of the optional zclassicd reference node; check earlier errors for the cause");
 
     atomic_store(&g_legacy_mirror_supervisor_id, id);
     {

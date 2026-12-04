@@ -124,6 +124,6 @@ void chain_supervisor_register(struct main_state *ms)
     g_coord_esc_id = supervisor_register_in_domain(g_chain_sup,
                                                    &g_coord_esc_contract);
     if (g_coord_esc_id == SUPERVISOR_INVALID_ID) {
-        LOG_WARN("supervisor", "[supervisor] WARN chain.coord_escalation register failed");
+        LOG_WARN("supervisor", "[supervisor] WARN chain.coord_escalation register failed — the sync-stall recovery monitor is unavailable; check earlier warnings for the cause");
     }
 }

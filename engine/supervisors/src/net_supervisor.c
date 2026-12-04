@@ -89,7 +89,7 @@ void net_supervisor_register(struct connman *cm)
     g_peer_floor_id = supervisor_register_in_domain(g_net_sup,
                                                     &g_peer_floor_contract);
     if (g_peer_floor_id == SUPERVISOR_INVALID_ID) {
-        LOG_WARN("supervisor", "[supervisor] WARN net.outbound_floor register failed");
+        LOG_WARN("supervisor", "[supervisor] WARN net.outbound_floor register failed — low peer count monitoring is unavailable; check earlier warnings for the cause");
     }
 }
 
