@@ -67,7 +67,10 @@ static const char *const policy_text =
 
 static int refuse(const char *reason)
 {
-    fprintf(stderr, "fixed_result_launcher_refuse=%s\n", reason);
+    fprintf(stderr, "fixed_result_launcher_refuse=%s\n"
+            "The verification launcher could not continue. Use the code above "
+            "to check the request and the installed verifier configuration "
+            "before trying again.\n", reason);
     return 2;
 }
 

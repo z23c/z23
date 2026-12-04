@@ -23,7 +23,10 @@
 
 static int refuse(const char *why)
 {
-    fprintf(stderr, "fixed_result_signer_refuse=%s\n",
+    fprintf(stderr, "fixed_result_signer_refuse=%s\n"
+            "The signer could not complete this request. Use the code above "
+            "to check the supplied descriptors and installed signer "
+            "configuration before trying again.\n",
             why ? why : ZCL_FRS_WHY_ARGUMENTS);
     return 2;
 }

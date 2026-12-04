@@ -89,7 +89,10 @@ static void on_cancel(int sig)
 
 static int fail(const char *why)
 {
-    fprintf(stderr, "fixed_result_worker_refuse=%s\n", why);
+    fprintf(stderr, "fixed_result_worker_refuse=%s\n"
+            "The compiler worker could not complete this request. Use the code "
+            "above to check the launcher's inputs and compiler setup before "
+            "requesting another verification run.\n", why);
     return 2;
 }
 
