@@ -772,9 +772,10 @@ static void sov_emit_gated(struct json_value *out, bool mint_allowed,
                       export_allowed);
     json_push_kv_bool(&gated, "tip_following_allowed", true);
     json_push_kv_str(&gated, "note",
-                     "tip-following (reducer fold / P2P relay / explorer / "
-                     "wallet viewing) is never gated; mint, wallet spend, "
-                     "and snapshot/bundle export require self_folded");
+                     "You can keep following the chain, relaying blocks, "
+                     "browsing the explorer, and viewing your wallet. "
+                     "Mining, spending, and snapshot or bundle export require "
+                     "locally verified history (self_folded).");
     json_push_kv(out, "gated", &gated);
     json_free(&gated);
 

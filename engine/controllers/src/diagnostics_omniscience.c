@@ -145,7 +145,9 @@ bool omniscience_dump_state_json(struct json_value *out, const char *key)
         json_push_kv_str(out, "snapshot_status", "progress_store_busy");
         json_push_kv_bool(out, "retryable", true);
         json_push_kv_str(out, "verdict", "unknown: progress store busy");
-        diag_push_health(out, false, "unknown: progress store busy");
+        diag_push_health(out, false,
+                         "Progress records are temporarily unavailable, so this "
+                         "health check cannot finish. Try again shortly.");
         return true;
     }
     json_push_kv_bool(out, "snapshot_complete", true);

@@ -36,9 +36,10 @@
  * cure.  These are advisory strings — never a command this process runs. */
 #define SGR_REMEDY_NAME "import_complete_shielded_history"
 #define SGR_REMEDY_SUMMARY \
-    "Import the COMPLETE historical Sprout+Sapling anchor + nullifier set from " \
-    "a co-located zclassicd chainstate, atomically flipping both activation " \
-    "cursors to 0 — clearing the wedge without a from-genesis fold."
+    "Some shielded transaction history is missing. Import the complete " \
+    "Sprout and Sapling verification records (anchors and nullifiers) from " \
+    "a local zclassicd chainstate to resume without replaying from genesis. " \
+    "Start with the copy-prove step on an offline copy, never on a live node."
 #define SGR_REMEDY_COPY_PROVE_STEP \
     "tools/scripts/import-copy-prove.sh --src=$HOME/.zclassic-c23 " \
     "--chainstate-src=$HOME/.zclassic/chainstate"
