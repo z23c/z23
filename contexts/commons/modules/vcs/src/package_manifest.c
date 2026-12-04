@@ -6,6 +6,7 @@
 
 #include "base/log_macros.h"
 #include "base/safe_alloc.h"
+#include "codec/cursor.h"
 #include "sha3/sha3.h"
 
 #include "vcs_priv.h"
@@ -635,6 +636,253 @@ bool vcs_package_verify_file(const struct vcs_package_file *file,
             VCS_PACKAGE_CHUNK_BYTES : remaining;
         if (!vcs_package_verify_chunk(file, i, bytes + off, chunk_len))
             return false;
+    }
+    return true;
+}
+
+/* Recipe locks are bounded values: sorting indices preserves caller order. */
+static const uint8_t recipe_magic[8] = {'Z', '2', '3', 'R', 'C', 'P', '\r', '\n'};
+
+static bool recipe_token_padding_valid(const char *token, size_t len)
+{
+    for (size_t i = len; i <= VCS_RECIPE_TOKEN_MAX; i++) {
+        if (token[i] != '\0')
+            LOG_FAIL("vcs.recipe", "recipe token is not zero padded");
+    }
+    return true;
+}
+
+static bool recipe_token_valid(const char token[VCS_RECIPE_TOKEN_MAX + 1u])
+{
+    size_t len = 0;
+    while (len <= VCS_RECIPE_TOKEN_MAX && token[len] != '\0') {
+        if (!package_path_byte_valid((unsigned char)token[len]))
+            LOG_FAIL("vcs.recipe", "unsafe recipe token byte");
+        if (len > 0 && token[len] == '.' && token[len - 1] == '.')
+            LOG_FAIL("vcs.recipe", "recipe token contains dot-dot");
+        len++;
+    }
+    if (len == 0 || len > VCS_RECIPE_TOKEN_MAX)
+        LOG_FAIL("vcs.recipe", "empty or unterminated recipe token");
+    if (len == 1 && token[0] == '.')
+        LOG_FAIL("vcs.recipe", "recipe token is dot");
+    return recipe_token_padding_valid(token, len);
+}
+
+static bool recipe_root_valid(const uint8_t root[32])
+{
+    uint8_t bits = 0;
+    for (size_t i = 0; i < 32; i++)
+        bits |= root[i];
+    if (bits == 0)
+        LOG_FAIL("vcs.recipe", "zero recipe manifest root");
+    return true;
+}
+
+static bool recipe_pins_unique(const struct vcs_recipe_dep_pin *deps,
+                                size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = 0; j < i; j++) {
+            if (strcmp(deps[i].name, deps[j].name) == 0)
+                LOG_FAIL("vcs.recipe", "duplicate recipe dependency");
+        }
+    }
+    return true;
+}
+
+static bool recipe_pins_valid(const struct vcs_recipe_dep_pin *deps,
+                               size_t count)
+{
+    if (count > VCS_RECIPE_MAX_DEPS || (count > 0 && !deps))
+        LOG_FAIL("vcs.recipe", "invalid recipe dependency count or pointer");
+    for (size_t i = 0; i < count; i++) {
+        if (!recipe_token_valid(deps[i].name) ||
+            !recipe_root_valid(deps[i].manifest_root))
+            LOG_FAIL("vcs.recipe", "invalid recipe dependency pin");
+    }
+    return recipe_pins_unique(deps, count);
+}
+
+bool vcs_recipe_lock_validate(const struct vcs_recipe_lock *lock)
+{
+    if (!lock)
+        LOG_FAIL("vcs.recipe", "null recipe lock");
+    if (!recipe_token_valid(lock->package_name) ||
+        !recipe_token_valid(lock->compiler_profile) ||
+        !recipe_token_valid(lock->target_triple) ||
+        !recipe_root_valid(lock->source_manifest_root))
+        LOG_FAIL("vcs.recipe", "invalid recipe lock fields");
+    return recipe_pins_valid(lock->deps, lock->dep_count);
+}
+
+static void recipe_order(const struct vcs_recipe_dep_pin *deps, size_t count,
+                          size_t order[VCS_RECIPE_MAX_DEPS])
+{
+    /* Validated unique names have distinct ranks; count is bounded by 32. */
+    for (size_t i = 0; i < count; i++) {
+        size_t rank = 0;
+        for (size_t j = 0; j < count; j++) {
+            if (strcmp(deps[j].name, deps[i].name) < 0)
+                rank++;
+        }
+        order[rank] = i;
+    }
+}
+
+static size_t recipe_wire_size(const struct vcs_recipe_lock *lock)
+{
+    size_t size = 8u + 2u + 6u + 32u + 2u;
+    size += strlen(lock->package_name) + strlen(lock->compiler_profile) +
+            strlen(lock->target_triple);
+    for (size_t i = 0; i < lock->dep_count; i++)
+        size += 2u + strlen(lock->deps[i].name) + 32u;
+    return size;
+}
+
+static void recipe_write_token(uint8_t *wire, size_t *offset, const char *token)
+{
+    size_t len = strlen(token);
+    vcs_wr_u16le(wire + *offset, (uint16_t)len);
+    *offset += 2u;
+    memcpy(wire + *offset, token, len);
+    *offset += len;
+}
+
+bool vcs_recipe_lock_encode(const struct vcs_recipe_lock *lock,
+                            uint8_t *wire, size_t capacity, size_t *out_len)
+{
+    if (!out_len)
+        LOG_FAIL("vcs.recipe", "null recipe encoded length");
+    *out_len = 0;
+    if (!wire || !vcs_recipe_lock_validate(lock))
+        LOG_FAIL("vcs.recipe", "invalid recipe encoding input");
+    size_t size = recipe_wire_size(lock);
+    if (capacity < size)
+        LOG_FAIL("vcs.recipe", "recipe encoding buffer too small");
+    size_t order[VCS_RECIPE_MAX_DEPS];
+    recipe_order(lock->deps, lock->dep_count, order);
+    memcpy(wire, recipe_magic, sizeof(recipe_magic));
+    vcs_wr_u16le(wire + 8u, VCS_RECIPE_LOCK_VERSION);
+    size_t offset = 10u;
+    recipe_write_token(wire, &offset, lock->package_name);
+    recipe_write_token(wire, &offset, lock->compiler_profile);
+    recipe_write_token(wire, &offset, lock->target_triple);
+    memcpy(wire + offset, lock->source_manifest_root, 32u);
+    offset += 32u;
+    vcs_wr_u16le(wire + offset, (uint16_t)lock->dep_count);
+    offset += 2u;
+    for (size_t i = 0; i < lock->dep_count; i++) {
+        const struct vcs_recipe_dep_pin *pin = &lock->deps[order[i]];
+        recipe_write_token(wire, &offset, pin->name);
+        memcpy(wire + offset, pin->manifest_root, 32u);
+        offset += 32u;
+    }
+    *out_len = offset;
+    return true;
+}
+
+static bool recipe_read_token(struct zcl_codec_reader *reader,
+                               char out[VCS_RECIPE_TOKEN_MAX + 1u])
+{
+    uint16_t len = 0;
+    if (!zcl_codec_read_u16le(reader, &len))
+        LOG_FAIL("vcs.recipe", "missing recipe token length");
+    if (len == 0 || len > VCS_RECIPE_TOKEN_MAX)
+        LOG_FAIL("vcs.recipe", "invalid recipe token length");
+    memset(out, 0, VCS_RECIPE_TOKEN_MAX + 1u);
+    if (!zcl_codec_read_bytes(reader, out, len))
+        LOG_FAIL("vcs.recipe", "truncated recipe token");
+    /* Explicitly reject wire NULs, including zero-only suffix ambiguity. */
+    if (memchr(out, 0, len) || !recipe_token_valid(out))
+        LOG_FAIL("vcs.recipe", "invalid recipe wire token");
+    return true;
+}
+
+static bool recipe_read_pins(struct zcl_codec_reader *reader,
+                              struct vcs_recipe_lock *lock)
+{
+    uint16_t count = 0;
+    if (!zcl_codec_read_u16le(reader, &count) || count > VCS_RECIPE_MAX_DEPS)
+        LOG_FAIL("vcs.recipe", "invalid recipe wire dependency count");
+    lock->dep_count = count;
+    for (size_t i = 0; i < lock->dep_count; i++) {
+        struct vcs_recipe_dep_pin *pin = &lock->deps[i];
+        if (!recipe_read_token(reader, pin->name) ||
+            !zcl_codec_read_bytes(reader, pin->manifest_root, 32u))
+            LOG_FAIL("vcs.recipe", "invalid recipe wire dependency");
+        if (i > 0 && strcmp(lock->deps[i - 1].name, pin->name) >= 0)
+            LOG_FAIL("vcs.recipe", "recipe wire dependencies not sorted");
+    }
+    return true;
+}
+
+static bool recipe_read_body(struct zcl_codec_reader *reader,
+                              struct vcs_recipe_lock *lock)
+{
+    if (!recipe_read_token(reader, lock->package_name) ||
+        !recipe_read_token(reader, lock->compiler_profile) ||
+        !recipe_read_token(reader, lock->target_triple) ||
+        !zcl_codec_read_bytes(reader, lock->source_manifest_root, 32u) ||
+        !recipe_read_pins(reader, lock))
+        LOG_FAIL("vcs.recipe", "invalid recipe wire body");
+    return true;
+}
+
+bool vcs_recipe_lock_decode(const uint8_t *wire, size_t wire_len,
+                            struct vcs_recipe_lock *out)
+{
+    if (!wire || !out || wire_len < 10u ||
+        wire_len > VCS_RECIPE_LOCK_MAX_WIRE_BYTES)
+        LOG_FAIL("vcs.recipe", "invalid recipe decoding input");
+    if (memcmp(wire, recipe_magic, sizeof(recipe_magic)) != 0 ||
+        vcs_rd_u16le(wire + 8u) != VCS_RECIPE_LOCK_VERSION)
+        LOG_FAIL("vcs.recipe", "unknown recipe wire magic or version");
+    struct zcl_codec_reader reader;
+    zcl_codec_reader_init(&reader, wire + 10u, wire_len - 10u);
+    struct vcs_recipe_lock decoded = {0};
+    if (!recipe_read_body(&reader, &decoded) ||
+        !zcl_codec_reader_finish(&reader) || !vcs_recipe_lock_validate(&decoded))
+        LOG_FAIL("vcs.recipe", "noncanonical recipe lock");
+    *out = decoded;
+    return true;
+}
+
+bool vcs_recipe_lock_digest(const struct vcs_recipe_lock *lock, uint8_t out[32])
+{
+    if (!out)
+        LOG_FAIL("vcs.recipe", "null recipe digest output");
+    uint8_t wire[VCS_RECIPE_LOCK_MAX_WIRE_BYTES];
+    size_t len = 0;
+    if (!vcs_recipe_lock_encode(lock, wire, sizeof(wire), &len))
+        LOG_FAIL("vcs.recipe", "invalid recipe digest input");
+    static const uint8_t domain[] = VCS_RECIPE_LOCK_HASH_DOMAIN;
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, domain, sizeof(domain));
+    sha3_256_write(&ctx, wire, len);
+    sha3_256_finalize(&ctx, out);
+    return true;
+}
+
+bool vcs_recipe_lock_matches_deps(const struct vcs_recipe_lock *lock,
+                                  const struct vcs_recipe_dep_pin *deps,
+                                  size_t dep_count)
+{
+    if (!vcs_recipe_lock_validate(lock) || !recipe_pins_valid(deps, dep_count))
+        LOG_FAIL("vcs.recipe", "invalid recipe dependency comparison");
+    if (lock->dep_count != dep_count)
+        LOG_FAIL("vcs.recipe", "recipe dependency count mismatch");
+    size_t expected[VCS_RECIPE_MAX_DEPS];
+    size_t actual[VCS_RECIPE_MAX_DEPS];
+    recipe_order(lock->deps, lock->dep_count, expected);
+    recipe_order(deps, dep_count, actual);
+    for (size_t i = 0; i < dep_count; i++) {
+        const struct vcs_recipe_dep_pin *a = &lock->deps[expected[i]];
+        const struct vcs_recipe_dep_pin *b = &deps[actual[i]];
+        if (strcmp(a->name, b->name) != 0 ||
+            !package_hash_equal(a->manifest_root, b->manifest_root))
+            LOG_FAIL("vcs.recipe", "recipe dependency pin mismatch");
     }
     return true;
 }

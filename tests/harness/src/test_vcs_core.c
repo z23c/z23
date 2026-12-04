@@ -4227,12 +4227,168 @@ static int t_snapshot_from_tree(const char *dir, bool partial)
 }
 #endif
 
+static struct vcs_recipe_lock recipe_fixture(void)
+{
+    struct vcs_recipe_lock lock = {
+        .package_name = "factory", .compiler_profile = "c23-o2-repro",
+        .target_triple = "x86_64-linux-gnu", .source_manifest_root = {1},
+        .dep_count = 2,
+        .deps = {{.name = "alpha", .manifest_root = {2}},
+                 {.name = "bravo", .manifest_root = {3}}},
+    };
+    return lock;
+}
+
+static int recipe_validation_tests(void)
+{
+    int failures = 0;
+    struct vcs_recipe_lock lock = recipe_fixture();
+    VC_CHECK("recipe valid", vcs_recipe_lock_validate(&lock));
+    VC_CHECK("recipe null", !vcs_recipe_lock_validate(NULL));
+    const char *bad[] = {"", ".", "..", "a..b", "/root", "a/b", "a\\b", "a\n", "a b"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        lock = recipe_fixture();
+        memset(lock.package_name, 0, sizeof(lock.package_name));
+        memcpy(lock.package_name, bad[i], strlen(bad[i]));
+        VC_CHECK("recipe unsafe name", !vcs_recipe_lock_validate(&lock));
+    }
+    lock = recipe_fixture();
+    lock.deps[1] = lock.deps[0];
+    lock.deps[1].manifest_root[0]++;
+    VC_CHECK("recipe duplicate name", !vcs_recipe_lock_validate(&lock));
+    lock = recipe_fixture();
+    memset(lock.source_manifest_root, 0, 32);
+    VC_CHECK("recipe zero source", !vcs_recipe_lock_validate(&lock));
+    lock = recipe_fixture();
+    memset(lock.deps[1].manifest_root, 0, 32);
+    VC_CHECK("recipe zero dependency", !vcs_recipe_lock_validate(&lock));
+    lock = recipe_fixture();
+    lock.dep_count = VCS_RECIPE_MAX_DEPS + 1;
+    VC_CHECK("recipe excess dependencies", !vcs_recipe_lock_validate(&lock));
+    return failures;
+}
+
+static int recipe_digest_tests(void)
+{
+    int failures = 0;
+    struct vcs_recipe_lock lock = recipe_fixture(), changed = lock;
+    uint8_t base[32] = {0}, digest[32] = {0};
+    /* Independently framed bytes, hashed with openssl dgst -sha3-256. */
+    const uint8_t expected[32] = {
+        0x73,0x6c,0x8b,0xac,0xb4,0x65,0x8e,0x5b,0x10,0x22,0x3a,0xd5,0x20,0x39,0x39,0xe0,
+        0x50,0x38,0x93,0x3d,0xfc,0x9d,0xe2,0xd2,0xcf,0x53,0x04,0x49,0x8d,0xac,0x7d,0x03,
+    };
+    VC_CHECK("recipe digest", vcs_recipe_lock_digest(&lock, base));
+    VC_CHECK("recipe digest known answer", !memcmp(base, expected, 32));
+    changed.deps[0] = lock.deps[1];
+    changed.deps[1] = lock.deps[0];
+    VC_CHECK("recipe unordered valid", vcs_recipe_lock_validate(&changed));
+    VC_CHECK("recipe permutation hash", vcs_recipe_lock_digest(&changed, digest) &&
+             memcmp(base, digest, 32) == 0);
+    for (size_t i = 0; i < 5; i++) {
+        changed = lock;
+        uint8_t *fields[] = {(uint8_t *)changed.package_name,
+            (uint8_t *)changed.compiler_profile, (uint8_t *)changed.target_triple,
+            changed.source_manifest_root, changed.deps[0].manifest_root};
+        fields[i][i >= 3 ? 31 : 0] ^= 1;
+        VC_CHECK("recipe mutation changes digest", vcs_recipe_lock_digest(&changed, digest) &&
+                 memcmp(base, digest, 32) != 0);
+    }
+    VC_CHECK("recipe digest null output", !vcs_recipe_lock_digest(&lock, NULL));
+    return failures;
+}
+
+static int recipe_codec_tests(void)
+{
+    int failures = 0;
+    struct vcs_recipe_lock lock = recipe_fixture(), decoded = {0};
+    uint8_t wire[VCS_RECIPE_LOCK_MAX_WIRE_BYTES + 1], other[sizeof(wire)];
+    size_t len = 0, other_len = 0;
+    bool encoded = vcs_recipe_lock_encode(&lock, wire, sizeof(wire), &len);
+    VC_CHECK("recipe encode", encoded);
+    if (!encoded) return failures;
+    VC_CHECK("recipe decode", vcs_recipe_lock_decode(wire, len, &decoded));
+    VC_CHECK("recipe canonical roundtrip", vcs_recipe_lock_encode(&decoded, other,
+             sizeof(other), &other_len) && other_len == len && !memcmp(wire, other, len));
+    for (size_t n = 0; n < len; n++)
+        VC_CHECK("recipe truncation", !vcs_recipe_lock_decode(wire, n, &decoded));
+    wire[len] = 0;
+    VC_CHECK("recipe trailing byte", !vcs_recipe_lock_decode(wire, len + 1, &decoded));
+    VC_CHECK("recipe short encode buffer", !vcs_recipe_lock_encode(&lock, other, len - 1, &other_len));
+    size_t first = 10 + 2 + strlen(lock.package_name) + 2 + strlen(lock.compiler_profile) +
+                   2 + strlen(lock.target_triple) + 32 + 2;
+    size_t record = 2 + 5 + 32;
+    memcpy(other, wire, len);
+    memcpy(other + first, wire + first + record, record);
+    memcpy(other + first + record, wire + first, record);
+    VC_CHECK("recipe unsorted wire", !vcs_recipe_lock_decode(other, len, &decoded));
+    memcpy(other + first + record, other + first, record);
+    VC_CHECK("recipe duplicate wire", !vcs_recipe_lock_decode(other, len, &decoded));
+    return failures;
+}
+
+static int recipe_dependency_tests(void)
+{
+    int failures = 0;
+    struct vcs_recipe_lock lock = recipe_fixture();
+    struct vcs_recipe_dep_pin observed[3] = {lock.deps[1], lock.deps[0],
+        {.name = "extra", .manifest_root = {4}}};
+    VC_CHECK("recipe exact unordered deps", vcs_recipe_lock_matches_deps(&lock, observed, 2));
+    VC_CHECK("recipe missing dep", !vcs_recipe_lock_matches_deps(&lock, observed, 1));
+    VC_CHECK("recipe extra dep", !vcs_recipe_lock_matches_deps(&lock, observed, 3));
+    observed[0].manifest_root[0] ^= 1;
+    VC_CHECK("recipe substituted root", !vcs_recipe_lock_matches_deps(&lock, observed, 2));
+    observed[0] = observed[1];
+    VC_CHECK("recipe duplicate observed", !vcs_recipe_lock_matches_deps(&lock, observed, 2));
+    VC_CHECK("recipe null observed", !vcs_recipe_lock_matches_deps(&lock, NULL, 2));
+    lock.dep_count = 0;
+    VC_CHECK("recipe empty closure", vcs_recipe_lock_matches_deps(&lock, NULL, 0));
+    return failures;
+}
+
+static int recipe_boundary_tests(void)
+{
+    int failures = 0;
+    struct vcs_recipe_lock lock = recipe_fixture(), decoded = {0};
+    uint8_t wire[VCS_RECIPE_LOCK_MAX_WIRE_BYTES];
+    size_t len = 0;
+    memset(lock.compiler_profile, 'a', sizeof(lock.compiler_profile));
+    VC_CHECK("recipe unterminated profile", !vcs_recipe_lock_validate(&lock));
+    lock = recipe_fixture();
+    lock.target_triple[30] = 'x';
+    VC_CHECK("recipe embedded NUL suffix", !vcs_recipe_lock_validate(&lock));
+    lock = recipe_fixture();
+    lock.deps[0].name[0] = '/';
+    VC_CHECK("recipe unsafe dependency", !vcs_recipe_lock_validate(&lock));
+    lock = recipe_fixture();
+    bool encoded = vcs_recipe_lock_encode(&lock, wire, sizeof(wire), &len);
+    VC_CHECK("recipe boundary fixture", encoded);
+    if (!encoded) return failures;
+    wire[12] = 0;
+    VC_CHECK("recipe embedded wire NUL", !vcs_recipe_lock_decode(wire, len, &decoded));
+    lock.dep_count = VCS_RECIPE_MAX_DEPS;
+    for (size_t i = 0; i < lock.dep_count; i++) {
+        memset(&lock.deps[i], 0, sizeof(lock.deps[i]));
+        (void)snprintf(lock.deps[i].name, sizeof(lock.deps[i].name), "dep%02zu", i);
+        lock.deps[i].manifest_root[0] = (uint8_t)(i + 1);
+    }
+    VC_CHECK("recipe maximum dependency count", vcs_recipe_lock_encode(&lock, wire,
+             sizeof(wire), &len) && vcs_recipe_lock_decode(wire, len, &decoded) &&
+             vcs_recipe_lock_matches_deps(&decoded, lock.deps, lock.dep_count));
+    return failures;
+}
+
 int test_vcs_core(void)
 {
     printf("\n=== vcs_core: ZVCS v1 foundation ===\n");
     int failures = 0;
 
     failures += t_manifest_fixedpoint();
+    failures += recipe_validation_tests();
+    failures += recipe_digest_tests();
+    failures += recipe_codec_tests();
+    failures += recipe_dependency_tests();
+    failures += recipe_boundary_tests();
     failures += t_package_manifest();
     failures += package_order_roundtrip();
     failures += package_hash_invalid_fields();

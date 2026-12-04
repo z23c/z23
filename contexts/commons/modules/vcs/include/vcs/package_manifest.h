@@ -115,4 +115,60 @@ bool vcs_package_verify_chunk(const struct vcs_package_file *file,
 bool vcs_package_verify_file(const struct vcs_package_file *file,
                              const uint8_t *bytes, size_t bytes_len);
 
+/* Offline build-input identity only: no compiler execution or trust authority.
+ * All token arrays must be NUL terminated AND zero padded through their full
+ * capacity. Tokens contain 1..127 bytes from [A-Za-z0-9._+@-], with no '..'
+ * substring and cannot equal '.'. Roots must be nonzero. Unused dependency
+ * slots are ignored.
+ * Dependency names are unique; in-memory dependency order is insignificant. */
+#define VCS_RECIPE_TOKEN_MAX 127u
+#define VCS_RECIPE_MAX_DEPS 32u
+#define VCS_RECIPE_LOCK_VERSION 1u
+#define VCS_RECIPE_LOCK_HASH_DOMAIN "z23.vcs.recipe_lock.v1"
+#define VCS_RECIPE_LOCK_MAX_WIRE_BYTES \
+    (8u + 2u + 3u * (2u + VCS_RECIPE_TOKEN_MAX) + 32u + 2u + \
+     VCS_RECIPE_MAX_DEPS * (2u + VCS_RECIPE_TOKEN_MAX + 32u))
+
+struct vcs_recipe_dep_pin {
+    char name[VCS_RECIPE_TOKEN_MAX + 1u];
+    uint8_t manifest_root[32];
+};
+
+struct vcs_recipe_lock {
+    char package_name[VCS_RECIPE_TOKEN_MAX + 1u];
+    char compiler_profile[VCS_RECIPE_TOKEN_MAX + 1u];
+    char target_triple[VCS_RECIPE_TOKEN_MAX + 1u];
+    uint8_t source_manifest_root[32];
+    size_t dep_count;
+    struct vcs_recipe_dep_pin deps[VCS_RECIPE_MAX_DEPS];
+};
+
+bool vcs_recipe_lock_validate(const struct vcs_recipe_lock *lock);
+
+/* Canonical wire: magic "Z23RCP\r\n", u16le version=1, three tokens
+ * (package_name, compiler_profile, target_triple), 32-byte source root,
+ * u16le dependency count, then dependencies in strictly ascending name-byte
+ * order: token name, 32-byte manifest root. Each token is u16le length followed
+ * by exactly that many ASCII bytes, without NUL. Maximum is 5583 bytes.
+ * No allocation. encode sets *out_len=0 on failure and writes nothing until
+ * validation/capacity checks succeed. Input/output buffers must not overlap. */
+bool vcs_recipe_lock_encode(const struct vcs_recipe_lock *lock,
+                            uint8_t *wire, size_t capacity, size_t *out_len);
+
+/* Rejects noncanonical order, duplicates, truncation and trailing bytes.
+ * On failure *out is unchanged. Input and output must not overlap. */
+bool vcs_recipe_lock_decode(const uint8_t *wire, size_t wire_len,
+                            struct vcs_recipe_lock *out);
+
+/* SHA3-256(domain including its terminating NUL || canonical wire).
+ * Thus all fields are bound and dependency permutations have one identity. */
+bool vcs_recipe_lock_digest(const struct vcs_recipe_lock *lock, uint8_t out[32]);
+
+/* Exact set equality against independently supplied dependency pins in any
+ * order. Rejects invalid pins, duplicates, omissions, extras and substitutions.
+ * deps may be NULL only when dep_count is zero. */
+bool vcs_recipe_lock_matches_deps(const struct vcs_recipe_lock *lock,
+                                  const struct vcs_recipe_dep_pin *deps,
+                                  size_t dep_count);
+
 #endif /* ZCL_VCS_PACKAGE_MANIFEST_H */
