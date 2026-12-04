@@ -100,7 +100,8 @@ static bool soak_open_file(const char *datadir)
         size > INT64_MAX) {
         if (opened)
             platform_private_file_close(&g_soak.file);
-        LOG_WARN("soak_attest", "open private attestation file failed: %s",
+        LOG_WARN("soak_attest", "Could not open the node's private reliability log. "
+                 "Check the file's size, permissions, and whether another process is using it: %s",
                  path);
         g_soak.file_open = false;
         return false;
@@ -131,12 +132,14 @@ static bool soak_rotate(void)
         }
     }
     if (!replaced) {
-        LOG_WARN("soak_attest", "rotate replace %s -> %s failed; retaining primary evidence",
+        LOG_WARN("soak_attest", "Could not rotate the reliability log from %s to %s. "
+                 "The current log is being kept; check folder permissions and available storage.",
                  primary, rotated);
         return false;
     }
     if (!platform_private_parent_flush(dd)) {
-        LOG_WARN("soak_attest", "rotation directory flush failed: %s", dd);
+        LOG_WARN("soak_attest", "The reliability log was rotated, but the folder change "
+                 "could not be saved durably. Check storage health and available space: %s", dd);
         return false;
     }
     atomic_fetch_add(&g_soak.rotations, 1);

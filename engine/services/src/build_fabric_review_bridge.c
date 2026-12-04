@@ -41,7 +41,8 @@ static bool bfr_load_cas_candidate(
     size_t wire_len = 0u;
     if (!workspace || workspace[0] != '/' ||
         !zcl_hex_decode_lower(candidate_root_hex, want, 32u)) {
-        LOG_WARN("build_fabric", "review bridge: invalid candidate workspace/root");
+        LOG_WARN("build_fabric", "Cannot prepare this build for review. Check that the "
+                 "workspace is an absolute path and the candidate ID is 64 lowercase hexadecimal characters.");
         return false;
     }
     bool ok = vcs_object_load_raw_readonly_bounded(

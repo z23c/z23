@@ -157,7 +157,8 @@ struct build_fabric_proof_context *build_fabric_runtime_proof_open(
     struct zcl_result opened = build_fabric_proof_context_open(
         ndb, datadir, worker_id, seed, &proof);
     if (opened.ok) return proof;
-    LOG_ERROR("build_fabric", "worker runs without proof state: %s",
+    LOG_ERROR("build_fabric", "The build worker could not open its verification records. "
+              "Check the following details before retrying: %s",
               opened.message);
     return NULL;
 }
@@ -317,7 +318,8 @@ static void bf_requester_recover(struct node_db *ndb, int64_t now)
         atomic_fetch_add(&g_leases_recovered, recovered);
     else {
         atomic_fetch_add(&g_recovery_failures, 1);
-        LOG_WARN("build_fabric", "expired lease recovery failed: %s",
+        LOG_WARN("build_fabric", "Could not make expired build assignments available again. "
+                 "Check the following details if this keeps happening: %s",
                  recovery.message);
     }
 }
