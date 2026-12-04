@@ -76,4 +76,39 @@ void vcs_build_execution_observed_write_set_root(
     const char *observed_output, const uint8_t output_bytes_root[32],
     uint8_t out[32]);
 
+/* Independent PQ build evidence; never authorizes artifact execution. */
+#define ZCL_BUILD_OBS_PQ_VERSION 1u
+#define ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES 240u
+#define ZCL_BUILD_OBS_PQ_SIG_BYTES 16224u
+#define ZCL_BUILD_OBS_PQ_WIRE_BYTES 16464u
+
+struct zcl_build_obs_pq {
+    uint8_t source_root[32];
+    uint8_t recipe_lock_root[32];
+    uint8_t artifact_sha3[32];
+    char target_triple[64];
+    int32_t exit_code;
+    uint64_t elapsed_ms;
+    uint64_t built_at_unix;
+    uint8_t builder_pk[48];
+};
+
+/* All buffers must be pairwise disjoint, including input buffers. Failure
+ * leaves every caller buffer unchanged. expected_pk may be NULL. Targets
+ * contain at least two nonempty hyphen-separated components, each using
+ * lowercase ASCII letters, digits, dot, underscore and plus, with a NUL
+ * terminator and zero padding in observations. matches requires exit zero.
+ * Domain z23.commons.build_observation.pq.v1, SLH-DSA-SHAKE-192s;
+ * 240 payload bytes followed by the 16224-byte envelope signature.
+ * Wire: ZBOBPQ1\0, le16 version, le16 envelope algorithm, roots, target,
+ * le32 exit, le64 elapsed, le64 built-at, builder key, envelope signature. */
+bool zcl_build_obs_pq_sign(const struct zcl_build_obs_pq *observation,
+    const uint8_t pk[48], const uint8_t sk[96],
+    uint8_t out[ZCL_BUILD_OBS_PQ_WIRE_BYTES]);
+bool zcl_build_obs_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_pk[48], struct zcl_build_obs_pq *out);
+bool zcl_build_obs_pq_matches(const struct zcl_build_obs_pq *observation,
+    const uint8_t source_root[32], const uint8_t recipe_lock_root[32],
+    const char *target_triple);
+
 #endif /* ZCL_VCS_BUILD_EXECUTION_OBSERVATION_H */

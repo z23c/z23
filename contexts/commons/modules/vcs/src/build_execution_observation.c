@@ -4,8 +4,10 @@
 #include "vcs/build_execution_observation.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
 #include "base/serialize_le.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <string.h>
 
@@ -195,4 +197,172 @@ void vcs_build_execution_observed_write_set_root(
     obs_hash_text(&sha, observed_output);
     sha3_256_write(&sha, output_bytes_root, 32);
     sha3_256_finalize(&sha, out);
+}
+
+/* PQ evidence is separate from the existing physical-observation schema. */
+
+static const uint8_t pq_obs_magic[8] = {'Z','B','O','B','P','Q','1','\0'};
+static const char pq_obs_domain[] = "z23.commons.build_observation.pq.v1";
+
+static bool pq_obs_overlap(const void *a, size_t an, const void *b, size_t bn)
+{
+    if (!an || !bn) return false;
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    if (x > UINTPTR_MAX - an || y > UINTPTR_MAX - bn) return true;
+    return x < y + bn && y < x + an;
+}
+
+static bool pq_obs_disjoint(const void *const *buffers, const size_t *sizes,
+    size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t j = i + 1; j < count; ++j) {
+            if (pq_obs_overlap(buffers[i], sizes[i], buffers[j], sizes[j]))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool pq_obs_target_byte(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '+';
+}
+
+static bool pq_obs_target_segments(const char *target, size_t len)
+{
+    if (!len || target[0] == '-' || target[len - 1] == '-') return false;
+    size_t separators = 0;
+    for (size_t i = 1; i < len; ++i) {
+        if (target[i] != '-') continue;
+        if (target[i - 1] == '-') return false;
+        ++separators;
+    }
+    return separators > 0;
+}
+
+static size_t pq_obs_target_len(const char *target)
+{
+    if (!target) return 0;
+    for (size_t i = 0; i < 64; ++i) {
+        if (!target[i]) return pq_obs_target_segments(target, i) ? i : 0;
+        if (!pq_obs_target_byte((unsigned char)target[i])) return 0;
+    }
+    return 0;
+}
+
+static bool pq_obs_valid(const struct zcl_build_obs_pq *o)
+{
+    if (!o) return false;
+    size_t len = pq_obs_target_len(o->target_triple);
+    if (!len || zcl_bytes_any_set((const uint8_t *)o->target_triple + len,
+                                  64 - len)) return false;
+    if (!zcl_bytes_any_set(o->source_root, 32) ||
+        !zcl_bytes_any_set(o->recipe_lock_root, 32) ||
+        !zcl_bytes_any_set(o->builder_pk, 48)) return false;
+    return o->exit_code != 0 || zcl_bytes_any_set(o->artifact_sha3, 32);
+}
+
+static void pq_obs_encode(const struct zcl_build_obs_pq *o, uint8_t *wire)
+{
+    memcpy(wire, pq_obs_magic, 8);
+    zcl_write_u16_le(wire + 8, ZCL_BUILD_OBS_PQ_VERSION);
+    zcl_write_u16_le(wire + 10, ZCL_SLHDSA_ENV_SHAKE_192S);
+    memcpy(wire + 12, o->source_root, 32);
+    memcpy(wire + 44, o->recipe_lock_root, 32);
+    memcpy(wire + 76, o->artifact_sha3, 32);
+    memcpy(wire + 108, o->target_triple, 64);
+    zcl_write_u32_le(wire + 172, (uint32_t)o->exit_code);
+    zcl_write_u64_le(wire + 176, o->elapsed_ms);
+    zcl_write_u64_le(wire + 184, o->built_at_unix);
+    memcpy(wire + 192, o->builder_pk, 48);
+}
+
+static void pq_obs_decode(const uint8_t *wire, struct zcl_build_obs_pq *o)
+{
+    memcpy(o->source_root, wire + 12, 32);
+    memcpy(o->recipe_lock_root, wire + 44, 32);
+    memcpy(o->artifact_sha3, wire + 76, 32);
+    memcpy(o->target_triple, wire + 108, 64);
+    uint32_t code = zcl_read_u32_le(wire + 172);
+    /* Avoid an implementation-defined unsigned-to-signed conversion. */
+    o->exit_code = code <= INT32_MAX ? (int32_t)code :
+        -1 - (int32_t)(UINT32_MAX - code);
+    o->elapsed_ms = zcl_read_u64_le(wire + 176);
+    o->built_at_unix = zcl_read_u64_le(wire + 184);
+    memcpy(o->builder_pk, wire + 192, 48);
+}
+
+static bool pq_obs_header_valid(const uint8_t *wire)
+{
+    return memcmp(wire, pq_obs_magic, 8) == 0 &&
+        zcl_read_u16_le(wire + 8) == ZCL_BUILD_OBS_PQ_VERSION &&
+        zcl_read_u16_le(wire + 10) == ZCL_SLHDSA_ENV_SHAKE_192S;
+}
+
+bool zcl_build_obs_pq_sign(const struct zcl_build_obs_pq *o,
+    const uint8_t pk[48], const uint8_t sk[96],
+    uint8_t out[ZCL_BUILD_OBS_PQ_WIRE_BYTES])
+{
+    if (!o || !pk || !sk || !out) return false;
+    const void *buffers[] = {o, pk, sk, out};
+    const size_t sizes[] = {sizeof(*o), 48, 96, ZCL_BUILD_OBS_PQ_WIRE_BYTES};
+    if (!pq_obs_disjoint(buffers, sizes, 4) || !pq_obs_valid(o)) return false;
+    if (memcmp(pk, sk + 48, 48) || memcmp(pk, o->builder_pk, 48)) return false;
+    uint8_t wire[ZCL_BUILD_OBS_PQ_WIRE_BYTES] = {0};
+    size_t sig_len = 0;
+    pq_obs_encode(o, wire);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        pq_obs_domain, wire, ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES, sk, 96,
+        wire + ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES, ZCL_BUILD_OBS_PQ_SIG_BYTES,
+        &sig_len);
+    if (ok && sig_len == ZCL_BUILD_OBS_PQ_SIG_BYTES) {
+        ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            pq_obs_domain, wire, ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES, pk, 48,
+            wire + ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES, sig_len);
+    } else {
+        ok = false;
+    }
+    if (ok) memcpy(out, wire, sizeof(wire));
+    memory_cleanse(wire, sizeof(wire));
+    memory_cleanse(&sig_len, sizeof(sig_len));
+    return ok;
+}
+
+bool zcl_build_obs_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_pk[48], struct zcl_build_obs_pq *out)
+{
+    if (!wire || !out || wire_len != ZCL_BUILD_OBS_PQ_WIRE_BYTES)
+        return false;
+    const void *buffers[] = {wire, expected_pk, out};
+    const size_t sizes[] = {wire_len, expected_pk ? 48 : 0, sizeof(*out)};
+    if (!pq_obs_disjoint(buffers, sizes, 3)) return false;
+    if (!pq_obs_header_valid(wire)) return false;
+    struct zcl_build_obs_pq decoded = {0};
+    pq_obs_decode(wire, &decoded);
+    bool ok = pq_obs_valid(&decoded);
+    if (expected_pk && memcmp(expected_pk, decoded.builder_pk, 48)) ok = false;
+    if (ok) {
+        ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            pq_obs_domain, wire, ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES,
+            decoded.builder_pk, 48, wire + ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES,
+            ZCL_BUILD_OBS_PQ_SIG_BYTES);
+    }
+    if (ok) memcpy(out, &decoded, sizeof(decoded));
+    memory_cleanse(&decoded, sizeof(decoded));
+    return ok;
+}
+
+bool zcl_build_obs_pq_matches(const struct zcl_build_obs_pq *o,
+    const uint8_t source_root[32], const uint8_t recipe_lock_root[32],
+    const char *target_triple)
+{
+    if (!pq_obs_valid(o) || !source_root || !recipe_lock_root) return false;
+    if (o->exit_code != 0) return false;
+    size_t len = pq_obs_target_len(target_triple);
+    if (!len || len != pq_obs_target_len(o->target_triple)) return false;
+    return memcmp(o->source_root, source_root, 32) == 0 &&
+        memcmp(o->recipe_lock_root, recipe_lock_root, 32) == 0 &&
+        memcmp(o->target_triple, target_triple, len) == 0;
 }

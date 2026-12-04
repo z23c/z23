@@ -23,6 +23,9 @@
 #include "config/c23_commons_build_profile.h"
 #include "config/runtime.h"
 #include "base/hex.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/ed25519.h"
 #include "platform/time_compat.h"
 #include "platform/path_replace.h"
@@ -2374,6 +2377,339 @@ static int test_bf_leases(void)
         test_rm_rf(dir);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+/* Deterministic bytes are ONLY a reproducible test fixture, never entropy. */
+static bool bf_pq_fixture_random(void *context, uint8_t *out, size_t len)
+{
+    uint8_t *counter = context;
+    for (size_t i = 0; i < len; ++i) out[i] = (*counter)++;
+    return true;
+}
+
+struct bf_pq_fixture {
+    struct zcl_build_obs_pq observation;
+    uint8_t pk[48], sk[96];
+    uint8_t wire[ZCL_BUILD_OBS_PQ_WIRE_BYTES + 1u];
+};
+
+static bool bf_pq_fixture_init(struct bf_pq_fixture *f)
+{
+    uint8_t counter = 7;
+    memset(f, 0, sizeof(*f));
+    if (zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, bf_pq_fixture_random,
+                         &counter, f->pk, sizeof(f->pk), f->sk,
+                         sizeof(f->sk)) != ZCL_SLHDSA_OK) return false;
+    memset(f->observation.source_root, 1, 32);
+    memset(f->observation.recipe_lock_root, 2, 32);
+    memset(f->observation.artifact_sha3, 3, 32);
+    memcpy(f->observation.builder_pk, f->pk, 48);
+    strcpy(f->observation.target_triple, "x86_64-linux-gnu");
+    f->observation.elapsed_ms = UINT64_C(0x1020304050607080);
+    f->observation.built_at_unix = UINT64_C(0x1122334455667788);
+    return zcl_build_obs_pq_sign(&f->observation, f->pk, f->sk, f->wire);
+}
+
+static bool bf_pq_rejected(const uint8_t *wire, size_t len, const uint8_t *pin)
+{
+    struct zcl_build_obs_pq out, before;
+    memset(&out, 0xa5, sizeof(out));
+    before = out;
+    return !zcl_build_obs_pq_verify(wire, len, pin, &out) &&
+           memcmp(&out, &before, sizeof(out)) == 0;
+}
+
+static int bf_pq_roundtrip(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("build_fabric: PQ observation authenticates exact fields and request") {
+        struct zcl_build_obs_pq out;
+        ASSERT_EQ(ZCL_BUILD_OBS_PQ_VERSION, 1);
+        ASSERT_EQ(ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES, 240);
+        ASSERT_EQ(ZCL_BUILD_OBS_PQ_SIG_BYTES, 16224);
+        ASSERT_EQ(ZCL_BUILD_OBS_PQ_WIRE_BYTES, 16464);
+        ASSERT(zcl_build_obs_pq_verify(f->wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES,
+                                      f->pk, &out));
+        ASSERT(memcmp(out.source_root, f->observation.source_root, 32) == 0);
+        ASSERT(memcmp(out.recipe_lock_root, f->observation.recipe_lock_root, 32) == 0);
+        ASSERT(memcmp(out.artifact_sha3, f->observation.artifact_sha3, 32) == 0);
+        ASSERT(memcmp(out.builder_pk, f->pk, 48) == 0);
+        ASSERT_STR_EQ(out.target_triple, f->observation.target_triple);
+        ASSERT_EQ(out.exit_code, 0);
+        ASSERT_EQ(out.elapsed_ms, f->observation.elapsed_ms);
+        ASSERT_EQ(out.built_at_unix, f->observation.built_at_unix);
+        ASSERT(zcl_build_obs_pq_verify(f->wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES,
+                                      NULL, &out));
+        ASSERT(zcl_build_obs_pq_matches(&out, out.source_root,
+                                        out.recipe_lock_root, out.target_triple));
+        uint8_t mismatch[32] = {9};
+        ASSERT(!zcl_build_obs_pq_matches(&out, mismatch, out.recipe_lock_root,
+                                         out.target_triple));
+        ASSERT(!zcl_build_obs_pq_matches(&out, out.source_root, mismatch,
+                                         out.target_triple));
+        ASSERT(!zcl_build_obs_pq_matches(&out, out.source_root,
+                                         out.recipe_lock_root, "aarch64-linux-gnu"));
+        out.exit_code = 17;
+        ASSERT(!zcl_build_obs_pq_matches(&out, out.source_root,
+                                         out.recipe_lock_root, out.target_triple));
+    } TEST_END
+    return failures;
+}
+
+static int bf_pq_tampering(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("build_fabric: PQ observation rejects tampering without output writes") {
+        uint8_t wire[ZCL_BUILD_OBS_PQ_WIRE_BYTES + 1u], pin[48];
+        static const size_t offsets[] = {
+            0, 7, 8, 9, 10, 11, 12, 44, 76, 108, 172, 176, 184, 192,
+            240, 263, 264, 1000, 8000, ZCL_BUILD_OBS_PQ_WIRE_BYTES - 1u
+        };
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            memcpy(wire, f->wire, sizeof(wire));
+            wire[offsets[i]] ^= 1u;
+            ASSERT(bf_pq_rejected(wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES, f->pk));
+        }
+        static const size_t lengths[] = {0, 1, 239, 240, 241, 16463, 16465};
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i)
+            ASSERT(bf_pq_rejected(f->wire, lengths[i], f->pk));
+        memcpy(pin, f->pk, sizeof(pin));
+        pin[47] ^= 1u;
+        ASSERT(bf_pq_rejected(f->wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES, pin));
+        ASSERT(bf_pq_rejected(NULL, ZCL_BUILD_OBS_PQ_WIRE_BYTES, f->pk));
+        ASSERT(!zcl_build_obs_pq_verify(f->wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES,
+                                       f->pk, NULL));
+    } TEST_END
+    return failures;
+}
+
+static int bf_pq_signed_noncanonical(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("build_fabric: valid PQ signatures cannot admit noncanonical payloads") {
+        uint8_t wire[ZCL_BUILD_OBS_PQ_WIRE_BYTES];
+        for (unsigned i = 0; i < 7; ++i) {
+            memcpy(wire, f->wire, sizeof(wire));
+            const char *domain = "z23.commons.build_observation.pq.v1";
+            if (i == 0) wire[171] = 1; /* nonzero target padding */
+            if (i == 1) memset(wire + 12, 0, 32);
+            if (i == 2) memset(wire + 44, 0, 32);
+            if (i == 3) memset(wire + 76, 0, 32); /* success needs artifact */
+            if (i == 4) domain = "z23.other.observation.v1";
+            if (i == 5) wire[108] = 'X';
+            if (i == 6) memset(wire + 108, 'x', 64);
+            size_t signature_len = 0;
+            ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+                domain, wire, ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES,
+                f->sk, sizeof(f->sk), wire + ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES,
+                ZCL_BUILD_OBS_PQ_SIG_BYTES, &signature_len));
+            ASSERT_EQ(signature_len, ZCL_BUILD_OBS_PQ_SIG_BYTES);
+            ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                domain, wire, ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES,
+                f->pk, sizeof(f->pk), wire + ZCL_BUILD_OBS_PQ_PAYLOAD_BYTES,
+                signature_len));
+            ASSERT(bf_pq_rejected(wire, sizeof(wire), f->pk));
+        }
+    } TEST_END
+    return failures;
+}
+
+static int bf_pq_invalid_sign(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("build_fabric: PQ signer validates fields and preserves failed outputs") {
+        uint8_t out[ZCL_BUILD_OBS_PQ_WIRE_BYTES], before[sizeof(out)];
+        memset(before, 0xa5, sizeof(before));
+        for (unsigned i = 0; i < 10; ++i) {
+            struct zcl_build_obs_pq observation = f->observation;
+            const struct zcl_build_obs_pq *input = &observation;
+            const uint8_t *pk = f->pk, *sk = f->sk;
+            switch (i) {
+            case 0: input = NULL; break;
+            case 1: pk = NULL; break;
+            case 2: sk = NULL; break;
+            case 3: memset(observation.source_root, 0, 32); break;
+            case 4: memset(observation.recipe_lock_root, 0, 32); break;
+            case 5: memset(observation.artifact_sha3, 0, 32); break;
+            case 6: observation.target_triple[0] = '\0'; break;
+            case 7: memset(observation.target_triple, 'x', 64); break;
+            case 8: observation.target_triple[63] = 'x'; break;
+            default: observation.builder_pk[0] ^= 1u; break;
+            }
+            memcpy(out, before, sizeof(out));
+            ASSERT(!zcl_build_obs_pq_sign(input, pk, sk, out));
+            ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        }
+        ASSERT(!zcl_build_obs_pq_sign(&f->observation, f->pk, f->sk, NULL));
+        uint8_t wrong_pk[48];
+        memcpy(wrong_pk, f->pk, sizeof(wrong_pk));
+        wrong_pk[0] ^= 1u;
+        memcpy(out, before, sizeof(out));
+        ASSERT(!zcl_build_obs_pq_sign(&f->observation, wrong_pk, f->sk, out));
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int bf_pq_invalid_targets(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("build_fabric: PQ observation target grammar rejects malformed triples") {
+        static const char *const targets[] = {
+            "", "hello", "+", "-linux", "linux-", "x--linux", "X-linux",
+            "x/linux", "x linux", "x:\\linux", "x-\x80"
+        };
+        uint8_t out[ZCL_BUILD_OBS_PQ_WIRE_BYTES], before[sizeof(out)];
+        memset(before, 0x5a, sizeof(before));
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+            struct zcl_build_obs_pq observation = f->observation;
+            memset(observation.target_triple, 0, sizeof(observation.target_triple));
+            strcpy(observation.target_triple, targets[i]);
+            memcpy(out, before, sizeof(out));
+            ASSERT(!zcl_build_obs_pq_sign(&observation, f->pk, f->sk, out));
+            ASSERT(memcmp(out, before, sizeof(out)) == 0);
+            ASSERT(!zcl_build_obs_pq_matches(&f->observation,
+                f->observation.source_root, f->observation.recipe_lock_root,
+                targets[i]));
+        }
+        struct zcl_build_obs_pq zero_builder = f->observation;
+        memset(zero_builder.builder_pk, 0, sizeof(zero_builder.builder_pk));
+        memcpy(out, before, sizeof(out));
+        ASSERT(!zcl_build_obs_pq_sign(&zero_builder, f->pk, f->sk, out));
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int bf_pq_secret_rejection(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0};
+    TEST_CASE("build_fabric: PQ signer checks secret seed and public key tail") {
+        uint8_t out[ZCL_BUILD_OBS_PQ_WIRE_BYTES], before[sizeof(out)];
+        memset(before, 0xa5, sizeof(before));
+        static const size_t offsets[] = {0, 48};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            memcpy(sk, f->sk, sizeof(sk));
+            sk[offsets[i]] ^= 1u;
+            memcpy(out, before, sizeof(out));
+            ASSERT(!zcl_build_obs_pq_sign(&f->observation, f->pk, sk, out));
+            ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        }
+    } TEST_END
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
+static int bf_pq_sign_aliases(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    union { max_align_t alignment; uint8_t bytes[20000]; } arena, before;
+    TEST_CASE("build_fabric: PQ signer rejects every exact and partial buffer alias") {
+        for (unsigned first = 0; first < 4; ++first) {
+            for (unsigned second = first + 1u; second < 4; ++second) {
+                for (size_t delta = 0; delta <= 8; delta += 8) {
+                    memset(&arena, 0xa5, sizeof(arena));
+                    uint8_t *p[] = {arena.bytes, arena.bytes + 512,
+                                    arena.bytes + 1024, arena.bytes + 2048};
+                    memcpy(p[0], &f->observation, sizeof(f->observation));
+                    memcpy(p[1], f->pk, 48);
+                    memcpy(p[2], f->sk, 96);
+                    p[second] = p[first] + delta;
+                    memcpy(&before, &arena, sizeof(arena));
+                    ASSERT(!zcl_build_obs_pq_sign(
+                        (const struct zcl_build_obs_pq *)p[0], p[1], p[2], p[3]));
+                    ASSERT(memcmp(&arena, &before, sizeof(arena)) == 0);
+                }
+            }
+        }
+        /* The natural temptation to reuse observation.builder_pk is refused. */
+        ASSERT(!zcl_build_obs_pq_sign(&f->observation, f->observation.builder_pk,
+                                     f->sk, arena.bytes));
+    } TEST_END
+    memory_cleanse(&arena, sizeof(arena));
+    memory_cleanse(&before, sizeof(before));
+    return failures;
+}
+
+static int bf_pq_verify_aliases(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    union { max_align_t alignment; uint8_t bytes[20000]; } arena, before;
+    TEST_CASE("build_fabric: PQ verifier rejects every exact and partial buffer alias") {
+        for (unsigned first = 0; first < 3; ++first) {
+            for (unsigned second = first + 1u; second < 3; ++second) {
+                for (size_t delta = 0; delta <= 8; delta += 8) {
+                    memset(&arena, 0xa5, sizeof(arena));
+                    uint8_t *p[] = {arena.bytes, arena.bytes + 17000,
+                                    arena.bytes + 18000};
+                    memcpy(p[0], f->wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES);
+                    memcpy(p[1], f->pk, 48);
+                    p[second] = p[first] + delta;
+                    memcpy(&before, &arena, sizeof(arena));
+                    ASSERT(!zcl_build_obs_pq_verify(p[0], ZCL_BUILD_OBS_PQ_WIRE_BYTES,
+                        p[1], (struct zcl_build_obs_pq *)p[2]));
+                    ASSERT(memcmp(&arena, &before, sizeof(arena)) == 0);
+                }
+            }
+        }
+        ASSERT(bf_pq_rejected(f->wire, ZCL_BUILD_OBS_PQ_WIRE_BYTES,
+                              f->wire + 192));
+    } TEST_END
+    return failures;
+}
+
+static int bf_pq_failed_build(const struct bf_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("build_fabric: PQ failed builds authenticate but cannot match success") {
+        struct zcl_build_obs_pq observation = f->observation, parsed;
+        uint8_t wire[ZCL_BUILD_OBS_PQ_WIRE_BYTES];
+        observation.exit_code = INT32_MIN;
+        memset(observation.artifact_sha3, 0, 32);
+        ASSERT(zcl_build_obs_pq_sign(&observation, f->pk, f->sk, wire));
+        ASSERT(zcl_build_obs_pq_verify(wire, sizeof(wire), f->pk, &parsed));
+        ASSERT_EQ(parsed.exit_code, INT32_MIN);
+        observation.exit_code = 17;
+        ASSERT(zcl_build_obs_pq_sign(&observation, f->pk, f->sk, wire));
+        ASSERT(zcl_build_obs_pq_verify(wire, sizeof(wire), f->pk, &parsed));
+        ASSERT_EQ(parsed.exit_code, 17);
+        ASSERT(!zcl_build_obs_pq_matches(&parsed, observation.source_root,
+                                         observation.recipe_lock_root,
+                                         observation.target_triple));
+        observation = f->observation;
+        ASSERT(!zcl_build_obs_pq_matches(NULL, observation.source_root,
+                                         observation.recipe_lock_root,
+                                         observation.target_triple));
+        ASSERT(!zcl_build_obs_pq_matches(&observation, NULL,
+                                         observation.recipe_lock_root,
+                                         observation.target_triple));
+        ASSERT(!zcl_build_obs_pq_matches(&observation, observation.source_root,
+                                         NULL, observation.target_triple));
+        ASSERT(!zcl_build_obs_pq_matches(&observation, observation.source_root,
+                                         observation.recipe_lock_root, NULL));
+    } TEST_END
+    return failures;
+}
+
+static int test_bf_pq_observation_codec(void)
+{
+    int failures = 0;
+    struct bf_pq_fixture fixture = {0};
+    TEST_CASE("build_fabric: real SHAKE192s PQ observation fixture") {
+        ASSERT(bf_pq_fixture_init(&fixture));
+        failures += bf_pq_roundtrip(&fixture);
+        failures += bf_pq_tampering(&fixture);
+        failures += bf_pq_signed_noncanonical(&fixture);
+        failures += bf_pq_invalid_sign(&fixture);
+        failures += bf_pq_invalid_targets(&fixture);
+        failures += bf_pq_secret_rejection(&fixture);
+        failures += bf_pq_sign_aliases(&fixture);
+        failures += bf_pq_verify_aliases(&fixture);
+        failures += bf_pq_failed_build(&fixture);
+    } TEST_END
+    memory_cleanse(&fixture, sizeof(fixture));
     return failures;
 }
 
@@ -6446,6 +6782,7 @@ static int bf_original_cases(bool wiring)
     failures += test_bf_assembler_identity_is_version();
     failures += test_bf_linker_identity_bound();
     failures += test_bf_execution_observation_codec();
+    failures += test_bf_pq_observation_codec();
     failures += test_bf_worker_identity_capability_honesty();
     failures += test_bf_confined_worker();
     failures += test_bf_confined_test_worker();
