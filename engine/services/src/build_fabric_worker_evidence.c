@@ -103,7 +103,7 @@ struct zcl_result build_fabric_worker_store_artifact(
         sha3_256(bytes + off, take, manifest.chunk_sha3[i]);
         if (!vcs_object_put_addressed(workspace, manifest.chunk_sha3[i],
                                       bytes + off, take))
-            return ZCL_ERR(-1, "cannot persist build artifact chunk %u", i);
+            return ZCL_ERR(-1, "Could not save build output part %u. Check that the workspace is writable and has free space, then retry.", i);
     }
     uint8_t wire[VCS_BUILD_ARTIFACT_WIRE_MAX];
     size_t wire_len = 0;
@@ -111,7 +111,7 @@ struct zcl_result build_fabric_worker_store_artifact(
         !vcs_build_artifact_manifest_v1_serialize(
             &manifest, wire, sizeof(wire), &wire_len) ||
         !vcs_object_put_addressed(workspace, manifest_root, wire, wire_len))
-        return ZCL_ERR(-1, "cannot persist build artifact manifest");
+        return ZCL_ERR(-1, "Could not prepare or save the build output summary. Check that the workspace is writable and has free space, then retry.");
     return ZCL_OK;
 }
 

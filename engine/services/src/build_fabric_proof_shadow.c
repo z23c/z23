@@ -186,7 +186,7 @@ struct zcl_result build_fabric_proof_shadow_attach(
     const struct build_fabric_attach_report *report)
 {
     if (!ctx || !report)
-        return ZCL_ERR(-1, "proof shadow requires a context and a report");
+        return ZCL_ERR(-1, "Could not compare build verification results: required context or a build report is missing. Retry from the build request.");
     struct bfpc_live *l = &ctx->live;
     bfps_count_attach(l, report->disposition);
     struct vcs_proof_reuse_decision decision;
@@ -206,7 +206,7 @@ struct zcl_result build_fabric_proof_shadow_attach(
                  report->executor_key[0] ? report->executor_key : "none",
                  build_fabric_attach_disposition_string(report->disposition),
                  unavailable);
-        return ZCL_ERR(-1, "proof-shadow-unavailable: %s", unavailable);
+        return ZCL_ERR(-1, "proof-shadow-unavailable: Could not compare build verification results (%s). Check the build request and verification details before retrying.", unavailable);
     }
     bool agree = bfps_count_pair(l, report->disposition, &decision);
     LOG_INFO(BFPS_LOG,

@@ -50,9 +50,9 @@ struct zcl_result build_fabric_proof_compile_key(
     struct vcs_component_proof_key_v1 *out)
 {
     if (!workspace || !action || !input_bytes_root || !out)
-        return ZCL_ERR(-1, "proof compile key requires action and input");
+        return ZCL_ERR(-1, "Could not identify this build for verification: required build details are missing. Retry from the build request.");
 #if defined(_WIN32)
-    return ZCL_ERR(-1, "proof-key-unavailable: no qualified Windows executor");
+    return ZCL_ERR(-1, "proof-key-unavailable: Build verification is not available with this Windows executor. Use a qualified executor to verify this build.");
 #else
     /* The cached capsule and descriptor, as attach composes its key: no
      * toolchain re-capture launches, only the runtime closure probes. */
