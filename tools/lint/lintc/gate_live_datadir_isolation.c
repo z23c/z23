@@ -56,7 +56,9 @@ static int ldi_number(const char *s, int *n)
 static int ldi_env_number(const char *name, const char *value, int *n)
 {
     if (ldi_number(value, n))
-        return die("z23-lint: invalid nonnegative integer for %s\n", name);
+        return die("z23-lint: invalid nonnegative integer for %s\n"
+                   "  Set this environment variable to a whole number from 0 to INT_MAX,\n"
+                   "  using digits only, or unset it to use the default.\n", name);
     return 0;
 }
 

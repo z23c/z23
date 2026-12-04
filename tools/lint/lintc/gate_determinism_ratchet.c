@@ -66,7 +66,9 @@ struct dtr_ctx {
 
 static void dtr_over(const char *what, long n)
 {
-    fprintf(stderr, "check-determinism-ratchet: %s exceeds %ld\n", what, n);
+    fprintf(stderr, "check-determinism-ratchet: %s exceeds %ld\n"
+            "  The checker reached its input limit and could not finish.\n"
+            "  Check the input for oversized or repeated entries before retrying.\n", what, n);
     exit(2);
 }
 

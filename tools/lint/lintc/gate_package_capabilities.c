@@ -83,7 +83,9 @@ static int pc_open_classes(const char *root, struct sr_set *classes, FILE *out)
     if (rc == -1) {
         fprintf(out, "check_package_capabilities: UNPROVEN — cannot read %s\n", path);
         fputs("  That file is the closed list of class names a manifest may use.\n"
-             "  Without it every declared name would have to be believed.\n", out);
+             "  Without it every declared name would have to be believed.\n"
+             "  Check that the file exists and is readable in the source tree\n"
+             "  being checked, then retry. No capability verdict was produced.\n", out);
         return 2;
     }
     if (rc)
