@@ -311,7 +311,7 @@ static struct zcl_result seal_register_supervisor(
     if (!svc)
         return ZCL_ERR(-1, "segment_sealer: register: null svc");
     if (!supervisor_start())
-        return ZCL_ERR(-2, "segment_sealer: supervisor_start failed");
+        return ZCL_ERR(-2, "Block archive sealing could not start its background monitor. Restart Z23 to try again; if this continues, share this error with support.");
 
     supervisor_child_id id = atomic_load(&g_seal_supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -333,7 +333,7 @@ static struct zcl_result seal_register_supervisor(
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_chain_sup, &g_seal_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-3, "segment_sealer: supervisor_register failed");
+        return ZCL_ERR(-3, "Block archive sealing could not register with the background monitor. Restart Z23 to try again; if this continues, share this error with support.");
     atomic_store(&g_seal_supervisor_id, id);
     seal_heartbeat(svc);
     return ZCL_OK;

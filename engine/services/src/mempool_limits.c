@@ -169,7 +169,7 @@ static void ml_on_stall(struct liveness_contract *c)
 static struct zcl_result ml_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-4, "mempool_limits: supervisor_start failed");
+        return ZCL_ERR(-4, "Pending transaction cleanup could not start its background monitor. Restart Z23 to try again; if this continues, share this error with support.");
 
     supervisor_child_id id = atomic_load(&g_ml.supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -189,7 +189,7 @@ static struct zcl_result ml_register_supervisor(void)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_op_sup, &g_ml_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-5, "mempool_limits: supervisor_register failed");
+        return ZCL_ERR(-5, "Pending transaction cleanup could not register with the background monitor. Restart Z23 to try again; if this continues, share this error with support.");
     atomic_store(&g_ml.supervisor_id, id);
     supervisor_progress(id, atomic_load(&g_ml.loop_ticks));
     supervisor_tick(id);

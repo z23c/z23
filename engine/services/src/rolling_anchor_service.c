@@ -664,7 +664,7 @@ struct zcl_result rolling_anchor_start(struct main_state *ms, const char *datadi
     id = supervisor_register_in_domain(g_chain_sup, &g_ra_contract);
     atomic_store(&g_ra_supervisor_id, id);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-2, "rolling_anchor_start: supervisor register failed");
+        return ZCL_ERR(-2, "Block history fingerprint updates could not register with the background monitor. Restart Z23 to try again; if this continues, share this error with support.");
     supervisor_progress(id, (int64_t)rolling_anchor_effective_prefix_end());
     supervisor_tick(id);
     return ZCL_OK;
