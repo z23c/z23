@@ -129,11 +129,11 @@ static struct zcl_result npr_binding_check(const struct json_value *input,
         bound_token = plan->before.pending_start_token;
     }
     if (json_get_int(generation) != plan->before.generation)
-        return ZCL_ERR(-1, "resident-generation-stale: supplied generation is not current");
+        return ZCL_ERR(-1, "resident-generation-stale: supplied generation is not current; review the app version before retrying; do not reuse an older observation");
     if (strcmp(json_get_str(nonce), bound_nonce) != 0)
-        return ZCL_ERR(-1, "resident-nonce-stale: supplied nonce is not the stored observation");
+        return ZCL_ERR(-1, "resident-nonce-stale: supplied nonce is not the stored observation; review the app version before retrying; do not reuse an older observation");
     if ((uint64_t)json_get_int(token) != bound_token)
-        return ZCL_ERR(-1, "resident-token-stale: supplied start_token is not the stored observation");
+        return ZCL_ERR(-1, "resident-token-stale: supplied start_token is not the stored observation; review the app version before retrying; do not reuse an older observation");
     return ZCL_OK;
 }
 
@@ -142,7 +142,7 @@ static struct zcl_result npr_expected_check(const struct json_value *input,
 {
     const struct json_value *v = json_get(input, "expected_generation");
     if (v && (v->type != JSON_INT || json_get_int(v) != plan->before.generation))
-        return ZCL_ERR(-1, "resident-generation-precondition: expected serving generation differs");
+        return ZCL_ERR(-1, "resident-generation-precondition: expected serving generation differs; review the app version before retrying; do not reuse an older observation");
     return ZCL_OK;
 }
 

@@ -452,7 +452,7 @@ static void plg_response_failed(struct zcl_command_reply *reply, const char *wha
     json_free(&reply->data);
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                            "PLUGIN_RESPONSE_ALLOC", what, false, true,
-                           "plugin operation completed but response allocation failed", "");
+                           "The plugin operation completed, but there was not enough memory to prepare its reply. Check plugin status before repeating the operation.", "");
 }
 
 static enum plugin_attest_status plg_add_paths(const char *root, const char *name,

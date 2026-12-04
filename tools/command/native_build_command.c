@@ -308,7 +308,7 @@ static void bf_job_transition(const struct zcl_command_request *request,
         return;
     const char *job_id = bf_arg(request, "job_id");
     if (!job_id) {
-        bf_fail(reply, "MISSING_JOB_ID", "job_id is required", "", false);
+        bf_fail(reply, "MISSING_JOB_ID", "job_id is required; use the job_id returned by your build plan", "", false);
         return;
     }
     struct node_db local, *ndb = NULL;
@@ -343,7 +343,7 @@ void zcl_native_handle_metaverse_build_status(
     sqlite3 *db = NULL;
     struct node_db ndb;
     if (!job_id || !bf_open_read(request, reply, &db, &ndb)) {
-        if (!job_id) bf_fail(reply, "MISSING_JOB_ID", "job_id is required", "", false);
+        if (!job_id) bf_fail(reply, "MISSING_JOB_ID", "job_id is required; use the job_id returned by your build plan", "", false);
         return;
     }
     struct db_build_job job;
@@ -352,7 +352,7 @@ void zcl_native_handle_metaverse_build_status(
     int count = found ? db_build_job_actions(&ndb, job_id, rows,
                                               BF_NATIVE_MAX_ACTIONS) : 0;
     zcl_native_node_db_close_readonly(&db, &ndb);
-    if (!found) { bf_fail(reply, "BUILD_NOT_FOUND", "build job not found", job_id, false); return; }
+    if (!found) { bf_fail(reply, "BUILD_NOT_FOUND", "build job not found; check the job_id from your build plan and use the same datadir", job_id, false); return; }
     bf_render_job(&reply->data, &job);
     struct json_value actions;
     json_init(&actions); json_set_array(&actions);
@@ -377,7 +377,7 @@ void zcl_native_handle_metaverse_build_receipt(
     struct db_build_receipt row;
     bool found = db_build_receipt_find(&ndb, receipt_id, &row);
     zcl_native_node_db_close_readonly(&db, &ndb);
-    if (!found) { bf_fail(reply, "RECEIPT_NOT_FOUND", "build receipt not found", receipt_id, false); return; }
+    if (!found) { bf_fail(reply, "RECEIPT_NOT_FOUND", "build receipt not found; check the receipt_id and use the datadir where the build ran", receipt_id, false); return; }
     (void)json_push_kv_str(&reply->data, "receipt_id", row.receipt_id);
     (void)json_push_kv_str(&reply->data, "action_id", row.action_id);
     (void)json_push_kv_str(&reply->data, "job_id", row.job_id);
