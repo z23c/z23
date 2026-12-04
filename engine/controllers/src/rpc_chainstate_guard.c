@@ -34,7 +34,8 @@ bool rpc_require_chainstate_lookup_ready(const struct main_state *ms,
     int tip_height = ms ? active_chain_height(&ms->chain_active) : -1;
     char msg[192];
     snprintf(msg, sizeof(msg),
-             "%s unavailable: active chain tip height %d has no block index entry",
+             "%s unavailable: active chain tip height %d has no block index entry. "
+             "Check node status and logs before retrying.",
              operation ? operation : "Chainstate lookup", tip_height);
     json_rpc_error_full(result, RPC_INTERNAL_ERROR, msg, method);
     return false;

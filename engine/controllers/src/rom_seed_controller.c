@@ -117,8 +117,9 @@ void zcl_native_handle_rom_seed_artifacts(
     json_set_object(&registry_obj);
     (void)json_push_kv_bool(&registry_obj, "available", false);
     (void)json_push_kv_str(&registry_obj, "note",
-        "artifact registry (dumpstate rom_seed) is not wired into this "
-        "build; showing serve-log-derived stats only");
+        "This build cannot list the artifact registry here. The statistics "
+        "below come only from the local serving history; use dumpstate "
+        "rom_seed to inspect the registry.");
     (void)json_push_kv(&reply->data, "registry", &registry_obj);
     json_free(&registry_obj);
 

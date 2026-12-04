@@ -45,7 +45,7 @@ static bool rpc_repairheights(const struct json_value *params, bool help,
 
     int64_t before = db_utxo_count_missing_heights(ctx->node_db);
     if (before < 0) {
-        json_set_str(result, "Failed to count height=0 UTXOs");
+        json_set_str(result, "Could not count unspent outputs with missing heights. Check the node database logs before retrying repairheights.");
         LOG_FAIL("repair", "repairheights: count before failed");
     }
 
@@ -62,13 +62,13 @@ static bool rpc_repairheights(const struct json_value *params, bool help,
 
     int changes = db_utxo_repair_missing_heights_from_tx_index(ctx->node_db);
     if (changes < 0) {
-        json_set_str(result, "Failed to repair height=0 UTXOs");
+        json_set_str(result, "Could not repair unspent outputs with missing heights. Check the node database logs before retrying repairheights.");
         LOG_FAIL("repair", "repairheights: update failed");
     }
 
     int64_t after = db_utxo_count_missing_heights(ctx->node_db);
     if (after < 0) {
-        json_set_str(result, "Failed to count remaining height=0 UTXOs");
+        json_set_str(result, "The repair ran, but the remaining unspent outputs with missing heights could not be counted. Check the node database logs.");
         LOG_FAIL("repair", "repairheights: count after failed");
     }
 
