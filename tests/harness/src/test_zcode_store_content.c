@@ -14,6 +14,10 @@
 #include "test/test_core.h"
 
 #include "base/safe_alloc.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "slhdsa/slhdsa_kat.h"
 
 #include "models/build_fabric.h"
 #include "services/build_fabric_cache.h"
@@ -697,10 +701,13 @@ static int store_sorted_path_controls(void)
     return failures;
 }
 
+static int store_work_output_pq(void);
+
 int t_store_work_output(void)
 {
     int failures = 0;
     failures += store_sorted_path_controls();
+    failures += store_work_output_pq();
     char dd[1024];
     struct vcs_package_store *s = zs_open(
         dd, sizeof(dd), "work_output", VCS_PACKAGE_STORE_DEFAULT_QUOTA_BYTES);
@@ -1722,5 +1729,289 @@ int t_store_exact_cache_restore(void)
     node_db_close(&ndb);
     vcs_package_store_close(store);
     test_rm_rf_recursive(dd);
+    return failures;
+}
+
+struct store_pq_fixture {
+    struct zcode_work_output_pq r;
+    uint8_t pk[48], sk[96];
+    uint8_t wire[ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES + 1];
+    size_t len;
+};
+
+static bool store_pq_init(struct store_pq_fixture *f)
+{
+    uint8_t seed[72];
+    memset(seed, 23, sizeof seed);
+    bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof seed, f->pk, sizeof f->pk, f->sk, sizeof f->sk) ==
+        ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof seed);
+    memset(&f->r, 0, sizeof f->r);
+    memset(f->r.task_root, 1, 32); memset(f->r.input_root, 2, 32);
+    memset(f->r.output_root, 3, 32); memset(f->r.log_root, 4, 32);
+    memcpy(f->r.worker_pk, f->pk, 48);
+    f->r.completed_at_unix = UINT64_C(0x0807060504030201);
+    f->r.output_flags = ZCODE_WORK_OUTPUT_PQ_FLAGS_KNOWN;
+    memcpy(f->r.target_triple, "x86_64-unknown-linux-gnu",
+           sizeof "x86_64-unknown-linux-gnu");
+    return ok;
+}
+
+static int store_pq_tamper(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    static const size_t offsets[] = {0, 4, 6, 8, 40, 72, 104, 136,
+        184, 192, 196, 200, 263, 264, ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES - 1};
+    struct zcode_work_output_pq out, saved;
+    memset(&saved, 0xa5, sizeof saved);
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        out = saved;
+        f->wire[offsets[i]] ^= 1;
+        ZS_CHECK("PQ work: every field and signature tamper fails untouched",
+            !zcode_work_output_pq_verify(f->wire, f->len, NULL, &out) &&
+            !memcmp(&out, &saved, sizeof out));
+        f->wire[offsets[i]] ^= 1;
+    }
+    bool truncations_untouched = true;
+    for (size_t i = 0; i < f->len; ++i) {
+        out = saved;
+        if (zcode_work_output_pq_verify(f->wire, i, NULL, &out) ||
+            memcmp(&out, &saved, sizeof out)) truncations_untouched = false;
+    }
+    ZS_CHECK("PQ work: every truncation fails untouched", truncations_untouched);
+    ZS_CHECK("PQ work: trailing byte refused",
+        !zcode_work_output_pq_verify(f->wire, f->len + 1, NULL, &out));
+    uint8_t pin[48]; memcpy(pin, f->pk, 48); pin[0] ^= 1;
+    ZS_CHECK("PQ work: wrong worker pin refused",
+        !zcode_work_output_pq_verify(f->wire, f->len, pin, &out));
+    size_t sl = 0;
+    bool signed_wrong_domain = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.zcode.work_output.pq.v2", f->wire, ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        f->sk, 96, f->wire + ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        ZCODE_WORK_OUTPUT_PQ_SIGNATURE_BYTES, &sl);
+    ZS_CHECK("PQ work: other domain signature refused", signed_wrong_domain &&
+        !zcode_work_output_pq_verify(f->wire, f->len, NULL, &out));
+    return failures;
+}
+
+static void store_pq_invalidate(struct zcode_work_output_pq *r, size_t which)
+{
+    switch (which) {
+    case 0: memset(r->task_root, 0, 32); break;
+    case 1: memset(r->input_root, 0, 32); break;
+    case 2: memset(r->output_root, 0, 32); break;
+    case 3: memset(r->log_root, 0, 32); break;
+    case 4: memset(r->worker_pk, 0, 48); break;
+    case 5: r->output_flags = 8; break;
+    case 6: memset(r->target_triple, 'a', 64); break;
+    case 7: r->target_triple[63] = 'a'; break;
+    case 8: r->target_triple[0] = 'A'; break;
+    case 9: r->target_triple[0] = '-'; break;
+    default: memcpy(r->target_triple, "a--b", 5); break;
+    }
+}
+
+static int store_pq_invalid(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t out[ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES], saved[sizeof out];
+    memset(saved, 0xa5, sizeof saved);
+    for (size_t i = 0; i < 11; ++i) {
+        struct zcode_work_output_pq r = f->r;
+        store_pq_invalidate(&r, i);
+        memcpy(out, saved, sizeof out); size_t len = 999;
+        ZS_CHECK("PQ work: invalid record sign fails untouched",
+            !zcode_work_output_pq_sign(&r, f->pk, f->sk, out, sizeof out, &len) &&
+            len == 999 && !memcmp(out, saved, sizeof out));
+    }
+    uint8_t bad_sk[96]; memcpy(bad_sk, f->sk, 96);
+    bad_sk[48] ^= 1; size_t len = 999;
+    ZS_CHECK("PQ work: secret public binding refused",
+        !zcode_work_output_pq_sign(&f->r, f->pk, bad_sk, out, sizeof out, &len));
+    memcpy(bad_sk, f->sk, 96); bad_sk[0] ^= 1;
+    memcpy(out, saved, sizeof out);
+    ZS_CHECK("PQ work: corrupt signing seed self-verification fails untouched",
+        !zcode_work_output_pq_sign(&f->r, f->pk, bad_sk, out, sizeof out, &len) &&
+        len == 999 && !memcmp(out, saved, sizeof out));
+    memory_cleanse(bad_sk, sizeof bad_sk);
+    ZS_CHECK("PQ work: short output refused untouched",
+        !zcode_work_output_pq_sign(&f->r, f->pk, f->sk, out, sizeof out - 1, &len) &&
+        len == 999 && !memcmp(out, saved, sizeof out));
+    struct zcode_work_output_pq wrong_worker = f->r;
+    wrong_worker.worker_pk[0] ^= 1;
+    ZS_CHECK("PQ work: nonzero worker and signing key mismatch refused",
+        !zcode_work_output_pq_sign(&wrong_worker, f->pk, f->sk,
+            out, sizeof out, &len) && len == 999 && !memcmp(out, saved, sizeof out));
+    return failures;
+}
+
+union store_pq_span {
+    max_align_t align;
+    uint8_t bytes[ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES + 512];
+};
+
+static int store_pq_aliases(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    union store_pq_span spans[5], saved[5];
+    memset(spans, 0xa5, sizeof spans);
+    memcpy(spans[0].bytes, &f->r, sizeof f->r);
+    memcpy(spans[1].bytes, f->pk, 48);
+    memcpy(spans[2].bytes, f->sk, 96);
+    memcpy(saved, spans, sizeof saved);
+    for (size_t i = 0; i < 5; ++i) {
+        for (size_t j = i + 1; j < 5; ++j) {
+            void *p[] = {spans[0].bytes, spans[1].bytes, spans[2].bytes,
+                         spans[3].bytes, spans[4].bytes};
+            p[j] = p[i];
+            ZS_CHECK("PQ work: all ten sign span aliases fail untouched",
+                !zcode_work_output_pq_sign(p[0], p[1], p[2], p[3],
+                    sizeof spans[3], p[4]) && !memcmp(spans, saved, sizeof spans));
+        }
+    }
+    const uint8_t *tail = spans[3].bytes + ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES + 8;
+    ZS_CHECK("PQ work: spare output capacity aliases input",
+        !zcode_work_output_pq_sign(&f->r, tail, f->sk, spans[3].bytes,
+            sizeof spans[3], (size_t *)spans[4].bytes) &&
+        !memcmp(spans, saved, sizeof spans));
+    memory_cleanse(spans, sizeof spans);
+    memory_cleanse(saved, sizeof saved);
+    return failures;
+}
+
+static int store_pq_verify_aliases(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    union store_pq_span spans[3], saved[3];
+    memset(spans, 0xa5, sizeof spans);
+    memcpy(spans[0].bytes, f->wire, f->len);
+    memcpy(spans[1].bytes, f->pk, 48);
+    memcpy(saved, spans, sizeof saved);
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = i + 1; j < 3; ++j) {
+            void *p[] = {spans[0].bytes, spans[1].bytes, spans[2].bytes};
+            p[j] = p[i];
+            ZS_CHECK("PQ work: all verify aliases fail untouched",
+                !zcode_work_output_pq_verify(p[0], f->len, p[1], p[2]) &&
+                !memcmp(spans, saved, sizeof spans));
+        }
+    }
+    return failures;
+}
+
+static int store_pq_nulls(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    union store_pq_span out;
+    size_t len = 999;
+    for (size_t i = 0; i < 5; ++i) {
+        const void *p[] = {&f->r, f->pk, f->sk, out.bytes, &len};
+        p[i] = NULL;
+        ZS_CHECK("PQ work: missing sign span refused",
+            !zcode_work_output_pq_sign(p[0], p[1], p[2], (uint8_t *)p[3],
+                sizeof out, (size_t *)p[4]) && len == 999);
+    }
+    ZS_CHECK("PQ work: missing verify wire refused",
+        !zcode_work_output_pq_verify(NULL, f->len, NULL, (void *)out.bytes));
+    ZS_CHECK("PQ work: missing verify result refused",
+        !zcode_work_output_pq_verify(f->wire, f->len, NULL, NULL));
+    ZS_CHECK("PQ work: missing matching record refused",
+        !zcode_work_output_pq_matches_task(NULL, f->r.task_root, f->r.input_root));
+    ZS_CHECK("PQ work: missing matching task refused",
+        !zcode_work_output_pq_matches_task(&f->r, NULL, f->r.input_root));
+    ZS_CHECK("PQ work: missing matching input refused",
+        !zcode_work_output_pq_matches_task(&f->r, f->r.task_root, NULL));
+    return failures;
+}
+
+static int store_pq_signed_invalid(struct store_pq_fixture *f);
+static int store_pq_failed_exit(struct store_pq_fixture *f);
+
+static int store_work_output_pq(void)
+{
+    int failures = 0;
+    struct store_pq_fixture f = {0};
+    bool ok = store_pq_init(&f);
+    ZS_CHECK("PQ work: deterministic fixture generates", ok);
+    if (ok) ok = zcode_work_output_pq_sign(&f.r, f.pk, f.sk,
+        f.wire, sizeof f.wire, &f.len);
+    ZS_CHECK("PQ work: sign exact fixed wire", ok &&
+        f.len == ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES);
+    if (ok) {
+        struct zcode_work_output_pq out;
+        ZS_CHECK("PQ work: optional and exact pin verify canonical record",
+            zcode_work_output_pq_verify(f.wire, f.len, NULL, &out) &&
+            !memcmp(&out, &f.r, sizeof out) &&
+            zcode_work_output_pq_verify(f.wire, f.len, f.pk, &out));
+        static const uint8_t time_le[] = {1,2,3,4,5,6,7,8};
+        ZS_CHECK("PQ work: fixed magic version algorithm and LE timestamp",
+            !memcmp(f.wire, "ZWOP\1\0\1\0", 8) &&
+            !memcmp(f.wire + 184, time_le, 8));
+        ZS_CHECK("PQ work: exact task roots match success",
+            zcode_work_output_pq_matches_task(&out, f.r.task_root, f.r.input_root));
+        ZS_CHECK("PQ work: wrong task and input fail",
+            !zcode_work_output_pq_matches_task(&out, f.r.input_root, f.r.input_root) &&
+            !zcode_work_output_pq_matches_task(&out, f.r.task_root, f.r.task_root));
+        failures += store_pq_verify_aliases(&f);
+        failures += store_pq_nulls(&f);
+        failures += store_pq_aliases(&f);
+        failures += store_pq_invalid(&f);
+        failures += store_pq_signed_invalid(&f);
+        failures += store_pq_tamper(&f);
+        failures += store_pq_failed_exit(&f);
+    }
+    memory_cleanse(&f, sizeof f);
+    return failures;
+}
+
+static void store_pq_bad_payload(uint8_t *wire, size_t which)
+{
+    if (which < 4) { memset(wire + 8 + 32 * which, 0, 32); return; }
+    switch (which) {
+    case 4: memset(wire + 136, 0, 48); break;
+    case 5: zcl_write_u32_le(wire + 196, 8); break;
+    case 6: wire[263] = 1; break;
+    case 7: wire[200] = 'A'; break;
+    default: memset(wire + 200, 'a', 64); break;
+    }
+}
+
+static int store_pq_signed_invalid(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES];
+    struct zcode_work_output_pq out, saved;
+    memset(&saved, 0xa5, sizeof saved);
+    for (size_t i = 0; i < 9; ++i) {
+        memcpy(wire, f->wire, sizeof wire); store_pq_bad_payload(wire, i);
+        size_t sl = 0;
+        bool signed_ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_WORK_OUTPUT_PQ_DOMAIN, wire, ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+            f->sk, 96, wire + ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+            ZCODE_WORK_OUTPUT_PQ_SIGNATURE_BYTES, &sl);
+        out = saved;
+        ZS_CHECK("PQ work: valid signatures cannot admit malformed records",
+            signed_ok && !zcode_work_output_pq_verify(wire, sizeof wire, NULL, &out) &&
+            !memcmp(&out, &saved, sizeof out));
+    }
+    return failures;
+}
+
+static int store_pq_failed_exit(struct store_pq_fixture *f)
+{
+    int failures = 0;
+    struct zcode_work_output_pq out;
+    memset(f->r.output_root, 0, 32);
+    for (int32_t exit_code = -23; exit_code <= 23; exit_code += 46) {
+        f->r.exit_code = exit_code;
+        ZS_CHECK("PQ work: either failed exit can omit output root",
+            zcode_work_output_pq_sign(&f->r, f->pk, f->sk, f->wire,
+                sizeof f->wire, &f->len) &&
+            zcode_work_output_pq_verify(f->wire, f->len, f->pk, &out) &&
+            out.exit_code == exit_code &&
+            zcl_read_u32_le(f->wire + 192) == (uint32_t)exit_code &&
+            !zcode_work_output_pq_matches_task(&out, f->r.task_root, f->r.input_root));
+    }
     return failures;
 }

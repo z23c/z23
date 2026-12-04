@@ -6,6 +6,10 @@
 #include "vcs/package_content.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_store.h"
+#include "base/bytes.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -185,4 +189,136 @@ enum vcs_zcode_work_output_result vcs_zcode_work_output_get(
     return vcs_zcode_work_output_get_bounded(store, package_root,
         expected_action_root, VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES - 32u,
         out, out_len);
+}
+
+/* Allocation-free authenticated work-output claims. */
+static bool work_pq_disjoint(const void *const *ptrs, const size_t *sizes,
+                             size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!ptrs[i] || sizes[i] > UINTPTR_MAX - (uintptr_t)ptrs[i])
+            return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t a = (uintptr_t)ptrs[i], b = (uintptr_t)ptrs[j];
+            if (a <= b ? b - a < sizes[i] : a - b < sizes[j])
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool work_pq_target(const char target[64])
+{
+    size_t end = 0, separators = 0, component = 0;
+    while (end < 64 && target[end]) {
+        unsigned char c = (unsigned char)target[end++];
+        if (c == '-') {
+            if (!component) return false;
+            component = 0;
+            ++separators;
+        } else {
+            if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789_", c)) return false;
+            ++component;
+        }
+    }
+    if (end == 64 || !component || separators < 2) return false;
+    return zcl_bytes_all_zero((const uint8_t *)target + end, 64 - end);
+}
+
+static bool work_pq_valid(const struct zcode_work_output_pq *r)
+{
+    return r && !zcl_bytes_all_zero(r->task_root, 32) &&
+        !zcl_bytes_all_zero(r->input_root, 32) &&
+        (r->exit_code != 0 || !zcl_bytes_all_zero(r->output_root, 32)) &&
+        !zcl_bytes_all_zero(r->log_root, 32) &&
+        !zcl_bytes_all_zero(r->worker_pk, 48) &&
+        !(r->output_flags & ~ZCODE_WORK_OUTPUT_PQ_FLAGS_KNOWN) &&
+        work_pq_target(r->target_triple);
+}
+
+static void work_pq_encode(const struct zcode_work_output_pq *r, uint8_t *p)
+{
+    memcpy(p, "ZWOP", 4);
+    zcl_write_u16_le(p + 4, 1);
+    zcl_write_u16_le(p + 6, ZCL_SLHDSA_ENV_SHAKE_192S);
+    memcpy(p + 8, r->task_root, 32);
+    memcpy(p + 40, r->input_root, 32);
+    memcpy(p + 72, r->output_root, 32);
+    memcpy(p + 104, r->log_root, 32);
+    memcpy(p + 136, r->worker_pk, 48);
+    zcl_write_u64_le(p + 184, r->completed_at_unix);
+    zcl_write_u32_le(p + 192, (uint32_t)r->exit_code);
+    zcl_write_u32_le(p + 196, r->output_flags);
+    memcpy(p + 200, r->target_triple, 64);
+}
+
+static bool work_pq_decode(const uint8_t *p, struct zcode_work_output_pq *r)
+{
+    if (memcmp(p, "ZWOP", 4) || zcl_read_u16_le(p + 4) != 1 ||
+        zcl_read_u16_le(p + 6) != ZCL_SLHDSA_ENV_SHAKE_192S) return false;
+    memcpy(r->task_root, p + 8, 32);
+    memcpy(r->input_root, p + 40, 32);
+    memcpy(r->output_root, p + 72, 32);
+    memcpy(r->log_root, p + 104, 32);
+    memcpy(r->worker_pk, p + 136, 48);
+    r->completed_at_unix = zcl_read_u64_le(p + 184);
+    r->exit_code = zcl_read_i32_le(p + 192);
+    r->output_flags = zcl_read_u32_le(p + 196);
+    memcpy(r->target_triple, p + 200, 64);
+    return work_pq_valid(r);
+}
+
+bool zcode_work_output_pq_sign(const struct zcode_work_output_pq *r,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    const void *ptrs[] = {r, pk, sk, out, out_len};
+    const size_t sizes[] = {sizeof(*r), 48, 96, out_cap, sizeof(*out_len)};
+    if (!work_pq_disjoint(ptrs, sizes, 5) ||
+        out_cap < ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES) return false;
+    if (!work_pq_valid(r) || memcmp(r->worker_pk, pk, 48) ||
+        memcmp(sk + 48, pk, 48)) return false;
+    uint8_t scratch[ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES] = {0};
+    size_t sig_len = 0;
+    work_pq_encode(r, scratch);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_WORK_OUTPUT_PQ_DOMAIN, scratch, ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        sk, 96, scratch + ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        ZCODE_WORK_OUTPUT_PQ_SIGNATURE_BYTES, &sig_len);
+    if (ok) ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_WORK_OUTPUT_PQ_DOMAIN, scratch, ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        pk, 48, scratch + ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES, sig_len);
+    if (ok) {
+        memcpy(out, scratch, sizeof scratch);
+        *out_len = sizeof scratch;
+    }
+    memory_cleanse(scratch, sizeof scratch);
+    return ok;
+}
+
+bool zcode_work_output_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t worker_pin[48], struct zcode_work_output_pq *out)
+{
+    const void *ptrs[] = {wire, out, worker_pin};
+    const size_t sizes[] = {wire_len, sizeof(*out), 48};
+    if (wire_len != ZCODE_WORK_OUTPUT_PQ_WIRE_BYTES ||
+        !work_pq_disjoint(ptrs, sizes, worker_pin ? 3 : 2)) return false;
+    struct zcode_work_output_pq parsed = {0};
+    bool ok = work_pq_decode(wire, &parsed);
+    if (ok && worker_pin) ok = memcmp(parsed.worker_pk, worker_pin, 48) == 0;
+    if (ok) ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_WORK_OUTPUT_PQ_DOMAIN, wire, ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        parsed.worker_pk, 48, wire + ZCODE_WORK_OUTPUT_PQ_PAYLOAD_BYTES,
+        ZCODE_WORK_OUTPUT_PQ_SIGNATURE_BYTES);
+    if (ok) memcpy(out, &parsed, sizeof parsed);
+    memory_cleanse(&parsed, sizeof parsed);
+    return ok;
+}
+
+bool zcode_work_output_pq_matches_task(const struct zcode_work_output_pq *r,
+    const uint8_t task_root[32], const uint8_t input_root[32])
+{
+    return work_pq_valid(r) && task_root && input_root && r->exit_code == 0 &&
+        memcmp(r->task_root, task_root, 32) == 0 &&
+        memcmp(r->input_root, input_root, 32) == 0;
 }
