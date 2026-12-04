@@ -665,7 +665,7 @@ void boot_stage_advance_to(enum boot_stage next)
 {
     if (next < 0 || next >= BOOT_STAGE__MAX) {
         fprintf(stderr,  // obs-ok:boot-stage-fatal-precedes-abort
-            "[boot-stage] FATAL invalid target stage %d (max %d)\n",
+            "[boot-stage] FATAL: The node stopped because stage %d is outside the supported range (max %d). Save this log and report the problem.\n",
             (int)next, (int)BOOT_STAGE__MAX);
         fflush(stderr);
         abort(); // abort-ok: a stage outside the enum is a caller bug, not input; the void return leaves no way to refuse it
@@ -694,8 +694,8 @@ void boot_stage_advance_to(enum boot_stage next)
      * stages". */
     if (next < g_boot_stage) {
         fprintf(stderr,  // obs-ok:boot-stage-fatal-precedes-abort
-            "[boot-stage] FATAL misorder: cannot move BACKWARD %s -> %s. "
-            "See BOOT_INVARIANTS.md.\n",
+            "[boot-stage] FATAL: The node stopped because it tried to return to an earlier stage: %s -> %s. "
+            "Save this log and report the problem (see BOOT_INVARIANTS.md).\n",
             boot_stage_name(g_boot_stage), boot_stage_name(next));
         fflush(stderr);
         abort(); // abort-ok: catching a re-entered boot phase is this state machine's whole purpose; continuing runs stage work against the wrong guarantees

@@ -234,9 +234,9 @@ bool resident_launch_kill_reap(uint64_t pid64, uint32_t grace_ms, int *status)
         }
         if (got < 0 && errno == ECHILD) return true; /* already reaped */
         if (got < 0 && errno != EINTR)
-            LOG_FAIL("resident.launch", "reap of pid %lld failed: %s", (long long)pid, strerror(errno));
+            LOG_FAIL("resident.launch", "Could not collect the exit status of process %lld: %s. Check whether the process is still running before retrying.", (long long)pid, strerror(errno));
         if (resident_mono_ns() >= end)
-            LOG_FAIL("resident.launch", "pid %lld not reaped within %u ms of SIGKILL", (long long)pid, (unsigned)grace_ms);
+            LOG_FAIL("resident.launch", "Process %lld did not finish cleanup within %u ms after a forced stop (SIGKILL). Check whether it is still running before retrying.", (long long)pid, (unsigned)grace_ms);
         struct timespec nap = {0, 1000000};
         nanosleep(&nap, NULL);
     }

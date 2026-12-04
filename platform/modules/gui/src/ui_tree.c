@@ -133,7 +133,7 @@ void gui_split(struct gui_tree *t, const char *id, enum gui_dir dir)
 {
     if (!t) return;
     if (!id || !*id) { fail(t, "split needs an id"); return; }
-    if (dir != GUI_ROW && dir != GUI_COL) { fail(t, "invalid split direction"); return; }
+    if (dir != GUI_ROW && dir != GUI_COL) { fail(t, "Cannot arrange the window panes. Choose a row or column layout."); return; }
     struct gui_node *n = add(t, GUI_SPLIT, id, GS_BODY);
     if (!n) return;
     n->dir = dir;
@@ -167,7 +167,7 @@ static void guisp_validate_split(struct gui_tree *t, const struct gui_node *n)
         return;
     }
     if (t->nodes[n->first].kind == GUI_DIALOG || t->nodes[n->last].kind == GUI_DIALOG)
-        fail(t, "dialog cannot be a split pane");
+        fail(t, "Cannot place a dialog inside a split pane. Open the dialog separately.");
 }
 
 static void guisp_validate_tabs(struct gui_tree *t, const struct gui_node *n)
