@@ -73,7 +73,7 @@ static struct zcl_result znic_build_script(
         return ZCL_ERR(-1, "unknown ZNAM wallet operation");
     }
     return *script_len > 0
-        ? ZCL_OK : ZCL_ERR(-2, "ZNAM OP_RETURN does not satisfy protocol limits");
+        ? ZCL_OK : ZCL_ERR(-2, "This name update could not be prepared; check the name, record type, and text length, then try again");
 }
 
 static bool znic_prepare_context_complete(

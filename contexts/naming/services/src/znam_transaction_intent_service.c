@@ -130,7 +130,7 @@ static struct zcl_result zni_request_validate(
     if (!zni_request_header_valid(r))
         return ZCL_ERR(-4, "scope and idempotency key are required");
     if (!znam_validate_name(r->name))
-        return ZCL_ERR(-5, "invalid ZNAM name");
+        return ZCL_ERR(-5, "Choose a name with 1-63 lowercase letters, numbers, or hyphens; do not start or end with a hyphen");
     switch (r->operation) {
     case ZNAM_INTENT_REGISTER:
     case ZNAM_INTENT_UPDATE:
@@ -145,7 +145,7 @@ static struct zcl_result zni_request_validate(
         return ZCL_OK;
     case ZNAM_INTENT_SET_TEXT:
         return zni_request_text_valid(r)
-            ? ZCL_OK : ZCL_ERR(-8, "ZNAM text record is invalid");
+            ? ZCL_OK : ZCL_ERR(-8, "Enter a text record key (1-32 bytes) and a value of at most 128 bytes");
     default:
         return ZCL_ERR(-9, "unknown ZNAM intent operation");
     }
