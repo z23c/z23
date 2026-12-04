@@ -131,7 +131,7 @@ static int ao_spawn(char *const av[], char *const envp[], char *out,
 static void ao_report_spawn(const char *tool, int code)
 {
     if (code == 127 || code == 128)
-        fprintf(stderr, "%s: FATAL — cannot run %s (exit %d)\n", k_ao_gate,
+        fprintf(stderr, "%s: FATAL — cannot run %s (exit %d); check that the tool is installed and available on PATH, then retry.\n", k_ao_gate,
                 tool, code);
 }
 

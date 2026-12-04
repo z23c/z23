@@ -27,7 +27,7 @@
 enum { NI_MAX = 4096, NI_PATH = 512, NI_VMAX = 256, NI_VLINE = 1024 };
 static const char k_ndh[] = "check-no-dev-history-in-contracts";
 static const char k_ndh_hint[] =
-    "no in-scope *.h (**/include/**) or *.def file found -- was a dir renamed/moved?";
+    "no in-scope *.h (**/include/**) or *.def file found -- check that you are running from the repository root and that the expected directories have not been renamed or moved.";
 static const char k_ndh_cov_hint[] =
     "Re-run from a clean checkout. If a listed file genuinely left this "
     "gate's scope, move it under an allowlisted path (docs/, vendor/, a "

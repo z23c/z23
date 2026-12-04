@@ -376,7 +376,7 @@ static int ck_verdict(struct ck_run *g, const struct ck_recs *recs)
     }
     ck_str_free(&gen);
     if (g->fail) {
-        puts("check_cookbook: FAILED");
+        puts("check_cookbook: FAILED — review the recipe and document errors above, fix them, then rerun check-cookbook.");
         return 1;
     }
     printf("check_cookbook: clean — %d run, %d ask, %d read recipe(s) from %s; %s matches\n",
