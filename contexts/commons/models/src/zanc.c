@@ -30,7 +30,7 @@ bool db_zanc_validate(const struct zanc_anchor *a, struct ar_errors *errors)
 {
     ar_errors_clear(errors);
     if (!a) {
-        ar_errors_add(errors, "anchor", "is NULL");
+        ar_errors_add(errors, "anchor", "is missing; provide the anchor record to validate");
         return false;
     }
 
@@ -38,14 +38,14 @@ bool db_zanc_validate(const struct zanc_anchor *a, struct ar_errors *errors)
 
     validates_custom(errors,
         zanc_hash_type_valid(a->hash_type),
-        "hash_type", "is not a supported ZANC hash type");
+        "hash_type", "is not supported; choose one of the supported anchor hash types");
     validates_custom(errors,
         memcmp(a->txid, zero32, 32) != 0,
-        "txid", "can't be all zero");
+        "txid", "cannot contain only zeros; provide the anchor's transaction ID");
     validates_non_negative(errors, a, height);
     validates_custom(errors,
         zanc_label_valid(a->label, strnlen(a->label, ZANC_LABEL_MAX + 1)),
-        "label", "is not a valid bounded UTF-8 label");
+        "label", "must be valid UTF-8 text of at most 32 bytes without C0 control characters; shorten it, fix its encoding, or remove characters such as tabs and newlines");
 
     return !ar_errors_any(errors);
 }

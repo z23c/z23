@@ -26,35 +26,35 @@ bool db_zcode_lane_receipt_validate(
 {
     ar_errors_clear(errors);
     if (!row) {
-        validates_custom(errors, false, "record", "is null");
+        validates_custom(errors, false, "record", "is missing; provide the receipt record to validate");
         return false;
     }
     validates_custom(errors, lane_hex(row->receipt_id, false),
-                     "receipt_id", "must be a SHA3 root");
+                     "receipt_id", "must contain 64 lowercase hexadecimal characters; copy the full receipt hash");
     validates_custom(errors, lane_hex(row->source_root_sha3, false),
-                     "source_root_sha3", "must be a SHA3 root");
+                     "source_root_sha3", "must contain 64 lowercase hexadecimal characters; copy the full source hash");
     validates_custom(errors, lane_hex(row->task_root_sha3, false),
-                     "task_root_sha3", "must be a SHA3 root");
+                     "task_root_sha3", "must contain 64 lowercase hexadecimal characters; copy the full task hash");
     validates_custom(errors, lane_hex(row->candidate_root_sha3, false),
-                     "candidate_root_sha3", "must be a SHA3 root");
+                     "candidate_root_sha3", "must contain 64 lowercase hexadecimal characters; copy the full candidate hash");
     validates_custom(errors, lane_hex(row->proof_policy_root_sha3, false),
-                     "proof_policy_root_sha3", "must be a SHA3 root");
+                     "proof_policy_root_sha3", "must contain 64 lowercase hexadecimal characters; copy the full proof policy hash");
     validates_custom(errors, lane_hex(row->proof_set_root_sha3, true),
-                     "proof_set_root_sha3", "must be empty or a SHA3 root");
+                     "proof_set_root_sha3", "must be empty or contain 64 lowercase hexadecimal characters; copy the full proof set hash if supplied");
     validates_custom(errors, lane_hex(row->prior_receipt_root_sha3, true),
-                     "prior_receipt_root_sha3", "must be empty or a SHA3 root");
+                     "prior_receipt_root_sha3", "must be empty or contain 64 lowercase hexadecimal characters; copy the full previous receipt hash if supplied");
     validates_custom(errors, lane_hex(row->signer_pubkey, false),
-                     "signer_pubkey", "must be an Ed25519 public key");
+                     "signer_pubkey", "must contain 64 lowercase hexadecimal characters; copy the signer's full Ed25519 public key");
     validates_custom(errors, row->lane >= 1 && row->lane <= 3,
-                     "lane", "must be FRONTIER, CANDIDATE, or PROVEN");
+                     "lane", "must be FRONTIER (1), CANDIDATE (2), or PROVEN (3); choose one of these stages");
     validates_custom(errors,
         (row->lane == 1 && !row->proof_set_root_sha3[0] &&
          !row->prior_receipt_root_sha3[0]) ||
         (row->lane > 1 && row->proof_set_root_sha3[0] &&
          row->prior_receipt_root_sha3[0]),
-        "lane_roots", "must match the immutable promotion shape");
+        "lane_roots", "must leave proof set and previous receipt hashes empty for FRONTIER, and provide both for CANDIDATE or PROVEN");
     validates_custom(errors, row->created_at > 0,
-                     "created_at", "must be positive");
+                     "created_at", "must be greater than zero; provide the receipt's creation time");
     return !ar_errors_any(errors);
 }
 
