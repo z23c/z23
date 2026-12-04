@@ -61,10 +61,10 @@ void agent_push_height_contract_json(
     json_push_kv_str(&obj, "external_height_is", "served_tip_height");
     json_push_kv_str(
         &obj, "external_height_semantics",
-        "getblockcount, getblockchaininfo.blocks, and P2P start_height serve H* (the provable reducer frontier)");
+        "getblockcount, getblockchaininfo.blocks, and P2P start_height report served_tip_height: the height this node can prove it has processed");
     json_push_kv_str(
         &obj, "active_tip_semantics",
-        "active_tip_height is the sync-window lookahead tip and can be one block above served_tip_height while tip_finalize waits for a canonical successor");
+        "active_tip_height tracks sync progress and can be one block above served_tip_height while the node waits for the next block to finalize the current tip");
     json_push_kv(out, key && key[0] ? key : "height_contract", &obj);
     json_free(&obj);
 }

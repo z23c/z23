@@ -445,10 +445,10 @@ bool rpc_agent_liveness(const struct json_value *params, bool help,
 {
     RPC_HELP(help, result,
         "agentliveness [full|brief]\n"
-        "\nReturn one AI/operator liveness contract that composes lane identity,\n"
-        "runtime listeners, supervisor children, and background quality lanes.\n"
-        "Default brief mode keeps bounded summary/count fields; full mode embeds\n"
-        "availability methods, supervisor domains, and quality lane details.\n"
+        "\nCheck which node instance is running, its network services,\n"
+        "managed processes, and background checks.\n"
+        "The default brief mode shows a summary and counts. For command\n"
+        "availability, process groups, and check details, run z23 agentliveness full.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.agent_liveness.v2\", "
         "\"liveness_summary\":{...} }\n");

@@ -338,18 +338,18 @@ static const char *agent_availability_next_action(int64_t unsupported_count,
                                                   int64_t error_count)
 {
     if (!g_agent_availability.probe_started)
-        return "producer runtime supports these methods; probe the target lane before assuming target availability";
+        return "this node supports these methods; check the target node before calling them there";
     if (strcmp(g_agent_availability.probe_status, "no_cookie") == 0)
-        return "target runtime was not probed because no cookie was available; pass -datadir/-rpcport or start the lane";
+        return "the target node was not checked because its RPC login cookie was unavailable; select it with -datadir/-rpcport or check that it is running";
     if (strcmp(g_agent_availability.probe_status, "connect_failed") == 0)
-        return "target runtime RPC was not reachable; start or inspect the lane before calling agent methods";
+        return "cannot connect to the target node's RPC service; check that it is running and that -datadir/-rpcport select the right node";
     if (unsupported_count > 0)
-        return "do not call unsupported methods on this target lane; deploy/smoke dev first or use methods marked supported";
+        return "do not call unsupported methods on this target node; use methods marked supported, or install and check a reviewed build that provides the missing methods";
     if (error_count > 0)
-        return "target methods exist but some probe calls returned errors; use each method contract before automation";
+        return "the target node has these methods, but some checks returned errors; read each method's requirements before using it in automation";
     if (strcmp(agent_availability_source_relation(), "different") == 0)
-        return "target runtime source identity differs from producer; rely on target_runtime_support before calling methods";
-    return "target runtime supports the probed first-call agent methods";
+        return "the target node was built from different source code than this node; check target_runtime_support before calling methods";
+    return "the target node supports the agent methods checked here";
 }
 
 void agent_push_runtime_availability_json(struct json_value *out,
