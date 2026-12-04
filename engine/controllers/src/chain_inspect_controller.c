@@ -258,7 +258,7 @@ static bool rpc_chainstats(const struct json_value *params, bool help,
 
     if (start < 0) start = 0;
     if (end > chain_tip) end = chain_tip;
-    if (start > end) { json_set_str(result, "start > end"); return false; }
+    if (start > end) { json_set_str(result, "The block range is empty. Choose a start height no greater than the end height and within the current chain."); return false; }
 
     struct chain_range_totals totals;
     accumulate_chain_range_stats(ctx->main_state, start, end, &totals);

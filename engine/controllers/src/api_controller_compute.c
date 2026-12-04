@@ -181,11 +181,11 @@ size_t compute_blocks(uint8_t *r, size_t max)
 
     /* Get current height */
     if (api_rpc_call("getblockcount", "[]", buf, sizeof(buf)) <= 0)
-        return api_json_error(r, max, JSON_500_HEADERS, "RPC unavailable");
+        return api_json_error(r, max, JSON_500_HEADERS, "Cannot load recent blocks because the node RPC did not respond. Check node status and try again.");
 
     int64_t height = zcl_json_int(buf, "result");
     if (height < 0)
-        return api_json_error(r, max, JSON_500_HEADERS, "Cannot get block count");
+        return api_json_error(r, max, JSON_500_HEADERS, "The node did not return a valid block height. Check node status and try again.");
 
     int count = 25;
     if (height < count) count = (int)height + 1;

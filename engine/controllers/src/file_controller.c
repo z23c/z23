@@ -746,7 +746,7 @@ static bool rpc_getfilemanifest(const struct json_value *params, bool help,
     if (!file_controller_get_manifest_copy(&manifest))
         file_controller_refresh_manifest();
     if (!file_controller_get_manifest_copy(&manifest)) {
-        json_set_str(result, "error: no block files found");
+        json_set_str(result, "Cannot prepare the file manifest. Check getfilemanifeststatus and the node logs for block file availability.");
         return true;
     }
 
@@ -825,27 +825,27 @@ static bool rpc_getfilechunk(const struct json_value *params, bool help,
         "\nResult: { size, sha3, data_hex } or error\n");
 
     if (!params || !file_controller_get_manifest_copy(&manifest)) {
-        json_set_str(result, "error: file manifest not initialized");
+        json_set_str(result, "A file manifest and request parameters are required. Call getfilemanifest, then request a chunk using its SHA3 hash.");
         return true;
     }
 
     const struct json_value *arg0 = json_at(params, 0);
     const char *hex = arg0 ? json_get_str(arg0) : NULL;
     if (!zcl_is_hex_string(hex, 64)) {
-        json_set_str(result, "error: sha3hash must be 64 hex chars");
+        json_set_str(result, "The chunk hash must contain exactly 64 hexadecimal characters. Use a SHA3 hash from getfilemanifest.");
         return true;
     }
 
     /* Parse hex → bytes */
     uint8_t sha3[32];
     if (ParseHex(hex, sha3, 32) != 32) {
-        json_set_str(result, "error: invalid hex");
+        json_set_str(result, "Cannot decode the chunk hash. Use a 64-character hexadecimal SHA3 hash from getfilemanifest.");
         return true;
     }
 
     const struct file_chunk *chunk = file_manifest_find(&manifest, sha3);
     if (!chunk) {
-        json_set_str(result, "error: chunk not found");
+        json_set_str(result, "This chunk is not in the current file manifest. Call getfilemanifest and use one of its SHA3 hashes.");
         return true;
     }
 
@@ -856,7 +856,7 @@ static bool rpc_getfilechunk(const struct json_value *params, bool help,
     uint8_t *data = NULL;
     uint32_t data_size = 0;
     if (!datadir || !file_chunk_read(chunk, datadir, &data, &data_size)) {
-        json_set_str(result, "error: failed to read chunk from disk");
+        json_set_str(result, "Cannot read and verify this chunk from local storage. Check the node logs and block file availability before retrying.");
         return true;
     }
 
