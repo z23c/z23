@@ -582,14 +582,14 @@ bool node_character_receipt_render(const struct node_character_receipt *receipt,
     zcl_hex_encode(receipt->sheet.identity_root, NCW_ROOT_LEN, hex);
 
     NCW_LINE("  identity  %s\n", hex);
-    NCW_LINE("  born      %04d-%02u-%02uT%02u:%02u:%02uZ (asserted)\n",
+    NCW_LINE("  born      %04d-%02u-%02uT%02u:%02u:%02uZ (asserted by sender)\n",
              (int)receipt->sheet.born.year, (unsigned)receipt->sheet.born.month,
              (unsigned)receipt->sheet.born.day,
              (unsigned)receipt->sheet.born.hour,
              (unsigned)receipt->sheet.born.minute,
              (unsigned)receipt->sheet.born.second);
     NCW_LINE("  form      hue %u deg, silhouette %u, marking %u "
-             "(revision %u, recomputed)\n",
+             "(revision %u, recomputed locally)\n",
              (unsigned)receipt->sheet.character.hue_deg,
              (unsigned)receipt->sheet.character.silhouette,
              (unsigned)receipt->sheet.character.marking,
@@ -611,7 +611,7 @@ bool node_character_receipt_render(const struct node_character_receipt *receipt,
     /* Both numbers, both labelled. Printing the claim alone would be exactly
      * the promotion this module exists to prevent, and printing only what we
      * believe would hide what the sender said it was. */
-    NCW_LINE("  believed  %s, energy %u (from work THIS node observed)\n",
+    NCW_LINE("  believed  %s, energy %u (from work observed by this node)\n",
              node_archetype_name(receipt->believed.archetype),
              (unsigned)receipt->believed.energy);
     NCW_LINE("  claimed   %s, energy %u [%s]\n",
