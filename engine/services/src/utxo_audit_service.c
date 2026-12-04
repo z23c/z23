@@ -36,8 +36,9 @@ struct zcl_result utxo_audit_local(struct node_db *ndb, int32_t height,
     out->status = UTXO_AUDIT_ERROR;
 
     if (!ndb || !ndb->open || !ndb->db) {
-        snprintf(out->error, sizeof(out->error), "database not available");
-        return ZCL_ERR(-2, "utxo_audit: local audit without open database");
+        snprintf(out->error, sizeof(out->error),
+                 "The node database is not open. Wait for Z23 to finish starting, then try the audit again.");
+        return ZCL_ERR(-2, "utxo_audit: The node database is not open. Wait for Z23 to finish starting, then try the audit again.");
     }
 
     uint8_t local_hash[32];
@@ -69,8 +70,9 @@ struct zcl_result utxo_audit_compare_remote(struct node_db *ndb,
 
     if (!is_sha3_hex(remote_sha3)) {
         out->status = UTXO_AUDIT_ERROR;
-        snprintf(out->error, sizeof(out->error), "remote_sha3 must be 64 hex chars");
-        return ZCL_ERR(-3, "utxo_audit: invalid remote sha3");
+        snprintf(out->error, sizeof(out->error),
+                 "Enter the full remote_sha3 checksum: exactly 64 hexadecimal characters (0-9, a-f).");
+        return ZCL_ERR(-3, "utxo_audit: The remote checksum is not valid. Enter exactly 64 hexadecimal characters (0-9, a-f).");
     }
 
     snprintf(out->remote_sha3, sizeof(out->remote_sha3), "%s", remote_sha3);

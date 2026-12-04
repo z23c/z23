@@ -345,7 +345,8 @@ bool txindex_projection_service_register(void)
     atomic_store(&g_tx_id, id);
     atomic_store(&g_tx_registered, id != SUPERVISOR_INVALID_ID);
     if (id == SUPERVISOR_INVALID_ID)
-        LOG_WARN("txindex", "[txindex] supervisor register failed");
+        LOG_WARN("txindex", "[txindex] Transaction search indexing could not start. "
+                 "Restart Z23 to try again; if this continues, share this log with support.");
     return id != SUPERVISOR_INVALID_ID;
 }
 

@@ -623,7 +623,8 @@ void op_return_backfill_register(void)
         supervisor_register_in_domain(g_chain_sup, &g_backfill_contract);
     atomic_store(&g_backfill_id, id);
     if (id == SUPERVISOR_INVALID_ID)
-        LOG_WARN("op_return_index", "backfill: supervisor register failed");
+        LOG_WARN("op_return_index", "backfill: Message history indexing could not start. "
+                 "Restart Z23 to try again; if this continues, share this log with support.");
     /* Count results, not activity: a run of fruitless ticks now becomes a
      * NO_PROGRESS stall instead of a healthy-looking ticks_run counter. Armed
      * AFTER register so the child id is valid. */
