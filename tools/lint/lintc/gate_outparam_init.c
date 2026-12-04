@@ -903,10 +903,10 @@ static void op_report_pubfree(const struct op_pub *pub)
         fprintf(stderr, "    %s: %s() published %s via %s at publish=L%ld, freed at free=L%ld\n",
                 h->file, h->fn, h->obj, h->setter, h->pub_line, h->free_line);
     }
-    fputs("\n  Every reader's fail-closed guard asks only whether the published\n"
-          "  pointer is NULL. That reading is true only while every failure path\n"
-          "  actually produces NULL. Publish BELOW every fallible step, and\n"
-          "  unpublish BEFORE freeing — see the invariant comment in\n"
+    fputs("\n  Readers use a NULL published pointer to detect unavailable data.\n"
+          "  A freed pointer that is still published can be mistaken for valid data.\n"
+          "  Publish only after every step that can fail has succeeded, and\n"
+          "  clear the published pointer before freeing it. See the invariant in\n"
           "  core/modules/sapling/src/params_init.c.\n", stderr);
 }
 

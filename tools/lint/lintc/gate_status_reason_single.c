@@ -693,13 +693,14 @@ static int srs_print_findings(const struct srs_run *r, FILE *out)
         for (int i = 0; i < r->nviol; i++)
             fprintf(out, "  %s\n", r->viol[i]);
         fprintf(out, "\n");
-        fprintf(out, "  One table decides this. Select an enum node_status_reason over your\n");
-        fprintf(out, "  own snapshot, then read status/summary/operator_needed back:\n");
+        fprintf(out, "  Use the shared policy table to keep status messages consistent.\n");
+        fprintf(out, "  Select an enum node_status_reason from your snapshot, then read\n");
+        fprintf(out, "  status/summary/operator_needed through these helpers:\n");
         fprintf(out, "    #include \"controllers/operator_needed_policy.h\"\n");
         fprintf(out, "    node_status_reason_status() / _summary() / _operator_needed()\n");
         fprintf(out, "  Add a row to controllers/operator_needed_policy.def for a new reason.\n");
-        fprintf(out, "  Never pass a literal that switches a rung off — a shared function\n");
-        fprintf(out, "  called with a conjunct-disabling literal is still two ledgers.\n");
+        fprintf(out, "  Keep all policy conditions active: passing a constant that disables\n");
+        fprintf(out, "  a condition creates a separate policy even in a shared function.\n");
         fprintf(out, "  Raising a number in %s is NOT a fix; counts may only shrink.\n",
                 r->cfg.basep);
     }

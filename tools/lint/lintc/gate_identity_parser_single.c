@@ -280,7 +280,8 @@ static void ips_report_violations(const struct ips_cfg *cfg,
     for (size_t i = 0; i < nviol; i++)
         fprintf(cfg->out, "  %s\n", viol[i]);
     fprintf(cfg->out,
-            "\n  Source tools/scripts/source_identity_lib.sh instead:\n"
+            "\n  Replace the duplicate parser with the shared helpers. In shell scripts,\n"
+            "  source tools/scripts/source_identity_lib.sh and use:\n"
             "    zcl_is_sha256 / zcl_json_first_string /"
             " zcl_json_first_sha256 /\n"
             "    zcl_binary_source_id\n"
