@@ -365,12 +365,12 @@ bool created_outputs_index_get_bounded(sqlite3 *db, const uint8_t txid[32],
 bool created_outputs_index_prune_below(sqlite3 *db, int floor)
 {
     if (!db)
-        LOG_FAIL("created_outputs", "prune_below: NULL db");
+        LOG_FAIL("created_outputs", "prune_below: NULL db; output-index cleanup needs an open database. Retry after the progress store opens.");
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db,
         "DELETE FROM created_outputs WHERE height < ?", -1, &st, NULL)
         != SQLITE_OK) {
-        LOG_WARN("created_outputs", "[created_outputs] prune prepare failed: %s",
+        LOG_WARN("created_outputs", "[created_outputs] prune prepare failed: %s; output-index cleanup could not start. Check the database error before retrying.",
                  sqlite3_errmsg(db));
         return false;
     }
@@ -378,7 +378,7 @@ bool created_outputs_index_prune_below(sqlite3 *db, int floor)
     int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) {
-        LOG_WARN("created_outputs", "[created_outputs] prune floor=%d rc=%d",
+        LOG_WARN("created_outputs", "[created_outputs] prune floor=%d rc=%d; output-index cleanup did not finish. Check storage errors before retrying.",
                  floor, rc);
         return false;
     }
@@ -392,7 +392,7 @@ bool created_outputs_index_prune_below_limited(sqlite3 *db, int floor,
     if (rows_deleted_out)
         *rows_deleted_out = 0;
     if (!db)
-        LOG_FAIL("created_outputs", "prune_below_limited: NULL db");
+        LOG_FAIL("created_outputs", "prune_below_limited: NULL db; bounded output-index cleanup needs an open database. Retry after the progress store opens.");
     if (max_heights <= 0)
         return true;
 
@@ -411,7 +411,7 @@ bool created_outputs_index_prune_below_limited(sqlite3 *db, int floor,
             "  ), -1)",
             -1, &st, NULL) != SQLITE_OK) {
         LOG_WARN("created_outputs",
-                 "[created_outputs] limited prune prepare failed: %s",
+                 "[created_outputs] limited prune prepare failed: %s; bounded output-index cleanup could not start. Check the database error before retrying.",
                  sqlite3_errmsg(db));
         return false;
     }
@@ -425,7 +425,7 @@ bool created_outputs_index_prune_below_limited(sqlite3 *db, int floor,
     if (rc != SQLITE_DONE) {
         LOG_WARN("created_outputs",
                  "[created_outputs] limited prune floor=%d max_heights=%d "
-                 "rc=%d: %s",
+                 "rc=%d: %s; bounded output-index cleanup did not finish. Check the database error before retrying.",
                  floor, max_heights, rc, sqlite3_errmsg(db));
         return false;
     }

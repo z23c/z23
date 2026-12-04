@@ -84,7 +84,7 @@ static bool shard_emit(struct psc_shard_out *so, const struct psc_event *e)
         size_t ncap = so->cap ? so->cap * 2 : 256;
         struct psc_coin *nc = zcl_realloc(so->coins, ncap * sizeof(*nc),
                                           "psc_shard_coins");
-        if (!nc) { LOG_WARN("psc", "[psc] OOM emitting shard coin"); return false; }
+        if (!nc) { LOG_WARN("psc", "[psc] OOM emitting shard coin; the parallel audit cannot store another output. Free memory or retry with fewer workers."); return false; }
         so->coins = nc;
         so->cap = ncap;
     }

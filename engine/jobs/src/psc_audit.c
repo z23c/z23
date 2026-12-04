@@ -69,7 +69,7 @@ bool psc_audit_run(struct main_state *ms, const char *datadir,
 
     if (!ms) {
         snprintf(r.reject_kind, sizeof(r.reject_kind), "no_ms");
-        LOG_WARN("psc", "[psc] audit: NULL main_state");
+        LOG_WARN("psc", "[psc] audit: NULL main_state; node state is unavailable. Retry the audit after node initialization.");
         psc_audit_store_and_copy_out(&r, out);
         return false;
     }
@@ -89,7 +89,7 @@ bool psc_audit_run(struct main_state *ms, const char *datadir,
                  rr.reject_kind[0] ? rr.reject_kind : "compile_failed");
         r.reject_height = rr.reject_height;
         LOG_WARN("psc", "[psc] audit [%u,%u]: parallel compile did not accept "
-                 "(%s, height=%d)", lo, hi, r.reject_kind, r.reject_height);
+                 "(%s, height=%d); the audit could not complete. Check the reported rejection and block height before retrying.", lo, hi, r.reject_kind, r.reject_height);
         psc_audit_store_and_copy_out(&r, out);
         return false;
     }
@@ -103,13 +103,13 @@ bool psc_audit_run(struct main_state *ms, const char *datadir,
     sqlite3 *db = progress_store_db();
     if (!db) {
         snprintf(r.reject_kind, sizeof(r.reject_kind), "no_db");
-        LOG_WARN("psc", "[psc] audit [%u,%u]: no progress store db", lo, hi);
+        LOG_WARN("psc", "[psc] audit [%u,%u]: no progress store db; the saved state is unavailable for comparison. Retry after the progress store opens.", lo, hi);
         psc_audit_store_and_copy_out(&r, out);
         return false;
     }
     if (coins_kv_commitment(db, r.durable_sha3) != 0) {
         snprintf(r.reject_kind, sizeof(r.reject_kind), "durable_commitment_failed");
-        LOG_WARN("psc", "[psc] audit [%u,%u]: coins_kv_commitment failed", lo, hi);
+        LOG_WARN("psc", "[psc] audit [%u,%u]: coins_kv_commitment failed; the saved coin state could not be summarized for comparison. Check preceding storage errors before retrying.", lo, hi);
         psc_audit_store_and_copy_out(&r, out);
         return false;
     }
@@ -120,7 +120,7 @@ bool psc_audit_run(struct main_state *ms, const char *datadir,
 
     if (!r.match)
         LOG_WARN("psc", "[psc] audit [%u,%u]: MISMATCH parallel_count=%llu "
-                 "durable_count=%lld", lo, hi,
+                 "durable_count=%lld; the parallel result differs from the saved coin state. Preserve the audit details and investigate before relying on this result.", lo, hi,
                  (unsigned long long)r.parallel_count, (long long)r.durable_count);
 
     psc_audit_store_and_copy_out(&r, out);
