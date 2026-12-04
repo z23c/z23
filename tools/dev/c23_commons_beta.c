@@ -379,12 +379,12 @@ static int cbb_native_ui(const char *run)
     if (!cbb_flag("C23_BETA_NATIVE_UI_JOURNEY"))
         return 0;
     if (getenv("DISPLAY") == NULL || getenv("DISPLAY")[0] == '\0') {
-        fprintf(stderr, "c23-commons-beta: native journey requires DISPLAY\n");
+        fprintf(stderr, "c23-commons-beta: native journey requires DISPLAY; run from a graphical session with DISPLAY set.\n");
         return 2;
     }
     driver = getenv("C23_BETA_NATIVE_UI_DRIVER");
     if (driver == NULL || access(driver, X_OK) != 0) {
-        fprintf(stderr, "c23-commons-beta: native journey driver is unavailable\n");
+        fprintf(stderr, "c23-commons-beta: native journey driver is unavailable; check that C23_BETA_NATIVE_UI_DRIVER names an executable driver.\n");
         return 2;
     }
     if (cbb_join(runtime, sizeof runtime, run, "native-ui-runtime") != 0)

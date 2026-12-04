@@ -588,10 +588,10 @@ static int bei_go(const char *repo)
         return 0;
     if (key_ok)
         fprintf(stderr,
-                "check-build-epoch-integrity: cache MISS (first run or an input changed) -- running both probes\n");
+                "check-build-epoch-integrity: cache MISS (first run or an input changed) -- running both build checks; please wait.\n");
     else
         fprintf(stderr,
-                "check-build-epoch-integrity: cache key unavailable -- running both probes (fail open)\n");
+                "check-build-epoch-integrity: cache key unavailable -- cached results cannot be reused; running both build checks.\n");
     if (bei_probes(repo) != 0)
         return 1;
     if (key_ok)

@@ -585,13 +585,13 @@ int zcl_netdisrupt_two_node_record(const char *repo, const char *drill,
     (void)repo;
     (void)drill;
     (void)history_dir;
-    fprintf(stderr, "netdisrupt-two-node-run: unavailable on Windows\n");
+    fprintf(stderr, "netdisrupt-two-node-run: unavailable on Windows; run this drill on a supported POSIX host.\n");
     return 1;
 #else
     char root[PATH_MAX];
     char script[PATH_MAX];
     if (ndr_paths(repo, drill, root, sizeof root, script, sizeof script) != 0) {
-        fprintf(stderr, "netdisrupt-two-node-run: FAIL could not locate the drill\n");
+        fprintf(stderr, "netdisrupt-two-node-run: FAIL could not locate the drill; check the repository path and drill script path, then try again.\n");
         return 1;
     }
     return ndr_body(root, script, history_dir);
