@@ -247,7 +247,7 @@ void zcl_present_canvas_draw_state_internal(
                                 point->label, strlen(point->label), 13u, ink);
     }
     static const char instruction[] =
-        "Click or use arrows to move the orange point";
+        "Click or press arrow keys to move the orange point";
     zcl_present_canvas_text(
         &canvas, ZCL_PRESENT_MODEL_CANVAS_X,
         ZCL_PRESENT_MODEL_CANVAS_Y + ZCL_PRESENT_MODEL_CANVAS_HEIGHT + 14,

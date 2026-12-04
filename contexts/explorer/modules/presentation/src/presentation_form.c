@@ -27,12 +27,12 @@ static bool form_validate_field_value(
         if (byte < 0x20u || byte > 0x7eu)
             return form_error(
                 error, error_cap,
-                "presentation form value is not printable ASCII");
+                "Use English letters, numbers, spaces or basic punctuation in this field.");
         length++;
     }
     if (length > ZCL_PRESENT_WINDOW_FORM_VALUE_MAX)
         return form_error(error, error_cap,
-                          "presentation form value is oversized");
+                          "This field is too long. Shorten it to 256 characters or fewer.");
     return true;
 }
 

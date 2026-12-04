@@ -161,14 +161,14 @@ static const char *present_window_bitmap_problem(
     if (!request->pixels || request->width == 0 || request->height == 0 ||
         request->width > ZCL_PRESENT_DIMENSION_MAX ||
         request->height > ZCL_PRESENT_DIMENSION_MAX)
-        return "presentation bitmap dimensions are invalid";
+        return "This image cannot be displayed. Use an image from 1 to 2048 pixels wide and tall.";
     if (request->pixel_format != ZCL_PRESENT_RGB8 &&
         request->pixel_format != ZCL_PRESENT_RGBA8)
-        return "presentation pixel format is unsupported";
+        return "This image format cannot be displayed. Use an RGB or RGBA image.";
     uint64_t pixel_bytes = (uint64_t)request->width * request->height *
                            (uint32_t)request->pixel_format;
     if (pixel_bytes == 0 || pixel_bytes > SIZE_MAX)
-        return "presentation bitmap size overflows";
+        return "This image is too large to display. Try a smaller image.";
     return NULL;
 }
 
@@ -182,7 +182,7 @@ static const char *present_window_icon_problem(
                          request->icon_width <= 256u &&
                          request->icon_height <= 256u;
     if (any_icon && !complete_icon)
-        return "presentation icon is incomplete or oversized";
+        return "This window icon cannot be displayed. Use a complete icon up to 256 pixels wide and tall.";
     return NULL;
 }
 
