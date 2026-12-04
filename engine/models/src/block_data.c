@@ -105,7 +105,7 @@ bool block_data_save(struct block_data *bd)
         dat_glob_filter, (void *)"blk");
     bd->copy_blk_ok = rb.ok;
     if (!rb.ok)
-        LOG_WARN("block_data", "blk copy failed: %s", rb.message);
+        LOG_WARN("block_data", "Could not copy the block files: %s. Check source access, destination write permissions, and free disk space before retrying.", rb.message);
 
     if (bd->num_rev_files > 0) {
         printf("block_data: copying %d rev files...\n", bd->num_rev_files);
@@ -116,7 +116,7 @@ bool block_data_save(struct block_data *bd)
             dat_glob_filter, (void *)"rev");
         bd->copy_rev_ok = rr.ok;
         if (!rr.ok)
-            LOG_WARN("block_data", "rev copy failed: %s", rr.message);
+            LOG_WARN("block_data", "Could not copy the block undo files: %s. Check source access, destination write permissions, and free disk space before retrying.", rr.message);
     } else {
         bd->copy_rev_ok = true;
     }

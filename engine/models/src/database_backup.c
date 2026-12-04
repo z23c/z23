@@ -61,7 +61,7 @@ static bool backup_check_space(struct node_db *ndb, int old_schema_version,
 {
     struct stat st;
     if (stat(ndb->path, &st) != 0)
-        LOG_FAIL("db", "migrate: backup: cannot stat %s before schema v%d",
+        LOG_FAIL("db", "migrate: backup: Cannot read database file details for %s before upgrading from version %d. Check that the file exists and is accessible, then retry.",
                  ndb->path, old_schema_version);
     uint64_t db_size = (uint64_t)st.st_size;
 
@@ -69,7 +69,7 @@ static bool backup_check_space(struct node_db *ndb, int old_schema_version,
     if (g_free_bytes_override_for_test >= 0) {
         available = (uint64_t)g_free_bytes_override_for_test;
     } else if (!platform_disk_space_available(ndb->path, &available)) {
-        LOG_FAIL("db", "migrate: backup: free-space query failed for %s",
+        LOG_FAIL("db", "migrate: backup: Cannot check free disk space for %s. Check that the drive is available and accessible, then retry.",
                  ndb->path);
     }
 

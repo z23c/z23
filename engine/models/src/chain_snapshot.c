@@ -18,7 +18,7 @@ bool chain_snapshot_validate(struct chain_snapshot *snap)
     if (ar_errors_any(&errors)) {
         char msg[512];
         ar_errors_full_messages(&errors, msg, sizeof(msg));
-        printf("chain_snapshot: invalid: %s\n", msg);
+        printf("chain_snapshot: Cannot check the snapshot: %s. Choose source and destination folders.\n", msg);
         return false;
     }
 
@@ -48,7 +48,7 @@ bool chain_snapshot_validate(struct chain_snapshot *snap)
     if (!block_data_validate(&snap->blocks, &errors)) {
         char msg[512];
         ar_errors_full_messages(&errors, msg, sizeof(msg));
-        printf("chain_snapshot: block_data invalid: %s\n", msg);
+        printf("chain_snapshot: Cannot read the source block files: %s. Check that the source folder contains readable block files.\n", msg);
         return false;
     }
 
@@ -59,7 +59,7 @@ bool chain_snapshot_validate(struct chain_snapshot *snap)
     if (!leveldb_store_validate(&snap->chainstate, &errors)) {
         char msg[512];
         ar_errors_full_messages(&errors, msg, sizeof(msg));
-        printf("chain_snapshot: chainstate invalid: %s\n", msg);
+        printf("chain_snapshot: Cannot read the source chain state: %s. Check that the source chainstate folder is complete and readable.\n", msg);
         return false;
     }
 
