@@ -14,7 +14,7 @@ int main(void)
 {
     char root[PATH_MAX];
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "worktree-init: cannot locate the checkout\n");
+        fprintf(stderr, "worktree-init: cannot locate the checkout. Run this tool from the checkout's build/bin directory; if you moved the executable, restore it there and retry.\n");
         return 1;
     }
     return zcl_worktree_init(root);

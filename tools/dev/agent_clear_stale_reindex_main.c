@@ -14,7 +14,7 @@ int main(int argc, char **argv)
 {
     char root[PATH_MAX];
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "agent-clear-stale-reindex: cannot locate the checkout\n");
+        fprintf(stderr, "agent-clear-stale-reindex: cannot locate the checkout. Run the executable in the intended development checkout's build/bin directory, then retry.\n");
         return 1;
     }
     return zcl_agent_clear_stale_reindex(root, argc - 1, argv + 1);

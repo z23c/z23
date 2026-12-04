@@ -16,7 +16,7 @@ int main(int argc, char **argv)
     const char *bin = argc > 1 ? argv[1] : NULL;
     const char *fixture = argc > 2 ? argv[2] : NULL;
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "watcher session selftest: cannot locate the checkout\n");
+        fprintf(stderr, "watcher session selftest: cannot locate the checkout. Run the selftest executable in the checkout's build/bin directory, then retry.\n");
         return 1;
     }
     return zcl_watcher_session_stop(root, bin, fixture);
