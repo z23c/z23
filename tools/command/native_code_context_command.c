@@ -296,7 +296,9 @@ static void context_map_select_failure(
         *message = "a context assignment could not be digested";
     } else if (acc->page_failed || acc->listed_total != total) {
         *code = "MAP_INCOMPLETE";
-        *message = "the paged code index file listing was incomplete";
+        *message = "Could not read the complete source file list from the code "
+                   "index. Try again; if the problem continues, report it "
+                   "with the source root shown in the error details.";
     }
 }
 

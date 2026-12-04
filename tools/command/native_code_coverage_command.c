@@ -87,7 +87,9 @@ static char *coverage_git_manifest(const char *root, size_t *capacity,
         free(output);
         if (rc != 0) {
             (void)snprintf(why, why_size,
-                           "git ls-files failed while reading tracked source");
+                           "Could not list Git-tracked source files. Check that "
+                           "Git is installed and the source root is a readable "
+                           "Git checkout, then try again.");
             return NULL;
         }
         if (cap > CODE_COVERAGE_CAPTURE_MAX / 2) break;

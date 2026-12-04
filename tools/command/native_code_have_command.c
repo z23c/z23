@@ -112,7 +112,9 @@ void zcl_native_handle_code_have(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_QUERY",
                                "dispatch", true, false,
-                               "the capability query failed", text);
+                               "Could not search for this capability. Try again; "
+                               "if the problem continues, report it with this "
+                               "capability query.", text);
         return;
     }
 
