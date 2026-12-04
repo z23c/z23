@@ -4,10 +4,13 @@
 
 #define REPL 0xFFFDu
 
-uint32_t gui_utf8_next(const char *s, size_t len, size_t *i)
+static bool scalar_valid(uint32_t cp, uint32_t min)
 {
-    const unsigned char *p = (const unsigned char *)s + *i;
-    size_t left = len - *i;
+    return cp >= min && cp <= 0x10FFFFu && !(cp >= 0xD800u && cp <= 0xDFFFu);
+}
+
+static uint32_t utf8_decode(const unsigned char *p, size_t left, size_t *i)
+{
     unsigned c = p[0];
     if (c < 0x80) { *i += 1; return c; }
     size_t need;
@@ -21,12 +24,20 @@ uint32_t gui_utf8_next(const char *s, size_t len, size_t *i)
         if ((p[k] & 0xC0u) != 0x80u) { *i += 1; return REPL; }
         cp = (cp << 6) | (p[k] & 0x3Fu);
     }
-    if (cp < min || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+    if (!scalar_valid(cp, min)) {
         *i += 1;
         return REPL;
     }
     *i += need + 1;
     return cp;
+}
+
+uint32_t gui_utf8_next(const char *s, size_t len, size_t *i)
+{
+    if (!i) return REPL;
+    if (*i > len) *i = len;
+    if (!s || *i == len) return REPL;
+    return utf8_decode((const unsigned char *)s + *i, len - *i, i);
 }
 
 size_t gui_utf8_encode(uint32_t cp, char out[4])
@@ -53,17 +64,19 @@ size_t gui_utf8_encode(uint32_t cp, char out[4])
 
 size_t gui_utf8_prev(const char *s, size_t len, size_t i)
 {
+    if (!s || len == 0) return 0;
     if (i == 0) return 0;
     if (i > len) i = len;
     size_t j = i - 1;
     while (j > 0 && i - j < 4 && ((unsigned char)s[j] & 0xC0u) == 0x80u) j--;
     size_t k = j;
     (void)gui_utf8_next(s, len, &k);
-    return k == i ? j : i - 1;
+    return k >= i ? j : i - 1;
 }
 
 bool gui_utf8_valid(const char *s, size_t len)
 {
+    if (!s) return len == 0;
     size_t i = 0;
     while (i < len) {
         size_t before = i;

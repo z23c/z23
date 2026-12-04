@@ -12,13 +12,89 @@
 #define SEL_COLOR gui_rgb(0x2f, 0x4f, 0x8f)
 #define ACCENT gui_rgb(0x7a, 0xb8, 0xff)
 
+/* Narrow only at the drawing API boundary. */
+static int32_t coord(int64_t v)
+{
+    if (v < INT32_MIN) return INT32_MIN;
+    if (v > INT32_MAX) return INT32_MAX;
+    return (int32_t)v;
+}
+
+/* Skip off-screen glyphs before entering the narrow drawing primitive. */
+static void field_text(struct gui_surface *s, enum gui_font font, int32_t px,
+                       int64_t x, int64_t y, const char *text, size_t len, uint32_t color)
+{
+    if (!text) return;
+    int64_t margin = 2 * (int64_t)px + 1;
+    if (y + margin < s->clip.y || y - margin > (int64_t)s->clip.y + s->clip.h) return;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        (void)gui_utf8_next(text, len, &i);
+        int32_t advance = gui_text_width(font, px, text + start, i - start);
+        if (x + margin >= s->clip.x && x - margin <= (int64_t)s->clip.x + s->clip.w)
+            gui_text_draw(s, font, px, coord(x), coord(y), text + start, i - start, color);
+        x += advance;
+    }
+}
+
+static void field_circle(struct gui_surface *s, int64_t x, int64_t y, int32_t r, uint32_t color)
+{
+    if (x + r < s->clip.x || x - r >= (int64_t)s->clip.x + s->clip.w) return;
+    if (y + r < s->clip.y || y - r >= (int64_t)s->clip.y + s->clip.h) return;
+    gui_fill_circle(s, coord(x), coord(y), r, color);
+}
+
+static void field_round(struct gui_surface *s, struct gui_rect r, int32_t radius, uint32_t color)
+{
+    struct gui_rect visible;
+    if (!gui_rect_intersect(s->clip, r, &visible)) return;
+    int64_t right = (int64_t)r.x + r.w, bottom = (int64_t)r.y + r.h;
+    /* Quarter-pixel coverage in the primitive also needs representable corners. */
+    const int32_t limit = INT32_MAX / 8;
+    if (r.x < -limit || r.y < -limit || right > limit || bottom > limit) {
+        gui_fill_rect(s, visible, color);
+        return;
+    }
+    gui_fill_round_rect(s, r, radius, color);
+}
+
+static void field_dirty(struct gui_ui *ui, struct gui_rect frame)
+{
+    int64_t limit = INT32_MAX - 2 * (int64_t)gui_px(ui, 3);
+    struct gui_rect viewport = { 0, 0, ui->w, ui->h }, visible;
+    if (viewport.w > limit) viewport.w = coord(limit);
+    if (viewport.h > limit) viewport.h = coord(limit);
+    if (gui_rect_intersect(frame, viewport, &visible)) gui_ui_mark_rect(ui, visible);
+}
+
+static size_t boundary(const char *text, size_t len, size_t at)
+{
+    if (at > len) at = len;
+    size_t i = 0, before = 0;
+    while (i < at) {
+        before = i;
+        (void)gui_utf8_next(text, len, &i);
+    }
+    return i == at ? at : before;
+}
+
+static void normalize(struct gui_input_state *s)
+{
+    if (s->len > s->cap) s->len = s->cap;
+    s->caret = boundary(s->buf, s->len, s->caret);
+    s->anchor = boundary(s->buf, s->len, s->anchor);
+    if (s->scroll_x < 0) s->scroll_x = 0;
+}
+
 struct gui_input_state *gui_ui_input_find(struct gui_ui *ui, const char *id,
                                           bool create, size_t cap)
 {
+    if (!ui || !id || cap == SIZE_MAX) return NULL;
     struct gui_input_state *free_slot = NULL;
     for (size_t i = 0; i < GUI_MAX_INPUTS; i++) {
         struct gui_input_state *s = &ui->inputs[i];
-        if (s->buf && !strcmp(s->id, id)) return s;
+        if (s->buf && !strcmp(s->id, id)) { normalize(s); return s; }
         if (!s->buf && !free_slot) free_slot = s;
     }
     if (!create || !free_slot) return NULL;
@@ -33,13 +109,14 @@ struct gui_input_state *gui_ui_input_find(struct gui_ui *ui, const char *id,
 
 static struct gui_input_state *state_of(struct gui_ui *ui, const struct gui_node *n)
 {
+    if (!n) return NULL;
     return gui_ui_input_find(ui, n->id, true, n->max_bytes);
 }
 
 static void changed(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s)
 {
     if (n->bind[0] && n->ikind != GUI_IN_SECRET) gui_ui_set(ui, n->bind, s->buf);
-    gui_ui_mark_rect(ui, n->frame);
+    field_dirty(ui, n->frame);
     ui->caret_on = true;
 }
 
@@ -90,7 +167,7 @@ bool gui_ui_text_insert(struct gui_ui *ui, struct gui_node *n, uint32_t cp)
     size_t el = gui_utf8_encode(cp, enc);
     size_t a, b;
     sel_range(s, &a, &b);
-    if (s->len - (b - a) + el > s->cap) return false;
+    if (el > s->cap - (s->len - (b - a))) return false;
     if (sel_active(s)) delete_range(s, a, b);
     memmove(s->buf + s->caret + el, s->buf + s->caret, s->len - s->caret + 1);
     memcpy(s->buf + s->caret, enc, el);
@@ -236,13 +313,13 @@ static bool ctrl_key(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
 bool gui_ui_text_key(struct gui_ui *ui, const struct gui_event *ev, struct gui_node *n)
 {
     struct gui_input_state *s = state_of(ui, n);
-    if (!s || !ev->key.down) return false;
+    if (!s || !ev || !ev->key.down) return false;
     size_t c0 = s->caret, a0 = s->anchor;
     bool used = (ev->mods & GUI_MOD_CTRL) && ctrl_key(ui, n, s, ev);
     if (!used) used = nav_key(s, ev);
     if (!used) used = edit_key(ui, n, s, ev);
     if (used && (c0 != s->caret || a0 != s->anchor)) {
-        gui_ui_mark_rect(ui, n->frame);
+        field_dirty(ui, n->frame);
         ui->caret_on = true;
     }
     return used;
@@ -254,7 +331,7 @@ void gui_ui_input_click(struct gui_ui *ui, struct gui_node *n, int32_t x, bool e
     if (!s) return;
     const struct gui_theme_entry *th = gui_theme(GS_INPUT);
     int32_t px = gui_ui_text_px(ui, GS_INPUT);
-    int32_t rel = x - (n->frame.x + gui_px(ui, 10)) + s->scroll_x;
+    int32_t rel = coord((int64_t)x - n->frame.x - gui_px(ui, 10) + s->scroll_x);
     size_t at = n->ikind == GUI_IN_SECRET
         ? (size_t)0 : gui_text_index_at_x(th->font, px, s->buf, s->len, rel);
     if (n->ikind == GUI_IN_SECRET) {
@@ -267,15 +344,16 @@ void gui_ui_input_click(struct gui_ui *ui, struct gui_node *n, int32_t x, bool e
         for (size_t c = 0; c < k; c++) (void)gui_utf8_next(s->buf, s->len, &at);
     }
     move_caret(s, at, extend);
-    gui_ui_mark_rect(ui, n->frame);
+    field_dirty(ui, n->frame);
     ui->caret_on = true;
 }
 
 bool gui_ui_input_text(const struct gui_ui *ui, const char *id, char *buf, size_t cap)
 {
+    if (!ui || !id || !buf) return false;
     for (size_t i = 0; i < GUI_MAX_INPUTS; i++)
         if (ui->inputs[i].buf && !strcmp(ui->inputs[i].id, id)) {
-            if (ui->inputs[i].len + 1 > cap) return false;
+            if (ui->inputs[i].len > ui->inputs[i].cap || ui->inputs[i].len >= cap) return false;
             memcpy(buf, ui->inputs[i].buf, ui->inputs[i].len + 1);
             return true;
         }
@@ -289,11 +367,14 @@ void gui_ui_input_clear(struct gui_ui *ui, const char *id)
     if (!s) return;
     memory_cleanse(s->buf, s->cap + 1);
     s->len = s->caret = s->anchor = 0;
-    gui_ui_mark_node(ui, id);
+    if (!ui->tree) return;
+    int at = gui_tree_find(ui->tree, id);
+    if (at >= 0) field_dirty(ui, ui->tree->nodes[at].frame);
 }
 
 void gui_ui_input_set(struct gui_ui *ui, const char *id, const char *utf8)
 {
+    if (!ui || !ui->tree || !id || !utf8) return;
     int at = gui_tree_find(ui->tree, id);
     if (at < 0) return;
     struct gui_node *n = &ui->tree->nodes[at];
@@ -312,7 +393,8 @@ struct ictx {
     struct gui_input_state *st;
     const char *txt;
     size_t len;
-    int32_t px, asc, desc, lh, step, sx, caret_x;
+    int32_t px, asc, desc, lh, step;
+    int64_t sx, caret_x;
     struct gui_rect inner;
     bool secret;
 };
@@ -328,8 +410,8 @@ static void ictx_init(struct ictx *c, struct gui_ui *ui, const struct gui_node *
     c->px = gui_ui_text_px(ui, GS_INPUT);
     gui_font_metrics(c->th->font, c->px, &c->asc, &c->desc, &c->lh);
     int32_t padx = gui_px(ui, 10), pady = gui_px(ui, 8);
-    c->inner = (struct gui_rect){ n->frame.x + padx, n->frame.y + pady, n->frame.w - 2 * padx,
-                                  n->frame.h - 2 * pady };
+    c->inner = (struct gui_rect){ coord((int64_t)n->frame.x + padx), coord((int64_t)n->frame.y + pady),
+        coord((int64_t)n->frame.w - 2 * (int64_t)padx), coord((int64_t)n->frame.h - 2 * (int64_t)pady) };
     c->secret = n->ikind == GUI_IN_SECRET;
     c->step = c->px / 2 + 2;
     c->sx = 0;
@@ -337,15 +419,25 @@ static void ictx_init(struct ictx *c, struct gui_ui *ui, const struct gui_node *
 }
 
 /* x offset of a byte index: bullets are fixed-width, text is measured. */
-static int32_t index_x(const struct ictx *c, size_t at)
+static int64_t index_x(const struct ictx *c, size_t at)
 {
-    if (!c->secret) return gui_text_width(c->th->font, c->px, c->txt, at);
+    at = boundary(c->txt, c->len, at);
+    if (!c->secret) {
+        int64_t width = 0;
+        size_t i = 0;
+        while (i < at) {
+            size_t start = i;
+            (void)gui_utf8_next(c->txt, at, &i);
+            width += gui_text_width(c->th->font, c->px, c->txt + start, i - start);
+        }
+        return width;
+    }
     size_t chars = 0, i = 0;
     while (i < at) {
         (void)gui_utf8_next(c->txt, c->len, &i);
         chars++;
     }
-    return (int32_t)chars * c->step;
+    return (int64_t)chars * c->step;
 }
 
 /* Keep the caret inside the visible window by scrolling. */
@@ -353,9 +445,12 @@ static void ictx_scroll(struct ictx *c)
 {
     if (!c->st) return;
     c->caret_x = index_x(c, c->st->caret);
-    if (c->caret_x - c->st->scroll_x > c->inner.w - 2) c->st->scroll_x = c->caret_x - c->inner.w + 2;
-    if (c->caret_x - c->st->scroll_x < 0) c->st->scroll_x = c->caret_x;
+    int64_t visible = (int64_t)c->inner.w - 2;
+    if (visible < 0) visible = 0;
     c->sx = c->st->scroll_x;
+    if (c->caret_x - c->sx > visible) c->sx = c->caret_x - visible;
+    if (c->caret_x - c->sx < 0) c->sx = c->caret_x;
+    c->st->scroll_x = coord(c->sx);
 }
 
 static void paint_selection(struct gui_surface *s, const struct ictx *c)
@@ -363,19 +458,20 @@ static void paint_selection(struct gui_surface *s, const struct ictx *c)
     if (!c->st || !sel_active(c->st) || c->secret) return;
     size_t a, b;
     sel_range(c->st, &a, &b);
-    int32_t xa = index_x(c, a), xb = index_x(c, b);
-    gui_fill_rect(s, (struct gui_rect){ c->inner.x + xa - c->sx, c->inner.y, xb - xa, c->lh }, SEL_COLOR);
+    int64_t xa = index_x(c, a), xb = index_x(c, b);
+    gui_fill_rect(s, (struct gui_rect){ coord((int64_t)c->inner.x + xa - c->sx), c->inner.y, coord(xb - xa), c->lh }, SEL_COLOR);
 }
 
 static void paint_memo_lines(struct gui_surface *s, const struct ictx *c)
 {
     size_t at = 0;
-    int32_t y = c->inner.y;
+    int64_t y = c->inner.y;
     while (at <= c->len) {
         size_t e = at;
         while (e < c->len && c->txt[e] != '\n') e++;
-        gui_text_draw(s, c->th->font, c->px, c->inner.x - c->sx, y + c->asc, c->txt + at, e - at, c->th->fg);
+        field_text(s, c->th->font, c->px, (int64_t)c->inner.x - c->sx, y + c->asc, c->txt + at, e - at, c->th->fg);
         y += c->lh;
+        if (e == c->len) break;
         at = e + 1;
     }
 }
@@ -384,16 +480,16 @@ static void paint_body(struct gui_surface *s, const struct ictx *c, const struct
 {
     if (c->secret) {
         size_t i = 0;
-        int32_t x = c->inner.x - c->sx;
+        int64_t x = (int64_t)c->inner.x - c->sx;
         while (i < c->len) {
             (void)gui_utf8_next(c->txt, c->len, &i);
-            gui_fill_circle(s, x + c->step / 2, c->inner.y + c->lh / 2, c->px / 6 + 1, c->th->fg);
+            field_circle(s, x + c->step / 2, (int64_t)c->inner.y + c->lh / 2, c->px / 6 + 1, c->th->fg);
             x += c->step;
         }
     } else if (n->ikind == GUI_IN_MEMO) {
         paint_memo_lines(s, c);
     } else {
-        gui_text_draw(s, c->th->font, c->px, c->inner.x - c->sx, c->inner.y + c->asc, c->txt, c->len,
+        field_text(s, c->th->font, c->px, (int64_t)c->inner.x - c->sx, (int64_t)c->inner.y + c->asc, c->txt, c->len,
                       c->th->fg);
     }
 }
@@ -405,29 +501,35 @@ static void paint_counter(struct gui_ui *ui, struct gui_surface *s, const struct
     char cnt[24];
     snprintf(cnt, sizeof(cnt), "%zu/%u", c->st->len, n->max_bytes);
     int32_t cw = gui_text_width(GUI_FONT_TEXT, c->px, cnt, strlen(cnt));
-    gui_text_draw(s, GUI_FONT_TEXT, c->px, n->frame.x + n->frame.w - cw - gui_px(ui, 10),
-                  n->frame.y + n->frame.h - gui_px(ui, 6) - c->desc, cnt, strlen(cnt),
+    field_text(s, GUI_FONT_TEXT, c->px, (int64_t)n->frame.x + n->frame.w - cw - gui_px(ui, 10),
+                  (int64_t)n->frame.y + n->frame.h - gui_px(ui, 6) - c->desc, cnt, strlen(cnt),
                   c->st->len > n->max_bytes ? gui_rgb(0xff, 0x6b, 0x5e) : gui_rgb(0x9a, 0xa3, 0xb2));
+}
+
+static void paint_placeholder(struct gui_ui *ui, struct gui_surface *s,
+                              const struct gui_node *n, const struct ictx *c)
+{
+    if (c->len || !ui->tree) return;
+    field_text(s, c->th->font, c->px, c->inner.x, (int64_t)c->inner.y + c->asc,
+               gui_tree_text(ui->tree, n), n->text_len, gui_rgb(0x8a, 0x92, 0xa0));
 }
 
 void gui_ui_input_paint(struct gui_ui *ui, struct gui_surface *s, struct gui_node *n)
 {
+    if (!ui || !s || !n) return;
     struct ictx c;
     ictx_init(&c, ui, n);
     bool focused = ui->focus[0] && !strcmp(ui->focus, n->id);
     int32_t rad = gui_px(ui, c.th->radius);
-    gui_fill_round_rect(s, n->frame, rad, focused ? ACCENT : c.th->border);
-    gui_fill_round_rect(s, (struct gui_rect){ n->frame.x + 1, n->frame.y + 1, n->frame.w - 2,
-                        n->frame.h - 2 }, rad > 0 ? rad - 1 : 0, c.th->bg);
+    field_round(s, n->frame, rad, focused ? ACCENT : c.th->border);
+    field_round(s, (struct gui_rect){ coord((int64_t)n->frame.x + 1), coord((int64_t)n->frame.y + 1), coord((int64_t)n->frame.w - 2), coord((int64_t)n->frame.h - 2) }, rad > 0 ? rad - 1 : 0, c.th->bg);
     if (!gui_clip_push(s, c.inner)) return;
-    if (!c.len)
-        gui_text_draw(s, c.th->font, c.px, c.inner.x, c.inner.y + c.asc, gui_tree_text(ui->tree, n),
-                      n->text_len, gui_rgb(0x8a, 0x92, 0xa0));
+    paint_placeholder(ui, s, n, &c);
     ictx_scroll(&c);
     paint_selection(s, &c);
     paint_body(s, &c, n);
     if (focused && ui->caret_on && ui->win_focused)
-        gui_fill_rect(s, (struct gui_rect){ c.inner.x + c.caret_x - c.sx, c.inner.y, gui_px(ui, 1) + 1, c.lh },
+        gui_fill_rect(s, (struct gui_rect){ coord((int64_t)c.inner.x + c.caret_x - c.sx), c.inner.y, coord((int64_t)gui_px(ui, 1) + 1), c.lh },
                       c.th->fg);
     gui_clip_pop(s);
     paint_counter(ui, s, n, &c);

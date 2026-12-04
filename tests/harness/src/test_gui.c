@@ -53,6 +53,83 @@ static void test_utf8(void)
     CHECK("valid and invalid text", gui_utf8_valid(s, 10) && !gui_utf8_valid("\xFF", 1));
 }
 
+static void build_form(struct gui_tree *t, bool dialog);
+
+static void test_utf8_null_bounds(void)
+{
+    size_t i = SIZE_MAX;
+    CHECK("next rejects oversized offsets", gui_utf8_next("x", 1, &i) == 0xFFFD && i == 1);
+    i = 0;
+    CHECK("next rejects NULL and empty input", gui_utf8_next(NULL, 4, &i) == 0xFFFD &&
+          gui_utf8_next("", 0, &i) == 0xFFFD && gui_utf8_next("x", 1, NULL) == 0xFFFD && i == 0);
+    CHECK("prev bounds NULL and empty input", gui_utf8_prev(NULL, 4, SIZE_MAX) == 0 &&
+          gui_utf8_prev("", 0, SIZE_MAX) == 0 && gui_utf8_prev("ab", 2, SIZE_MAX) == 1);
+    CHECK("NULL validation", gui_utf8_valid(NULL, 0) && !gui_utf8_valid(NULL, 1));
+}
+
+static void test_utf8_bounds(void)
+{
+    size_t i;
+    const char bad[][4] = { { '\xE0', '\x80', '\x80', 0 }, { '\xF4', '\x90', '\x80', '\x80' },
+        { '\xED', '\xBF', '\xBF', 0 }, { '\xFF', 0, 0, 0 }, { '\xE2', 'a', 0, 0 } };
+    for (size_t k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+        i = 0;
+        CHECK("invalid scalars consume one byte", gui_utf8_next(bad[k], 4, &i) == 0xFFFD && i == 1);
+    }
+    const char short_seq[] = { '\xF0', '\x9F', '\x98' };
+    for (size_t len = 1; len <= sizeof(short_seq); len++) {
+        i = 0;
+        CHECK("truncated scalars stay within bounds", gui_utf8_next(short_seq, len, &i) == 0xFFFD && i == 1);
+    }
+    CHECK("prev inside a scalar returns its start", gui_utf8_prev("A\xE2\x82\xAC", 4, 3) == 1);
+    i = 3;
+    CHECK("next at end stays at end", gui_utf8_next(short_seq, 3, &i) == 0xFFFD && i == 3);
+}
+
+static void test_textfield_bounds(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    build_form(t, false);
+    struct gui_node *n = &t->nodes[gui_tree_find(t, "sec")];
+    gui_ui_input_set(ui, "sec", "A\xC3\xA9\nB");
+    struct gui_input_state *st = gui_ui_input_find(ui, "sec", false, 0);
+    uint32_t pixels[64 * 64] = { 0 };
+    struct gui_surface surface = { .px = pixels, .w = 64, .h = 64, .stride = 64, .clip = { 0, 0, 64, 64 } };
+    const struct gui_rect frames[] = { { 0, 0, 1, 1 }, { 0, 0, INT32_MIN, INT32_MIN },
+        { INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX }, { INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX },
+        { 0, 0, 64, 64 }, { -20, -20, INT32_MAX, INT32_MAX } };
+    gui_ui_focus(ui, "sec");
+    ui->caret_on = ui->win_focused = true;
+    for (size_t k = 0; k < sizeof(frames) / sizeof(frames[0]); k++) {
+        n->frame = frames[k];
+        st->caret = SIZE_MAX; st->anchor = 2; st->scroll_x = INT32_MIN;
+        gui_ui_input_paint(ui, &surface, n);
+        CHECK("paint clamps indices to UTF-8 boundaries", st->caret == st->len && st->anchor == 1 && st->scroll_x >= 0);
+        n->ikind = GUI_IN_MEMO;
+        st->caret = 0; st->anchor = SIZE_MAX; st->scroll_x = INT32_MAX;
+        gui_ui_input_paint(ui, &surface, n);
+        CHECK("memo selection stays bounded", st->anchor == st->len && surface.depth == 0);
+        gui_ui_input_click(ui, n, INT32_MIN, false);
+        gui_ui_input_click(ui, n, INT32_MAX, false);
+        CHECK("extreme clicks stay bounded", st->caret <= st->len);
+        n->ikind = GUI_IN_SECRET;
+    }
+    char output[64];
+    st->len = st->cap + 1;
+    CHECK("text retrieval rejects oversized state length", !gui_ui_input_text(ui, "sec", output, sizeof(output)));
+    st->len = 5;
+    gui_ui_input_paint(NULL, &surface, n);
+    gui_ui_input_paint(ui, NULL, n);
+    gui_ui_input_paint(ui, &surface, NULL);
+    gui_ui_input_set(ui, "sec", NULL);
+    CHECK("NULL textfield inputs fail cleanly", !gui_ui_text_insert(NULL, n, 'x') &&
+          !gui_ui_text_insert(ui, NULL, 'x') && !gui_ui_text_key(ui, NULL, n) &&
+          !gui_ui_input_text(NULL, "sec", NULL, 0));
+    gui_ui_free(ui);
+    gui_tree_free(t);
+}
+
 static void test_draw(void)
 {
     uint32_t px[10 * 10];
@@ -1486,6 +1563,9 @@ int test_gui(void)
     test_cocoa_fresh_cache();
     test_cocoa_image_reuse();
     test_utf8();
+    test_utf8_null_bounds();
+    test_utf8_bounds();
+    test_textfield_bounds();
     test_draw();
     test_mask_clipping();
     test_text();
