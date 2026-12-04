@@ -155,7 +155,7 @@ static int stage_open_exclusive(char *tmp, size_t tmplen, const char *path,
                          (long)getpid(),
                          (unsigned)atomic_fetch_add(&g_stage_seq, 1));
         if (n < 0 || (size_t)n >= tmplen) {
-            set_err(err, errlen, "staging name too long: %s", path);
+            set_err(err, errlen, "Temporary file path is too long; choose a shorter storage path: %s", path);
             return -1;
         }
         int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -163,11 +163,11 @@ static int stage_open_exclusive(char *tmp, size_t tmplen, const char *path,
         if (fd >= 0)
             return fd;
         if (errno == EEXIST) {
-            set_err(err, errlen, "stage name already exists: %s", tmp);
+            set_err(err, errlen, "Temporary file already exists; retry saving: %s", tmp);
             return -1;
         }
         if (errno != EINTR) {
-            set_err(err, errlen, "open(%s): %s", tmp, strerror(errno));
+            set_err(err, errlen, "Cannot create temporary file; check folder permissions and free disk space (%s): %s", tmp, strerror(errno));
             return -1;
         }
     }

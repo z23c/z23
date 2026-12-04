@@ -297,8 +297,8 @@ bool block_index_repair_pos_from_disk(struct block_index *pindex,
         int64_t last = __atomic_load_n(&g_last_full_scan_unix, __ATOMIC_RELAXED);
         if (repair_full_scan_throttled(now, last)) {
             LOG_WARN("disk_block_io",
-                     "repair_pos_from_disk: h=%d same-file miss, full blk-set "
-                     "scan throttled (%llds since last) — falling back",
+                     "repair_pos_from_disk: h=%d block not found in its expected file; "
+                     "skipping another full disk search (%llds since last) to allow download recovery",
                      pindex->nHeight, (long long)(now - last));
             return false;
         }
@@ -311,8 +311,8 @@ bool block_index_repair_pos_from_disk(struct block_index *pindex,
     uint256_get_hex(pindex->phashBlock, want_hex);
     if (found_file < 0) {
         LOG_WARN("disk_block_io",
-                 "repair_pos_from_disk: h=%d hash=%.16s has no copy in any "
-                 "blk file — caller falls back to clear-and-refetch",
+                 "repair_pos_from_disk: h=%d hash=%.16s no local copy found in the "
+                 "files searched; returning to download recovery",
                  pindex->nHeight, want_hex);
         return false;
     }
@@ -325,8 +325,8 @@ bool block_index_repair_pos_from_disk(struct block_index *pindex,
         return false; /* verified store already logged the mismatch */
 
     LOG_WARN("disk_block_io",
-             "repair_pos_from_disk: h=%d repositioned file=%d pos=%u -> "
-             "file=%d pos=%u (hash=%.16s verified on read-back)",
+             "repair_pos_from_disk: h=%d local block found; updated location file=%d pos=%u -> "
+             "file=%d pos=%u (hash=%.16s checked after reading)",
              pindex->nHeight, cur.nFile, cur.nPos, found_file, found_pos,
              want_hex);
     return true;

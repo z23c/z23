@@ -250,7 +250,7 @@ static bool rung_parse_pools(const uint8_t **cursor, struct checkpoint_rung *out
     uint64_t sprout = get_u64le(*cursor);
     uint64_t sapling = get_u64le(*cursor + 8);
     if (sprout > INT64_MAX || sapling > INT64_MAX)
-        LOG_FAIL(RUNG_SUBSYS, "parse: invalid pool total");
+        LOG_FAIL(RUNG_SUBSYS, "Cannot read checkpoint: shielded balance is out of range; use a verified checkpoint file");
     out->sprout_pool_total = (int64_t)sprout;
     out->sapling_pool_total = (int64_t)sapling;
     *cursor += 16;
@@ -265,7 +265,7 @@ bool checkpoint_rung_parse(const uint8_t *buf, size_t len,
                  (const void *)buf, (const void *)out);
     uint32_t version = rung_wire_version(buf, len);
     if (version == CHECKPOINT_RUNG_VERSION_INVALID)
-        LOG_FAIL(RUNG_SUBSYS, "parse: invalid magic, version, or length");
+        LOG_FAIL(RUNG_SUBSYS, "Cannot read checkpoint: file type, version, or size is unsupported; use a verified checkpoint file compatible with this node");
     const uint8_t *p = buf + 12;
     p += 4; /* reserved */
     memset(out, 0, sizeof(*out));
