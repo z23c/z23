@@ -405,7 +405,7 @@ static int rv_check_state(struct rv_row *r, char *faults, size_t cap, size_t *us
     if (strcmp(r->st, "ZCL_RULE_SHADOW") == 0 || strcmp(r->st, "ZCL_RULE_OBEYED") == 0
         || strcmp(r->st, "ZCL_RULE_RETIRED") == 0)
         return 0;
-    return rv_fault(faults, cap, used, "  %s: state '%s' is not shadow, obeyed or retired\n", r->id, r->st);
+    return rv_fault(faults, cap, used, "  %s: state '%s' is not shadow, obeyed or retired; use ZCL_RULE_SHADOW, ZCL_RULE_OBEYED or ZCL_RULE_RETIRED\n", r->id, r->st);
 }
 
 static int rv_check_floor(struct rv_row *r, char *faults, size_t cap, size_t *used)
@@ -430,9 +430,9 @@ static int rv_check_text(struct rv_row *r, char *faults, size_t cap, size_t *use
 {
     int len = (int)strlen(r->text);
     if (len < RV_TEXT_MIN)
-        return rv_fault(faults, cap, used, "  %s: text is %d characters; a rule a reader can act on is longer\n", r->id, len);
+        return rv_fault(faults, cap, used, "  %s: text is %d characters; expand it to at least 30 characters describing what the reader should do\n", r->id, len);
     if (len > RV_TEXT_MAX)
-        return rv_fault(faults, cap, used, "  %s: text is %d characters; that is a section, not a rule\n", r->id, len);
+        return rv_fault(faults, cap, used, "  %s: text is %d characters; shorten it to at most 300 characters focused on one action\n", r->id, len);
     return 0;
 }
 

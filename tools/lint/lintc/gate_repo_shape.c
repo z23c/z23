@@ -406,9 +406,9 @@ static int at_check_roots(struct at_acc *a, FILE *err, int *fail)
     *fail = 1;
     rc = at_say(err, "check-architecture-tree: root entries differ from the declared set\n");
     if (rc == 0)
-        rc = at_say(err, "check-architecture-tree: place the new entry under its owning authority,\n");
+        rc = at_say(err, "check-architecture-tree: move each unexpected (+) entry into the directory that owns its feature,\n");
     if (rc == 0)
-        rc = at_say(err, "check-architecture-tree: or declare it in build/bin/z23-lint check-architecture-tree\n");
+        rc = at_say(err, "check-architecture-tree: or update k_at_roots in tools/lint/lintc/gate_repo_shape.c for an intended root entry; restore missing (-) entries.\n");
     if (rc == 0)
         rc = at_diff(err, &exp, &a->roots);
     return rc;

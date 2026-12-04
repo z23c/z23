@@ -356,7 +356,7 @@ static int atl_report_no_export(struct atl_state *st, const char *var,
 {
     if (fprintf(atl_out, "FAIL: %s requires $%s, but %s does not point\n",
                 atl_harness(), var, atl_installer()) < 0
-        || fprintf(atl_out, "      $%s at a binary in its install prefix.\n",
+        || fprintf(atl_out, "      $%s at a binary in its install prefix. Export it as \"$PREFIX/bin/<tool-name>\" after installing the required tool.\n",
                    caller_var) < 0)
         return die("z23-lint: write failed\n", "");
     st->violations++;
@@ -371,7 +371,9 @@ static int atl_report_conditional(struct atl_state *st, const char *tool,
         || fputs(
             "      only installs it inside a conditional. The public target\n"
             "      make c23-commons-installed-acceptance runs with every\n"
-            "      optional variable unset and would refuse on its absence.\n",
+            "      optional variable unset and would refuse on its absence.\n"
+            "      Move the required tool's build and install steps outside\n"
+            "      the optional branch so the default installation includes it.\n",
             atl_out) < 0)
         return die("z23-lint: write failed\n", "");
     st->violations++;
