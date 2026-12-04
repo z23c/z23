@@ -490,13 +490,17 @@ static int rcp_prereq(const char *root, FILE *err)
     if (rcp_path(path, sizeof path, root, k_rcp_routes))
         return 2;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(err, "%s: FATAL — %s not found.\n", k_rcp_name, k_rcp_routes);
+        fprintf(err, "%s: FATAL — %s not found.\n"
+                "  Run from the repository root and check that the route "
+                "table is present.\n", k_rcp_name, k_rcp_routes);
         return 2;
     }
     if (rcp_path(path, sizeof path, root, k_rcp_cmd_dir))
         return 2;
     if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        fprintf(err, "%s: FATAL — %s not found.\n", k_rcp_name,
+        fprintf(err, "%s: FATAL — %s not found.\n"
+                "  Run from the repository root and check that the command "
+                "definitions directory is present.\n", k_rcp_name,
                 k_rcp_cmd_dir);
         return 2;
     }

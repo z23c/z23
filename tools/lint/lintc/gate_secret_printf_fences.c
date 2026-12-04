@@ -346,7 +346,10 @@ static int nsp_scan_file(const char *path, FILE *hits, int *nhit)
     char buf[NSP_LINE];
     int rc = 0, lineno = 0;
     if (!f) {
-        fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
+        fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n"
+                "  Check that the file exists and is readable, then rerun "
+                "check-no-secret-printf.\n"
+                "  The scan could not finish; this is not a clean result.\n", path);
         return 2;
     }
     while (rc == 0 && fgets(buf, (int)sizeof buf, f)) {

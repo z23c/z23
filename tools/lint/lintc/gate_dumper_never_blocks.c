@@ -376,7 +376,10 @@ static int dnb_verdict(int np, int nt, int nb, int nv, int ns,
     }
     if (ns) {
         fputs("check_dumper_never_blocks: FAIL — stale baseline row(s) "
-              "(shrink the baseline)\n", stdout);
+              "(shrink the baseline)\n"
+              "  Remove the listed rows from tools/scripts/"
+              "dumper_blocking_baseline.tsv;\n"
+              "  these exceptions are no longer needed.\n", stdout);
         for (i = 0; i < ns; i++)
             printf("  %s\n", stale[i]);
     }
