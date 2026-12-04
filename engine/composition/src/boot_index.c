@@ -475,19 +475,19 @@ bool boot_index_clear_coins_state(struct node_db *ndb)
 bool boot_reindex_explorer(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
-        LOG_FAIL("boot", "reindex_explorer: ndb invalid (ndb=%p)",
+        LOG_FAIL("boot", "Cannot rebuild the explorer index: the node database is not open; wait for startup to finish before retrying (ndb=%p)",
                  (void *)ndb);
-    printf("Reindex explorer: truncating projection + ZNAM tables, "
-           "rewinding catchup tip to genesis\n");
+    printf("Rebuilding the explorer index: clearing saved explorer and name "
+           "records, then scanning again from the first block\n");
     bool ok = true;
     if (!db_explorer_index_truncate(ndb)) {
-        LOG_WARN("boot", "reindex_explorer: projection truncate had errors "
-                 "(continuing)");
+        LOG_WARN("boot", "Some saved explorer records could not be cleared; "
+                 "the rebuild is continuing. Check the database errors in the log");
         ok = false;
     }
     if (!node_db_sync_reset_tip(ndb)) {
-        LOG_WARN("boot", "reindex_explorer: failed to rewind catchup tip "
-                 "(reindex may not re-walk)");
+        LOG_WARN("boot", "Could not reset the explorer scan to the first block; "
+                 "the rebuild may be incomplete. Check the database errors in the log");
         ok = false;
     }
     /* A truncate + re-walk from genesis supersedes a failed reorg unwind. */

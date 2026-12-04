@@ -317,13 +317,13 @@ static void dht_refresh_ready_sessions(void) {
 static void dht_send(struct msg_processor *mp, struct p2p_node *node,
                      const uint8_t *wire, size_t wire_len) {
   if (!p2p_node_begin_message(node, "zpkgswm", mp->params->pchMessageStart)) {
-    LOG_ERROR("net.zcode_dht", "begin_message failed for peer %lld",
+    LOG_ERROR("net.zcode_dht", "Could not start sending a package message to peer %lld; check the peer connection before retrying",
               (long long)node->id);
     return;
   }
   p2p_node_write_message_data(node, wire, wire_len);
   if (!p2p_node_end_message(node))
-    LOG_ERROR("net.zcode_dht", "end_message failed for peer %lld",
+    LOG_ERROR("net.zcode_dht", "Could not finish sending a package message to peer %lld; check the peer connection before retrying",
               (long long)node->id);
 }
 static size_t dht_flush_node(struct msg_processor *mp, struct p2p_node *node) {

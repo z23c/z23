@@ -290,7 +290,8 @@ const char *boot_zcode_async_log_no_peer(
         ? "z23 join"
         : "run zcode work toolchain here and on the proving node";
     LOG_WARN("net.zcode_async",
-             "dispatch refused action=%s stage=peer_selection "
+             "Work was not sent: no suitable worker is available. "
+             "Follow next_action below. action=%s stage=peer_selection "
              "reason=%s capable=%zu job_toolchain=%s "
              "peer0_toolchain=%s next_action=%s",
              action_id, reason, capable, job_toolchain,
