@@ -304,4 +304,39 @@ bool vcs_zcode_remote_receipt_v2_load_verified(
     const uint8_t publisher_signer[32], const uint8_t observer_signer[32],
     struct vcs_zcode_remote_receipt_v2 *out);
 
+/* Canonical zero-allocation SHAKE-192s publication. Integer fields are LE;
+ * wire header is "ZCPUBPQ\n", LE16(1), u8(1), then fields in declaration
+ * order. Tokens start with ASCII alphanumeric, continue with letters/digits/
+ * ._- and have a NUL and zero
+ * tail. Revision one has a zero parent; every later revision has a parent.
+ * ID is SHA3-256(ID_DOMAIN including NUL || canonical body), excluding the
+ * signature. Signing uses the SLH-DSA envelope over that same body.
+ * All buffers must be pairwise disjoint (including full out_cap). Failures
+ * leave outputs unchanged. Successful sign self-verifies before publishing.
+ * These statements confer no permission to execute or publish code. */
+#define ZCODE_PUBLICATION_PQ_DOMAIN "z23.zcode.publication.pq.v1"
+#define ZCODE_PUBLICATION_PQ_ID_DOMAIN "z23.zcode.publication.id.v1"
+#define ZCODE_PUBLICATION_PQ_BODY_BYTES 267u
+#define ZCODE_PUBLICATION_PQ_WIRE_BYTES 16491u
+struct zcode_publication_pq {
+    char package_name[64];
+    char license_spdx[32];
+    uint8_t source_root[32];
+    uint8_t recipe_lock_root[32];
+    uint8_t parent_pub_id[32];
+    uint64_t revision;
+    uint64_t published_at_unix;
+    uint8_t publisher_pk[48];
+    uint8_t signature[16224];
+};
+bool zcode_publication_pq_id(const struct zcode_publication_pq *publication,
+    uint8_t out_id[32]);
+bool zcode_publication_pq_sign(const struct zcode_publication_pq *publication,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len);
+/* A NULL pin authenticates the embedded key without asserting its identity. */
+bool zcode_publication_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t pinned_pk[48], struct zcode_publication_pq *out);
+bool zcode_publication_pq_chains_from(const struct zcode_publication_pq *next,
+    const struct zcode_publication_pq *previous);
+
 #endif /* ZCL_VCS_ZCODE_PUBLICATION_H */

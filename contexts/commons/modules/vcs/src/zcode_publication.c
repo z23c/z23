@@ -7,6 +7,9 @@
 #include "base/bytes.h"
 #include "base/log_macros.h"
 #include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "sha3/sha3.h"
+#include "base/cleanse.h"
 #include <string.h>
 
 bool vcs_zcode_publication_store_verified(
@@ -1167,4 +1170,167 @@ bool vcs_zcode_remote_receipt_v2_store_verified(
         LOG_FAIL("vcs.remote_receipt", "v2 CAS reload refused");
     memcpy(out_root, root, 32);
     return true;
+}
+
+/* The PQ codec stages every write so refusal cannot alter caller storage. */
+struct publication_pq_span { const void *ptr; size_t len; };
+
+static bool publication_pq_disjoint(const struct publication_pq_span *s, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        uintptr_t a = (uintptr_t)s[i].ptr;
+        if (!a || s[i].len > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)s[j].ptr;
+            if (a < b + s[j].len && b < a + s[i].len) return false;
+        }
+    }
+    return true;
+}
+
+static bool publication_pq_token(const char *s, size_t n)
+{
+    if (s[0] == '.' || s[0] == '_' || s[0] == '-') return false;
+    size_t i = 0;
+    while (i < n && s[i]) {
+        if (!publication_ref_char((unsigned char)s[i])) return false;
+        ++i;
+    }
+    if (!i || i == n) return false;
+    return !zcl_bytes_any_set((const uint8_t *)s + i, n - i);
+}
+
+static bool publication_pq_valid(const struct zcode_publication_pq *p)
+{
+    if (!publication_pq_token(p->package_name, sizeof(p->package_name)) ||
+        !publication_pq_token(p->license_spdx, sizeof(p->license_spdx))) return false;
+    if (!zcl_bytes_any_set(p->source_root, 32) ||
+        !zcl_bytes_any_set(p->recipe_lock_root, 32) ||
+        !zcl_bytes_any_set(p->publisher_pk, 48)) return false;
+    if (!p->revision) return false;
+    return (p->revision == 1) == !zcl_bytes_any_set(p->parent_pub_id, 32);
+}
+
+static void publication_pq_body(const struct zcode_publication_pq *p,
+    uint8_t body[ZCODE_PUBLICATION_PQ_BODY_BYTES])
+{
+    static const uint8_t magic[8] = {'Z','C','P','U','B','P','Q','\n'};
+    memcpy(body, magic, 8);
+    zcl_write_u16_le(body + 8, 1);
+    body[10] = ZCL_SLHDSA_ENV_SHAKE_192S;
+    memcpy(body + 11, p->package_name, 64);
+    memcpy(body + 75, p->license_spdx, 32);
+    memcpy(body + 107, p->source_root, 32);
+    memcpy(body + 139, p->recipe_lock_root, 32);
+    memcpy(body + 171, p->parent_pub_id, 32);
+    zcl_write_u64_le(body + 203, p->revision);
+    zcl_write_u64_le(body + 211, p->published_at_unix);
+    memcpy(body + 219, p->publisher_pk, 48);
+}
+
+static void publication_pq_decode(const uint8_t *wire,
+    struct zcode_publication_pq *p)
+{
+    memcpy(p->package_name, wire + 11, 64);
+    memcpy(p->license_spdx, wire + 75, 32);
+    memcpy(p->source_root, wire + 107, 32);
+    memcpy(p->recipe_lock_root, wire + 139, 32);
+    memcpy(p->parent_pub_id, wire + 171, 32);
+    p->revision = zcl_read_u64_le(wire + 203);
+    p->published_at_unix = zcl_read_u64_le(wire + 211);
+    memcpy(p->publisher_pk, wire + 219, 48);
+    memcpy(p->signature, wire + 267, 16224);
+}
+
+bool zcode_publication_pq_id(const struct zcode_publication_pq *p,
+    uint8_t out_id[32])
+{
+    const struct publication_pq_span spans[] = {{p, sizeof(*p)}, {out_id, 32}};
+    if (!publication_pq_disjoint(spans, 2)) return false;
+    if (!publication_pq_valid(p)) return false;
+    uint8_t body[ZCODE_PUBLICATION_PQ_BODY_BYTES], digest[32];
+    publication_pq_body(p, body);
+    static const uint8_t domain[] = ZCODE_PUBLICATION_PQ_ID_DOMAIN;
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, domain, sizeof(domain));
+    sha3_256_write(&ctx, body, sizeof(body));
+    sha3_256_finalize(&ctx, digest);
+    memcpy(out_id, digest, 32);
+    memory_cleanse(body, sizeof(body));
+    memory_cleanse(digest, sizeof(digest));
+    memory_cleanse(&ctx, sizeof(ctx));
+    return true;
+}
+
+static bool publication_pq_authenticate(const uint8_t *wire,
+    const uint8_t pk[48])
+{
+    return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_PUBLICATION_PQ_DOMAIN, wire, ZCODE_PUBLICATION_PQ_BODY_BYTES,
+        pk, 48, wire + ZCODE_PUBLICATION_PQ_BODY_BYTES, 16224);
+}
+
+bool zcode_publication_pq_sign(const struct zcode_publication_pq *p,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct publication_pq_span spans[] = {
+        {p, sizeof(*p)}, {sk, 96}, {out, out_cap}, {out_len, sizeof(*out_len)}};
+    if (!publication_pq_disjoint(spans, 4)) return false;
+    if (out_cap < ZCODE_PUBLICATION_PQ_WIRE_BYTES) return false;
+    if (!publication_pq_valid(p) || memcmp(p->publisher_pk, sk + 48, 48)) return false;
+    uint8_t wire[ZCODE_PUBLICATION_PQ_WIRE_BYTES] = {0};
+    size_t sig_len = 0;
+    publication_pq_body(p, wire);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_PUBLICATION_PQ_DOMAIN, wire, ZCODE_PUBLICATION_PQ_BODY_BYTES,
+        sk, 96, wire + ZCODE_PUBLICATION_PQ_BODY_BYTES, 16224, &sig_len);
+    if (ok) ok = sig_len == 16224;
+    if (ok) ok = publication_pq_authenticate(wire, p->publisher_pk);
+    if (ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    memory_cleanse(&sig_len, sizeof(sig_len));
+    return ok;
+}
+
+bool zcode_publication_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t pinned_pk[48], struct zcode_publication_pq *out)
+{
+    const struct publication_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {pinned_pk, 48}};
+    if (!publication_pq_disjoint(spans, pinned_pk ? 3 : 2)) return false;
+    if (wire_len != ZCODE_PUBLICATION_PQ_WIRE_BYTES) return false;
+    struct zcode_publication_pq parsed = {0};
+    uint8_t body[ZCODE_PUBLICATION_PQ_BODY_BYTES];
+    publication_pq_decode(wire, &parsed);
+    publication_pq_body(&parsed, body);
+    bool ok = publication_pq_valid(&parsed) &&
+        memcmp(body, wire, sizeof(body)) == 0;
+    if (ok && pinned_pk) ok = memcmp(parsed.publisher_pk, pinned_pk, 48) == 0;
+    if (ok) ok = publication_pq_authenticate(wire, parsed.publisher_pk);
+    if (ok) *out = parsed;
+    memory_cleanse(&parsed, sizeof(parsed));
+    memory_cleanse(body, sizeof(body));
+    return ok;
+}
+
+bool zcode_publication_pq_chains_from(const struct zcode_publication_pq *next,
+    const struct zcode_publication_pq *previous)
+{
+    const struct publication_pq_span spans[] = {
+        {next, sizeof(*next)}, {previous, sizeof(*previous)}};
+    if (!publication_pq_disjoint(spans, 2)) return false;
+    if (!publication_pq_valid(next) || !publication_pq_valid(previous)) return false;
+    if (previous->revision == UINT64_MAX ||
+        next->revision != previous->revision + 1) return false;
+    if (memcmp(next->package_name, previous->package_name, 64) ||
+        memcmp(next->publisher_pk, previous->publisher_pk, 48)) return false;
+    uint8_t id[32];
+    bool ok = zcode_publication_pq_id(previous, id);
+    if (ok) ok = memcmp(next->parent_pub_id, id, 32) == 0;
+    memory_cleanse(id, sizeof(id));
+    return ok;
 }
