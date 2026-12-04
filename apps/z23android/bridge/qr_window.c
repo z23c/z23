@@ -40,11 +40,11 @@ static bool read_text(char *text, size_t cap, size_t *size)
 {
     *size = fread(text, 1, cap, stdin);
     if (ferror(stdin) || *size == 0 || *size > TEXT_MAX) {
-        fputs("z23-qr-window: standard input must hold 1 to 2332 bytes of text\n", stderr);
+        fputs("z23-qr-window: could not read the text. Send 1 to 2332 bytes through standard input and try again.\n", stderr);
         return false;
     }
     if (memchr(text, 0, *size)) {
-        fputs("z23-qr-window: text must not contain NUL bytes\n", stderr);
+        fputs("z23-qr-window: the text contains hidden NUL bytes. Use plain text without these bytes and try again.\n", stderr);
         return false;
     }
     text[*size] = 0;
@@ -93,14 +93,14 @@ static bool dump_pbm(const struct qr *code, const char *path)
     bool ok = f && fwrite(out, 1, n, f) == n;
     if (f && fclose(f) != 0) ok = false;
     free(out);
-    if (!ok) fprintf(stderr, "z23-qr-window: could not write %s\n", path);
+    if (!ok) fprintf(stderr, "z23-qr-window: could not save the QR image to %s. Check that the folder exists and you can write to it, then try again.\n", path);
     return ok;
 }
 #ifdef ZAPP_QR_NO_X11
 static bool show_code(const struct qr *code, const char *title, long timeout)
 {
     (void)code; (void)title; (void)timeout;
-    fputs("z23-qr-window: this build has no window support; use --dump\n", stderr);
+    fputs("z23-qr-window: this build cannot open a window. Use --dump=FILE to save the QR code as a PBM image.\n", stderr);
     return false;
 }
 #else

@@ -406,7 +406,7 @@ static void copy_plugin_ids(const struct json_value *root, char *ids, size_t cap
     size_t n = strlen(full);
     if (n >= cap) {
         ids[0] = 0;
-        snprintf(text, text_cap, "The plugin IDs were too large to copy.");
+        snprintf(text, text_cap, "The plugin IDs are too long to copy here. View them on the host instead.");
         *ok = false;
         return;
     }

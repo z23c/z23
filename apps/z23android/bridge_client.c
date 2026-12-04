@@ -280,7 +280,7 @@ bool zapp_bridge_chat(const char *files, const char *prompt, char *out, size_t c
                       const atomic_bool *cancel)
 {
     if (!files || !prompt || !out || !cap) return false;
-    snprintf(out, cap, "Connect the paired laptop over USB and keep its Z23 bridge open.");
+    snprintf(out, cap, "Could not reach your paired laptop. Connect it over USB, keep its Z23 bridge open, and try again.");
     uint16_t port = 0; char token[65] = "";
     int paired = !cancelled(cancel) && prompt[0] && strlen(prompt) <= 16000 ?
         descriptor(files, "codex-bridge.json", &port, token) : PAIR_BAD;
