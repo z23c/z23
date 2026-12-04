@@ -475,7 +475,8 @@ void simnet_free(struct simnet *s)
 void simnet_use_seed_tape(struct simnet *s, seed_tape_t *tape)
 {
     if (!s || !s->initialized) {
-        LOG_WARN("simnet", "cannot bind seed tape to uninitialized simnet");
+        LOG_WARN("simnet", "cannot attach the replay recording: "
+                 "initialize the simulation first");
         return;
     }
     s->clock_tape = tape;

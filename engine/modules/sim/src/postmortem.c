@@ -691,7 +691,8 @@ static int capture_report_path(const char *cap_dir, char *out, size_t cap)
         if (pn < 0 || (size_t)pn >= cap) return -ENAMETOOLONG;
     }
     fprintf(stderr,  // obs-ok:postmortem-capsule-path-diagnostic
-            "[postmortem] capsule written: %s\n", cap_dir);
+            "[postmortem] diagnostic report saved: %s; "
+            "keep this path for troubleshooting\n", cap_dir);
     return 0;
 }
 

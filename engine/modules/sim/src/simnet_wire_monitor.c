@@ -46,10 +46,12 @@ bool simnet_wire_save_capsule(const struct simnet_wire *wire,
                               const char *path)
 {
     if (!wire || !wire->tape || !path || !*path)
-        LOG_FAIL("simnet.wire", "invalid capsule save request");
+        LOG_FAIL("simnet.wire", "cannot save the replay recording: "
+                 "provide a simulation with a recording and a non-empty file path");
     int rc = seed_tape_save(wire->tape, path);
     if (rc != 0)
-        LOG_FAIL("simnet.wire", "seed_tape_save failed rc=%d path=%s",
+        LOG_FAIL("simnet.wire", "cannot save the replay recording; "
+                 "check the destination and write permissions: rc=%d path=%s",
                  rc, path);
     return true;
 }
