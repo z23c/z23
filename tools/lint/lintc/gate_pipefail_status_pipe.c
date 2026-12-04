@@ -494,7 +494,7 @@ static int psp_report_stale(FILE *out, const char *base_p)
     if (psp_nstale > 0) {
         qsort(psp_stale, (size_t)psp_nstale, sizeof psp_stale[0], psp_cmp_str);
         fprintf(out, "\n[" PSP_GATE "] %d STALE baseline row(s) — the file "
-                "no longer carries\n        this shape. Delete them from "
+                "no longer contains\n        a status-carrying grep -q pipeline. Remove the listed rows from "
                 "%s:\n", psp_nstale, base_p);
         for (int i = 0; i < psp_nstale; i++)
             fprintf(out, "  %s\n", psp_stale[i]);

@@ -388,8 +388,8 @@ static int ncs_report_new(FILE *err, const char *base,
     int n_new = ncs_report_group(err, base, listed, found, 0);
     int n_gone = ncs_report_group(err, base, listed, found, 1);
     if (n_new)
-        fputs("\nwrite it in C23 as a native command instead (the project "
-              "goal: no shell on the coordination path)\n", err);
+        fputs("\nPlease write it in C23 as a native command instead. Replace the new\n"
+              "script with that command so coordination does not depend on shell.\n", err);
     if (n_new && n_gone)
         fputc('\n', err);
     if (n_gone)

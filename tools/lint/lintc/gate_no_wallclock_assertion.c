@@ -395,15 +395,15 @@ static int wca_print_sorted(FILE *out, struct wca_list *l)
 
 static const char k_wca_advice[] =
     "\n"
-    "  A verdict that a busy box can flip is measuring the box, not the code.\n"
-    "  Do not widen the bound: a bigger magic number is the same defect with a\n"
-    "  longer fuse, and it makes a genuine hang take longer to surface.\n"
-    "  Pick the treatment that matches what the bound is actually for:\n"
+    "  A timing assertion can fail when the computer is busy, even if the code\n"
+    "  is correct. Increasing the time limit keeps that risk and delays\n"
+    "  detection of a test that has stopped making progress.\n"
+    "  Choose a fix based on what the test needs to check:\n"
     "    * hang detector (the bound is NOT the property) — assert the OUTCOME,\n"
     "      and let a progress watchdog catch a true wedge. See\n"
     "      run_gate_script_watched() in tests/harness/src/lint_gate_helpers.c and\n"
     "      group_watchdog_expired() in tests/harness/src/test_parallel.c: both bound\n"
-    "      SILENCE, not runtime, so a slow box keeps passing.\n"
+    "      SILENCE, not runtime, so a slower computer can still pass.\n"
     "    * the speed IS the property — assert a load-independent proxy\n"
     "      (operation counts, bytes written, syscalls, iterations, progress\n"
     "      across N samples) and REPORT the wall-clock figure beside it.\n"
@@ -411,7 +411,7 @@ static const char k_wca_advice[] =
     "      clock.\n"
     "  Whatever you keep, make the failure message say what was measured, what\n"
     "  the bound was and what the load looked like, so the next reader can tell\n"
-    "  a regression from a busy box in one glance.\n";
+    "  a code regression from a busy computer.\n";
 
 static int wca_report(const struct wca_cfg *c, struct wca_verdict *v)
 {
