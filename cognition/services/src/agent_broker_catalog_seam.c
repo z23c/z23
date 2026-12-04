@@ -256,7 +256,7 @@ static bool spec_slurp(const char *path, char *buf, size_t cap, size_t *out_len,
 {
     FILE *f = fopen(path, "re");
     if (!f) {
-        snprintf(why, why_cap, "cannot open the grant specification %s", path);
+        snprintf(why, why_cap, "cannot open grant file %s; check its path and read permissions", path);
         LOG_FAIL(BS_LOG, "%s", why);
     }
     size_t got = fread(buf, 1, cap - 1, f);
@@ -264,8 +264,8 @@ static bool spec_slurp(const char *path, char *buf, size_t cap, size_t *out_len,
     (void)fclose(f);
     if (overflowed) {
         snprintf(why, why_cap,
-                 "the grant specification %s is larger than %u bytes; refusing "
-                 "to mint an authority from a truncated document",
+                 "grant file %s exceeds %u bytes; shorten it and retry. "
+                 "A partial file cannot safely define permissions",
                  path, (unsigned)BROKER_SPEC_MAX);
         LOG_FAIL(BS_LOG, "%s", why);
     }

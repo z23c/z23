@@ -200,23 +200,23 @@ bool agent_session_service_revoke(const char *session_id,
                                   char *why, size_t why_cap)
 {
     if (!session_id || !session_id[0])
-        return ass_refuse("BAD_ARGS", "revoke requires the full session id",
+        return ass_refuse("BAD_ARGS", "provide the full session id to revoke it",
                           why, why_cap);
 
     struct node_db *ndb = app_runtime_node_db();
     if (!app_runtime_node_db_handle_open(ndb))
         return ass_refuse("DB_UNAVAILABLE",
-                          "runtime node_db unavailable to revoke a session",
+                          "cannot revoke the session while the node database is unavailable; check the node status and retry",
                           why, why_cap);
 
     struct db_agent_session s;
     if (!agent_session_find(ndb, session_id, &s))
-        return ass_refuse("SESSION_INVALID", "no session row for the "
-                                             "presented id", why, why_cap);
+        return ass_refuse("SESSION_INVALID", "session not found; check the "
+                                             "full session id and retry", why, why_cap);
     if (!agent_session_revoke(ndb, session_id))
         return ass_refuse("PERSIST_FAILED",
-                          "the agent_sessions save could not mark the grant "
-                          "revoked", why, why_cap);
+                          "could not save the session revocation; check the "
+                          "node database status before retrying", why, why_cap);
     return true;
 }
 

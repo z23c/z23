@@ -176,7 +176,7 @@ ssize_t hub_wfd_try(struct hub_wfd *w, const void *buf, size_t n)
             return k;
         static atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set(&warned))
-            LOG_WARN("hub_io", "fd %d takes no RWF_NOWAIT (errno=%d): writes degrade to poll+%s chunks",
+            LOG_WARN("hub_io", "output %d does not support immediate writes (errno=%d); continuing with readiness checks and %s chunks",
                      w->fd, errno, w->fifo ? "PIPE_BUF" : "1-byte");
         w->mode = HUB_WFD_POLLED; /* this file takes no RWF_NOWAIT */
     }
