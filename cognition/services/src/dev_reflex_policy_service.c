@@ -219,7 +219,7 @@ static const char *handoff_behavior_failure(
              !lower_hex_64(input->observation_root))
         return "candidate, story, fixture, and observation roots are required";
     if (!input->compile_green)
-        return "compile-green evidence is required before proof handoff";
+        return "compile-green evidence is required before proof handoff; compile the candidate successfully, then retry";
     return NULL;
 }
 

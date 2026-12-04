@@ -42,7 +42,7 @@ static const char *task_invalid_field(const struct zcl_retrieval_gold_task *task
 
 static bool task_reject(size_t t, const char *field, const char *reason)
 {
-    LOG_FAIL("retrieval", "task=%zu field=%s reason=%s", t, field, reason);
+    LOG_FAIL("retrieval", "task=%zu field=%s reason=%s; check this field for missing or invalid values and use a unique task_id for each task", t, field, reason);
 }
 
 static bool task_validate(const struct zcl_retrieval_gold_task *tasks, size_t t)

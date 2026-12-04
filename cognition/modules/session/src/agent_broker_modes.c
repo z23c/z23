@@ -72,12 +72,12 @@ static bool parse_identity(const char *text, unsigned long long limit,
     if (!text)
         return true;
     if (text[0] < '0' || text[0] > '9')
-        LOG_FAIL(MODES_TAG, "numeric option must start with an ASCII digit");
+        LOG_FAIL(MODES_TAG, "enter a numeric identity starting with a digit from 0 to 9, without a sign or leading spaces");
     errno = 0;
     char *end = NULL;
     unsigned long long value = strtoull(text, &end, 10);
     if (errno == ERANGE || *end || value > limit)
-        LOG_FAIL(MODES_TAG, "numeric option is outside the supported range");
+        LOG_FAIL(MODES_TAG, "enter a numeric identity using only digits, within the supported range");
     *out = value;
     return true;
 }
