@@ -352,14 +352,14 @@ static bool bc_load_persisted_range_count(struct sqlite3 *db, const char *key,
     if (!progress_meta_get(db, key, header, sizeof(header),
                            &header_len, &header_found) || !header_found ||
         header_len != blob_len)
-        LOG_FAIL("body_coverage", "load: header read short/failed");
+        LOG_FAIL("body_coverage", "Could not read saved block-download coverage: its header is missing, incomplete, or unreadable. Check storage errors in the log before retrying.");
 
     uint32_t magic = 0, ver = 0, count = 0;
     memcpy(&magic, header, sizeof(magic));
     memcpy(&ver, header + sizeof(magic), sizeof(ver));
     memcpy(&count, header + sizeof(magic) + sizeof(ver), sizeof(count));
     if (magic != BC_BLOB_MAGIC || ver != BC_BLOB_VERSION)
-        LOG_FAIL("body_coverage", "load: bad magic/version %08x/%u",
+        LOG_FAIL("body_coverage", "Saved block-download coverage has an unrecognized format (%08x/%u). Check that this node version supports the saved data.",
                  magic, ver);
     if (count > BODY_COVERAGE_PERSIST_MAX_RANGES)
         LOG_FAIL("body_coverage", "load: range count %u exceeds cap %u",

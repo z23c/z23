@@ -516,7 +516,7 @@ int census_read_versions(census_reader *r,
             " COUNT(*) c, MAX(last_reported_height) mh FROM node_census"
             " GROUP BY ua ORDER BY c DESC, ua ASC LIMIT ?",
             -1, &s, NULL) != SQLITE_OK) {
-        LOG_WARN(CENSUS_SUBSYS, "versions prepare failed: %s",
+        LOG_WARN(CENSUS_SUBSYS, "Could not read the peer software version summary. Check the database details below before retrying: %s",
                  sqlite3_errmsg(r->db));
         return 0;
     }

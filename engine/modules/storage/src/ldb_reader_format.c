@@ -75,14 +75,14 @@ bool ldb_map_file(const char *path, struct ldb_file_mapping *out, char **err)
     platform_read_mapping_init(&out->mapping);
     if (!platform_positioned_file_open(&out->file, path)) {
         if (err)
-            *err = ldb_errf("ldb: validated open %s failed", path);
+            *err = ldb_errf("Could not open database file %s for reading. Check that the file exists and is readable.", path);
         return false;
     }
     struct platform_positioned_file_snapshot before;
     if (!platform_positioned_file_snapshot(&out->file, &before) ||
         before.size > SIZE_MAX) {
         if (err)
-            *err = ldb_errf("ldb: snapshot %s failed", path);
+            *err = ldb_errf("Could not check the size and identity of database file %s. Check file access and retry.", path);
         ldb_unmap_file(out);
         return false;
     }
@@ -94,7 +94,7 @@ bool ldb_map_file(const char *path, struct ldb_file_mapping *out, char **err)
     }
     if (map_if_stable(out, &before) != 0) {
         if (err)
-            *err = ldb_errf("ldb: stable mapping %s failed", path);
+            *err = ldb_errf("Could not read a stable view of database file %s. The file may have changed or could not be read; retry.", path);
         ldb_unmap_file(out);
         return false;
     }
