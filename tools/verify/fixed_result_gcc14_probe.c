@@ -39,7 +39,10 @@ struct frg_probe {
 
 static _Noreturn void frg_fail(const char *why)
 {
-    fprintf(stderr, "fixed_result_refuse=%s\n", why);
+    fprintf(stderr, "fixed_result_refuse=%s\n"
+            "The GCC 14 verification check did not pass. Check the reason "
+            "above and confirm that you are running from the repository root "
+            "with the pinned compiler and build profile.\n", why);
     exit(2);
 }
 

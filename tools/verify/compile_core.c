@@ -127,7 +127,10 @@ static bool run_compiler(const char *compiler, char *const args[],
 
 static int refuse(const char *reason)
 {
-    fprintf(stderr, "compile_core_refuse=%s\n", reason);
+    fprintf(stderr, "compile_core_refuse=%s\n"
+            "The compile check could not continue. Check the reason above, "
+            "then verify the compiler path, input hashes and output directory "
+            "before trying again.\n", reason);
     return 2;
 }
 

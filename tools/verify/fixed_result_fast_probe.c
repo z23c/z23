@@ -53,7 +53,11 @@ struct frf_probe {
 
 static _Noreturn void frf_fail(const char *why)
 {
-    fprintf(stderr, "fixed_result_fast_refuse=%s\n", why);
+    fprintf(stderr, "fixed_result_fast_refuse=%s\n"
+            "The fast verification check did not pass. Check the reason "
+            "above, confirm the pinned compiler and profile, and use an "
+            "absolute TMPDIR path. Inspect any reported result mismatch "
+            "before relying on this check.\n", why);
     exit(2);
 }
 
