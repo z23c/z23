@@ -56,6 +56,56 @@
     else { printf("FAIL\n"); failures++; } \
 } while (0)
 
+/* S598 focused txdb regressions (also used by the standalone sanitizer TU). */
+static int check_txdb_index_arguments(void)
+{
+    int failures = 0;
+    struct block_tree_db db = {0};
+    struct uint256 hash = {0};
+    struct disk_tx_pos pos = {0};
+    IB_CHECK("txdb read index NULL database", !block_tree_db_read_tx_index(NULL, &hash, &pos));
+    IB_CHECK("txdb read index NULL hash", !block_tree_db_read_tx_index(&db, NULL, &pos));
+    IB_CHECK("txdb read index NULL output", !block_tree_db_read_tx_index(&db, &hash, NULL));
+    IB_CHECK("txdb write index NULL database", !block_tree_db_write_tx_index(NULL, &hash, &pos, 1));
+    IB_CHECK("txdb write index NULL hashes", !block_tree_db_write_tx_index(&db, NULL, &pos, 1));
+    IB_CHECK("txdb write index NULL positions", !block_tree_db_write_tx_index(&db, &hash, NULL, 1));
+    IB_CHECK("txdb empty index batch", block_tree_db_write_tx_index(&db, NULL, NULL, 0));
+    return failures;
+}
+
+static int check_txdb_null_arguments(void)
+{
+    int failures = check_txdb_index_arguments();
+    struct block_tree_db db = {0};
+    bool value = true;
+    IB_CHECK("txdb open NULL database", !block_tree_db_open(NULL, "unused", 0, true, false));
+    IB_CHECK("txdb open NULL path", !block_tree_db_open(&db, NULL, 0, true, false));
+    block_tree_db_close(NULL);
+    IB_CHECK("txdb reindex NULL database", !block_tree_db_read_reindexing(NULL, &value));
+    IB_CHECK("txdb reindex NULL output", !block_tree_db_read_reindexing(&db, NULL));
+    IB_CHECK("txdb write reindex NULL database", !block_tree_db_write_reindexing(NULL, true));
+    IB_CHECK("txdb write flag NULL database", !block_tree_db_write_flag(NULL, "flag", true));
+    IB_CHECK("txdb read flag NULL database", !block_tree_db_read_flag(NULL, "flag", &value));
+    IB_CHECK("txdb read flag NULL output", !block_tree_db_read_flag(&db, "flag", NULL));
+    return failures;
+}
+
+static int check_txdb_flag_names(void)
+{
+    int failures = 0;
+    struct block_tree_db db = {0};
+    bool value = true;
+    char oversized[257];
+    memset(oversized, 'x', sizeof(oversized) - 1);
+    oversized[sizeof(oversized) - 1] = '\0';
+    IB_CHECK("txdb write NULL flag name", !block_tree_db_write_flag(&db, NULL, true));
+    IB_CHECK("txdb read NULL flag name", !block_tree_db_read_flag(&db, NULL, &value));
+    IB_CHECK("txdb write oversized flag name", !block_tree_db_write_flag(&db, oversized, true));
+    IB_CHECK("txdb read oversized flag name", !block_tree_db_read_flag(&db, oversized, &value));
+    return failures;
+}
+/* End S598 focused txdb regressions. */
+
 /* find_most_work_chain is the canonical selector the reorg path uses; it
  * skips BLOCK_FAILED entries. Declared in process_block_core.c. */
 struct block_index *find_most_work_chain(struct main_state *ms);
@@ -1133,6 +1183,8 @@ int test_invalidateblock(void)
         main_state_free(&ms);
     }
 
+    failures += check_txdb_null_arguments();
+    failures += check_txdb_flag_names();
     failures += check_operator_policy();
 
     printf("invalidateblock: %d failures\n", failures);

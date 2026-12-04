@@ -28,28 +28,40 @@ static void make_key_char_hash(char *buf, size_t *len, char prefix,
     *len = 33;
 }
 
-static void make_key_char_str(char *buf, size_t *len, char prefix,
+static bool make_key_char_str(char *buf, size_t cap, size_t *len, char prefix,
                                const char *name)
 {
+    if (!name || cap < 2)
+        LOG_FAIL("txdb", "flag key: NULL name or insufficient capacity");
+    size_t slen = 0;
+    while (slen < cap - 1 && name[slen])
+        slen++;
+    if (slen == cap - 1 && name[slen])
+        LOG_FAIL("txdb", "flag key: name exceeds %zu bytes", cap - 1);
     buf[0] = prefix;
-    size_t slen = strlen(name);
     memcpy(buf + 1, name, slen);
     *len = 1 + slen;
+    return true;
 }
 
 bool block_tree_db_open(struct block_tree_db *btdb, const char *path,
                         size_t cache_size, bool memory, bool wipe)
 {
+    if (!btdb || !path)
+        LOG_FAIL("txdb", "open: NULL database or path");
     return db_wrapper_open(&btdb->db, path, cache_size, memory, wipe);
 }
 
 void block_tree_db_close(struct block_tree_db *btdb)
 {
+    if (!btdb) return;
     db_wrapper_close(&btdb->db);
 }
 
 bool block_tree_db_write_reindexing(struct block_tree_db *btdb, bool reindexing)
 {
+    if (!btdb)
+        LOG_FAIL("txdb", "write_reindexing: NULL database");
     char key[64];
     size_t keylen;
     make_key_char(key, &keylen, DB_REINDEX_FLAG);
@@ -64,6 +76,8 @@ bool block_tree_db_write_reindexing(struct block_tree_db *btdb, bool reindexing)
 
 bool block_tree_db_read_reindexing(struct block_tree_db *btdb, bool *reindexing)
 {
+    if (!btdb || !reindexing)
+        LOG_FAIL("txdb", "read_reindexing: NULL argument");
     char key[64];
     size_t keylen;
     make_key_char(key, &keylen, DB_REINDEX_FLAG);
@@ -96,6 +110,8 @@ bool block_tree_db_read_tx_index(struct block_tree_db *btdb,
                                   const struct uint256 *txid,
                                   struct disk_tx_pos *pos)
 {
+    if (!btdb || !txid || !pos)
+        LOG_FAIL("txdb", "read_tx_index: NULL argument");
     char key[64];
     size_t keylen;
     make_key_char_hash(key, &keylen, DB_TXINDEX, txid);
@@ -144,6 +160,8 @@ bool block_tree_db_write_tx_index(struct block_tree_db *btdb,
                                    const struct disk_tx_pos *positions,
                                    size_t count)
 {
+    if (!btdb || (count && (!txids || !positions)))
+        LOG_FAIL("txdb", "write_tx_index: NULL argument");
     for (size_t i = 0; i < count; i++) {
         char key[64];
         size_t keylen;
@@ -159,9 +177,12 @@ bool block_tree_db_write_tx_index(struct block_tree_db *btdb,
 bool block_tree_db_write_flag(struct block_tree_db *btdb,
                                const char *name, bool value)
 {
+    if (!btdb)
+        LOG_FAIL("txdb", "write_flag: NULL database");
     char key[256];
     size_t keylen;
-    make_key_char_str(key, &keylen, DB_FLAG, name);
+    if (!make_key_char_str(key, sizeof(key), &keylen, DB_FLAG, name))
+        return false; // raw-return-ok:logged-by-callee
     char val = value ? '1' : '0';
     return db_write(&btdb->db, key, keylen, &val, 1, false);
 }
@@ -169,9 +190,12 @@ bool block_tree_db_write_flag(struct block_tree_db *btdb,
 bool block_tree_db_read_flag(struct block_tree_db *btdb,
                               const char *name, bool *value)
 {
+    if (!btdb || !value)
+        LOG_FAIL("txdb", "read_flag: NULL database or output");
     char key[256];
     size_t keylen;
-    make_key_char_str(key, &keylen, DB_FLAG, name);
+    if (!make_key_char_str(key, sizeof(key), &keylen, DB_FLAG, name))
+        return false; // raw-return-ok:logged-by-callee
 
     char *val = NULL;
     size_t vallen = 0;
