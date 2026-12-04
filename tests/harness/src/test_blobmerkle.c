@@ -229,6 +229,24 @@ static int bmt_paths(void)
     return failures;
 }
 
+static int bmt_zero_capacity(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: zero scratch capacity refuses nonempty trees") {
+        ASSERT(bmt_refused(bmt_items, 1, bmt_work, 0));
+        ASSERT(bmt_refused(bmt_items, 1, NULL, 0));
+        struct bmerk_result out, before;
+        memset(&out, 0xa5, sizeof(out));
+        memcpy(&before, &out, sizeof(out));
+        ASSERT(!bmerk_prove(bmt_items, 1, 0, bmt_work, 0, &out));
+        ASSERT(memcmp(&before, &out, sizeof(out)) == 0);
+        ASSERT(bmerk_root(NULL, 0, NULL, 0, &out));
+        ASSERT(bmt_hex_equal(out.root, "c43b018175e05120d06e7be88e9eb622e84043e595a85a05b52da091a0a022ea"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int bmt_bounds(void)
 {
     int failures = 0;
@@ -364,6 +382,7 @@ int test_blobmerkle(void)
     failures += bmt_tampering();
     failures += bmt_paths();
     failures += bmt_bounds();
+    failures += bmt_zero_capacity();
     failures += bmt_aliases();
     failures += bmt_storage();
     failures += bmt_chunk_codec();

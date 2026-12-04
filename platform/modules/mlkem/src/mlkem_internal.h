@@ -45,6 +45,8 @@ void mlkem_poly_sub(struct mlkem_poly *r, const struct mlkem_poly *a);
 void mlkem_poly_canonical(struct mlkem_poly *p);
 
 /* Compression (FIPS 203 Section 4.2.1) and byte coding (Algorithms 5, 6). */
+/* Compression widths are 1..11; invalid widths return zero. Byte coding
+ * accepts 1..12; invalid widths or NULL arguments leave outputs untouched. */
 uint16_t mlkem_compress(uint16_t x, unsigned d);
 uint16_t mlkem_decompress(uint16_t y, unsigned d);
 void mlkem_poly_compress(struct mlkem_poly *p, unsigned d);

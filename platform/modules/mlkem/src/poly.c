@@ -159,6 +159,7 @@ void mlkem_poly_canonical(struct mlkem_poly *p)
  * instruction touches the (possibly secret) coefficient. */
 uint16_t mlkem_compress(uint16_t x, unsigned d)
 {
+    if (d == 0 || d >= 12) return 0;
     static const uint64_t magic = ((UINT64_C(1) << 35) + MLKEM_Q - 1) / MLKEM_Q;
     const uint64_t numerator = ((uint64_t)x << d) + (MLKEM_Q - 1) / 2;
     return (uint16_t)(((numerator * magic) >> 35) & ((1u << d) - 1u));
@@ -167,6 +168,7 @@ uint16_t mlkem_compress(uint16_t x, unsigned d)
 /* FIPS 203 Section 4.2.1, Decompress_d: round(q * y / 2^d) by shift. */
 uint16_t mlkem_decompress(uint16_t y, unsigned d)
 {
+    if (d == 0 || d >= 12) return 0;
     return (uint16_t)(((uint32_t)y * MLKEM_Q + (1u << (d - 1))) >> d);
 }
 
@@ -186,6 +188,8 @@ void mlkem_poly_decompress(struct mlkem_poly *p, unsigned d)
  * Writes 32 * d bytes. */
 void mlkem_poly_encode(const struct mlkem_poly *p, unsigned d, uint8_t *out)
 {
+    if (d == 0 || d > 12) return;
+    if (p == NULL || out == NULL) return;
     uint32_t acc = 0;
     unsigned bits = 0;
     for (unsigned i = 0; i < MLKEM_N; i++) {
@@ -203,6 +207,8 @@ void mlkem_poly_encode(const struct mlkem_poly *p, unsigned d, uint8_t *out)
  * d = 12 case; see mlkem_poly_reduce12. Reads 32 * d bytes. */
 void mlkem_poly_decode(struct mlkem_poly *p, unsigned d, const uint8_t *in)
 {
+    if (d == 0 || d > 12) return;
+    if (p == NULL || in == NULL) return;
     uint32_t acc = 0;
     unsigned bits = 0;
     for (unsigned i = 0; i < MLKEM_N; i++) {
