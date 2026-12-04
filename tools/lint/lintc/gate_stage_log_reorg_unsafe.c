@@ -82,7 +82,9 @@ static int slr_ci_contains(const char *hay)
 static int slr_site_add(struct slr_scan *s)
 {
     if (*s->nsites >= SLR_SITES) {
-        fprintf(stderr, "%s: site list exceeds %d\n", k_slr_gate, SLR_SITES);
+        fprintf(stderr, "%s: site list exceeds %d; too many matching source "
+                "locations to report safely. Review INSERT OR REPLACE uses "
+                "in the scanned stage logs, then rerun this check\n", k_slr_gate, SLR_SITES);
         return 2;
     }
     if (ovf(snprintf(s->sites[*s->nsites], SLR_SITE, "%s:%ld", s->file,

@@ -265,7 +265,8 @@ static int ccd_def_line(void *v, const char *line, size_t len)
 static int ccd_put(char *out, size_t cap, const char *src)
 {
     if (ovf(snprintf(out, cap, "%s", src), cap)) {
-        fprintf(stderr, "%s: condition name too long\n", k_ccd_gate);
+        fprintf(stderr, "%s: condition name too long; shorten the condition's "
+                "name so the checker can report it safely\n", k_ccd_gate);
         return 2;
     }
     return 0;

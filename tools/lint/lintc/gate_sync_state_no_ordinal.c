@@ -145,7 +145,9 @@ static int sno_hits_cb(char *line, void *ctx)
         return 0;
     h->total++;
     if (h->stored >= SNO_ROWS) {
-        fprintf(stderr, "%s: violation rows exceed %d\n", k_sno_gate,
+        fprintf(stderr, "%s: violation rows exceed %d; too many comparisons "
+                "to report safely. Replace ordering comparisons of "
+                "sync_trust_state with explicit state checks, then rerun\n", k_sno_gate,
                 SNO_ROWS);
         return 1;
     }
