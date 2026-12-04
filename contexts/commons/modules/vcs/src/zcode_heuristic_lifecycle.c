@@ -22,11 +22,16 @@ struct hl_node {
     uint16_t relation_count;
 };
 
-static bool hl_root_nonzero(const uint8_t root[32])
+static bool hl_bytes_nonzero(const uint8_t *bytes, size_t size)
 {
     uint8_t any = 0;
-    for (size_t i = 0; i < 32u; i++) any |= root[i];
+    for (size_t i = 0; i < size; i++) any |= bytes[i];
     return any != 0;
+}
+
+static bool hl_root_nonzero(const uint8_t root[32])
+{
+    return hl_bytes_nonzero(root, 32u);
 }
 
 static bool hl_memory_overlaps(const void *left, size_t left_size,
@@ -352,4 +357,263 @@ enum vcs_zcode_attention_error vcs_zcode_heuristic_lifecycle_fold(
     free(nodes);
     *report = result;
     return VCS_ZCODE_ATTENTION_OK;
+}
+
+/* ── Signed lifecycle proof, pq.v1 ───────────────────────────────────── */
+
+enum {
+    HL_PQ_ROOT = ZCODE_HEURISTIC_LIFECYCLE_PQ_ROOT_BYTES,
+    HL_PQ_PK = ZCODE_HEURISTIC_LIFECYCLE_PQ_PK_BYTES,
+    HL_PQ_SK = ZCODE_HEURISTIC_LIFECYCLE_PQ_SK_BYTES,
+    HL_PQ_SIG = ZCODE_HEURISTIC_LIFECYCLE_PQ_SIG_BYTES,
+    HL_PQ_SLUG = ZCODE_HEURISTIC_LIFECYCLE_PQ_SLUG_BYTES,
+    HL_PQ_BODY = ZCODE_HEURISTIC_LIFECYCLE_PQ_BODY_BYTES,
+    HL_PQ_WIRE = ZCODE_HEURISTIC_LIFECYCLE_PQ_WIRE_BYTES,
+    HL_PQ_AT_VERSION = ZCODE_HEURISTIC_LIFECYCLE_PQ_MAGIC_BYTES,
+    HL_PQ_AT_ALG = HL_PQ_AT_VERSION + 1u,
+    HL_PQ_AT_HEURISTIC_ROOT = HL_PQ_AT_ALG + 1u,
+    HL_PQ_AT_EVIDENCE_ROOT = HL_PQ_AT_HEURISTIC_ROOT + HL_PQ_ROOT,
+    HL_PQ_AT_PARENT_ROOT = HL_PQ_AT_EVIDENCE_ROOT + HL_PQ_ROOT,
+    HL_PQ_AT_STEWARD_PK = HL_PQ_AT_PARENT_ROOT + HL_PQ_ROOT,
+    HL_PQ_AT_TRANSITIONED_AT = HL_PQ_AT_STEWARD_PK + HL_PQ_PK,
+    HL_PQ_AT_FROM_STAGE = HL_PQ_AT_TRANSITIONED_AT + 8u,
+    HL_PQ_AT_TO_STAGE = HL_PQ_AT_FROM_STAGE + 1u,
+    HL_PQ_AT_TRIAL_COUNT = HL_PQ_AT_TO_STAGE + 1u,
+    HL_PQ_AT_LIFECYCLE_FLAGS = HL_PQ_AT_TRIAL_COUNT + 4u,
+    HL_PQ_AT_HEURISTIC_SLUG = HL_PQ_AT_LIFECYCLE_FLAGS + 4u,
+    HL_PQ_AT_SIGNATURE = HL_PQ_AT_HEURISTIC_SLUG + HL_PQ_SLUG,
+};
+
+_Static_assert(HL_PQ_BODY == 235u, "heuristic lifecycle pq.v1 body offsets");
+_Static_assert(HL_PQ_WIRE == 16459u, "heuristic lifecycle pq.v1 wire offsets");
+_Static_assert(HL_PQ_AT_SIGNATURE == HL_PQ_BODY,
+               "heuristic lifecycle pq.v1 body has no spare byte");
+
+struct hl_pq_span {
+    const void *base;
+    size_t bytes;
+};
+
+/* A span of zero bytes shares nothing with any other. */
+static bool hl_pq_spans_alias(const struct hl_pq_span *spans, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if ((uintptr_t)spans[i].base > UINTPTR_MAX - spans[i].bytes)
+            return true;
+        for (size_t j = i + 1u; j < count; j++)
+            if (spans[i].bytes != 0 && spans[j].bytes != 0 &&
+                hl_memory_overlaps(spans[i].base, spans[i].bytes,
+                                   spans[j].base, spans[j].bytes))
+                return true;
+    }
+    return false;
+}
+
+static bool hl_pq_slug_byte(uint8_t c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '.' || c == '_' || c == '-';
+}
+
+static bool hl_pq_slug_valid(const uint8_t slug[HL_PQ_SLUG])
+{
+    size_t end = 0;
+    while (end < HL_PQ_SLUG && slug[end] != 0 && hl_pq_slug_byte(slug[end]))
+        end++;
+    if (end == 0 || end == HL_PQ_SLUG) return false;
+    for (size_t i = end; i < HL_PQ_SLUG; i++)
+        if (slug[i] != 0) return false;
+    return true;
+}
+
+static bool hl_pq_stage_known(uint8_t stage)
+{
+    return stage >= ZCODE_HEURISTIC_LIFECYCLE_PQ_STAGE_PROPOSED &&
+           stage < ZCODE_HEURISTIC_LIFECYCLE_PQ_STAGE_COUNT;
+}
+
+static bool hl_pq_transition_known(uint8_t from_stage, uint8_t to_stage)
+{
+    return from_stage != to_stage && hl_pq_stage_known(from_stage) &&
+           hl_pq_stage_known(to_stage);
+}
+
+/* One rule set for both directions, so sign can never emit what verify
+ * refuses, nor the reverse. */
+static enum zcode_heuristic_lifecycle_pq_error hl_pq_fields_check(
+    const struct zcode_heuristic_lifecycle_pq *proof)
+{
+    if (!hl_root_nonzero(proof->heuristic_root) ||
+        !hl_root_nonzero(proof->evidence_root) ||
+        !hl_bytes_nonzero(proof->steward_pk, HL_PQ_PK) ||
+        proof->transitioned_at_unix == 0)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_FIELD_ERROR;
+    if (!hl_pq_transition_known(proof->from_stage, proof->to_stage))
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_STAGE_ERROR;
+    if (proof->trial_count == 0)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_TRIAL_ERROR;
+    if (proof->lifecycle_flags &
+        ~(uint32_t)ZCODE_HEURISTIC_LIFECYCLE_PQ_KNOWN_FLAGS)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_FLAG_ERROR;
+    return hl_pq_slug_valid((const uint8_t *)proof->heuristic_slug)
+        ? ZCODE_HEURISTIC_LIFECYCLE_PQ_OK
+        : ZCODE_HEURISTIC_LIFECYCLE_PQ_SLUG_ERROR;
+}
+
+static void hl_pq_body_encode(uint8_t body[HL_PQ_BODY],
+                              const struct zcode_heuristic_lifecycle_pq *proof)
+{
+    /* Signed bytes: every one of them is written below, and the layout
+     * asserts leave no spare byte that could stay unset. */
+    memcpy(body, ZCODE_HEURISTIC_LIFECYCLE_PQ_MAGIC,
+           ZCODE_HEURISTIC_LIFECYCLE_PQ_MAGIC_BYTES);
+    body[HL_PQ_AT_VERSION] = ZCODE_HEURISTIC_LIFECYCLE_PQ_VERSION;
+    body[HL_PQ_AT_ALG] = ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG;
+    memcpy(body + HL_PQ_AT_HEURISTIC_ROOT, proof->heuristic_root, HL_PQ_ROOT);
+    memcpy(body + HL_PQ_AT_EVIDENCE_ROOT, proof->evidence_root, HL_PQ_ROOT);
+    memcpy(body + HL_PQ_AT_PARENT_ROOT, proof->parent_root, HL_PQ_ROOT);
+    memcpy(body + HL_PQ_AT_STEWARD_PK, proof->steward_pk, HL_PQ_PK);
+    zcl_write_u64_le(body + HL_PQ_AT_TRANSITIONED_AT,
+                     proof->transitioned_at_unix);
+    body[HL_PQ_AT_FROM_STAGE] = proof->from_stage;
+    body[HL_PQ_AT_TO_STAGE] = proof->to_stage;
+    zcl_write_u32_le(body + HL_PQ_AT_TRIAL_COUNT, proof->trial_count);
+    zcl_write_u32_le(body + HL_PQ_AT_LIFECYCLE_FLAGS, proof->lifecycle_flags);
+    memcpy(body + HL_PQ_AT_HEURISTIC_SLUG, proof->heuristic_slug, HL_PQ_SLUG);
+}
+
+/* The caller zeroed proof; the signature field is left to the verifier. */
+static void hl_pq_body_decode(struct zcode_heuristic_lifecycle_pq *proof,
+                              const uint8_t *body)
+{
+    memcpy(proof->heuristic_root, body + HL_PQ_AT_HEURISTIC_ROOT, HL_PQ_ROOT);
+    memcpy(proof->evidence_root, body + HL_PQ_AT_EVIDENCE_ROOT, HL_PQ_ROOT);
+    memcpy(proof->parent_root, body + HL_PQ_AT_PARENT_ROOT, HL_PQ_ROOT);
+    memcpy(proof->steward_pk, body + HL_PQ_AT_STEWARD_PK, HL_PQ_PK);
+    proof->transitioned_at_unix =
+        zcl_read_u64_le(body + HL_PQ_AT_TRANSITIONED_AT);
+    proof->from_stage = body[HL_PQ_AT_FROM_STAGE];
+    proof->to_stage = body[HL_PQ_AT_TO_STAGE];
+    proof->trial_count = zcl_read_u32_le(body + HL_PQ_AT_TRIAL_COUNT);
+    proof->lifecycle_flags = zcl_read_u32_le(body + HL_PQ_AT_LIFECYCLE_FLAGS);
+    memcpy(proof->heuristic_slug, body + HL_PQ_AT_HEURISTIC_SLUG, HL_PQ_SLUG);
+}
+
+/* Everything that must hold before any sign input is read. */
+static enum zcode_heuristic_lifecycle_pq_error hl_pq_sign_inputs_check(
+    const struct zcode_heuristic_lifecycle_pq *proof,
+    const uint8_t steward_pk[HL_PQ_PK], const uint8_t steward_sk[HL_PQ_SK],
+    const uint8_t *out, size_t out_cap, const size_t *out_len)
+{
+    if (!proof || !steward_pk || !steward_sk || !out || !out_len)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_ARGUMENT_ERROR;
+    const struct hl_pq_span spans[] = {
+        {proof, sizeof *proof},
+        {steward_pk, HL_PQ_PK},
+        {steward_sk, HL_PQ_SK},
+        {out, out_cap},
+        {out_len, sizeof *out_len},
+    };
+    if (hl_pq_spans_alias(spans, sizeof spans / sizeof spans[0]))
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_OVERLAP_ERROR;
+    return out_cap < HL_PQ_WIRE ? ZCODE_HEURISTIC_LIFECYCLE_PQ_CAPACITY_ERROR
+                                : ZCODE_HEURISTIC_LIFECYCLE_PQ_OK;
+}
+
+static enum zcode_heuristic_lifecycle_pq_error hl_pq_header_check(
+    const uint8_t *wire, size_t wire_len)
+{
+    if (wire_len != HL_PQ_WIRE ||
+        memcmp(wire, ZCODE_HEURISTIC_LIFECYCLE_PQ_MAGIC,
+               ZCODE_HEURISTIC_LIFECYCLE_PQ_MAGIC_BYTES) != 0)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_WIRE_ERROR;
+    if (wire[HL_PQ_AT_VERSION] != ZCODE_HEURISTIC_LIFECYCLE_PQ_VERSION)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_VERSION_ERROR;
+    return wire[HL_PQ_AT_ALG] == ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG
+        ? ZCODE_HEURISTIC_LIFECYCLE_PQ_OK
+        : ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG_ERROR;
+}
+
+static bool hl_pq_verify_spans_alias(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_steward_pk_opt[HL_PQ_PK],
+    const struct zcode_heuristic_lifecycle_pq *out)
+{
+    const struct hl_pq_span spans[] = {
+        {wire, wire_len},
+        {expected_steward_pk_opt, expected_steward_pk_opt ? HL_PQ_PK : 0u},
+        {out, out ? sizeof *out : 0u},
+    };
+    return hl_pq_spans_alias(spans, sizeof spans / sizeof spans[0]);
+}
+
+enum zcode_heuristic_lifecycle_pq_error zcode_heuristic_lifecycle_pq_sign(
+    const struct zcode_heuristic_lifecycle_pq *proof,
+    const uint8_t steward_pk[HL_PQ_PK], const uint8_t steward_sk[HL_PQ_SK],
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    enum zcode_heuristic_lifecycle_pq_error error = hl_pq_sign_inputs_check(
+        proof, steward_pk, steward_sk, out, out_cap, out_len);
+    if (error != ZCODE_HEURISTIC_LIFECYCLE_PQ_OK) return error;
+    error = hl_pq_fields_check(proof);
+    if (error != ZCODE_HEURISTIC_LIFECYCLE_PQ_OK) return error;
+    if (memcmp(steward_sk + HL_PQ_SK - HL_PQ_PK, steward_pk, HL_PQ_PK) != 0 ||
+        memcmp(proof->steward_pk, steward_pk, HL_PQ_PK) != 0)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_KEY_ERROR;
+
+    uint8_t wire[HL_PQ_WIRE];
+    size_t signature_len = 0;
+    hl_pq_body_encode(wire, proof);
+    bool complete = zcl_slhdsa_envelope_sign(
+                        ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG,
+                        ZCODE_HEURISTIC_LIFECYCLE_PQ_DOMAIN, wire, HL_PQ_BODY,
+                        steward_sk, HL_PQ_SK, wire + HL_PQ_BODY, HL_PQ_SIG,
+                        &signature_len) &&
+                    signature_len == HL_PQ_SIG &&
+                    zcl_slhdsa_envelope_verify(
+                        ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG,
+                        ZCODE_HEURISTIC_LIFECYCLE_PQ_DOMAIN, wire, HL_PQ_BODY,
+                        steward_pk, HL_PQ_PK, wire + HL_PQ_BODY, HL_PQ_SIG);
+    if (!complete) return ZCODE_HEURISTIC_LIFECYCLE_PQ_SIGNATURE_ERROR;
+    memcpy(out, wire, HL_PQ_WIRE);
+    *out_len = HL_PQ_WIRE;
+    return ZCODE_HEURISTIC_LIFECYCLE_PQ_OK;
+}
+
+enum zcode_heuristic_lifecycle_pq_error zcode_heuristic_lifecycle_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_steward_pk_opt[HL_PQ_PK],
+    struct zcode_heuristic_lifecycle_pq *out)
+{
+    if (!wire) return ZCODE_HEURISTIC_LIFECYCLE_PQ_ARGUMENT_ERROR;
+    if (hl_pq_verify_spans_alias(wire, wire_len, expected_steward_pk_opt, out))
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_OVERLAP_ERROR;
+    enum zcode_heuristic_lifecycle_pq_error error =
+        hl_pq_header_check(wire, wire_len);
+    if (error != ZCODE_HEURISTIC_LIFECYCLE_PQ_OK) return error;
+
+    struct zcode_heuristic_lifecycle_pq proof = {0};
+    hl_pq_body_decode(&proof, wire);
+    error = hl_pq_fields_check(&proof);
+    if (error != ZCODE_HEURISTIC_LIFECYCLE_PQ_OK) return error;
+    if (expected_steward_pk_opt &&
+        memcmp(expected_steward_pk_opt, proof.steward_pk, HL_PQ_PK) != 0)
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_PIN_ERROR;
+    if (!zcl_slhdsa_envelope_verify(
+            ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG,
+            ZCODE_HEURISTIC_LIFECYCLE_PQ_DOMAIN, wire, HL_PQ_BODY,
+            wire + HL_PQ_AT_STEWARD_PK, HL_PQ_PK, wire + HL_PQ_BODY, HL_PQ_SIG))
+        return ZCODE_HEURISTIC_LIFECYCLE_PQ_SIGNATURE_ERROR;
+    memcpy(proof.signature, wire + HL_PQ_BODY, HL_PQ_SIG);
+    if (out) *out = proof;
+    return ZCODE_HEURISTIC_LIFECYCLE_PQ_OK;
+}
+
+bool zcode_heuristic_lifecycle_pq_is_promoted(
+    const struct zcode_heuristic_lifecycle_pq *proof,
+    const uint8_t expected_heuristic_root[HL_PQ_ROOT])
+{
+    return proof && expected_heuristic_root &&
+           proof->to_stage == ZCODE_HEURISTIC_LIFECYCLE_PQ_STAGE_PROMOTED &&
+           memcmp(proof->heuristic_root, expected_heuristic_root,
+                  HL_PQ_ROOT) == 0;
 }

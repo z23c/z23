@@ -2,6 +2,7 @@
  * Purpose: accepted-root heuristic lifecycle state-machine adversarial tests. */
 #include "vcs/zcode_heuristic_lifecycle.h"
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
@@ -2110,6 +2111,791 @@ static bool hlt_test_allocation_fault_atomic(const char *workspace,
         memcmp(report, sentinel, sizeof(*report)) == 0;
 }
 
+/* ── SLH-DSA-SHAKE-192s signed lifecycle proof (pq.v1) ─────────────────
+ * One SLH-DSA-SHAKE-192s signature costs about a second, so three of them
+ * serve every case; each refusal returns before one is computed. */
+
+#define HLP_PK ZCODE_HEURISTIC_LIFECYCLE_PQ_PK_BYTES
+#define HLP_SK ZCODE_HEURISTIC_LIFECYCLE_PQ_SK_BYTES
+#define HLP_SIG ZCODE_HEURISTIC_LIFECYCLE_PQ_SIG_BYTES
+#define HLP_SLUG ZCODE_HEURISTIC_LIFECYCLE_PQ_SLUG_BYTES
+#define HLP_BODY ZCODE_HEURISTIC_LIFECYCLE_PQ_BODY_BYTES
+#define HLP_WIRE ZCODE_HEURISTIC_LIFECYCLE_PQ_WIRE_BYTES
+#define HLP_OK ZCODE_HEURISTIC_LIFECYCLE_PQ_OK
+#define HLP_ERROR(code) ZCODE_HEURISTIC_LIFECYCLE_PQ_##code##_ERROR
+#define HLP_STAGE(name) ZCODE_HEURISTIC_LIFECYCLE_PQ_STAGE_##name
+#define HLP_FIELD(member) offsetof(struct zcode_heuristic_lifecycle_pq, member)
+#define HLP_LENGTH_SENTINEL ((size_t)-3)
+
+/* Wire offsets of the pq.v1 layout, spelled out rather than shared with the
+ * encoder, so a moved field fails here. */
+enum {
+    HLP_W_HEURISTIC_ROOT = 9u,
+    HLP_W_EVIDENCE_ROOT = 41u,
+    HLP_W_PARENT_ROOT = 73u,
+    HLP_W_STEWARD_PK = 105u,
+    HLP_W_TRANSITIONED_AT = 153u,
+    HLP_W_FROM_STAGE = 161u,
+    HLP_W_TO_STAGE = 162u,
+    HLP_W_TRIAL_COUNT = 163u,
+    HLP_W_LIFECYCLE_FLAGS = 167u,
+    HLP_W_HEURISTIC_SLUG = 171u
+};
+
+/* One change to a byte range of the proof and of its wire, and the error it
+ * must cause. A proof_offset of SIZE_MAX marks a wire-only edit. */
+struct hlp_edit {
+    const char *name;
+    size_t proof_offset;
+    size_t wire_offset;
+    size_t length;
+    uint8_t value;
+    enum zcode_heuristic_lifecycle_pq_error expected;
+};
+
+union hlp_alias {
+    struct zcode_heuristic_lifecycle_pq proof;
+    uint8_t bytes[HLP_WIRE + 256u];
+};
+
+static bool hlp_random(void *context, uint8_t *out, size_t len)
+{
+    const uint8_t *tag = context;
+    for (size_t i = 0; i < len; i++)
+        out[i] = (uint8_t)(*tag + (unsigned)i * 7u);
+    return true;
+}
+
+static bool hlp_key(uint8_t tag, uint8_t pk[HLP_PK], uint8_t sk[HLP_SK])
+{
+    return zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, hlp_random, &tag, pk,
+                             HLP_PK, sk, HLP_SK) == ZCL_SLHDSA_OK;
+}
+
+/* The signed promotion carries every field's minimum: one second, one
+ * trial, no attested flag and the shortest slug a proof may carry. */
+static void hlp_promotion_init(struct zcode_heuristic_lifecycle_pq *proof,
+                               const uint8_t steward_pk[HLP_PK])
+{
+    static const char slug[] = "r";
+    memset(proof, 0, sizeof(*proof));
+    memset(proof->heuristic_root, 0x11, sizeof(proof->heuristic_root));
+    memset(proof->evidence_root, 0x22, sizeof(proof->evidence_root));
+    memset(proof->parent_root, 0x33, sizeof(proof->parent_root));
+    memcpy(proof->steward_pk, steward_pk, HLP_PK);
+    proof->transitioned_at_unix = 1u;
+    proof->from_stage = HLP_STAGE(CANDIDATE);
+    proof->to_stage = HLP_STAGE(PROMOTED);
+    proof->trial_count = 1u;
+    memcpy(proof->heuristic_slug, slug, sizeof(slug));
+}
+
+/* The signed retirement carries every field's maximum, an original
+ * heuristic, and roots that are non-zero in their last and their first byte
+ * alone. */
+static void hlp_retirement_init(struct zcode_heuristic_lifecycle_pq *proof,
+                                const uint8_t steward_pk[HLP_PK])
+{
+    static const char slug[] =
+        "0123456789abcdefghijklmnopqrstuvwxyz._-0123456789abcdefghijklmn";
+    _Static_assert(sizeof(slug) - 1u == 63u, "boundary slug fills the field");
+    memset(proof, 0, sizeof(*proof));
+    proof->heuristic_root[31] = 0x44;
+    proof->evidence_root[0] = 0x55;
+    memcpy(proof->steward_pk, steward_pk, HLP_PK);
+    proof->transitioned_at_unix = UINT64_MAX;
+    proof->from_stage = HLP_STAGE(PROMOTED);
+    proof->to_stage = HLP_STAGE(RETIRED);
+    proof->trial_count = UINT32_MAX;
+    proof->lifecycle_flags = ZCODE_HEURISTIC_LIFECYCLE_PQ_KNOWN_FLAGS;
+    memcpy(proof->heuristic_slug, slug, sizeof(slug));
+}
+
+static bool hlp_same_proof(const struct zcode_heuristic_lifecycle_pq *left,
+                           const struct zcode_heuristic_lifecycle_pq *right)
+{
+    return memcmp(left->heuristic_root, right->heuristic_root, 32u) == 0 &&
+        memcmp(left->evidence_root, right->evidence_root, 32u) == 0 &&
+        memcmp(left->parent_root, right->parent_root, 32u) == 0 &&
+        memcmp(left->steward_pk, right->steward_pk, HLP_PK) == 0 &&
+        left->transitioned_at_unix == right->transitioned_at_unix &&
+        left->from_stage == right->from_stage &&
+        left->to_stage == right->to_stage &&
+        left->trial_count == right->trial_count &&
+        left->lifecycle_flags == right->lifecycle_flags &&
+        memcmp(left->heuristic_slug, right->heuristic_slug, HLP_SLUG) == 0;
+}
+
+static bool hlp_output_untouched(const uint8_t *bytes, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != 0xa5) return false;
+    return true;
+}
+
+static bool hlp_zeroed(const uint8_t *bytes, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != 0) return false;
+    return true;
+}
+
+static bool hlp_sign_refused(const struct zcode_heuristic_lifecycle_pq *proof,
+                             const uint8_t *steward_pk,
+                             const uint8_t *steward_sk,
+                             enum zcode_heuristic_lifecycle_pq_error expected)
+{
+    uint8_t out[HLP_WIRE + 16u];
+    size_t out_len = HLP_LENGTH_SENTINEL;
+    memset(out, 0xa5, sizeof(out));
+    return zcode_heuristic_lifecycle_pq_sign(proof, steward_pk, steward_sk,
+             out, sizeof(out), &out_len) == expected &&
+        hlp_output_untouched(out, sizeof(out)) &&
+        out_len == HLP_LENGTH_SENTINEL;
+}
+
+static bool hlp_verify_refused(const uint8_t *wire, size_t wire_len,
+                               const uint8_t *steward_pk,
+                               enum zcode_heuristic_lifecycle_pq_error expected)
+{
+    struct zcode_heuristic_lifecycle_pq out;
+    memset(&out, 0xa5, sizeof(out));
+    return zcode_heuristic_lifecycle_pq_verify(wire, wire_len, steward_pk,
+             &out) == expected &&
+        hlp_output_untouched((const uint8_t *)&out, sizeof(out));
+}
+
+static uint64_t hlp_little_endian(const uint8_t *bytes, size_t count)
+{
+    uint64_t value = 0;
+    for (size_t i = 0; i < count; i++)
+        value |= (uint64_t)bytes[i] << (8u * i);
+    return value;
+}
+
+static bool hlp_alias_kept(const union hlp_alias *alias,
+                           const uint8_t before[32])
+{
+    uint8_t after[32];
+    sha3_256(alias->bytes, sizeof(alias->bytes), after);
+    return memcmp(after, before, 32u) == 0;
+}
+
+static int hlp_sign_arguments(const struct zcode_heuristic_lifecycle_pq *proof,
+                              const uint8_t pk[HLP_PK],
+                              const uint8_t sk[HLP_SK],
+                              const uint8_t other_pk[HLP_PK],
+                              const uint8_t other_sk[HLP_SK])
+{
+    static uint8_t out[HLP_WIRE + 16u];
+    uint8_t near_sk[HLP_SK];
+    struct zcode_heuristic_lifecycle_pq near = *proof;
+    size_t out_len = HLP_LENGTH_SENTINEL;
+    int failures = 0;
+    HL_CHECK("pq-sign-refuses-a-null-proof",
+             hlp_sign_refused(NULL, pk, sk, HLP_ERROR(ARGUMENT)));
+    HL_CHECK("pq-sign-refuses-a-null-key",
+             hlp_sign_refused(proof, NULL, sk, HLP_ERROR(ARGUMENT)));
+    HL_CHECK("pq-sign-refuses-a-null-secret",
+             hlp_sign_refused(proof, pk, NULL, HLP_ERROR(ARGUMENT)));
+    HL_CHECK("pq-sign-refuses-a-null-output",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, NULL, HLP_WIRE,
+                 &out_len) == HLP_ERROR(ARGUMENT) &&
+                 out_len == HLP_LENGTH_SENTINEL);
+    HL_CHECK("pq-sign-refuses-a-null-length",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, out, HLP_WIRE,
+                 NULL) == HLP_ERROR(ARGUMENT));
+    memset(out, 0xa5, sizeof(out));
+    out_len = HLP_LENGTH_SENTINEL;
+    HL_CHECK("pq-sign-refuses-capacity-below-the-wire",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, out,
+                 HLP_WIRE - 1u, &out_len) == HLP_ERROR(CAPACITY) &&
+             hlp_output_untouched(out, sizeof(out)) &&
+             out_len == HLP_LENGTH_SENTINEL);
+    out_len = HLP_LENGTH_SENTINEL;
+    HL_CHECK("pq-sign-refuses-zero-capacity",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, out, 0u,
+                 &out_len) == HLP_ERROR(CAPACITY) &&
+             hlp_output_untouched(out, sizeof(out)) &&
+             out_len == HLP_LENGTH_SENTINEL);
+    HL_CHECK("pq-zero-capacity-inside-proof-is-not-an-overlap",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk,
+                 (uint8_t *)proof + 1u, 0u, &out_len) == HLP_ERROR(CAPACITY) &&
+             out_len == HLP_LENGTH_SENTINEL);
+    HL_CHECK("pq-sign-refuses-the-secret-of-another-key",
+             hlp_sign_refused(proof, pk, other_sk, HLP_ERROR(KEY)));
+    HL_CHECK("pq-sign-refuses-a-key-other-than-the-proof-steward",
+             hlp_sign_refused(proof, other_pk, other_sk, HLP_ERROR(KEY)));
+    memcpy(near_sk, sk, HLP_SK);
+    near_sk[HLP_SK - 1u] ^= 0x01u;
+    HL_CHECK("pq-sign-refuses-a-secret-differing-in-its-last-byte",
+             hlp_sign_refused(proof, pk, near_sk, HLP_ERROR(KEY)));
+    near.steward_pk[HLP_PK - 1u] ^= 0x01u;
+    HL_CHECK("pq-sign-refuses-a-proof-steward-differing-in-its-last-byte",
+             hlp_sign_refused(&near, pk, sk, HLP_ERROR(KEY)));
+    return failures;
+}
+
+static int hlp_field_refusals(const struct zcode_heuristic_lifecycle_pq *proof,
+                              const uint8_t pk[HLP_PK],
+                              const uint8_t sk[HLP_SK],
+                              const uint8_t *wire)
+{
+    static const struct hlp_edit edits[] = {
+        {"zero-heuristic-root", HLP_FIELD(heuristic_root),
+         HLP_W_HEURISTIC_ROOT, 32u, 0x00, HLP_ERROR(FIELD)},
+        {"zero-evidence-root", HLP_FIELD(evidence_root),
+         HLP_W_EVIDENCE_ROOT, 32u, 0x00, HLP_ERROR(FIELD)},
+        {"zero-steward-key", HLP_FIELD(steward_pk), HLP_W_STEWARD_PK,
+         HLP_PK, 0x00, HLP_ERROR(FIELD)},
+        {"zero-transition-time", HLP_FIELD(transitioned_at_unix),
+         HLP_W_TRANSITIONED_AT, 8u, 0x00, HLP_ERROR(FIELD)},
+        {"stage-without-a-move", HLP_FIELD(to_stage), HLP_W_TO_STAGE, 1u,
+         HLP_STAGE(CANDIDATE), HLP_ERROR(STAGE)},
+        {"zero-from-stage", HLP_FIELD(from_stage), HLP_W_FROM_STAGE, 1u,
+         0x00, HLP_ERROR(STAGE)},
+        {"stage-past-the-ladder", HLP_FIELD(to_stage), HLP_W_TO_STAGE, 1u,
+         HLP_STAGE(COUNT), HLP_ERROR(STAGE)},
+        {"stage-255", HLP_FIELD(to_stage), HLP_W_TO_STAGE, 1u, 0xff,
+         HLP_ERROR(STAGE)},
+        {"zero-trials", HLP_FIELD(trial_count), HLP_W_TRIAL_COUNT, 4u,
+         0x00, HLP_ERROR(TRIAL)},
+        {"unknown-low-flag-bit", HLP_FIELD(lifecycle_flags),
+         HLP_W_LIFECYCLE_FLAGS, 1u, 0x08, HLP_ERROR(FLAG)},
+        {"unknown-high-flag-bit", HLP_FIELD(lifecycle_flags) + 3u,
+         HLP_W_LIFECYCLE_FLAGS + 3u, 1u, 0x80, HLP_ERROR(FLAG)},
+        {"empty-slug", HLP_FIELD(heuristic_slug), HLP_W_HEURISTIC_SLUG, 1u,
+         0x00, HLP_ERROR(SLUG)},
+        {"unterminated-slug", HLP_FIELD(heuristic_slug),
+         HLP_W_HEURISTIC_SLUG, HLP_SLUG, 'a', HLP_ERROR(SLUG)},
+        {"slug-with-a-dirty-tail", HLP_FIELD(heuristic_slug) + 40u,
+         HLP_W_HEURISTIC_SLUG + 40u, 1u, '.', HLP_ERROR(SLUG)},
+        {"slug-with-a-dirty-tail-start", HLP_FIELD(heuristic_slug) + 2u,
+         HLP_W_HEURISTIC_SLUG + 2u, 1u, 'r', HLP_ERROR(SLUG)},
+        {"uppercase-slug", HLP_FIELD(heuristic_slug),
+         HLP_W_HEURISTIC_SLUG, 1u, 'R', HLP_ERROR(SLUG)},
+        {"slug-with-a-space", HLP_FIELD(heuristic_slug),
+         HLP_W_HEURISTIC_SLUG, 1u, ' ', HLP_ERROR(SLUG)},
+        {"slug-with-a-slash", HLP_FIELD(heuristic_slug),
+         HLP_W_HEURISTIC_SLUG, 1u, '/', HLP_ERROR(SLUG)},
+        {"slug-with-a-control-byte", HLP_FIELD(heuristic_slug),
+         HLP_W_HEURISTIC_SLUG, 1u, '\n', HLP_ERROR(SLUG)},
+        {"slug-with-a-high-byte", HLP_FIELD(heuristic_slug),
+         HLP_W_HEURISTIC_SLUG, 1u, 0xe9, HLP_ERROR(SLUG)},
+    };
+    static uint8_t copy[HLP_WIRE];
+    static char names[2][64];
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        const struct hlp_edit *edit = &edits[i];
+        struct zcode_heuristic_lifecycle_pq broken = *proof;
+        snprintf(names[0], sizeof(names[0]), "pq-sign-refuses-%s", edit->name);
+        snprintf(names[1], sizeof(names[1]), "pq-verify-refuses-%s",
+                 edit->name);
+        memset((uint8_t *)&broken + edit->proof_offset, edit->value,
+               edit->length);
+        HL_CHECK(names[0], hlp_sign_refused(&broken, pk, sk, edit->expected));
+        memcpy(copy, wire, HLP_WIRE);
+        memset(copy + edit->wire_offset, edit->value, edit->length);
+        HL_CHECK(names[1], hlp_verify_refused(copy, HLP_WIRE, NULL,
+                                           edit->expected));
+    }
+    return failures;
+}
+
+static int hlp_alias_refusals(const struct zcode_heuristic_lifecycle_pq *proof,
+                              const uint8_t pk[HLP_PK],
+                              const uint8_t sk[HLP_SK],
+                              const uint8_t *wire)
+{
+    static union hlp_alias alias;
+    static uint8_t out[HLP_WIRE];
+    size_t out_len = HLP_LENGTH_SENTINEL;
+    int failures = 0;
+    memcpy(alias.bytes, wire, HLP_WIRE);
+    memset(alias.bytes + HLP_WIRE, 0x5c, sizeof(alias.bytes) - HLP_WIRE);
+#define HLP_ALIAS_CHECK(name_, call_) do {                                     \
+        uint8_t kept_[32];                                                     \
+        sha3_256(alias.bytes, sizeof(alias.bytes), kept_);                     \
+        out_len = HLP_LENGTH_SENTINEL;                                         \
+        HL_CHECK((name_), (call_) == HLP_ERROR(OVERLAP) &&                     \
+                 out_len == HLP_LENGTH_SENTINEL &&                             \
+                 hlp_alias_kept(&alias, kept_));                               \
+    } while (0)
+    HLP_ALIAS_CHECK("pq-sign-refuses-output-over-the-proof",
+        zcode_heuristic_lifecycle_pq_sign(&alias.proof, pk, sk, alias.bytes,
+            HLP_WIRE, &out_len));
+    HLP_ALIAS_CHECK("pq-sign-refuses-key-inside-the-secret",
+        zcode_heuristic_lifecycle_pq_sign(proof, alias.bytes + HLP_PK,
+            alias.bytes, out, HLP_WIRE, &out_len));
+    HLP_ALIAS_CHECK("pq-sign-refuses-key-aliasing-the-proof-steward",
+        zcode_heuristic_lifecycle_pq_sign(&alias.proof,
+            alias.bytes + HLP_FIELD(steward_pk), sk, out, HLP_WIRE, &out_len));
+    HLP_ALIAS_CHECK("pq-sign-refuses-secret-inside-the-proof",
+        zcode_heuristic_lifecycle_pq_sign(&alias.proof, pk,
+            alias.bytes + HLP_FIELD(signature), out, HLP_WIRE, &out_len));
+    HLP_ALIAS_CHECK("pq-sign-refuses-spare-capacity-reaching-a-key",
+        zcode_heuristic_lifecycle_pq_sign(proof, alias.bytes + HLP_WIRE + 100u,
+            sk, alias.bytes, HLP_WIRE + 256u, &out_len));
+    HLP_ALIAS_CHECK("pq-sign-refuses-length-inside-the-output-capacity",
+        zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, alias.bytes,
+            HLP_WIRE + 256u, (size_t *)(alias.bytes +
+                ((HLP_WIRE + _Alignof(size_t) - 1u) / _Alignof(size_t)) *
+                _Alignof(size_t))));
+    HLP_ALIAS_CHECK("pq-sign-refuses-length-inside-the-secret",
+        zcode_heuristic_lifecycle_pq_sign(proof, pk, alias.bytes, out,
+            HLP_WIRE, (size_t *)alias.bytes));
+    HLP_ALIAS_CHECK("pq-sign-refuses-capacity-wrapping-the-address-space",
+        zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, out, SIZE_MAX,
+            &out_len));
+    HLP_ALIAS_CHECK("pq-sign-refuses-span-past-the-top-of-memory",
+        zcode_heuristic_lifecycle_pq_sign(proof, pk, sk,
+            (uint8_t *)(UINTPTR_MAX - 15u), 32u, &out_len));
+    HLP_ALIAS_CHECK("pq-verify-refuses-output-over-the-wire",
+        zcode_heuristic_lifecycle_pq_verify(alias.bytes, HLP_WIRE, NULL,
+            &alias.proof));
+    HLP_ALIAS_CHECK("pq-verify-refuses-pin-read-from-the-wire-itself",
+        zcode_heuristic_lifecycle_pq_verify(alias.bytes, HLP_WIRE,
+            alias.bytes + HLP_W_STEWARD_PK, NULL));
+    HLP_ALIAS_CHECK("pq-verify-refuses-pin-inside-the-output",
+        zcode_heuristic_lifecycle_pq_verify(wire, HLP_WIRE,
+            alias.bytes + HLP_FIELD(steward_pk), &alias.proof));
+    HLP_ALIAS_CHECK("pq-verify-refuses-length-wrapping-the-address-space",
+        zcode_heuristic_lifecycle_pq_verify(alias.bytes, SIZE_MAX, NULL, NULL));
+    HLP_ALIAS_CHECK("pq-verify-refuses-span-past-the-top-of-memory",
+        zcode_heuristic_lifecycle_pq_verify(
+            (const uint8_t *)(UINTPTR_MAX - 15u), 32u, NULL, NULL));
+#undef HLP_ALIAS_CHECK
+    return failures;
+}
+
+static bool hlp_layout_roots(const uint8_t *wire,
+                             const struct zcode_heuristic_lifecycle_pq *proof)
+{
+    return memcmp(wire, "Z23HLPQ", 7u) == 0 && wire[7] == 1u &&
+           wire[8] == ZCL_SLHDSA_ENV_SHAKE_192S &&
+           memcmp(wire + HLP_W_HEURISTIC_ROOT, proof->heuristic_root,
+                  32u) == 0 &&
+           memcmp(wire + HLP_W_EVIDENCE_ROOT, proof->evidence_root, 32u) == 0 &&
+           memcmp(wire + HLP_W_PARENT_ROOT, proof->parent_root, 32u) == 0 &&
+           memcmp(wire + HLP_W_STEWARD_PK, proof->steward_pk, HLP_PK) == 0;
+}
+
+static bool hlp_layout_scalars(const uint8_t *wire,
+                               const struct zcode_heuristic_lifecycle_pq *proof)
+{
+    return hlp_little_endian(wire + HLP_W_TRANSITIONED_AT, 8u) ==
+               proof->transitioned_at_unix &&
+        wire[HLP_W_FROM_STAGE] == proof->from_stage &&
+        wire[HLP_W_TO_STAGE] == proof->to_stage &&
+        hlp_little_endian(wire + HLP_W_TRIAL_COUNT, 4u) == proof->trial_count &&
+        hlp_little_endian(wire + HLP_W_LIFECYCLE_FLAGS, 4u) ==
+            proof->lifecycle_flags &&
+        memcmp(wire + HLP_W_HEURISTIC_SLUG, proof->heuristic_slug,
+               HLP_SLUG) == 0;
+}
+
+static int hlp_signed_promotion(
+    const struct zcode_heuristic_lifecycle_pq *proof,
+                                const uint8_t pk[HLP_PK],
+                                const uint8_t sk[HLP_SK],
+                                uint8_t wire[HLP_WIRE], uint8_t again[HLP_WIRE])
+{
+    struct zcode_heuristic_lifecycle_pq before = *proof;
+    static uint8_t out[HLP_WIRE + 64u];
+    uint8_t secret_before[HLP_SK];
+    size_t out_len = 0, again_len = 0;
+    int failures = 0;
+    memcpy(secret_before, sk, HLP_SK);
+    memset(out, 0xa5, sizeof(out));
+    HL_CHECK("pq-sign-writes-exactly-one-wire",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, out, sizeof(out),
+                 &out_len) == HLP_OK && out_len == HLP_WIRE);
+    HL_CHECK("pq-sign-leaves-spare-capacity-alone",
+             hlp_output_untouched(out + HLP_WIRE, sizeof(out) - HLP_WIRE));
+    memcpy(wire, out, HLP_WIRE);
+    HL_CHECK("pq-sign-changes-neither-proof-nor-secret",
+             hlp_same_proof(&before, proof) &&
+             memcmp(before.signature, proof->signature, HLP_SIG) == 0 &&
+             memcmp(secret_before, sk, HLP_SK) == 0);
+    HL_CHECK("pq-signing-is-deterministic",
+             zcode_heuristic_lifecycle_pq_sign(proof, pk, sk, again, HLP_WIRE,
+                 &again_len) == HLP_OK && again_len == HLP_WIRE &&
+             memcmp(again, wire, HLP_WIRE) == 0);
+    return failures;
+}
+
+static int hlp_wire_layout(const uint8_t *wire,
+                           const struct zcode_heuristic_lifecycle_pq *proof)
+{
+    int failures = 0;
+    HL_CHECK("pq-v1-is-a-235-byte-body-and-a-16224-byte-signature",
+             HLP_BODY == 235u && HLP_WIRE == 16459u && HLP_SIG == 16224u &&
+             HLP_SIG == zcl_slhdsa_envelope_sig_len(
+                            ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG) &&
+             zcl_slhdsa_envelope_domain_valid(
+                 ZCODE_HEURISTIC_LIFECYCLE_PQ_DOMAIN));
+    HL_CHECK("pq-wire-carries-the-proof-at-the-documented-offsets",
+             hlp_layout_roots(wire, proof) && hlp_layout_scalars(wire, proof));
+    return failures;
+}
+
+static int hlp_wire_digests(const uint8_t *wire)
+{
+    /* SHA3-256 of body bytes 0..234. The openssl command gave it over a body
+     * assembled by hand from the field values, not by this encoder: a witness
+     * independent of this SHA3 code and of the code under test. */
+    static const uint8_t body_kat[32] = {
+        0x8a, 0xbe, 0xeb, 0x23, 0x22, 0x9b, 0xcb, 0xb1,
+        0x07, 0xae, 0x2e, 0x5d, 0x6f, 0xfa, 0xe7, 0x8d,
+        0xfa, 0x1e, 0xbd, 0x0e, 0xf0, 0x53, 0x3b, 0x74,
+        0x8c, 0xe9, 0xe8, 0x85, 0xce, 0xc1, 0x66, 0x69};
+    /* SHA3-256 of the whole wire, recorded from this implementation on
+     * 2026-12-04: a change to the seeded key, the framing or the signer
+     * shows here. */
+    static const uint8_t wire_pin[32] = {
+        0x7c, 0x34, 0x4e, 0xef, 0x8f, 0xf7, 0xa4, 0x20,
+        0x3a, 0x4e, 0x64, 0x90, 0x42, 0x70, 0x95, 0x73,
+        0x10, 0x0e, 0x0d, 0x19, 0x36, 0xbd, 0xc6, 0x00,
+        0xde, 0xd5, 0x37, 0x22, 0xad, 0x79, 0x04, 0x77};
+    uint8_t digest[32];
+    int failures = 0;
+    sha3_256(wire, HLP_BODY, digest);
+    HL_CHECK("pq-body-matches-the-independent-sha3-256-kat",
+             memcmp(digest, body_kat, 32u) == 0);
+    sha3_256(wire, HLP_WIRE, digest);
+    HL_CHECK("pq-wire-is-the-recorded-deterministic-signature-pin",
+             memcmp(digest, wire_pin, 32u) == 0);
+    return failures;
+}
+
+static bool hlp_wire_minima_little_endian(const uint8_t *wire)
+{
+    return wire[HLP_W_TRANSITIONED_AT] == 0x01u &&
+        hlp_zeroed(wire + 154u, 7u) &&
+        wire[HLP_W_TRIAL_COUNT] == 0x01u && hlp_zeroed(wire + 164u, 3u) &&
+        hlp_zeroed(wire + HLP_W_LIFECYCLE_FLAGS, 4u) &&
+        wire[HLP_W_HEURISTIC_SLUG] == 'r' && hlp_zeroed(wire + 172u, 63u);
+}
+
+static int hlp_wire_bytes(const uint8_t *wire)
+{
+    int failures = 0;
+    HL_CHECK("pq-minima-are-little-endian-on-the-wire",
+             hlp_wire_minima_little_endian(wire));
+    HL_CHECK("pq-signature-is-an-envelope-signature-under-the-domain",
+             zcl_slhdsa_envelope_verify(ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG,
+                 ZCODE_HEURISTIC_LIFECYCLE_PQ_DOMAIN, wire, HLP_BODY,
+                 wire + HLP_W_STEWARD_PK, HLP_PK, wire + HLP_BODY, HLP_SIG) &&
+             !zcl_slhdsa_envelope_verify(ZCODE_HEURISTIC_LIFECYCLE_PQ_ALG,
+                 "z23.zcode.heuristic_lifecycle.pq.v2", wire, HLP_BODY,
+                 wire + HLP_W_STEWARD_PK, HLP_PK, wire + HLP_BODY, HLP_SIG));
+    return failures;
+}
+
+static int hlp_verify_header_refusals(const uint8_t *wire)
+{
+    static const struct hlp_edit edits[] = {
+        {"foreign-magic", SIZE_MAX, 0u, 1u, 'X', HLP_ERROR(WIRE)},
+        {"an-altered-magic-tail", SIZE_MAX, 6u, 1u, 'x', HLP_ERROR(WIRE)},
+        {"version-zero", SIZE_MAX, 7u, 1u, 0x00, HLP_ERROR(VERSION)},
+        {"a-later-version", SIZE_MAX, 7u, 1u, 0x02, HLP_ERROR(VERSION)},
+        {"version-255", SIZE_MAX, 7u, 1u, 0xff, HLP_ERROR(VERSION)},
+        {"an-unknown-algorithm", SIZE_MAX, 8u, 1u, 0x00, HLP_ERROR(ALG)},
+        {"the-shake-256s-algorithm", SIZE_MAX, 8u, 1u,
+         ZCL_SLHDSA_ENV_SHAKE_256S, HLP_ERROR(ALG)},
+        {"algorithm-255", SIZE_MAX, 8u, 1u, 0xff, HLP_ERROR(ALG)},
+    };
+    static uint8_t copy[HLP_WIRE];
+    static char name[64];
+    int failures = 0;
+    HL_CHECK("pq-verify-refuses-a-null-wire",
+             zcode_heuristic_lifecycle_pq_verify(NULL, HLP_WIRE, NULL, NULL) ==
+                 HLP_ERROR(ARGUMENT));
+    HL_CHECK("pq-verify-refuses-an-empty-wire",
+             hlp_verify_refused(wire, 0u, NULL, HLP_ERROR(WIRE)));
+    HL_CHECK("pq-verify-refuses-a-short-wire",
+             hlp_verify_refused(wire, HLP_WIRE - 1u, NULL, HLP_ERROR(WIRE)));
+    HL_CHECK("pq-verify-refuses-a-long-wire",
+             hlp_verify_refused(wire, HLP_WIRE + 1u, NULL, HLP_ERROR(WIRE)));
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        memcpy(copy, wire, HLP_WIRE);
+        copy[edits[i].wire_offset] = edits[i].value;
+        snprintf(name, sizeof(name), "pq-verify-refuses-%s", edits[i].name);
+        HL_CHECK(name, hlp_verify_refused(copy, HLP_WIRE, NULL,
+                                          edits[i].expected));
+    }
+    return failures;
+}
+
+/* Structurally valid changes: only the signature can refuse them. */
+static int hlp_signature_binds_fields(const uint8_t *wire)
+{
+    static const struct hlp_edit edits[] = {
+        {"heuristic-root", SIZE_MAX, HLP_W_HEURISTIC_ROOT, 1u, 0x12,
+         HLP_ERROR(SIGNATURE)},
+        {"evidence-root", SIZE_MAX, HLP_W_EVIDENCE_ROOT, 1u, 0x23,
+         HLP_ERROR(SIGNATURE)},
+        {"parent-root", SIZE_MAX, HLP_W_PARENT_ROOT, 1u, 0x34,
+         HLP_ERROR(SIGNATURE)},
+        {"an-original-heuristic", SIZE_MAX, HLP_W_PARENT_ROOT, 32u, 0x00,
+         HLP_ERROR(SIGNATURE)},
+        {"transition-time", SIZE_MAX, HLP_W_TRANSITIONED_AT + 1u, 1u, 0x01,
+         HLP_ERROR(SIGNATURE)},
+        {"from-stage", SIZE_MAX, HLP_W_FROM_STAGE, 1u, HLP_STAGE(TRIAL),
+         HLP_ERROR(SIGNATURE)},
+        {"to-stage", SIZE_MAX, HLP_W_TO_STAGE, 1u, HLP_STAGE(RETIRED),
+         HLP_ERROR(SIGNATURE)},
+        {"trial-count", SIZE_MAX, HLP_W_TRIAL_COUNT, 1u, 0x08,
+         HLP_ERROR(SIGNATURE)},
+        {"lifecycle-flags", SIZE_MAX, HLP_W_LIFECYCLE_FLAGS, 1u, 0x04,
+         HLP_ERROR(SIGNATURE)},
+        {"heuristic-slug", SIZE_MAX, HLP_W_HEURISTIC_SLUG, 1u, 's',
+         HLP_ERROR(SIGNATURE)},
+    };
+    static uint8_t copy[HLP_WIRE];
+    static char name[64];
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        memcpy(copy, wire, HLP_WIRE);
+        memset(copy + edits[i].wire_offset, edits[i].value, edits[i].length);
+        snprintf(name, sizeof(name), "pq-signature-binds-%s", edits[i].name);
+        HL_CHECK(name,
+                 hlp_verify_refused(copy, HLP_WIRE, NULL, edits[i].expected));
+    }
+    return failures;
+}
+
+static bool hlp_stage_move(unsigned from, unsigned to)
+{
+    return from >= 1u && from <= 5u && to >= 1u && to <= 5u && from != to;
+}
+
+/* The signed pair leaves the wire as it was, so it still verifies; every
+ * other pair is refused for exactly the reason its bytes warrant. */
+static bool hlp_stage_pair_holds(const uint8_t *copy, unsigned from,
+                                 unsigned to)
+{
+    if (from == HLP_STAGE(CANDIDATE) && to == HLP_STAGE(PROMOTED))
+        return zcode_heuristic_lifecycle_pq_verify(copy, HLP_WIRE, NULL,
+                                                   NULL) == HLP_OK;
+    return hlp_verify_refused(copy, HLP_WIRE, NULL,
+        hlp_stage_move(from, to) ? HLP_ERROR(SIGNATURE) : HLP_ERROR(STAGE));
+}
+
+static int hlp_verify_stage_matrix(const uint8_t *wire)
+{
+    static uint8_t copy[HLP_WIRE];
+    unsigned moves = 0;
+    bool matrix_ok = true;
+    int failures = 0;
+    for (unsigned from = 0; from <= 6u; from++) {
+        for (unsigned to = 0; to <= 6u; to++) {
+            memcpy(copy, wire, HLP_WIRE);
+            copy[HLP_W_FROM_STAGE] = (uint8_t)from;
+            copy[HLP_W_TO_STAGE] = (uint8_t)to;
+            moves += hlp_stage_move(from, to);
+            matrix_ok = matrix_ok && hlp_stage_pair_holds(copy, from, to);
+        }
+    }
+    HL_CHECK("pq-only-the-20-moves-between-known-stages-are-well-formed",
+             matrix_ok && moves == 20u);
+    return failures;
+}
+
+static int hlp_verify_body_sweep(const uint8_t *wire)
+{
+    static const uint8_t masks[2] = {0x01u, 0x80u};
+    static uint8_t copy[HLP_WIRE];
+    struct zcode_heuristic_lifecycle_pq out;
+    unsigned refused = 0, reached_signature = 0;
+    bool clean = true;
+    int failures = 0;
+    for (size_t offset = 0; offset < HLP_BODY; offset++) {
+        for (size_t mask = 0; mask < 2u; mask++) {
+            memcpy(copy, wire, HLP_WIRE);
+            copy[offset] ^= masks[mask];
+            memset(&out, 0xa5, sizeof(out));
+            enum zcode_heuristic_lifecycle_pq_error error =
+                zcode_heuristic_lifecycle_pq_verify(copy, HLP_WIRE, NULL, &out);
+            refused += error != HLP_OK;
+            reached_signature += error == HLP_ERROR(SIGNATURE);
+            clean = clean &&
+                hlp_output_untouched((const uint8_t *)&out, sizeof(out));
+        }
+    }
+    HL_CHECK("pq-verify-refuses-every-body-byte-bit-0-and-bit-7-change",
+             refused == 2u * HLP_BODY);
+    HL_CHECK("pq-body-sweep-reaches-the-signature-check",
+             reached_signature != 0u);
+    HL_CHECK("pq-verify-writes-nothing-on-any-body-refusal", clean);
+    return failures;
+}
+
+static int hlp_verify_signature_sweep(const uint8_t *wire)
+{
+    static uint8_t copy[HLP_WIRE];
+    unsigned refused = 0, samples = 0;
+    int failures = 0;
+    for (size_t offset = 0; offset < HLP_SIG; offset += 61u) {
+        memcpy(copy, wire, HLP_WIRE);
+        copy[HLP_BODY + offset] ^= 0x01u;
+        samples++;
+        refused += hlp_verify_refused(copy, HLP_WIRE, NULL,
+                                      HLP_ERROR(SIGNATURE));
+    }
+    memcpy(copy, wire, HLP_WIRE);
+    copy[HLP_WIRE - 1u] ^= 0x80u;
+    HL_CHECK("pq-verify-refuses-every-sampled-signature-byte-change",
+             samples == 266u && refused == 266u &&
+             hlp_verify_refused(copy, HLP_WIRE, NULL, HLP_ERROR(SIGNATURE)));
+    return failures;
+}
+
+static int hlp_verify_pin(const uint8_t *wire, const uint8_t pk[HLP_PK],
+                          const uint8_t other_pk[HLP_PK],
+                          struct zcode_heuristic_lifecycle_pq *parsed)
+{
+    static uint8_t copy[HLP_WIRE];
+    uint8_t near_pk[HLP_PK];
+    int failures = 0;
+    memset(parsed, 0xa5, sizeof(*parsed));
+    HL_CHECK("pq-verify-accepts-the-pinned-steward",
+             zcode_heuristic_lifecycle_pq_verify(wire, HLP_WIRE, pk, parsed) ==
+                 HLP_OK);
+    HL_CHECK("pq-verify-refuses-a-foreign-pin",
+             hlp_verify_refused(wire, HLP_WIRE, other_pk, HLP_ERROR(PIN)));
+    memcpy(near_pk, pk, HLP_PK);
+    near_pk[HLP_PK - 1u] ^= 0x01u;
+    HL_CHECK("pq-verify-refuses-a-pin-differing-in-its-last-byte",
+             hlp_verify_refused(wire, HLP_WIRE, near_pk, HLP_ERROR(PIN)));
+    memcpy(copy, wire, HLP_WIRE);
+    copy[HLP_BODY + 3u] ^= 0x01u;
+    HL_CHECK("pq-pin-is-checked-before-the-signature",
+             hlp_verify_refused(copy, HLP_WIRE, other_pk, HLP_ERROR(PIN)));
+    HL_CHECK("pq-verify-alone-refuses-a-broken-signature",
+             zcode_heuristic_lifecycle_pq_verify(wire, HLP_WIRE, NULL, NULL) ==
+                 HLP_OK &&
+             zcode_heuristic_lifecycle_pq_verify(copy, HLP_WIRE, NULL, NULL) ==
+                 HLP_ERROR(SIGNATURE));
+    memcpy(copy, wire, HLP_WIRE);
+    copy[HLP_W_STEWARD_PK] ^= 0x01u;
+    HL_CHECK("pq-signature-binds-the-steward-key",
+             hlp_verify_refused(copy, HLP_WIRE, NULL, HLP_ERROR(SIGNATURE)));
+    HL_CHECK("pq-other-steward-in-the-body-fails-the-pin-first",
+             hlp_verify_refused(copy, HLP_WIRE, pk, HLP_ERROR(PIN)));
+    return failures;
+}
+
+static int hlp_promotion_predicate(
+    const struct zcode_heuristic_lifecycle_pq *promotion,
+    const struct zcode_heuristic_lifecycle_pq *retirement)
+{
+    uint8_t other_root[32] = {0}, zero_root[32] = {0};
+    bool only_promoted = true;
+    int failures = 0;
+    memset(other_root, 0x5c, sizeof(other_root));
+    HL_CHECK("pq-is-promoted-for-a-verified-promotion",
+             zcode_heuristic_lifecycle_pq_is_promoted(promotion,
+                 promotion->heuristic_root));
+    HL_CHECK("pq-is-promoted-binds-the-heuristic-root",
+             !zcode_heuristic_lifecycle_pq_is_promoted(promotion, other_root));
+    HL_CHECK("pq-is-promoted-refuses-a-null-proof",
+             !zcode_heuristic_lifecycle_pq_is_promoted(NULL,
+                 promotion->heuristic_root));
+    HL_CHECK("pq-is-promoted-refuses-a-null-root",
+             !zcode_heuristic_lifecycle_pq_is_promoted(promotion, NULL));
+    HL_CHECK("pq-is-promoted-refuses-a-zero-root",
+             !zcode_heuristic_lifecycle_pq_is_promoted(promotion, zero_root));
+    HL_CHECK("pq-retirement-is-not-a-promotion",
+             !zcode_heuristic_lifecycle_pq_is_promoted(retirement,
+                 retirement->heuristic_root));
+    for (uint8_t stage = 0; stage < 8u; stage++) {
+        struct zcode_heuristic_lifecycle_pq variant = *promotion;
+        variant.to_stage = stage;
+        only_promoted = only_promoted &&
+            zcode_heuristic_lifecycle_pq_is_promoted(&variant,
+                promotion->heuristic_root) == (stage == HLP_STAGE(PROMOTED));
+    }
+    HL_CHECK("pq-only-the-promoted-stage-counts", only_promoted);
+    return failures;
+}
+
+static bool hlp_wire_maxima_little_endian(const uint8_t *wire)
+{
+    return hlp_little_endian(wire + HLP_W_TRANSITIONED_AT, 8u) == UINT64_MAX &&
+        hlp_little_endian(wire + HLP_W_TRIAL_COUNT, 4u) == UINT32_MAX &&
+        wire[HLP_W_LIFECYCLE_FLAGS] == 0x07u && hlp_zeroed(wire + 168u, 3u) &&
+        wire[233u] == 'n' && wire[234u] == 0u;
+}
+
+/* A second steward retires an original heuristic with every field at its
+ * maximum; *retired receives the verified proof. */
+static int hlp_signed_retirement(const uint8_t pk[HLP_PK],
+                                 const uint8_t sk[HLP_SK],
+                                 struct zcode_heuristic_lifecycle_pq *retired)
+{
+    static uint8_t wire[HLP_WIRE];
+    struct zcode_heuristic_lifecycle_pq proof;
+    size_t out_len = 0;
+    int failures = 0;
+    hlp_retirement_init(&proof, pk);
+    HL_CHECK("pq-sign-accepts-the-field-maxima-and-an-original-heuristic",
+             zcode_heuristic_lifecycle_pq_sign(&proof, pk, sk, wire, HLP_WIRE,
+                 &out_len) == HLP_OK && out_len == HLP_WIRE);
+    HL_CHECK("pq-verify-returns-the-field-maxima-unchanged",
+             zcode_heuristic_lifecycle_pq_verify(wire, HLP_WIRE, pk, retired) ==
+                 HLP_OK && hlp_same_proof(retired, &proof) &&
+             memcmp(retired->signature, wire + HLP_BODY, HLP_SIG) == 0);
+    HL_CHECK("pq-maxima-flags-and-slug-end-are-little-endian-on-the-wire",
+             hlp_wire_maxima_little_endian(wire));
+    return failures;
+}
+
+static int hlp_suite(void)
+{
+    uint8_t pk[HLP_PK], sk[HLP_SK], other_pk[HLP_PK], other_sk[HLP_SK];
+    static uint8_t wire[HLP_WIRE], again[HLP_WIRE];
+    struct zcode_heuristic_lifecycle_pq promotion = {0}, promoted = {0},
+                                         retired = {0};
+    int failures = 0;
+    bool keys_ok = hlp_key(0xa1, pk, sk) && hlp_key(0xb2, other_pk, other_sk);
+    HL_CHECK("pq-steward-keys-come-from-seeded-shake-keygen",
+             keys_ok && memcmp(pk, other_pk, HLP_PK) != 0);
+    if (!keys_ok) goto hlp_cleanse;
+    hlp_promotion_init(&promotion, pk);
+    failures += hlp_sign_arguments(&promotion, pk, sk, other_pk, other_sk);
+    failures += hlp_signed_promotion(&promotion, pk, sk, wire, again);
+    if (zcode_heuristic_lifecycle_pq_verify(wire, HLP_WIRE, pk, &promoted) !=
+        HLP_OK) {
+        HL_CHECK("pq-signed-promotion-verifies-under-its-steward", false);
+        goto hlp_cleanse;
+    }
+    HL_CHECK("pq-verify-returns-the-signed-promotion-and-its-signature",
+             hlp_same_proof(&promoted, &promotion) &&
+             memcmp(promoted.signature, wire + HLP_BODY, HLP_SIG) == 0);
+    failures += hlp_wire_layout(wire, &promotion);
+    failures += hlp_wire_digests(wire);
+    failures += hlp_wire_bytes(wire);
+    failures += hlp_verify_header_refusals(wire);
+    failures += hlp_field_refusals(&promotion, pk, sk, wire);
+    failures += hlp_signature_binds_fields(wire);
+    failures += hlp_verify_stage_matrix(wire);
+    failures += hlp_verify_body_sweep(wire);
+    failures += hlp_verify_signature_sweep(wire);
+    failures += hlp_verify_pin(wire, pk, other_pk, &promoted);
+    failures += hlp_alias_refusals(&promotion, pk, sk, wire);
+    failures += hlp_signed_retirement(other_pk, other_sk, &retired);
+    failures += hlp_promotion_predicate(&promoted, &retired);
+
+hlp_cleanse:
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(other_sk, sizeof(other_sk));
+    HL_CHECK("pq-fixture-secret-keys-are-cleansed",
+             hlp_zeroed(sk, HLP_SK) && hlp_zeroed(other_sk, HLP_SK));
+    return failures;
+}
+
 int test_zcode_heuristic_lifecycle(void)
 {
     int failures = 0;
@@ -2252,6 +3038,8 @@ int test_zcode_heuristic_lifecycle(void)
              hlt_test_allocation_fault_atomic(workspace, &snapshot, &report,
                  &sentinel));
     zcl_alloc_fault_clear();
+
+    failures += hlp_suite();
 
     failures += hlt_experience_episode(workspace);
 
