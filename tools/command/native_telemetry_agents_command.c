@@ -123,7 +123,7 @@ void zcl_native_handle_ops_telemetry_agents_sessions(
                     "ops.telemetry.agents.grants",
                     "see what those grants are permitted to move",
                     "ops.telemetry.agents.activity",
-                    "see what has been done under them");
+                    "see activity recorded under these grants");
 }
 
 void zcl_native_handle_ops_telemetry_agents_grants(
@@ -134,7 +134,7 @@ void zcl_native_handle_ops_telemetry_agents_grants(
                     "ops.telemetry.agents.sessions",
                     "see how many grants exist and how many are still usable",
                     "ops.telemetry.agents.activity",
-                    "see how much of those caps has been consumed");
+                    "see recorded spending and spending-limit usage");
 }
 
 void zcl_native_handle_ops_telemetry_agents_activity(
@@ -143,7 +143,7 @@ void zcl_native_handle_ops_telemetry_agents_activity(
 {
     ta_render_group(request, reply, "activity",
                     "ops.telemetry.agents.grants",
-                    "see the caps this spend is being measured against",
+                    "see the spending limits for these grants",
                     "ops.telemetry.agents.sessions",
-                    "see the grant population the spend came from");
+                    "see how many grants exist and how many are still usable");
 }

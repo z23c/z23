@@ -227,7 +227,7 @@ void zcl_native_handle_telemetry_storage_summary(
     const char *v = request && request->view ? request->view : "";
     const char *key = strcmp(v, "full") == 0 ? "full" : "summary";
     ts_dispatch(request, reply, key, "ops.telemetry.storage.disk",
-                "read disk headroom and the maintenance worker in full");
+                "see available disk space and maintenance progress");
 }
 
 void zcl_native_handle_telemetry_storage_database(
@@ -235,7 +235,7 @@ void zcl_native_handle_telemetry_storage_database(
     struct zcl_command_reply *reply)
 {
     ts_dispatch(request, reply, "database", "ops.telemetry.storage.summary",
-                "roll the whole storage domain up to one health state");
+                "see the overall health of storage");
 }
 
 void zcl_native_handle_telemetry_storage_disk(
@@ -243,12 +243,12 @@ void zcl_native_handle_telemetry_storage_disk(
     struct zcl_command_reply *reply)
 {
     ts_dispatch(request, reply, "disk", "ops.telemetry.storage.summary",
-                "roll the whole storage domain up to one health state");
+                "see the overall health of storage");
 }
 
 void zcl_native_handle_telemetry_storage_cache(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     ts_dispatch(request, reply, "cache", "ops.telemetry.storage.summary",
-                "read the complete storage posture");
+                "see the overall health of storage");
 }

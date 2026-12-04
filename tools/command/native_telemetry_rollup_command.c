@@ -101,9 +101,9 @@ static void trc_dispatch(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                                ZCL_COMMAND_EXIT_TRANSIENT, "NODE_UNAVAILABLE",
                                "dispatch", true, false,
-                               "the node did not return a telemetry rollup "
-                               "body; the fold runs inside the node because "
-                               "most domain collectors need its process",
+                               "the node did not return a health summary. "
+                               "Run z23 core status to check the node connection, "
+                               "then try again",
                                "telemetry_rollup");
         (void)zcl_command_reply_add_next(reply, "core.status", "{}",
                                          "confirm the node is running");
@@ -179,7 +179,7 @@ void zcl_native_handle_ops_telemetry_health(
 {
     trc_dispatch(request, reply, "health");
     trc_suggest(request, reply, "ops.telemetry.summary",
-                "the same fold, plus the named bottleneck and what to run");
+                "see the overall health, the main problem and the next command");
 }
 
 void zcl_native_handle_ops_telemetry_alerts_active(
