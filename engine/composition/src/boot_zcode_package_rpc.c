@@ -140,8 +140,8 @@ static bool package_fastobj_export(const struct json_value *params,
         json_push_kv_str(result, "code", "INVALID_INPUT");
         json_push_kv_str(result, "phase", "validate");
         json_push_kv_str(result, "message",
-                         "one input object without datadir is required "
-                         "(cache_dir; the resident datadir is implicit)");
+                         "Provide one input object with cache_dir and omit "
+                         "datadir; the running node uses its own data folder.");
         return true;
     }
 
@@ -165,7 +165,7 @@ static bool package_fastobj_export(const struct json_value *params,
                                              : "execute");
         json_push_kv_str(result, "message", reply.error.message[0]
                                                ? reply.error.message
-                                               : "resident export failed");
+                                               : "The running node could not export the package. Check the node logs for details.");
         json_push_kv_bool(result, "retryable", reply.error.retryable);
         json_push_kv_bool(result, "mutated", reply.error.mutated);
     }

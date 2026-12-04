@@ -388,7 +388,7 @@ static bool rpc_find_cancel(const struct json_value *params, bool help,
   uint8_t owner_token[DHT_PUBLIC_TOKEN_BYTES];
   if (!parse_capability(in, lookup_token, owner_token)) {
     rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
-              "lookup_id and owner_token must be canonical 32-hex values");
+              "Use the lookup_id and owner_token returned when the lookup began; each must contain 32 lowercase hexadecimal characters.");
     return true;
   }
   struct vcs_zcode_dht_time now = public_now();
@@ -399,7 +399,7 @@ static bool rpc_find_cancel(const struct json_value *params, bool help,
   if (!entry) {
     zcl_mutex_unlock(&g_public_lock);
     rpc_error(result, "LOOKUP_UNKNOWN",
-              "lookup capability is unknown, expired, or not owned");
+              "This lookup was not found, has expired, or belongs to a different owner_token. Check the values returned when it began.");
     return true;
   }
   if (!entry->cached)

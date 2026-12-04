@@ -566,7 +566,7 @@ static bool rpc_cancel(const struct json_value *params, bool help,
     uint8_t lookup[REPLICATION_TOKEN_BYTES], owner[REPLICATION_TOKEN_BYTES];
     if (!input_capability(rpc_input(params), lookup, owner)) {
         rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
-                  "lookup_id and owner_token must be canonical 32-hex values");
+                  "Use the lookup_id and owner_token returned when the replication lookup began; each must contain 32 lowercase hexadecimal characters.");
         return true;
     }
     struct vcs_zcode_dht_time now = replication_now();
@@ -576,7 +576,7 @@ static bool rpc_cancel(const struct json_value *params, bool help,
     if (!entry) {
         zcl_mutex_unlock(&g_replication_lock);
         rpc_error(result, "LOOKUP_UNKNOWN",
-                  "replication capability is unknown, expired, or not owned");
+                  "This replication lookup was not found, has expired, or belongs to a different owner_token. Check the values returned when it began.");
         return true;
     }
     entry_cancel(entry);
