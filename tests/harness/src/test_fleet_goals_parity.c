@@ -8,6 +8,7 @@
 
 #include "test/test_core.h"
 
+#include "command/native_evidence_judge.h"
 #include "command/native_fleet_goals.h"
 
 #include <stdio.h>
@@ -52,6 +53,133 @@ static void fgp_options(struct zcl_goals_options *o, const char *dir)
 static bool fgp_has(const char *haystack, const char *needle)
 {
     return strstr(haystack, needle) != NULL;
+}
+
+#define FGP_HASH_A "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define FGP_HASH_B "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+#define FGP_LOCAL ",\"local_utxo_sha3\":\"" FGP_HASH_A "\""
+#define FGP_ORACLE_A ",\"oracle_utxo_sha3\":\"" FGP_HASH_A "\""
+#define FGP_ORACLE_B ",\"oracle_utxo_sha3\":\"" FGP_HASH_B "\""
+#define FGP_CANDIDATE_A ",\"candidate_sha256\":\"" FGP_HASH_A "\""
+#define FGP_CANDIDATE_B ",\"candidate_sha256\":\"" FGP_HASH_B "\""
+#define FGP_EXACT ",\"exact_tier\":\"match\""
+
+static bool fgp_exact_ledger(const char *file, const char *first, const char *last)
+{
+    const char *const suffix[] = {first, "", last};
+    FILE *f = fopen(file, "wb");
+    if (!f)
+        return false;
+    bool ok = true;
+    for (int i = 0; i < 3; i++)
+        ok = fprintf(f, "{\"ts\":%lld,\"height\":%d,"
+                     "\"our_hash\":\"" FGP_HASH_A "\","
+                     "\"oracle_hash\":\"" FGP_HASH_A "\","
+                     "\"match\":true,\"ok\":true%s}\n",
+                     (long long)(FGP_NOW - (2 - i) * FGP_H), 100 + i,
+                     suffix[i]) > 0 && ok;
+    return fclose(f) == 0 && ok;
+}
+
+static bool fgp_judge(const char *file, struct zcl_judge_result *out)
+{
+    struct zcl_soak_judge_opts opts = {
+        .file = file, .window_hours = 2, .now_unix = FGP_NOW,
+    };
+    return zcl_parity_judge(&opts, out);
+}
+
+static int fgp_case_exact(const char *file)
+{
+    int failures = 0;
+    TEST("C8: matching UTXO digests count as exact coverage alongside coarse rows") {
+        struct zcl_judge_result r;
+        const char *exact = FGP_EXACT FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_A;
+        ASSERT(fgp_exact_ledger(file, exact, FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_A));
+        ASSERT(fgp_judge(file, &r));
+        ASSERT_STR_EQ(r.verdict, "MET");
+        ASSERT_EQ(r.exit_code, 0);
+        ASSERT(fgp_has(r.text, "exact_samples=2 coarse_samples=1"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fgp_case_refusal(const char *file, const char *name,
+                            const char *first, const char *last,
+                            const char *reason)
+{
+    int failures = 0;
+    TEST(name) {
+        struct zcl_judge_result r;
+        ASSERT(fgp_exact_ledger(file, first, last));
+        ASSERT(fgp_judge(file, &r));
+        ASSERT_EQ(r.exit_code, 1);
+        ASSERT_STR_EQ(r.verdict, "NOT_MET");
+        ASSERT_STR_EQ(r.reason, reason);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fgp_case_exact_refusals(const char *file)
+{
+    const char *exact = FGP_EXACT FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_A;
+    const struct {
+        const char *name, *first, *last, *reason;
+    } cases[] = {
+        {"C8: same-block UTXO mismatch refuses despite matching block hashes",
+         exact, FGP_EXACT FGP_LOCAL FGP_ORACLE_B FGP_CANDIDATE_A,
+         "utxo_sha3_mismatch_height_102_ours_" FGP_HASH_A "_oracle_" FGP_HASH_B},
+        {"C8: exact rows refuse candidate identity drift across a coarse row",
+         exact, FGP_EXACT FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_B,
+         "candidate_sha256_changed_height_102"},
+        {"C8: coarse rows also pin candidate identity across a missing identity",
+         FGP_CANDIDATE_A, FGP_CANDIDATE_B, "candidate_sha256_changed_height_102"},
+        {"C8: an explicit exact mismatch also refuses",
+         exact, ",\"exact_tier\":\"mismatch\"" FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_A,
+         "utxo_sha3_mismatch_height_102_ours_" FGP_HASH_A "_oracle_" FGP_HASH_A},
+        {"C8: malformed candidate SHA256 refuses", exact,
+         FGP_EXACT FGP_LOCAL FGP_ORACLE_A ",\"candidate_sha256\":\"xyz\"",
+         "malformed_parity_sample_candidate_sha256"},
+        {"C8: candidate SHA256 with a non-hex character refuses", exact,
+         FGP_EXACT FGP_LOCAL FGP_ORACLE_A ",\"candidate_sha256\":\""
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag\"",
+         "malformed_parity_sample_candidate_sha256"},
+        {"C8: malformed UTXO SHA3 refuses", exact,
+         FGP_EXACT FGP_LOCAL ",\"oracle_utxo_sha3\":\"" FGP_HASH_A "0\"" FGP_CANDIDATE_A,
+         "malformed_parity_sample_oracle_utxo_sha3"},
+        {"C8: duplicate candidate SHA256 refuses even with escaped keys", exact,
+         FGP_EXACT FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_A
+                   ", \"candidate_sha25\\u0036\" : \"" FGP_HASH_A "\"",
+         "duplicate_parity_field_ts_1800000000"},
+        {"C8: duplicate coarse match fields refuse", exact,
+         FGP_EXACT FGP_LOCAL FGP_ORACLE_A FGP_CANDIDATE_A ", \"match\" : false",
+         "duplicate_parity_field_ts_1800000000"},
+        {"C8: an exact result requires both commitments", exact,
+         FGP_EXACT FGP_LOCAL FGP_CANDIDATE_A, "malformed_parity_sample_oracle_utxo_sha3"},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        failures += fgp_case_refusal(file, cases[i].name, cases[i].first,
+                                     cases[i].last, cases[i].reason);
+    return failures;
+}
+
+static int fgp_case_coarse(const char *file)
+{
+    int failures = 0;
+    TEST("C8: legacy coarse rows still meet parity without exact fields") {
+        struct zcl_judge_result r;
+        ASSERT(fgp_exact_ledger(file, "", ""));
+        ASSERT(fgp_judge(file, &r));
+        ASSERT_STR_EQ(r.verdict, "MET");
+        ASSERT_EQ(r.exit_code, 0);
+        ASSERT(fgp_has(r.text, "exact_samples=0 coarse_samples=3"));
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static int fgp_case_none(const char *dir)
@@ -133,6 +261,9 @@ int test_fleet_goals_parity(void)
     failures += fgp_case_none(dir);
     failures += fgp_case_pass_fail(dir, file);
     failures += fgp_case_unmeasured(dir, file);
+    failures += fgp_case_exact(file);
+    failures += fgp_case_exact_refusals(file);
+    failures += fgp_case_coarse(file);
     (void)test_rm_rf_recursive(root);
     if (failures == 0)
         printf("test_fleet_goals_parity: all passed\n");
