@@ -146,7 +146,8 @@ int64_t  validate_headers_stage_step_us_ewma(void);
  * — so an operator who pins ZCL_VH_CATCHUP_POOL_SIZE at/below VH_POOL_SIZE
  * gets NO step raise, and the per-tick Equihash volume never exceeds
  * VH_CATCHUP_STEP_MULT x baseline while the workers to run it in the same
- * wall time exist. Implemented in validate_headers_tuning.c. */
+ * wall time exist. Products outside int saturate at INT_MIN/INT_MAX.
+ * Implemented in validate_headers_tuning.c. */
 int validate_headers_stage_catchup_step_cap(int normal_steps);
 uint64_t validate_headers_stage_passed_total(void);
 uint64_t validate_headers_stage_failed_total(void);

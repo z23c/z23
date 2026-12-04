@@ -39,6 +39,7 @@
 #include "services/sync_monitor.h"
 #include "util/sync.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,6 +201,31 @@ static int case_refold_active_then_restore(void)
  * knob (clamped), the per-step batch does NOT widen, the fold knobs do not
  * leak, the fold gate still wins, and the A12 step cap tracks the pool
  * scale. Clearing the gate RESTORES the inert identity. */
+static int case_step_cap_bounds(void)
+{
+    int failures = 0;
+    const int scale = VH_CATCHUP_STEP_MULT;
+    VHT_CHECK("step cap: positive overflow saturates",
+              validate_headers_stage_catchup_step_cap(INT_MAX) == INT_MAX);
+    VHT_CHECK("step cap: negative overflow saturates",
+              validate_headers_stage_catchup_step_cap(INT_MIN) == INT_MIN);
+    VHT_CHECK("step cap: largest exact positive product",
+              validate_headers_stage_catchup_step_cap(INT_MAX / scale)
+                  == (INT_MAX / scale) * scale);
+    VHT_CHECK("step cap: smallest exact negative product",
+              validate_headers_stage_catchup_step_cap(INT_MIN / scale)
+                  == (INT_MIN / scale) * scale);
+    VHT_CHECK("step cap: one above positive boundary saturates",
+              validate_headers_stage_catchup_step_cap(INT_MAX / scale + 1)
+                  == INT_MAX);
+    VHT_CHECK("step cap: one below negative boundary saturates",
+              validate_headers_stage_catchup_step_cap(INT_MIN / scale - 1)
+                  == INT_MIN);
+    VHT_CHECK("step cap: zero stays zero",
+              validate_headers_stage_catchup_step_cap(0) == 0);
+    return failures;
+}
+
 static int case_catchup_active(void)
 {
     int failures = 0;
@@ -245,6 +271,7 @@ static int case_catchup_active(void)
               validate_headers_stage_catchup_step_cap(VH_BATCH_PER_TICK)
                   == VH_BATCH_PER_TICK * 2);
     setenv("ZCL_VH_CATCHUP_POOL_SIZE", "128", 1);
+    failures += case_step_cap_bounds();
     VHT_CHECK("catchup: step cap saturates at VH_CATCHUP_STEP_MULT",
               validate_headers_stage_catchup_step_cap(VH_BATCH_PER_TICK)
                   == VH_BATCH_PER_TICK * VH_CATCHUP_STEP_MULT);

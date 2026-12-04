@@ -40,6 +40,7 @@
 #include "jobs/validate_headers_stage.h"
 #include "platform/logical_cpu.h"
 
+#include <limits.h>
 #include <stdlib.h>
 
 static int vh_env_clamped(const char *name, int def, int lo, int hi)
@@ -93,5 +94,8 @@ int validate_headers_stage_catchup_step_cap(int normal_steps)
     int scale = vh_runtime_pool_size() / VH_POOL_SIZE;
     if (scale < 1) scale = 1;
     if (scale > VH_CATCHUP_STEP_MULT) scale = VH_CATCHUP_STEP_MULT;
+    /* Bound before multiplying: callers supply an int, including extremes. */
+    if (normal_steps > INT_MAX / scale) return INT_MAX;
+    if (normal_steps < INT_MIN / scale) return INT_MIN;
     return normal_steps * scale;
 }
