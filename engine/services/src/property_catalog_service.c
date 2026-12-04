@@ -564,7 +564,7 @@ struct zcl_result property_catalog_page_to_json(
     struct json_value arr;
 
     if (!page || !out)
-        return ZCL_ERR(-1, "property_catalog_page_to_json: NULL %s",
+        return ZCL_ERR(-1, "Cannot display properties: %s is missing. Please report this error if it continues.",
                        page ? "out" : "page");
     json_set_object(out);
 

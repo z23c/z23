@@ -402,7 +402,7 @@ struct zcl_result build_fabric_proof_context_open(
         return ZCL_ERR(-1, "build proof context requires db, datadir, "
                            "worker and seed");
     struct build_fabric_proof_context *c = bfpc_new(worker_id, seed);
-    if (!c) return ZCL_ERR(-1, "build proof context allocation failed");
+    if (!c) return ZCL_ERR(-1, "Not enough memory to prepare build verification. Close unused applications and try again.");
     c->store = bfpc_store_select(datadir, &c->owns_store);
     if (c->store)
         bfpc_open_with_store(c, ndb);
@@ -426,7 +426,7 @@ struct zcl_result build_fabric_proof_context_set_quorum(
     struct build_fabric_proof_context *ctx, uint32_t quorum)
 {
     if (!ctx || quorum == 0)
-        return ZCL_ERR(-1, "proof shadow quorum must be >= 1");
+        return ZCL_ERR(-1, "Cannot set the build verification requirement. Provide a verification context and require at least one verifier.");
     ctx->quorum = quorum;
     return ZCL_OK;
 }

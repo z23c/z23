@@ -80,7 +80,7 @@ static bool ncrawl_not_probed(struct ncrawl_probe_result *out, const char *why)
 {
     out->outcome = (uint8_t)NCRAWL_OUTCOME_NOT_PROBED;
     out->reachable = false;
-    snprintf(out->reason, sizeof(out->reason), "%s", why ? why : "not probed");
+    snprintf(out->reason, sizeof(out->reason), "%s", why ? why : "Network check not run; try again later.");
     return true;
 }
 
