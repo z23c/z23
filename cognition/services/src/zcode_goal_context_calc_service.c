@@ -119,7 +119,7 @@ static bool render_status(struct zcode_goal_context_view_v1 *out)
     memset(out, 0, sizeof(*out));
     (void)snprintf(
         out->capability, sizeof(out->capability), "%s",
-        "bounded goal tokenization and candidate ranking are live-swappable");
+        "Splits your goal into search terms and ranks matching code within fixed limits; this service can be replaced while Z23 runs.");
     (void)snprintf(out->next_action, sizeof(out->next_action), "%s",
                    "zcode work start --input='<workspace and goal>'");
     out->valid = true;

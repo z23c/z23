@@ -12,7 +12,7 @@
 static enum zcl_work_map_result map_refuse(
     enum zcl_work_map_result reason, size_t node)
 {
-    LOG_ERROR("work_map", "definition refused: reason=%d node=%zu",
+    LOG_ERROR("work_map", "Task map could not be accepted. Check task IDs, parent links, dependencies, and input size: reason=%d node=%zu",
               (int)reason, node);
     return reason;
 }

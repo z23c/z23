@@ -390,9 +390,9 @@ static const char *diagnose_peer_detail(int64_t peer_count,
     if (bootstrap_blocker)
         return "peer lifecycle has no currently bootstrap-useful peer";
     if (material_signals > 0)
-        return "peer lifecycle has material reconnect, duplicate, timeout, or reject incidents";
+        return "peer connections need attention: repeated reconnects, duplicate connections, timeouts, or rejections; run z23 peerincidents for details";
     if (fast_sync_blocker)
-        return "peer lifecycle has bootstrap peers but no zclassic23 fast-sync peer";
+        return "connected peers can help start syncing, but none offers zclassic23 fast sync; check z23 peerincidents for details";
     if (peer_incidents > 0)
         return "minor peer lifecycle incidents only; no duplicate or reconnect storm";
     return "peer lifecycle has no scored incidents";
