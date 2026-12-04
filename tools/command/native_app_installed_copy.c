@@ -66,7 +66,7 @@ static bool aic_receipt_bound(const struct zcl_command_request *request,
     if (!ok || !bytes) return aic_fail(reply, "OUT_OF_MEMORY", "Cannot reserve the personal copy receipt.");
     if (!request->success_data_budget_provided && request->budget_bytes &&
         request->budget_bytes < ZCL_COMMAND_LIST_BUDGET)
-        return aic_fail(reply, "RECEIPT_TOO_LARGE", "A reduced reply budget needs the registry's envelope allowance.");
+        return aic_fail(reply, "RECEIPT_TOO_LARGE", "The reply budget is too small to safely describe your copy. Retry with the default reply budget.");
     size_t allowance = request->success_data_budget_provided ? request->success_data_budget : 12288u;
     /* Existing compact worker/Keep report plus worst-case JSON escaping of
      * one retained private scratch path on constructor cleanup failure. */

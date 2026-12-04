@@ -187,13 +187,13 @@ static bool ap_one_name(const struct json_value *metadata)
 static bool ap_metadata_name(struct ap *p)
 {
     if (!ap_one_name(&p->metadata))
-        return ap_fail(p, "METADATA_INVALID", "metadata must contain exactly one name");
+        return ap_fail(p, "METADATA_INVALID", "The package metadata needs exactly one name field. Check zcode-package.json for a missing or duplicate name, save a corrected version, then request a new plan.");
     const char *name = json_get_str(json_get(&p->metadata, "name"));
     const char *slash = name ? strchr(name, '/') : NULL;
     if (!slash || strchr(slash + 1, '/') ||
         !ap_name_half(name, (size_t)(slash - name)) ||
         !ap_name_half(slash + 1, strlen(slash + 1)))
-        return ap_fail(p, "METADATA_INVALID", "package name must use valid publisher and short-name components");
+        return ap_fail(p, "METADATA_INVALID", "The package name is not valid. Use publisher/short-name in zcode-package.json, save a corrected version, then request a new plan.");
     (void)snprintf(p->original_name, sizeof(p->original_name), "%s", name);
     memcpy(p->short_name, slash + 1, strlen(slash + 1) + 1);
     return true;

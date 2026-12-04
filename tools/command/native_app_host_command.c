@@ -391,7 +391,7 @@ void zcl_native_handle_app_host_local(const struct zcl_command_request *request,
     bool commit = zcl_package_copy_confirmed(input), enabled = false;
     const char *identity = NULL; int64_t generation = 0;
     if (commit && !host_local_bind(&v, input, &identity, &generation, &enabled)) {
-        zcl_package_copy_fail(reply, "PLAN_MISMATCH", false, "review the exact local hosting plan", "app.host.local"); return;
+        zcl_package_copy_fail(reply, "PLAN_MISMATCH", false, "The confirmation does not match a local hosting plan. Request a fresh plan, review it, then confirm that plan.", "app.host.local"); return;
     }
     struct json_value in, body; json_init(&body);
     bool built = host_local_request(input, &in);
