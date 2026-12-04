@@ -51,7 +51,7 @@ void input_model_destroy(input_model_t* model) {
 }
 
 const control_mapping_t* input_model_get_mapping(const input_model_t* model) {
-    return &model->mapping;
+    return model ? &model->mapping : NULL;
 }
 
 /* The ASTRO C40 axis floor/ceiling and the L2 full-press value sit exactly on
@@ -80,12 +80,13 @@ bool input_model_validate_r2_trigger(short value) {
 
 static float normalize_axis(short value) {
     if (abs(value) < AXIS_DEADZONE) return 0.0f;
-    return value / 32767.0f;
+    return value < 0 ? value / 32768.0f : value / 32767.0f;
 }
 
 /* Copy a validation message into the model's last_error. An over-long message
  * is replaced by a fixed, shorter one so the error is still reported. */
 static void input_model_store_error(input_model_t* model, const char* text) {
+    if (!model) return;
     int written = snprintf(model->last_error, sizeof model->last_error, "%s", text);
     if (written < 0 || (size_t)written >= sizeof model->last_error)
         snprintf(model->last_error, sizeof model->last_error, "%s", "input invalid");
@@ -95,6 +96,12 @@ validated_input_t input_model_validate(const input_model_t* model,
                                        const short* axes,
                                        const short* buttons) {
     validated_input_t result = {0};
+    if (!model || !axes || !buttons) {
+        snprintf(result.validation_error, sizeof result.validation_error,
+                 "%s", "Null input model, axes or buttons");
+        input_model_store_error((input_model_t*)model, result.validation_error);
+        return result;
+    }
     result.is_valid = true;
     
     // Clear error
@@ -102,14 +109,6 @@ validated_input_t input_model_validate(const input_model_t* model,
     
     // Validate all axes
     for (int i = 0; i < AXIS_COUNT; i++) {
-        if (!input_model_validate_axis_range(axes[i])) {
-            result.is_valid = false;
-            snprintf(result.validation_error, sizeof(result.validation_error),
-                     "Axis %d out of range: %d", i, axes[i]);
-            input_model_store_error((input_model_t*)model, result.validation_error);
-            return result;
-        }
-        
         // Special validation for triggers
         if (i == AXIS_L2_TRIGGER && !input_model_validate_l2_trigger(axes[i])) {
             result.is_valid = false;
@@ -135,7 +134,8 @@ validated_input_t input_model_validate(const input_model_t* model,
     }
     
     // Validate critical buttons
-    if (buttons[BUTTON_GAS] > 1 || buttons[BUTTON_BRAKE] > 1) {
+    if ((unsigned short)buttons[BUTTON_GAS] > 1 ||
+        (unsigned short)buttons[BUTTON_BRAKE] > 1) {
         result.is_valid = false;
         snprintf(result.validation_error, sizeof(result.validation_error),
                  "Invalid button state for gas/brake");
@@ -155,7 +155,7 @@ game_actions_t input_model_convert_to_actions(const input_model_t* model,
                                               const validated_input_t* input) {
     game_actions_t actions = {0};
     
-    if (!input->is_valid) {
+    if (!model || !input || !input->is_valid) {
         return actions;  // Return zero actions if input invalid
     }
     
@@ -167,14 +167,11 @@ game_actions_t input_model_convert_to_actions(const input_model_t* model,
     actions.camera_x = input->axes[model->mapping.camera_x_axis];
     actions.camera_y = input->axes[model->mapping.camera_y_axis];
     
-    // Weapons from triggers
-    // L2: positive value = pressed
-    actions.fire_missiles = (input->axes[model->mapping.fire_missiles_axis] > 0.0f);
-    
-    // R2: ASTRO C40 specific - use raw axis value for threshold check
-    // R2 goes from -32767 (unpressed) to 0 (fully pressed)
-    // Values closer to 0 mean more pressed, so we check if > threshold
-    actions.fire_guns = (input->raw_axes[model->mapping.fire_guns_axis] > R2_TRIGGER_THRESHOLD);
+    // R2 missiles use the raw C40 half-range, including a full press at zero.
+    actions.fire_missiles =
+        input->raw_axes[model->mapping.fire_missiles_axis] > R2_TRIGGER_THRESHOLD;
+    // L2 guns cross the midpoint independently of the stick deadzone.
+    actions.fire_guns = input->raw_axes[model->mapping.fire_guns_axis] > 0;
     
     // Special moves
     actions.barrel_roll_left = input->buttons[model->mapping.barrel_roll_left];
@@ -188,5 +185,5 @@ game_actions_t input_model_convert_to_actions(const input_model_t* model,
 }
 
 const char* input_model_get_last_error(const input_model_t* model) {
-    return model->last_error;
+    return model ? model->last_error : "Null input model";
 }

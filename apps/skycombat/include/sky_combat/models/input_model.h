@@ -62,8 +62,8 @@ typedef struct {
     axis_id_t camera_y_axis;    // Must be RIGHT_STICK_Y
     
     // Weapons - LOCKED MAPPING
-    axis_id_t fire_missiles_axis;  // Must be L2_TRIGGER
-    axis_id_t fire_guns_axis;      // Must be R2_TRIGGER
+    axis_id_t fire_missiles_axis;  // Must be R2_TRIGGER
+    axis_id_t fire_guns_axis;      // Must be L2_TRIGGER
     
     // Special moves
     button_id_t barrel_roll_left;  // Must be L1
@@ -95,8 +95,8 @@ typedef struct {
     float move_y;           // -1.0 to 1.0
     float camera_x;         // -1.0 to 1.0
     float camera_y;         // -1.0 to 1.0
-    bool fire_guns;         // R2 pressed
-    bool fire_missiles;     // L2 pressed
+    bool fire_guns;         // L2 pressed
+    bool fire_missiles;     // R2 pressed
     bool barrel_roll_left;  // L1 pressed
     bool barrel_roll_right; // R1 pressed
     bool speed_boost;       // Button 2 (Gas)
