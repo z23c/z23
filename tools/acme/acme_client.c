@@ -96,7 +96,7 @@ static bool fetch_directory(struct acme_session *s)
     };
     struct tls_client_response resp = {0};
     if (!tls_client_fetch(&req, &resp))
-        LOG_FAIL("acme", "cannot reach the ACME directory at %s", req.url);
+        LOG_FAIL("acme", "cannot reach the ACME directory at %s; check the directory URL and network connection, then try again", req.url);
     bool ok = false;
     if (resp.status != 200)
         log_problem("directory", &resp);
@@ -120,7 +120,7 @@ static bool refresh_nonce(struct acme_session *s)
     };
     struct tls_client_response resp = {0};
     if (!tls_client_fetch(&req, &resp))
-        LOG_FAIL("acme", "cannot reach the newNonce endpoint");
+        LOG_FAIL("acme", "cannot reach the newNonce endpoint to prepare a signed certificate request; check the network connection, then try again");
     s->nonce[0] = '\0';
     harvest_nonce(s, &resp);
     tls_client_response_free(&resp);

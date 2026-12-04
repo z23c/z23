@@ -59,10 +59,10 @@ static bool read_toplevel(const char *root, char out[PATH_MAX],
     if (zcl_spawn_capture(argv, raw, sizeof(raw), MCP_GIT_TIMEOUT_MS) != 0 ||
         !raw[0])
         return refuse(why, "CHECKOUT_NOT_GIT",
-                      "--checkout is not inside a git work tree");
+                      "--checkout is not inside a git work tree; set --checkout to the root directory of your local Git checkout");
     trim_eol(raw);
     if (!realpath(raw, out))
-        return refuse(why, "CHECKOUT_NOT_GIT", "git toplevel is unreadable");
+        return refuse(why, "CHECKOUT_NOT_GIT", "The Git checkout root could not be resolved; check that its directory still exists and is accessible");
     return true;
 }
 

@@ -80,8 +80,9 @@ static void usage(FILE *out)
         "  anything that is not a real deployment — production rate limits are\n"
         "  measured in weeks, and tripping one is a week-long outage.\n"
         "\n"
-        "Exit: 0 ok, 1 failed, 2 bad arguments; `check` returns 3 when renewal\n"
-        "is due so a timer can branch without parsing this text.\n",
+        "Exit codes: 0 means success, 1 means the operation failed, and 2 means\n"
+        "the command arguments need correcting. `check` returns 3 when the\n"
+        "certificate needs renewal, so a timer can act on the exit code.\n",
         out);
 }
 
