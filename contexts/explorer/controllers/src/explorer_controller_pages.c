@@ -575,6 +575,8 @@ size_t serve_hodl(uint8_t *r, size_t max)
 
 size_t serve_css(uint8_t *r, size_t max)
 {
+    if (!r || max == 0)
+        return 0;
     struct explorer_assets *assets = explorer_assets();
     /* Reload each request so explicit CSS overrides are live-editable. */
     load_css();
@@ -584,7 +586,9 @@ size_t serve_css(uint8_t *r, size_t max)
         "Content-Type: text/css; charset=utf-8\r\n"
         "Cache-Control: public, max-age=60\r\n"
         "Connection: close\r\n\r\n");
-    if (n > 0) off = (size_t)n;
+    if (n < 0 || (size_t)n >= max)
+        return 0;
+    off = (size_t)n;
     if (off < max) {
         size_t room = max - off;
         size_t copy_len = assets->css_len < room ? assets->css_len : room;

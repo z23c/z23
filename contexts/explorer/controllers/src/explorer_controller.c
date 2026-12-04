@@ -521,24 +521,26 @@ const char *explorer_canonical_shortcut(const char *path)
 static size_t explorer_redirect(uint8_t *response, size_t response_max,
                                 const char *location)
 {
-    if (!response || !location)
+    if (!response || response_max == 0 || !location)
         return 0;
     int n = snprintf((char *)response, response_max,
         "HTTP/1.1 302 Found\r\n"
         "Location: %s\r\n"
         "Connection: close\r\n\r\n",
         location);
-    if (n < 0)
+    if (n < 0 || (size_t)n >= response_max)
         return 0;
-    return (size_t)n < response_max ? (size_t)n : response_max;
+    return (size_t)n;
 }
 
 static size_t serve_favicon(uint8_t *response, size_t response_max)
 {
     struct explorer_context *ctx = explorer_ctx();
-    if (!ctx->datadir) return 0;
+    if (!ctx->datadir || !response || response_max == 0) return 0;
     char fpath[1200];
-    snprintf(fpath, sizeof(fpath), "%s/explorer/favicon.png", ctx->datadir);
+    if (!zcl_path_join(fpath, sizeof(fpath), ctx->datadir,
+                       "explorer/favicon.png"))
+        return 0;
     FILE *f = fopen(fpath, "rb");
     if (!f) return 0;
     int n = snprintf((char *)response, response_max,
@@ -547,7 +549,7 @@ static size_t serve_favicon(uint8_t *response, size_t response_max)
         "Cache-Control: public, max-age=86400\r\n"
         "Connection: close\r\n\r\n");
     if (n < 0) { fclose(f); return 0; }
-    if ((size_t)n >= response_max) { fclose(f); return response_max; }
+    if ((size_t)n >= response_max) { fclose(f); return 0; }
     size_t off = (size_t)n;
     off += fread(response + off, 1, response_max - off, f);
     fclose(f);

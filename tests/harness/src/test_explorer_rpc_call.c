@@ -215,10 +215,37 @@ static int ex_numeric_routes(void)
     return ok ? 0 : 1;
 }
 
+/* Every short header buffer must be refused, never reported as a larger
+ * response for the transport to read. Keep canaries beyond the capacity. */
+static int ex_css_response_bounds(void)
+{
+    uint8_t out[256];
+    int failures = 0;
+    size_t full = serve_css(out, sizeof(out) - 1);
+    out[sizeof(out) - 1] = '\0';
+    const char *end = strstr((const char *)out, "\r\n\r\n");
+    if (!full || !end) return 1;
+    size_t header = (size_t)(end - (const char *)out) + 4;
+    for (size_t cap = 0; cap <= header; cap++) {
+        memset(out, 0xa5, sizeof(out));
+        size_t n = serve_css(out, cap);
+        if (n != 0 || out[cap] != 0xa5) failures++;
+    }
+    memset(out, 0xa5, sizeof(out));
+    size_t n = serve_css(out, header + 1);
+    if (n > header + 1 || n < header || out[header + 1] != 0xa5)
+        failures++;
+    if (serve_css(NULL, 1) != 0) failures++;
+    printf("explorer: CSS response bounds... %s (%d failures)\n",
+           failures ? "FAIL" : "OK", failures);
+    return failures;
+}
+
 int test_explorer_rpc_call(void)
 {
     printf("\n=== explorer RPC call guards ===\n");
     int failures = 0;
+    failures += ex_css_response_bounds();
     failures += ex_rpc_block_hash_checks();
     failures += ex_rpc_utf8_checks();
     failures += ex_rpc_external_link_checks();
