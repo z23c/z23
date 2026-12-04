@@ -9,7 +9,9 @@
 int main(int argc, char **argv)
 {
     if (argc != 4) {
-        fprintf(stderr, "usage: z23kernel-build SOURCE OUTPUT BIN\n");
+        fprintf(stderr, "usage: z23kernel-build SOURCE OUTPUT BIN\n"
+                        "Provide the kernel source directory, output directory, "
+                        "and binary directory, in that order.\n");
         return 2;
     }
     return zcl_z23kernel_build(argv[1], argv[2], argv[3],

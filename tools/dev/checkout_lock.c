@@ -158,7 +158,9 @@ static int cl_publish(struct zcl_checkout_lock_hold *hold, int fd, int err_fd)
         if (!hold->saved) {
             (void)flock(fd, LOCK_UN);
             (void)close(fd);
-            cl_line(err_fd, k_prefix, "out of memory");
+            cl_line(err_fd, k_prefix,
+                    "not enough memory to save the lock environment; "
+                    "close unused programs and retry");
             return 2;
         }
     }
@@ -167,7 +169,9 @@ static int cl_publish(struct zcl_checkout_lock_hold *hold, int fd, int err_fd)
         hold->saved = NULL;
         (void)flock(fd, LOCK_UN);
         (void)close(fd);
-        cl_line(err_fd, k_prefix, "could not export the held flag");
+        cl_line(err_fd, k_prefix,
+                "could not set ZCL_CHECKOUT_LOCK_HELD for the command; "
+                "check available memory and retry");
         return 2;
     }
     hold->fd = fd;
@@ -198,7 +202,9 @@ static int cl_spawn(const char *const *argv, int err_fd)
     int rc = posix_spawnp(&pid, argv[0], NULL, NULL, (char *const *)argv,
                           environ);
     if (rc != 0) {
-        cl_line(err_fd, k_prefix, "could not run command");
+        cl_line(err_fd, k_prefix,
+                "could not run command; check that the program is installed, "
+                "is executable, and can be found using PATH or its full path");
         return 127;
     }
     return cl_wait(pid);
