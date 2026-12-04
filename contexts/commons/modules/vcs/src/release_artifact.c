@@ -176,7 +176,7 @@ static bool artifact_metadata(const struct vcs_release_artifact *labels,
         !vcs_package_release_license_text_allowed(license, license_len) ||
         program_len > VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES ||
         license_len > VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES - program_len)
-        LOG_FAIL(ARTIFACT_LOG, "invalid program/license snapshot");
+        LOG_FAIL(ARTIFACT_LOG, "Cannot prepare this release: check that the program is not empty, the license text is supported, and their combined size fits the package limit.");
     struct vcs_release_artifact a = *labels;
     a.size = program_len;
     sha3_256(program, program_len, a.program_digest);
@@ -187,7 +187,7 @@ static bool artifact_metadata(const struct vcs_release_artifact *labels,
         free(*metadata);
         *metadata = NULL;
         *metadata_len = 0;
-        LOG_FAIL(ARTIFACT_LOG, "release artifact exceeds package cap");
+        LOG_FAIL(ARTIFACT_LOG, "This release exceeds the package size limit after adding its metadata. Reduce the program or license file size and try again.");
     }
     return true;
 }

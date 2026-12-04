@@ -381,7 +381,7 @@ enum vcs_package_attest_error vcs_package_attest_serialize(
 {
     if (!out || !out_len)
         LOG_RETURN(VCS_PACKAGE_ATTEST_ERR_NULL, ATTEST_LOG,
-                   "null serialize out");
+                   "Cannot encode the package verification record: output storage is missing. Provide both output parameters and try again.");
     *out = NULL;
     *out_len = 0;
     enum vcs_package_attest_error error =
@@ -393,7 +393,7 @@ enum vcs_package_attest_error vcs_package_attest_serialize(
                                "vcs_attest_wire");
     if (!wire)
         LOG_RETURN(VCS_PACKAGE_ATTEST_ERR_ALLOC, ATTEST_LOG,
-                   "alloc attest wire");
+                   "Not enough memory to encode the package verification record. Close unused applications and try again.");
     size_t written = attest_body_encode(attest, wire);
     memcpy(wire + written, attest->signature,
            VCS_PACKAGE_ATTEST_SIGNATURE_BYTES);

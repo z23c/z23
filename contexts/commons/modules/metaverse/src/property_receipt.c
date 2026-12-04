@@ -133,7 +133,7 @@ bool metaverse_receipt_seal(struct metaverse_receipt *r,
     if (!r || !sk || !pk)
         LOG_FAIL(RECEIPT_LOG, "seal: NULL receipt or key material");
     if (r->seq == 0)
-        LOG_FAIL(RECEIPT_LOG, "seal: seq must be 1-based, got 0");
+        LOG_FAIL(RECEIPT_LOG, "Cannot sign this receipt: its sequence number is 0. Use a sequence number starting at 1.");
 
     if (prev_chain_hash)
         memcpy(r->prev_chain_hash, prev_chain_hash, METAVERSE_HASH_LEN);
@@ -142,7 +142,7 @@ bool metaverse_receipt_seal(struct metaverse_receipt *r,
 
     uint8_t body[METAVERSE_RECEIPT_BODY_LEN];
     if (!metaverse_receipt_body_bytes(r, body, sizeof(body)))
-        LOG_FAIL(RECEIPT_LOG, "seal: canonical body serialization failed");
+        LOG_FAIL(RECEIPT_LOG, "Cannot sign this receipt: its contents could not be encoded. Check the application logs for details.");
 
     sha3_256(body, sizeof(body), r->body_hash);
     chain_hash_of(r->prev_chain_hash, r->body_hash, r->chain_hash);
