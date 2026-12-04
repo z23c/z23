@@ -6,6 +6,7 @@
 
 #include "services/mesh_pairing_service.h"
 
+#include "base/bytes.h"
 #include "base/hex.h"
 #include "base/log_macros.h"
 #include "base/serialize_le.h"
@@ -52,13 +53,25 @@ const char *mesh_pairing_reason_token(enum mesh_pairing_reason reason)
     return "bad_argument";
 }
 
+static bool mesh_pairing_bytes_equal(const void *left, const void *right,
+                                     size_t len)
+{
+    const uint8_t *a = left;
+    const uint8_t *b = right;
+    /* Keep the compiler from replacing the full scan with an early exit. */
+    volatile uint8_t different = 0;
+    for (size_t i = 0; i < len; i++)
+        different = (uint8_t)(different | (a[i] ^ b[i]));
+    return different == 0;
+}
+
 static bool mesh_pairing_genesis_bound(
     const uint8_t network_genesis[32],
     const struct vcs_zcode_dht_delegation *delegation)
 {
-    static const uint8_t zero[32] = {0};
-    return memcmp(network_genesis, zero, 32) != 0 &&
-           memcmp(network_genesis, delegation->network_genesis, 32) == 0;
+    return zcl_bytes_any_set(network_genesis, 32) &&
+           mesh_pairing_bytes_equal(network_genesis,
+                                    delegation->network_genesis, 32);
 }
 
 static bool mesh_pairing_master_active(
@@ -86,7 +99,7 @@ static bool mesh_pairing_beacon_row_bound(
 {
     return db_block_find_by_height(ndb, (int)delegation->beacon_height,
                                    beacon) &&
-           memcmp(beacon->hash, delegation->beacon_hash, 32) == 0;
+           mesh_pairing_bytes_equal(beacon->hash, delegation->beacon_hash, 32);
 }
 
 static enum mesh_pairing_reason mesh_pairing_delegation_check(
@@ -125,13 +138,14 @@ static enum mesh_pairing_reason mesh_pairing_delegation_check(
 static bool mesh_pairing_same(const struct db_mesh_pairing *left,
                               const struct db_mesh_pairing *right)
 {
-    return left && right &&
-           strcmp(left->pairing_id, right->pairing_id) == 0 &&
-           memcmp(left->network_genesis, right->network_genesis, 32) == 0 &&
-           memcmp(left->peer_master_pubkey,
-                  right->peer_master_pubkey, 32) == 0 &&
-           memcmp(left->peer_noise_pubkey,
-                  right->peer_noise_pubkey, 32) == 0 &&
+    return mesh_pairing_bytes_equal(left->pairing_id, right->pairing_id,
+                                    MESH_PAIRING_ID_HEX) &&
+           mesh_pairing_bytes_equal(left->network_genesis,
+                                    right->network_genesis, 32) &&
+           mesh_pairing_bytes_equal(left->peer_master_pubkey,
+                                    right->peer_master_pubkey, 32) &&
+           mesh_pairing_bytes_equal(left->peer_noise_pubkey,
+                                    right->peer_noise_pubkey, 32) &&
            left->capability_mask == right->capability_mask &&
            left->delegation_sequence == right->delegation_sequence;
 }
@@ -154,8 +168,8 @@ static bool mesh_pairing_session_bound(
     const struct vcs_zcode_dht_delegation *delegation)
 {
     return session_authenticated &&
-           memcmp(authenticated_session_noise_static,
-                  delegation->noise_static_pubkey, 32) == 0;
+           mesh_pairing_bytes_equal(authenticated_session_noise_static,
+                                    delegation->noise_static_pubkey, 32);
 }
 
 /* Status-read is the always-granted base capability; terminal-exec may
@@ -195,13 +209,13 @@ static enum mesh_pairing_reason mesh_pairing_existing_verdict(
         return MESH_PAIRING_ALREADY_REVOKED;
     if (!mesh_pairing_same(existing, next))
         return MESH_PAIRING_IDENTITY_COLLISION;
+    if (next->paired_at >= existing->expires_at)
+        return MESH_PAIRING_EXPIRED;
     return MESH_PAIRING_OK;
 }
 
-/* A re-run for the same identity, scope and sequence. paired_at and
- * expires_at embed the clock of the run that wrote them, so they are not
- * identity: the stored record stands, and only a later requested expiry
- * moves it (never earlier, never any other field). */
+/* Renew only a live pairing. The ActiveRecord update guards revocation
+ * and expiry with a compare-and-set before the result is published. */
 static enum mesh_pairing_reason mesh_pairing_accept_existing(
     struct node_db *ndb, const struct db_mesh_pairing *existing,
     const struct db_mesh_pairing *next, struct db_mesh_pairing *out)
@@ -210,12 +224,14 @@ static enum mesh_pairing_reason mesh_pairing_accept_existing(
         mesh_pairing_existing_verdict(existing, next);
     if (verdict != MESH_PAIRING_OK)
         return verdict;
-    *out = *existing;
-    if (next->expires_at <= existing->expires_at)
-        return MESH_PAIRING_OK;
-    if (!db_mesh_pairing_extend(ndb, existing->pairing_id, next->expires_at))
-        return MESH_PAIRING_PERSIST_FAILED;
-    out->expires_at = next->expires_at;
+    struct db_mesh_pairing accepted = *existing;
+    if (next->expires_at > existing->expires_at) {
+        if (!db_mesh_pairing_extend(ndb, existing->pairing_id, next->expires_at))
+            LOG_RETURN(MESH_PAIRING_PERSIST_FAILED, "mesh_pairing",
+                       "accept: expiry update failed");
+        accepted.expires_at = next->expires_at;
+    }
+    *out = accepted;
     return MESH_PAIRING_OK;
 }
 
@@ -242,7 +258,8 @@ enum mesh_pairing_reason mesh_pairing_service_accept(
     uint8_t actual_fingerprint[32];
     if (!v2_identity_public_fingerprint(delegation->noise_static_pubkey,
                                         actual_fingerprint) ||
-        memcmp(actual_fingerprint, expected_noise_fingerprint, 32) != 0)
+        !mesh_pairing_bytes_equal(actual_fingerprint,
+                                  expected_noise_fingerprint, 32))
         return MESH_PAIRING_FINGERPRINT_MISMATCH;
     enum mesh_pairing_reason verified =
         mesh_pairing_delegation_check(ndb, network_genesis, delegation, now);
@@ -260,7 +277,8 @@ enum mesh_pairing_reason mesh_pairing_service_accept(
     if (db_mesh_pairing_find(ndb, next.pairing_id, &existing))
         return mesh_pairing_accept_existing(ndb, &existing, &next, out);
     if (!db_mesh_pairing_insert(ndb, &next))
-        return MESH_PAIRING_PERSIST_FAILED;
+        LOG_RETURN(MESH_PAIRING_PERSIST_FAILED, "mesh_pairing",
+                   "accept: insert failed");
     *out = next;
     return MESH_PAIRING_OK;
 }
@@ -442,15 +460,6 @@ enum mesh_pairing_reason mesh_pairing_service_revoke_plan(
     return MESH_PAIRING_OK;
 }
 
-static bool mesh_pairing_token_equal(const uint8_t left[32],
-                                     const uint8_t right[32])
-{
-    uint8_t different = 0;
-    for (size_t i = 0; i < 32; i++)
-        different |= (uint8_t)(left[i] ^ right[i]);
-    return different == 0;
-}
-
 static bool mesh_pairing_commit_arguments_valid(
     struct node_db *ndb, const char *pairing_id,
     const char *confirmation_token,
@@ -478,7 +487,7 @@ static bool mesh_pairing_token_authentic(
     uint8_t expected[32];
     mesh_pairing_revoke_digest(pairing_id, generation, issued_at, expires_at,
                                expected);
-    return mesh_pairing_token_equal(raw + 24, expected);
+    return mesh_pairing_bytes_equal(raw + 24, expected, sizeof(expected));
 }
 
 static bool mesh_pairing_replay_matches(const struct db_mesh_pairing *row,
@@ -558,13 +567,14 @@ static bool mesh_pairing_row_bound_to_session(
     const struct vcs_zcode_dht_delegation *live_delegation,
     const uint8_t session_noise_static[32])
 {
-    return memcmp(row->peer_master_pubkey,
-                  live_delegation->doc.master_pubkey, 32) == 0 &&
-           memcmp(row->peer_noise_pubkey,
-                  live_delegation->noise_static_pubkey, 32) == 0 &&
-           memcmp(row->peer_noise_pubkey, session_noise_static, 32) == 0 &&
-           memcmp(row->network_genesis,
-                  live_delegation->network_genesis, 32) == 0 &&
+    return mesh_pairing_bytes_equal(row->peer_master_pubkey,
+                                    live_delegation->doc.master_pubkey, 32) &&
+           mesh_pairing_bytes_equal(row->peer_noise_pubkey,
+                                    live_delegation->noise_static_pubkey, 32) &&
+           mesh_pairing_bytes_equal(row->peer_noise_pubkey,
+                                    session_noise_static, 32) &&
+           mesh_pairing_bytes_equal(row->network_genesis,
+                                    live_delegation->network_genesis, 32) &&
            live_delegation->doc.seq >= row->delegation_sequence;
 }
 

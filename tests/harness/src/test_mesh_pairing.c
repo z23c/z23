@@ -1109,9 +1109,151 @@ static int test_mesh_pairing_rerun_run(const char *dir)
     return failures;
 }
 
+static int test_mesh_pairing_enrollment_refusals(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST_CASE("mesh pairing: invalid enrollment leaves no database writes") {
+        struct vcs_zcode_dht_delegation delegation;
+        struct db_mesh_pairing row = { .paired_at = -1 };
+        uint8_t fingerprint[32], genesis[32], wrong[32];
+        ASSERT(mesh_fixture(&ndb, ":memory:", &delegation, fingerprint, genesis));
+        sqlite3_int64 changes = sqlite3_total_changes64(ndb.db);
+        memcpy(wrong, delegation.noise_static_pubkey, sizeof(wrong));
+        wrong[31] ^= 1u;
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint, wrong, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2000, 2100, &row),
+                  MESH_PAIRING_SESSION_MISMATCH);
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_TERMINAL_EXEC, 2000, 2100, &row),
+                  MESH_PAIRING_CAPABILITY_UNAVAILABLE);
+        ASSERT_EQ(sqlite3_total_changes64(ndb.db), changes);
+        ASSERT_EQ(row.paired_at, -1);
+        ASSERT_EQ(db_mesh_pairing_list(&ndb, &row, 1), 0);
+    } TEST_END
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int test_mesh_pairing_expired_enrollment(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST_CASE("mesh pairing: re-commit at expiry cannot revive enrollment") {
+        struct vcs_zcode_dht_delegation delegation;
+        struct db_mesh_pairing first, stored, refused = { .paired_at = -1 };
+        uint8_t fingerprint[32], genesis[32];
+        ASSERT(mesh_fixture(&ndb, ":memory:", &delegation, fingerprint, genesis));
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2000, 2100, &first),
+                  MESH_PAIRING_OK);
+        sqlite3_int64 changes = sqlite3_total_changes64(ndb.db);
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, first.expires_at, 2200,
+                      &refused), MESH_PAIRING_EXPIRED);
+        ASSERT_EQ(refused.paired_at, -1);
+        ASSERT_EQ(sqlite3_total_changes64(ndb.db), changes);
+        ASSERT(db_mesh_pairing_find(&ndb, first.pairing_id, &stored));
+        ASSERT_EQ(stored.expires_at, first.expires_at);
+    } TEST_END
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int test_mesh_pairing_existing_enrollment_refusals(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST_CASE("mesh pairing: scope collision and failed renewal preserve enrollment") {
+        struct vcs_zcode_dht_delegation delegation;
+        struct db_mesh_pairing first, stored, out;
+        unsigned char original_out[sizeof(out)];
+        uint8_t fingerprint[32], genesis[32];
+        ASSERT(mesh_fixture(&ndb, ":memory:", &delegation, fingerprint, genesis));
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2000, 2100, &first),
+                  MESH_PAIRING_OK);
+        sqlite3_int64 changes = sqlite3_total_changes64(ndb.db);
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC,
+                      2050, 2200, &out), MESH_PAIRING_IDENTITY_COLLISION);
+        ASSERT_EQ(sqlite3_total_changes64(ndb.db), changes);
+
+        /* The fixture can still resolve authority and read the existing row. */
+        ASSERT_EQ(sqlite3_exec(ndb.db, "PRAGMA query_only = ON",
+                               NULL, NULL, NULL), SQLITE_OK);
+        memset(&out, 0xa5, sizeof(out));
+        memcpy(original_out, &out, sizeof(out));
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2050, 2200, &out),
+                  MESH_PAIRING_PERSIST_FAILED);
+        ASSERT_EQ(memcmp(&out, original_out, sizeof(out)), 0);
+        ASSERT_EQ(sqlite3_total_changes64(ndb.db), changes);
+        ASSERT(db_mesh_pairing_find(&ndb, first.pairing_id, &stored));
+        ASSERT_EQ(stored.expires_at, first.expires_at);
+    } TEST_END
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int test_mesh_pairing_revoke_token_refusals(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST_CASE("mesh pairing: wrong or expired revoke confirmation writes nothing") {
+        struct vcs_zcode_dht_delegation delegation;
+        struct db_mesh_pairing row, stored;
+        uint8_t fingerprint[32], genesis[32];
+        ASSERT(mesh_fixture(&ndb, ":memory:", &delegation, fingerprint, genesis));
+        ASSERT_EQ(mesh_pairing_service_accept(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2000, 3000, &row),
+                  MESH_PAIRING_OK);
+        struct mesh_pairing_revoke_plan plan;
+        ASSERT_EQ(mesh_pairing_service_revoke_plan(&ndb, row.pairing_id, 2100,
+                                                   &plan), MESH_PAIRING_OK);
+        sqlite3_int64 changes = sqlite3_total_changes64(ndb.db);
+        struct mesh_pairing_revoke_result result;
+        char wrong[MESH_PAIRING_REVOKE_TOKEN_HEX + 1];
+        memcpy(wrong, plan.confirmation_token, sizeof(wrong));
+        size_t last = MESH_PAIRING_REVOKE_TOKEN_HEX - 1;
+        wrong[last] = wrong[last] == '0' ? '1' : '0';
+        ASSERT_EQ(mesh_pairing_service_revoke_commit(
+                      &ndb, row.pairing_id, wrong, plan.issued_at, &result),
+                  MESH_PAIRING_CONFIRMATION_INVALID);
+        ASSERT_EQ(mesh_pairing_service_revoke_commit(
+                      &ndb, row.pairing_id, plan.confirmation_token,
+                      plan.expires_at, &result), MESH_PAIRING_PLAN_EXPIRED);
+        ASSERT_EQ(sqlite3_total_changes64(ndb.db), changes);
+        ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &stored));
+        ASSERT_EQ(stored.revoked_at, 0);
+        ASSERT_EQ(stored.revocation_generation, 0);
+    } TEST_END
+    node_db_close(&ndb);
+    return failures;
+}
+
 int test_mesh_pairing(void)
 {
     int failures = test_mesh_pairing_wiring_lifecycle();
+    failures += test_mesh_pairing_enrollment_refusals();
+    failures += test_mesh_pairing_expired_enrollment();
+    failures += test_mesh_pairing_existing_enrollment_refusals();
+    failures += test_mesh_pairing_revoke_token_refusals();
     char dir[256], path[320];
     test_make_tmpdir(dir, sizeof(dir), "mesh_pairing", "authority");
     snprintf(path, sizeof(path), "%s/node.db", dir);
