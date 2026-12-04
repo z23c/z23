@@ -21,6 +21,17 @@ static void check_parse(void)
     assert(!zapp_fleet_hosts_parse("r1", hosts, 4, &n));
     assert(!zapp_fleet_hosts_parse("", hosts, 4, &n));
 }
+static void check_parse_bounds(void)
+{
+    struct zapp_fleet_host hosts[1];
+    size_t count = 9;
+    assert(!zapp_fleet_hosts_parse(NULL, hosts, 1, &count) && count == 0);
+    assert(!zapp_fleet_hosts_parse("r1=node", NULL, 1, &count));
+    assert(!zapp_fleet_hosts_parse("r1=node", hosts, 1, NULL));
+    assert(!zapp_fleet_hosts_parse("r1=node", hosts, 0, &count));
+    assert(zapp_fleet_hosts_parse("r1=node", hosts, 1, &count) && count == 1);
+    assert(!zapp_fleet_hosts_parse("r1=node,r2=other", hosts, 1, &count));
+}
 static void check_row(void)
 {
     static const char output[] =
@@ -244,6 +255,7 @@ static void check_runner(void)
 int main(void)
 {
     check_parse();
+    check_parse_bounds();
     check_row();
     check_numeric_rows();
     check_numeric_load();

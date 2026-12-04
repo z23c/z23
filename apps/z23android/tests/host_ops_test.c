@@ -273,6 +273,41 @@ static void plugins_view(void)
 }
 #undef PLUGIN_GEN
 #undef HEX16
+static void malformed_replies(void)
+{
+    static const char *const invalid[] = {
+        "{\"ok\":true,\"data\":{}}",
+        "{\"ok\":true,\"data\":{\"plan_id\":42}}",
+        "{\"ok\":true,\"data\":{\"plan_id\":\"" ID "a\"}}"
+    };
+    struct fake f = {0};
+    struct zapp_ops ops = {.exec = fake_exec, .ctx = &f};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        f.reply = invalid[i];
+        ask(&ops, "plan r1", 0);
+        assert(!strcmp(field("error"), "The host sent no restart plan."));
+        assert(!ops.plans[0].id[0]);
+    }
+    f.reply = "{\"ok\":true,\"data\":{\"lines\":[null,42,\"valid\"]}}";
+    ask(&ops, "errors r1", 0);
+    assert(strstr(field("text"), "valid"));
+}
+static void argument_and_time_bounds(void)
+{
+    enum zapp_ops_action action;
+    char id[ZAPP_OPS_PLAN_ID + 1];
+    assert(!zapp_ops_parse(hosts, 2, "errors r1", NULL, id));
+    assert(!zapp_ops_parse(hosts, 2, "errors r1", &action, NULL));
+    struct fake f = {.reply = PLAN_REPLY};
+    struct zapp_ops ops = {.exec = fake_exec, .ctx = &f};
+    ask(&ops, "plan r1", INT64_MIN);
+    ask(&ops, "confirm r1 " ID, INT64_MAX);
+    assert(f.calls == 1 && field("error")[0]);
+    ask(&ops, "plan r1", INT64_MAX - ZAPP_OPS_PLAN_TTL_S);
+    f.reply = DONE_REPLY;
+    ask(&ops, "confirm r1 " ID, INT64_MAX);
+    assert(f.calls == 3 && field("text")[0]);
+}
 int main(void)
 {
     refusals();
@@ -280,6 +315,8 @@ int main(void)
     plugins_view();
     restart_flow();
     stale_and_failed();
+    malformed_replies();
+    argument_and_time_bounds();
     json_free(&doc);
     puts("host ops tests passed");
     return 0;

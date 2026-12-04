@@ -55,14 +55,17 @@ static bool host_entry(const char *p, const char *eq, const char *end, struct za
 }
 bool zapp_fleet_hosts_parse(const char *spec, struct zapp_fleet_host *hosts, size_t cap, size_t *count)
 {
+    if (!count) return false;
     *count = 0;
-    for (const char *p = spec; p && *p && *count < cap;) {
+    if (!spec || !hosts || !cap) return false;
+    for (const char *p = spec; *p;) {
+        if (*count == cap) return false;
         const char *eq = strchr(p, '='), *end = strchr(p, ',');
         if (!end) end = p + strlen(p);
         if (!eq || eq > end || !host_entry(p, eq, end, &hosts[*count])) return false;
         ++*count; p = *end ? end + 1 : end;
     }
-    return *count > 0 && (!spec[0] || *count <= cap);
+    return *count > 0;
 }
 static void line_value(const char *output, const char *key, char *out, size_t cap)
 {

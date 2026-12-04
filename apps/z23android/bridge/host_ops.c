@@ -15,7 +15,13 @@ static const char *const action_words[] = {"errors", "plan", "confirm", "plugins
 
 static bool plan_id_valid(const char *id)
 {
-    return strlen(id) == ZAPP_OPS_PLAN_ID && strspn(id, "0123456789abcdef") == ZAPP_OPS_PLAN_ID;
+    return id && strlen(id) == ZAPP_OPS_PLAN_ID && strspn(id, "0123456789abcdef") == ZAPP_OPS_PLAN_ID;
+}
+static bool copy_plan_id(const char *id, char plan[ZAPP_OPS_PLAN_ID + 1])
+{
+    if (!plan_id_valid(id)) return false;
+    memcpy(plan, id, ZAPP_OPS_PLAN_ID + 1);
+    return true;
 }
 static const char *scope_tokens(const char *scope, char word[16], char *label, size_t cap)
 {
@@ -37,13 +43,18 @@ static bool scope_plan(size_t kind, const char *rest, char plan_id[ZAPP_OPS_PLAN
     memcpy(plan_id, rest, ZAPP_OPS_PLAN_ID + 1);
     return true;
 }
+static bool parse_inputs_valid(const struct zapp_fleet_host *hosts, size_t count, const char *scope)
+{
+    return hosts && scope && strlen(scope) <= 80 && count <= ZAPP_OPS_HOSTS;
+}
 const struct zapp_fleet_host *zapp_ops_parse(const struct zapp_fleet_host *hosts, size_t count,
                                              const char *scope, enum zapp_ops_action *action,
                                              char plan_id[ZAPP_OPS_PLAN_ID + 1])
 {
     char word[16], label[sizeof(hosts->label)];
+    if (!plan_id || !action) return NULL;
     plan_id[0] = 0;
-    if (!hosts || !scope || strlen(scope) > 80 || count > ZAPP_OPS_HOSTS) return NULL;
+    if (!parse_inputs_valid(hosts, count, scope)) return NULL;
     const char *rest = scope_tokens(scope, word, label, sizeof(label));
     if (!rest) return NULL;
     size_t kind = 0;
@@ -72,7 +83,7 @@ static bool reply(const char *host, const char *action, const char *plan_id, con
 static void printable(char *dst, size_t cap, const char *src)
 {
     size_t n = 0;
-    for (; src[n] && n + 1 < cap && n < LINE_SHOWN; n++)
+    for (; src && src[n] && n + 1 < cap && n < LINE_SHOWN; n++)
         dst[n] = (unsigned char)src[n] >= 0x20 && (unsigned char)src[n] < 0x7f ? src[n] : '?';
     dst[n] = 0;
 }
@@ -270,8 +281,8 @@ static bool leaf_text(enum zapp_ops_action action, const char *host, const struc
         const char *note = json_get_str(json_get(data, "note"));
         snprintf(text, cap, "%s", note && note[0] && strlen(note) < 200 ? note : "Restart requested.");
     } else {
-        snprintf(plan, ZAPP_OPS_PLAN_ID + 1, "%s", json_get_str(json_get(data, "plan_id")));
-        if (plan_id_valid(plan)) plan_text(host, data, text, cap);
+        const char *id = json_get_str(json_get(data, "plan_id"));
+        if (copy_plan_id(id, plan)) plan_text(host, data, text, cap);
         else { plan[0] = 0; snprintf(text, cap, "The host sent no restart plan."); }
     }
     return action != ZAPP_OPS_PLAN || plan[0];
@@ -280,7 +291,8 @@ static bool leaf_text(enum zapp_ops_action action, const char *host, const struc
 static bool spend_plan(struct zapp_ops *ops, size_t slot, const char *id, int64_t now)
 {
     bool live = ops->plans[slot].id[0] && !strcmp(ops->plans[slot].id, id) &&
-        now >= ops->plans[slot].issued && now - ops->plans[slot].issued <= ZAPP_OPS_PLAN_TTL_S;
+        now >= ops->plans[slot].issued &&
+        (uint64_t)now - (uint64_t)ops->plans[slot].issued <= ZAPP_OPS_PLAN_TTL_S;
     memset(&ops->plans[slot], 0, sizeof(ops->plans[slot]));
     return live;
 }
