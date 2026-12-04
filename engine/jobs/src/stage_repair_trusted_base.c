@@ -49,7 +49,10 @@ bool stage_repair_preserve_trusted_base_transition(
 
     struct finalized_tip_row row;
     if (!finalized_tip_row_at(db, hstar, &row))
-        LOG_FAIL("stage_repair", "trusted-base transition row read failed");
+        LOG_FAIL("stage_repair",
+                 "trusted-base transition row read failed. Cannot confirm "
+                 "the completed checkpoint transition for recovery. Check "
+                 "the preceding database error for the cause before retrying sync.");
     if (trusted_base_transition_absent_or_incomplete(
             &row, trusted_hash, sizeof(trusted_hash)))
         return false; /* raw-return-ok:transition is absent or incomplete */

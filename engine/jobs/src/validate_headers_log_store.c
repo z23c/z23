@@ -41,7 +41,11 @@ bool validate_headers_log_ensure_schema(sqlite3 *db)
         ")";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("validate_headers", "[validate_headers] schema ensure failed: %s", err ? err : "(no message)");
+        LOG_WARN("validate_headers",
+                 "[validate_headers] schema ensure failed: %s. "
+                 "Cannot set up the header validation log. Check available "
+                 "disk space and database access permissions before retrying sync.",
+                 err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
     }
@@ -64,7 +68,10 @@ bool validate_headers_log_ensure_schema(sqlite3 *db)
             "  ON validate_headers_log(height) WHERE ok = 0",
             NULL, NULL, &ierr) != SQLITE_OK)
         LOG_WARN("validate_headers",
-                 "[validate_headers] ok=0 index create failed: %s",
+                 "[validate_headers] ok=0 index create failed: %s. "
+                 "Sync can continue, but validation failure summaries may be "
+                 "slower. If this warning persists, check available disk space "
+                 "and database access permissions.",
                  ierr ? ierr : "(no message)");
     if (ierr) sqlite3_free(ierr);
     return stage_row_itag_backfill(db, "validate_headers_log");

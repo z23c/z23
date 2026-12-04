@@ -26,7 +26,11 @@ bool body_fetch_log_ensure_schema(sqlite3 *db)
         ")";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("body_fetch", "[body_fetch] schema ensure failed: %s", err ? err : "(no message)");
+        LOG_WARN("body_fetch",
+                 "[body_fetch] schema ensure failed: %s. "
+                 "Cannot set up the block download log. Check available disk "
+                 "space and database access permissions before retrying sync.",
+                 err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
     }
