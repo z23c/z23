@@ -38,6 +38,40 @@
         failures++; }                                                 \
 } while (0)
 
+static int test_zswap_ad_bounds(void)
+{
+    int failures = 0;
+    struct zswap_yardsale_ad ad = {0};
+    struct ar_errors errors;
+    ad.quote_root[0] = 1;
+    ad.quote.seller_pubkey[0] = 1;
+    ad.quote.token_id[0] = 1;
+    ad.quote.token_amount = 1;
+    ad.quote.zcl_amount = 1;
+    ad.seen_count = 1;
+    ad.quote.issued_unix = INT64_MAX - ZSWAP_QUOTE_MAX_LIFETIME_SECS;
+    ad.quote.expires_unix = INT64_MAX;
+    ZYS_CHECK("validator: maximum valid lifetime at INT64_MAX",
+              db_zswap_ad_validate(&ad, &errors));
+    ad.quote.issued_unix--;
+    ZYS_CHECK("validator: excessive lifetime",
+              !db_zswap_ad_validate(&ad, &errors));
+    ad.quote.issued_unix = INT64_MIN;
+    ZYS_CHECK("validator: extreme negative issue time",
+              !db_zswap_ad_validate(&ad, &errors));
+    ad.quote.issued_unix = INT64_MAX;
+    ad.quote.expires_unix = INT64_MIN;
+    ZYS_CHECK("validator: reversed extreme timestamps",
+              !db_zswap_ad_validate(&ad, &errors));
+    struct node_db ndb = {.open = true};
+    ZYS_CHECK("browse: NULL with zero capacity needs no database",
+              db_zswap_ad_best_for_token(&ndb, ad.quote.token_id, 1,
+                                         NULL, 0) == 0);
+    ZYS_CHECK("list: NULL with zero capacity needs no database",
+              db_zswap_ad_list_live(&ndb, 1, NULL, 0) == 0);
+    return failures;
+}
+
 static void zys_token(uint8_t token_id[32])
 {
     for (size_t i = 0; i < 32; i++) token_id[i] = (uint8_t)(0x40u + i);
@@ -465,6 +499,10 @@ static int t_ar_projection(const uint8_t net[32])
 
     ZYS_CHECK("ar: save both ads",
               db_zswap_ad_save(&ndb, &ad10) && db_zswap_ad_save(&ndb, &ad5));
+    ZYS_CHECK("ar: browse accepts NULL with zero capacity on live rows",
+              db_zswap_ad_best_for_token(&ndb, token, now, NULL, 0) == 0);
+    ZYS_CHECK("ar: list accepts NULL with zero capacity on live rows",
+              db_zswap_ad_list_live(&ndb, now, NULL, 0) == 0);
 
     struct zswap_yardsale_ad back;
     ZYS_CHECK("ar: find by quote root",
@@ -586,6 +624,7 @@ int test_zswap_yardsale(void)
     failures += t_clamp(&mp, net);
 
     failures += t_unit_price();
+    failures += test_zswap_ad_bounds();
 
     zswap_yardsale_reset();
     failures += t_best_price(net);

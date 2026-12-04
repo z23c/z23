@@ -61,7 +61,9 @@ bool db_zswap_ad_validate(const struct zswap_yardsale_ad *ad,
             ad->quote.expires_unix > ad->quote.issued_unix,
         "expires_unix", "must be after issued_unix");
     validates_custom(errors,
-        ad->quote.expires_unix - ad->quote.issued_unix <=
+        ad->quote.issued_unix > 0 &&
+            ad->quote.expires_unix > ad->quote.issued_unix &&
+            ad->quote.expires_unix - ad->quote.issued_unix <=
             ZSWAP_QUOTE_MAX_LIFETIME_SECS,
         "expires_unix", "lifetime exceeds the structural cap");
     validates_positive(errors, ad, seen_count);
@@ -193,6 +195,7 @@ int db_zswap_ad_best_for_token(struct node_db *ndb,
         LOG_RETURN(0, "zswap",
                    "db_zswap_ad_best_for_token: NULL token=%d out=%d",
                    !token_id, !out);
+    if (max == 0) return 0;
 
     /* Expired rows are filtered by the WHERE clause, not deleted — storage
      * keeps what was valid at ingress; db_zswap_ad_prune_expired() is the
@@ -230,6 +233,7 @@ int db_zswap_ad_list_live(struct node_db *ndb,
     if (!ndb || !ndb->open) return 0;
     if (!out && max > 0)
         LOG_RETURN(0, "zswap", "db_zswap_ad_list_live: NULL out");
+    if (max == 0) return 0;
 
     /* Same filtering/ordering contract as db_zswap_ad_best_for_token,
      * minus the token filter — the whole yard on one page. */
