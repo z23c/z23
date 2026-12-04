@@ -123,7 +123,7 @@ size_t pk_trap_lines(unsigned mask, char (*out)[PK_TRAP_LEN])
 static void pk_md_route(struct pk_sb *sb, const struct pk_facts *f)
 {
     if (f->nroute == 0)
-        pk_sb_add(sb, "ROUTE:   (no touched file)\n");
+        pk_sb_add(sb, "ROUTE:   (no files selected; add repository-relative paths to files)\n");
     for (int i = 0; i < f->nroute; i++)
         pk_sb_add(sb, "%s%s -> %s%s\n", i ? "         " : "ROUTE:   ",
                   f->route[i].file, f->route[i].route,
@@ -138,13 +138,13 @@ static void pk_md_acceptance(struct pk_sb *sb, const struct pk_facts *f)
     if (f->test_guidance_incomplete)
         pk_sb_add(sb, "  Test guidance is incomplete; use the committed agent-verify ONLY=@changed gate below.\n");
     if (f->ngroup == 0)
-        pk_sb_add(sb, "    (none resolved: the route above is the floor)\n");
+        pk_sb_add(sb, "    (no test groups found; review the route above and choose focused checks before editing)\n");
     for (int i = 0; i < f->ngroup; i++) {
         pk_sb_add(sb, "    %-40s", f->group[i].id);
         if (f->group[i].catalog_line > 0)
             pk_sb_add(sb, " line:%d", f->group[i].catalog_line);
         else
-            pk_sb_add(sb, " catalog row: not located in this tree");
+            pk_sb_add(sb, " catalog row: not found; check the catalog listed above");
         if (strcmp(f->group[i].need, "none") != 0)
             pk_sb_add(sb, "   host: %s", f->group[i].need);
         pk_sb_add(sb, "\n");
@@ -184,7 +184,7 @@ void pk_md_document(struct pk_sb *doc, const struct pk_input *in,
     pk_sb_add(doc, "FILES AND EXACT EXCERPTS:\n");
     pk_sb_raw(doc, files->p ? files->p : "", files->len);
     pk_sb_add(doc, "\nCHANGE:\n  %s\n\n",
-              in->change && in->change[0] ? in->change : "(none given)");
+              in->change && in->change[0] ? in->change : "(no change described; add change to explain the intended edit)");
     pk_sb_add(doc, "KEEP UNCHANGED:\n");
     pk_sb_raw(doc, keep->p ? keep->p : "", keep->len);
     pk_sb_add(doc, "\n");

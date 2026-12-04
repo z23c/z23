@@ -249,7 +249,7 @@ static void pk_window_fill(struct pk_excerpt *ex, const struct pk_src *src,
     ex->elide_to = ex->last - tail;
     pk_emit_lines(&ex->text, src->text, src->len, ex->first,
                   ex->elide_from - 1);
-    pk_sb_add(&ex->text, "/* ... %d lines elided (L%d-L%d) ... */\n",
+    pk_sb_add(&ex->text, "/* ... %d lines elided (L%d-L%d); open the source file to read these lines ... */\n",
               ex->elide_to - ex->elide_from + 1, ex->elide_from, ex->elide_to);
     pk_emit_lines(&ex->text, src->text, src->len, ex->elide_to + 1, ex->last);
     ex->shown = head + tail;
