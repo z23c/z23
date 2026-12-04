@@ -285,8 +285,8 @@ enum zswap_yardsale_ingest zswap_yardsale_ingest_wire(
     yardsale_store_new_ad_locked(&quote, root, now_unix, out_ad);
     pthread_mutex_unlock(&g_yardsale_mutex);
 
-    printf("yardsale: new ad (token_amount=%llu zcl_amount=%llu sats) "
-           "seen_count=1\n",
+    printf("Yardsale: new listing received (%llu token units for %llu "
+           "zatoshis).\n",
            (unsigned long long)quote.token_amount,
            (unsigned long long)quote.zcl_amount);
     return ZSWAP_YARDSALE_INGEST_NEW;
