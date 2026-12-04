@@ -62,6 +62,7 @@
 #include "test/test_core.h"
 
 #include "command/native_command.h"
+#include "command/native_zcode_publisher_head.h"
 #include "base/hex.h"
 
 #include "chain/chainparams.h"
@@ -3346,6 +3347,212 @@ static int t_release_load_linked_leaf(void)
     return failures;
 }
 
+/* A stored head is an independently signed release, even when the package
+ * payload is absent. Seed the release shelf through the store authority. */
+struct zp_head_fixture {
+    char datadir[256];
+    char publisher[67];
+    char first_id[65], latest_id[65];
+    char latest_path[352];
+    struct vcs_package_release latest;
+};
+
+static bool zp_head_seed(struct zp_head_fixture *fixture, const uint8_t root[32])
+{
+    struct vcs_package_release first;
+    uint8_t first_id[32], latest_id[32];
+    if (!zp_release(&first, 0xba, 1, "alice/head-first", "MIT", root) ||
+        !zp_release(&fixture->latest, 0xba, 2, "alice/head-latest", "MIT", root) ||
+        vcs_package_release_id(&first, first_id) != VCS_PACKAGE_RELEASE_OK ||
+        vcs_package_release_id(&fixture->latest, latest_id) != VCS_PACKAGE_RELEASE_OK)
+        return false;
+    zcl_hex_encode(first.publisher_pubkey, sizeof(first.publisher_pubkey),
+                   fixture->publisher);
+    zcl_hex_encode(first_id, sizeof(first_id), fixture->first_id);
+    zcl_hex_encode(latest_id, sizeof(latest_id), fixture->latest_id);
+    int leaf = snprintf(fixture->latest_path, sizeof(fixture->latest_path),
+                        "%s/zcode/releases/%s", fixture->datadir, fixture->latest_id);
+    if (leaf < 0 || (size_t)leaf >= sizeof(fixture->latest_path))
+        return false;
+    struct vcs_package_store *store = vcs_package_store_open(fixture->datadir, 1000000);
+    if (!store)
+        return false;
+    enum vcs_package_accept_result accepted;
+    bool seeded =
+        vcs_package_store_put_release(store, &first, &accepted) == VCS_PACKAGE_STORE_OK &&
+        vcs_package_store_put_release(store, &fixture->latest, &accepted) ==
+            VCS_PACKAGE_STORE_OK;
+    vcs_package_store_close(store);
+    return seeded;
+}
+
+static bool zp_head_check(const struct zp_head_fixture *fixture,
+                          const char *expected, uint64_t previous,
+                          const char *error)
+{
+    struct zp_cmd c;
+    zp_cmd_init(&c);
+    bool input = json_push_kv_str(&c.input, "publisher_pubkey", fixture->publisher) &&
+                 json_push_kv_str(&c.input, "datadir", fixture->datadir);
+    if (input)
+        zcl_native_verify_zcode_publisher_head(&c.request, &c.reply, expected, previous);
+    const struct json_value *id = json_get(&c.reply.data, "release_id");
+    const struct json_value *sequence = json_get(&c.reply.data, "sequence");
+    bool verdict = error
+        ? c.reply.status == ZCL_COMMAND_STATUS_FAILED &&
+          strcmp(c.reply.error.code, error) == 0 && !id && !sequence
+        : c.reply.status == ZCL_COMMAND_STATUS_PASSED &&
+          json_get_bool(json_get(&c.reply.data, "found")) &&
+          strcmp(json_get_str(id), fixture->latest_id) == 0 &&
+          strcmp(json_get_str(sequence), "2") == 0;
+    zp_cmd_free(&c);
+    return input && verdict;
+}
+
+static int zp_head_pin_cases(const struct zp_head_fixture *fixture)
+{
+    int failures = 0;
+    char invalid[65];
+    memcpy(invalid, fixture->latest_id, sizeof(invalid));
+    invalid[63] = 'g';
+    ZP_CHECK("head: non-hex release digest refused",
+             zp_head_check(fixture, invalid, 1, "BAD_RELEASE_ID"));
+    invalid[63] = 'A';
+    ZP_CHECK("head: uppercase release digest refused",
+             zp_head_check(fixture, invalid, 1, "BAD_RELEASE_ID"));
+    invalid[63] = '\0';
+    ZP_CHECK("head: truncated release digest refused",
+             zp_head_check(fixture, invalid, 1, "BAD_RELEASE_ID"));
+    ZP_CHECK("head: different valid release digest refused",
+             zp_head_check(fixture, fixture->first_id, 1, "HEAD_ID_MISMATCH"));
+    ZP_CHECK("head: equal sequence replay refused",
+             zp_head_check(fixture, fixture->latest_id, 2, "HEAD_REPLAY"));
+    return failures;
+}
+
+static int zp_head_path_bound(const struct zp_head_fixture *fixture)
+{
+    int failures = 0;
+    char datadir[4097];
+    memset(datadir, 'x', sizeof(datadir) - 1);
+    datadir[sizeof(datadir) - 1] = '\0';
+    struct zp_cmd c;
+    zp_cmd_init(&c);
+    bool input = json_push_kv_str(&c.input, "publisher_pubkey", fixture->publisher) &&
+                 json_push_kv_str(&c.input, "datadir", datadir);
+    if (input)
+        zcl_native_handle_zcode_publisher_head(&c.request, &c.reply);
+    ZP_CHECK("head: datadir that cannot fit the store path refused",
+             input && c.reply.status == ZCL_COMMAND_STATUS_FAILED &&
+             strcmp(c.reply.error.code, "DATADIR_TOO_LONG") == 0);
+    zp_cmd_free(&c);
+    return failures;
+}
+
+static bool zp_head_fixture_write(const char *path, const uint8_t *bytes, size_t len)
+{
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return false;
+    bool written = fwrite(bytes, 1, len, file) == len;
+    return fclose(file) == 0 && written;
+}
+
+static bool zp_head_fixture_matches(const char *path, const uint8_t *bytes, size_t len)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    bool matches = true;
+    for (size_t i = 0; i < len; ++i) {
+        if (fgetc(file) != bytes[i]) {
+            matches = false;
+            break;
+        }
+    }
+    matches = matches && fgetc(file) == EOF && !ferror(file);
+    return fclose(file) == 0 && matches;
+}
+
+static int zp_head_damage_checks(const struct zp_head_fixture *fixture,
+                                 const char *candidate_path, const char *candidate_id,
+                                 uint8_t *wire, size_t len)
+{
+    int failures = 0;
+    bool truncated = zp_head_fixture_write(candidate_path, wire, len - 1);
+    ZP_CHECK("head: truncated release refused without rewriting it",
+             truncated && zp_head_check(fixture, candidate_id, 2, "HISTORY_UNAVAILABLE") &&
+             zp_head_fixture_matches(candidate_path, wire, len - 1));
+    wire[len - VCS_PACKAGE_RELEASE_SIGNATURE_BYTES + 31u] ^= 1u;
+    struct vcs_package_release damaged;
+    bool tampered = vcs_package_release_parse(wire, len, &damaged) == VCS_PACKAGE_RELEASE_OK &&
+                    vcs_package_release_verify(&damaged) == VCS_PACKAGE_RELEASE_ERR_SIG_VERIFY &&
+                    zp_head_fixture_write(candidate_path, wire, len);
+    ZP_CHECK("head: tampered release refused without rewriting it",
+             tampered && zp_head_check(fixture, candidate_id, 2, "HISTORY_UNAVAILABLE") &&
+             zp_head_fixture_matches(candidate_path, wire, len));
+    return failures;
+}
+
+static int zp_head_damaged_history(const struct zp_head_fixture *fixture)
+{
+    int failures = 0;
+    struct vcs_package_release candidate;
+    uint8_t id[32], *wire = NULL, *good_wire = NULL;
+    size_t len = 0, good_len = 0;
+    char candidate_id[65], candidate_path[sizeof(fixture->latest_path)];
+    bool prepared = zp_release(&candidate, 0xba, 3, "alice/head-candidate", "MIT",
+                               fixture->latest.package_root) &&
+                    vcs_package_release_id(&candidate, id) == VCS_PACKAGE_RELEASE_OK &&
+                    vcs_package_release_serialize(&candidate, &wire, &len) ==
+                        VCS_PACKAGE_RELEASE_OK && len > VCS_PACKAGE_RELEASE_SIGNATURE_BYTES &&
+                    vcs_package_release_serialize(&fixture->latest, &good_wire, &good_len) ==
+                        VCS_PACKAGE_RELEASE_OK;
+    ZP_CHECK("head: serialize signed head and separate candidate", prepared);
+    if (prepared) {
+        zp_hex32(id, candidate_id);
+        snprintf(candidate_path, sizeof(candidate_path), "%s/zcode/releases/%s",
+                 fixture->datadir, candidate_id);
+        ZP_CHECK("head: prior good head matches its signed bytes before damaged reads",
+                 zp_head_fixture_matches(fixture->latest_path, good_wire, good_len));
+        failures += zp_head_damage_checks(fixture, candidate_path, candidate_id, wire, len);
+        ZP_CHECK("head: prior good head bytes remain untouched after damaged reads",
+                 zp_head_fixture_matches(fixture->latest_path, good_wire, good_len));
+        ZP_CHECK("head: prior good head remains verifiable after failed reads",
+                 unlink(candidate_path) == 0 && zp_head_check(fixture, fixture->latest_id, 1, NULL));
+    }
+    free(good_wire);
+    free(wire);
+    return failures;
+}
+
+static int t_publisher_head_verify(void)
+{
+    int failures = 0;
+    struct zp_head_fixture fixture = {0};
+    chain_params_select(CHAIN_MAIN);
+    test_make_tmpdir(fixture.datadir, sizeof(fixture.datadir), "zcode_publish", "head");
+    char pkgdir[sizeof(fixture.datadir) + sizeof("/pkg")];
+    int n = snprintf(pkgdir, sizeof(pkgdir), "%s/pkg", fixture.datadir);
+    struct zp_pkg pkg = {0};
+    bool seeded = n > 0 && (size_t)n < sizeof(pkgdir) &&
+                  zp_make_package(&pkg, pkgdir) && zp_use_recipe(&pkg.manifest) &&
+                  zp_head_seed(&fixture, pkg.root);
+    zp_pkg_free(&pkg);
+    ZP_CHECK("head: signed publisher history seeded", seeded);
+    if (seeded) {
+        ZP_CHECK("head: exact signed release advances sequence",
+                 zp_head_check(&fixture, fixture.latest_id, 1, NULL));
+        failures += zp_head_pin_cases(&fixture);
+        failures += zp_head_path_bound(&fixture);
+        ZP_CHECK("head: correctly signed older snapshot refused as rollback",
+                 zp_head_check(&fixture, fixture.latest_id, 3, "HEAD_ROLLBACK"));
+        failures += zp_head_damaged_history(&fixture);
+    }
+    test_rm_rf_recursive(fixture.datadir);
+    return failures;
+}
+
 int test_zcode_publish(void)
 {
     printf("\n=== zcode_publish: publication + local search ===\n");
@@ -3357,6 +3564,7 @@ int test_zcode_publish(void)
     failures += t_linked_chunk_source();
     failures += t_commit_roundtrip();
     failures += t_acceptance_replay();
+    failures += t_publisher_head_verify();
     failures += t_search();
     failures += t_library();
     failures += t_library_reproduction();
