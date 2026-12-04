@@ -659,8 +659,8 @@ bool zcl_role_check(const struct zcl_role_store *store,
         return true;
     if (!store || !fp || !leaf) {
         if (why)
-            snprintf(why, why_cap, "REFUSED role: no role store to check "
-                                   "against");
+            snprintf(why, why_cap, "REFUSED role: store, key or command "
+                                   "unavailable; check role setup and request");
         return false;
     }
     for (size_t i = 0; i < store->table_n; i++) {

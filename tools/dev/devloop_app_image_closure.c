@@ -20,8 +20,9 @@ static struct zcl_result aib_action_closure(
     struct zcl_action_root_result derived = {0};
     if (!zcl_action_root_derive(action, &derived)) {
         struct zcl_result refused = ZCL_ERR(
-            -1, "app build record: compile action %zu has no exact input "
-                "closure: %s (%s)", index, derived.miss, derived.why);
+            -1, "app build record: check recorded inputs and depfile, then "
+                "retry the build. Cannot verify all inputs for compile "
+                "action %zu: %s (%s)", index, derived.miss, derived.why);
         zcl_action_root_result_free(&derived);
         return refused;
     }
@@ -33,9 +34,10 @@ static struct zcl_result aib_action_closure(
               vcs_build_input_closure_v1_root(&closure, out);
     zcl_action_root_result_free(&derived);
     if (!ok)
-        return ZCL_ERR(-1, "app build record: compile action %zu input "
-                           "closure refused: %s", index,
-                       why[0] ? why : "an input class has no root");
+        return ZCL_ERR(-1, "app build record: check recorded inputs, then "
+                           "retry the build. Cannot verify the input set "
+                           "for compile action %zu: %s", index,
+                       why[0] ? why : "an input group has no verification hash");
     return ZCL_OK;
 }
 
@@ -44,8 +46,10 @@ struct zcl_result app_image_closure_root(
     uint8_t out[32])
 {
     if (!actions || !out || count == 0 || count > APP_IMAGE_BUILD_MAX_ACTIONS)
-        return ZCL_ERR(-1, "app build record: closure needs 1..%u compile "
-                           "actions, got %zu", APP_IMAGE_BUILD_MAX_ACTIONS,
+        return ZCL_ERR(-1, "app build record: input verification needs valid "
+                           "action and output buffers and 1..%u compile "
+                           "actions; received %zu. Check the build request "
+                           "before retrying.", APP_IMAGE_BUILD_MAX_ACTIONS,
                        actions ? count : 0u);
     if (count == 1)
         return aib_action_closure(&actions[0], 0, out);

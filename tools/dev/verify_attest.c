@@ -753,7 +753,8 @@ static bool va_load_refuse(struct zcl_verify_attest_trust_root *out,
     memset(out, 0, sizeof(*out));
     va_why(why, token);
     if (strcmp(token, ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY) != 0)
-        LOG_WARN(VA_LOG_DOMAIN, "verifier key refused: reason=%s path=%s",
+        LOG_WARN(VA_LOG_DOMAIN, "verifier key refused: reason=%s path=%s; "
+                 "check verifier key setup and platform support",
                  token, path ? path : "(none)");
     return false;
 }
