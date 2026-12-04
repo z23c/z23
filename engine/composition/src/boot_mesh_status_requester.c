@@ -91,7 +91,7 @@ static bool mesh_status_begin_service_usable(const struct boot_svc_ctx *svc)
 static bool mesh_status_begin_processor_ready(const struct msg_processor *mp)
 {
     if (!mp->net_mgr || !mp->params) {
-        LOG_ERROR_IN("boot_mesh_status_begin", "net.mesh_status", "begin: msg_processor incomplete");
+        LOG_ERROR_IN("boot_mesh_status_begin", "net.mesh_status", "Cannot check the paired computer yet: networking is not ready. Try again shortly.");
         return false;
     }
     return true;
@@ -102,12 +102,12 @@ static bool mesh_status_begin_db_clock_ok(struct node_db *ndb, int64_t *now)
 {
     *now = 0;
     if (!ndb || !app_runtime_node_db_handle_open(ndb)) {
-        LOG_ERROR_IN("boot_mesh_status_begin", "net.mesh_status", "begin: node_db unavailable");
+        LOG_ERROR_IN("boot_mesh_status_begin", "net.mesh_status", "Cannot check the paired computer yet: the node database is not ready. Try again shortly.");
         return false;
     }
     *now = (int64_t)platform_time_wall_time_t();
     if (*now <= 0) {
-        LOG_ERROR_IN("boot_mesh_status_begin", "net.mesh_status", "begin: wall clock unavailable");
+        LOG_ERROR_IN("boot_mesh_status_begin", "net.mesh_status", "Cannot check the paired computer: the system time is unavailable or invalid. Check this computer's date and time, then try again.");
         return false;
     }
     return true;

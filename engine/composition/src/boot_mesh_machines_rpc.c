@@ -281,9 +281,9 @@ static bool rpc_mesh_machines(const struct json_value *params, bool help,
     struct db_service *dbsvc = app_runtime_db_service();
     if (!ndb || !app_runtime_node_db_handle_open(ndb) || !dbsvc) {
         LOG_ERROR("net.mesh_machines",
-                  "mesh_machines: node_db or db_service unavailable");
+                  "mesh_machines: the node database is not ready. Try listing your paired computers again shortly.");
         rpc_error(result, "OBSERVATION_UNAVAILABLE",
-                  "the durable machine projection is unavailable");
+                  "Your saved computer list is not available right now. Try again shortly.");
         return true;
     }
     struct mesh_machines_report *live =

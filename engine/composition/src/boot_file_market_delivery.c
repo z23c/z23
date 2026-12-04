@@ -64,7 +64,7 @@ static bool boot_load_file_market_chunk(
     struct zcl_result loaded = file_market_content_load_chunk(
         svc->node_db, offer_id, chunk_index, out);
     if (!loaded.ok)
-        LOG_WARN("market", "paid content load failed: code=%d %s",
+        LOG_WARN("market", "Could not read part of the purchased file. Try the download again: code=%d %s",
                  loaded.code, loaded.message);
     return loaded.ok;
 }
