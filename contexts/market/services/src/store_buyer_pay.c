@@ -128,7 +128,7 @@ static struct zcl_result sb_pay_refuse_if_already_paid(
         purchase->stage == STORE_PURCHASE_PAID ||
         purchase->stage == STORE_PURCHASE_DELIVERED)
         return SB_FAILF(STORE_BUYER_ERR_ALREADY_PAID,
-                        "purchase %lld is already at stage %s",
+                        "Purchase %lld already has a payment in progress or completed (status: %s). Check its status before trying to pay again.",
                         (long long)purchase_id,
                         store_purchase_stage_name(purchase->stage));
     return ZCL_OK;

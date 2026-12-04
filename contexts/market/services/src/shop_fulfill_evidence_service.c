@@ -46,7 +46,7 @@ static struct zcl_result artifact_fail(
     if (out)
         (void)snprintf(out->reason, sizeof(out->reason), "%.95s", reason);
     LOG_ERROR(SFE_TAG, "artifact evidence refused: %s", reason);
-    return ZCL_ERR(-1, "artifact evidence refused: %s", reason);
+    return ZCL_ERR(-1, "Could not verify the delivered file. Ask the seller to check the file and its proof. Details: %s", reason);
 }
 
 static struct zcl_result receipt_fail(
@@ -55,7 +55,7 @@ static struct zcl_result receipt_fail(
     if (out)
         (void)snprintf(out->reason, sizeof(out->reason), "%.95s", reason);
     LOG_ERROR(SFE_TAG, "receipt evidence refused: %s", reason);
-    return ZCL_ERR(-2, "receipt evidence refused: %s", reason);
+    return ZCL_ERR(-2, "Could not verify the delivery receipt. Ask the seller to check the receipt. Details: %s", reason);
 }
 
 static bool sfe_read_bounded(const char *path, size_t cap,

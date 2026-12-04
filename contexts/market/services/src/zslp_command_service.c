@@ -125,7 +125,7 @@ static bool zslp_command_fee_overflows(int64_t output_value, int64_t fee)
 /* Text for a failed wallet transaction build. */
 static const char *zslp_command_wallet_error_text(const char **tx_error)
 {
-    return *tx_error ? *tx_error : "wallet build failed";
+    return *tx_error ? *tx_error : "Could not prepare the transaction. Check your balance and try again.";
 }
 
 /* Walk the token coins of token_id, adding them to selected until
