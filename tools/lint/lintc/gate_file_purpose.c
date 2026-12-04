@@ -370,8 +370,9 @@ static int fp_judge(const char *full, const char *key, struct fp_acc *a)
     }
     a->viol++;
     a->violation_path = key;
-    return fprintf(a->err, "%s: no derivable file purpose — describe the file in its first"
-                   " comment block or opening run of // lines\n",
+    return fprintf(a->err, "%s: no derivable file purpose — add a short explanation of what"
+                   " this file does in its first comment block or opening run of // lines,"
+                   " before any code\n",
                    key) < 0
                ? die("z23-lint: write failed\n", "")
                : 0;

@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * purpose: the -h text of check-crypto-perf, byte for byte what the shell script
- * printed (its header comment lines, `grep ^#` then the `# ` prefix stripped).
+ * purpose: help text for the native check-crypto-perf command, describing
+ * the performance limits and how to run its logic self-test.
  * Split from gate_crypto_perf.c to keep that file small.
  */
 #include <stdio.h>
@@ -10,11 +10,11 @@
 void ccp_usage(FILE *out)
 {
     static const char *const u[] = {
-        "!/usr/bin/env bash",
-        "check_crypto_perf.sh — the STANDING crypto-vs-Rust performance gate.",
+        "Usage: z23-lint check-crypto-perf [--help|--selftest]",
+        "Checks C crypto performance against recorded C and Rust timings.",
         "",
         "Measures every C crypto primitive on the consensus path live (median ns/op,",
-        "via build/bin/zclassic23 -bench-crypto-vs-rust) and enforces two invariants",
+        "via build/bin/zclassic23 -bench-crypto-vs-rust) and enforces two limits",
         "against the pinned baseline (tools/crypto_perf_baseline.csv):",
         "",
         "  RATCHET (always, hard):  measured_c_ns <= c_ns_baseline * (1 + margin).",
@@ -28,14 +28,14 @@ void ccp_usage(FILE *out)
         "                        construction: a `beat` row is only valid when",
         "                        rust_ns_baseline >= c_ns_baseline*(1+margin), so any",
         "                        run that passes the ratchet is necessarily < rust.",
-        "    gate_mode=behind -> NO hard fail (would red main today); prints a loud",
-        "                        \"BEHIND RUST — optimize\" line and leans on the ratchet",
-        "                        for monotonic improvement toward parity.",
+        "    gate_mode=behind -> Being slower than Rust does not fail this row.",
+        "                        Prints \"BEHIND RUST — optimize\"; the C baseline",
+        "                        limit still applies to prevent regressions.",
         "",
         "This gate is a DELIBERATE target, NOT part of the default `make lint` aggregate",
         "(microbench timing flakes under CI load). Run it in a quiet context:",
         "    make check-crypto-perf                # measure + gate + append history",
-        "    tools/scripts/check_crypto_perf.sh --selftest   # logic self-test, no build",
+        "    build/bin/z23-lint check-crypto-perf --selftest  # logic self-test, no build",
         "",
         "Rules honoured: no Rust is linked into the shipped binary (comparison is",
         "against pinned/cited numbers only); monotonic clock inside the bench; timing",

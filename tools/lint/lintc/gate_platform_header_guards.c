@@ -619,20 +619,21 @@ static void phg_report_found(const struct phg_g *g, FILE *err)
         fprintf(err, "%s\n", g_phg_find[i]);
     fprintf(err, "\n"
             "  A header that ships only with one platform's SDK must sit inside an\n"
-            "  #if/#ifdef whose condition names that platform. Without it the FIRST\n"
-            "  build on any other host dies with 'No such file or directory', which\n"
-            "  is exactly how main went red on 2026-08-29 with <mach-o/fat.h>.\n"
+            "  #if/#ifdef whose condition names that platform. Without that guard,\n"
+            "  contributors building on other platforms may get 'No such file or\n"
+            "  directory' because their SDK does not provide the header.\n"
             "\n"
             "  Fix, in order of preference:\n"
-            "    1. Guard the hunk:      #if defined(<MACRO>) ... #endif\n"
-            "    2. Guard the whole TU, and give the other platforms one\n"
+            "    1. Guard the include and code that uses it with the platform's\n"
+            "       macro, for example: #if defined(__APPLE__) ... #endif\n"
+            "    2. Guard the whole source file, and give the other platforms one\n"
             "       declaration so the file is not an empty translation unit\n"
             "       (ISO C forbids that under -Wpedantic -Werror). See\n"
             "       engine/modules/hotswap/src/hotswap_macho_probe.c for the shape.\n"
             "    3. If the file is compiled on ONE platform only, say so in the\n"
             "       BUILD (the LIB_SRCS host branch in Makefile, or the Windows\n"
             "       acceptance catalog) — this gate reads both and exempts what\n"
-            "       the build itself excludes. Do not add a list to this script.\n");
+            "       the build itself excludes. Keep exclusions in the build rules.\n");
 }
 
 int phg_run_scan(const char *root, int src_floor, int cand_floor,
@@ -681,7 +682,8 @@ int check_platform_header_guards_run(int argc, char **argv)
     if (argc == 1 && !strcmp(argv[0], "--list"))
         return phg_run_scan(".", 2000, 40, 200, 50, 10, "list", stdout,
                             stderr);
-    fprintf(stderr, "usage: tools/lint/check_platform_header_guards.sh "
-            "[--self-test|--list]\n");
+    fprintf(stderr, "usage: z23-lint check-platform-header-guards [--list]\n"
+            "Run without arguments to check platform-specific includes, or use\n"
+            "--list to see how each include is classified.\n");
     return 2;
 }
