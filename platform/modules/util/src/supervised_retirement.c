@@ -84,7 +84,7 @@ static void retirement_progress(size_t index)
         atomic_fetch_add_explicit(&retirement_reaps, 1, memory_order_relaxed);
 #endif
     if (!slot->process.observation.no_children)
-        fprintf(stderr, "supervised retirement: observation failed; descendant teardown unconfirmed\n");
+        fprintf(stderr, "supervised retirement: Could not confirm that all background processes stopped. Check for leftover Z23 processes before starting another copy.\n");
     pthread_mutex_lock(&retirement_mutex);
     *slot = (struct retirement_slot){0};
     pthread_mutex_unlock(&retirement_mutex);

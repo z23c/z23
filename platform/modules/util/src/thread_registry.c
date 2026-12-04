@@ -59,7 +59,7 @@ static void *thread_registry_trampoline(void *raw)
     free(ta);
 #if defined(__APPLE__)
     if (signal_handler_thread_prepare() != 0)
-        fprintf(stderr, "[thread_registry] crash stack preparation: %s\n",
+        fprintf(stderr, "[thread_registry] Could not prepare crash reporting for this background task: %s. Include this message when reporting a crash.\n",
                 strerror(errno));
 #endif
     void *ret = entry(arg);

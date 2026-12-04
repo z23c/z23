@@ -284,7 +284,7 @@ bool supervisor_backstop_start(int64_t poll_interval_us,
                                    backstop_thread_main, NULL, &tid);
     if (rc != 0) {
         atomic_store(&g_running, false);
-        LOG_FAIL("supervisor_backstop", "thread_registry_spawn rc=%d", rc);
+        LOG_FAIL("supervisor_backstop", "Could not start the safety monitor for stalled background tasks (rc=%d). Check available system resources before trying again.", rc);
     }
     g_thread_id = tid;
     atomic_store(&g_thread_handle_set, true);
