@@ -41,21 +41,21 @@ static bool index_read_manifest_wire(const char *zcode_dir,
     if (!platform_positioned_file_size(&file, &size) || size == 0 ||
         size > VCS_PACKAGE_MANIFEST_MAX_WIRE_BYTES) {
         platform_positioned_file_close(&file);
-        LOG_ERROR(INDEX_LOG, "manifest %s exceeds the wire bound",
+        LOG_ERROR(INDEX_LOG, "Cannot read package manifest %s: its size is unavailable, empty, or above the allowed limit. Fetch the package again.",
                   root_hex);
         return false;
     }
     uint8_t *wire = zcl_malloc((size_t)size, "index_manifest_wire");
     if (!wire) {
         platform_positioned_file_close(&file);
-        LOG_ERROR(INDEX_LOG, "manifest wire buffer alloc failed");
+        LOG_ERROR(INDEX_LOG, "Not enough memory to read the package manifest. Close other applications and try again.");
         return false;
     }
     int64_t got = platform_positioned_file_read(&file, wire, (size_t)size, 0);
     platform_positioned_file_close(&file);
     if (got != (int64_t)size) {
         free(wire);
-        LOG_ERROR(INDEX_LOG, "manifest %s cannot be read completely",
+        LOG_ERROR(INDEX_LOG, "Cannot read all of package manifest %s. Check that its storage is available and try again.",
                   root_hex);
         return false;
     }

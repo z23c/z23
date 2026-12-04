@@ -398,22 +398,22 @@ struct vcs_rank_projection *vcs_rank_projection_build(
     const struct vcs_rank_window *window)
 {
     if (!ledger)
-        LOG_NULL(RANK_LOG, "build: NULL ledger");
+        LOG_NULL(RANK_LOG, "Cannot build rankings without the reward ledger. Open the ledger before trying again.");
     if (!window)
-        LOG_NULL(RANK_LOG, "build: NULL window");
+        LOG_NULL(RANK_LOG, "Cannot build rankings without a time window. Select a ranking period and try again.");
     size_t fact_count = vcs_reward_ledger_fact_count(ledger);
     struct vcs_rank_fact_input *inputs = NULL;
     if (fact_count > 0) {
         inputs = zcl_malloc(fact_count * sizeof(*inputs),
                             "rank_ledger_facts");
         if (!inputs)
-            LOG_NULL(RANK_LOG, "ledger facts alloc (%zu)", fact_count);
+            LOG_NULL(RANK_LOG, "Not enough memory to load %zu reward records for rankings. Close other applications and try again.", fact_count);
     }
     for (size_t i = 0; i < fact_count; i++) {
         struct vcs_reward_fact_view view;
         if (!vcs_reward_ledger_fact_at(ledger, i, &view)) {
             free(inputs);
-            LOG_NULL(RANK_LOG, "fact %zu unreadable", i);
+            LOG_NULL(RANK_LOG, "Cannot read reward record %zu for rankings. Check that the ledger is available and try again.", i);
         }
         memcpy(inputs[i].contributor, view.contributor, 33);
         inputs[i].category = vcs_rank_category_from_reward(view.category);

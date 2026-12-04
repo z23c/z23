@@ -420,14 +420,14 @@ static bool store_sweep_stale_win32(const char *dir, const char *name,
 static bool store_mkdir_real(const char *path)
 {
     if (mkdir(path, 0700) != 0 && errno != EEXIST)
-        LOG_FAIL(STORE_LOG, "create store directory %s: %s", path,
+        LOG_FAIL(STORE_LOG, "Cannot create package store directory %s: %s. Check available space and directory permissions, then try again.", path,
                  strerror(errno));
     struct stat st;
     if (lstat(path, &st) != 0)
-        LOG_FAIL(STORE_LOG, "inspect store directory %s: %s", path,
+        LOG_FAIL(STORE_LOG, "Cannot inspect package store directory %s: %s. Check that its storage is available and accessible, then try again.", path,
                  strerror(errno));
     if (!S_ISDIR(st.st_mode))
-        LOG_FAIL(STORE_LOG, "store path is not a real directory: %s", path);
+        LOG_FAIL(STORE_LOG, "Package store path is not a real directory: %s. Choose a directory rather than a file or symbolic link.", path);
     return true;
 }
 #endif
