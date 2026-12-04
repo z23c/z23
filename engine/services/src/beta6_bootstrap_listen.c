@@ -549,18 +549,18 @@ static struct zcl_result bind_listen_socket(const char *bind_ip, uint16_t port)
     address.sin_port = htons(port);
     if (platform_socket_parse_address(AF_INET, bind_ip, &address.sin_addr) != 1)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "beta6 bootstrap listen address is not an IPv4 address: %s",
+                       "Cannot accept beta6 snapshot connections at %s. Enter an IPv4 address, such as 127.0.0.1 for local connections.",
                        bind_ip);
     platform_socket_t sock = platform_socket_open(AF_INET, SOCK_STREAM, 0, false, true);
     if (sock == PLATFORM_SOCKET_INVALID)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "could not create the beta6 bootstrap listen socket");
+                       "Cannot open a network socket for beta6 snapshot sharing. Check the system's network and resource limits, then try again.");
     platform_socket_set_reuse_address(sock, 1);
     if (platform_socket_bind(sock, (struct sockaddr *)&address, sizeof(address)) != 0 ||
         platform_socket_listen(sock, 16) != 0) {
         platform_socket_close(sock);
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "could not bind the beta6 bootstrap listen port %s:%u", bind_ip,
+                       "Cannot accept beta6 snapshot connections on %s:%u. Check that this address belongs to this computer and the port is available.", bind_ip,
                        (unsigned)port);
     }
     g_listener.socket = sock;

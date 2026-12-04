@@ -279,7 +279,7 @@ bool stopwatch_skip_read_ledger(const char *path,
     struct sw_scan_ctx c = { .out = out };
     scan_init(out, &c.st);
     if (!path || !path[0])
-        LOG_FAIL("stopwatch", "ledger path is NULL/empty");
+        LOG_FAIL("stopwatch", "Cannot read the stopwatch history without a file path. Provide the history file path and try again.");
 
     /* Bounded tail read, fragment/overlong handling and "absent ledger is
      * data" all live in evidence_ledger_scan_tail(). An overlong row counts

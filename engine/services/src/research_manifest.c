@@ -25,7 +25,7 @@ static struct zcl_result hash_open_file(FILE *f,
 
         if (n > 0) {
             if (n > MANIFEST_MAX - total)
-                return ZCL_ERR(-6, "Manifest too large");
+                return ZCL_ERR(-6, "The release manifest exceeds the 4096-byte limit. Choose a manifest within this limit.");
             sha3_256_write(&ctx, buf, n);
             total += n;
         }
@@ -35,7 +35,7 @@ static struct zcl_result hash_open_file(FILE *f,
     if (ferror(f) != 0)
         return ZCL_ERR(-5, "Manifest unreadable");
     if (total == 0)
-        return ZCL_ERR(-7, "Manifest empty");
+        return ZCL_ERR(-7, "The release manifest is empty. Choose a complete release manifest file.");
     sha3_256_finalize(&ctx, digest);
     return ZCL_OK;
 }
