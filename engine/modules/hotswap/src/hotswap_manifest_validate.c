@@ -42,7 +42,12 @@ static const char *eligible_probe(const char *source_identity)
 
 bool manifest_text_present(const char *value)
 {
-    return value && value[0] && strnlen(value, 4096) < 4096;
+    if (!value || !value[0])
+        return false;
+    for (size_t i = 1; i < 4096; i++)
+        if (!value[i])
+            return true;
+    return false;
 }
 
 /* Shared rejection for the staged checks below: record the reason in the
@@ -76,7 +81,7 @@ static bool hotswap_manifest_v2_host_contract_ok(
      * every artifact built for a retired host layout fail closed here. */
     if (!manifest_text_present(manifest->provider_id) ||
         strcmp(manifest->provider_id, "native.leaves") != 0) {
-        MANIFEST_REJECT("provider is reload-required or unknown: %s",
+        MANIFEST_REJECT("provider is reload-required or unknown: %.4096s",
                         manifest->provider_id ? manifest->provider_id : "");
     }
     if (manifest->host_abi_version != ZCL_HOTSWAP_HOST_ABI_V4 ||
@@ -109,7 +114,7 @@ static bool hotswap_manifest_v2_build_source_ok(
     *required_probe = manifest_text_present(manifest->source_identity)
         ? eligible_probe(manifest->source_identity) : NULL;
     if (!*required_probe)
-        MANIFEST_REJECT("source is not runtime-eligible: %s",
+        MANIFEST_REJECT("source is not runtime-eligible: %.4096s",
                         manifest->source_identity ? manifest->source_identity : "");
     return true;
 }

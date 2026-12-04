@@ -178,10 +178,37 @@ static struct zcl_hotswap_manifest_v2 valid_leaf_manifest(void)
     };
 }
 
+/* S620: bounded validation must also bound rejection diagnostics. */
+static bool manifest_diagnostic_bounds(void)
+{
+    char text[4096];
+    char why[8192];
+    memset(text, 'x', sizeof(text));
+    struct zcl_hotswap_manifest_v2 manifest = valid_leaf_manifest();
+    manifest.provider_id = text;
+    if (hotswap_manifest_v2_validate(&manifest, why, sizeof(why)) ||
+        strlen(why) != strlen("provider is reload-required or unknown: ") + sizeof(text))
+        return false;
+    manifest = valid_leaf_manifest();
+    manifest.source_identity = text;
+    if (hotswap_manifest_v2_validate(&manifest, why, sizeof(why)) ||
+        strlen(why) != strlen("source is not runtime-eligible: ") + sizeof(text))
+        return false;
+    char sentinel = 'q';
+    if (hotswap_manifest_v2_validate(&manifest, &sentinel, 0) || sentinel != 'q')
+        return false;
+    if (hotswap_manifest_v2_validate(&manifest, NULL, 0))
+        return false;
+    if (hotswap_manifest_v2_validate(&manifest, &sentinel, 1) || sentinel != '\0')
+        return false;
+    return true;
+}
+
 static int test_hotswap_leaf_manifest_v4_contract(void)
 {
     int failures = 0;
     TEST("native.leaves manifest validates against the V4 host contract") {
+        ASSERT(manifest_diagnostic_bounds());
         char why[256];
         struct zcl_hotswap_manifest_v2 manifest = valid_leaf_manifest();
         ASSERT(hotswap_manifest_v2_validate(&manifest, why, sizeof(why)));
