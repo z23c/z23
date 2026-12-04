@@ -207,9 +207,8 @@ static void doc_header(struct doc_rep *r)
 
 static const char *doc_cache_why(void)
 {
-    return "per-TU compile cache around CC (ZCL_USE_CCACHE) — repeat "
-           "build-only/test-fast compiles hit the cache instead of rerunning "
-           "the front-end";
+    return "reuses previous compiler results for unchanged source files "
+           "(ZCL_USE_CCACHE), making repeat builds faster";
 }
 
 static void doc_cache(struct doc_rep *r)
@@ -333,10 +332,11 @@ static void doc_clangd(struct doc_rep *r)
                   "agent-index; ff warns when stale)");
         return;
     }
-    doc_absent(r, "clangd", "no language-server indexing of the tree",
+    doc_absent(r, "clangd", "editor code navigation is not available through clangd",
                "no iteration-time cost — clangd is optional; "
                "cognition/modules/codeindex + `make agent-index` cover "
-               "agent-side navigation. Install only if you want IDE go-to-def");
+               "agent-side navigation. Install clangd if you want your editor "
+               "to jump to symbol definitions");
 }
 
 static void doc_footer(const struct doc_rep *r)

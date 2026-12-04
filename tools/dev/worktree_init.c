@@ -414,11 +414,11 @@ int zcl_worktree_init(const char *worktree)
 {
 #if defined(_WIN32)
     (void)worktree;
-    fprintf(stderr, "worktree-init: unavailable on Windows\n");
+    fprintf(stderr, "worktree-init: unavailable on Windows. Run this setup tool from a supported Unix-like host.\n");
     return 1;
 #else
     if (worktree == NULL || worktree[0] == '\0') {
-        fprintf(stderr, "worktree-init: missing worktree\n");
+        fprintf(stderr, "worktree-init: missing worktree. Provide the path to the worktree you want to set up.\n");
         return 1;
     }
     return wi_body(worktree);

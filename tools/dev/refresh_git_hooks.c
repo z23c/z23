@@ -183,7 +183,9 @@ static int rgh_install(const char *source, const char *root, const char *native,
         return -1;
     if (status != 0) {
         fprintf(stderr,
-                "refresh_git_hooks_if_armed: install failed (non-fatal):\n%s\n",
+                "refresh_git_hooks_if_armed: install failed (non-fatal):\n%s\n"
+                "The Git hook update did not complete; this does not stop the build.\n"
+                "Review the installer output above, then retry with make install-hooks in the target worktree.\n",
                 out);
         return 0;
     }
