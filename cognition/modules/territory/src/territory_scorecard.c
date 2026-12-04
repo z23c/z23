@@ -92,7 +92,7 @@ static bool ts_pathmemo_init(struct ts_pathmemo *m)
     if (!m->slot || !m->entry) {
         free(m->slot); free(m->entry);
         memset(m, 0, sizeof(*m));
-        LOG_FAIL("territory", "path memo (%zu slots)", (size_t)TS_PATHMEMO_SLOTS);
+        LOG_FAIL("territory", "Not enough memory to cache file ownership (%zu slots). Free memory and retry.", (size_t)TS_PATHMEMO_SLOTS);
     }
     return true;
 }
@@ -118,7 +118,7 @@ static bool ts_pathmemo_grow(struct ts_pathmemo *m)
     if (!slot || !entry) {
         free(slot);
         if (entry) m->entry = entry;
-        LOG_FAIL("territory", "path memo growth to %zu", slots);
+        LOG_FAIL("territory", "Not enough memory to expand the file ownership cache to %zu slots. Free memory and retry.", slots);
     }
     m->entry = entry;
     m->cap = cap;

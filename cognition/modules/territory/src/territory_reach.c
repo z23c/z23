@@ -92,13 +92,13 @@ static bool tr_strset_init(struct tr_strset *s, size_t slots)
     memset(s, 0, sizeof(*s));
     s->slots = slots;
     s->slot = zcl_calloc(slots, sizeof(*s->slot), "tr_strset_slots");
-    if (!s->slot) LOG_FAIL("territory", "reach set slot table (%zu)", slots);
+    if (!s->slot) LOG_FAIL("territory", "Not enough memory to track test coverage (%zu slots). Free memory and retry.", slots);
     s->blob_cap = 1 << 20;
     s->blob = zcl_malloc(s->blob_cap, "tr_strset_blob");
     if (!s->blob) {
         free(s->slot);
         memset(s, 0, sizeof(*s));
-        LOG_FAIL("territory", "reach set name arena");
+        LOG_FAIL("territory", "Not enough memory to store test coverage names. Free memory and retry.");
     }
     /* Offset 0 is reserved so a slot can use 0 as "empty". */
     s->blob[0] = '\0';
@@ -110,7 +110,7 @@ static bool tr_strset_grow(struct tr_strset *s)
 {
     size_t slots = s->slots * 2;
     uint32_t *fresh = zcl_calloc(slots, sizeof(*fresh), "tr_strset_regrow");
-    if (!fresh) LOG_FAIL("territory", "reach set regrow to %zu", slots);
+    if (!fresh) LOG_FAIL("territory", "Not enough memory to expand test coverage tracking to %zu slots. Free memory and retry.", slots);
     for (size_t i = 0; i < s->slots; i++) {
         if (!s->slot[i]) continue;
         uint32_t off = s->slot[i] - 1;

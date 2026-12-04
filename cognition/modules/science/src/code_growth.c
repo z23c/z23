@@ -756,17 +756,17 @@ static bool growth_require_git_toplevel(const char *root, char *error,
     if (rc < 0)
         return growth_error(
             error, error_cap,
-            "growth is unavailable: trusted host Git could not be started");
+            "Code growth history is unavailable: trusted host Git could not be started. Check that Git is installed and accessible.");
     if (rc != 0)
         return growth_error(
             error, error_cap,
-            "growth is unavailable: the source root is not a Git work tree");
+            "Code growth history is unavailable: the source root is not a Git work tree. Select a local Git checkout and retry.");
     for (const char *p = prefix; *p; p++)
         if (*p != '\n' && *p != '\r')
             return growth_error(
                 error, error_cap,
-                "growth is unavailable: the source root is not the Git "
-                "toplevel");
+                "Code growth history is unavailable: select the top-level (Git toplevel) "
+                "folder of the Git checkout, then retry.");
     return true;
 }
 
