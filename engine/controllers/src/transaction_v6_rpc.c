@@ -192,7 +192,7 @@ bool transaction_v6_rpc_lookup(const struct transaction *tx, const struct uint25
     struct v6_wire_view view;
     if (!profile || chain_params_get() != profile->chain || uint256_cmp(&tx->hash, requested) ||
         !ironwood_checked_wire(tx, V6_WIRE_LIMIT, &view).ok) {
-        json_set_str(result, "Research transaction identity or wire unavailable");
+        json_set_str(result, "Cannot verify this research transaction on the current chain. Check the transaction ID and research chain configuration, then retry.");
         return false;
     }
     size_t size = 2 * tx->v6_wire.size + 1;
@@ -207,6 +207,6 @@ bool transaction_v6_rpc_lookup(const struct transaction *tx, const struct uint25
         }
         free(hex);
     }
-    if (!ok) json_set_str(result, "Research transaction could not be rendered");
+    if (!ok) json_set_str(result, "Cannot prepare the research transaction response. Check available memory and node logs before retrying.");
     return ok;
 }

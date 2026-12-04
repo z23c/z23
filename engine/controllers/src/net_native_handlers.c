@@ -108,7 +108,7 @@ static char *net_native_oom(struct zcl_native_body_err *err, size_t cap,
                             const char *what)
 {
     err->status = ZCL_NATIVE_BODY_INTERNAL;
-    snprintf(err->message, sizeof(err->message), "malloc failed for %s", what);
+    snprintf(err->message, sizeof(err->message), "Not enough memory for %s. Free memory and retry.", what);
     if (cap > 0)
         LOG_NULL("native.net", "malloc failed for %s (%zu bytes)", what, cap);
     LOG_NULL("native.net", "malloc failed for %s", what);

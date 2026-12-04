@@ -117,7 +117,7 @@ bool rpc_waitforheight(const struct json_value *params, bool help,
         return true;
     }
     if (!ctx->main_state) {
-        json_set_str(result, "Not initialized");
+        json_set_str(result, "Chain state is not ready. Wait for node initialization to finish, then retry waitforheight.");
         LOG_FAIL("blockchain", "waitforheight: main_state not initialized");
         return true;
     }
