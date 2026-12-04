@@ -623,18 +623,22 @@ static enum vcs_package_release_error release_read_string(
     uint16_t len = 0;
     if (!zcl_codec_read_u16le(reader, &len))
         LOG_RETURN(VCS_PACKAGE_RELEASE_ERR_WIRE_TRUNCATED, "vcs.release",
-                   "release wire truncated at %s length", what);
+                   "The release data ends before the %s length. "
+                   "Obtain a fresh release from the publisher.", what);
     if (len > max_len || (size_t)len + 1u > out_capacity ||
         zcl_codec_reader_remaining(reader) < len)
         LOG_RETURN(VCS_PACKAGE_RELEASE_ERR_WIRE_TRUNCATED, "vcs.release",
-                   "release wire truncated/oversize %s", what);
+                   "The release field %s is incomplete or too long. "
+                   "Obtain a fresh release from the publisher.", what);
     if (!zcl_codec_read_bytes(reader, out, len))
         LOG_RETURN(VCS_PACKAGE_RELEASE_ERR_WIRE_TRUNCATED, "vcs.release",
-                   "release wire truncated at %s", what);
+                   "The release data ends before the %s field is complete. "
+                   "Obtain a fresh release from the publisher.", what);
     out[len] = '\0';
     if (strnlen(out, len) != len)
         LOG_RETURN(nul_error, "vcs.release",
-                   "release wire embedded NUL in %s", what);
+                   "The release field %s contains an embedded NUL (zero byte). "
+                   "Ask the publisher to recreate the release.", what);
     return VCS_PACKAGE_RELEASE_OK;
 }
 

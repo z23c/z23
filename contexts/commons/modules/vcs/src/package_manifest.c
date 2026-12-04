@@ -613,13 +613,17 @@ bool vcs_package_verify_chunk(const struct vcs_package_file *file,
     size_t expected = remaining > VCS_PACKAGE_CHUNK_BYTES ?
         VCS_PACKAGE_CHUNK_BYTES : (size_t)remaining;
     if (chunk_len != expected)
-        LOG_FAIL("vcs.package", "package chunk length mismatch");
+        LOG_FAIL("vcs.package",
+                 "The package chunk has the wrong size. "
+                 "Obtain a fresh copy of the package and try again.");
     uint8_t actual[32];
     if (!vcs_package_chunk_hash(chunk, chunk_len, actual))
         return false;
     if (!package_hash_equal(actual, file->chunk_hashes +
                             (size_t)chunk_index * 32u))
-        LOG_FAIL("vcs.package", "package chunk hash mismatch");
+        LOG_FAIL("vcs.package",
+                 "The package chunk does not match its expected hash. "
+                 "Obtain a fresh copy from a trusted source and try again.");
     return true;
 }
 

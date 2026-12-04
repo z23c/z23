@@ -398,14 +398,16 @@ static DIR *publish_open_releases(const char *path, bool *missing_out)
         return NULL;
     }
     if (probe != PLATFORM_DIRECTORY_PROBE_OK) {
-        LOG_ERROR(PUBLISH_LOG, "releases directory is linked or unreadable: %s",
+        LOG_ERROR(PUBLISH_LOG, "The releases directory is linked or unreadable: %s. "
+                  "Use a real directory with read access.",
                   path);
         return NULL;
     }
     DIR *d = opendir(path);
     if (d)
         return d;
-    LOG_ERROR(PUBLISH_LOG, "cannot open releases directory %s: %s", path,
+    LOG_ERROR(PUBLISH_LOG, "Could not open the releases directory %s: %s. "
+              "Check that the directory is readable and try again.", path,
               strerror(errno));
     return NULL;
 #else
@@ -415,7 +417,8 @@ static DIR *publish_open_releases(const char *path, bool *missing_out)
             *missing_out = true;
             return NULL;
         }
-        LOG_ERROR(PUBLISH_LOG, "cannot open releases directory %s: %s", path,
+        LOG_ERROR(PUBLISH_LOG, "Could not open the releases directory %s: %s. "
+                  "Check that the directory is readable and try again.", path,
                   strerror(errno));
         return NULL;
     }
@@ -424,7 +427,8 @@ static DIR *publish_open_releases(const char *path, bool *missing_out)
         return d;
     int saved_errno = errno;
     close(fd);
-    LOG_ERROR(PUBLISH_LOG, "cannot open releases directory %s: %s", path,
+    LOG_ERROR(PUBLISH_LOG, "Could not open the releases directory %s: %s. "
+              "Check that the directory is readable and try again.", path,
               strerror(saved_errno));
     return NULL;
 #endif
