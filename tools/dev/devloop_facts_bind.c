@@ -85,7 +85,7 @@ static bool fb_files_cb(void *ctx, const struct vcs_semantic_fields_v1 *f)
     char path[4096];
     uint8_t now[32];
     if (f->ntext < 1 || f->nnum < 1 || f->ndigest < 1)
-        return fb_fail(c, "after-stale", "a FILES record is malformed");
+        return fb_fail(c, "after-stale", "a FILES record is malformed; rebuild to refresh the dependency manifest");
     if (f->num[0] == VCS_SEMANTIC_ORIGIN_V1_MAIN)
         return true;
     if (!fb_host_path(c, f->text[0], f->text_len[0], NULL, 0, path,
@@ -104,10 +104,10 @@ static bool fb_absent_cb(void *ctx, const char *dir, size_t dir_len,
     struct stat st;
     if (dir == NULL)
         return fb_fail(c, "lookup-unbound",
-                       "the lookup of %.*s makes no negative claim",
+                       "the lookup of %.*s has no record of absent include paths; use a full rebuild to check dependencies",
                        (int)name_len, name);
     if (!fb_host_path(c, dir, dir_len, name, name_len, path, sizeof(path)))
-        return fb_fail(c, "after-stale", "a probe path is too long");
+        return fb_fail(c, "after-stale", "a dependency check path is too long; use a shorter checkout or include path and rebuild");
     if (stat(path, &st) == 0)
         return fb_fail(c, "after-stale", "%.*s%s%.*s now exists",
                        (int)dir_len, dir, name ? "/" : "",
@@ -128,7 +128,7 @@ bool zcl_devloop_facts_bind_after(const char *root,
               vcs_semantic_absent_v1_each(tu->after, tu->after_len,
                                           fb_absent_cb, &c);
     if (!ok && c.reason == NULL)
-        (void)fb_fail(&c, "after-stale", "cannot read the after manifest of %s",
+        (void)fb_fail(&c, "after-stale", "cannot read the updated dependency manifest for %s; rebuild to refresh it",
                       tu->source);
     *reason = c.reason;
     return ok;

@@ -89,7 +89,7 @@ bool fxc_seed_add(struct fxc *c, const struct fxi *x, size_t e)
     s = &c->seeds[c->nseeds++];
     memset(s, 0, sizeof(*s));
     if (strlen(name) >= sizeof(s->name))
-        fxc_refuse(c, "seed-unresolved", "a seed name is too long", id);
+        fxc_refuse(c, "seed-unresolved", "a function name is too long to select focused checks; use the full test set for", id);
     (void)snprintf(s->name, sizeof(s->name), "%s", name);
     if (strlen(id) < sizeof(s->id))
         memcpy(s->id, id, strlen(id) + 1);

@@ -418,15 +418,15 @@ static int rc_verify(const char *archive)
     if (!rc_regular(archive))
         return rc_err_path("archive not found: ", archive);
     if (rc_side_paths(archive, sha3, sizeof sha3, sig, sizeof sig) != 0)
-        return rc_error("archive path is too long");
+        return rc_error("archive path is too long; move the archive and its verification files to a shorter path, then retry");
     if (!rc_regular(sha3))
         return rc_err_path("required SHA3 manifest missing: ", sha3);
     if (!rc_regular(sig))
         return rc_err_path("required detached signature missing: ", sig);
     if (!rc_on_path("openssl"))
-        return rc_error("openssl is required");
+        return rc_error("openssl is required; install OpenSSL and make sure openssl is on PATH, then retry --verify");
     if (!rc_on_path("gpg"))
-        return rc_error("gpg is required");
+        return rc_error("gpg is required; install GnuPG and make sure gpg is on PATH, then retry --verify");
     if (rc_manifest_hex(sha3, expect, sizeof expect) != 0)
         return rc_err_path("malformed SHA3 manifest: ", sha3);
     status = rc_openssl_digest(archive, actual, sizeof actual);
