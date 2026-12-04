@@ -114,10 +114,10 @@ static bool tg_has_phrase(const char *text)
 const char *tg_wallet_secret_refusal(const char *text)
 {
     if (tg_sapling_text(text))
-        return "text mentions a Sapling spending or viewing key";
+        return "text mentions a Sapling spending or viewing key. Remove the key before sending.";
     if (tg_has_base58_secret(text))
-        return "text contains an extended key or WIF private key";
+        return "text contains an extended key or WIF private key. Remove the key before sending.";
     if (tg_has_phrase(text))
-        return "text contains a BIP-39 recovery phrase";
+        return "text contains a BIP-39 recovery phrase. Remove the recovery phrase before sending.";
     return NULL;
 }

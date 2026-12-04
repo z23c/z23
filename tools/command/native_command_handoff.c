@@ -140,7 +140,7 @@ static void nc_handoff_exec(int fd, const char *path)
     char **args = zcl_calloc((size_t)g_handoff_argc + 1, sizeof(*args),
                              "handoff_argv");
     if (!args) {
-        fprintf(stderr, "z23: cannot hand off to %s: out of memory\n", path);
+        fprintf(stderr, "z23: cannot hand off to %s: out of memory. Close unused applications, then try again.\n", path);
         return;
     }
     args[0] = (char *)path;
@@ -149,7 +149,7 @@ static void nc_handoff_exec(int fd, const char *path)
     (void)setenv(NC_HANDOFF_GUARD, "1", 1);
     (void)fflush(NULL);
     (void)platform_execve_fd(fd, args, environ);
-    fprintf(stderr, "z23: cannot hand off to %s: %s\n", path, strerror(errno));
+    fprintf(stderr, "z23: cannot hand off to %s: %s. Check that z23-dev is installed and can run on this system.\n", path, strerror(errno));
     (void)unsetenv(NC_HANDOFF_GUARD);
     free(args);
 }

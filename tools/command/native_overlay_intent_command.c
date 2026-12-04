@@ -128,7 +128,7 @@ static void noic_format_refusal_message(char *message, size_t size,
                                         const char *error)
 {
     snprintf(message, size, "%s",
-             error && error[0] ? error : "overlay intent reported an error");
+             error && error[0] ? error : "overlay intent reported an error. The node could not complete this request. Check the node's status for details.");
 }
 
 static const char *noic_expected_status(bool confirm)
