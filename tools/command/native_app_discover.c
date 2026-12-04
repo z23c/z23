@@ -33,7 +33,7 @@ static void ad_rebuild_status(struct zcl_command_reply *reply, const char *statu
 {
     if (!json_push_kv_str(&reply->data, "rebuild_report", status))
         zcl_package_copy_fail(reply, "REBUILD_RESULT_UNAVAILABLE", true,
-            "the received copy remains; the report outcome could not be retained", "app.library");
+            "Your received copy is still available. The report result could not be saved. Check My Apps before trying again.", "app.library");
 }
 static bool ad_comparison(struct app_confirm *v, bool available, size_t count)
 {

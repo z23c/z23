@@ -260,7 +260,7 @@ static bool bs_broker_scan(const char *root, const char *part, uid_t uid,
 static bool bs_broker_coverage(struct json_value *out, const struct bs_broker_view *v, bool ok)
 {
     const char *coverage = !ok || v->unknown ? "unknown" : v->omitted ? "partial" : "observed";
-    return json_push_kv_str(out, "observation", "unlocked; transitions may race") &&
+    return json_push_kv_str(out, "observation", "Jobs may change while this status is read. Check again for an updated view.") &&
         json_push_kv_str(out, "broker_coverage", coverage) &&
         json_push_kv_int(out, "broker_displayed", (int64_t)v->displayed) &&
         json_push_kv_int(out, "broker_omitted", (int64_t)v->omitted) &&

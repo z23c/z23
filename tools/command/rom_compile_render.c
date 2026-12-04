@@ -305,7 +305,7 @@ void rom_compile_render_ascii(const struct json_value *state, char *out,
         return;
     out[0] = '\0';
     if (!state || state->type != JSON_OBJ) {
-        snprintf(out, cap, "rom_compile: no state body\n");
+        snprintf(out, cap, "ROM compile status is unavailable. Check the node connection and try again.\n");
         return;
     }
 
@@ -314,7 +314,7 @@ void rom_compile_render_ascii(const struct json_value *state, char *out,
     if (fold && fold->type == JSON_OBJ)
         rcr_progress_bar(fold, out, cap, &len);
     else
-        rcr_append(out, cap, &len, "ROM compile — no fold section\n");
+        rcr_append(out, cap, &len, "ROM compile progress is unavailable. Check again for an updated status.\n");
     rcr_stage_bars(state, out, cap, &len);
     rcr_rom_pipeline(state, out, cap, &len);
     rcr_layer_ladder(state, out, cap, &len);
