@@ -644,7 +644,7 @@ static bool inv_scan_one(struct inv_scan *s, int i, struct sha3_256_ctx *sha)
     char *src = NULL;
     size_t len = 0;
     if (!inv_read_stable(s, i, &src, &len))
-        LOG_FAIL("codeindex.inventory", "stable read failed: %s", s->paths[i].path);
+        LOG_FAIL("codeindex.inventory", "Could not read an unchanged copy of %s; check file access and retry when edits have finished.", s->paths[i].path);
     sha3_256_write(sha, (const unsigned char *)s->paths[i].path,
                    strlen(s->paths[i].path) + 1);
     inv_sha_u64(sha, (uint64_t)len);
@@ -659,7 +659,7 @@ static bool inv_scan_one(struct inv_scan *s, int i, struct sha3_256_ctx *sha)
                                 inv_symbol_cb, inv_ref_cb, &env, purpose);
     if (!scanned) {
         free(src);
-        LOG_FAIL("codeindex.inventory", "scanner setup failed: %s", s->paths[i].path);
+        LOG_FAIL("codeindex.inventory", "Could not prepare the source scan for %s; check available memory and retry.", s->paths[i].path);
     }
     if (s->failed || !inv_file_push(s, i, purpose)) {
         free(src);

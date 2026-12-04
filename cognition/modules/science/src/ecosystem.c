@@ -228,7 +228,7 @@ static void eco_collect_growth_if_requested(
         out->growth_present = false;
         if (!out->growth_error[0])
             (void)snprintf(out->growth_error, sizeof(out->growth_error),
-                           "Git growth reconstruction failed");
+                           "Could not build growth history from Git; check that this checkout's Git history is readable.");
     }
 }
 
@@ -311,7 +311,7 @@ void science_ecosystem_bind_growth(
         out->growth_present = false;
         if (!out->growth_error[0])
             (void)snprintf(out->growth_error, sizeof(out->growth_error),
-                           "growth history is empty");
+                           "No growth history is available; collect Git growth history before viewing this chart.");
         return;
     }
     out->growth_present = true;

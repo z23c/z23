@@ -40,7 +40,7 @@ void agent_collect_optional_status(struct json_value *out,
         json_push_kv_bool(out, "collector_deferred", rc != 0);
         if (rc != 0)
             json_push_kv_str(out, "collector_blocker",
-                "collector returned typed output but did not complete successfully");
+                "The status check returned a report but did not finish successfully; review the report for details.");
         return;
     }
     json_free(&parsed);
@@ -52,7 +52,7 @@ void agent_collect_optional_status(struct json_value *out,
     json_push_kv_bool(out, "collector_complete", false);
     json_push_kv_bool(out, "collector_deferred", true);
     json_push_kv_str(out, "collector_blocker",
-                     "bounded collector failed or returned invalid typed output");
+                     "The status check could not run or returned a report Z23 could not read.");
     json_push_kv_str(out, "agent_next_action",
-                     "run the corresponding make target from the repository");
+                     "Run collector_command from the repository directory to see the status check's details.");
 }
