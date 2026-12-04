@@ -711,7 +711,12 @@ static bool fe_pin_gate(const uint8_t fp[FLEET_ENROL_PUBKEY_BYTES],
  *                         between the record and the head lands here; only
  *                         the same head again (digest) or a higher sequence
  *                         repairs it, so an older valid head cannot roll
- *                         back a corrupted one. */
+ *                         back a corrupted one.
+ *
+ * A failed step is not a crash. When the record has moved and the head has
+ * not, the record is put back before the import reports its refusal, so a
+ * box that cannot write the head keeps the pair it held. Only a crash, or a
+ * put-back that fails itself, leaves the torn pair above. */
 
 #define FLEET_HWM_LEAF "roster.head.seq"
 
@@ -1052,30 +1057,90 @@ static bool fe_test_crash(void) { return fleet_enrol_test_crash_before_head; }
 static bool fe_test_crash(void) { return false; }
 #endif
 
-/* Pin, then the record for the new head, then the head. Anything changed
- * before a later step fails is reported as the named partial state. */
+/* The sequence record exactly as it stands before an import moves it, so a
+ * failed import can put the same record back. */
+struct fe_hwm_kept {
+    enum fe_read state;        /* OK: `text` is the record; ABSENT: none */
+    char text[256];
+    size_t len;
+};
+
+static void fe_hwm_keep(struct fe_hwm_kept *kept)
+{
+    kept->state = fe_read_strict(FLEET_HWM_LEAF, kept->text,
+                                 sizeof(kept->text), &kept->len);
+}
+
+/* Put `kept` back over the sequence record after the head it was replaced
+ * for failed to land. True when the record on disk is `kept` again: its
+ * leaf moved back (the directory flush may then have failed) or, there
+ * having been none, it is gone. False when the record cannot be restored
+ * and the box stays torn. */
+static bool fe_hwm_put_back(const struct fe_hwm_kept *kept)
+{
+    char path[FLEET_ENROL_PATH_MAX];
+    bool moved = false;
+    if (kept->state == FE_READ_OK)
+        return fe_replace_leaf(FLEET_HWM_LEAF, kept->text, kept->len,
+                               FLEET_ENROL_WHY_ROSTER_UNWRITABLE, &moved,
+                               NULL) || moved;
+    if (kept->state != FE_READ_ABSENT ||
+        !fleet_enrol_state_path(FLEET_HWM_LEAF, path, sizeof(path)))
+        return false;
+    if (!platform_private_file_unlink_missing_ok(path))
+        return false;
+    (void)fe_dir_flush(path);
+    return true;
+}
+
+/* The record for the new head, then the head. `record_moved` and
+ * `head_moved` say which leaves are still changed from what they were.
+ *
+ * The record moving and the head not is the one failed step that can be
+ * undone: the record is put back and the box keeps the head it kept. A
+ * crash (which runs no code) and a put-back that fails itself leave the
+ * torn pair, which admits nobody until the same head or a higher one is
+ * imported. */
+static bool fe_head_pair_store(const char *line,
+                               const struct fleet_head *head,
+                               bool *record_moved, bool *head_moved,
+                               bool *replaced, const char **why)
+{
+    struct fe_hwm m;
+    struct fe_hwm_kept kept;
+    bool ok;
+    fe_hwm_keep(&kept);
+    memcpy(m.op, head->operator_pubkey, sizeof(m.op));
+    m.seq = head->seq;
+    fe_head_digest(line, m.digest);
+    ok = fe_hwm_write(&m, record_moved, why);
+    if (ok && fe_test_crash()) {
+        fe_why(why, FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
+        ok = false;
+    }
+    if (ok)
+        ok = fe_replace_leaf(FLEET_HEAD_LEAF, line, strlen(line),
+                             FLEET_ENROL_WHY_ROSTER_UNWRITABLE, head_moved,
+                             why);
+    *replaced = ok;
+    if (!ok && *record_moved && !*head_moved && !fe_test_crash() &&
+        fe_hwm_put_back(&kept))
+        *record_moved = false;
+    return ok;
+}
+
+/* Pin, then the record for the new head, then the head. Anything still
+ * changed when a later step fails is reported as the named partial state. */
 static bool fe_head_commit(const char *line, const struct fleet_head *head,
                            bool pin, bool store, bool *replaced,
                            const char **why)
 {
-    struct fe_hwm m;
-    bool changed = false;
-    bool ok = !pin || fe_pin_write(head->operator_pubkey, &changed, why);
-    if (ok && store) {
-        memcpy(m.op, head->operator_pubkey, sizeof(m.op));
-        m.seq = head->seq;
-        fe_head_digest(line, m.digest);
-        ok = fe_hwm_write(&m, &changed, why);
-        if (ok && fe_test_crash()) {
-            fe_why(why, FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
-            ok = false;
-        }
-        ok = ok && fe_replace_leaf(FLEET_HEAD_LEAF, line, strlen(line),
-                                   FLEET_ENROL_WHY_ROSTER_UNWRITABLE, &changed,
-                                   why);
-        *replaced = ok;
-    }
-    if (!ok && changed)
+    bool pin_moved = false, record_moved = false, head_moved = false;
+    bool ok = !pin || fe_pin_write(head->operator_pubkey, &pin_moved, why);
+    if (ok && store)
+        ok = fe_head_pair_store(line, head, &record_moved, &head_moved,
+                                replaced, why);
+    if (!ok && (pin_moved || record_moved || head_moved))
         fe_why(why, FLEET_ENROL_WHY_IMPORT_PARTIAL);
     return ok;
 }

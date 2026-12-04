@@ -40,6 +40,7 @@
 #include "models/mesh_pairing.h"
 #include "net/acme_b64url.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <sqlite3.h>
@@ -3059,6 +3060,127 @@ static bool fe_put_leaf(const char *leaf, const char *text)
     return fclose(f) == 0 && ok;
 }
 
+/* One sealed head under the manager (seed, pub) at `seq`, revoking the boxes
+ * keyed by `box_bytes` (`n` of them). */
+static bool fe_head_mint_as(uint64_t seq, const uint8_t seed[32],
+                            const uint8_t pub[32], const uint8_t *box_bytes,
+                            size_t n, char *out, size_t cap)
+{
+    uint8_t keys[FLEET_ENROL_HEAD_REVOKED_MAX][32], kseed[32];
+    const char *why = NULL;
+    for (size_t i = 0; i < n; ++i)
+        fe_key(box_bytes[i], kseed, keys[i]);
+    return fleet_head_mint(seq, FE_NOW, n ? &keys[0][0] : NULL, n, seed, pub,
+                           out, cap, &why);
+}
+
+/* The exact bytes of one state leaf: false when it is missing, unreadable,
+ * or too large for `out`. */
+static bool fe_leaf_bytes(const char *leaf, char *out, size_t cap, size_t *len)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    size_t n;
+    bool whole;
+    if (!fleet_enrol_state_path(leaf, path, sizeof(path)))
+        return false;
+    f = fopen(path, "rb");
+    if (!f)
+        return false;
+    n = fread(out, 1, cap - 1u, f);
+    whole = !ferror(f) && feof(f);
+    if (fclose(f) != 0)
+        whole = false;
+    *len = whole ? n : 0;
+    out[*len] = '\0';
+    return whole;
+}
+
+/* How many staged copies (".stage" entries) sit in the fleet state directory:
+ * what a leaf replacement leaves behind only when it failed to clean up. */
+static bool fe_stage_count(size_t *count)
+{
+    char path[PATH_MAX];
+    char *slash;
+    DIR *dir;
+    struct dirent *entry;
+    *count = 0;
+    if (!fleet_enrol_state_path("roster.head", path, sizeof(path)))
+        return false;
+    slash = strrchr(path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+    dir = opendir(path);
+    if (!dir)
+        return false;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *dot = strrchr(entry->d_name, '.');
+        if (dot && strcmp(dot, ".stage") == 0)
+            (*count)++;
+    }
+    (void)closedir(dir);
+    return true;
+}
+
+/* Park a directory where a leaf is staged: the staged write of that one leaf
+ * then fails, as on a full or read-only disk, while every other leaf still
+ * writes. */
+static bool fe_stage_block(const char *leaf)
+{
+    char path[PATH_MAX], stage[PATH_MAX + 8];
+    int n;
+    if (!fleet_enrol_state_path(leaf, path, sizeof(path)))
+        return false;
+    n = snprintf(stage, sizeof(stage), "%s.stage", path);
+    (void)rmdir(stage);
+    return n > 0 && mkdir(stage, 0700) == 0;
+}
+
+static bool fe_stage_unblock(const char *leaf)
+{
+    char path[PATH_MAX], stage[PATH_MAX + 8];
+    if (!fleet_enrol_state_path(leaf, path, sizeof(path)))
+        return false;
+    (void)snprintf(stage, sizeof(stage), "%s.stage", path);
+    return rmdir(stage) == 0;
+}
+
+/* The head and the record fleet_head_load trusts, exactly as read before:
+ * `seq` is held, both leaves' bytes are unchanged, and no staged copy is
+ * left beside them. */
+static bool fe_pair_kept(const uint8_t pub[32], uint64_t seq,
+                         const char *record, size_t record_len,
+                         const char *head, size_t head_len)
+{
+    static struct fleet_head held;
+    static char now[FLEET_ENROL_HEAD_TEXT_MAX + 4];
+    static char now_record[256];
+    size_t len = 0, staged = 1;
+    if (fleet_head_load(pub, &held, NULL) != FLEET_HEAD_OK ||
+        held.seq != seq) {
+        printf("  the box does not hold the head at sequence %llu\n",
+               (unsigned long long)seq);
+        return false;
+    }
+    if (!fe_leaf_bytes("roster.head.seq", now_record, sizeof(now_record),
+                       &len) ||
+        len != record_len || memcmp(now_record, record, len) != 0) {
+        printf("  the sequence record is not the one read before\n");
+        return false;
+    }
+    if (!fe_leaf_bytes("roster.head", now, sizeof(now), &len) ||
+        len != head_len || memcmp(now, head, len) != 0) {
+        printf("  the head is not the one read before\n");
+        return false;
+    }
+    if (!fe_stage_count(&staged) || staged != 0) {
+        printf("  %zu staged file(s) left beside the head\n", staged);
+        return false;
+    }
+    return true;
+}
+
 static int test_fe_head_codec(void)
 {
     int failures = 0;
@@ -3404,6 +3526,177 @@ static int test_fe_import_partial_is_honest(void)
         ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_IMPORT_PARTIAL);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+/* ── the head and its record move together or not at all ────────────────── */
+
+static int test_fe_head_pair_failed_write(void)
+{
+    int failures = 0;
+    TEST("fleet head import: a staged write that fails is a refusal, never a "
+         "log line answered as success — blocked at the sequence record, "
+         "nothing moves; blocked at the head after the record moved, the "
+         "record is put back — so the box keeps the head and the record it "
+         "held, byte for byte, with no staged file left, and the same import "
+         "goes through once the disk writes again") {
+        static char h5[FLEET_ENROL_HEAD_TEXT_MAX];
+        static char h6[FLEET_ENROL_HEAD_TEXT_MAX];
+        static struct fleet_head out, held;
+        static char before_head[FLEET_ENROL_HEAD_TEXT_MAX + 4];
+        static char before_record[256];
+        char body[FLEET_ENROL_HEAD_TEXT_MAX + 32];
+        struct zcl_command_reply reply;
+        uint8_t seed[32], pub[32];
+        const uint8_t dev[1] = { 0x72 }, both[2] = { 0x72, 0x76 };
+        const char *why = NULL;
+        size_t head_len = 0, record_len = 0;
+        bool replaced = false;
+        fe_isolate("head-pair-write");
+        ASSERT(fe_manager_key(seed, pub));
+        ASSERT(fe_head_mint_as(5, seed, pub, dev, 1, h5, sizeof(h5)));
+        ASSERT(fe_head_mint_as(6, seed, pub, both, 2, h6, sizeof(h6)));
+        ASSERT(fleet_head_import(h5, pub, false, &out, &replaced, &why));
+        ASSERT(fe_leaf_bytes("roster.head.seq", before_record,
+                             sizeof(before_record), &record_len));
+        ASSERT(fe_leaf_bytes("roster.head", before_head, sizeof(before_head),
+                             &head_len));
+
+        /* The record cannot be staged: it does not move, so nothing does. */
+        ASSERT(fe_stage_block("roster.head.seq"));
+        replaced = true;
+        why = NULL;
+        ASSERT(!fleet_head_import(h6, pub, false, &out, &replaced, &why));
+        ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
+        ASSERT(!replaced);
+        ASSERT(fe_stage_unblock("roster.head.seq"));
+        ASSERT(fe_pair_kept(pub, 5, before_record, record_len, before_head,
+                            head_len));
+
+        /* The record moves for sequence 6; the head then cannot be staged. */
+        ASSERT(fe_stage_block("roster.head"));
+        replaced = true;
+        why = NULL;
+        ASSERT(!fleet_head_import(h6, pub, false, &out, &replaced, &why));
+        ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
+        ASSERT(!replaced);
+        /* Through the shipped leaf: a refusal that says nothing was mutated,
+         * and is right. */
+        (void)snprintf(body, sizeof(body), "{\"line\":\"%s\"}", h6);
+        ASSERT(fe_leaf_call("fleet.import", "zcl.fleet.import.v1", body,
+                            &reply));
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(fe_s(reply.error.evidence),
+                      FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
+        ASSERT(!reply.error.mutated);
+        zcl_command_reply_free(&reply);
+        ASSERT(fe_stage_unblock("roster.head"));
+        ASSERT(fe_pair_kept(pub, 5, before_record, record_len, before_head,
+                            head_len));
+
+        /* The refused import goes through once the disk writes again. */
+        ASSERT(fleet_head_import(h6, pub, false, &out, &replaced, &why));
+        ASSERT(replaced);
+        ASSERT_EQ(fleet_head_load(pub, &held, &why), FLEET_HEAD_OK);
+        ASSERT_EQ(held.seq, (uint64_t)6);
+        PASS();
+    } _test_next:;
+    (void)fe_stage_unblock("roster.head.seq");
+    (void)fe_stage_unblock("roster.head");
+    return failures;
+}
+
+static int test_fe_head_pair_failed_flush(void)
+{
+    int failures = 0;
+    TEST("fleet head import: when the directory flush fails just after the "
+         "sequence record is renamed into place, the import is refused and "
+         "the record is put back, so the box keeps the head it held rather "
+         "than a record vouching for a head that never landed") {
+        static char h5[FLEET_ENROL_HEAD_TEXT_MAX];
+        static char h6[FLEET_ENROL_HEAD_TEXT_MAX];
+        static struct fleet_head out, held;
+        static char before_head[FLEET_ENROL_HEAD_TEXT_MAX + 4];
+        static char before_record[256];
+        uint8_t seed[32], pub[32];
+        const uint8_t dev[1] = { 0x72 }, both[2] = { 0x72, 0x76 };
+        const char *why = NULL;
+        size_t head_len = 0, record_len = 0;
+        bool replaced = false;
+        fe_isolate("head-pair-flush");
+        ASSERT(fe_manager_key(seed, pub));
+        ASSERT(fe_head_mint_as(5, seed, pub, dev, 1, h5, sizeof(h5)));
+        ASSERT(fe_head_mint_as(6, seed, pub, both, 2, h6, sizeof(h6)));
+        ASSERT(fleet_head_import(h5, pub, false, &out, &replaced, &why));
+        ASSERT(fe_leaf_bytes("roster.head.seq", before_record,
+                             sizeof(before_record), &record_len));
+        ASSERT(fe_leaf_bytes("roster.head", before_head, sizeof(before_head),
+                             &head_len));
+
+        fleet_enrol_test_fail_dir_flush = true;
+        replaced = true;
+        why = NULL;
+        ASSERT(!fleet_head_import(h6, pub, false, &out, &replaced, &why));
+        fleet_enrol_test_fail_dir_flush = false;
+        ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
+        ASSERT(!replaced);
+        ASSERT(fe_pair_kept(pub, 5, before_record, record_len, before_head,
+                            head_len));
+
+        /* What was refused is the flush, not the head: it lands cleanly. */
+        ASSERT(fleet_head_import(h6, pub, false, &out, &replaced, &why));
+        ASSERT(replaced);
+        ASSERT_EQ(fleet_head_load(pub, &held, &why), FLEET_HEAD_OK);
+        ASSERT_EQ(held.seq, (uint64_t)6);
+        PASS();
+    } _test_next:;
+    fleet_enrol_test_fail_dir_flush = false;
+    return failures;
+}
+
+static int test_fe_head_pair_failed_first_write(void)
+{
+    int failures = 0;
+    TEST("fleet head import: on a box that holds no head, a first head whose "
+         "staged write fails leaves no sequence record behind it — the box "
+         "is as it was, with no head and no staged file — and that head is "
+         "imported once the disk writes again") {
+        static char h1[FLEET_ENROL_HEAD_TEXT_MAX];
+        static struct fleet_head out;
+        char row[FLEET_ENROL_MACHINE_TEXT_MAX], path[PATH_MAX];
+        struct fleet_machine machine;
+        uint8_t seed[32], pub[32];
+        const uint8_t dev[1] = { 0x72 };
+        const char *why = NULL;
+        size_t staged = 1;
+        bool replaced = false, appended = false;
+        fe_isolate("head-pair-first");
+        ASSERT(fe_manager_key(seed, pub));
+        ASSERT(fe_manager_row("studio", 0x73, seed, pub,
+                              FLEET_ENROL_PORT_FIRST, row, sizeof(row)));
+        ASSERT(fleet_roster_import(row, pub, &machine, &appended, &why));
+        ASSERT(appended);
+        ASSERT_EQ(fleet_head_load(pub, &out, &why), FLEET_HEAD_ABSENT);
+        ASSERT(fe_head_mint_as(1, seed, pub, dev, 1, h1, sizeof(h1)));
+
+        ASSERT(fe_stage_block("roster.head"));
+        replaced = true;
+        ASSERT(!fleet_head_import(h1, pub, false, &out, &replaced, &why));
+        ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_ROSTER_UNWRITABLE);
+        ASSERT(!replaced);
+        ASSERT(fe_stage_unblock("roster.head"));
+        ASSERT(fleet_enrol_state_path("roster.head.seq", path, sizeof(path)));
+        ASSERT(access(path, F_OK) != 0);
+        ASSERT_EQ(fleet_head_load(pub, &out, &why), FLEET_HEAD_ABSENT);
+        ASSERT(fe_stage_count(&staged));
+        ASSERT_EQ(staged, (size_t)0);
+        ASSERT(fleet_head_import(h1, pub, false, &out, &replaced, &why));
+        ASSERT(replaced);
+        ASSERT_EQ(fleet_head_load(pub, &out, &why), FLEET_HEAD_OK);
+        ASSERT_EQ(out.seq, (uint64_t)1);
+        PASS();
+    } _test_next:;
+    (void)fe_stage_unblock("roster.head");
     return failures;
 }
 
@@ -5090,6 +5383,9 @@ int test_fleet_enrol(void)
     failures += test_fe_head_corrupt_no_rollback();
     failures += test_fe_head_torn_crash();
     failures += test_fe_import_partial_is_honest();
+    failures += test_fe_head_pair_failed_write();
+    failures += test_fe_head_pair_failed_flush();
+    failures += test_fe_head_pair_failed_first_write();
     failures += test_fe_head_revokes_signer();
     failures += test_fe_head_floor_integrity();
     failures += test_fe_head_sequence_decimal();
