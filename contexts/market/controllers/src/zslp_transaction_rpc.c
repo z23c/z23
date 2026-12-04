@@ -67,7 +67,9 @@ static bool zslp_tx_rpc_transfer_request(const struct json_value *params,
     r->recipient_addr = json_get_str(json_at(params, 1));
     r->amount = 0;
     if (!zslp_tx_rpc_units(json_at(params, 2), &r->amount)) {
-        json_set_str(result, "units must be an unsigned decimal string");
+        json_set_str(result, "Enter units as a positive whole number in quotes, "
+                             "such as \"100\". Use digits only, without a sign "
+                             "or decimal point.");
         LOG_FAIL("zslp.txrpc", "invalid transfer units");
     }
     r->strict_chain_addr = true;
@@ -101,7 +103,9 @@ static bool rpc_zslp_createtoken_tx(const struct json_value *params,
     }
     uint64_t supply = 0;
     if (!zslp_tx_rpc_units(json_at(params, 3), &supply)) {
-        json_set_str(result, "supply must be an unsigned decimal string");
+        json_set_str(result, "Enter the initial supply as a positive whole "
+                             "number in quotes, such as \"100\". Use digits "
+                             "only, without a sign or decimal point.");
         LOG_FAIL("zslp.txrpc", "invalid genesis supply");
     }
     struct zslp_token_create_request req = {
@@ -186,7 +190,9 @@ static bool rpc_zslp_burn_tx(const struct json_value *params, bool help,
     const char *token_id = json_get_str(json_at(params, 0));
     uint64_t units = 0;
     if (!token_id || !zslp_tx_rpc_units(json_at(params, 1), &units)) {
-        json_set_str(result, "token_id and unsigned decimal units required");
+        json_set_str(result, "Provide the token_id and the number of units to "
+                             "burn. Enter units as a positive whole number "
+                             "in quotes, such as \"100\", using digits only.");
         LOG_FAIL("zslp.txrpc", "invalid burn request");
     }
     if (!zslp_tx_rpc_guard(result, "zslp_burn_tx"))

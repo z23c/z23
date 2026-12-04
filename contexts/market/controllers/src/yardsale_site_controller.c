@@ -79,9 +79,10 @@ static size_t yardsale_render_index(struct node_db *ndb, int64_t now,
     }
     if (count == 0)
         SITE_APPEND(off, out, out_cap,
-            "<tr><td colspan='7'>no live signs — the yard is empty"
-            " — pin your own sign: `z23 discover help yardsale` "
-            "(seller commands)</td></tr>");
+            "<tr><td colspan='7'>No items are listed here yet. "
+            "Check back later, or list an item of your own. "
+            "For selling instructions, run `z23 discover help yardsale`."
+            "</td></tr>");
     SITE_APPEND(off, out, out_cap, "</table>");
     off += yardsale_render_known_sellers(ndb, now, out, out_cap, off);
     SITE_APPEND(off, out, out_cap,

@@ -121,7 +121,8 @@ bool db_market_download_chunk_validate(
     validates_range(errors, record, size_bytes, 1,
                     FILE_MARKET_CHUNK_SIZE);
     validates_custom(errors, zcl_bytes_any_set(record->chunk_sha3, 32),
-                     "chunk_sha3", "can't be all zero");
+                     "chunk_sha3", "needs a nonzero file-part checksum. "
+                     "Check the download details before saving this file part.");
     validates_positive(errors, record, created_at);
     return !ar_errors_any(errors);
 }
