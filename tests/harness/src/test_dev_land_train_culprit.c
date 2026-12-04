@@ -16,12 +16,10 @@
 
 #if !defined(_WIN32)
 
+#include <signal.h>
+
 extern unsigned zcl_dev_land_train_preparations(void);
 extern void zcl_dev_land_lint_helper_for_test(const char *);
-
-extern size_t dl_group_parse(const char *, char groups[][128], size_t);
-extern bool dl_group_hit(const char *, char groups[][128], size_t);
-extern size_t dl_group_partition(size_t, size_t, const bool [], size_t []);
 
 static int test_dev_land_group_parser(void)
 {
@@ -30,7 +28,7 @@ static int test_dev_land_group_parser(void)
     TEST("land: failing group parser only accepts complete test lines") {
         ASSERT(dl_group_parse("child_proof_failed_exit_1\ntest test_wallet_home: "
                               "clicking the private balance copies it... FAIL\n"
-                              "test test_other: FAIL\nlogs: ...", groups, 8) == 2);
+                              "test_other: exit code=1\nlogs: ./attempt/logs", groups, 8) == 2);
         ASSERT(strcmp(groups[0], "test_wallet_home") == 0);
         ASSERT(strcmp(groups[1], "test_other") == 0);
         ASSERT(dl_group_hit("test_alpha,test_wallet_home,test_other", groups, 2));
@@ -41,6 +39,125 @@ static int test_dev_land_group_parser(void)
         ASSERT(order[0] == 0 && order[1] == 1);
         ASSERT(dl_group_parse("FAIL check-x: something failed", groups, 8) == 0);
         ASSERT(dl_group_parse("test test_fake_not_a_verdict\n", groups, 8) == 0);
+        ASSERT(dl_group_parse("test test_a: FAIL at a.c:5 (x)\n"
+                              "cause change=0123456789012345678901234567890123456789"
+                              " file=a.c gate=test\n"
+                              "test_a: other check FAIL\nlogs: ./attempt/logs", groups, 8) == 1);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_group_refuses_bad_evidence(void)
+{
+    static const char *const bad[] = {
+        "child_proof_failed_exit_1\ntest test_a: FAIL",
+        "test test_a: FAIL\nlogs: ",
+        "test test_a: FAIL\nlogs: ./attempt/logs [detail truncated]",
+        "test test_a: FAIL\nlogs: ./attempt/lo",
+        "test test_a: PASS\nlogs: ./attempt/logs",
+        "test test_a: no FAIL line in its log\nlogs: ./attempt/logs",
+        "test test_a: exit code=0\nlogs: ./attempt/logs",
+        "test test_a: exit code=0 FAIL\nlogs: ./attempt/logs",
+        "test test_a: exit code=1garbage\nlogs: ./attempt/logs",
+        "test test_a: exit code=124\nlogs: ./attempt/logs",
+        "test test_a: exit code=999\nlogs: ./attempt/logs",
+        "test test_a: FAIL\ncause change=bad file=x gate=test\nlogs: ./attempt/logs",
+        "test test_a: FAIL\ntest_b: PASS\nlogs: ./attempt/logs",
+        "test test_a: FAIL\n[verdict omitted]\nlogs: ./attempt/logs",
+        "lint check-example: FAIL\ntest test_a: FAIL\nlogs: ./attempt/logs",
+        ZCL_DEV_PROOF_INTERRUPTED_PREFIX "child_proof_failed_exit_1\n"
+        "test test_a: FAIL\nlogs: ./attempt/logs",
+    };
+    char groups[2][128] = {{0}};
+    int failures = 0;
+    TEST("land: malformed, truncated and non-test proof evidence has no suspects") {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            if (dl_group_parse(bad[i], groups, 2) != 0) {
+                printf("[accepted evidence case %zu] ", i);
+                ASSERT(false);
+            }
+        }
+        ASSERT(dl_group_parse("test test_a: FAIL\ntest_b: FAIL\nlogs: ./attempt/logs",
+                              groups, 1) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_group_refuses_possible_omission(void)
+{
+    int failures = 0;
+    char groups[2][128] = {{0}};
+    char digest[1024];
+    TEST("land: a logs footer can survive a skipped verdict") {
+        /* Four whole verdicts leave room for the footer, but a fifth
+         * verdict with a long group label and message could be skipped. */
+        int n = snprintf(digest, sizeof(digest),
+                         "test test_a: %0180d FAIL\ntest_a: %0180d FAIL\n"
+                         "test_a: %0180d FAIL\ntest_a: %0180d FAIL\n"
+                         "logs: ./attempt/logs", 1, 2, 3, 4);
+        ASSERT(n > 0 && (size_t)n < sizeof(digest));
+        ASSERT(dl_group_parse(digest, groups, 2) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_culprit_bad_range(void)
+{
+    int failures = 0;
+    struct dlx_rig rig;
+    struct dl_culprit found;
+    char detail[] = "FAIL lint-fixture: [lint-fixture] FAIL: change.txt is wrong";
+    char base[64];
+    const char *from[] = {base, rig.tip};
+    const char *to[] = {rig.tip, "0123456789012345678901234567890123456789"};
+    TEST("land: a failed range lookup discards all lint attribution") {
+        dlx_isolate("cu_bad_range");
+        ASSERT(dlx_rig_make(&rig, "cu_bad_range_rig"));
+        ASSERT(dlx_origin_main(&rig, base));
+        ASSERT(dl_train_culprits(rig.clone, detail, from, to, 0, &found) == 0);
+        ASSERT(dl_train_culprits(rig.clone, detail, from, to, 1, &found) == 0);
+        ASSERT(dl_train_culprits(rig.clone, detail, from, to, 2, &found) == 0);
+        ASSERT(!found.hit[0] && !found.hit[1] && !found.gate[0]);
+        to[1] = rig.tip;
+        ASSERT(dl_train_culprits(rig.clone, detail, from, to, 2, &found) == 1);
+        ASSERT(found.hit[0] && !found.hit[1]);
+        char unframed[] = "FAIL lint-fixture: change.txt";
+        ASSERT(dl_train_culprits(rig.clone, unframed, from, to, 2, &found) == 0);
+        ASSERT(!found.hit[0] && !found.hit[1] && !found.gate[0]);
+        struct sigaction ignored = { .sa_handler = SIG_IGN }, previous;
+        ASSERT(sigemptyset(&ignored.sa_mask) == 0);
+        ASSERT(sigaction(SIGCHLD, &ignored, &previous) == 0);
+        size_t named = dl_train_culprits(rig.clone, detail, from, to, 2, &found);
+        ASSERT(sigaction(SIGCHLD, &previous, NULL) == 0);
+        ASSERT(named == 0 && !found.hit[0]);
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int test_dev_land_group_partition_boundaries(void)
+{
+    int failures = 0;
+    const bool suspect[DL_CULPRIT_MAX] = {false, true};
+    const bool none[DL_CULPRIT_MAX] = {false};
+    size_t order[DL_CULPRIT_MAX] = {42};
+    TEST("land: only bounded partitions of multi-row trains reorder candidates") {
+        ASSERT(dl_group_partition(0, 1, NULL, order) == 0);
+        ASSERT(dl_group_partition(1, 1, suspect, order) == 0);
+        ASSERT(dl_group_partition(DL_CULPRIT_MAX + 1, 1, NULL, order) == 0);
+        ASSERT(dl_group_partition(2, 1, none, order) == 0);
+        ASSERT(dl_group_partition(DL_CULPRIT_MAX, 1, suspect, order) == 0);
+        ASSERT(order[0] == 42);
+        ASSERT(dl_group_partition(2, 1, suspect, order) == 1);
+        ASSERT(order[0] == 0 && order[1] == 1);
         PASS();
     }
 _test_next:;
@@ -190,6 +307,10 @@ static int test_dev_land_group_cancelled(void)
     const int64_t times[] = {1, 1};
     const bool route[] = {true}, exact_in[] = {true};
     bool hits[1] = {0}, exact[1] = {0};
+    const struct dl_group_member members[2] = {{0}};
+    const struct dl_row head = {0};
+    char groups[1][128] = {"test_failure"};
+    bool suspect[2] = {true, true};
     size_t calls = 0;
     bool prior = zcl_devloop_process_cancel_requested();
     zcl_devloop_process_cancel_request();
@@ -197,6 +318,8 @@ static int test_dev_land_group_cancelled(void)
         ASSERT(dl_group_test_budget(times, sizeof(times) / sizeof(times[0]), 1,
                                     route, exact_in, hits, exact, &calls));
         ASSERT(calls == 0 && !hits[0] && !exact[0]);
+        ASSERT(!dl_group_select("", "", members, 2, groups, 1, suspect, &head));
+        ASSERT(!suspect[0] && !suspect[1]);
         PASS();
     }
 _test_next:;
@@ -325,7 +448,7 @@ static bool dlx_cu_marks(const char *solo)
         bool marked = false, named = false;
         (void)snprintf(one, sizeof(one), "%lld", seq);
         if (!dlx_cu_solo(seq, &marked, &named))
-            continue;
+            return false;
         bool want = strstr(solo, one) != NULL;
         if (marked != want || (want && !named)) {
             printf("[seq=%lld marked=%d named=%d want=%d] ", seq, marked, named, want);
@@ -405,6 +528,10 @@ static int test_dev_land_train_culprit_halves_when_unnamed(void)
         /* A path no stacked member changed. */
         { "cu_untouched", "has \"$1\" f4.txt && note \"nothing_here.c is wrong\"",
           "started", 1, 3, "", -1, 0 },
+        /* A one-shot failure with no named owner leaves all rows eligible. */
+        { "cu_flaky", "if [ ! -f \"$0.marker\" ]; then "
+                      ": > \"$0.marker\"; note \"transient failure\"; fi",
+          "started", 3, 2, "", -1, 0 },
         /* More than half of the stack is named: halving first, then the last pair
          * (head and seq 2) names seq 2 with confidence. */
         { "cu_most", "for n in 2 3 4 5 6; do has \"$1\" f$n.txt && note \"f$n.txt is wrong\"; done",
@@ -496,7 +623,11 @@ int test_dev_land_train_culprit_cases(void)
 {
     int failures = 0;
     failures += test_dev_land_group_parser();
+    failures += test_dev_land_group_refuses_bad_evidence();
+    failures += test_dev_land_group_refuses_possible_omission();
+    failures += test_dev_land_culprit_bad_range();
     failures += test_dev_land_group_partition();
+    failures += test_dev_land_group_partition_boundaries();
     failures += test_dev_land_group_queue_order();
     failures += test_dev_land_group_budget_spent();
     failures += test_dev_land_group_clock_failure();

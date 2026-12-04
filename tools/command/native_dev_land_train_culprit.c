@@ -14,61 +14,76 @@
 
 #include "command/native_dev_land_internal.h"
 #include "command/native_dev_batch_culprit.h"
-#include "command/native_dev_land_main_red.h"
 #include "base/safe_alloc.h"
 #include "dev/dev_proof.h"
 #include "dev/devloop.h"
 #include "platform/time_compat.h"
+#include "util/spawn.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #define DL_CULPRIT_PATHS 16
 
+/* The lint snapshot starts its attributed diagnosis at this gate's verdict. */
+static bool dl_culprit_lint_verdict(const char *body, const char *gate, size_t n)
+{
+    static const char mark[] = "] FAIL";
+    if (*body != '[' || strncmp(body + 1, gate, n) != 0 ||
+        strncmp(body + n + 1, mark, sizeof(mark) - 1) != 0)
+        return false;
+    return strchr(": \r\n", body[n + sizeof(mark)]) != NULL;
+}
+
 /* "FAIL <gate>: <body>", as the lint run renders its detail. */
 static bool dl_culprit_split(char *detail, struct dl_culprit *out,
                              struct db_text *body)
 {
-    const char *gate = detail + 5, *colon;
-    if (strncmp(detail, "FAIL ", 5) != 0)
+    if (!detail || strncmp(detail, "FAIL ", 5) != 0)
         return false;
-    colon = strchr(gate, ':');
-    if (!colon || colon == gate || colon[1] != ' ' ||
-        (size_t)(colon - gate) >= sizeof(out->gate))
+    const char *gate = detail + 5;
+    size_t n = strspn(gate, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./");
+    if (!n || n >= sizeof(out->gate) || strncmp(gate + n, ": ", 2) != 0)
         return false;
-    memcpy(out->gate, gate, (size_t)(colon - gate));
-    out->gate[colon - gate] = '\0';
-    body->p = detail + 5 + (colon - gate) + 2;
+    memcpy(out->gate, gate, n);
+    out->gate[n] = '\0';
+    body->p = detail + 5 + n + 2;
     body->n = strlen(body->p);
-    return true;
+    return dl_culprit_lint_verdict(body->p, out->gate, n) &&
+           !strstr(body->p, "[detail truncated]") && !cp_log_fix_printed(body);
 }
 
-/* Does the member's own range change `path`? */
-static bool dl_culprit_touched(const char *wt, const char *from, const char *to,
-                               const char *path)
-{
-    char out[256];
-    const char *args[] = { "diff", "--no-renames", "--name-only", from, to,
-                           "--", path, NULL };
-    return dl_git(wt, args, out, sizeof(out), DL_GIT_TIMEOUT_MS) == 0 &&
-           out[0] != '\0';
-}
-
-/* Mark every member touching `path`; false when none does. */
+/* Both an untouched path and a touched path require an observed successful
+ * Git exit and complete output. A missing range or truncated path list
+ * leaves attribution unknown. */
 static bool dl_culprit_mark(const char *wt, const char *const from[],
                             const char *const to[], size_t n, const char *path,
                             struct dl_culprit *out)
 {
-    bool any = false;
+    size_t len = strlen(path);
+    char changed[sizeof(out->path[0])];
+    if (!wt || len >= sizeof(changed))
+        return false;
     for (size_t i = 0; i < n; i++) {
-        if (!dl_culprit_touched(wt, from[i], to[i], path))
+        const char *args[] = { "git", "-C", wt, "--literal-pathspecs", "diff",
+                               "--name-only", "-z", "--no-ext-diff", "--no-renames",
+                               "--no-relative", from[i], to[i], "--", path, NULL };
+        int timeout = dl_budget_ms(DL_GIT_TIMEOUT_MS);
+        if (timeout <= 0)
+            return false;
+        struct zcl_spawn_binary_observation observed;
+        if (!zcl_spawn_capture_binary(args, changed, sizeof(changed), timeout, &observed).ok)
+            return false;
+        if (!observed.output_len)
             continue;
-        if (!out->hit[i])
-            (void)snprintf(out->path[i], sizeof(out->path[i]), "%s", path);
-        out->hit[i] = true;
-        any = true;
+        if (observed.output_len != len + 1 || memcmp(changed, path, len + 1) != 0)
+            return false;
+        if (!out->hit[i]) {
+            memcpy(out->path[i], path, len + 1);
+            out->hit[i] = true;
+        }
     }
-    return any;
+    return true;
 }
 
 size_t dl_train_culprits(const char *wt, char *detail, const char *const from[],
@@ -77,42 +92,142 @@ size_t dl_train_culprits(const char *wt, char *detail, const char *const from[],
 {
     struct db_text body;
     struct cp_set paths = { 0 };
+    struct dl_culprit result = {0};
     size_t count = 0;
-    bool ok;
     memset(out, 0, sizeof(*out));
-    if (n < 2 || n > DL_CULPRIT_MAX || !dl_culprit_split(detail, out, &body) ||
-        strstr(body.p, "[detail truncated]") || cp_log_fix_printed(&body))
+    if (n < 2 || n > DL_CULPRIT_MAX || !dl_culprit_split(detail, &result, &body))
         return 0;
-    ok = cp_log_paths(&body, false, &paths) && paths.n > 0 &&
-         paths.n <= DL_CULPRIT_PATHS;
+    for (size_t i = 0; i < n; i++)
+        if (!dl_sha_ok(from[i]) || !dl_sha_ok(to[i]))
+            return 0;
+    bool ok = cp_log_paths(&body, false, &paths) && paths.n <= DL_CULPRIT_PATHS;
     for (size_t i = 0; ok && i < paths.n; i++)
-        (void)dl_culprit_mark(wt, from, to, n, paths.v[i], out);
+        ok = dl_culprit_mark(wt, from, to, n, paths.v[i], &result);
     cp_set_free(&paths);
-    for (size_t i = 0; ok && i < n; i++)
-        count += out->hit[i];
-    return ok && count * 2 <= n ? count : 0;
+    if (!ok)
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        count += result.hit[i];
+    if (!count || count > n / 2)
+        return 0;
+    *out = result;
+    return count;
 }
 
-/* Reuse the red-main name reader, but require a complete line prefix and ':'. */
+static bool dl_group_exit_failed(const char *p, size_t n)
+{
+    if (!n || n > 3 || *p == '0' || strspn(p, "0123456789") != n)
+        return false;
+    unsigned code = 0;
+    for (size_t i = 0; i < n; i++)
+        code = 10u * code + (unsigned)(p[i] - '0');
+    return code < 124u;
+}
+
+static bool dl_group_failed(const char *p, size_t n)
+{
+    static const char exit_prefix[] = "exit code=";
+    size_t prefix = sizeof(exit_prefix) - 1;
+    if (n >= prefix && memcmp(p, exit_prefix, prefix) == 0)
+        return dl_group_exit_failed(p + prefix, n - prefix);
+    return (n == 4 && memcmp(p, "FAIL", 4) == 0) ||
+           (n > 8 && memcmp(p, "FAIL at ", 8) == 0) ||
+           (n > 5 && memcmp(p + n - 5, " FAIL", 5) == 0);
+}
+
+static bool dl_group_collect(const char *p, const char *end,
+                             char groups[][128], size_t cap, size_t *count)
+{
+    size_t len = strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+    if (!len || len >= sizeof(groups[0]) || (size_t)(end - p) <= len + 2 ||
+        memcmp(p + len, ": ", 2) != 0 ||
+        !dl_group_failed(p + len + 2, (size_t)(end - p) - len - 2))
+        return false;
+    for (size_t i = 0; i < *count; i++)
+        if (strlen(groups[i]) == len && memcmp(groups[i], p, len) == 0)
+            return true;
+    if (*count == cap)
+        return false;
+    memcpy(groups[*count], p, len);
+    groups[(*count)++][len] = '\0';
+    return true;
+}
+
+static const char *dl_group_evidence(const char *detail)
+{
+    static const char failed[] = "child_proof_failed_exit_";
+    if (!detail || strstr(detail, "[detail truncated]"))
+        return NULL;
+    if (strncmp(detail, failed, sizeof(failed) - 1) == 0) {
+        /* The failed test runner exits 1. Cancelled and infrastructure
+         * exits provide no group attribution. */
+        detail += sizeof(failed) - 1;
+        if (strncmp(detail, "1\n", 2) != 0)
+            return NULL;
+        detail += 2;
+    }
+    return strncmp(detail, "test ", 5) == 0 ? detail + 5 : NULL;
+}
+
+static bool dl_group_cause(const char *p, const char *end)
+{
+    static const char file[] = " file=";
+    static const char gate[] = " gate=test";
+    size_t oid = strspn(p, "0123456789abcdef");
+    return oid == 40 && (size_t)(end - p) > oid + sizeof(file) + sizeof(gate) - 2 &&
+           memcmp(p + oid, file, sizeof(file) - 1) == 0 &&
+           memcmp(end - (sizeof(gate) - 1), gate, sizeof(gate) - 1) == 0;
+}
+
+static bool dl_group_logs(const char *p)
+{
+    size_t len = strlen(p);
+    return len > 11 && strncmp(p, "logs: ", 6) == 0 &&
+           strcmp(p + len - 5, "/logs") == 0;
+}
+
+/* dev_proof.c renders into DP_EVIDENCE_MAX bytes and can skip a line that
+ * does not fit, then append a shorter footer. Allow attribution only when
+ * even a maximum-sized labelled verdict could have fit before the footer.
+ * Count the separator already consumed by the parser as part of that line. */
+static bool dl_group_digest_complete(const char *start, const char *footer)
+{
+    enum { evidence_cap = 1024, unit_cap = 96, line_cap = 200 };
+    size_t bytes = (size_t)(footer - start);
+    return bytes <= evidence_cap - unit_cap - line_cap - 1 &&
+           dl_group_logs(footer);
+}
+
+/* The evidence renderer prefixes the first group with its step name.
+ * Later verdicts carry only the group label. */
 size_t dl_group_parse(const char *detail, char groups[][128], size_t cap)
 {
+    char names[DL_GROUP_MAX][128];
     size_t n = 0;
-    for (const char *p = detail; p && *p;) {
-        char group[128];
-        if (dlmr_group_of("test", p, group, sizeof(group)) &&
-            p[5 + strlen(group)] == ':') {
-            size_t i = 0;
-            while (i < n && strcmp(groups[i], group) != 0)
-                i++;
-            if (i == n) {
-                if (n == cap)
-                    return 0;
-                (void)snprintf(groups[n++], 128, "%s", group);
-            }
-        }
+    const char *p = dl_group_evidence(detail);
+    if (!p || !cap)
+        return 0;
+    if (cap > DL_GROUP_MAX)
+        cap = DL_GROUP_MAX;
+    const char *start = p - 5;
+    for (bool first = true; ; first = false) {
         const char *end = strchr(p, '\n');
-        p = end ? end + 1 : NULL;
+        if (!end)
+            break;
+        if (!dl_group_collect(p, end, names, cap, &n))
+            return 0;
+        p = end + 1;
+        if (first && strncmp(p, "cause change=", 13) == 0) {
+            end = strchr(p, '\n');
+            if (!end || !dl_group_cause(p + 13, end))
+                return 0;
+            p = end + 1;
+        }
     }
+    if (!n || !dl_group_digest_complete(start, p))
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        memcpy(groups[i], names[i], strlen(names[i]) + 1);
     return n;
 }
 
@@ -144,7 +259,10 @@ size_t dl_group_partition(size_t n, size_t groups, const bool suspect[],
         return 0;
     for (size_t i = 0; i < n; i++)
         hits += suspect[i];
-    if (!hits || hits > n / 2)
+    /* A speculative split must still shrink both branches by at least a
+     * quarter. Weak or highly skewed hints use the queue's midpoint. */
+    size_t min = (n + 3) / 4;
+    if (hits < min || hits > n / 2)
         return 0;
     /* The queue selects its earliest row first. If that row is a suspect,
      * its subgroup must be described first as well. */
@@ -199,18 +317,18 @@ static void dl_group_names(struct dl_group_answer *a, const char *selected,
                            char groups[][128], size_t count)
 {
     size_t used = 0;
-    a->hit = dl_group_hit(selected, groups, count);
-    if (!a->hit)
-        return;
     for (size_t i = 0; i < count; i++) {
         if (!dl_group_contains(selected, groups[i]))
             continue;
         int w = snprintf(a->names + used, sizeof(a->names) - used, "%s%s",
                          used ? "," : "", groups[i]);
-        if (w < 0 || (size_t)w >= sizeof(a->names) - used)
+        if (w < 0 || (size_t)w >= sizeof(a->names) - used) {
+            a->names[0] = '\0';
             return;
+        }
         used += (size_t)w;
     }
+    a->hit = used != 0;
 }
 
 static bool dl_group_plan_one(const struct dl_group_ops *ops, const char *wt,
@@ -237,8 +355,8 @@ static bool dl_group_plan_one(const struct dl_group_ops *ops, const char *wt,
     return true;
 }
 
-/* The bound is soft: a call already in progress is not interrupted. Route
- * answers remain the optimistic fallback if exact selection is not reached. */
+/* The bound is soft: a call already in progress is not interrupted.
+ * Keep route answers for the log when exact selection is incomplete. */
 static bool dl_group_run(const struct dl_group_ops *ops, const char *wt,
                          const char *base, const struct dl_group_member members[],
                          size_t n, char groups[][128], size_t count,
@@ -267,18 +385,17 @@ static bool dl_group_run(const struct dl_group_ops *ops, const char *wt,
 
 static void dl_group_log(const struct dl_row *head,
                          const struct dl_group_member members[],
-                         const struct dl_group_answer answers[], size_t n,
-                         bool suspect[])
+                         const struct dl_group_answer answers[], size_t n)
 {
     for (size_t i = 0; i < n; i++) {
         char line[DL_GROUP_MAX * 128 + 160];
-        suspect[i] = answers[i].hit;
-        (void)snprintf(line, sizeof(line),
-                       "train: group culprit seq=%lld %s%s ms=%lld\n",
-                       members[i].seq, answers[i].hit ? answers[i].names : "none",
-                       answers[i].exact ? "" : " unknown",
-                       (long long)answers[i].ms);
-        dl_log(head, line);
+        int w = snprintf(line, sizeof(line),
+                         "train: group culprit seq=%lld %s%s ms=%lld\n",
+                         members[i].seq, answers[i].hit ? answers[i].names : "none",
+                         answers[i].exact ? "" : " unknown",
+                         (long long)answers[i].ms);
+        if (w >= 0 && (size_t)w < sizeof(line))
+            dl_log(head, line);
     }
 }
 #endif
@@ -291,17 +408,18 @@ bool dl_group_select(const char *wt, const char *base,
 #if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
     struct dl_group_answer answers[DL_CULPRIT_MAX] = {{0}};
     const struct dl_group_ops ops = { dl_group_clock, dl_group_plan, NULL };
-    if (n > DL_CULPRIT_MAX)
+    if (n < 2 || n > DL_CULPRIT_MAX || !count || count > DL_GROUP_MAX)
         return false;
     for (size_t i = 0; i < n; i++)
         answers[i].ms = -1;
     bool ok = dl_group_run(&ops, wt, base, members, n, groups, count, answers);
-    if (!ok) {
-        memset(answers, 0, sizeof(answers));
-        for (size_t i = 0; i < n; i++)
-            answers[i].ms = -1;
-    }
-    dl_group_log(head, members, answers, n, suspect);
+    dl_group_log(head, members, answers, n);
+    /* Unknown members can move across the split if earlier route-only
+     * guesses survive a timeout. Require exact selection for the cohort. */
+    for (size_t i = 0; i < n; i++)
+        ok = ok && answers[i].exact;
+    for (size_t i = 0; i < n; i++)
+        suspect[i] = ok && answers[i].hit;
     return ok;
 #else
     /* The planner is linked into the dev binary and the tests only: no
@@ -333,7 +451,8 @@ static bool dl_group_test_plan(const char *wt, const char *from, const char *to,
     struct dl_group_test_context *test = context;
     test->calls++;
     bool hit = route ? test->route_hits[member] : test->exact_hits[member];
-    return snprintf(selected, cap, "%s", hit ? "test_failure" : "") >= 0;
+    int w = snprintf(selected, cap, "%s", hit ? "test_failure" : "");
+    return w >= 0 && (size_t)w < cap;
 }
 
 bool dl_group_test_budget(const int64_t times[], size_t ntimes, size_t n,
