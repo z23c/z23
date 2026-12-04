@@ -176,7 +176,7 @@ bool zcl_link_inputs_prepare(const struct zcl_link_inputs_capture *c,
                              char *why, size_t why_size)
 {
     if (!lic_capture_valid(c))
-        return lic_fail(why, why_size, "invalid link observation identity");
+        return lic_fail(why, why_size, "Invalid link observation identity. Check the role, target path, source ID, and mutation ID before retrying.");
     struct json_value doc; json_init(&doc); json_set_object(&doc);
     char digest[65]; struct platform_positioned_file_snapshot snapshot;
     bool ok = lic_session(c, &doc) && lic_inputs(c, &doc) &&
@@ -187,7 +187,7 @@ bool zcl_link_inputs_prepare(const struct zcl_link_inputs_capture *c,
         json_push_kv_str(&doc, "output_sha256", digest) &&
         lic_write_pending(c->root, c->pending, &doc);
     json_free(&doc);
-    return ok || lic_fail(why, why_size, "cannot bind prepared link inputs and output");
+    return ok || lic_fail(why, why_size, "Could not record the prepared link inputs and output. Check the build session, input files, output file, and pending-file directory permissions, then retry the build.");
 }
 
 bool zcl_link_inputs_finalize(const char *root, const char *pending,
@@ -208,7 +208,7 @@ bool zcl_link_inputs_finalize(const char *root, const char *pending,
             lic_publish(root, pending, role, &doc);
     }
     json_free(&doc);
-    return ok || lic_fail(why, why_size, "published output differs from prepared link observation");
+    return ok || lic_fail(why, why_size, "Could not verify or save the published link observation. Check the pending record, output file, and directory permissions, then retry the build.");
 }
 
 #ifdef ZCL_LINK_INPUTS_STANDALONE

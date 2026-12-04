@@ -138,7 +138,7 @@ static void scaffold_classify_create(struct scaffold_plan *p, size_t i,
         p->action[i] = SCAFFOLD_UNCHANGED;
         return;
     }
-    scaffold_refuse(p, "exists with different content", f->path);
+    scaffold_refuse(p, "exists with different content; review and preserve changes before retrying", f->path);
 }
 
 /* Classify one ROW target: the registry must already exist (the scaffold
@@ -150,7 +150,7 @@ static void scaffold_classify_row(struct scaffold_plan *p, size_t i,
     size_t have_len = 0;
     char *have = scaffold_read(abs, &have_len, NULL);
     if (!have) {
-        scaffold_refuse(p, "is missing; this registry is not created for you",
+        scaffold_refuse(p, "could not be read; check that the registry exists and is readable, then retry",
                         f->path);
         return;
     }
@@ -164,7 +164,7 @@ static void scaffold_classify_row(struct scaffold_plan *p, size_t i,
     char *merged = zcl_calloc(total + 1u, 1, "dev.app.scaffold registry row");
     if (!merged) {
         free(have);
-        scaffold_refuse(p, "could not be staged for append", f->path);
+        scaffold_refuse(p, "could not be staged for append; close unused programs to free memory, then retry", f->path);
         return;
     }
     memcpy(merged, have, have_len);

@@ -551,7 +551,9 @@ int main(int argc, char **argv) {
   if (argc != 7 || strcmp(argv[1], "--root") || strcmp(argv[3], "--out") ||
       strcmp(argv[5], "--source-head")) {
     fprintf(stderr, "usage: native-tunnel-export --root ABS_REAL_ROOT --out "
-                    "ABS_ABSENT_DEST --source-head OBSERVED_FULL_OID\n");
+                    "ABS_ABSENT_DEST --source-head OBSERVED_FULL_OID\n"
+                    "Use absolute paths for the source root and a destination that does not yet exist. "
+                    "Pass the full Git object ID observed for the source checkout as --source-head.\n");
     return 2;
   }
   return ex_run(argv[2], argv[4], argv[6]);
