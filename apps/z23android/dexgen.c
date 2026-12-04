@@ -319,7 +319,7 @@ int main(int argc, char **argv)
     FILE *f = n ? fopen(argv[1], "wb") : NULL;
     bool ok = f && fwrite(dex, 1, n, f) == n;
     if (f && fclose(f) != 0) ok = false;
-    if (!ok) { fprintf(stderr, "dexgen: cannot write %s\n", argv[1]); return 1; }
+    if (!ok) { fprintf(stderr, "dexgen: Could not save the app setup file to %s. Check that the folder exists, is writable, and has free space, then try again.\n", argv[1]); return 1; }
     return 0;
 }
 #endif

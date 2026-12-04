@@ -54,7 +54,7 @@ enum zapp_devkey_status {
 enum zapp_devkey_purpose {
     ZAPP_DEVKEY_PURPOSE_CREATE,   /* "Protect this wallet" (wrap_new). */
     ZAPP_DEVKEY_PURPOSE_UNLOCK,   /* "Unlock this wallet". */
-    ZAPP_DEVKEY_PURPOSE_PAYMENT   /* "Authorise this payment". */
+    ZAPP_DEVKEY_PURPOSE_PAYMENT   /* "Approve this payment". */
 };
 enum zapp_devkey_level {
     ZAPP_DEVKEY_LEVEL_UNKNOWN,

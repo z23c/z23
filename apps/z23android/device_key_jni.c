@@ -392,7 +392,7 @@ static const char *purpose_title(enum zapp_devkey_purpose purpose)
     switch (purpose) {
     case ZAPP_DEVKEY_PURPOSE_CREATE: return "Protect this wallet";
     case ZAPP_DEVKEY_PURPOSE_UNLOCK: return "Unlock this wallet";
-    default: return "Authorise this payment";
+    default: return "Approve this payment";
     }
 }
 #define PROMPT_BUILDER "android/hardware/biometrics/BiometricPrompt$Builder"

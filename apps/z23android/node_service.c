@@ -68,7 +68,7 @@ static void create_channel(JNIEnv *env, jobject service)
     jobject manager = call_object(env, service, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
                                   jstr(env, "notification"));
     jobject channel = manager ? new_object(env, "android/app/NotificationChannel",
-        "(Ljava/lang/String;Ljava/lang/CharSequence;I)V", jstr(env, "node"), jstr(env, "Node"), IMPORTANCE_LOW) : NULL;
+        "(Ljava/lang/String;Ljava/lang/CharSequence;I)V", jstr(env, "node"), jstr(env, "This phone's node"), IMPORTANCE_LOW) : NULL;
     /* An existing install keeps its channel as first created; the per-notification setVisibility covers it. */
     if (channel) (void)call_void(env, channel, "setLockscreenVisibility", "(I)V", VISIBILITY_SECRET);
     if (channel) (void)call_void(env, manager, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V", channel);
@@ -146,7 +146,7 @@ static jobject build_notification(JNIEnv *env, jobject service, const char *text
     char sig[96];
     if (!b) return NULL;
     snprintf(sig, sizeof(sig), "(Ljava/lang/CharSequence;)%s", builder_class);
-    (void)call_object(env, b, "setContentTitle", sig, jstr(env, "Z23 node"));
+    (void)call_object(env, b, "setContentTitle", sig, jstr(env, "Z23 on this phone"));
     (void)call_object(env, b, "setContentText", sig, jstr(env, text));
     snprintf(sig, sizeof(sig), "(I)%s", builder_class);
     (void)call_object(env, b, "setSmallIcon", sig, app_icon(env, service));
