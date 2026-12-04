@@ -256,6 +256,21 @@ static bool wrong_algorithm_key_still_absent(const EVP_PKEY *wrong,
     return wrong == NULL && acme_account_key_load(path) == NULL;
 }
 
+static int selftest_jws_null_outputs(void)
+{
+    int failures = 0;
+    AJ_CHECK("a null account path is refused",
+             acme_account_key_load_or_create(NULL) == NULL);
+    EVP_PKEY *key = acme_account_key_generate();
+    AJ_CHECK("the null-output fixture key is generated", key != NULL);
+    if (key) {
+        AJ_CHECK("a null thumbprint output is refused",
+                 !acme_jwk_thumbprint(key, NULL));
+        EVP_PKEY_free(key);
+    }
+    return failures;
+}
+
 static int selftest_jws(void)
 {
     int failures = 0;
@@ -922,5 +937,5 @@ static int selftest_wire(void)
 
 int acme_selftest_protocol(void)
 {
-    return selftest_jws() + selftest_wire();
+    return selftest_jws_null_outputs() + selftest_jws() + selftest_wire();
 }

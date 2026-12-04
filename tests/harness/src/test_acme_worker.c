@@ -81,6 +81,12 @@ static size_t count_selftest_ok_tokens(const char *out)
     return checks;
 }
 
+static bool jws_null_regressions_passed(const char *out)
+{
+    return strstr(out, "acme_jws: a null account path is refused... OK\n") &&
+           strstr(out, "acme_jws: a null thumbprint output is refused... OK\n");
+}
+
 /* Write a real file whose contents are not a certificate, so `check` has
  * something genuine to reject. */
 static void write_non_certificate_file(const char *path)
@@ -131,6 +137,8 @@ int test_acme_worker(void)
                  strstr(out, "tls_client: ") != NULL);
         AW_CHECK("it exercised the JWS legs",
                  strstr(out, "acme_jws: ") != NULL);
+        AW_CHECK("it refused null JWS path and output arguments",
+                 jws_null_regressions_passed(out));
         AW_CHECK("it exercised the ACME wire legs",
                  strstr(out, "acme_protocol: ") != NULL);
         AW_CHECK("it proved an untrusted chain is refused",

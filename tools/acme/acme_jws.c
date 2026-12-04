@@ -148,6 +148,8 @@ bool acme_account_key_save(const EVP_PKEY *key, const char *pem_path)
 
 EVP_PKEY *acme_account_key_load_or_create(const char *pem_path)
 {
+    if (!pem_path)
+        LOG_NULL("acme", "cannot load or create an account key without a path");
     EVP_PKEY *key = acme_account_key_load(pem_path);
     if (key)
         return key;
@@ -221,6 +223,8 @@ bool acme_jwk_json(const EVP_PKEY *key, char *out, size_t out_len)
 
 bool acme_jwk_thumbprint(const EVP_PKEY *key, uint8_t out[32])
 {
+    if (!out)
+        LOG_FAIL("acme", "cannot write a thumbprint without an output buffer");
     char jwk[256];
     if (!acme_jwk_json(key, jwk, sizeof(jwk)))
         return false;
