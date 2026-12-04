@@ -51,16 +51,16 @@ bool db_store_product_validate(const struct db_store_product *p,
     validates_positive(errors, p, tokens_per_purchase);
     validates_custom(errors,
         strlen(p->name) <= STORE_PRODUCT_NAME_MAX,
-        "name", "exceeds max length 255");
+        "name", "is too long; shorten it to 255 bytes or fewer");
     validates_custom(errors,
         strlen(p->description) <= STORE_PRODUCT_DESC_MAX,
-        "description", "exceeds max length 1023");
+        "description", "is too long; shorten it to 1023 bytes or fewer");
     validates_custom(errors,
         strlen(p->token_id) <= STORE_PRODUCT_TOKEN_MAX,
-        "token_id", "exceeds max length 64");
+        "token_id", "is too long; shorten it to 64 bytes or fewer");
     validates_custom(errors,
         model_string_is_printable(p->name),
-        "name", "contains non-printable characters");
+        "name", "contains non-printable characters; remove hidden or control characters");
     /* An ABSENT description is legal — the column is nullable, the storefront
      * renders the card without one, and neither writer requires it. Only
      * `name` is validates_string_present. model_string_is_printable("")
@@ -71,10 +71,10 @@ bool db_store_product_validate(const struct db_store_product *p,
      * app.store.list-product refused them outright. */
     validates_custom(errors,
         model_string_is_printable(p->description) || p->description[0] == '\0',
-        "description", "contains non-printable characters");
+        "description", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(p->token_id) || p->token_id[0] == '\0',
-        "token_id", "contains non-printable characters");
+        "token_id", "contains non-printable characters; remove hidden or control characters");
     return !ar_errors_any(errors);
 }
 
@@ -89,28 +89,28 @@ bool db_store_order_validate(const struct db_store_order *o,
     validates_non_negative(errors, o, created_at);
     validates_custom(errors,
         strlen(o->customer_addr) <= STORE_ORDER_ADDR_MAX,
-        "customer_addr", "exceeds max length 127");
+        "customer_addr", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(o->payment_addr) <= STORE_ORDER_ADDR_MAX,
-        "payment_addr", "exceeds max length 127");
+        "payment_addr", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(o->payment_txid) <= STORE_ORDER_TXID_MAX,
-        "payment_txid", "exceeds max length 127");
+        "payment_txid", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(o->mint_txid) <= STORE_ORDER_TXID_MAX,
-        "mint_txid", "exceeds max length 127");
+        "mint_txid", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         model_string_is_printable(o->customer_addr),
-        "customer_addr", "contains non-printable characters");
+        "customer_addr", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(o->payment_addr),
-        "payment_addr", "contains non-printable characters");
+        "payment_addr", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(o->payment_txid) || o->payment_txid[0] == '\0',
-        "payment_txid", "contains non-printable characters");
+        "payment_txid", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(o->mint_txid) || o->mint_txid[0] == '\0',
-        "mint_txid", "contains non-printable characters");
+        "mint_txid", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         o->status >= 0 && o->status <= 3,
         "status", "is out of range");

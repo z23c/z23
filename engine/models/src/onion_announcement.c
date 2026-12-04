@@ -66,16 +66,16 @@ bool db_onion_announcement_validate(const struct db_onion_announcement *a,
     validates_non_negative(errors, a, announced_at);
     validates_custom(errors,
         strlen(a->onion_address) <= ONION_ADDRESS_MAX,
-        "onion_address", "exceeds max length 127");
+        "onion_address", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(a->script_hex) <= ONION_SCRIPT_HEX_MAX,
-        "script_hex", "exceeds max length 511");
+        "script_hex", "is too long; shorten it to 511 bytes or fewer");
     validates_custom(errors,
         model_string_is_printable(a->onion_address),
-        "onion_address", "contains non-printable characters");
+        "onion_address", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(a->script_hex) || a->script_hex[0] == '\0',
-        "script_hex", "contains non-printable characters");
+        "script_hex", "contains non-printable characters; remove hidden or control characters");
     alen = strlen(a->onion_address);
     validates_custom(errors,
         alen >= 7 &&

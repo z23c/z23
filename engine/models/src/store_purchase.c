@@ -60,48 +60,48 @@ bool db_store_purchase_validate(const struct db_store_purchase *p,
         "stage", "is out of range");
     validates_custom(errors,
         strlen(p->product_name) <= STORE_PURCHASE_NAME_MAX,
-        "product_name", "exceeds max length 255");
+        "product_name", "is too long; shorten it to 255 bytes or fewer");
     validates_custom(errors,
         strlen(p->token_id) <= STORE_PURCHASE_TOKEN_MAX,
-        "token_id", "exceeds max length 64");
+        "token_id", "is too long; shorten it to 64 bytes or fewer");
     validates_custom(errors,
         strlen(p->payment_addr) <= STORE_PURCHASE_ADDR_MAX,
-        "payment_addr", "exceeds max length 127");
+        "payment_addr", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(p->customer_addr) <= STORE_PURCHASE_ADDR_MAX,
-        "customer_addr", "exceeds max length 127");
+        "customer_addr", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(p->memo) <= STORE_PURCHASE_MEMO_MAX,
-        "memo", "exceeds max length 63");
+        "memo", "is too long; shorten it to 63 bytes or fewer");
     validates_custom(errors,
         strlen(p->output_path) <= STORE_PURCHASE_PATH_MAX,
-        "output_path", "exceeds max length 511");
+        "output_path", "is too long; shorten it to 511 bytes or fewer");
     validates_custom(errors,
         strlen(p->operation_id) <= STORE_PURCHASE_OPID_MAX,
-        "operation_id", "exceeds max length 127");
+        "operation_id", "is too long; shorten it to 127 bytes or fewer");
     validates_custom(errors,
         strlen(p->last_error) <= STORE_PURCHASE_ERROR_MAX,
-        "last_error", "exceeds max length 191");
+        "last_error", "is too long; shorten it to 191 bytes or fewer");
     validates_custom(errors,
         strlen(p->seller_onion) <= STORE_PURCHASE_ONION_MAX,
-        "seller_onion", "exceeds max length 62");
+        "seller_onion", "is too long; shorten it to 62 bytes or fewer");
     validates_custom(errors,
         model_string_is_printable(p->seller_onion) ||
             p->seller_onion[0] == '\0',
-        "seller_onion", "contains non-printable characters");
+        "seller_onion", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(p->payment_addr),
-        "payment_addr", "contains non-printable characters");
+        "payment_addr", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(p->memo),
-        "memo", "contains non-printable characters");
+        "memo", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(p->customer_addr) ||
             p->customer_addr[0] == '\0',
-        "customer_addr", "contains non-printable characters");
+        "customer_addr", "contains non-printable characters; remove hidden or control characters");
     validates_custom(errors,
         model_string_is_printable(p->token_id) || p->token_id[0] == '\0',
-        "token_id", "contains non-printable characters");
+        "token_id", "contains non-printable characters; remove hidden or control characters");
     return !ar_errors_any(errors);
 }
 
