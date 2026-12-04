@@ -47,13 +47,13 @@ static bool price_push(struct prices *p, const char *tu, double cpu)
     if (p->n == p->cap) {
         if (p->cap > SIZE_MAX / 2 ||
             (p->cap ? p->cap * 2 : 4096) > SIZE_MAX / sizeof(*p->v)) {
-            fprintf(stderr, "sem-replay: price table capacity overflow\n");
+            fprintf(stderr, "sem-replay: the compile-cost table is too large to grow safely; report a smaller replay set\n");
             return false;
         }
         size_t cap = p->cap ? p->cap * 2 : 4096;
         struct price_row *v = zcl_realloc(p->v, cap * sizeof(*v), "sem_replay_price_row");
         if (v == NULL) {
-            fprintf(stderr, "sem-replay: out of memory in the price table\n");
+            fprintf(stderr, "sem-replay: not enough memory to load compile costs; free memory or report a smaller replay set\n");
             return false;
         }
         p->v = v;
@@ -61,7 +61,7 @@ static bool price_push(struct prices *p, const char *tu, double cpu)
     }
     char *dup = zcl_strdup(tu, "sem_replay_price_tu");
     if (dup == NULL) {
-        fprintf(stderr, "sem-replay: out of memory in the price table\n");
+        fprintf(stderr, "sem-replay: not enough memory to load compile costs; free memory or report a smaller replay set\n");
         return false;
     }
     p->v[p->n] = (struct price_row){.tu = dup, .cpu = cpu, .n = 1};
@@ -106,7 +106,7 @@ static bool prices_load(struct prices *p, const char *path)
     if (fp != NULL && fclose(fp) != 0)
         ok = false;
     if (!ok)
-        fprintf(stderr, "sem-replay: malformed cost record %s\n", path);
+        fprintf(stderr, "sem-replay: could not read valid compile costs from %s; check file access and tab-separated source paths and CPU times\n", path);
     prices_average(p);
     return ok;
 }

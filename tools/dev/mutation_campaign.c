@@ -68,20 +68,23 @@ static void mc_usage(FILE *f)
             "usage: mutation-campaign --file=REL.c --group=TEST_GROUP [options]\n"
             "       mutation-campaign --file=REL.c --list\n"
             "\n"
-            "  --file=REL       checkout-relative C source to mutate\n"
-            "  --group=NAME     registered test group to run per mutant\n"
+            "  --file=REL       C source path relative to the checkout root\n"
+            "  --group=NAME     registered test group to run for each changed copy\n"
             "  --target=NAME    make target that builds the runner\n"
             "                   (default: test_parallel)\n"
             "  --work=DIR       scratch directory (default: build/mutation-campaign)\n"
             "  --limit=N        stop after N mutants (0 = full campaign)\n"
             "  --report=PATH    also write a machine-readable report\n"
-            "  --list           enumerate mutants and exit; builds nothing\n"
+            "  --list           list proposed code changes without building or testing\n"
             "  --no-cache       ignore and do not write the per-mutant cache\n"
-            "  --quiet          only the summary and the survivors\n"
-            "  --build-timeout=SEC   default 900; 0 = runner fallback\n"
-            "  --test-timeout=SEC    default 300; 0 = runner fallback\n"
-            "  Numeric values are unsigned decimal integers; timeouts must\n"
-            "  fit in int milliseconds.\n");
+            "  --quiet          show only the summary and changes the tests missed\n"
+            "  --build-timeout=SEC   build time limit in seconds (default 900)\n"
+            "  --test-timeout=SEC    test time limit in seconds (default 300)\n"
+            "  Use whole decimal numbers with no sign. A timeout of 0 uses\n"
+            "  the runner's fallback limit; other timeouts must fit in int milliseconds.\n"
+            "\n"
+            "  Start with --file=REL.c --list to preview the changes.\n"
+            "  Then replace --list with --group=TEST_GROUP to check which changes your tests detect.\n");
 }
 
 static bool mc_prefix(const char *arg, const char *key, const char **val)

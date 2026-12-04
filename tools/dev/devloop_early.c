@@ -384,10 +384,10 @@ static void early_judge(const struct zcl_devloop_process_result *p, bool ran,
 static void early_report(const struct zcl_devloop_early_receipt *r)
 {
     fprintf(stderr,
-            "[devloop] early feedback (not proof) %s: %u facts groups on "
+            "[devloop] early feedback (not proof) %s: %u selected test groups on "
             "candidate %.12s, %u run, %u skipped as closure-unchanged "
-            "(~%lld ms saved), %u failed, first new-bytes execution %lld ms "
-            "after the edit, %lld ms wall%s%s; the full plan still runs\n",
+            "(~%lld ms saved), %u failed, first test of the new build %lld ms "
+            "after the edit, %lld ms elapsed%s%s; the full plan still runs\n",
             r->status, r->group_count, r->artifact_sha256, r->run_count,
             r->skip.groups_skipped, (long long)(r->skip.saved_us / 1000),
             r->groups_failed, (long long)(r->first_exec_us / 1000),
@@ -402,7 +402,7 @@ static void early_report_skips(const struct zcl_devloop_early_skip *s)
         if (s->rows[i].skip)
             fprintf(stderr,
                     "[devloop] early feedback %s skipped: closure-unchanged "
-                    "key=%s\n",
+                    "key=%s (test inputs match the previous early PASS; the full plan still runs)\n",
                     s->rows[i].group, s->rows[i].key);
 }
 
