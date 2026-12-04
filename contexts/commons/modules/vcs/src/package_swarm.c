@@ -147,14 +147,14 @@ bool vcs_package_swarm_serialize(
     uint8_t *out, size_t out_capacity, size_t *out_len)
 {
     if (!out_len)
-        LOG_FAIL("vcs.swarm", "null swarm serialization length output");
+        LOG_FAIL("vcs.swarm", "Cannot prepare the package transfer: provide an output length destination.");
     *out_len = 0;
     size_t required = vcs_package_swarm_wire_size(message);
     if (required == 0 || required > VCS_PACKAGE_SWARM_MAX_WIRE_BYTES)
-        LOG_FAIL("vcs.swarm", "invalid package swarm message");
+        LOG_FAIL("vcs.swarm", "Cannot prepare the package transfer: check the message fields and size limits.");
     *out_len = required;
     if (!out || out_capacity < required)
-        LOG_FAIL("vcs.swarm", "package swarm output too small");
+        LOG_FAIL("vcs.swarm", "Cannot prepare the package transfer: provide an output buffer with the reported required size.");
 
     memcpy(out, package_swarm_magic, sizeof(package_swarm_magic));
     vcs_wr_u16le(out + 4, VCS_PACKAGE_SWARM_VERSION);
@@ -195,10 +195,10 @@ bool vcs_package_swarm_serialize(
         off += 32;
         break;
     default:
-        LOG_FAIL("vcs.swarm", "unreachable package swarm type");
+        LOG_FAIL("vcs.swarm", "The package transfer encoder reached an unexpected message type. Report this error with your software version.");
     }
     if (off != required)
-        LOG_FAIL("vcs.swarm", "package swarm size invariant failed");
+        LOG_FAIL("vcs.swarm", "The encoded package transfer size did not match the expected size. Report this error with your software version.");
     return true;
 }
 

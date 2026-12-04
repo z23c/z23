@@ -386,11 +386,11 @@ bool vcs_zcode_work_swarm_serialize(
     uint8_t *out, size_t out_cap, size_t *out_len)
 {
     if (!out_len)
-        LOG_FAIL("vcs.work_swarm", "null serialization length");
+        LOG_FAIL("vcs.work_swarm", "Cannot prepare the work transfer: provide an output length destination.");
     *out_len = 0;
     size_t need = vcs_zcode_work_swarm_wire_size(m);
     if (!need || !out || out_cap < need)
-        LOG_FAIL("vcs.work_swarm", "invalid message or short output");
+        LOG_FAIL("vcs.work_swarm", "Cannot prepare the work transfer: check the message fields and provide a buffer large enough for the message.");
     struct zcl_codec_writer writer;
     zcl_codec_writer_init(&writer, out, out_cap);
     bool ok = zcws_write_header(&writer, m);
@@ -402,7 +402,7 @@ bool vcs_zcode_work_swarm_serialize(
     }
     size_t written = 0;
     if (!ok || !zcl_codec_writer_finish(&writer, &written) || written != need)
-        LOG_FAIL("vcs.work_swarm", "wire size invariant failed");
+        LOG_FAIL("vcs.work_swarm", "The work transfer could not be encoded to its expected size. Report this error with your software version.");
     *out_len = written;
     return true;
 }
@@ -760,11 +760,11 @@ static bool zcws_parse_body(uint8_t type, size_t len,
 bool vcs_zcode_work_swarm_parse(
     const uint8_t *wire, size_t len, struct vcs_zcode_work_swarm_message *out)
 {
-    if (!out) LOG_FAIL("vcs.work_swarm", "null parse output");
+    if (!out) LOG_FAIL("vcs.work_swarm", "Cannot read the work transfer: provide a destination for the decoded message.");
     memset(out, 0, sizeof(*out));
     uint8_t type = 0;
     if (!zcws_header_valid(wire, len, &type))
-        LOG_FAIL("vcs.work_swarm", "invalid work swarm header");
+        LOG_FAIL("vcs.work_swarm", "Cannot read the work transfer header. Check that the message is complete and both peers use compatible versions.");
     out->type = type;
     struct zcl_codec_reader reader;
     zcl_codec_reader_init(&reader, wire + VCS_ZCODE_WORK_SWARM_HEADER_BYTES,
@@ -774,7 +774,7 @@ bool vcs_zcode_work_swarm_parse(
     return true;
 reject:
     memset(out, 0, sizeof(*out));
-    LOG_FAIL("vcs.work_swarm", "noncanonical work swarm payload");
+    LOG_FAIL("vcs.work_swarm", "Cannot read the work transfer contents: the message does not match the required format. Check the sending peer's software version.");
 }
 
 static bool zcws_result_request_bound(

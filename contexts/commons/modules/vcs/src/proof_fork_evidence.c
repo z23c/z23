@@ -208,7 +208,7 @@ static size_t pfe_pin_chosen(const struct vcs_proof_receiver *view,
             enum vcs_package_store_result r =
                 vcs_package_store_pin(store, is->pair[j], true);
             if (r != VCS_PACKAGE_STORE_OK) {
-                LOG_ERROR(PFE_LOG, "evidence: equivocation pin refused: %s",
+                LOG_ERROR(PFE_LOG, "Could not retain signed evidence of conflicting proofs: %s. Check the package store's availability and write permissions before retrying.",
                           vcs_package_store_result_string(r));
                 both = false;
             }
