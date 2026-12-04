@@ -42,7 +42,7 @@ static bool work_progress_publish(
     struct vcs_zcode_work_progress_v1 progress;
     if (!work_progress_make(&progress, request, stage, observed_unix,
                             secret, pubkey)) {
-        LOG_WARN("net.zcode_swarm", "progress %u could not be signed", stage);
+        LOG_WARN("net.zcode_swarm", "Could not sign the progress update for stage %u; this update was not sent", stage);
         return false;
     }
     enum vcs_zcode_work_node_result result =
@@ -64,7 +64,7 @@ static bool work_progress_publish(
     }
     if (result != VCS_ZCODE_WORK_NODE_OK &&
         result != VCS_ZCODE_WORK_NODE_REPLAY)
-        LOG_WARN("net.zcode_swarm", "progress %u: %s", stage,
+        LOG_WARN("net.zcode_swarm", "Could not send the progress update for stage %u: %s", stage,
                  vcs_zcode_work_node_result_string(result));
     return result == VCS_ZCODE_WORK_NODE_OK ||
         result == VCS_ZCODE_WORK_NODE_REPLAY;

@@ -334,7 +334,7 @@ bool boot_review_recovery_reconcile(struct node_db *ndb, unsigned slot)
         review_recovery_committed_match(ndb, peer, observed_at, &request, &admission, &result) &&
         boot_review_recovery_clear(ndb, slot) && node_db_commit(ndb);
     if (!ok && !node_db_rollback(ndb))
-        LOG_ERROR("net.zcode_swarm", "review reconciliation rollback failed");
+        LOG_ERROR("net.zcode_swarm", "Could not undo the database changes while recovering a review; check the database error logs before retrying");
     return ok;
 }
 

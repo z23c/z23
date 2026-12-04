@@ -163,12 +163,11 @@ static void quarantine_borrowed_seed(const char *datadir, const char *seed_path)
     }
     platform_private_directory_close(qdir_handle);
     LOG_WARN("boot",
-             "[boot] sovereign consensus bundle installed here "
-             "(consensus-bundle-installed marker present) — REFUSING to "
-             "auto-load leftover borrowed starter-pack seed %s; quarantined it "
-             "to %s. Cure doctrine: the installed state is authoritative, a "
-             "borrowed zclassicd-minted seed must never overwrite it. Delete "
-             "%s manually to reclaim disk once the install is confirmed.",
+             "[boot] A chain snapshot installation is recorded here "
+             "(consensus-bundle-installed marker present). Moved the leftover "
+             "starter-pack seed %s to %s so it cannot replace the installed "
+             "snapshot during startup. After confirming the installation, "
+             "you can delete %s to free disk space.",
              base, dst, dst);
 }
 
