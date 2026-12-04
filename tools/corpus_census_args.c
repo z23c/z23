@@ -214,11 +214,11 @@ static bool seed_check_not_under_repo(const char *path, const char *repo_real)
 {
     const char *slash = strrchr(path, '/');
     if (!slash)
-        LOG_FAIL(CENSUS_LOG, "signer seed path %s has no directory", path);
+        LOG_FAIL(CENSUS_LOG, "signer seed path %s has no directory; use --signer-seed-file with a path outside the repository, including its directory", path);
     size_t dir_len = (size_t)(slash - path);
     char *dir = zcl_malloc(dir_len + 1u, "corpus.seed.dir");
     if (!dir)
-        LOG_FAIL(CENSUS_LOG, "seed dir alloc");
+        LOG_FAIL(CENSUS_LOG, "could not allocate memory to check the signer seed directory; free some memory and retry");
     memcpy(dir, path, dir_len);
     dir[dir_len] = '\0';
     char resolved[4096];
@@ -228,7 +228,7 @@ static bool seed_check_not_under_repo(const char *path, const char *repo_real)
             (resolved[rlen] == '/' || resolved[rlen] == '\0')) {
             free(dir);
             LOG_FAIL(CENSUS_LOG,
-                     "signer seed %s would live under the repo %s", path,
+                     "signer seed %s would live under the repo %s; choose --signer-seed-file outside the repository", path,
                      repo_real);
         }
     }

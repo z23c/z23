@@ -46,7 +46,7 @@ static int ah_require_label(const char *name, const char *s)
 {
     if (arena_hud_label_ok(s))
         return ARENA_HUD_OK;
-    ah_err("HUD label is not Basic Latin; glyphs are not invented", name);
+    ah_err("HUD label is not Basic Latin; use printable English letters, numbers, spaces, and punctuation", name);
     return ARENA_HUD_FAIL;
 }
 

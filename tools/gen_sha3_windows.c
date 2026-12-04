@@ -323,14 +323,14 @@ static bool parse_cli_arg(struct cli *c, const char *prog, const char *a)
     if (parse_cli_store_arg(c, a)) return true;
     if (strncmp(a, "--check-window=", 15) == 0) {
         if (!parse_nonnegative_int(a + 15, &c->check_window)) {
-            fprintf(stderr, "--check-window must be >= 0\n");
+            fprintf(stderr, "--check-window must be >= 0; enter a whole-number window index, such as --check-window=0.\n");
             return false;
         }
         return true;
     }
     if (strncmp(a, "--confirm-depth=", 16) == 0) {
         if (!parse_nonnegative_int(a + 16, &c->confirm_depth)) {
-            fprintf(stderr, "--confirm-depth must be >= 0\n");
+            fprintf(stderr, "--confirm-depth must be >= 0; enter a whole number of blocks, such as --confirm-depth=6.\n");
             return false;
         }
         return true;
@@ -343,7 +343,7 @@ static bool parse_cli_arg(struct cli *c, const char *prog, const char *a)
                "[--confirm-depth=N]\n", prog);
         return false;
     }
-    fprintf(stderr, "unknown arg: %s\n", a);
+    fprintf(stderr, "unknown arg: %s; use --help to see the available options.\n", a);
     return false;
 }
 
