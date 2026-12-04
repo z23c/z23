@@ -117,7 +117,7 @@ static void ztc_observe_supplied(const struct zcl_command_request *request,
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
             "TOOLCHAIN_OBSERVATION_FAILED", "observe", false, false,
-            "could not render the supplied capsule observation",
+            "Could not prepare the compiler identity results. Close unused apps, then try again.",
             "zcode.work.toolchain");
     }
 }

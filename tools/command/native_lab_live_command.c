@@ -53,7 +53,7 @@ static bool live_run(const char *stage, zcl_command_handler_fn handler,
     struct zcl_command_request sub = { .input = input, .view = outer->view };
     bool ok = built && live_stage(stage, handler, &sub, mutated, reply, step);
     if (!built) {
-        lab_fail(reply, "LAB_ALLOC", stage, "the stage request could not be allocated");
+        lab_fail(reply, "LAB_ALLOC", stage, "There was not enough memory to prepare the next step. Close unused apps, then try again.");
         reply->error.mutated = mutated;
     }
     json_free(input);
@@ -228,8 +228,8 @@ static void live_receipt(struct zcl_command_reply *reply,
         reply->data = out;
         reply->error.mutated = true;
         /* What the owner may do next; neither repeats anything this call did. */
-        live_next(reply, "plugin.call", "name", name, "run the current generation once");
-        live_next(reply, "plugin.status", "name", name, "read the current generation");
+        live_next(reply, "plugin.call", "name", name, "Run the plugin's current version once.");
+        live_next(reply, "plugin.status", "name", name, "See which plugin version is currently selected.");
         return;
     }
     json_free(&out);

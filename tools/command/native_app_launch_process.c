@@ -355,7 +355,7 @@ static enum app_raise_outcome app_os_raise(long pid, char *note,
     bool known = false;
     bool handles = app_proc_catches_usr1(pid, &known);
     if (!known) {
-        snprintf(note, note_size, "cannot read the process signal mask");
+        snprintf(note, note_size, "Could not check whether this app can bring its window forward. Select its window manually.");
         return APP_RAISE_FAILED;
     }
     if (!handles) {
@@ -365,10 +365,10 @@ static enum app_raise_outcome app_os_raise(long pid, char *note,
     }
 #endif
     if (kill((pid_t)pid, SIGUSR1) != 0) {
-        snprintf(note, note_size, "SIGUSR1 failed: %s", strerror(errno));
+        snprintf(note, note_size, "Could not ask the app to bring its window forward. Select its window manually. Details: %s", strerror(errno));
         return APP_RAISE_FAILED;
     }
-    snprintf(note, note_size, "sent SIGUSR1");
+    snprintf(note, note_size, "Asked the app to bring its window forward.");
     return APP_RAISE_DELIVERED;
 }
 
@@ -659,7 +659,7 @@ enum app_raise_outcome app_proc_raise(long pid, char *note, size_t note_size)
 {
 #if defined(_WIN32)
     (void)pid;
-    snprintf(note, note_size, "raise is not supported on Windows");
+    snprintf(note, note_size, "Bringing an app window forward is unavailable on Windows. Select its window from the taskbar.");
     return APP_RAISE_FAILED;
 #else
     return app_os_raise(pid, note, note_size);
