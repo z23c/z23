@@ -369,7 +369,7 @@ static bool ballot_status_snapshot(const struct miner_signal_schedule *s,
     if (ok) ok = ballot_authority_current(&snap);
     if (ok) ok = ballot_reply(result, s, &snap, cp->strNetworkID,
                               source, phase, tally.votes, revision);
-    else ballot_fail(result, "Validated ballot history unavailable or chain changed; retry");
+    else ballot_fail(result, "Cannot read a consistent validated ballot history. The history may be unavailable or the chain may have changed; retry the request.");
     free(snap.blocks);
     return ok;
 }

@@ -265,17 +265,17 @@ static bool name_target_args_valid(const char *name, const char *type_str,
 {
     *target_type = 0;
     if (!name || !type_str || !value) {
-        json_set_str(result, "Missing arguments");
+        json_set_str(result, "Provide the name, record type, and value. Use help for this command to see the argument order.");
         return false;
     }
     if (!znam_validate_name(name)) {
-        json_set_str(result, "Invalid name (1-63 chars, lowercase alphanumeric + hyphens)");
+        json_set_str(result, "Use a name with 1-63 characters: lowercase letters, digits, and hyphens. Start and end with a letter or digit.");
         return false;
     }
     *target_type = parse_type(type_str);
     if (*target_type == 0) {
         json_set_str(result,
-            "Invalid type (use: onion, zaddr, taddr, btc, ltc, doge, content)");
+            "Choose a record type: onion, zaddr, taddr, btc, ltc, doge, or content.");
         return false;
     }
     return true;

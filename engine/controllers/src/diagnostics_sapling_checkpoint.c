@@ -67,14 +67,14 @@ bool sapling_checkpoint_dump_state_json(struct json_value *out,
         char reason_buf[192] = "";
         if (write_fail && load_missing_or_corrupt) {
             snprintf(reason_buf, sizeof(reason_buf),
-                     "write_fails=%lld and last_load_detail=missing_or_corrupt",
+                     "Checkpoint writes have failed (%lld), and the startup checkpoint was missing or corrupt. Check node logs and checkpoint directory permissions and free space.",
                      (long long)st.write_fails);
         } else if (write_fail) {
             snprintf(reason_buf, sizeof(reason_buf),
-                     "write_fails=%lld", (long long)st.write_fails);
+                     "Checkpoint writes have failed (%lld). Check node logs and checkpoint directory permissions and free space.", (long long)st.write_fails);
         } else if (load_missing_or_corrupt) {
             snprintf(reason_buf, sizeof(reason_buf),
-                     "last_load_detail=missing_or_corrupt");
+                     "The startup checkpoint was missing or corrupt. Check node logs for the load details and replay progress.");
         }
         diag_push_health(out, ok, reason_buf);
     }
