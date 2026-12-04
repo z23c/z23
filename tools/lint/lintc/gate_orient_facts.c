@@ -391,12 +391,12 @@ static void of_scan_topic_file(struct of_run *r, const char *rel)
     snprintf(path, n, "%s/%s", r->dir, rel);
     FILE *f = access(path, R_OK) == 0 ? fopen(path, "r") : NULL;
     if (!f) {
-        of_fail(r, "FAIL: %s includes unreadable %s", r->index, rel);
+        of_fail(r, "FAIL: %s includes unreadable %s; check the include path and file read permissions", r->index, rel);
         free(path);
         return;
     }
     if (of_has_tab(path))
-        of_fail(r, "FAIL: %s contains a tab", rel);
+        of_fail(r, "FAIL: %s contains a tab; replace tabs with spaces in this topic file", rel);
     of_scan_rows(r, rel, f);
     rewind(f);
     of_scan_dups(r, rel, f);
@@ -424,21 +424,21 @@ int of_scan(const char *dir, FILE *out, FILE *err)
     r.index = of_grow(NULL, n);
     snprintf(r.index, n, "%s/index.def", dir);
     if (access(r.index, R_OK) != 0) {
-        fprintf(err, "FAIL: no readable %s\n", r.index);
+        fprintf(err, "FAIL: no readable %s; restore the index file or check its read permissions\n", r.index);
         free(r.index);
         return 1;
     }
     of_index_load(&ix, r.index);
     int rc = 1;
     if (!ix.any_include)
-        fprintf(err, "FAIL: %s includes no topic file\n", r.index);
+        fprintf(err, "FAIL: %s includes no topic file; add an include for a facts topic file\n", r.index);
     else if (ix.ntopic_rows == 0)
         rc = 1;
     else {
         for (size_t i = 0; i < ix.nfiles; i++)
             of_scan_topic_file(&r, ix.files[i]);
         if (r.rows == 0)
-            fputs("FAIL: scan floor \xE2\x80\x94 zero fact rows scanned\n", err);
+            fputs("FAIL: scan floor \xE2\x80\x94 zero fact rows scanned; check that the included topic files contain ZCL_FACT rows\n", err);
         else if (r.rc == 0) {
             fprintf(out, "orient facts: %ld rows across %zu topics, every path and anchor proved\n",
                     r.rows, of_word_count(ix.topics));

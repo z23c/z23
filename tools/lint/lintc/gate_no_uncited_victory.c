@@ -183,8 +183,8 @@ static int nuv_scan_doc(const char *doc)
     struct stat st;
     if (stat(doc, &st) != 0 || !S_ISREG(st.st_mode)) {
         printf("FAIL: %s is missing — the victory-claim scan set is empty.\n", doc);
-        fputs("      This is the one live-state page; it must exist and carry\n"
-              "      current node state, or an uncited claim could hide here.\n", stdout);
+        fputs("      Restore this live-state page with current node state, then rerun\n"
+              "      the check. Confirm that the path names a regular file.\n", stdout);
         return 2;
     }
     FILE *f = fopen(doc, "r");
@@ -200,8 +200,9 @@ static int nuv_scan_doc(const char *doc)
     for (size_t i = 0; i < n; i++) if (buf[i] == '\n') nlines++;
     if (nlines < 10) {
         printf("FAIL: %s has %d lines (< 10) — hollow scan set.\n", doc, nlines);
-        fputs("      The live-state page must carry real current state, not a\n"
-              "      stub; a near-empty file would pass this gate vacuously.\n", stdout);
+        fputs("      Update the live-state page with real current state and supporting\n"
+              "      evidence. At least 10 newline-terminated lines are required;\n"
+              "      adding blank lines alone does not document the current state.\n", stdout);
         return 2;
     }
     regex_t cite;

@@ -358,9 +358,9 @@ static int sp_one(const char *rev, const char *path, int dedup)
     char *cur = sp_read_file(path, &cl);
     int rc = 2;
     if (!base)
-        fprintf(stderr, "check_split_preserved: cannot read %s at %s\n", path, rev);
+        fprintf(stderr, "check_split_preserved: cannot read %s at %s; check that the base revision exists and contains this repository-relative path\n", path, rev);
     else if (!cur)
-        fprintf(stderr, "check_split_preserved: cannot read %s\n", path);
+        fprintf(stderr, "check_split_preserved: cannot read %s; check the working-tree path and file read permissions\n", path);
     else
         rc = sp_compare(path, base, bl, cur, cl, dedup, sp_header_exists, stdout);
     if (rc == 0)
