@@ -534,7 +534,7 @@ static void render_node(JNIEnv *env, const struct zapp_view *view)
     snprintf(status, sizeof(status), "%s%s", paced[0] ? paced : "Sync status unknown",
              view->busy ? "\nWorking…" : "");
     (void)zj_text(env, sync_view, voice_preview ? "The preview app does not run a node." : status);
-    (void)zj_text(env, connection_view, view->connection[0] ? view->connection : "Connect a laptop to use chat.");
+    (void)zj_text(env, connection_view, view->connection[0] ? view->connection : "To use chat, open More and scan your laptop's pairing QR code.");
     show_transcript(env, view);
     (void)zj_visible(env, transcript_view, view->transcript[0] || view->pending_question[0]);
 }

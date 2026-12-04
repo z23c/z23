@@ -9,7 +9,7 @@
 static struct { jobject root, image, status; uint64_t version; } view;
 static bool layout_views(JNIEnv *env, jobject root, jobject image, jobject status, jobject help)
 {
-    return zj_text(env, help, "Left: fly. Right: fire. Top right: boost. Back: stop.") &&
+    return zj_text(env, help, "Touch the left half to fly, lower right to fire, or top right to boost. Press Back to stop the game.") &&
         zj_typography(env, help, 16, (jint)0xffffffffu) && zj_typography(env, status, 16, (jint)0xffffffffu) &&
         zj_margins(env, image, -1, 0, 1.0f, 0, 0, 0, 0) && zj_append(env, root, image) &&
         zj_append(env, root, status) && zj_append(env, root, help);

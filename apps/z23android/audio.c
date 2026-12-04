@@ -245,7 +245,7 @@ static bool player_wait(struct zapp_player *p, uint64_t limit, const atomic_bool
         if (audio_flag(cancel))
             return audio_notice(error, cap, "Playback cancelled.");
         if (atomic_load(&p->failed))
-            return audio_notice(error, cap, "Playback stopped. The audio output changed.");
+            return audio_notice(error, cap, "Playback stopped. Check your speaker or headphones, then try again.");
         if (tail != last) { last = tail; progress = now; }
         if (now < 0 || progress < 0 || now - progress >= AUDIO_STALL_NS)
             return audio_notice(error, cap, "Playback stopped responding. Try again.");
