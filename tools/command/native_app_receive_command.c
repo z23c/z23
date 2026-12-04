@@ -101,7 +101,7 @@ static bool ar_datadir(struct receive_work *w, struct zcl_command_reply *reply)
         bool selected;
         if (!app_desktop_profile_resolve(w->datadir, sizeof(w->datadir), &selected, reply)) return false;
         return json_push_kv_str(&w->receiver_args, "datadir", w->datadir) ||
-            ar_fail(reply, "OUT_OF_MEMORY", "Cannot retain the resolved datadir.");
+            ar_fail(reply, "OUT_OF_MEMORY", "There is not enough memory to keep the selected app data folder. Close other apps and try again.");
     }
     const char *dir = zcl_package_copy_datadir(&w->receiver_args, reply, "app.receive");
     if (!dir) return false;
@@ -110,7 +110,7 @@ static bool ar_datadir(struct receive_work *w, struct zcl_command_reply *reply)
     memcpy(w->datadir, dir, strlen(dir) + 1);
     return json_get(&w->receiver_args, "datadir") ||
         json_push_kv_str(&w->receiver_args, "datadir", w->datadir) ||
-        ar_fail(reply, "OUT_OF_MEMORY", "Cannot retain the resolved datadir.");
+        ar_fail(reply, "OUT_OF_MEMORY", "There is not enough memory to keep the selected app data folder. Close other apps and try again.");
 }
 /* Find an existing canonical ancestor without writes. Missing suffixes are
  * created relative to retained handles only after native confirmation. */

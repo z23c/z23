@@ -311,7 +311,7 @@ void zcl_native_handle_yardsale_guide(
         request->input->num_children != 0) {
         ys_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                 "BAD_YARDSALE_GUIDE_INPUT", "validate", false,
-                "yardsale guide accepts no input keys", "yardsale.guide");
+                "To view the yardsale guide, leave out input fields or pass an empty JSON object ({}).", "yardsale.guide");
         return;
     }
     bool ok = ys_guide_push_fields(&reply->data);
@@ -324,5 +324,5 @@ void zcl_native_handle_yardsale_guide(
     if (!ok)
         ys_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                 "YARDSALE_GUIDE_OUTPUT", "render", false,
-                "the sell guide could not be rendered", "yardsale.guide");
+                "The selling guide could not be prepared. Try opening the guide again.", "yardsale.guide");
 }

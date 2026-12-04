@@ -259,7 +259,7 @@ static bool app_state_paths(const struct app_launch_env *env,
         snprintf(text, sizeof(text), "cannot prepare the app state directory "
                  "%.256s: %s", env->state_dir, strerror(errno));
         app_fail(out, APP_STAGE_STATE_FAILED, text,
-                 "check that it is a directory you own");
+                 "check that this folder belongs to you and that you can write to it, then try opening the app again");
         return false;
     }
     return true;
