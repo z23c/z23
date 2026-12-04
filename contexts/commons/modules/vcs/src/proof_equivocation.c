@@ -34,11 +34,11 @@ static bool peq_parse_header(const uint8_t *wire, size_t wire_len,
                              size_t *item_len_out)
 {
     if (!wire || wire_len < VCS_PROOF_EQUIVOCATION_HEADER_BYTES)
-        LOG_RETURN(false, PEQ_LOG, "equivocation: short or null wire");
+        LOG_RETURN(false, PEQ_LOG, "Cannot read conflict evidence: the data is missing or incomplete. Fetch the complete evidence and retry.");
     if (memcmp(wire, PEQ_MAGIC, 8) != 0 ||
         zcl_read_u32_le(wire + 8) != PEQ_VERSION ||
         wire[13] != 0 || wire[14] != 0 || wire[15] != 0)
-        LOG_RETURN(false, PEQ_LOG, "equivocation: bad header");
+        LOG_RETURN(false, PEQ_LOG, "Cannot read conflict evidence: its header is invalid or unsupported. Check that the source provides a supported evidence format.");
     if (wire[12] == VCS_PROOF_EQUIVOCATION_TICKET_SEQ &&
         wire_len == VCS_PROOF_EQUIVOCATION_TICKET_WIRE_BYTES) {
         *kind_out = VCS_PROOF_EQUIVOCATION_TICKET_SEQ;
@@ -51,7 +51,7 @@ static bool peq_parse_header(const uint8_t *wire, size_t wire_len,
         *item_len_out = VCS_PROOF_CHECKPOINT_WIRE_BYTES;
         return true;
     }
-    LOG_RETURN(false, PEQ_LOG, "equivocation: unsupported kind or wire length");
+    LOG_RETURN(false, PEQ_LOG, "Cannot read conflict evidence: its type or size is unsupported. Check the evidence format and fetch a complete copy.");
 }
 
 static bool peq_verify_tickets(const uint8_t *w0, const uint8_t *w1,

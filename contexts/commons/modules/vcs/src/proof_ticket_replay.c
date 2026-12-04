@@ -22,7 +22,7 @@ bool pts_entry_signed(const struct pr_entry *e)
 
 static enum pts_verdict pts_isolate_why(const char *why)
 {
-    LOG_WARN(PTP_LOG, "rebuild: issuer history cannot replay: %s", why);
+    LOG_WARN(PTP_LOG, "Cannot rebuild this issuer's proof history: %s. Fetch a complete, valid history and retry.", why);
     return PTS_ISOLATE;
 }
 

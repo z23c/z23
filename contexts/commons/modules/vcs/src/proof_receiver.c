@@ -17,7 +17,7 @@ struct vcs_proof_receiver *vcs_proof_receiver_new(void)
 {
     struct vcs_proof_receiver *r =
         zcl_calloc(1, sizeof(*r), "proof_receiver");
-    if (!r) LOG_RETURN(NULL, PRV_LOG, "receiver: out of memory");
+    if (!r) LOG_RETURN(NULL, PRV_LOG, "Not enough memory to receive package verification proofs. Close unused applications and retry.");
     return r;
 }
 
