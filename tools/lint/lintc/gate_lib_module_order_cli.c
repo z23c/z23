@@ -25,10 +25,12 @@ static const char k_lmg_usage[] =
     "  --obj-dir   measure exactly this directory of objects\n"
     "  --obj-root  measure only this object root (its newest epoch, else the\n"
     "              root itself) instead of the build/obj-first search\n"
-    "Run from the repo root. With neither flag, $ZCL_LINKGRAPH_OBJ_DIR then\n"
-    "the first warm of build/obj build/test-rel-obj build/test-obj\n"
-    "build/test-asan-obj build/dev-obj is measured. Exit 1: nothing to\n"
-    "measure; 3: objects exist but yielded no edges (slim LTO objects).\n";
+    "Run from the repository root. Without --obj-dir or --obj-root, use\n"
+    "$ZCL_LINKGRAPH_OBJ_DIR when set; otherwise use the first directory with\n"
+    "objects in build/obj build/test-rel-obj build/test-obj build/test-asan-obj\n"
+    "build/dev-obj. Exit 1: nothing to measure; build objects first. Exit 3:\n"
+    "objects exist but yielded no edges (slim LTO objects); provide objects\n"
+    "that nm can read, or configure nm with the matching LTO plugin.\n";
 
 static const struct { const char *flag; int mode; } k_lmg_modes[] = {
     { "--summary", LMG_SUMMARY }, { "--edges", LMG_EDGES },

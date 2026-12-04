@@ -50,7 +50,7 @@ static int agc_field(const struct lcp_buf *out, const char *file,
 {
     if (out->data && memmem(out->data, out->len, pat, strlen(pat)))
         return 0;
-    fprintf(stderr, "%s: FAIL: missing pattern %s in %s\n", k_agc_gate, pat,
+    fprintf(stderr, "%s: FAIL: missing pattern %s in %s; check that the node binary supports agentdeployguard and returns the expected JSON fields\n", k_agc_gate, pat,
             file);
     return 1;
 }
@@ -109,7 +109,7 @@ static int agc_exec(const char *home, char *const *av, struct lcp_buf *out,
 static int agc_rc_fail(const char *which, int got, int want)
 {
     char msg[AGC_PATH];
-    if (ovf(snprintf(msg, sizeof msg, "%s case exited %d, expected %d", which,
+    if (ovf(snprintf(msg, sizeof msg, "%s case exited %d, expected %d; check node stderr or rerun agentdeployguard with the same arguments for details", which,
                      got, want), sizeof msg))
         return 2;
     return agc_fail(msg);

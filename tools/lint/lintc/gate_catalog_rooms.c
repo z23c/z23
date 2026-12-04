@@ -55,7 +55,7 @@ static int crm_add(struct crm_set *s, const char *path)
     if (crm_has(s, path))
         return 0;
     if (s->n >= CRM_ROOMS || strlen(path) >= CRM_PATH)
-        return die("check-catalog-rooms: more rooms than the gate bounds: %s\n", path);
+        return die("check-catalog-rooms: more rooms than the gate bounds: %s; check the room count and path length against CRM_ROOMS and CRM_PATH\n", path);
     memcpy(s->path[s->n], path, strlen(path) + 1);
     s->n++;
     return 0;
@@ -78,7 +78,7 @@ static int crm_note(const char *line, const char *prefix, struct crm_scan *s)
         return 0;
     char room[CRM_PATH];
     if (len >= sizeof room)
-        return die("check-catalog-rooms: room path too long: %s\n", line);
+        return die("check-catalog-rooms: room path too long: %s; shorten the include path or update CRM_PATH to fit the intended room path\n", line);
     memcpy(room, line, len);
     room[len] = '\0';
     return crm_add(&s->set, room);
@@ -207,7 +207,7 @@ int check_catalog_rooms_run(int argc, char **argv)
 {
     (void)argv;
     if (argc > 0)
-        return die("check-catalog-rooms: takes no arguments%s\n", "");
+        return die("check-catalog-rooms: takes no arguments%s; run z23-lint check-catalog-rooms from the repository root\n", "");
     char root[4096];
     struct crm_files in;
     if (cic_repo_root(root, sizeof root) || crm_open_all(root, &in))
