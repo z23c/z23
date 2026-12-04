@@ -69,6 +69,7 @@ static int cd_colon_path(void)
     struct compiler_diag d;
     static const char one[] = "dir/a:b.c:9: error: x";
     static const char two[] = "/x/y/12:34.c:56:78: error: z";
+    static const char three[] = "dir:1:2:(.text+0xnotes/a.c:3: error: x";
     TEST_CASE("compiler_diag: a path with colons ends at the location a severity follows") {
         ASSERT(compiler_diag_line(one, strlen(one), &d));
         ASSERT(strcmp(d.file, "dir/a:b.c") == 0);
@@ -78,6 +79,9 @@ static int cd_colon_path(void)
         ASSERT(strcmp(d.file, "/x/y/12:34.c") == 0);
         ASSERT(d.line == 56 && d.col == 78);
         ASSERT(strcmp(d.message, "z") == 0);
+        ASSERT(compiler_diag_line(three, strlen(three), &d));
+        ASSERT(strcmp(d.file, "dir:1:2:(.text+0xnotes/a.c") == 0);
+        ASSERT(d.line == 3 && d.col == 0);
     } TEST_END
     return failures;
 }
@@ -317,10 +321,45 @@ static int cd_line_text(void)
     return failures;
 }
 
+static int cd_invalid_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("compiler_diag: invalid pointers and out-of-range locations are refused untouched") {
+        struct compiler_diag d;
+        memcpy(&d, untouched(), sizeof d);
+        ASSERT(!compiler_diag_line(NULL, 1, &d));
+        ASSERT(!compiler_diag_line("a.c:1: error: x", 15, NULL));
+        ASSERT(!compiler_diag_line("", 0, &d));
+        ASSERT(compiler_diag_scan(NULL, cd_take, NULL) == 0);
+        ASSERT(compiler_diag_scan(cd_text, NULL, NULL) == 0);
+        static const char *const bad[] = {
+            "a.c:-1: error: x",
+            "a.c:2147483648: error: x",
+            "a.c:9999999999999999999999999999999999999: error: x",
+            "a.c:1:2147483648: error: x",
+            "a.c:1:9999999999999999999999999999999999999: error: x",
+            "a.c:2147483648:(.text+0x1): undefined reference to `x'",
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            ASSERT(!compiler_diag_line(bad[i], strlen(bad[i]), &d));
+            ASSERT(memcmp(&d, untouched(), sizeof d) == 0);
+        }
+        char edge[100];
+        int n = snprintf(edge, sizeof edge, "a.c:%d:%d: error: x", INT_MAX, INT_MAX);
+        ASSERT(n > 0 && (size_t)n < sizeof edge);
+        ASSERT(compiler_diag_line(edge, (size_t)n, &d));
+        ASSERT(d.line == INT_MAX && d.col == INT_MAX);
+        errno = ERANGE;
+        ASSERT(compiler_diag_line("a.c:0:0: error: x", 18, &d));
+        ASSERT(d.line == 0 && d.col == 0);
+    } TEST_END
+    return failures;
+}
+
 int test_compiler_diag(void)
 {
     return cd_error() + cd_severities() + cd_colon_path() + cd_linker() +
            cd_other_lines() + cd_scan_order() + cd_scan_stops() +
            cd_scan_empty() + cd_bounds() + cd_long_file() + cd_rename() +
-           cd_rename_refused() + cd_line_text();
+           cd_rename_refused() + cd_line_text() + cd_invalid_bounds();
 }

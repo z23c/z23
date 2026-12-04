@@ -10,6 +10,8 @@
 #include "zutf8/zutf8.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,37 +53,60 @@ static bool linker_severity(const char *p, char *sev, const char **rest)
 }
 
 /* Parse "file:line:col: severity: message" (column optional). */
+static bool location_number(const char *p, char **end, long *value)
+{
+    errno = 0;
+    *value = strtol(p, end, 10);
+    return *end != p && errno != ERANGE && *value >= 0 && *value <= INT_MAX;
+}
+
+static int location(const char *p, struct compiler_diag *got,
+                     const char **msg)
+{
+    char *end;
+    long ln, col = 0;
+    bool line_valid = location_number(p + 1, &end, &ln);
+    if (end == p + 1)
+        return 0;
+    bool has_col = *end == ':' && isdigit((unsigned char)end[1]);
+    bool col_valid = true;
+    if (has_col)
+        col_valid = location_number(end + 1, &end, &col);
+    if (*end != ':')
+        return 0;
+    if (!(severity(end + 1, got->severity, msg) ||
+          linker_severity(end + 1, got->severity, msg)))
+        return 0;
+    if (has_col && strncmp(end + 1, "(.text+0x", 9) == 0)
+        return -1;
+    if (!line_valid || !col_valid)
+        return -1;
+    got->line = (int)ln;
+    got->col = (int)col;
+    return 1;
+}
+
 bool compiler_diag_line(const char *line, size_t len,
                         struct compiler_diag *d)
 {
+    if (!line || !d || len == 0)
+        return false;
     struct compiler_diag got; /* written whole, and only on success */
     char buf[COMPILER_DIAG_LINE];
     snprintf(buf, sizeof(buf), "%.*s",
              (int)(len < sizeof(buf) - 1 ? len : sizeof(buf) - 1), line);
     const char *p = strchr(buf, ':');
-    char *end;
     while (p) {
-        long ln = strtol(p + 1, &end, 10);
-        if (end == p + 1) {
-            p = strchr(p + 1, ':');
-            continue;
-        }
-        long col = 0;
-        bool has_col = *end == ':' && end[1] >= '0' && end[1] <= '9';
-        if (has_col)
-            col = strtol(end + 1, &end, 10);
         const char *msg;
-        if (*end == ':' && (severity(end + 1, got.severity, &msg) ||
-                            linker_severity(end + 1, got.severity, &msg))) {
-            if (has_col && strncmp(end + 1, "(.text+0x", 9) == 0)
-                return false;
+        int match = location(p, &got, &msg);
+        if (match < 0)
+            return false;
+        if (match > 0) {
             /* The file is everything before the colon that opens the
              * location, which is as long as the line lets it be. */
             size_t file_len = (size_t)(p - buf);
             memcpy(got.file, buf, file_len);
             got.file[file_len] = '\0';
-            got.line = (int)ln;
-            got.col = (int)col;
             snprintf(got.message, sizeof(got.message), "%s", msg);
             *d = got;
             return true;
@@ -96,6 +121,8 @@ size_t compiler_diag_scan(const char *text,
                                        const struct compiler_diag *diagnostic),
                           void *ctx)
 {
+    if (!text || !sink)
+        return 0;
     size_t n = 0;
     const char *line = text;
     while (*line) {
