@@ -88,6 +88,15 @@ const char *board_push_code_name(unsigned code);
 /* Drop the queue, the inbox and the per-session memory. */
 void board_push_forget(void);
 
+#ifdef ZCL_TESTING
+struct push_peer;
+/* One peer's batch through the sending half's dispatch, as a sending round
+ * ends it: the pushes opened, 0 or 1. The dispatch judges the batch itself
+ * (it must add up) and the peer (the bound session's own key), so a test
+ * can hand it one that does not. */
+size_t boot_fleet_board_fleet_test_push_open(const struct push_peer *p);
+#endif
+
 /* ── the delivery record (boot_fleet_board_delivery.c) ──────────────── */
 
 /* Note what `peer` answered for the `n` posts of one push: from its receipt,

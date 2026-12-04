@@ -22,6 +22,7 @@
 #include "config/mesh_stream.h"
 #include "config/boot_mesh_route.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
 #include "config/boot.h"
 #include "../../../engine/composition/src/boot_fleet_board_carriage_peers_internal.h"
 #include "../../../engine/composition/src/boot_fleet_board_push_internal.h"
@@ -2245,6 +2246,956 @@ static int test_rep_enqueue_wakes(void)
     return failures;
 }
 
+/* ── one sending round, at lane time `now` ──────────────────────────── */
+
+static size_t rfo_send_at(struct rfo *o, int64_t now)
+{
+    return boot_fleet_board_fleet_test_push_send_at(&o->w.svc, &o->w.b, now);
+}
+
+/* The carriage table's transport statistics for the peer whose master is
+ * `master` (false when the lane never decided about it). */
+static bool rep_peer_stats(const uint8_t master[32],
+                           struct board_transport_stats *out)
+{
+    struct board_carriage_peer peers[FLEET_BOARD_FLEET_PEERS_MAX];
+    size_t n = board_carriage_snapshot(peers, FLEET_BOARD_FLEET_PEERS_MAX);
+    for (size_t i = 0; i < n; i++)
+        if (memcmp(peers[i].peer, master, 32) == 0) {
+            *out = peers[i].stats;
+            return true;
+        }
+    return false;
+}
+
+/* ── the sending round under local faults ──────────────────────────────
+ * The fan-out to the answering box and the third box when this box cannot
+ * build its sending round: the pairing table cannot be read, or memory runs
+ * out under the walk. The queue entry is not answered as if no peer were
+ * paired (unresolved, no session): it waits for a later round within
+ * FLEET_BOARD_PUSH_WAIT_S of its queueing, as a post held behind an open
+ * push does, and then fans out. Past the wait it is counted open_failed
+ * once and left to the pull. */
+
+/* A store that cannot be read: every read of the pairing table is denied. */
+static int rep_deny_pairing_read(void *ctx, int action, const char *table,
+                                 const char *column, const char *db,
+                                 const char *trigger)
+{
+    (void)ctx; (void)column; (void)db; (void)trigger;
+    return action == SQLITE_READ && table &&
+                   strcmp(table, "mesh_pairings") == 0
+               ? SQLITE_DENY
+               : SQLITE_OK;
+}
+
+enum rep_round_fault {
+    REP_FAULT_READ = 0, /* the pairing table cannot be read */
+    REP_FAULT_ROWS,     /* the walk's row buffer */
+    REP_FAULT_PEERS,    /* the round's peer table */
+    REP_FAULT_ROW,      /* the round's post buffer */
+    REP_ROUND_FAULTS
+};
+
+static const char *const k_rep_fault_label[REP_ROUND_FAULTS] = {
+    NULL, "fleet_board_push_pairings", "fleet_board_push_peers",
+    "fleet_board_push_row"
+};
+
+/* Arm one fault of a sending round: the unreadable table, until it is
+ * disarmed, or the next failed allocation carrying its label. */
+static bool rep_round_fault_arm(struct rfo *o, enum rep_round_fault fault)
+{
+    if (fault == REP_FAULT_READ)
+        return sqlite3_set_authorizer(o->w.f.ndb.db, rep_deny_pairing_read,
+                                      NULL) == SQLITE_OK;
+    zcl_alloc_fault_fail_next(k_rep_fault_label[fault]);
+    return true;
+}
+
+static void rep_round_fault_disarm(struct rfo *o, enum rep_round_fault fault)
+{
+    if (fault == REP_FAULT_READ)
+        (void)sqlite3_set_authorizer(o->w.f.ndb.db, NULL, NULL);
+    zcl_alloc_fault_clear();
+}
+
+/* Store and offer one post, with the fault lifted for the store's own
+ * work and back on for the sending round. */
+static bool rfo_post_offered_under(struct rfo *o, enum rep_round_fault fault,
+                                   const char *text,
+                                   struct fleet_board_post *out)
+{
+    rep_round_fault_disarm(o, fault);
+    return rfo_post_offered(o, text, out) && rep_round_fault_arm(o, fault);
+}
+
+/* One fault of the sending round: the post waits, then fans out. */
+static int rep_round_fault_case(enum rep_round_fault fault, const char *name)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post p;
+    size_t carrying = 0;
+    int armed = -1;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST(name) {
+        ASSERT(opened);
+        ASSERT(rfo_post_offered_under(o, fault, "while the round cannot be "
+                                "built", &p));
+        armed = (int)fault;
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_send(&o->w.svc, &o->w.b),
+                  (size_t)0);
+        /* Not answered as if no peer were paired: nothing is counted, and
+         * the post is still queued for a later round. */
+        struct boot_fleet_board_fleet_counts c = rfo_counts();
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)1);
+        ASSERT(memcmp(c.push_skipped, o->before.push_skipped,
+                      sizeof c.push_skipped) == 0);
+        ASSERT_EQ(c.push_fanout, o->before.push_fanout);
+        ASSERT_EQ(c.push_fanout_no_session, o->before.push_fanout_no_session);
+        ASSERT_EQ(rfo_third_frames(o, p.id, &carrying), (size_t)0);
+        /* The fault clears: the next round fans the post out to both. */
+        rep_round_fault_disarm(o, fault);
+        armed = -1;
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + 1), (size_t)2);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(db_fleet_board_have(&o->w.a, p.id));
+        ASSERT_EQ(rfo_third_frames(o, p.id, &carrying), (size_t)1);
+        ASSERT_EQ(carrying, (size_t)1);
+        PASS();
+    } _test_next:;
+    if (armed >= 0)
+        rep_round_fault_disarm(o, (enum rep_round_fault)armed);
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+static int test_rep_push_round_fault_waits(void)
+{
+    return rep_round_fault_case(REP_FAULT_READ,
+                                "fleet board push: a pairing table that "
+                                "cannot be read is a round that could not be "
+                                "built, not an empty one: the post waits "
+                                "and then fans out") +
+           rep_round_fault_case(REP_FAULT_ROWS,
+                                "fleet board push: a sending round whose "
+                                "pairing walk runs out of memory waits for "
+                                "a later one instead of pushing to nobody") +
+           rep_round_fault_case(REP_FAULT_PEERS,
+                                "fleet board push: a sending round that "
+                                "cannot build its peer table waits for a "
+                                "later one and then fans out") +
+           rep_round_fault_case(REP_FAULT_ROW,
+                                "fleet board push: a sending round that "
+                                "cannot build its post buffer waits for a "
+                                "later one and then fans out");
+}
+
+static int test_rep_push_round_skips_malformed_pairing(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post post;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board push: a malformed pairing does not starve healthy peers") {
+        ASSERT(opened);
+        /* The length constraint admits TEXT here, but the model requires BLOB. */
+        ASSERT(node_db_exec(&o->w.f.ndb,
+            "INSERT INTO mesh_pairings "
+            "(pairing_id,network_genesis,peer_master_pubkey,peer_noise_pubkey,"
+            "capability_mask,delegation_sequence,paired_at,expires_at) VALUES "
+            "(lower(hex(zeroblob(32))),zeroblob(32),zeroblob(32),"
+            "'01234567890123456789012345678901',1,1,1,4000)"));
+        ASSERT(rfo_post_offered(o, "past a malformed pairing", &post));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW), (size_t)2);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(db_fleet_board_have(&o->w.a, post.id));
+        PASS();
+    } _test_next:;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+static int test_rep_push_round_recovers_at_deadline(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post post;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board push: a round recovering at the wait deadline drops the deferred offer") {
+        ASSERT(opened);
+        ASSERT(rfo_post_offered_under(o, REP_FAULT_READ, "expires while waiting", &post));
+        size_t sent = rfo_send_at(o, FBW_NOW);
+        rep_round_fault_disarm(o, REP_FAULT_READ);
+        ASSERT_EQ(sent, (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)1);
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + FLEET_BOARD_PUSH_WAIT_S), (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_OPEN_FAILED]++;
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        PASS();
+    } _test_next:;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+static int test_rep_push_round_wait_bound(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post p, q, r;
+    bool armed = false;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board push: a post waiting for a round that cannot be built "
+         "is given up at FLEET_BOARD_PUSH_WAIT_S and counted open_failed "
+         "once, and a lane clock behind its queueing gives it up at once") {
+        ASSERT(opened);
+        ASSERT(rfo_post_offered_under(o, REP_FAULT_READ, "waits for its "
+                                "round", &p));
+        armed = true;
+        /* One second short of the wait: still waiting, nothing counted. */
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + FLEET_BOARD_PUSH_WAIT_S - 1),
+                  (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)1);
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        /* The wait itself: given up, once, under its own reason. */
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + FLEET_BOARD_PUSH_WAIT_S),
+                  (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_OPEN_FAILED] += 1;
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        /* The lane clock a step behind the queue time: no negative wait. */
+        ASSERT(rfo_post_offered_under(o, REP_FAULT_READ, "queued before the "
+                                "clock stepped back", &q));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW - 1), (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_OPEN_FAILED] += 1;
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        /* Readable again: the next post fans out to both. */
+        rep_round_fault_disarm(o, REP_FAULT_READ);
+        armed = false;
+        ASSERT(rfo_post_offered(o, "after the fault cleared", &r));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + FLEET_BOARD_PUSH_WAIT_S + 1),
+                  (size_t)2);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        PASS();
+    } _test_next:;
+    if (armed)
+        rep_round_fault_disarm(o, REP_FAULT_READ);
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+static int test_rep_push_hold_boundary(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post first, second, third;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board push: a post held behind an open push waits until "
+         "FLEET_BOARD_PUSH_WAIT_S after it was queued, no longer, and a "
+         "lane clock behind its queueing does not extend the wait") {
+        ASSERT(opened);
+        ASSERT(rfo_post_offered(o, "first", &first));
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_send(&o->w.svc, &o->w.b),
+                  (size_t)2);
+        /* Both pushes are open: the second post waits for each peer. */
+        ASSERT(rfo_post_offered(o, "second", &second));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + 1), (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)2);
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        /* Nine seconds on: still waiting for both. */
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + FLEET_BOARD_PUSH_WAIT_S - 1),
+                  (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)2);
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        /* One stream closes at the deadline. Both held offers still expire. */
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + FLEET_BOARD_PUSH_WAIT_S),
+                  (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_BUSY] += 2;
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        /* The third peer is still busy. Clock rollback cannot extend its wait. */
+        ASSERT(rfo_post_offered(o, "third", &third));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW - 1), (size_t)1);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_BUSY] += 1;
+        ASSERT(memcmp(rfo_counts().push_skipped, o->before.push_skipped,
+                      sizeof o->before.push_skipped) == 0);
+        PASS();
+    } _test_next:;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+/* ── one peer failing in the fan-out ───────────────────────────────────
+ * A fan-out to the answering box and the third box in which one of the two
+ * cannot take its push: the other still receives it whole, the failed one
+ * is counted with nothing left waiting or leaked, and the next post reaches
+ * whichever peers can take it. */
+
+static int test_rep_fanout_peer_unreachable(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post lost, next;
+    size_t carrying = 0;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board fan-out: a peer with no usable session is passed over "
+         "and the healthy peer still receives the post") {
+        ASSERT(opened);
+        /* The third box's node is flagged the way a peer being reaped is:
+         * no stream can open to it. */
+        o->third_node->disconnect = true;
+        ASSERT(rfo_post_offered(o, "not to the unreachable box", &lost));
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_send(&o->w.svc, &o->w.b),
+                  (size_t)1);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        ASSERT_EQ(rfo_third_frames(o, lost.id, &carrying), (size_t)0);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(db_fleet_board_have(&o->w.a, lost.id));
+        struct boot_fleet_board_fleet_counts c = rfo_counts();
+        ASSERT_EQ(c.push_opened, o->before.push_opened + 1);
+        ASSERT_EQ(c.push_fanout, o->before.push_fanout + 1);
+        ASSERT_EQ(c.push_fanout_no_session, o->before.push_fanout_no_session);
+        /* Reachable again: the next post reaches both. */
+        o->third_node->disconnect = false;
+        ASSERT(rfo_post_offered(o, "to both again", &next));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + 1), (size_t)2);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(db_fleet_board_have(&o->w.a, next.id));
+        ASSERT_EQ(rfo_third_frames(o, next.id, &carrying), (size_t)1);
+        ASSERT_EQ(carrying, (size_t)1);
+        PASS();
+    } _test_next:;
+    if (o->third_node)
+        o->third_node->disconnect = false;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+/* The `nth` push of the round cannot open (its stream state could not be
+ * allocated): the other peer's push still goes out whole. Run for both
+ * orders of the round's open loop, so each peer is the failing one once. */
+static int rep_open_fault_case(unsigned nth, const char *name)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post p;
+    size_t carrying = 0;
+    bool armed = false;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST(name) {
+        ASSERT(opened);
+        ASSERT(rfo_post_offered(o, "one open fails", &p));
+        zcl_alloc_fault_fail_nth("fleet_board_push_out", nth);
+        armed = true;
+        size_t sent = boot_fleet_board_fleet_test_push_send(&o->w.svc,
+                                                            &o->w.b);
+        zcl_alloc_fault_clear();
+        armed = false;
+        ASSERT_EQ(sent, (size_t)1);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        struct boot_fleet_board_fleet_counts c = rfo_counts();
+        ASSERT_EQ(c.push_opened, o->before.push_opened + 1);
+        ASSERT_EQ(c.push_skipped[FLEET_BOARD_PUSH_SKIP_OPEN_FAILED],
+                  o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_OPEN_FAILED] +
+                      1);
+        ASSERT_EQ(c.push_fanout, o->before.push_fanout + 2);
+        /* Exactly one wire carries the post, and where it arrived it is
+         * whole: stored by the answering box, if that is where. */
+        size_t to_addressee = mesh_loop_pump(o->w.asker, o->w.ask_q,
+                                             o->w.f.res_term, &o->w.mp,
+                                             o->w.answerer);
+        size_t to_third = rfo_third_frames(o, p.id, &carrying);
+        ASSERT_EQ(to_addressee + to_third, (size_t)1);
+        ASSERT_EQ(carrying, to_third);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(),
+                  to_addressee);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_commit(&o->w.a),
+                  to_addressee);
+        ASSERT(db_fleet_board_have(&o->w.a, p.id) == (to_addressee == 1));
+        (void)mesh_loop_pump(o->w.answerer, o->w.answer_q,
+                             o->w.f.term_peer.ini, &o->w.mp, o->w.asker);
+        /* One push is live or since answered; the failed one left none. */
+        ASSERT_EQ(boot_fleet_board_fleet_test_live_tagged(
+                      true, BOARD_STATE_PUSH_OUT),
+                  (size_t)1 - to_addressee);
+        PASS();
+    } _test_next:;
+    if (armed)
+        zcl_alloc_fault_clear();
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+static int test_rep_fanout_peer_open_fails(void)
+{
+    return rep_open_fault_case(
+               1, "fleet board fan-out: when the first push of the round "
+                  "cannot open, the second still goes out whole and the "
+                  "failed one is counted with nothing left behind") +
+           rep_open_fault_case(
+               2, "fleet board fan-out: when the last push of the round "
+                  "cannot open, the one before it still goes out whole and "
+                  "the failed one is counted with nothing left behind");
+}
+
+/* A wiki page as long as a page may be cannot ride one OPEN. */
+static int test_rep_fanout_record_too_large(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    static struct fleet_board_post page;
+    static char text[FLEET_BOARD_WIKI_TEXT_MAX + 1];
+    struct fleet_board_post next;
+    uint8_t seed[32], pk[32];
+    size_t carrying = 0;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board fan-out: a record too large to ride one OPEN is "
+         "refused before dispatch to every peer, by name, and the next post "
+         "still fans out") {
+        ASSERT(opened);
+        memset(text, 'w', FLEET_BOARD_WIKI_TEXT_MAX);
+        text[FLEET_BOARD_WIKI_TEXT_MAX] = '\0';
+        fb_test_identity(RFO_PUSHER, seed, pk);
+        fb_test_compose(&page, FLEET_BOARD_KIND_WIKI, "carrier", text, 2001,
+                        3600);
+        fb_test_scope(&page, FLEET_BOARD_SCOPE_FLEET, "");
+        (void)snprintf(page.slug, sizeof page.slug, "%s", "too-long-a-page");
+        (void)snprintf(page.title, sizeof page.title, "%s", "Too long a page");
+        ASSERT_EQ(fleet_board_post_sign(&page, seed, pk), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&o->w.b, &page, 2100, NULL),
+                  FLEET_BOARD_OK);
+        ASSERT_EQ(boot_fleet_board_fleet_push_enqueue_all(&page, pk, NULL),
+                  FLEET_BOARD_PUSH_HINT_NONE);
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW), (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)0);
+        /* Nothing on either wire. */
+        ASSERT_EQ(mesh_loop_pump(o->w.asker, o->w.ask_q, o->w.f.res_term,
+                                 &o->w.mp, o->w.answerer),
+                  (size_t)0);
+        ASSERT_EQ(rfo_third_frames(o, page.id, &carrying), (size_t)0);
+        struct boot_fleet_board_fleet_counts c = rfo_counts();
+        ASSERT_EQ(c.push_opened, o->before.push_opened);
+        ASSERT_EQ(c.push_fanout, o->before.push_fanout);
+        ASSERT_EQ(c.push_fanout_no_session, o->before.push_fanout_no_session);
+        /* Refused once per peer it was offered to, and by nothing else. */
+        o->before.push_skipped[FLEET_BOARD_PUSH_SKIP_TOO_LARGE] += 2;
+        ASSERT(memcmp(c.push_skipped, o->before.push_skipped,
+                      sizeof c.push_skipped) == 0);
+        /* The next post still fans out to both. */
+        ASSERT(rfo_post_offered(o, "short enough", &next));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + 1), (size_t)2);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(db_fleet_board_have(&o->w.a, next.id));
+        ASSERT_EQ(rfo_third_frames(o, next.id, &carrying), (size_t)1);
+        ASSERT_EQ(carrying, (size_t)1);
+        PASS();
+    } _test_next:;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+/* ── the dispatch of one peer's batch ──────────────────────────────────
+ * What a sending round opens for one peer is judged at the dispatch. A
+ * batch that does not add up (another record count than the ids the stream
+ * state matches the receipt against, another post's id, a length that is
+ * not the payload's, a record longer than the payload) and a peer that is
+ * not the bound session's own key open nothing and are counted, so nothing
+ * a receiver would void whole is put on the wire. */
+
+static uint8_t g_rep_batch[FLEET_BOARD_PUSH_MAX + 1];
+
+enum rep_batch_case {
+    REP_BATCH_COUNT = 0,      /* two ids, one record */
+    REP_BATCH_ID,             /* the id of another post */
+    REP_BATCH_SHORT,          /* the payload cut by a byte */
+    REP_BATCH_LONG,           /* a byte after the last record */
+    REP_BATCH_RECORD_LEN,     /* a record longer than the payload */
+    REP_BATCH_NO_TRANSPORT,   /* the route has no transport */
+    REP_BATCH_OTHER_SESSION,  /* the session is another key's */
+    REP_BATCH_ZERO_PEER,      /* the endpoint is the zero key */
+    REP_BATCH_CASES
+};
+
+static const char *const k_rep_batch_name[REP_BATCH_CASES] = {
+    "record count", "another id", "cut short", "a trailing byte",
+    "record length", "no transport", "another session", "zero peer",
+};
+
+static const enum fleet_board_push_skip
+    k_rep_batch_skip[REP_BATCH_CASES] = {
+        FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, FLEET_BOARD_PUSH_SKIP_OPEN_FAILED,
+        FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, FLEET_BOARD_PUSH_SKIP_OPEN_FAILED,
+        FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED,
+        FLEET_BOARD_PUSH_SKIP_OPEN_FAILED, FLEET_BOARD_PUSH_SKIP_OPEN_FAILED,
+};
+
+/* The addressee as a sending round holds it: the serving pairing row, and
+ * the route and the live session selected for it. */
+static bool rep_peer_bound(struct rfo *o, struct push_peer *peer)
+{
+    uint8_t served[32];
+    memset(peer, 0, sizeof *peer);
+    if (board_push_authorized_row(o->w.f.resp_noise_pub, served,
+                                  &peer->authorized) !=
+        FLEET_BOARD_PUSH_REFUSALS)
+        return false;
+    peer->row = peer->authorized;
+    peer->lead = peer;
+    return board_select_route(&o->w.svc, &peer->authorized, FBW_NOW,
+                              &peer->route);
+}
+
+/* One sound batch for `post`: its record, and the id that names it. */
+static bool rep_batch_build(struct push_peer *peer,
+                            const struct fleet_board_post *post)
+{
+    peer->frame = g_rep_batch;
+    peer->len = FLEET_BOARD_PUSH_HEAD;
+    peer->n = 1;
+    memcpy(peer->ids[0], post->id, 32);
+    board_push_begin(g_rep_batch);
+    return board_push_append_post(g_rep_batch, &peer->len, post);
+}
+
+static void rep_batch_corrupt(enum rep_batch_case k, struct push_peer *peer)
+{
+    switch (k) {
+    case REP_BATCH_COUNT: peer->n = 2; peer->ids[1][0] ^= 1; break;
+    case REP_BATCH_ID: peer->ids[0][0] ^= 1; break;
+    case REP_BATCH_SHORT: peer->len -= 1; break;
+    case REP_BATCH_LONG: peer->len += 1; break;
+    case REP_BATCH_RECORD_LEN:
+        zcl_write_u32_be(g_rep_batch + FLEET_BOARD_PUSH_HEAD + 32,
+                         (uint32_t)FLEET_BOARD_PUSH_MAX);
+        break;
+    case REP_BATCH_NO_TRANSPORT:
+        peer->route.transport = BOARD_TRANSPORT_UNKNOWN;
+        break;
+    case REP_BATCH_OTHER_SESSION: peer->route.session.remote_static[0] ^= 1; break;
+    case REP_BATCH_ZERO_PEER:
+        memset(peer->row.peer_noise_pubkey, 0, 32);
+        memset(peer->route.session.remote_static, 0, 32);
+        break;
+    default: break;
+    }
+}
+
+/* One batch through the dispatch: true when it opened nothing, moved only
+ * the skip its case is counted under (once per post the batch claims), and
+ * put nothing on either wire. */
+static bool rep_dispatch_refused(struct rfo *o, enum rep_batch_case k,
+                                 const struct fleet_board_post *post)
+{
+    static struct push_peer peer;
+    if (!rep_peer_bound(o, &peer) || !rep_batch_build(&peer, post))
+        return false;
+    rep_batch_corrupt(k, &peer);
+    struct boot_fleet_board_fleet_counts before = rfo_counts();
+    size_t opened = boot_fleet_board_fleet_test_push_open(&peer);
+    struct boot_fleet_board_fleet_counts after = rfo_counts();
+    size_t wire = mesh_loop_pump(o->w.asker, o->w.ask_q, o->w.f.res_term,
+                                 &o->w.mp, o->w.answerer);
+    mesh_loop_discard(o->w.answerer, o->w.answer_q, o->w.f.term_peer.ini);
+    mesh_stream_test_reset();
+    if (opened != 0 || wire != 0 || after.push_opened != before.push_opened)
+        return false;
+    for (unsigned i = 0; i < FLEET_BOARD_PUSH_SKIPS; i++)
+        if (after.push_skipped[i] !=
+            before.push_skipped[i] +
+                (uint64_t)(i == (unsigned)k_rep_batch_skip[k]) * peer.n)
+            return false;
+    return true;
+}
+
+static int test_rep_push_dispatch(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    static struct push_peer peer;
+    struct fleet_board_post post;
+    unsigned dispatched = 0;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_ELIGIBLE);
+    TEST("fleet board push: a batch that does not add up, or a peer that is "
+         "not the bound session's own key, opens nothing and is counted; a "
+         "sound batch opens and is stored") {
+        ASSERT(opened);
+        ASSERT(fbw_post(&o->w.b, RFO_PUSHER, FLEET_BOARD_SCOPE_FLEET,
+                        "dispatched whole", 2001, 3600, 2100, &post));
+        /* Sound: the whole push on the wire, stored by the answering box. */
+        ASSERT(rep_peer_bound(o, &peer));
+        ASSERT(rep_batch_build(&peer, &post));
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_open(&peer), (size_t)1);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(db_fleet_board_have(&o->w.a, post.id));
+        ASSERT_EQ(boot_fleet_board_fleet_test_live_tagged(
+                      true, BOARD_STATE_PUSH_OUT),
+                  (size_t)0);
+        for (unsigned k = 0; k < REP_BATCH_CASES; k++) {
+            if (rep_dispatch_refused(o, (enum rep_batch_case)k, &post))
+                continue;
+            dispatched++;
+            printf("    %s: dispatched\n", k_rep_batch_name[k]);
+        }
+        ASSERT_EQ(dispatched, 0u);
+        /* Sound again, after the refusals: it reaches the answering box,
+         * which already holds the post and says so. */
+        struct boot_fleet_board_fleet_counts held = rfo_counts();
+        ASSERT(rep_peer_bound(o, &peer));
+        ASSERT(rep_batch_build(&peer, &post));
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_open(&peer), (size_t)1);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)0);
+        ASSERT(db_fleet_board_have(&o->w.a, post.id));
+        struct boot_fleet_board_fleet_counts c = rfo_counts();
+        ASSERT_EQ(c.push_in[FLEET_BOARD_PUSH_CODE_COMMITTED],
+                  held.push_in[FLEET_BOARD_PUSH_CODE_COMMITTED] + 1);
+        ASSERT_EQ(c.push_in_records[FLEET_BOARD_PUSH_RECORD_HELD],
+                  held.push_in_records[FLEET_BOARD_PUSH_RECORD_HELD] + 1);
+        ASSERT_EQ(c.push_in_records[FLEET_BOARD_PUSH_RECORD_STORED],
+                  held.push_in_records[FLEET_BOARD_PUSH_RECORD_STORED]);
+        PASS();
+    } _test_next:;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+/* ── a push refused at its OPEN ────────────────────────────────────────
+ * Every malformed or oversized OPEN is refused by name before anything is
+ * copied, whatever room the caller gives the receipt: the push inbox stays
+ * as it was, no receipt is cut short, and the next well-formed push from
+ * the same peer is accepted. */
+
+static uint8_t g_rep_open[FLEET_BOARD_PUSH_MAX + 64];
+
+enum rep_open_case {
+    REP_OPEN_NULL = 0, REP_OPEN_EMPTY, REP_OPEN_HUGE, REP_OPEN_CUT,
+    REP_OPEN_TRAILING, REP_OPEN_VERSION, REP_OPEN_TYPE, REP_OPEN_NO_RECORDS,
+    REP_OPEN_MANY_RECORDS, REP_OPEN_RECORD_LONG, REP_OPEN_RECORD_EMPTY,
+    REP_OPEN_ZERO_ID, REP_OPEN_OVERSIZE, REP_OPEN_CASES
+};
+
+/* A well-formed push of `post`, in g_rep_open; its length, 0 when it does
+ * not fit. */
+static size_t rep_open_payload(const struct fleet_board_post *post)
+{
+    size_t len = FLEET_BOARD_PUSH_HEAD;
+    board_push_begin(g_rep_open);
+    return board_push_append_post(g_rep_open, &len, post) ? len : 0;
+}
+
+/* Case `k`: the well-formed payload of length `len` spoiled in place.
+ * Returns its bytes (NULL for the case that has none) and its length. */
+static const uint8_t *rep_open_case(enum rep_open_case k, size_t len,
+                                    size_t *bad_len)
+{
+    uint8_t *b = g_rep_open;
+    switch (k) {
+    case REP_OPEN_NULL: *bad_len = 1; return NULL;
+    case REP_OPEN_EMPTY: *bad_len = 0; break;
+    case REP_OPEN_HUGE: *bad_len = SIZE_MAX; break;
+    case REP_OPEN_CUT: *bad_len = len - 1; break;
+    case REP_OPEN_TRAILING: b[len] = 0; *bad_len = len + 1; break;
+    case REP_OPEN_VERSION: b[1] ^= 0x01; *bad_len = len; break;
+    case REP_OPEN_TYPE: b[0] ^= 0x01; *bad_len = len; break;
+    case REP_OPEN_NO_RECORDS: b[2] = 0; *bad_len = len; break;
+    case REP_OPEN_MANY_RECORDS:
+        b[2] = FLEET_BOARD_PUSH_POSTS_MAX + 1;
+        *bad_len = len;
+        break;
+    case REP_OPEN_RECORD_LONG:
+        zcl_write_u32_be(b + FLEET_BOARD_PUSH_HEAD + 32,
+                         (uint32_t)FLEET_BOARD_PUSH_MAX);
+        *bad_len = len;
+        break;
+    case REP_OPEN_RECORD_EMPTY:
+        zcl_write_u32_be(b + FLEET_BOARD_PUSH_HEAD + 32, 0);
+        *bad_len = len;
+        break;
+    case REP_OPEN_ZERO_ID:
+        memset(b + FLEET_BOARD_PUSH_HEAD, 0, 32);
+        *bad_len = len;
+        break;
+    default:
+        memset(b, 0xA5, FLEET_BOARD_PUSH_MAX + 1);
+        *bad_len = FLEET_BOARD_PUSH_MAX + 1;
+        break;
+    }
+    return b;
+}
+
+static int test_rep_push_open_refused(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post post;
+    uint8_t reply[FLEET_BOARD_PUSH_RECEIPT_MAX];
+    struct mesh_stream st;
+    struct board_push_receipt rc;
+    unsigned taken = 0, written = 0;
+    size_t reply_len = 0;
+    struct boot_fleet_board_fleet_counts before, after;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_UNPAIRED);
+    memset(&st, 0, sizeof st);
+    TEST("fleet board push: a malformed or oversized OPEN is refused by name "
+         "before anything is copied, no receipt is cut short, and the next "
+         "well-formed push is accepted") {
+        ASSERT(opened);
+        ASSERT(fbw_post(&o->w.b, RFO_PUSHER, FLEET_BOARD_SCOPE_FLEET,
+                        "one push", 2001, 3600, 2100, &post));
+        memcpy(st.peer_static, o->w.f.term_peer.noise_pub, 32);
+        before = rfo_counts();
+        for (unsigned k = 0; k < REP_OPEN_CASES; k++) {
+            size_t len = rep_open_payload(&post), bad_len = 0;
+            const uint8_t *payload =
+                rep_open_case((enum rep_open_case)k, len, &bad_len);
+            memset(reply, 0xEE, sizeof reply);
+            reply_len = SIZE_MAX;
+            enum mesh_stream_refusal why = board_push_accept(
+                &st, payload, bad_len, reply, sizeof reply, &reply_len);
+            if (why != MESH_STREAM_REFUSED_MALFORMED ||
+                reply_len != FLEET_BOARD_PUSH_RECEIPT_HEAD ||
+                !board_push_receipt_decode(reply, reply_len, &rc) ||
+                rc.code != FLEET_BOARD_PUSH_CODE_MALFORMED)
+                taken++;
+        }
+        ASSERT_EQ(taken, 0u);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(), (size_t)0);
+        after = rfo_counts();
+        ASSERT_EQ(after.push_in[FLEET_BOARD_PUSH_CODE_MALFORMED],
+                  before.push_in[FLEET_BOARD_PUSH_CODE_MALFORMED] +
+                      REP_OPEN_CASES);
+        /* No room for a receipt: refused all the same, and nothing is
+         * written into the room there is. */
+        size_t len = rep_open_payload(&post);
+        g_rep_open[1] ^= 0x01;
+        memset(reply, 0xEE, sizeof reply);
+        reply_len = SIZE_MAX;
+        ASSERT_EQ(board_push_accept(&st, g_rep_open, len, reply,
+                                    FLEET_BOARD_PUSH_RECEIPT_MAX - 1,
+                                    &reply_len),
+                  MESH_STREAM_REFUSED_MALFORMED);
+        ASSERT_EQ(reply_len, (size_t)0);
+        for (size_t i = 0; i < sizeof reply; i++)
+            written += reply[i] != 0xEE;
+        ASSERT_EQ(written, 0u);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(), (size_t)0);
+        /* Well-formed: accepted into one slot, released with its stream. */
+        len = rep_open_payload(&post);
+        ASSERT(len > 0);
+        ASSERT_EQ(board_push_accept(&st, g_rep_open, len, reply,
+                                    sizeof reply, &reply_len),
+                  MESH_STREAM_OK);
+        ASSERT_EQ(reply_len, (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(), (size_t)1);
+        board_push_state_free(st.service_state);
+        st.service_state = NULL;
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(), (size_t)0);
+        PASS();
+    } _test_next:;
+    if (st.service_state)
+        board_push_state_free(st.service_state);
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+static int test_rep_push_inbox_boundary(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post post;
+    uint8_t reply[FLEET_BOARD_PUSH_RECEIPT_MAX];
+    static struct mesh_stream waiting[FLEET_BOARD_PUSH_INBOX_MAX];
+    struct mesh_stream late;
+    struct board_push_receipt rc;
+    size_t reply_len = 0;
+    unsigned slots = 0;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_UNPAIRED);
+    TEST("fleet board push: the inbox takes one push per pushing peer up to "
+         "FLEET_BOARD_PUSH_INBOX_MAX; the next peer is refused inbox_full by "
+         "name, a peer already waiting busy, and neither displaces a "
+         "waiting push") {
+        ASSERT(opened);
+        ASSERT(fbw_post(&o->w.b, RFO_PUSHER, FLEET_BOARD_SCOPE_FLEET,
+                        "one slot each", 2001, 3600, 2100, &post));
+        size_t len = rep_open_payload(&post);
+        ASSERT(len > 0);
+        for (unsigned i = 0; i < FLEET_BOARD_PUSH_INBOX_MAX; i++) {
+            memset(&waiting[i], 0, sizeof waiting[i]);
+            memset(waiting[i].peer_static, (uint8_t)(0xC0 + i), 32);
+            slots += board_push_accept(&waiting[i], g_rep_open, len, reply,
+                                       sizeof reply, &reply_len) !=
+                      MESH_STREAM_OK;
+        }
+        ASSERT_EQ(slots, 0u);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(),
+                  FLEET_BOARD_PUSH_INBOX_MAX);
+        /* A ninth pushing peer: refused by name, displacing nothing. */
+        memset(&late, 0, sizeof late);
+        memset(late.peer_static, 0xE9, 32);
+        ASSERT_EQ(board_push_accept(&late, g_rep_open, len, reply,
+                                    sizeof reply, &reply_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        ASSERT(board_push_receipt_decode(reply, reply_len, &rc));
+        ASSERT_EQ(rc.code, FLEET_BOARD_PUSH_CODE_INBOX_FULL);
+        /* A peer already waiting: busy. */
+        ASSERT_EQ(board_push_accept(&waiting[0], g_rep_open, len, reply,
+                                    sizeof reply, &reply_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        ASSERT(board_push_receipt_decode(reply, reply_len, &rc));
+        ASSERT_EQ(rc.code, FLEET_BOARD_PUSH_CODE_BUSY);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(),
+                  FLEET_BOARD_PUSH_INBOX_MAX);
+        /* Every waiting push is released with its stream state. */
+        for (unsigned i = 0; i < FLEET_BOARD_PUSH_INBOX_MAX; i++) {
+            board_push_state_free(waiting[i].service_state);
+            waiting[i].service_state = NULL;
+        }
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_inbox_used(), (size_t)0);
+        PASS();
+    } _test_next:;
+    for (unsigned i = 0; i < FLEET_BOARD_PUSH_INBOX_MAX; i++) {
+        board_push_state_free(waiting[i].service_state);
+        waiting[i].service_state = NULL;
+    }
+    boot_fleet_board_fleet_test_push_forget_inbox();
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
+/* ── the clocks the push reads ─────────────────────────────────────────
+ * A receipt's monotonic sample behind the push's own open (the clock
+ * stepped back) records no round trip; the next receipt, with a sound
+ * sample, is measured as usual. */
+
+#define REP_CLOCK_US INT64_C(1000000)
+
+static int test_rep_push_rtt_backward(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post first, second;
+    struct board_transport_stats stats;
+    board_push_forget();
+    board_carriage_test_reset();
+    board_push_test_clock_us(REP_CLOCK_US);
+    bool opened = rfo_open(o, RFO_UNPAIRED);
+    TEST("fleet board push: a receipt sampled before its push opened "
+         "records no round trip, and the next sound sample is measured") {
+        ASSERT(opened);
+        ASSERT(rfo_post_offered(o, "first", &first));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW), (size_t)1);
+        board_push_test_clock_us(REP_CLOCK_US - 1000); /* a step back */
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(rep_peer_stats(o->addressee.doc.master_pubkey, &stats));
+        ASSERT_EQ(stats.rtt_plus_one, (int64_t)0);
+        ASSERT_EQ(stats.direct_pushes + stats.tor_pushes, (int64_t)1);
+        /* Sound: seven milliseconds. */
+        board_push_test_clock_us(REP_CLOCK_US + 2000000);
+        ASSERT(rfo_post_offered(o, "second", &second));
+        ASSERT_EQ(rfo_send_at(o, FBW_NOW + 1), (size_t)1);
+        board_push_test_clock_us(REP_CLOCK_US + 2007000);
+        ASSERT_EQ(rfo_addressee_commit(o), (size_t)1);
+        ASSERT(rep_peer_stats(o->addressee.doc.master_pubkey, &stats));
+        ASSERT_EQ(stats.rtt_plus_one, (int64_t)8);
+        ASSERT_EQ(stats.direct_pushes + stats.tor_pushes, (int64_t)2);
+        PASS();
+    } _test_next:;
+    board_push_test_clock_us(0);
+    rfo_close(o);
+    board_push_forget();
+    board_carriage_test_reset();
+    return failures;
+}
+
+/* ── an explicit result retry's time ───────────────────────────────────
+ * The wait of a queued retry is measured from the `now` its caller gives.
+ * One that is not a time (zero, negative, INT64_MIN) would overflow that
+ * subtraction: it is refused before anything is queued. */
+
+static int test_rep_retry_time_refused(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    struct fleet_board_post result;
+    uint8_t seed[32], own[32], target[32], addressee_seed[32];
+    static const int64_t k_not_a_time[] = {
+        INT64_MIN, INT64_C(-1), INT64_C(0)
+    };
+    unsigned queued = 0;
+    board_push_forget();
+    bool opened = rfo_open(o, RFO_UNPAIRED);
+    TEST("fleet board push: a result retry stamped with a time that is not "
+         "one (INT64_MIN, negative, zero) is refused before it is queued, "
+         "and a real time is queued once") {
+        ASSERT(opened);
+        fb_test_identity(RFO_PUSHER, seed, own);
+        fb_test_compose(&result, FLEET_BOARD_KIND_RESULT, "carrier",
+                        "the answer, again", 2001, 3600);
+        fb_test_scope(&result, FLEET_BOARD_SCOPE_FLEET, "");
+        fb_test_identity(RFO_ADDRESSEE, addressee_seed, target);
+        memset(result.ref, 0x5A, 32);
+        ASSERT_EQ(fleet_board_post_sign(&result, seed, own), FLEET_BOARD_OK);
+        struct boot_fleet_board_fleet_counts before = rfo_counts();
+        for (size_t i = 0; i < sizeof k_not_a_time / sizeof k_not_a_time[0];
+             i++) {
+            queued += boot_fleet_board_fleet_retry_result(
+                          &result, own, target, k_not_a_time[i]) != 0;
+            queued += boot_fleet_board_fleet_test_push_queued() != 0;
+            board_push_forget(); /* judge every stamp on an empty queue */
+        }
+        ASSERT_EQ(queued, 0u);
+        ASSERT_EQ(rfo_counts().push_queued, before.push_queued);
+        /* A real time: queued once, and named already queued the second. */
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, target,
+                                                      FBW_NOW),
+                  1);
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, target,
+                                                      FBW_NOW),
+                  2);
+        ASSERT_EQ(boot_fleet_board_fleet_test_push_queued(), (size_t)1);
+        ASSERT_EQ(rfo_counts().push_queued, before.push_queued + 1);
+        PASS();
+    } _test_next:;
+    rfo_close(o);
+    board_push_forget();
+    return failures;
+}
+
 int test_fleet_board_replication(void)
 {
     return test_rep_cursor_atomic_roundtrip() +
@@ -2270,5 +3221,14 @@ int test_fleet_board_replication(void)
            test_rep_bound_path(REP_EXHAUSTED) +
            test_rep_bound_path(REP_WRONG) + test_rep_bound_path(REP_PLAIN) +
            test_rep_bound_path(REP_AMBIGUOUS) + test_rep_bound_path(REP_DISABLED) +
-           test_rep_enqueue_wakes();
+           test_rep_enqueue_wakes() +
+           test_rep_push_round_fault_waits() +
+           test_rep_push_round_skips_malformed_pairing() +
+           test_rep_push_round_recovers_at_deadline() +
+           test_rep_push_round_wait_bound() + test_rep_push_hold_boundary() +
+           test_rep_fanout_peer_unreachable() +
+           test_rep_fanout_peer_open_fails() +
+           test_rep_fanout_record_too_large() + test_rep_push_dispatch() +
+           test_rep_push_open_refused() + test_rep_push_inbox_boundary() +
+           test_rep_push_rtt_backward() + test_rep_retry_time_refused();
 }
