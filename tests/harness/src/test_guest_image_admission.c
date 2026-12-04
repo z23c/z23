@@ -9,6 +9,10 @@
 #include "platform/private_directory.h"
 #include "services/guest_image_admission.h"
 #include "vcs/vcs_object.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "sha3/sha3.h"
+#include "base/cleanse.h"
 
 static const char public_digest[] =
     "2445a0ca747bb28eac52c8c2bb861ee9be06f3c7353587d88e3c3fcbb832b2f4";
@@ -158,6 +162,150 @@ static int gia_adapter_controls(const char *repo,
     }
 _test_next:
     guest_image_admission_close(&h);
+    return failures;
+}
+/* Deterministic fixture randomness only; never used for production keys. */
+static bool gia_pq_random(void *ctx, uint8_t *out, size_t n)
+{
+    (void)ctx;
+    for (size_t i = 0; i < n; ++i) out[i] = (uint8_t)(i + 17);
+    return true;
+}
+static int gia_pq_controls(void)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0}, pk[48], wire[VCS_GUEST_IMAGE_OBS_PQ_WIRE_BYTES];
+    uint8_t changed[sizeof wire], second[sizeof wire], image[] = {1, 3, 7};
+    struct vcs_guest_image_obs_pq o = {0}, parsed = {0}, bad;
+    size_t n = 99, sig_n = 0;
+    /* Full-sized and aligned storage for every alias operand, including keys.
+     * This also makes GCC's static array-extent checks meaningful. */
+    union gia_pq_alias {
+        struct vcs_guest_image_obs_pq o;
+        size_t length;
+        uint8_t bytes[VCS_GUEST_IMAGE_OBS_PQ_WIRE_BYTES + 512];
+    } alias = {0};
+    const size_t tail = (sizeof wire + _Alignof(union gia_pq_alias) - 1) /
+        _Alignof(union gia_pq_alias) * _Alignof(union gia_pq_alias);
+    TEST("SLH-DSA guest observation canonical roundtrip, binding and refusals") {
+        ASSERT(zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, gia_pq_random, NULL,
+            pk, sizeof pk, sk, sizeof sk) == ZCL_SLHDSA_OK);
+        memcpy(o.observer_pk, pk, sizeof pk);
+        memset(o.policy_root, 2, 32); memset(o.proof_root, 3, 32);
+        zcl_sha3_256(image, sizeof image, o.image_sha3);
+        o.image_bytes = sizeof image; o.observed_at_unix = UINT64_C(0x123456789abcdef0);
+        o.obs_flags = UINT32_C(0xf1234567);
+        strcpy(o.target_triple, "riscv64-unknown-linux-gnu");
+        strcpy(o.image_slug, "confined/image_v1.0");
+        ASSERT(vcs_guest_image_obs_pq_sign(&o, sk, sizeof sk, wire, sizeof wire, &n));
+        ASSERT_EQ(n, sizeof wire);
+        ASSERT(vcs_guest_image_obs_pq_verify(wire, n, pk, &parsed));
+        ASSERT(memcmp(parsed.image_sha3, o.image_sha3, 32) == 0);
+        ASSERT_EQ(parsed.observed_at_unix, o.observed_at_unix);
+        ASSERT_EQ(parsed.obs_flags, o.obs_flags);
+        ASSERT(strcmp(parsed.target_triple, o.target_triple) == 0);
+        ASSERT(strcmp(parsed.image_slug, o.image_slug) == 0);
+        ASSERT(vcs_guest_image_obs_pq_verify(wire, n, NULL, &parsed));
+        ASSERT(vcs_guest_image_obs_pq_matches_image(&parsed, image, sizeof image));
+        image[0] ^= 1;
+        ASSERT(!vcs_guest_image_obs_pq_matches_image(&parsed, image, sizeof image));
+        image[0] ^= 1;
+        ASSERT(!vcs_guest_image_obs_pq_matches_image(&parsed, image, sizeof image - 1));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n - 1, NULL, &parsed));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n + 1, NULL, &parsed));
+        pk[0] ^= 1;
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n, pk, &parsed));
+        pk[0] ^= 1;
+        /* Every bound field and both ends of the signature are authenticated. */
+        const size_t offsets[] = {0, 8, 9, 10, 15, 16, 48, 80, 112, 159,
+            160, 167, 168, 175, 176, 179, 180, 244, 308, sizeof wire - 1};
+        for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+            memcpy(changed, wire, n); changed[offsets[i]] ^= 1;
+            bad = parsed;
+            ASSERT(!vcs_guest_image_obs_pq_verify(changed, n, NULL, &parsed));
+            ASSERT(memcmp(&bad, &parsed, sizeof bad) == 0);
+        }
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.commons.other.v1", wire, VCS_GUEST_IMAGE_OBS_PQ_PAYLOAD_BYTES,
+            pk, 48, wire + VCS_GUEST_IMAGE_OBS_PQ_PAYLOAD_BYTES,
+            VCS_GUEST_IMAGE_OBS_PQ_SIGNATURE_BYTES));
+        ASSERT(vcs_guest_image_obs_pq_sign(&o, sk, sizeof sk, second, sizeof second, &sig_n));
+        ASSERT(memcmp(wire, second, n) == 0);
+        const char *invalid[] = {"", "-rv64-linux", "rv64-linux-", "rv64--linux",
+            "RV64-linux", "rv64/linux", "rv64"};
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+            bad = o; memset(bad.target_triple, 0, 64); strcpy(bad.target_triple, invalid[i]);
+            ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        }
+        bad = o; memset(bad.target_triple, 'a', 64);
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        bad = o; bad.target_triple[63] = 'a';
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        bad = o; bad.image_slug[63] = 'a';
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        bad = o; bad.image_slug[0] = '@';
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        bad = o; bad.image_slug[0] = 0;
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        bad = o; memset(bad.image_slug, 'a', 64);
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        bad = o; bad.image_bytes = 0;
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        ASSERT_EQ(sig_n, 0u);
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 95, second, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, second, sizeof second - 1, &sig_n));
+        bad = o; bad.observer_pk[0] ^= 1;
+        ASSERT(!vcs_guest_image_obs_pq_sign(&bad, sk, 96, second, sizeof second, &sig_n));
+        ASSERT(memcmp(second, wire, sizeof wire) == 0);
+        /* Correct embedded public key but damaged signing seed: self-check
+         * must reject without publishing even a partial envelope. */
+        sk[0] ^= 1;
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, second, sizeof second, &sig_n));
+        sk[0] ^= 1;
+        ASSERT_EQ(sig_n, 0u);
+        ASSERT(memcmp(second, wire, sizeof wire) == 0);
+        ASSERT(!vcs_guest_image_obs_pq_sign(NULL, sk, 96, second, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, NULL, 96, second, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, NULL, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, second, sizeof second, NULL));
+        ASSERT(!vcs_guest_image_obs_pq_verify(NULL, n, NULL, &parsed));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n, NULL, NULL));
+        ASSERT(!vcs_guest_image_obs_pq_matches_image(NULL, image, sizeof image));
+        ASSERT(!vcs_guest_image_obs_pq_matches_image(&o, NULL, sizeof image));
+        /* Every sign pair, plus capacities extending beyond the written wire. */
+        alias.o = o;
+        ASSERT(!vcs_guest_image_obs_pq_sign(&alias.o, alias.bytes, 96, second, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&alias.o, sk, 96, alias.bytes, sizeof alias.bytes, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&alias.o, sk, 96, second, sizeof second, &alias.length));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, alias.bytes, 96, alias.bytes, sizeof alias.bytes, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, alias.bytes, 96, second, sizeof second, &alias.length));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, alias.bytes, sizeof alias.bytes, &alias.length));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, alias.bytes, sizeof alias.bytes,
+            (size_t *)(void *)(alias.bytes + tail)));
+        ASSERT(!vcs_guest_image_obs_pq_sign(
+            (const void *)(alias.bytes + tail), sk, 96,
+            alias.bytes, sizeof alias.bytes, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, alias.bytes + tail, 96,
+            alias.bytes, sizeof alias.bytes, &sig_n));
+        memcpy(alias.bytes, wire, n);
+        ASSERT(!vcs_guest_image_obs_pq_verify(alias.bytes, n, NULL, &alias.o));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n, alias.bytes, &alias.o));
+        ASSERT(!vcs_guest_image_obs_pq_verify(alias.bytes, n, alias.bytes + 112, &parsed));
+        ASSERT(!vcs_guest_image_obs_pq_matches_image(&alias.o, alias.bytes, sizeof image));
+        uint8_t *wrap = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 7);
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, wrap, sizeof wire, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, wrap, 96, second, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign((const void *)wrap, sk, 96, second, sizeof second, &sig_n));
+        ASSERT(!vcs_guest_image_obs_pq_sign(&o, sk, 96, second, sizeof second, (void *)wrap));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wrap, n, NULL, &parsed));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n, wrap, &parsed));
+        ASSERT(!vcs_guest_image_obs_pq_verify(wire, n, NULL, (void *)wrap));
+        ASSERT(!vcs_guest_image_obs_pq_matches_image(&o, wrap, sizeof wire));
+        PASS();
+    }
+_test_next:
+    memory_cleanse(sk, sizeof sk);
+    memory_cleanse(&alias, sizeof alias);
     return failures;
 }
 int test_guest_image_admission(void);
@@ -464,7 +612,7 @@ static int gia_evidence_refusal_controls(void)
 }
 int test_guest_image_admission(void)
 {
-    int failures = gia_codec_controls();
+    int failures = gia_codec_controls() + gia_pq_controls();
     failures += gia_combined_metadata_controls() + gia_evidence_refusal_controls();
     const char *path = getenv("ZCL_TEST_PUBLIC_GUEST_IMAGE_KERNEL");
     uint8_t *image = NULL; size_t bytes = 0;
