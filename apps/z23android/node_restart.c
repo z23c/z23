@@ -6,6 +6,7 @@ static const int64_t delays[ZAPP_RESTART_TRIES] = {30, 60, 120};
 
 void zapp_restart_started(struct zapp_restart *r)
 {
+    if (!r) return;
     r->phase = ZAPP_RESTART_UP;
     r->due = 0;
     r->up_since = 0;
@@ -13,6 +14,7 @@ void zapp_restart_started(struct zapp_restart *r)
 
 void zapp_restart_stopped(struct zapp_restart *r)
 {
+    if (!r) return;
     r->phase = ZAPP_RESTART_IDLE;
     r->due = 0;
     r->up_since = 0;
@@ -23,7 +25,8 @@ void zapp_restart_stopped(struct zapp_restart *r)
 static enum zapp_restart_action running_seen(struct zapp_restart *r, const struct zapp_restart_seen *s)
 {
     if (!r->up_since) r->up_since = s->now;
-    if (s->now - r->up_since >= ZAPP_RESTART_HEALTHY_SECS) r->tries = 0;
+    if (s->now >= r->up_since &&
+        (uint64_t)s->now - (uint64_t)r->up_since >= ZAPP_RESTART_HEALTHY_SECS) r->tries = 0;
     if (r->phase == ZAPP_RESTART_BOOT && s->wanted && !s->stopping) {
         r->phase = ZAPP_RESTART_UP;
         r->due = 0;
@@ -61,18 +64,22 @@ static enum zapp_restart_action gone_seen(struct zapp_restart *r, const struct z
         r->phase = ZAPP_RESTART_GAVE_UP;
         return ZAPP_RESTART_NONE;
     }
-    r->due = s->now + delays[r->tries++];
+    int64_t delay = delays[r->tries++];
+    /* Clamp a deadline beyond the clock range to its last representable second. */
+    r->due = s->now > INT64_MAX - delay ? INT64_MAX : s->now + delay;
     r->phase = ZAPP_RESTART_WAIT;
     return ZAPP_RESTART_NONE;
 }
 
 enum zapp_restart_action zapp_restart_observe(struct zapp_restart *r, const struct zapp_restart_seen *s)
 {
+    if (!r || !s) return ZAPP_RESTART_NONE;
     return s->running ? running_seen(r, s) : gone_seen(r, s);
 }
 
 const char *zapp_restart_notice(const struct zapp_restart *r)
 {
+    if (!r) return NULL;
     if (r->phase == ZAPP_RESTART_WAIT) return "The node stopped unexpectedly. Restarting it.";
     if (r->phase == ZAPP_RESTART_GAVE_UP) return "The node stopped. Tap Start to try again.";
     return NULL;

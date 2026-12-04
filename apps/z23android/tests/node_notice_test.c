@@ -54,8 +54,37 @@ static void worker_step_follows_visibility(void)
     assert(shown.wait_secs == 10 && shown.observe_fleet);
 }
 
+static void truncation_does_not_record_a_post(void)
+{
+    struct zapp_node_notice n = {0};
+    char text[ZAPP_NODE_NOTICE_CAP], long_line[ZAPP_NODE_NOTICE_CAP + 1];
+    memset(long_line, 'x', sizeof(long_line) - 1);
+    long_line[sizeof(long_line) - 1] = 0;
+    assert(!zapp_node_notice_due(&n, "Up to date", 100, text, 2));
+    assert(!n.posted);
+    assert(!zapp_node_notice_due(&n, long_line, 100, text, sizeof(text)));
+    assert(!n.posted);
+    assert(zapp_node_notice_due(&n, "Up to date", 100, text, sizeof(text)));
+    assert(!zapp_node_notice_due(&n, "Changed", 130, text, 7));
+    assert(n.posted_at == 100);
+    assert(!strcmp(n.text, "Up to date"));
+    assert(zapp_node_notice_due(&n, "Changed", 130, text, 8));
+    assert(!strcmp(text, "Changed"));
+}
+
+static void extreme_elapsed_times_are_defined(void)
+{
+    struct zapp_node_notice n = {0};
+    char text[ZAPP_NODE_NOTICE_CAP];
+    assert(zapp_node_notice_due(&n, "First", INT64_MIN, text, sizeof(text)));
+    assert(zapp_node_notice_due(&n, "Second", INT64_MAX, text, sizeof(text)));
+    assert(!zapp_node_notice_due(&n, "Backwards", INT64_MIN, text, sizeof(text)));
+}
+
 int main(void)
 {
+    truncation_does_not_record_a_post();
+    extreme_elapsed_times_are_defined();
     known_line_posts_at_once();
     unknown_line_uses_neutral();
     unchanged_text_never_posts();

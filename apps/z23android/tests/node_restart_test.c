@@ -229,8 +229,39 @@ static void admission_serializes_send_and_handoff(void)
     alarm(0);
 }
 
+static void extreme_times_do_not_overflow(void)
+{
+    struct zapp_restart r = {0};
+    zapp_restart_started(&r);
+    assert(obs(&r, down(INT64_MAX - 1)) == ZAPP_RESTART_NONE);
+    assert(r.due == INT64_MAX);
+    assert(obs(&r, down(INT64_MAX - 1)) == ZAPP_RESTART_NONE);
+    assert(obs(&r, down(INT64_MAX)) == ZAPP_RESTART_RUN);
+    r.up_since = INT64_MIN;
+    r.tries = 2;
+    assert(obs(&r, up(INT64_MAX)) == ZAPP_RESTART_NONE);
+    assert(r.tries == 0);
+    r.up_since = INT64_MAX;
+    r.tries = 2;
+    assert(obs(&r, up(INT64_MIN)) == ZAPP_RESTART_NONE);
+    assert(r.tries == 2);
+}
+
+static void absent_restart_state_is_harmless(void)
+{
+    struct zapp_restart r = {0};
+    struct zapp_restart_seen s = up(100);
+    zapp_restart_started(NULL);
+    zapp_restart_stopped(NULL);
+    assert(zapp_restart_observe(NULL, &s) == ZAPP_RESTART_NONE);
+    assert(zapp_restart_observe(&r, NULL) == ZAPP_RESTART_NONE);
+    assert(zapp_restart_notice(NULL) == NULL);
+}
+
 int main(void)
 {
+    extreme_times_do_not_overflow();
+    absent_restart_state_is_harmless();
     admission_serializes_send_and_handoff();
     first_exit_restarts_after_thirty_seconds();
     three_tries_then_the_start_button();
