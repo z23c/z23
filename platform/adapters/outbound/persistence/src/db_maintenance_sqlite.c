@@ -27,7 +27,7 @@ static void dbm_set_err(char *err, size_t errsz, const char *msg)
 {
     if (!err || errsz == 0)
         return;
-    snprintf(err, errsz, "%s", msg ? msg : "sqlite error");
+    snprintf(err, errsz, "%s", msg ? msg : "Database maintenance could not finish. Check available disk space and try again.");
 }
 
 /* Run one fixed maintenance statement via sqlite3_exec. Returns true on
@@ -37,13 +37,13 @@ static bool dbm_exec(void *self, const char *sql, char *err, size_t errsz)
 {
     struct db_maintenance_sqlite_ctx *c = ctx_of(self);
     if (!c || !c->db) {
-        dbm_set_err(err, errsz, "db_maint: null or closed db");
+        dbm_set_err(err, errsz, "Database maintenance is unavailable because the database is not open. Wait for startup to finish and try again.");
         return false;
     }
     char *errmsg = NULL;
     int rc = sqlite3_exec(c->db, sql, NULL, NULL, &errmsg);
     if (rc != SQLITE_OK) {
-        dbm_set_err(err, errsz, errmsg ? errmsg : "sqlite error");
+        dbm_set_err(err, errsz, errmsg ? errmsg : "Database maintenance could not finish. Check available disk space and try again.");
         sqlite3_free(errmsg);
         return false;
     }

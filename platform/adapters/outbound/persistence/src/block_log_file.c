@@ -58,7 +58,7 @@ static struct zcl_result write_all(int fd, const void *buf, size_t n)
         if (w < 0) {
             if (errno == EINTR) continue;
             return ZCL_ERR(BLOCK_LOG_ERR_IO,
-                           "write_all: errno=%d (%s)", errno, strerror(errno));
+                           "Could not save block data. Check free disk space and folder permissions, then try again. errno=%d (%s)", errno, strerror(errno));
         }
         p += (size_t)w;
         n -= (size_t)w;
@@ -200,7 +200,7 @@ static struct zcl_result idx_append_and_fsync(struct block_log_file *h,
     if (!r.ok) return r;
     if (platform_file_sync(h->idx_fd) != 0)
         return ZCL_ERR(BLOCK_LOG_ERR_IO,
-                       "fsync idx: errno=%d (%s)", errno, strerror(errno));
+                       "Could not finish saving the block index to disk. Check free disk space and storage health, then try again. errno=%d (%s)", errno, strerror(errno));
 
     h->entries[h->count++] = (struct idx_entry){
         .height = height, .hash = *hash, .offset = offset,

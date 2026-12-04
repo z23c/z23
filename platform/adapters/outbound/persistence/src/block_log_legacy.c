@@ -56,7 +56,7 @@ legacy_append(void *self,
 {
     (void)self; (void)height; (void)hash; (void)bytes; (void)len;
     return ZCL_ERR(BLOCK_LOG_ERR_NOT_SUPPORTED,
-                   "block_log_legacy: read-only adapter; append rejected");
+                   "This imported block history is read-only. Use Z23's writable block storage to save new blocks.");
 }
 
 static struct zcl_result
@@ -76,7 +76,7 @@ legacy_read_at_height(void *self,
     const uint8_t *p = bmr_get_payload(h->bmr, loc->nFile, loc->nDataPos, &plen);
     if (!p)
         return ZCL_ERR(BLOCK_LOG_ERR_IO,
-                       "block_log_legacy: bmr miss at h=%u file=%d pos=%u",
+                       "Could not read imported block %u (file=%d pos=%u). Check that the original block files are present and readable.",
                        height, loc->nFile, loc->nDataPos);
     *bytes_out = p;
     *len_out = plen;
