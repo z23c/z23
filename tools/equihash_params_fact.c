@@ -90,7 +90,8 @@ int main(int argc, char **argv)
          * and keeping check-equihash-params deterministic on Windows. */
         out = fopen(argv[1], "wb");
         if (!out) {
-            fprintf(stderr, "equihash_params_fact: cannot write %s\n", argv[1]);
+            fprintf(stderr, "equihash_params_fact: cannot write %s\n"
+                    "Choose an output file in an existing directory where you have write permission.\n", argv[1]);
             return 1;
         }
     }

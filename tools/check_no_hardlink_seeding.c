@@ -647,7 +647,10 @@ static int dispatch(const char *verb, const char *root)
 int main(int argc, char **argv)
 {
     static const char usage[] =
-        "usage: %s [--selftest|--count|--repair|--dry-run] [worktree]\n";
+        "usage: %s [--selftest|--count|--repair|--dry-run] [worktree]\n"
+        "Check generated dependencies for shared hard links; worktree defaults to the current directory.\n"
+        "Use --count to report counts, --dry-run to check without repairs, or --selftest to test this tool.\n"
+        "Use --repair to replace shared links with independent copies only when no proof is running.\n";
     if (argc > 3) {
         fprintf(stderr, usage, argv[0]);
         return 2;
@@ -662,7 +665,8 @@ int main(int argc, char **argv)
     if (verb)
         return dispatch(verb, root);
     if (platform_directory_probe_real(root) == PLATFORM_DIRECTORY_PROBE_MISSING) {
-        fprintf(stderr, "hardlink-seeding: scan root is missing: %s\n", root);
+        fprintf(stderr, "hardlink-seeding: scan root is missing: %s\n"
+                "Pass the path to an existing worktree, or run this tool from that directory.\n", root);
         return 2;
     }
     return check_root(root) ? 0 : 1;

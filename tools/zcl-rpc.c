@@ -922,7 +922,9 @@ int main(int argc, char *argv[])
     int auth = load_any_auth(cookie_path, conf_path, cookie, sizeof(cookie));
     if (auth != 0) {
         if (auth == 1)
-            fprintf(stderr, "No auth found (no cookie, no rpcuser/rpcpassword)\n");
+            fprintf(stderr, "No auth found (no cookie, no rpcuser/rpcpassword)\n"
+                    "Check that ZCL_DATADIR points to your running node's data directory, "
+                    "containing its .cookie or zclassic.conf with rpcuser and rpcpassword.\n");
         return 1;
     }
 
