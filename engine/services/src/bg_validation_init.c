@@ -38,7 +38,8 @@ void bg_validation_init(struct bg_validation_service *svc,
         svc->datadir_storage[0] = '\0';
         svc->datadir = NULL;
         LOG_ERROR("bg_validation",
-                  "bg_validation_init: datadir is empty or exceeds %zu bytes",
+                  "Background validation needs a data folder. Set a non-empty "
+                  "data folder path of at most %zu bytes, then restart the node.",
                   sizeof(svc->datadir_storage) - 1u);
     }
     svc->params = params;

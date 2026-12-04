@@ -84,7 +84,7 @@ static bool emit_payload(FILE *file, void *user, uint64_t *size_out,
     uint32_t magic = 0x5A434C49, count = (uint32_t)ctx->count;
     if (fwrite(&magic, 4, 1, file) != 1 || // disk-io-lock: private-fd
         fwrite(&count, 4, 1, file) != 1)
-        LOG_FAIL("block_index_flat", "flat payload header write failed");
+        LOG_FAIL("block_index_flat", "Could not save the block index file header. Check free disk space and data folder write permissions.");
     sha3_256_write(&sha3, (const uint8_t *)&magic, 4);
     sha3_256_write(&sha3, (const uint8_t *)&count, 4);
     uint64_t bytes = 8;
@@ -92,7 +92,7 @@ static bool emit_payload(FILE *file, void *user, uint64_t *size_out,
         struct block_index_flat row;
         block_index_flat_encode_row(ctx->sorted[i], &row);
         if (fwrite(&row, sizeof(row), 1, file) != 1) // disk-io-lock: private-fd
-            LOG_FAIL("block_index_flat", "flat row write failed at %zu: %s",
+            LOG_FAIL("block_index_flat", "Could not save block index entry %zu: %s. Check free disk space and data folder write permissions.",
                      i, strerror(errno));
         sha3_256_write(&sha3, (const uint8_t *)&row, sizeof(row));
         bytes += sizeof(row);
@@ -102,7 +102,7 @@ static bool emit_payload(FILE *file, void *user, uint64_t *size_out,
         ctx->ms, ctx->sorted, ctx->count, anchor, sizeof(anchor), &anchor_len);
     if (!ar.ok) return false;
     if (anchor_len && fwrite(anchor, anchor_len, 1, file) != 1)
-        LOG_FAIL("block_index_flat", "flat anchor write failed");
+        LOG_FAIL("block_index_flat", "Could not save the block index verification record. Check free disk space and data folder write permissions.");
     if (anchor_len) sha3_256_write(&sha3, anchor, anchor_len);
     bytes += anchor_len;
     sha3_256_finalize(&sha3, sha3_out);

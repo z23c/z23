@@ -76,12 +76,12 @@ static void chain_tip_fsync_barrier(struct main_state *ms,
     int elapsed = monotonic_ms() - t0;
     if (rc != SQLITE_OK) {
         fprintf(stderr,
-            "[tip-fsync] db_cacheflush rc=%d elapsed=%dms — continuing\n",
+            "[tip-fsync] Could not flush pending database writes to disk: rc=%d elapsed=%dms — continuing. Check free disk space and disk health.\n",
             rc, elapsed);
         return;
     }
     if (elapsed > FSYNC_BARRIER_BUDGET_MS) {
-        LOG_WARN("tip", "[tip-fsync] slow cacheflush elapsed=%dms (gap=%d seq=%llu)", elapsed, gap, (unsigned long long)seq);
+        LOG_WARN("tip", "[tip-fsync] Saving pending database writes is taking longer than expected: elapsed=%dms (gap=%d seq=%llu). If this continues, check disk load and disk health.", elapsed, gap, (unsigned long long)seq);
     }
 }
 
