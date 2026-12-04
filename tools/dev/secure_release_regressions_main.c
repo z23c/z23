@@ -17,7 +17,7 @@ int main(int argc, char **argv)
     char catalog[PATH_MAX];
     if (argc != 2 || !argv[1] || !argv[1][0]) {
         fprintf(stderr,
-                "secure-release-regressions-selftest: FAIL: expected the Makefile exact group set\n");
+                "secure-release-regressions-selftest: FAIL: expected the Makefile exact group set; pass the complete group list as one quoted argument.\n");
         return 1;
     }
     if (zcl_dev_checkout_root(root, sizeof root) != 0 ||
@@ -27,7 +27,7 @@ int main(int argc, char **argv)
         snprintf(catalog, sizeof catalog, "%s/tools/dev/test_group_catalog.def",
                  root) >= (int)sizeof catalog) {
         fprintf(stderr,
-                "secure-release-regressions-selftest: FAIL: canonical manifest group set is empty\n");
+                "secure-release-regressions-selftest: FAIL: cannot locate the checkout or its manifest and catalog paths are too long; run the executable located in the checkout's build/bin directory in a shorter checkout path.\n");
         return 1;
     }
     return zcl_secure_release_regressions_check(argv[1], manifest, catalog);

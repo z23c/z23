@@ -49,7 +49,7 @@ int main(int argc, char **argv)
     char source[PATH_MAX];
     struct zcl_rps_tools tools;
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        rps_main_fail("checkout root is unavailable");
+        rps_main_fail("checkout root is unavailable; run the executable located in the checkout's build/bin directory.");
         return 1;
     }
     if (rps_under(checker, sizeof checker, root,
@@ -64,7 +64,7 @@ int main(int argc, char **argv)
         rps_copy(jsonq, sizeof jsonq, "ZCL_JSONQ", root, "build/bin/jsonq") != 0 ||
         rps_copy(sha3, sizeof sha3, "ZCL_AGENT_SHA3", root,
                  "build/bin/agent_sha3") != 0) {
-        rps_main_fail("tool path does not fit");
+        rps_main_fail("tool path does not fit; use a shorter checkout path or shorten the ZCL_RETRIEVAL_EVAL, ZCL_JSONQ and ZCL_AGENT_SHA3 override paths.");
         return 1;
     }
     tools.checker = checker;
