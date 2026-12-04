@@ -23,7 +23,10 @@
 static size_t observation_disabled_response(bool head_only, uint8_t *response,
                                             size_t response_max, bool *truncated)
 {
-    static const char off[] = "disabled by operator (-observation=0)\n";
+    static const char off[] =
+        "This node's owner has turned off this status page. "
+        "Contact them if you need access.\n"
+        "disabled by operator (-observation=0)\n";
     if (!response || response_max == 0) return 0;
     int n = snprintf((char *)response, response_max,
         "HTTP/1.1 404 Not Found\r\n"

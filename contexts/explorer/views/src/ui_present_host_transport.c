@@ -179,7 +179,7 @@ bool ui_present_host_display_ready(char *why, size_t why_cap)
     if (!display || !display[0]) {
         if (why && why_cap > 0)
             (void)snprintf(why, why_cap,
-                           "native C23 presentation requires DISPLAY");
+                           "No desktop display is connected. Open the app from a desktop session (DISPLAY is not set).");
         return false;
     }
     if (why && why_cap > 0) why[0] = '\0';

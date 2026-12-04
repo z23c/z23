@@ -616,11 +616,11 @@ static bool ui_host_recv_reply(
 static struct zcl_result ui_host_ready_status_error(uint32_t status)
 {
     if (status == UI_HOST_STATUS_CAPACITY)
-        return ZCL_ERR(-1, "presentation host capacity exhausted");
+        return ZCL_ERR(-1, "Too many windows are open. Close a window and try again (presentation host capacity exhausted).");
     if (status == UI_HOST_STATUS_REQUEST_BUSY)
         return ZCL_ERR(-1,
-                       "presentation request id already owns an active window");
-    return ZCL_ERR(-1, "presentation host rejected the native window");
+                       "This request id already owns an active window. Close that window before trying again.");
+    return ZCL_ERR(-1, "The app could not open this window. Try opening it again.");
 }
 
 static struct zcl_result ui_host_read_ready(
@@ -636,7 +636,7 @@ static struct zcl_result ui_host_read_ready(
                             &value, &payload_len, &elapsed_us) ||
         payload_len != 0) {
         ui_host_transport_close(fd);
-        return ZCL_ERR(-1, "presentation host rejected the native window");
+        return ZCL_ERR(-1, "The app could not open this window. Try opening it again.");
     }
     if (status != UI_HOST_STATUS_OK) {
         ui_host_transport_close(fd);
@@ -661,7 +661,7 @@ static struct zcl_result ui_host_read_event_header(
                             value, payload_len, &elapsed_us) ||
         status != UI_HOST_STATUS_OK) {
         ui_host_transport_close(fd);
-        return ZCL_ERR(-1, "presentation host event channel closed");
+        return ZCL_ERR(-1, "The window stopped responding or was closed. Open it again to continue.");
     }
     return ZCL_OK;
 }
