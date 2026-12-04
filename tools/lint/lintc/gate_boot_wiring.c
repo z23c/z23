@@ -236,7 +236,7 @@ static int sw_required_files(void)
     const char *const paths[] = { k_sw_boot, k_sw_startup, k_sw_linux };
     for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
         if (!sw_is_reg(paths[i])) {
-            fprintf(stderr, "check_sandbox_wired: FATAL — missing %s\n", paths[i]);
+            fprintf(stderr, "check_sandbox_wired: FATAL — missing %s; run from the repository root and restore this required source file if it was removed.\n", paths[i]);
             return 2;
         }
     }

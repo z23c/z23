@@ -308,7 +308,7 @@ static int hw_report_scan(
         hw_drop(re);
         return die("z23-lint: write failed\n", "");
     }
-    if (puts("[check_honest_witness] an honest witness reads OBSERVABLE progress (tip/cursor/H*/block_map/SELECT), never poison-absence or FSM state") == EOF
+    if (puts("[check_honest_witness] Read observable progress (tip/cursor/H*/block_map/SELECT) in each witness; the absence of an error or a state-machine label alone does not prove progress.") == EOF
         || puts("[check_honest_witness] document a reviewed exception with // honest-witness-ok:<reason>; baseline at tools/lint/honest_witness_baseline.txt (ratchet may only shrink)") == EOF) {
         hw_drop(re);
         return die("z23-lint: write failed\n", "");

@@ -101,10 +101,10 @@ static int vng_fail(FILE *out)
     if (fputs("FAIL: contexts/commons/modules/vcs/ must not reference git or spawn processes\n",
               out) < 0)
         return die("z23-lint: write failed\n", "");
-    if (fputs("  (no `git`, exec*, system(, popen(, fork()). The ZVCS is sovereign;\n",
+    if (fputs("  Remove `git`, exec*, system(, popen(, and fork() calls from this module.\n",
               out) < 0)
         return die("z23-lint: write failed\n", "");
-    if (fputs("  the git bridge lives only in tools/scripts/, never in contexts/commons/modules/vcs/.\n",
+    if (fputs("  Keep Git bridge code in tools/scripts/ so the VCS module works without Git or child processes.\n",
               out) < 0)
         return die("z23-lint: write failed\n", "");
     return 1;
