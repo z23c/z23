@@ -560,7 +560,9 @@ bool diag_rpc_debugbundle(const struct json_value *params, bool help,
     if (!debug_bundle_write("manual", NULL, SUPERVISOR_STALL_NONE, &res)) {
         json_set_object(result);
         json_push_kv_str(result, "error",
-                         "debug bundle write failed (see node log)");
+                         "The node could not save the diagnostic report. "
+                         "Check node.log in the node's data directory for "
+                         "details before trying again.");
         return false;
     }
     json_set_object(result);

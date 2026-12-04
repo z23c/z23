@@ -22,7 +22,7 @@ static void native_body_set_rpc_error(struct zcl_native_body_err *err,
                                       const char *method, const char *context)
 {
     int written = snprintf(err->message, sizeof(err->message),
-                           "RPC %s failed: ", method);
+                           "RPC %s failed: The node could not complete this request. Check these details before trying again: ", method);
     if (written < 0 || (size_t)written >= sizeof(err->message))
         return;
 

@@ -333,8 +333,9 @@ bool diag_rpc_selfbacktrace(const struct json_value *params, bool help,
     int n = self_backtrace_dump_all(path, sizeof(path));
     if (n < 0) {
         json_push_kv_str(result, "error",
-                         "self-backtrace dump failed (handler not installed or "
-                         "log open failed)");
+                         "The node could not save its thread backtraces. "
+                         "Check that backtrace support is enabled and the "
+                         "node can write to its data directory, then try again.");
         return false;
     }
     json_push_kv_str(result, "path", path);
@@ -426,8 +427,9 @@ bool diag_rpc_profile(const struct json_value *params, bool help,
     };
     if (!thread_profile_sample(&opts, result)) {
         json_set_object(result);
-        json_push_kv_str(result, "error", "thread profile sample failed "
-                                          "(/proc/self/task unreadable)");
+        json_push_kv_str(result, "error", "The node could not read its thread activity. "
+                                          "Check that /proc/self/task is accessible "
+                                          "to the node, then try again.");
         return false;
     }
     diag_profile_push_stage_ewma(result);
