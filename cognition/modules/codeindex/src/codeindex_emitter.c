@@ -723,10 +723,10 @@ int codeindex_emitter_sites(struct codeindex *ci, const char *query,
 {
     if (report) *report = (struct ci_emit_scan_report){0};
     if (!emit_args_ok(ci, query, out, cap))
-        LOG_RETURN(-1, "codeindex", "emitter_sites: bad arguments");
+        LOG_RETURN(-1, "codeindex", "Cannot search source text: check the index, query and result buffer");
 
     struct emit_scan *sc = zcl_malloc(sizeof(*sc), "ci_emit_scan");
-    if (!sc) LOG_RETURN(-1, "codeindex", "emitter scan alloc");
+    if (!sc) LOG_RETURN(-1, "codeindex", "Not enough memory to search source text; close other tasks and try again");
     memset(sc, 0, sizeof(*sc));
     sc->ci = ci;
     sc->query = query;
@@ -739,6 +739,6 @@ int codeindex_emitter_sites(struct codeindex *ci, const char *query,
     emit_buf_free(&sc->buf);
     bool failed = sc->failed;
     free(sc);
-    if (failed) LOG_RETURN(-1, "codeindex", "emitter scan buffer allocation");
+    if (failed) LOG_RETURN(-1, "codeindex", "Not enough memory to finish searching source text; close other tasks and try again");
     return n;
 }

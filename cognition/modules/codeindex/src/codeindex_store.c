@@ -633,7 +633,7 @@ bool ci_store_begin(struct ci_store *s)
     if (sqlite3_exec(s->db, "BEGIN IMMEDIATE", NULL, NULL, &err) != SQLITE_OK) {
         if (err) sqlite3_free(err);
         pthread_mutex_unlock(&s->lock);
-        LOG_FAIL("codeindex", "BEGIN IMMEDIATE failed");
+        LOG_FAIL("codeindex", "Cannot start updating the code index; check database access and try again");
     }
     return true;
 }
@@ -651,7 +651,7 @@ bool ci_store_commit(struct ci_store *s)
     bool ok = sqlite3_exec(s->db, "COMMIT", NULL, NULL, &err) == SQLITE_OK;
     if (err) sqlite3_free(err);
     pthread_mutex_unlock(&s->lock);
-    if (!ok) LOG_FAIL("codeindex", "COMMIT failed");
+    if (!ok) LOG_FAIL("codeindex", "COMMIT failed: cannot save code index changes; check disk space and database access before retrying");
     return true;
 }
 

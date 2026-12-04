@@ -764,7 +764,7 @@ struct ci_fresh_watch *ci_fresh_arm(const char *root)
 #endif
         return w;
     }
-    LOG_WARN("codeindex", "freshness watch unavailable (%s): walking every open",
+    LOG_WARN("codeindex", "Cannot watch source changes (%s): checking files each time the index opens; this may be slower, but no action is needed",
              strerror(errno));
     fw_free(w);
     fw_note_disabled(key);
