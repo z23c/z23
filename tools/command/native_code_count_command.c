@@ -121,25 +121,25 @@ static bool cc_read_opts(const struct zcl_command_request *request,
     o->at = cc_input_str(request, "at", "HEAD");
     if (strcmp(lang, "c") != 0) {
         cc_refuse(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_CODE_COUNT_LANG",
-                  "validate", "lang must be c (.c and .h)", lang);
+                  "validate", "Use --lang=c to count C source and header files (.c and .h).", lang);
         return false;
     }
     if (o->at[0] == '-' || strlen(o->at) > 200 || strpbrk(o->at, "\n\r")) {
         cc_refuse(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_CODE_COUNT_AT",
-                  "validate", "at must be a revision, not an option", o->at);
+                  "validate", "Use --at=HEAD or another Git revision of at most 200 bytes, without line breaks or a leading '-'.", o->at);
         return false;
     }
     bool path_ok = cc_prefix_copy(o->path, cc_input_str(request, "path", ""));
     if (!path_ok) {
         cc_refuse(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_CODE_COUNT_PATH",
-                  "validate", "path must be a plain repo-relative prefix", "");
+                  "validate", "Use a path relative to the repository, such as tools/command, without wildcards or '.' or '..' segments.", "");
         return false;
     }
     if (strcmp(ex, "none") == 0)
         o->exclude[0] = '\0';
     else if (!cc_prefix_copy(o->exclude, ex)) {
         cc_refuse(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_CODE_COUNT_EXCLUDE",
-                  "validate", "exclude must be a plain prefix or none", "");
+                  "validate", "Use --exclude=vendor or another plain repository-relative prefix; use --exclude=none to include all paths.", "");
         return false;
     }
     return true;

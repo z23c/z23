@@ -634,7 +634,7 @@ void zcl_native_handle_code_room(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_PATH",
                                "normalize", false, false,
-                               "code room requires a repo-relative path", "");
+                               "Choose a path relative to the repository, for example: z23 code room --path=tools/command/native_code_render.c", "");
         return;
     }
     struct codeindex *ci = code_open(request, reply);

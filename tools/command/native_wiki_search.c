@@ -355,11 +355,11 @@ static bool ds_validate(const char *query, const char *docsdir,
     bool token = false;
     if (!query || strlen(query) > DS_QUERY_MAX ||
         !zcl_retrieval_tokenize(query, ds_token, &token) || !token) {
-        wk_fail(reply, "BAD_QUERY", "query must contain an ASCII search token and be at most 256 bytes", "query");
+        wk_fail(reply, "BAD_QUERY", "Enter a search query of at most 256 bytes containing an ASCII word or number, such as 'code'.", "query");
         return false;
     }
     if (docsdir && strlen(docsdir) > WK_REL_MAX) {
-        wk_fail(reply, "BAD_DOCSDIR", "docsdir exceeds 512 bytes", "docsdir");
+        wk_fail(reply, "BAD_DOCSDIR", "The documentation directory path is too long. Use --docsdir with a path of at most 512 bytes.", "docsdir");
         return false;
     }
     return true;
