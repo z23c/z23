@@ -396,8 +396,10 @@ bool rpc_agent_deploy_guard(const struct json_value *params, bool help,
 {
     RPC_HELP(help, result,
         "agentdeployguard ( action )\n"
-        "\nReturn a C-native allow/refuse decision for deploy/restart\n"
-        "automation based on zcl.operator_deployment_safety.v1.\n"
+        "\nCheck whether an automated update or restart is allowed\n"
+        "using zcl.operator_deployment_safety.v1. This check does not\n"
+        "update or restart the node. Read the reason and safe_default_action\n"
+        "fields if allowed is false.\n"
         "\nActions: canonical-deploy, canonical-restart, deploy, restart,\n"
         "         deploy-dev, restart-dev.\n"
         "\nResult:\n"

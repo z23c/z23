@@ -172,9 +172,9 @@ bool zses_invite_sign(struct zses_invite *inv, const struct privkey *k)
     if (!ecc_start_once() || !ecc_verify_init_once())
         LOG_FAIL("zses", "invite_sign: secp256k1 context init failed");
     if (!inv->endpoint[0])
-        LOG_FAIL("zses", "invite_sign: empty endpoint");
+        LOG_FAIL("zses", "invite_sign: add a connection address before signing the invitation");
     if (inv->expires <= 0)
-        LOG_FAIL("zses", "invite_sign: expires must be positive");
+        LOG_FAIL("zses", "invite_sign: set expires to a Unix timestamp greater than zero");
     if (!inv->capability_tag[0])
         memcpy(inv->capability_tag, "session", 8);
     struct pubkey pk;
