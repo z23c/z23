@@ -172,8 +172,21 @@ static void hardened_exchanges(uint16_t port)
         } else assert(!body && !size);
     }
 }
+static void null_arguments(void)
+{
+    unsigned char *body = NULL;
+    size_t size = 0;
+    struct zapp_http_request r = {.port = 1, .method = "GET", .path = "/",
+        .response_cap = 64, .timeout_ms = 100, .alive_fd = -1};
+    assert(!zapp_http_exchange(&r, NULL, &size));
+    assert(!zapp_http_exchange(&r, &body, NULL));
+    assert(!zapp_http_exchange(&r, NULL, NULL));
+    assert(!zapp_http_exchange(NULL, &body, &size) && !body && !size);
+    assert(!zapp_http_stream(NULL, collect, NULL));
+}
 int main(void)
 {
+    null_arguments();
     uint16_t port = open_listener();
     pthread_t thread; assert(!pthread_create(&thread, NULL, serve, NULL));
     unsigned char *body = NULL; size_t size = 0;

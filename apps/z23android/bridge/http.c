@@ -207,6 +207,7 @@ static bool transfer(const struct zapp_http_request *r, int fd, const char *head
 }
 bool zapp_http_exchange(const struct zapp_http_request *r, unsigned char **body, size_t *size)
 {
+    if (!body || !size) return false;
     *body = NULL; *size = 0;
     char head[1024]; size_t head_length = 0;
     if (!request_valid(r) || !format_head(r, head, sizeof(head), &head_length)) return false;
