@@ -24,6 +24,7 @@
 
 #include "models/query_builder.h"
 #include "base/log_macros.h"
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -1132,6 +1133,11 @@ int qb_bind_count(const struct qb *q)
  * SQLITE_MISUSE. */
 static int qb_bind_one(sqlite3_stmt *s, int pos, const struct qb_bind *b)
 {
+    /* SQLite's 32-bit bind APIs take int lengths. Negative text lengths
+     * request a NUL scan; negative blob lengths have undefined behavior. */
+    if ((b->kind == QB_BIND_TEXT || b->kind == QB_BIND_BLOB) &&
+        b->n > (size_t)INT_MAX)
+        return SQLITE_TOOBIG;
     switch (b->kind) {
     case QB_BIND_INT:
         return sqlite3_bind_int64(s, pos, b->i);

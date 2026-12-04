@@ -425,6 +425,83 @@ _test_next:;
     return failures;
 }
 
+/* Lengths must be checked before SQLite's int conversion, without reading
+ * the claimed bytes. A one-byte sentinel makes accidental reads visible. */
+static int qb_bind_length_cases(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *s = NULL;
+    const unsigned char byte = 0x61;
+    const size_t lengths[] = {
+        (size_t)INT_MAX + 1, SIZE_MAX, SIZE_MAX / 2 + 2
+    };
+
+    TEST("qb bind lengths: oversized INSERT/UPDATE/WHERE fail closed") {
+        ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE peers(ip BLOB)",
+                              NULL, NULL, NULL), SQLITE_OK);
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+            struct qb q;
+            qb_insert(&q, QB_T_peers, QB_INSERT_PLAIN);
+            qb_value_blob(&q, QB_C_peers_ip, &byte, lengths[i]);
+            ASSERT(!qb_prepare_db(db, &q, &s));
+            ASSERT(s == NULL);
+            qb_update(&q, QB_T_peers);
+            qb_set_blob(&q, QB_C_peers_ip, &byte, lengths[i]);
+            ASSERT(!qb_prepare_db(db, &q, &s));
+            ASSERT(s == NULL);
+            qb_select(&q, QB_T_peers);
+            qb_select_count_star(&q);
+            qb_where_blob(&q, QB_C_peers_ip, QB_EQ, &byte, lengths[i]);
+            ASSERT(!qb_prepare_db(db, &q, &s));
+            ASSERT(s == NULL);
+            /* Exercise the text conversion without allocating gigabytes. */
+            q.binds[0].kind = QB_BIND_TEXT;
+            ASSERT(!qb_prepare_db(db, &q, &s));
+            ASSERT(s == NULL);
+        }
+        PASS();
+    }
+_test_next:;
+    sqlite3_finalize(s);
+    sqlite3_close(db);
+    return failures;
+}
+
+static int qb_bind_small_cases(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *s = NULL;
+    const unsigned char byte = 0x61;
+
+    TEST("qb bind lengths: small and empty blobs preserve their bytes") {
+        ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE peers(ip BLOB)",
+                              NULL, NULL, NULL), SQLITE_OK);
+        for (size_t n = 0; n <= 1; n++) {
+            struct qb q;
+            qb_insert(&q, QB_T_peers, QB_INSERT_PLAIN);
+            qb_value_blob(&q, QB_C_peers_ip, &byte, n);
+            qb_returning(&q, QB_C_peers_ip);
+            ASSERT(qb_prepare_db(db, &q, &s));
+            ASSERT_EQ(sqlite3_step(s), SQLITE_ROW);
+            ASSERT_EQ(sqlite3_column_type(s, 0), SQLITE_BLOB);
+            ASSERT_EQ(sqlite3_column_bytes(s, 0), (int)n);
+            if (n != 0)
+                ASSERT_EQ(*(const unsigned char *)sqlite3_column_blob(s, 0), byte);
+            sqlite3_finalize(s);
+            s = NULL;
+        }
+        PASS();
+    }
+_test_next:;
+    sqlite3_finalize(s);
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_activerecord_query_builder(void);
 int test_activerecord_query_builder(void)
 {
@@ -437,6 +514,8 @@ int test_activerecord_query_builder(void)
     failures += qb_contains_text_cases();
     failures += qb_contains_rejection_cases();
     failures += qb_contains_live_cases();
+    failures += qb_bind_length_cases();
+    failures += qb_bind_small_cases();
 
     /* ── 1. Emitted text is exactly what the builder chose ─────────── */
 
