@@ -114,14 +114,14 @@ bool rpc_http_test_serialize_response(const struct json_value *response,
     /* Pass 1: size the body without writing (zero-length buffer). */
     size_t need = json_write(response, NULL, 0);
     if (need > RPC_HTTP_MAX_RESP_BYTES) {
-        LOG_FAIL("rpc", "response too large: %zu > %zu bytes", need,
+        LOG_FAIL("rpc", "response too large: %zu > %zu bytes; request fewer items or a smaller result range", need,
                  RPC_HTTP_MAX_RESP_BYTES);
         return false;
     }
 
     char *buf = zcl_malloc(need + 1, "http_resp_buf");
     if (!buf) {
-        LOG_FAIL("rpc", "response buffer alloc failed: %zu bytes", need + 1);
+        LOG_FAIL("rpc", "response buffer alloc failed: %zu bytes; not enough memory to prepare the RPC reply. Reduce the result size or free memory before retrying", need + 1);
         return false;
     }
 
@@ -134,7 +134,7 @@ bool rpc_http_test_serialize_response(const struct json_value *response,
          * but never ship a length that disagrees with what we wrote. Free
          * before logging since LOG_FAIL returns. */
         free(buf);
-        LOG_FAIL("rpc", "response size mismatch: sized %zu wrote %zu", need,
+        LOG_FAIL("rpc", "response size mismatch: sized %zu wrote %zu; the RPC reply could not be prepared safely. Retry the request and report this diagnostic if it persists", need,
                  wrote);
     }
 

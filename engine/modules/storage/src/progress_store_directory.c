@@ -138,7 +138,7 @@ bool progress_directory_child_exists(uintptr_t handle, const char *child,
 {
     if (handle == UINTPTR_MAX || !child || !child[0] || !exists) {
         fprintf(stderr,
-                "[progress_directory] child_exists: invalid argument\n");
+                "[progress_directory] child_exists: invalid argument; cannot check the progress file without an open directory, a nonempty child name and an output pointer. Report this diagnostic if it persists.\n");
         return false;
     }
 
@@ -167,7 +167,7 @@ bool progress_directory_child_exists(uintptr_t handle, const char *child,
     }
     fprintf(stderr,
             "[progress_directory] child_exists: retained open failed "
-            "child=%s result=%d\n", child, (int)result);
+            "child=%s result=%d; could not check the progress file in the retained directory. Check directory access and storage availability before retrying.\n", child, (int)result);
     return false;
 }
 

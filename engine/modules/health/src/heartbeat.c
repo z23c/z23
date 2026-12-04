@@ -336,7 +336,7 @@ bool health_start(void)
     int rc = thread_registry_spawn("zcl_health_sweep", sweeper_thread,
                                        NULL, &g_sweep_child.worker_tid);
     if (rc != 0) {
-        fprintf(stderr, "[health] sweeper spawn failed: rc=%d\n", rc);
+        fprintf(stderr, "[health] sweeper spawn failed: rc=%d; health monitoring could not start. Check available thread and memory resources before retrying.\n", rc);
         atomic_store(&g_running, false);
         atomic_store(&g_started, false);
         return false;
