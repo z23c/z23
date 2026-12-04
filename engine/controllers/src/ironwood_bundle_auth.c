@@ -17,7 +17,7 @@ static struct zcl_result check_actions(const struct v6_wire_view *view, const ui
         struct v6_action_view action;
         if (!v6_core_bundle_action(&view->ironwood, i, &action) || action.cv.size != 32 ||
             action.rk.size != 32 || action.signature.size != 64)
-            return ZCL_ERR(-1, "Cannot read Ironwood action %llu", (unsigned long long)i);
+            return ZCL_ERR(-1, "Ironwood action %llu is incomplete or invalid. Check that you supplied the complete transaction.", (unsigned long long)i);
         struct zcl_result r = ironwood_spend_auth_verify(action.rk.data, action.signature.data, sighash);
         if (!r.ok) return ZCL_ERR(-1, "Ironwood spend authorization %llu: %s", (unsigned long long)i, r.message);
         memcpy(commitments[i], action.cv.data, 32);
@@ -31,7 +31,7 @@ static struct zcl_result finish_authentication(const uint8_t *wire, size_t size,
 {
     uint8_t (*commitments)[32] = zcl_malloc((size_t)view->ironwood.count * 32,
         "ironwood bundle commitments");
-    if (!commitments) return ZCL_ERR(-1, "Cannot allocate Ironwood commitments");
+    if (!commitments) return ZCL_ERR(-1, "There is not enough memory to verify this Ironwood bundle. Close other applications and try again.");
     struct zcl_result r = check_actions(view, sighash, commitments);
     if (r.ok) r = ironwood_binding_auth_verify((const uint8_t (*)[32])commitments,
         (size_t)view->ironwood.count, zcl_read_i64_le(view->ironwood.value_balance.data),
@@ -47,13 +47,13 @@ struct zcl_result ironwood_bundle_authenticate(const uint8_t *wire, size_t size,
 {
     struct v6_wire_view view;
     if (!wire || v6_core_parse(wire, size, &view) != V6_WIRE_OK)
-        return ZCL_ERR(-1, "Invalid complete v6 transaction frame");
+        return ZCL_ERR(-1, "This v6 transaction could not be read. Supply the complete transaction in the supported v6 format.");
     if (!view.ironwood.count || view.ironwood.count > SIZE_MAX / 32 ||
         view.ironwood.value_balance.size != 8 || view.ironwood.binding_signature.size != 64)
-        return ZCL_ERR(-1, "Invalid or absent Ironwood bundle");
+        return ZCL_ERR(-1, "This transaction has no valid Ironwood bundle to verify. Check that you supplied the intended transaction.");
     uint8_t sighash[32];
     if (!v6_shielded_sighash(&view, prevouts, prevout_count, sighash))
-        return ZCL_ERR(-1, "Cannot derive shielded sighash from ordered prevouts");
+        return ZCL_ERR(-1, "The shielded signature could not be prepared for verification. Check that previous outputs match the transaction inputs in order.");
     return finish_authentication(wire, size, &view, sighash, NULL);
 }
 

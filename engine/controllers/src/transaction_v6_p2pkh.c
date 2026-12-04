@@ -45,11 +45,11 @@ static struct zcl_result verify_decoded(const struct transaction *tx,
 {
     if (count != tx->num_vin || index >= count || index > UINT_MAX ||
         !v6_transparent_prevouts_valid(prevouts, count))
-        return ZCL_ERR(-1, "Invalid v6 P2PKH prevouts");
+        return ZCL_ERR(-1, "The previous outputs do not match this v6 transaction. Supply one valid previous output per input and select an existing input.");
     const struct transaction_v6_prevout *prev = &prevouts[index];
-    if (prev->script_size != 25 || !prev->script) return ZCL_ERR(-1, "Expected a P2PKH prevout");
+    if (prev->script_size != 25 || !prev->script) return ZCL_ERR(-1, "This check needs a previous output that pays to a public key hash (P2PKH). Select a matching output.");
     struct script pub; script_set(&pub, prev->script, prev->script_size);
-    if (!script_is_p2pkh(&pub)) return ZCL_ERR(-1, "Expected a P2PKH prevout");
+    if (!script_is_p2pkh(&pub)) return ZCL_ERR(-1, "This check needs a previous output that pays to a public key hash (P2PKH). Select a matching output.");
     struct tx_sig_checker native_context;
     tx_sig_checker_init(&native_context, tx, (unsigned)index, prev->amount, expected_branch, NULL);
     struct checker_context context = {tx_make_sig_checker(&native_context), tx, prevouts, &pub, count, index};
@@ -57,7 +57,7 @@ static struct zcl_result verify_decoded(const struct transaction *tx,
                                   .verify_signature = verify_signature, .ctx = &context};
     ScriptError error;
     if (!verify_script(&tx->vin[index].script_sig, &pub, script_flags, &checker, expected_branch, &error))
-        return ZCL_ERR(-1, "Invalid v6 P2PKH signature");
+        return ZCL_ERR(-1, "This v6 input could not be verified. Check its signature, previous output, and network upgrade settings.");
     return ZCL_OK;
 }
 struct zcl_result v6_transparent_verify_p2pkh(const uint8_t *wire, size_t length,
@@ -65,12 +65,12 @@ struct zcl_result v6_transparent_verify_p2pkh(const uint8_t *wire, size_t length
     uint32_t expected_branch, unsigned int script_flags)
 {
     if (!wire || !prevouts || count > SIZE_MAX / sizeof *prevouts)
-        return ZCL_ERR(-1, "Invalid v6 P2PKH inputs");
+        return ZCL_ERR(-1, "The transaction or previous output data is missing or too large. Supply the complete transaction and its previous outputs.");
     struct transaction tx; struct byte_stream stream;
     transaction_init(&tx); stream_init_from_data(&stream, wire, length);
     if (!transaction_v6_decode_prefix(&tx, &stream, length) || stream_remaining(&stream)) {
         transaction_free(&tx);
-        return ZCL_ERR(-1, "Cannot decode v6 P2PKH transaction");
+        return ZCL_ERR(-1, "This v6 transaction could not be read. Supply the complete transaction without extra bytes.");
     }
     struct zcl_result r = verify_decoded(&tx, prevouts, count, index, expected_branch, script_flags);
     transaction_free(&tx); return r;
