@@ -61,7 +61,8 @@ bool utxo_reimport_flag_set(const char *datadir)
     FILE *flag = fopen(flag_path, "w");
     if (!flag) {
         fprintf(stderr,  // obs-ok:storage-primitive-error
-                "[storage] utxo_reimport_flag_set: fopen(%s) failed\n",
+                "[storage] utxo_reimport_flag_set: fopen(%s) failed; "
+                "could not record the recovery request; check directory permissions and free disk space\n",
                 flag_path);
         return false;
     }
@@ -73,7 +74,8 @@ bool utxo_reimport_flag_set(const char *datadir)
     if (got != want || close_rc != 0) {
         fprintf(stderr,  // obs-ok:storage-primitive-error
                 "[storage] utxo_reimport_flag_set: short write or "
-                "fclose failed (path=%s got=%zu want=%zu rc=%d)\n",
+                "fclose failed (path=%s got=%zu want=%zu rc=%d); "
+                "recovery request may not be saved; check free disk space and storage health\n",
                 flag_path, got, want, close_rc);
         return false;
     }

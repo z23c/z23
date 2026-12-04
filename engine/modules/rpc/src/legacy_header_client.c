@@ -47,21 +47,21 @@ static bool lhc_deserialize_header_hex(const char *hex,
 {
     size_t hex_len = hex ? strlen(hex) : 0;
     if (hex_len < 280 || (hex_len % 2) != 0) {
-        snprintf(err, err_sz, "%sbad hex length %zu",
+        snprintf(err, err_sz, "%sheader hex length %zu is too short or odd; check the legacy RPC response",
                  err_prefix ? err_prefix : "", hex_len);
         return false;
     }
 
     unsigned char *bytes = zcl_malloc(hex_len / 2, "lhc_hdr_bytes");
     if (!bytes) {
-        snprintf(err, err_sz, "%soom decode",
+        snprintf(err, err_sz, "%snot enough memory to decode the header; free memory and retry",
                  err_prefix ? err_prefix : "");
         return false;
     }
     size_t nbytes = ParseHex(hex, bytes, hex_len / 2);
     if (nbytes < BLOCK_HEADER_SIZE) {
         free(bytes);
-        snprintf(err, err_sz, "%sshort decoded len %zu",
+        snprintf(err, err_sz, "%sdecoded header has only %zu bytes; check the legacy RPC response",
                  err_prefix ? err_prefix : "", nbytes);
         return false;
     }
@@ -73,7 +73,7 @@ static bool lhc_deserialize_header_hex(const char *hex,
     stream_free(&s);
     free(bytes);
     if (!deser_ok) {
-        snprintf(err, err_sz, "%sdeserialize failed",
+        snprintf(err, err_sz, "%scould not decode the block header; check the legacy RPC response format",
                  err_prefix ? err_prefix : "");
         return false;
     }

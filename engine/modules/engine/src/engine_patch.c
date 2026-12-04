@@ -213,12 +213,12 @@ static bool commit_file(struct engine_patch *p, const char *path,
 {
     const size_t n = (size_t)(body_end - body);
     if (n > ENGINE_PATCH_MAX_FILE_BYTES)
-        LOG_FAIL("engine", "refusing %zu bytes for %s: over the per-file cap",
+        LOG_FAIL("engine", "refusing %zu bytes for %s: over the per-file cap; request a smaller file change",
                  n, path);
 
     char *content = zcl_malloc(n + 1, "engine_patch_content");
     if (!content)
-        LOG_FAIL("engine", "cannot allocate %zu bytes for %s", n + 1, path);
+        LOG_FAIL("engine", "cannot allocate %zu bytes for %s; free memory and retry the patch", n + 1, path);
     if (n)
         memcpy(content, body, n);
     content[n] = '\0';
