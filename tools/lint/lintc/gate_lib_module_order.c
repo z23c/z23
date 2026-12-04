@@ -91,7 +91,8 @@ static int lmo_next_line(FILE *f, char *line, size_t cap, int *nl,
     if (!fgets(line, (int)cap, f)) {
         if (!ferror(f))
             return 0;
-        fprintf(stderr, "%s: read error on %s\n", k_lmo_gate, what);
+        fprintf(stderr, "%s: read error on %s\n"
+                "  Check that this input is readable and complete, then rerun the checker.\n", k_lmo_gate, what);
         return -1;
     }
     size_t n = strlen(line);
@@ -99,7 +100,8 @@ static int lmo_next_line(FILE *f, char *line, size_t cap, int *nl,
     if (*nl)
         line[n - 1] = '\0';
     else if (!feof(f)) {
-        fprintf(stderr, "%s: %s has a line longer than %zu bytes\n",
+        fprintf(stderr, "%s: %s has a line longer than %zu bytes\n"
+                "  Shorten the input line while preserving its format, then rerun the checker.\n",
                 k_lmo_gate, what, cap - 1);
         return -1;
     }

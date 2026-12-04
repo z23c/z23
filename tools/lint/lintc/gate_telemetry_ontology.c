@@ -47,7 +47,8 @@ static int to_each_flush(char *buf, size_t n, int over, const char *path,
 {
     if (over) {
         if (err)
-            fprintf(err, "%s: line exceeds %d in %s\n", TO_GATE, TO_LINE,
+            fprintf(err, "%s: line exceeds %d in %s\n"
+                    "  Split the input into shorter lines so the checker can read it in full.\n", TO_GATE, TO_LINE,
                     path);
         return 2;
     }
@@ -89,7 +90,8 @@ int to_each_line(const char *path, FILE *err,
 int to_viol_add(struct to_viol *v, FILE *err, const char *fmt, ...)
 {
     if (v->n >= TO_MAX_VIOL) {
-        fprintf(err, "%s: violation list exceeds %d\n", TO_GATE, TO_MAX_VIOL);
+        fprintf(err, "%s: violation list exceeds %d\n"
+                "  Fix a batch of telemetry issues, then rerun to check the remaining issues.\n", TO_GATE, TO_MAX_VIOL);
         return 2;
     }
     va_list ap;
@@ -97,7 +99,8 @@ int to_viol_add(struct to_viol *v, FILE *err, const char *fmt, ...)
     int n = vsnprintf(v->line[v->n], TO_VIOL, fmt, ap);
     va_end(ap);
     if (ovf(n, TO_VIOL)) {
-        fprintf(err, "%s: violation line exceeds %d\n", TO_GATE, TO_VIOL);
+        fprintf(err, "%s: violation line exceeds %d\n"
+                "  A diagnostic is too long to report safely; check for unusually long paths or field names.\n", TO_GATE, TO_VIOL);
         return 2;
     }
     v->n++;

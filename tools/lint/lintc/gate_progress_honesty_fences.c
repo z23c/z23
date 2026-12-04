@@ -53,7 +53,8 @@ static int ph_puts(FILE *f, const char *s)
 { return fputs(s, f) < 0 ? die("z23-lint: write failed\n", "") : 0; }
 static int ph_cannot_open(const char *path)
 {
-    fprintf(ph_err ? ph_err : stderr, "z23-lint: cannot open %s\n", path);
+    fprintf(ph_err ? ph_err : stderr, "z23-lint: cannot open %s\n"
+            "  Check that this file exists and you have permission to read it, then rerun the checker.\n", path);
     return 2;
 }
 static int ph_hit(const regex_t *re, const char *s)
