@@ -158,11 +158,11 @@ bool db_build_proof_event_validate(
                      "receipt_root_sha3", "must be empty or a receipt root");
     validates_custom(errors, row->workspace[0] == '/' &&
                      strlen(row->workspace) <= BUILD_PROOF_EVENT_WORKSPACE_MAX,
-                     "workspace", "must be an absolute local locator");
+                     "workspace", "use a local folder path starting with / (at most 4095 bytes)");
     validates_custom(errors, proof_event_state_code(row->state) > 0,
-                     "state", "is not an async proof state");
+                     "state", "build check status is not recognized; use a supported status");
     validates_custom(errors, row->peer_id <= (uint64_t)INT64_MAX, "peer_id",
-                     "must fit the local peer-session identity");
+                     "must be at most 9223372036854775807; check the peer connection ID");
     validates_non_negative(errors, row, deadline_at);
     validates_non_negative(errors, row, elapsed_us);
     validates_custom(errors, row->created_at > 0, "created_at",
@@ -170,7 +170,7 @@ bool db_build_proof_event_validate(
     validates_custom(errors,
                      db_build_proof_event_root(row, expected) &&
                          strcmp(expected, row->event_root) == 0,
-                     "event_root", "does not bind the event fields");
+                     "event_root", "does not match this build check; recalculate it from the current details");
     return !ar_errors_any(errors);
 }
 

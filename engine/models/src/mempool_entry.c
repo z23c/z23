@@ -57,10 +57,10 @@ bool db_mempool_validate(const struct db_mempool_entry *e,
     validates_max(errors, e, size, 2000000);
     validates_custom(errors,
         !(e->raw_tx && e->raw_tx_len == 0),
-        "raw_tx_len", "must be positive when raw_tx present");
+        "raw_tx_len", "transaction data is empty; provide the complete transaction");
     validates_custom(errors,
         e->raw_tx_len <= (size_t)INT32_MAX,
-        "raw_tx_len", "exceeds max size");
+        "raw_tx_len", "transaction data is too large; use at most 2147483647 bytes");
     validates_non_negative(errors, e, fee);
     validates_positive(errors, e, time_added);
     validates_non_negative(errors, e, height_added);

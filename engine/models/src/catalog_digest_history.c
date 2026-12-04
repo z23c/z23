@@ -40,7 +40,7 @@ static bool catalog_history_validate(const struct catalog_history_row *r,
     validates_custom(errors,
                      r->kind == CATALOG_HISTORY_ZSLP_LEDGER ||
                          r->kind == CATALOG_HISTORY_OP_RETURN_INDEX,
-                     "kind", "is not a known catalog");
+                     "kind", "catalog is not supported; choose the token ledger or data index");
     return !ar_errors_any(errors);
 }
 
