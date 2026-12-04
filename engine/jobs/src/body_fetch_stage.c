@@ -27,6 +27,8 @@
 #include "validation/main_state.h"
 
 #include <pthread.h>
+#include <limits.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -371,8 +373,12 @@ static job_result_t step_body_fetch(struct stage_step_ctx *c)
     sqlite3 *db = progress_store_db();
     if (!db) return JOB_IDLE;
 
+    if (c->cursor_in > INT_MAX) {
+        LOG_ERROR("body_fetch", "[body_fetch] cursor out of height range: %" PRIu64,
+                  c->cursor_in);
+        return JOB_FATAL;
+    }
     int next_h = (int)c->cursor_in;
-    if (next_h < 0) return JOB_FATAL;
 
     /* Floor: never overrun validate_headers' DURABLY persisted cursor.
      * validate cursor = "next height to validate" → heights
@@ -443,8 +449,9 @@ static job_result_t step_body_fetch(struct stage_step_ctx *c)
 
     /* Header passed validation; check body availability. */
     if (!(block_index_status_load(bi) & BLOCK_HAVE_DATA)) {
-        /* Body not yet on disk — JOB_IDLE, don't advance. The natural
-         * backpressure: cursor stays put until msg_blocks brings it in. */
+        /* Keep the exact durable frontier visible for the missing-body
+         * condition. Network assignment and repair run outside this drain
+         * so recovery cannot hold the progress transaction lock. */
         return body_fetch_idle(BF_IDLE_BODY_MISSING);
     }
 
@@ -550,6 +557,44 @@ uint64_t body_fetch_stage_skipped_total(void)
     return atomic_load(&g_skipped_total);
 }
 
+static bool body_fetch_dump_observations(struct json_value *out)
+{
+    enum body_fetch_idle_reason idle_reason =
+        (enum body_fetch_idle_reason)atomic_load(&g_last_idle_reason);
+    return json_push_kv_int(out, "observed_total",
+                            (int64_t)atomic_load(&g_observed_total)) &&
+           json_push_kv_int(out, "skipped_total",
+                            (int64_t)atomic_load(&g_skipped_total)) &&
+           json_push_kv_int(out, "last_advance_height",
+                            atomic_load(&g_last_advance_height)) &&
+           json_push_kv_int(out, "last_step_unix",
+                            atomic_load(&g_last_step_unix)) &&
+           json_push_kv_int(out, "last_blocked_unix",
+                            atomic_load(&g_last_blocked_unix)) &&
+           json_push_kv_str(out, "last_idle_reason",
+                            body_fetch_idle_reason_name(idle_reason));
+}
+
+static bool body_fetch_dump_idle_totals(struct json_value *out)
+{
+    static const char *const keys[BF_IDLE_REASON_COUNT] = {
+        [BF_IDLE_BEST_HEADER_ABSENT] = "authority_best_header_absent_total",
+        [BF_IDLE_BEST_HASH_MISMATCH] = "authority_best_hash_mismatch_total",
+        [BF_IDLE_ACTIVE_HASH_MISMATCH] = "authority_active_hash_mismatch_total",
+        [BF_IDLE_VISIBLE_PARENT_ABSENT] = "authority_visible_parent_absent_total",
+        [BF_IDLE_VISIBLE_PARENT_MISMATCH] = "authority_visible_parent_mismatch_total",
+        [BF_IDLE_AUTHORITY_FAILED] = "authority_failed_total",
+        [BF_IDLE_BODY_MISSING] = "body_missing_total",
+        [BF_IDLE_AUTHORITY_BUSY] = "authority_busy_total",
+    };
+    for (int i = BF_IDLE_NONE + 1; i < BF_IDLE_REASON_COUNT; i++) {
+        if (!json_push_kv_int(out, keys[i],
+                             (int64_t)atomic_load(&g_idle_reason_total[i])))
+            return false;
+    }
+    return true;
+}
+
 bool body_fetch_stage_dump_state_json(struct json_value *out,
                                        const char *key)
 {
@@ -558,44 +603,8 @@ bool body_fetch_stage_dump_state_json(struct json_value *out,
     json_set_object(out);
 
     stage_dump_header(out, STAGE_NAME, g_stage);
-    json_push_kv_int (out, "observed_total",
-                      (int64_t)atomic_load(&g_observed_total));
-    json_push_kv_int (out, "skipped_total",
-                      (int64_t)atomic_load(&g_skipped_total));
-    json_push_kv_int (out, "last_advance_height",
-                      atomic_load(&g_last_advance_height));
-    json_push_kv_int (out, "last_step_unix",
-                      atomic_load(&g_last_step_unix));
-    json_push_kv_int (out, "last_blocked_unix",
-                      atomic_load(&g_last_blocked_unix));
-    enum body_fetch_idle_reason idle_reason =
-        (enum body_fetch_idle_reason)atomic_load(&g_last_idle_reason);
-    json_push_kv_str(out, "last_idle_reason",
-                     body_fetch_idle_reason_name(idle_reason));
-    json_push_kv_int(out, "authority_best_header_absent_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_BEST_HEADER_ABSENT]));
-    json_push_kv_int(out, "authority_best_hash_mismatch_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_BEST_HASH_MISMATCH]));
-    json_push_kv_int(out, "authority_active_hash_mismatch_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_ACTIVE_HASH_MISMATCH]));
-    json_push_kv_int(out, "authority_visible_parent_absent_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_VISIBLE_PARENT_ABSENT]));
-    json_push_kv_int(out, "authority_visible_parent_mismatch_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_VISIBLE_PARENT_MISMATCH]));
-    json_push_kv_int(out, "authority_failed_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_AUTHORITY_FAILED]));
-    json_push_kv_int(out, "body_missing_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_BODY_MISSING]));
-    json_push_kv_int(out, "authority_busy_total",
-                     (int64_t)atomic_load(
-                         &g_idle_reason_total[BF_IDLE_AUTHORITY_BUSY]));
+    if (!body_fetch_dump_observations(out) || !body_fetch_dump_idle_totals(out))
+        LOG_FAIL("body_fetch", "[body_fetch] could not write stage diagnostics");
     stage_dump_counters(out, g_stage);
     stage_dump_health(out, STAGE_NAME, g_stage);
     return true;

@@ -566,6 +566,24 @@ static int bf_run_cursor_read_error_case(void)
     return failures;
 }
 
+static int bf_run_wide_cursor_case(void)
+{
+    int failures = 0;
+    char dir[256]; struct main_state ms; struct synth_chain_bf sc;
+    if (bf_setup("wide_cursor", 3, dir, sizeof(dir), &ms, &sc) != 0)
+        return 1;
+
+    sqlite3 *db = progress_store_db();
+    int rc = sqlite3_exec(db,
+        "INSERT OR REPLACE INTO stage_cursor(name,cursor,updated_at) "
+        "VALUES('body_fetch',4294967296,1)", NULL, NULL, NULL);
+    BF_CHECK("wide_cursor: rejects unrepresentable height without a body row",
+             rc == SQLITE_OK && body_fetch_stage_step_once() == JOB_FATAL &&
+             log_row_count(db) == 0);
+    bf_teardown(dir, &ms, &sc);
+    return failures;
+}
+
 /* ── cursor floor: body_fetch never overruns validate ────────────── */
 static int bf_run_floor_case(void)
 {
@@ -1169,6 +1187,8 @@ static int test_body_fetch_stage_platform_arm(void)
     failures += bf_run_happy_case();
 
     failures += bf_run_cursor_read_error_case();
+
+    failures += bf_run_wide_cursor_case();
 
     failures += bf_run_floor_case();
 

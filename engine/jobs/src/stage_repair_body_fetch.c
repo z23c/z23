@@ -20,6 +20,22 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool finish_repair_read(sqlite3 *db, sqlite3_stmt *st,
+                               const char *query, int rc)
+{
+    bool read_ok = rc == SQLITE_ROW || rc == SQLITE_DONE;
+    if (!read_ok)
+        LOG_WARN("stage_repair", "[stage_repair] %s read failed rc=%d: %s",
+                 query, rc, sqlite3_errmsg(db));
+    int final_rc = sqlite3_finalize(st);
+    if (read_ok && final_rc != SQLITE_OK) {
+        LOG_WARN("stage_repair", "[stage_repair] %s finalize failed rc=%d: %s",
+                 query, final_rc, sqlite3_errmsg(db));
+        return false;
+    }
+    return read_ok;
+}
+
 bool stage_repair_read_validate_row(sqlite3 *db, int height,
                                     struct validate_row *out)
 {
@@ -34,11 +50,20 @@ bool stage_repair_read_validate_row(sqlite3 *db, int height,
                  sqlite3_errmsg(db));
         return false;
     }
-    sqlite3_bind_int(st, 1, height);
-    int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
+    int rc = sqlite3_bind_int(st, 1, height);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
+    bool valid = true;
     if (rc == SQLITE_ROW) {
+        int verdict_type = sqlite3_column_type(st, 0);
+        sqlite3_int64 verdict = sqlite3_column_int64(st, 0);
+        valid = verdict_type == SQLITE_INTEGER &&
+                (verdict == 0 || verdict == 1);
+        if (!valid)
+            LOG_WARN("stage_repair",
+                     "[stage_repair] malformed validate verdict h=%d", height);
         out->found = true;
-        out->ok = sqlite3_column_int(st, 0);
+        out->ok = verdict == 1;
         const void *hash = sqlite3_column_blob(st, 1);
         int hash_len = sqlite3_column_bytes(st, 1);
         if (hash && hash_len == 32) {
@@ -46,18 +71,17 @@ bool stage_repair_read_validate_row(sqlite3 *db, int height,
             out->has_hash = true;
         }
         const unsigned char *txt = sqlite3_column_text(st, 2);
-        if (txt)
+        if (txt) {
             snprintf(out->fail_reason, sizeof(out->fail_reason),
                      "%s", (const char *)txt);
-    } else if (rc != SQLITE_DONE) {
-        LOG_WARN("stage_repair",
-                 "[stage_repair] validate row step failed rc=%d: %s",
-                 rc, sqlite3_errmsg(db));
-        sqlite3_finalize(st);
-        return false;
+        } else {
+            LOG_WARN("stage_repair",
+                     "[stage_repair] validate reason read failed h=%d: %s",
+                     height, sqlite3_errmsg(db));
+            valid = false;
+        }
     }
-    sqlite3_finalize(st);
-    return true;
+    return finish_repair_read(db, st, "validate row", rc) && valid;
 }
 
 bool stage_repair_cursor_at_unlocked(sqlite3 *db, const char *name, int *out)
@@ -72,35 +96,23 @@ bool stage_repair_cursor_at_unlocked(sqlite3 *db, const char *name, int *out)
                  name, sqlite3_errmsg(db));
         return false;
     }
-    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
-    int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
+    int rc = sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
+    bool valid = true;
     if (rc == SQLITE_ROW) {
         int cursor_type = sqlite3_column_type(st, 0);
-        if (cursor_type != SQLITE_INTEGER) {
-            LOG_WARN("stage_repair",
-                     "[stage_repair] malformed cursor stage=%s type=%d",
-                     name, cursor_type);
-            sqlite3_finalize(st);
-            return false;
-        }
         sqlite3_int64 cursor = sqlite3_column_int64(st, 0);
-        if (cursor < INT_MIN || cursor > INT_MAX) {
+        valid = cursor_type == SQLITE_INTEGER &&
+                cursor >= INT_MIN && cursor <= INT_MAX;
+        if (valid)
+            *out = (int)cursor;
+        else
             LOG_WARN("stage_repair",
-                     "[stage_repair] malformed cursor stage=%s value=%lld",
-                     name, (long long)cursor);
-            sqlite3_finalize(st);
-            return false;
-        }
-        *out = (int)cursor;
-    } else if (rc != SQLITE_DONE) {
-        LOG_WARN("stage_repair",
-                 "[stage_repair] cursor read step failed stage=%s rc=%d: %s",
-                 name, rc, sqlite3_errmsg(db));
-        sqlite3_finalize(st);
-        return false;
+                     "[stage_repair] malformed cursor stage=%s type=%d value=%lld",
+                     name, cursor_type, (long long)cursor);
     }
-    sqlite3_finalize(st);
-    return true;
+    return finish_repair_read(db, st, name, rc) && valid;
 }
 
 static bool body_fetch_row_observed_unlocked(
@@ -118,8 +130,9 @@ static bool body_fetch_row_observed_unlocked(
                  sqlite3_errmsg(db));
         return false;
     }
-    sqlite3_bind_int(st, 1, height);
-    int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
+    int rc = sqlite3_bind_int(st, 1, height);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
     if (rc == SQLITE_ROW) {
         *found = true;
         const void *hash = sqlite3_column_blob(st, 0);
@@ -127,16 +140,16 @@ static bool body_fetch_row_observed_unlocked(
         bool hash_matches = !expected_hash ||
             (hash && hash_len == 32 &&
              memcmp(hash, expected_hash->data, 32) == 0);
-        *observed = hash_matches && sqlite3_column_int(st, 1) == 1;
-    } else if (rc != SQLITE_DONE) {
-        LOG_WARN("stage_repair",
-                 "[stage_repair] body_fetch observed step failed rc=%d: %s",
-                 rc, sqlite3_errmsg(db));
-        sqlite3_finalize(st);
-        return false;
+        int verdict_type = sqlite3_column_type(st, 1);
+        sqlite3_int64 verdict = sqlite3_column_int64(st, 1);
+        bool valid = verdict_type == SQLITE_INTEGER &&
+                     (verdict == 0 || verdict == 1);
+        if (!valid && hash_matches)
+            LOG_WARN("stage_repair",
+                     "[stage_repair] malformed body_fetch verdict h=%d", height);
+        *observed = hash_matches && valid && verdict == 1;
     }
-    sqlite3_finalize(st);
-    return true;
+    return finish_repair_read(db, st, "body_fetch observed", rc);
 }
 
 bool stage_repair_body_fetch_observed(sqlite3 *db, int height)
@@ -183,14 +196,15 @@ static void body_fetch_gap_fill(struct stage_repair_body_fetch_gap *out,
     out->body_fetch_cursor = body_fetch_cursor;
 }
 
-bool stage_repair_body_fetch_missing_have_data_candidate(
+static bool body_fetch_gap_candidate(
     sqlite3 *db,
     int height,
+    bool use_frontier,
     struct stage_repair_body_fetch_gap *out)
 {
     if (out)
         memset(out, 0, sizeof(*out));
-    if (!db || height < 0)
+    if (!db || (!use_frontier && height < 0))
         return false;
 
     progress_store_tx_lock();
@@ -200,7 +214,9 @@ bool stage_repair_body_fetch_missing_have_data_candidate(
                                               &validate_cursor) &&
               stage_repair_cursor_at_unlocked(db, "body_fetch",
                                               &body_fetch_cursor);
-    if (!ok) {
+    if (use_frontier)
+        height = body_fetch_cursor;
+    if (!ok || height < 0) {
         progress_store_tx_unlock();
         return false;
     }
@@ -234,23 +250,15 @@ bool stage_repair_body_fetch_missing_have_data_candidate(
     return ready;
 }
 
+bool stage_repair_body_fetch_missing_have_data_candidate(
+    sqlite3 *db, int height, struct stage_repair_body_fetch_gap *out)
+{
+    return body_fetch_gap_candidate(db, height, false, out);
+}
+
 bool stage_repair_body_fetch_missing_have_data_frontier_candidate(
     sqlite3 *db,
     struct stage_repair_body_fetch_gap *out)
 {
-    if (out)
-        memset(out, 0, sizeof(*out));
-    if (!db)
-        return false;
-
-    progress_store_tx_lock();
-    int body_fetch_cursor = -1;
-    bool ok = stage_repair_cursor_at_unlocked(db, "body_fetch",
-                                              &body_fetch_cursor);
-    progress_store_tx_unlock();
-    if (!ok || body_fetch_cursor < 0)
-        return false;
-
-    return stage_repair_body_fetch_missing_have_data_candidate(
-        db, body_fetch_cursor, out);
+    return body_fetch_gap_candidate(db, -1, true, out);
 }

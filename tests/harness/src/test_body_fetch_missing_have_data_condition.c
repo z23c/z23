@@ -9,6 +9,7 @@
 #include "jobs/stage_repair.h"
 #include "net/download.h"
 #include "net/msgprocessor.h"
+#include "platform/clock.h"
 #include "platform/time_compat.h"
 #include "services/sync_monitor.h"
 #include "storage/progress_store.h"
@@ -304,6 +305,208 @@ static bool queue_has_target(struct bfmhd_fixture *fx)
            fx->dm.queue_len == 1 &&
            fx->dm.queue_heights[0] == fx->target &&
            uint256_eq(&fx->dm.queue[0], fx->child->phashBlock);
+}
+
+static int64_t bfmhd_elapsed_ns;
+static int64_t bfmhd_wall_offset_ms;
+
+static int64_t bfmhd_test_monotonic(void *unused)
+{
+    (void)unused;
+    return bfmhd_elapsed_ns;
+}
+
+static int64_t bfmhd_test_wall(void *unused)
+{
+    (void)unused;
+    return 1000000 + bfmhd_elapsed_ns / 1000000 + bfmhd_wall_offset_ms;
+}
+
+static const clock_iface_t bfmhd_clock = {
+    .now_monotonic_ns = bfmhd_test_monotonic,
+    .now_wall_ms = bfmhd_test_wall,
+};
+
+static int bfmhd_recent_tip_untracked_gap(void)
+{
+    int failures = 0;
+    struct bfmhd_fixture fx;
+    if (!setup_fixture(&fx, "recent_tip_untracked_gap"))
+        return 1;
+    bfmhd_elapsed_ns = 0;
+    clock_set_default(&bfmhd_clock);
+    sync_monitor_test_set_tip_advance_ts(platform_time_wall_unix());
+    condition_engine_tick();
+    BFMHD_CHECK("recent tip gives a new missing body time to arrive",
+                body_fetch_missing_have_data_test_remedy_calls() == 0);
+
+    bfmhd_elapsed_ns = (int64_t)dl_get_request_timeout_secs() * 1000000000;
+    condition_engine_tick();
+    BFMHD_CHECK("recent tip repairs the same untracked body after its timeout",
+                body_fetch_missing_have_data_test_remedy_calls() == 1 &&
+                queue_has_target(&fx));
+    clock_reset_default();
+    teardown_fixture(&fx);
+    return failures;
+}
+
+static int bfmhd_grace_survives_clock_regression_and_stale_tip(void)
+{
+    int failures = 0;
+    struct bfmhd_fixture fx;
+    if (!setup_fixture(&fx, "frontier_grace_boundary"))
+        return 1;
+
+    int64_t grace_ns = (int64_t)dl_get_request_timeout_secs() * 1000000000;
+    bfmhd_elapsed_ns = 10000000000;
+    clock_set_default(&bfmhd_clock);
+    sync_monitor_test_set_tip_advance_ts(platform_time_wall_unix() - 54);
+    condition_engine_tick();
+
+    /* The monotonic sample regresses while wall time advances one poll. */
+    bfmhd_elapsed_ns = 0;
+    bfmhd_wall_offset_ms = 15000;
+    condition_engine_tick();
+    BFMHD_CHECK("regressed monotonic sample does not trigger frontier repair",
+                body_fetch_missing_have_data_test_remedy_calls() == 0);
+
+    bfmhd_elapsed_ns = grace_ns - 1000000;
+    condition_engine_tick();
+    BFMHD_CHECK("stale tip preserves frontier grace until one ms before expiry",
+                sync_monitor_tip_advance_age() >= 60 &&
+                body_fetch_missing_have_data_test_remedy_calls() == 0 &&
+                fx.dm.queue_len == 0);
+
+    /* Let the condition poll again at the exact monotonic deadline. */
+    bfmhd_wall_offset_ms += 5000;
+    bfmhd_elapsed_ns = grace_ns;
+    condition_engine_tick();
+    BFMHD_CHECK("frontier repair fires at the rebased grace deadline",
+                body_fetch_missing_have_data_test_remedy_calls() == 1 &&
+                queue_has_target(&fx));
+    bfmhd_wall_offset_ms = 0;
+    clock_reset_default();
+    teardown_fixture(&fx);
+    return failures;
+}
+
+static int bfmhd_replacement_gets_own_grace(void)
+{
+    int failures = 0;
+    struct bfmhd_fixture fx;
+    if (!setup_fixture(&fx, "frontier_replacement"))
+        return 1;
+    struct block_index *replacement = insert_sibling(
+        &fx.ms, &fx.hashes[3], fx.target, fx.tip, BLOCK_VALID_TREE);
+    if (!replacement) {
+        teardown_fixture(&fx);
+        return 1;
+    }
+
+    bfmhd_elapsed_ns = 0;
+    clock_set_default(&bfmhd_clock);
+    sync_monitor_test_set_tip_advance_ts(platform_time_wall_unix());
+    condition_engine_tick();
+    int64_t grace_ns = (int64_t)dl_get_request_timeout_secs() * 1000000000;
+    bfmhd_elapsed_ns = grace_ns;
+    fx.ms.pindex_best_header = replacement;
+    fx.child = replacement;
+    bool seeded = seed_validate_row(progress_store_db(), fx.target,
+                                    replacement->phashBlock, 1);
+    sync_monitor_test_set_tip_advance_ts(platform_time_wall_unix());
+    condition_engine_tick();
+    BFMHD_CHECK("same-height replacement gets a fresh grace period",
+                seeded && body_fetch_missing_have_data_test_remedy_calls() == 0);
+    bfmhd_elapsed_ns += grace_ns;
+    condition_engine_tick();
+    BFMHD_CHECK("repair queues the replacement hash after its own timeout",
+                queue_has_target(&fx));
+    clock_reset_default();
+    teardown_fixture(&fx);
+    return failures;
+}
+
+static int bfmhd_peer_retry_preserves_healthy_work(bool notfound)
+{
+    int failures = 0;
+    struct bfmhd_fixture fx;
+    if (!setup_fixture(&fx, notfound ? "notfound_failover" : "timeout_failover"))
+        return 1;
+    const struct uint256 *target = fx.child->phashBlock;
+    const struct uint256 *healthy = fx.tip->phashBlock;
+    bfmhd_elapsed_ns = 0;
+    clock_set_default(&bfmhd_clock);
+    bool assigned = dl_mark_requested(&fx.dm, target, fx.target, 1);
+
+    int advance = notfound ? 5 : dl_get_request_timeout_secs() + 1;
+    bfmhd_elapsed_ns = (int64_t)advance * 1000000000;
+    bool healthy_assigned = dl_mark_requested(&fx.dm, healthy, fx.tip_h, 1);
+    size_t settled = notfound ? dl_mark_notfound(&fx.dm, 1, target) :
+        dl_check_timeouts(&fx.dm, platform_time_wall_unix());
+    condition_engine_tick();
+
+    struct uint256 retry;
+    BFMHD_CHECK(notfound ? "notfound preserves peer cooldown" :
+                "timeout preserves peer cooldown",
+                assigned && settled == 1 &&
+                dl_assign_to_peer(&fx.dm, 1, &retry, 1) == 0);
+    BFMHD_CHECK("alternate peer takes only the missing body",
+                dl_assign_to_peer(&fx.dm, 2, &retry, 1) == 1 &&
+                uint256_eq(&retry, target));
+    BFMHD_CHECK("healthy request on the original peer still delivers",
+                healthy_assigned && dl_mark_received(&fx.dm, healthy) == 1);
+    clock_reset_default();
+    teardown_fixture(&fx);
+    return failures;
+}
+
+static int bfmhd_healthy_frontier_stays_with_peer(void)
+{
+    int failures = 0;
+    struct bfmhd_fixture fx;
+    if (!setup_fixture(&fx, "healthy_frontier"))
+        return 1;
+    const struct uint256 *target = fx.child->phashBlock;
+    bfmhd_elapsed_ns = 0;
+    clock_set_default(&bfmhd_clock);
+    bool assigned = dl_mark_requested(&fx.dm, target, fx.target, 1);
+    condition_engine_tick();
+    BFMHD_CHECK("live frontier request remains in flight without repair",
+                assigned && dl_is_in_flight(&fx.dm, target) &&
+                body_fetch_missing_have_data_test_remedy_calls() == 0);
+
+    bfmhd_elapsed_ns = 5000000000;
+    bool received = dl_mark_received(&fx.dm, target) == 1;
+    msgprocessor_test_block_mark_seen(target);
+    condition_engine_tick();
+    BFMHD_CHECK("received frontier body can finish staging without repair",
+                received && body_fetch_missing_have_data_test_remedy_calls() == 0 &&
+                fx.dm.queue_len == 0 && msgprocessor_test_block_already_seen(target));
+
+    bfmhd_elapsed_ns += (int64_t)DL_RECEIVED_PENDING_SECS * 1000000000;
+    condition_engine_tick();
+    BFMHD_CHECK("expired staging guard lets a dropped body be fetched again",
+                body_fetch_missing_have_data_test_remedy_calls() == 1 &&
+                queue_has_target(&fx));
+    clock_reset_default();
+    teardown_fixture(&fx);
+    return failures;
+}
+
+static int bfmhd_wide_body_verdict_does_not_hide_gap(void)
+{
+    int failures = 0;
+    struct bfmhd_fixture fx;
+    if (!setup_fixture(&fx, "wide_body_verdict"))
+        return 1;
+    sqlite3 *db = progress_store_db();
+    bool seeded = seed_body_row(db, fx.target, fx.child->phashBlock) &&
+        exec_sql(db, "UPDATE body_fetch_log SET ok=4294967297");
+    condition_engine_tick();
+    BFMHD_CHECK("oversized body verdict cannot witness receipt",
+                seeded && queue_has_target(&fx));
+    teardown_fixture(&fx);
+    return failures;
 }
 
 #if !defined(_WIN32)
@@ -763,6 +966,13 @@ int test_body_fetch_missing_have_data_condition(void)
     failures += bfmhd_busy_no_action();
     failures += bfmhd_remedy_busy_no_action();
 #endif
+    failures += bfmhd_recent_tip_untracked_gap();
+    failures += bfmhd_grace_survives_clock_regression_and_stale_tip();
+    failures += bfmhd_replacement_gets_own_grace();
+    failures += bfmhd_healthy_frontier_stays_with_peer();
+    failures += bfmhd_peer_retry_preserves_healthy_work(false);
+    failures += bfmhd_peer_retry_preserves_healthy_work(true);
+    failures += bfmhd_wide_body_verdict_does_not_hide_gap();
 
     {
         struct bfmhd_fixture fx;

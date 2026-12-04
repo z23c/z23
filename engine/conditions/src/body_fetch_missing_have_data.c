@@ -7,6 +7,8 @@
 #include "jobs/reducer_frontier.h"
 #include "jobs/stage_repair.h"
 #include "jobs/utxo_apply_stage.h"
+#include "net/download.h"
+#include "platform/time_compat.h"
 #include "services/sync_monitor.h"
 #include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
@@ -15,6 +17,7 @@
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 
+#include <limits.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -34,6 +37,15 @@ static _Atomic bool g_target_hash_valid;
 static struct uint256 g_target_hash;
 
 static _Atomic int g_last_skip_state = BODY_FETCH_EXACT_READY;
+
+/* The condition runner owns this observation. A new frontier hash gets
+ * its own grace period even when it takes over at the same height. */
+static struct {
+    int height;
+    struct uint256 hash;
+    int64_t since_ms;
+    int64_t grace_ms;
+} g_missing_frontier = { .height = -1 };
 
 /* Test seam: the mid-chain candidate reads utxo_apply's own select-idle
  * record (see jobs/utxo_apply_stage.h) — real side effects a unit test
@@ -175,6 +187,60 @@ enum bfmhd_frontier_result {
     BFMHD_FRONTIER_BUSY = -2,
 };
 
+/* The download manager already handles timeout and notfound settlement.
+ * A priority requeue here would erase the failed peer's cooldown. Check
+ * under one lock so a native move between the queue and a slot cannot
+ * make an outstanding transfer look abandoned. */
+static bool download_tracks_body(struct download_manager *dm,
+                                 const struct uint256 *hash)
+{
+    if (!dm)
+        return false;
+    if (!zcl_mutex_trylock(&dm->cs))
+        return true;
+
+    bool tracked = false;
+    for (size_t i = 0; i < dm->queue_len && !tracked; i++)
+        tracked = uint256_eq(&dm->queue[i], hash);
+
+    int64_t now = platform_time_wall_unix();
+    for (size_t i = 0; i < dm->num_slots && !tracked; i++) {
+        const struct dl_in_flight *slot = &dm->slots[i];
+        bool pending = slot->received_time != 0 &&
+            now - slot->received_time < DL_RECEIVED_PENDING_SECS;
+        tracked = (slot->active || pending) && uint256_eq(&slot->hash, hash);
+    }
+    zcl_mutex_unlock(&dm->cs);
+    return tracked;
+}
+
+static bool frontier_repair_due(int height, const struct uint256 *hash,
+                                 bool tip_recent)
+{
+    if (height < 0 || download_tracks_body(sync_monitor_download_manager(),
+                                          hash)) {
+        g_missing_frontier.height = -1;
+        return false;
+    }
+    int64_t now = platform_time_monotonic_ms();
+    if (g_missing_frontier.height != height ||
+        !uint256_eq(&g_missing_frontier.hash, hash)) {
+        if (!tip_recent) {
+            g_missing_frontier.height = -1;
+            return true;
+        }
+        g_missing_frontier.height = height;
+        g_missing_frontier.hash = *hash;
+        g_missing_frontier.since_ms = now;
+        g_missing_frontier.grace_ms =
+            (int64_t)dl_get_request_timeout_secs() * 1000;
+    }
+    if (now < g_missing_frontier.since_ms)
+        g_missing_frontier.since_ms = now;
+
+    return now - g_missing_frontier.since_ms >= g_missing_frontier.grace_ms;
+}
+
 /* A negative result distinguishes no candidate from contended authority. */
 static int frontier_missing_target(sqlite3 *db, struct main_state *ms,
                                     struct uint256 *target_hash)
@@ -208,7 +274,7 @@ static void consider_select_idle_candidate(struct main_state *ms,
 {
     if (!tip_recent && g_select_idle_is_read_failure_fn()) {
         int64_t ua_h = g_select_idle_height_fn();
-        if (ua_h >= 0 && (*target < 0 || ua_h < *target) &&
+        if (ua_h >= 0 && ua_h <= INT_MAX && (*target < 0 || ua_h < *target) &&
             active_target_missing_data(ms, (int)ua_h, target_hash)) {
             *target = (int)ua_h;
             *route = BFMHD_TARGET_ACTIVE_FRONTIER;
@@ -253,10 +319,13 @@ static bool detect_body_fetch_missing_have_data(void)
     /* Candidate 1: the body_fetch stage's own frontier cursor — the class
      * this Condition originally healed (validate_headers led body_fetch with
      * no observed body). */
-    if (!tip_recent) {
-        target = frontier_missing_target(db, ms, &target_hash);
-        if (target == BFMHD_FRONTIER_BUSY) return false;
-        if (target >= 0) route = BFMHD_TARGET_BEST_HEADER;
+    int frontier = frontier_missing_target(db, ms, &target_hash);
+    if (frontier == BFMHD_FRONTIER_BUSY && !tip_recent)
+        return false;
+    if (frontier != BFMHD_FRONTIER_BUSY &&
+        frontier_repair_due(frontier, &target_hash, tip_recent)) {
+        target = frontier;
+        route = BFMHD_TARGET_BEST_HEADER;
     }
 
     /* Candidate 2: an ARBITRARY mid-chain height the reducer is stuck
@@ -273,8 +342,7 @@ static bool detect_body_fetch_missing_have_data(void)
      * reducer or background full validator. The sibling
      * have_data_unreadable Condition retains this note after clearing the
      * false HAVE_DATA flag, so it is the durable handoff to peer refetch.
-     * Unlike speculative frontier repair, explicit disk-failure evidence is
-     * actionable even while the live tip is advancing. */
+     * Explicit disk-failure evidence is actionable without a grace period. */
     consider_recorded_read_failure_candidate(ms, &target, &target_hash,
                                              &route);
 
@@ -346,12 +414,15 @@ static enum condition_remedy_result remedy_body_fetch_missing_have_data(void)
     if (g_before_remedy_queue_fn)
         g_before_remedy_queue_fn();
 #endif
+    if (download_tracks_body(sync_monitor_download_manager(), &g_target_hash))
+        return COND_REMEDY_SKIP;
     atomic_fetch_add(&g_remedy_calls, 1);
     bool queued = false;
     struct zcl_result r = route == BFMHD_TARGET_BEST_HEADER
         ? sync_monitor_queue_best_header_body_checked(
               target, &g_target_hash,
-              "condition:body_fetch_missing_have_data canonical", &queued)
+              "condition:body_fetch_missing_have_data untracked frontier",
+              &queued)
         : sync_monitor_queue_active_frontier_body_checked(
               target, "condition:body_fetch_missing_have_data mid-chain",
               &queued);
@@ -365,10 +436,11 @@ static enum condition_remedy_result remedy_body_fetch_missing_have_data(void)
 
     atomic_store(&g_last_queued, queued);
     LOG_WARN("condition",
-             "[condition:body_fetch_missing_have_data] %s h=%d",
+             "[condition:body_fetch_missing_have_data] %s h=%d route=%s",
              queued ? "queued" : "skipped (body already present, nothing "
                                  "queued)",
-             target);
+             target, route == BFMHD_TARGET_BEST_HEADER ? "untracked_frontier"
+                                                       : "active_read_failure");
     return COND_REMEDY_OK;
 }
 
@@ -414,7 +486,8 @@ static struct condition c_body_fetch_missing_have_data = {
 
 void register_body_fetch_missing_have_data(void)
 {
-    (void)condition_register(&c_body_fetch_missing_have_data);
+    if (!condition_register(&c_body_fetch_missing_have_data))
+        LOG_WARN("condition", "body_fetch_missing_have_data registration failed");
 }
 
 #ifdef ZCL_TESTING
@@ -429,6 +502,7 @@ void body_fetch_missing_have_data_test_reset(void)
     atomic_store(&g_target_route, BFMHD_TARGET_NONE);
     atomic_store(&g_target_hash_valid, false);
     atomic_store(&g_last_skip_state, BODY_FETCH_EXACT_READY);
+    g_missing_frontier.height = -1;
     memset(&g_target_hash, 0, sizeof(g_target_hash));
     g_select_idle_height_fn = bfmhd_test_no_select_idle_height;
     g_select_idle_is_read_failure_fn = bfmhd_test_no_select_idle_read_failure;
