@@ -143,6 +143,8 @@ struct premise_entry *premise_tree_find(const struct premise_tree *t,
                                         const char *path)
 {
     struct premise_entry key = { .path = (char *)path };
+    if (t->count == 0)
+        return NULL;
     return bsearch(&key, t->entries, t->count, sizeof *t->entries, entry_cmp);
 }
 

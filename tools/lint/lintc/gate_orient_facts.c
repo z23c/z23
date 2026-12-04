@@ -348,7 +348,8 @@ static char *of_key_id(const char *line)
 static void of_report_dups(struct of_run *r, const char *rel, char **ids, size_t n)
 {
     int first = 1;
-    qsort(ids, n, sizeof *ids, of_cmp);
+    if (n > 1)
+        qsort(ids, n, sizeof *ids, of_cmp);
     for (size_t i = 1; i < n; i++) {
         if (strcmp(ids[i], ids[i - 1]) != 0 || (i > 1 && !strcmp(ids[i], ids[i - 2])))
             continue;

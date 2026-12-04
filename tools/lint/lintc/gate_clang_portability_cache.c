@@ -195,7 +195,8 @@ static int cp_digest_list(const struct cp_vec *all, struct cp_vec *list)
         if (!cp_name_ok(p))
             rc = 1;
         else if (cp_hdr_ext(p) ||
-                 bsearch(&base, names.v, names.n, sizeof *names.v, lintc_strcmp_ptr))
+                 (names.n > 0 &&
+                  bsearch(&base, names.v, names.n, sizeof *names.v, lintc_strcmp_ptr)))
             rc = cp_vec_add(list, p);
     }
     lintc_strv_free(names.v, names.n);
