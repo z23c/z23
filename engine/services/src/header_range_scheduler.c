@@ -197,7 +197,10 @@ int hrs_assign(struct header_range_scheduler *s, int32_t peer_id,
         if (!s->spans[i].assigned && !s->spans[i].completed) {
             s->spans[i].assigned = true;
             s->spans[i].peer_id = peer_id;
-            s->spans[i].deadline_us = now_us + s->span_timeout_us;
+            /* The positive timeout may exceed the remaining clock range. */
+            s->spans[i].deadline_us =
+                now_us > INT64_MAX - s->span_timeout_us
+                    ? INT64_MAX : now_us + s->span_timeout_us;
             s->stat_assigns++;
             zcl_mutex_unlock(&s->lock);
             return (int)i;

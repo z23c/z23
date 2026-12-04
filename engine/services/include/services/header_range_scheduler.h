@@ -109,8 +109,8 @@ void hrs_plan(struct header_range_scheduler *s, int32_t lo, int32_t hi,
               const int32_t *anchors, size_t n_anchors);
 
 /* Assign a free span (unassigned and not completed) to peer_id, stamping
- * deadline = now_us + span_timeout_us. A peer already holding a live span
- * is not given a second one (one span per peer). Returns the span index,
+ * deadline = now_us + span_timeout_us, saturated at INT64_MAX. A peer already
+ * holding a live span is not given a second one (one span per peer). Returns the span index,
  * or -1 when no span is free or the peer is already busy. */
 int hrs_assign(struct header_range_scheduler *s, int32_t peer_id,
                int64_t now_us);

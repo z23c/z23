@@ -284,9 +284,41 @@ static bool header_range_cross_peer_sweep_demotes(void)
     return ok;
 }
 
+static bool header_range_deadline_case(int64_t now, int64_t timeout,
+                                       int64_t expected)
+{
+    struct header_range_scheduler s = {0};
+    hrs_init(&s, timeout);
+    hrs_plan(&s, 0, 100, NULL, 0);
+    int assigned = hrs_assign(&s, 11, now);
+    bool ok = assigned == 0;
+    ok = ok && s.spans[0].deadline_us == expected;
+    ok = ok && hrs_peer_span(&s, 11, expected - 1, NULL, NULL);
+    ok = ok && !hrs_peer_owns_expired_span(&s, 11, expected - 1);
+    ok = ok && hrs_peer_owns_expired_span(&s, 11, expected);
+    int32_t stalled = 0;
+    size_t swept = hrs_sweep_expired(&s, expected, &stalled, 1);
+    ok = ok && swept == 1 && stalled == 11;
+    hrs_reset(&s);
+    return ok;
+}
+
+static bool header_range_deadline_limits(void)
+{
+    bool ok = header_range_deadline_case(INT64_MAX - 5, 10, INT64_MAX);
+    ok = header_range_deadline_case(1, INT64_MAX, INT64_MAX) && ok;
+    ok = header_range_deadline_case(INT64_MAX - 10, 10, INT64_MAX) && ok;
+    ok = header_range_deadline_case(INT64_MIN, INT64_MAX, -1) && ok;
+    return ok;
+}
+
 int test_header_range_sched(void)
 {
     int failures = 0;
+
+    printf("header_range_sched: deadline integer limits... ");
+    if (header_range_deadline_limits()) printf("OK\n");
+    else { printf("FAIL\n"); failures++; }
 
     /* ── 1. Parallelize gate ─────────────────────────────────────── */
     printf("header_range_sched: should_parallelize gate... ");
