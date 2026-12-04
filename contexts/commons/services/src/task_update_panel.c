@@ -44,7 +44,7 @@ static struct zcl_result tup_go_back(struct task_list *list)
     if (result.ok && !closed.ok) result = closed;
     if (!result.ok) return result;
     if (!record.previous.package_root[0]) {
-        (void)snprintf(update->message, sizeof(update->message), "No earlier program is available to go back to yet.");
+        (void)snprintf(update->message, sizeof(update->message), "No earlier program is available yet. Keep an update before using Go back.");
         return ZCL_OK;
     }
     list->permission = 2;

@@ -95,21 +95,21 @@ static bool render_backlog_status(
         (void)snprintf(out->readiness, sizeof(out->readiness), "%s",
                        ZCODE_C23_BACKLOG_PROJECTION_MISSING);
         (void)snprintf(out->reason, sizeof(out->reason), "%s",
-                       "the verified claim projection is unavailable or incomplete; issuance selection is unavailable");
+                       "The checked claim list is not ready. Use the next command to review claims before selecting any for issuance.");
         (void)snprintf(out->next_command, sizeof(out->next_command), "%s",
                        ZCODE_C23_BACKLOG_CLAIM_NEXT);
     } else if (input->claim_count == 0) {
         (void)snprintf(out->readiness, sizeof(out->readiness), "%s",
                        ZCODE_C23_BACKLOG_EMPTY);
         (void)snprintf(out->reason, sizeof(out->reason), "%s",
-                       "the verified claim projection is current and empty");
+                       "The checked claim list is up to date and empty. Use the next command to review claims.");
         (void)snprintf(out->next_command, sizeof(out->next_command), "%s",
                        ZCODE_C23_BACKLOG_CLAIM_NEXT);
     } else if (input->eligible_claim_count == 0) {
         (void)snprintf(out->readiness, sizeof(out->readiness), "%s",
                        ZCODE_C23_BACKLOG_INELIGIBLE);
         (void)snprintf(out->reason, sizeof(out->reason), "%s",
-                       "claims exist but none is eligible at the current cutoff");
+                       "No claims qualify at the current cutoff. Use the next command to check their status.");
         (void)snprintf(out->next_command, sizeof(out->next_command), "%s",
                        ZCODE_C23_BACKLOG_STATUS_NEXT);
     } else {

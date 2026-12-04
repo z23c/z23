@@ -9,9 +9,9 @@ static struct zcl_result zcode_benchmark_windows_refusal(void)
 {
     return ZCL_ERR(
         -1,
-        "zcode benchmark execution is disabled on Windows until restricted "
-        "tokens, Job Objects, low-integrity isolation, resource limits, and "
-        "network denial pass adversarial qualification");
+        "Benchmark runs are not available on Windows yet because the safety "
+        "checks for file access, resource limits, and blocked network access "
+        "have not passed. Run this benchmark on a supported Linux system.");
 }
 
 struct zcl_result zcode_benchmark_executor_sandbox_selfcheck(
