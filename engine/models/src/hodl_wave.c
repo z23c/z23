@@ -98,13 +98,13 @@ bool hodl_wave_validate(const struct hodl_wave_snapshot *h,
     }
 
     validates_custom(errors, bucket_value == h->total_value,
-                     "bucket.value", "sum must match total_value");
+                     "bucket.value", "amounts do not add up to the total; check the amounts in each age group");
     validates_custom(errors, bucket_count == h->total_count,
-                     "bucket.count", "sum must match total_count");
+                     "bucket.count", "counts do not add up to the total; check the counts in each age group");
     validates_custom(errors, h->older_than_1y_value <= h->total_value,
-                     "older_than_1y_value", "exceeds total_value");
+                     "older_than_1y_value", "amount older than one year is greater than the total; check the age-group amounts");
     validates_custom(errors, h->older_than_1y_count <= h->total_count,
-                     "older_than_1y_count", "exceeds total_count");
+                     "older_than_1y_count", "count older than one year is greater than the total; check the age-group counts");
 
     return !ar_errors_any(errors);
 }

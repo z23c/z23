@@ -207,12 +207,12 @@ bool db_op_return_index_validate(const struct op_return_index_row *r,
 {
     ar_errors_clear(errors);
     if (!r) {
-        ar_errors_add(errors, "row", "is NULL");
+        ar_errors_add(errors, "row", "is missing; provide the transaction message details and try again");
         return false;
     }
     validates_non_negative(errors, r, height);
     validates_custom(errors, r->tag_len <= OP_RETURN_INDEX_TAG_MAX,
-                     "tag_len", "exceeds OP_RETURN_INDEX_TAG_MAX");
+                     "tag_len", "message tag is too long; shorten it to fit the supported tag size");
     return !ar_errors_any(errors);
 }
 

@@ -220,7 +220,7 @@ static bool val_database(const void *row, char *err, size_t cap)
 {
     const struct node_db_status *s = (const struct node_db_status *)row;
     struct ar_errors e; ar_errors_clear(&e);
-    if (!s) { ar_errors_add(&e, "status", "row is null"); return finish(&e, err, cap); }
+    if (!s) { ar_errors_add(&e, "status", "is missing; provide database status details and try again"); return finish(&e, err, cap); }
     if (s->sync_batch_size < 0)
         ar_errors_add(&e, "sync_batch_size", "must be non-negative");
     if (s->sync_pending_blocks < 0)
