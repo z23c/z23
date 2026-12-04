@@ -42,7 +42,7 @@ static void lab_dep_refuse(struct zcl_command_reply *reply, const char *code,
 {
     lab_fail(reply, code, "deps", message);
     snprintf(reply->error.next_action, sizeof(reply->error.next_action),
-             "run zcode package add plan --input='{\"name_or_root\":\"%.127s\"}', "
+             "To install this dependency, run zcode package add plan --input='{\"name_or_root\":\"%.127s\"}', "
              "then zcode package add commit",
              name_or_root);
 }

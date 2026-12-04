@@ -307,11 +307,11 @@ static enum lseed_refusal lseed_check_space(const struct lseed_request *req,
     int64_t avail = lseed_free_space(req);
     if (avail < 0)
         return lseed_refuse(why, cap, LSEED_INSUFFICIENT_SPACE,
-                      "cannot determine free space; refusing");
+                      "cannot determine free space; check that the target's parent directory is accessible, then retry");
     plan->free_bytes = (uint64_t)avail;
     if ((uint64_t)avail >= plan->bytes + req->margin_bytes)
         return LSEED_OK;
-    (void)snprintf(why, cap, "free %llu bytes < source %llu + margin %llu",
+    (void)snprintf(why, cap, "only %llu bytes free; the source needs %llu bytes plus a %llu-byte reserve. Free up space, then retry",
                    (unsigned long long)avail, (unsigned long long)plan->bytes,
                    (unsigned long long)req->margin_bytes);
     return LSEED_INSUFFICIENT_SPACE;

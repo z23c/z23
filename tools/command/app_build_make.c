@@ -759,7 +759,8 @@ bool app_build_depfiles_declared(const struct app_build_make *m,
         return false;
     d.kit = m->kit;
     if (!platform_directory_canonical_real(m->copy_dir, d.root, sizeof(d.root))) {
-        abm_why(why, why_cap, "the source copy directory cannot be resolved");
+        abm_why(why, why_cap, "the source copy directory cannot be resolved; "
+                              "check that it still exists and is accessible, then retry");
         return false;
     }
     if (!abm_walk(&d, out_dir, 0))
