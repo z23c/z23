@@ -85,10 +85,10 @@ static struct zcl_result market_offer_endpoint(void *opaque,
                            "names a reachable seller endpoint");
     uint16_t fs_port = fs_server_is_running() ? fs_server_get_port() : 0;
     if (fs_port == 0)
-        return ZCL_ERR(-2, "the file service is not listening");
+        return ZCL_ERR(-2, "File sharing is not running. Start the file service before listing your file for sale.");
     struct in_addr addr4;
     if (platform_socket_parse_address(AF_INET, ip, &addr4) != 1)
-        return ZCL_ERR(-3, "configured external IP is not IPv4");
+        return ZCL_ERR(-3, "The public address is not an IPv4 address. Check the -externalip setting before listing your file.");
     memset(peer_ip, 0, 16);
     memcpy(peer_ip, pchIPv4Prefix, 12);
     memcpy(peer_ip + 12, &addr4, 4);

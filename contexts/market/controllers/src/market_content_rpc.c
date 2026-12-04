@@ -100,8 +100,8 @@ static bool rpc_zmarket_content_list(const struct json_value *params,
 {
     if (help) {
         json_set_str(result,
-            "zmarket_content_list\n\nList owner-registered paid content "
-            "without revealing private filesystem paths.\n");
+            "zmarket_content_list\n\nList the files you registered for sale "
+            "without showing their private locations on your device.\n");
         return true;
     }
     (void)params;

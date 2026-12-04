@@ -65,7 +65,7 @@ static void market_content_register_refusal_message(
     const char *reason = json_get_str(body);
     snprintf(message, message_cap, "%s",
              reason && reason[0] ? reason
-                                 : "content registration was refused");
+                                 : "Your file could not be registered. Review the offer and file path before trying again.");
 }
 
 static bool market_content_register_committed_value(
