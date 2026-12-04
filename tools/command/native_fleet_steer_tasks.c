@@ -632,7 +632,7 @@ void zcl_fmc_tasks_screen(const struct json_value *data, char *out, size_t cap)
         ft_screen_line(json_at(rows, i), line, sizeof(line));
         size_t length = strlen(line);
         if (length + 96 >= cap - used) {
-            (void)snprintf(out + used, cap - used, "  More task detail remains in tasks[]\n");
+            (void)snprintf(out + used, cap - used, "  Task details were shortened; see tasks[] in the JSON output.\n");
             break;
         }
         memcpy(out + used, line, length);

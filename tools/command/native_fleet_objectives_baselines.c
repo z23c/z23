@@ -72,7 +72,7 @@ struct zcl_objective_value zcl_objectives_baseline_hardening_banned_str(
     if (options && options->checkout_revision)
         return zcl_objectives_count_revision(
             repo, options->checkout_revision, BASE_HARDENING_PATH,
-            base_banned_sum, "row in hardening baseline " BASE_HARDENING_PATH);
+            base_banned_sum, "row in " BASE_HARDENING_PATH "; check row format and file access");
     return zcl_objectives_count_checkout(repo, BASE_HARDENING_PATH,
-        base_banned_sum, "row in hardening baseline " BASE_HARDENING_PATH);
+        base_banned_sum, "row in " BASE_HARDENING_PATH "; check row format and file access");
 }

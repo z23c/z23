@@ -560,7 +560,7 @@ static bool trg_run_action(const struct zcl_trigger_row *trig,
     case ZCL_TRIGGER_ACTION_LEDGER:
         if (trg_action_ledger(trig, actual, seq))
             return true;
-        (void)snprintf(out_why, out_why_cap, "%s ledger append failed",
+        (void)snprintf(out_why, out_why_cap, "%s ledger append failed; check disk space and write permissions",
                       trig->id);
         return false;
     case ZCL_TRIGGER_ACTION_BOARD_POST:
