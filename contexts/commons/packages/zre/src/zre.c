@@ -127,7 +127,7 @@ static zre_status fail(parser *p, zre_status st, const char *what) {
 
 static int32_t new_node(parser *p, int kind) {
   if (p->err != ZRE_OK || p->nnodes >= p->capnodes) {
-    fail(p, ZRE_ERR_PROGRAM, "program too large");
+    fail(p, ZRE_ERR_PROGRAM, "this pattern needs more space than the supported limit");
     return -1;
   }
   node *n = &p->nodes[p->nnodes];

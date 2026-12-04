@@ -68,13 +68,13 @@ bool ta_toggle(struct ta_state *state, uint64_t id)
 }
 
 bool ta_state_encode(const struct ta_state *s, unsigned char *b, uint32_t *length) {
-    if (s->count>TA_MAX_TASKS) return state_refuse("task count");
+    if (s->count>TA_MAX_TASKS) return state_refuse("there are more tasks than the supported limit");
     memset(b,0,TA_PAYLOAD); put32(b,TA_SCHEMA); put32(b+4,s->count);
     put64(b+8,s->revision); put64(b+16,s->last_write);
     for (uint32_t i=0;i<s->count;++i) {
         const struct ta_task *t=&s->tasks[i];
-        if (!t->id || t->done>1 || !ta_title_valid(t->title)) return state_refuse("invalid task");
-        for (uint32_t j=0;j<i;++j) if (s->tasks[j].id==t->id) return state_refuse("duplicate task ID");
+        if (!t->id || t->done>1 || !ta_title_valid(t->title)) return state_refuse("a task has an invalid ID, completion value, or title");
+        for (uint32_t j=0;j<i;++j) if (s->tasks[j].id==t->id) return state_refuse("two tasks share the same ID; each task needs a unique ID");
         unsigned char *p=b+24u+i*108u;
         put64(p,t->id); put32(p+8,t->done); memcpy(p+12,t->title,strlen(t->title));
     }
@@ -82,7 +82,7 @@ bool ta_state_encode(const struct ta_state *s, unsigned char *b, uint32_t *lengt
 }
 bool ta_state_decode(const unsigned char *b, uint32_t length, struct ta_state *s) {
     if (length<24 || get32(b)!=TA_SCHEMA || get32(b+4)>TA_MAX_TASKS || length!=24u+get32(b+4)*108u)
-        return state_refuse("state schema or size");
+        return state_refuse("the saved task data has an unsupported format or size");
     struct ta_state next={.count=get32(b+4),.revision=get64(b+8),.last_write=get64(b+16)};
     for (uint32_t i=0;i<next.count;++i) {
         const unsigned char *p=b+24u+i*108u;
@@ -90,6 +90,6 @@ bool ta_state_decode(const unsigned char *b, uint32_t length, struct ta_state *s
     }
     unsigned char canonical[TA_PAYLOAD]; uint32_t n;
     if (!ta_state_encode(&next,canonical,&n) || n!=length || memcmp(b,canonical,n)!=0)
-        return state_refuse("noncanonical task state; prior value retained");
+        return state_refuse("the saved task data does not match the required format; your current tasks have been kept");
     *s=next; return true;
 }
