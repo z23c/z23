@@ -3,7 +3,7 @@
 # ZCL Probe for Ledger Blue
 
 This C23 application targets Ledger Blue BOLOS 2.1.x (`0x31000004`). Its Blue
-screen says “No keys or signing.” Its declared installation flags are `0x00`.
+screen says “Connection test. No signing.” Its declared installation flags are `0x00`.
 It does not derive keys, display ZCL addresses, or sign transactions. It proves
 the device application and host command boundary before custody code is added.
 

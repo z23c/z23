@@ -54,7 +54,7 @@ static const bagl_element_t fixture_ui[] = {
             .font_id = BAGL_FONT_OPEN_SANS_LIGHT_16px |
                        BAGL_FONT_ALIGNMENT_CENTER
         },
-        .text = "PUBLIC TEST KEY ONLY"
+        .text = "Public test key. No real funds."
     },
     {
         .component = {

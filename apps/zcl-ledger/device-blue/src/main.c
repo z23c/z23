@@ -54,7 +54,7 @@ static const bagl_element_t probe_ui[] = {
             .font_id = BAGL_FONT_OPEN_SANS_LIGHT_16px |
                        BAGL_FONT_ALIGNMENT_CENTER
         },
-        .text = "No keys or signing"
+        .text = "Connection test. No signing."
     },
     {
         .component = {

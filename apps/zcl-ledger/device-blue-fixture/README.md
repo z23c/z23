@@ -8,7 +8,7 @@ The corresponding ZCL transparent address is
 fixture. It is not derived from the Blue's seed and must not be used as a
 wallet deposit address. The app has no key derivation or signing command.
 
-The app displays `PUBLIC TEST KEY ONLY` and an EXIT button. Its APDU commands
+The app displays `Public test key. No real funds.` and an EXIT button. Its APDU commands
 are `A5 01 00 00 00` for protocol `ZCL` version 3, capability `0x80`, and
 `A5 02 00 00 00` for the 33-byte fixture public key. Both append status
 `9000` on success. The host validates the complete replies and the resulting
