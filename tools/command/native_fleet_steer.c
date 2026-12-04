@@ -11730,7 +11730,7 @@ static void fmc_mbox_fail(struct zcl_command_reply *reply, const char *why)
                  "dev.agent.mail");
         return;
     }
-    fmc_fail(reply, "MAILBOX_UNAVAILABLE", "the mail store did not answer",
+    fmc_fail(reply, "MAILBOX_UNAVAILABLE", "Could not read the mailbox. Check dev.agent.mail for details, then retry.",
              (why && why[0]) ? why : "dev.agent.mail");
 }
 

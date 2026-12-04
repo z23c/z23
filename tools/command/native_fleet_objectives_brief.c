@@ -497,7 +497,7 @@ static void brief_fail_build(struct zcl_command_reply *reply, const char *id)
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                            ZCL_COMMAND_EXIT_INTERNAL, "BRIEF_BUILD", "decide",
                            false, false,
-                           "cannot build the work card for the pick", "");
+                           "Could not prepare instructions for the selected objective. Retry fleet objectives brief.", "");
 }
 
 /* ---- Baseline-row cards: one shrink-only baseline row per card ---------- */
