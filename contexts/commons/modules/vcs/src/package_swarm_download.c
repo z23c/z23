@@ -18,11 +18,11 @@
 void vcs_swarm_log_failure(const struct swarm_download *dl, const char *rule)
 {
     if (!strcmp(rule, "chunk-attempts-exhausted"))
-        LOG_WARN(SWARM_LOG, "download %.16s failed: %s timeouts=%llu invalid=%llu chunk_known=%u chunk=%u attempts=%u",
+        LOG_WARN(SWARM_LOG, "download %.16s failed: %s timeouts=%llu invalid=%llu chunk_known=%u chunk=%u attempts=%u. Package pieces could not be retrieved after repeated attempts. Check your connection and try downloading again later.",
                  dl->root_hex, rule, (unsigned long long)dl->chunk_timeouts, (unsigned long long)dl->chunk_invalid,
                  dl->exhausted_chunk_known ? 1u : 0u, dl->exhausted_chunk, dl->exhausted_attempts);
     else
-        LOG_WARN(SWARM_LOG, "download %.16s failed: %s", dl->root_hex, rule);
+        LOG_WARN(SWARM_LOG, "download %.16s failed: %s. Check the reported reason before trying the download again.", dl->root_hex, rule);
 }
 
 void vcs_swarm_invalid_chunk(struct swarm_download *dl, uint32_t chunk)

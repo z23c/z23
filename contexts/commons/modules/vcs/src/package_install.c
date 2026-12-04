@@ -139,7 +139,7 @@ enum vcs_package_install_error vcs_package_plan_validate(
 {
     if (!plan)
         LOG_RETURN(VCS_PACKAGE_INSTALL_ERR_NULL, INSTALL_LOG,
-                   "null add plan to validate");
+                   "The package install plan is missing. Create an add plan before validating it.");
     if (install_root_is_zero(plan->target_root) ||
         install_root_is_zero(plan->lock_root))
         return VCS_PACKAGE_INSTALL_ERR_ROOT;

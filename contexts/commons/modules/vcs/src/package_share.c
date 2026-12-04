@@ -41,14 +41,14 @@ bool vcs_package_share_load(struct vcs_package_share *s, const uint8_t *bytes,
     if (!s) return false;
     memset(s, 0, sizeof(*s));
     if (!bytes || !reason) return false;
-    *reason = "not a version 1 .z23share file";
+    *reason = "This file is not a supported version 1 .z23share package. Ask the sender to export a new copy.";
     if (len > VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES || !share_decode(s, bytes, len)) return false;
     *reason = "the signed release envelope does not verify";
     if (vcs_package_release_parse(s->wires.release, s->wires.release_len, &s->release) != VCS_PACKAGE_RELEASE_OK ||
         vcs_package_release_id(&s->release, s->release_id) != VCS_PACKAGE_RELEASE_OK ||
         vcs_package_release_verify(&s->release) != VCS_PACKAGE_RELEASE_OK) return false;
     vcs_package_manifest_init(&s->manifest); vcs_package_recipe_init(&s->recipe); s->parsed = true;
-    *reason = "the manifest or recipe wire does not parse";
+    *reason = "The package file list or build instructions could not be read. Ask the sender to export a new copy.";
     s->loaded = vcs_package_manifest_parse(s->wires.manifest, s->wires.manifest_len, &s->manifest) &&
         vcs_package_recipe_parse(s->wires.recipe, s->wires.recipe_len, &s->recipe) == VCS_PACKAGE_RECIPE_OK;
     return s->loaded;
@@ -76,14 +76,14 @@ bool vcs_package_share_check_source(struct vcs_package_share *s, const char **re
 {
     if (!s || !s->loaded || !reason || s->source_checked) return false;
     s->source_checked = true;
-    *reason = "the source tree does not rebuild from the bundle";
+    *reason = "The package source files could not be unpacked and checked. Check temporary storage space and permissions, then try again.";
     if (!share_materialize(s)) return false;
     vcs_package_publish_report_init(&s->report);
     vcs_package_publish_validate(&s->release, &s->manifest, &s->report);
     vcs_package_publish_validate_recipe(&s->release, &s->manifest, &s->recipe, &s->report);
     vcs_package_publish_verify_chunks(&s->manifest, s->src, &s->report);
     if (s->report.failure_count || !s->report.release_ok || !s->report.manifest_ok || !s->report.recipe_ok) {
-        *reason = s->report.failure_count ? vcs_package_publish_rule_string(s->report.failures[0].rule) : "publication rules";
+        *reason = s->report.failure_count ? vcs_package_publish_rule_string(s->report.failures[0].rule) : "The package did not pass publication checks. Ask the sender to check and export it again.";
         return false;
     }
     return true;
