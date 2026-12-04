@@ -14,6 +14,9 @@
 #include "util/util.h"          /* SetDataDir */
 
 #include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -309,13 +312,16 @@ static int t_asw_hex_boundary(void)
 {
     int failures = 0;
     TEST("asw_write_hex: 0 and the full-width maximum are exact") {
+        char expected[sizeof(unsigned long) * CHAR_BIT + 2];
+        int n = snprintf(expected, sizeof(expected), "0%lx", ULONG_MAX);
+        ASSERT(n > 0 && (size_t)n < sizeof(expected));
         int fds[2];
         ASSERT_EQ(pipe(fds), 0);
         ASSERT_EQ(asw_write_hex(fds[1], 0UL), 1);
-        ASSERT_EQ(asw_write_hex(fds[1], ULONG_MAX), 16);
-        char buf[32] = {0};
-        ASSERT_EQ(read(fds[0], buf, 1 + 16), 17);
-        ASSERT_STR_EQ(buf, "0ffffffffffffffff");
+        ASSERT_EQ(asw_write_hex(fds[1], ULONG_MAX), n - 1);
+        char buf[sizeof(expected)] = {0};
+        ASSERT_EQ(read(fds[0], buf, (size_t)n), n);
+        ASSERT_STR_EQ(buf, expected);
         close(fds[0]);
         close(fds[1]);
         PASS();
@@ -327,14 +333,17 @@ static int t_asw_uint(void)
 {
     int failures = 0;
     TEST("asw_write_uint: 0, a mid value, and ULONG_MAX are exact decimal") {
+        char expected[sizeof(unsigned long) * CHAR_BIT + 8];
+        int n = snprintf(expected, sizeof(expected), "012345%lu", ULONG_MAX);
+        ASSERT(n > 0 && (size_t)n < sizeof(expected));
         int fds[2];
         ASSERT_EQ(pipe(fds), 0);
         ASSERT_EQ(asw_write_uint(fds[1], 0UL), 1);
         ASSERT_EQ(asw_write_uint(fds[1], 12345UL), 5);
-        ASSERT_EQ(asw_write_uint(fds[1], ULONG_MAX), 20);
-        char buf[40] = {0};
-        ASSERT_EQ(read(fds[0], buf, 1 + 5 + 20), 26);
-        ASSERT_STR_EQ(buf, "01234518446744073709551615");
+        ASSERT_EQ(asw_write_uint(fds[1], ULONG_MAX), n - 6);
+        char buf[sizeof(expected)] = {0};
+        ASSERT_EQ(read(fds[0], buf, (size_t)n), n);
+        ASSERT_STR_EQ(buf, expected);
         close(fds[0]);
         close(fds[1]);
         PASS();
@@ -379,6 +388,28 @@ static int t_asw_str_empty(void)
     return failures;
 }
 
+static int t_asw_invalid_fd(void)
+{
+    int failures = 0;
+    TEST("asw: invalid descriptors fail, empty inputs do not write") {
+        errno = 0;
+        ASSERT_EQ(asw_write_uint(-1, ULONG_MAX), -1);
+        ASSERT_EQ(errno, EBADF);
+        errno = 0;
+        ASSERT_EQ(asw_write_hex(-1, ULONG_MAX), -1);
+        ASSERT_EQ(errno, EBADF);
+        errno = 0;
+        ASSERT_EQ(asw_write_str(-1, "x"), -1);
+        ASSERT_EQ(errno, EBADF);
+        errno = 0;
+        ASSERT_EQ(asw_write_str(-1, ""), 0);
+        ASSERT_EQ(asw_write_str(-1, NULL), 0);
+        ASSERT_EQ(errno, 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int t_asw_codecs(void)
 {
     int failures = 0;
@@ -387,6 +418,7 @@ static int t_asw_codecs(void)
     failures += t_asw_uint();
     failures += t_asw_str();
     failures += t_asw_str_empty();
+    failures += t_asw_invalid_fd();
     return failures;
 }
 

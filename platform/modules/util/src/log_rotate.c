@@ -32,7 +32,7 @@ int64_t log_rotate_file_size(const char *path)
     struct platform_file_metadata md;
     if (platform_file_metadata_read(path, &md) != PLATFORM_FILE_METADATA_OK)
         return -1;
-    return (int64_t)md.size;
+    return md.size > INT64_MAX ? -1 : (int64_t)md.size;
 }
 
 /* A rotation is only answerable for a non-empty path under a positive
@@ -102,7 +102,8 @@ bool log_rotate_if_over(const char *path, int64_t max_bytes,
      * from a pathname; between then and now the writer appended, and
      * truncating more than was copied would silently drop those lines. */
     uint64_t handle_size = 0;
-    if (!platform_private_file_size(&src, &handle_size)) {
+    if (!platform_private_file_size(&src, &handle_size) ||
+        handle_size > INT64_MAX) {
         platform_private_file_close(&src);
         return false;
     }

@@ -147,6 +147,58 @@ static int test_format_truncation(void)
     return failures;
 }
 
+static int test_json_capacity_boundaries(void)
+{
+    int failures = 0;
+    TEST("log_json: exact escape capacities and NULL outputs") {
+        char out[8] = "stale";
+        ASSERT_EQ(log_json_escape(NULL, 8, "x"), 0);
+        ASSERT_EQ(log_json_escape(out, 0, "x"), 0);
+        ASSERT_STR_EQ(out, "stale");
+        ASSERT_EQ(log_json_escape(out, 1, "x"), 0);
+        ASSERT_EQ(out[0], '\0');
+        ASSERT_EQ(log_json_escape(out, 2, "xy"), 1);
+        ASSERT_STR_EQ(out, "x");
+        ASSERT_EQ(log_json_escape(out, 3, "\n"), 2);
+        ASSERT_STR_EQ(out, "\\n");
+        ASSERT_EQ(log_json_escape(out, 7, "\x01"), 6);
+        ASSERT_STR_EQ(out, "\\u0001");
+        ASSERT_EQ(log_json_escape(out, 6, "\x01"), 0);
+        ASSERT_EQ(out[0], '\0');
+        ASSERT_EQ(log_json_escape(out, sizeof(out), NULL), 0);
+        ASSERT_EQ(out[0], '\0');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_json_format_refuses_partial(void)
+{
+    int failures = 0;
+    TEST("log_json: incomplete fields and envelopes fail with empty output") {
+        char out[2048] = "stale";
+        ASSERT_EQ(log_json_format(NULL, 8, LOG_JSON_INFO, NULL, NULL), 0);
+        ASSERT_EQ(log_json_format(out, 0, LOG_JSON_INFO, NULL, NULL), 0);
+        ASSERT_STR_EQ(out, "stale");
+        ASSERT_EQ(log_json_format(out, 1, LOG_JSON_INFO, NULL, NULL), 0);
+        ASSERT_EQ(out[0], '\0');
+        char fields[1537];
+        memset(fields, 'x', sizeof(fields) - 1);
+        fields[sizeof(fields) - 1] = '\0';
+        ASSERT_EQ(log_json_format(out, sizeof(out), LOG_JSON_INFO, "x",
+                                  "%s", fields), 0);
+        ASSERT_EQ(out[0], '\0');
+        size_t n = log_json_format(out, sizeof(out), LOG_JSON_INFO, NULL, NULL);
+        ASSERT(n > 0);
+        ASSERT_EQ(log_json_format(out, n + 1, LOG_JSON_INFO, NULL, NULL), n);
+        ASSERT_EQ(out[n], '\0');
+        ASSERT_EQ(log_json_format(out, n, LOG_JSON_INFO, NULL, NULL), 0);
+        ASSERT_EQ(out[0], '\0');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_event_name_escaped(void)
 {
     int failures = 0;
@@ -547,6 +599,8 @@ int test_log_json(void)
     failures += test_escape_control_chars();
     failures += test_escape_truncation();
     failures += test_format_truncation();
+    failures += test_json_capacity_boundaries();
+    failures += test_json_format_refuses_partial();
     failures += test_event_name_escaped();
     failures += test_iso8601_timestamp_shape();
     failures += test_otlp_logs_off();

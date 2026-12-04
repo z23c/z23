@@ -55,8 +55,8 @@ static char json_escape_letter(unsigned char c)
 static size_t append_unicode_escape(char *out, size_t cap, size_t pos,
                                     unsigned char c)
 {
-    if (pos + 7 >= cap) return (size_t)-1;
-    int n = snprintf(out + pos, cap - pos, "\\u%04x", c);
+    if (pos >= cap || cap - pos < 7) return (size_t)-1;
+    int n = snprintf(out + pos, cap - pos, "\\u%04x", (unsigned int)c);
     if (n < 0 || (size_t)n >= cap - pos) return (size_t)-1;
     return pos + (size_t)n;
 }
@@ -67,11 +67,11 @@ size_t log_json_escape(char *out, size_t cap, const char *in)
     if (!in) { out[0] = '\0'; return 0; }
 
     size_t pos = 0;
-    for (size_t i = 0; in[i] != '\0' && pos + 2 < cap; i++) {
+    for (size_t i = 0; in[i] != '\0' && cap - pos > 1; i++) {
         unsigned char c = (unsigned char)in[i];
         char letter = json_escape_letter(c);
         if (letter != '\0') {
-            if (pos + 3 >= cap) goto done;
+            if (cap - pos < 3) goto done;
             out[pos++] = '\\';
             out[pos++] = letter;
         } else if (c < 0x20) {
@@ -87,6 +87,16 @@ done:
     return pos;
 }
 
+/* A partial fields fragment cannot be embedded in a valid JSON envelope. */
+static bool render_json_fields(char *fields, size_t cap, const char *fmt,
+                                va_list ap)
+{
+    fields[0] = '\0';
+    if (!fmt || !*fmt) return true;
+    int n = vsnprintf(fields, cap, fmt, ap);
+    return n >= 0 && (size_t)n < cap;
+}
+
 /* Build the JSON line into `buf`.  Returns bytes written excluding NUL.
  * Used by both log_jsonf() (which then forwards to LogPrintStr) and the
  * unit tests (via log_json_format()). */
@@ -95,6 +105,7 @@ static size_t format_v(char *buf, size_t cap, enum log_json_level level,
                         va_list ap, char *fields, size_t fields_cap)
 {
     if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
 
     /* ISO-8601 microsecond timestamp in UTC. */
     struct timespec t;
@@ -106,7 +117,7 @@ static size_t format_v(char *buf, size_t cap, enum log_json_level level,
     char ts[64];
     int ts_n = zcl_utc_tm(t.tv_sec, &tm)
         ? (int)strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm) : 0;
-    if (ts_n <= 0) snprintf(ts, sizeof(ts), "1970-01-01T00:00:00");
+    if (ts_n <= 0) memcpy(ts, "1970-01-01T00:00:00", 20);
 
     char ev_safe[64];
     log_json_escape(ev_safe, sizeof(ev_safe), event ? event : "");
@@ -115,11 +126,7 @@ static size_t format_v(char *buf, size_t cap, enum log_json_level level,
      * we know whether to emit a leading comma between "event" and the
      * fields.  An empty fields_fmt or fmt that produces nothing skips
      * the comma entirely. */
-    fields[0] = '\0';
-    if (fields_fmt && *fields_fmt) {
-        int fn = vsnprintf(fields, fields_cap, fields_fmt, ap);
-        if (fn < 0) fields[0] = '\0';
-    }
+    if (!render_json_fields(fields, fields_cap, fields_fmt, ap)) return 0;
 
     int n;
     if (fields[0] != '\0') {
@@ -134,8 +141,10 @@ static size_t format_v(char *buf, size_t cap, enum log_json_level level,
                      "\"event\":\"%s\"}\n",
                      ts, t.tv_nsec / 1000, level_name(level), ev_safe);
     }
-    if (n < 0) return 0;
-    if ((size_t)n >= cap) return cap - 1;
+    if (n < 0 || (size_t)n >= cap) {
+        buf[0] = '\0';
+        return 0;
+    }
     return (size_t)n;
 }
 
@@ -163,7 +172,11 @@ static void log_json_mirror(log_json_mirror_fn fn, enum log_json_level level,
 {
     char ev[64];
     if (tls_mirroring) return;
-    snprintf(ev, sizeof(ev), "%s", event ? event : "");
+    const char *source = event ? event : "";
+    size_t n = 0;
+    while (n < sizeof(ev) - 1 && source[n]) n++;
+    memcpy(ev, source, n);
+    ev[n] = '\0';
     tls_mirroring = true;
     fn(level, ev, fields);
     tls_mirroring = false;

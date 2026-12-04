@@ -1157,6 +1157,60 @@ static int test_bg_quick_check_thermal_gentle_case(bool audit)
     return failures;
 }
 
+static int test_rotation_exact_bound(void)
+{
+    int failures = 0;
+    char path[PATH_MAX] = {0}, previous[PATH_MAX] = {0};
+    int fd = -1;
+    TEST("log_rotate: exact bound is untouched, one byte over rotates") {
+        fd = test_mkstemp(path, sizeof(path), "rotation_bound");
+        ASSERT(fd >= 0);
+        int n = snprintf(previous, sizeof(previous), "%s.1", path);
+        ASSERT(n >= 0 && (size_t)n < sizeof(previous));
+        ASSERT_EQ(write(fd, "abcd", 4), 4);
+        ASSERT_EQ(close(fd), 0);
+        fd = -1;
+        int64_t retired = 73;
+        ASSERT(!log_rotate_if_over(path, 4, &retired));
+        ASSERT_EQ(retired, 73);
+        ASSERT_EQ(log_rotate_file_size(path), 4);
+        ASSERT_EQ(log_rotate_file_size(previous), -1);
+        ASSERT(log_rotate_if_over(path, 3, &retired));
+        ASSERT_EQ(retired, 4);
+        ASSERT_EQ(log_rotate_file_size(path), 0);
+        FILE *f = fopen(previous, "rb");
+        ASSERT(f != NULL);
+        char bytes[5] = {0};
+        size_t got = fread(bytes, 1, 4, f);
+        int closed = fclose(f);
+        ASSERT_EQ(got, 4);
+        ASSERT_EQ(closed, 0);
+        ASSERT_STR_EQ(bytes, "abcd");
+        PASS();
+    } _test_next:;
+    if (fd >= 0) close(fd);
+    if (path[0]) remove(path);
+    if (previous[0]) remove(previous);
+    return failures;
+}
+
+static int test_rotation_invalid_inputs(void)
+{
+    int failures = 0;
+    TEST("log_rotate: invalid paths and bounds preserve output") {
+        int64_t retired = 73;
+        ASSERT_EQ(log_rotate_file_size(NULL), -1);
+        ASSERT_EQ(log_rotate_file_size(""), -1);
+        ASSERT(!log_rotate_if_over(NULL, 1, &retired));
+        ASSERT(!log_rotate_if_over("", 1, &retired));
+        ASSERT(!log_rotate_if_over("unused", 0, &retired));
+        ASSERT(!log_rotate_if_over("unused", INT64_MIN, &retired));
+        ASSERT_EQ(retired, 73);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_storage_pacing(void)
 
 {
@@ -1171,6 +1225,8 @@ int test_storage_pacing(void)
     failures += test_maintenance_token();
     failures += test_dump_state();
     failures += test_log_rotation();
+    failures += test_rotation_invalid_inputs();
+    failures += test_rotation_exact_bound();
     failures += test_projection_bound();
     failures += test_bg_quick_check_gap();
     failures += test_bg_quick_check_cancel_is_prompt();
