@@ -505,11 +505,11 @@ static struct zcl_result parse_resource(struct app_definition_compile *compile)
     if (!result.ok) return result;
     if (!lower_name_valid(name, ZCL_APP_DEFINITION_RESOURCE_NAME_MAX, true))
         return parser_error(parser, APP_DEF_SEMANTIC,
-                            "invalid resource name '%s'", name);
+                            "Resource name '%s' is not valid; use a short lowercase name, such as 'app_data'.", name);
     for (size_t i = 0; i < compile->definition.resource_count; i++) {
         if (strcmp(name, compile->definition.resources[i].name) == 0)
             return parser_error(parser, APP_DEF_SEMANTIC,
-                                "duplicate resource '%s'", name);
+                                "Resource '%s' is listed twice; remove the duplicate declaration.", name);
     }
     snprintf(compile->definition.resources[compile->definition.resource_count++].name,
              sizeof(compile->definition.resources[0].name), "%s", name);

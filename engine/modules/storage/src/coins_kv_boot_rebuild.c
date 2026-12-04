@@ -89,10 +89,10 @@ coins_kv_seed_checkpoint_verdict(sqlite3 *db)
 static void coins_kv_checkpoint_fatal(int32_t cp_height)
 {
     fprintf(stderr,
-            "FATAL: coins_kv bootstrap seed at checkpoint height %d does NOT "
-            "reproduce the compiled SHA3 UTXO commitment (height-correct / "
-            "state-wrong) — refusing to fold from an unproven base; ACTION: wipe "
-            "+ re-import with the two-step cold-sync recipe\n",
+            "FATAL: imported coin data at checkpoint height %d does not match "
+            "the expected SHA3 UTXO checksum. Startup stopped because this data "
+            "could not be verified. Keep your existing data and follow the "
+            "two-step cold-sync recovery guide before trying again.\n",
             cp_height);
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                 "check=coins_kv_seed_checkpoint anchor_h=%d seeded set does not "

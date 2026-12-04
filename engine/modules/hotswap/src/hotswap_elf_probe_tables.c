@@ -453,16 +453,16 @@ static bool pure_symbols(const struct elf_pure_context *c,
 {
     static const unsigned char zero_symbol[SYM64_SIZE];
     if (memcmp(c->symbols, zero_symbol, sizeof(zero_symbol)) != 0)
-        return pure_error(err, cap, "reserved null symbol is not zero");
+        return pure_error(err, cap, "Module symbol table is malformed; rebuild the module before loading it.");
     for (uint64_t i = 1; i < c->symbol_count; i++) {
         const unsigned char *s = c->symbols + (size_t)i * SYM64_SIZE;
         if (!dynstr_equals(c->image, c->strings_offset, c->strings_bytes,
                            rd32(s), ZCL_HOTFORK_CAPSULE_SYMBOL))
-            return pure_error(err, cap, "unexpected export, TLS or symbol");
+            return pure_error(err, cap, "Module contains an unsupported symbol; rebuild it with only the required HOT_FORK export.");
         if (!pure_capsule_symbol(c, s, out, err, cap)) return false;
     }
     return out->exported_symbols == 1 ||
-           pure_error(err, cap, "missing HOT_FORK capsule export");
+           pure_error(err, cap, "Module is missing its required HOT_FORK export; rebuild it with the module build recipe.");
 }
 
 static bool pure_relocation_unique(const unsigned char *table, uint64_t index,
