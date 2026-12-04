@@ -58,7 +58,8 @@ static bool roles_operator_identity(uint8_t pub[32], uint8_t seed[32],
     uint8_t online_pub[32];
     if (!vcs_zcode_dht_online_key_load(datadir, seed, online_pub, error,
                                        sizeof error)) {
-        *why = "this machine has no online key";
+        *why = "Could not load this machine's online signing key. Ask the "
+               "fleet operator to check this machine's enrollment.";
         return false;
     }
     if (memcmp(online_pub, delegation.online_pubkey, 32) != 0) {

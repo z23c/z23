@@ -322,7 +322,8 @@ void zcl_presence_hook(const struct zcl_command_request *req,
     memset(&reply->error, 0, sizeof(reply->error));
     (void)json_push_kv_bool(&reply->data, "skipped", true);
     (void)json_push_kv_str(&reply->data, "reason",
-                           "hook failed; logged, session unaffected");
+                           "The presence update failed. Your session can continue; "
+                           "check presence/hook.log under the state directory for details.");
     reply->status = ZCL_COMMAND_STATUS_PASSED;
     reply->exit_code = 0;
 }

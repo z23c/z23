@@ -143,7 +143,8 @@ struct zcl_goal_result zcl_goals_feedback_d6(
     r.now = fbk_now(options);
     oo.outcomes = options ? options->outcomes : NULL;
     if (!zcl_objectives_outcomes_path(&oo, path, sizeof(path), &use))
-        return fbk_unmeasured("state root unavailable");
+        return fbk_unmeasured("Could not locate the state directory. Check the "
+                              "state directory configuration and try again.");
     if (!zcl_objectives_ledger_walk(use, fbk_row, &r, reason, sizeof(reason)))
         return fbk_unmeasured("%s", reason);
     if (r.overflow > 0)
