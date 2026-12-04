@@ -152,7 +152,34 @@ static int jp_tokens(void)
     return failures;
 }
 
+static int jp_output_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("json_pointer: empty zero-capacity and maximum expansion") {
+        char token[JSON_POINTER_MAX_TOKEN_LEN + 1];
+        char out[2 * JSON_POINTER_MAX_TOKEN_LEN + 1];
+        char saved[sizeof(out)];
+        memset(token, '~', sizeof(token) - 1);
+        token[sizeof(token) - 1] = '\0';
+        memset(out, 'X', sizeof(out));
+        memcpy(saved, out, sizeof(out));
+        size_t len = 999;
+        ASSERT(json_pointer_escape_token("", out, 0, &len) == JSON_PTR_ERR_BUF_TOO_SMALL);
+        ASSERT(json_pointer_unescape_token("", 0, out, 0, &len) == JSON_PTR_ERR_BUF_TOO_SMALL);
+        ASSERT(json_pointer_escape_token(token, out, sizeof(out) - 1, &len) == JSON_PTR_ERR_BUF_TOO_SMALL);
+        ASSERT(json_pointer_escape_token(token, NULL, sizeof(out), &len) == JSON_PTR_ERR_INVALID_ARG);
+        ASSERT(json_pointer_unescape_token("~0", 2, out, sizeof(out), NULL) == JSON_PTR_ERR_INVALID_ARG);
+        ASSERT(len == 999 && memcmp(out, saved, sizeof(out)) == 0);
+        ASSERT(json_pointer_escape_token(token, out, sizeof(out), &len) == JSON_PTR_OK);
+        ASSERT(len == sizeof(out) - 1 && out[len] == '\0');
+        ASSERT(json_pointer_unescape_token(out, len, token, sizeof(token), &len) == JSON_PTR_OK);
+        ASSERT(len == JSON_POINTER_MAX_TOKEN_LEN && token[len] == '\0');
+        for (size_t i = 0; i < len; ++i) ASSERT(token[i] == '~');
+    } TEST_END
+    return failures;
+}
+
 int test_json_pointer(void)
 {
-    return jp_vectors() + jp_indices() + jp_syntax() + jp_typed() + jp_tokens();
+    return jp_vectors() + jp_indices() + jp_syntax() + jp_typed() + jp_tokens() + jp_output_bounds();
 }

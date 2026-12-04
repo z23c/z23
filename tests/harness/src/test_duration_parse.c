@@ -112,8 +112,24 @@ static int duration_format_errors(void)
     return failures;
 }
 
+static int duration_extreme_capacities(void)
+{
+    char text[128], out[128];
+    size_t len = 0;
+    int failures = duration_check(zcl_duration_format_us(INT64_MAX, text, sizeof(text), &len), "maximum fixture");
+    for (size_t cap = 0; cap <= len; ++cap) {
+        memset(out, 'X', sizeof(out));
+        size_t written = 777;
+        failures += duration_check(!zcl_duration_format_us(INT64_MAX, out, cap, &written), "maximum refuses truncation");
+        failures += duration_check(written == 777 && out[0] == 'X' && out[sizeof(out) - 1] == 'X', "refusal preserves outputs");
+    }
+    failures += duration_check(zcl_duration_format_us(INT64_MAX, out, len + 1, NULL), "maximum exact capacity");
+    failures += duration_check(strcmp(out, text) == 0, "maximum exact bytes");
+    return failures;
+}
+
 int test_duration_parse(void)
 {
     return duration_valid() + duration_invalid() + duration_milliseconds()
-         + duration_formats() + duration_format_errors();
+         + duration_formats() + duration_format_errors() + duration_extreme_capacities();
 }

@@ -177,7 +177,7 @@ bool zcl_semver_format(const struct zcl_semver *v, char *out, size_t cap,
     if (out_len) *out_len = 0;
     if (!valid_version(v)) return format_failure(out, cap);
     int n = format_text(v, buf, sizeof(buf));
-    if (!out || n < 0 || (size_t)n >= cap)
+    if (!out || n < 0 || (size_t)n >= sizeof(buf) || (size_t)n >= cap)
         return format_failure(out, cap);
     memcpy(out, buf, (size_t)n + 1);
     if (out_len) *out_len = (size_t)n;

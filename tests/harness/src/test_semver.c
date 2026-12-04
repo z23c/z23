@@ -175,9 +175,30 @@ static int sv_ranges(void)
     return failures;
 }
 
+static int sv_maximum_format(void)
+{
+    struct zcl_semver v = {.major = UINT32_MAX, .minor = UINT32_MAX, .patch = UINT32_MAX};
+    memset(v.prerelease, 'a', sizeof(v.prerelease) - 1);
+    memset(v.build, 'b', sizeof(v.build) - 1);
+    char out[164];
+    size_t len = 999;
+    int failures = sv_check(zcl_semver_format(&v, out, 161, &len), "maximum exact capacity");
+    failures += sv_check(len == 160 && strlen(out) == 160, "maximum length");
+    struct zcl_semver parsed;
+    failures += sv_check(zcl_semver_parse(out, &parsed), "maximum format parses");
+    failures += sv_check(zcl_semver_compare(&v, &parsed) == 0 && strcmp(v.build, parsed.build) == 0, "maximum roundtrip");
+    for (size_t cap = 0; cap <= 160; ++cap) {
+        memset(out, 'X', sizeof(out));
+        len = 999;
+        failures += sv_check(!zcl_semver_format(&v, out, cap, &len), "maximum truncation rejected");
+        failures += sv_check(len == 0 && out[0] == (cap ? '\0' : 'X') && out[cap] == 'X', "failure terminator and boundary");
+    }
+    return failures;
+}
+
 int test_semver(void)
 {
-    int failures = sv_parse_cases() + sv_bounds() + sv_ordering() + sv_formatting() + sv_ranges() + sv_invalid_values();
+    int failures = sv_parse_cases() + sv_bounds() + sv_ordering() + sv_formatting() + sv_ranges() + sv_invalid_values() + sv_maximum_format();
     printf("semver: %s (%d failures)\n", failures == 0 ? "OK" : "FAIL", failures);
     return failures;
 }

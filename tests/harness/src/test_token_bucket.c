@@ -103,7 +103,23 @@ static int bucket_extreme(void)
     return failures;
 }
 
+static int bucket_wait_overflow(void)
+{
+    int failures = 0;
+    struct zcl_token_bucket tb;
+    CHECK(zcl_token_bucket_init(&tb, UINT64_MAX, 1000, 0));
+    CHECK(zcl_token_bucket_available(&tb, UINT64_MAX) == 0);
+    CHECK(zcl_token_bucket_wait_ms(&tb, 0, 1) == UINT64_MAX);
+    CHECK(zcl_token_bucket_wait_ms(&tb, UINT64_MAX - 1, 1) == 2);
+    CHECK(tb.last_ms == UINT64_MAX && tb.tokens == 0);
+    tb.rem_token_ms = 1000;
+    CHECK(zcl_token_bucket_available(&tb, UINT64_MAX) == 0);
+    CHECK(!zcl_token_bucket_consume(&tb, UINT64_MAX, 0));
+    CHECK(zcl_token_bucket_wait_ms(&tb, UINT64_MAX, 0) == UINT64_MAX);
+    return failures;
+}
+
 int test_token_bucket(void)
 {
-    return bucket_validation() + bucket_burst() + bucket_fraction() + bucket_extreme();
+    return bucket_validation() + bucket_burst() + bucket_fraction() + bucket_extreme() + bucket_wait_overflow();
 }
