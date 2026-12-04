@@ -168,7 +168,7 @@ bool ci_merkle_proof_verify_bytes(const unsigned char *in, size_t len,
                                   bool *ok)
 {
     if (!claimed || !root || !ok)
-        LOG_FAIL("codeindex", "null arg to merkle_proof_verify_bytes");
+        LOG_FAIL("codeindex", "Cannot check the source proof: provide the claimed hash, root hash, and verification result output");
     *ok = false;
     if (out_path) out_path[0] = '\0';
     if (out_kind) *out_kind = 0;
@@ -176,7 +176,7 @@ bool ci_merkle_proof_verify_bytes(const unsigned char *in, size_t len,
 
     struct ci_merkle_proof *proof = ci_merkle_proof_alloc();
     if (!proof)
-        LOG_FAIL("codeindex", "allocate merkle proof for byte verification");
+        LOG_FAIL("codeindex", "Not enough memory to check the source proof; free some memory and try again");
     bool result = true;
     if (ci_merkle_proof_decode(in, len, proof)) {
         result = ci_merkle_proof_verify(proof, claimed, root, ok);

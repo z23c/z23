@@ -18,7 +18,7 @@ static bool merkle_source_visit(const char *relpath,
 {
     struct merkle_source_visitor *visitor = user;
     if (!snapshot || !snapshot->snapshot_valid || snapshot->file_high != 0)
-        LOG_FAIL("codeindex", "unusable Windows source identity: %s", relpath);
+        LOG_FAIL("codeindex", "Cannot identify source file %s on Windows; check that the file is accessible and try again", relpath);
     const struct ci_merkle_stat_key key = {
         .dev = snapshot->volume,
         .ino = snapshot->file_low,
@@ -52,7 +52,7 @@ bool ci_enumerate_merkle_sources(const char *root,
     ci_merkle_source_cb cb, void *user)
 {
     if (!root || !cb)
-        LOG_FAIL("codeindex", "invalid Merkle source visitor");
+        LOG_FAIL("codeindex", "Cannot list source files: provide the source folder and a callback to receive each file");
     struct merkle_source_visitor visitor = { .callback = cb, .user = user };
 #if defined(_WIN32)
     return ci_enumerate_source_snapshots_windows(root, merkle_source_visit,

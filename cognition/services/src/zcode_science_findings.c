@@ -28,7 +28,7 @@ struct zcl_result zcode_science_findings_plan(
             VCS_ZCODE_SCIENCE_OK ||
         vcs_zcode_science_findings_validate(&findings) !=
             VCS_ZCODE_SCIENCE_OK)
-        return ZCL_ERR(-1, "science-findings-wire-invalid");
+        return ZCL_ERR(-1, "science-findings-wire-invalid: findings data is incomplete or invalid; check its format and values before planning again");
     return science_plan_open(ndb, ZCODE_SCIENCE_KIND_FINDINGS, wire,
                              wire_len, NULL, 0, now, out);
 }
