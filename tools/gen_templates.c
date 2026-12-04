@@ -726,7 +726,10 @@ static bool run_single_mode(int argc, char **argv, int *rc) {
         if (argc < 2 || strcmp(argv[1], single_modes[i].flag) != 0)
             continue;
         if (argc != 6) {
-            fprintf(stderr, "Usage: %s %s\n", argv[0], single_modes[i].usage);
+            fprintf(stderr, "Usage: %s %s\n"
+                    "Create a C header from one input file. Provide all four values: "
+                    "input path, output path, C symbol name, and header guard name.\n",
+                    argv[0], single_modes[i].usage);
             *rc = 1;
         } else {
             *rc = single_modes[i].write(argv[2], argv[3], argv[4], argv[5]);

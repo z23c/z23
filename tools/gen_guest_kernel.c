@@ -69,22 +69,27 @@ int main(int argc, char **argv)
     uint8_t *kernel, *gz, *back = NULL;
     int rc = 1;
     if (argc != 3) {
-        fputs("usage: gen_guest_kernel <kernel> <output.c>\n", stderr);
+        fputs("usage: gen_guest_kernel <kernel> <output.c>\n"
+              "Pack the published guest kernel into a C source file.\n"
+              "Provide the pinned kernel file and the destination source path.\n", stderr);
         return 2;
     }
     kernel = read_file(argv[1], &length);
     if (kernel == NULL) {
-        fprintf(stderr, "gen_guest_kernel: %s is unreadable or not %llu bytes\n", argv[1],
+        fprintf(stderr, "gen_guest_kernel: %s is unreadable or not %llu bytes\n"
+                "Check that the input file is readable and matches the published kernel size.\n", argv[1],
                 (unsigned long long)ZCL_BUILTIN_KERNEL_BYTES);
         return 1;
     }
     gz = zcl_builtin_kernel_pack(kernel, length, &gz_size);
-    if (gz == NULL) fputs("gen_guest_kernel: compression failed\n", stderr);
+    if (gz == NULL) fputs("gen_guest_kernel: compression failed\n"
+                         "Check available memory before trying again.\n", stderr);
     else {
         enum zcl_builtin_kernel_status s = zcl_builtin_kernel_unpack(
             gz, gz_size, zcl_builtin_kernel_release_pin(), &back, &back_length);
         if (s != ZCL_BUILTIN_KERNEL_OK)
-            fprintf(stderr, "gen_guest_kernel: %s is not the pinned kernel (%s)\n", argv[1],
+            fprintf(stderr, "gen_guest_kernel: %s is not the pinned kernel (%s)\n"
+                    "Use the published kernel matching command/native_builtin_kernel.h.\n", argv[1],
                     zcl_builtin_kernel_status_name(s));
         else rc = emit(argv[2], gz, gz_size);
     }

@@ -662,7 +662,8 @@ static int rtb_derive_all(const char *label, const char *path,
     err[0] = '\0';
     sqlite3 *db = NULL;
     if (!rtb_open_ro(path, &db, err, sizeof(err))) {
-        fprintf(stderr, "  - %s: %s\n", label, err);
+        fprintf(stderr, "  - %s: %s\n"
+                "    Check that the bundle path exists and is readable.\n", label, err);
         (*fails)++;
         return 0;
     }
@@ -677,7 +678,8 @@ static int rtb_derive_all(const char *label, const char *path,
              rtb_derive_nullifiers(db, d, err, sizeof(err));
     ok = rtb_finish_read(db, ok, err, sizeof(err));
     if (!ok) {
-        fprintf(stderr, "  - %s: %s\n", label, err);
+        fprintf(stderr, "  - %s: %s\n"
+                "    Use a complete V1 or V2 consensus-state bundle exported by the builder.\n", label, err);
         (*fails)++;
         return 0;
     }
