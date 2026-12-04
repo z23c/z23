@@ -202,7 +202,10 @@ static int gf_lag_max(long *out)
         return 0;
     }
     if (!gf_digits_long(s, out)) {
-        fprintf(stderr, "%s: unparsable ZCL_GOLDEN_FRESHNESS_LAG_MAX\n",
+        fprintf(stderr, "%s: cannot read ZCL_GOLDEN_FRESHNESS_LAG_MAX; "
+                "set it to a whole number of blocks (0 or greater) within "
+                "the platform's long integer range, or unset it to use "
+                "the default of 70000.\n",
                 k_gf_gate);
         return 2;
     }

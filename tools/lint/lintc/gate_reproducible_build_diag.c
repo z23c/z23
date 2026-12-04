@@ -178,8 +178,8 @@ static int rpb_dump_likely(FILE *err, const char *path, const char *label)
 
 static void rpb_hints(FILE *err, const char *work)
 {
-    fprintf(err, "\n[repro] Likely-cause checklist (build config, NOT node "
-            "code):\n"
+    fprintf(err, "\n[repro] Start by checking these build settings to find "
+            "why the two binaries differ:\n"
             "  1. Embedded absolute build path \342\200\224 a configure/cmake "
             "step baked $PWD or a\n"
             "     temp dir into a vendored .a (OpenSSL OPENSSLDIR, libevent, "
@@ -205,7 +205,8 @@ static void rpb_hints(FILE *err, const char *work)
             "     GitHub trace metadata belongs in an external publication "
             "sidecar.\n"
             "\n[repro] KEEP=1 retains the two build dirs under %s for "
-            "byte-level forensics.\n", work);
+            "comparison. Rerun with KEEP=1 to inspect the files behind "
+            "the differences above.\n", work);
 }
 
 /* The divergence line is cmp's own wording, which depends on the locale and
@@ -245,7 +246,9 @@ static int rpb_mismatch_head(FILE *err, const char *binary, const char *algo,
                              long sb)
 {
     fputc('\n', err);
-    rpb_mm(err, "two builds of '%s' are NOT byte-identical.", binary);
+    rpb_mm(err, "two builds of '%s' produced different bytes. Compare "
+           "the hashes and sizes below, then follow the build-setting "
+           "checklist.", binary);
     rpb_mm(err, "  A %s=%s  size=%ld", algo, hash_a, sa);
     rpb_mm(err, "  B %s=%s  size=%ld", algo, hash_b, sb);
     if (sa != sb)

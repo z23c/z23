@@ -114,7 +114,9 @@ static int rnd_mk_append(struct rnd_mk *m, const char *s)
 {
     size_t n = strlen(s);
     if (m->len + n + 2 > sizeof m->block) {
-        fprintf(stderr, "%s: DEV_ONLY_SRCS block exceeds %d\n", k_rnd_gate,
+        fprintf(stderr, "%s: DEV_ONLY_SRCS block exceeds %d bytes of "
+                "checker storage; shorten the assignment or update the "
+                "checker's RND_BLOCK limit before retrying.\n", k_rnd_gate,
                 RND_BLOCK);
         return 2;
     }
@@ -133,7 +135,9 @@ static int rnd_mk_line(void *ctx, const char *line, size_t len)
     if (n > 0 && line[n - 1] == '\n')
         n--;
     if (n >= sizeof buf) {
-        fprintf(stderr, "%s: Makefile line exceeds %d\n", k_rnd_gate,
+        fprintf(stderr, "%s: Makefile line exceeds %d bytes of checker "
+                "storage; split the long line using Makefile continuation "
+                "syntax, or update the checker's RND_LINE limit.\n", k_rnd_gate,
                 RND_LINE);
         return 2;
     }
