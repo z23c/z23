@@ -17,12 +17,12 @@
 
 /* Boot stages in node order, with what the node is doing once it reports that stage. */
 static const struct { const char *name, *doing; bool startup; } stages[] = {
-    {"init", "locking the data folder", true},
+    {"init", "securing the data folder for this node", true},
     {"datadir_locked", "preparing cryptography", true},
     {"crypto_ready", "opening the database", true},
     {"db_open", "loading the wallet", true},
-    {"wallet_loaded", "loading the block index", true},
-    {"block_index_loaded", "finding the chain tip", true},
+    {"wallet_loaded", "loading the list of saved blocks", true},
+    {"block_index_loaded", "finding the latest saved block", true},
     {"chain_tip_resolved", "connecting to the network", true},
     {"network_ready", "starting services", true},
     {"services_running", "finishing startup", true},

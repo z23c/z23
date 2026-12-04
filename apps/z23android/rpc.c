@@ -253,13 +253,13 @@ static enum zapp_rpc_result endpoint(const char *datadir, unsigned *port, char *
 {
     char text[32], *end = NULL;
     if (!read_line(datadir, ".rpcport", text, sizeof(text)))
-        return fail(ZAPP_RPC_UNREACHABLE, why, why_cap, "no RPC port file", 0);
+        return fail(ZAPP_RPC_UNREACHABLE, why, why_cap, "The node's connection details are not available. Start the node and wait for startup to finish.", 0);
     long value = strtol(text, &end, 10);
     if (*end || value <= 0 || value > 65535)
-        return fail(ZAPP_RPC_FAILED, why, why_cap, "RPC port file is not a port", 0);
+        return fail(ZAPP_RPC_FAILED, why, why_cap, "The node's saved connection port is invalid. Stop and start the node, then try again.", 0);
     *port = (unsigned)value;
     if (!read_line(datadir, ".cookie", cookie, cookie_cap))
-        return fail(ZAPP_RPC_UNREACHABLE, why, why_cap, "no RPC cookie", 0);
+        return fail(ZAPP_RPC_UNREACHABLE, why, why_cap, "The node's sign-in file is not available. Start the node and wait for startup to finish.", 0);
     return ZAPP_RPC_OK;
 }
 

@@ -340,7 +340,7 @@ bool zapp_share_result(JNIEnv *env, jobject activity, jint request, jint result,
     }
     enum picker_result outcome = share_picker_data(env, activity, data);
     if (outcome == PICKER_DONE) return true;
-    return_with_notice(outcome == PICKER_LAUNCHED ? "" : "Could not open the share sheet.");
+    return_with_notice(outcome == PICKER_LAUNCHED ? "" : "Could not open Android's sharing options. Return to Receive and try sharing again.");
     zapp_share_destroy();
     return outcome != PICKER_LAUNCHED;
 }
@@ -358,7 +358,7 @@ JNIEXPORT void JNICALL Java_org_z23_nativeapp_ShareActivity_shareCreate(JNIEnv *
         return;
     }
     if (!zapp_share_begin(env, activity)) {
-        return_with_notice(media ? "Could not open the media picker." : "Could not open the share sheet.");
+        return_with_notice(media ? "Could not open the photo and video picker. Return to Receive and try sharing again." : "Could not open Android's sharing options. Return to Receive and try sharing again.");
         finish_activity(env, activity);
     }
 }
