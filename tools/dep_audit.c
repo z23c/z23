@@ -693,18 +693,18 @@ int main(int argc, char **argv)
 
     char root[PATH_MAX];
     if (!find_repo_root(root, sizeof root)) {
-        fprintf(stderr, "dep_audit: working directory is not resolvable\n");
+        fprintf(stderr, "dep_audit: working directory is not resolvable. Run again from an accessible repository directory.\n");
         return 1;
     }
     if (platform_environment_set("VENDOR_PROVENANCE_QUIET", "1", 1) != 0) {
-        fprintf(stderr, "dep_audit: cannot set VENDOR_PROVENANCE_QUIET\n");
+        fprintf(stderr, "dep_audit: cannot set VENDOR_PROVENANCE_QUIET. The audit could not start; check available memory and retry.\n");
         return 1;
     }
 
     const char *target = getenv("VENDOR_TARGET");
     const char *secp = audit_secp_archive(target, getenv("NODE_SECP_ARCHIVE"));
     if (!audit_target_valid(target) || !secp) {
-        fprintf(stderr, "dep_audit: target or archive selector missing or invalid\n"); return 1;
+        fprintf(stderr, "dep_audit: target or archive selector missing or invalid. Check VENDOR_TARGET and NODE_SECP_ARCHIVE; a cross target needs a matching platform archive.\n"); return 1;
     }
     bool archives_current = provenance_ok(root, NULL);
     struct versions v;

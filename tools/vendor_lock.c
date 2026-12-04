@@ -167,7 +167,7 @@ int main(int argc, char **argv)
     }
     if (argc < 4) {
         errno = EINVAL;
-        return refuse("vendor_lock_usage: LOCK TIMEOUT COMMAND [ARGS...]", "argv");
+        return refuse("vendor_lock_usage: LOCK TIMEOUT COMMAND [ARGS...]. Provide a lock file path, a wait limit in seconds (0-86400), and the command to run", "argv");
     }
     return run_command(argv);
 }

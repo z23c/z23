@@ -26,7 +26,7 @@ static int hash_one(const char *path)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        fprintf(stderr, "rom_bundle_sha3: open '%s' failed: %s\n", path,
+        fprintf(stderr, "rom_bundle_sha3: open '%s' failed: %s. Check the file path and read permissions.\n", path,
                 strerror(errno));
         return -1;
     }
@@ -44,7 +44,7 @@ static int hash_one(const char *path)
             break;
         if (errno == EINTR)
             continue;
-        fprintf(stderr, "rom_bundle_sha3: read '%s' failed: %s\n", path,
+        fprintf(stderr, "rom_bundle_sha3: read '%s' failed: %s. Check that the file is readable, then retry.\n", path,
                 strerror(errno));
         close(fd);
         return -1;
@@ -64,7 +64,7 @@ static int hash_one(const char *path)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s FILE [FILE...]\n", argv[0]);
+        fprintf(stderr, "usage: %s FILE [FILE...]\nProvide one or more files to calculate their SHA3-256 digests.\n", argv[0]);
         return 1;
     }
     for (int i = 1; i < argc; i++) {
