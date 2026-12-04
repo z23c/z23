@@ -126,10 +126,10 @@ bool db_onion_directory_find(struct node_db *ndb, const char *hostname,
                              struct db_onion_directory *out)
 {
     if (!ndb || !ndb->open)
-        LOG_FAIL("onion_directory", "db_onion_directory_find: db not open");
+        LOG_FAIL("onion_directory", "Could not look up the Tor address. Open the node database and try again.");
     if (!hostname || !hostname[0] || !out)
         LOG_FAIL("onion_directory",
-                 "db_onion_directory_find: null/empty arg (out=%p)",
+                 "Could not look up the Tor address. Provide an address and a destination for the result (out=%p).",
                  (void *)out);
 
     sqlite3_stmt *s = NULL;

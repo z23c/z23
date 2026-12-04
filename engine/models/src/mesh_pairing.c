@@ -308,12 +308,12 @@ bool db_mesh_pairing_revoke(struct node_db *ndb, const char *pairing_id,
     struct db_mesh_pairing row;
     if (!ndb || !ndb->open || !pairing_id || revoked_at <= 0 ||
         !db_mesh_pairing_find(ndb, pairing_id, &row))
-        LOG_FAIL("mesh_pairing", "revoke: pairing not found or bad args");
+        LOG_FAIL("mesh_pairing", "Could not revoke device access. Check that storage is open, the pairing exists, and the revocation time is greater than zero.");
     if (row.revoked_at != 0)
         return true;
     if (revoked_at < row.paired_at ||
         row.revocation_generation == UINT64_MAX)
-        LOG_FAIL("mesh_pairing", "revoke: invalid time or generation");
+        LOG_FAIL("mesh_pairing", "Could not revoke device access. The revocation time must be at or after pairing, and the revocation counter must have room to increase.");
     uint64_t prior_generation = row.revocation_generation;
     row.revoked_at = revoked_at;
     row.revocation_generation++;

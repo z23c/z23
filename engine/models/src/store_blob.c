@@ -25,7 +25,7 @@ bool db_store_blob_put(struct node_db *ndb, const uint8_t *data, size_t len,
     const char *ctype;
 
     if (!ndb || !ndb->open || !data || len == 0 || !out_hash)
-        LOG_FAIL("store_blob", "put: bad args (len=%zu)", len);
+        LOG_FAIL("store_blob", "Could not save the file. Check that storage is open and a non-empty file and result destination are provided (len=%zu).", len);
 
     ctype = (content_type && content_type[0]) ? content_type
                                               : "application/octet-stream";
@@ -49,7 +49,7 @@ bool db_store_blob_put(struct node_db *ndb, const uint8_t *data, size_t len,
     bool ok = false;
     AR_FINALIZE_STEP_DONE(s, ok);
     if (!ok)
-        LOG_FAIL("store_blob", "put: insert failed: %s",
+        LOG_FAIL("store_blob", "Could not save the file. Check the storage error before trying again: %s",
                  sqlite3_errmsg(ndb->db));
 
     memcpy(out_hash, hash, STORE_BLOB_HASH_LEN);
