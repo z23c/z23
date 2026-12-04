@@ -52,6 +52,12 @@ run() {
 }
 
 say "1/4 Checking tools (git, make, a C23 compiler)..."
+case "$(uname -s)" in
+Darwin)
+    xcode-select -p >/dev/null 2>&1 ||
+        die "Apple's command line tools are needed. Run: xcode-select --install. Finish the installation, then run this installer again."
+    ;;
+esac
 need git
 need make
 
@@ -60,7 +66,7 @@ probe="./.z23-cc-probe.$$"
 mkdir -p "$probe" 2>/dev/null ||
     die "cannot create a working directory to probe the C compiler"
 printf 'int main(void){return 0;}\n' >"$probe/probe.c"
-for candidate in cc gcc clang; do
+for candidate in cc gcc clang /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang; do
     command -v "$candidate" >/dev/null 2>&1 || continue
     if "$candidate" -std=c23 -o "$probe/probe" "$probe/probe.c" \
             >/dev/null 2>&1; then
@@ -69,8 +75,12 @@ for candidate in cc gcc clang; do
     fi
 done
 rm -rf "$probe"
-[ -n "$cc_ok" ] ||
-    die "missing required command: a C compiler (cc, gcc, or clang) accepting -std=c23"
+if [ -z "$cc_ok" ]; then
+    case "$(uname -s)" in
+    Darwin) die "A C23 compiler is needed. With Homebrew (https://brew.sh), run: brew install llvm. Then run this installer again; Apple Silicon LLVM is detected in /opt/homebrew/opt/llvm/bin." ;;
+    *) die "A C23 compiler is needed. Install a recent GCC or Clang using your Linux package manager, ensure it accepts -std=c23, then run this installer again." ;;
+    esac
+fi
 
 if [ -d "$SRC" ]; then
     [ -d "$SRC/.git" ] ||
@@ -110,6 +120,8 @@ run env CC="$cc_ok" make -C "$SRC" -j"$jobs" z23
 
 say "4/4 Done"
 echo ""
+echo "Z23 is ready - built locally from source."
+echo "What's installed & what to run next:"
 echo "Source:  $SRC"
 echo "Binary:  $SRC/build/bin/z23"
 echo "Start:   (cd \"$SRC\" && build/bin/z23)"

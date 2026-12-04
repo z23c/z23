@@ -562,7 +562,7 @@ static bool app_os_spawn_and_wait(const struct app_launch_entry *entry,
     (void)close(logfd);
     if (rc != 0) {
         out->spawn_errno = rc;
-        LOG_ERROR("app-launch", "posix_spawn %s: %s", entry->executable,
+        LOG_ERROR("app-launch", "Could not start %s: %s. Check that the app is installed and built for this machine.", entry->executable,
                   strerror(rc));
         return false;
     }
@@ -596,6 +596,21 @@ static bool app_resident_wait(const struct app_launch_entry *entry,
     }
 }
 
+/* Copy complete trailing lines as printable ASCII and newlines only. */
+static void app_log_printable(const char *buf, size_t len, char *out,
+                               size_t out_size)
+{
+    size_t at = len >= out_size ? len - (out_size - 1) : 0;
+    while (at > 0 && at < len && buf[at - 1] != '\n')
+        at++;
+    size_t w = 0;
+    for (; at < len && w + 1 < out_size; at++) {
+        unsigned char c = (unsigned char)buf[at];
+        out[w++] = (c == '\n' || (c >= 0x20 && c < 0x7f)) ? (char)c : '?';
+    }
+    out[w] = '\0';
+}
+
 /* The last lines of the log, printable ASCII and newlines only. */
 static void app_os_log_tail(const char *path, char *out, size_t out_size)
 {
@@ -612,17 +627,7 @@ static void app_os_log_tail(const char *path, char *out, size_t out_size)
     (void)close(fd);
     if (n <= 0)
         return;
-    size_t len = (size_t)n, at = 0;
-    if (len >= out_size)
-        at = len - (out_size - 1);
-    while (at > 0 && at < len && buf[at - 1] != '\n')
-        at++;
-    size_t w = 0;
-    for (; at < len && w + 1 < out_size; at++) {
-        unsigned char c = (unsigned char)buf[at];
-        out[w++] = (c == '\n' || (c >= 0x20 && c < 0x7f)) ? (char)c : '?';
-    }
-    out[w] = '\0';
+    app_log_printable(buf, (size_t)n, out, out_size);
 }
 
 #endif /* !_WIN32 */
@@ -675,6 +680,15 @@ bool app_proc_spawn_and_wait(const struct app_launch_entry *entry,
 #endif
 }
 
+static bool app_resident_inputs_valid(const struct app_launch_entry *entry,
+                                      const struct resident_launch *prepared,
+                                      const struct resident_receipt *receipt,
+                                      const char *log_path)
+{
+    return entry && prepared && receipt && log_path &&
+           entry->arg_count <= APP_LAUNCH_ARGS_MAX;
+}
+
 bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
                                      struct resident_launch *prepared,
                                      const char *log_path, int timeout_ms,
@@ -684,7 +698,7 @@ bool app_proc_resident_spawn_and_wait(const struct app_launch_entry *entry,
 {
     if (!out) { resident_launch_close(prepared); errno = EINVAL; return false; }
     memset(out, 0, sizeof(*out));
-    if (!entry || !prepared || !receipt || !log_path || entry->arg_count > APP_LAUNCH_ARGS_MAX) {
+    if (!app_resident_inputs_valid(entry, prepared, receipt, log_path)) {
         out->spawn_errno = EINVAL;
         resident_launch_close(prepared);
         return false;
