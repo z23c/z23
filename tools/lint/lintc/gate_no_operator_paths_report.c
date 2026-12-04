@@ -201,8 +201,9 @@ static void nop_print_stale(FILE *out, char rows[][NOP_RROW], int n)
             "%s:\n", nop_gate_name, n, nop_baseline);
     nop_print_sorted(out, rows, n);
     fprintf(out,
-            "  The leak is gone; leaving the row would let it come "
-            "back for free.\n");
+            "  These entries no longer match any operator details in the scan.\n"
+            "  Remove the listed baseline rows, then rerun check-no-operator-paths\n"
+            "  so future changes cannot reintroduce those details unnoticed.\n");
 }
 
 int nop_report(FILE *out, int override)

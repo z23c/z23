@@ -218,7 +218,7 @@ static int cic_cov_require(const char *bin, const char *baseline,
 {
     if (access(bin, X_OK) != 0) {
         if (fprintf(stderr,
-                    "check-codeindex-coverage: FATAL — missing executable %s\n",
+                    "check-codeindex-coverage: FATAL — missing executable %s. Build z23-dev first, or set ZCL_CODEINDEX_COVERAGE_BIN to an executable build.\n",
                     bin) < 0)
             return die("z23-lint: write failed\n", "");
         return 2;
@@ -226,7 +226,7 @@ static int cic_cov_require(const char *bin, const char *baseline,
     struct stat st;
     if (stat(baseline, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (fprintf(stderr,
-                    "check-codeindex-coverage: FATAL — missing baseline %s\n",
+                    "check-codeindex-coverage: FATAL — missing baseline %s. Restore the tracked baseline, or check ZCL_CODEINDEX_COVERAGE_BASELINE if you set it.\n",
                     baseline) < 0)
             return die("z23-lint: write failed\n", "");
         return 2;

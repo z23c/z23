@@ -200,7 +200,7 @@ static int nra_judge_files(const struct nra_rows *rows, struct nra_baseline *cou
 static int nra_print_violations(const struct nra_ctx *c,
                                 const struct nra_list *violations, FILE *out)
 {
-    fprintf(out, "\n[%s] %zu file(s) gained a runtime abort primitive on a\n"
+    fprintf(out, "\n[%s] %zu file(s) added assert() or abort() calls on a\n"
             "        network-reachable path. assert() is LIVE in this build, so each\n"
             "        of these kills the process on a failed assumption:\n",
             nra_gate_name, violations->n);
@@ -208,8 +208,8 @@ static int nra_print_violations(const struct nra_ctx *c,
         fprintf(out, "  %s\n", violations->v[i]);
     fputs("\n  Reject the input instead of aborting on it:\n"
           "    return false / -1, log the reason with LOG_FAIL/LOG_ERR/LOG_NULL,\n"
-          "    and let the caller report it. That is how every other rejection\n"
-          "    in this tree behaves, and the node keeps running.\n"
+          "    using the function's error return convention. Let the caller\n"
+          "    report the error so the node can keep running.\n"
           "  An assertion about a LAYOUT or a CONSTANT becomes _Static_assert,\n"
           "  which this gate deliberately does not count.\n"
           "  An abort that is CORRECT — where continuing would leak plaintext,\n"
