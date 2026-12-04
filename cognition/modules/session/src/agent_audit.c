@@ -476,7 +476,7 @@ static bool audit_read_pubkey(const char *dir, uint8_t pk[32])
     if (contents_size == 0)
         LOG_FAIL(AUDIT_TAG, "%s is empty", path);
     if (!decoded)
-        LOG_FAIL(AUDIT_TAG, "%s is not 32-byte hex", path);
+        LOG_FAIL(AUDIT_TAG, "%s must contain a 32-byte public key written as hexadecimal text; check the audit.pub file", path);
     return true;
 }
 

@@ -92,7 +92,7 @@ void mvap_request_identity(const struct mvap_request *req,
         return;
     memset(out, 0, sizeof(*out));
     if (!req) {
-        LOG_WARN(IDEM_TAG, "identity asked for a null request");
+        LOG_WARN(IDEM_TAG, "Cannot identify the request because no request was provided; pass a request before checking for duplicates.");
         return;
     }
 
@@ -122,7 +122,7 @@ void mvap_identity_digest(const struct agent_idem_identity *id, uint8_t out[32])
         return;
     memset(out, 0, 32);
     if (!id) {
-        LOG_WARN(IDEM_TAG, "digest asked for a null identity");
+        LOG_WARN(IDEM_TAG, "Cannot calculate the request fingerprint because its identity is missing; identify the request first.");
         return;
     }
 

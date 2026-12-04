@@ -59,9 +59,9 @@ static void broker_retire_document(const char *dir, const char *name)
         platform_private_file_identity(&file, &identity) &&
         platform_private_file_retire_if_identity(&file, path, &identity)) {
         if (!broker_sync_dir(dir))
-            LOG_WARN(BROKER_TAG, "cannot sync retirement of %s", path);
+            LOG_WARN(BROKER_TAG, "Removed %s, but could not save the directory change to disk; removal may not survive a restart.", path);
     } else {
-        LOG_WARN(BROKER_TAG, "cannot retire %s: %s", path, strerror(errno));
+        LOG_WARN(BROKER_TAG, "Could not safely remove the status file %s: %s; check directory access and whether another process is using the file.", path, strerror(errno));
     }
     platform_private_file_close(&file);
 }
