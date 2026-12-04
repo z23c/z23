@@ -152,7 +152,7 @@ bool vcs_manifest_tree_hash(const struct vcs_manifest *m, uint8_t out[32])
     if (m->count > 0) {
         copy = zcl_malloc(m->count * sizeof(*copy), "vcs_tree_hash_copy");
         if (!copy)
-            LOG_FAIL("vcs", "malloc tree_hash copy");
+            LOG_FAIL("vcs", "Not enough memory to verify the package file list. Close other applications and try again.");
         memcpy(copy, m->entries, m->count * sizeof(*copy));
         tmp.entries = copy;
         qsort(copy, tmp.count, sizeof(*copy), entry_cmp);
@@ -174,7 +174,7 @@ bool vcs_manifest_tree_hash(const struct vcs_manifest *m, uint8_t out[32])
     sha3_256_finalize(&ctx, out);
     free(copy);
     if (!ok)
-        LOG_FAIL("vcs", "entry_hash failed in tree_hash");
+        LOG_FAIL("vcs", "Could not verify an entry in the package file list. Check that each entry has a file path before retrying.");
     return true;
 }
 

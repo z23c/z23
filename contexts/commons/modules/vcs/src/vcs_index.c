@@ -166,7 +166,7 @@ bool vcs_index_begin(struct vcs_index *idx)
     if (sqlite3_exec(idx->db, "BEGIN IMMEDIATE", NULL, NULL, &err) != SQLITE_OK) {
         if (err) sqlite3_free(err);
         pthread_mutex_unlock(&idx->lock);
-        LOG_FAIL("vcs", "BEGIN IMMEDIATE failed");
+        LOG_FAIL("vcs", "BEGIN IMMEDIATE failed: could not start saving the repository index. Check for another writer, directory permissions and available disk space before retrying.");
     }
     return true;
 }
@@ -178,7 +178,7 @@ bool vcs_index_commit(struct vcs_index *idx)
     bool ok = sqlite3_exec(idx->db, "COMMIT", NULL, NULL, &err) == SQLITE_OK;
     if (err) sqlite3_free(err);
     pthread_mutex_unlock(&idx->lock);
-    if (!ok) LOG_FAIL("vcs", "COMMIT failed");
+    if (!ok) LOG_FAIL("vcs", "COMMIT failed: could not confirm the repository index was saved. Check directory permissions and available disk space, then check repository status before retrying.");
     return true;
 }
 

@@ -102,13 +102,13 @@ bool vcs_object_store_init(const char *repo_root)
         LOG_FAIL("vcs", "null repo_root");
     char path[VCS_OBJECT_PATH_MAX];
     if (!zvcs_path(repo_root, "", path, sizeof(path)))
-        LOG_FAIL("vcs", "path too long: %s", repo_root);
+        LOG_FAIL("vcs", "The repository path is too long to set up package storage. Choose a shorter path: %s", repo_root);
     if (!ensure_dir(path))
-        LOG_FAIL("vcs", "mkdir %s: %s", path, strerror(errno));
+        LOG_FAIL("vcs", "Could not prepare the repository storage directory. Check directory permissions and available disk space (%s): %s", path, strerror(errno));
     if (!zvcs_path(repo_root, "objects", path, sizeof(path)) || !ensure_dir(path))
-        LOG_FAIL("vcs", "mkdir objects: %s", strerror(errno));
+        LOG_FAIL("vcs", "Could not prepare package object storage. Check the repository path length, directory permissions and available disk space: %s", strerror(errno));
     if (!zvcs_path(repo_root, "objects/tmp", path, sizeof(path)) || !ensure_dir(path))
-        LOG_FAIL("vcs", "mkdir objects/tmp: %s", strerror(errno));
+        LOG_FAIL("vcs", "Could not prepare temporary package storage. Check the repository path length, directory permissions and available disk space: %s", strerror(errno));
     return store_parents_flush(repo_root);
 }
 
