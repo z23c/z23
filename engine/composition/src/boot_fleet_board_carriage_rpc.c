@@ -471,13 +471,13 @@ bool fb_status_filter_parse(const struct json_value *in,
     if ((json_get(in, "peer") || json_get(in, "post")) && (!peer || !post ||
         !fleet_board_id_from_hex(peer, filter->peer) ||
         !fleet_board_id_from_hex(post, filter->post))) {
-        fb_error(result, "INVALID_FILTER", "peer and post must both be 32-byte hex identifiers");
+        fb_error(result, "INVALID_FILTER", "Enter both peer and post as 64-character hexadecimal IDs (letters a-f and digits 0-9).");
         return false;
     }
     const struct json_value *only = json_get(in, "observations_only");
     if (only && (only->type != JSON_BOOL || (json_get_bool(only) && !peer))) {
         fb_error(result, "INVALID_FILTER",
-                 "observations_only must be boolean and true requires both peer and post");
+                 "Set observations_only to true or false. To use true, also provide both peer and post IDs.");
         return false;
     }
     filter->filtered = peer != NULL;

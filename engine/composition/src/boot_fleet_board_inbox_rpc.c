@@ -103,8 +103,8 @@ static bool fb_inbox_ref(const struct json_value *in, struct json_value *result,
     if (!ref)
         return true;
     if (!fleet_board_id_from_hex(ref, q->ref)) {
-        fb_error(result, "BAD_REF", "ref is the 64-character id of the post "
-                 "whose replies to read; take it from fleet board list or show");
+        fb_error(result, "BAD_REF", "To read replies, set ref to the post's "
+                 "64-character hexadecimal ID from fleet board list or show.");
         return false;
     }
     q->ref_set = true;
@@ -435,7 +435,7 @@ static void fb_inbox_page(struct node_db *ndb, const struct fb_inbox_in *in,
     }
     if (!p.ok || !fb_inbox_render(result, in, &p, &o)) {
         json_free(&p.rows);
-        fb_error(result, "BOARD_ALLOC_FAILED", "the inbox page could not be built");
+        fb_error(result, "BOARD_ALLOC_FAILED", "The inbox page could not be prepared. Try again with a smaller limit or text_max.");
         return;
     }
     json_free(&p.rows);
@@ -765,7 +765,7 @@ void fb_op_delivery(struct node_db *ndb, const struct json_value *in,
     }
     if (!fb_delivery_render(result, id, &post, found == FLEET_BOARD_LOOKUP_FOUND,
                             rows, n))
-        fb_error(result, "BOARD_ALLOC_FAILED", "the delivery reply could not be built");
+        fb_error(result, "BOARD_ALLOC_FAILED", "The delivery details could not be prepared. Try again; if this continues, check the node log.");
 }
 
 bool fb_dispatch_views(struct node_db *ndb, const char *op,

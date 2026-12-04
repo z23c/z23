@@ -232,7 +232,7 @@ const char *boot_fleet_board_deferred_line(enum fleet_board_result r,
 {
     if (roster_only && r == FLEET_BOARD_ERR_ROLE)
         return boot_fleet_board_stage_line(
-            BOARD_STAGE_ROSTER, "this box takes only sealed rows until "
-            "they arm its roster", buf, cap);
+            BOARD_STAGE_ROSTER, "This node accepts only signed fleet membership updates until "
+            "its fleet membership list is activated. Check z23 fleet doctor.", buf, cap);
     return boot_fleet_board_ingest_line(r, buf, cap);
 }
