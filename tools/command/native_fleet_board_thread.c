@@ -489,7 +489,8 @@ void zcl_native_handle_fleet_board_thread(
             zcl_command_reply_fail(
                 reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
                 "BOARD_PROJECTION_FAILED", "serialize", false, false,
-                "cannot copy the complete validated thread page",
+                "could not prepare the complete thread page; "
+                "retry the same offset with a smaller limit",
                 "fleet.board.thread");
         } else if (json_write(&data, NULL, 0) > thread_allowance(request)) {
             zcl_command_reply_fail(

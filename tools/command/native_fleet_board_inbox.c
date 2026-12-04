@@ -123,7 +123,9 @@ static bool fbi_project(struct zcl_command_reply *reply, const struct json_value
             zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                    ZCL_COMMAND_EXIT_FAILED,
                                    "BOARD_PROJECTION_FAILED", "execute", false,
-                                   false, "cannot copy the board response",
+                                   false, "could not prepare the board response; "
+                                   "check the result with fleet board delivery "
+                                   "using the same id",
                                    "fleet.board");
             return false;
         }

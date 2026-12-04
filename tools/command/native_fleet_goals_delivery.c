@@ -139,7 +139,8 @@ static bool gd_scan(const char *path, gd_row_fn fn, void *user,
             fn(&row, user);
     }
     if (fclose(f) != 0 || status < 0) {
-        (void)snprintf(reason, cap, "unreadable experiment ledger");
+        (void)snprintf(reason, cap, "could not finish reading the experiment ledger; "
+                       "check that the file is readable and retry");
         return false;
     }
     return true;
