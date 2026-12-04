@@ -177,7 +177,7 @@ static bool rr_recv_request(int c, char *buf, size_t cap, size_t *len_out)
 /* Best-effort canned reply; the client's verdict never depends on it. */
 static void rr_send_reply(int c, const char *reply_body)
 {
-    char reply[512];
+    char reply[16384];
     int rlen = snprintf(reply, sizeof(reply),
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/json\r\n"
@@ -494,6 +494,53 @@ static int rr_absolute_boundaries(const char *dir)
     return failures;
 }
 
+static int rr_datadir_bounds(void)
+{
+    char path[8192];
+    memset(path, 'x', sizeof(path) - 1);
+    path[sizeof(path) - 1] = 0;
+    node_rpc_client_init(path, 8032);
+    bool ok = node_rpc_client_datadir()[0] == 0;
+    node_rpc_client_init("fixture", 8032);
+    ok = ok && strcmp(node_rpc_client_datadir(), "fixture") == 0;
+    node_rpc_client_init(node_rpc_client_datadir(), 8033);
+    ok = ok && strcmp(node_rpc_client_datadir(), "fixture") == 0 &&
+         node_rpc_client_port() == 8033;
+    node_rpc_client_init(node_rpc_client_datadir() + 1, 8032);
+    ok = ok && strcmp(node_rpc_client_datadir(), "ixture") == 0;
+    path[511] = 0;
+    node_rpc_client_init(path, 8032);
+    ok = ok && strlen(node_rpc_client_datadir()) == 511;
+    path[511] = 'x';
+    path[512] = 0;
+    node_rpc_client_init(path, 8032);
+    ok = ok && node_rpc_client_datadir()[0] == 0;
+    node_rpc_client_init(NULL, 8032);
+    ok = ok && node_rpc_client_datadir()[0] == 0;
+    printf("rpc datadir truncation fails closed... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int rr_large_error(const char *dir)
+{
+    char message[6001], body[6200];
+    memset(message, 'x', sizeof(message) - 1);
+    message[sizeof(message) - 1] = 0;
+    int n = snprintf(body, sizeof(body),
+        "{\"result\":null,\"error\":{\"code\":-1,\"message\":\"%s\"},\"id\":1}", message);
+    if (n < 0 || (size_t)n >= sizeof(body)) return 1;
+    int verdict = 3;
+    char *reply = rr_call_with_listener(dir, "rrmethod", "[]", body, &verdict, false);
+    struct json_value parsed = {0};
+    bool ok = reply && verdict == 0 && json_read(&parsed, reply, strlen(reply));
+    const char *actual = json_get_str(json_get(&parsed, "message"));
+    ok = ok && actual && strcmp(actual, message) == 0;
+    json_free(&parsed);
+    free(reply);
+    printf("rpc large error remains complete JSON... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int check_rpc_node_client_rejects_oversized_request(void)
 {
     int failures = 0;
@@ -520,6 +567,8 @@ int check_rpc_node_client_rejects_oversized_request(void)
         test_rm_rf(dir);
         return 1;
     }
+    failures += rr_datadir_bounds();
+    failures += rr_large_error(dir);
     const size_t sizes[] = {RR_BODY_CAP, 9000};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         printf("rpc_node_client_rejects_body_%zu... ", sizes[i]);

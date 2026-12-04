@@ -420,7 +420,12 @@ static char *cookie_error_body(const char *datadir)
 
 void node_rpc_client_init(const char *datadir, int rpc_port)
 {
-    snprintf(g_datadir, sizeof(g_datadir), "%s", datadir ? datadir : "");
+    /* Never select a different directory by truncating the credential path.
+     * Empty disables cookie lookup and yields the normal actionable error. */
+    if (datadir && strlen(datadir) < sizeof(g_datadir))
+        memmove(g_datadir, datadir, strlen(datadir) + 1);
+    else
+        g_datadir[0] = '\0';
     g_port = rpc_port;
 }
 
@@ -654,9 +659,13 @@ static char *rpc_json_answer(char *buf, size_t cap, bool *parsed,
     const struct json_value *err = json_get(&v, "error");
     if (err && err->type != JSON_NULL) {
         *answered = true;
-        char *out = zcl_malloc(4096, "rpc error json");
+        /* The error may be as large as the received document. Serialization
+         * also expands literal control characters into JSON escapes. */
+        size_t need = json_write(err, NULL, 0);
+        if (need == SIZE_MAX) { json_free(&v); free(buf); return NULL; }
+        char *out = zcl_malloc(need + 1, "rpc error json");
         if (!out) { json_free(&v); free(buf); return NULL; }
-        json_write(err, out, 4096);
+        json_write(err, out, need + 1);
         json_free(&v);
         free(buf);
         return out;
