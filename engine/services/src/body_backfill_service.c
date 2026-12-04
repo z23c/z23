@@ -318,7 +318,7 @@ static int bb_enqueue_range(struct main_state *ms, struct download_manager *dm,
         free(classes);
         free(hashes);
         LOG_WARN("body_backfill",
-                 "[body-history] %s fill [%lld..%lld] alloc failed",
+                 "[body-history] %s fill [%lld..%lld]: not enough memory to request missing block bodies; free memory and let sync retry",
                  why ? why : "range", (long long)fill_lo,
                  (long long)fill_hi);
         return 0;

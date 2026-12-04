@@ -94,13 +94,13 @@ bool seal_candidate_emit_in_tx(struct sqlite3 *db, struct main_state *ms,
      * steady-state) ONLY because the IBD gate keeps it off the cold-sync path
      * (utxo_apply_stage.c). */
     if (coins_kv_commitment(db, r.coins_sha3) != 0) {
-        LOG_WARN("seal", "[seal] candidate commitment failed G=%d", G);
+        LOG_WARN("seal", "[seal] Could not calculate the state fingerprint at height G=%d; this seal candidate was skipped. Check storage diagnostics.", G);
         return false;
     }
 
     int64_t num_txs = 0;
     if (!coins_kv_setinfo(db, &num_txs, &r.utxo_count, &r.supply)) {
-        LOG_WARN("seal", "[seal] candidate setinfo failed G=%d", G);
+        LOG_WARN("seal", "[seal] Could not read unspent-output totals at height G=%d; this seal candidate was skipped. Check database diagnostics.", G);
         return false;
     }
 
@@ -120,7 +120,7 @@ bool seal_candidate_emit_in_tx(struct sqlite3 *db, struct main_state *ms,
     (void)rolling_anchor_window_hash_ending_at(G - 1, r.anchor_window_sha3);
 
     if (!seal_kv_insert_candidate_in_tx(db, &r)) {
-        LOG_WARN("seal", "[seal] candidate insert failed G=%d", G);
+        LOG_WARN("seal", "[seal] Could not save the seal candidate at height G=%d. Check database diagnostics and available disk space.", G);
         return false;
     }
     return true;

@@ -416,7 +416,7 @@ struct zcl_result zclassicd_oracle_start(void)
     }
 
     if (!supervisor_start())
-        return ZCL_ERR(-2, "zclassicd_oracle_start: supervisor_start failed");
+        return ZCL_ERR(-2, "Could not start background monitoring for zclassicd RPC checks. Check supervisor diagnostics before retrying.");
 
     pthread_mutex_lock(&g_oracle.lock);
     int cad = g_oracle.cadence_secs > 0
@@ -441,7 +441,7 @@ struct zcl_result zclassicd_oracle_start(void)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_chain_sup, &g_oracle_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-3, "zclassicd_oracle_start: supervisor_register failed");
+        return ZCL_ERR(-3, "Could not register background zclassicd RPC checks. Check supervisor capacity and diagnostics before retrying.");
 
     atomic_store(&g_oracle.supervisor_id, id);
     supervisor_progress(id, zclassicd_oracle_progress_marker());
