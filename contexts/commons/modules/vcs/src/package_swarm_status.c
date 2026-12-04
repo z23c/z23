@@ -94,7 +94,7 @@ bool vcs_package_swarm_status_dump_state_json(struct json_value *out,
 {
     (void)key;
     if (!out)
-        LOG_FAIL("zcode_swarm", "dump_state_json: out is NULL");
+        LOG_FAIL("zcode_swarm", "Package download status could not be prepared because its output is missing. Please include this message when reporting the problem.");
     json_set_object(out);
 
     struct vcs_swarm_engine *engine = vcs_swarm_engine_global();

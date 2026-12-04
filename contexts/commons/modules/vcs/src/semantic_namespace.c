@@ -188,14 +188,14 @@ bool vcs_semantic_namespace_v1_load(const char *repo_root,
     int w;
     *out = NULL;
     if (repo_root == NULL || tree == NULL)
-        return ns_fail(why, why_len, "no repo root or tree");
+        return ns_fail(why, why_len, "To read this snapshot, provide the repository directory and snapshot tree hash.");
     zcl_hex_encode(tree, 32, hex);
     w = snprintf(path, sizeof(path), "%s/.zvcs/objects/%.2s/%s", repo_root,
                  hex, hex + 2);
     if (w < 0 || (size_t)w >= sizeof(path))
-        return ns_fail(why, why_len, "snapshot object path too long");
+        return ns_fail(why, why_len, "The snapshot file path is too long. Use a shorter repository directory path.");
     if (!ns_read(path, &wire, &len))
-        return ns_fail(why, why_len, "snapshot tree object is not in the ZVCS store");
+        return ns_fail(why, why_len, "The snapshot could not be read from the local ZVCS store. Check that it is available and readable.");
     ok = vcs_semantic_namespace_v1_from_wire(wire, len, tree, out, why, why_len);
     free(wire);
     return ok;

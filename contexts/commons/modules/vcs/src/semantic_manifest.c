@@ -662,21 +662,21 @@ static bool sm_check_facts(const struct sm_span *sec, const struct sm_walk *w,
                            char *why, size_t why_len)
 {
     if (w->truncated_dup)
-        return sm_fail(why, why_len, "section truncated twice",
+        return sm_fail(why, why_len, "A section is listed as shortened more than once. Regenerate the semantic manifest.",
                        VCS_SEMANTIC_SECTION_V1_TRUNCATED, 0);
     if (w->complete != (w->count[VCS_SEMANTIC_SECTION_V1_TRUNCATED] == 0))
-        return sm_fail(why, why_len, "complete byte disagrees with truncated",
+        return sm_fail(why, why_len, "The completeness flag conflicts with the list of shortened sections. Regenerate the semantic manifest.",
                        VCS_SEMANTIC_SECTION_V1_FACTS, 0);
     for (int t = VCS_SEMANTIC_SECTION_V1_FILES;
          t < VCS_SEMANTIC_SECTION_V1_TRUNCATED; t++) {
         if (t == VCS_SEMANTIC_SECTION_V1_FACTS)
             continue;
         if (w->count[t] > w->max_records || sec[t].len > w->max_section_bytes)
-            return sm_fail(why, why_len, "section exceeds its declared cap",
+            return sm_fail(why, why_len, "A section exceeds the limits declared in the manifest. Regenerate the semantic manifest within those limits.",
                            (enum vcs_semantic_section_v1)t, w->count[t]);
         if ((w->truncated_mask & (1u << t)) &&
             w->truncated_kept[t] != w->count[t])
-            return sm_fail(why, why_len, "truncated kept count disagrees",
+            return sm_fail(why, why_len, "A shortened section has a different record count than declared. Regenerate the semantic manifest.",
                            (enum vcs_semantic_section_v1)t, w->count[t]);
     }
     return true;
