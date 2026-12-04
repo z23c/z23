@@ -150,7 +150,7 @@ bool engine_gate_read(const char *log, size_t len,
         return false;
     memset(out, 0, sizeof(*out));
     if (!log)
-        LOG_FAIL("engine", "refusing to read a null gate log");
+        LOG_FAIL("engine", "cannot read check results because no log was supplied; provide the check output and try again");
 
     /* Walk every line; keep the last SUITE VERDICT. The line is bounded, so a
      * pathological log cannot make this allocate. */

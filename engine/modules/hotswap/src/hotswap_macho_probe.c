@@ -91,7 +91,7 @@ static bool mp_read_image(int fd, uint8_t **image, size_t *image_size,
                            char *err, size_t err_cap)
 {
     if (fd < 0)
-        return mp_fail(err, err_cap, "macho probe: invalid descriptor");
+        return mp_fail(err, err_cap, "macho probe: the module file is not open; open the file before checking it");
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return mp_fail(err, err_cap, "macho probe: not a regular file");

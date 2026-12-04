@@ -211,12 +211,12 @@ static bool write_head_pin(const char *path, const char *sha3_hex)
         LOG_FAIL("engine_receipt", "head path for %s is too long", path);
     if (!platform_private_destination_resolve(hpath, resolved, sizeof(resolved),
                                               parent, sizeof(parent)))
-        LOG_FAIL("engine_receipt", "cannot resolve head parent for %s", path);
+        LOG_FAIL("engine_receipt", "cannot locate the receipt verification folder for %s; check that the folder exists and is accessible", path);
     static atomic_ulong sequence;
     const int n = snprintf(stage, sizeof(stage), "%s/.receipt-pin.%ld.%lu.tmp", parent,
                           (long)getpid(), atomic_fetch_add(&sequence, 1));
     if (n < 0 || (size_t)n >= sizeof(stage))
-        LOG_FAIL("engine_receipt", "head staging path for %s is too long", path);
+        LOG_FAIL("engine_receipt", "the temporary receipt verification path for %s is too long; use a shorter folder path", path);
     const int fd = receipt_open(stage, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0)
         LOG_FAIL("engine_receipt", "cannot write the head pin for %s", path);
