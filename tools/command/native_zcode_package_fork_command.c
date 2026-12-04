@@ -65,7 +65,7 @@ const char *zcl_package_copy_datadir(const struct json_value *input,
     if (datadir && datadir[0])
         return datadir;
     zcl_package_copy_fail(reply, "MISSING_DATADIR", false,
-                          "no datadir given (input datadir or --datadir)",
+                          "Choose a data folder using input datadir or --datadir, then try again.",
                           command);
     return NULL;
 }
@@ -398,12 +398,12 @@ static bool zpc_fork_inputs(const struct zcl_command_request *request,
         return false;
     if (!f->destination) {
         zcl_package_copy_fail(reply, "MISSING_DESTINATION", false,
-                              "destination is required", command);
+                              "Set destination to a new folder for your copy.", command);
         return false;
     }
     if (stat(f->destination, &st) == 0) {
         zcl_package_copy_fail(reply, "DESTINATION_EXISTS", false,
-                              "a fork is made beneath an absent destination",
+                              "That destination already exists. Choose a new folder path for your copy.",
                               f->destination);
         return false;
     }

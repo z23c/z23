@@ -271,7 +271,7 @@ static bool zpb_load(struct zpb_receive *s)
     s->path = zcl_package_copy_str(s->input, "file");
     s->file.bytes = s->path ? zcl_native_source_bundle_read(s->path, &s->file.len) : NULL;
     if (!s->file.bytes) {
-        zcl_package_copy_fail(s->reply, "BUNDLE_UNREADABLE", false, "file must name a readable share file of at most 64 MiB", s->path ? s->path : k_zpb_verify);
+        zcl_package_copy_fail(s->reply, "BUNDLE_UNREADABLE", false, "Set file to a share file you can read, no larger than 64 MiB.", s->path ? s->path : k_zpb_verify);
         return false;
     }
     if (!vcs_package_share_load(&s->share, s->file.bytes, s->file.len, &reason)) return zpb_refuse(s, reason, zpb_zip_prefix(&s->file));
@@ -298,7 +298,7 @@ static struct zpb_receive *zpb_new(const struct zcl_command_request *request,
     struct zpb_receive *s =
         request && reply ? zcl_calloc(1, sizeof(*s), command) : NULL;
     if (!s && reply)
-        zcl_package_copy_fail(reply, "ALLOC", false, "receive state",
+        zcl_package_copy_fail(reply, "ALLOC", false, "There is not enough memory to prepare the share file. Try again after closing other apps.",
                               command);
     if (s) {
         s->input = request->input;

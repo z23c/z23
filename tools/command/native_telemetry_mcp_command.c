@@ -121,7 +121,7 @@ static bool tmc_summary_window(const struct zcl_command_request *request,
         !tmc_day_input(request->input, "to", today, &asked, to)) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "BAD_DAY", "validate",
-                               false, false, "from and to must be YYYY-MM-DD days",
+                               false, false, "Enter from and to as dates in YYYY-MM-DD format, such as 2026-12-04.",
                                asked);
         return false;
     }
@@ -132,8 +132,8 @@ static bool tmc_summary_window(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "BAD_RANGE", "validate",
                                false, false,
-                               "to must not precede from and the window may span "
-                               "at most 31 days",
+                               "Choose to on or after from, with "
+                               "at most 31 days including both dates.",
                                window);
         return false;
     }
