@@ -79,7 +79,7 @@ static int wh_report(int v, int nfiles)
 {
     if (v == WH_HOLLOW) {
         fputs("FAIL: check_wire_harness_security_gate found no simnet_wire "
-              "source files — gate is hollow\n", stdout);
+              "source files — nothing could be checked. Run from the repository root and check that the wire harness source files are present.\n", stdout);
         return 1;
     }
     if (v == WH_HITS) {
@@ -87,10 +87,10 @@ static int wh_report(int v, int nfiles)
               stdout);
         fputs("  simnet_wire is pure in-memory transport by design (deterministic,\n",
               stdout);
-        fputs("  no wall-clock, no real sockets). If this is a legitimate need,\n",
+        fputs("  no wall-clock, no real sockets). Move real-network operations\n",
               stdout);
-        fputs("  it does not belong in engine/modules/sim/src/simnet_wire*.c or "
-              "tools/sim/*wire*.\n", stdout);
+        fputs("  to a separate network test outside engine/modules/sim/src/simnet_wire*.c and "
+              "tools/sim/*wire*; keep this harness entirely in memory.\n", stdout);
         return 1;
     }
     printf("OK: check_wire_harness_security_gate — no "

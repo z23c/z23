@@ -451,7 +451,7 @@ static int fsw_report(int nman, int nallowed, char viol[][FSW_KEY], int nv,
         for (i = 0; i < ns; i++)
             printf("  %s\n", stale[i]);
     }
-    fputs("Move writes behind the manifest owner; never baseline new debt.\n",
+    fputs("Route each listed write through the owner named in the manifest; do not add new writers to the baseline. Remove stale baseline rows after fixing or removing their writers.\n",
           stdout);
     return 1;
 }

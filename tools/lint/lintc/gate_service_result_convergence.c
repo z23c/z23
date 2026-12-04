@@ -427,12 +427,12 @@ static const char k_svc_fix_block[] =
     "\nFix options:\n"
     "  1. Migrate the file's legacy bool-returning top-level functions to\n"
     "     struct zcl_result (ZCL_OK / ZCL_ERR).\n"
-    "  2. If the file genuinely owns no fallible service surface, add a\n"
-    "     top-of-file marker '// one-result-type-ok:<tag>' (same marker\n"
-    "     E2 uses) — then remove any stale baseline line for it.\n"
+    "  2. If the file has no service functions that can fail, add a\n"
+    "     top-of-file marker '// one-result-type-ok:<tag>' with a tag\n"
+    "     explaining why — then remove any stale baseline line for it.\n"
     "  3. A newly-baselined file's count may only be recorded at its\n"
     "     CURRENT count (a reviewable line); raising an existing\n"
-    "     baseline entry needs an ADR, not this gate.\n"
+    "     baseline entry needs an architecture decision record (ADR).\n"
     "  4. Remove stale baseline lines for files that are now clean,\n"
     "     marker-exempt, or deleted — %s must only shrink.\n";
 
