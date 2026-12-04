@@ -118,7 +118,7 @@ static struct acp *acp_new(const struct zcl_command_request *request,
 )
 {
     struct acp *p = zcl_calloc(1, sizeof(*p), labels->allocation);
-    if (!p) { (void)acp_fail(reply, "OUT_OF_MEMORY", "Cannot prepare commit progress."); return NULL; }
+    if (!p) { (void)acp_fail(reply, "OUT_OF_MEMORY", "There is not enough memory to show save progress. Close unused applications and try again."); return NULL; }
     p->work = work; p->commit = commit; p->labels = *labels; p->request = *request;
 #ifdef ZCL_TESTING
     if (hooks) p->test_hooks = *hooks;

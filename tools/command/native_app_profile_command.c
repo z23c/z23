@@ -143,7 +143,7 @@ void zcl_native_handle_app_profile_get(const struct zcl_command_request *request
 {
     (void)request; char path[APP_LAUNCH_PATH_MAX]; bool selected = false;
     if (!app_desktop_profile_resolve(path, sizeof(path), &selected, reply)) return;
-    if (!profile_select_result(reply, path, selected)) profile_select_fail(reply, "The app profile cannot be reported.");
+    if (!profile_select_result(reply, path, selected)) profile_select_fail(reply, "The app profile was found, but its details could not be prepared for display. Close unused applications and try again.");
 }
 
 static atomic_uint profile_select_serial;

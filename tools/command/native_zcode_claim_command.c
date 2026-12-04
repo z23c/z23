@@ -136,14 +136,14 @@ static void zclaim_handle_inline(const struct zcl_command_request *request,
     }
     if (!workspace_ready) {
         zclaim_fail(reply, "CREATION_CLAIM_WORKSPACE_CREATE_REFUSED",
-                    "explicit scratch workspace root could not be created");
+                    "The scratch workspace directory could not be created. Check that its parent directory exists and that you have permission to write there, then try again.");
         return;
     }
     if (persist &&
         (!vcs_object_store_init(workspace) ||
          !vcs_object_put_addressed(workspace, root, wire, sizeof(wire)))) {
         zclaim_fail(reply, "CREATION_CLAIM_STORE_REFUSED",
-                    "scratch CAS refused the canonical signed claim");
+                    "The signed claim could not be saved in the scratch workspace's content-addressed store. Check available disk space and workspace permissions, then try again.");
         return;
     }
     zclaim_render(&reply->data, &claim, root, persist,
