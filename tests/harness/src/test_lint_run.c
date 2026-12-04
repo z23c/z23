@@ -1499,9 +1499,47 @@ static int test_lrun_inherited_path(void)
     return failures;
 }
 
+static int test_lrun_bounds(void)
+{
+    struct lr_plan plan;
+    char err[LR_ERR], guard = 'x';
+    char name[LR_NAME + 1];
+    char command[LR_NAME + 16];
+    int failures = 0;
+    TEST_CASE("lint command diagnostic bounds and variable name limits") {
+        ASSERT_EQ(lr_parse_command("true", NULL, &plan, &guard, 0), 1);
+        ASSERT_EQ(guard, 'x');
+        ASSERT_EQ(lr_parse_command("true", NULL, &plan, NULL, 0), 1);
+        ASSERT_EQ(lr_parse_command("true", NULL, &plan, NULL, 1), 1);
+        ASSERT_EQ(lr_parse_command("true", NULL, &plan, &guard, 1), 0);
+        ASSERT_EQ(guard, '\0');
+        ASSERT_EQ(lr_parse_command("|", NULL, &plan, &guard, 1), 1);
+        ASSERT_EQ(guard, '\0');
+        memset(name, 'A', LR_NAME - 1);
+        name[LR_NAME - 1] = '\0';
+        ASSERT_EQ(setenv(name, "sentinel", 1), 0);
+        ASSERT(snprintf(command, sizeof command, "echo $%s", name) > 0);
+        ASSERT_EQ(lr_parse_command(command, NULL, &plan, err, sizeof err), 0);
+        ASSERT(strcmp(plan.steps[0].argv[1], "sentinel") == 0);
+        ASSERT(snprintf(command, sizeof command, "echo ${%s}", name) > 0);
+        ASSERT_EQ(lr_parse_command(command, NULL, &plan, err, sizeof err), 0);
+        ASSERT_EQ(unsetenv(name), 0);
+        name[LR_NAME - 1] = 'A';
+        name[LR_NAME] = '\0';
+        ASSERT(snprintf(command, sizeof command, "echo $%s", name) > 0);
+        ASSERT_EQ(lr_parse_command(command, NULL, &plan, err, sizeof err), 1);
+        ASSERT(strstr(err, "name exceeds the limit") != NULL);
+        ASSERT(snprintf(command, sizeof command, "echo ${%s}", name) > 0);
+        ASSERT_EQ(lr_parse_command(command, NULL, &plan, err, sizeof err), 1);
+        ASSERT(strstr(err, "name exceeds the limit") != NULL);
+    } TEST_END
+    return failures;
+}
+
 int test_lint_run(void)
 {
     int failures = 0;
+    failures += test_lrun_bounds();
     failures += test_lrun_inherited_path();
     failures += test_lrun_fast_names();
     failures += test_lrun_build_jobs();

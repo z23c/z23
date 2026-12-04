@@ -72,6 +72,8 @@ static int expand_var(struct lr_lex *lx)
     }
     while (ident_cont((unsigned char)*s) && n + 1 < sizeof name)
         name[n++] = *s++;
+    if (ident_cont((unsigned char)*s))
+        return lex_fail(lx, "environment variable name exceeds the limit", 0);
     name[n] = '\0';
     if (braced) {
         if (*s != '}')
@@ -296,6 +298,8 @@ int lr_parse_command(const char *cmd, const char *lint_bin,
     char *w = NULL;
     int k;
     memset(plan, 0, sizeof *plan);
+    if (!err || errcap == 0)
+        return 1;
     err[0] = '\0';
     while ((k = next_word(&lx, &w)) != LW_END) {
         if (k == LW_ERR)
