@@ -243,13 +243,13 @@ bool vcs_proof_signature_sign_slhdsa(enum zcl_slhdsa_param param,
 {
     if (!psig_slhdsa_sign_inputs_ok(param, sk, sk_len, ctx, ctx_len,
                                     msg, msg_len, sig, sig_len))
-        LOG_RETURN(false, PSIG_LOG, "SLH-DSA sign: invalid arguments");
+        LOG_RETURN(false, PSIG_LOG, "Cannot sign the proof with SLH-DSA: check the key, context, message and signature buffer against the selected parameter set.");
     enum zcl_slhdsa_status st = zcl_slhdsa_sign(param, sk, sk_len, msg, msg_len,
                                                 ctx, ctx_len, psig_rng_cb, NULL,
                                                 sig, sig_len);
     if (st != ZCL_SLHDSA_OK) {
         memset(sig, 0, sig_len);
-        LOG_RETURN(false, PSIG_LOG, "SLH-DSA sign failed: status=%d", (int)st);
+        LOG_RETURN(false, PSIG_LOG, "Could not sign the proof with SLH-DSA (status=%d); the signature buffer has been cleared. Check the signing status before retrying.", (int)st);
     }
     return true;
 }

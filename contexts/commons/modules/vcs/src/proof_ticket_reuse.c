@@ -315,7 +315,7 @@ static void ptr_conclude(const struct ptr_local *l,
 static bool ptr_refuse(struct vcs_proof_reuse_decision *out, const char *why)
 {
     ptr_set(out, VCS_PROOF_REUSE_REFUSE, why);
-    LOG_RETURN(false, PTR_LOG, "proof reuse refused: %s", why);
+    LOG_RETURN(false, PTR_LOG, "Cannot reuse this proof: %s. Check this reason before retrying; the proof has not been accepted for reuse.", why);
 }
 
 static const char *ptr_policy_why(const struct vcs_proof_reuse_request *q)

@@ -143,7 +143,7 @@ bool vcs_proof_admission_report_line(
     const struct vcs_proof_admission_report *report, char *buf, size_t cap)
 {
     if (!change || !report || !buf || cap == 0 || !change->component_id)
-        LOG_RETURN(false, PAD_LOG, "report line: null argument");
+        LOG_RETURN(false, PAD_LOG, "Cannot format the proof report: provide a change with a component name, a report and a nonempty output buffer.");
     char before[65], after[65];
     zcl_hex_encode(change->contract_root_before, 32, before);
     zcl_hex_encode(change->contract_root_after, 32, after);
@@ -164,7 +164,7 @@ bool vcs_proof_admission_report_line(
                                                VCS_PROOF_FALLBACK_POLICY);
     if (n < 0 || (size_t)n >= cap) {
         buf[0] = 0;
-        LOG_RETURN(false, PAD_LOG, "report line: %zu bytes too small", cap);
+        LOG_RETURN(false, PAD_LOG, "Cannot format the proof report in %zu bytes; retry with a larger output buffer.", cap);
     }
     return true;
 }
