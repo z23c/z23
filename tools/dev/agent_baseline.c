@@ -567,7 +567,7 @@ int zcl_agent_baseline(const char *repo, int argc, char **files)
     int gate;
     int pin;
     if (abl_root(repo, root, sizeof root) != 0) {
-        fputs("agent-baseline: cannot locate the checkout\n", stderr);
+        fputs("agent-baseline: cannot locate the checkout. Use the executable in this checkout's build/bin directory.\n", stderr);
         return 1;
     }
     printf("baseline_schema=zcl.agent_baseline.v1\n");

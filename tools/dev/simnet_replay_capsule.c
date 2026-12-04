@@ -266,12 +266,12 @@ static int sr_go(const char *cap, const char *bin, const char *art)
     struct stat st;
     if (bin == NULL || access(bin, X_OK) != 0) {
         fprintf(stderr,
-                "simnet_replay_capsule: wire_sweep binary not found or not executable: %s\n",
+                "simnet_replay_capsule: wire_sweep binary not found or not executable: %s\nPass the path to a built wire_sweep executable as the second argument.\n",
                 bin != NULL ? bin : "");
         return 2;
     }
     if (cap == NULL || stat(cap, &st) != 0) {
-        fprintf(stderr, "simnet_replay_capsule: no such capsule path: %s\n",
+        fprintf(stderr, "simnet_replay_capsule: no such capsule path: %s\nCheck the path and read permissions, then pass an existing capsule directory or .tape file.\n",
                 cap != NULL ? cap : "");
         return 2;
     }
@@ -279,7 +279,7 @@ static int sr_go(const char *cap, const char *bin, const char *art)
         return sr_dir(cap, bin, art);
     if (S_ISREG(st.st_mode))
         return sr_file(cap, bin, art);
-    fprintf(stderr, "simnet_replay_capsule: %s is neither a directory nor a file\n",
+    fprintf(stderr, "simnet_replay_capsule: %s is neither a directory nor a file\nPass a capsule directory or a regular .tape file.\n",
             cap);
     return 2;
 }

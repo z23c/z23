@@ -14,7 +14,7 @@ int main(int argc, char **argv)
 {
     char root[PATH_MAX];
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "make_help: cannot locate the checkout\n");
+        fprintf(stderr, "make_help: cannot locate the checkout. Use the executable in this checkout's build/bin directory.\n");
         return 1;
     }
     return zcl_make_help(root, argc - 1, argv + 1);
