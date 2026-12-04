@@ -63,10 +63,10 @@ static struct zcl_result offer_request_validate(
 {
     if (!req || !req->filepath || !req->filepath[0])
         return ZCL_ERR(MARKET_OFFER_ERR_ARGS,
-                       "a private content filepath is required");
+                       "Choose the file you want to sell and provide its path.");
     if (req->price_per_mb_zat <= 0)
         return ZCL_ERR(MARKET_OFFER_ERR_PRICE,
-                       "paid offers require a positive price per MB; free files use romseed_register");
+                       "Set a price above zero per MB. To share a file for free, use romseed_register.");
     return ZCL_OK;
 }
 
@@ -101,7 +101,7 @@ static struct zcl_result offer_filename(const char *canonical,
     size_t len = strlen(base);
     if (len == 0 || len > 255)
         return ZCL_ERR(MARKET_OFFER_ERR_CONTENT_INVALID,
-                       "content basename exceeds the signed offer filename limit");
+                       "The file needs a name between 1 and 255 bytes long. Rename it and try again.");
     memcpy(out, base, len + 1);
     return ZCL_OK;
 }

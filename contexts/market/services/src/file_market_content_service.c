@@ -330,10 +330,10 @@ static struct zcl_result market_content_check_offer_manifest(
 {
     if (size_bytes != offer->size_bytes || num_chunks != offer->num_chunks)
         return ZCL_ERR(MARKET_CONTENT_ERR_SIZE,
-                       "content size does not match the signed offer");
+                       "The file size does not match this offer. Choose the original file or create a new offer.");
     if (memcmp(root, offer->root_hash, 32) != 0)
         return ZCL_ERR(MARKET_CONTENT_ERR_ROOT,
-                       "content manifest root does not match the signed offer");
+                       "The file contents do not match this offer. Choose the original file or create a new offer.");
     return ZCL_OK;
 }
 

@@ -45,7 +45,7 @@ static struct zcl_result market_payment_persist(
     struct node_db *ndb, const struct market_payment_claim_record *record)
 {
     if (!db_market_payment_claim_save(ndb, record))
-        return ZCL_ERR(-20, "file-market payment claim persistence failed");
+        return ZCL_ERR(-20, "Could not save the payment record. Check available storage before trying again.");
     return ZCL_OK;
 }
 
@@ -266,7 +266,7 @@ struct zcl_result market_payment_claim_reconcile(
         now_unix <= 0)
         return ZCL_ERR(-1, "payment reconcile requires database, chain, claim id, output, and time");
     if (!db_market_payment_claim_find(ndb, claim_id, out))
-        return ZCL_ERR(-8, "payment claim not found");
+        return ZCL_ERR(-8, "No payment record was found for this ID. Check the payment ID and try again.");
     return market_payment_reconcile_record(
         ndb, main_state, chain_current, wallet_projection_height,
         now_unix, out);
