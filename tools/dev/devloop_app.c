@@ -220,7 +220,7 @@ int zcl_devloop_app_describe(const char *repo_root, const char *app_id)
     size_t n = zcl_devloop_app_describe_json(repo_root, app_id, body,
                                              sizeof(body));
     if (n == 0) {
-        fprintf(stderr, "[devloop] app describe: invalid app or root\n");
+        fprintf(stderr, "[devloop] app describe: could not prepare the app description. Check the app name and checkout path, then retry.\n");
         return 2;
     }
     printf("%s\n", body);
@@ -318,7 +318,7 @@ int zcl_devloop_app_plan(const char *repo_root, const char *app_id,
     size_t n = zcl_devloop_app_plan_json(repo_root, app_id, resource, body,
                                          sizeof(body));
     if (n == 0) {
-        fprintf(stderr, "[devloop] app plan: invalid app, resource, or root\n");
+        fprintf(stderr, "[devloop] app plan: could not prepare the preview. Check the app name, resource name, and checkout path, then retry.\n");
         return 2;
     }
     printf("%s\n", body);
@@ -396,7 +396,7 @@ int zcl_devloop_app_simulate(const char *app_id, uint64_t seed)
     char body[4096];
     size_t n = zcl_devloop_app_simulate_json(app_id, seed, body, sizeof(body));
     if (n == 0) {
-        fprintf(stderr, "[devloop] app simulate: unknown app or invalid seed\n");
+        fprintf(stderr, "[devloop] app simulate: could not prepare the simulation report. Check the app name and simulation seed, then retry.\n");
         return 2;
     }
     printf("%s\n", body);

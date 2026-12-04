@@ -44,7 +44,7 @@ static bool copy_tu(char *dst, size_t cap, const char *v)
         return true;
     }
     dst[0] = '\0';
-    fprintf(stderr, "sem-replay: planner TU field exceeds capacity %zu\n", cap);
+    fprintf(stderr, "sem-replay: a planner source-file field is too long for its %zu-byte buffer. Check the source path and planner response before retrying.\n", cap);
     return false;
 }
 
@@ -185,7 +185,7 @@ static bool append(char **buf, size_t *n, size_t *cap, const char *s)
 {
     size_t l = strlen(s);
     if (*n == SIZE_MAX || l > SIZE_MAX - *n - 1) {
-        fprintf(stderr, "sem-replay: request size overflow\n");
+        fprintf(stderr, "sem-replay: the planner request is too large to represent. Retry with fewer files or shorter paths.\n");
         return false;
     }
     size_t need = *n + l + 1;
@@ -193,7 +193,7 @@ static bool append(char **buf, size_t *n, size_t *cap, const char *s)
         size_t nc = need > SIZE_MAX / 2 ? need : need * 2;
         char *nb = zcl_realloc(*buf, nc, "sem_replay_plan_request");
         if (nb == NULL) {
-            fprintf(stderr, "sem-replay: out of memory building a request\n");
+            fprintf(stderr, "sem-replay: not enough memory to prepare the planner request. Free memory or retry with fewer files.\n");
             return false;
         }
         *buf = nb;
@@ -207,7 +207,7 @@ static bool append(char **buf, size_t *n, size_t *cap, const char *s)
 static bool append_string(char **buf, size_t *n, size_t *cap, const char *s)
 {
     if (!zutf8_validate(s)) {
-        fprintf(stderr, "sem-replay: invalid UTF-8 in request string\n");
+        fprintf(stderr, "sem-replay: request text is not valid UTF-8. Check file paths and facts text for invalid characters, then retry.\n");
         return false;
     }
     bool ok = append(buf, n, cap, "\"");

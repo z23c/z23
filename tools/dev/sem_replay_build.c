@@ -36,7 +36,7 @@ bool sr_epoch_dir(const char *repo, char out[SR_PATH])
     size_t n = 0;
     snprintf(path, sizeof(path), "%s/%s/.current-epoch", repo, SR_TEST_OBJ_ROOT);
     if (!sr_read_file(path, &text, &n)) {
-        fprintf(stderr, "sem-replay: no live test-fast epoch at %s\n", path);
+        fprintf(stderr, "sem-replay: could not read the current test-build record at %s. Check the checkout path and complete a focused test build before retrying.\n", path);
         return false;
     }
     while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r'))
@@ -45,7 +45,7 @@ bool sr_epoch_dir(const char *repo, char out[SR_PATH])
     if (ok)
         snprintf(out, SR_PATH, "%s/epochs/%s", SR_TEST_OBJ_ROOT, text);
     else
-        fprintf(stderr, "sem-replay: %s does not name an epoch\n", path);
+        fprintf(stderr, "sem-replay: %s must contain a 64-character lowercase hexadecimal test-build identifier. Complete a focused test build to refresh the record, then retry.\n", path);
     free(text);
     return ok;
 }
@@ -94,7 +94,7 @@ static bool obj_hash(const char *abs, const struct stat *st,
         return true;
     }
     if (!sr_hash_file(abs, o->hash)) {
-        fprintf(stderr, "sem-replay: cannot hash %s\n", abs);
+        fprintf(stderr, "sem-replay: could not calculate the object-file hash for %s. Check that the file exists and is readable, then retry.\n", abs);
         return false;
     }
     return true;
