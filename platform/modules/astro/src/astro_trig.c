@@ -361,7 +361,18 @@ static struct astro_exact cordic_vector(struct astro_exact x,
         y = ny;
         z = nz;
     }
-    return z;
+    /* A poisoned vector must not leave a plausible angle in z. */
+    return astro_exact_is_valid(&x) && astro_exact_is_valid(&y)
+               ? z : astro_exact_invalid();
+}
+
+/* Restore the signs after first-quadrant vectoring. */
+static struct astro_exact atan2_quadrant(struct astro_exact base, bool x_neg,
+                                         bool y_neg)
+{
+    if (!x_neg)
+        return y_neg ? astro_exact_neg(base) : base;
+    return y_neg ? astro_exact_sub(base, g_pi) : astro_exact_sub(g_pi, base);
 }
 
 struct astro_exact astro_exact_atan2(struct astro_exact y, struct astro_exact x)
@@ -396,7 +407,5 @@ struct astro_exact astro_exact_atan2(struct astro_exact y, struct astro_exact x)
     if (!astro_exact_is_valid(&base))
         return astro_exact_invalid();
 
-    if (!x_neg)
-        return y_neg ? astro_exact_neg(base) : base;
-    return y_neg ? astro_exact_sub(base, g_pi) : astro_exact_sub(g_pi, base);
+    return atan2_quadrant(base, x_neg, y_neg);
 }

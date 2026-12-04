@@ -186,7 +186,7 @@ bool astro_mag_shl(struct astro_mag *r, const struct astro_mag *a, size_t bits)
         *r = out;
         return true;
     }
-    if (astro_mag_bitlen(a) + bits > ASTRO_MAG_BITS) {
+    if (bits > ASTRO_MAG_BITS - astro_mag_bitlen(a)) {
         astro_mag_zero(r);
         return false;
     }
@@ -251,11 +251,8 @@ void astro_mag_shr(struct astro_mag *r, const struct astro_mag *a, size_t bits)
 bool astro_mag_divmod(struct astro_mag *q, struct astro_mag *r,
                       const struct astro_mag *a, const struct astro_mag *b)
 {
-    if (astro_mag_is_zero(b)) {
-        if (q) astro_mag_zero(q);
-        if (r) astro_mag_zero(r);
-        return false;
-    }
+    if (astro_mag_is_zero(b))
+        goto refused;
 
     struct astro_mag quo, rem;
     astro_mag_zero(&quo);
@@ -269,11 +266,8 @@ bool astro_mag_divmod(struct astro_mag *q, struct astro_mag *r,
          * that fit the array the shift cannot fail — but a silently zeroed
          * remainder would be a wrong quotient, so refuse instead of assuming. */
         struct astro_mag shifted;
-        if (!astro_mag_shl(&shifted, &rem, 1)) {
-            if (q) astro_mag_zero(q);
-            if (r) astro_mag_zero(r);
-            return false;
-        }
+        if (!astro_mag_shl(&shifted, &rem, 1))
+            goto refused;
         rem = shifted;
         if ((a->limb[bit / 64u] >> (bit % 64u)) & 1u) {
             if (rem.used == 0)
@@ -295,6 +289,11 @@ bool astro_mag_divmod(struct astro_mag *q, struct astro_mag *r,
     if (q) *q = quo;
     if (r) *r = rem;
     return true;
+
+refused:
+    if (q) astro_mag_zero(q);
+    if (r) astro_mag_zero(r);
+    return false;
 }
 
 /* Single-limb divisor fast path. The series that build the trig tables divide

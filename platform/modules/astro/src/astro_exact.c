@@ -36,17 +36,18 @@ struct astro_exact astro_exact_zero(void)
 
 bool astro_exact_is_valid(const struct astro_exact *a)
 {
-    return a != NULL && a->valid;
+    /* Public structs may carry an untrusted count; never index past limb[]. */
+    return a != NULL && a->valid && a->used <= ASTRO_EXACT_LIMBS;
 }
 
 bool astro_exact_is_zero(const struct astro_exact *a)
 {
-    return a != NULL && a->valid && a->used == 0;
+    return astro_exact_is_valid(a) && a->used == 0;
 }
 
 bool astro_exact_is_negative(const struct astro_exact *a)
 {
-    return a != NULL && a->valid && a->used != 0 && a->negative;
+    return astro_exact_is_valid(a) && a->used != 0 && a->negative;
 }
 
 struct astro_exact astro_exact_from_i64(int64_t v)
@@ -109,10 +110,8 @@ bool astro_exact_identical(const struct astro_exact *a,
 {
     if (a == NULL || b == NULL)
         return false;
-    if (a->valid != b->valid)
-        return false;
-    if (!a->valid)
-        return true; /* every invalid value is the same non-number */
+    if (!astro_exact_is_valid(a) || !astro_exact_is_valid(b))
+        return !astro_exact_is_valid(a) && !astro_exact_is_valid(b);
     if (a->used != b->used || a->negative != b->negative)
         return false;
     for (unsigned i = 0; i < a->used; i++) {
@@ -124,7 +123,7 @@ bool astro_exact_identical(const struct astro_exact *a,
 
 struct astro_exact astro_exact_neg(struct astro_exact a)
 {
-    if (!a.valid)
+    if (!astro_exact_is_valid(&a))
         return astro_exact_invalid();
     if (a.used != 0)
         a.negative = !a.negative;
@@ -133,7 +132,7 @@ struct astro_exact astro_exact_neg(struct astro_exact a)
 
 struct astro_exact astro_exact_abs(struct astro_exact a)
 {
-    if (!a.valid)
+    if (!astro_exact_is_valid(&a))
         return astro_exact_invalid();
     a.negative = false;
     return a;
@@ -144,7 +143,7 @@ struct astro_exact astro_exact_abs(struct astro_exact a)
 static struct astro_exact signed_add(struct astro_exact a, struct astro_exact b,
                                      bool negate_b)
 {
-    if (!a.valid || !b.valid)
+    if (!astro_exact_is_valid(&a) || !astro_exact_is_valid(&b))
         return astro_exact_invalid();
     if (b.used != 0 && negate_b)
         b.negative = !b.negative;
@@ -154,26 +153,20 @@ static struct astro_exact signed_add(struct astro_exact a, struct astro_exact b,
     astro_exact_unpack(&mb, &b);
 
     struct astro_exact out;
+    bool negative = a.negative;
     if (a.negative == b.negative) {
         if (!astro_mag_add(&mr, &ma, &mb))
             return astro_exact_invalid();
-        if (!astro_exact_pack(&out, &mr, a.negative))
-            return astro_exact_invalid();
-        return out;
-    }
-
-    int c = astro_mag_cmp(&ma, &mb);
-    if (c >= 0) {
+    } else if (astro_mag_cmp(&ma, &mb) >= 0) {
         if (!astro_mag_sub(&mr, &ma, &mb))
-            return astro_exact_invalid();
-        if (!astro_exact_pack(&out, &mr, a.negative))
             return astro_exact_invalid();
     } else {
         if (!astro_mag_sub(&mr, &mb, &ma))
             return astro_exact_invalid();
-        if (!astro_exact_pack(&out, &mr, b.negative))
-            return astro_exact_invalid();
+        negative = b.negative;
     }
+    if (!astro_exact_pack(&out, &mr, negative))
+        return astro_exact_invalid();
     return out;
 }
 
@@ -189,7 +182,7 @@ struct astro_exact astro_exact_sub(struct astro_exact a, struct astro_exact b)
 
 struct astro_exact astro_exact_mul(struct astro_exact a, struct astro_exact b)
 {
-    if (!a.valid || !b.valid)
+    if (!astro_exact_is_valid(&a) || !astro_exact_is_valid(&b))
         return astro_exact_invalid();
 
     struct astro_mag ma, mb, mp, mr;
@@ -210,7 +203,7 @@ struct astro_exact astro_exact_mul(struct astro_exact a, struct astro_exact b)
 
 struct astro_exact astro_exact_div(struct astro_exact a, struct astro_exact b)
 {
-    if (!a.valid || !b.valid || b.used == 0)
+    if (!astro_exact_is_valid(&a) || !astro_exact_is_valid(&b) || b.used == 0)
         return astro_exact_invalid();
 
     struct astro_mag ma, mb, shifted, q;
@@ -229,7 +222,7 @@ struct astro_exact astro_exact_div(struct astro_exact a, struct astro_exact b)
 
 struct astro_exact astro_exact_shr(struct astro_exact a, unsigned bits)
 {
-    if (!a.valid)
+    if (!astro_exact_is_valid(&a))
         return astro_exact_invalid();
 
     struct astro_mag ma, mr;
@@ -244,7 +237,7 @@ struct astro_exact astro_exact_shr(struct astro_exact a, unsigned bits)
 
 struct astro_exact astro_exact_sqrt(struct astro_exact a)
 {
-    if (!a.valid || (a.used != 0 && a.negative))
+    if (!astro_exact_is_valid(&a) || (a.used != 0 && a.negative))
         return astro_exact_invalid();
     if (a.used == 0)
         return astro_exact_zero();
@@ -265,7 +258,8 @@ struct astro_exact astro_exact_sqrt(struct astro_exact a)
 
 struct astro_exact astro_exact_mod(struct astro_exact a, struct astro_exact m)
 {
-    if (!a.valid || !m.valid || m.used == 0 || m.negative)
+    if (!astro_exact_is_valid(&a) || !astro_exact_is_valid(&m) ||
+        m.used == 0 || m.negative)
         return astro_exact_invalid();
 
     struct astro_mag ma, mm, rem;
@@ -287,6 +281,24 @@ struct astro_exact astro_exact_mod(struct astro_exact a, struct astro_exact m)
     if (!astro_exact_pack(&out, &comp, false))
         return astro_exact_invalid();
     return out;
+}
+
+/* floor of a negative rounds AWAY from zero when a fraction was dropped. */
+static bool exact_negative_floor(uint64_t mag, bool has_frac, int64_t *out)
+{
+    if (has_frac) {
+        if (mag == UINT64_MAX)
+            return false;
+        mag += 1u;
+    }
+    if (mag > (uint64_t)INT64_MAX + 1u)
+        return false;
+    if (mag == (uint64_t)INT64_MAX + 1u) {
+        *out = INT64_MIN;
+        return true;
+    }
+    *out = -(int64_t)mag;
+    return true;
 }
 
 bool astro_exact_floor_i64(const struct astro_exact *a, int64_t *out)
@@ -316,20 +328,7 @@ bool astro_exact_floor_i64(const struct astro_exact *a, int64_t *out)
         *out = (int64_t)mag;
         return true;
     }
-    /* floor of a negative rounds AWAY from zero when a fraction was dropped. */
-    if (has_frac) {
-        if (mag == UINT64_MAX)
-            return false;
-        mag += 1u;
-    }
-    if (mag > (uint64_t)INT64_MAX + 1u)
-        return false;
-    if (mag == (uint64_t)INT64_MAX + 1u) {
-        *out = INT64_MIN;
-        return true;
-    }
-    *out = -(int64_t)mag;
-    return true;
+    return exact_negative_floor(mag, has_frac, out);
 }
 
 /* Whole part of a magnitude as decimal digits, least significant first.

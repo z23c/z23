@@ -46,7 +46,9 @@
 #include "astro/astro_chart.h"
 #include "astro/astro_exact.h"
 #include "astro/astro_time.h"
+#include "../../../platform/modules/astro/src/astro_priv.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -649,9 +651,105 @@ static void t_chart_matches_an_ephemeris(void)
 
 /* ── entry point ──────────────────────────────────────────────────────── */
 
+static void t_malformed_exact(void)
+{
+    struct astro_exact bad = astro_exact_from_i64(1);
+    bad.used = UINT8_MAX;
+    struct astro_exact one = astro_exact_from_i64(1);
+    CHECK(!astro_exact_is_valid(&bad), "oversized magnitude refused");
+    CHECK(!astro_exact_is_negative(&bad), "malformed sign refused");
+    CHECK(astro_exact_identical(&bad, &bad), "malformed values share invalid identity");
+    CHECK(!astro_exact_identical(&bad, &one), "malformed value differs from valid");
+    CHECK(astro_exact_to_double(&bad) == 0.0, "display refuses oversized count");
+    CHECK(astro_exact_to_double(NULL) == 0.0, "display refuses NULL");
+    struct astro_exact results[] = {
+        astro_exact_neg(bad), astro_exact_abs(bad),
+        astro_exact_add(bad, one), astro_exact_sub(one, bad),
+        astro_exact_mul(one, bad), astro_exact_div(one, bad),
+        astro_exact_shr(bad, 1), astro_exact_sqrt(bad),
+        astro_exact_mod(one, bad), astro_exact_sin(bad),
+        astro_exact_cos(bad), astro_exact_atan2(one, bad),
+    };
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++)
+        CHECK(!astro_exact_is_valid(&results[i]),
+              "operation %zu must propagate malformed input", i);
+    int64_t floor = 42;
+    CHECK(!astro_exact_floor_i64(&bad, &floor) && floor == 42,
+          "malformed floor leaves output untouched");
+}
+
+static void t_format_bounds(void)
+{
+    struct astro_exact value = astro_exact_from_i64(-12);
+    char buf[8] = "keep";
+    CHECK(!astro_exact_format(&value, 0, buf, 0) && strcmp(buf, "keep") == 0,
+          "zero capacity leaves buffer untouched");
+    CHECK(!astro_exact_format(&value, 0, NULL, sizeof(buf)), "NULL buffer refused");
+    CHECK(!astro_exact_format(NULL, 0, buf, sizeof(buf)) && buf[0] == '\0',
+          "NULL input leaves empty output");
+    CHECK(!astro_exact_format(&value, UINT_MAX, buf, sizeof(buf)) && buf[0] == '\0',
+          "excess precision refused before scaling");
+    CHECK(!astro_exact_format(&value, 0, buf, 3) && buf[0] == '\0',
+          "missing terminator capacity refused");
+    CHECK(astro_exact_format(&value, 0, buf, 4) && strcmp(buf, "-12") == 0,
+          "exact fit includes terminator");
+    CHECK(!astro_exact_format(&value, 0, buf, 1) && buf[0] == '\0',
+          "one-byte buffer remains terminated");
+}
+
+static void t_extreme_arithmetic(void)
+{
+    struct astro_mag one, shifted;
+    astro_mag_from_u64(&one, 1);
+    CHECK(!astro_mag_shl(&shifted, &one, SIZE_MAX) && shifted.used == 0,
+          "SIZE_MAX shift refuses without wrapping capacity check");
+    CHECK(astro_mag_shl(&shifted, &one, ASTRO_MAG_BITS - 1),
+          "last representable bit accepted");
+    CHECK(!astro_mag_shl(&shifted, &one, ASTRO_MAG_BITS),
+          "first unrepresentable bit refused");
+    struct astro_exact huge = astro_exact_zero();
+    huge.used = ASTRO_EXACT_LIMBS;
+    for (unsigned i = 0; i < ASTRO_EXACT_LIMBS; i++)
+        huge.limb[i] = UINT64_MAX;
+    struct astro_exact angle = astro_exact_atan2(huge, huge);
+    CHECK(!astro_exact_is_valid(&angle), "vector overflow must poison angle");
+    struct astro_exact min = astro_exact_from_i64(INT64_MIN);
+    int64_t floor = 0;
+    CHECK(astro_exact_floor_i64(&min, &floor) && floor == INT64_MIN,
+          "INT64_MIN magnitude does not overflow");
+    struct astro_exact below = astro_exact_sub(min, astro_exact_ratio(1, 2));
+    CHECK(!astro_exact_floor_i64(&below, &floor) && floor == INT64_MIN,
+          "floor below INT64_MIN refuses without overwriting output");
+}
+
+static void t_ephemeris_arguments(void)
+{
+    struct astro_exact zero = astro_exact_zero();
+    struct astro_exact invalid = astro_exact_invalid();
+    struct astro_polar polar = {zero, zero};
+    CHECK(!astro_earth_heliocentric(zero, NULL), "Earth NULL output refused");
+    CHECK(!astro_planet_heliocentric(ASTRO_BODY_MARS, zero, NULL),
+          "planet NULL output refused");
+    CHECK(!astro_moon_longitude_deg(zero, NULL), "Moon NULL output refused");
+    CHECK(!astro_earth_heliocentric(invalid, &polar), "Earth invalid epoch refused");
+    CHECK(!astro_planet_heliocentric(ASTRO_BODY_MARS, invalid, &polar),
+          "planet invalid epoch refused");
+    CHECK(!astro_moon_longitude_deg(invalid, &zero), "Moon invalid epoch refused");
+    CHECK(astro_exact_is_zero(&polar.longitude_deg) &&
+              astro_exact_is_zero(&polar.radius_au) && astro_exact_is_zero(&zero),
+          "refused epochs leave outputs untouched");
+    CHECK(!astro_planet_heliocentric(ASTRO_BODY_COUNT, zero, &polar),
+          "out-of-range body refused");
+}
+
 int test_astro(void)
 {
     g_failures = 0;
+
+    t_malformed_exact();
+    t_format_bounds();
+    t_extreme_arithmetic();
+    t_ephemeris_arguments();
 
     t_basics();
     t_fail_closed();
