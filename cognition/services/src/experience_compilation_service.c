@@ -125,7 +125,7 @@ static bool experience_store_receipt(
     if (vcs_zcode_work_receipt_serialize(receipt, wire) != VCS_ZCODE_DEV_OK ||
         vcs_zcode_work_receipt_id(receipt, root) != VCS_ZCODE_DEV_OK ||
         !vcs_object_put_addressed(workspace, root, wire, sizeof(wire))) {
-        LOG_ERROR("experience.compile", "receipt CAS write failed");
+        LOG_ERROR("experience.compile", "Could not prepare or save the work receipt; check workspace storage and retry");
         return false;
     }
     uint8_t *loaded = NULL;
@@ -143,7 +143,7 @@ static bool experience_store_receipt(
             VCS_ZCODE_DEV_OK;
     free(loaded);
     if (!ok)
-        LOG_ERROR("experience.compile", "receipt CAS revalidation failed");
+        LOG_ERROR("experience.compile", "The saved work receipt could not be verified; check workspace storage before retrying");
     return ok;
 }
 

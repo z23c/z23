@@ -271,7 +271,7 @@ bool agent_broker_spawn_confined(const struct agent_spawn_request *req,
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
-        LOG_FAIL(BROKER_TAG, "socketpair failed: %s", strerror(errno));
+        LOG_FAIL(BROKER_TAG, "Could not open a local connection for the agent: %s; check system resource limits and retry", strerror(errno));
 
     /* Before the fork, so every byte the child ever sends arrives with the
      * kernel's own statement of which process sent it. SO_PEERCRED on a pair
@@ -281,7 +281,7 @@ bool agent_broker_spawn_confined(const struct agent_spawn_request *req,
                    sizeof(passcred)) != 0) {
         (void)close(sv[0]);
         (void)close(sv[1]);
-        LOG_FAIL(BROKER_TAG, "SO_PASSCRED on the broker end failed: %s",
+        LOG_FAIL(BROKER_TAG, "Could not enable agent identity checks (SO_PASSCRED): %s; check host support before retrying",
                  strerror(errno));
     }
 
@@ -289,7 +289,7 @@ bool agent_broker_spawn_confined(const struct agent_spawn_request *req,
     if (pid < 0) {
         (void)close(sv[0]);
         (void)close(sv[1]);
-        LOG_FAIL(BROKER_TAG, "fork failed: %s", strerror(errno));
+        LOG_FAIL(BROKER_TAG, "Could not start the agent process: %s; check system process limits and retry", strerror(errno));
     }
 
     if (pid == 0) {

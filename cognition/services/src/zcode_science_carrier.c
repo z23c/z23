@@ -222,7 +222,7 @@ struct zcl_result zcode_science_admit(
     enum vcs_blob_result br = vcs_blob_get_from(store, blob_root, wire,
                                                 sizeof(wire), &len);
     if (br == VCS_BLOB_ERR_ABSENT || br == VCS_BLOB_ERR_FETCH)
-        return ZCL_ERR(-1, "science-admit-blob-absent: fetch it first");
+        return ZCL_ERR(-1, "science-admit-blob-absent: Download the science package with zcode package fetch, then retry");
     if (br != VCS_BLOB_OK)
         return ZCL_ERR(-1, "science-admit-blob-read: %s",
                        vcs_blob_result_string(br));
