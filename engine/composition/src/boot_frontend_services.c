@@ -165,14 +165,14 @@ static bool boot_rpc_http_start(void *ctx)
      * only one a private-listeners node keeps. */
     rpc_http_forbid_tls(svc->app_ctx->private_listeners);
     if (!rpc_http_set_tls_bind(svc->app_ctx->p2p_bind_address))
-        LOG_FAIL("rpc_http", "-bind=%s is not a listen address",
+        LOG_FAIL("rpc_http", "Cannot use -bind=%s for RPC connections; set -bind to a local IP address",
                  svc->app_ctx->p2p_bind_address);
     if (!rpc_http_start(svc->rpc_table,
                         (uint16_t)svc->app_ctx->rpc_port,
                         svc->app_ctx->rpc_user,
                         svc->app_ctx->rpc_password,
                         svc->datadir))
-        LOG_FAIL("rpc_http", "front door failed to start on port %d",
+        LOG_FAIL("rpc_http", "Cannot start the RPC server on port %d; check whether another program is using this port",
                  svc->app_ctx->rpc_port);
 
     /* Readiness follows the listening workers: warmup clears only after bind. */

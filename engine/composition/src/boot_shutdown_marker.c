@@ -649,7 +649,7 @@ bool boot_shutdown_marker_quick_check_probe(const char *node_db_path)
 
     if (b.valid && have && boot_shutdown_marker_can_skip(&b, &cur)) {
         atomic_store(&g_quick_check_skipped, true);
-        printf("[boot] quick_check skipped (verified-clean shutdown)\n");
+        printf("[boot] Database check not needed: the database matches the last clean shutdown\n");
         return true;
     }
 
@@ -661,8 +661,8 @@ bool boot_shutdown_marker_quick_check_probe(const char *node_db_path)
      * blocking check and quarantine-rebuild path remain. */
     if (have && cur.present) {
         atomic_store(&g_quick_check_deferred, true);
-        printf("[boot] quick_check deferred to background "
-               "(no verified-clean binding; fail-closed recheck armed)\n");
+        printf("[boot] Checking the database in the background while startup continues "
+               "(a matching clean shutdown could not be confirmed)\n");
         return true;
     }
     return false;
@@ -681,7 +681,7 @@ bool boot_shutdown_marker_consensus_quick_check_probe(
     if (!b.cdb_valid || !node_db_file_identity_read(consensus_db_path, &cur) ||
         !boot_shutdown_marker_can_skip_consensus(&b, &cur))
         return false;
-    printf("[boot] consensus.db quick_check skipped (verified-clean shutdown)\n");
+    printf("[boot] consensus.db check not needed: the database matches the last clean shutdown\n");
     return true;
 }
 

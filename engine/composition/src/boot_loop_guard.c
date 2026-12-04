@@ -153,11 +153,11 @@ void boot_loop_guard_note_shutdown_intent(void)
         LOG_INFO("boot_loop_guard",
                  "exiting on purpose (%s) to restart itself: start "
                  "z23 again with the same options unless a service "
-                 "manager does it", exit_reason);
+                 "manager restarts it automatically", exit_reason);
         fprintf(stderr,
                 "z23: exiting on purpose (%s) to restart itself; "
                 "start z23 again with the same options unless a service "
-                "manager does it\n", exit_reason);
+                "manager restarts it automatically\n", exit_reason);
     }
 }
 
