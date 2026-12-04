@@ -60,16 +60,16 @@ bool db_contact_validate(const struct db_contact *c, struct ar_errors *errors)
     validates_non_negative(errors, c, last_used);
     validates_custom(errors,
         strlen(c->address) <= CONTACT_ADDRESS_MAX,
-        "address", "exceeds max length 255");
+        "address", "is too long; use 255 characters or fewer");
     validates_custom(errors,
         strlen(c->name) <= CONTACT_NAME_MAX,
-        "name", "exceeds max length 63");
+        "name", "is too long; use 63 characters or fewer");
     validates_custom(errors,
         model_string_is_printable(c->address),
-        "address", "contains non-printable characters");
+        "address", "needs printable text; use letters, numbers, spaces, or punctuation");
     validates_custom(errors,
         model_string_is_printable(c->name),
-        "name", "contains non-printable characters");
+        "name", "needs printable text; use letters, numbers, spaces, or punctuation");
     return !ar_errors_any(errors);
 }
 

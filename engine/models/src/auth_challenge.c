@@ -33,14 +33,14 @@ bool db_auth_challenge_validate(const struct db_auth_challenge *c,
     validates_string_present(errors, c->nonce_hex, "nonce_hex");
     validates_string_present(errors, c->address, "address");
     validates_custom(errors, auth_challenge_is_hex(c->nonce_hex),
-        "nonce_hex", "is not a hex string");
+        "nonce_hex", "is not a valid sign-in code; request a new code and try again");
     validates_custom(errors, strlen(c->nonce_hex) <= AUTH_CHALLENGE_NONCE_HEX_MAX,
-        "nonce_hex", "exceeds max length");
+        "nonce_hex", "is too long; request a new sign-in code and try again");
     validates_custom(errors, strlen(c->address) <= AUTH_CHALLENGE_ADDRESS_MAX,
-        "address", "exceeds max length");
+        "address", "is too long; check the sign-in address and try again");
     validates_non_negative(errors, c, issued_at);
     validates_custom(errors, c->expires_at > c->issued_at,
-        "expires_at", "must be after issued_at");
+        "expires_at", "must be later than the sign-in code's creation time; request a new code");
     return !ar_errors_any(errors);
 }
 

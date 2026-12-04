@@ -75,7 +75,7 @@ bool db_peer_validate(const struct db_peer *p, struct ar_errors *errors)
         static const uint8_t z[16] = {0};
         validates_custom(errors,
             memcmp(p->source, z, 16) != 0,
-            "source", "can't be blank when has_source");
+            "source", "is empty; provide the address of the peer that supplied this peer address");
     }
     return !ar_errors_any(errors);
 }
