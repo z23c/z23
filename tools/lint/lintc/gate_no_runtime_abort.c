@@ -338,7 +338,7 @@ static int nra_base_line(char *line, struct nra_baseline *b)
     *sp = '\0';
     int n = atoi(sp + 1);
     if (nra_base_find(b, p))
-        return die("z23-lint: duplicate baseline row: %s\n", p);
+        return die("z23-lint: duplicate baseline row: %s — keep one row per path in the runtime-abort baseline; remove the duplicate and rerun the check.\n", p);
     return nra_base_push(b, p, n);
 }
 

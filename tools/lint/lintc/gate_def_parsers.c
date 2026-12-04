@@ -607,9 +607,9 @@ static int prt_print_disagree(const char *faults)
     if (puts("") == EOF
         || puts("[check_prompt_templates] a prompt template and the declared prompt shape disagree:") == EOF
         || puts(faults) == EOF || puts("") == EOF
-        || puts("  A body under a section nobody emits is never delivered, and a") == EOF
-        || puts("  kind missing a required body is an option nobody can choose.") == EOF
-        || puts("  Neither shows up at run time. Fix the row or the section.") == EOF)
+        || puts("  Template text in an undeclared section will not reach the prompt.") == EOF
+        || puts("  Each template kind also needs text for every required section.") == EOF
+        || puts("  Fix the rows listed above: use a declared section name or add the missing text.") == EOF)
         return die("z23-lint: write failed\n", "");
     return 1;
 }
