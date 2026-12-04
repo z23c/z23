@@ -48,6 +48,7 @@
 #include "net/net.h"
 #include "net/netaddr.h"
 #include "net/onion_stream.h"
+#include "net/onion_v3_address.h"
 #include "net/tor_integration.h"
 #include "platform/time_compat.h"
 #include "services/network_monitor.h"
@@ -56,6 +57,7 @@
 #include "jobs/reducer_frontier.h"
 #include "supervisors/domains.h"
 #include "util/clientversion.h"
+#include "util/cpu_topology.h"
 #include "util/hw_bench.h"
 #include "util/hw_profile.h"
 #include "util/supervisor.h"
@@ -64,6 +66,7 @@
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 
+#include <limits.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -146,7 +149,7 @@ struct mo_raw_peer {
     int64_t  connected_monotonic_us;
     int64_t  last_activity_monotonic_us;
     int64_t  last_send_wall;
-    int64_t  last_recv_wall;
+    bool     has_received;
     int64_t  min_ping_usec_time;
     uint64_t total_headers_delivered;
 };
@@ -225,7 +228,8 @@ static int mo_copy_peers(struct mo_raw_peer *rows, int max, int *truncated)
         r->last_activity_monotonic_us =
             atomic_load(&n->last_activity_monotonic_us);
         r->last_send_wall = n->last_send;
-        r->last_recv_wall = n->last_recv;
+        /* The socket reactor updates recv_bytes under this same lock. */
+        r->has_received = n->recv_bytes > 0;
         r->min_ping_usec_time = n->min_ping_usec_time;
         r->total_headers_delivered = n->total_headers_delivered;
         count++;
@@ -280,8 +284,8 @@ static void mo_fill_chain(struct mesh_obs_self *s)
 static bool mo_our_hash_at(int64_t height, char out[MESH_OBS_HEXHASH])
 {
     out[0] = '\0';
-    if (height < 0)
-        return false;   // raw-return-ok:negative-height-verifies-nothing-not-an-error
+    if (height < 0 || height > INT_MAX)
+        return false;   // raw-return-ok:out-of-range-height-verifies-nothing
     struct main_state *ms = sync_monitor_main_state();
     if (!ms)
         LOG_FAIL("mesh_observation", "our-hash lookup: main state not wired");
@@ -335,21 +339,30 @@ static void mo_fill_listen_stage(struct mesh_obs_self *s)
 
 /* ── self: capability, published to be WEIGHTED, never to gate ──────── */
 
+static int mo_observed_cores(void)
+{
+    if (!cpu_topology_init())
+        return 0;
+    int cores = hw_profile_online_cores();
+    return cores > 0 ? cores : 0;
+}
+
 static void mo_fill_capability(struct mesh_obs_self *s)
 {
     bool known = false;
     bool rot = hw_profile_datadir_rotational(&known);
-    s->cores = hw_profile_online_cores();
-    s->ram_bytes = hw_profile_ram_bytes();
+    s->cores = mo_observed_cores();
+    int64_t ram = hw_profile_ram_bytes();
+    s->ram_bytes = ram > 0 ? ram : 0;
     s->rotational_known = known;
-    s->rotational = rot;
-    /* -1 is published AS -1. On a spinning-disk box the pread probe really
-     * does get truncated out of its budget by a 70 ms fsync, and reporting
-     * that truncation honestly beats pretending 0. */
-    s->fsync_us = hw_bench_fsync_us();
-    s->pread_us = hw_bench_pread_us();
+    s->rotational = known && rot;
+    int64_t fsync_us = hw_bench_fsync_us();
+    int64_t pread_us = hw_bench_pread_us();
+    s->fsync_us = fsync_us >= 0 ? fsync_us : -1;
+    s->pread_us = pread_us >= 0 ? pread_us : -1;
     const char *fp = hw_bench_fingerprint_hex();
-    snprintf(s->hw_fingerprint, sizeof(s->hw_fingerprint), "%s", fp ? fp : "");
+    if (fp && s->cores > 0 && s->ram_bytes > 0)
+        snprintf(s->hw_fingerprint, sizeof(s->hw_fingerprint), "%s", fp);
 }
 
 /* ── self: identity and build facts ─────────────────────────────────── */
@@ -395,6 +408,8 @@ static void mo_fill_self_netsplit(struct mesh_obs_self *s)
      * recomputed. window_blocks == 0 means the fold REFUSED TO JUDGE. */
     struct network_partition_view pv;
     memset(&pv, 0, sizeof(pv));
+    /* The bool is a suspicion verdict. Only the independent arrival
+     * readiness field below describes whether that instrument was sampled. */
     (void)network_monitor_netsplit_suspected(&pv);
     if (pv.arrival.ready) {
         s->implied_hashrate_ratio_milli =
@@ -409,6 +424,18 @@ static void mo_fill_self_netsplit(struct mesh_obs_self *s)
 
 /* ── edges: connection timing and claim verification ────────────────── */
 
+static int64_t mo_elapsed(int64_t then, int64_t now)
+{
+    return then > 0 && now >= then ? now - then : -1;
+}
+
+static int64_t mo_wall_age_us(int64_t then, int64_t now)
+{
+    int64_t seconds = mo_elapsed(then, now);
+    return seconds >= 0 && seconds <= INT64_MAX / 1000000
+        ? seconds * 1000000 : -1;
+}
+
 /* The connection facts of one edge row: stage, ages against both clocks,
  * and the transport classification that follows from them. */
 static void mo_fill_edge_timing(struct mesh_obs_edge *e,
@@ -418,20 +445,19 @@ static void mo_fill_edge_timing(struct mesh_obs_edge *e,
     e->inbound = r->inbound;
     e->stage = mo_stage_of_peer(r->state);
     e->deadline_us = MESH_OBS_HANDSHAKE_DEADLINE_US;
-    e->connected_age_us = r->connected_monotonic_us > 0
-        ? mono_now - r->connected_monotonic_us : 0;
+    e->connected_age_us = mo_elapsed(r->connected_monotonic_us, mono_now);
     e->stage_elapsed_us = e->connected_age_us;
-    e->last_recv_age_us = r->last_activity_monotonic_us > 0
-        ? mono_now - r->last_activity_monotonic_us : -1;
-    e->last_send_age_us = (r->last_send_wall > 0 && now_unix > 0)
-        ? (now_unix - r->last_send_wall) * 1000000 : -1;
-    e->min_ping_us = r->min_ping_usec_time > 0 ? r->min_ping_usec_time : -1;
+    e->last_recv_age_us = r->has_received
+        ? mo_elapsed(r->last_activity_monotonic_us, mono_now) : -1;
+    e->last_send_age_us = mo_wall_age_us(r->last_send_wall, now_unix);
+    e->min_ping_us = r->min_ping_usec_time > 0 && r->min_ping_usec_time < INT64_MAX
+        ? r->min_ping_usec_time : -1;
 
     /* CONFIRMED requires positive evidence: bytes actually arrived from
      * this peer. A spent budget is DEADLINE_EXPIRED and nothing worse —
      * silence is NEVER refusal. Neither yet, and there is simply no
      * observation to report. */
-    if (r->last_activity_monotonic_us > 0)
+    if (r->has_received)
         e->transport = MESH_OBS_CONFIRMED;
     else if (e->connected_age_us > e->deadline_us)
         e->transport = MESH_OBS_DEADLINE;
@@ -454,8 +480,7 @@ static void mo_fill_edge_claim(struct mesh_obs_edge *e,
         e->claimed_height = votes[v].height;
         snprintf(e->claimed_tip_hash_hex, sizeof(e->claimed_tip_hash_hex),
                  "%s", votes[v].hash_hex);
-        e->claim_age_us = votes[v].unix_time > 0
-            ? (now_unix - votes[v].unix_time) * 1000000 : -1;
+        e->claim_age_us = mo_wall_age_us(votes[v].unix_time, now_unix);
         break;
     }
 
@@ -558,9 +583,12 @@ void mesh_observation_sample_once(void)
 
         /* Only an onion is ever published. A clearnet peer's IP literal
          * never enters this record. */
-        if (r->svc.addr.has_torv3)
-            (void)net_addr_to_string(&r->svc.addr, e->peer_onion,
-                                     sizeof(e->peer_onion));
+        if (r->svc.addr.has_torv3 &&
+            !onion_v3_address_from_pubkey(r->svc.addr.torv3, e->peer_onion)) {
+            e->peer_onion[0] = '\0';
+            LOG_WARN("mesh_observation", "peer %u has no usable onion key",
+                     (unsigned)r->peer_id);
+        }
 
         mo_fill_edge_timing(e, r, now_unix, mono_now);
         mo_fill_edge_claim(e, r, votes, nvotes, now_unix);
@@ -568,9 +596,12 @@ void mesh_observation_sample_once(void)
     local.edge_count = nrows;
 
 publish:
-    s->sampled_unix = now_unix;
-    s->sampled_monotonic_us = mono_start;
-    s->sample_elapsed_us = platform_time_monotonic_us() - mono_start;
+    s->sampled_unix = now_unix > 0 ? now_unix : 0;
+    s->sampled_monotonic_us = mono_start > 0 ? mono_start : 0;
+    s->sample_elapsed_us = mo_elapsed(mono_start, platform_time_monotonic_us());
+    if (!s->unavailable_reason[0] && (s->cores == 0 || s->ram_bytes == 0))
+        snprintf(s->unavailable_reason, sizeof(s->unavailable_reason), "%s",
+                 "host_capacity_unavailable");
 
     zcl_mutex_lock(&g_mo.lock);
     g_mo.rec = local;

@@ -24,6 +24,11 @@
 #include "test/test_core.h"
 #include "services/mesh_observation.h"
 #include "json/json.h"
+#include "net/connman.h"
+#include "net/tor_integration.h"
+#include "platform/clock.h"
+#include "services/sync_monitor.h"
+#include "util/hw_bench.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -760,6 +765,322 @@ static int t_sampler_declines_honestly_without_a_connman(void)
     return failures;
 }
 
+void mesh_observation_collect_round_for_test(
+    typeof(tor_integration_fetch_onion) *dispatch);
+void mesh_observation_collect_reset_for_test(void);
+
+static const char mo_offline[] =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+static const char mo_reachable[] =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion";
+static int64_t mo_clock_ns;
+static size_t mo_reply_len;
+static bool mo_reply_late;
+static bool mo_hold_offline;
+static tor_fetch_callback_fn mo_held_reply;
+static void *mo_held_ctx;
+static int mo_fetch_calls;
+
+static int64_t mo_test_monotonic(void *self)
+{
+    (void)self;
+    return mo_clock_ns;
+}
+
+static int64_t mo_test_wall(void *self)
+{
+    (void)self;
+    return INT64_C(1760000000000);
+}
+
+static const clock_iface_t mo_test_clock = {
+    .now_monotonic_ns = mo_test_monotonic,
+    .now_wall_ms = mo_test_wall,
+};
+
+static int mo_fake_fetch(const char *onion, const char *path,
+                         tor_fetch_callback_fn reply, void *ctx, int timeout)
+{
+    (void)path;
+    mo_fetch_calls++;
+    if (strcmp(onion, mo_offline) == 0) {
+        if (!mo_hold_offline)
+            return -1;   // raw-return-ok:fixture-transport-unavailable
+        mo_held_reply = reply;
+        mo_held_ctx = ctx;
+        return 0;
+    }
+    if (mo_reply_late)
+        mo_clock_ns += INT64_C(45000000000);
+    reply(200, (const uint8_t *)g_mo_a, mo_reply_len, ctx);
+    if (mo_hold_offline)
+        mo_clock_ns += (int64_t)timeout * 1000000000;
+    return 0;
+}
+
+static int t_collector_unreachable_peer(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: an unreachable peer leaves healthy coverage")
+    {
+        struct mesh_observation rec;
+        mo_make_record(&rec);
+        mo_reply_len = mo_emit(&rec, g_mo_a, sizeof(g_mo_a));
+        ASSERT(mo_reply_len > 0);
+        ASSERT(mesh_observation_collect_add_target(mo_offline));
+        ASSERT(mesh_observation_collect_add_target(mo_reachable));
+        mo_clock_ns = INT64_C(1000000000);
+        mo_reply_late = false;
+        clock_set_default(&mo_test_clock);
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        clock_reset_default();
+        struct mesh_obs_slot slots[2];
+        int n = mesh_observation_collect_snapshot(slots, 2);
+        mesh_observation_collect_reset_for_test();
+        ASSERT_EQ(n, 2);
+        ASSERT_EQ(slots[1].fetch, MESH_OBS_CONFIRMED);
+        ASSERT(slots[1].parsed);
+        ASSERT_EQ(slots[0].fetch, MESH_OBS_NOT_PROBED);
+        ASSERT(!slots[0].parsed);
+    } TEST_END
+    return failures;
+}
+
+static int t_collector_rejects_late_answer(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: a valid answer at the budget expires")
+    {
+        struct mesh_observation rec;
+        mo_make_record(&rec);
+        mo_reply_len = mo_emit(&rec, g_mo_a, sizeof(g_mo_a));
+        ASSERT(mo_reply_len > 0);
+        ASSERT(mesh_observation_collect_add_target(mo_reachable));
+        ASSERT(mesh_observation_collect_add_target(mo_offline));
+        mo_clock_ns = INT64_C(1000000000);
+        mo_reply_late = true;
+        mo_fetch_calls = 0;
+        clock_set_default(&mo_test_clock);
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        clock_reset_default();
+        struct mesh_obs_slot slot;
+        int n = mesh_observation_collect_snapshot(&slot, 1);
+        mesh_observation_collect_reset_for_test();
+        ASSERT_EQ(n, 1);
+        ASSERT_EQ(slot.fetch, MESH_OBS_DEADLINE);
+        ASSERT(!slot.parsed);
+        ASSERT_EQ(slot.deadline_us, INT64_C(45000) * 1000);
+        ASSERT_EQ(slot.elapsed_us, INT64_C(45000000));
+        ASSERT_EQ(mo_fetch_calls, 1);
+    } TEST_END
+    return failures;
+}
+
+static unsigned mo_clock_reads;
+
+static int64_t mo_regressing_monotonic(void *self)
+{
+    (void)self;
+    static const int64_t samples[] = {
+        1000000000, 1000000000, 45995000000, 45990000000, 46000000000,
+    };
+    unsigned i = mo_clock_reads++;
+    return i < 4 ? samples[i] : samples[4];
+}
+
+static int t_collector_abandons_wait_on_clock_regression(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: a backward clock sample ends the pending wait")
+    {
+        ASSERT(mesh_observation_collect_add_target(mo_offline));
+        mo_hold_offline = true;
+        mo_held_reply = NULL;
+        mo_clock_reads = 0;
+        clock_iface_t clock = mo_test_clock;
+        clock.now_monotonic_ns = mo_regressing_monotonic;
+        clock_set_default(&clock);
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        clock_reset_default();
+        mo_hold_offline = false;
+        bool held = mo_held_reply != NULL;
+        if (held)
+            mo_held_reply(-1, NULL, 0, mo_held_ctx);
+        struct mesh_obs_slot slot;
+        int n = mesh_observation_collect_snapshot(&slot, 1);
+        mesh_observation_collect_reset_for_test();
+        ASSERT(held);
+        ASSERT_EQ(mo_clock_reads, 4);
+        ASSERT_EQ(n, 1);
+        ASSERT_EQ(slot.fetch, MESH_OBS_NOT_PROBED);
+        ASSERT_STR_EQ(slot.refusal, "clock_unavailable");
+        ASSERT_EQ(slot.elapsed_us, -1);
+    } TEST_END
+    return failures;
+}
+
+static int t_collector_timeout_preserves_healthy_peer(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: pending and late callbacks leave healthy coverage")
+    {
+        struct mesh_observation rec;
+        mo_make_record(&rec);
+        mo_reply_len = mo_emit(&rec, g_mo_a, sizeof(g_mo_a));
+        ASSERT(mo_reply_len > 0);
+        ASSERT(mesh_observation_collect_add_target(mo_offline));
+        ASSERT(mesh_observation_collect_add_target(mo_reachable));
+        mo_clock_ns = INT64_C(1000000000);
+        mo_reply_late = false;
+        mo_hold_offline = true;
+        mo_held_reply = NULL;
+        mo_fetch_calls = 0;
+        clock_set_default(&mo_test_clock);
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        /* The first callback is still owned by the transport. A second
+         * round can probe the other peer again with no extra offline request. */
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        bool held = mo_held_reply != NULL;
+        if (held)
+            mo_held_reply(200, (const uint8_t *)g_mo_a, mo_reply_len, mo_held_ctx);
+        clock_reset_default();
+        mo_hold_offline = false;
+        struct mesh_obs_slot slots[2];
+        int n = mesh_observation_collect_snapshot(slots, 2);
+        mesh_observation_collect_reset_for_test();
+        ASSERT(held);
+        ASSERT_EQ(mo_fetch_calls, 3);
+        ASSERT_EQ(n, 2);
+        ASSERT_EQ(slots[0].fetch, MESH_OBS_DEADLINE);
+        ASSERT_EQ(slots[0].elapsed_us, slots[0].deadline_us);
+        ASSERT(!slots[0].parsed);
+        ASSERT_EQ(slots[1].fetch, MESH_OBS_CONFIRMED);
+        ASSERT(slots[1].parsed);
+    } TEST_END
+    return failures;
+}
+
+static int t_collector_bounds_slots_and_response(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: slot and response capacities are enforced")
+    {
+        struct mesh_observation rec;
+        mo_make_record(&rec);
+        size_t len = mo_emit(&rec, g_mo_a, sizeof(g_mo_a));
+        ASSERT(len > 0 && len < MESH_OBS_DOC_MAX);
+        memset(g_mo_a + len, ' ', MESH_OBS_DOC_MAX + 1 - len);
+        ASSERT(mesh_observation_collect_add_target(mo_reachable));
+        mo_clock_ns = INT64_C(1000000000);
+        mo_reply_late = false;
+        mo_reply_len = MESH_OBS_DOC_MAX;
+        clock_set_default(&mo_test_clock);
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        struct mesh_obs_slot slot;
+        int n = mesh_observation_collect_snapshot(&slot, 1);
+        bool limit_accepted = n == 1 && slot.parsed;
+        mo_reply_len++;
+        mesh_observation_collect_round_for_test(mo_fake_fetch);
+        clock_reset_default();
+        n = mesh_observation_collect_snapshot(&slot, 1);
+        char target[57] = {0};
+        bool admitted = true;
+        for (int i = 1; i <= MESH_OBS_SLOTS_MAX; i++) {
+            memset(target, 'c' + i, sizeof(target) - 1);
+            if (mesh_observation_collect_add_target(target) != (i < MESH_OBS_SLOTS_MAX))
+                admitted = false;
+        }
+        bool repeated = mesh_observation_collect_add_target(mo_reachable);
+        static struct mesh_obs_slot bounded[MESH_OBS_SLOTS_MAX + 1];
+        int total = mesh_observation_collect_snapshot(bounded, MESH_OBS_SLOTS_MAX + 1);
+        mesh_observation_collect_reset_for_test();
+        ASSERT(limit_accepted);
+        ASSERT_EQ(n, 1);
+        ASSERT_EQ(slot.fetch, MESH_OBS_REFUSED);
+        ASSERT_STR_EQ(slot.refusal, "document_too_large");
+        ASSERT(!slot.parsed);
+        ASSERT_EQ(slot.rec.self.sampled_unix, 0);
+        ASSERT(admitted && repeated);
+        ASSERT_EQ(total, MESH_OBS_SLOTS_MAX);
+    } TEST_END
+    return failures;
+}
+
+static int t_sampler_distinguishes_unavailable_from_zero(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: unavailable clock differs from measured zero")
+    {
+        struct mesh_observation unavailable, measured;
+        mo_clock_ns = 0;
+        hw_bench_set_measured_for_testing(-1, 0);
+        clock_set_default(&mo_test_clock);
+        mesh_observation_sample_once();
+        bool have_unavailable = mesh_observation_snapshot(&unavailable);
+        mo_clock_ns = INT64_C(1000000000);
+        hw_bench_set_measured_for_testing(0, -1);
+        mesh_observation_sample_once();
+        bool have_measured = mesh_observation_snapshot(&measured);
+        clock_reset_default();
+        hw_bench_reset_for_testing();
+        ASSERT(have_unavailable && have_measured);
+        ASSERT_EQ(unavailable.self.sample_elapsed_us, -1);
+        ASSERT_EQ(measured.self.sample_elapsed_us, 0);
+        ASSERT_EQ(unavailable.self.fsync_us, -1);
+        ASSERT_EQ(unavailable.self.pread_us, 0);
+        ASSERT_EQ(measured.self.fsync_us, 0);
+        ASSERT_EQ(measured.self.pread_us, -1);
+    } TEST_END
+    return failures;
+}
+
+static int t_sampler_requires_received_bytes(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh_observation: a connection timestamp is insufficient receive evidence")
+    {
+        static struct connman cm;
+        struct p2p_node peer = {0};
+        struct p2p_node *nodes[] = { &peer };
+        atomic_store(&peer.state, PEER_CONNECTED);
+        atomic_store(&peer.connected_monotonic_us, 1000000);
+        atomic_store(&peer.last_activity_monotonic_us, 1000000);
+        peer.min_ping_usec_time = INT64_MAX;
+        zcl_mutex_init(&cm.manager.cs_nodes);
+        cm.manager.nodes = nodes;
+        cm.manager.num_nodes = 1;
+        sync_monitor_set_context(&cm, NULL, NULL);
+
+        mo_clock_ns = INT64_C(1000000000);
+        clock_set_default(&mo_test_clock);
+        struct mesh_observation snap = {0};
+        mesh_observation_sample_once();
+        bool have = mesh_observation_snapshot(&snap);
+        struct mesh_obs_edge before = snap.edges[0];
+        int n = snap.edge_count;
+
+        /* Input can land within the very same monotonic microsecond. */
+        peer.recv_bytes = 1;
+        peer.min_ping_usec_time = 100;
+        mesh_observation_sample_once();
+        bool have_received = mesh_observation_snapshot(&snap);
+        struct mesh_obs_edge after = snap.edges[0];
+        clock_reset_default();
+        sync_monitor_clear_connman();
+        zcl_mutex_destroy(&cm.manager.cs_nodes);
+
+        ASSERT(have && have_received);
+        ASSERT_EQ(n, 1);
+        ASSERT_EQ(before.transport, MESH_OBS_NOT_PROBED);
+        ASSERT_EQ(before.last_recv_age_us, -1);
+        ASSERT_EQ(before.min_ping_us, -1);
+        ASSERT_EQ(after.transport, MESH_OBS_CONFIRMED);
+        ASSERT_EQ(after.last_recv_age_us, 0);
+        ASSERT_EQ(after.min_ping_us, 100);
+    } TEST_END
+    return failures;
+}
+
 int test_mesh_observation(void)
 {
     int failures = 0;
@@ -775,5 +1096,12 @@ int test_mesh_observation(void)
     failures += t_unsampled_node_publishes_nothing_usable();
     failures += t_collector_reports_zero_before_it_collects();
     failures += t_sampler_declines_honestly_without_a_connman();
+    failures += t_collector_unreachable_peer();
+    failures += t_collector_rejects_late_answer();
+    failures += t_collector_abandons_wait_on_clock_regression();
+    failures += t_collector_timeout_preserves_healthy_peer();
+    failures += t_collector_bounds_slots_and_response();
+    failures += t_sampler_distinguishes_unavailable_from_zero();
+    failures += t_sampler_requires_received_bytes();
     return failures;
 }

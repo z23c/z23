@@ -7,19 +7,17 @@
  *
  * mesh_observation_collect.c — the READER side's fetcher.
  *
- * It walks a bounded set of onion targets, fetches /observation.json from
- * one of them per round, parses the (UNTRUSTED) document, and files the
- * result into a fixed ring of slots. It reaches no conclusion of its own:
+ * It fetches /observation.json from a fixed set of onion targets and
+ * publishes each outcome in that target's slot. It reaches no conclusion:
  * mesh_observation_compose() does that, and any reader may run it over the
  * same slots and get the same answer.
  *
  * WHY ITS OWN THREAD
  * ------------------
- * An onion fetch is BLOCKING I/O over a rendezvous circuit and can take
- * tens of seconds on a healthy network. Blocking I/O must never sit on the
- * shared tick runner — that is a hang the whole node pays for. So this owns
- * one dedicated thread, does one fetch at a time, one target per round, and
- * sleeps at least MESH_OBS_COLLECT_ROUND_SECS between rounds.
+ * The dedicated collector queues the round's probes without waiting for
+ * individual peers, then processes completed replies against one monotonic
+ * deadline. Tor's callback copies only bounded replies and leaves parsing
+ * to the collector. The shared tick runner never waits for a peer.
  *
  * WHAT A SLOW OR DARK TARGET COSTS
  * --------------------------------
@@ -43,16 +41,15 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
-/* Per-fetch budget, published with every measurement it bounds. Generous on
+/* Shared round budget, published with every measurement it bounds. Generous on
  * purpose: a rendezvous circuit to a seek-bound box is slow, and the only
  * consequence of a slow answer here must be that the answer is late. */
 #define MESH_OBS_FETCH_DEADLINE_SECS 45
+#define MESH_OBS_FETCH_US ((int64_t)MESH_OBS_FETCH_DEADLINE_SECS * 1000000)
 #define MESH_OBS_COLLECT_ROUND_SECS  60
-#define MESH_OBS_TARGETS_MAX         MESH_OBS_SLOTS_MAX
 /* Comfortably larger than one fetch plus one whole sleep round, so the
  * liveness contract can only fire on a genuinely wedged worker — never on a
  * seek-bound box whose peers answer slowly. */
@@ -63,14 +60,25 @@
     ((int64_t)(MESH_OBS_FETCH_DEADLINE_SECS + MESH_OBS_COLLECT_ROUND_SECS) \
      * 10 * 1000 * 1000)
 
+enum mc_probe_state {
+    MC_IDLE, MC_PENDING, MC_READY, MC_ABANDONED,
+};
+
+struct mc_probe {
+    enum mc_probe_state state;
+    int64_t started;
+    int64_t finished;
+    int status;
+    size_t len;
+    bool body_present;
+    uint8_t body[MESH_OBS_DOC_MAX];
+};
+
 static struct {
     zcl_mutex_t lock;                 /* LEAF */
-    bool        lock_ready;
-    char        targets[MESH_OBS_TARGETS_MAX][MESH_OBS_ONION_MAX];
-    int         target_count;
     struct mesh_obs_slot slots[MESH_OBS_SLOTS_MAX];
+    struct mc_probe probes[MESH_OBS_SLOTS_MAX];
     int         slot_count;
-    int         cursor;
 
     _Atomic bool stop_requested;
     _Atomic long long loop_ticks;
@@ -90,7 +98,6 @@ static struct liveness_contract g_mc_contract;
 static void mc_lock_init(void)
 {
     zcl_mutex_init(&g_mc.lock);
-    g_mc.lock_ready = true;
 }
 
 static void mc_ensure_lock(void)
@@ -98,78 +105,45 @@ static void mc_ensure_lock(void)
     pthread_once(&g_mc_once, mc_lock_init);
 }
 
-/* Accepts "<56 base32>" with or without the ".onion" suffix and normalises
- * to the suffixed form, so a target list and a published self.onion always
- * compare equal. */
-static bool mc_normalise_onion(const char *in, char *out, size_t cap)
+/* Accept a 56-character base32 onion with an optional ".onion" suffix. */
+static bool mc_normalise_onion(const char *in, char out[MESH_OBS_ONION_MAX])
 {
-    if (!in || !out)
-        return false;
-    size_t n = strnlen(in, cap);
-    if (n == 0 || n >= cap)
-        return false;
-    char base[MESH_OBS_ONION_MAX];
-    if (n >= sizeof(base))
-        return false;
-    memcpy(base, in, n);
-    base[n] = '\0';
-    const char *suffix = ".onion";
-    size_t sl = strlen(suffix);
-    if (n > sl && strcmp(base + (n - sl), suffix) == 0)
-        base[n - sl] = '\0';
-    size_t bl = strlen(base);
-    if (bl != 56)
-        return false;
-    for (size_t i = 0; i < bl; i++) {
-        char c = base[i];
-        bool lower = (c >= 'a' && c <= 'z');
-        bool digit = (c >= '2' && c <= '7');
-        if (!lower && !digit)
-            return false;
+    if (!in)
+        return false;   // raw-return-ok:input-validation
+    size_t n = strnlen(in, MESH_OBS_ONION_MAX);
+    if (n != 56 && (n != 62 || strcmp(in + 56, ".onion") != 0))
+        return false;   // raw-return-ok:input-validation
+    for (size_t i = 0; i < 56; i++) {
+        char c = in[i];
+        if (!(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7'))
+            return false;   // raw-return-ok:input-validation
     }
-    int w = snprintf(out, cap, "%s%s", base, suffix);
-    return w > 0 && (size_t)w < cap;
+    memcpy(out, in, 56);
+    memcpy(out + 56, ".onion", sizeof(".onion"));
+    return true;
 }
 
 bool mesh_observation_collect_add_target(const char *onion)
 {
-    mc_ensure_lock();
-    char norm[MESH_OBS_ONION_MAX];
-    if (!mc_normalise_onion(onion, norm, sizeof(norm)))
+    char norm[MESH_OBS_ONION_MAX] = {0};
+    if (!mc_normalise_onion(onion, norm))
         return false;   // raw-return-ok:not-a-usable-onion-is-input-validation
 
-    bool added = false;
+    mc_ensure_lock();
     zcl_mutex_lock(&g_mc.lock);
-    bool present = false;
-    for (int i = 0; i < g_mc.target_count; i++)
-        if (strcmp(g_mc.targets[i], norm) == 0)
-            present = true;
-    if (present) {
-        added = true;   /* idempotent, not an error */
-    } else if (g_mc.target_count < MESH_OBS_TARGETS_MAX) {
-        snprintf(g_mc.targets[g_mc.target_count], MESH_OBS_ONION_MAX, "%s",
-                 norm);
-        g_mc.target_count++;
-        added = true;
+    for (int i = 0; i < g_mc.slot_count; i++) {
+        if (strcmp(g_mc.slots[i].onion, norm) == 0) {
+            zcl_mutex_unlock(&g_mc.lock);
+            return true;
+        }
+    }
+    bool added = g_mc.slot_count < MESH_OBS_SLOTS_MAX;
+    if (added) {
+        struct mesh_obs_slot *s = &g_mc.slots[g_mc.slot_count++];
+        memcpy(s->onion, norm, sizeof(s->onion));
     }
     zcl_mutex_unlock(&g_mc.lock);
     return added;
-}
-
-/* Find (or claim) the slot that belongs to this target. The ring is as wide
- * as the target set, so a target never evicts another target's record. */
-static int mc_slot_for(const char *onion)
-{
-    for (int i = 0; i < g_mc.slot_count; i++)
-        if (strcmp(g_mc.slots[i].onion, onion) == 0)
-            return i;
-    if (g_mc.slot_count < MESH_OBS_SLOTS_MAX) {
-        int i = g_mc.slot_count++;
-        memset(&g_mc.slots[i], 0, sizeof(g_mc.slots[i]));
-        snprintf(g_mc.slots[i].onion, MESH_OBS_ONION_MAX, "%s", onion);
-        return i;
-    }
-    return -1;   /* raw-return-ok:ring-full-is-coverage-not-error */
 }
 
 /* Seed targets from the onion peers THIS node is already talking to.
@@ -178,7 +152,7 @@ static int mc_slot_for(const char *onion)
  * anywhere in this path: a node reads observation records from the peers it
  * happens to have, so removing any one of them costs coverage and nothing
  * else. The set is bounded and does not evict, which means a long-lived
- * node keeps the first MESH_OBS_TARGETS_MAX onion peers it ever saw; that
+ * node keeps the first MESH_OBS_SLOTS_MAX onion peers it ever saw; that
  * is a known limitation, not a preference — it is bounded memory, and no
  * target has any standing the others lack. */
 static void mc_seed_from_self(void)
@@ -191,6 +165,7 @@ static void mc_seed_from_self(void)
         n = 0;
     if (n > MESH_OBS_EDGES_MAX)
         n = MESH_OBS_EDGES_MAX;
+    int unadmitted = 0;
     for (int i = 0; i < n; i++) {
         if (!rec.edges[i].peer_onion[0])
             continue;
@@ -199,8 +174,12 @@ static void mc_seed_from_self(void)
         if (rec.self.onion[0] &&
             strcmp(rec.edges[i].peer_onion, rec.self.onion) == 0)
             continue;
-        (void)mesh_observation_collect_add_target(rec.edges[i].peer_onion);
+        if (!mesh_observation_collect_add_target(rec.edges[i].peer_onion))
+            unadmitted++;
     }
+    if (unadmitted > 0)
+        LOG_INFO("mesh_observation", "%d peer targets outside collector coverage",
+                  unadmitted);
 }
 
 /* What one round achieved. Three states, never two: the difference between
@@ -213,98 +192,213 @@ enum mc_round_outcome {
     MC_ROUND_UNFILED,        /* a target was chosen and nothing was filed */
 };
 
-/* Fetch and file exactly one target. */
-static enum mc_round_outcome mc_round(void)
+/* A probe stays reserved even after we stop waiting, until Tor gives back
+ * its callback. A stuck transport can occupy at most one request per slot. */
+static void mc_fetch_done(int status, const uint8_t *body, size_t len, void *ctx)
 {
-    char target[MESH_OBS_ONION_MAX];
-    target[0] = '\0';
-
-    mc_seed_from_self();
-
+    struct mc_probe *p = ctx;
+    int64_t finished = platform_time_monotonic_us();
     zcl_mutex_lock(&g_mc.lock);
-    if (g_mc.target_count > 0) {
-        if (g_mc.cursor >= g_mc.target_count)
-            g_mc.cursor = 0;
-        snprintf(target, sizeof(target), "%s", g_mc.targets[g_mc.cursor]);
-        g_mc.cursor++;
+    if (p->state == MC_ABANDONED) {
+        p->state = MC_IDLE;
+    } else {
+        p->status = status;
+        p->finished = finished;
+        p->len = len;
+        p->body_present = body != NULL;
+        if (status == 200 && body && len > 0 && len <= sizeof(p->body) &&
+            finished >= p->started && finished - p->started < MESH_OBS_FETCH_US)
+            memcpy(p->body, body, len);
+        p->state = MC_READY;
     }
     zcl_mutex_unlock(&g_mc.lock);
+}
 
-    if (!target[0])
-        return MC_ROUND_NO_TARGETS;   // raw-return-ok:no-observed-onion-peer-is-a-state-not-an-error
+typedef typeof(tor_integration_fetch_onion) *mc_dispatch_fn;
 
-    struct onion_fetch_result result;
-    memset(&result, 0, sizeof(result));
-    int64_t started = platform_time_monotonic_us();
-    int rc = tor_integration_fetch_onion_blocking(target, "/observation.json",
-                                                  &result,
-                                                  MESH_OBS_FETCH_DEADLINE_SECS);
-    int64_t elapsed = platform_time_monotonic_us() - started;
+static int mc_dispatch(const char *onion, const char *path,
+                       tor_fetch_callback_fn callback, void *ctx, int timeout)
+{
+    if (!tor_integration_is_enabled())
+        return -1;   // raw-return-ok:the-collector-files-transport-unavailable
+    return tor_integration_fetch_onion(onion, path, callback, ctx, timeout);
+}
 
-    struct mesh_observation parsed;
-    memset(&parsed, 0, sizeof(parsed));
-    char refusal[MESH_OBS_REASON_MAX];
-    refusal[0] = '\0';
-    bool ok = false;
-    if (rc == 0 && result.body && result.body_len > 0)
-        ok = mesh_observation_parse_json((const char *)result.body,
-                                         result.body_len, &parsed, refusal);
-    if (result.body)
-        free(result.body);
+static bool mc_begin(int i, int64_t started, mc_dispatch_fn dispatch, int timeout)
+{
+    struct mc_probe *p = &g_mc.probes[i];
+    zcl_mutex_lock(&g_mc.lock);
+    if (p->state != MC_IDLE) {
+        zcl_mutex_unlock(&g_mc.lock);
+        return false;   // raw-return-ok:callback-still-owns-this-slot
+    }
+    p->started = started;
+    p->state = MC_PENDING;
+    zcl_mutex_unlock(&g_mc.lock);
+    if (dispatch(g_mc.slots[i].onion, "/observation.json", mc_fetch_done, p,
+                 timeout) != 0)
+        mc_fetch_done(-1, NULL, 0, p);
+    return true;
+}
+
+static void mc_set_outcome(struct mesh_obs_slot *s, enum mesh_obs_outcome fetch,
+                           const char *reason)
+{
+    s->fetch = fetch;
+    snprintf(s->refusal, sizeof(s->refusal), "%s", reason);
+}
+
+static void mc_read_response(struct mesh_obs_slot *s, const struct mc_probe *p)
+{
+    if (p->status <= 0) {
+        mc_set_outcome(s, MESH_OBS_NOT_PROBED, "transport_unavailable");
+    } else if (p->status != 200) {
+        mc_set_outcome(s, MESH_OBS_REFUSED, "http_status");
+    } else if (p->len > sizeof(p->body)) {
+        mc_set_outcome(s, MESH_OBS_REFUSED, "document_too_large");
+    } else if (!p->body_present || p->len == 0) {
+        mc_set_outcome(s, MESH_OBS_REFUSED, "empty_body");
+    } else if (mesh_observation_parse_json((const char *)p->body, p->len,
+                                           &s->rec, s->refusal)) {
+        s->parsed = true;
+        s->fetch = MESH_OBS_CONFIRMED;
+    } else if (s->refusal[0]) {
+        s->fetch = MESH_OBS_REFUSED;
+    } else {
+        mc_set_outcome(s, MESH_OBS_NOT_PROBED, "parse_unavailable");
+    }
+}
+
+static int64_t mc_round_now(int64_t *last)
+{
+    if (*last < 0)
+        return *last;
+    int64_t now = platform_time_monotonic_us();
+    /* A backward sample invalidates the remaining budget for this round. */
+    *last = now >= *last ? now : -1;
+    return *last;
+}
+
+static bool mc_finish(int i, int64_t started, int64_t now)
+{
+    bool stop = atomic_load(&g_mc.stop_requested);
+    struct mc_probe *p = &g_mc.probes[i];
+    zcl_mutex_lock(&g_mc.lock);
+    bool ready = p->state == MC_READY;
+    if (!ready && !stop && now >= started && now - started < MESH_OBS_FETCH_US) {
+        zcl_mutex_unlock(&g_mc.lock);
+        return false;   // raw-return-ok:probe-still-pending
+    }
+    if (!ready)
+        p->state = MC_ABANDONED;
+    zcl_mutex_unlock(&g_mc.lock);
+
+    struct mesh_obs_slot slot = {0};
+    memcpy(slot.onion, g_mc.slots[i].onion, sizeof(slot.onion));
+    slot.fetched_unix = platform_time_wall_unix();
+    slot.deadline_us = MESH_OBS_FETCH_US;
+    int64_t finished = ready ? p->finished : now;
+    slot.elapsed_us = finished >= started ? finished - started : -1;
+    if (slot.elapsed_us < 0)
+        mc_set_outcome(&slot, MESH_OBS_NOT_PROBED, "clock_unavailable");
+    else if (slot.elapsed_us >= slot.deadline_us)
+        mc_set_outcome(&slot, MESH_OBS_DEADLINE, "");
+    else if (ready)
+        mc_read_response(&slot, p);
+    else
+        mc_set_outcome(&slot, MESH_OBS_NOT_PROBED, "collection_stopped");
 
     zcl_mutex_lock(&g_mc.lock);
-    int si = mc_slot_for(target);
-    if (si >= 0) {
-        struct mesh_obs_slot *s = &g_mc.slots[si];
-        s->fetched_unix = platform_time_wall_unix();
-        s->elapsed_us   = elapsed;   /* populated on EVERY outcome, so a
-                                      * spent budget and a refusal are never
-                                      * byte-identical */
-        s->deadline_us  = (int64_t)MESH_OBS_FETCH_DEADLINE_SECS * 1000000;
-        s->parsed       = ok;
-        snprintf(s->refusal, sizeof(s->refusal), "%s", ok ? "" : refusal);
-        if (ok) {
-            s->fetch = MESH_OBS_CONFIRMED;   /* bytes arrived and parsed */
-            s->rec = parsed;
-        } else if (refusal[0]) {
-            /* A well-formed HTTP answer carrying a document we can name as
-             * malformed is positive COUNTER-evidence about the document,
-             * not about the box's reachability. */
-            s->fetch = MESH_OBS_REFUSED;
-        } else {
-            /* Nothing usable came back. Silence is never refusal: the
-             * budget ran out, and that is all this says. */
-            s->fetch = MESH_OBS_DEADLINE;
+    g_mc.slots[i] = slot;
+    if (ready)
+        p->state = MC_IDLE;
+    zcl_mutex_unlock(&g_mc.lock);
+    return true;
+}
+
+static int mc_start_round(bool active[MESH_OBS_SLOTS_MAX], int count,
+                          int64_t started, int64_t *last, mc_dispatch_fn dispatch)
+{
+    int pending = 0;
+    for (int i = 0; i < count && !atomic_load(&g_mc.stop_requested); i++) {
+        int64_t now = mc_round_now(last);
+        if (now < started || now - started >= MESH_OBS_FETCH_US)
+            break;
+        int64_t remaining = MESH_OBS_FETCH_US - (now - started);
+        int timeout = (int)((remaining + 999999) / 1000000);
+        active[i] = mc_begin(i, started, dispatch, timeout);
+        pending += active[i];
+    }
+    return pending;
+}
+
+static enum mc_round_outcome mc_round(mc_dispatch_fn dispatch)
+{
+    mc_seed_from_self();
+    zcl_mutex_lock(&g_mc.lock);
+    int count = g_mc.slot_count;
+    zcl_mutex_unlock(&g_mc.lock);
+    if (count == 0)
+        return MC_ROUND_NO_TARGETS;   // raw-return-ok:no-observed-onion-peer
+
+    int64_t started = platform_time_monotonic_us();
+    if (started <= 0) {
+        LOG_WARN("mesh_observation", "collection skipped: monotonic clock unavailable");
+        return MC_ROUND_UNFILED;
+    }
+
+    bool active[MESH_OBS_SLOTS_MAX] = {0};
+    int64_t last = started;
+    int pending = mc_start_round(active, count, started, &last, dispatch);
+    if (pending == 0)
+        return MC_ROUND_UNFILED;
+    while (pending > 0) {
+        for (int i = 0; i < count; i++) {
+            if (active[i] && mc_finish(i, started, mc_round_now(&last))) {
+                active[i] = false;
+                pending--;
+            }
+        }
+        if (pending > 0) {
+            int64_t now = mc_round_now(&last);
+            if (now >= started && now - started < MESH_OBS_FETCH_US) {
+                int64_t left_ms = (MESH_OBS_FETCH_US - (now - started) + 999) / 1000;
+                platform_sleep_ms(left_ms < 20 ? (int)left_ms : 20);
+            }
         }
     }
-    zcl_mutex_unlock(&g_mc.lock);
-    return si >= 0 ? MC_ROUND_FILED : MC_ROUND_UNFILED;
+    return MC_ROUND_FILED;
 }
+
+#ifdef ZCL_TESTING
+void mesh_observation_collect_round_for_test(mc_dispatch_fn dispatch);
+void mesh_observation_collect_reset_for_test(void);
+
+void mesh_observation_collect_round_for_test(mc_dispatch_fn dispatch)
+{
+    mc_ensure_lock();
+    (void)mc_round(dispatch);
+}
+
+/* The fixture completes all outstanding callbacks before resetting. */
+void mesh_observation_collect_reset_for_test(void)
+{
+    zcl_mutex_lock(&g_mc.lock);
+    g_mc.slot_count = 0;
+    memset(g_mc.slots, 0, sizeof(g_mc.slots));
+    memset(g_mc.probes, 0, sizeof(g_mc.probes));
+    zcl_mutex_unlock(&g_mc.lock);
+}
+#endif
 
 int mesh_observation_collect_snapshot(struct mesh_obs_slot *out, size_t max)
 {
     if (!out || max == 0)
         return 0;
     mc_ensure_lock();
-    int n = 0;
     zcl_mutex_lock(&g_mc.lock);
-    /* Every configured target appears, including one never yet fetched:
-     * it reports NOT_PROBED, which is "I did not look" and is neither a
-     * failure nor a pass. */
-    for (int i = 0; i < g_mc.target_count && (size_t)n < max; i++) {
-        int si = -1;
-        for (int j = 0; j < g_mc.slot_count; j++)
-            if (strcmp(g_mc.slots[j].onion, g_mc.targets[i]) == 0)
-                si = j;
-        if (si >= 0) {
-            out[n] = g_mc.slots[si];
-        } else {
-            memset(&out[n], 0, sizeof(out[n]));
-            snprintf(out[n].onion, MESH_OBS_ONION_MAX, "%s", g_mc.targets[i]);
-            out[n].fetch = MESH_OBS_NOT_PROBED;
-        }
-        n++;
-    }
+    int n = (size_t)g_mc.slot_count < max ? g_mc.slot_count : (int)max;
+    memcpy(out, g_mc.slots, (size_t)n * sizeof(*out));
     zcl_mutex_unlock(&g_mc.lock);
     return n;
 }
@@ -372,7 +466,7 @@ static void *mc_thread_fn(void *arg)
     while (!atomic_load(&g_mc.stop_requested)) {
         atomic_fetch_add(&g_mc.loop_ticks, 1);
         mc_heartbeat();
-        enum mc_round_outcome outcome = mc_round();
+        enum mc_round_outcome outcome = mc_round(mc_dispatch);
         mc_heartbeat();
         mc_report_round(outcome);
         for (int slept = 0;
