@@ -157,7 +157,9 @@ bool snapsync_run_write_internal(struct snapshot_sync_service *svc,
     struct db_service *dbsvc = snapsync_db_service(svc);
 
     if (!svc || !svc->ndb || !fn)
-        LOG_FAIL("snapshot_sync", "run_write: null svc, ndb, or fn pointer");
+        LOG_FAIL("snapshot_sync", "Cannot write snapshot data: the sync service, "
+                 "node database, or write callback is missing. "
+                 "Check service initialization before retrying.");
     if (dbsvc)
         return db_service_run_write(dbsvc, fn, ctx);
     return fn(svc->ndb, ctx);

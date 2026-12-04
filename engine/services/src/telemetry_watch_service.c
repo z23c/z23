@@ -153,7 +153,9 @@ static bool twx_sample_source(struct twx_source *src, size_t *published)
     if (!src->fill(src->cur)) {
         atomic_fetch_add(&g_fill_failures, 1);
         LOG_WARN("telemetry_watch",
-                 "sample: provider for domain '%s' did not fill a snapshot",
+                 "Telemetry for '%s' is unavailable because its provider "
+                 "could not collect a sample. Check this service's logs "
+                 "if samples remain unavailable.",
                  src->domain);
         return false;
     }

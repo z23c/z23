@@ -310,8 +310,10 @@ static uint8_t *sbf_download_candidate(const struct sbf_candidate *c,
             have_plan = false;
     }
     if (!have_plan) {
-        LOG_INFO(SBF_SUBSYS, "no peer served a per-chunk plan for candidate "
-                 "%s — abandoning it", stem);
+        LOG_INFO(SBF_SUBSYS, "No peer provided verified download instructions "
+                 "for source bundle %s; skipping this candidate. "
+                 "If the download fails, retry with a peer serving this bundle.",
+                 stem);
         return NULL;
     }
 
