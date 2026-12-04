@@ -2,7 +2,8 @@
  * purpose: the compact outcome projection of `dev land status`. An agent polls
  *          status many times per landing, so the default reply carries only the
  *          newest DLSC_ROWS outcome rows, each reduced to what decides the next
- *          step. `json:true` keeps every machine consumer on the full rows. */
+ *          step. `json:true` requests full outcome rows. Both forms bound
+ *          their row lists by serialized size. */
 
 #ifndef ZCL_NATIVE_DEV_LAND_STATUS_COMPACT_H
 #define ZCL_NATIVE_DEV_LAND_STATUS_COMPACT_H
@@ -24,9 +25,13 @@ size_t dlsc_first(size_t n);
  * for every other state. */
 bool dlsc_push_row(struct json_value *arr, const struct dl_row *r);
 
-/* Add outcomes_omitted (the rows the full form would show beyond the kept
- * ones) and outcomes_full (the command that returns them). */
-bool dlsc_push_notes(struct json_value *data, size_t nrows);
+/* Fit the selected outcome, newest outcome suffix, and newest queued suffix
+ * into the remaining data allowance, retaining oldest-first order within
+ * each suffix. outcome_count includes rows omitted by compact projection. */
+bool dlsc_fit_rows(struct json_value *data, size_t budget,
+                   const struct dl_row *rows, size_t nrows, size_t queued_count,
+                   const struct json_value *outcomes, size_t outcome_count,
+                   bool selected_outcome, bool compact);
 
 /* "Did MY submission land?" The caller names its row by seq (what submit
  * returned), else by tip (full or >= 12 hex prefix of the SUBMITTED commit),
@@ -67,7 +72,8 @@ bool dlsc_hit_is_listed(const struct dlsc_hit *hit, const struct dl_row *r);
 /* Append `mine`, including next_action and available in-flight or outcome evidence. */
 bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit);
 /* The brief reply for a poller that only wants the answer: replaces `data`
- * with {leaf, queued_count, in_flight {seq, phase, elapsed_s}, mine}. The
+ * with {leaf, queued_count, queued_omitted, in_flight {seq, phase, elapsed_s},
+ * mine, incident}. The
  * outcome tail, screen, steer and notes are dropped; ask without brief for
  * them. Leaves `data` untouched and returns false when it cannot encode. */
 bool dlsc_brief_replace(struct json_value *data);

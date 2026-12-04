@@ -1588,6 +1588,205 @@ _test_next:;
     return failures;
 }
 
+enum { DLX_STATUS_QUEUED = 961, DLX_STATUS_OUTCOME_FIRST = 1000,
+       DLX_STATUS_OUTCOME_LAST = 1011 };
+
+static bool dlx_large_status_fixture(void)
+{
+    char dir[1024], path[1100];
+    dlx_landdir(dir, sizeof(dir));
+    int n = snprintf(path, sizeof(path), "%s/queue.jsonl", dir);
+    if (n < 0 || (size_t)n >= sizeof(path) || !dlx_mkdir_p(dir))
+        return false;
+    FILE *file = fopen(path, "w");
+    if (!file) return false;
+    bool ok = true;
+    for (int seq = 1; ok && seq <= DLX_STATUS_QUEUED + 1; seq++)
+        ok = fprintf(file, "{\"seq\":%d,\"state\":\"%s\",\"tip\":\"%040x\","
+                           "\"note\":\"reply budget fixture\",\"attempt\":1,"
+                           "\"worktree\":\"/w/status-fixture\",\"phase\":\"rebase\"}\n",
+                     seq, seq <= DLX_STATUS_QUEUED ? "queued" : "inflight",
+                     (unsigned)seq) > 0;
+    return fclose(file) == 0 && ok;
+}
+
+static bool dlx_large_outcomes_fixture(void)
+{
+    char dir[1024], path[1100], log[8001];
+    dlx_landdir(dir, sizeof(dir));
+    int n = snprintf(path, sizeof(path), "%s/outcomes.jsonl", dir);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return false;
+    /* Each decoded path fits a row. Escaping it again pushes the full tail
+     * past the reply budget even before queued rows are added. */
+    memset(log, '\\', sizeof(log) - 1);
+    log[sizeof(log) - 1] = '\0';
+    FILE *file = fopen(path, "w");
+    if (!file) return false;
+    bool ok = true;
+    for (int seq = DLX_STATUS_OUTCOME_FIRST; ok && seq <= DLX_STATUS_OUTCOME_LAST; seq++)
+        ok = fprintf(file, "{\"seq\":%d,\"state\":\"failed\",\"tip\":\"%040x\","
+                           "\"attempt\":1,\"log_path\":\"%s\"}\n",
+                     seq, (unsigned)seq, log) > 0;
+    return fclose(file) == 0 && ok;
+}
+
+static bool dlx_status_wire(struct json_value *doc, int seq, const char *tip,
+                            bool json, bool poll)
+{
+    struct dlx_call c;
+    char wire[65536];
+    enum zcl_command_exit code;
+    dlx_begin(&c, "status");
+    bool ok = (tip ? json_push_kv_str(&c.input, "tip", tip)
+                   : json_push_kv_int(&c.input, "seq", seq)) &&
+              json_push_kv_bool(&c.input, "json", json) &&
+              json_push_kv_bool(&c.input, "poll", poll);
+    if (ok) {
+        size_t len = zcl_command_registry_execute_json(zcl_command_catalog(),
+            c.request.spec, NULL, &c.input, false, "dev.land.status", NULL,
+            0, 0, NULL, wire, sizeof(wire), &code);
+        ok = len > 0 && len < sizeof(wire) && json_read(doc, wire, len);
+        if (ok && code != ZCL_COMMAND_EXIT_OK)
+            fprintf(stderr, "dev.land.status error: %s\n",
+                    dlx_jstr(json_get(doc, "error"), "code"));
+    }
+    dlx_end(&c);
+    return ok;
+}
+
+static int dlx_large_status_budget(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    TEST("land: status fits the wire budget with 961 queued rows and an older selection") {
+        dlx_isolate("large_status_budget");
+        ASSERT(dlx_large_status_fixture());
+        for (unsigned mode = 0; mode < 3; mode++) {
+            ASSERT(dlx_status_wire(&doc, 1, NULL, mode == 1, mode == 2));
+            ASSERT_STR_EQ(dlx_jstr(&doc, "status"), "passed");
+            ASSERT(json_get_bool(json_get(&doc, "ok")));
+            const struct json_value *data = json_get(&doc, "data");
+            const struct json_value *mine = json_get(data, "mine");
+            ASSERT_EQ(json_get_int(json_get(data, "queued_count")), DLX_STATUS_QUEUED);
+            ASSERT_EQ(json_get_int(json_get(json_get(data, "in_flight"), "seq")),
+                      DLX_STATUS_QUEUED + 1);
+            ASSERT_EQ(json_get_int(json_get(mine, "seq")), 1);
+            ASSERT_STR_EQ(dlx_jstr(mine, "where"), "queued");
+            const struct json_value *queued = json_get(data, "queued");
+            size_t shown = json_size(queued);
+            ASSERT(shown <= DLX_STATUS_QUEUED);
+            int64_t omitted = DLX_STATUS_QUEUED - (int64_t)shown;
+            ASSERT_EQ(json_get_int(json_get(data, "queued_omitted")), omitted);
+            if (mode != 2) {
+                ASSERT(shown > 0 && shown < DLX_STATUS_QUEUED);
+                ASSERT_EQ(json_get_int(json_get(json_at(queued, 0), "seq")), omitted + 1);
+                ASSERT_EQ(json_get_int(json_get(json_at(queued, shown - 1), "seq")),
+                          DLX_STATUS_QUEUED);
+            } else
+                ASSERT(queued == NULL);
+            json_free(&doc);
+        }
+        PASS();
+    }
+_test_next:;
+    json_free(&doc);
+    dlx_restore();
+    return failures;
+}
+
+enum { DLX_STATUS_TRAIN_MEMBERS = 3600, DLX_STATUS_TRAIN_CAP = 64 };
+#define DLX_STATUS_TRAIN_FIRST 1000000000000000000LL
+
+static bool dlx_large_train_fixture(void)
+{
+    char dir[1024], path[1100];
+    dlx_landdir(dir, sizeof(dir));
+    int n = snprintf(path, sizeof(path), "%s/queue.jsonl", dir);
+    if (n < 0 || (size_t)n >= sizeof(path) || !dlx_mkdir_p(dir))
+        return false;
+    FILE *file = fopen(path, "w");
+    if (!file) return false;
+    bool ok = true;
+    /* Each uncapped member takes 20 bytes including its separator. */
+    for (int i = 0; ok && i <= DLX_STATUS_TRAIN_MEMBERS; i++)
+        ok = fprintf(file, "{\"seq\":%lld,\"state\":\"%s\",\"tip\":\"%040x\","
+                           "\"attempt\":1,\"phase\":\"rebase\","
+                           "\"proof_intent\":\"%040x@%040x\"}\n",
+                     DLX_STATUS_TRAIN_FIRST + i, i ? "queued" : "inflight",
+                     (unsigned)i + 1, 1u, 2u) > 0;
+    return fclose(file) == 0 && ok;
+}
+
+static int dlx_large_train_budget(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    TEST("land: status caps oversized train membership within the wire budget") {
+        dlx_isolate("large_train_budget");
+        ASSERT(dlx_large_train_fixture());
+        char tip[41];
+        ASSERT_EQ(snprintf(tip, sizeof(tip), "%040x",
+                           (unsigned)DLX_STATUS_TRAIN_MEMBERS + 1), 40);
+        for (unsigned mode = 0; mode < 3; mode++) {
+            ASSERT(dlx_status_wire(&doc, 0, tip, mode == 1, mode == 2));
+            ASSERT_STR_EQ(dlx_jstr(&doc, "status"), "passed");
+            const struct json_value *data = json_get(&doc, "data");
+            const struct json_value *flight = json_get(data, "in_flight");
+            const struct json_value *members = json_get(flight, "train_members");
+            if (mode != 2) {
+                ASSERT_EQ(json_get_int(json_get(flight, "train_member_count")),
+                          DLX_STATUS_TRAIN_MEMBERS);
+                ASSERT_EQ(json_size(members), DLX_STATUS_TRAIN_CAP);
+                ASSERT_EQ(json_get_int(json_at(members, 0)), DLX_STATUS_TRAIN_FIRST + 1);
+                ASSERT_EQ(json_get_int(json_at(members, DLX_STATUS_TRAIN_CAP - 1)),
+                          DLX_STATUS_TRAIN_FIRST + DLX_STATUS_TRAIN_CAP);
+            } else
+                ASSERT(members == NULL);
+            const struct json_value *mine = json_get(data, "mine");
+            ASSERT_EQ(json_get_int(json_get(mine, "seq")),
+                      DLX_STATUS_TRAIN_FIRST + DLX_STATUS_TRAIN_MEMBERS);
+            ASSERT_STR_EQ(dlx_jstr(mine, "next_action"), "wait_for_train");
+            ASSERT_EQ(json_get_int(json_get(mine, "train_head_seq")), DLX_STATUS_TRAIN_FIRST);
+            json_free(&doc);
+        }
+        PASS();
+    }
+_test_next:;
+    json_free(&doc);
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_large_outcomes_budget(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    TEST("land: full status bounds escaped outcome rows and leads with the selected outcome") {
+        dlx_isolate("large_outcomes_budget");
+        ASSERT(dlx_large_status_fixture() && dlx_large_outcomes_fixture());
+        ASSERT(dlx_status_wire(&doc, DLX_STATUS_OUTCOME_FIRST, NULL, true, false));
+        ASSERT_STR_EQ(dlx_jstr(&doc, "status"), "passed");
+        const struct json_value *data = json_get(&doc, "data");
+        const struct json_value *rows = json_get(data, "outcomes");
+        const struct json_value *mine = json_get(data, "mine");
+        size_t shown = json_size(rows);
+        ASSERT(shown > 1 && shown < 11);
+        ASSERT_EQ(json_get_int(json_get(data, "outcomes_omitted")), 11 - (int64_t)shown);
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "seq")), DLX_STATUS_OUTCOME_FIRST);
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, shown - 1), "seq")),
+                  DLX_STATUS_OUTCOME_LAST);
+        ASSERT_EQ(json_get_int(json_get(mine, "seq")), DLX_STATUS_OUTCOME_FIRST);
+        ASSERT_STR_EQ(dlx_jstr(mine, "where"), "outcome");
+        ASSERT_EQ(json_get_int(json_get(data, "queued_count")), DLX_STATUS_QUEUED);
+        PASS();
+    }
+_test_next:;
+    json_free(&doc);
+    dlx_restore();
+    return failures;
+}
+
 static int dlx_engine_offer_case(void)
 {
     int failures = 0;
@@ -1688,7 +1887,8 @@ int test_dev_land_submit_plan_flow(void)
     }
 _test_next:;
     dlx_restore();
-    return failures + dlx_engine_offer_case() + dlx_attempt_cost_status();
+    return failures + dlx_engine_offer_case() + dlx_attempt_cost_status() +
+           dlx_large_status_budget() + dlx_large_outcomes_budget() + dlx_large_train_budget();
 }
 #endif
 #endif /* !defined(_WIN32) */

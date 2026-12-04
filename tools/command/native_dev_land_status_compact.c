@@ -67,13 +67,110 @@ bool dlsc_push_row(struct json_value *arr, const struct dl_row *r)
     return ok;
 }
 
-bool dlsc_push_notes(struct json_value *data, size_t nrows)
+static bool dlsc_queue_row(struct json_value *item, const struct dl_row *r)
 {
-    return json_push_kv_int(data, "outcomes_omitted",
-                            (int64_t)dlsc_first(nrows)) &&
-           json_push_kv_str(data, "outcomes_full",
-                            "z23-dev dev land status --input='{\"json\":true}' returns every "
-                            "outcome row with signatures and full tips");
+    json_set_object(item);
+    return json_push_kv_int(item, "seq", r->seq) &&
+           json_push_kv_int(item, "priority_seq", r->priority_seq) &&
+           json_push_kv_bool(item, "publication_hold", r->publication_hold) &&
+           json_push_kv_str(item, "tip", r->tip) &&
+           json_push_kv_str(item, "ts", r->ts) &&
+           json_push_kv_int(item, "attempt", r->attempt) &&
+           json_push_kv_str(item, "note", r->note) &&
+           json_push_kv_str(item, "train_intent", r->proof_intent) &&
+           json_push_kv_str(item, "train_commit", r->train_commit) &&
+           json_push_kv_str(item, "phase", r->phase) &&
+           dl_stack_status(item, r->stack_base, r->stack_cuts);
+}
+
+/* The array brackets are already in the base size. */
+static bool dlsc_charge_row(const struct json_value *row, bool comma,
+                             size_t *remaining)
+{
+    size_t bytes = json_write(row, NULL, 0) + (comma ? 1u : 0u);
+    if (bytes > *remaining)
+        return false;
+    *remaining -= bytes;
+    return true;
+}
+
+static bool dlsc_queue_suffix(struct json_value *out, const struct dl_row *rows,
+                              size_t nrows, size_t *remaining)
+{
+    for (size_t i = nrows; i > 0; i--) {
+        if (strcmp(rows[i - 1].state, "queued") != 0)
+            continue;
+        struct json_value row = {0};
+        bool ok = dlsc_queue_row(&row, &rows[i - 1]);
+        bool fits = ok && dlsc_charge_row(&row, json_size(out) > 0, remaining);
+        if (fits)
+            ok = json_push_back(out, &row);
+        json_free(&row);
+        if (!ok)
+            return false;
+        if (!fits)
+            break;
+    }
+    size_t n = json_size(out);
+    for (size_t i = 0; i < n / 2; i++) {
+        struct json_value swap = out->children[i];
+        out->children[i] = out->children[n - 1 - i];
+        out->children[n - 1 - i] = swap;
+    }
+    return true;
+}
+
+static bool dlsc_outcome_suffix(struct json_value *out, const struct json_value *rows,
+                                bool selected, size_t *remaining)
+{
+    size_t n = json_size(rows), first = n;
+    const struct json_value *mine = selected ? json_at(rows, 0) : NULL;
+    if (mine && dlsc_charge_row(mine, false, remaining) && !json_push_back(out, mine))
+        return false;
+    while (first > (mine ? 1u : 0u) &&
+           dlsc_charge_row(json_at(rows, first - 1), first < n || json_size(out) > 0,
+                           remaining))
+        --first;
+    for (size_t i = first; i < n; i++)
+        if (!json_push_back(out, json_at(rows, i)))
+            return false;
+    return true;
+}
+
+static bool dlsc_row_fields(struct json_value *data, size_t queued_count, bool compact)
+{
+    struct json_value empty = {.type = JSON_ARR};
+    return json_push_kv(data, "queued", &empty) &&
+           json_push_kv(data, "outcomes", &empty) &&
+           json_push_kv_int(data, "queued_omitted", (int64_t)queued_count) &&
+           (!compact || json_push_kv_str(data, "outcomes_full",
+                            "z23-dev dev land status --input='{\"json\":true}' requests "
+                            "the full outcome tail with signatures and full tips"));
+}
+
+bool dlsc_fit_rows(struct json_value *data, size_t budget,
+                   const struct dl_row *rows, size_t nrows, size_t queued_count,
+                   const struct json_value *outcomes, size_t outcome_count,
+                   bool selected_outcome, bool compact)
+{
+    if (!dlsc_row_fields(data, queued_count, compact))
+        return false;
+    struct json_value *shown_outcomes = json_get_mut(data, "outcomes");
+    struct json_value *shown_queue = json_get_mut(data, "queued");
+    size_t base = json_write(data, NULL, 0);
+    /* Reserve the counter for up to ten tail rows and one selected row. */
+    size_t counter = sizeof(",\"outcomes_omitted\":11") - 1;
+    if (base > budget || counter > budget - base)
+        return false;
+    size_t remaining = budget - base - counter;
+    if (!dlsc_outcome_suffix(shown_outcomes, outcomes, selected_outcome, &remaining) ||
+        !dlsc_queue_suffix(shown_queue, rows, nrows, &remaining))
+        return false;
+    json_set_int(json_get_mut(data, "queued_omitted"),
+                 (int64_t)(queued_count - json_size(shown_queue)));
+    size_t omitted = outcome_count - json_size(shown_outcomes);
+    return (!compact && !omitted) ||
+           json_push_kv_int(data, "outcomes_omitted", (int64_t)omitted);
 }
 
 /* ── "did MY submission land?" ─────────────────────────────────────────── */
@@ -208,8 +305,8 @@ static const char *dlsc_where_name(enum dlsc_where w)
 static const char *dlsc_where_hint(const struct dlsc_hit *hit, enum dlsc_where w)
 {
     if (w == DLSC_OUTCOME)
-        return "this submission's row is listed first in outcomes; match by "
-               "seq or tip (the submitted commit), never tip_pushed";
+        return "this submission has an outcome; match by seq or tip "
+               "(the submitted commit), never tip_pushed";
     if (w == DLSC_UNKNOWN)
         return hit->bad_tip ? "tip must be at least 12 lowercase hex "
                               "characters of the submitted commit"
@@ -219,21 +316,16 @@ static const char *dlsc_where_hint(const struct dlsc_hit *hit, enum dlsc_where w
 }
 
 static const struct json_value *dlsc_train_member(const struct json_value *data,
-                                                   int64_t seq)
+                                                  const struct dlsc_hit *hit)
 {
     const struct json_value *flight = json_get(data, "in_flight");
-    const struct json_value *members = flight ? json_get(flight, "train_members") : NULL;
     const struct json_value *head = flight ? json_get(flight, "seq") : NULL;
     const struct json_value *phase = flight ? json_get(flight, "phase") : NULL;
-    if (!members || members->type != JSON_ARR || !head || head->type != JSON_INT ||
-        json_get_int(head) <= 0 || !phase || phase->type != JSON_STR)
-        return NULL;
-    for (size_t i = 0; i < json_size(members); i++) {
-        const struct json_value *item = json_at(members, i);
-        if (item && item->type == JSON_INT && json_get_int(item) == seq)
-            return flight;
-    }
-    return NULL;
+    const struct json_value *intent = flight ? json_get(flight, "proof_intent") : NULL;
+    return head && head->type == JSON_INT && json_get_int(head) > 0 &&
+           json_get_int(head) != hit->q_seq && phase && phase->type == JSON_STR &&
+           hit->q_intent[0] && strcmp(json_get_str(intent), hit->q_intent) == 0
+           ? flight : NULL;
 }
 
 /* Optional historical identifiers are facts from this terminal row, not proof. */
@@ -407,7 +499,7 @@ bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
         state = hit->q_state;
     }
     const struct json_value *train = w == DLSC_QUEUED
-                                      ? dlsc_train_member(data, seq) : NULL;
+                                      ? dlsc_train_member(data, hit) : NULL;
     json_init(&obj);
     json_set_object(&obj);
     ok = (seq <= 0 || json_push_kv_int(&obj, "seq", seq)) &&
@@ -450,19 +542,20 @@ static bool dlsc_brief_flight(struct json_value *out, const struct json_value *d
 bool dlsc_brief_replace(struct json_value *data)
 {
     struct json_value out;
-    const struct json_value *queued = json_get(data, "queued");
+    int64_t queued_count = json_get_int(json_get(data, "queued_count"));
     bool ok;
     json_init(&out);
     json_set_object(&out);
     ok = json_push_kv_str(&out, "leaf", "dev.land") &&
-         json_push_kv_int(&out, "queued_count", (int64_t)(queued ? json_size(queued) : 0)) &&
+         json_push_kv_int(&out, "queued_count", queued_count) &&
+         json_push_kv_int(&out, "queued_omitted", queued_count) &&
          dlsc_brief_flight(&out, data) && dlsc_brief_copy(&out, data, "mine") &&
          dlsc_brief_copy(&out, data, "incident");
-    if (ok) {
-        json_free(data);
-        json_init(data);
-        ok = json_copy_checked(data, &out);
+    if (!ok) {
+        json_free(&out);
+        return false;
     }
-    json_free(&out);
-    return ok;
+    json_free(data);
+    *data = out;
+    return true;
 }

@@ -5290,19 +5290,6 @@ static bool dl_steer_push(struct zcl_command_reply *reply,
     return ok;
 }
 
-static bool dl_status_attach_steer(struct zcl_command_reply *reply,
-                                   const struct dl_dirs *d,
-                                   const struct dl_row *rows, size_t nrows,
-                                   int64_t now, char *screen, size_t screen_cap,
-                                   size_t *used, bool want_json)
-{
-    struct dl_steer_view sv;
-    dl_steer_compose(d, rows, nrows, now, &sv);
-    if (!want_json)
-        dl_steer_append_screen(screen, screen_cap, used, &sv);
-    return dl_steer_push(reply, &sv);
-}
-
 static bool dl_publication_signature_verify(const struct dl_row *row);
 static bool dl_publication_receipt_verify(const struct dl_row *row);
 
@@ -5321,56 +5308,13 @@ static void dl_status_verify_train(struct dlsc_hit *hit,
     hit->published_seq = 0;
 }
 
-static bool dl_status_push_result(struct zcl_command_reply *reply,
-                                  const struct json_value *queued,
-                                  const struct json_value *inflight,
-                                  const struct json_value *outcomes,
-                                  bool have_inflight, bool want_json,
-                                  const struct dlmr_suspect *main_red,
-                                  size_t n_red, size_t nlast,
-                                  const char *screen, const struct dlsc_hit *hit,
-                                  const struct dl_row *rows, size_t nrows,
-                                  bool poll)
-{
-    return json_push_kv_str(&reply->data, "leaf", DL_LEAF) &&
-           json_push_kv(&reply->data, "queued", queued) &&
-           (!have_inflight || json_push_kv(&reply->data, "in_flight", inflight)) &&
-           json_push_kv(&reply->data, "outcomes", outcomes) &&
-           dlsc_push_mine(&reply->data, hit) &&
-           (want_json || dlsc_push_notes(&reply->data, nlast)) &&
-           dlmr_push_status(&reply->data, main_red, n_red) &&
-           dlrb_push_status(&reply->data, rows, nrows) &&
-           (want_json || json_push_kv_str(&reply->data, "screen", screen)) &&
-           (!poll || dlsc_brief_replace(&reply->data));
-}
+static bool dl_fence_status(const struct dl_dirs *d, struct zcl_command_reply *reply);
 
 /* ── status ────────────────────────────────────────────────────────────── */
 
 static const char *dl_hold_display(const struct dl_row *r)
 {
     return r->publication_hold ? " publication HELD" : "";
-}
-
-static bool dl_push_queued(struct json_value *arr, const struct dl_row *r)
-{
-    struct json_value item;
-    bool ok;
-    json_init(&item);
-    json_set_object(&item);
-    ok = json_push_kv_int(&item, "seq", r->seq) &&
-         json_push_kv_int(&item, "priority_seq", r->priority_seq) &&
-         json_push_kv_bool(&item, "publication_hold", r->publication_hold) &&
-         json_push_kv_str(&item, "tip", r->tip) &&
-         json_push_kv_str(&item, "ts", r->ts) &&
-         json_push_kv_int(&item, "attempt", r->attempt) &&
-         json_push_kv_str(&item, "note", r->note) &&
-         json_push_kv_str(&item, "train_intent", r->proof_intent) &&
-         json_push_kv_str(&item, "train_commit", r->train_commit) &&
-         json_push_kv_str(&item, "phase", r->phase) &&
-         dl_stack_status(&item, r->stack_base, r->stack_cuts) &&
-         json_push_back(arr, &item);
-    json_free(&item);
-    return ok;
 }
 
 static bool dl_push_proof_action(struct json_value *obj,
@@ -5593,23 +5537,39 @@ static bool dl_status_paths_fit(const struct dl_dirs *d, char *qpath,
     return true;
 }
 
-static bool dl_status_bucket_rows(struct json_value *queued,
-                                  struct json_value *inflight,
-                                  struct dl_row *rows, size_t nrows,
-                                  const char *wt, long long now,
-                                  bool *have_inflight)
+struct dl_status_view {
+    struct dl_row *rows;
+    size_t nrows, nqueued, nlast, noutcomes, nred;
+    bool have_inflight, want_json, poll;
+    struct dlsc_hit hit;
+    struct dl_row last[10];
+    struct dlmr_suspect main_red[DLMR_SUSPECTS_MAX];
+    struct json_value outcomes;
+};
+
+static bool dl_status_bucket_rows(struct dl_status_view *v, struct json_value *data,
+                                  const char *wt, long long now)
 {
-    for (size_t i = 0; i < nrows; i++) {
-        if (strcmp(rows[i].state, "queued") == 0) {
-            if (!dl_push_queued(queued, &rows[i]))
-                return false;
-        } else if (strcmp(rows[i].state, "inflight") == 0 && !*have_inflight) {
-            if (!dl_push_inflight(inflight, &rows[i], wt, now))
-                return false;
-            *have_inflight = true;
-        }
+    const struct dl_row *flight = NULL;
+    for (size_t i = 0; i < v->nrows; i++) {
+        const struct dl_row *row = &v->rows[i];
+        if (strcmp(row->state, "queued") == 0)
+            v->nqueued++;
+        else if (!flight && strcmp(row->state, "inflight") == 0)
+            flight = row;
     }
-    return true;
+    v->have_inflight = flight != NULL;
+    if (!flight)
+        return true;
+    struct json_value inflight = {0};
+    json_set_object(&inflight);
+    bool ok = dl_push_inflight(&inflight, flight, wt, now);
+    if (ok) {
+        dl_train_status(&inflight, v->rows, v->nrows);
+        ok = json_push_kv(data, "in_flight", &inflight);
+    }
+    json_free(&inflight);
+    return ok;
 }
 
 static bool dl_status_push_outcome(struct json_value *outcomes,
@@ -5622,41 +5582,42 @@ static bool dl_status_push_outcome(struct json_value *outcomes,
                               sus, nsus, r->seq, r->tip);
 }
 
-static bool dl_status_collect_outcomes(const char *opath,
-                                       struct dl_row last[10], size_t *nlast,
+static bool dl_status_collect_outcomes(struct dl_status_view *v, const char *opath,
                                        char *read_why, size_t why_cap,
-                                       enum dl_history_result *history_result,
-                                       struct json_value *outcomes,
-                                       bool compact, struct dlsc_hit *hit,
-                                       struct dlmr_suspect sus[DLMR_SUSPECTS_MAX],
-                                       size_t *nsus)
+                                       enum dl_history_result *history_result)
 {
     struct dlmr_window window = {0};
     /* The last ten outcomes, oldest first; the window behind the main-red
      * advisory is folded from the same single pass. */
-    *history_result = dl_outcomes_tail(opath, last, &window, nlast, hit, read_why,
-                                      why_cap);
-    if (*history_result != DL_HISTORY_OK)
-        return false;
-    *nsus = dlmr_suspects(&window, sus, DLMR_SUSPECTS_MAX);
+    *history_result = dl_outcomes_tail(opath, v->last, &window, &v->nlast, &v->hit,
+                                      read_why, why_cap);
+    if (*history_result != DL_HISTORY_OK || v->poll)
+        return *history_result == DL_HISTORY_OK;
+    v->nred = dlmr_suspects(&window, v->main_red, DLMR_SUSPECTS_MAX);
+    bool compact = !v->want_json;
+    bool selected = dlsc_hit_is_listed(&v->hit, &v->hit.o_row);
+    v->noutcomes = v->nlast + (selected ? 1u : 0u);
     /* The caller's own row leads, wherever it sits in the ledger. */
-    if (dlsc_hit_is_listed(hit, &hit->o_row) &&
-        !dl_status_push_outcome(outcomes, &hit->o_row, compact, sus, *nsus))
+    if (selected && !dl_status_push_outcome(&v->outcomes, &v->hit.o_row, compact,
+                                             v->main_red, v->nred))
         return false;
-    for (size_t k = compact ? dlsc_first(*nlast) : 0; k < *nlast; k++)
-        if (!dlsc_hit_is_listed(hit, &last[k]) &&
-            !dl_status_push_outcome(outcomes, &last[k], compact, sus, *nsus))
+    size_t first = compact ? dlsc_first(v->nlast) : 0;
+    for (size_t k = 0; k < v->nlast; k++) {
+        if (dlsc_hit_is_listed(&v->hit, &v->last[k]))
+            v->noutcomes--;
+        else if (k >= first && !dl_status_push_outcome(&v->outcomes, &v->last[k],
+                                                       compact, v->main_red, v->nred))
             return false;
+    }
     return true;
 }
 
-static bool dl_status_screen_header(const struct json_value *queued,
+static bool dl_status_screen_header(size_t nqueued,
                                     bool have_inflight, char *screen,
                                     size_t cap, size_t *used)
 {
     int w = snprintf(screen, cap,
-                     "land: %llu queued, %s\n",
-                     (unsigned long long)queued->num_children,
+                     "land: %zu queued, %s\n", nqueued,
                      have_inflight ? "1 in flight" : "nothing in flight");
     if (w <= 0 || (size_t)w >= cap)
         return false;
@@ -5725,7 +5686,7 @@ static int dl_status_other_line(const struct dl_row *r, char *at, size_t cap)
                     n ? head : "");
 }
 
-static bool dl_status_screen_outcomes(struct dl_row *last, size_t nlast,
+static bool dl_status_screen_outcomes(const struct dl_row *last, size_t nlast,
                                       char *screen, size_t cap, size_t *used)
 {
     for (size_t k = 0; k < nlast; k++) {
@@ -5982,91 +5943,112 @@ static void dl_status_hit_begin(struct dlsc_hit *hit,
         dlsc_hit_queue(hit, &rows[i]);
 }
 
+static size_t dl_status_data_budget(const struct zcl_command_request *req)
+{
+    if (req && req->success_data_budget_provided)
+        return req->success_data_budget;
+    /* Direct handlers lack the registry's envelope measurement. */
+    size_t cap = 65536;
+    if (req && req->budget_bytes && req->budget_bytes < cap)
+        cap = req->budget_bytes;
+    return cap > 1024 ? cap - 1024 : 0;
+}
+
+static bool dl_status_push_screen(struct json_value *data,
+                                  const struct dl_status_view *v, long long now,
+                                  const struct dl_steer_view *steer,
+                                  size_t budget)
+{
+    char screen[16384];
+    size_t used;
+    if (!dl_status_screen_header(v->nqueued, v->have_inflight, screen,
+                                 sizeof(screen), &used))
+        return false;
+    size_t header = used;
+    bool rendered =
+        dl_status_screen_inflight(v->rows, v->nrows, now, screen, sizeof(screen), &used) &&
+        dl_status_screen_queued(v->rows, v->nrows, screen, sizeof(screen), &used) &&
+        dlmr_screen(v->main_red, v->nred, screen, sizeof(screen), &used) &&
+        dl_status_screen_outcomes(v->last, v->nlast, screen, sizeof(screen), &used);
+    if (!rendered)
+        screen[used] = '\0';
+    dl_steer_append_screen(screen, sizeof(screen), &used, steer);
+    struct json_value text = {.type = JSON_STR, .val.s = screen};
+    /* Escaped screen text is secondary to the structured snapshot. */
+    if (json_write(&text, NULL, 0) > budget / 3)
+        screen[header] = '\0';
+    return json_push_kv(data, "screen", &text);
+}
+
+static bool dl_status_push_result(struct zcl_command_reply *reply,
+                                  const struct zcl_command_request *req,
+                                  const struct dl_dirs *d, struct dl_status_view *v,
+                                  long long now)
+{
+    struct json_value *data = &reply->data;
+    size_t budget = dl_status_data_budget(req);
+    struct dl_steer_view steer;
+    dl_steer_compose(d, v->rows, v->nrows, now, &steer);
+    if (!json_push_kv_str(data, "leaf", DL_LEAF) ||
+        !json_push_kv_int(data, "queued_count", (int64_t)v->nqueued) ||
+        !dlsc_push_mine(data, &v->hit) || !dl_steer_push(reply, &steer))
+        return false;
+    if (v->poll && !dlsc_brief_replace(data))
+        return false;
+    if (!dl_status_ancestry(data, d, v->rows, v->nrows, &v->hit, req) ||
+        !dl_fence_status(d, reply))
+        return false;
+    if (v->poll)
+        return json_write(data, NULL, 0) <= budget;
+    return dlmr_push_status(data, v->main_red, v->nred) &&
+           dlrb_push_status(data, v->rows, v->nrows) &&
+           (v->want_json || dl_status_push_screen(data, v, now, &steer, budget)) &&
+           dlsc_fit_rows(data, budget, v->rows, v->nrows, v->nqueued,
+                         &v->outcomes, v->noutcomes,
+                         dlsc_hit_is_listed(&v->hit, &v->hit.o_row), !v->want_json);
+}
+
 static void dl_status(const struct zcl_command_request *req,
                       struct zcl_command_reply *reply)
 {
     struct dl_dirs d;
-    struct dl_row *rows = NULL;
-    struct dl_row last[10];
-    struct dlmr_suspect main_red[DLMR_SUSPECTS_MAX];
-    size_t n_red = 0;
-    size_t nrows = 0, nlast = 0;
-    char qpath[4096 + 32], opath[4096 + 32], screen[16384];
+    struct dl_status_view v = {
+        .want_json = dl_status_wants_json(req), .poll = dl_status_wants_brief(req)
+    };
+    char qpath[4096 + 32], opath[4096 + 32];
     char read_why[128] = {0};
     enum dl_history_result history_result = DL_HISTORY_OK;
-    struct json_value queued, inflight, outcomes;
     long long now = (long long)platform_time_wall_unix();
-    bool want_json = dl_status_wants_json(req);
-    bool want_brief = dl_status_wants_brief(req);
-    bool have_inflight = false;
-    size_t used = 0;
-    struct dlsc_hit hit;
     if (!dl_status_open(req, reply, &d)) return;
     if (!dl_status_paths_fit(&d, qpath, sizeof(qpath), opath,
                              sizeof(opath), reply))
         return;
     char queue_why[128] = {0};
-    if (!dl_load_rows(qpath, &rows, &nrows, queue_why,
+    if (!dl_load_rows(qpath, &v.rows, &v.nrows, queue_why,
                       sizeof(queue_why))) {
         dl_fail(reply, "QUEUE_READ_FAILED", "status",
                 "cannot read the queue file",
                 dl_reason_or_path(queue_why, qpath));
         return;
     }
-    json_init(&queued);
-    json_set_array(&queued);
-    json_init(&inflight);
-    json_set_object(&inflight);
-    json_init(&outcomes);
-    json_set_array(&outcomes);
-    dl_status_hit_begin(&hit, req, rows, nrows);
-    if (!dl_status_bucket_rows(&queued, &inflight, rows, nrows, d.wt, now,
-                               &have_inflight))
-        goto fail;
-    dl_train_status(&inflight, rows, nrows);
-    if (!dl_status_collect_outcomes(opath, last, &nlast, read_why,
-                                    sizeof(read_why), &history_result, &outcomes,
-                                    !want_json, &hit, main_red, &n_red))
-        goto fail;
-    dl_status_verify_train(&hit, rows, nrows);
-    if (!want_json) {
-        if (!dl_status_screen_header(&queued, have_inflight, screen,
-                                     sizeof(screen), &used))
-            goto fail;
-        if (!dl_status_screen_inflight(rows, nrows, now, screen,
-                                       sizeof(screen), &used) ||
-            !dl_status_screen_queued(rows, nrows, screen, sizeof(screen),
-                                     &used) ||
-            !dlmr_screen(main_red, n_red, screen, sizeof(screen), &used) ||
-            !dl_status_screen_outcomes(last, nlast, screen, sizeof(screen),
-                                       &used))
-            goto render_done;
+    json_set_array(&v.outcomes);
+    dl_status_hit_begin(&v.hit, req, v.rows, v.nrows);
+    bool ok = dl_status_bucket_rows(&v, &reply->data, d.wt, now) &&
+              dl_status_collect_outcomes(&v, opath, read_why, sizeof(read_why),
+                                         &history_result);
+    if (ok) {
+        dl_status_verify_train(&v.hit, v.rows, v.nrows);
+        ok = dl_status_push_result(reply, req, &d, &v, now);
     }
-render_done:
-    if (!dl_status_attach_steer(reply, &d, rows, nrows, now, screen, sizeof(screen),
-                                &used, want_json) ||
-        !dl_status_push_result(reply, &queued, &inflight, &outcomes,
-                               have_inflight, want_json, main_red, n_red, nlast, screen, &hit,
-                               rows, nrows, want_brief))
-        goto fail;
-    if (!dl_status_ancestry(&reply->data, &d, rows, nrows, &hit, req))
-        goto fail;
-    free(rows);
-    json_free(&queued);
-    json_free(&inflight);
-    json_free(&outcomes);
+    free(v.rows);
+    json_free(&v.outcomes);
+    if (!ok) {
+        json_set_object(&reply->data);
+        dl_status_read_failure(reply, history_result, read_why, qpath);
+        return;
+    }
     reply->status = ZCL_COMMAND_STATUS_PASSED;
     reply->exit_code = 0;
-    return;
-fail:
-    json_free(&queued);
-    json_free(&inflight);
-    json_free(&outcomes);
-    free(rows);
-    json_free(&reply->data);
-    json_init(&reply->data);
-    json_set_object(&reply->data);
-    dl_status_read_failure(reply, history_result, read_why, qpath);
 }
 
 /* ── step: one scheduler beat, and it never waits ──────────────────────── */
@@ -16689,34 +16671,34 @@ static void dl_attach(const struct zcl_command_request *req,
     }
 }
 
-static void dl_fence_status(struct zcl_command_reply *reply)
+static bool dl_fence_status_fields(struct json_value *info, const struct dl_fence *f)
 {
-    struct dl_dirs d;
-    if (!dl_dirs_resolve(&d, false)) return;
-    struct dl_fence *f = zcl_malloc(sizeof(*f), "dev.land.fence.status");
-    if (!f) return;
-    int rc = dl_fence_read(&d, f);
-    if (rc != 0) {
-        struct json_value info;
-        json_init(&info); json_set_object(&info);
-        (void)json_push_kv_str(&info, "state", rc < 0 ? "unavailable" :
-            f->stage == 2 ? "projected" : f->stage == 1 ? "settlement_pending" : "unknown");
-        if (rc == 1) {
-            (void)json_push_kv_int(&info, "old_seq", f->anchor.seq);
-            (void)json_push_kv_int(&info, "replacement_seq", f->next.seq);
-            (void)json_push_kv_str(&info, "old_head", f->anchor.local);
-            (void)json_push_kv_str(&info, "replacement_head", f->next.local);
-            (void)json_push_kv_str(&info, "historical_git_acceptance",
-                                   strcmp(f->old.state, "landed") == 0 ? "verified" : "unknown");
-            (void)json_push_kv_str(&info, "future_dispatch",
-                                   strcmp(f->old.state, "fenced") == 0 ? "fenced" : "unknown");
-            (void)json_push_kv_str(&info, "observed_main", f->observed);
-            (void)json_push_kv_str(&info, "policy_digest", f->policy);
-        }
-        (void)json_push_kv(&reply->data, "fence", &info);
-        json_free(&info);
-    }
-    free(f);
+    return json_push_kv_int(info, "old_seq", f->anchor.seq) &&
+           json_push_kv_int(info, "replacement_seq", f->next.seq) &&
+           json_push_kv_str(info, "old_head", f->anchor.local) &&
+           json_push_kv_str(info, "replacement_head", f->next.local) &&
+           json_push_kv_str(info, "historical_git_acceptance",
+                            strcmp(f->old.state, "landed") == 0 ? "verified" : "unknown") &&
+           json_push_kv_str(info, "future_dispatch",
+                            strcmp(f->old.state, "fenced") == 0 ? "fenced" : "unknown") &&
+           json_push_kv_str(info, "observed_main", f->observed) &&
+           json_push_kv_str(info, "policy_digest", f->policy);
+}
+
+static bool dl_fence_status(const struct dl_dirs *d, struct zcl_command_reply *reply)
+{
+    struct dl_fence *f = zcl_reply_alloc(reply, sizeof(*f), "dev.land.fence.status");
+    if (!f) return false;
+    int rc = dl_fence_read(d, f);
+    if (rc == 0) return true;
+    struct json_value info = {0};
+    json_set_object(&info);
+    bool ok = json_push_kv_str(&info, "state", rc < 0 ? "unavailable" :
+        f->stage == 2 ? "projected" : f->stage == 1 ? "settlement_pending" : "unknown") &&
+        (rc != 1 || dl_fence_status_fields(&info, f)) &&
+        json_push_kv(&reply->data, "fence", &info);
+    json_free(&info);
+    return ok;
 }
 
 #if !defined(_WIN32)
@@ -17307,7 +17289,6 @@ static void dl_handle(const struct zcl_command_request *request,
     }
     if (strcmp(action, "status") == 0) {
         dl_status(request, reply);
-        dl_fence_status(reply);
         return;
     }
     if (strcmp(action, "step") == 0) {
@@ -17353,7 +17334,6 @@ void zcl_native_handle_dev_land_status(const struct zcl_command_request *request
         return;
     }
     dl_status(request, reply);
-    dl_fence_status(reply);
 }
 
 /* A read leaf must not let an action override reach the mutating handler. */

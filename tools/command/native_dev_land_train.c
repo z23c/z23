@@ -64,7 +64,8 @@
  * dl_train_rebase(). Fenced rows and rows with a predecessor never join.
  *
  * STATUS. status lists each bound queued row's train_intent and
- * train_commit, and the in-flight row's train_members. */
+ * train_commit, and the in-flight row's bounded train_members and total
+ * train_member_count. */
 
 #include "command/native_dev_land_internal.h"
 
@@ -1341,24 +1342,33 @@ void dl_train_status(struct json_value *inflight, const struct dl_row *rows,
                      size_t n)
 {
     const struct dl_row *head = NULL;
-    struct json_value members, item;
-    for (size_t i = 0; i < n && !head; i++)
-        if (strcmp(rows[i].state, "inflight") == 0)
+    enum { TRAIN_STATUS_MEMBERS_MAX = 64 };
+    struct json_value members = {0}, item = {0};
+    size_t count = 0;
+    bool ok = true;
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(rows[i].state, "inflight") == 0) {
             head = &rows[i];
+            break;
+        }
+    }
     if (!head || !head->proof_intent[0])
         return;
-    json_init(&members);
     json_set_array(&members);
     for (size_t i = 0; i < n; i++) {
         if (rows[i].seq == head->seq || strcmp(rows[i].state, "queued") != 0 ||
             strcmp(rows[i].proof_intent, head->proof_intent) != 0)
             continue;
-        json_init(&item);
+        if (count++ >= TRAIN_STATUS_MEMBERS_MAX || !ok)
+            continue;
         json_set_int(&item, rows[i].seq);
-        (void)json_push_back(&members, &item);
-        json_free(&item);
+        ok = json_push_back(&members, &item);
     }
-    if (members.num_children)
-        (void)json_push_kv(inflight, "train_members", &members);
+    if (count)
+        ok = json_push_kv_int(inflight, "train_member_count", (int64_t)count) &&
+             ok && json_push_kv(inflight, "train_members", &members);
+    if (!ok)
+        fprintf(stderr, "dev.land.status: cannot encode train members for row %lld\n",
+                head->seq);
     json_free(&members);
 }
