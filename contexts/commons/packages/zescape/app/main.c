@@ -33,7 +33,8 @@ static int write_output(const void *data, size_t n)
 {
     if (fwrite(data, 1, n, stdout) != n || fputc('\n', stdout) == EOF ||
         fflush(stdout) == EOF) {
-        fprintf(stderr, "zescape: output write failed\n");
+        fprintf(stderr, "zescape: output write failed\n"
+                        "Check that the output destination is writable and has space. If using a pipe, check that the receiving program is still running.\n");
         return 0;
     }
     return 1;

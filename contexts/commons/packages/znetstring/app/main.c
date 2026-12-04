@@ -35,7 +35,8 @@ static uint8_t *read_all(FILE *f, size_t *out_len)
 /* Keep write/flush checks in a small helper rather than the CLI dispatch. */
 static int write_output(const void *bytes, size_t len) {
     if (fwrite(bytes, 1, len, stdout) != len || fflush(stdout) != 0) {
-        fprintf(stderr, "znetstring: write error\n");
+        fprintf(stderr, "znetstring: write error\n"
+                        "The output could not be written. Check that the destination is writable and has space. If using a pipe, check that the receiving program is still running.\n");
         return 1;
     }
     return 0;

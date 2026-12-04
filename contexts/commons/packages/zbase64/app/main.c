@@ -24,7 +24,8 @@ static bool cli_read(FILE *source, unsigned char *buffer, size_t cap, size_t *le
   if (*len == cap && !ferror(source))
     (void)fgetc(source);
   if (ferror(source) || !feof(source)) {
-    fprintf(stderr, "b64: read error or input over 64 MiB bound\n");
+    fprintf(stderr, "b64: read error or input over 64 MiB bound\n"
+                    "Check that the input can be read and is no larger than 64 MiB, then try again.\n");
     return false;
   }
   return true;
