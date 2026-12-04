@@ -102,13 +102,13 @@ static struct zcl_result catalog_check_collisions(
         const struct zcl_app_definition_v1 *prior = &catalog->apps[i];
         if (strcmp(candidate->app_id, prior->app_id) == 0)
             return ZCL_ERR(APP_CATALOG_COLLISION,
-                           "duplicate catalog app id '%s'", candidate->app_id);
+                           "duplicate catalog app id '%s'; give each app a unique id", candidate->app_id);
         for (size_t mount = 0; mount < candidate->mount_count; mount++) {
             for (size_t other = 0; other < prior->mount_count; other++) {
                 if (strcmp(candidate->mounts[mount].path,
                            prior->mounts[other].path) == 0)
                     return ZCL_ERR(APP_CATALOG_COLLISION,
-                                   "catalog web mount collision '%s'",
+                                   "catalog web mount collision '%s'; choose a different web path for one app",
                                    candidate->mounts[mount].path);
             }
         }
@@ -117,7 +117,7 @@ static struct zcl_result catalog_check_collisions(
                 if (strcmp(candidate->topics[topic].name,
                            prior->topics[other].name) == 0)
                     return ZCL_ERR(APP_CATALOG_COLLISION,
-                                   "catalog topic collision '%s'",
+                                   "catalog topic collision '%s'; choose a unique topic name for each app",
                                    candidate->topics[topic].name);
             }
         }

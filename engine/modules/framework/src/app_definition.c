@@ -782,10 +782,10 @@ static struct zcl_result definition_semantic_validate(
     uint64_t caps = definition->required_capabilities;
     if (!compile->app_seen)
         return parser_error(parser, APP_DEF_SEMANTIC,
-                            "missing ZCL_APP directive");
+                            "missing ZCL_APP directive; add the app id, display name, and version to app.def");
     if (caps == 0)
         return parser_error(parser, APP_DEF_SEMANTIC,
-                            "app declares no capabilities");
+                            "app declares no capabilities; add ZCL_APP_CAPABILITY declarations for the features it needs");
 
     struct zcl_result result = definition_check_state(definition, parser, caps);
     if (!result.ok)

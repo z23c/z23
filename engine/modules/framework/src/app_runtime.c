@@ -73,23 +73,23 @@ struct zcl_app_runtime_v1 *zcl_app_runtime_v1_create(
     if (why && why_sz) why[0] = 0;
     if (create_request_invalid(host, allowed_capabilities, build_identity)) {
         (void)runtime_reject(why, why_sz,
-                     "host ABI, capability ceiling, or build identity invalid");
+                     "host ABI, capability ceiling, or build identity invalid; check host compatibility, allowed capabilities, and build identity");
         return NULL;
     }
     if (resident_state_hooks_missing(host, allowed_capabilities)) {
         (void)runtime_reject(why, why_sz,
-                     "resident-state capability lacks host-owned state hooks");
+                     "resident-state capability lacks host-owned state hooks; provide state_open, state_read, and state_write before creating the runtime");
         return NULL;
     }
     struct zcl_app_runtime_v1 *runtime =
         zcl_calloc(1, sizeof(*runtime), "app live-generation runtime");
     if (!runtime) {
-        (void)runtime_reject(why, why_sz, "app runtime allocation failed");
+        (void)runtime_reject(why, why_sz, "app runtime allocation failed; free available memory before retrying");
         return NULL;
     }
     if (pthread_mutex_init(&runtime->lock, NULL) != 0) {
         free(runtime);
-        (void)runtime_reject(why, why_sz, "app runtime lock initialization failed");
+        (void)runtime_reject(why, why_sz, "app runtime lock initialization failed; check host thread resources before retrying");
         return NULL;
     }
     runtime->host = *host;
