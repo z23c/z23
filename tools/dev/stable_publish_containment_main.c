@@ -34,15 +34,15 @@ int main(int argc, char **argv)
     const char *args[64];
     int n;
     if (spc_lint_path(lint, sizeof lint) != 0) {
-        fprintf(stderr, "check-stable-publish-contained: z23-lint not found\n");
+        fprintf(stderr, "check-stable-publish-contained: cannot locate z23-lint beside this executable; run the executable installed in this checkout's build/bin directory.\n");
         return 127;
     }
     n = zcl_stable_publish_exec_args(lint, argc, argv, args, 64);
     if (n < 0) {
-        fprintf(stderr, "check-stable-publish-contained: too many arguments\n");
+        fprintf(stderr, "check-stable-publish-contained: too many arguments; retry with fewer arguments.\n");
         return 2;
     }
     execv(args[0], (char *const *)args);
-    fprintf(stderr, "check-stable-publish-contained: cannot exec %s\n", lint);
+    fprintf(stderr, "check-stable-publish-contained: cannot run %s; check that the file exists and is executable on this host.\n", lint);
     return 127;
 }

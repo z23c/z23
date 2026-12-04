@@ -24,10 +24,14 @@ static void usage(FILE *out)
     fprintf(out,
             "usage: z23-ship-gate schema --repo DIR --prior SHA --candidate SHA"
             " [--accept-one-way VALUE] [--json]\n"
-            "  --accept-one-way VALUE: the raw ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA;"
-            " exactly 1 accepts\n"
-            "  exit: 0 armed, 1 refused, 2 forward-only, 3 prior not a"
-            " commit id, 4 prior not in repo, 5 cannot compare\n");
+            "  Compare persistent schemas to check whether rollback is available.\n"
+            "  --accept-one-way VALUE: pass ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA;"
+            " only 1 accepts a schema change without rollback.\n"
+            "  exit: 0 rollback available, 1 schema change refused,"
+            " 2 accepted without rollback,\n"
+            "        3 prior must be a full lowercase 40-hex commit id,"
+            " 4 prior commit not found in repo, 5 comparison failed.\n"
+            "  For exit 4 or 5, check --repo and that both commits are available.\n");
 }
 
 /* A file name as git wrote it, as a JSON string. */

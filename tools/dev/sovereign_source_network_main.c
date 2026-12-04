@@ -14,13 +14,13 @@ int main(void)
 {
 #if defined(_WIN32)
     fprintf(stderr,
-            "sovereign-source-network-acceptance: unavailable on Windows\n");
+            "sovereign-source-network-acceptance: this check is unavailable on Windows; run it from a supported Unix host.\n");
     return 2;
 #else
     char dir[PATH_MAX];
     if (zcl_dev_script_dir(dir, sizeof dir) != 0) {
         fprintf(stderr,
-                "sovereign-source-network-acceptance: cannot locate tools/dev\n");
+                "sovereign-source-network-acceptance: cannot locate tools/dev; run the executable installed in this checkout's build/bin directory.\n");
         return 2;
     }
     return zcl_sovereign_source_network_launch(dir);
