@@ -68,4 +68,38 @@ enum vcs_seal_result vcs_seal_peek(struct vcs_index *idx,
 
 #define VCS_SEAL_TOKEN_KEY "vcs_unseal_token"
 
+#define VCS_SEAL_PQ_DOMAIN "z23.commons.vcs_seal.pq.v1"
+#define VCS_SEAL_PQ_METADATA_BYTES 228u
+#define VCS_SEAL_PQ_SIGNATURE_BYTES 16224u
+#define VCS_SEAL_PQ_WIRE_BYTES 16452u
+#define VCS_SEAL_PQ_PUBLIC_KEY_BYTES 48u
+#define VCS_SEAL_PQ_SECRET_KEY_BYTES 96u
+
+struct vcs_seal_pq {
+    uint8_t tree_root[32];
+    uint8_t commit_root[32];
+    uint8_t policy_root[32];
+    uint8_t sealer_pk[48];
+    uint64_t sealed_at_unix;
+    uint64_t file_count;
+    uint32_t seal_flags;
+    char seal_label[64];
+};
+
+/* Canonical wire: the fields above in declaration order, integers little
+ * endian, without padding (228 bytes), then a SHAKE-192s envelope signature.
+ * Labels are nonempty [a-z0-9._/-], NUL terminated and zero padded; counts
+ * must be positive. All supplied argument regions must be pairwise disjoint
+ * (including read-only inputs, full out_cap and out_len), with no address
+ * wrap. Failures preserve all caller outputs. Signing self-verifies before
+ * publishing. A NULL verify pin means no external signer restriction.
+ * These functions neither grant unseal authority nor mutate an index. */
+bool vcs_seal_pq_sign(const struct vcs_seal_pq *seal, const uint8_t *sk,
+                      size_t sk_len, uint8_t *out, size_t out_cap,
+                      size_t *out_len);
+bool vcs_seal_pq_verify(const uint8_t *wire, size_t wire_len,
+                        const uint8_t *sealer_pin, struct vcs_seal_pq *out);
+bool vcs_seal_pq_matches_seal(const struct vcs_seal_pq *a,
+                              const struct vcs_seal_pq *b);
+
 #endif /* ZCL_VCS_SEAL_H */

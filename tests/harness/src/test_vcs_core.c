@@ -4167,6 +4167,119 @@ static int t_torn_commit_log(const char *dir)
     return failures;
 }
 
+/* S450 regression begin: also compiled by the isolated sanitizer runner. */
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
+
+static bool seal_pq_random(void *ctx, uint8_t *out, size_t n)
+{
+    (void)ctx;
+    for (size_t i = 0; i < n; ++i) out[i] = (uint8_t)(i + 7);
+    return true;
+}
+
+static int t_seal_pq(void)
+{
+    int failures = 0;
+    struct vcs_seal_pq seal = {.sealed_at_unix = UINT64_MAX,
+        .file_count = 17, .seal_flags = UINT32_MAX, .seal_label = "core/release-450.v1"};
+    memset(seal.tree_root, 1, 32);
+    memset(seal.commit_root, 2, 32);
+    memset(seal.policy_root, 3, 32);
+    uint8_t sk[96], wire[VCS_SEAL_PQ_WIRE_BYTES], saved[sizeof wire];
+    struct vcs_seal_pq decoded = {0}, changed;
+    size_t len = 0;
+    bool keyed = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, seal_pq_random,
+        NULL, seal.sealer_pk, 48, sk, sizeof sk) == ZCL_SLHDSA_OK;
+    VC_CHECK("pq keygen", keyed);
+    bool signed_ok = keyed && vcs_seal_pq_sign(&seal, sk, sizeof sk, wire, sizeof wire, &len);
+    VC_CHECK("pq sign exact wire", signed_ok && len == sizeof wire);
+    if (!signed_ok) { memory_cleanse(sk, sizeof sk); return failures + 1; }
+    memcpy(saved, wire, sizeof wire);
+    VC_CHECK("pq verify pinned", vcs_seal_pq_verify(wire, len, seal.sealer_pk, &decoded));
+    VC_CHECK("pq matches all fields", vcs_seal_pq_matches_seal(&seal, &decoded));
+    VC_CHECK("pq verify unpinned", vcs_seal_pq_verify(wire, len, NULL, &decoded));
+    uint8_t pin[48] = {0};
+    VC_CHECK("pq wrong pin", !vcs_seal_pq_verify(wire, len, pin, &decoded));
+    const size_t offsets[] = {0,32,64,96,144,152,160,164,228,sizeof wire-1};
+    bool rejected = true;
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        wire[offsets[i]] ^= 1;
+        rejected &= !vcs_seal_pq_verify(wire, len, NULL, &decoded);
+        wire[offsets[i]] ^= 1;
+    }
+    VC_CHECK("pq every bound field and signature tamper", rejected);
+    VC_CHECK("pq truncated", !vcs_seal_pq_verify(wire, len-1, NULL, &decoded));
+    VC_CHECK("pq oversized", !vcs_seal_pq_verify(wire, len+1, NULL, &decoded));
+    changed = seal; changed.file_count = 0;
+    VC_CHECK("pq zero files", !vcs_seal_pq_sign(&changed, sk, sizeof sk, wire, len, &len));
+    changed = seal; memset(changed.seal_label, 'a', 64);
+    VC_CHECK("pq unterminated label", !vcs_seal_pq_sign(&changed, sk, sizeof sk, wire, sizeof wire, &len));
+    changed = seal; changed.seal_label[0] = 0;
+    VC_CHECK("pq empty label", !vcs_seal_pq_sign(&changed, sk, sizeof sk, wire, sizeof wire, &len));
+    changed = seal; changed.seal_label[63] = 'x';
+    VC_CHECK("pq label padding", !vcs_seal_pq_sign(&changed, sk, sizeof sk, wire, sizeof wire, &len));
+    changed = seal; changed.seal_label[0] = 'A';
+    VC_CHECK("pq label alphabet", !vcs_seal_pq_sign(&changed, sk, sizeof sk, wire, sizeof wire, &len));
+    VC_CHECK("pq short output", !vcs_seal_pq_sign(&seal, sk, sizeof sk, wire, sizeof wire-1, &len));
+    VC_CHECK("pq wrong key length", !vcs_seal_pq_sign(&seal, sk, sizeof sk-1, wire, sizeof wire, &len));
+    VC_CHECK("pq null length", !vcs_seal_pq_sign(&seal, sk, sizeof sk, wire, sizeof wire, NULL));
+    VC_CHECK("pq null metadata", !vcs_seal_pq_sign(NULL, sk, sizeof sk, wire, sizeof wire, &len));
+    VC_CHECK("pq failure preserves wire", memcmp(wire, saved, sizeof wire) == 0);
+    changed = seal; changed.policy_root[0] ^= 1;
+    VC_CHECK("pq mismatch", !vcs_seal_pq_matches_seal(&seal, &changed));
+    union { struct vcs_seal_pq seal; size_t len; uint8_t bytes[VCS_SEAL_PQ_WIRE_BYTES + 256]; } alias;
+    memset(&alias, 0, sizeof alias); alias.seal = seal;
+    VC_CHECK("pq output metadata alias", !vcs_seal_pq_sign(&alias.seal, sk, sizeof sk, alias.bytes, sizeof alias.bytes, &len));
+    VC_CHECK("pq output length alias", !vcs_seal_pq_sign(&seal, sk, sizeof sk, alias.bytes, sizeof alias.bytes, &alias.len));
+    VC_CHECK("pq output secret alias", !vcs_seal_pq_sign(&seal, alias.bytes, sizeof sk, alias.bytes, sizeof alias.bytes, &len));
+    memcpy(alias.bytes, saved, sizeof saved);
+    VC_CHECK("pq verify output alias", !vcs_seal_pq_verify(alias.bytes, sizeof saved, NULL, &alias.seal));
+    VC_CHECK("pq verify pin alias", !vcs_seal_pq_verify(alias.bytes, sizeof saved, alias.bytes+96, &decoded));
+    VC_CHECK("pq wrapping output", !vcs_seal_pq_sign(&seal, sk, sizeof sk,
+        (uint8_t *)(uintptr_t)(UINTPTR_MAX-7), sizeof wire, &len));
+    union { struct vcs_seal_pq seal; size_t len; uint8_t bytes[sizeof wire + 512]; } tail;
+    memset(&tail, 0, sizeof tail);
+    memcpy(tail.bytes + sizeof wire, sk, sizeof sk);
+    len = 123;
+    VC_CHECK("pq full capacity overlap", !vcs_seal_pq_sign(&seal,
+        tail.bytes + sizeof wire, sizeof sk, tail.bytes, sizeof tail.bytes, &len));
+    VC_CHECK("pq rejected capacity preserves length", len == 123);
+    alias.seal = seal;
+    unsigned char alias_before[sizeof alias.seal];
+    memcpy(alias_before, &alias.seal, sizeof alias_before);
+    VC_CHECK("pq input metadata secret alias", !vcs_seal_pq_sign(&alias.seal,
+        alias.bytes, sizeof sk, wire, sizeof wire, &len));
+    VC_CHECK("pq metadata length alias", !vcs_seal_pq_sign(&alias.seal,
+        sk, sizeof sk, wire, sizeof wire, &alias.len));
+    VC_CHECK("pq secret length alias", !vcs_seal_pq_sign(&seal,
+        alias.bytes, sizeof sk, wire, sizeof wire, &alias.len));
+    VC_CHECK("pq verify pin output alias", !vcs_seal_pq_verify(wire,
+        sizeof wire, alias.bytes, &alias.seal));
+    VC_CHECK("pq matches self alias", !vcs_seal_pq_matches_seal(&seal, &seal));
+    VC_CHECK("pq wrapping verify", !vcs_seal_pq_verify(
+        (const uint8_t *)(uintptr_t)(UINTPTR_MAX-7), sizeof wire, NULL, &decoded));
+    VC_CHECK("pq null verify output", !vcs_seal_pq_verify(wire, sizeof wire, NULL, NULL));
+    VC_CHECK("pq aliases preserve caller state", len == 123 &&
+        memcmp(&alias.seal, alias_before, sizeof alias_before) == 0 && memcmp(wire, saved, sizeof wire) == 0);
+    uint8_t signature[VCS_SEAL_PQ_SIGNATURE_BYTES];
+    wire[152] = 0; /* canonical, correctly signed metadata with zero file_count */
+    size_t signature_len = 0;
+    bool forged = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_SEAL_PQ_DOMAIN, wire, VCS_SEAL_PQ_METADATA_BYTES, sk, sizeof sk,
+        signature, sizeof signature, &signature_len);
+    memcpy(wire + VCS_SEAL_PQ_METADATA_BYTES, signature, sizeof signature);
+    VC_CHECK("pq signed zero-file metadata rejected", forged &&
+        !vcs_seal_pq_verify(wire, sizeof wire, NULL, &decoded));
+    memcpy(wire, saved, sizeof wire);
+    sk[0] ^= 1;
+    VC_CHECK("pq inconsistent secret self verify", !vcs_seal_pq_sign(&seal, sk, sizeof sk, wire, sizeof wire, &len));
+    VC_CHECK("pq self verify failure preserves outputs", len == 123 && memcmp(wire, saved, sizeof wire) == 0);
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+/* S450 regression end. */
 /* Compute the sealset the worktree would produce right now. */
 static bool compute_current_sealset(struct vcs_repo *r, uint8_t out[32])
 {
@@ -5015,6 +5128,7 @@ int test_vcs_core(void)
     failures += package_capsule_wire_tests();
     failures += t_source_bundle();
     failures += t_commit_record();
+    failures += t_seal_pq();
 
     char dir[512];
 

@@ -7,6 +7,10 @@
 
 #include "vcs_priv.h"
 
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
+
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 #include "platform/glob_match.h"
@@ -276,4 +280,158 @@ enum vcs_seal_result vcs_seal_peek(struct vcs_index *idx,
                                    const uint8_t new_sealset[32])
 {
     return seal_decide(idx, new_sealset, NULL);
+}
+
+/* PQ snapshot evidence is independent of the legacy unseal token lifecycle. */
+struct seal_pq_region {
+    const void *ptr;
+    size_t len;
+};
+
+static bool seal_pq_regions_valid(const struct seal_pq_region *r, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uintptr_t start = (uintptr_t)r[i].ptr;
+        if (!r[i].ptr || r[i].len > UINTPTR_MAX - start)
+            LOG_FAIL("vcs", "PQ seal invalid address range");
+        for (size_t j = 0; j < i; j++) {
+            uintptr_t other = (uintptr_t)r[j].ptr;
+            if (start < other + r[j].len && other < start + r[i].len)
+                LOG_FAIL("vcs", "PQ seal overlapping argument ranges");
+        }
+    }
+    return true;
+}
+
+static bool seal_pq_label_byte(unsigned char c)
+{
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    return c == '.' || c == '_' || c == '/' || c == '-';
+}
+
+static bool seal_pq_metadata_valid(const struct vcs_seal_pq *seal)
+{
+    if (seal->file_count == 0 || seal->seal_label[0] == '\0')
+        LOG_FAIL("vcs", "PQ seal requires files and a label");
+    bool ended = false;
+    for (size_t i = 0; i < sizeof seal->seal_label; i++) {
+        unsigned char c = (unsigned char)seal->seal_label[i];
+        if (c == 0) ended = true;
+        else if (ended || !seal_pq_label_byte(c))
+            LOG_FAIL("vcs", "PQ seal label is not canonical");
+    }
+    if (!ended) LOG_FAIL("vcs", "PQ seal label is unterminated");
+    return true;
+}
+
+static void seal_pq_encode(const struct vcs_seal_pq *seal, uint8_t *wire)
+{
+    memcpy(wire, seal->tree_root, 32);
+    memcpy(wire + 32, seal->commit_root, 32);
+    memcpy(wire + 64, seal->policy_root, 32);
+    memcpy(wire + 96, seal->sealer_pk, 48);
+    zcl_write_u64_le(wire + 144, seal->sealed_at_unix);
+    zcl_write_u64_le(wire + 152, seal->file_count);
+    zcl_write_u32_le(wire + 160, seal->seal_flags);
+    memcpy(wire + 164, seal->seal_label, 64);
+}
+
+static void seal_pq_decode(const uint8_t *wire, struct vcs_seal_pq *seal)
+{
+    memset(seal, 0, sizeof *seal);
+    memcpy(seal->tree_root, wire, 32);
+    memcpy(seal->commit_root, wire + 32, 32);
+    memcpy(seal->policy_root, wire + 64, 32);
+    memcpy(seal->sealer_pk, wire + 96, 48);
+    seal->sealed_at_unix = zcl_read_u64_le(wire + 144);
+    seal->file_count = zcl_read_u64_le(wire + 152);
+    seal->seal_flags = zcl_read_u32_le(wire + 160);
+    memcpy(seal->seal_label, wire + 164, 64);
+}
+
+static bool seal_pq_signature_valid(const uint8_t *wire)
+{
+    return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_SEAL_PQ_DOMAIN, wire, VCS_SEAL_PQ_METADATA_BYTES,
+        wire + 96, VCS_SEAL_PQ_PUBLIC_KEY_BYTES,
+        wire + VCS_SEAL_PQ_METADATA_BYTES, VCS_SEAL_PQ_SIGNATURE_BYTES);
+}
+
+bool vcs_seal_pq_sign(const struct vcs_seal_pq *seal, const uint8_t *sk,
+                      size_t sk_len, uint8_t *out, size_t out_cap,
+                      size_t *out_len)
+{
+    const struct seal_pq_region regions[] = {
+        {seal, sizeof *seal}, {sk, sk_len}, {out, out_cap},
+        {out_len, sizeof *out_len}
+    };
+    if (!seal_pq_regions_valid(regions, 4))
+        LOG_FAIL("vcs", "PQ seal sign arguments alias or wrap");
+    if (sk_len != VCS_SEAL_PQ_SECRET_KEY_BYTES ||
+        out_cap < VCS_SEAL_PQ_WIRE_BYTES)
+        LOG_FAIL("vcs", "PQ seal sign key size or output capacity");
+    if (!seal_pq_metadata_valid(seal))
+        LOG_FAIL("vcs", "PQ seal sign invalid metadata");
+    uint8_t scratch[VCS_SEAL_PQ_WIRE_BYTES];
+    seal_pq_encode(seal, scratch);
+    size_t sig_len = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_SEAL_PQ_DOMAIN, scratch, VCS_SEAL_PQ_METADATA_BYTES, sk, sk_len,
+        scratch + VCS_SEAL_PQ_METADATA_BYTES, VCS_SEAL_PQ_SIGNATURE_BYTES,
+        &sig_len);
+    ok = ok && sig_len == VCS_SEAL_PQ_SIGNATURE_BYTES &&
+         seal_pq_signature_valid(scratch);
+    if (ok) {
+        memcpy(out, scratch, sizeof scratch);
+        *out_len = sizeof scratch;
+    }
+    memory_cleanse(scratch, sizeof scratch);
+    if (!ok) LOG_FAIL("vcs", "PQ seal signing or self-verification failed");
+    return true;
+}
+
+bool vcs_seal_pq_verify(const uint8_t *wire, size_t wire_len,
+                        const uint8_t *sealer_pin, struct vcs_seal_pq *out)
+{
+    const struct seal_pq_region regions[] = {
+        {wire, wire_len}, {out, sizeof *out},
+        {sealer_pin, VCS_SEAL_PQ_PUBLIC_KEY_BYTES}
+    };
+    size_t nregions = sealer_pin ? 3 : 2;
+    if (!seal_pq_regions_valid(regions, nregions))
+        LOG_FAIL("vcs", "PQ seal verify arguments alias or wrap");
+    if (wire_len != VCS_SEAL_PQ_WIRE_BYTES)
+        LOG_FAIL("vcs", "PQ seal wire length mismatch");
+    if (sealer_pin && memcmp(sealer_pin, wire + 96, 48) != 0)
+        LOG_FAIL("vcs", "PQ seal signer pin mismatch");
+    struct vcs_seal_pq decoded;
+    seal_pq_decode(wire, &decoded);
+    if (!seal_pq_metadata_valid(&decoded))
+        LOG_FAIL("vcs", "PQ seal verify invalid metadata");
+    if (!seal_pq_signature_valid(wire))
+        LOG_FAIL("vcs", "PQ seal signature invalid");
+    memcpy(out, &decoded, sizeof decoded);
+    return true;
+}
+
+bool vcs_seal_pq_matches_seal(const struct vcs_seal_pq *a,
+                              const struct vcs_seal_pq *b)
+{
+    const struct seal_pq_region regions[] = {
+        {a, sizeof *a}, {b, sizeof *b}
+    };
+    if (!seal_pq_regions_valid(regions, 2))
+        LOG_FAIL("vcs", "PQ seal comparison arguments alias or wrap");
+    if (!seal_pq_metadata_valid(a) || !seal_pq_metadata_valid(b))
+        LOG_FAIL("vcs", "PQ seal comparison invalid metadata");
+    uint8_t aw[VCS_SEAL_PQ_METADATA_BYTES], bw[VCS_SEAL_PQ_METADATA_BYTES];
+    seal_pq_encode(a, aw);
+    seal_pq_encode(b, bw);
+    bool equal = memcmp(aw, bw, sizeof aw) == 0;
+    memory_cleanse(aw, sizeof aw);
+    memory_cleanse(bw, sizeof bw);
+    if (!equal)
+        LOG_FAIL("vcs", "PQ seal metadata differs");
+    return true;
 }
