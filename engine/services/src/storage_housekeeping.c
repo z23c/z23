@@ -281,7 +281,7 @@ static void sh_on_stall(struct liveness_contract *c)
 static struct zcl_result sh_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-3, "storage_housekeeping: supervisor_start failed");
+        return ZCL_ERR(-3, "storage_housekeeping: Could not start the service monitor for automatic storage cleanup. Check earlier service-monitor errors before retrying.");
 
     supervisor_child_id id = atomic_load(&g_supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -301,7 +301,7 @@ static struct zcl_result sh_register_supervisor(void)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_op_sup, &g_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-4, "storage_housekeeping: supervisor_register failed");
+        return ZCL_ERR(-4, "storage_housekeeping: Could not register automatic storage cleanup with the service monitor. Check earlier service-monitor errors before retrying.");
     atomic_store(&g_supervisor_id, id);
     supervisor_set_progress_max_quiet(id, SH_PROGRESS_MAX_QUIET_US);
     supervisor_progress(id, atomic_load(&g_sweeps_done));

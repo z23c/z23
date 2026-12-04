@@ -348,7 +348,7 @@ bool address_index_service_register(void)
     atomic_store(&g_ai_id, id);
     atomic_store(&g_ai_registered, id != SUPERVISOR_INVALID_ID);
     if (id == SUPERVISOR_INVALID_ID)
-        LOG_WARN("address_index", "[address_index] supervisor register failed");
+        LOG_WARN("address_index", "[address_index] Could not register the address index with the service monitor. Address indexing cannot run; check earlier service-monitor errors.");
     return id != SUPERVISOR_INVALID_ID;
 }
 

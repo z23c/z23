@@ -163,7 +163,7 @@ static struct zcl_result block_pruning_register_supervisor(
     if (!svc)
         return ZCL_ERR(-1, "block_pruning: supervisor register: null svc");
     if (!supervisor_start())
-        return ZCL_ERR(-2, "block_pruning: supervisor_start failed");
+        return ZCL_ERR(-2, "block_pruning: Could not start the service monitor for block pruning. Check earlier service-monitor errors before retrying.");
 
     supervisor_child_id id = atomic_load(&g_prune_supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -187,7 +187,7 @@ static struct zcl_result block_pruning_register_supervisor(
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_chain_sup, &g_prune_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-3, "block_pruning: supervisor_register failed");
+        return ZCL_ERR(-3, "block_pruning: Could not register block pruning with the service monitor. Check earlier service-monitor errors before retrying.");
     atomic_store(&g_prune_supervisor_id, id);
     block_pruning_supervisor_heartbeat(svc);
     return ZCL_OK;
