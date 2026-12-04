@@ -361,11 +361,11 @@ static bool hub_key_stat_ok(int fd, char *why, size_t cap)
     if (fstat(fd, &st) != 0)
         return hub_why(why, cap, "key file cannot be inspected");
     if (!S_ISREG(st.st_mode))
-        return hub_why(why, cap, "key file is not a regular file");
+        return hub_why(why, cap, "key file is not a regular file; choose a file, not a directory or device");
     if (st.st_uid != geteuid())
         return hub_why(why, cap, "key file is not owned by this user");
     if ((st.st_mode & 07777) != 0600)
-        return hub_why(why, cap, "key file mode must be exactly 0600");
+        return hub_why(why, cap, "key file mode must be exactly 0600; allow only its owner to read and write it");
     if (st.st_size != (off_t)MESH_TERMINAL_HUB_KEY_BYTES)
         return hub_why(why, cap, "key file must hold exactly 32 bytes");
     return true;

@@ -50,10 +50,10 @@ struct zcl_result twx_stage_error(uint8_t stage)
         enum mesh_terminal_worker_error code;
         const char *what;
     } k[] = {
-        { TW_STAGE_TTY, MESH_TERMINAL_WORKER_ERR_TTY, "pty slave/ctty/winsize setup" },
-        { TW_STAGE_CHDIR, MESH_TERMINAL_WORKER_ERR_CONFIG, "workdir chdir" },
-        { TW_STAGE_CONFINEMENT, MESH_TERMINAL_WORKER_ERR_CONFINEMENT, "sandbox enter" },
-        { TW_STAGE_EXEC, MESH_TERMINAL_WORKER_ERR_EXEC, "execve" },
+        { TW_STAGE_TTY, MESH_TERMINAL_WORKER_ERR_TTY, "setting up the terminal and its window size" },
+        { TW_STAGE_CHDIR, MESH_TERMINAL_WORKER_ERR_CONFIG, "opening the working directory; check that it exists and is accessible" },
+        { TW_STAGE_CONFINEMENT, MESH_TERMINAL_WORKER_ERR_CONFINEMENT, "starting the protected session; check the host sandbox configuration" },
+        { TW_STAGE_EXEC, MESH_TERMINAL_WORKER_ERR_EXEC, "starting the program; check its path and execute permissions" },
         { TW_STAGE_PIDNS, MESH_TERMINAL_WORKER_ERR_PIDNS_UNAVAILABLE, NULL },
     };
     enum mesh_terminal_worker_error code = MESH_TERMINAL_WORKER_ERR_SPAWN;

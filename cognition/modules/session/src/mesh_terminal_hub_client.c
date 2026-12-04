@@ -211,12 +211,12 @@ static const struct {
     int reason, exit_code;
     const char *code, *message;
 } hub_ends[] = {
-    { MESH_TERMINAL_CLOSE_IDLE_TIMEOUT, 5, "IDLE_TIMEOUT", "the session was idle too long and was closed" },
-    { MESH_TERMINAL_CLOSE_LIFETIME_LIMIT, 5, "LIFETIME_LIMIT", "the session reached its lifetime limit" },
-    { MESH_TERMINAL_CLOSE_BYTE_LIMIT, 1, "BYTE_LIMIT", "the session reached its byte budget" },
-    { MESH_TERMINAL_CLOSE_SESSION_LOST, 5, "SESSION_LOST", "the server lost the session" },
+    { MESH_TERMINAL_CLOSE_IDLE_TIMEOUT, 5, "IDLE_TIMEOUT", "the session closed after being inactive; connect again to start a new session" },
+    { MESH_TERMINAL_CLOSE_LIFETIME_LIMIT, 5, "LIFETIME_LIMIT", "the session reached its time limit; connect again to start a new session" },
+    { MESH_TERMINAL_CLOSE_BYTE_LIMIT, 1, "BYTE_LIMIT", "the session reached its data transfer limit; connect again to start a new session" },
+    { MESH_TERMINAL_CLOSE_SESSION_LOST, 5, "SESSION_LOST", "the server lost the session; connect again to start a new session" },
     { MESH_TERMINAL_CLOSE_SHUTDOWN, 5, "SERVER_STOPPING", "the terminal server is shutting down" },
-    { MESH_TERMINAL_CLOSE_INTERNAL, 6, "SERVER_ERROR", "the terminal server hit an internal error" },
+    { MESH_TERMINAL_CLOSE_INTERNAL, 6, "SERVER_ERROR", "the terminal server could not continue; check the server log before reconnecting" },
 };
 
 /* The EXIT body is reason, flags, exit code, signal. Only these shapes are
