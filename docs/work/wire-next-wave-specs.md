@@ -306,11 +306,15 @@ detail).
   projection DB is opened the same way `test_simnet.c` does), (iii) the
   adversarial peer's noise did not affect acceptance or the tip/coins
   monitor baselines.
-- **Files**: `engine/modules/sim/src/simnet_wire_app.c` (new, disjoint from D/E/F and
-  from the byzantine bridge) + `engine/modules/sim/include/sim/simnet_wire_app.h` (new)
-  + `tests/harness/src/test_simnet_wire_app.c` (new). Reads-only from
+- **Files** (all planned; none of the three is in the tree):
+  `engine/modules/sim/src/simnet_wire_app.c` (new, disjoint from D/E/F and <!-- doc-path-ok: planned lane-L4 file; not created -->
+  from the byzantine bridge) + `engine/modules/sim/include/sim/simnet_wire_app.h` (new) <!-- doc-path-ok: planned lane-L4 file; not created -->
+  + `tests/harness/src/test_simnet_wire_app.c` (new). Reads-only from <!-- doc-path-ok: planned lane-L4 file; not created -->
   `engine/modules/sim/src/simnet.c`, `simnet_wallet.c`, `simnet_mempool.c` (reuse, don't
   duplicate their tx-building logic — call them).
+  <!-- claim: file-absent engine/modules/sim/src/simnet_wire_app.c # planned by lane L4 (a) -->
+  <!-- claim: file-absent engine/modules/sim/include/sim/simnet_wire_app.h # planned by lane L4 (a) -->
+  <!-- claim: file-absent tests/harness/src/test_simnet_wire_app.c # planned by lane L4 (a) -->
 - **Model tier: Sonnet** (integration of already-proven pieces; the
   `connect_block` plumbing pattern already exists in `simnet.c` to copy).
 
@@ -413,7 +417,7 @@ detail).
 | **L1 — Step D1** | per-link partition/recovery scenarios | `engine/modules/sim/src/simnet_wire.c` (add partition API + monitor), `engine/modules/sim/include/sim/simnet_wire.h` (new API + scenario timeline struct), `tests/harness/src/test_simnet_wire.c` (new tests), `tests/harness/src/test.c` (registration) | step A/B (merged) | **Sonnet** |
 | **L2 — Step E** | REPLAY peer kind, adversarial reorder, live bandwidth caps | `engine/modules/sim/src/simnet_wire_peer.c` (new adversary logic), `engine/modules/sim/src/simnet_wire.c` (bandwidth cap wiring — touches same file as L1; **sequence L1 then L2, don't run concurrently on simnet_wire.c**, or split by function region and merge carefully), `engine/modules/sim/include/sim/simnet_wire.h` (setter API), `tests/harness/src/test_simnet_wire.c` (new tests, additive) | step A/B; independent of D2 | **Sonnet** (bandwidth-only slice could be **Haiku** if split out) |
 | **L3 — Step F** | nightly wire_sweep + capsule save + security grep gate | `tools/sim/wire_sweep.c` (new), `Makefile` (new targets), possibly `engine/modules/sim/src/seed_tape.c` (only if replay-from-file is missing — verify first) | step A/B; benefits from C for byzantine-mix seeds but doesn't require it | **Sonnet** (runner + Makefile); **Sonnet verify pass** specifically for the security grep gate |
-| **L4 — App flows (a)+(b)+(c)-wire-slice** | ZNAM/ZSLP/HTLC relay-with-adversaries through simnet_wire | `engine/modules/sim/src/simnet_wire_app.c` (new), `engine/modules/sim/include/sim/simnet_wire_app.h` (new), `tests/harness/src/test_simnet_wire_app.c` (new) | step C landing (needs a real, non-byzantine-stub `block_submit`/mempool-relay path) OR write its own submit hook if C is delayed | **Sonnet** |
+| **L4 — App flows (a)+(b)+(c)-wire-slice** | ZNAM/ZSLP/HTLC relay-with-adversaries through simnet_wire | `engine/modules/sim/src/simnet_wire_app.c` (new), `engine/modules/sim/include/sim/simnet_wire_app.h` (new), `tests/harness/src/test_simnet_wire_app.c` (new) <!-- doc-path-ok: planned lane-L4 files; not created --> | step C landing (needs a real, non-byzantine-stub `block_submit`/mempool-relay path) OR write its own submit hook if C is delayed | **Sonnet** |
 | **L5 — Doc fix** | correct `docs/quality/SIMULATOR.md`'s stale HTLC Class-B rows to reflect `test_simnet_txkit.c` reality | `docs/quality/SIMULATOR.md` only | none | **Haiku** |
 | **L6 — Sapling research spike** | design doc for shielded-send-in-sim (NOT code) | new doc under `docs/work/` (or extend `SIM_DETERMINISM.md`) | read `docs/quality/SIM_DETERMINISM.md` + coins_view Sapling state first | **Opus** (research/design only) |
 

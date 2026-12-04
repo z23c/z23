@@ -91,7 +91,8 @@ The SST-only `ldb_snapshot_make` is NOT usable here: it drops the `.log`
 WAL, so the `'B'`/`'z'` pointers read the last compacted state while coin
 records sit tens of thousands of blocks fresher.
 
-Reader entry points (`chainstate_legacy_reader.c/.h`):
+Reader entry points (`engine/modules/storage/include/storage/chainstate_legacy_reader.h`,
+implemented in `engine/modules/storage/src/chainstate_legacy_reader.c`):
 `chainstate_legacy_iter_sapling_anchors` / `_sprout_anchors` (seek `'Z'`/`'A'`,
 fail-closed root re-hash check per row), `chainstate_legacy_iter_sapling_nullifiers`
 / `_sprout_nullifiers` (seek `'S'`/`'s'`), `chainstate_legacy_get_sapling_anchor`

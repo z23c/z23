@@ -167,10 +167,8 @@ held. An explicit `datadir` of 1024 bytes or more is refused with
 systemctl --user stop z23-node
 
 # Rehearsal: runs the real merge in a transaction, rolls it back, and reports
-# per table what a commit would do.
-z23 core wallet restore \
-  --input='{"from":"'"$HOME"'/wallet_backups/wallet_backup_<ts>.sqlite",
-            "datadir":"'"$HOME"'/.zclassic-c23"}'
+# per table what a commit would do. Name the stopped node's own datadir.
+z23 core wallet restore --input='{"datadir":"'"$HOME"'/.zclassic-c23","from":"'"$HOME"'/wallet_backups/wallet_backup_<ts>.sqlite"}'
 
 # Commit (use the plan's commit_input, or add "confirm":true).
 z23 core wallet restore --input='{"from":"...","datadir":"...","confirm":true}'

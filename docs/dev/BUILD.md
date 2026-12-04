@@ -377,8 +377,10 @@ Notes:
   for GNU ld), and `-static-libgcc`, so the node still depends on the C
   runtime alone.
 - **SQLite 3.51.3** amalgamation; `make vendor` also refreshes
-  `vendor/include/sqlite3.h` and `vendor/sqlite3.c` so the rest of the build
-  (e.g. `tools/sqlq.c`) stays in sync.
+  `vendor/include/sqlite3.h` and `vendor/sqlite3.c` so the rest of the build <!-- doc-path-ok: untracked build output; make vendor installs the amalgamation there, so it resolves only in a primed tree -->
+  (e.g. `tools/sqlq.c`) stays in sync. The amalgamation is untracked build
+  output: a fresh clone has it only after `make vendor`.
+  <!-- claim: symbol-present vendor/sqlite3.c .gitignore # the amalgamation is untracked build output on purpose -->
 - **Historical external reference vectors are inert data.** They retain their
   source attribution for auditability, but no historical prover is fetched,
   built, or linked by Z23. Wallet proving and consensus verification

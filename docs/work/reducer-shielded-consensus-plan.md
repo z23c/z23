@@ -164,9 +164,10 @@ These are the three §8 gaps behind the `consensus_safe=false` verdict:
 
 ## 10. Test plan
 
-New `tests/harness/src/test_shielded_consensus_stage.c` (model on
+Planned, and not in the tree: `tests/harness/src/test_shielded_consensus_stage.c` (model on <!-- doc-path-ok: planned test file; not created -->
 `test_connect_block_self_write.c` + the reorg/self-heal tests), in-process with
 injected reader/lookup:
+<!-- claim: file-absent tests/harness/src/test_shielded_consensus_stage.c # planned by this section; when the file lands, drop the "not in the tree" note -->
 
 1. **double-spend nullifier** (Sapling + Sprout, + intra-block dup) → `ok=0`,
    counter==1, tip_finalize writes `upstream_failed`, no finalize.

@@ -163,9 +163,11 @@ names as "a second write path," "authoritative chain state in RAM," or a
   `check_projections_pure` **before** the item-2 deletions, so a hollow gate
   can't let a forbidden pattern back in via a renamed symbol. Doc:
   [`lint-gate-hollowness-audit.md`](../dev/lint-gate-hollowness-audit.md).
-- **(c) Delete confirmed-dead scaffolding** —
-  `core/modules/validation/src/verify_queue.c:130` is `additive_unwired` (no
-  non-test callers) + the other confirmed-dead paths.
+- **(c) Delete confirmed-dead scaffolding** — the first-named example is
+  already gone: `core/modules/validation/src/verify_queue.c` (`additive_unwired`, <!-- doc-path-ok: deleted file, named so the item's example stays legible -->
+  no non-test callers) was deleted with the dead parallel-verify engine,
+  before the 2026-10-12 source baseline; + the other confirmed-dead paths.
+  <!-- claim: file-absent core/modules/validation/src/verify_queue.c # deleted with the dead parallel-verify engine, before the source baseline -->
 - **(d) CI invariant:** no path advances `coins_applied_height` without the
   co-committed log row (`tip_finalize_log` vs `utxo_apply_log` continuity —
   the one-write-path gate of `FRAMEWORK.md` §5, made specific to the

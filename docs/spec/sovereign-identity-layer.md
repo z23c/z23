@@ -125,9 +125,9 @@ signature → master-key anchor. Full authenticity for a descriptor, relay
 record, or package release **without the 10 GB chain** — the sovereignty
 story extended to light clients.
 
-`z23 zcode proof walk` executes that chain as one read-only
-command over evidence passed in, and reports each rung separately as
-passed / failed / not_checked-with-a-reason
+`z23 zcode proof walk` (no `datadir`: node-free) executes that chain as
+one read-only command over evidence passed in, and reports each rung
+separately as passed / failed / not_checked-with-a-reason
 (`tools/command/native_proof_chain_command.c`, proven by the
 `proof_chain` test group). Rungs 1-6 — header + Equihash PoW, tx merkle
 inclusion, ZANC anchor decode, domain root, record inclusion via
@@ -136,8 +136,10 @@ evidence in the caller's hand.
 
 Rung 7 asks whether the master key itself is anchored on-chain and still
 active, which no document can answer about itself, so it is **opt-in on
-`--datadir`**: given one, the walk resolves the key against that node's
-folded `zid_identities` projection (`db_zid_identity_find`, read-only)
+the `datadir` input key** — `"datadir":"/tmp/z23-example"` inside `--input`;
+the CLI's global `--datadir` flag is deliberately not consulted: given one,
+the walk resolves the key against that node's folded `zid_identities`
+projection (`db_zid_identity_find`, read-only)
 and passes only on an **active** anchor — a rotated key fails and names
 its successor, a revoked key fails, and a key with no row fails while
 saying the answer is scoped to what that node has folded. Without a
@@ -145,6 +147,7 @@ saying the answer is scoped to what that node has folded. Without a
 never overstates either case: `node_free` says whether a database was
 read, `chain_complete` is true only when all seven rungs passed, and
 `verified_prefix` counts only consecutive passing rungs from rung 1.
+<!-- claim: symbol-present pcw_rung7_identity_anchor tools/command/native_proof_chain_command.c # rung 7 is opt-in on the datadir input key; the CLI flag is not consulted -->
 
 **Hash conventions** (mirror `core/modules/chain/src/mmr.c`, with a zid-specific
 leaf tag that blocks cross-protocol proof replay). All zid domain

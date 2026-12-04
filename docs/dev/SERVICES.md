@@ -16,8 +16,13 @@ cannot drift:
 | What services are declared here? | `z23 app service list` |
 | What does one declare exactly? | `z23 app service inspect <name>` |
 | What commands does the branch expose? | `make docs-api-reference` (writes `build/gen/API_REFERENCE.md`, untracked) or `z23 discover describe <path>`; completeness is gated |
-| Does a holder qualify? | `z23 app service access <name>` |
+| Does a holder qualify? | `z23 app service access <name> --datadir=/tmp/z23-example` |
 | What state is each service in? | `z23 app service status` (currently an uninitialized CLI-local snapshot) |
+
+Name the datadir every time you run `app service access`: it reads the ZSLP
+ledger from the `node.db` under the datadir you name, and with none it falls
+back to the default datadir — the live node, if one runs there.
+<!-- claim: symbol-present zcl_native_command_datadir tools/command/native_service_command.c # the leaf falls back to the process datadir when none is named -->
 
 ## Why a binding rather than a new registry
 

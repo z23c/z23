@@ -16,18 +16,7 @@
 # use a per-line `<!-- doc-path-ok: <reason> -->` in the doc instead of a
 # baseline entry.
 
-# (b) dated benchmark log: the script was deleted after the measurement.
-docs/quality/BENCHMARKS_LOG.md -> tools/bench_cold_import_equivalence.sh
-
-# (b) docs/dev/BUILD.md is owned by another lane.
-docs/dev/BUILD.md -> vendor/sqlite3.c
-
-# (a) design memos — files the plan would create.
-docs/work/reducer-shielded-consensus-plan.md -> tests/harness/src/test_shielded_consensus_stage.c
-docs/work/self-verified-tip-plan.md -> core/modules/validation/src/verify_queue.c
-docs/node/shielded-history-importer.md -> chainstate_legacy_reader.c/.h
-docs/work/wire-next-wave-specs.md -> engine/modules/sim/include/sim/simnet_wire_app.h
-docs/work/wire-next-wave-specs.md -> engine/modules/sim/src/simnet_wire_app.c
-docs/work/wire-next-wave-specs.md -> tests/harness/src/test_simnet_wire_app.c
-
-# (b) a roadmap doc that never landed under that name.
+# No rows at present. A path that does not resolve carries its reason in the
+# doc itself as a per-line `doc-path-ok` comment; pair that with a
+# `check-doc-claims` marker when the reason is "planned" or "deleted", so the
+# claim gate flags the doc the day the file appears.
