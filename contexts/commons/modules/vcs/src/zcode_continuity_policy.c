@@ -1,15 +1,39 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: canonical simulation-only package continuity policies. */
+ * Purpose: canonical continuity policies, v1 simulation-only and PQ-signed. */
 #include "vcs/zcode_continuity_policy.h"
 
 #include "base/bytes.h"
 #include "base/checked.h"
 #include "codec/cursor.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/signed_evidence.h"
 
 #include <stdbool.h>
 #include <string.h>
+
+static_assert(ZCODE_CONTINUITY_POLICY_PQ_MAGIC_BYTES ==
+                  sizeof(ZCODE_CONTINUITY_POLICY_PQ_MAGIC) - 1u,
+              "the PQ wire magic is its 8 spelled bytes");
+static_assert((enum zcl_slhdsa_envelope_alg)ZCODE_CONTINUITY_POLICY_PQ_ALG ==
+                  ZCL_SLHDSA_ENV_SHAKE_192S,
+              "the PQ wire algorithm is SLH-DSA-SHAKE-192s");
+static_assert(ZCODE_CONTINUITY_POLICY_PQ_PK_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
+              "the PQ public key has the FIPS 205 size");
+static_assert(ZCODE_CONTINUITY_POLICY_PQ_SK_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
+              "the PQ secret key has the FIPS 205 size");
+static_assert(ZCODE_CONTINUITY_POLICY_PQ_SIG_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+              "the PQ signature has the FIPS 205 size");
+/* The body is the header followed by the struct's fields in declaration
+ * order, so no field can move without moving its wire offset. */
+static_assert(offsetof(struct zcode_continuity_policy_pq, signature) +
+                  ZCODE_CONTINUITY_POLICY_PQ_HEADER_BYTES ==
+              ZCODE_CONTINUITY_POLICY_PQ_BODY_BYTES,
+              "the PQ body ends where the signature field begins");
 
 static const uint8_t continuity_magic[8] =
     {'Z','C','C','O','N','T','\r','\n'};
@@ -548,4 +572,365 @@ enum vcs_zcode_continuity_error vcs_zcode_creation_event_key(
     sha3_256_write(&sha, task->toolchain_capsule_root, 32);
     sha3_256_finalize(&sha, out);
     return VCS_ZCODE_CONTINUITY_OK;
+}
+
+/* ── Signed decentralized continuity policy (SLH-DSA-SHAKE-192s) ───────── */
+
+#define CONTINUITY_PQ_BODY ZCODE_CONTINUITY_POLICY_PQ_BODY_BYTES
+#define CONTINUITY_PQ_WIRE ZCODE_CONTINUITY_POLICY_PQ_WIRE_BYTES
+#define CONTINUITY_PQ_SIG ZCODE_CONTINUITY_POLICY_PQ_SIG_BYTES
+#define CONTINUITY_PQ_PK ZCODE_CONTINUITY_POLICY_PQ_PK_BYTES
+#define CONTINUITY_PQ_SK ZCODE_CONTINUITY_POLICY_PQ_SK_BYTES
+#define CONTINUITY_PQ_SLUG ZCODE_CONTINUITY_POLICY_PQ_SLUG_BYTES
+#define CONTINUITY_PQ_ALG \
+    ((enum zcl_slhdsa_envelope_alg)ZCODE_CONTINUITY_POLICY_PQ_ALG)
+
+static const char *const continuity_pq_error_names[] = {
+    [ZCODE_CONTINUITY_POLICY_PQ_OK] = "ok",
+    [ZCODE_CONTINUITY_POLICY_PQ_NULL_ERROR] = "null-argument",
+    [ZCODE_CONTINUITY_POLICY_PQ_OVERLAP_ERROR] =
+        "overlapping-or-wrapping-buffer",
+    [ZCODE_CONTINUITY_POLICY_PQ_SIZE_ERROR] = "wire-size",
+    [ZCODE_CONTINUITY_POLICY_PQ_MAGIC_ERROR] = "wire-magic",
+    [ZCODE_CONTINUITY_POLICY_PQ_VERSION_ERROR] = "schema-version",
+    [ZCODE_CONTINUITY_POLICY_PQ_ALG_ERROR] = "signature-algorithm",
+    [ZCODE_CONTINUITY_POLICY_PQ_ROOT_ERROR] = "required-root",
+    [ZCODE_CONTINUITY_POLICY_PQ_CUSTODIAN_ERROR] = "recovery-custodian",
+    [ZCODE_CONTINUITY_POLICY_PQ_TIME_ERROR] = "time-order",
+    [ZCODE_CONTINUITY_POLICY_PQ_QUORUM_ERROR] = "mirror-quorum",
+    [ZCODE_CONTINUITY_POLICY_PQ_STALE_ERROR] = "mirror-staleness",
+    [ZCODE_CONTINUITY_POLICY_PQ_FLAGS_ERROR] = "unknown-continuity-flags",
+    [ZCODE_CONTINUITY_POLICY_PQ_SLUG_ERROR] = "policy-slug",
+    [ZCODE_CONTINUITY_POLICY_PQ_KEY_ERROR] = "signing-key",
+    [ZCODE_CONTINUITY_POLICY_PQ_PIN_ERROR] = "custodian-pin",
+    [ZCODE_CONTINUITY_POLICY_PQ_SIGNATURE_ERROR] = "signature",
+    [ZCODE_CONTINUITY_POLICY_PQ_NOT_YET_EFFECTIVE_ERROR] = "not-yet-effective",
+    [ZCODE_CONTINUITY_POLICY_PQ_EXPIRED_ERROR] = "expired",
+};
+
+const char *zcode_continuity_policy_pq_error_string(
+    enum zcode_continuity_policy_pq_error error)
+{
+    size_t count = sizeof(continuity_pq_error_names) /
+                   sizeof(continuity_pq_error_names[0]);
+    if ((size_t)error < count && continuity_pq_error_names[error] != NULL)
+        return continuity_pq_error_names[error];
+    return "unknown";
+}
+
+struct continuity_pq_span {
+    const void *base;
+    size_t len;
+};
+
+/* Half-open ranges. An empty range is an absent optional buffer and never
+ * overlaps. */
+static bool continuity_pq_overlaps(const struct continuity_pq_span *a,
+                                   const struct continuity_pq_span *b)
+{
+    uintptr_t x = (uintptr_t)a->base, y = (uintptr_t)b->base;
+    if (!a->len || !b->len) return false;
+    return x <= y ? y - x < a->len : x - y < b->len;
+}
+
+/* Every buffer must end inside the address space and share no byte with
+ * another. This runs before any buffer is read, so a length that would wrap
+ * is refused, never dereferenced. */
+static bool continuity_pq_spans_disjoint(
+    const struct continuity_pq_span *spans, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t base = (uintptr_t)spans[i].base;
+        if (base + spans[i].len < base)
+            return false;
+        for (size_t j = i + 1; j < count; j++)
+            if (continuity_pq_overlaps(&spans[i], &spans[j]))
+                return false;
+    }
+    return true;
+}
+
+/* 1..63 bytes of [a-z0-9._-], a terminator, then nothing but zeros. */
+static bool continuity_pq_slug_valid(
+    const char slug[CONTINUITY_PQ_SLUG])
+{
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
+    const char *nul = memchr(slug, '\0', CONTINUITY_PQ_SLUG);
+    if (!nul || nul == slug) return false;
+    for (const char *p = slug; p < nul; p++)
+        if (!strchr(alphabet, (unsigned char)*p)) return false;
+    return zcl_bytes_all_zero((const uint8_t *)nul + 1,
+                              CONTINUITY_PQ_SLUG - (size_t)(nul - slug) - 1u);
+}
+
+static enum zcode_continuity_policy_pq_error continuity_pq_roots_check(
+    const struct zcode_continuity_policy_pq *policy)
+{
+    return zcl_bytes_any_set(policy->policy_root, 32) &&
+                   zcl_bytes_any_set(policy->recovery_manifest_root, 32)
+               ? ZCODE_CONTINUITY_POLICY_PQ_OK
+               : ZCODE_CONTINUITY_POLICY_PQ_ROOT_ERROR;
+}
+
+/* The backup custodian is a recovery path only when it is another key. */
+static enum zcode_continuity_policy_pq_error continuity_pq_custodians_check(
+    const struct zcode_continuity_policy_pq *policy)
+{
+    if (!zcl_bytes_any_set(policy->custodian_pk, CONTINUITY_PQ_PK) ||
+        !zcl_bytes_any_set(policy->backup_pk, CONTINUITY_PQ_PK) ||
+        memcmp(policy->custodian_pk, policy->backup_pk, CONTINUITY_PQ_PK) == 0)
+        return ZCODE_CONTINUITY_POLICY_PQ_CUSTODIAN_ERROR;
+    return ZCODE_CONTINUITY_POLICY_PQ_OK;
+}
+
+static enum zcode_continuity_policy_pq_error continuity_pq_limits_check(
+    const struct zcode_continuity_policy_pq *policy)
+{
+    if (policy->effective_at_unix <= 0 ||
+        policy->expires_at_unix < policy->effective_at_unix)
+        return ZCODE_CONTINUITY_POLICY_PQ_TIME_ERROR;
+    if (policy->min_mirror_quorum == 0)
+        return ZCODE_CONTINUITY_POLICY_PQ_QUORUM_ERROR;
+    if (policy->max_stale_seconds == 0)
+        return ZCODE_CONTINUITY_POLICY_PQ_STALE_ERROR;
+    if ((policy->continuity_flags &
+         ~ZCODE_CONTINUITY_POLICY_PQ_KNOWN_FLAGS) != 0)
+        return ZCODE_CONTINUITY_POLICY_PQ_FLAGS_ERROR;
+    return continuity_pq_slug_valid(policy->policy_slug)
+               ? ZCODE_CONTINUITY_POLICY_PQ_OK
+               : ZCODE_CONTINUITY_POLICY_PQ_SLUG_ERROR;
+}
+
+/* The wire rules for every field except the signature. Sign and verify both
+ * call this, so a policy verify refuses can never be signed. */
+static enum zcode_continuity_policy_pq_error continuity_pq_fields(
+    const struct zcode_continuity_policy_pq *policy)
+{
+    enum zcode_continuity_policy_pq_error error =
+        continuity_pq_roots_check(policy);
+    if (error == ZCODE_CONTINUITY_POLICY_PQ_OK)
+        error = continuity_pq_custodians_check(policy);
+    return error == ZCODE_CONTINUITY_POLICY_PQ_OK
+               ? continuity_pq_limits_check(policy) : error;
+}
+
+static bool continuity_pq_write_keys(struct zcl_codec_writer *writer,
+    const struct zcode_continuity_policy_pq *policy)
+{
+    return zcl_codec_write_bytes(writer, policy->policy_root, 32) &&
+           zcl_codec_write_bytes(writer, policy->recovery_manifest_root, 32) &&
+           zcl_codec_write_bytes(writer, policy->custodian_pk,
+                                 CONTINUITY_PQ_PK) &&
+           zcl_codec_write_bytes(writer, policy->backup_pk, CONTINUITY_PQ_PK);
+}
+
+static bool continuity_pq_write_limits(struct zcl_codec_writer *writer,
+    const struct zcode_continuity_policy_pq *policy)
+{
+    return zcl_codec_write_i64le(writer, policy->effective_at_unix) &&
+           zcl_codec_write_i64le(writer, policy->expires_at_unix) &&
+           zcl_codec_write_u32le(writer, policy->min_mirror_quorum) &&
+           zcl_codec_write_u32le(writer, policy->max_stale_seconds) &&
+           zcl_codec_write_u32le(writer, policy->continuity_flags) &&
+           zcl_codec_write_bytes(writer, policy->policy_slug,
+                                 CONTINUITY_PQ_SLUG);
+}
+
+static bool continuity_pq_body_write(
+    const struct zcode_continuity_policy_pq *policy,
+    uint8_t body[CONTINUITY_PQ_BODY])
+{
+    struct zcl_codec_writer writer;
+    size_t written = 0;
+    zcl_codec_writer_init(&writer, body, CONTINUITY_PQ_BODY);
+    return zcl_codec_write_bytes(&writer, ZCODE_CONTINUITY_POLICY_PQ_MAGIC,
+                                 ZCODE_CONTINUITY_POLICY_PQ_MAGIC_BYTES) &&
+           zcl_codec_write_u8(&writer, ZCODE_CONTINUITY_POLICY_PQ_VERSION) &&
+           zcl_codec_write_u8(&writer, ZCODE_CONTINUITY_POLICY_PQ_ALG) &&
+           continuity_pq_write_keys(&writer, policy) &&
+           continuity_pq_write_limits(&writer, policy) &&
+           zcl_codec_writer_finish(&writer, &written) &&
+           written == CONTINUITY_PQ_BODY;
+}
+
+static enum zcode_continuity_policy_pq_error continuity_pq_read_header(
+    struct zcl_codec_reader *reader)
+{
+    const uint8_t *magic =
+        zcl_codec_take(reader, ZCODE_CONTINUITY_POLICY_PQ_MAGIC_BYTES);
+    uint8_t version = 0, alg = 0;
+    if (!magic || memcmp(magic, ZCODE_CONTINUITY_POLICY_PQ_MAGIC,
+                         ZCODE_CONTINUITY_POLICY_PQ_MAGIC_BYTES) != 0)
+        return ZCODE_CONTINUITY_POLICY_PQ_MAGIC_ERROR;
+    if (!zcl_codec_read_u8(reader, &version) ||
+        !zcl_codec_read_u8(reader, &alg))
+        return ZCODE_CONTINUITY_POLICY_PQ_SIZE_ERROR;
+    if (version != ZCODE_CONTINUITY_POLICY_PQ_VERSION)
+        return ZCODE_CONTINUITY_POLICY_PQ_VERSION_ERROR;
+    if (alg != ZCODE_CONTINUITY_POLICY_PQ_ALG)
+        return ZCODE_CONTINUITY_POLICY_PQ_ALG_ERROR;
+    return ZCODE_CONTINUITY_POLICY_PQ_OK;
+}
+
+static bool continuity_pq_read_keys(struct zcl_codec_reader *reader,
+    struct zcode_continuity_policy_pq *policy)
+{
+    return zcl_codec_read_bytes(reader, policy->policy_root, 32) &&
+           zcl_codec_read_bytes(reader, policy->recovery_manifest_root, 32) &&
+           zcl_codec_read_bytes(reader, policy->custodian_pk,
+                                CONTINUITY_PQ_PK) &&
+           zcl_codec_read_bytes(reader, policy->backup_pk, CONTINUITY_PQ_PK);
+}
+
+static bool continuity_pq_read_limits(struct zcl_codec_reader *reader,
+    struct zcode_continuity_policy_pq *policy)
+{
+    return zcl_codec_read_i64le(reader, &policy->effective_at_unix) &&
+           zcl_codec_read_i64le(reader, &policy->expires_at_unix) &&
+           zcl_codec_read_u32le(reader, &policy->min_mirror_quorum) &&
+           zcl_codec_read_u32le(reader, &policy->max_stale_seconds) &&
+           zcl_codec_read_u32le(reader, &policy->continuity_flags) &&
+           zcl_codec_read_bytes(reader, policy->policy_slug,
+                                CONTINUITY_PQ_SLUG);
+}
+
+/* Header first, then the keys, then the pin: a policy from a custodian this
+ * caller never listed answers PIN before its fields are judged or its
+ * signature is verified. */
+static enum zcode_continuity_policy_pq_error continuity_pq_decode(
+    const uint8_t wire[CONTINUITY_PQ_BODY],
+    struct zcode_continuity_policy_pq *policy,
+    const uint8_t expected_custodian_pk[CONTINUITY_PQ_PK])
+{
+    struct zcl_codec_reader reader;
+    zcl_codec_reader_init(&reader, wire, CONTINUITY_PQ_BODY);
+    enum zcode_continuity_policy_pq_error error =
+        continuity_pq_read_header(&reader);
+    if (error == ZCODE_CONTINUITY_POLICY_PQ_OK &&
+        (!continuity_pq_read_keys(&reader, policy) ||
+         !continuity_pq_read_limits(&reader, policy)))
+        error = ZCODE_CONTINUITY_POLICY_PQ_SIZE_ERROR;
+    if (error == ZCODE_CONTINUITY_POLICY_PQ_OK && expected_custodian_pk &&
+        memcmp(policy->custodian_pk, expected_custodian_pk,
+               CONTINUITY_PQ_PK) != 0)
+        error = ZCODE_CONTINUITY_POLICY_PQ_PIN_ERROR;
+    return error == ZCODE_CONTINUITY_POLICY_PQ_OK
+               ? continuity_pq_fields(policy) : error;
+}
+
+/* A FIPS 205 secret key ends with its own public key, so the caller's key
+ * must carry the policy's custodian. */
+static enum zcode_continuity_policy_pq_error continuity_pq_signer(
+    const struct zcode_continuity_policy_pq *policy,
+    const uint8_t custodian_sk[CONTINUITY_PQ_SK])
+{
+    enum zcode_continuity_policy_pq_error error =
+        continuity_pq_fields(policy);
+    if (error == ZCODE_CONTINUITY_POLICY_PQ_OK &&
+        memcmp(custodian_sk + CONTINUITY_PQ_PK, policy->custodian_pk,
+               CONTINUITY_PQ_PK) != 0)
+        return ZCODE_CONTINUITY_POLICY_PQ_KEY_ERROR;
+    return error;
+}
+
+/* Sign the body into wire, then run the public verify on the result, so the
+ * buffer only ever holds a complete envelope that has already verified. */
+static bool continuity_pq_produce(
+    const struct zcode_continuity_policy_pq *policy,
+    const uint8_t custodian_sk[CONTINUITY_PQ_SK],
+    uint8_t wire[CONTINUITY_PQ_WIRE])
+{
+    size_t sig_len = 0;
+    return continuity_pq_body_write(policy, wire) &&
+           zcl_slhdsa_envelope_sign(
+               CONTINUITY_PQ_ALG, ZCODE_CONTINUITY_POLICY_PQ_DOMAIN, wire,
+               CONTINUITY_PQ_BODY, custodian_sk, CONTINUITY_PQ_SK,
+               wire + CONTINUITY_PQ_BODY, CONTINUITY_PQ_SIG, &sig_len) &&
+           zcode_continuity_policy_pq_verify(wire, CONTINUITY_PQ_WIRE, NULL,
+                                             NULL) ==
+               ZCODE_CONTINUITY_POLICY_PQ_OK;
+}
+
+enum zcode_continuity_policy_pq_error zcode_continuity_policy_pq_sign(
+    const struct zcode_continuity_policy_pq *policy,
+    const uint8_t custodian_sk[CONTINUITY_PQ_SK],
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct continuity_pq_span spans[] = {
+        {policy, sizeof *policy},
+        {custodian_sk, CONTINUITY_PQ_SK},
+        {out, out_cap},
+        {out_len, sizeof *out_len},
+    };
+    if (!policy || !custodian_sk || !out || !out_len)
+        return ZCODE_CONTINUITY_POLICY_PQ_NULL_ERROR;
+    if (!continuity_pq_spans_disjoint(spans, sizeof spans / sizeof spans[0]))
+        return ZCODE_CONTINUITY_POLICY_PQ_OVERLAP_ERROR;
+    *out_len = 0;
+    if (out_cap < CONTINUITY_PQ_WIRE)
+        return ZCODE_CONTINUITY_POLICY_PQ_SIZE_ERROR;
+    enum zcode_continuity_policy_pq_error error =
+        continuity_pq_signer(policy, custodian_sk);
+    if (error != ZCODE_CONTINUITY_POLICY_PQ_OK) return error;
+
+    uint8_t wire[CONTINUITY_PQ_WIRE];
+    if (!continuity_pq_produce(policy, custodian_sk, wire))
+        return ZCODE_CONTINUITY_POLICY_PQ_SIGNATURE_ERROR;
+    memcpy(out, wire, sizeof wire);
+    *out_len = sizeof wire;
+    return ZCODE_CONTINUITY_POLICY_PQ_OK;
+}
+
+enum zcode_continuity_policy_pq_error zcode_continuity_policy_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_custodian_pk[CONTINUITY_PQ_PK],
+    struct zcode_continuity_policy_pq *out)
+{
+    const struct continuity_pq_span spans[] = {
+        {wire, wire_len},
+        {expected_custodian_pk, expected_custodian_pk ? CONTINUITY_PQ_PK : 0},
+        {out, out ? sizeof *out : 0},
+    };
+    if (!wire) return ZCODE_CONTINUITY_POLICY_PQ_NULL_ERROR;
+    if (!continuity_pq_spans_disjoint(spans, sizeof spans / sizeof spans[0]))
+        return ZCODE_CONTINUITY_POLICY_PQ_OVERLAP_ERROR;
+    if (out) memset(out, 0, sizeof *out);
+    if (wire_len != CONTINUITY_PQ_WIRE)
+        return ZCODE_CONTINUITY_POLICY_PQ_SIZE_ERROR;
+
+    struct zcode_continuity_policy_pq policy;
+    memset(&policy, 0, sizeof policy);
+    enum zcode_continuity_policy_pq_error error =
+        continuity_pq_decode(wire, &policy, expected_custodian_pk);
+    if (error == ZCODE_CONTINUITY_POLICY_PQ_OK &&
+        !zcl_slhdsa_envelope_verify(
+            CONTINUITY_PQ_ALG, ZCODE_CONTINUITY_POLICY_PQ_DOMAIN, wire,
+            CONTINUITY_PQ_BODY, policy.custodian_pk, CONTINUITY_PQ_PK,
+            wire + CONTINUITY_PQ_BODY, CONTINUITY_PQ_SIG))
+        error = ZCODE_CONTINUITY_POLICY_PQ_SIGNATURE_ERROR;
+    if (error != ZCODE_CONTINUITY_POLICY_PQ_OK || !out) return error;
+    memcpy(policy.signature, wire + CONTINUITY_PQ_BODY, CONTINUITY_PQ_SIG);
+    *out = policy;
+    return ZCODE_CONTINUITY_POLICY_PQ_OK;
+}
+
+enum zcode_continuity_policy_pq_error zcode_continuity_policy_pq_active(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_custodian_pk[CONTINUITY_PQ_PK],
+    int64_t now_unix, struct zcode_continuity_policy_pq *out)
+{
+    struct zcode_continuity_policy_pq local;
+    struct zcode_continuity_policy_pq *policy = out ? out : &local;
+    enum zcode_continuity_policy_pq_error error =
+        zcode_continuity_policy_pq_verify(wire, wire_len,
+                                          expected_custodian_pk, policy);
+    bool verified = error == ZCODE_CONTINUITY_POLICY_PQ_OK;
+    if (verified && now_unix < policy->effective_at_unix)
+        error = ZCODE_CONTINUITY_POLICY_PQ_NOT_YET_EFFECTIVE_ERROR;
+    if (error == ZCODE_CONTINUITY_POLICY_PQ_OK &&
+        now_unix >= policy->expires_at_unix)
+        error = ZCODE_CONTINUITY_POLICY_PQ_EXPIRED_ERROR;
+    if (out && verified && error != ZCODE_CONTINUITY_POLICY_PQ_OK)
+        memset(out, 0, sizeof *out);
+    return error;
 }
