@@ -38,9 +38,9 @@ static bool tuo_valid(const struct task_update_offer *row, struct ar_errors *err
 static struct zcl_result tuo_sql(struct package_resident_store *store, const char *sql)
 {
     if (!store || !store->db || !store->app[0])
-        return ZCL_ERR(-1, "task-offer: an open named application store is required");
+        return ZCL_ERR(-1, "task-offer: your app's update storage isn't open; reopen the app and try again");
     if (sqlite3_exec(store->db, sql, NULL, NULL, NULL) != SQLITE_OK)
-        return ZCL_ERR(-1, "task-offer: %s", sqlite3_errmsg(store->db));
+        return ZCL_ERR(-1, "task-offer: couldn't finish updating the saved update offer; try again. Details: %s", sqlite3_errmsg(store->db));
     return ZCL_OK;
 }
 

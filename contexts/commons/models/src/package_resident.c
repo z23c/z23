@@ -195,11 +195,11 @@ static struct zcl_result pr_resolve_directory(const char *datadir, char director
     char locator[4608];
     int n = snprintf(locator, sizeof(locator), "%s/zcode", datadir);
     if (n < 0 || (size_t)n >= sizeof(locator))
-        return ZCL_ERR(-1, "resident-store: datadir too long");
+        return ZCL_ERR(-1, "resident-store: the data folder path is too long; choose a shorter path");
     /* /tmp is itself a symlink on macOS. Resolve the trusted directory,
      * then retain SQLite NOFOLLOW for the database and journal namespace. */
     if (!realpath(locator, directory))
-        return ZCL_ERR(-1, "resident-store: resolve package directory: %s", strerror(errno));
+        return ZCL_ERR(-1, "resident-store: can't find the installed package folder; check the data folder path. Details: %s", strerror(errno));
     char fault[PATH_MAX + 96];
     if (!pr_directory_controlled(directory, fault, sizeof(fault)))
         return ZCL_ERR(-1, "resident-store: ancestor ownership or write authority refused: %s; "

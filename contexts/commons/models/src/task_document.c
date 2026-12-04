@@ -14,7 +14,7 @@ DEFINE_MODEL_CALLBACKS(task_document)
 static struct zcl_result td_sql(struct package_resident_store *store, const char *sql)
 {
     if (sqlite3_exec(store->db, sql, NULL, NULL, NULL) != SQLITE_OK)
-        return ZCL_ERR(-1, "task-save: %s", sqlite3_errmsg(store->db));
+        return ZCL_ERR(-1, "task-save: couldn't finish updating your tasks; try again. Details: %s", sqlite3_errmsg(store->db));
     return ZCL_OK;
 }
 
@@ -34,7 +34,7 @@ static bool td_valid(const struct task_document *row, struct ar_errors *errors)
 static struct zcl_result td_ready(struct package_resident_store *store)
 {
     if (!store || !store->db || !store->app[0])
-        return ZCL_ERR(-1, "task-document: an open named application store is required");
+        return ZCL_ERR(-1, "task-document: your task storage isn't open; reopen the app and try again");
     return td_sql(store, qb_schema_sql(QB_S_task_documents_create));
 }
 
