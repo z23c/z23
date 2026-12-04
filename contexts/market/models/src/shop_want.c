@@ -258,15 +258,15 @@ bool db_shop_want_validate(const struct shop_want *row,
     validates_custom(errors,
                      row->want.criteria_len >= 1 &&
                          row->want.criteria_len <= SHOP_WANT_CRITERIA_MAX,
-                     "criteria_len", "out of bounds");
+                     "criteria_len", "must describe your request in 1 to 1024 bytes; shorten the description if needed");
     validates_custom(errors,
                      row->want.issued_unix > 0 &&
                          row->want.expires_unix > row->want.issued_unix,
-                     "expires_unix", "must be after issued_unix");
+                     "expires_unix", "must be later than the request's creation time; choose a later expiry time");
     validates_custom(errors,
                      row->want.expires_unix - row->want.issued_unix <=
                          SHOP_WANT_MAX_LIFETIME_SECS,
-                     "expires_unix", "lifetime exceeds the structural cap");
+                     "expires_unix", "must be within 30 days of creation; choose an earlier expiry time");
     validates_custom(errors,
                      market_review_state_valid(row->review_state),
                      "review_state", "not a canonical moderation state");

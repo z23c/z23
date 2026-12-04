@@ -59,13 +59,13 @@ bool db_zswap_ad_validate(const struct zswap_yardsale_ad *ad,
     validates_custom(errors,
         ad->quote.issued_unix > 0 &&
             ad->quote.expires_unix > ad->quote.issued_unix,
-        "expires_unix", "must be after issued_unix");
+        "expires_unix", "must be later than the listing's creation time; choose a later expiry time");
     validates_custom(errors,
         ad->quote.issued_unix > 0 &&
             ad->quote.expires_unix > ad->quote.issued_unix &&
             ad->quote.expires_unix - ad->quote.issued_unix <=
             ZSWAP_QUOTE_MAX_LIFETIME_SECS,
-        "expires_unix", "lifetime exceeds the structural cap");
+        "expires_unix", "must be within 60 seconds of creation; create a fresh quote with an earlier expiry time");
     validates_positive(errors, ad, seen_count);
     validates_custom(errors,
         ad->first_seen_unix <= ad->last_seen_unix,

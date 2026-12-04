@@ -210,10 +210,10 @@ bool db_shop_fulfill_validate(const struct shop_fulfill *row,
                      shop_fulfill_root(&row->fulfill, canonical_id) ==
                          SHOP_FULFILL_OK &&
                      memcmp(canonical_id, row->fulfill_id, 32) == 0,
-                     "fulfill_id", "must equal the signed wire root");
+                     "fulfill_id", "does not match the signed fulfillment; use the ID from the original signed fulfillment");
     validates_custom(errors,
                      shop_fulfill_verify(&row->fulfill) == SHOP_FULFILL_OK,
-                     "wire", "must carry a valid signed fulfillment");
+                     "wire", "could not be verified; provide the original signed fulfillment without changes");
     validates_custom(errors, market_review_state_valid(row->review_state),
                      "review_state", "not a canonical moderation state");
     validates_custom(errors, row->withdrawn_unix >= 0,
