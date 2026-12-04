@@ -1111,7 +1111,7 @@ void zcl_native_handle_app_build(const struct zcl_command_request *request,
     if (!z) {
         if (reply)
             zcl_package_copy_fail(reply, "ALLOCATION_FAILED", false,
-                                  "app.build state allocation failed",
+                                  "Cannot prepare your app build. Check the request and available memory, then try again.",
                                   ZAB_COMMAND);
         return;
     }

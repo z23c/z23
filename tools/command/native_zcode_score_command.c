@@ -274,7 +274,7 @@ void zcl_native_handle_zcode_package_dev_score_show(
         !zsc_hex_fixed(request->input, "root", root, sizeof(root)) ||
         vcs_object_load_raw_bounded(workspace, root,
             VCS_ZCODE_SCORE_WIRE_BYTES, &wire, &len) != 0) {
-        free(wire); zsc_fail(reply, "SCORE_NOT_FOUND", "score receipt is absent");
+        free(wire); zsc_fail(reply, "SCORE_NOT_FOUND", "Cannot read the score receipt. Check the workspace and receipt root, then try again.");
         return;
     }
     struct vcs_zcode_score_receipt_v1 score; uint8_t derived[32];
@@ -284,7 +284,7 @@ void zcl_native_handle_zcode_package_dev_score_show(
         vcs_zcode_score_receipt_id(&score, derived) == VCS_ZCODE_SCORE_OK &&
         memcmp(root, derived, 32) == 0;
     free(wire);
-    if (!ok) { zsc_fail(reply, "SCORE_CORRUPT", "stored receipt did not reverify"); return; }
+    if (!ok) { zsc_fail(reply, "SCORE_CORRUPT", "The saved score receipt could not be verified. Check that you have the correct receipt root and a valid copy of the receipt."); return; }
     zsc_render(&reply->data, &score);
     zsc_push_hex(&reply->data, "score_receipt_root", root, sizeof(root));
 }

@@ -116,7 +116,7 @@ bool zcl_native_zcode_policy_allows(
     vcs_zcode_sovereignty_policy_free(policy);
     if (zp_error_writable(error_out, error_capacity))
       (void)snprintf(error_out, error_capacity, "%s",
-                     load_error[0] ? load_error : "local policy allocation failed");
+                     load_error[0] ? load_error : "There is not enough memory to load your local policy. Close other apps and try again.");
     return false;
   }
   struct vcs_zcode_sovereignty_decision decision =
