@@ -97,14 +97,17 @@ static const char *coin_roots_parse_query(const char *path,
     if (count) {
         if (!coin_roots_parse_number(count, COIN_ROOTS_MAX_COUNT, &v) ||
             v < 1)
-            return "count must be an integer from 1 to 100";
+            return "count must be a whole number from 1 to 100; "
+                   "use count=10 or omit count for the default";
         q->count = (size_t)v;
     }
     const char *height = coin_roots_query_value(query, "height");
     if (height) {
         if (!coin_roots_parse_number(height, INT32_MAX, &v) ||
             v % MMR_COMMITMENT_INTERVAL != 0)
-            return "height must be a non-negative multiple of 100";
+            return "height must be a whole number from 0 to 2147483647 "
+                   "and a multiple of 100; use height=100 or omit height "
+                   "for recent boundaries";
         q->has_height = true;
         q->height = (int32_t)v;
     }

@@ -13,7 +13,8 @@ size_t api_serve_protocol_member(const char *name, const char *freshness,
     if (!api_app_protocol_show_json(name, &result)) {
         json_free(&result);
         return api_json_error(response, response_max, JSON_404_HEADERS,
-                              "Protocol not found");
+                              "Protocol not found; use /api/protocols "
+                              "to list available protocol names");
     }
     api_json_add_freshness(&result, freshness, -1);
     size_t n = api_json_ok(response, response_max, &result);
@@ -30,7 +31,8 @@ size_t api_serve_transaction_type_member(const char *type,
     if (!zcl_transaction_type_show_json(type, &result)) {
         json_free(&result);
         return api_json_error(response, response_max, JSON_404_HEADERS,
-                              "Transaction type not found");
+                              "Transaction type not found; use "
+                              "/api/transaction-types to list available types");
     }
     api_json_add_freshness(&result, freshness, -1);
     size_t n = api_json_ok(response, response_max, &result);

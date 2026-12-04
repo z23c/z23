@@ -424,7 +424,8 @@ bool network_onion_remote_status_rpc(const struct json_value *params,
     if (!parsed) {
         err.status = ZCL_NATIVE_BODY_INTERNAL;
         snprintf(err.message, sizeof(err.message),
-                 "INTERNAL: unreadable response; retry");
+                 "The remote status response could not be read as JSON; "
+                 "retry, and if this continues, check the remote node's /status response");
         return onion_remote_status_refuse(result, &err);
     }
     return true;
