@@ -324,14 +324,14 @@ bool zcl_present_model_page_count_v1(
 {
     if (!page_count)
         return render_error(error, error_cap,
-                            "visual model page-count output is missing");
+                            "Could not prepare the page list. Close this view and try again.");
     *page_count = 0;
     if (!zcl_present_model_validate_v1(model, error, error_cap)) return false;
     uint32_t start = 0, end = 0, count = 0;
     (void)page_bounds(model, 0, &start, &end, &count);
     if (count == 0 || count > ZCL_PRESENT_MODEL_PAGES_MAX)
         return render_error(error, error_cap,
-                            "visual model exceeds its page bound");
+                            "This view has too many pages to display. Open a smaller selection.");
     *page_count = count;
     if (error && error_cap > 0) error[0] = '\0';
     return true;
@@ -456,7 +456,7 @@ bool zcl_present_model_render_editor_v1(const struct zcl_present_model_v1 *model
     struct zcl_present_model_bitmap_v1 *bitmap, char *error, size_t error_cap)
 {
     if (!model || model->kind != ZCL_PRESENT_MODEL_FORM)
-        return render_error(error, error_cap, "local editor requires a bounded form");
+        return render_error(error, error_cap, "This content cannot be opened as a form. Return to the previous view.");
     return render_page(model, 0, bitmap, error, error_cap, false);
 }
 
@@ -472,7 +472,7 @@ bool zcl_present_model_render_list_v1(const struct zcl_present_model_v1 *model,
     struct zcl_present_model_bitmap_v1 *bitmap, char *error, size_t error_cap)
 {
     if (!model || model->kind != ZCL_PRESENT_MODEL_TABLE)
-        return render_error(error, error_cap, "local list requires a bounded table");
+        return render_error(error, error_cap, "This content cannot be opened as a list. Return to the previous view.");
     return render_page(model, 0, bitmap, error, error_cap, false);
 }
 

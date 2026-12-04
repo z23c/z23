@@ -156,14 +156,14 @@ size_t factoids_emit_section_16_difficulty(uint8_t *buf, size_t cap, size_t off,
             "<p><b>All-time hardest block:</b> compact target "
             "<code>0x%08" PRIx64 "</code> at block "
             "<a href='/explorer/block/%" PRId64 "'>%" PRId64 "</a> (%s)</p>"
-            "<p><b>Easiest (powLimit) target <code>0x1f07ffff</code>:</b> used "
+            "<p><b>Easiest allowed mining target <code>0x1f07ffff</code>:</b> used "
             "by %s blocks (genesis through block %" PRId64 ")</p>"
-            "<p><b>Per-block retarget:</b> %s distinct targets across the most "
+            "<p><b>Mining target adjustments:</b> %s distinct targets across the most "
             "recent %s blocks (%.1f%% unique)</p>"
             "<p><b>Cumulative chain-work at tip:</b> ~%.2f &times; "
             "10<sup>%d</sup> (~2<sup>%.1f</sup>)</p>"
             "<p><b>Difficulty vs. the Feb-2018 peak:</b> ~%s&times; lower "
-            "(from decoded compact-bits targets)</p>"
+            "(calculated from each block's mining target)</p>"
             "<p><b>SHA3 Receipt:</b> <code>%s</code></p>"
             "</div>",
             (uint64_t)((uint32_t)min_bits), hard_h, hard_h, hard_ts,

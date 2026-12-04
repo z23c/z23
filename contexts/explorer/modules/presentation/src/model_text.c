@@ -197,7 +197,7 @@ static bool text_reset_output(char *out, size_t out_cap, size_t *out_len,
 {
     if (!out || out_cap == 0 || !out_len)
         return text_error(error, error_cap,
-                          "presentation text output is incomplete");
+                          "Could not prepare the text view. Close it and try again.");
     out[0] = '\0';
     *out_len = 0;
     return true;
@@ -213,7 +213,7 @@ static bool text_check_range(const struct zcl_present_model_v1 *model,
         return text_error(error, error_cap, model_why);
     if (page_index >= pages || begin > end || end > model->item_count)
         return text_error(error, error_cap,
-                          "presentation text page is out of range");
+                          "This text page does not exist. Open the first page.");
     return true;
 }
 
@@ -335,7 +335,7 @@ bool zcl_present_model_text_all_v1(
 {
     if (!model)
         return text_error(error, error_cap,
-                          "presentation text model is missing");
+                          "There is no content to display. Close this view and open it again.");
     return text_document(model, 0, model->item_count, 0, 1,
                          out, out_cap, out_len, error, error_cap);
 }
@@ -347,11 +347,11 @@ bool zcl_present_model_text_page_v1(
 {
     if (!page_count)
         return text_error(error, error_cap,
-                          "presentation text output is incomplete");
+                          "Could not prepare the text view. Close it and try again.");
     *page_count = 0;
     if (!model)
         return text_error(error, error_cap,
-                          "presentation text model is missing");
+                          "There is no content to display. Close this view and open it again.");
     uint32_t pages =
         (model->item_count + ZCL_PRESENT_MODEL_TEXT_ITEMS_PER_PAGE - 1u) /
         ZCL_PRESENT_MODEL_TEXT_ITEMS_PER_PAGE;
@@ -359,7 +359,7 @@ bool zcl_present_model_text_page_v1(
     *page_count = pages;
     if (page_index >= pages)
         return text_error(error, error_cap,
-                          "presentation text page is out of range");
+                          "This text page does not exist. Open the first page.");
     uint32_t begin = page_index * ZCL_PRESENT_MODEL_TEXT_ITEMS_PER_PAGE;
     uint32_t end = begin + ZCL_PRESENT_MODEL_TEXT_ITEMS_PER_PAGE;
     if (end > model->item_count) end = model->item_count;
