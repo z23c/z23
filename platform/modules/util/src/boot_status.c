@@ -47,9 +47,44 @@ static char    g_blocker_reason[256];
 static char    g_source_id_sha256[65];
 static _Atomic uint64_t g_publish_sequence;
 
+/* A rejected field is empty, never a plausible truncated identifier or path. */
+static bool boot_status_copy(char *dst, size_t cap, const char *src)
+{
+    if (!dst || !cap) return false;
+    dst[0] = '\0';
+    if (!src) return false;
+    size_t n = 0;
+    while (n < cap && src[n]) n++;
+    if (n == cap) return false;
+    memcpy(dst, src, n + 1);
+    return true;
+}
+
+static int64_t boot_status_duration(int64_t end, int64_t start)
+{
+    if (end < start) return 0;
+    if (start < 0 && end > INT64_MAX + start) return INT64_MAX;
+    return end - start;
+}
+
+static bool boot_status_strings_valid(const struct boot_status_snapshot *s)
+{
+    const struct { const char *s; size_t cap; } fields[] = {
+        {s->phase, sizeof(s->phase)}, {s->stage, sizeof(s->stage)},
+        {s->activity, sizeof(s->activity)}, {s->blocker, sizeof(s->blocker)},
+        {s->blocker_reason, sizeof(s->blocker_reason)},
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        if (!memchr(fields[i].s, '\0', fields[i].cap)) return false;
+    return true;
+}
+
 static bool boot_status_source_id_valid(const char *id)
 {
-    if (!id || strnlen(id, 65) != 64) return false;
+    if (!id) return false;
+    size_t len = 0;
+    while (len < 65 && id[len]) len++;
+    if (len != 64) return false;
     for (size_t i = 0; i < 64; i++)
         if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f')))
             return false;
@@ -78,52 +113,57 @@ static bool boot_status_snapshot_same(
 const char *boot_status_phase_for_stage(int stage, bool *rpc_bound,
                                          bool *serving)
 {
-    bool rb = false, sv = false;
-    const char *phase;
-
-    switch ((enum boot_stage)stage) {
-    case BOOT_STAGE_INIT:
-    case BOOT_STAGE_DATADIR_LOCKED:
-        phase = "starting";
-        break;
-    case BOOT_STAGE_CRYPTO_READY:
-    case BOOT_STAGE_DB_OPEN:
-    case BOOT_STAGE_WALLET_LOADED:
-        phase = "loading";
-        break;
-    case BOOT_STAGE_BLOCK_INDEX_LOADED:
-    case BOOT_STAGE_CHAIN_TIP_RESOLVED:
-        phase = "chain";
-        break;
-    case BOOT_STAGE_NETWORK_READY:
-    case BOOT_STAGE_SERVICES_RUNNING:
-        phase = "network";
-        break;
-    case BOOT_STAGE_READY:
-        phase = "serving";
-        rb = true;
-        sv = true;
-        break;
-    case BOOT_STAGE_SHUTDOWN_REQUESTED:
-    case BOOT_STAGE_SHUTDOWN_COMPLETE:
-        phase = "shutdown";
-        break;
-    default:
-        phase = "unknown";
-        break;
-    }
+    static const char *const phases[BOOT_STAGE__MAX] = {
+        [BOOT_STAGE_INIT] = "starting", [BOOT_STAGE_DATADIR_LOCKED] = "starting",
+        [BOOT_STAGE_CRYPTO_READY] = "loading", [BOOT_STAGE_DB_OPEN] = "loading",
+        [BOOT_STAGE_WALLET_LOADED] = "loading",
+        [BOOT_STAGE_BLOCK_INDEX_LOADED] = "chain", [BOOT_STAGE_CHAIN_TIP_RESOLVED] = "chain",
+        [BOOT_STAGE_NETWORK_READY] = "network", [BOOT_STAGE_SERVICES_RUNNING] = "network",
+        [BOOT_STAGE_READY] = "serving",
+        [BOOT_STAGE_SHUTDOWN_REQUESTED] = "shutdown", [BOOT_STAGE_SHUTDOWN_COMPLETE] = "shutdown",
+    };
     if (rpc_bound)
-        *rpc_bound = rb;
+        *rpc_bound = stage == BOOT_STAGE_READY;
     if (serving)
-        *serving = sv;
-    return phase;
+        *serving = stage == BOOT_STAGE_READY;
+    if (stage < 0 || stage >= BOOT_STAGE__MAX) return "unknown";
+    return phases[stage] ? phases[stage] : "unknown";
 }
 
 /* ── Serialization (pure) ────────────────────────────────────────────── */
+static void boot_status_write_stages(const struct boot_status_snapshot *snap,
+                                      struct json_value *root)
+{
+    if (snap->stages_len == 0) return;
+    struct json_value stages;
+    json_init(&stages);
+    json_set_array(&stages);
+    for (int32_t i = 0; i < snap->stages_len; i++) {
+        struct json_value entry;
+        json_init(&entry);
+        json_set_object(&entry);
+        (void)json_push_kv_int(&entry, "stage", snap->stages[i].stage);
+        (void)json_push_kv_int(&entry, "ms", snap->stages[i].ms);
+        (void)json_push_back(&stages, &entry);
+        json_free(&entry);
+    }
+    (void)json_push_kv(root, "stages", &stages);
+    json_free(&stages);
+}
+
+static bool boot_status_serializable(const struct boot_status_snapshot *snap)
+{
+    return snap->stages_len >= 0 && snap->stages_len <= ZCL_BOOT_STATUS_STAGES_MAX &&
+           boot_status_strings_valid(snap);
+}
+
 size_t boot_status_write_json(const struct boot_status_snapshot *snap,
                               char *buf, size_t buflen)
 {
     if (!snap || !buf || buflen == 0)
+        return 0;
+    buf[0] = '\0';
+    if (!boot_status_serializable(snap))
         return 0;
 
     struct json_value root;
@@ -161,27 +201,14 @@ size_t boot_status_write_json(const struct boot_status_snapshot *snap,
     /* Emitted only once this boot has observed a stage transition, so a
      * beacon from a boot that never noted one keeps exactly the v1 field
      * set — the array can never fabricate a stage. */
-    if (snap->stages_len > 0) {
-        struct json_value stages;
-        json_init(&stages);
-        json_set_array(&stages);
-        for (int32_t i = 0; i < snap->stages_len; i++) {
-            struct json_value entry;
-            json_init(&entry);
-            json_set_object(&entry);
-            (void)json_push_kv_int(&entry, "stage", snap->stages[i].stage);
-            (void)json_push_kv_int(&entry, "ms", snap->stages[i].ms);
-            (void)json_push_back(&stages, &entry);
-            json_free(&entry);
-        }
-        (void)json_push_kv(&root, "stages", &stages);
-        json_free(&stages);
-    }
+    boot_status_write_stages(snap, &root);
 
     size_t n = json_write(&root, buf, buflen);
     json_free(&root);
-    if (n == 0 || n >= buflen)
+    if (n == 0 || n >= buflen) {
+        buf[0] = '\0';
         return 0;
+    }
     return n;
 }
 
@@ -192,38 +219,31 @@ static void boot_status_snapshot_locked(struct boot_status_snapshot *out)
     memcpy(out->source_id_sha256, g_source_id_sha256, sizeof(out->source_id_sha256));
     bool rb = false, sv = false;
     const char *phase = boot_status_phase_for_stage(g_stage_ordinal, &rb, &sv);
-    snprintf(out->phase, sizeof(out->phase), "%s", phase);
-    snprintf(out->stage, sizeof(out->stage), "%s",
-             boot_stage_name((enum boot_stage)g_stage_ordinal));
+    (void)boot_status_copy(out->phase, sizeof(out->phase), phase);
+    (void)boot_status_copy(out->stage, sizeof(out->stage), boot_stage_name((enum boot_stage)g_stage_ordinal));
     out->stage_ordinal = g_stage_ordinal;
     out->height = g_height;
     out->rpc_bound = rb;
     out->serving = sv;
     out->started_unix = g_started_unix;
     out->updated_unix = platform_time_wall_unix();
-    out->elapsed_s = out->updated_unix - g_started_unix;
-    if (out->elapsed_s < 0)
-        out->elapsed_s = 0;
-    snprintf(out->activity, sizeof(out->activity), "%s", g_activity);
+    out->elapsed_s = boot_status_duration(out->updated_unix, g_started_unix);
+    (void)boot_status_copy(out->activity, sizeof(out->activity), g_activity);
     out->progress_current = g_progress_current;
     out->progress_target = g_progress_target;
-    snprintf(out->blocker, sizeof(out->blocker), "%s", g_blocker);
-    snprintf(out->blocker_reason, sizeof(out->blocker_reason), "%s",
-             g_blocker_reason);
+    (void)boot_status_copy(out->blocker, sizeof(out->blocker), g_blocker);
+    (void)boot_status_copy(out->blocker_reason, sizeof(out->blocker_reason), g_blocker_reason);
     /* Per-stage durations: each mark measures the time the PREVIOUS stage
      * (or boot start, before the first mark) held, and the current stage's
      * entry measures from its transition to now — so the entries always sum
      * to elapsed boot time at the moment of this snapshot. */
-    int64_t now_mono = platform_time_monotonic_ms() - g_started_mono_ms;
-    if (now_mono < 0)
-        now_mono = 0;                  /* coarse clock: never report negative */
+    int64_t now_mono = boot_status_duration(platform_time_monotonic_ms(),
+                                            g_started_mono_ms);
     for (int32_t i = 0; i < g_stage_marks_len; i++) {
         int64_t prev = i > 0 ? g_stage_mark_mono_ms[i - 1] : 0;
         int64_t end = i == g_stage_marks_len - 1 ? now_mono
                                                  : g_stage_mark_mono_ms[i];
-        int64_t ms = end - prev;
-        if (ms < 0)
-            ms = 0;                /* coarse clock: never report negative */
+        int64_t ms = boot_status_duration(end, prev);
         out->stages[i].stage = g_stage_mark_stage[i];
         out->stages[i].ms = ms;
     }
@@ -235,6 +255,20 @@ static void boot_status_snapshot_locked(struct boot_status_snapshot *out)
  * new one, never a torn write. Best-effort: logs a warning and continues on
  * failure so boot never depends on observability succeeding. Caller holds
  * g_lock. */
+static bool boot_status_create_staging(const char *resolved, char *path, size_t cap,
+                                        struct platform_private_file *staging)
+{
+    for (unsigned attempt = 0; attempt < 64; attempt++) {
+        uint64_t sequence = atomic_fetch_add_explicit(
+            &g_publish_sequence, 1, memory_order_relaxed);
+        int written = snprintf(path, cap, "%s.tmp.%llu", resolved,
+                               (unsigned long long)sequence);
+        if (written < 0 || (size_t)written >= cap) return false;
+        if (platform_private_file_create(path, staging)) return true;
+    }
+    return false;
+}
+
 static void boot_status_publish_locked(void)
 {
     if (g_datadir[0] == '\0')
@@ -255,8 +289,12 @@ static void boot_status_publish_locked(void)
     }
 
     char final_path[600];
-    snprintf(final_path, sizeof(final_path), "%s/%s", g_datadir,
+    int written = snprintf(final_path, sizeof(final_path), "%s/%s", g_datadir,
              ZCL_BOOT_STATUS_FILENAME);
+    if (written < 0 || (size_t)written >= sizeof(final_path)) {
+        LOG_WARN("boot_status", "status destination path is too long");
+        return;
+    }
     char resolved[640], parent[600];
     if (!platform_private_destination_resolve(
             final_path, resolved, sizeof(resolved), parent, sizeof(parent))) {
@@ -270,16 +308,7 @@ static void boot_status_publish_locked(void)
     char tmp_path[700] = "";
     struct platform_private_file staging;
     platform_private_file_init(&staging);
-    bool created = false;
-    for (unsigned attempt = 0; attempt < 64 && !created; attempt++) {
-        uint64_t sequence = atomic_fetch_add_explicit(
-            &g_publish_sequence, 1, memory_order_relaxed);
-        int written = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%llu",
-                               resolved, (unsigned long long)sequence);
-        created = written > 0 && (size_t)written < sizeof(tmp_path) &&
-                  platform_private_file_create(tmp_path, &staging);
-    }
-    if (!created) {
+    if (!boot_status_create_staging(resolved, tmp_path, sizeof(tmp_path), &staging)) {
         LOG_WARN("boot_status", "cannot create private status staging file");
         return;
     }
@@ -309,7 +338,11 @@ void boot_status_init_source(const char *datadir, const char *source_id)
         pthread_mutex_unlock(&g_lock);
         return;
     }
-    snprintf(g_datadir, sizeof(g_datadir), "%s", datadir);
+    if (!boot_status_copy(g_datadir, sizeof(g_datadir), datadir)) {
+        LOG_WARN("boot_status", "datadir is too long; status writer disarmed");
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     g_source_id_sha256[0] = '\0';
     if (boot_status_source_id_valid(source_id))
         memcpy(g_source_id_sha256, source_id, sizeof(g_source_id_sha256));
@@ -340,7 +373,8 @@ void boot_status_note_stage(int stage)
     if (g_datadir[0] != '\0') {
         g_stage_ordinal = stage;
         if (g_stage_marks_len < ZCL_BOOT_STATUS_STAGES_MAX) {
-            int64_t mark = platform_time_monotonic_ms() - g_started_mono_ms;
+            int64_t mark = boot_status_duration(platform_time_monotonic_ms(),
+                                                 g_started_mono_ms);
             g_stage_mark_stage[g_stage_marks_len] = stage;
             g_stage_mark_mono_ms[g_stage_marks_len] = mark > 0 ? mark : 0;
             g_stage_marks_len++;
@@ -399,14 +433,19 @@ void boot_status_set_progress(const char *activity, int64_t current,
         return;
     }
 
+    if (strlen(activity) >= sizeof(g_activity)) {
+        LOG_WARN("boot_status", "progress activity is too long");
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     bool activity_changed = strcmp(g_activity, activity) != 0;
-    snprintf(g_activity, sizeof(g_activity), "%s", activity);
+    (void)boot_status_copy(g_activity, sizeof(g_activity), activity);
     g_progress_current = current;
     g_progress_target = target;
     int64_t now = platform_time_monotonic_ms();
     if (activity_changed || current == target ||
         g_progress_published_mono_ms == 0 ||
-        now - g_progress_published_mono_ms >= 1000) {
+        boot_status_duration(now, g_progress_published_mono_ms) >= 1000) {
         boot_status_publish_locked();
         g_progress_published_mono_ms = now;
     }
@@ -420,9 +459,11 @@ void boot_status_set_blocker(const char *id, const char *reason)
         g_blocker[0] = '\0';
         g_blocker_reason[0] = '\0';
     } else {
-        snprintf(g_blocker, sizeof(g_blocker), "%s", id);
-        snprintf(g_blocker_reason, sizeof(g_blocker_reason), "%s",
-                 reason ? reason : "");
+        if (!boot_status_copy(g_blocker, sizeof(g_blocker), id))
+            (void)boot_status_copy(g_blocker, sizeof(g_blocker), "boot_blocker_invalid");
+        if (!boot_status_copy(g_blocker_reason, sizeof(g_blocker_reason), reason ? reason : ""))
+            (void)boot_status_copy(g_blocker_reason, sizeof(g_blocker_reason),
+                                    "Boot stopped; blocker reason exceeds beacon capacity");
     }
     if (g_datadir[0] != '\0')
         boot_status_publish_locked();
@@ -433,7 +474,7 @@ void boot_status_set_blocker(const char *id, const char *reason)
 static void boot_status_set_err(char *err, size_t errlen, const char *message)
 {
     if (err && errlen)
-        snprintf(err, errlen, "%s", message);
+        (void)boot_status_copy(err, errlen, message);
 }
 
 /* Reads boot_status.json into raw as a stable, NUL-terminated snapshot and
@@ -442,7 +483,12 @@ static int64_t boot_status_read_raw(const char *datadir, char raw[4096],
                                     char *err, size_t errlen)
 {
     char path[600];
-    snprintf(path, sizeof(path), "%s/%s", datadir, ZCL_BOOT_STATUS_FILENAME);
+    int written = snprintf(path, sizeof(path), "%s/%s", datadir,
+                            ZCL_BOOT_STATUS_FILENAME);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        boot_status_set_err(err, errlen, "boot status path is too long");
+        return -1;
+    }
 
     struct platform_positioned_file file;
     struct platform_positioned_file_snapshot before, after;
@@ -450,8 +496,7 @@ static int64_t boot_status_read_raw(const char *datadir, char raw[4096],
     if (!platform_positioned_file_open(&file, path) ||
         !platform_positioned_file_snapshot(&file, &before) ||
         before.size == 0 || before.size >= 4096) {
-        if (err && errlen)
-            snprintf(err, errlen, "no valid boot_status.json at %s", path);
+        boot_status_set_err(err, errlen, "no valid boot_status.json at requested path");
         platform_positioned_file_close(&file);
         return -1;
     }
@@ -524,10 +569,8 @@ static bool boot_status_state_consistent(const struct json_value *doc,
 static void boot_status_copy_required(const struct json_value *doc,
                                       struct boot_status_snapshot *out)
 {
-    snprintf(out->phase, sizeof(out->phase), "%s",
-             json_get_str(json_get(doc, "phase")));
-    snprintf(out->stage, sizeof(out->stage), "%s",
-             json_get_str(json_get(doc, "stage")));
+    (void)boot_status_copy(out->phase, sizeof(out->phase), json_get_str(json_get(doc, "phase")));
+    (void)boot_status_copy(out->stage, sizeof(out->stage), json_get_str(json_get(doc, "stage")));
     out->stage_ordinal = (int32_t)json_get_int(json_get(doc, "stage_ordinal"));
     out->height = json_get_int(json_get(doc, "height"));
     out->rpc_bound = json_get_bool(json_get(doc, "rpc_bound"));
@@ -562,8 +605,7 @@ static bool boot_status_read_progress(const struct json_value *doc,
     if (!boot_status_progress_valid(activity, current, target,
                                     sizeof(out->activity), expected_serving))
         return false;
-    snprintf(out->activity, sizeof(out->activity), "%s",
-             json_get_str(activity));
+    (void)boot_status_copy(out->activity, sizeof(out->activity), json_get_str(activity));
     out->progress_current = json_get_int(current);
     out->progress_target = json_get_int(target);
     return true;
@@ -592,10 +634,8 @@ static bool boot_status_read_blocker(const struct json_value *doc,
          strlen(json_get_str(bv)) >= sizeof(out->blocker) ||
          strlen(json_get_str(brv)) >= sizeof(out->blocker_reason)))
         return false;
-    snprintf(out->blocker, sizeof(out->blocker), "%s",
-             bv ? json_get_str(bv) : "");
-    snprintf(out->blocker_reason, sizeof(out->blocker_reason), "%s",
-             brv ? json_get_str(brv) : "");
+    (void)boot_status_copy(out->blocker, sizeof(out->blocker), bv ? json_get_str(bv) : "");
+    (void)boot_status_copy(out->blocker_reason, sizeof(out->blocker_reason), brv ? json_get_str(brv) : "");
     return true;
 }
 
@@ -644,6 +684,47 @@ static bool boot_status_read_stages(const struct json_value *doc,
     return out->stages[out->stages_len - 1].stage == out->stage_ordinal;
 }
 
+static bool boot_status_decode(struct json_value *doc,
+                                 struct boot_status_snapshot *out,
+                                 char *err, size_t errlen)
+{
+    if (!boot_status_fields_typed(doc)) {
+        boot_status_set_err(
+            err, errlen,
+            "boot_status.json schema or required field type is invalid");
+        return false;
+    }
+    if (!boot_status_numbers_valid(doc)) {
+        boot_status_set_err(err, errlen,
+                            "boot_status.json numeric invariant is invalid");
+        return false;
+    }
+    bool expected_serving = false;
+    if (!boot_status_state_consistent(doc, &expected_serving)) {
+        boot_status_set_err(
+            err, errlen, "boot_status.json stage/phase state is contradictory");
+        return false;
+    }
+    boot_status_copy_required(doc, out);
+    boot_status_read_source(doc, out);
+    if (!boot_status_read_progress(doc, out, expected_serving)) {
+        boot_status_set_err(err, errlen,
+                            "boot_status.json progress fields are invalid");
+        return false;
+    }
+    if (!boot_status_read_blocker(doc, out)) {
+        boot_status_set_err(err, errlen,
+                            "boot_status.json blocker fields are invalid");
+        return false;
+    }
+    if (!boot_status_read_stages(doc, out)) {
+        boot_status_set_err(err, errlen,
+                            "boot_status.json stage timings are invalid");
+        return false;
+    }
+    return true;
+}
+
 bool boot_status_read(const char *datadir, struct boot_status_snapshot *out,
                       char *err, size_t errlen)
 {
@@ -658,12 +739,9 @@ bool boot_status_read(const char *datadir, struct boot_status_snapshot *out,
     out->height = -1;
     out->progress_current = -1;
     out->progress_target = -1;
-
     char raw[4096];
     int64_t r = boot_status_read_raw(datadir, raw, err, errlen);
-    if (r < 0)
-        return false;
-
+    if (r < 0) return false;
     struct json_value doc;
     if (!json_read(&doc, raw, (size_t)r) || doc.type != JSON_OBJ) {
         json_free(&doc);
@@ -671,46 +749,7 @@ bool boot_status_read(const char *datadir, struct boot_status_snapshot *out,
                             "boot_status.json is not a JSON object");
         return false;
     }
-    if (!boot_status_fields_typed(&doc)) {
-        json_free(&doc);
-        boot_status_set_err(
-            err, errlen,
-            "boot_status.json schema or required field type is invalid");
-        return false;
-    }
-    if (!boot_status_numbers_valid(&doc)) {
-        json_free(&doc);
-        boot_status_set_err(err, errlen,
-                            "boot_status.json numeric invariant is invalid");
-        return false;
-    }
-    bool expected_serving = false;
-    if (!boot_status_state_consistent(&doc, &expected_serving)) {
-        json_free(&doc);
-        boot_status_set_err(
-            err, errlen, "boot_status.json stage/phase state is contradictory");
-        return false;
-    }
-    boot_status_copy_required(&doc, out);
-    boot_status_read_source(&doc, out);
-    if (!boot_status_read_progress(&doc, out, expected_serving)) {
-        json_free(&doc);
-        boot_status_set_err(err, errlen,
-                            "boot_status.json progress fields are invalid");
-        return false;
-    }
-    if (!boot_status_read_blocker(&doc, out)) {
-        json_free(&doc);
-        boot_status_set_err(err, errlen,
-                            "boot_status.json blocker fields are invalid");
-        return false;
-    }
-    if (!boot_status_read_stages(&doc, out)) {
-        json_free(&doc);
-        boot_status_set_err(err, errlen,
-                            "boot_status.json stage timings are invalid");
-        return false;
-    }
+    bool ok = boot_status_decode(&doc, out, err, errlen);
     json_free(&doc);
-    return true;
+    return ok;
 }

@@ -45,6 +45,45 @@ static void boot_phase_notify_progress(const char *status)
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <limits.h>
+
+/* Monotonic clocks can be reset in fixtures; never subtract signed extremes. */
+static int64_t boot_phase_elapsed(int64_t start)
+{
+    int64_t now = platform_time_monotonic_ms();
+    if (now <= start) return 0;
+    uint64_t span = (uint64_t)now - (uint64_t)start;
+    return span > INT64_MAX ? INT64_MAX : (int64_t)span;
+}
+
+/* Names are telemetry: a bounded prefix is intentional, including on failure. */
+static void boot_phase_copy_name(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) return;
+    if (!src || !src[0]) src = "(unnamed)";
+    size_t n = 0;
+    while (n < cap - 1 && src[n]) n++;
+    memmove(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Exact floor(done * 100 / total), clamped to completion, without a product. */
+static unsigned boot_phase_percent(uint64_t done, uint64_t total)
+{
+    if (total == 0) return 0;
+    if (done >= total) return 100;
+    uint64_t remainder = 0;
+    unsigned percent = 0;
+    for (unsigned i = 0; i < 100; i++) {
+        if (remainder >= total - done) {
+            remainder -= total - done;
+            percent++;
+        } else {
+            remainder += done;
+        }
+    }
+    return percent;
+}
 
 #define BOOT_PHASE_STALL_SECS (BOOT_STEP_BUDGET_MS / 1000)
 
@@ -203,7 +242,7 @@ static uint64_t boot_step_delta(uint64_t *seen_count, int64_t *seen_tick)
     uint64_t count = boot_step_evidence_count();
     int64_t  tick  = boot_progress_last_us();
     uint64_t delta = count > *seen_count ? count - *seen_count : 0;
-    if (tick != *seen_tick)
+    if (tick != *seen_tick && delta < UINT64_MAX)
         delta++;
     *seen_count = count;
     *seen_tick  = tick;
@@ -270,8 +309,10 @@ static void boot_step_emit(const char *name, enum boot_step_state st,
      * progress. The record above is still emitted either way — telemetry
      * is unconditional, budget is earned. */
     char status[200];
-    snprintf(status, sizeof(status), "boot %s %s %llds",
+    int written = snprintf(status, sizeof(status), "boot %s %s %llds",
              nm, boot_step_state_name(st), (long long)(elapsed_ms / 1000));
+    if (written < 0 || (size_t)written >= sizeof(status))
+        boot_phase_copy_name(status, sizeof(status), "boot step progress");
     if (boot_step_state_earns_budget(st))
         boot_phase_notify_progress(status);
     else
@@ -329,10 +370,11 @@ static bool boot_step_snapshot(char *name, size_t cap, int64_t *elapsed_ms,
         zcl_mutex_unlock(&g_step_mu);
         return false;
     }
-    snprintf(name, cap, "%s", g_step_name);
-    *elapsed_ms = platform_time_monotonic_ms() - g_step_start_ms;
+    boot_phase_copy_name(name, cap, g_step_name);
+    *elapsed_ms = boot_phase_elapsed(g_step_start_ms);
     *delta      = boot_step_delta(&g_step_seen_count, &g_step_seen_tick_us);
-    *report     = ++g_step_reports;
+    if (g_step_reports < UINT_MAX) g_step_reports++;
+    *report     = g_step_reports;
     zcl_mutex_unlock(&g_step_mu);
     return true;
 }
@@ -389,8 +431,8 @@ static void boot_step_close(enum boot_step_state st, const char *reason)
         return;
     }
     g_step_active = false;
-    snprintf(name, sizeof(name), "%s", g_step_name);
-    elapsed = platform_time_monotonic_ms() - g_step_start_ms;
+    boot_phase_copy_name(name, sizeof(name), g_step_name);
+    elapsed = boot_phase_elapsed(g_step_start_ms);
     report  = g_step_reports;
     id      = g_step_health_id;
     g_step_health_id = HEALTH_INVALID_ID;
@@ -420,9 +462,8 @@ void boot_step_enter(const char *name)
 
     char nm[BOOT_PHASE_NAME_MAX];
     boot_step_mutex_lock();
-    snprintf(g_step_name, sizeof(g_step_name), "%s",
-             (name && name[0]) ? name : "(unnamed)");
-    snprintf(nm, sizeof(nm), "%s", g_step_name);
+    boot_phase_copy_name(g_step_name, sizeof(g_step_name), name);
+    boot_phase_copy_name(nm, sizeof(nm), g_step_name);
     g_step_start_ms = platform_time_monotonic_ms();
     g_step_reports  = 0;
     g_step_active   = true;
@@ -454,9 +495,9 @@ static void boot_phase_on_stall(void *ctx)
 {
     struct boot_phase *p = (struct boot_phase *)ctx;
     if (!p) return;
-    int64_t elapsed = platform_time_monotonic_ms() - p->start_ms;
+    int64_t elapsed = boot_phase_elapsed(p->start_ms);
     uint64_t delta = boot_step_delta(&p->evidence_seen, &p->evidence_tick_us);
-    p->reports++;
+    if (p->reports < UINT_MAX) p->reports++;
     boot_step_emit(p->name,
                    boot_step_classify(elapsed, BOOT_STEP_BUDGET_MS, delta),
                    elapsed, BOOT_STEP_BUDGET_MS, delta, p->reports, NULL);
@@ -469,14 +510,7 @@ void boot_phase_begin(struct boot_phase *p, const char *name)
 {
     if (!p) return;
     memset(p, 0, sizeof(*p));
-    if (name) {
-        size_t n = strlen(name);
-        if (n >= BOOT_PHASE_NAME_MAX) n = BOOT_PHASE_NAME_MAX - 1;
-        memcpy(p->name, name, n);
-        p->name[n] = '\0';
-    } else {
-        snprintf(p->name, sizeof(p->name), "(unnamed)");
-    }
+    boot_phase_copy_name(p->name, sizeof(p->name), name);
     p->start_ms = platform_time_monotonic_ms();
     p->health_id = HEALTH_INVALID_ID;
     /* Seed the evidence baseline so the FIRST over-budget record diffs
@@ -506,7 +540,7 @@ void boot_phase_begin(struct boot_phase *p, const char *name)
 void boot_phase_end(struct boot_phase *p)
 {
     if (!p) return;
-    int64_t elapsed = platform_time_monotonic_ms() - p->start_ms;
+    int64_t elapsed = boot_phase_elapsed(p->start_ms);
     if (p->health_id != HEALTH_INVALID_ID) {
         health_unregister(p->health_id);
         p->health_id = HEALTH_INVALID_ID;
@@ -552,7 +586,7 @@ void boot_progress_note(const char *label, uint64_t done, uint64_t total)
     int64_t now  = platform_time_monotonic_ms();
     int64_t last = atomic_load_explicit(&g_boot_progress_log_ms,
                                         memory_order_relaxed);
-    if (now - last < 1000)
+    if (boot_phase_elapsed(last) < 1000)
         return;
     if (!atomic_compare_exchange_strong_explicit(
             &g_boot_progress_log_ms, &last, now,
@@ -564,7 +598,7 @@ void boot_progress_note(const char *label, uint64_t done, uint64_t total)
             "[boot-phase] PROGRESS %s %llu/%llu (%llu%%)\n",
             label ? label : "(unnamed)",
             (unsigned long long)done, (unsigned long long)total,
-            (unsigned long long)(done * 100 / total));
+            (unsigned long long)boot_phase_percent(done, total));
     else
         fprintf(stderr,  // obs-ok:boot-phase-trace-marker
             "[boot-phase] PROGRESS %s %llu\n",
@@ -573,13 +607,16 @@ void boot_progress_note(const char *label, uint64_t done, uint64_t total)
     boot_status_heartbeat();
 
     char status[160];
+    int written;
     if (total > 0)
-        snprintf(status, sizeof(status), "boot %s %llu/%llu",
+        written = snprintf(status, sizeof(status), "boot %s %llu/%llu",
                  label ? label : "(unnamed)",
                  (unsigned long long)done, (unsigned long long)total);
     else
-        snprintf(status, sizeof(status), "boot %s %llu",
+        written = snprintf(status, sizeof(status), "boot %s %llu",
                  label ? label : "(unnamed)", (unsigned long long)done);
+    if (written < 0 || (size_t)written >= sizeof(status))
+        boot_phase_copy_name(status, sizeof(status), "boot progress");
     boot_phase_notify_progress(status);
 }
 

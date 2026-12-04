@@ -74,7 +74,8 @@ atomic_uint_least64_t *boot_scan_counter(const char *name)
                      BOOT_SCAN_MAX_COUNTERS, name);
         return NULL;
     }
-    size_t len = strnlen(name, BOOT_SCAN_NAME_MAX - 1);
+    size_t len = 0;
+    while (len < BOOT_SCAN_NAME_MAX - 1 && name[len]) len++;
     memcpy(g_slots[n].name, name, len);
     g_slots[n].name[len] = '\0';
     atomic_store_explicit(&g_slots[n].value, 0, memory_order_relaxed);
@@ -98,10 +99,13 @@ void boot_scan_dump_json(struct json_value *out)
         return;
     json_set_object(out);
     size_t n = atomic_load_explicit(&g_count, memory_order_acquire);
-    for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; i < n; i++) {
+        uint_least64_t value = atomic_load_explicit(&g_slots[i].value,
+                                                    memory_order_relaxed);
+        /* JSON integers are signed; large scan counts must not become negative. */
         json_push_kv_int(out, g_slots[i].name,
-                         (int64_t)atomic_load_explicit(&g_slots[i].value,
-                                                       memory_order_relaxed));
+                         value > INT64_MAX ? INT64_MAX : (int64_t)value);
+    }
 }
 
 void boot_scan_log_summary(const char *tag)
@@ -117,15 +121,20 @@ void boot_scan_log_summary(const char *tag)
     char line[4096];
     size_t off = 0;
     int w = snprintf(line, sizeof(line), "[boot-scan] %s:", tag ? tag : "");
-    if (w > 0)
-        off = (size_t)w < sizeof(line) ? (size_t)w : sizeof(line) - 1;
+    if (w < 0 || (size_t)w >= sizeof(line)) {
+        LOG_WARN("boot_scan", "summary tag exceeds output capacity");
+        return;
+    }
+    off = (size_t)w;
     for (size_t i = 0; i < n; i++) {
         w = snprintf(line + off, sizeof(line) - off, " %s=%llu",
                      g_slots[i].name,
                      (unsigned long long)atomic_load_explicit(
                          &g_slots[i].value, memory_order_relaxed));
-        if (w <= 0)
+        if (w < 0) {
+            line[off] = '\0';
             break;
+        }
         if ((size_t)w >= sizeof(line) - off) {
             off = sizeof(line) - 1;
             break;
