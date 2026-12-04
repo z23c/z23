@@ -42,7 +42,7 @@ static int parse(const char *s, zu256256 *out)
 static int finish_output(int written)
 {
     if (written < 0 || fflush(stdout) != 0 || ferror(stdout)) {
-        fprintf(stderr, "zu256: output write failed\n");
+        fprintf(stderr, "zu256: cannot write the result; check the output destination and available space\n");
         return 1;
     }
     return 0;

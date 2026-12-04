@@ -34,33 +34,33 @@ static uint8_t *read_all(const char *path, size_t *len_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) {
-        zv_err("cannot open replay", path);
+        zv_err("cannot open replay; check the file path and read permissions", path);
         return NULL;
     }
     if (fseek(f, 0, SEEK_END) != 0) {
-        zv_err("fseek failed", path);
+        zv_err("cannot seek to the end of the replay; use a readable regular file", path);
         fclose(f);
         return NULL;
     }
     const long sz = ftell(f);
     if (sz <= 0 || (unsigned long)sz > ZV_MAX_REPLAY_BYTES) {
-        zv_err("bad replay size (0 or above the replay cap)", path);
+        zv_err("replay is empty or exceeds the size limit; choose a complete replay within the supported limit", path);
         fclose(f);
         return NULL;
     }
     if (fseek(f, 0, SEEK_SET) != 0) {
-        zv_err("fseek(set) failed", path);
+        zv_err("cannot return to the start of the replay; use a readable regular file", path);
         fclose(f);
         return NULL;
     }
     uint8_t *buf = malloc((size_t)sz);
     if (!buf) {
-        zv_err("malloc failed", path);
+        zv_err("not enough memory to read the replay; close other programs and try again", path);
         fclose(f);
         return NULL;
     }
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        zv_err("short read", path);
+        zv_err("could not read the complete replay; check that the file is readable and has not changed", path);
         free(buf);
         fclose(f);
         return NULL;
@@ -74,17 +74,17 @@ static int write_ppm(const char *path, const zdogview_frame *fr)
 {
     FILE *f = fopen(path, "wb");
     if (!f) {
-        zv_err("cannot write PPM", strerror(errno));
+        zv_err("cannot create the image; check the output folder and write permissions", strerror(errno));
         return ZDOGVIEW_FAIL;
     }
     if (fprintf(f, "P6\n%u %u\n255\n", ZDOGVIEW_WIDTH, ZDOGVIEW_HEIGHT) < 0 ||
         fwrite(fr->rgb, 1, sizeof(fr->rgb), f) != sizeof(fr->rgb)) {
-        zv_err("PPM write failed", path);
+        zv_err("cannot write the complete image; check available space and write permissions", path);
         fclose(f);
         return ZDOGVIEW_FAIL;
     }
     if (fclose(f) != 0) {
-        zv_err("PPM close failed", path);
+        zv_err("could not finish saving the image; check the output file before using it", path);
         return ZDOGVIEW_FAIL;
     }
     return ZDOGVIEW_OK;
