@@ -159,18 +159,18 @@ static bool fx_manifest_ok(struct fx_ctx *c, const uint8_t *m, size_t n,
     static const uint8_t zero[32] = {0};
     struct vcs_semantic_facts_info_v1 info;
     if (m == NULL || !vcs_semantic_facts_v1_info(m, n, &info))
-        return fx_fail(c, "invalid-manifest", "%s manifest of %s is invalid",
+        return fx_fail(c, "invalid-manifest", "%s manifest of %s is invalid; regenerate the semantic manifests and retry",
                        which, c->tu->source);
     if (!info.present)
-        return fx_fail(c, "no-facts", "%s manifest of %s has no facts",
+        return fx_fail(c, "no-facts", "%s manifest of %s has no facts; regenerate with a facts-enabled producer and retry",
                        which, c->tu->source);
     if (!info.complete)
         return fx_fail(c, "manifest-truncated",
-                       "%s manifest of %s hit a producer cap", which,
+                       "%s manifest of %s hit a producer cap; complete facts are needed to narrow verification", which,
                        c->tu->source);
     if (memcmp(info.producer, zero, 32) == 0)
         return fx_fail(c, "producer-unknown",
-                       "%s manifest of %s names no producer", which,
+                       "%s manifest of %s names no producer; regenerate with a producer that records its identity", which,
                        c->tu->source);
     memcpy(producer, info.producer, 32);
     return true;
@@ -461,10 +461,10 @@ static bool fx_evidence_ok(struct fx_ctx *c)
         return false;
     if (memcmp(producer[0], producer[1], 32) != 0)
         return fx_fail(c, "producer-changed",
-                       "the manifests of %s come from different producers",
+                       "the manifests of %s come from different producers; regenerate both with the same producer build",
                        t->source);
     if (t->before_src == NULL || t->after_src == NULL)
-        return fx_fail(c, "source-mismatch", "no source bytes for %s",
+        return fx_fail(c, "source-mismatch", "no source bytes for %s; provide the source used for each manifest and retry",
                        t->source);
     return true;
 }
