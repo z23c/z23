@@ -77,8 +77,8 @@ static bool as_nonzero(const uint8_t root[32])
 static bool as_valid(const struct app_selection *s, struct ar_errors *errors)
 {
     ar_errors_clear(errors);
-    validates_custom(errors, as_id(s->app), "app", "must be a canonical app id");
-    validates_custom(errors, as_path(s->copy) && as_path(s->datadir), "path", "must be bounded absolute canonical paths");
+    validates_custom(errors, as_id(s->app), "app", "Use an app id of 1 to 32 lowercase letters, digits or hyphens, or a valid kept: route.");
+    validates_custom(errors, as_path(s->copy) && as_path(s->datadir), "path", "Use full paths for the app copy and data directory, within the path limit and without . or .. components.");
     const uint8_t *roots[] = {s->fork, s->parent, s->version, s->package,
                               s->env, s->dependencies, s->record, s->image};
     for (size_t i = 0; i < 8; ++i)

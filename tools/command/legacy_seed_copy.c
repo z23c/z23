@@ -245,7 +245,7 @@ enum lseed_refusal lseed_copy_tree(int srcroot, int dstroot,
     enum lseed_refusal rc = LSEED_OK;
     if (!p || !lseed_make_dirs(dstroot, tree)) {
         lseed_shared_free(p, sizeof(*p));
-        (void)snprintf(why, why_cap, "cannot create target directories");
+        (void)snprintf(why, why_cap, "Could not prepare the copy. Check available memory and write access to the target directories.");
         return LSEED_COPY_FAILED;
     }
     p->srcroot = srcroot;
@@ -259,7 +259,7 @@ enum lseed_refusal lseed_copy_tree(int srcroot, int dstroot,
     counts->cloned += p->cloned;
     counts->bytes += p->bytes;
     if (p->failed) {
-        (void)snprintf(why, why_cap, "%s", p->why[0] ? p->why : "a copy worker died");
+        (void)snprintf(why, why_cap, "%s", p->why[0] ? p->why : "A copy worker stopped unexpectedly. Check available memory and disk space before retrying.");
         rc = LSEED_COPY_FAILED;
     }
     lseed_shared_free(p, sizeof(*p));

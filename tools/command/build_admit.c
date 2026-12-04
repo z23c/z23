@@ -272,7 +272,7 @@ static bool ba_open_lanes(const struct ba_config *cfg, struct ba_slot *slot)
 
 static int ba_busy(const char *what)
 {
-    (void)fprintf(stderr, "devbuild: z23 %s; use --wait\n", what);
+    (void)fprintf(stderr, "devbuild: z23 %s; run again with --wait to wait for a free build slot\n", what);
     return BA_EXIT_DEFERRED;
 }
 
@@ -340,7 +340,7 @@ static int ba_take_heavy(const struct ba_config *cfg, struct ba_slot *slot)
         return 0;
     if (g_stop)
         return ba_stopped();
-    (void)fprintf(stderr, "devbuild: exclusive build running; use --wait\n");
+    (void)fprintf(stderr, "devbuild: exclusive build running; run again with --wait to wait for it to finish\n");
     return BA_EXIT_DEFERRED;
 }
 
