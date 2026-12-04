@@ -150,4 +150,59 @@ enum vcs_source_bundle_result vcs_source_bundle_materialize_disposable(
     const uint8_t *wire, size_t wire_len, const uint8_t expected_tree_root[32],
     const char *destination, struct vcs_source_bundle_metrics *metrics);
 
+/* Allocation-free SLH-DSA-SHAKE-192s envelope for one source-bundle claim.
+ * Domain z23.commons.source_bundle.pq.v1 goes through slhdsa_envelope (pure
+ * FIPS 205, deterministic, empty context). No elliptic curve and no lattice.
+ * The 16224-byte signature is not stored in the claim.
+ *
+ * repo_slug is 64 bytes: non-empty, NUL-terminated, zero-padded, and each
+ * byte before the NUL is in [a-z0-9._/-]. bundle_bytes and file_count are
+ * both non-zero. The signed body is a fixed 232-byte little-endian image:
+ * tree_root || bundle_sha3 || commit_root || author_pk || u64 time ||
+ * u64 bundle_bytes || u32 file_count || u32 flags || repo_slug[64].
+ *
+ * A span that wraps the address space is refused. sign requires bundle, sk,
+ * out[0, out_cap) and *out_len to be pairwise disjoint, judging the whole
+ * out_cap. The signature is self-verified before it is copied, and the
+ * canonical scratch is memory_cleanse'd. Missing required pointers, wrapped
+ * spans or overlapping spans leave outputs untouched. After those checks,
+ * refusal sets *out_len to zero and clears min(out_cap, signature size)
+ * output bytes; no signature is published. verify compares an optional author pin
+ * with author_pk before SLH-DSA (a NULL pin of length 0 skips the pin).
+ * matches_source checks tree_root, commit_root, file_count, bundle_bytes and
+ * SHA3-256(source). It does not verify the signature. The caller cleanses sk. */
+#define VCS_SOURCE_BUNDLE_PQ_DOMAIN "z23.commons.source_bundle.pq.v1"
+#define VCS_SOURCE_BUNDLE_PQ_DIGEST 32u
+#define VCS_SOURCE_BUNDLE_PQ_PK 48u
+#define VCS_SOURCE_BUNDLE_PQ_SK 96u
+#define VCS_SOURCE_BUNDLE_PQ_SIG 16224u
+#define VCS_SOURCE_BUNDLE_PQ_SLUG 64u
+#define VCS_SOURCE_BUNDLE_PQ_BODY                                          \
+    (VCS_SOURCE_BUNDLE_PQ_DIGEST * 3u + VCS_SOURCE_BUNDLE_PQ_PK + 8u + 8u + \
+     4u + 4u + VCS_SOURCE_BUNDLE_PQ_SLUG)
+
+struct vcs_source_bundle_pq {
+    uint8_t tree_root[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    uint8_t bundle_sha3[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    uint8_t commit_root[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    uint8_t author_pk[VCS_SOURCE_BUNDLE_PQ_PK];
+    uint64_t bundled_at_unix;
+    uint64_t bundle_bytes;
+    uint32_t file_count;
+    uint32_t bundle_flags;
+    char repo_slug[VCS_SOURCE_BUNDLE_PQ_SLUG];
+};
+
+[[nodiscard]] bool vcs_source_bundle_pq_sign(
+    const struct vcs_source_bundle_pq *bundle, const uint8_t *sk, size_t sk_len,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_source_bundle_pq_verify(
+    const struct vcs_source_bundle_pq *bundle, const uint8_t *sig, size_t sig_len,
+    const uint8_t *author_pin, size_t pin_len);
+[[nodiscard]] bool vcs_source_bundle_pq_matches_source(
+    const struct vcs_source_bundle_pq *bundle,
+    const uint8_t tree_root[VCS_SOURCE_BUNDLE_PQ_DIGEST], const uint8_t *source,
+    size_t source_len, const uint8_t commit_root[VCS_SOURCE_BUNDLE_PQ_DIGEST],
+    uint32_t file_count);
+
 #endif /* ZCL_VCS_SOURCE_BUNDLE_H */

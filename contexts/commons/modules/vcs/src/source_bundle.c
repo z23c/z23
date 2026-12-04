@@ -3,6 +3,10 @@
 
 #include "vcs/source_bundle.h"
 
+#include "base/cleanse.h"
+#include "sha3/sha3.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "util/safe_alloc.h"
 #include "vcs/package_manifest.h"
 #include "vcs/vcs.h"
@@ -11,6 +15,7 @@
 #include "vcs_materialize_internal.h"
 
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -454,4 +459,263 @@ enum vcs_source_bundle_result vcs_source_bundle_import(
     }
     source_bundle_decoded_free(&decoded);
     return result;
+}
+
+_Static_assert(VCS_SOURCE_BUNDLE_PQ_PK ==
+                   (size_t)ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
+               "source bundle pq public key");
+_Static_assert(VCS_SOURCE_BUNDLE_PQ_SK ==
+                   (size_t)ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
+               "source bundle pq secret key");
+_Static_assert(VCS_SOURCE_BUNDLE_PQ_SIG ==
+                   (size_t)ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+               "source bundle pq signature");
+_Static_assert(VCS_SOURCE_BUNDLE_PQ_BODY == 232u, "source bundle pq body");
+_Static_assert(sizeof(VCS_SOURCE_BUNDLE_PQ_DOMAIN) > 2u, "pq domain");
+_Static_assert(sizeof(VCS_SOURCE_BUNDLE_PQ_DOMAIN) <= 65u, "pq domain");
+_Static_assert(sizeof(struct vcs_source_bundle_pq) == VCS_SOURCE_BUNDLE_PQ_BODY,
+               "source bundle pq claim layout");
+
+enum {
+    SB_PQ_OFF_TREE = 0,
+    SB_PQ_OFF_SHA = 32,
+    SB_PQ_OFF_COMMIT = 64,
+    SB_PQ_OFF_PK = 96,
+    SB_PQ_OFF_TIME = 144,
+    SB_PQ_OFF_BYTES = 152,
+    SB_PQ_OFF_FILES = 160,
+    SB_PQ_OFF_FLAGS = 164,
+    SB_PQ_OFF_SLUG = 168
+};
+
+_Static_assert(SB_PQ_OFF_SLUG + VCS_SOURCE_BUNDLE_PQ_SLUG ==
+                   VCS_SOURCE_BUNDLE_PQ_BODY,
+               "source bundle pq slug span");
+
+static bool sb_pq_wraps(const void *p, size_t n)
+{
+    uintptr_t addr;
+    if (n == 0) return false;
+    if (p == NULL) return true;
+    addr = (uintptr_t)p;
+    return n > UINTPTR_MAX - addr;
+}
+
+static bool sb_pq_overlap(const void *a, size_t na, const void *b, size_t nb)
+{
+    uintptr_t x, y;
+    if (na == 0 || nb == 0 || a == NULL || b == NULL) return false;
+    x = (uintptr_t)a;
+    y = (uintptr_t)b;
+    if (x <= y) return (y - x) < na;
+    return (x - y) < nb;
+}
+
+static bool sb_pq_wrapped4(const void *a, size_t na, const void *b, size_t nb,
+                           const void *c, size_t nc, const void *d, size_t nd)
+{
+    if (sb_pq_wraps(a, na) || sb_pq_wraps(b, nb)) return true;
+    return sb_pq_wraps(c, nc) || sb_pq_wraps(d, nd);
+}
+
+static bool sb_pq_hit4(const void *a, size_t na, const void *b, size_t nb,
+                       const void *c, size_t nc, const void *d, size_t nd)
+{
+    if (sb_pq_overlap(a, na, b, nb) || sb_pq_overlap(a, na, c, nc)) return true;
+    if (sb_pq_overlap(a, na, d, nd) || sb_pq_overlap(b, nb, c, nc)) return true;
+    return sb_pq_overlap(b, nb, d, nd) || sb_pq_overlap(c, nc, d, nd);
+}
+
+static bool sb_pq_slug_byte(unsigned char c)
+{
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    return c == '.' || c == '_' || c == '/' || c == '-';
+}
+
+static bool sb_pq_slug_ok(const char *slug)
+{
+    size_t i = 0;
+    if (slug[0] == '\0') return false;
+    while (i < VCS_SOURCE_BUNDLE_PQ_SLUG && slug[i] != '\0') {
+        if (!sb_pq_slug_byte((unsigned char)slug[i])) return false;
+        i++;
+    }
+    if (i >= VCS_SOURCE_BUNDLE_PQ_SLUG) return false;
+    for (size_t n = i + 1; n < VCS_SOURCE_BUNDLE_PQ_SLUG; n++)
+        if (slug[n] != '\0') return false;
+    return true;
+}
+
+static bool sb_pq_claims_ok(const struct vcs_source_bundle_pq *bundle)
+{
+    if (bundle->bundle_bytes == 0 || bundle->file_count == 0) return false;
+    return sb_pq_slug_ok(bundle->repo_slug);
+}
+
+static void sb_pq_bind(const struct vcs_source_bundle_pq *bundle, uint8_t *wire)
+{
+    memcpy(wire + SB_PQ_OFF_TREE, bundle->tree_root, VCS_SOURCE_BUNDLE_PQ_DIGEST);
+    memcpy(wire + SB_PQ_OFF_SHA, bundle->bundle_sha3, VCS_SOURCE_BUNDLE_PQ_DIGEST);
+    memcpy(wire + SB_PQ_OFF_COMMIT, bundle->commit_root,
+           VCS_SOURCE_BUNDLE_PQ_DIGEST);
+    memcpy(wire + SB_PQ_OFF_PK, bundle->author_pk, VCS_SOURCE_BUNDLE_PQ_PK);
+    vcs_wr_u64le(wire + SB_PQ_OFF_TIME, bundle->bundled_at_unix);
+    vcs_wr_u64le(wire + SB_PQ_OFF_BYTES, bundle->bundle_bytes);
+    vcs_wr_u32le(wire + SB_PQ_OFF_FILES, bundle->file_count);
+    vcs_wr_u32le(wire + SB_PQ_OFF_FLAGS, bundle->bundle_flags);
+    memcpy(wire + SB_PQ_OFF_SLUG, bundle->repo_slug, VCS_SOURCE_BUNDLE_PQ_SLUG);
+}
+
+static bool sb_pq_sign_spans_ok(const struct vcs_source_bundle_pq *bundle,
+                                const uint8_t *sk, size_t sk_len, uint8_t *out,
+                                size_t out_cap, size_t *out_len)
+{
+    if (bundle == NULL || sk == NULL || out == NULL || out_len == NULL)
+        return false;
+    if (sb_pq_wrapped4(bundle, sizeof *bundle, sk, sk_len, out, out_cap,
+                       out_len, sizeof *out_len))
+        return false;
+    return !sb_pq_hit4(bundle, sizeof *bundle, sk, sk_len, out, out_cap,
+                       out_len, sizeof *out_len);
+}
+
+static bool sb_pq_sk_bound(const uint8_t *sk, size_t sk_len,
+                           const uint8_t pk[VCS_SOURCE_BUNDLE_PQ_PK])
+{
+    if (sk_len != VCS_SOURCE_BUNDLE_PQ_SK) return false;
+    return memcmp(sk + (VCS_SOURCE_BUNDLE_PQ_SK - VCS_SOURCE_BUNDLE_PQ_PK), pk,
+                  VCS_SOURCE_BUNDLE_PQ_PK) == 0;
+}
+
+static void sb_pq_clear_out(uint8_t *out, size_t cap)
+{
+    size_t n = cap < VCS_SOURCE_BUNDLE_PQ_SIG ? cap : VCS_SOURCE_BUNDLE_PQ_SIG;
+    if (n > 0) memset(out, 0, n);
+}
+
+static void sb_pq_forget(uint8_t *wire, uint8_t *sig)
+{
+    memory_cleanse(wire, VCS_SOURCE_BUNDLE_PQ_BODY);
+    memory_cleanse(sig, VCS_SOURCE_BUNDLE_PQ_SIG);
+}
+
+static bool sb_pq_seal(const uint8_t *wire, const uint8_t *sk,
+                       const uint8_t pk[VCS_SOURCE_BUNDLE_PQ_PK], uint8_t *sig)
+{
+    size_t n = 0;
+    bool signed_ok = zcl_slhdsa_envelope_sign(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_SOURCE_BUNDLE_PQ_DOMAIN, wire,
+        VCS_SOURCE_BUNDLE_PQ_BODY, sk, VCS_SOURCE_BUNDLE_PQ_SK, sig,
+        VCS_SOURCE_BUNDLE_PQ_SIG, &n);
+    bool verified = false;
+    if (signed_ok && n == VCS_SOURCE_BUNDLE_PQ_SIG)
+        verified = zcl_slhdsa_envelope_verify(
+            ZCL_SLHDSA_ENV_SHAKE_192S, VCS_SOURCE_BUNDLE_PQ_DOMAIN, wire,
+            VCS_SOURCE_BUNDLE_PQ_BODY, pk, VCS_SOURCE_BUNDLE_PQ_PK, sig, n);
+    return verified;
+}
+
+bool vcs_source_bundle_pq_sign(const struct vcs_source_bundle_pq *bundle,
+                               const uint8_t *sk, size_t sk_len, uint8_t *out,
+                               size_t out_cap, size_t *out_len)
+{
+    uint8_t wire[VCS_SOURCE_BUNDLE_PQ_BODY] = {0};
+    uint8_t sig[VCS_SOURCE_BUNDLE_PQ_SIG] = {0};
+    bool ok;
+    if (!sb_pq_sign_spans_ok(bundle, sk, sk_len, out, out_cap, out_len)) return false;
+    *out_len = 0;
+    sb_pq_clear_out(out, out_cap);
+    if (!sb_pq_claims_ok(bundle)) return false;
+    if (!sb_pq_sk_bound(sk, sk_len, bundle->author_pk)) return false;
+    if (out_cap < VCS_SOURCE_BUNDLE_PQ_SIG) return false;
+    sb_pq_bind(bundle, wire);
+    ok = sb_pq_seal(wire, sk, bundle->author_pk, sig);
+    if (ok) {
+        memcpy(out, sig, VCS_SOURCE_BUNDLE_PQ_SIG);
+        *out_len = VCS_SOURCE_BUNDLE_PQ_SIG;
+    }
+    sb_pq_forget(wire, sig);
+    return ok;
+}
+
+static bool sb_pq_verify_spans_ok(const struct vcs_source_bundle_pq *bundle,
+                                  const uint8_t *sig, size_t sig_len,
+                                  const uint8_t *pin, size_t pin_len)
+{
+    if (bundle == NULL || sig == NULL) return false;
+    if (pin == NULL && pin_len != 0) return false;
+    if (sb_pq_wrapped4(bundle, sizeof *bundle, sig, sig_len, pin, pin_len,
+                       NULL, 0))
+        return false;
+    return !sb_pq_hit4(bundle, sizeof *bundle, sig, sig_len, pin, pin_len,
+                       NULL, 0);
+}
+
+static bool sb_pq_pin_ok(const uint8_t *pin, size_t pin_len,
+                         const uint8_t pk[VCS_SOURCE_BUNDLE_PQ_PK])
+{
+    if (pin == NULL) return pin_len == 0;
+    if (pin_len != VCS_SOURCE_BUNDLE_PQ_PK) return false;
+    return memcmp(pin, pk, VCS_SOURCE_BUNDLE_PQ_PK) == 0;
+}
+
+bool vcs_source_bundle_pq_verify(const struct vcs_source_bundle_pq *bundle,
+                                 const uint8_t *sig, size_t sig_len,
+                                 const uint8_t *author_pin, size_t pin_len)
+{
+    uint8_t wire[VCS_SOURCE_BUNDLE_PQ_BODY] = {0};
+    bool ok;
+    if (!sb_pq_verify_spans_ok(bundle, sig, sig_len, author_pin, pin_len)) return false;
+    if (!sb_pq_claims_ok(bundle)) return false;
+    if (sig_len != VCS_SOURCE_BUNDLE_PQ_SIG) return false;
+    if (!sb_pq_pin_ok(author_pin, pin_len, bundle->author_pk)) return false;
+    sb_pq_bind(bundle, wire);
+    ok = zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_SOURCE_BUNDLE_PQ_DOMAIN, wire,
+        VCS_SOURCE_BUNDLE_PQ_BODY, bundle->author_pk, VCS_SOURCE_BUNDLE_PQ_PK,
+        sig, sig_len);
+    memory_cleanse(wire, sizeof wire);
+    return ok;
+}
+
+static bool sb_pq_match_spans_ok(const struct vcs_source_bundle_pq *bundle,
+                                 const uint8_t *tree, const uint8_t *source,
+                                 size_t source_len, const uint8_t *commit)
+{
+    if (bundle == NULL || tree == NULL || commit == NULL) return false;
+    if (source == NULL && source_len != 0) return false;
+    if (sb_pq_wrapped4(bundle, sizeof *bundle, tree, VCS_SOURCE_BUNDLE_PQ_DIGEST,
+                       commit, VCS_SOURCE_BUNDLE_PQ_DIGEST, source, source_len))
+        return false;
+    return !sb_pq_hit4(bundle, sizeof *bundle, tree, VCS_SOURCE_BUNDLE_PQ_DIGEST,
+                       commit, VCS_SOURCE_BUNDLE_PQ_DIGEST, source, source_len);
+}
+
+static bool sb_pq_match_fields(const struct vcs_source_bundle_pq *bundle,
+                               const uint8_t *tree, const uint8_t *commit,
+                               size_t source_len, uint32_t file_count)
+{
+    if (!sb_pq_claims_ok(bundle)) return false;
+    if (file_count != bundle->file_count) return false;
+    if ((uint64_t)source_len != bundle->bundle_bytes) return false;
+    if (memcmp(tree, bundle->tree_root, VCS_SOURCE_BUNDLE_PQ_DIGEST) != 0)
+        return false;
+    return memcmp(commit, bundle->commit_root, VCS_SOURCE_BUNDLE_PQ_DIGEST) == 0;
+}
+
+bool vcs_source_bundle_pq_matches_source(
+    const struct vcs_source_bundle_pq *bundle,
+    const uint8_t tree_root[VCS_SOURCE_BUNDLE_PQ_DIGEST], const uint8_t *source,
+    size_t source_len, const uint8_t commit_root[VCS_SOURCE_BUNDLE_PQ_DIGEST],
+    uint32_t file_count)
+{
+    uint8_t digest[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    bool match;
+    if (!sb_pq_match_spans_ok(bundle, tree_root, source, source_len, commit_root)) return false;
+    if (!sb_pq_match_fields(bundle, tree_root, commit_root, source_len, file_count)) return false;
+    zcl_sha3_256(source, source_len, digest);
+    match = memcmp(digest, bundle->bundle_sha3, sizeof digest) == 0;
+    memory_cleanse(digest, sizeof digest);
+    return match;
 }

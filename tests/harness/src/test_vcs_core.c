@@ -43,6 +43,9 @@
 #include "util/file_tree_ops.h"
 #include "vcs/package_swarm.h"
 #include "vcs/source_bundle.h"
+#include "base/cleanse.h"
+#include "sha3/sha3.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "vcs/source_package_checkout.h"
 #include "vcs/source_package_transport.h"
 #include "vcs/zcode_lane.h"
@@ -120,6 +123,9 @@ int vcm_disposable(const char *, const uint8_t[32], const char *, uint64_t, uint
 #define vcs_source_bundle_consume_verified vcm_bundle_consume
 #define vcs_source_bundle_import vcm_bundle_import
 #define vcs_source_bundle_materialize_disposable vcm_bundle_direct
+#define vcs_source_bundle_pq_sign vcm_bundle_pq_sign
+#define vcs_source_bundle_pq_verify vcm_bundle_pq_verify
+#define vcs_source_bundle_pq_matches_source vcm_bundle_pq_matches_source
 const char *vcm_bundle_result(enum vcs_source_bundle_result);
 enum vcs_source_bundle_result vcm_bundle_create(const char *, const uint8_t[32],
     uint8_t **, size_t *, struct vcs_source_bundle_metrics *);
@@ -136,7 +142,18 @@ enum vcs_source_bundle_result vcm_bundle_import(const uint8_t *, size_t,
     const uint8_t[32], const char *, struct vcs_source_bundle_metrics *);
 enum vcs_source_bundle_result vcm_bundle_direct(const uint8_t *, size_t,
     const uint8_t[32], const char *, struct vcs_source_bundle_metrics *);
+bool vcm_bundle_pq_sign(const struct vcs_source_bundle_pq *, const uint8_t *,
+                        size_t, uint8_t *, size_t, size_t *);
+bool vcm_bundle_pq_verify(const struct vcs_source_bundle_pq *, const uint8_t *,
+                          size_t, const uint8_t *, size_t);
+bool vcm_bundle_pq_matches_source(
+    const struct vcs_source_bundle_pq *,
+    const uint8_t[VCS_SOURCE_BUNDLE_PQ_DIGEST], const uint8_t *, size_t,
+    const uint8_t[VCS_SOURCE_BUNDLE_PQ_DIGEST], uint32_t);
 #include "../../../contexts/commons/modules/vcs/src/source_bundle.c"
+#undef vcs_source_bundle_pq_matches_source
+#undef vcs_source_bundle_pq_verify
+#undef vcs_source_bundle_pq_sign
 #undef vcs_source_bundle_materialize_disposable
 #undef vcs_source_bundle_import
 #undef vcs_source_bundle_verify
@@ -1767,9 +1784,332 @@ static int tsb_successor_bundle(struct tsb_ctx *ctx)
     return failures;
 }
 
+static bool tsb_pq_zero(const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != 0) return false;
+    return true;
+}
+
+static void tsb_pq_slug(struct vcs_source_bundle_pq *bundle, const char *text)
+{
+    size_t n = strlen(text);
+    memset(bundle->repo_slug, 0, sizeof bundle->repo_slug);
+    if (n < sizeof bundle->repo_slug) memcpy(bundle->repo_slug, text, n);
+}
+
+static void tsb_pq_prepare(struct vcs_source_bundle_pq *bundle, const uint8_t *pk,
+                           const uint8_t *source, size_t source_len)
+{
+    memset(bundle, 0, sizeof *bundle);
+    for (size_t i = 0; i < VCS_SOURCE_BUNDLE_PQ_DIGEST; i++) {
+        bundle->tree_root[i] = (uint8_t)(0x10u + i);
+        bundle->commit_root[i] = (uint8_t)(0x80u + i);
+    }
+    memcpy(bundle->author_pk, pk, VCS_SOURCE_BUNDLE_PQ_PK);
+    bundle->bundled_at_unix = 1700000000u;
+    bundle->bundle_bytes = source_len;
+    bundle->file_count = 2u;
+    bundle->bundle_flags = 0xA5A5A5A5u;
+    tsb_pq_slug(bundle, "z23/commons.source_bundle-v1");
+    zcl_sha3_256(source, source_len, bundle->bundle_sha3);
+}
+
+/* Alias probes share one object at least as large as a signature so an
+ * inlined SLH-DSA copy cannot look past the real object. */
+static union {
+    struct vcs_source_bundle_pq bundle;
+    uint8_t sk[VCS_SOURCE_BUNDLE_PQ_SK];
+    uint8_t sig[VCS_SOURCE_BUNDLE_PQ_SIG];
+    uint8_t pk[VCS_SOURCE_BUNDLE_PQ_PK];
+    size_t out_len;
+    uint8_t raw[VCS_SOURCE_BUNDLE_PQ_SIG + sizeof(struct vcs_source_bundle_pq) + 64u];
+} tsb_pq_alias;
+
+static int tsb_pq_refuse_alias(const struct vcs_source_bundle_pq *bundle,
+                               const uint8_t *sk, uint8_t *out)
+{
+    size_t n = 99;
+    int failures = 0;
+    const uint8_t *high = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 8u);
+    uint8_t *high_out = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 4u);
+    size_t *high_len = (size_t *)(uintptr_t)(UINTPTR_MAX - 1u);
+    VC_CHECK("pq null sign",
+             !vcs_source_bundle_pq_sign(NULL, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 99);
+    VC_CHECK("pq null out",
+             !vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, NULL,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 99);
+    VC_CHECK("pq null length",
+             !vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, NULL));
+    VC_CHECK("pq wrapped sk",
+             !vcs_source_bundle_pq_sign(bundle, high, 32, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 99);
+    VC_CHECK("pq wrapped out",
+             !vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK,
+                                        high_out, 16, &n) &&
+                 n == 99);
+    VC_CHECK("pq wrapped length",
+             !vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, high_len));
+    memset(tsb_pq_alias.raw, 0x5a, sizeof tsb_pq_alias.raw);
+    tsb_pq_alias.out_len = 99;
+    VC_CHECK("pq alias bundle/out",
+             !vcs_source_bundle_pq_sign(
+                 (const struct vcs_source_bundle_pq *)tsb_pq_alias.raw, sk,
+                 VCS_SOURCE_BUNDLE_PQ_SK, tsb_pq_alias.raw,
+                 VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 99);
+    VC_CHECK("pq alias sk/out",
+             !vcs_source_bundle_pq_sign(bundle, tsb_pq_alias.raw,
+                                        VCS_SOURCE_BUNDLE_PQ_SK, tsb_pq_alias.raw,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 99);
+    {
+        size_t *inner =
+            (size_t *)(tsb_pq_alias.raw + VCS_SOURCE_BUNDLE_PQ_SIG);
+        *inner = 99;
+        VC_CHECK("pq full out_cap overlaps length",
+                 !vcs_source_bundle_pq_sign(
+                     bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, tsb_pq_alias.raw,
+                     VCS_SOURCE_BUNDLE_PQ_SIG + sizeof(size_t), inner) &&
+                     *inner == 99);
+    }
+    return failures;
+}
+
+static int tsb_pq_refuse_claims(const struct vcs_source_bundle_pq *bundle,
+                                const uint8_t *sk, uint8_t *out)
+{
+    size_t n = 77;
+    int failures = 0;
+    struct vcs_source_bundle_pq bad = *bundle;
+    uint8_t wrong[VCS_SOURCE_BUNDLE_PQ_SK];
+    memset(out, 0xa5, VCS_SOURCE_BUNDLE_PQ_SIG);
+    VC_CHECK("pq short capacity",
+             !vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG - 1u, &n) &&
+                 n == 0 && tsb_pq_zero(out, VCS_SOURCE_BUNDLE_PQ_SIG - 1u) &&
+                 out[VCS_SOURCE_BUNDLE_PQ_SIG - 1u] == 0xa5);
+    bad.bundle_bytes = 0;
+    memset(out, 0xa5, VCS_SOURCE_BUNDLE_PQ_SIG);
+    n = 77;
+    VC_CHECK("pq zero bundle_bytes",
+             !vcs_source_bundle_pq_sign(&bad, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 0 && tsb_pq_zero(out, VCS_SOURCE_BUNDLE_PQ_SIG));
+    bad = *bundle;
+    bad.file_count = 0;
+    VC_CHECK("pq zero file_count",
+             !vcs_source_bundle_pq_sign(&bad, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 0);
+    bad = *bundle;
+    tsb_pq_slug(&bad, "");
+    VC_CHECK("pq empty slug",
+             !vcs_source_bundle_pq_sign(&bad, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n));
+    bad = *bundle;
+    memset(bad.repo_slug, 'a', sizeof bad.repo_slug);
+    VC_CHECK("pq slug without nul",
+             !vcs_source_bundle_pq_sign(&bad, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n));
+    bad = *bundle;
+    tsb_pq_slug(&bad, "ab");
+    bad.repo_slug[3] = 1;
+    VC_CHECK("pq slug nonzero pad",
+             !vcs_source_bundle_pq_sign(&bad, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n));
+    bad = *bundle;
+    tsb_pq_slug(&bad, "No-Upper");
+    VC_CHECK("pq slug charset",
+             !vcs_source_bundle_pq_sign(&bad, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n));
+    n = 77;
+    VC_CHECK("pq short secret",
+             !vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK - 1u,
+                                        out, VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 0);
+    memcpy(wrong, sk, sizeof wrong);
+    wrong[VCS_SOURCE_BUNDLE_PQ_SK - 1u] ^= 0x01u;
+    memset(out, 0xa5, VCS_SOURCE_BUNDLE_PQ_SIG);
+    n = 77;
+    VC_CHECK("pq secret/public mismatch",
+             !vcs_source_bundle_pq_sign(bundle, wrong, sizeof wrong, out,
+                                        VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == 0 && tsb_pq_zero(out, VCS_SOURCE_BUNDLE_PQ_SIG));
+    memory_cleanse(wrong, sizeof wrong);
+    return failures;
+}
+
+static int tsb_pq_refuse_verify(const struct vcs_source_bundle_pq *bundle,
+                                uint8_t *out)
+{
+    int failures = 0;
+    uint8_t tree[VCS_SOURCE_BUNDLE_PQ_DIGEST], commit[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    const uint8_t *high = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 8u);
+    memcpy(tree, bundle->tree_root, sizeof tree);
+    memcpy(commit, bundle->commit_root, sizeof commit);
+    VC_CHECK("pq verify null signature",
+             !vcs_source_bundle_pq_verify(bundle, NULL, VCS_SOURCE_BUNDLE_PQ_SIG,
+                                          NULL, 0));
+    VC_CHECK("pq verify short signature",
+             !vcs_source_bundle_pq_verify(bundle, out,
+                                          VCS_SOURCE_BUNDLE_PQ_SIG - 1u, NULL, 0));
+    VC_CHECK("pq verify null pin length",
+             !vcs_source_bundle_pq_verify(bundle, out, VCS_SOURCE_BUNDLE_PQ_SIG,
+                                          NULL, 1));
+    VC_CHECK("pq verify null",
+             !vcs_source_bundle_pq_verify(NULL, out, VCS_SOURCE_BUNDLE_PQ_SIG,
+                                          NULL, 0));
+    VC_CHECK("pq verify pin length",
+             !vcs_source_bundle_pq_verify(bundle, out, VCS_SOURCE_BUNDLE_PQ_SIG,
+                                          bundle->author_pk,
+                                          VCS_SOURCE_BUNDLE_PQ_PK - 1u));
+    VC_CHECK("pq verify alias pin",
+             !vcs_source_bundle_pq_verify(bundle, out, VCS_SOURCE_BUNDLE_PQ_SIG,
+                                          bundle->author_pk,
+                                          VCS_SOURCE_BUNDLE_PQ_PK));
+    VC_CHECK("pq verify alias signature",
+             !vcs_source_bundle_pq_verify(
+                 (const struct vcs_source_bundle_pq *)tsb_pq_alias.raw,
+                 tsb_pq_alias.raw, VCS_SOURCE_BUNDLE_PQ_SIG, NULL, 0));
+    VC_CHECK("pq matches null source",
+             !vcs_source_bundle_pq_matches_source(bundle, tree, NULL, 4, commit,
+                                                  bundle->file_count));
+    VC_CHECK("pq matches alias tree",
+             !vcs_source_bundle_pq_matches_source(
+                 bundle, bundle->tree_root, (const uint8_t *)"z", 1, commit,
+                 bundle->file_count));
+    VC_CHECK("pq matches wrap",
+             !vcs_source_bundle_pq_matches_source(bundle, tree, high, 32, commit,
+                                                  bundle->file_count));
+    return failures;
+}
+
+static int tsb_pq_refusals(const struct vcs_source_bundle_pq *bundle,
+                           const uint8_t *sk, uint8_t *out)
+{
+    return tsb_pq_refuse_alias(bundle, sk, out) +
+           tsb_pq_refuse_claims(bundle, sk, out) +
+           tsb_pq_refuse_verify(bundle, out);
+}
+
+static int tsb_pq_signed(struct vcs_source_bundle_pq *bundle, uint8_t *sk,
+                         uint8_t *out, const uint8_t *source, size_t source_len)
+{
+    size_t n = 0;
+    size_t again_n = 0;
+    int failures = 0;
+    uint8_t again[VCS_SOURCE_BUNDLE_PQ_SIG];
+    uint8_t bad_pk[VCS_SOURCE_BUNDLE_PQ_PK];
+    uint8_t bad_sk[VCS_SOURCE_BUNDLE_PQ_SK];
+    uint8_t pin[VCS_SOURCE_BUNDLE_PQ_PK];
+    uint8_t tree[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    uint8_t commit[VCS_SOURCE_BUNDLE_PQ_DIGEST];
+    struct vcs_source_bundle_pq tampered;
+    memcpy(pin, bundle->author_pk, sizeof pin);
+    memcpy(tree, bundle->tree_root, sizeof tree);
+    memcpy(commit, bundle->commit_root, sizeof commit);
+    VC_CHECK("pq sign",
+             vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, out,
+                                       VCS_SOURCE_BUNDLE_PQ_SIG, &n) &&
+                 n == VCS_SOURCE_BUNDLE_PQ_SIG);
+    VC_CHECK("pq verify open pin",
+             vcs_source_bundle_pq_verify(bundle, out, n, NULL, 0));
+    VC_CHECK("pq verify author pin",
+             vcs_source_bundle_pq_verify(bundle, out, n, pin, sizeof pin));
+    memcpy(bad_pk, bundle->author_pk, sizeof bad_pk);
+    bad_pk[0] ^= 0x01u;
+    VC_CHECK("pq reject wrong pin",
+             !vcs_source_bundle_pq_verify(bundle, out, n, bad_pk, sizeof bad_pk));
+    out[0] ^= 0x01u;
+    VC_CHECK("pq reject flipped signature",
+             !vcs_source_bundle_pq_verify(bundle, out, n, NULL, 0));
+    out[0] ^= 0x01u;
+    tampered = *bundle;
+    tampered.bundle_flags ^= 1u;
+    VC_CHECK("pq flags are bound",
+             !vcs_source_bundle_pq_verify(&tampered, out, n, NULL, 0));
+    tampered = *bundle;
+    tampered.bundled_at_unix += 1u;
+    VC_CHECK("pq time is bound",
+             !vcs_source_bundle_pq_verify(&tampered, out, n, NULL, 0));
+    tampered = *bundle;
+    tsb_pq_slug(&tampered, "other/name");
+    VC_CHECK("pq slug is bound",
+             !vcs_source_bundle_pq_verify(&tampered, out, n, NULL, 0));
+    VC_CHECK("pq matches source",
+             vcs_source_bundle_pq_matches_source(
+                 bundle, tree, source, source_len, commit, bundle->file_count));
+    VC_CHECK("pq matches rejects a byte",
+             !vcs_source_bundle_pq_matches_source(
+                 bundle, tree, (const uint8_t *)"z23-source-bundlX", source_len,
+                 commit, bundle->file_count));
+    VC_CHECK("pq matches rejects file_count",
+             !vcs_source_bundle_pq_matches_source(
+                 bundle, tree, source, source_len, commit,
+                 bundle->file_count + 1u));
+    VC_CHECK("pq deterministic",
+             vcs_source_bundle_pq_sign(bundle, sk, VCS_SOURCE_BUNDLE_PQ_SK, again,
+                                       sizeof again, &again_n) &&
+                 again_n == n && memcmp(again, out, n) == 0);
+    memcpy(bad_sk, sk, sizeof bad_sk);
+    bad_sk[0] ^= 0x01u;
+    memset(again, 0xa5, sizeof again);
+    again_n = 44;
+    VC_CHECK("pq self-verify before write",
+             !vcs_source_bundle_pq_sign(bundle, bad_sk, sizeof bad_sk, again,
+                                        sizeof again, &again_n) &&
+                 again_n == 0 && tsb_pq_zero(again, sizeof again));
+    memory_cleanse(again, sizeof again);
+    memory_cleanse(bad_sk, sizeof bad_sk);
+    memory_cleanse(bad_pk, sizeof bad_pk);
+    return failures;
+}
+
+static int tsb_pq_envelope(void)
+{
+    static struct vcs_source_bundle_pq bundle;
+    static uint8_t pk[VCS_SOURCE_BUNDLE_PQ_PK];
+    static uint8_t sk[VCS_SOURCE_BUNDLE_PQ_SK];
+    static uint8_t sig[VCS_SOURCE_BUNDLE_PQ_SIG];
+    static const uint8_t source[] = "z23-source-bundle";
+    uint8_t seed[ZCL_SLHDSA_SHAKE_192S_KEYGEN_SEED_SIZE];
+    enum zcl_slhdsa_status st;
+    int failures = 0;
+    for (size_t i = 0; i < sizeof seed; i++)
+        seed[i] = (uint8_t)(0xA5u ^ (unsigned)i);
+    st = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed, sizeof seed, pk,
+                                    sizeof pk, sk, sizeof sk);
+    memory_cleanse(seed, sizeof seed);
+    if (st != ZCL_SLHDSA_OK ||
+        memcmp(sk + (VCS_SOURCE_BUNDLE_PQ_SK - VCS_SOURCE_BUNDLE_PQ_PK), pk,
+               sizeof pk) != 0) {
+        printf("  vcs_core: pq keygen... FAIL\n");
+        memory_cleanse(sk, sizeof sk);
+        memory_cleanse(pk, sizeof pk);
+        return failures + 1;
+    }
+    tsb_pq_prepare(&bundle, pk, source, sizeof source - 1u);
+    failures += tsb_pq_refusals(&bundle, sk, sig);
+    failures += tsb_pq_signed(&bundle, sk, sig, source, sizeof source - 1u);
+    memory_cleanse(sk, sizeof sk);
+    memory_cleanse(pk, sizeof pk);
+    memory_cleanse(sig, sizeof sig);
+    memory_cleanse(&bundle, sizeof bundle);
+    memory_cleanse(&tsb_pq_alias, sizeof tsb_pq_alias);
+    return failures;
+}
+
 static int t_source_bundle(void)
 {
     int failures = 0;
+    failures += tsb_pq_envelope();
     struct tsb_ctx ctx = {0};
     tsb_setup(&ctx);
 
