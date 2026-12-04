@@ -192,8 +192,8 @@ static void crc32c_init_once(void)
     g_crc32c_use_hw = crc32c_hw_selfcheck();
     if (!g_crc32c_use_hw) {
         fprintf(stderr,  // obs-ok:event-log-crc-selfcheck
-                "[crc32c] hardware crc32c self-check failed; "
-                "using software crc32c\n");
+                "[crc32c] hardware checksum check failed; "
+                "using software checksums instead; no action needed\n");
     }
 #endif
 }

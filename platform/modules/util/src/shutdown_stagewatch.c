@@ -489,8 +489,8 @@ void shutdown_stagewatch_on_alarm(void)
     case SHUTDOWN_DEADLINE_GRACE:
         g_graces_used = (sig_atomic_t)(g_graces_used + 1);
         (void)as_write_str(STDERR_FILENO,
-            "[shutdown] watchdog: durability not yet secured; granting grace, "
-            "durability-critical stage still running\n");
+            "[shutdown] still saving data; allowing more time to finish; "
+            "please wait before turning off this computer\n");
         stagewatch_arm(SHUTDOWN_GRACE_SECS);
         return;
 
@@ -504,16 +504,16 @@ void shutdown_stagewatch_on_alarm(void)
                 "worker did not stop in time — exiting 0\n");
         else
             (void)as_write_str(STDERR_FILENO,
-                "[shutdown] watchdog: durability secured; forcing truthful clean "
-                "exit (0)\n");
+                "[shutdown] data saved; a shutdown step did not finish in time; "
+                "exiting safely (0)\n");
         _exit(0);
 
     case SHUTDOWN_DEADLINE_EXIT_UNCLEAN:
         write_terminal_receipt_signalsafe(SHUTDOWN_OUTCOME_FORCED_UNCLEAN);
         mark_exit_reason_forced_signalsafe();
         (void)as_write_str(STDERR_FILENO,
-            "[shutdown] watchdog: durability NOT reached; forcing unclean "
-            "exit (1)\n");
+            "[shutdown] data saving did not finish in time; forcing "
+            "exit (1); restart Z23 and check its startup messages\n");
         _exit(1);
     }
 }
