@@ -594,6 +594,112 @@ static void test_table(void)
     gui_tree_free(t);
 }
 
+/* Direct module entry points keep extreme geometry out of unrelated widgets. */
+void gui_ui_table_paint(struct gui_ui *, struct gui_surface *, struct gui_node *);
+void gui_ui_table_wheel(struct gui_ui *, struct gui_node *, float);
+bool gui_ui_table_row_rect(struct gui_ui *, const struct gui_node *, int64_t, struct gui_rect *);
+bool gui_ui_table_key(struct gui_ui *, struct gui_node *, const struct gui_event *, struct gui_action *);
+bool gui_ui_table_click(struct gui_ui *, struct gui_node *, int32_t, int32_t, struct gui_action *);
+bool gui_ui_table_menu(struct gui_ui *, struct gui_node *, int32_t, int32_t, struct gui_action *);
+static size_t bounds_rows(void *ctx) { return *(size_t *)ctx; }
+
+static void test_table_bounds(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    size_t rows = SIZE_MAX;
+    struct gui_table_source src = { "bounds", bounds_rows, src_cell, src_sort, &rows };
+    gui_ui_table_source(ui, &src);
+    struct gui_node n = { .id = "bounds", .bind = "bounds", .ncols = 2,
+        .cols = { { "A", INT32_MAX, false, true }, { NULL, INT32_MIN, true, false } },
+        .frame = { -10, -10, INT32_MAX, INT32_MAX } };
+    uint32_t pixels[64 * 64] = {0};
+    struct gui_surface surface = { .px = pixels, .w = 64, .h = 64, .stride = 64, .clip = {0, 0, 64, 64} };
+    struct gui_table_state *st = gui_ui_table_find(ui, n.id);
+    struct gui_rect r;
+    struct gui_action action = {0};
+    struct gui_event ev = { .key = { .key = GUI_KEY_DOWN, .down = true } };
+    st->scroll = INT64_MAX; st->selected = INT64_MAX;
+    gui_ui_table_key(ui, &n, &ev, &action);
+    CHECK("table clamps extreme selection", st->selected == INT64_MAX - 1);
+    st->scroll = INT64_MIN; st->selected = 0;
+    CHECK("table row geometry remains wide", gui_ui_table_row_rect(ui, &n, 0, &r));
+    g_cells_calls = 0;
+    gui_ui_table_paint(ui, &surface, &n);
+    CHECK("huge table paints only clipped rows", g_cells_calls < 140);
+    gui_ui_table_click(ui, &n, INT32_MAX, INT32_MIN, &action);
+    gui_ui_table_menu(ui, &n, INT32_MIN, INT32_MAX, &action);
+    st->scroll = INT64_MAX; st->wheel_milli = INT64_MAX;
+    gui_ui_table_wheel(ui, &n, -1.0e30f);
+    CHECK("table wheel stays in signed row range", st->scroll >= 0);
+    ui->w = 64; ui->h = 64; ui->ndirty = 0; st->scroll = 10;
+    n.frame = (struct gui_rect){ INT32_MIN, 0, INT32_MAX, 64 };
+    gui_ui_table_wheel(ui, &n, 1);
+    CHECK("wide invalidation clips before narrowing", ui->dirty[0].w == 2);
+    rows = 0;
+    gui_ui_table_key(ui, &n, &ev, &action);
+    CHECK("empty table clears selection", st->selected == -1);
+    n.frame = (struct gui_rect){ INT32_MAX, INT32_MIN, INT32_MIN, INT32_MAX };
+    gui_ui_table_paint(ui, &surface, &n);
+    CHECK("negative table frame has no row", !gui_ui_table_row_rect(ui, &n, 0, &r));
+    n.frame = (struct gui_rect){ INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX };
+    gui_ui_table_paint(ui, &surface, &n);
+    n.frame = (struct gui_rect){ INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX };
+    gui_ui_table_paint(ui, &surface, &n);
+    n.ncols = UINT8_MAX; gui_ui_table_paint(ui, &surface, &n);
+    gui_ui_free(ui); gui_tree_free(t);
+}
+
+static void test_table_null_bounds(void)
+{
+    struct gui_node n = {0};
+    struct gui_ui ui = {0};
+    struct gui_action action = {0};
+    gui_ui_table_source(NULL, NULL);
+    gui_ui_table_source(&ui, NULL);
+    gui_ui_table_wheel(NULL, NULL, 0);
+    gui_ui_table_paint(NULL, NULL, NULL);
+    gui_ui_table_paint(&ui, NULL, &n);
+    CHECK("null table lookup", gui_ui_table_find(NULL, NULL) == NULL);
+    CHECK("null table row", !gui_ui_table_row_rect(NULL, NULL, 0, NULL));
+    CHECK("null table key", !gui_ui_table_key(NULL, NULL, NULL, NULL));
+    CHECK("null table click", !gui_ui_table_click(NULL, NULL, 0, 0, &action));
+    CHECK("null table menu", !gui_ui_table_menu(NULL, NULL, 0, 0, NULL));
+}
+
+static void test_tree_bounds(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    char buf[64];
+    gui_tree_begin(NULL); gui_box(NULL, NULL, GUI_COL, GS_BODY);
+    gui_tabs(NULL, NULL); gui_tab(NULL, NULL, NULL, NULL, false); gui_end(NULL);
+    CHECK("null tree find", gui_tree_find(NULL, "x") == -1);
+    CHECK("null tree text", !strcmp(gui_tree_text(NULL, NULL), ""));
+    CHECK("null tree end", !gui_tree_end(NULL, buf, sizeof(buf)));
+    CHECK("null tree dump", gui_tree_dump(NULL, NULL, SIZE_MAX) == 0);
+    gui_box(t, "root", GUI_COL, GS_BODY);
+    t->nodes[0].first = 0; t->nodes[0].next = 0;
+    CHECK("cyclic dump is bounded", gui_tree_dump(t, buf, sizeof(buf)) > 0);
+    t->cur = GUI_MAX_NODES;
+    gui_text(t, "bad", GS_BODY, "x");
+    CHECK("invalid parent is rejected", t->error[0] != 0);
+    gui_tree_begin(t); t->text_used = UINT32_MAX;
+    gui_text(t, NULL, GS_BODY, "x");
+    CHECK("text capacity rejects wrapped usage", t->error[0] != 0);
+    gui_tree_begin(t); gui_table(t, "bad", "x", NULL, 1);
+    CHECK("null columns are rejected", t->error[0] != 0);
+    gui_tree_begin(t); gui_text(t, "text", GS_BODY, NULL);
+    t->nodes[0].text_off = UINT32_MAX;
+    CHECK("invalid text offset returns empty", !strcmp(gui_tree_text(t, &t->nodes[0]), ""));
+    t->nodes[0].kind = (enum gui_kind)INT32_MAX;
+    CHECK("invalid kind dump is bounded", gui_tree_dump(t, buf, sizeof(buf)) == 0);
+    t->nodes[0].kind = GUI_TEXT; t->nodes[0].first = GUI_MAX_NODES;
+    CHECK("invalid child is rejected", !gui_tree_end(t, buf, sizeof(buf)));
+    t->count = UINT16_MAX;
+    CHECK("invalid node count fails lookup", gui_tree_find(t, "text") == -1);
+    gui_tree_free(t);
+}
+
 static void *waker(void *p)
 {
     gui_window_wake((struct gui_window *)p);
@@ -1575,6 +1681,9 @@ int test_gui(void)
     test_layout();
     test_focus_and_fields();
     test_table();
+    test_table_bounds();
+    test_table_null_bounds();
+    test_tree_bounds();
     test_resize_coalesce();
     test_window_common();
     test_present_geometry();
