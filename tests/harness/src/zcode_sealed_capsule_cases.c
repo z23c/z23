@@ -5,6 +5,9 @@
 
 #include "test/test_core.h"
 
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/common.h"
 #include "crypto/curve25519.h"
 #include "crypto/ed25519.h"
@@ -394,11 +397,261 @@ static int zsc_case_hardening_edges(void)
     return failures;
 }
 
+struct zsc_pq_fixture {
+    struct vcs_zcode_sealed_capsule_pq capsule;
+    uint8_t sk[96];
+    uint8_t wire[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES + 1u];
+};
+
+static int zsc_pq_roundtrip(struct zsc_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("sealed PQ: deterministic FIPS 205 envelope and canonical ID") {
+        uint8_t second[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES], id[32], got[32];
+        size_t len = 71;
+        struct vcs_zcode_sealed_capsule_pq parsed;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            second, sizeof(second), &len), VCS_ZCODE_CAPSULE_OK);
+        ASSERT_EQ(len, sizeof(second));
+        ASSERT(memcmp(second, f->wire, len) == 0);
+        ASSERT(memcmp(second, "ZCSP\1\0\1\0", 8) == 0);
+        ASSERT(memcmp(second + 8, f->capsule.source_root, 32) == 0);
+        ASSERT(memcmp(second + 40, f->capsule.recipe_root, 32) == 0);
+        ASSERT(memcmp(second + 72, f->capsule.policy_root, 32) == 0);
+        ASSERT(memcmp(second + 104, f->capsule.artifact_root, 32) == 0);
+        ASSERT_EQ(ReadLE64(second + 136), f->capsule.sealed_at_unix);
+        ASSERT_EQ(ReadLE32(second + 144), f->capsule.flags);
+        ASSERT(memcmp(second + 148, f->capsule.sealer_pk, 48) == 0);
+        ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.sealed_capsule.pq.v1", second, 196,
+            f->capsule.sealer_pk, 48, second + 196, 16224));
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.sealed_capsule.id.v1", second, 196,
+            f->capsule.sealer_pk, 48, second + 196, 16224));
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(second, len,
+            f->capsule.sealer_pk, &parsed), VCS_ZCODE_CAPSULE_OK);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(second, len,
+            NULL, NULL), VCS_ZCODE_CAPSULE_OK);
+        ASSERT(vcs_zcode_sealed_capsule_pq_digest(&parsed, id));
+        struct sha3_256_ctx h;
+        static const char domain[] = "z23.zcode.sealed_capsule.id.v1";
+        sha3_256_init(&h);
+        sha3_256_write(&h, (const uint8_t *)domain, sizeof(domain) - 1u);
+        sha3_256_write(&h, second, 196);
+        sha3_256_finalize(&h, got);
+        ASSERT(memcmp(id, got, 32) == 0);
+        ASSERT(vcs_zcode_sealed_capsule_pq_digest(&f->capsule, got));
+        ASSERT(memcmp(id, got, 32) == 0);
+        parsed.sealed_at_unix ^= 1u;
+        ASSERT(vcs_zcode_sealed_capsule_pq_digest(&parsed, got));
+        ASSERT(memcmp(id, got, 32) != 0);
+    } TEST_END
+    return failures;
+}
+
+static int zsc_pq_tamper(struct zsc_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("sealed PQ: every field and signature region authenticated") {
+        static const size_t offsets[] = {0, 4, 6, 8, 40, 72, 104, 136,
+            144, 148, 195, 196, 220, 4096, 16419};
+        struct vcs_zcode_sealed_capsule_pq parsed, before;
+        uint8_t wire[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES + 1u];
+        memset(&before, 0xa5, sizeof(before));
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            memcpy(wire, f->wire, sizeof(wire));
+            wire[offsets[i]] ^= 1u;
+            parsed = before;
+            ASSERT(vcs_zcode_sealed_capsule_pq_verify(wire,
+                sizeof(wire) - 1u, NULL, &parsed) != VCS_ZCODE_CAPSULE_OK);
+            ASSERT(memcmp(&parsed, &before, sizeof(parsed)) == 0);
+        }
+        const size_t lengths[] = {0, 195, 196, 16419, 16421, SIZE_MAX};
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+            parsed = before;
+            ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(f->wire,
+                lengths[i], NULL, &parsed), VCS_ZCODE_CAPSULE_BAD_WIRE);
+            ASSERT(memcmp(&parsed, &before, sizeof(parsed)) == 0);
+        }
+        uint8_t wrong[48];
+        memcpy(wrong, f->capsule.sealer_pk, 48);
+        wrong[47] ^= 1u;
+        parsed = before;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(f->wire, 16420,
+            wrong, &parsed), VCS_ZCODE_CAPSULE_BAD_SIGNATURE);
+        ASSERT(memcmp(&parsed, &before, sizeof(parsed)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int zsc_pq_fields(struct zsc_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("sealed PQ: noncanonical fields leave all outputs untouched") {
+        uint8_t out[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES], before[sizeof(out)];
+        uint8_t id[32], sentinel[32];
+        uint8_t malformed[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES];
+        memset(before, 0x5a, sizeof(before));
+        memset(sentinel, 0xc3, sizeof(sentinel));
+        for (unsigned i = 0; i < 6; ++i) {
+            struct vcs_zcode_sealed_capsule_pq bad = f->capsule;
+            uint8_t *roots[] = {bad.source_root, bad.recipe_root,
+                bad.policy_root, bad.artifact_root, bad.sealer_pk};
+            if (i < 5) memset(roots[i], 0, i == 4 ? 48 : 32);
+            else bad.flags |= 8u;
+            memcpy(out, before, sizeof(out));
+            memcpy(id, sentinel, sizeof(id));
+            size_t len = 0x1234;
+            ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&bad, f->sk,
+                out, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+            ASSERT_EQ(len, 0x1234u);
+            ASSERT(memcmp(out, before, sizeof(out)) == 0);
+            ASSERT(!vcs_zcode_sealed_capsule_pq_digest(&bad, id));
+            ASSERT(memcmp(id, sentinel, 32) == 0);
+            memcpy(malformed, f->wire, sizeof(malformed));
+            const size_t offsets[] = {8, 40, 72, 104, 148};
+            if (i < 5) memset(malformed + offsets[i], 0, i == 4 ? 48 : 32);
+            else WriteLE32(malformed + 144, 8u);
+            ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(malformed,
+                sizeof(malformed), NULL, NULL), VCS_ZCODE_CAPSULE_BAD_WIRE);
+        }
+        struct vcs_zcode_sealed_capsule_pq edge = f->capsule;
+        edge.flags = 0;
+        edge.sealed_at_unix = 0;
+        ASSERT(vcs_zcode_sealed_capsule_pq_digest(&edge, id));
+        edge.flags = VCS_ZCODE_CAPSULE_PQ_KNOWN_FLAGS;
+        edge.sealed_at_unix = UINT64_MAX;
+        ASSERT(vcs_zcode_sealed_capsule_pq_digest(&edge, id));
+    } TEST_END
+    return failures;
+}
+
+static int zsc_pq_bad_key(struct zsc_pq_fixture *f)
+{
+    uint8_t bad_sk[96];
+    int failures = 0;
+    TEST_CASE("sealed PQ: key binding and self verification precede publication") {
+        uint8_t out[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES], before[sizeof(out)];
+        memset(before, 0x91, sizeof(before));
+        memcpy(out, before, sizeof(out));
+        size_t len = 777;
+        memcpy(bad_sk, f->sk, sizeof(bad_sk));
+        bad_sk[95] ^= 1u;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, bad_sk,
+            out, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(len, 777u);
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        memcpy(bad_sk, f->sk, sizeof(bad_sk));
+        bad_sk[0] ^= 1u;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, bad_sk,
+            out, sizeof(out), &len), VCS_ZCODE_CAPSULE_CRYPTO_FAILED);
+        ASSERT_EQ(len, 777u);
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+    } TEST_END
+    memory_cleanse(bad_sk, sizeof(bad_sk));
+    return failures;
+}
+
+static int zsc_pq_arguments(struct zsc_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("sealed PQ: null, capacity and alias refusal") {
+        alignas(size_t) uint8_t out[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES];
+        size_t len = 61;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(NULL, f->sk,
+            out, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, NULL,
+            out, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            NULL, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, sizeof(out), NULL), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, sizeof(out) - 1u, &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, SIZE_MAX, &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, sizeof(out), (size_t *)(void *)out), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            (uint8_t *)&f->capsule, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            f->sk, sizeof(out), &len), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(NULL, 16420,
+            NULL, NULL), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(f->wire, 16420,
+            f->wire + 148, NULL), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(f->wire, 16420,
+            NULL, (struct vcs_zcode_sealed_capsule_pq *)(void *)f->wire),
+            VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_verify(f->wire, 16420,
+            f->capsule.sealer_pk, &f->capsule), VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT(!vcs_zcode_sealed_capsule_pq_digest(NULL, out));
+        ASSERT(!vcs_zcode_sealed_capsule_pq_digest(&f->capsule, NULL));
+        ASSERT(!vcs_zcode_sealed_capsule_pq_digest(&f->capsule,
+            f->capsule.source_root));
+        ASSERT_EQ(len, 61u);
+    } TEST_END
+    return failures;
+}
+
+static int zsc_pq_input_aliases(struct zsc_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("sealed PQ: all signing input and length pairs are disjoint") {
+        alignas(size_t) uint8_t out[VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES];
+        size_t len = 13;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule,
+            (const uint8_t *)&f->capsule, out, sizeof(out), &len),
+            VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, sizeof(out), (size_t *)(void *)&f->capsule),
+            VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, sizeof(out), (size_t *)(void *)f->sk),
+            VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f->capsule, f->sk,
+            out, sizeof(out), (size_t *)(void *)(out + (sizeof(out) / alignof(size_t) - 1u) * alignof(size_t))),
+            VCS_ZCODE_CAPSULE_BAD_INPUT);
+        ASSERT_EQ(len, 13u);
+    } TEST_END
+    return failures;
+}
+
+static int zsc_pq_suite(void)
+{
+    int failures = 0;
+    struct zsc_pq_fixture f = {0};
+    TEST_CASE("sealed PQ: SHAKE-192s fixture generation and signing") {
+        struct zsc_rng rng = {.state = {0x36, 0x64}, .ctr = 1};
+        memset(f.capsule.source_root, 1, 32);
+        memset(f.capsule.recipe_root, 2, 32);
+        memset(f.capsule.policy_root, 3, 32);
+        memset(f.capsule.artifact_root, 4, 32);
+        f.capsule.sealed_at_unix = UINT64_C(0x0102030405060708);
+        f.capsule.flags = VCS_ZCODE_CAPSULE_PQ_KNOWN_FLAGS;
+        ASSERT_EQ(zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, zsc_rng_fill,
+            &rng, f.capsule.sealer_pk, 48, f.sk, 96), ZCL_SLHDSA_OK);
+        size_t len = 0;
+        ASSERT_EQ(vcs_zcode_sealed_capsule_pq_sign(&f.capsule, f.sk,
+            f.wire, sizeof(f.wire), &len), VCS_ZCODE_CAPSULE_OK);
+        ASSERT_EQ(len, VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES);
+        failures += zsc_pq_roundtrip(&f);
+        failures += zsc_pq_tamper(&f);
+        failures += zsc_pq_fields(&f);
+        failures += zsc_pq_bad_key(&f);
+        failures += zsc_pq_arguments(&f);
+        failures += zsc_pq_input_aliases(&f);
+    } TEST_END
+    memory_cleanse(&f, sizeof(f));
+    return failures;
+}
+
 int test_zcode_sealed_capsule_cases(void)
 {
     int failures = 0;
     failures += zsc_case_roundtrip_and_cas();
     failures += zsc_case_adversarial_tamper_and_expiry();
     failures += zsc_case_hardening_edges();
+    failures += zsc_pq_suite();
     return failures;
 }

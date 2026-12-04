@@ -17,6 +17,7 @@
 #include "crypto/hkdf_sha3.h"
 #include "crypto/sha3.h"
 #include "crypto/x25519_safe.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/blob_store.h"
 #include "vcs/package_store.h"
 
@@ -437,4 +438,199 @@ enum vcs_zcode_capsule_result vcs_zcode_sealed_capsule_get_and_open(
     return vcs_zcode_sealed_capsule_open(
         wire, wire_len, now_unix, recipient, expected_sender_pub, meta_out,
         plaintext_out, plaintext_cap, plaintext_len_out);
+}
+
+/* Hash-only, offline sealed-build attestations. No legacy capsule semantics
+ * are shared with this canonical wire format. */
+#define ZCSP_DOMAIN "z23.zcode.sealed_capsule.pq.v1"
+#define ZCSP_ID_DOMAIN "z23.zcode.sealed_capsule.id.v1"
+#define ZCSP_PAYLOAD VCS_ZCODE_SEALED_CAPSULE_PQ_PAYLOAD_BYTES
+#define ZCSP_WIRE VCS_ZCODE_SEALED_CAPSULE_PQ_WIRE_BYTES
+#define ZCSP_PK VCS_ZCODE_SEALED_CAPSULE_PQ_PK_BYTES
+#define ZCSP_SK VCS_ZCODE_SEALED_CAPSULE_PQ_SK_BYTES
+#define ZCSP_SIG VCS_ZCODE_SEALED_CAPSULE_PQ_SIG_BYTES
+
+struct zcsp_range {
+    const void *ptr;
+    size_t len;
+};
+
+/* Validate endpoints before any subtraction or caller-memory access. NULL
+ * marks an absent optional argument; callers enforce required arguments. */
+static bool zcsp_ranges_valid(const struct zcsp_range *ranges, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t start = (uintptr_t)ranges[i].ptr;
+        if (ranges[i].ptr && ranges[i].len > UINTPTR_MAX - start)
+            return false;
+    }
+    return true;
+}
+
+static bool zcsp_ranges_disjoint(const struct zcsp_range *ranges, size_t count)
+{
+    if (!zcsp_ranges_valid(ranges, count))
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!ranges[i].ptr)
+            continue;
+        for (size_t j = i + 1; j < count; ++j) {
+            if (!ranges[j].ptr)
+                continue;
+            uintptr_t a = (uintptr_t)ranges[i].ptr;
+            uintptr_t b = (uintptr_t)ranges[j].ptr;
+            if (a < b + ranges[j].len && b < a + ranges[i].len)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool zcsp_fields_valid(const struct vcs_zcode_sealed_capsule_pq *c)
+{
+    return zcl_bytes_any_set(c->source_root, 32u) &&
+           zcl_bytes_any_set(c->recipe_root, 32u) &&
+           zcl_bytes_any_set(c->policy_root, 32u) &&
+           zcl_bytes_any_set(c->artifact_root, 32u) &&
+           zcl_bytes_any_set(c->sealer_pk, ZCSP_PK) &&
+           (c->flags & ~VCS_ZCODE_CAPSULE_PQ_KNOWN_FLAGS) == 0;
+}
+
+static void zcsp_encode(const struct vcs_zcode_sealed_capsule_pq *c,
+                        uint8_t payload[ZCSP_PAYLOAD])
+{
+    memcpy(payload, "ZCSP", 4u);
+    WriteLE16(payload + 4, VCS_ZCODE_SEALED_CAPSULE_PQ_VERSION);
+    WriteLE16(payload + 6, VCS_ZCODE_SEALED_CAPSULE_PQ_ALG_SHAKE_192S);
+    memcpy(payload + 8, c->source_root, 32u);
+    memcpy(payload + 40, c->recipe_root, 32u);
+    memcpy(payload + 72, c->policy_root, 32u);
+    memcpy(payload + 104, c->artifact_root, 32u);
+    WriteLE64(payload + 136, c->sealed_at_unix);
+    WriteLE32(payload + 144, c->flags);
+    memcpy(payload + 148, c->sealer_pk, ZCSP_PK);
+}
+
+static bool zcsp_decode(const uint8_t *wire,
+                        struct vcs_zcode_sealed_capsule_pq *c)
+{
+    if (memcmp(wire, "ZCSP", 4u) != 0 ||
+        ReadLE16(wire + 4) != VCS_ZCODE_SEALED_CAPSULE_PQ_VERSION ||
+        ReadLE16(wire + 6) != VCS_ZCODE_SEALED_CAPSULE_PQ_ALG_SHAKE_192S)
+        return false;
+    memset(c, 0, sizeof(*c));
+    memcpy(c->source_root, wire + 8, 32u);
+    memcpy(c->recipe_root, wire + 40, 32u);
+    memcpy(c->policy_root, wire + 72, 32u);
+    memcpy(c->artifact_root, wire + 104, 32u);
+    c->sealed_at_unix = ReadLE64(wire + 136);
+    c->flags = ReadLE32(wire + 144);
+    memcpy(c->sealer_pk, wire + 148, ZCSP_PK);
+    return zcsp_fields_valid(c);
+}
+
+static enum vcs_zcode_capsule_result zcsp_verify_payload(
+    const uint8_t *wire, const uint8_t *expected_sealer_pk,
+    struct vcs_zcode_sealed_capsule_pq *c)
+{
+    if (!zcsp_decode(wire, c))
+        return VCS_ZCODE_CAPSULE_BAD_WIRE;
+    if (expected_sealer_pk &&
+        memcmp(expected_sealer_pk, c->sealer_pk, ZCSP_PK) != 0)
+        return VCS_ZCODE_CAPSULE_BAD_SIGNATURE;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCSP_DOMAIN, wire, ZCSP_PAYLOAD, c->sealer_pk, ZCSP_PK,
+            wire + ZCSP_PAYLOAD, ZCSP_SIG))
+        return VCS_ZCODE_CAPSULE_BAD_SIGNATURE;
+    return VCS_ZCODE_CAPSULE_OK;
+}
+
+enum vcs_zcode_capsule_result vcs_zcode_sealed_capsule_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_sealer_pk,
+    struct vcs_zcode_sealed_capsule_pq *capsule_out)
+{
+    const struct zcsp_range ranges[] = {
+        {wire, wire_len}, {expected_sealer_pk, ZCSP_PK},
+        {capsule_out, sizeof(*capsule_out)},
+    };
+    if (!wire)
+        return VCS_ZCODE_CAPSULE_BAD_INPUT;
+    if (wire_len != ZCSP_WIRE)
+        return VCS_ZCODE_CAPSULE_BAD_WIRE;
+    if (!zcsp_ranges_disjoint(ranges, 3u))
+        return VCS_ZCODE_CAPSULE_BAD_INPUT;
+    struct vcs_zcode_sealed_capsule_pq c = {0};
+    enum vcs_zcode_capsule_result rc =
+        zcsp_verify_payload(wire, expected_sealer_pk, &c);
+    if (rc == VCS_ZCODE_CAPSULE_OK && capsule_out)
+        *capsule_out = c;
+    memory_cleanse(&c, sizeof(c));
+    return rc;
+}
+
+static bool zcsp_sign_args_valid(
+    const struct vcs_zcode_sealed_capsule_pq *c, const uint8_t *sk,
+    uint8_t *wire, size_t cap, size_t *len)
+{
+    if (!c || !sk || !wire || !len || cap < ZCSP_WIRE)
+        return false;
+    const struct zcsp_range ranges[] = {
+        {c, sizeof(*c)}, {sk, ZCSP_SK}, {wire, cap}, {len, sizeof(*len)},
+    };
+    if (!zcsp_ranges_disjoint(ranges, 4u))
+        return false;
+    return zcsp_fields_valid(c) && memcmp(c->sealer_pk, sk + 48, ZCSP_PK) == 0;
+}
+
+enum vcs_zcode_capsule_result vcs_zcode_sealed_capsule_pq_sign(
+    const struct vcs_zcode_sealed_capsule_pq *capsule,
+    const uint8_t sealer_sk[VCS_ZCODE_SEALED_CAPSULE_PQ_SK_BYTES],
+    uint8_t *wire_out, size_t wire_cap, size_t *wire_len_out)
+{
+    if (!zcsp_sign_args_valid(capsule, sealer_sk, wire_out, wire_cap,
+                              wire_len_out))
+        return VCS_ZCODE_CAPSULE_BAD_INPUT;
+    uint8_t wire[ZCSP_WIRE];
+    size_t sig_len = 0;
+    zcsp_encode(capsule, wire);
+    enum vcs_zcode_capsule_result rc = VCS_ZCODE_CAPSULE_CRYPTO_FAILED;
+    bool signed_ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCSP_DOMAIN, wire, ZCSP_PAYLOAD, sealer_sk, ZCSP_SK,
+        wire + ZCSP_PAYLOAD, ZCSP_SIG, &sig_len);
+    if (signed_ok && sig_len == ZCSP_SIG &&
+        vcs_zcode_sealed_capsule_pq_verify(wire, sizeof(wire),
+            capsule->sealer_pk, NULL) == VCS_ZCODE_CAPSULE_OK) {
+        memcpy(wire_out, wire, sizeof(wire));
+        *wire_len_out = sizeof(wire);
+        rc = VCS_ZCODE_CAPSULE_OK;
+    }
+    memory_cleanse(wire, sizeof(wire));
+    memory_cleanse(&sig_len, sizeof(sig_len));
+    return rc;
+}
+
+bool vcs_zcode_sealed_capsule_pq_digest(
+    const struct vcs_zcode_sealed_capsule_pq *capsule, uint8_t out_id[32])
+{
+    const struct zcsp_range ranges[] = {
+        {capsule, sizeof(*capsule)}, {out_id, 32u},
+    };
+    if (!capsule || !out_id || !zcsp_ranges_disjoint(ranges, 2u))
+        return false;
+    if (!zcsp_fields_valid(capsule))
+        return false;
+    uint8_t payload[ZCSP_PAYLOAD], digest[32];
+    struct sha3_256_ctx ctx;
+    zcsp_encode(capsule, payload);
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, (const uint8_t *)ZCSP_ID_DOMAIN,
+                   sizeof(ZCSP_ID_DOMAIN) - 1u);
+    sha3_256_write(&ctx, payload, sizeof(payload));
+    sha3_256_finalize(&ctx, digest);
+    memcpy(out_id, digest, sizeof(digest));
+    memory_cleanse(&ctx, sizeof(ctx));
+    memory_cleanse(payload, sizeof(payload));
+    memory_cleanse(digest, sizeof(digest));
+    return true;
 }
