@@ -69,9 +69,9 @@ static bool fe_key(struct zcl_command_reply *reply, bool create,
     if (fleet_enrol_key_load(seed, pubkey, create, present, &why))
         return true;
     fe_fail(reply, "FLEET_KEY_UNAVAILABLE", "resolve",
-            "this box cannot read or create its own fleet key. It lives "
-            "under the owner-private state root; set HOME or XDG_STATE_HOME "
-            "and check the directory is yours alone.", why);
+            "This computer could not read or create its fleet key. Check "
+            "that HOME or XDG_STATE_HOME points to your directory and that "
+            "only your account can access the fleet key directory.", why);
     return false;
 }
 

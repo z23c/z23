@@ -348,7 +348,7 @@ static bool fpr_validate(struct zcl_command_reply *reply,
     }
     if (!fpr_pid_live(in->pid)) {
         zcl_presence_fail(reply, "PRESENCE_PID_NOT_LIVE",
-                 "pid must name a running process on this host; a dead or missing pid is refused (this is a self-report, not proof of who the caller is)",
+                 "The pid does not identify a running process on this computer. Set pid to your running process ID and try again. This reports activity; it does not verify the caller's identity.",
                  "pid");
         return false;
     }

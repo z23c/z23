@@ -132,13 +132,13 @@ static bool fleet_ledger_add_kind(struct zcl_command_reply *reply,
     *kind = 0;
     if (!*kind_name || !zcl_fleet_kind_from_name(*kind_name, kind)) {
         fleet_refuse(reply, "LEDGER_KIND_UNKNOWN",
-                     "kind is one of usage, task or vitals", "input.kind",
+                     "Unknown or missing kind. Choose usage, task or vitals.", "input.kind",
                      false);
         return false;
     }
     if (!zcl_fleet_kind_writable(*kind)) {
         fleet_refuse(reply, "LEDGER_KIND_NOT_WRITABLE",
-                     "this kind is reserved and nothing writes it yet",
+                     "This kind cannot be written yet. Choose a supported kind.",
                      "input.kind", false);
         return false;
     }
