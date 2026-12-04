@@ -182,7 +182,7 @@ static void start_window(const char *program, char *const argv[], int input)
 {
     if (dup2(input, 0) < 0) _exit(127);
     execv(program, argv);
-    static const char failed[] = "Could not start the QR window program.\n";
+    static const char failed[] = "Could not open the pairing QR window. Check that the QR window program is installed and executable, or pair over USB.\n";
     (void)write(2, failed, sizeof(failed) - 1);
     _exit(127);
 }

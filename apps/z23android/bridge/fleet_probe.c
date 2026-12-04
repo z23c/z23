@@ -323,8 +323,8 @@ static const char *blockers_error(const struct json_value *doc, bool parsed, con
 {
     const char *message = json_get_str(json_get(json_get(doc, "error"), "message"));
     if (!output) return "The host did not answer.";
-    if (!parsed) return "The host's blocker report could not be read.";
-    return message[0] && strlen(message) < 400 ? message : "The host reported no blocker list.";
+    if (!parsed) return "The host's sync problem report could not be read. Try checking this host again.";
+    return message[0] && strlen(message) < 400 ? message : "The host reported no blocker list. Try checking this host again for sync problems.";
 }
 bool zapp_fleet_blockers_summary(const char *label, const char *output, char *out, size_t cap)
 {

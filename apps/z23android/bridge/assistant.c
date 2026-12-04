@@ -741,7 +741,7 @@ static bool answer_rounds(struct respond *r, struct json_value *messages, const 
 static bool converse(const struct zapp_assistant *a, const char *prompt, const struct json_value *history,
                      const char *context, int client, bool quiet, char *answer, size_t cap)
 {
-    snprintf(answer, cap, "The private model on the laptop host is unavailable.");
+    snprintf(answer, cap, "The private assistant on your laptop is unavailable. Check that the laptop host is running, then try again.");
     struct respond *r = calloc(1, sizeof(*r));
     struct json_value messages = {0};
     if (r) {
