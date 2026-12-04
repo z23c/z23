@@ -55,9 +55,11 @@ static void usage(const char *argv0)
 {
     fprintf(stderr,
             "usage: %s --file=PATH [--node=N] [--event=NAME] [--seq=N]\n"
-            "  Filters an NDJSON simnet trace and prints matching lines.\n"
-            "  No filter flags: prints every line. A match summary line\n"
-            "  (matched/total) always goes to stderr.\n",
+            "  Read a simulation trace (one JSON object per line) and print matching lines.\n"
+            "  Use --file=PATH to choose your trace. Add filters to narrow the results;\n"
+            "  a line must match every filter. With no filters, print every valid JSON line.\n"
+            "  The match summary (matched/total) goes to stderr.\n"
+            "  Example: --file=trace.ndjson --node=1 --event=connect\n",
             argv0);
 }
 

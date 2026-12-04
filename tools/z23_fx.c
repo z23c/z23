@@ -79,7 +79,11 @@ static void usage(FILE *to)
 {
     fputs("usage: z23-fx [--config=PATH] [--print-argv] HOST|all|@ROLE 'command'\n"
           "Runs the command on a machine named in ~/.config/z23/fleet.json.\n"
-          "Example file: docs/fleet-dev/fleet.example.json\n", to);
+          "Example file: docs/fleet-dev/fleet.example.json\n"
+          "Choose one host, all hosts, or @ROLE for hosts with that role.\n"
+          "Keep the remote command in quotes so it is passed as one argument.\n"
+          "Use --print-argv to preview the SSH arguments without running the command.\n"
+          "Example: z23-fx --print-argv all 'uname -s'\n", to);
 }
 
 static bool token_ok(const char *s, size_t max, const char *extra)

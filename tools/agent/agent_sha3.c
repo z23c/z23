@@ -65,7 +65,7 @@ int main(int argc, char **argv)
 
     if (argc < 2 || (argc == 2 && strcmp(argv[1], "-") == 0)) {
         if (hash_stream(stdin, hex) != 0) {
-            fprintf(stderr, "agent_sha3: read error on stdin: %s\n",
+            fprintf(stderr, "agent_sha3: read error on stdin: %s. Check the input source and try again.\n",
                     strerror(errno));
             return 1;
         }
@@ -76,7 +76,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-") == 0) {
             if (hash_stream(stdin, hex) != 0) {
-                fprintf(stderr, "agent_sha3: read error on stdin: %s\n",
+                fprintf(stderr, "agent_sha3: read error on stdin: %s. Check the input source and try again.\n",
                         strerror(errno));
                 status = 1;
                 continue;
@@ -86,7 +86,7 @@ int main(int argc, char **argv)
         }
         FILE *fp = fopen(argv[i], "rb");
         if (!fp) {
-            fprintf(stderr, "agent_sha3: cannot open %s: %s\n", argv[i],
+            fprintf(stderr, "agent_sha3: cannot open %s: %s. Check the file path and read permissions.\n", argv[i],
                     strerror(errno));
             status = 1;
             continue;
@@ -94,7 +94,7 @@ int main(int argc, char **argv)
         int rc = hash_stream(fp, hex);
         fclose(fp);
         if (rc != 0) {
-            fprintf(stderr, "agent_sha3: read error on %s: %s\n", argv[i],
+            fprintf(stderr, "agent_sha3: read error on %s: %s. Check that the file is readable and try again.\n", argv[i],
                     strerror(errno));
             status = 1;
             continue;
