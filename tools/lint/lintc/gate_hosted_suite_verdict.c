@@ -449,6 +449,8 @@ int check_hosted_suite_verdict_run(int argc, char **argv)
         return hsv_check_ship_log(argv[1], stdout);
     if (argc == 1 && argv[0][0])
         return hsv_check_log(argv[0], stdout);
-    hsv_fail("usage: z23-lint check-hosted-suite-verdict --self-test | [--ship] LOG");
+    hsv_fail("usage: z23-lint check-hosted-suite-verdict --self-test | [--ship] LOG\n"
+             "Pass the path to a saved test-suite log as LOG. Use --ship to\n"
+             "require full-suite evidence, or --self-test to check the verifier.");
     return 2;
 }

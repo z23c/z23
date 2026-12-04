@@ -43,14 +43,15 @@ static const char k_pp_clean[] =
     "check_projections_pure: clean — every *_projection.c is a pure fold "
     "(no app includes, no AR model saves)\n";
 static const char k_pp_guide[] =
-    "A projection is a pure fold over the event/storage log into its own\n"
-    "table(s). Fix options:\n"
-    "  1. Drop the app-layer include (forward-declare, or move the symbol\n"
-    "     down into lib/).\n"
-    "  2. Replace the AR model save with raw projection SQL over the\n"
-    "     projection's own table (projections do not fire model hooks).\n"
+    "A projection rebuilds its own tables from the event/storage log. It\n"
+    "must not depend on app services/controllers or trigger model save hooks.\n"
+    "Fix options:\n"
+    "  1. Remove the app-layer include. Use a forward declaration where\n"
+    "     appropriate, or move the shared symbol into lib/.\n"
+    "  2. Replace the ActiveRecord (AR) model save with SQL that writes only\n"
+    "     the projection's own tables, without triggering model hooks.\n"
     "  3. For a legitimate cache write, add '// projection-cache-ok:<tag>'\n"
-    "     on that line.\n";
+    "     on that line, replacing <tag> with the reason for the exception.\n";
 
 struct pp_acc {
     regex_t *inc;

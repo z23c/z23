@@ -89,8 +89,10 @@ static const struct dsr_cfg k_utxo_cfg = {
         .gate = "check_no_utxo_projection",
         .new_fail = "new consumer(s) of the demoted UTXO projection",
         .guidance =
-            "The kernel coins store is the one UTXO ledger; do not add users of\n"
-            "utxo_projection / EV_UTXO_*. Baselines shrink only.\n",
+            "Use the kernel coins store as the single source of unspent outputs\n"
+            "(UTXOs), instead of adding calls to utxo_projection / EV_UTXO_*.\n"
+            "The baseline records existing uses: remove entries when those uses\n"
+            "are removed; do not add entries to allow new uses.\n",
     },
 };
 
@@ -104,8 +106,10 @@ static const struct dsr_cfg k_blk_cfg = {
         .gate = "check_no_block_index_flat",
         .new_fail = "new consumer(s) of a demoted header cache",
         .guidance =
-            "Do not add new users of the flat/LevelDB/SQLite header caches; feed\n"
-            "the event log and read block_index_projection. Baselines shrink only.\n",
+            "Write header updates to the event log and read block_index_projection\n"
+            "instead of adding uses of the retired flat/LevelDB/SQLite caches.\n"
+            "The baseline records existing uses: remove entries when those uses\n"
+            "are removed; do not add entries to allow new uses.\n",
     },
 };
 
