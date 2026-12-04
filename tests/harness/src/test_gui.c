@@ -10,6 +10,7 @@
 
 #include "gui_golden_png.h"
 #include "gui/draw.h"
+#include "gui/dialog.h"
 #include "gui/ui.h"
 #include "gui/window.h"
 
@@ -157,6 +158,65 @@ static void test_text(void)
     sa.px = d;
     for (int32_t px = 5; px < 120; px++) gui_text_draw(&sa, GUI_FONT_TEXT, px, 0, 30, "abcXYZ09", 8, 1);
     CHECK("many sizes force an eviction without a crash", gui_text_cache_resets() >= 1);
+}
+
+static void test_text_bounds(void)
+{
+    uint32_t pixels[16] = { 0 };
+    struct gui_surface s = { .px = pixels, .w = 4, .h = 4, .stride = 4,
+        .clip = { INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX } };
+    const char truncated[] = { (char)0xf0, (char)0x9f, (char)0x98 };
+    gui_text_draw(&s, GUI_FONT_TEXT, 16, INT32_MAX, INT32_MIN, "WW", 2, 1);
+    s.clip = (struct gui_rect){ 0, 0, INT32_MAX, INT32_MAX };
+    gui_text_draw(&s, GUI_FONT_TEXT, 16, INT32_MAX, INT32_MAX, "WW", 2, 1);
+    gui_text_draw(&s, GUI_FONT_TEXT, 16, INT32_MIN, INT32_MAX, "WW", 2, 1);
+    gui_text_draw(&s, GUI_FONT_TEXT, 16, 0, 0, NULL, 5, 1);
+    CHECK("extreme text coordinates and clips leave offscreen pixels alone", pixels[0] == 0 && pixels[15] == 0);
+    uint32_t guarded[18] = { 0 };
+    guarded[0] = guarded[17] = 0xabcdef;
+    s.px = guarded + 1;
+    gui_text_draw(&s, GUI_FONT_TEXT, 16, -2, 8, "W", 1, 0xffffff);
+    CHECK("oversized clip draws visible text within the actual surface",
+          guarded[0] == 0xabcdef && guarded[17] == 0xabcdef &&
+          memcmp(guarded + 1, pixels, sizeof(pixels)) != 0);
+    CHECK("NULL text has no width or fitted bytes",
+          gui_text_width(GUI_FONT_TEXT, 16, NULL, 5) == 0 &&
+          gui_text_fit(GUI_FONT_TEXT, 16, NULL, 5, INT32_MAX) == 0 &&
+          gui_text_index_at_x(GUI_FONT_TEXT, 16, NULL, 5, INT32_MAX) == 0);
+    CHECK("truncated text consumes bounded replacement bytes",
+          gui_text_width(GUI_FONT_TEXT, 16, truncated, sizeof(truncated)) ==
+          gui_text_width(GUI_FONT_TEXT, 16, "???", 3) &&
+          gui_text_fit(GUI_FONT_TEXT, 16, truncated, sizeof(truncated), INT32_MAX) == sizeof(truncated));
+    CHECK("empty text and negative fitting width are bounded",
+          gui_text_fit(GUI_FONT_TEXT, 16, "", 0, INT32_MIN) == 0 &&
+          gui_text_fit(GUI_FONT_TEXT, 16, "A", 1, INT32_MIN) == 0);
+}
+
+static void test_builder_bounds(void)
+{
+    struct gui_tree *t = gui_tree_new();
+    struct gui_ui *ui = gui_ui_new(t);
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_SCREEN);
+    gui_menu_begin(t, NULL, NULL);
+    gui_menu_item(t, "item", NULL, NULL, true);
+    gui_menu_end(t);
+    gui_msgbox(t, "message", NULL, NULL, NULL, NULL, 3, NULL, 440);
+    gui_end(t);
+    CHECK("NULL menu text and absent dialog buttons build cleanly", gui_tree_end(t, NULL, 0));
+    ui->w = INT32_MAX;
+    ui->h = INT32_MIN;
+    gui_ui_toast(ui, NULL, 1);
+    for (int i = 0; i < 10; i++)
+        gui_ui_mark_rect(ui, (struct gui_rect){ i & 1 ? INT32_MIN : INT32_MAX,
+                           INT32_MAX, INT32_MAX, 1 });
+    CHECK("extreme dirty union covers the visible surface",
+          ui->ndirty > 0 && gui_rect_contains(ui->dirty[0], 10, 10));
+    gui_tree_begin(t);
+    gui_dialog_open(t, NULL, NULL, NULL, INT32_MAX);
+    CHECK("unrepresentable dialog width fails cleanly", !gui_tree_end(t, NULL, 0));
+    gui_ui_free(ui);
+    gui_tree_free(t);
 }
 
 static void test_tree(void)
@@ -1429,6 +1489,8 @@ int test_gui(void)
     test_draw();
     test_mask_clipping();
     test_text();
+    test_text_bounds();
+    test_builder_bounds();
     test_tree();
     test_layout();
     test_focus_and_fields();

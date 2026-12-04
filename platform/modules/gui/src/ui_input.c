@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: ui lifecycle, dirty rectangles, hit testing, focus order, dialogs
  * and event dispatch that turns key and mouse events into named actions. */
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -50,16 +51,36 @@ void gui_ui_set_scale(struct gui_ui *ui, float scale)
     }
 }
 
+static int32_t dirty_clamp(int64_t v)
+{
+    return v < INT32_MIN ? INT32_MIN : v > INT32_MAX ? INT32_MAX : (int32_t)v;
+}
+
+static struct gui_rect dirty_union(struct gui_rect a, struct gui_rect b)
+{
+    if (a.w <= 0 || a.h <= 0) return b;
+    if (b.w <= 0 || b.h <= 0) return a;
+    int64_t x = a.x < b.x ? a.x : b.x, y = a.y < b.y ? a.y : b.y;
+    int64_t ax = (int64_t)a.x + a.w, bx = (int64_t)b.x + b.w;
+    int64_t ay = (int64_t)a.y + a.h, by = (int64_t)b.y + b.h;
+    int64_t w = (ax > bx ? ax : bx) - x, h = (ay > by ? ay : by) - y;
+    if (w > INT32_MAX || h > INT32_MAX)
+        return (struct gui_rect){ 0, 0, INT32_MAX, INT32_MAX };
+    return (struct gui_rect){ (int32_t)x, (int32_t)y, (int32_t)w, (int32_t)h };
+}
+
 void gui_ui_mark_rect(struct gui_ui *ui, struct gui_rect r)
 {
     int32_t m = gui_px(ui, 3);
-    r = (struct gui_rect){ r.x - m, r.y - m, r.w + 2 * m, r.h + 2 * m };
+    r = (struct gui_rect){ dirty_clamp((int64_t)r.x - m), dirty_clamp((int64_t)r.y - m),
+                           dirty_clamp((int64_t)r.w + 2 * (int64_t)m),
+                           dirty_clamp((int64_t)r.h + 2 * (int64_t)m) };
     if (ui->ndirty < 8) {
         ui->dirty[ui->ndirty++] = r;
         return;
     }
     struct gui_rect u = r;
-    for (size_t i = 0; i < ui->ndirty; i++) u = gui_rect_union(u, ui->dirty[i]);
+    for (size_t i = 0; i < ui->ndirty; i++) u = dirty_union(u, ui->dirty[i]);
     ui->dirty[0] = u;
     ui->ndirty = 1;
 }
@@ -80,9 +101,9 @@ size_t gui_ui_take_dirty(struct gui_ui *ui, struct gui_rect *out, size_t cap)
 
 void gui_ui_toast(struct gui_ui *ui, const char *utf8, uint32_t ms)
 {
-    snprintf(ui->toast, sizeof(ui->toast), "%s", utf8);
+    snprintf(ui->toast, sizeof(ui->toast), "%s", utf8 ? utf8 : "");
     ui->toast_until_ns = gui_now_ns() + (uint64_t)ms * 1000000ull;
-    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, ui->h - gui_px(ui, 110), ui->w - ui->w / 3,
+    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, dirty_clamp((int64_t)ui->h - gui_px(ui, 110)), dirty_clamp((int64_t)ui->w - ui->w / 3),
                                             gui_px(ui, 110) });
 }
 
@@ -90,7 +111,7 @@ bool gui_ui_tick(struct gui_ui *ui)
 {
     if (!ui->toast[0] || gui_now_ns() < ui->toast_until_ns) return false;
     ui->toast[0] = 0;
-    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, ui->h - gui_px(ui, 110), ui->w - ui->w / 3,
+    gui_ui_mark_rect(ui, (struct gui_rect){ ui->w / 3, dirty_clamp((int64_t)ui->h - gui_px(ui, 110)), dirty_clamp((int64_t)ui->w - ui->w / 3),
                                             gui_px(ui, 110) });
     return true;
 }

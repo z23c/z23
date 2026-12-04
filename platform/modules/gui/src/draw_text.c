@@ -2,6 +2,7 @@
  * Purpose: antialiased UTF-8 text with Inter (stb_truetype), a bounded glyph
  * coverage cache, measuring, fitting and caret hit-testing. Advances are
  * rounded to whole pixels so layout is exact and deterministic. */
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -186,48 +187,65 @@ void gui_font_metrics(enum gui_font f, int32_t px, int32_t *ascent,
 
 int32_t gui_text_width(enum gui_font f, int32_t px, const char *utf8, size_t len)
 {
-    int32_t w = 0;
+    int64_t w = 0;
     size_t i = 0;
+    if (!utf8) return 0;
     while (i < len) {
         struct glyph *g = glyph_get(f, px, gui_utf8_next(utf8, len, &i));
         if (g) w += g->advance;
+        if (w >= INT32_MAX) return INT32_MAX;
     }
-    return w;
+    return (int32_t)w;
+}
+
+static void glyph_pixel(uint32_t *p, uint32_t color, uint32_t cov)
+{
+    uint32_t d = *p, ia = 255u - cov;
+    uint32_t r = (((d >> 16) & 255u) * ia + ((color >> 16) & 255u) * cov + 127u) / 255u;
+    uint32_t g = (((d >> 8) & 255u) * ia + ((color >> 8) & 255u) * cov + 127u) / 255u;
+    uint32_t b = ((d & 255u) * ia + (color & 255u) * cov + 127u) / 255u;
+    *p = (r << 16) | (g << 8) | b;
+}
+
+static void glyph_draw(struct gui_surface *s, struct gui_rect clip, const struct glyph *g,
+                       int64_t pen, int32_t baseline, uint32_t color)
+{
+    for (int32_t gy = 0; gy < g->h; gy++) {
+        int64_t y = (int64_t)baseline + g->yoff + gy;
+        if (y < clip.y || y >= (int64_t)clip.y + clip.h) continue;
+        const uint8_t *row = g_arena + g->off + (size_t)gy * g->w;
+        for (int32_t gx = 0; gx < g->w; gx++) {
+            int64_t x = pen + g->xoff + gx;
+            if (!row[gx] || x < clip.x || x >= (int64_t)clip.x + clip.w) continue;
+            glyph_pixel(&s->px[(size_t)y * (size_t)s->stride + (size_t)x], color, row[gx]);
+        }
+    }
 }
 
 void gui_text_draw(struct gui_surface *s, enum gui_font f, int32_t px,
                    int32_t x, int32_t baseline_y, const char *utf8, size_t len,
                    uint32_t color)
 {
+    if (!s || !s->px || !utf8 || s->w <= 0 || s->h <= 0 || s->stride < s->w) return;
+    struct gui_rect clip;
+    if (!gui_rect_intersect(s->clip, (struct gui_rect){ 0, 0, s->w, s->h }, &clip)) return;
     size_t i = 0;
+    int64_t pen = x;
     while (i < len) {
         struct glyph *g = glyph_get(f, px, gui_utf8_next(utf8, len, &i));
         if (!g) continue;
-        for (int32_t gy = 0; gy < g->h; gy++) {
-            int32_t y = baseline_y + g->yoff + gy;
-            if (y < s->clip.y || y >= s->clip.y + s->clip.h) continue;
-            const uint8_t *row = g_arena + g->off + (size_t)gy * g->w;
-            for (int32_t gx = 0; gx < g->w; gx++) {
-                uint32_t cov = row[gx];
-                int32_t xx = x + g->xoff + gx;
-                if (!cov || xx < s->clip.x || xx >= s->clip.x + s->clip.w) continue;
-                uint32_t *p = &s->px[(size_t)y * (size_t)s->stride + (size_t)xx];
-                uint32_t d = *p, ia = 255u - cov;
-                uint32_t r = (((d >> 16) & 255u) * ia + ((color >> 16) & 255u) * cov + 127u) / 255u;
-                uint32_t gg = (((d >> 8) & 255u) * ia + ((color >> 8) & 255u) * cov + 127u) / 255u;
-                uint32_t b = ((d & 255u) * ia + (color & 255u) * cov + 127u) / 255u;
-                *p = (r << 16) | (gg << 8) | b;
-            }
-        }
-        x += g->advance;
+        glyph_draw(s, clip, g, pen, baseline_y, color);
+        pen += g->advance;
+        if (pen > (int64_t)INT32_MAX + MAX_PX) return;
     }
 }
 
 size_t gui_text_fit(enum gui_font f, int32_t px, const char *utf8, size_t len,
                     int32_t max_w)
 {
+    if (!utf8) return 0;
     size_t i = 0, ok = 0;
-    int32_t w = 0;
+    int64_t w = 0;
     while (i < len) {
         size_t before = i;
         struct glyph *g = glyph_get(f, px, gui_utf8_next(utf8, len, &i));
@@ -242,8 +260,9 @@ size_t gui_text_fit(enum gui_font f, int32_t px, const char *utf8, size_t len,
 size_t gui_text_index_at_x(enum gui_font f, int32_t px, const char *utf8,
                            size_t len, int32_t x)
 {
+    if (!utf8) return 0;
     size_t i = 0;
-    int32_t w = 0;
+    int64_t w = 0;
     while (i < len) {
         size_t before = i;
         struct glyph *g = glyph_get(f, px, gui_utf8_next(utf8, len, &i));

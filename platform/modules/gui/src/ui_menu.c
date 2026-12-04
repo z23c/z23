@@ -13,13 +13,13 @@
 void gui_menu_begin(struct gui_tree *t, const char *anchor_id, const char *close_action)
 {
     char id[GUI_ID_MAX];
-    snprintf(id, sizeof(id), "%.27s_pop", anchor_id);
-    gui_dialog(t, id, "", close_action);
+    snprintf(id, sizeof(id), "%.27s_pop", anchor_id ? anchor_id : "");
+    gui_dialog(t, id, "", close_action ? close_action : "");
 }
 
 void gui_menu_item(struct gui_tree *t, const char *id, const char *label, const char *action, bool enabled)
 {
-    gui_button(t, id, GS_MENU_ITEM, label, action);
+    gui_button(t, id ? id : "", GS_MENU_ITEM, label ? label : "", action ? action : "");
     if (!enabled) gui_flag(t, GUI_F_DISABLED);
 }
 
