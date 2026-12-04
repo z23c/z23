@@ -7,6 +7,7 @@
  * independently without making one large endpoint file harder to review. */
 
 #include "controllers/network_controller.h"
+#include "network_snapshot_loader_internal.h"
 
 #include "controllers/diagnostics_internal.h"
 #include "jobs/reducer_frontier.h"
@@ -114,7 +115,7 @@ static void network_snapshot_loader_probe_authority(
                                                       &st->served_floor);
         if (st->hstar_ok) {
             st->coins_cover_hstar = st->applied_ok && st->applied_found &&
-                st->applied >= st->hstar + 1;
+                snapshot_loader_coins_cover(st->applied, st->hstar);
             st->self_derived = coins_kv_tip_is_self_derived(
                 pdb, st->hstar, st->self_reason,
                 sizeof(st->self_reason));
@@ -188,7 +189,8 @@ void network_push_snapshot_loader_status(struct json_value *result,
                                         &bundle_path_ready,
                                         &block_index_present,
                                         &failed_marker);
-    bootable_bundle = bundle_present && block_index_present && !failed_marker;
+    bootable_bundle = snapshot_loader_bundle_bootable(bundle_present,
+        bundle_path_ready, block_index_present, failed_marker);
     const char *recovery_hint = network_snapshot_loader_recovery_hint(
         datadir, loader_configured, bootable_bundle, bundle_present,
         failed_marker);

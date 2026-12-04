@@ -19,6 +19,27 @@
 #include "net/noise_transport.h"
 #include "net/v2_identity.h"
 #include "services/beta6_bootstrap.h"
+#include "../../../engine/controllers/src/network_snapshot_loader_internal.h"
+
+/* S580 focused regressions: also compiled by the isolated single-TU runner. */
+static bool sd_snapshot_height_boundaries(void)
+{
+    return !snapshot_loader_coins_cover(INT32_MAX, INT32_MAX) &&
+        snapshot_loader_coins_cover(INT32_MAX, INT32_MAX - 1) &&
+        !snapshot_loader_coins_cover(INT32_MAX - 1, INT32_MAX - 1) &&
+        !snapshot_loader_coins_cover(INT32_MIN, INT32_MAX) &&
+        snapshot_loader_coins_cover(0, -1);
+}
+
+static bool sd_snapshot_bundle_path_required(void)
+{
+    return !snapshot_loader_bundle_bootable(true, false, true, false) &&
+        snapshot_loader_bundle_bootable(true, true, true, false) &&
+        !snapshot_loader_bundle_bootable(true, true, true, true) &&
+        !snapshot_loader_bundle_bootable(true, true, false, false) &&
+        !snapshot_loader_bundle_bootable(false, true, true, false);
+}
+/* End S580 focused regressions. */
 
 /* A fixed 12-hex stand-in for some other node's source-identity prefix. It is
  * deliberately NOT this binary's own: the point of the field is that a
@@ -752,6 +773,8 @@ bool sd_bootstrapstatus_snapshot_authority_scenario(void)
 {
     struct sd_snapshot_authority_ctx ctx;
     bool ok = sd_snapshot_authority_setup(&ctx);
+    ok = sd_snapshot_height_boundaries() && ok;
+    ok = sd_snapshot_bundle_path_required() && ok;
     ok = sd_snapshot_authority_rpc1(&ctx, ok);
     ok = sd_snapshot_authority_rpc2(&ctx, ok);
     return sd_snapshot_authority_teardown(&ctx, ok);
