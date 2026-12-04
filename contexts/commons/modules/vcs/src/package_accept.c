@@ -4,6 +4,9 @@
 
 #include "vcs/package_accept.h"
 
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "chain/chainparams.h"
 #include "keys/key_io.h"
 #include "util/log_macros.h"
@@ -351,4 +354,167 @@ bool vcs_package_accept_lookup(const struct vcs_package_accept *accept,
         }
     }
     return false;
+}
+
+/* The PQ statement codec deliberately does not access the acceptance store. */
+struct accept_pq_range {
+    const void *ptr;
+    size_t len;
+};
+
+static bool accept_pq_ranges(const struct accept_pq_range *ranges, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t start = (uintptr_t)ranges[i].ptr;
+        if (!start || ranges[i].len > UINTPTR_MAX - start)
+            return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t other = (uintptr_t)ranges[j].ptr;
+            if (start < other + ranges[j].len &&
+                other < start + ranges[i].len)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool accept_pq_name_char(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '.' || c == '_' || c == '/' || c == '-';
+}
+
+static bool accept_pq_valid(const struct vcs_package_accept_pq *a)
+{
+    if (!a->repro_count || !a->package_name[0])
+        return false;
+    bool ended = false;
+    for (size_t i = 0; i < sizeof(a->package_name); ++i) {
+        unsigned char c = (unsigned char)a->package_name[i];
+        if (!c)
+            ended = true;
+        else if (ended || !accept_pq_name_char(c))
+            return false;
+    }
+    return ended;
+}
+
+static void accept_pq_encode(const struct vcs_package_accept_pq *a,
+                             uint8_t payload[VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES])
+{
+    memcpy(payload, a->package_root, 32);
+    memcpy(payload + 32, a->release_root, 32);
+    memcpy(payload + 64, a->policy_root, 32);
+    memcpy(payload + 96, a->operator_pk, VCS_PACKAGE_ACCEPT_PQ_PK_BYTES);
+    zcl_write_u64_le(payload + 144, a->accepted_at_unix);
+    zcl_write_u32_le(payload + 152, a->repro_count);
+    zcl_write_u32_le(payload + 156, a->accept_flags);
+    memcpy(payload + 160, a->package_name, 64);
+}
+
+static void accept_pq_decode(const uint8_t *wire, struct vcs_package_accept_pq *a)
+{
+    memcpy(a->package_root, wire, 32);
+    memcpy(a->release_root, wire + 32, 32);
+    memcpy(a->policy_root, wire + 64, 32);
+    memcpy(a->operator_pk, wire + 96, VCS_PACKAGE_ACCEPT_PQ_PK_BYTES);
+    a->accepted_at_unix = zcl_read_u64_le(wire + 144);
+    a->repro_count = zcl_read_u32_le(wire + 152);
+    a->accept_flags = zcl_read_u32_le(wire + 156);
+    memcpy(a->package_name, wire + 160, 64);
+    memcpy(a->signature, wire + VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES,
+           VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES);
+}
+
+static bool accept_pq_verify_wire(const uint8_t *wire, const uint8_t *pk)
+{
+    return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.commons.package_accept.pq.v1", wire,
+        VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES, pk, VCS_PACKAGE_ACCEPT_PQ_PK_BYTES,
+        wire + VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES,
+        VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES);
+}
+
+bool vcs_package_accept_pq_sign(const struct vcs_package_accept_pq *acceptance,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    const struct accept_pq_range ranges[] = {
+        {acceptance, sizeof(*acceptance)}, {sk, sk_len}, {out, out_cap},
+        {out_len, sizeof(*out_len)},
+    };
+    if (!accept_pq_ranges(ranges, sizeof(ranges) / sizeof(ranges[0])))
+        LOG_FAIL("vcs.accept.pq", "sign invalid or overlapping ranges");
+    if (sk_len != VCS_PACKAGE_ACCEPT_PQ_SK_BYTES ||
+        out_cap < VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES || !accept_pq_valid(acceptance))
+        LOG_FAIL("vcs.accept.pq", "sign invalid key length, capacity or statement");
+    uint8_t wire[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES] = {0};
+    size_t sig_len = 0;
+    accept_pq_encode(acceptance, wire);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.commons.package_accept.pq.v1", wire,
+        VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES, sk, sk_len,
+        wire + VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES,
+        VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES, &sig_len);
+    if (ok && sig_len == VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES)
+        ok = accept_pq_verify_wire(wire, acceptance->operator_pk);
+    else
+        ok = false;
+    if (ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    memory_cleanse(&sig_len, sizeof(sig_len));
+    if (!ok)
+        LOG_FAIL("vcs.accept.pq", "sign or embedded-key self-verification failed");
+    return true;
+}
+
+bool vcs_package_accept_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t *operator_pk_pin, struct vcs_package_accept_pq *out)
+{
+    const struct accept_pq_range ranges[] = {
+        {wire, wire_len}, {out, sizeof(*out)},
+        {operator_pk_pin, VCS_PACKAGE_ACCEPT_PQ_PK_BYTES},
+    };
+    size_t count = operator_pk_pin ? 3u : 2u;
+    if (!accept_pq_ranges(ranges, count) ||
+        wire_len != VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES)
+        LOG_FAIL("vcs.accept.pq", "verify invalid length or overlapping ranges");
+    struct vcs_package_accept_pq decoded = {0};
+    accept_pq_decode(wire, &decoded);
+    bool ok = accept_pq_valid(&decoded);
+    if (ok && operator_pk_pin)
+        ok = memcmp(operator_pk_pin, decoded.operator_pk,
+                    VCS_PACKAGE_ACCEPT_PQ_PK_BYTES) == 0;
+    if (ok)
+        ok = accept_pq_verify_wire(wire, decoded.operator_pk);
+    if (ok)
+        memcpy(out, &decoded, sizeof(decoded));
+    memory_cleanse(&decoded, sizeof(decoded));
+    if (!ok)
+        LOG_FAIL("vcs.accept.pq", "verify invalid statement, operator pin or signature");
+    return true;
+}
+
+bool vcs_package_accept_pq_matches_acceptance(
+    const struct vcs_package_accept_pq *a,
+    const struct vcs_package_accept_pq *b)
+{
+    const struct accept_pq_range ranges[] = {{a, sizeof(*a)}, {b, sizeof(*b)}};
+    if (!accept_pq_ranges(ranges, 2))
+        LOG_FAIL("vcs.accept.pq", "match invalid or overlapping ranges");
+    if (!accept_pq_valid(a) || !accept_pq_valid(b))
+        LOG_FAIL("vcs.accept.pq", "match noncanonical statement");
+    uint8_t left[VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES];
+    uint8_t right[VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES];
+    accept_pq_encode(a, left);
+    accept_pq_encode(b, right);
+    bool matches = memcmp(left, right, sizeof(left)) == 0;
+    memory_cleanse(left, sizeof(left));
+    memory_cleanse(right, sizeof(right));
+    if (!matches)
+        LOG_FAIL("vcs.accept.pq", "statement fields differ");
+    return true;
 }

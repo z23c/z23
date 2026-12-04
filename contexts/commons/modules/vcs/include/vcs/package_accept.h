@@ -95,4 +95,46 @@ bool vcs_package_accept_lookup(const struct vcs_package_accept *accept,
                                uint64_t *sequence_out,
                                uint8_t release_id_out[32]);
 
+#define VCS_PACKAGE_ACCEPT_PQ_PK_BYTES 48u
+#define VCS_PACKAGE_ACCEPT_PQ_SK_BYTES 96u
+#define VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES 16224u
+#define VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES 224u
+#define VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES 16448u
+
+/* Pure, allocation-free operator statement, with no admission or publication
+ * authority. The wire is the fields below in order (integers little endian),
+ * without C padding, followed by the signature. SHAKE-192s envelope domain:
+ * z23.commons.package_accept.pq.v1. Names use a-z0-9._/- and require a nonempty
+ * NUL-terminated value with zero padding through all 64 bytes. */
+struct vcs_package_accept_pq {
+    uint8_t package_root[32];
+    uint8_t release_root[32];
+    uint8_t policy_root[32];
+    uint8_t operator_pk[VCS_PACKAGE_ACCEPT_PQ_PK_BYTES];
+    uint64_t accepted_at_unix;
+    uint32_t repro_count; /* at least one */
+    uint32_t accept_flags;
+    char package_name[64];
+    uint8_t signature[VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES];
+};
+
+/* All supplied argument ranges must be nonwrapping and pairwise disjoint,
+ * including read-only arguments, full out_cap, and the out_len object.
+ * Failures leave outputs untouched. Signing ignores the input signature and
+ * verifies the new signature against operator_pk before publishing output.
+ * Verification requires out; operator_pk_pin may be NULL (embedded key only).
+ * A successful verification establishes signature validity, not operator trust. */
+bool vcs_package_accept_pq_sign(const struct vcs_package_accept_pq *acceptance,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len);
+bool vcs_package_accept_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t *operator_pk_pin, struct vcs_package_accept_pq *out);
+
+/* Compare canonical statement fields, including the operator key, ignoring
+ * signatures and C padding. This does not verify either signature or consult
+ * the stateful acceptance context. Arguments must also be disjoint. */
+bool vcs_package_accept_pq_matches_acceptance(
+    const struct vcs_package_accept_pq *a,
+    const struct vcs_package_accept_pq *b);
+
 #endif /* ZCL_VCS_PACKAGE_ACCEPT_H */

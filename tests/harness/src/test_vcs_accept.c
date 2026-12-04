@@ -26,6 +26,9 @@
 #include "vcs/package_store.h"
 #include "platform/private_file.h"
 #include "base/hex.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include "chain/chainparams.h"
 #include "core/uint256.h"
@@ -538,6 +541,242 @@ static int t_observe_store_cursor(void)
     return failures;
 }
 
+/* Real deterministic fixture keys are test-only and wiped before return. */
+static bool va_pq_fixture(struct vcs_package_accept_pq *a, uint8_t sk[96])
+{
+    uint8_t seed[72];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)(i + 1u);
+    memset(a, 0, sizeof(*a));
+    bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof(seed), a->operator_pk, sizeof(a->operator_pk), sk, 96) == ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof(seed));
+    memset(a->package_root, 1, 32);
+    memset(a->release_root, 2, 32);
+    memset(a->policy_root, 3, 32);
+    a->accepted_at_unix = 1730000000;
+    a->repro_count = 2;
+    a->accept_flags = 5;
+    memcpy(a->package_name, "fixture/receipt", sizeof("fixture/receipt"));
+    return ok;
+}
+
+static int va_pq_mutations(struct vcs_package_accept_pq a, const uint8_t *wire)
+{
+    int failures=0;
+    size_t n=VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES;
+    struct vcs_package_accept_pq decoded, sentinel;
+    uint8_t changed[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES+1u], pin[48];
+    memset(&sentinel,0xa5,sizeof(sentinel));
+    /* Each payload field and both ends of the signature are authenticated. */
+    const size_t offsets[] = {0,32,64,96,144,152,156,160,223,224,VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES-1u};
+    for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); ++i) {
+        memcpy(changed, wire, n); changed[offsets[i]] ^= 1;
+        decoded = sentinel;
+        VA_CHECK("pq: field mutation refused without output writes",
+            !vcs_package_accept_pq_verify(changed,n,a.operator_pk,&decoded) &&
+            memcmp(&decoded,&sentinel,sizeof(decoded)) == 0);
+    }
+    memcpy(pin,a.operator_pk,sizeof(pin)); pin[47] ^= 1;
+    decoded = sentinel;
+    VA_CHECK("pq: wrong operator pin preserves output",
+        !vcs_package_accept_pq_verify(wire,n,pin,&decoded) && !memcmp(&decoded,&sentinel,sizeof(decoded)));
+    const size_t lengths[] = {0,223,224,VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES-1u,VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES+1u};
+    for (size_t i=0;i<sizeof(lengths)/sizeof(lengths[0]);++i) {
+        decoded=sentinel;
+        VA_CHECK("pq: exact wire and signature lengths", !vcs_package_accept_pq_verify(wire,lengths[i],NULL,&decoded) && !memcmp(&decoded,&sentinel,sizeof(decoded)));
+    }
+    return failures;
+}
+
+static int va_pq_mismatch(struct vcs_package_accept_pq a, const uint8_t sk[96])
+{
+    int failures=0;
+    struct vcs_package_accept_pq bad;
+    uint8_t changed[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES+1u], untouched[sizeof(changed)];
+    bad=a; bad.operator_pk[0]^=1;
+    memset(changed,0xa5,sizeof(changed));
+    memcpy(untouched,changed,sizeof(changed));
+    size_t refused_n=123;
+    VA_CHECK("pq: mismatched secret and operator keys preserve outputs",
+        !vcs_package_accept_pq_sign(&bad,sk,96,changed,sizeof(changed),&refused_n) && refused_n==123 && !memcmp(changed,untouched,sizeof(changed)));
+    return failures;
+}
+
+static int va_pq_names(struct vcs_package_accept_pq a, const uint8_t sk[96])
+{
+    int failures=0;
+    struct vcs_package_accept_pq bad;
+    uint8_t changed[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES+1u];
+    const char *odd_names[]={"/bad","bad/","bad//name","bad/../name"};
+    for(size_t i=0;i<sizeof(odd_names)/sizeof(odd_names[0]);++i) {
+        bad=a; memset(bad.package_name,0,sizeof(bad.package_name));
+        (void)snprintf(bad.package_name,sizeof(bad.package_name),"%s",odd_names[i]);
+        struct vcs_package_accept_pq same=bad;
+        VA_CHECK("pq: charset names are not filesystem paths",vcs_package_accept_pq_matches_acceptance(&bad,&same));
+    }
+    const char *names[] = {"", "bad name", "Bad/name", "bad:name"};
+    for (size_t i=0;i<sizeof(names)/sizeof(names[0]);++i) {
+        bad=a; memset(bad.package_name,0,sizeof(bad.package_name));
+        (void)snprintf(bad.package_name,sizeof(bad.package_name),"%s",names[i]);
+        memset(changed,0xa5,sizeof(changed)); size_t out_n=123;
+        VA_CHECK("pq: invalid name preserves signing outputs",
+            !vcs_package_accept_pq_sign(&bad,sk,96,changed,sizeof(changed),&out_n) && out_n==123 && changed[0]==0xa5 && changed[sizeof(changed)-1u]==0xa5);
+    }
+    bad=a; bad.package_name[sizeof(bad.package_name)-1u]=1;
+    VA_CHECK("pq: nonzero name padding", !vcs_package_accept_pq_matches_acceptance(&bad,&a));
+    bad=a; memset(bad.package_name,'x',sizeof(bad.package_name));
+    VA_CHECK("pq: unterminated name", !vcs_package_accept_pq_matches_acceptance(&bad,&a));
+    bad=a; bad.repro_count=0;
+    VA_CHECK("pq: zero reproductions", !vcs_package_accept_pq_matches_acceptance(&bad,&a));
+    bad=a; bad.accepted_at_unix++;
+    VA_CHECK("pq: statement difference", !vcs_package_accept_pq_matches_acceptance(&bad,&a));
+    return failures;
+}
+
+static int va_pq_short(struct vcs_package_accept_pq a, const uint8_t sk[96])
+{
+    int failures=0;
+    size_t n=VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES;
+    uint8_t changed[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES+1u];
+    size_t out_n=123; memset(changed,0xa5,sizeof(changed));
+    VA_CHECK("pq: short secret key", !vcs_package_accept_pq_sign(&a,sk,96-1u,changed,sizeof(changed),&out_n) && out_n==123 && changed[0]==0xa5);
+    VA_CHECK("pq: short output", !vcs_package_accept_pq_sign(&a,sk,96,changed,n-1u,&out_n) && out_n==123 && changed[0]==0xa5);
+    return failures;
+}
+
+static int va_pq_nulls(struct vcs_package_accept_pq a, const uint8_t sk[96], const uint8_t *wire)
+{
+    int failures=0;
+    size_t n=VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES;
+    struct vcs_package_accept_pq decoded, sentinel;
+    uint8_t changed[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES+1u], untouched[sizeof(changed)];
+    memset(&sentinel,0xa5,sizeof(sentinel)); memset(changed,0xa5,sizeof(changed)); memcpy(untouched,changed,sizeof(changed));
+    size_t out_n=123;
+    VA_CHECK("pq: null signing arguments preserve outputs",
+        !vcs_package_accept_pq_sign(NULL,sk,96,changed,sizeof(changed),&out_n) &&
+        !vcs_package_accept_pq_sign(&a,NULL,96,changed,sizeof(changed),&out_n) &&
+        !vcs_package_accept_pq_sign(&a,sk,96,NULL,sizeof(changed),&out_n) &&
+        !vcs_package_accept_pq_sign(&a,sk,96,changed,sizeof(changed),NULL) &&
+        out_n==123 && !memcmp(changed,untouched,sizeof(changed)));
+    decoded=sentinel;
+    VA_CHECK("pq: null verification arguments preserve output",
+        !vcs_package_accept_pq_verify(NULL,n,NULL,&decoded) &&
+        !vcs_package_accept_pq_verify(wire,n,NULL,NULL) && !memcmp(&decoded,&sentinel,sizeof(decoded)));
+    VA_CHECK("pq: null matching arguments",
+        !vcs_package_accept_pq_matches_acceptance(NULL,&a) && !vcs_package_accept_pq_matches_acceptance(&a,NULL));
+    return failures;
+}
+
+static int t_accept_pq_receipt(void)
+{
+    int failures = 0;
+    struct vcs_package_accept_pq a, decoded={0}, bad;
+    uint8_t sk[96], wire[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES + 1u];
+
+    size_t n = 0;
+    memset(wire,0xa5,sizeof(wire));
+    bool ready = va_pq_fixture(&a, sk);
+    VA_CHECK("pq: real 192s fixture", ready);
+    if (!ready) { memory_cleanse(sk, sizeof(sk)); return failures; }
+    ready = vcs_package_accept_pq_sign(&a, sk, sizeof(sk), wire, sizeof(wire), &n);
+    VA_CHECK("pq: real deterministic signing", ready && n == VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES && wire[n]==0xa5);
+    if (!ready) { memory_cleanse(sk, sizeof(sk)); return failures; }
+    VA_CHECK("pq: pinned verification", vcs_package_accept_pq_verify(wire, n, a.operator_pk, &decoded));
+    VA_CHECK("pq: decoded statement matches", vcs_package_accept_pq_matches_acceptance(&a, &decoded));
+    VA_CHECK("pq: optional pin", vcs_package_accept_pq_verify(wire, n, NULL, &decoded));
+    VA_CHECK("pq: signature rejects another application domain",
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,"z23.commons.package_accept.pq.v2",
+            wire,VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES,a.operator_pk,48,wire+VCS_PACKAGE_ACCEPT_PQ_PAYLOAD_BYTES,VCS_PACKAGE_ACCEPT_PQ_SIGNATURE_BYTES));
+    bad = decoded;
+    bad.signature[0] ^= 1;
+    VA_CHECK("pq: statement matching ignores signature", vcs_package_accept_pq_matches_acceptance(&a, &bad));
+    failures += va_pq_mutations(a,wire);
+    failures += va_pq_mismatch(a,sk);
+    failures += va_pq_names(a,sk);
+    failures += va_pq_short(a,sk);
+    failures += va_pq_nulls(a,sk,wire);
+    memory_cleanse(sk,sizeof(sk));
+    return failures;
+}
+
+/* Full objects, rather than tiny stand-ins, make alias failures observable
+ * without the test itself supplying undersized storage. */
+static int va_pq_alias_pairs(struct vcs_package_accept_pq a, const uint8_t sk[96], const uint8_t *wire)
+{
+    int failures=0; size_t n=VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES;
+    union { struct vcs_package_accept_pq object; size_t length; uint8_t bytes[70000]; } arena,before;
+    /* sign: acceptance, sk, output, out_len — every unordered pair. */
+    for (unsigned first=0;first<4;++first) for(unsigned second=first+1;second<4;++second) {
+        size_t at[4]={0,18000,20000,40000}; at[second]=at[first];
+        memset(&arena,0xa5,sizeof(arena));
+        memcpy(arena.bytes+at[0],&a,sizeof(a)); memcpy(arena.bytes+at[1],sk,96);
+        before=arena;
+        VA_CHECK("pq alias: sign pair rejected unchanged",
+            !vcs_package_accept_pq_sign((const struct vcs_package_accept_pq *)(const void *)(arena.bytes+at[0]),arena.bytes+at[1],96,arena.bytes+at[2],VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES,(size_t *)(void *)(arena.bytes+at[3])) && !memcmp(&arena,&before,sizeof(arena)));
+    }
+    /* verify: wire, pin, decoded — every unordered pair, including read/read. */
+    for(unsigned first=0;first<3;++first) for(unsigned second=first+1;second<3;++second) {
+        size_t at[3]={0,18000,20000}; at[second]=at[first];
+        memset(&arena,0xa5,sizeof(arena)); memcpy(arena.bytes+at[0],wire,n); memcpy(arena.bytes+at[1],a.operator_pk,48); before=arena;
+        VA_CHECK("pq alias: verify pair rejected unchanged",
+            !vcs_package_accept_pq_verify(arena.bytes+at[0],n,arena.bytes+at[1],(struct vcs_package_accept_pq *)(void *)(arena.bytes+at[2])) && !memcmp(&arena,&before,sizeof(arena)));
+    }
+    memory_cleanse(&arena,sizeof(arena)); memory_cleanse(&before,sizeof(before));
+    return failures;
+}
+
+static int va_pq_alias_tail(struct vcs_package_accept_pq a, const uint8_t sk[96])
+{
+    int failures=0;
+    union { struct vcs_package_accept_pq object; size_t length; uint8_t bytes[70000]; } arena,before;
+    memset(&arena,0xa5,sizeof(arena)); memcpy(arena.bytes+30000,&a,sizeof(a)); before=arena; size_t out_n=123;
+    VA_CHECK("pq alias: unused output capacity overlaps input",
+        !vcs_package_accept_pq_sign((const struct vcs_package_accept_pq *)(const void *)(arena.bytes+30000),sk,96,arena.bytes,50000,&out_n) && out_n==123 && !memcmp(&arena,&before,sizeof(arena)));
+    VA_CHECK("pq alias: unused output capacity overlaps length",
+        !vcs_package_accept_pq_sign(&a,sk,96,arena.bytes,50000,(size_t *)(void *)(arena.bytes+40000)) && !memcmp(&arena,&before,sizeof(arena)));
+    return failures;
+}
+
+static int va_pq_alias_wrap(struct vcs_package_accept_pq a, const uint8_t sk[96], const uint8_t *wire)
+{
+    int failures=0; size_t n=VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES;
+    union { struct vcs_package_accept_pq object; size_t length; uint8_t bytes[70000]; } arena,before;
+    memset(&arena,0xa5,sizeof(arena)); before=arena; size_t out_n=123;
+    uint8_t *wrap=(uint8_t *)(uintptr_t)(UINTPTR_MAX-15u);
+    VA_CHECK("pq alias: identical matching objects", !vcs_package_accept_pq_matches_acceptance(&a,&a));
+    VA_CHECK("pq alias: wrapping matching object", !vcs_package_accept_pq_matches_acceptance(&a,(const struct vcs_package_accept_pq *)(const void *)wrap));
+    VA_CHECK("pq alias: wrapping output range",
+        !vcs_package_accept_pq_sign(&a,sk,96,wrap,100,&out_n) && out_n==123);
+    VA_CHECK("pq alias: wrapping wire range",
+        !vcs_package_accept_pq_verify(wrap,n,NULL,&arena.object) && !memcmp(&arena,&before,sizeof(arena)));
+    VA_CHECK("pq alias: wrapping secret key range",
+        !vcs_package_accept_pq_sign(&a,wrap,96,arena.bytes,sizeof(arena.bytes),&out_n) && out_n==123 && !memcmp(&arena,&before,sizeof(arena)));
+    VA_CHECK("pq alias: wrapping acceptance range",
+        !vcs_package_accept_pq_sign((const struct vcs_package_accept_pq *)(const void *)wrap,sk,96,arena.bytes,sizeof(arena.bytes),&out_n) && out_n==123 && !memcmp(&arena,&before,sizeof(arena)));
+    VA_CHECK("pq alias: wrapping pin range",
+        !vcs_package_accept_pq_verify(wire,n,wrap,&arena.object) && !memcmp(&arena,&before,sizeof(arena)));
+    VA_CHECK("pq alias: wrapping decoded range",
+        !vcs_package_accept_pq_verify(wire,n,NULL,(struct vcs_package_accept_pq *)(void *)wrap));
+    VA_CHECK("pq alias: wrapping length range",
+        !vcs_package_accept_pq_sign(&a,sk,96,arena.bytes,sizeof(arena.bytes),(size_t *)(uintptr_t)(UINTPTR_MAX-3u)) && !memcmp(&arena,&before,sizeof(arena)));
+    return failures;
+}
+
+static int t_accept_pq_aliases(void)
+{
+    int failures=0;
+    struct vcs_package_accept_pq a;
+    uint8_t sk[96], wire[VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES]; size_t n=0;
+    bool ready=va_pq_fixture(&a,sk) && vcs_package_accept_pq_sign(&a,sk,sizeof(sk),wire,sizeof(wire),&n);
+    VA_CHECK("pq alias: fixture",ready);
+    if (!ready) { memory_cleanse(sk,sizeof(sk)); return failures; }
+    failures += va_pq_alias_pairs(a,sk,wire);
+    failures += va_pq_alias_tail(a,sk);
+    failures += va_pq_alias_wrap(a,sk,wire);
+    memory_cleanse(sk,sizeof(sk));
+    return failures;
+}
+
 int test_vcs_accept(void)
 {
     printf("\n=== vcs_accept: node-bound release acceptance ===\n");
@@ -548,6 +787,8 @@ int test_vcs_accept(void)
     failures += t_accept_namespace_binding();
     failures += t_accept_invalid_and_strings();
     failures += t_observe_store_cursor();
+    failures += t_accept_pq_receipt();
+    failures += t_accept_pq_aliases();
     printf("=== vcs_accept complete: %d failure(s) ===\n", failures);
     return failures;
 }
