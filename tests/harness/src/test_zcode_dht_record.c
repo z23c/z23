@@ -7,6 +7,9 @@
 #include "config/boot_zcode_dht_replication.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "json/json.h"
 #include "platform/time_compat.h"
 #include "rpc/server.h"
@@ -1768,9 +1771,387 @@ static int test_replication_public_lifecycle(void)
 }
 #endif
 
+/* S359 uses one real deterministic key and reuses its signed wire. */
+struct pq_record_fixture {
+  struct zcode_dht_record_pq record;
+  uint8_t sk[96];
+  uint8_t wire[16629];
+  size_t length;
+};
+
+static bool pq_record_init(struct pq_record_fixture *f)
+{
+  uint8_t seed[72];
+  memset(f, 0, sizeof(*f));
+  memset(seed, 0x39, sizeof(seed));
+  bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed,
+      sizeof(seed), f->record.signer_pk, 48, f->sk, sizeof(f->sk)) == ZCL_SLHDSA_OK;
+  memory_cleanse(seed, sizeof(seed));
+  if (!ok) return false;
+  f->record.record_kind = 1;
+  memset(f->record.namespace_key, 0x51, 32);
+  memset(f->record.value_root, 0x62, 32);
+  f->record.sequence = 7;
+  f->record.issued_at = 100;
+  f->record.expires_at = 200;
+  memcpy(f->record.locator, "https://example.test/record", 28);
+  return zcode_dht_record_pq_sign(&f->record, f->sk, f->wire,
+                                sizeof(f->wire), &f->length);
+}
+
+static bool pq_reject_unchanged(const uint8_t *wire, size_t length,
+                                uint64_t now, const uint8_t *pin)
+{
+  struct zcode_dht_record_pq out, sentinel;
+  memset(&sentinel, 0xa5, sizeof(sentinel));
+  out = sentinel;
+  return !zcode_dht_record_pq_verify(wire, length, now, pin, &out) &&
+         memcmp(&out, &sentinel, sizeof(out)) == 0;
+}
+
+static int pq_record_roundtrip(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: real signature, inclusive freshness and complete-wire ID") {
+    struct zcode_dht_record_pq out;
+    uint8_t digest[32], expected[32], pin[48];
+    ASSERT_EQ(f->length, ZCODE_DHT_RECORD_PQ_WIRE_BYTES);
+    ASSERT(zcode_dht_record_pq_verify(f->wire, f->length, 100, f->record.signer_pk, &out));
+    ASSERT(memcmp(&out, &f->record, sizeof(out)) == 0);
+    ASSERT(zcode_dht_record_pq_verify(f->wire, f->length, 200, NULL, &out));
+    ASSERT(pq_reject_unchanged(f->wire, f->length, 99, NULL));
+    ASSERT(pq_reject_unchanged(f->wire, f->length, 201, NULL));
+    memcpy(pin, f->record.signer_pk, sizeof(pin));
+    pin[0] ^= 1;
+    ASSERT(pq_reject_unchanged(f->wire, f->length, 150, pin));
+    ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.zcode.dht.record.pq.v1", f->wire, 404, f->record.signer_pk,
+        48, f->wire + 404, 16224));
+    ASSERT(zcode_dht_record_pq_id(f->wire, f->length, digest));
+    sha3_256(f->wire, f->length, expected);
+    ASSERT(memcmp(digest, expected, 32) == 0);
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_wire_rejections(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: every signed region, framing and signature are bound") {
+    const size_t offsets[] = {0, 8, 9, 10, 12, 44, 76, 84, 92, 100,
+                              148, 180, 404, 428, 900, 8500, 16627};
+    uint8_t wire[16629], digest[32], sentinel[32];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+      memcpy(wire, f->wire, f->length);
+      wire[offsets[i]] ^= 1;
+      ASSERT(pq_reject_unchanged(wire, f->length, 150, NULL));
+      memcpy(digest, sentinel, sizeof(digest));
+      ASSERT(!zcode_dht_record_pq_id(wire, f->length, digest));
+      ASSERT(memcmp(digest, sentinel, sizeof(digest)) == 0);
+    }
+    ASSERT(pq_reject_unchanged(f->wire, 403, 150, NULL));
+    ASSERT(pq_reject_unchanged(f->wire, f->length - 1, 150, NULL));
+    ASSERT(pq_reject_unchanged(f->wire, f->length + 1, 150, NULL));
+    ASSERT(pq_reject_unchanged(NULL, f->length, 150, NULL));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static bool pq_sign_rejected(struct pq_record_fixture *f,
+                              struct zcode_dht_record_pq *record)
+{
+  uint8_t wire[16628], sentinel[16628];
+  size_t length = 919;
+  memset(wire, 0xa5, sizeof(wire));
+  memcpy(sentinel, wire, sizeof(wire));
+  return !zcode_dht_record_pq_sign(record, f->sk, wire, sizeof(wire), &length) &&
+         length == 919 && memcmp(wire, sentinel, sizeof(wire)) == 0;
+}
+
+static int pq_record_shape(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: malformed shape leaves all signer outputs untouched") {
+    struct zcode_dht_record_pq bad;
+    bad = f->record; bad.record_kind = 0;
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad.record_kind = 6;
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad.record_kind = UINT16_MAX;
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad = f->record; memset(bad.namespace_key, 0, 32);
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad = f->record; memset(bad.value_root, 0, 32);
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad = f->record; memset(bad.signer_pk, 0, 48);
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad = f->record; bad.expires_at = bad.issued_at - 1;
+    ASSERT(pq_sign_rejected(f, &bad));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_locator(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: locator has one canonical safe representation") {
+    const char unsafe[] = {' ', '\n', '\r', '\t', '\\', '"', 0x7f};
+    struct zcode_dht_record_pq bad;
+    for (size_t i = 0; i < sizeof(unsafe); i++) {
+      bad = f->record; bad.locator[3] = unsafe[i];
+      ASSERT(pq_sign_rejected(f, &bad));
+    }
+    bad = f->record; memset(bad.locator, 'a', sizeof(bad.locator));
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad = f->record; bad.locator[100] = 'x';
+    ASSERT(pq_sign_rejected(f, &bad));
+    bad = f->record; bad.locator[0] = 0;
+    ASSERT(pq_sign_rejected(f, &bad));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_secret_and_domain(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: key consistency, self verification and domain separation") {
+    struct zcode_dht_record_pq bad = f->record;
+    uint8_t wire[16628], sentinel[16628];
+    size_t length = 919, signature_length = 0;
+    bad.signer_pk[0] ^= 1;
+    ASSERT(pq_sign_rejected(f, &bad));
+    memset(wire, 0xa5, sizeof(wire));
+    memcpy(sentinel, wire, sizeof(wire));
+    f->sk[0] ^= 1;
+    bool accepted = zcode_dht_record_pq_sign(&f->record, f->sk, wire,
+                                            sizeof(wire), &length);
+    f->sk[0] ^= 1;
+    ASSERT(!accepted);
+    ASSERT_EQ(length, 919);
+    ASSERT(memcmp(wire, sentinel, sizeof(wire)) == 0);
+    memcpy(wire, f->wire, sizeof(wire));
+    ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.zcode.other.v1", wire, 404, f->sk, 96, wire + 404,
+        16224, &signature_length));
+    ASSERT_EQ(signature_length, 16224);
+    ASSERT(pq_reject_unchanged(wire, sizeof(wire), 150, NULL));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_sign_aliases(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: signer refuses aliases before touching any span") {
+    union {
+      max_align_t alignment;
+      uint8_t bytes[18000];
+      struct zcode_dht_record_pq record;
+    } arena;
+    uint8_t before[18000];
+    size_t length = 919;
+    memset(&arena, 0xa5, sizeof(arena));
+    arena.record = f->record;
+    memcpy(before, arena.bytes, sizeof(before));
+    ASSERT(!zcode_dht_record_pq_sign(&arena.record, f->sk, arena.bytes,
+                                    16628, &length));
+    ASSERT_EQ(length, 919);
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, f->sk, arena.bytes,
+                                    16628, (size_t *)arena.bytes));
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    ASSERT(!zcode_dht_record_pq_sign(&arena.record, f->sk, f->wire,
+                                    16628, (size_t *)arena.bytes));
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    ASSERT(!zcode_dht_record_pq_sign(&arena.record, arena.bytes + 1,
+                                    f->wire, 16628, &length));
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_secret_aliases(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  union { max_align_t alignment; uint8_t bytes[16628]; } arena = {0};
+  uint8_t before[16628] = {0};
+  TEST("PQ DHT record: secret/output and secret/length aliases preserve bytes") {
+    size_t length = 919;
+    memset(&arena, 0xa5, sizeof(arena));
+    memcpy(arena.bytes, f->sk, 96);
+    memcpy(before, arena.bytes, sizeof(before));
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, arena.bytes, arena.bytes,
+                                    sizeof(arena.bytes), &length));
+    ASSERT_EQ(length, 919);
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, arena.bytes, f->wire,
+                                    16628, (size_t *)arena.bytes));
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    PASS();
+  }
+_test_next:;
+  memory_cleanse(&arena, sizeof(arena));
+  memory_cleanse(before, sizeof(before));
+  return failures;
+}
+
+static int pq_record_verify_aliases(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: verifier and ID reject overlapping spans untouched") {
+    union { max_align_t alignment; uint8_t bytes[16628]; } arena;
+    uint8_t before[16628];
+    struct zcode_dht_record_pq out, sentinel;
+    memcpy(arena.bytes, f->wire, sizeof(arena.bytes));
+    memcpy(before, arena.bytes, sizeof(before));
+    ASSERT(!zcode_dht_record_pq_verify(arena.bytes, sizeof(arena.bytes),
+        150, NULL, (struct zcode_dht_record_pq *)arena.bytes));
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    ASSERT(!zcode_dht_record_pq_id(arena.bytes, sizeof(arena.bytes), arena.bytes + 400));
+    ASSERT(memcmp(before, arena.bytes, sizeof(before)) == 0);
+    memset(&out, 0xa5, sizeof(out));
+    sentinel = out;
+    ASSERT(!zcode_dht_record_pq_verify(f->wire, f->length, 150,
+                                      out.signer_pk, &out));
+    ASSERT(memcmp(&out, &sentinel, sizeof(out)) == 0);
+    ASSERT(pq_reject_unchanged(f->wire, f->length, 150, f->wire + 100));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_sign_arguments(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: invalid arguments preserve output and length") {
+    uint8_t wire[16628], before[16628];
+    size_t length = 919;
+    memset(wire, 0xa5, sizeof(wire));
+    memcpy(before, wire, sizeof(before));
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, f->sk, wire, 16627, &length));
+    ASSERT_EQ(length, 919);
+    ASSERT(!zcode_dht_record_pq_sign(NULL, f->sk, wire, sizeof(wire), &length));
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, NULL, wire, sizeof(wire), &length));
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, f->sk, wire, sizeof(wire), NULL));
+    ASSERT(!zcode_dht_record_pq_sign(&f->record, f->sk, NULL, sizeof(wire), &length));
+    ASSERT_EQ(length, 919);
+    ASSERT(memcmp(before, wire, sizeof(wire)) == 0);
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_supersedes(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: verified stream identity and strict sequence prevent rollback") {
+    /* Supersession compares already verified records, not unauthenticated wire. */
+    struct zcode_dht_record_pq newer = f->record;
+    newer.sequence++;
+    ASSERT(zcode_dht_record_pq_supersedes(&newer, &f->record));
+    ASSERT(!zcode_dht_record_pq_supersedes(&f->record, &newer));
+    ASSERT(!zcode_dht_record_pq_supersedes(&newer, &newer));
+    newer.sequence = UINT64_MAX;
+    ASSERT(zcode_dht_record_pq_supersedes(&newer, &f->record));
+    ASSERT(!zcode_dht_record_pq_supersedes(&f->record, &newer));
+    newer.record_kind++;
+    ASSERT(!zcode_dht_record_pq_supersedes(&newer, &f->record));
+    newer = f->record; newer.sequence++; newer.namespace_key[0] ^= 1;
+    ASSERT(!zcode_dht_record_pq_supersedes(&newer, &f->record));
+    newer = f->record; newer.sequence++; newer.signer_pk[0] ^= 1;
+    ASSERT(!zcode_dht_record_pq_supersedes(&newer, &f->record));
+    ASSERT(!zcode_dht_record_pq_supersedes(NULL, &f->record));
+    ASSERT(!zcode_dht_record_pq_supersedes(&f->record, NULL));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_signed_padding(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: authentic signature cannot authorize noncanonical padding") {
+    uint8_t wire[16628];
+    size_t signature_length = 0;
+    memcpy(wire, f->wire, sizeof(wire));
+    wire[248] = 'x';
+    ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.zcode.dht.record.pq.v1", wire, 404, f->sk, 96, wire + 404,
+        16224, &signature_length));
+    ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.zcode.dht.record.pq.v1", wire, 404, f->record.signer_pk,
+        48, wire + 404, signature_length));
+    ASSERT(pq_reject_unchanged(wire, sizeof(wire), 150, NULL));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int pq_record_zero_window(struct pq_record_fixture *f)
+{
+  int failures = 0;
+  TEST("PQ DHT record: zero sequence and a single inclusive instant are valid") {
+    struct zcode_dht_record_pq record = f->record, out;
+    uint8_t wire[16628];
+    size_t length = 0;
+    record.sequence = 0;
+    record.issued_at = 0;
+    record.expires_at = 0;
+    ASSERT(zcode_dht_record_pq_sign(&record, f->sk, wire, sizeof(wire), &length));
+    ASSERT(zcode_dht_record_pq_verify(wire, length, 0, NULL, &out));
+    ASSERT_EQ(out.sequence, 0);
+    ASSERT(pq_reject_unchanged(wire, length, 1, NULL));
+    PASS();
+  }
+_test_next:;
+  return failures;
+}
+
+static int test_record_pq(void)
+{
+  int failures = 0;
+  struct pq_record_fixture fixture = {0};
+  TEST("PQ DHT record: real SLH-DSA-SHAKE-192s fixture") {
+    ASSERT(pq_record_init(&fixture));
+    failures += pq_record_roundtrip(&fixture);
+    failures += pq_record_wire_rejections(&fixture);
+    failures += pq_record_shape(&fixture);
+    failures += pq_record_locator(&fixture);
+    failures += pq_record_secret_and_domain(&fixture);
+    failures += pq_record_sign_aliases(&fixture);
+    failures += pq_record_secret_aliases(&fixture);
+    failures += pq_record_verify_aliases(&fixture);
+    failures += pq_record_sign_arguments(&fixture);
+    failures += pq_record_supersedes(&fixture);
+    failures += pq_record_zero_window(&fixture);
+    failures += pq_record_signed_padding(&fixture);
+    PASS();
+  }
+_test_next:;
+  memory_cleanse(fixture.sk, sizeof(fixture.sk));
+  return failures;
+}
 int test_zcode_dht_record(void)
 {
   int failures = 0;
+  failures += test_record_pq();
   failures += test_record_key();
   failures += test_record_roundtrip();
   failures += test_record_shape_and_windows();

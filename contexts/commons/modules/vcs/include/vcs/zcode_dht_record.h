@@ -165,4 +165,52 @@ bool vcs_zcode_dht_record_contradicts(
     const struct vcs_zcode_dht_record *a,
     const struct vcs_zcode_dht_record *b);
 
+/* Independent HASH_PQ_ONLY discovery wire. No delegation or chain authority
+ * is implied. Integers are little endian; fixed arrays have no length prefix.
+ * Magic is ASCII "Z23DHTPQ", version is 1, algorithm is 1 (SLH-DSA-SHAKE-192s),
+ * and kind is one of the existing record kinds 1..5 above.
+ * Wire: magic[8], version[1], algorithm[1], kind[2], namespace[32], value[32],
+ * sequence[8], issued[8], expires[8], signer[48], locator[256], signature[16224]. */
+#define ZCODE_DHT_RECORD_PQ_PUBLIC_KEY_BYTES 48u
+#define ZCODE_DHT_RECORD_PQ_SECRET_KEY_BYTES 96u
+#define ZCODE_DHT_RECORD_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_DHT_RECORD_PQ_LOCATOR_BYTES 256u
+#define ZCODE_DHT_RECORD_PQ_UNSIGNED_BYTES 404u
+#define ZCODE_DHT_RECORD_PQ_WIRE_BYTES 16628u
+#define ZCODE_DHT_RECORD_PQ_DOMAIN "z23.zcode.dht.record.pq.v1"
+
+struct zcode_dht_record_pq {
+  uint16_t record_kind;
+  uint8_t namespace_key[32];
+  uint8_t value_root[32];
+  uint64_t sequence;
+  uint64_t issued_at;
+  uint64_t expires_at;
+  uint8_t signer_pk[ZCODE_DHT_RECORD_PQ_PUBLIC_KEY_BYTES];
+  char locator[ZCODE_DHT_RECORD_PQ_LOCATOR_BYTES];
+};
+
+/* Pure, allocation-free operations. Every failure leaves caller outputs
+ * unchanged. Sign refuses overlap between ANY supplied spans (including the
+ * whole output capacity and out_len); verify/id also refuse output aliases.
+ * Keys, namespace and value must be nonzero; expires_at >= issued_at.
+ * Locator is nonempty, NUL terminated,
+ * zero padded ASCII letters/digits or . _ - : / only. Sign checks sk's embedded
+ * public key and self-verifies before publishing. */
+bool zcode_dht_record_pq_sign(const struct zcode_dht_record_pq *record,
+    const uint8_t sk[ZCODE_DHT_RECORD_PQ_SECRET_KEY_BYTES],
+    uint8_t *out, size_t capacity, size_t *out_len);
+/* Freshness bounds are inclusive. expected_pk may be NULL; otherwise it pins
+ * all 48 signer bytes. All supplied input/output spans must be disjoint. */
+bool zcode_dht_record_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now, const uint8_t expected_pk[ZCODE_DHT_RECORD_PQ_PUBLIC_KEY_BYTES],
+    struct zcode_dht_record_pq *out);
+/* SHA3-256 of the complete canonical signed wire. Checks shape and signature,
+ * without a freshness policy; an ID alone is not current discovery evidence. */
+bool zcode_dht_record_pq_id(const uint8_t *wire, size_t wire_len,
+    uint8_t out[32]);
+/* Inputs must already be verified; stream identity is kind/namespace/signer. */
+bool zcode_dht_record_pq_supersedes(const struct zcode_dht_record_pq *newer,
+    const struct zcode_dht_record_pq *older);
+
 #endif /* ZCL_VCS_ZCODE_DHT_RECORD_H */

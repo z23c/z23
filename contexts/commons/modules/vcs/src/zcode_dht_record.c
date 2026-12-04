@@ -7,6 +7,7 @@
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "support/cleanse.h"
 
 #include <string.h>
@@ -598,4 +599,185 @@ bool vcs_zcode_dht_record_superseded_at(
         records[i].sequence > records[index].sequence)
       return true;
   return false;
+}
+
+/* The PQ codec is deliberately separate from the delegated legacy codec. */
+static const uint8_t pq_record_magic[8] = {'Z', '2', '3', 'D', 'H', 'T', 'P', 'Q'};
+
+struct pq_record_span {
+  const void *data;
+  size_t size;
+};
+
+static bool pq_record_disjoint(const struct pq_record_span *spans, size_t count)
+{
+  for (size_t i = 0; i < count; ++i) {
+    uintptr_t a = (uintptr_t)spans[i].data;
+    if (spans[i].size > UINTPTR_MAX - a)
+      return false;
+    for (size_t j = 0; j < i; ++j) {
+      uintptr_t b = (uintptr_t)spans[j].data;
+      if (a < b + spans[j].size && b < a + spans[i].size)
+        return false;
+    }
+  }
+  return true;
+}
+
+static bool pq_record_locator_byte(unsigned char c)
+{
+  if (c >= 'a' && c <= 'z') return true;
+  if (c >= 'A' && c <= 'Z') return true;
+  if (c >= '0' && c <= '9') return true;
+  return c == '.' || c == '_' || c == '-' || c == ':' || c == '/';
+}
+
+static bool pq_record_locator_valid(const char *locator)
+{
+  bool ended = false;
+  if (locator[0] == '\0') return false;
+  for (size_t i = 0; i < ZCODE_DHT_RECORD_PQ_LOCATOR_BYTES; ++i) {
+    if (locator[i] == '\0') {
+      ended = true;
+    } else {
+      if (ended) return false;
+      if (!pq_record_locator_byte((unsigned char)locator[i])) return false;
+    }
+  }
+  return ended;
+}
+
+static bool pq_record_shape(const struct zcode_dht_record_pq *record)
+{
+  if (record->record_kind < VCS_ZCODE_DHT_RECORD_PROVIDER) return false;
+  if (record->record_kind > VCS_ZCODE_DHT_RECORD_AGENT_SCOPE) return false;
+  if (!zcl_bytes_any_set(record->namespace_key, 32)) return false;
+  if (!zcl_bytes_any_set(record->value_root, 32)) return false;
+  if (!zcl_bytes_any_set(record->signer_pk, 48)) return false;
+  if (record->expires_at < record->issued_at) return false;
+  return pq_record_locator_valid(record->locator);
+}
+
+static void pq_record_write(const struct zcode_dht_record_pq *record,
+                            uint8_t *wire)
+{
+  memcpy(wire, pq_record_magic, 8);
+  wire[8] = 1;
+  wire[9] = ZCL_SLHDSA_ENV_SHAKE_192S;
+  zcl_write_u16_le(wire + 10, record->record_kind);
+  memcpy(wire + 12, record->namespace_key, 32);
+  memcpy(wire + 44, record->value_root, 32);
+  zcl_write_u64_le(wire + 76, record->sequence);
+  zcl_write_u64_le(wire + 84, record->issued_at);
+  zcl_write_u64_le(wire + 92, record->expires_at);
+  memcpy(wire + 100, record->signer_pk, 48);
+  memcpy(wire + 148, record->locator, ZCODE_DHT_RECORD_PQ_LOCATOR_BYTES);
+}
+
+static bool pq_record_read(const uint8_t *wire,
+                           struct zcode_dht_record_pq *record)
+{
+  if (memcmp(wire, pq_record_magic, 8) != 0) return false;
+  if (wire[8] != 1) return false;
+  if (wire[9] != ZCL_SLHDSA_ENV_SHAKE_192S) return false;
+  record->record_kind = zcl_read_u16_le(wire + 10);
+  memcpy(record->namespace_key, wire + 12, 32);
+  memcpy(record->value_root, wire + 44, 32);
+  record->sequence = zcl_read_u64_le(wire + 76);
+  record->issued_at = zcl_read_u64_le(wire + 84);
+  record->expires_at = zcl_read_u64_le(wire + 92);
+  memcpy(record->signer_pk, wire + 100, 48);
+  memcpy(record->locator, wire + 148, ZCODE_DHT_RECORD_PQ_LOCATOR_BYTES);
+  return pq_record_shape(record);
+}
+
+static bool pq_record_signature_valid(const uint8_t *wire)
+{
+  return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+      ZCODE_DHT_RECORD_PQ_DOMAIN, wire, ZCODE_DHT_RECORD_PQ_UNSIGNED_BYTES,
+      wire + 100, ZCODE_DHT_RECORD_PQ_PUBLIC_KEY_BYTES,
+      wire + ZCODE_DHT_RECORD_PQ_UNSIGNED_BYTES,
+      ZCODE_DHT_RECORD_PQ_SIGNATURE_BYTES);
+}
+
+static bool pq_record_sign_publish(const struct zcode_dht_record_pq *record,
+    const uint8_t *sk, uint8_t *out, size_t *out_len)
+{
+  uint8_t scratch[ZCODE_DHT_RECORD_PQ_WIRE_BYTES] = {0};
+  size_t sig_len = 0;
+  pq_record_write(record, scratch);
+  bool valid = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+      ZCODE_DHT_RECORD_PQ_DOMAIN, scratch, ZCODE_DHT_RECORD_PQ_UNSIGNED_BYTES,
+      sk, ZCODE_DHT_RECORD_PQ_SECRET_KEY_BYTES,
+      scratch + ZCODE_DHT_RECORD_PQ_UNSIGNED_BYTES,
+      ZCODE_DHT_RECORD_PQ_SIGNATURE_BYTES, &sig_len);
+  if (valid) valid = sig_len == ZCODE_DHT_RECORD_PQ_SIGNATURE_BYTES;
+  if (valid) valid = pq_record_signature_valid(scratch);
+  if (valid) {
+    memcpy(out, scratch, sizeof(scratch));
+    *out_len = sizeof(scratch);
+  }
+  memory_cleanse(scratch, sizeof(scratch));
+  return valid;
+}
+
+bool zcode_dht_record_pq_sign(const struct zcode_dht_record_pq *record,
+    const uint8_t sk[ZCODE_DHT_RECORD_PQ_SECRET_KEY_BYTES],
+    uint8_t *out, size_t capacity, size_t *out_len)
+{
+  if (!record || !sk || !out || !out_len) return false;
+  if (capacity < ZCODE_DHT_RECORD_PQ_WIRE_BYTES) return false;
+  const struct pq_record_span spans[] = {
+      {record, sizeof(*record)}, {sk, ZCODE_DHT_RECORD_PQ_SECRET_KEY_BYTES},
+      {out, capacity}, {out_len, sizeof(*out_len)}};
+  if (!pq_record_disjoint(spans, 4)) return false;
+  if (!pq_record_shape(record)) return false;
+  if (!zcl_bytes_any_set(sk, ZCODE_DHT_RECORD_PQ_SECRET_KEY_BYTES)) return false;
+  if (memcmp(record->signer_pk, sk + 48, 48) != 0) return false;
+  return pq_record_sign_publish(record, sk, out, out_len);
+}
+
+bool zcode_dht_record_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now, const uint8_t expected_pk[ZCODE_DHT_RECORD_PQ_PUBLIC_KEY_BYTES],
+    struct zcode_dht_record_pq *out)
+{
+  if (!wire || !out) return false;
+  if (wire_len != ZCODE_DHT_RECORD_PQ_WIRE_BYTES) return false;
+  const struct pq_record_span spans[] = {{wire, wire_len}, {out, sizeof(*out)},
+      {expected_pk, expected_pk ? ZCODE_DHT_RECORD_PQ_PUBLIC_KEY_BYTES : 0}};
+  if (!pq_record_disjoint(spans, 3)) return false;
+  struct zcode_dht_record_pq parsed = {0};
+  if (!pq_record_read(wire, &parsed)) return false;
+  if (now < parsed.issued_at || now > parsed.expires_at) return false;
+  if (expected_pk && memcmp(expected_pk, parsed.signer_pk, 48) != 0)
+    return false;
+  if (!pq_record_signature_valid(wire)) return false;
+  *out = parsed;
+  return true;
+}
+
+bool zcode_dht_record_pq_id(const uint8_t *wire, size_t wire_len, uint8_t out[32])
+{
+  if (!wire || !out) return false;
+  if (wire_len != ZCODE_DHT_RECORD_PQ_WIRE_BYTES) return false;
+  const struct pq_record_span spans[] = {{wire, wire_len}, {out, 32}};
+  if (!pq_record_disjoint(spans, 2)) return false;
+  struct zcode_dht_record_pq parsed = {0};
+  if (!pq_record_read(wire, &parsed)) return false;
+  if (!pq_record_signature_valid(wire)) return false;
+  struct sha3_256_ctx hash;
+  sha3_256_init(&hash);
+  sha3_256_write(&hash, wire, wire_len);
+  sha3_256_finalize(&hash, out);
+  return true;
+}
+
+bool zcode_dht_record_pq_supersedes(const struct zcode_dht_record_pq *newer,
+    const struct zcode_dht_record_pq *older)
+{
+  if (!newer || !older) return false;
+  if (newer->record_kind != older->record_kind) return false;
+  if (memcmp(newer->namespace_key, older->namespace_key, 32) != 0) return false;
+  if (memcmp(newer->signer_pk, older->signer_pk, 48) != 0) return false;
+  return newer->sequence > older->sequence;
 }
