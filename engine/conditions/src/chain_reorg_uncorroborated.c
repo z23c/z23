@@ -37,10 +37,13 @@ static enum condition_remedy_result remedy_chain_reorg_uncorroborated(void)
     }
 
     char reason[BLOCKER_REASON_MAX];
+    /* Sentence one ends inside the 80-byte status row. A peer name may be 63
+     * bytes, which leaves the 255-byte reason no room for more than one
+     * sentence, so the guidance is on the log line below. */
     snprintf(reason, sizeof(reason),
-             "un-corroborated header switch: fork_h=%d depth=%d cand_h=%d "
-             "(cur_h=%d) work_delta=0x%.16s peer=%s — awaiting a 2nd address "
-             "group",
+             "A chain switch needs a second peer group. "
+             "fork_h=%d depth=%d cand_h=%d (cur_h=%d) work_delta=0x%.16s "
+             "peer=%s",
              h.fork_height, h.switch_depth, h.candidate_height,
              h.current_height, h.work_delta_hex, h.peer_name);
 
@@ -49,7 +52,12 @@ static enum condition_remedy_result remedy_chain_reorg_uncorroborated(void)
                      CHAIN_REORG_UNCORROBORATED_OWNER,
                      BLOCKER_TRANSIENT, reason))
         (void)blocker_set(&r);
-    LOG_WARN("condition", "[condition:chain_reorg_uncorroborated] %s", reason);
+    LOG_WARN("condition", "[condition:chain_reorg_uncorroborated] %s; the node "
+             "is looking for more peers to confirm the new branch, and it "
+             "waits for a second peer group to confirm it. The notice "
+             "clears on its own when that happens or the branch is dropped; "
+             "if it does not clear, add a peer from another network with "
+             "-addnode=HOST:PORT.", reason);
 
     /* Actively solicit an independent corroborator — pull fresh clearnet +
      * onion seeds so a peer from a distinct address group can serve (and thus

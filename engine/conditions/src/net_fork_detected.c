@@ -41,7 +41,11 @@ static enum condition_remedy_result remedy_net_fork_detected(void)
         return COND_REMEDY_SKIP;
 
     char reason[BLOCKER_REASON_MAX];
+    /* Sentence one ends inside the 80-byte status row. The two hashes take
+     * 128 of the 255 bytes a reason may use, so the guidance is on the log
+     * line below instead of here. */
     snprintf(reason, sizeof(reason),
+             "Peers report competing blocks. "
              "height=%lld hash_a=%s(%d peers) hash_b=%s(%d peers)",
              (long long)v.fork_height, v.fork_hash_a, v.fork_count_a,
              v.fork_hash_b, v.fork_count_b);
@@ -50,7 +54,12 @@ static enum condition_remedy_result remedy_net_fork_detected(void)
     if (blocker_init(&r, NET_FORK_BLOCKER_ID, NET_FORK_OWNER,
                      BLOCKER_TRANSIENT, reason))
         (void)blocker_set(&r);
-    LOG_WARN("condition", "[condition:net_fork_detected] %s", reason);
+    LOG_WARN("condition", "[condition:net_fork_detected] %s; the node does not "
+             "pick a side here: it follows the chain with the most work, and "
+             "the notice clears when peers agree again or its own tip passes "
+             "the contested height. That usually happens on its own, so act "
+             "only if it does not: compare the two hashes with a block explorer.",
+             reason);
     /* Observational: the node does not resolve forks — it follows the most-work
      * valid chain. This only makes the disagreement loud. */
     return COND_REMEDY_FAILED;

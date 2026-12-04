@@ -75,9 +75,10 @@ static bool detect_net_eclipse_suspected(void)
 static enum condition_remedy_result remedy_net_eclipse_suspected(void)
 {
     char reason[BLOCKER_REASON_MAX];
+    /* Keep a complete sentence in the compact row and room for evidence. */
     snprintf(reason, sizeof(reason),
-             "our peers modal=%lld is %d/%d of the chain-checked network "
-             "(network modal=%lld) for >=%d census rounds",
+             "Peers may be isolated. our peers modal=%lld is %d/%d of the "
+             "chain-checked network (network modal=%lld) for >=%d census rounds",
              (long long)atomic_load(&g_own_modal_at_detect),
              atomic_load(&g_at_own_at_detect),
              atomic_load(&g_reachable_at_detect),
@@ -88,7 +89,10 @@ static enum condition_remedy_result remedy_net_eclipse_suspected(void)
     if (blocker_init(&r, NET_ECLIPSE_BLOCKER_ID, NET_ECLIPSE_OWNER,
                      BLOCKER_TRANSIENT, reason))
         (void)blocker_set(&r);
-    LOG_WARN("condition", "[condition:net_eclipse_suspected] %s", reason);
+    LOG_WARN("condition", "[condition:net_eclipse_suspected] %s. Your peers "
+             "report a chain tip few checked nodes share. The node is seeking "
+             "more peers. If this persists, add a known peer from another "
+             "network with -addnode=HOST:PORT.", reason);
 
     /* Actively widen peering — pull fresh clearnet + onion seeds so we can
      * escape a minority peer cluster. Best-effort; the witness confirms. */
