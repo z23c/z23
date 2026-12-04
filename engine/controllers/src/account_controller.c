@@ -196,7 +196,7 @@ void zcl_native_handle_account_show(const struct zcl_command_request *request,
     struct db_principal p;
     if (!db_principal_find(ndb, address, &p)) {
         acc_fail(reply, ZCL_COMMAND_EXIT_FAILED, "NOT_FOUND",
-                 "no principal with that address", address);
+                 "No account was found for this address. Check the address and try again.", address);
         return;
     }
     acc_render_principal(&reply->data, &p);
@@ -291,7 +291,7 @@ static void acc_mutate_existing(const struct zcl_command_request *request,
     struct db_principal p;
     if (!db_principal_find(ndb, address, &p)) {
         acc_fail(reply, ZCL_COMMAND_EXIT_FAILED, "NOT_FOUND",
-                 "no principal with that address", address);
+                 "No account was found for this address. Check the address and try again.", address);
         return;
     }
     if (set_role)

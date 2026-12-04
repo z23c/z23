@@ -30,7 +30,7 @@ void zcl_native_handle_loop_span(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "LOOP_SPAN_REPLY",
                                "render", false, false,
-                               "could not render the span token", "token");
+                               "The span token could not be added to the response. Try the request again.", "token");
 }
 
 #if defined(ZCL_HOTSWAP_GEN) || defined(ZCL_HOTSWAP_MODULE_GEN)

@@ -41,7 +41,8 @@ bool rpc_reindexchainstate(const struct json_value *params, bool help,
 
     json_set_str(result,
                  "Runtime reindexchainstate is retired; restart with "
-                 "-reindex-chainstate");
+                 "-reindex-chainstate to rebuild the UTXO set before services start. "
+                 "The rebuild cannot run through this RPC.");
     LOG_FAIL("blockchain",
              "reindexchainstate RPC retired; use -reindex-chainstate at boot");
 }
