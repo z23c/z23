@@ -78,7 +78,7 @@ static bool as_resolve_locations(struct as_open *a)
         return as_fail(a, "BAD_DATADIR", "datadir is unavailable", a->datadir);
     a->datadir = a->datadir_real;
     if (!platform_directory_canonical_real(dir, a->copy_dir, sizeof(a->copy_dir)))
-        return as_fail(a, "COPY_MISSING", "no such copy directory", dir);
+        return as_fail(a, "COPY_MISSING", "Cannot find your app copy. Check the copy folder path, then try again.", dir);
     return true;
 }
 

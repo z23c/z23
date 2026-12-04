@@ -655,7 +655,7 @@ static void zrv_commit(struct zrv *z)
     if (!zcl_path_join(copies, sizeof(copies), z->datadir, "copies") ||
         !zcl_mkdir_p(copies, 0700).ok) {
         zcl_package_copy_fail(z->reply, "COPIES_DIR_FAILED", false,
-                              "<datadir>/copies could not be made",
+                              "Cannot create the copies folder in your data directory. Check folder permissions and free space, then try again.",
                               z->datadir);
         return;
     }

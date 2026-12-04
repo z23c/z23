@@ -132,7 +132,7 @@ static bool zsh_output_shape(struct zsh *z, bool *available)
     *available = shape == PLATFORM_FILE_SHAPE_MISSING;
     if (shape != PLATFORM_FILE_SHAPE_UNREADABLE) return true;
     zcl_package_copy_fail(z->reply, "OUTPUT_UNAVAILABLE", false,
-                          "Cannot inspect the share destination.", z->output);
+                          "Cannot inspect the share destination. Check that you can access its folder, then try again.", z->output);
     return false;
 }
 static bool zsh_implicit_output(struct zsh *z)
