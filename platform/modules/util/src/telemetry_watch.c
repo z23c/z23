@@ -109,7 +109,8 @@ uint64_t telemetry_watch_last_sequence(void)
 uint64_t telemetry_watch_publish(const struct telemetry_watch_record *rec)
 {
     if (!rec)
-        LOG_RETURN(0, "telemetry_watch", "publish: record is NULL");
+        LOG_RETURN(0, "telemetry_watch", "Cannot share a status update because the update is missing; "
+                   "provide a status record before trying again");
 
     pthread_mutex_lock(&g_lock);
     if (g_epoch == 0)
