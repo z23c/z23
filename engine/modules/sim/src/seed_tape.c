@@ -507,7 +507,7 @@ int seed_tape_save(const seed_tape_t *tape, const char *path)
     if (!fp) {
         int e = errno;
         fprintf(stderr,  // obs-ok:sim-primitive-no-event-log
-            "[sim.seed_tape] %s: fopen(%s) failed errno=%d\n",
+            "[sim.seed_tape] %s: could not open %s for saving; check folder permissions and available disk space. errno=%d\n",
             __func__, path, e);
         free(buf);
         return -e;
@@ -517,14 +517,14 @@ int seed_tape_save(const seed_tape_t *tape, const char *path)
     free(buf);
     if (w != off) {
         fprintf(stderr,  // obs-ok:sim-primitive-no-event-log
-            "[sim.seed_tape] %s: short write %zu/%zu\n",
+            "[sim.seed_tape] %s: saved only %zu/%zu bytes; check available disk space and retry saving the simulation recording\n",
             __func__, w, off);
         return -EIO;
     }
     if (close_rc != 0) {
         int e = errno;
         fprintf(stderr,  // obs-ok:sim-primitive-no-event-log
-            "[sim.seed_tape] %s: fclose failed errno=%d\n",
+            "[sim.seed_tape] %s: could not finish saving the simulation recording; check storage errors before retrying. errno=%d\n",
             __func__, e);
         return -e;
     }

@@ -759,7 +759,7 @@ static bool cdb_publish_flush(const char *cpath, const char *datadir,
     if (ok)
         ok = platform_private_parent_flush(datadir);
     if (!ok)
-        cdb_set_err(errbuf, errcap, "consensus_db: publish sync failed: %s",
+        cdb_set_err(errbuf, errcap, "consensus_db: could not finish saving the database to disk; check available disk space and storage errors before retrying: %s",
                     strerror(errno));
     return ok;
 }
@@ -770,13 +770,13 @@ static bool cdb_migrate_paths(const char *datadir, char cpath[1024],
     int n = snprintf(cpath, 1024, "%s/%s", datadir,
                      CONSENSUS_DB_FILENAME);
     if (n <= 0 || n >= 1024)
-        LOG_FAIL("consensus_db", "migrate: consensus.db path too long");
+        LOG_FAIL("consensus_db", "migrate: consensus.db path too long; use a shorter data directory path");
     n = snprintf(ppath, 1024, "%s/progress.kv", datadir);
     if (n <= 0 || n >= 1024)
-        LOG_FAIL("consensus_db", "migrate: progress.kv path too long");
+        LOG_FAIL("consensus_db", "migrate: progress.kv path too long; use a shorter data directory path");
     n = snprintf(tpath, 1040, "%s.tmp", cpath);
     if (n <= 0 || n >= 1040)
-        LOG_FAIL("consensus_db", "migrate: tmp path too long");
+        LOG_FAIL("consensus_db", "migrate: temporary database path too long; use a shorter data directory path");
     return true;
 }
 

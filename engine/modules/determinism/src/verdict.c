@@ -433,7 +433,7 @@ bool zcl_det_transcript_scan(FILE *in, zcl_det_group_sink sink, void *ctx,
         if (!zcl_det_stream_line(&stream, line)) return false;
     }
 
-    if (ferror(in)) LOG_FAIL("determinism", "transcript read error");
+    if (ferror(in)) LOG_FAIL("determinism", "Could not read the test output; check that the output file is readable and retry the comparison");
 
     if (flush_open_group(in_group, &stream, &current, &local, sink, ctx,
                          &dangling) != 0)
