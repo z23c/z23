@@ -945,7 +945,8 @@ static bool gc_enable(void)
         g.enabled = true;
     gc_unlock();
     if (!ready)
-        LOG_FAIL("guest_chan", "enable: no device attached");
+        LOG_FAIL("guest_chan", "Cannot enable guest connections: no device is attached. "
+                 "Attach a guest device, then try again.");
     if (was)
         return true;
     struct mesh_stream_service svc;
@@ -963,7 +964,8 @@ static bool gc_enable(void)
     gc_lock();
     g.enabled = false;
     gc_unlock();
-    LOG_FAIL("guest_chan", "enable: service registration refused");
+    LOG_FAIL("guest_chan", "Cannot enable guest connections: the connection service "
+             "could not be registered. Check the earlier service errors, then try again.");
 }
 
 static void gc_disable(void)

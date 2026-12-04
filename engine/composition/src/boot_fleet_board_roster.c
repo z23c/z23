@@ -161,7 +161,8 @@ static bool proof_identity(enum fleet_board_roster_side side, uint8_t seed[32],
         return true;
     if (boot_fleet_roster_log_due(BOOT_FLEET_ROSTER_LOG_PEER_REFUSED,
                                    board_now(), NULL))
-        LOG_WARN("fleet.board", "cannot prove roster membership: %s", why);
+        LOG_WARN("fleet.board", "Cannot confirm this machine belongs to your fleet. "
+                 "Check this machine's fleet board identity: %s", why);
     return false;
 }
 

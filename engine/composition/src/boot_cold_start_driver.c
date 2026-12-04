@@ -522,9 +522,9 @@ int boot_cold_start_run(int argc, char **argv)
         LOG_WARN(COLD_START_SUBSYS, "COLD-START: INCOMPLETE:%s:%s", stage,
                  reason);
         fprintf(stderr,
-                "cold-start: stopped at stage '%s' (transient). Fix the cause "
-                "and re-run the SAME -cold-start command; completed stages are "
-                "skipped via their receipts under %s/coldstart/.\n",
+                "cold-start: setup stopped at step '%s'. Check the error above, "
+                "then run the same -cold-start command again to resume. Completed "
+                "steps are saved under %s/coldstart/ and will be skipped.\n",
                 stage, plan.datadir);
         return 1;
     }
