@@ -279,17 +279,22 @@ int zcl_depfile_scope_launch(const char *root)
 {
 #if defined(_WIN32)
     (void)root;
+    fputs("Depfile scope check: this launcher requires a Unix host. Run it on Linux or macOS.\n", stderr);
     return 2;
 #else
     struct sigaction old_hup;
     struct sigaction old_int;
     struct sigaction old_term;
     int rc;
-    if (!root || !root[0])
+    if (!root || !root[0]) {
+        fputs("Depfile scope check: the checkout root is required. Run the launcher from a Z23 checkout.\n", stderr);
         return 2;
+    }
     dsl_stop = 0;
-    if (dsl_arm(&old_hup, &old_int, &old_term) != 0)
+    if (dsl_arm(&old_hup, &old_int, &old_term) != 0) {
+        fputs("Depfile scope check: could not prepare interruption handling. Retry the check before starting other build work.\n", stderr);
         return 2;
+    }
     rc = dsl_launch(root);
     dsl_disarm(&old_hup, &old_int, &old_term);
     return rc;
