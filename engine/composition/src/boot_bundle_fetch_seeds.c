@@ -180,20 +180,19 @@ static bool bbf_add_connect_seed(struct rom_fetch_peer *peers, size_t *np,
 
     if (port == BBF_MAINNET_P2P_PORT) {
         LOG_INFO(BBFS_SUBSYS,
-                 "-connect=%s names the default mainnet P2P port — seeding "
-                 "file-service at %s:%u (pass -fileservice=HOST[:PORT] to "
-                 "override)",
+                 "-connect=%s uses the standard peer port. Looking for startup "
+                 "files at %s:%u (use -fileservice=HOST[:PORT] to "
+                 "choose a different file server)",
                  host_port, host, (unsigned)FS_PORT);
         bbf_add_peer(peers, np, cap, host);
         return true;
     }
 
     LOG_WARN(BBFS_SUBSYS,
-             "-connect=%s names a non-default PORT, so it is NOT usable as a "
-             "file-service seed: contacting that host on the file service's "
-             "own port would be a different address than the one you named. "
-             "Refusing to substitute a port. Pass -fileservice=HOST[:PORT] "
-             "to name a file-service seed explicitly.",
+             "-connect=%s uses a custom peer port. To avoid contacting a "
+             "different service, this address will not be used to download "
+             "startup files. Use -fileservice=HOST[:PORT] to specify the "
+             "file server separately.",
              host_port);
     return false;
 }

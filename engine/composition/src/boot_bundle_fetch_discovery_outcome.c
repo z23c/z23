@@ -61,8 +61,8 @@ void bbf_record_discovery_outcome(const char *outcome_name,
                           sizeof(responded));
     progress_store_tx_unlock();
     if (!ok)
-        LOG_WARN(BBF_SUBSYS, "discovery: outcome persist failed "
-                 "(observability-only, does not affect this boot's decision)");
+        LOG_WARN(BBF_SUBSYS, "Could not save the bundle search diagnostics. "
+                 "Startup will continue with the same search result; no action is needed to continue.");
 }
 
 /* `z23 dumpstate bbf_discovery`. SELECT-only peek at the outcome

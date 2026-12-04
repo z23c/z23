@@ -178,14 +178,14 @@ static bool boot_mmb_leaf_store_catchup_legacy(
         }
         mmb_hash_leaf(&leaf, hash);
         if (!mmb_leaf_store_append(store, hash)) {
-            printf("[FlyClient] MMB leaf append failed at h=%llu\n",
+            printf("[FlyClient] Could not save light-client proof data at block %llu. Check free disk space and data-folder permissions.\n",
                    (unsigned long long)i);
             break;
         }
     }
 
     if (!mmb_leaf_store_remap(store)) {
-        printf("[FlyClient] MMB leaf remap failed after legacy catchup\n");
+        printf("[FlyClient] Could not open the updated light-client proof data after catchup. Check available memory and data-folder permissions.\n");
         return false;
     }
 
@@ -225,7 +225,7 @@ static bool boot_mmb_leaf_store_repair_prefix_legacy(
     }
 
     if (!mmb_leaf_store_remap(store)) {
-        printf("[FlyClient] MMB leaf remap failed after prefix repair\n");
+        printf("[FlyClient] Could not open the updated light-client proof data after repair. Check available memory and data-folder permissions.\n");
         return false;
     }
 
