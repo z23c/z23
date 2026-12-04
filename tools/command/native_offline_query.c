@@ -133,7 +133,9 @@ static bool schema_offline_get_report(const char *path,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL,
                                "SCHEMA_REPORT_FAILED", "execute", false,
-                               false, "schema classification failed", path);
+                               false, "Could not identify the database format. "
+                               "Check that node.db at the reported path is "
+                               "readable, then try again.", path);
         return false;
     }
     if (rep->fresh) {
@@ -297,7 +299,9 @@ static bool frontier_offline_compute_hstar(
                                ZCL_COMMAND_EXIT_INTERNAL,
                                "HSTAR_COMPUTE_FAILED", "execute", false,
                                false,
-                               "reducer_frontier_compute_hstar failed",
+                               "Could not determine the verified sync height "
+                               "from this kernel store. Check the logs for "
+                               "details before trying again.",
                                kernel_path);
         return false;
     }

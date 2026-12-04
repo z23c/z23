@@ -674,7 +674,8 @@ void zcl_native_handle_metaverse_space_scout_show(
       sizeof(*map), "space_scout_show_map");
   if (!map) {
     scout_fail(reply, "SCOUT_EVIDENCE_ALLOCATION", "show",
-               "evidence map allocation failed");
+               "There was not enough memory to display the evidence map. "
+               "Close unused applications, then try again.");
     return;
   }
   struct vcs_space_scout_mission_v1 mission;

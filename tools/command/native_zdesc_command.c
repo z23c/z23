@@ -840,8 +840,9 @@ static size_t zdc_encode_doc_hex(const struct zid_doc *doc,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "ENCODE_FAILED",
                                "serialize", false, true,
-                               "zid_doc_encode failed after a successful "
-                               "publish", cmd);
+                               "Your service descriptor was published, but "
+                               "its response could not be encoded. Check the "
+                               "published descriptor before publishing again.", cmd);
         return 0;
     }
     HexStr(wire, wire_len, false, doc_hex, doc_hex_size);
