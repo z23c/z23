@@ -117,8 +117,10 @@ static enum condition_remedy_result remedy_clock_skew(void)
 {
     int64_t skew = atomic_load(&g_last_skew_secs);
     LOG_INFO("condition",
-             "[condition:clock_skew_reconcile] wall jumped %lld s vs monotonic "
-             "— re-baselining engine cadence anchors",
+             "[condition:clock_skew_reconcile] the system clock changed by %lld s "
+             "relative to elapsed time. Resetting condition check timers "
+             "automatically. If this repeats, check the host's time "
+             "synchronization service and recent suspend or resume events.",
              (long long)skew);
 
     /* Re-baseline every wall-keyed cadence anchor in the engine so a backward

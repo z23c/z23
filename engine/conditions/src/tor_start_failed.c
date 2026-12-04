@@ -60,8 +60,12 @@ static enum condition_remedy_result remedy_tor_start_failed(void)
     boot_tor_watch_capture_fault(w, reason, sizeof(reason));
     tor_raise_blocker(reason);
     LOG_WARN("condition",
-             "[condition:tor_start_failed] embedded Tor is not running while "
-             "an onion was requested: %s", reason);
+             "[condition:tor_start_failed] embedded Tor is not running, so "
+             "the requested onion address is unavailable. Check the failure "
+             "detail below for a port conflict or configuration error; "
+             "resolve the reported cause and allow the scheduled retry. "
+             "If the detail says a restart is required, follow that guidance. "
+             "Failure detail: %s", reason);
 
     int64_t now_us = platform_time_monotonic_us();
     if (!boot_tor_watch_due(w, now_us))
