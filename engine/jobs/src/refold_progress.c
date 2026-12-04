@@ -102,14 +102,16 @@ bool refold_progress_refresh(sqlite3 *db)
 bool refold_progress_mark_started(sqlite3 *db)
 {
     if (!db)
-        LOG_FAIL("refold", "mark_started: NULL db");
+        LOG_FAIL("refold", "Cannot record the start of the chain-state rebuild: "
+                 "the progress database is unavailable. Check earlier database errors.");
 
     const uint8_t one = 0x01;
     progress_store_tx_lock();
     bool ok = progress_meta_set(db, REFOLD_IN_PROGRESS_KEY, &one, sizeof(one));
     progress_store_tx_unlock();
     if (!ok)
-        LOG_FAIL("refold", "mark_started: progress_meta_set failed");
+        LOG_FAIL("refold", "Cannot save the chain-state rebuild status. "
+                 "Check earlier database errors and available disk space before retrying.");
 
     atomic_store(&g_refold_in_progress, true);
     LOG_INFO("refold",

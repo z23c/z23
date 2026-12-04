@@ -141,11 +141,11 @@ static void catchup_log_once(int batch, int64_t tick_us)
     int expected = 0;
     if (atomic_compare_exchange_strong(&logged, &expected, 1))
         LOG_INFO("catchup_cadence",
-                 "[catchup_cadence] accelerated catch-up cadence ARMED: "
+                 "[catchup_cadence] Catching up with the network using faster background batches: "
                  "drain_batch=%d (ZCL_CATCHUP_DRAIN_BATCH), gap_threshold=%d "
                  "(ZCL_CATCHUP_GAP_THRESHOLD), tick=%lldms "
-                 "(ZCL_CATCHUP_TICK_MS, per-child only — global supervisor "
-                 "min-tick untouched), full validation unchanged",
+                 "(ZCL_CATCHUP_TICK_MS, applies to each chain-sync background job), "
+                 "every block still receives full validation; no action is needed",
                  batch, catchup_gap_threshold(), (long long)(tick_us / 1000));
 }
 

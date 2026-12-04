@@ -42,9 +42,10 @@ static void cadence_log_once(int batch, int64_t tick_us)
     int expected = 0;
     if (atomic_compare_exchange_strong(&logged, &expected, 1))
         LOG_INFO("refold_cadence",
-                 "[refold_cadence] accelerated fold cadence ARMED: "
+                 "[refold_cadence] Rebuilding chain state with faster background batches: "
                  "drain_batch=%d (ZCL_REFOLD_DRAIN_BATCH), tick=%lldms "
-                 "(ZCL_REFOLD_TICK_MS) — full validation unchanged",
+                 "(ZCL_REFOLD_TICK_MS) — every block still receives full validation; "
+                 "no action is needed",
                  batch, (long long)(tick_us / 1000));
 }
 
