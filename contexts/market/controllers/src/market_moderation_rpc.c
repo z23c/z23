@@ -178,7 +178,7 @@ static bool rpc_zmarket_moderation_profile_show(
     struct market_moderation_profile_result_v1 rendered;
     if (!service->render_profile(profile, &rendered) || !rendered.valid) {
         zcl_hotswap_service_release(&lease);
-        json_set_str(result, "market moderation profile rendering failed");
+        json_set_str(result, "We could not load these listing visibility settings. Try opening them again.");
         return false;
     }
     json_set_object(result);

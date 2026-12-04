@@ -710,12 +710,12 @@ static bool rpc_zslp_gettoken(const struct json_value *params,
     if (!zslp_parse_token_param(params, 0, &token_id, result))
         return false; // raw-return-ok:RPC error body already set via json_set_str(result,...)
     if (!zslp_open_runtime_db(NULL, &db, &owns_db)) {
-        json_set_str(result, "zslp database unavailable");
+        json_set_str(result, "Token information is unavailable right now. Check that your node is running, then try again.");
         return false;
     }
     if (!zslp_service_get_token(db, token_id, &token).ok) {
         zslp_service_close_db(db, owns_db);
-        json_set_str(result, "token not found");
+        json_set_str(result, "We could not find that token. Check the token ID and try again.");
         return false;
     }
     zslp_service_close_db(db, owns_db);

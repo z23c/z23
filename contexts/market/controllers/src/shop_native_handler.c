@@ -271,10 +271,9 @@ static bool sh_refuse_unreadable_db(const struct shop_snapshot *snap,
         return false;
     sh_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
             "NODE_DB_UNREADABLE", "read",
-            "<datadir>/node.db exists but is not a readable database — "
-            "the shop leaves it untouched (never renamed, never repaired, "
-            "never reinstalled); restore it from a known-good copy before "
-            "asking about the shop",
+            "We could not read your shop database at <datadir>/node.db. "
+            "The file has been left unchanged. Restore it from a known-good "
+            "backup before checking your shop again.",
             datadir);
     return true;
 }
