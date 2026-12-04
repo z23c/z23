@@ -31,6 +31,10 @@
 #include "platform/logical_cpu.h"
 #include "platform/os_proc.h"
 
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -692,9 +696,24 @@ static int cpt_dump_json_checks(int logical, int cores, int domains,
     return failures;
 }
 
+static int cpt_argument_bounds(void)
+{
+    uint32_t count = 42;
+    if (platform_cpu_max_parse(NULL, &count) || count != 42) return 1;
+    if (platform_cpu_max_parse("1 1", NULL)) return 2;
+    if (platform_build_jobs_arg(NULL)) return 3;
+#ifdef _WIN32
+    if (GetLastError() != ERROR_INVALID_PARAMETER) return 4;
+#else
+    if (errno != EINVAL) return 4;
+#endif
+    if (platform_cpu_max_parse("", &count) || count != 42) return 5;
+    return 0;
+}
+
 int test_cpu_topology(void)
 {
-    int failures = 0;
+    int failures = cpt_argument_bounds();
 
     /* The affinity seam first: the pin_thread checks further down leave this
      * thread bound to domain 0, and these assertions own the mask while they

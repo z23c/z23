@@ -4,6 +4,7 @@
  * public fail-closed wrapper. Diagnostic only; never an authorization input. */
 #include "platform/current_identity.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -77,8 +78,14 @@ static bool platform_current_identity_native(char *out, size_t out_size)
 
 bool platform_current_identity(char *out, size_t out_size)
 {
-    if (!out || out_size == 0)
+    if (!out || out_size == 0) {
+#if defined(_WIN32)
+        SetLastError(ERROR_INVALID_PARAMETER);
+#else
+        errno = EINVAL;
+#endif
         return false;
+    }
     out[0] = '\0';
     if (!platform_current_identity_native(out, out_size)) {
         out[0] = '\0';

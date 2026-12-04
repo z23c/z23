@@ -12,6 +12,10 @@
 #include "config/boot_mempool_limits.h"
 #include "config/boot_refusal_reports.h"
 #include "platform/current_identity.h"
+#include "platform/dlopen_pin.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "util/util.h"
 
 #include <errno.h>
@@ -23,14 +27,88 @@
 #include <unistd.h>
 #endif
 
-static int current_identity_boundary_probe(void)
+#ifdef _WIN32
+#define ID_RESET_ERROR() SetLastError(ERROR_SUCCESS)
+#define ID_INVALID_ERROR() (GetLastError() == ERROR_INVALID_PARAMETER)
+#else
+#define ID_RESET_ERROR() (errno = 0)
+#define ID_INVALID_ERROR() (errno == EINVAL)
+#endif
+
+static int pin_argument_probe(void)
+{
+    char path[8] = "keep";
+    ID_RESET_ERROR();
+    if (platform_dlopen_pin_path(0, NULL, NULL, 8)) return 1;
+    if (!ID_INVALID_ERROR()) return 2;
+    ID_RESET_ERROR();
+    if (platform_dlopen_pin_path(0, NULL, path, 0)) return 3;
+    if (!ID_INVALID_ERROR() || strcmp(path, "keep")) return 4;
+    ID_RESET_ERROR();
+    if (platform_dlopen_pin_path(-1, NULL, path, sizeof path)) return 5;
+    if (!ID_INVALID_ERROR()) return 6;
+#if defined(__APPLE__)
+    ID_RESET_ERROR();
+    if (platform_dlopen_pin_path(0, "", path, sizeof path)) return 7;
+    if (!ID_INVALID_ERROR() || path[0]) return 8;
+#endif
+    return 0;
+}
+
+#if defined(__APPLE__)
+static bool pin_copy_matches(const char *path)
+{
+    FILE *copy = fopen(path, "rb");
+    if (!copy) return false;
+    char bytes[32] = {0};
+    bool ok = fgets(bytes, sizeof bytes, copy) != NULL;
+    fclose(copy);
+    return ok && !strcmp(bytes, "pinned bytes");
+}
+#endif
+
+static int pin_copy_boundary_probe(void)
+{
+#if defined(__APPLE__)
+    FILE *source = tmpfile();
+    if (!source) return 1;
+    char path[1024] = {0};
+    const char *hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    bool ok = fputs("pinned bytes", source) >= 0 && fflush(source) == 0;
+    if (ok) ok = platform_dlopen_pin_path(fileno(source), hash, path, sizeof path);
+    if (ok) ok = pin_copy_matches(path);
+    if (path[0]) platform_dlopen_pin_path_cleanup(path);
+    char tiny = 'x';
+    bool refused = !platform_dlopen_pin_path(fileno(source), hash, &tiny, 1);
+    fclose(source);
+    return ok && refused && tiny == '\0' ? 0 : 2;
+#else
+    return 0;
+#endif
+}
+
+static int identity_invalid_arguments(void)
 {
     char untouched = 'x';
+    ID_RESET_ERROR();
     if (platform_current_identity(NULL, 16))
         return 1;
+    if (!ID_INVALID_ERROR()) return 8;
+    ID_RESET_ERROR();
     if (platform_current_identity(&untouched, 0) || untouched != 'x')
         return 2;
 
+#ifdef _WIN32
+    if (GetLastError() != ERROR_INVALID_PARAMETER) return 7;
+#else
+    if (errno != EINVAL) return 7;
+#endif
+    return 0;
+}
+
+static int current_identity_boundary_probe(void)
+{
+    if (identity_invalid_arguments()) return 9;
     char identity[192];
     if (!platform_current_identity(identity, sizeof(identity)))
         return 3;
@@ -237,6 +315,8 @@ static int boot_signal_handler_install_refusal_probe(void)
 int test_boot_refusal_identity(void)
 {
     int failures = 0;
+    failures += pin_argument_probe();
+    failures += pin_copy_boundary_probe();
     int rc = current_identity_boundary_probe();
     printf("current_identity: size boundaries fail closed with empty output... ");
     if (rc == 0) {

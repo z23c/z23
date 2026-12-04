@@ -15,6 +15,7 @@
 
 #include "platform/os_proc.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,9 @@ uint32_t platform_logical_cpu_count(void)
 
 uint32_t platform_logical_cpu_count(void)
 {
-    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    long count;
+    do { errno = 0; count = sysconf(_SC_NPROCESSORS_ONLN); }
+    while (count < 0 && errno == EINTR);
     if (count < 1) return UINT32_C(1);
     if ((unsigned long)count > UINT32_MAX) return UINT32_MAX;
     return (uint32_t)count;
@@ -100,10 +103,37 @@ static bool cpu_max_digits(const char **p, uint64_t *out)
     return true;
 }
 
+static bool cpu_text_arguments(const char *text, const uint32_t *out)
+{
+    if (text && text[0] && out) return true;
+#if defined(_WIN32)
+    SetLastError(ERROR_INVALID_PARAMETER);
+#else
+    errno = EINVAL;
+#endif
+    return false;
+}
+
+static bool cpu_walk_arguments(const char *leaf, const char *root)
+{
+    if (leaf && root && leaf[0] && root[0]) return true;
+#if defined(_WIN32)
+    SetLastError(ERROR_INVALID_PARAMETER);
+#else
+    errno = EINVAL;
+#endif
+    return false;
+}
+
+static bool cpu_max_end(char c)
+{
+    return c == '\0' || c == '\n' || c == ' ';
+}
+
 /* "<quota> <period>" from a cgroup v2 cpu.max: whole CPUs, rounded up. */
 bool platform_cpu_max_parse(const char *text, uint32_t *cpus_out)
 {
-    if (!text || !cpus_out) return false;
+    if (!cpu_text_arguments(text, cpus_out)) return false;
     uint64_t quota = 0;
     uint64_t period = 0;
     const char *p = text;
@@ -111,7 +141,7 @@ bool platform_cpu_max_parse(const char *text, uint32_t *cpus_out)
     while (*p == ' ') p++;
     if (!cpu_max_digits(&p, &period)) return false;
     if (quota == 0 || period == 0) return false;
-    if (*p != '\0' && *p != '\n' && *p != ' ') return false;
+    if (!cpu_max_end(*p)) return false;
     uint64_t cpus = quota / period + (quota % period != 0 ? 1 : 0);
     if (cpus > UINT32_MAX) return false;
     *cpus_out = (uint32_t)cpus;
@@ -128,7 +158,8 @@ static uint32_t cpu_quota_at(const char *dir)
 {
     char path[640];
     char text[128];
-    if (snprintf(path, sizeof path, "%s/cpu.max", dir) >= (int)sizeof path)
+    int written = snprintf(path, sizeof path, "%s/cpu.max", dir);
+    if (written < 0 || (size_t)written >= sizeof path)
         return UINT32_MAX;
     FILE *f = fopen(path, "r");
     if (!f) return UINT32_MAX;
@@ -144,7 +175,9 @@ static uint32_t cpu_quota_at(const char *dir)
 static uint32_t cpu_quota_walk(const char *leaf, const char *root)
 {
     char dir[512];
-    if (!leaf || !root || snprintf(dir, sizeof dir, "%s", leaf) >= (int)sizeof dir)
+    if (!cpu_walk_arguments(leaf, root)) return UINT32_MAX;
+    int written = snprintf(dir, sizeof dir, "%s", leaf);
+    if (written < 0 || (size_t)written >= sizeof dir)
         return UINT32_MAX;
     uint32_t best = UINT32_MAX;
     for (;;) {
@@ -169,6 +202,7 @@ static uint32_t cpu_quota_limit(void)
 
 uint32_t platform_cpu_quota_walk(const char *leaf_dir, const char *root_dir)
 {
+    if (!cpu_walk_arguments(leaf_dir, root_dir)) return UINT32_MAX;
 #if defined(__linux__)
     return cpu_quota_walk(leaf_dir, root_dir);
 #else
@@ -195,7 +229,8 @@ static bool cgroup_read_u64(const char *dir, const char *name, uint64_t *out)
 {
     char path[640];
     char text[64];
-    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path)
+    int written = snprintf(path, sizeof path, "%s/%s", dir, name);
+    if (written < 0 || (size_t)written >= sizeof path)
         return false;
     FILE *f = fopen(path, "r");
     if (!f) return false;
@@ -220,7 +255,8 @@ static uint64_t cgroup_inactive_file(const char *dir)
 {
     char path[640];
     char line[128];
-    if (snprintf(path, sizeof path, "%s/memory.stat", dir) >= (int)sizeof path)
+    int written = snprintf(path, sizeof path, "%s/memory.stat", dir);
+    if (written < 0 || (size_t)written >= sizeof path)
         return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -253,10 +289,11 @@ static int64_t cgroup_headroom_at(const char *dir)
 int64_t platform_cgroup_memory_headroom_walk(const char *leaf_dir,
                                              const char *root_dir)
 {
+    if (!cpu_walk_arguments(leaf_dir, root_dir)) return -1;
 #if defined(__linux__)
     char dir[512];
-    if (!leaf_dir || !root_dir ||
-        snprintf(dir, sizeof dir, "%s", leaf_dir) >= (int)sizeof dir)
+    int written = snprintf(dir, sizeof dir, "%s", leaf_dir);
+    if (written < 0 || (size_t)written >= sizeof dir)
         return -1;
     int64_t best = -1;
     for (;;) {
@@ -423,6 +460,15 @@ uint32_t platform_build_job_cap(uint32_t jobs, const char *limit)
 
 bool platform_build_jobs_arg(char out[16])
 {
+    if (!out) {
+#if defined(_WIN32)
+        SetLastError(ERROR_INVALID_PARAMETER);
+#else
+        errno = EINVAL;
+#endif
+        return false;
+    }
+    out[0] = '\0';
     uint32_t jobs = platform_build_job_count(platform_available_cpu_count(),
                                              platform_build_memory_budget_bytes());
     jobs = platform_build_job_cap(jobs, getenv("ZCL_BUILD_MAX_JOBS"));

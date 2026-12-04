@@ -5,6 +5,10 @@
 #include "test/test_core.h"
 #include "platform/exec_tier.h"
 
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -372,6 +376,16 @@ static int et_names_and_format(void)
     ET_CHECK("format 1-byte buffer", !exec_tier_format(&d, buf, 1));
     ET_CHECK("format zero buffer", !exec_tier_format(&d, buf, 0));
     ET_CHECK("format NULL decision", !exec_tier_format(NULL, buf, sizeof buf));
+    ET_CHECK("format NULL output", !exec_tier_format(&d, NULL, sizeof buf));
+#ifdef _WIN32
+    ET_CHECK("format invalid error", GetLastError() == ERROR_INVALID_PARAMETER);
+#else
+    ET_CHECK("format invalid error", errno == EINVAL);
+#endif
+    buf[0] = 'x';
+    ET_CHECK("format zero untouched", !exec_tier_format(&d, buf, 0) && buf[0] == 'x');
+    ET_CHECK("format short empty", !exec_tier_format(&d, buf, 1) && buf[0] == '\0');
+
     return failures;
 }
 

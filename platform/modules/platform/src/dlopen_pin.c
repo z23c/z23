@@ -12,7 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #if defined(__APPLE__) && !defined(_WIN32)
 #include <stdatomic.h>
@@ -27,7 +31,10 @@ static bool copy_fd_to_fd(int src_fd, int dst_fd)
 {
     unsigned char buffer[64 * 1024];
 
-    if (lseek(src_fd, 0, SEEK_SET) < 0)
+    off_t offset;
+    do { offset = lseek(src_fd, 0, SEEK_SET); }
+    while (offset < 0 && errno == EINTR);
+    if (offset < 0)
         return false;
 
     for (;;) {
@@ -49,6 +56,7 @@ static bool copy_fd_to_fd(int src_fd, int dst_fd)
                     continue;
                 return false;
             }
+            if (w == 0) { errno = EIO; return false; }
             written += (size_t)w;
         }
     }
@@ -67,12 +75,34 @@ static bool macos_temp_base(char *out, size_t out_size)
     return written > 0 && (size_t)written < out_size;
 }
 
+static int pin_create_file(const char *path)
+{
+    int fd;
+    do { fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); }
+    while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static bool pin_copy_and_sync(int src, int dst)
+{
+    bool ok = copy_fd_to_fd(src, dst);
+    int error = errno;
+    int synced;
+    do { synced = fsync(dst); } while (synced < 0 && errno == EINTR);
+    if (ok && synced != 0) { ok = false; error = errno; }
+    close(dst);
+    if (!ok) errno = error;
+    return ok;
+}
+
 static bool platform_dlopen_pin_path_apple(int fd,
                                            const char *artifact_sha256,
                                            char *path, size_t path_size)
 {
-    if (!artifact_sha256 || !artifact_sha256[0])
+    if (!artifact_sha256 || !artifact_sha256[0]) {
+        errno = EINVAL;
         return false;
+    }
 
     char base[256];
     if (!macos_temp_base(base, sizeof(base)))
@@ -95,8 +125,7 @@ static bool platform_dlopen_pin_path_apple(int fd,
             return false;
         }
 
-        int out_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                          0600);
+        int out_fd = pin_create_file(path);
         if (out_fd < 0) {
             if (errno == EEXIST)
                 continue;
@@ -104,13 +133,11 @@ static bool platform_dlopen_pin_path_apple(int fd,
             return false;
         }
 
-        bool ok = copy_fd_to_fd(fd, out_fd);
-        if (fsync(out_fd) != 0)
-            ok = false;
-        close(out_fd);
-
+        bool ok = pin_copy_and_sync(fd, out_fd);
         if (!ok) {
+            int error = errno;
             unlink(path);
+            errno = error;
             path[0] = '\0';
             return false;
         }
@@ -126,8 +153,14 @@ static bool platform_dlopen_pin_path_apple(int fd,
 bool platform_dlopen_pin_path(int fd, const char *artifact_sha256,
                               char *path, size_t path_size)
 {
-    if (fd < 0 || !path || path_size == 0)
+    if (fd < 0 || !path || path_size == 0) {
+#if defined(_WIN32)
+        SetLastError(ERROR_INVALID_PARAMETER);
+#else
+        errno = EINVAL;
+#endif
         return false;
+    }
     path[0] = '\0';
 
 #if defined(__linux__) && !defined(_WIN32)

@@ -6,6 +6,10 @@
 #include "base/log_macros.h"
 
 #include <stdio.h>
+#include <errno.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #if defined(__linux__)
 #include <errno.h>
 #include <fcntl.h>
@@ -128,10 +132,13 @@ struct exec_tier_decision exec_tier_select(const struct exec_tier_facts *f)
  * content refuses. */
 static bool yama_allows_traceme(void)
 {
-    int fd = open(YAMA_PTRACE_SCOPE_PATH, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(YAMA_PTRACE_SCOPE_PATH, O_RDONLY | O_CLOEXEC); }
+    while (fd < 0 && errno == EINTR);
     if (fd < 0) return errno == ENOENT;
     char buf[8];
-    ssize_t n = read(fd, buf, sizeof buf);
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n < 1 || n > 2) return false;
     if (n == 2 && buf[1] != '\n') return false;
@@ -187,7 +194,14 @@ struct exec_tier_facts exec_tier_host_facts(void)
 
 bool exec_tier_format(const struct exec_tier_decision *d, char *out, size_t n)
 {
-    if (!d || !out || n == 0) LOG_FAIL("exec_tier", "format: null argument");
+    if (!d || !out || n == 0) {
+#if defined(_WIN32)
+        SetLastError(ERROR_INVALID_PARAMETER);
+#else
+        errno = EINVAL;
+#endif
+        return false;
+    }
     int w = snprintf(out, n, "tier=%s native=%s hwvirt=%s emulator=%s exec_confirm=%s",
                      exec_tier_name(d->tier), exec_tier_reject_name(d->native),
                      exec_tier_reject_name(d->hwvirt),
