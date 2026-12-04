@@ -7,7 +7,8 @@
  *
  * Runs each gate's command from the compiled table gate_commands.def (a gate
  * absent there asks gates.def) with fork/execvp and no shell, up to --jobs at
- * a time, and prints the PASS/FAIL verdict lines, `lint timing` table and FAIL
+ * a time, the long poles first (the list and its dispatch are run_drive.c's),
+ * and prints the PASS/FAIL verdict lines, `lint timing` table and FAIL
  * logs the land queue and fleet readers parse. A changed-path scope
  * (--changed-files, or --base derived from the worktree) reaches only gates
  * the table marks per-file-deterministic (LINT_ROW_FILES) whose own source
@@ -15,12 +16,15 @@
  * whole-tree. Env: ZCL_LINT_JOBS,
  * ZCL_LINT_BUDGET_SEC, ZCL_LINT_TIMING_DIR, ZCL_LINT_VERBOSE,
  * ZCL_LINT_INVENTORY_TOOL, ZCL_HOST_JOBS (nested sweep worker counts).
- * Exit: 0 every gate passed, 1 a gate failed (all still run), 2 misuse.
+ * Exit: 0 every gate passed, 1 a gate failed (all still run) or the
+ * inventory pregeneration failed, 2 misuse.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,10 +43,9 @@ static struct lr_table g_table;
 static const char k_serial_pro[] = " check-git-hooks-installed check-build-epoch-integrity ";
 /* Indexed readers need a stable depfile set after the build-producing gates. */
 static const char k_serial_epi[] = " check-codeindex-coverage check-cookbook check-hotswap-candidates-ledger ";
-static const char k_poles[] =
-    " check-windows-cross-syntax check-standalone-tools-link check-clang-portability"
-    " check-vcs-no-sha1 check-windows-acceptance check-outparam-init-before-return"
-    " check-vendor-provenance check-zcc-cache check-windows-platform-seam ";
+/* The long-pole list is the scheduler's: the lint_run tests link the driver
+ * without this file and prove that order there. */
+extern const char lr_poles[];
 
 static const char *g_run_changed;
 static char g_run_diff[8192];
@@ -131,6 +134,41 @@ static void setup_env(char *const *gates, int n, const char *bin_dir)
     (void)setenv("ZCL_LINT_BIN_DIR", bin_dir, 1);
 }
 
+/* Run PLAN with the driver's stdout parked, so the generator's own stdout
+ * lands on stderr beside its diagnostics and can never pass for a verdict
+ * line. A stdout that cannot be parked or put back fails the run: the
+ * generator then does not start, or its own status is kept. */
+static int run_parked(const struct lr_plan *plan)
+{
+    int rc;
+    (void)fflush(NULL);
+    /* With stderr closed the parked copy would take its descriptor, and the
+     * generator's stdout would stay on the driver's own. stderr cannot say
+     * so, so stdout does: nothing else is printed on it from here on. */
+    if (fcntl(STDERR_FILENO, F_GETFD) < 0) {
+        (void)fputs("z23-lint run: cannot park stdout for inventory generation: "
+                    "stderr is closed\n", stdout);
+        return 1;
+    }
+    int saved = dup(STDOUT_FILENO);
+    if (saved < 0) {
+        (void)fprintf(stderr, "z23-lint run: cannot park stdout for inventory generation: %s\n",
+                      strerror(errno));
+        return 1;
+    }
+    rc = dup2(STDERR_FILENO, STDOUT_FILENO) < 0 ? -1 : lr_run_plan(plan);
+    if (rc < 0)
+        (void)fprintf(stderr, "z23-lint run: cannot send inventory generation stdout to stderr: %s\n",
+                      strerror(errno));
+    if (dup2(saved, STDOUT_FILENO) < 0) {
+        (void)fprintf(stderr, "z23-lint run: cannot put stdout back after inventory generation: %s\n",
+                      strerror(errno));
+        rc = rc < 0 ? rc : 1;
+    }
+    (void)close(saved);
+    return rc < 0 ? 1 : rc;
+}
+
 /* Generate the capability inventory once before concurrent readers. */
 static int pregen_inventory(const char *tool, char *const *gates, int n)
 {
@@ -147,15 +185,12 @@ static int pregen_inventory(const char *tool, char *const *gates, int n)
     } else {
         (void)snprintf(cmd, sizeof cmd, "make -s --no-print-directory docs-capability-inventory");
     }
-    if (lr_parse_command(cmd, NULL, &plan, err, sizeof err) != 0)
+    if (lr_parse_command(cmd, NULL, &plan, err, sizeof err) != 0) {
+        (void)fprintf(stderr, "z23-lint run: cannot generate the capability inventory (%s): %s\n",
+                      cmd, err);
         return 1;
-    (void)fflush(NULL);
-    int saved = dup(STDOUT_FILENO);
-    (void)dup2(STDERR_FILENO, STDOUT_FILENO);
-    int rc = lr_run_plan(&plan);
-    (void)dup2(saved, STDOUT_FILENO);
-    (void)close(saved);
-    return rc;
+    }
+    return run_parked(&plan);
 }
 
 /* Table gates absent from this run are named (non-fatal). */
@@ -273,9 +308,13 @@ static int parse_one(struct run_args *a, int argc, char **argv, int *i)
     else if (strcmp(argv[*i], "--print-command") == 0 && *i + 1 < argc) {
         a->print_gate = argv[++*i];
         a->mode = 2;
-    } else if (strncmp(argv[*i], "check-", 6) == 0 && a->n < LR_MAX_GATES)
+    } else if (strncmp(argv[*i], "check-", 6) == 0) {
+        if (a->n >= LR_MAX_GATES) {
+            (void)fprintf(stderr, "z23-lint run: too many gates (at most %d)\n", LR_MAX_GATES);
+            return 2;
+        }
         a->gates[a->n++] = argv[*i];
-    else {
+    } else {
         (void)fprintf(stderr, "z23-lint run: unknown argument '%s'\n", argv[*i]);
         return 2;
     }
@@ -307,22 +346,52 @@ static const char *run_scope(const struct run_args *a)
     return NULL;
 }
 
+/* Room for the artifact directory. The report appends "/last-run.json.<pid>.tmp"
+ * to it inside its own LR_PATH buffers, so it cannot use a whole LR_PATH. */
+enum { STATE_MAX = LR_PATH - 32 };
+
+/* COPY takes SRC under FORMAT (its one %s), or names NAME as longer than
+ * COPY has room for: 0 taken, 2 refused. A path that was cut would put a
+ * run's artifacts, or a gate's rewritten command, somewhere else than was
+ * asked. */
+static int copy_under(char *copy, size_t cap, const char *src, const char *format,
+                      const char *name)
+{
+    int n = snprintf(copy, cap, format, src);
+    if (n >= 0 && (size_t)n < cap)
+        return 0;
+    (void)fprintf(stderr, "z23-lint run: %s is longer than %d characters\n",
+                  name, (int)cap + 1 - (int)strlen(format));
+    return 2;
+}
+
+/* The artifact directory: ZCL_LINT_TIMING_DIR, else .cache/lint-timing under
+ * the checkout. 0, or 2 after naming the one that does not fit. */
+static int timing_dir(const char *cwd, char *state, size_t cap)
+{
+    const char *dir = getenv("ZCL_LINT_TIMING_DIR");
+    if (dir && *dir)
+        return copy_under(state, cap, dir, "%s", "ZCL_LINT_TIMING_DIR");
+    return copy_under(state, cap, cwd, "%s/.cache/lint-timing", "the checkout path");
+}
+
 static int start_run(const struct run_args *a)
 {
-    char state[PATH_MAX + 32], lint_bin[LR_PATH], cwd[PATH_MAX];
-    const char *dir = getenv("ZCL_LINT_TIMING_DIR");
+    char state[STATE_MAX + 1], lint_bin[LR_PATH], cwd[PATH_MAX];
     struct lr_opts o;
     const char *inv = getenv("ZCL_LINT_INVENTORY_TOOL");
     char inv_copy[LR_PATH] = "";
-    if (!getcwd(cwd, sizeof cwd))
+    if (!getcwd(cwd, sizeof cwd)) {
+        (void)fprintf(stderr, "z23-lint run: cannot read the checkout path: %s\n",
+                      strerror(errno));
         return 2;
-    if (inv)
-        (void)snprintf(inv_copy, sizeof inv_copy, "%s", inv);
+    }
+    if (inv && copy_under(inv_copy, sizeof inv_copy, inv, "%s", "ZCL_LINT_INVENTORY_TOOL") != 0)
+        return 2;
     (void)unsetenv("ZCL_LINT_INVENTORY_TOOL");
-    (void)snprintf(state, sizeof state, "%s", dir && *dir ? dir : "");
-    if (!*state)
-        (void)snprintf(state, sizeof state, "%s/.cache/lint-timing", cwd);
-    (void)snprintf(lint_bin, sizeof lint_bin, "%s/z23-lint", a->bin_dir);
+    if (timing_dir(cwd, state, sizeof state) != 0
+        || copy_under(lint_bin, sizeof lint_bin, a->bin_dir, "%s/z23-lint", "--bin-dir") != 0)
+        return 2;
     g_run_changed = run_scope(a);
     g_run_diff_ok = 0;
     g_run_diff[0] = '\0';
@@ -336,7 +405,7 @@ static int start_run(const struct run_args *a)
                           env_int(getenv("ZCL_LINT_BUDGET_SEC"), DEFAULT_BUDGET),
                           getenv("ZCL_LINT_VERBOSE") && !strcmp(getenv("ZCL_LINT_VERBOSE"), "1"),
                           stdout, stderr, resolve_with_changed, &g_table,
-                          k_serial_pro, k_serial_epi, k_poles };
+                          k_serial_pro, k_serial_epi, lr_poles };
     setup_env(a->gates, a->n, a->bin_dir);
     note_unrequested(a->gates, a->n);
     if (lr_inventory_prerequisite(inv_copy, a->bin_dir, a->gates, a->n))

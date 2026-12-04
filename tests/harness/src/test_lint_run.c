@@ -7,7 +7,11 @@
  *          serial and long-pole ordering, and the artifacts it leaves.
  *          check-core-seal's pipe reaches EOF and keeps core_seal's rc.
  * Vendor dispatch uses the real table with fixture programs; the actual
- * vendor gates and Make wiring are not exercised here. */
+ * vendor gates and Make wiring are not exercised here.
+ * The production long-pole list (lr_poles) goes through the real scheduler
+ * on recording commands: list order beats argv order, and a worker per pole
+ * has every pole running at t=0. The real binary refuses a path it cannot
+ * hold whole, and an inventory pregeneration whose stdout it cannot park. */
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -245,16 +249,16 @@ struct lrun_cfg {
     const char *pro, *epi, *poles;
 };
 
-/* Run GATES under the fixture resolver; capture both streams. */
-static int lrun_go_prereq(struct lrun_fx *fx, const struct lrun_cfg *c, char *const *gates,
-                   int n, char *out, char *err, size_t cap, const char *prereq)
+/* Run GATES, each resolved through RESOLVE, under CFG; capture both streams. */
+static int lrun_go_resolving(struct lrun_fx *fx, lr_resolve_fn resolve, const struct lrun_cfg *c,
+                   char *const *gates, int n, char *out, char *err, size_t cap, const char *prereq)
 {
     char state[PATH_MAX + 16];
     FILE *fo = tmpfile(), *fe = tmpfile();
     int rc;
     size_t k;
     (void)snprintf(state, sizeof state, "%s/state", fx->root);
-    struct lr_opts o = { c->jobs, state, NULL, NULL, 75, false, fo, fe, lrun_resolve, fx,
+    struct lr_opts o = { c->jobs, state, NULL, NULL, 75, false, fo, fe, resolve, fx,
                          c->pro, c->epi, c->poles };
     rc = lr_execute_with_prerequisite(&o, gates, n, prereq);
     rewind(fo);
@@ -267,6 +271,11 @@ static int lrun_go_prereq(struct lrun_fx *fx, const struct lrun_cfg *c, char *co
     (void)fclose(fe);
     return rc;
 }
+
+/* Run GATES under the fixture resolver; capture both streams. */
+static int lrun_go_prereq(struct lrun_fx *fx, const struct lrun_cfg *c, char *const *gates,
+                          int n, char *out, char *err, size_t cap, const char *prereq)
+{ return lrun_go_resolving(fx, lrun_resolve, c, gates, n, out, err, cap, prereq); }
 static int lrun_go(struct lrun_fx *fx, const struct lrun_cfg *c, char *const *gates,
                    int n, char *out, char *err, size_t cap)
 { return lrun_go_prereq(fx, c, gates, n, out, err, cap, NULL); }
@@ -684,6 +693,431 @@ static int test_lrun_order(void)
     return failures;
 }
 
+/* ── the production schedule ─────────────────────────────────────────────
+ * `z23-lint run` orders its pool by lr_poles (run_drive.c). The harness
+ * links the driver but not run_main.c, so the cases below drive the real
+ * list through the real scheduler on recording commands. */
+
+extern const char lr_poles[];
+
+enum { LRUN_POLES_MAX = 64 };
+
+/* lr_poles split once into its names, in list order; *N is their count. */
+static const char *const *lrun_pole_names(int *n)
+{
+    static const char *names[LRUN_POLES_MAX];
+    static char list[4096];
+    static int count = -1;
+    if (count < 0) {
+        char *save = NULL;
+        count = 0;
+        if ((size_t)snprintf(list, sizeof list, "%s", lr_poles) < sizeof list) {
+            for (char *t = strtok_r(list, " \t\n", &save); t && count < LRUN_POLES_MAX;
+                 t = strtok_r(NULL, " \t\n", &save))
+                names[count++] = t;
+        }
+    }
+    *n = count;
+    return names;
+}
+
+/* Lines of OUT that open with PREFIX. */
+static int lrun_lines_with(const char *out, const char *prefix)
+{
+    int count = 0;
+    for (const char *s = out; s; ) {
+        const char *eol = strchr(s, '\n');
+        count += strncmp(s, prefix, strlen(prefix)) == 0;
+        s = eol ? eol + 1 : NULL;
+    }
+    return count;
+}
+
+/* Verdict lines on a driver's stdout: a run that reached its pool prints them. */
+static int lrun_verdicts(const char *out)
+{
+    return lrun_lines_with(out, "PASS ") + lrun_lines_with(out, "FAIL ");
+}
+
+/* A production pole appends its own name to <root>/order, so one --jobs 1
+ * run records the dispatch order. Any other gate stays on the fixture
+ * resolver. */
+static int lrun_pole_resolve(void *ctx, const char *gate, char *cmd, size_t cap)
+{
+    int n;
+    const char *const *poles = lrun_pole_names(&n);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(poles[i], gate) == 0)
+            return snprintf(cmd, cap, "sh -c 'echo %s >> %s/order'", gate,
+                            ((const struct lrun_fx *)ctx)->root) < 0;
+    }
+    return lrun_resolve(ctx, gate, cmd, cap);
+}
+
+/* Every measured long gate marks <root>/up and then waits, boundedly, until
+ * all of them are running at once: it passes only when the pool had a
+ * worker free for every one of them at the same moment. A fast gate holds
+ * its worker on the same mark, so it cannot finish early and hand the
+ * worker to a long gate the pool had left waiting. */
+#define LRUN_WAIT "i=0; while [ $(ls $d | wc -l) -lt %d ] && [ $i -lt 200 ]; " \
+    "do sleep 0.1; i=$((i+1)); done; [ $(ls $d | wc -l) -eq %d ]"
+#define LRUN_UP "sh -c 'd=%s/up; touch $d/%s; " LRUN_WAIT "'"
+#define LRUN_HOLD "sh -c 'd=%s/up; " LRUN_WAIT " && echo %s >> %s/order'"
+
+/* The sixteen gates land proof 60267035 measured slowest, longest first:
+ * written out so the t=0 case does not lean on the list it is judging. */
+static const char *const lrun_measured[] = {
+    "check-vcs-no-sha1", "check-vendor-provenance", "check-windows-cross-syntax",
+    "check-z23-release-install", "check-clang-portability", "check-windows-acceptance",
+    "check-shell-host-assumptions", "check-host-gc-selftest", "check-standalone-tools-link",
+    "check-tor-provenance", "check-object-reproducible", "check-ship-remote-transaction",
+    "check-retrieval-historical-evidence", "check-riscv64-universal", "check-doc-claims",
+    "check-dev-linker-threads",
+};
+enum { LRUN_MEASURED_N = sizeof lrun_measured / sizeof lrun_measured[0] };
+
+static bool lrun_is_measured(const char *gate)
+{
+    for (int i = 0; i < LRUN_MEASURED_N; i++) {
+        if (strcmp(lrun_measured[i], gate) == 0)
+            return true;
+    }
+    return false;
+}
+
+static int lrun_t0_resolve(void *ctx, const char *gate, char *cmd, size_t cap)
+{
+    const struct lrun_fx *fx = ctx;
+    if (lrun_is_measured(gate))
+        return snprintf(cmd, cap, LRUN_UP, fx->root, gate, LRUN_MEASURED_N, LRUN_MEASURED_N) < 0;
+    if (strncmp(gate, "check-fx-ord-", 13) == 0)
+        return snprintf(cmd, cap, LRUN_HOLD, fx->root, LRUN_MEASURED_N, LRUN_MEASURED_N,
+                        gate + 13, fx->root) < 0;
+    return lrun_pole_resolve(ctx, gate, cmd, cap);
+}
+
+struct lrun_trace {
+    int rc, n, passed;
+    char order[8192];
+};
+
+/* One run of GATES through the production list, RESOLVE at JOBS workers:
+ * its exit status, its PASS lines and the order it dispatched in. */
+static void lrun_trace_run(struct lrun_fx *fx, lr_resolve_fn resolve, int jobs,
+                           char *const *gates, int n, struct lrun_trace *t)
+{
+    static char out[1 << 15], err[1 << 15];
+    char p[PATH_MAX + 16];
+    struct lrun_cfg c = { jobs, "", "", lr_poles };
+    t->n = n;
+    t->order[0] = '\0';
+    t->rc = lrun_go_resolving(fx, resolve, &c, gates, n, out, err, sizeof out, NULL);
+    t->passed = lrun_lines_with(out, "PASS ");
+    (void)snprintf(p, sizeof p, "%s/order", fx->root);
+    (void)lrun_read(p, t->order, sizeof t->order);
+}
+
+/* argv: a fast gate that is no pole, every production pole from last to
+ * first (the longest one last of all), then one more fast gate. */
+static int lrun_late_argv(char **gates)
+{
+    int np, n = 0;
+    const char *const *poles = lrun_pole_names(&np);
+    gates[n++] = (char *)"check-fx-ord-zfirst";
+    for (int i = np - 1; i >= 0; i--)
+        gates[n++] = (char *)poles[i];
+    gates[n++] = (char *)"check-fx-ord-zlast";
+    return n;
+}
+
+/* The measured order of land proof 60267035: the pin the production list is
+ * kept to. Re-rank the list and this pin together. */
+#define LRUN_POLE_ORDER \
+    "check-vcs-no-sha1\ncheck-vendor-provenance\ncheck-windows-cross-syntax\n" \
+    "check-z23-release-install\ncheck-clang-portability\ncheck-windows-acceptance\n" \
+    "check-shell-host-assumptions\ncheck-host-gc-selftest\ncheck-standalone-tools-link\n" \
+    "check-tor-provenance\ncheck-object-reproducible\ncheck-ship-remote-transaction\n" \
+    "check-retrieval-historical-evidence\ncheck-riscv64-universal\ncheck-doc-claims\n" \
+    "check-dev-linker-threads\ncheck-outparam-init-before-return\ncheck-zcc-cache\n" \
+    "check-windows-platform-seam\n"
+
+static int test_lrun_production_order(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_run: the production long poles dispatch longest-first wherever argv lists them") {
+        struct lrun_fx fx;
+        struct lrun_trace t;
+        char *gates[LRUN_POLES_MAX + 2];
+        int n;
+        ASSERT(lrun_plant(&fx));
+        n = lrun_late_argv(gates);
+        lrun_trace_run(&fx, lrun_pole_resolve, 1, gates, n, &t);
+        (void)test_rm_rf_recursive(fx.root);
+        ASSERT_STR_EQ(t.order, LRUN_POLE_ORDER "zfirst\nzlast\n");
+        ASSERT_EQ(t.n, 21);
+        ASSERT_EQ(t.rc, 0);
+        ASSERT_EQ(t.passed, t.n);
+    } TEST_END
+    return failures;
+}
+
+static int test_lrun_production_t0(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_run: a worker per measured long pole has every one of them running at t=0") {
+        struct lrun_fx fx;
+        struct lrun_trace t;
+        char *gates[LRUN_MEASURED_N + 2];
+        char p[PATH_MAX + 16];
+        int n, markers = 0;
+        ASSERT(lrun_plant(&fx));
+        (void)snprintf(p, sizeof p, "%s/up", fx.root);
+        ASSERT_EQ(mkdir(p, 0700), 0);
+        /* a fast gate first on argv, the long gates from last to first (the
+         * longest one last of all), then one more fast gate */
+        n = 0;
+        gates[n++] = (char *)"check-fx-ord-zfirst";
+        for (int i = LRUN_MEASURED_N - 1; i >= 0; i--)
+            gates[n++] = (char *)lrun_measured[i];
+        gates[n++] = (char *)"check-fx-ord-zlast";
+        /* one worker per long gate: the two fast gates wait for one to end */
+        lrun_trace_run(&fx, lrun_t0_resolve, LRUN_MEASURED_N, gates, n, &t);
+        for (int i = 0; i < LRUN_MEASURED_N; i++) {
+            (void)snprintf(p, sizeof p, "%s/up/%s", fx.root, lrun_measured[i]);
+            markers += access(p, F_OK) == 0;
+        }
+        (void)test_rm_rf_recursive(fx.root);
+        ASSERT_EQ(t.n, 18);
+        ASSERT_EQ(t.rc, 0);
+        ASSERT_EQ(t.passed, t.n);
+        ASSERT_EQ(markers, LRUN_MEASURED_N);
+        /* both fast gates ran, each once. They start together when the long
+         * gates end, so their two lines may land in either order. */
+        ASSERT_EQ(lrun_lines_with(t.order, "zfirst"), 1);
+        ASSERT_EQ(lrun_lines_with(t.order, "zlast"), 1);
+    } TEST_END
+    return failures;
+}
+
+/* DST takes PREFIX and then COUNT copies of FILL, cut short only by CAP. */
+static void lrun_name_of(char *dst, size_t cap, const char *prefix, char fill, int count)
+{
+    size_t at = (size_t)snprintf(dst, cap, "%s", prefix);
+    if (at + (size_t)count >= cap)
+        count = (int)(cap - at - 1);
+    (void)memset(dst + at, fill, (size_t)count);
+    dst[at + (size_t)count] = '\0';
+}
+
+static int test_lrun_pole_list_limits(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_run: a long-pole list is read to its last name and names one gate once") {
+        struct lrun_fx fx;
+        static char list[2048], want[2048], names[24][64];
+        static char huge[LR_NAME + 16], long_gate[LR_NAME + 16];
+        char *gates[24], *one[1], *again[1] = { (char *)"check-fx-ord-a" };
+        char prefix[32], out[8192], err[8192], p[PATH_MAX + 16], order[4096];
+        struct lrun_cfg plain = { 1, "", "", "" };
+        struct lrun_cfg twice = { 1, "", "", " check-fx-ord-p1 check-fx-ord-p1 " };
+        struct lrun_cfg whole, oversized;
+        int rc;
+        ASSERT(lrun_plant(&fx));
+        /* 24 names of 45 bytes: the list outgrows the LR_PATH buffer the
+         * scheduler used to copy it into, so its tail was never ordered. */
+        list[0] = want[0] = '\0';
+        for (int i = 0; i < 24; i++) {
+            (void)snprintf(prefix, sizeof prefix, "check-fx-ord-p%02d-", i);
+            lrun_name_of(names[i], sizeof names[i], prefix, 'a', 28);
+            (void)snprintf(list + strlen(list), sizeof list - strlen(list), " %s", names[i]);
+            (void)snprintf(want + strlen(want), sizeof want - strlen(want), "%s\n", names[i] + 13);
+            gates[23 - i] = names[i];
+        }
+        whole = (struct lrun_cfg){ 1, "", "", list };
+        rc = lrun_go(&fx, &whole, gates, 24, out, err, sizeof out);
+        (void)snprintf(p, sizeof p, "%s/order", fx.root);
+        (void)lrun_read(p, order, sizeof order);
+        (void)test_rm_rf_recursive(fx.root);
+        ASSERT_EQ(rc, 0);
+        ASSERT_STR_EQ(order, want);
+        /* a name twice is refused before anything runs, requested or not */
+        rc = lrun_go(&fx, &twice, again, 1, out, err, sizeof err);
+        ASSERT_EQ(rc, 2);
+        ASSERT(strstr(err, "long-pole list names 'check-fx-ord-p1' twice") != NULL);
+        ASSERT(access(fx.root, F_OK) != 0);
+        /* a pole longer than any gate name could be is refused with that reason */
+        lrun_name_of(huge, sizeof huge, " check-fx-", 'x', LR_NAME);
+        (void)snprintf(huge + strlen(huge), sizeof huge - strlen(huge), " ");
+        oversized = (struct lrun_cfg){ 1, "", "", huge };
+        rc = lrun_go(&fx, &oversized, again, 1, out, err, sizeof err);
+        ASSERT_EQ(rc, 2);
+        ASSERT(strstr(err, "long-pole list names '") != NULL);
+        ASSERT(strstr(err, "', which is longer than a gate name") != NULL);
+        /* so is a requested gate whose name cannot be held whole */
+        lrun_name_of(long_gate, sizeof long_gate, "check-fx-ord-", 'x', LR_NAME);
+        one[0] = long_gate;
+        rc = lrun_go(&fx, &plain, one, 1, out, err, sizeof err);
+        ASSERT_EQ(rc, 2);
+        ASSERT(strstr(err, "gate name '") != NULL);
+        ASSERT(strstr(err, "' is longer than ") != NULL);
+    } TEST_END
+    return failures;
+}
+
+/* The child of lrun_run_binary; it never returns. DIR is its working
+ * directory (NULL: this one). CLOSED, when above 0, is the standard stream
+ * left closed for the whole run. */
+static void lrun_run_child(const char *dir, char *const *args, char *const *env, int closed,
+                           FILE *fo, FILE *fe)
+{
+    static char bin[PATH_MAX];
+    char *argv[16];
+    size_t n = 0;
+    int ofd = fileno(fo), efd = fileno(fe);
+    if (!realpath("build/bin/z23-lint", bin) || (dir && chdir(dir) != 0) ||
+        dup2(ofd, STDOUT_FILENO) < 0 || dup2(efd, STDERR_FILENO) < 0 ||
+        dup2(STDERR_FILENO, STDIN_FILENO) < 0)
+        _exit(125);
+    (void)close(ofd);
+    (void)close(efd);
+    if (closed > 0)
+        (void)close(closed);
+    for (char *const *e = env; *e; e++)
+        (void)putenv(*e);
+    argv[n++] = (char *)"z23-lint";
+    argv[n++] = (char *)"run";
+    for (char *const *a = args; *a && n < 15; a++)
+        argv[n++] = *a;
+    argv[n] = NULL;
+    execv(bin, argv);
+    _exit(127);
+}
+
+/* The real `z23-lint run ARGS` (NULL-terminated) from DIR, with ENV (a
+ * NULL-terminated NAME=value list) in place and both streams captured.
+ * CLOSED names a standard stream to leave closed (STDOUT_FILENO or
+ * STDERR_FILENO; 0 for none). The exit status, or -1 when the binary could
+ * not be run; *OUT and *ERR belong to the next call. */
+static int lrun_run_binary(const char *dir, char *const *args, char *const *env, int closed,
+                           const char **out, const char **err)
+{
+    static char captured[2][1 << 16];
+    FILE *stream[2] = { tmpfile(), tmpfile() };
+    int status = 0;
+    pid_t pid, got = 0;
+    if (!stream[0] || !stream[1]) {
+        if (stream[0]) (void)fclose(stream[0]);
+        if (stream[1]) (void)fclose(stream[1]);
+        return -1;
+    }
+    (void)fflush(NULL);
+    pid = fork();
+    if (pid == 0)
+        lrun_run_child(dir, args, env, closed, stream[0], stream[1]);
+    if (pid > 0)
+        do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+    for (int i = 0; i < 2; i++) {
+        rewind(stream[i]);
+        size_t k = fread(captured[i], 1, sizeof captured[i] - 1, stream[i]);
+        captured[i][k] = '\0';
+        (void)fclose(stream[i]);
+    }
+    *out = captured[0];
+    *err = captured[1];
+    return got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int test_lrun_run_refuses_long_paths(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_run: z23-lint run refuses a timing dir, bin dir or inventory tool "
+              "it cannot hold whole") {
+        static char timing[PATH_MAX * 2], tool[LR_PATH * 2], arg[LR_PATH * 2];
+        char *only[] = { (char *)"check-fx-never-runs", NULL };
+        char *with_arg[] = { arg, (char *)"check-fx-never-runs", NULL };
+        char *timing_env[] = { timing, (char *)"ZCL_LINT_INVENTORY_TOOL=", NULL };
+        char *tool_env[] = { tool, (char *)"ZCL_LINT_TIMING_DIR=", NULL };
+        char *plain_env[] = { (char *)"ZCL_LINT_TIMING_DIR=", (char *)"ZCL_LINT_INVENTORY_TOOL=", NULL };
+        const char *out = "", *err = "";
+        struct lrun_fx fx;
+        char p[PATH_MAX + 16];
+        int rc;
+        ASSERT(lrun_plant(&fx));
+        lrun_name_of(timing, sizeof timing, "ZCL_LINT_TIMING_DIR=", 't', 6000);
+        lrun_name_of(tool, sizeof tool, "ZCL_LINT_INVENTORY_TOOL=", 'i', 4000);
+        lrun_name_of(arg, sizeof arg, "--bin-dir=", 'b', 4000);
+        rc = lrun_run_binary(fx.root, only, timing_env, 0, &out, &err);
+        ASSERT_EQ(rc, 2);
+        ASSERT(strstr(err, "z23-lint run: ZCL_LINT_TIMING_DIR is longer than") != NULL);
+        ASSERT_EQ(lrun_verdicts(out), 0);
+        rc = lrun_run_binary(fx.root, with_arg, plain_env, 0, &out, &err);
+        ASSERT_EQ(rc, 2);
+        ASSERT(strstr(err, "z23-lint run: --bin-dir is longer than") != NULL);
+        ASSERT_EQ(lrun_verdicts(out), 0);
+        rc = lrun_run_binary(fx.root, only, tool_env, 0, &out, &err);
+        ASSERT_EQ(rc, 2);
+        ASSERT(strstr(err, "z23-lint run: ZCL_LINT_INVENTORY_TOOL is longer than") != NULL);
+        ASSERT_EQ(lrun_verdicts(out), 0);
+        /* a refusal leaves no run behind: not even the default artifact directory */
+        (void)snprintf(p, sizeof p, "%s/.cache", fx.root);
+        ASSERT(access(p, F_OK) != 0);
+        (void)test_rm_rf_recursive(fx.root);
+    } TEST_END
+    return failures;
+}
+
+/* The inventory pregeneration path of the real driver, from an empty
+ * directory: with no inventory tool named it would fall back to `make`,
+ * which there has no makefile to read. CLOSED is the standard stream the
+ * binary runs without (0: none). */
+static int lrun_pregen_run(struct lrun_fx *fx, int closed, const char **out, const char **err)
+{
+    static char state[PATH_MAX + 64];
+    char *env[] = { state, (char *)"ZCL_LINT_INVENTORY_TOOL=", NULL };
+    char *args[] = { (char *)"check-capability-inventory-generated", NULL };
+    (void)snprintf(state, sizeof state, "ZCL_LINT_TIMING_DIR=%s/state", fx->root);
+    return lrun_run_binary(fx->root, args, env, closed, out, err);
+}
+
+static int test_lrun_run_park_failure(void)
+{
+    int failures = 0;
+#if defined(__linux__)
+    TEST_CASE("lint_run: inventory pregeneration fails closed when it cannot park stdout") {
+        struct lrun_fx fx;
+        const char *out = "", *err = "";
+        char p[PATH_MAX + 16];
+        int rc, quiet;
+        /* stdout closed: there is nothing to park */
+        ASSERT(lrun_plant(&fx));
+        rc = lrun_pregen_run(&fx, STDOUT_FILENO, &out, &err);
+        (void)snprintf(p, sizeof p, "%s/state", fx.root);
+        quiet = access(p, F_OK) != 0;
+        (void)test_rm_rf_recursive(fx.root);
+        ASSERT_EQ(rc, 1);
+        ASSERT(strstr(err, "z23-lint run: cannot park stdout") != NULL);
+        ASSERT(strstr(err, "akefile") == NULL);
+        ASSERT(quiet);
+        /* stderr closed: the saved stdout would take its descriptor, and the
+         * generator's output would pass for the driver's own verdict lines */
+        ASSERT(lrun_plant(&fx));
+        rc = lrun_pregen_run(&fx, STDERR_FILENO, &out, &err);
+        (void)snprintf(p, sizeof p, "%s/state", fx.root);
+        quiet = access(p, F_OK) != 0;
+        (void)test_rm_rf_recursive(fx.root);
+        ASSERT_EQ(rc, 1);
+        ASSERT_EQ(lrun_verdicts(out), 0);
+        /* stderr cannot carry it, so the refusal itself is what stdout holds */
+        ASSERT(strstr(out, "z23-lint run: cannot park stdout for inventory generation: stderr is closed") != NULL);
+        ASSERT(strstr(out, "akefile") == NULL);
+        ASSERT(quiet);
+    } TEST_END
+#else
+    printf("lint_run: SKIP \xe2\x80\x94 the closed-stream pregeneration case is proven on Linux only\n");
+#endif
+    return failures;
+}
+
 static int test_lrun_inventory_prerequisite(void)
 {
     int failures = 0;
@@ -1084,6 +1518,11 @@ int test_lint_run(void)
     failures += test_lrun_wait_error_drain();
     failures += test_lrun_refill();
     failures += test_lrun_order();
+    failures += test_lrun_production_order();
+    failures += test_lrun_production_t0();
+    failures += test_lrun_pole_list_limits();
+    failures += test_lrun_run_refuses_long_paths();
+    failures += test_lrun_run_park_failure();
     failures += test_lrun_inventory_prerequisite();
     failures += test_lrun_prerequisite_failure();
     failures += test_lrun_unknown();

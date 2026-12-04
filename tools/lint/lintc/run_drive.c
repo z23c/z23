@@ -1,7 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * purpose: the schedule of `z23-lint run`. Resolve every requested gate
- * (a gate with no command is a loud exit 2, never a silent skip), run the
+ * purpose: the schedule of `z23-lint run`: the production long-pole list
+ * and the dispatch that puts it first. Resolve every requested gate (a gate
+ * with no command is a loud exit 2, never a silent skip), run the
  * serial-prologue gates one by one, then the parallel pool with the
  * long-pole gates first, then the serial-epilogue gates, and report. The
  * ordering changes no gate's command or verdict, only which one waits.
@@ -17,14 +18,74 @@
 
 static struct lr_run g_run;     /* ~1 MB of gate commands: not for the stack */
 
-/* True when " NAME " occurs in the space-separated LIST. */
+/* The production long poles, longest measured first: the `lint timing`
+ * table of land proof 60267035 ranked them. The pool starts its workers
+ * in dispatch order, so a gate named here runs from t=0 for as long as
+ * --jobs reaches its rank, and the wall is bounded by the longest gate
+ * instead of by the latest long gate to be given a slot. Durations are per
+ * host and per commit and are not written down: re-rank from a fresh table
+ * (ZCL_LINT_VERBOSE=1) and move the pin in
+ * tests/harness/src/test_lint_run.c with it. The serial lists stay with
+ * the entry file (run_main.c). */
+const char lr_poles[] =
+    " check-vcs-no-sha1 check-vendor-provenance check-windows-cross-syntax"
+    " check-z23-release-install check-clang-portability check-windows-acceptance"
+    " check-shell-host-assumptions check-host-gc-selftest check-standalone-tools-link"
+    " check-tor-provenance check-object-reproducible check-ship-remote-transaction"
+    " check-retrieval-historical-evidence check-riscv64-universal check-doc-claims"
+    " check-dev-linker-threads check-outparam-init-before-return check-zcc-cache"
+    " check-windows-platform-seam ";
+
+/* ── name lists ──────────────────────────────────────────────────────────
+ * A list is space-separated gate names, read where it lies. No copy is
+ * taken, so a list of any length orders to its last name. */
+
+struct lr_names {
+    const char *list;    /* the whole list, for a look-back */
+    const char *rest;    /* not read yet */
+    const char *name;    /* the name just read: not NUL-terminated */
+    size_t len;
+};
+
+static bool lr_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n';
+}
+
+static struct lr_names lr_names_start(const char *list)
+{
+    return (struct lr_names){ list, list ? list : "", NULL, 0 };
+}
+
+/* Advance IT to the next name of its list; false once the list is read. */
+static bool lr_names_next(struct lr_names *it)
+{
+    while (lr_space(*it->rest))
+        it->rest++;
+    it->name = it->rest;
+    while (*it->rest && !lr_space(*it->rest))
+        it->rest++;
+    it->len = (size_t)(it->rest - it->name);
+    return it->len != 0;
+}
+
+/* True when IT's name is NAME. */
+static bool lr_name_is(const struct lr_names *it, const char *name)
+{
+    return strlen(name) == it->len && memcmp(it->name, name, it->len) == 0;
+}
+
+/* True when LIST (NULL: no list) names NAME. */
 static bool in_list(const char *list, const char *name)
 {
-    char key[LR_NAME + 2];
+    struct lr_names it = lr_names_start(list);
     if (!list)
         return false;
-    (void)snprintf(key, sizeof key, " %s ", name);
-    return strstr(list, key) != NULL;
+    while (lr_names_next(&it)) {
+        if (lr_name_is(&it, name))
+            return true;
+    }
+    return false;
 }
 
 static int resolve_all(struct lr_run *r, char *const *gates)
@@ -33,6 +94,12 @@ static int resolve_all(struct lr_run *r, char *const *gates)
     int missing = 0;
     for (int i = 0; i < r->n; i++) {
         struct lr_gate *g = &r->g[i];
+        if (strlen(gates[i]) >= sizeof g->name) {
+            (void)fprintf(o->err, "z23-lint run: FATAL \xe2\x80\x94 gate name '%s' is longer than "
+                          "%d characters\n", gates[i], LR_NAME - 1);
+            missing = 1;
+            continue;
+        }
         (void)snprintf(g->name, sizeof g->name, "%s", gates[i]);
         if (o->resolve(o->rctx, g->name, g->cmd, sizeof g->cmd) != 0) {
             (void)fprintf(o->err, "z23-lint run: FATAL \xe2\x80\x94 gate '%s' has no "
@@ -44,36 +111,64 @@ static int resolve_all(struct lr_run *r, char *const *gates)
     return missing;
 }
 
-/* Every long-pole name must resolve, or the ordering would silently stop
- * ordering anything. */
+/* True when IT's list names IT's current name once more, earlier in it. */
+static bool named_before(const struct lr_names *it)
+{
+    struct lr_names seen = lr_names_start(it->list);
+    while (lr_names_next(&seen) && seen.name < it->name) {
+        if (seen.len == it->len && memcmp(seen.name, it->name, it->len) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Every long-pole name must name exactly one gate that resolves, or the
+ * ordering would silently order nothing, or the same gate twice. */
 static int check_poles(const struct lr_opts *o)
 {
-    char buf[LR_PATH], cmd[LR_CMD], *save = NULL;
-    (void)snprintf(buf, sizeof buf, "%s", o->poles ? o->poles : "");
-    for (char *t = strtok_r(buf, " \t\n", &save); t; t = strtok_r(NULL, " \t\n", &save)) {
-        if (o->resolve(o->rctx, t, cmd, sizeof cmd) != 0) {
+    struct lr_names it = lr_names_start(o->poles);
+    char name[LR_NAME], cmd[LR_CMD];
+    while (lr_names_next(&it)) {
+        if (it.len >= sizeof name) {
+            (void)fprintf(o->err, "z23-lint run: FATAL \xe2\x80\x94 long-pole list names '%.*s', "
+                          "which is longer than a gate name (%d)\n",
+                          (int)(it.len < 64 ? it.len : 64), it.name, LR_NAME - 1);
+            return 1;
+        }
+        memcpy(name, it.name, it.len);
+        name[it.len] = '\0';
+        if (named_before(&it)) {
+            (void)fprintf(o->err, "z23-lint run: FATAL \xe2\x80\x94 long-pole list names '%s' twice\n",
+                          name);
+            return 1;
+        }
+        if (o->resolve(o->rctx, name, cmd, sizeof cmd) != 0) {
             (void)fprintf(o->err, "z23-lint run: FATAL \xe2\x80\x94 long-pole list names '%s', "
-                          "which has no command\n", t);
+                          "which has no command\n", name);
             return 1;
         }
     }
     return 0;
 }
 
-/* Parallel gates in dispatch order: poles in pole order, then the rest. */
+/* Parallel gates in dispatch order, each one once: the gates a pole names
+ * go first, in pole order; the rest follow in the order they were
+ * requested. */
 static int order_parallel(const struct lr_run *r, const int *par, int npar, int *out)
 {
-    char buf[LR_PATH], *save = NULL;
+    struct lr_names it = lr_names_start(r->o->poles);
+    bool pole[LR_MAX_GATES] = { false };
     int n = 0;
-    (void)snprintf(buf, sizeof buf, "%s", r->o->poles ? r->o->poles : "");
-    for (char *t = strtok_r(buf, " \t\n", &save); t; t = strtok_r(NULL, " \t\n", &save)) {
+    while (lr_names_next(&it)) {
         for (int k = 0; k < npar; k++) {
-            if (strcmp(r->g[par[k]].name, t) == 0)
+            if (!pole[k] && lr_name_is(&it, r->g[par[k]].name)) {
+                pole[k] = true;
                 out[n++] = par[k];
+            }
         }
     }
     for (int k = 0; k < npar; k++) {
-        if (!in_list(r->o->poles, r->g[par[k]].name))
+        if (!pole[k])
             out[n++] = par[k];
     }
     return n;
