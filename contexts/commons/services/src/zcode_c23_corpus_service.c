@@ -76,7 +76,7 @@ static bool render_status(
     if (vcs_zcode_c23_corpus_checkpoint_v1_validate(checkpoint) !=
         VCS_ZCODE_C23_OK) {
         (void)snprintf(out->blocker, sizeof(out->blocker),
-                       "the selected corpus checkpoint is invalid");
+                       "The selected corpus checkpoint could not be verified. Run the verification command shown, then choose a verified checkpoint.");
         (void)snprintf(out->progress_stage, sizeof(out->progress_stage), "%s",
                        ZCODE_C23_CORPUS_STAGE_INVALID);
         (void)snprintf(out->next_command, sizeof(out->next_command), "%s",
@@ -87,7 +87,7 @@ static bool render_status(
     if (!zcl_u64_add(checkpoint->production_loc, checkpoint->test_loc,
                      &total)) {
         (void)snprintf(out->blocker, sizeof(out->blocker),
-                       "the selected corpus checkpoint count overflows");
+                       "The selected corpus checkpoint has a line count too large to use. Run the verification command shown, then choose another checkpoint.");
         (void)snprintf(out->progress_stage, sizeof(out->progress_stage), "%s",
                        ZCODE_C23_CORPUS_STAGE_INVALID);
         (void)snprintf(out->next_command, sizeof(out->next_command), "%s",

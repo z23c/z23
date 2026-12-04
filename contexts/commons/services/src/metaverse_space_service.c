@@ -137,7 +137,7 @@ static struct zcl_result cas_verify(const char *workspace,
   uint8_t *stored = NULL;
   size_t stored_len = 0;
   if (vcs_object_load_raw(workspace, root, &stored, &stored_len) != 0)
-    return ZCL_ERR(-1, "space-cas-read-failed");
+    return ZCL_ERR(-1, "space-cas-read-failed: Could not read the saved space data. Check workspace access, then retry.");
   struct metaverse_space_object object;
   struct zcl_result identified = identify(stored, stored_len, &object);
   bool exact = identified.ok && memcmp(object.root, root, 32) == 0 &&

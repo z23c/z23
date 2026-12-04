@@ -138,7 +138,7 @@ static struct zcl_result bfp_materialize_tree(
         workspace, candidate->candidate_source_root, destination,
         VCS_SOURCE_BUNDLE_MAX_SOURCE_BYTES, 0400u);
     return result == VCS_OK
-        ? ZCL_OK : ZCL_ERR(-1, "candidate-tree-materialize-failed: %d", result);
+        ? ZCL_OK : ZCL_ERR(-1, "candidate-tree-materialize-failed: %d. Could not prepare the source files. Check workspace access and available space, then retry.", result);
 }
 
 static struct zcl_result bfp_verify_dependency(
