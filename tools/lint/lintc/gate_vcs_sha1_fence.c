@@ -204,13 +204,13 @@ static int vcs_git_call_line(const char *code, int nr, FILE *out)
     int bad = 0;
     if (!vcs_git_allowed(code)) {
         fprintf(out, "FAIL: non-allowlisted Git command in source identity: "
-                     "%d:%s\n", nr, code);
+                     "%d:%s\n  Use a Git command from k_git_allow in this checker; source identity must come from source bytes.\n", nr, code);
         bad = 1;
     }
     const char *first = strstr(code, "git ");
     if (first && strstr(first + 4, "git ") != NULL) {
         fprintf(out, "FAIL: multiple Git invocations on source-identity line: "
-                     "%d:%s\n", nr, code);
+                     "%d:%s\n  Put each Git invocation on its own line so the checker can verify it separately.\n", nr, code);
         bad = 1;
     }
     return bad;
@@ -332,7 +332,8 @@ static void ipv_flush(struct ipv *s)
     if (s->identity && s->publish
         && (!s->verified || (!s->delegated && s->verify_line >= s->publish_line))) {
         fprintf(s->out, "FAIL: identity-bearing publication lacks in-rule "
-                        "verification: %s\n", s->header);
+                        "verification: %s\n"
+                        "  Verify the source identity in this Makefile rule before publishing its output.\n", s->header);
         s->bad = 1;
     }
     s->identity = s->publish = s->verified = s->delegated = 0;

@@ -139,7 +139,7 @@ static int cp_add(struct cp_set *s, const char *path)
             return 0;
     n = strlen(path);
     if (s->n >= CP_MAX || n >= RS_PATH)
-        return die("z23-lint: consensus-parity overflow\n", "");
+        return die("z23-lint: consensus-parity overflow — the source list or a path exceeds this checker's limit. Review CP_MAX and RS_PATH before retrying.\n", "");
     memcpy(s->p[s->n++], path, n + 1);
     return 0;
 }
@@ -655,7 +655,8 @@ int check_consensus_parity_run(int argc, char **argv)
 {
     if (argc >= 1 && argv[0] && argv[0][0]
         && strcmp(argv[0], "--selftest") != 0) {
-        fprintf(stderr, "check_consensus_parity: unknown argument: %s\n",
+        fprintf(stderr, "check_consensus_parity: unknown argument: %s\n"
+                        "Run z23-lint check-consensus-parity without arguments to check sources.\n",
                 argv[0]);
         return 2;
     }

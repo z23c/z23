@@ -161,11 +161,11 @@ static int zpr_host_expected(const char *host)
 static int zpr_fmt_exact(char *b, size_t cap, const char *src, int count)
 { return ovf(snprintf(b, cap, ZPRF "%s appears %d times in LIB_SRCS", src, count), cap); }
 static int zpr_fmt_host(char *b, size_t cap, const char *opt, int count, int expected, const char *host)
-{ return ovf(snprintf(b, cap, ZPRF "host-optional %s appears %d times in LIB_SRCS (expected %d on %s)", opt, count, expected, host), cap); }
+{ return ovf(snprintf(b, cap, ZPRF "host-optional %s appears %d times in LIB_SRCS (expected %d on %s). Adjust the host-specific source selection in the Makefile to match this count.", opt, count, expected, host), cap); }
 static int zpr_fmt_host_ok(char *b, size_t cap, const char *opt, int count)
 { return ovf(snprintf(b, cap, "zcode package registry: host-optional source count is exact: %s=%d", opt, count), cap); }
 static int zpr_fmt_plat(char *b, size_t cap, int count, const char *group)
-{ return ovf(snprintf(b, cap, ZPRF "platform alternative group appears %d times in LIB_SRCS (%s)", count, group), cap); }
+{ return ovf(snprintf(b, cap, ZPRF "platform alternative group appears %d times in LIB_SRCS (%s). Select exactly one source from this group for the target platform in the Makefile.", count, group), cap); }
 static int zpr_fmt_plat_ok(char *b, size_t cap, const char *chosen)
 { return ovf(snprintf(b, cap, "zcode package registry: exactly one host alternative selected: %s", chosen), cap); }
 static int zpr_fmt_codec_miss(char *b, size_t cap, const char *src)
