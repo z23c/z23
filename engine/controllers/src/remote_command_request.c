@@ -235,7 +235,8 @@ static bool rcx_capability_names(const struct rcx_capability *cap,
     if ((unsigned)n > RCX_CAPABILITY_LEAVES_MAX)
         n = RCX_CAPABILITY_LEAVES_MAX;
     for (uint8_t i = 0; i < n; i++)
-        if (strlen(cap->leaves[i]) == len &&
+        if (len < sizeof cap->leaves[i] &&
+            cap->leaves[i][len] == '\0' &&
             memcmp(cap->leaves[i], leaf, len) == 0)
             return true;
     return false;

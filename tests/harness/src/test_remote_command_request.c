@@ -1034,6 +1034,38 @@ static int rcx_case_mirrors(void)
     return failures;
 }
 
+static int rcx_case_unterminated_scope(void)
+{
+    struct rcx_capability cap;
+    /* Include trailing padding so an unbounded scan cannot stop there. */
+    memset(&cap, 'x', sizeof cap);
+    memcpy(cap.node_id, k_node, sizeof cap.node_id);
+    cap.expires_at = RCX_T_NOW + 1;
+    cap.revoked = false;
+    cap.leaf_count = RCX_CAPABILITY_LEAVES_MAX;
+    enum rcx_refusal why;
+    const size_t len = RCX_T_LEN(RCX_T_OWNER_LEAF);
+    int failures = 0;
+    TEST("remote_command_request: unterminated scope rows stay bounded") {
+        ASSERT_EQ(rcx_classify_leaf(RCX_T_OWNER_LEAF, len, &cap, k_node,
+                                   RCX_T_NOW, &why, NULL), RCX_REFUSE_LEAF);
+        ASSERT_EQ(why, RCX_REFUSAL_LEAF_NOT_NAMED);
+        /* Matching bytes without a terminator must still refuse. */
+        char *last = cap.leaves[RCX_CAPABILITY_LEAVES_MAX - 1];
+        memcpy(last, RCX_T_OWNER_LEAF, len);
+        ASSERT_EQ(rcx_classify_leaf(RCX_T_OWNER_LEAF, len, &cap, k_node,
+                                   RCX_T_NOW, &why, NULL), RCX_REFUSE_LEAF);
+        last[len] = '\0';
+        ASSERT_EQ(rcx_classify_leaf(RCX_T_OWNER_LEAF, len, &cap, k_node,
+                                   RCX_T_NOW, &why, NULL), RCX_ALLOW);
+        ASSERT_EQ(why, RCX_REFUSAL_NONE);
+        last[len - 1] = '\0';
+        ASSERT_EQ(rcx_classify_leaf(RCX_T_OWNER_LEAF, len, &cap, k_node,
+                                   RCX_T_NOW, &why, NULL), RCX_REFUSE_LEAF);
+    } _test_next: ;
+    return failures;
+}
+
 int test_remote_command_request(void)
 {
     printf("\n=== remote_command_request (RCX parser + leaf classifier) tests ===\n");
@@ -1052,6 +1084,7 @@ int test_remote_command_request(void)
     failures += rcx_case_absent();
     failures += rcx_case_invalid();
     failures += rcx_case_leaf_refused();
+    failures += rcx_case_unterminated_scope();
     failures += rcx_case_table();
     failures += rcx_case_mirrors();
 
