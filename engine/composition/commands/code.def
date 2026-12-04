@@ -4,7 +4,7 @@
  * source tree is stale). Bounded output — a token-cheap alternative to reading
  * whole files. Native transport only. */
 
-ZCL_COMMAND_BRANCH("code", "", "Source-code navigator",
+ZCL_COMMAND_BRANCH("code", "", "Browse the source code",
                    ZCL_COMMAND_LAYER_CODE)
 
 ZCL_COMMAND_READY_READ(

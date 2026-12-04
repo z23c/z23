@@ -10,7 +10,7 @@
  * Consumer defines ZCL_COMMAND_*; see engine/composition/src/command_catalog.c. */
 
 ZCL_COMMAND_BRANCH("yardsale", "",
-                   "For-sale-by-owner signed ads, settled bilaterally",
+                   "Buy and sell directly with other owners",
                    ZCL_COMMAND_LAYER_APP)
 
 ZCL_COMMAND_READY_READ(
@@ -106,7 +106,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_COMMAND(
     "yardsale.buy", "yardsale", "",
-    "Buy a live sign with wallet funds",
+    "Buy an advertised item using wallet funds",
     "PLAN_COMMIT in one leaf: without confirm, selects confirmed ordinary "
     "wallet ZCL inputs covering the sign's price plus the network fee "
     "(ordinary selection never touches SLP-reserved coins; an insufficient "

@@ -10,7 +10,7 @@
  * READY. */
 
 ZCL_COMMAND_READY_READ(
-    "core.status", "core", "", "Consensus node status: height, sync, health",
+    "core.status", "core", "", "Check node health and sync progress",
     "Live node health, tip height, peer count, and the single most useful "
     "next action, read from the running node at call time; a named "
     "blocker replaces height when sync is stalled.", 0,
@@ -107,7 +107,7 @@ ZCL_COMMAND_BRANCH("core.chain", "core", "Blocks, transactions, and mempool",
                    ZCL_COMMAND_LAYER_CORE)
 
 ZCL_COMMAND_READY_READ(
-    "core.chain.tip", "core.chain", "", "Active chain tip in one call",
+    "core.chain.tip", "core.chain", "", "Show the latest block on this node's chain",
     "Best-known local chain tip height, hash, and cumulative work, "
     "read live from the running node's block index at call time; a "
     "named blocker may replace height mid-sync.", 0,
@@ -177,7 +177,7 @@ ZCL_COMMAND_BRANCH("core.chain.mempool", "core.chain", "Mempool state",
                    ZCL_COMMAND_LAYER_CORE)
 ZCL_COMMAND_READY_READ(
     "core.chain.mempool.status", "core.chain.mempool", "",
-    "Mempool size, bytes, and fee summary",
+    "Show pending transaction count, size, and fees",
     "Live mempool transaction count, total size in bytes, and fee-rate "
     "summary read from the running node's mempool at call time; a "
     "point-in-time snapshot that changes every block/relay.", 0,
@@ -259,7 +259,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_CHAIN_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 ZCL_COMMAND_READY_READ(
-    "core.sync.blockers", "core.sync", "", "Active named sync blockers",
+    "core.sync.blockers", "core.sync", "", "Show what is holding up sync",
     "Every named blocker currently stalling sync, read live from the "
     "running node's blocker registry at call time; empty when sync is "
     "advancing normally. item_offset (default 0) and item_limit (1..128, default "
