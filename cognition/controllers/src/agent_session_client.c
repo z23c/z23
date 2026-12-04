@@ -92,21 +92,21 @@ static bool asc_call(const char *action, const char *params_obj,
     char *raw = node_rpc_call("agentsession", params);
     if (!raw) {
         asc_why(why, why_cap, "NODE_UNREACHABLE");
-        LOG_FAIL(ASC_TAG, "%s: node_rpc_call returned null", action);
+        LOG_FAIL(ASC_TAG, "%s: could not reach the node; check that it is running and that your connection settings are correct", action);
     }
     struct json_value v;
     if (!json_read(&v, raw, strlen(raw))) {
         json_free(&v);
         free(raw);
         asc_why(why, why_cap, "NODE_UNREACHABLE");
-        LOG_FAIL(ASC_TAG, "%s: unparseable answer from the node", action);
+        LOG_FAIL(ASC_TAG, "%s: could not read the node's reply as JSON; check that you are connecting to the intended node", action);
     }
     free(raw);
 
     if (v.type != JSON_OBJ) {
         json_free(&v);
         asc_why(why, why_cap, "NODE_UNREACHABLE");
-        LOG_FAIL(ASC_TAG, "%s: answer is not an object", action);
+        LOG_FAIL(ASC_TAG, "%s: the node's reply is not a JSON object; check that the node supports this session command", action);
     }
     const char *rpc_msg = NULL;
     if (asc_answer_is_rpc_error(&v, &rpc_msg)) {

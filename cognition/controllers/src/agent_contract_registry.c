@@ -59,7 +59,7 @@ struct agent_contract_field_surface {
 static const struct agent_contract_command_surface g_agent_command_surfaces[] = {
     DIRECT_COMMAND("agentmap.commands.core", 1, "compact_status",
       "z23 status",
-      "canonical terse zcl.core_status_brief.v1 first check"),
+      "start here for a short node status summary (zcl.core_status_brief.v1)"),
     CONTRACT_COMMAND("agentmap.commands.core", 2, "map", "agentmap",
       "where code, docs, and tests live"),
     CONTRACT_COMMAND("agentmap.commands.core", 3, "impact", "agentimpact",
@@ -90,15 +90,15 @@ static const struct agent_contract_command_surface g_agent_command_surfaces[] = 
       "latest background fuzz/coverage lane verdicts"),
 
     CONTRACT_COMMAND("agentmap.commands.drilldown", 1, "health", "healthcheck",
-      "strict health drill-down"),
+      "check node health in detail to investigate a problem"),
     CONTRACT_COMMAND("agentmap.commands.drilldown", 2, "logs", "getnodelog",
-      "bounded server-side log search"),
+      "search recent node logs for clues about a problem"),
     CONTRACT_COMMAND("agentmap.commands.drilldown", 3, "timeline", "timeline",
       "category-filtered event timeline with bounded filters"),
     CONTRACT_COMMAND("agentmap.commands.drilldown", 4, "state", "dumpstate",
       "generic subsystem diagnostics"),
     CONTRACT_COMMAND("agentmap.commands.drilldown", 5, "state_catalog", "statecatalog",
-      "diagnostics subsystem catalog"),
+      "list the parts of the node you can inspect"),
     CONTRACT_COMMAND("agentmap.commands.drilldown", 6, "peer_incidents",
       "peerincidents", "bounded peer reconnect and duplicate-host incidents"),
 

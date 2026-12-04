@@ -194,7 +194,7 @@ void agent_cure_snapshot_inspect(
         return;
     memset(out, 0, sizeof(*out));
     if (!path || !path[0]) {
-        (void)snprintf(out->error, sizeof(out->error), "snapshot path missing");
+        (void)snprintf(out->error, sizeof(out->error), "Choose a snapshot file to inspect; its path is missing.");
         return;
     }
 
