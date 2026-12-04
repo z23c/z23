@@ -267,7 +267,7 @@ bool self_backtrace_install(void)
         return true;
 
     if (sem_init(&g_bt.done, 0, 0) != 0)
-        LOG_FAIL("self_backtrace", "sem_init failed: %s", strerror(errno));
+        LOG_FAIL("self_backtrace", "Could not prepare diagnostic coordination (sem_init); check system resource limits and retry: %s", strerror(errno));
     atomic_store_explicit(&g_bt.fd, -1, memory_order_release);
     atomic_store_explicit(&g_bt.name, NULL, memory_order_release);
     atomic_store_explicit(&g_bt.target, (pthread_t)0, memory_order_release);
@@ -280,7 +280,7 @@ bool self_backtrace_install(void)
     sa.sa_flags = SA_RESTART;
     sigemptyset(&sa.sa_mask);
     if (sigaction(self_bt_signo(), &sa, NULL) != 0)
-        LOG_FAIL("self_backtrace", "sigaction(SIGRTMIN+2) failed: %s",
+        LOG_FAIL("self_backtrace", "Could not enable diagnostic collection (sigaction SIGRTMIN+2); check process signal restrictions and retry: %s",
                  strerror(errno));
 
     /* Warm up backtrace() once so its first in-handler call cannot dlopen

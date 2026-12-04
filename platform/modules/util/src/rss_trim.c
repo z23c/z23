@@ -70,7 +70,7 @@ static void rss_trim_do_cache(struct rss_trim_policy *p,
     if (r == RSS_TRIM_RELEASE_RETRY) return;
     if (r == RSS_TRIM_RELEASE_DONE)
         LOG_INFO("rss_trim",
-                 "projection page cache released bytes=%" PRId64, bytes);
+                 "Released cached data from memory; it can be read again when needed. bytes=%" PRId64, bytes);
 }
 
 static bool rss_trim_do_heap(const struct rss_trim_ops *ops)
@@ -78,12 +78,12 @@ static bool rss_trim_do_heap(const struct rss_trim_ops *ops)
     int64_t before = ops->resident_kib ? ops->resident_kib() : -1;
     bool ran = ops->trim_heap();
     if (!ran) {
-        LOG_INFO("rss_trim", "heap trim unavailable");
+        LOG_INFO("rss_trim", "Returning unused memory to the system is unavailable; no action is needed");
         return false;
     }
     int64_t after = ops->resident_kib ? ops->resident_kib() : -1;
     LOG_INFO("rss_trim",
-             "heap trim resident_kib before=%" PRId64 " after=%" PRId64,
+             "Requested release of unused memory to the system; resident_kib before=%" PRId64 " after=%" PRId64,
              before, after);
     return ran;
 }

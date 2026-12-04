@@ -507,7 +507,7 @@ static bool windows_scan_directory_records(
             offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
         if (information - offset < record_bytes) {
             ok = false;
-            *failure = "short directory record";
+            *failure = "Windows returned an incomplete folder entry; try opening the folder again";
             *failure_information = information;
             *failure_offset = offset;
             break;
@@ -518,7 +518,7 @@ static bool windows_scan_directory_records(
         if ((name_bytes % sizeof(wchar_t)) != 0 ||
             name_bytes > information - offset - record_bytes) {
             ok = false;
-            *failure = "invalid directory name span";
+            *failure = "Windows returned an unreadable folder entry name; try opening the folder again";
             *failure_information = information;
             *failure_offset = offset;
             break;
@@ -530,7 +530,7 @@ static bool windows_scan_directory_records(
         if (entry->NextEntryOffset == 0) break;
         if (entry->NextEntryOffset > information - offset) {
             ok = false;
-            *failure = "invalid next directory record";
+            *failure = "Windows returned an unreadable next folder entry; try opening the folder again";
             *failure_information = information;
             *failure_offset = offset;
             break;
@@ -561,7 +561,7 @@ static bool windows_query_children(
         if ((result < 0 && !partial) || status.Information == 0 ||
             status.Information > sizeof(buffer)) {
             ok = false;
-            *failure = "query status or byte count";
+            *failure = "Windows could not list the folder contents; check folder access and try again";
             *failure_status = (ULONG)result;
             *failure_information = status.Information;
             break;
