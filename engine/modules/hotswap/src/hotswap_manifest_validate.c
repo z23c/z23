@@ -65,10 +65,10 @@ static bool hotswap_manifest_v2_schema_shape_ok(
     const struct zcl_hotswap_manifest_v2 *manifest, char *why, size_t why_sz)
 {
     if (manifest->schema_version != ZCL_HOTSWAP_MANIFEST_SCHEMA_V2)
-        MANIFEST_REJECT("manifest schema %u != %u", manifest->schema_version,
+        MANIFEST_REJECT("manifest schema %u != %u; rebuild the module for this host", manifest->schema_version,
                         ZCL_HOTSWAP_MANIFEST_SCHEMA_V2);
     if (manifest->struct_size != sizeof(*manifest))
-        MANIFEST_REJECT("manifest struct size %u != %zu",
+        MANIFEST_REJECT("manifest struct size %u != %zu; rebuild the module with this host's headers",
                         manifest->struct_size, sizeof(*manifest));
     return true;
 }
@@ -86,12 +86,12 @@ static bool hotswap_manifest_v2_host_contract_ok(
     }
     if (manifest->host_abi_version != ZCL_HOTSWAP_HOST_ABI_V4 ||
         manifest->host_struct_size != ZCL_HOTSWAP_HOST_STRUCT_SIZE_V4)
-        MANIFEST_REJECT("host ABI/size mismatch: abi=%u size=%u",
+        MANIFEST_REJECT("host ABI/size mismatch: abi=%u size=%u; rebuild the module for this host",
                         manifest->host_abi_version,
                         manifest->host_struct_size);
     if (manifest->required_host_capabilities !=
         ZCL_HOTSWAP_V4_HOST_CAPABILITIES)
-        MANIFEST_REJECT("missing/unsupported host capabilities: 0x%llx",
+        MANIFEST_REJECT("missing/unsupported host capabilities: 0x%llx; rebuild the module for this host's supported features",
                         (unsigned long long)
                             manifest->required_host_capabilities);
     return true;
@@ -150,7 +150,7 @@ bool hotswap_manifest_v2_validate(
     if (why && why_sz)
         why[0] = '\0';
     if (!manifest)
-        MANIFEST_REJECT("missing zcl_hotswap_manifest_v2");
+        MANIFEST_REJECT("missing zcl_hotswap_manifest_v2; rebuild the module with a version 2 manifest");
     const char *required_probe = NULL;
     return hotswap_manifest_v2_schema_shape_ok(manifest, why, why_sz) &&
            hotswap_manifest_v2_host_contract_ok(manifest, why, why_sz) &&

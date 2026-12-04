@@ -14,7 +14,8 @@ bool hotswap_elf_probe_fd(int fd, struct hotswap_elf_facts *out,
     if (err && err_cap > 0)
         (void)snprintf(err, err_cap,
                       "ELF probing is unavailable on native Windows; PE "
-                      "admission requires a qualified PE import validator");
+                      "admission requires a qualified PE import validator. "
+                      "Runtime module loading is not supported on this platform yet");
     return false;
 }
 #endif

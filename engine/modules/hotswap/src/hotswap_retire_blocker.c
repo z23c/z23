@@ -47,9 +47,9 @@ static void hotswap_reclaim_retry_escape(const struct blocker_snapshot *snap)
     hotswap_reclaim_fn fn = atomic_load(&g_reclaim_fn);
     if (!fn) {
         LOG_WARN("hotswap.retire",
-                 "escape %s: no reclaim path installed (release build, or "
-                 "the activation core never armed the seam) — leaving the "
-                 "blocker standing", HOTSWAP_RETIRE_ESCAPE_ACTION);
+                 "escape %s: no reclaim path installed; the old module remains "
+                 "loaded. Use a reviewed restart to release it",
+                 HOTSWAP_RETIRE_ESCAPE_ACTION);
         return;
     }
     void *ctx = atomic_load(&g_reclaim_ctx);
@@ -57,13 +57,15 @@ static void hotswap_reclaim_retry_escape(const struct blocker_snapshot *snap)
         atomic_store(&g_retained, 0UL);
         blocker_clear(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID);
         LOG_INFO("hotswap.retire",
-                 "escape %s: every retained mapping reclaimed",
+                 "escape %s: every retained mapping reclaimed; old modules "
+                 "have been released",
                  HOTSWAP_RETIRE_ESCAPE_ACTION);
         return;
     }
     LOG_WARN("hotswap.retire",
              "escape %s: reclaim retry did not drain every mapping "
-             "(retained=%lu) — blocker stays named",
+             "(retained=%lu); old modules remain loaded. If cleanup remains "
+             "blocked, use a reviewed restart to release them",
              HOTSWAP_RETIRE_ESCAPE_ACTION, atomic_load(&g_retained));
 }
 
