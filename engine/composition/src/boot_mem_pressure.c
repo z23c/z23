@@ -20,8 +20,9 @@ static bool boot_mem_pressure_start(void *ctx)
     if (!mem_pressure_start())
         return false; // raw-return-ok:mem-pressure-start-already-logged
 
-    printf("[mem-pressure] armed: %ds health-ring poll, numerator excludes "
-           "droppable page cache (dirty/writeback still charged)\n",
+    printf("[mem-pressure] Memory monitoring is ready; checking every %ds. "
+           "Memory use excludes cached files that can be released, but "
+           "includes changes waiting to be saved.\n",
            MEM_PRESSURE_POLL_SECS);
     return true;
 }
@@ -38,7 +39,7 @@ bool boot_mem_pressure_register(struct boot_svc_ctx *svc)
         boot_error_report(BOOT_ERROR_FATAL,
             "BOOT_MEM_PRESSURE_REGISTER_REFUSED",
             "mem.pressure",
-            "memory pressure register refused: no boot service context",
+            "Memory monitoring could not be set up because startup information is missing. Restart Z23 and try again.",
             NULL, 0,
             "stage=mem_pressure_no_context");
         return false;

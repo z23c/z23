@@ -62,12 +62,12 @@ static bool boot_mempool_limits_start(void *ctx)
     mempool_limits_config_defaults(&ml_cfg);
     struct zcl_result mr = mempool_limits_start(svc->mempool, &ml_cfg);
     if (!mr.ok) {
-        fprintf(stderr, "[boot] %s:%d mempool_limits_start failed: code=%d %s\n",
+        fprintf(stderr, "[boot] %s:%d Could not start limits for pending transactions: code=%d %s. Check the details above before restarting Z23.\n",
                 mr.source_file, mr.source_line, mr.code, mr.message);
         return false;
     }
 
-    printf("Mempool limits started (max=%lldMB max_tx=%lld)\n",
+    printf("Pending transaction limits are ready (up to %lld MiB and %lld transactions).\n",
            (long long)(ml_cfg.max_bytes >> 20),
            (long long)ml_cfg.max_tx_count);
     return true;

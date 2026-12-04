@@ -90,8 +90,8 @@ static bool boot_net_budgets_set_default(const struct boot_net_budget_row *row)
          * with the kernel/core defaults standing, so the message must not
          * claim a boot refusal that the service kernel will not perform. */
         fprintf(stderr,
-                "[boot] net_budgets: setenv %s=%s failed; continuing with "
-                "kernel/core defaults\n",
+                "[boot] net_budgets: Could not set %s=%s for network memory limits; "
+                "continuing with the built-in defaults, which may use more memory.\n",
                 row->name, value);
         return false;
     }
@@ -131,15 +131,15 @@ static bool boot_net_budgets_start(void *ctx)
         uint64_t recv_bytes = (uint64_t)budgets.recv_total_bytes;
         bool send_override = boot_net_budgets_parse_bytes(send_env, &send_bytes);
         bool recv_override = boot_net_budgets_parse_bytes(recv_env, &recv_bytes);
-        printf("Net budgets started (ram=%s send_total=%lluMiB%s "
-               "recv_total=%lluMiB%s)\n",
+        printf("Network memory limits are ready (memory profile=%s; sending=%llu MiB%s; "
+               "receiving=%llu MiB%s).\n",
                boot_net_budgets_class_name(cls),
                (unsigned long long)(send_bytes >> 20),
                send_override ? " (override)" : "",
                (unsigned long long)(recv_bytes >> 20),
                recv_override ? " (override)" : "");
     } else
-        printf("Net budgets started (ram=%s defaults=kernel)\n",
+        printf("Network memory limits are ready (memory profile=%s; using built-in defaults).\n",
                boot_net_budgets_class_name(cls));
     return true;
 }
@@ -162,7 +162,7 @@ bool boot_start_net_budgets_service(struct boot_svc_ctx *svc)
     };
     if (!zcl_service_kernel_register(&svc->service_kernel, &net_budgets_spec)) {
         fprintf(stderr,
-                "[boot] net_budgets: zcl_service_kernel_register failed\n");
+                "[boot] net_budgets: Could not set up network memory limits. Restart Z23 and try again.\n");
         return boot_step_fail("net_budgets_service");
     }
     return true;
