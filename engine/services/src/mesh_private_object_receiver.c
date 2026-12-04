@@ -65,7 +65,7 @@ struct zcl_result mesh_private_object_receiver_create(
     struct mesh_private_object_receiver *receiver =
         zcl_calloc(1, sizeof(*receiver), "mesh_private_object_receiver");
     if (!receiver)
-        return ZCL_ERR(-2, "private-object receiver allocation failed");
+        return ZCL_ERR(-2, "There is not enough memory to receive private files. Close unused applications and try again.");
     memcpy(receiver->private_root, private_root, strlen(private_root) + 1u);
     memcpy(receiver->target_secret, target_secret, 32);
     *out = receiver;
@@ -390,7 +390,7 @@ static struct zcl_result receiver_stage_open_failed(
     if (opened == MESH_PRIVATE_OBJECT_STAGE_IDENTITY ||
         opened == MESH_PRIVATE_OBJECT_STAGE_CORRUPT)
         return receiver_reply(out, MESH_PRIVATE_OBJECT_RECEIVER_CORRUPT);
-    return ZCL_ERR(-2, "private-object stage open failed: %s",
+    return ZCL_ERR(-2, "Could not open temporary storage for this private file. Check available disk space and folder permissions, then try again: %s",
                    mesh_private_object_stage_error_string(opened));
 }
 

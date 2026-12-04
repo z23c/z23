@@ -402,7 +402,7 @@ struct zcl_result blog_publication_export_event(
     struct ar_errors errors;
     if (!db_blog_post_validate(post, &errors))
         return ZCL_ERR(BLOG_ERR_VERIFY,
-                       "stored Blog row failed ActiveRecord validation");
+                       "This saved blog post could not be validated. Check the post details before exporting.");
     struct blog_publish_request request = {
         .blog_name = post->blog_name,
         .slug = post->slug,
@@ -414,7 +414,7 @@ struct zcl_result blog_publication_export_event(
     memcpy(request.previous_event_id, post->previous_event_id, 32);
     size_t payload_len = 0;
     if (!blog_payload_build(&request, payload, payload_capacity, &payload_len))
-        return ZCL_ERR(BLOG_ERR_CODEC, "stored Blog payload cannot be rebuilt");
+        return ZCL_ERR(BLOG_ERR_CODEC, "This saved blog post could not be prepared for export. Check the post size and export buffer capacity.");
     out_event->struct_size = sizeof(*out_event);
     out_event->version = ZCL_APP_SIGNED_EVENT_V1;
     memcpy(out_event->app_id, BLOG_APP_ID, sizeof(BLOG_APP_ID));

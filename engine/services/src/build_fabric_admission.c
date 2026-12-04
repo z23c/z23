@@ -169,7 +169,7 @@ struct zcl_result build_fabric_observation_verify(
         workspace, receipt->observation_sha3, &observation);
     if (!loaded.ok) return loaded;
     if (!bfa_observation_binds_action(job, action, receipt, &observation))
-        return ZCL_ERR(-1, "physical observation does not bind the action");
+        return ZCL_ERR(-1, "The build evidence does not match this build request or result. Verify the worker used the requested inputs and settings, then collect matching evidence.");
     return ZCL_OK;
 }
 
