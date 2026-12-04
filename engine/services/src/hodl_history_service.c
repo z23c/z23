@@ -149,13 +149,13 @@ struct zcl_result hodl_history_fill_one(sqlite3 *db, int64_t height)
         /* Preserves the prior LOG_FAIL("hodl_history", ...) line and its
          * early-return-on-bind-failure behavior, now carrying the reason. */
         fprintf(stderr, // obs-ok:paired-with-ZCL_ERR-return
-                "[hodl_history] %s:%d %s(): failed to bind sqlite port\n",
+                "[hodl_history] %s:%d %s(): Could not prepare database access for the HODL history chart. Check the node logs for details.\n",
                 __FILE__, __LINE__, __func__);
-        return ZCL_ERR(-3, "failed to bind sqlite port");
+        return ZCL_ERR(-3, "Could not prepare database access for the HODL history chart. Check the node logs for details.");
     }
     if (!fill_one_via_port(&port, height))
         return ZCL_ERR(-2, "no snapshot written for height %" PRId64
-                           " (block not yet indexed or compute miss)",
+                           " (the block may not be indexed yet, or its chart data could not be calculated). Check sync progress and the node logs before trying again.",
                        height);
     return ZCL_OK;
 }

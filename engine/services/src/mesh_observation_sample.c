@@ -663,7 +663,7 @@ static void mo_on_stall(struct liveness_contract *c)
 {
     (void)c;
     LOG_WARN("mesh_observation",
-             "sampler heartbeat lapsed (ticks=%lld) — sampler may be wedged",
+             "Network observation sampling has not reported progress recently (ticks=%lld). Check the node logs if this continues.",
              (long long)atomic_load(&g_mo.loop_ticks));
 }
 
@@ -700,7 +700,7 @@ struct zcl_result mesh_observation_register_sampler(void)
     if (rc != 0) {
         g_mo.thread_running = false;
         return ZCL_ERR(-4,
-                       "mesh_observation: thread_registry_spawn failed (%d)",
+                       "mesh_observation: Could not start network observation sampling (%d). Check available system resources before trying again.",
                        rc);
     }
 
@@ -714,7 +714,7 @@ struct zcl_result mesh_observation_register_sampler(void)
         supervisor_child_id id =
             supervisor_register_in_domain(g_net_sup, &g_mo_contract);
         if (id == SUPERVISOR_INVALID_ID) {
-            LOG_WARN("mesh_observation", "supervisor registration declined");
+            LOG_WARN("mesh_observation", "Network observation sampling is running without progress monitoring: supervisor registration declined. Check the node logs for details.");
         } else {
             atomic_store(&g_mo.supervisor_id, (int)id);
             /* ARMED, not exempt. This sampler has a real unit of work — a
@@ -726,7 +726,7 @@ struct zcl_result mesh_observation_register_sampler(void)
             supervisor_set_progress_max_quiet(id, MESH_OBS_PROGRESS_QUIET_US);
         }
     } else {
-        LOG_WARN("mesh_observation", "supervisor_start declined");
+        LOG_WARN("mesh_observation", "Network observation sampling is running without progress monitoring: supervisor_start declined. Check the node logs for details.");
     }
 
     g_mo.started = true;

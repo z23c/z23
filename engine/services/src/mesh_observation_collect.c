@@ -456,7 +456,7 @@ static void mc_on_stall(struct liveness_contract *c)
 {
     (void)c;
     LOG_WARN("mesh_observation",
-             "collector heartbeat lapsed (ticks=%lld)",
+             "Network observation collection has not reported progress recently (ticks=%lld). Check the node logs if this continues.",
              (long long)atomic_load(&g_mc.loop_ticks));
 }
 
@@ -496,7 +496,7 @@ struct zcl_result mesh_observation_collect_register(void)
     if (rc != 0) {
         g_mc.thread_running = false;
         return ZCL_ERR(-4,
-                       "mesh_observation: collector spawn failed (%d)", rc);
+                       "mesh_observation: Could not start network observation collection (%d). Check available system resources before trying again.", rc);
     }
 
     if (supervisor_start()) {
@@ -510,7 +510,7 @@ struct zcl_result mesh_observation_collect_register(void)
             supervisor_register_in_domain(g_net_sup, &g_mc_contract);
         if (id == SUPERVISOR_INVALID_ID) {
             LOG_WARN("mesh_observation",
-                     "collector supervisor registration declined");
+                     "Network observation collection is running without progress monitoring: collector supervisor registration declined. Check the node logs for details.");
         } else {
             atomic_store(&g_mc.supervisor_id, (int)id);
             /* ARMED. A node with no observed onion peer reports idle and
@@ -522,7 +522,7 @@ struct zcl_result mesh_observation_collect_register(void)
             supervisor_set_progress_max_quiet(id, MESH_OBS_COLLECT_QUIET_US);
         }
     } else {
-        LOG_WARN("mesh_observation", "supervisor_start declined (collector)");
+        LOG_WARN("mesh_observation", "Network observation collection is running without progress monitoring: supervisor_start declined (collector). Check the node logs for details.");
     }
 
     g_mc.started = true;
