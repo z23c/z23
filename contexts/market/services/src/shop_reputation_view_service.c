@@ -37,16 +37,16 @@ static void render_publication_rows(
             "secp256k1-signed release envelopes, verified at publication",
             local_store,
             ev->releases > 0
-                ? "release envelopes naming this publisher key held locally"
-                : "no release envelope naming this publisher key is held");
+                ? "This node has signed release records from this publisher."
+                : "This node has no signed release records from this publisher.");
     set_row(out, "packages_published",
             ev->packages > 0 ? "recorded" : "no_record",
             ev->packages > 0, ev->packages,
             "distinct package roots across the signed release envelopes",
             local_store,
             ev->packages > 0
-                ? "distinct package roots this publisher has released locally"
-                : "no package root released by this publisher is held");
+                ? "Different package versions released by this publisher and recorded on this node."
+                : "This node has no package versions released by this publisher.");
 }
 
 static void render_observation_row(
@@ -66,7 +66,7 @@ static void render_observation_row(
     } else {
         set_row(out, "days_observed", "no_record", false, 0,
                 "local store file mtime (unsigned local observation)",
-                "this node only", "no release envelope is held locally");
+                "this node only", "This node has no release records to show when it first saw this publisher.");
     }
 }
 

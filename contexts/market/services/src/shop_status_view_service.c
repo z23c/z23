@@ -102,8 +102,8 @@ static bool shop_status_view_storage_gap(
 {
     if (!input->node_db_present) {
         *gap = "node_db_missing";
-        *remedy = "boot the node once: node.db and the store schema are "
-                  "created on first boot";
+        *remedy = "Start the node once to create the shop database, then run "
+                  "z23 app shop status again.";
         return true;
     }
     if (!input->store_schema) {
@@ -126,7 +126,7 @@ static bool render(const struct shop_status_view_input_v1 *input,
         return false;
     if (!input->identity_present &&
         !add_gap(out, "no_persistent_onion_identity",
-                 SHOP_STATUS_REMEDY_INIT " mints the persistent identity; then "
+                 SHOP_STATUS_REMEDY_INIT " creates your shop's lasting address; then "
                  SHOP_STATUS_REMEDY_PERSIST))
         return false;
     const char *gap = NULL;
@@ -140,8 +140,8 @@ static bool render(const struct shop_status_view_input_v1 *input,
     if (!input->announced &&
         !add_gap(out, "shop_not_announced",
                  SHOP_STATUS_REMEDY_INIT
-                 " writes <datadir>/directory/apps.csv atomically and "
-                 "idempotently."))
+                 " lists your shop in <datadir>/directory/apps.csv so others "
+                 "can find it. Running it again will not add a duplicate."))
         return false;
     return true;
 }

@@ -108,16 +108,16 @@ static bool render_fulfillment_status(
     const char *next;
     if (input->withdrawn || input->expired) {
         readiness = "closed";
-        next = "retain the signed claim as evidence; no value moved";
+        next = "Keep the seller's signed claim for your records. No payment was made.";
     } else if (!input->signature_valid || !input->evidence_valid) {
         readiness = "blocked_by_evidence";
-        next = "repair evidence, then rerun app shop want fulfill status";
+        next = "Check the claim's signature and supporting proof, then run app shop want fulfill status again.";
     } else if (!input->visible) {
         readiness = "hidden_by_profile";
         next = "app shop want fulfill review";
     } else {
         readiness = "ready_for_human_review";
-        next = "human reviews the claim; acceptance and settlement stay separate";
+        next = "Review the seller's claim before accepting it. Payment is a separate step.";
     }
     (void)snprintf(out->readiness, sizeof(out->readiness), "%s", readiness);
     (void)snprintf(out->next_action, sizeof(out->next_action), "%s", next);
