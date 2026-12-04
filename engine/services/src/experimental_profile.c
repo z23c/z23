@@ -156,7 +156,7 @@ static bool inspect_genesis(const uint8_t *bytes, size_t len, const struct exper
 struct zcl_result experimental_profile_read_file(const char *path, uint8_t *buf,
                                                  size_t cap, size_t *len)
 {
-    return read_file(path, buf, cap, len) ? ZCL_OK : ZCL_ERR(-1, "Cannot read profile file");
+    return read_file(path, buf, cap, len) ? ZCL_OK : ZCL_ERR(-1, "Cannot read the complete profile file. Check that it is accessible and fits within the file size limit.");
 }
 
 struct zcl_result experimental_profile_parse(const uint8_t *buf, size_t len,
@@ -164,7 +164,7 @@ struct zcl_result experimental_profile_parse(const uint8_t *buf, size_t len,
 {
     struct experimental_profile next = {0};
     if (!out || !parse_profile(buf, len, &next))
-        return ZCL_ERR(-2, "Invalid profile manifest");
+        return ZCL_ERR(-2, "Cannot load this profile description. Use a complete, supported experimental profile file.");
     *out = next;
     return ZCL_OK;
 }

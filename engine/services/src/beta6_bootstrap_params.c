@@ -85,7 +85,7 @@ struct zcl_result beta6_bs_param_manifest(const char *params_dir, const char *ne
         zcl_calloc(BETA6_PARAM_COUNT, sizeof(*files), "beta6 zcash param manifest");
     if (!files)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "out of memory building the beta6 zcash param manifest");
+                       "Not enough memory to list Zcash parameter files. Close other applications and try again.");
     size_t count = 0;
     uint64_t total = 0;
     for (size_t i = 0; i < BETA6_PARAM_COUNT; i++) {
@@ -97,7 +97,7 @@ struct zcl_result beta6_bs_param_manifest(const char *params_dir, const char *ne
     if (count == 0) {
         free(files);
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "no zcash parameters available to serve from %s", params_dir);
+                       "No complete Zcash parameter files are available to share from %s. Check that the parameter files are installed there.", params_dir);
     }
     manifest->files = files;
     manifest->file_count = count;
@@ -114,7 +114,7 @@ struct zcl_result beta6_bs_read_param_chunk(const char *params_dir, const char *
                        "beta6 zcash param chunk read needs a directory, a request "
                        "and a buffer");
     if (request->length == 0 || request->length > BETA6_BS_CHUNK_SIZE)
-        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "invalid zcash param chunk length %u",
+        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "Cannot send a Zcash parameter file chunk of length %u. Request a nonempty chunk within the transfer limit.",
                        (unsigned)request->length);
 
     struct beta6_bs_manifest manifest;

@@ -652,7 +652,7 @@ static struct zcl_result runtime_domain_result(enum device_host_bridge_result va
         "deadline", "io_error", "cancelled", "unsupported"};
     if ((unsigned)value <= DEVICE_HOST_BRIDGE_EOF) return ZCL_OK;
     if (value == DEVICE_HOST_BRIDGE_IO_ERROR && error > 0)
-        return ZCL_ERR(-error, "%s: host runtime IO error (error=%d)", operation, error);
+        return ZCL_ERR(-error, "%s: The device connection could not complete an input or output operation (error=%d). Check that both devices are connected and try again.", operation, error);
     const char *name = (unsigned)value < sizeof(names) / sizeof(names[0]) ? names[value] : "invalid_state";
     int code = (unsigned)value < sizeof(names) / sizeof(names[0]) ? -100 - (int)value : -199;
     return ZCL_ERR(code, "%s: host runtime %s", operation, name);
