@@ -27,7 +27,7 @@ typedef struct {
 
 static int finish_output(FILE *out) {
   if (fflush(out) == EOF || ferror(out)) {
-    fprintf(stderr, "csvtab: write error\n");
+    fprintf(stderr, "csvtab: write error; check the output destination and available space, then try again.\n");
     return 2;
   }
   return 0;
@@ -39,11 +39,11 @@ static int read_input(FILE *in, char *input, size_t cap, size_t *len) {
    * inclusive bound from overflow, then also check errors from the probe. */
   int extra = *len == cap ? fgetc(in) : EOF;
   if (ferror(in)) {
-    fprintf(stderr, "csvtab: read error\n");
+    fprintf(stderr, "csvtab: read error; check that the input file is readable, then try again.\n");
     return 2;
   }
   if (extra != EOF) {
-    fprintf(stderr, "csvtab: input exceeds 16 MiB bound\n");
+    fprintf(stderr, "csvtab: input exceeds 16 MiB bound; split the CSV into smaller files and process each separately.\n");
     return 2;
   }
   return 0;

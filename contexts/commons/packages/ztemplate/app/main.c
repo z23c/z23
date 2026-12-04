@@ -37,7 +37,7 @@ static bool read_template(char *text, size_t capacity, size_t *len)
     }
     int extra = *len == capacity ? fgetc(stdin) : EOF;
     if (ferror(stdin) || extra != EOF) {
-        fprintf(stderr, "ztemplate: read error or template too long\n");
+        fprintf(stderr, "ztemplate: read error or template too long; check that the input is readable and at most 65535 bytes.\n");
         return false;
     }
     return true;
@@ -46,7 +46,7 @@ static bool read_template(char *text, size_t capacity, size_t *len)
 static int write_rendered(const char *bytes, size_t n)
 {
     if (n && (fwrite(bytes, 1, n, stdout) != n || fflush(stdout) != 0 || ferror(stdout))) {
-        fprintf(stderr, "ztemplate: write error\n");
+        fprintf(stderr, "ztemplate: write error; check the output destination and available space, then try again.\n");
         return 1;
     }
     return 0;

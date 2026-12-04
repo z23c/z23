@@ -19,7 +19,7 @@
 static bool cli_read(FILE *source, char *doc, size_t *len) {
 #if defined(_WIN32)
   if (_setmode(_fileno(source), _O_BINARY) == -1) {
-    fputs("ztoml: cannot select binary input mode\n", stderr);
+    fputs("ztoml: cannot select binary input mode; try again with input redirected from a file.\n", stderr);
     return false;
   }
 #endif
@@ -27,11 +27,11 @@ static bool cli_read(FILE *source, char *doc, size_t *len) {
   int extra = EOF;
   if (*len == ZTOML_MAX && !ferror(source)) extra = fgetc(source);
   if (ferror(source)) {
-    fputs("ztoml: error reading stdin\n", stderr);
+    fputs("ztoml: error reading stdin; check that the input file is readable, then try again.\n", stderr);
     return false;
   }
   if (extra != EOF) {
-    fprintf(stderr, "ztoml: input exceeds %u bytes\n", (unsigned)ZTOML_MAX);
+    fprintf(stderr, "ztoml: input exceeds %u bytes; use a smaller TOML document.\n", (unsigned)ZTOML_MAX);
     return false;
   }
   doc[*len] = '\0';
