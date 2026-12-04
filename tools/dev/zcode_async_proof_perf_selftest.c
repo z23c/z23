@@ -448,9 +448,9 @@ static int ppr_all(const char *report_path)
     const char *report = ppr_script(report_path);
     int rc;
     if (report == NULL || report[0] == '\0')
-        return ppr_fail("report path is unset");
+        return ppr_fail("report path is unset; provide the proof performance report script path");
     if (ppr_scratch(scratch, sizeof scratch) != 0)
-        return ppr_fail("scratch");
+        return ppr_fail("could not create the temporary test directory; check temporary directory permissions and available space");
     rc = ppr_cases(report, scratch);
     ppr_rm(scratch);
     if (rc != 0)

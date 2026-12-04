@@ -829,7 +829,8 @@ static bool run_all_cases_parallel(const char *root, const char *machine)
 int main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: vendor_compiler_selftest SANDBOX FIXTURE_MACHINE\n");
+        fprintf(stderr, "usage: vendor_compiler_selftest SANDBOX FIXTURE_MACHINE\n"
+                        "Provide the isolated fixture directory and the compiler fixture's machine name.\n");
         return 2;
     }
     if (signal(SIGHUP, note_interrupt) == SIG_ERR ||

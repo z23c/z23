@@ -958,9 +958,10 @@ static void handler_generator_probes(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) fail("usage: make-depfile-scope-selftest ROOT WORK");
+    if (argc != 3) fail("usage: make-depfile-scope-selftest ROOT WORK\n"
+                        "Provide the repository root and a separate directory for generated test fixtures.");
     root = argv[1]; work = argv[2];
-    if (chdir(root) != 0) fail("cannot enter repository root");
+    if (chdir(root) != 0) fail("cannot enter repository root; check that ROOT names an accessible checkout directory");
     isolate_make_options();
     size_t persistent = text_used; /* Windows environment strings stay alive. */
     probe_install_cleanup();
