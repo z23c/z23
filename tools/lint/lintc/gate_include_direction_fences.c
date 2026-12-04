@@ -623,13 +623,14 @@ static int sid_report(const struct bln_set *neu, const struct bln_set *stale,
                "entry/entries\n", stale->count);
         for (i = 0; i < stale->count; i++)
             printf("  %s\n", stale->n[i]);
-        fputs("Remove stale entries now; leaving them would let deleted "
-              "debt return.\n", stdout);
+        fputs("Remove the listed entries from the baseline file; those "
+              "includes no longer need exceptions.\n", stdout);
     }
-    fputs("\nFix options (RATCHET gate — new debt is never accepted):\n"
+    fputs("\nHow to fix these includes (the baseline cannot accept "
+          "new violations):\n"
           "  1. Delete the include if it's unused (the symbol may already "
           "come from elsewhere).\n"
-          "  2. Move the needed symbol DOWN into models/ (or lib/) where "
+          "  2. Move the needed symbol into models/ (or lib/) where "
           "both sides\n     can reference it cleanly (e.g. a pure policy "
           "table).\n"
           "  3. Invert the dependency: pass the value in from the upstream "

@@ -206,12 +206,12 @@ static int ort_report(const struct bln_set *neu)
            "struct zcl_result\n\n", neu->count);
     for (i = 0; i < neu->count; i++)
         printf("  %s\n", neu->n[i]);
-    fputs("\nNew service functions must return struct zcl_result "
-          "(util/result.h) so\nthe failure reason travels with the failure. "
-          "Fix options:\n"
+    fputs("\nService functions that can fail must return struct zcl_result "
+          "(util/result.h)\nso callers receive a reason for the failure. "
+          "How to fix the listed files:\n"
           "  1. Return struct zcl_result from the file's fallible functions\n"
           "     (ZCL_OK / ZCL_ERR(code, fmt, ...)).\n"
-          "  2. If the file owns no fallible service surface, add a "
+          "  2. If the file has no service functions that can fail, add a "
           "top-of-file\n     marker '// one-result-type-ok:<tag>' explaining "
           "why.\n"
           "  3. As a last resort, add the path to "

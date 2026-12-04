@@ -658,7 +658,8 @@ static int hcs_report(struct bln_set *violations, struct bln_set *stale,
                k_hcs_gate, violations->count);
         for (int i = 0; i < violations->count; i++)
             printf("  %s\n", violations->n[i]);
-        printf("\n  Delete it and include \"base/hex.h\" instead:\n"
+        printf("\n  Replace the file's private hex conversion functions with "
+               "the shared\n  helpers below, then include \"base/hex.h\":\n"
                "    zcl_hex_encode(in, len, out)          lowercase, "
                "NUL-terminated\n"
                "    zcl_hex_decode(hex, out, want)        exact length, "
@@ -672,8 +673,8 @@ static int hcs_report(struct bln_set *violations, struct bln_set *stale,
                "for parsing\n"
                "                                          a length-"
                "delimited slice\n"
-               "  Adding a row to %s is NOT a fix; the list may only "
-               "shrink.\n", base_path);
+               "  Do not add these files to %s to silence this check;\n"
+               "  it records existing exceptions and may only shrink.\n", base_path);
         fail = 1;
     }
     if (stale->count > 0) {
