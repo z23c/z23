@@ -73,7 +73,7 @@ static void aih_hash_frame(struct sha3_256_ctx *ctx, const char *bytes, size_t l
 static bool aih_snapshot_budget(struct agent_impact_snapshot *s, size_t len)
 {
     if (len > s->byte_limit - s->bytes) {
-        fprintf(stderr, "agent impact snapshot: aggregate byte limit %zu exceeded; using live resolver\n",
+        fprintf(stderr, "Test selection: saved file contents would exceed the %zu-byte limit; checking files directly instead. No action needed.\n",
                 s->byte_limit);
         return false;
     }

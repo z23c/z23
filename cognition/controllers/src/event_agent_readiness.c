@@ -134,7 +134,7 @@ void agent_push_readiness_json(struct json_value *out, const char *key,
     json_push_kv_int(&obj, "reducer_log_gap_blocks", log_head_gap);
     json_push_kv_str(&obj, "next_action", view.next_action);
     json_push_kv_str(&obj, "semantics",
-                     "chain_serving_ready excludes index projection lag; use index_projection_ready for explorer/projection freshness");
+                     "chain_serving_ready can be true while the explorer index is still catching up; check index_projection_ready to see whether the explorer is ready");
     json_push_kv(out, key && key[0] ? key : "readiness", &obj);
     json_free(&obj);
 }
