@@ -86,7 +86,7 @@ static int inbox_walk(struct node_db *ndb, sqlite3_stmt *s,
     }
     if (step != ZCL_STEP_ERROR)
         return visited;
-    LOG_WARN("fleet.board", "inbox scan failed: %s", sqlite3_errmsg(ndb->db));
+    LOG_WARN("fleet.board", "Could not read your inbox. Try opening it again: %s", sqlite3_errmsg(ndb->db));
     return -1;
 }
 

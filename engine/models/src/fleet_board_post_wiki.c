@@ -183,7 +183,7 @@ enum fleet_board_result fleet_board_wiki_room(
     int64_t resident = 0;
     if (!fleet_board_key_count(ndb, post->host_pubkey, post->scope, true, -1,
                                &resident)) {
-        LOG_WARN("fleet.board", "wiki resident aggregate failed");
+        LOG_WARN("fleet.board", "Could not count your saved wiki pages to check the storage limit. Try saving again.");
         return FLEET_BOARD_ERR_WIKI_QUOTA;
     }
     if (resident < board_wiki_stored_max())
@@ -208,7 +208,7 @@ bool fleet_board_wiki_bytes_fit(struct node_db *ndb, int64_t body_bytes)
     qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ,
                  FLEET_BOARD_KIND_WIKI);
     if (!fleet_board_aggregate_checked(ndb, &q, &bytes)) {
-        LOG_WARN("fleet.board", "wiki byte-sum aggregate failed");
+        LOG_WARN("fleet.board", "Could not check how much space saved wiki pages use. Try saving again.");
         return false;
     }
     int64_t half = fleet_board_max_bytes() / 2;

@@ -43,7 +43,7 @@ static int board_fleet_page_walk(struct node_db *ndb, sqlite3_stmt *s,
     }
     if (sqlite3_reset(s) == SQLITE_OK)
         return visited;
-    LOG_WARN("fleet.board", "fleet page read failed: %s",
+    LOG_WARN("fleet.board", "Could not load the shared board posts. Try loading them again: %s",
              sqlite3_errmsg(ndb->db));
     return -1;
 }
