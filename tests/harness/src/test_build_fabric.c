@@ -48,6 +48,8 @@
 #include "vcs/zcode_dev.h"
 #include "crypto/sha3.h"
 #include "sha3/sha3.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
 #include "util/safe_alloc.h"
 #include "util/util.h"
 #include "vcs/vcs.h"
@@ -3624,6 +3626,384 @@ static int test_bf_runtime_dump(void)
     return failures;
 }
 
+struct bam_pq_rng {
+    uint8_t fill;
+};
+
+static bool bam_pq_rng_fill(void *ctx, uint8_t *out, size_t len)
+{
+    struct bam_pq_rng *rng = ctx;
+    size_t i = 0;
+    for (; i < len; i++) out[i] = (uint8_t)(rng->fill + (uint8_t)(i * 17u));
+    rng->fill = (uint8_t)(rng->fill + 1u);
+    return true;
+}
+
+static void bam_pq_text(char *dst, const char *text)
+{
+    size_t i = 0;
+    memset(dst, 0, VCS_BUILD_ARTIFACT_MANIFEST_PQ_TEXT_LEN);
+    for (; text[i] != '\0' && i + 1 < VCS_BUILD_ARTIFACT_MANIFEST_PQ_TEXT_LEN; i++)
+        dst[i] = text[i];
+}
+
+static void bam_pq_base(struct vcs_build_artifact_manifest_pq *manifest,
+                        const uint8_t pk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN])
+{
+    memset(manifest, 0, sizeof(*manifest));
+    memset(manifest->manifest_root, 0x11, 32);
+    memset(manifest->binary_sha3, 0x22, 32);
+    memset(manifest->source_root, 0x33, 32);
+    memcpy(manifest->builder_pk, pk, VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN);
+    manifest->built_at_unix = 1700000000ull;
+    manifest->binary_bytes = 4;
+    manifest->entry_count = 3;
+    manifest->manifest_flags = 0x01020304u;
+    bam_pq_text(manifest->target_triple, "x86_64-unknown-linux-gnu");
+    bam_pq_text(manifest->artifact_name, "bin/z23");
+}
+
+static bool bam_pq_untouched(const uint8_t *buf, size_t n)
+{
+    size_t i = 0;
+    for (; i < n; i++)
+        if (buf[i] != 0xa5) return false;
+    return true;
+}
+
+static bool bam_pq_sign_closed(const struct vcs_build_artifact_manifest_pq *manifest,
+                               const uint8_t *sk, size_t sk_len, size_t cap)
+{
+    uint8_t out[VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN];
+    size_t n = 91;
+    if (cap > sizeof(out)) return false;
+    memset(out, 0xa5, sizeof(out));
+    if (vcs_build_artifact_manifest_pq_sign(manifest, sk, sk_len, out, cap, &n))
+        return false;
+    if (n != 0) return false;
+    return bam_pq_untouched(out, sizeof(out));
+}
+
+static int test_bf_bam_pq_reject(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_SK_LEN] = {0};
+    TEST("build_artifact_manifest: PQ envelope rejects malformed claims") {
+        struct bam_pq_rng rng = {.fill = 19};
+        uint8_t pk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN];
+        uint8_t control[VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN];
+        uint8_t out[32];
+        struct vcs_build_artifact_manifest_pq manifest;
+        size_t n = 91;
+        const char *bad_triple[] = {
+            "linux", "-a-b", "a-b-", "a--b", "A-b", "a/b", "a b", "a_b", ""
+        };
+        const char *bad_name[] = {"", "A", "a b", "a\\b", "Z23"};
+        size_t i;
+        memset(pk, 4, sizeof(pk));
+        memset(sk, 9, sizeof(sk));
+        bam_pq_base(&manifest, pk);
+        ASSERT_EQ(strcmp(VCS_BUILD_ARTIFACT_MANIFEST_PQ_DOMAIN,
+                         "z23.commons.build_artifact_manifest.pq.v1"), 0);
+        ASSERT_EQ(VCS_BUILD_ARTIFACT_MANIFEST_PQ_SIG_LEN, 16224u);
+        ASSERT_EQ(VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN, 16528u);
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        /* Otherwise every malformed-field case can pass on key mismatch. */
+        ASSERT_EQ(zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, bam_pq_rng_fill,
+                                   &rng, pk, sizeof(pk), sk, sizeof(sk)),
+                  ZCL_SLHDSA_OK);
+        bam_pq_base(&manifest, pk);
+        ASSERT(vcs_build_artifact_manifest_pq_sign(
+            &manifest, sk, sizeof(sk), control, sizeof(control), &n));
+        ASSERT_EQ(n, (size_t)VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN);
+        manifest.binary_bytes = 0;
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        manifest.binary_bytes = 4;
+        manifest.entry_count = 0;
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        manifest.entry_count = 3;
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk) - 1,
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN - 1));
+        for (i = 0; i < sizeof(bad_triple) / sizeof(bad_triple[0]); i++) {
+            bam_pq_base(&manifest, pk);
+            bam_pq_text(manifest.target_triple, bad_triple[i]);
+            ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                      VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        }
+        for (i = 0; i < sizeof(bad_name) / sizeof(bad_name[0]); i++) {
+            bam_pq_base(&manifest, pk);
+            bam_pq_text(manifest.artifact_name, bad_name[i]);
+            ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                      VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        }
+        bam_pq_base(&manifest, pk);
+        manifest.target_triple[sizeof("x86_64-unknown-linux-gnu")] = 1;
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        bam_pq_base(&manifest, pk);
+        memset(manifest.target_triple, 'a', sizeof(manifest.target_triple));
+        manifest.target_triple[1] = '-';
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        bam_pq_base(&manifest, pk);
+        manifest.artifact_name[sizeof("bin/z23")] = 1;
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        bam_pq_base(&manifest, pk);
+        memset(manifest.artifact_name, 'a', sizeof(manifest.artifact_name));
+        ASSERT(bam_pq_sign_closed(&manifest, sk, sizeof(sk),
+                                  VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN));
+        bam_pq_base(&manifest, pk);
+        n = 91;
+        memset(out, 0xa5, sizeof(out));
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(NULL, sk, sizeof(sk), out,
+                                                    sizeof(out), &n));
+        ASSERT_EQ(n, 91u);
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(&manifest, NULL, sizeof(sk),
+                                                    out, sizeof(out), &n));
+        ASSERT_EQ(n, 91u);
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(&manifest, sk, sizeof(sk),
+                                                    NULL, sizeof(out), &n));
+        ASSERT_EQ(n, 91u);
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(&manifest, sk, sizeof(sk),
+                                                    out, sizeof(out), NULL));
+        ASSERT(bam_pq_untouched(out, sizeof(out)));
+        {
+            uint8_t *hi = (uint8_t *)(uintptr_t)32;
+            n = 91;
+            ASSERT(!vcs_build_artifact_manifest_pq_sign(
+                &manifest, hi, SIZE_MAX - 8, out, sizeof(out), &n));
+            ASSERT_EQ(n, 91u);
+        }
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
+static int test_bf_bam_pq_alias(void)
+{
+    int failures = 0;
+    TEST("build_artifact_manifest: PQ envelope rejects aliased spans") {
+        uint8_t pk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN];
+        uint8_t sk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_SK_LEN];
+        struct vcs_build_artifact_manifest_pq manifest;
+        union {
+            struct vcs_build_artifact_manifest_pq manifest;
+            uint8_t raw[sizeof(struct vcs_build_artifact_manifest_pq) +
+                        VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN];
+        } claim, claim_saved;
+        union {
+            uint8_t raw[VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN + sizeof(size_t)];
+            size_t out_len;
+        } length, length_saved;
+        union {
+            uint8_t raw[VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN +
+                        VCS_BUILD_ARTIFACT_MANIFEST_PQ_SK_LEN];
+            uint8_t sk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_SK_LEN];
+        } secret, secret_saved;
+        size_t n = 91;
+        memset(pk, 4, sizeof(pk));
+        memset(sk, 9, sizeof(sk));
+        bam_pq_base(&manifest, pk);
+        memset(&claim, 0xa5, sizeof(claim));
+        claim.manifest = manifest;
+        memcpy(&claim_saved, &claim, sizeof(claim));
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(
+            &claim.manifest, sk, sizeof(sk), claim.raw, sizeof(claim.raw), &n));
+        ASSERT_EQ(n, 91u);
+        ASSERT(memcmp(&claim, &claim_saved, sizeof(claim)) == 0);
+        memset(&length, 0xa5, sizeof(length));
+        memcpy(&length_saved, &length, sizeof(length));
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(
+            &manifest, sk, sizeof(sk), length.raw, sizeof(length.raw),
+            &length.out_len));
+        ASSERT(memcmp(&length, &length_saved, sizeof(length)) == 0);
+        memset(&secret, 0xa5, sizeof(secret));
+        memcpy(secret.raw, sk, sizeof(sk));
+        memcpy(&secret_saved, &secret, sizeof(secret));
+        n = 91;
+        ASSERT(!vcs_build_artifact_manifest_pq_sign(
+            &manifest, secret.raw, sizeof(sk), secret.raw + 16,
+            sizeof(secret.raw) - 16, &n));
+        ASSERT_EQ(n, 91u);
+        ASSERT(memcmp(&secret, &secret_saved, sizeof(secret)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool bam_pq_match_closed(const struct vcs_build_artifact_manifest_pq *manifest,
+                                const uint8_t artifact[4])
+{
+    char name[VCS_BUILD_ARTIFACT_MANIFEST_PQ_TEXT_LEN];
+    uint8_t root[32];
+    uint8_t wrong[4];
+    memcpy(root, manifest->manifest_root, 32);
+    bam_pq_text(name, "bin/z23");
+    if (!vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, root, artifact, 4, name))
+        return false;
+    wrong[0] = artifact[0];
+    wrong[1] = artifact[1];
+    wrong[2] = artifact[2];
+    wrong[3] = (uint8_t)(artifact[3] ^ 1u);
+    if (vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, root, wrong, 4, name))
+        return false;
+    if (vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, root, artifact, 3, name))
+        return false;
+    root[0] ^= 1u;
+    if (vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, root, artifact, 4, name))
+        return false;
+    root[0] ^= 1u;
+    if (vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, root, artifact, 4, "libz23.a"))
+        return false;
+    if (vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, root, artifact, 4, manifest->artifact_name))
+        return false;
+    if (vcs_build_artifact_manifest_pq_matches_artifact(
+            manifest, manifest->manifest_root, artifact, 4, name))
+        return false;
+    return !vcs_build_artifact_manifest_pq_matches_artifact(
+        NULL, root, artifact, 4, name);
+}
+
+static int test_bf_bam_pq_roundtrip(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_SK_LEN];
+    TEST("build_artifact_manifest: SLH-DSA-SHAKE-192s envelope roundtrip") {
+        struct bam_pq_rng rng = {.fill = 7};
+        uint8_t pk[VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN];
+        uint8_t wrong_pin[VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN];
+        uint8_t artifact[4] = {'z', '2', '3', '!'};
+        uint8_t wire[VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN + 32];
+        uint8_t again[VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN];
+        uint8_t saved_tail[32];
+        struct vcs_build_artifact_manifest_pq manifest;
+        struct vcs_build_artifact_manifest_pq parsed;
+        struct vcs_build_artifact_manifest_pq painted;
+        union {
+            struct vcs_build_artifact_manifest_pq parsed;
+            uint8_t raw[sizeof(struct vcs_build_artifact_manifest_pq) + 64];
+        } alias, alias_saved;
+        size_t n = 0;
+        size_t n2 = 0;
+        enum zcl_slhdsa_status st;
+        memset(sk, 0, sizeof(sk));
+        memset(wire, 0xa5, sizeof(wire));
+        st = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, bam_pq_rng_fill, &rng,
+                               pk, sizeof(pk), sk, sizeof(sk));
+        ASSERT_EQ(st, ZCL_SLHDSA_OK);
+        bam_pq_base(&manifest, pk);
+        sha3_256(artifact, sizeof(artifact), manifest.binary_sha3);
+        manifest.signature[0] = 0xa5;
+        ASSERT(vcs_build_artifact_manifest_pq_sign(
+            &manifest, sk, sizeof(sk), wire, sizeof(wire), &n));
+        ASSERT_EQ(n, (size_t)VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN);
+        ASSERT(memcmp(wire, "ZBAMPQ", 6) == 0);
+        ASSERT_EQ(wire[6], (uint8_t)1);
+        ASSERT_EQ(wire[7], (uint8_t)0);
+        ASSERT(memcmp(wire + 152, "\x00\xf1\x53\x65\x00\x00\x00\x00", 8) == 0);
+        ASSERT_EQ(wire[160], (uint8_t)4);
+        ASSERT_EQ(wire[168], (uint8_t)3);
+        ASSERT(memcmp(wire + 172, "\x04\x03\x02\x01", 4) == 0);
+        ASSERT(memcmp(wire + 176, "x86_64-unknown-linux-gnu", 24) == 0);
+        ASSERT_EQ(wire[200], (uint8_t)0);
+        ASSERT(memcmp(wire + 240, "bin/z23", 7) == 0);
+        ASSERT(bam_pq_untouched(wire + n, sizeof(wire) - n));
+        manifest.signature[0] ^= 0xff;
+        ASSERT(vcs_build_artifact_manifest_pq_sign(
+            &manifest, sk, sizeof(sk), again, sizeof(again), &n2));
+        ASSERT_EQ(n2, n);
+        ASSERT(memcmp(wire, again, VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN) == 0);
+        memset(&parsed, 0xa5, sizeof(parsed));
+        ASSERT(vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 0, &parsed));
+        ASSERT(memcmp(parsed.manifest_root, manifest.manifest_root, 32) == 0);
+        ASSERT(memcmp(parsed.binary_sha3, manifest.binary_sha3, 32) == 0);
+        ASSERT(memcmp(parsed.source_root, manifest.source_root, 32) == 0);
+        ASSERT(memcmp(parsed.builder_pk, pk, sizeof(pk)) == 0);
+        ASSERT_EQ(parsed.built_at_unix, manifest.built_at_unix);
+        ASSERT_EQ(parsed.binary_bytes, manifest.binary_bytes);
+        ASSERT_EQ(parsed.entry_count, manifest.entry_count);
+        ASSERT_EQ(parsed.manifest_flags, manifest.manifest_flags);
+        ASSERT_STR_EQ(parsed.target_triple, "x86_64-unknown-linux-gnu");
+        ASSERT_STR_EQ(parsed.artifact_name, "bin/z23");
+        ASSERT(memcmp(parsed.signature, wire + 8 + 296, 16224) == 0);
+        ASSERT(bam_pq_match_closed(&parsed, artifact));
+        memset(wrong_pin, 0xee, sizeof(wrong_pin));
+        memset(&painted, 0xa5, sizeof(painted));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(
+            wire, n, wrong_pin, sizeof(wrong_pin), &painted));
+        ASSERT(bam_pq_untouched((const uint8_t *)&painted, sizeof(painted)));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(
+            wire, n, pk, sizeof(pk) - 1, &painted));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 1, &painted));
+        ASSERT(vcs_build_artifact_manifest_pq_verify(
+            wire, n, pk, sizeof(pk), &parsed));
+        memcpy(saved_tail, wire + 8 + 96, 32);
+        wire[8 + 96] ^= 1u;
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(
+            wire, n, pk, sizeof(pk), &painted));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 0, &painted));
+        memcpy(wire + 8 + 96, saved_tail, 32);
+        wire[8 + 64] ^= 1u;
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 0, &painted));
+        wire[8 + 64] ^= 1u;
+        wire[8 + 164] ^= 1u;
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 0, &painted));
+        wire[8 + 164] ^= 1u;
+        wire[n - 1] ^= 1u;
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n, pk, sizeof(pk),
+                                                      &painted));
+        wire[n - 1] ^= 1u;
+        wire[0] ^= 1u;
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 0, &painted));
+        wire[0] ^= 1u;
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n - 1, NULL, 0, &painted));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(wire, n + 1, NULL, 0, &painted));
+        ASSERT(vcs_build_artifact_manifest_pq_verify(wire, n, NULL, 0, &parsed));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(
+            wire, n, wire + 8 + 96, VCS_BUILD_ARTIFACT_MANIFEST_PQ_PK_LEN, &painted));
+        memset(&alias, 0xa5, sizeof(alias));
+        memcpy(alias.raw, wire, VCS_BUILD_ARTIFACT_MANIFEST_PQ_WIRE_LEN);
+        memcpy(&alias_saved, &alias, sizeof(alias));
+        ASSERT(!vcs_build_artifact_manifest_pq_verify(
+            alias.raw, n, NULL, 0, &alias.parsed));
+        ASSERT(memcmp(&alias, &alias_saved, sizeof(alias)) == 0);
+        bam_pq_text(manifest.artifact_name, "libz23.a");
+        bam_pq_text(manifest.target_triple, "a-b");
+        ASSERT(vcs_build_artifact_manifest_pq_sign(
+            &manifest, sk, sizeof(sk), again, sizeof(again), &n2));
+        ASSERT(vcs_build_artifact_manifest_pq_verify(again, n2, pk, sizeof(pk),
+                                                     &parsed));
+        ASSERT_STR_EQ(parsed.artifact_name, "libz23.a");
+        ASSERT_STR_EQ(parsed.target_triple, "a-b");
+        ASSERT(bam_pq_untouched((const uint8_t *)&painted, sizeof(painted)));
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
+static int test_bf_build_artifact_manifest_pq(void)
+{
+    int failures = 0;
+    failures += test_bf_bam_pq_reject();
+    failures += test_bf_bam_pq_alias();
+    failures += test_bf_bam_pq_roundtrip();
+    return failures;
+}
+
 static int test_bf_content_contracts(void)
 {
     int failures = 0;
@@ -3794,6 +4174,7 @@ static int test_bf_content_contracts(void)
                VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES);
         PASS();
     } _test_next:;
+    failures += test_bf_build_artifact_manifest_pq();
     return failures;
 }
 
