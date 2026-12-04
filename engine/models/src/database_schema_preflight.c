@@ -461,14 +461,14 @@ bool node_db_read_runtime_schema(sqlite3 *db, int32_t *version,
                                  const char **detail)
 {
     if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
-        *detail = "SCHEMA_VERSION_UNKNOWN: cannot start schema read snapshot";
+        *detail = "SCHEMA_VERSION_UNKNOWN: could not begin checking the database version. Close and reopen Z23, then try again.";
         return false;
     }
     bool ok = node_db_read_schema_marker(db, version, detail) == SQLITE_OK;
     if (ok && *version == NODE_DB_MAX_SCHEMA)
         ok = migration_ledger_consistent(db, *version, detail);
     if (sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK) {
-        *detail = "SCHEMA_VERSION_UNKNOWN: cannot close schema read snapshot";
+        *detail = "SCHEMA_VERSION_UNKNOWN: could not finish checking the database version. Close and reopen Z23, then try again.";
         return false;
     }
     return ok;

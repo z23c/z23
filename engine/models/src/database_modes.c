@@ -140,11 +140,11 @@ int64_t node_db_utxo_count_gauge(struct node_db *ndb)
         if (log_throttle_should_emit(&warn, 1, now,
                                      UTXO_COUNT_REFRESH_WARN_SECS, &reps)) {
             if (have_good)
-                LOG_WARN("db", "[db] utxo count gauge: refresh failed (%s); "
-                         "serving the last good value", ndb->path);
+                LOG_WARN("db", "[db] Could not update the unspent output count (%s); "
+                         "showing the last known count. Wait for the next refresh.", ndb->path);
             else
-                LOG_WARN("db", "[db] utxo count gauge: refresh failed (%s); "
-                         "no good value yet, serving 0", ndb->path);
+                LOG_WARN("db", "[db] Could not update the unspent output count (%s); "
+                         "showing 0 until a count is available. Wait for the next refresh.", ndb->path);
         }
         return have_good ? last : 0;
     }

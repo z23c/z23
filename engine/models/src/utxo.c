@@ -418,7 +418,7 @@ bool db_utxo_count_rows_and_distinct_txids(struct node_db *ndb,
 int64_t db_utxo_count_missing_heights(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
-        LOG_RETURN(-1, "utxo", "count_missing_heights: db unavailable");
+        LOG_RETURN(-1, "utxo", "Cannot check unspent outputs for missing block heights because the database is not open. Open the database and try again.");
     sqlite3_stmt *s = NULL;
     AR_QUERY_INT64_BOUND(ndb, s,
         "SELECT COUNT(*) FROM utxos WHERE height = 0 AND value > 0",
@@ -428,7 +428,7 @@ int64_t db_utxo_count_missing_heights(struct node_db *ndb)
 int db_utxo_repair_missing_heights_from_tx_index(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
-        LOG_ERR("utxo", "repair_missing_heights: db unavailable");
+        LOG_ERR("utxo", "Cannot restore missing block heights for unspent outputs because the database is not open. Open the database and try again.");
     if (!node_db_exec(ndb,
             "UPDATE utxos SET height = ("
             "  SELECT t.block_height FROM transactions t"
@@ -437,7 +437,7 @@ int db_utxo_repair_missing_heights_from_tx_index(struct node_db *ndb)
             "  SELECT 1 FROM transactions t"
             "  WHERE t.txid = utxos.txid AND t.block_height IS NOT NULL"
             ")")) {
-        LOG_ERR("utxo", "repair_missing_heights: update failed");
+        LOG_ERR("utxo", "Could not restore missing block heights for unspent outputs. Check the database error above before trying again.");
     }
     return sqlite3_changes(ndb->db);
 }
