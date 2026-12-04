@@ -394,7 +394,7 @@ bool mvap_response_decode(const uint8_t *in, size_t in_len,
         LOG_FAIL(MVAP_TAG, "null argument in=%p out=%p", (const void *)in,
                  (void *)out);
     if (in_len < MVAP_RESP_FIXED)
-        LOG_FAIL(MVAP_TAG, "short response record len=%zu need>=%d", in_len,
+        LOG_FAIL(MVAP_TAG, "The agent reply is incomplete (%zu bytes; at least %d required). Reconnect and try again.", in_len,
                  MVAP_RESP_FIXED);
     if (zcl_read_u32_le(in + 0) != MVAP_MAGIC)
         LOG_FAIL(MVAP_TAG, "bad magic 0x%08x", zcl_read_u32_le(in + 0));
@@ -405,12 +405,12 @@ bool mvap_response_decode(const uint8_t *in, size_t in_len,
 
     uint16_t blen = zcl_read_u16_le(in + 48);
     if (blen > MVAP_BODY_MAX || (size_t)MVAP_RESP_FIXED + blen != in_len)
-        LOG_FAIL(MVAP_TAG, "body length %u inconsistent with record %zu",
+        LOG_FAIL(MVAP_TAG, "The agent reply has an invalid text length (%u in a %zu-byte record). Check client and broker compatibility.",
                  blen, in_len);
 
     /* The encoder writes strnlen(body) bytes; see the request decoder. */
     if (blen && memchr(in + MVAP_RESP_FIXED, 0, blen) != NULL)
-        LOG_FAIL(MVAP_TAG, "body carries an embedded NUL (length %u)", blen);
+        LOG_FAIL(MVAP_TAG, "The agent reply contains an unexpected zero byte in its text (%u bytes). Check the sender that created the reply.", blen);
 
     struct mvap_response r = { 0 };
     r.verb       = zcl_read_u16_le(in + 6);

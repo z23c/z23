@@ -93,7 +93,7 @@ static bool sender_control_cred(struct msghdr *msg, struct agent_peer_cred *out)
         struct ucred uc;
         memcpy(&uc, CMSG_DATA(c), sizeof(uc));
         if (uc.pid <= 0)
-            LOG_FAIL(BROKER_TAG, "invalid sender pid=%d", uc.pid);
+            LOG_FAIL(BROKER_TAG, "Cannot verify the message sender (process ID %d). Reconnect the agent session.", uc.pid);
         out->pid = uc.pid;
         out->uid = uc.uid;
         out->gid = uc.gid;

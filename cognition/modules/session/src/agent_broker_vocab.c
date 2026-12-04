@@ -314,7 +314,7 @@ bool mvap_request_to_query_request(const struct mvap_request *req,
 
     const struct mvap_verb_row *row = mvap_verb_row(req->verb);
     if (!row)
-        LOG_FAIL(VOCAB_TAG, "verb %u names no row in the canonical join",
+        LOG_FAIL(VOCAB_TAG, "Request operation %u is not supported. Check that the client and broker use compatible versions.",
                  req->verb);
     /* WHICH query this is comes off the join row, so INSPECT_PROPERTY and
      * ENUMERATE_PROPERTIES arrive here as two different canonical values and
@@ -324,9 +324,9 @@ bool mvap_request_to_query_request(const struct mvap_request *req,
      * gives — read once, from the join. */
     enum metaverse_query q;
     if (!mvap_verb_row_query(row, &q))
-        LOG_FAIL(VOCAB_TAG, "verb %u is not a query", req->verb);
+        LOG_FAIL(VOCAB_TAG, "Operation %u cannot read information. Choose a query operation.", req->verb);
     if (q == METAVERSE_QUERY_NONE)
-        LOG_FAIL(VOCAB_TAG, "query verb %u has no canonical query", req->verb);
+        LOG_FAIL(VOCAB_TAG, "Query operation %u has no matching query. Check client and broker compatibility.", req->verb);
 
     memset(out, 0, sizeof(*out));
     snprintf(out->actor, sizeof(out->actor), "%s", actor);
@@ -357,14 +357,14 @@ bool mvap_request_to_action_request(const struct mvap_request *req,
 
     const struct mvap_verb_row *row = mvap_verb_row(req->verb);
     if (!row)
-        LOG_FAIL(VOCAB_TAG, "verb %u names no row in the canonical join",
+        LOG_FAIL(VOCAB_TAG, "Request operation %u is not supported. Check that the client and broker use compatible versions.",
                  req->verb);
     /* A QUERY has no action to project, and the refusal is the accessor's, not
      * a class test restated here. Before the split this function would happily
      * build an action request for a read, carrying the reserved INSPECT bit. */
     enum metaverse_action action;
     if (!mvap_verb_row_action(row, &action))
-        LOG_FAIL(VOCAB_TAG, "verb %u is not an action", req->verb);
+        LOG_FAIL(VOCAB_TAG, "Operation %u cannot perform an action. Choose an action operation.", req->verb);
     if (req->value_zats > (uint64_t)INT64_MAX)
         LOG_FAIL(VOCAB_TAG, "value %llu cannot be a canonical zatoshi amount",
                  (unsigned long long)req->value_zats);
