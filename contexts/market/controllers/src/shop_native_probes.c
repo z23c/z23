@@ -323,7 +323,9 @@ bool shop_provision_products_json(const char *datadir,
     struct platform_positioned_file file;
     platform_positioned_file_init(&file);
     if (!platform_positioned_file_open(&file, input_path)) {
-        (void)snprintf(err, err_size, "cannot open %s", input_path);
+        (void)snprintf(err, err_size,
+                       "Cannot open %s. Check that the product file exists and is readable.",
+                       input_path);
         LOG_FAIL(SHOP_TAG, "products input unreadable: %s", input_path);
     }
     char buf[SHOP_PRODUCTS_JSON_MAX + 1];
@@ -340,12 +342,16 @@ bool shop_provision_products_json(const char *datadir,
                                                 (size_t)input_size, 0);
     platform_positioned_file_close(&file);
     if (got < 0 || (uint64_t)got != input_size) {
-        (void)snprintf(err, err_size, "read failed on %s", input_path);
+        (void)snprintf(err, err_size,
+                       "Could not read all of %s. Check the product file and try again.",
+                       input_path);
         LOG_FAIL(SHOP_TAG, "products input read error: %s", input_path);
     }
     size_t len = (size_t)got;
     if (len == 0) {
-        (void)snprintf(err, err_size, "%s is empty", input_path);
+        (void)snprintf(err, err_size,
+                       "%s is empty. Add your product details before importing it.",
+                       input_path);
         LOG_FAIL(SHOP_TAG, "products input is empty: %s", input_path);
     }
     char store_dir[1024];

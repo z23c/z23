@@ -95,7 +95,8 @@ static bool rpc_storebuy_catalog(const struct json_value *params, bool help,
     if (help) {
         json_set_str(result,
             "storebuy_catalog\n"
-            "\nProducts this node's store currently offers.\n"
+            "\nBrowse products offered by this node's store.\n"
+            "An empty list means this store has no products to show yet.\n"
             "\nResult: {ok, products:[{product_id, name, token_id, "
             "price_zatoshi, tokens_per_purchase, has_file}]}\n");
         return true;

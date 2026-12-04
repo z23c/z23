@@ -269,7 +269,8 @@ static const char *buy_read_required(const char *form, size_t body_len,
                         sizeof(bp->change)) ||
         !web_form_field(form, body_len, "fee", bp->fee_s,
                         sizeof(bp->fee_s)))
-        return "root, token_recv, change, and fee are required";
+        return "Complete the purchase details: listing ID (root), token receiving "
+               "address (token_recv), change address (change), and fee.";
     return NULL;
 }
 
@@ -285,7 +286,8 @@ static const char *buy_read_confirm(const char *form, size_t body_len,
         if (strcmp(confirm_s, "true") == 0 || strcmp(confirm_s, "1") == 0)
             bp->confirm = true;
         else
-            bad = "confirm must be \"true\" to arm money";
+            bad = "To authorize this purchase, set confirm to \"true\". "
+                  "Leave confirm out to review the purchase plan first.";
     }
     return bad;
 }
