@@ -150,7 +150,7 @@ static int64_t cc_get_address_index_cursor(void)
     if (!db) return CATALOG_CURSOR_UNAVAILABLE;
     int64_t cursor = -1;
     if (!address_index_get_cursor(db, &cursor)) {
-        LOG_WARN("catalog_completeness", "address_index_get_cursor failed");
+        LOG_WARN("catalog_completeness", "Could not read address index sync progress; check earlier database errors for details.");
         return CATALOG_CURSOR_UNAVAILABLE;
     }
     return cursor;
@@ -165,7 +165,7 @@ static int64_t cc_get_txindex_cursor(void)
     if (!db) return CATALOG_CURSOR_UNAVAILABLE;
     int64_t cursor = -1;
     if (!txindex_projection_get_cursor(db, &cursor)) {
-        LOG_WARN("catalog_completeness", "txindex_projection_get_cursor failed");
+        LOG_WARN("catalog_completeness", "Could not read transaction index sync progress; check earlier database errors for details.");
         return CATALOG_CURSOR_UNAVAILABLE;
     }
     return cursor;    /* -1 == "nothing folded yet", a legit low cursor */
@@ -178,7 +178,7 @@ static int64_t cc_get_zslp_ledger_cursor(void)
     int32_t h = -1;
     uint8_t digest[32];
     if (!zslp_ledger_get_cursor(ndb, &h, digest)) {
-        LOG_WARN("catalog_completeness", "zslp_ledger_get_cursor failed");
+        LOG_WARN("catalog_completeness", "Could not read token ledger sync progress; check earlier database errors for details.");
         return CATALOG_CURSOR_UNAVAILABLE;
     }
     return (int64_t)h;    /* -1 == "nothing folded yet", a legit low cursor */

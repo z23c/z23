@@ -160,7 +160,7 @@ bool seal_kv_insert_candidate_in_tx(struct sqlite3 *db,
     struct seal_record newest;
     bool found = false;
     if (!seal_kv_newest(db, &newest, &found)) {
-        LOG_WARN("seal", "[seal] insert: newest read failed G=%d", r->height);
+        LOG_WARN("seal", "[seal] Could not read the latest checkpoint before saving G=%d; check earlier database errors for details.", r->height);
         return false;
     }
     if (found && r->height <= newest.height) {
@@ -175,20 +175,20 @@ bool seal_kv_insert_candidate_in_tx(struct sqlite3 *db,
     rec.ratified = 0;
     uint8_t blob[SEAL_RECORD_BYTES];
     if (!seal_serialize(&rec, blob)) {
-        LOG_WARN("seal", "[seal] insert: serialize failed G=%d", r->height);
+        LOG_WARN("seal", "[seal] Could not encode the checkpoint for saving G=%d; include this message in a bug report.", r->height);
         return false;
     }
     char key[24];
     seal_slot_key(slot, key);
     if (!progress_meta_set_in_tx(db, key, blob, sizeof(blob))) {
-        LOG_WARN("seal", "[seal] insert: slot %d write failed G=%d",
+        LOG_WARN("seal", "[seal] Could not save checkpoint slot %d G=%d; check available disk space and earlier database errors.",
                  slot, r->height);
         return false;
     }
     uint8_t hb[8];
     put_u64_le(hb, (uint64_t)slot);
     if (!progress_meta_set_in_tx(db, SEAL_HEAD_KEY, hb, sizeof(hb))) {
-        LOG_WARN("seal", "[seal] insert: head write failed G=%d", r->height);
+        LOG_WARN("seal", "[seal] Could not save the latest checkpoint position G=%d; check available disk space and earlier database errors.", r->height);
         return false;
     }
     return true;
@@ -309,7 +309,7 @@ bool seal_kv_mark_ratified_in_tx(struct sqlite3 *db, int slot,
     char key[24];
     seal_slot_key(slot, key);
     if (!progress_meta_set_in_tx(db, key, blob, sizeof(blob))) {
-        LOG_WARN("seal", "[seal] ratify: slot %d rewrite failed G=%d",
+        LOG_WARN("seal", "[seal] Could not save checkpoint confirmation in slot %d G=%d; check available disk space and earlier database errors.",
                  slot, r->height);
         return false;
     }

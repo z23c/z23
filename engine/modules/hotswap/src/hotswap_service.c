@@ -301,7 +301,7 @@ static bool service_fields_reject(
         !contract->frozen_kat ? "contract.frozen_kat" : "candidate.vtable";
     char detail[256];
     (void)snprintf(detail, sizeof(detail),
-                   "missing %s; correct the field and reprobe", field);
+                   "The service update is missing %s; correct the field and reprobe (run the compatibility check again).", field);
     return reject(report, "fields", false, detail);
 }
 
