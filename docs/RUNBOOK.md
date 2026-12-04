@@ -11,6 +11,27 @@ your configured path if it differs. Service commands assume the checked-in
 `z23-node.service` user unit is installed. Recovery, deployment, and timer
 changes require the operator's authority.
 
+## 60-Second Everyday Triage
+
+Use this table when something is already wrong. Run the one command on that
+row and read the one explanation beside it. Every example names
+`--datadir=/tmp/z23-everyday-triage` so copying it cannot select a live node.
+Replace that path with the directory you are checking, and replace `APP` with
+the app name. If the node is not up, start with the first row. The peer, sync,
+and backup rows ask the running node at the datadir you name. Longer
+procedures are the sections further down this page.
+
+| Symptom | Command | What it means |
+|---------|---------|---------------|
+| Node won't start | `z23 core node bootstatus --datadir=/tmp/z23-everyday-triage` | Reads the on-disk boot beacon in that directory before RPC is up. `stage` and `blocker` show how far startup got, and `NO_BOOT_STATUS` means startup never wrote a beacon. |
+| Datadir locked | `z23 core wallet recovery status --datadir=/tmp/z23-everyday-triage` | `DATADIR_LOCKED` means a live process already holds that directory's zclassic23.pid single-writer lock. The check is read-only and never prints a recovery phrase. |
+| 0 peers | `z23 core network peers list --datadir=/tmp/z23-everyday-triage` | Lists the peers connected to the node at that datadir. An empty list means no peer is connected. |
+| Stuck syncing | `z23 core sync status --datadir=/tmp/z23-everyday-triage` | Reports the sync phase and the gap to the network tip, in blocks. A phase that stays idle or failed while the height does not move is a stall. |
+| App won't open | `z23 app open --name=APP --datadir=/tmp/z23-everyday-triage` | Names the result, such as `not_installed`, `no_desktop`, or `already_open`, or a spawn failure. It does not install or rewrite the app. |
+| How do I safely check my backup? | `z23 core wallet backup status --datadir=/tmp/z23-everyday-triage` | Tells you whether a backup is available and when the last run finished. It does not restore, decrypt, or write a backup. |
+
+---
+
 ## Soak / chaos harnesses
 
 Run `make test-crash-bootstrap` (C7 kill-9) and `make soak-ci` (C6 soak proxy)
