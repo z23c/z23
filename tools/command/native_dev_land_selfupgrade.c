@@ -58,7 +58,10 @@
 
 #include "command/native_dev_land_selfupgrade.h"
 
+#include "base/hex.h"
 #include "json/json.h"
+#include "platform/positioned_file.h"
+#include "sha3/sha3.h"
 #include "util/path_util.h"
 #include "util/spawn.h"
 
@@ -79,6 +82,7 @@
 
 struct su_state {
     char candidate[SU_SHA_LEN + 1];
+    char candidate_identity[65];
     int matches;
     long long last_seq;
     char previous[ZCL_LAND_SELFUPGRADE_PATH_MAX];
@@ -125,15 +129,174 @@ static bool su_sha_ok(const char *sha)
     return zcl_is_lower_hex(sha, SU_SHA_LEN);
 }
 
+/* Callers supply validated or locally encoded 64-byte SHA3-256 hex strings. */
+static bool su_digest_equal(const char *a, const char *b)
+{
+    volatile unsigned diff = 0;
+    for (size_t i = 0; i < 64; i++)
+        diff = diff | ((unsigned char)a[i] ^ (unsigned char)b[i]);
+    return diff == 0;
+}
+
 #if defined(ZCL_TESTING)
 static _Thread_local bool g_su_test_finish_sync_failure;
 static _Thread_local bool g_su_test_finishing;
+static _Thread_local bool g_su_test_trial_sync_failure;
+
+void zcl_land_selfupgrade_test_trial_sync_failure(bool fail)
+{
+    g_su_test_trial_sync_failure = fail;
+}
 
 void zcl_land_selfupgrade_test_finish_sync_failure(bool fail)
 {
     g_su_test_finish_sync_failure = fail;
 }
 #endif
+
+static bool su_refuse(const char *code)
+{
+    fprintf(stderr, "{\"event\":\"land.selfupgrade.refused\",\"code\":\"%s\"}\n", code);
+    return false;
+}
+
+static bool su_path_canonical(const char *path)
+{
+    char resolved[PATH_MAX];
+    return path && path[0] == '/' && !strpbrk(path, "\r\n") &&
+        realpath(path, resolved) && strcmp(path, resolved) == 0;
+}
+
+static bool su_dir_safe(const char *path)
+{
+    struct stat st;
+    return su_path_canonical(path) &&
+        lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+        st.st_uid == geteuid() && !(st.st_mode & (S_IWGRP | S_IWOTH));
+}
+
+static bool su_parent_path(const char *path, char parent[ZCL_LAND_SELFUPGRADE_PATH_MAX])
+{
+    if (!path || path[0] != '/' || strpbrk(path, "\r\n")) return false;
+    const char *end = strrchr(path, '/');
+    size_t n = (size_t)(end - path);
+    if (!end[1] || !strcmp(end + 1, ".") || !strcmp(end + 1, "..") ||
+        n >= ZCL_LAND_SELFUPGRADE_PATH_MAX) return false;
+    if (!n) n = 1;
+    memcpy(parent, path, n);
+    parent[n] = '\0';
+    return true;
+}
+
+static bool su_ensure_dir(const char *path)
+{
+    char parent[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (su_dir_safe(path)) return true;
+    if (!su_parent_path(path, parent) || !su_dir_safe(parent)) return false;
+    return (mkdir(path, 0700) == 0 || errno == EEXIST) && su_dir_safe(path);
+}
+
+static int su_open_regular_at(int dirfd, const char *path)
+{
+    int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        !(st.st_mode & (S_IWGRP | S_IWOTH))) return fd;
+    if (close(fd) != 0) su_refuse("file_close_failed");
+    errno = EINVAL;
+    return -1;
+}
+
+static int su_open_regular(const char *path)
+{
+    return su_open_regular_at(AT_FDCWD, path);
+}
+
+static bool su_unlink(const char *path)
+{
+    return unlink(path) == 0 || errno == ENOENT || su_refuse("file_cleanup_failed");
+}
+
+static bool su_executable(int fd)
+{
+    struct stat st;
+    return fstat(fd, &st) == 0 && st.st_size > 0 && (st.st_mode & S_IXUSR);
+}
+
+static bool su_slot_dir_safe(const char *dir)
+{
+    char slots[ZCL_LAND_SELFUPGRADE_PATH_MAX], root[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    return su_dir_safe(dir) && su_parent_path(dir, slots) && su_dir_safe(slots) &&
+        su_parent_path(slots, root) && su_dir_safe(root);
+}
+
+static bool su_owned_directory(int fd)
+{
+    struct stat st;
+    return fstat(fd, &st) == 0 && st.st_uid == geteuid() &&
+        !(st.st_mode & (S_IWGRP | S_IWOTH));
+}
+
+/* Walk from / so every lookup uses an already opened parent. The upgrade
+ * root and both directories below it must have safe ownership and mode. */
+static int su_open_slot_parent(char *parent, size_t root_len)
+{
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open("/", flags);
+    char *cursor;
+    for (char *part = strtok_r(parent, "/", &cursor); part && fd >= 0;
+         part = strtok_r(NULL, "/", &cursor)) {
+        int next = openat(fd, part, flags);
+        if (close(fd) != 0) su_refuse("slot_directory_close_failed");
+        fd = next;
+        if (fd >= 0 && (size_t)(part - parent) + strlen(part) >= root_len &&
+            !su_owned_directory(fd)) {
+            if (close(fd) != 0) su_refuse("slot_directory_close_failed");
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static int su_open_slot(const char *path)
+{
+    char parent[ZCL_LAND_SELFUPGRADE_PATH_MAX], slots[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    char root[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (!su_parent_path(path, parent) || !su_path_canonical(parent) ||
+        !su_parent_path(parent, slots) || !su_parent_path(slots, root)) return -1;
+    int dirfd = su_open_slot_parent(parent, strlen(root));
+    if (dirfd < 0) return -1;
+    int fd = su_open_regular_at(dirfd, strrchr(path, '/') + 1);
+    if (close(dirfd) != 0) su_refuse("slot_directory_close_failed");
+    if (fd < 0 || su_executable(fd)) return fd;
+    if (close(fd) != 0) su_refuse("slot_close_failed");
+    return -1;
+}
+
+static bool su_file_snapshot(int fd, struct platform_positioned_file_snapshot *snapshot)
+{
+    /* View the already opened POSIX descriptor without taking ownership. */
+    const struct platform_positioned_file file = {.native = (uintptr_t)fd};
+    return platform_positioned_file_snapshot(&file, snapshot);
+}
+
+static bool su_path_matches(const char *path,
+                            const struct platform_positioned_file_snapshot *expected)
+{
+    int fd = su_open_slot(path);
+    if (fd < 0) return false;
+    struct platform_positioned_file_snapshot current;
+    bool matches = !expected || (su_file_snapshot(fd, &current) &&
+        platform_positioned_file_snapshot_equal(expected, &current));
+    return close(fd) == 0 && matches;
+}
+
+static bool su_temp_name(const char *path, char *tmp, size_t cap)
+{
+    int n = snprintf(tmp, cap, "%s.XXXXXX", path);
+    return n >= 0 && (size_t)n < cap;
+}
 
 static bool su_sync_directory(const char *root)
 {
@@ -146,20 +309,24 @@ static bool su_sync_directory(const char *root)
 
 /* The file and its containing directory must both survive a restart. */
 static bool su_publish_file(FILE *file, const char *tmp, const char *path,
-                            const char *root)
+                            const char *root, bool replace, bool *published)
 {
     bool ok = fflush(file) == 0 && fsync(fileno(file)) == 0;
     if (fclose(file) != 0) ok = false;
-    if (!ok || rename(tmp, path) != 0) {
-        (void)unlink(tmp);
-        return false;
+    if (!ok || (replace ? rename(tmp, path) : link(tmp, path)) != 0) {
+        su_unlink(tmp);
+        return su_refuse("metadata_publish_failed");
     }
+    if (published) *published = true;
+    if (!replace && !su_unlink(tmp)) return false;
 #if defined(ZCL_TESTING)
     /* The rename happened: deliberately model uncertain durability, not a
      * clean refusal before mutation. Only the finish call enables this seam. */
     if (g_su_test_finishing && g_su_test_finish_sync_failure) return false;
+    if (published && g_su_test_trial_sync_failure)
+        return su_refuse("metadata_sync_failed");
 #endif
-    return su_sync_directory(root);
+    return su_sync_directory(root) || su_refuse("metadata_sync_failed");
 }
 #endif
 
@@ -170,7 +337,7 @@ bool zcl_land_selfupgrade_slot_path(const char *root, const char *sha,
     (void)root; (void)sha; (void)out; (void)cap;
     return false;
 #else
-    if (!root || !root[0] || !su_sha_ok(sha))
+    if (!root || root[0] != '/' || !out || !cap || !su_sha_ok(sha))
         return false;
     int n = snprintf(out, cap, "%s/slots/%s/z23-dev", root, sha);
     return n > 0 && (size_t)n < cap;
@@ -178,43 +345,178 @@ bool zcl_land_selfupgrade_slot_path(const char *root, const char *sha,
 }
 
 #if !defined(_WIN32)
-static bool su_copy(const char *src, const char *dst)
+static bool su_slot_dir(const char *root, const char *sha, char *dir, size_t cap)
 {
-    FILE *in = fopen(src, "rb");
-    FILE *out = in ? fopen(dst, "wb") : NULL;
-    char buf[8192];
-    size_t n;
-    bool ok = in && out;
-    while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0)
-        ok = fwrite(buf, 1, n, out) == n;
-    ok = ok && !ferror(in);
-    if (in)
-        fclose(in);
-    if (out) {
-        ok = ok && fflush(out) == 0 && fsync(fileno(out)) == 0;
-        ok = (fclose(out) == 0) && ok;
-    }
-    return ok && chmod(dst, 0755) == 0;
+    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (!zcl_land_selfupgrade_slot_path(root, sha, path, sizeof(path))) return false;
+    *strrchr(path, '/') = '\0';
+    int n = snprintf(dir, cap, "%s", path);
+    return n > 0 && (size_t)n < cap;
 }
 
-static bool su_same(const char *a, const char *b)
+static bool su_slot_directories(const char *root, const char *sha,
+    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], char path[ZCL_LAND_SELFUPGRADE_PATH_MAX])
 {
-    FILE *fa = fopen(a, "rb");
-    FILE *fb = fopen(b, "rb");
-    char x[4096], y[4096];
-    bool same = fa && fb;
-    while (same) {
-        size_t nx = fread(x, 1, sizeof(x), fa);
-        size_t ny = fread(y, 1, sizeof(y), fb);
-        same = nx == ny && memcmp(x, y, nx) == 0 && !ferror(fa) && !ferror(fb);
-        if (nx == 0 || !same)
-            break;
+    char slots[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    return zcl_path_join(slots, sizeof(slots), root, "slots") &&
+        su_slot_dir(root, sha, dir, ZCL_LAND_SELFUPGRADE_PATH_MAX) &&
+        zcl_land_selfupgrade_slot_path(root, sha, path, ZCL_LAND_SELFUPGRADE_PATH_MAX) &&
+        su_ensure_dir(root) && su_ensure_dir(slots) && su_sync_directory(root) &&
+        su_ensure_dir(dir) && su_sync_directory(slots);
+}
+
+static ssize_t su_pread(int fd, void *buf, size_t len, off_t offset)
+{
+    ssize_t n;
+    do { n = pread(fd, buf, len, offset); } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static bool su_same_fd(int a, int b)
+{
+    char left[8192], right[8192];
+    for (off_t at = 0;;) {
+        ssize_t n = su_pread(a, left, sizeof(left), at);
+        if (n < 0 || su_pread(b, right, sizeof(right), at) != n ||
+            memcmp(left, right, (size_t)n)) return false;
+        if (!n) return at > 0;
+        at += n;
     }
-    if (fa)
-        fclose(fa);
-    if (fb)
-        fclose(fb);
-    return same;
+}
+
+static bool su_write_bytes(int fd, const char *bytes, size_t len)
+{
+    while (len) {
+        ssize_t n = write(fd, bytes, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        bytes += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool su_copy_image(int source, int target, mode_t mode)
+{
+    char buf[8192];
+    for (off_t at = 0;;) {
+        ssize_t n = su_pread(source, buf, sizeof(buf), at);
+        if (n < 0) return false;
+        if (!n) break;
+        if (!su_write_bytes(target, buf, (size_t)n)) return false;
+        at += n;
+    }
+    return su_same_fd(source, target) && fchmod(target, mode) == 0 && fsync(target) == 0;
+}
+
+static bool su_image_sha3(int fd, char out[65]);
+
+/* A verified legacy install may repair an explicitly detected empty slot. */
+static bool su_publish_slot(const char *path, const char *dir, int source,
+                            const char *digest, bool replace_empty)
+{
+    char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
+    if (!su_temp_name(path, tmp, sizeof(tmp))) return su_refuse("slot_path_too_long");
+    int target = mkstemp(tmp);
+    if (target < 0) return su_refuse("slot_stage_failed");
+    char actual[65];
+    bool ok = su_copy_image(source, target, digest ? 0755 : 0500);
+    if (ok && digest) ok = su_image_sha3(target, actual) && su_digest_equal(actual, digest);
+    if (close(target) != 0) ok = false;
+    if (ok) ok = (replace_empty ? rename(tmp, path) : link(tmp, path)) == 0;
+    if (!su_unlink(tmp)) ok = false;
+    return (ok && su_sync_directory(dir)) || su_refuse("slot_publish_failed");
+}
+
+static bool su_legacy_digest_read(const char *dir, char digest[65])
+{
+    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (!zcl_path_join(path, sizeof(path), dir, "image.sha3")) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    int fd = su_open_regular(path);
+    if (fd < 0) return false;
+    char wire[65];
+    ssize_t n = su_pread(fd, wire, sizeof(wire), 0);
+    if (close(fd) == 0 && n == 64) {
+        wire[64] = '\0';
+        if (zcl_is_lower_hex(wire, 64)) {
+            memcpy(digest, wire, sizeof(wire));
+            return true;
+        }
+    }
+    errno = EINVAL;
+    return false;
+}
+
+static bool su_legacy_digest_write(const char *dir, const char *digest)
+{
+    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX], tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
+    if (!zcl_path_join(path, sizeof(path), dir, "image.sha3") ||
+        !su_temp_name(path, tmp, sizeof(tmp))) return su_refuse("slot_digest_path_unsafe");
+    int fd = mkstemp(tmp);
+    if (fd < 0) return su_refuse("slot_digest_stage_failed");
+    FILE *file = fdopen(fd, "w");
+    if (!file) {
+        if (close(fd) != 0) su_refuse("slot_digest_close_failed");
+        su_unlink(tmp);
+        return su_refuse("slot_digest_stream_failed");
+    }
+    if (fwrite(digest, 1, 64, file) == 64) return su_publish_file(file, tmp, path, dir, false, NULL);
+    if (fclose(file) != 0) su_refuse("slot_digest_close_failed");
+    su_unlink(tmp);
+    return su_refuse("slot_digest_write_failed");
+}
+
+static bool su_legacy_digest_matches(const char *dir, const char *expected, bool *recorded)
+{
+    char actual[65];
+    *recorded = su_legacy_digest_read(dir, actual);
+    if (!*recorded) return errno == ENOENT || su_refuse("slot_digest_record_invalid");
+    return su_digest_equal(expected, actual) || su_refuse("slot_digest_record_mismatch");
+}
+
+static bool su_slot_inactive(const char *root, const char *path)
+{
+    char current[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (!zcl_land_selfupgrade_pointer_read(root, current, sizeof(current))) return errno == ENOENT;
+    return strcmp(current, path) != 0;
+}
+
+static bool su_install_slot_file(const char *root, const char *dir, const char *path,
+                                 int source, const char *digest, bool recorded)
+{
+    int existing = su_open_regular(path);
+    if (existing < 0) {
+        if (errno != ENOENT) return su_refuse("slot_open_refused");
+        if (digest && !recorded && !su_slot_inactive(root, path))
+            return su_refuse("active_slot_repair_refused");
+        return su_publish_slot(path, dir, source, digest, false);
+    }
+    struct stat st;
+    bool empty = digest && fstat(existing, &st) == 0 && st.st_size == 0;
+    bool same = !empty && su_executable(existing) && su_same_fd(source, existing);
+    if (close(existing) != 0) return su_refuse("slot_close_failed");
+    if (empty) return (recorded || su_slot_inactive(root, path)) ?
+        su_publish_slot(path, dir, source, digest, true) : su_refuse("active_slot_repair_refused");
+    return same || su_refuse("slot_image_mismatch");
+}
+
+static bool su_slot_digest(const char *path, char out[65],
+                           struct platform_positioned_file_snapshot *verified);
+
+static bool su_install_slot(const char *root, const char *sha, int source, const char *digest)
+{
+    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], path[ZCL_LAND_SELFUPGRADE_PATH_MAX], actual[65];
+    bool recorded = false;
+    if (!su_slot_directories(root, sha, dir, path)) return su_refuse("slot_directory_unsafe");
+    if (digest && !su_legacy_digest_matches(dir, digest, &recorded)) return false;
+    if (!su_install_slot_file(root, dir, path, source, digest, recorded)) return false;
+    if (!digest) return true;
+    if (!su_slot_digest(path, actual, NULL) || !su_digest_equal(digest, actual))
+        return su_refuse("slot_digest_mismatch");
+    return recorded || su_legacy_digest_write(dir, digest);
 }
 #endif
 
@@ -225,30 +527,15 @@ bool zcl_land_selfupgrade_slot_install(const char *root, const char *sha,
     (void)root; (void)sha; (void)src;
     return false;
 #else
-    char slot[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 32];
-    if (!src || !zcl_land_selfupgrade_slot_path(root, sha, slot, sizeof(slot)))
-        return false;
-    if (access(slot, F_OK) == 0) {
-        /* Never trust an existing slot on its mode bits: it must be
-         * byte-identical to src. An empty one is a torn install and is
-         * replaced; a different non-empty one is refused (fail closed). */
-        struct stat st;
-        if (stat(slot, &st) == 0 && st.st_size > 0)
-            return su_same(src, slot) && access(slot, X_OK) == 0;
-    }
-    (void)mkdir(root, 0700);
-    (void)snprintf(dir, sizeof(dir), "%s/slots", root);
-    (void)mkdir(dir, 0700);
-    (void)snprintf(dir, sizeof(dir), "%s/slots/%s", root, sha);
-    (void)mkdir(dir, 0700);
-    (void)snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", slot, (long)getpid());
-    if (!su_copy(src, tmp) || rename(tmp, slot) != 0) {
-        (void)unlink(tmp);
-        return false;
-    }
-    return true;
+    if (!su_path_canonical(src))
+        return su_refuse("source_path_unsafe");
+    int source = su_open_regular(src);
+    if (source < 0) return su_refuse("source_open_refused");
+    char digest[65];
+    bool ok = su_image_sha3(source, digest) ? su_install_slot(root, sha, source, digest) :
+        su_refuse("source_digest_read_failed");
+    if (close(source) != 0) return su_refuse("source_close_failed");
+    return ok;
 #endif
 }
 
@@ -259,35 +546,71 @@ bool zcl_land_selfupgrade_pointer_read(const char *root, char *out, size_t cap)
     return false;
 #else
     char link[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    ssize_t n;
-    if (!zcl_path_join(link, sizeof(link), root, "current"))
+    if (!out || !cap || !su_dir_safe(root) ||
+        !zcl_path_join(link, sizeof(link), root, "current")) {
+        errno = EINVAL;
         return false;
-    n = readlink(link, out, cap - 1);
-    if (n <= 0)
+    }
+    ssize_t n = readlink(link, out, cap);
+    if (n < 0) return false;
+    if (!n || (size_t)n >= cap) {
+        errno = ENAMETOOLONG;
         return false;
+    }
     out[n] = '\0';
     return true;
 #endif
 }
 
 #if !defined(_WIN32)
-/* Atomic: a symlink at a temp name, then rename over <root>/current. */
-static bool su_pointer_set(const char *root, const char *target)
+static bool su_target_sha(const char *root, const char *path, char sha[41])
+{
+    char prefix[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    int n = snprintf(prefix, sizeof(prefix), "%s/slots/", root);
+    if (n <= 0 || (size_t)n >= sizeof(prefix) || strncmp(path, prefix, (size_t)n) ||
+        strlen(path + n) != 48 || strcmp(path + n + 40, "/z23-dev")) return false;
+    memcpy(sha, path + n, 40);
+    sha[40] = '\0';
+    return su_sha_ok(sha);
+}
+
+static bool su_pointer_snapshot(const char *root, char target[ZCL_LAND_SELFUPGRADE_PATH_MAX])
+{
+    char sha[41];
+    if (zcl_land_selfupgrade_pointer_read(root, target, ZCL_LAND_SELFUPGRADE_PATH_MAX))
+        return su_target_sha(root, target, sha);
+    target[0] = '\0';
+    return errno == ENOENT;
+}
+
+/* Publish a complete link in one rename. The unique staging directory keeps
+ * stale or pre-created temporary links out of this transaction. */
+static bool su_pointer_set(const char *root, const char *target, bool *moved,
+                           const struct platform_positioned_file_snapshot *expected)
 {
     char link[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
-    if (target[0] != '/' || access(target, X_OK) != 0 ||
-        !zcl_path_join(link, sizeof(link), root, "current"))
-        return false;
-    (void)snprintf(tmp, sizeof(tmp), "%s.tmp", link);
-    (void)unlink(tmp);
-    if (symlink(target, tmp) != 0)
-        return false;
-    if (rename(tmp, link) != 0) {
-        (void)unlink(tmp);
-        return false;
+    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16], tmp[sizeof(dir) + 8];
+    char sha[41];
+    *moved = false;
+    if (!su_dir_safe(root) || !su_target_sha(root, target, sha) ||
+        !zcl_path_join(link, sizeof(link), root, "current") ||
+        !su_temp_name(link, dir, sizeof(dir)) || !mkdtemp(dir))
+        return su_refuse("pointer_stage_refused");
+    if (zcl_path_join(tmp, sizeof(tmp), dir, "link") && symlink(target, tmp) == 0) {
+        *moved = su_path_matches(target, expected) && rename(tmp, link) == 0;
+        if (!*moved) su_unlink(tmp);
     }
-    return su_sync_directory(root);
+    if (rmdir(dir) != 0) su_refuse("pointer_stage_cleanup_failed");
+    return (*moved && su_sync_directory(root)) || su_refuse("pointer_publish_failed");
+}
+
+static bool su_restore_pointer(const char *root, const char *previous)
+{
+    bool moved;
+    if (previous[0]) return su_pointer_set(root, previous, &moved, NULL);
+    char link[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    return su_dir_safe(root) && zcl_path_join(link, sizeof(link), root, "current") &&
+        su_unlink(link) && su_sync_directory(root);
 }
 
 /* Only the read-only, explicitly scoped decision verb may be executed. */
@@ -409,7 +732,7 @@ static bool su_same_decision(const struct json_value *a, const struct json_value
 }
 
 struct su_read_counts {
-    int matches, seq, candidate, previous, trial, trial_seq, trial_row;
+    int matches, seq, candidate, identity, previous, trial, trial_seq, trial_row;
     bool valid;
 };
 
@@ -431,7 +754,7 @@ static bool su_state_text(const struct su_metadata_field *field, const char *val
     if (++*field->seen != 1 || strlen(value) >= field->capacity ||
         (value[0] && field->hex_width && !zcl_is_lower_hex(value, field->hex_width)))
         return false;
-    (void)snprintf(field->value, field->capacity, "%s", value);
+    memcpy(field->value, value, strlen(value) + 1);
     return true;
 }
 
@@ -439,6 +762,7 @@ static void su_state_metadata(struct su_state *s, struct su_read_counts *c, cons
 {
     const struct su_metadata_field fields[] = {
         {"candidate=", s->candidate, sizeof(s->candidate), 40, &c->candidate},
+        {"candidate_identity=", s->candidate_identity, sizeof(s->candidate_identity), 64, &c->identity},
         {"previous=", s->previous, sizeof(s->previous), 0, &c->previous},
         {"trial=", s->trial, sizeof(s->trial), 40, &c->trial},
         {"trial_row=", s->trial_row, sizeof(s->trial_row), 64, &c->trial_row},
@@ -480,48 +804,82 @@ static bool su_state_fields_complete(struct su_state *s, const struct su_read_co
     return c->seq == 1 && s->matches <= s->last_seq;
 }
 
-static bool su_state_read(const char *root, struct su_state *s)
+static bool su_state_load(const char *root, struct su_state *s, bool *present)
 {
     char path[ZCL_LAND_SELFUPGRADE_PATH_MAX], line[2048];
     FILE *f;
     struct su_read_counts c = { .valid = true };
     memset(s, 0, sizeof(*s));
-    if (!zcl_path_join(path, sizeof(path), root, "upgrade.state"))
-        return false;
-    f = fopen(path, "r");
-    if (!f) return errno == ENOENT;
+    *present = false;
+    if (!su_dir_safe(root) || !zcl_path_join(path, sizeof(path), root, "upgrade.state"))
+        return su_refuse("state_path_unsafe");
+    int fd = su_open_regular(path);
+    if (fd < 0) return errno == ENOENT || su_refuse("state_open_refused");
+    *present = true;
+    f = fdopen(fd, "r");
+    if (!f) {
+        if (close(fd) != 0) su_refuse("state_close_failed");
+        return su_refuse("state_stream_failed");
+    }
     while (fgets(line, sizeof(line), f)) {
         char *nl = strchr(line, '\n'), *cr = strchr(line, '\r');
         if (!nl || (cr && cr + 1 != nl)) { c.valid = false; break; }
         su_state_line(s, &c, line);
     }
     if (ferror(f)) c.valid = false;
-    fclose(f);
-    return su_state_fields_complete(s, &c);
+    c.valid &= fclose(f) == 0;
+    bool bound = !s->candidate_identity[0] || s->candidate[0];
+    return (bound && su_state_fields_complete(s, &c)) || su_refuse("state_invalid");
 }
 
-static bool su_state_write(const char *root, const struct su_state *s)
+static bool su_state_read(const char *root, struct su_state *s)
+{
+    bool present;
+    return su_state_load(root, s, &present);
+}
+
+static bool su_state_publish(const char *root, const struct su_state *s, bool *published)
 {
     char path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
     char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
     FILE *f;
     bool ok;
-    if (!zcl_path_join(path, sizeof(path), root, "upgrade.state"))
-        return false;
-    (void)snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    if (!su_dir_safe(root) || !zcl_path_join(path, sizeof(path), root, "upgrade.state") ||
+        !su_temp_name(path, tmp, sizeof(tmp))) return su_refuse("state_path_unsafe");
     int fd = mkstemp(tmp);
-    if (fd < 0) return false;
+    if (fd < 0) return su_refuse("state_stage_failed");
     f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return false; }
-    ok = fprintf(f, "candidate=%s\nmatches=%d\nlast_seq=%lld\nprevious=%s\ntrial=%s\ntrial_seq=%lld\ntrial_row=%s\n",
-                 s->candidate, s->matches, s->last_seq, s->previous, s->trial,
-                 s->trial_seq, s->trial_row) > 0;
-    if (!ok) {
-        (void)fclose(f);
-        (void)unlink(tmp);
-        return false;
+    if (!f) {
+        if (close(fd) != 0) su_refuse("state_close_failed");
+        su_unlink(tmp);
+        return su_refuse("state_stream_failed");
     }
-    return su_publish_file(f, tmp, path, root);
+    ok = fprintf(f, "candidate=%s\nmatches=%d\nlast_seq=%lld\nprevious=%s\ntrial=%s\ntrial_seq=%lld\ntrial_row=%s\n",
+                 s->candidate, s->matches, s->last_seq,
+                 s->previous, s->trial, s->trial_seq, s->trial_row) > 0;
+    /* Keep settled and trial state readable by an older rollback driver. */
+    if (ok && s->candidate_identity[0])
+        ok = fprintf(f, "candidate_identity=%s\n", s->candidate_identity) > 0;
+    if (!ok) {
+        if (fclose(f) != 0) su_refuse("state_close_failed");
+        su_unlink(tmp);
+        return su_refuse("state_write_failed");
+    }
+    return su_publish_file(f, tmp, path, root, true, published);
+}
+
+static bool su_state_write(const char *root, const struct su_state *s)
+{
+    return su_state_publish(root, s, NULL);
+}
+
+static void su_restore_state(const char *root, const struct su_state *saved, bool present)
+{
+    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    bool ok = present ? su_state_write(root, saved) :
+        su_dir_safe(root) && zcl_path_join(path, sizeof(path), root, "upgrade.state") &&
+        su_unlink(path) && su_sync_directory(root);
+    if (!ok) su_refuse("state_rollback_failed");
 }
 
 /* One decision run. False on a launch failure, nonzero exit or no output. */
@@ -559,47 +917,108 @@ static bool su_agree(const char *current_bin, const char *cand_bin,
     return same;
 }
 
+static bool su_image_sha3(int fd, char out[65])
+{
+    struct sha3_256_ctx ctx;
+    unsigned char bytes[8192], digest[32];
+    sha3_256_init(&ctx);
+    for (off_t at = 0;;) {
+        ssize_t n = su_pread(fd, bytes, sizeof(bytes), at);
+        if (n < 0) return false;
+        if (!n) {
+            if (!at) return false;
+            break;
+        }
+        sha3_256_write(&ctx, bytes, (size_t)n);
+        at += n;
+    }
+    sha3_256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, sizeof(digest), out);
+    return true;
+}
+
+static bool su_slot_digest(const char *path, char out[65],
+                           struct platform_positioned_file_snapshot *verified)
+{
+    int fd = su_open_slot(path);
+    if (fd < 0) return su_refuse("slot_executable_unsafe");
+    struct platform_positioned_file_snapshot before, after;
+    bool hashed = su_file_snapshot(fd, &before) && su_image_sha3(fd, out) &&
+        su_file_snapshot(fd, &after) && platform_positioned_file_snapshot_equal(&before, &after);
+    if (close(fd) != 0) return su_refuse("slot_close_failed");
+    if (!hashed) return su_refuse("slot_digest_read_or_stability_failed");
+    if (verified) *verified = after;
+    return true;
+}
+
+/* Bind the exact admitted image and proof locator. The signed proof remains
+ * the caller's authority for admitting a sealed descriptor. */
+static void su_bound_identity(const struct zcl_land_selfupgrade_binding *b,
+                              char digest[65])
+{
+    struct sha3_256_ctx ctx;
+    unsigned char bytes[32];
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, (const unsigned char *)b->commit, sizeof(b->commit));
+    sha3_256_write(&ctx, (const unsigned char *)b->base, sizeof(b->base));
+    sha3_256_write(&ctx, (const unsigned char *)b->proof_root, strlen(b->proof_root) + 1);
+    sha3_256_write(&ctx, (const unsigned char *)digest, 64);
+    sha3_256_finalize(&ctx, bytes);
+    zcl_hex_encode(bytes, sizeof(bytes), digest);
+}
+
+static enum zcl_land_selfupgrade_verdict
+su_promote(const char *root, struct su_state *s, const char *sha,
+           const char *cand_bin, const char *expected,
+           const struct zcl_land_selfupgrade_binding *binding)
+{
+    char actual[65], prev[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (!su_pointer_snapshot(root, prev) || (prev[0] && !su_path_matches(prev, NULL))) {
+        su_refuse("active_pointer_unsafe");
+        return ZCL_LAND_SU_ERROR;
+    }
+    struct platform_positioned_file_snapshot verified;
+    if (!su_slot_digest(cand_bin, actual, &verified)) return ZCL_LAND_SU_ERROR;
+    if (binding) su_bound_identity(binding, actual);
+    if (!su_digest_equal(expected, actual)) {
+        su_refuse("slot_binary_or_source_mismatch");
+        return ZCL_LAND_SU_ERROR;
+    }
+    struct su_state saved;
+    bool present;
+    if (!su_state_load(root, &saved, &present)) return ZCL_LAND_SU_ERROR;
+    memcpy(s->previous, prev, strlen(prev) + 1);
+    memcpy(s->trial, sha, sizeof(s->trial));
+    s->trial_seq = 0; s->trial_row[0] = '\0';
+    s->candidate[0] = '\0'; s->candidate_identity[0] = '\0';
+    s->matches = 0;
+    /* Persist rollback information before the one pointer rename. */
+    bool published = false;
+    if (!su_state_publish(root, s, &published)) {
+        if (published) su_restore_state(root, &saved, present);
+        return ZCL_LAND_SU_ERROR;
+    }
+    bool moved;
+    if (su_pointer_set(root, cand_bin, &moved, &verified)) return ZCL_LAND_SU_SWITCHED;
+    if (moved && !su_restore_pointer(root, prev)) {
+        su_refuse("pointer_rollback_failed");
+        return ZCL_LAND_SU_ERROR;
+    }
+    su_restore_state(root, &saved, present);
+    return ZCL_LAND_SU_ERROR;
+}
+
 static enum zcl_land_selfupgrade_verdict
 su_count(const char *root, struct su_state *s, bool agree, int need_rows,
-         const char *sha, const char *cand_bin)
+         const char *sha, const char *cand_bin, const char *expected,
+         const struct zcl_land_selfupgrade_binding *binding)
 {
-    char prev[ZCL_LAND_SELFUPGRADE_PATH_MAX] = "";
-    struct su_state saved;
     if (agree && s->matches < INT_MAX) s->matches++;
     else if (!agree) s->matches = 0;
-    if (!agree || s->matches < need_rows) {
-        if (!su_state_write(root, s))
-            return ZCL_LAND_SU_ERROR;
-        return agree ? ZCL_LAND_SU_AGREE : ZCL_LAND_SU_DISAGREE;
-    }
-    /* Durable first, then the pointer: trial+previous reach disk before the
-     * pointer moves, so a crash between the two is recoverable. A failed
-     * directory fsync after rename is uncertain: ERROR never promises the
-     * old state is still on disk; the caller must reconcile via recover(). */
-    (void)zcl_land_selfupgrade_pointer_read(root, prev, sizeof(prev));
-    saved = *s;
-    snprintf(s->previous, sizeof(s->previous), "%s", prev);
-    snprintf(s->trial, sizeof(s->trial), "%s", sha);
-    s->trial_seq = 0; s->trial_row[0] = '\0';
-    s->candidate[0] = '\0';
-    s->matches = 0;
-    if (!su_state_write(root, s)) {
-        return ZCL_LAND_SU_ERROR;
-    }
-    if (!su_pointer_set(root, cand_bin)) {
-        /* A directory-sync failure can follow a successful rename. Keep
-         * the durable trial in that case so recovery can roll it back. */
-        char actual[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-        if (zcl_land_selfupgrade_pointer_read(root, actual, sizeof(actual)) &&
-            strcmp(actual, cand_bin) == 0)
-            return ZCL_LAND_SU_ERROR;
-        saved.trial[0] = '\0';
-        saved.previous[0] = '\0';
-        saved.trial_seq = 0; saved.trial_row[0] = '\0';
-        (void)su_state_write(root, &saved);
-        return ZCL_LAND_SU_ERROR;
-    }
-    return ZCL_LAND_SU_SWITCHED;
+    if (agree && s->matches >= need_rows)
+        return su_promote(root, s, sha, cand_bin, expected, binding);
+    if (!su_state_write(root, s)) return ZCL_LAND_SU_ERROR;
+    return agree ? ZCL_LAND_SU_AGREE : ZCL_LAND_SU_DISAGREE;
 }
 
 /* Crash recovery. A trial whose slot the pointer does not name never took
@@ -613,14 +1032,21 @@ static bool su_trial_lapsed(const char *root, struct su_state *s)
     char ptr[ZCL_LAND_SELFUPGRADE_PATH_MAX] = "";
     if (!zcl_land_selfupgrade_slot_path(root, s->trial, slot, sizeof(slot)))
         return false;
-    (void)zcl_land_selfupgrade_pointer_read(root, ptr, sizeof(ptr));
-    if (strcmp(ptr, slot) == 0)
-        return false;
+    if (!su_pointer_snapshot(root, ptr) || strcmp(ptr, s->previous) || !strcmp(ptr, slot))
+        return su_refuse("trial_pointer_unresolved");
     s->trial[0] = '\0';
     s->previous[0] = '\0';
     s->trial_seq = 0; s->trial_row[0] = '\0';
     s->matches = 0;
     return su_state_write(root, s);
+}
+static bool su_legacy_slot_verified(const char *path, char expected[65])
+{
+    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], actual[65];
+    if (!su_parent_path(path, dir) || !su_slot_dir_safe(dir) || !su_legacy_digest_read(dir, expected))
+        return su_refuse("slot_digest_record_invalid");
+    if (!su_slot_digest(path, actual, NULL)) return false;
+    return su_digest_equal(actual, expected) || su_refuse("slot_digest_mismatch");
 }
 #endif
 
@@ -633,25 +1059,29 @@ zcl_land_selfupgrade_observe(const char *root, const char *current_bin,
     (void)root; (void)current_bin; (void)sha; (void)args; (void)need_rows;
     return ZCL_LAND_SU_ERROR;
 #else
-    char cand_bin[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    char cand_bin[ZCL_LAND_SELFUPGRADE_PATH_MAX], digest[65];
     struct su_state s;
     long long seq;
-    if (!su_args(args, &seq) || !current_bin || need_rows < 1 ||
+    if (!su_args(args, &seq) || !su_path_canonical(current_bin) || need_rows < 1 ||
         !zcl_land_selfupgrade_slot_path(root, sha, cand_bin, sizeof(cand_bin)) ||
-        access(cand_bin, X_OK) != 0)
+        !su_legacy_slot_verified(cand_bin, digest))
         return ZCL_LAND_SU_ERROR;
     if (!su_state_read(root, &s)) return ZCL_LAND_SU_ERROR;
+    if (s.candidate_identity[0]) {
+        su_refuse("captured_observation_required");
+        return ZCL_LAND_SU_ERROR;
+    }
     if (s.trial[0] && !su_trial_lapsed(root, &s))
         return ZCL_LAND_SU_ERROR; /* a switch is still awaiting its row */
     if (strcmp(s.candidate, sha) != 0) {
-        snprintf(s.candidate, sizeof(s.candidate), "%s", sha);
+        memcpy(s.candidate, sha, sizeof(s.candidate));
         s.matches = 0;
         s.last_seq = 0;
     }
     bool fresh = seq > s.last_seq;
     if (fresh) s.last_seq = seq;
     return su_count(root, &s, fresh && su_agree(current_bin, cand_bin, args, seq), need_rows,
-                    sha, cand_bin);
+                    sha, cand_bin, digest, NULL);
 #endif
 }
 
@@ -676,41 +1106,19 @@ bool zcl_land_selfupgrade_row_result(const char *root, bool row_ok)
 #if !defined(_WIN32)
 static bool su_binding_ok(const struct zcl_land_selfupgrade_binding *b)
 {
-    return b && su_sha_ok(b->commit) && su_sha_ok(b->base) &&
-        b->proof_root[0] == '/' && !strchr(b->proof_root, '\n') &&
-        !strchr(b->proof_root, '\r');
+    return b && b->commit[40] == '\0' && b->base[40] == '\0' &&
+        su_sha_ok(b->commit) && su_sha_ok(b->base) &&
+        memchr(b->proof_root, '\0', sizeof(b->proof_root)) &&
+        su_path_canonical(b->proof_root);
 }
 
-static bool su_slot_dir(const char *root, const char *sha, char *dir, size_t cap)
+static bool su_binding_path(const char *root, const char *sha,
+    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], char path[ZCL_LAND_SELFUPGRADE_PATH_MAX])
 {
-    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    if (!zcl_land_selfupgrade_slot_path(root, sha, path, sizeof(path))) return false;
-    char *end = strrchr(path, '/');
-    if (!end) return false;
-    *end = '\0';
-    int n = snprintf(dir, cap, "%s", path);
-    return n > 0 && (size_t)n < cap;
+    return su_slot_dir(root, sha, dir, ZCL_LAND_SELFUPGRADE_PATH_MAX) &&
+        su_slot_dir_safe(dir) &&
+        zcl_path_join(path, ZCL_LAND_SELFUPGRADE_PATH_MAX, dir, "proof.locator");
 }
-
-#if defined(__linux__)
-static bool su_binding_store(const char *root,
-    const struct zcl_land_selfupgrade_binding *b)
-{
-    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
-    if (!su_slot_dir(root, b->commit, dir, sizeof(dir)) ||
-        !zcl_path_join(path, sizeof(path), dir, "proof.locator")) return false;
-    (void)snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    int fd = mkstemp(tmp);
-    if (fd < 0) return false;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return false; }
-    if (fprintf(f, "%s\n%s\n%s\n", b->commit, b->base, b->proof_root) < 0) {
-        fclose(f); unlink(tmp); return false;
-    }
-    return su_publish_file(f, tmp, path, dir);
-}
-#endif
 
 static bool su_binding_parse(char *wire, const char *sha,
                             struct zcl_land_selfupgrade_binding *b)
@@ -722,9 +1130,9 @@ static bool su_binding_parse(char *wire, const char *sha,
         base - wire != 40 || proof - base != 41 ||
         end - proof < 2 || (size_t)(end - proof) > sizeof(b->proof_root)) return false;
     *base++ = '\0'; *proof++ = '\0'; *end = '\0';
-    (void)snprintf(b->commit, sizeof(b->commit), "%s", wire);
-    (void)snprintf(b->base, sizeof(b->base), "%s", base);
-    (void)snprintf(b->proof_root, sizeof(b->proof_root), "%s", proof);
+    memcpy(b->commit, wire, sizeof(b->commit));
+    memcpy(b->base, base, sizeof(b->base));
+    memcpy(b->proof_root, proof, (size_t)(end - proof) + 1);
     return su_binding_ok(b) && strcmp(b->commit, sha) == 0;
 }
 
@@ -732,61 +1140,80 @@ static bool su_binding_load(const char *root, const char *sha,
     struct zcl_land_selfupgrade_binding *b)
 {
     char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    if (!su_slot_dir(root, sha, dir, sizeof(dir)) ||
-        !zcl_path_join(path, sizeof(path), dir, "proof.locator")) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (!su_binding_path(root, sha, dir, path)) {
+        errno = EINVAL;
+        return false;
+    }
+    int fd = su_open_regular(path);
     if (fd < 0) return false;
     FILE *f = fdopen(fd, "r");
-    if (!f) { close(fd); return false; }
+    if (!f) {
+        if (close(fd) != 0) su_refuse("locator_close_failed");
+        errno = EIO;
+        return false;
+    }
     char wire[2 * ZCL_LAND_SELFUPGRADE_PATH_MAX];
     size_t n = fread(wire, 1, sizeof(wire) - 1, f);
     bool ok = feof(f) && !ferror(f) && !memchr(wire, '\0', n);
     if (fclose(f) != 0) ok = false;
     wire[n] = '\0';
-    return ok && su_binding_parse(wire, sha, b);
+    if (ok && su_binding_parse(wire, sha, b)) return true;
+    errno = EINVAL;
+    return false;
 }
+
+#if defined(__linux__)
+static bool su_binding_store(const char *root,
+    const struct zcl_land_selfupgrade_binding *b)
+{
+    struct zcl_land_selfupgrade_binding existing;
+    if (su_binding_load(root, b->commit, &existing))
+        return (!strcmp(existing.base, b->base) && !strcmp(existing.proof_root, b->proof_root)) ||
+            su_refuse("slot_source_mismatch");
+    if (errno != ENOENT) return su_refuse("slot_locator_invalid");
+    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
+    if (!su_binding_path(root, b->commit, dir, path) ||
+        !su_temp_name(path, tmp, sizeof(tmp))) return su_refuse("locator_path_unsafe");
+    int fd = mkstemp(tmp);
+    if (fd < 0) return su_refuse("locator_stage_failed");
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        if (close(fd) != 0) su_refuse("locator_close_failed");
+        su_unlink(tmp);
+        return su_refuse("locator_stream_failed");
+    }
+    if (fprintf(f, "%s\n%s\n%s\n", b->commit, b->base, b->proof_root) < 0) {
+        if (fclose(f) != 0) su_refuse("locator_close_failed");
+        su_unlink(tmp);
+        return su_refuse("locator_write_failed");
+    }
+    return su_publish_file(f, tmp, path, dir, false, NULL);
+}
+#endif
 
 static bool su_current_sha(const char *root, char sha[41])
 {
-    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX], prefix[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    if (!zcl_land_selfupgrade_pointer_read(root, path, sizeof(path))) return false;
-    int n = snprintf(prefix, sizeof(prefix), "%s/slots/", root);
-    if (n <= 0 || (size_t)n >= sizeof(prefix) || strncmp(path, prefix, (size_t)n) ||
-        strlen(path + n) != 48 || strcmp(path + n + 40, "/z23-dev")) return false;
-    memcpy(sha, path + n, 40); sha[40] = '\0';
-    return su_sha_ok(sha);
+    char path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    return zcl_land_selfupgrade_pointer_read(root, path, sizeof(path)) &&
+        su_target_sha(root, path, sha) && su_path_matches(path, NULL);
+}
+
+static bool su_recovery_pointer(const char *root, const struct su_state *s, bool confirm)
+{
+    char current[ZCL_LAND_SELFUPGRADE_PATH_MAX], trial[ZCL_LAND_SELFUPGRADE_PATH_MAX];
+    if (!zcl_land_selfupgrade_slot_path(root, s->trial, trial, sizeof(trial)) ||
+        !su_pointer_snapshot(root, current)) return false;
+    return !strcmp(current, trial) || (!confirm && !strcmp(current, s->previous));
 }
 
 static bool su_finish_state(const char *root, struct su_state *s, bool ok)
 {
-    char link[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    if (!ok) {
-        if (s->previous[0]) {
-            if (!su_pointer_set(root, s->previous)) return false;
-        } else {
-            if (!zcl_path_join(link, sizeof(link), root, "current") ||
-                (unlink(link) != 0 && errno != ENOENT) || !su_sync_directory(root))
-                return false;
-        }
-    }
+    if (!su_recovery_pointer(root, s, ok)) return su_refuse("trial_pointer_unresolved");
+    if (!ok && !su_restore_pointer(root, s->previous)) return su_refuse("pointer_rollback_failed");
     s->trial[0] = '\0'; s->previous[0] = '\0'; s->matches = 0;
     s->trial_seq = 0; s->trial_row[0] = '\0';
     return su_state_write(root, s);
-}
-
-static bool su_recovery_pointer(const char *root, const struct su_state *s)
-{
-    char current[ZCL_LAND_SELFUPGRADE_PATH_MAX] = "";
-    char trial[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    if (!zcl_land_selfupgrade_slot_path(root, s->trial, trial, sizeof(trial)))
-        return false;
-    if (!zcl_land_selfupgrade_pointer_read(root, current, sizeof(current))) {
-        char link[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-        struct stat st;
-        return !s->previous[0] && zcl_path_join(link, sizeof(link), root, "current") &&
-            lstat(link, &st) != 0 && errno == ENOENT;
-    }
-    return !strcmp(current, trial) || !strcmp(current, s->previous);
 }
 #endif
 
@@ -800,103 +1227,25 @@ bool zcl_land_selfupgrade_binding_read(const char *root, bool pending,
     char sha[41];
     if (!binding || !su_state_read(root, &s)) return false;
     if (pending) {
-        if (!s.candidate[0] || s.trial[0]) return false;
-        (void)snprintf(sha, sizeof(sha), "%s", s.candidate);
+        if (!s.candidate_identity[0] || s.trial[0]) return false;
+        memcpy(sha, s.candidate, sizeof(sha));
     } else if (!su_current_sha(root, sha)) return false;
-    return su_binding_load(root, sha, binding);
+    return su_binding_load(root, sha, binding) || su_refuse("slot_locator_invalid");
 #endif
 }
 
 #if defined(__linux__)
-static bool su_private_dir(const char *path)
-{
-    struct stat st;
-    return (mkdir(path, 0700) == 0 || errno == EEXIST) &&
-        lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
-        !(st.st_mode & (S_IWGRP | S_IWOTH));
-}
-
-static bool su_sealed_fd(int source, struct stat *st)
+static bool su_sealed_identity(const struct zcl_land_selfupgrade_binding *binding,
+                               int source, char identity[65])
 {
     const int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
     int actual = fcntl(source, F_GET_SEALS);
-    return actual >= 0 && (actual & seals) == seals && fstat(source, st) == 0 &&
-        S_ISREG(st->st_mode) && st->st_size > 0;
-}
-
-static bool su_copy_sealed(int source, int target)
-{
     struct stat st;
-    if (!su_sealed_fd(source, &st)) return false;
-    char bytes[8192];
-    off_t offset = 0;
-    while (offset < st.st_size) {
-        ssize_t n = pread(source, bytes, sizeof(bytes), offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        ssize_t written = 0;
-        while (written < n) {
-            ssize_t w = write(target, bytes + written, (size_t)(n - written));
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) return false;
-            written += w;
-        }
-        offset += n;
-    }
-    return fchmod(target, 0500) == 0 && fsync(target) == 0;
-}
-
-static bool su_same_fd(int a, int b)
-{
-    struct stat x, y;
-    if (fstat(a, &x) != 0 || fstat(b, &y) != 0 || !S_ISREG(y.st_mode) ||
-        x.st_size <= 0 || x.st_size != y.st_size) return false;
-    char left[8192], right[8192];
-    for (off_t at = 0; at < x.st_size;) {
-        ssize_t n = pread(a, left, sizeof(left), at);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        ssize_t m;
-        do { m = pread(b, right, (size_t)n, at); } while (m < 0 && errno == EINTR);
-        if (m != n || memcmp(left, right, (size_t)n)) return false;
-        at += n;
-    }
+    if (!su_binding_ok(binding) || actual < 0 || (actual & seals) != seals ||
+        fstat(source, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        !su_image_sha3(source, identity)) return false;
+    su_bound_identity(binding, identity);
     return true;
-}
-
-static bool su_slot_directories(const char *root, const char *sha,
-    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], char path[ZCL_LAND_SELFUPGRADE_PATH_MAX])
-{
-    char slots[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    return zcl_path_join(slots, sizeof(slots), root, "slots") &&
-        su_slot_dir(root, sha, dir, ZCL_LAND_SELFUPGRADE_PATH_MAX) &&
-        zcl_land_selfupgrade_slot_path(root, sha, path, ZCL_LAND_SELFUPGRADE_PATH_MAX) &&
-        su_private_dir(root) && su_private_dir(slots) && su_sync_directory(root) &&
-        su_private_dir(dir) && su_sync_directory(slots);
-}
-
-static bool su_install_sealed(const char *root, const char *sha, int source)
-{
-    char dir[ZCL_LAND_SELFUPGRADE_PATH_MAX], path[ZCL_LAND_SELFUPGRADE_PATH_MAX];
-    char tmp[ZCL_LAND_SELFUPGRADE_PATH_MAX + 16];
-    struct stat st;
-    if (!su_sealed_fd(source, &st) || !su_slot_directories(root, sha, dir, path)) return false;
-    int existing = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (existing >= 0) {
-        bool same = su_same_fd(source, existing);
-        close(existing);
-        return same;
-    }
-    if (errno != ENOENT) return false;
-    (void)snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    int target = mkstemp(tmp);
-    if (target < 0) return false;
-    bool ok = su_copy_sealed(source, target) && su_same_fd(source, target);
-    if (close(target) != 0) ok = false;
-    /* Do not replace an existing version, even if another writer raced us. */
-    if (ok) ok = link(tmp, path) == 0;
-    (void)unlink(tmp);
-    return ok && su_sync_directory(dir);
 }
 #endif
 
@@ -907,13 +1256,21 @@ bool zcl_land_selfupgrade_prepare(const char *root,
     (void)root; (void)binding; (void)sealed_fd; return false;
 #else
     struct su_state s;
-    char current[41];
-    if (!su_binding_ok(binding) || !su_state_read(root, &s) || s.trial[0] ||
-        !su_install_sealed(root, binding->commit, sealed_fd) ||
+    char current[ZCL_LAND_SELFUPGRADE_PATH_MAX], slot[ZCL_LAND_SELFUPGRADE_PATH_MAX], identity[65];
+    if (!su_sealed_identity(binding, sealed_fd, identity))
+        return su_refuse("candidate_admission_invalid");
+    if (!zcl_land_selfupgrade_slot_path(root, binding->commit, slot, sizeof(slot)) ||
+        !su_ensure_dir(root)) return su_refuse("slot_directory_unsafe");
+    if (!su_state_read(root, &s) || s.trial[0] || !su_pointer_snapshot(root, current))
+        return su_refuse("upgrade_state_unresolved");
+    bool same_candidate = !strcmp(s.candidate, binding->commit);
+    if (same_candidate && s.candidate_identity[0] && !su_digest_equal(s.candidate_identity, identity))
+        return su_refuse("pending_candidate_identity_mismatch");
+    if (!su_install_slot(root, binding->commit, sealed_fd, NULL) ||
         !su_binding_store(root, binding)) return false;
-    if (su_current_sha(root, current) && !strcmp(current, binding->commit)) return true;
-    if (!strcmp(s.candidate, binding->commit)) return true;
-    (void)snprintf(s.candidate, sizeof(s.candidate), "%s", binding->commit);
+    if (!strcmp(current, slot) || (same_candidate && s.candidate_identity[0])) return true;
+    memcpy(s.candidate, binding->commit, sizeof(s.candidate));
+    memcpy(s.candidate_identity, identity, sizeof(s.candidate_identity));
     s.matches = 0; s.last_seq = 0;
     return su_state_write(root, &s);
 #endif
@@ -930,15 +1287,22 @@ enum zcl_land_selfupgrade_verdict zcl_land_selfupgrade_observe_captured(
     struct su_state s;
     char slot[ZCL_LAND_SELFUPGRADE_PATH_MAX];
     struct json_value a = {0}, b = {0};
+    struct zcl_land_selfupgrade_binding binding;
     if (seq <= 0 || need_rows < 1 || !current || !candidate ||
         !zcl_land_selfupgrade_slot_path(root, sha, slot, sizeof(slot)) ||
-        !su_state_read(root, &s) || s.trial[0] || strcmp(s.candidate, sha))
+        !su_state_read(root, &s) || s.trial[0] || strcmp(s.candidate, sha)) {
+        su_refuse("shadow_state_invalid");
         return ZCL_LAND_SU_ERROR;
+    }
+    if (!s.candidate_identity[0] || !su_binding_load(root, sha, &binding)) {
+        su_refuse("slot_locator_invalid");
+        return ZCL_LAND_SU_ERROR;
+    }
     bool agree = seq > s.last_seq && su_read_decision(current, seq, &a) &&
         su_read_decision(candidate, seq, &b) && su_same_decision(&a, &b);
     json_free(&a); json_free(&b);
     if (seq > s.last_seq) s.last_seq = seq;
-    return su_count(root, &s, agree, need_rows, sha, slot);
+    return su_count(root, &s, agree, need_rows, sha, slot, s.candidate_identity, &binding);
 #endif
 }
 
@@ -949,7 +1313,7 @@ bool zcl_land_selfupgrade_recover(const char *root)
 #else
     struct su_state s;
     return su_state_read(root, &s) && (!s.trial[0] ||
-        (su_recovery_pointer(root, &s) && su_finish_state(root, &s, false)));
+        su_finish_state(root, &s, false));
 #endif
 }
 
@@ -965,9 +1329,9 @@ bool zcl_land_selfupgrade_bind_trial(const char *root, const char *sha,
         !zcl_is_lower_hex(row_sha3, 64) || strcmp(s.trial, sha) ||
         !su_current_sha(root, current) || strcmp(current, sha)) return false;
     if (s.trial_seq)
-        return seq == s.trial_seq && !strcmp(s.trial_row, row_sha3);
+        return seq == s.trial_seq && su_digest_equal(s.trial_row, row_sha3);
     s.trial_seq = seq;
-    (void)snprintf(s.trial_row, sizeof(s.trial_row), "%s", row_sha3);
+    memcpy(s.trial_row, row_sha3, sizeof(s.trial_row));
     return su_state_write(root, &s);
 #endif
 }
@@ -978,7 +1342,7 @@ static bool su_trial_matches(const char *root, const struct su_state *s,
 {
     char current[41];
     return seq > 0 && seq == s->trial_seq &&
-        zcl_is_lower_hex(row_sha3, 64) && !strcmp(s->trial_row, row_sha3) &&
+        zcl_is_lower_hex(row_sha3, 64) && su_digest_equal(s->trial_row, row_sha3) &&
         su_sha_ok(sha) && !strcmp(s->trial, sha) &&
         su_current_sha(root, current) && !strcmp(current, sha);
 }

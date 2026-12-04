@@ -5,6 +5,10 @@
  * (shell scripts) answer the same read-only decision args: first they agree
  * and the slot pointer switches, then they disagree and it does not. */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "test/test_core.h"
 
 #include "command/native_dev_land_selfupgrade.h"
@@ -17,6 +21,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
 
 #define SHA_A "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define SHA_B "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -377,8 +385,10 @@ static bool sul_write_state(const struct sul_rig *r, const char *body)
     f = fopen(path, "w");
     if (!f)
         return false;
-    fputs(body, f);
-    return fclose(f) == 0;
+    /* Match the owner-private mode of the native state writer even when the
+     * test process starts with a group-writable umask. */
+    bool ok = fchmod(fileno(f), 0600) == 0 && fputs(body, f) >= 0;
+    return fclose(f) == 0 && ok;
 }
 
 static int sul_legacy_cases(void)
@@ -618,6 +628,121 @@ static int sul_bound_recovery_case(void)
 }
 #endif
 
+#if defined(__linux__)
+static int sul_sealed_candidate(void)
+{
+    static const char bytes[] = "admitted candidate image";
+    int fd = memfd_create("selfupgrade-fixture", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -1;
+    if (write(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes) &&
+        fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0)
+        return fd;
+    close(fd);
+    return -1;
+}
+
+enum sul_slot_change {
+    SUL_SLOT_CLEAN,
+    SUL_SLOT_BINARY,
+    SUL_SLOT_SOURCE,
+    SUL_SLOT_DIRECTORY_LINK,
+    SUL_SLOT_TRIAL_SYNC_FAILURE,
+};
+
+static bool sul_change_file(const char *path, const char *bytes, off_t offset)
+{
+    int target = open(path, O_WRONLY | O_CLOEXEC);
+    if (target < 0) return false;
+    size_t len = strlen(bytes);
+    ssize_t written = pwrite(target, bytes, len, offset);
+    return close(target) == 0 && written == (ssize_t)len;
+}
+
+static bool sul_change_slot(char *slot, enum sul_slot_change change)
+{
+    if (change == SUL_SLOT_CLEAN || change == SUL_SLOT_TRIAL_SYNC_FAILURE) return true;
+    if (change == SUL_SLOT_BINARY) {
+        /* Preserve length and mode, changing only the admitted bytes. */
+        return chmod(slot, 0700) == 0 && sul_change_file(slot, "X", 0) &&
+            chmod(slot, 0500) == 0;
+    }
+    char *leaf = strrchr(slot, '/');
+    *leaf = '\0';
+    char path[750];
+    const char *name = change == SUL_SLOT_SOURCE ? "/proof.locator" : ".moved";
+    int n = snprintf(path, sizeof(path), "%s%s", slot, name);
+    bool ok = n > 0 && (size_t)n < sizeof(path);
+    if (ok && change == SUL_SLOT_SOURCE)
+        ok = sul_change_file(path, SHA_A, 41); /* Change only the proof's base. */
+    else if (ok)
+        ok = rename(slot, path) == 0 && symlink(path, slot) == 0;
+    *leaf = '/';
+    return ok;
+}
+
+static int sul_captured_slot_case(enum sul_slot_change change)
+{
+    int failures = 0, fd = -1;
+    struct sul_rig r = {0};
+    struct zcl_land_selfupgrade_binding binding = {.commit = SHA_A, .base = SHA_B};
+    char old[700], slot[700], ptr[700], decision[2048], state[700], before[2048], after[2048];
+    size_t before_len = 0, after_len = 0;
+    static const char *const names[] = {
+        [SUL_SLOT_CLEAN] = "selfupgrade: exact admitted slot atomically replaces the active driver",
+        [SUL_SLOT_BINARY] = "selfupgrade: corrupt slot refuses captured promotion and keeps the active driver",
+        [SUL_SLOT_SOURCE] = "selfupgrade: mismatched source identity keeps the active driver",
+        [SUL_SLOT_DIRECTORY_LINK] = "selfupgrade: a symlinked slot directory keeps the active driver",
+        [SUL_SLOT_TRIAL_SYNC_FAILURE] = "selfupgrade: trial sync failure restores prior state and keeps the active driver",
+    };
+    TEST(names[change]) {
+        ASSERT(sul_rig_open(&r));
+        ASSERT(zcl_land_selfupgrade_slot_install(r.root, SHA_B, r.src_x));
+        ASSERT(zcl_land_selfupgrade_slot_path(r.root, SHA_B, old, sizeof(old)));
+        ASSERT_EQ(zcl_land_selfupgrade_observe(r.root, r.cur, SHA_B, g_args, 1), ZCL_LAND_SU_SWITCHED);
+        ASSERT(zcl_land_selfupgrade_bind_trial(r.root, SHA_B, 7, PLAN_X));
+        ASSERT(zcl_land_selfupgrade_finish(r.root, SHA_B, 7, PLAN_X, true));
+        memcpy(binding.proof_root, r.root, strlen(r.root) + 1);
+        ASSERT((fd = sul_sealed_candidate()) >= 0);
+        ASSERT(zcl_land_selfupgrade_prepare(r.root, &binding, fd));
+        ASSERT(zcl_land_selfupgrade_slot_path(r.root, SHA_A, slot, sizeof(slot)));
+        ASSERT(sul_capture(r.cur, "--seq=8", decision, sizeof(decision)));
+        int n = snprintf(state, sizeof(state), "%s/upgrade.state", r.root);
+        ASSERT(n > 0 && (size_t)n < sizeof(state));
+        ASSERT(sul_state_bytes(state, before, sizeof(before), &before_len));
+        ASSERT(sul_change_slot(slot, change));
+        zcl_land_selfupgrade_test_trial_sync_failure(change == SUL_SLOT_TRIAL_SYNC_FAILURE);
+        enum zcl_land_selfupgrade_verdict result =
+            zcl_land_selfupgrade_observe_captured(r.root, SHA_A, 8, decision, decision, 1);
+        zcl_land_selfupgrade_test_trial_sync_failure(false);
+        ASSERT(zcl_land_selfupgrade_pointer_read(r.root, ptr, sizeof(ptr)));
+        if (change == SUL_SLOT_CLEAN) {
+            ASSERT_EQ(result, ZCL_LAND_SU_SWITCHED);
+            ASSERT_STR_EQ(ptr, slot);
+            ASSERT(zcl_land_selfupgrade_bind_trial(r.root, SHA_A, 8, PLAN_X));
+            ASSERT(zcl_land_selfupgrade_finish(r.root, SHA_A, 8, PLAN_X, true));
+        } else {
+            ASSERT_EQ(result, ZCL_LAND_SU_ERROR);
+            ASSERT_STR_EQ(ptr, old);
+            ASSERT(sul_state_bytes(state, after, sizeof(after), &after_len));
+            ASSERT(before_len == after_len && memcmp(before, after, before_len) == 0);
+        }
+        ASSERT(zcl_land_selfupgrade_recover(r.root));
+        ASSERT(zcl_land_selfupgrade_pointer_read(r.root, ptr, sizeof(ptr)));
+        ASSERT_STR_EQ(ptr, change == SUL_SLOT_CLEAN ? slot : old);
+        PASS();
+    } _test_next:;
+    if (fd >= 0 && close(fd) != 0) {
+        perror("selfupgrade: close sealed candidate fixture");
+        failures++;
+    }
+    if (r.root[0] && test_rm_rf_recursive(r.root) != 0) {
+        fprintf(stderr, "selfupgrade: failed to remove fixture %s\n", r.root);
+        failures++;
+    }
+    return failures;
+}
+#endif
+
 int test_dev_land_selfupgrade(void);
 int test_dev_land_selfupgrade(void)
 {
@@ -626,6 +751,11 @@ int test_dev_land_selfupgrade(void)
     failures += sul_pure_cases();
 #if defined(__linux__)
     failures += sul_environment_cases();
+    failures += sul_captured_slot_case(SUL_SLOT_BINARY);
+    failures += sul_captured_slot_case(SUL_SLOT_SOURCE);
+    failures += sul_captured_slot_case(SUL_SLOT_DIRECTORY_LINK);
+    failures += sul_captured_slot_case(SUL_SLOT_TRIAL_SYNC_FAILURE);
+    failures += sul_captured_slot_case(SUL_SLOT_CLEAN);
 #endif
     failures += sul_switch_cases();
     failures += sul_disagree_cases();

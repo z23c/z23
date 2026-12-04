@@ -31,18 +31,19 @@ bool zcl_land_selfupgrade_touches_driver(const char *paths);
 bool zcl_land_selfupgrade_slot_path(const char *root, const char *sha,
                                     char *out, size_t cap);
 
-/* Copy src into the slot for sha (content-addressed; an existing slot is
- * kept untouched). The slot appears by rename, never half written. */
+/* Install the exact source bytes and their SHA3-256 for path-based observation.
+ * Publication is atomic. Only a verified repair may replace a torn slot. */
 bool zcl_land_selfupgrade_slot_install(const char *root, const char *sha,
                                        const char *src);
 
-/* The path <root>/current points at, or false when no pointer is set. */
+/* Read the complete <root>/current symlink target. False on absence, an
+ * unsafe or unreadable pointer path, or insufficient output capacity. */
 bool zcl_land_selfupgrade_pointer_read(const char *root, char *out,
                                        size_t cap);
 
-/* Run current and candidate only with dev land decision --seq=<positive decimal>
- * and optional --json. Compare typed decisions; distinct increasing sequences
- * count once. Switch after need_rows consecutive agreeing rows. */
+/* Compare typed decisions using the verified path-based slot. Only dev land
+ * decision --seq=<positive decimal> and optional --json may run. Distinct
+ * increasing sequences count once. Switch after need_rows agreeing rows. */
 enum zcl_land_selfupgrade_verdict
 zcl_land_selfupgrade_observe(const char *root, const char *current_bin,
                              const char *sha, const char *const *args,
@@ -60,15 +61,16 @@ struct zcl_land_selfupgrade_binding {
     char proof_root[ZCL_LAND_SELFUPGRADE_PATH_MAX];
 };
 
-/* Install bytes already admitted into a sealed Linux descriptor, retain their
- * exact proof locator, and remember the candidate for later shadow rows. */
+/* Install a sealed Linux descriptor the caller admitted for this signed proof
+ * locator. Record the binary and locator identity for later promotion checks. */
 bool zcl_land_selfupgrade_prepare(const char *root,
     const struct zcl_land_selfupgrade_binding *binding, int sealed_fd);
 bool zcl_land_selfupgrade_binding_read(const char *root, bool pending,
     struct zcl_land_selfupgrade_binding *binding);
 
-/* Compare complete responses captured from admitted descriptors. The caller
- * revalidates the selected row before executing it under the drive lock. */
+/* Compare complete responses captured from admitted descriptors. Promotion
+ * rechecks the installed binary and proof locator against preparation. The
+ * caller revalidates the selected row before executing it under the drive lock. */
 enum zcl_land_selfupgrade_verdict zcl_land_selfupgrade_observe_captured(
     const char *root, const char *sha, long long seq, const char *current,
     const char *candidate, int need_rows);
@@ -87,6 +89,8 @@ bool zcl_land_selfupgrade_finish(const char *root, const char *sha,
 #if defined(ZCL_TESTING) && !defined(_WIN32)
 /* Inject a finish-only directory-sync failure after the state rename. */
 void zcl_land_selfupgrade_test_finish_sync_failure(bool fail);
+/* Inject a trial-publication directory-sync failure after the state rename. */
+void zcl_land_selfupgrade_test_trial_sync_failure(bool fail);
 #endif
 
 #endif
