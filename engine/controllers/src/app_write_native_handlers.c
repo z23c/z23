@@ -645,7 +645,7 @@ static char *awn_message_build_params(struct zcl_command_reply *reply,
     if (!params) {
         awn_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                  "ARG_BUILD_FAILED", "normalize",
-                 "could not encode the msg_send parameters", path);
+                 "Could not prepare your message for sending. Try again.", path);
         return NULL;
     }
     return params;

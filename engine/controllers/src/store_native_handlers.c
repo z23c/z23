@@ -486,7 +486,7 @@ static bool sn_stage_content(const struct json_value *in,
         return true;
     case SN_CONTENT_UNREADABLE:
         sn_out_fail(out, ZCL_COMMAND_EXIT_INVALID, "CONTENT_UNREADABLE",
-                    "content_path could not be opened or read", content_path);
+                    "The product file could not be read. Check that content_path points to an existing file and that you have permission to read it.", content_path);
         return false;
     case SN_CONTENT_EMPTY:
         sn_out_fail(out, ZCL_COMMAND_EXIT_INVALID, "CONTENT_EMPTY",

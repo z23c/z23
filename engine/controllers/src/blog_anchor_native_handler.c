@@ -182,7 +182,7 @@ void zcl_native_handle_blog_anchor(
     if (!params_json) {
         ban_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                  "ARG_BUILD_FAILED", "normalize",
-                 "could not encode Blog anchor RPC parameters", path);
+                 "Could not prepare the blog anchor request. Try again.", path);
         return;
     }
     zcl_native_bridge_ensure_rpc();
@@ -191,7 +191,7 @@ void zcl_native_handle_blog_anchor(
     if (!raw) {
         ban_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                  ZCL_COMMAND_EXIT_TRANSIENT, "NODE_UNAVAILABLE", "dispatch",
-                 "the node did not answer blog_anchor", "blog_anchor");
+                 "The node did not answer the blog anchor request. Check that it is running, then check the anchor status before retrying.", "blog_anchor");
         return;
     }
     struct json_value body;
@@ -201,7 +201,7 @@ void zcl_native_handle_blog_anchor(
         json_free(&body);
         ban_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                  "BAD_RPC_BODY", "serialize",
-                 "blog_anchor returned an unparseable body", "blog_anchor");
+                 "The node returned a blog anchor reply that could not be read. Check the anchor status before retrying.", "blog_anchor");
         return;
     }
     const char *error = NULL;
