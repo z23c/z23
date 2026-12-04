@@ -10,8 +10,9 @@ static bool fastobj_carrier_windows_refused(char *err, size_t err_cap)
 {
     if (err && err_cap)
         (void)snprintf(err, err_cap,
-                       "fastobj carrier disabled on native Windows until "
-                       "sandboxed immutable cache admission is qualified");
+                       "Cached build object transfer is unavailable on native Windows: "
+                       "safe cache access has not been validated. "
+                       "Use a supported non-Windows build for this operation.");
     return false;
 }
 

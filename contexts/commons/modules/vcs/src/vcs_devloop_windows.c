@@ -88,7 +88,8 @@ static void devloop_windows_anchor_refused(struct vcs_devloop_anchor_result *o)
     memset(o, 0, sizeof(*o));
     o->status = VCS_DEVLOOP_ANCHOR_REFUSED;
     (void)snprintf(o->error, sizeof(o->error),
-                   "native Windows ZVCS publication requires a validated directory-relative lock capability");
+                   "Source publication is unavailable on native Windows: safe directory locking "
+                   "has not been validated. Use a supported non-Windows build to publish.");
 }
 
 void vcs_devloop_run_initial_baseline(const char *r,
@@ -105,7 +106,8 @@ void vcs_devloop_publication_bind_accepted_candidate(
     if (!o) return;
     memset(o, 0, sizeof(*o));
     (void)snprintf(o->error, sizeof(o->error),
-                   "native Windows ZVCS publication is not qualified");
+                   "Source publication has not been validated on native Windows. "
+                   "Use a supported non-Windows build to publish.");
 }
 
 #else

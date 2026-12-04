@@ -23,7 +23,7 @@ bool vcs_tree_load(const char *repo_root, const uint8_t tree_hash[32],
 struct vcs_repo *vcs_open(const char *root)
 {
     (void)root;
-    LOG_NULL("vcs", "Windows snapshot/status/revert remain unavailable until POSIX mode capture is qualified");
+    LOG_NULL("vcs", "Snapshots, status and revert are unavailable on native Windows: preserving file permissions has not been validated. Use a supported non-Windows build for these operations.");
 }
 struct vcs_repo *vcs_open_readonly_result(const char *root, enum vcs_read_result *result)
 { if (result) *result = VCS_READ_ERROR; return vcs_open(root); }
