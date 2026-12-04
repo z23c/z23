@@ -166,7 +166,8 @@ void tip_finalize_observe_note_cursor_gap(int next_h, uint64_t uv_cursor)
     if (log_throttle_should_emit(&g_cursor_gap_throttle, key, now, 300,
                                  &shown))
         LOG_WARN("tip_finalize",
-            "[tip_finalize] cursor_in=%d exceeds utxo_apply cursor=%llu repeats=%llu",
+            "[tip_finalize] cursor_in=%d exceeds utxo_apply cursor=%llu repeats=%llu; "
+            "finalization is paused until transaction processing catches up",
             next_h, (unsigned long long)uv_cursor,
             (unsigned long long)shown);
     tip_finalize_observe_mark_blocked(TIP_FINALIZE_BLOCKED_UV_CURSOR_GAP);
@@ -201,9 +202,9 @@ void tip_finalize_observe_note_tip_missing(int next_h)
      * stale claim once the anomaly clears and stops re-firing. */
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "height=%d finalize predecessor is absent from active chain, "
-             "durable finalized hashes, and header ancestry; holding until "
-             "the block connects", next_h);
+             "height=%d previous finalized block was not found in the active "
+             "chain, saved finalized hashes, or header ancestry; finalization "
+             "is paused until the block connects", next_h);
     struct blocker_record rec;
     if (blocker_init(&rec, TF_TIP_MISSING_BLOCKER_ID, STAGE_NAME,
                      BLOCKER_TRANSIENT, reason))

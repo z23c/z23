@@ -150,8 +150,8 @@ static void runtime_row_fire_quarantine_blocker(
     struct blocker_record rec;
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "poisoned blocks row height=%lld hash=%.64s verdict=%.40s; "
-             "purge%s; header sync and body_fetch will refetch it",
+             "Invalid stored block height=%lld hash=%.64s verdict=%.40s; "
+             "purge%s; sync will download a replacement",
              (long long)height, hex,
              row_verify_verdict_name(verdict),
              purged ? "=ok" : "=failed (repair loop retries)");

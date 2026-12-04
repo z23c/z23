@@ -42,9 +42,9 @@ static void stale_upstream_hash_blocker_set(int height)
     struct blocker_record rec;
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "height=%d selected block changed while one or more upstream "
-             "proof/script receipts remain hashless; utxo_apply holds until "
-             "both stages bind receipts to the selected block hash",
+             "height=%d selected block changed, but proof or script validation "
+             "records lack a block hash; applying transactions is paused until "
+             "both validation stages record the selected block hash",
              height);
     if (blocker_init(&rec, UTXO_APPLY_STALE_UPSTREAM_HASH_BLOCKER_ID,
                      "utxo_apply", BLOCKER_DEPENDENCY, reason)) {
