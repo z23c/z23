@@ -16,6 +16,9 @@
 #include "chain/mmr.h"
 #include "test/proof_ticket_fixture.h"
 #include "vcs/package_store.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -639,6 +642,7 @@ static int ptt_case_revocation(void)
 }
 
 int test_proof_ticket_reuse(void);
+static int ptt_case_pq(void);
 
 
 int test_proof_ticket_reuse(void)
@@ -652,6 +656,7 @@ int test_proof_ticket_reuse(void)
     bool prior_sync = vcs_package_store_deferred_sync_enabled();
     vcs_package_store_set_deferred_sync(true);
     failures += ptt_case_roundtrip();
+    failures += ptt_case_pq();
     failures += ptt_case_ticket_refusals();
     failures += ptt_case_other_refusals();
     failures += ptt_case_field_helpers();
@@ -683,5 +688,286 @@ int test_proof_ticket_reuse(void)
     failures += ptf_equivocation_cases();
     vcs_package_store_set_deferred_sync(prior_sync);
     ptf_free(&g_f);
+    return failures;
+}
+
+static bool ptt_pq_random(void *ctx, uint8_t *out, size_t len)
+{
+    uint8_t *counter = ctx;
+    for (size_t i = 0; i < len; i++) out[i] = ++*counter;
+    return true;
+}
+
+static bool ptt_pq_refusals(const struct vcs_proof_ticket_pq *t,
+                            const uint8_t pk[48], const uint8_t sk[96])
+{
+    uint8_t wire[VCS_PROOF_TICKET_PQ_WIRE_BYTES + 1];
+    memset(wire, 0xa5, sizeof(wire));
+    size_t len = 999;
+    struct vcs_proof_ticket_pq changed = *t;
+    changed.ticket_flags = 2;
+    if (vcs_proof_ticket_pq_sign(&changed, pk, sk, wire, sizeof(wire), &len))
+        return false;
+    changed = *t;
+    changed.gate_name[63] = 'x';
+    if (vcs_proof_ticket_pq_sign(&changed, pk, sk, wire, sizeof(wire), &len))
+        return false;
+    for (size_t i = 0; i < 4; i++) {
+        changed = *t;
+        uint8_t *fields[] = {changed.subject_root, changed.proof_root,
+                             changed.policy_root, changed.issuer_pk};
+        memset(fields[i], 0, i == 3 ? 48 : 32);
+        if (vcs_proof_ticket_pq_sign(&changed, pk, sk, wire, sizeof(wire), &len))
+            return false;
+    }
+    if (len != 999) return false;
+    for (size_t i = 0; i < sizeof(wire); i++)
+        if (wire[i] != 0xa5) return false;
+    return true;
+}
+
+static bool ptt_pq_aliases(const struct vcs_proof_ticket_pq *t,
+                           const uint8_t pk[48], const uint8_t sk[96])
+{
+    /* Every union can hold every argument: alias probes never advertise a
+     * key or ticket extent larger than its actual backing allocation. */
+    union ptt_pq_slot {
+        max_align_t alignment;
+        struct vcs_proof_ticket_pq ticket;
+        size_t len;
+        uint8_t bytes[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+    } slots[5], before[5];
+    bool ok = true;
+    for (size_t a = 0; a < 5; a++) {
+        for (size_t b = a + 1; b < 5; b++) {
+            memset(slots, 0, sizeof(slots));
+            slots[0].ticket = *t;
+            memcpy(slots[1].bytes, pk, 48);
+            memcpy(slots[2].bytes, sk, 96);
+            slots[4].len = 77;
+            void *args[5];
+            for (size_t i = 0; i < 5; i++) args[i] = &slots[i];
+            args[b] = args[a];
+            memcpy(before, slots, sizeof(slots));
+            if (vcs_proof_ticket_pq_sign(args[0], args[1], args[2], args[3],
+                sizeof(slots[3].bytes), args[4])) ok = false;
+            if (memcmp(before, slots, sizeof(slots))) ok = false;
+            memory_cleanse(slots, sizeof(slots));
+            memory_cleanse(before, sizeof(before));
+        }
+    }
+    return ok;
+}
+
+static bool ptt_pq_verify_refusals(uint8_t *wire, size_t len, const uint8_t *sk)
+{
+    struct vcs_proof_ticket_pq out, sentinel;
+    memset(&out, 0xa5, sizeof(out));
+    sentinel = out;
+    if (vcs_proof_ticket_pq_verify(wire, len - 1, 10, NULL, &out) ||
+        vcs_proof_ticket_pq_verify(wire, len + 1, 10, NULL, &out) ||
+        vcs_proof_ticket_pq_verify(wire, len, 9, NULL, &out) ||
+        vcs_proof_ticket_pq_verify(wire, len, 21, NULL, &out) ||
+        vcs_proof_ticket_pq_verify(wire, len, 10, sk, &out)) return false;
+    if (memcmp(&out, &sentinel, sizeof(out))) return false;
+    const size_t corrupt[] = {0, 8, 12, 16, 48, 80, 112, 160, 168, 176,
+                              180, 243, 244, VCS_PROOF_TICKET_PQ_WIRE_BYTES - 1};
+    for (size_t i = 0; i < sizeof(corrupt) / sizeof(corrupt[0]); i++) {
+        wire[corrupt[i]] ^= 0x80;
+        bool accepted = vcs_proof_ticket_pq_verify(wire, len, 10, NULL, &out);
+        wire[corrupt[i]] ^= 0x80;
+        if (accepted || memcmp(&out, &sentinel, sizeof(out))) return false;
+    }
+    return true;
+}
+
+static bool ptt_pq_success(uint8_t *wire, size_t len, const uint8_t *pk,
+    const struct vcs_proof_ticket_pq *t)
+{
+    struct vcs_proof_ticket_pq out;
+    if (zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.commons.other.v1", wire, VCS_PROOF_TICKET_PQ_BODY_BYTES, pk, 48,
+        wire + VCS_PROOF_TICKET_PQ_BODY_BYTES,
+        VCS_PROOF_TICKET_PQ_SIGNATURE_BYTES)) return false;
+    if (!vcs_proof_ticket_pq_verify(wire, len, 10, pk, &out) ||
+        !vcs_proof_ticket_pq_verify(wire, len, 20, NULL, &out)) return false;
+    if (memcmp(t, &out, offsetof(struct vcs_proof_ticket_pq, gate_name) + 64))
+        return false;
+    if (!vcs_proof_ticket_pq_admits(&out, t->subject_root,
+                                   t->policy_root, 15)) return false;
+    if (vcs_proof_ticket_pq_admits(&out, t->subject_root, t->proof_root, 15))
+        return false;
+    if (vcs_proof_ticket_pq_admits(&out, t->subject_root, t->policy_root, 9))
+        return false;
+    return !vcs_proof_ticket_pq_admits(&out, t->proof_root,
+                                      t->policy_root, 15) &&
+        !vcs_proof_ticket_pq_admits(&out, t->subject_root,
+                                   t->policy_root, 21);
+}
+
+static bool ptt_pq_keys(const struct vcs_proof_ticket_pq *t,
+                       const uint8_t pk[48], const uint8_t sk[96])
+{
+    uint8_t changed_pk[48], changed_sk[96];
+    uint8_t wire[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+    memcpy(changed_pk, pk, 48);
+    memcpy(changed_sk, sk, 96);
+    memset(wire, 0xa5, sizeof(wire));
+    size_t len = 77;
+    changed_pk[0] ^= 1;
+    bool ok = !vcs_proof_ticket_pq_sign(t, changed_pk, sk, wire, sizeof(wire), &len);
+    changed_sk[48] ^= 1;
+    ok &= !vcs_proof_ticket_pq_sign(t, pk, changed_sk, wire, sizeof(wire), &len);
+    changed_sk[48] ^= 1;
+    changed_sk[0] ^= 1;
+    ok &= !vcs_proof_ticket_pq_sign(t, pk, changed_sk, wire, sizeof(wire), &len);
+    memory_cleanse(changed_sk, sizeof(changed_sk));
+    if (len != 77) return false;
+    for (size_t i = 0; i < sizeof(wire); i++)
+        if (wire[i] != 0xa5) return false;
+    return ok;
+}
+
+static bool ptt_pq_gates(const struct vcs_proof_ticket_pq *t,
+                        const uint8_t pk[48], const uint8_t sk[96])
+{
+    uint8_t wire[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+    size_t len = 77;
+    for (unsigned i = 0; i < 5; i++) {
+        struct vcs_proof_ticket_pq bad = *t;
+        switch (i) {
+        case 0: memset(bad.gate_name, 0, 64); break;
+        case 1: bad.gate_name[0] = 'A'; break;
+        case 2: memset(bad.gate_name, 'a', 64); break;
+        case 3: bad.gate_name[63] = 'a'; break;
+        default: bad.issued_at_unix = 21; break;
+        }
+        if (vcs_proof_ticket_pq_sign(&bad, pk, sk, wire, sizeof(wire), &len))
+            return false;
+    }
+    return len == 77;
+}
+
+static bool ptt_pq_tail_alias(const struct vcs_proof_ticket_pq *t,
+                             const uint8_t pk[48], const uint8_t sk[96])
+{
+    struct {
+        uint8_t wire[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+        uint8_t key[96];
+    } storage;
+    memcpy(storage.key, sk, 96);
+    size_t len = 77;
+    bool ok = !vcs_proof_ticket_pq_sign(t, pk, storage.key, storage.wire,
+                                       sizeof(storage), &len);
+    memory_cleanse(&storage, sizeof(storage));
+    return ok && len == 77;
+}
+
+
+static bool ptt_pq_verify_aliases(uint8_t *wire, size_t len)
+{
+    union {
+        max_align_t alignment;
+        struct vcs_proof_ticket_pq ticket;
+        uint8_t bytes[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+    } slot;
+    uint8_t before[sizeof(slot)];
+    memcpy(slot.bytes, wire, len);
+    memcpy(before, &slot, sizeof(slot));
+    if (vcs_proof_ticket_pq_verify(slot.bytes, len, 10, NULL, &slot.ticket))
+        return false;
+    if (memcmp(before, &slot, sizeof(slot))) return false;
+    if (vcs_proof_ticket_pq_verify(wire, len, 10, slot.bytes, &slot.ticket))
+        return false;
+    return !memcmp(before, &slot, sizeof(slot));
+}
+
+static bool ptt_pq_wrong_domain(const struct vcs_proof_ticket_pq *t,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *wire, size_t len)
+{
+    size_t signature_len = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.commons.other.v1", wire, VCS_PROOF_TICKET_PQ_BODY_BYTES,
+        sk, 96, wire + VCS_PROOF_TICKET_PQ_BODY_BYTES,
+        VCS_PROOF_TICKET_PQ_SIGNATURE_BYTES, &signature_len);
+    if (!ok) return false;
+    struct vcs_proof_ticket_pq out;
+    memset(&out, 0xa5, sizeof(out));
+    struct vcs_proof_ticket_pq before = out;
+    if (vcs_proof_ticket_pq_verify(wire, len, 10, pk, &out)) return false;
+    if (memcmp(&before, &out, sizeof(out))) return false;
+    return vcs_proof_ticket_pq_sign(t, pk, sk, wire, len, &signature_len);
+}
+
+static bool ptt_pq_zero_time(struct vcs_proof_ticket_pq *t,
+                            const uint8_t pk[48], const uint8_t sk[96])
+{
+    struct vcs_proof_ticket_pq singleton = *t, out;
+    singleton.issued_at_unix = 0;
+    singleton.expires_at_unix = 0;
+    singleton.ticket_flags = 0;
+    memset(singleton.gate_name, 'a', 63);
+    memcpy(singleton.gate_name, "az09._-", 7);
+    singleton.gate_name[63] = 0;
+    uint8_t wire[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+    size_t len = 0;
+    if (!vcs_proof_ticket_pq_sign(&singleton, pk, sk, wire, sizeof(wire), &len))
+        return false;
+    if (!vcs_proof_ticket_pq_verify(wire, len, 0, wire + 112, &out)) return false;
+    if (memcmp(&singleton, &out,
+        offsetof(struct vcs_proof_ticket_pq, gate_name) + 64)) return false;
+    return vcs_proof_ticket_pq_admits(&out, singleton.subject_root,
+                                     singleton.policy_root, 0);
+}
+
+static bool ptt_pq_extra(struct vcs_proof_ticket_pq *t,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *wire, size_t len)
+{
+    if (!ptt_pq_verify_aliases(wire, len)) return false;
+    if (!ptt_pq_wrong_domain(t, pk, sk, wire, len)) return false;
+    return ptt_pq_zero_time(t, pk, sk);
+}
+
+static bool ptt_pq_preflight(const struct vcs_proof_ticket_pq *t,
+                            const uint8_t pk[48], const uint8_t sk[96])
+{
+    return ptt_pq_refusals(t, pk, sk) && ptt_pq_aliases(t, pk, sk) &&
+        ptt_pq_keys(t, pk, sk) && ptt_pq_gates(t, pk, sk) &&
+        ptt_pq_tail_alias(t, pk, sk);
+}
+
+
+static bool ptt_pq_checks(uint8_t pk[48], uint8_t sk[96])
+{
+    struct vcs_proof_ticket_pq t = {.issued_at_unix = 10, .expires_at_unix = 20,
+        .ticket_flags = VCS_PROOF_TICKET_PQ_FLAG_REPRODUCED, .gate_name = "lint-fast"};
+    memset(t.subject_root, 1, 32);
+    memset(t.proof_root, 2, 32);
+    memset(t.policy_root, 3, 32);
+    memcpy(t.issuer_pk, pk, 48);
+    uint8_t wire[VCS_PROOF_TICKET_PQ_WIRE_BYTES + 1];
+    size_t len = 0;
+    if (!ptt_pq_preflight(&t, pk, sk)) return false;
+    if (vcs_proof_ticket_pq_sign(&t, pk, sk, wire, 0, &len) ||
+        vcs_proof_ticket_pq_sign(&t, pk, sk, NULL, sizeof(wire), &len) ||
+        vcs_proof_ticket_pq_sign(&t, pk, sk, wire, sizeof(wire), NULL) ||
+        vcs_proof_ticket_pq_sign(&t, pk, sk, wire, SIZE_MAX, &len)) return false;
+    if (!vcs_proof_ticket_pq_sign(&t, pk, sk, wire, sizeof(wire), &len))
+        return false;
+    return ptt_pq_verify_refusals(wire, len, sk) &&
+        ptt_pq_success(wire, len, pk, &t) && ptt_pq_extra(&t, pk, sk, wire, len);
+}
+
+static int ptt_case_pq(void)
+{
+    int failures = 0;
+    uint8_t pk[48] = {0}, sk[96] = {0}, counter = 0;
+    bool ok = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, ptt_pq_random,
+        &counter, pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    if (ok) ok = ptt_pq_checks(pk, sk);
+    memory_cleanse(sk, sizeof(sk));
+    TEST_CASE("proof_ticket: FIPS205 PQ ticket canonical fail-closed codec") {
+        ASSERT(ok);
+    } TEST_END
     return failures;
 }

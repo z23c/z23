@@ -13,6 +13,8 @@
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -569,4 +571,148 @@ bool vcs_proof_ticket_observation_root(const uint8_t *wire, size_t len,
     sha3_256_write(&sha, wire, len);
     sha3_256_finalize(&sha, out);
     return true;
+}
+
+/* ── Independent FIPS 205 proof ticket ─────────────────────────────── */
+#define PQ_DOMAIN "z23.commons.proof_ticket.pq.v1"
+#define PQ_MAGIC "Z23PQP1\0"
+
+struct pqp_range { const void *ptr; size_t len; };
+
+static bool pqp_disjoint(const struct pqp_range *ranges, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t a = (uintptr_t)ranges[i].ptr;
+        if (!a || !ranges[i].len || ranges[i].len > UINTPTR_MAX - a)
+            return false;
+        for (size_t j = 0; j < i; j++) {
+            uintptr_t b = (uintptr_t)ranges[j].ptr;
+            if (a < b + ranges[j].len && b < a + ranges[i].len) return false;
+        }
+    }
+    return true;
+}
+
+static bool pqp_gate_valid(const char gate_name[64])
+{
+    bool ended = false;
+    if (!gate_name[0]) return false;
+    for (size_t i = 0; i < 64; i++) {
+        unsigned char c = (unsigned char)gate_name[i];
+        if (!c) { ended = true; continue; }
+        if (ended) return false;
+        bool letter = c >= 'a' && c <= 'z';
+        bool digit = c >= '0' && c <= '9';
+        if (!letter && !digit && c != '.' && c != '_' && c != '-') return false;
+    }
+    return ended;
+}
+
+static bool pqp_valid(const struct vcs_proof_ticket_pq *t)
+{
+    if (!t || t->expires_at_unix < t->issued_at_unix) return false;
+    if (t->ticket_flags & ~VCS_PROOF_TICKET_PQ_FLAGS_MASK) return false;
+    return zcl_bytes_any_set(t->subject_root, 32) &&
+        zcl_bytes_any_set(t->proof_root, 32) &&
+        zcl_bytes_any_set(t->policy_root, 32) &&
+        zcl_bytes_any_set(t->issuer_pk, 48) && pqp_gate_valid(t->gate_name);
+}
+
+static void pqp_put(const struct vcs_proof_ticket_pq *t, uint8_t *b)
+{
+    memcpy(b, PQ_MAGIC, 8);
+    zcl_write_u32_le(b + 8, 1);
+    zcl_write_u32_le(b + 12, 1);
+    memcpy(b + 16, t->subject_root, 32);
+    memcpy(b + 48, t->proof_root, 32);
+    memcpy(b + 80, t->policy_root, 32);
+    memcpy(b + 112, t->issuer_pk, 48);
+    zcl_write_u64_le(b + 160, t->issued_at_unix);
+    zcl_write_u64_le(b + 168, t->expires_at_unix);
+    zcl_write_u32_le(b + 176, t->ticket_flags);
+    memcpy(b + 180, t->gate_name, 64);
+}
+
+static void pqp_get(const uint8_t *b, struct vcs_proof_ticket_pq *t)
+{
+    memset(t, 0, sizeof(*t));
+    memcpy(t->subject_root, b + 16, 32);
+    memcpy(t->proof_root, b + 48, 32);
+    memcpy(t->policy_root, b + 80, 32);
+    memcpy(t->issuer_pk, b + 112, 48);
+    t->issued_at_unix = zcl_read_u64_le(b + 160);
+    t->expires_at_unix = zcl_read_u64_le(b + 168);
+    t->ticket_flags = zcl_read_u32_le(b + 176);
+    memcpy(t->gate_name, b + 180, 64);
+}
+
+bool vcs_proof_ticket_pq_sign(const struct vcs_proof_ticket_pq *ticket,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    const struct pqp_range ranges[] = {
+        {ticket, sizeof(*ticket)}, {pk, 48}, {sk, 96},
+        {out, out_cap}, {out_len, sizeof(*out_len)}
+    };
+    if (!pqp_disjoint(ranges, 5) || out_cap < VCS_PROOF_TICKET_PQ_WIRE_BYTES)
+        return false;
+    if (!pqp_valid(ticket) || memcmp(ticket->issuer_pk, pk, 48) ||
+        memcmp(pk, sk + 48, 48)) return false;
+    uint8_t scratch[VCS_PROOF_TICKET_PQ_WIRE_BYTES];
+    pqp_put(ticket, scratch);
+    size_t signature_len = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S, PQ_DOMAIN,
+        scratch, VCS_PROOF_TICKET_PQ_BODY_BYTES, sk, 96,
+        scratch + VCS_PROOF_TICKET_PQ_BODY_BYTES,
+        VCS_PROOF_TICKET_PQ_SIGNATURE_BYTES, &signature_len);
+    if (ok) ok = signature_len == VCS_PROOF_TICKET_PQ_SIGNATURE_BYTES &&
+        zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S, PQ_DOMAIN,
+            scratch, VCS_PROOF_TICKET_PQ_BODY_BYTES, pk, 48,
+            scratch + VCS_PROOF_TICKET_PQ_BODY_BYTES, signature_len);
+    if (ok) {
+        memcpy(out, scratch, sizeof(scratch));
+        *out_len = sizeof(scratch);
+    }
+    memory_cleanse(scratch, sizeof(scratch));
+    return ok;
+}
+
+static bool pqp_matches(const struct vcs_proof_ticket_pq *t,
+                       uint64_t now, const uint8_t *pin)
+{
+    if (!pqp_valid(t) || now < t->issued_at_unix || now > t->expires_at_unix)
+        return false;
+    return !pin || !memcmp(pin, t->issuer_pk, 48);
+}
+
+bool vcs_proof_ticket_pq_verify(const uint8_t *wire, size_t len,
+    uint64_t now, const uint8_t *issuer_pin, struct vcs_proof_ticket_pq *out)
+{
+    struct pqp_range ranges[] = {{wire, len}, {out, sizeof(*out)}};
+    if (len != VCS_PROOF_TICKET_PQ_WIRE_BYTES ||
+        !pqp_disjoint(ranges, 2)) return false;
+    const struct pqp_range pinned[] = {{issuer_pin, 48}, {out, sizeof(*out)}};
+    if (issuer_pin && !pqp_disjoint(pinned, 2)) return false;
+    if (memcmp(wire, PQ_MAGIC, 8) || zcl_read_u32_le(wire + 8) != 1 ||
+        zcl_read_u32_le(wire + 12) != 1) return false;
+    struct vcs_proof_ticket_pq parsed;
+    pqp_get(wire, &parsed);
+    if (!pqp_matches(&parsed, now, issuer_pin)) return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S, PQ_DOMAIN,
+        wire, VCS_PROOF_TICKET_PQ_BODY_BYTES, parsed.issuer_pk, 48,
+        wire + VCS_PROOF_TICKET_PQ_BODY_BYTES,
+        VCS_PROOF_TICKET_PQ_SIGNATURE_BYTES)) return false;
+    *out = parsed;
+    return true;
+}
+
+bool vcs_proof_ticket_pq_admits(const struct vcs_proof_ticket_pq *ticket,
+    const uint8_t subject_root[32],
+    const uint8_t policy_root[32], uint64_t now)
+{
+    if (!pqp_valid(ticket) || !subject_root || !policy_root)
+        return false;
+    return now >= ticket->issued_at_unix && now <= ticket->expires_at_unix &&
+        !memcmp(ticket->subject_root, subject_root, 32) &&
+        !memcmp(ticket->policy_root, policy_root, 32);
 }

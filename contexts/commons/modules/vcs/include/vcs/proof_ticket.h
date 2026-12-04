@@ -325,4 +325,38 @@ bool vcs_proof_checkpoint_decode(const uint8_t *wire, size_t len,
 bool vcs_proof_checkpoint_root(const uint8_t *wire, size_t len,
                                uint8_t out[VCS_PROOF_ROOT_BYTES]);
 
+/* PQ tickets are separate from legacy Ed25519 observations. */
+#define VCS_PROOF_TICKET_PQ_BODY_BYTES 244u
+#define VCS_PROOF_TICKET_PQ_SIGNATURE_BYTES 16224u
+#define VCS_PROOF_TICKET_PQ_WIRE_BYTES 16468u
+#define VCS_PROOF_TICKET_PQ_FLAG_REPRODUCED 1u
+#define VCS_PROOF_TICKET_PQ_FLAGS_MASK 1u
+struct vcs_proof_ticket_pq {
+    uint8_t subject_root[32], proof_root[32], policy_root[32];
+    uint8_t issuer_pk[48];
+    uint64_t issued_at_unix, expires_at_unix;
+    uint32_t ticket_flags; /* REPRODUCED is an assertion, never a privilege. */
+    char gate_name[64];
+};
+/* Canonical wire: magic Z23PQP1\0, u32le version=1, u32le alg=1,
+ * roots at 16/48/80, issuer_pk at 112, times at 160/168, ticket_flags at 176,
+ * gate_name at 180, then signature. Gate is nonempty lowercase [a-z0-9._-],
+ * NUL terminated with zero padding. All roots and issuer_pk are nonzero.
+ * Times satisfy issued_at_unix <= expires_at_unix, including zero. Verify
+ * accepts both endpoints and an optional 48-byte issuer pin. Signatures use
+ * SHAKE-192s envelopes under z23.commons.proof_ticket.pq.v1. Verification
+ * permits input-input overlap; its output must be disjoint from all inputs.
+ * Sign parameters (including full out_cap and length output) must be
+ * pairwise disjoint. Failure leaves every caller output untouched. */
+bool vcs_proof_ticket_pq_sign(const struct vcs_proof_ticket_pq *ticket,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out, size_t out_cap,
+    size_t *out_len);
+bool vcs_proof_ticket_pq_verify(const uint8_t *wire, size_t len,
+    uint64_t now, const uint8_t *issuer_pin, struct vcs_proof_ticket_pq *out);
+/* Pure predicate: ticket must originate from successful pq_verify; this
+ * function does not authenticate a caller-constructed struct. Inclusive time. */
+bool vcs_proof_ticket_pq_admits(const struct vcs_proof_ticket_pq *ticket,
+    const uint8_t subject_root[32],
+    const uint8_t policy_root[32], uint64_t now);
+
 #endif /* ZCL_VCS_PROOF_TICKET_H */
