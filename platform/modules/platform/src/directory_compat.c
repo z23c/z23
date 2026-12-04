@@ -14,10 +14,25 @@
 #include "base/safe_alloc.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+static bool directory_arguments_valid(const char *path, const void *out,
+                                       size_t capacity)
+{
+    if (path && path[0] && out && capacity) return true;
+    errno = EINVAL;
+#if defined(_WIN32)
+    SetLastError(ERROR_INVALID_PARAMETER);
+#endif
+    return false;
+}
 
 static int entry_compare(const void *a, const void *b)
 {
@@ -136,6 +151,7 @@ static char *wide_span_to_utf8(const wchar_t *name, size_t chars)
 
 static wchar_t *utf8_to_wide(const char *path)
 {
+    if (!directory_arguments_valid(path, path, 1)) return NULL;
     wchar_t stack[32768];
     if (!platform_windows_wide_path(path, stack)) return NULL;
     size_t n = wcslen(stack) + 1u;
@@ -173,6 +189,7 @@ static void set_errno_from_win32(DWORD error)
 int platform_directory_create(const char *path, int mode)
 {
     (void)mode;
+    if (!directory_arguments_valid(path, path, 1)) return -1;
     wchar_t *wide = utf8_to_wide(path);
     if (!wide) { errno = EINVAL; return -1; }
     BOOL ok = CreateDirectoryW(wide, NULL);
@@ -208,6 +225,8 @@ bool platform_directory_ensure(const char *path, int mode)
 enum platform_directory_probe_result platform_directory_probe_real(
     const char *path)
 {
+    if (!directory_arguments_valid(path, path, 1))
+        return PLATFORM_DIRECTORY_PROBE_REFUSED;
     wchar_t *wide = utf8_to_wide(path);
     if (!wide) {
         errno = EINVAL;
@@ -303,6 +322,12 @@ static bool windows_canonical_walk(wchar_t *full, char *out, size_t out_size)
 bool platform_directory_canonical_real(const char *path, char *out,
                                        size_t out_size)
 {
+    if (!directory_arguments_valid(path, out, out_size)) return false;
+    if (out_size > INT_MAX) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        errno = EINVAL;
+        return false;
+    }
     wchar_t *input = utf8_to_wide(path);
     wchar_t full[32768];
     if (!input || !out || !out_size) { free(input); return false; }
@@ -384,8 +409,8 @@ static bool directory_list_real_bounded(const char *path, size_t limit,
                                         struct platform_directory_list *out, bool *overflow)
 {
     if (overflow) *overflow = false;
-    if (!out) return false;
-    *out = (struct platform_directory_list){0};
+    if (out) *out = (struct platform_directory_list){0};
+    if (!directory_arguments_valid(path, out, 1)) return false;
     wchar_t *root = utf8_to_wide(path);
     if (!root) return false;
     HANDLE root_handle = CreateFileW(
@@ -599,7 +624,8 @@ static bool platform_directory_list_children_sorted_impl(
 bool platform_directory_list_regular_sorted(
     const char *path, struct platform_directory_list *out)
 {
-    if (!out) return false;
+    if (out) *out = (struct platform_directory_list){0};
+    if (!directory_arguments_valid(path, out, 1)) return false;
     return platform_directory_list_children_sorted_impl(path, NULL, out);
 }
 
@@ -674,8 +700,11 @@ BOOL (WINAPI *__imp_PathMatchSpecA)(LPCSTR, LPCSTR) = PathMatchSpecA;
  * errno nonzero, which must not turn a later ordinary EOF into a failure. */
 static struct dirent *directory_read_next(DIR *dir, bool *ok)
 {
-    errno = 0;
-    struct dirent *entry = readdir(dir);
+    struct dirent *entry;
+    do {
+        errno = 0;
+        entry = readdir(dir);
+    } while (!entry && errno == EINTR);
     if (!entry && errno != 0) *ok = false;
     return entry;
 }
@@ -702,23 +731,64 @@ static struct platform_directory_entry directory_entry_snapshot(
     return snapshot;
 }
 
+static int directory_stat_at(int fd, const char *path, struct stat *st)
+{
+    int result;
+    do {
+        result = fstatat(fd, path, st, AT_SYMLINK_NOFOLLOW);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+static int directory_stat(const char *path, struct stat *st)
+{
+    return directory_stat_at(AT_FDCWD, path, st);
+}
+
+static DIR *directory_open(const char *path)
+{
+    DIR *dir;
+    do {
+        dir = opendir(path);
+    } while (!dir && errno == EINTR);
+    return dir;
+}
+
+static DIR *directory_open_real(const char *path)
+{
+    struct stat st;
+    if (directory_stat(path, &st) != 0) return NULL;
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        errno = ENOTDIR;
+        return NULL;
+    }
+    return directory_open(path);
+}
+
 int platform_directory_create(const char *path, int mode)
 {
-    return mkdir(path, (mode_t)mode);
+    if (!directory_arguments_valid(path, path, 1)) return -1;
+    int result;
+    do {
+        result = mkdir(path, (mode_t)mode);
+    } while (result < 0 && errno == EINTR);
+    return result;
 }
 
 bool platform_directory_ensure(const char *path, int mode)
 {
-    if (mkdir(path, (mode_t)mode) != 0 && errno != EEXIST) return false;
+    if (platform_directory_create(path, mode) != 0 && errno != EEXIST) return false;
     struct stat st;
-    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+    return directory_stat(path, &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
 }
 
 enum platform_directory_probe_result platform_directory_probe_real(
     const char *path)
 {
+    if (!directory_arguments_valid(path, path, 1))
+        return PLATFORM_DIRECTORY_PROBE_REFUSED;
     struct stat st;
-    if (lstat(path, &st) != 0)
+    if (directory_stat(path, &st) != 0)
         return errno == ENOENT || errno == ENOTDIR
                    ? PLATFORM_DIRECTORY_PROBE_MISSING
                    : PLATFORM_DIRECTORY_PROBE_REFUSED;
@@ -731,12 +801,16 @@ enum platform_directory_probe_result platform_directory_probe_real(
 bool platform_directory_canonical_real(const char *path, char *out,
                                        size_t out_size)
 {
-    if (!path || !out || !out_size) return false;
-    char *resolved = realpath(path, NULL);
+    if (!directory_arguments_valid(path, out, out_size)) return false;
+    char *resolved;
+    do {
+        resolved = realpath(path, NULL);
+    } while (!resolved && errno == EINTR);
     if (!resolved) return false;
     size_t length = strlen(resolved) + 1;
     bool ok = length <= out_size;
     if (ok) memcpy(out, resolved, length);
+    else errno = ENAMETOOLONG;
     free(resolved);
     return ok;
 }
@@ -744,7 +818,7 @@ bool platform_directory_canonical_real(const char *path, char *out,
 static bool directory_real_entry(int fd, const char *name, struct platform_directory_list *out)
 {
     struct stat st;
-    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    if (directory_stat_at(fd, name, &st) != 0) return false;
     if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return true;
     return append_entry(out, name, NULL);
 }
@@ -752,13 +826,9 @@ static bool directory_list_real_bounded(const char *path, size_t limit,
                                         struct platform_directory_list *out, bool *overflow)
 {
     if (overflow) *overflow = false;
-    if (!out) return false;
-    *out = (struct platform_directory_list){0};
-    struct stat root_st;
-    if (lstat(path, &root_st) != 0 || !S_ISDIR(root_st.st_mode) ||
-        S_ISLNK(root_st.st_mode))
-        return false;
-    DIR *dir = opendir(path);
+    if (out) *out = (struct platform_directory_list){0};
+    if (!directory_arguments_valid(path, out, 1)) return false;
+    DIR *dir = directory_open_real(path);
     if (!dir) return false;
     bool ok = true;
     int fd = dirfd(dir);
@@ -781,13 +851,9 @@ bool platform_directory_list_real_sorted(const char *path, struct platform_direc
 bool platform_directory_list_regular_sorted(
     const char *path, struct platform_directory_list *out)
 {
-    if (!out) return false;
-    *out = (struct platform_directory_list){0};
-    struct stat root_st;
-    if (lstat(path, &root_st) != 0 || !S_ISDIR(root_st.st_mode) ||
-        S_ISLNK(root_st.st_mode))
-        return false;
-    DIR *dir = opendir(path);
+    if (out) *out = (struct platform_directory_list){0};
+    if (!directory_arguments_valid(path, out, 1)) return false;
+    DIR *dir = directory_open_real(path);
     if (!dir) return false;
     bool ok = true;
     int fd = dirfd(dir);
@@ -797,11 +863,12 @@ bool platform_directory_list_regular_sorted(
             strcmp(entry->d_name, "..") == 0)
             continue;
         struct stat st;
-        if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (directory_stat_at(fd, entry->d_name, &st) != 0) {
             ok = false;
             break;
         }
-        if (!S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) continue;
+        /* AT_SYMLINK_NOFOLLOW reports links as S_IFLNK, never S_IFREG. */
+        if (!S_ISREG(st.st_mode)) continue;
         struct platform_directory_entry snapshot =
             directory_entry_snapshot(&st);
         if (!append_entry(out, entry->d_name, &snapshot)) {
@@ -821,11 +888,7 @@ static bool platform_directory_list_children_sorted_impl(
 {
     *directories = (struct platform_directory_list){0};
     *files = (struct platform_directory_list){0};
-    struct stat root_st;
-    if (lstat(path, &root_st) != 0 || !S_ISDIR(root_st.st_mode) ||
-        S_ISLNK(root_st.st_mode))
-        return false;
-    DIR *dir = opendir(path);
+    DIR *dir = directory_open_real(path);
     if (!dir) return false;
     bool ok = true;
     int fd = dirfd(dir);
@@ -835,7 +898,7 @@ static bool platform_directory_list_children_sorted_impl(
             strcmp(entry->d_name, "..") == 0)
             continue;
         struct stat st;
-        if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (directory_stat_at(fd, entry->d_name, &st) != 0) {
             ok = false;
             break;
         }
@@ -870,7 +933,10 @@ bool platform_directory_list_children_sorted(
     const char *path, struct platform_directory_list *directories,
     struct platform_directory_list *files)
 {
-    if (!directories || !files) return false;
+    if (directories) *directories = (struct platform_directory_list){0};
+    if (files) *files = (struct platform_directory_list){0};
+    if (!directory_arguments_valid(path, directories, 1)) return false;
+    if (!directory_arguments_valid(path, files, 1)) return false;
     return platform_directory_list_children_sorted_impl(path, directories,
                                                          files);
 }

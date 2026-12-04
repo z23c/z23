@@ -61,6 +61,15 @@ static bool temp_directory_base(char *out, size_t cap)
 }
 #endif
 
+static bool temp_directory_invalid_argument(void)
+{
+    errno = EINVAL;
+#if defined(_WIN32)
+    SetLastError(ERROR_INVALID_PARAMETER);
+#endif
+    return false;
+}
+
 /* Clear the output path up front, then validate the prefix and the buffer. */
 static bool temp_directory_arguments_valid(const char *name_prefix,
                                            char *out_path, size_t out_cap)
@@ -101,8 +110,7 @@ static bool temp_directory_create_under(const char *root, const char *name_prefi
                                         char *out_path, size_t out_cap)
 {
     if (!temp_directory_arguments_valid(name_prefix, out_path, out_cap)) {
-        errno = EINVAL;
-        return false;
+        return temp_directory_invalid_argument();
     }
     char base[TEMP_DIRECTORY_BASE_MAX];
     int copied = root ? snprintf(base, sizeof(base), "%s", root) : -1;
@@ -154,8 +162,7 @@ bool platform_temp_directory_create(const char *name_prefix, char *out_path,
                                     size_t out_cap)
 {
     if (!temp_directory_arguments_valid(name_prefix, out_path, out_cap)) {
-        errno = EINVAL;
-        return false;
+        return temp_directory_invalid_argument();
     }
     char base[TEMP_DIRECTORY_BASE_MAX];
     if (!temp_directory_base(base, sizeof(base))) {
@@ -178,8 +185,7 @@ bool platform_temp_directory_create_under(const char *root, const char *name_pre
 #endif
     if (!absolute) {
         if (out_path && out_cap) out_path[0] = '\0';
-        errno = EINVAL;
-        return false;
+        return temp_directory_invalid_argument();
     }
     return temp_directory_create_under(root, name_prefix, out_path, out_cap);
 }

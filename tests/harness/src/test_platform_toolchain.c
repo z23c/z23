@@ -8,6 +8,14 @@
 #include "test/test_core.h"
 
 #include "platform/toolchain.h"
+#include "platform/directory_compat.h"
+#include "platform/path_replace.h"
+#include "platform/temp_directory.h"
+#include "platform/private_directory.h"
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -424,9 +432,141 @@ static int pt_commons_collection_policy(void)
     return failures;
 }
 
+static bool pt_invalid_parameter(void)
+{
+#ifdef _WIN32
+    return errno == EINVAL && GetLastError() == ERROR_INVALID_PARAMETER;
+#else
+    return errno == EINVAL;
+#endif
+}
+
+static int pt_directory_invalid_paths(void)
+{
+    int failures = 0;
+    const char *paths[] = {NULL, ""};
+    for (size_t i = 0; i < 2; ++i) {
+        const char *path = paths[i];
+        struct platform_directory_list list = {0}, files = {0};
+        PT_CHECK("directory create invalid path",
+                 platform_directory_create(path, 0700) == -1 && pt_invalid_parameter());
+        PT_CHECK("directory ensure invalid path",
+                 !platform_directory_ensure(path, 0700) && pt_invalid_parameter());
+        PT_CHECK("directory probe invalid path",
+                 platform_directory_probe_real(path) == PLATFORM_DIRECTORY_PROBE_REFUSED && pt_invalid_parameter());
+        PT_CHECK("directory list invalid path",
+                 !platform_directory_list_real_sorted(path, &list) && pt_invalid_parameter());
+        PT_CHECK("regular list invalid path",
+                 !platform_directory_list_regular_sorted(path, &list) && pt_invalid_parameter());
+        PT_CHECK("children list invalid path",
+                 !platform_directory_list_children_sorted(path, &list, &files) && pt_invalid_parameter());
+        PT_CHECK("replace invalid source",
+                 platform_path_replace(path, "destination") == -1 && pt_invalid_parameter());
+        PT_CHECK("replace invalid destination",
+                 platform_path_replace("source", path) == -1 && pt_invalid_parameter());
+    }
+    return failures;
+}
+
+static int pt_directory_buffer_bounds(void)
+{
+    int failures = 0;
+    char out[PLATFORM_TEMP_PATH_MAX] = "sentinel";
+    PT_CHECK("canonical zero capacity leaves output untouched",
+             !platform_directory_canonical_real(".", out, 0) && pt_invalid_parameter());
+    PT_CHECK("zero capacity sentinel", strcmp(out, "sentinel") == 0);
+    PT_CHECK("canonical NULL output",
+             !platform_directory_canonical_real(".", NULL, 1) && pt_invalid_parameter());
+    PT_CHECK("canonical empty path",
+             !platform_directory_canonical_real("", out, sizeof(out)) && pt_invalid_parameter());
+    PT_CHECK("canonical NULL path",
+             !platform_directory_canonical_real(NULL, out, sizeof(out)) && pt_invalid_parameter());
+    PT_CHECK("canonical one byte refuses", !platform_directory_canonical_real(".", out, 1));
+    PT_CHECK("canonical failure preserves terminator", strcmp(out, "sentinel") == 0);
+    PT_CHECK("temp zero capacity", !platform_temp_directory_create("bounds-", out, 0) && pt_invalid_parameter());
+    PT_CHECK("temp zero capacity sentinel", strcmp(out, "sentinel") == 0);
+    PT_CHECK("temp NULL output", !platform_temp_directory_create("bounds-", NULL, 1) && pt_invalid_parameter());
+    PT_CHECK("temp NULL prefix", !platform_temp_directory_create(NULL, out, sizeof(out)) && pt_invalid_parameter());
+    PT_CHECK("temp invalid prefix clears output", out[0] == '\0');
+    PT_CHECK("temp empty prefix", !platform_temp_directory_create("", out, sizeof(out)) && pt_invalid_parameter());
+    PT_CHECK("temp NULL root", !platform_temp_directory_create_under(NULL, "bounds-", out, sizeof(out)) && pt_invalid_parameter());
+    PT_CHECK("temp empty root", !platform_temp_directory_create_under("", "bounds-", out, sizeof(out)) && pt_invalid_parameter());
+    return failures;
+}
+
+static int pt_directory_live_bounds(void)
+{
+    int failures = 0;
+    char root[PLATFORM_TEMP_PATH_MAX], out[PLATFORM_TEMP_PATH_MAX] = {0};
+    if (!platform_temp_directory_create("z23-bounds-", root, sizeof(root))) return 1;
+    PT_CHECK("canonical valid path", platform_directory_canonical_real(root, out, sizeof(out)));
+    if (failures) {
+        (void)platform_private_directory_remove_empty(root);
+        return failures;
+    }
+    size_t cap = strlen(out) + 1;
+    PT_CHECK("canonical exact fit", platform_directory_canonical_real(root, out, cap));
+    PT_CHECK("canonical short buffer", !platform_directory_canonical_real(root, out, cap - 1));
+    PT_CHECK("temp short buffer clears output", !platform_temp_directory_create_under(root, "bounds-", out, 1) && out[0] == '\0');
+    struct platform_directory_list list = {0};
+    PT_CHECK("short output leaves no child", platform_directory_list_real_sorted(root, &list));
+    PT_CHECK("empty fixture", list.count == 0);
+    platform_directory_list_free(&list);
+    PT_CHECK("fixture removed", platform_private_directory_remove_empty(root));
+    return failures;
+}
+
+static int pt_directory_list_arguments(void)
+{
+    int failures = 0;
+    struct platform_directory_entry entry = {0};
+    struct platform_directory_list list = {.entries = &entry, .count = 1};
+    PT_CHECK("invalid listing clears supplied output",
+             !platform_directory_list_regular_sorted(NULL, &list));
+    PT_CHECK("listing output cleared", list.entries == NULL && list.count == 0);
+    PT_CHECK("NULL directory list", !platform_directory_list_real_sorted(".", NULL) && pt_invalid_parameter());
+    PT_CHECK("NULL regular list", !platform_directory_list_regular_sorted(".", NULL) && pt_invalid_parameter());
+    PT_CHECK("NULL child list", !platform_directory_list_children_sorted(".", &list, NULL) && pt_invalid_parameter());
+    return failures;
+}
+
+static int pt_path_replace_live(void)
+{
+    int failures = 0;
+    char root[PLATFORM_TEMP_PATH_MAX], staged[PLATFORM_TEMP_PATH_MAX];
+    char destination[PLATFORM_TEMP_PATH_MAX];
+    if (!platform_temp_directory_create("z23-replace-", root, sizeof(root))) return 1;
+    int a = snprintf(staged, sizeof(staged), "%s/staged", root);
+    int b = snprintf(destination, sizeof(destination), "%s/destination", root);
+    if (a < 0 || (size_t)a >= sizeof(staged) ||
+        b < 0 || (size_t)b >= sizeof(destination)) {
+        (void)platform_private_directory_remove_empty(root);
+        return 1;
+    }
+    FILE *f = fopen(staged, "wb");
+    if (!f) {
+        (void)platform_private_directory_remove_empty(root);
+        return 1;
+    }
+    PT_CHECK("close staged fixture", fclose(f) == 0);
+    PT_CHECK("replace valid paths", platform_path_replace(staged, destination) == 0);
+    PT_CHECK("replacement exists", remove(destination) == 0);
+    (void)remove(staged);
+    PT_CHECK("replace fixture removed", platform_private_directory_remove_empty(root));
+    return failures;
+}
+
+static int test_platform_path_bounds(void)
+{
+    return pt_directory_invalid_paths() + pt_directory_buffer_bounds() +
+           pt_directory_live_bounds() + pt_directory_list_arguments() +
+           pt_path_replace_live();
+}
+
 int test_platform_toolchain(void)
 {
     int failures = 0;
+    failures += test_platform_path_bounds();
     char target[ZCL_TOOLCHAIN_TARGET_SIZE];
     char arch[128];
 

@@ -58,6 +58,9 @@ int platform_path_replace(const char *staged_path,
     if (!staged_path || !staged_path[0] ||
         !destination_path || !destination_path[0]) {
         errno = EINVAL;
+#if defined(_WIN32)
+        SetLastError(ERROR_INVALID_PARAMETER);
+#endif
         return -1;
     }
 #if defined(_WIN32)
@@ -81,6 +84,10 @@ int platform_path_replace(const char *staged_path,
     }
     return 0;
 #else
-    return rename(staged_path, destination_path);
+    int result;
+    do {
+        result = rename(staged_path, destination_path);
+    } while (result < 0 && errno == EINTR);
+    return result;
 #endif
 }
