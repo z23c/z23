@@ -18,7 +18,7 @@ static void emit_violation(const struct block_index *cur,
     atomic_fetch_add(&g_violations, 1);
     fprintf(stderr,
         "[pprev-walk] violation site=%s reason=%s "
-        "cur_h=%d prev_h=%d steps=%d max=%d\n",
+        "cur_h=%d prev_h=%d steps=%d max=%d; block history traversal stopped at a safety limit or an invalid link. Save this message and contact support if it repeats.\n",
         call_site ? call_site : "(unknown)",
         reason,
         cur ? cur->nHeight : -1,

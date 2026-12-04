@@ -385,7 +385,7 @@ static void emit_report(int fd, int sig, siginfo_t *info,
 {
     emit_marker(fd, sig, info);
     backtrace_symbols_fd(frames, nframes, fd);
-    write_s(fd, "[fatal-signal] end\n");
+    write_s(fd, "Z23 encountered a fatal error. Save this crash report and share it when reporting the problem.\n[fatal-signal] end\n");
 }
 #endif
 

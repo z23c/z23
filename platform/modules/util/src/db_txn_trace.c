@@ -240,7 +240,7 @@ static void ensure_dumper_started_locked(void)
         if (pthread_create(&g_dumper_thread, NULL, dumper_main, NULL) != 0) {
             atomic_store(&g_dumper_started, false);
             fprintf(stderr,  // obs-ok:opt-in-debug-tracer (ZCL_DB_TXN_TRACE=1 only)
-                    "[db-txn-trace] failed to start dumper thread\n");
+                    "[db-txn-trace] failed to start dumper thread; database diagnostic reports are unavailable. Close unused programs and retry when resources are available.\n");
         } else {
             fprintf(stderr,  // obs-ok:opt-in-debug-tracer (ZCL_DB_TXN_TRACE=1 only)
                     "[db-txn-trace] enabled (dump every %ds)\n",
