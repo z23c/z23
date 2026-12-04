@@ -17,7 +17,9 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--selftest") == 0)
         return zcl_c23_portable_release(NULL, 1);
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "c23-portable-release: cannot locate the checkout\n");
+        fprintf(stderr, "c23-portable-release: cannot locate the checkout. Run the tool from its original\n"
+                        "build/bin/ directory inside the Z23 checkout; if it was moved,\n"
+                        "restore it there and try again.\n");
         return 1;
     }
     return zcl_c23_portable_release(root, 0);

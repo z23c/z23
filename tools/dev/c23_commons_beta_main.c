@@ -14,7 +14,9 @@ int main(void)
 {
     char root[PATH_MAX];
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "c23-commons-beta: cannot locate the checkout\n");
+        fprintf(stderr, "c23-commons-beta: cannot locate the checkout. Run the tool from its original\n"
+                        "build/bin/ directory inside the Z23 checkout; if it was moved,\n"
+                        "restore it there and try again.\n");
         return 1;
     }
     return zcl_c23_commons_beta(root);

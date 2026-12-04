@@ -14,7 +14,9 @@ int main(int argc, char **argv)
 {
     char root[PATH_MAX];
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        fprintf(stderr, "rom-bundle-replicate: cannot locate the checkout\n");
+        fprintf(stderr, "rom-bundle-replicate: cannot locate the checkout. Run the tool from its original\n"
+                        "build/bin/ directory inside the Z23 checkout; if it was moved,\n"
+                        "restore it there and try again.\n");
         return 2;
     }
     return zcl_rom_bundle_replicate(root, argc - 1, argv + 1);
