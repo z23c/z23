@@ -248,14 +248,14 @@ static int ssr_count_file(const char *path, int *out)
     static char buf[SSR_FILE_MAX + 1];
     *out = 0;
     if (!f)
-        return die("z23-lint: check-sqlite-step-row: cannot read %s\n", path);
+        return die("z23-lint: check-sqlite-step-row: cannot read %s; check that the file exists and you have read permission, then rerun the check\n", path);
     size_t n = fread(buf, 1, SSR_FILE_MAX, f);
     int big = n == SSR_FILE_MAX && fgetc(f) != EOF;
     int err = ferror(f);
     fclose(f);
     if (err || big)
         return die("z23-lint: check-sqlite-step-row: read failed or file "
-                   "too large: %s\n", path);
+                   "too large: %s; check read permissions and the 8 MiB scan limit, then rerun the check\n", path);
     buf[n] = '\0';
     ssr_blank(buf, n);
     *out = ssr_count(buf);

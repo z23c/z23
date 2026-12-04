@@ -324,7 +324,8 @@ static int num_report(const struct num_files *allowed,
             printf("  %s\n", stale->p[i]);
     }
     fputs("Read the kernel coins store, not the node.db utxos mirror. "
-          "Baselines\nshrink only.\n", stdout);
+          "Baselines\nshrink only. Replace new mirror reads with reads from the kernel coins store;\n"
+          "remove baseline rows for readers that no longer exist.\n", stdout);
     return 1;
 }
 

@@ -245,9 +245,10 @@ static void cnf_report_fail(FILE *out, const struct cnf_hits *h)
     if (h->total > h->n)
         fprintf(out, "  ... and %d more\n", h->total - h->n);
     fprintf(out,
-            "\nFIX: the drive must ONLY note the tip via the leaf-mutex slot\n"
+            "\nFIX: report the finalized tip with the function below; it saves the tip\n"
+            "for later processing without taking csr->lock.\n"
             "(chain_evidence_note_finalized_tip). The actual evidence record must run on\n"
-            "the health-collect DRAIN path (node_health_service.c -> "
+            "the health collection path (node_health_service.c -> "
             "chain_evidence_drain_pending_tip), which owns the csr->lock-then-coins_kv\n"
             "order. Do NOT call csr_snapshot / record_finalized_tip / drain / controller_\n"
             "init / controller_snapshot / csr_align_coins_best_block from the drive.\n");
