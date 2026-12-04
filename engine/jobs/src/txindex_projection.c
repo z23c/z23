@@ -73,7 +73,7 @@ bool txindex_projection_ensure_schema(sqlite3 *db)
         ");";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("txindex", "[txindex] schema ensure failed: %s",
+        LOG_WARN("txindex", "[txindex] schema ensure failed: %s; transaction lookup tables could not be initialized. Check database access and available disk space.",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
@@ -90,7 +90,7 @@ bool txindex_projection_drop(sqlite3 *db)
         "DROP TABLE IF EXISTS txindex_state;";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("txindex", "[txindex] drop failed: %s",
+        LOG_WARN("txindex", "[txindex] drop failed: %s; transaction lookup tables could not be removed. Check database access and retry the requested operation.",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;

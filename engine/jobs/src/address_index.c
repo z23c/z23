@@ -97,7 +97,7 @@ bool address_index_ensure_schema(sqlite3 *db)
         ");";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("address_index", "[address_index] schema ensure failed: %s",
+        LOG_WARN("address_index", "[address_index] schema ensure failed: %s; address lookup tables could not be initialized. Check database access and available disk space.",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
@@ -114,7 +114,7 @@ bool address_index_drop(sqlite3 *db)
         "DROP TABLE IF EXISTS address_index_state;";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("address_index", "[address_index] drop failed: %s",
+        LOG_WARN("address_index", "[address_index] drop failed: %s; address lookup tables could not be removed. Check database access and retry the requested operation.",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;

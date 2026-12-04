@@ -67,7 +67,7 @@ static bool psc_events_reserve(struct psc_events *e, size_t want)
     }
     struct psc_event *nv = zcl_realloc(e->ev, ncap * sizeof(*nv), "psc_events");
     if (!nv) {
-        LOG_WARN("psc", "[psc] OOM growing event vector to %zu", ncap);
+        LOG_WARN("psc", "[psc] OOM growing event vector to %zu; not enough memory to collect block changes. Free memory before retrying this background job.", ncap);
         return false;
     }
     e->ev = nv;
@@ -86,7 +86,7 @@ static bool psc_scripts_put(struct psc_events *e, const uint8_t *script,
         while (ncap < e->scr_used + len) ncap *= 2;
         uint8_t *np = zcl_realloc(e->scripts, ncap, "psc_scripts");
         if (!np) {
-            LOG_WARN("psc", "[psc] OOM growing script pool to %zu", ncap);
+            LOG_WARN("psc", "[psc] OOM growing script pool to %zu; not enough memory to collect output scripts. Free memory before retrying this background job.", ncap);
             return false;
         }
         e->scripts = np;
