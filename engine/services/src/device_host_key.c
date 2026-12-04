@@ -13,13 +13,13 @@ struct zcl_result device_host_key_root(uint32_t backend_profile, const uint8_t *
     static const uint8_t algorithm[] = "ssh-mldsa44-ed25519";
     static const uint8_t domain[] = "Z23HOSTSSHKEY1";
     if (!blob || !root || length != DEVICE_HOST_KEY_BLOB_SIZE)
-        LOG_RETURN(ZCL_ERR(-1, "missing output or noncanonical composite public-key length"), "device_host_key", "missing output or noncanonical composite public-key length");
+        LOG_RETURN(ZCL_ERR(-1, "Cannot read the SSH host key. Supply the key bytes, a root output buffer, and exactly 1371 key bytes."), "device_host_key", "Cannot read the SSH host key. Supply the key bytes, a root output buffer, and exactly 1371 key bytes.");
     if (backend_profile != DEVICE_PAIRING_HOST_OPENSSH_MLKEM768X25519_MLDSA44ED25519)
-        LOG_RETURN(ZCL_ERR(-1, "unsupported host backend profile"), "device_host_key", "unsupported host backend profile");
+        LOG_RETURN(ZCL_ERR(-1, "This SSH host profile is not supported. Use the supported OpenSSH hybrid pairing profile."), "device_host_key", "This SSH host profile is not supported. Use the supported OpenSSH hybrid pairing profile.");
     if (zcl_read_u32_be(blob) != sizeof(algorithm) - 1 ||
         memcmp(blob + 4, algorithm, sizeof(algorithm) - 1) ||
         zcl_read_u32_be(blob + 4 + sizeof(algorithm) - 1) != 1344)
-        LOG_RETURN(ZCL_ERR(-1, "noncanonical plain composite SSH public key"), "device_host_key", "noncanonical plain composite SSH public key");
+        LOG_RETURN(ZCL_ERR(-1, "The SSH host key has an unsupported format. Supply the plain ssh-mldsa44-ed25519 public-key bytes, without a certificate."), "device_host_key", "The SSH host key has an unsupported format. Supply the plain ssh-mldsa44-ed25519 public-key bytes, without a certificate.");
     uint8_t framing[8];
     zcl_write_u32_le(framing, backend_profile);
     zcl_write_u32_be(framing + 4, (uint32_t)length);

@@ -290,7 +290,7 @@ struct zcl_result device_channel_accept_request(struct device_channel *channel,
         return refuse(channel, "request requires authenticated responder");
     ZCL_CHECK(read_record(channel, input, length, payload, &size));
     if (size != 2 || payload[0] != 1 || payload[1] != 1)
-        return refuse(channel, "unsupported status request");
+        return refuse(channel, "The device status request format is not supported. Check that both devices use compatible versions before reconnecting.");
     channel->phase = DEVICE_CHANNEL_REQUESTED;
     return ZCL_OK;
 }

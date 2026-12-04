@@ -21,7 +21,7 @@ struct zcl_result research_transport_read(unsigned char *magic, size_t magic_cap
         return ZCL_ERR(-2, "Magic cap refused");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain || !d->base || !d->base->strDataDir)
-        return ZCL_ERR(-3, "Research transport missing");
+        return ZCL_ERR(-3, "Ironwood network settings are unavailable. Use a build that includes the Ironwood research profile before requesting its RPC port or data directory.");
     name = d->base->strDataDir;
     name_len = strlen(name);
     if (datadir_cap <= name_len)
