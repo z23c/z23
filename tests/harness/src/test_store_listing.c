@@ -44,6 +44,8 @@
 #include "models/store.h"
 #include "models/store_blob.h"
 #include "rpc/server.h"
+#include "views/store_internal.h"
+#include "views/explorer_pages_loading_view.h"
 
 #include <time.h>
 
@@ -1135,6 +1137,30 @@ static int t_live_lease_lists_through_node(void)
     return failures;
 }
 
+static int t_store_loading_render(void)
+{
+    int failures = 0;
+    char page[32768], safe_title[128];
+    html_escape(safe_title, sizeof(safe_title), "<Guide> & \"tokens\"");
+    int n = html_body_start(page, sizeof(page), safe_title);
+    SL_CHECK("store chrome renders", n > 0);
+    SL_CHECK("store title escapes markup",
+             strstr(page, "<title>&lt;Guide&gt; &amp; &quot;tokens&quot;</title>") != NULL);
+    SL_CHECK("store title has no raw markup", strstr(page, "<Guide>") == NULL);
+    const char *links[] = { "href='/explorer'", "href='/zcode'", "href='/wiki/start'" };
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+        SL_CHECK("store navigation", strstr(page, links[i]) != NULL);
+    size_t len = explorer_view_tokens_loading((uint8_t *)page, sizeof(page));
+    SL_CHECK("loading response fits", len < sizeof(page));
+    SL_CHECK("loading hero", strstr(page, "class='hero'") != NULL);
+    SL_CHECK("loading lead", strstr(page, "class='lead'") != NULL);
+    SL_CHECK("loading theme", strstr(page, "color:var(--muted,#97a3b6)") != NULL);
+    SL_CHECK("loading closes document", strstr(page, "</main><footer>") != NULL);
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+        SL_CHECK("loading navigation", strstr(page, links[i]) != NULL);
+    return failures;
+}
+
 int test_store_listing(void)
 {
 #if defined(_WIN32)
@@ -1149,6 +1175,7 @@ int test_store_listing(void)
 #endif
     int failures = 0;
     printf("\n=== Store listing (typed merchant surface) ===\n");
+    failures += t_store_loading_render();
     failures += t_list_and_serve();
     failures += t_legacy_blob_content_type();
     failures += t_storefront_identity();

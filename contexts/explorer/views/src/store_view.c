@@ -227,7 +227,10 @@ int html_body_start(char *buf, size_t max, const char *title)
     SITE_APPEND(off, buf, max,
         "<nav class='nav' aria-label='Store sections'>"
         "<a href='/store/products'>Products</a>"
-        "<a href='/store/orders'>Orders</a>");
+        "<a href='/store/orders'>Orders</a>"
+        "<a href='/explorer'>Explorer</a>"
+        "<a href='/zcode'>Zcode</a>"
+        "<a href='/wiki/start'>Getting started</a>");
     if (onion)
         SITE_APPEND(off, buf, max,
             "<span class='meta mono' style='margin-left:auto'>%s</span>",
@@ -391,8 +394,7 @@ static bool store_product_json(const struct db_store_product *p,
         !json_push_kv_str(out, "name", p->name[0] ? p->name : "?") ||
         !json_push_kv_str(out, "description", p->description) ||
         !json_push_kv_int(out, "price_zatoshi", p->price_zatoshi) ||
-        !json_push_kv_str(out, "token_id",
-                          p->token_id[0] ? p->token_id : "") ||
+        !json_push_kv_str(out, "token_id", p->token_id) ||
         !json_push_kv_int(out, "tokens_per_purchase",
                           (int64_t)p->tokens_per_purchase) ||
         !json_push_kv_bool(out, "has_content", p->has_content) ||
@@ -459,7 +461,9 @@ size_t serve_order_index(sqlite3 *db, uint8_t *resp, size_t max)
     int n = html_body_start(body, sizeof(body), "Orders");
     if (n > 0) off = (size_t)n;
 
-    SITE_APPEND(off, body, sizeof(body), "<h1>Recent Orders</h1>");
+    SITE_APPEND(off, body, sizeof(body),
+        "<section class='hero'><h1>Recent Orders</h1>"
+        "<p class='lead'>Follow payments and token delivery.</p></section>");
 
     int count = db_store_order_list_recent(&ndb, orders,
         sizeof(orders) / sizeof(orders[0]));
@@ -498,7 +502,9 @@ size_t serve_product_list(sqlite3 *db, uint8_t *resp, size_t max)
     int n = html_body_start(body, sizeof(body), "ZCL Store");
     if (n > 0) off = (size_t)n;
 
-    SITE_APPEND(off, body, sizeof(body), "<h1>Products</h1>");
+    SITE_APPEND(off, body, sizeof(body),
+        "<section class='hero'><h1>Products</h1>"
+        "<p class='lead'>Discover products and token-powered content.</p></section>");
 
     int count = db_store_product_list_active(&ndb, products,
         sizeof(products) / sizeof(products[0]));
