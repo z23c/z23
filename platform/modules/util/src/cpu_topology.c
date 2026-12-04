@@ -792,7 +792,7 @@ bool cpu_topology_domain_at(int idx, struct cpu_topology_domain *out)
 {
     cpu_topology_init();
     if (!out || idx < 0 || idx >= g_state.domain_count)
-        LOG_FAIL("cpu_topology", "domain_at: index %d out of range (have %d)",
+        LOG_FAIL("cpu_topology", "Cannot read CPU group %d (available groups: %d). Check the CPU group selection and try again.",
                  idx, g_state.domain_count);
     *out = g_state.domains[idx];
     return true;
@@ -826,7 +826,7 @@ bool cpu_topology_pin_thread(pthread_t thread, int domain)
 {
     cpu_topology_init();
     if (domain < 0 || domain >= g_state.domain_count) {
-        LOG_FAIL("cpu_topology", "pin_thread: invalid domain %d (have %d)",
+        LOG_FAIL("cpu_topology", "Cannot assign work to CPU group %d (available groups: %d). Choose a listed CPU group.",
                  domain, g_state.domain_count);
     }
 
@@ -851,8 +851,8 @@ bool cpu_topology_pin_thread(pthread_t thread, int domain)
 #endif
     if (rc != 0) {
         LOG_FAIL("cpu_topology",
-                 "pin_thread: setting thread affinity failed for domain %d: "
-                 "errno=%d (%s)", domain, rc, strerror(rc));
+                 "Cannot assign this worker to CPU group %d: "
+                 "errno=%d (%s). Check which CPUs this process is allowed to use.", domain, rc, strerror(rc));
     }
     return true;
 #else

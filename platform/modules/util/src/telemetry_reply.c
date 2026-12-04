@@ -56,8 +56,8 @@ bool telemetry_reply_render_fitting(
             out->fits = false;
             out->bytes = 0;
             LOG_FAIL("telemetry_reply",
-                     "render_fitting: telemetry_render failed for domain "
-                     "'%s' at view '%s'",
+                     "Cannot prepare the status report for "
+                     "'%s' at detail level '%s'. Check the earlier log messages for the cause.",
                      schema->domain ? schema->domain : "(null)",
                      telemetry_view_name(v));
         }
