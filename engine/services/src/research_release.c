@@ -14,7 +14,7 @@ struct zcl_result research_release_read(int *overwinter_height,
         return ZCL_ERR(-1, "Missing release schedule");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain)
-        return ZCL_ERR(-2, "Research release missing");
+        return ZCL_ERR(-2, "The Ironwood research network settings are unavailable in this build. Use a build that includes the Ironwood research network and try again.");
     *overwinter_height = 0;
     *sapling_height = 0;
     return ZCL_OK;

@@ -181,7 +181,7 @@ struct zcl_result research_profile_solve_child(const struct research_profile_ide
                                                uint32_t compact_target,
                                                struct research_profile_child *out)
 {
-    if (!id || !out) return ZCL_ERR(-15, "Missing profile child output");
+    if (!id || !out) return ZCL_ERR(-15, "Cannot create the research block: the network profile or output destination is missing. Provide both and try again.");
     struct research_profile_child child = {0};
     memcpy(child.prev, id->genesis_raw, 32);
     memcpy(child.commitment, id->commitment, 32);
@@ -197,5 +197,5 @@ struct zcl_result research_profile_solve_child(const struct research_profile_ide
         if (!pow_ok) continue;
         return accepted;
     }
-    return ZCL_ERR(-16, "No proof of work within the search bound");
+    return ZCL_ERR(-16, "No research block was found within one million attempts. Check the requested proof-of-work difficulty before trying again.");
 }
