@@ -687,7 +687,7 @@ static bool focus_add_reason(char parts[][FOCUS_REASON_PART_MAX], int *n,
     }
     int w = snprintf(parts[*n], FOCUS_REASON_PART_MAX, "%s", text);
     if (w < 0 || (size_t)w >= FOCUS_REASON_PART_MAX) {
-        LOG_ERROR(FOCUS_TAG, "reason too long: %s", text);
+        LOG_ERROR(FOCUS_TAG, "This search explanation is too long to display. Report this message with your search request: %s", text);
         return false;
     }
     (*n)++;
@@ -704,7 +704,7 @@ static bool focus_join_reasons(char *dst, size_t cap,
         int w = snprintf(dst + used, cap - used, "%s%s",
                          i ? "; " : "", parts[i]);
         if (w < 0 || (size_t)w >= cap - used) {
-            LOG_ERROR(FOCUS_TAG, "joined reason overflowed");
+            LOG_ERROR(FOCUS_TAG, "The combined search explanation is too long to display. Report this message with your search request.");
             return false;
         }
         used += (size_t)w;

@@ -195,10 +195,10 @@ bool ci_store_scan_shard_refresh(struct ci_store *store, const char *path)
 {
     struct ci_scan_shard_writer writer;
     if (!ci_scan_shard_writer_open(&writer, store, true))
-        LOG_FAIL("codeindex", "prepare scan shard for %s", path ? path : "(null)");
+        LOG_FAIL("codeindex", "Could not prepare the code search update for %s. Check database access and free space, then retry.", path ? path : "(null)");
     bool ok = ci_scan_shard_writer_refresh(&writer, path);
     if (!ci_scan_shard_writer_close(&writer)) ok = false;
-    if (!ok) LOG_FAIL("codeindex", "derive scan shard for %s", path ? path : "(null)");
+    if (!ok) LOG_FAIL("codeindex", "Could not refresh the code search record for %s. Check database access and free space, then retry.", path ? path : "(null)");
     return true;
 }
 

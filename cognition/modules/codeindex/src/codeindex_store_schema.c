@@ -18,7 +18,7 @@ bool ci_store_apply_pragmas(sqlite3 *db)
     for (size_t i = 0; pragmas[i]; i++) {
         char *err = NULL;
         if (sqlite3_exec(db, pragmas[i], NULL, NULL, &err) != SQLITE_OK) {
-            fprintf(stderr, "[codeindex] pragma failed (%s): %s\n",
+            fprintf(stderr, "[codeindex] Could not configure the code search database (%s): %s. Check that its folder is writable and has free space.\n",
                     pragmas[i], err ? err : "(no message)");
             if (err) sqlite3_free(err);
             return false;
@@ -77,11 +77,11 @@ static bool ci_ensure_index(sqlite3 *db, const char *table, const char *name,
 {
     if (!db || sqlite3_exec(db, create, NULL, NULL, NULL) != SQLITE_OK ||
         !ci_index_list(db, table, name) || !ci_index_columns(db, name, columns, count)) {
-        fprintf(stderr, "[codeindex] index %s creation or verification failed\n", name);
+        fprintf(stderr, "[codeindex] Could not create or check search index %s. Check database access and free space, then retry.\n", name);
         return false;
     }
     if (sqlite3_exec(db, drop, NULL, NULL, NULL) != SQLITE_OK) {
-        fprintf(stderr, "[codeindex] legacy index removal failed for %s\n", name);
+        fprintf(stderr, "[codeindex] Could not remove the old search index for %s. Check database access, then retry.\n", name);
         return false;
     }
     return true;
