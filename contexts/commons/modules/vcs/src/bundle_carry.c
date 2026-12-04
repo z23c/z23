@@ -114,7 +114,7 @@ enum vcs_bundle_result vcs_bundle_root_of(const uint8_t *bytes, size_t len,
     vcs_package_manifest_free(&manifest);
     if (!ok)
         LOG_RETURN(VCS_BUNDLE_ERR_MANIFEST, BUNDLE_LOG,
-                   "bundle manifest root failed (len=%zu)", len);
+                   "Could not calculate the bundle identity (%zu bytes). Try creating the bundle again.", len);
     return VCS_BUNDLE_OK;
 }
 
@@ -127,11 +127,11 @@ static enum vcs_bundle_result bundle_admit_manifest(
     size_t wire_len = 0;
     if (!vcs_package_manifest_serialize(manifest, &wire, &wire_len))
         LOG_RETURN(VCS_BUNDLE_ERR_MANIFEST, BUNDLE_LOG,
-                   "bundle manifest serialize failed");
+                   "Could not encode the bundle manifest. Try creating the bundle again.");
     if (!vcs_package_manifest_root(manifest, root)) {
         free(wire);
         LOG_RETURN(VCS_BUNDLE_ERR_MANIFEST, BUNDLE_LOG,
-                   "bundle manifest root failed");
+                   "Could not calculate the bundle identity. Try creating the bundle again.");
     }
     uint8_t admitted[32];
     enum vcs_package_store_result sr =

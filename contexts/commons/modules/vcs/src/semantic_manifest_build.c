@@ -370,7 +370,7 @@ bool vcs_semantic_builder_v1_finish(struct vcs_semantic_builder_v1 *b,
     *out = NULL;
     *out_len = 0;
     if (b == NULL)
-        return sm_finish_fail(why, why_len, "no builder");
+        return sm_finish_fail(why, why_len, "No manifest builder was provided. Create one before finishing the manifest.");
     for (int t = 1; t < VCS_SEMANTIC_SECTION_V1_COUNT; t++) {
         sm_dedupe(&b->sec[t]);
         kept[t] = b->sec[t].n;
@@ -384,7 +384,7 @@ bool vcs_semantic_builder_v1_finish(struct vcs_semantic_builder_v1 *b,
         sm_clear(&b->sec[VCS_SEMANTIC_SECTION_V1_FACTS]);
         sm_clear(&b->sec[VCS_SEMANTIC_SECTION_V1_TRUNCATED]);
         if (!sm_apply_caps(b, kept))
-            return sm_finish_fail(why, why_len, "facts caps: out of memory");
+            return sm_finish_fail(why, why_len, "Not enough memory to apply the manifest facts limits. Free memory and try again.");
     }
     rec_put(&m, VCS_SEMANTIC_MANIFEST_V1_MAGIC,
             strlen(VCS_SEMANTIC_MANIFEST_V1_MAGIC));
@@ -392,7 +392,7 @@ bool vcs_semantic_builder_v1_finish(struct vcs_semantic_builder_v1 *b,
         sm_emit_section(&m, (uint8_t)t, &b->sec[t], kept[t]);
     if (m.failed) {
         vcs_semantic_record_v1_free(&m);
-        return sm_finish_fail(why, why_len, "manifest encoding overflow or OOM");
+        return sm_finish_fail(why, why_len, "Could not encode the manifest: it is too large or memory is low. Reduce its size or free memory and try again.");
     }
     if (!vcs_semantic_manifest_v1_validate(m.bytes, m.len, why, why_len)) {
         vcs_semantic_record_v1_free(&m);

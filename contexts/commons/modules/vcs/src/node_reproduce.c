@@ -396,11 +396,11 @@ static bool nr_decode_check_input(const char *text, size_t len,
     if (why && why_cap)
         why[0] = '\0';
     if (!text) {
-        nr_why(why, why_cap, "no receipt text");
+        nr_why(why, why_cap, "No receipt text was provided. Supply a rebuild receipt to compare.");
         return false;
     }
     if (len > VCS_NODE_REPRO_MAX_WIRE_BYTES) {
-        nr_why(why, why_cap, "receipt exceeds %u bytes",
+        nr_why(why, why_cap, "The receipt exceeds the %u-byte limit. Use a smaller receipt.",
                (unsigned)VCS_NODE_REPRO_MAX_WIRE_BYTES);
         return false;
     }
@@ -427,7 +427,7 @@ static bool nr_decode_producer_line(const char *cur, const char *end,
 {
     char v[32];
     if (!nr_token(&cur, end, v, sizeof(v))) {
-        nr_why(why, why_cap, "line %zu: producer needs a value",
+        nr_why(why, why_cap, "line %zu: producer needs a value. Use received or local-rebuild.",
                line_no);
         return false;
     }
