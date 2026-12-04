@@ -299,7 +299,7 @@ static bool promote_pack(const struct zcl_command_request *rq,
     if (ok)
         zcl_native_handle_plugin_pack(&sub, reply);
     else
-        lab_fail(reply, "LAB_ALLOC", "pack", "the lab could not allocate");
+        lab_fail(reply, "LAB_ALLOC", "pack", "There was not enough memory to prepare the package request. Close unused apps, then try again.");
     json_free(&in);
     return ok && reply->status == ZCL_COMMAND_STATUS_PASSED;
 }

@@ -264,7 +264,7 @@ void zcl_native_handle_zcode_package_guide(
         if (reply) zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
             "BAD_PACKAGE_GUIDE_INPUT", "validate", false, false,
-            "zcode package guide accepts no input keys",
+            "To open the package guide, run z23 zcode package guide without input keys.",
             "zcode.package.guide");
         return;
     }
@@ -278,7 +278,7 @@ void zcl_native_handle_zcode_package_guide(
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
             "PACKAGE_VIEW_FAILED", "render", false, false,
-            "the pure package view service refused guide rendering",
+            "The package guide could not be displayed. Try z23 zcode package guide again.",
             "zcode.package.guide");
         return;
     }

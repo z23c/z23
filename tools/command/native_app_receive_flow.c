@@ -104,8 +104,8 @@ static void arf_actions(struct app_confirm *view, const char *action)
 static const char *arf_choice_failure_message(const struct receive_flow *f)
 {
     if (f->recovered) return "The next choice could not be displayed. Review the received copy before continuing.";
-    return f->adopted ? "The next choice could not be displayed; the adopted copy is retained." :
-        "The next choice could not be displayed; the received copy is retained.";
+    return f->adopted ? "The next choice could not be displayed; the adopted copy is retained. Review your copy before continuing." :
+        "The next choice could not be displayed; the received copy is retained. Review your copy before continuing.";
 }
 enum arf_field_mode { ARF_FIELDS_FULL, ARF_FIELDS_BRIEF, ARF_FIELDS_APP_LEAF };
 static bool arf_choose_mode(struct receive_flow *f, const char *title, const char *summary,
