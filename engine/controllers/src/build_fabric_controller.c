@@ -6,10 +6,31 @@
 #include "json/json.h"
 #include "models/build_fabric.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 enum { API_BUILD_JOB_LIMIT = 100, API_BUILD_ACTION_LIMIT = 256,
        API_BUILD_WORKER_LIMIT = 128 };
+
+#ifndef JSON_400_HEADERS
+#define JSON_400_HEADERS \
+    "HTTP/1.1 400 Bad Request\r\n" \
+    "Content-Type: application/json; charset=utf-8\r\n" \
+    "Access-Control-Allow-Origin: *\r\n" \
+    "Connection: close\r\n\r\n"
+#endif
+
+static bool build_rest_hex64(const char *s)
+{
+    if (!s || strlen(s) != 64u)
+        return false;
+    for (size_t i = 0; i < 64u; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f'))
+            return false;
+    }
+    return true;
+}
 
 static void build_rest_freshness(struct json_value *out)
 {
@@ -83,7 +104,10 @@ size_t api_serve_builds(uint8_t *response, size_t response_max)
         return api_json_error(response, response_max, JSON_503_HEADERS,
                               "Build ledger unavailable");
     struct db_build_job rows[API_BUILD_JOB_LIMIT];
-    int count = db_build_jobs_recent(ndb, rows, API_BUILD_JOB_LIMIT);
+    int count = db_build_jobs_recent_checked(ndb, rows, API_BUILD_JOB_LIMIT);
+    if (count < 0)
+        return api_json_error(response, response_max, JSON_503_HEADERS,
+                              "Build ledger query failed");
     struct json_value body, items;
     json_init(&body); json_set_object(&body);
     json_init(&items); json_set_array(&items);
@@ -105,7 +129,10 @@ size_t api_serve_build_workers(uint8_t *response, size_t response_max)
         return api_json_error(response, response_max, JSON_503_HEADERS,
                               "Build ledger unavailable");
     struct db_build_worker rows[API_BUILD_WORKER_LIMIT];
-    int count = db_build_workers_list(ndb, rows, API_BUILD_WORKER_LIMIT);
+    int count = db_build_workers_list_checked(ndb, rows, API_BUILD_WORKER_LIMIT);
+    if (count < 0)
+        return api_json_error(response, response_max, JSON_503_HEADERS,
+                              "Build ledger query failed");
     struct json_value body, items;
     json_init(&body); json_set_object(&body);
     json_init(&items); json_set_array(&items);
@@ -125,8 +152,13 @@ size_t api_serve_build(const char *job_id, uint8_t *response,
 {
     struct node_db *ndb = api_node_db();
     struct db_build_job row;
-    if (!ndb || !ndb->open || !job_id || strlen(job_id) != 64 ||
-        !db_build_job_find(ndb, job_id, &row))
+    if (!ndb || !ndb->open)
+        return api_json_error(response, response_max, JSON_503_HEADERS,
+                              "Build ledger unavailable");
+    if (!build_rest_hex64(job_id))
+        return api_json_error(response, response_max, JSON_400_HEADERS,
+                              "Invalid job id");
+    if (!db_build_job_find(ndb, job_id, &row))
         return api_json_error(response, response_max, JSON_404_HEADERS,
                               "Build not found");
     struct json_value body; json_init(&body); json_set_object(&body);
@@ -140,12 +172,21 @@ size_t api_serve_build_actions(const char *job_id, uint8_t *response,
 {
     struct node_db *ndb = api_node_db();
     struct db_build_job job;
-    if (!ndb || !ndb->open || !job_id || strlen(job_id) != 64 ||
-        !db_build_job_find(ndb, job_id, &job))
+    if (!ndb || !ndb->open)
+        return api_json_error(response, response_max, JSON_503_HEADERS,
+                              "Build ledger unavailable");
+    if (!build_rest_hex64(job_id))
+        return api_json_error(response, response_max, JSON_400_HEADERS,
+                              "Invalid job id");
+    if (!db_build_job_find(ndb, job_id, &job))
         return api_json_error(response, response_max, JSON_404_HEADERS,
                               "Build not found");
     struct db_build_action rows[API_BUILD_ACTION_LIMIT];
-    int count = db_build_job_actions(ndb, job_id, rows, API_BUILD_ACTION_LIMIT);
+    int count = db_build_job_actions_checked(ndb, job_id, rows,
+                                             API_BUILD_ACTION_LIMIT);
+    if (count < 0)
+        return api_json_error(response, response_max, JSON_503_HEADERS,
+                              "Build ledger query failed");
     struct json_value body, items;
     json_init(&body); json_set_object(&body);
     json_init(&items); json_set_array(&items);
@@ -166,8 +207,13 @@ size_t api_serve_build_receipt(const char *receipt_id, uint8_t *response,
 {
     struct node_db *ndb = api_node_db();
     struct db_build_receipt row;
-    if (!ndb || !ndb->open || !receipt_id || strlen(receipt_id) != 64 ||
-        !db_build_receipt_find(ndb, receipt_id, &row))
+    if (!ndb || !ndb->open)
+        return api_json_error(response, response_max, JSON_503_HEADERS,
+                              "Build ledger unavailable");
+    if (!build_rest_hex64(receipt_id))
+        return api_json_error(response, response_max, JSON_400_HEADERS,
+                              "Invalid receipt id");
+    if (!db_build_receipt_find(ndb, receipt_id, &row))
         return api_json_error(response, response_max, JSON_404_HEADERS,
                               "Build receipt not found");
     struct json_value body; json_init(&body); json_set_object(&body);

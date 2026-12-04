@@ -6695,6 +6695,177 @@ int bf_proof_history_cases(void);
 int bf_proof_wiring_cases(void);
 bool bf_proof_wiring_partition_valid(void);
 
+size_t api_serve_builds(uint8_t *response, size_t response_max);
+size_t api_serve_build_workers(uint8_t *response, size_t response_max);
+size_t api_serve_build(const char *job_id, uint8_t *response,
+                       size_t response_max);
+size_t api_serve_build_actions(const char *job_id, uint8_t *response,
+                               size_t response_max);
+size_t api_serve_build_receipt(const char *receipt_id, uint8_t *response,
+                               size_t response_max);
+
+static bool bf_rest_has(uint8_t *response, size_t n, size_t cap,
+                        const char *status, const char *message)
+{
+    if (n == 0u || n >= cap)
+        return false;
+    response[n] = 0;
+    const char *text = (const char *)response;
+    if (!strstr(text, status))
+        return false;
+    return message == NULL || strstr(text, message) != NULL;
+}
+
+static int test_bf_rest_closed(void)
+{
+    int failures = 0;
+    struct node_db closed;
+    uint8_t response[2048];
+    memset(&closed, 0, sizeof(closed));
+    TEST("build_fabric: closed ledger member reads return 503") {
+        size_t n;
+        api_set_state(NULL, NULL, NULL, &closed, NULL);
+        n = api_serve_build(id_a, response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 503 ", "Build ledger unavailable"));
+        ASSERT(strstr((char *)response, "HTTP/1.1 404 ") == NULL);
+        n = api_serve_build_actions(id_a, response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 503 ", "Build ledger unavailable"));
+        ASSERT(strstr((char *)response, "HTTP/1.1 404 ") == NULL);
+        n = api_serve_build_receipt(id_a, response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 503 ", "Build ledger unavailable"));
+        ASSERT(strstr((char *)response, "HTTP/1.1 404 ") == NULL);
+        PASS();
+    } _test_next:;
+    api_set_state(NULL, NULL, NULL, NULL, NULL);
+    return failures;
+}
+
+static int test_bf_rest_bad_id(void)
+{
+    int failures = 0;
+    struct node_db open_ledger;
+    uint8_t response[2048];
+    char zeds[65];
+    char upper[65];
+    const char *bad[2];
+    memset(&open_ledger, 0, sizeof(open_ledger));
+    open_ledger.open = true;
+    memset(zeds, 'z', 64);
+    memset(upper, 'A', 64);
+    zeds[64] = '\0';
+    upper[64] = '\0';
+    bad[0] = zeds;
+    bad[1] = upper;
+    TEST("build_fabric: non-hex 64-character ids are rejected") {
+        api_set_state(NULL, NULL, NULL, &open_ledger, NULL);
+        for (size_t i = 0; i < 2u; i++) {
+            size_t n = api_serve_build(bad[i], response,
+                                       sizeof(response) - 1u);
+            ASSERT(bf_rest_has(response, n, sizeof(response),
+                               "HTTP/1.1 400 ", "Invalid job id"));
+            ASSERT(strstr((char *)response, "HTTP/1.1 200 ") == NULL);
+            n = api_serve_build_actions(bad[i], response,
+                                        sizeof(response) - 1u);
+            ASSERT(bf_rest_has(response, n, sizeof(response),
+                               "HTTP/1.1 400 ", "Invalid job id"));
+            n = api_serve_build_receipt(bad[i], response,
+                                        sizeof(response) - 1u);
+            ASSERT(bf_rest_has(response, n, sizeof(response),
+                               "HTTP/1.1 400 ", "Invalid receipt id"));
+        }
+        PASS();
+    } _test_next:;
+    api_set_state(NULL, NULL, NULL, NULL, NULL);
+    return failures;
+}
+
+static int test_bf_rest_missing(void)
+{
+    int failures = 0;
+    char dir[256] = {0};
+    char path[320];
+    struct node_db ndb;
+    uint8_t response[2048];
+    memset(&ndb, 0, sizeof(ndb));
+    TEST("build_fabric: missing lowercase build id is not found") {
+        size_t n;
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path),
+                       "rest404"));
+        api_set_state(NULL, NULL, NULL, &ndb, dir);
+        n = api_serve_build(id_a, response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 404 ", "Build not found"));
+        n = api_serve_build_actions(id_a, response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 404 ", "Build not found"));
+        n = api_serve_build_receipt(id_a, response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 404 ", "Build receipt not found"));
+        PASS();
+    } _test_next:;
+    api_set_state(NULL, NULL, NULL, NULL, NULL);
+    if (ndb.open)
+        node_db_close(&ndb);
+    if (dir[0])
+        test_rm_rf(dir);
+    return failures;
+}
+
+static int test_bf_rest_query_failed(void)
+{
+    int failures = 0;
+    char dir[256] = {0}, path[320];
+    struct node_db ndb = {0};
+    struct db_build_job job;
+    uint8_t response[2048];
+    TEST("build_fabric: open ledger list query failures return 503") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path),
+                       "rest-query-failed"));
+        bf_job(&job);
+        ASSERT(db_build_job_save(&ndb, &job));
+        api_set_state(NULL, NULL, NULL, &ndb, dir);
+
+        ASSERT_EQ(sqlite3_exec(ndb.db,
+                              "ALTER TABLE build_actions RENAME TO hidden_actions",
+                              NULL, NULL, NULL), SQLITE_OK);
+        size_t n = api_serve_build_actions(job.job_id, response,
+                                           sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 503 ", "Build ledger query failed"));
+
+        ASSERT_EQ(sqlite3_exec(ndb.db,
+                              "ALTER TABLE build_workers RENAME TO hidden_workers; "
+                              "ALTER TABLE build_jobs RENAME TO hidden_jobs",
+                              NULL, NULL, NULL), SQLITE_OK);
+        n = api_serve_build_workers(response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 503 ", "Build ledger query failed"));
+        n = api_serve_builds(response, sizeof(response) - 1u);
+        ASSERT(bf_rest_has(response, n, sizeof(response),
+                           "HTTP/1.1 503 ", "Build ledger query failed"));
+        PASS();
+    } _test_next:;
+    api_set_state(NULL, NULL, NULL, NULL, NULL);
+    if (ndb.open)
+        node_db_close(&ndb);
+    if (dir[0])
+        test_rm_rf(dir);
+    return failures;
+}
+
+static int test_bf_rest_http_errors(void)
+{
+    int failures = 0;
+    failures += test_bf_rest_closed();
+    failures += test_bf_rest_bad_id();
+    failures += test_bf_rest_missing();
+    failures += test_bf_rest_query_failed();
+    return failures;
+}
+
 static int bf_feedback_bounds(void)
 {
     struct build_fabric_worker_feedback out;
@@ -6787,6 +6958,7 @@ static int bf_original_cases(bool wiring)
     failures += test_bf_confined_worker();
     failures += test_bf_confined_test_worker();
     failures += test_bf_native();
+    failures += test_bf_rest_http_errors();
     failures += test_bf_runtime_dump();
     failures += test_bf_content_contracts();
     failures += test_bf_proof_materialization();
