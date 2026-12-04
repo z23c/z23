@@ -440,13 +440,13 @@ void format_time_ago(char *buf, size_t max, uint32_t t)
     int64_t diff = (int64_t)now - (int64_t)t;
     if (diff < 0) diff = 0;
     if (diff < 60)
-        snprintf(buf, max, "%"PRId64"s ago", diff);
+        snprintf(buf, max, "%"PRId64" sec ago", diff);
     else if (diff < 3600)
-        snprintf(buf, max, "%"PRId64"m ago", diff / 60);
+        snprintf(buf, max, "%"PRId64" min ago", diff / 60);
     else if (diff < 86400)
-        snprintf(buf, max, "%"PRId64"h ago", diff / 3600);
+        snprintf(buf, max, "%"PRId64" hr ago", diff / 3600);
     else
-        snprintf(buf, max, "%"PRId64"d ago", diff / 86400);
+        snprintf(buf, max, "Days ago: %"PRId64, diff / 86400);
 }
 
 /* Encode a tx_destination to a t-address string */
