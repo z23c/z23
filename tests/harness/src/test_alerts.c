@@ -751,6 +751,88 @@ static bool operator_status_matches(const unsigned char *payload, uint32_t len,
     return ok;
 }
 
+static bool notify_wire_matches(int fd, const char *expected)
+{
+    char message[512];
+    ssize_t n = recv(fd, message, sizeof(message) - 1, 0);
+    if (n < 0) return false;
+    message[n] = '\0';
+    return strcmp(message, expected) == 0;
+}
+
+static int notify_message_bounds(int fd)
+{
+    int failures = 0;
+    char text[505], expected[512];
+    memset(text, 'x', sizeof(text));
+    text[503] = '\0';
+    TEST_CASE("sd_notify complete messages fit exactly; truncation sends nothing") {
+        memcpy(expected, "STATUS=", 7);
+        memcpy(expected + 7, text, 503);
+        memcpy(expected + 510, "\n", 2);
+        ASSERT(sd_notify_status(text));
+        ASSERT(notify_wire_matches(fd, expected));
+        text[503] = 'x'; text[504] = '\0';
+        ASSERT(!sd_notify_status(text));
+        ASSERT(!sd_notify_status(NULL));
+        text[492] = '\0';
+        memcpy(expected, "STOPPING=1\nSTATUS=", 18);
+        memcpy(expected + 18, text, 492);
+        memcpy(expected + 510, "\n", 2);
+        ASSERT(sd_notify_stopping(text));
+        ASSERT(notify_wire_matches(fd, expected));
+        text[492] = 'x'; text[493] = '\0';
+        ASSERT(!sd_notify_stopping(text));
+        ASSERT(!sd_notify_extend_timeout_usec(0));
+        char byte;
+        ASSERT(recv(fd, &byte, 1, 0) < 0);
+        ASSERT(errno == EAGAIN || errno == EWOULDBLOCK);
+        ASSERT(sd_notify_extend_timeout_usec(UINT64_MAX));
+        ASSERT(notify_wire_matches(fd, "EXTEND_TIMEOUT_USEC=18446744073709551615\n"));
+        ASSERT(sd_notify_status(""));
+        ASSERT(notify_wire_matches(fd, "STATUS=\n"));
+        ASSERT(sd_notify_stopping(NULL));
+        ASSERT(notify_wire_matches(fd, "STOPPING=1\nSTATUS=shutting down\n"));
+        ASSERT(sd_notify_stopping(""));
+        ASSERT(notify_wire_matches(fd, "STOPPING=1\nSTATUS=shutting down\n"));
+    } TEST_END
+    return failures;
+}
+
+static int notify_socket_bounds(void)
+{
+    int failures = 0;
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path) + 1];
+    memset(path, 'x', sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    sd_notify_reset_for_testing();
+    bool set = setenv("NOTIFY_SOCKET", path, 1) == 0;
+    bool refused = !sd_notify_init() && !sd_notify_is_active();
+    bool empty_set = setenv("NOTIFY_SOCKET", "", 1) == 0;
+    bool empty_refused = !sd_notify_init();
+    unsetenv("NOTIFY_SOCKET");
+    sd_notify_reset_for_testing();
+    TEST_CASE("sd_notify refuses native socket path overflow and empty path") {
+        ASSERT(set); ASSERT(refused); ASSERT(empty_set); ASSERT(empty_refused);
+    } TEST_END
+    return failures;
+}
+
+static int notify_capacity_fixture(void)
+{
+    int failures = notify_socket_bounds();
+    char dir[PATH_MAX] = {0};
+    sd_notify_reset_for_testing();
+    int fd = operator_status_bind(dir, sizeof(dir));
+    if (fd < 0 || !sd_notify_init()) failures++;
+    else failures += notify_message_bounds(fd);
+    if (fd >= 0 && close(fd) != 0) failures++;
+    test_cleanup_tmpdir(dir);
+    if (unsetenv("NOTIFY_SOCKET") != 0) failures++;
+    sd_notify_reset_for_testing();
+    return failures;
+}
+
 static int test_operator_detail_status_capacity(void)
 {
     int failures = 0;
@@ -935,6 +1017,7 @@ int test_alerts(void)
     failures += test_operator_detail_capacity();
     failures += test_operator_detail_small_outputs();
 #if !defined(_WIN32)
+    failures += notify_capacity_fixture();
     failures += test_operator_detail_status_capacity();
 #endif
     failures += test_operator_needed_payload_extent();

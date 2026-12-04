@@ -228,10 +228,29 @@ static int rt_measure_cases(void)
     return failures;
 }
 
+static int rt_boundary_cases(void)
+{
+    int failures = 0;
+    struct rss_trim_policy p;
+    rss_trim_policy_init(NULL, 0);
+    rss_trim_production_ops(NULL, NULL, NULL, NULL);
+    RT_CHECK("NULL policy is never due", !rss_trim_heap_due(NULL, INT64_MAX, false));
+    RT_CHECK("NULL cache policy is never due", !rss_trim_cache_due(NULL, false));
+    RT_CHECK("NULL tick arguments fail", !rss_trim_tick(NULL, NULL));
+    rss_trim_policy_init(&p, INT64_MAX);
+    RT_CHECK("first trim at minimum timestamp", rss_trim_heap_due(&p, INT64_MIN, false));
+    RT_CHECK("interval just below maximum is not due", !rss_trim_heap_due(&p, -2, false));
+    RT_CHECK("exact maximum interval is due", rss_trim_heap_due(&p, -1, false));
+    RT_CHECK("backward clock is not due", !rss_trim_heap_due(&p, INT64_MIN, false));
+    RT_CHECK("elapsed time beyond signed range is due", rss_trim_heap_due(&p, INT64_MAX, false));
+    RT_CHECK("NULL ops fails", !rss_trim_tick(&p, NULL));
+    return failures;
+}
+
 int test_rss_trim(void);
 int test_rss_trim(void)
 {
-    int failures = rt_policy_cases() + rt_concurrent_cases() + rt_measure_cases();
+    int failures = rt_boundary_cases() + rt_policy_cases() + rt_concurrent_cases() + rt_measure_cases();
     printf(failures ? "=== rss_trim tests: %d FAILURE(S) ===\n\n"
                     : "=== rss_trim tests: ALL PASS (%d) ===\n\n", failures);
     return failures;

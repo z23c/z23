@@ -164,9 +164,29 @@ static int mac_refusals(void)
     } TEST_END
     return failures;
 }
+static int kdf_alias_bounds(void)
+{
+    int failures = 0;
+    uint8_t input[32], expected[32], overlap[32];
+    memset(input, 0x61, sizeof(input));
+    memcpy(overlap, input, sizeof(input));
+    TEST_CASE("SHAKE output aliasing preserves input and zero capacity is untouched") {
+        ASSERT(zcl_shake_kdf_derive("test", input, 32, input, 32, input, 32, expected, 32));
+        ASSERT(zcl_shake_kdf_derive("test", overlap, 32, overlap, 32, overlap, 32, overlap, 32));
+        ASSERT(!memcmp(expected, overlap, sizeof(expected)));
+        ASSERT(!zcl_shake_kdf_derive("test", input, 32, NULL, 0, NULL, 0, overlap, 0));
+        ASSERT(!memcmp(expected, overlap, sizeof(expected)));
+        ASSERT(zcl_shake_mac_compute("test", input, 32, input, 32, expected));
+        memcpy(overlap, input, sizeof(input));
+        ASSERT(zcl_shake_mac_compute("test", overlap, 32, overlap, 32, overlap));
+        ASSERT(!memcmp(expected, overlap, sizeof(expected)));
+    } TEST_END
+    return failures;
+}
+
 int test_shake_kdf(void);
 int test_shake_kdf(void)
 {
-    return kdf_domains() + kdf_vectors() + kdf_separation() + kdf_refusals() +
+    return kdf_alias_bounds() + kdf_domains() + kdf_vectors() + kdf_separation() + kdf_refusals() +
         mac_vectors() + mac_authentication() + mac_separation() + mac_refusals();
 }

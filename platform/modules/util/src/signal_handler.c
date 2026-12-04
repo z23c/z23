@@ -281,6 +281,7 @@ size_t signal_handler_capture_frames(void *context, void **frames, size_t cap)
 
 void signal_handler_write_frames(int fd, void *const *frames, size_t count)
 {
+    if (!frames) return;
     for (size_t i = 0; i < count; i++) {
         (void)asw_write_str(fd, "frame 0x");
         (void)asw_write_hex(fd, (unsigned long)(uintptr_t)frames[i]);

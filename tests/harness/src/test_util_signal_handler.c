@@ -586,6 +586,29 @@ static int test_termination_handler_reclaim(void)
     return failures;
 }
 
+static int signal_argument_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("signal handler NULL and zero-capacity frame arguments") {
+        ASSERT_EQ(signal_handler_install_termination(NULL), -1);
+#if defined(__APPLE__)
+        void *frames[1] = {NULL};
+        int output[2];
+        ASSERT_EQ(signal_handler_capture_frames(NULL, frames, 1), 0);
+        ASSERT_EQ(signal_handler_capture_frames(NULL, NULL, 0), 0);
+        ASSERT_EQ(pipe(output), 0);
+        signal_handler_write_frames(output[1], NULL, 1);
+        signal_handler_write_frames(output[1], frames, 0);
+        close(output[1]);
+        char byte;
+        ssize_t bytes = read(output[0], &byte, 1);
+        close(output[0]);
+        ASSERT_EQ(bytes, 0);
+#endif
+    } TEST_END
+    return failures;
+}
+
 static int test_util_signal_handler_platform_arm(void)
 {
     printf("\n=== util/signal_handler tests ===\n");
@@ -596,7 +619,7 @@ static int test_util_signal_handler_platform_arm(void)
      * the SIG_DFL baseline before forking. */
     test_reset_shared_globals();
 
-    int failures = 0;
+    int failures = signal_argument_bounds();
     failures += test_reraise_and_durable_mirror();
 #if defined(__APPLE__)
     failures += test_darwin_embedded_signal_ownership();

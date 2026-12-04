@@ -41,7 +41,7 @@ void sd_notify_reset_for_testing(void) {}
 
 static _Atomic int      g_active;
 static _Atomic uint64_t g_watchdog_usec;
-static char             g_socket_path[108]; /* sun_path max */
+static char             g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 static int              g_socket_path_len;
 static sd_notify_health_check_fn _Atomic g_health_check;
 
@@ -191,7 +191,7 @@ bool sd_notify_status(const char *msg)
     if (!msg) return false;
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "STATUS=%s\n", msg);
-    if (n <= 0) return false;
+    if (n < 0 || (size_t)n >= sizeof(buf)) return false;
     return sd_send(buf);
 }
 
@@ -202,7 +202,7 @@ bool sd_notify_extend_timeout_usec(uint64_t usec)
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "EXTEND_TIMEOUT_USEC=%llu\n",
                      (unsigned long long)usec);
-    if (n <= 0) return false;
+    if (n < 0 || (size_t)n >= sizeof(buf)) return false;
     return sd_send(buf);
 }
 
@@ -211,7 +211,7 @@ bool sd_notify_stopping(const char *reason)
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "STOPPING=1\nSTATUS=%s\n",
                      reason && reason[0] ? reason : "shutting down");
-    if (n <= 0) return false;
+    if (n < 0 || (size_t)n >= sizeof(buf)) return false;
     return sd_send(buf);
 }
 
