@@ -922,7 +922,7 @@ struct zcl_result pkgl_sha3_file_beneath(const char *root,
     }
     platform_positioned_file_close(&file);
     if (got < 0)
-        return ZCL_ERR(-1, "read error hashing installed output %s", relative);
+        return ZCL_ERR(-1, "Could not read installed file %s to verify it; check that the file is readable and try again.", relative);
     sha3_256_finalize(&ctx, out);
     *bytes_out = total;
     return ZCL_OK;

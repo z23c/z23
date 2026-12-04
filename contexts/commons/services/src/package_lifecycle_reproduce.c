@@ -82,10 +82,10 @@ static struct zcl_result pkgl_reproduce_paths_init(
     ZCL_CHECK(pkgl_join(ctx, rel, p->work, sizeof(p->work)));
     int n = snprintf(p->src, sizeof(p->src), "%s/src", p->work);
     if (n <= 0 || (size_t)n >= sizeof(p->src))
-        return ZCL_ERR(-1, "reproduce source path too long");
+        return ZCL_ERR(-1, "The rebuild source folder path is too long; use a shorter data folder path and try again.");
     n = snprintf(p->emit, sizeof(p->emit), "%s/emit", p->work);
     if (n <= 0 || (size_t)n >= sizeof(p->emit))
-        return ZCL_ERR(-1, "reproduce emit path too long");
+        return ZCL_ERR(-1, "The rebuild output folder path is too long; use a shorter data folder path and try again.");
     char rhex[65];
     zcl_hex_encode(recipe_root, 32, rhex);
     (void)snprintf(rel, sizeof(rel), "recipes/%s", rhex);

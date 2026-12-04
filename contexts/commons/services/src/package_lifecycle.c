@@ -89,11 +89,11 @@ struct zcl_result pkgl_resolve_target(const struct pkgl_ctx *ctx,
                                       uint8_t out_root[32])
 {
     if (!name_or_root || !name_or_root[0])
-        return ZCL_ERR(-1, "name_or_root is required");
+        return ZCL_ERR(-1, "Choose a package: enter publisher/package or its 64-character package ID.");
     if (strlen(name_or_root) == 64u &&
         zcl_hex_decode_lower(name_or_root, out_root, 32)) {
         if (!pkgl_release_for_root(ctx, out_root))
-            return ZCL_ERR(-1, "no release names package root %s",
+            return ZCL_ERR(-1, "No published release matches package ID %s; check the ID or choose a published package name.",
                            name_or_root);
         return ZCL_OK;
     }
