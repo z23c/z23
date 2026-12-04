@@ -215,7 +215,10 @@ void zcl_native_handle_code_cost(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_PATH",
                                "normalize", false, false,
-                               "code cost requires a repo-relative path", "");
+                               "Choose a file to estimate test time for: "
+                               "set `path` to its path from the checkout "
+                               "root, for example "
+                               "tools/command/native_code_cost_command.c.", "");
         return;
     }
 

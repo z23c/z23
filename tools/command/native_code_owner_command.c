@@ -135,7 +135,9 @@ void zcl_native_handle_code_owner(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_PATH",
                                "normalize", false, false,
-                               "code owner requires a repo-relative path", "");
+                               "Choose a file to look up: set `path` to its "
+                               "path from the checkout root, for example "
+                               "tools/command/native_code_owner_command.c.", "");
         return;
     }
 
@@ -145,7 +147,10 @@ void zcl_native_handle_code_owner(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_OPEN",
                                "measure", true, false,
-                               "could not open or rebuild the source index",
+                               "The source index could not be opened or "
+                               "rebuilt. Check that the checkout root exists "
+                               "and you have permission to read its source "
+                               "files and write its .codeindex directory.",
                                root);
         return;
     }
@@ -157,7 +162,10 @@ void zcl_native_handle_code_owner(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "INDEX_LOOKUP",
                                "measure", false, false,
-                               "could not reconcile an indexed path", path);
+                               "The source index could not look up this path. "
+                               "Try code owner again; if it still fails, "
+                               "check that the checkout and its index are "
+                               "accessible.", path);
         return;
     }
 

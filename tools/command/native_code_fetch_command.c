@@ -37,8 +37,9 @@ void zcl_native_handle_code_fetch(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_FROM",
                                "normalize", false, false,
-                               "code fetch requires a `from` checkout root, "
-                               ".codeindex directory, or index.kv file", "");
+                               "Choose the code index to copy: set `from` to "
+                               "a checkout root, .codeindex directory, or "
+                               "index.kv file.", "");
         return;
     }
 
@@ -56,8 +57,11 @@ void zcl_native_handle_code_fetch(
                                report.code[0] ? report.code : "FETCH_FAILED",
                                "verify", false, false,
                                report.message[0] ? report.message
-                                                 : "the fetched code index "
-                                                   "was refused",
+                                                 : "The code index could not "
+                                                   "be verified or installed. "
+                                                   "Check the source path and "
+                                                   "use an index from the "
+                                                   "same source files.",
                                report.evidence);
         return;
     }
