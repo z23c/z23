@@ -183,7 +183,12 @@ int main(int argc, char **argv)
                 "--scratch S --out DIR [--static]\n"
                 "       z23-fixed-result-image check --out DIR NAME=/abs/path...\n"
                 "       z23-fixed-result-image prove --tool DIR --repo R "
-                "--profile P --scratch S\n");
+                "--profile P --scratch S\n"
+                "Choose source, tool, or check to build an image, or prove to\n"
+                "check whether a tool image contains the required files.\n"
+                "Use absolute paths: R is the repository, P the profile file,\n"
+                "S a scratch directory, and DIR the image directory.\n"
+                "For check, provide one or more NAME=/abs/path entries.\n");
         return 2;
     }
     if (strcmp(argv[1], "prove") == 0) return fri_prove(&c);

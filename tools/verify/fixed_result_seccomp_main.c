@@ -73,6 +73,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "print") == 0) return frs_print();
     if (argc == 3 && strcmp(argv[1], "verify") == 0) return frs_verify(argv[2]);
     fprintf(stderr, "usage: z23-fixed-result-seccomp emit > FILE | print | "
-                    "verify FILE\n");
+                    "verify FILE\n"
+                    "Choose one command: emit writes the binary filter to FILE;\n"
+                    "print lists allowed system calls and the filter hash;\n"
+                    "verify checks that FILE matches the expected filter bytes.\n");
     return 2;
 }

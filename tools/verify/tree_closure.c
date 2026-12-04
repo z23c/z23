@@ -596,7 +596,11 @@ static int parse_owner(const char *owner_arg, uid_t *owner)
 int main(int argc, char **argv)
 {
     if (argc != 4 || strcmp(argv[1], "hash") != 0) {
-        fprintf(stderr, "usage: tree-closure hash /absolute/tree expected_uid\n");
+        fprintf(stderr, "usage: tree-closure hash /absolute/tree expected_uid\n"
+                        "Check a directory tree's identity and ownership.\n"
+                        "Replace /absolute/tree with the full directory path and\n"
+                        "expected_uid with its owner's numeric user ID. The tree\n"
+                        "and its parent directories must pass safety checks.\n");
         return 2;
     }
     uid_t owner;
