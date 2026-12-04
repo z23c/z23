@@ -136,7 +136,9 @@ void engine_breaker_record(struct engine_breaker *b, enum engine_err e,
     if (b->consecutive_failures < ENGINE_BREAKER_THRESHOLD)
         b->consecutive_failures++;
     if (b->consecutive_failures >= ENGINE_BREAKER_THRESHOLD)
-        b->open_until_ms = now_ms + ENGINE_BREAKER_COOLDOWN_MS;
+        b->open_until_ms = now_ms > INT64_MAX - ENGINE_BREAKER_COOLDOWN_MS
+                               ? INT64_MAX
+                               : now_ms + ENGINE_BREAKER_COOLDOWN_MS;
 }
 
 bool engine_breaker_is_open(const struct engine_breaker *b, int64_t now_ms)

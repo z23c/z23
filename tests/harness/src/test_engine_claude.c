@@ -9,6 +9,7 @@
 #include "test/test_core.h"
 
 #include "engine/engine.h"
+#include "engine/engine_err.h"
 #include "engine/engine_wire.h"
 
 #include <stdio.h>
@@ -652,9 +653,37 @@ static int case_kimi_model(void)
     return failures;
 }
 
+static int case_breaker_deadline_bounds(void)
+{
+    int failures = 0;
+    const int64_t times[] = {
+        INT64_MIN, 1000, INT64_MAX - ENGINE_BREAKER_COOLDOWN_MS,
+        INT64_MAX - ENGINE_BREAKER_COOLDOWN_MS + 1, INT64_MAX - 1,
+        INT64_MAX
+    };
+    for (size_t i = 0; i < sizeof times / sizeof times[0]; i++) {
+        struct engine_breaker b = {0};
+        for (int n = 0; n < ENGINE_BREAKER_THRESHOLD; n++)
+            engine_breaker_record(&b, ENGINE_ERR_SERVER, times[i]);
+        const int64_t expected =
+            times[i] > INT64_MAX - ENGINE_BREAKER_COOLDOWN_MS
+                ? INT64_MAX : times[i] + ENGINE_BREAKER_COOLDOWN_MS;
+        EC_CHECK("breaker deadline stays representable",
+                 b.open_until_ms == expected);
+        EC_CHECK("breaker stays open until the deadline",
+                 engine_breaker_is_open(&b, expected - 1) &&
+                 !engine_breaker_is_open(&b, expected));
+        engine_breaker_record(&b, ENGINE_OK, times[i]);
+        EC_CHECK("success closes a saturated breaker",
+                 b.open_until_ms == 0 && b.consecutive_failures == 0);
+    }
+    return failures;
+}
+
 int test_engine_claude(void)
 {
     int failures = 0;
+    failures += case_breaker_deadline_bounds();
     failures += case_registry();
     failures += case_read_only();
     failures += case_gpt_rows();
