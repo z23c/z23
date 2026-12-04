@@ -184,14 +184,14 @@ enum vcs_swarm_receipt_status vcs_swarm_receipt_accept(
                    "accept: null argument");
     if (inputs == VCS_SWARM_RECEIPT_NO_TRANSFER)
         LOG_RETURN(VCS_SWARM_RECEIPT_NO_TRANSFER, "vcs.swarm-receipt",
-                   "accept: no verified transfer");
+                   "Cannot accept a receipt yet: no verified bytes were transferred. Complete a verified transfer first.");
 
     struct vcs_service_receipt parsed;
     enum vcs_service_receipt_error verr =
         vcs_service_receipt_verify(wire, len, &parsed);
     if (verr != VCS_SERVICE_RECEIPT_OK)
         LOG_RETURN(VCS_SWARM_RECEIPT_UNVERIFIED, "vcs.swarm-receipt",
-                   "accept: verify failed (%d)", (int)verr);
+                   "Cannot verify this transfer receipt (%d). Ask the other party for a complete, correctly signed receipt.", (int)verr);
 
     if (memcmp(parsed.package_root, xfer->package_root, 32) != 0)
         LOG_RETURN(VCS_SWARM_RECEIPT_BYTES_MISMATCH, "vcs.swarm-receipt",
@@ -204,12 +204,12 @@ enum vcs_swarm_receipt_status vcs_swarm_receipt_accept(
                    "accept: local key is not exactly one endpoint");
     if (party == RECEIPT_PARTY_SERVED_MISMATCH)
         LOG_RETURN(VCS_SWARM_RECEIPT_BYTES_MISMATCH, "vcs.swarm-receipt",
-                   "accept: claimed %llu served != %llu",
+                   "Cannot accept this receipt: it claims %llu bytes sent, but the verified transfer sent %llu. Ask for a receipt matching the transfer.",
                    (unsigned long long)expected,
                    (unsigned long long)xfer->served);
     if (party == RECEIPT_PARTY_FETCHED_MISMATCH)
         LOG_RETURN(VCS_SWARM_RECEIPT_BYTES_MISMATCH, "vcs.swarm-receipt",
-                   "accept: claimed %llu fetched != %llu",
+                   "Cannot accept this receipt: it claims %llu bytes received, but the verified transfer received %llu. Ask for a receipt matching the transfer.",
                    (unsigned long long)expected,
                    (unsigned long long)xfer->fetched);
 

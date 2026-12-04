@@ -38,7 +38,7 @@ bool vcs_guest_image_observation_encode(const struct vcs_guest_image_observation
                                        uint8_t out[VCS_GUEST_IMAGE_WIRE_BYTES])
 {
     if (!out || !gio_shape(o))
-        LOG_FAIL("guest-image", "observation encode refused");
+        LOG_FAIL("guest-image", "Cannot encode the copied image record. Check the image and evidence hashes, sizes and output buffer.");
     memcpy(out, gio_header, sizeof(gio_header));
     memcpy(out + 16, o->image.root, 32);
     memcpy(out + 48, o->image_sha256, 32);
@@ -53,7 +53,7 @@ bool vcs_guest_image_observation_decode(const uint8_t *wire, size_t bytes,
     if (out) memset(out, 0, sizeof(*out));
     if (!wire || !out || bytes != VCS_GUEST_IMAGE_WIRE_BYTES ||
         memcmp(wire, gio_header, sizeof(gio_header)) != 0)
-        LOG_FAIL("guest-image", "unknown/malformed copied observation");
+        LOG_FAIL("guest-image", "Cannot read the copied image record. Supply a complete record in the supported format and an output buffer.");
     struct vcs_guest_image_observation parsed = {0};
     memcpy(parsed.image.root, wire + 16, 32);
     memcpy(parsed.image_sha256, wire + 48, 32);
@@ -61,7 +61,7 @@ bool vcs_guest_image_observation_decode(const uint8_t *wire, size_t bytes,
     for (size_t i = 0; i < VCS_GUEST_IMAGE_EVIDENCE_COUNT; ++i)
         gio_read_blob(wire + 88 + 40 * i, &parsed.evidence[i]);
     if (!gio_shape(&parsed))
-        LOG_FAIL("guest-image", "decoded observation shape refused");
+        LOG_FAIL("guest-image", "The copied image record has invalid image or evidence details. Check the hashes and sizes before retrying.");
     *out = parsed;
     return true;
 }
@@ -69,18 +69,18 @@ bool vcs_guest_image_observation_budget(const struct vcs_guest_image_observation
                                        uint64_t max_image, uint64_t max_total)
 {
     if (!gio_shape(o) || o->image.bytes > max_image)
-        LOG_FAIL("guest-image", "image exceeds caller bound");
+        LOG_FAIL("guest-image", "Cannot load this image record. Check its image and evidence details and the configured image size limit.");
     uint64_t sum = VCS_GUEST_IMAGE_WIRE_BYTES;
     if (o->image.bytes > UINT64_MAX - sum)
-        LOG_FAIL("guest-image", "image load budget overflow");
+        LOG_FAIL("guest-image", "The image size is too large to total safely. Use a smaller image.");
     sum += o->image.bytes;
     for (size_t i = 0; i < VCS_GUEST_IMAGE_EVIDENCE_COUNT; ++i) {
         if (o->evidence[i].bytes > UINT64_MAX - sum)
-            LOG_FAIL("guest-image", "evidence load budget overflow");
+            LOG_FAIL("guest-image", "The evidence sizes are too large to total safely. Use smaller evidence files.");
         sum += o->evidence[i].bytes;
     }
     if (sum > max_total)
-        LOG_FAIL("guest-image", "aggregate load budget refused");
+        LOG_FAIL("guest-image", "The record, image and evidence exceed the total load limit. Use smaller files or review the configured limit.");
     return true;
 }
 

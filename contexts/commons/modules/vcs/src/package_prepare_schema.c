@@ -63,7 +63,8 @@ static bool prepare_dependencies_closed(const struct json_value *dependencies,
         if (unknown) {
             if (detail && detail_cap)
                 (void)snprintf(detail, detail_cap,
-                               "dependency %zu unknown key: %s", i, unknown);
+                               "Dependency %zu has an unsupported field: %s. "
+                               "Use only root, name and semver.", i, unknown);
             return false;
         }
     }
