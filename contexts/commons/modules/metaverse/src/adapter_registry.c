@@ -48,12 +48,13 @@
  * tests/harness/src/test_metaverse_catalog.c so a silent re-classification fails
  * the test suite rather than drifting. */
 #define MV_ADAPTER_HOSTED_SERVICE                                            \
-    MV_UNAVAILABLE("hosted services are enumerated by the live diagnostics " \
-                   "registry, which requires a running node; no "            \
-                   "datadir-only read exists")
+    MV_UNAVAILABLE("Hosted services can only be listed through a running "  \
+                   "node's diagnostics. Check the running node; this "      \
+                   "catalog cannot list them from stored files alone.")
 #define MV_ADAPTER_ENDPOINT_ONION                                            \
-    MV_UNAVAILABLE("onion endpoints are runtime state of the embedded Tor "  \
-                   "service; no datadir-only read exists")
+    MV_UNAVAILABLE("Onion endpoints belong to the running Tor service. "    \
+                   "Check the running node's Tor status; stored files "    \
+                   "alone cannot show its current endpoints.")
 #define MV_ADAPTER_STOREFRONT_PRODUCT                                        \
     MV_UNAVAILABLE("storefront products live in db_store_product (node.db)," \
                    " which this read path may not open")

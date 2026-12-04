@@ -50,12 +50,12 @@ static bool evaluate_package_root_gate(
                   in->chunks_checked &&
                   in->chunks_verified == in->chunks_total;
     if (!in->manifest_parsed)
-        snprintf(detail, detail_size, "manifest wire does not parse");
+        snprintf(detail, detail_size, "The package manifest could not be read. Fetch the package again and retry verification.");
     else if (!in->root_matches)
         snprintf(detail, detail_size,
-                 "manifest root != envelope package_root");
+                 "The manifest does not match the signed package. Fetch the matching package and release, then retry verification.");
     else if (!in->chunks_checked)
-        snprintf(detail, detail_size, "CAS chunks not consulted");
+        snprintf(detail, detail_size, "Stored package chunks have not been checked. Verify the package contents before continuing.");
     else if (in->chunks_verified != in->chunks_total)
         snprintf(detail, detail_size, "%u of %u committed chunks verified",
                  in->chunks_verified, in->chunks_total);
