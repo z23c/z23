@@ -462,6 +462,9 @@ static int cb_load(struct cb_rows *s, const char *path)
     int rc = lc_each_line(path, cb_load_cb, s, 0);
     if (rc) {
         fprintf(stderr, "%s: FATAL — cannot read %s\n", k_cb_gate, path);
+        fputs("  Check that this file exists and is readable, then review any earlier\n"
+              "  diagnostic for a row that could not be loaded. Retry after fixing it;\n"
+              "  this check cannot verify the include boundary without the file.\n", stderr);
         return 2;
     }
     cb_rows_sort(s);

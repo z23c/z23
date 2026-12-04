@@ -431,10 +431,11 @@ static int cat_report(struct cat_ctx *c, const char *mode, int ready_floor,
     if (c->nfatal > 0) {
         fputs(c->fatal, err);
         fputs("check_command_availability_truthful: FATAL — macro grammar drift.\n"
-              "  This gate reads a fixed argument slot per macro shape. A changed\n"
-              "  arity means it would be reading the WRONG slot, so it refuses to\n"
-              "  report a verdict at all. Fix the arity table in this script\n"
-              "  against engine/composition/src/command_catalog.c.\n", err);
+              "  The command macro arguments no longer match what this checker expects,\n"
+              "  so it cannot safely determine command availability. Compare k_cat_rules\n"
+              "  in tools/lint/lintc/gate_command_availability_truthful.c with the macros\n"
+              "  in engine/composition/src/command_catalog.c. Correct the macro call or\n"
+              "  update the parser for an intentional format change, then rerun.\n", err);
         return 2;
     }
     char h1[128], h2[128];

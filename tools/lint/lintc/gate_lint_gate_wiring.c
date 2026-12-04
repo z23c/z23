@@ -758,14 +758,20 @@ static int lgw_paths_exist(const char *makefile, const char *driver, const char 
     struct stat st;
     if (stat(makefile, &st) != 0) {
         fprintf(out, "FAIL: no Makefile at %s\n", makefile);
+        fputs("      Run this check from the repository root; if the file is missing,\n"
+              "      restore it from your checkout before retrying.\n", out);
         return 1;
     }
     if (stat(driver, &st) != 0) {
         fprintf(out, "FAIL: no gate_commands.def at %s\n", driver);
+        fputs("      Check that tools/lint/lintc/gate_commands.def is present and\n"
+              "      accessible in the repository you are checking, then retry.\n", out);
         return 1;
     }
     if (stat(doc, &st) != 0) {
         fprintf(out, "FAIL: no %s\n", doc);
+        fputs("      Restore docs/DEFENSIVE_CODING.md in the repository you are\n"
+              "      checking so the documented gate list can be verified.\n", out);
         return 1;
     }
     return 0;
