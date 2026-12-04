@@ -635,6 +635,46 @@ static int os_proc_status_field_parse_checks(void)
     return failures;
 }
 
+#if defined(ZCL_TESTING) && defined(__linux__)
+extern void os_proc_meminfo_read_for_test(FILE *, int64_t *, int64_t *);
+
+static int os_proc_meminfo_range_checks(void)
+{
+    static const struct {
+        const char *text;
+        int64_t total, available;
+    } cases[] = {
+        {"MemTotal: 9007199254740991 kB\nMemAvailable: 0 kB\n",
+         INT64_MAX - 1023, 0},
+        {"MemTotal: 9007199254740992 kB\nMemAvailable: 9223372036854775807 kB\n",
+         -1, -1},
+        {"MemTotal: 999999999999999999999999 kB\nMemAvailable: -1 kB\n",
+         -1, -1},
+        {"MemTotal: 4096 kB\nMemAvailable: 2048 kB\n", 4194304, 2097152},
+        {"MemTotal: none kB\n", -1, -1},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        FILE *fixture = tmpfile();
+        if (!fixture) {
+            OSPROC_CHECK("meminfo fixture opens", false);
+            return failures;
+        }
+        OSPROC_CHECK("meminfo fixture writes", fputs(cases[i].text, fixture) >= 0);
+        rewind(fixture);
+        int64_t total = 123, available = 456;
+        os_proc_meminfo_read_for_test(fixture, &total, &available);
+        OSPROC_CHECK("meminfo conversion respects int64 range",
+                     total == cases[i].total && available == cases[i].available);
+        OSPROC_CHECK("meminfo fixture closes", fclose(fixture) == 0);
+    }
+    int64_t total = 123, available = 456;
+    os_proc_meminfo_read_for_test(NULL, &total, &available);
+    OSPROC_CHECK("missing meminfo stays unknown", total == -1 && available == -1);
+    return failures;
+}
+#endif
+
 /* Process age sanity. */
 static int os_proc_uptime_checks(void)
 {
@@ -1255,6 +1295,9 @@ int test_os_proc(void)
     failures += os_proc_preserved_report_fd_checks();
     failures += os_proc_seccomp_filters_parse_checks();
     failures += os_proc_status_field_parse_checks();
+#if defined(ZCL_TESTING) && defined(__linux__)
+    failures += os_proc_meminfo_range_checks();
+#endif
     failures += os_proc_self_exe_open_path_checks();
     failures += os_proc_self_maps_read_checks();
     failures += os_proc_environment_classify_checks();

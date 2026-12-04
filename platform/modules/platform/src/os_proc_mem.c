@@ -280,32 +280,35 @@ static int64_t os_proc_cgroup_limit_bytes(const char *dir, const char *name)
 
 /* ── /proc/meminfo (system totals) ───────────────────────────────── */
 
-static void os_proc_meminfo(int64_t *total_bytes, int64_t *avail_bytes)
+static void os_proc_meminfo_read(FILE *f, int64_t *total_bytes, int64_t *avail_bytes)
 {
     *total_bytes = -1;
     *avail_bytes = -1;
 
-    FILE *f = fopen("/proc/meminfo", "r");
     if (!f)
         return;
 
     char line[256];
     int found = 0;
     while (fgets(line, sizeof(line), f) && found < 2) {
-        long long kb = 0;
-        if (strncmp(line, "MemTotal:", 9) == 0) {
-            if (sscanf(line + 9, " %lld", &kb) == 1 && kb >= 0) {
-                *total_bytes = (int64_t)kb * 1024;
-                found++;
-            }
-        } else if (strncmp(line, "MemAvailable:", 13) == 0) {
-            if (sscanf(line + 13, " %lld", &kb) == 1 && kb >= 0) {
-                *avail_bytes = (int64_t)kb * 1024;
-                found++;
-            }
-        }
+        if (os_proc_status_line_bytes(line, "MemTotal:", total_bytes) ||
+            os_proc_status_line_bytes(line, "MemAvailable:", avail_bytes))
+            found++;
     }
-    fclose(f);
+}
+
+#ifdef ZCL_TESTING
+void os_proc_meminfo_read_for_test(FILE *f, int64_t *total, int64_t *available)
+{
+    os_proc_meminfo_read(f, total, available);
+}
+#endif
+
+static void os_proc_meminfo(int64_t *total_bytes, int64_t *avail_bytes)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    os_proc_meminfo_read(f, total_bytes, avail_bytes);
+    if (f) fclose(f);
 }
 #endif
 
