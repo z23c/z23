@@ -398,9 +398,9 @@ static bool incremental_refresh_contents(const char *root, struct ci_store *stor
                                          const uint8_t merkle_root[32], bool rescan_deps)
 {
     if (!incremental_replace_changed(root, store, changed, changed_count))
-        LOG_FAIL("codeindex", "incremental stage=changed_file");
+        LOG_FAIL("codeindex", "incremental stage=changed_file: Could not update the index for changed files; check earlier errors and try again.");
     if (!ci_docs_refresh(store, root))
-        LOG_FAIL("codeindex", "incremental stage=docs_refresh");
+        LOG_FAIL("codeindex", "incremental stage=docs_refresh: Could not refresh indexed documentation; check earlier errors and try again.");
     if (rescan_deps && !ci_reconcile_includes(root, store, dep_stat))
         LOG_FAIL("codeindex", "incremental stage=includes_reconcile");
     if (!incremental_seal_roots(store, dep_stat, merkle_root))

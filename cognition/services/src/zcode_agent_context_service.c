@@ -255,9 +255,9 @@ static struct zcl_result zac_capture_inputs(
         return ZCL_ERR(-1, "agent context requires workspace, task, and bounded symbol");
     memset(out, 0, sizeof(*out));
     if (!zac_source_root(workspace, source_root_before))
-        return ZCL_ERR(-1, "source snapshot could not be captured");
+        return ZCL_ERR(-1, "Could not read the current source snapshot; check that the workspace is readable and try again.");
     if (memcmp(source_root_before, task->source_root, 32) != 0)
-        return ZCL_ERR(-1, "task source root is not the current source snapshot");
+        return ZCL_ERR(-1, "The source has changed since this task was planned; replan the task using the current source and try again.");
     return ZCL_OK;
 }
 

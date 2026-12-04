@@ -138,7 +138,7 @@ static struct zcl_result zgoal_search_token_batches(
         batches[i].count = codeindex_search_text(
             index, out->tokens[i], batches[i].hits, ZGOAL_HITS_PER_TOKEN);
         if (batches[i].count < 0) {
-            result = ZCL_ERR(-1, "indexed goal search failed for '%s'",
+            result = ZCL_ERR(-1, "Could not search the code index for '%s'; check that the index is readable and try again.",
                              out->tokens[i]);
             break;
         }
