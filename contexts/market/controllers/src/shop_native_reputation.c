@@ -691,7 +691,8 @@ void zcl_native_handle_shop_reputation(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_DATADIR",
                                "normalize", false, false,
-                               "no datadir given and no --datadir default",
+                               "Choose the node's data folder with datadir "
+                               "or --datadir, then try again.",
                                "datadir");
         return;
     }
@@ -702,10 +703,10 @@ void zcl_native_handle_shop_reputation(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "BAD_PUBLISHER_INPUT",
                                "validate", false, false,
-                               "publisher must be the 66-hex compressed "
-                               "secp256k1 pubkey the releases are signed "
-                               "with (the publisher column of zcode package "
-                               "search)", "publisher");
+                               "Copy the seller's public key from the publisher "
+                               "column of zcode package search. Use the full "
+                               "66-character hexadecimal key in publisher.",
+                               "publisher");
         return;
     }
     int64_t now_unix = clock_now_wall_ms() / 1000;
@@ -714,7 +715,9 @@ void zcl_native_handle_shop_reputation(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "BAD_NOW_UNIX",
                                "validate", false, false,
-                               "now_unix must be a positive integer",
+                               "Enter now_unix as a positive whole number "
+                               "of seconds since the Unix epoch, or omit it "
+                               "to use the current time.",
                                "now_unix");
         return;
     }
@@ -724,7 +727,8 @@ void zcl_native_handle_shop_reputation(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "DATADIR_TOO_LONG",
                                "normalize", false, false,
-                               "datadir path too long", datadir);
+                               "The data folder path is too long. Choose a "
+                               "shorter path and try again.", datadir);
         return;
     }
     char blocked[4400];
@@ -750,7 +754,9 @@ void zcl_native_handle_shop_reputation(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "ALLOC",
                                "execute", false, false,
-                               "evidence buffers", zcode_dir);
+                               "There is not enough memory to read the seller's "
+                               "evidence. Close other applications and try again.",
+                               zcode_dir);
         return;
     }
     rep_collect_evidence(zcode_dir, publisher, &ev, &bufs);
@@ -762,8 +768,9 @@ void zcl_native_handle_shop_reputation(
                                ZCL_COMMAND_EXIT_INTERNAL,
                                "REPUTATION_VIEW_FAILED", "render", false,
                                false,
-                               "the pure marketplace evidence view refused "
-                               "the caller-owned evidence snapshot",
+                               "The seller's evidence could not be displayed. "
+                               "Try again; if this continues, share error code "
+                               "REPUTATION_VIEW_FAILED when asking for help.",
                                "app.shop.reputation");
 }
 

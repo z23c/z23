@@ -109,8 +109,9 @@ static bool shw_now(const struct zcl_command_request *request,
 #ifndef ZCL_TESTING
         shw_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_DENIED,
                  "NOW_OVERRIDE_FORBIDDEN", "validate",
-                 "now_unix is test-only; release commands use the node's "
-                 "wall clock for expiry and board-evidence decisions",
+                 "Remove now_unix and try again. This command uses the "
+                 "node's clock to check request expiry and board evidence; "
+                 "a custom time is available only in tests.",
                  "remove now_unix");
         return false; // raw-return-ok:shw_fail-already-logged-and-set-the-reply-error
 #else

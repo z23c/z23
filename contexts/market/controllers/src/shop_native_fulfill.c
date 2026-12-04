@@ -54,21 +54,23 @@ static bool shf_want_open(struct node_db *ndb, const uint8_t want_id[32],
     if (!db_shop_want_find(ndb, want_id, out)) {
         shf_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
                  "WANT_NOT_FOUND", "validate",
-                 "the named want is not stored on this node's board", hex);
+                 "This request is not on this node's board. Check want_id "
+                 "or choose a request from the board.", hex);
         return false; // raw-return-ok:reply-already-carries-named-error
     }
     if (shop_want_verify(&out->want) != SHOP_WANT_OK) {
         shf_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
                  "WANT_SIGNATURE_INVALID", "validate",
-                 "the stored want no longer passes its signed-wire proof",
+                 "This request's signature could not be verified. "
+                 "Choose another request or ask the buyer to check it.",
                  hex);
         return false; // raw-return-ok:reply-already-carries-named-error
     }
     if (out->cancelled_unix > 0 || out->want.expires_unix <= now) {
         shf_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
                  "WANT_CLOSED", "validate",
-                 "the want is cancelled or expired and cannot accept a new "
-                 "fulfillment claim", hex);
+                 "This request has been cancelled or has expired. "
+                 "Choose an open request to submit your work.", hex);
         return false; // raw-return-ok:reply-already-carries-named-error
     }
     return true;
