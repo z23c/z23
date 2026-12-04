@@ -219,8 +219,8 @@ void fleet_roster_head_merge_fail(struct zcl_command_reply *reply,
               "of a box named in --drop_revoked.";
         break;
     default:
-        msg = "--drop_revoked is a comma-separated list of box public keys, "
-              "each exactly 64 lowercase hex digits.";
+        msg = "The --drop_revoked list is not valid. Supply computer public keys "
+              "separated by commas, each exactly 64 lowercase hex digits.";
         why = FLEET_ENROL_WHY_HEAD_INVALID;
         break;
     }

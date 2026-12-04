@@ -320,7 +320,8 @@ void zcl_native_handle_fleet_board_inspect_offer(const struct zcl_command_reques
 {
     const char *id = json_get_str(json_get(request->input, "id")), *scope, *host;
     if (!inspect_selectors(request->input, &scope, &host)) {
-        inspect_fail(reply, "BAD_ARGUMENT", "scope and host must be strings"); return;
+        inspect_fail(reply, "BAD_ARGUMENT",
+            "The scope or host value has the wrong type. Supply scope and host as text strings."); return;
     }
     zcl_native_handle_fleet_board_show(request, reply);
     if (reply->status != ZCL_COMMAND_STATUS_PASSED) return;

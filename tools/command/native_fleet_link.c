@@ -263,7 +263,8 @@ static void link_run_remote(const struct link_plan *plan,
     uint8_t material[GAMELINK_MATERIAL_BYTES];
     if (!link_material(plan->key_hex, material)) {
         link_refuse(reply, "LINK_KEY_MALFORMED",
-                    "key is exactly 64 hex characters", "input.key");
+                    "The shared key is not valid. Set --key to exactly 64 hex characters.",
+                    "input.key");
         return;
     }
     bool probing = strcmp(plan->mode, "probe") == 0;
