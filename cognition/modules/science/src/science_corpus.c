@@ -321,10 +321,23 @@ int64_t science_corpus_proven_symbols_milli(
 {
     /* -1, never 0. "Nothing is proven" and "nobody measured" are different
      * facts and only one of them is an achievement to report. */
-    if (!report || !report->inventory_present || report->symbols_exposed == 0)
+    if (!report || !report->inventory_present || report->symbols_exposed == 0 ||
+        report->symbols_test_reached > report->symbols_exposed)
         return -1;
-    return (int64_t)(report->symbols_test_reached * 1000ull /
-                     report->symbols_exposed);
+    /* Find the largest milli whose rounded-up count is reached. Splitting
+     * the denominator keeps every intermediate within uint64_t. */
+    uint64_t denominator = report->symbols_exposed;
+    uint64_t low = 0, high = 1000;
+    while (low < high) {
+        uint64_t mid = low + (high - low + 1u) / 2u;
+        uint64_t threshold = (denominator / 1000u) * mid +
+            ((denominator % 1000u) * mid + 999u) / 1000u;
+        if (report->symbols_test_reached >= threshold)
+            low = mid;
+        else
+            high = mid - 1u;
+    }
+    return (int64_t)low;
 }
 
 int64_t science_corpus_goal_milli(const struct science_corpus_report *report)

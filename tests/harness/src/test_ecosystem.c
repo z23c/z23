@@ -26,6 +26,43 @@
     if (!eco_ok_) failures++;                                           \
 } while (0)
 
+static int corpus_fraction_bounds(void)
+{
+    int failures = 0;
+    struct science_corpus_report report = {
+        .inventory_present = true,
+        .symbols_exposed = UINT64_MAX,
+        .symbols_test_reached = UINT64_MAX,
+    };
+    ECO_CHECK("full uint64 corpus is fully reached",
+              science_corpus_proven_symbols_milli(&report) == 1000);
+    report.symbols_test_reached--;
+    ECO_CHECK("one missing symbol rounds down",
+              science_corpus_proven_symbols_milli(&report) == 999);
+    report.symbols_test_reached = UINT64_MAX / 2u;
+    ECO_CHECK("large half corpus rounds down",
+              science_corpus_proven_symbols_milli(&report) == 499);
+    report.symbols_exposed = UINT64_MAX - 1u;
+    ECO_CHECK("exact large half corpus",
+              science_corpus_proven_symbols_milli(&report) == 500);
+    report.symbols_exposed = 3;
+    report.symbols_test_reached = 1;
+    ECO_CHECK("small fraction rounds down",
+              science_corpus_proven_symbols_milli(&report) == 333);
+    report.symbols_test_reached = 0;
+    ECO_CHECK("zero reached is measured zero",
+              science_corpus_proven_symbols_milli(&report) == 0);
+    report.symbols_test_reached = 4;
+    ECO_CHECK("inconsistent counts are unavailable",
+              science_corpus_proven_symbols_milli(&report) == -1);
+    report.symbols_exposed = 0;
+    ECO_CHECK("empty corpus is unavailable",
+              science_corpus_proven_symbols_milli(&report) == -1);
+    ECO_CHECK("null corpus is unavailable",
+              science_corpus_proven_symbols_milli(NULL) == -1);
+    return failures;
+}
+
 static bool spill(const char *path, const char *text)
 {
     FILE *f = fopen(path, "wb");
@@ -601,7 +638,7 @@ static int eco_check_stale_index_store(struct json_value *input,
 
 int test_ecosystem(void)
 {
-    int failures = 0;
+    int failures = corpus_fraction_bounds();
     char dir[512];
     struct science_ecosystem_snapshot snap;
     failures += eco_check_fixture_corpus(dir, sizeof(dir), &snap);
