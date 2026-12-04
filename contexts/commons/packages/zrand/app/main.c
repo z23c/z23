@@ -19,7 +19,11 @@ static int usage(void)
         "usage: zrand <u64|double> <seed> [count]\n"
         "       zrand bounded <seed> <bound> [count]\n"
         "       zrand bytes <seed> <n>\n"
-        "       zrand shuffle <seed> <item>...\n");
+        "       zrand shuffle <seed> <item>...\n"
+        "Generate repeatable random values: the same seed gives the same sequence.\n"
+        "Use a whole-number seed from 0 to 18446744073709551615.\n"
+        "Count defaults to 1 (maximum 1000000); bytes accepts up to 16777216.\n"
+        "Example: zrand u64 42 3\n");
     return 2;
 }
 

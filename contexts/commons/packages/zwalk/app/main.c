@@ -45,7 +45,12 @@ static zwalk_action show(void *ctx, const char *path, zwalk_type type,
 }
 
 static int usage(void) {
-  fprintf(stderr, "usage: zwalk [-L] [-H] [-d N] DIR\n");
+  fprintf(stderr, "usage: zwalk [-L] [-H] [-d N] DIR\n"
+                  "List a directory tree in sorted order.\n"
+                  "  -L    Follow symbolic links.\n"
+                  "  -H    Skip hidden files and directories.\n"
+                  "  -d N  Limit depth to N levels (0 to 1024; default 32).\n"
+                  "Example: zwalk -H -d 2 .\n");
   return 2;
 }
 

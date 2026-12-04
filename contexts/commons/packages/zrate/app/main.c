@@ -17,7 +17,12 @@ static int usage(void)
 {
     fprintf(stderr,
         "usage: zrate bucket <capacity> <rate/s> <t_ms:n>...\n"
-        "       zrate window <limit> <interval_ms> <t_ms>...\n");
+        "       zrate window <limit> <interval_ms> <t_ms>...\n"
+        "Try a rate limit with event times measured in milliseconds.\n"
+        "For bucket, use time:tokens pairs; rate/s is tokens added per second.\n"
+        "For window, use a limit from 1 to 1024 and an interval in milliseconds.\n"
+        "Examples: zrate bucket 10 2 0:3 1000:4\n"
+        "          zrate window 2 1000 0 100 200\n");
     return 2;
 }
 
