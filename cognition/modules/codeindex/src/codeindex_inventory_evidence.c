@@ -1042,13 +1042,13 @@ static bool inv_ev_bind_registered_roots(const struct inv_scan *scan,
         } else if (begin == end) {
             if (!inv_ev_root_gap_push(report, &scan->groups[i],
                     "body_not_found_or_macro_generated",
-                    "preprocess the registered test translation unit with its exact build defines and bind the emitted root body"))
+                    "run the C preprocessor on the registered test source with the same build definitions, then link the resulting test entry function to this test group"))
                 return false;
             report->registered_test_roots_missing++;
         } else {
             if (!inv_ev_root_gap_push(report, &scan->groups[i],
                     "multiple_conditional_or_duplicate_bodies",
-                    "preprocess the registered test translation unit for the selected platform and bind exactly one emitted root body"))
+                    "run the C preprocessor on the registered test source for the selected platform, then link exactly one resulting test entry function to this test group"))
                 return false;
             report->ambiguous_registered_test_roots++;
         }

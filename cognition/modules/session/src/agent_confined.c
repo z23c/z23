@@ -404,7 +404,7 @@ int agent_confined_mode_main(int argc, char **argv)
     const char *canary  = argc > 4 ? argv[4] : "";
 
     if (!mvap_param_is_safe(script)) {
-        (void)fprintf(stderr, "confined agent: script '%s' is not a safe token\n",  // obs-ok:confined-child-no-event-bus
+        (void)fprintf(stderr, "confined agent: script name '%s' is not allowed; use a short name with letters, numbers, dots, hyphens or underscores, without '..'\n",  // obs-ok:confined-child-no-event-bus
                       script);
         return 2;
     }
