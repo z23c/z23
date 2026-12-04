@@ -77,7 +77,7 @@ static bool publication_wire_encode_entries(
         !publications[i].lifetime_s) {
       if (error_out && error_capacity)
         (void)snprintf(error_out, error_capacity,
-                       "publication intent encode failed");
+                       "Could not prepare saved publications; check each record and its lifetime.");
       return false;
     }
     offset += VCS_ZCODE_DHT_RECORD_WIRE_BYTES;
@@ -127,8 +127,8 @@ static bool publication_commit_staged(
       (void)platform_private_file_unlink_missing_ok(temporary);
     if (error_out && error_capacity)
       (void)snprintf(error_out, error_capacity,
-                     ok ? "publication intent directory flush failed"
-                        : "publication intent atomic write failed");
+                     ok ? "Could not confirm publications are saved to disk; check storage health before retrying."
+                        : "Could not save publications; check free space and data directory permissions, then retry.");
     return false;
   }
   return true;
@@ -164,7 +164,7 @@ bool vcs_zcode_dht_publications_save(
                                      sizeof(parent))) {
     if (error_out && error_capacity)
       (void)snprintf(error_out, error_capacity,
-                     "publication intent atomic write failed");
+                     "Could not save publications; check free space and data directory permissions, then retry.");
     return false;
   }
   struct platform_private_file staged;

@@ -208,7 +208,7 @@ vcs_zcode_patronage_projection_build(
 {
     if (!context || !context->workspace ||
         !context->expected_network_genesis_root || context->now_unix <= 0)
-        LOG_RETURN(NULL, PATRONAGE_PROJECTION_LOG, "invalid context");
+        LOG_RETURN(NULL, PATRONAGE_PROJECTION_LOG, "Could not load patronage; provide a workspace, network genesis root, and a current time greater than zero.");
     struct vcs_zcode_patronage_projection *projection =
         zcl_calloc(1, sizeof(*projection), "zcode_patronage_projection");
     if (!projection) return NULL;

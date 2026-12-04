@@ -672,7 +672,7 @@ enum vcs_zcode_c23_error vcs_zcode_corpus_census_assemble(
     error = vcs_zcode_c23_corpus_rules_v1_root(&rules, out->rules_root);
     if (error != VCS_ZCODE_C23_OK) {
         free(entries);
-        LOG_RETURN(error, CENSUS_LOG, "default rules root failed: %s",
+        LOG_RETURN(error, CENSUS_LOG, "Could not identify the default corpus rules; check the reported error before retrying: %s",
                    vcs_zcode_c23_error_string(error));
     }
 
@@ -697,7 +697,7 @@ enum vcs_zcode_c23_error vcs_zcode_corpus_census_assemble(
     if (error != VCS_ZCODE_C23_OK) {
         vcs_zcode_corpus_census_assembly_free(out);
         LOG_RETURN(error, CENSUS_LOG,
-                   "assembled shard failed self-validation: %s",
+                   "The assembled corpus shard did not pass validation; check the input entries and reported error: %s",
                    vcs_zcode_c23_error_string(error));
     }
     return VCS_ZCODE_C23_OK;
