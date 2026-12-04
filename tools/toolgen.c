@@ -308,7 +308,12 @@ int main(int argc, char **argv)
             mode = -1;
     }
     if (mode <= 0) {
-        fputs("usage: z23-toolgen [--root DIR] --check|--write\n", stderr);
+        fputs("usage: z23-toolgen [--root DIR] --check|--write\n"
+              "Choose one mode to update command registry blocks from tool manifests.\n"
+              "  --check reports differences without changing files.\n"
+              "  --write updates only the generated blocks that differ.\n"
+              "  --root DIR selects the checkout; the default is the current directory.\n"
+              "Start with: z23-toolgen --check\n", stderr);
         return 2;
     }
     return execute(root, mode == 2);

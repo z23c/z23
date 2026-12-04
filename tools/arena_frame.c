@@ -124,7 +124,13 @@ static void af_usage(FILE *out)
             "usage:\n"
             "  arena_frame --replay <file>\n"
             "      [--png <out.png>] [--check-only] [--tick <n>]\n"
-            "      [--red-label <text>] [--blue-label <text>]\n");
+            "      [--red-label <text>] [--blue-label <text>]\n"
+            "\nVerify a recorded match and save a PNG image without opening a window.\n"
+            "  --png selects the image path; omit it to render without saving an image.\n"
+            "  --check-only verifies the replay without writing an image.\n"
+            "  --tick selects a replay tick; omit it to show the final state.\n"
+            "  Labels name the teams; use printable ASCII text.\n"
+            "Example: arena_frame --replay match.replay --png match.png\n");
 }
 
 static const char *af_winner(uint8_t w)

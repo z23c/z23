@@ -132,7 +132,11 @@ static void as_usage(FILE *out)
     fprintf(out,
             "usage:\n"
             "  arena_svg --replay <file> --out <file.svg>\n"
-            "      [--red-label <text>] [--blue-label <text>]\n");
+            "      [--red-label <text>] [--blue-label <text>]\n"
+            "\nVerify a recorded match and save an SVG summary you can open in a browser.\n"
+            "  --replay selects the recorded match; --out selects the SVG file to write.\n"
+            "  Labels name the teams; use printable ASCII text.\n"
+            "Example: arena_svg --replay match.replay --out match.svg\n");
 }
 
 static int as_mismatch(const char *what)
