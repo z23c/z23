@@ -7,11 +7,16 @@
  * reach exactly the paired peers whose local pairing row grants
  * MESH_PAIRING_CAP_GUEST_CHAN, over the established Noise session.
  *
- * STAGE 1 (this unit): nothing in production calls
- * mesh_guest_chan_set_enabled(true), so the service is NEVER registered in
- * a real node; an inbound OPEN for "guest.chan" is refused by the stream
- * primitive as an unknown service. Only a test attaches a fake device and
- * enables it.
+ * The adapter starts disabled. The mesh stream decoder checks wire frame
+ * lengths and matches stream IDs to live streams on the authenticated
+ * session before dispatch. The adapter then checks the stream-to-port
+ * binding and requires a nonempty DATA payload.
+ *
+ * Each port holds at most GUEST_CHAN_RUN_MAX bytes in each direction.
+ * Short device writes retain their suffix until writable or drained.
+ * An inbound queue overrun closes the port with BOUND and a wire CAP
+ * refusal. A malformed DATA payload reaching the adapter closes it with
+ * PROTOCOL and a wire MALFORMED refusal. Close discards both queues.
  *
  * Authorisation is one function evaluated before every action, not on a
  * tick: the service is enabled AND a fresh read of the pairing rows finds a
@@ -85,6 +90,8 @@ struct mesh_guest_chan_stats {
     uint64_t stale_token_dropped;
     uint64_t bytes_to_guest;
     uint64_t bytes_from_guest;
+    uint64_t send_retries;  /* failed DATA queue attempts, bytes retained */
+    uint64_t grant_retries; /* failed WINDOW queue attempts, credit retained */
 };
 
 /* Bind a device. Both pumps must be stopped and nothing queued. Returns the
@@ -97,7 +104,9 @@ bool mesh_guest_chan_attach(const struct guest_chan_device_ops *ops, void *dev,
 
 /* Required peer-aware admission mode. Legacy attach behavior is unchanged.
  * A missing handler refuses attachment; no default control-envelope handler
- * or public-key binding is supplied by the adapter. Both pumps are stopped. */
+ * or public-key binding is supplied by the adapter. A successful admission
+ * reply must fit the initial send credit and be queued before the port is
+ * claimed. Both pumps are stopped. */
 bool mesh_guest_chan_attach_peer_v2(const struct guest_chan_device_ops *ops,
     guest_chan_peer_accept_v2_fn accept_peer, void *dev,
     const struct mesh_guest_chan_limits *limits_or_null,

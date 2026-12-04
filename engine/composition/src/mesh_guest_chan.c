@@ -42,13 +42,15 @@
 #define GC_BUF GUEST_CHAN_RUN_MAX
 #define GC_PAIRING_ROWS 64
 
+static_assert(MESH_STREAM_PAYLOAD_MAX <= GC_BUF,
+              "one mesh payload must fit in the inbound buffer");
+
 struct gc_port {
     bool used;         /* the index is reserved */
     bool live;         /* the token is valid for host ops */
     bool outbound;
     bool open_queued;  /* outbound OPEN waits for the pump */
-    bool open_decided; /* outbound: the pump's open check has run and passed */
-    bool bound;        /* a stream's service_state points here */
+    bool opening;      /* an outbound OPEN is in flight */
     bool self_closing; /* the adapter is closing this port's stream */
     bool end_sent;     /* device end() was called */
     bool end_pending;  /* ended by a host op; the pump settles it */
@@ -57,6 +59,7 @@ struct gc_port {
     enum guest_chan_end end_why;
     uint32_t generation;
     uint8_t peer[32];
+    struct mesh_stream *stream;
     size_t in_off;     /* suffix the device has not taken: in_buf[in_off..in_len) */
     size_t in_len;
     size_t out_len;
@@ -124,12 +127,18 @@ static struct guest_chan_port gc_token(const struct gc_port *p)
 
 static struct gc_port *gc_port_of(const struct mesh_stream *st)
 {
-    uintptr_t v = st ? (uintptr_t)st->service_state : 0;
-    uintptr_t lo = (uintptr_t)&g.ports[0];
-    uintptr_t hi = (uintptr_t)&g.ports[GC_PORTS];
-    if (v < lo || v >= hi)
-        return NULL;
-    return (struct gc_port *)v;
+    for (size_t i = 0; i < GC_PORTS; i++)
+        if (st->service_state == &g.ports[i])
+            return &g.ports[i];
+    return NULL;
+}
+
+/* The lane has already matched the peer session and wire ID. Verify that
+ * the service state belongs to this exact stream before touching a port. */
+static struct gc_port *gc_bound_port(const struct mesh_stream *st)
+{
+    struct gc_port *p = gc_port_of(st);
+    return p && p->used && p->stream == st ? p : NULL;
 }
 
 static struct gc_port *gc_find_live(struct guest_chan_port tok)
@@ -219,6 +228,18 @@ static void gc_tell_device_end(struct gc_port *p, enum guest_chan_end why)
     g.ops.end(g.dev, gc_token(p), why);
 }
 
+static enum mesh_stream_refusal gc_wire_close(enum guest_chan_end why)
+{
+    switch (why) {
+    case GUEST_CHAN_END_PROTOCOL:
+        return MESH_STREAM_REFUSED_MALFORMED;
+    case GUEST_CHAN_END_BOUND:
+        return MESH_STREAM_REFUSED_CAP;
+    default:
+        return MESH_STREAM_CLOSED_BY_SERVICE;
+    }
+}
+
 /* End a port from a stream context (or with no stream at all). After this
  * returns the port may have been released: the caller must not touch it. */
 static void gc_finish(struct gc_port *p, struct mesh_stream *st,
@@ -227,11 +248,12 @@ static void gc_finish(struct gc_port *p, struct mesh_stream *st,
     gc_tell_device_end(p, why);
     if (st && !p->self_closing) {
         p->self_closing = true;
-        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+        enum guest_chan_end first = p->end_pending ? p->end_why : why;
+        mesh_stream_close(st, gc_wire_close(first), NULL, 0);
         mesh_stream_release(st); /* on_release frees the port */
         return;
     }
-    if (!p->bound)
+    if (!p->opening && !p->stream)
         gc_free(p);
 }
 
@@ -290,8 +312,8 @@ static bool gc_gate(struct gc_port *p, struct mesh_stream *st)
 
 static bool gc_idle_ok(struct gc_port *p, struct mesh_stream *st, int64_t now)
 {
-    if (g.lim.idle_seconds != 0 &&
-        now - p->last_activity >= (int64_t)g.lim.idle_seconds) {
+    if (now >= p->last_activity &&
+        (uint64_t)now - (uint64_t)p->last_activity >= g.lim.idle_seconds) {
         gc_finish(p, st, GUEST_CHAN_END_IDLE);
         return false;
     }
@@ -346,8 +368,9 @@ static void gc_grant_step(struct gc_port *p, struct mesh_stream *st)
     uint32_t before = st->recv_credit;
     if (mesh_stream_grant(st, amount)) {
         p->owed -= amount;
-    } else if (st->recv_credit == before + amount) {
+    } else {
         st->recv_credit = before;
+        g.stats.grant_retries++;
     }
 }
 
@@ -359,7 +382,11 @@ static void gc_send_step(struct gc_port *p, struct mesh_stream *st)
             n = (size_t)st->send_credit;
         if (n > MESH_STREAM_PAYLOAD_MAX)
             n = MESH_STREAM_PAYLOAD_MAX;
-        if (n > 0 && mesh_stream_send(st, p->out_buf, n)) {
+        if (n > 0) {
+            if (!mesh_stream_send(st, p->out_buf, n)) {
+                g.stats.send_retries++;
+                return;
+            }
             memmove(p->out_buf, p->out_buf + n, p->out_len - n);
             p->out_len -= n;
             g.stats.bytes_from_guest += n;
@@ -422,16 +449,15 @@ static bool gc_token_free(struct guest_chan_port tok)
  * port already live here is that same port: it is ended (queued, settled
  * by the pump) rather than answered with a second end() on the same
  * token. Any other bad token is ended directly; it names no port of ours. */
-static void gc_reject_token(struct guest_chan_port tok)
+static void gc_reject_token(struct guest_chan_port tok, enum guest_chan_end why)
 {
-    struct gc_port *live = tok.index < GC_PORTS ? &g.ports[tok.index] : NULL;
-    if (live && live->used && live->live && tok.generation != 0 &&
-        live->generation == tok.generation) {
-        gc_mark_end(live, GUEST_CHAN_END_PROTOCOL);
+    struct gc_port *p = tok.index < GC_PORTS ? &g.ports[tok.index] : NULL;
+    if (p && p->used && p->generation == tok.generation) {
+        gc_mark_end(p, why);
         return;
     }
-    gc_count_end(GUEST_CHAN_END_PROTOCOL);
-    g.ops.end(g.dev, tok, GUEST_CHAN_END_PROTOCOL);
+    gc_count_end(why);
+    g.ops.end(g.dev, tok, why);
 }
 
 static void gc_claim(struct gc_port *p, uint32_t generation,
@@ -446,18 +472,33 @@ static void gc_claim(struct gc_port *p, uint32_t generation,
     p->last_activity = gc_clock();
     if (outbound)
         p->open_queued = true;
-    else
-        p->bound = true;
 }
 
-static bool gc_reply_valid(size_t produced, size_t capacity, const uint8_t *reply,
-    const size_t *reply_length)
+static bool gc_reply_fits(const uint8_t *reply, size_t produced, size_t capacity)
 {
-    return produced <= capacity && (!produced || (reply && reply_length));
+    return produced <= capacity && produced <= MESH_STREAM_SERVICE_REPLY_MAX &&
+           (produced == 0 || reply != NULL);
 }
+
+static enum mesh_stream_refusal gc_send_open_reply(struct mesh_stream *st,
+    struct guest_chan_port tok, const uint8_t *reply, size_t produced)
+{
+    if (produced > st->send_credit) {
+        g.stats.refused_bound++;
+        gc_reject_token(tok, GUEST_CHAN_END_BOUND);
+        return MESH_STREAM_REFUSED_CREDIT_EXCEEDED;
+    }
+    /* Commit the port only after the complete admission reply is queued.
+     * The stream primitive lets on_open send with the lane lock held. */
+    if (produced && !mesh_stream_send(st, reply, produced)) {
+        gc_reject_token(tok, GUEST_CHAN_END_UNAVAILABLE);
+        return MESH_STREAM_REFUSED_UNAVAILABLE;
+    }
+    return MESH_STREAM_OK;
+}
+
 static enum mesh_stream_refusal gc_admit(struct mesh_stream *st,
-    const uint8_t *payload, size_t length, uint8_t *reply, size_t capacity,
-    size_t *reply_length)
+    const uint8_t *payload, size_t length, uint8_t *reply, size_t capacity)
 {
     if (!g.attached || !g.enabled) {
         g.stats.refused_disabled++;
@@ -479,26 +520,31 @@ static enum mesh_stream_refusal gc_admit(struct mesh_stream *st,
         ? g.accept_peer(g.dev, st->peer_static, payload, length, reply,
                         capacity, &produced, &tok)
         : g.ops.accept(g.dev, &tok);
-    if (!gc_reply_valid(produced, capacity, reply, reply_length)) {
-        if (accepted) gc_reject_token(tok);
-        return MESH_STREAM_REFUSED_UNAVAILABLE;
-    }
     if (!accepted) {
         g.stats.refused_bound++;
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     }
     if (!gc_token_free(tok)) {
-        gc_reject_token(tok);
+        gc_reject_token(tok, GUEST_CHAN_END_PROTOCOL);
         return MESH_STREAM_REFUSED_UNAVAILABLE;
+    }
+    if (!gc_reply_fits(reply, produced, capacity)) {
+        gc_reject_token(tok, GUEST_CHAN_END_PROTOCOL);
+        return MESH_STREAM_REFUSED_MALFORMED;
     }
     if (g.accept_peer && !guest_chan_allowed(st->peer_static)) {
-        g.ops.end(g.dev, tok, GUEST_CHAN_END_REVOKED);
+        gc_reject_token(tok, GUEST_CHAN_END_REVOKED);
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     }
-    gc_claim(&g.ports[tok.index], tok.generation, st->peer_static, false);
+    enum mesh_stream_refusal verdict =
+        gc_send_open_reply(st, tok, reply, produced);
+    if (verdict != MESH_STREAM_OK)
+        return verdict;
+    struct gc_port *p = &g.ports[tok.index];
+    gc_claim(p, tok.generation, st->peer_static, false);
+    p->stream = st;
+    st->service_state = p;
     g.stats.opened++;
-    st->service_state = &g.ports[tok.index];
-    if (reply_length) *reply_length = produced;
     return MESH_STREAM_OK;
 }
 
@@ -509,59 +555,79 @@ static enum mesh_stream_refusal gc_on_open(struct mesh_stream *st,
 {
     (void)ctx;
     if (reply_len) *reply_len = 0;
+    if (len > MESH_STREAM_PAYLOAD_MAX || (len && !payload))
+        return MESH_STREAM_REFUSED_MALFORMED;
     gc_lock();
-    enum mesh_stream_refusal r = gc_admit(st, payload, len, reply, reply_cap, reply_len);
+    enum mesh_stream_refusal r = gc_admit(st, payload, len, reply, reply_cap);
     gc_unlock();
     return r;
 }
 
-static bool gc_append_in(struct gc_port *p, const uint8_t *data, size_t n)
+static void gc_on_local_open(struct mesh_stream *st)
+{
+    /* A raw local mesh caller can open the service without a guest port. */
+    if (!st->service_state)
+        return;
+    gc_lock();
+    struct gc_port *p = gc_port_of(st);
+    if (p && p->used && p->opening) {
+        p->stream = st;
+        p->opening = false;
+    } else {
+        mesh_stream_close(st, MESH_STREAM_REFUSED_UNAVAILABLE, NULL, 0);
+        mesh_stream_release(st);
+    }
+    gc_unlock();
+}
+
+static void gc_append_in(struct gc_port *p, const uint8_t *data, size_t n)
 {
     if (p->in_off > 0) {
         memmove(p->in_buf, p->in_buf + p->in_off, gc_pending(p));
         p->in_len -= p->in_off;
         p->in_off = 0;
     }
-    if (n > GC_BUF - p->in_len)
-        return false;
     memcpy(p->in_buf + p->in_len, data, n);
     p->in_len += n;
-    return true;
 }
 
-/* False means the port ended. */
-static bool gc_deliver(struct gc_port *p, struct mesh_stream *st,
+static void gc_deliver(struct gc_port *p, struct mesh_stream *st,
                        const uint8_t *data, size_t n)
 {
     if (gc_pending(p) > 0) {
-        if (gc_append_in(p, data, n))
-            return true;
-        gc_finish(p, st, GUEST_CHAN_END_BOUND);
-        return false;
+        if (n > GC_BUF - gc_pending(p))
+            gc_finish(p, st, GUEST_CHAN_END_BOUND);
+        else
+            gc_append_in(p, data, n);
+        return;
     }
     size_t k = g.ops.write(g.dev, gc_token(p), data, n);
     if (k > n) {
         gc_finish(p, st, GUEST_CHAN_END_PROTOCOL);
-        return false;
+        return;
     }
     gc_note_taken(p, k);
     if (k < n) {
-        (void)gc_append_in(p, data + k, n - k); /* empty buffer: always fits */
+        gc_append_in(p, data + k, n - k); /* validated frame fits */
         p->reoffer = false; /* offer nothing until writable or drained */
     }
-    return true;
 }
 
 static void gc_on_data(struct mesh_stream *st, const uint8_t *payload,
                        size_t len, void *ctx)
 {
     (void)ctx;
-    struct gc_port *p = gc_port_of(st);
-    if (!p || !payload || len == 0 || len > GC_BUF)
-        return;
     gc_lock();
-    if (p->used && p->bound && gc_gate(p, st))
-        (void)gc_deliver(p, st, payload, len);
+    struct gc_port *p = gc_bound_port(st);
+    if (!p) {
+        mesh_stream_close(st, MESH_STREAM_REFUSED_UNAVAILABLE, NULL, 0);
+        mesh_stream_release(st);
+    } else if (gc_gate(p, st)) {
+        if (!payload || len == 0 || len > MESH_STREAM_PAYLOAD_MAX)
+            gc_finish(p, st, GUEST_CHAN_END_PROTOCOL);
+        else
+            gc_deliver(p, st, payload, len);
+    }
     gc_unlock();
 }
 
@@ -572,11 +638,9 @@ static void gc_on_close(struct mesh_stream *st,
     (void)payload;
     (void)len;
     (void)ctx;
-    struct gc_port *p = gc_port_of(st);
-    if (!p)
-        return;
     gc_lock();
-    if (p->used && p->bound && !p->self_closing)
+    struct gc_port *p = gc_bound_port(st);
+    if (p && !p->self_closing)
         gc_finish(p, st, gc_map_close(reason));
     gc_unlock();
 }
@@ -584,11 +648,9 @@ static void gc_on_close(struct mesh_stream *st,
 static void gc_on_tick(struct mesh_stream *st, int64_t now_unix, void *ctx)
 {
     (void)ctx;
-    struct gc_port *p = gc_port_of(st);
-    if (!p)
-        return;
     gc_lock();
-    if (p->used && p->bound)
+    struct gc_port *p = gc_bound_port(st);
+    if (p)
         gc_step(p, st, now_unix);
     gc_unlock();
 }
@@ -596,11 +658,9 @@ static void gc_on_tick(struct mesh_stream *st, int64_t now_unix, void *ctx)
 static void gc_on_release(struct mesh_stream *st, void *ctx)
 {
     (void)ctx;
-    struct gc_port *p = gc_port_of(st);
-    if (!p)
-        return;
     gc_lock();
-    if (p->used) {
+    struct gc_port *p = gc_bound_port(st);
+    if (p) {
         gc_tell_device_end(p, GUEST_CHAN_END_SHUTDOWN);
         gc_free(p);
     }
@@ -617,7 +677,7 @@ static void gc_on_release(struct mesh_stream *st, void *ctx)
  * pump. */
 static bool gc_authority_decided(const struct gc_port *p)
 {
-    return !p->outbound || p->open_decided;
+    return !p->outbound || p->stream != NULL;
 }
 
 static bool gc_h_opened(void *host, struct guest_chan_port port,
@@ -625,7 +685,7 @@ static bool gc_h_opened(void *host, struct guest_chan_port port,
 {
     (void)host;
     if (!peer)
-        return false;
+        LOG_FAIL("guest_chan", "outbound open: missing peer ID");
     gc_lock();
     bool ok = false;
     if (!g.attached || !g.enabled)
@@ -719,11 +779,9 @@ static const struct guest_chan_host_ops g_host_ops = {
 static bool gc_visit_step(struct mesh_stream *st, void *ctx)
 {
     const int64_t *now = ctx;
-    struct gc_port *p = gc_port_of(st);
-    if (!p)
-        return true;
     gc_lock();
-    if (p->used && p->bound)
+    struct gc_port *p = gc_bound_port(st);
+    if (p)
         gc_step(p, st, *now);
     gc_unlock();
     return true;
@@ -735,21 +793,16 @@ static void gc_do_open(size_t index, uint32_t generation,
     gc_lock();
     bool allowed = guest_chan_allowed(peer);
     gc_unlock();
-    uint64_t id = 0;
     enum mesh_stream_refusal r =
         allowed ? mesh_stream_open(MESH_GUEST_CHAN_SERVICE_NAME, peer, window,
-                                   NULL, 0, &g.ports[index], &id)
+                                   NULL, 0, &g.ports[index], NULL)
                 : MESH_STREAM_REFUSED_UNAVAILABLE;
+    if (r == MESH_STREAM_OK)
+        return;
     gc_lock();
     struct gc_port *p = &g.ports[index];
-    if (r == MESH_STREAM_OK) {
-        if (p->used && p->generation == generation)
-            p->open_decided = true;
-        gc_unlock();
-        return;
-    }
     if (p->used && p->generation == generation) {
-        p->bound = false;
+        p->opening = false;
         gc_finish(p, NULL, GUEST_CHAN_END_UNAVAILABLE);
     }
     gc_unlock();
@@ -766,7 +819,7 @@ static void gc_pump_opens(void)
         gc_lock();
         if (g.attached && p->used && p->live && p->open_queued) {
             p->open_queued = false;
-            p->bound = true;
+            p->opening = true;
             memcpy(peer, p->peer, 32);
             generation = p->generation;
             window = g.lim.window;
@@ -784,7 +837,7 @@ static void gc_pump_orphans(void)
     gc_lock();
     for (size_t i = 0; i < GC_PORTS; i++) {
         struct gc_port *p = &g.ports[i];
-        if (p->used && !p->bound && !p->live)
+        if (p->used && !p->opening && !p->stream && !p->live)
             gc_finish(p, NULL, p->end_why);
     }
     gc_unlock();
@@ -875,11 +928,9 @@ bool mesh_guest_chan_attach_peer_v2(const struct guest_chan_device_ops *ops,
 static bool gc_visit_shutdown(struct mesh_stream *st, void *ctx)
 {
     (void)ctx;
-    struct gc_port *p = gc_port_of(st);
-    if (!p)
-        return true;
     gc_lock();
-    if (p->used && p->bound)
+    struct gc_port *p = gc_bound_port(st);
+    if (p)
         gc_finish(p, st, GUEST_CHAN_END_SHUTDOWN);
     gc_unlock();
     return true;
@@ -902,6 +953,7 @@ static bool gc_enable(void)
     svc.name = MESH_GUEST_CHAN_SERVICE_NAME;
     svc.required_pairing_capability = MESH_PAIRING_CAP_GUEST_CHAN;
     svc.on_open = gc_on_open;
+    svc.on_local_open = gc_on_local_open;
     svc.on_data = gc_on_data;
     svc.on_close = gc_on_close;
     svc.on_tick = gc_on_tick;
@@ -925,7 +977,7 @@ static void gc_disable(void)
     mesh_stream_visit(MESH_GUEST_CHAN_SERVICE_NAME, gc_visit_shutdown, NULL);
     gc_lock();
     for (size_t i = 0; i < GC_PORTS; i++)
-        if (g.ports[i].used && !g.ports[i].bound)
+        if (g.ports[i].used && !g.ports[i].opening && !g.ports[i].stream)
             gc_finish(&g.ports[i], NULL, GUEST_CHAN_END_SHUTDOWN);
     gc_unlock();
     mesh_stream_service_unregister(MESH_GUEST_CHAN_SERVICE_NAME);

@@ -374,6 +374,8 @@ static void gct_end(void)
 
 struct gct_wire {
     size_t opens, datas, windows, closes, others;
+    size_t data_length;
+    uint8_t data[16];
     uint32_t window_total;
     uint8_t close_reason;
 };
@@ -402,6 +404,12 @@ static struct gct_wire gct_take_node(struct p2p_node *from,
             w.opens++;
         } else if (kind == MESH_STREAM_KIND_DATA) {
             w.datas++;
+            size_t data_head = head + 2u;
+            if (n >= data_head && n - data_head <= sizeof(w.data) &&
+                zcl_read_u16_le(buf + head) == n - data_head) {
+                w.data_length = n - data_head;
+                memcpy(w.data, buf + data_head, w.data_length);
+            }
         } else if (kind == MESH_STREAM_KIND_WINDOW && n >= head + 4u) {
             w.windows++;
             w.window_total += zcl_read_u32_le(buf + head);
@@ -802,29 +810,48 @@ _test_next:
 static int gct_case_grant_failure(void)
 {
     int failures = 0;
-    TEST("guest chan: a failed grant keeps the credit owed and the next "
-         "pass grants exactly it") {
+    TEST("guest chan: failed DATA and WINDOW sends retain bytes and credit "
+         "for exactly one retry") {
         ASSERT(gct_up(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
         ASSERT(gct_data_hand(0, 0, 100));
+        uint32_t send_credit = gct_look(0, false, NULL, 0).send_credit;
         g_host->drained(g_hostctx, TOK0, 40);
-        /* No session to the peer: the grant cannot go out. */
+        const uint8_t output[] = {0xa5, 0x00, 0x5a};
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK0, output, sizeof(output)),
+                  sizeof(output));
+        /* Neither send can go out while the peer lookup fails. */
         g_nm->num_nodes = 0;
         mesh_guest_chan_pump(GCT_NOW);
         g_nm->num_nodes = 2;
         struct gct_wire w = gct_take_b();
         ASSERT_EQ(w.windows, (size_t)0);
+        ASSERT_EQ(w.datas, (size_t)0);
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), sizeof(output));
+        ASSERT_EQ(gct_stats().bytes_from_guest, UINT64_C(0));
+        ASSERT_EQ(gct_stats().send_retries, UINT64_C(1));
+        ASSERT_EQ(gct_stats().grant_retries, UINT64_C(1));
+        ASSERT_EQ(gct_look(0, false, NULL, 0).send_credit, send_credit);
         ASSERT_EQ(gct_look(0, false, NULL, 0).recv_credit,
                   GCT_WINDOW - (uint32_t)100);
         ASSERT_EQ(fd.end_calls, (size_t)0);
         mesh_guest_chan_pump(GCT_NOW);
         w = gct_take_b();
         ASSERT_EQ(w.windows, (size_t)1);
+        ASSERT_EQ(w.datas, (size_t)1);
+        ASSERT_EQ(w.data_length, sizeof(output));
+        ASSERT_EQ(memcmp(w.data, output, sizeof(output)), 0);
+        uint32_t remaining_credit = send_credit - (uint32_t)sizeof(output);
+        ASSERT_EQ(gct_look(0, false, NULL, 0).send_credit, remaining_credit);
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)0);
+        ASSERT_EQ(gct_stats().bytes_from_guest, sizeof(output));
         ASSERT_EQ(w.window_total, (uint32_t)40);
         ASSERT_EQ(gct_look(0, false, NULL, 0).recv_credit,
                   GCT_WINDOW - (uint32_t)100 + 40u);
         mesh_guest_chan_pump(GCT_NOW);
         w = gct_take_b();
         ASSERT_EQ(w.windows, (size_t)0);
+        ASSERT_EQ(w.datas, (size_t)0);
+        ASSERT_EQ(gct_look(0, false, NULL, 0).send_credit, remaining_credit);
         gct_end();
         PASS();
     }
@@ -955,6 +982,107 @@ static int gct_case_close_mapping(void)
         PASS();
     }
 _test_next:
+    return failures;
+}
+
+static int gct_case_frame_isolation(void)
+{
+    int failures = 0;
+    TEST("guest chan: oversized and truncated frames and unknown or closed IDs stay isolated") {
+        ASSERT(gct_up(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        fd_script(TOK1, true);
+        ASSERT(gct_open_hand(2));
+        ASSERT(gct_close_hand(0, MESH_STREAM_OK));
+        ASSERT(gct_data_hand(0, 0, 1));
+        ASSERT(gct_data_hand(UINT64_MAX - 1u, 0, 1));
+        size_t n = mesh_stream_test_data_frame(2, g_payload, 1, g_frame,
+                                                sizeof(g_frame));
+        ASSERT(n > 1);
+        ASSERT(gct_frame_in(n - 1));
+        ASSERT(gct_frame_in(MESH_STREAM_FRAME_MAX + 1));
+        n = mesh_stream_test_data_frame(2, g_payload, MESH_STREAM_PAYLOAD_MAX + 1,
+                                        g_frame, sizeof(g_frame));
+        ASSERT(n > MESH_STREAM_PAYLOAD_MAX && n <= MESH_STREAM_FRAME_MAX);
+        ASSERT(gct_frame_in(n));
+        ASSERT_EQ(fd.write_calls, (size_t)0);
+        ASSERT_EQ(fd.end_calls, (size_t)1);
+        ASSERT_EQ(gct_look(2, false, NULL, 0).recv_credit, GCT_WINDOW);
+        ASSERT(gct_data_hand(2, 0, 1));
+        ASSERT_EQ(fd.port_rec_len[1], (size_t)1);
+        ASSERT_EQ(gct_streams(), (size_t)1);
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_case_empty_data(void)
+{
+    int failures = 0;
+    TEST("guest chan: empty DATA closes the bound port with a typed refusal") {
+        ASSERT(gct_up(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        size_t n = mesh_stream_test_data_frame(0, NULL, 0, g_frame,
+                                                sizeof(g_frame));
+        ASSERT(gct_frame_in(n));
+        ASSERT_EQ(fd.write_calls, (size_t)0);
+        ASSERT_EQ(fd.end_calls, (size_t)1);
+        ASSERT_EQ(fd.last_end, GUEST_CHAN_END_PROTOCOL);
+        ASSERT_EQ(gct_streams(), (size_t)0);
+        struct gct_wire wire = gct_take_b();
+        ASSERT_EQ(wire.closes, (size_t)1);
+        ASSERT_EQ(wire.close_reason, MESH_STREAM_REFUSED_MALFORMED);
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_case_backpressure_teardown(void)
+{
+    int failures = 0;
+    TEST("guest chan: bounded queues clear on overflow and session loss") {
+        struct mesh_guest_chan_limits lim = {.window = 2u * GCT_WINDOW};
+        ASSERT(gct_begin(&lim, MESH_PAIRING_CAP_GUEST_CHAN));
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        fd_script(TOK0, true);
+        fd_script(TOK1, true);
+        ASSERT(gct_frame_in(mesh_stream_test_open_frame(
+            0, lim.window, GCT_NAME, NULL, 0, g_frame, sizeof(g_frame))));
+        ASSERT(gct_open_hand(2));
+        fd.take_limit = 0;
+        ASSERT(gct_data_hand(0, 0, MESH_STREAM_PAYLOAD_MAX));
+        ASSERT(gct_data_hand(0, 0, GCT_WINDOW - MESH_STREAM_PAYLOAD_MAX));
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)GCT_WINDOW);
+        ASSERT(gct_data_hand(0, 0, 1));
+        ASSERT_EQ(fd.end_calls, (size_t)1);
+        ASSERT_EQ(fd.last_end, GUEST_CHAN_END_BOUND);
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)0);
+        ASSERT_EQ(gct_streams(), (size_t)1);
+        struct gct_wire wire = gct_take_b();
+        ASSERT_EQ(wire.closes, (size_t)1);
+        ASSERT_EQ(wire.close_reason, MESH_STREAM_REFUSED_CAP);
+
+        ASSERT(gct_data_hand(2, 0, 8));
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK1, g_payload, GCT_WINDOW),
+                  (size_t)GCT_WINDOW);
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK1, g_payload, 1), (size_t)0);
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)GCT_WINDOW + 8u);
+        g_nm->num_nodes = 0;
+        mesh_stream_test_pump_tick();
+        g_nm->num_nodes = 2;
+        ASSERT_EQ(fd.end_calls, (size_t)2);
+        ASSERT_EQ(fd.last_end, GUEST_CHAN_END_SESSION_LOST);
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)0);
+        ASSERT_EQ(gct_streams(), (size_t)0);
+        mesh_guest_chan_pump(GCT_NOW);
+        ASSERT_EQ(fd.end_calls, (size_t)2);
+        ASSERT_EQ(fd.resume_calls, (size_t)0);
+        PASS();
+    }
+_test_next:
+    gct_end();
     return failures;
 }
 
@@ -1199,6 +1327,55 @@ static int gct_case_peer_attach_v2_opaque_refusal(void)
         ASSERT_EQ(wire.datas, (size_t)0); ASSERT_EQ(wire.closes, (size_t)1);
         ASSERT_EQ(wire.close_reason, MESH_STREAM_REFUSED_UNAVAILABLE);
         gct_end();
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_case_peer_reply_failure(bool enqueue_failure)
+{
+    int failures = 0;
+    TEST(enqueue_failure ? "guest chan peer v2: failed reply send refuses OPEN"
+                         : "guest chan peer v2: a reply larger than initial credit refuses OPEN") {
+        ASSERT(gct_begin(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        mesh_guest_chan_detach();
+        memset(&gct_peer_v2, 0, sizeof(gct_peer_v2));
+        ASSERT(mesh_guest_chan_attach_peer_v2(&fd_ops, gct_peer_accept_v2,
+            &fd, NULL, &g_host, &g_hostctx));
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        uint32_t credit = enqueue_failure ? GCT_WINDOW : 1u;
+        size_t n = mesh_stream_test_open_frame(2, credit, GCT_NAME,
+            gct_peer_open_bytes, sizeof(gct_peer_open_bytes), g_frame, sizeof(g_frame));
+        /* Saturate the loopback peer's queue accounting without allocating
+         * the backlog. The real enqueue ceiling rejects both DATA and CLOSE. */
+        size_t queued = g_b->send_size;
+        if (enqueue_failure)
+            g_b->send_size = net_send_peer_bytes_hard_cap();
+        bool consumed = gct_s6_noise_frame_in(n);
+        if (enqueue_failure)
+            g_b->send_size = queued;
+        int reason = atomic_exchange(&g_b->disconnect_reason, P2P_DISCONNECT_NONE);
+        atomic_store(&g_b->disconnect, false);
+        atomic_store(&g_b->disconnect_source, P2P_DISCONNECT_SOURCE_UNKNOWN);
+        atomic_store(&g_b->disconnect_endpoint_generation, 0);
+        ASSERT(consumed);
+        ASSERT_EQ(reason, enqueue_failure ? P2P_DISCONNECT_RESOURCE_LIMIT
+                                          : P2P_DISCONNECT_NONE);
+        ASSERT_EQ(gct_peer_v2.calls, (size_t)1);
+        ASSERT_EQ(fd.end_calls, (size_t)1);
+        ASSERT_EQ(fd.last_end, enqueue_failure ? GUEST_CHAN_END_UNAVAILABLE
+                                               : GUEST_CHAN_END_BOUND);
+        ASSERT_EQ(gct_streams(), (size_t)0);
+        ASSERT_EQ(gct_stats().opened, UINT64_C(0));
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK0, gct_peer_reply_bytes,
+                                     sizeof(gct_peer_reply_bytes)), (size_t)0);
+        struct gct_wire wire = gct_take_b();
+        ASSERT_EQ(wire.datas, (size_t)0);
+        ASSERT_EQ(wire.closes, enqueue_failure ? (size_t)0 : (size_t)1);
+        if (!enqueue_failure)
+            ASSERT_EQ(wire.close_reason, MESH_STREAM_REFUSED_CREDIT_EXCEEDED);
         PASS();
     }
 _test_next:
@@ -3734,10 +3911,15 @@ int test_mesh_guest_chan(void)
     failures += gct_case_grant_failure();
     failures += gct_case_revoke_in_callback();
     failures += gct_case_close_mapping();
+    failures += gct_case_frame_isolation();
+    failures += gct_case_empty_data();
+    failures += gct_case_backpressure_teardown();
     failures += gct_case_end_reason_order();
     failures += gct_case_peer_attach_v2();
     failures += gct_case_peer_attach_v2_refusal();
     failures += gct_case_peer_attach_v2_opaque_refusal();
+    failures += gct_case_peer_reply_failure(false);
+    failures += gct_case_peer_reply_failure(true);
     failures += gct_case_peer_attach_v2_revoke();
     failures += gct_s6_launch_preflight_refused();
     failures += gct_s6_resource_ram_preflight();
