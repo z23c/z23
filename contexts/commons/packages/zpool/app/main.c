@@ -124,7 +124,10 @@ static int replay(zpool *pool) {
 int main(int argc, char **argv) {
   
   if (argc != 3) {
-    fprintf(stderr, "usage: zpool BLOCK_SIZE BLOCK_COUNT < ops\n");
+    fprintf(stderr, "usage: zpool BLOCK_SIZE BLOCK_COUNT < ops\n"
+                    "Replay a memory pool trace from standard input, one command per line.\n"
+                    "Use a to allocate, f INDEX to free, o INDEX to check a block, or s for a summary.\n"
+                    "Choose a block size from 1 to 64 bytes and a block count from 1 to 4096.\n");
     return 2;
   }
   char *end = NULL;
@@ -141,7 +144,7 @@ int main(int argc, char **argv) {
 
   zpool pool;
   if (!init_pool(&pool, (size_t)bs, (size_t)bc)) {
-    fprintf(stderr, "zpool: cannot initialize pool\n");
+    fprintf(stderr, "zpool: cannot initialize pool. Try a smaller block size or block count.\n");
     return 2;
   }
 

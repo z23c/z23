@@ -70,14 +70,14 @@ static int zre_cli_run(int argc, char **argv, FILE *source, FILE *output, FILE *
   if (argc == 3 && strcmp(argv[2], "-") != 0) {
     in = fopen(argv[2], "rb");
     if (!in) {
-      fprintf(errors, "zre: cannot open %s\n", argv[2]);
+      fprintf(errors, "zre: cannot open %s. Check the file path and read permissions, or use - to read standard input.\n", argv[2]);
       zre_free(prog);
       return 2;
     }
   }
   size_t len;
   if (!read_input(in, &len)) {
-    fprintf(errors, "zre: read error or input over 16 MiB bound\n");
+    fprintf(errors, "zre: could not read the input, or it exceeds 16 MiB. Check that the input is readable and try a smaller file.\n");
     if (in != source)
       fclose(in);
     zre_free(prog);

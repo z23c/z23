@@ -31,7 +31,7 @@ static int finish_output(struct print_state state)
 {
     if (!state.attempted) return 0;
     if (state.failed || fflush(stdout) != 0 || ferror(stdout)) {
-        fprintf(stderr, "ztrie: output write failed\n");
+        fprintf(stderr, "ztrie: cannot write the result. Check the output destination and available space.\n");
         return 2;
     }
     return 0;
@@ -42,7 +42,7 @@ static int list_routes(ztrie *t, const char *prefix)
     struct print_state state = {0};
     bool ok = ztrie_foreach_prefix(t, prefix, strlen(prefix), print_one, &state);
     if (!ok && !state.failed) {
-        fprintf(stderr, "ztrie: route enumeration failed\n");
+        fprintf(stderr, "ztrie: could not list the matching routes. Try fewer or shorter prefix=value lines on standard input.\n");
         return 2;
     }
     return finish_output(state);
