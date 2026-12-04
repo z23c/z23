@@ -550,7 +550,9 @@ static struct muse_session *ms_open_fork_fail(int to_child[2],
                                               char err[MUSE_ERROR_MAX])
 {
     if (err)
-        (void)snprintf(err, MUSE_ERROR_MAX, "fork: %s", strerror(errno));
+        (void)snprintf(err, MUSE_ERROR_MAX,
+            "Could not start the AI service: %s. Close unused apps and retry.",
+            strerror(errno));
     close(to_child[0]);
     close(to_child[1]);
     close(from_child[0]);

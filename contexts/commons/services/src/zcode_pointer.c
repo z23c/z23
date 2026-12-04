@@ -36,10 +36,10 @@ bool zcode_pointer_expected_owner(const uint8_t pubkey[33], char *out,
                                   size_t out_cap)
 {
     if (!pubkey || !out)
-        LOG_RETURN(false, ZP_LOG, "null expected_owner argument");
+        LOG_RETURN(false, ZP_LOG, "Cannot check the publisher address without a public key and an output buffer; provide both and retry.");
     const struct chain_params *params = chain_params_get();
     if (!params)
-        LOG_RETURN(false, ZP_LOG, "no chain params selected");
+        LOG_RETURN(false, ZP_LOG, "Cannot check the publisher address before a network is selected; select a network and retry.");
     struct pubkey pk;
     pubkey_set(&pk, pubkey, 33);
     if (!pubkey_is_fully_valid(&pk))
@@ -51,7 +51,7 @@ bool zcode_pointer_expected_owner(const uint8_t pubkey[33], char *out,
     const unsigned char *script_prefix =
         chain_params_base58_prefix(params, B58_SCRIPT_ADDRESS, &script_len);
     if (!pubkey_prefix || !script_prefix)
-        LOG_RETURN(false, ZP_LOG, "chain base58 prefixes unavailable");
+        LOG_RETURN(false, ZP_LOG, "Cannot check the publisher address because this network's address format is unavailable; check the network configuration and retry.");
     struct tx_destination dest;
     dest.type = DEST_KEY_ID;
     dest.id.key = pubkey_get_id(&pk);

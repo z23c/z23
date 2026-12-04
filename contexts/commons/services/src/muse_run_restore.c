@@ -143,7 +143,7 @@ bool muse_candidate_fold(const char *workspace, const char *rundir,
     if (why && why_cap > 0) why[0] = '\0';
     if (!acc)
         return mrr_fold_failed(hex_out, hex_cap, fold_out, NULL, why,
-            why_cap, "the fold buffer could not be allocated");
+            why_cap, "Not enough memory to collect your changes; close unused apps and retry.");
     acc[0] = '\0';
     rc = zcl_spawn_capture(diff_argv, acc, MUSE_FOLD_MAX,
         MR_GIT_TIMEOUT_MS);
@@ -168,11 +168,11 @@ bool muse_candidate_fold(const char *workspace, const char *rundir,
     if (used < MUSE_FOLD_MAX) acc[used] = '\0';
     if (!mrr_fold_tempfile(rundir, tmp, sizeof(tmp), acc, used))
         return mrr_fold_failed(hex_out, hex_cap, fold_out, acc, why,
-            why_cap, "the fold tempfile write or close failed under the run dir");
+            why_cap, "Could not write or close the temporary change snapshot; check free space and run-directory permissions, then retry.");
     if (!mrr_hash_file(tmp, hex_out, hex_cap)) {
         (void)unlink(tmp);
         return mrr_fold_failed(hex_out, hex_cap, fold_out, acc, why,
-            why_cap, "the fold could not be hashed by `git hash-object`");
+            why_cap, "Could not identify the change snapshot with `git hash-object`; check that Git is available and retry.");
     }
     (void)unlink(tmp);
     *fold_out = acc;
