@@ -759,7 +759,11 @@ static int ppp_pass_note(const char *sh, const char *ps1, const char *fdc)
 int check_published_platforms_run(int argc, char **argv)
 {
     if (argc >= 1) {
-        fprintf(stderr, "%s: unknown argument: %s\n", k_ppp_gate, argv[0]);
+        fprintf(stderr, "%s: unknown argument: %s\n"
+                "  This check takes no options. Run z23-lint "
+                "check-published-platforms\n"
+                "  from the repository root to check the published platform list.\n",
+                k_ppp_gate, argv[0]);
         return 2;
     }
     const char *sh = env_or("ZCL_PP_INSTALL_SH",

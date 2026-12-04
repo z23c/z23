@@ -341,6 +341,10 @@ static int zra_fail_new(const char *root, const struct zra_list *cur,
     }
     if (fputs("\nThe node must stand alone — runtime/boot zclassicd "
               "dependence may not grow.\n"
+              "The files listed above reference an external zclassicd node or "
+              "program.\n"
+              "Review the matching lines and remove any new runtime or startup "
+              "dependency.\n"
               "If this reach is genuinely required, add the file to "
               "ALLOWLIST in\n"
               "tools/lint/lintc/gate_zclassicd_reach.c AND justify it "

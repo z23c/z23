@@ -392,7 +392,10 @@ static int wag_report_fail(const struct wag_paths *scan, const regex_t *main_re,
          "      ...existing body...\n"
          "      #else\n"
          "      typedef int <name>_not_built;\n"
-         "      #endif\n", out);
+         "      #endif\n"
+         "  TU means a C source file compiled on its own. Replace <name>\n"
+         "  with a valid C identifier for this test; keep its Windows test\n"
+         "  code inside the _WIN32 branch.\n", out);
     return 1;
 }
 
