@@ -34,7 +34,9 @@ bool progress_meta_table_ensure(sqlite3 *db)
         NULL, NULL, &err);
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:progress-store-open-failure
-                "[progress_store] progress_meta CREATE failed: %s\n",
+                "[progress_store] progress_meta CREATE failed: %s; "
+                "could not prepare sync progress storage. Check database "
+                "write permissions and available disk space before retrying.\n",
                 err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;

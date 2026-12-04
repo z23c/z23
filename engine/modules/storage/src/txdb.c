@@ -169,7 +169,9 @@ bool block_tree_db_write_tx_index(struct block_tree_db *btdb,
         if (!db_write(&btdb->db, key, keylen,
                       (const char *)&positions[i], sizeof(struct disk_tx_pos),
                       false))
-            LOG_FAIL("txdb", "write_tx_index: db_write failed at index %zu", i);
+            LOG_FAIL("txdb", "write_tx_index: db_write failed at index %zu; "
+                     "could not save a transaction location. Check the database "
+                     "logs, available disk space, and write permissions before retrying", i);
     }
     return true;
 }

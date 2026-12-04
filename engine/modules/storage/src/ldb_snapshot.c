@@ -120,13 +120,19 @@ static bool link_or_copy(const char *src, const char *dst,
          * would just hit EEXIST again; fail loudly instead. */
         if (unlink(dst) != 0) {
             int e = errno; /* preserve across LOG_WARN's fprintf */
-            LOG_WARN("storage", "unlink(%s): %s", dst, strerror(e));
-            set_err(err, err_sz, "unlink(%s): %s", dst, strerror(e));
+            LOG_WARN("storage", "unlink(%s): %s; could not remove an existing "
+                     "snapshot entry. Check destination directory permissions before retrying",
+                     dst, strerror(e));
+            set_err(err, err_sz, "unlink(%s): %s; could not remove an existing "
+                    "snapshot entry. Check destination directory permissions before retrying",
+                    dst, strerror(e));
             return false;
         }
         if (link(src, dst) == 0) return true;
     }
-    set_err(err, err_sz, "link(%s,%s): %s", src, dst, strerror(errno));
+    set_err(err, err_sz, "link(%s,%s): %s; could not link a snapshot file. "
+            "Check that the source exists and the destination directory is writable",
+            src, dst, strerror(errno));
     return false;
 }
 
