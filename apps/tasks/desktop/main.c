@@ -61,7 +61,7 @@ static void keep_selection_visible(struct desktop *app)
 static bool durable_action(struct desktop *app, enum tasks_action action, uint64_t id, const char *title)
 {
     if (app->pending || !tasks_host_submit(app->host, app->tasks.revision, action, id, title)) {
-        app->message = "Could not start save; try again.";
+        app->message = "Could not start saving. Please try your change again.";
         return false;
     }
     app->pending = true;
@@ -271,7 +271,7 @@ static bool open_window(struct desktop *app, enum gui_backend_kind backend)
     }
     gui_window_set_text_input(app->window, true, (struct gui_rect){28, 78, 1, 20});
 #ifdef TASKS_DURABLE_HOST
-    app->message = app->host ? "Changes are saved in your selected data directory." :
+    app->message = app->host ? "Changes are saved in the folder you chose." :
                                "Tasks are kept only until this window closes.";
 #else
     app->message = "Tasks are kept only until this window closes.";
@@ -502,7 +502,7 @@ static int desktop_arguments(struct desktop *app, int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "--data-dir") == 0) {
         app->host = tasks_host_open(argv[2]);
         if (!app->host) {
-            fprintf(stderr, "tasks: cannot open selected private data directory\n");
+            fprintf(stderr, "tasks: cannot open your tasks folder. Check that its path is absolute and you have permission to use it.\n");
             return 1;
         }
         app->pending = true;
