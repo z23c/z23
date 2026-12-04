@@ -264,13 +264,13 @@ static bool ms_approval_decide(struct muse_session *s, const char *aid,
         "\"commandId\":\"%s\",\"requirementId\":%s,\"sessionId\":\"%s\"}}",
         s->next_id++, aid, choice, dc, req_raw, psid);
     if (m <= 0 || (size_t)m >= sizeof(frame)) {
-        ms_fail(s, "internal", false, "approval decision overflow");
+        ms_fail(s, "internal", false, "Could not send your approval because the request is too long. Start a new session and try again.");
         return false;
     }
     /* The ids above come from the host frame; a quote inside one would break
      * framing, so refuse rather than emit a forged field. */
     if (strchr(aid, '"') || strchr(choice, '"') || strchr(psid, '"')) {
-        ms_fail(s, "invalidParams", false, "approval identity is unusable");
+        ms_fail(s, "invalidParams", false, "Could not safely identify this approval request. Start a new session and try again.");
         return false;
     }
     return ms_send_raw(s, frame);

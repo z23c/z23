@@ -20,7 +20,7 @@ static bool render(uint8_t lane, struct zcode_lane_view_result_v1 *out)
                        "FRONTIER -> CANDIDATE -> PROVEN");
         (void)snprintf(
             out->capability, sizeof(out->capability), "%s",
-            "signed admission, proof-readiness, and human-acceptance lanes are available");
+            "Track your app from signed source, through build and test readiness, to human acceptance.");
         (void)snprintf(
             out->next_action, sizeof(out->next_action), "%s",
             "zcode package dev lane --input='{\"workspace\":\"<path>\",\"source_root\":\"<64hex>\",\"datadir\":\"/tmp/zclassic23-lane\"}'");
@@ -30,7 +30,7 @@ static bool render(uint8_t lane, struct zcode_lane_view_result_v1 *out)
                        "FRONTIER");
         (void)snprintf(
             out->capability, sizeof(out->capability), "%s",
-            "the exact candidate source is admitted to the signed frontier");
+            "This exact source has been signed and admitted for review. Continue to build and test checks.");
         (void)snprintf(out->next_action, sizeof(out->next_action), "%s",
                        "zcode accept --input='<action_id and lane CANDIDATE>'");
         break;
@@ -39,7 +39,7 @@ static bool render(uint8_t lane, struct zcode_lane_view_result_v1 *out)
                        "CANDIDATE");
         (void)snprintf(
             out->capability, sizeof(out->capability), "%s",
-            "compile and task-required tests are ready; this is not human acceptance");
+            "Build and required test checks are ready. Human acceptance is still needed; review the work next.");
         (void)snprintf(out->next_action, sizeof(out->next_action), "%s",
                        "zcode work accept --input='{\"work\":\"latest\"}'");
         break;
