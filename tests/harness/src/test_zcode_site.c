@@ -1113,6 +1113,57 @@ static int t_download_slices(const char *dd)
 
 /* ══ 4. HTML escaping ════════════════════════════════════════════════ */
 
+static int t_polished_pages(void)
+{
+    int failures = 0;
+    size_t n = zcode_view_develop(g_resp, ZS_RESP_CAP - 1);
+    g_resp[n] = '\0';
+    const char *r = (const char *)g_resp;
+    ZS_CHECK("polished developer workflow renders complete HTML",
+             n > 0 && zs_length_describes_body(r) &&
+             strstr(r, "Build, prove, publish") && strstr(r, "<ol>") &&
+             strstr(r, "</ol>") && strstr(r, "</main>") &&
+             strstr(r, "&quot;workspace&quot;") &&
+             !strstr(r, "<script>"));
+    return failures;
+}
+
+static int t_polished_indexes(void)
+{
+    int failures = 0;
+    size_t n = zcode_view_leaderboard_index(g_resp, ZS_RESP_CAP - 1);
+    g_resp[n] = '\0';
+    ZS_CHECK("polished rankings retain period navigation",
+             n > 0 && zs_length_describes_body((const char *)g_resp) &&
+             strstr((const char *)g_resp, "Recognize useful work") &&
+             strstr((const char *)g_resp, "/zcode/leaderboard/all"));
+    n = zcode_view_badges(NULL, 0, 0, false, 0, false,
+                           g_resp, ZS_RESP_CAP - 1);
+    g_resp[n] = '\0';
+    ZS_CHECK("polished badges have a complete actionable empty state",
+             n > 0 && zs_length_describes_body((const char *)g_resp) &&
+             strstr((const char *)g_resp, "No badges earned yet.") &&
+             strstr((const char *)g_resp, "Start building") &&
+             strstr((const char *)g_resp, "</main>"));
+    return failures;
+}
+
+static int t_search_attribute_escaping(void)
+{
+    int failures = 0;
+    const char *hostile = "\"><script>alert('x')</script>&";
+    size_t n = zcode_view_packages(NULL, 0, 0, 0, hostile,
+                             g_resp, ZS_RESP_CAP - 1);
+    g_resp[n] = '\0';
+    ZS_CHECK("package search escapes markup and attribute delimiters",
+             n > 0 && zs_length_describes_body((const char *)g_resp) &&
+             strstr((const char *)g_resp, "&lt;script&gt;") &&
+             strstr((const char *)g_resp, "&quot;") &&
+             strstr((const char *)g_resp, "&amp;") &&
+             !strstr((const char *)g_resp, "<script>alert"));
+    return failures;
+}
+
 static int t_escaping(const char *dd)
 {
     int failures = 0;
@@ -1385,6 +1436,9 @@ int test_zcode_site(void)
     char root_hex[65] = "", lic[96] = "";
     failures += t_index_showcase();
     failures += t_development_public();
+    failures += t_polished_pages();
+    failures += t_polished_indexes();
+    failures += t_search_attribute_escaping();
     failures += t_routes_and_agreement(dd);
     /* Re-derive the fixture root/license for the download + swarm tests
      * (the agreement test committed exactly one package: alice/demo). */
