@@ -137,7 +137,7 @@ struct zcl_result service_state_restore_from_progress_store(void)
     if (!db) {
         LOG_WARN("service_state",
                  "[service_state] restore: progress.kv unavailable");
-        return ZCL_ERR(-5, "restore: progress.kv unavailable");
+        return ZCL_ERR(-5, "Could not restore the saved service status: the progress database is unavailable. Check earlier database errors in the log.");
     }
 
     int32_t id = SERVICE_STATE_BOOT;
@@ -150,8 +150,8 @@ struct zcl_result service_state_restore_from_progress_store(void)
     if (!got || !found || n != sizeof(id)) {
         /* Expected on first boot / fresh datadir — not a hard error, but no
          * record was applied, so this is a non-ok (informational) result. */
-        return ZCL_ERR(-7, "restore: no persisted service_state record "
-                           "(fresh datadir / first boot)");
+        return ZCL_ERR(-7, "No saved service status could be read. "
+                           "This is expected on the first start or with a new data folder.");
     }
     if ((int)id < 0 || (int)id >= SERVICE_STATE__COUNT) {
         LOG_WARN("service_state",

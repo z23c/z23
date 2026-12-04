@@ -285,7 +285,7 @@ struct zcl_result snapsync_build_request_pow(const uint8_t peer_ip[16],
     memset(pow, 0, sizeof(*pow));
     sha3_256(peer_ip, 16, peer_id);
     if (!fast_sync_solve_pow(peer_id, pow))
-        return ZCL_ERR(-2, "build_request_pow: fast_sync_solve_pow failed");
+        return ZCL_ERR(-2, "Could not prepare the snapshot download request. Try again.");
     return ZCL_OK;
 }
 

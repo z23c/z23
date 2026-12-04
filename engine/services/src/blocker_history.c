@@ -93,8 +93,8 @@ static void bh_bridge_observer(enum event_type type, uint32_t peer_id,
 
     if (event_log_append(log, EV_OPERATOR_ALERT, buf, len) == UINT64_MAX)
         LOG_WARN("blocker_history",
-                 "[blocker_history] durable bridge append failed — "
-                 "an operator page did not reach the durable history");
+                 "[blocker_history] Could not save an alert to history. "
+                 "Check the current alerts and available disk space.");
 }
 
 void blocker_history_bridge_register(void)
