@@ -36,7 +36,8 @@ static int os_rng(void *ctx, uint8_t *buf, size_t n)
 static int write_line(const char *s)
 {
     if (puts(s) == EOF) {
-        fprintf(stderr, "zuuid: write error\n");
+        fprintf(stderr, "zuuid: write error; could not write the UUID. "
+                        "Check the output file, available disk space, or receiving program.\n");
         return 1;
     }
     return 0;
@@ -45,7 +46,8 @@ static int write_line(const char *s)
 static int finish_output(void)
 {
     if (fflush(stdout) != 0 || ferror(stdout)) {
-        fprintf(stderr, "zuuid: write error\n");
+        fprintf(stderr, "zuuid: write error; could not finish saving the UUID output. "
+                        "Check the output file, available disk space, or receiving program.\n");
         return 1;
     }
     return 0;

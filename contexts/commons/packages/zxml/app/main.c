@@ -28,7 +28,8 @@ static const struct {
 
 static int finish_output(void) {
   if (fflush(stdout) != 0 || ferror(stdout)) {
-    fputs("zxml: output write failed\n", stderr);
+    fputs("zxml: output write failed; could not finish saving the feed. "
+          "Check the output file, available disk space, or receiving program.\n", stderr);
     return 1;
   }
   return 0;

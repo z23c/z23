@@ -10,7 +10,8 @@
 
 static int finish_output(void) {
   if (fflush(stdout) == EOF || ferror(stdout)) {
-    fprintf(stderr, "zhash: error writing stdout\n");
+    fprintf(stderr, "zhash: error writing stdout; could not finish saving the hash. "
+                    "Check the output file, available disk space, or receiving program.\n");
     return 1;
   }
   return 0;
