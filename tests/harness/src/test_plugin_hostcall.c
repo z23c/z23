@@ -504,10 +504,62 @@ static int pht_case_wire(void)
     return failures;
 }
 
+static int pht_case_header_overlap(void)
+{
+    int failures = 0;
+    TEST_CASE("encoding preserves payload overlapping the output header") {
+        uint8_t bytes[64], expected[64];
+        static const uint8_t payload[] = "overlapping payload";
+        struct plugin_hostcall_frame frame = {
+            PLUGIN_HOSTCALL_KIND_REQUEST, 0x12345678, PLUGIN_HOSTCALL_M_LOG_WRITE,
+            payload, sizeof payload
+        };
+        size_t want = 0, written = 0;
+        ASSERT_EQ(plugin_hostcall_encode(&frame, expected, sizeof expected, &want), PLUGIN_HOSTCALL_OK);
+        for (size_t offset = 0; offset <= PLUGIN_HOSTCALL_HEADER_BYTES + 1; offset++) {
+            memcpy(bytes + offset, payload, sizeof payload);
+            frame.payload = bytes + offset;
+            ASSERT_EQ(plugin_hostcall_encode(&frame, bytes, sizeof bytes, &written), PLUGIN_HOSTCALL_OK);
+            ASSERT_EQ(written, want);
+            ASSERT_EQ(memcmp(bytes, expected, want), 0);
+        }
+    } TEST_END
+    return failures;
+}
+
+static int pht_case_null_payload(void)
+{
+    int failures = 0;
+    TEST_CASE("dispatch rejects a missing nonempty payload before the handler") {
+        struct plugin_hostcall_handlers handlers;
+        struct pht_fake fake;
+        pht_handlers(&handlers, &fake);
+        struct plugin_hostcall_frame request = {
+            PLUGIN_HOSTCALL_KIND_REQUEST, 7, PLUGIN_HOSTCALL_M_LOG_WRITE, NULL, 2
+        };
+        uint8_t reply[64];
+        memset(reply, 0xa5, sizeof reply);
+        size_t written = 99;
+        ASSERT_EQ(plugin_hostcall_dispatch(&request, 0, &handlers, reply, sizeof reply, &written),
+                  PLUGIN_HOSTCALL_ERR_ARGUMENT);
+        ASSERT_EQ(written, 0u);
+        ASSERT_EQ(fake.calls[PLUGIN_HOSTCALL_M_LOG_WRITE], 0u);
+        ASSERT_EQ(reply[0], 0xa5);
+        request.code = PLUGIN_HOSTCALL_M_CHAIN_TIP;
+        request.payload_len = 0;
+        ASSERT_EQ(plugin_hostcall_dispatch(&request, PHT_ALL, &handlers, reply, sizeof reply, &written),
+                  PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(fake.calls[PLUGIN_HOSTCALL_M_CHAIN_TIP], 1u);
+    } TEST_END
+    return failures;
+}
+
 int test_plugin_hostcall(void)
 {
     int failures = 0;
     printf("\n=== Plugin host-call tests ===\n");
+    failures += pht_case_header_overlap();
+    failures += pht_case_null_payload();
     failures += pht_case_table();
     failures += pht_case_wire();
     failures += pht_case_status_text();

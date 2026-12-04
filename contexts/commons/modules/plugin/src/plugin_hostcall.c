@@ -129,6 +129,9 @@ const struct plugin_hostcall_method_info *plugin_hostcall_method_at(size_t index
     size_t total = PLUGIN_HOSTCALL_HEADER_BYTES + frame->payload_len;
     if (out_cap < total)
         return PLUGIN_HOSTCALL_ERR_BUFFER;
+    /* Preserve payload bytes that overlap the header before writing it. */
+    if (frame->payload_len > 0)
+        memmove(out + PLUGIN_HOSTCALL_HEADER_BYTES, frame->payload, frame->payload_len);
     zcl_write_u32_be(out, (uint32_t)(PLUGIN_HOSTCALL_BODY_FIXED + frame->payload_len));
     out[4] = PLUGIN_HOSTCALL_VERSION;
     out[5] = frame->kind;
@@ -136,8 +139,6 @@ const struct plugin_hostcall_method_info *plugin_hostcall_method_at(size_t index
     uint8_t code_be[4];
     zcl_write_u32_be(code_be, frame->code);
     memcpy(out + 10, code_be + 2, 2);
-    if (frame->payload_len > 0)
-        memmove(out + PLUGIN_HOSTCALL_HEADER_BYTES, frame->payload, frame->payload_len);
     *written = total;
     return PLUGIN_HOSTCALL_OK;
 }
@@ -203,6 +204,22 @@ static enum plugin_hostcall_status gate(const struct plugin_hostcall_method_info
     return PLUGIN_HOSTCALL_OK;
 }
 
+static enum plugin_hostcall_status request_shape(const struct plugin_hostcall_frame *request)
+{
+    if (request->kind != PLUGIN_HOSTCALL_KIND_REQUEST)
+        return PLUGIN_HOSTCALL_ERR_KIND;
+    if (request->payload == nullptr && request->payload_len != 0)
+        return PLUGIN_HOSTCALL_ERR_ARGUMENT;
+    return PLUGIN_HOSTCALL_OK;
+}
+
+static bool dispatch_buffers_valid(const struct plugin_hostcall_frame *request,
+                                  const struct plugin_hostcall_handlers *handlers,
+                                  const uint8_t *reply, const size_t *reply_len)
+{
+    return request != nullptr && handlers != nullptr && reply != nullptr && reply_len != nullptr;
+}
+
 [[nodiscard]] enum plugin_hostcall_status plugin_hostcall_dispatch(
     const struct plugin_hostcall_frame *request, uint32_t granted,
     const struct plugin_hostcall_handlers *handlers, uint8_t *reply,
@@ -210,10 +227,11 @@ static enum plugin_hostcall_status gate(const struct plugin_hostcall_method_info
 {
     if (reply_len != nullptr)
         *reply_len = 0;
-    if (request == nullptr || handlers == nullptr || reply == nullptr || reply_len == nullptr)
+    if (!dispatch_buffers_valid(request, handlers, reply, reply_len))
         return PLUGIN_HOSTCALL_ERR_ARGUMENT;
-    if (request->kind != PLUGIN_HOSTCALL_KIND_REQUEST)
-        return PLUGIN_HOSTCALL_ERR_KIND;
+    enum plugin_hostcall_status shape = request_shape(request);
+    if (shape != PLUGIN_HOSTCALL_OK)
+        return shape;
     const struct plugin_hostcall_method_info *m = plugin_hostcall_method_by_id(request->code);
     enum plugin_hostcall_status s = m == nullptr ? PLUGIN_HOSTCALL_ERR_METHOD
                                                  : gate(m, request->payload_len, granted);
