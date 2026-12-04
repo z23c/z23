@@ -109,8 +109,9 @@ bool db_progress_add(sqlite3 *db, int ops, db_progress_fn fn, void *arg)
     if (added)
         progress_retune(db);
     else
-        LOG_ERROR("db", "db progress: client table full (%d), handler not "
-                  "installed", DB_PROGRESS_MAX_CLIENTS);
+        LOG_ERROR("db", "Database progress monitoring is at capacity (%d); "
+                  "this operation cannot report progress. Try again after "
+                  "other database operations finish.", DB_PROGRESS_MAX_CLIENTS);
     pthread_mutex_unlock(&g_edit_mutex);
     return added;
 }

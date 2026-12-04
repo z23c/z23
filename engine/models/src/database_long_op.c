@@ -104,8 +104,9 @@ void db_long_op_note_deadline(const char *op, int64_t elapsed_ms)
     struct blocker_record r;
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "node.db maintenance op '%s' has run %lld ms (> %d ms deadline); "
-             "connection is busy — status is served from the in-memory snapshot",
+             "Database maintenance '%s' is taking longer than expected "
+             "(%lld ms; expected within %d ms). Please wait; status shows "
+             "the last available snapshot while maintenance continues.",
              op ? op : "long_op", (long long)elapsed_ms,
              ZCL_DB_LONG_OP_DEADLINE_MS);
     if (!blocker_init(&r, ZCL_DB_LONG_OP_BLOCKER_ID, "db.maintenance",

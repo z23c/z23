@@ -74,7 +74,8 @@ enum board_quota fleet_board_key_quota(struct node_db *ndb,
     int64_t since = now - (int64_t)FLEET_BOARD_PUBLIC_QUOTA_WINDOW_SECONDS;
     if (!fleet_board_key_count(ndb, post->host_pubkey, post->scope, wiki,
                                since, &windowed)) {
-        LOG_WARN("fleet.board", "key quota window aggregate failed");
+        LOG_WARN("fleet.board", "Cannot check this author's recent board "
+                 "posting activity. Please try posting again shortly.");
         return BOARD_QUOTA_ERROR;
     }
     if (windowed >= window_max)
@@ -84,7 +85,8 @@ enum board_quota fleet_board_key_quota(struct node_db *ndb,
     int64_t resident = 0;
     if (!fleet_board_key_count(ndb, post->host_pubkey, post->scope, false,
                                -1, &resident)) {
-        LOG_WARN("fleet.board", "key quota resident aggregate failed");
+        LOG_WARN("fleet.board", "Cannot check how many board posts are stored "
+                 "for this author. Please try posting again shortly.");
         return BOARD_QUOTA_ERROR;
     }
     return resident >= FLEET_BOARD_PUBLIC_QUOTA_STORED_MAX
