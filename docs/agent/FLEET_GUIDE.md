@@ -2,6 +2,12 @@
 
 # Fleet guide: joining, mail, wiki and gateway
 
+Connect the machines you control as a fleet in Z23's Personal Compute
+Network. This pre-v1 guide covers enrollment, coordination, and
+[running specific build and test jobs on authorized peers](#7-share-development-compute-with-any-ai-client).
+Automatic balancing across your devices for builds, tests and AI runs is a
+product goal.
+
 **Router.** Read [AGENTS.md](../../AGENTS.md) (the contract), then
 [THE_Z23_WAY.md](../THE_Z23_WAY.md) (the one loop: lane, brief, verify,
 review, land), then [DEVELOPING.md](../dev/DEVELOPING.md) one section at a

@@ -2,10 +2,14 @@
 
 # Install Z23 for apps
 
-Sky Combat is a flight game included in app-capable Z23 releases. On Linux
-x86_64-v3 with glibc 2.38 or newer, use the pinned installer and release below.
-This installs apps without a node service. The two SHA-256 values below are
-recorded here; check them against a trusted copy of this guide before use.
+Try the app workflow in Z23's pre-v1 Personal Compute Network on one machine.
+Install and run Sky Combat, then use My Apps to make a copy you can build,
+keep and share. The app-only installation runs without a node service.
+<!-- claim: symbol-present BOOTSTRAP_APPS tools/install/z23_bootstrap.c # explicit app-only installation -->
+
+On Linux x86_64-v3 with glibc 2.38 or newer, use the pinned installer and
+release below. Check both SHA-256 values against a trusted copy of this guide
+before use.
 
 ```sh
 (

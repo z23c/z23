@@ -2,10 +2,11 @@
 
 # Joining a computer to a fleet
 
-This is the page an owner points an AI agent at when they want a new
-computer added to their fleet. It contains no hostnames, no addresses and
-no ports: everything specific to a particular fleet arrives in the token
-the owner pastes.
+Use this guide to enroll a computer you control in your fleet, the group of
+machines you manage in Z23's pre-v1 Personal Compute Network. You can hand
+the guide to your AI assistant on the new computer. You carry the invite and
+receipt yourself and decide which machine to admit. Configure connectivity
+and any job access separately in the [fleet guide](FLEET_GUIDE.md).
 
 ## Check your setup
 

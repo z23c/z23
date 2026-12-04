@@ -1,10 +1,12 @@
 # The one-file lab
 
-`z23 lab` compiles one C23 file, runs it confined, and returns what happened as
-one JSON receipt: compiler diagnostics parsed to line and column, exit code or
-signal, stdout, stderr, sanitizer findings, and the confinement that was
-applied. An agent writes a single `.c` file and gets ground truth in tens of
-milliseconds, with no repository, test group or build tree.
+Build, test and run one C23 file locally with `z23 lab`, part of Z23's
+pre-v1 Personal Compute Network. You or your AI assistant can try a small
+change on the Linux host running the lab, without a repository or build tree.
+The lab runs the program under confinement and returns one JSON receipt with
+compiler diagnostics by line and column, exit code or signal, stdout, stderr,
+sanitizer findings, and the confinement applied.
+<!-- claim: symbol-present lab.run engine/composition/commands/lab.def # confined one-file build and run with a receipt -->
 
 Why: [the historical flash unit record](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/agent/FLASH_UNIT.md) records agents finishing 0 of
 10 multi-file tasks and 2 of 2 single-file tasks with a pinned test. The lab

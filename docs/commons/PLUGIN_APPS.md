@@ -2,7 +2,15 @@
 
 # Plan: every z23 app becomes a plugin
 
-Owner directive (2026-10-20): every z23 app and feature becomes a plugin, and z23 is a platform on which many kinds of things can be built. This page tracks the remaining plugin work alongside capabilities already shipped. The mechanics are in [`dev/PLUGINS.md`](../dev/PLUGINS.md).
+Try, change and share a C23 app with Z23's pre-v1 Personal Compute Network.
+Start with Sky Combat. Build your own copy, choose the version you keep, and
+share that version when you're ready. C23 Commons provides the foundation
+for sharing source packages.
+
+The October 20, 2026 owner directive sets the direction for making Z23 apps
+and features available through plugins. This guide covers what works today
+and the host APIs that still need work. See [`dev/PLUGINS.md`](../dev/PLUGINS.md)
+for the plugin mechanics.
 
 ## Try, change and share an app
 

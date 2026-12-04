@@ -27,9 +27,18 @@ in [AGENTS.md](../AGENTS.md).
 
 ## What Z23 is
 
-[`../AGENTS.md`](../AGENTS.md) names the product. North Star: software made
-for you, not imposed on you, with exact source identity and independent
-reproduction. This page is the one loop: lane, brief, verify, review, land.
+**Z23 — Your Personal Compute Network**
+
+Connect • Share • Build • Run · Free · Open Source · C23 Native
+
+Z23 is pre-v1. The goal is to pool and balance CPU across your PCs, Macs,
+laptops, servers, mini PCs and phones for faster builds, tests and AI runs,
+with your code, data and decisions under your control. The foundation is a
+sovereign ZClassic full node and C23 Commons. See the project contract in
+[`../AGENTS.md`](../AGENTS.md).
+
+Develop Z23 in a loop that binds each change to its exact source and lets
+someone else verify it. Get a lane, brief, verify, review and land.
 
 ## Ambition
 
