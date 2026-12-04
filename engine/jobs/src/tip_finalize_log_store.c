@@ -217,7 +217,9 @@ bool log_insert(sqlite3 *db, int height, const char *status, bool ok,
         "VALUES (?,?,?,?,?,?,?,?,?,?)",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
-        LOG_WARN("tip_finalize", "[tip_finalize] prepare insert failed: %s", sqlite3_errmsg(db));
+        LOG_WARN("tip_finalize", "[tip_finalize] prepare insert failed: %s; "
+                 "cannot prepare the finalized block record; check the "
+                 "database error above before retrying", sqlite3_errmsg(db));
         return false;
     }
 
@@ -243,7 +245,9 @@ bool log_insert(sqlite3 *db, int height, const char *status, bool ok,
     rc = sqlite3_step(stmt);  // raw-sql-ok:progress-kv-kernel-store
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
-        LOG_WARN("tip_finalize", "[tip_finalize] insert height=%d rc=%d", height, rc);
+        LOG_WARN("tip_finalize", "[tip_finalize] insert height=%d rc=%d; "
+                 "cannot save the finalized block record; check database "
+                 "write access and free disk space before retrying", height, rc);
         return false;
     }
     return true;

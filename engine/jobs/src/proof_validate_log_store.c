@@ -25,7 +25,9 @@ static bool add_column_if_missing(sqlite3 *db, const char *sql,
         strstr(error, "duplicate column name") != NULL;
     if (!duplicate)
         LOG_WARN("proof_validate",
-                 "[proof_validate] %s migration failed: %s", column,
+                 "[proof_validate] %s migration failed: %s; "
+                 "cannot update the proof validation record format; check "
+                 "database write access and the error above before retrying", column,
                  error ? error : "(no message)");
     if (error) sqlite3_free(error);
     return duplicate;

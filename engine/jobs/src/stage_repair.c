@@ -34,7 +34,9 @@ static bool tip_finalize_served_floor_unlocked(sqlite3 *db, int *out)
         if (msg && strstr(msg, "no such table") != NULL)
             return true;
         LOG_WARN("stage_repair",
-                 "[stage_repair] served floor prepare failed: %s",
+                 "[stage_repair] served floor prepare failed: %s; "
+                 "cannot read the finalized block height; check the database "
+                 "error above before retrying recovery",
                  msg ? msg : "(no message)");
         return false;
     }
@@ -44,7 +46,9 @@ static bool tip_finalize_served_floor_unlocked(sqlite3 *db, int *out)
         *out = sqlite3_column_int(st, 0);
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("stage_repair",
-                 "[stage_repair] served floor step failed: %s",
+                 "[stage_repair] served floor step failed: %s; "
+                 "cannot read the finalized block height; check the database "
+                 "error above before retrying recovery",
                  sqlite3_errmsg(db));
         sqlite3_finalize(st);
         return false;
@@ -62,7 +66,9 @@ static bool clamp_tip_finalize_cursor_txn_unlocked(sqlite3 *db, int floor)
     char *err = NULL;
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &err) != SQLITE_OK) {
         LOG_WARN("stage_repair",
-                 "[stage_repair] tip_finalize clamp BEGIN failed: %s",
+                 "[stage_repair] tip_finalize clamp BEGIN failed: %s; "
+                 "cannot start the finalization progress repair; check for "
+                 "database lock contention or storage errors before retrying",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
@@ -73,7 +79,9 @@ static bool clamp_tip_finalize_cursor_txn_unlocked(sqlite3 *db, int floor)
     }
     if (sqlite3_exec(db, "COMMIT", NULL, NULL, &err) != SQLITE_OK) {
         LOG_WARN("stage_repair",
-                 "[stage_repair] tip_finalize clamp COMMIT failed: %s",
+                 "[stage_repair] tip_finalize clamp COMMIT failed: %s; "
+                 "cannot save the finalization progress repair; check free "
+                 "disk space and the database error above before retrying",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
