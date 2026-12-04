@@ -63,7 +63,7 @@ bool db_store_blob_find(struct node_db *ndb,
     sqlite3_stmt *s = NULL;
 
     if (!ndb || !ndb->open || !content_hash || !out)
-        LOG_FAIL("store_blob", "find: bad args");
+        LOG_FAIL("store_blob", "Cannot read the stored file. Provide an open database, a content hash, and an output record.");
     memset(out, 0, sizeof(*out));
 
     AR_PREPARE_BOOL(ndb, s,
@@ -90,13 +90,13 @@ bool db_store_blob_find(struct node_db *ndb,
     const void *bdata = sqlite3_column_blob(s, 4);
     if (blen <= 0 || !bdata) {
         AR_FINALIZE(s);
-        LOG_FAIL("store_blob", "find: empty data column");
+        LOG_FAIL("store_blob", "The stored file has no readable data. Fetch another copy from its source.");
     }
 
     uint8_t *buf = zcl_malloc((size_t)blen, "store_blob");
     if (!buf) {
         AR_FINALIZE(s);
-        LOG_FAIL("store_blob", "find: alloc %d bytes failed", blen);
+        LOG_FAIL("store_blob", "Not enough memory to read the stored file (%d bytes). Free some memory and try again.", blen);
     }
     memcpy(buf, bdata, (size_t)blen);
     AR_FINALIZE(s);
@@ -109,7 +109,7 @@ bool db_store_blob_find(struct node_db *ndb,
     zcl_sha3_256(out->data, out->data_len, check);
     if (memcmp(check, content_hash, STORE_BLOB_HASH_LEN) != 0) {
         db_store_blob_free(out);
-        LOG_FAIL("store_blob", "find: content hash mismatch (corruption)");
+        LOG_FAIL("store_blob", "The stored file does not match its content hash and cannot be used. Fetch another copy from its source.");
     }
 
     return true;

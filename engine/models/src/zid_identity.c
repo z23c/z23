@@ -160,10 +160,10 @@ bool db_zid_identity_find_by_name(struct node_db *ndb, const char *name,
                                   struct zid_identity *out)
 {
     if (!ndb || !ndb->open)
-        LOG_FAIL("zid_identity", "db_zid_identity_find_by_name: db not open");
+        LOG_FAIL("zid_identity", "Cannot look up this identity by name. Open the identity database and try again.");
     if (!name || !name[0] || !out)
         LOG_FAIL("zid_identity",
-                 "db_zid_identity_find_by_name: null/empty arg (out=%p)",
+                 "Cannot look up this identity. Provide a nonempty name and an output record (out=%p).",
                  (void *)out);
 
     sqlite3_stmt *s = NULL;

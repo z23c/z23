@@ -351,11 +351,11 @@ bool db_file_offer_set_review_state(struct node_db *ndb,
                                     const char *review_state)
 {
     if (!ndb || !ndb->open)
-        LOG_FAIL("market", "db_file_offer_set_review_state: db not open");
+        LOG_FAIL("market", "Cannot update the file offer's review state. Open the database and try again.");
     if (!offer_id)
-        LOG_FAIL("market", "db_file_offer_set_review_state: offer_id NULL");
+        LOG_FAIL("market", "Cannot update the review state without a file offer ID. Select a file offer and try again.");
     if (!review_state || !review_state[0])
-        LOG_FAIL("market", "db_file_offer_set_review_state: state empty");
+        LOG_FAIL("market", "The review state is empty. Provide a review state for this file offer and try again.");
 
     sqlite3_stmt *s = NULL;
     AR_EXEC_CHANGED_BOOL(ndb, s,
