@@ -21,7 +21,9 @@ bool psc_prod_block_provider(uint32_t height, struct block *blk, void *user)
 {
     struct psc_prod_source *src = user;
     if (!blk || !src || !src->ms) {
-        LOG_WARN("psc", "[psc] prod provider: NULL blk/src/ms at height=%u",
+        LOG_WARN("psc", "[psc] prod provider: NULL blk/src/ms at height=%u; "
+                 "the block reader is not ready. Check node initialization "
+                 "before retrying the state audit.",
                  height);
         return false;
     }
@@ -29,14 +31,18 @@ bool psc_prod_block_provider(uint32_t height, struct block *blk, void *user)
     struct block_index *bi = active_chain_at(&src->ms->chain_active, (int)height);
     if (!bi || !bi->phashBlock ||
         !(block_index_status_load(bi) & BLOCK_HAVE_DATA)) {
-        LOG_WARN("psc", "[psc] prod provider: no have-data block at height=%u",
+        LOG_WARN("psc", "[psc] prod provider: no have-data block at height=%u; "
+                 "the audit needs a locally available block. Let block "
+                 "synchronization finish before retrying the audit.",
                  height);
         return false;
     }
 
     const char *dir = src->datadir ? src->datadir : "";
     if (!read_block_from_disk_index_pread(blk, bi, dir)) {
-        LOG_WARN("psc", "[psc] prod provider: pread failed at height=%u", height);
+        LOG_WARN("psc", "[psc] prod provider: pread failed at height=%u; "
+                 "the audit could not read the block file. Check data-directory "
+                 "access and storage errors before retrying.", height);
         return false;
     }
     return true;

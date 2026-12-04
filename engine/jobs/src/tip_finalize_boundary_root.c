@@ -67,7 +67,9 @@ static void boundary_persist_bound(sqlite3 *db, const struct block_index *bi,
     }
     if (!coins_kv_boundary_record_set_in_tx(db, bi->nHeight,
                                             bi->phashBlock->data, root))
-        LOG_WARN("tip_finalize", "bound coin root persist failed h=%d",
+        LOG_WARN("tip_finalize", "bound coin root persist failed h=%d; "
+                 "the block-bound coin summary could not be saved. Check "
+                 "database write access, free disk space and nearby storage errors.",
                  bi->nHeight);
 }
 

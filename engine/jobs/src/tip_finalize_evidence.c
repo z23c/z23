@@ -185,7 +185,9 @@ static void tip_finalize_trusted_mismatch_report(int height,
     LOG_WARN("tip_finalize",
              "trusted anchor metadata mismatch h=%d "
              "trusted_found=%d trusted_height=%d hash_match=%d "
-             "repeats=%llu",
+             "repeats=%llu; the finalized anchor and trusted-base metadata "
+             "do not agree. Check the trusted-base height and hash in node "
+             "diagnostics before attempting recovery.",
              height, trusted_found ? 1 : 0, trusted_height,
              hash_match ? 1 : 0, (unsigned long long)repeats);
 }
