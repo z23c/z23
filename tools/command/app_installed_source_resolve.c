@@ -626,6 +626,6 @@ enum app_installed_source_status app_installed_source_select(const char *app,
     return APP_INSTALLED_SOURCE_UNSELECTED;
 #endif
     app_installed_source_free(out);
-    (void)app_installed_source_message(why, cap, "Installed source selection refused");
+    (void)app_installed_source_message(why, cap, "Could not verify the installed source. Reinstall the app from a trusted release and try again.");
     return APP_INSTALLED_SOURCE_REFUSED;
 }

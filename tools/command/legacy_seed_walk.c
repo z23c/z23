@@ -158,13 +158,13 @@ static enum lseed_refusal lseed_walk_one(int dirfd, const char *rel,
         (int)sizeof(child))
         return lseed_note_refuse(why, cap, "path too long", rel, LSEED_BAD_INPUT);
     if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
-        return lseed_note_refuse(why, cap, "stat failed", child, LSEED_COPY_FAILED);
+        return lseed_note_refuse(why, cap, "Could not read file details; check that the source still exists and is accessible", child, LSEED_COPY_FAILED);
     enum lseed_refusal rc = lseed_take_entry(t, dirfd, child, name, &st, why, cap);
     if (rc != LSEED_OK || !S_ISDIR(st.st_mode))
         return rc;
     int sub = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sub < 0)
-        return lseed_note_refuse(why, cap, "open dir failed", child,
+        return lseed_note_refuse(why, cap, "Could not safely open this source folder; check access permissions and symbolic links", child,
                            LSEED_SYMLINK_IN_TREE);
     rc = lseed_walk_dir(sub, child, t, why, cap, depth + 1);
     close(sub);

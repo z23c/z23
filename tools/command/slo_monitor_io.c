@@ -169,7 +169,7 @@ static char *legacy_raw(const struct slo_instance *at, const char *method)
     if (!legacy_rpc_call_with_timeout("127.0.0.1", at->rpcport, user, pass,
                                       body, (uint32_t)rpc_ms(), &resp, err,
                                       sizeof(err)))
-        return strdup(err[0] ? err : "legacy rpc call failed");
+        return strdup(err[0] ? err : "Could not contact the legacy node. Check that it is running and its RPC connection settings are correct.");
     const char *payload = legacy_rpc_http_body(resp);
     char *out = strdup(payload ? payload : resp);
     free(resp);
