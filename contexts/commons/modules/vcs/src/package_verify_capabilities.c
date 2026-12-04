@@ -17,10 +17,13 @@
 
 #include "package_prepare_internal.h"
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
+#include "base/serialize_le.h"
 #include "json/json.h"
 #include "platform/positioned_file.h"
 #include "sha3/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/package_manifest.h"
 
 #include <dirent.h>
@@ -179,12 +182,11 @@ static bool pkgcap_read_file(const char *path, size_t max_bytes,
         }
         int64_t got = platform_positioned_file_read(
             &file, buf + len, cap - len, len);
-        if (got < 0) {
-            failed = true;
+        if (got <= 0) {
+            failed = got < 0;
             break;
         }
         len += (size_t)got;
-        if (got == 0) break;
     }
     bool overflow = len > max_bytes;
     platform_positioned_file_close(&file);
@@ -1179,4 +1181,150 @@ bool vcs_package_verify_capabilities(const struct vcs_pkgcap_options *options,
     if (!pkgcap_manifest_stage(options, out, &table, &meta)) return false;
     if (!pkgcap_sources_stage(options, out, &table, &meta)) return false;
     return pkgcap_compare(out);
+}
+
+/* Signed capability attestations authenticate an auditor's claim, not the
+ * completeness of the source scanner above. No I/O or allocation below. */
+struct pkgcap_pq_span { const void *ptr; size_t len; };
+
+/* Reject wrap before any dereference, including optional and oversized spans.
+ * Inputs are mutually disjoint too; output capacity means the FULL capacity. */
+static bool pkgcap_pq_spans(const struct pkgcap_pq_span *spans, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)spans[i].ptr;
+        if (!a || spans[i].len > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)spans[j].ptr;
+            if (a < b + spans[j].len && b < a + spans[i].len)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool pkgcap_pq_name(const char name[64])
+{
+    if (name[0] == '\0') return false;
+    size_t i = 0;
+    while (i < 64 && name[i] != '\0') {
+        if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789._/-",
+                    (unsigned char)name[i])) return false;
+        ++i;
+    }
+    if (i == 64) return false;
+    for (; i < 64; ++i)
+        if (name[i] != '\0') return false;
+    return true;
+}
+
+static bool pkgcap_pq_fields(const struct vcs_pkg_verify_caps_pq *p)
+{
+    return (p->granted_cap_mask & p->denied_cap_mask) == 0 &&
+           pkgcap_pq_name(p->package_name);
+}
+
+static void pkgcap_pq_encode(const struct vcs_pkg_verify_caps_pq *p,
+                              uint8_t wire[VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES])
+{
+    memcpy(wire, p->package_root, 32);
+    memcpy(wire + 32, p->manifest_root, 32);
+    memcpy(wire + 64, p->policy_root, 32);
+    memcpy(wire + 96, p->auditor_pk, 48);
+    zcl_write_u64_le(wire + 144, p->audited_at_unix);
+    zcl_write_u64_le(wire + 152, p->granted_cap_mask);
+    zcl_write_u64_le(wire + 160, p->denied_cap_mask);
+    zcl_write_u32_le(wire + 168, p->proof_flags);
+    memcpy(wire + 172, p->package_name, 64);
+}
+
+static void pkgcap_pq_decode(const uint8_t *wire,
+                              struct vcs_pkg_verify_caps_pq *p)
+{
+    memcpy(p->package_root, wire, 32);
+    memcpy(p->manifest_root, wire + 32, 32);
+    memcpy(p->policy_root, wire + 64, 32);
+    memcpy(p->auditor_pk, wire + 96, 48);
+    p->audited_at_unix = zcl_read_u64_le(wire + 144);
+    p->granted_cap_mask = zcl_read_u64_le(wire + 152);
+    p->denied_cap_mask = zcl_read_u64_le(wire + 160);
+    p->proof_flags = zcl_read_u32_le(wire + 168);
+    memcpy(p->package_name, wire + 172, 64);
+}
+
+bool vcs_pkg_verify_caps_pq_sign(const struct vcs_pkg_verify_caps_pq *proof,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    const struct pkgcap_pq_span spans[] = {
+        {proof, sizeof(*proof)}, {sk, sk_len},
+        {out, out_cap}, {out_len, sizeof(*out_len)}
+    };
+    /* raw-return-ok: malformed/aliased buffers must remain untouched. */
+    if (!pkgcap_pq_spans(spans, sizeof(spans) / sizeof(spans[0]))) return false;
+    *out_len = 0;
+    if (sk_len != VCS_PKG_VERIFY_CAPS_PQ_SK_BYTES ||
+        out_cap < VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES) return false;
+    /* raw-return-ok: canonical validation precedes signing and publication. */
+    if (!pkgcap_pq_fields(proof)) return false;
+    uint8_t wire[VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES] = {0};
+    pkgcap_pq_encode(proof, wire);
+    size_t sig_len = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_PKG_VERIFY_CAPS_PQ_DOMAIN, wire,
+        VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES, sk, sk_len,
+        wire + VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES,
+        VCS_PKG_VERIFY_CAPS_PQ_SIG_BYTES, &sig_len);
+    if (ok && sig_len == VCS_PKG_VERIFY_CAPS_PQ_SIG_BYTES)
+        ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PKG_VERIFY_CAPS_PQ_DOMAIN, wire,
+            VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES, proof->auditor_pk, 48,
+            wire + VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES, sig_len);
+    else
+        ok = false;
+    if (ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return ok;
+}
+
+bool vcs_pkg_verify_caps_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_auditor_pk, struct vcs_pkg_verify_caps_pq *out)
+{
+    const struct pkgcap_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {expected_auditor_pk, 48}
+    };
+    size_t count = expected_auditor_pk ? 3 : 2;
+    /* raw-return-ok: do not access wrapped, null or overlapping buffers. */
+    if (!pkgcap_pq_spans(spans, count)) return false;
+    if (wire_len != VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES) return false;
+    /* Pin check intentionally precedes expensive signature verification. */
+    if (expected_auditor_pk && memcmp(expected_auditor_pk, wire + 96, 48))
+        return false;
+    struct vcs_pkg_verify_caps_pq candidate = {0};
+    pkgcap_pq_decode(wire, &candidate);
+    bool ok = pkgcap_pq_fields(&candidate) &&
+        zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PKG_VERIFY_CAPS_PQ_DOMAIN, wire,
+            VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES, candidate.auditor_pk, 48,
+            wire + VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES,
+            VCS_PKG_VERIFY_CAPS_PQ_SIG_BYTES);
+    if (ok) *out = candidate;
+    memory_cleanse(&candidate, sizeof(candidate));
+    return ok;
+}
+
+bool vcs_pkg_verify_caps_pq_allows_mask(const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_auditor_pk, uint64_t requested_cap_mask)
+{
+    struct vcs_pkg_verify_caps_pq proof = {0};
+    bool ok = vcs_pkg_verify_caps_pq_verify(wire, wire_len,
+                                           expected_auditor_pk, &proof);
+    if (ok)
+        ok = (requested_cap_mask & proof.granted_cap_mask) == requested_cap_mask &&
+             (requested_cap_mask & proof.denied_cap_mask) == 0;
+    memory_cleanse(&proof, sizeof(proof));
+    return ok;
 }

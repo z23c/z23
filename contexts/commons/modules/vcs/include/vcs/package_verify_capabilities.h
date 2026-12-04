@@ -314,4 +314,46 @@ struct vcs_pkgcap_options {
 bool vcs_package_verify_capabilities(const struct vcs_pkgcap_options *options,
                                      struct vcs_pkgcap_report *out);
 
+/* HASH_PQ_ONLY auditor attestation. This authenticates a claim; callers still
+ * compare all three roots and enforce their own policy and freshness. An
+ * unpinned auditor is self-authenticated, not locally trusted. No algorithm
+ * negotiation: only SLH-DSA-SHAKE-192s through slhdsa_envelope. */
+#define VCS_PKG_VERIFY_CAPS_PQ_DOMAIN "z23.commons.pkg_verify_caps.pq.v1"
+#define VCS_PKG_VERIFY_CAPS_PQ_SK_BYTES 96u
+#define VCS_PKG_VERIFY_CAPS_PQ_SIG_BYTES 16224u
+#define VCS_PKG_VERIFY_CAPS_PQ_PAYLOAD_BYTES 236u
+#define VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES (236u + 16224u)
+
+struct vcs_pkg_verify_caps_pq {
+    uint8_t package_root[32];
+    uint8_t manifest_root[32];
+    uint8_t policy_root[32];
+    uint8_t auditor_pk[48];
+    uint64_t audited_at_unix;
+    uint64_t granted_cap_mask;
+    uint64_t denied_cap_mask;
+    uint32_t proof_flags;
+    char package_name[64];
+};
+
+/* Wire: fields above in order, integers little-endian, no struct padding,
+ * followed by the 16224-byte signature. Names contain 1..63 bytes from
+ * [a-z0-9._/-], then NUL and zero padding. Grant and deny masks are disjoint.
+ * All flag bits are authenticated opaque policy data, granting no authority.
+ * All supplied spans must be valid, non-wrapping and pairwise disjoint,
+ * including inputs, the FULL out_cap and out_len. NULL pin means unpinned.
+ * Failures leave outputs unchanged except sign sets *out_len=0 after span
+ * validation. Sign self-verifies before publishing any wire bytes. */
+[[nodiscard]] bool vcs_pkg_verify_caps_pq_sign(
+    const struct vcs_pkg_verify_caps_pq *proof, const uint8_t *sk, size_t sk_len,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_pkg_verify_caps_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t *expected_auditor_pk,
+    struct vcs_pkg_verify_caps_pq *out);
+/* Verifies first, then requires every requested bit granted and none denied.
+ * Even an empty request requires a valid signed envelope. */
+[[nodiscard]] bool vcs_pkg_verify_caps_pq_allows_mask(
+    const uint8_t *wire, size_t wire_len, const uint8_t *expected_auditor_pk,
+    uint64_t requested_cap_mask);
+
 #endif /* ZCL_VCS_PACKAGE_VERIFY_CAPABILITIES_H */

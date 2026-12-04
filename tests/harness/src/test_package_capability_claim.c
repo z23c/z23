@@ -27,6 +27,9 @@
 #include "test/test_core.h"
 
 #include "vcs/package_verify_capabilities.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -832,6 +835,348 @@ static int t_executable_memory_symbols(void)
     return failures;
 }
 
+/* Real SLH-DSA fixtures and adversarial buffer contracts. No standalone main
+ * belongs in this test leaf; the smoke runner lives outside the checkout. */
+union pcc_pq_buffer {
+    struct vcs_pkg_verify_caps_pq proof;
+    size_t length;
+    uint8_t bytes[VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES + 512];
+};
+
+struct pcc_pq_fixture {
+    struct vcs_pkg_verify_caps_pq proof;
+    uint8_t sk[VCS_PKG_VERIFY_CAPS_PQ_SK_BYTES];
+    uint8_t wire[VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES + 1];
+};
+
+static bool pcc_pq_filled(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; ++i)
+        if (b[i] != 0x5a) return false;
+    return true;
+}
+
+static int t_pkgcap_pq_aliases(void)
+{
+    int failures = 0;
+    /* Each union is large enough for every argument role, including keys.
+     * Exercise exact and partial overlap without undersized array casts. */
+    for (unsigned shift = 0; shift < 2; ++shift) {
+        for (unsigned i = 0; i < 4; ++i) {
+            for (unsigned j = i + 1; j < 4; ++j) {
+                union pcc_pq_buffer b[4];
+                memset(b, 0x5a, sizeof(b));
+                void *p[4] = {b[0].bytes, b[1].bytes, b[2].bytes, b[3].bytes};
+                p[j] = (uint8_t *)p[i] + shift;
+                PCC_CHECK("PQ sign pairwise aliases preserve bytes",
+                    !vcs_pkg_verify_caps_pq_sign(p[0], p[1], 96, p[2],
+                        VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES, p[3]) &&
+                    pcc_pq_filled(b, sizeof(b)));
+            }
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned j = i + 1; j < 3; ++j) {
+            union pcc_pq_buffer b[3];
+            memset(b, 0x5a, sizeof(b));
+            void *p[3] = {b[0].bytes, b[1].bytes, b[2].bytes};
+            p[j] = p[i];
+            PCC_CHECK("PQ verify pairwise aliases preserve bytes",
+                !vcs_pkg_verify_caps_pq_verify(p[0],
+                    VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES, p[1], p[2]) &&
+                pcc_pq_filled(b, sizeof(b)));
+        }
+    }
+    return failures;
+}
+
+static int t_pkgcap_pq_capacity_aliases(void)
+{
+    int failures = 0;
+    union pcc_pq_buffer b[3];
+    memset(b, 0x5a, sizeof(b));
+    /* The tail begins beyond the written wire, inside declared out_cap.
+     * Round to a size_t boundary for the length and struct argument roles. */
+    const size_t tail = (VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES + sizeof(size_t) - 1)
+                        / sizeof(size_t) * sizeof(size_t);
+    for (unsigned i = 0; i < 3; ++i) {
+        void *p[3] = {b[0].bytes, b[1].bytes, &b[0].length};
+        size_t n = 123;
+        p[2] = &n;
+        p[i] = b[2].bytes + tail;
+        PCC_CHECK("PQ full output capacity tail overlaps input or length",
+            !vcs_pkg_verify_caps_pq_sign(p[0], p[1], 96, b[2].bytes,
+                sizeof(b[2]), p[2]) && pcc_pq_filled(b, sizeof(b)) && n == 123);
+    }
+    return failures;
+}
+
+static int t_pkgcap_pq_bad_spans(void)
+{
+    int failures = 0;
+    union pcc_pq_buffer b[3];
+    memset(b, 0x5a, sizeof(b));
+    size_t n = 123;
+    for (unsigned i = 0; i < 4; ++i) {
+        void *p[4] = {b[0].bytes, b[1].bytes, b[2].bytes, &n};
+        p[i] = NULL;
+        PCC_CHECK("PQ NULL sign span",
+            !vcs_pkg_verify_caps_pq_sign(p[0], p[1], 96, p[2],
+                VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES, p[3]) && n == 123);
+        p[i] = (void *)(UINTPTR_MAX - 1u);
+        PCC_CHECK("PQ wrapped sign span",
+            !vcs_pkg_verify_caps_pq_sign(p[0], p[1], 96, p[2],
+                VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES, p[3]) && n == 123);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        void *p[3] = {b[0].bytes, b[1].bytes, b[2].bytes};
+        p[i] = (void *)(UINTPTR_MAX - 1u);
+        PCC_CHECK("PQ wrapped verify span",
+            !vcs_pkg_verify_caps_pq_verify(p[0],
+                VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES, p[1], p[2]));
+    }
+    PCC_CHECK("PQ NULL wire/output",
+        !vcs_pkg_verify_caps_pq_verify(NULL, 0, NULL, &b[0].proof) &&
+        !vcs_pkg_verify_caps_pq_verify(b[0].bytes,
+            VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES, NULL, NULL));
+    PCC_CHECK("PQ oversized spans wrap before access",
+        !vcs_pkg_verify_caps_pq_sign(&b[0].proof, b[1].bytes, SIZE_MAX,
+            b[2].bytes, sizeof(b[2]), &n) && n == 123 &&
+        !vcs_pkg_verify_caps_pq_sign(&b[0].proof, b[1].bytes, 96,
+            b[2].bytes, SIZE_MAX, &n) && n == 123 &&
+        !vcs_pkg_verify_caps_pq_verify(b[0].bytes, SIZE_MAX, NULL, &b[1].proof));
+    return failures;
+}
+
+static bool pcc_pq_fixture_open(struct pcc_pq_fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    uint8_t seed[72];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)i;
+    bool keyed = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof(seed), f->proof.auditor_pk, 48,
+        f->sk, sizeof(f->sk)) == ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof(seed));
+    if (!keyed) return false;
+    memset(f->proof.package_root, 1, 32);
+    memset(f->proof.manifest_root, 2, 32);
+    memset(f->proof.policy_root, 3, 32);
+    f->proof.audited_at_unix = UINT64_C(0x0102030405060708);
+    f->proof.granted_cap_mask = UINT64_C(0x8000000000000005);
+    f->proof.denied_cap_mask = 2;
+    f->proof.proof_flags = UINT32_C(0x87654321);
+    memset(f->proof.package_name, 'a', 63);
+    memcpy(f->proof.package_name, "z23/a-0._", 9);
+    size_t n = 123;
+    return vcs_pkg_verify_caps_pq_sign(&f->proof, f->sk, sizeof(f->sk),
+        f->wire, sizeof(f->wire), &n) && n == VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES;
+}
+
+static bool pcc_pq_same(const struct vcs_pkg_verify_caps_pq *a,
+                         const struct vcs_pkg_verify_caps_pq *b)
+{
+    return memcmp(a->package_root, b->package_root, 32) == 0 &&
+        memcmp(a->manifest_root, b->manifest_root, 32) == 0 &&
+        memcmp(a->policy_root, b->policy_root, 32) == 0 &&
+        memcmp(a->auditor_pk, b->auditor_pk, 48) == 0 &&
+        a->audited_at_unix == b->audited_at_unix &&
+        a->granted_cap_mask == b->granted_cap_mask &&
+        a->denied_cap_mask == b->denied_cap_mask &&
+        a->proof_flags == b->proof_flags &&
+        memcmp(a->package_name, b->package_name, 64) == 0;
+}
+
+static int t_pkgcap_pq_roundtrip(const struct pcc_pq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_pkg_verify_caps_pq got;
+    const size_t n = VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES;
+    PCC_CHECK("PQ pinned/unpinned 63-byte name roundtrip",
+        vcs_pkg_verify_caps_pq_verify(f->wire, n, NULL, &got) &&
+        vcs_pkg_verify_caps_pq_verify(f->wire, n, f->proof.auditor_pk, &got) &&
+        pcc_pq_same(&f->proof, &got));
+    PCC_CHECK("PQ little endian fields",
+        f->wire[144] == 8 && f->wire[151] == 1 && f->wire[152] == 5 &&
+        f->wire[159] == 128 && f->wire[160] == 2 &&
+        f->wire[168] == 0x21 && f->wire[171] == 0x87);
+    PCC_CHECK("PQ masks high bit/empty/deny/ungranted",
+        vcs_pkg_verify_caps_pq_allows_mask(f->wire, n, NULL, 0) &&
+        vcs_pkg_verify_caps_pq_allows_mask(f->wire, n, NULL,
+                                         f->proof.granted_cap_mask) &&
+        !vcs_pkg_verify_caps_pq_allows_mask(f->wire, n, NULL, 2) &&
+        !vcs_pkg_verify_caps_pq_allows_mask(f->wire, n, NULL, 8));
+    PCC_CHECK("PQ domain separation",
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.commons.pkg_verify_caps.pq.v2", f->wire, 236,
+            f->proof.auditor_pk, 48, f->wire + 236, 16224));
+    return failures;
+}
+
+static int t_pkgcap_pq_valid_aliases(const struct pcc_pq_fixture *f)
+{
+    int failures = 0;
+    const size_t n = VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES;
+    struct vcs_pkg_verify_caps_pq got;
+    memset(&got, 0x5a, sizeof(got));
+    PCC_CHECK("PQ valid wire rejects embedded auditor pin alias",
+        !vcs_pkg_verify_caps_pq_verify(f->wire, n, f->wire + 96, &got) &&
+        pcc_pq_filled(&got, sizeof(got)));
+    union pcc_pq_buffer b, saved;
+    memset(&b, 0x5a, sizeof(b));
+    memcpy(b.bytes, f->wire, n);
+    memcpy(&saved, &b, sizeof(b));
+    PCC_CHECK("PQ valid wire rejects overlapping decoded output",
+        !vcs_pkg_verify_caps_pq_verify(b.bytes, n,
+            f->proof.auditor_pk, &b.proof) && memcmp(&b, &saved, sizeof(b)) == 0);
+    memcpy(b.bytes, f->proof.auditor_pk, 48);
+    memcpy(&saved, &b, sizeof(b));
+    PCC_CHECK("PQ valid pin rejects overlapping decoded output",
+        !vcs_pkg_verify_caps_pq_verify(f->wire, n, b.bytes, &b.proof) &&
+        memcmp(&b, &saved, sizeof(b)) == 0);
+    const size_t tail = (n + sizeof(size_t) - 1) / sizeof(size_t) * sizeof(size_t);
+    PCC_CHECK("PQ valid proof rejects full capacity beyond wire alias",
+        !vcs_pkg_verify_caps_pq_sign(&f->proof, f->sk, sizeof(f->sk),
+            b.bytes, sizeof(b), (size_t *)(void *)(b.bytes + tail)) &&
+        memcmp(&b, &saved, sizeof(b)) == 0);
+    return failures;
+}
+
+static int t_pkgcap_pq_tamper(struct pcc_pq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_pkg_verify_caps_pq got;
+    memset(&got, 0x5a, sizeof(got));
+    const size_t n = VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES;
+    uint8_t wrong_pk[48];
+    memcpy(wrong_pk, f->proof.auditor_pk, 48);
+    wrong_pk[0] ^= 1;
+    PCC_CHECK("PQ wrong pin preserves output",
+        !vcs_pkg_verify_caps_pq_verify(f->wire, n, wrong_pk, &got) &&
+        pcc_pq_filled(&got, sizeof(got)));
+    static const size_t offsets[] = {
+        0, 32, 64, 96, 144, 152, 160, 168, 172, 235, 236,
+        VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES - 1
+    };
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        f->wire[offsets[i]] ^= 1;
+        PCC_CHECK("PQ every field/signature mutation fails closed",
+            !vcs_pkg_verify_caps_pq_verify(f->wire, n, NULL, &got) &&
+            pcc_pq_filled(&got, sizeof(got)) &&
+            !vcs_pkg_verify_caps_pq_allows_mask(f->wire, n, NULL, 0));
+        f->wire[offsets[i]] ^= 1;
+    }
+    static const size_t lengths[] = {
+        0, 1, 235, 236, 237, VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES - 1,
+        VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES + 1
+    };
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i)
+        PCC_CHECK("PQ truncation/extra bytes preserve output",
+            !vcs_pkg_verify_caps_pq_verify(f->wire, lengths[i], NULL, &got) &&
+            pcc_pq_filled(&got, sizeof(got)));
+    return failures;
+}
+
+static int t_pkgcap_pq_invalid_names(const struct pcc_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES];
+    memset(wire, 0x5a, sizeof(wire));
+    size_t n = 123;
+    for (unsigned i = 0; i < 6; ++i) {
+        struct vcs_pkg_verify_caps_pq bad = f->proof;
+        switch (i) {
+        case 0: memset(bad.package_name, 0, 64); break;
+        case 1: memset(bad.package_name, 'a', 64); break;
+        case 2: bad.package_name[0] = 'A'; break;
+        case 3: bad.package_name[0] = ' '; break;
+        case 4: bad.package_name[0] = (char)0xff; break;
+        default: bad.package_name[1] = 0; break;
+        }
+        n = 123;
+        PCC_CHECK("PQ noncanonical names never publish",
+            !vcs_pkg_verify_caps_pq_sign(&bad, f->sk, sizeof(f->sk),
+                wire, sizeof(wire), &n) && n == 0 &&
+            pcc_pq_filled(wire, sizeof(wire)));
+    }
+    return failures;
+}
+
+static int t_pkgcap_pq_invalid_keys_masks(const struct pcc_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES];
+    memset(wire, 0x5a, sizeof(wire));
+    size_t n = 123;
+    struct vcs_pkg_verify_caps_pq bad = f->proof;
+    bad.denied_cap_mask |= bad.granted_cap_mask;
+    PCC_CHECK("PQ grant/deny overlap never publishes",
+        !vcs_pkg_verify_caps_pq_sign(&bad, f->sk, sizeof(f->sk),
+            wire, sizeof(wire), &n) && n == 0 && pcc_pq_filled(wire, sizeof(wire)));
+    bad = f->proof;
+    bad.auditor_pk[0] ^= 1;
+    PCC_CHECK("PQ mismatched key selfverify never publishes",
+        !vcs_pkg_verify_caps_pq_sign(&bad, f->sk, sizeof(f->sk),
+            wire, sizeof(wire), &n) && n == 0 && pcc_pq_filled(wire, sizeof(wire)));
+    PCC_CHECK("PQ invalid key length/capacity never publish",
+        !vcs_pkg_verify_caps_pq_sign(&f->proof, f->sk, 95,
+            wire, sizeof(wire), &n) && n == 0 &&
+        !vcs_pkg_verify_caps_pq_sign(&f->proof, f->sk, 96,
+            wire, sizeof(wire) - 1, &n) && n == 0 &&
+        pcc_pq_filled(wire, sizeof(wire)));
+    return failures;
+}
+
+/* Correct signatures on malformed payloads must still be rejected. */
+static int t_pkgcap_pq_signed_invalid(const struct pcc_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES];
+    for (unsigned i = 0; i < 3; ++i) {
+        memcpy(wire, f->wire, sizeof(wire));
+        switch (i) {
+        case 0: wire[160] |= 1; break; /* Grant/deny overlap. */
+        case 1: wire[172] = 0; break;  /* Empty name with dirty padding. */
+        default: wire[172] = 'A'; break;
+        }
+        size_t sig_len = 0;
+        bool signed_ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PKG_VERIFY_CAPS_PQ_DOMAIN, wire, 236, f->sk, sizeof(f->sk),
+            wire + 236, 16224, &sig_len);
+        struct vcs_pkg_verify_caps_pq got;
+        memset(&got, 0x5a, sizeof(got));
+        PCC_CHECK("PQ valid signatures do not bypass canonical constraints",
+            signed_ok && sig_len == 16224 &&
+            zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                VCS_PKG_VERIFY_CAPS_PQ_DOMAIN, wire, 236,
+                f->proof.auditor_pk, 48, wire + 236, sig_len) &&
+            !vcs_pkg_verify_caps_pq_verify(wire, sizeof(wire), NULL, &got) &&
+            pcc_pq_filled(&got, sizeof(got)));
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return failures;
+}
+
+static int t_pkgcap_pq(void)
+{
+    int failures = t_pkgcap_pq_aliases();
+    failures += t_pkgcap_pq_capacity_aliases();
+    failures += t_pkgcap_pq_bad_spans();
+    struct pcc_pq_fixture f;
+    bool ready = pcc_pq_fixture_open(&f);
+    PCC_CHECK("PQ real 192s keygen and self-verified signature", ready);
+    if (ready) {
+        failures += t_pkgcap_pq_roundtrip(&f);
+        failures += t_pkgcap_pq_valid_aliases(&f);
+        failures += t_pkgcap_pq_tamper(&f);
+        failures += t_pkgcap_pq_invalid_names(&f);
+        failures += t_pkgcap_pq_invalid_keys_masks(&f);
+        failures += t_pkgcap_pq_signed_invalid(&f);
+    }
+    memory_cleanse(f.sk, sizeof(f.sk));
+    return failures;
+}
+
 int test_package_capability_claim(void)
 {
     printf("\n=== package_capability_claim: receiver-side capability "
@@ -854,6 +1199,7 @@ int test_package_capability_claim(void)
     failures += t_shipped_header_counts();
     failures += t_real_table();
     failures += t_executable_memory_symbols();
+    failures += t_pkgcap_pq();
 
     printf("package_capability_claim: %d failure(s)\n", failures);
     return failures;
