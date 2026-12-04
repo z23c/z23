@@ -13,6 +13,7 @@
 #include "services/zcode_moderation_view_service.h"
 #include "services/zcode_passport_view_service.h"
 #include "services/zcode_goal_context_calc_service.h"
+#include "services/dev_reflex_policy_service.h"
 #include "services/zcode_lane_view_service.h"
 #include "services/zcode_workspace_view_service.h"
 #include "services/shop_reputation_view_service.h"
@@ -1276,12 +1277,54 @@ static int t_shop_want_view(void)
     return failures;
 }
 
+static int t_reflex_root_bounds(void)
+{
+    const struct dev_reflex_policy_service_v1 *policy =
+        dev_reflex_policy_service_builtin();
+    struct dev_reflex_proof_handoff_v2 unterminated;
+    memset(&unterminated, 'a', sizeof(unterminated));
+    unterminated.compile_green = true;
+    unterminated.story_obtained = true;
+    if (policy->handoff_validate(&unterminated, NULL, 0)) return 1;
+    struct dev_reflex_proof_handoff_v2 handoff = {
+        .affected_component = "cognition/services",
+        .action = "affected_proof",
+        .feedback_class = "HOT_EXECUTE",
+        .affected_file_count = 1,
+        .compile_green = true,
+        .story_obtained = true,
+    };
+    char *roots[] = {
+        handoff.candidate_epoch, handoff.source_epoch,
+        handoff.proof_inputs_sha3, handoff.focused_evidence_sha3,
+        handoff.candidate_object_root, handoff.candidate_module_root,
+        handoff.story_root, handoff.story_fixture_root,
+        handoff.observation_root,
+    };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        memset(roots[i], 'a', 64u);
+        roots[i][64] = '\0';
+    }
+    char why[128] = {0};
+    if (!policy->handoff_validate(&handoff, why, sizeof(why))) return 1;
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        roots[i][64] = 'a';
+        if (policy->handoff_validate(&handoff, why, sizeof(why))) return 1;
+        roots[i][64] = '\0';
+        roots[i][63] = '\0';
+        if (policy->handoff_validate(&handoff, why, sizeof(why))) return 1;
+        roots[i][63] = 'a';
+    }
+    return policy->handoff_validate(&handoff, NULL, 0) ? 0 : 1;
+}
+
 int test_hotswap_service_registry(void)
 {
     int failures = t_publish_and_lease() + t_contract_drift_restarts() +
                    t_manifest_mapping() + t_market_purchase_view() +
                    t_market_moderation_view() + t_zcode_package_view();
     failures += t_service_field_diagnostics();
+    failures += t_reflex_root_bounds();
     failures += t_zcode_moderation_view() + t_shop_reputation_view() +
                 t_zcode_workspace_view() + t_zcode_passport_view() +
                 t_zcode_goal_context_calc() + t_zcode_lane_view() +

@@ -181,7 +181,9 @@ static bool project_cycle(const struct json_value *cycle,
 
 static bool lower_hex_64(const char *value)
 {
-    if (!value || strlen(value) != 64) return false;
+    /* Every caller supplies a 65-byte root field. Do not search beyond it
+     * when a producer omitted the terminator. */
+    if (!value || memchr(value, '\0', 65u) != value + 64u) return false;
     for (size_t i = 0; i < 64; i++)
         if (!((value[i] >= '0' && value[i] <= '9') ||
               (value[i] >= 'a' && value[i] <= 'f')))
