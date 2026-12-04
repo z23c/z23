@@ -58,7 +58,10 @@ bool rpc_invalidateblock(const struct json_value *params, bool help,
         return false;
     }
     if (!ctx->main_state) {
-        json_set_str(result, "Not initialized");
+        json_set_str(result,
+            "The block cannot be invalidated because chain state is not "
+            "initialized. Retry after node initialization; if this persists, "
+            "check node.log for initialization errors.");
         LOG_FAIL("blockchain", "invalidateblock: main_state not initialized");
     }
 
@@ -124,7 +127,10 @@ bool rpc_reconsiderblock(const struct json_value *params, bool help,
         return false;
     }
     if (!ctx->main_state) {
-        json_set_str(result, "Not initialized");
+        json_set_str(result,
+            "The block cannot be reconsidered because chain state is not "
+            "initialized. Retry after node initialization; if this persists, "
+            "check node.log for initialization errors.");
         LOG_FAIL("blockchain", "reconsiderblock: main_state not initialized");
     }
 

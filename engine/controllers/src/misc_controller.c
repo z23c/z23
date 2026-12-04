@@ -290,7 +290,10 @@ static bool rpc_coinsinfo(const struct json_value *params, bool help,
         "\nReturn UTXO cache diagnostics.\n");
 
     if (!tip) {
-        json_set_str(result, "coins_tip not initialized");
+        json_set_str(result,
+            "UTXO cache diagnostics are unavailable because the coin cache is "
+            "not initialized. Retry after node initialization; if this persists, "
+            "check node.log for initialization errors.");
         return true;
     }
     json_set_object(result);

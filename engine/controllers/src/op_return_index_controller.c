@@ -220,7 +220,10 @@ static bool rpc_oprindex_rebuild(const struct json_value *params, bool help,
         return true;
     }
     if (!g_oprindex_ndb || !g_oprindex_ndb->open) {
-        json_set_str(result, "node.db not open");
+        json_set_str(result,
+            "The OP_RETURN catalog cannot be rebuilt because node.db is not "
+            "open. Retry after node initialization; if this persists, check "
+            "node.log for database errors.");
         LOG_FAIL("op_return_index", "oprindex_rebuild: node.db not open");
     }
     bool ok = op_return_index_rebuild(g_oprindex_ndb);
