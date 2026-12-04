@@ -278,7 +278,10 @@ static int reap_leased_group(pid_t child, long grace_s)
         nanosleep(&ts, NULL);
         waited++;
     }
-    fprintf(stderr, "process-group-exec: group ignored TERM for %lds: SIGKILL\n",
+    fprintf(stderr, "process-group-exec: group ignored TERM for %lds: SIGKILL\n"
+            "The command did not stop within the grace period. Forcing its "
+            "process group to stop; check the command's shutdown handling "
+            "before running it again.\n",
             grace_s);
     kill(-getpgrp(), SIGKILL);
     /* unreachable in practice: the group kill includes us */

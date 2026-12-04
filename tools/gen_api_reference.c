@@ -1015,20 +1015,25 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: %s <template.md.in> <out.md>\n"
                 "  Generates the native command reference from "
-                "engine/composition/commands/*.def\n",
+                "engine/composition/commands/*.def\n"
+                "  Pass docs/API_REFERENCE.md.in as the template and choose "
+                "a path for the generated Markdown file.\n",
                 argv[0]);
         return 2;
     }
 
     FILE *tpl = fopen(argv[1], "r");
     if (tpl == NULL) {
-        fprintf(stderr, "gen_api_reference: cannot open template '%s'\n",
+        fprintf(stderr, "gen_api_reference: cannot open template '%s'\n"
+                "Check that the template exists and you have permission to read it.\n",
                 argv[1]);
         return 1;
     }
     FILE *out = fopen(argv[2], "w");
     if (out == NULL) {
-        fprintf(stderr, "gen_api_reference: cannot write '%s'\n", argv[2]);
+        fprintf(stderr, "gen_api_reference: cannot write '%s'\n"
+                "Check that the output directory exists and you have permission "
+                "to write there.\n", argv[2]);
         fclose(tpl);
         return 1;
     }

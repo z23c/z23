@@ -657,12 +657,13 @@ static void p2s_usage(const char *argv0)
 {
     fprintf(stderr,
         "usage: %s --cap=DIR [--out=PATH]\n\n"
-        "  Converts a postmortem crash capsule (an UNPACKED .cap directory)\n"
-        "  into a .scenario skeleton for z23-chaos. Automates ONLY\n"
-        "  the seed + best-effort boot-phase steps of docs/quality/CHAOS_HARNESS.md's\n"
-        "  \"From Capsule To Scenario\" workflow -- translating the recorded\n"
-        "  events into chaos commands and adding the catching assertion stays\n"
-        "  manual; the tool leaves a TODO block listing the events in order.\n\n"
+        "  Start a z23-chaos test scenario from a recorded crash. Pass the\n"
+        "  unpacked .cap directory with --cap, not a compressed archive.\n"
+        "  The tool writes a .scenario starting point with an informational\n"
+        "  seed and the boot phase when available; it is not an exact replay.\n"
+        "  Next, follow the generated TODO list: translate the recorded events\n"
+        "  into chaos commands and add an assertion that catches the bug.\n"
+        "  See docs/quality/CHAOS_HARNESS.md, \"From Capsule To Scenario\".\n\n"
         "  Default --out: tools/sim/scenarios/repro_<seed_hex>.scenario\n",
         argv0);
 }
