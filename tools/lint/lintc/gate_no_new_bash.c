@@ -277,7 +277,9 @@ static int nb_count_text(const char *text, long long *out)
 static int nb_budget_bad(FILE *err, const char *path, const char *why)
 {
     fprintf(err, "check-no-new-bash: budget %s %s; it must hold one integer "
-                 "line, a count of shell lines. Restore it, or run "
+                 "line, a count of shell lines. Restore the budget file "
+                 "from Git, then rerun this check. To lower a valid budget "
+                 "after removing shell code, run "
                  "`z23-lint check-no-new-bash --tighten-baseline`\n", path, why);
     return 1;
 }

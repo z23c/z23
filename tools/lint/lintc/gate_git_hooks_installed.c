@@ -20,7 +20,9 @@
 static int gh_fail(const char *detail)
 {
     fprintf(stderr, "check_git_hooks_installed: FAIL — %s\n", detail);
-    fputs("  Run: make install-hooks\n", stderr);
+    fputs("  Run: make install-hooks\n"
+          "  Run this from your checkout to install or refresh its Git hooks, "
+          "then rerun this check.\n", stderr);
     return 1;
 }
 
@@ -35,6 +37,8 @@ static int gh_unreadable(const char *path)
 {
     fprintf(stderr, "check_git_hooks_installed: UNPROVEN — cannot read %s\n",
             path);
+    fputs("  Check that the file exists and you have permission to read it, "
+          "then rerun this check.\n", stderr);
     return 2;
 }
 

@@ -212,6 +212,9 @@ static int rma_skip_line(const char *line, size_t call_pos)
 static int rma_unproven(const char *path)
 {
     fprintf(stderr, "check_raw_malloc: UNPROVEN — cannot read %s\n", path);
+    fputs("  The allocation check could not finish reading this file. "
+          "Check that it is readable and has not changed during the scan, "
+          "then rerun this check.\n", stderr);
     return 2;
 }
 
