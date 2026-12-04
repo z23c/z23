@@ -769,7 +769,7 @@ static char *zsb_publish_dispatch(
     char *params_json = rpc_arg_builder_to_json(&args);
     if (!params_json) {
         zsb_fail(reply, "SOURCE_BUNDLE_PUBLISH_ARGS", "normalize",
-                 "the publish parameters could not be encoded");
+                 "We could not prepare your source bundle for publishing. Please try again.");
         return NULL;
     }
 

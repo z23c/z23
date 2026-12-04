@@ -289,7 +289,7 @@ static void zcs_epoch_handle(
          !vcs_object_put_addressed(input.workspace, plan.epoch_root,
                                    wire, wire_len))) {
         zcs_fail(reply, "SHADOW_EPOCH_STORE_REFUSED",
-                 "existing scratch CAS refused the canonical epoch");
+                 "We could not save this simulated epoch in your scratch workspace. Check that the workspace is writable and has free space, then try again.");
         vcs_zcode_shadow_epoch_plan_free(&plan);
         free(wire);
         return;

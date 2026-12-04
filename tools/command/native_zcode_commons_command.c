@@ -240,12 +240,12 @@ void zcl_native_handle_zcode_guide(
             zcc_fail(reply, "BAD_ZCODE_GUIDE_INPUT",
                      "choose workflow: experiment, application, or trusted-core");
         else if (result < 0)
-            zcc_fail(reply, "ZCODE_GUIDE_OUTPUT", "workflow guide could not be rendered");
+            zcc_fail(reply, "ZCODE_GUIDE_OUTPUT", "We could not display this workflow guide. Please try again.");
         return;
     }
     if (!zcc_guide_default(reply))
         zcc_fail(reply, "ZCODE_GUIDE_OUTPUT",
-                 "the reuse-first guide could not be rendered");
+                 "We could not display the getting-started guide. Please try again.");
 }
 
 static const char *zcc_status_name(
