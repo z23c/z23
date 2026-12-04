@@ -396,6 +396,31 @@ static bool ingest_dispatches_matched_apply_skips_others(
            memcmp(sink->last.payload, "hi", 2) == 0 && skipped && junk_ok;
 }
 
+static int registry_rejects_invalid_state(void)
+{
+    struct overlay_registry reg = {0};
+    const uint8_t script[] = {0x6a, 4, 'Z', 'F', 'I', 'X'};
+    alignas(max_align_t) uint8_t dummy_db = 0;
+    struct node_db *ndb = (struct node_db *)&dummy_db;
+    const size_t invalid_counts[] = {OVERLAY_REGISTRY_MAX + 1, SIZE_MAX};
+    for (size_t i = 0; i < sizeof invalid_counts / sizeof invalid_counts[0]; i++) {
+        reg.count = invalid_counts[i];
+        if (overlay_registry_find(&reg, "MISS") != NULL ||
+            overlay_ingest(&reg, ndb, NULL, script, sizeof script, 1)) {
+            printf("overlay_registry: invalid count FAIL\n");
+            return 1;
+        }
+    }
+    reg.count = 1;
+    memcpy(reg.entries[0].lokad, ZFIX_LOKAD, OVERLAY_LOKAD_LEN);
+    if (overlay_ingest(&reg, ndb, NULL, script, sizeof script, 1)) {
+        printf("overlay_ingest: NULL callback FAIL\n");
+        return 1;
+    }
+    printf("overlay_registry: invalid counts and NULL callback refused OK\n");
+    return 0;
+}
+
 static int test_registry(void)
 {
     int f = 0;
@@ -498,6 +523,7 @@ int test_overlay(void)
     failures += test_codec_helpers();
     failures += test_registry();
     failures += registry_lookup_identity();
+    failures += registry_rejects_invalid_state();
     failures += test_fixture_roundtrip();
     failures += test_optional_push_failure();
     printf("\n%d overlay SDK test(s) failed\n", failures);

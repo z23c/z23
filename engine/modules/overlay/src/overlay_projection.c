@@ -64,6 +64,8 @@ overlay_registry_find(const struct overlay_registry *reg,
                       const char lokad[OVERLAY_LOKAD_LEN])
 {
     if (!reg || !lokad) return NULL;
+    if (reg->count > OVERLAY_REGISTRY_MAX)
+        LOG_NULL("overlay", "overlay_registry_find: invalid registry count");
     for (size_t i = 0; i < reg->count; i++)
         if (memcmp(reg->entries[i].lokad, lokad, OVERLAY_LOKAD_LEN) == 0)
             return &reg->entries[i];
@@ -104,6 +106,8 @@ bool overlay_ingest(const struct overlay_registry *reg, struct node_db *ndb,
 
     const struct overlay_descriptor *d = overlay_registry_find(reg, tag);
     if (!d) return false;                          /* no overlay for this tag */
+    if (!d->apply)
+        LOG_FAIL("overlay", "overlay_ingest: NULL apply callback");
 
     return d->apply(ndb, tx, script, script_len, height, d->ctx);
 }
