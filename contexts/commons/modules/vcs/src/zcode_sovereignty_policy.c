@@ -7,6 +7,7 @@
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "platform/file_metadata.h"
 #include "platform/os_proc.h"
 #include "platform/positioned_file.h"
@@ -664,4 +665,162 @@ enum vcs_zcode_sovereignty_result vcs_zcode_sovereignty_policy_load(
   if (error_out && error_capacity)
     error_out[0] = '\0';
   return VCS_ZCODE_SOVEREIGNTY_OK;
+}
+
+/* The signed policy wire is deliberately independent of native struct layout. */
+struct sovereignty_pq_range {
+  const void *pointer;
+  size_t bytes;
+};
+
+static bool sovereignty_pq_ranges_valid(
+    const struct sovereignty_pq_range *ranges, size_t count)
+{
+  for (size_t i = 0; i < count; ++i) {
+    uintptr_t start = (uintptr_t)ranges[i].pointer;
+    if (!ranges[i].pointer || ranges[i].bytes > UINTPTR_MAX - start)
+      return false;
+    for (size_t j = 0; j < i; ++j) {
+      uintptr_t other = (uintptr_t)ranges[j].pointer;
+      if (start < other + ranges[j].bytes &&
+          other < start + ranges[i].bytes)
+        return false;
+    }
+  }
+  return true;
+}
+
+static bool sovereignty_pq_slug_valid(const char slug[64])
+{
+  size_t n = 0;
+  while (n < 64 && slug[n]) {
+    unsigned char c = (unsigned char)slug[n];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          c == '.' || c == '_' || c == '-'))
+      return false;
+    ++n;
+  }
+  if (!n || n == 64)
+    return false;
+  for (; n < 64; ++n)
+    if (slug[n])
+      return false;
+  return true;
+}
+
+static bool sovereignty_pq_shape(const struct zcode_sovereignty_policy_pq *p)
+{
+  return p->effective_at_unix <= p->expires_at_unix &&
+         p->min_reproducers >= 1 && sovereignty_pq_slug_valid(p->policy_slug);
+}
+
+static void sovereignty_pq_encode(const struct zcode_sovereignty_policy_pq *p,
+                                  uint8_t *wire)
+{
+  memcpy(wire, p->policy_root, 32);
+  memcpy(wire + 32, p->allowed_roots_merkle, 32);
+  memcpy(wire + 64, p->owner_pk, 48);
+  zcl_write_u64_le(wire + 112, p->effective_at_unix);
+  zcl_write_u64_le(wire + 120, p->expires_at_unix);
+  zcl_write_u64_le(wire + 128, p->max_unverified_bytes);
+  zcl_write_u32_le(wire + 136, p->min_reproducers);
+  zcl_write_u32_le(wire + 140, p->sovereignty_flags);
+  memcpy(wire + 144, p->policy_slug, 64);
+}
+
+static bool sovereignty_pq_decode(const uint8_t *wire,
+                                  struct zcode_sovereignty_policy_pq *p)
+{
+  memset(p, 0, sizeof(*p));
+  memcpy(p->policy_root, wire, 32);
+  memcpy(p->allowed_roots_merkle, wire + 32, 32);
+  memcpy(p->owner_pk, wire + 64, 48);
+  p->effective_at_unix = zcl_read_u64_le(wire + 112);
+  p->expires_at_unix = zcl_read_u64_le(wire + 120);
+  p->max_unverified_bytes = zcl_read_u64_le(wire + 128);
+  p->min_reproducers = zcl_read_u32_le(wire + 136);
+  p->sovereignty_flags = zcl_read_u32_le(wire + 140);
+  memcpy(p->policy_slug, wire + 144, 64);
+  memcpy(p->signature, wire + ZCODE_SOVEREIGNTY_POLICY_PQ_PAYLOAD_BYTES,
+         sizeof(p->signature));
+  return sovereignty_pq_shape(p);
+}
+
+static bool sovereignty_pq_authentic(const uint8_t *wire,
+                                     const uint8_t *expected_owner_pk)
+{
+  if (expected_owner_pk && memcmp(wire + 64, expected_owner_pk, 48) != 0)
+    return false;
+  return zcl_slhdsa_envelope_verify(
+      ZCL_SLHDSA_ENV_SHAKE_192S, ZCODE_SOVEREIGNTY_POLICY_PQ_DOMAIN,
+      wire, ZCODE_SOVEREIGNTY_POLICY_PQ_PAYLOAD_BYTES, wire + 64, 48,
+      wire + ZCODE_SOVEREIGNTY_POLICY_PQ_PAYLOAD_BYTES,
+      ZCODE_SOVEREIGNTY_POLICY_PQ_SIGNATURE_BYTES);
+}
+
+bool zcode_sovereignty_policy_pq_sign(
+    const struct zcode_sovereignty_policy_pq *policy,
+    const uint8_t owner_sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+  const struct sovereignty_pq_range ranges[] = {
+      {policy, sizeof(*policy)}, {owner_sk, 96}, {out, out_cap},
+      {out_len, sizeof(*out_len)}};
+  if (!sovereignty_pq_ranges_valid(ranges, 4) ||
+      out_cap < ZCODE_SOVEREIGNTY_POLICY_PQ_WIRE_BYTES ||
+      !sovereignty_pq_shape(policy))
+    return false;
+  uint8_t wire[ZCODE_SOVEREIGNTY_POLICY_PQ_WIRE_BYTES];
+  sovereignty_pq_encode(policy, wire);
+  size_t signature_len = 0;
+  if (!zcl_slhdsa_envelope_sign(
+          ZCL_SLHDSA_ENV_SHAKE_192S, ZCODE_SOVEREIGNTY_POLICY_PQ_DOMAIN,
+          wire, ZCODE_SOVEREIGNTY_POLICY_PQ_PAYLOAD_BYTES, owner_sk, 96,
+          wire + ZCODE_SOVEREIGNTY_POLICY_PQ_PAYLOAD_BYTES,
+          ZCODE_SOVEREIGNTY_POLICY_PQ_SIGNATURE_BYTES, &signature_len) ||
+      signature_len != ZCODE_SOVEREIGNTY_POLICY_PQ_SIGNATURE_BYTES ||
+      !sovereignty_pq_authentic(wire, NULL))
+    return false;
+  memcpy(out, wire, sizeof(wire));
+  *out_len = sizeof(wire);
+  return true;
+}
+
+bool zcode_sovereignty_policy_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_owner_pk[48],
+    struct zcode_sovereignty_policy_pq *out)
+{
+  const struct sovereignty_pq_range ranges[] = {
+      {wire, wire_len}, {out, sizeof(*out)}, {expected_owner_pk, 48}};
+  if (!sovereignty_pq_ranges_valid(ranges, expected_owner_pk ? 3 : 2) ||
+      wire_len != ZCODE_SOVEREIGNTY_POLICY_PQ_WIRE_BYTES)
+    return false;
+  struct zcode_sovereignty_policy_pq decoded;
+  if (!sovereignty_pq_decode(wire, &decoded) ||
+      !sovereignty_pq_authentic(wire, expected_owner_pk))
+    return false;
+  *out = decoded;
+  return true;
+}
+
+bool zcode_sovereignty_policy_pq_admits_peer(
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_owner_pk[48],
+    const uint8_t expected_allowed_roots_merkle[32], uint64_t now_unix,
+    uint64_t unverified_bytes, uint32_t reproducers)
+{
+  const struct sovereignty_pq_range ranges[] = {
+      {wire, wire_len}, {expected_allowed_roots_merkle, 32},
+      {expected_owner_pk, 48}};
+  if (!sovereignty_pq_ranges_valid(ranges, expected_owner_pk ? 3 : 2) ||
+      wire_len != ZCODE_SOVEREIGNTY_POLICY_PQ_WIRE_BYTES)
+    return false;
+  struct zcode_sovereignty_policy_pq decoded;
+  if (!sovereignty_pq_decode(wire, &decoded) ||
+      memcmp(decoded.allowed_roots_merkle, expected_allowed_roots_merkle,
+             32) != 0 ||
+      now_unix < decoded.effective_at_unix ||
+      now_unix > decoded.expires_at_unix ||
+      unverified_bytes > decoded.max_unverified_bytes ||
+      reproducers < decoded.min_reproducers)
+    return false;
+  return sovereignty_pq_authentic(wire, expected_owner_pk);
 }

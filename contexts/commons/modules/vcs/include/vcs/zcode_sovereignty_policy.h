@@ -137,4 +137,44 @@ enum vcs_zcode_sovereignty_result vcs_zcode_sovereignty_policy_load(
     struct vcs_zcode_sovereignty_policy *policy, const char *datadir,
     char *error_out, size_t error_capacity);
 
+#define ZCODE_SOVEREIGNTY_POLICY_PQ_DOMAIN "z23.zcode.sovereignty_policy.pq.v1"
+#define ZCODE_SOVEREIGNTY_POLICY_PQ_PAYLOAD_BYTES 208u
+#define ZCODE_SOVEREIGNTY_POLICY_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_SOVEREIGNTY_POLICY_PQ_WIRE_BYTES 16432u
+
+struct zcode_sovereignty_policy_pq {
+  uint8_t policy_root[32];
+  uint8_t allowed_roots_merkle[32];
+  uint8_t owner_pk[48];
+  uint64_t effective_at_unix;
+  uint64_t expires_at_unix;
+  uint64_t max_unverified_bytes;
+  uint32_t min_reproducers;
+  uint32_t sovereignty_flags;
+  char policy_slug[64];
+  uint8_t signature[ZCODE_SOVEREIGNTY_POLICY_PQ_SIGNATURE_BYTES];
+};
+
+/* Allocation-free SHAKE-192s envelope. The canonical payload is the fields
+ * above in order, integers little-endian, followed by the signature. Slugs
+ * contain 1..63 lower-case ASCII letters, digits, '.', '_' or '-', then a
+ * zero tail. effective <= expires and min_reproducers >= 1 are required.
+ * Every supplied range must be non-wrapping and pairwise disjoint, including
+ * the entire out_cap and out_len. All outputs remain unchanged on failure.
+ * Sign ignores policy->signature and self-verifies before publishing bytes.
+ * Verify checks an optional owner pin before cryptography. */
+bool zcode_sovereignty_policy_pq_sign(
+    const struct zcode_sovereignty_policy_pq *policy,
+    const uint8_t owner_sk[96], uint8_t *out, size_t out_cap, size_t *out_len);
+bool zcode_sovereignty_policy_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_owner_pk[48],
+    struct zcode_sovereignty_policy_pq *out);
+/* Checks a caller-trusted allowed-roots commitment for equality, not Merkle
+ * leaf membership. Admission includes signature verification, inclusive time
+ * bounds, the byte cap and the minimum reproducer count. */
+bool zcode_sovereignty_policy_pq_admits_peer(
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_owner_pk[48],
+    const uint8_t expected_allowed_roots_merkle[32], uint64_t now_unix,
+    uint64_t unverified_bytes, uint32_t reproducers);
+
 #endif /* ZCL_VCS_ZCODE_SOVEREIGNTY_POLICY_H */
