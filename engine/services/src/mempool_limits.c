@@ -480,10 +480,13 @@ int mempool_limits_expire(struct tx_mempool *pool,
     if (!views) return 0;
     size_t n = tx_mempool_collect_views(pool, views, cur_count);
 
-    int64_t cutoff = now - cfg.expiry_seconds;
+    /* cfg expiry is positive. A cutoff below INT64_MIN cannot include
+     * any representable entry time, including INT64_MIN itself. */
+    bool cutoff_valid = now >= INT64_MIN + cfg.expiry_seconds;
+    int64_t cutoff = cutoff_valid ? now - cfg.expiry_seconds : INT64_MIN;
     int expired = 0;
     for (size_t i = 0; i < n; i++) {
-        if (views[i].time <= cutoff) {
+        if (cutoff_valid && views[i].time <= cutoff) {
             tx_mempool_remove(pool, &views[i].hash);
             expired++;
         }

@@ -671,6 +671,42 @@ static int mlt_enforce_survives_fee_overflow(void)
     return failures;
 }
 
+static int mlt_expire_clock_boundaries(void)
+{
+    int failures = 0;
+    printf("mempool_limits: expiry cutoff at int64 boundaries... ");
+    struct tx_mempool pool;
+    tx_mempool_init(&pool, 0);
+    struct transaction tx;
+    mlt_build_tx(&tx, 0x902, 1, 1, COIN_VALUE);
+    bool ok = mlt_add(&pool, &tx, 1000, INT64_MIN) > 0;
+    struct mempool_limits_config cfg = {0};
+    cfg.expiry_seconds = INT64_MAX;
+    mempool_limits_set_clock_fn(mlt_fake_clock);
+    atomic_store(&g_fake_now, INT64_MIN);
+    ok = mempool_limits_expire(&pool, &cfg) == 0 && ok;
+    ok = tx_mempool_size(&pool) == 1 && ok;
+    atomic_store(&g_fake_now, -2);
+    ok = mempool_limits_expire(&pool, &cfg) == 0 && ok;
+    ok = tx_mempool_size(&pool) == 1 && ok;
+    /* At -1 the exact cutoff is INT64_MIN: equality must expire. */
+    atomic_store(&g_fake_now, -1);
+    ok = mempool_limits_expire(&pool, &cfg) == 1 && ok;
+    ok = tx_mempool_size(&pool) == 0 && ok;
+    ok = mlt_add(&pool, &tx, 1000, 1) > 0 && ok;
+    atomic_store(&g_fake_now, INT64_MAX);
+    ok = mempool_limits_expire(&pool, &cfg) == 0 && ok;
+    ok = tx_mempool_size(&pool) == 1 && ok;
+    cfg.expiry_seconds = INT64_MAX - 1;
+    ok = mempool_limits_expire(&pool, &cfg) == 1 && ok;
+    ok = tx_mempool_size(&pool) == 0 && ok;
+    mempool_limits_set_clock_fn(NULL);
+    transaction_free(&tx);
+    tx_mempool_free(&pool);
+    if (ok) printf("OK\n"); else { printf("FAIL\n"); failures++; }
+    return failures;
+}
+
 int test_mempool_limits(void)
 {
     int failures = 0;
@@ -687,6 +723,7 @@ int test_mempool_limits(void)
     failures += mlt_enforce_prefers_fee_per_byte();
     failures += mlt_expire_drops_stale_tx();
     failures += mlt_expire_skips_empty_pool();
+    failures += mlt_expire_clock_boundaries();
     failures += mlt_min_relay_fee_gates_tx();
     failures += mlt_post_add_enforces_count_cap();
     failures += mlt_start_stop_lifecycle();
