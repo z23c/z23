@@ -324,7 +324,7 @@ size_t api_json_status(uint8_t *r, size_t max, const char *status,
         LOG_WARN("api", "api_json_ok: response too large body=%zu max=%zu",
                  blen, max);
         return api_json_error(r, max, JSON_500_HEADERS,
-                              "Response too large");
+                              "The requested data could not fit in the response. Ask the node operator to check the server's response size limit.");
     }
 
     memcpy(r, headers, hlen);
@@ -568,7 +568,7 @@ static size_t serve_from_cache(const char *cache, const size_t *cache_len,
     if (len == 0) {
         pthread_mutex_unlock(&g_api_cache_mutex);
         return api_json_error(r, max, JSON_503_HEADERS,
-                          "Cached data unavailable");
+                          "This information is not ready yet. Try again shortly; if this continues, ask the node operator to check its status.");
     }
     size_t copy = len < max ? len : max;
     memcpy(r, cache, copy);

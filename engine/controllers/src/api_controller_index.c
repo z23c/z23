@@ -792,7 +792,7 @@ size_t api_serve_api_index(uint8_t *response, size_t response_max)
     size_t hlen = (size_t)header_len;
     if (body_len > response_max - hlen)
         return api_json_error(response, response_max, JSON_500_HEADERS,
-                              "API index response too large");
+                              "The API directory could not fit in the response. Ask the node operator to check the server's response size limit.");
 
     memcpy(response + hlen, body, body_len);
     return hlen + body_len;

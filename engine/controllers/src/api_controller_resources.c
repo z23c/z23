@@ -129,10 +129,11 @@ size_t api_serve_zslp_tokens(const char *path, uint8_t *response,
     struct json_value arr;
 
     if (!ndb || !ndb->db)
-        return api_json_error(response, response_max, JSON_500_HEADERS, "No database");
+        return api_json_error(response, response_max, JSON_500_HEADERS,
+                              "The token list is unavailable because the node database is not open. Try again shortly; if this continues, ask the node operator to check its status.");
     if (!api_parse_zslp_limit(path, &limit))
         return api_json_error(response, response_max, JSON_404_HEADERS,
-                          "Invalid limit parameter");
+                          "Choose how many tokens to show: set limit to a whole number from 1 to 64.");
 
     count = db_zslp_token_list(ndb, tokens, limit);
     json_init(&root);
@@ -175,14 +176,15 @@ size_t api_serve_zslp_token(const char *token_id, uint8_t *response,
     struct json_value root;
 
     if (!ndb || !ndb->db)
-        return api_json_error(response, response_max, JSON_500_HEADERS, "No database");
+        return api_json_error(response, response_max, JSON_500_HEADERS,
+                              "Token details are unavailable because the node database is not open. Try again shortly; if this continues, ask the node operator to check its status.");
     if (!api_is_printable_ascii(token_id) ||
         !zslp_service_validate_token_key(token_id).ok)
         return api_json_error(response, response_max, JSON_404_HEADERS,
-                          "Invalid token id");
+                          "This token ID is not valid. Check the ID and copy it again from the token's details.");
     if (!db_zslp_token_find(ndb, token_id, &token))
         return api_json_error(response, response_max, JSON_404_HEADERS,
-                          "Token not found");
+                          "This node could not find that token. Check the token ID and try again.");
 
     json_init(&root);
     json_set_object(&root);
