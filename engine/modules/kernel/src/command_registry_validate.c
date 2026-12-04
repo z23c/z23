@@ -160,7 +160,7 @@ static bool cr_validate_parent_path(const struct zcl_command_spec *spec,
     if (spec->parent && spec->parent[0] &&
         !command_registry_path_valid(spec->parent)) {
         if (why)
-            snprintf(why, why_size, "invalid parent for %s", spec->path);
+            snprintf(why, why_size, "Command %s has an invalid parent path; check its command definition", spec->path);
         return false;
     }
     return true;

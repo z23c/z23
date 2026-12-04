@@ -36,7 +36,7 @@ bool zcl_det_receipt_set_commit(struct zcl_det_receipt *r, const char *hex)
     size_t n = strnlen(hex, 65);
     if (n != 40 && n != 64)
         LOG_FAIL("determinism",
-                 "commit id must be 40 or 64 hex characters, got %zu", n);
+                 "Commit ID needs 40 or 64 hexadecimal characters; received %zu. Copy the full ID from git rev-parse HEAD", n);
     memset(r->commit, 0, sizeof(r->commit));
     /* zcl_hex_decode, not the _lower form: a commit id is operator-facing
      * and arrives from git, a paste, or a receipt someone else produced. */

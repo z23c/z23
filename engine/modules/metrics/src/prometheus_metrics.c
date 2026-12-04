@@ -707,7 +707,7 @@ size_t metrics_prometheus_render_prometheus(char *buf, size_t cap)
         (unsigned long long)snap.banned_rejected);
 
     pos = append(buf, cap, pos,
-        "# HELP zcl_rpc_auth_failures_total HTTP RPC auth (401) failures\n"
+        "# HELP zcl_rpc_auth_failures_total RPC requests rejected with HTTP 401; check the client's login credentials\n"
         "# TYPE zcl_rpc_auth_failures_total counter\n"
         "zcl_rpc_auth_failures_total %llu\n",
         (unsigned long long)snap.auth_failures);
@@ -725,7 +725,7 @@ size_t metrics_prometheus_render_prometheus(char *buf, size_t cap)
         (unsigned long long)snap.active_bans);
 
     pos = append(buf, cap, pos,
-        "# HELP zcl_rpc_tracked_ips IPs currently in the per-IP bucket table\n"
+        "# HELP zcl_rpc_tracked_ips Client IP addresses currently tracked for request rate limits\n"
         "# TYPE zcl_rpc_tracked_ips gauge\n"
         "zcl_rpc_tracked_ips %llu\n",
         (unsigned long long)snap.tracked_ips);
@@ -801,7 +801,7 @@ size_t metrics_prometheus_render_prometheus(char *buf, size_t cap)
         (long long)uc);
 
     pos = append(buf, cap, pos,
-        "# HELP zcl_sync_state Sync state (0=idle, 5=at_tip)\n"
+        "# HELP zcl_sync_state Current sync stage (0=idle, 5=caught up)\n"
         "# TYPE zcl_sync_state gauge\n"
         "zcl_sync_state{name=\"%s\"} %d\n",
         ssn, ss);
@@ -814,7 +814,7 @@ size_t metrics_prometheus_render_prometheus(char *buf, size_t cap)
 
     int64_t tage = atomic_load(&g_node_tip_advance_age);
     pos = append(buf, cap, pos,
-        "# HELP zcl_tip_advance_age_seconds Seconds since last EV_BLOCK_CONNECTED (-1 pre-bootstrap)\n"
+        "# HELP zcl_tip_advance_age_seconds Seconds since the node last added a block to its chain (-1 before initial setup)\n"
         "# TYPE zcl_tip_advance_age_seconds gauge\n"
         "zcl_tip_advance_age_seconds %lld\n",
         (long long)tage);
@@ -826,10 +826,10 @@ size_t metrics_prometheus_render_prometheus(char *buf, size_t cap)
         "# HELP zcl_mirror_lag_blocks z23 block-height lag behind zclassicd (-1 pre-bootstrap)\n"
         "# TYPE zcl_mirror_lag_blocks gauge\n"
         "zcl_mirror_lag_blocks %lld\n"
-        "# HELP zcl_mirror_lag_breach_seconds Seconds spent above the breach SLO (0 when under)\n"
+        "# HELP zcl_mirror_lag_breach_seconds Seconds the block lag has exceeded the warning limit (0 when within the limit)\n"
         "# TYPE zcl_mirror_lag_breach_seconds gauge\n"
         "zcl_mirror_lag_breach_seconds %lld\n"
-        "# HELP zcl_mirror_lag_critical_seconds Seconds spent above the critical SLO (0 when under)\n"
+        "# HELP zcl_mirror_lag_critical_seconds Seconds the block lag has exceeded the critical limit (0 when within the limit)\n"
         "# TYPE zcl_mirror_lag_critical_seconds gauge\n"
         "zcl_mirror_lag_critical_seconds %lld\n",
         (long long)mlag, (long long)mbreach, (long long)mcrit);
@@ -838,7 +838,7 @@ size_t metrics_prometheus_render_prometheus(char *buf, size_t cap)
     int64_t hgap        = atomic_load(&g_header_gap_blocks);
     int64_t hgap_breach = atomic_load(&g_header_gap_breach_seconds);
     pos = append(buf, cap, pos,
-        "# HELP zcl_header_gap_blocks Best-known header height minus served height H* (-1 unknown)\n"
+        "# HELP zcl_header_gap_blocks Blocks between the latest known header and the chain height this node can serve (-1 unknown)\n"
         "# TYPE zcl_header_gap_blocks gauge\n"
         "zcl_header_gap_blocks %lld\n"
         "# HELP zcl_header_gap_breach_seconds Seconds the header gap has exceeded its threshold outside header-download (0 when under or ineligible)\n"
