@@ -104,7 +104,7 @@ static struct zcl_result respond_status(struct device_pairing_store *store,
     struct device_disk_status status = {.sampled_at = wall_now()};
     if (!platform_disk_space(root, &status.root_available, &status.root_total) ||
         !platform_disk_space(home, &status.home_available, &status.home_total))
-        return ZCL_ERR(4, "cannot observe device response disk space");
+        return ZCL_ERR(4, "Cannot read device disk space. Check that the root and home paths exist and are accessible.");
     struct device_pairing_guard guard = {0};
     struct zcl_result result = device_pairing_guard_acquire(store, channel->peer, wall_now(), &guard)
         ? device_channel_respond(channel, &status, wire, &size)

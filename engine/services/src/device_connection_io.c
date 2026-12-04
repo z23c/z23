@@ -117,10 +117,10 @@ static struct zcl_result handshake_message(platform_socket_t socket,
 struct zcl_result device_io_handshake(platform_socket_t socket, struct device_channel *channel,
     int64_t deadline_ns)
 {
-    if (!channel) return ZCL_ERR(-1, "missing device handshake channel");
+    if (!channel) return ZCL_ERR(-1, "Cannot start the device handshake without a channel. Initialize the device channel before connecting.");
     if (!platform_socket_set_nonblocking(socket, true)) {
         int error = platform_socket_last_error();
-        return ZCL_ERR(error ? -error : -4, "cannot prepare nonblocking device handshake (error=%d)", error);
+        return ZCL_ERR(error ? -error : -4, "Cannot prepare the device connection for a handshake (error=%d). Check that the socket is open, then reconnect.", error);
     }
     for (unsigned step = 0; step < 3; ++step) {
         bool writing = channel->initiator == (step != 1);

@@ -403,7 +403,7 @@ static void *ncrawl_thread_fn(void *arg)
 static struct zcl_result ncrawl_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-5, "network_crawler: supervisor_start failed");
+        return ZCL_ERR(-5, "Network crawler monitoring could not start. Check the supervisor logs for the startup failure.");
 
     liveness_contract_init(&g_ncrawl_contract, "net.network_crawler");
     atomic_store(&g_ncrawl_contract.period_secs, 0); /* self-heartbeats */
@@ -415,7 +415,7 @@ static struct zcl_result ncrawl_register_supervisor(void)
     supervisor_child_id id =
         supervisor_register_in_domain(g_net_sup, &g_ncrawl_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-6, "network_crawler: supervisor_register failed");
+        return ZCL_ERR(-6, "Network crawler monitoring could not register its health checks. Check the supervisor logs for registration failures.");
     atomic_store(&g_ncrawl.supervisor_id, id);
     return ZCL_OK;
 }
