@@ -11,6 +11,7 @@
 #include "json/json.h"
 #include "sha3/sha3.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,10 +37,12 @@ static void dlp_plan_id(const struct json_value *in, const char *head, const cha
         sha3_256_write(&ctx, &b, 1);
     }
     const struct json_value *budget = json_get(in, "precheck_budget_ms");
-    if (budget) {
+    if (budget && budget->type == JSON_INT) {
         char text[40];
-        (void)snprintf(text, sizeof(text), "budget:%lld", (long long)json_get_int(budget));
-        sha3_256_write(&ctx, (const unsigned char *)text, strlen(text) + 1);
+        int n = snprintf(text, sizeof(text), "budget:%lld",
+                         (long long)json_get_int(budget));
+        if (n > 0 && (size_t)n < sizeof(text))
+            sha3_256_write(&ctx, (const unsigned char *)text, strlen(text) + 1);
     }
     if (refs[0]) sha3_256_write(&ctx, (const unsigned char *)refs, strlen(refs) + 1);
     sha3_256_write(&ctx, (const unsigned char *)head, strlen(head) + 1);
@@ -52,6 +55,9 @@ static void dlp_plan_id(const struct json_value *in, const char *head, const cha
 static bool dlp_git_line(const char *wt, const char *const *args, char *out,
                          size_t cap)
 {
+    if (!wt || !args || !out || cap == 0)
+        return false;
+    out[0] = '\0';
     if (dl_git(wt, args, out, cap, DL_GIT_TIMEOUT_MS) != 0)
         return false;
     out[strcspn(out, "\r\n")] = '\0';
@@ -72,9 +78,13 @@ static void dlp_report(const struct json_value *in, const char *wt,
     (void)json_push_kv_str(&reply->data, "worktree", wt);
     (void)json_push_kv_str(&reply->data, "branch", branch);
     (void)json_push_kv_str(&reply->data, "head", head);
-    if (dlp_git_line(wt, ahead_args, ahead, sizeof(ahead)))
-        (void)json_push_kv_int(&reply->data, "commits_ahead",
-                               (int64_t)strtoll(ahead, NULL, 10));
+    if (dlp_git_line(wt, ahead_args, ahead, sizeof(ahead))) {
+        errno = 0;
+        char *end = NULL;
+        long long v = strtoll(ahead, &end, 10);
+        if (errno == 0 && end != ahead && *end == '\0' && v >= 0)
+            (void)json_push_kv_int(&reply->data, "commits_ahead", (int64_t)v);
+    }
     (void)json_push_kv_str(&reply->data, "precheck",
                            precheck[0] ? precheck : "run");
     const struct json_value *budget = json_get(in, "precheck_budget_ms");
@@ -85,6 +95,18 @@ static void dlp_report(const struct json_value *in, const char *wt,
     (void)json_push_kv_bool(&reply->data, "mutated", false);
     (void)json_push_kv_str(&reply->data, "next",
         "repeat the same call with this plan_id and confirm:true to queue");
+}
+
+/* Both ids are exactly 64 chars. Mismatch bytes mix into one volatile
+ * accumulator so a difference cannot end the compare early. */
+static bool dlp_ct_hex_eq(const char *a, const char *b)
+{
+    if (!a || !b || strnlen(a, 65) != 64 || strnlen(b, 65) != 64)
+        return false;
+    volatile unsigned char acc = 0;
+    for (size_t i = 0; i < 64; i++)
+        acc = (unsigned char)(acc | ((unsigned char)a[i] ^ (unsigned char)b[i]));
+    return acc == 0;
 }
 
 /* MCP only. Returns true when the submit may proceed. */
@@ -116,7 +138,7 @@ static bool dlp_authorised(const struct zcl_command_request *request, const char
         (void)dl_engine_refs_render(&reply->data, refs);
         return false;
     }
-    if (strcmp(given, want) != 0) {
+    if (!dlp_ct_hex_eq(given, want)) {
         dl_fail(reply, "PLAN_MISMATCH", "submit",
                 "plan_id is missing or stale for these inputs or this HEAD; "
                 "request a new plan without confirm",
