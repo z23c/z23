@@ -124,7 +124,7 @@ static void roster_resume_hint(struct zcl_command_reply *reply,
     if (wrote > 0 && wrote < sizeof(text))
         (void)zcl_command_reply_add_next(
             reply, "ops.mesh.roster", text,
-            "list the next page of paired machines");
+            "More paired machines are available. Run this command to see the next page.");
 }
 
 /* Cursor conversion stays out of the roster handler so that function's

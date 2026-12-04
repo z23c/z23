@@ -92,7 +92,7 @@ bool zcl_fmc_export_refs(struct json_value *refs)
         return true;
     bool ok = export_read(f, refs, resident);
     if (!ok) {
-        LOG_WARN("fleet.steer", "boardmail export references unavailable or incomplete");
+        LOG_WARN("fleet.steer", "Could not read all boardmail export references. Check earlier errors and file access, then retry.");
         json_set_array(refs);
     }
     return ok;

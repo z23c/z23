@@ -279,8 +279,8 @@ static void gr_roster_load(const struct zcl_goals_options *o,
 
 static struct zcl_goal_result gr_no_roster(const struct gr_roster *r)
 {
-    return gr_unmeasured("admit machines with `z23 fleet invite` and "
-                         "`z23 fleet admit`, then rerun",
+    return gr_unmeasured("Add machines using `z23 fleet invite` and "
+                         "`z23 fleet admit`, then run this check again.",
                          "%s", r->reason);
 }
 
