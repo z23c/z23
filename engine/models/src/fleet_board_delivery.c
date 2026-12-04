@@ -53,16 +53,16 @@ bool db_fleet_board_delivery_validate(const struct db_fleet_board_delivery *d,
 {
     ar_errors_clear(errors);
     if (!d) {
-        validates_custom(errors, false, "record", "null delivery");
+        validates_custom(errors, false, "record", "is missing; provide the delivery record");
         return !ar_errors_any(errors);
     }
     validates_custom(errors, delivery_key_set(d->post_id), "post_id",
-                     "must name a post");
+                     "must identify the post being delivered; provide its post ID");
     validates_custom(errors, delivery_key_set(d->peer), "peer",
-                     "must name a peer");
+                     "must identify the receiving peer; provide its public key");
     validates_range(errors, d, verdict, 0, FLEET_BOARD_DELIVERY_VERDICTS - 1);
     validates_custom(errors, delivery_reason_ok(d->reason), "reason",
-                     "at most 40 bytes of a-z, 0-9 and _");
+                     "must be at most 40 characters; use only lowercase letters a-z, digits 0-9, and underscores");
     validates_non_negative(errors, d, at);
     validates_range(errors, d, stats.transport, BOARD_TRANSPORT_UNKNOWN, BOARD_TRANSPORT_TOR);
     validates_non_negative(errors, d, stats.direct_pushes);

@@ -38,11 +38,11 @@ bool db_mesh_machine_observation_validate(
 {
     ar_errors_clear(errors);
     if (!row) {
-        validates_custom(errors, false, "record", "is null");
+        validates_custom(errors, false, "record", "is missing; provide the machine status record");
         return false;
     }
     validates_custom(errors, mesh_machine_pairing_id_valid(row->pairing_id),
-                     "pairing_id", "must be 64 canonical lowercase hex chars");
+                     "pairing_id", "must contain exactly 64 characters using 0-9 and a-f; copy the full pairing ID");
     validates_custom(errors,
                      row->receipt_len >= MESH_STATUS_RECEIPT_V1_FIXED_BYTES &&
                          row->receipt_len <=
@@ -51,7 +51,7 @@ bool db_mesh_machine_observation_validate(
     validates_custom(errors, row->observed_unix > 0, "observed_unix",
                      "must be positive");
     validates_custom(errors, row->expires_unix > row->observed_unix,
-                     "expires_unix", "must be after observation");
+                     "expires_unix", "must be later than the time the machine status was observed");
     validates_custom(errors, row->received_unix > 0, "received_unix",
                      "must be positive");
 

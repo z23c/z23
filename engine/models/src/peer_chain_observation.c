@@ -59,16 +59,16 @@ bool db_peer_chain_observation_validate(const struct db_peer_chain_observation *
 {
     ar_errors_clear(errors);
     if (!o) {
-        validates_custom(errors, false, "record", "null observation");
+        validates_custom(errors, false, "record", "is missing; provide the peer status record");
         return !ar_errors_any(errors);
     }
     validates_non_negative(errors, o, observed_at);
     validates_custom(errors, strlen(o->addr) <= PEER_OBS_ADDR_MAX,
-                     "addr", "exceeds max length");
+                     "addr", "is too long; use a shorter peer address");
     validates_custom(errors, strlen(o->user_agent) <= PEER_OBS_UA_MAX,
-                     "user_agent", "exceeds max length");
+                     "user_agent", "is too long; use a shorter peer software name");
     validates_custom(errors, strlen(o->tip_hash) <= PEER_OBS_TIP_HEX,
-                     "tip_hash", "exceeds max length");
+                     "tip_hash", "is too long; use a block ID of at most 64 characters");
     validates_custom(errors,
                      model_string_is_printable(o->addr),
                      "addr", "contains non-printable characters");
