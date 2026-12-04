@@ -74,7 +74,7 @@ static size_t factoids_emit_zslp_first_tokens(uint8_t *buf, size_t cap,
         "<h3>First 10 Tokens</h3>"
         "<table class='txlist'>"
         "<tr><th>Ticker</th><th>Name</th><th>Decimals</th>"
-        "<th>Genesis Block</th><th>Token ID</th></tr>");
+        "<th>First Block</th><th>Token ID</th></tr>");
     {
         sqlite3_stmt *s = NULL;
         const char *sql = "SELECT ticker, name, decimals, genesis_height, hex(token_id) "
@@ -115,9 +115,9 @@ static size_t factoids_emit_dust_script_types(uint8_t *buf, size_t cap,
     size_t max = cap;
 
     APPEND(off, r, max,
-        "<h3>UTXOs by script type</h3>"
+        "<h3>Unspent coins by spending rule</h3>"
         "<table class='txlist'>"
-        "<tr><th>Type</th><th>UTXOs</th><th>Value (ZCL)</th></tr>");
+        "<tr><th>Spending rule</th><th>Unspent outputs</th><th>Value (ZCL)</th></tr>");
     {
         sqlite3_stmt *s = NULL;
         const char *sql =

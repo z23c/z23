@@ -363,10 +363,10 @@ static size_t explorer_stats_build_verified_summary(uint8_t *r, size_t max,
         "<tr><td>addresses</td><td>%" PRId64 "</td></tr>"
         "</table>"
         "<p style='color:#888;font-size:0.9em;margin-top:14px'>"
-        "Some historical charts (per-year transactions, difficulty over "
-        "time, empty-block ratio) require a fully populated block-history "
-        "index. The current datadir has a partial index pending backfill; "
-        "those charts will appear once the indexer completes."
+        "Some history charts are not ready yet: yearly transactions, mining "
+        "difficulty over time, and the share of blocks with no payments. "
+        "This explorer is still filling in older block records. "
+        "Check back after that finishes to see these charts."
         "</p>"
         EXPLORER_FOOTER,
         chain_height, supply_str, utxo_count,
