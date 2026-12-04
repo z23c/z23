@@ -129,4 +129,40 @@ enum vcs_c23_shadow_election_error vcs_c23_shadow_election_build(
     struct vcs_c23_shadow_election_seat *seats, size_t seat_capacity,
     struct vcs_c23_shadow_election_v1 *out);
 
+/* Allocation-free fixture ballot. Wire order follows the fields below;
+ * integers are little endian, followed by a fixed SHAKE-192s signature.
+ * Slug is nonempty lowercase [a-z0-9._-], NUL terminated and zero padded.
+ * All supplied spans must be accessible, stable and pairwise disjoint,
+ * including the full output capacity and length pointer. Wrapped spans are
+ * rejected. Failure leaves every caller output unchanged. Verification
+ * checks an optional raw 48-byte voter key pin before signature validation.
+ * Authentication confers no live election or deployment authority. */
+#define ZCODE_SHADOW_ELECTION_PQ_DOMAIN "z23.zcode.shadow_election.pq.v1"
+#define ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE 224u
+#define ZCODE_SHADOW_ELECTION_PQ_SIGNATURE_SIZE 16224u
+#define ZCODE_SHADOW_ELECTION_PQ_WIRE_SIZE \
+    (ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE + \
+     ZCODE_SHADOW_ELECTION_PQ_SIGNATURE_SIZE)
+
+struct zcode_shadow_election_pq {
+    uint8_t election_root[32];
+    uint8_t policy_root[32];
+    uint8_t choice_root[32];
+    uint8_t voter_pk[48];
+    uint64_t cast_at_unix;
+    uint32_t weight_bps; /* 1..10000 */
+    uint32_t election_flags;
+    char election_slug[64];
+};
+
+[[nodiscard]] bool zcode_shadow_election_pq_sign(
+    const struct zcode_shadow_election_pq *ballot, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool zcode_shadow_election_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t voter_pk_pin[48],
+    struct zcode_shadow_election_pq *out);
+[[nodiscard]] bool zcode_shadow_election_pq_matches_election(
+    const struct zcode_shadow_election_pq *ballot,
+    const uint8_t election_root[32], const uint8_t policy_root[32]);
+
 #endif /* ZCL_VCS_ZCODE_SHADOW_ELECTION_H */

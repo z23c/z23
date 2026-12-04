@@ -7,6 +7,7 @@
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -647,4 +648,126 @@ done:
         memset(seats, 0, seat_capacity * sizeof(*seats));
     }
     return error;
+}
+
+/* These ballots authenticate fixture claims, not election authority. */
+static bool shadow_pq_span(const void *p, size_t n)
+{
+    return p && n <= UINTPTR_MAX - (uintptr_t)p;
+}
+
+static bool shadow_pq_disjoint(const void *const *p, const size_t *n,
+                               size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!shadow_pq_span(p[i], n[i])) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t a = (uintptr_t)p[i], b = (uintptr_t)p[j];
+            if (n[i] && n[j] &&
+                (a <= b ? b - a < n[i] : a - b < n[j])) return false;
+        }
+    }
+    return true;
+}
+
+static bool shadow_pq_valid(const struct zcode_shadow_election_pq *ballot)
+{
+    if (!ballot->weight_bps || ballot->weight_bps > 10000u ||
+        !ballot->election_slug[0]) return false;
+    bool ended = false;
+    for (size_t i = 0; i < sizeof ballot->election_slug; ++i) {
+        unsigned char c = (unsigned char)ballot->election_slug[i];
+        if (!c) ended = true;
+        else if (ended || !((c >= 'a' && c <= 'z') ||
+                           (c >= '0' && c <= '9') ||
+                           c == '.' || c == '_' || c == '-')) return false;
+    }
+    return ended;
+}
+
+static void shadow_pq_encode(const struct zcode_shadow_election_pq *b,
+                              uint8_t payload[ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE])
+{
+    memcpy(payload, b->election_root, 32);
+    memcpy(payload + 32, b->policy_root, 32);
+    memcpy(payload + 64, b->choice_root, 32);
+    memcpy(payload + 96, b->voter_pk, 48);
+    zcl_write_u64_le(payload + 144, b->cast_at_unix);
+    zcl_write_u32_le(payload + 152, b->weight_bps);
+    zcl_write_u32_le(payload + 156, b->election_flags);
+    memcpy(payload + 160, b->election_slug, 64);
+}
+
+static void shadow_pq_decode(const uint8_t *payload,
+                              struct zcode_shadow_election_pq *b)
+{
+    memcpy(b->election_root, payload, 32);
+    memcpy(b->policy_root, payload + 32, 32);
+    memcpy(b->choice_root, payload + 64, 32);
+    memcpy(b->voter_pk, payload + 96, 48);
+    b->cast_at_unix = zcl_read_u64_le(payload + 144);
+    b->weight_bps = zcl_read_u32_le(payload + 152);
+    b->election_flags = zcl_read_u32_le(payload + 156);
+    memcpy(b->election_slug, payload + 160, 64);
+}
+
+bool zcode_shadow_election_pq_sign(
+    const struct zcode_shadow_election_pq *ballot, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const void *spans[] = {ballot, sk, out, out_len};
+    const size_t sizes[] = {sizeof *ballot, 96, out_cap, sizeof *out_len};
+    if (!shadow_pq_disjoint(spans, sizes, 4)) return false;
+    if (out_cap < ZCODE_SHADOW_ELECTION_PQ_WIRE_SIZE ||
+        !shadow_pq_valid(ballot)) return false;
+
+    uint8_t wire[ZCODE_SHADOW_ELECTION_PQ_WIRE_SIZE];
+    size_t sig_len = 0;
+    shadow_pq_encode(ballot, wire);
+    uint8_t *sig = wire + ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE;
+    if (!zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_ELECTION_PQ_DOMAIN, wire,
+            ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE, sk, 96, sig,
+            ZCODE_SHADOW_ELECTION_PQ_SIGNATURE_SIZE, &sig_len) ||
+        sig_len != ZCODE_SHADOW_ELECTION_PQ_SIGNATURE_SIZE ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_ELECTION_PQ_DOMAIN, wire,
+            ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE, ballot->voter_pk, 48,
+            sig, sig_len)) return false;
+    memcpy(out, wire, sizeof wire);
+    *out_len = sizeof wire;
+    return true;
+}
+
+bool zcode_shadow_election_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t voter_pk_pin[48],
+    struct zcode_shadow_election_pq *out)
+{
+    const void *spans[] = {wire, out, voter_pk_pin};
+    const size_t sizes[] = {wire_len, sizeof *out, 48};
+    if (!shadow_pq_disjoint(spans, sizes, voter_pk_pin ? 3 : 2) ||
+        wire_len != ZCODE_SHADOW_ELECTION_PQ_WIRE_SIZE) return false;
+    struct zcode_shadow_election_pq ballot = {0};
+    shadow_pq_decode(wire, &ballot);
+    if (!shadow_pq_valid(&ballot) ||
+        (voter_pk_pin && memcmp(voter_pk_pin, ballot.voter_pk, 48)))
+        return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_ELECTION_PQ_DOMAIN, wire,
+            ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE, ballot.voter_pk, 48,
+            wire + ZCODE_SHADOW_ELECTION_PQ_PAYLOAD_SIZE,
+            ZCODE_SHADOW_ELECTION_PQ_SIGNATURE_SIZE)) return false;
+    *out = ballot;
+    return true;
+}
+
+bool zcode_shadow_election_pq_matches_election(
+    const struct zcode_shadow_election_pq *ballot,
+    const uint8_t election_root[32], const uint8_t policy_root[32])
+{
+    const void *spans[] = {ballot, election_root, policy_root};
+    const size_t sizes[] = {sizeof *ballot, 32, 32};
+    return shadow_pq_disjoint(spans, sizes, 3) && shadow_pq_valid(ballot) &&
+           !memcmp(ballot->election_root, election_root, 32) &&
+           !memcmp(ballot->policy_root, policy_root, 32);
 }

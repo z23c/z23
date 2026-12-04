@@ -3,7 +3,10 @@
 #include "test/test_core.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/ed25519.h"
 #include "vcs/zcode_seed.h"
 #include "vcs/zcode_shadow_election.h"
@@ -44,7 +47,30 @@ static enum vcs_c23_shadow_election_error seed_observed_election_build(
 #define vcs_c23_evidence_snapshot_build seed_observed_snapshot_build
 #define vcs_c23_shadow_election_build seed_observed_election_build
 #define qsort seed_observe_sort
+static bool seed_observed_pq_sign(const struct zcode_shadow_election_pq *,
+    const uint8_t[96], uint8_t *, size_t, size_t *);
+static bool seed_observed_pq_verify(const uint8_t *, size_t,
+    const uint8_t[48], struct zcode_shadow_election_pq *);
+static bool seed_observed_pq_matches(const struct zcode_shadow_election_pq *,
+    const uint8_t[32], const uint8_t[32]);
+static size_t shadow_pq_verify_calls;
+static bool shadow_pq_observe_verify(enum zcl_slhdsa_envelope_alg alg,
+    const char *domain, const uint8_t *payload, size_t payload_len,
+    const uint8_t *pk, size_t pk_len, const uint8_t *sig, size_t sig_len)
+{
+    shadow_pq_verify_calls++;
+    return zcl_slhdsa_envelope_verify(alg, domain, payload, payload_len,
+                                    pk, pk_len, sig, sig_len);
+}
+#define zcl_slhdsa_envelope_verify shadow_pq_observe_verify
+#define zcode_shadow_election_pq_sign seed_observed_pq_sign
+#define zcode_shadow_election_pq_verify seed_observed_pq_verify
+#define zcode_shadow_election_pq_matches_election seed_observed_pq_matches
 #include "../../../contexts/commons/modules/vcs/src/zcode_shadow_election.c"
+#undef zcode_shadow_election_pq_sign
+#undef zcode_shadow_election_pq_verify
+#undef zcode_shadow_election_pq_matches_election
+#undef zcl_slhdsa_envelope_verify
 #undef qsort
 #undef vcs_c23_shadow_election_build
 #undef vcs_c23_evidence_snapshot_build
@@ -518,10 +544,221 @@ static int seed_empty_evidence_regression(void)
     return failures;
 }
 
+/* Full-sized storage keeps deliberately aliased arguments valid C objects. */
+union shadow_pq_storage {
+    struct zcode_shadow_election_pq ballot;
+    size_t length;
+    uint8_t bytes[16448u + 256u];
+};
+
+static int shadow_pq_roundtrip(struct zcode_shadow_election_pq *ballot,
+                               uint8_t sk[96], uint8_t wire[16448])
+{
+    int failures = 0;
+    TEST("SLH-DSA shadow ballot binds every field and domain") {
+        uint8_t again[16448];
+        size_t n = 99;
+        ASSERT(zcode_shadow_election_pq_sign(ballot, sk, wire, 16448, &n));
+        ASSERT_EQ(n, 16448);
+        const uint8_t timestamp[] = {8, 7, 6, 5, 4, 3, 2, 1};
+        ASSERT(memcmp(wire + 144, timestamp, sizeof(timestamp)) == 0);
+        ASSERT_EQ(wire[152], 0x10); ASSERT_EQ(wire[153], 0x27);
+        ASSERT(zcode_shadow_election_pq_sign(ballot, sk, again, sizeof(again), &n));
+        ASSERT(memcmp(wire, again, sizeof(again)) == 0);
+        struct zcode_shadow_election_pq parsed;
+        ASSERT(zcode_shadow_election_pq_verify(wire, n, NULL, &parsed));
+        ASSERT(zcode_shadow_election_pq_verify(wire, n, ballot->voter_pk, &parsed));
+        ASSERT(memcmp(parsed.election_root, ballot->election_root, 32) == 0);
+        ASSERT(memcmp(parsed.policy_root, ballot->policy_root, 32) == 0);
+        ASSERT(memcmp(parsed.choice_root, ballot->choice_root, 32) == 0);
+        ASSERT(memcmp(parsed.voter_pk, ballot->voter_pk, 48) == 0);
+        ASSERT_EQ(parsed.cast_at_unix, ballot->cast_at_unix);
+        ASSERT_EQ(parsed.weight_bps, ballot->weight_bps);
+        ASSERT_EQ(parsed.election_flags, ballot->election_flags);
+        ASSERT(memcmp(parsed.election_slug, ballot->election_slug, 64) == 0);
+        ASSERT(zcode_shadow_election_pq_matches_election(
+            &parsed, ballot->election_root, ballot->policy_root));
+        uint8_t other[48]; memset(other, 0x79, sizeof(other));
+        ASSERT(!zcode_shadow_election_pq_matches_election(
+            &parsed, other, ballot->policy_root));
+        ASSERT(!zcode_shadow_election_pq_matches_election(
+            &parsed, ballot->election_root, other));
+        ASSERT(!zcode_shadow_election_pq_verify(wire, n, other, &parsed));
+        shadow_pq_verify_calls = 0;
+        ASSERT(!seed_observed_pq_verify(wire, n, other, &parsed));
+        ASSERT_EQ(shadow_pq_verify_calls, 0);
+        ASSERT(seed_observed_pq_verify(wire, n, ballot->voter_pk, &parsed));
+        ASSERT_EQ(shadow_pq_verify_calls, 1);
+        /* Mutate each bound field and both ends of the signature. */
+        const size_t offsets[] = {0, 32, 64, 96, 144, 152, 156, 160, 223, 224, 16447};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            memcpy(again, wire, sizeof(again)); again[offsets[i]] ^= 1;
+            memset(&parsed, 0xa5, sizeof(parsed));
+            ASSERT(!zcode_shadow_election_pq_verify(again, sizeof(again), NULL, &parsed));
+            const uint8_t *bytes = (const uint8_t *)&parsed;
+            for (size_t j = 0; j < sizeof(parsed); j++) ASSERT_EQ(bytes[j], 0xa5);
+        }
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.shadow_election.pq.v2", wire, 224,
+            ballot->voter_pk, 48, wire + 224, 16224));
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_256S,
+            "z23.zcode.shadow_election.pq.v1", wire, 224,
+            ballot->voter_pk, 48, wire + 224, 16224));
+        (void)seed_observed_pq_sign;
+        (void)seed_observed_pq_verify;
+        (void)seed_observed_pq_matches;
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int shadow_pq_invalid(const struct zcode_shadow_election_pq *ballot,
+                             const uint8_t sk[96], const uint8_t wire[16448])
+{
+    int failures = 0;
+    TEST("shadow PQ ballot rejects malformed fields, lengths and keys") {
+        struct zcode_shadow_election_pq bad, parsed;
+        uint8_t out[16449]; size_t n;
+        for (size_t i = 0; i < 7; i++) {
+            bad = *ballot;
+            switch (i) {
+            case 0: bad.weight_bps = 0; break;
+            case 1: bad.weight_bps = 10001; break;
+            case 2: memset(bad.election_slug, 0, 64); break;
+            case 3: bad.election_slug[0] = 'A'; break;
+            case 4: bad.election_slug[0] = ':'; break;
+            case 5: memset(bad.election_slug, 'a', 64); break;
+            default: bad.election_slug[63] = 'x'; break;
+            }
+            memset(out, 0xa5, sizeof(out)); n = 99;
+            ASSERT(!zcode_shadow_election_pq_sign(&bad, sk, out, sizeof(out), &n));
+            ASSERT_EQ(n, 99);
+            for (size_t j = 0; j < sizeof(out); j++) ASSERT_EQ(out[j], 0xa5);
+        }
+        uint8_t wrong_sk[96]; memcpy(wrong_sk, sk, 96); wrong_sk[95] ^= 1;
+        bool accepted = zcode_shadow_election_pq_sign(ballot, wrong_sk, out, sizeof(out), &n);
+        memory_cleanse(wrong_sk, sizeof(wrong_sk));
+        ASSERT(!accepted);
+        ASSERT(!zcode_shadow_election_pq_sign(NULL, sk, out, sizeof(out), &n));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, NULL, out, sizeof(out), &n));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, NULL, sizeof(out), &n));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, out, sizeof(out), NULL));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, out, 16447, &n));
+        ASSERT(!zcode_shadow_election_pq_verify(NULL, 16448, NULL, &parsed));
+        ASSERT(!zcode_shadow_election_pq_verify(wire, 16448, NULL, NULL));
+        const size_t lengths[] = {0, 1, 223, 224, 16447, 16449, SIZE_MAX};
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+            ASSERT(!zcode_shadow_election_pq_verify(wire, lengths[i], NULL, &parsed));
+        ASSERT(!zcode_shadow_election_pq_matches_election(NULL, ballot->election_root, ballot->policy_root));
+        ASSERT(!zcode_shadow_election_pq_matches_election(ballot, NULL, ballot->policy_root));
+        ASSERT(!zcode_shadow_election_pq_matches_election(ballot, ballot->election_root, NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int shadow_pq_aliases(const struct zcode_shadow_election_pq *ballot,
+                             const uint8_t sk[96], const uint8_t wire[16448])
+{
+    int failures = 0;
+    TEST("shadow PQ buffers reject pairwise alias and wrapping ranges before writes") {
+        union shadow_pq_storage a, b;
+        size_t n = 7;
+        memset(&a, 0xa5, sizeof(a));
+        a.ballot = *ballot;
+        b = a;
+        ASSERT(!zcode_shadow_election_pq_sign(&a.ballot, sk, a.bytes, sizeof(a.bytes), &n));
+        ASSERT(memcmp(&a, &b, sizeof(a)) == 0);
+        ASSERT(!zcode_shadow_election_pq_sign(&a.ballot, a.bytes, b.bytes, sizeof(b.bytes), &n));
+        memcpy(a.bytes, sk, 96);
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, a.bytes, a.bytes, sizeof(a.bytes), &n));
+        a.ballot = *ballot;
+        ASSERT(!zcode_shadow_election_pq_sign(&a.ballot, sk, b.bytes, sizeof(b.bytes), &a.length));
+        memcpy(a.bytes, sk, 96);
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, a.bytes, b.bytes, sizeof(b.bytes), &a.length));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, a.bytes, sizeof(a.bytes), &a.length));
+        /* Conflict only in the unused output capacity must still reject. */
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, a.bytes, sizeof(a.bytes),
+            (size_t *)(void *)(a.bytes + 16448)));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, a.bytes, SIZE_MAX, &n));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk,
+            (uint8_t *)(uintptr_t)(UINTPTR_MAX - 8), 16448, &n));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot, sk, a.bytes, sizeof(a.bytes),
+            (size_t *)(uintptr_t)(UINTPTR_MAX - 1)));
+        ASSERT(!zcode_shadow_election_pq_sign(
+            (const struct zcode_shadow_election_pq *)(uintptr_t)(UINTPTR_MAX - 1),
+            sk, a.bytes, sizeof(a.bytes), &n));
+        ASSERT(!zcode_shadow_election_pq_sign(ballot,
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 1), a.bytes, sizeof(a.bytes), &n));
+        memcpy(a.bytes, wire, 16448);
+        ASSERT(!zcode_shadow_election_pq_verify(a.bytes, 16448, NULL, &a.ballot));
+        ASSERT(!zcode_shadow_election_pq_verify(a.bytes, 16448, a.bytes + 96, &b.ballot));
+        ASSERT(!zcode_shadow_election_pq_verify(a.bytes, 16448, b.bytes, &b.ballot));
+        ASSERT(!zcode_shadow_election_pq_verify(
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 1), 16448, NULL, &b.ballot));
+        ASSERT(!zcode_shadow_election_pq_verify(a.bytes, 16448,
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 1), &b.ballot));
+        ASSERT(!zcode_shadow_election_pq_verify(a.bytes, 16448, NULL,
+            (struct zcode_shadow_election_pq *)(uintptr_t)(UINTPTR_MAX - 1)));
+        a.ballot = *ballot;
+        ASSERT(!zcode_shadow_election_pq_matches_election(
+            &a.ballot, a.bytes, ballot->policy_root));
+        ASSERT(!zcode_shadow_election_pq_matches_election(
+            &a.ballot, ballot->election_root, a.bytes));
+        ASSERT(!zcode_shadow_election_pq_matches_election(ballot, a.bytes, a.bytes));
+        ASSERT(!zcode_shadow_election_pq_matches_election(
+            (const struct zcode_shadow_election_pq *)(uintptr_t)(UINTPTR_MAX - 1),
+            a.bytes, b.bytes));
+        ASSERT(!zcode_shadow_election_pq_matches_election(ballot,
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 1), a.bytes));
+        ASSERT(!zcode_shadow_election_pq_matches_election(ballot, a.bytes,
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 1)));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_shadow_pq(void)
+{
+    struct zcode_shadow_election_pq ballot = {0};
+    uint8_t seed[72], sk[96], wire[16448];
+    for (size_t i = 0; i < sizeof(seed); i++) seed[i] = (uint8_t)i;
+    bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof(seed), ballot.voter_pk, sizeof(ballot.voter_pk),
+        sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof(seed));
+    if (!ok) { memory_cleanse(sk, sizeof(sk)); return 1; }
+    memset(ballot.election_root, 1, 32);
+    memset(ballot.policy_root, 2, 32);
+    memset(ballot.choice_root, 3, 32);
+    ballot.cast_at_unix = UINT64_C(0x0102030405060708);
+    ballot.weight_bps = 10000;
+    ballot.election_flags = UINT32_C(0x80000001);
+    memcpy(ballot.election_slug, "shadow_2026.12-04", 17);
+    int failures = shadow_pq_roundtrip(&ballot, sk, wire);
+    if (failures == 0) {
+        failures += shadow_pq_invalid(&ballot, sk, wire);
+        failures += shadow_pq_aliases(&ballot, sk, wire);
+        /* Both inclusive weight limits and the longest canonical slug. */
+        ballot.weight_bps = 1;
+        memset(ballot.election_slug, 'a', 63);
+        ballot.election_slug[63] = 0;
+        size_t n = 0;
+        struct zcode_shadow_election_pq parsed;
+        if (!zcode_shadow_election_pq_sign(&ballot, sk, wire, sizeof(wire), &n) ||
+            !zcode_shadow_election_pq_verify(wire, n, NULL, &parsed) ||
+            parsed.weight_bps != 1 || memcmp(parsed.election_slug, ballot.election_slug, 64))
+            failures++;
+    }
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
 int test_zcode_seed_election(void)
 {
     int failures = test_seed_wire() + test_seed_maturity() +
-                   test_shadow_elections() + seed_empty_evidence_regression();
+                   test_shadow_elections() + seed_empty_evidence_regression() +
+                   test_shadow_pq();
     TEST("C23 seed and shadow election APIs fail closed") {
         struct vcs_c23_seed_v1 seed;
         struct vcs_c23_shadow_election_v1 election;
