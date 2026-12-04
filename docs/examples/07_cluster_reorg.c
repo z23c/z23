@@ -143,7 +143,8 @@ int main(void)
            (unsigned long long)CLUSTER_SEED);
     struct simnet_cluster *cluster = simnet_cluster_init(2, CLUSTER_SEED);
     if (!cluster) {
-        fprintf(stderr, "FAIL: simnet_cluster_init returned NULL\n");
+        fprintf(stderr, "FAIL: could not create the two simulated nodes. "
+                        "Check available memory, then rerun this example.\n");
         return 1;
     }
 

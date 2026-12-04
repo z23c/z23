@@ -106,7 +106,8 @@ static bool run_and_check_one(const struct byz_demo_case *tc, int idx, int total
     }
 
     if (!ran) {
-        printf("FAIL (fixture could not be built)\n");
+        printf("FAIL (could not prepare this simulated block or header; "
+               "check the earlier diagnostics for the setup failure)\n");
         return false;
     }
 

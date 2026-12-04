@@ -149,7 +149,8 @@ static int verify_reloaded_tape(const char *label, seed_tape_t *rep,
     int failures = 0;
     printf("      -- %s --\n", label);
     if (!rep) {
-        fprintf(stderr, "FAIL: reload (%s) returned NULL\n", label);
+        fprintf(stderr, "FAIL: could not reload the recorded tape (%s). "
+                        "Check the earlier save and capture diagnostics.\n", label);
         failures++;
         return failures;
     }
