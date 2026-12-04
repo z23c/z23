@@ -63,7 +63,7 @@ struct zcl_result subordinate_work_admission_observe(
     struct subordinate_work_facts *out)
 {
     if (!out)
-        return ZCL_ERR(-1, "subordinate work observation requires output");
+        return ZCL_ERR(-1, "Background work readiness could not be checked because the output buffer is missing. Provide an output buffer and try again.");
     memset(out, 0, sizeof(*out));
     struct node_db_status status;
     memset(&status, 0, sizeof(status));

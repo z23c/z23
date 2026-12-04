@@ -272,7 +272,7 @@ static void ncrawl_dial_onion_phase(struct ncrawl_round_acc *acc,
         int dial = nonion < lim->onion_per_round ? nonion
                                                  : lim->onion_per_round;
         ncrawl_bank_unprobed_range(acc, addrs, onion_idx, dial, nonion,
-                                   "onion per-round cap");
+                                   "Tor check limit reached; please wait to retry.");
         int64_t deadline = -1;
         if (lim->onion_round_budget_ms > 0)
             deadline = platform_time_monotonic_us() +
@@ -282,7 +282,7 @@ static void ncrawl_dial_onion_phase(struct ncrawl_round_acc *acc,
         ncrawl_dial_group(acc, addrs, onion_idx, dial, fn,
                           lim->onion_concurrent, lim->onion_timeout_ms,
                           lim->onion_timeout_ms, deadline,
-                          "onion round budget spent");
+                          "Tor time limit reached; please wait to retry.");
     }
 }
 

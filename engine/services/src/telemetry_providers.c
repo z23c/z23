@@ -62,7 +62,7 @@ static bool tp_fill_runtime(void *snapshot)
     const char *why = NULL;
     if (runtime_dump_state_fill((struct runtime_snapshot *)snapshot, &why))
         return true;
-    LOG_FAIL("telemetry_providers", "runtime collector could not fill: %s",
+    LOG_FAIL("telemetry_providers", "Runtime status could not be read. Try checking status again: %s",
              why ? why : "no reason given");
 }
 
@@ -126,10 +126,10 @@ bool telemetry_provider_collect(const struct telemetry_provider *p, void *buf,
 {
     if (!p || !buf)
         LOG_FAIL("telemetry_providers",
-                 "collect needs both a provider and a buffer");
+                 "Status could not be collected because its data source or output buffer is missing. Try checking status again.");
     if (buf_sz < p->snapshot_size)
         LOG_FAIL("telemetry_providers",
-                 "buffer too small for domain %s: have %zu bytes, need %zu",
+                 "Status for %s could not be collected: the output buffer has %zu bytes but needs %zu. Retry with a larger buffer.",
                  p->domain, buf_sz, p->snapshot_size);
     memset(buf, 0, p->snapshot_size);
     return p->fill(buf);
