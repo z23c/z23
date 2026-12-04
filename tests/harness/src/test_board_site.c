@@ -172,6 +172,27 @@ static bool bsw_json(const char *resp, struct json_value *doc)
     return json_read(doc, body, strlen(body));
 }
 
+static void bsw_presentation_checks(const char *resp, int *failed)
+{
+    const char *required[] = {
+        "<title>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; — Z23 Wiki</title>",
+        "class='wiki-meta'", "Revision:", "Signer:", "Updated:",
+        "href='/wiki'>Back to Wiki</a>",
+        "href='/wiki/presentation.txt'>Plain text (.txt)</a>",
+        "href='/wiki/presentation.json'>JSON</a>",
+        "white-space:pre-wrap;overflow-wrap:anywhere;",
+        "<pre>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; prose",
+    };
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+        if (!strstr(resp, required[i])) {
+            fprintf(stderr, "wiki presentation missing: %s\n", required[i]);
+            (*failed)++;
+        }
+    }
+    if (strstr(resp, "<script>") || strstr(resp, "class='kv'"))
+        (*failed)++;
+}
+
 static int test_board_site_wiki(void)
 {
     int failures = 0;
@@ -262,6 +283,10 @@ static int test_board_site_wiki(void)
         ASSERT(strstr(resp, "Content-Security-Policy: default-src 'none'"));
         ASSERT(strstr(resp, "X-Content-Type-Options: nosniff"));
         ASSERT(strstr(resp, "untrusted knowledge"));
+        ASSERT(strstr(resp, "href='/wiki/start'"));
+        ASSERT(strstr(resp, "href='/wiki/home'"));
+        ASSERT(strstr(resp, "href='/zcode'"));
+        ASSERT(strstr(resp, "href='/explorer'"));
         ASSERT(strstr(resp, hex_zeta));
         ASSERT(strstr(resp, hex_a2));
         ASSERT(!strstr(resp, hex_a1));
@@ -392,6 +417,14 @@ static int test_board_site_wiki(void)
         ASSERT(strstr(resp, "200 OK"));
         ASSERT_EQ((int)strlen(bsw_body(resp)), 0);
         ASSERT(strstr(bsw_get("POST", "/wiki"), "405 Method Not Allowed"));
+
+        /* Signed hostile title/body exercise the production HTML renderer. */
+        uint8_t presentation_id[32];
+        ASSERT(bsw_add(&db, seed, pk, "presentation",
+                       "<script>alert(\"x\")</script>", "lane-a",
+                       "<script>alert('x')</script> & prose", 0, now + 7,
+                       NULL, presentation_id));
+        bsw_presentation_checks(bsw_get("GET", "/wiki/presentation"), &failures);
 
         app_runtime_set_current(NULL);
         node_db_close(&db);

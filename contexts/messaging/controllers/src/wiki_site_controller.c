@@ -496,6 +496,12 @@ static size_t ws_index_html(char *buf, size_t cap, const struct ws_row *rows,
     off += site_emit_global_nav(buf + off, cap - off, NULL);
     SITE_APPEND(off, buf, cap, "<main id='content'><h1>Wiki</h1><p>%s</p>",
                 WS_NOTICE);
+    SITE_APPEND(off, buf, cap,
+        "<p>Explore signed notes, shared lessons and practical documentation.</p>"
+        "<nav aria-label='Wiki shortcuts'><a href='/wiki/start'>Start here</a>"
+        " &middot; <a href='/wiki/home'>Wiki home</a>"
+        " &middot; <a href='/zcode'>Zcode</a>"
+        " &middot; <a href='/explorer'>Explorer</a></nav>");
     const char *base = rq->base;
     if (rq->author_bound)
         SITE_APPEND(off, buf, cap, "<p class='mono'>Selected signer: %s</p>", base + strlen(base) - 64);
@@ -782,7 +788,17 @@ static size_t ws_page_html(char *buf, size_t cap, const struct ws_page *pg,
     fleet_board_id_to_hex(p->post.host_pubkey, who);
     ws_iso(p->post.created_at, when);
     const char *title = pg->entry ? ws_str(pg->entry, "topic") : pg->title;
-    size_t off = site_emit_head(buf, cap, "Wiki page", site_css, "measure");
+    if (!title[0]) title = p->post.slug;
+    char page_title[FLEET_BOARD_TITLE_MAX * 3 * WS_ESC_FACTOR + 64];
+    size_t title_len = ws_put_esc(page_title, sizeof(page_title), 0, title);
+    SITE_APPEND(title_len, page_title, sizeof(page_title), " — Z23 Wiki");
+    size_t off = site_emit_head(buf, cap, page_title, site_css, "measure");
+    SITE_APPEND(off, buf, cap,
+        "<style>.wiki-article pre{white-space:pre-wrap;overflow-wrap:anywhere;"
+        "line-height:1.65;font-family:inherit;font-size:16px}"
+        ".wiki-meta{display:flex;flex-wrap:wrap;gap:.5rem 1rem;"
+        "align-items:baseline;font-size:14px;margin:1rem 0}"
+        ".wiki-article{overflow-wrap:anywhere;line-height:1.65}</style>");
     off += site_emit_global_nav(buf + off, cap - off, NULL);
     SITE_APPEND(off, buf, cap, "<main id='content'><h1>");
     off = ws_put_esc(buf, cap, off, title[0] ? title : p->post.slug);
@@ -793,13 +809,19 @@ static size_t ws_page_html(char *buf, size_t cap, const struct ws_page *pg,
             "failed verification; this is the newest revision that "
             "verifies.</p>");
     SITE_APPEND(off, buf, cap,
-        "<div class='kv'><b>page</b><span class='val mono'>%s</span></div>"
-        "<div class='kv'><b>revision</b><span class='val mono' "
-        "title='%s'>%.12s</span></div>"
-        "<div class='kv'><b>signer</b><span class='val mono' "
-        "title='%s'>%.16s</span></div>"
-        "<div class='kv'><b>updated</b><span class='val'>%s</span></div>",
-        p->post.slug, rev, rev, who, who, when);
+        "<div class='wiki-meta' aria-label='Page metadata'><span>Page: ");
+    off = ws_put_esc(buf, cap, off, p->post.slug);
+    SITE_APPEND(off, buf, cap,
+        "</span><span>Revision: <code title='%s'>%.12s</code></span>"
+        "<span>Signer: <code title='%s'>%.16s</code></span>"
+        "<span>Updated: <time datetime='%s'>%s</time></span></div>"
+        "<nav aria-label='Page formats'><a href='%s'>Back to Wiki</a>"
+        " &middot; <a href='%s/", rev, rev, who, who, when, when, base, base);
+    off = ws_put_esc(buf, cap, off, p->post.slug);
+    SITE_APPEND(off, buf, cap, ".txt'>Plain text (.txt)</a>"
+        " &middot; <a href='%s/", base);
+    off = ws_put_esc(buf, cap, off, p->post.slug);
+    SITE_APPEND(off, buf, cap, ".json'>JSON</a></nav><article class='wiki-article'>");
     if (pg->entry) {
         off = ws_entry_html(buf, cap, off, pg->entry);
     } else {
@@ -807,10 +829,7 @@ static size_t ws_page_html(char *buf, size_t cap, const struct ws_page *pg,
         off = ws_put_page_text(buf, cap, off, pg->text, base);
         SITE_APPEND(off, buf, cap, "</pre>");
     }
-    SITE_APPEND(off, buf, cap,
-        "<p><a href='%s'>&larr; all wiki pages</a> &middot; "
-        "<a href='%s/%s.json'>JSON form</a></p></main>",
-        base, base, p->post.slug);
+    SITE_APPEND(off, buf, cap, "</article></main>");
     off += site_emit_footer(buf + off, cap - off, NULL);
     return off;
 }
