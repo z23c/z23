@@ -189,7 +189,7 @@ static int demonstrate_redeem_path(struct simnet *sim,
     uint8_t redeem_contract[HTLC_CONTRACT_SIZE], redeem_secret[32];
     if (!build_htlc(redeem_locktime, bob_pkh, alice_pkh,
                     &redeem_p2sh, redeem_contract, redeem_secret)) {
-        fprintf(stderr, "FAIL: could not build redeem-path HTLC script\n");
+        fprintf(stderr, "FAIL: could not build redeem-path HTLC script. The example could not prepare the contract for bob to claim. Check build_htlc inputs and earlier diagnostics.\n");
         return 1;
     }
     printf("      secret   = %02x%02x%02x%02x...(32 bytes, from htlc_generate_secret;"
@@ -259,7 +259,7 @@ static int demonstrate_refund_path(struct simnet *sim,
     uint8_t refund_contract[HTLC_CONTRACT_SIZE], refund_secret[32];
     if (!build_htlc(refund_locktime, bob_pkh, alice_pkh,
                     &refund_p2sh, refund_contract, refund_secret)) {
-        fprintf(stderr, "FAIL: could not build refund-path HTLC script\n");
+        fprintf(stderr, "FAIL: could not build refund-path HTLC script. The example could not prepare the contract for alice to reclaim after the timeout. Check build_htlc inputs and earlier diagnostics.\n");
         return 1;
     }
 
@@ -291,7 +291,7 @@ static int demonstrate_refund_path(struct simnet *sim,
            refund_locktime, simnet_mempool_reject_name(early_reject.reason));
 
     if (!simnet_mint_to_height(sim, (int)refund_locktime)) {
-        fprintf(stderr, "FAIL: could not advance chain to the locktime height\n");
+        fprintf(stderr, "FAIL: could not advance chain to the locktime height. The example stopped before the refund could become eligible. Check earlier block-validation diagnostics.\n");
         return 1;
     }
     if (!simnet_mempool_add(sim, &refund_tx, NULL) ||

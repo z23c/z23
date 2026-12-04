@@ -205,8 +205,8 @@ int main(void)
      * covers, so the wallet's coin selection must pull BOTH inputs into one
      * transaction, and the two named recipients force two distinct outputs
      * (plus a change output back to alice). */
-    printf("[2/4] building multi-input/multi-output transparent tx"
-           " (2 inputs -> 2 recipients + change)...\n");
+    printf("[2/4] combining two coins into one transaction:"
+           " pay bob and carol, then return the change to alice...\n");
     struct simnet_wallet_recipient recips[2] = {
         { .wallet = bob, .amount = 60000 },
         { .wallet = carol, .amount = 30000 },
@@ -224,7 +224,8 @@ int main(void)
      * ahead purely so the contract is well-formed (this example only
      * exercises the redeem path, not the refund timeout path — see
      * test_simnet_txkit.c for the refund-before-timeout negative case). */
-    printf("[3/4] funding a P2SH HTLC output (real 97-byte contract)...\n");
+    printf("[3/4] placing coins in a hash-time-locked contract (HTLC),"
+           " protected by a script hash (P2SH; 97-byte contract)...\n");
     struct simnet_tx_result fund3;
     assert(simnet_wallet_fund(alice, 200000, &fund3));
 
@@ -245,7 +246,7 @@ int main(void)
      * "spend a script, not a plain pubkey hash" shape — connect_block's
      * structural/value checks apply exactly as they do for a P2PKH spend;
      * only the scriptSig contents differ. */
-    printf("[4/4] redeeming the P2SH HTLC (reveal secret)...\n");
+    printf("[4/4] revealing the secret to claim the contract's coins...\n");
     struct transaction redeem_tx;
     struct simnet_tx_result redeem;
     assert(build_htlc_redeem(&redeem_tx, &htlc_fund.txid, 150000,

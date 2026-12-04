@@ -181,11 +181,11 @@ static int open_simnet_and_node_db(struct simnet *sim, struct node_db *db)
      * through chain_params_get(), which asserts one was chosen. */
     chain_params_select(CHAIN_MAIN);
 
-    if (!simnet_init(sim)) { fprintf(stderr, "simnet_init failed\n"); return 1; }
+    if (!simnet_init(sim)) { fprintf(stderr, "simnet_init failed: the example could not start its in-memory chain. Check the earlier diagnostics before running it again.\n"); return 1; }
 
     memset(db, 0, sizeof(*db));
     if (!node_db_open(db, ":memory:")) {
-        fprintf(stderr, "node_db_open failed\n"); return 1;
+        fprintf(stderr, "node_db_open failed: the example could not open its in-memory name database. Check the earlier database diagnostics before running it again.\n"); return 1;
     }
     return 0;
 }
