@@ -27,7 +27,8 @@ static bool record_output(struct output_state *out, int written) {
 
 static int finish_output(const struct output_state *out, int result) {
   if (out->attempted && (out->failed || fflush(stdout) != 0 || ferror(stdout))) {
-    fprintf(stderr, "zpath: write error\n");
+    fprintf(stderr, "zpath: write error. Check that the destination is writable "
+                    "and has space; if piping, check that the receiving command is still reading.\n");
     return 1;
   }
   return result;
@@ -40,7 +41,7 @@ static int each1(const char *op, int argc, char **argv,
     char buf[ZPATH_MAX * 2 + 8];
     size_t need = fn(buf, sizeof(buf), argv[i]);
     if (need == SIZE_MAX) {
-      fprintf(stderr, "zpath: %s: input too long\n", op);
+      fprintf(stderr, "zpath: %s: input too long. Try a shorter path.\n", op);
       rc = 1;
       continue;
     }
@@ -59,11 +60,13 @@ static size_t dir_fn(char *b, size_t c, const char *p) {
 static int join_paths(int argc, char **argv, struct output_state *out) {
   char buf[ZPATH_MAX * 2 + 8];
   if (argc != 4) {
-    fprintf(stderr, "usage: zpath join A B\n");
+    fprintf(stderr, "usage: zpath join A B\n"
+                    "Provide two paths to combine. Quote paths containing spaces.\n"
+                    "Try: zpath join documents report.txt\n");
     return 2;
   }
   if (zpath_join(buf, sizeof(buf), argv[2], argv[3]) == SIZE_MAX) {
-    fprintf(stderr, "zpath: join: input too long\n");
+    fprintf(stderr, "zpath: join: input too long. Try shorter paths.\n");
     return 1;
   }
   record_output(out, printf("%s\n", buf));
@@ -73,11 +76,13 @@ static int join_paths(int argc, char **argv, struct output_state *out) {
 static int basename_path(int argc, char **argv, struct output_state *out) {
   char buf[ZPATH_MAX + 8];
   if (argc < 3 || argc > 4) {
-    fprintf(stderr, "usage: zpath basename PATH [SUFFIX]\n");
+    fprintf(stderr, "usage: zpath basename PATH [SUFFIX]\n"
+                    "Show the final name in a path, optionally removing a suffix.\n"
+                    "Try: zpath basename documents/report.txt .txt\n");
     return 2;
   }
   if (zpath_basename(buf, sizeof(buf), argv[2], argc == 4 ? argv[3] : NULL) == SIZE_MAX) {
-    fprintf(stderr, "zpath: basename: input too long\n");
+    fprintf(stderr, "zpath: basename: input too long. Try a shorter path.\n");
     return 1;
   }
   record_output(out, printf("%s\n", buf));

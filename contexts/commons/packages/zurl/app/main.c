@@ -13,7 +13,10 @@ static void show(FILE *output, const char *name, const char *text, zurl_span s,
 
 static int cli_run(int argc, char **argv, FILE *output) {
   if (argc < 2) {
-    fprintf(stderr, "usage: zurl URI [URI ...]\n");
+    fprintf(stderr, "usage: zurl URI [URI ...]\n"
+                    "Show the parts of each web address or URI.\n"
+                    "Try: zurl 'https://example.com/path?name=value'\n"
+                    "Quote addresses that contain shell characters such as &.\n");
     return 2;
   }
   int rc = 0;
@@ -40,7 +43,8 @@ static int cli_run(int argc, char **argv, FILE *output) {
     show(output, "fragment", t, u.fragment, u.has_fragment);
   }
   if (fflush(output) != 0 || ferror(output)) {
-    fputs("zurl: output write failed\n", stderr);
+    fputs("zurl: output write failed. Check that the destination is writable "
+          "and has space; if piping, check that the receiving command is still reading.\n", stderr);
     return 1;
   }
   return rc;

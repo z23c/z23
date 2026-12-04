@@ -20,7 +20,8 @@ static size_t stream_decode_prefix(const unsigned char *in, size_t n) {
 
 static int finish_output(FILE *output, int rc) {
   if (fflush(output) != 0 || ferror(output)) {
-    fputs("zpct: write error\n", stderr);
+    fputs("zpct: write error. Check that the destination is writable "
+          "and has space; if piping, check that the receiving command is still reading.\n", stderr);
     return 1;
   }
   return rc;
@@ -62,7 +63,8 @@ static int do_stream(int decode, zpct_set set, FILE *source, FILE *output) {
 
 static int write_argument(FILE *output, const char *bytes, size_t size) {
   if (fwrite(bytes, 1, size, output) != size || fputc('\n', output) == EOF) {
-    fputs("zpct: write error\n", stderr);
+    fputs("zpct: write error. Check that the destination is writable "
+          "and has space; if piping, check that the receiving command is still reading.\n", stderr);
     return 1;
   }
   return 0;
