@@ -6039,6 +6039,8 @@ $(ZCODE_PACKAGE_REGISTRY_CHECK_BIN): tools/zcode_package_registry_check.c \
 		contexts/commons/modules/vcs/src/package_manifest.c \
 		contexts/commons/modules/vcs/src/package_recipe.c contexts/commons/modules/vcs/src/package_deps.c \
 		contexts/commons/modules/vcs/src/package_capsule.c contexts/commons/modules/vcs/src/package_release.c \
+		$(wildcard platform/modules/slhdsa/src/*.c) \
+		$(wildcard platform/modules/slhdsa/include/slhdsa/*.h) platform/modules/slhdsa/src/slhdsa_internal.h \
 		platform/modules/json/src/json.c platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c \
 		platform/modules/base/src/cleanse.c platform/modules/base/src/safe_alloc.c platform/modules/base/src/log_level.c \
 		platform/modules/platform/src/clock.c platform/modules/platform/src/directory_compat.c \
@@ -6047,6 +6049,7 @@ $(ZCODE_PACKAGE_REGISTRY_CHECK_BIN): tools/zcode_package_registry_check.c \
 	$(CC) -std=c23 -D_GNU_SOURCE $(ZCL_PLATFORM_CPPFLAGS) \
 	    -O2 -Wall -Wextra -Werror -pedantic \
 	    -Icontexts/commons/modules/vcs/include -Iplatform/modules/json/include -Iplatform/modules/codec/include -Iplatform/modules/sha3/include \
+	    -Iplatform/modules/slhdsa/include \
 	    -Icore/modules/crypto/include -Iplatform/modules/base/include -Iplatform/modules/util/include \
 	    -Iplatform/modules/platform/include -Ivendor/include -o $@ $(filter %.c,$^) \
 	    $(NODE_SECP_ARCHIVE) -lpthread -lm
@@ -9214,6 +9217,7 @@ $(BIN_DIR)/package-factory: tools/package_factory.c \
 		contexts/commons/modules/vcs/src/signed_evidence.c \
 		core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
 		platform/modules/sha3/src/sha3.c \
+		platform/modules/slhdsa/src/slhdsa_envelope.c \
 		platform/modules/slhdsa/src/fors.c platform/modules/slhdsa/src/hash.c \
 		platform/modules/slhdsa/src/params.c platform/modules/slhdsa/src/slhdsa.c \
 		platform/modules/slhdsa/src/tree.c platform/modules/slhdsa/src/wots.c \

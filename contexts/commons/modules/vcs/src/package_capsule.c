@@ -4,6 +4,7 @@
 #include "vcs/package_capsule.h"
 
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "util/safe_alloc.h"
 
 #include "vcs_priv.h"
@@ -214,4 +215,162 @@ enum vcs_package_capsule_error vcs_package_capsule_root(
     sha3_256_finalize(&sha, out);
     free(wire);
     return VCS_PACKAGE_CAPSULE_OK;
+}
+
+/* Range arithmetic precedes every dereference, including read-only inputs. */
+struct capsule_pq_range { const void *ptr; size_t len; };
+
+static bool capsule_pq_ranges(const struct capsule_pq_range *ranges, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uintptr_t a = (uintptr_t)ranges[i].ptr;
+        if (!a || ranges[i].len > UINTPTR_MAX - a)
+            return false;
+        for (size_t j = 0; j < i; j++) {
+            uintptr_t b = (uintptr_t)ranges[j].ptr;
+            if (a < b + ranges[j].len && b < a + ranges[i].len)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool capsule_pq_valid(const struct vcs_package_capsule_pq *pq)
+{
+    if (!pq->capsule_bytes || !pq->file_count || !pq->package_name[0])
+        return false;
+    bool ended = false;
+    for (size_t i = 0; i < sizeof(pq->package_name); i++) {
+        unsigned char c = (unsigned char)pq->package_name[i];
+        if (!c) {
+            ended = true;
+            continue;
+        }
+        if (ended || !((c >= 'a' && c <= 'z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                       c == '/' || c == '-'))
+            return false;
+    }
+    return ended;
+}
+
+static const uint8_t capsule_pq_magic[8] =
+    { 'Z', '2', '3', 'C', 'P', 'Q', '\r', '\n' };
+
+static void capsule_pq_encode(const struct vcs_package_capsule_pq *pq,
+                              uint8_t wire[VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES])
+{
+    memcpy(wire, capsule_pq_magic, 8);
+    vcs_wr_u16le(wire + 8, 1);
+    vcs_wr_u16le(wire + 10, ZCL_SLHDSA_ENV_SHAKE_192S);
+    memcpy(wire + 12, pq->capsule_root, 32);
+    memcpy(wire + 44, pq->source_root, 32);
+    memcpy(wire + 76, pq->deps_merkle_root, 32);
+    memcpy(wire + 108, pq->sealer_pk, 48);
+    vcs_wr_u64le(wire + 156, pq->sealed_at_unix);
+    vcs_wr_u64le(wire + 164, pq->capsule_bytes);
+    vcs_wr_u32le(wire + 172, pq->file_count);
+    vcs_wr_u32le(wire + 176, pq->capsule_flags);
+    memcpy(wire + 180, pq->package_name, 64);
+}
+
+bool vcs_package_capsule_pq_sign(const struct vcs_package_capsule_pq *capsule,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    const struct capsule_pq_range ranges[] = {
+        {capsule, sizeof(*capsule)}, {sk, sk_len}, {out, out_cap},
+        {out_len, sizeof(*out_len)}
+    };
+    if (!capsule_pq_ranges(ranges, 4) ||
+        sk_len != VCS_PACKAGE_CAPSULE_PQ_SECRET_KEY_BYTES ||
+        out_cap < VCS_PACKAGE_CAPSULE_PQ_WIRE_BYTES || !capsule_pq_valid(capsule))
+        return false;
+    uint8_t wire[VCS_PACKAGE_CAPSULE_PQ_WIRE_BYTES];
+    capsule_pq_encode(capsule, wire);
+    size_t signature_len = 0;
+    if (!zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PACKAGE_CAPSULE_PQ_DOMAIN, wire,
+            VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES, sk, sk_len,
+            wire + VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES,
+            VCS_PACKAGE_CAPSULE_PQ_SIGNATURE_BYTES, &signature_len) ||
+        signature_len != VCS_PACKAGE_CAPSULE_PQ_SIGNATURE_BYTES ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PACKAGE_CAPSULE_PQ_DOMAIN, wire,
+            VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES, capsule->sealer_pk, 48,
+            wire + VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES, signature_len))
+        return false;
+    memcpy(out, wire, sizeof(wire));
+    *out_len = sizeof(wire);
+    return true;
+}
+
+bool vcs_package_capsule_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_sealer_pk, struct vcs_package_capsule_pq *out)
+{
+    struct capsule_pq_range ranges[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {expected_sealer_pk, 48}
+    };
+    if (!capsule_pq_ranges(ranges, expected_sealer_pk ? 3 : 2) ||
+        wire_len != VCS_PACKAGE_CAPSULE_PQ_WIRE_BYTES ||
+        memcmp(wire, capsule_pq_magic, 8) || vcs_rd_u16le(wire + 8) != 1 ||
+        vcs_rd_u16le(wire + 10) != ZCL_SLHDSA_ENV_SHAKE_192S)
+        return false;
+    if (expected_sealer_pk && memcmp(wire + 108, expected_sealer_pk, 48))
+        return false;
+    struct vcs_package_capsule_pq pq = {0};
+    memcpy(pq.capsule_root, wire + 12, 32);
+    memcpy(pq.source_root, wire + 44, 32);
+    memcpy(pq.deps_merkle_root, wire + 76, 32);
+    memcpy(pq.sealer_pk, wire + 108, 48);
+    pq.sealed_at_unix = vcs_rd_u64le(wire + 156);
+    pq.capsule_bytes = vcs_rd_u64le(wire + 164);
+    pq.file_count = vcs_rd_u32le(wire + 172);
+    pq.capsule_flags = vcs_rd_u32le(wire + 176);
+    memcpy(pq.package_name, wire + 180, 64);
+    if (!capsule_pq_valid(&pq) ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PACKAGE_CAPSULE_PQ_DOMAIN, wire,
+            VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES, pq.sealer_pk, 48,
+            wire + VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES,
+            VCS_PACKAGE_CAPSULE_PQ_SIGNATURE_BYTES))
+        return false;
+    memcpy(pq.signature, wire + VCS_PACKAGE_CAPSULE_PQ_PAYLOAD_BYTES,
+           sizeof(pq.signature));
+    *out = pq;
+    return true;
+}
+
+bool vcs_package_capsule_pq_matches_capsule(const struct vcs_package_capsule_pq *pq,
+    const struct vcs_package_capsule *capsule)
+{
+    const struct capsule_pq_range ranges[] = {
+        {pq, sizeof(*pq)}, {capsule, sizeof(*capsule)}
+    };
+    if (!capsule_pq_ranges(ranges, 2) || !capsule_pq_valid(pq) ||
+        capsule_validate(capsule) != VCS_PACKAGE_CAPSULE_OK)
+        return false;
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, capsule_domain, sizeof(capsule_domain));
+    sha3_256_write(&sha, capsule_magic, sizeof(capsule_magic));
+    uint8_t fixed[4];
+    vcs_wr_u16le(fixed, VCS_PACKAGE_CAPSULE_VERSION);
+    vcs_wr_u16le(fixed + 2, (uint16_t)capsule->count);
+    sha3_256_write(&sha, fixed, sizeof(fixed));
+    size_t total = sizeof(capsule_magic) + sizeof(fixed);
+    for (size_t i = 0; i < capsule->count; i++) {
+        size_t len = strlen(capsule->headers[i].path);
+        if (total > VCS_PACKAGE_CAPSULE_MAX_WIRE_BYTES - 34u ||
+            len > VCS_PACKAGE_CAPSULE_MAX_WIRE_BYTES - total - 34u)
+            return false;
+        vcs_wr_u16le(fixed, (uint16_t)len);
+        sha3_256_write(&sha, fixed, 2);
+        sha3_256_write(&sha, (const uint8_t *)capsule->headers[i].path, len);
+        sha3_256_write(&sha, capsule->headers[i].file_root, 32);
+        total += len + 34u;
+    }
+    uint8_t root[32];
+    sha3_256_finalize(&sha, root);
+    return pq->capsule_bytes == total && !memcmp(pq->capsule_root, root, 32);
 }
