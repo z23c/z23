@@ -210,9 +210,9 @@ bool boot_legacy_index_snapshot(const char *zcd_idx_path,
     }
     if (!snap_ok)
         fprintf(stderr,
-                "[boot] ldb_snapshot_make(%s) failed: %s; "
-                "skipping the zclassicd index import (headers "
-                "sync from the network instead)\n",
+                "[boot] Could not copy the zclassicd block index at %s: %s; "
+                "skipping this import. Block headers will "
+                "sync from the network instead; no action is needed.\n",
                 zcd_idx_path, snap_err);
     return snap_ok;
 }

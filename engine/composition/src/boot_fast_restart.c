@@ -770,8 +770,8 @@ bool boot_bg_quick_check_start(const struct boot_bg_quick_check_target *target)
     if (thread_registry_spawn("bg_quick_check",  // thread-supervision-ok:bounded quick_check, shutdown-cancelled, registry-reaped
                               boot_bg_quick_check_entry, copy, NULL) != 0) {
         fprintf(stderr,
-                "WARNING: failed to spawn background quick_check thread "
-                "for %s\n", copy->label);
+                "WARNING: Could not start the background database check "
+                "for %s. Restart the node to try the check again.\n", copy->label);
         free(copy);
         return false;
     }

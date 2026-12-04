@@ -222,7 +222,8 @@ bool mesh_machines_fill_live_identity(
     if (!v2_identity_public_fingerprint(receipt->responder_noise_static,
                                         row->responder_noise_fingerprint)) {
         LOG_ERROR(MESH_MACHINES_TAG,
-                  "refresh: responder fingerprint derivation failed");
+                  "Could not calculate the remote machine's identity fingerprint. "
+                  "Try refreshing the machine list again.");
         memset(row->responder_noise_fingerprint, 0, 32);
         return false;
     }
