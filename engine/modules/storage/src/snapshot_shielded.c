@@ -224,11 +224,11 @@ bool snapshot_shielded_write(FILE *out, struct sha3_256_ctx *ctx,
                              const struct snapshot_shielded *s)
 {
     if (write_args_have_null(out, ctx, s)) {
-        LOG_FAIL("snap_shielded", "write: null arg");
+        LOG_FAIL("snap_shielded", "Cannot write the shielded snapshot: required output or snapshot data is missing; report this error");
         return false;
     }
     if (write_has_unbacked_section(s)) {
-        LOG_FAIL("snap_shielded", "write: nonzero length with null blob");
+        LOG_FAIL("snap_shielded", "Cannot write the shielded snapshot: a section is missing its data; report this error");
         return false;
     }
 
@@ -237,14 +237,14 @@ bool snapshot_shielded_write(FILE *out, struct sha3_256_ctx *ctx,
     zcl_write_u32_le(hdr, s->sapling_len);
     if (!emit(out, ctx, hdr, 4) ||
         !emit(out, ctx, s->sapling, s->sapling_len)) {
-        LOG_FAIL("snap_shielded", "write: sapling section failed");
+        LOG_FAIL("snap_shielded", "Could not write the Sapling snapshot section; check free disk space and output file access");
         return false;
     }
     /* [u32 sprout_len][sprout] */
     zcl_write_u32_le(hdr, s->sprout_len);
     if (!emit(out, ctx, hdr, 4) ||
         !emit(out, ctx, s->sprout, s->sprout_len)) {
-        LOG_FAIL("snap_shielded", "write: sprout section failed");
+        LOG_FAIL("snap_shielded", "Could not write the Sprout snapshot section; check free disk space and output file access");
         return false;
     }
     /* [u64 nf_count][records] */
@@ -252,7 +252,7 @@ bool snapshot_shielded_write(FILE *out, struct sha3_256_ctx *ctx,
     if (!emit(out, ctx, hdr, 8) ||
         !emit(out, ctx, s->nf_records,
               (size_t)s->nf_count * SNAPSHOT_NF_RECORD_BYTES)) {
-        LOG_FAIL("snap_shielded", "write: nullifier section failed");
+        LOG_FAIL("snap_shielded", "Could not write the snapshot's shielded spend records; check free disk space and output file access");
         return false;
     }
     return true;

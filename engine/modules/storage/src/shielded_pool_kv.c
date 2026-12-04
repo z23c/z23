@@ -46,7 +46,7 @@ bool shielded_pool_kv_ensure_schema(sqlite3 *db)
         "  ironwood INTEGER"
         ")", NULL, NULL, &err);
     if (rc != SQLITE_OK) {
-        LOG_WARN(SP_SUBSYS, "ensure_schema failed: %s",
+        LOG_WARN(SP_SUBSYS, "Could not prepare storage for shielded pool totals; check database access and free disk space: %s",
                  err ? err : sqlite3_errmsg(db));
         sqlite3_free(err);
         return false;
@@ -56,7 +56,7 @@ bool shielded_pool_kv_ensure_schema(sqlite3 *db)
     if (!exists && sqlite3_exec(db,
             "ALTER TABLE shielded_pool_totals ADD COLUMN ironwood INTEGER",
             NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN(SP_SUBSYS, "ensure_schema Ironwood migration failed: %s",
+        LOG_WARN(SP_SUBSYS, "Could not update storage for Ironwood pool totals; check database access and free disk space: %s",
                  err ? err : sqlite3_errmsg(db));
         sqlite3_free(err);
         return false;

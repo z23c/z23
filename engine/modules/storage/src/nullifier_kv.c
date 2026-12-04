@@ -689,7 +689,7 @@ int nullifier_kv_table_presence(sqlite3 *db)
     if (sqlite3_prepare_v2(db,
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nullifiers'",
         -1, &s, NULL) != SQLITE_OK) {
-        LOG_WARN("nullifier_kv", "[nullifier_kv] table_exists prepare: %s",
+        LOG_WARN("nullifier_kv", "[nullifier_kv] Could not check for shielded spend records; check the database error: %s",
                  sqlite3_errmsg(db));
         return -1;
     }
