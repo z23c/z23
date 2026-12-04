@@ -13,15 +13,24 @@ size_t json_rpc_request(const char *method,
                         const struct json_value *id,
                         char *out, size_t out_size)
 {
-    struct json_value req;
-    json_init(&req);
-    json_set_object(&req);
-    json_push_kv_str(&req, "method", method);
-    json_push_kv(&req, "params", params);
-    json_push_kv(&req, "id", id);
-    size_t n = json_write(&req, out, out_size > 1 ? out_size - 2 : 0);
-    if (n + 1 < out_size) { out[n] = '\n'; out[n + 1] = '\0'; }
-    json_free(&req);
+    if (!out || out_size == 0) return 0;
+    out[0] = '\0';
+    if (!method || !params || !id || out_size < 3) return 0;
+    /* Borrow only for serialization: no copies, allocations or ownership transfer. */
+    char *keys[] = { "method", "params", "id" };
+    struct json_value values[] = {
+        { .type = JSON_STR, .val.s = (char *)method }, *params, *id
+    };
+    const struct json_value req = {
+        .type = JSON_OBJ, .keys = keys, .children = values, .num_children = 3
+    };
+    size_t n = json_write(&req, out, out_size - 1);
+    if (n >= out_size - 1) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[n] = '\n';
+    out[n + 1] = '\0';
     return n + 1;
 }
 
@@ -49,22 +58,37 @@ size_t json_rpc_error_response(char *buf, size_t buflen, int code,
                                const char *id_json)
 {
     if (!buf || buflen == 0) return 0;
-    size_t pos = 0;
-    int n;
-    if (method) {
-        n = snprintf(buf + pos, buflen - pos,
-                     "{\"result\":null,\"error\":{\"code\":%d,"
-                     "\"message\":\"%s\",\"method\":\"%s\"},\"id\":%s}",
-                     code, message ? message : "",
-                     method, id_json ? id_json : "null");
-    } else {
-        n = snprintf(buf + pos, buflen - pos,
-                     "{\"result\":null,\"error\":{\"code\":%d,"
-                     "\"message\":\"%s\"},\"id\":%s}",
-                     code, message ? message : "",
-                     id_json ? id_json : "null");
+    buf[0] = '\0';
+    const char *raw_id = id_json ? id_json : "null";
+    size_t id_len = strlen(raw_id);
+    if (!json_valid(raw_id, id_len)) return 0;
+    char *error_keys[] = { "code", "message", "method" };
+    struct json_value error_values[] = {
+        { .type = JSON_INT, .val.i = code },
+        { .type = JSON_STR, .val.s = (char *)(message ? message : "") },
+        { .type = JSON_STR, .val.s = (char *)method }
+    };
+    char *keys[] = { "result", "error" };
+    struct json_value values[] = {
+        { .type = JSON_NULL },
+        { .type = JSON_OBJ, .keys = error_keys, .children = error_values,
+          .num_children = method ? 3 : 2 }
+    };
+    const struct json_value response = {
+        .type = JSON_OBJ, .keys = keys, .children = values, .num_children = 2
+    };
+    size_t n = json_write(&response, buf, buflen);
+    /* Replace the final brace with the validated raw id and closing brace.
+     * Subtract only after checking; retain room for the final NUL. */
+    if (n >= buflen || buflen - n <= 6 || id_len >= buflen - n - 6) {
+        buf[0] = '\0';
+        return 0;
     }
-    if (n < 0) return 0;
-    return (size_t)n < buflen ? (size_t)n : buflen - 1;
+    memcpy(buf + n - 1, ",\"id\":", 6);
+    memcpy(buf + n + 5, raw_id, id_len);
+    n += 5 + id_len;
+    buf[n++] = '}';
+    buf[n] = '\0';
+    return n;
 }
 

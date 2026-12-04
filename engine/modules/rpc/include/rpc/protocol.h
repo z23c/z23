@@ -63,9 +63,10 @@ enum rpc_error_code {
 /* Serialize a JSON-RPC request {"method":...,"params":...,"id":...} into out.
  * params and id are referenced as-is (not copied/escaped beyond JSON encoding).
  * The body is written, then a single '\n' terminator is appended and out is
- * NUL-terminated when there is room (out_size leaves 2 bytes for "\n\0").
+ * NUL-terminated on success (out_size leaves 2 bytes for "\n\0").
  * Returns the body length plus one (the count of bytes written including the
- * newline, excluding the NUL). Truncates silently if out_size is too small. */
+ * newline, excluding the NUL). Returns zero on NULL arguments or insufficient
+ * capacity; clears out when it is non-NULL and out_size is nonzero. */
 size_t json_rpc_request(const char *method,
                         const struct json_value *params,
                         const struct json_value *id,
@@ -81,7 +82,8 @@ void json_rpc_error_full(struct json_value *out, int code,
 /* Write a complete JSON-RPC error response string:
  *   {"result":null,"error":{"code":N,"message":"...","method":"..."},"id":V}
  * method may be NULL.  id_json may be NULL (emits "null").
- * Returns bytes written (excluding NUL). */
+ * Returns bytes written (excluding NUL), or zero on insufficient capacity or
+ * invalid id_json. On failure, clears buf when buf and buflen are nonzero. */
 size_t json_rpc_error_response(char *buf, size_t buflen, int code,
                                const char *message, const char *method,
                                const char *id_json);

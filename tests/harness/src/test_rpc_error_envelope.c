@@ -380,19 +380,58 @@ static int rpc_err_env_oom_includes_method(void)
     return failures;
 }
 
+static int rpc_protocol_request_bounds(void)
+{
+    const struct json_value params = { .type = JSON_ARR };
+    const struct json_value id = { .type = JSON_INT, .val.i = 7 };
+    const char expected[] = "{\"method\":\"ping\",\"params\":[],\"id\":7}\n";
+    char buf[sizeof(expected) + 1];
+    for (size_t cap = 0; cap <= sizeof(expected); cap++) {
+        memset(buf, 'X', sizeof(buf));
+        size_t n = json_rpc_request("ping", &params, &id, buf, cap);
+        if (buf[cap] != 'X') return 1;
+        if (cap < sizeof(expected)) {
+            if (n != 0 || (cap && buf[0] != '\0')) return 1;
+        } else if (n != sizeof(expected) - 1 || strcmp(buf, expected)) return 1;
+    }
+    if (json_rpc_request("ping", &params, &id, NULL, sizeof(buf))) return 1;
+    if (json_rpc_request(NULL, &params, &id, buf, sizeof(buf))) return 1;
+    if (json_rpc_request("ping", NULL, &id, buf, sizeof(buf))) return 1;
+    return json_rpc_request("ping", &params, NULL, buf, sizeof(buf)) != 0;
+}
+
+static int rpc_protocol_error_bounds(void)
+{
+    const char expected[] = "{\"result\":null,\"error\":{\"code\":-1,"
+        "\"message\":\"quote\\\"\\n\",\"method\":\"back\\\\slash\"},\"id\":7}";
+    char buf[sizeof(expected) + 1];
+    for (size_t cap = 0; cap <= sizeof(expected); cap++) {
+        memset(buf, 'X', sizeof(buf));
+        size_t n = json_rpc_error_response(buf, cap, -1,
+            "quote\"\n", "back\\slash", "7");
+        if (buf[cap] != 'X') return 1;
+        if (cap < sizeof(expected)) {
+            if (n != 0 || (cap && buf[0] != '\0')) return 1;
+        } else if (n != sizeof(expected) - 1 || strcmp(buf, expected)) return 1;
+    }
+    if (json_rpc_error_response(NULL, sizeof(buf), -1, "x", NULL, NULL)) return 1;
+    if (json_rpc_error_response(buf, sizeof(buf), -1, "x", NULL, "0,\"extra\":1"))
+        return 1;
+    return buf[0] != '\0';
+}
+
 static int rpc_err_env_response_small_buffer(void)
 {
     int failures = 0;
 
     /* ── Buffer edge cases ────────────────────────────────────── */
 
-    printf("error_response truncates safely on small buffer... ");
+    printf("error_response refuses small buffer... ");
     {
         char buf[32];
         size_t n = json_rpc_error_response(buf, sizeof(buf),
             -32700, "Parse error", NULL, NULL);
-        /* Should not crash, output truncated */
-        bool ok = n <= sizeof(buf) - 1;
+        bool ok = n == 0 && buf[0] == '\0';
         if (ok) printf("OK\n"); else { printf("FAIL\n"); failures++; }
     }
     return failures;
@@ -566,6 +605,8 @@ static int rpc_err_env_serialize_null_args(void)
 int test_rpc_error_envelope(void)
 {
     int failures = 0;
+    failures += rpc_protocol_request_bounds();
+    failures += rpc_protocol_error_bounds();
 
     failures += rpc_err_env_basic_shape();
     failures += rpc_err_env_full_with_method();
@@ -587,6 +628,6 @@ int test_rpc_error_envelope(void)
     failures += rpc_err_env_serialize_null_args();
 
     printf("\n%d rpc error envelope tests, %d failed\n",
-           22, failures);
+           24, failures);
     return failures;
 }
