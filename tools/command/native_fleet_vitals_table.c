@@ -985,7 +985,9 @@ void zcl_native_handle_fleet_vitals_table(
     size_t count = 0;
     int deadline = VT_DEADLINE_DEFAULT;
     if (!m || !screen) {
-        vt_refuse(reply, "TABLE_ALLOC", "the table could not be built", "alloc");
+        vt_refuse(reply, "TABLE_ALLOC",
+                  "Not enough memory to build the machine table. Free some memory, then retry.",
+                  "alloc");
     } else if (vt_input(request, m, &count, &deadline, reply)) {
         vt_measure_all(m, count, deadline);
         size_t order[VT_MACHINES_MAX];
@@ -1007,7 +1009,9 @@ void zcl_native_handle_fleet_vitals_table(
             reply->status = ZCL_COMMAND_STATUS_PASSED;
             reply->exit_code = ZCL_COMMAND_EXIT_OK;
         } else {
-            vt_refuse(reply, "TABLE_ALLOC", "the table could not be built", "alloc");
+            vt_refuse(reply, "TABLE_ALLOC",
+                      "Not enough memory to prepare the machine table response. Free some memory, then retry.",
+                      "alloc");
         }
     }
     free(screen);

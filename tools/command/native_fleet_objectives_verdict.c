@@ -262,7 +262,7 @@ static bool fvd_path(const struct zcl_command_request *request, char *out,
         if (snprintf(out, cap, "%s", given) < (int)cap)
             return true;
         fvd_fail(reply, ZCL_COMMAND_EXIT_INVALID, "PATH_TOO_LONG",
-                 "the snapshot path is too long", "");
+                 "The snapshot path is too long. Use a shorter path in snapshot, then retry.", "");
         return false;
     }
     if (platform_state_root_existing(root, sizeof(root)) &&

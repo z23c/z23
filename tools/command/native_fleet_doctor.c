@@ -351,7 +351,8 @@ static bool fd_needs_node(struct fd_ctx *ctx, struct json_value *checks,
     if (ctx->node_up)
         return false;
     fd_check(ctx, checks, name, "blocked",
-             "This needs a running node, and none answered.", FD_NEXT_NODE,
+             "This check needs a response from the selected node. Check its "
+             "status and RPC connection settings, then retry.", FD_NEXT_NODE,
              NULL);
     return true;
 }
