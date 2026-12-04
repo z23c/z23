@@ -50,7 +50,7 @@ size_t factoids_emit_checkpoint_rows(uint8_t *buf, size_t cap, size_t off,
             { "height",     height_s },
             { "time",       cp->height <= chain_height
                               ? ts
-                              : "<span style='color:#666'>Not yet reached</span>" },
+                              : "<span style='color:#666'>Not yet reached: this explorer has not reached this block. Check again later.</span>" },
             { "hash_short", hash_short },
             { "receipt",    cp->height <= chain_height ? rcpt : "--" },
         };

@@ -165,8 +165,9 @@ size_t factoids_emit_section_13_blocktimes(uint8_t *buf, size_t cap, size_t off,
 
     APPEND(off, r, max,
         "<h2 id='blocktimes'>13. Block Time Analysis</h2>"
-        "<p style='color:#888'>Pre-Buttercup target: 150s. "
-        "Post-Buttercup target: 75s. Actual times from chain data.</p>");
+        "<p style='color:#888'>Before the Buttercup upgrade, blocks were "
+        "expected every 150 seconds; after it, every 75 seconds. "
+        "The times below come from recorded block timestamps.</p>");
 
     off = blocktimes_emit_pre_buttercup_card(r, max, off, db);
     off = blocktimes_emit_post_buttercup_card(r, max, off, db, chain_height);
