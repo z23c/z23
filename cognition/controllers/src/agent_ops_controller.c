@@ -38,9 +38,9 @@ bool rpc_agent_ops(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "agentops\n"
-        "\nReturn the compact no-jq AI/operator command center contract:\n"
-        "direct fields, drill-down commands, and the top next architecture\n"
-        "work items.\n"
+        "\nGet a short overview of the APIs, services, and suggested next work.\n"
+        "Use the listed commands for more detail. Read top_next_work for\n"
+        "suggested tasks; no JSON filtering tool is needed.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.agent_ops.v2\", \"no_jq_required\":true, "
         "\"top_next_work\":[...] }\n");

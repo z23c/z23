@@ -57,8 +57,9 @@ bool rpc_agent_lanes(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "agentlanes\n"
-        "\nReturn the native lane topology contract for long-running canonical,\n"
-        "soak-evidence, and restartable development nodes.\n"
+        "\nList the node environments: the main node (canonical), the node\n"
+        "used for long-running checks (soak), and development nodes (dev).\n"
+        "Check current_runtime_lane to see which environment you are using.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.agent_lanes.v2\", "
         "\"lanes\":[...], \"current_runtime_lane\":{...} }\n");

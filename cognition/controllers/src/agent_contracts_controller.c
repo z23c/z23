@@ -65,8 +65,8 @@ bool rpc_agent_contracts(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "agentcontracts\n"
-        "\nReturn the versioned AI/operator API contracts and their native\n"
-        "and REST transport names.\n"
+        "\nFind the available APIs, their versions, and the names to use\n"
+        "from Z23 commands or REST requests. Start with the contracts list.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.agent_contracts.v2\", "
         "\"schemas\":[...] }\n");
