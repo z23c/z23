@@ -498,7 +498,9 @@ static int usage(const char *program)
             "usage: %s --title=<substring> "
             "(--key=1|2|3|4|c|tab|enter|left|right|up|down|pagedown|pageup|escape "
             "| --expect-count=N) "
-            "[--expect-pixels-change | --expect-window-replaced] [--timeout-ms=N]\n",
+            "[--expect-pixels-change | --expect-window-replaced] [--timeout-ms=N]\n"
+            "Choose a window using part of its title, then send a key or check how many windows match.\n"
+            "Use --expect-count=1 to check that exactly one matching window is present.\n",
             program);
     return 2;
 }

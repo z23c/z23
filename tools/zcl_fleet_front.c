@@ -934,7 +934,9 @@ static int ff_usage(const char *prog)
         "  listen-host: * (dual-stack wildcard) or a literal IP\n"
         "  gw-host: loopback only (127.0.0.1, localhost, ::1)\n"
         "  site-host:site-port: optional loopback HTTPS site for every path\n"
-        "    the gateway does not own; omitted (or empty) means no routing\n",
+        "    the gateway does not own; omitted (or empty) means no routing\n"
+        "  Replace each placeholder with your listener address, local gateway address,\n"
+        "  and TLS certificate and private key file paths, in the order shown above.\n",
         prog != NULL ? prog : "zcl-fleet-front");
     return 2;
 }

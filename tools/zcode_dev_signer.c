@@ -236,7 +236,11 @@ static void signer_usage(void)
             "  z23-package-sign --generate PATH\n"
             "  z23-package-sign --public --key-fd N\n"
             "  z23-package-sign --sign-digest 64HEX --key-fd N\n"
-            "  z23-package-sign --sign --key-fd N --digest-fd N --signature-fd N\n");
+            "  z23-package-sign --sign --key-fd N --digest-fd N --signature-fd N\n"
+            "Choose one operation above. PATH is the new key file to create; an existing file is never replaced.\n"
+            "N is an already-open file descriptor number. The key must be a regular file containing exactly 32 bytes.\n"
+            "64HEX is a 64-character lowercase hexadecimal digest. With --sign, read 32 digest bytes from --digest-fd\n"
+            "and write the 64-byte signature to --signature-fd.\n");
 }
 
 struct signer_options {
