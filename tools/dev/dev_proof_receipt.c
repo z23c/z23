@@ -530,7 +530,8 @@ bool zcl_dev_proof_receipt_admit(
     char cause[96] = "no_capture_in_this_binary";
     if (!capture || !capture(ctx, h, cause, sizeof(cause))) {
         if (why && why_len)
-            (void)snprintf(why, why_len, "remote_toolchain_unverifiable:%s",
+            (void)snprintf(why, why_len, "remote_toolchain_unverifiable:%.*s",
+                           (int)sizeof(cause),
                            cause[0] ? cause : "capture_failed");
         return false;
     }

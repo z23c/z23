@@ -176,6 +176,10 @@ static bool signer_paths(char *key_path, size_t key_cap,
 bool zcl_dev_proof_signer_paths(char *key_path, size_t key_cap,
                                 char *allow_path, size_t allow_cap)
 {
+    if (!signer_range_valid(key_path, key_path ? key_cap : 0) ||
+        !signer_range_valid(allow_path, allow_path ? allow_cap : 0) ||
+        signer_overlap(key_path, key_cap, allow_path, allow_cap))
+        return false;
     return signer_paths(key_path, key_cap, allow_path, allow_cap, true);
 }
 

@@ -382,6 +382,45 @@ static bool dps_toolchain(const struct zcl_dev_acceptance_receipt_v1 *r,
                                                  why, cap);
 }
 
+/* S572 focused helpers: also runnable in a standalone sanitizer fixture. */
+static bool dps_unterminated_capture(void *ctx, uint8_t roots[4][32],
+                                      char *why, size_t cap)
+{
+    (void)ctx;
+    (void)roots;
+    memset(why, 'x', cap);
+    return false;
+}
+
+static bool dps_capture_bounds(const struct zcl_dev_acceptance_receipt_v1 *r)
+{
+    char why[160], tiny[2] = {'a', 'b'};
+    const char prefix[] = "remote_toolchain_unverifiable:";
+    if (zcl_dev_proof_receipt_admit(r, DPS_LOCAL, DPS_BASE,
+            dps_unterminated_capture, NULL, why, sizeof(why))) return false;
+    if (strlen(why) != sizeof(prefix) - 1u + 96u ||
+        memcmp(why, prefix, sizeof(prefix) - 1u) != 0) return false;
+    for (size_t i = sizeof(prefix) - 1u; i < strlen(why); i++)
+        if (why[i] != 'x') return false;
+    if (zcl_dev_proof_receipt_admit(r, DPS_LOCAL, DPS_BASE,
+            dps_unterminated_capture, NULL, tiny, 1u)) return false;
+    if (tiny[0] != 0 || tiny[1] != 'b') return false;
+    return !zcl_dev_proof_receipt_admit(r, DPS_LOCAL, DPS_BASE,
+            dps_unterminated_capture, NULL, NULL, 0);
+}
+
+static bool dps_path_alias_bounds(void)
+{
+    char paths[256], before[256];
+    memset(paths, 'q', sizeof(paths));
+    memcpy(before, paths, sizeof(paths));
+    if (zcl_dev_proof_signer_paths(paths, 128, paths, 128) ||
+        zcl_dev_proof_signer_paths(paths, 128, paths + 64, 128) ||
+        zcl_dev_proof_signer_paths(paths + 64, 128, paths, 128)) return false;
+    return memcmp(paths, before, sizeof(paths)) == 0;
+}
+/* End S572 focused helpers. */
+
 static int test_dps_remote_toolchain(void)
 {
     int failures = 0;
@@ -407,6 +446,8 @@ static int test_dps_remote_toolchain(void)
         ASSERT(dps_validate(&foreign, why, sizeof(why)));
         ASSERT(!zcl_dev_proof_receipt_signer_is_local(&foreign));
         ASSERT(zcl_dev_proof_receipt_signer_is_local(&local));
+        ASSERT(dps_capture_bounds(&foreign));
+        ASSERT(dps_path_alias_bounds());
         /* (a) matching roots */
         ASSERT(dps_toolchain(&foreign, host, why, sizeof(why)));
         /* (b) each differing root is refused and named */
