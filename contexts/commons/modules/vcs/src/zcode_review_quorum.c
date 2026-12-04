@@ -8,6 +8,8 @@
 #include "zcode_factory_internal.h"
 
 #include "crypto/common.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/sha3.h"
 #include "vcs/blob_store.h"
 #include "vcs/package_store.h"
@@ -612,4 +614,259 @@ enum vcs_zcode_review_quorum_result vcs_zcode_review_quorum_evaluate(
                                     acc.approve_count, verdict_out->quorum_root)
         ? VCS_ZCODE_REVIEW_QUORUM_OK
         : VCS_ZCODE_REVIEW_QUORUM_BAD_POLICY;
+}
+
+/* PQ attestations deliberately share no Ed25519 admission or receipt path. */
+static bool zcrq_pq_overlap(const void *a, size_t an, const void *b, size_t bn)
+{
+    if (an == 0 || bn == 0)
+        return false;
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    if (an > UINTPTR_MAX - x || bn > UINTPTR_MAX - y)
+        return true;
+    return x < y + bn && y < x + an;
+}
+
+static bool zcrq_pq_nonzero(const uint8_t *bytes, size_t len)
+{
+    uint8_t any = 0;
+    for (size_t i = 0; i < len; ++i)
+        any |= bytes[i];
+    return any != 0;
+}
+
+static bool zcrq_pq_fields_valid(const struct zcode_review_pq_attestation *att)
+{
+    if (!zcrq_pq_nonzero(att->candidate_root, 32))
+        return false;
+    if (!zcrq_pq_nonzero(att->author_pk, 48))
+        return false;
+    if (!zcrq_pq_nonzero(att->reviewer_pk, 48))
+        return false;
+    if (att->verdict != ZCODE_REVIEW_PQ_APPROVE &&
+        att->verdict != ZCODE_REVIEW_PQ_REJECT)
+        return false;
+    if (att->expires_at_unix < att->reviewed_at_unix)
+        return false;
+    return memcmp(att->author_pk, att->reviewer_pk, 48) != 0;
+}
+
+static void zcrq_pq_pack(const struct zcode_review_pq_attestation *att,
+                         uint8_t payload[ZCODE_REVIEW_PQ_PAYLOAD_BYTES])
+{
+    memcpy(payload, att->candidate_root, 32);
+    memcpy(payload + 32, att->author_pk, 48);
+    memcpy(payload + 80, att->reviewer_pk, 48);
+    payload[128] = att->verdict;
+    WriteLE64(payload + 129, att->reviewed_at_unix);
+    WriteLE64(payload + 137, att->expires_at_unix);
+}
+
+static void zcrq_pq_unpack(const uint8_t *payload,
+                           struct zcode_review_pq_attestation *att)
+{
+    memset(att, 0, sizeof(*att));
+    memcpy(att->candidate_root, payload, 32);
+    memcpy(att->author_pk, payload + 32, 48);
+    memcpy(att->reviewer_pk, payload + 80, 48);
+    att->verdict = payload[128];
+    att->reviewed_at_unix = ReadLE64(payload + 129);
+    att->expires_at_unix = ReadLE64(payload + 137);
+}
+
+/* Every pair, including the two inputs, is disjoint before any write. */
+static bool zcrq_pq_sign_buffers(const struct zcode_review_pq_attestation *att,
+    const uint8_t *sk, uint8_t *out, size_t cap, size_t *len)
+{
+    const void *ptrs[4] = {att, sk, out, len};
+    const size_t sizes[4] = {sizeof(*att), 96, cap, sizeof(*len)};
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = i; j < 4; ++j) {
+            /* Self comparison checks unrepresentable address ranges. */
+            if (sizes[i] > UINTPTR_MAX - (uintptr_t)ptrs[i])
+                return false;
+            if (j != i && zcrq_pq_overlap(ptrs[i], sizes[i], ptrs[j], sizes[j]))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool zcode_review_pq_sign(const struct zcode_review_pq_attestation *att,
+    const uint8_t sk[96], uint8_t *out, size_t cap, size_t *len)
+{
+    if (!att || !sk || !out || !len || cap < ZCODE_REVIEW_PQ_WIRE_BYTES)
+        return false;
+    if (!zcrq_pq_sign_buffers(att, sk, out, cap, len))
+        return false;
+    if (!zcrq_pq_fields_valid(att) || memcmp(att->reviewer_pk, sk + 48, 48) != 0)
+        return false;
+    uint8_t scratch[ZCODE_REVIEW_PQ_WIRE_BYTES];
+    size_t sig_len = 0;
+    zcrq_pq_pack(att, scratch);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_REVIEW_PQ_DOMAIN, scratch, ZCODE_REVIEW_PQ_PAYLOAD_BYTES,
+        sk, 96, scratch + ZCODE_REVIEW_PQ_PAYLOAD_BYTES,
+        ZCODE_REVIEW_PQ_SIGNATURE_BYTES, &sig_len);
+    if (ok)
+        ok = sig_len == ZCODE_REVIEW_PQ_SIGNATURE_BYTES;
+    if (ok)
+        ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_REVIEW_PQ_DOMAIN, scratch, ZCODE_REVIEW_PQ_PAYLOAD_BYTES,
+            att->reviewer_pk, 48, scratch + ZCODE_REVIEW_PQ_PAYLOAD_BYTES, sig_len);
+    if (ok) {
+        memcpy(out, scratch, sizeof scratch);
+        *len = sizeof scratch;
+    }
+    memory_cleanse(scratch, sizeof scratch);
+    memory_cleanse(&sig_len, sizeof sig_len);
+    return ok;
+}
+
+static bool zcrq_pq_pins(const struct zcode_review_pq_attestation *att,
+    const uint8_t *candidate, const uint8_t *reviewer)
+{
+    if (candidate && memcmp(candidate, att->candidate_root, 32) != 0)
+        return false;
+    return !reviewer || memcmp(reviewer, att->reviewer_pk, 48) == 0;
+}
+
+static bool zcrq_pq_verify_alias(const uint8_t *wire, size_t wire_len,
+    const uint8_t *candidate, const uint8_t *reviewer,
+    const struct zcode_review_pq_attestation *out)
+{
+    if (!out)
+        return false;
+    if (zcrq_pq_overlap(out, sizeof(*out), wire, wire_len))
+        return true;
+    if (candidate && zcrq_pq_overlap(out, sizeof(*out), candidate, 32))
+        return true;
+    return reviewer && zcrq_pq_overlap(out, sizeof(*out), reviewer, 48);
+}
+
+bool zcode_review_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now, const uint8_t expected_candidate_root_opt[32],
+    const uint8_t expected_reviewer_pk_opt[48],
+    struct zcode_review_pq_attestation *out)
+{
+    if (!wire || wire_len != ZCODE_REVIEW_PQ_WIRE_BYTES)
+        return false;
+    if (zcrq_pq_verify_alias(wire, wire_len, expected_candidate_root_opt,
+            expected_reviewer_pk_opt, out))
+        return false;
+    struct zcode_review_pq_attestation att;
+    zcrq_pq_unpack(wire, &att);
+    if (!zcrq_pq_fields_valid(&att))
+        return false;
+    if (now < att.reviewed_at_unix || now > att.expires_at_unix)
+        return false;
+    if (!zcrq_pq_pins(&att, expected_candidate_root_opt, expected_reviewer_pk_opt))
+        return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_REVIEW_PQ_DOMAIN, wire, ZCODE_REVIEW_PQ_PAYLOAD_BYTES,
+        att.reviewer_pk, 48, wire + ZCODE_REVIEW_PQ_PAYLOAD_BYTES,
+        ZCODE_REVIEW_PQ_SIGNATURE_BYTES))
+        return false;
+    if (out)
+        *out = att;
+    return true;
+}
+
+static bool zcrq_pq_authenticated(const struct zcode_review_pq_wire *wire,
+    const uint8_t *candidate, const uint8_t *author, uint64_t now,
+    struct zcode_review_pq_attestation *att)
+{
+    if (!zcode_review_pq_verify(wire->wire, wire->wire_len, now, candidate, NULL, att))
+        return false;
+    return memcmp(att->author_pk, author, 48) == 0;
+}
+
+/* All wires have been authenticated once before these bounded-memory scans.
+ * Reauthentication prevents malformed duplicates from influencing the tally. */
+static bool zcrq_pq_seen_before(const struct zcode_review_pq_wire *wires,
+    size_t end, const uint8_t *candidate, const uint8_t *author, uint64_t now,
+    const uint8_t *reviewer)
+{
+    for (size_t i = 0; i < end; ++i) {
+        struct zcode_review_pq_attestation previous;
+        if (!zcrq_pq_authenticated(&wires[i], candidate, author, now, &previous))
+            continue;
+        if (memcmp(previous.reviewer_pk, reviewer, 48) == 0)
+            return true;
+    }
+    return false;
+}
+
+static uint8_t zcrq_pq_verdicts(const struct zcode_review_pq_wire *wires,
+    size_t start, size_t count, const uint8_t *candidate, const uint8_t *author,
+    uint64_t now, const struct zcode_review_pq_attestation *att)
+{
+    uint8_t verdicts = att->verdict;
+    for (size_t i = start; i < count; ++i) {
+        struct zcode_review_pq_attestation other;
+        if (!zcrq_pq_authenticated(&wires[i], candidate, author, now, &other))
+            continue;
+        if (memcmp(other.reviewer_pk, att->reviewer_pk, 48) == 0)
+            verdicts |= other.verdict;
+    }
+    return verdicts;
+}
+
+static bool zcrq_pq_evaluate_buffers(const struct zcode_review_pq_wire *wires,
+    size_t count, const uint8_t *candidate, const uint8_t *author,
+    struct zcode_review_pq_verdict *out)
+{
+    if (zcrq_pq_overlap(out, sizeof(*out), candidate, 32))
+        return false;
+    if (zcrq_pq_overlap(out, sizeof(*out), author, 48))
+        return false;
+    if (zcrq_pq_overlap(out, sizeof(*out), wires, count * sizeof(*wires)))
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (zcrq_pq_overlap(out, sizeof(*out), wires[i].wire, wires[i].wire_len))
+            return false;
+    }
+    return zcrq_pq_nonzero(candidate, 32) && zcrq_pq_nonzero(author, 48);
+}
+
+static bool zcrq_pq_evaluate_policy(const struct zcode_review_pq_wire *wires,
+    size_t count, const uint8_t *candidate, const uint8_t *author,
+    size_t min_approvals, struct zcode_review_pq_verdict *out)
+{
+    if (!out || !candidate || !author || min_approvals == 0)
+        return false;
+    if ((!wires && count != 0) || count > SIZE_MAX / sizeof(*wires))
+        return false;
+    return zcrq_pq_evaluate_buffers(wires, count, candidate, author, out);
+}
+
+bool zcode_review_pq_evaluate(const struct zcode_review_pq_wire *wires,
+    size_t count, const uint8_t candidate[32], const uint8_t author[48],
+    size_t min_approvals, uint64_t now, struct zcode_review_pq_verdict *out)
+{
+    if (!zcrq_pq_evaluate_policy(wires, count, candidate, author, min_approvals, out))
+        return false;
+    struct zcode_review_pq_verdict result = {0};
+    for (size_t i = 0; i < count; ++i) {
+        struct zcode_review_pq_attestation att;
+        if (!zcrq_pq_authenticated(&wires[i], candidate, author, now, &att)) {
+            ++result.invalid;
+            continue;
+        }
+        if (zcrq_pq_seen_before(wires, i, candidate, author, now, att.reviewer_pk))
+            continue;
+        uint8_t verdicts = zcrq_pq_verdicts(wires, i + 1, count,
+            candidate, author, now, &att);
+        if ((verdicts & ZCODE_REVIEW_PQ_REJECT) != 0)
+            ++result.rejections;
+        if (verdicts == (ZCODE_REVIEW_PQ_APPROVE | ZCODE_REVIEW_PQ_REJECT))
+            ++result.equivocations;
+        if (verdicts == ZCODE_REVIEW_PQ_APPROVE)
+            ++result.distinct_approvals;
+    }
+    result.passed = result.distinct_approvals >= min_approvals;
+    if (result.rejections != 0)
+        result.passed = false;
+    *out = result;
+    return true;
 }

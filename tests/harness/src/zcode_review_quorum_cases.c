@@ -4,6 +4,9 @@
 
 #include "test/test_core.h"
 
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 #include "vcs/package_store.h"
@@ -661,10 +664,331 @@ static int zrq_case_hardening_policy_nul_and_clear(void)
     return failures;
 }
 
+/* Real SHAKE-192s fixture: deterministic bytes are exclusively test entropy. */
+struct zrq_pq_fixture {
+    uint8_t sk[3][96], pk[3][48];
+    struct zcode_review_pq_attestation att;
+    uint8_t wire[4][ZCODE_REVIEW_PQ_WIRE_BYTES + 1u];
+};
+
+static bool zrq_pq_random(void *context, uint8_t *out, size_t len)
+{
+    uint8_t *counter = context;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = ++*counter;
+    return true;
+}
+
+static bool zrq_pq_init(struct zrq_pq_fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    for (size_t i = 0; i < 3u; ++i) {
+        uint8_t counter = (uint8_t)(i * 79u);
+        if (zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, zrq_pq_random, &counter,
+                f->pk[i], 48u, f->sk[i], 96u) != ZCL_SLHDSA_OK)
+            return false;
+    }
+    zrq_fill32(f->att.candidate_root, 0x93);
+    memcpy(f->att.author_pk, f->pk[0], 48u);
+    memcpy(f->att.reviewer_pk, f->pk[1], 48u);
+    f->att.verdict = ZCODE_REVIEW_PQ_APPROVE;
+    f->att.reviewed_at_unix = 100u;
+    f->att.expires_at_unix = 200u;
+    size_t len = 0;
+    if (!zcode_review_pq_sign(&f->att, f->sk[1], f->wire[0],
+                             ZCODE_REVIEW_PQ_WIRE_BYTES, &len))
+        return false;
+    struct zcode_review_pq_attestation b = f->att;
+    memcpy(b.reviewer_pk, f->pk[2], 48u);
+    if (!zcode_review_pq_sign(&b, f->sk[2], f->wire[1],
+                             ZCODE_REVIEW_PQ_WIRE_BYTES, &len))
+        return false;
+    b = f->att;
+    b.verdict = ZCODE_REVIEW_PQ_REJECT;
+    return zcode_review_pq_sign(&b, f->sk[1], f->wire[2],
+                               ZCODE_REVIEW_PQ_WIRE_BYTES, &len);
+}
+
+/* Re-sign arbitrary payload bytes to distinguish semantic checks from crypto. */
+static bool zrq_pq_raw_sign(uint8_t *wire, const uint8_t sk[96],
+                             const char *domain)
+{
+    size_t len = 0;
+    return zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S, domain,
+        wire, ZCODE_REVIEW_PQ_PAYLOAD_BYTES, sk, 96u,
+        wire + ZCODE_REVIEW_PQ_PAYLOAD_BYTES,
+        ZCODE_REVIEW_PQ_SIGNATURE_BYTES, &len);
+}
+
+static int zrq_pq_roundtrip(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ roundtrip, inclusive freshness and pins") {
+        struct zcode_review_pq_attestation out;
+        ASSERT(zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            100u, f->att.candidate_root, f->pk[1], &out));
+        ASSERT_EQ(out.reviewed_at_unix, 100u);
+        ASSERT_EQ(out.expires_at_unix, 200u);
+        ASSERT(memcmp(out.reviewer_pk, f->pk[1], 48u) == 0);
+        ASSERT(zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            200u, NULL, NULL, &out));
+        struct zcode_review_pq_attestation saved = out;
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            99u, NULL, NULL, &out));
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            201u, NULL, NULL, &out));
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, f->pk[0], NULL, &out));
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, f->pk[2], &out));
+        ASSERT(memcmp(&out, &saved, sizeof(out)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_corruption(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ corruption and domain separation") {
+        uint8_t *bad = f->wire[3];
+        memcpy(bad, f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES);
+        ASSERT(!zcode_review_pq_verify(bad, ZCODE_REVIEW_PQ_WIRE_BYTES - 1u,
+            150u, NULL, NULL, NULL));
+        ASSERT(!zcode_review_pq_verify(bad, ZCODE_REVIEW_PQ_WIRE_BYTES + 1u,
+            150u, NULL, NULL, NULL));
+        bad[0] ^= 1u;
+        ASSERT(!zcode_review_pq_verify(bad, ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, NULL, NULL));
+        bad[0] ^= 1u;
+        bad[ZCODE_REVIEW_PQ_WIRE_BYTES - 1u] ^= 1u;
+        ASSERT(!zcode_review_pq_verify(bad, ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, NULL, NULL));
+        ASSERT(zrq_pq_raw_sign(bad, f->sk[1], "z23.other.pq.v1"));
+        ASSERT(!zcode_review_pq_verify(bad, ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, NULL, NULL));
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_semantics(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: authenticated malformed PQ payloads refuse") {
+        /* Each mutation is cryptographically signed, including self-review. */
+        const size_t starts[] = {0u, 32u, 80u, 128u, 129u, 137u, 80u, 137u};
+        const size_t widths[] = {32u, 48u, 48u, 1u, 8u, 8u, 48u, 8u};
+        for (size_t i = 0; i < 8u; ++i) {
+            uint8_t *bad = f->wire[3];
+            memcpy(bad, f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES);
+            memset(bad + starts[i], 0, widths[i]);
+            if (i == 3u) bad[128] = 3u;
+            if (i == 4u) bad[129] = 151u;
+            if (i == 6u) memcpy(bad + 80u, f->pk[0], 48u);
+            if (i == 7u) bad[137] = 99u;
+            const uint8_t *sk = i == 6u ? f->sk[0] : f->sk[1];
+            ASSERT(zrq_pq_raw_sign(bad, sk, ZCODE_REVIEW_PQ_DOMAIN));
+            ASSERT(!zcode_review_pq_verify(bad, ZCODE_REVIEW_PQ_WIRE_BYTES,
+                150u, NULL, NULL, NULL));
+            struct zcode_review_pq_wire item = {bad, ZCODE_REVIEW_PQ_WIRE_BYTES};
+            struct zcode_review_pq_verdict verdict;
+            ASSERT(zcode_review_pq_evaluate(&item, 1u, f->att.candidate_root,
+                f->pk[0], 1u, 150u, &verdict));
+            ASSERT(!verdict.passed);
+            ASSERT_EQ(verdict.invalid, 1u);
+        }
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_sign_refusals(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ signing failures preserve outputs and aliases") {
+        size_t len = 77u;
+        uint8_t *out = f->wire[3];
+        memset(out, 0xa5, ZCODE_REVIEW_PQ_WIRE_BYTES);
+        struct zcode_review_pq_attestation bad = f->att;
+        memcpy(bad.reviewer_pk, bad.author_pk, 48u);
+        ASSERT(!zcode_review_pq_sign(&bad, f->sk[0], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT(!zcode_review_pq_sign(&f->att, f->sk[2], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT(!zcode_review_pq_sign(&f->att, f->sk[1], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES - 1u, &len));
+        ASSERT_EQ(len, 77u);
+        for (size_t i = 0; i < ZCODE_REVIEW_PQ_WIRE_BYTES; ++i)
+            ASSERT_EQ(out[i], 0xa5u);
+        memcpy(out, &f->att, sizeof(f->att));
+        ASSERT(!zcode_review_pq_sign((const struct zcode_review_pq_attestation *)out,
+            f->sk[1], out, ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT(memcmp(out, &f->att, sizeof(f->att)) == 0);
+        ASSERT(!zcode_review_pq_sign(&f->att, f->sk[1], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, (size_t *)out));
+        ASSERT_EQ(len, 77u);
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_quorum(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ deduplication vetoes and order invariance") {
+        struct zcode_review_pq_wire items[4] = {
+            {f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES},
+            {f->wire[1], ZCODE_REVIEW_PQ_WIRE_BYTES},
+            {f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES},
+            {f->wire[2], ZCODE_REVIEW_PQ_WIRE_BYTES}};
+        struct zcode_review_pq_verdict v, reverse;
+        ASSERT(zcode_review_pq_evaluate(items, 3u, f->att.candidate_root,
+            f->pk[0], 2u, 150u, &v));
+        ASSERT(v.passed);
+        ASSERT_EQ(v.distinct_approvals, 2u);
+        ASSERT(zcode_review_pq_evaluate(items, 3u, f->att.candidate_root,
+            f->pk[0], 3u, 150u, &v));
+        ASSERT(!v.passed);
+        ASSERT(zcode_review_pq_evaluate(items + 3u, 1u, f->att.candidate_root,
+            f->pk[0], 1u, 150u, &v));
+        ASSERT(!v.passed);
+        ASSERT_EQ(v.rejections, 1u);
+        ASSERT(zcode_review_pq_evaluate(items, 4u, f->att.candidate_root,
+            f->pk[0], 1u, 150u, &v));
+        ASSERT(!v.passed);
+        ASSERT_EQ(v.equivocations, 1u);
+        struct zcode_review_pq_wire reversed[4];
+        for (size_t i = 0; i < 4u; ++i) reversed[i] = items[3u - i];
+        ASSERT(zcode_review_pq_evaluate(reversed, 4u, f->att.candidate_root,
+            f->pk[0], 1u, 150u, &reverse));
+        ASSERT_EQ(v.distinct_approvals, reverse.distinct_approvals);
+        ASSERT_EQ(v.rejections, reverse.rejections);
+        ASSERT_EQ(v.equivocations, reverse.equivocations);
+        ASSERT_EQ(v.invalid, reverse.invalid);
+        ASSERT_EQ(v.passed, reverse.passed);
+        ASSERT(zcode_review_pq_evaluate(items, 1u, f->pk[0], f->pk[0],
+            1u, 150u, &v));
+        ASSERT(!v.passed);
+        ASSERT_EQ(v.invalid, 1u);
+        ASSERT(zcode_review_pq_evaluate(items, 1u, f->att.candidate_root,
+            f->pk[2], 1u, 150u, &v));
+        ASSERT(!v.passed);
+        ASSERT_EQ(v.invalid, 1u);
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_aliases(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ null and additional alias refusals") {
+        uint8_t *out = f->wire[3];
+        size_t len = 91u;
+        ASSERT(!zcode_review_pq_sign(NULL, f->sk[1], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT(!zcode_review_pq_sign(&f->att, NULL, out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT(!zcode_review_pq_sign(&f->att, f->sk[1], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, NULL));
+        memcpy(out, f->sk[1], 96u);
+        ASSERT(!zcode_review_pq_sign(&f->att, out, out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT(memcmp(out, f->sk[1], 96u) == 0);
+        ASSERT(!zcode_review_pq_sign(&f->att, f->sk[1], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, (size_t *)&f->att));
+        ASSERT(!zcode_review_pq_sign(&f->att, f->sk[1], out,
+            ZCODE_REVIEW_PQ_WIRE_BYTES, (size_t *)f->sk[1]));
+        ASSERT_EQ(len, 91u);
+        ASSERT(!zcode_review_pq_verify(NULL, ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, NULL, NULL));
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_timestamp_dedup(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ same reviewer different timestamp deduplicates") {
+        struct zcode_review_pq_attestation att = f->att;
+        att.reviewed_at_unix = 101u;
+        size_t len = 0;
+        ASSERT(zcode_review_pq_sign(&att, f->sk[1], f->wire[3],
+            ZCODE_REVIEW_PQ_WIRE_BYTES, &len));
+        ASSERT_EQ(len, ZCODE_REVIEW_PQ_WIRE_BYTES);
+        struct zcode_review_pq_wire wires[2] = {
+            {f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES},
+            {f->wire[3], ZCODE_REVIEW_PQ_WIRE_BYTES}};
+        struct zcode_review_pq_verdict v;
+        ASSERT(zcode_review_pq_evaluate(wires, 2u, f->att.candidate_root,
+            f->pk[0], 1u, 150u, &v));
+        ASSERT(v.passed);
+        ASSERT_EQ(v.distinct_approvals, 1u);
+        ASSERT_EQ(v.equivocations, 0u);
+        struct zcode_review_pq_verdict saved = v;
+        ASSERT(!zcode_review_pq_evaluate(wires, 2u, f->att.candidate_root,
+            f->pk[0], 0u, 150u, &v));
+        ASSERT(memcmp(&v, &saved, sizeof(v)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_invalid_first(struct zrq_pq_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("zcode_review_quorum: PQ malformed duplicates cannot suppress valid votes") {
+        memcpy(f->wire[3], f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES);
+        f->wire[3][ZCODE_REVIEW_PQ_WIRE_BYTES - 1u] ^= 1u;
+        struct zcode_review_pq_wire wires[3] = {
+            {f->wire[3], ZCODE_REVIEW_PQ_WIRE_BYTES},
+            {f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES},
+            {f->wire[1], ZCODE_REVIEW_PQ_WIRE_BYTES}};
+        struct zcode_review_pq_verdict v;
+        ASSERT(zcode_review_pq_evaluate(wires, 3u, f->att.candidate_root,
+            f->pk[0], 2u, 150u, &v));
+        ASSERT(v.passed);
+        ASSERT_EQ(v.invalid, 1u);
+        ASSERT_EQ(v.distinct_approvals, 2u);
+        wires[1].wire = f->wire[2];
+        ASSERT(zcode_review_pq_evaluate(wires, 3u, f->att.candidate_root,
+            f->pk[0], 1u, 150u, &v));
+        ASSERT(!v.passed);
+        ASSERT_EQ(v.rejections, 1u);
+        ASSERT_EQ(v.invalid, 1u);
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, NULL, (struct zcode_review_pq_attestation *)f->wire[0]));
+        struct zcode_review_pq_attestation out = f->att;
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, out.candidate_root, NULL, &out));
+        ASSERT(!zcode_review_pq_verify(f->wire[0], ZCODE_REVIEW_PQ_WIRE_BYTES,
+            150u, NULL, out.reviewer_pk, &out));
+        ASSERT(memcmp(&out, &f->att, sizeof(out)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int zrq_pq_cases(void)
+{
+    int failures = 0;
+    struct zrq_pq_fixture fixture;
+    TEST_CASE("zcode_review_quorum: real PQ fixture") {
+        ASSERT(zrq_pq_init(&fixture));
+        failures += zrq_pq_roundtrip(&fixture);
+        failures += zrq_pq_corruption(&fixture);
+        failures += zrq_pq_semantics(&fixture);
+        failures += zrq_pq_sign_refusals(&fixture);
+        failures += zrq_pq_quorum(&fixture);
+        failures += zrq_pq_aliases(&fixture);
+        failures += zrq_pq_timestamp_dedup(&fixture);
+        failures += zrq_pq_invalid_first(&fixture);
+    } TEST_END
+    /* TEST_END's failure label is above this unconditional cleanup. */
+    memory_cleanse(fixture.sk, sizeof(fixture.sk));
+    memory_cleanse(fixture.wire, sizeof(fixture.wire));
+    return failures;
+}
+
 int test_zcode_review_quorum_cases(void)
 {
     int failures = 0;
     failures += zrq_case_findings_wire_and_cas();
+    failures += zrq_pq_cases();
     failures += zrq_case_envelope_security();
     failures += zrq_case_commutative_quorum();
     failures += zrq_case_blocking_and_equivocation();

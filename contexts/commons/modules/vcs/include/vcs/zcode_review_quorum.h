@@ -188,4 +188,56 @@ enum vcs_zcode_review_quorum_result vcs_zcode_review_quorum_evaluate(
     int64_t now_unix,
     struct vcs_zcode_review_quorum_verdict_v1 *verdict_out);
 
+/* Allocation-free HASH_PQ_ONLY review attestations. Wire is the canonical
+ * 145-byte payload followed by a 16224-byte SHAKE-192s envelope signature.
+ * Payload: candidate[32], author[48], reviewer[48], verdict, le64(reviewed),
+ * le64(expires). The fixed domain binds its schema and algorithm. */
+#define ZCODE_REVIEW_PQ_DOMAIN "z23.zcode.review.pq.v1"
+#define ZCODE_REVIEW_PQ_PAYLOAD_BYTES 145u
+#define ZCODE_REVIEW_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_REVIEW_PQ_WIRE_BYTES 16369u
+#define ZCODE_REVIEW_PQ_APPROVE 1u
+#define ZCODE_REVIEW_PQ_REJECT 2u
+
+struct zcode_review_pq_attestation {
+    uint8_t candidate_root[32];
+    uint8_t author_pk[48];
+    uint8_t reviewer_pk[48];
+    uint8_t verdict;
+    uint64_t reviewed_at_unix;
+    uint64_t expires_at_unix;
+};
+
+struct zcode_review_pq_wire {
+    const uint8_t *wire;
+    size_t wire_len;
+};
+
+struct zcode_review_pq_verdict {
+    bool passed;
+    size_t distinct_approvals;
+    size_t rejections;
+    size_t equivocations;
+    size_t invalid;
+};
+
+/* Signing refuses any overlap among att, sk, out[cap], and len. Outputs are
+ * untouched on failure. Verification writes out only on success; optional
+ * pins bind candidate and reviewer. Freshness includes both endpoints. */
+bool zcode_review_pq_sign(const struct zcode_review_pq_attestation *att,
+    const uint8_t sk[96], uint8_t *out, size_t cap, size_t *len);
+bool zcode_review_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now, const uint8_t expected_candidate_root_opt[32],
+    const uint8_t expected_reviewer_pk_opt[48],
+    struct zcode_review_pq_attestation *out);
+/* Returns true when the input policy can be evaluated. passed reports quorum.
+ * All wires authenticate before deduplication. Repeated approvals
+ * count once; authenticated opposite verdicts for one reviewer equivocate.
+ * An authenticated reject or equivocation vetoes quorum. Invalid wires are
+ * counted individually and ignored. Keys identify signers, not independent
+ * people. Space is independent of count. */
+bool zcode_review_pq_evaluate(const struct zcode_review_pq_wire *wires,
+    size_t count, const uint8_t candidate[32], const uint8_t author[48],
+    size_t min_approvals, uint64_t now, struct zcode_review_pq_verdict *out);
+
 #endif /* ZCL_VCS_ZCODE_REVIEW_QUORUM_H */
