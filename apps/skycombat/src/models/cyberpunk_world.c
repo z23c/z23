@@ -398,17 +398,21 @@ void cyberpunk_world_draw(cyberpunk_world_t* world, Camera3D camera) {
 
 void cyberpunk_world_draw_skybox(cyberpunk_world_t* world) {
     if (!world) return;
+    const int width = GetScreenWidth();
+    const int height = GetScreenHeight();
+    if (width <= 0 || height <= 0) return;
     
     // Draw gradient background
-    DrawRectangleGradientV(0, 0, GetScreenWidth(), GetScreenHeight()/2, 
+    DrawRectangleGradientV(0, 0, width, height/2,
                            world->sky_gradient_top, world->sky_gradient_bottom);
-    DrawRectangleGradientV(0, GetScreenHeight()/2, GetScreenWidth(), GetScreenHeight()/2,
+    DrawRectangleGradientV(0, height/2, width, height/2,
                            world->sky_gradient_bottom, BLACK);
     
     // Draw distant city lights
+    if (height < 4) return;
     for (int i = 0; i < 100; i++) {
-        int x = (i * 37) % GetScreenWidth();
-        int y = GetScreenHeight()/2 + (i * 23) % (GetScreenHeight()/4);
+        int x = (i * 37) % width;
+        int y = height/2 + (i * 23) % (height/4);
         int size = 1 + (i % 3);
         Color light_color = (Color){
             200 + (i % 55),

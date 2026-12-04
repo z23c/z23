@@ -91,6 +91,104 @@ static void skycombat_stub_DrawLine3D(Vector3 a, Vector3 b, Color t)
 #include "../../../apps/skycombat/src/models/weapons.c"
 #include "../../../apps/skycombat/src/models/match_rules.c"
 
+/* Enemy/world rendering stays headless; skybox calls retain their geometry. */
+static int skycombat_screen_width, skycombat_screen_height;
+static int skycombat_gradients, skycombat_lights;
+static bool skycombat_light_bounds;
+static int skycombat_stub_GetScreenWidth(void) { return skycombat_screen_width; }
+static int skycombat_stub_GetScreenHeight(void) { return skycombat_screen_height; }
+static void skycombat_stub_DrawCube(Vector3 p, float w, float h, float d, Color c)
+{ (void)p; (void)w; (void)h; (void)d; (void)c; }
+static void skycombat_stub_DrawSphereWires(Vector3 p, float r, int a, int b, Color c)
+{ (void)p; (void)r; (void)a; (void)b; (void)c; }
+static void skycombat_stub_DrawCircle3D(Vector3 p, float r, Vector3 a, float b, Color c)
+{ (void)p; (void)r; (void)a; (void)b; (void)c; }
+static void skycombat_stub_DrawCylinder(Vector3 p, float a, float b, float h, int n, Color c)
+{ (void)p; (void)a; (void)b; (void)h; (void)n; (void)c; }
+static void skycombat_stub_BeginBlendMode(int mode) { (void)mode; }
+static void skycombat_stub_EndBlendMode(void) {}
+static void skycombat_stub_DrawRectangleGradientV(int x, int y, int w, int h, Color a, Color b)
+{ (void)x; (void)y; (void)w; (void)h; (void)a; (void)b; skycombat_gradients++; }
+static void skycombat_stub_DrawRectangle(int x, int y, int w, int h, Color c)
+{
+    (void)w; (void)h; (void)c;
+    skycombat_lights++;
+    skycombat_light_bounds &= x >= 0 && x < skycombat_screen_width &&
+        y >= skycombat_screen_height / 2 && y < skycombat_screen_height;
+}
+#define GetScreenWidth skycombat_stub_GetScreenWidth
+#define GetScreenHeight skycombat_stub_GetScreenHeight
+#define DrawCube skycombat_stub_DrawCube
+#define DrawCubeWires skycombat_stub_DrawCube
+#define DrawSphereWires skycombat_stub_DrawSphereWires
+#define DrawCircle3D skycombat_stub_DrawCircle3D
+#define DrawCylinder skycombat_stub_DrawCylinder
+#define BeginBlendMode skycombat_stub_BeginBlendMode
+#define EndBlendMode skycombat_stub_EndBlendMode
+#define DrawRectangleGradientV skycombat_stub_DrawRectangleGradientV
+#define DrawRectangle skycombat_stub_DrawRectangle
+#include "../../../apps/skycombat/src/models/enemies.c"
+#include "../../../apps/skycombat/src/models/cyberpunk_world.c"
+
+static int skycombat_enemy_index_tests(void)
+{
+    int failures = 0;
+    enemy_t slots[2] = {0};
+    enemy_manager_t manager = {.enemies = slots, .max_enemies = 2};
+    TEST("enemies: invalid type and wave indices leave slots unchanged") {
+        enemies_spawn(&manager, (enemy_type_t)-1, (Vector3){0});
+        enemies_spawn(&manager, (enemy_type_t)7, (Vector3){0});
+        enemies_spawn(&manager, (enemy_type_t)INT_MAX, (Vector3){0});
+        enemies_spawn_wave(&manager, INT_MIN);
+        enemies_spawn_wave(&manager, 0);
+        ASSERT_EQ(manager.active_count, 0);
+        ASSERT_EQ(slots[0].health, 0);
+        enemies_spawn(&manager, ENEMY_BOSS_CARRIER, (Vector3){1, 2, 3});
+        ASSERT_EQ(manager.active_count, 1);
+        ASSERT_EQ(slots[0].health, 200);
+        PASS();
+    }
+    TEST("enemies: damage bounds and nonfinite damage preserve health") {
+        const float damage[] = {NAN, INFINITY, -INFINITY, -10, 0};
+        for (size_t i = 0; i < sizeof damage / sizeof damage[0]; i++)
+            enemies_damage(&manager, 0, damage[i]);
+        enemies_damage(&manager, -1, 10);
+        enemies_damage(&manager, 2, 10);
+        enemies_explode(&manager, -1);
+        enemies_explode(&manager, 2);
+        ASSERT_EQ(slots[0].health, 200);
+        ASSERT(!slots[0].dying && !slots[1].dying);
+        enemies_damage(&manager, 0, 10);
+        ASSERT_EQ(slots[0].health, 190);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int skycombat_skybox_tests(void)
+{
+    int failures = 0;
+    cyberpunk_world_t world = {0};
+    const int sizes[][2] = {{0, 0}, {0, 600}, {-1, 600}, {800, -1},
+        {800, 0}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {800, 600}};
+    TEST("skybox: invalid and tiny viewports avoid zero divisors") {
+        for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+            skycombat_screen_width = sizes[i][0];
+            skycombat_screen_height = sizes[i][1];
+            skycombat_gradients = skycombat_lights = 0;
+            skycombat_light_bounds = true;
+            cyberpunk_world_draw_skybox(&world);
+            ASSERT_EQ(skycombat_gradients, i < 5 ? 0 : 2);
+            ASSERT_EQ(skycombat_lights, i < 8 ? 0 : 100);
+            ASSERT(skycombat_light_bounds);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 /* Inspect the argument before variadic promotion. The explicit conversion in
  * this seam lets a removed production cast compile, then fail the type check
  * through the real collection caller instead of failing compilation. */
@@ -897,6 +995,8 @@ _test_next:;
     failures += skycombat_gun_pattern_tests();
     failures += skycombat_runtime_tests();
     failures += skycombat_building_part_tests();
+    failures += skycombat_enemy_index_tests();
+    failures += skycombat_skybox_tests();
     if (failures == 0)
         printf("test_skycombat_models: all passed\n");
     else

@@ -119,7 +119,21 @@ void enemies_destroy(enemy_manager_t* manager) {
     free(manager);
 }
 
+static Color enemy_explosion_color(enemy_type_t type) {
+    switch (type) {
+        case ENEMY_DRONE: return (Color){255, 128, 0, 255};
+        case ENEMY_FIGHTER: return (Color){0, 255, 255, 255};
+        case ENEMY_TURRET: return (Color){255, 0, 255, 255};
+        case ENEMY_BOMBER: return (Color){255, 255, 0, 255};
+        case ENEMY_SWARM: return (Color){0, 255, 0, 255};
+        case ENEMY_BOSS_MECH:
+        case ENEMY_BOSS_CARRIER: return (Color){255, 0, 0, 255};
+        default: return (Color){255, 200, 100, 255};
+    }
+}
+
 void enemies_spawn(enemy_manager_t* manager, enemy_type_t type, Vector3 position) {
+    if (!manager || (unsigned)type >= sizeof(enemy_props) / sizeof(enemy_props[0])) return;
     if (manager->active_count >= manager->max_enemies) return;
     
     // Find inactive enemy slot
@@ -149,31 +163,7 @@ void enemies_spawn(enemy_manager_t* manager, enemy_type_t type, Vector3 position
     
     // Initialize explosion data - BIGGER for visibility at distance!
     enemy->explosion_radius = props->scale * 5.0f;  // Much bigger explosions!
-    // High contrast explosion colors
-    switch(type) {
-        case ENEMY_DRONE:
-            enemy->explosion_color = (Color){255, 128, 0, 255};   // Bright orange
-            break;
-        case ENEMY_FIGHTER:
-            enemy->explosion_color = (Color){0, 255, 255, 255};   // Cyan
-            break;
-        case ENEMY_TURRET:
-            enemy->explosion_color = (Color){255, 0, 255, 255};   // Magenta
-            break;
-        case ENEMY_BOMBER:
-            enemy->explosion_color = (Color){255, 255, 0, 255};   // Yellow
-            break;
-        case ENEMY_SWARM:
-            enemy->explosion_color = (Color){0, 255, 0, 255};     // Bright green
-            break;
-        case ENEMY_BOSS_MECH:
-        case ENEMY_BOSS_CARRIER:
-            enemy->explosion_color = (Color){255, 0, 0, 255};     // Bright red
-            break;
-        default:
-            enemy->explosion_color = (Color){255, 200, 100, 255}; // Default orange
-            break;
-    }
+    enemy->explosion_color = enemy_explosion_color(type);
     
     // Random properties
     enemy->aggression = 0.5f + (float)(rand() % 50) / 100.0f;
@@ -578,7 +568,7 @@ static void enemy_draw_projectile(const enemy_projectile_t* proj) {
 
         case ENEMY_BOSS_MECH:
             // Boss fires energy orbs
-            float pulse = sinf(GetTime() * 20.0f) * 0.3f + 1.0f;
+            float pulse = sinf((float)GetTime() * 20.0f) * 0.3f + 1.0f;
             DrawSphere(proj->position, 2.0f * pulse, proj->color);
             DrawSphere(proj->position, 3.0f * pulse, Fade(proj->color, 0.2f));
 
@@ -630,7 +620,7 @@ void enemies_draw(enemy_manager_t* manager) {
 }
 
 void enemies_spawn_wave(enemy_manager_t* manager, int wave_index) {
-    if (wave_index >= manager->total_waves) return;
+    if (!manager || wave_index < 0 || wave_index >= manager->total_waves) return;
     
     enemy_wave_t* wave = &manager->waves[wave_index];
     
@@ -671,7 +661,8 @@ bool enemies_check_hit(enemy_manager_t* manager, Vector3 position, float radius,
 }
 
 void enemies_damage(enemy_manager_t* manager, int index, float damage) {
-    if (index < 0 || index >= manager->max_enemies) return;
+    if (!manager || index < 0 || index >= manager->max_enemies) return;
+    if (!isfinite(damage) || damage <= 0.0f) return;
     
     enemy_t* enemy = &manager->enemies[index];
     if (enemy->health <= 0) return;
@@ -700,7 +691,7 @@ void enemies_damage(enemy_manager_t* manager, int index, float damage) {
 }
 
 void enemies_explode(enemy_manager_t* manager, int index) {
-    if (index < 0 || index >= manager->max_enemies) return;
+    if (!manager || index < 0 || index >= manager->max_enemies) return;
     
     enemy_t* enemy = &manager->enemies[index];
     enemy->dying = true;
