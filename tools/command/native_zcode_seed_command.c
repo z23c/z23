@@ -73,7 +73,7 @@ static bool zs_zcode_dir(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_DATADIR",
                                "normalize", false, false,
-                               "no datadir given (input datadir or --datadir)",
+                               "Choose a data directory using input datadir or --datadir, then try again.",
                                command);
         return false;
     }
@@ -82,7 +82,7 @@ static bool zs_zcode_dir(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "DATADIR_TOO_LONG",
                                "normalize", false, false,
-                               "datadir path too long", datadir);
+                               "The data directory path is too long. Choose a shorter path and try again.", datadir);
         return false;
     }
     return true;

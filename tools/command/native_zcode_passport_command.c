@@ -68,7 +68,7 @@ static bool passport_view(
     if (!rendered) {
         passport_fail_action(
             reply, "MODULE_PASSPORT_VIEW_FAILED", "render",
-            "the pure Passport view refused resident-confirmed evidence",
+            "The Passport view could not be prepared from the confirmed local evidence. Check z23 zcode passport status for details.",
             "zcode.passport.status");
         return false;
     }

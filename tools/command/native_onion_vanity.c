@@ -113,17 +113,17 @@ static bool ov_parse_prefix(const struct json_value *in, struct ov_request *req,
         return true;
     case ONION_VANITY_PREFIX_EMPTY:
         ov_fail(reply, ZCL_COMMAND_EXIT_INVALID, "PREFIX_EMPTY",
-                "prefix must have at least one character", "prefix");
+                "Choose an onion address prefix using letters a-z or digits 2-7.", "prefix");
         return false;
     case ONION_VANITY_PREFIX_TOO_LONG:
-        snprintf(message, sizeof(message), "prefix is longer than %d characters",
+        snprintf(message, sizeof(message), "Choose a shorter prefix: use at most %d characters.",
                  ONION_VANITY_PREFIX_MAX);
         ov_fail(reply, ZCL_COMMAND_EXIT_INVALID, "PREFIX_TOO_LONG", message,
                 "prefix");
         return false;
     default:
         snprintf(message, sizeof(message),
-                 "character 0x%02x is not in the v3 onion alphabet a-z 2-7",
+                 "Character 0x%02x cannot be used in an onion address. Use letters a-z or digits 2-7.",
                  (unsigned)(unsigned char)bad);
         ov_fail(reply, ZCL_COMMAND_EXIT_INVALID, "PREFIX_BAD_CHAR", message,
                 "prefix");
