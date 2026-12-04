@@ -25,7 +25,7 @@ static bool draw_details(blue_bagl_canvas *canvas,
     for (unsigned i = 0; i < 3; ++i)
         if (!draw(canvas, screen->address_lines[i], 208 + (int)i * 36,
                   BLUE_BAGL_TEXT_22, foreground, background)) return false;
-    return draw(canvas, "DRAFT; NO SIGNING", 331, BLUE_BAGL_TEXT_14,
+    return draw(canvas, "PREVIEW; NO SIGNING", 331, BLUE_BAGL_TEXT_14,
                 foreground, background);
 }
 
@@ -38,7 +38,7 @@ bool blue_payment_render_canvas(blue_bagl_canvas *canvas,
     bool fit = draw_details(canvas, screen, foreground, background);
     blue_bagl_round_rectangle(canvas, 20, 386, 135, 58, accent);
     blue_bagl_round_rectangle(canvas, 165, 386, 135, 58, accent);
-    if (fit) fit = blue_bagl_text(canvas, "CONTINUE", 20, 404,
+    if (fit) fit = blue_bagl_text(canvas, "REVIEW", 20, 404,
         135, true, dark ? background : 0xffffff, accent, BLUE_BAGL_TEXT_22);
     if (fit) fit = blue_bagl_text(canvas, "EXIT", 165, 404,
         135, true, dark ? background : 0xffffff, accent, BLUE_BAGL_TEXT_22);

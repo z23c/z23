@@ -50,7 +50,7 @@ static bool render_body(blue_bagl_canvas *image,
     int large_line, uint32_t foreground, uint32_t background) {
     if (large_line >= 0 && large_line < ZCL_BLUE_REVIEW_LINES) {
         char title[24];
-        return snprintf(title, sizeof title, "DETAIL %d/6", large_line + 1) > 0 &&
+        return snprintf(title, sizeof title, "DETAIL %d OF 6", large_line + 1) > 0 &&
             blue_bagl_text(image, title, 20, ZCL_BLUE_LARGE_TITLE_Y, 280,
                            true, foreground, background, BLUE_BAGL_TEXT_22) &&
             draw_large_line(image, lines[large_line],

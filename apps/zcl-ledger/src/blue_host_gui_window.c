@@ -62,7 +62,7 @@ static GtkWidget *payment_sheet(const blue_host_gui_facts *facts) {
     GtkWidget *who;
     GtkWidget *link = gtk_label_new(facts->connection);
     GtkWidget *note = gtk_label_new(
-        "Matches the Blue. Does not sign or install.");
+        "Compare these details with your Blue.\nThis window cannot sign payments or install apps.");
     snprintf(identity, sizeof identity, "%s  ·  %s",
              facts->app_name, facts->app_version);
     who = gtk_label_new(identity);
