@@ -6,10 +6,12 @@
 
 #include "test/test_core.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 #include "models/build_fabric.h"
 #include "models/database.h"
+#include "platform/os_sandbox.h"
 #include "platform/time_compat.h"
 #include "services/build_fabric_attach.h"
 #include "services/build_fabric_runtime.h"
@@ -1751,6 +1753,108 @@ struct att_owner_case {
     const char *detail, *state, *lease;
 };
 
+#if defined(__APPLE__) || defined(__linux__)
+void build_fabric_worker_test_confinement_unavailable(bool unavailable);
+const char *build_fabric_worker_test_run_failure(int rc, const char *capture,
+                                                 bool test_action, bool fuzz_action);
+
+static int test_bf_worker_unreported_exit(void)
+{
+    int failures = 0;
+    TEST("build_fabric_attach: test and fuzz exit 5 without a diagnostic leaves cause unconfirmed") {
+        ASSERT_STR_EQ(build_fabric_worker_test_run_failure(5, "", true, false),
+                      "test-executor-exit-5: no diagnostic");
+        ASSERT_STR_EQ(build_fabric_worker_test_run_failure(5, "", false, true),
+                      "fuzz-executor-exit-5: no diagnostic");
+        ASSERT(build_fabric_worker_test_run_failure(5, "zbuild-error=sandbox exit=0\n",
+                                                     false, false) == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bf_worker_confinement_unavailable(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320];
+    TEST("build_fabric_attach: unavailable confinement refuses physical execution and receipt") {
+        ASSERT(att_open(&ndb, dir, sizeof(dir), path, sizeof(path), "no-confinement"));
+        uint8_t secret[32], pubkey[32];
+        struct db_build_action claimed;
+        ASSERT(att_owner_fixture(&ndb, dir, secret, pubkey, &claimed));
+        struct db_build_receipt receipt = {0};
+        struct build_fabric_host_accounting accounting;
+        build_fabric_worker_test_confinement_unavailable(true);
+        struct zcl_result executed = build_fabric_worker_execute(&ndb, dir, dir,
+            claimed.action_id, att_id_d, secret, pubkey, &receipt, NULL, &accounting);
+        build_fabric_worker_test_confinement_unavailable(false);
+        ASSERT(!executed.ok);
+        ASSERT_EQ(executed.code, OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE);
+        ASSERT_STR_EQ(executed.message, "confinement-unavailable; named outcome LOCAL_FALLBACK");
+        ASSERT_EQ(accounting.host_executor_launches, UINT64_C(0));
+        ASSERT(receipt.receipt_id[0] == '\0');
+        ASSERT_EQ(db_build_job_receipts_checked(&ndb, claimed.job_id, &receipt, 1), 0);
+        ASSERT_EQ(att_build_work_entries(dir), 0);
+        struct db_build_action current;
+        ASSERT(db_build_action_find(&ndb, claimed.action_id, &current));
+        ASSERT_STR_EQ(current.state, "LOCAL_FALLBACK");
+        ASSERT_STR_EQ(current.last_error, "confinement-unavailable");
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
+#if defined(__linux__) || defined(__arm64__) || defined(__aarch64__)
+static int test_bf_worker_native_receipt(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320];
+    uint8_t *object = NULL;
+    TEST("build_fabric_attach: fixed compile receipt binds native target and confinement") {
+        ASSERT(att_open(&ndb, dir, sizeof(dir), path, sizeof(path), "native-receipt"));
+        uint8_t secret[32], pubkey[32];
+        struct db_build_action claimed;
+        ASSERT(att_owner_fixture(&ndb, dir, secret, pubkey, &claimed));
+        struct db_build_receipt receipt = {0};
+        ASSERT_RESULT_OK(build_fabric_worker_execute(&ndb, dir, dir,
+            claimed.action_id, att_id_d, secret, pubkey, &receipt, NULL, NULL));
+        size_t object_len;
+        ASSERT(att_read_artifact_bytes(dir, receipt.output_sha3, &object, &object_len));
+        ASSERT(object_len >= 32);
+#if defined(__APPLE__)
+        ASSERT_STR_EQ(claimed.target, "darwin-arm64");
+        ASSERT_EQ(zcl_read_u32_le(object), UINT32_C(0xfeedfacf));
+        ASSERT_EQ(zcl_read_u32_le(object + 4), UINT32_C(0x0100000c));
+        ASSERT_EQ(zcl_read_u32_le(object + 12), UINT32_C(1));
+        ASSERT_STR_EQ(receipt.confinement,
+            "platform=darwin,target=darwin-arm64,format=macho,seatbelt=1,rlimits=1,network=0,cc=fixed");
+#else
+        ASSERT_STR_EQ(claimed.target, "linux-x86_64-v3");
+        ASSERT_EQ(zcl_read_u32_le(object), UINT32_C(0x464c457f));
+        ASSERT_EQ(zcl_read_u16_le(object + 16), 1);
+        ASSERT_EQ(zcl_read_u16_le(object + 18), 62);
+        ASSERT_STR_EQ(receipt.confinement, "landlock=1,seccomp=1,rlimits=1,network=0,gcc=fixed");
+#endif
+        struct db_build_receipt stored;
+        ASSERT(db_build_receipt_find(&ndb, receipt.receipt_id, &stored));
+        ASSERT_STR_EQ(stored.confinement, receipt.confinement);
+        ASSERT_STR_EQ(stored.action_sha3, claimed.action_id);
+        ASSERT_RESULT_OK(build_fabric_receipt_quarantine(
+            &ndb, &stored, (int64_t)platform_time_wall_unix()));
+        PASS();
+    } _test_next:;
+    free(object);
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+#endif
+#endif
+
 static int test_bf_worker_owner_boundary(const struct att_owner_case *which)
 {
     int failures = 0;
@@ -1869,6 +1973,13 @@ int test_build_fabric_attach(void)
 #endif
 #if !defined(_WIN32)
     failures += test_bf_worker_owner_cases();
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+    failures += test_bf_worker_confinement_unavailable();
+    failures += test_bf_worker_unreported_exit();
+#if defined(__linux__) || defined(__arm64__) || defined(__aarch64__)
+    failures += test_bf_worker_native_receipt();
+#endif
 #endif
     failures += test_bf_attach_executor_key_binds_tool_bytes();
     failures += test_bf_attach_toolchain_cache_stable();

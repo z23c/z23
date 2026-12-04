@@ -17,6 +17,7 @@
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 #include "platform/os_proc.h"
+#include "platform/os_sandbox.h"
 #include "platform/time_compat.h"
 #include "services/build_fabric_attach.h"
 #include "services/build_fabric_package_executor.h"
@@ -49,6 +50,17 @@
 #define BFW_PACKAGE_WALL_TIMEOUT_MS 605000
 #define BFW_FUZZ_CPU_CEILING_SECONDS 580u
 #define BFW_FUZZ_TIMEOUT_CEILING_MS 585000
+/* The fixed verifier uses exit 4 when required confinement is unavailable. */
+enum { BFW_VERIFIER_CONFINEMENT_UNAVAILABLE = 4 };
+
+#if defined(__APPLE__)
+#define BFW_CONFINEMENT_FIELDS "seatbelt=1,rlimits=1,network=0"
+#define BFW_FIXED_CONFINEMENT_REPORT " seatbelt=1 rlimits=1 network=0"
+#else
+#define BFW_CONFINEMENT_FIELDS "landlock=1,seccomp=1,rlimits=1,network=0"
+#define BFW_FIXED_CONFINEMENT_REPORT " landlock=1 seccomp=1 rlimits=1 network=0"
+#endif
+
 struct bfw_paths {
     char worker[BFW_PATH_MAX];
     char work[BFW_PATH_MAX];
@@ -276,18 +288,34 @@ static bool bfw_write_input(const char *path, const uint8_t *bytes, size_t len,
     if (!ok) (void)unlink(path);
     return ok;
 }
-static uint8_t *bfw_read_output(const char *path, size_t *len_out)
+static bool bfw_close_output(int fd, const char *path)
+{
+    if (close(fd) == 0) return true;
+    int error = errno;
+    LOG_ERROR("build.fabric", "close executor output %s failed: %s",
+              path, strerror(error));
+    return false;
+}
+
+static uint8_t *bfw_read_output(const char *path, size_t *len_out,
+                                bool *close_failed)
 {
     *len_out = 0;
+    *close_failed = false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
     struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > VCS_BUILD_ARTIFACT_MAX_BYTES)
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > VCS_BUILD_ARTIFACT_MAX_BYTES) {
+        *close_failed = !bfw_close_output(fd, path);
         return NULL;
+    }
     size_t len = (size_t)st.st_size;
     uint8_t *bytes = zcl_malloc(len, "zbuild.output");
-    if (!bytes) return NULL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { free(bytes); return NULL; }
+    if (!bytes) {
+        *close_failed = !bfw_close_output(fd, path);
+        return NULL;
+    }
     size_t off = 0;
     while (off < len) {
         ssize_t got = read(fd, bytes + off, len - off);
@@ -295,8 +323,8 @@ static uint8_t *bfw_read_output(const char *path, size_t *len_out)
         if (got <= 0) break;
         off += (size_t)got;
     }
-    close(fd);
-    if (off != len) { free(bytes); return NULL; }
+    *close_failed = !bfw_close_output(fd, path);
+    if (*close_failed || off != len) { free(bytes); return NULL; }
     *len_out = len;
     return bytes;
 }
@@ -322,11 +350,14 @@ static bool bfw_macho_relocatable_arm64(const uint8_t *bytes, size_t len)
 }
 #endif
 
-static bool bfw_native_relocatable(const uint8_t *bytes, size_t len)
+static bool bfw_native_relocatable(const uint8_t *bytes, size_t len,
+                                    const char *target)
 {
 #if defined(__APPLE__)
-    return bfw_macho_relocatable_arm64(bytes, len);
+    return strcmp(target, "darwin-arm64") == 0 &&
+           bfw_macho_relocatable_arm64(bytes, len);
 #else
+    (void)target;
     return bfw_elf_relocatable_x86_64(bytes, len);
 #endif
 }
@@ -339,6 +370,14 @@ struct bfw_cancel_context {
 #ifdef ZCL_TESTING
 static void (*bfw_test_before_owner_check)(void *);
 static void *bfw_test_owner_context;
+static _Thread_local bool bfw_test_confinement_unavailable;
+
+void build_fabric_worker_test_confinement_unavailable(bool unavailable);
+void build_fabric_worker_test_confinement_unavailable(bool unavailable)
+{
+    bfw_test_confinement_unavailable = unavailable;
+}
+
 void build_fabric_worker_test_before_owner_check(void (*hook)(void *),
                                                 void *context)
 {
@@ -378,9 +417,8 @@ static const char *bfw_owner_loss_detail(bool launched)
                     : "fixed action ownership lost before executor launch";
 }
 
-static struct zcl_result bfw_fail(struct node_db *ndb,
-                                  const char *action_id,
-                                  const char *lease_id, const char *detail)
+static struct zcl_result bfw_fail_with_code(struct node_db *ndb,
+    const char *action_id, const char *lease_id, int code, const char *detail)
 {
     int64_t now = (int64_t)platform_time_wall_unix();
     struct zcl_result finish = build_fabric_finish_leased(
@@ -388,7 +426,13 @@ static struct zcl_result bfw_fail(struct node_db *ndb,
     if (!finish.ok)
         return ZCL_ERR(-1, "%s; fallback transition failed: %s", detail,
                        finish.message);
-    return ZCL_ERR(-1, "%s; named outcome LOCAL_FALLBACK", detail);
+    return ZCL_ERR(code, "%s; named outcome LOCAL_FALLBACK", detail);
+}
+
+static struct zcl_result bfw_fail(struct node_db *ndb, const char *action_id,
+                                  const char *lease_id, const char *detail)
+{
+    return bfw_fail_with_code(ndb, action_id, lease_id, -1, detail);
 }
 
 static struct zcl_result bfw_validate_descriptor(
@@ -561,6 +605,7 @@ static void bfw_prepare_argv(struct bfw_argv_state *s,
 
 static bool bfw_output_valid(
     bool package_action, bool fuzz_action, bool test_action,
+    const char *target,
     const uint8_t *output, size_t output_len, const struct bfw_paths *paths,
     const struct vcs_zcode_task_v1 *task,
     const struct vcs_zcode_candidate_v1 *candidate,
@@ -579,7 +624,7 @@ static bool bfw_output_valid(
     if (test_action)
         return build_fabric_test_evidence_parse(
             output, output_len, work_status, work_exit_status).ok;
-    return bfw_native_relocatable(output, output_len);
+    return bfw_native_relocatable(output, output_len, target);
 }
 
 static struct zcl_result bfw_revalidate(
@@ -633,6 +678,66 @@ struct bfw_spawn_state {
     int64_t child_cpu_us;
 };
 
+static const char *bfw_report_line(const char *capture, const char *prefix)
+{
+    for (const char *at = strstr(capture, prefix); at;
+         at = strstr(at + 1, prefix)) {
+        if (at == capture || at[-1] == '\n') return at;
+    }
+    return NULL;
+}
+
+static bool bfw_fixed_confinement_reported(const char *success)
+{
+    const char *end = strchr(success, '\n');
+    const char *fields = strstr(success, BFW_FIXED_CONFINEMENT_REPORT);
+    if (!end || !fields || fields >= end) return false;
+    char boundary = fields[sizeof(BFW_FIXED_CONFINEMENT_REPORT) - 1u];
+    return boundary == ' ' || boundary == '\n';
+}
+
+static struct zcl_result bfw_confinement_refused(
+    struct node_db *ndb, const char *action_id, const char *lease_id,
+    const struct bfw_paths *paths, const char *detail)
+{
+    bfw_paths_cleanup(paths);
+    return bfw_fail_with_code(ndb, action_id, lease_id,
+                              OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE, detail);
+}
+
+static bool bfw_confinement_available(void)
+{
+#ifdef ZCL_TESTING
+    if (bfw_test_confinement_unavailable) return false;
+#endif
+    return os_sandbox_package_confinement() != OS_SANDBOX_PACKAGE_CONFINEMENT_NONE;
+}
+
+static const char *bfw_run_failure(int rc, const char *capture,
+                                   bool test_action, bool fuzz_action)
+{
+    /* Test and fuzz return 5 for launch, sandbox and evidence I/O failures.
+     * When the verifier supplies no diagnostic, preserve that uncertainty. */
+    if (rc != 5 || capture[0]) return NULL;
+    if (test_action) return "test-executor-exit-5: no diagnostic";
+    if (fuzz_action) return "fuzz-executor-exit-5: no diagnostic";
+    return NULL;
+}
+
+#ifdef ZCL_TESTING
+const char *build_fabric_worker_test_run_failure(int rc, const char *capture,
+                                                 bool test_action, bool fuzz_action)
+{
+    return bfw_run_failure(rc, capture, test_action, fuzz_action);
+}
+#endif
+
+static bool bfw_verifier_confinement_failed(int rc, const char *capture)
+{
+    return rc == BFW_VERIFIER_CONFINEMENT_UNAVAILABLE ||
+           (rc == 5 && bfw_report_line(capture, "zbuild-error=sandbox "));
+}
+
 static struct zcl_result bfw_spawn_and_classify(
     struct node_db *ndb, const char *workspace, const char *action_id,
     const char *lease_id, const struct db_build_action *action,
@@ -645,7 +750,10 @@ static struct zcl_result bfw_spawn_and_classify(
 {
     struct bfw_cancel_context cancel_context = {.ndb = ndb, .expected = action};
     bool spawn_cancelled = false;
-    out->attach_identity_stable = false;
+    *out = (struct bfw_spawn_state){0};
+    if (!bfw_confinement_available())
+        return bfw_confinement_refused(ndb, action_id, lease_id, paths,
+                                       "confinement-unavailable");
     int64_t execution_started_us = platform_time_monotonic_us();
     int rc = bfw_attach_spawn(workspace, paths->worker, work_kind,
         package_action, spawn_argv, out->capture, sizeof(out->capture),
@@ -664,17 +772,28 @@ static struct zcl_result bfw_spawn_and_classify(
             ? "fixed action cancelled; named outcome CANCELLED"
             : bfw_owner_loss_detail(out->measure.launched));
     }
-    const char *success_marker = package_action ? "zbuild-package-ok=1"
-                                 : fuzz_action ? "zbuild-fuzz-ok=1"
-                                 : test_action ? "zbuild-test-ok=1"
-                                               : "zbuild-ok=1";
-    if (rc != 0 || strstr(out->capture, success_marker) == NULL) {
+    if (bfw_verifier_confinement_failed(rc, out->capture))
+        return bfw_confinement_refused(ndb, action_id, lease_id, paths,
+                                        "confinement-unavailable");
+    const char *success_marker = package_action ? "zbuild-package-ok=1 "
+                                 : fuzz_action ? "zbuild-fuzz-ok=1 "
+                                 : test_action ? "zbuild-test-ok=1 "
+                                               : "zbuild-ok=1 ";
+    const char *success = bfw_report_line(out->capture, success_marker);
+    if (rc != 0 || !success) {
         char detail[BUILD_FABRIC_ERROR_MAX + 1];
-        (void)build_fabric_worker_classify_report(out->capture, rc,
-                                                 detail, sizeof(detail));
+        const char *unreported = bfw_run_failure(rc, out->capture, test_action, fuzz_action);
+        if (!unreported)
+            (void)build_fabric_worker_classify_report(out->capture, rc,
+                                                     detail, sizeof(detail));
         bfw_paths_cleanup(paths);
-        return bfw_fail(ndb, action_id, lease_id, detail);
+        return bfw_fail(ndb, action_id, lease_id, unreported ? unreported : detail);
     }
+    /* Package mode writes its banner to stderr. The bound report checked
+     * by bfw_output_valid must declare full isolation before signing. */
+    if (!package_action && !bfw_fixed_confinement_reported(success))
+        return bfw_confinement_refused(ndb, action_id, lease_id, paths,
+                                        "confinement-unconfirmed");
     return ZCL_OK;
 }
 
@@ -707,16 +826,18 @@ static struct zcl_result bfw_verify_and_store_output(
                         "action-binding-changed-during-execution");
     }
     out->len = 0;
-    uint8_t *output = bfw_read_output(paths->output, &out->len);
+    bool close_failed;
+    uint8_t *output = bfw_read_output(paths->output, &out->len, &close_failed);
     out->work_status = VCS_ZCODE_WORK_PASS;
     out->work_exit_status = 0;
-    bool valid = bfw_output_valid(package_action, fuzz_action, test_action,
+    bool valid = bfw_output_valid(package_action, fuzz_action, test_action, action->target,
         output, out->len, paths, task, candidate, policy, package_execution,
         &out->work_status, &out->work_exit_status);
     if (!output || !valid) {
         free(output); bfw_paths_cleanup(paths);
         return bfw_fail(ndb, action_id, lease_id,
-                        package_action ? "package-build-report-invalid"
+                        close_failed ? "executor-output-close-failed"
+                        : package_action ? "package-build-report-invalid"
                         : fuzz_action ? "fuzz-evidence-invalid"
                         : test_action ? "test-evidence-invalid"
 #if defined(__APPLE__)
@@ -809,6 +930,39 @@ static struct zcl_result bfw_store_observation_and_attach(
     return ZCL_OK;
 }
 
+static void bfw_receipt_confinement(
+    char out[BUILD_FABRIC_CONFINEMENT_MAX + 1],
+    const char *target,
+    bool package_action, bool test_action, bool fuzz_action, bool compile_action,
+    uint32_t fuzz_seeds, uint32_t fuzz_cpu_seconds,
+    uint64_t fuzz_memory_bytes, uint64_t fuzz_output_bytes)
+{
+    const size_t cap = BUILD_FABRIC_CONFINEMENT_MAX + 1u;
+#if defined(__APPLE__)
+    (void)snprintf(out, cap, "platform=darwin,target=%s,%s" BFW_CONFINEMENT_FIELDS,
+                   target, compile_action ? "format=macho," : "");
+    const char *compile = ",cc=fixed";
+#else
+    (void)compile_action;
+    (void)target;
+    (void)snprintf(out, cap, "%s", BFW_CONFINEMENT_FIELDS);
+    const char *compile = ",gcc=fixed";
+#endif
+    const size_t prefix = strlen(out);
+    if (fuzz_action) {
+        (void)snprintf(out + prefix, cap - prefix,
+                       ",fuzz=fixed,seeds=%u,cpu_s=%u,memory=%llu,output=%llu",
+                       fuzz_seeds, fuzz_cpu_seconds,
+                       (unsigned long long)fuzz_memory_bytes,
+                       (unsigned long long)fuzz_output_bytes);
+        return;
+    }
+    const char *kind = package_action
+        ? ",package=recipe,source=cas,dependencies=receipted"
+        : test_action ? ",test=fixed" : compile;
+    (void)snprintf(out + prefix, cap - prefix, "%s", kind);
+}
+
 static struct zcl_result bfw_receipt_sign_and_quarantine(
     struct node_db *ndb, const char *workspace, const char *action_id,
     const char *lease_id, const struct db_build_action *action,
@@ -834,24 +988,9 @@ static struct zcl_result bfw_receipt_sign_and_quarantine(
     (void)snprintf(receipt.action_sha3, sizeof(receipt.action_sha3), "%s",
                    action->action_id);
     zcl_hex_encode(output_root, 32, receipt.output_sha3);
-    char confinement_buffer[160];
-    const char *confinement = package_action
-        ? "landlock=1,seccomp=1,rlimits=1,network=0,package=recipe,source=cas,dependencies=receipted"
-        : test_action
-        ? "landlock=1,seccomp=1,rlimits=1,network=0,test=fixed"
-        : "landlock=1,seccomp=1,rlimits=1,network=0,gcc=fixed";
-    if (fuzz_action) {
-        (void)snprintf(confinement_buffer, sizeof(confinement_buffer),
-                       "landlock=1,seccomp=1,rlimits=1,network=0,"
-                       "fuzz=fixed,seeds=%u,cpu_s=%u,memory=%llu,output=%llu",
-                       zcode_policy->deterministic_fuzz_seeds,
-                       fuzz_cpu_seconds,
-                       (unsigned long long)fuzz_memory_bytes,
-                       (unsigned long long)fuzz_output_bytes);
-        confinement = confinement_buffer;
-    }
-    (void)snprintf(receipt.confinement, sizeof(receipt.confinement),
-                   "%s", confinement);
+    bfw_receipt_confinement(receipt.confinement, action->target, package_action, test_action,
+        fuzz_action, compile_action, zcode_policy->deterministic_fuzz_seeds,
+        fuzz_cpu_seconds, fuzz_memory_bytes, fuzz_output_bytes);
     if (compile_action)
         zcl_hex_encode(evidence_root, 32, receipt.observation_sha3);
     (void)snprintf(receipt.trust_state, sizeof(receipt.trust_state),
@@ -862,7 +1001,7 @@ static struct zcl_result bfw_receipt_sign_and_quarantine(
         struct zcl_result canonical = build_fabric_worker_canonical_receipt(
             workspace, action, zcode_task, zcode_candidate, output_root,
             work_started, work_finished, evidence_root, work_kind, work_status,
-            work_exit_status, confinement, signer_secret, signer_pubkey,
+            work_exit_status, receipt.confinement, signer_secret, signer_pubkey,
             receipt.work_receipt_sha3);
         if (!canonical.ok)
             return bfw_fail(ndb, action_id, lease_id, canonical.message);
