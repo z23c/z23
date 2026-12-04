@@ -160,8 +160,8 @@ static int cvi_missing(const char *source_root, int err_fd)
     char line[PATH_MAX + 160];
     (void)snprintf(line, sizeof line,
                    "vendor/include: source %s/vendor/include is missing -- "
-                   "openssl/zlib gates will fail until you run make vendor "
-                   "there\n",
+                   "OpenSSL and zlib checks need these headers. Run make vendor "
+                   "in that source checkout, then retry.\n",
                    source_root);
     cvi_msg(err_fd, line);
     return 1;

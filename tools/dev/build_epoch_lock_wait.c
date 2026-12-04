@@ -250,7 +250,9 @@ int zcl_build_epoch_flock_bounded(const char *tag, int fd,
     if (seconds < 0) {
         (void)snprintf(msg, sizeof msg,
                        "%s: invalid ZCL_BUILD_EPOCH_LOCK_TIMEOUT=%s (must be "
-                       "a positive integer number of seconds)",
+                       "a positive integer number of seconds). "
+                       "Set it to a whole number such as 120, or unset it "
+                       "to use the default, then retry.",
                        tag, shown);
         bel_line(err_fd, msg);
         return 1;
@@ -260,7 +262,8 @@ int zcl_build_epoch_flock_bounded(const char *tag, int fd,
     bel_holders(lock_file, holders, sizeof holders);
     (void)snprintf(msg, sizeof msg,
                    "%s: timed out after %ds waiting for exclusive %s lock %s "
-                   "(held by pid(s): %s)",
+                   "(held by pid(s): %s). Another build may still be using "
+                   "this lock. Check its progress before retrying.",
                    tag, seconds, kind, lock_file, holders);
     bel_line(err_fd, msg);
     return 1;

@@ -15,7 +15,10 @@ int main(int argc, char **argv)
     if (argc != 4 || (strcmp(argv[1], "pid") != 0 &&
                       strcmp(argv[1], "active-state") != 0)) {
         fprintf(stderr,
-                "usage: service-args {pid|active-state} UNIT PLIST | --selftest\n");
+                "usage: service-args {pid|active-state} UNIT PLIST | --selftest\n"
+                "Read a service's process ID or current state. Supply the Linux "
+                "systemd unit name and macOS plist path; both arguments are "
+                "required. Use --selftest alone to check service discovery.\n");
         return 2;
     }
     rc = strcmp(argv[1], "pid") == 0
