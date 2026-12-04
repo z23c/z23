@@ -10,7 +10,7 @@
  * returns an empty object dressed up as an answer. */
 
 ZCL_COMMAND_BRANCH("ops.telemetry", "ops",
-                   "Canonical typed telemetry tree",
+                   "Check your node's health and activity.",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(

@@ -13,7 +13,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.runtime", "ops.telemetry",
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.runtime.services", "ops.telemetry.runtime", "",
-    "Registered services and their liveness",
+    "Check whether the node's background services are active or stalled.",
     "Read live from the running node at call time: the supervisor tree as "
     "aggregates — registered children, free registry slots, how many are "
     "stalled, and the split between ticks run (activity), idle ticks "

@@ -14,7 +14,7 @@ ZCL_COMMAND_BRANCH("ops.telemetry.storage", "ops.telemetry",
 
 ZCL_COMMAND_READY_READ(
     "ops.telemetry.storage.summary", "ops.telemetry.storage", "",
-    "Storage posture",
+    "Check database health and available disk space.",
     "Read live from the running node at call time from the typed storage snapshot: database reachability, block-index integrity and disk headroom against the refuse threshold.", 0,
     "telemetry,storage,summary,database,disk",
     "zcl.command.empty_input.v1", "zcl.telemetry.storage.summary.v1", "", "",

@@ -27,7 +27,7 @@
  * change feed for it would be inventing state. */
 ZCL_COMMAND_READY_COMMAND(
     "ops.telemetry.watch", "ops.telemetry", "",
-    "Resumable telemetry change feed",
+    "Get recorded changes in node health and activity since your last check.",
     "The bounded batch of telemetry changes recorded after `since` — each "
     "record carrying sequence, captured_at, canonical_path, changed_fields, "
     "health and dropped_count — plus the cursor block that says WHY the batch "
