@@ -18,6 +18,7 @@
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "dev_proof_signer.h"
 #include "platform/directory_compat.h"
@@ -61,8 +62,8 @@
 #define VA_STDERR ""
 
 static char g_va_state[PATH_MAX];
-static char g_va_saved_xdg[PATH_MAX];
-static bool g_va_had_xdg;
+static char *g_va_saved_xdg;
+static bool g_va_isolated;
 
 static const uint8_t k_va_verifier_seed[32] = {
     0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
@@ -77,26 +78,35 @@ static const uint8_t k_va_stranger_seed[32] = {
     0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
 };
 
-static void va_isolate(const char *tag)
+static bool va_isolate(const char *tag)
 {
     char base[PATH_MAX - 64];
     test_make_tmpdir(base, sizeof(base), "verify_attest", tag);
     (void)snprintf(g_va_state, sizeof(g_va_state), "%s/state", base);
-    if (!g_va_had_xdg && getenv("XDG_STATE_HOME")) {
-        g_va_had_xdg = true;
-        (void)snprintf(g_va_saved_xdg, sizeof(g_va_saved_xdg), "%s",
-                       getenv("XDG_STATE_HOME"));
+    const char *prior = getenv("XDG_STATE_HOME");
+    char *saved = prior ? strdup(prior) : NULL;
+    if (prior && !saved) return false;
+    if (setenv("XDG_STATE_HOME", g_va_state, 1) != 0) {
+        free(saved);
+        return false;
     }
-    setenv("XDG_STATE_HOME", g_va_state, 1);
+    g_va_saved_xdg = saved;
+    g_va_isolated = true;
     unsetenv(VA_ENV);
+    return true;
 }
 
 static void va_restore(void)
 {
-    if (g_va_had_xdg)
-        setenv("XDG_STATE_HOME", g_va_saved_xdg, 1);
-    else
-        unsetenv("XDG_STATE_HOME");
+    if (g_va_isolated) {
+        if (g_va_saved_xdg)
+            setenv("XDG_STATE_HOME", g_va_saved_xdg, 1);
+        else
+            unsetenv("XDG_STATE_HOME");
+        free(g_va_saved_xdg);
+        g_va_saved_xdg = NULL;
+        g_va_isolated = false;
+    }
     unsetenv(VA_ENV);
 }
 
@@ -485,6 +495,38 @@ static int test_va_parse_strict(void)
     } _test_next:;
     free(rec);
     free(body);
+    return failures;
+}
+
+static int test_va_parse_boundaries(void)
+{
+    int failures = 0;
+    uint8_t *rec = NULL;
+    size_t len = 0;
+    const char *why = NULL;
+    struct zcl_verify_attest_signed parsed;
+    TEST("verify attest: accepts the text limit and refuses oversized frames") {
+        char toolchain[ZCL_VERIFY_ATTEST_TOOLCHAIN_MAX + 1u];
+        memset(toolchain, 'a', sizeof(toolchain));
+        struct zcl_verify_attest_record r = va_record();
+        r.toolchain_id = (struct zcl_verify_attest_text){
+            toolchain, sizeof(toolchain) - 1u};
+        ASSERT(zcl_verify_attest_seal(&r, k_va_verifier_seed, &rec, &len,
+                                      &why));
+        ASSERT(zcl_verify_attest_parse(rec, len, &parsed, &why));
+        ASSERT(parsed.record.toolchain_id.len == sizeof(toolchain) - 1u);
+        size_t offset = (size_t)(parsed.record.toolchain_id.bytes -
+                                 (const char *)rec) - 8u;
+        zcl_write_u64_le(rec + offset, sizeof(toolchain));
+        ASSERT(!zcl_verify_attest_parse(rec, len, &parsed, &why));
+        ASSERT_STR_EQ(why, ZCL_VERIFY_ATTEST_WHY_MALFORMED);
+        ASSERT(parsed.body_len == 0u);
+        zcl_write_u64_le(rec + offset, UINT64_MAX);
+        ASSERT(!zcl_verify_attest_parse(rec, len, &parsed, &why));
+        ASSERT_STR_EQ(why, ZCL_VERIFY_ATTEST_WHY_MALFORMED);
+        PASS();
+    } _test_next:;
+    free(rec);
     return failures;
 }
 
@@ -933,20 +975,29 @@ static int test_va_refuse_signers(void)
     uint8_t box_pub[32], box_sig[64], verifier_pub[32];
     TEST("verify attest: a record signed by the per-box proof signer is "
          "refused by name, whatever key it claims") {
-        va_isolate("box_signer");
+        ASSERT(va_isolate("box_signer"));
         struct zcl_verify_attest_record r = va_record();
         struct zcl_verify_attest_expected e = va_expected();
         ASSERT(zcl_verify_attest_seal(&r, k_va_verifier_seed, &rec, &len,
                                       &why));
         /* The real per-box signer, the key the proof account can read. */
         size_t body = len - VA_TRAILER, msg_len = 0;
+        struct zcl_verify_attest_trust_root root = va_root(NULL);
+        rec[body + VA_TRAILER_PUB + 31u] ^= 1u;
+        ASSERT(va_refused(va_admit(rec, len, &e, &root),
+                          ZCL_VERIFY_ATTEST_WHY_SIGNER_NOT_VERIFIER));
+        rec[body + VA_TRAILER_PUB + 31u] ^= 1u;
+        e.pp_sha3[31] ^= 1u;
+        ASSERT(va_refused(va_admit(rec, len, &e, &root),
+                          ZCL_VERIFY_ATTEST_WHY_PP_MISMATCH));
+        e.pp_sha3[31] ^= 1u;
         uint8_t *msg = va_sign_message(rec, body, &msg_len);
         ASSERT(msg);
         bool signed_ok = zcl_dev_proof_signer_sign(msg, msg_len, box_pub,
                                                    box_sig, &why);
         free(msg);
         ASSERT(signed_ok);
-        struct zcl_verify_attest_trust_root root = va_root(box_pub);
+        root = va_root(box_pub);
         memcpy(rec + body + VA_TRAILER_PUB, box_pub, 32);
         memcpy(rec + body + VA_TRAILER_SIG, box_sig, 64);
         ASSERT(va_refused(va_admit(rec, len, &e, &root),
@@ -970,9 +1021,9 @@ static int test_va_refuse_signers(void)
                           ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY));
         ASSERT(va_refused(va_admit(rec, len, &e, NULL),
                           ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY));
-        va_restore();
         PASS();
     } _test_next:;
+    va_restore();
     free(rec);
     return failures;
 }
@@ -1180,6 +1231,13 @@ static bool va_load_refuses(const char *path, bool via_env,
     return true;
 }
 
+static bool va_fixture_path(char *out, size_t cap, const char *dir,
+                            const char *name)
+{
+    int n = snprintf(out, cap, "%s/%s", dir, name);
+    return n >= 0 && (size_t)n < cap;
+}
+
 static int test_va_loader(void)
 {
     int failures = 0;
@@ -1192,7 +1250,7 @@ static int test_va_loader(void)
     const char *why = NULL;
     TEST("verify attest: the loader admits only a pinned key file and "
          "refuses every other file by name") {
-        va_isolate("loader");
+        ASSERT(va_isolate("loader"));
         ASSERT(zcl_verify_attest_test_override_compiled());
         struct zcl_verify_attest_box_key none = va_no_box();
         /* The loader checks every parent of the pinned key. The checkout
@@ -1201,7 +1259,7 @@ static int test_va_loader(void)
         ASSERT(va_system_temp_create(temporary, sizeof(temporary),
                                      &fixture_dir_created));
         ASSERT(platform_directory_canonical_real(temporary, dir, sizeof(dir)));
-        (void)snprintf(key, sizeof(key), "%s/verifier.pub", dir);
+        ASSERT(va_fixture_path(key, sizeof(key), dir, "verifier.pub"));
         /* Missing is the normal state and is named. */
         ASSERT(va_load_refuses(key, true, &none,
                                ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY));
@@ -1234,9 +1292,9 @@ static int test_va_loader(void)
         ASSERT(va_load_refuses(key, true, &none,
                                ZCL_VERIFY_ATTEST_WHY_KEY_WRITABLE));
         ASSERT(chmod(key, 0644) == 0);
-        (void)snprintf(sub, sizeof(sub), "%s/open", dir);
+        ASSERT(va_fixture_path(sub, sizeof(sub), dir, "open"));
         ASSERT(mkdir(sub, 0700) == 0);
-        (void)snprintf(subkey, sizeof(subkey), "%s/verifier.pub", sub);
+        ASSERT(va_fixture_path(subkey, sizeof(subkey), sub, "verifier.pub"));
         ASSERT(va_write(subkey, hex, 0644));
         ASSERT(chmod(sub, 0770) == 0);
         ASSERT(va_load_refuses(subkey, true, &none,
@@ -1248,22 +1306,22 @@ static int test_va_loader(void)
         /* A 0775 directory this account owns, as a umask-002 login leaves
          * ~/.local: refused as the key's parent and as any higher
          * ancestor, even when the directory in between is 0700. */
-        (void)snprintf(grp, sizeof(grp), "%s/shared", dir);
+        ASSERT(va_fixture_path(grp, sizeof(grp), dir, "shared"));
         ASSERT(mkdir(grp, 0700) == 0 && chmod(grp, 0775) == 0);
-        (void)snprintf(grpkey, sizeof(grpkey), "%s/verifier.pub", grp);
+        ASSERT(va_fixture_path(grpkey, sizeof(grpkey), grp, "verifier.pub"));
         ASSERT(va_write(grpkey, hex, 0644));
         ASSERT(va_load_refuses(grpkey, true, &none,
                                ZCL_VERIFY_ATTEST_WHY_DIR_WRITABLE));
-        (void)snprintf(grpkey, sizeof(grpkey), "%s/inner", grp);
+        ASSERT(va_fixture_path(grpkey, sizeof(grpkey), grp, "inner"));
         ASSERT(mkdir(grpkey, 0700) == 0);
-        (void)snprintf(grpkey, sizeof(grpkey), "%s/inner/verifier.pub", grp);
+        ASSERT(va_fixture_path(grpkey, sizeof(grpkey), grp, "inner/verifier.pub"));
         ASSERT(va_write(grpkey, hex, 0644));
         ASSERT(va_load_refuses(grpkey, true, &none,
                                ZCL_VERIFY_ATTEST_WHY_DIR_WRITABLE));
         ASSERT(va_write(subkey, "not a key\n", 0644));
         ASSERT(va_load_refuses(subkey, true, &none,
                                ZCL_VERIFY_ATTEST_WHY_KEY_MALFORMED));
-        (void)snprintf(subkey, sizeof(subkey), "%s/link.pub", sub);
+        ASSERT(va_fixture_path(subkey, sizeof(subkey), sub, "link.pub"));
         ASSERT(symlink(key, subkey) == 0);
         ASSERT(va_load_refuses(subkey, true, &none,
                                ZCL_VERIFY_ATTEST_WHY_KEY_NOT_REGULAR));
@@ -1285,6 +1343,31 @@ static int test_va_loader(void)
     return failures;
 }
 
+static int test_va_loader_path_components(void)
+{
+    int failures = 0;
+    char temporary[PLATFORM_TEMP_PATH_MAX] = {0};
+    bool created = false;
+    TEST("verify attest: refuses symlinked ancestors and noncanonical paths") {
+        char dir[PATH_MAX - 128], link[PATH_MAX], key[PATH_MAX];
+        struct zcl_verify_attest_box_key none = va_no_box();
+        ASSERT(va_system_temp_create(temporary, sizeof(temporary), &created));
+        ASSERT(platform_directory_canonical_real(temporary, dir, sizeof(dir)));
+        ASSERT(va_fixture_path(link, sizeof(link), dir, "link"));
+        ASSERT(symlink("missing", link) == 0);
+        ASSERT(va_fixture_path(key, sizeof(key), dir, "link/verifier.pub"));
+        ASSERT(va_load_refuses(key, true, &none,
+                               ZCL_VERIFY_ATTEST_WHY_DIR_NOT_DIRECTORY));
+        ASSERT(va_fixture_path(key, sizeof(key), dir, "link/../verifier.pub"));
+        ASSERT(va_load_refuses(key, true, &none,
+                               ZCL_VERIFY_ATTEST_WHY_KEY_PATH_NOT_CANONICAL));
+        PASS();
+    } _test_next:;
+    if (created)
+        test_rm_rf_recursive(temporary);
+    return failures;
+}
+
 /* The default path is refused as missing on any host without a verifier;
  * on a host with one installed it must load. Either way it never admits a
  * file this account could have written. */
@@ -1294,7 +1377,7 @@ static int test_va_default_path(void)
     struct stat st;
     const char *why = NULL;
     TEST("verify attest: the default key path is missing or root-pinned") {
-        va_isolate("default_path");
+        ASSERT(va_isolate("default_path"));
         struct zcl_verify_attest_box_key none = va_no_box();
         struct zcl_verify_attest_trust_root root;
         bool ok = zcl_verify_attest_trust_root_load(NULL, &none, &root, &why);
@@ -1304,9 +1387,9 @@ static int test_va_default_path(void)
         } else if (ok) {
             ASSERT(st.st_uid == 0);
         }
-        va_restore();
         PASS();
     } _test_next:;
+    va_restore();
     return failures;
 }
 #endif
@@ -1316,6 +1399,7 @@ int test_verify_attest(void)
     int failures = 0;
     failures += test_va_encoding_vector();
     failures += test_va_parse_strict();
+    failures += test_va_parse_boundaries();
     failures += test_va_admit();
     failures += test_va_refuse_fields();
     failures += test_va_refuse_binding();
@@ -1330,6 +1414,7 @@ int test_verify_attest(void)
     failures += test_va_pubkey_parse();
 #if !defined(_WIN32)
     failures += test_va_loader();
+    failures += test_va_loader_path_components();
     failures += test_va_default_path();
 #endif
     failures += test_va_pubkey_small_order();

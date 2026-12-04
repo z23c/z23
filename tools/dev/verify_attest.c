@@ -3,6 +3,10 @@
  *          the root-pinned key that admits them, and the admission
  *          decision. See verify_attest.h for the contract. */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "verify_attest.h"
 
 #include "base/cleanse.h"
@@ -33,7 +37,7 @@
 #define VA_PUB ZCL_VERIFY_ATTEST_PUBKEY_BYTES
 #define VA_SIG ZCL_VERIFY_ATTEST_SIGNATURE_BYTES
 #define VA_V1_TRAILER (VA_PUB + VA_SIG)
-#define VA_KEY_FILE_MAX 128u
+#define VA_KEY_FILE_MAX (2u * VA_PUB + 2u)
 #define VA_CHAIN_MAX 64u
 #define VA_GROUP_OR_WORLD_WRITE 0022u
 #define VA_STICKY 01000u
@@ -41,6 +45,15 @@
 static void va_why(const char **why, const char *token)
 {
     if (why) *why = token;
+}
+
+/* Keep every byte in the reduction even if the compiler recognizes equality. */
+static bool va_ct_equal(const void *left, const void *right, size_t n)
+{
+    const uint8_t *a = left, *b = right;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
 }
 
 /* ── Canonical body (v2) ────────────────────────────────────────────────── */
@@ -127,12 +140,12 @@ static bool va_body_alloc(const struct zcl_verify_attest_record *record,
                           const char **why)
 {
     va_why(why, NULL);
+    if (out) *out = NULL;
+    if (body_len) *body_len = 0;
     if (!out || !body_len || !record) {
         va_why(why, ZCL_VERIFY_ATTEST_WHY_ARGUMENTS);
         return false;
     }
-    *out = NULL;
-    *body_len = 0;
     struct zcl_fr_writer w;
     zcl_fr_writer_buffer(&w, NULL, 0u);
     struct sha3_256_ctx sizing;
@@ -144,13 +157,23 @@ static bool va_body_alloc(const struct zcl_verify_attest_record *record,
         va_why(why, bad);
         return false;
     }
-    uint8_t *buf = zcl_malloc(w.len + extra, "verify-attest-body");
+    if (extra > SIZE_MAX - w.len) {
+        va_why(why, ZCL_VERIFY_ATTEST_WHY_ARGUMENTS);
+        return false;
+    }
+    size_t cap = w.len + extra;
+    uint8_t *buf = zcl_malloc(cap, "verify-attest-body");
     if (!buf) {
         va_why(why, ZCL_VERIFY_ATTEST_WHY_NO_MEMORY);
         return false;
     }
-    zcl_fr_writer_buffer(&w, buf, w.len + extra);
-    (void)va_body_write(record, &w);
+    zcl_fr_writer_buffer(&w, buf, cap - extra);
+    bad = va_body_write(record, &w);
+    if (bad) {
+        free(buf);
+        va_why(why, bad);
+        return false;
+    }
     *out = buf;
     *body_len = w.len;
     return true;
@@ -168,6 +191,8 @@ static uint8_t *va_sign_message(const uint8_t *body, size_t body_len,
                                 size_t *msg_len)
 {
     size_t prefix = 8u + sizeof(VA_SIGN_DOMAIN) - 1u;
+    if (body_len > SIZE_MAX - prefix)
+        return NULL;
     uint8_t *msg = zcl_malloc(prefix + body_len, "verify-attest-message");
     if (!msg)
         return NULL;
@@ -358,11 +383,11 @@ bool zcl_verify_attest_parse(const uint8_t *bytes, size_t len,
                              const char **why)
 {
     va_why(why, NULL);
+    if (out) memset(out, 0, sizeof(*out));
     if (!out || (!bytes && len)) {
         va_why(why, ZCL_VERIFY_ATTEST_WHY_ARGUMENTS);
         return false;
     }
-    memset(out, 0, sizeof(*out));
     const char *refusal = NULL;
     if (len < 8u)
         refusal = ZCL_VERIFY_ATTEST_WHY_MALFORMED;
@@ -407,7 +432,8 @@ void zcl_verify_attest_store_key(
     va_key_text(&w, "recorded_cwd", recorded_cwd);
     zcl_fr_put_hash(&w, "pp_sha3", pp_sha3 ? pp_sha3 : zero);
     zcl_fr_put_hash(&w, "closure_sha3", closure_sha3 ? closure_sha3 : zero);
-    sha3_256_finalize(&ctx, out);
+    if (w.ok) sha3_256_finalize(&ctx, out);
+    else memset(out, 0, VA_HASH);
 }
 
 void zcl_verify_attest_store_key_hex(
@@ -502,13 +528,13 @@ static const uint8_t k_va_small_order[7][32] = {
 
 static bool va_small_order(const uint8_t key[VA_PUB])
 {
-    for (size_t i = 0; i < sizeof(k_va_small_order) / VA_PUB; i++) {
-        const uint8_t *bad = k_va_small_order[i];
-        if (memcmp(key, bad, VA_PUB - 1u) == 0 &&
-            (key[VA_PUB - 1u] & 0x7fu) == bad[VA_PUB - 1u])
-            return true;
-    }
-    return false;
+    uint8_t y[VA_PUB];
+    memcpy(y, key, sizeof(y));
+    y[VA_PUB - 1u] &= 0x7fu;
+    bool rejected = false;
+    for (size_t i = 0; i < sizeof(k_va_small_order) / sizeof(k_va_small_order[0]); i++)
+        rejected |= va_ct_equal(y, k_va_small_order[i], sizeof(y));
+    return rejected;
 }
 
 bool zcl_verify_attest_pubkey_parse(
@@ -516,6 +542,8 @@ bool zcl_verify_attest_pubkey_parse(
     uint8_t out[ZCL_VERIFY_ATTEST_PUBKEY_BYTES])
 {
     char hex[2u * VA_PUB + 1u];
+    if (!out)
+        return false;
     memset(out, 0, VA_PUB);
     if (!bytes || (len != 2u * VA_PUB && len != 2u * VA_PUB + 1u))
         return false;
@@ -544,11 +572,11 @@ bool zcl_verify_attest_test_override_compiled(void)
 }
 
 /* One spelling per path: absolute, no empty, "." or ".." component, no
- * trailing slash. Every component is then lstat'ed exactly once. */
+ * trailing slash. */
 #if !defined(_WIN32)
 static const char *va_path_shape(const char *path)
 {
-    size_t n = strlen(path);
+    size_t n = strnlen(path, ZCL_VERIFY_ATTEST_PATH_MAX);
     if (path[0] != '/')
         return ZCL_VERIFY_ATTEST_WHY_KEY_PATH_NOT_ABSOLUTE;
     if (n >= ZCL_VERIFY_ATTEST_PATH_MAX || path[n - 1u] == '/' ||
@@ -598,75 +626,123 @@ static const char *va_open_errno(int err)
     return ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
 }
 
-/* Open without following a final symlink, stat the open file, and read at
- * most VA_KEY_FILE_MAX bytes from it. */
-static const char *va_read_key(const char *path,
-                               struct zcl_verify_attest_path_entry *file,
-                               uint8_t buf[VA_KEY_FILE_MAX], size_t *len)
+/* A full buffer includes at least one byte beyond the longest valid key. */
+static const char *va_read_key(int fd, uint8_t pub[VA_PUB])
 {
-    struct stat st;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0)
-        return va_open_errno(errno);
-    if (fstat(fd, &st) != 0) {
-        (void)close(fd);
-        return ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
+    uint8_t buf[VA_KEY_FILE_MAX];
+    size_t len = 0;
+    while (len < sizeof(buf)) {
+        ssize_t got = read(fd, buf + len, sizeof(buf) - len);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0)
+            return ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
+        if (got == 0)
+            break;
+        len += (size_t)got;
     }
-    va_entry_from_stat(&st, file);
-    if (!file->is_regular) {
-        (void)close(fd);
-        return ZCL_VERIFY_ATTEST_WHY_KEY_NOT_REGULAR;
-    }
-    ssize_t got = read(fd, buf, VA_KEY_FILE_MAX);
-    (void)close(fd);
-    if (got < 0)
-        return ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
-    *len = (size_t)got;
-    return NULL;
+    return zcl_verify_attest_pubkey_parse(buf, len, pub)
+               ? NULL : ZCL_VERIFY_ATTEST_WHY_KEY_MALFORMED;
 }
 
-/* lstat every parent from the nearest to "/", so a symlinked component
- * shows up as a non-directory instead of being followed. */
-static const char *va_stat_parents(const char *path,
-                                   struct zcl_verify_attest_path_entry *chain,
-                                   size_t *count)
+static const char *va_load_key_at(int parent, const char *name,
+                                 const struct zcl_verify_attest_path_policy *p,
+                                 const char *parent_why, uint8_t pub[VA_PUB])
 {
-    char dir[ZCL_VERIFY_ATTEST_PATH_MAX];
     struct stat st;
-    size_t n = 1u;
-    (void)snprintf(dir, sizeof(dir), "%s", path);
-    for (char *slash = strrchr(dir, '/'); slash; slash = strrchr(dir, '/')) {
-        if (n >= VA_CHAIN_MAX)
-            return ZCL_VERIFY_ATTEST_WHY_KEY_PATH_NOT_CANONICAL;
-        slash[slash == dir ? 1 : 0] = 0;
-        if (lstat(dir, &st) != 0)
-            return ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
-        va_entry_from_stat(&st, &chain[n++]);
-        if (slash == dir)
-            break;
+    struct zcl_verify_attest_path_entry file;
+    /* Preserve the key-file diagnosis for a refused parent without opening
+     * or reading a key under that parent. */
+    if (parent_why) {
+        if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            return va_open_errno(errno);
+        va_entry_from_stat(&st, &file);
+        const char *why = va_file_entry_check(&file, p);
+        return why ? why : parent_why;
     }
-    *count = n;
-    return NULL;
+    int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return va_open_errno(errno);
+    const char *why = ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
+    if (fstat(fd, &st) == 0) {
+        va_entry_from_stat(&st, &file);
+        why = va_file_entry_check(&file, p);
+        if (!why) why = va_read_key(fd, pub);
+    }
+    (void)close(fd);
+    return why;
+}
+
+/* Path or search descriptors allow traversal without directory read access.
+ * A 0711 directory grants search to every user and read access to its owner.
+ * Root may also pass the read-only fallback, so a root fixture cannot
+ * distinguish it from the search-only open. */
+#if defined(O_PATH)
+#define VA_DIR_ACCESS O_PATH
+#elif defined(O_SEARCH)
+#define VA_DIR_ACCESS O_SEARCH
+#else
+#define VA_DIR_ACCESS O_RDONLY
+#endif
+#define VA_DIR_FLAGS (VA_DIR_ACCESS | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+
+/* Walk from the root using pinned directory descriptors. A successful open
+ * and its policy check refer to the same object even across path renames. */
+static const char *va_walk_key(int dirfd, char *name,
+                              const struct zcl_verify_attest_path_policy *p,
+                              uint8_t pub[VA_PUB])
+{
+    const char *why = NULL, *parent_why = NULL;
+    size_t count = 1u;
+    for (;;) {
+        struct stat st;
+        if (fstat(dirfd, &st) != 0) {
+            why = ZCL_VERIFY_ATTEST_WHY_KEY_UNREADABLE;
+            break;
+        }
+        struct zcl_verify_attest_path_entry entry;
+        va_entry_from_stat(&st, &entry);
+        const char *dir_why = va_dir_entry_check(&entry, p);
+        if (dir_why) parent_why = dir_why;
+        char *slash = strchr(name, '/');
+        if (!slash) {
+            why = va_load_key_at(dirfd, name, p, parent_why, pub);
+            break;
+        }
+        if (++count >= VA_CHAIN_MAX) {
+            why = ZCL_VERIFY_ATTEST_WHY_KEY_PATH_NOT_CANONICAL;
+            break;
+        }
+        *slash = '\0';
+        int next = openat(dirfd, name, VA_DIR_FLAGS);
+        if (next < 0) {
+            int err = errno;
+            why = (err == ENOTDIR || err == ELOOP)
+                      ? ZCL_VERIFY_ATTEST_WHY_DIR_NOT_DIRECTORY
+                      : va_open_errno(err);
+            break;
+        }
+        (void)close(dirfd);
+        dirfd = next;
+        name = slash + 1;
+    }
+    (void)close(dirfd);
+    return why;
 }
 
 static const char *va_load_posix(const char *path,
                                  const struct zcl_verify_attest_path_policy *p,
                                  uint8_t pub[VA_PUB])
 {
-    struct zcl_verify_attest_path_entry chain[VA_CHAIN_MAX];
-    uint8_t buf[VA_KEY_FILE_MAX];
-    size_t len = 0, count = 0;
-    memset(chain, 0, sizeof(chain));
     const char *why = va_path_shape(path);
-    if (!why)
-        why = va_read_key(path, &chain[0], buf, &len);
-    if (!why)
-        why = va_stat_parents(path, chain, &count);
-    if (!why)
-        why = zcl_verify_attest_path_check(chain, count, p);
-    if (!why && !zcl_verify_attest_pubkey_parse(buf, len, pub))
-        why = ZCL_VERIFY_ATTEST_WHY_KEY_MALFORMED;
-    return why;
+    if (why)
+        return why;
+    char components[ZCL_VERIFY_ATTEST_PATH_MAX];
+    memcpy(components, path + 1, strlen(path));
+    int dirfd = open("/", VA_DIR_FLAGS);
+    if (dirfd < 0)
+        return va_open_errno(errno);
+    return va_walk_key(dirfd, components, p, pub);
 }
 #endif
 
@@ -703,7 +779,7 @@ bool zcl_verify_attest_trust_root_load(
     const char *path = va_resolve(configured_path, &policy);
     uint8_t pub[VA_PUB];
     const char *refusal = va_load_posix(path, &policy, pub);
-    if (!refusal && box->present && memcmp(pub, box->pubkey, VA_PUB) == 0)
+    if (!refusal && box->present && va_ct_equal(pub, box->pubkey, VA_PUB))
         refusal = ZCL_VERIFY_ATTEST_WHY_KEY_IS_BOX_SIGNER;
     if (refusal)
         return va_load_refuse(out, path, refusal, why);
@@ -745,7 +821,7 @@ static const char *va_root_check(const struct zcl_verify_attest_trust_root *r)
     if (!r->box.known)
         return ZCL_VERIFY_ATTEST_WHY_BOX_KEY_UNKNOWN;
     if (r->box.present &&
-        memcmp(r->verifier_pubkey, r->box.pubkey, VA_PUB) == 0)
+        va_ct_equal(r->verifier_pubkey, r->box.pubkey, VA_PUB))
         return ZCL_VERIFY_ATTEST_WHY_KEY_IS_BOX_SIGNER;
     return NULL;
 }
@@ -765,10 +841,10 @@ static const char *va_signer_verdict(
     size_t msg_len, const struct zcl_verify_attest_trust_root *root)
 {
     if (root->box.present &&
-        memcmp(s->signer_pubkey, root->box.pubkey, VA_PUB) == 0)
+        va_ct_equal(s->signer_pubkey, root->box.pubkey, VA_PUB))
         return ZCL_VERIFY_ATTEST_WHY_SIGNED_BY_BOX;
     bool claims_verifier =
-        memcmp(s->signer_pubkey, root->verifier_pubkey, VA_PUB) == 0;
+        va_ct_equal(s->signer_pubkey, root->verifier_pubkey, VA_PUB);
     if (claims_verifier &&
         ed25519_verify(s->signature, msg, msg_len, root->verifier_pubkey))
         return NULL;
@@ -796,7 +872,7 @@ static bool va_text_eq(const struct zcl_verify_attest_text *a,
 {
     return a->len == b->len &&
            (a->len == 0u || (a->bytes && b->bytes &&
-                             memcmp(a->bytes, b->bytes, a->len) == 0));
+                             va_ct_equal(a->bytes, b->bytes, a->len)));
 }
 
 static const char *va_input_check(
@@ -811,13 +887,13 @@ static const char *va_input_check(
         return ZCL_VERIFY_ATTEST_WHY_CWD_MISSING;
     if (!va_text_eq(&r->recorded_cwd, &e->recorded_cwd))
         return ZCL_VERIFY_ATTEST_WHY_CWD_MISMATCH;
-    if (memcmp(r->pp_sha3, e->pp_sha3, VA_HASH) != 0)
+    if (!va_ct_equal(r->pp_sha3, e->pp_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_PP_MISMATCH;
     static const uint8_t zero[VA_HASH] = {0};
-    if (memcmp(r->closure_sha3, zero, VA_HASH) == 0 ||
-        memcmp(e->closure_sha3, zero, VA_HASH) == 0)
+    if (va_ct_equal(r->closure_sha3, zero, VA_HASH) ||
+        va_ct_equal(e->closure_sha3, zero, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_CLOSURE_MISSING;
-    if (memcmp(r->closure_sha3, e->closure_sha3, VA_HASH) != 0)
+    if (!va_ct_equal(r->closure_sha3, e->closure_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_CLOSURE_MISMATCH;
     return NULL;
 }
@@ -829,7 +905,7 @@ static const char *va_object_check(const struct zcl_verify_attest_record *r,
     if (obj_len == 0u)
         return ZCL_VERIFY_ATTEST_WHY_OBJ_EMPTY;
     zcl_sha3_256(obj, obj_len, obj_hash);
-    if (memcmp(obj_hash, r->obj_sha3, VA_HASH) != 0)
+    if (!va_ct_equal(obj_hash, r->obj_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_OBJ_MISMATCH;
     return NULL;
 }
@@ -851,10 +927,10 @@ static const char *va_artifacts_check(const struct zcl_verify_attest_record *r,
     if (dep_len == 0u)
         return ZCL_VERIFY_ATTEST_WHY_DEP_EMPTY;
     zcl_sha3_256(dep, dep_len, hash);
-    if (memcmp(hash, r->dep_sha3, VA_HASH) != 0)
+    if (!va_ct_equal(hash, r->dep_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_DEP_MISMATCH;
     zcl_sha3_256(stderr_bytes, stderr_len, hash);
-    if (memcmp(hash, r->stderr_sha3, VA_HASH) != 0)
+    if (!va_ct_equal(hash, r->stderr_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_STDERR_MISMATCH;
     return NULL;
 }
@@ -862,7 +938,7 @@ static const char *va_artifacts_check(const struct zcl_verify_attest_record *r,
 static bool va_zero_hash(const uint8_t h[VA_HASH])
 {
     static const uint8_t zero[VA_HASH] = {0};
-    return memcmp(h, zero, VA_HASH) == 0;
+    return va_ct_equal(h, zero, VA_HASH);
 }
 
 /* The record must repeat the receiver's own receipt expectation exactly;
@@ -876,12 +952,12 @@ static const char *va_binding_check(const struct zcl_verify_attest_binding *have
         !va_text_eq(&have->contract, &want->contract))
         return ZCL_VERIFY_ATTEST_WHY_CONTRACT_MISMATCH;
     if (va_zero_hash(want->profile_sha3) ||
-        memcmp(have->profile_sha3, want->profile_sha3, VA_HASH) != 0)
+        !va_ct_equal(have->profile_sha3, want->profile_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_PROFILE_MISMATCH;
     if (want->target.len == 0 || !va_text_eq(&have->target, &want->target))
         return ZCL_VERIFY_ATTEST_WHY_TARGET_MISMATCH;
     if (va_zero_hash(want->receipt_sha3) ||
-        memcmp(have->receipt_sha3, want->receipt_sha3, VA_HASH) != 0)
+        !va_ct_equal(have->receipt_sha3, want->receipt_sha3, VA_HASH))
         return ZCL_VERIFY_ATTEST_WHY_RECEIPT_MISMATCH;
     return NULL;
 }
@@ -976,11 +1052,13 @@ static void va_set_inspect(const struct zcl_verify_attest_observation *all,
         memcpy(state->dep_sha3, parsed.record.dep_sha3, VA_HASH);
         memcpy(state->stderr_sha3, parsed.record.stderr_sha3, VA_HASH);
         state->have_pass_hash = true;
-    } else if (memcmp(state->obj_sha3, parsed.record.obj_sha3, VA_HASH) ||
-               memcmp(state->dep_sha3, parsed.record.dep_sha3, VA_HASH) ||
-               memcmp(state->stderr_sha3, parsed.record.stderr_sha3,
-                      VA_HASH)) {
-        state->pass_conflict = true;
+    } else {
+        state->pass_conflict |=
+            !va_ct_equal(state->obj_sha3, parsed.record.obj_sha3, VA_HASH);
+        state->pass_conflict |=
+            !va_ct_equal(state->dep_sha3, parsed.record.dep_sha3, VA_HASH);
+        state->pass_conflict |=
+            !va_ct_equal(state->stderr_sha3, parsed.record.stderr_sha3, VA_HASH);
     }
     struct zcl_verify_attest_decision d = zcl_verify_attest_admit(
         o->record_bytes, o->record_len, o->obj_bytes, o->obj_len,

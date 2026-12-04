@@ -26,11 +26,19 @@ static bool fr_eq(const uint8_t *p, size_t n, const char *s)
     return n == strlen(s) && memcmp(p, s, n) == 0;
 }
 
-static bool fr_zero(const uint8_t *p, size_t n)
+/* Keep every byte in the reduction even if the compiler recognizes equality. */
+static bool fr_ct_equal(const void *left, const void *right, size_t n)
 {
-    uint8_t v = 0;
-    for (size_t i = 0; i < n; i++) v |= p[i];
-    return v == 0;
+    const uint8_t *a = left, *b = right;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static bool fr_zero(const uint8_t p[32])
+{
+    static const uint8_t zero[32] = {0};
+    return fr_ct_equal(p, zero, sizeof(zero));
 }
 
 static bool fr_graph(const uint8_t *p, size_t n)
@@ -72,16 +80,16 @@ void zcl_fr_writer_hash(struct zcl_fr_writer *w, struct sha3_256_ctx *hash)
 static void fr_raw(struct zcl_fr_writer *w, const void *p, size_t n)
 {
     if (!w->ok) return;
-    if (w->hash) {
-        if (n) sha3_256_write(w->hash, p, n);
-        w->len += n;
-        return;
-    }
-    if (n > w->cap - w->len) {
+    size_t limit = w->hash ? SIZE_MAX : w->cap;
+    if ((!p && n) || w->len > limit || n > limit - w->len) {
         w->ok = false;
         return;
     }
-    if (n) memcpy(w->buf + w->len, p, n);
+    if (w->hash) {
+        if (n) sha3_256_write(w->hash, p, n);
+    } else if (n) {
+        memcpy(w->buf + w->len, p, n);
+    }
     w->len += n;
 }
 
@@ -190,7 +198,7 @@ static size_t fr_kind_max(const struct zcl_fr_spec *s)
 static const char *fr_root_check(const uint8_t *p, size_t n)
 {
     if (n != 32u) return ZCL_FR_WHY_FIELD_MALFORMED;
-    return fr_zero(p, n) ? ZCL_FR_WHY_HASH_ZERO : NULL;
+    return fr_zero(p) ? ZCL_FR_WHY_HASH_ZERO : NULL;
 }
 
 static const char *fr_value_check(const struct zcl_fr_spec *s,
@@ -234,7 +242,8 @@ const char *zcl_fr_decode_prefix(const uint8_t *bytes, size_t len,
                                  const struct zcl_fr_spec *spec, size_t count,
                                  struct zcl_fr_value *out, size_t *used)
 {
-    if ((!bytes && len) || !domain || !spec || !out || !used)
+    if ((!bytes && len) || !domain || !spec || !out || !used ||
+        count > SIZE_MAX / sizeof(*out))
         return ZCL_FR_WHY_ARGUMENTS;
     *used = 0;
     memset(out, 0, count * sizeof(*out));
@@ -255,7 +264,8 @@ const char *zcl_fr_decode_fields(const uint8_t *bytes, size_t len,
                                  const struct zcl_fr_spec *spec, size_t count,
                                  struct zcl_fr_value *out, size_t *used)
 {
-    if ((!bytes && len) || !spec || !out || !used)
+    if ((!bytes && len) || !spec || !out || !used ||
+        count > SIZE_MAX / sizeof(*out))
         return ZCL_FR_WHY_ARGUMENTS;
     *used = 0;
     struct zcl_codec_reader c;
@@ -325,7 +335,8 @@ void zcl_fr_env_root(const char *const *envp, size_t count, uint8_t out[32])
     zcl_fr_put(&w, ZCL_FR_DOMAIN_ENV, strlen(ZCL_FR_DOMAIN_ENV));
     for (size_t i = 0; i < count; i++)
         zcl_fr_put_text(&w, "env", envp[i] ? envp[i] : "");
-    sha3_256_finalize(&h, out);
+    if (w.ok) sha3_256_finalize(&h, out);
+    else memset(out, 0, 32u);
 }
 
 void zcl_fr_env_fixed_root(uint8_t out[32])
@@ -336,10 +347,10 @@ void zcl_fr_env_fixed_root(uint8_t out[32])
 const char *zcl_fr_env_check(const char *const *envp, size_t count)
 {
     if (!envp || count != FR_ENV_COUNT) return ZCL_FR_WHY_ENV;
+    bool mismatch = false;
     for (size_t i = 0; i < count; i++)
-        if (!envp[i] || strcmp(envp[i], k_fr_env[i]) != 0)
-            return ZCL_FR_WHY_ENV;
-    return NULL;
+        mismatch |= !envp[i] || strcmp(envp[i], k_fr_env[i]) != 0;
+    return mismatch ? ZCL_FR_WHY_ENV : NULL;
 }
 
 bool zcl_fr_exec_argv_sha3(const char *const *argv, size_t count,
@@ -354,6 +365,7 @@ bool zcl_fr_exec_argv_sha3(const char *const *argv, size_t count,
     zcl_fr_writer_hash(&w, &h);
     zcl_fr_put(&w, ZCL_FR_DOMAIN_EXEC_ARGV, strlen(ZCL_FR_DOMAIN_EXEC_ARGV));
     for (size_t i = 0; i < count; i++) zcl_fr_put_text(&w, "arg", argv[i]);
+    if (!w.ok) return false;
     sha3_256_finalize(&h, out);
     return true;
 }
@@ -391,7 +403,7 @@ const char *zcl_fr_depfile_target_check(const uint8_t *dep, size_t dep_len,
                                         const char *target)
 {
     size_t n = target ? strlen(target) : 0u;
-    if (!dep || n == 0 || dep_len <= n || memcmp(dep, target, n) != 0 ||
+    if (!dep || n == 0 || dep_len <= n || !fr_ct_equal(dep, target, n) ||
         dep[n] != ':')
         return ZCL_FR_WHY_DEPFILE_TARGET;
     return NULL;
@@ -445,19 +457,19 @@ static bool fr_hex_eq(const uint8_t hash[32], const char *hex)
 {
     char encoded[65];
     zcl_hex_encode(hash, 32u, encoded);
-    return strcmp(encoded, hex) == 0;
+    return fr_ct_equal(encoded, hex, sizeof(encoded) - 1u);
 }
 
 const char *zcl_fr_roots_check(const struct zcl_fixed_result_v2_roots *r)
 {
     if (!r) return ZCL_FR_WHY_ARGUMENTS;
     for (size_t i = 0; i < ZCL_FR_ROOT_COUNT; i++)
-        if (fr_zero(zcl_fr_root_at(r, i), 32u)) return ZCL_FR_WHY_HASH_ZERO;
+        if (fr_zero(zcl_fr_root_at(r, i))) return ZCL_FR_WHY_HASH_ZERO;
     if (!fr_hex_eq(r->profile_args, ZCL_FR_PROFILE_SHA3))
         return ZCL_FR_WHY_PROFILE;
     uint8_t env[32];
     zcl_fr_env_fixed_root(env);
-    return memcmp(env, r->environment, 32u) == 0 ? NULL : ZCL_FR_WHY_ENV;
+    return fr_ct_equal(env, r->environment, sizeof(env)) ? NULL : ZCL_FR_WHY_ENV;
 }
 
 static struct zcl_fr_value fr_text_value(const char *s)
@@ -654,13 +666,16 @@ static const char *fr_env_root_check(const uint8_t root[32])
 {
     uint8_t env[32];
     zcl_fr_env_fixed_root(env);
-    return memcmp(env, root, 32u) == 0 ? NULL : ZCL_FR_WHY_ENV;
+    return fr_ct_equal(env, root, sizeof(env)) ? NULL : ZCL_FR_WHY_ENV;
 }
 
 static const char *fr_packet_check(const struct zcl_fr_packet *p)
 {
-    const char *why = zcl_fr_scratch_check(p->scratch, strlen(p->scratch));
-    if (!why) why = zcl_fr_target_check(p->target, strlen(p->target));
+    const char *why = p->scratch[ZCL_FR_SCRATCH_LEN] ? ZCL_FR_WHY_SCRATCH :
+        zcl_fr_scratch_check(p->scratch, ZCL_FR_SCRATCH_LEN);
+    if (!why)
+        why = p->target[ZCL_FR_TARGET_LEN] ? ZCL_FR_WHY_TARGET :
+            zcl_fr_target_check(p->target, ZCL_FR_TARGET_LEN);
     if (!why) why = fr_env_root_check(p->environment_sha3);
     return why;
 }
@@ -802,8 +817,7 @@ static void fr_toolchain_expected(const uint8_t tool_image[32],
 
 static const char *fr_receipt_ids(const struct zcl_fr_receipt *r)
 {
-    if (strlen(r->launch_id) != ZCL_FR_ID_LEN ||
-        strlen(r->request_nonce) != ZCL_FR_ID_LEN ||
+    if (r->launch_id[ZCL_FR_ID_LEN] || r->request_nonce[ZCL_FR_ID_LEN] ||
         !fr_lower_hex(r->launch_id, ZCL_FR_ID_LEN) ||
         !fr_lower_hex(r->request_nonce, ZCL_FR_ID_LEN))
         return ZCL_FR_WHY_FIELD_MALFORMED;
@@ -825,14 +839,18 @@ static const char *fr_launch_head_check(const struct zcl_fr_receipt *r)
 {
     char toolchain[ZCL_FR_TOOLCHAIN_LEN + 1u];
     const char *why = fr_receipt_ids(r);
-    if (!why) why = zcl_fr_target_check(r->target, strlen(r->target));
+    if (!why)
+        why = r->target[ZCL_FR_TARGET_LEN] ? ZCL_FR_WHY_TARGET :
+            zcl_fr_target_check(r->target, ZCL_FR_TARGET_LEN);
     if (!why) why = zcl_fr_roots_check(&r->pins);
     if (!why) fr_toolchain_expected(r->pins.tool_image, toolchain);
-    if (!why && strcmp(r->toolchain_id, toolchain) != 0)
+    if (!why && !fr_ct_equal(r->toolchain_id, toolchain, sizeof(toolchain)))
         why = ZCL_FR_WHY_TOOLCHAIN;
-    if (!why) why = zcl_fr_scratch_check(r->scratch, strlen(r->scratch));
-    if (!why && (fr_zero(r->compile_argv_sha3, 32u) ||
-                 fr_zero(r->preprocess_argv_sha3, 32u)))
+    if (!why)
+        why = r->scratch[ZCL_FR_SCRATCH_LEN] ? ZCL_FR_WHY_SCRATCH :
+            zcl_fr_scratch_check(r->scratch, ZCL_FR_SCRATCH_LEN);
+    if (!why && (fr_zero(r->compile_argv_sha3) ||
+                 fr_zero(r->preprocess_argv_sha3)))
         why = ZCL_FR_WHY_HASH_ZERO;
     return why;
 }
@@ -960,16 +978,17 @@ bool zcl_fr_receipt_parse(const uint8_t *bytes, size_t len,
 static const char *fr_bind_pins(const struct zcl_fr_receipt *r,
                                 const struct zcl_fixed_result_v2_roots *pins)
 {
+    bool mismatch = false;
     for (size_t i = 0; i < ZCL_FR_ROOT_COUNT; i++)
-        if (memcmp(zcl_fr_root_at(&r->pins, i), zcl_fr_root_at(pins, i), 32u) != 0)
-            return ZCL_FR_WHY_PIN_MISMATCH;
-    return NULL;
+        mismatch |= !fr_ct_equal(zcl_fr_root_at(&r->pins, i),
+                                 zcl_fr_root_at(pins, i), 32u);
+    return mismatch ? ZCL_FR_WHY_PIN_MISMATCH : NULL;
 }
 
 static bool fr_text_is(const struct zcl_verify_attest_text *t, const char *s)
 {
     size_t n = strlen(s);
-    return t->len == n && (n == 0 || (t->bytes && memcmp(t->bytes, s, n) == 0));
+    return t->len == n && (n == 0 || (t->bytes && fr_ct_equal(t->bytes, s, n)));
 }
 
 static const char *fr_bind_inputs(const struct zcl_fr_receipt *r,
@@ -977,7 +996,7 @@ static const char *fr_bind_inputs(const struct zcl_fr_receipt *r,
 {
     if (!fr_text_is(&e->toolchain_id, r->toolchain_id) ||
         !fr_text_is(&e->recorded_cwd, ZCL_FR_CWD) ||
-        memcmp(e->pp_sha3, r->artifacts[3].sha3, 32u) != 0)
+        !fr_ct_equal(e->pp_sha3, r->artifacts[3].sha3, 32u))
         return ZCL_FR_WHY_RECEIPT_INPUT;
     return NULL;
 }
@@ -986,18 +1005,18 @@ static bool fr_digest_is(const struct zcl_fr_artifact_digest *d,
                          const uint8_t *bytes, size_t len)
 {
     uint8_t hash[32];
-    if (!bytes && len) return false;
+    if ((!bytes && len) || d->size != len) return false;
     zcl_sha3_256(bytes ? bytes : (const uint8_t *)"", len, hash);
-    return d->size == (uint64_t)len && memcmp(hash, d->sha3, 32u) == 0;
+    return fr_ct_equal(hash, d->sha3, sizeof(hash));
 }
 
 static const char *fr_bind_artifacts(const struct zcl_fr_receipt *r,
                                      const struct zcl_fr_artifact_bytes *a)
 {
-    if (!fr_digest_is(&r->artifacts[0], a->object, a->object_len) ||
-        !fr_digest_is(&r->artifacts[1], a->depfile, a->depfile_len) ||
-        !fr_digest_is(&r->artifacts[2], a->stderr_bytes, a->stderr_len))
-        return ZCL_FR_WHY_RECEIPT_ARTIFACT;
+    bool match = fr_digest_is(&r->artifacts[0], a->object, a->object_len);
+    match &= fr_digest_is(&r->artifacts[1], a->depfile, a->depfile_len);
+    match &= fr_digest_is(&r->artifacts[2], a->stderr_bytes, a->stderr_len);
+    if (!match) return ZCL_FR_WHY_RECEIPT_ARTIFACT;
     return zcl_fr_depfile_target_check(a->depfile, a->depfile_len,
                                        r->target);
 }
@@ -1055,8 +1074,8 @@ static const char *fr_failure_check(const struct zcl_fr_failure *f)
 {
     const struct zcl_fr_artifact_digest *a = f->launch.artifacts;
     const char *why = fr_launch_head_check(&f->launch);
-    if (!why && (a[0].size != 0u || !fr_zero(a[0].sha3, 32u) ||
-                 a[1].size != 0u || !fr_zero(a[1].sha3, 32u) ||
+    if (!why && (a[0].size != 0u || !fr_zero(a[0].sha3) ||
+                 a[1].size != 0u || !fr_zero(a[1].sha3) ||
                  a[2].size > FR_OUTPUT_MAX || a[3].size == 0u ||
                  a[3].size > FR_OUTPUT_MAX))
         why = ZCL_FR_WHY_FIELD_MALFORMED;
@@ -1161,6 +1180,7 @@ bool zcl_fr_source_content_v2(const char *const *paths,
             zcl_fr_put_text(&w, "path", paths[i]);
             zcl_fr_put(&w, "bytes", 5u);
             zcl_fr_put(&w, bytes[i], lens[i]);
+            if (!w.ok) reason = ZCL_FR_WHY_BUFFER;
         }
     }
     if (!reason) sha3_256_finalize(&h, out);
