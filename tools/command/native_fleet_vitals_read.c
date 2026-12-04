@@ -2,16 +2,21 @@
  * purpose: fleet.vitals.read - measure THIS machine now and say so.
  *
  * Read-only and local. It shares fleet.vitals.sample's measurement
- * (zcl_fleet_host_snapshot) and adds only what a table needs: the 5 and 15
- * minute load, disk total and used. It appends no ledger row and writes no
- * file. A fact this platform cannot give is JSON null, never zero.
+ * (zcl_fleet_host_snapshot) and adds the 5 and 15 minute load, disk total
+ * and used, and a short CPU utilization sample.
+ * It appends no ledger row and writes no file. A fact this platform cannot
+ * give is JSON null, never zero.
  *
  * OUTPUT (zcl.fleet_vitals_read.v1)
  *   schema, host (hostname, at most 64 bytes), cpus, load1_centi,
  *   load5_centi, load15_centi, mem_total_mib, mem_avail_mib, mem_used_mib,
  *   disk_total_mib, disk_used_mib, disk_free_mib (the home filesystem; free
  *   is what an unprivileged user may use, used is total minus free),
- *   uptime_s (whole-machine uptime; null where the platform cannot say). */
+ *   uptime_s (whole-machine uptime), jobs_running, jobs_queued,
+ *   cpu_busy_pct (whole-host busy percent over a short counter interval),
+ *   cpu_idle_pct (the complement of cpu_busy_pct),
+ *   sample_age_ms (monotonic milliseconds since the second snapshot).
+ *   All three sample fields are null when unavailable. */
 
 /* Z23_TOOL_V1
 {
@@ -48,10 +53,13 @@
 #include "json/json.h"
 #include "platform/disk_space.h"
 #include "platform/os_proc.h"
+#include "platform/time_compat.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -131,11 +139,105 @@ static bool vitals_push(struct json_value *obj, const char *key, int64_t value)
     return ok;
 }
 
-static bool vitals_queue_json(struct json_value *data, const struct zcl_fleet_vitals_now *now)
+enum vitals_cpu_tick {
+    VITALS_CPU_USER, VITALS_CPU_NICE, VITALS_CPU_SYSTEM, VITALS_CPU_IDLE,
+    VITALS_CPU_IOWAIT, VITALS_CPU_IRQ, VITALS_CPU_SOFTIRQ, VITALS_CPU_STEAL,
+    VITALS_CPU_TICK_COUNT,
+};
+
+/* Both arrays contain the first eight /proc/stat CPU counters in order. */
+int64_t zcl_fleet_vitals_cpu_delta(const uint64_t *before, const uint64_t *after);
+int64_t zcl_fleet_vitals_cpu_delta(const uint64_t *before, const uint64_t *after)
 {
+    uint64_t total = 0, busy = 0;
+    for (unsigned i = 0; i < VITALS_CPU_TICK_COUNT; ++i) {
+        if (after[i] < before[i])
+            return -1;
+        uint64_t delta = after[i] - before[i];
+        if (delta > UINT64_MAX - total)
+            return -1;
+        total += delta;
+        if (i != VITALS_CPU_IDLE && i != VITALS_CPU_IOWAIT && i != VITALS_CPU_STEAL)
+            busy += delta;
+    }
+    if (total == 0)
+        return -1;
+    return (int64_t)(100.0L * ((long double)busy / (long double)total) + 0.5L);
+}
+
+#if defined(__linux__)
+static bool vitals_read_cpu_ticks(uint64_t ticks[VITALS_CPU_TICK_COUNT])
+{
+    FILE *file = fopen("/proc/stat", "r");
+    if (!file)
+        return false;
+    char line[256];
+    bool read_ok = fgets(line, sizeof line, file) != NULL;
+    if (fclose(file) != 0 || !read_ok || strncmp(line, "cpu ", 4) != 0 ||
+        !strchr(line, '\n'))
+        return false;
+
+    /* User and nice already include guest time. */
+    const char *field = line + 4;
+    errno = 0;
+    for (unsigned i = 0; i < VITALS_CPU_TICK_COUNT; ++i) {
+        while (*field == ' ')
+            ++field;
+        if (*field < '0' || *field > '9')
+            return false;
+        char *end;
+        unsigned long long value = strtoull(field, &end, 10);
+        if (errno == ERANGE || value > UINT64_MAX || (*end != ' ' && *end != '\n'))
+            return false;
+        ticks[i] = (uint64_t)value;
+        field = end;
+    }
+    return true;
+}
+#endif
+
+static int64_t vitals_cpu_busy_pct(int64_t *sample_age_ms)
+{
+    *sample_age_ms = -1;
+#if defined(__linux__)
+    uint64_t before[VITALS_CPU_TICK_COUNT], after[VITALS_CPU_TICK_COUNT];
+    const struct timespec interval = { .tv_nsec = 25000000L };
+    if (!vitals_read_cpu_ticks(before) || nanosleep(&interval, NULL) != 0)
+        return -1;
+
+    int64_t sampled_ns = clock_now_monotonic_ns();
+    if (sampled_ns <= 0 || !vitals_read_cpu_ticks(after))
+        return -1;
+    int64_t pct = zcl_fleet_vitals_cpu_delta(before, after);
+    if (pct < 0)
+        return -1;
+    int64_t now_ns = clock_now_monotonic_ns();
+    if (now_ns < sampled_ns)
+        return -1;
+    *sample_age_ms = (now_ns - sampled_ns) / INT64_C(1000000);
+    return pct;
+#else
+    return -1;
+#endif
+}
+
+bool zcl_fleet_vitals_cpu_json(struct json_value *data, int64_t busy_pct, int64_t age_ms);
+bool zcl_fleet_vitals_cpu_json(struct json_value *data, int64_t busy_pct, int64_t age_ms)
+{
+    int64_t idle_pct = busy_pct < 0 ? -1 : 100 - busy_pct;
+    return vitals_push(data, "cpu_busy_pct", busy_pct) &&
+           vitals_push(data, "cpu_idle_pct", idle_pct) &&
+           vitals_push(data, "sample_age_ms", age_ms);
+}
+
+static bool vitals_status_json(struct json_value *data, const struct zcl_fleet_vitals_now *now)
+{
+    int64_t sample_age_ms;
+    int64_t cpu_busy_pct = vitals_cpu_busy_pct(&sample_age_ms);
     return vitals_push(data, "uptime_s", now->uptime_s) &&
            vitals_push(data, "jobs_running", now->jobs_running) &&
-           vitals_push(data, "jobs_queued", now->jobs_queued);
+           vitals_push(data, "jobs_queued", now->jobs_queued) &&
+           zcl_fleet_vitals_cpu_json(data, cpu_busy_pct, sample_age_ms);
 }
 
 void zcl_native_handle_fleet_vitals_read(
@@ -161,7 +263,7 @@ void zcl_native_handle_fleet_vitals_read(
               vitals_push(&reply->data, "disk_total_mib", now.disk_total_mib) &&
               vitals_push(&reply->data, "disk_used_mib", now.disk_used_mib) &&
               vitals_push(&reply->data, "disk_free_mib", now.disk_free_mib) &&
-              vitals_queue_json(&reply->data, &now);
+              vitals_status_json(&reply->data, &now);
     if (!ok) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_FAILED, "VITALS_READ_ALLOC",

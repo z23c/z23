@@ -34,6 +34,116 @@ static int64_t vr_int(const struct json_value *obj, const char *key)
     return v && v->type == JSON_INT ? json_get_int(v) : INT64_MIN;
 }
 
+/* First eight aggregate /proc/stat CPU fields, in fixture order. */
+enum vr_cpu_tick {
+    VR_CPU_USER, VR_CPU_NICE, VR_CPU_SYSTEM, VR_CPU_IDLE,
+    VR_CPU_IOWAIT, VR_CPU_IRQ, VR_CPU_SOFTIRQ, VR_CPU_STEAL,
+    VR_CPU_TICK_COUNT,
+};
+
+extern int64_t zcl_fleet_vitals_cpu_delta(const uint64_t *before, const uint64_t *after);
+extern bool zcl_fleet_vitals_cpu_json(struct json_value *data, int64_t busy_pct, int64_t age_ms);
+
+static int vr_cpu_delta(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet_vitals_read: CPU busy percent from tick deltas") {
+        const uint64_t before[VR_CPU_TICK_COUNT] = {
+            [VR_CPU_USER] = 100,
+            [VR_CPU_IDLE] = 300,
+            [VR_CPU_IOWAIT] = 50,
+        };
+        uint64_t after[VR_CPU_TICK_COUNT];
+        memcpy(after, before, sizeof after);
+        ASSERT(zcl_fleet_vitals_cpu_delta(before, after) == -1);
+        after[VR_CPU_IDLE] += 10;
+        after[VR_CPU_IOWAIT] += 5;
+        after[VR_CPU_STEAL] += 5;
+        ASSERT(zcl_fleet_vitals_cpu_delta(before, after) == 0);
+        after[VR_CPU_USER] += 12;
+        after[VR_CPU_SYSTEM] += 8;
+        ASSERT(zcl_fleet_vitals_cpu_delta(before, after) == 50);
+        after[VR_CPU_IDLE] = before[VR_CPU_IDLE];
+        after[VR_CPU_IOWAIT] = before[VR_CPU_IOWAIT];
+        after[VR_CPU_STEAL] = before[VR_CPU_STEAL];
+        ASSERT(zcl_fleet_vitals_cpu_delta(before, after) == 100);
+        after[VR_CPU_IDLE] += 10;
+        ASSERT(zcl_fleet_vitals_cpu_delta(before, after) == 67);
+
+        const uint64_t near_wrap[VR_CPU_TICK_COUNT] = {
+            [VR_CPU_USER] = UINT64_MAX,
+        };
+        const uint64_t wrapped[VR_CPU_TICK_COUNT] = {
+            [VR_CPU_USER] = 1, [VR_CPU_IDLE] = 20,
+        };
+        ASSERT(zcl_fleet_vitals_cpu_delta(near_wrap, wrapped) == -1);
+
+        const uint64_t zero[VR_CPU_TICK_COUNT] = {0};
+        const uint64_t overflow[VR_CPU_TICK_COUNT] = {
+            [VR_CPU_USER] = UINT64_MAX, [VR_CPU_IDLE] = 1,
+        };
+        ASSERT(zcl_fleet_vitals_cpu_delta(zero, overflow) == -1);
+    } TEST_END
+    return failures;
+}
+
+static double vr_number(const struct json_value *data, const char *key)
+{
+    const struct json_value *v = json_get(data, key);
+    return v && (v->type == JSON_INT || v->type == JSON_REAL) ? json_get_real(v) : -1.0;
+}
+
+static bool vr_null(const struct json_value *data, const char *key)
+{
+    const struct json_value *v = json_get(data, key);
+    return v && v->type == JSON_NULL;
+}
+
+static bool vr_cpu_unavailable(const struct json_value *data)
+{
+    return vr_null(data, "cpu_busy_pct") && vr_null(data, "cpu_idle_pct") &&
+           vr_null(data, "sample_age_ms");
+}
+
+static bool vr_cpu_live_json(const struct json_value *data)
+{
+#ifdef __linux__
+    double busy = vr_number(data, "cpu_busy_pct");
+    double idle = vr_number(data, "cpu_idle_pct");
+    double sum = busy + idle;
+    return busy >= 0.0 && busy <= 100.0 && idle >= 0.0 && idle <= 100.0 &&
+           sum >= 99.9 && sum <= 100.1 && vr_int(data, "sample_age_ms") >= 0;
+#else
+    return vr_cpu_unavailable(data);
+#endif
+}
+
+static int vr_cpu_json_fixture(void)
+{
+    int failures = 0;
+    struct json_value emitted = {0}, parsed = {0};
+    char text[256];
+    TEST_CASE("fleet_vitals_read: zero and unavailable CPU samples serialize distinctly") {
+        json_set_object(&emitted);
+        ASSERT(zcl_fleet_vitals_cpu_json(&emitted, 0, 0));
+        size_t n = json_write(&emitted, text, sizeof text);
+        ASSERT(n < sizeof text && json_read(&parsed, text, n));
+        ASSERT(vr_number(&parsed, "cpu_busy_pct") == 0.0);
+        ASSERT(vr_number(&parsed, "cpu_idle_pct") == 100.0);
+        ASSERT(vr_int(&parsed, "sample_age_ms") == 0);
+
+        json_free(&parsed);
+        json_set_object(&emitted);
+        ASSERT(zcl_fleet_vitals_cpu_json(&emitted, -1, -1));
+        n = json_write(&emitted, text, sizeof text);
+        ASSERT(n < sizeof text && json_read(&parsed, text, n));
+        ASSERT(vr_cpu_unavailable(&parsed));
+    } TEST_END
+    json_free(&parsed);
+    json_free(&emitted);
+    return failures;
+}
+
 /* One entry per line: name and size. Equal listings mean nothing was written. */
 static bool vr_listing(const char *dir, char *out, size_t cap)
 {
@@ -130,6 +240,9 @@ static int vr_read_leaf(void)
         ASSERT(vr_int(d, "disk_used_mib") <= vr_int(d, "disk_total_mib"));
         ASSERT(vr_int(d, "disk_free_mib") <= vr_int(d, "disk_total_mib"));
         ASSERT(vr_int(d, "load1_centi") >= 0);
+        ASSERT(vr_int(d, "load5_centi") >= 0);
+        ASSERT(vr_int(d, "load15_centi") >= 0);
+        ASSERT(vr_cpu_live_json(d));
         json_free(&root);
         ASSERT(vr_listing(home, after, sizeof after));
         ASSERT_STR_EQ(after, before);
@@ -146,7 +259,9 @@ static int vr_read_leaf(void)
 int test_fleet_vitals_read(void);
 int test_fleet_vitals_read(void)
 {
-    int failures = vr_listing_fixture();
+    int failures = vr_cpu_delta();
+    failures += vr_cpu_json_fixture();
+    failures += vr_listing_fixture();
     failures += vr_read_leaf();
     if (failures == 0)
         printf("test_fleet_vitals_read: all passed\n");
