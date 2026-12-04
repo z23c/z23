@@ -13,7 +13,7 @@
 
 static int finish_output(int written) {
   if (written < 0 || fflush(stdout) != 0 || ferror(stdout)) {
-    fprintf(stderr, "zlev: output write failed\n");
+    fprintf(stderr, "zlev: output write failed; check that the destination is writable and has space, then try again.\n");
     return 1;
   }
   return 0;

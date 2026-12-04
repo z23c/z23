@@ -44,7 +44,7 @@ static int print_rows(size_t n) {
   if (fflush(stdout) != 0 || ferror(stdout)) goto output_error;
   return 0;
 output_error:
-  fprintf(stderr, "semversort: output write failed\n");
+  fprintf(stderr, "semversort: output write failed; check that the destination is writable and has space, then try again.\n");
   return 2;
 }
 
