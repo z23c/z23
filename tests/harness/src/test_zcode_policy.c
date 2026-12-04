@@ -56,6 +56,9 @@
 #include "vcs/service_receipt.h"
 
 #include <secp256k1.h>
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/sha3.h"
 #include "vcs/package_service.h"
 #include "vcs/package_store.h"
@@ -2793,6 +2796,355 @@ static int zpyr_grammar_refusals(struct vcs_service_receipt *r,
     return failures;
 }
 
+/* S382: allocation-free FIPS 205 service attestation regressions. */
+struct zpq_fixture {
+    struct vcs_service_receipt_pq receipt;
+    uint8_t pk[48], sk[96];
+    uint8_t wire[VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES + 1];
+    size_t wire_len;
+};
+
+static bool zpq_random(void *ctx, uint8_t *out, size_t len)
+{
+    (void)ctx;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = (uint8_t)(i * 7 + 19);
+    return true;
+}
+
+static bool zpq_fixture_init(struct zpq_fixture *f)
+{
+    memset(f, 0, sizeof *f);
+    if (zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, zpq_random, NULL,
+                          f->pk, sizeof f->pk, f->sk, sizeof f->sk) != ZCL_SLHDSA_OK)
+        return false;
+    struct vcs_service_receipt_pq *r = &f->receipt;
+    memset(r->request_root, 0x11, 32);
+    memset(r->response_root, 0x22, 32);
+    memcpy(r->provider_pk, f->pk, 48);
+    memset(r->client_pk, 0x33, 48);
+    r->fulfilled_at_unix = UINT64_C(0x0102030405060708);
+    r->bytes_served = UINT64_C(0x1112131415161718);
+    r->elapsed_ms = UINT64_C(0x2122232425262728);
+    r->service_flags = VCS_SERVICE_RECEIPT_PQ_CAP_MASK;
+    memcpy(r->service_kind, "build.shake-192s_v1", 19);
+    return vcs_service_receipt_pq_sign(r, f->pk, f->sk, f->wire,
+                                       sizeof f->wire, &f->wire_len);
+}
+
+static int zpq_roundtrip(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_service_receipt_pq r = {0};
+    ZPY_CHECK("PQ receipt: exact size and canonical header",
+        f->wire_len == 16450 && !memcmp(f->wire, "ZSP1\1\1", 6));
+    ZPY_CHECK("PQ receipt: fixed little endian integer bytes",
+        !memcmp(f->wire + 166, "\10\7\6\5\4\3\2\1", 8) &&
+        f->wire[174] == 0x18 && f->wire[182] == 0x28 && f->wire[190] == 15);
+    ZPY_CHECK("PQ receipt: pinned roundtrip",
+        vcs_service_receipt_pq_verify(f->wire, f->wire_len, f->pk, &r));
+    ZPY_CHECK("PQ receipt: both roots and both keys survive",
+        !memcmp(r.request_root, f->receipt.request_root, 32) &&
+        !memcmp(r.response_root, f->receipt.response_root, 32) &&
+        !memcmp(r.provider_pk, f->pk, 48) &&
+        !memcmp(r.client_pk, f->receipt.client_pk, 48));
+    ZPY_CHECK("PQ receipt: all scalars and kind survive",
+        r.fulfilled_at_unix == f->receipt.fulfilled_at_unix &&
+        r.bytes_served == f->receipt.bytes_served &&
+        r.elapsed_ms == f->receipt.elapsed_ms && r.service_flags == 15 &&
+        !memcmp(r.service_kind, f->receipt.service_kind, 32));
+    ZPY_CHECK("PQ receipt: unpinned and optional output",
+        vcs_service_receipt_pq_verify(f->wire, f->wire_len, NULL, NULL));
+    return failures;
+}
+
+static bool zpq_verify_refused(const uint8_t *wire, size_t len, const uint8_t *pin)
+{
+    struct vcs_service_receipt_pq out, saved;
+    memset(&out, 0xa5, sizeof out);
+    memcpy(&saved, &out, sizeof out);
+    bool refused = !vcs_service_receipt_pq_verify(wire, len, pin, &out);
+    return refused && !memcmp(&out, &saved, sizeof out);
+}
+
+static int zpq_wire_refusals(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[sizeof f->wire];
+    /* One mutation in every bound field, framing component and signature. */
+    static const size_t offsets[] = {
+        0, 4, 5, 6, 38, 70, 118, 166, 174, 182, 190, 194,
+        VCS_SERVICE_RECEIPT_PQ_BODY_BYTES, VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES - 1
+    };
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        memcpy(wire, f->wire, sizeof wire);
+        wire[offsets[i]] ^= 1;
+        ZPY_CHECK("PQ receipt: tamper rejected without output writes",
+            zpq_verify_refused(wire, f->wire_len, NULL));
+    }
+    ZPY_CHECK("PQ receipt: truncation", zpq_verify_refused(f->wire, f->wire_len - 1, NULL));
+    ZPY_CHECK("PQ receipt: trailing bytes", zpq_verify_refused(f->wire, f->wire_len + 1, NULL));
+    ZPY_CHECK("PQ receipt: empty and NULL wire", zpq_verify_refused(NULL, 0, NULL));
+    ZPY_CHECK("PQ receipt: wrong provider pin", zpq_verify_refused(f->wire, f->wire_len, f->receipt.client_pk));
+    return failures;
+}
+
+static bool zpq_sign_refused(const struct zpq_fixture *f,
+                             const struct vcs_service_receipt_pq *r,
+                             const uint8_t *pk, const uint8_t *sk)
+{
+    uint8_t out[VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES + 8], saved[sizeof out];
+    size_t out_len = 77;
+    memset(out, 0x5a, sizeof out);
+    memcpy(saved, out, sizeof out);
+    bool refused = !vcs_service_receipt_pq_sign(r, pk, sk, out, sizeof out, &out_len);
+    (void)f;
+    return refused && out_len == 77 && !memcmp(out, saved, sizeof out);
+}
+
+static int zpq_field_refusals(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_service_receipt_pq r;
+    /* Zero all four required byte fields, one at a time. */
+    static const size_t offsets[] = {
+        offsetof(struct vcs_service_receipt_pq, request_root),
+        offsetof(struct vcs_service_receipt_pq, response_root),
+        offsetof(struct vcs_service_receipt_pq, provider_pk),
+        offsetof(struct vcs_service_receipt_pq, client_pk)
+    };
+    static const size_t sizes[] = {32, 32, 48, 48};
+    for (size_t i = 0; i < 4; ++i) {
+        r = f->receipt;
+        memset((uint8_t *)&r + offsets[i], 0, sizes[i]);
+        ZPY_CHECK("PQ receipt: zero root/key sign refusal preserves outputs",
+            zpq_sign_refused(f, &r, f->pk, f->sk));
+    }
+    r = f->receipt;
+    memcpy(r.client_pk, r.provider_pk, 48);
+    ZPY_CHECK("PQ receipt: self receipt refused", zpq_sign_refused(f, &r, f->pk, f->sk));
+    r = f->receipt; r.bytes_served = 0;
+    ZPY_CHECK("PQ receipt: zero bytes refused", zpq_sign_refused(f, &r, f->pk, f->sk));
+    r = f->receipt; r.service_flags = 16;
+    ZPY_CHECK("PQ receipt: unknown service flag refused", zpq_sign_refused(f, &r, f->pk, f->sk));
+    ZPY_CHECK("PQ receipt: provider key mismatch", zpq_sign_refused(f, &f->receipt, f->receipt.client_pk, f->sk));
+    return failures;
+}
+
+static int zpq_kind_refusals(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_service_receipt_pq r;
+    static const char *const bad[] = {"", "Build", "build/remote", "build space", "build:remote", "\x80"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        r = f->receipt;
+        memset(r.service_kind, 0, sizeof r.service_kind);
+        memcpy(r.service_kind, bad[i], strlen(bad[i]));
+        ZPY_CHECK("PQ receipt: noncanonical service kind", zpq_sign_refused(f, &r, f->pk, f->sk));
+    }
+    r = f->receipt; memset(r.service_kind, 'a', sizeof r.service_kind);
+    ZPY_CHECK("PQ receipt: unterminated kind", zpq_sign_refused(f, &r, f->pk, f->sk));
+    r = f->receipt; r.service_kind[31] = 'x';
+    ZPY_CHECK("PQ receipt: nonzero kind padding", zpq_sign_refused(f, &r, f->pk, f->sk));
+    return failures;
+}
+
+static int zpq_key_refusals(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    uint8_t bad_sk[96];
+    memcpy(bad_sk, f->sk, sizeof bad_sk); bad_sk[48] ^= 1;
+    ZPY_CHECK("PQ receipt: secret public suffix mismatch", zpq_sign_refused(f, &f->receipt, f->pk, bad_sk));
+    memcpy(bad_sk, f->sk, sizeof bad_sk); bad_sk[0] ^= 1;
+    ZPY_CHECK("PQ receipt: corrupt secret seed fails self verification", zpq_sign_refused(f, &f->receipt, f->pk, bad_sk));
+    memory_cleanse(bad_sk, sizeof bad_sk);
+    ZPY_CHECK("PQ receipt: null receipt", zpq_sign_refused(f, NULL, f->pk, f->sk));
+    ZPY_CHECK("PQ receipt: null pk", zpq_sign_refused(f, &f->receipt, NULL, f->sk));
+    ZPY_CHECK("PQ receipt: null sk", zpq_sign_refused(f, &f->receipt, f->pk, NULL));
+    uint8_t out[VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES], saved[sizeof out];
+    size_t len = 91;
+    memset(out, 0x55, sizeof out); memcpy(saved, out, sizeof out);
+    ZPY_CHECK("PQ receipt: short output capacity",
+        !vcs_service_receipt_pq_sign(&f->receipt, f->pk, f->sk, out, sizeof out - 1, &len));
+    ZPY_CHECK("PQ receipt: short capacity preserves output", len == 91 && !memcmp(out, saved, sizeof out));
+    ZPY_CHECK("PQ receipt: null output length",
+        !vcs_service_receipt_pq_sign(&f->receipt, f->pk, f->sk, out, sizeof out, NULL));
+    return failures;
+}
+
+/* Full-sized aligned unions keep every alias probe within its backing object. */
+union zpq_buffer {
+    max_align_t alignment;
+    struct vcs_service_receipt_pq receipt;
+    size_t length;
+    uint8_t bytes[VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES + 512];
+};
+
+static int zpq_sign_aliases(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    union zpq_buffer b[5], saved[5];
+    for (size_t a = 0; a < 5; ++a) {
+        for (size_t c = a + 1; c < 5; ++c) {
+            memset(b, 0x5a, sizeof b);
+            b[0].receipt = f->receipt;
+            memcpy(b[1].bytes, f->pk, 48); memcpy(b[2].bytes, f->sk, 96);
+            b[4].length = 91; memcpy(saved, b, sizeof b);
+            void *p[] = {&b[0], &b[1], &b[2], &b[3], &b[4]};
+            p[c] = p[a];
+            ZPY_CHECK("PQ receipt: every sign buffer pair disjoint",
+                !vcs_service_receipt_pq_sign(p[0], p[1], p[2], p[3],
+                                             sizeof b[3].bytes, p[4]));
+            ZPY_CHECK("PQ receipt: alias failure preserves all buffers", !memcmp(b, saved, sizeof b));
+        }
+    }
+    memory_cleanse(b, sizeof b); memory_cleanse(saved, sizeof saved);
+    return failures;
+}
+
+static int zpq_capacity_aliases(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    union zpq_buffer b, saved;
+    memset(&b, 0x5a, sizeof b);
+    size_t len = 91;
+    uint8_t *tail = b.bytes + VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES;
+    memcpy(tail, f->sk, 96); memcpy(&saved, &b, sizeof b);
+    ZPY_CHECK("PQ receipt: full capacity overlaps secret beyond wire",
+        !vcs_service_receipt_pq_sign(&f->receipt, f->pk, tail, b.bytes, sizeof b.bytes, &len));
+    ZPY_CHECK("PQ receipt: capacity overlap preserves outputs", len == 91 && !memcmp(&b, &saved, sizeof b));
+    ZPY_CHECK("PQ receipt: overflowing capacity refused",
+        !vcs_service_receipt_pq_sign(&f->receipt, f->pk, f->sk, b.bytes, SIZE_MAX, &len));
+    ZPY_CHECK("PQ receipt: overflow preserves outputs", len == 91 && !memcmp(&b, &saved, sizeof b));
+    ZPY_CHECK("PQ receipt: partial input overlap refused",
+        !vcs_service_receipt_pq_sign(&f->receipt, b.bytes, b.bytes + 16,
+                                     saved.bytes, sizeof saved.bytes, &len));
+    memory_cleanse(&b, sizeof b); memory_cleanse(&saved, sizeof saved);
+    return failures;
+}
+
+static int zpq_verify_aliases(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    union zpq_buffer b[3], saved[3];
+    for (size_t a = 0; a < 3; ++a) {
+        for (size_t c = a + 1; c < 3; ++c) {
+            memset(b, 0x5a, sizeof b);
+            memcpy(b[0].bytes, f->wire, f->wire_len); memcpy(b[1].bytes, f->pk, 48);
+            memcpy(saved, b, sizeof b);
+            void *p[] = {&b[0], &b[1], &b[2]}; p[c] = p[a];
+            ZPY_CHECK("PQ receipt: every verify buffer pair disjoint",
+                !vcs_service_receipt_pq_verify(p[0], f->wire_len, p[1], p[2]));
+            ZPY_CHECK("PQ receipt: verify alias preserves buffers", !memcmp(b, saved, sizeof b));
+        }
+    }
+    return failures;
+}
+
+static int zpq_valid_input_aliases(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    uint8_t out[VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES], saved[sizeof out];
+    size_t len = 91;
+    memset(out, 0x5a, sizeof out); memcpy(saved, out, sizeof out);
+    /* These aliases otherwise satisfy every key and field validation. */
+    ZPY_CHECK("PQ receipt: embedded provider key input alias refused",
+        !vcs_service_receipt_pq_sign(&f->receipt, f->receipt.provider_pk,
+                                     f->sk, out, sizeof out, &len));
+    ZPY_CHECK("PQ receipt: valid secret suffix/public key alias refused",
+        !vcs_service_receipt_pq_sign(&f->receipt, f->sk + 48,
+                                     f->sk, out, sizeof out, &len));
+    ZPY_CHECK("PQ receipt: valid aliases preserve outputs",
+        len == 91 && !memcmp(out, saved, sizeof out));
+    ZPY_CHECK("PQ receipt: embedded wire pin alias refused",
+        zpq_verify_refused(f->wire, f->wire_len, f->wire + 70));
+    return failures;
+}
+
+static int zpq_domain_and_grammar(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[sizeof f->wire]; size_t sig_len = 0;
+    memcpy(wire, f->wire, sizeof wire);
+    ZPY_CHECK("PQ receipt: cross-domain signature generated",
+        zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.commons.service_receipt.pq.v2", wire, VCS_SERVICE_RECEIPT_PQ_BODY_BYTES,
+            f->sk, 96, wire + VCS_SERVICE_RECEIPT_PQ_BODY_BYTES,
+            VCS_SERVICE_RECEIPT_PQ_SIG_BYTES, &sig_len));
+    ZPY_CHECK("PQ receipt: cross-domain replay refused", zpq_verify_refused(wire, f->wire_len, NULL));
+    /* Valid signature over malformed padding must still fail grammar. */
+    memcpy(wire, f->wire, sizeof wire); wire[225] = 'x';
+    ZPY_CHECK("PQ receipt: noncanonical signed body generated",
+        zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_SERVICE_RECEIPT_PQ_DOMAIN, wire, VCS_SERVICE_RECEIPT_PQ_BODY_BYTES,
+            f->sk, 96, wire + VCS_SERVICE_RECEIPT_PQ_BODY_BYTES,
+            VCS_SERVICE_RECEIPT_PQ_SIG_BYTES, &sig_len));
+    ZPY_CHECK("PQ receipt: signed nonzero padding rejected", zpq_verify_refused(wire, f->wire_len, NULL));
+    return failures;
+}
+
+static int zpq_matches(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_service_receipt_pq r = {0};
+    ZPY_CHECK("PQ receipt: matching uses verified output",
+        vcs_service_receipt_pq_verify(f->wire, f->wire_len, f->pk, &r));
+    ZPY_CHECK("PQ receipt: request and client match", vcs_service_receipt_pq_matches_request(&r, r.request_root, r.client_pk));
+    ZPY_CHECK("PQ receipt: wrong request", !vcs_service_receipt_pq_matches_request(&r, r.response_root, r.client_pk));
+    ZPY_CHECK("PQ receipt: wrong client", !vcs_service_receipt_pq_matches_request(&r, r.request_root, r.provider_pk));
+    ZPY_CHECK("PQ receipt: NULL receipt predicate", !vcs_service_receipt_pq_matches_request(NULL, r.request_root, r.client_pk));
+    ZPY_CHECK("PQ receipt: NULL root predicate", !vcs_service_receipt_pq_matches_request(&r, NULL, r.client_pk));
+    ZPY_CHECK("PQ receipt: NULL client predicate", !vcs_service_receipt_pq_matches_request(&r, r.request_root, NULL));
+    return failures;
+}
+
+static int zpq_boundaries(const struct zpq_fixture *f)
+{
+    int failures = 0;
+    struct vcs_service_receipt_pq r = f->receipt, back = {0};
+    uint8_t wire[VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES + 1];
+    size_t len = 0;
+    memcpy(r.response_root, r.request_root, 32);
+    r.fulfilled_at_unix = 0; r.elapsed_ms = 0;
+    r.bytes_served = UINT64_MAX; r.service_flags = 0;
+    memset(r.service_kind, 'a', 31); r.service_kind[31] = '\0';
+    memset(wire, 0xa5, sizeof wire);
+    ZPY_CHECK("PQ receipt: equal roots, zero time/flags, maximal bytes/kind",
+        vcs_service_receipt_pq_sign(&r, f->pk, f->sk, wire, sizeof wire, &len));
+    ZPY_CHECK("PQ receipt: success writes only canonical length",
+        len == VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES && wire[len] == 0xa5);
+    ZPY_CHECK("PQ receipt: boundary receipt verifies",
+        vcs_service_receipt_pq_verify(wire, len, f->pk, &back));
+    ZPY_CHECK("PQ receipt: boundary scalars preserved",
+        back.bytes_served == UINT64_MAX && back.elapsed_ms == 0 &&
+        back.fulfilled_at_unix == 0 && back.service_flags == 0);
+    return failures;
+}
+
+static int t_service_receipt_pq(void)
+{
+    int failures = 0;
+    struct zpq_fixture f;
+    bool ready = zpq_fixture_init(&f);
+    ZPY_CHECK("PQ receipt: FIPS 205 SHAKE-192s fixture", ready);
+    if (ready) {
+        failures += zpq_roundtrip(&f);
+        failures += zpq_wire_refusals(&f);
+        failures += zpq_field_refusals(&f);
+        failures += zpq_kind_refusals(&f);
+        failures += zpq_key_refusals(&f);
+        failures += zpq_sign_aliases(&f);
+        failures += zpq_capacity_aliases(&f);
+        failures += zpq_verify_aliases(&f);
+        failures += zpq_valid_input_aliases(&f);
+        failures += zpq_domain_and_grammar(&f);
+        failures += zpq_matches(&f);
+        failures += zpq_boundaries(&f);
+    }
+    memory_cleanse(f.sk, sizeof f.sk);
+    return failures;
+}
+
 static int t_service_receipt(void)
 {
     int failures = 0;
@@ -3081,6 +3433,7 @@ int test_zcode_policy(void)
     failures += t_book_bound_over();
     failures += t_seed_commands();
     failures += t_service_receipt();
+    failures += t_service_receipt_pq();
     failures += t_receipt_accept();
     failures += t_storage_commands();
     failures += t_publish_gate();

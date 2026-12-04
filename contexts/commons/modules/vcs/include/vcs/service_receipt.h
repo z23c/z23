@@ -120,4 +120,56 @@ enum vcs_service_receipt_error vcs_service_receipt_verify_role(
     const struct vcs_service_receipt *receipt,
     enum vcs_service_receipt_role role);
 
+/* Advisory provider attestation; no consensus, identity or payment authority.
+ * Separate PQ codec: legacy ZSR1 and its API remain unchanged. Wire is
+ * magic[4], version[1], algorithm[1] (SHAKE-192s=1), then the fields below
+ * in declaration order, with little-endian integers, then signature[16224].
+ * Roots and keys are nonzero; provider and client keys must be distinct;
+ * bytes_served is positive. Flags use only CAP_MASK bits. service_kind is
+ * nonempty lowercase ASCII a-z0-9._-, NUL terminated with an all-zero tail.
+ * Signing binds both supplied keys to provider_pk and self-verifies before
+ * publishing. matches_request compares fields only; use it after verify.
+ * Sign/verify ranges must be pairwise disjoint (including input ranges
+ * and the full output capacity). matches_request permits aliased inputs.
+ * Failure leaves all caller outputs intact.
+ * Verify permits NULL expected_provider_pk and NULL out. */
+#define VCS_SERVICE_RECEIPT_PQ_VERSION 1u
+#define VCS_SERVICE_RECEIPT_PQ_DOMAIN "z23.commons.service_receipt.pq.v1"
+#define VCS_SERVICE_RECEIPT_PQ_MAGIC "ZSP1"
+#define VCS_SERVICE_RECEIPT_PQ_PUBKEY_BYTES 48u
+#define VCS_SERVICE_RECEIPT_PQ_SECRET_KEY_BYTES 96u
+#define VCS_SERVICE_RECEIPT_PQ_ROOT_BYTES 32u
+#define VCS_SERVICE_RECEIPT_PQ_KIND_BYTES 32u
+#define VCS_SERVICE_RECEIPT_PQ_SIG_BYTES 16224u
+#define VCS_SERVICE_RECEIPT_PQ_BODY_BYTES 226u
+#define VCS_SERVICE_RECEIPT_PQ_WIRE_BYTES 16450u
+#define VCS_SERVICE_RECEIPT_PQ_CAP_BUILD 1u
+#define VCS_SERVICE_RECEIPT_PQ_CAP_STORAGE 2u
+#define VCS_SERVICE_RECEIPT_PQ_CAP_MIRROR 4u
+#define VCS_SERVICE_RECEIPT_PQ_CAP_VERIFICATION 8u
+#define VCS_SERVICE_RECEIPT_PQ_CAP_MASK 15u
+
+struct vcs_service_receipt_pq {
+    uint8_t request_root[32];
+    uint8_t response_root[32];
+    uint8_t provider_pk[48];
+    uint8_t client_pk[48];
+    uint64_t fulfilled_at_unix;
+    uint64_t bytes_served;
+    uint64_t elapsed_ms;
+    uint32_t service_flags;
+    char service_kind[32];
+};
+
+[[nodiscard]] bool vcs_service_receipt_pq_sign(
+    const struct vcs_service_receipt_pq *receipt,
+    const uint8_t provider_pk[48], const uint8_t provider_sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_service_receipt_pq_verify(
+    const uint8_t *wire, size_t len,
+    const uint8_t expected_provider_pk[48], struct vcs_service_receipt_pq *out);
+[[nodiscard]] bool vcs_service_receipt_pq_matches_request(
+    const struct vcs_service_receipt_pq *receipt,
+    const uint8_t expected_request_root[32], const uint8_t expected_client_pk[48]);
+
 #endif /* ZCL_VCS_SERVICE_RECEIPT_H */
