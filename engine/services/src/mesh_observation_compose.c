@@ -102,20 +102,27 @@ static int hex64_cmp(const char *a, const char *b)
     return 0;
 }
 
-/* Freshness is recomputed wherever it is needed rather than cached in a
- * per-slot array, so this function allocates nothing for any N. */
+enum mesh_obs_freshness mesh_observation_freshness(
+    const struct mesh_obs_slot *s, int64_t freshness_secs, int64_t now_unix)
+{
+    if (!s || !s->parsed || s->fetch != MESH_OBS_CONFIRMED)
+        return MESH_OBS_FRESHNESS_UNAVAILABLE;
+    int64_t t = s->rec.self.sampled_unix;
+    if (t <= 0 || now_unix <= 0)
+        return MESH_OBS_FRESHNESS_UNKNOWN_TIME;
+    if (t > now_unix || (s->fetched_unix > 0 && t > s->fetched_unix))
+        return MESH_OBS_FRESHNESS_FUTURE;
+    if (freshness_secs <= 0)
+        freshness_secs = MESH_OBS_FRESHNESS_SECS_DEFAULT;
+    return now_unix - t > freshness_secs
+        ? MESH_OBS_FRESHNESS_STALE : MESH_OBS_FRESHNESS_FRESH;
+}
+
 static bool slot_is_fresh(const struct mesh_obs_slot *s, int64_t freshness_secs,
                           int64_t now_unix)
 {
-    if (!s || !s->parsed)
-        return false;
-    int64_t t = s->rec.self.sampled_unix;
-    if (t <= 0)
-        return false;
-    int64_t age = now_unix - t;
-    if (age < 0)
-        age = -age;   /* a clock skew in either direction is still an age */
-    return age <= freshness_secs;
+    return mesh_observation_freshness(s, freshness_secs, now_unix) ==
+        MESH_OBS_FRESHNESS_FRESH;
 }
 
 /* This record's own hash at `height`, from its tip or its anchor ladder.
@@ -183,7 +190,9 @@ static void mesh_compose_step1_coverage(const struct mesh_obs_slot *slots,
             out->records_not_probed++;      /* I did not look. Not a failure. */
             continue;
         }
-        if (!s->parsed) {
+        enum mesh_obs_freshness freshness =
+            mesh_observation_freshness(s, b->freshness_secs, now_unix);
+        if (freshness == MESH_OBS_FRESHNESS_UNAVAILABLE) {
             /* A named refusal is a malformed document; anything else that
              * came back unusable — including a spent budget — is SILENCE,
              * and silence is never counter-evidence. */
@@ -194,10 +203,14 @@ static void mesh_compose_step1_coverage(const struct mesh_obs_slot *slots,
             continue;
         }
         out->records_parsed++;
-        if (slot_is_fresh(s, b->freshness_secs, now_unix))
+        if (freshness == MESH_OBS_FRESHNESS_FRESH)
             out->records_fresh++;
-        else
+        else if (freshness == MESH_OBS_FRESHNESS_STALE)
             out->records_stale++;
+        else if (freshness == MESH_OBS_FRESHNESS_FUTURE)
+            out->records_future_skew++;
+        else
+            out->records_unknown_time++;
     }
 }
 
@@ -457,6 +470,25 @@ static void mesh_compose_chainwork(const struct mesh_obs_slot *slots, size_t n,
             hex64_cmp(reader->tip_chainwork_hex, out->max_chainwork_hex) >= 0;
 }
 
+static void mesh_compose_verdict(struct mesh_conclusion *out)
+{
+    if (out->disagree_at_anchor >= 1 && out->agree_at_anchor >= 1)
+        out->state = MESH_SPLIT_VIEW;
+    else if (out->disagree_at_anchor >= 1)
+        out->state = MESH_DISAGREEING;
+    else if (out->agree_at_anchor >= out->min_independent_required)
+        out->state = MESH_AGREEING;
+
+    int written = snprintf(out->basis, sizeof(out->basis),
+                           "agree=%d disagree=%d fresh=%d indep=%d",
+                           (int)out->agree_at_anchor, (int)out->disagree_at_anchor,
+                           (int)out->records_fresh, (int)out->distinct_identities);
+    if (written < 0 || (size_t)written >= sizeof(out->basis)) {
+        out->state = MESH_UNVERIFIED;
+        memcpy(out->basis, "not_evaluated", sizeof("not_evaluated"));
+    }
+}
+
 void mesh_observation_compose(const struct mesh_obs_slot *slots, size_t n,
                               const struct mesh_reader_chain *reader,
                               const struct mesh_compose_budget *budget,
@@ -471,7 +503,7 @@ void mesh_observation_compose(const struct mesh_obs_slot *slots, size_t n,
     memset(out, 0, sizeof(*out));
     out->state = MESH_UNVERIFIED;
     out->checked_height = -1;
-    snprintf(out->basis, sizeof(out->basis), "%s", "not_evaluated");
+    memcpy(out->basis, "not_evaluated", sizeof("not_evaluated"));
 
     struct mesh_compose_budget b;
     mesh_compose_budget_defaults(&b);
@@ -491,7 +523,7 @@ void mesh_observation_compose(const struct mesh_obs_slot *slots, size_t n,
 
     if (out->records_fresh == 0) {
         /* R4: a conclusion over zero items is UNVERIFIED, never healthy. */
-        snprintf(out->basis, sizeof(out->basis), "%s", "no_fresh_records");
+        memcpy(out->basis, "no_fresh_records", sizeof("no_fresh_records"));
         return;
     }
 
@@ -501,10 +533,11 @@ void mesh_observation_compose(const struct mesh_obs_slot *slots, size_t n,
         /* A node alone is not a failure and not an error. It keeps
          * validating and keeps following the most-work valid-PoW chain
          * exactly as before; "I cannot corroborate" is the true statement. */
-        snprintf(out->basis, sizeof(out->basis), "%s",
-                 out->distinct_identities == 1
-                     ? "only_self"
-                     : "insufficient_independent_records");
+        if (out->distinct_identities == 1)
+            memcpy(out->basis, "only_self", sizeof("only_self"));
+        else
+            memcpy(out->basis, "insufficient_independent_records",
+                   sizeof("insufficient_independent_records"));
         return;
     }
 
@@ -518,8 +551,8 @@ void mesh_observation_compose(const struct mesh_obs_slot *slots, size_t n,
          * chain at all: "I cannot check". Never "they disagree", and never
          * "we agree". */
         out->no_common_height = out->records_fresh;
-        snprintf(out->basis, sizeof(out->basis), "%s",
-                 "no_common_checkable_height");
+        memcpy(out->basis, "no_common_checkable_height",
+               sizeof("no_common_checkable_height"));
         return;
     }
 
@@ -539,17 +572,5 @@ void mesh_observation_compose(const struct mesh_obs_slot *slots, size_t n,
      * `if (agree > disagree)` here and no tie-break, because a tie-break
      * would itself be a verdict. Both tallies survive into the output so a
      * reader sees the actual split rather than a winner. */
-    if (out->disagree_at_anchor >= 1 && out->agree_at_anchor >= 1)
-        out->state = MESH_SPLIT_VIEW;
-    else if (out->disagree_at_anchor >= 1)
-        out->state = MESH_DISAGREEING;
-    else if (out->agree_at_anchor >= out->min_independent_required)
-        out->state = MESH_AGREEING;
-    else
-        out->state = MESH_UNVERIFIED;
-
-    snprintf(out->basis, sizeof(out->basis),
-             "agree=%d disagree=%d fresh=%d indep=%d",
-             (int)out->agree_at_anchor, (int)out->disagree_at_anchor,
-             (int)out->records_fresh, (int)out->distinct_identities);
+    mesh_compose_verdict(out);
 }

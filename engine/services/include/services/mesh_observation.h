@@ -216,6 +216,13 @@ struct mesh_obs_self {
     bool    lock_contended;              /* EXPECTED on a contended box    */
     char    unavailable_reason[MESH_OBS_REASON_MAX]; /* static token when a
                                                       * field is dark      */
+
+    /* Optional utilization measurements. Presence is explicit because zero
+     * idle CPU and zero available memory are both valid measurements. */
+    bool    cpu_idle_known;
+    bool    memory_available_known;
+    int64_t cpu_idle_milli;         /* idle fraction in thousandths, 0..1000 */
+    int64_t memory_available_bytes; /* 0..ram_bytes when total RAM is known */
 };
 
 /* ── One row of the adjacency matrix: MY edge to one peer ───────────────
@@ -280,7 +287,7 @@ bool mesh_observation_snapshot(struct mesh_observation *out);
 /* ── Serialization (platform/modules/json only; no new dependency) ───────────────────
  *
  * ONE emitter feeds both the dumpstate body and the served document, so the
- * two can never drift. */
+ * two can never drift. out must be initialized and is replaced only on success. */
 bool mesh_observation_emit_json(const struct mesh_observation *rec,
                                 struct json_value *out);
 
@@ -334,6 +341,29 @@ struct mesh_compose_budget {
 #define MESH_OBS_MIN_INDEPENDENT_DEFAULT 2
 void mesh_compose_budget_defaults(struct mesh_compose_budget *b);
 
+enum mesh_obs_freshness {
+    MESH_OBS_FRESHNESS_UNAVAILABLE,
+    MESH_OBS_FRESHNESS_UNKNOWN_TIME,
+    MESH_OBS_FRESHNESS_FUTURE,
+    MESH_OBS_FRESHNESS_STALE,
+    MESH_OBS_FRESHNESS_FRESH,
+};
+
+/* Uses the default window for nonpositive freshness_secs. A positive receive
+ * time also bounds the sample time, so a future-at-receipt sample stays out. */
+enum mesh_obs_freshness mesh_observation_freshness(
+    const struct mesh_obs_slot *slot, int64_t freshness_secs, int64_t now_unix);
+
+/* Append one rendered record to an initialized JSON array. */
+bool mesh_observation_append_slot_json(struct json_value *records,
+    const struct mesh_obs_slot *slot, enum mesh_obs_freshness freshness);
+
+/* Render up to MESH_OBS_SLOTS_MAX + 1 collected records in canonical order.
+ * The caller supplies its clock and freshness window. Unusable measurements
+ * are null. out must be initialized and is replaced only on success. */
+bool mesh_observation_compose_compute_json(const struct mesh_obs_slot *slots,
+    size_t n, int64_t freshness_secs, int64_t now_unix, struct json_value *out);
+
 /* What the READER can look up in ITS OWN validated chain. hash_at returns
  * false when the reader does not hold that height — which is evidence
  * NEITHER way, and is reported as such. */
@@ -362,6 +392,8 @@ struct mesh_conclusion {
     int32_t records_not_probed;
     int32_t records_malformed;
     int32_t records_stale;
+    int32_t records_future_skew;
+    int32_t records_unknown_time;
 
     /* 2. INDEPENDENCE — by identity, NOT by address group */
     int32_t distinct_identities;

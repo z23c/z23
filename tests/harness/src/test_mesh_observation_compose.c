@@ -21,6 +21,7 @@
  */
 
 #include "test/test_core.h"
+#include "json/json.h"
 #include "services/mesh_observation.h"
 
 #include <stdio.h>
@@ -165,6 +166,9 @@ static bool obs_conclusion_record_tallies_eq(const struct mesh_conclusion *a,
     return a->records_offered == b->records_offered &&
            a->records_parsed == b->records_parsed &&
            a->records_fresh == b->records_fresh &&
+           a->records_stale == b->records_stale &&
+           a->records_future_skew == b->records_future_skew &&
+           a->records_unknown_time == b->records_unknown_time &&
            a->records_silent == b->records_silent &&
            a->records_not_probed == b->records_not_probed &&
            a->records_malformed == b->records_malformed &&
@@ -1183,6 +1187,212 @@ static int t_chainwork_is_reported_never_acted_on(void)
     return failures;
 }
 
+static int t_freshness_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("compose: cutoff is inclusive and a future record is excluded")
+    {
+        struct mesh_obs_slot slots[3];
+        obs_make_slot(&slots[0], "cutoff.onion", OBS_BASE_TIP, 0, OBS_NOW - 900);
+        obs_make_slot(&slots[1], "stale.onion", OBS_BASE_TIP, 0, OBS_NOW - 901);
+        obs_make_slot(&slots[2], "future.onion", OBS_BASE_TIP, 0, OBS_NOW + 1);
+        struct mesh_conclusion c;
+        mesh_observation_compose(slots, 3, NULL, &k_obs_budget, OBS_NOW, &c);
+        ASSERT_EQ(c.records_fresh, 1);
+        ASSERT_EQ(c.records_stale, 1);
+        ASSERT_EQ(c.records_future_skew, 1);
+        ASSERT_EQ(c.records_unknown_time, 0);
+        ASSERT_STR_EQ(c.basis, "only_self");
+        mesh_observation_compose(slots, 3, NULL, &k_obs_budget, INT64_MIN, &c);
+        ASSERT_EQ(c.records_fresh, 0);
+        ASSERT_EQ(c.records_stale, 0);
+        ASSERT_EQ(c.records_future_skew, 0);
+        ASSERT_EQ(c.records_unknown_time, 3);
+        ASSERT_STR_EQ(c.basis, "no_fresh_records");
+    } TEST_END
+    return failures;
+}
+
+static int t_peer_json_order(void)
+{
+    int failures = 0;
+    struct json_value first = {0}, second = {0};
+    TEST_CASE("observation JSON: peers have a canonical order")
+    {
+        struct mesh_obs_slot slot;
+        obs_make_slot(&slot, "self.onion", OBS_BASE_TIP, 0, OBS_NOW);
+        obs_add_edge(&slot, "z\"\\\n.onion", -1, NULL);
+        obs_add_edge(&slot, "a.onion", -1, NULL);
+        ASSERT(mesh_observation_emit_json(&slot.rec, &first));
+        struct mesh_obs_edge swap = slot.rec.edges[0];
+        slot.rec.edges[0] = slot.rec.edges[1];
+        slot.rec.edges[1] = swap;
+        ASSERT(mesh_observation_emit_json(&slot.rec, &second));
+        char a[4096], b[4096];
+        ASSERT(json_write(&first, a, sizeof(a)) < sizeof(a));
+        ASSERT(json_write(&second, b, sizeof(b)) < sizeof(b));
+        ASSERT_STR_EQ(a, b);
+        ASSERT(strstr(a, "z\\\"\\\\\\n.onion") != NULL);
+    } TEST_END
+    json_free(&first);
+    json_free(&second);
+    return failures;
+}
+
+static int t_missing_metrics_are_unavailable(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    TEST_CASE("observation JSON: absent metrics do not imply idle capacity")
+    {
+        static const char body[] =
+            "{\"schema\":\"" MESH_OBS_SCHEMA "\",\"self\":{},"
+            "\"edges\":[],\"coverage\":{\"edge_count\":0,"
+            "\"edges_truncated\":0,\"rows_unreadable\":0}}";
+        struct mesh_observation rec;
+        char reason[MESH_OBS_REASON_MAX];
+        ASSERT(mesh_observation_parse_json(body, sizeof(body) - 1, &rec, reason));
+        ASSERT(mesh_observation_emit_json(&rec, &doc));
+        const struct json_value *cap = json_get(json_get(&doc, "self"), "capability");
+        const struct json_value *idle = json_get(cap, "cpu_idle_milli");
+        const struct json_value *memory = json_get(cap, "memory_available_bytes");
+        ASSERT(idle && idle->type == JSON_NULL);
+        ASSERT(memory && memory->type == JSON_NULL);
+    } TEST_END
+    json_free(&doc);
+    return failures;
+}
+
+static int t_malformed_core_count_is_refused(void)
+{
+    int failures = 0;
+    TEST_CASE("observation JSON: oversized core count is refused before narrowing")
+    {
+        static const char body[] =
+            "{\"schema\":\"" MESH_OBS_SCHEMA "\",\"self\":{"
+            "\"capability\":{\"cores\":4294967297}},\"edges\":[],"
+            "\"coverage\":{\"edge_count\":0,\"edges_truncated\":0,"
+            "\"rows_unreadable\":0}}";
+        struct mesh_observation rec;
+        char reason[MESH_OBS_REASON_MAX];
+        ASSERT(!mesh_observation_parse_json(body, sizeof(body) - 1, &rec, reason));
+        ASSERT_STR_EQ(reason, "integer_out_of_range");
+    } TEST_END
+    return failures;
+}
+
+static void obs_measured_slot(struct mesh_obs_slot *slot, const char *onion,
+                              int64_t sampled_unix)
+{
+    obs_make_slot(slot, onion, OBS_BASE_TIP, 0, sampled_unix);
+    memcpy(slot->rec.self.arch, "arm64", sizeof("arm64"));
+    slot->rec.self.ram_bytes = 1024;
+    slot->rec.self.cpu_idle_known = true;
+    slot->rec.self.memory_available_known = true;
+}
+
+static bool obs_compute_row_is(const struct json_value *row, const char *onion,
+                               const char *freshness, bool available)
+{
+    const struct json_value *idle = json_get(row, "cpu_idle_milli");
+    const struct json_value *memory = json_get(row, "memory_available_bytes");
+    const struct json_value *known = json_get(row, "compute_metrics_available");
+    const char *id = json_get_str(json_get(row, "onion"));
+    const char *state = json_get_str(json_get(row, "freshness"));
+    enum json_type metric_type = available ? JSON_INT : JSON_NULL;
+    return id && strcmp(id, onion) == 0 && state && strcmp(state, freshness) == 0 &&
+        known && known->type == JSON_BOOL && json_get_bool(known) == available &&
+        idle && idle->type == metric_type && memory && memory->type == metric_type;
+}
+
+static int t_compute_projection(void)
+{
+    int failures = 0;
+    struct json_value first = {0}, second = {0};
+    TEST_CASE("compose JSON: observations distinguish stale, future and incomplete")
+    {
+        struct mesh_obs_slot slots[4];
+        obs_measured_slot(&slots[0], "stale", OBS_NOW - 901);
+        obs_measured_slot(&slots[1], "busy", OBS_NOW);
+        obs_measured_slot(&slots[2], "future", OBS_NOW);
+        slots[2].fetched_unix = OBS_NOW - 1;
+        obs_measured_slot(&slots[3], "incomplete", OBS_NOW);
+        slots[3].rec.self.memory_available_known = false;
+        ASSERT(mesh_observation_compose_compute_json(slots, 4, 900, OBS_NOW, &first));
+        const struct json_value *rows = json_get(&first, "records");
+        ASSERT_EQ(json_size(rows), 4);
+        ASSERT(obs_compute_row_is(json_at(rows, 0), "busy", "fresh", true));
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "cpu_idle_milli")), 0);
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "memory_available_bytes")), 0);
+        ASSERT(obs_compute_row_is(json_at(rows, 1), "future", "future_skew", false));
+        ASSERT(!json_get_bool(json_get(json_at(rows, 1), "stale")));
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(rows, 2), "record_arch")),
+                      "arm64");
+        ASSERT(obs_compute_row_is(json_at(rows, 2), "incomplete", "fresh", false));
+        ASSERT(obs_compute_row_is(json_at(rows, 3), "stale", "stale", false));
+        ASSERT(json_get_bool(json_get(json_at(rows, 3), "stale")));
+
+        struct mesh_obs_slot swap = slots[0];
+        slots[0] = slots[1];
+        slots[1] = swap;
+        ASSERT(mesh_observation_compose_compute_json(slots, 4, 900, OBS_NOW, &second));
+        char a[4096], b[4096];
+        ASSERT(json_write(&first, a, sizeof(a)) < sizeof(a));
+        ASSERT(json_write(&second, b, sizeof(b)) < sizeof(b));
+        ASSERT_STR_EQ(a, b);
+    } TEST_END
+    json_free(&first);
+    json_free(&second);
+    return failures;
+}
+
+static int t_compute_metric_wire_values(void)
+{
+    int failures = 0;
+    TEST_CASE("observation JSON: malformed utilization is refused by name")
+    {
+        static const char *const cases[][2] = {
+            {"\"cpu_idle_milli\":-1", "integer_out_of_range"},
+            {"\"cpu_idle_milli\":1001", "integer_out_of_range"},
+            {"\"cpu_idle_milli\":0,\"cpu_idle_milli\":1000", "duplicate_field"},
+            {"\"memory_available_bytes\":1025", "integer_out_of_range"},
+            {"\"memory_available_bytes\":\"0\"", "bad_field_type"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char body[512], reason[MESH_OBS_REASON_MAX];
+            int len = snprintf(body, sizeof(body),
+                               "{\"schema\":\"" MESH_OBS_SCHEMA "\",\"self\":{"
+                               "\"capability\":{\"ram_bytes\":1024,%s}},\"edges\":[],"
+                               "\"coverage\":{\"edge_count\":0,\"edges_truncated\":0,"
+                               "\"rows_unreadable\":0}}", cases[i][0]);
+            ASSERT(len > 0 && (size_t)len < sizeof(body));
+            struct mesh_observation rec = { .edge_count = 7 };
+            ASSERT(!mesh_observation_parse_json(body, (size_t)len, &rec, reason));
+            ASSERT_STR_EQ(reason, cases[i][1]);
+            ASSERT_EQ(rec.edge_count, 7);
+        }
+    } TEST_END
+    return failures;
+}
+
+static int t_emit_failure_preserves_output(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    TEST_CASE("observation JSON: an unterminated identity refuses the whole document")
+    {
+        struct mesh_obs_slot slot;
+        obs_make_slot(&slot, "self.onion", OBS_BASE_TIP, 0, OBS_NOW);
+        ASSERT(mesh_observation_emit_json(&slot.rec, &doc));
+        memset(slot.rec.self.onion, 'x', sizeof(slot.rec.self.onion));
+        ASSERT(!mesh_observation_emit_json(&slot.rec, &doc));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&doc, "self"), "onion")),
+                      "self.onion");
+    } TEST_END
+    json_free(&doc);
+    return failures;
+}
+
 int test_mesh_observation_compose(void)
 {
     int failures = 0;
@@ -1209,5 +1419,12 @@ int test_mesh_observation_compose(void)
     failures += t_every_outcome_is_reachable();
     failures += t_state_names_are_distinct_static_tokens();
     failures += t_chainwork_is_reported_never_acted_on();
+    failures += t_freshness_bounds();
+    failures += t_peer_json_order();
+    failures += t_missing_metrics_are_unavailable();
+    failures += t_malformed_core_count_is_refused();
+    failures += t_compute_projection();
+    failures += t_compute_metric_wire_values();
+    failures += t_emit_failure_preserves_output();
     return failures;
 }

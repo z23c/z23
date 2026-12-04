@@ -28,8 +28,10 @@
 #include "services/mesh_observation.h"
 
 #include "json/json.h"
+#include "zutf8/zutf8.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 const int32_t MESH_OBS_ANCHOR_BACK[MESH_OBS_ANCHORS] = { 0, 1, 6, 30, 144 };
@@ -159,139 +161,338 @@ bool mesh_obs_platform_token_ok(const char *tok)
 
 /* ── emit ───────────────────────────────────────────────────────────── */
 
-static void push_anchors(struct json_value *self,
-                         const struct mesh_obs_self *s)
+static bool push_bounded_string(struct json_value *obj, const char *key,
+                                const char *s, size_t cap)
+{
+    size_t len = strnlen(s, cap);
+    return len < cap && zutf8_validate_n(s, len) &&
+        json_push_kv_str(obj, key, s);
+}
+
+/* Both kinds of rows contain only scalars in a fixed field order. Compare
+ * identity first and break ties on published values, including duplicate
+ * connections. Equal rows have identical wire representations. */
+static int compare_scalar(const struct json_value *a, const struct json_value *b)
+{
+    if (a->type != b->type)
+        return a->type < b->type ? -1 : 1;
+    switch (a->type) {
+    case JSON_STR:
+        return strcmp(a->val.s, b->val.s);
+    case JSON_INT:
+        return (a->val.i > b->val.i) - (a->val.i < b->val.i);
+    case JSON_BOOL:
+        return (int)a->val.b - (int)b->val.b;
+    default:
+        return 0;
+    }
+}
+
+static int compare_rows(const void *av, const void *bv)
+{
+    const struct json_value *a = av;
+    const struct json_value *b = bv;
+    for (size_t i = 0; i < a->num_children; i++) {
+        int cmp = compare_scalar(&a->children[i], &b->children[i]);
+        if (cmp)
+            return cmp;
+    }
+    return 0;
+}
+
+static void sort_rows(struct json_value *arr)
+{
+    if (arr->num_children > 1)
+        qsort(arr->children, arr->num_children, sizeof(*arr->children),
+              compare_rows);
+}
+
+static bool push_anchor(struct json_value *arr, const struct mesh_obs_anchor *s,
+                        int32_t back)
+{
+    struct json_value a = {0};
+    json_set_object(&a);
+    bool ok = json_push_kv_int(&a, "back", back) &&
+        json_push_kv_int(&a, "height", s->height) &&
+        push_bounded_string(&a, "hash", s->hash_hex, sizeof(s->hash_hex)) &&
+        json_push_kv_bool(&a, "present", s->present) &&
+        json_push_back(arr, &a);
+    json_free(&a);
+    return ok;
+}
+
+static bool push_anchors(struct json_value *self, const struct mesh_obs_self *s)
 {
     struct json_value arr = {0};
     json_set_array(&arr);
-    for (int i = 0; i < MESH_OBS_ANCHORS; i++) {
-        struct json_value a = {0};
-        json_set_object(&a);
-        json_push_kv_int(&a, "back", MESH_OBS_ANCHOR_BACK[i]);
-        json_push_kv_int(&a, "height", s->anchors[i].height);
-        json_push_kv_str(&a, "hash", s->anchors[i].hash_hex);
-        json_push_kv_bool(&a, "present", s->anchors[i].present);
-        json_push_back(&arr, &a);
-        json_free(&a);
-    }
-    json_push_kv(self, "anchors", &arr);
+    bool ok = true;
+    for (int i = 0; i < MESH_OBS_ANCHORS && ok; i++)
+        ok = push_anchor(&arr, &s->anchors[i], MESH_OBS_ANCHOR_BACK[i]);
+    ok = ok && json_push_kv(self, "anchors", &arr);
     json_free(&arr);
+    return ok;
 }
 
-static void push_capability(struct json_value *self,
-                            const struct mesh_obs_self *s)
+enum { MO_CPU_IDLE_MAX = 1000 };
+
+static bool cpu_idle_valid(const struct mesh_obs_self *s)
 {
-    /* Published so a reader may WEIGHT, never so anyone may gate:
-     * mesh_observation_compose() cannot see any of it. An unmeasured probe
-     * is published AS -1 — never as 0, which would read as "instant". */
+    return s->cpu_idle_known && s->cpu_idle_milli >= 0 &&
+        s->cpu_idle_milli <= MO_CPU_IDLE_MAX;
+}
+
+static bool memory_available_valid(const struct mesh_obs_self *s)
+{
+    return s->memory_available_known && s->memory_available_bytes >= 0 &&
+        (s->ram_bytes <= 0 || s->memory_available_bytes <= s->ram_bytes);
+}
+
+static bool push_utilization(struct json_value *obj,
+                             const struct mesh_obs_self *s, bool usable)
+{
+    return json_push_kv_int_or_null(obj, "cpu_idle_milli",
+                                   usable && cpu_idle_valid(s), s->cpu_idle_milli) &&
+        json_push_kv_int_or_null(obj, "memory_available_bytes",
+                                usable && memory_available_valid(s),
+                                s->memory_available_bytes);
+}
+
+static bool push_capability(struct json_value *self, const struct mesh_obs_self *s)
+{
     struct json_value c = {0};
     json_set_object(&c);
-    json_push_kv_int(&c, "cores", s->cores);
-    json_push_kv_int(&c, "ram_bytes", s->ram_bytes);
-    json_push_kv_bool(&c, "rotational_known", s->rotational_known);
-    json_push_kv_bool(&c, "rotational", s->rotational);
-    json_push_kv_int(&c, "fsync_us", s->fsync_us);
-    json_push_kv_int(&c, "pread_us", s->pread_us);
-    json_push_kv_str(&c, "hw_fingerprint", s->hw_fingerprint);
-    json_push_kv(self, "capability", &c);
+    bool ok = json_push_kv_int(&c, "cores", s->cores) &&
+        json_push_kv_int(&c, "ram_bytes", s->ram_bytes) &&
+        json_push_kv_bool(&c, "rotational_known", s->rotational_known) &&
+        json_push_kv_bool(&c, "rotational", s->rotational) &&
+        json_push_kv_int(&c, "fsync_us", s->fsync_us) &&
+        json_push_kv_int(&c, "pread_us", s->pread_us) &&
+        push_bounded_string(&c, "hw_fingerprint", s->hw_fingerprint,
+                            sizeof(s->hw_fingerprint)) &&
+        push_utilization(&c, s, true) &&
+        json_push_kv(self, "capability", &c);
     json_free(&c);
+    return ok;
 }
 
-static void push_self(struct json_value *root, const struct mesh_obs_self *s)
+static bool push_self_chain(struct json_value *o, const struct mesh_obs_self *s)
+{
+    return json_push_kv_int(o, "tip_height", s->tip_height) &&
+        push_bounded_string(o, "tip_hash_hex", s->tip_hash_hex,
+                            sizeof(s->tip_hash_hex)) &&
+        push_bounded_string(o, "tip_chainwork_hex", s->tip_chainwork_hex,
+                            sizeof(s->tip_chainwork_hex)) &&
+        json_push_kv_int(o, "tip_time_unix", s->tip_time_unix) &&
+        push_anchors(o, s) &&
+        json_push_kv_int(o, "provable_tip", s->provable_tip) &&
+        json_push_kv_bool(o, "provable_tip_published", s->provable_tip_published) &&
+        json_push_kv_int(o, "reducer_floor", s->reducer_floor) &&
+        json_push_kv_int(o, "implied_hashrate_ratio_milli",
+                         s->implied_hashrate_ratio_milli) &&
+        json_push_kv_int(o, "arrival_window_blocks", s->arrival_window_blocks);
+}
+
+static bool push_self_sample(struct json_value *o, const struct mesh_obs_self *s)
+{
+    return json_push_kv_str(o, "listen_stage", mesh_obs_stage_name(s->listen_stage)) &&
+        json_push_kv_bool(o, "tor_requested", s->tor_requested) &&
+        json_push_kv_bool(o, "tor_stub_build", s->tor_stub_build) &&
+        push_capability(o, s) &&
+        json_push_kv_int(o, "sampled_unix", s->sampled_unix) &&
+        json_push_kv_int(o, "sampled_monotonic_us", s->sampled_monotonic_us) &&
+        json_push_kv_int(o, "sample_elapsed_us", s->sample_elapsed_us) &&
+        json_push_kv_bool(o, "lock_contended", s->lock_contended) &&
+        push_bounded_string(o, "unavailable_reason", s->unavailable_reason,
+                            sizeof(s->unavailable_reason));
+}
+
+static bool push_self(struct json_value *root, const struct mesh_obs_self *s)
 {
     struct json_value o = {0};
     json_set_object(&o);
-    json_push_kv_str(&o, "onion", s->onion);
-    json_push_kv_str(&o, "source_id", s->source_id);
-    /* What this binary was BUILT FOR, beside what built it. Together with
-     * tor_stub_build they let a reader separate "this operator built
-     * without Tor" from "this platform has no Tor to build". */
-    json_push_kv_str(&o, "os", s->os);
-    json_push_kv_str(&o, "arch", s->arch);
-    json_push_kv_int(&o, "tip_height", s->tip_height);
-    json_push_kv_str(&o, "tip_hash_hex", s->tip_hash_hex);
-    json_push_kv_str(&o, "tip_chainwork_hex", s->tip_chainwork_hex);
-    json_push_kv_int(&o, "tip_time_unix", s->tip_time_unix);
-    push_anchors(&o, s);
-    json_push_kv_int(&o, "provable_tip", s->provable_tip);
-    json_push_kv_bool(&o, "provable_tip_published", s->provable_tip_published);
-    json_push_kv_int(&o, "reducer_floor", s->reducer_floor);
-    json_push_kv_int(&o, "implied_hashrate_ratio_milli",
-                     s->implied_hashrate_ratio_milli);
-    /* 0 means REFUSED TO JUDGE — an empty window, not a calm network. */
-    json_push_kv_int(&o, "arrival_window_blocks", s->arrival_window_blocks);
-    json_push_kv_str(&o, "listen_stage", mesh_obs_stage_name(s->listen_stage));
-    json_push_kv_bool(&o, "tor_requested", s->tor_requested);
-    json_push_kv_bool(&o, "tor_stub_build", s->tor_stub_build);
-    push_capability(&o, s);
-    json_push_kv_int(&o, "sampled_unix", s->sampled_unix);
-    json_push_kv_int(&o, "sampled_monotonic_us", s->sampled_monotonic_us);
-    json_push_kv_int(&o, "sample_elapsed_us", s->sample_elapsed_us);
-    json_push_kv_bool(&o, "lock_contended", s->lock_contended);
-    json_push_kv_str(&o, "unavailable_reason", s->unavailable_reason);
-    json_push_kv(root, "self", &o);
+    bool ok = push_bounded_string(&o, "onion", s->onion, sizeof(s->onion)) &&
+        push_bounded_string(&o, "source_id", s->source_id, sizeof(s->source_id)) &&
+        push_bounded_string(&o, "os", s->os, sizeof(s->os)) &&
+        push_bounded_string(&o, "arch", s->arch, sizeof(s->arch)) &&
+        push_self_chain(&o, s) &&
+        push_self_sample(&o, s) &&
+        json_push_kv(root, "self", &o);
     json_free(&o);
+    return ok;
 }
 
-static void push_edge(struct json_value *arr, const struct mesh_obs_edge *e)
+static bool push_edge_sample(struct json_value *o, const struct mesh_obs_edge *e)
+{
+    return json_push_kv_int(o, "stage_elapsed_us", e->stage_elapsed_us) &&
+        json_push_kv_int(o, "deadline_us", e->deadline_us) &&
+        json_push_kv_int(o, "last_recv_age_us", e->last_recv_age_us) &&
+        json_push_kv_int(o, "last_send_age_us", e->last_send_age_us) &&
+        json_push_kv_int(o, "connected_age_us", e->connected_age_us) &&
+        json_push_kv_int(o, "min_ping_us", e->min_ping_us) &&
+        json_push_kv_int(o, "claimed_height", e->claimed_height) &&
+        push_bounded_string(o, "claimed_tip_hash_hex", e->claimed_tip_hash_hex,
+                            sizeof(e->claimed_tip_hash_hex)) &&
+        json_push_kv_int(o, "claim_age_us", e->claim_age_us) &&
+        json_push_kv_bool(o, "claim_verified_locally", e->claim_verified_locally) &&
+        json_push_kv_str(o, "header_service", mesh_obs_outcome_name(e->header_service));
+}
+
+static bool push_edge(struct json_value *arr, const struct mesh_obs_edge *e)
 {
     struct json_value o = {0};
     json_set_object(&o);
-    json_push_kv_str(&o, "peer_key_hex", e->peer_key_hex);
-    json_push_kv_str(&o, "peer_onion", e->peer_onion);
-    json_push_kv_bool(&o, "inbound", e->inbound);
-    json_push_kv_str(&o, "transport", mesh_obs_outcome_name(e->transport));
-    json_push_kv_str(&o, "stage", mesh_obs_stage_name(e->stage));
-    /* The elapsed time is ALWAYS published beside the budget that bounded
-     * it, on all four outcomes — so a reader with a different budget
-     * re-derives without re-measuring anything. */
-    json_push_kv_int(&o, "stage_elapsed_us", e->stage_elapsed_us);
-    json_push_kv_int(&o, "deadline_us", e->deadline_us);
-    json_push_kv_int(&o, "last_recv_age_us", e->last_recv_age_us);
-    json_push_kv_int(&o, "last_send_age_us", e->last_send_age_us);
-    json_push_kv_int(&o, "connected_age_us", e->connected_age_us);
-    json_push_kv_int(&o, "min_ping_us", e->min_ping_us);
-    json_push_kv_int(&o, "claimed_height", e->claimed_height);
-    json_push_kv_str(&o, "claimed_tip_hash_hex", e->claimed_tip_hash_hex);
-    json_push_kv_int(&o, "claim_age_us", e->claim_age_us);
-    json_push_kv_bool(&o, "claim_verified_locally", e->claim_verified_locally);
-    json_push_kv_str(&o, "header_service",
-                     mesh_obs_outcome_name(e->header_service));
-    json_push_back(arr, &o);
+    bool ok = push_bounded_string(&o, "peer_key_hex", e->peer_key_hex,
+                                  sizeof(e->peer_key_hex)) &&
+        push_bounded_string(&o, "peer_onion", e->peer_onion, sizeof(e->peer_onion)) &&
+        json_push_kv_bool(&o, "inbound", e->inbound) &&
+        json_push_kv_str(&o, "transport", mesh_obs_outcome_name(e->transport)) &&
+        json_push_kv_str(&o, "stage", mesh_obs_stage_name(e->stage)) &&
+        push_edge_sample(&o, e) &&
+        json_push_back(arr, &o);
     json_free(&o);
+    return ok;
+}
+
+static bool push_edges(struct json_value *doc, const struct mesh_observation *rec,
+                       int n)
+{
+    struct json_value edges = {0};
+    json_set_array(&edges);
+    bool ok = true;
+    for (int i = 0; i < n && ok; i++)
+        ok = push_edge(&edges, &rec->edges[i]);
+    if (ok) {
+        sort_rows(&edges);
+        ok = json_push_kv(doc, "edges", &edges);
+    }
+    json_free(&edges);
+    return ok;
+}
+
+static bool push_coverage(struct json_value *doc,
+                          const struct mesh_observation *rec, int n)
+{
+    struct json_value cov = {0};
+    json_set_object(&cov);
+    bool ok = json_push_kv_int(&cov, "edge_count", n) &&
+        json_push_kv_int(&cov, "edges_truncated", rec->edges_truncated) &&
+        json_push_kv_int(&cov, "rows_unreadable", rec->rows_unreadable) &&
+        json_push_kv(doc, "coverage", &cov);
+    json_free(&cov);
+    return ok;
+}
+
+static bool finish_document(struct json_value *out, struct json_value *doc,
+                            bool ok)
+{
+    if (!ok || json_write(doc, NULL, 0) > MESH_OBS_DOC_MAX) {
+        json_free(doc);
+        return false;
+    }
+    json_free(out);
+    *out = *doc;
+    return true;
 }
 
 bool mesh_observation_emit_json(const struct mesh_observation *rec,
                                 struct json_value *out)
 {
-    if (!rec || !out)
+    if (!rec || !out || rec->edge_count < 0 ||
+        rec->edge_count > MESH_OBS_EDGES_MAX)
         return false;
-    json_set_object(out);
-    json_push_kv_str(out, "schema", MESH_OBS_SCHEMA);
-    push_self(out, &rec->self);
 
-    struct json_value edges = {0};
-    json_set_array(&edges);
     int n = rec->edge_count;
-    if (n < 0)
-        n = 0;
-    if (n > MESH_OBS_EDGES_MAX)
-        n = MESH_OBS_EDGES_MAX;
-    for (int i = 0; i < n; i++)
-        push_edge(&edges, &rec->edges[i]);
-    json_push_kv(out, "edges", &edges);
-    json_free(&edges);
+    struct json_value doc = {0};
+    json_set_object(&doc);
+    bool ok = json_push_kv_str(&doc, "schema", MESH_OBS_SCHEMA) &&
+        push_self(&doc, &rec->self) &&
+        push_edges(&doc, rec, n) &&
+        push_coverage(&doc, rec, n);
+    return finish_document(out, &doc, ok);
+}
 
-    /* Coverage is part of the record, not an afterthought: a truncated or
-     * partly unreadable sample must never look like a complete one. */
-    struct json_value cov = {0};
-    json_set_object(&cov);
-    json_push_kv_int(&cov, "edge_count", n);
-    json_push_kv_int(&cov, "edges_truncated", rec->edges_truncated);
-    json_push_kv_int(&cov, "rows_unreadable", rec->rows_unreadable);
-    json_push_kv(out, "coverage", &cov);
-    json_free(&cov);
-    return true;
+static const char *freshness_name(enum mesh_obs_freshness freshness)
+{
+    switch (freshness) {
+    case MESH_OBS_FRESHNESS_FRESH: return "fresh";
+    case MESH_OBS_FRESHNESS_STALE: return "stale";
+    case MESH_OBS_FRESHNESS_FUTURE: return "future_skew";
+    case MESH_OBS_FRESHNESS_UNKNOWN_TIME: return "unknown_time";
+    case MESH_OBS_FRESHNESS_UNAVAILABLE: return "unavailable";
+    }
+    return "unavailable";
+}
+
+static bool compute_metrics_complete(const struct mesh_obs_self *s)
+{
+    return s->cores > 0 && s->ram_bytes > 0 && s->arch[0] &&
+        mesh_obs_platform_token_ok(s->arch) && cpu_idle_valid(s) &&
+        memory_available_valid(s);
+}
+
+static bool push_compute_metrics(struct json_value *row,
+                                 const struct mesh_obs_self *s,
+                                 enum mesh_obs_freshness freshness)
+{
+    bool available = freshness == MESH_OBS_FRESHNESS_FRESH &&
+        compute_metrics_complete(s);
+    return json_push_kv_str(row, "freshness", freshness_name(freshness)) &&
+        json_push_kv_bool(row, "stale", freshness == MESH_OBS_FRESHNESS_STALE) &&
+        json_push_kv_bool(row, "compute_metrics_available", available) &&
+        json_push_kv_int_or_null(row, "cores", available, s->cores) &&
+        json_push_kv_int_or_null(row, "ram_bytes", available, s->ram_bytes) &&
+        push_utilization(row, s, available);
+}
+
+bool mesh_observation_append_slot_json(struct json_value *records,
+    const struct mesh_obs_slot *slot, enum mesh_obs_freshness freshness)
+{
+    const struct mesh_obs_self *s = &slot->rec.self;
+    struct json_value row = {0};
+    json_set_object(&row);
+    bool ok = push_bounded_string(&row, "onion", slot->onion, sizeof(slot->onion)) &&
+        json_push_kv_str(&row, "fetch", mesh_obs_outcome_name(slot->fetch)) &&
+        json_push_kv_int(&row, "elapsed_us", slot->elapsed_us) &&
+        json_push_kv_int(&row, "deadline_us", slot->deadline_us) &&
+        json_push_kv_int(&row, "fetched_unix", slot->fetched_unix) &&
+        json_push_kv_bool(&row, "parsed", slot->parsed) &&
+        push_bounded_string(&row, "refusal", slot->refusal, sizeof(slot->refusal)) &&
+        json_push_kv_int(&row, "record_sampled_unix", s->sampled_unix) &&
+        push_bounded_string(&row, "record_os", s->os, sizeof(s->os)) &&
+        push_bounded_string(&row, "record_arch", s->arch, sizeof(s->arch)) &&
+        push_compute_metrics(&row, s, freshness) &&
+        json_push_back(records, &row);
+    json_free(&row);
+    return ok;
+}
+
+bool mesh_observation_compose_compute_json(const struct mesh_obs_slot *slots,
+    size_t n, int64_t freshness_secs, int64_t now_unix, struct json_value *out)
+{
+    if (!out || n > MESH_OBS_SLOTS_MAX + 1 || (n && !slots))
+        return false;
+    if (freshness_secs <= 0)
+        freshness_secs = MESH_OBS_FRESHNESS_SECS_DEFAULT;
+
+    struct json_value records = {0};
+    json_set_array(&records);
+    bool ok = true;
+    for (size_t i = 0; i < n && ok; i++) {
+        enum mesh_obs_freshness freshness =
+            mesh_observation_freshness(&slots[i], freshness_secs, now_unix);
+        ok = mesh_observation_append_slot_json(&records, &slots[i], freshness);
+    }
+
+    struct json_value doc = {0};
+    json_set_object(&doc);
+    if (ok) {
+        sort_rows(&records);
+        ok = json_push_kv_int(&doc, "evaluated_unix", now_unix) &&
+            json_push_kv_int(&doc, "freshness_secs", freshness_secs) &&
+            json_push_kv(&doc, "records", &records);
+    }
+    json_free(&records);
+    return finish_document(out, &doc, ok);
 }
 
 /* ── parse (UNTRUSTED input) ────────────────────────────────────────── */
@@ -305,6 +506,21 @@ static bool mo_refuse(struct mo_parse_ctx *c, const char *token)
     if (!c->reason)
         c->reason = token;
     return false;
+}
+
+/* Do not let a duplicate member hide the value used by another reader. */
+static bool mo_unique_field(struct mo_parse_ctx *c,
+                            const struct json_value *obj, const char *key)
+{
+    bool seen = false;
+    for (size_t i = 0; i < obj->num_children; i++) {
+        if (strcmp(obj->keys[i], key) != 0)
+            continue;
+        if (seen)
+            return mo_refuse(c, "duplicate_field");
+        seen = true;
+    }
+    return true;
 }
 
 static bool mo_hex_n(const char *s, size_t want)
@@ -651,7 +867,8 @@ static bool mo_parse_self_head(struct mo_parse_ctx *c,
         return false;   // raw-return-ok:refusal-named-in-reason-out
     if (!mo_take_platform(c, self, "os", dst->os))
         return false;   // raw-return-ok:refusal-named-in-reason-out
-    if (!mo_take_platform(c, self, "arch", dst->arch))
+    if (!mo_unique_field(c, self, "arch") ||
+        !mo_take_platform(c, self, "arch", dst->arch))
         return false;   // raw-return-ok:refusal-named-in-reason-out
     if (!mo_take_int(c, self, "tip_height", 0, "negative_height",
                      &dst->tip_height))
@@ -699,19 +916,56 @@ static bool mo_parse_self_chain(struct mo_parse_ctx *c,
     return true;
 }
 
+static bool mo_take_utilization(struct mo_parse_ctx *c,
+                                const struct json_value *cap, const char *key,
+                                int64_t max, bool *known, int64_t *out)
+{
+    if (!mo_unique_field(c, cap, key))
+        return false;   // raw-return-ok:refusal-named-in-reason-out
+    const struct json_value *v = json_get(cap, key);
+    if (!v || v->type == JSON_NULL)
+        return true;
+    if (v->type != JSON_INT)
+        return mo_refuse(c, "bad_field_type");
+    int64_t value = json_get_int(v);
+    if (value < 0 || value > max)
+        return mo_refuse(c, "integer_out_of_range");
+    *known = true;
+    *out = value;
+    return true;
+}
+
+static bool mo_parse_utilization(struct mo_parse_ctx *c,
+                                 const struct json_value *cap,
+                                 struct mesh_obs_self *dst)
+{
+    return mo_take_utilization(c, cap, "cpu_idle_milli", MO_CPU_IDLE_MAX,
+                               &dst->cpu_idle_known, &dst->cpu_idle_milli) &&
+        mo_take_utilization(c, cap, "memory_available_bytes",
+                            dst->ram_bytes > 0 ? dst->ram_bytes : INT64_MAX,
+                            &dst->memory_available_known,
+                            &dst->memory_available_bytes);
+}
+
 static bool mo_parse_capability(struct mo_parse_ctx *c,
                                 const struct json_value *self,
                                 struct mesh_obs_self *dst)
 {
     int64_t tmp = 0;
+    if (!mo_unique_field(c, self, "capability"))
+        return false;   // raw-return-ok:refusal-named-in-reason-out
     const struct json_value *cap = json_get(self, "capability");
     if (cap && cap->type != JSON_NULL) {
         if (cap->type != JSON_OBJ)
             return mo_refuse(c, "bad_field_type");
-        if (!mo_take_int(c, cap, "cores", 0, "negative_value", &tmp))
+        if (!mo_unique_field(c, cap, "cores") ||
+            !mo_take_int(c, cap, "cores", 0, "negative_value", &tmp))
             return false;   // raw-return-ok:refusal-named-in-reason-out
+        if (tmp > INT32_MAX)
+            return mo_refuse(c, "integer_out_of_range");
         dst->cores = (int32_t)tmp;
-        if (!mo_take_int(c, cap, "ram_bytes", 0, "negative_value",
+        if (!mo_unique_field(c, cap, "ram_bytes") ||
+            !mo_take_int(c, cap, "ram_bytes", 0, "negative_value",
                          &dst->ram_bytes))
             return false;   // raw-return-ok:refusal-named-in-reason-out
         if (!mo_take_bool(c, cap, "rotational_known", &dst->rotational_known))
@@ -729,10 +983,10 @@ static bool mo_parse_capability(struct mo_parse_ctx *c,
         if (!mo_take_str(c, cap, "hw_fingerprint", dst->hw_fingerprint,
                          sizeof(dst->hw_fingerprint)))
             return false;   // raw-return-ok:refusal-named-in-reason-out
-    } else {
-        dst->fsync_us = -1;
-        dst->pread_us = -1;
+        return mo_parse_utilization(c, cap, dst);
     }
+    dst->fsync_us = -1;
+    dst->pread_us = -1;
     return true;
 }
 
@@ -741,7 +995,8 @@ static bool mo_parse_self_sample(struct mo_parse_ctx *c,
                                  struct mesh_obs_self *dst)
 {
     bool b = false;
-    if (!mo_take_int(c, self, "sampled_unix", 0, "negative_value",
+    if (!mo_unique_field(c, self, "sampled_unix") ||
+        !mo_take_int(c, self, "sampled_unix", 0, "negative_value",
                      &dst->sampled_unix))
         return false;   // raw-return-ok:refusal-named-in-reason-out
     if (!mo_take_int(c, self, "sampled_monotonic_us", 0, "negative_value",
@@ -833,6 +1088,8 @@ static bool mo_open_root(struct mo_parse_ctx *c, const char *body, size_t len,
         return mo_refuse(c, "empty_body");
     if (len > MESH_OBS_DOC_MAX)
         return mo_refuse(c, "document_too_large");
+    if (!zutf8_validate_n(body, len))
+        return mo_refuse(c, "json_malformed");
 
     json_init(root);
     if (!json_read(root, body, len)) {
@@ -875,7 +1132,8 @@ bool mesh_observation_parse_json(const char *body, size_t len,
      * caller's struct is fixed-size and never grows. */
     struct mesh_observation staged;
     memset(&staged, 0, sizeof(staged));
-    bool okay = mo_parse_self(&ctx, &root, &staged.self) &&
+    bool okay = mo_unique_field(&ctx, &root, "self") &&
+                mo_parse_self(&ctx, &root, &staged.self) &&
                 mo_parse_edges(&ctx, &root, &staged) &&
                 mo_parse_coverage(&ctx, &root, &staged);
     json_free(&root);
