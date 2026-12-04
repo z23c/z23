@@ -220,7 +220,9 @@ static int bo_report_violations(FILE *out, const struct bo_pathset *found,
     if (rc)
         return rc;
     if (fprintf(out,
-               "\n  Delete it and include \"base/serialize_le.h\" instead:\n"
+               "\n  Replace the hand-written integer packing or unpacking "
+               "with the matching\n"
+               "  helper below, and include \"base/serialize_le.h\":\n"
                "    zcl_write_u16_le(p, v)  zcl_read_u16_le(p)\n"
                "    zcl_write_u32_le(p, v)  zcl_read_u32_le(p)\n"
                "    zcl_write_u64_le(p, v)  zcl_read_u64_le(p)\n"
@@ -233,7 +235,8 @@ static int bo_report_violations(FILE *out, const struct bo_pathset *found,
                "cores)\n"
                "  Unaligned addresses are fine — every access goes through "
                "memcpy.\n"
-               "  Adding a row to %s is NOT a fix; the list may only "
+               "  Fix the code rather than adding a row to %s.\n"
+               "  This baseline records existing exceptions and may only "
                "shrink.\n",
                baseline) < 0)
         return die("z23-lint: write failed\n", "");

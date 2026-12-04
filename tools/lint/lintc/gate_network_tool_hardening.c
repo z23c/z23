@@ -160,26 +160,26 @@ static bool nth_verdict(const char *elf_h, const char *elf_l,
     why[0] = 0;
     const char *type = nth_line(elf_h, "Type:");
     if (!type || !strstr(type, "DYN")) {
-        snprintf(why, why_cap, "not position-independent (ELF Type is not DYN)");
+        snprintf(why, why_cap, "not position-independent (ELF Type is not DYN); rebuild with -fPIE and -pie");
         return false;
     }
     if (!nth_line(elf_l, "GNU_RELRO")) {
-        snprintf(why, why_cap, "no GNU_RELRO segment");
+        snprintf(why, why_cap, "no GNU_RELRO segment; rebuild with -Wl,-z,relro to protect relocation data");
         return false;
     }
     if (!strstr(elf_d, "BIND_NOW") &&
         !(strstr(elf_d, "FLAGS_1") && strstr(elf_d, "NOW"))) {
-        snprintf(why, why_cap, "no BIND_NOW eager binding");
+        snprintf(why, why_cap, "no BIND_NOW eager binding; rebuild with -Wl,-z,now to resolve symbols at startup");
         return false;
     }
     const char *stack = nth_line(elf_l, "GNU_STACK");
     if (!stack) {
-        snprintf(why, why_cap, "no GNU_STACK segment");
+        snprintf(why, why_cap, "no GNU_STACK segment; rebuild with -Wl,-z,noexecstack to declare a non-executable stack");
         return false;
     }
     bool exec = nth_stack_is_exec(stack);
     if (exec) {
-        snprintf(why, why_cap, "executable GNU_STACK (flags include E)");
+        snprintf(why, why_cap, "executable GNU_STACK (flags include E); remove executable-stack requirements and rebuild with -Wl,-z,noexecstack");
         return false;
     }
     return true;

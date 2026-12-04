@@ -222,11 +222,12 @@ static int lf_lib_print(const struct lf_acc *a)
            "tools/scripts/lib_layering_baseline.txt\n\n", a->nhit);
     for (int i = 0; i < a->nhit; i++)
         printf("  %s\n", a->hit[i]);
-    fputs("\nFix options (this is a HARD gate — baselining is NOT an option):\n"
+    fputs("\nTo fix these includes, choose the option that fits your change.\n"
+          "These violations cannot be added to the baseline:\n"
           "  1. Delete the include if it's unused (the symbol may already "
           "come from elsewhere).\n"
-          "  2. Replace with a forward declaration (struct fwd + extern fn "
-          "decl).\n"
+          "  2. Replace the include with declarations of only the structs "
+          "and functions needed.\n"
           "  3. Move the symbol down into lib/ where it can be referenced "
           "cleanly.\n"
           "  4. For a config/ include: declare a port in lib/ and register "
@@ -253,7 +254,8 @@ static int lf_dom_print(const struct lf_acc *a)
           "  - one of the 12 allowed lib subsystems:\n"
           "      bloom chain coins consensus core crypto keys\n"
           "      primitives script support util validation\n"
-          "\nFix options (this is a HARD gate — there is no baseline):\n"
+          "\nTo fix these includes, choose the option that fits your change.\n"
+          "This check has no baseline for exceptions:\n"
           "  1. Delete the include if it's unused.\n"
           "  2. Move the needed symbol down into domain/ (or one of the 12 "
           "libs).\n"
