@@ -195,7 +195,7 @@ static bool universe_capture_vcs(
 {
     struct vcs_manifest manifest;
     if (!vcs_manifest_build(root, NULL, &manifest))
-        LOG_FAIL("codeindex.source_universe", "VCS manifest capture failed");
+        LOG_FAIL("codeindex.source_universe", "Cannot list the checkout files. Check that the source directory is readable and retry.");
     bool ok = vcs_manifest_tree_hash(&manifest, component->root);
     uint64_t bytes = 0;
     for (size_t i = 0; ok && i < manifest.count; i++) {
@@ -215,7 +215,7 @@ static bool universe_capture_vcs(
     }
     vcs_manifest_free(&manifest);
     if (!ok)
-        LOG_FAIL("codeindex.source_universe", "VCS manifest identity failed");
+        LOG_FAIL("codeindex.source_universe", "Cannot calculate the checkout fingerprint or total size. Check the source files and retry.");
     return true;
 }
 
@@ -225,7 +225,7 @@ static bool universe_capture_merkle(
     struct ci_merkle_cost cost;
     struct ci_merkle *merkle = ci_merkle_build_cold(root, &cost);
     if (!merkle)
-        LOG_FAIL("codeindex.source_universe", "cold code Merkle capture failed");
+        LOG_FAIL("codeindex.source_universe", "Cannot build a fresh source fingerprint. Check that the source files are readable and retry.");
     struct ci_merkle_node node;
     const bool ok = ci_merkle_root(merkle, &node);
     if (ok) {
@@ -239,7 +239,7 @@ static bool universe_capture_merkle(
     }
     ci_merkle_free(merkle);
     if (!ok)
-        LOG_FAIL("codeindex.source_universe", "cold code Merkle root failed");
+        LOG_FAIL("codeindex.source_universe", "Cannot read the fresh source fingerprint. Retry the source check.");
     return true;
 }
 
@@ -277,7 +277,7 @@ static bool universe_capture_census(
     struct science_corpus_report *report)
 {
     if (!science_corpus_measure(root, inventory_path, report))
-        LOG_FAIL("codeindex.source_universe", "science census failed");
+        LOG_FAIL("codeindex.source_universe", "Cannot measure the source files. Check the source directory and inventory path, then retry.");
     component->observed = true;
     component->byte_count_available = true;
     component->path_count = report->files_walked;

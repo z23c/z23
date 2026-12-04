@@ -49,13 +49,13 @@ bool ci_store_meta_get(struct ci_store *s, const char *k, void *buf,
     if (found) *found = false;
     if (outlen) *outlen = 0;
     if (!s || !k || !k[0])
-        LOG_FAIL("codeindex", "null arg to meta_get");
+        LOG_FAIL("codeindex", "Cannot read index metadata: provide an open index and a nonempty key.");
     pthread_mutex_lock(&s->lock);
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, "SELECT v FROM meta WHERE k=?",
                            -1, &stmt, NULL) != SQLITE_OK) {
         pthread_mutex_unlock(&s->lock);
-        LOG_FAIL("codeindex", "prepare meta_get");
+        LOG_FAIL("codeindex", "Cannot prepare the index metadata lookup. Check that the index database is readable.");
     }
     sqlite3_bind_text(stmt, 1, k, -1, SQLITE_TRANSIENT);
     bool ok = true;
@@ -67,7 +67,7 @@ bool ci_store_meta_get(struct ci_store *s, const char *k, void *buf,
     }
     sqlite3_finalize(stmt);
     pthread_mutex_unlock(&s->lock);
-    if (!ok) LOG_FAIL("codeindex", "step meta_get");
+    if (!ok) LOG_FAIL("codeindex", "Cannot read index metadata. Check the index database for read errors and retry.");
     return true;
 }
 

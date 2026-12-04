@@ -298,7 +298,7 @@ static bool merkle_snapshot_save_platform(const char *root, const struct ci_merk
 }
 static bool merkle_snapshot_forget_platform(const char *root)
 {
-    if (!root) LOG_FAIL("codeindex", "null root to merkle_forget");
+    if (!root) LOG_FAIL("codeindex", "Cannot clear the cached source fingerprint: provide the source directory.");
     return ci_merkle_snapshot_image_forget_windows(root, merkle_snapshot_name);
 }
 #else
@@ -426,14 +426,14 @@ static bool merkle_snapshot_save_platform(const char *root, const struct ci_merk
 
 static bool merkle_snapshot_forget_platform(const char *root)
 {
-    if (!root) LOG_FAIL("codeindex", "null root to merkle_forget");
+    if (!root) LOG_FAIL("codeindex", "Cannot clear the cached source fingerprint: provide the source directory.");
     int dirfd = merkle_open_dir(root, false);
     if (dirfd < 0) return true;
     int rc = unlinkat(dirfd, merkle_snapshot_name, 0);
     int saved = errno;
     close(dirfd);
     if (rc != 0 && saved != ENOENT)
-        LOG_FAIL("codeindex", "remove merkle snapshot failed: %s", strerror(saved));
+        LOG_FAIL("codeindex", "Cannot remove the cached source fingerprint. Check index directory permissions and retry: %s", strerror(saved));
     return true;
 }
 #endif
