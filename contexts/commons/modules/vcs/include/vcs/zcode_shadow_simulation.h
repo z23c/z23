@@ -16,6 +16,43 @@
     "zcl.zcode.shadow_protocol_report.v1"
 #define VCS_ZCODE_SHADOW_PROTOCOL_EPOCHS 4u
 
+#define ZCODE_SHADOW_SIMULATION_PQ_DOMAIN "z23.zcode.shadow_simulation.pq.v1"
+#define ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES 224u
+#define ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES 16448u
+
+struct zcode_shadow_simulation_pq {
+    uint8_t scenario_root[32], policy_root[32], outcome_root[32];
+    uint8_t simulator_pk[48];
+    uint64_t simulated_at_unix;
+    uint32_t step_count;
+    uint16_t divergence_bps, sim_flags;
+    char scenario_slug[64];
+};
+
+/* Fixed canonical wire: scenario/policy/outcome roots at 0/32/64, simulator
+ * key at 96, LE64 timestamp at 144, LE32 steps at 152, LE16 divergence and
+ * flags at 156/158, zero-padded slug at 160, signature at 224. SLH-DSA
+ * SHAKE-192s authenticates the 224-byte payload through the envelope domain
+ * above. Slugs contain 1..63 lowercase ASCII [a-z0-9._-] characters.
+ * Every supplied span must be accessible, stable, non-wrapping and pairwise
+ * disjoint (including read-only inputs and the full output capacity).
+ * Outputs remain unchanged on failure. A NULL verify pin accepts any signer;
+ * a supplied pin is exactly 48 bytes and is checked before cryptography.
+ * Authentication describes a simulation claim, not execution authority. */
+[[nodiscard]] bool zcode_shadow_simulation_pq_sign(
+    const struct zcode_shadow_simulation_pq *simulation,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len);
+[[nodiscard]] bool zcode_shadow_simulation_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_simulator_pk,
+    struct zcode_shadow_simulation_pq *out);
+[[nodiscard]] bool zcode_shadow_simulation_pq_matches_scenario(
+    const struct zcode_shadow_simulation_pq *simulation,
+    const uint8_t scenario_root[32], const uint8_t policy_root[32],
+    const char scenario_slug[64]);
+
 enum vcs_zcode_shadow_simulation_error {
     VCS_ZCODE_SHADOW_SIMULATION_OK = 0,
     VCS_ZCODE_SHADOW_SIMULATION_NULL,

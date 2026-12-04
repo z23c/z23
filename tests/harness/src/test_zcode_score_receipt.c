@@ -4,6 +4,9 @@
 #include "test/test_core.h"
 
 #include "base/hex.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "base/safe_alloc.h"
 #include "command/native_command.h"
 #include "crypto/ed25519.h"
@@ -4162,9 +4165,227 @@ static int test_shadow_protocol_contract(void)
     return failures;
 }
 
+static int test_shadow_simulation_pq_resigned(const uint8_t *wire,
+                                             const uint8_t sk[96])
+{
+    int failures = 0;
+    TEST("shadow simulation PQ: signed noncanonical claims fail closed") {
+        uint8_t changed[ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES];
+        struct zcode_shadow_simulation_pq decoded, unchanged;
+        memset(&unchanged, 0x5A, sizeof(unchanged)); decoded = unchanged;
+        const size_t bad_offsets[] = {152, 156, 160, 160, 179, 223, 160};
+        const uint8_t bad_values[] = {0, 0x11, 0, 'A', 1, 1, 'a'};
+        for (size_t i = 0; i < sizeof(bad_offsets)/sizeof(bad_offsets[0]); i++) {
+            memcpy(changed, wire, sizeof(changed));
+            if (i == 0) memset(changed + 152, 0, 4);
+            else if (i == 6) memset(changed + 160, 'a', 64);
+            else changed[bad_offsets[i]] = bad_values[i];
+            size_t signature_len = 0;
+            ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+                ZCODE_SHADOW_SIMULATION_PQ_DOMAIN, changed, 224, sk, 96,
+                changed + 224, ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES,
+                &signature_len));
+            ASSERT(!zcode_shadow_simulation_pq_verify(changed, sizeof(changed), NULL, &decoded));
+            ASSERT(memcmp(&decoded, &unchanged, sizeof(decoded)) == 0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Keep key material outside the assertion scope: ASSERT jumps to the cleanup
+ * label, so every exit, including a failed assertion, cleanses both keys. */
+static int test_shadow_simulation_pq(void)
+{
+    int failures = 0;
+    uint8_t seed[72] = {0}, sk[96] = {0}, other_sk[96] = {0}, damaged_sk[96] = {0};
+    uint8_t pk[48], other_pk[48];
+    union pq_span {
+        struct zcode_shadow_simulation_pq claim;
+        size_t length;
+        uint8_t bytes[ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES + 256u];
+    } spans[4], before[4];
+    TEST("shadow simulation PQ: canonical signed claim and hostile spans") {
+        for (size_t i = 0; i < sizeof(seed); i++) seed[i] = (uint8_t)(i + 1u);
+        ASSERT_EQ(zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+            seed, sizeof(seed), pk, sizeof(pk), sk, sizeof(sk)), ZCL_SLHDSA_OK);
+        seed[0] ^= 0x80;
+        ASSERT_EQ(zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+            seed, sizeof(seed), other_pk, sizeof(other_pk), other_sk,
+            sizeof(other_sk)), ZCL_SLHDSA_OK);
+        struct zcode_shadow_simulation_pq claim = {0}, decoded, unchanged;
+        memset(claim.scenario_root, 0x11, 32);
+        memset(claim.policy_root, 0x22, 32);
+        memset(claim.outcome_root, 0x33, 32);
+        memcpy(claim.simulator_pk, pk, sizeof(pk));
+        claim.simulated_at_unix = UINT64_C(0x0807060504030201);
+        claim.step_count = 0x04030201u;
+        claim.divergence_bps = 10000;
+        claim.sim_flags = UINT16_MAX;
+        memcpy(claim.scenario_slug, "scenario-1.test_ok", 19);
+        uint8_t wire[ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES + 1u];
+        uint8_t changed[sizeof(wire)], saved[sizeof(wire)];
+        size_t n = 77;
+        memset(wire, 0xA5, sizeof(wire));
+        ASSERT(zcode_shadow_simulation_pq_sign(&claim, sk, sizeof(sk),
+            wire, sizeof(wire), &n));
+        ASSERT_EQ(n, ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES);
+        ASSERT_EQ(wire[n], 0xA5);
+        ASSERT(memcmp(wire, claim.scenario_root, 32) == 0);
+        ASSERT(memcmp(wire + 32, claim.policy_root, 32) == 0);
+        ASSERT(memcmp(wire + 64, claim.outcome_root, 32) == 0);
+        ASSERT(memcmp(wire + 96, pk, 48) == 0);
+        for (size_t i = 0; i < 8; i++) ASSERT_EQ(wire[144 + i], i + 1u);
+        for (size_t i = 0; i < 4; i++) ASSERT_EQ(wire[152 + i], i + 1u);
+        ASSERT_EQ(wire[156], 0x10); ASSERT_EQ(wire[157], 0x27);
+        ASSERT_EQ(wire[158], 0xFF); ASSERT_EQ(wire[159], 0xFF);
+        ASSERT(memcmp(wire + 160, claim.scenario_slug, 64) == 0);
+        ASSERT(zcode_shadow_simulation_pq_verify(wire, n, pk, &decoded));
+        ASSERT(memcmp(&claim, &decoded, sizeof(claim)) == 0);
+        ASSERT(zcode_shadow_simulation_pq_verify(wire, n, NULL, &decoded));
+        ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_SIMULATION_PQ_DOMAIN, wire, 224, pk, 48,
+            wire + 224, ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES));
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.shadow_simulation.pq.v2", wire, 224, pk, 48,
+            wire + 224, ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES));
+        memset(&unchanged, 0x5A, sizeof(unchanged));
+        decoded = unchanged;
+        const size_t offsets[] = {0, 32, 64, 96, 144, 152, 156, 158, 160, 223, 224, 16447};
+        for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); i++) {
+            memcpy(changed, wire, sizeof(wire)); changed[offsets[i]] ^= 1;
+            ASSERT(!zcode_shadow_simulation_pq_verify(changed, n, pk, &decoded));
+            ASSERT(memcmp(&decoded, &unchanged, sizeof(decoded)) == 0);
+        }
+        ASSERT(!zcode_shadow_simulation_pq_verify(wire, n, other_pk, &decoded));
+        ASSERT(memcmp(&decoded, &unchanged, sizeof(decoded)) == 0);
+        /* Semantic rejection must survive a genuinely valid signature. */
+        ASSERT_EQ(test_shadow_simulation_pq_resigned(wire, sk), 0);
+        memcpy(saved, wire, sizeof(wire));
+#define PQ_SIGN_FAIL(c, k, kl, o, cap, len) do { \
+    ASSERT(!zcode_shadow_simulation_pq_sign(c, k, kl, o, cap, len)); \
+    ASSERT(memcmp(wire, saved, sizeof(wire)) == 0); ASSERT_EQ(n, 77); \
+} while (0)
+        n = 77;
+        PQ_SIGN_FAIL(NULL, sk, 96, wire, sizeof(wire), &n);
+        PQ_SIGN_FAIL(&claim, NULL, 96, wire, sizeof(wire), &n);
+        PQ_SIGN_FAIL(&claim, sk, 95, wire, sizeof(wire), &n);
+        PQ_SIGN_FAIL(&claim, sk, 97, wire, sizeof(wire), &n);
+        PQ_SIGN_FAIL(&claim, sk, 96, NULL, sizeof(wire), &n);
+        PQ_SIGN_FAIL(&claim, sk, 96, wire, 16447, &n);
+        PQ_SIGN_FAIL(&claim, sk, 96, wire, sizeof(wire), NULL);
+        PQ_SIGN_FAIL(&claim, other_sk, 96, wire, sizeof(wire), &n);
+        memcpy(damaged_sk, sk, sizeof(sk)); damaged_sk[0] ^= 1;
+        PQ_SIGN_FAIL(&claim, damaged_sk, 96, wire, sizeof(wire), &n);
+        struct zcode_shadow_simulation_pq invalid = claim;
+        invalid.step_count = 0;
+        PQ_SIGN_FAIL(&invalid, sk, 96, wire, sizeof(wire), &n);
+        invalid = claim; invalid.divergence_bps = 10001;
+        PQ_SIGN_FAIL(&invalid, sk, 96, wire, sizeof(wire), &n);
+        const char *bad_slugs[] = {"", "Upper", "bad/slug", "bad slug", "bad:slug"};
+        for (size_t i = 0; i < sizeof(bad_slugs)/sizeof(bad_slugs[0]); i++) {
+            invalid = claim; memset(invalid.scenario_slug, 0, 64);
+            memcpy(invalid.scenario_slug, bad_slugs[i], strlen(bad_slugs[i]));
+            PQ_SIGN_FAIL(&invalid, sk, 96, wire, sizeof(wire), &n);
+        }
+        invalid = claim; memset(invalid.scenario_slug, 'a', 64);
+        PQ_SIGN_FAIL(&invalid, sk, 96, wire, sizeof(wire), &n);
+        invalid = claim; invalid.scenario_slug[63] = 'a';
+        PQ_SIGN_FAIL(&invalid, sk, 96, wire, sizeof(wire), &n);
+#undef PQ_SIGN_FAIL
+        const size_t bad_lengths[] = {0, 223, 224, 16447, 16449, SIZE_MAX};
+        for (size_t i = 0; i < sizeof(bad_lengths)/sizeof(bad_lengths[0]); i++) {
+            ASSERT(!zcode_shadow_simulation_pq_verify(wire, bad_lengths[i], pk, &decoded));
+            ASSERT(memcmp(&decoded, &unchanged, sizeof(decoded)) == 0);
+        }
+        ASSERT(!zcode_shadow_simulation_pq_verify(NULL, 16448, pk, &decoded));
+        ASSERT(!zcode_shadow_simulation_pq_verify(wire, 16448, pk, NULL));
+        /* Each union supplies full accessible backing for every typed span.
+         * Pair every argument, including read/read aliases and output tails. */
+        for (size_t a = 0; a < 4; a++) for (size_t b = a + 1; b < 4; b++) {
+            memset(spans, 0x6B, sizeof(spans));
+            spans[0].claim = claim; memcpy(spans[1].bytes, sk, 96);
+            spans[3].length = 77;
+            memcpy(before, spans, sizeof(spans));
+            void *args[] = {&spans[0], &spans[1], &spans[2], &spans[3]};
+            args[b] = args[a];
+            ASSERT(!zcode_shadow_simulation_pq_sign(args[0], args[1], 96,
+                args[2], 16448, args[3]));
+            ASSERT(memcmp(spans, before, sizeof(spans)) == 0);
+        }
+        for (size_t a = 0; a < 3; a++) for (size_t b = a + 1; b < 3; b++) {
+            memset(spans, 0x6B, sizeof(spans));
+            memcpy(spans[0].bytes, wire, 16448); memcpy(spans[1].bytes, pk, 48);
+            memcpy(before, spans, sizeof(spans));
+            void *args[] = {&spans[0], &spans[1], &spans[2]}; args[b] = args[a];
+            ASSERT(!zcode_shadow_simulation_pq_verify(args[0], 16448, args[1], args[2]));
+            ASSERT(memcmp(spans, before, sizeof(spans)) == 0);
+        }
+        /* Overlap solely in unused output capacity must also fail. */
+        memset(spans, 0x6B, sizeof(spans));
+        memcpy(spans[0].bytes + 16448, sk, 96); memcpy(before, spans, sizeof(spans));
+        ASSERT(!zcode_shadow_simulation_pq_sign(&claim, spans[0].bytes + 16448,
+            96, spans[0].bytes, sizeof(spans[0].bytes), &n));
+        ASSERT(memcmp(spans, before, sizeof(spans)) == 0);
+        const uintptr_t near_end = UINTPTR_MAX - 7u;
+        ASSERT(!zcode_shadow_simulation_pq_sign((const void *)near_end, sk, 96,
+            wire, sizeof(wire), &n));
+        ASSERT(!zcode_shadow_simulation_pq_sign(&claim, (const void *)near_end, 96,
+            wire, sizeof(wire), &n));
+        ASSERT(!zcode_shadow_simulation_pq_sign(&claim, sk, 96,
+            (void *)near_end, sizeof(wire), &n));
+        ASSERT(!zcode_shadow_simulation_pq_sign(&claim, sk, 96,
+            wire, SIZE_MAX, &n));
+        ASSERT(!zcode_shadow_simulation_pq_sign(&claim, sk, 96,
+            wire, sizeof(wire), (void *)(UINTPTR_MAX - 1u)));
+        ASSERT(!zcode_shadow_simulation_pq_verify((const void *)near_end, 16448, pk, &decoded));
+        ASSERT(!zcode_shadow_simulation_pq_verify(wire, 16448, (const void *)near_end, &decoded));
+        ASSERT(!zcode_shadow_simulation_pq_verify(wire, 16448, pk, (void *)near_end));
+        uint8_t scenario[32], policy[32]; char slug[64];
+        memcpy(scenario, claim.scenario_root, 32); memcpy(policy, claim.policy_root, 32);
+        memcpy(slug, claim.scenario_slug, 64);
+        ASSERT(zcode_shadow_simulation_pq_matches_scenario(&claim, scenario, policy, slug));
+        scenario[0] ^= 1;
+        ASSERT(!zcode_shadow_simulation_pq_matches_scenario(&claim, scenario, policy, slug));
+        scenario[0] ^= 1; policy[0] ^= 1;
+        ASSERT(!zcode_shadow_simulation_pq_matches_scenario(&claim, scenario, policy, slug));
+        policy[0] ^= 1; slug[0] = 'x';
+        ASSERT(!zcode_shadow_simulation_pq_matches_scenario(&claim, scenario, policy, slug));
+        memcpy(slug, claim.scenario_slug, 64);
+        for (size_t a = 0; a < 4; a++) for (size_t b = a + 1; b < 4; b++) {
+            memset(spans, 0, sizeof(spans)); spans[0].claim = claim;
+            memcpy(spans[1].bytes, scenario, 32); memcpy(spans[2].bytes, policy, 32);
+            memcpy(spans[3].bytes, slug, 64); memcpy(before, spans, sizeof(spans));
+            void *args[] = {&spans[0], &spans[1], &spans[2], &spans[3]}; args[b] = args[a];
+            ASSERT(!zcode_shadow_simulation_pq_matches_scenario(args[0], args[1], args[2], args[3]));
+            ASSERT(memcmp(spans, before, sizeof(spans)) == 0);
+        }
+        for (size_t a = 0; a < 4; a++) {
+            const void *args[] = {&claim, scenario, policy, slug}; args[a] = NULL;
+            ASSERT(!zcode_shadow_simulation_pq_matches_scenario(args[0], args[1], args[2], args[3]));
+            args[a] = (const void *)near_end;
+            ASSERT(!zcode_shadow_simulation_pq_matches_scenario(args[0], args[1], args[2], args[3]));
+        }
+        claim.simulated_at_unix = UINT64_MAX; claim.step_count = UINT32_MAX;
+        memset(claim.scenario_slug, 'z', 63); claim.scenario_slug[63] = 0;
+        ASSERT(zcode_shadow_simulation_pq_sign(&claim, sk, 96, wire, 16448, &n));
+        ASSERT_EQ(n, 16448);
+        ASSERT(zcode_shadow_simulation_pq_verify(wire, n, pk, &decoded));
+        ASSERT(memcmp(&claim, &decoded, sizeof(claim)) == 0);
+        PASS();
+    } _test_next:;
+    memory_cleanse(seed, sizeof(seed));
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(other_sk, sizeof(other_sk));
+    memory_cleanse(damaged_sk, sizeof(damaged_sk));
+    memory_cleanse(spans, sizeof(spans));
+    memory_cleanse(before, sizeof(before));
+    return failures;
+}
+
 static int test_zcode_score_receipt_platform_arm(void)
 {
-    int failures = test_score_happy_path();
+    int failures = test_score_happy_path() + test_shadow_simulation_pq();
     printf("=== zcode_score_receipt: %d failures ===\n", failures);
     return failures;
 }

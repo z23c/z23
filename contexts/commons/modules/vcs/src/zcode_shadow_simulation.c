@@ -7,6 +7,7 @@
 #include "base/safe_alloc.h"
 #include "codec/cursor.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_release.h"
 #include "vcs/vcs_object.h"
@@ -17,6 +18,154 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+struct shadow_pq_span {
+    const void *data;
+    size_t size;
+};
+
+static bool shadow_pq_spans_valid(const struct shadow_pq_span *spans,
+                                  size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)spans[i].data;
+        if (!spans[i].data || spans[i].size > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)spans[j].data;
+            if (a < b + spans[j].size && b < a + spans[i].size)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool shadow_pq_slug_valid(const char slug[64])
+{
+    bool ended = false;
+    if (!slug[0]) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        unsigned char c = (unsigned char)slug[i];
+        if (!c) ended = true;
+        else if (ended || !((c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return ended;
+}
+
+static bool shadow_pq_valid(const struct zcode_shadow_simulation_pq *s)
+{
+    return s->step_count > 0 && s->divergence_bps <= 10000 &&
+        shadow_pq_slug_valid(s->scenario_slug);
+}
+
+static bool shadow_pq_encode(const struct zcode_shadow_simulation_pq *s,
+                             uint8_t payload[224])
+{
+    struct zcl_codec_writer w;
+    size_t n = 0;
+    zcl_codec_writer_init(&w, payload, 224);
+    return zcl_codec_write_bytes(&w, s->scenario_root, 32) &&
+        zcl_codec_write_bytes(&w, s->policy_root, 32) &&
+        zcl_codec_write_bytes(&w, s->outcome_root, 32) &&
+        zcl_codec_write_bytes(&w, s->simulator_pk, 48) &&
+        zcl_codec_write_u64le(&w, s->simulated_at_unix) &&
+        zcl_codec_write_u32le(&w, s->step_count) &&
+        zcl_codec_write_u16le(&w, s->divergence_bps) &&
+        zcl_codec_write_u16le(&w, s->sim_flags) &&
+        zcl_codec_write_bytes(&w, s->scenario_slug, 64) &&
+        zcl_codec_writer_finish(&w, &n) && n == 224;
+}
+
+static bool shadow_pq_decode(const uint8_t payload[224],
+                             struct zcode_shadow_simulation_pq *s)
+{
+    struct zcl_codec_reader r;
+    zcl_codec_reader_init(&r, payload, 224);
+    return zcl_codec_read_bytes(&r, s->scenario_root, 32) &&
+        zcl_codec_read_bytes(&r, s->policy_root, 32) &&
+        zcl_codec_read_bytes(&r, s->outcome_root, 32) &&
+        zcl_codec_read_bytes(&r, s->simulator_pk, 48) &&
+        zcl_codec_read_u64le(&r, &s->simulated_at_unix) &&
+        zcl_codec_read_u32le(&r, &s->step_count) &&
+        zcl_codec_read_u16le(&r, &s->divergence_bps) &&
+        zcl_codec_read_u16le(&r, &s->sim_flags) &&
+        zcl_codec_read_bytes(&r, s->scenario_slug, 64) &&
+        zcl_codec_reader_finish(&r) && shadow_pq_valid(s);
+}
+
+bool zcode_shadow_simulation_pq_sign(
+    const struct zcode_shadow_simulation_pq *s,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    const struct shadow_pq_span spans[] = {
+        {s, sizeof(*s)}, {sk, sk_len}, {out, out_cap},
+        {out_len, sizeof(*out_len)},
+    };
+    if (sk_len != 96 || out_cap < ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES ||
+        !shadow_pq_spans_valid(spans, sizeof(spans) / sizeof(spans[0])) ||
+        !shadow_pq_valid(s) || memcmp(sk + 48, s->simulator_pk, 48))
+        return false;
+    uint8_t wire[ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES];
+    size_t signature_len = 0;
+    if (!shadow_pq_encode(s, wire) ||
+        !zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_SIMULATION_PQ_DOMAIN, wire,
+            ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES, sk, sk_len,
+            wire + ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES,
+            ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES, &signature_len) ||
+        signature_len != ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_SIMULATION_PQ_DOMAIN, wire,
+            ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES, s->simulator_pk, 48,
+            wire + ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES, signature_len))
+        return false;
+    memcpy(out, wire, sizeof(wire));
+    *out_len = sizeof(wire);
+    return true;
+}
+
+bool zcode_shadow_simulation_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_simulator_pk,
+    struct zcode_shadow_simulation_pq *out)
+{
+    const struct shadow_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof(*out)},
+        {expected_simulator_pk, 48},
+    };
+    size_t count = expected_simulator_pk ? 3 : 2;
+    if (wire_len != ZCODE_SHADOW_SIMULATION_PQ_WIRE_BYTES ||
+        !shadow_pq_spans_valid(spans, count)) return false;
+    struct zcode_shadow_simulation_pq s = {0};
+    if (!shadow_pq_decode(wire, &s) ||
+        (expected_simulator_pk && memcmp(expected_simulator_pk,
+                                        s.simulator_pk, 48)) ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_SHADOW_SIMULATION_PQ_DOMAIN, wire,
+            ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES, s.simulator_pk, 48,
+            wire + ZCODE_SHADOW_SIMULATION_PQ_PAYLOAD_BYTES,
+            ZCODE_SHADOW_SIMULATION_PQ_SIGNATURE_BYTES)) return false;
+    *out = s;
+    return true;
+}
+
+bool zcode_shadow_simulation_pq_matches_scenario(
+    const struct zcode_shadow_simulation_pq *s,
+    const uint8_t scenario_root[32], const uint8_t policy_root[32],
+    const char scenario_slug[64])
+{
+    const struct shadow_pq_span spans[] = {
+        {s, sizeof(*s)}, {scenario_root, 32}, {policy_root, 32},
+        {scenario_slug, 64},
+    };
+    return shadow_pq_spans_valid(spans, sizeof(spans) / sizeof(spans[0])) &&
+        shadow_pq_valid(s) && shadow_pq_slug_valid(scenario_slug) &&
+        !memcmp(s->scenario_root, scenario_root, 32) &&
+        !memcmp(s->policy_root, policy_root, 32) &&
+        !memcmp(s->scenario_slug, scenario_slug, 64);
+}
 
 struct shadow_fixture_callbacks {
     const struct vcs_zcode_commons_projection *projection;
