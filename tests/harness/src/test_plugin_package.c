@@ -14,6 +14,9 @@
 #include "plugin/plugin_hostcall.h"
 #include "vcs/package_checkout.h"
 #include "vcs/package_public_shape.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -835,6 +838,159 @@ static int pp_refusal_switch(void)
     return failures;
 }
 
+/* S466 receipt regressions: also runnable in the bounded standalone smoke. */
+static bool pp_pq_random(void *context, uint8_t *out, size_t len)
+{
+    uint8_t *counter = context;
+    for (size_t i = 0; i < len; ++i) out[i] = (*counter)++;
+    return true;
+}
+
+static void pp_pq_invalidate(struct vcs_package_checkout_pq *receipt, unsigned kind)
+{
+    switch (kind) {
+    case 0: receipt->file_count = 0; break;
+    case 1: receipt->total_bytes = 0; break;
+    case 2: receipt->package_name[0] = 0; break;
+    case 3: receipt->package_name[0] = 'A'; break;
+    case 4: memset(receipt->package_name, 'a', 64); break;
+    default: receipt->package_name[63] = 'x'; break;
+    }
+}
+
+static int pp_pq_receipts(void)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0}, pk[48], seed = 0;
+    uint8_t wire[VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES], second[sizeof(wire)];
+    struct vcs_package_checkout_pq r = {
+        .package_root = {1}, .tree_root = {2}, .manifest_root = {3},
+        .checked_out_at_unix = UINT64_C(0x0123456789abcdef),
+        .file_count = UINT32_C(0x12345678),
+        .total_bytes = UINT64_C(0xfedcba9876543210),
+        .checkout_flags = UINT32_C(0x87654321),
+        .package_name = "demo/pkg-1.0_a"
+    }, got, bad;
+    /* Full-sized, aligned buffers even for deliberately aliased key arguments. */
+    union pp_pq_buffer {
+        struct vcs_package_checkout_pq receipt;
+        size_t length;
+        uint8_t bytes[VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES + 512u];
+    } slots[4];
+    size_t len = 0;
+    TEST("package checkout: SHAKE-192s receipts bind fields and reject hostile buffers") {
+        ASSERT(zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, pp_pq_random, &seed,
+                                 pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK);
+        memcpy(r.client_pk, pk, sizeof(pk));
+        ASSERT(vcs_package_checkout_pq_sign(&r, sk, wire, sizeof(wire), &len));
+        ASSERT(len == sizeof(wire));
+        const uint8_t integers[] = {
+            0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+            0x78, 0x56, 0x34, 0x12,
+            0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+            0x21, 0x43, 0x65, 0x87
+        };
+        ASSERT(memcmp(wire + 144, integers, sizeof(integers)) == 0);
+        ASSERT(vcs_package_checkout_pq_verify(wire, len, pk, &got));
+        ASSERT(vcs_package_checkout_pq_verify(wire, len, NULL, &got));
+        ASSERT(got.checked_out_at_unix == r.checked_out_at_unix);
+        ASSERT(got.checkout_flags == r.checkout_flags);
+        ASSERT(strcmp(got.package_name, r.package_name) == 0);
+        ASSERT(vcs_package_checkout_pq_matches_tree(&got, r.package_root,
+            r.tree_root, r.manifest_root, r.file_count, r.total_bytes));
+        ASSERT(!vcs_package_checkout_pq_matches_tree(&got, r.tree_root,
+            r.package_root, r.manifest_root, r.file_count, r.total_bytes));
+        ASSERT(!vcs_package_checkout_pq_matches_tree(&got, r.package_root,
+            r.tree_root, r.manifest_root, 0, r.total_bytes));
+        ASSERT(!vcs_package_checkout_pq_matches_tree(&got, r.package_root,
+            r.tree_root, r.manifest_root, r.file_count, 0));
+        ASSERT(vcs_package_checkout_pq_sign(&r, sk, second, sizeof(second), &len));
+        ASSERT(memcmp(wire, second, sizeof(wire)) == 0);
+        const size_t offsets[] = {0, 32, 64, 96, 144, 152, 156, 164, 168,
+                                  231, 232, sizeof(wire) - 1};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            second[offsets[i]] ^= 1;
+            memset(&got, 0x5a, sizeof(got));
+            bad = got;
+            ASSERT(!vcs_package_checkout_pq_verify(second, len, NULL, &got));
+            ASSERT(memcmp(&got, &bad, sizeof(got)) == 0);
+            second[offsets[i]] ^= 1;
+        }
+        pk[0] ^= 1;
+        ASSERT(!vcs_package_checkout_pq_verify(wire, len, pk, &got));
+        pk[0] ^= 1;
+        ASSERT(!vcs_package_checkout_pq_verify(wire, len - 1, NULL, &got));
+        ASSERT(!vcs_package_checkout_pq_verify(wire, len + 1, NULL, &got));
+        ASSERT(!vcs_package_checkout_pq_verify(NULL, len, NULL, &got));
+        ASSERT(!vcs_package_checkout_pq_verify(wire, len, NULL, NULL));
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.commons.package_checkout.pq.v2", wire,
+            VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES, pk, 48,
+            wire + VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+            VCS_PACKAGE_CHECKOUT_PQ_SIGNATURE_BYTES));
+        for (unsigned i = 0; i < 6; ++i) {
+            bad = r;
+            pp_pq_invalidate(&bad, i);
+            len = 123;
+            ASSERT(!vcs_package_checkout_pq_sign(&bad, sk, second, sizeof(second), &len));
+            ASSERT(len == 123 && memcmp(second, wire, sizeof(wire)) == 0);
+        }
+        bad = r;
+        bad.client_pk[0] ^= 1;
+        ASSERT(!vcs_package_checkout_pq_sign(&bad, sk, second, sizeof(second), &len));
+        ASSERT(len == 123 && memcmp(second, wire, sizeof(wire)) == 0);
+        ASSERT(!vcs_package_checkout_pq_sign(&r, sk, second, sizeof(second) - 1, &len));
+        ASSERT(!vcs_package_checkout_pq_sign(NULL, sk, second, sizeof(second), &len));
+        ASSERT(!vcs_package_checkout_pq_sign(&r, NULL, second, sizeof(second), &len));
+        ASSERT(!vcs_package_checkout_pq_sign(&r, sk, NULL, sizeof(second), &len));
+        ASSERT(!vcs_package_checkout_pq_sign(&r, sk, second, sizeof(second), NULL));
+        /* Each unordered pair, in both address orders, across all arguments. */
+        for (size_t i = 0; i < 4; ++i) {
+            for (size_t j = i + 1; j < 4; ++j) {
+                void *p[4] = {&slots[0], &slots[1], &slots[2], &slots[3]};
+                p[j] = p[i];
+                ASSERT(!vcs_package_checkout_pq_sign(p[0], p[1], p[2],
+                                                     sizeof(wire), p[3]));
+                p[j] = &slots[j]; p[i] = p[j];
+                ASSERT(!vcs_package_checkout_pq_sign(p[0], p[1], p[2],
+                                                     sizeof(wire), p[3]));
+            }
+        }
+        /* Overlap only the unused capacity tail: still forbidden. */
+        ASSERT(!vcs_package_checkout_pq_sign(
+            (const void *)(slots[0].bytes + sizeof(wire)), sk, slots[0].bytes,
+            sizeof(slots[0].bytes), &len));
+        ASSERT(!vcs_package_checkout_pq_sign(&r, sk, slots[0].bytes,
+            sizeof(slots[0].bytes), (void *)(slots[0].bytes + sizeof(wire))));
+        for (size_t i = 0; i < 3; ++i) {
+            for (size_t j = i + 1; j < 3; ++j) {
+                void *p[3] = {&slots[0], &slots[1], &slots[2]};
+                p[j] = p[i];
+                ASSERT(!vcs_package_checkout_pq_verify(p[0], sizeof(wire), p[2], p[1]));
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            void *p[4] = {&r, sk, second, &len};
+            p[i] = (void *)(UINTPTR_MAX - 7u);
+            ASSERT(!vcs_package_checkout_pq_sign(p[0], p[1], p[2], sizeof(wire), p[3]));
+        }
+        ASSERT(!vcs_package_checkout_pq_sign(&r, sk, second, SIZE_MAX, &len));
+        for (size_t i = 0; i < 3; ++i) {
+            void *p[3] = {wire, &got, pk};
+            p[i] = (void *)(UINTPTR_MAX - 7u);
+            ASSERT(!vcs_package_checkout_pq_verify(p[0], sizeof(wire), p[2], p[1]));
+        }
+        ASSERT(!vcs_package_checkout_pq_matches_tree(&r, r.package_root,
+            r.tree_root, r.manifest_root, r.file_count, r.total_bytes));
+        ASSERT(!vcs_package_checkout_pq_matches_tree(NULL, r.package_root,
+            r.tree_root, r.manifest_root, r.file_count, r.total_bytes));
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+/* End S466 receipt regressions. */
+
 int test_plugin_package(void)
 {
     struct pp_fixture fixture = {0};
@@ -851,6 +1007,7 @@ int test_plugin_package(void)
     failures += pp_refusal_wrong_pin();
     failures += pp_refusal_transit();
     failures += pp_refusal_switch();
+    failures += pp_pq_receipts();
 #if defined(__linux__)
     failures += pp_runtime_journey();
     failures += pp_attested_host_journey();

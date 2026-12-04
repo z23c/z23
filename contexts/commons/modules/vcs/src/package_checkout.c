@@ -346,3 +346,143 @@ enum vcs_package_checkout_result vcs_package_checkout(
 }
 
 #endif
+
+/* Portable receipt code is independent of filesystem checkout support. */
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+
+struct checkout_pq_range {
+    const void *ptr;
+    size_t len;
+};
+
+/* Check endpoints before dereferencing anything, including output lengths. */
+static bool checkout_pq_ranges(const struct checkout_pq_range *ranges, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        uintptr_t a = (uintptr_t)ranges[i].ptr;
+        if (!a || ranges[i].len > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)ranges[j].ptr;
+            if (a < b + ranges[j].len && b < a + ranges[i].len)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool checkout_pq_name_byte(unsigned char c)
+{
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    return c == '.' || c == '_' || c == '/' || c == '-';
+}
+
+static bool checkout_pq_valid(const struct vcs_package_checkout_pq *r)
+{
+    if (!r->file_count || !r->total_bytes || !r->package_name[0]) return false;
+    size_t i = 0;
+    while (i < sizeof(r->package_name) && r->package_name[i]) {
+        if (!checkout_pq_name_byte((unsigned char)r->package_name[i])) return false;
+        ++i;
+    }
+    if (i == sizeof(r->package_name)) return false;
+    for (; i < sizeof(r->package_name); ++i)
+        if (r->package_name[i]) return false;
+    return true;
+}
+
+static void checkout_pq_encode(const struct vcs_package_checkout_pq *r,
+                               uint8_t wire[VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES])
+{
+    memcpy(wire, r->package_root, 32);
+    memcpy(wire + 32, r->tree_root, 32);
+    memcpy(wire + 64, r->manifest_root, 32);
+    memcpy(wire + 96, r->client_pk, 48);
+    zcl_write_u64_le(wire + 144, r->checked_out_at_unix);
+    zcl_write_u32_le(wire + 152, r->file_count);
+    zcl_write_u64_le(wire + 156, r->total_bytes);
+    zcl_write_u32_le(wire + 164, r->checkout_flags);
+    memcpy(wire + 168, r->package_name, 64);
+}
+
+static void checkout_pq_decode(const uint8_t *wire,
+                               struct vcs_package_checkout_pq *r)
+{
+    memcpy(r->package_root, wire, 32);
+    memcpy(r->tree_root, wire + 32, 32);
+    memcpy(r->manifest_root, wire + 64, 32);
+    memcpy(r->client_pk, wire + 96, 48);
+    r->checked_out_at_unix = zcl_read_u64_le(wire + 144);
+    r->file_count = zcl_read_u32_le(wire + 152);
+    r->total_bytes = zcl_read_u64_le(wire + 156);
+    r->checkout_flags = zcl_read_u32_le(wire + 164);
+    memcpy(r->package_name, wire + 168, 64);
+}
+
+bool vcs_package_checkout_pq_sign(const struct vcs_package_checkout_pq *receipt,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct checkout_pq_range ranges[] = {
+        {receipt, sizeof(*receipt)}, {sk, 96}, {out, out_cap},
+        {out_len, sizeof(*out_len)}
+    };
+    if (!checkout_pq_ranges(ranges, 4) ||
+        out_cap < VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES) return false;
+    if (!checkout_pq_valid(receipt)) return false;
+    uint8_t wire[VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES] = {0};
+    checkout_pq_encode(receipt, wire);
+    size_t sig_len = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_PACKAGE_CHECKOUT_PQ_DOMAIN, wire, VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+        sk, 96, wire + VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+        VCS_PACKAGE_CHECKOUT_PQ_SIGNATURE_BYTES, &sig_len);
+    if (ok) ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_PACKAGE_CHECKOUT_PQ_DOMAIN, wire, VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+        receipt->client_pk, 48, wire + VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+        sig_len);
+    if (ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return ok;
+}
+
+bool vcs_package_checkout_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t client_pin[48], struct vcs_package_checkout_pq *out)
+{
+    const struct checkout_pq_range ranges[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {client_pin, 48}
+    };
+    if (!checkout_pq_ranges(ranges, client_pin ? 3u : 2u) ||
+        wire_len != VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES) return false;
+    struct vcs_package_checkout_pq receipt = {0};
+    checkout_pq_decode(wire, &receipt);
+    if (!checkout_pq_valid(&receipt)) return false;
+    if (client_pin && memcmp(client_pin, receipt.client_pk, 48)) return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_PACKAGE_CHECKOUT_PQ_DOMAIN, wire, VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+        receipt.client_pk, 48, wire + VCS_PACKAGE_CHECKOUT_PQ_PAYLOAD_BYTES,
+        VCS_PACKAGE_CHECKOUT_PQ_SIGNATURE_BYTES)) return false;
+    *out = receipt;
+    return true;
+}
+
+bool vcs_package_checkout_pq_matches_tree(
+    const struct vcs_package_checkout_pq *receipt,
+    const uint8_t package_root[32], const uint8_t tree_root[32],
+    const uint8_t manifest_root[32], uint32_t file_count, uint64_t total_bytes)
+{
+    const struct checkout_pq_range ranges[] = {
+        {receipt, sizeof(*receipt)}, {package_root, 32},
+        {tree_root, 32}, {manifest_root, 32}
+    };
+    if (!checkout_pq_ranges(ranges, 4)) return false;
+    return checkout_pq_valid(receipt) && receipt->file_count == file_count &&
+        receipt->total_bytes == total_bytes &&
+        memcmp(receipt->package_root, package_root, 32) == 0 &&
+        memcmp(receipt->tree_root, tree_root, 32) == 0 &&
+        memcmp(receipt->manifest_root, manifest_root, 32) == 0;
+}
