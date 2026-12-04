@@ -66,7 +66,7 @@ static bool boot_p2p_explicit_listener(struct net_manager *manager,
              * release an fd on POSIX, so retrying it can close a reused fd.
              * The boot caller exits before starting P2P accept threads;
              * library callers must perform normal manager teardown. */
-            fprintf(stderr, "P2P explicit IPv6 listener lacks verified IPV6_V6ONLY\n");
+            fprintf(stderr, "Cannot confirm that the selected IPv6 address accepts only IPv6 connections. Startup will stop to keep your network settings safe; try an IPv4 address with -bind=.\n");
             return false;
         }
     }

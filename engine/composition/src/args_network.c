@@ -42,12 +42,12 @@ int args_network_begin(struct app_context *ctx)
         return unsupported_testnet_profile();
     /* At capacity later argv or config keys may have been silently omitted. */
     if (g_nargs >= MAX_ARGS) {
-        fprintf(stderr, "Argument table is full; network identity is ambiguous\n");
+        fprintf(stderr, "Too many settings to safely choose a network. Remove unused command-line or configuration settings and try again.\n");
         return 1;
     }
     if (!network_config_one("-testnet", "-notestnet", &ctx->testnet) ||
         !network_config_one("-regtest", "-noregtest", &ctx->regtest)) {
-        fprintf(stderr, "Invalid testnet or regtest selector in configuration\n");
+        fprintf(stderr, "Cannot read the test network settings. Check -testnet, -notestnet, -regtest and -noregtest in your configuration; use 0 for off or 1 for on.\n");
         return 1;
     }
     return 0;

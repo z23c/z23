@@ -68,7 +68,7 @@ void boot_error_report(enum boot_error_level level, const char *code,
     const char *tag = level == BOOT_ERROR_WARN ? "WARN" : "FATAL";
     const char *safe_code = text_or_fallback(code, "BOOT_UNSPECIFIED");
     const char *safe_phase = text_or_fallback(phase, "boot");
-    const char *safe_msg = text_or_fallback(message, "(no message supplied)");
+    const char *safe_msg = text_or_fallback(message, "No explanation is available for this startup problem. Include the code and details below when asking for help.");
 
     char evidence[512];
     evidence[0] = '\0';
