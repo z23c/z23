@@ -45,7 +45,8 @@ static bool body_fetch_skipped_invalid(sqlite3 *db, int height, bool *out)
             "FROM body_fetch_log WHERE height = ?",
             -1, &st, NULL) != SQLITE_OK) {
         LOG_WARN("stage_repair",
-                 "[stage_repair] body_fetch row prepare failed: %s",
+                 "[stage_repair] Cannot prepare the block download record lookup; "
+                 "check the database error before retrying repair: %s",
                  sqlite3_errmsg(db));
         return false;
     }
@@ -61,7 +62,8 @@ static bool body_fetch_skipped_invalid(sqlite3 *db, int height, bool *out)
                                 "header_validation_failed") == 0;
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("stage_repair",
-                 "[stage_repair] body_fetch row step failed rc=%d: %s",
+                 "[stage_repair] Cannot read the block download record; "
+                 "check the database error before retrying repair rc=%d: %s",
                  rc, sqlite3_errmsg(db));
         sqlite3_finalize(st);
         return false;

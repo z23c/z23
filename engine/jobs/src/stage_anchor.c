@@ -115,7 +115,8 @@ static bool frontier_log_table_exists(sqlite3 *db, const char *log_table,
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
             -1, &st, NULL) != SQLITE_OK)
         LOG_FAIL("stage_anchor",
-                 "frontier cap: table probe prepare failed table=%s: %s",
+                 "Cannot prepare the stage log table lookup; check the database "
+                 "error before retrying sync progress alignment table=%s: %s",
                  log_table, sqlite3_errmsg(db));
     sqlite3_bind_text(st, 1, log_table, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
@@ -124,7 +125,8 @@ static bool frontier_log_table_exists(sqlite3 *db, const char *log_table,
         *exists = true;
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("stage_anchor",
-                 "frontier cap: table probe step failed table=%s: %s",
+                 "Cannot check whether the stage log table exists; check the "
+                 "database error before retrying sync progress alignment table=%s: %s",
                  log_table, sqlite3_errmsg(db));
         ok = false;
     }

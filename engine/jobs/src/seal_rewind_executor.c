@@ -114,7 +114,9 @@ static bool seal_rewind_begin(sqlite3 *db, struct seal_rewind_result *out)
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &err) == SQLITE_OK)
         return true;
     LOG_WARN_IN("seal_rewind_to_nearest", "seal_rewind",
-                "[seal_rewind] BEGIN failed: %s", err ? err : "(no message)");
+                "[seal_rewind] BEGIN failed; recovery could not start a database "
+                "transaction. Check the database error before retrying: %s",
+                err ? err : "(no message)");
     if (err) sqlite3_free(err);
     progress_store_tx_unlock();
     seal_rewind_store_error(out);
@@ -184,7 +186,9 @@ static bool seal_rewind_reset_and_commit(sqlite3 *db, int32_t G, int32_t F,
                     "[seal_rewind] reset writes failed at G=%d — rolling back", G);
     } else {
         LOG_WARN_IN("seal_rewind_to_nearest", "seal_rewind",
-                    "[seal_rewind] COMMIT failed: %s", err ? err : "(no message)");
+                    "[seal_rewind] COMMIT failed; recovery could not save its "
+                    "changes and will attempt rollback. Check the database "
+                    "error before retrying: %s", err ? err : "(no message)");
         if (err) sqlite3_free(err);
     }
     seal_rewind_abort_txn(db);
