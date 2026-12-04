@@ -32,6 +32,7 @@
 #include "rpc/httpserver.h"
 #include "rpc/server.h"
 #include "platform/socket_compat.h"
+#include "../../../engine/modules/rpc/src/httpserver_transport.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1125,6 +1126,60 @@ static bool rfs_case_fast_lane_header_nul(void)
 }
 #endif
 
+/* S674 transport regressions: also runnable without the admission queue. */
+static bool rfs_transport_line_bounds(void)
+{
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return false;
+    struct rpc_conn conn = { .fd = sv[0], .ssl = NULL };
+    char line[8] = "guard";
+    bool ok = !read_line(&conn, line, 0);
+    ok &= strcmp(line, "guard") == 0;
+    ok &= !read_line(&conn, NULL, sizeof(line));
+    ok &= !read_line(NULL, line, sizeof(line));
+    ok &= read_line(&conn, line, 1);
+    ok &= line[0] == '\0';
+    ok &= platform_socket_send(sv[1], "ok\r\n", 4) == 4;
+    ok &= read_line(&conn, line, sizeof(line));
+    ok &= strcmp(line, "ok") == 0;
+    platform_socket_close(sv[0]);
+    platform_socket_close(sv[1]);
+    printf("rpc transport line bounds: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool rfs_transport_header_bounds(void)
+{
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return false;
+    struct rpc_conn conn = { .fd = sv[0], .ssl = NULL };
+    char large[600];
+    memset(large, 'x', sizeof(large) - 1);
+    large[sizeof(large) - 1] = '\0';
+    rpc_conn_send_response_with_type(&conn, 200, large, "text/plain", "x", 1);
+    rpc_conn_send_response_with_type(&conn, 200, "OK", large, "x", 1);
+    rpc_conn_send_response_with_type(&conn, 200, NULL, "text/plain", "x", 1);
+    rpc_conn_send_response_with_type(&conn, 200, "OK", NULL, "x", 1);
+    rpc_conn_send_response(&conn, 200, "OK", NULL, 1);
+    rpc_conn_send_response(&conn, 200, "OK", "x", 1);
+    rpc_conn_close(&conn);
+    char got[256];
+    size_t used = 0;
+    int n;
+    while ((n = platform_socket_receive(sv[1], got + used,
+                                        sizeof(got) - 1 - used)) > 0)
+        used += (size_t)n;
+    got[used] = '\0';
+    platform_socket_close(sv[1]);
+    bool ok = n == 0 && strcmp(got,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Content-Length: 1\r\nConnection: close\r\n\r\nx") == 0;
+    printf("rpc transport header bounds: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int test_rpc_frontdoor_slots(void)
 {
     int failures = 0;
@@ -1156,7 +1211,9 @@ int test_rpc_frontdoor_slots(void)
     if (!rfs_case_reclaims_partial_close(cap, &st)) failures++;
     if (!rfs_case_survives_partial_close_run(cap, &st)) failures++;
 #endif
-    static bool (*const fast_lane_cases[])(void) = {
+    static bool (*const local_cases[])(void) = {
+        rfs_transport_line_bounds,
+        rfs_transport_header_bounds,
         rfs_case_drains_halfclosed_loopback,
 #if !defined(_WIN32)
         rfs_case_fast_lane_allowlist,
@@ -1166,12 +1223,12 @@ int test_rpc_frontdoor_slots(void)
         rfs_case_fast_lane_serves_status,
 #endif
     };
-    for (size_t i = 0; i < sizeof(fast_lane_cases) / sizeof(fast_lane_cases[0]); i++) {
-        if (!fast_lane_cases[i]()) failures++;
+    for (size_t i = 0; i < sizeof(local_cases) / sizeof(local_cases[0]); i++) {
+        if (!local_cases[i]()) failures++;
     }
 
     rpc_http_test_queue_reset(-1);
 
-    printf("\n%d rpc front-door slot tests, %d failed\n", 13, failures);
+    printf("\n%d rpc front-door slot tests, %d failed\n", 15, failures);
     return failures;
 }

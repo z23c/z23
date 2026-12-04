@@ -41,6 +41,8 @@ bool conn_write_all(const struct rpc_conn *conn, const void *data, size_t size)
 
 bool read_line(const struct rpc_conn *conn, char *line, size_t capacity)
 {
+    if (!conn || !line || capacity == 0)
+        return false;
     size_t length = 0;
     while (length < capacity - 1) {
         char byte;
@@ -147,6 +149,8 @@ void rpc_conn_send_response_with_type(const struct rpc_conn *conn,
                                       const char *content_type,
                                       const char *body, size_t body_len)
 {
+    if (!conn || !status_text || !content_type || (!body && body_len > 0))
+        return;
     char header[512];
     int header_len = snprintf(header, sizeof(header),
         "HTTP/1.1 %d %s\r\n"
@@ -155,6 +159,8 @@ void rpc_conn_send_response_with_type(const struct rpc_conn *conn,
         "Connection: close\r\n"
         "\r\n",
         status_code, status_text, content_type, body_len);
+    if (header_len < 0 || (size_t)header_len >= sizeof(header))
+        return;
     if (!conn_write_all(conn, header, (size_t)header_len))
         return;
     if (body_len > 0)
