@@ -336,8 +336,8 @@ static const char *story_show_next_action(
     const char *app_next = story_app_next_action(loaded->events[5].status);
     if (strcmp(largest_missing, "app_runs") == 0) return app_next;
     return strcmp(largest_missing, "none") == 0
-        ? "inspect story why for the complete causal chain"
-        : "inspect story why for the first non-PROVED causal relation";
+        ? "Use story why to see how each step is supported by evidence."
+        : "Use story why to find the first link that is not yet proved and see what evidence is missing.";
 }
 
 static bool story_render_show(struct zcl_command_reply *reply,

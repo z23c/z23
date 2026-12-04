@@ -170,7 +170,7 @@ static void story_load_source_failed(struct zcl_command_reply *reply,
         nested->error.phase[0] ? nested->error.phase : "project",
         nested->error.retryable, false,
         nested->error.message[0] ? nested->error.message
-                                 : "canonical work status is unavailable",
+                                 : "Work status is unavailable. Check zcode work status for details before trying again.",
         nested->error.evidence[0] ? nested->error.evidence
                                   : "zcode.work.status");
 }

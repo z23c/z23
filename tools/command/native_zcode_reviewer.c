@@ -28,7 +28,7 @@ static bool reviewer_forward(const struct zcl_command_request *request,
     if (!zcl_native_forward_live_command(request, node_rpc_client_datadir(),
             method, "REVIEWER_UNAVAILABLE", "review", "zcode.reviewer", reply))
         reviewer_fail(reply, "REVIEWER_UNAVAILABLE",
-            "The configured node must be running for a live manual review.", false);
+            "The node is unavailable for manual review. Check that your configured node is running, then try again.", false);
     return true;
 }
 
