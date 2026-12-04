@@ -216,11 +216,48 @@ static bool sg_mine_spend_seed_agree(const struct json_value *caps)
                json_get_bool(json_get(seed_cap, "allowed"));
 }
 
+/* Precision must be checked before narrowing to the service's uint8_t. */
+static bool sg_zslp_precision_refused(const struct rpc_command *command)
+{
+    static const char *const cases[] = {
+        "[\"T\",\"Token\",-256,\"1\"]",
+        "[\"T\",\"Token\",-1,\"1\"]",
+        "[\"T\",\"Token\",9,\"1\"]",
+        "[\"T\",\"Token\",256,\"1\"]",
+        "[\"T\",\"Token\",264,\"1\"]",
+        "[\"T\",\"Token\",9223372036854775807,\"1\"]",
+        "[\"T\",\"Token\",null,\"1\"]",
+        "[\"T\",\"Token\",\"0\",\"1\"]",
+        "[\"T\",\"Token\",true,\"1\"]",
+        "[\"T\",\"Token\",0.5,\"1\"]",
+        "[\"T\",\"Token\",1e100,\"1\"]",
+    };
+    if (!command || !command->actor) return false;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct json_value params = {0}, result = {0};
+        bool parsed = json_read(&params, cases[i], strlen(cases[i]));
+        bool called = parsed && command->actor(&params, false, &result);
+        const char *message = json_get_str(&result);
+        bool refused = parsed && !called && message &&
+            strcmp(message, "decimals must be an integer between 0 and 8") == 0;
+        json_free(&result);
+        json_free(&params);
+        if (!refused) return false;
+    }
+    return true;
+}
+
 int test_sovereignty_guard(void);
 int test_sovereignty_guard(void)
 {
     printf("\n=== sovereignty guard (mint/spend release_assisted gate) tests ===\n");
     int failures = 0;
+    struct rpc_table precision_table;
+    rpc_table_init(&precision_table);
+    register_zslp_transaction_rpc_commands(&precision_table);
+    SG_CHECK("ZSLP precision rejects narrowing and non-integer inputs",
+             sg_zslp_precision_refused(rpc_table_find(
+                 &precision_table, "zslp_createtoken_tx")));
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "sovereignty_guard", "main");
 

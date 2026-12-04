@@ -78,6 +78,14 @@ static bool zslp_tx_rpc_transfer_request(const struct json_value *params,
     LOG_FAIL("zslp.txrpc", "invalid transfer request: %s", why);
 }
 
+static bool zslp_tx_rpc_decimals(const struct json_value *value)
+{
+    if (!value || value->type != JSON_INT)
+        return false; // raw-return-ok:predicate rejects non-integer precision
+    int64_t decimals = json_get_int(value);
+    return decimals >= 0 && decimals <= 8;
+}
+
 static bool rpc_zslp_createtoken_tx(const struct json_value *params,
                                     bool help, struct json_value *result)
 {
@@ -85,6 +93,11 @@ static bool rpc_zslp_createtoken_tx(const struct json_value *params,
         json_set_str(result,
             "zslp_createtoken_tx \"ticker\" \"name\" decimals supply");
         return !help;
+    }
+    const struct json_value *precision = json_at(params, 2);
+    if (!zslp_tx_rpc_decimals(precision)) {
+        json_set_str(result, "decimals must be an integer between 0 and 8");
+        LOG_FAIL("zslp.txrpc", "invalid genesis decimals");
     }
     uint64_t supply = 0;
     if (!zslp_tx_rpc_units(json_at(params, 3), &supply)) {
@@ -94,7 +107,7 @@ static bool rpc_zslp_createtoken_tx(const struct json_value *params,
     struct zslp_token_create_request req = {
         .ticker = json_get_str(json_at(params, 0)),
         .name = json_get_str(json_at(params, 1)),
-        .decimals = (uint8_t)json_get_int(json_at(params, 2)),
+        .decimals = (uint8_t)json_get_int(precision),
         .initial_supply = supply,
     };
     const char *why = zslp_service_validate_create_request(&req);
