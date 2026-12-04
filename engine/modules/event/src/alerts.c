@@ -135,8 +135,8 @@ static void sink_webhook(const char *url, const char *rule_name,
     (void)rule_name;
     (void)payload;
     fprintf(stderr,
-            "[ALERT] webhook delivery refused on Windows: external process "
-            "sandbox is unavailable\n");
+            "[ALERT] webhook delivery is unavailable on Windows because safe "
+            "external program launch is not supported; check the node log for alerts\n");
     return;
 #else
 

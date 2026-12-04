@@ -257,7 +257,7 @@ static bool ar_durable_write(const char *datadir, const char *path,
                 &file, staging, &identity);
         platform_private_file_close(&file);
         fprintf(stderr,  // obs-ok:storage-primitive-error
-                "[boot] boot_auto_reindex: durable write(%s) failed\n", path);
+                "[boot] boot_auto_reindex: could not save the recovery record to %s; check free disk space and data directory permissions\n", path);
         return false;
     }
     platform_private_file_close(&file);

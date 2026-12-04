@@ -135,7 +135,7 @@ static bool arf_write(const char *datadir, const char *path,
     if (!platform_private_destination_resolve(
             path, resolved, sizeof(resolved), parent, sizeof(parent))) {
         fprintf(stderr,  // obs-ok:storage-primitive-error
-                "[boot] boot_auto_refold: unsafe destination %s\n", path);
+                "[boot] boot_auto_refold: cannot safely save the recovery request to %s; check the data directory path and permissions\n", path);
         return false;
     }
     struct platform_private_file staged;
@@ -150,7 +150,7 @@ static bool arf_write(const char *datadir, const char *path,
     platform_private_file_close(&staged);
     if (!ok || !platform_private_parent_flush(parent)) {
         fprintf(stderr,  // obs-ok:storage-primitive-error
-                "[boot] boot_auto_refold: durable replace(%s) failed\n", path);
+                "[boot] boot_auto_refold: could not save the recovery request to %s; check free disk space and data directory permissions\n", path);
         if (created)
             (void)platform_private_file_unlink_missing_ok(staging_path);
         return false;
