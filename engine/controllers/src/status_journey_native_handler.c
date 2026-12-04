@@ -600,7 +600,7 @@ static char *journey_compose_degraded(const struct json_value *st,
     if (!body) {
         err->status = ZCL_NATIVE_BODY_INTERNAL;
         (void)snprintf(err->message, sizeof(err->message),
-                       "could not serialize status journey");
+                       "Could not prepare the limited status report. Run z23 core status to check your node directly.");
         LOG_NULL("native.status", "could not serialize status journey");
     }
     return body;

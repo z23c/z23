@@ -30,7 +30,7 @@ static char *ops_rpc_passthrough_body(const char *method,
     if (!raw) {
         err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
         (void)snprintf(err->message, sizeof(err->message),
-                       "RPC %s returned null", method);
+                       "RPC %s returned null. Check that your node is running, then retry this command.", method);
         LOG_NULL("ops.native", "RPC %s returned null", method);
     }
     return raw;
@@ -91,7 +91,7 @@ char *zcl_native_operator_summary_body(const struct json_value *args,
         free(raw);
         err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
         (void)snprintf(err->message, sizeof(err->message),
-                       "operatorsnapshot returned null or an error");
+                       "Could not read the operator snapshot. Run z23 status to check your node, then retry this command.");
         LOG_NULL("ops.native",
                  "operatorsnapshot returned null or an error");
     }
@@ -101,7 +101,7 @@ char *zcl_native_operator_summary_body(const struct json_value *args,
         free(raw);
         err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
         (void)snprintf(err->message, sizeof(err->message),
-                       "operatorsnapshot response has no summary object");
+                       "The node replied without an operator summary. Run z23 ops.debug.dash.snapshot to inspect the full response.");
         LOG_NULL("ops.native",
                  "operatorsnapshot response has no summary object");
     }
@@ -112,7 +112,7 @@ char *zcl_native_operator_summary_body(const struct json_value *args,
     if (!body) {
         err->status = ZCL_NATIVE_BODY_INTERNAL;
         (void)snprintf(err->message, sizeof(err->message),
-                       "malloc failed for %s", "operator summary response");
+                       "Not enough memory to prepare the operator summary. Close unused programs, then retry this command.");
         LOG_NULL("ops.native", "malloc failed for %s",
                  "operator summary response");
     }
@@ -144,7 +144,7 @@ char *zcl_native_self_heal_stats_body(const struct json_value *args,
     if (!out) {
         err->status = ZCL_NATIVE_BODY_INTERNAL;
         (void)snprintf(err->message, sizeof(err->message),
-                       "malloc failed for %s", "self-heal stats response");
+                       "Not enough memory to prepare the recovery statistics. Close unused programs, then retry this command.");
         LOG_NULL("ops.native", "malloc failed for %s",
                  "self-heal stats response");
     }
