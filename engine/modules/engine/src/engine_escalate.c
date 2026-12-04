@@ -46,7 +46,7 @@ static bool cost_stop(const struct engine_attempt *h, size_t n,
     for (size_t i = 0; i < n; i++) {
         if (!h[i].cost_known) {
             stop(o, ENGINE_NEXT_STOP_COST_UNKNOWN,
-                 "cost cap set but an attempt cost is unknown");
+                 "Stopped because an attempt's token cost is unknown. Record its cost before continuing within the token budget.");
             return true;
         }
     }

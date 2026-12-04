@@ -200,10 +200,10 @@ bool engine_secret_authorization_header(char *out, size_t out_len)
         return false;
     out[0] = '\0';
     if (g_secret_len == 0)
-        LOG_FAIL("engine", "no key is loaded");
+        LOG_FAIL("engine", "No API key is loaded. Configure the provider's API key before trying again.");
     if ((size_t)snprintf(out, out_len, "Bearer %s", g_secret) >= out_len) {
         out[0] = '\0';
-        LOG_FAIL("engine", "the authorization header does not fit its buffer");
+        LOG_FAIL("engine", "Cannot prepare the API authorization header: the available buffer is too small. Increase the header buffer and try again.");
     }
     return true;
 }

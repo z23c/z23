@@ -124,9 +124,9 @@ static bool build_doc(const struct engine_call *call, struct json_value *doc)
         LOG_FAIL("engine", "cannot record the model in the request");
     const int reasoning = write_reasoning_effort(call, doc);
     if (reasoning == WRITE_REASONING_INVALID)
-        LOG_FAIL("engine", "invalid reasoning effort");
+        LOG_FAIL("engine", "The reasoning effort setting is not supported. Choose a supported effort level and try again.");
     if (reasoning == WRITE_REASONING_UNSUPPORTED)
-        LOG_FAIL("engine", "engine %s accepts no reasoning effort",
+        LOG_FAIL("engine", "Provider %s does not support a reasoning effort setting. Remove that setting and try again.",
                  call->vendor->id);
     if (reasoning == WRITE_REASONING_FAILED)
         LOG_FAIL("engine", "cannot record the reasoning effort");
