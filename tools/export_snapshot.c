@@ -169,7 +169,9 @@ static bool snapshot_argument(int argc, char *argv[],
                                const char **datadir)
 {
     if (argc > 2 || (argc == 2 && (!argv[1][0] || argv[1][0] == '-'))) {
-        fprintf(stderr, "Usage: export_snapshot [datadir]\n");
+        fprintf(stderr, "Usage: export_snapshot [datadir]\n"
+                "Copy public database tables to consensus_snapshot.db in the data directory.\n"
+                "Choose a directory containing node.db, or omit it to use $HOME/.zclassic-c23.\n");
         return false;
     }
 #if defined(_WIN32)
@@ -178,7 +180,8 @@ static bool snapshot_argument(int argc, char *argv[],
     if (argc == 2) {
         if (!snapshot_windows_argument(GetCommandLineW(), argc, utf8_datadir,
                                         datadir)) {
-            fprintf(stderr, "Invalid or overlong datadir argument\n");
+            fprintf(stderr, "Invalid or overlong datadir argument\n"
+                    "Use one nonempty directory path that does not start with '-'; shorten it if needed.\n");
             return false;
         }
         return true;

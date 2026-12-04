@@ -50,7 +50,9 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--selftest") == 0) return selftest();
     if (argc != 1) {
-        fputs("usage: retrieval-transport-check [--selftest]\n", stderr);
+        fputs("usage: retrieval-transport-check [--selftest]\n"
+              "Check standard input for raw NUL bytes; input is not copied to standard output.\n"
+              "Pipe data into this tool, or use --selftest to run the built-in checks.\n", stderr);
         return 64;
     }
 #if defined(_WIN32)
@@ -60,7 +62,8 @@ int main(int argc, char **argv)
     }
 #endif
     if (!transport_valid(stdin)) {
-        fputs("retrieval-transport-check: raw NUL or input read failure\n", stderr);
+        fputs("retrieval-transport-check: raw NUL or input read failure\n"
+              "Check that the input can be read and contains no raw NUL bytes, then try again.\n", stderr);
         return 65;
     }
     return 0;

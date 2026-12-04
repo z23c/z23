@@ -87,27 +87,32 @@ static bool write_and_publish_report(const char *output, const char *temp,
 int main(int argc, char **argv)
 {
     if (!usage_args_ok(argc)) {
-        fprintf(stderr, "usage: %s <output.jsonl> [source-root]\n", argv[0]);
+        fprintf(stderr, "usage: %s <output.jsonl> [source-root]\n"
+                "Save a capability inventory as JSON Lines. The source root defaults to the current directory.\n"
+                "Choose an output file in an existing directory you can write to.\n", argv[0]);
         return 2;
     }
     const char *output = argv[1];
     const char *root = select_source_root(argc, argv);
     struct ci_inventory_report *report = codeindex_inventory_analyze(root);
     if (!report) {
-        fprintf(stderr, "gen_capability_inventory: analysis failed for %s\n", root);
+        fprintf(stderr, "gen_capability_inventory: analysis failed for %s\n"
+                "Check that the source root exists and its files are readable, then try again.\n", root);
         return 1;
     }
     char temp[4096];
     if (!temp_path_fits(temp, sizeof(temp), output)) {
         codeindex_inventory_free(report);
-        fprintf(stderr, "gen_capability_inventory: output path too long\n");
+        fprintf(stderr, "gen_capability_inventory: output path too long\n"
+                "Choose a shorter output directory or filename, then try again.\n");
         return 1;
     }
     bool ok = write_and_publish_report(output, temp, report);
     if (!ok) {
         int saved = errno;
         unlink(temp);
-        fprintf(stderr, "gen_capability_inventory: write %s failed: %s\n",
+        fprintf(stderr, "gen_capability_inventory: write %s failed: %s\n"
+                "Check that the output directory exists, is writable, and has free space.\n",
                 output, strerror(saved));
     } else {
         fprintf(stderr,
