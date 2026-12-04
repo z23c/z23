@@ -2,7 +2,7 @@
  * Purpose: prove ZC23 epoch creation-set accounting and byte-identical
  * rebuild-from-CAS of the Living Commons projection. */
 #include "test/test_core.h"
-
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
@@ -13,14 +13,13 @@
 #include "vcs/zcode_creation_claim.h"
 #include "vcs/zcode_creation_attribution.h"
 #include "vcs/zcode_epoch_creation.h"
-
+#include "slhdsa/slhdsa_envelope.h"
+#include <stddef.h>
 #include <string.h>
-
 static void commons_fill(uint8_t out[32], uint8_t value)
 {
     memset(out, value, 32);
 }
-
 /* A valid standalone attribution: exact challenge timing, policy-epoch 1. */
 static void commons_attribution_fixture(
     struct vcs_zcode_creation_attribution_v1 *a, uint8_t fill_base,
@@ -51,7 +50,6 @@ static void commons_attribution_fixture(
     commons_fill(a->release_root, (uint8_t)(fill_base + 11));
     commons_fill(a->license_evidence_root, (uint8_t)(fill_base + 12));
 }
-
 static void commons_epoch_fixture(
     struct vcs_zcode_epoch_creation_set_v1 *set, uint64_t epoch,
     uint8_t previous_fill, uint8_t roots[][32], size_t count, uint64_t mint)
@@ -75,7 +73,6 @@ static void commons_epoch_fixture(
     set->attribution_roots = roots;
     set->attribution_count = count;
 }
-
 static bool commons_store_attribution(
     const char *workspace,
     const struct vcs_zcode_creation_attribution_v1 *attribution,
@@ -89,7 +86,6 @@ static bool commons_store_attribution(
         return false;
     return vcs_object_put_addressed(workspace, root_out, wire, sizeof(wire));
 }
-
 static bool commons_store_epoch(
     const char *workspace, struct vcs_zcode_epoch_creation_set_v1 *set,
     uint8_t root_out[32])
@@ -108,7 +104,6 @@ static bool commons_store_epoch(
     free(wire);
     return stored;
 }
-
 static void commons_claim_fixture(
     struct vcs_zcode_creation_claim_wire_v2 *claim, uint8_t value,
     uint64_t maturity_height, int64_t maturity_mtp, uint16_t flags)
@@ -128,7 +123,6 @@ static void commons_claim_fixture(
     claim->maturity_mtp = maturity_mtp;
     (void)vcs_zcode_creation_claim_wire_v2_sign(claim, seed);
 }
-
 static bool commons_store_claim(
     const char *workspace,
     const struct vcs_zcode_creation_claim_wire_v2 *claim,
@@ -143,7 +137,6 @@ static bool commons_store_claim(
                VCS_ZCODE_CREATION_CLAIM_OK &&
            vcs_object_put_addressed(workspace, root_out, wire, wire_len);
 }
-
 static int creation_claim_object_test(void)
 {
     int failures = 0;
@@ -196,7 +189,6 @@ static int creation_claim_object_test(void)
     } _test_next:;
     return failures;
 }
-
 static int claim_epoch_object_test(void)
 {
     int failures = 0;
@@ -273,7 +265,6 @@ static int claim_epoch_object_test(void)
         ASSERT(zcl_hex_decode_lower(VCS_ZCODE_CLAIM_EPOCH_KAT_ROOT,
                                     kat_root, sizeof(kat_root)));
         ASSERT(memcmp(root_a, kat_root, sizeof(root_a)) == 0);
-
         wire[0] ^= 1u;
         ASSERT_EQ(vcs_zcode_claim_epoch_decode(&zero, wire, wire_len),
                   VCS_ZCODE_CLAIM_EPOCH_MAGIC);
@@ -299,7 +290,6 @@ static int claim_epoch_object_test(void)
     } _test_next:;
     return failures;
 }
-
 static int commons_claim_projection_test(void)
 {
     int failures = 0;
@@ -354,7 +344,6 @@ static int commons_claim_projection_test(void)
         char planned_root_copy[65];
         memcpy(planned_root_copy, planned_root, sizeof(planned_root_copy));
         zcl_command_reply_free(&claim_reply);
-
         zcl_command_reply_init(&claim_reply, "zcl.test.commons_claim.v2");
         zcl_native_handle_zcode_commons_claim_commit(
             &claim_request, &claim_reply);
@@ -367,7 +356,6 @@ static int commons_claim_projection_test(void)
                       "zcode commons backlog");
         zcl_command_reply_free(&claim_reply);
         json_free(&claim_input);
-
         json_init(&claim_input);
         json_set_object(&claim_input);
         json_push_kv_str(&claim_input, "workspace", workspace);
@@ -388,7 +376,6 @@ static int commons_claim_projection_test(void)
         ASSERT(commons_store_claim(workspace, &future, roots[0]));
         ASSERT(commons_store_claim(workspace, &mature, roots[1]));
         ASSERT(commons_store_claim(workspace, &retracted, roots[2]));
-
         struct vcs_zcode_commons_projection *first =
             vcs_zcode_commons_projection_build(workspace);
         ASSERT(first);
@@ -433,7 +420,6 @@ static int commons_claim_projection_test(void)
         ASSERT(!json_get_bool(json_get(&reply.data, "funds_moved")));
         zcl_command_reply_free(&reply);
         json_free(&input);
-
         /* The next action consumes these exact signed claims through the pure
          * v2 selector. It remains a plan: no CAS object or wallet state is
          * written, and future/retracted claims are named as invalid. */
@@ -503,7 +489,6 @@ static int commons_claim_projection_test(void)
                                             "claim_root")),
                       planned_root_copy);
         zcl_command_reply_free(&reply);
-
         const struct zcl_command_spec *epoch_commit_spec =
             zcl_command_registry_find(
                 zcl_command_catalog(),
@@ -525,7 +510,6 @@ static int commons_claim_projection_test(void)
                                     epoch_proposal_root, 32));
         ASSERT(vcs_object_has(workspace, epoch_proposal_root));
         zcl_command_reply_free(&reply);
-
         struct json_value show_input;
         json_init(&show_input); json_set_object(&show_input);
         json_push_kv_str(&show_input, "workspace", workspace);
@@ -556,7 +540,6 @@ static int commons_claim_projection_test(void)
                       epoch_proposal_root_hex);
         zcl_command_reply_free(&reply);
         json_free(&show_input);
-
         /* Verification reloads the committed bytes and reproduces every
          * projection, policy and selection binding from current CAS state. */
         struct json_value verify_input;
@@ -599,7 +582,6 @@ static int commons_claim_projection_test(void)
                           &reply.data, "claim_epoch_proposal_root")),
                       epoch_proposal_root_hex);
         zcl_command_reply_free(&reply);
-
         json_set_str((struct json_value *)json_get(
                          &verify_input, "moderation_policy_root"),
                      root_hex[1]);
@@ -612,7 +594,6 @@ static int commons_claim_projection_test(void)
                       "zcode.commons.schedule.claim.verify");
         zcl_command_reply_free(&reply);
         json_free(&verify_input);
-
         /* A commit refusal identifies the action the agent actually ran. */
         request.input = &input;
         json_set_str((struct json_value *)json_get(&input, "workspace"),
@@ -629,7 +610,6 @@ static int commons_claim_projection_test(void)
         uint8_t first_root[32], rebuilt_root[32];
         ASSERT(vcs_zcode_commons_claim_projection_root(first, first_root));
         vcs_zcode_commons_projection_free(first);
-
         struct vcs_zcode_commons_projection *rebuilt =
             vcs_zcode_commons_projection_build(workspace);
         ASSERT(rebuilt);
@@ -637,7 +617,6 @@ static int commons_claim_projection_test(void)
                                                        rebuilt_root));
         ASSERT(memcmp(first_root, rebuilt_root, sizeof(first_root)) == 0);
         vcs_zcode_commons_projection_free(rebuilt);
-
         /* A newly admitted signed claim changes the projection root, so the
          * old proposal becomes explicitly stale instead of false-passing. */
         struct vcs_zcode_creation_claim_wire_v2 added;
@@ -663,7 +642,6 @@ static int commons_claim_projection_test(void)
         zcl_command_reply_free(&reply);
         json_free(&verify_input);
         test_rm_rf(workspace);
-
         char corrupt_workspace[256];
         test_make_tmpdir(corrupt_workspace, sizeof(corrupt_workspace),
                          "zcode_commons_scratch_claim_projection", "corrupt");
@@ -694,7 +672,6 @@ static int commons_claim_projection_test(void)
     } _test_next:;
     return failures;
 }
-
 static int epoch_creation_accounting_test(void)
 {
     int failures = 0;
@@ -706,7 +683,6 @@ static int epoch_creation_accounting_test(void)
         commons_epoch_fixture(&set, 1, 23, roots, 2, UINT64_C(375000000));
         ASSERT_EQ(vcs_zcode_epoch_creation_validate(&set),
                   VCS_ZCODE_EPOCH_CREATION_OK);
-
         struct vcs_zcode_epoch_creation_set_v1 mutated = set;
         memset(mutated.previous_epoch_creation_root, 0, 32);
         ASSERT_EQ(vcs_zcode_epoch_creation_validate(&mutated),
@@ -764,7 +740,6 @@ static int epoch_creation_accounting_test(void)
         mutated.opening_height = UINT64_MAX; /* checked-add must fire */
         ASSERT_EQ(vcs_zcode_epoch_creation_validate(&mutated),
                   VCS_ZCODE_EPOCH_CREATION_OVERFLOW);
-
         /* The frozen whole-token era curve. */
         uint64_t atoms = UINT64_MAX;
         ASSERT_EQ(vcs_zc23_policy_epoch_cap_atoms(0, &atoms),
@@ -783,7 +758,6 @@ static int epoch_creation_accounting_test(void)
                   VCS_ZCODE_EPOCH_CREATION_OK && atoms == 0);
         ASSERT_EQ(vcs_zc23_policy_epoch_cap_atoms(1, NULL),
                   VCS_ZCODE_EPOCH_CREATION_NULL);
-
         /* Two-attribution wire: round-trip is byte-exact, truncation fails. */
         uint8_t *wire = NULL, *second = NULL;
         size_t wire_len = 0, second_len = 0;
@@ -829,7 +803,6 @@ static int epoch_creation_accounting_test(void)
     } _test_next:;
     return failures;
 }
-
 struct epoch_callback_fixture {
     bool anchor_active;
     uint64_t opening_height;
@@ -838,7 +811,6 @@ struct epoch_callback_fixture {
     uint8_t maturity_hash[32];
     uint64_t award_atoms;
 };
-
 static bool epoch_test_anchor(void *opaque, uint64_t height,
                               const uint8_t hash[32])
 {
@@ -849,7 +821,6 @@ static bool epoch_test_anchor(void *opaque, uint64_t height,
             (height == fixture->maturity_height &&
              memcmp(hash, fixture->maturity_hash, 32) == 0));
 }
-
 static bool epoch_test_duplicate(void *opaque,
                                  const uint8_t candidate_root[32],
                                  const uint8_t attribution_root[32])
@@ -859,7 +830,6 @@ static bool epoch_test_duplicate(void *opaque,
     (void)attribution_root;
     return false;
 }
-
 static bool epoch_test_award(
     void *opaque, const struct vcs_zcode_creation_attribution_v1 *attribution,
     uint64_t *expected_atoms)
@@ -871,7 +841,6 @@ static bool epoch_test_award(
     *expected_atoms = fixture->award_atoms;
     return true;
 }
-
 static int epoch_creation_verify_failclosed_test(void)
 {
     int failures = 0;
@@ -880,14 +849,12 @@ static int epoch_creation_verify_failclosed_test(void)
         test_make_tmpdir(workspace, sizeof(workspace),
                          "zcode_scratch_epoch_verify", "empty");
         ASSERT(vcs_object_store_init(workspace));
-
         uint8_t roots[1][32];
         commons_fill(roots[0], 27);
         struct vcs_zcode_epoch_creation_set_v1 set;
         commons_epoch_fixture(&set, 1, 23, roots, 1, UINT64_C(125000000));
         ASSERT_EQ(vcs_zcode_epoch_creation_validate(&set),
                   VCS_ZCODE_EPOCH_CREATION_OK);
-
         struct epoch_callback_fixture callbacks;
         memset(&callbacks, 0, sizeof(callbacks));
         callbacks.anchor_active = true;
@@ -896,7 +863,6 @@ static int epoch_creation_verify_failclosed_test(void)
         callbacks.maturity_height = set.maturity_height;
         memcpy(callbacks.maturity_hash, set.maturity_hash, 32);
         callbacks.award_atoms = set.actual_mint_atoms;
-
         struct vcs_zcode_epoch_creation_validation_context context = {
             .workspace = workspace,
             .expected_network_genesis_root = set.network_genesis_root,
@@ -930,7 +896,6 @@ static int epoch_creation_verify_failclosed_test(void)
         ASSERT_EQ(vcs_zcode_epoch_creation_verify_cas(&set, &context),
                   VCS_ZCODE_EPOCH_CREATION_CONTEXT);
         context.award_atoms_for_creation = epoch_test_award;
-
         uint8_t zero_root[32] = {0};
         context.expected_previous_epoch_creation_root = zero_root;
         ASSERT_EQ(vcs_zcode_epoch_creation_verify_cas(&set, &context),
@@ -949,7 +914,6 @@ static int epoch_creation_verify_failclosed_test(void)
         ASSERT_EQ(vcs_zcode_epoch_creation_verify_cas(&set, &context),
                   VCS_ZCODE_EPOCH_CREATION_REORG);
         callbacks.anchor_active = true;
-
         /* Context and chain facts pass; the attribution object is absent. */
         ASSERT_EQ(vcs_zcode_epoch_creation_verify_cas(&set, &context),
                   VCS_ZCODE_EPOCH_CREATION_CAS);
@@ -958,7 +922,6 @@ static int epoch_creation_verify_failclosed_test(void)
     } _test_next:;
     return failures;
 }
-
 static int commons_rebuild_identity_test(void)
 {
     int failures = 0;
@@ -967,7 +930,6 @@ static int commons_rebuild_identity_test(void)
         test_make_tmpdir(workspace, sizeof(workspace),
                          "zcode_commons_scratch_rebuild", "populated");
         ASSERT(vcs_object_store_init(workspace));
-
         struct vcs_zcode_creation_attribution_v1 first_attribution,
             second_attribution;
         commons_attribution_fixture(&first_attribution, 27,
@@ -980,7 +942,6 @@ static int commons_rebuild_identity_test(void)
         ASSERT(commons_store_attribution(workspace, &second_attribution,
                                          second_root));
         ASSERT(memcmp(first_root, second_root, 32) != 0);
-
         uint8_t ordered[2][32];
         if (memcmp(first_root, second_root, 32) < 0) {
             memcpy(ordered[0], first_root, 32);
@@ -993,7 +954,6 @@ static int commons_rebuild_identity_test(void)
         commons_epoch_fixture(&set, 1, 23, ordered, 2, UINT64_C(375000000));
         uint8_t epoch_root[32];
         ASSERT(commons_store_epoch(workspace, &set, epoch_root));
-
         struct vcs_zcode_commons_projection *first =
             vcs_zcode_commons_projection_build(workspace);
         struct vcs_zcode_commons_projection *second =
@@ -1053,14 +1013,12 @@ static int commons_rebuild_identity_test(void)
     } _test_next:;
     return failures;
 }
-
 static int commons_accounting_failures_test(void)
 {
     int failures = 0;
     TEST("ZC23 commons projection: broken accounting is a named failure") {
         uint8_t failure_root[32];
         const char *failure_reason = NULL;
-
         /* Two epoch sets referencing the same attribution: the duplicate is
          * flagged, never double-counted silently. */
         char duplicate_workspace[256];
@@ -1098,7 +1056,6 @@ static int commons_accounting_failures_test(void)
         ASSERT_STR_EQ(failure_reason, "duplicate-attribution");
         vcs_zcode_commons_projection_free(projection);
         test_rm_rf(duplicate_workspace);
-
         /* An epoch set referencing an attribution the CAS does not hold. */
         char missing_workspace[256];
         test_make_tmpdir(missing_workspace, sizeof(missing_workspace),
@@ -1131,7 +1088,6 @@ static int commons_accounting_failures_test(void)
                                       : "epoch-attribution-mismatch");
         vcs_zcode_commons_projection_free(projection);
         test_rm_rf(missing_workspace);
-
         /* Minted atoms that do not equal the referenced awards. */
         char sum_workspace[256];
         test_make_tmpdir(sum_workspace, sizeof(sum_workspace),
@@ -1157,14 +1113,388 @@ static int commons_accounting_failures_test(void)
     } _test_next:;
     return failures;
 }
-
+/* ── FIPS 205 SLH-DSA-SHAKE-192s creation claim (pq.v1) ─────────────────── */
+/* Public ACVP keyGen SHAKE-192s tcId 51 test key, the vector test_appb_bundle.c pins. Its last 48 bytes are the public key. */
+static const char creation_claim_pq_sk_hex[] =
+    "8732621860e9a6e1887be55f7af692b98eb4c10b2599f94a"
+    "d5cc9d6470d8b21136158e8b1710f1fbe03eced37ed4ac68"
+    "53fc64d46d7e1653ebbb36ed5fbc12c6e7cef3cb756482c8"
+    "c620452e864e8497e1b38a7b04449219acd9e4393f9c88ef";
+enum {
+    PQ_WIRE = VCS_ZCODE_CREATION_CLAIM_PQ_WIRE_BYTES,
+    PQ_BODY = VCS_ZCODE_CREATION_CLAIM_PQ_BODY_BYTES, PQ_SIG = VCS_ZCODE_CREATION_CLAIM_PQ_SIG_BYTES, PQ_SENTINEL_LEN = 0x5a5a5a5a
+};
+struct creation_claim_pq_fixture {
+    struct vcs_zcode_creation_claim_pq claim;
+    uint8_t pk[VCS_ZCODE_CREATION_CLAIM_PQ_PK_BYTES];
+    uint8_t sk[VCS_ZCODE_CREATION_CLAIM_PQ_SK_BYTES];
+};
+union creation_claim_pq_scratch {
+    uint8_t bytes[PQ_WIRE + 64u];
+    size_t words[(PQ_WIRE + 64u) / sizeof(size_t)];
+    struct vcs_zcode_creation_claim_pq claim;
+};
+static bool creation_claim_pq_fixture(struct creation_claim_pq_fixture *fx)
+{
+    memset(fx, 0, sizeof(*fx));
+    if (!zcl_hex_decode_lower(creation_claim_pq_sk_hex, fx->sk, sizeof(fx->sk)))
+        return false;
+    memcpy(fx->pk, fx->sk + sizeof(fx->pk), sizeof(fx->pk));
+    memset(fx->claim.work_root, 0x11, sizeof(fx->claim.work_root));
+    memset(fx->claim.license_root, 0x22, sizeof(fx->claim.license_root));
+    memcpy(fx->claim.creator_pk, fx->pk, sizeof(fx->pk));
+    fx->claim.epoch_index = UINT64_C(0x0102030405060708);
+    fx->claim.claimed_at_unix = UINT64_C(0x76543210fedcba98);
+    strcpy(fx->claim.work_slug, "z23.hello-world_1");
+    return true;
+}
+static bool creation_claim_pq_all(const uint8_t *bytes, size_t len,
+                                  uint8_t value)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != value)
+            return false;
+    return true;
+}
+static enum vcs_zcode_creation_claim_error creation_claim_pq_sign_probe(
+    const struct vcs_zcode_creation_claim_pq *claim, const uint8_t *pk,
+    const uint8_t *sk, size_t out_cap, bool *untouched)
+{
+    static uint8_t out[PQ_WIRE];
+    size_t out_len = PQ_SENTINEL_LEN;
+    memset(out, 0xa5, sizeof(out));
+    enum vcs_zcode_creation_claim_error error =
+        vcs_zcode_creation_claim_pq_sign(claim, pk, sk, out, out_cap, &out_len);
+    *untouched = out_len == PQ_SENTINEL_LEN &&
+                 creation_claim_pq_all(out, sizeof(out), 0xa5);
+    return error;
+}
+static enum vcs_zcode_creation_claim_error creation_claim_pq_verify_probe(
+    const uint8_t *wire, size_t wire_len, const uint8_t *pin, bool *untouched)
+{
+    static struct vcs_zcode_creation_claim_pq out;
+    memset(&out, 0xa5, sizeof(out));
+    enum vcs_zcode_creation_claim_error error =
+        vcs_zcode_creation_claim_pq_verify(wire, wire_len, pin, &out);
+    *untouched = creation_claim_pq_all((const uint8_t *)&out, sizeof(out), 0xa5);
+    return error;
+}
+#define ASSERT_PQ_SIGN(c, p, s, o, cap, len, code) \
+    ASSERT_EQ(vcs_zcode_creation_claim_pq_sign(c, p, s, o, cap, len), \
+              VCS_ZCODE_CREATION_CLAIM_##code)
+#define ASSERT_PQ_VERIFY(w, len, pin, o, code) \
+    ASSERT_EQ(vcs_zcode_creation_claim_pq_verify(w, len, pin, o), \
+              VCS_ZCODE_CREATION_CLAIM_##code)
+#define ASSERT_PQ_VERIFY_REFUSAL(w, len, pin, code) do { \
+    ASSERT_EQ(creation_claim_pq_verify_probe(w, len, pin, &untouched), \
+              VCS_ZCODE_CREATION_CLAIM_##code); \
+    ASSERT(untouched); \
+} while (0)
+static int creation_claim_pq_sign_verify_test(void)
+{
+    struct creation_claim_pq_fixture fx;
+    uint8_t wire[PQ_WIRE], again[PQ_WIRE + 64u];
+    struct vcs_zcode_creation_claim_pq parsed;
+    int failures = 0;
+    TEST("FIPS 205 creation claim: sign, canonical wire and verify") {
+        static const uint8_t epoch_le[8] = {8, 7, 6, 5, 4, 3, 2, 1};
+        static const uint8_t claimed_le[8] = {0x98, 0xba, 0xdc, 0xfe,
+                                              0x10, 0x32, 0x54, 0x76};
+        uint8_t expected[PQ_BODY];
+        uint8_t digest[32], kat[32], other[32] = {0};
+        size_t wire_len = 0, again_len = 0;
+        ASSERT(creation_claim_pq_fixture(&fx));
+        ASSERT_PQ_SIGN(&fx.claim, fx.pk, fx.sk, wire, sizeof(wire), &wire_len, OK);
+        ASSERT_EQ(wire_len, sizeof(wire));
+        memset(expected, 0, sizeof(expected));
+        memcpy(expected, "ZCCLPQ", 6);
+        expected[6] = 1;
+        expected[7] = 1;
+        memset(expected + 8, 0x11, 32);
+        memset(expected + 72, 0x22, 32);
+        memcpy(expected + 104, fx.pk, 48);
+        memcpy(expected + 152, epoch_le, 8);
+        memcpy(expected + 160, claimed_le, 8);
+        memcpy(expected + 172, "z23.hello-world_1", 17);
+        ASSERT(memcmp(wire, expected, sizeof(expected)) == 0);
+        ASSERT(zcl_slhdsa_envelope_verify( ZCL_SLHDSA_ENV_SHAKE_192S, "z23.zcode.creation_claim.pq.v1", wire,
+            PQ_BODY, fx.pk, sizeof(fx.pk), wire + PQ_BODY, PQ_SIG));
+        ASSERT(!zcl_slhdsa_envelope_verify( ZCL_SLHDSA_ENV_SHAKE_192S, "z23.zcode.creation_claim.pq.v1", wire,
+            PQ_BODY - 1u, fx.pk, sizeof(fx.pk), wire + PQ_BODY, PQ_SIG));
+        /* OpenSSL SHA3-256 of that envelope frame, computed off the tree: pins the domain, the tag and the signed length independently. */
+        ASSERT(zcl_hex_decode_lower( "e2be197197429d8b0bf54130ceb6d2772798a845843e5617a1e14e2623271d6d",
+            kat, sizeof(kat)));
+        ASSERT(zcl_slhdsa_envelope_digest( ZCL_SLHDSA_ENV_SHAKE_192S, VCS_ZCODE_CREATION_CLAIM_PQ_DOMAIN,
+            wire, PQ_BODY, digest));
+        ASSERT(memcmp(digest, kat, sizeof(kat)) == 0);
+        memset(again, 0xa5, sizeof(again));
+        ASSERT_PQ_SIGN(&fx.claim, fx.pk, fx.sk, again, sizeof(again), &again_len, OK);
+        ASSERT_EQ(again_len, sizeof(wire));
+        ASSERT(memcmp(again, wire, sizeof(wire)) == 0);
+        ASSERT(creation_claim_pq_all(again + sizeof(wire), sizeof(again) - sizeof(wire), 0xa5));
+        ASSERT_PQ_VERIFY(wire, wire_len, NULL, &parsed, OK);
+        ASSERT(memcmp(&parsed, &fx.claim, offsetof(struct vcs_zcode_creation_claim_pq, signature)) == 0);
+        ASSERT(memcmp(parsed.signature, wire + PQ_BODY, PQ_SIG) == 0);
+        /* Equal wires give byte-equal structs: the tail padding is written too, not left to the caller's stack. */
+        ASSERT(creation_claim_pq_all( (const uint8_t *)&parsed +
+                offsetof(struct vcs_zcode_creation_claim_pq, signature) + PQ_SIG,
+            sizeof(parsed) -
+                offsetof(struct vcs_zcode_creation_claim_pq, signature) - PQ_SIG,
+            0));
+        ASSERT_PQ_VERIFY(wire, wire_len, fx.pk, &parsed, OK);
+        ASSERT(vcs_zcode_creation_claim_pq_matches_work( &parsed, fx.claim.work_root, fx.claim.license_root));
+        ASSERT(vcs_zcode_creation_claim_pq_matches_work( &fx.claim, parsed.work_root, parsed.license_root));
+        memcpy(other, fx.claim.work_root, sizeof(other));
+        other[sizeof(other) - 1u] ^= 1u;
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, other, fx.claim.license_root));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, fx.claim.work_root, other));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, other, other));
+        memset(other, 0, sizeof(other));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, other, fx.claim.license_root));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, fx.claim.work_root, other));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( NULL, fx.claim.work_root, fx.claim.license_root));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, NULL, fx.claim.license_root));
+        ASSERT(!vcs_zcode_creation_claim_pq_matches_work( &parsed, fx.claim.work_root, NULL));
+        PASS();
+    } _test_next:;
+    memory_cleanse(fx.sk, sizeof(fx.sk));
+    return failures;
+}
+static int creation_claim_pq_verify_refusals_test(void)
+{
+    struct creation_claim_pq_fixture fx;
+    uint8_t wire[PQ_WIRE], mut[PQ_WIRE], padded[PQ_WIRE + 1u];
+    union creation_claim_pq_scratch u = {0};
+    struct vcs_zcode_creation_claim_pq parsed;
+    int failures = 0;
+    TEST("FIPS 205 creation claim: verify refuses every altered wire") {
+        static const struct {
+            size_t at;
+            uint8_t mask;
+            enum vcs_zcode_creation_claim_error code;
+        } flips[] = {
+            {0, 0x01, VCS_ZCODE_CREATION_CLAIM_MAGIC_ERROR}, {5, 0x01, VCS_ZCODE_CREATION_CLAIM_MAGIC_ERROR},
+            {6, 0x01, VCS_ZCODE_CREATION_CLAIM_PQ_VERSION_ERROR}, {7, 0x01, VCS_ZCODE_CREATION_CLAIM_PQ_ALG_ERROR},
+            {8, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE}, {40, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE},
+            {72, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE}, {104, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE},
+            {152, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE}, {160, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE},
+            {168, 0x01, VCS_ZCODE_CREATION_CLAIM_FLAGS}, {171, 0x80, VCS_ZCODE_CREATION_CLAIM_FLAGS},
+            {172, 0x64, VCS_ZCODE_CREATION_CLAIM_SLUG_ERROR}, {172, 0x20, VCS_ZCODE_CREATION_CLAIM_SLUG_ERROR},
+            {186, 0x01, VCS_ZCODE_CREATION_CLAIM_SLUG_ERROR}, {236, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE},
+            {8248, 0x80, VCS_ZCODE_CREATION_CLAIM_SIGNATURE}, {16459, 0x01, VCS_ZCODE_CREATION_CLAIM_SIGNATURE},
+        };
+        static const struct {
+            size_t at;
+            size_t len;
+            enum vcs_zcode_creation_claim_error code;
+        } blanks[] = {
+            {8, 32, VCS_ZCODE_CREATION_CLAIM_ROOT}, {40, 32, VCS_ZCODE_CREATION_CLAIM_SIGNATURE},
+            {72, 32, VCS_ZCODE_CREATION_CLAIM_ROOT}, {104, 48, VCS_ZCODE_CREATION_CLAIM_ROOT},
+            {160, 8, VCS_ZCODE_CREATION_CLAIM_TIME},
+        };
+        static const size_t short_lens[] = {
+            0, 1, 8, PQ_BODY, PQ_WIRE - 1u,
+        };
+        uint8_t pin[VCS_ZCODE_CREATION_CLAIM_PQ_PK_BYTES];
+        size_t wire_len = 0;
+        bool untouched = false;
+        ASSERT(creation_claim_pq_fixture(&fx));
+        memset(fx.claim.parent_work_root, 0x33, sizeof(fx.claim.parent_work_root));
+        memset(fx.claim.work_slug, 0, sizeof(fx.claim.work_slug));
+        strcpy(fx.claim.work_slug, "derived.work-1");
+        fx.claim.epoch_index = 0;
+        fx.claim.claimed_at_unix = UINT64_MAX;
+        ASSERT_PQ_SIGN(&fx.claim, fx.pk, fx.sk, wire, sizeof(wire), &wire_len, OK);
+        ASSERT_PQ_VERIFY(wire, wire_len, NULL, &parsed, OK);
+        ASSERT(memcmp(&parsed, &fx.claim, offsetof(struct vcs_zcode_creation_claim_pq, signature)) == 0);
+        ASSERT(memcmp(parsed.signature, wire + PQ_BODY, PQ_SIG) == 0);
+        for (size_t i = 0; i < sizeof(flips) / sizeof(flips[0]); i++) {
+            memcpy(mut, wire, sizeof(mut));
+            mut[flips[i].at] ^= flips[i].mask;
+            ASSERT_EQ(creation_claim_pq_verify_probe(mut, sizeof(mut), NULL, &untouched), flips[i].code);
+            ASSERT(untouched);
+        }
+        for (size_t i = 0; i < sizeof(blanks) / sizeof(blanks[0]); i++) {
+            memcpy(mut, wire, sizeof(mut));
+            memset(mut + blanks[i].at, 0, blanks[i].len);
+            ASSERT_EQ(creation_claim_pq_verify_probe(mut, sizeof(mut), NULL, &untouched), blanks[i].code);
+            ASSERT(untouched);
+        }
+        memcpy(mut, wire, sizeof(mut));
+        memset(mut + PQ_BODY, 0, PQ_SIG);
+        ASSERT_PQ_VERIFY_REFUSAL(mut, sizeof(mut), NULL, SIGNATURE);
+        memset(mut + 172, 'a', 64);
+        ASSERT_PQ_VERIFY_REFUSAL(mut, sizeof(mut), NULL, SLUG_ERROR);
+        for (size_t at = 0; at < PQ_BODY; at++) {
+            memcpy(mut, wire, sizeof(mut));
+            mut[at] ^= 1u;
+            ASSERT(creation_claim_pq_verify_probe(mut, sizeof(mut), NULL, &untouched) != VCS_ZCODE_CREATION_CLAIM_OK);
+            ASSERT(untouched);
+        }
+        for (size_t i = 0; i < sizeof(short_lens) / sizeof(short_lens[0]); i++) {
+            ASSERT_PQ_VERIFY_REFUSAL(wire, short_lens[i], NULL, WIRE_SIZE);
+        }
+        memcpy(padded, wire, sizeof(wire));
+        padded[sizeof(wire)] = 0;
+        ASSERT_PQ_VERIFY_REFUSAL(padded, sizeof(padded), NULL, WIRE_SIZE);
+        ASSERT_PQ_VERIFY(NULL, wire_len, NULL, &parsed, NULL);
+        ASSERT_PQ_VERIFY(wire, wire_len, NULL, NULL, NULL);
+        memcpy(pin, fx.pk, sizeof(pin));
+        pin[sizeof(pin) - 1u] ^= 1u;
+        ASSERT_PQ_VERIFY_REFUSAL(wire, wire_len, pin, PIN_ERROR);
+        ASSERT_EQ(creation_claim_pq_verify_probe(wire, wire_len, fx.claim.creator_pk, &untouched),
+                  VCS_ZCODE_CREATION_CLAIM_OK);
+        memcpy(mut, wire, sizeof(mut));
+        memset(mut + PQ_BODY, 0, PQ_SIG);
+        ASSERT_PQ_VERIFY_REFUSAL(mut, sizeof(mut), pin, PIN_ERROR);
+        ASSERT_PQ_VERIFY_REFUSAL(mut, sizeof(mut), fx.pk, SIGNATURE);
+        memcpy(u.bytes, wire, sizeof(wire));
+        ASSERT_PQ_VERIFY(u.bytes, sizeof(wire), NULL, &u.claim, OVERLAP_ERROR);
+        ASSERT(memcmp(u.bytes, wire, sizeof(wire)) == 0);
+        memcpy(u.bytes + 32, wire, sizeof(wire));
+        ASSERT_PQ_VERIFY(u.bytes + 32, sizeof(wire), NULL, &parsed, OK);
+        ASSERT_PQ_VERIFY(u.bytes + 32, sizeof(wire), NULL, &u.claim, OVERLAP_ERROR);
+        ASSERT_PQ_VERIFY(wire, wire_len, (const uint8_t *)&parsed, &parsed, OVERLAP_ERROR);
+        ASSERT_PQ_VERIFY(u.bytes + 32, sizeof(wire), u.bytes + 136, &parsed, OVERLAP_ERROR);
+        ASSERT_PQ_VERIFY(wire, wire_len, NULL, (struct vcs_zcode_creation_claim_pq *)(uintptr_t)( UINTPTR_MAX - 63u), OVERLAP_ERROR);
+        ASSERT_PQ_VERIFY(wire, SIZE_MAX, NULL, &parsed, OVERLAP_ERROR);
+        ASSERT_PQ_VERIFY((const uint8_t *)(uintptr_t)UINTPTR_MAX, 2, NULL, &parsed, OVERLAP_ERROR);
+        PASS();
+    } _test_next:;
+    memory_cleanse(fx.sk, sizeof(fx.sk));
+    return failures;
+}
+#define ASSERT_PQ_SIGN_REFUSAL(c, p, s, cap, code) do { \
+    ASSERT_EQ(creation_claim_pq_sign_probe(c, p, s, cap, &untouched), VCS_ZCODE_CREATION_CLAIM_##code); \
+    ASSERT(untouched); \
+} while (0)
+static int creation_claim_pq_sign_refusals_test(void)
+{
+    struct creation_claim_pq_fixture fx;
+    union creation_claim_pq_scratch u = {0};
+    uint8_t other_sk[VCS_ZCODE_CREATION_CLAIM_PQ_SK_BYTES];
+    int failures = 0;
+    TEST("FIPS 205 creation claim: sign refuses and leaves outputs untouched") {
+        static uint8_t out[PQ_WIRE];
+        uint8_t saved[sizeof(u.bytes)];
+        uint8_t other_pk[VCS_ZCODE_CREATION_CLAIM_PQ_PK_BYTES];
+        struct vcs_zcode_creation_claim_pq claim;
+        size_t out_len = PQ_SENTINEL_LEN;
+        bool untouched = false;
+        ASSERT(creation_claim_pq_fixture(&fx));
+        claim = fx.claim;
+        memcpy(other_pk, fx.pk, sizeof(other_pk));
+        other_pk[0] ^= 1u;
+        memcpy(other_sk, fx.sk, sizeof(other_sk));
+        memset(out, 0xa5, sizeof(out));
+        ASSERT_PQ_SIGN(NULL, fx.pk, fx.sk, out, sizeof(out), &out_len, NULL);
+        ASSERT_PQ_SIGN(&claim, NULL, fx.sk, out, sizeof(out), &out_len, NULL);
+        ASSERT_PQ_SIGN(&claim, fx.pk, NULL, out, sizeof(out), &out_len, NULL);
+        ASSERT_PQ_SIGN(&claim, fx.pk, fx.sk, NULL, sizeof(out), &out_len, NULL);
+        ASSERT_PQ_SIGN(&claim, fx.pk, fx.sk, out, sizeof(out), NULL, NULL);
+        ASSERT_EQ(out_len, (size_t)PQ_SENTINEL_LEN);
+        ASSERT(creation_claim_pq_all(out, sizeof(out), 0xa5));
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, 0, WIRE_SIZE);
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE - 1u, WIRE_SIZE);
+        memset(claim.work_root, 0, sizeof(claim.work_root));
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, ROOT);
+        claim = fx.claim;
+        memset(claim.license_root, 0, sizeof(claim.license_root));
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, ROOT);
+        claim = fx.claim;
+        memset(claim.creator_pk, 0, sizeof(claim.creator_pk));
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, ROOT);
+        claim = fx.claim;
+        claim.claimed_at_unix = 0;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, TIME);
+        claim = fx.claim;
+        claim.claim_flags = 1u;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, FLAGS);
+        claim.claim_flags = 0x80000000u;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, FLAGS);
+        claim.claim_flags = UINT32_MAX;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, FLAGS);
+        claim = fx.claim;
+        static const char *const bad_slugs[] = {"", "Upper", "has space", "slash/x", "plus+x"};
+        for (size_t i = 0; i < sizeof(bad_slugs) / sizeof(bad_slugs[0]); i++) {
+            strcpy(claim.work_slug, bad_slugs[i]);
+            ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, SLUG_ERROR);
+        }
+        memset(claim.work_slug, 'a', sizeof(claim.work_slug));
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, SLUG_ERROR);
+        claim = fx.claim;
+        claim.work_slug[sizeof(claim.work_slug) - 1u] = 'z';
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, SLUG_ERROR);
+        claim = fx.claim;
+        memset(claim.work_slug, 'a', sizeof(claim.work_slug) - 1u);
+        claim.work_slug[sizeof(claim.work_slug) - 1u] = '\0';
+        memset(claim.parent_work_root, 0x33, sizeof(claim.parent_work_root));
+        claim.epoch_index = 0;
+        claim.claimed_at_unix = UINT64_MAX;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, other_pk, fx.sk, PQ_WIRE, KEY_ERROR);
+        memset(claim.work_slug, 0, sizeof(claim.work_slug));
+        strcpy(claim.work_slug, "a0._-b");
+        ASSERT_PQ_SIGN_REFUSAL(&claim, other_pk, fx.sk, PQ_WIRE, KEY_ERROR);
+        claim = fx.claim;
+        claim.signature[0] = 1;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, other_pk, fx.sk, PQ_WIRE, SIGNATURE);
+        claim = fx.claim;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, other_pk, fx.sk, PQ_WIRE, KEY_ERROR);
+        other_sk[sizeof(other_pk)] ^= 1u;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, other_sk, PQ_WIRE, KEY_ERROR);
+        claim.creator_pk[0] ^= 1u;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, fx.sk, PQ_WIRE, KEY_ERROR);
+        /* A secret key whose seed no longer belongs to its embedded public key signs nothing: the self-check refuses. */
+        claim = fx.claim;
+        other_sk[sizeof(other_pk)] ^= 1u;
+        other_sk[0] ^= 1u;
+        ASSERT_PQ_SIGN_REFUSAL(&claim, fx.pk, other_sk, PQ_WIRE, SIGNATURE);
+        u.claim = claim;
+        memcpy(saved, u.bytes, sizeof(saved));
+        out_len = PQ_SENTINEL_LEN;
+        ASSERT_PQ_SIGN(&u.claim, fx.pk, fx.sk, u.bytes, PQ_WIRE, &out_len, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        ASSERT_EQ(out_len, (size_t)PQ_SENTINEL_LEN);
+        ASSERT_PQ_SIGN(&claim, fx.pk, fx.sk, u.bytes + 16, PQ_WIRE, u.words + 4, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        memcpy(u.bytes + 64, fx.pk, sizeof(fx.pk));
+        memcpy(u.bytes + 256, fx.sk, sizeof(fx.sk));
+        memcpy(saved, u.bytes, sizeof(saved));
+        ASSERT_PQ_SIGN(&claim, u.bytes + 64, fx.sk, u.bytes + 16, PQ_WIRE, &out_len, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        ASSERT_PQ_SIGN(&claim, fx.pk, u.bytes + 256, u.bytes + 16, PQ_WIRE, &out_len, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        ASSERT_PQ_SIGN(&claim, u.bytes + 256 + sizeof(fx.pk), u.bytes + 256, out, sizeof(out), &out_len, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        u.claim = claim;
+        memcpy(saved, u.bytes, sizeof(saved));
+        ASSERT_PQ_SIGN(&u.claim, fx.pk, fx.sk, out, sizeof(out), u.words + 13, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        ASSERT(creation_claim_pq_all(out, sizeof(out), 0xa5));
+        memcpy(u.bytes + PQ_WIRE + 8, fx.pk, sizeof(fx.pk));
+        memcpy(saved, u.bytes, sizeof(saved));
+        ASSERT_PQ_SIGN(&claim, u.bytes + PQ_WIRE + 8, fx.sk, u.bytes, PQ_WIRE + 32u, &out_len, OVERLAP_ERROR);
+        ASSERT(memcmp(saved, u.bytes, sizeof(saved)) == 0);
+        ASSERT_PQ_SIGN(&claim, fx.pk, fx.sk, (uint8_t *)(uintptr_t)(UINTPTR_MAX - 63u), PQ_WIRE, &out_len, OVERLAP_ERROR);
+        ASSERT_PQ_SIGN(&claim, fx.pk, fx.sk, out, SIZE_MAX, &out_len, OVERLAP_ERROR);
+        ASSERT_EQ(out_len, (size_t)PQ_SENTINEL_LEN);
+        ASSERT(creation_claim_pq_all(out, sizeof(out), 0xa5));
+        PASS();
+    } _test_next:;
+    memory_cleanse(&u, sizeof(u));
+    memory_cleanse(other_sk, sizeof(other_sk));
+    memory_cleanse(fx.sk, sizeof(fx.sk));
+    return failures;
+}
+#undef ASSERT_PQ_SIGN_REFUSAL
+#undef ASSERT_PQ_SIGN
+#undef ASSERT_PQ_VERIFY
+#undef ASSERT_PQ_VERIFY_REFUSAL
 int test_zcode_commons_projection(void)
 {
-    return creation_claim_object_test() +
-           claim_epoch_object_test() +
-           commons_claim_projection_test() +
-           epoch_creation_accounting_test() +
-           epoch_creation_verify_failclosed_test() +
-           commons_rebuild_identity_test() +
-           commons_accounting_failures_test();
+    return creation_claim_object_test() + claim_epoch_object_test() +
+           commons_claim_projection_test() + epoch_creation_accounting_test() +
+           epoch_creation_verify_failclosed_test() + commons_rebuild_identity_test() +
+           commons_accounting_failures_test() + creation_claim_pq_sign_verify_test() +
+           creation_claim_pq_verify_refusals_test() + creation_claim_pq_sign_refusals_test();
 }
