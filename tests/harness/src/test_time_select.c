@@ -182,11 +182,32 @@ static int ts_test_determinism(void)
     return failures;
 }
 
+static int ts_test_wide_and_null(void)
+{
+    int failures = 0;
+    time_select_result_t r;
+    time_select_result_t zero;
+    memset(&zero, 0, sizeof zero);
+    time_select_source_t s = ts_src(0, INT64_MAX, 1);
+    TS_CHECK("widest symmetric interval midpoint",
+             time_select_intersect(&s, 1, &r) == TIME_SELECT_OK && r.mid_us == 0);
+    s.midpoint_us = -1;
+    TS_CHECK("interval reaching INT64_MIN midpoint",
+             time_select_intersect(&s, 1, &r) == TIME_SELECT_OK && r.mid_us == -1);
+    TS_CHECK("NULL sources refused and result cleared",
+             time_select_intersect(NULL, 1, &r) == TIME_SELECT_REFUSE_NULL &&
+             memcmp(&r, &zero, sizeof r) == 0);
+    TS_CHECK("oversized count refused before reading sources",
+             time_select_intersect(&s, SIZE_MAX, &r) == TIME_SELECT_REFUSE_TOO_MANY && !r.ok);
+    return failures;
+}
+
 int test_time_select(void);
 int test_time_select(void)
 {
     printf("\n=== time_select tests ===\n");
     int failures = 0;
+    failures += ts_test_wide_and_null();
     failures += ts_test_agree_and_exclude();
     failures += ts_test_split_no_majority();
     failures += ts_test_single_source();

@@ -51,13 +51,24 @@ int64_t time_auth_mono_us(void)
 
 int64_t time_auth_wall_us(void)
 {
-    return platform_time_realtime_us();
+    int64_t ms = clock_now_wall_ms();
+    if (ms > INT64_MAX / 1000) return INT64_MAX;
+    if (ms < INT64_MIN / 1000) return INT64_MIN;
+    return ms * 1000;
+}
+
+/* Telemetry clips unrepresentable differences to the nearest endpoint. */
+static int64_t skew_difference(int64_t a, int64_t b)
+{
+    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+    return a - b;
 }
 
 /* Shared fold logic for both the real sampler and the test-injection seam. */
 static void fold_observation(int64_t mono_us, int64_t wall_us)
 {
-    int64_t offset_us = wall_us - mono_us;
+    int64_t offset_us = skew_difference(wall_us, mono_us);
 
     if (!atomic_load(&g_have_baseline)) {
         /* First sample: seed the baseline only — nothing to compare yet. */
@@ -71,11 +82,11 @@ static void fold_observation(int64_t mono_us, int64_t wall_us)
 
     int64_t prev_mono_us   = atomic_load(&g_prev_mono_us);
     int64_t prev_offset_us = atomic_load(&g_prev_offset_us);
-    int64_t delta_offset_us = offset_us - prev_offset_us;
-    int64_t abs_delta_us = delta_offset_us < 0 ? -delta_offset_us : delta_offset_us;
-    int64_t dt_mono_us = mono_us - prev_mono_us;
+    int64_t delta_offset_us = skew_difference(offset_us, prev_offset_us);
+    int64_t dt_mono_us = skew_difference(mono_us, prev_mono_us);
 
-    if (abs_delta_us > TIME_AUTH_STEP_THRESHOLD_US) {
+    if (delta_offset_us > TIME_AUTH_STEP_THRESHOLD_US ||
+        delta_offset_us < -TIME_AUTH_STEP_THRESHOLD_US) {
         /* A discrete jump — record it, but do NOT fold it into the drift
          * EWMA (it is not the slow slew the EWMA is meant to track). */
         atomic_fetch_add(&g_step_count, 1);
@@ -90,6 +101,8 @@ static void fold_observation(int64_t mono_us, int64_t wall_us)
         int64_t rate_milli_ppm =
             (delta_offset_us * 1000000000LL) / dt_mono_us;
         int64_t ewma_old = atomic_load(&g_drift_ppm_milli_ewma);
+        /* Rates and their EWMA stay within +/-500000 * 1e9, so
+         * both this difference and the convex update fit int64_t. */
         int64_t ewma_new = ewma_old +
             (rate_milli_ppm - ewma_old) / TIME_AUTH_EWMA_SHIFT_DIVISOR;
         atomic_store(&g_drift_ppm_milli_ewma, ewma_new);
@@ -122,7 +135,7 @@ void time_auth_skew_report(struct time_auth_skew_report *out)
     int64_t last_step_mono_us = atomic_load(&g_last_step_mono_us);
     out->last_step_age_us = (last_step_mono_us == 0)
         ? -1
-        : (time_auth_mono_us() - last_step_mono_us);
+        : skew_difference(time_auth_mono_us(), last_step_mono_us);
 }
 
 int64_t time_auth_step_count(void)

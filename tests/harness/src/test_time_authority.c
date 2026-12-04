@@ -19,6 +19,8 @@
 
 #include "test/test_core.h"
 #include "util/time_authority.h"
+#include "util/timedata.h"
+#include "platform/clock.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -31,11 +33,78 @@
     else { printf("FAIL\n"); failures++; } \
 } while (0)
 
+static int ta_test_extremes(void)
+{
+    int failures = 0;
+    struct time_auth_skew_report r;
+    time_auth_reset_for_testing();
+    time_auth_skew_report(NULL);
+    time_auth_observe_for_testing(INT64_MIN, INT64_MAX);
+    time_auth_skew_report(&r);
+    TA_CHECK("offset clips positive overflow", r.offset_us == INT64_MAX);
+    time_auth_observe_for_testing(INT64_MAX, INT64_MIN);
+    time_auth_skew_report(&r);
+    TA_CHECK("offset and step clip negative overflow",
+             r.offset_us == INT64_MIN && r.last_step_magnitude_us == INT64_MIN);
+    time_auth_observe_for_testing(INT64_MIN, 0);
+    time_auth_skew_report(&r);
+    TA_CHECK("step clips positive overflow", r.last_step_magnitude_us == INT64_MAX);
+    TA_CHECK("step age clips overflow", r.last_step_age_us == INT64_MAX);
+    time_auth_reset_for_testing();
+    time_auth_observe_for_testing(INT64_MIN, INT64_MIN);
+    time_auth_observe_for_testing(INT64_MAX, INT64_MAX);
+    time_auth_skew_report(&r);
+    TA_CHECK("elapsed time overflow stays stable",
+             r.drift_ppm_milli == 0 && r.step_count == 0);
+    time_auth_reset_for_testing();
+    return failures;
+}
+
+static int ta_test_peer_arguments(void)
+{
+    int failures = 0;
+    unsigned char address = 0;
+    int64_t before = GetTimeOffset();
+    AddTimeData(NULL, 1, INT64_MAX);
+    AddTimeData(NULL, 0, INT64_MIN);
+    AddTimeData(&address, 0, INT64_MAX);
+    AddTimeData(&address, -1, INT64_MIN);
+    TA_CHECK("invalid peer addresses leave offset unchanged", GetTimeOffset() == before);
+    return failures;
+}
+
+static int64_t ta_wall_fixture(void *self)
+{
+    return *(const int64_t *)self;
+}
+
+static int ta_test_wall_bounds(void)
+{
+    int failures = 0;
+    int64_t ms = INT64_MAX;
+    const clock_iface_t *saved = clock_default();
+    const clock_iface_t fixture = {.now_wall_ms = ta_wall_fixture, .self = &ms};
+    clock_set_default(&fixture);
+    TA_CHECK("wall conversion clips positive overflow", time_auth_wall_us() == INT64_MAX);
+    ms = INT64_MIN;
+    TA_CHECK("wall conversion clips negative overflow", time_auth_wall_us() == INT64_MIN);
+    ms = INT64_MAX / 1000;
+    TA_CHECK("wall conversion exact at upper boundary", time_auth_wall_us() == ms * 1000);
+    ms = INT64_MIN / 1000;
+    TA_CHECK("wall conversion exact at lower boundary", time_auth_wall_us() == ms * 1000);
+    clock_set_default(saved);
+    return failures;
+}
+
 int test_time_authority(void);
 int test_time_authority(void)
 {
     printf("\n=== time_authority tests ===\n");
     int failures = 0;
+
+    failures += ta_test_extremes();
+    failures += ta_test_peer_arguments();
+    failures += ta_test_wall_bounds();
 
     /* ── mono/wall clock sanity ──────────────────────────────────── */
     {

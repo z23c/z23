@@ -42,7 +42,11 @@ int64_t GetTimeOffset(void)
 
 int64_t GetAdjustedTime(void)
 {
-    return GetTime() + GetTimeOffset();
+    int64_t now = GetTime();
+    int64_t offset = GetTimeOffset();
+    if (offset > 0 && now > INT64_MAX - offset) return INT64_MAX;
+    if (offset < 0 && now < INT64_MIN - offset) return INT64_MIN;
+    return now + offset;
 }
 
 static int cmp_i64(const void *a, const void *b)
@@ -54,6 +58,7 @@ static int cmp_i64(const void *a, const void *b)
 
 void AddTimeData(const unsigned char *ip, int ip_len, int64_t nOffsetSample)
 {
+    if (!ip || ip_len <= 0) return;
     ensure_init();
     LOCK(cs_nTimeOffset);
 
@@ -66,7 +71,6 @@ void AddTimeData(const unsigned char *ip, int ip_len, int64_t nOffsetSample)
      * truncated prefix will dedupe; the worst case is rejecting a few
      * legit samples, never a memory overflow. */
     int key_len = ip_len;
-    if (key_len < 0) key_len = 0;
     if (key_len > ADDR_KEY_MAX) key_len = ADDR_KEY_MAX;
 
     /* Check for duplicate */
