@@ -136,7 +136,9 @@ int main(int argc, char **argv)
 {
     if (argc < 3 || argc > 4) {
         fprintf(stderr,
-                "usage: %s <host> <port> [budget_ms=%d]\n", argv[0],
+                "usage: %s <host> <port> [budget_ms=%d]\n"
+                "Check whether a peer supports the authenticated file-service handshake.\n"
+                "Use the peer's file-service port and a positive time budget in milliseconds.\n", argv[0],
                 PROBE_DEFAULT_BUDGET_MS);
         return PROBE_RC_USAGE;
     }
@@ -147,7 +149,7 @@ int main(int argc, char **argv)
         char *end = NULL;
         budget_ms = strtol(argv[3], &end, 10);
         if (end == argv[3] || *end != '\0' || budget_ms <= 0) {
-            fprintf(stderr, "fs_handshake_probe: invalid budget_ms '%s'\n",
+            fprintf(stderr, "fs_handshake_probe: invalid budget_ms '%s'; enter a positive whole number of milliseconds, such as 4000\n",
                     argv[3]);
             return PROBE_RC_USAGE;
         }

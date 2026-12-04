@@ -90,7 +90,7 @@ static int check_file(const char *path)
 {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
-        fprintf(stderr, "check_observability_pairing: cannot open %s\n", path);
+        fprintf(stderr, "check_observability_pairing: cannot open %s; check that the source file exists and you have permission to read it, then retry\n", path);
         return -1;
     }
 
@@ -102,7 +102,7 @@ static int check_file(const char *path)
 
     if (ferror(fp)) {
         fclose(fp);
-        fprintf(stderr, "check_observability_pairing: read failed: %s\n", path);
+        fprintf(stderr, "check_observability_pairing: read failed: %s; check that the source file is readable and the storage is available, then retry\n", path);
         return -1;
     }
     fclose(fp);

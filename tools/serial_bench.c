@@ -356,7 +356,11 @@ static int parse_bench_args(int argc, char **argv, const char **corpus,
         else {
             fprintf(stderr,
                     "usage: %s [--corpus=FILE] [--reps=N] [--cpu=N] [--csv]"
-                    " [--self-test]\n", argv[0]);
+                    " [--self-test]\n"
+                    "Measure block decoding speed and verify that the decoded results agree.\n"
+                    "FILE contains one raw block as hexadecimal text per line; omit --corpus to use synthetic data.\n"
+                    "Use --reps for repetitions (3 to 501), --cpu for a CPU index, or --csv for CSV results.\n"
+                    "Use --self-test to also check that a changed digest is rejected.\n", argv[0]);
             return 1;
         }
     }
