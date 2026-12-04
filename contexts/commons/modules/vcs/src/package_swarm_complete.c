@@ -112,7 +112,9 @@ static size_t announce_completed_root(struct vcs_swarm_engine *engine,
             VCS_PACKAGE_STORE_OK) {
             free(wire);
             LOG_WARN(SWARM_COMPLETE_LOG,
-                     "complete announce skipped: manifest unreadable");
+                     "Cannot tell peers this package is ready: its manifest "
+                     "could not be read. Check that the package is available "
+                     "in the local store, then try sharing it again.");
             return 0;
         }
         struct vcs_package_manifest parsed;
@@ -120,7 +122,9 @@ static size_t announce_completed_root(struct vcs_swarm_engine *engine,
         if (!ok) {
             free(wire);
             LOG_WARN(SWARM_COMPLETE_LOG,
-                     "complete announce skipped: manifest unparseable");
+                     "Cannot tell peers this package is ready: its manifest "
+                     "could not be decoded. Fetch a verified copy of the "
+                     "package, then try sharing it again.");
             return 0;
         }
         body.manifest_bytes = (uint32_t)wire_len;

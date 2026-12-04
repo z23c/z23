@@ -394,7 +394,9 @@ static enum vcs_package_transport_result transport_open_complete_carrier(
         *wire_out = NULL;
         vcs_package_manifest_free(outer);
         LOG_RETURN(VCS_PACKAGE_TRANSPORT_ERR_MANIFEST,
-                   "vcs.package.transport", "carrier root rejected");
+                   "vcs.package.transport", "Cannot open the package transfer: "
+                   "its manifest is missing, unreadable, or does not match "
+                   "the requested root. Fetch the transfer again and retry.");
     }
     /* Metadata can arrive before source chunks during a swarm transfer.
      * Refuse that prefix before any inner manifest, recipe, or signed release
@@ -407,7 +409,9 @@ static enum vcs_package_transport_result transport_open_complete_carrier(
         *wire_out = NULL;
         vcs_package_manifest_free(outer);
         LOG_RETURN(VCS_PACKAGE_TRANSPORT_ERR_STORE,
-                   "vcs.package.transport", "carrier CAS incomplete");
+                   "vcs.package.transport", "The package transfer is not yet "
+                   "available in full. Wait for the download to finish, "
+                   "then try importing it again.");
     }
     return VCS_PACKAGE_TRANSPORT_OK;
 }

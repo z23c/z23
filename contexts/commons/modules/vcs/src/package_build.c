@@ -112,7 +112,8 @@ enum vcs_package_build_error vcs_package_build_set_toolchain_capsule(
 {
     if (!r || !capsule_root)
         LOG_RETURN(VCS_PACKAGE_BUILD_ERR_NULL, BUILD_LOG,
-                   "null argument binding a toolchain capsule root");
+                   "Cannot record the build tools: the receipt or toolchain "
+                   "capsule root is missing. Supply both and try again.");
     if (build_root_is_zero(capsule_root))
         return VCS_PACKAGE_BUILD_ERR_CAPSULE;
     memcpy(r->toolchain_capsule_root, capsule_root, 32);
