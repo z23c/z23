@@ -1692,6 +1692,7 @@ AGENT_IMPACT_RULE("contexts/commons/services/src/zcode_c23_corpus_service.c|cont
  * test source proves through its own registered group, like the commons
  * row above. */
 AGENT_IMPACT_RULE("tests/harness/src/test_zcode_commons_projection.c", "zcode_commons_projection")
+AGENT_IMPACT_RULE("tests/harness/src/test_zcode_claim_epoch_pq.c", "zcode_claim_epoch_pq")
 AGENT_IMPACT_RULE("tests/harness/src/test_zcode_family_admission.c", "zcode_family_admission")
 AGENT_IMPACT_RULE("tools/command/native_zcode_commons_command.c|tests/harness/src/test_zcode_creation_attribution.c", "zcode_creation_attribution zcode_package_fork read_leaf_no_datadir_write cli_render command_registry_catalog make_lint_gates")
 /* Package search/show presentation is a pure service island. The resident

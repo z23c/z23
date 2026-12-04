@@ -1,14 +1,21 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: canonical simulation-only epoch proposal over signed v2 claims. */
+ * Purpose: canonical simulation-only epoch proposal over signed v2 claims,
+ * and an allocation-free SLH-DSA-SHAKE-192s claim-epoch envelope. */
 
 #include "vcs/zcode_claim_epoch.h"
 
 #include "base/bytes.h"
 #include "base/checked.h"
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -328,4 +335,323 @@ enum vcs_zcode_claim_epoch_error vcs_zcode_claim_epoch_from_selection(
         return VCS_ZCODE_CLAIM_EPOCH_NULL;
     return claim_epoch_copy_selection(input, policy_root,
                                       claim_projection_root, result, out);
+}
+
+static_assert(VCS_CLAIM_EPOCH_PQ_BODY_BYTES == 240u, "claim epoch body");
+static_assert(VCS_CLAIM_EPOCH_PQ_PK_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
+              "SLH-DSA-SHAKE-192s public key");
+static_assert(VCS_CLAIM_EPOCH_PQ_SK_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
+              "SLH-DSA-SHAKE-192s secret key");
+static_assert(VCS_CLAIM_EPOCH_PQ_SIG_BYTES ==
+                  (size_t)ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+              "SLH-DSA-SHAKE-192s signature");
+static_assert(VCS_CLAIM_EPOCH_PQ_PK_OFFSET + VCS_CLAIM_EPOCH_PQ_PK_BYTES ==
+                  VCS_CLAIM_EPOCH_PQ_SK_BYTES,
+              "public key is the second half of the secret key");
+static_assert(sizeof(size_t) == sizeof(uintptr_t), "address span");
+static_assert(offsetof(struct vcs_claim_epoch_pq, signature) ==
+                  VCS_CLAIM_EPOCH_PQ_BODY_BYTES,
+              "signature follows the signed body");
+static_assert(sizeof(struct vcs_claim_epoch_pq) ==
+                  VCS_CLAIM_EPOCH_PQ_BODY_BYTES + VCS_CLAIM_EPOCH_PQ_SIG_BYTES,
+              "record is body || signature");
+
+/* A span that wraps the address space still counts. Unsigned wrap is defined.
+ * Empty spans and NULL do not overlap anything. */
+static bool cepq_contains(uintptr_t base, size_t len, uintptr_t point)
+{
+    uintptr_t span = (uintptr_t)len;
+    uintptr_t end = base + span;
+    if (base > UINTPTR_MAX - span)
+        return point >= base || point < end;
+    return point >= base && point < end;
+}
+
+static bool cepq_overlap(const void *a, size_t a_len,
+                         const void *b, size_t b_len)
+{
+    uintptr_t a0;
+    uintptr_t b0;
+    if (a == NULL || b == NULL || a_len == 0 || b_len == 0)
+        return false;
+    a0 = (uintptr_t)a;
+    b0 = (uintptr_t)b;
+    if (cepq_contains(a0, a_len, b0))
+        return true;
+    return cepq_contains(b0, b_len, a0);
+}
+
+static bool cepq_pk_match(const uint8_t *a, const uint8_t *b)
+{
+    uint8_t diff = 0;
+    size_t i;
+    for (i = 0; i < VCS_CLAIM_EPOCH_PQ_PK_BYTES; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
+}
+
+static bool cepq_slug_char(unsigned char c)
+{
+    if (c >= 'a' && c <= 'z')
+        return true;
+    if (c >= '0' && c <= '9')
+        return true;
+    return c == '.' || c == '_' || c == '/' || c == '-';
+}
+
+static bool cepq_slug_ok(const char slug[VCS_CLAIM_EPOCH_PQ_SLUG_BYTES])
+{
+    size_t i = 0;
+    if (slug[0] == '\0')
+        return false;
+    while (i < VCS_CLAIM_EPOCH_PQ_SLUG_BYTES && slug[i] != '\0') {
+        bool ok = cepq_slug_char((unsigned char)slug[i]);
+        if (!ok)
+            return false;
+        i++;
+    }
+    if (i == VCS_CLAIM_EPOCH_PQ_SLUG_BYTES)
+        return false;
+    while (i < VCS_CLAIM_EPOCH_PQ_SLUG_BYTES) {
+        if (slug[i] != '\0')
+            return false;
+        i++;
+    }
+    return true;
+}
+
+static bool cepq_record_ok(const struct vcs_claim_epoch_pq *epoch)
+{
+    bool slug;
+    if (epoch == NULL)
+        return false;
+    slug = cepq_slug_ok(epoch->epoch_slug);
+    if (!slug)
+        return false;
+    return epoch->opened_at_unix <= epoch->closes_at_unix;
+}
+
+static void cepq_write_body(uint8_t *body, const struct vcs_claim_epoch_pq *epoch)
+{
+    size_t off = 0;
+    memcpy(body + off, epoch->epoch_root, VCS_CLAIM_EPOCH_PQ_ROOT_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_ROOT_BYTES;
+    memcpy(body + off, epoch->prev_epoch_root, VCS_CLAIM_EPOCH_PQ_ROOT_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_ROOT_BYTES;
+    memcpy(body + off, epoch->claims_merkle_root, VCS_CLAIM_EPOCH_PQ_ROOT_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_ROOT_BYTES;
+    memcpy(body + off, epoch->steward_pk, VCS_CLAIM_EPOCH_PQ_PK_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_PK_BYTES;
+    zcl_write_u64_le(body + off, epoch->epoch_number);
+    off += 8u;
+    zcl_write_i64_le(body + off, epoch->opened_at_unix);
+    off += 8u;
+    zcl_write_i64_le(body + off, epoch->closes_at_unix);
+    off += 8u;
+    zcl_write_u32_le(body + off, epoch->claim_count);
+    off += 4u;
+    zcl_write_u32_le(body + off, epoch->epoch_flags);
+    off += 4u;
+    memcpy(body + off, epoch->epoch_slug, VCS_CLAIM_EPOCH_PQ_SLUG_BYTES);
+}
+
+static void cepq_read_body(struct vcs_claim_epoch_pq *epoch, const uint8_t *body)
+{
+    size_t off = 0;
+    memcpy(epoch->epoch_root, body + off, VCS_CLAIM_EPOCH_PQ_ROOT_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_ROOT_BYTES;
+    memcpy(epoch->prev_epoch_root, body + off, VCS_CLAIM_EPOCH_PQ_ROOT_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_ROOT_BYTES;
+    memcpy(epoch->claims_merkle_root, body + off, VCS_CLAIM_EPOCH_PQ_ROOT_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_ROOT_BYTES;
+    memcpy(epoch->steward_pk, body + off, VCS_CLAIM_EPOCH_PQ_PK_BYTES);
+    off += VCS_CLAIM_EPOCH_PQ_PK_BYTES;
+    epoch->epoch_number = zcl_read_u64_le(body + off);
+    off += 8u;
+    epoch->opened_at_unix = zcl_read_i64_le(body + off);
+    off += 8u;
+    epoch->closes_at_unix = zcl_read_i64_le(body + off);
+    off += 8u;
+    epoch->claim_count = zcl_read_u32_le(body + off);
+    off += 4u;
+    epoch->epoch_flags = zcl_read_u32_le(body + off);
+    off += 4u;
+    memcpy(epoch->epoch_slug, body + off, VCS_CLAIM_EPOCH_PQ_SLUG_BYTES);
+}
+
+static bool cepq_sign_alias(const struct vcs_claim_epoch_pq *epoch,
+                            const uint8_t *sk, const uint8_t *out,
+                            size_t out_cap, const size_t *out_len)
+{
+    size_t es = sizeof(*epoch);
+    size_t ss = VCS_CLAIM_EPOCH_PQ_SK_BYTES;
+    size_t ls = sizeof(*out_len);
+    if (cepq_overlap(epoch, es, sk, ss))
+        return true;
+    if (cepq_overlap(epoch, es, out, out_cap))
+        return true;
+    if (cepq_overlap(epoch, es, out_len, ls))
+        return true;
+    if (cepq_overlap(sk, ss, out, out_cap))
+        return true;
+    if (cepq_overlap(sk, ss, out_len, ls))
+        return true;
+    return cepq_overlap(out, out_cap, out_len, ls);
+}
+
+static bool cepq_sign_commit(const struct vcs_claim_epoch_pq *epoch,
+                             const uint8_t *sk, uint8_t *out, size_t *out_len)
+{
+    uint8_t scratch[VCS_CLAIM_EPOCH_PQ_WIRE_BYTES];
+    uint8_t *body = scratch + VCS_CLAIM_EPOCH_PQ_BODY_OFFSET;
+    uint8_t *sig = scratch + VCS_CLAIM_EPOCH_PQ_SIG_OFFSET;
+    size_t sig_len = 0;
+    bool signed_ok;
+    bool verified = false;
+    memset(scratch, 0, sizeof scratch);
+    cepq_write_body(body, epoch);
+    signed_ok = zcl_slhdsa_envelope_sign(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_CLAIM_EPOCH_PQ_DOMAIN,
+        body, VCS_CLAIM_EPOCH_PQ_BODY_BYTES,
+        sk, VCS_CLAIM_EPOCH_PQ_SK_BYTES,
+        sig, VCS_CLAIM_EPOCH_PQ_SIG_BYTES, &sig_len);
+    if (signed_ok && sig_len == VCS_CLAIM_EPOCH_PQ_SIG_BYTES)
+        verified = zcl_slhdsa_envelope_verify(
+            ZCL_SLHDSA_ENV_SHAKE_192S, VCS_CLAIM_EPOCH_PQ_DOMAIN,
+            body, VCS_CLAIM_EPOCH_PQ_BODY_BYTES,
+            epoch->steward_pk, VCS_CLAIM_EPOCH_PQ_PK_BYTES,
+            sig, sig_len);
+    if (verified) {
+        memcpy(scratch, VCS_CLAIM_EPOCH_PQ_DOMAIN,
+               sizeof VCS_CLAIM_EPOCH_PQ_DOMAIN);
+        memcpy(out, scratch, VCS_CLAIM_EPOCH_PQ_WIRE_BYTES);
+        *out_len = VCS_CLAIM_EPOCH_PQ_WIRE_BYTES;
+    }
+    memory_cleanse(scratch, sizeof scratch);
+    return verified;
+}
+
+bool vcs_claim_epoch_pq_sign(const struct vcs_claim_epoch_pq *epoch,
+                             const uint8_t sk[VCS_CLAIM_EPOCH_PQ_SK_BYTES],
+                             uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    bool ptrs;
+    bool alias;
+    bool shaped;
+    bool pk_ok;
+    ptrs = epoch != NULL && sk != NULL && out != NULL && out_len != NULL;
+    if (!ptrs)
+        return false;
+    alias = cepq_sign_alias(epoch, sk, out, out_cap, out_len);
+    if (alias)
+        return false;
+    *out_len = 0;
+    shaped = out_cap >= VCS_CLAIM_EPOCH_PQ_WIRE_BYTES && cepq_record_ok(epoch);
+    if (!shaped)
+        return false;
+    pk_ok = cepq_pk_match(sk + VCS_CLAIM_EPOCH_PQ_PK_OFFSET, epoch->steward_pk);
+    if (!pk_ok)
+        return false;
+    return cepq_sign_commit(epoch, sk, out, out_len);
+}
+
+static bool cepq_verify_alias(const uint8_t *wire, size_t wire_len,
+                              const uint8_t *pin,
+                              const struct vcs_claim_epoch_pq *out)
+{
+    bool wire_out;
+    bool wire_pin;
+    bool out_pin;
+    wire_out = out != NULL &&
+               cepq_overlap(wire, wire_len, out, sizeof(*out));
+    wire_pin = pin != NULL &&
+               cepq_overlap(wire, wire_len, pin, VCS_CLAIM_EPOCH_PQ_PK_BYTES);
+    out_pin = out != NULL && pin != NULL &&
+              cepq_overlap(out, sizeof(*out), pin, VCS_CLAIM_EPOCH_PQ_PK_BYTES);
+    return wire_out || wire_pin || out_pin;
+}
+
+static void cepq_wipe_out(const uint8_t *wire, size_t wire_len,
+                          const uint8_t *pin,
+                          struct vcs_claim_epoch_pq *out)
+{
+    bool safe;
+    if (out == NULL)
+        return;
+    safe = cepq_overlap(wire, wire_len, out, sizeof(*out)) == false &&
+           cepq_overlap(pin, VCS_CLAIM_EPOCH_PQ_PK_BYTES,
+                        out, sizeof(*out)) == false;
+    if (safe)
+        memset(out, 0, sizeof(*out));
+}
+
+static bool cepq_verify_crypto(const uint8_t *body, const uint8_t *sig,
+                               const uint8_t *pin,
+                               const struct vcs_claim_epoch_pq *decoded)
+{
+    bool pin_ok = pin == NULL ||
+                  cepq_pk_match(pin, decoded->steward_pk);
+    if (!pin_ok)
+        return false;
+    return zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_CLAIM_EPOCH_PQ_DOMAIN,
+        body, VCS_CLAIM_EPOCH_PQ_BODY_BYTES,
+        decoded->steward_pk, VCS_CLAIM_EPOCH_PQ_PK_BYTES,
+        sig, VCS_CLAIM_EPOCH_PQ_SIG_BYTES);
+}
+
+static bool cepq_verify_decode(const uint8_t *wire, const uint8_t *pin,
+                               struct vcs_claim_epoch_pq *decoded)
+{
+    const uint8_t *body = wire + VCS_CLAIM_EPOCH_PQ_BODY_OFFSET;
+    const uint8_t *sig = wire + VCS_CLAIM_EPOCH_PQ_SIG_OFFSET;
+    bool magic;
+    bool shaped;
+    magic = memcmp(wire, VCS_CLAIM_EPOCH_PQ_DOMAIN,
+                   sizeof VCS_CLAIM_EPOCH_PQ_DOMAIN) == 0;
+    if (!magic)
+        return false;
+    cepq_read_body(decoded, body);
+    memcpy(decoded->signature, sig, VCS_CLAIM_EPOCH_PQ_SIG_BYTES);
+    shaped = cepq_record_ok(decoded);
+    if (!shaped)
+        return false;
+    return cepq_verify_crypto(body, sig, pin, decoded);
+}
+
+bool vcs_claim_epoch_pq_verify(const uint8_t *wire, size_t wire_len,
+                               const uint8_t *steward_pin,
+                               struct vcs_claim_epoch_pq *out)
+{
+    struct vcs_claim_epoch_pq decoded;
+    bool sized;
+    bool alias;
+    bool ok;
+    sized = wire != NULL && wire_len == VCS_CLAIM_EPOCH_PQ_WIRE_BYTES;
+    alias = cepq_verify_alias(wire, wire_len, steward_pin, out);
+    if (!sized || alias) {
+        cepq_wipe_out(wire, wire_len, steward_pin, out);
+        return false;
+    }
+    memset(&decoded, 0, sizeof decoded);
+    ok = cepq_verify_decode(wire, steward_pin, &decoded);
+    if (ok && out != NULL)
+        memcpy(out, &decoded, sizeof decoded);
+    memory_cleanse(&decoded, sizeof decoded);
+    if (!ok)
+        cepq_wipe_out(wire, wire_len, steward_pin, out);
+    return ok;
+}
+
+bool vcs_claim_epoch_pq_active(const struct vcs_claim_epoch_pq *epoch,
+                               int64_t now_unix)
+{
+    bool shaped = cepq_record_ok(epoch);
+    if (!shaped)
+        return false;
+    if (now_unix < epoch->opened_at_unix)
+        return false;
+    return now_unix <= epoch->closes_at_unix;
 }
