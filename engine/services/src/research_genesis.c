@@ -95,12 +95,12 @@ struct zcl_result research_genesis_read(size_t *wire_len, char *message,
     size_t text_len;
 
     if (!wire_len || !message)
-        return ZCL_ERR(-1, "Missing genesis");
+        return ZCL_ERR(-1, "Cannot read the first block: provide storage for its size and message.");
     if (message_cap == 0)
-        return ZCL_ERR(-2, "Genesis cap refused");
+        return ZCL_ERR(-2, "Cannot copy the first block's message: provide a nonempty output buffer.");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->genesis_wire || d->genesis_wire_len == 0)
-        return ZCL_ERR(-3, "Research genesis missing");
+        return ZCL_ERR(-3, "The Ironwood first block is unavailable. Check that this build includes the Ironwood research profile.");
     if (!coinbase_text(d->genesis_wire, d->genesis_wire_len, &text, &text_len))
         return ZCL_ERR(-4, "Genesis message refused");
     if (text_len + 1 > message_cap)

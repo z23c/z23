@@ -34,7 +34,7 @@ struct zcl_result research_header_read(struct research_header *out)
         return ZCL_ERR(-1, "Missing header");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->genesis_wire || d->genesis_wire_len < BLOCK_HEADER_SIZE)
-        return ZCL_ERR(-2, "Research header missing");
+        return ZCL_ERR(-2, "The Ironwood first block's header is unavailable or incomplete. Check that this build includes the Ironwood research profile.");
     w = d->genesis_wire;
     memset(&tmp, 0, sizeof tmp);
     tmp.version = zcl_read_i32_le(w);

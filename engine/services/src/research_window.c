@@ -30,9 +30,9 @@ static struct zcl_result read_bytes(const char *path, unsigned char *buf,
     if (fclose(f) != 0)
         return ZCL_ERR(-5, "Window manifest unreadable");
     if (n == 0)
-        return ZCL_ERR(-6, "Window manifest empty");
+        return ZCL_ERR(-6, "The ballot manifest file is empty. Use the complete Ironwood release manifest.");
     if (n == cap)
-        return ZCL_ERR(-7, "Window manifest too large");
+        return ZCL_ERR(-7, "The ballot manifest exceeds the supported file size. Use the Ironwood release manifest without extra content.");
     *out_n = n;
     return ZCL_OK;
 }
@@ -51,7 +51,7 @@ static struct zcl_result schedules(const struct miner_signal_catalog_pin *pin,
     if (!r.ok)
         return r;
     if (first.start != second.start || first.window != second.window)
-        return ZCL_ERR(-8, "Window slots disagree");
+        return ZCL_ERR(-8, "The ballot schedules have different start heights or voting periods. Use matching schedules from the same Ironwood release.");
     out->start = first.start;
     out->window = first.window;
     out->votes = miner_signal_required_votes(first.window);
@@ -71,7 +71,7 @@ static struct zcl_result window_from_bytes(const unsigned char *bytes, size_t n,
     if (!json_read(&manifest, (const char *)bytes, n) ||
         manifest.type != JSON_ARR || json_size(&manifest) != 4) {
         json_free(&manifest);
-        return ZCL_ERR(-9, "Window manifest refused");
+        return ZCL_ERR(-9, "The ballot manifest must be a JSON list with four entries. Check that you selected the Ironwood release manifest.");
     }
     r = miner_signal_catalog_pin_parse(json_at(&manifest, 0),
                                        json_at(&manifest, 1),
@@ -98,7 +98,7 @@ struct zcl_result research_window_read(const char *path,
         return ZCL_ERR(-2, "Missing window path");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain)
-        return ZCL_ERR(-3, "Research window missing");
+        return ZCL_ERR(-3, "The Ironwood chain settings are unavailable. Check that this build includes the Ironwood research profile.");
     r = read_bytes(path, buf, sizeof buf, &n);
     if (!r.ok)
         return r;
