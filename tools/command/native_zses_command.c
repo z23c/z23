@@ -405,6 +405,8 @@ void zcl_native_handle_ops_mesh_join_status(
     const char *endpoint = mesh_join_endpoint(request->input);
     json_set_object(&reply->data);
     if (!mesh_fill_join_status(endpoint ? endpoint : "", &reply->data)) {
-        zses_fail(reply, "PEERINFO_FAILED", "getpeerinfo failed", "endpoint");
+        zses_fail(reply, "PEERINFO_FAILED", "Could not read the node's peer list. "
+                  "Check that the node is running and its RPC connection is available, "
+                  "then try again.", "endpoint");
     }
 }

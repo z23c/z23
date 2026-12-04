@@ -105,7 +105,8 @@ static bool zrc_saved(struct zrc *z)
 {
     size_t changes = 0;
     if (!zcl_package_copy_unsaved(&z->copy, &changes)) {
-        zrc_fail(z, "STATUS_FAILED", "the copy's status scan failed",
+        zrc_fail(z, "STATUS_FAILED", "Could not check this copy for unsaved edits. "
+                 "Check that its directory is readable, then try again.",
                  z->copy_dir);
         return false;
     }

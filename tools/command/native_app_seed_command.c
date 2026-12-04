@@ -367,8 +367,9 @@ static void asc_publish(struct asc *s)
     struct zcl_command_reply *pub =
         zcl_calloc(1, sizeof(*pub), "app.seed.publication");
     if (!pub) {
-        asc_fail(s, "ALLOCATION_FAILED", false, "publication reply "
-                 "allocation failed", ASC_COMMAND);
+        asc_fail(s, "ALLOCATION_FAILED", false, "There is not enough memory to "
+                 "prepare the publication response. Close unused applications, "
+                 "then try again.", ASC_COMMAND);
         return;
     }
     if (!asc_signed_wire(s, &wire, &wire_len)) {
