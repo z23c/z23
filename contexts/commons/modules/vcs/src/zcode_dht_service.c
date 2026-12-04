@@ -447,11 +447,10 @@ static void dht_service_report_expired_delegation(void) {
   struct blocker_record b;
   if (blocker_init(&b, "zcode_dht.own_delegation_expired", "zcode_dht",
                    BLOCKER_DEPENDENCY,
-                   "own ZCODE DHT delegation (delegation.v1) is expired "
-                   "and this process does not hold the master ZID seed "
-                   "needed to re-sign it — an operator must run the "
-                   "zcode.network.delegate command with that seed file "
-                   "to renew"))
+                   "Your ZCODE network authorization (delegation.v1) has expired. "
+                   "This process cannot renew it without the master ZID seed. "
+                   "Ask the operator to run zcode.network.delegate with the master "
+                   "ZID seed file to renew network access."))
     (void)blocker_set(&b);
 }
 

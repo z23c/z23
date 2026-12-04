@@ -162,7 +162,7 @@ void vcs_zcode_dht_service_persistence_commit(
     return;
   if (!written) {
     vcs_zcode_dht_service_set_error(
-        s, snapshot->error[0] ? snapshot->error : "contacts write failed");
+        s, snapshot->error[0] ? snapshot->error : "Could not save network contacts. Check free disk space and data directory write permissions.");
     return;
   }
   s->persistence_save_count++;

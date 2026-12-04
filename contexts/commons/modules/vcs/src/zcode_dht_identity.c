@@ -91,7 +91,7 @@ static bool atomic_write_0600(const char *dir, const char *path,
                      (unsigned long long)os_proc_current_pid(),
                      (unsigned long long)seq);
     if (n <= 0 || (size_t)n >= sizeof(temp))
-        return io_error(err, err_cap, "DHT identity temp path too long");
+        return io_error(err, err_cap, "DHT identity save path is too long. Use a shorter data directory path.");
     struct platform_private_file file;
     platform_private_file_init(&file);
     bool ok = platform_private_file_create(temp, &file) &&
@@ -102,7 +102,7 @@ static bool atomic_write_0600(const char *dir, const char *path,
     if (!ok) {
         platform_private_file_close(&file);
         (void)platform_private_file_unlink_missing_ok(temp);
-        return io_error(err, err_cap, "cannot persist DHT identity temp");
+        return io_error(err, err_cap, "Could not save the DHT identity. Check free disk space and directory write permissions.");
     }
     (void)dir;
     return true;
