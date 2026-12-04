@@ -568,13 +568,31 @@ bool platform_positioned_file_snapshot(
     return true;
 }
 
+#if defined(__APPLE__)
+static bool positioned_path_darwin(int fd, char *path, size_t path_size)
+{
+    /* F_GETPATH always expects MAXPATHLEN bytes, regardless of the caller's
+     * capacity. Query into owned storage before publishing the whole path. */
+    char resolved[PATH_MAX];
+    int result;
+    do {
+        result = fcntl(fd, F_GETPATH, resolved);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) return false;
+    size_t length = strlen(resolved);
+    if (length >= path_size) { errno = ENAMETOOLONG; return false; }
+    memcpy(path, resolved, length + 1);
+    return true;
+}
+#endif
+
 bool platform_positioned_file_path(
     const struct platform_positioned_file *file, char *path, size_t path_size)
 {
     int fd = file ? (int)file->native : -1;
     if (fd < 0 || !path || path_size == 0) return false;
 #if defined(__APPLE__)
-    return fcntl(fd, F_GETPATH, path) == 0;
+    return positioned_path_darwin(fd, path, path_size);
 #else
     char proc[64];
     int n = snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);

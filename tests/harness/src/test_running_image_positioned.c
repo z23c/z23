@@ -74,9 +74,49 @@ static int running_image_positioned_probe(void)
     return stable ? 0 : 3;
 }
 
-int test_running_image_positioned(void)
+static int running_image_positioned_path_bounds(void)
 {
     int failures = 0;
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    char executable[4096], resolved[4096];
+    bool opened = os_proc_exe_path(executable, sizeof(executable)) &&
+                  platform_positioned_file_open(&file, executable);
+    TEST("running_image_positioned: path capacity boundaries") {
+        ASSERT(opened);
+        ASSERT(platform_positioned_file_path(&file, resolved, sizeof(resolved)));
+        size_t length = strlen(resolved);
+        ASSERT(length > 1 && length < sizeof(resolved));
+        struct { char byte; unsigned char guard[32]; } tiny;
+        memset(&tiny, 0x5a, sizeof(tiny));
+        ASSERT(!platform_positioned_file_path(&file, &tiny.byte, 1));
+#if defined(__APPLE__)
+        ASSERT_EQ(tiny.byte, 0x5a);
+#endif
+        for (size_t i = 0; i < sizeof(tiny.guard); ++i)
+            ASSERT_EQ(tiny.guard[i], 0x5a);
+        char exact[4096];
+        ASSERT(!platform_positioned_file_path(&file, exact, length));
+#if defined(__APPLE__) || defined(_WIN32)
+        ASSERT(platform_positioned_file_path(&file, exact, length + 1));
+#else
+        /* readlink cannot distinguish an exact fill from truncation. */
+        ASSERT(!platform_positioned_file_path(&file, exact, length + 1));
+        ASSERT(platform_positioned_file_path(&file, exact, length + 2));
+#endif
+        ASSERT_STR_EQ(exact, resolved);
+        ASSERT(!platform_positioned_file_path(&file, exact, 0));
+        ASSERT(!platform_positioned_file_path(&file, NULL, sizeof(exact)));
+        ASSERT(!platform_positioned_file_path(NULL, exact, sizeof(exact)));
+        PASS();
+    } _test_next:;
+    platform_positioned_file_close(&file);
+    return failures;
+}
+
+int test_running_image_positioned(void)
+{
+    int failures = running_image_positioned_path_bounds();
     int rc = running_image_positioned_probe();
     printf("running_image_positioned: whole running image reads with a "
            "stable identity... ");
