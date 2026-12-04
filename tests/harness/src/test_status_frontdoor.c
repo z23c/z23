@@ -339,11 +339,57 @@ static int test_status_deadline_decimal(void)
     return failures;
 }
 
+static int test_status_helper_object_keys(void)
+{
+    struct json_value a = {0}, b = {0};
+    int failures = 0;
+    if (!status_parse_json(&a, "{\"a\":[1]}") ||
+        !status_parse_json(&b, "{\"b\":[1]}"))
+        failures++;
+    else if (status_json_equal(&a, &b))
+        failures++;
+    json_free(&a);
+    json_free(&b);
+    return failures;
+}
+
+static int test_status_helper_bounds(void);
+static int test_status_helper_bounds(void)
+{
+    struct json_value a = {0}, b = {0};
+    int failures = 0;
+    if (status_parse_json(NULL, "{}") ||
+        status_parse_rpc_json(NULL, "{}", JSON_OBJ))
+        failures++;
+    if (!status_parse_json(&a, "[1,{\"peers\":[true,null,\"tor\"]}]") ||
+        !status_parse_json(&b, "[1,{\"peers\":[true,null,\"tor\"]}]"))
+        failures++;
+    else if (!status_json_equal(&a, &b))
+        failures++;
+    /* Borrow the parsed children without optional array key storage. */
+    struct json_value borrowed = a;
+    borrowed.keys = NULL;
+    if (!status_json_equal(&borrowed, &b) ||
+        !status_json_equal(&b, &borrowed))
+        failures++;
+    json_free(&b);
+    if (!status_parse_json(&b, "[1,{\"peers\":[false,null,\"tor\"]}]"))
+        failures++;
+    else if (status_json_equal(&a, &b))
+        failures++;
+    json_free(&a);
+    json_free(&b);
+    failures += test_status_helper_object_keys();
+    printf("status_frontdoor: helper bounds... %s\n", failures ? "FAIL" : "OK");
+    return failures;
+}
+
 int test_status_frontdoor(void);
 int test_status_frontdoor(void)
 {
     printf("\n=== status_frontdoor (Program O2 single-round-trip status) ===\n");
     int failures = 0;
+    failures += test_status_helper_bounds();
     failures += test_status_deadline_decimal();
     failures += test_basic_shape();
     failures += test_completes_under_held_lock();

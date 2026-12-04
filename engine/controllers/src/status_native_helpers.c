@@ -138,6 +138,8 @@ void status_push_dumpstate_json(struct json_value *obj,
 
 bool status_parse_json(struct json_value *out, const char *raw)
 {
+    if (!out)
+        return false; /* raw-return-ok:missing-output */
     json_init(out);
     return raw && json_read(out, raw, strlen(raw));
 }
@@ -443,7 +445,8 @@ bool status_json_equal(const struct json_value *a,
     if (!status_json_scalar_equal(a, b))
         return false; /* raw-return-ok:pure-equality-predicate */
     for (size_t i = 0; i < a->num_children; i++) {
-        if (!status_json_key_equal(a->keys[i], b->keys[i]))
+        if (!status_json_key_equal(a->keys ? a->keys[i] : NULL,
+                                   b->keys ? b->keys[i] : NULL))
             return false; /* raw-return-ok:pure-equality-predicate */
         if (!status_json_equal(&a->children[i], &b->children[i]))
             return false; /* raw-return-ok:recursive-equality-predicate */
