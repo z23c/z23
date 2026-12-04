@@ -91,7 +91,7 @@ contacts_projection_t *contacts_projection_open(const char *path,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:contacts-projection-open
-                "[contacts_projection] sqlite open failed: %s\n",
+                "[contacts_projection] Cannot open the contacts database. Check the database directory's permissions and available disk space. Details: %s\n",
                 db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
         if (db) sqlite3_close(db);
         return NULL;

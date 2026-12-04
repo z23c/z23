@@ -74,7 +74,7 @@ static bool exec_sql(sqlite3 *db, const char *sql, const char *ctx)
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) == SQLITE_OK)
         return true;
-    LOG_WARN(TOPOLOGY_SUBSYS, "%s failed: %s", ctx, err ? err : "?");
+    LOG_WARN(TOPOLOGY_SUBSYS, "Cannot update the network map database (%s). Check the database error below and available disk space. Details: %s", ctx, err ? err : "?");
     if (err)
         sqlite3_free(err);
     return false;

@@ -23,7 +23,7 @@ bool block_index_projection_prepare_dirty(struct catch_up_ctx *ctx)
             &ctx->dirty_stmt, NULL) == SQLITE_OK)
         return true;
     fprintf(stderr, // obs-ok:block-index-projection-storage-boundary
-            "[block_index_projection] prepare dirty INSERT failed: %s\n",
+            "[block_index_projection] Cannot prepare to track changed blocks. Check the database error below and available disk space. Details: %s\n",
             sqlite3_errmsg(ctx->p->db));
     return false;
 }
@@ -37,7 +37,7 @@ bool block_index_projection_mark_dirty(struct catch_up_ctx *ctx,
     int rc = sqlite3_step(ctx->dirty_stmt); // raw-sql-ok:kernel-primitive
     if (rc != SQLITE_DONE)
         fprintf(stderr, // obs-ok:block-index-projection-storage-boundary
-                "[block_index_projection] dirty INSERT rc=%d: %s\n",
+                "[block_index_projection] Cannot track a changed block. Check the database error below and available disk space. rc=%d: %s\n",
                 rc, sqlite3_errmsg(ctx->p->db));
     return rc == SQLITE_DONE;
 }
