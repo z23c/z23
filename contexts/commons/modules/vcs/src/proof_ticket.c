@@ -336,7 +336,7 @@ bool vcs_component_proof_key_decode(const uint8_t *wire, size_t len,
     if (memcmp(wire, CPK_MAGIC, 8) != 0 ||
         zcl_read_u32_le(wire + 8) != CPK_VERSION ||
         zcl_read_u32_le(wire + 12) != VCS_CPK_FIELD_COUNT)
-        LOG_RETURN(false, PT_LOG, "component proof key: unknown schema");
+        LOG_RETURN(false, PT_LOG, "component proof key: unknown schema; this proof key uses an unsupported format. Check that the sender and receiver support the same proof-key format.");
     struct vcs_component_proof_key_v1 parsed;
     for (size_t f = 0; f < VCS_CPK_FIELD_COUNT; f++)
         memcpy(parsed.roots[f], wire + 16 + f * VCS_PROOF_ROOT_BYTES,

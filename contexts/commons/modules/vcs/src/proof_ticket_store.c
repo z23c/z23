@@ -25,7 +25,7 @@ bool vcs_proof_ticket_store_put(struct vcs_package_store *store,
         LOG_RETURN(false, PTS_LOG, "store put: null argument");
     enum vcs_blob_result r = vcs_blob_put_to(store, wire, len, blob_root);
     if (r != VCS_BLOB_OK)
-        LOG_RETURN(false, PTS_LOG, "store put (%zu bytes): %s", len,
+        LOG_RETURN(false, PTS_LOG, "store put (%zu bytes): %s. The proof data could not be saved; resolve the storage error above, then try again.", len,
                    vcs_blob_result_string(r));
     return true;
 }

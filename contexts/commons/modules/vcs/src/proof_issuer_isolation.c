@@ -47,7 +47,7 @@ static bool pii_append(struct pr_issuer *is, const struct pr_checkpoint *cp)
     if (is->cp_count == is->cp_cap) {
         size_t cap = is->cp_cap ? is->cp_cap * 2u : 8u;
         if (cap < is->cp_cap || cap > SIZE_MAX / sizeof(*is->cps))
-            LOG_RETURN(false, PII_LOG, "isolated checkpoints: overflow");
+            LOG_RETURN(false, PII_LOG, "isolated checkpoints: overflow; there are too many proof checkpoints to track safely. Preserve the checkpoint evidence and report this capacity limit.");
         struct pr_checkpoint *grown =
             zcl_realloc(is->cps, cap * sizeof(*grown), "proof_checkpoints");
         if (!grown)
