@@ -370,6 +370,30 @@ static bool offer_onion_outage_refused(const struct zcl_result *r,
         announcements == announcements_before;
 }
 
+static int offer_timestamp_bounds_tests(
+    const struct market_offer_runtime *runtime,
+    const struct market_offer_request *request)
+{
+    int failures = 0;
+    struct market_offer_runtime rt = *runtime;
+    struct market_offer_view plan;
+    rt.now_unix = INT64_MAX - FILE_MARKET_OFFER_MAX_LIFETIME_SECS;
+    struct zcl_result r = file_market_offer_plan(&rt, request, &plan);
+    OFFER_CHECK("largest safe timestamp expires exactly at INT64_MAX",
+                r.ok && plan.expires_unix == INT64_MAX);
+    rt.now_unix++;
+    r = file_market_offer_plan(&rt, request, &plan);
+    OFFER_CHECK("first overflowing expiry timestamp is refused",
+                !r.ok && r.code == -1 &&
+                strstr(r.message, "offer lifetime") != NULL);
+    rt.now_unix = INT64_MAX;
+    r = file_market_offer_plan(&rt, request, &plan);
+    OFFER_CHECK("INT64_MAX observation time is refused",
+                !r.ok && r.code == -1 &&
+                strstr(r.message, "offer lifetime") != NULL);
+    return failures;
+}
+
 int file_market_offer_tests(void)
 {
     int failures = 0;
@@ -414,6 +438,7 @@ int file_market_offer_tests(void)
     memset(&request, 0, sizeof(request));
     request.filepath = filepath;
     request.price_per_mb_zat = 1200;
+    failures += offer_timestamp_bounds_tests(&rt, &request);
 
     struct market_offer_view plan;
     struct zcl_result r = file_market_offer_plan(&rt, &request, &plan);

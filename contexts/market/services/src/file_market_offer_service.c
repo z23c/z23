@@ -32,6 +32,18 @@ enum market_offer_error {
     MARKET_OFFER_ERR_ONION_ENDPOINT = -14,
 };
 
+static struct zcl_result offer_commit_ports_validate(
+    const struct market_offer_runtime *rt)
+{
+    if (!rt->endpoint || !rt->payee || !rt->announce)
+        return ZCL_ERR(MARKET_OFFER_ERR_ARGS,
+                       "offer commit requires endpoint, payee, and announce ports");
+    if (rt->prefer_onion && !rt->onion_endpoint)
+        return ZCL_ERR(MARKET_OFFER_ERR_ARGS,
+                       "onion-endpoint offer commit requires the onion endpoint port");
+    return ZCL_OK;
+}
+
 static struct zcl_result offer_runtime_validate(
     const struct market_offer_runtime *rt, bool committing)
 {
@@ -40,13 +52,10 @@ static struct zcl_result offer_runtime_validate(
         memcmp(rt->network_genesis, zero32, 32) == 0)
         return ZCL_ERR(MARKET_OFFER_ERR_ARGS,
                        "open market database, network genesis, and observation time are required");
-    if (committing && (!rt->endpoint || !rt->payee || !rt->announce))
+    if (rt->now_unix > INT64_MAX - FILE_MARKET_OFFER_MAX_LIFETIME_SECS)
         return ZCL_ERR(MARKET_OFFER_ERR_ARGS,
-                       "offer commit requires endpoint, payee, and announce ports");
-    if (committing && rt->prefer_onion && !rt->onion_endpoint)
-        return ZCL_ERR(MARKET_OFFER_ERR_ARGS,
-                       "onion-endpoint offer commit requires the onion endpoint port");
-    return ZCL_OK;
+                       "observation time leaves no room for the offer lifetime");
+    return committing ? offer_commit_ports_validate(rt) : ZCL_OK;
 }
 
 static struct zcl_result offer_request_validate(
