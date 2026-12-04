@@ -49,8 +49,8 @@ static void tn_render(struct zcl_command_reply *reply,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "FILL_FAILED",
                                "execute", false, false,
-                               "the network telemetry snapshot could not be "
-                               "collected", "network");
+                               "Network status could not be collected. Run "
+                               "`z23 core status` to check the node.", "network");
         return;
     }
     struct json_value doc;
@@ -60,8 +60,8 @@ static void tn_render(struct zcl_command_reply *reply,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "RENDER_FAILED",
                                "serialize", false, false,
-                               "the network telemetry document could not be "
-                               "rendered", "network");
+                               "Network status could not be prepared for display. "
+                               "If this continues, report RENDER_FAILED with the command you ran.", "network");
         return;
     }
     /* The reply arrives holding an empty object; replace it wholesale rather
@@ -83,7 +83,7 @@ void zcl_native_handle_telemetry_network_summary(
         return;
     (void)zcl_command_reply_add_next(
         reply, "ops.telemetry.network.peers", "{}",
-        "the full peer aggregate behind the summary counts");
+        "See more detail about the peer connection counts.");
 }
 
 void zcl_native_handle_telemetry_network_peers(
@@ -106,8 +106,7 @@ void zcl_native_handle_telemetry_network_peers(
      * this leaf's test prints. */
     (void)zcl_command_reply_add_next(
         reply, "ops.state", "{\"subsystem\":\"connman\"}",
-        "per-peer detail and the addnode dial ledger, which this aggregate "
-        "deliberately does not carry");
+        "See individual peers and connection attempts.");
 }
 
 void zcl_native_handle_telemetry_network_tor(
@@ -122,7 +121,7 @@ void zcl_native_handle_telemetry_network_tor(
         return;
     (void)zcl_command_reply_add_next(
         reply, "ops.state", "{\"subsystem\":\"explorer\"}",
-        "the clearnet/onion serving posture this onion state feeds");
+        "Check whether the explorer is available over the internet or Tor.");
 }
 
 void zcl_native_handle_telemetry_network_transport(
@@ -137,5 +136,5 @@ void zcl_native_handle_telemetry_network_transport(
         return;
     (void)zcl_command_reply_add_next(
         reply, "ops.state", "{\"subsystem\":\"transport\"}",
-        "the per-connection transport mode behind these counts");
+        "See which transport each connection uses.");
 }

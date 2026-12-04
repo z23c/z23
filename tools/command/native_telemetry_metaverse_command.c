@@ -42,8 +42,8 @@ void zcl_native_handle_telemetry_metaverse_properties(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "FILL_FAILED",
                                "handle", false, false,
-                               "the metaverse telemetry collector refused to "
-                               "fill its snapshot",
+                               "Property status could not be collected. Run "
+                               "`z23 core status` to check the node.",
                                "ops.telemetry.metaverse.properties");
         return;
     }
@@ -62,8 +62,9 @@ void zcl_native_handle_telemetry_metaverse_properties(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "RENDER_FAILED",
                                "handle", false, false,
-                               "the metaverse telemetry document could not be "
-                               "rendered in full; a partial reply is refused",
+                               "Property status could not be prepared in full, so no "
+                               "partial report is shown. If this continues, report "
+                               "RENDER_FAILED with the command you ran.",
                                "ops.telemetry.metaverse.properties");
         return;
     }

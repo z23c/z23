@@ -55,13 +55,13 @@ static void telemetry_runtime_leaf(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                                ZCL_COMMAND_EXIT_TRANSIENT, "NODE_UNAVAILABLE",
                                "dispatch", true, false,
-                               "runtime telemetry is read live from the "
-                               "running node and no dumpstate subsystem "
-                               "answered", why);
+                               "Live runtime status needs a response from the node, "
+                               "but none was received. Run `z23 core status` "
+                               "to check the node, then try again.", why);
         /* Never point a next[] at the command being served: push_next_array
          * rejects a self-reference and drops the WHOLE envelope. */
         (void)zcl_command_reply_add_next(reply, "core.status", "{}",
-                                         "confirm the node is running");
+                                         "Check whether the node is running and reachable.");
         return;
     }
 
@@ -71,8 +71,8 @@ static void telemetry_runtime_leaf(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "RENDER_FAILED",
                                "serialize", false, false,
-                               "the runtime telemetry snapshot could not be "
-                               "rendered into a complete document", group);
+                               "Runtime status could not be prepared for display. "
+                               "If this continues, report RENDER_FAILED with the command you ran.", group);
         return;
     }
     reply->status = ZCL_COMMAND_STATUS_PASSED;
