@@ -44,6 +44,9 @@
 #include "json/json.h"
 #include "keys/key.h"
 #include "keys/pubkey.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "support/cleanse.h"
 #include "vcs/package_index.h"
 #include "vcs/package_release.h"
 #include "vcs/package_badge.h"
@@ -2153,11 +2156,295 @@ static int t_publish_distinct(void)
     return failures;
 }
 
+/* S395: independent fixed-wire and adversarial PQ badge regressions. */
+union zb_pq_slot {
+    struct vcs_package_badge_pq badge;
+    size_t length;
+    uint8_t bytes[2 * VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 512];
+};
+
+static int zb_pq_envelope(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    (void)sk; (void)n; const uint8_t *pk = b.issuer_pk;
+    ZB_CHECK("PQ: canonical integer byte order", wire[112] == 100 && wire[113] == 0 &&
+        wire[120] == 200 && wire[128] == 0xef && wire[131] == 0x89);
+    ZB_CHECK("PQ: pure SHAKE192s envelope and domain", zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, "z23.commons.package_badge.pq.v1", wire,
+        VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, pk, 48,
+        wire + VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, 16224));
+    ZB_CHECK("PQ: wrong domain refused", !zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, "z23.commons.package_badge.pq.v2", wire,
+        VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, pk, 48,
+        wire + VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, 16224));
+    ZB_CHECK("PQ: wrong algorithm refused", !zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_256S, "z23.commons.package_badge.pq.v1", wire,
+        VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, pk, 48,
+        wire + VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, 16224));
+    return failures;
+}
+
+static int zb_pq_roundtrip(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    (void)sk; const uint8_t *pk = b.issuer_pk;
+    uint8_t changed[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 1];
+    struct vcs_package_badge_pq decoded, sentinel;
+    failures += zb_pq_envelope(b, sk, wire, n);
+    ZB_CHECK("PQ: pinned roundtrip", vcs_package_badge_pq_verify(wire, n, pk, &decoded) &&
+        memcmp(decoded.package_root, b.package_root, 32) == 0 &&
+        memcmp(decoded.evidence_root, b.evidence_root, 32) == 0 &&
+        memcmp(decoded.issuer_pk, pk, 48) == 0 && decoded.issued_at_unix == b.issued_at_unix &&
+        decoded.expires_at_unix == b.expires_at_unix && decoded.badge_flags == b.badge_flags &&
+        strcmp(decoded.badge_kind, b.badge_kind) == 0 &&
+        strcmp(decoded.package_name, b.package_name) == 0 &&
+        memcmp(decoded.signature, wire + 228, 16224) == 0);
+    ZB_CHECK("PQ: optional pin", vcs_package_badge_pq_verify(wire, n, NULL, &decoded));
+    uint8_t wrong_pk[48]; memcpy(wrong_pk, pk, 48); wrong_pk[0] ^= 1;
+    ZB_CHECK("PQ: wrong issuer pin", !vcs_package_badge_pq_verify(wire, n, wrong_pk, &decoded));
+    const size_t offsets[] = {0, 32, 64, 112, 120, 128, 132, 164, 228, 16451};
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        memcpy(changed, wire, n); changed[offsets[i]] ^= 1;
+        memset(&decoded, 0xa5, sizeof decoded); sentinel = decoded;
+        ZB_CHECK("PQ: every bound field mutation fails without output", !vcs_package_badge_pq_verify(
+            changed, n, NULL, &decoded) && memcmp(&decoded, &sentinel, sizeof decoded) == 0);
+    }
+    return failures;
+}
+
+static void zb_pq_corrupt_field(struct vcs_package_badge_pq *bad, unsigned i)
+{
+        switch (i) {
+        case 0: memset(bad->package_root, 0, 32); break;
+        case 1: memset(bad->evidence_root, 0, 32); break;
+        case 2: bad->issued_at_unix = 0; break;
+        case 3: bad->expires_at_unix = bad->issued_at_unix; break;
+        case 4: bad->expires_at_unix = bad->issued_at_unix - 1; break;
+        case 5: bad->badge_kind[0] = 0; break;
+        case 6: memset(bad->badge_kind, 'a', 32); break;
+        case 7: bad->badge_kind[31] = 'a'; break;
+        case 8: bad->badge_kind[0] = 10; break;
+        case 9: bad->package_name[0] = 0; break;
+        case 10: memset(bad->package_name, 'a', 64); break;
+        case 11: bad->package_name[63] = 'a'; break;
+        default: bad->package_name[0] = (char)0x80; break;
+        }
+}
+
+static int zb_pq_fields(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    (void)wire; (void)n;
+    uint8_t changed[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 1];
+    ZB_CHECK("PQ: active exact boundaries", !vcs_package_badge_pq_active(&b, 99) &&
+        vcs_package_badge_pq_active(&b, 100) && vcs_package_badge_pq_active(&b, 199) &&
+        !vcs_package_badge_pq_active(&b, 200) && !vcs_package_badge_pq_active(&b, UINT64_MAX));
+    struct vcs_package_badge_pq bad = b;
+    bad.expires_at_unix = 0;
+    ZB_CHECK("PQ: perpetual and null active", vcs_package_badge_pq_active(&bad, UINT64_MAX) &&
+        !vcs_package_badge_pq_active(NULL, 100));
+    for (unsigned i = 0; i < 13; ++i) {
+        bad = b;
+        zb_pq_corrupt_field(&bad, i);
+        memset(changed, 0xa5, sizeof changed); size_t count = 777;
+        ZB_CHECK("PQ: malformed canonical fields fail without writes", !vcs_package_badge_pq_sign(
+            &bad, sk, 96, changed, sizeof changed, &count) && count == 777 && changed[0] == 0xa5 &&
+            changed[sizeof changed - 1] == 0xa5 && !vcs_package_badge_pq_active(&bad, 150));
+    }
+    return failures;
+}
+
+static int zb_pq_sign_failures(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    (void)wire; (void)n;
+    uint8_t changed[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 1];
+    memset(changed, 0xa5, sizeof changed); size_t count = 777;
+    ZB_CHECK("PQ: null sign arguments and key/cap lengths", !vcs_package_badge_pq_sign(NULL, sk, 96, changed, sizeof changed, &count) &&
+        !vcs_package_badge_pq_sign(&b, NULL, 96, changed, sizeof changed, &count) &&
+        !vcs_package_badge_pq_sign(&b, sk, 0, changed, sizeof changed, &count) &&
+        !vcs_package_badge_pq_sign(&b, sk, 95, changed, sizeof changed, &count) &&
+        !vcs_package_badge_pq_sign(&b, sk, 97, changed, sizeof changed, &count) &&
+        !vcs_package_badge_pq_sign(&b, sk, 96, NULL, sizeof changed, &count) &&
+        !vcs_package_badge_pq_sign(&b, sk, 96, changed, n - 1, &count) &&
+        !vcs_package_badge_pq_sign(&b, sk, 96, changed, sizeof changed, NULL) && count == 777 && changed[0] == 0xa5);
+    uint8_t invalid_sk[96]; memcpy(invalid_sk, sk, 96); invalid_sk[95] ^= 1;
+    ZB_CHECK("PQ: inconsistent secret self-verification writes nothing", !vcs_package_badge_pq_sign(
+        &b, invalid_sk, sizeof invalid_sk, changed, sizeof changed, &count) && count == 777 && changed[0] == 0xa5);
+    memory_cleanse(invalid_sk, sizeof invalid_sk);
+    return failures;
+}
+
+static int zb_pq_failures(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    (void)b; (void)sk;
+    uint8_t changed[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 1];
+    struct vcs_package_badge_pq decoded;
+    for (unsigned i = 0; i < 4; ++i) {
+        memcpy(changed, wire, n);
+        if (i == 0) changed[132] = 0;
+        if (i == 1) changed[163] = 'a';
+        if (i == 2) changed[164] = 0x7f;
+        if (i == 3) memset(changed + 32, 0, 32);
+        ZB_CHECK("PQ: malformed canonical wire", !vcs_package_badge_pq_verify(changed, n, NULL, &decoded));
+    }
+    memcpy(changed, wire, n); changed[n] = 0;
+    ZB_CHECK("PQ: wire lengths and null arguments", !vcs_package_badge_pq_verify(wire, n - 1, NULL, &decoded) &&
+        !vcs_package_badge_pq_verify(changed, n + 1, NULL, &decoded) &&
+        !vcs_package_badge_pq_verify(NULL, n, NULL, &decoded) &&
+        !vcs_package_badge_pq_verify(wire, n, NULL, NULL));
+    failures += zb_pq_sign_failures(b, sk, wire, n);
+    return failures;
+}
+
+static int zb_pq_tail_ranges(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    (void)wire; (void)n; size_t count = 777;
+    /* Aliases only in the unused tail must still be rejected: the advertised
+     * capacity, rather than merely the emitted wire length, owns that range.
+     * Each backing object really holds both a whole output and whole badge. */
+    for (unsigned i = 0; i < 3; ++i) {
+        union {
+            struct vcs_package_badge_pq alignment;
+            size_t length_alignment;
+            uint8_t bytes[2 * VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 512];
+        } arena, before;
+        memset(&arena, 0xa5, sizeof arena);
+        size_t tail = (VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 39) / 8 * 8;
+        const struct vcs_package_badge_pq *bp = &b;
+        const uint8_t *kp = sk;
+        size_t *np = &count;
+        if (i == 0) { memcpy(arena.bytes + tail, &b, sizeof b); bp = (const void *)(arena.bytes + tail); }
+        if (i == 1) { memcpy(arena.bytes + tail, sk, 96); kp = arena.bytes + tail; }
+        if (i == 2) { memcpy(arena.bytes + tail, &count, sizeof count); np = (void *)(arena.bytes + tail); }
+        memcpy(&before, &arena, sizeof arena);
+        ZB_CHECK("PQ: full output capacity owns unused tail", !vcs_package_badge_pq_sign(
+            bp, kp, 96, arena.bytes, tail + 8, np) && memcmp(&before, &arena, sizeof arena) == 0);
+        memory_cleanse(&arena, sizeof arena); memory_cleanse(&before, sizeof before);
+    }
+    return failures;
+}
+
+static int zb_pq_wrap_ranges(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    const uint8_t *pk = b.issuer_pk;
+    uint8_t changed[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 1];
+    struct vcs_package_badge_pq decoded; size_t count = 777;
+    for (unsigned i = 0; i < 4; ++i) {
+        void *p[4] = {&b, (void *)sk, changed, &count}; p[i] = (void *)(UINTPTR_MAX - 1);
+        ZB_CHECK("PQ: each sign pointer wrap rejected", !vcs_package_badge_pq_sign(p[0], p[1], 96, p[2], sizeof changed, p[3]));
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        void *p[3] = {(void *)wire, (void *)pk, &decoded}; p[i] = (void *)(UINTPTR_MAX - 1);
+        ZB_CHECK("PQ: each verify pointer wrap rejected", !vcs_package_badge_pq_verify(p[0], n, p[1], p[2]));
+    }
+    ZB_CHECK("PQ: claimed lengths wrapping reject", !vcs_package_badge_pq_sign(&b, sk, SIZE_MAX,
+        changed, sizeof changed, &count) && !vcs_package_badge_pq_sign(&b, sk, 96,
+        changed, SIZE_MAX, &count) && !vcs_package_badge_pq_verify(wire, SIZE_MAX, NULL, &decoded));
+    return failures;
+}
+
+static int zb_pq_ranges(struct vcs_package_badge_pq b, const uint8_t *sk,
+    const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    const uint8_t *pk = b.issuer_pk;
+    failures += zb_pq_tail_ranges(b, sk, wire, n);
+    /* Every pair of sign ranges, including input/input and length/input.
+     * Slots are genuinely large enough for the advertised full capacity. */
+    for (unsigned phase = 0; phase < 2; ++phase)
+    for (unsigned a = 0; a < 4; ++a) for (unsigned c = a + 1; c < 4; ++c) {
+        union zb_pq_slot slots[4], before[4]; memset(slots, 0xa5, sizeof slots);
+        slots[0].badge = b; memcpy(slots[1].bytes, sk, 96); slots[3].length = 777;
+        void *p[4] = {&slots[0].badge, slots[1].bytes, slots[2].bytes, &slots[3].length};
+        const size_t lengths[] = {sizeof b, 96, VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 256, sizeof(size_t)};
+        p[c] = (uint8_t *)p[a] + phase * ((lengths[a] - 1) / 8 * 8);
+        memcpy(before, slots, sizeof slots);
+        ZB_CHECK("PQ: pairwise sign disjointness no writes", !vcs_package_badge_pq_sign(
+            p[0], p[1], 96, p[2], VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 256, p[3]) && memcmp(before, slots, sizeof slots) == 0);
+        memory_cleanse(slots, sizeof slots); memory_cleanse(before, sizeof before);
+    }
+    for (unsigned phase = 0; phase < 2; ++phase)
+    for (unsigned a = 0; a < 3; ++a) for (unsigned c = a + 1; c < 3; ++c) {
+        union zb_pq_slot slots[3], before[3]; memset(slots, 0xa5, sizeof slots);
+        memcpy(slots[0].bytes, wire, n); memcpy(slots[1].bytes, pk, 48);
+        void *p[3] = {slots[0].bytes, slots[1].bytes, &slots[2].badge};
+        const size_t lengths[] = {n, 48, sizeof b};
+        p[c] = (uint8_t *)p[a] + phase * ((lengths[a] - 1) / 8 * 8);
+        memcpy(before, slots, sizeof slots);
+        ZB_CHECK("PQ: pairwise verify disjointness no writes", !vcs_package_badge_pq_verify(
+            p[0], n, p[1], p[2]) && memcmp(before, slots, sizeof slots) == 0);
+        memory_cleanse(slots, sizeof slots); memory_cleanse(before, sizeof before);
+    }
+    failures += zb_pq_wrap_ranges(b, sk, wire, n);
+    return failures;
+}
+
+static int zb_pq_max_strings(struct vcs_package_badge_pq b, const uint8_t *sk)
+{
+    int failures = 0;
+    uint8_t wire[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES];
+    size_t n = 0;
+    struct vcs_package_badge_pq decoded;
+    memset(b.badge_kind, 'k', sizeof b.badge_kind - 1);
+    memset(b.package_name, 'p', sizeof b.package_name - 1);
+    b.badge_kind[31] = 0; b.package_name[63] = 0; b.expires_at_unix = 0;
+    bool signed_ok = vcs_package_badge_pq_sign(&b, sk, 96, wire, sizeof wire, &n);
+    ZB_CHECK("PQ: maximum canonical strings and perpetual wire", signed_ok &&
+        vcs_package_badge_pq_verify(wire, n, b.issuer_pk, &decoded) &&
+        strcmp(decoded.badge_kind, b.badge_kind) == 0 &&
+        strcmp(decoded.package_name, b.package_name) == 0 &&
+        decoded.expires_at_unix == 0 && vcs_package_badge_pq_active(&decoded, UINT64_MAX));
+    return failures;
+}
+
+static int t_pq_badge(void)
+{
+    int failures = 0;
+    uint8_t seed[72], sk[96], pk[48];
+    uint8_t wire[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES + 1];
+    struct vcs_package_badge_pq b = {0};
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof seed; ++i) seed[i] = (uint8_t)(i + 7);
+    bool ready = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof seed, pk, sizeof pk, sk, sizeof sk) == ZCL_SLHDSA_OK;
+    ZB_CHECK("PQ: deterministic FIPS205 fixture", ready);
+    if (!ready) goto cleanup;
+    memset(b.package_root, 0x31, sizeof b.package_root);
+    memset(b.evidence_root, 0x72, sizeof b.evidence_root);
+    memcpy(b.issuer_pk, pk, sizeof pk);
+    b.issued_at_unix = 100; b.expires_at_unix = 200; b.badge_flags = 0x89abcdef;
+    snprintf(b.badge_kind, sizeof b.badge_kind, "reproducible");
+    snprintf(b.package_name, sizeof b.package_name, "fixture/package");
+    ready = vcs_package_badge_pq_sign(&b, sk, sizeof sk, wire, sizeof wire, &n);
+    ZB_CHECK("PQ: sign fixed wire", ready && n == VCS_PACKAGE_BADGE_PQ_WIRE_BYTES);
+    if (!ready) goto cleanup;
+    failures += zb_pq_roundtrip(b, sk, wire, n);
+    failures += zb_pq_fields(b, sk, wire, n);
+    failures += zb_pq_failures(b, sk, wire, n);
+    failures += zb_pq_ranges(b, sk, wire, n);
+    failures += zb_pq_max_strings(b, sk);
+cleanup:
+    memory_cleanse(seed, sizeof seed); memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+
 int test_zcode_badge(void)
 {
     printf("\n=== zcode_badge: SIMULATED ZCODE Badges (slice 10) ===\n");
     int failures = 0;
     failures += t_codec();
+    failures += t_pq_badge();
     failures += t_evaluator();
     failures += t_hundred_tests_order();
     failures += t_publish_distinct();

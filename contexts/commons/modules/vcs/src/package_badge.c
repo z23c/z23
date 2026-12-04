@@ -4,13 +4,16 @@
  * store, and plan/commit persistence primitives. See
  * vcs/package_badge.h for the frozen contract (wire format, badge id,
  * store layout, dedup rule). This layer parses, serializes, hashes,
- * verifies, and persists only; signing happens outside (the command
- * handler signs through a callback) — private keys never enter contexts/commons/modules/vcs.
+ * verifies, and persists legacy achievement badges; their command handler
+ * signs through a callback and their store never receives private keys.
+ * The independent PQ codec accepts a caller-owned signing key.
  * Eligibility lives in package_badge_eligible.c. */
 
 #include "vcs/package_badge.h"
 
 #include "crypto/sha3.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "base/hex.h"
 #include "platform/directory_compat.h"
 #include "platform/os_proc.h"
@@ -1215,3 +1218,158 @@ int vcs_badge_plan_read(const struct vcs_badge_store *s,
 /* ── the commit record (the issuance idempotence authority) now lives in
  *    package_badge_commit.c, sharing this file's store shape and
  *    filesystem/id-set primitives through package_badge_priv.h ───────── */
+
+/* The independent PQ artifact deliberately has no store or legacy codec
+ * integration. Validate address arithmetic before touching caller memory. */
+static bool badge_pq_range(const void *p, size_t len)
+{
+    return p != NULL && len <= UINTPTR_MAX - (uintptr_t)p;
+}
+
+static bool badge_pq_disjoint(const void *a, size_t an,
+                              const void *b, size_t bn)
+{
+    uintptr_t av = (uintptr_t)a, bv = (uintptr_t)b;
+    return av <= bv ? an <= bv - av : bn <= av - bv;
+}
+
+static bool badge_pq_string(const char *s, size_t cap)
+{
+    size_t i = 0;
+    while (i < cap && s[i] != '\0') {
+        if ((unsigned char)s[i] < 0x20 || (unsigned char)s[i] > 0x7e)
+            return false;
+        ++i;
+    }
+    if (i == 0 || i == cap) return false;
+    for (; i < cap; ++i)
+        if (s[i] != '\0') return false;
+    return true;
+}
+
+static bool badge_pq_fields(const struct vcs_package_badge_pq *badge)
+{
+    return !badge_is_zero(badge->package_root, sizeof badge->package_root) &&
+        !badge_is_zero(badge->evidence_root, sizeof badge->evidence_root) &&
+        !badge_is_zero(badge->issuer_pk, sizeof badge->issuer_pk) &&
+        badge->issued_at_unix != 0 &&
+        (badge->expires_at_unix == 0 || badge->expires_at_unix > badge->issued_at_unix) &&
+        badge_pq_string(badge->badge_kind, sizeof badge->badge_kind) &&
+        badge_pq_string(badge->package_name, sizeof badge->package_name);
+}
+
+static void badge_pq_encode(const struct vcs_package_badge_pq *badge,
+                            uint8_t out[VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES])
+{
+    memcpy(out, badge->package_root, 32);
+    memcpy(out + 32, badge->evidence_root, 32);
+    memcpy(out + 64, badge->issuer_pk, 48);
+    zcl_write_u64_le(out + 112, badge->issued_at_unix);
+    zcl_write_u64_le(out + 120, badge->expires_at_unix);
+    zcl_write_u32_le(out + 128, badge->badge_flags);
+    memcpy(out + 132, badge->badge_kind, 32);
+    memcpy(out + 164, badge->package_name, 64);
+}
+
+static void badge_pq_decode(const uint8_t *wire,
+                            struct vcs_package_badge_pq *badge)
+{
+    memset(badge, 0, sizeof *badge);
+    memcpy(badge->package_root, wire, 32);
+    memcpy(badge->evidence_root, wire + 32, 32);
+    memcpy(badge->issuer_pk, wire + 64, 48);
+    badge->issued_at_unix = zcl_read_u64_le(wire + 112);
+    badge->expires_at_unix = zcl_read_u64_le(wire + 120);
+    badge->badge_flags = zcl_read_u32_le(wire + 128);
+    memcpy(badge->badge_kind, wire + 132, 32);
+    memcpy(badge->package_name, wire + 164, 64);
+    memcpy(badge->signature, wire + VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES,
+           VCS_PACKAGE_BADGE_PQ_SIGNATURE_BYTES);
+}
+
+static bool badge_pq_sign_ranges(const struct vcs_package_badge_pq *badge,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (!badge_pq_range(badge, sizeof *badge) ||
+        !badge_pq_range(sk, sk_len) || !badge_pq_range(out, out_cap) ||
+        !badge_pq_range(out_len, sizeof *out_len)) return false;
+    if (!badge_pq_disjoint(badge, sizeof *badge, sk, sk_len) ||
+        !badge_pq_disjoint(badge, sizeof *badge, out, out_cap) ||
+        !badge_pq_disjoint(badge, sizeof *badge, out_len, sizeof *out_len) ||
+        !badge_pq_disjoint(sk, sk_len, out, out_cap) ||
+        !badge_pq_disjoint(sk, sk_len, out_len, sizeof *out_len) ||
+        !badge_pq_disjoint(out, out_cap, out_len, sizeof *out_len))
+        return false;
+    return true;
+}
+
+bool vcs_package_badge_pq_sign(const struct vcs_package_badge_pq *badge,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (!badge_pq_sign_ranges(badge, sk, sk_len, out, out_cap, out_len))
+        return false;
+    if (sk_len != VCS_PACKAGE_BADGE_PQ_SK_BYTES ||
+        out_cap < VCS_PACKAGE_BADGE_PQ_WIRE_BYTES ||
+        !badge_pq_fields(badge)) return false;
+
+    uint8_t wire[VCS_PACKAGE_BADGE_PQ_WIRE_BYTES];
+    badge_pq_encode(badge, wire);
+    size_t signature_len = 0;
+    if (!zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PACKAGE_BADGE_PQ_DOMAIN, wire,
+            VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, sk, sk_len,
+            wire + VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES,
+            VCS_PACKAGE_BADGE_PQ_SIGNATURE_BYTES, &signature_len) ||
+        signature_len != VCS_PACKAGE_BADGE_PQ_SIGNATURE_BYTES)
+        return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PACKAGE_BADGE_PQ_DOMAIN, wire,
+            VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES,
+            badge->issuer_pk, sizeof badge->issuer_pk,
+            wire + VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES, signature_len))
+        return false;
+    memcpy(out, wire, sizeof wire);
+    *out_len = sizeof wire;
+    return true;
+}
+
+bool vcs_package_badge_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_issuer[VCS_PACKAGE_BADGE_PQ_PK_BYTES],
+    struct vcs_package_badge_pq *out)
+{
+    if (!badge_pq_range(wire, wire_len) ||
+        !badge_pq_range(out, sizeof *out) ||
+        (expected_issuer &&
+         !badge_pq_range(expected_issuer, VCS_PACKAGE_BADGE_PQ_PK_BYTES)))
+        return false;
+    if (!badge_pq_disjoint(wire, wire_len, out, sizeof *out) ||
+        (expected_issuer &&
+         (!badge_pq_disjoint(wire, wire_len, expected_issuer,
+                             VCS_PACKAGE_BADGE_PQ_PK_BYTES) ||
+          !badge_pq_disjoint(out, sizeof *out, expected_issuer,
+                             VCS_PACKAGE_BADGE_PQ_PK_BYTES)))) return false;
+    if (wire_len != VCS_PACKAGE_BADGE_PQ_WIRE_BYTES) return false;
+    if (expected_issuer && memcmp(wire + 64, expected_issuer,
+                                  VCS_PACKAGE_BADGE_PQ_PK_BYTES) != 0)
+        return false;
+    struct vcs_package_badge_pq badge;
+    badge_pq_decode(wire, &badge);
+    if (!badge_pq_fields(&badge) ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            VCS_PACKAGE_BADGE_PQ_DOMAIN, wire,
+            VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES,
+            badge.issuer_pk, sizeof badge.issuer_pk,
+            badge.signature, sizeof badge.signature)) return false;
+    memcpy(out, &badge, sizeof badge);
+    return true;
+}
+
+bool vcs_package_badge_pq_active(const struct vcs_package_badge_pq *badge,
+    uint64_t now)
+{
+    return badge_pq_range(badge, sizeof *badge) && badge_pq_fields(badge) &&
+        now >= badge->issued_at_unix &&
+        (badge->expires_at_unix == 0 || now < badge->expires_at_unix);
+}

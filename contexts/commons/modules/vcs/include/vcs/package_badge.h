@@ -58,8 +58,9 @@
  * a named duplicate, never a double-issue.
  *
  * This layer parses, serializes, hashes, verifies, and persists only.
- * Signing happens outside this layer (the command handler signs through
- * a callback); private keys never enter contexts/commons/modules/vcs. The store is the
+ * Legacy achievement signing happens outside this layer (the command
+ * handler signs through a callback); its store never receives private keys.
+ * The separate PQ codec below accepts a caller-owned signing key. The store is the
  * INTRINSIC truth (signature-verified wires); whether a badge COUNTS
  * (issuer + policy id match the operator's configured policy) is the
  * policy lens applied by the caller — a foreign-issuer badge never
@@ -75,6 +76,55 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* Independent HASH_PQ_ONLY package evidence. This codec does not mint,
+ * persist, or alter the legacy secp256k1 achievement badges below. */
+#define VCS_PACKAGE_BADGE_PQ_DOMAIN "z23.commons.package_badge.pq.v1"
+#define VCS_PACKAGE_BADGE_PQ_PK_BYTES 48u
+#define VCS_PACKAGE_BADGE_PQ_SK_BYTES 96u
+#define VCS_PACKAGE_BADGE_PQ_SIGNATURE_BYTES 16224u
+#define VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES 228u
+#define VCS_PACKAGE_BADGE_PQ_WIRE_BYTES \
+    (VCS_PACKAGE_BADGE_PQ_PAYLOAD_BYTES + VCS_PACKAGE_BADGE_PQ_SIGNATURE_BYTES)
+
+struct vcs_package_badge_pq {
+    uint8_t package_root[32];
+    uint8_t evidence_root[32];
+    uint8_t issuer_pk[VCS_PACKAGE_BADGE_PQ_PK_BYTES];
+    uint64_t issued_at_unix;
+    uint64_t expires_at_unix;
+    uint32_t badge_flags;
+    char badge_kind[32];
+    char package_name[64];
+    uint8_t signature[VCS_PACKAGE_BADGE_PQ_SIGNATURE_BYTES];
+};
+
+/* Canonical wire: fields in struct order, no padding; integers LE.
+ * Roots and issuer key must be nonzero; issued_at_unix > 0; expires_at_unix == 0
+ * means perpetual, otherwise expires_at_unix > issued_at_unix. Strings are nonempty
+ * printable ASCII, NUL terminated and zero padded to their fixed width.
+ * All flag bits are signed, with interpretation left to issuer policy.
+ * Sign ignores badge.signature, uses SLH-DSA-SHAKE-192s, and verifies the
+ * new signature against issuer_pk before publishing any output.
+ * Every supplied range must be nonwrapping and pairwise disjoint (including
+ * the whole out_cap and out_len). Rejection leaves outputs untouched. */
+bool vcs_package_badge_pq_sign(const struct vcs_package_badge_pq *badge,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len);
+
+/* Exact wire length only. expected_issuer is an optional 48-byte trust
+ * pin checked before cryptographic verification; out is required.
+ * Wire, optional pin, and full output struct must be nonwrapping and
+ * pairwise disjoint. Rejection leaves out untouched. Verification proves
+ * signature validity, not issuer trust or time validity. */
+bool vcs_package_badge_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_issuer[VCS_PACKAGE_BADGE_PQ_PK_BYTES],
+    struct vcs_package_badge_pq *out);
+
+/* Structural and time check only, for an already verified badge.
+ * Active from issued_at_unix inclusive until expires_at_unix exclusive. */
+bool vcs_package_badge_pq_active(const struct vcs_package_badge_pq *badge,
+    uint64_t now);
 
 /* ── badge types (the enum order is frozen: it appears on the wire and
  *    in typed JSON) ────────────────────────────────────────────────── */
