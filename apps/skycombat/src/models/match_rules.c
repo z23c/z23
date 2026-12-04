@@ -259,10 +259,16 @@ bool match_is_over(match_state_t* state) {
 }
 
 team_id_t match_assign_team(match_state_t* state, int current_players[4]) {
+    if (!state || !current_players) {
+        fprintf(stderr, "match assign team: null state or player counts\n"); return TEAM_NONE;
+    }
     if (!state->rules.teams_enabled) return TEAM_NONE;
+    if (state->rules.team_count < 2 || state->rules.team_count > 4) {
+        fprintf(stderr, "match assign team: invalid team count\n"); return TEAM_NONE;
+    }
     
     // Count players per team
-    int min_count = 999;
+    int min_count = INT_MAX;
     int min_team = 0;
     
     for (int i = 0; i < state->rules.team_count; i++) {

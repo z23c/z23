@@ -13,10 +13,31 @@
 #include <raymath.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdio.h>
+
+static bool responsive_values_finite(const float *values, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!isfinite(values[i])) {
+            fprintf(stderr, "responsive flight: nonfinite input or result\n");
+            return false;
+        }
+    }
+    return true;
+}
 
 // More responsive aircraft update
 void aircraft_update_responsive(aircraft_t* aircraft, float stick_x, float stick_y, float dt) {
-    if (!aircraft) return;
+    if (!aircraft || dt < 0) {
+        fprintf(stderr, "responsive flight: null aircraft or negative timestep\n");
+        return;
+    }
+    const float inputs[] = {stick_x, stick_y, dt, aircraft->yaw, aircraft->pitch,
+        aircraft->speed, aircraft->position.x, aircraft->position.y, aircraft->position.z};
+    if (!responsive_values_finite(inputs, sizeof inputs / sizeof inputs[0])) return;
+    /* Commit only a finite step; retain the exact normal flight arithmetic. */
+    aircraft_t *destination = aircraft;
+    aircraft_t next = *aircraft;
+    aircraft = &next;
     
     // Constants for SUPER responsive control
     const float MAX_ROLL = 80.0f;    // Was 60, more banking!
@@ -56,6 +77,10 @@ void aircraft_update_responsive(aircraft_t* aircraft, float stick_x, float stick
     Vector3 velocity = Vector3Scale(forward, aircraft->speed);
     aircraft->position = Vector3Add(aircraft->position, Vector3Scale(velocity, dt));
     
+    const float results[] = {aircraft->roll, aircraft->pitch, aircraft->yaw,
+        aircraft->position.x, aircraft->position.y, aircraft->position.z};
+    if (!responsive_values_finite(results, sizeof results / sizeof results[0])) return;
+
     // Altitude limits
     if (aircraft->position.y < MIN_ALTITUDE) {
         aircraft->position.y = MIN_ALTITUDE;
@@ -68,6 +93,7 @@ void aircraft_update_responsive(aircraft_t* aircraft, float stick_x, float stick
     
     // Apply world wrapping
     aircraft_wrap_position(aircraft);
+    *destination = next;
 }
 
 // Camera update function moved to camera_controller.c to avoid duplication

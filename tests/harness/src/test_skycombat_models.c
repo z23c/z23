@@ -86,6 +86,8 @@ static void skycombat_stub_DrawLine3D(Vector3 a, Vector3 b, Color t)
 
 #include "../../../apps/skycombat/src/game_runtime.c"
 #include "../../../apps/skycombat/src/models/aircraft.c"
+#include "../../../apps/skycombat/src/models/aircraft_responsive.c"
+#include "../../../apps/skycombat/src/views/camera.c"
 #include "../../../apps/skycombat/src/models/weapons.c"
 #include "../../../apps/skycombat/src/models/match_rules.c"
 
@@ -591,6 +593,95 @@ _test_next:;
     return failures;
 }
 
+static int skycombat_s541_team_tests(void)
+{
+    int failures = 0;
+    int players[4] = {INT_MAX, 2000, 1000, 1500};
+    match_state_t state = {0};
+    state.rules.teams_enabled = true;
+    TEST("S541: team selection bounds and large populations") {
+        const int invalid[] = {INT_MIN, -1, 0, 1, 5, INT_MAX};
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+            state.rules.team_count = invalid[i];
+            ASSERT_EQ(match_assign_team(&state, players), TEAM_NONE);
+        }
+        ASSERT_EQ(match_assign_team(NULL, players), TEAM_NONE);
+        ASSERT_EQ(match_assign_team(&state, NULL), TEAM_NONE);
+        state.rules.team_count = 2;
+        ASSERT_EQ(match_assign_team(&state, players), 1);
+        state.rules.team_count = 4;
+        ASSERT_EQ(match_assign_team(&state, players), 2);
+        players[1] = INT_MAX; players[2] = INT_MAX; players[3] = INT_MAX;
+        ASSERT_EQ(match_assign_team(&state, players), 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int skycombat_s541_flight_tests(void)
+{
+    int failures = 0;
+    aircraft_t original = {.position = {0, 100, 0}, .speed = 60};
+    const float invalid[] = {NAN, INFINITY, -INFINITY, FLT_MAX};
+    TEST("S541: responsive flight refuses invalid inputs and overflowing steps atomically") {
+        aircraft_update_responsive(NULL, 0, 0, 0);
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+            aircraft_t a = original;
+            aircraft_update_responsive(&a, invalid[i], 0, 1);
+            ASSERT(memcmp(&a, &original, sizeof a) == 0);
+            aircraft_update_responsive(&a, 0, invalid[i], 1);
+            ASSERT(memcmp(&a, &original, sizeof a) == 0);
+            aircraft_update_responsive(&a, 0, 0, invalid[i]);
+            ASSERT(memcmp(&a, &original, sizeof a) == 0);
+        }
+        aircraft_t a = original;
+        aircraft_update_responsive(&a, 0, 0, -1);
+        ASSERT(memcmp(&a, &original, sizeof a) == 0);
+        a.position.x = NAN;
+        aircraft_t before = a;
+        aircraft_update_responsive(&a, 0, 0, 1);
+        ASSERT(memcmp(&a, &before, sizeof a) == 0);
+        a = original;
+        aircraft_update_responsive(&a, 0, 0, 0.25f);
+        ASSERT_EQ(a.position.x, 0); ASSERT_EQ(a.position.y, 100);
+        ASSERT_EQ(a.position.z, 15); ASSERT_EQ(a.altitude, 100);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int skycombat_s541_camera_tests(void)
+{
+    int failures = 0;
+    Camera3D original = {.position = {0, 30, -60}, .target = {0, 100, 0},
+                         .up = {0, 1, 0}, .fovy = 60};
+    const float invalid[] = {NAN, INFINITY, -INFINITY, -1, FLT_MAX};
+    TEST("S541: camera rejects null, invalid and overflowing steps without partial writes") {
+        camera_follow_aircraft(NULL, (Vector3){0}, 0, 0, 0);
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+            Camera3D camera = original;
+            camera_follow_aircraft(&camera, (Vector3){0, 100, 0}, 0, 60, invalid[i]);
+            ASSERT(memcmp(&camera, &original, sizeof camera) == 0);
+        }
+        Camera3D camera = original;
+        camera_follow_aircraft(&camera, (Vector3){NAN, 100, 0}, 0, 60, 0.1f);
+        ASSERT(memcmp(&camera, &original, sizeof camera) == 0);
+        camera_follow_aircraft(&camera, (Vector3){0, 100, 0}, INFINITY, 60, 0.1f);
+        ASSERT(memcmp(&camera, &original, sizeof camera) == 0);
+        camera_follow_aircraft(&camera, (Vector3){0, 100, 0}, 0, NAN, 0.1f);
+        ASSERT(memcmp(&camera, &original, sizeof camera) == 0);
+        camera_follow_aircraft(&camera, (Vector3){0, 100, 0}, 0, 60, 0.1f);
+        ASSERT_EQ(camera.position.x, 0); ASSERT_EQ(camera.position.y, 60);
+        ASSERT_EQ(camera.position.z, -69); ASSERT_EQ(camera.target.y, 100);
+        ASSERT_EQ(camera.up.y, 1); ASSERT_EQ(camera.fovy, 60);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_skycombat_models(void);
 int test_skycombat_models(void)
 {
@@ -792,6 +883,9 @@ int test_skycombat_models(void)
     }
 
 _test_next:;
+    failures += skycombat_s541_team_tests();
+    failures += skycombat_s541_flight_tests();
+    failures += skycombat_s541_camera_tests();
     failures += skycombat_match_lifecycle_tests();
     failures += skycombat_match_bounds_tests();
     failures += skycombat_pickup_time_tests(false);
