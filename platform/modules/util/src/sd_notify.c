@@ -104,7 +104,7 @@ static bool sd_send(const char *msg)
 #endif
                     , 0);
     if (fd < 0) {
-        LOG_WARN("sd_notify", "socket failed: %s", strerror(errno));
+        LOG_WARN("sd_notify", "Cannot prepare service updates for systemd: %s. Check the service logs and system resource limits.", strerror(errno));
         return false;
     }
 #if !defined(SOCK_CLOEXEC)
@@ -158,10 +158,10 @@ static bool sd_send(const char *msg)
             memcpy(kind, msg, klen);
             kind[klen] = '\0';
             LOG_WARN("sd_notify",
-                     "sendto would block, dropping %s notification", kind);
+                     "systemd is not accepting updates fast enough; skipped this %s notification to keep the node responsive. If this repeats, check the systemd service logs.", kind);
             return false;
         }
-        LOG_WARN("sd_notify", "sendto failed: %s", strerror(errno));
+        LOG_WARN("sd_notify", "Cannot send a service update to systemd: %s. Check that the service is still managed by systemd and its notification socket is available.", strerror(errno));
         return false;
     }
     return true;

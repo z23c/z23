@@ -425,7 +425,7 @@ static bool register_class(const wchar_t *name, bool own_dc)
 
 void gui_win32_err_last(char *err, size_t cap, const char *what)
 {
-    if (err && cap) snprintf(err, cap, "%s (Windows error %lu)", what, GetLastError());
+    if (err && cap) snprintf(err, cap, "%s (Windows error %lu). Try reopening the window; if this continues, check your display driver.", what, GetLastError());
 }
 
 static bool w32_open(struct gui_window *w, const struct gui_window_desc *d,

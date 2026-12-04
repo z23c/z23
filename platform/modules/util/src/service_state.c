@@ -54,7 +54,7 @@ void service_state_advance(enum service_state next, const char *reason)
 {
     if ((int)next < 0 || (int)next >= SERVICE_STATE__COUNT) {
         LOG_WARN("service_state",
-                 "[service_state] ignoring out-of-range target %d",
+                 "[service_state] Unrecognized service state %d; keeping the current state. If this repeats, report it with the node logs.",
                  (int)next);
         return;
     }
