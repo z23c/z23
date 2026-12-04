@@ -96,10 +96,10 @@ const char *zdeque_err_str(zdeque_err e)
 {
     switch (e) {
     case ZDEQUE_OK: return "ok";
-    case ZDEQUE_ERR_ARG: return "invalid argument";
-    case ZDEQUE_ERR_FULL: return "deque is full";
-    case ZDEQUE_ERR_EMPTY: return "deque is empty";
-    case ZDEQUE_ERR_RANGE: return "index out of range";
+    case ZDEQUE_ERR_ARG: return "A required queue, storage area, or value is missing or invalid.";
+    case ZDEQUE_ERR_FULL: return "The queue has no room for more items.";
+    case ZDEQUE_ERR_EMPTY: return "The queue has no items to read or remove.";
+    case ZDEQUE_ERR_RANGE: return "The item position is outside this queue.";
     }
-    return "unknown error";
+    return "The queue operation failed for an unknown reason.";
 }

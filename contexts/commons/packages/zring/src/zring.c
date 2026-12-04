@@ -6,11 +6,11 @@
 const char *zring_err_str(zring_err e) {
   switch (e) {
   case ZRING_OK: return "ok";
-  case ZRING_ERR_ARG: return "invalid argument";
-  case ZRING_ERR_FULL: return "ring full";
-  case ZRING_ERR_EMPTY: return "ring empty";
+  case ZRING_ERR_ARG: return "A required buffer or value is missing or invalid.";
+  case ZRING_ERR_FULL: return "The buffer has no room for more data.";
+  case ZRING_ERR_EMPTY: return "The buffer has no data to read.";
   }
-  return "unknown error";
+  return "The buffer operation failed for an unknown reason.";
 }
 
 zring_err zring_init(zring *r, void *storage, size_t cap) {

@@ -11,10 +11,10 @@
 const char *zbits_err_str(zbits_err e) {
   switch (e) {
   case ZBITS_OK: return "ok";
-  case ZBITS_ERR_ARG: return "invalid argument";
-  case ZBITS_ERR_RANGE: return "index out of range";
+  case ZBITS_ERR_ARG: return "The bit storage or size is missing or invalid.";
+  case ZBITS_ERR_RANGE: return "The bit position is outside this bitset.";
   }
-  return "unknown error";
+  return "The bitset operation failed for an unknown reason.";
 }
 
 size_t zbits_words(size_t nbits) {
