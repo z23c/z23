@@ -190,7 +190,8 @@ static bool boot_link_or_copy_import_block_file(const char *src,
 
     int copy_errno = errno;
     LOG_WARN("boot",
-             "[boot] failed to link/copy %s%05d.dat from %s to %s "
+             "[boot] Could not import %s%05d.dat from %s to %s. "
+             "Check available disk space and access to both folders "
              "(link errno=%d %s, copy errno=%d %s)",
              prefix, file_index, src, dst,
              link_errno, strerror(link_errno),

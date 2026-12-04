@@ -62,7 +62,7 @@ static bool backfill_upsert(sqlite3 *db, sqlite3_stmt *cursor, sqlite3_stmt *ups
     const void *hash = sqlite3_column_blob(cursor, 0);
     int len = sqlite3_column_bytes(cursor, 0);
     if (!hash || len <= 0) {
-        LOG_ERROR("address_backfill", "invalid UTXO address hash");
+        LOG_ERROR("address_backfill", "Cannot update explorer addresses: an unspent output has a missing or empty address identifier. Include this message when reporting the problem.");
         return false;
     }
     if (!backfill_sqlite_ok(db, sqlite3_reset(upsert), "reset address aggregate") ||

@@ -98,7 +98,7 @@ bool boot_scan_block_files_unchanged(const char *datadir,
         !boot_block_files_fingerprint_read(datadir, &now) ||
         !boot_block_files_scan_may_skip(fast_restart, &recorded, &now))
         return false;
-    printf("[boot] block-file scan skipped: fast restart taken, %u block files "
-           "unchanged since the clean shutdown\n", now.count);
+    printf("[boot] Starting faster: %u block files have the same size and "
+           "modification time as at the last clean shutdown; no file scan needed.\n", now.count);
     return true;
 }
