@@ -306,8 +306,8 @@ bool rpc_agent_map(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "agentmap\n"
-        "\nReturn the native-first AI-coder map:\n"
-        "where the operator API lives, which docs explain it, and which tests cover it.\n"
+        "\nFind Z23 commands, their documentation, and the tests that cover them.\n"
+        "Start with the commands list, then use subsystems to find related code.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.agent_map.v3\", \"commands\":[...], "
         "\"subsystems\":[...] }\n");
@@ -319,7 +319,7 @@ bool rpc_agent_map(const struct json_value *params, bool help,
     json_push_kv_str(result, "status", "ok");
     json_push_kv_str(
         result, "summary",
-        "Use typed native z23 commands; discover them with "
+        "Find available Z23 commands and how to use them with "
         "z23 discover help.");
 
     json_init(&commands);

@@ -226,7 +226,8 @@ static void ff_unknown(const char *subject, const char *relation,
     ff_copy(row->relation, sizeof(row->relation), relation ? relation : "");
     ff_copy(row->context, sizeof(row->context), context ? context : "");
     ff_copy(row->why, sizeof(row->why),
-            "Neither doctrine nor observations supplied a matching row. "
+            "No matching guidance or measurements: neither "
+            "doctrine nor observations supplied a result. "
             "Check relation and context against the exposed vocabularies; "
             "retry with optional filters cleared.");
     memset(row->provenance, '0', 64);

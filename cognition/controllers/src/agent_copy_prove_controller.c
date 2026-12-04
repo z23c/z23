@@ -361,24 +361,26 @@ bool rpc_agent_copy_prove(const struct json_value *params, bool help,
 {
     RPC_HELP(help, result,
         "agentcopyprove ( slug src args expect_climb_past deadline_secs full no_run )\n"
-        "\nKick off tools/repro_on_copy.sh in the background against a\n"
-        "throwaway datadir COPY and return immediately without blocking\n"
+        "\nStart tools/repro_on_copy.sh in the background using a\n"
+        "temporary COPY of node data and return immediately without waiting\n"
         "for the run. There is no 'dest' parameter — the copy target is\n"
         "always <HOME>/.zclassic-c23-COPY-<timestamp>-<slug>, chosen by\n"
         "the script itself, never a live datadir.\n"
         "\nParams:\n"
-        "  slug (string, required)   lowercase alnum + '-', <= 64 chars\n"
+        "  slug (string, required)   run name: 1-64 lowercase letters, digits\n"
+        "                            or '-'; start with a letter or digit,\n"
+        "                            and do not end with '-'\n"
         "  src (string, optional)    source datadir to copy FROM; empty\n"
         "                            uses the script's own default\n"
         "  args (string, optional)   space-separated extra node flags\n"
         "                            passed through to the copy's node\n"
-        "  expect_climb_past (int, optional)  H* CLIMB gate height\n"
+        "  expect_climb_past (int, optional)  require validated chain progress\n"
+        "                                    beyond this block height\n"
         "  deadline_secs (int, optional, default 180, clamped 1..3600)\n"
         "  full (bool, optional, default false)     --full vs --light\n"
         "  no_run (bool, optional, default false)    --no-run\n"
         "\nPoll a run with: z23 dumpstate agent_copy_prove <slug>.\n"
-        "This\n"
-        "call never blocks for the run duration — see cp_launch above.\n"
+        "Check the reported status to see whether the run has finished.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.agent_copy_prove.v2\", \"status\":\"started\", ... }\n");
 
@@ -405,7 +407,8 @@ bool rpc_agent_copy_prove(const struct json_value *params, bool help,
         json_push_kv_str(result, "status", "error");
         json_push_kv_str(result, "error", "invalid_slug");
         json_push_kv_str(result, "detail",
-            "slug must match ^[a-z0-9][a-z0-9-]{0,63}$ and not end with '-'");
+            "Choose a run name (slug) with 1-64 lowercase letters, digits or '-'. "
+            "Start with a letter or digit and do not end with '-'.");
         // obs-ok:agent-copy-prove-diagnostic-stderr (best-effort status telemetry / request refusal returns JSON error)
         fprintf(stderr, "[agent_copy_prove] %s:%d %s(): refused invalid "
                 "slug\n", __FILE__, __LINE__, __func__);
@@ -415,7 +418,8 @@ bool rpc_agent_copy_prove(const struct json_value *params, bool help,
         json_push_kv_str(result, "status", "error");
         json_push_kv_str(result, "error", "invalid_src");
         json_push_kv_str(result, "detail",
-            "src must be an absolute path using only [A-Za-z0-9_./-]");
+            "Set src to the full source folder path, starting with '/'. "
+            "Use only letters, digits, '_', '.', '/' and '-'.");
         // obs-ok:agent-copy-prove-diagnostic-stderr (best-effort status telemetry / request refusal returns JSON error)
         fprintf(stderr, "[agent_copy_prove] %s:%d %s(): refused invalid "
                 "src for slug=%s\n", __FILE__, __LINE__, __func__, slug);
