@@ -19,7 +19,7 @@ static enum vcs_reward_commit_error reward_commit_missing(
     const struct reward_commit_ctx *c, const char *id_hex)
 {
     if (c->detail && c->detail_size > 0)
-        snprintf(c->detail, c->detail_size, "entry %s missing", id_hex);
+        snprintf(c->detail, c->detail_size, "Reward entry %s is missing from the current ledger; rebuild the plan before retrying.", id_hex);
     return VCS_REWARD_COMMIT_STALE;
 }
 
@@ -30,7 +30,7 @@ static enum vcs_reward_commit_error reward_commit_settled_elsewhere(
 {
     if (c->detail && c->detail_size > 0)
         snprintf(c->detail, c->detail_size,
-                 "entry %s settled by another plan", id_hex);
+                 "Reward entry %s was settled by another plan; rebuild the plan from the current ledger before retrying.", id_hex);
     return VCS_REWARD_COMMIT_STALE;
 }
 

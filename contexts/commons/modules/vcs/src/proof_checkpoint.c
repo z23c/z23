@@ -297,7 +297,7 @@ bool vcs_proof_issuer_log_append(struct vcs_proof_issuer_log *log,
         !vcs_proof_ticket_encode(ticket, wire) ||
         !vcs_proof_ticket_observation_root(wire, VCS_PROOF_TICKET_WIRE_BYTES,
                                            root))
-        LOG_RETURN(false, PCK_LOG, "issuer append: ticket not encodable");
+        LOG_RETURN(false, PCK_LOG, "Could not sign, encode or hash the proof ticket; check its fields and issuer signing setup before retrying.");
     mmr_append(&log->mmr, root);
     memcpy(log->wires[log->count++], wire, VCS_PROOF_TICKET_WIRE_BYTES);
     return true;
@@ -308,7 +308,7 @@ bool vcs_proof_issuer_log_checkpoint(
     uint8_t wire[VCS_PROOF_CHECKPOINT_WIRE_BYTES])
 {
     if (!log || !wire || log->count == 0)
-        LOG_RETURN(false, PCK_LOG, "issuer checkpoint: empty log or no buffer");
+        LOG_RETURN(false, PCK_LOG, "Cannot create a proof checkpoint without a log, an output buffer and at least one ticket; provide all three before retrying.");
     struct vcs_proof_checkpoint_v1 c;
     memset(&c, 0, sizeof(c));
     c.leaf_count = log->mmr.num_leaves;
@@ -320,7 +320,7 @@ bool vcs_proof_issuer_log_checkpoint(
         !vcs_proof_checkpoint_encode(&c, wire) ||
         !vcs_proof_checkpoint_root(wire, VCS_PROOF_CHECKPOINT_WIRE_BYTES,
                                    log->last_root))
-        LOG_RETURN(false, PCK_LOG, "issuer checkpoint: cannot sign");
+        LOG_RETURN(false, PCK_LOG, "Could not build or sign the proof checkpoint; check the issuer log and signing setup before retrying.");
     return true;
 }
 

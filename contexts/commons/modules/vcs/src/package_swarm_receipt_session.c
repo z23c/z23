@@ -96,7 +96,7 @@ static bool read_key_0600(const char *path, uint8_t secret[32])
         !platform_positioned_file_snapshot(&file, &before) ||
         before.size != 32) {
         platform_positioned_file_close(&file);
-        LOG_FAIL(SESSION_LOG, "receipt key has wrong size or mode");
+        LOG_FAIL(SESSION_LOG, "Cannot open a private 32-byte receipt key; check the file's ownership, permissions and size.");
     }
     int64_t nr = platform_positioned_file_read(&file, secret, 32, 0);
     bool stable = platform_positioned_file_snapshot(&file, &after) &&
@@ -104,7 +104,7 @@ static bool read_key_0600(const char *path, uint8_t secret[32])
     platform_positioned_file_close(&file);
     if (nr != 32 || !stable) {
         memory_cleanse(secret, 32);
-        LOG_FAIL(SESSION_LOG, "receipt key read was not exact");
+        LOG_FAIL(SESSION_LOG, "Could not read a complete, unchanged receipt key; check for concurrent file changes before retrying.");
     }
     return true;
 }
