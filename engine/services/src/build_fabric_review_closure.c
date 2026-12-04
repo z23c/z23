@@ -97,7 +97,7 @@ static struct zcl_result bf_review_load_input(const char *workspace,
             sizeof(record->input_wire), &input_wire, &input_len) != 0 ||
         input_len != sizeof(record->input_wire)) {
         free(input_wire);
-        return ZCL_ERR(BUILD_FABRIC_REVIEW_CLOSURE_MISSING, "review closure action input unavailable");
+        return ZCL_ERR(BUILD_FABRIC_REVIEW_CLOSURE_MISSING, "Review could not be prepared because its build inputs could not be read or verified. Fetch the build inputs again, then retry.");
     }
     memcpy(record->input_wire, input_wire, input_len);
     free(input_wire);
@@ -117,7 +117,7 @@ static struct zcl_result bf_review_load_output(struct bf_review_record *record)
         record->output_len > VCS_PACKAGE_BUILD_MAX_WIRE_BYTES) {
         free(record->output);
         record->output = NULL;
-        return ZCL_ERR(BUILD_FABRIC_REVIEW_CLOSURE_UNSUPPORTED, "review closure output carrier unavailable");
+        return ZCL_ERR(BUILD_FABRIC_REVIEW_CLOSURE_UNSUPPORTED, "Review could not be prepared because the build output is unavailable, incomplete, or unsupported. Fetch the output again and check that its format and size are supported.");
     }
     return ZCL_OK;
 }

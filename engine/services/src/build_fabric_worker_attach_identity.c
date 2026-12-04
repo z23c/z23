@@ -59,7 +59,7 @@ void bfw_attach_publish_checked(
         workspace, store, job, action, input_root, identity);
     if (!published.ok)
         LOG_ERROR("build_fabric",
-                  "executor key record not published for %s: %s",
+                  "Build identity could not be published for %s. Check the reported error before retrying: %s",
                   action ? action->action_id : "?", published.message);
 }
 
@@ -85,7 +85,7 @@ int bfw_attach_spawn(
     *stable = false;
     if (bfw_spawn_cancelled(should_cancel, cancel_ctx, cancelled,
                            capture, capture_cap, measure)) {
-        LOG_ERROR("build.fabric", "executor ownership or cancellation check refused before identity probes");
+        LOG_ERROR("build.fabric", "Build stopped before checking tool identity because cancellation was requested or this worker no longer owns the task. Check task status before retrying.");
         return -1;
     }
     struct bfat_verifier_snapshot snapshot = { .fd = -1 };
@@ -93,7 +93,7 @@ int bfw_attach_spawn(
         struct zcl_result opened = bfat_verifier_snapshot_open(
             selected_verifier, &snapshot);
         if (!opened.ok)
-            LOG_WARN("build.fabric", "compile attach unavailable: %s",
+            LOG_WARN("build.fabric", "Build tool identity could not be checked for publication. Check the reported error before retrying: %s",
                      opened.message);
     }
     *stable = bfw_attach_identity_capture(workspace, selected_verifier,
@@ -103,7 +103,7 @@ int bfw_attach_spawn(
                            capture, capture_cap, measure)) {
         *stable = false;
         bfat_verifier_snapshot_close(&snapshot);
-        LOG_ERROR("build.fabric", "executor ownership or cancellation check refused after identity probes");
+        LOG_ERROR("build.fabric", "Build stopped after checking tool identity because cancellation was requested or this worker no longer owns the task. Check task status before retrying.");
         return -1;
     }
     int rc = snapshot.fd >= 0

@@ -31,12 +31,12 @@ struct zcl_result utxo_import_value_len_checked(size_t value_len,
                                                 uint32_t *out_len)
 {
     if (!out_len)
-        return ZCL_ERR(-1, "utxo import value length: NULL out_len");
+        return ZCL_ERR(-1, "Import could not check a record's size because an internal output is missing. Retry the import; if this repeats, report this error.");
     if (value_len > UTXO_IMPORT_VALUE_MAX_BYTES) {
         LOG_WARN("sync",
-                 "UTXO import: refusing oversized CCoins value (%zu bytes, "
+                 "UTXO import: a record is too large to import safely. Check the import source before retrying (%zu bytes, "
                  "max=%u)", value_len, UTXO_IMPORT_VALUE_MAX_BYTES);
-        return ZCL_ERR(-2, "utxo import value length %zu exceeds max %u",
+        return ZCL_ERR(-2, "Import record size %zu exceeds max %u. Check the import source before retrying; this record cannot be imported safely.",
                        value_len, UTXO_IMPORT_VALUE_MAX_BYTES);
     }
     *out_len = (uint32_t)value_len;
