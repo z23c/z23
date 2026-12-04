@@ -21,12 +21,18 @@ static enum condition_remedy_result remedy_rpc_start_failed(void)
 {
     struct blocker_record blocker;
     /* blocker-id: rpc.start_failed */
+    /* The blockers view cuts a reason at 80 bytes: sentence one stands alone. */
     if (blocker_init(&blocker, BOOT_RPC_START_FAILED_BLOCKER,
                      BOOT_RPC_START_FAILED_OWNER, BLOCKER_DEPENDENCY,
-                     "RPC listener failed to bind; retry scheduled"))
+                     "Your apps cannot reach this node yet because the port "
+                     "they use did not open. The node itself keeps running and "
+                     "retries on its own. If this message stays, check that no "
+                     "other program is using that port, or start the node with "
+                     "a different -rpcport."))
         (void)blocker_set(&blocker);
     else
-        LOG_WARN("rpc_http", "could not record failed RPC bind blocker");
+        LOG_WARN("rpc_http", "could not record the RPC start failure as a "
+                 "blocker; the port retry still runs");
 
     int64_t now_us = platform_time_monotonic_us();
     if (!boot_rpc_retry_due(now_us))

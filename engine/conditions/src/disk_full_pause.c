@@ -52,8 +52,12 @@ static enum condition_remedy_result remedy_disk_full_pause(void)
     /* 1. Name the stall: a BLOCKER_RESOURCE blocker so the operator (and the
      *    supervisor sweep) see a NAMED blocker, never a silent write refuse. */
     struct blocker_record r;
+    /* The blockers view cuts a reason at 80 bytes: sentence one stands alone. */
     if (blocker_init(&r, "disk-full", "storage", BLOCKER_RESOURCE,
-                     "free space below refuse threshold; reclaiming derived bytes")) {
+                     "Disk is almost full, so the node paused new writes to protect "
+                     "your data. It will free up space it no longer needs. Saving "
+                     "resumes by itself once space is available. To speed this up, "
+                     "free space on the drive that holds its data folder.")) {
         (void)blocker_set(&r);
     }
 

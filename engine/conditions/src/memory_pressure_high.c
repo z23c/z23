@@ -47,9 +47,12 @@ static enum condition_remedy_result remedy_memory_pressure_high(void)
      * shape. */
     if (mem_pressure_current() >= MEM_CRITICAL) {
         struct blocker_record r;
+        /* The blockers view cuts a reason at 80 bytes: sentence one stands alone. */
         if (blocker_init(&r, "memory-pressure", "runtime", BLOCKER_RESOURCE,
-                         "resident usage at/above CRITICAL threshold; "
-                         "forcing shrink-sink pass"))
+                         "Memory use is critically high, so the node is letting go "
+                         "of cached data. It will keep doing this to avoid running "
+                         "out of memory. If this message stays, close other large "
+                         "programs on this machine or give the node more memory."))
             (void)blocker_set(&r);
     }
 
