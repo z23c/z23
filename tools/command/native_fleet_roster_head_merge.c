@@ -18,23 +18,29 @@
 #include "command/native_fleet.h"
 
 #include "base/hex.h"
-#include "base/safe_alloc.h"
 #include "fleet_enrol.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #define FRM_SIGNERS_MAX 16u
 #define FRM_KEY FLEET_ENROL_PUBKEY_BYTES
 #define FRM_SET_MAX ((size_t)FLEET_ENROL_HEAD_REVOKED_MAX)
 
+static bool frm_key_equal(const uint8_t a[FRM_KEY], const uint8_t b[FRM_KEY])
+{
+    volatile unsigned difference = 0;
+    for (size_t i = 0; i < FRM_KEY; i++)
+        difference |= a[i] ^ b[i];
+    return difference == 0;
+}
+
 static bool frm_has(const uint8_t (*set)[FRM_KEY], size_t n,
                     const uint8_t key[FRM_KEY])
 {
     for (size_t i = 0; i < n; i++)
-        if (memcmp(set[i], key, FRM_KEY) == 0)
+        if (frm_key_equal(set[i], key))
             return true;
     return false;
 }
@@ -65,7 +71,7 @@ static enum fleet_head_merge_status frm_drop_set(
         uint8_t key[FRM_KEY], signers[FRM_SIGNERS_MAX][FRM_KEY];
         size_t found_n = 0;
         bool found = false;
-        if (len != FLEET_ENROL_PUBKEY_HEX - 1u)
+        if (len != FLEET_ENROL_PUBKEY_HEX - 1u || (end && !end[1]))
             return FLEET_HEAD_MERGE_DROP_INVALID;
         memcpy(token, csv, len);
         token[len] = '\0';
@@ -95,7 +101,7 @@ static enum fleet_head_merge_status frm_signer_shared(
         uint8_t signers[FRM_SIGNERS_MAX][FRM_KEY];
         size_t found_n = 0;
         bool found = false;
-        if (memcmp(keys[i], signer, FRM_KEY) == 0)
+        if (frm_key_equal(keys[i], signer))
             continue;
         if (!fleet_roster_signers_of_box(op, keys[i], signers, FRM_SIGNERS_MAX,
                                          &found_n, &found, why))
@@ -127,7 +133,7 @@ static enum fleet_head_merge_status frm_settle_signers(
     return FLEET_HEAD_MERGE_OK;
 }
 
-enum fleet_head_merge_status fleet_roster_head_merge_held(
+static enum fleet_head_merge_status frm_merge(
     const uint8_t op[FRM_KEY], const char *drop_csv, uint8_t (*keys)[FRM_KEY],
     size_t *count, uint8_t (*dropped)[FRM_KEY], size_t *n_dropped,
     const char **why)
@@ -149,15 +155,42 @@ enum fleet_head_merge_status fleet_roster_head_merge_held(
         bool is_sig = frm_has((const uint8_t (*)[FRM_KEY])sig, n_sig, key);
         if (frm_has((const uint8_t (*)[FRM_KEY])keys, *count, key))
             continue;
-        if (frm_has((const uint8_t (*)[FRM_KEY])drop, n_drop, key))
-            (void)frm_push(dropped, n_dropped, key);
-        else if (is_sig)
-            (void)frm_push(held_sig, &n_held_sig, key);
-        else if (!frm_push(keys, count, key))
+        uint8_t (*target)[FRM_KEY] = keys;
+        size_t *target_count = count;
+        if (frm_has((const uint8_t (*)[FRM_KEY])drop, n_drop, key)) {
+            target = dropped;
+            target_count = n_dropped;
+        } else if (is_sig) {
+            target = held_sig;
+            target_count = &n_held_sig;
+        }
+        if (!frm_push(target, target_count, key))
             return FLEET_HEAD_MERGE_TOO_LARGE;
     }
     return frm_settle_signers(op, (const uint8_t (*)[FRM_KEY])held_sig,
                               n_held_sig, keys, count, dropped, n_dropped, why);
+}
+
+enum fleet_head_merge_status fleet_roster_head_merge_held(
+    const uint8_t op[FRM_KEY], const char *drop_csv, uint8_t (*keys)[FRM_KEY],
+    size_t *count, uint8_t (*dropped)[FRM_KEY], size_t *n_dropped,
+    const char **why)
+{
+    uint8_t merged[FLEET_ENROL_HEAD_REVOKED_MAX][FRM_KEY];
+    uint8_t removed[FLEET_ENROL_HEAD_REVOKED_MAX][FRM_KEY];
+    size_t n_merged = *count, n_removed = 0;
+    if (n_merged > FRM_SET_MAX)
+        return FLEET_HEAD_MERGE_TOO_LARGE;
+    memcpy(merged, keys, n_merged * FRM_KEY);
+    enum fleet_head_merge_status status = frm_merge(
+        op, drop_csv, merged, &n_merged, removed, &n_removed, why);
+    if (status != FLEET_HEAD_MERGE_OK)
+        return status;
+    memcpy(keys, merged, n_merged * FRM_KEY);
+    memcpy(dropped, removed, n_removed * FRM_KEY);
+    *count = n_merged;
+    *n_dropped = n_removed;
+    return FLEET_HEAD_MERGE_OK;
 }
 
 void fleet_roster_head_merge_fail(struct zcl_command_reply *reply,
@@ -202,15 +235,22 @@ void fleet_roster_head_render_dropped(struct zcl_command_reply *reply,
                                       const uint8_t (*dropped)[FRM_KEY],
                                       size_t n_dropped)
 {
-    const size_t hex_len = FLEET_ENROL_PUBKEY_HEX;
-    char *text = zcl_calloc(n_dropped + 1u, hex_len, "fleet-head-dropped");
+    char text[FLEET_ENROL_HEAD_REVOKED_MAX * FLEET_ENROL_PUBKEY_HEX] = "";
     size_t at = 0;
-    for (size_t i = 0; text && i < n_dropped; ++i) {
+    if (n_dropped > FRM_SET_MAX) {
+        fleet_roster_head_merge_fail(reply, FLEET_HEAD_MERGE_TOO_LARGE, NULL);
+        return;
+    }
+    for (size_t i = 0; i < n_dropped; ++i) {
         if (i)
             text[at++] = ',';
         zcl_hex_encode(dropped[i], FRM_KEY, text + at);
-        at += hex_len - 1u;
+        at += FLEET_ENROL_PUBKEY_HEX - 1u;
     }
-    (void)json_push_kv_str(&reply->data, "dropped", text ? text : "");
-    free(text);
+    if (!json_push_kv_str(&reply->data, "dropped", text))
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_INTERNAL, "FLEET_HEAD_REPLY",
+                               "render", false, false,
+                               "Could not render the roster head's dropped keys.",
+                               FLEET_ENROL_WHY_HEAD_INVALID);
 }

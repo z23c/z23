@@ -22,7 +22,6 @@
 
 #include "base/cleanse.h"
 #include "base/hex.h"
-#include "base/safe_alloc.h"
 #include "fleet_enrol.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -31,11 +30,9 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define FRR_SCHEMA "zcl.fleet.roster.revoke.v1"
-#define FRR_SIGNERS_MAX 16u
 #define FRR_LEFT_STANDING                                                     \
     "the machine's ssh bridge line, mesh pairing and role rows are untouched; " \
     "other boxes keep admitting it until this head reaches them by board "      \
@@ -49,10 +46,21 @@ struct frr_plan {
     uint64_t next_seq;
     size_t added;
     size_t count;
+    bool found;
+    bool overflow;
     uint8_t keys[FLEET_ENROL_HEAD_REVOKED_MAX][FLEET_ENROL_PUBKEY_BYTES];
     char text[FLEET_ENROL_HEAD_TEXT_MAX];
     struct fleet_head head;
 };
+
+static bool frr_key_equal(const uint8_t a[FLEET_ENROL_PUBKEY_BYTES],
+                          const uint8_t b[FLEET_ENROL_PUBKEY_BYTES])
+{
+    volatile unsigned difference = 0;
+    for (size_t i = 0; i < FLEET_ENROL_PUBKEY_BYTES; i++)
+        difference |= a[i] ^ b[i];
+    return difference == 0;
+}
 
 static void frr_fail_mut(struct zcl_command_reply *reply, const char *code,
                          const char *stage, const char *message,
@@ -76,8 +84,7 @@ static bool frr_box_read(const struct zcl_command_request *request,
     const char *hex = request ? json_get_str(json_get(request->input,
                                                       "box_pubkey"))
                               : NULL;
-    if (hex && strlen(hex) == FLEET_ENROL_PUBKEY_HEX - 1u &&
-        zcl_hex_decode_lower(hex, plan->box, FLEET_ENROL_PUBKEY_BYTES))
+    if (zcl_hex_decode_lower(hex, plan->box, sizeof(plan->box)))
         return true;
     frr_fail(reply, "FLEET_HEAD_INVALID", "normalize",
              "box_pubkey must be exactly 64 lowercase hex digits: the "
@@ -103,8 +110,7 @@ static bool frr_operator_load(struct zcl_command_reply *reply,
                  "the directory is yours alone.", why);
         return false;
     }
-    if (present && (!joined || memcmp(trusted, plan->operator_pubkey,
-                                      FLEET_ENROL_PUBKEY_BYTES) == 0))
+    if (present && (!joined || frr_key_equal(trusted, plan->operator_pubkey)))
         return true;
     frr_fail(reply, "FLEET_REVOKE_NOT_OPERATOR", "authorize",
              "this box does not hold its fleet's operator key, so it cannot "
@@ -131,28 +137,31 @@ static bool frr_head_read(struct zcl_command_reply *reply,
 }
 
 static void frr_add_key(struct frr_plan *plan,
-                        const uint8_t key[FLEET_ENROL_PUBKEY_BYTES],
-                        bool *overflow)
+                        const uint8_t key[FLEET_ENROL_PUBKEY_BYTES])
 {
     for (size_t i = 0; i < plan->count; i++)
-        if (memcmp(plan->keys[i], key, FLEET_ENROL_PUBKEY_BYTES) == 0)
+        if (frr_key_equal(plan->keys[i], key))
             return;
     if (plan->count >= (size_t)FLEET_ENROL_HEAD_REVOKED_MAX) {
-        *overflow = true;
+        plan->overflow = true;
         return;
     }
     memcpy(plan->keys[plan->count++], key, FLEET_ENROL_PUBKEY_BYTES);
     plan->added++;
 }
 
-/* The name that leads every reply, read from the same rows. */
-static void frr_name_visit(const struct fleet_machine *machine, void *user)
+/* Collect the name and signer keys from the same verified roster snapshot. */
+static void frr_visit(const struct fleet_machine *machine, void *user)
 {
+    static const uint8_t no_signer[FLEET_ENROL_PUBKEY_BYTES];
     struct frr_plan *plan = user;
-    if (memcmp(machine->receipt.box_pubkey, plan->box,
-               FLEET_ENROL_PUBKEY_BYTES) == 0)
-        (void)snprintf(plan->name, sizeof(plan->name), "%s",
-                       machine->receipt.invite.name);
+    if (!frr_key_equal(machine->receipt.box_pubkey, plan->box))
+        return;
+    plan->found = true;
+    memcpy(plan->name, machine->receipt.invite.name, sizeof(plan->name));
+    frr_add_key(plan, plan->box);
+    if (!frr_key_equal(machine->receipt.signer_pubkey, no_signer))
+        frr_add_key(plan, machine->receipt.signer_pubkey);
 }
 
 /* The held set plus this box and every signer key its rows name: the relay
@@ -160,21 +169,19 @@ static void frr_name_visit(const struct fleet_machine *machine, void *user)
 static bool frr_keys_build(struct zcl_command_reply *reply,
                            struct frr_plan *plan)
 {
-    uint8_t signers[FRR_SIGNERS_MAX][FLEET_ENROL_PUBKEY_BYTES];
     struct fleet_roster_scan scan = {0};
     const char *why = NULL;
-    size_t n = 0;
-    bool found = false, overflow = false;
-    if (!fleet_roster_signers_of_box(plan->operator_pubkey, plan->box, signers,
-                                     FRR_SIGNERS_MAX, &n, &found, &why) ||
-        !fleet_roster_each(plan->operator_pubkey, frr_name_visit, plan, &scan,
+    plan->count = plan->head.n_revoked;
+    memcpy(plan->keys, plan->head.revoked,
+           plan->count * FLEET_ENROL_PUBKEY_BYTES);
+    if (!fleet_roster_each(plan->operator_pubkey, frr_visit, plan, &scan,
                            &why)) {
         frr_fail(reply, "FLEET_ROSTER_UNREADABLE", "resolve",
                  "this box could not read its roster to find the machine and "
                  "its signer keys, so nothing changed.", why);
         return false;
     }
-    if (!found) {
+    if (!plan->found) {
         frr_fail(reply, "FLEET_REVOKE_BOX_UNKNOWN", "resolve",
                  "no machine with this box public key is on this operator's "
                  "roster, so there is nothing to revoke and nothing changed. "
@@ -182,20 +189,21 @@ static bool frr_keys_build(struct zcl_command_reply *reply,
                  FLEET_ENROL_WHY_REVOKE_UNKNOWN);
         return false;
     }
-    plan->count = plan->head.n_revoked;
-    memcpy(plan->keys, plan->head.revoked,
-           plan->count * FLEET_ENROL_PUBKEY_BYTES);
-    frr_add_key(plan, plan->box, &overflow);
-    for (size_t i = 0; i < n; i++)
-        frr_add_key(plan, signers[i], &overflow);
-    if (overflow) {
+    if (plan->overflow) {
         frr_fail(reply, "FLEET_HEAD_TOO_LARGE", "resolve",
                  "this head would revoke more than 256 keys, and a longer one "
                  "cannot be sealed. Nothing changed.",
                  FLEET_ENROL_WHY_HEAD_TOO_LARGE);
         return false;
     }
-    plan->next_seq = plan->head.seq + 1u;
+    if (plan->head.seq > (uint64_t)INT64_MAX ||
+        (plan->head.seq == (uint64_t)INT64_MAX && plan->added != 0)) {
+        frr_fail(reply, "FLEET_HEAD_INVALID", "resolve",
+                 "The roster head sequence exceeds the range this command "
+                 "can report or advance.", FLEET_ENROL_WHY_HEAD_INVALID);
+        return false;
+    }
+    plan->next_seq = plan->head.seq + (plan->added != 0);
     return true;
 }
 
@@ -211,23 +219,23 @@ static bool frr_confirmed(const struct zcl_command_request *request,
     char message[240];
     if (word && strcmp(word, "yes") == 0)
         return true;
-    (void)snprintf(message, sizeof(message),
+    int n = snprintf(message, sizeof(message),
                    "\"%s\" is not revoked yet. This would add %zu key(s) to "
                    "this box's roster head at sequence %llu. Run again with "
                    "confirm_revoke=yes.", plan->name, plan->added,
                    (unsigned long long)plan->next_seq);
-    frr_fail(reply, "FLEET_REVOKE_UNCONFIRMED", "authorize", message,
+    frr_fail(reply, "FLEET_REVOKE_UNCONFIRMED", "authorize",
+             n >= 0 && (size_t)n < sizeof(message) ? message :
+                 "Run again with confirm_revoke=yes to revoke this box.",
              FLEET_ENROL_WHY_ARGUMENTS);
     return false;
 }
 
 /* The head is sealed for pasting too, so it is held to the bound `fleet
- * import` takes. A store failure after a leaf moved is reported as mutated. */
-static bool frr_seal_and_store(struct zcl_command_reply *reply,
-                               struct frr_plan *plan)
+ * import` takes. */
+static bool frr_seal(struct zcl_command_reply *reply, struct frr_plan *plan)
 {
     const char *why = NULL;
-    bool replaced = false;
     if (!fleet_head_mint(plan->next_seq, clock_now_wall_ms() / 1000,
                          &plan->keys[0][0], plan->count, plan->seed,
                          plan->operator_pubkey, plan->text, sizeof(plan->text),
@@ -243,45 +251,87 @@ static bool frr_seal_and_store(struct zcl_command_reply *reply,
                  "line, so nothing changed.", FLEET_ENROL_WHY_HEAD_TOO_LARGE);
         return false;
     }
-    if (fleet_head_import(plan->text, plan->operator_pubkey, false, &plan->head,
-                          &replaced, &why))
-        return true;
-    frr_fail_mut(reply, "FLEET_REVOKE_NOT_STORED", "execute",
-                 "this box did not store the new roster head, so the machine "
-                 "is not revoked. Another head may have landed first; read "
-                 "the evidence and run this again.", why,
-                 why && strcmp(why, FLEET_ENROL_WHY_IMPORT_PARTIAL) == 0);
-    return false;
+    return true;
 }
 
-static void frr_render(struct zcl_command_reply *reply,
+static void frr_store(struct zcl_command_reply *reply, struct frr_plan *plan)
+{
+    const char *why = NULL;
+    bool replaced = false;
+    if (fleet_head_import(plan->text, plan->operator_pubkey, false, &plan->head,
+                          &replaced, &why))
+        return;
+    bool partial = why && strcmp(why, FLEET_ENROL_WHY_IMPORT_PARTIAL) == 0;
+    json_set_object(&reply->data);
+    reply->next_count = 0;
+    frr_fail_mut(reply, "FLEET_REVOKE_NOT_STORED", "execute",
+                 partial ? "The roster store reports a partial update. Check "
+                           "the held head before retrying."
+                         : "The roster store refused the new head. Check the "
+                           "held head and the reported cause before retrying.",
+                 why, partial);
+}
+
+static bool frr_render_head(struct zcl_command_reply *reply,
+                            const struct frr_plan *plan)
+{
+    bool carried = strlen(plan->text) < ZCL_FLEET_HEAD_LINE_MAX;
+    return json_push_kv_str(&reply->data, "head", plan->text) &&
+           json_push_kv_bool(&reply->data, "board_carries", carried) &&
+           zcl_command_reply_add_next(
+        reply, "fleet.import", "{\"line\":\"<head>\"}",
+        carried ? "The roster gate carries this head on the board. Import it "
+                  "directly on a box that cannot wait for a peer."
+                : "This head exceeds the board row limit. Import it directly "
+                  "on every other box.");
+}
+
+/* Prepare the complete reply before storing the head. */
+static bool frr_render(struct zcl_command_reply *reply,
                        const struct frr_plan *plan, bool already)
 {
     char box[FLEET_ENROL_PUBKEY_HEX], op[FLEET_ENROL_PUBKEY_HEX];
     zcl_hex_encode(plan->box, FLEET_ENROL_PUBKEY_BYTES, box);
     zcl_hex_encode(plan->operator_pubkey, FLEET_ENROL_PUBKEY_BYTES, op);
-    (void)json_push_kv_str(&reply->data, "schema", FRR_SCHEMA);
-    (void)json_push_kv_str(&reply->data, "name", plan->name);
-    (void)json_push_kv_str(&reply->data, "box_pubkey", box);
-    (void)json_push_kv_str(&reply->data, "operator_pubkey", op);
-    (void)json_push_kv_bool(&reply->data, "already_revoked", already);
-    (void)json_push_kv_int(&reply->data, "seq", (int64_t)plan->head.seq);
-    (void)json_push_kv_int(&reply->data, "revoked_count",
-                           (int64_t)plan->head.n_revoked);
-    (void)json_push_kv_str(&reply->data, "left_standing", FRR_LEFT_STANDING);
-    if (already)
-        return;
-    (void)json_push_kv_str(&reply->data, "head", plan->text);
-    bool carried = strlen(plan->text) < ZCL_FLEET_HEAD_LINE_MAX;
-    (void)json_push_kv_bool(&reply->data, "board_carries", carried);
-    (void)zcl_command_reply_add_next(
-        reply, "fleet.import", "{\"line\":\"<head>\"}",
-        carried ? "this box's node (-fleetrostergate) carries this head to the "
-                  "roster machines as a board row; paste it into fleet.import "
-                  "on a box that must not wait for a pull or that has no honest "
-                  "peer to pull from"
-                : "this head is too long for one board row, so it does not "
-                  "travel: paste it into fleet.import on every other box");
+    if (json_push_kv_str(&reply->data, "schema", FRR_SCHEMA) &&
+        json_push_kv_str(&reply->data, "name", plan->name) &&
+        json_push_kv_str(&reply->data, "box_pubkey", box) &&
+        json_push_kv_str(&reply->data, "operator_pubkey", op) &&
+        json_push_kv_bool(&reply->data, "already_revoked", already) &&
+        json_push_kv_int(&reply->data, "seq", (int64_t)plan->next_seq) &&
+        json_push_kv_int(&reply->data, "revoked_count", (int64_t)plan->count) &&
+        json_push_kv_str(&reply->data, "left_standing", FRR_LEFT_STANDING) &&
+        (already || frr_render_head(reply, plan)))
+        return true;
+    json_set_object(&reply->data);
+    frr_fail(reply, "FLEET_REVOKE_REPLY", "render",
+             "Could not prepare a complete roster revocation reply.",
+             FLEET_ENROL_WHY_HEAD_INVALID);
+    return false;
+}
+
+static bool frr_reply_fits(const struct zcl_command_request *request,
+                           struct zcl_command_reply *reply)
+{
+    if (!request->success_data_budget_provided)
+        return true;
+    size_t bytes = json_write(&reply->data, NULL, 0);
+    if (reply->next_count != 0) {
+        const struct zcl_command_next *next = &reply->next[0];
+        /* The budget assumes an empty next array. Reserve the full import
+         * item, whose fixed command and reason need no JSON escaping. */
+        bytes += sizeof("{\"command\":\"\",\"input\":,\"reason\":\"\"}") - 1 +
+                 strlen(next->command) + strlen(next->input_json) +
+                 strlen(next->reason);
+    }
+    if (bytes <= request->success_data_budget)
+        return true;
+    json_set_object(&reply->data);
+    reply->next_count = 0;
+    frr_fail(reply, "RESPONSE_BUDGET_EXCEEDED", "serialize",
+             "The response budget cannot fit the roster revocation reply. "
+             "Retry with a larger response budget.", NULL);
+    return false;
 }
 
 static void frr_run(const struct zcl_command_request *request,
@@ -293,18 +343,20 @@ static void frr_run(const struct zcl_command_request *request,
         return;
     /* Everything is already in the head: no new sequence, nothing to confirm,
      * so running this twice is one revocation. */
-    if (plan->added == 0) {
-        frr_render(reply, plan, true);
+    bool already = plan->added == 0;
+    if (!already &&
+        (!frr_confirmed(request, reply, plan) || !frr_seal(reply, plan)))
         return;
-    }
-    if (frr_confirmed(request, reply, plan) && frr_seal_and_store(reply, plan))
-        frr_render(reply, plan, false);
+    if (frr_render(reply, plan, already) && frr_reply_fits(request, reply) &&
+        !already)
+        frr_store(reply, plan);
 }
 
 void zcl_native_handle_fleet_roster_revoke(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
-    struct frr_plan *plan = zcl_calloc(1, sizeof(*plan), "fleet-roster-revoke");
+    struct frr_plan *plan = zcl_reply_alloc(reply, sizeof(*plan),
+                                           "fleet-roster-revoke");
     if (!plan) {
         frr_fail(reply, "FLEET_HEAD_UNREADABLE", "execute",
                  "this box could not allocate room to build a roster head, so "
@@ -313,5 +365,4 @@ void zcl_native_handle_fleet_roster_revoke(
     }
     frr_run(request, reply, plan);
     memory_cleanse(plan->seed, sizeof(plan->seed));
-    free(plan);
 }
