@@ -24,6 +24,7 @@
 #include "platform/resident_launch.h"
 #include "session/mesh_terminal_hub.h"
 #include "session/mesh_terminal_hub_portable.h"
+#include "session/mesh_terminal_worker.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +32,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -40,46 +42,104 @@
 #include <unistd.h>
 
 #define CONNECT_REAP_MS 3000
-#define CONNECT_ARG_MAX 1100
 #define CONNECT_POLL_STEP_MS 10
 #define CONNECT_NOPIDFD_GRACE_MS 200 /* the graceful wait when no pidfd can watch the child */
 
-static int g_event_write = -1;
+static const char connect_route_prefix[] = "--input-file=";
 
-static void connect_on_winch(int sig)
+static volatile sig_atomic_t g_event_write = -1;
+static volatile sig_atomic_t g_net_fd = -1;
+static volatile sig_atomic_t g_interrupted;
+static volatile sig_atomic_t g_winch_pending;
+
+static void connect_on_signal(int sig)
 {
     int saved = errno;
-    char c = sig == SIGWINCH ? 'W' : 'S';
-    if (g_event_write >= 0)
-        (void)!write(g_event_write, &c, 1);
+    if (sig == SIGWINCH) {
+        /* Keep space for termination even if the handshake has not read
+         * the pipe yet. The window callback acknowledges a resize. */
+        if (!g_interrupted && !g_winch_pending && g_event_write >= 0) {
+            g_winch_pending = 1;
+            (void)!write(g_event_write, "W", 1);
+        }
+    } else if (!g_interrupted) {
+        g_interrupted = 1;
+        if (g_event_write >= 0)
+            (void)!write(g_event_write, "S", 1);
+        /* The handshake and a blocked transport write do not watch the
+         * event pipe. Shutting down the socket wakes both immediately. */
+        if (g_net_fd >= 0)
+            (void)shutdown(g_net_fd, SHUT_RDWR);
+    }
     errno = saved;
 }
 
+/* A missing or out-of-range kernel size keeps the protocol's default
+ * during the handshake and suppresses an invalid resize mid-session. */
 static bool connect_window(void *ctx, uint16_t *cols, uint16_t *rows)
 {
     struct winsize ws;
     (void)ctx;
-    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) != 0 || !ws.ws_col || !ws.ws_row)
+    g_winch_pending = 0;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) != 0 ||
+        !ws.ws_col || ws.ws_col > MESH_TERMINAL_MAX_COLS ||
+        !ws.ws_row || ws.ws_row > MESH_TERMINAL_MAX_ROWS)
         return false;
-    *cols = ws.ws_col > MESH_TERMINAL_MAX_COLS ? MESH_TERMINAL_MAX_COLS : ws.ws_col;
-    *rows = ws.ws_row > MESH_TERMINAL_MAX_ROWS ? MESH_TERMINAL_MAX_ROWS : ws.ws_row;
+    *cols = ws.ws_col;
+    *rows = ws.ws_row;
     return true;
 }
 
-static const int connect_signals[] = { SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGPIPE };
+static const int connect_signals[] = {
+    SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE,
+};
 
 struct connect_edge {
     struct termios saved;
-    bool raw;
+    bool restore;
     struct sigaction saved_signals[sizeof connect_signals / sizeof connect_signals[0]];
     size_t signals_installed;
     int events[2];
 };
 
-static void connect_raw(struct connect_edge *e)
+static int connect_termios_flush(const struct termios *t)
 {
-    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &e->saved) != 0)
-        return;
+    /* Flush unread keys without waiting for terminal output to drain. */
+#if defined(TCFLSH)
+    (void)ioctl(STDIN_FILENO, TCFLSH, TCIFLUSH);
+    return tcsetattr(STDIN_FILENO, TCSANOW, t);
+#elif defined(TIOCFLUSH) && defined(FREAD)
+    int queue = FREAD;
+    (void)ioctl(STDIN_FILENO, TIOCFLUSH, &queue);
+    return tcsetattr(STDIN_FILENO, TCSANOW, t);
+#else
+    return tcsetattr(STDIN_FILENO, TCSAFLUSH, t);
+#endif
+}
+
+/* Job control can put the client in the background before cleanup.
+ * Ignore SIGTTOU across both the flush and the mode change. */
+static bool connect_setattr(const struct termios *t)
+{
+    struct sigaction ignore = { .sa_handler = SIG_IGN }, saved;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGTTOU, &ignore, &saved) != 0)
+        return false;
+    int rc;
+    do {
+        rc = connect_termios_flush(t);
+    } while (rc != 0 && errno == EINTR);
+    int saved_errno = errno;
+    if (sigaction(SIGTTOU, &saved, NULL) != 0)
+        return false;
+    errno = saved_errno;
+    return rc == 0;
+}
+
+static bool connect_raw(struct connect_edge *e)
+{
+    if (tcgetattr(STDIN_FILENO, &e->saved) != 0)
+        return false;
     struct termios t = e->saved;
     t.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     t.c_oflag &= ~(tcflag_t)OPOST;
@@ -88,45 +148,41 @@ static void connect_raw(struct connect_edge *e)
     t.c_cflag |= CS8;
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-    e->raw = tcsetattr(STDIN_FILENO, TCSAFLUSH, &t) == 0;
+    /* Even a failed mode change can have applied some of the settings. */
+    e->restore = true;
+    return connect_setattr(&t);
 }
 
-static void connect_edge_close(struct connect_edge *e);
-
-static bool connect_edge_open(struct connect_edge *e)
+static bool connect_edge_open(struct connect_edge *e, int net_fd)
 {
-    struct sigaction act = { .sa_handler = connect_on_winch };
-    sigemptyset(&act.sa_mask);
-    e->signals_installed = 0;
-    e->raw = false;
+    struct sigaction act = { 0 };
+    sigfillset(&act.sa_mask);
     if (hub_pipe_cloexec_nonblock(e->events) != 0)
         return false;
+    g_net_fd = net_fd;
+    g_interrupted = 0;
+    g_winch_pending = 0;
     g_event_write = e->events[1];
     for (size_t i = 0; i < sizeof connect_signals / sizeof connect_signals[0]; ++i) {
-        act.sa_handler = connect_signals[i] == SIGPIPE ? SIG_IGN : connect_on_winch;
-        if (sigaction(connect_signals[i], &act, &e->saved_signals[i]) != 0) {
-            int saved = errno;
-            connect_edge_close(e);
-            errno = saved;
+        act.sa_handler = connect_signals[i] == SIGPIPE ? SIG_IGN : connect_on_signal;
+        if (sigaction(connect_signals[i], &act, &e->saved_signals[i]) != 0)
             return false;
-        }
         ++e->signals_installed;
     }
-    connect_raw(e);
     return true;
 }
 
 static void connect_edge_close(struct connect_edge *e)
 {
-    if (e->raw)
-        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &e->saved);
+    g_event_write = -1;
     while (e->signals_installed) {
         size_t i = --e->signals_installed;
         (void)sigaction(connect_signals[i], &e->saved_signals[i], NULL);
     }
-    g_event_write = -1;
-    close(e->events[0]);
-    close(e->events[1]);
+    if (e->events[0] >= 0)
+        close(e->events[0]);
+    if (e->events[1] >= 0)
+        close(e->events[1]);
 }
 
 static int connect_direct(uint16_t port)
@@ -152,20 +208,25 @@ struct tunnel {
  * past cap) when it does not fit, so a cut path is never handed to a spawn. */
 bool zcl_native_hub_route_arg(const char *route, char *out, size_t cap)
 {
-    int n = snprintf(out, cap, "--input-file=%s", route);
-    return n > 0 && (size_t)n < cap;
+    const size_t prefix = sizeof connect_route_prefix - 1u;
+    if (!route || !*route || !out || cap <= prefix)
+        return false;
+    size_t len = strnlen(route, cap - prefix);
+    if (len == cap - prefix)
+        return false;
+    memcpy(out, connect_route_prefix, prefix);
+    memcpy(out + prefix, route, len + 1u);
+    return true;
 }
 
 /* The existing device-host client, byte for byte as ProxyCommand runs it, on
  * one end of a socket pair; this process speaks the hub protocol on the other. */
-static bool tunnel_open(const char *route_input, struct tunnel *t)
+static bool tunnel_open(const char *route_input, struct tunnel *t,
+                        const sigset_t *saved_mask)
 {
-    char self[1024], arg[CONNECT_ARG_MAX];
+    char self[1024], arg[sizeof connect_route_prefix - 1u + ZCL_NATIVE_HUB_ROUTE_PATH_CAP];
     int sv[2], errp[2];
-    bool have_self = os_proc_exe_path(self, sizeof self);
-    struct stat st;
-    if (!have_self || !zcl_native_hub_route_arg(route_input, arg, sizeof arg) ||
-        stat(route_input, &st) != 0 || !S_ISREG(st.st_mode))
+    if (!os_proc_exe_path(self, sizeof self) || !zcl_native_hub_route_arg(route_input, arg, sizeof arg))
         return false;
     if (hub_socketpair_cloexec(sv) != 0)
         return false;
@@ -187,7 +248,8 @@ static bool tunnel_open(const char *route_input, struct tunnel *t)
     if (t->pid == 0) {
         char *const argv[] = { (char *)"z23", (char *)"ops", (char *)"mesh", (char *)"device",
                                (char *)"host", (char *)"client", arg, NULL };
-        if (dup2(sv[1], 0) < 0 || dup2(sv[1], 1) < 0 || dup2(errp[1], 2) < 0)
+        if (dup2(sv[1], 0) < 0 || dup2(sv[1], 1) < 0 || dup2(errp[1], 2) < 0 ||
+            sigprocmask(SIG_SETMASK, saved_mask, NULL) != 0)
             _exit(127);
         execv(self, argv);
         _exit(127);
@@ -233,7 +295,7 @@ static int tunnel_pidfd(pid_t pid)
     return hub_pidfd_open(pid);
 }
 
-/* Without pidfd_open the graceful wait polls waitpid(WNOHANG) in short steps;
+/* Without pidfd_open the graceful wait polls waitid(WNOWAIT) in short steps;
  * the child stays a zombie until the reap below, so its pid cannot be reused. */
 static void tunnel_wait_exit(pid_t pid, int grace_ms)
 {
@@ -254,6 +316,8 @@ static void tunnel_wait_exit(pid_t pid, int grace_ms)
  * host without pidfd_open (a 200 ms wait by waitid), is killed and reaped. */
 bool zcl_native_hub_tunnel_reap(pid_t pid, int grace_ms)
 {
+    if (pid <= 1 || grace_ms < 0)
+        return false;
     (void)kill(pid, SIGHUP);
     int pidfd = tunnel_pidfd(pid);
     if (pidfd >= 0) {
@@ -266,12 +330,13 @@ bool zcl_native_hub_tunnel_reap(pid_t pid, int grace_ms)
     return resident_launch_kill_reap((uint64_t)pid, RESIDENT_REAP_GRACE_MS, NULL);
 }
 
-static void tunnel_close(struct tunnel *t)
+static bool tunnel_close(const struct tunnel *t)
 {
     close(t->net_fd);
-    if (t->pid > 0)
-        (void)zcl_native_hub_tunnel_reap(t->pid, CONNECT_REAP_MS);
-    close(t->err_fd);
+    bool reaped = t->pid <= 0 || zcl_native_hub_tunnel_reap(t->pid, CONNECT_REAP_MS);
+    if (t->err_fd >= 0)
+        close(t->err_fd);
+    return reaped;
 }
 
 static int connect_report(const struct mesh_terminal_hub_client_result *r, const char *extra)
@@ -289,19 +354,35 @@ static int connect_fail(int rc, const char *code, const char *why)
     return rc;
 }
 
-static int connect_run(struct mesh_terminal_hub_client_cfg *cfg, struct tunnel *t)
+static int connect_run(struct mesh_terminal_hub_client_cfg *cfg, struct tunnel *t,
+                       const sigset_t *saved_mask)
 {
-    struct mesh_terminal_hub_client_result res;
-    struct connect_edge edge;
+    struct mesh_terminal_hub_client_result res = { 0 };
+    struct connect_edge edge = { .events = { -1, -1 } };
     char said[200] = "";
-    memset(&edge, 0, sizeof edge);
-    if (!connect_edge_open(&edge))
-        return connect_fail(ZCL_COMMAND_EXIT_INTERNAL, "INTERNAL", "cannot set up the terminal");
-    cfg->event_fd = edge.events[0];
-    mesh_terminal_hub_client_run(cfg, &res);
-    connect_edge_close(&edge);
-    if (t && res.code[0])
+    bool ready = connect_edge_open(&edge, cfg->net_fd) &&
+                 (!saved_mask || sigprocmask(SIG_SETMASK, saved_mask, NULL) == 0) &&
+                 (cfg->quiet || connect_raw(&edge));
+    if (ready && !g_interrupted) {
+        cfg->event_fd = edge.events[0];
+        mesh_terminal_hub_client_run(cfg, &res);
+    }
+    bool restored = !edge.restore || connect_setattr(&edge.saved);
+    g_net_fd = -1;
+    if (t->pid > 0 && res.code[0] && !g_interrupted)
         tunnel_said(t, said, sizeof said);
+    bool reaped = tunnel_close(t);
+    connect_edge_close(&edge);
+    if (!restored)
+        return connect_fail(ZCL_COMMAND_EXIT_INTERNAL, "TERMINAL_RESTORE_FAILED", "cannot restore the local terminal settings");
+    if (!reaped)
+        return connect_fail(ZCL_COMMAND_EXIT_INTERNAL, "TUNNEL_CLEANUP_FAILED", "cannot reap the terminal tunnel client");
+    if (!ready)
+        return connect_fail(ZCL_COMMAND_EXIT_INTERNAL, "TERMINAL_SETUP_FAILED", "cannot set up signals or local terminal settings");
+    if (g_interrupted) {
+        fprintf(stderr, "z23: ended: INTERRUPTED: interrupted; the remote connection was closed\n");
+        return 130;
+    }
     return connect_report(&res, said);
 }
 
@@ -310,35 +391,67 @@ static int connect_run(struct mesh_terminal_hub_client_cfg *cfg, struct tunnel *
 static bool connect_exec_parse(const char *text, struct json_value *doc,
                                const char *argv[MESH_TERMINAL_HUB_ARGV_MAX + 1])
 {
-    json_init(doc);
     if (!json_read(doc, text, strlen(text)) || doc->type != JSON_ARR ||
         doc->num_children == 0 || doc->num_children > MESH_TERMINAL_HUB_ARGV_MAX)
         return false;
+    size_t left = MESH_TERMINAL_HUB_ARGV_BYTES;
     for (size_t i = 0; i < doc->num_children; i++) {
         argv[i] = doc->children[i].type == JSON_STR ? json_get_str(&doc->children[i]) : NULL;
         if (!argv[i])
             return false;
+        size_t n = strlen(argv[i]);
+        if (n > left)
+            return false;
+        left -= n;
     }
     argv[doc->num_children] = NULL;
-    return argv[0][0] == '/';
+    return mesh_terminal_shell_path_valid(MESH_TERMINAL_PLATFORM_POSIX, argv[0]);
+}
+
+static int connect_route_check(const char *path)
+{
+    struct stat st;
+    if (strnlen(path, ZCL_NATIVE_HUB_ROUTE_PATH_CAP) == ZCL_NATIVE_HUB_ROUTE_PATH_CAP)
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "ROUTE_TOO_LONG",
+                            "--route_input must be shorter than 1024 bytes");
+    if (path[0] != '/' || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) || st.st_size <= 0)
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "ROUTE_REFUSED",
+                            "--route_input must be an absolute path to a nonempty, caller-owned regular file without group or other write access");
+    return ZCL_COMMAND_EXIT_OK;
 }
 
 /* Validates the arguments, loads the key and parses --exec into cfg. */
+static int connect_options(const struct hub_args *a, struct json_value *doc, const char **argv)
+{
+    if (!a->key_file || (!!a->route_input == a->have_direct_port))
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "INVALID_ARGUMENTS",
+            "usage: z23 ops mesh terminal connect --key_file=<path> (--route_input=<file> | --direct_port=N) [--name=<label>] [--exec='[\"/abs/program\",\"arg\"]']");
+    if (a->have_direct_port && (!a->direct_port || a->direct_port > UINT16_MAX))
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "INVALID_ARGUMENTS", "--direct_port must be between 1 and 65535");
+    if (a->route_input) {
+        int rc = connect_route_check(a->route_input);
+        if (rc != ZCL_COMMAND_EXIT_OK)
+            return rc;
+    }
+    if (a->name && strnlen(a->name, MESH_TERMINAL_HUB_NAME_MAX + 1u) > MESH_TERMINAL_HUB_NAME_MAX)
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "INVALID_ARGUMENTS", "--name must fit in 32 bytes");
+    if (a->exec && !connect_exec_parse(a->exec, doc, argv))
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "EXEC_REFUSED",
+                            "--exec must be a JSON array of 1 to 16 strings (at most 2000 argument bytes) starting with a supported absolute program path");
+    return ZCL_COMMAND_EXIT_OK;
+}
+
 static int connect_prepare(const struct hub_args *a, struct mesh_terminal_hub_client_cfg *cfg,
                            struct json_value *doc, const char **argv)
 {
     char why[96];
-    if (!a->key_file || (!a->route_input == !a->have_direct_port) || a->direct_port > UINT16_MAX)
-        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "INVALID_ARGUMENTS",
-            "usage: z23 ops mesh terminal connect --key_file=<path> (--route_input=<file> | --direct_port=N) [--name=<label>] [--exec='[\"/abs/program\",\"arg\"]']");
-    char probe[CONNECT_ARG_MAX];
-    if (a->route_input && !zcl_native_hub_route_arg(a->route_input, probe, sizeof probe))
-        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "ROUTE_TOO_LONG",
-                            "the --route_input path is too long to hand to the tunnel client");
-    if (a->exec && !connect_exec_parse(a->exec, doc, argv))
-        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "EXEC_REFUSED",
-                            "--exec must be a JSON array of 1 to 16 strings starting with an absolute program path");
-    if (!mesh_terminal_hub_key_load(a->key_file, cfg->key, why, sizeof why))
+    int rc = connect_options(a, doc, argv);
+    if (rc != ZCL_COMMAND_EXIT_OK)
+        return rc;
+    if (fcntl(STDIN_FILENO, F_GETFD) < 0 || fcntl(STDOUT_FILENO, F_GETFD) < 0 || fcntl(STDERR_FILENO, F_GETFD) < 0)
+        return connect_fail(ZCL_COMMAND_EXIT_INVALID, "INVALID_STDIO", "connect needs open stdin, stdout and stderr descriptors");
+    if (!zcl_native_hub_key_read(a->key_file, cfg->key, why, sizeof why))
         return connect_fail(ZCL_COMMAND_EXIT_INVALID, "KEY_FILE_REFUSED", why);
     cfg->name = a->name ? a->name : "z23-connect";
     cfg->argv = a->exec ? argv : NULL;
@@ -349,26 +462,57 @@ static int connect_prepare(const struct hub_args *a, struct mesh_terminal_hub_cl
     return ZCL_COMMAND_EXIT_OK;
 }
 
+static int connect_start(const struct hub_args *a, struct mesh_terminal_hub_client_cfg *cfg)
+{
+    struct tunnel t = { .pid = -1, .net_fd = -1, .err_fd = -1 };
+    if (!a->route_input) {
+        cfg->net_fd = t.net_fd = connect_direct((uint16_t)a->direct_port);
+        if (t.net_fd < 0)
+            return connect_fail(ZCL_COMMAND_EXIT_TRANSIENT, "CONNECT_FAILED", "cannot connect to the requested loopback port");
+        return connect_run(cfg, &t, NULL);
+    }
+
+    sigset_t block, saved_mask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    sigaddset(&block, SIGTERM);
+    sigaddset(&block, SIGHUP);
+    if (sigprocmask(SIG_BLOCK, &block, &saved_mask) != 0)
+        return connect_fail(ZCL_COMMAND_EXIT_INTERNAL, "TERMINAL_SETUP_FAILED", "cannot block startup signals");
+
+    /* Retain child ownership through the reap even with inherited SIG_IGN
+     * or SA_NOCLDWAIT. The child restores the caller's mask before exec. */
+    struct sigaction dfl = { .sa_handler = SIG_DFL }, saved_chld;
+    sigemptyset(&dfl.sa_mask);
+    bool chld_set = sigaction(SIGCHLD, &dfl, &saved_chld) == 0;
+    int rc;
+    if (!chld_set)
+        rc = connect_fail(ZCL_COMMAND_EXIT_INTERNAL, "TERMINAL_SETUP_FAILED", "cannot make the tunnel child waitable");
+    else if (!tunnel_open(a->route_input, &t, &saved_mask))
+        rc = connect_fail(ZCL_COMMAND_EXIT_TRANSIENT, "CONNECT_FAILED", "cannot start the device-host tunnel");
+    else {
+        /* The parent has the PID before connect_run installs the handlers
+         * and releases startup signals. On setup failure it reaps first. */
+        cfg->net_fd = t.net_fd;
+        rc = connect_run(cfg, &t, &saved_mask);
+    }
+    if (chld_set)
+        (void)sigaction(SIGCHLD, &saved_chld, NULL);
+    (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
+    return rc;
+}
+
 static int hub_connect_arm(const struct hub_args *a)
 {
     struct mesh_terminal_hub_client_cfg cfg;
-    struct tunnel t = { .pid = -1, .net_fd = -1, .err_fd = -1 };
     struct json_value doc;
     const char *argv[MESH_TERMINAL_HUB_ARGV_MAX + 1];
     int rc;
     memset(&cfg, 0, sizeof cfg);
     json_init(&doc);
     rc = connect_prepare(a, &cfg, &doc, argv);
-    if (rc == ZCL_COMMAND_EXIT_OK &&
-        (a->route_input ? !tunnel_open(a->route_input, &t)
-                        : (t.net_fd = connect_direct((uint16_t)a->direct_port)) < 0))
-        rc = connect_fail(ZCL_COMMAND_EXIT_TRANSIENT, "CONNECT_FAILED",
-                          "cannot reach the terminal server (route input unreadable or nothing listening)");
-    else if (rc == ZCL_COMMAND_EXIT_OK) {
-        cfg.net_fd = t.net_fd;
-        rc = connect_run(&cfg, t.pid > 0 ? &t : NULL);
-        tunnel_close(&t);
-    }
+    if (rc == ZCL_COMMAND_EXIT_OK)
+        rc = connect_start(a, &cfg);
     json_free(&doc);
     return rc;
 }
