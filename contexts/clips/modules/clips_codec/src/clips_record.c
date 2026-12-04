@@ -90,7 +90,7 @@ enum clips_error clips_record_decode(const uint8_t *in, size_t len,
     enum clips_error e;
     size_t need = 0;
 
-    if (!in || !out)
+    if (!clips_decode_buffers(in, len, out, sizeof(*out)))
         return CLIPS_ERR_ARGUMENT;
     if (len < CLIPS_RECORD_HEADER_LEN)
         return CLIPS_ERR_TRUNCATED;
@@ -151,7 +151,7 @@ enum clips_error clips_record_encode(const struct clips_record *rec, uint8_t *ou
     if (rec->body_len > CLIPS_RECORD_BODY_MAX)
         return CLIPS_ERR_BODY_LEN;
     need = (size_t)CLIPS_RECORD_HEADER_LEN + rec->body_len + CLIPS_RECORD_SIG_LEN;
-    if (cap < need)
+    if (cap < need || !clips_encode_buffers(rec, sizeof(*rec), out, need, written))
         return CLIPS_ERR_ARGUMENT;
     zcl_codec_writer_init(&w, out, cap);
     if (!clips_record_write_front(&w, rec) || !clips_record_write_tail(&w, rec))

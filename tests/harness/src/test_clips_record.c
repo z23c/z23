@@ -163,10 +163,37 @@ static enum clips_error cr_decode_post(const uint8_t *buf, size_t n)
     return clips_body_decode(CLIPS_KIND_POST, buf, n, &out);
 }
 
+static int cr_alias_bounds(void)
+{
+    int failures = 0;
+    struct clips_record rec;
+    struct clips_body body;
+    uint8_t wire[CLIPS_RECORD_BODY_MAX];
+    size_t n = 0;
+
+    TEST("record and body reject aliases before writing") {
+        cr_make_reaction(&rec);
+        ASSERT_EQ(clips_record_encode(&rec, (uint8_t *)&rec, sizeof(rec), &n), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(clips_record_decode((const uint8_t *)&rec, sizeof(rec), &rec), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(clips_record_encode(&rec, (uint8_t *)&n, SIZE_MAX, &n), CLIPS_ERR_ARGUMENT);
+        memset(&body, 0, sizeof(body));
+        body.kind = CLIPS_KIND_REACTION;
+        ASSERT_EQ(clips_body_encode(&body, (uint8_t *)&body, sizeof(body), &n), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(clips_body_decode(body.kind, (const uint8_t *)&body, sizeof(body), &body), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(clips_body_encode(&body, (uint8_t *)&n, SIZE_MAX, &n), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(clips_body_encode(&body, wire, SIZE_MAX, &n), CLIPS_OK);
+        ASSERT_EQ(n, CLIPS_HASH_LEN + 1);
+        ASSERT_EQ(clips_body_decode(body.kind, NULL, 0, &body), CLIPS_ERR_BODY);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_clips_record(void);
 int test_clips_record(void)
 {
-    int failures = 0;
+    int failures = cr_alias_bounds();
 
     TEST("record id matches the openssl known answer") {
         struct clips_record rec;

@@ -98,7 +98,7 @@ enum clips_error clips_manifest_decode(const uint8_t *in, size_t len, struct cli
     enum clips_error e;
     size_t need = 0;
 
-    if (!in || !out)
+    if (!clips_decode_buffers(in, len, out, sizeof(*out)))
         return CLIPS_ERR_ARGUMENT;
     if (len < CLIPS_MANIFEST_HEADER_LEN)
         return CLIPS_ERR_TRUNCATED;
@@ -159,7 +159,7 @@ enum clips_error clips_manifest_encode(const struct clips_manifest *m, uint8_t *
     if (e != CLIPS_OK)
         return e;
     need = CLIPS_MANIFEST_HEADER_LEN + (size_t)m->chunk_count * CLIPS_HASH_LEN;
-    if (cap < need)
+    if (cap < need || !clips_encode_buffers(m, sizeof(*m), out, need, written))
         return CLIPS_ERR_ARGUMENT;
     zcl_codec_writer_init(&w, out, cap);
     if (!clips_manifest_write_media(&w, m) || !clips_manifest_write_layout(&w, m))

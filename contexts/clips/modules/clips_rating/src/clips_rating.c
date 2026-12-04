@@ -103,9 +103,11 @@ bool clips_rating_decide(const struct clips_rating_input *in,
     uint8_t viewer = CLIPS_LEVEL_GENERAL;
     bool show_unrated = false;
 
-    if (!in || !out)
+    if (!out)
         return false;
     memset(out, 0, sizeof(*out));
+    if (!in)
+        return false;
     if (!clips_level_valid(in->declared_level) || in->rater_count > CLIPS_RATER_MAX)
         return false;
     out->effective_level = clips_rating_effective(in);
@@ -121,9 +123,11 @@ bool clips_rating_decide_serve(const struct clips_rating_input *in, uint8_t serv
 {
     uint8_t serve = serve_level;
 
-    if (!in || !out)
+    if (!out)
         return false;
     memset(out, 0, sizeof(*out));
+    if (!in)
+        return false;
     if (!clips_level_valid(in->declared_level) || in->rater_count > CLIPS_RATER_MAX)
         return false;
     if (!clips_level_valid(serve))

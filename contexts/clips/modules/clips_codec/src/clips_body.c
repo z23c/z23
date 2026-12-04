@@ -356,7 +356,7 @@ enum clips_error clips_body_decode(uint8_t kind, const uint8_t *in, size_t len,
     struct zcl_codec_reader r;
     enum clips_error e;
 
-    if (!out || (!in && len != 0))
+    if (!out || (!in && len != 0) || clips_overlap(in, len, out, sizeof(*out)))
         return CLIPS_ERR_ARGUMENT;
     if (len > CLIPS_RECORD_BODY_MAX)
         return CLIPS_ERR_BODY_LEN;
@@ -375,15 +375,21 @@ enum clips_error clips_body_encode(const struct clips_body *in, uint8_t *out,
 {
     struct zcl_codec_writer w;
     struct clips_body check;
+    uint8_t wire[CLIPS_RECORD_BODY_MAX];
+    size_t len = 0;
     enum clips_error e;
 
     if (!in || !out || !written)
         return CLIPS_ERR_ARGUMENT;
-    zcl_codec_writer_init(&w, out, cap);
+    /* Stage the bounded body so alias checks cover only bytes we write. */
+    zcl_codec_writer_init(&w, wire, cap < sizeof(wire) ? cap : sizeof(wire));
     e = clips_body_write(in, &w);
     if (e != CLIPS_OK)
         return e;
-    if (!zcl_codec_writer_finish(&w, written))
+    if (!zcl_codec_writer_finish(&w, &len) ||
+        !clips_encode_buffers(in, sizeof(*in), out, len, written))
         return CLIPS_ERR_ARGUMENT;
+    memcpy(out, wire, len);
+    *written = len;
     return clips_body_decode(in->kind, out, *written, &check);
 }

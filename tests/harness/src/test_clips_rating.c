@@ -30,10 +30,32 @@ static struct clips_rating_decision cy_decide(const struct clips_rating_input *i
     return d;
 }
 
+static int cy_null_bounds(void)
+{
+    int failures = 0;
+    struct clips_rating_input in;
+    struct clips_rating_decision d;
+
+    TEST("NULL rating input clears a previous shown decision") {
+        cy_base(&in);
+        ASSERT(clips_rating_decide(&in, &d));
+        ASSERT(d.shown);
+        ASSERT(!clips_rating_decide(NULL, &d));
+        ASSERT(!d.shown);
+        ASSERT(clips_rating_decide_serve(&in, CLIPS_LEVEL_MAX, &d));
+        ASSERT(d.shown);
+        ASSERT(!clips_rating_decide_serve(NULL, CLIPS_LEVEL_MAX, &d));
+        ASSERT(!d.shown);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_clips_rating(void);
 int test_clips_rating(void)
 {
-    int failures = 0;
+    int failures = cy_null_bounds();
 
     TEST("row 9: an ordinary General post by an accepted author is shown") {
         struct clips_rating_input in;

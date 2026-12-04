@@ -68,10 +68,34 @@ static enum clips_error cm_check_total(uint32_t total, uint16_t count)
     return cm_encode(&m, buf, &n);
 }
 
+static int cm_alias_bounds(void)
+{
+    int failures = 0;
+    struct clips_manifest m;
+    uint8_t wire[CLIPS_MANIFEST_HEADER_LEN + 2 * CLIPS_HASH_LEN];
+    size_t n = 0;
+
+    TEST("manifest refuses overlapping buffers before changing source or length") {
+        cm_make(&m);
+        ASSERT_EQ(cm_encode(&m, wire, &n), CLIPS_OK);
+        ASSERT_EQ(clips_manifest_encode(&m, (uint8_t *)&m, sizeof(m), &n), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(m.container, 1);
+        ASSERT_EQ(clips_manifest_encode(&m, (uint8_t *)&n, SIZE_MAX, &n), CLIPS_ERR_ARGUMENT);
+        memcpy(&m, wire, sizeof(wire));
+        ASSERT_EQ(clips_manifest_decode((const uint8_t *)&m, sizeof(wire), &m), CLIPS_ERR_ARGUMENT);
+        cm_make(&m);
+        ASSERT_EQ(clips_manifest_encode(&m, wire, 0, &n), CLIPS_ERR_ARGUMENT);
+        ASSERT_EQ(clips_manifest_decode((const uint8_t *)&m, SIZE_MAX, &m), CLIPS_ERR_ARGUMENT);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_clips_manifest(void);
 int test_clips_manifest(void)
 {
-    int failures = 0;
+    int failures = cm_alias_bounds();
 
     TEST("meta bytes match the openssl known answer") {
         struct clips_manifest m;
