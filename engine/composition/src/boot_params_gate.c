@@ -266,7 +266,8 @@ bool boot_wait_params_boundary(struct boot_svc_ctx *svc,
         return true;
     if (!boot_params_join_owned(svc)) return false;
     if (!atomic_load(svc->params_loaded))
-        fprintf(stderr, "Warning: ZK params not loaded\n");
+        fprintf(stderr, "Warning: cryptographic parameter files have not loaded. "
+                "Check earlier messages for the cause and next steps.\n");
     return true;
 }
 

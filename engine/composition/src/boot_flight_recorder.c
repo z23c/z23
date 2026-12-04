@@ -60,7 +60,8 @@ void boot_flight_recorder_mark(const char *stage, int64_t ms)
     if (g_bfr_count >= BOOT_FLIGHT_RECORDER_MAX_STAGES) {
         if (!g_bfr_overflow_warned) {
             g_bfr_overflow_warned = true;
-            LOG_WARN("boot_flight", "mark buffer full (cap=%d) — dropping '%s'",
+            LOG_WARN("boot_flight", "Startup timing history is full (limit=%d); "
+                     "timing for '%s' will not be recorded. Startup continues.",
                      BOOT_FLIGHT_RECORDER_MAX_STAGES, stage);
         }
         pthread_mutex_unlock(&g_bfr_lock);
@@ -202,7 +203,8 @@ static void bfr_persist_and_prune(struct node_db *ndb, int64_t boot_epoch,
 void boot_flight_recorder_finish(struct node_db *ndb)
 {
     if (!ndb || !ndb->open) {
-        LOG_WARN("boot_flight", "finish: node.db unavailable — marks not persisted");
+        LOG_WARN("boot_flight", "Startup timings could not be saved because "
+                 "node.db is not open. Check earlier database messages.");
         return;
     }
 
@@ -217,7 +219,9 @@ void boot_flight_recorder_finish(struct node_db *ndb)
 
     if (count == 0) return;
     if (!bfr_ensure_schema(ndb)) {
-        LOG_WARN("boot_flight", "finish: schema create failed — marks not persisted");
+        LOG_WARN("boot_flight", "Startup timings could not be saved because "
+                 "the timing history table could not be created. Check "
+                 "database access and available disk space.");
         return;
     }
 

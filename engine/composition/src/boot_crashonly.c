@@ -21,8 +21,8 @@ bool boot_crashonly_consume_reindex_request(const char *datadir)
     if (!boot_auto_reindex_pending(datadir))
         return false;
     fprintf(stderr,
-            "[boot] crash-only recovery: consuming auto-reindex request — "
-            "rebuilding the UTXO set from block data (-reindex-chainstate)\n");
+            "[boot] Automatic recovery: rebuilding unspent balances from saved "
+            "blocks (-reindex-chainstate). This may take a while; please wait.\n");
     return true;
 }
 
