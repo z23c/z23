@@ -132,7 +132,7 @@ void zcl_native_handle_app_host_list(const struct zcl_command_request *request,
 {
     const char *host, *carrier;
     if (!host_list_cursor(request ? request->input : NULL, &host, &carrier)) {
-        zcl_package_copy_fail(reply, "BAD_CURSOR", false, "a complete host and carrier cursor is required", "app.host.list"); return;
+        zcl_package_copy_fail(reply, "BAD_CURSOR", false, "To continue the list, provide both after_host and after_carrier from the previous page's next_host and next_carrier.", "app.host.list"); return;
     }
     struct json_value in, body; json_init(&body);
     const char *kv[] = {"op", "app_host_list", "after_host", host, "after_carrier", carrier};

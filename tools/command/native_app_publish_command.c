@@ -59,13 +59,13 @@ static bool ap_token(struct ap_state *s)
     uint8_t random[16];
     if (zcl_package_copy_confirmed(s->input)) {
         if (!given || strlen(given) != 32 || !zcl_hex_decode_lower(given, random, sizeof(random))) {
-            zcl_package_copy_fail(s->reply, "BAD_TOKEN", false, "confirm requires its exact plan token", AP_COMMAND);
+            zcl_package_copy_fail(s->reply, "BAD_TOKEN", false, "To confirm publication, provide the exact token from the publish plan.", AP_COMMAND);
             return false;
         }
         (void)snprintf(s->token, sizeof(s->token), "%s", given);
     } else {
         if (!rng_host_fill(random, sizeof(random))) {
-            zcl_package_copy_fail(s->reply, "RNG_UNAVAILABLE", false, "cannot generate private plan token", AP_COMMAND);
+            zcl_package_copy_fail(s->reply, "RNG_UNAVAILABLE", false, "A secure publish token could not be created. Try preparing the publish plan again.", AP_COMMAND);
             return false;
         }
         zcl_hex_encode(random, sizeof(random), s->token);
@@ -73,7 +73,7 @@ static bool ap_token(struct ap_state *s)
     int n = ap_component(s->name) ? snprintf(s->dir, sizeof(s->dir), "%s/.app-publish-%s", s->datadir, s->token) : -1;
     if (n <= 0 || (size_t)n >= sizeof(s->dir) ||
         snprintf(s->path, sizeof(s->path), "%s/share.z23share", s->dir) >= (int)sizeof(s->path)) {
-        zcl_package_copy_fail(s->reply, "BAD_COPY", false, "invalid copy name or datadir", AP_COMMAND);
+        zcl_package_copy_fail(s->reply, "BAD_COPY", false, "Check the copy name and data directory: the name is invalid or the publish path is too long.", AP_COMMAND);
         return false;
     }
     return true;

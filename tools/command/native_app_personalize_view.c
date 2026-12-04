@@ -59,7 +59,7 @@ static bool apv_selection(struct apv_work *w, struct zcl_command_reply *reply)
     if (app_selection_load(w->env.state_dir, w->name, &w->selection) != APP_SELECTION_OK)
         return apv_fail(reply, "SELECTION_UNAVAILABLE", "The kept selection is missing or unreadable.");
     if (w->selection.revision != w->revision)
-        return apv_fail(reply, "SELECTION_STALE", "The kept revision changed; request fresh context.");
+        return apv_fail(reply, "SELECTION_STALE", "Your kept app has changed. Request its current details, then review a new personalization request.");
     zcl_hex_encode(w->selection.version, 32, w->version);
     return true;
 }
