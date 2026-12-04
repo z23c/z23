@@ -100,14 +100,18 @@ static void sbn_format_rpc_error(char *msg, size_t msg_len,
     const char *why = err->type == JSON_OBJ
                           ? json_get_str(json_get(err, "message"))
                           : json_get_str(err);
-    sbn_copy_text_or_fallback(msg, msg_len, why, "the node reported an error");
+    sbn_copy_text_or_fallback(msg, msg_len, why,
+                             "Your node could not complete this store request. "
+                             "Check its status for more details.");
 }
 
 static void sbn_format_refusal_message(char *msg, size_t msg_len,
                                        const char *message, const char *detail)
 {
     (void)snprintf(msg, msg_len, "%s%s%s",
-                   message && message[0] ? message : "the store refused",
+                   message && message[0] ? message
+                       : "The store could not accept this request. "
+                         "Check the order details before trying again.",
                    detail && detail[0] ? " — " : "",
                    detail && detail[0] ? detail : "");
 }

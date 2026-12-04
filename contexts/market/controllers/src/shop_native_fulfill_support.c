@@ -107,7 +107,8 @@ bool shf_required_id(const struct zcl_command_request *request,
     if (!shf_hex32(hex, out) || !zcl_bytes_any_set(out, 32)) {
         char message[192];
         (void)snprintf(message, sizeof(message),
-                       "%s must be a nonzero 64-hex SHA3 identifier", key);
+                       "%s: copy the full 64-character ID using 0-9 and a-f; "
+                       "it cannot be all zeros", key);
         shf_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                  "BAD_FULFILLMENT_ID", "validate", message, key);
         return false; // raw-return-ok:reply-already-carries-named-error
@@ -125,7 +126,8 @@ bool shf_optional_id(const struct zcl_command_request *request,
     if (!shf_hex32(hex, out) || !zcl_bytes_any_set(out, 32)) {
         char message[192];
         (void)snprintf(message, sizeof(message),
-                       "%s must be a nonzero 64-hex receipt id when present",
+                       "%s: leave blank or copy the full 64-character receipt "
+                       "ID using 0-9 and a-f; it cannot be all zeros",
                        key);
         shf_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                  "BAD_RECEIPT_ID", "validate", message, key);

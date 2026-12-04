@@ -167,13 +167,14 @@ static bool ztin_status_unexpected(const char *status, bool confirm)
 }
 
 /* Renders the INCOMPLETE evidence line: the phase's expected status and
- * what the node actually answered ("absent" when it carried none). */
+ * what the node actually answered ("no status returned" when it carried none). */
 static void ztin_format_status_mismatch(char *out, size_t n, bool confirm,
                                         const char *status)
 {
-    snprintf(out, n, "ZSLP intent expected %s, got %s",
+    snprintf(out, n, "This token operation is not confirmed. Expected status: "
+             "%s; received: %s. Check its status before trying again.",
              confirm ? "broadcast" : "planned",
-             status && status[0] ? status : "absent");
+             status && status[0] ? status : "no status returned");
 }
 
 /* Stages the node's answer on the reply: both phases merge the body, and a
