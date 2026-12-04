@@ -121,6 +121,112 @@ static bool u256_nonzero(const struct uint256 *u)
     return u && !zcl_chainwork_is_zero(u->data);
 }
 
+static bool cec_hash_equal(const uint8_t left[32], const uint8_t right[32])
+{
+    unsigned int diff = 0;
+    for (size_t i = 0; i < 32; i++)
+        diff |= (unsigned int)(left[i] ^ right[i]);
+    return diff == 0;
+}
+
+#define CEC_WIRE_V1_BYTES 16u
+#define CEC_WIRE_V2_BYTES 24u
+#define CEC_WIRE_MAGIC 0x43454345u
+#define CEC_WIRE_VERSION 2u
+
+static uint32_t cec_wire_u32(const uint8_t *p)
+{
+    uint32_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static bool cec_wire_flags_valid(const uint8_t *flags)
+{
+    for (size_t i = 0; i < 8; i++) {
+        if (flags[i] > 1)
+            return false;
+    }
+    return true;
+}
+
+static bool cec_wire_shape_valid(const uint8_t *wire, size_t len)
+{
+    if (len == CEC_WIRE_V1_BYTES)
+        return cec_wire_u32(wire) == CEC_WIRE_MAGIC &&
+               cec_wire_u32(wire + 4) == 1u &&
+               cec_wire_flags_valid(wire + 8);
+    if (len != CEC_WIRE_V2_BYTES)
+        return false;
+    return cec_wire_u32(wire) == CEC_WIRE_MAGIC &&
+           cec_wire_u32(wire + 4) == CEC_WIRE_VERSION &&
+           cec_wire_u32(wire + 8) <=
+               (uint32_t)CEC_SOURCE_CLASS_LEGACY_ADVISORY &&
+           cec_wire_u32(wire + 12) <=
+               (uint32_t)CEC_PUBLISH_FROZEN_CONTRADICTION &&
+           cec_wire_flags_valid(wire + 16);
+}
+
+static void cec_wire_decode_flags(const uint8_t *flags,
+                                  struct chain_evidence_record *out)
+{
+    out->header_ancestry_linked = flags[0] != 0;
+    out->chainwork_recomputed = flags[1] != 0;
+    out->nakamoto_selected_best_work = flags[2] != 0;
+    out->block_bytes_hash_checked = flags[3] != 0;
+    out->utxo_sha3_verified = flags[4] != 0;
+    out->mmb_flyclient_proof_verified = flags[5] != 0;
+    out->chunk_hash_coverage_verified = flags[6] != 0;
+    out->full_validation_complete = flags[7] != 0;
+}
+
+static struct zcl_result cec_wire_invalid(const char *key, size_t len)
+{
+    LOG_WARN("cec.store", "authoritative load rejected key=%s len=%zu", key ? key : "(null)", len);
+    return ZCL_ERR(-4, "authoritative load rejected key=%s len=%zu", key ? key : "(null)", len);
+}
+
+static struct zcl_result cec_authoritative_store_read(struct node_db *ndb, const char *key,
+                                                       uint8_t *wire, size_t *len)
+{
+    bool present = false;
+    if (!node_db_state_contains(ndb, key, &present) ||
+        (present && !node_db_state_get(ndb, key, wire, CEC_WIRE_V2_BYTES + 1, len)))
+        return cec_wire_invalid(key, *len);
+    if (!present)
+        return ZCL_ERR(-3, "authoritative load missing key=%s", key ? key : "(null)");
+    return ZCL_OK;
+}
+
+static struct zcl_result cec_authoritative_store_load(struct node_db *ndb, const char *key,
+                                                       struct chain_evidence_record *out)
+{
+    uint8_t wire[CEC_WIRE_V2_BYTES + 1];
+    size_t len = 0;
+    if (!ndb || !out)
+        return chain_evidence_store_load(ndb, key, out);
+    memset(out, 0, sizeof(*out));
+    struct zcl_result loaded = cec_authoritative_store_read(ndb, key, wire, &len);
+    if (!loaded.ok) return loaded;
+    if (!cec_wire_shape_valid(wire, len)) return cec_wire_invalid(key, len);
+
+    const uint8_t *flags = wire + (len == CEC_WIRE_V1_BYTES ? 8 : 16);
+    cec_wire_decode_flags(flags, out);
+    if (len == CEC_WIRE_V2_BYTES) {
+        out->source_class = (enum chain_evidence_source_class)cec_wire_u32(wire + 8);
+        out->publish_state = (enum chain_evidence_publish_state)cec_wire_u32(wire + 12);
+        return ZCL_OK;
+    }
+
+    out->publish_state = CEC_PUBLISH_LOCAL_EVIDENCE;
+    if (out->utxo_sha3_verified && out->mmb_flyclient_proof_verified &&
+        out->chunk_hash_coverage_verified)
+        out->source_class = CEC_SOURCE_CLASS_SNAPSHOT;
+    else if (out->block_bytes_hash_checked)
+        out->source_class = CEC_SOURCE_CLASS_NATIVE_P2P;
+    return ZCL_OK;
+}
+
 bool chain_evidence_record_has_block_index_required(
     const struct chain_evidence_record *evidence)
 {
@@ -146,6 +252,24 @@ bool chain_evidence_record_has_snapshot_required(
            evidence->chunk_hash_coverage_verified;
 }
 
+static bool cec_savepoint_begin(struct node_db *ndb)
+{
+    if (!node_db_exec(ndb, "SAVEPOINT cec_authority_write")) {
+        LOG_WARN("cec", "atomic evidence SAVEPOINT failed");
+        return false;
+    }
+    return true;
+}
+static bool cec_savepoint_end(struct node_db *ndb, bool writes_ok)
+{
+    if (writes_ok && node_db_exec(ndb, "RELEASE cec_authority_write"))
+        return true;
+    bool rolled = node_db_exec(ndb, "ROLLBACK TO cec_authority_write");
+    bool released = node_db_exec(ndb, "RELEASE cec_authority_write");
+    if (!rolled || !released) LOG_ERROR("cec", "atomic evidence savepoint settlement failed");
+    return false;
+}
+
 static bool persist_state(struct chain_evidence_controller *a,
                           enum chain_evidence_controller_state state)
 {
@@ -162,13 +286,25 @@ static bool persist_state(struct chain_evidence_controller *a,
 
 static bool persist_i64(struct chain_evidence_controller *a, const char *key, int64_t v)
 {
-    return a && a->ndb && node_db_state_set_int(a->ndb, key, v);
+    if (!a || !a->ndb)
+        return false;
+    if (node_db_state_set_int(a->ndb, key, v))
+        return true;
+    LOG_WARN("cec", "persist_i64: node_db_state_set_int failed key=%s",
+             key ? key : "(null)");
+    return false;
 }
 
 static bool persist_blob(struct chain_evidence_controller *a, const char *key,
                          const void *value, size_t len)
 {
-    return a && a->ndb && node_db_state_set(a->ndb, key, value, len);
+    if (!a || !a->ndb)
+        return false;
+    if (node_db_state_set(a->ndb, key, value, len))
+        return true;
+    LOG_WARN("cec", "persist_blob: node_db_state_set failed key=%s len=%zu",
+             key ? key : "(null)", len);
+    return false;
 }
 
 static enum chain_evidence_controller_state parse_state(const char *name)
@@ -199,7 +335,7 @@ static bool cec_read_private_marker(struct node_db *ndb, const char *key,
     size_t len = 0;
     if (width >= sizeof bytes ||
         !node_db_state_get(ndb, key, bytes, width + 1, &len) || len != width)
-        return false; // raw-return-ok: absent or malformed private publication marker
+        return false; // raw-return-ok: absent or malformed fixed-width evidence value
     memcpy(out, bytes, width);
     return true;
 }
@@ -207,7 +343,7 @@ static bool cec_read_private_marker(struct node_db *ndb, const char *key,
 static bool cec_clear_full_stamp(struct chain_evidence_controller *a, const char *key)
 {
     struct chain_evidence_record rec = {0};
-    if (!chain_evidence_store_load(a->ndb, key, &rec).ok) {
+    if (!cec_authoritative_store_load(a->ndb, key, &rec).ok) {
         bool present = true;
         return node_db_state_contains(a->ndb, key, &present) && !present;
     }
@@ -291,6 +427,23 @@ void chain_evidence_controller_init_unloaded(
     authority->state = CEC_EMPTY;
 }
 
+static void cec_set_contradiction_reason(
+    struct chain_evidence_controller *authority, const char *reason)
+{
+    static const char fallback[] = "unspecified_contradiction";
+    const char *text = (reason && reason[0]) ? reason : fallback;
+    int written = snprintf(authority->contradiction_reason,
+                           sizeof(authority->contradiction_reason), "%s", text);
+    if (written < 0) {
+        memcpy(authority->contradiction_reason, fallback, sizeof(fallback));
+        LOG_WARN("cec", "formatting contradiction reason failed; fallback used");
+        return;
+    }
+    if ((size_t)written >= sizeof(authority->contradiction_reason))
+        LOG_WARN("cec", "contradiction reason truncated to %zu bytes",
+                 sizeof(authority->contradiction_reason) - 1);
+}
+
 enum chain_evidence_controller_state
 cec_load_durable_state(
     struct chain_evidence_controller *authority)
@@ -304,19 +457,27 @@ cec_load_durable_state(
     memset(mode, 0, sizeof(mode));
     if (cec_private_coverage_required())
         authority->state = CEC_EMPTY;
-    if (node_db_state_get(authority->ndb, "cec.sync_state",
-                          mode, sizeof(mode) - 1, &len)) {
-        mode[sizeof(mode) - 1] = '\0';
-        authority->state = parse_state(mode);
-        if (authority->state == CEC_FULLY_VALIDATED &&
-            cec_private_genesis_claim_stale(authority->ndb))
-            authority->state = CEC_BACKGROUND_VALIDATING;
+    bool state_present = false;
+    if (node_db_state_read(authority->ndb, "cec.sync_state",
+                           mode, sizeof(mode) - 1, &len, &state_present)) {
+        if (state_present) {
+            mode[sizeof(mode) - 1] = '\0';
+            authority->state = parse_state(mode);
+            if (authority->state == CEC_FULLY_VALIDATED &&
+                cec_private_genesis_claim_stale(authority->ndb))
+                authority->state = CEC_BACKGROUND_VALIDATING;
+        }
+    } else {
+        LOG_WARN("cec", "durable sync-state read failed");
     }
 
     memset(authority->contradiction_reason, 0, sizeof(authority->contradiction_reason));
-    (void)node_db_state_get(authority->ndb, "cec.contradiction_reason",
+    bool reason_present = false;
+    if (!node_db_state_read(authority->ndb, "cec.contradiction_reason",
                             authority->contradiction_reason,
-                            sizeof(authority->contradiction_reason) - 1, &len);
+                            sizeof(authority->contradiction_reason) - 1, &len,
+                            &reason_present))
+        LOG_WARN("cec", "durable contradiction-reason read failed");
 
     return authority->state;
 }
@@ -331,7 +492,7 @@ bool cec_served_private_tip_is(int64_t height, const struct uint256 *hash)
     struct uint256 finalized_hash;
     return height >= 0 &&
            tip_finalize_stage_authority_snapshot(&finalized_height, finalized_hash.data) &&
-           finalized_height == height && uint256_eq(&finalized_hash, hash);
+           finalized_height == height && cec_hash_equal(finalized_hash.data, hash->data);
 }
 
 bool cec_live_tip_matches(struct chain_evidence_controller *a, int64_t height,
@@ -339,7 +500,7 @@ bool cec_live_tip_matches(struct chain_evidence_controller *a, int64_t height,
 {
     struct chain_state_view live;
     return csr_snapshot_bounded(a->csr, &live).ok && height >= 0 &&
-           live.tip_height == height && uint256_eq(&live.tip_hash, hash);
+           live.tip_height == height && cec_hash_equal(live.tip_hash.data, hash->data);
 }
 
 enum chain_evidence_controller_state chain_evidence_controller_load_state_readonly(
@@ -368,65 +529,69 @@ enum chain_evidence_controller_state chain_evidence_controller_load_state_readon
     return a->state;
 }
 
+/* Auto-clear stale freezes from reasons that have been demoted to
+ * non-fatal warnings. Without this, a previously frozen node stays
+ * frozen across upgrades even after the underlying check is gone. */
+static void cec_clear_demoted_freeze(struct chain_evidence_controller *authority)
+{
+    if (authority->state != CEC_CONTRADICTION_FROZEN)
+        return;
+    const char *r = authority->contradiction_reason;
+    bool demoted =
+        (strcmp(r, "csr_header_tip_behind_active_tip") == 0) ||
+        (strcmp(r, "sqlite_height_behind_active_tip") == 0) ||
+        (strcmp(r, "csr_cursor_mismatch") == 0) ||
+        (strcmp(r, "active_tip_hash_mismatch") == 0) ||
+        (strcmp(r, "active_tip_height_mismatch") == 0) ||
+        (strcmp(r, "missing_active_tip_evidence") == 0) ||
+        (strcmp(r, "legacy advisory hash disagreement") == 0) ||
+        (strcmp(r, "legacy advisory post-catchup disagreement") == 0);
+    if (!demoted)
+        return;
+    LOG_WARN("cec", "[cec] auto-clearing stale freeze (reason=%s now " "demoted to warning)", r);
+    if (!cec_savepoint_begin(authority->ndb))
+        return;
+    bool cleared = persist_blob(authority, "cec.contradiction_reason", "", 1) &&
+                   persist_i64(authority, "cec.publish_state",
+                               CEC_PUBLISH_NOT_PUBLISHABLE) &&
+                   persist_blob(authority, "cec.sync_state",
+                                "empty", strlen("empty") + 1);
+    cleared = cec_savepoint_end(authority->ndb, cleared);
+    if (!cleared) {
+        LOG_WARN("cec", "stale freeze clear was not durable; controller stays frozen");
+        return;
+    }
+    authority->state = CEC_EMPTY;
+    memset(authority->contradiction_reason, 0,
+           sizeof(authority->contradiction_reason));
+}
+
+/* A frozen controller always names itself, including after a torn load. */
+static void cec_backfill_freeze_reason(struct chain_evidence_controller *authority)
+{
+    if (authority->state != CEC_CONTRADICTION_FROZEN ||
+        authority->contradiction_reason[0] != '\0')
+        return;
+    cec_set_contradiction_reason(
+        authority, "unspecified_contradiction_persisted_without_reason");
+    LOG_WARN("cec",
+             "[cec] frozen state had empty reason on load — backfilling "
+             "'%s' (reconcile will re-derive and lift if stale)",
+             authority->contradiction_reason);
+    if (!persist_blob(authority, "cec.contradiction_reason",
+                      authority->contradiction_reason,
+                      strlen(authority->contradiction_reason) + 1))
+        LOG_WARN("cec", "backfilled contradiction reason is not durable");
+}
+
 enum chain_evidence_controller_state chain_evidence_controller_load_state(
     struct chain_evidence_controller *authority)
 {
     if (!authority)
         return CEC_EMPTY;
     (void)chain_evidence_controller_load_state_readonly(authority);
-
-    /* Auto-clear stale freezes from reasons that have been demoted to
-     * non-fatal warnings. Without this, a previously frozen node stays
-     * frozen across upgrades even after the underlying check is gone. */
-    if (authority->state == CEC_CONTRADICTION_FROZEN) {
-        const char *r = authority->contradiction_reason;
-        bool demoted =
-            (strcmp(r, "csr_header_tip_behind_active_tip") == 0) ||
-            (strcmp(r, "sqlite_height_behind_active_tip") == 0) ||
-            (strcmp(r, "csr_cursor_mismatch") == 0) ||
-            (strcmp(r, "active_tip_hash_mismatch") == 0) ||
-            (strcmp(r, "active_tip_height_mismatch") == 0) ||
-            (strcmp(r, "missing_active_tip_evidence") == 0) ||
-            (strcmp(r, "legacy advisory hash disagreement") == 0) ||
-            (strcmp(r, "legacy advisory post-catchup disagreement") == 0);
-        if (demoted) {
-            LOG_WARN("cec", "[cec] auto-clearing stale freeze (reason=%s now " "demoted to warning)", r);
-            authority->state = CEC_EMPTY;
-            memset(authority->contradiction_reason, 0,
-                   sizeof(authority->contradiction_reason));
-            (void)node_db_state_set(authority->ndb, "cec.sync_state",
-                                    "empty", strlen("empty") + 1);
-            (void)node_db_state_set(authority->ndb,
-                                    "cec.contradiction_reason", "", 1);
-            int32_t zero = 0;
-            (void)node_db_state_set(authority->ndb, "cec.publish_state",
-                                    &zero, sizeof(zero));
-        }
-    }
-
-    /* No-silent-halt invariant for the LOAD path: a frozen controller
-     * must always carry a non-empty reason. If a torn / legacy DB
-     * persisted FROZEN with an empty cec.contradiction_reason (or the key
-     * was lost), backfill a named reason in memory AND on disk so
-     * introspection never reports a freeze that does not name itself.
-     * load_state does NOT decide whether the freeze still holds — that is
-     * reconcile_startup's job (called next in init), which re-derives
-     * evidence for the live tip and LIFTS the freeze if it is provably
-     * stale, or re-freezes with a precise reason if a contradiction
-     * genuinely remains. */
-    if (authority->state == CEC_CONTRADICTION_FROZEN &&
-        authority->contradiction_reason[0] == '\0') {
-        snprintf(authority->contradiction_reason,
-                 sizeof(authority->contradiction_reason),
-                 "unspecified_contradiction_persisted_without_reason");
-        LOG_WARN("cec",
-                 "[cec] frozen state had empty reason on load — backfilling "
-                 "'%s' (reconcile will re-derive and lift if stale)",
-                 authority->contradiction_reason);
-        (void)node_db_state_set(authority->ndb, "cec.contradiction_reason",
-                                authority->contradiction_reason,
-                                strlen(authority->contradiction_reason) + 1);
-    }
+    cec_clear_demoted_freeze(authority);
+    cec_backfill_freeze_reason(authority);
     return authority->state;
 }
 
@@ -443,8 +608,7 @@ void chain_evidence_controller_freeze(struct chain_evidence_controller *authorit
     authority->state = CEC_CONTRADICTION_FROZEN;
     /* A freeze MUST always name itself: a halt with an empty reason
      * violates the no-silent-halt mandate. Coalesce NULL and "" alike. */
-    snprintf(authority->contradiction_reason, sizeof(authority->contradiction_reason),
-             "%s", (reason && reason[0]) ? reason : "unspecified_contradiction");
+    cec_set_contradiction_reason(authority, reason);
     if (!authority->ndb) {
         cec_freeze_undurable("node_db_unavailable");
         return;
@@ -477,11 +641,30 @@ static bool cec_snapshot_meta_invalid(
            !u256_nonzero(&snapshot->anchor_hash) ||
            !u256_nonzero(&snapshot->utxo_sha3) ||
            snapshot->utxo_count == 0 ||
+           snapshot->utxo_count > (uint64_t)INT64_MAX ||
            zcl_chainwork_is_zero(snapshot->chainwork) ||
            zcl_chainwork_is_zero(snapshot->mmb_root) ||
            snapshot->schema_version == 0 ||
            snapshot->finality_depth == 0 ||
            !chain_evidence_record_has_snapshot_required(&snapshot->verified);
+}
+
+static bool cec_snapshot_anchor_regresses(
+    struct chain_evidence_controller *authority, int32_t new_height)
+{
+    int64_t previous = -1;
+    if (!authority->ndb)
+        return false;
+    if (cec_read_private_marker(authority->ndb, "cec.snapshot_anchor_height",
+                                &previous, sizeof(previous)))
+        return previous < 0 || new_height < previous;
+    bool present = false;
+    if (!node_db_state_contains(authority->ndb, "cec.snapshot_anchor_height",
+                                &present)) {
+        LOG_WARN("cec", "snapshot anchor height read failed");
+        return true;
+    }
+    return present;
 }
 
 /* Persists the snapshot anchor/commitment keys and the header evidence record
@@ -525,7 +708,12 @@ enum chain_evidence_controller_result chain_evidence_controller_import_snapshot_
     if (authority->state == CEC_CONTRADICTION_FROZEN)
         return CEC_REJECTED_FROZEN;
     if (cec_snapshot_meta_invalid(snapshot)) {
-        chain_evidence_controller_freeze(authority, "snapshot manifest missing verified evidence");
+        chain_evidence_controller_freeze(authority, "snapshot manifest has invalid verified evidence");
+        return CEC_REJECTED_BAD_PROOF;
+    }
+    if (cec_snapshot_anchor_regresses(authority, snapshot->anchor_height)) {
+        chain_evidence_controller_freeze(
+            authority, "snapshot anchor height regressed or is malformed");
         return CEC_REJECTED_BAD_PROOF;
     }
 
@@ -538,22 +726,27 @@ enum chain_evidence_controller_result chain_evidence_controller_import_snapshot_
             snapshot->verified.nakamoto_selected_best_work,
     };
 
-    if (!cec_persist_snapshot_metadata(authority, snapshot, &header)) {
+    enum chain_evidence_controller_state old_state = authority->state;
+    bool metadata_saved = false, producer_saved = false;
+    if (cec_savepoint_begin(authority->ndb)) {
+        metadata_saved = cec_persist_snapshot_metadata(authority, snapshot, &header);
+        producer_saved = metadata_saved &&
+            (!snapshot->producer ||
+             persist_blob(authority, "cec.snapshot_producer", snapshot->producer,
+                          strlen(snapshot->producer) + 1));
+        bool saved = producer_saved &&
+            chain_evidence_store_persist(authority, "cec.snapshot_evidence",
+                                         &snapshot->verified).ok &&
+            persist_state(authority, CEC_SNAPSHOT_UTXO_HASH_VERIFIED);
+        if (cec_savepoint_end(authority->ndb, saved))
+            return CEC_OK;
+    }
+    authority->state = old_state;
+    if (!metadata_saved)
         chain_evidence_controller_freeze(authority, "snapshot metadata persistence failed");
-        return CEC_REJECTED_PERSIST;
-    }
-    if (snapshot->producer) {
-        if (!persist_blob(authority, "cec.snapshot_producer",
-                          snapshot->producer, strlen(snapshot->producer) + 1)) {
-            chain_evidence_controller_freeze(authority, "snapshot producer persistence failed");
-            return CEC_REJECTED_PERSIST;
-        }
-    }
-    if (!chain_evidence_store_persist(authority, "cec.snapshot_evidence",
-                          &snapshot->verified).ok ||
-        !persist_state(authority, CEC_SNAPSHOT_UTXO_HASH_VERIFIED))
-        return CEC_REJECTED_PERSIST;
-    return CEC_OK;
+    else if (!producer_saved)
+        chain_evidence_controller_freeze(authority, "snapshot producer persistence failed");
+    return CEC_REJECTED_PERSIST;
 }
 
 static bool state_allows_tip_promotion(enum chain_evidence_controller_state state)
@@ -571,8 +764,8 @@ static void cec_restore_csr_view(struct chain_state_repository *csr,
                                  struct block_index *old_header,
                                  const struct uint256 *old_coins_best)
 {
-    (void)csr_restore_in_memory_view(csr, old_tip, old_header,
-                                     old_coins_best);
+    if (!csr_restore_in_memory_view(csr, old_tip, old_header, old_coins_best))
+        LOG_ERROR("cec", "failed to restore CSR view after tip persistence failure");
 }
 
 int chain_evidence_clamp_coins_height_to_frontier(
@@ -718,6 +911,12 @@ static bool cec_tip_request_malformed(
            !request->new_tip->phashBlock;
 }
 
+static bool cec_tip_heights_invalid(
+    const struct chain_evidence_controller_tip_request *request)
+{
+    return request->new_tip->nHeight < 0 || request->utxo_max_height < 0;
+}
+
 static void cec_default_tip_evidence(struct chain_evidence_record *verified)
 {
     if (verified->source_class == CEC_SOURCE_CLASS_UNKNOWN)
@@ -824,6 +1023,11 @@ enum chain_evidence_controller_result chain_evidence_controller_promote_tip(
         return CEC_REJECTED_FROZEN;
     if (!state_allows_tip_promotion(authority->state))
         return CEC_REJECTED_BAD_STATE;
+    if (cec_tip_heights_invalid(request)) {
+        chain_evidence_controller_freeze(
+            authority, "tip promotion has a negative evidence height");
+        return CEC_REJECTED_BAD_PROOF;
+    }
     struct chain_evidence_record verified = request->verified;
     cec_default_tip_evidence(&verified);
 
@@ -974,13 +1178,11 @@ static bool cec_snapshot_commitment_mismatch(
     const struct chain_evidence_record *snapshot_evidence)
 {
     struct uint256 expected;
-    size_t len = 0;
     memset(&expected, 0, sizeof(expected));
     return !authority->ndb ||
-           !node_db_state_get(authority->ndb, "cec.snapshot_utxo_sha3",
-                              expected.data, 32, &len) ||
-           len != 32 ||
-           memcmp(expected.data, utxo_sha3->data, 32) != 0 ||
+           !cec_read_private_marker(authority->ndb, "cec.snapshot_utxo_sha3",
+                                    expected.data, sizeof(expected.data)) ||
+           !cec_hash_equal(expected.data, utxo_sha3->data) ||
            !chain_evidence_record_has_snapshot_required(snapshot_evidence);
 }
 
@@ -988,12 +1190,19 @@ static bool cec_persist_snapshot_fully_validated(
     struct chain_evidence_controller *authority,
     const struct chain_evidence_record *snapshot_evidence)
 {
-    return persist_i64(authority, "cec.snapshot_validated", 1) &&
-           chain_evidence_store_persist(
-               authority, "cec.snapshot_evidence", snapshot_evidence).ok &&
-           persist_i64(authority, "cec.full_validation_origin",
-                       CEC_FULL_VALIDATION_ASSISTED_SNAPSHOT) &&
-           persist_state(authority, CEC_FULLY_VALIDATED);
+    enum chain_evidence_controller_state old_state = authority->state;
+    if (!cec_savepoint_begin(authority->ndb))
+        return false; // raw-return-ok: savepoint begin logs its own failure
+    bool saved = persist_i64(authority, "cec.snapshot_validated", 1) &&
+                 chain_evidence_store_persist(
+                     authority, "cec.snapshot_evidence", snapshot_evidence).ok &&
+                 persist_i64(authority, "cec.full_validation_origin",
+                             CEC_FULL_VALIDATION_ASSISTED_SNAPSHOT) &&
+                 persist_state(authority, CEC_FULLY_VALIDATED);
+    if (cec_savepoint_end(authority->ndb, saved))
+        return true;
+    authority->state = old_state;
+    return false;
 }
 
 static bool cec_genesis_tip_evidence_unusable(
@@ -1037,7 +1246,7 @@ static bool cec_private_witness_matches_tip(struct node_db *ndb, struct uint256 
            tip_height == witness_height &&
            (!require_served || cec_served_private_tip_is(witness_height, tip)) &&
            witness_version == BG_VALIDATION_PRIVATE_COVERAGE_VERSION &&
-           memcmp(tip->data, witness_hash, sizeof witness_hash) == 0;
+           cec_hash_equal(tip->data, witness_hash);
 }
 
 bool cec_private_coverage_required(void)
@@ -1064,7 +1273,7 @@ static bool cec_private_assisted_publication_valid(struct node_db *ndb)
            anchor_height >= 0 &&
            cec_nonzero_persisted_hash(ndb, "cec.snapshot_anchor_hash") &&
            cec_nonzero_persisted_hash(ndb, "cec.snapshot_utxo_sha3") &&
-           chain_evidence_store_load(ndb, "cec.snapshot_evidence", &rec).ok &&
+           cec_authoritative_store_load(ndb, "cec.snapshot_evidence", &rec).ok &&
            rec.full_validation_complete && chain_evidence_record_has_snapshot_required(&rec);
 }
 
@@ -1085,7 +1294,7 @@ bool cec_private_genesis_claim_stale(struct node_db *ndb)
            version != BG_VALIDATION_PRIVATE_COVERAGE_VERSION ||
            !cec_private_witness_matches_tip(ndb, &witness_tip, false) ||
            !cec_read_private_marker(ndb, "cec.genesis_coverage_tip", published_tip.data, sizeof published_tip.data) ||
-           !uint256_eq(&published_tip, &witness_tip);
+           !cec_hash_equal(published_tip.data, witness_tip.data);
 }
 
 static bool cec_persist_genesis_fully_validated(
@@ -1118,11 +1327,9 @@ static bool cec_persisted_tip_is(struct chain_evidence_controller *authority,
                                  const struct uint256 *tip_hash)
 {
     uint8_t persisted[32];
-    size_t len = 0;
-    return node_db_state_get(authority->ndb, "cec.active_tip_hash", persisted,
-                             sizeof(persisted), &len) &&
-           len == sizeof(persisted) &&
-           memcmp(persisted, tip_hash->data, sizeof(persisted)) == 0;
+    return cec_read_private_marker(authority->ndb, "cec.active_tip_hash",
+                                   persisted, sizeof(persisted)) &&
+           cec_hash_equal(persisted, tip_hash->data);
 }
 
 static enum cec_genesis_mark_outcome cec_stamp_genesis_tip(
@@ -1130,7 +1337,7 @@ static enum cec_genesis_mark_outcome cec_stamp_genesis_tip(
     const struct uint256 *private_tip)
 {
     struct chain_evidence_record rec = {0};
-    struct zcl_result loaded = chain_evidence_store_load(
+    struct zcl_result loaded = cec_authoritative_store_load(
         authority->ndb, "cec.active_tip_evidence", &rec);
     if (cec_genesis_tip_evidence_unusable(&loaded, &rec))
         return CEC_GENESIS_MARK_UNUSABLE;
@@ -1230,7 +1437,7 @@ static enum chain_evidence_controller_result cec_mark_fully_validated_impl(
     }
 
     memset(&snapshot_evidence, 0, sizeof(snapshot_evidence));
-    snapshot_loaded = chain_evidence_store_load(
+    snapshot_loaded = cec_authoritative_store_load(
         authority->ndb, "cec.snapshot_evidence", &snapshot_evidence);
     snapshot_metadata_present = cec_snapshot_metadata_present(authority);
 
@@ -1254,9 +1461,9 @@ static enum chain_evidence_controller_result cec_mark_fully_validated_impl(
     /* Snapshot metadata without its evidence record is an interrupted or
      * corrupted assisted mode, not a genesis fold.  Fail closed instead of
      * falling through to the sovereign path. */
-    if (snapshot_metadata_present) {
+    if (snapshot_loaded.code != -3 || snapshot_metadata_present) {
         chain_evidence_controller_freeze(
-            authority, "full validation missing snapshot evidence record");
+            authority, "full validation missing or invalid snapshot evidence record");
         return CEC_REJECTED_PERSIST;
     }
 
