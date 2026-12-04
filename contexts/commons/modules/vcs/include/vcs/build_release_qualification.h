@@ -13,6 +13,42 @@
 #define VCS_BUILD_RELEASE_QUALIFICATION_VERSION 2u
 #define VCS_BUILD_RELEASE_QUALIFICATION_WIRE_BYTES 368u
 
+#define VCS_BUILD_RELEASE_QUAL_PQ_PAYLOAD_BYTES 260u
+#define VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES 16484u
+#define VCS_BUILD_RELEASE_QUAL_PQ_DOMAIN "z23.commons.build_release_qual.pq.v1"
+
+struct vcs_build_release_qual_pq {
+    uint8_t release_root[32];
+    uint8_t manifest_root[32];
+    uint8_t proof_root[32];
+    uint8_t qualifier_pk[48];
+    uint64_t qualified_at_unix;
+    uint32_t repro_quorum;
+    uint32_t check_count;
+    uint32_t qual_flags;
+    char release_tag[32];
+    char target_triple[64];
+};
+
+/* Canonical payload: roots at 0/32/64, pk at 96, LE64 time at 144,
+ * LE32 quorum/count/flags at 152/156/160, zero-padded tag at 164 and
+ * target at 196; followed by the 16224-byte SHAKE-192s envelope signature.
+ * Flags are an opaque signed bitmask. Inputs and outputs must be pairwise
+ * disjoint (including the entire output capacity). Failure writes nothing.
+ * A qualifier pin, when supplied, is the raw 48-byte public key. */
+[[nodiscard]] bool vcs_build_release_qual_pq_sign(
+    const struct vcs_build_release_qual_pq *q, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_build_release_qual_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t *optional_qualifier_pin,
+    struct vcs_build_release_qual_pq *out);
+/* Metadata comparison only: authenticate with verify before trusting q.
+ * External text inputs are bounded NUL-terminated strings, not padded arrays. */
+[[nodiscard]] bool vcs_build_release_qual_pq_matches_release(
+    const struct vcs_build_release_qual_pq *q, const uint8_t release_root[32],
+    const uint8_t manifest_root[32], const char *release_tag,
+    const char *target_triple);
+
 enum vcs_build_release_confirmation_flags {
     VCS_BUILD_RELEASE_CONFIRM_HUMAN_PRESENT = 1u << 0,
     VCS_BUILD_RELEASE_CONFIRM_PHYSICAL_EVIDENCE_REVIEWED = 1u << 1,

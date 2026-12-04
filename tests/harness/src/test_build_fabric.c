@@ -6907,10 +6907,225 @@ static int bf_feedback_numbers(void)
     return failures;
 }
 
+/* S446_PQ_TESTS_BEGIN */
+#include "slhdsa/slhdsa.h"
+#include "base/cleanse.h"
+
+/* Fixture randomness only: deliberately reproducible and never production RNG. */
+static bool bf_pq_fixture_random(void *context, uint8_t *out, size_t len)
+{
+    uint8_t *counter = context;
+    for (size_t i = 0; i < len; ++i) out[i] = (*counter)++;
+    return true;
+}
+
+static void bf_pq_invalid_numeric(struct vcs_build_release_qual_pq *bad,
+                                  unsigned invalid)
+{
+    switch (invalid) {
+    case 0: memset(bad->release_root, 0, 32); break;
+    case 1: memset(bad->manifest_root, 0, 32); break;
+    case 2: memset(bad->proof_root, 0, 32); break;
+    case 3: memset(bad->qualifier_pk, 0, 48); break;
+    case 4: bad->qualified_at_unix = 0; break;
+    case 5: bad->repro_quorum = 0; break;
+    default: bad->check_count = 0; break;
+    }
+}
+
+static void bf_pq_invalid_text(struct vcs_build_release_qual_pq *bad,
+                               unsigned invalid)
+{
+    switch (invalid) {
+    case 7: memset(bad->release_tag, 0, 32); break;
+    case 8: memset(bad->target_triple, 0, 64); break;
+    case 9: bad->release_tag[31] = 'x'; break;
+    case 10: bad->target_triple[63] = 'x'; break;
+    case 11: bad->release_tag[0] = '/'; break;
+    case 12: bad->target_triple[0] = 'X'; break;
+    case 13: bad->target_triple[0] = '-'; break;
+    case 14: memcpy(bad->target_triple, "a--b", 5); break;
+    case 15: memset(bad->target_triple, 0, 64);
+             memcpy(bad->target_triple, "linux", 6); break;
+    default: memset(bad->target_triple, 0, 64);
+             memcpy(bad->target_triple, "linux-", 7); break;
+    }
+}
+
+static int test_bf_release_qual_pq(void)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0};
+    /* Each member has its complete declared extent, including intentionally
+     * overlapping arguments; this also keeps compiler object-size checks honest. */
+    union {
+        uint8_t wire[VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES + 512];
+        struct vcs_build_release_qual_pq qualification;
+        size_t length;
+        uint8_t secret[96];
+    } alias = {0};
+    TEST("S446 PQ qualification authenticates payload and rejects unsafe spans") {
+        uint8_t pk[48], pin[48], counter = 19;
+        uint8_t wire[VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES + 1];
+        uint8_t changed[VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES + 1];
+        struct vcs_build_release_qual_pq q = {0}, decoded = {0}, bad;
+        size_t written = 0;
+        ASSERT_EQ(VCS_BUILD_RELEASE_QUAL_PQ_PAYLOAD_BYTES, 260u);
+        ASSERT_EQ(VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, 16484u);
+        ASSERT_STR_EQ(VCS_BUILD_RELEASE_QUAL_PQ_DOMAIN,
+            "z23.commons.build_release_qual.pq.v1");
+        ASSERT_EQ(zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S,
+            bf_pq_fixture_random, &counter, pk, sizeof(pk), sk, sizeof(sk)),
+            ZCL_SLHDSA_OK);
+        memset(q.release_root, 1, 32);
+        memset(q.manifest_root, 2, 32);
+        memset(q.proof_root, 3, 32);
+        memcpy(q.qualifier_pk, pk, sizeof(pk));
+        q.qualified_at_unix = UINT64_C(1796342400);
+        q.repro_quorum = 3;
+        q.check_count = 5;
+        q.qual_flags = 1;
+        memcpy(q.release_tag, "v1.2.3", 7);
+        memcpy(q.target_triple, "x86_64-linux-gnu", 17);
+        ASSERT(vcs_build_release_qual_pq_sign(&q, sk, wire, sizeof(wire), &written));
+        ASSERT_EQ(written, VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES);
+        ASSERT(vcs_build_release_qual_pq_verify(wire, written, pk, &decoded));
+        ASSERT(vcs_build_release_qual_pq_verify(wire, written, NULL, &decoded));
+        ASSERT(memcmp(decoded.release_root, q.release_root, 32) == 0);
+        ASSERT(memcmp(decoded.manifest_root, q.manifest_root, 32) == 0);
+        ASSERT(memcmp(decoded.proof_root, q.proof_root, 32) == 0);
+        ASSERT(memcmp(decoded.qualifier_pk, pk, 48) == 0);
+        ASSERT_EQ(decoded.qualified_at_unix, q.qualified_at_unix);
+        ASSERT_EQ(decoded.repro_quorum, q.repro_quorum);
+        ASSERT_EQ(decoded.check_count, q.check_count);
+        ASSERT_EQ(decoded.qual_flags, q.qual_flags);
+        ASSERT_STR_EQ(decoded.release_tag, q.release_tag);
+        ASSERT_STR_EQ(decoded.target_triple, q.target_triple);
+        ASSERT(vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, q.manifest_root, q.release_tag, q.target_triple));
+        memcpy(pin, pk, 48); pin[47] ^= 1;
+        ASSERT(!vcs_build_release_qual_pq_verify(wire, written, pin, &decoded));
+        /* One independent mutation in every encoded field and both signature ends. */
+        const size_t offsets[] = {0, 32, 64, 96, 144, 152, 156, 160,
+                                  164, 196, 260, 16483};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            memcpy(changed, wire, written);
+            changed[offsets[i]] ^= 1;
+            ASSERT(!vcs_build_release_qual_pq_verify(changed, written, NULL, &decoded));
+        }
+        ASSERT(!vcs_build_release_qual_pq_verify(NULL, written, pk, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire, written, pk, NULL));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire, 0, pk, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire, written - 1, pk, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire, written + 1, pk, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_sign(NULL, sk, changed, sizeof(changed), &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, NULL, changed, sizeof(changed), &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, NULL, sizeof(changed), &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, changed, sizeof(changed), NULL));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, changed,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES - 1, &written));
+        bad = q; bad.qualifier_pk[0] ^= 1;
+        ASSERT(!vcs_build_release_qual_pq_sign(&bad, sk, changed, sizeof(changed), &written));
+        bad = q; memset(bad.release_tag, 'x', sizeof(bad.release_tag));
+        ASSERT(!vcs_build_release_qual_pq_sign(&bad, sk, changed, sizeof(changed), &written));
+        bad = q; memset(bad.target_triple, 'x', sizeof(bad.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_sign(&bad, sk, changed, sizeof(changed), &written));
+        for (unsigned invalid = 0; invalid < 17; ++invalid) {
+            bad = q;
+            if (invalid < 7) bf_pq_invalid_numeric(&bad, invalid);
+            else bf_pq_invalid_text(&bad, invalid);
+            ASSERT(!vcs_build_release_qual_pq_sign(&bad, sk, changed,
+                sizeof(changed), &written));
+        }
+        ASSERT(!vcs_build_release_qual_pq_matches_release(NULL,
+            q.release_root, q.manifest_root, q.release_tag, q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            NULL, q.manifest_root, q.release_tag, q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, NULL, q.release_tag, q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, q.manifest_root, NULL, q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, q.manifest_root, q.release_tag, NULL));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.proof_root, q.manifest_root, q.release_tag, q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, q.proof_root, q.release_tag, q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, q.manifest_root, "v9", q.target_triple));
+        ASSERT(!vcs_build_release_qual_pq_matches_release(&decoded,
+            q.release_root, q.manifest_root, q.release_tag, "aarch64-linux-gnu"));
+        alias.qualification = q;
+        ASSERT(!vcs_build_release_qual_pq_sign(&alias.qualification, sk,
+            alias.wire, sizeof(alias.wire), &written));
+        memcpy(alias.secret, sk, sizeof(sk));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, alias.secret,
+            alias.wire, sizeof(alias.wire), &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk,
+            alias.wire, sizeof(alias.wire), &alias.length));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk,
+            alias.wire, sizeof(alias.wire), (size_t *)&alias.qualification));
+        ASSERT(!vcs_build_release_qual_pq_sign(&alias.qualification,
+            alias.secret, changed, sizeof(changed), &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&alias.qualification, sk,
+            changed, sizeof(changed), &alias.length));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, alias.secret,
+            changed, sizeof(changed), &alias.length));
+        memset(changed, 0xa5, sizeof(changed));
+        written = 71;
+        bad = q; bad.check_count = 0;
+        ASSERT(!vcs_build_release_qual_pq_sign(&bad, sk, changed,
+            sizeof(changed), &written));
+        ASSERT_EQ(written, 71u);
+        for (size_t i = 0; i < sizeof(changed); ++i) ASSERT_EQ(changed[i], 0xa5);
+        memcpy(alias.secret, sk, sizeof(sk));
+        alias.secret[0] ^= 1;
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, alias.secret, changed,
+            sizeof(changed), &written));
+        ASSERT_EQ(written, 71u);
+        for (size_t i = 0; i < sizeof(changed); ++i) ASSERT_EQ(changed[i], 0xa5);
+        bad = decoded;
+        ASSERT(!vcs_build_release_qual_pq_verify(wire,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, pin, &decoded));
+        ASSERT(memcmp(&decoded, &bad, sizeof(decoded)) == 0);
+        memcpy(alias.wire, wire, VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES);
+        ASSERT(!vcs_build_release_qual_pq_verify(alias.wire,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, pk, &alias.qualification));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES,
+            alias.wire, &alias.qualification));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, wire + 96, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, alias.wire,
+            sizeof(alias.wire), (size_t *)(alias.wire +
+                VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES + 8)));
+        uintptr_t wrapped = UINTPTR_MAX - 7u;
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, (uint8_t *)wrapped,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, changed, SIZE_MAX, &written));
+        ASSERT(!vcs_build_release_qual_pq_sign(&q, sk, changed,
+            sizeof(changed), (size_t *)(UINTPTR_MAX - sizeof(size_t) + 2u)));
+        ASSERT(!vcs_build_release_qual_pq_verify((const uint8_t *)wrapped,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, pk, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES,
+            (const uint8_t *)wrapped, &decoded));
+        ASSERT(!vcs_build_release_qual_pq_verify(wire,
+            VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES, pk,
+            (struct vcs_build_release_qual_pq *)wrapped));
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(&alias, sizeof(alias));
+    return failures;
+}
+/* S446_PQ_TESTS_END */
+
 static int bf_original_cases(bool wiring)
 {
     if (!bf_proof_wiring_partition_valid()) return 1;
     int failures = bf_feedback_numbers();
+    failures += test_bf_release_qual_pq();
     failures += test_bf_production_verifier_selection();
     failures += test_bf_input_closure_root();
     failures += test_bf_migration();
