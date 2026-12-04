@@ -65,7 +65,7 @@ static bool znin_validate_inputs(struct zcl_command_reply *reply,
     if (!scope || (strcmp(scope, "dev") != 0 && strcmp(scope, "prod") != 0)) {
         znin_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                   "WALLET_SCOPE_REQUIRED", "normalize",
-                  "wallet_scope must explicitly be dev or prod", path);
+                  "Choose wallet_scope: use dev for development or prod for production", path);
         return false;
     }
     bool has_idempotency =
@@ -75,8 +75,8 @@ static bool znin_validate_inputs(struct zcl_command_reply *reply,
         znin_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                   "MISSING_INPUT", "normalize",
                   confirm
-                    ? "commit requires wallet_scope, 64-hex plan_id, and confirm:true"
-                    : "plan requires wallet_scope, operation fields, and idempotency_key",
+                    ? "To confirm, provide wallet_scope, the 64-character hexadecimal plan_id, and confirm:true"
+                    : "To prepare this name operation, provide wallet_scope, the operation fields, and an idempotency_key to identify retries",
                   path);
         return false;
     }

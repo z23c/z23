@@ -113,7 +113,7 @@ static struct zcl_result zdic_build_script(
            ZDIR_HOSTNAME_LEN);
     hostname[ZDIR_HOSTNAME_LEN] = '\0';
     if (!onion_hostname_valid(hostname))
-        return ZCL_ERR(-2, "ZDIR hostname is invalid");
+        return ZCL_ERR(-2, "Enter a Tor v3 hostname: 56 lowercase letters or digits (a-z, 2-7), followed by .onion");
 
     struct db_onion_directory previous;
     memset(&previous, 0, sizeof(previous));

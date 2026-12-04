@@ -321,15 +321,15 @@ static bool rpc_zdir_resolve(const struct json_value *params, bool help,
     const char *hostname = zdir_str_field(params, 0, "hostname");
     if (!g_zdir_ndb)
         return zdir_resolve_refuse(result, hostname,
-            "Directory projection unavailable", "Inspect node readiness, then retry zdir_resolve");
+            "Directory projection unavailable", "Check your node's readiness, then retry zdir_resolve");
     if (!hostname || !hostname[0] || !onion_hostname_valid(hostname))
         return zdir_resolve_refuse(result, hostname, "Invalid hostname",
-            "Supply hostname as a string: 56 lowercase base32 chars (a-z, 2-7) + .onion");
+            "Enter hostname as text: 56 lowercase base32 characters (a-z, 2-7), followed by .onion");
 
     struct db_onion_directory row;
     if (!db_onion_directory_find(g_zdir_ndb, hostname, &row)) {
         return zdir_resolve_refuse(result, hostname,
-            "Hostname is not registered on-chain", "Inspect the directory list, then resolve a listed hostname");
+            "Hostname is not registered on-chain", "Check the directory list, then look up a hostname from that list");
     }
 
     json_set_object(result);
