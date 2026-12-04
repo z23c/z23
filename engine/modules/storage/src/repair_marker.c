@@ -52,7 +52,7 @@ bool repair_marker_table_ensure(sqlite3 *db)
         NULL, NULL, &err);
     if (rc != SQLITE_OK) {
         LOG_WARN("repair_marker",
-                 "[repair_marker] CREATE TABLE failed: %s",
+                 "[repair_marker] Cannot create the repair tracking table; check database write permissions and available disk space: %s",
                  err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;  // raw-return-ok:create-failure-logged

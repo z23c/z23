@@ -112,7 +112,7 @@ static void receipt_run_worker(struct receipt_digest_job *job)
 {
     unsigned char *buf = zcl_malloc(PROJECTION_RECEIPT_READ_BYTES, "proj.receipt");
     if (!buf) {
-        LOG_ERROR("projection_store", "content digest buffer alloc failed");
+        LOG_ERROR("projection_store", "Cannot allocate memory to verify the projection file; reduce memory use and retry");
         atomic_store(&job->failed, true);
         return;
     }

@@ -130,7 +130,7 @@ static struct zcl_result ssio_staged_fail(
     ssio_cause(cause, sizeof(cause), err);
     platform_private_file_close(staged);
     (void)platform_private_file_unlink_missing_ok(tmp_path);
-    return ZCL_ERR(-6, "%s: %s failed: %s", spec->domain, op, cause);
+    return ZCL_ERR(-6, "%s: %s failed while saving the checksum file; check disk space and write permissions: %s", spec->domain, op, cause);
 }
 
 struct zcl_result ssio_write_sidecar_raw(const char *datadir,
