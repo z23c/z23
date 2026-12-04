@@ -141,9 +141,10 @@ static const char *plan_result_message(
     case MESH_PAIR_PLAN_NOISE_DISABLED:
         return "the Noise transport is disabled on this node";
     case MESH_PAIR_PLAN_DELEGATION_UNAVAILABLE:
-        return "no held ZID delegation names the session peer's Noise static";
+        return "No saved ZID authorization matches this device's secure connection key. "
+               "Check the device identity and its ZID authorization before pairing again.";
     default:
-        return "the pairing lane is unavailable";
+        return "Device pairing is unavailable right now. Check the node status before trying again.";
     }
 }
 

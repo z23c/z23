@@ -143,9 +143,9 @@ static void fb_host_stop(struct node_db *db, const struct json_value *in,
     (void)snprintf(number, sizeof(number), "%lld", (long long)generation);
     const char *parts[] = {host_hex, carrier, number};
     vcs_app_plan_hash("zcl.app_host.stop.v1", parts, 3, actual);
-    if (memcmp(actual, expected, sizeof(actual))) { fb_error(result, "PLAN_MISMATCH", "hosting stop plan changed"); return; }
+    if (memcmp(actual, expected, sizeof(actual))) { fb_error(result, "PLAN_MISMATCH", "The hosting stop plan no longer matches. Review a fresh stop plan before confirming."); return; }
     if (boot_app_host_stop(db, host, carrier, generation) != BOOT_APP_HOST_OK) {
-        fb_error(result, "HOST_STOP_REFUSED", "hosting intent could not be stopped; read status"); return;
+        fb_error(result, "HOST_STOP_REFUSED", "Hosting could not be stopped. Check the hosting status before trying again."); return;
     }
     fb_host_status(db, in, result);
 }

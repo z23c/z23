@@ -149,7 +149,7 @@ static enum plugin_dist_status pub_prepare(const struct pub_input *p, const char
     license[0] = '\0';
     if (!pub_license_file(scratch_dir, p->license, p->license_len, license)) {
         memset(pub, 0, sizeof(*pub));
-        snprintf(pub->detail, sizeof(pub->detail), "cannot stage the license text");
+        snprintf(pub->detail, sizeof(pub->detail), "The license text could not be saved for publishing. Check disk space and folder permissions, then try again.");
         return PLUGIN_DIST_ERR_IO;
     }
     struct plugin_dist_publish_request rq = {
