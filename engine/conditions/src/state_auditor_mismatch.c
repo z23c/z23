@@ -72,7 +72,10 @@ static enum condition_remedy_result remedy_state_auditor_mismatch(void)
             (void)blocker_set(&r);
         }
         LOG_WARN("condition",
-                 "[condition:state_auditor_mismatch] raised blocker %s: %s",
+                 "[condition:state_auditor_mismatch] raised blocker %s: %s; "
+                 "stored data did not match the integrity check. "
+                 "Automatic repair is unavailable here; share the index "
+                 "and height range above with support to plan a rebuild.",
                  id, reason);
     }
 

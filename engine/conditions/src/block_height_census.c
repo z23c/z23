@@ -77,7 +77,9 @@ static bool census_map_view_read(const struct block_map *m,
     int rc = pthread_rwlock_rdlock((pthread_rwlock_t *)&m->rwlock);
     if (rc != 0)
         LOG_RETURN(false, "condition",
-                   "height census: block map read lock failed: rc=%d", rc);
+                   "height census: block map read lock failed: rc=%d; "
+                   "could not check blocks at this height. If this keeps "
+                   "happening, share this error code with support.", rc);
     v->buckets = m->buckets;
     v->capacity = m->capacity;
     v->size = m->size;
