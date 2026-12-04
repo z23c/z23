@@ -16,12 +16,16 @@
  *   4. sealed-path refusal: editing a sealed file surfaces
  *      VCS_DEVLOOP_ANCHOR_REFUSED without crashing, and does not advance
  *      HEAD (nothing commits for that cycle).
+ *   5. the FIPS 205 SLH-DSA-SHAKE-192s signed accepted-work receipt
+ *      (zcode_accepted_work_pq_sign/verify/binds_result): the canonical wire,
+ *      fail-closed sign and verify, buffer disjointness, exact binding.
  *
  * All work happens under ./test-tmp/ (project no-/tmp convention). */
 
 #include "test/test_core.h"
 
 #include "command/native_command.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "crypto/ed25519.h"
 #include "devloop.h"
@@ -42,6 +46,8 @@
 #include "vcs/zcode_dev.h"
 #include "vcs/zcode_lane.h"
 #include "vcs/zcode_task_authority.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1688,6 +1694,756 @@ static int t_sealed_refusal(const char *dir)
     return failures;
 }
 
+/* ── FIPS 205 SLH-DSA-SHAKE-192s signed accepted-work receipt ───────────
+ * Keys are deterministic and every secret is cleansed on every path. */
+
+#define VD_PQ_FILL 0xa5u
+#define VD_PQ_OUT_SLACK 66u
+#define VD_PQ_OUT_CAP (ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES + VD_PQ_OUT_SLACK)
+#define VD_PQ_LEN_SENTINEL (SIZE_MAX - 0x1234u)
+
+struct vd_pq_key {
+    uint8_t pk[ZCODE_ACCEPTED_WORK_PQ_PK_BYTES];
+    uint8_t sk[ZCODE_ACCEPTED_WORK_PQ_SK_BYTES];
+};
+
+struct vd_pq_random {
+    uint8_t seed;
+    size_t position;
+};
+
+/* Keygen randomness as a fixed byte stream, so test keys never vary. */
+static bool vd_pq_seeded_random(void *ctx, uint8_t *out, size_t len)
+{
+    struct vd_pq_random *random = ctx;
+    for (size_t i = 0u; i < len; i++)
+        out[i] = (uint8_t)(random->seed +
+                           0x31u * (uint8_t)(random->position + i));
+    random->position += len;
+    return true;
+}
+
+static bool vd_pq_keygen(struct vd_pq_key *key, uint8_t seed)
+{
+    struct vd_pq_random random = {seed, 0u};
+    return zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, vd_pq_seeded_random,
+                             &random, key->pk, sizeof key->pk, key->sk,
+                             sizeof key->sk) == ZCL_SLHDSA_OK;
+}
+
+static void vd_pq_record_fill(struct zcode_accepted_work_pq *rec,
+                              const struct vd_pq_key *acceptor,
+                              const struct vd_pq_key *worker)
+{
+    static const char lane_name[] = "lane.a_9-x";
+    memset(rec, 0, sizeof *rec);
+    vd_root(rec->task_root, 0x11);
+    vd_root(rec->candidate_root, 0x22);
+    vd_root(rec->review_quorum_root, 0x33);
+    vd_root(rec->repro_root, 0x44);
+    memcpy(rec->acceptor_pk, acceptor->pk, sizeof rec->acceptor_pk);
+    memcpy(rec->worker_pk, worker->pk, sizeof rec->worker_pk);
+    rec->accepted_at_unix = 1700000000u;
+    rec->accept_flags = ZCODE_ACCEPTED_WORK_PQ_ACCEPT_FLAG_MASK;
+    memcpy(rec->lane_name, lane_name, sizeof lane_name);
+}
+
+/* Every field, the signature included. */
+static bool vd_pq_records_equal(const struct zcode_accepted_work_pq *a,
+                                const struct zcode_accepted_work_pq *b)
+{
+    return memcmp(a->task_root, b->task_root, sizeof a->task_root) == 0 &&
+           memcmp(a->candidate_root, b->candidate_root,
+                  sizeof a->candidate_root) == 0 &&
+           memcmp(a->review_quorum_root, b->review_quorum_root,
+                  sizeof a->review_quorum_root) == 0 &&
+           memcmp(a->repro_root, b->repro_root, sizeof a->repro_root) == 0 &&
+           memcmp(a->acceptor_pk, b->acceptor_pk,
+                  sizeof a->acceptor_pk) == 0 &&
+           memcmp(a->worker_pk, b->worker_pk, sizeof a->worker_pk) == 0 &&
+           a->accepted_at_unix == b->accepted_at_unix &&
+           a->accept_flags == b->accept_flags &&
+           memcmp(a->lane_name, b->lane_name, sizeof a->lane_name) == 0 &&
+           memcmp(a->sig, b->sig, ZCODE_ACCEPTED_WORK_PQ_SIG_BYTES) == 0;
+}
+
+static int vd_pq_check_roundtrip(const struct vd_pq_key *acceptor,
+                                 const struct vd_pq_key *worker,
+                                 struct zcode_accepted_work_pq *rec,
+                                 uint8_t *wire, size_t *wire_len)
+{
+    static struct zcode_accepted_work_pq decoded;
+    static union {
+        uint8_t bytes[ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES];
+        struct zcode_accepted_work_pq rec;
+    } overlay;
+    int failures = 0;
+    vd_pq_record_fill(rec, acceptor, worker);
+    VD_CHECK("accepted_work_pq: the acceptor signs a complete receipt",
+             zcode_accepted_work_pq_sign(rec, acceptor->pk, acceptor->sk,
+                                         wire,
+                                         ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES,
+                                         wire_len));
+    VD_CHECK("accepted_work_pq: the wire is exactly the canonical length",
+             *wire_len == ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES);
+    VD_CHECK("accepted_work_pq: the pinned acceptor verifies",
+             zcode_accepted_work_pq_verify(wire, *wire_len, acceptor->pk,
+                                           &decoded));
+    memcpy(rec->sig, wire + ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES,
+           ZCODE_ACCEPTED_WORK_PQ_SIG_BYTES);
+    VD_CHECK("accepted_work_pq: decoding returns exactly the signed record",
+             vd_pq_records_equal(&decoded, rec));
+    VD_CHECK("accepted_work_pq: unpinned proves only the named acceptor",
+             zcode_accepted_work_pq_verify(wire, *wire_len, nullptr, nullptr));
+    VD_CHECK("accepted_work_pq: the receipt binds task, candidate and worker",
+             zcode_accepted_work_pq_binds_result(&decoded, rec->task_root,
+                                                 rec->candidate_root,
+                                                 worker->pk));
+    memcpy(overlay.bytes, wire, sizeof overlay.bytes);
+    VD_CHECK("accepted_work_pq: the record may decode over the wire",
+             zcode_accepted_work_pq_verify(overlay.bytes,
+                                           sizeof overlay.bytes,
+                                           acceptor->pk, &overlay.rec) &&
+             vd_pq_records_equal(&overlay.rec, rec));
+    VD_CHECK("accepted_work_pq: the signature is a FIPS 205 envelope signature",
+             zcl_slhdsa_envelope_verify(
+                 ZCL_SLHDSA_ENV_SHAKE_192S, ZCODE_ACCEPTED_WORK_PQ_DOMAIN,
+                 wire, ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES, acceptor->pk,
+                 sizeof acceptor->pk,
+                 wire + ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES,
+                 ZCODE_ACCEPTED_WORK_PQ_SIG_BYTES));
+    VD_CHECK("accepted_work_pq: no signature verifies under another domain",
+             !zcl_slhdsa_envelope_verify(
+                 ZCL_SLHDSA_ENV_SHAKE_192S, "z23.zcode.accepted_work.pq.v2",
+                 wire, ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES, acceptor->pk,
+                 sizeof acceptor->pk,
+                 wire + ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES,
+                 ZCODE_ACCEPTED_WORK_PQ_SIG_BYTES));
+    return failures;
+}
+
+/* The wire table in zcode_accepted_work.h, byte for byte. */
+static int vd_pq_check_wire_layout(const uint8_t *wire,
+                                   const struct zcode_accepted_work_pq *rec)
+{
+    static const uint8_t accepted_le[8] = {0x00, 0xf1, 0x53, 0x65,
+                                           0x00, 0x00, 0x00, 0x00};
+    const char lane_name[ZCODE_ACCEPTED_WORK_PQ_LANE_NAME_BYTES] = "lane.a_9-x";
+    int failures = 0;
+    VD_CHECK("accepted_work_pq wire: magic at 0",
+             memcmp(wire, "ZCAWPQ\r\n",
+                    ZCODE_ACCEPTED_WORK_PQ_MAGIC_BYTES) == 0);
+    VD_CHECK("accepted_work_pq wire: version 1 at 8 and algorithm 1 at 9",
+             wire[8] == ZCODE_ACCEPTED_WORK_PQ_VERSION &&
+             wire[9] == ZCODE_ACCEPTED_WORK_PQ_ALG);
+    VD_CHECK("accepted_work_pq wire: task_root at 10",
+             memcmp(wire + 10, rec->task_root, sizeof rec->task_root) == 0);
+    VD_CHECK("accepted_work_pq wire: candidate_root at 42",
+             memcmp(wire + 42, rec->candidate_root,
+                    sizeof rec->candidate_root) == 0);
+    VD_CHECK("accepted_work_pq wire: review_quorum_root at 74",
+             memcmp(wire + 74, rec->review_quorum_root,
+                    sizeof rec->review_quorum_root) == 0);
+    VD_CHECK("accepted_work_pq wire: repro_root at 106",
+             memcmp(wire + 106, rec->repro_root, sizeof rec->repro_root) == 0);
+    VD_CHECK("accepted_work_pq wire: acceptor_pk at 138",
+             memcmp(wire + 138, rec->acceptor_pk,
+                    sizeof rec->acceptor_pk) == 0);
+    VD_CHECK("accepted_work_pq wire: worker_pk at 186",
+             memcmp(wire + 186, rec->worker_pk, sizeof rec->worker_pk) == 0);
+    VD_CHECK("accepted_work_pq wire: accepted_at_unix little-endian at 234",
+             memcmp(wire + 234, accepted_le, sizeof accepted_le) == 0);
+    VD_CHECK("accepted_work_pq wire: accept_flags little-endian at 242",
+             wire[242] == ZCODE_ACCEPTED_WORK_PQ_ACCEPT_FLAG_MASK &&
+             wire[243] == 0 && wire[244] == 0 && wire[245] == 0);
+    VD_CHECK("accepted_work_pq wire: lane_name at 246 with a zero tail",
+             memcmp(wire + 246, lane_name, sizeof lane_name) == 0);
+    VD_CHECK("accepted_work_pq wire: signature at 310",
+             memcmp(wire + 310, rec->sig,
+                    ZCODE_ACCEPTED_WORK_PQ_SIG_BYTES) == 0);
+    return failures;
+}
+
+/* One byte of the wire at a time: each flip must void the receipt. */
+struct vd_pq_wire_byte {
+    size_t offset;
+    const char *label;
+};
+
+static const struct vd_pq_wire_byte vd_pq_wire_bytes[] = {
+    {0u, "accepted_work_pq verify: a flipped magic byte is refused"},
+    {7u, "accepted_work_pq verify: a flipped magic line feed is refused"},
+    {8u, "accepted_work_pq verify: another version is refused"},
+    {9u, "accepted_work_pq verify: another algorithm is refused"},
+    {10u, "accepted_work_pq verify: a flipped task_root byte is refused"},
+    {42u, "accepted_work_pq verify: a flipped candidate_root byte is refused"},
+    {74u,
+     "accepted_work_pq verify: a flipped review_quorum_root byte is refused"},
+    {106u, "accepted_work_pq verify: a flipped repro_root byte is refused"},
+    {138u, "accepted_work_pq verify: a flipped acceptor_pk byte is refused"},
+    {186u, "accepted_work_pq verify: a flipped worker_pk byte is refused"},
+    {234u,
+     "accepted_work_pq verify: a flipped accepted_at_unix byte is refused"},
+    {242u, "accepted_work_pq verify: a flipped accept_flags byte is refused"},
+    {246u, "accepted_work_pq verify: a flipped lane_name byte is refused"},
+    {309u, "accepted_work_pq verify: a flipped lane_name tail byte is refused"},
+    {ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES,
+     "accepted_work_pq verify: a flipped first signature byte is refused"},
+    {ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES + 8112u,
+     "accepted_work_pq verify: a flipped middle signature byte is refused"},
+    {ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES - 1u,
+     "accepted_work_pq verify: a flipped last signature byte is refused"},
+};
+
+static int vd_pq_check_verify_bytes(uint8_t *wire, size_t wire_len,
+                                    const struct vd_pq_key *acceptor)
+{
+    int failures = 0;
+    size_t count = sizeof vd_pq_wire_bytes / sizeof vd_pq_wire_bytes[0];
+    for (size_t i = 0u; i < count; i++) {
+        const struct vd_pq_wire_byte *byte = &vd_pq_wire_bytes[i];
+        wire[byte->offset] ^= 1u;
+        VD_CHECK(byte->label,
+                 !zcode_accepted_work_pq_verify(
+                     wire, ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES, acceptor->pk,
+                     nullptr));
+        wire[byte->offset] ^= 1u;
+    }
+    VD_CHECK("accepted_work_pq verify: the restored wire verifies again",
+             zcode_accepted_work_pq_verify(wire, wire_len, acceptor->pk,
+                                           nullptr));
+    return failures;
+}
+
+static int vd_pq_check_verify_refusals(
+    const uint8_t *wire, size_t wire_len, const struct vd_pq_key *acceptor,
+    const struct vd_pq_key *worker)
+{
+    static uint8_t longer[ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES + 1u];
+    static struct zcode_accepted_work_pq refused, twin;
+    uint8_t pin[ZCODE_ACCEPTED_WORK_PQ_PK_BYTES];
+    int failures = 0;
+    VD_CHECK("accepted_work_pq verify: a wire one byte short is refused",
+             !zcode_accepted_work_pq_verify(
+                 wire, ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES - 1u, acceptor->pk,
+                 nullptr));
+    VD_CHECK("accepted_work_pq verify: a body without its signature is refused",
+             !zcode_accepted_work_pq_verify(
+                 wire, ZCODE_ACCEPTED_WORK_PQ_BODY_BYTES, acceptor->pk,
+                 nullptr));
+    VD_CHECK("accepted_work_pq verify: an empty wire is refused",
+             !zcode_accepted_work_pq_verify(wire, 0u, acceptor->pk, nullptr));
+    VD_CHECK("accepted_work_pq verify: a NULL wire is refused",
+             !zcode_accepted_work_pq_verify(
+                 nullptr, ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES, acceptor->pk,
+                 nullptr));
+    memcpy(longer, wire, ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES);
+    longer[ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES] = 0u;
+    VD_CHECK("accepted_work_pq verify: a trailing byte is refused",
+             !zcode_accepted_work_pq_verify(longer, sizeof longer,
+                                            acceptor->pk, nullptr));
+    VD_CHECK("accepted_work_pq verify: the worker's key is not the acceptor",
+             !zcode_accepted_work_pq_verify(wire, wire_len, worker->pk,
+                                            nullptr));
+    memcpy(pin, acceptor->pk, sizeof pin);
+    pin[0] ^= 1u;
+    VD_CHECK("accepted_work_pq verify: a pin one bit off is refused",
+             !zcode_accepted_work_pq_verify(wire, wire_len, pin, nullptr));
+    memset(&twin, VD_PQ_FILL, sizeof twin);
+    memset(&refused, VD_PQ_FILL, sizeof refused);
+    VD_CHECK("accepted_work_pq verify: a refused pin leaves output untouched",
+             !zcode_accepted_work_pq_verify(wire, wire_len, worker->pk,
+                                            &refused) &&
+             memcmp(&refused, &twin, sizeof refused) == 0);
+    return failures;
+}
+
+/* The worker signs under its own key, naming itself acceptor and the real
+ * acceptor as worker. The signature is valid; only the acceptor pin
+ * distinguishes it from a real receipt. */
+static int vd_pq_check_pin_authority(const struct vd_pq_key *acceptor,
+                                     const struct vd_pq_key *worker,
+                                     const struct zcode_accepted_work_pq *rec)
+{
+    static struct zcode_accepted_work_pq forged;
+    static uint8_t wire[ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES];
+    size_t wire_len = 0u;
+    int failures = 0;
+    forged = *rec;
+    memcpy(forged.acceptor_pk, worker->pk, sizeof forged.acceptor_pk);
+    memcpy(forged.worker_pk, acceptor->pk, sizeof forged.worker_pk);
+    VD_CHECK("accepted_work_pq pin: the worker can self-sign a receipt",
+             zcode_accepted_work_pq_sign(&forged, worker->pk, worker->sk,
+                                         wire, sizeof wire, &wire_len));
+    VD_CHECK("accepted_work_pq pin: only the acceptor's pin refuses the worker",
+             !zcode_accepted_work_pq_verify(wire, wire_len, acceptor->pk,
+                                            nullptr) &&
+             zcode_accepted_work_pq_verify(wire, wire_len, worker->pk,
+                                           nullptr) &&
+             zcode_accepted_work_pq_verify(wire, wire_len, nullptr, nullptr));
+    return failures;
+}
+
+/* One refused sign: false, with the output bytes and length untouched. The
+ * twin holds what an untouched output still looks like. */
+static bool vd_pq_sign_refused_untouched(
+    const struct zcode_accepted_work_pq *rec, const uint8_t *pk,
+    const uint8_t *sk, size_t out_cap)
+{
+    static uint8_t out[VD_PQ_OUT_CAP], twin[VD_PQ_OUT_CAP];
+    size_t out_len = 0u;
+    memset(twin, VD_PQ_FILL, sizeof twin);
+    memset(out, VD_PQ_FILL, sizeof out);
+    out_len = VD_PQ_LEN_SENTINEL;
+    return !zcode_accepted_work_pq_sign(rec, pk, sk, out, out_cap, &out_len) &&
+           out_len == VD_PQ_LEN_SENTINEL &&
+           memcmp(out, twin, sizeof out) == 0;
+}
+
+/* One way to break a record: copy `bytes` over `len` bytes at `offset`, or
+ * fill them with `fill` when bytes is NULL. */
+struct vd_pq_field_poison {
+    size_t offset;
+    const void *bytes;
+    uint8_t fill;
+    size_t len;
+    const char *label;
+};
+
+#define VD_PQ_FIELD(member) (offsetof(struct zcode_accepted_work_pq, member))
+
+static const struct vd_pq_field_poison vd_pq_field_poisons[] = {
+    {VD_PQ_FIELD(task_root), nullptr, 0, ZCODE_ACCEPTED_WORK_PQ_ROOT_BYTES,
+     "accepted_work_pq sign: a zero task_root is refused"},
+    {VD_PQ_FIELD(candidate_root), nullptr, 0, ZCODE_ACCEPTED_WORK_PQ_ROOT_BYTES,
+     "accepted_work_pq sign: a zero candidate_root is refused"},
+    {VD_PQ_FIELD(review_quorum_root), nullptr, 0,
+     ZCODE_ACCEPTED_WORK_PQ_ROOT_BYTES,
+     "accepted_work_pq sign: a zero review_quorum_root is refused"},
+    {VD_PQ_FIELD(repro_root), nullptr, 0, ZCODE_ACCEPTED_WORK_PQ_ROOT_BYTES,
+     "accepted_work_pq sign: a zero repro_root is refused"},
+    {VD_PQ_FIELD(acceptor_pk), nullptr, 0, ZCODE_ACCEPTED_WORK_PQ_PK_BYTES,
+     "accepted_work_pq sign: a zero acceptor_pk is refused"},
+    {VD_PQ_FIELD(worker_pk), nullptr, 0, ZCODE_ACCEPTED_WORK_PQ_PK_BYTES,
+     "accepted_work_pq sign: a zero worker_pk is refused"},
+    {VD_PQ_FIELD(accept_flags), nullptr, 0xff, 4u,
+     "accepted_work_pq sign: an unknown accept_flags bit is refused"},
+    {VD_PQ_FIELD(lane_name), nullptr, 0, 1u,
+     "accepted_work_pq sign: an empty lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), nullptr, 'a',
+     ZCODE_ACCEPTED_WORK_PQ_LANE_NAME_BYTES,
+     "accepted_work_pq sign: an unterminated lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "Lane", 0, 4u,
+     "accepted_work_pq sign: an uppercase lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "lane name", 0, 9u,
+     "accepted_work_pq sign: a space in lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "lane/name", 0, 9u,
+     "accepted_work_pq sign: a slash in lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "lane:name", 0, 9u,
+     "accepted_work_pq sign: a colon in lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "lane\n", 0, 5u,
+     "accepted_work_pq sign: a control byte in lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "lane\xff", 0, 5u,
+     "accepted_work_pq sign: a non-ASCII lane_name is refused"},
+    {VD_PQ_FIELD(lane_name), "lane\0x", 0, 6u,
+     "accepted_work_pq sign: bytes after the lane_name terminator are refused"},
+};
+
+static int vd_pq_check_sign_fields(const struct vd_pq_key *acceptor,
+                                   const struct zcode_accepted_work_pq *rec)
+{
+    static struct zcode_accepted_work_pq broken;
+    const size_t cap = ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES;
+    size_t count = sizeof vd_pq_field_poisons / sizeof vd_pq_field_poisons[0];
+    int failures = 0;
+    for (size_t i = 0u; i < count; i++) {
+        const struct vd_pq_field_poison *poison = &vd_pq_field_poisons[i];
+        uint8_t *field = (uint8_t *)&broken + poison->offset;
+        broken = *rec;
+        if (poison->bytes)
+            memcpy(field, poison->bytes, poison->len);
+        else
+            memset(field, poison->fill, poison->len);
+        VD_CHECK(poison->label,
+                 vd_pq_sign_refused_untouched(&broken, acceptor->pk,
+                                              acceptor->sk, cap));
+    }
+    return failures;
+}
+
+static int vd_pq_check_sign_arguments(const struct vd_pq_key *acceptor,
+                                      const struct vd_pq_key *worker,
+                                      const struct zcode_accepted_work_pq *rec)
+{
+    static struct zcode_accepted_work_pq self_accepted;
+    static uint8_t out[VD_PQ_OUT_CAP], twin[VD_PQ_OUT_CAP];
+    uint8_t forged[ZCODE_ACCEPTED_WORK_PQ_SK_BYTES];
+    const size_t cap = ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES;
+    size_t out_len = 0u;
+    int failures = 0;
+    memset(twin, VD_PQ_FILL, sizeof twin);
+    self_accepted = *rec;
+    memcpy(self_accepted.worker_pk, self_accepted.acceptor_pk,
+           sizeof self_accepted.worker_pk);
+    VD_CHECK("accepted_work_pq sign: accepting one's own work is refused",
+             vd_pq_sign_refused_untouched(&self_accepted, acceptor->pk,
+                                          acceptor->sk, cap));
+    VD_CHECK("accepted_work_pq sign: a public key other than the record's "
+             "acceptor is refused",
+             vd_pq_sign_refused_untouched(rec, worker->pk, worker->sk, cap));
+    VD_CHECK("accepted_work_pq sign: another key's secret is refused",
+             vd_pq_sign_refused_untouched(rec, acceptor->pk, worker->sk, cap));
+    /* The seed and prf of the worker under the acceptor's public key: both
+     * key comparisons pass, so only the self-verification can refuse it. */
+    memcpy(forged, worker->sk, ZCODE_ACCEPTED_WORK_PQ_PK_BYTES);
+    memcpy(forged + ZCODE_ACCEPTED_WORK_PQ_PK_BYTES, acceptor->pk,
+           ZCODE_ACCEPTED_WORK_PQ_PK_BYTES);
+    VD_CHECK("accepted_work_pq sign: a secret that merely claims the key "
+             "is refused",
+             vd_pq_sign_refused_untouched(rec, acceptor->pk, forged, cap));
+    memory_cleanse(forged, sizeof forged);
+    memset(out, VD_PQ_FILL, sizeof out);
+    out_len = VD_PQ_LEN_SENTINEL;
+    VD_CHECK("accepted_work_pq sign: a NULL record, key, output or "
+             "length is refused",
+             !zcode_accepted_work_pq_sign(nullptr, acceptor->pk, acceptor->sk,
+                                          out, sizeof out, &out_len) &&
+             !zcode_accepted_work_pq_sign(rec, nullptr, acceptor->sk,
+                                          out, sizeof out, &out_len) &&
+             !zcode_accepted_work_pq_sign(rec, acceptor->pk, nullptr,
+                                          out, sizeof out, &out_len) &&
+             !zcode_accepted_work_pq_sign(rec, acceptor->pk, acceptor->sk,
+                                          nullptr, sizeof out, &out_len) &&
+             !zcode_accepted_work_pq_sign(rec, acceptor->pk, acceptor->sk,
+                                          out, sizeof out, nullptr) &&
+             out_len == VD_PQ_LEN_SENTINEL &&
+             memcmp(out, twin, sizeof out) == 0);
+    VD_CHECK("accepted_work_pq sign: a capacity below the wire size is refused",
+             !zcode_accepted_work_pq_sign(rec, acceptor->pk, acceptor->sk, out,
+                                          cap - 1u, &out_len) &&
+             !zcode_accepted_work_pq_sign(rec, acceptor->pk, acceptor->sk, out,
+                                          0u, &out_len) &&
+             out_len == VD_PQ_LEN_SENTINEL &&
+             memcmp(out, twin, sizeof out) == 0);
+    return failures;
+}
+
+/* One arena backs every argument so any two can be made to overlap. It is
+ * one byte array, larger than any access through a pointer derived from it.
+ * The slots are packed back to back, so the control sign below also proves
+ * that spans which merely touch are disjoint. */
+struct vd_pq_storage {
+    struct zcode_accepted_work_pq rec;
+    uint8_t pk[ZCODE_ACCEPTED_WORK_PQ_PK_BYTES];
+    uint8_t sk[ZCODE_ACCEPTED_WORK_PQ_SK_BYTES];
+    uint8_t out[VD_PQ_OUT_CAP];
+    size_t len;
+};
+
+enum {
+    VD_PQ_PK = offsetof(struct vd_pq_storage, pk),
+    VD_PQ_SK = offsetof(struct vd_pq_storage, sk),
+    VD_PQ_OUT = offsetof(struct vd_pq_storage, out),
+    VD_PQ_LEN = offsetof(struct vd_pq_storage, len),
+    VD_PQ_ARENA_BYTES = 33792
+};
+
+union vd_pq_arena {
+    uint8_t bytes[VD_PQ_ARENA_BYTES];
+    struct vd_pq_storage slots;
+};
+
+static_assert(VD_PQ_PK == sizeof(struct zcode_accepted_work_pq),
+              "the record slot is exactly the record");
+static_assert(VD_PQ_SK == VD_PQ_PK + ZCODE_ACCEPTED_WORK_PQ_PK_BYTES,
+              "the public key follows the record");
+static_assert(VD_PQ_OUT == VD_PQ_SK + ZCODE_ACCEPTED_WORK_PQ_SK_BYTES,
+              "the output follows the secret key");
+static_assert(VD_PQ_LEN == VD_PQ_OUT + VD_PQ_OUT_CAP,
+              "the length follows the whole output capacity");
+static_assert(VD_PQ_LEN % _Alignof(size_t) == 0,
+              "the length slot is aligned for size_t");
+static_assert(VD_PQ_LEN + sizeof(size_t) <= VD_PQ_ARENA_BYTES,
+              "the length slot ends inside the arena");
+
+static union vd_pq_arena vd_pq_arena;
+static union vd_pq_arena vd_pq_arena_before;
+
+struct vd_pq_slots {
+    struct zcode_accepted_work_pq *rec;
+    const uint8_t *pk;
+    const uint8_t *sk;
+    uint8_t *out;
+    size_t *out_len;
+};
+
+/* Valid arguments in disjoint slots. */
+static struct vd_pq_slots vd_pq_slots_load(
+    const struct zcode_accepted_work_pq *rec, const struct vd_pq_key *acceptor)
+{
+    memset(&vd_pq_arena, 0, sizeof vd_pq_arena);
+    memcpy(&vd_pq_arena.slots.rec, rec, sizeof vd_pq_arena.slots.rec);
+    memcpy(vd_pq_arena.bytes + VD_PQ_PK, acceptor->pk,
+           ZCODE_ACCEPTED_WORK_PQ_PK_BYTES);
+    memcpy(vd_pq_arena.bytes + VD_PQ_SK, acceptor->sk,
+           ZCODE_ACCEPTED_WORK_PQ_SK_BYTES);
+    memset(vd_pq_arena.bytes + VD_PQ_OUT, VD_PQ_FILL, VD_PQ_OUT_CAP);
+    vd_pq_arena.slots.len = VD_PQ_LEN_SENTINEL;
+    return (struct vd_pq_slots){
+        &vd_pq_arena.slots.rec,
+        vd_pq_arena.bytes + VD_PQ_PK,
+        vd_pq_arena.bytes + VD_PQ_SK,
+        vd_pq_arena.bytes + VD_PQ_OUT,
+        &vd_pq_arena.slots.len,
+    };
+}
+
+/* One refused call leaves every arena byte as it was. */
+static bool vd_pq_sign_refused_unchanged(struct vd_pq_slots slots)
+{
+    vd_pq_arena_before = vd_pq_arena;
+    return !zcode_accepted_work_pq_sign(slots.rec, slots.pk, slots.sk,
+                                        slots.out, VD_PQ_OUT_CAP,
+                                        slots.out_len) &&
+           memcmp(&vd_pq_arena, &vd_pq_arena_before,
+                  sizeof vd_pq_arena) == 0;
+}
+
+static int vd_pq_check_sign_alias(const struct vd_pq_key *acceptor,
+                                  const struct zcode_accepted_work_pq *rec,
+                                  const uint8_t *wire)
+{
+    uint8_t *bytes = vd_pq_arena.bytes;
+    struct vd_pq_slots slots = vd_pq_slots_load(rec, acceptor);
+    struct vd_pq_slots alias = slots;
+    uint8_t *moved = nullptr;
+    int failures = 0;
+    /* Control: slots packed back to back sign, reproduce the wire and stop
+     * at it, leaving the unused part of the capacity as it was. */
+    vd_pq_arena_before = vd_pq_arena;
+    VD_CHECK("accepted_work_pq sign alias: packed arena slots sign",
+             zcode_accepted_work_pq_sign(slots.rec, slots.pk, slots.sk,
+                                         slots.out, VD_PQ_OUT_CAP,
+                                         slots.out_len) &&
+             *slots.out_len == ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES &&
+             memcmp(slots.out, wire, ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES) == 0 &&
+             memcmp(slots.out + ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES,
+                    vd_pq_arena_before.bytes + VD_PQ_OUT +
+                        ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES,
+                    VD_PQ_OUT_SLACK) == 0);
+    slots = vd_pq_slots_load(rec, acceptor);
+    alias = slots;
+    alias.pk = alias.sk + ZCODE_ACCEPTED_WORK_PQ_PK_BYTES;
+    VD_CHECK("accepted_work_pq sign alias: public key read from inside the "
+             "secret key is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.pk = bytes + 16000u;
+    memcpy(bytes + 16000u, acceptor->pk, ZCODE_ACCEPTED_WORK_PQ_PK_BYTES);
+    VD_CHECK("accepted_work_pq sign alias: public key inside the record "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.sk = bytes + 16100u;
+    memcpy(bytes + 16100u, acceptor->sk, ZCODE_ACCEPTED_WORK_PQ_SK_BYTES);
+    VD_CHECK("accepted_work_pq sign alias: secret key inside the record "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    /* Only the record's last byte lies under the output. The keys move to
+     * the free tail of the arena, so no second pair overlaps. */
+    alias = slots;
+    alias.out = bytes + VD_PQ_PK - 1u;
+    alias.pk = bytes + 33300u;
+    alias.sk = bytes + 33400u;
+    memcpy(bytes + 33300u, acceptor->pk, ZCODE_ACCEPTED_WORK_PQ_PK_BYTES);
+    memcpy(bytes + 33400u, acceptor->sk, ZCODE_ACCEPTED_WORK_PQ_SK_BYTES);
+    VD_CHECK("accepted_work_pq sign alias: output sharing the record's "
+             "last byte is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.sk = moved = alias.out - ZCODE_ACCEPTED_WORK_PQ_SK_BYTES + 1u;
+    memcpy(moved, acceptor->sk, ZCODE_ACCEPTED_WORK_PQ_SK_BYTES);
+    VD_CHECK("accepted_work_pq sign alias: output sharing the secret key's "
+             "last byte is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.pk = moved = alias.out + 100u;
+    memcpy(moved, acceptor->pk, ZCODE_ACCEPTED_WORK_PQ_PK_BYTES);
+    VD_CHECK("accepted_work_pq sign alias: public key inside the output "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.out_len = (size_t *)((uint8_t *)alias.rec + 304u);
+    VD_CHECK("accepted_work_pq sign alias: length inside the record "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.out_len = (size_t *)(bytes + VD_PQ_PK);
+    VD_CHECK("accepted_work_pq sign alias: length over the public key "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.out_len = (size_t *)(alias.sk + 88u);
+    VD_CHECK("accepted_work_pq sign alias: length inside the secret key "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.out_len = (size_t *)(alias.out + 64u);
+    VD_CHECK("accepted_work_pq sign alias: length inside the output "
+             "is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    /* Past the written wire but inside out_cap: still an overlap. The
+     * length moves to the free tail, so the secret key and the output are
+     * the only overlapping pair. */
+    alias = slots;
+    alias.sk = moved = alias.out + ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES + 16u;
+    memcpy(moved, acceptor->sk, ZCODE_ACCEPTED_WORK_PQ_SK_BYTES);
+    alias.out_len = (size_t *)(bytes + 33504u);
+    VD_CHECK("accepted_work_pq sign alias: an input in the unused part of "
+             "the output capacity is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.out = (uint8_t *)(UINTPTR_MAX - 31u);
+    VD_CHECK("accepted_work_pq sign alias: an output running past the top of "
+             "the address space is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.sk = (const uint8_t *)(UINTPTR_MAX -
+                                 ZCODE_ACCEPTED_WORK_PQ_SK_BYTES + 1u);
+    VD_CHECK("accepted_work_pq sign alias: a secret key ending exactly at the "
+             "top of the address space is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    alias = slots;
+    alias.out_len = (size_t *)(UINTPTR_MAX - sizeof(size_t) + 1u);
+    VD_CHECK("accepted_work_pq sign alias: a length ending exactly at the top "
+             "of the address space is refused",
+             vd_pq_sign_refused_unchanged(alias));
+    memory_cleanse(&vd_pq_arena, sizeof vd_pq_arena);
+    memory_cleanse(&vd_pq_arena_before, sizeof vd_pq_arena_before);
+    return failures;
+}
+
+/* The shortest and the longest name, each through a real signature. */
+static int vd_pq_check_lane_names(const struct vd_pq_key *acceptor,
+                                  const struct vd_pq_key *worker,
+                                  struct zcode_accepted_work_pq *rec)
+{
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789._-";
+    static const char *const labels[] = {
+        "accepted_work_pq lane_name: a one-byte name signs and verifies",
+        "accepted_work_pq lane_name: a 63-byte name signs and verifies",
+    };
+    static struct zcode_accepted_work_pq decoded;
+    static uint8_t wire[ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES];
+    size_t wire_len = 0u;
+    int failures = 0;
+    for (size_t i = 0u; i < 2u; i++) {
+        vd_pq_record_fill(rec, acceptor, worker);
+        if (i == 0u) {
+            memset(rec->lane_name, 0, sizeof rec->lane_name);
+            rec->lane_name[0] = 'a';
+        } else {
+            for (size_t j = 0u; j < ZCODE_ACCEPTED_WORK_PQ_LANE_NAME_BYTES - 1u;
+                 j++)
+                rec->lane_name[j] = alphabet[j % (sizeof alphabet - 1u)];
+        }
+        memset(&decoded, VD_PQ_FILL, sizeof decoded);
+        VD_CHECK(labels[i],
+                 zcode_accepted_work_pq_sign(rec, acceptor->pk, acceptor->sk,
+                                             wire, sizeof wire, &wire_len) &&
+                 zcode_accepted_work_pq_verify(wire, wire_len, acceptor->pk,
+                                               &decoded) &&
+                 memcmp(decoded.lane_name, rec->lane_name,
+                        sizeof decoded.lane_name) == 0);
+    }
+    return failures;
+}
+
+static int vd_pq_check_binds(const struct zcode_accepted_work_pq *rec,
+                             const struct vd_pq_key *acceptor)
+{
+    static struct zcode_accepted_work_pq other;
+    uint8_t task_root[ZCODE_ACCEPTED_WORK_PQ_ROOT_BYTES];
+    uint8_t candidate_root[ZCODE_ACCEPTED_WORK_PQ_ROOT_BYTES];
+    uint8_t worker_pk[ZCODE_ACCEPTED_WORK_PQ_PK_BYTES];
+    int failures = 0;
+    memcpy(task_root, rec->task_root, sizeof task_root);
+    memcpy(candidate_root, rec->candidate_root, sizeof candidate_root);
+    memcpy(worker_pk, rec->worker_pk, sizeof worker_pk);
+    VD_CHECK("accepted_work_pq binds: the signed record binds its own result",
+             zcode_accepted_work_pq_binds_result(rec, task_root,
+                                                 candidate_root, worker_pk));
+    task_root[31] ^= 1u;
+    VD_CHECK("accepted_work_pq binds: a task root one bit off is not bound",
+             !zcode_accepted_work_pq_binds_result(rec, task_root,
+                                                  candidate_root, worker_pk));
+    task_root[31] ^= 1u;
+    candidate_root[0] ^= 1u;
+    VD_CHECK("accepted_work_pq binds: a candidate root one bit off is "
+             "not bound",
+             !zcode_accepted_work_pq_binds_result(rec, task_root,
+                                                  candidate_root, worker_pk));
+    candidate_root[0] ^= 1u;
+    worker_pk[47] ^= 1u;
+    VD_CHECK("accepted_work_pq binds: a worker key one bit off is not bound",
+             !zcode_accepted_work_pq_binds_result(rec, task_root,
+                                                  candidate_root, worker_pk));
+    worker_pk[47] ^= 1u;
+    VD_CHECK("accepted_work_pq binds: the acceptor is never the bound worker",
+             !zcode_accepted_work_pq_binds_result(rec, task_root,
+                                                  candidate_root,
+                                                  acceptor->pk));
+    VD_CHECK("accepted_work_pq binds: a NULL argument is not bound",
+             !zcode_accepted_work_pq_binds_result(nullptr, task_root,
+                                                  candidate_root, worker_pk) &&
+             !zcode_accepted_work_pq_binds_result(rec, nullptr,
+                                                  candidate_root, worker_pk) &&
+             !zcode_accepted_work_pq_binds_result(rec, task_root, nullptr,
+                                                  worker_pk) &&
+             !zcode_accepted_work_pq_binds_result(rec, task_root,
+                                                  candidate_root, nullptr));
+    other = *rec;
+    other.review_quorum_root[0] ^= 1u;
+    other.repro_root[0] ^= 1u;
+    other.accepted_at_unix += 1u;
+    other.accept_flags = 0u;
+    other.lane_name[0] = 'z';
+    VD_CHECK("accepted_work_pq binds: only task, candidate and worker decide",
+             zcode_accepted_work_pq_binds_result(&other, task_root,
+                                                 candidate_root, worker_pk));
+    return failures;
+}
+
+/* ── test: FIPS 205 signed accepted-work receipt ─────────────────────── */
+static int t_accepted_work_pq(void)
+{
+    static struct vd_pq_key acceptor, worker;
+    static struct zcode_accepted_work_pq rec;
+    static uint8_t wire[ZCODE_ACCEPTED_WORK_PQ_WIRE_BYTES];
+    size_t wire_len = 0u;
+    int failures = 0;
+    memset(&acceptor, 0, sizeof acceptor);
+    memset(&worker, 0, sizeof worker);
+    VD_CHECK("accepted_work_pq: deterministic acceptor and worker keys",
+             vd_pq_keygen(&acceptor, 0xa1u) && vd_pq_keygen(&worker, 0x5cu) &&
+             memcmp(acceptor.pk, worker.pk, sizeof acceptor.pk) != 0);
+    failures += vd_pq_check_roundtrip(&acceptor, &worker, &rec, wire,
+                                      &wire_len);
+    failures += vd_pq_check_wire_layout(wire, &rec);
+    failures += vd_pq_check_verify_bytes(wire, wire_len, &acceptor);
+    failures += vd_pq_check_verify_refusals(wire, wire_len, &acceptor,
+                                            &worker);
+    failures += vd_pq_check_pin_authority(&acceptor, &worker, &rec);
+    failures += vd_pq_check_sign_fields(&acceptor, &rec);
+    failures += vd_pq_check_sign_arguments(&acceptor, &worker, &rec);
+    failures += vd_pq_check_sign_alias(&acceptor, &rec, wire);
+    failures += vd_pq_check_lane_names(&acceptor, &worker, &rec);
+    failures += vd_pq_check_binds(&rec, &acceptor);
+    memory_cleanse(acceptor.sk, sizeof acceptor.sk);
+    memory_cleanse(worker.sk, sizeof worker.sk);
+    return failures;
+}
+
 int test_vcs_devloop(void)
 {
     printf("\n=== vcs_devloop: dev-loop auto-anchor glue ===\n");
@@ -1720,6 +2476,8 @@ int test_vcs_devloop(void)
     test_make_tmpdir(dir, sizeof(dir), "vcs_devloop", "sealed");
     failures += t_sealed_refusal(dir);
     test_rm_rf_recursive(dir);
+
+    failures += t_accepted_work_pq();
 
     printf("=== vcs_devloop complete: %d failure(s) ===\n", failures);
     return failures;
