@@ -17,6 +17,31 @@
 #endif
 
 
+/* s405 focused cases begin */
+static int pu_bounds_s405(void)
+{
+    int failures = 0;
+    TEST_CASE("path_util: refusal clears writable output and respects zero capacity") {
+        char out[4] = "old";
+        ASSERT(zcl_path_join(out, sizeof(out), "a", "b"));
+        ASSERT(strcmp(out, "a/b") == 0);
+        ASSERT(!zcl_path_join(out, 3, "a", "b"));
+        ASSERT(out[0] == '\0');
+        ASSERT(!zcl_path_join(out, 1, "a", "b"));
+        ASSERT(out[0] == '\0');
+        out[0] = 'x';
+        ASSERT(!zcl_path_join(out, 0, "a", "b"));
+        ASSERT(out[0] == 'x');
+        ASSERT(!zcl_path_join(out, sizeof(out), NULL, "b"));
+        ASSERT(out[0] == '\0');
+        ASSERT(!zcl_path_is_dir(""));
+        ASSERT(zcl_path_join(out, sizeof(out), "", "b"));
+        ASSERT(strcmp(out, "/b") == 0);
+    } TEST_END
+    return failures;
+}
+/* s405 focused cases end */
+
 static int pu_join(void)
 {
     int failures = 0;
@@ -102,5 +127,5 @@ static int pu_rm_rf_readonly(void)
 
 int test_path_util(void)
 {
-    return pu_join() + pu_is_dir() + pu_lower_hex() + pu_rm_rf_readonly();
+    return pu_bounds_s405() + pu_join() + pu_is_dir() + pu_lower_hex() + pu_rm_rf_readonly();
 }

@@ -185,7 +185,7 @@ static bool png_layout_sizes(uint32_t width, uint32_t height,
     if (blocks > (SIZE_MAX - filtered_len - 6u) / 5u)
         return false;
     size_t idat = 2u + blocks * 5u + filtered_len + 4u;
-    if (idat > UINT32_MAX || idat > SIZE_MAX - 57u)
+    if (idat > INT32_MAX || idat > SIZE_MAX - 57u)
         return false;
     *idat_len = idat;
     *png_len = 57u + idat;
@@ -199,6 +199,8 @@ static bool png_encoded_layout(uint32_t width, uint32_t height,
     if (idat_len) *idat_len = 0;
     if (png_len) *png_len = 0;
     if (!idat_len || !png_len) return false;
+    /* PNG dimensions and chunk lengths are limited to 2^31 - 1. */
+    if (width > INT32_MAX || height > INT32_MAX) return false;
     return png_layout_sizes(width, height, channels, idat_len, png_len);
 }
 
@@ -273,12 +275,12 @@ static uint8_t *png_compress_idat(const uint8_t *filtered, size_t filtered_len,
 {
     if (filtered_len > ULONG_MAX) return NULL;
     uLongf cap = compressBound((uLong)filtered_len);
-    if (cap > UINT32_MAX || cap > SIZE_MAX) return NULL;
+    if (cap > INT32_MAX || cap > SIZE_MAX) return NULL;
     uint8_t *idat = zcl_malloc((size_t)cap, "png_idat");
     if (!idat) return NULL;
     uLongf len = cap;
     if (compress2(idat, &len, filtered, (uLong)filtered_len, Z_BEST_SPEED) != Z_OK ||
-        len > UINT32_MAX) {
+        len > INT32_MAX) {
         png_release_buffer(idat);
         return NULL;
     }
@@ -342,15 +344,22 @@ static uint8_t *build_idat_channels(const uint8_t *pixels, uint32_t w,
     return stored_idat(filtered, filtered_len, empty_image, layout_idat, out_len);
 }
 
+static bool png_encode_layout(const uint8_t *pixels, uint32_t width,
+                              uint32_t height, size_t channels, size_t *written,
+                              size_t *idat_len, size_t *required)
+{
+    if (written) *written = 0;
+    return pixels && written &&
+        png_encoded_layout(width, height, channels, idat_len, required);
+}
+
 static bool png_encode_channels(
     const uint8_t *pixels, uint32_t width, uint32_t height,
     size_t channels, uint8_t color_type,
     uint8_t *output, size_t output_cap, size_t *written)
 {
-    if (written) *written = 0;
     size_t expected_idat = 0, required = 0;
-    if (!pixels || !written ||
-        !png_encoded_layout(width, height, channels,
+    if (!png_encode_layout(pixels, width, height, channels, written,
                             &expected_idat, &required))
         return false;
     *written = required;
@@ -404,11 +413,17 @@ static bool png_encode_channels(
 
 /* ── Public API ─────────────────────────────────────────────── */
 
+static bool png_write_arguments(const char *path, const uint8_t *pixels,
+                                 uint32_t width, uint32_t height)
+{
+    return path && path[0] && pixels && width != 0 && height != 0;
+}
+
 static bool png_write_channels(const char *path, const uint8_t *pixels,
                                uint32_t width, uint32_t height,
                                size_t channels, uint8_t color_type)
 {
-    if (!path || !pixels || width == 0 || height == 0)
+    if (!png_write_arguments(path, pixels, width, height))
         return false;
 
     /* Refuse absurd dimensions (and size overflow) before creating the

@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "util/png_writer.h"
 
 /* png_write_rgb has external linkage and platform/modules/util/src/png_writer.c is
  * already compiled + linked into test_zcl as part of the production
@@ -159,6 +160,42 @@ static bool pngw_read_chunk(FILE *f, char type_out[5], uint8_t **data_out,
     *len_out = len;
     return true;
 }
+
+/* s405 focused cases begin */
+static int pngw_bounds_s405(void)
+{
+    int failures = 0;
+    const uint8_t pixel[4] = {1, 2, 3, 4};
+    uint8_t out[73];
+    memset(out, 0xa5, sizeof(out));
+    size_t written = 99;
+    PNGW_CHECK("NULL pixels clear size",
+               !png_encode_rgb(NULL, 1, 1, out, sizeof(out), &written) && written == 0);
+    PNGW_CHECK("NULL size rejected",
+               !png_encode_rgba(pixel, 1, 1, out, sizeof(out), NULL));
+    PNGW_CHECK("zero dimensions rejected",
+               !png_encode_rgb(pixel, 0, 1, out, sizeof(out), &written) && written == 0);
+    PNGW_CHECK("wide product rejected",
+               !png_encode_rgba(pixel, UINT32_MAX, UINT32_MAX, out, sizeof(out), &written) && written == 0);
+    PNGW_CHECK("31-bit height limit rejected before pixel access",
+               !png_encode_rgb(pixel, 1, UINT32_C(0x80000000), NULL, 0, &written) && written == 0);
+    PNGW_CHECK("31-bit IDAT limit rejected before pixel access",
+               !png_encode_rgba(pixel, UINT32_C(0x20000000), 1, NULL, 0, &written) && written == 0);
+    PNGW_CHECK("short output unchanged",
+               !png_encode_rgba(pixel, 1, 1, out, 72, &written) && written == 73);
+    uint8_t sentinel[73];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    PNGW_CHECK("all sentinel bytes preserved", memcmp(out, sentinel, sizeof(out)) == 0);
+    PNGW_CHECK("zero output capacity rejected",
+               !png_encode_rgba(pixel, 1, 1, out, 0, &written) && written == 73);
+    PNGW_CHECK("exact output capacity accepted",
+               png_encode_rgba(pixel, 1, 1, out, sizeof(out), &written) && written == sizeof(out));
+    PNGW_CHECK("empty file path rejected", !png_write_rgb("", pixel, 1, 1));
+    PNGW_CHECK("public writer rejects empty image before creating file",
+               !png_write_rgb("s405-must-not-create.png", pixel, 0, 0));
+    return failures;
+}
+/* s405 focused cases end */
 
 static int pngw_test_overflow_refusal(void)
 {
@@ -434,6 +471,15 @@ static int pngw_test_chunk(void)
             unlink(path);
         }
 
+    }
+
+    return failures;
+}
+
+static int pngw_test_chunk_readonly(void)
+{
+    int failures = 0;
+    {
         /* Failure path: fwrite onto a read-only stream must make
          * write_chunk report false (no silent partial-write success). */
         char rpath[PATH_MAX];
@@ -792,9 +838,11 @@ int test_test_png_writer(void)
 {
     int failures = 0;
     failures += pngw_test_crc();
+    failures += pngw_bounds_s405();
     failures += pngw_test_adler();
     failures += pngw_test_byte_writers();
     failures += pngw_test_chunk();
+    failures += pngw_test_chunk_readonly();
     failures += pngw_test_idat_single();
     failures += pngw_test_idat_multi();
     failures += pngw_test_idat_empty();

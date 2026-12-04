@@ -165,6 +165,33 @@ static bool https_queue_push_fd(struct https_frontdoor_queue *queue, int fd,
     return https_frontdoor_queue_push(queue, &client);
 }
 
+/* s405 focused cases begin */
+static int pc_bounds_s405(void)
+{
+    int failures = 0;
+    char out[10] = "sentinel";
+    PC_CHECK("SIZE_MAX bound accepts a short path",
+             path_check_fs_arg("a", SIZE_MAX));
+    PC_CHECK("zero bound rejects nonempty path", !path_check_fs_arg("a", 0));
+    PC_CHECK("NULL and empty URL rejected",
+             !path_check_url_arg(NULL, SIZE_MAX) && !path_check_url_arg("", 8));
+    PC_CHECK("node path exact fit",
+             zcl_node_db_path(out, sizeof(out), "a") == out &&
+             strcmp(out, "a/node.db") == 0);
+    PC_CHECK("node path truncation clears output",
+             strcmp(zcl_node_db_path(out, sizeof(out) - 1, "a"), "") == 0 &&
+             out[0] == '\0');
+    PC_CHECK("empty datadir rejected",
+             strcmp(zcl_node_db_path(out, sizeof(out), ""), "") == 0 && out[0] == '\0');
+    out[0] = 'x';
+    PC_CHECK("zero capacity preserves storage",
+             strcmp(zcl_node_db_path(out, 0, "a"), "") == 0 && out[0] == 'x');
+    PC_CHECK("one byte capacity clears output",
+             strcmp(zcl_node_db_path(out, 1, "a"), "") == 0 && out[0] == '\0');
+    return failures;
+}
+/* s405 focused cases end */
+
 static int path_check_node_db_path_cases(void)
 {
     int failures = 0;
@@ -967,6 +994,7 @@ int test_path_check(void)
 {
     printf("\n=== path_check tests ===\n");
     int failures = file_io_stream_retirement_cases();
+    failures += pc_bounds_s405();
     failures += file_io_short_read_retirement_cases();
 
     /* ── fs_arg: rejects NULL / empty / over-length ──────────── */

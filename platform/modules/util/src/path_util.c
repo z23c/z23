@@ -10,10 +10,16 @@
 
 bool zcl_path_join(char *out, size_t cap, const char *a, const char *b)
 {
-    if (!out || !a || !b)
+    if (!out || cap == 0)
         return false;
+    out[0] = '\0';
+    if (!a || !b) return false;
     int n = snprintf(out, cap, "%s/%s", a, b);
-    return n > 0 && (size_t)n < cap;
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 bool zcl_path_is_dir(const char *path)

@@ -18,8 +18,9 @@ static bool has_no_control_chars(const char *p, size_t len)
 bool path_check_fs_arg(const char *p, size_t max_len)
 {
     if (!p) return false;
-    size_t n = strnlen(p, max_len + 1);
-    if (n == 0 || n > max_len) return false;
+    size_t n = 0;
+    while (n < max_len && p[n]) n++;
+    if (n == 0 || p[n] != '\0') return false;
     return has_no_control_chars(p, n);
 }
 
@@ -44,7 +45,13 @@ bool path_check_url_arg(const char *p, size_t max_len)
 
 const char *zcl_node_db_path(char *buf, size_t bufmax, const char *datadir)
 {
-    if (!buf || bufmax == 0 || !datadir) return "";
-    snprintf(buf, bufmax, "%s/node.db", datadir);
+    if (!buf || bufmax == 0) return "";
+    buf[0] = '\0';
+    if (!datadir || !datadir[0]) return "";
+    int n = snprintf(buf, bufmax, "%s/node.db", datadir);
+    if (n < 0 || (size_t)n >= bufmax) {
+        buf[0] = '\0';
+        return "";
+    }
     return buf;
 }
