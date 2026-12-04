@@ -344,7 +344,7 @@ static const char *rc_item_problem(const struct json_value *row,
         !verdict || verdict->type != JSON_STR || !json_get_str(verdict)[0])
         return "missing or invalid timestamp or verdict";
     if (json_get_int(stamp) > now)
-        return "timestamp is in the future";
+        return "timestamp is in the future; check the clocks on this machine and the receipt producer";
     return NULL;
 }
 

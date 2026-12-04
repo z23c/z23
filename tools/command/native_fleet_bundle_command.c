@@ -193,7 +193,7 @@ static void fbc_forward_refusal(const char *method, const struct json_value *fwd
 {
     const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
     fbc_fail(reply, code && *code ? code : "NODE_REFUSED",
-             message && *message ? message : "the node refused the step",
+             message && *message ? message : "The node refused this step without an explanation. Check the node logs for details.",
              json_get_bool_or(body, "retryable", false),
              json_get_bool_or(body, "mutated", false), command);
     fbc_resident_selector_hint(method, fbc_str(fwd, "peer"), fbc_str(fwd, "root"), body, reply);

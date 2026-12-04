@@ -305,7 +305,7 @@ static bool fp_inputs(const struct zcl_command_request *request,
         (void)snprintf(key, sizeof(key), "%s_port", side[i]);
         if (!fp_port(request->input, key, &e->port[i])) {
             fp_refuse(reply, "PARITY_PORT_INVALID",
-                      "a_port and b_port are RPC ports, 1 to 65535", key, false,
+                      "Set a_port and b_port to each node's RPC port, from 1 to 65535.", key, false,
                       ZCL_COMMAND_EXIT_INVALID);
             return false;
         }
