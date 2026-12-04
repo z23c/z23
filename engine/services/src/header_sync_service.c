@@ -834,8 +834,9 @@ static bool configured_inbound_body_rules_fire(const struct p2p_node *node,
             dark_timed_out, last_body_time, now_seconds))
         return false;  // raw-return-ok:peer-still-serves-bodies
     LOG_WARN("header_sync",
-             "configured inbound sync peer %s held to body-stall rules C/D: "
-             "received=%llu timed_out=%llu last_body=%lld; disconnecting",
+             "Configured inbound sync peer %s has stopped delivering blocks: "
+             "received=%llu timed_out=%llu last_body=%lld; disconnecting. "
+             "If sync remains stalled, check the configured peer's connectivity.",
              node->addr_name, (unsigned long long)dark_received,
              (unsigned long long)dark_timed_out, (long long)last_body_time);
     return true;

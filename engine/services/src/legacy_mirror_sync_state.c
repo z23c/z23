@@ -381,8 +381,8 @@ legacy_mirror_sync_init(const struct legacy_mirror_sync_config *cfg,
 struct zcl_result legacy_mirror_sync_start(void)
 {
     if (!g_lms.initialized) {
-        fprintf(stderr, "[legacy_mirror] start before init\n");
-        return ZCL_ERR(-201, "legacy_mirror start before init");
+        fprintf(stderr, "[legacy_mirror] Cannot start mirror sync before initialization. Initialize the mirror service first.\n");
+        return ZCL_ERR(-201, "Cannot start mirror sync before initialization. Initialize the mirror service first.");
     }
     if (!g_lms.enabled)
         return ZCL_OK;
@@ -390,7 +390,7 @@ struct zcl_result legacy_mirror_sync_start(void)
                                      : LMS_DEFAULT_CADENCE;
     if (!legacy_mirror_supervisor_start(cad))
         return ZCL_ERR(-202,
-                       "legacy_mirror supervisor start failed cadence=%d",
+                       "Cannot start the mirror sync supervisor (interval=%d seconds). Check the supervisor logs before retrying.",
                        cad);
     return ZCL_OK;
 }

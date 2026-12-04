@@ -260,13 +260,13 @@ struct zcl_result device_host_bench_run(size_t mib, unsigned repeats, struct dev
     if (!out) return ZCL_ERR(-1, "tunnel bench: result storage is required");
     memset(out, 0, sizeof(*out));
     if (mib < 1 || mib > DEVICE_HOST_BENCH_MIB_MAX || repeats < 1 || repeats > DEVICE_HOST_BENCH_REPEATS_MAX)
-        return ZCL_ERR(-2, "tunnel bench: mib must be 1..%d and repeats 1..%d", DEVICE_HOST_BENCH_MIB_MAX, DEVICE_HOST_BENCH_REPEATS_MAX);
+        return ZCL_ERR(-2, "Tunnel benchmark: choose a transfer size of 1..%d MiB and a repeat count of 1..%d, then retry.", DEVICE_HOST_BENCH_MIB_MAX, DEVICE_HOST_BENCH_REPEATS_MAX);
     out->mib = mib; out->repeats = repeats;
     if (!platform_temp_directory_create("z23-tunnel-bench-", out->profile_root, sizeof(out->profile_root)))
-        return ZCL_ERR(-3, "tunnel bench: private temp profile could not be created");
+        return ZCL_ERR(-3, "Tunnel benchmark could not create a private temporary profile. Check temporary-directory permissions and free space, then retry.");
     struct zcl_result result = bench_repeats(out);
     out->profile_removed = zcl_tree_remove(out->profile_root).ok;
-    if (!out->profile_removed && result.ok) result = ZCL_ERR(-6, "tunnel bench: temp profile could not be removed");
+    if (!out->profile_removed && result.ok) result = ZCL_ERR(-6, "Tunnel benchmark finished, but its temporary profile could not be removed. Check temporary-directory permissions before running another benchmark.");
     return result;
 }
 #else
@@ -274,6 +274,6 @@ struct zcl_result device_host_bench_run(size_t mib, unsigned repeats, struct dev
 {
     (void)mib; (void)repeats;
     if (out) memset(out, 0, sizeof(*out));
-    return ZCL_ERR(-7, "tunnel bench: unsupported on this platform");
+    return ZCL_ERR(-7, "Tunnel benchmark is unavailable on this platform. Run it on Linux or macOS.");
 }
 #endif
