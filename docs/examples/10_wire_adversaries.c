@@ -146,7 +146,8 @@ int main(void)
     };
     struct simnet_wire *wire = simnet_wire_create_scenario(&scenario);
     if (!wire) {
-        fprintf(stderr, "FAIL: simnet_wire_create_scenario returned NULL\n");
+        fprintf(stderr, "FAIL: Could not create the in-memory peer scenario. "
+                        "Check the simulator diagnostics above, then rerun this example.\n");
         return 1;
     }
 
@@ -159,14 +160,15 @@ int main(void)
         simnet_wire_free(wire);
         return 1;
     }
-    printf("    OK: honest peer handshook and got its pong back despite "
+    printf("    OK: honest peer completed the handshake and received its ping reply despite "
            "concurrent flood traffic.\n");
 
     printf("[3/6] partitioning peer 0's link (closed=true) — the node's "
            "only real connection just went dark...\n");
     ok = simnet_wire_partition_peer(wire, 0, true);
     if (!ok) {
-        fprintf(stderr, "FAIL: simnet_wire_partition_peer(close) failed\n");
+        fprintf(stderr, "FAIL: Could not close peer 0's simulated link. "
+                        "Check the simulator diagnostics above before retrying.\n");
         simnet_wire_free(wire);
         return 1;
     }
@@ -175,7 +177,8 @@ int main(void)
            "flooding on slot 1)...\n");
     ok = simnet_wire_run(wire, 256, 0);
     if (!ok) {
-        fprintf(stderr, "FAIL: simnet_wire_run failed during the outage\n");
+        fprintf(stderr, "FAIL: The simulation could not continue during the outage. "
+                        "Rerun with the same seed to investigate this step.\n");
         simnet_wire_free(wire);
         return 1;
     }
@@ -183,7 +186,8 @@ int main(void)
     struct simnet_wire_stats mid;
     memset(&mid, 0, sizeof(mid));
     if (!simnet_wire_get_stats(wire, &mid)) {
-        fprintf(stderr, "FAIL: simnet_wire_get_stats failed mid-outage\n");
+        fprintf(stderr, "FAIL: Could not read simulation statistics during the outage. "
+                        "Check the simulator diagnostics above before retrying.\n");
         simnet_wire_free(wire);
         return 1;
     }
@@ -206,7 +210,8 @@ int main(void)
     printf("[5/6] healing the link (closed=false)...\n");
     ok = simnet_wire_partition_peer(wire, 0, false);
     if (!ok) {
-        fprintf(stderr, "FAIL: simnet_wire_partition_peer(reopen) failed\n");
+        fprintf(stderr, "FAIL: Could not reopen peer 0's simulated link. "
+                        "Check the simulator diagnostics above before retrying.\n");
         simnet_wire_free(wire);
         return 1;
     }
@@ -214,7 +219,8 @@ int main(void)
     printf("[6/6] proving recovery with a fresh ping/pong round trip...\n");
     ok = post_heal_ping_pong_ok(wire);
     if (!ok) {
-        fprintf(stderr, "FAIL: post-heal ping/pong did not complete\n");
+        fprintf(stderr, "FAIL: The peer did not answer the ping after its link reopened. "
+                        "Rerun with the same seed to investigate recovery.\n");
         simnet_wire_free(wire);
         return 1;
     }
@@ -222,7 +228,8 @@ int main(void)
     struct simnet_wire_stats final_st;
     memset(&final_st, 0, sizeof(final_st));
     if (!simnet_wire_get_stats(wire, &final_st)) {
-        fprintf(stderr, "FAIL: simnet_wire_get_stats failed at the end\n");
+        fprintf(stderr, "FAIL: Could not read the final simulation statistics. "
+                        "Check the simulator diagnostics above before retrying.\n");
         simnet_wire_free(wire);
         return 1;
     }
@@ -230,7 +237,8 @@ int main(void)
 
     ok = post_heal_state_ok(&final_st);
     if (!ok) {
-        fprintf(stderr, "FAIL: post-heal invariants did not hold\n");
+        fprintf(stderr, "FAIL: The recovered simulation did not meet all safety checks. "
+                        "Review the post-heal statistics above and rerun with the same seed.\n");
         simnet_wire_free(wire);
         return 1;
     }

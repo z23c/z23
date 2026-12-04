@@ -135,21 +135,21 @@ static void sm_check_facts_consistency(const uint8_t *bytes, size_t len)
     if (info.present != (facts_records > 0)) {
         fprintf(stderr,
                 "fuzz_semantic_manifest: facts_v1_info.present=%d but FACTS "
-                "records=%u\n",
+                "records=%u. Save this input and replay it to investigate the mismatch.\n",
                 (int)info.present, facts_records);
         __builtin_trap();
     }
     if (info.present && info.complete != (truncated_records == 0)) {
         fprintf(stderr,
                 "fuzz_semantic_manifest: facts_v1_info.complete=%d but "
-                "TRUNCATED records=%u\n",
+                "TRUNCATED records=%u. Save this input and replay it to investigate the mismatch.\n",
                 (int)info.complete, truncated_records);
         __builtin_trap();
     }
     if (info.present && (info.revision < 1 || info.revision > 4)) {
         fprintf(stderr,
                 "fuzz_semantic_manifest: facts_v1_info.revision=%u out of "
-                "range while present\n",
+                "range while present; expected 1 to 4. Save this input for replay.\n",
                 (unsigned)info.revision);
         __builtin_trap();
     }
@@ -180,22 +180,23 @@ static void sm_check_dump(const uint8_t *bytes, size_t len)
 
     if (ok_a != ok_b) {
         fprintf(stderr,
-                "fuzz_semantic_manifest: dump() non-deterministic success "
-                "(%d vs %d)\n",
+                "fuzz_semantic_manifest: dump() returned different success results "
+                "for the same input (%d vs %d). Save this input for replay.\n",
                 (int)ok_a, (int)ok_b);
         __builtin_trap();
     }
     if (ok_a) {
         if (len_a != len_b || (len_a > 0 && memcmp(buf_a, buf_b, len_a) != 0)) {
             fprintf(stderr,
-                    "fuzz_semantic_manifest: dump() non-deterministic output "
-                    "(%zu vs %zu bytes)\n",
+                    "fuzz_semantic_manifest: dump() produced different text "
+                    "for the same input (%zu vs %zu bytes). Save this input for replay.\n",
                     len_a, len_b);
             __builtin_trap();
         }
         if (memchr(buf_a, '\0', len_a) != NULL) {
             fprintf(stderr,
-                    "fuzz_semantic_manifest: dump() emitted a NUL byte\n");
+                    "fuzz_semantic_manifest: dump() emitted a NUL byte in text output. "
+                    "Save this input and check the text escaping during replay.\n");
             __builtin_trap();
         }
     }
@@ -240,8 +241,8 @@ static void sm_rearm_facts(struct vcs_semantic_builder_v1 *b,
     fprintf(stderr,
             "fuzz_semantic_manifest: FINDING: accepted facts header "
             "(max_records=%u max_section_bytes=%llu revision=%u) "
-            "cannot be re-armed by vcs_semantic_builder_v1_enable_"
-            "facts\n",
+            "cannot be reused by vcs_semantic_builder_v1_enable_"
+            "facts. Save this input and compare the builder and decoder limits during replay.\n",
             info->max_records,
             (unsigned long long)info->max_section_bytes,
             (unsigned)info->revision);
