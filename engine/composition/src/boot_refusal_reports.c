@@ -112,8 +112,8 @@ void boot_report_signal_handler_install_failed(void)
 {
     boot_error_report(BOOT_ERROR_FATAL, "BOOT_SIGNAL_HANDLER_INSTALL_FAILED",
                       "prologue.observability",
-                      "signal_handler_install failed; refusing to boot "
-                      "without a crash handler",
+                      "Startup stopped because crash reporting could not be enabled. "
+                      "Try starting Z23 again; if this continues, report this error.",
                       NULL, 0, "call=signal_handler_install rc!=0");
 }
 
@@ -121,7 +121,8 @@ void boot_report_mempool_limits_register_failed(void)
 {
     boot_error_report(BOOT_ERROR_FATAL, "BOOT_MEMPOOL_LIMITS_REGISTER_FAILED",
                       "services.mempool_limits",
-                      "failed to register the mempool limits boot service",
+                      "Startup stopped because the pending-transaction memory limits "
+                      "could not be set up. Try starting Z23 again; if this continues, report this error.",
                       NULL, 0,
                       "call=zcl_service_kernel_register service=mempool_limits");
 }
@@ -130,7 +131,8 @@ void boot_report_mempool_limits_start_failed(void)
 {
     boot_error_report(BOOT_ERROR_FATAL, "BOOT_MEMPOOL_LIMITS_START_FAILED",
                       "services.mempool_limits",
-                      "failed to start required boot services",
+                      "Startup stopped because a required background service could not start. "
+                      "Check the earlier errors for details before trying again.",
                       NULL, 0,
                       "call=zcl_service_kernel_start_all service=mempool_limits");
 }

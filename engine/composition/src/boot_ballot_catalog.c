@@ -68,12 +68,12 @@ bool boot_ballot_catalog_profiles_consistent(
 bool boot_ballot_catalog_consent_profile(const struct chain_research_descriptor *profile)
 {
     if (!profile || !profile->base || !profile->base->strDataDir) {
-        fprintf(stderr, "FATAL: invalid research profile descriptor\n");
+        fprintf(stderr, "FATAL: Startup stopped because the research network profile is incomplete. Check that you are using the intended Z23 build and profile.\n");
         return false;
     }
     if (strcmp(profile->base->strDataDir, "ironwood-research") &&
         strcmp(profile->base->strDataDir, "ironwood-release2")) {
-        fprintf(stderr, "FATAL: unknown research profile identity\n");
+        fprintf(stderr, "FATAL: Startup stopped because this research network profile is not supported. Check that you are using the intended Z23 build and profile.\n");
         return false;
     }
     if (!boot_ballot_catalog_consent_present()) {

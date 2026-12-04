@@ -106,8 +106,8 @@ static bool fetch_parse(const struct json_value *in, struct plugin_fetch_request
     bad = bad || !fetch_peers(json_get(in, "peers"), rq, peers);
     if (bad || !hex || strlen(hex) != 64u || !zcl_hex_decode_lower(hex, rq->root, 32) || !rq->name) {
         fetch_error(result, "PLUGIN_FETCH_ARGUMENT",
-                    "root (64 lowercase hex), name, and optional peers (positive ints), max_bytes, "
-                    "timeout_s, allow_downgrade are required in one input object",
+                    "Provide root (64 lowercase hexadecimal characters) and name in one input object. "
+                    "Optional fields are peers (whole numbers greater than zero), max_bytes, timeout_s, and allow_downgrade.",
                     "pass the missing or malformed argument; see the command's usage");
         return false;
     }
