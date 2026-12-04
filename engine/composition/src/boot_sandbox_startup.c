@@ -169,10 +169,10 @@ struct zcl_result boot_sandbox_enter(const struct app_context *actx, const char 
         boot_error_report(BOOT_ERROR_FATAL,
             "BOOT_SANDBOX_STEADY_REFUSED",
             "sandbox.steady",
-            "sandbox steady refused: no datadir to grant",
+            "Cannot enable the sandbox without a data folder. Set -datadir and try again.",
             NULL, 0,
             "stage=sandbox_no_datadir");
-        return ZCL_ERR(-1, "-sandbox=steady: no datadir to grant");
+        return ZCL_ERR(-1, "-sandbox=steady: no data folder is set; set -datadir and try again");
     }
     char scratch[4][PATH_MAX];
     struct os_sandbox_path_rule rules[3];
@@ -183,8 +183,8 @@ struct zcl_result boot_sandbox_enter(const struct app_context *actx, const char 
     struct zcl_result r = os_sandbox_enter(&prof);
     if (!r.ok) {
         fprintf(stderr,  // obs-ok:sandbox-enter-fatal-precedes-boot-fail
-            "FATAL: -sandbox=steady requested but os_sandbox_enter failed: "
-            "code=%d %s\n", r.code, r.message);
+            "FATAL: could not enable -sandbox=steady; startup stopped: "
+            "code=%d %s. Check sandbox support and data folder permissions before retrying.\n", r.code, r.message);
         return r;
     }
     printf("[boot] sandbox: entered '%s' profile (landlock_abi=%d, %zu fs grants)\n",

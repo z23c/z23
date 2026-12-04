@@ -42,7 +42,7 @@ bool boot_postmortem_start(const char *datadir)
                      "%s/postmortems", datadir);
     if (n < 0 || (size_t)n >= sizeof(g_boot_postmortem_dir)) {
         fprintf(stderr,  // obs-ok:boot-fatal-before-event-context
-                "WARNING: postmortem path too long; crash capsules disabled\n");
+                "WARNING: crash reports are disabled because the folder path is too long; use a shorter data folder path\n");
         g_boot_postmortem_dir[0] = '\0';
         return false;
     }
@@ -52,7 +52,7 @@ bool boot_postmortem_start(const char *datadir)
     seed_tape_t *tape = seed_tape_open(seed, wall);
     if (!tape) {
         fprintf(stderr,  // obs-ok:boot-fatal-before-event-context
-                "WARNING: seed_tape_open failed; crash capsules disabled\n");
+                "WARNING: could not prepare crash report recording; crash reports are disabled for this run\n");
         return false;
     }
     (void)seed_tape_inject(tape, BOOT_POSTMORTEM_EVENT_TYPE,
@@ -62,7 +62,7 @@ bool boot_postmortem_start(const char *datadir)
     int rc = postmortem_install(tape, g_boot_postmortem_dir);
     if (rc != 0) {
         fprintf(stderr,  // obs-ok:boot-fatal-before-event-context
-                "WARNING: postmortem_install failed rc=%d; crash capsules disabled\n",
+                "WARNING: could not enable crash reports (rc=%d); check that the data folder is writable\n",
                 rc);
         seed_tape_close(tape);
         g_boot_postmortem_dir[0] = '\0';
@@ -75,9 +75,9 @@ bool boot_postmortem_start(const char *datadir)
                                               &compressed);
     if (rc != 0) {
         fprintf(stderr,  // obs-ok:boot-fatal-before-event-context
-                "WARNING: postmortem compression failed rc=%d\n", rc);
+                "WARNING: could not compress saved crash reports (rc=%d); check free disk space and folder permissions\n", rc);
     } else if (compressed > 0) {
-        printf("[boot] postmortem compressed %zu capsule(s)\n", compressed);
+        printf("[boot] Compressed %zu saved crash report(s) to save disk space\n", compressed);
     }
 
     size_t pruned = 0;
@@ -88,11 +88,11 @@ bool boot_postmortem_start(const char *datadir)
                                   &pruned);
     if (rc != 0) {
         fprintf(stderr,  // obs-ok:boot-fatal-before-event-context
-                "WARNING: postmortem prune failed rc=%d\n", rc);
+                "WARNING: could not remove old crash reports (rc=%d); check folder permissions\n", rc);
     } else if (pruned > 0) {
-        printf("[boot] postmortem pruned %zu old capsule(s)\n", pruned);
+        printf("[boot] Removed %zu old crash report(s)\n", pruned);
     }
-    printf("[boot] postmortem capsules: %s\n", g_boot_postmortem_dir);
+    printf("[boot] Crash reports will be saved in: %s\n", g_boot_postmortem_dir);
     return true;
 }
 

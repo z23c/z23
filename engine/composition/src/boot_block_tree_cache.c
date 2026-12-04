@@ -84,9 +84,9 @@ bool boot_block_tree_cache_limits_apply_class(enum hw_profile_ram_class cls)
              * default resolved by the helper below (or the engine default
              * on HIGH), so the message must not claim one. */
             fprintf(stderr,
-                    "[boot] block_tree_cache: setenv "
-                    "ZCL_BLOCK_TREE_CACHE_BYTES=%s failed; continuing with "
-                    "the default\n",
+                    "[boot] Could not set the block index cache memory limit "
+                    "ZCL_BLOCK_TREE_CACHE_BYTES=%s; continuing with "
+                    "the default for this computer\n",
                     value);
             return false;
         }
@@ -110,8 +110,8 @@ size_t boot_block_tree_cache_size_for_class(enum hw_profile_ram_class cls)
         if (bbtc_parse_bytes_env(env, &bytes))
             return (size_t)bytes; /* explicit operator env always wins */
         fprintf(stderr,
-                "Warning: block tree cache: unparsable "
-                "ZCL_BLOCK_TREE_CACHE_BYTES=%s; using the class default\n",
+                "Warning: invalid block index cache memory limit "
+                "ZCL_BLOCK_TREE_CACHE_BYTES=%s; enter a whole number of bytes. Using the default for this computer\n",
                 env);
     }
     struct boot_block_tree_cache_limits limits;
