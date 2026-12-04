@@ -1059,9 +1059,26 @@ static int test_rom_format_buffer_bounds(void)
     return failures;
 }
 
-int test_rom_compile_status(void)
+extern int64_t rom_compile_cursor_height_for_test(uint64_t cursor);
+
+static int test_rom_compile_cursor_bounds(void)
 {
     int failures = 0;
+    const uint64_t edge = (uint64_t)INT64_MAX;
+    const uint64_t cursors[] = {0, 1, 42, edge, edge + 1, edge + 2, UINT64_MAX};
+    const int64_t heights[] = {0, 0, 41, INT64_MAX - 1, INT64_MAX,
+                               INT64_MAX, INT64_MAX};
+    for (size_t i = 0; i < sizeof(cursors) / sizeof(cursors[0]); i++) {
+        if (rom_compile_cursor_height_for_test(cursors[i]) != heights[i])
+            failures++;
+    }
+    printf("rom_compile cursor bounds: %s\n", failures ? "FAIL" : "PASS");
+    return failures;
+}
+
+int test_rom_compile_status(void)
+{
+    int failures = test_rom_compile_cursor_bounds();
     failures += test_rom_format_buffer_bounds();
     failures += test_rom_compile_dump_idle_shape();
     failures += test_rom_compile_dump_active_mode();

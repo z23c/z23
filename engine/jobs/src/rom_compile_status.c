@@ -57,6 +57,23 @@ void rom_compile_status_test_reset_rate_sample(void)
 }
 #endif
 
+/* The cursor names the next height. Subtract before narrowing, and saturate
+ * diagnostic heights that cannot be represented by the JSON integer type. */
+static int64_t rcs_cursor_height(uint64_t cursor)
+{
+    if (cursor == 0) return 0;
+    uint64_t height = cursor - 1;
+    return height > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)height;
+}
+
+#ifdef ZCL_TESTING
+int64_t rom_compile_cursor_height_for_test(uint64_t cursor);
+int64_t rom_compile_cursor_height_for_test(uint64_t cursor)
+{
+    return rcs_cursor_height(cursor);
+}
+#endif
+
 static void rcs_sample(int32_t height, double *out_rate_blk_s)
 {
     *out_rate_blk_s = 0.0;
@@ -520,7 +537,7 @@ bool rom_compile_status_dump_state_json(struct json_value *out,
      * ops.debug.producer's identical convention) — the fold's own live
      * cursor, read in-process with no DB round trip. */
     uint64_t cursor = utxo_apply_stage_cursor();
-    int64_t height = cursor > 0 ? (int64_t)cursor - 1 : 0;
+    int64_t height = rcs_cursor_height(cursor);
 
     double percent = 0.0;
     if (target > 0) {
