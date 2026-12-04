@@ -366,9 +366,9 @@ void zcl_native_handle_core_zdir_deregister(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_DATADIR",
                                "normalize", false, false,
-                               "no datadir given and no --datadir default — "
-                               "deregister must read the directory row first "
-                               "to know who owns it", path);
+                               "No data directory was specified. Pass --datadir=<dir> "
+                               "or set the input datadir field so deregister "
+                               "can read the directory row to identify its owner.", path);
         return;
     }
     /* Required, not optional: deregister must read the row to learn who

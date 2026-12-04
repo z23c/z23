@@ -279,7 +279,8 @@ void zcl_native_handle_core_epoch_status(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_DATADIR",
                                "normalize", false, false,
-                               "no datadir given and no --datadir default",
+                               "No data directory was specified. Pass --datadir=<dir> "
+                               "or set the input datadir field.",
                                "core.epoch.status");
         return;
     }
@@ -409,7 +410,8 @@ void zcl_native_handle_core_epoch_anchor(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_DATADIR",
                                "normalize", false, false,
-                               "no datadir given and no --datadir default",
+                               "No data directory was specified. Pass --datadir=<dir> "
+                               "or set the input datadir field.",
                                "core.epoch.anchor");
         return;
     }
