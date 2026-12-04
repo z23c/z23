@@ -257,7 +257,7 @@ struct zcl_result beta6_bs_inband_status(void)
 {
     if (!atomic_load_explicit(&s_ready, memory_order_acquire))
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "the beta6 in-band bootstrap manifest is not cached");
+                       "The beta6 fast-sync file list is not ready for sharing with peers. Prepare the snapshot before enabling sharing.");
     return beta6_bs_status();
 }
 
@@ -265,11 +265,11 @@ struct zcl_result beta6_bs_inband_params_status(void)
 {
     if (!atomic_load_explicit(&s_ready, memory_order_acquire))
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "beta6 in-band seam is not armed");
+                       "Beta6 fast-sync sharing with peers is not enabled. Prepare the snapshot and enable sharing first.");
     if (s_params_dir[0] == '\0')
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "armed without -paramsdir: getbspman is answered "
-                       "with a reject");
+                       "Snapshot sharing is enabled, but parameter requests cannot be served. "
+                       "Set -paramsdir to the folder containing the required parameter files.");
     return ZCL_OK;
 }
 

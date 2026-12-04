@@ -228,7 +228,7 @@ struct zcl_result beta6_bs_collect_files_cancellable(const char *source_dir,
 {
     if (!source_dir || !manifest)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "beta6 bootstrap collect needs a source directory and a manifest");
+                       "To prepare a beta6 fast-sync snapshot, provide a source folder and a manifest to hold its file list.");
     struct zcl_result present = beta6_bs_require_source_paths(source_dir);
     if (!present.ok)
         return present;
@@ -237,7 +237,7 @@ struct zcl_result beta6_bs_collect_files_cancellable(const char *source_dir,
     scan.buffer = zcl_malloc(BETA6_HASH_BUFFER_BYTES, "beta6 bootstrap hash buffer");
     if (!scan.buffer)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "out of memory scanning beta6 bootstrap source: %s", source_dir);
+                       "There is not enough memory to scan the beta6 fast-sync source: %s. Close other applications and try again.", source_dir);
     bool ok = scan_directory(&scan, "");
     free(scan.buffer);
     if (!ok) {
@@ -246,7 +246,7 @@ struct zcl_result beta6_bs_collect_files_cancellable(const char *source_dir,
     }
     if (scan.count == 0) {
         free(scan.files);
-        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "beta6 bootstrap source holds no files: %s",
+        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "No files were found in the beta6 fast-sync source: %s. Choose a folder containing snapshot data.",
                        source_dir);
     }
 

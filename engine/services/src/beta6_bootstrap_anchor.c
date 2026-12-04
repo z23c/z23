@@ -217,11 +217,11 @@ struct zcl_result beta6_bs_require_source_paths(const char *source_dir)
 {
     static const char *const k_required[] = { "blocks", "blocks/index", "chainstate" };
     if (!source_dir || source_dir[0] == '\0')
-        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "beta6 bootstrap source directory is empty");
+        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "Choose a source folder for the beta6 fast-sync snapshot.");
     for (size_t i = 0; i < sizeof(k_required) / sizeof(k_required[0]); i++) {
         if (!dir_exists(source_dir, k_required[i]))
             return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                           "beta6 bootstrap source has no %s/ directory: %s",
+                           "The beta6 fast-sync source is missing %s/: %s. Choose a folder containing blocks/index and chainstate.",
                            k_required[i], source_dir);
     }
     return ZCL_OK;
