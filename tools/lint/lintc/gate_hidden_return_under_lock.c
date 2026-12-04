@@ -352,8 +352,9 @@ static int hrl_report(const struct hrl_walk *w, FILE *out)
     }
     fprintf(out,
             "%s: FAIL -- %d hidden return(s) while a lock is held\n"
-            "FIX: LOG_FAIL, LOG_RETURN and the GUARD_NOT_NULL family return from the\n"
-            "function. Under a lock use LOG_ERROR, unlock, then return explicitly.\n",
+            "FIX: LOG_FAIL, LOG_RETURN and the GUARD_NOT_NULL family exit the function\n"
+            "without releasing the lock, which can leave other callers waiting forever.\n"
+            "Use LOG_ERROR to log the error, release the lock, then return explicitly.\n",
             k_hrl_gate, w->findings);
     return 1;
 }

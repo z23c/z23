@@ -492,23 +492,21 @@ static void fmd_report_fail(const struct fmd_run_ctx *c, const char *mset,
                             const char *cc)
 {
     fprintf(stderr, "%s: FAILED\n\n", k_fmd_gate);
-    fputs("These files call a function this toolchain declares ONLY through "
-          "the\nfortify inline, which glibc enables only when optimisation "
-          "is on:\n\n", stderr);
+    fputs("These files call functions whose declarations are visible only when\n"
+          "glibc's fortify wrappers are enabled by compiler optimisation:\n\n", stderr);
     for (size_t i = 0; i < c->n; i++)
         fprintf(stderr, "  %s calls:%s\n", c->offs[i].path, c->offs[i].hits);
     fprintf(stderr,
             "\nMeasured masked set on CC=\"%s\":%s\n\n"
-            "Each one compiles today by accident of -O2 and is a hard C23 "
-            "error at\n-O0, under -U_FORTIFY_SOURCE, and on any non-glibc "
-            "libc. Fix by adding\nthis BEFORE the file's first #include "
-            "(after them it does nothing --\nfeature-test macros are read "
-            "when <features.h> is first pulled in):\n\n"
+            "An optimised build can hide these missing declarations. Debug builds\n"
+            "(-O0), builds without fortify (-U_FORTIFY_SOURCE), or other C libraries\n"
+            "may reject these calls. Add this guard before the file's first #include\n"
+            "so the headers can read it when they declare the functions:\n\n"
             "    #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)\n"
             "    #define _DEFAULT_SOURCE\n"
             "    #endif\n\n"
-            "The baseline for this gate is empty by design. Add the guard, "
-            "not a row.\n", cc, mset);
+            "Then rerun this check. Keep the baseline empty; fix the declarations\n"
+            "in the listed files rather than adding baseline exceptions.\n", cc, mset);
 }
 
 static int fmd_scan_none(const struct fmd_meas *m, int floor)

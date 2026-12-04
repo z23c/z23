@@ -498,7 +498,8 @@ static int shl_report_violations(struct shl_violset *vs)
     fprintf(stderr, "[%s] FAIL — shell host-assumption debt changed:\n", k_gate);
     for (int i = 0; i < vs->n; i++)
         fprintf(stderr, "  %s\n", vs->v[i]);
-    fprintf(stderr, "Fix the command with a portable helper/fallback, then shrink with:\n");
+    fprintf(stderr, "Update the listed commands to use a helper or fallback that works\n"
+                    "on supported hosts. Once fixed, remove resolved baseline entries with:\n");
     fprintf(stderr, "  ZCL_LINT_MODE=UPDATE ./build/bin/z23-lint check-shell-host-assumptions\n");
     return 1;
 }
