@@ -1,9 +1,10 @@
 <!-- Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. -->
 
-# Getting started with Z23
+# Getting started with Z23 — Your Personal Compute Network
 
-Build the node, run it in the foreground, then check its progress from another
-terminal. Z23 is pre-v1; see [public-node acceptance](../quality/MVP.md) for
+Start your Personal Compute Network with Z23 by building and running a
+ZClassic full node. Run it in the foreground and check its progress from
+another terminal. Z23 is pre-v1. See [public-node acceptance](../quality/MVP.md) for
 qualification criteria and limits. Keep a second mainnet node available.
 
 ## Build
@@ -85,6 +86,19 @@ LaunchAgents, service paths, installation and rollback.
 
 Use [the service migration procedure](NODE_SERVICE.md#migrating-from-the-pre-rename-zclassic23service-unit).
 The old and new units share a datadir and ports; never run both.
+
+## Connect more devices
+
+After you've run your node, start building your Personal Compute Network.
+Follow the [joining guide](../agent/FLEET_JOIN.md) to invite a device from
+your manager, join on the new machine, and admit its record. Follow the
+[fleet operator guide](../agent/FLEET.md) for pairing and supported routes.
+Membership grants no remote execution, consensus, or wallet authority.
+For builds and tests on authorized peers, follow the
+[development compute walkthrough](../agent/FLEET_GUIDE.md#7-share-development-compute-with-any-ai-client).
+
+<!-- claim: symbol-present fleet.join engine/composition/commands/fleet_enrol.def # machine enrolment -->
+<!-- claim: symbol-present dev.fleet.job engine/composition/commands/dev.def # authorized development jobs -->
 
 ## Run in development
 

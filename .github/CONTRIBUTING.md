@@ -7,9 +7,10 @@ Build the CLI below before using it to find area rules and focused tests.
 
 ## What Z23 is
 
-Z23 is one self-contained C23 program: a ZClassic full node plus a commons for
-reusing, building and verifying C23 software on your own machine. The goal is
-software made for you, not imposed on you. Prefer deletion, reuse and
+Z23 is building Your Personal Compute Network to put the idle CPU on devices
+you control to work. The self-contained C23 program includes a ZClassic full
+node and a commons for reusing, building and verifying C23 software. The goal
+is software made for you, not imposed on you. Prefer deletion, reuse and
 composition over new abstractions. The product is described in
 [`README.md`](../README.md).
 

@@ -12,18 +12,25 @@ Commands: `discover.wiki`, `lab.run`, `lab.test`, `code.kpi`
 ## The mission
 
 *Own your money. Command your machines. Build your world. Then share the
-fire.* Each line of that names something Z23 already has, one number that
-tracks it, and the gap that comes next. The intelligence in every line is
-whichever AI the owner directs; no line depends on one vendor.
+fire.* **Your Personal Compute Network** brings those four pillars together.
+Connect the devices you own, put spare CPU to work on parallel builds, tests,
+and AI runs, and keep your code, data, and decisions under your control. The
+owner chooses which AI to use. Each pillar has a way to measure progress and
+a gap to close.
 
 | Line | What it is in Z23 | Number to watch | Next gap |
 |---|---|---|---|
-| Own your money | The full node and its shielded wallet. Consensus, custody and node health always come first. | `z23 milestone`: MVP criteria met, out of 8 | The criteria still open in [MVP.md](../quality/MVP.md) |
-| Command your machines | The three verbs below (wiki, lab, card), driven by any AI through one command registry | Engines `z23-engine-unit --list` can drive | Rows for Astra and Kimi, so every AI the owner uses can take a card |
-| Build your world | [One file is the unit](#one-file-is-the-unit): lab file, plugin, Commons package, reproduced result | Lab files promoted to signed plugins with `lab.promote` | Not counted yet: count promotions, and reproductions on another node |
-| Share the fire | A front door for newcomers, starter cards drawn from the lab's own backlog, a leaderboard read from history, receipts shared between labs | Commits that credit an outside contributor with a `Contributed by` line | The front door, the starter cards and the leaderboard as `lab` commands |
+| Own your money | Verify ZClassic with your own full node and keep custody through its shielded wallet. Consensus, custody and node health always come first. | `z23 milestone`: MVP criteria met, out of 8 | Qualify all [MVP criteria](../quality/MVP.md), including the sustained soak and exact parity |
+| Command your machines | Pair and join devices, read their live vitals, and direct development jobs to authorized peers. The three verbs below give AI clients one command registry. | [Fleet scorecard](../work/FLEET_SCORECARD.md) and engines `z23-engine-unit --list` can drive | Qualify automatic CPU balancing across device classes, including Mac, Windows, and phone parity. Add Astra and Kimi rows. |
+| Build your world | Use idle compute for parallel build and test jobs. [One file is the unit](#one-file-is-the-unit) from lab file to plugin, Commons package, and reproduced result. | Lab files promoted to signed plugins with `lab.promote` | Count promotions and reproductions on another node. Extend pooled compute to AI runs. |
+| Share the fire | Share apps and receipts peer to peer. Give newcomers a first app and starter cards drawn from the lab's own backlog. | Commits that credit an outside contributor with a `Contributed by` line | Qualify an independent app journey and deliver the starter cards and history-based leaderboard as `lab` commands |
 
 <!-- claim: symbol-present lab.promote engine/composition/commands/lab.def # live lab-to-plugin leaf -->
+<!-- claim: symbol-present fleet.join engine/composition/commands/fleet_enrol.def # add a machine to the fleet -->
+<!-- claim: symbol-present ops.mesh.pair.plan engine/composition/commands/ops.def # machine pairing -->
+<!-- claim: symbol-present fleet.vitals.table engine/composition/commands/fleet.def # live machine vitals -->
+<!-- claim: symbol-present dev.fleet.job engine/composition/commands/dev.def # development jobs on authorized peers -->
+<!-- claim: symbol-present zcl_native_handle_app_publish tools/command/native_app_publish_command.c # peer-to-peer app publication -->
 
 ## The 1000x Killer-App Vision
 

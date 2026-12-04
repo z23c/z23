@@ -2,8 +2,11 @@
 
 # Fleet operator guide
 
-This is the single operator page for a Z23 fleet: which machines belong to
-it, how to add one, how to reach one, and how to read its health. Agent and
+A Z23 fleet is the group of devices in **Your Personal Compute Network**.
+The goal is to connect your PC, Mac, laptop, server, mini PC, and phone under
+your own control. Use this guide to add a supported machine, reach it, and
+read its health. Automatic CPU balancing and parity across device classes
+are still in qualification. Agent and
 coordinator policy (storage admission, task ownership, cost accounting) is in
 [`work/AGENT_FLEET.md`](../work/AGENT_FLEET.md). Priorities are in
 [`work/FLEET_SCORECARD.md`](../work/FLEET_SCORECARD.md).

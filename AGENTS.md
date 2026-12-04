@@ -4,7 +4,7 @@
 
 Shared by every coding agent (Claude Code, Codex, others). `CLAUDE.md` imports this file.
 
-Z23 is a public ZClassic full node in one self-contained C23 binary. It validates the chain bit-for-bit like `zclassicd`, joins P2P, holds transparent and shielded wallet state, and can serve over embedded Tor.
+Z23 is building Your Personal Compute Network to pool and balance CPU across devices you control. It includes a public ZClassic full node in one self-contained C23 binary. The node validates the chain bit-for-bit like `zclassicd`, joins P2P, holds transparent and shielded wallet state, and can serve over embedded Tor.
 An optional C23 Commons publishes, fetches, builds, reproduces and serves content-addressed packages without a central registry.
 North Star: a self-reproducing, zero-dependency C23 software organism uniting
 sovereign shielded money, P2P AI-driven software production and reproduction,

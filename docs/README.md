@@ -2,8 +2,11 @@
 
 # Z23 documentation map
 
-Choose a task below, then read its guide. For a product overview, start at the
-[project README](../README.md).
+Z23 is your Personal Compute Network. Start by connecting machines you
+control and using their idle CPU for parallel development jobs. You can
+also share apps, run the C23 lab, or verify the chain with your own ZClassic
+full node. See the [project README](../README.md) for what's available in
+pre-v1 and what's still being built.
 
 <a id="for-volunteers"></a>
 
@@ -11,9 +14,12 @@ Choose a task below, then read its guide. For a product overview, start at the
 
 | I want to… | Read |
 |---|---|
+| Connect another device | [Join a fleet](agent/FLEET_JOIN.md) and [check pairing and vitals](agent/FLEET.md) |
+| Pool compute for builds and tests | [Share development compute with your AI client](agent/FLEET_GUIDE.md#7-share-development-compute-with-any-ai-client) |
+| Try, change or share an app | [Install for apps](node/INSTALL_APPS.md), then [the app guide](commons/PLUGIN_APPS.md#try-change-and-share-an-app) |
+| Run a one-file C23 experiment | [C23 lab](dev/LAB.md) |
 | Build and run a node | [Getting started](node/GETTING_STARTED.md) |
 | Diagnose a node problem | [Operator runbook](RUNBOOK.md) or [sync guide](node/SYNC.md) |
-| Try, change or share an app | [Install for apps](node/INSTALL_APPS.md), then [the app guide](commons/PLUGIN_APPS.md#try-change-and-share-an-app) |
 | Publish or reproduce a C23 package | [Commons quickstart](commons/C23_COMMONS_QUICKSTART.md) |
 | Contribute a change | [Contributing](../.github/CONTRIBUTING.md) |
 | Understand the node | [How the node works](node/HOW_THE_NODE_WORKS.md) |

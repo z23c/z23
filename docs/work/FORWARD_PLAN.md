@@ -5,6 +5,10 @@
 Protect consensus, wallet custody and public-node health first. Select work from
 [Now](#now) and claim it in the native task registry.
 
+**Your Personal Compute Network** is the product direction. Pool and balance
+CPU across the devices you own so idle machines can run parallel builds,
+tests, and AI jobs. Keep your code, data, and control.
+
 The [agent contract](../../AGENTS.md) defines authority. Platform v1 requires
 all [public-node criteria](../quality/MVP.md) and the
 [release demonstration](#acceptance-and-performance). Spending requires owner
@@ -34,10 +38,12 @@ the before-and-after measurement when changing development tools.
 
 ## Current mission
 
-Make Z23 the program described in the [North Star](../../README.md#north-star):
-it verifies the money, the software, the peers and the agents, and it is
-developed, released and deployed with its own commands. Work is chosen in
-this order:
+Build **Your Personal Compute Network** so an owner can connect a PC, Mac,
+laptop, server, mini PC, or phone and use spare CPU wherever it is available.
+The target is faster feedback through parallel builds, tests, and AI runs.
+The mission also calls for Z23 to verify the money, software, peers, and
+agents, and to use its own commands for development, release, and deployment.
+See the [North Star](../../README.md#north-star). Work is chosen in this order:
 
 1. **Money (P0).** Canonical nodes run the latest landed build, agree with
    `zclassicd` on tip and block hash, and carry no unexplained blocker.
@@ -51,8 +57,17 @@ this order:
 4. **A stranger's first hour.** From a fresh clone to a verified node and a
    first lab result in minutes; then one useful application built as a
    one-file plugin and reproduced on a second node.
-5. **Your own fleet.** Joining, updating, shell access, the wiki and
-   telemetry work for any owner's machines, not only the maintainers'.
+5. **Your Personal Compute Network.** Make joining, updating, shell access,
+   the wiki, and telemetry usable on any owner's machines. Build on existing
+   pairing, live vitals, the `zcc` compile cache shared by local builds, and
+   distributed build and verification queues. Qualify automatic CPU balancing
+   and Mac, Windows, and phone parity. Keep the owner's authority over which
+   machines accept work and which code and data they receive.
+
+   <!-- claim: symbol-present ops.mesh.pair.plan engine/composition/commands/ops.def # machine pairing -->
+   <!-- claim: symbol-present fleet.vitals.table engine/composition/commands/fleet.def # live machine vitals -->
+   <!-- claim: file-present tools/zcc.c # in-tree compile cache -->
+   <!-- claim: symbol-present dev.fleet.job engine/composition/commands/dev.def # fleet development jobs -->
 
 The app-to-plugin plan for item 4 is [`PLUGIN_APPS.md`](../commons/PLUGIN_APPS.md).
 
