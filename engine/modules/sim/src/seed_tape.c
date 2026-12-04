@@ -268,6 +268,17 @@ static int append_action(seed_tape_t *t, struct tape_action *a)
     return 0;
 }
 
+/* Check before addition, both for recording and for untrusted replay data. */
+static int tape_advance_status(int64_t wall_start, int64_t elapsed,
+                               int64_t delta)
+{
+    if (delta < 0) return -EINVAL;
+    if (delta > INT64_MAX - elapsed) return -EOVERFLOW;
+    int64_t seconds = (elapsed + delta) / 1000000LL;
+    if (wall_start > INT64_MAX - seconds) return -EOVERFLOW;
+    return 0;
+}
+
 int seed_tape_advance(seed_tape_t *tape, int64_t microseconds)
 {
     if (!tape) return -EINVAL;
@@ -277,6 +288,13 @@ int seed_tape_advance(seed_tape_t *tape, int64_t microseconds)
             "[sim.seed_tape] %s: negative delta=%lld rejected\n",
             __func__, (long long)microseconds);
         return -EINVAL;
+    }
+    int status = tape_advance_status(tape->wall_unix_start,
+        atomic_load_explicit(&tape->mono_us, memory_order_relaxed),
+        microseconds);
+    if (status != 0) {
+        fprintf(stderr, "[sim.seed_tape] %s: clock overflow rejected\n", __func__);
+        return status;
     }
 
     struct tape_action *a = (struct tape_action *)zcl_malloc(sizeof(*a), "tape.action");
@@ -626,6 +644,20 @@ static int tape_read_inject_record(seed_tape_t *t, const uint8_t *buf,
     return 0;
 }
 
+static int tape_read_advance_record(seed_tape_t *t, const uint8_t *buf,
+                                    size_t fsize, size_t *off,
+                                    struct tape_action *a, int64_t *elapsed)
+{
+    if (*off + 8 > fsize - 4) return -1;
+    a->delta_us = get_i64_le(buf + *off);
+    if (tape_advance_status(t->wall_unix_start, *elapsed, a->delta_us) != 0)
+        return -1;
+    *elapsed += a->delta_us;
+    *off += 8;
+    t->advance_count++;
+    return 0;
+}
+
 /* Rebuild the action list from the n records at off; returns 0, or -1
  * after closing the tape (stderr messages keep seed_tape_load_from_memory's
  * name). */
@@ -633,6 +665,7 @@ static int tape_read_action_records(seed_tape_t *t, const uint8_t *buf,
                                     size_t fsize, uint64_t n, size_t off,
                                     const char *fn)
 {
+    int64_t elapsed = 0;
     /* Reconstruct the action list. Track stat counters so introspection
      * matches what was recorded. */
     for (uint64_t i = 0; i < n; i++) {
@@ -653,17 +686,14 @@ static int tape_read_action_records(seed_tape_t *t, const uint8_t *buf,
         a->kind = kind;
 
         if (kind == TAPE_ACTION_ADVANCE) {
-            if (off + 8 > fsize - 4) {
+            if (tape_read_advance_record(t, buf, fsize, &off, a, &elapsed) != 0) {
                 free(a);
                 seed_tape_close(t);
                 fprintf(stderr,
-                    "[sim.seed_tape] %s: truncated ADVANCE\n",
+                    "[sim.seed_tape] %s: truncated or invalid ADVANCE\n",
                     fn);
                 return -1;
             }
-            a->delta_us = get_i64_le(buf + off);
-            off += 8;
-            t->advance_count++;
         } else if (kind == TAPE_ACTION_INJECT) {
             if (tape_read_inject_record(t, buf, fsize, &off, a, fn) != 0)
                 return -1;

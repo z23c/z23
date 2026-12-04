@@ -450,10 +450,83 @@ static int seed_tape_case_memory_codec_roundtrip(void)
     return failures;
 }
 
+static void seed_tape_case_reseal(uint8_t *buf, size_t len)
+{
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < len - 4; i++) {
+        crc ^= buf[i];
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ (0x82f63b78u & (0u - (crc & 1u)));
+    }
+    crc ^= UINT32_MAX;
+    for (int i = 0; i < 4; i++) buf[len - 4 + (size_t)i] = (uint8_t)(crc >> (8 * i));
+}
+
+static int seed_tape_case_clock_bounds(void)
+{
+    int failures = 0;
+    seed_tape_t *t = seed_tape_open(1, INT64_MAX);
+    TAPE_CHECK("wall boundary tape opens", t != NULL);
+    if (!t) return failures;
+    TAPE_CHECK("subsecond at wall limit accepted", seed_tape_advance(t, 999999) == 0);
+    TAPE_CHECK("wall overflow rejected", seed_tape_advance(t, 1) == -EOVERFLOW);
+    TAPE_CHECK("rejected advance leaves count unchanged", seed_tape_clock_advance_count(t) == 1);
+    seed_tape_close(t);
+
+    t = seed_tape_open(1, INT64_MIN);
+    TAPE_CHECK("elapsed boundary tape opens", t != NULL);
+    if (!t) return failures;
+    TAPE_CHECK("maximum elapsed accepted", seed_tape_advance(t, INT64_MAX) == 0);
+    TAPE_CHECK("elapsed overflow rejected", seed_tape_advance(t, 1) == -EOVERFLOW);
+    TAPE_CHECK("zero advance at limit accepted", seed_tape_advance(t, 0) == 0);
+    TAPE_CHECK("only accepted advances counted", seed_tape_clock_advance_count(t) == 2);
+    seed_tape_close(t);
+    return failures;
+}
+
+static int seed_tape_case_replay_clock_bounds(void)
+{
+    int failures = 0;
+    uint8_t buf[128];
+    size_t len = 0;
+    seed_tape_t *t = seed_tape_open(1, INT64_MAX);
+    TAPE_CHECK("replay boundary tape opens", t != NULL);
+    if (!t) return failures;
+    int rc = seed_tape_advance(t, 999999);
+    if (rc == 0) rc = seed_tape_advance(t, 0);
+    if (rc == 0) rc = seed_tape_save_to_memory(t, buf, sizeof(buf), &len);
+    seed_tape_close(t);
+    TAPE_CHECK("boundary fixture encoded", rc == 0 && len == 94);
+    if (rc != 0 || len != 94) return failures;
+    seed_tape_t *rep = seed_tape_load_from_memory(buf, len);
+    TAPE_CHECK("valid boundary replay loads", rep != NULL);
+    seed_tape_close(rep);
+    /* First delta starts at byte 73; second delta at byte 82. */
+    buf[82] = 1;
+    seed_tape_case_reseal(buf, len);
+    rep = seed_tape_load_from_memory(buf, len);
+    TAPE_CHECK("CRC-valid wall overflow replay rejected", rep == NULL);
+    seed_tape_close(rep);
+    memset(buf + 24, 0, 8);
+    memset(buf + 73, 0xff, 8);
+    seed_tape_case_reseal(buf, len);
+    rep = seed_tape_load_from_memory(buf, len);
+    TAPE_CHECK("CRC-valid negative replay delta rejected", rep == NULL);
+    seed_tape_close(rep);
+    buf[80] = 0x7f;
+    seed_tape_case_reseal(buf, len);
+    rep = seed_tape_load_from_memory(buf, len);
+    TAPE_CHECK("CRC-valid cumulative overflow replay rejected", rep == NULL);
+    seed_tape_close(rep);
+    return failures;
+}
+
 int test_seed_tape(void)
 {
     printf("\n=== seed_tape tests ===\n");
     int failures = 0;
+    failures += seed_tape_case_clock_bounds();
+    failures += seed_tape_case_replay_clock_bounds();
 
     /* ── 1. open_close_clean ──────────────────────────────────── */
     failures += seed_tape_case_open_close_clean();
