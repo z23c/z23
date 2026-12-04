@@ -39,28 +39,29 @@ static bool wk_page_target(const struct zcl_command_request *request,
     size_t off = 0;
     const char *page = json_get_str(json_get(request->input, "page"));
     if (!page || !wk_rel_normalize(page, rel, WK_REL_MAX + 1)) {
-        wk_fail(reply, "BAD_PAGE", "page must be a relative .md path inside "
-                "docs/, or a source file under code/, without . or .. "
-                "segments", "page");
+        wk_fail(reply, "BAD_PAGE", "Choose a .md path relative to docs/, or "
+                "a source path starting with code/. Leave out . and .. "
+                "path segments.", "page");
         return false;
     }
     const struct wk_docs *root = wk_page_root(request, docs, rel, &code, &off);
     if (!root) {
-        wk_fail(reply, "CODE_UNAVAILABLE", "no source tree found beside "
-                "docs/; the codedir input names it", "codedir");
+        wk_fail(reply, "CODE_UNAVAILABLE", "The source tree could not be found "
+                "beside docs/. Set codedir to the source checkout to read code files.",
+                "codedir");
         return false;
     }
     if (!wk_page_name_ok(rel, root->code)) {
-        wk_fail(reply, "BAD_PAGE", "page must be a .md file under docs/ or a "
-                ".c, .h, .def, .sh or .md file under code/", "page");
+        wk_fail(reply, "BAD_PAGE", "Choose a .md file under docs/, or a "
+                ".c, .h, .def, .sh or .md file under code/.", "page");
         return false;
     }
     enum wk_status st = wk_resolve(root, rel + off, real, WK_PATH_MAX);
     if (wk_fail_path(reply, st, root->code, "page"))
         return false;
     if (st != WK_OK || !wk_is_file(real)) {
-        wk_fail(reply, "UNKNOWN_PAGE", "no such page; list a topic with "
-                "discover.wiki", rel);
+        wk_fail(reply, "UNKNOWN_PAGE", "This page could not be found. "
+                "Use discover.wiki to list pages, then copy a listed path.", rel);
         return false;
     }
     return true;
@@ -136,13 +137,15 @@ void zcl_native_handle_discover_read(const struct zcl_command_request *request,
         !wk_page_target(request, &docs, rel, real, reply))
         return;
     if (!wk_bounds(request, &offset, &bytes)) {
-        wk_fail(reply, "BAD_RANGE", "offset must be >= 0 and bytes "
-                     "1..16384", "offset,bytes");
+        wk_fail(reply, "BAD_RANGE", "Use an offset of 0 or greater and a bytes "
+                     "value from 1 to 16384. Use offset=0 to start reading.",
+                     "offset,bytes");
         return;
     }
     if (!wk_render(reply, rel, real, offset, bytes))
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "READ_FAILED",
                                "read", true, false,
-                               "page could not be read", rel);
+                               "The page could not be read. Check that the file "
+                               "is readable, then try again.", rel);
 }

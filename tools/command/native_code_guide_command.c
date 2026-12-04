@@ -58,7 +58,8 @@ void zcl_native_handle_code_guide(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID,
                                "BAD_CODE_GUIDE_INPUT", "validate", false,
-                               false, "code guide input must be an object",
+                               false, "Provide code guide input as a JSON object; "
+                               "use {} to see the getting-started guide.",
                                "code.guide");
         return;
     }
@@ -72,7 +73,8 @@ void zcl_native_handle_code_guide(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODE_GUIDE_OUTPUT",
                                "render", false, false,
-                               "the develop guide could not be rendered",
+                               "The development guide could not be prepared. "
+                               "Try again; if this continues, read docs/dev/DEVELOPING.md.",
                                "code.guide");
     }
 }

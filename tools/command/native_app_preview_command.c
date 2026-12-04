@@ -59,7 +59,7 @@ static void preview_complete(struct zcl_command_reply *reply,
                              enum app_preview_publication result)
 {
     const char *code = "OUTPUT_REFUSED";
-    const char *message = "Could not publish a new PNG in the private output directory.";
+    const char *message = "The preview PNG could not be saved. Choose a new filename in a private output directory you can write to.";
     bool mutated = false;
 
     switch (result) {
@@ -71,12 +71,12 @@ static void preview_complete(struct zcl_command_reply *reply,
         return;
     case APP_PREVIEW_CLEANUP_FAILED:
         code = "CLEANUP_FAILED";
-        message = "Could not prove retirement of the preview staging file.";
+        message = "The preview staging file may still exist. Inspect the output directory and staging file before retrying.";
         mutated = true;
         break;
     case APP_PREVIEW_OUTCOME_UNKNOWN:
         code = "OUTPUT_UNKNOWN";
-        message = "Inspect the destination and staging entry before retrying.";
+        message = "The preview save result is unknown. Inspect the destination and staging file before retrying.";
         mutated = true;
         break;
     case APP_PREVIEW_REFUSED:
@@ -98,7 +98,7 @@ void zcl_native_handle_app_preview(const struct zcl_command_request *req,
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
             "BAD_INPUT", "preview", false, false,
-            "Use target=demo, a new output path, and integer dimensions 1..2048.",
+            "Use target=demo and out with a new PNG path. Optional width and height must be integers from 1 to 2048; omit them for 640 by 400.",
             "app.run.preview");
         return;
     }
@@ -108,7 +108,7 @@ void zcl_native_handle_app_preview(const struct zcl_command_request *req,
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
             "RENDER_FAILED", "preview", false, false,
-            "Could not allocate or encode the preview frame.", "app.run.preview");
+            "The preview image could not be created. Try smaller width and height values.", "app.run.preview");
         return;
     }
 
@@ -119,7 +119,7 @@ void zcl_native_handle_app_preview(const struct zcl_command_request *req,
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
             "REPLY_FAILED", "preview", false, false,
-            "Could not prepare the preview reply within its budget.",
+            "The preview reply could not be prepared. Try again with a larger reply budget if you set one.",
             "app.run.preview");
     } else {
         preview_complete(reply, &data, app_preview_publish(in.path, &frame));
