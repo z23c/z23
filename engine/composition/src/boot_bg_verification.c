@@ -39,13 +39,13 @@ bool boot_bg_validation_start(void *ctx)
     bg_validation_authority_set_checkpoint_probe(
         sovereignty_checkpoint_install_locked);
     if (svc->app_ctx->no_bg_validation) {
-        printf("[bg-valid] Disabled via -nobgvalidation\n");
+        printf("[bg-valid] Background block checks are off; remove -nobgvalidation to enable them\n");
         return true;
     }
     if (bg_validation_start(&svc->bg_validation)) {
-        printf("[bg-valid] Started background full validation\n");
+        printf("[bg-valid] Checking stored blocks in the background; you can keep using Z23\n");
     } else {
-        printf("[bg-valid] Deferred - already complete or chain not ready\n");
+        printf("[bg-valid] Could not start background block checks; check earlier startup messages for details\n");
     }
     return true;
 }
@@ -73,15 +73,15 @@ bool boot_bg_hash_verify_start(void *ctx)
     bg_hash_verify_init(&svc->bg_hash_verify, svc->state, svc->node_db,
                         net_dir[0] ? net_dir : svc->datadir, svc->params);
     if (svc->app_ctx->no_bg_validation) {
-        printf("[bg-hash] Disabled via -nobgvalidation\n");
+        printf("[bg-hash] Background block hash checks are off; remove -nobgvalidation to enable them\n");
         return true;
     }
     {
         struct zcl_result r = bg_hash_verify_start(&svc->bg_hash_verify);
         if (r.ok) {
-            printf("[bg-hash] Started background hash verification\n");
+            printf("[bg-hash] Checking stored block hashes in the background; you can keep using Z23\n");
         } else {
-            printf("[bg-hash] Deferred - already complete or chain not ready (%s)\n",
+            printf("[bg-hash] Could not start background block hash checks (%s); check earlier startup messages for details\n",
                    r.message);
         }
     }

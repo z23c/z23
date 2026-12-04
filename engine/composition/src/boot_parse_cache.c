@@ -72,8 +72,8 @@ static bool boot_parse_cache_set_default(const char *name, int64_t bytes)
          * with the engine default standing, so the message must not claim
          * a boot refusal that the service kernel will not perform. */
         fprintf(stderr,
-                "[boot] parse_cache: setenv %s=%s failed; continuing with "
-                "engine default\n",
+                "[boot] parse_cache: could not set %s=%s; startup will continue with "
+                "the default block-reading cache size\n",
                 name, value);
         return false;
     }
@@ -135,7 +135,7 @@ bool boot_start_parse_cache_service(struct boot_svc_ctx *svc)
     if (!svc || !zcl_service_kernel_register(&svc->service_kernel,
                                              &parse_cache_spec)) {
         fprintf(stderr,
-                "[boot] parse_cache: service registration failed\n");
+                "[boot] parse_cache: could not set up the block-reading cache size; check earlier startup messages for details\n");
         return boot_step_fail("parse_cache_service");
     }
     return true;

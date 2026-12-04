@@ -25,7 +25,7 @@ void worker_on_stall(struct liveness_contract *c)
         ? supervisor_stall_reason_name(
               (enum supervisor_stall_reason)atomic_load(&c->stall_reason))
         : "unknown";
-    LOG_WARN("boot", "[supervisor] %s stall reason=%s", name, reason);
+    LOG_WARN("boot", "[supervisor] Background task %s has stopped reporting progress (reason=%s); monitoring will continue", name, reason);
     event_emitf(EV_RECOVERY_ACTION, 0,
                 "action=worker-stall worker=%s reason=%s", name, reason);
     /* Raise a TRANSIENT typed blocker for the stalled worker. Worker stalls are
@@ -73,7 +73,7 @@ void boot_register_worker_supervisor(
     supervisor_child_id id =
         supervisor_register_in_domain(*domain_slot, contract);
     if (id == SUPERVISOR_INVALID_ID) {
-        LOG_WARN("boot", "[supervisor] register failed for %s", name);
+        LOG_WARN("boot", "[supervisor] Could not enable progress monitoring for background task %s; check earlier startup messages for details", name);
         return;
     }
     atomic_store(slot, id);
