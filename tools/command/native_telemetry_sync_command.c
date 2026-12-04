@@ -566,7 +566,7 @@ static void tls_encode_failed(struct zcl_command_reply *reply,
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                            ZCL_COMMAND_EXIT_INTERNAL, "REPLY_BUILD_FAILED",
                            "execute", false, false,
-                           "ran out of memory building the reply document",
+                           "There was not enough memory to prepare the sync details. Try again.",
                            what);
 }
 

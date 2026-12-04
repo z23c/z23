@@ -169,11 +169,11 @@ static bool twc_push_sampler(struct json_value *out, bool supervised,
      * that process's own, minted this call. Inside the node the supervised
      * child owns the ring and a poll only reads it. */
     ok &= json_push_kv_str(&o, "scope",
-                           supervised ? "the supervised sampler in this node "
-                                        "process owns this feed"
-                                      : "no supervised sampler in this "
-                                        "process: this poll sampled once and "
-                                        "the feed is process-local");
+                           supervised ? "This node collects updates in the background "
+                                        "for this feed."
+                                      : "This process has no background sampler. "
+                                        "This check took one sample; its feed "
+                                        "covers only this process.");
     ok &= json_push_kv(out, "sampler", &o);
     json_free(&o);
     return ok;

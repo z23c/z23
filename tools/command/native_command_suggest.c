@@ -291,11 +291,11 @@ static bool uc_build_next(struct json_value *next, const struct uc_ctx *c,
 {
     bool ok = true;
     for (size_t i = 0; ok && i < n; i++)
-        ok = uc_push_next(next, picks[i].path, NULL, NULL, "nearest command");
+        ok = uc_push_next(next, picks[i].path, NULL, NULL, "Try this similar command.");
     if (ok && risky->path)
         ok = uc_push_next(next, "discover.describe", "path", risky->path,
-                          "similar command changes state; read its contract "
-                          "before running it");
+                          "This similar command can make changes. Review what "
+                          "it does before running it.");
     if (ok && query && query[0])
         ok = uc_push_next(next, "discover.search", "query", query,
                           "search for the intended command");
