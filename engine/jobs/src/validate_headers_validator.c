@@ -452,7 +452,7 @@ static bool validate_from_source(header_source_fn fn,
 
     struct block_header h;
     if (!fn(bi, &h, out_reason, out_reason_size))
-        return false;
+        return false;  // raw-return-ok:expected-source-miss-reason-in-out_reason
 
     if (!header_hash_matches_index(&h, bi)) {
         if (had_hash_mismatch)

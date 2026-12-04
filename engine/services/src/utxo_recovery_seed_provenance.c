@@ -75,10 +75,20 @@ bool utxo_recovery_read_cold_import_seed(struct node_db *ndb,
 {
     if (!ndb || !out_height || !out_hash)
         return false;
+    /* A failed read is an error worth a line. An absent key is the normal
+     * state of every datadir that never cold-imported, so it stays quiet.
+     * No sqlite3_errmsg here: a closed handle still carries its old db
+     * pointer (node_db_close), and that must not be dereferenced. */
     int64_t h = 0;
-    if (!node_db_state_get_int(ndb, "cold_import_seed_anchor_height", &h))
-        return false;
-    if (h <= 0 || h > INT32_MAX)
+    size_t h_len = 0;
+    bool present = false;
+    if (!node_db_state_read(ndb, "cold_import_seed_anchor_height", &h,
+                            sizeof h, &h_len, &present))
+        LOG_FAIL("utxo_recovery",
+                 "cold-import seed anchor height could not be read: node.db "
+                 "is closed or unreadable; treating this datadir as having "
+                 "no seed");
+    if (!present || h_len != sizeof h || h <= 0 || h > INT32_MAX)
         return false;
     size_t hn = 0;
     if (!node_db_state_get(ndb, "cold_import_seed_anchor_hash",

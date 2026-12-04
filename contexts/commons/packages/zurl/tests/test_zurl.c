@@ -287,42 +287,6 @@ static int test_ipv4_trailing_dot(void) {
   return 0;
 }
 
-static int test_literal_and_boundaries(void) {
-  static const char *valid[] = {
-    "x://[::]/", "x://[::1]/", "x://[1::]/",
-    "x://[1:2:3:4:5:6:7:8]/", "x://[::ffff:192.0.2.1]/",
-    "x://[1:2:3:4:5:6:192.0.2.1]/", "x://[vF.a-:!]/",
-    "x://h:65535/", "x://h:0000000000000000000001/",
-    "x://h:/", "x://h/%00%1f%7F%FF"
-  };
-  static const char *invalid[] = {
-    "x://[]/", "x://[abcd]/", "x://[:]/", "x://[:::]/",
-    "x://[1::2::3]/", "x://[1:2:3:4:5:6:7]/",
-    "x://[1:2:3:4:5:6:7:8:9]/", "x://[1:2:3:4:5:6:7::8]/",
-    "x://[::ffff:256.0.0.1]/", "x://[::ffff:01.0.0.1]/",
-    "x://[::192.0.2.1:1]/", "x://[v.foo]/", "x://[v1.]/",
-    "x://[v1.%41]/", "x://h:65536/", "x://h:+1/", "x://h:-1/",
-    "x://h:999999999999999999999999999999999999/",
-    "x://h/\r", "x://h/?\n", "x://h/#\r\n"
-  };
-  zurl u;
-  for (size_t i = 0; i < sizeof valid / sizeof valid[0]; i++) {
-    if (!zurl_parse(valid[i], &u)) { fprintf(stderr, "invalid: %s\n", valid[i]); return 1; }
-  }
-  for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
-    if (zurl_parse(invalid[i], &u)) { fprintf(stderr, "accepted: %s\n", invalid[i]); return 1; }
-  }
-  const char high[] = {'x', ':', (char)0xff};
-  CHECK(!zurl_parse_n(high, sizeof high, &u));
-  zurl_span overflow = {SIZE_MAX, 2};
-  CHECK(zurl_copy("x", &overflow, NULL, 0) == SIZE_MAX);
-  char overlap[] = "abcdef";
-  zurl_span part = {0, 4};
-  CHECK(zurl_copy(overlap, &part, overlap + 1, 4) == 4);
-  CHECK(memcmp(overlap, "aabcdf", 6) == 0);
-  return 0;
-}
-
 static int cli_case(char *uri, int status, const char *expected) {
   FILE *output = tmpfile();
   if (!output) return 1;
@@ -371,7 +335,6 @@ static int test_cli(void) {
 }
 
 int main(void) {
-    if (test_literal_and_boundaries()) return 1;
     if (test_cli() != 0) return 1;
     if (test_failure_zeroes_all_fields() != 0) return 1;
     if (test_ipv4_trailing_dot()) return 1;

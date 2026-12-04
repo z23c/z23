@@ -190,7 +190,9 @@ bool utxo_recovery_heal_torn_legacy_coins_anchor(
      * tear-proof reducer authority. Otherwise the legacy mirror is the only
      * coins source and re-seeding its anchor would be unproven — FATAL stands. */
     if (!urs_coins_kv_is_proven_authority(progress_db))
-        return false;
+        LOG_FAIL("utxo_recovery",
+                 "torn-anchor heal refused: coins_kv is not the proven "
+                 "healthy authority, so the coins open failure stands");
 
     /* Anchor strategy: seed coins_best_block to the height the LEGACY mirror
      * (node.db utxos) actually reaches — MAX(height) FROM utxos — NEVER the

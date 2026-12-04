@@ -446,7 +446,9 @@ static bool utxo_apply_delete_rows_above_impl(sqlite3 *db, int fork_plus1, int l
      * on a datadir that predates the nullifiers table (stage init not yet
      * run), where the bare DELETE would fail "no such table". */
     if (!nullifier_kv_ensure_schema(db))
-        return false;  /* nullifier_kv logged the failure */
+        LOG_FAIL("utxo_apply",
+                 "unwind of heights %d..%d stopped: the nullifiers table "
+                 "could not be created or checked", fork_plus1, last_h);
     if (!anchor_kv_ensure_schema(db)) {
         LOG_WARN("utxo_apply",
                  "[utxo_apply] unwind could not ensure anchor schema "

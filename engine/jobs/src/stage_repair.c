@@ -95,7 +95,9 @@ bool stage_reconcile_clamp_tip_finalize_to_floor(
         return true;
 
     if (!stage_table_ensure(db))
-        return false;
+        LOG_FAIL("stage_repair",
+                 "tip_finalize cursor clamp skipped: the stage_cursor table "
+                 "could not be created or checked");
 
     progress_store_tx_lock();
 

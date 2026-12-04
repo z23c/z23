@@ -110,18 +110,16 @@ static inline int ff_hello_alpn_is_acme(struct ff_hello_cur body)
     static const char acme[] = "acme-tls/1";
     struct ff_hello_cur list = ff_hello_vec(&body, 2);
     int found = 0;
-    size_t count = 0;
     if (body.bad || body.n != 0 || list.n == 0)
         return -1;
     while (list.n > 0) {
         struct ff_hello_cur name = ff_hello_vec(&list, 1);
         if (list.bad || name.n == 0)
             return -1;
-        count++;
         if (name.n == sizeof(acme) - 1 && memcmp(name.p, acme, name.n) == 0)
             found = 1;
     }
-    return found == 1 && count == 1;
+    return found;
 }
 
 /* Walk the extensions block. ALPN is extension type 16. */

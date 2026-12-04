@@ -44,7 +44,9 @@ static bool ensure_authority_anchor_row(sqlite3 *db, int height,
 {
     struct finalized_tip_row row;
     if (!finalized_tip_row_at(db, height, &row))
-        return false;
+        LOG_FAIL("tip_finalize",
+                 "authority anchor not written: the tip_finalize_log row at "
+                 "height %d could not be read", height);
     if (row.found && row.ok && row.has_tip_hash &&
         memcmp(row.tip_hash.data, hash, 32) == 0)
         return true;
@@ -140,7 +142,9 @@ static bool tip_finalize_anchor_write_row_and_cap_target(
     const char *reason, uint64_t cursor, int64_t rows, uint64_t *target)
 {
     if (!ensure_authority_anchor_row(db, height, hash))
-        return false;
+        LOG_FAIL("tip_finalize",
+                 "authority anchoring stopped at height %d: the anchor row "
+                 "was not written", height);
     if (anchor_upstream &&
         !stage_anchor_upstream_cursors_to(db, *target, STAGE_NAME, reason,
                                           false /* runtime re-anchor */))
@@ -334,7 +338,9 @@ bool tip_finalize_stage_seed_anchor(int height, const uint8_t hash[32],
      * it); never FATAL. Runs before the progress lock — the gate reads
      * node.db only. */
     if (!seed_integrity_gate_check(height, hash, trusted_seed))
-        return false;
+        LOG_FAIL("tip_finalize",
+                 "seed anchor refused at height %d: the seed integrity gate "
+                 "rejected the pair, so no cursor was stamped", height);
 
     sqlite3 *db = progress_store_db();
     if (!db) {

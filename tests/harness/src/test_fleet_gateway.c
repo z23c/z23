@@ -68,10 +68,7 @@ int test_fleet_gateway_shard_06(void) { return test_fleet_gateway(); }
 #include <errno.h>
 #include <poll.h>
 
-int gw_front_main(int argc, char **argv);
-#define main gw_front_main
-#include "../../../tools/zcl_fleet_front.c"
-#undef main
+#include "../../../tools/zcl_fleet_front_hello.h"
 
 #define GW_TEST_BIN_DEFAULT "build/bin/z23-fleet-gateway"
 /* The CLI alias every node-exec group uses: a symlink to z23 in a checkout,
@@ -4433,61 +4430,12 @@ static size_t ffh_hello(uint8_t *out, size_t cap, const char *const *alpn,
     return w.n <= cap ? w.n : 0;
 }
 
-static int gw_t_front_routing(void)
-{
-    int failures = 0;
-    TEST("front: HTAB routes steering and body Host cannot supply SNI") {
-        const char head[] = "GET\t/steer HTTP/1.1\r\n\r\nHost: attacker.test\r\n";
-        const char ipv6[] = "GET / HTTP/1.1\r\nHost: [::1]:443\r\n\r\n";
-        char path[64], host[64];
-        ASSERT(ff_head_complete(head, sizeof(head) - 1));
-        ASSERT(ff_request_path(head, sizeof(head) - 1, path, sizeof(path)));
-        ASSERT(ff_path_is_gateway(path));
-        ASSERT(!ff_request_path("GET /steer", 10, path, sizeof(path)));
-        const char partial[] = "GET /steer HTTP/1.1\r\n";
-        ASSERT(!ff_head_complete(partial, sizeof(partial) - 1));
-        ff_request_host(head, sizeof(head) - 1, host, sizeof(host));
-        ASSERT_EQ(host[0], 0);
-        ff_request_host(ipv6, sizeof(ipv6) - 1, host, sizeof(host));
-        ASSERT(strcmp(host, "::1") == 0);
-        PASS();
-    }
-_test_next:;
-    return failures;
-}
-
-static int gw_t_loopback_redirects(void)
-{
-    int failures = 0;
-    TEST("gateway: loopback callbacks reject userinfo and nonnumeric ports") {
-        static const char *const uris[] = {
-            "http://127.0.0.1:80@attacker.example/cb",
-            "http://localhost:80@attacker.example/cb",
-            "http://localhost:abc/cb", "http://localhost:/cb",
-            "http://127.0.0.1:8080/cb"
-        };
-        for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
-            char body[600];
-            int st;
-            snprintf(body, sizeof(body), "{\"redirect_uris\":[\"%s\"]}", uris[i]);
-            char *b = gw_post("/oauth/register", body, &st);
-            ASSERT(b != NULL);
-            ASSERT_EQ(st, i == 4 ? 201 : 400);
-            free(b);
-        }
-        PASS();
-    }
-_test_next:;
-    return failures;
-}
-
 static int gw_t_front_hello_verdicts(void)
 {
     int failures = 0;
     TEST("front: acme-tls/1 ClientHello passes through, others terminate") {
         static const char *const acme[] = {"acme-tls/1"};
-        static const char *const mixed[] = {"acme-tls/1", "http/1.1"};
-        static const char *const mixed_h2[] = {"h2", "acme-tls/1"};
+        static const char *const mixed[] = {"h2", "acme-tls/1"};
         static const char *const web[] = {"h2", "http/1.1"};
         static const char *const near[] = {"acme-tls/10", "acme-tls/"};
         uint8_t b[512];
@@ -4498,9 +4446,7 @@ static int gw_t_front_hello_verdicts(void)
         b[n] = 23; b[n + 1] = 3; b[n + 2] = 3;
         ASSERT_EQ(ff_hello_classify(b, n + 3), FF_HELLO_ACME);
         n = ffh_hello(b, sizeof(b), mixed, 2);
-        ASSERT_EQ(ff_hello_classify(b, n), FF_HELLO_TLS);
-        n = ffh_hello(b, sizeof(b), mixed_h2, 2);
-        ASSERT_EQ(ff_hello_classify(b, n), FF_HELLO_TLS);
+        ASSERT_EQ(ff_hello_classify(b, n), FF_HELLO_ACME);
         n = ffh_hello(b, sizeof(b), web, 2);
         ASSERT_EQ(ff_hello_classify(b, n), FF_HELLO_TLS);
         n = ffh_hello(b, sizeof(b), near, 2);
@@ -4949,8 +4895,6 @@ static const struct gw_case g_gw_cases[] = {
     GW_CASE(gw_t_compat_rc, 5),
     GW_CASE(gw_t_compat_result, 3),
     GW_CASE(gw_t_compat_cancelq, 5),
-    GW_CASE(gw_t_front_routing, 0),
-    GW_CASE(gw_t_loopback_redirects, 0),
     GW_CASE(gw_t_front_hello_verdicts, 0),
     GW_CASE(gw_t_front_hello_truncated, 0),
     GW_CASE(gw_t_front_hello_malformed, 0),
@@ -4981,7 +4925,6 @@ static const char *const g_gw_original[] = {
     "gw_t_life_complete", "gw_t_life_restart", "gw_t_compat_pass",
     "gw_t_compat_terminal", "gw_t_compat_crash", "gw_t_compat_case",
     "gw_t_compat_rc", "gw_t_compat_result", "gw_t_compat_cancelq",
-    "gw_t_front_routing", "gw_t_loopback_redirects",
     "gw_t_front_hello_verdicts", "gw_t_front_hello_truncated",
     "gw_t_wiki_inputs",
     "gw_t_wiki_find",

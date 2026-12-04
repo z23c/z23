@@ -399,7 +399,9 @@ static bool nf_check_one(sqlite3 *db, const uint8_t nf[32], int pool,
 {
     bool found = false;
     if (!nullifier_kv_get(db, nf, pool, &found, NULL))
-        return false;  /* store error already logged by nullifier_kv */
+        LOG_FAIL(NF_SUBSYS,
+                 "nullifier lookup failed in pool %d; this block's apply "
+                 "fails closed", pool);
     /* Legacy pools retain zclassicd's per-tx check-then-set order: their own
      * entries are indexed at the tx boundary after structural duplicate checks.
      * Opaque Ironwood has no such upstream admission pass, so its caller indexes

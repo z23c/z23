@@ -156,7 +156,9 @@ static bool finalized_row_active_match(sqlite3 *db, int row_height,
     *out_matches = false;
     struct finalized_tip_row row;
     if (!finalized_tip_row_at(db, row_height, &row))
-        return false;
+        LOG_FAIL("tip_finalize",
+                 "reorg rewind check failed: the tip_finalize_log row at "
+                 "height %d could not be read", row_height);
     if (!row.found || !row.ok || !row.has_tip_hash)
         return true;
     /* Skip tip SEED rows. An anchor row stores the block's OWN hash (row H ->
@@ -203,7 +205,9 @@ static bool rewind_cursor_if_active_chain_reorged(sqlite3 *db)
 
     uint64_t cursor = 0;
     if (!stage_cursor_read_or_zero(db, STAGE_NAME, STAGE_NAME, &cursor))
-        return false;
+        LOG_FAIL("tip_finalize",
+                 "reorg rewind check failed: the tip_finalize stage cursor "
+                 "could not be read");
     if (cursor == 0)
         return true;
     if (cursor > (uint64_t)INT32_MAX) {
@@ -214,7 +218,9 @@ static bool rewind_cursor_if_active_chain_reorged(sqlite3 *db)
     bool known = false;
     bool matches = false;
     if (!finalized_row_active_match(db, (int)cursor - 1, &known, &matches))
-        return false;
+        LOG_FAIL("tip_finalize",
+                 "reorg rewind check failed; the tip_finalize cursor stays "
+                 "at %llu", (unsigned long long)cursor);
     if (!known || matches)
         return true;
 
@@ -223,7 +229,9 @@ static bool rewind_cursor_if_active_chain_reorged(sqlite3 *db)
         known = false;
         matches = false;
         if (!finalized_row_active_match(db, h, &known, &matches))
-            return false;
+            LOG_FAIL("tip_finalize",
+                     "reorg rewind check failed; the tip_finalize cursor "
+                     "stays at %llu", (unsigned long long)cursor);
         if (known && matches) {
             rewind_to = (uint64_t)h + 1u;
             break;

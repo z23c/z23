@@ -10,7 +10,7 @@
  *   hier      := "//" authority path-abempty   (authority form)
  *              | path-absolute | path-rootless | path-empty
  *   authority := [ userinfo "@" ] host [ ":" port ]
- *   host      := reg-name | "[" (IPv6 / IPvFuture) "]" | IPv4
+ *   host      := reg-name | "[" (IPv6-ish literal) "]" | IPv4
  *   scheme    := ALPHA *( ALPHA | DIGIT | "+" | "-" | "." )
  *   port      := *DIGIT                      (value must fit 0..65535)
  *
@@ -61,8 +61,7 @@ bool zurl_parse_n(const char *text, size_t len, zurl *out);
 bool zurl_parse(const char *text, zurl *out);
 
 /* Copy a component into out[0..cap); returns the component length
- * (even when it exceeds cap) or SIZE_MAX for NULL or overflowing spans.
- * The caller must supply a span within the text object. */
+ * (even when it exceeds cap) or SIZE_MAX for a NULL span/text. */
 size_t zurl_copy(const char *text, const zurl_span *span, char *out,
                  size_t cap);
 

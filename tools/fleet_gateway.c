@@ -4,30 +4,68 @@
  *
  * ── CONTRACT ─────────────────────────────────────────────────────────────
  *
- * JSON-RPC over POST dispatches to the tested node through fork/exec.
- * The node owns grants; wallet, deployment and deletion stay outside this surface.
+ * WHY. A hosted AI client cannot reach a shell, an onion address, or the
+ * node's operator-private API. This binary is the smallest remote surface that
+ * lets it steer: one HTTP endpoint speaking Streamable HTTP
+ * (JSON-RPC over POST), dispatching each tool call to the TESTED node
+ * binary over fork/exec with --input JSON, and returning the node's own
+ * data envelope. It never re-implements a sibling store, never mints a
+ * grant (owner creation stays in fleet.steer.grant, outside AI-callable
+ * tools), and never touches wallet, deployment, deletion or soak paths.
  *
  * TRANSPORT (G1: loopback only). Binds 127.0.0.1 (or ::1) on a configured
  * port, refuses non-loopback peers with 403, serves plain HTTP. TLS
  * termination and OAuth live in front of it (host front path) and behind
  * it the node enforces every grant scope, expiry and revocation itself.
- * Read/write deadlines and a child cap bound each connection. Bearers are
- * never logged or placed in argv: node input uses STDIN (`--input=-`).
- * Calls need one credential; absent credentials receive the RFC 9728 401
- * challenge, and conflicting credentials are refused before node dispatch.
+ * Every accepted socket carries a read AND a write deadline
+ * (FLEET_GW_IO_TIMEOUT_MS, 10 s), and the listener refuses past a hard
+ * concurrent-child count (FLEET_GW_MAX_CHILDREN, 64): a half-open
+ * connection costs one timeout, never a child held open indefinitely.
+ * Request heads are read in buffered refills, not one syscall per byte.
+ * A bearer passed as a tool argument is carried (header or tool argument), never minted here, and
+ * never logged. It never reaches an argv string either: the node input
+ * rides the child's STDIN (`--input=-`), because /proc/<pid>/cmdline is
+ * world-readable and an argv credential is a broadcast one.
+ * No credentials in chat, no private data made public.
+ * Every tools/call needs exactly one credential (header or "grant"
+ * argument); a call with none, or two that differ, is refused with a
+ * typed error before the node is forked. A call with none is also a
+ * transport 401 carrying the RFC 9728 challenge: a hosted client starts
+ * its sign-in only on that status, never on a 200 wrapping the error.
  *
- * OAUTH (G2): discovery, dynamic registration, owner approval with PKCE S256,
- * and token exchange. Tokens are scoped node grants; FLEET_GW_OWNER_KEY
- * authorizes minting inside the node. FLEET_GW_ISSUER names the public front.
+ * OAUTH (G2: hosted-client sign-in). The same binary also speaks the OAuth
+ * endpoints a hosted tool client needs: RFC 9728 protected-resource
+ * discovery plus RFC 8414 authorization-server discovery, RFC 7591
+ * dynamic client registration, an owner-approved authorize step (PKCE
+ * S256 only), and RFC 6749 token exchange. An access token IS a scoped steer grant id:
+ * no new validation surface exists — the node enforces scope, expiry
+ * and revocation per call exactly as for argument-carried grants.
+ * Grant minting still happens only inside the node leaf, and only after
+ * the owner key (FLEET_GW_OWNER_KEY, never logged) approves the request.
+ * The public path at the hosting front reverse-proxies to this binary's
+ * frozen /steer; discovery issuer defaults to loopback unless
+ * FLEET_GW_ISSUER names the front.
  *
- * Approval requires a request-bound single-use HMAC nonce, the issuer's
- * Origin/Referer, and rate-limited owner authentication. Redirects require
- * loopback or FLEET_GW_REDIRECT_ALLOW. Anonymous registration is bounded by
- * rate, row count and file size; JSONL values use the JSON string writer.
+ * APPROVAL IS THE ONE PLACE A GRANT IS BORN, so four things guard it. The
+ * authorize GET mints a single-use HMAC nonce bound to that exact request
+ * and the POST is refused without it; the POST is refused unless Origin or
+ * Referer names FLEET_GW_ISSUER; owner-key failures spend a persistent,
+ * fail-closed window; and a registered redirect must be loopback or sit
+ * under FLEET_GW_REDIRECT_ALLOW, the operator's allowlist — "any https"
+ * let anyone who could reach the front bind a client to a callback they
+ * owned. Registration is anonymous by RFC 7591 and therefore bounded: a
+ * rate window, a row count and a file size. Every value this binary
+ * appends to its own JSONL stores goes through the JSON string writer, so
+ * a stored value can never end its row and forge the next one.
  *
- * The stateless tool surface exposes steering and wiki verbs. Wiki reads
- * require evidence scope; publication requires wiki-write. GET /healthz
- * answers readiness; GET /steer is 405 and unknown paths are 404.
+ * TOOL SURFACE (frozen with the verbs). initialize / notifications /
+ * tools.list / tools.call for steer_brief, steer_send, steer_evidence,
+ * steer_deliver, wiki_find, wiki_read, wiki_write and steer_mailbox. Wiki reads require
+ * evidence scope; PUBLIC node-signed wiki publication requires wiki-write.
+ * Stateless: no session ids. One JSON-RPC request per POST; parse,
+ * invalid-request, method-not-found and invalid-params errors are typed.
+ * GET /healthz answers readiness. Everything else is 404; GET on /steer
+ * is 405 (writes are never disguised as reads).
  *
  * PROCESS RULE. One fork per connection up to the child cap, one fork/exec
  * per tool call into the configured node binary (default build/bin/z23).
@@ -69,9 +107,20 @@
 
 #define GW_CAP_HEADERS (64u * 1024u)
 #define GW_CAP_BODY (1024u * 1024u)
-/* Node input uses STDIN, but retains the former Linux argv-era capacity:
- * 131072 bytes minus the terminator and "--input=". Refuse excess before
- * dispatch, with the gateway's declared limit in the error. */
+/* A node call is one execv, and the tool input rides on the child's STDIN
+ * (`--input=-`), never in an argv string. See gw_node_exec for why.
+ *
+ * The number came from the argv era and is kept exactly: Linux caps a single
+ * argument at MAX_ARG_STRLEN = 32 pages = 131072 bytes including its
+ * terminator, and "--input=" spent 8 of those. Input that large used to pass
+ * the 1 MiB body check, reach execv, fail with E2BIG in the child and
+ * surface as the opaque "node did not answer". stdin has no such kernel
+ * bound, so this is now the GATEWAY'S OWN declared capacity rather than a
+ * kernel one: a stable, published number that a caller can plan against, and
+ * one the node's per-leaf input budget still narrows further. The HTTP body
+ * cap stays at 1 MiB for OAuth form posts; node-dispatched tool input is
+ * bounded here and refused before the fork, with the real number in the
+ * message. */
 #define GW_ARG_PREFIX "--input="
 #define GW_CAP_NODE_INPUT (131071u - (unsigned)(sizeof(GW_ARG_PREFIX) - 1u))
 #define GW_CAP_REPLY (4u * 1024u * 1024u)
@@ -1959,17 +2008,24 @@ static bool gw_client_find(const char *dir, const char *id, const char *redir)
 }
 
 /* Last oauth_codes.jsonl row for code (use-marking is last-wins). */
-static bool gw_code_find(FILE *f, const char *code, char *grant,
+static bool gw_code_find(const char *dir, const char *code, char *grant,
                          size_t grantcap, char *client, size_t clientcap,
                          char *redir, size_t redircap, char *challenge,
                          size_t chalcap, char *scopes, size_t scopescap,
                          long long *expires, long long *grant_expires,
                          bool *used)
 {
+    char path[4096 + 64];
     char line[4096];
+    FILE *f;
     bool found = false;
+    if (snprintf(path, sizeof(path), "%s/oauth_codes.jsonl", dir) < 0)
+        return false;
+    f = fopen(path, "rb");
+    if (!f)
+        return false;
     while (fgets(line, sizeof(line), f)) {
-        char got[80], u[8] = "";
+        char got[80], u[8];
         if (!gw_row_str(line, "code", got, sizeof(got)) ||
             strcmp(got, code) != 0)
             continue;
@@ -1981,11 +2037,11 @@ static bool gw_code_find(FILE *f, const char *code, char *grant,
             !gw_row_int(line, "expires", expires) ||
             !gw_row_int(line, "grant_expires", grant_expires))
             continue;
-        (void)gw_row_str(line, "used", u, sizeof(u));
-        *used = strcmp(u, "1") == 0;
+        *used = gw_row_str(line, "used", u, sizeof(u)) && strcmp(u, "1") == 0;
         found = true;
     }
-    return found && !ferror(f);
+    (void)fclose(f);
+    return found;
 }
 
 /* Closed vocabulary; accepting wiki-write does not widen existing grants. */
@@ -2487,18 +2543,6 @@ static bool gw_redirect_allowed(const struct gw_config *cfg, const char *uri)
  * straight to them. With no allowlist configured, only loopback clients
  * can register — the fail-closed default, and the one an operator who has
  * not thought about this yet should get. */
-static bool gw_loopback_suffix(const char *p)
-{
-    if (*p == ':') {
-        p++;
-        if (*p < '0' || *p > '9')
-            return false;
-        while (*p >= '0' && *p <= '9')
-            p++;
-    }
-    return *p == '\0' || *p == '/' || *p == '?' || *p == '#';
-}
-
 static bool gw_redirect_ok(const struct gw_config *cfg, const char *uri)
 {
     static const char *const loop[2] = {"http://127.0.0.1",
@@ -2508,7 +2552,8 @@ static bool gw_redirect_ok(const struct gw_config *cfg, const char *uri)
         return false;
     for (i = 0; i < 2; i++) {
         size_t n = strlen(loop[i]);
-        if (strncmp(uri, loop[i], n) == 0 && gw_loopback_suffix(uri + n))
+        if (strncmp(uri, loop[i], n) == 0 &&
+            (uri[n] == ':' || uri[n] == '/' || uri[n] == '\0'))
             return true;
     }
     if (strncmp(uri, "https://", 8) != 0 || !uri[8])
@@ -2604,7 +2649,7 @@ static void gw_client_row(struct gw_buf *b, const char *cid,
  * writer for the same reason the client row is: a stored value must never
  * be able to end its own row. False when the row could not be built or the
  * append did not complete. */
-static bool gw_code_write(FILE *f, const char *code,
+static bool gw_code_append(const char *path, const char *code,
                            const char *grant, const char *client,
                            const char *redirect, const char *challenge,
                            const char *scopes, long long expires,
@@ -2612,6 +2657,7 @@ static bool gw_code_write(FILE *f, const char *code,
 {
     struct gw_buf b;
     char nums[96];
+    FILE *f;
     bool ok;
     memset(&b, 0, sizeof(b));
     if (snprintf(nums, sizeof(nums), ",\"expires\":%lld,\"grant_expires\":%lld,",
@@ -2637,40 +2683,19 @@ static bool gw_code_write(FILE *f, const char *code,
         gw_buf_free(&b);
         return false;
     }
-    ok = fseek(f, 0, SEEK_END) == 0 && fwrite(b.p, 1, b.len, f) == b.len;
-    gw_buf_free(&b);
-    return fflush(f) == 0 && ok;
-}
-
-/* Closing the stream releases its lock, after any buffered writes. */
-static FILE *gw_store_lock(const char *path)
-{
-    FILE *f = fopen(path, "a+b");
-    if (f && flock(fileno(f), LOCK_EX) != 0) {
-        (void)fclose(f);
-        return NULL;
-    }
-    return f;
-}
-
-static bool gw_code_append(const char *path, const char *code,
-                           const char *grant, const char *client,
-                           const char *redirect, const char *challenge,
-                           const char *scopes, long long expires,
-                           long long grant_expires, const char *used)
-{
-    FILE *f = gw_store_lock(path);
-    bool ok;
-    if (!f)
+    f = fopen(path, "ab");
+    if (!f) {
+        gw_buf_free(&b);
         return false;
-    ok = gw_code_write(f, code, grant, client, redirect, challenge, scopes,
-                       expires, grant_expires, used);
+    }
+    ok = fwrite(b.p, 1, b.len, f) == b.len;
+    gw_buf_free(&b);
     return fclose(f) == 0 && ok;
 }
 
 static bool gw_client_rows_store(const char *path, const struct gw_buf *rows)
 {
-    FILE *f = gw_store_lock(path);
+    FILE *f = fopen(path, "ab");
     bool stored;
     if (!f)
         return false;
@@ -3052,32 +3077,37 @@ static void gw_state_escape(const char *state, char *esc, size_t cap)
 
 /* Redeem one code: validate, single-use mark, hand out grant+scopes.
  * False after answering the typed error. */
-struct gw_redemption {
-    char code[80], redir[512], client[80], verifier[512];
-};
-
-static bool gw_token_redeem_locked(int fd, FILE *f,
-                            const struct gw_redemption *r,
+static bool gw_token_redeem(int fd, const char *body, const char *dir,
                             char *grant, size_t grantcap, char *scopes,
                             size_t scopescap, long long *gexp)
 {
+    char code[80], redir[512], client[80], verifier[512];
     char cclient[80], credir[512], challenge[64], cscopes[64];
+    char path[4096 + 64];
     long long expires, now;
     bool used;
-    if (!gw_code_find(f, r->code, grant, grantcap, cclient, sizeof(cclient),
+    if (!gw_form_get(body, "code", code, sizeof(code)) ||
+        !gw_form_get(body, "redirect_uri", redir, sizeof(redir)) ||
+        !gw_form_get(body, "client_id", client, sizeof(client)) ||
+        !gw_form_get(body, "code_verifier", verifier, sizeof(verifier)) ||
+        !gw_code_find(dir, code, grant, grantcap, cclient, sizeof(cclient),
                       credir, sizeof(credir), challenge, sizeof(challenge),
                       cscopes, sizeof(cscopes), &expires, gexp, &used)) {
         gw_oauth_error(fd, "invalid_grant");
         return false;
     }
     now = clock_now_wall_ms() / 1000LL;
-    if (used || now >= expires || strcmp(cclient, r->client) != 0 ||
-        strcmp(credir, r->redir) != 0 || !gw_pkce_ok(r->verifier, challenge)) {
+    if (used || now >= expires || strcmp(cclient, client) != 0 ||
+        strcmp(credir, redir) != 0 || !gw_pkce_ok(verifier, challenge)) {
         gw_oauth_error(fd, "invalid_grant");
         return false;
     }
+    if (snprintf(path, sizeof(path), "%s/oauth_codes.jsonl", dir) < 0) {
+        gw_oauth_error(fd, "server_error");
+        return false;
+    }
     /* Full-row use mark: last-wins keeps single-use exact. */
-    if (!gw_code_write(f, r->code, grant, cclient, credir, challenge,
+    if (!gw_code_append(path, code, grant, cclient, credir, challenge,
                         cscopes, expires, *gexp, "1")) {
         gw_oauth_error(fd, "server_error");
         return false;
@@ -3088,36 +3118,6 @@ static bool gw_token_redeem_locked(int fd, FILE *f,
     }
     memcpy(scopes, cscopes, strlen(cscopes) + 1);
     return true;
-}
-
-static bool gw_token_redeem(int fd, const char *body, const char *dir,
-                            char *grant, size_t grantcap, char *scopes,
-                            size_t scopescap, long long *gexp)
-{
-    struct gw_redemption r;
-    char path[4096 + 64];
-    FILE *f;
-    bool ok;
-    if (!gw_form_get(body, "code", r.code, sizeof(r.code)) ||
-        !gw_form_get(body, "redirect_uri", r.redir, sizeof(r.redir)) ||
-        !gw_form_get(body, "client_id", r.client, sizeof(r.client)) ||
-        !gw_form_get(body, "code_verifier", r.verifier, sizeof(r.verifier))) {
-        gw_oauth_error(fd, "invalid_grant");
-        return false;
-    }
-    if (snprintf(path, sizeof(path), "%s/oauth_codes.jsonl", dir) < 0 ||
-        !(f = gw_store_lock(path))) {
-        gw_oauth_error(fd, "server_error");
-        return false;
-    }
-    rewind(f);
-    ok = gw_token_redeem_locked(fd, f, &r, grant, grantcap, scopes,
-                                 scopescap, gexp);
-    if (fclose(f) != 0 && ok) {
-        gw_oauth_error(fd, "server_error");
-        return false;
-    }
-    return ok;
 }
 
 /* POST /oauth/token (form) -> access token, or a typed OAuth error. */

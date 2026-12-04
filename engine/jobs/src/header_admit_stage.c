@@ -467,7 +467,9 @@ static bool rewind_cursor_if_active_chain_reorged(sqlite3 *db,
 
     uint64_t cursor = 0;
     if (!stage_cursor_read_or_zero(db, STAGE_NAME, STAGE_NAME, &cursor))
-        return false;
+        LOG_FAIL("header_admit",
+                 "reorg rewind check failed: the header_admit stage cursor "
+                 "could not be read");
     if (cursor == 0)
         return true;
     if (cursor > (uint64_t)INT32_MAX) {

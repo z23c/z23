@@ -368,13 +368,13 @@ static void ff_tls_refresh(struct ff_tls_state *tls, const struct ff_config *cfg
     if (ff_file_ident_same(&cert, &tls->cert) &&
         ff_file_ident_same(&key, &tls->key))
         return;
+    tls->cert = cert;
+    tls->key = key;
     fresh = ff_tls_ctx(cfg);
     if (fresh == NULL) {
         ff_log("certificate files changed but did not load; still serving the previous pair");
         return;
     }
-    tls->cert = cert;
-    tls->key = key;
     SSL_CTX_free(tls->ctx);
     tls->ctx = fresh;
     ff_log("certificate files changed; now serving the new pair");
@@ -501,64 +501,28 @@ static bool ff_path_is_gateway(const char *path)
     return false;
 }
 
-static bool ff_is_space(char c)
-{
-    return c == ' ' || c == '\t';
-}
-
-/* Return the end of one request-line token, never crossing a line. */
-static size_t ff_token_end(const char *head, size_t len, size_t i)
-{
-    while (i < len && !ff_is_space(head[i]) && head[i] != '\r' && head[i] != '\n')
-        i++;
-    return i;
-}
-
-/* A malformed request line belongs to the site. */
+/* Copy the request target out of an HTTP request line. False when the line
+ * is not one (which routes to the site: the node front owns "not steering"). */
 static bool ff_request_path(const char *head, size_t len, char *out, size_t cap)
 {
     size_t i = 0;
     size_t start;
     size_t n = 0;
-    i = ff_token_end(head, len, i);
-    if (i == 0 || i >= len || !ff_is_space(head[i]))
+    while (i < len && head[i] != ' ' && head[i] != '\r' && head[i] != '\n')
+        i++;            /* method */
+    if (i >= len || head[i] != ' ')
         return false;
-    while (i < len && ff_is_space(head[i]))
+    while (i < len && head[i] == ' ')
         i++;
     start = i;
-    i = ff_token_end(head, len, i);
+    while (i < len && head[i] != ' ' && head[i] != '\r' && head[i] != '\n')
+        i++;
     n = i - start;
-    if (n == 0 || n >= cap || i >= len || !ff_is_space(head[i]))
+    if (n == 0 || n >= cap)
         return false;
     memcpy(out, head + start, n);
     out[n] = '\0';
     return true;
-}
-
-/* Bracketed IPv6 keeps its internal colons; neither brackets nor port
- * belong in the backend name. Reject incomplete or oversized values. */
-static size_t ff_host_end(const char *value, size_t len, char stop)
-{
-    size_t n = 0;
-    while (n < len && value[n] != stop && value[n] != '\r' &&
-           !ff_is_space(value[n])) n++;
-    return n;
-}
-
-static void ff_host_value(const char *value, size_t len, char *out, size_t cap)
-{
-    size_t n = 0;
-    char stop = ':';
-    if (len && value[0] == '[') {
-        value++;
-        len--;
-        stop = ']';
-    }
-    n = ff_host_end(value, len, stop);
-    if (stop == ']' && (n == len || value[n] != ']')) return;
-    if (n == 0 || n >= cap) return;
-    memcpy(out, value, n);
-    out[n] = '\0';
 }
 
 /* Copy the Host header's hostname (no port) out of a buffered head, for the
@@ -567,20 +531,24 @@ static void ff_request_host(const char *head, size_t len, char *out, size_t cap)
 {
     size_t i;
     out[0] = '\0';
-    for (i = 0; i + 1 < len; i++) {
-        size_t end = i;
+    for (i = 0; i + 6 < len; i++) {
         size_t v;
-        if (head[i] == '\r' || head[i] == '\n')
-            return; /* Blank line: the body is never a source of SNI. */
-        while (end < len && head[end] != '\n')
-            end++;
-        if (end - i >= 5 && strncasecmp(head + i, "Host:", 5) == 0) {
-            v = i + 5;
-            while (v < end && ff_is_space(head[v])) v++;
-            ff_host_value(head + v, end - v, out, cap);
-            return;
+        size_t n = 0;
+        if (i != 0 && head[i - 1] != '\n')
+            continue;
+        if (strncasecmp(head + i, "Host:", 5) != 0)
+            continue;
+        v = i + 5;
+        while (v < len && (head[v] == ' ' || head[v] == '\t'))
+            v++;
+        while (v + n < len && head[v + n] != '\r' && head[v + n] != '\n' &&
+               head[v + n] != ':' && n + 1 < cap)
+            n++;
+        if (n > 0) {
+            memcpy(out, head + v, n);
+            out[n] = '\0';
         }
-        i = end;
+        return;
     }
 }
 
@@ -778,7 +746,7 @@ static bool ff_backend_open(struct ff_relay *relay, const struct ff_config *cfg,
 {
     char path[2048];
     char host[256];
-    bool to_gateway = ff_request_path(head, len, path, sizeof(path)) &&
+    bool to_gateway = !ff_request_path(head, len, path, sizeof(path)) ||
                       ff_path_is_gateway(path);
     if (to_gateway) {
         relay->back.fd = ff_backend_connect(cfg->gw_host, cfg->gw_port);
@@ -884,7 +852,7 @@ static void ff_serve_routed(struct ff_relay *relay, const struct ff_config *cfg,
 {
     char head[FF_HEAD_SZ];
     size_t len = ff_read_head(&relay->client, head, sizeof(head));
-    if (!ff_head_complete(head, len))
+    if (len == 0)
         return;
     if (!ff_backend_open(relay, cfg, site_ctx, head, len)) {
         ff_log("backend connect failed");
@@ -1083,30 +1051,17 @@ static void ff_spawn(int client, const int *listen_fds, int listen_count,
                      SSL_CTX *site_ctx)
 {
     pid_t pid;
-    sigset_t set, old;
-    sigemptyset(&set);
-    sigaddset(&set, SIGCHLD);
-    if (sigprocmask(SIG_BLOCK, &set, &old) != 0) {
-        close(client);
-        return;
-    }
     if (g_children >= cfg->max_children) {
-        (void)sigprocmask(SIG_SETMASK, &old, NULL);
         close(client);
         return;
     }
-    g_children++;
     pid = fork();
     if (pid < 0) {
-        g_children--;
-        (void)sigprocmask(SIG_SETMASK, &old, NULL);
         close(client);
         return;
     }
     if (pid == 0) {
         int j;
-        (void)signal(SIGCHLD, SIG_DFL);
-        if (sigprocmask(SIG_SETMASK, &old, NULL) != 0) _exit(1);
         for (j = 0; j < listen_count; j++)
             close(listen_fds[j]);
         /* Forked children share the parent's RNG state: reseed before
@@ -1117,7 +1072,7 @@ static void ff_spawn(int client, const int *listen_fds, int listen_count,
         _exit(0);
     }
     close(client);
-    (void)sigprocmask(SIG_SETMASK, &old, NULL);
+    g_children++;
 }
 
 /* The one startup line: where the front listens and where it routes. */
