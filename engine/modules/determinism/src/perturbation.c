@@ -21,8 +21,8 @@ static const struct row k_rows[ZCL_DET_P__COUNT] = {
         ZCL_DET_PC_REFERENCE },
     [ZCL_DET_P_BASE_REPEAT] = {
         "BASE_REPEAT",
-        "unstable against NOTHING — same environment, different answer; the "
-        "cause is internal (race, uninitialised read, clock or RNG)",
+        "repeating the run in the same environment gave a different result; "
+        "check for timing, random values, uninitialised data or shared-state races",
         ZCL_DET_PC_REPEAT },
     [ZCL_DET_P_CC_SET] = {
         "CC_SET",

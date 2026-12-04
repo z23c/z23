@@ -378,7 +378,8 @@ int hotswap_sealed_image_from_fd(int src_fd, char *err, size_t err_cap)
     (void)src_fd;
     if (err && err_cap)
         (void)snprintf(err, err_cap,
-                       "sealed image: platform has no sealed-image support");
+                       "sealed image: this platform cannot protect a module copy "
+                       "from changes; use a supported platform for module loading");
     return -1;
 }
 #endif

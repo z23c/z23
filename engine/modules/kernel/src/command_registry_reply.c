@@ -39,7 +39,7 @@ bool command_registry_reply_add_describe_next(
     if (strcmp(spec->path, "discover.describe") == 0)
         return zcl_command_reply_add_next(
             reply, "discover.help", "{}",
-            "inspect the discovery surface and choose a valid leaf");
+            "list the available commands and choose one to inspect");
     char input[ZCL_COMMAND_MAX_PATH + 16];
     int n = snprintf(input, sizeof(input), "{\"path\":\"%s\"}", spec->path);
     return n > 0 && (size_t)n < sizeof(input) &&
