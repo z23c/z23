@@ -229,7 +229,7 @@ static int run_focused(const char *group)
 {
 #ifndef ZCL_DEV_BUILD
     (void)group;
-    fprintf(stderr, "[devloop] focused execution requires a dev build\n");
+    fprintf(stderr, "[devloop] focused execution requires a dev build. Run this command with z23-dev from your development checkout.\n");
     return 2;
 #else
     return run_focused_dev(group);
@@ -243,7 +243,7 @@ static int plan_files(const char **args, int start, int nargs)
     size_t count = nargs > start ? (size_t)(nargs - start) : 0;
     size_t n = zcl_devloop_plan_json(files, count, body, sizeof(body));
     if (n == 0) {
-        fprintf(stderr, "[devloop] plan: invalid or oversized file set\n");
+        fprintf(stderr, "[devloop] plan: invalid or oversized file set. Check the file paths and try a smaller set of files.\n");
         return 2;
     }
     printf("%s\n", body);

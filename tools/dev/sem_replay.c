@@ -56,7 +56,9 @@ static int usage(void)
             "usage: z23-sem-replay run|step|repro|catalog|report --repo DIR --state DIR\n"
             "       [--sensor BIN] [--planner BIN] [--commits FILE] [--jobs N]\n"
             "       [--devbuild BIN] [--index N] [--commit SHA] [--label NAME]\n"
-            "       [--max-steps N]\n");
+            "       [--max-steps N]\n"
+            "Choose a command and a directory for --state. For run or step, also provide --repo, --sensor and --planner.\n"
+            "Use a dedicated replay checkout for --repo; replay can change its checked-out commit.\n");
     return 2;
 }
 
@@ -71,7 +73,7 @@ static bool abs_path(const char *in, char out[SR_PATH])
 {
     char buf[PATH_MAX];
     if (realpath(in, buf) == NULL) {
-        fprintf(stderr, "sem-replay: %s: %s\n", in, strerror(errno));
+        fprintf(stderr, "sem-replay: cannot resolve path '%s': %s. Check that the path exists and is accessible.\n", in, strerror(errno));
         return false;
     }
     snprintf(out, SR_PATH, "%s", buf);
@@ -215,7 +217,7 @@ static bool need_tools(const struct sr_cfg *c)
 {
     bool ok = c->repo[0] && c->sensor[0] && c->planner[0];
     if (!ok)
-        fprintf(stderr, "sem-replay: --repo, --sensor and --planner are required\n");
+        fprintf(stderr, "sem-replay: --repo, --sensor and --planner are required. Provide the replay checkout and the sensor and planner executable paths.\n");
     return ok;
 }
 

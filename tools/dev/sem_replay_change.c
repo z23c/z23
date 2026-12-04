@@ -51,7 +51,7 @@ static bool git_text(const char *repo, char *const argv[], char **out,
 {
     int rc = sr_capture(argv, repo, NULL, out, len);
     if (rc != 0)
-        fprintf(stderr, "sem-replay: git %s exited %d\n", argv[1], rc);
+        fprintf(stderr, "sem-replay: git %s exited %d. Check the Git error above and confirm that --repo names the replay checkout.\n", argv[1], rc);
     return rc == 0;
 }
 
@@ -114,7 +114,7 @@ bool sr_git_checkout(const char *repo, const char *rev, const char *log)
                     "-q", "--detach", (char *)rev, NULL};
     int rc = sr_run(argv, repo, log, NULL, NULL);
     if (rc != 0)
-        fprintf(stderr, "sem-replay: git checkout %s exited %d\n", rev, rc);
+        fprintf(stderr, "sem-replay: git checkout %s exited %d. Check the replay log for details and confirm that the commit is available in the replay checkout.\n", rev, rc);
     return rc == 0;
 }
 
