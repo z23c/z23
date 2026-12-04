@@ -255,7 +255,7 @@ static int rpc_cli_print_json_value(const struct json_value *value,
     size_t cap = 4096;
     char *buf = zcl_malloc(cap, "rpc_cli_json_result");
     if (!buf) {
-        fprintf(err, "Error: failed to allocate RPC result buffer\n");
+        fprintf(err, "Error: failed to allocate RPC result buffer; not enough memory to display the reply. Close other applications to free memory.\n");
         return 1;
     }
 
@@ -263,14 +263,14 @@ static int rpc_cli_print_json_value(const struct json_value *value,
     if (n >= cap) {
         if (n == (size_t)-1) {
             free(buf);
-            fprintf(err, "Error: failed to serialize RPC result\n");
+            fprintf(err, "Error: failed to serialize RPC result; the reply could not be displayed as JSON. Report the command name and this error for diagnosis.\n");
             return 1;
         }
         cap = n + 1;
         char *wide = zcl_malloc(cap, "rpc_cli_json_result_wide");
         if (!wide) {
             free(buf);
-            fprintf(err, "Error: failed to allocate RPC result buffer\n");
+            fprintf(err, "Error: failed to allocate RPC result buffer; not enough memory to display the reply. Close other applications to free memory.\n");
             return 1;
         }
         free(buf);
@@ -278,7 +278,7 @@ static int rpc_cli_print_json_value(const struct json_value *value,
         n = json_write(value, buf, cap);
         if (n >= cap) {
             free(buf);
-            fprintf(err, "Error: failed to serialize RPC result\n");
+            fprintf(err, "Error: failed to serialize RPC result; the reply could not be displayed as JSON. Report the command name and this error for diagnosis.\n");
             return 1;
         }
     }
@@ -317,13 +317,13 @@ int rpc_cli_print_json_result(const char *json_str, FILE *out, FILE *err)
     if (!err)
         err = stderr;
     if (!json_str || json_str[0] == '\0') {
-        fprintf(err, "Error: empty RPC response\n");
+        fprintf(err, "Error: empty RPC response; the node returned no reply. Check the node logs and connection settings before trying again.\n");
         return 1;
     }
 
     struct json_value v;
     if (!json_read_fixed8(&v, json_str, strlen(json_str))) {
-        fprintf(err, "Error: invalid JSON-RPC response: %.200s\n",
+        fprintf(err, "Error: invalid JSON-RPC response: %.200s. Check that the configured RPC address and port belong to a Z23 node.\n",
                 json_str);
         return 1;
     }
@@ -344,7 +344,7 @@ int rpc_cli_print_json_result(const char *json_str, FILE *out, FILE *err)
     }
 
     if (!res) {
-        fprintf(err, "Error: missing result in JSON-RPC response\n");
+        fprintf(err, "Error: missing result in JSON-RPC response; the reply contains no result to display. Check the node logs for details.\n");
         json_free(&v);
         return 1;
     }

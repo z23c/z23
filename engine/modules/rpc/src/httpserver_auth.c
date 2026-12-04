@@ -168,11 +168,11 @@ static void rpc_cookie_startup_failed(const char *path)
 {
     int write_errno = errno;
     fprintf(stderr, "RPC cookie write failed: cannot write %s (errno %d); "
-                    "removing any stale cookie\n", path, write_errno);
+                    "removing any stale cookie. Check the data directory's permissions and available disk space.\n", path, write_errno);
     if (!platform_private_file_unlink_missing_ok(path)) {
         int unlink_errno = errno;
         fprintf(stderr, "RPC cookie removal failed: cannot remove %s "
-                        "(errno %d)\n", path, unlink_errno);
+                        "(errno %d). Check the data directory's permissions; clients may still find an outdated cookie.\n", path, unlink_errno);
     }
 }
 
@@ -203,7 +203,7 @@ void rpc_http_cookie_rotate(void)
      * durable. A failed write keeps the old secret in memory and on disk. */
     if (file[0] && !rpc_cookie_write_secure(file, user, fresh)) {
         fprintf(stderr, "RPC cookie rotation failed: cannot write %s; "
-                        "keeping the previous cookie\n", file);
+                        "keeping the previous cookie. Check the data directory's permissions and available disk space.\n", file);
         memory_cleanse(fresh, sizeof(fresh));
         pthread_mutex_unlock(&g_cookie_rotate_mutex);
         return;

@@ -82,7 +82,7 @@ static void quarantine_one(const char *path, const char *suffix,
     int n = snprintf(dst, sizeof(dst), "%s.%s", path, suffix);
     if (n <= 0 || (size_t)n >= sizeof(dst)) {
         fprintf(stderr,  // obs-ok:sqlite-integrity-gate
-                "[%s] quarantine dest too long for %s\n", log_tag, path);
+                "[%s] quarantine dest too long for %s; this file was not moved. Use a shorter data directory path.\n", log_tag, path);
         return;
     }
     if (rename(path, dst) == 0)
@@ -90,7 +90,7 @@ static void quarantine_one(const char *path, const char *suffix,
                 "[%s] quarantined %s -> %s\n", log_tag, path, dst);
     else
         fprintf(stderr,  // obs-ok:sqlite-integrity-gate
-                "[%s] failed to quarantine %s: %s\n",
+                "[%s] failed to quarantine %s: %s. Check the parent directory's permissions and available disk space; preserve the file for diagnosis.\n",
                 log_tag, path, strerror(errno));
 }
 
