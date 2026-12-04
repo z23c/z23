@@ -25,11 +25,11 @@ static bool header_admit_log_before_save(void *record, void *ctx)
     (void)ctx;
     const struct db_header_admit_log *r = record;
     if (r->height < 0) {
-        LOG_WARN("header_admit_log", "[header_admit_log] before_save REJECTED: negative height %lld", (long long)r->height);
+        LOG_WARN("header_admit_log", "Cannot save block header history: block number %lld is below zero. Use a block number of zero or greater.", (long long)r->height);
         return false;
     }
     if (r->height > 0 && !r->has_parent) {
-        LOG_WARN("header_admit_log", "[header_admit_log] before_save REJECTED: height %lld missing parent", (long long)r->height);
+        LOG_WARN("header_admit_log", "Cannot save block header history: block %lld has no previous-block reference. Include that reference and try again.", (long long)r->height);
         return false;
     }
     return true;
@@ -79,7 +79,7 @@ bool db_header_admit_log_ensure_schema(sqlite3 *db)
         ")";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        LOG_WARN("header_admit_log", "[header_admit_log] schema ensure failed: %s", err ? err : "(no message)");
+        LOG_WARN("header_admit_log", "Cannot prepare storage for block header history. Check database access and available disk space, then try again. Details: %s", err ? err : "(no message)");
         if (err) sqlite3_free(err);
         return false;
     }

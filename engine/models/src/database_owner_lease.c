@@ -398,22 +398,22 @@ static struct node_db_owner_lease *owner_lease_slot_exclusive(int slot,
 bool node_db_owner_lease_rebind(struct node_db *ndb)
 {
     if (!ndb || ndb->lifetime_owner_lease_slot < 0)
-        LOG_FAIL("db", "database owner lease rebind requires ownership");
+        LOG_FAIL("db", "Cannot renew exclusive database access: this connection does not hold the database lock. Acquire exclusive access before trying again.");
 #if defined(__APPLE__)
     char identity[NODE_DB_OWNER_PATH_MAX];
     if (!platform_path_identity(identity, sizeof(identity), ndb->path))
-        LOG_FAIL("db", "database owner rebind path is invalid");
+        LOG_FAIL("db", "Cannot renew exclusive database access: the database path could not be resolved. Check the path and its permissions, then try again.");
     pthread_mutex_lock(&g_owner_lease_mutex);
     struct node_db_owner_lease *lease =
         owner_lease_slot_exclusive(ndb->lifetime_owner_lease_slot, identity);
     pthread_mutex_unlock(&g_owner_lease_mutex);
     if (!lease)
-        LOG_FAIL("db", "database owner rebind found ambiguous ownership");
+        LOG_FAIL("db", "Cannot renew exclusive database access: a single owning connection could not be confirmed. Close other connections to this database before trying again.");
     return true;
 #else
     int replacement = owner_lease_open(ndb->path, true, true);
     if (replacement < 0)
-        LOG_FAIL("db", "database owner rebind open failed for %s: %s",
+        LOG_FAIL("db", "Cannot reopen database %s for exclusive access. Check the path and its permissions, then try again. Details: %s",
                  ndb->path, strerror(errno));
     if (owner_lease_lock(replacement) != 0) {
         int saved = errno;
@@ -429,7 +429,7 @@ bool node_db_owner_lease_rebind(struct node_db *ndb)
         pthread_mutex_unlock(&g_owner_lease_mutex);
         (void)owner_lease_unlock(replacement);
         (void)close(replacement);
-        LOG_FAIL("db", "database owner rebind found ambiguous ownership");
+        LOG_FAIL("db", "Cannot renew exclusive database access: a single owning connection could not be confirmed. Close other connections to this database before trying again.");
     }
     int retired = lease->fd;
     lease->fd = replacement;

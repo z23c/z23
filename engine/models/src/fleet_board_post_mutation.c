@@ -20,7 +20,7 @@ static enum fleet_board_wiki_write_status wiki_write_row(
     sqlite3_stmt *s = NULL;
     *found = false;
     if (!QB_PREPARE(ndb, q, s)) {
-        LOG_WARN("fleet.board", "wiki mutation select prepare failed: %s", qb_error(q));
+        LOG_WARN("fleet.board", "Cannot read the saved wiki page before saving changes. Check database access and try again. Details: %s", qb_error(q));
         return FLEET_WIKI_WRITE_STORAGE;
     }
     bool row = AR_STEP_ROW(s);
@@ -29,11 +29,11 @@ static enum fleet_board_wiki_write_status wiki_write_row(
     int rc = sqlite3_reset(s);
     sqlite3_finalize(s);
     if (rc != SQLITE_OK) {
-        LOG_WARN("fleet.board", "wiki mutation select failed: %d", rc);
+        LOG_WARN("fleet.board", "Cannot finish reading the saved wiki page. Check database access and try again. Database error: %d", rc);
         return FLEET_WIKI_WRITE_STORAGE;
     }
     if (!valid || duplicate) {
-        LOG_WARN("fleet.board", "wiki mutation held row corrupt or request ambiguous");
+        LOG_WARN("fleet.board", "Cannot safely save wiki changes: the saved entry is damaged or more than one entry matches the request. Check the saved entries before trying again.");
         return FLEET_WIKI_WRITE_CORRUPT;
     }
     *found = row;
@@ -64,7 +64,7 @@ static enum fleet_board_wiki_write_status wiki_write_replay(
     enum fleet_board_wiki_write_status status = wiki_write_row(ndb, &q, out, true, &found);
     if (status != FLEET_WIKI_WRITE_OK || !found) return status;
     if (!wiki_write_payload_same(post, &out->post)) {
-        LOG_WARN("fleet.board", "wiki mutation request marker reused with different payload");
+        LOG_WARN("fleet.board", "This wiki request ID was already used for different content. Use a new request ID for these changes.");
         return FLEET_WIKI_WRITE_COLLISION;
     }
     return FLEET_WIKI_WRITE_REPLAY;
