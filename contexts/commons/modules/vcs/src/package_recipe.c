@@ -882,7 +882,7 @@ static bool recipe_list_in_manifest(
     for (size_t i = 0; i < list->count; i++) {
         if (!recipe_manifest_has_file(m, list->items[i])) {
             if (detail_out && detail_cap > 0)
-                snprintf(detail_out, detail_cap, "%s: %s", list_name,
+                snprintf(detail_out, detail_cap, "%s: %s is not in the package; add the file or update the recipe", list_name,
                          list->items[i]);
             return false;
         }

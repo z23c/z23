@@ -152,12 +152,14 @@ static enum vcs_package_deps_error deps_parse_edge_label(
     if (lv) {
         const char *s = lv->type == JSON_STR ? json_get_str(lv) : NULL;
         if (!s || strlen(s) >= dst_cap) {
-            deps_detail(detail, detail_cap, "dependencies[%zu].%s", i, key);
+            deps_detail(detail, detail_cap,
+                        "dependencies[%zu].%s: use a text label that fits the field", i, key);
             return err_code;
         }
         (void)snprintf(dst, dst_cap, "%s", s);
         if (!deps_label_ok(dst, dst_cap)) {
-            deps_detail(detail, detail_cap, "dependencies[%zu].%s", i, key);
+            deps_detail(detail, detail_cap,
+                        "dependencies[%zu].%s: use a nonempty label with printable ASCII and no spaces", i, key);
             return err_code;
         }
     }

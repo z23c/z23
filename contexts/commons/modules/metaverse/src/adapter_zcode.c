@@ -236,13 +236,13 @@ static void zcode_set_reason(struct metaverse_property_view *out,
     } else if (!f->have_manifest &&
                f->manifest_status == MV_MANIFEST_READ_ABSENT)
         snprintf(out->reason, sizeof(out->reason),
-                 "no manifest wire stored for this root: byte counts are the "
-                 "release's own claim, not measured");
+                 "No file manifest is stored for this package. Byte counts "
+                 "come from the release and have not been measured. Fetch the package to verify them.");
     else if (!f->have_manifest &&
              f->manifest_status != MV_MANIFEST_READ_ABSENT)
         snprintf(out->reason, sizeof(out->reason),
-                 "manifest wire is %s: byte counts are the release's own "
-                 "claim, not measured",
+                 "The file manifest could not be read (%s). Byte counts come "
+                 "from the release and have not been measured. Fetch a verified copy of the package.",
                  mv_manifest_read_status_name(f->manifest_status));
     else if (!f->m.root_matches_name)
         snprintf(out->reason, sizeof(out->reason),
