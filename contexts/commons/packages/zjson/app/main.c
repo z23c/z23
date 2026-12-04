@@ -47,7 +47,7 @@ int main(void) {
       line[--n] = '\0';
     char *tab = strchr(line, '\t');
     if (!tab || tab == line) {
-      fprintf(stderr, "zjson: expected non-empty key<TAB>value line\n");
+      fprintf(stderr, "zjson: expected non-empty key<TAB>value line; separate each key and value with a tab, not spaces\n");
       return 1;
     }
     zjson_key_n(&w, line, (size_t)(tab - line));

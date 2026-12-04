@@ -41,7 +41,7 @@ static bool cli_read(FILE *source, size_t *len) {
   if (*len == sizeof input && !ferror(source))
     (void)fgetc(source); /* Distinguish exact capacity from one extra byte. */
   if (ferror(source) || !feof(source)) {
-    fprintf(stderr, "zjsonp: read error or input over %d bytes\n",
+    fprintf(stderr, "zjsonp: read error or input over %d bytes; check that the input is readable and no larger than this limit\n",
             MAX_INPUT);
     return false;
   }

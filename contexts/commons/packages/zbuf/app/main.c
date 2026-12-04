@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     errno = 0;
     long m = strtol(argv[1], &end, 10);
     if (end == argv[1] || *end != '\0' || m < 0 || errno == ERANGE) {
-      fprintf(stderr, "zbuf: bad max\n");
+      fprintf(stderr, "zbuf: bad max; enter a non-negative whole number of bytes, or omit MAX for the default 1 MiB limit\n");
       return 2;
     }
     max = (size_t)m;
