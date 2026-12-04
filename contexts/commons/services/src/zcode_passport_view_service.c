@@ -34,7 +34,7 @@ static bool render(enum zcode_passport_view_mode_v1 mode,
     case ZCODE_PASSPORT_VIEW_COMMIT:
         (void)snprintf(
             out->capability, sizeof(out->capability), "%s",
-            "the external signature and canonical Passport wire are verified");
+            "The supplied signature and Passport data format have been checked. Run the next command to verify the Passport.");
         (void)snprintf(out->next_action, sizeof(out->next_action), "%s",
                        "zcode passport verify --passport=<passport>");
         break;

@@ -67,7 +67,7 @@ static bool render_guide(struct zcode_package_guide_result_v1 *out)
     out->publication_static = true;
     out->execution_static = true;
     (void)snprintf(out->live_surface, sizeof(out->live_surface), "%s",
-                   "bounded package search, release metadata, publication readiness and workflow text");
+                   "Search packages, view release details, and check what is needed before publishing.");
     (void)snprintf(out->static_boundary, sizeof(out->static_boundary), "%s",
                    "CAS/index reads, signatures, publication, fetch, install, build, execution, storage and network effects");
     (void)snprintf(out->next_command, sizeof(out->next_command), "%s",

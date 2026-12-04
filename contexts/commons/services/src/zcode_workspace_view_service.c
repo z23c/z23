@@ -77,7 +77,7 @@ static bool render_manifest(enum zcode_workspace_manifest_view_mode_v1 mode,
                    "workspace_manifest.v1");
     if (mode == ZCODE_WORKSPACE_MANIFEST_VIEW_PLAN) {
         (void)snprintf(out->capability, sizeof(out->capability), "%s",
-                       "exact manifest commitment is ready for offline signature");
+                       "The fingerprint of this exact workspace manifest is ready to sign offline. Follow the next action to sign it.");
         (void)snprintf(out->next_action, sizeof(out->next_action), "%s",
                        "offline-sign payload, then zcode workspace manifest commit");
     } else {
