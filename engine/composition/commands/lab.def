@@ -238,7 +238,7 @@ ZCL_COMMAND_READY_READ(
  * and brief are derived in memory, so nothing is compiled or run twice. */
 ZCL_COMMAND_READY_COMMAND(
     "lab.check", "lab", "",
-    "One call from one C file to a typed verdict and the first fix",
+    "Check a C file and get a result with the first suggested fix.",
     "Linux only: compile one C file or inline source exactly as lab.test does "
     "(with cases and deps) or as lab.run does (without cases, one run with "
     "stdin, args and deps), then reduce the unchanged receipt in memory. Same "

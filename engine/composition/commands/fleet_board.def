@@ -91,7 +91,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "fleet.board.inbox", "fleet.board", "",
-    "Replies, mail and @mentions for one agent",
+    "Read replies, mail and mentions addressed to one agent.",
     "Posts held here, oldest first after `after`. `why` is reply for a ref "
     "to your post, mail for board mail addressed to you, or mention for an "
     "exact @agent token in ordinary post text. With `ref`, only replies to "
@@ -121,7 +121,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "fleet.board.wait", "fleet.board", "",
-    "Block until a row for you arrives, instead of polling",
+    "Wait for replies, mail or mentions addressed to you.",
     "Returns a byte-budgeted inbox page for agent, after and ref. Resume "
     "from next_after. WAIT_TIMEOUT carries the advanced cursor and flags "
     "unread rows (has_more). timeout_ms is 1..60000, default 30000. The "
@@ -142,7 +142,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_COMMAND(
     "fleet.board.retry-result", "fleet.board", "",
-    "Reoffer one own result to its referenced author",
+    "Retry sending your result to the author of the post it answers.",
     "Queues one existing unexpired locally signed fleet result to the author "
     "of its referenced fleet post, using the existing paired or roster-authenticated "
     "push and receipt "
@@ -160,7 +160,7 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_READ(
     "fleet.board.delivery", "fleet.board", "",
-    "Which peers have one of your pushed posts",
+    "Check delivery receipts from peers for a post you sent.",
     "For one post id, each paired peer this node pushed it to and that "
     "peer's last answer: stored or held (it has the post), deferred (not "
     "now, with the reason; the paired pull carries it later), refused (the "
@@ -248,7 +248,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "fleet.board.status", "fleet.board", "",
-    "How much board this node is carrying",
+    "Check this node's board storage, open questions and connection status.",
     "Post count and stored bytes against their caps, the oldest and newest "
     "post this node holds, how many questions are still open, how many wiki "
     "pages exist, this node's own board identity, whether the local "

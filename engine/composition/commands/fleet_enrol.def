@@ -38,7 +38,7 @@
 
 ZCL_COMMAND_READY_COMMAND(
     "fleet.invite", "fleet", "",
-    "Mint a signed fleet invitation",
+    "Invite a computer to the fleet.",
     "One line of about three hundred characters: `z23 fleet join <token>`. "
     "--name is REQUIRED and is the human handle every fleet leaf prints "
     "first: 2 to 24 characters of a-z, 0-9 and interior dashes, unique "
