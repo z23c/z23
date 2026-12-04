@@ -19,6 +19,14 @@
 #define DL_LOG_CAP   (2u * 1024u * 1024u)
 #define DL_NOTE_MAX  512u
 
+/* The lander environment and its speculative replay share storage for 24
+ * rows. The command registry separately bounds explicit forecast input. */
+#define DL_TRAIN_MAX 24
+#define DL_TRAIN_SEQ_DIGITS 19
+/* "1:", 64 SHA3 hex digits, ':', then seq=Git-OID entries. Each entry
+ * reserves a comma, with the last comma's byte used for the terminator. */
+#define DL_TRAIN_GROUP_CAP (67 + DL_TRAIN_MAX * (DL_TRAIN_SEQ_DIGITS + 42))
+
 /* Attempt ceiling for a host-load retry (a source-identity race or a
  * timeout). A real red dimension is terminal on the first attempt. */
 #define DL_ATTEMPT_MAX 3
@@ -119,7 +127,7 @@ struct dl_row {
     long long train_solo;
     char train_commit[80];
     /* Versioned, replicated split cohort; empty retains legacy behavior. */
-    char train_group[768];
+    char train_group[DL_TRAIN_GROUP_CAP];
     /* The core seal the rebase re-derived (native_dev_land_reseal.c): the
      * ROOT the row's last ritual commit carried and the ROOT it carries on
      * the new main. Both "" when nothing was re-derived. Optional on disk. */
@@ -408,7 +416,6 @@ void dl_train_status(struct json_value *inflight, const struct dl_row *rows,
 /* The train's stacking, shared with the advisory speculative prediction
  * (native_dev_land_speculative.c). A train is the head's prepared tip plus up
  * to DL_TRAIN_MAX - 1 stacked members, each rebased on the previous. */
-#define DL_TRAIN_MAX ZCL_LAND_TRAIN_MAX
 #define DL_STR_(x) #x
 #define DL_STR(x) DL_STR_(x)
 struct dl_train {
@@ -422,7 +429,7 @@ struct dl_train {
  * dl_rebase_pair for the advisory speculative prediction. */
 typedef int (*dl_rebase_fn)(const struct dl_dirs *, struct dl_row *,
                             const char *, char *, size_t);
-/* ZCL_LAND_TRAIN_WIDTH as the driver reads it: 2..DL_TRAIN_MAX, else 0 (no train). */
+/* ZCL_LAND_TRAIN_WIDTH: canonical decimal in 2..DL_TRAIN_MAX, else 1 (solo). */
 size_t dl_train_width(void);
 /* A row that may head a train or ride in one. */
 bool dl_train_fresh(const struct dl_row *r);

@@ -9,8 +9,8 @@
  * across rows stays refused, so the one lever left is fewer proofs per
  * landed row: rows per proof 1 -> up to ZCL_LAND_TRAIN_WIDTH.
  *
- * OFF BY DEFAULT. ZCL_LAND_TRAIN_WIDTH unset, "1" or anything but a whole
- * number 2..DL_TRAIN_MAX is today's behaviour exactly: one row, one proof, one push.
+ * OFF BY DEFAULT. A canonical decimal ZCL_LAND_TRAIN_WIDTH in 2..DL_TRAIN_MAX
+ * enables trains. Other values use one row, one proof, one push.
  *
  * WHAT. With width N, dl_train_prepare_first() runs after the head rebase,
  * before its solo lint and dependencies. Up to N-1 joinable queued rows are
@@ -114,11 +114,11 @@ static bool dl_train_group_parse(const char *s, struct dl_train_group *g)
     if (strspn(s, "0123456789abcdef") != 64) return false;
     s += 64;
     if (*s++ != ':') return false;
-    while (*s && g->n < DL_TRAIN_MAX) {
+    while (*s) {
         s = dl_group_entry(s, g);
         if (!s) return false;
         if (!*s) break;
-        if (*s++ != ',' || !*s) return false;
+        if (g->n == DL_TRAIN_MAX || *s++ != ',' || !*s) return false;
     }
     return !*s && g->n >= 2;
 }
@@ -137,13 +137,14 @@ size_t dl_train_width(void)
 {
     const char *s = getenv("ZCL_LAND_TRAIN_WIDTH");
     size_t width = 0;
-    if (!s || !*s) return 0;
+    if (!s || *s < '1' || *s > '9') return 1;
     for (; *s; s++) {
-        if (*s < '0' || *s > '9') return 0;
+        if (*s < '0' || *s > '9') return 1;
+        /* The previous iteration left width at most DL_TRAIN_MAX. */
         width = width * 10 + (size_t)(*s - '0');
-        if (width > DL_TRAIN_MAX) return 0;
+        if (width > DL_TRAIN_MAX) return 1;
     }
-    return width >= 2 ? width : 0;
+    return width;
 }
 
 /* A row that may head a train or ride in one. */
@@ -384,7 +385,7 @@ struct dl_split_edit {
     struct dl_group_member members[DL_CULPRIT_MAX];
     bool suspect[DL_CULPRIT_MAX];
     size_t planned, first, count;
-    bool updated, group_named;
+    bool updated;
 };
 
 static bool dl_split_descriptor(char *out, size_t cap, const char *intent,
@@ -486,6 +487,9 @@ static int dl_split_snapshot(struct dl_row *rows, size_t n, void *context)
     if (collected < 2)
         return -1;
     size_t count = (size_t)collected;
+    /* Large cohorts bypass the bounded advisory planner and halve exactly. */
+    if (count > DL_CULPRIT_MAX)
+        return 0;
     dl_split_order(members, count);
     if (members[0]->seq != e->head->seq ||
         strcmp(members[0]->tip, e->head->tip) ||
@@ -507,7 +511,7 @@ static size_t dl_split_group_order(struct dl_split_edit *e,
 {
     size_t order[DL_CULPRIT_MAX];
     struct dl_row *sorted[DL_CULPRIT_MAX];
-    if (e->planned != count)
+    if (count > DL_CULPRIT_MAX || e->planned != count)
         return 0;
     for (size_t i = 0; i < count; i++)
         if (members[i]->seq != e->members[i].seq ||
@@ -535,9 +539,10 @@ static int dl_split_edit_rows(struct dl_row *rows, size_t n, void *context)
         !dl_split_matches_group(e->head, members, count)) return -1;
     struct dl_row *head = members[0];
     size_t first = dl_split_group_order(e, members, count);
+    e->first = first;
+    e->count = count;
     if (!first) first = (count + 1) / 2;
-    e->first = first; e->count = count;
-    char group[2][768] = {{0}};
+    char group[2][DL_TRAIN_GROUP_CAP] = {{0}};
     if ((first > 1 && !dl_split_descriptor(group[0], sizeof(group[0]), e->head->proof_intent, members, first, 0)) ||
         (count - first > 1 && !dl_split_descriptor(group[1], sizeof(group[1]), e->head->proof_intent, members + first, count - first, 1))) return -1;
 #if defined(ZCL_TESTING)
@@ -572,7 +577,6 @@ static bool dl_train_split(const struct dl_dirs *d, struct dl_row *row,
     struct dl_split_edit edit = { .head = row };
     char groups[DL_GROUP_MAX][128] = {{0}};
     size_t count = dl_group_parse(detail, groups, DL_GROUP_MAX);
-    edit.group_named = count != 0;
     if (count && dl_rows_edit(d, dl_split_snapshot, &edit) && edit.planned)
         (void)dl_group_select(d->wt, row->base, edit.members, edit.planned,
                               groups, count, edit.suspect, row);
@@ -584,7 +588,7 @@ static bool dl_train_split(const struct dl_dirs *d, struct dl_row *row,
     if (getenv("ZCL_LAND_TEST_DIE_AFTER_TRAIN_SPLIT")) _exit(84);
 #endif
     *row = edit.result;
-    if (edit.group_named) {
+    if (edit.first) {
         char line[96];
         (void)snprintf(line, sizeof(line), "train: group culprit split %zu+%zu\n",
                        edit.first, edit.count - edit.first);
@@ -754,6 +758,7 @@ bool dl_train_stack_rows(const struct dl_dirs *d,
     struct dl_train_group group;
     bool loaded = true, touched = false;
     (void)snprintf(t->tip, sizeof(t->tip), "%s", head->local);
+    if (width > DL_TRAIN_MAX) return false;
     if (head->train_group[0]) {
         loaded = dl_train_group_parse(head->train_group, &group) &&
                  dl_train_group_intact(head, rows, n);
@@ -962,7 +967,7 @@ static bool dl_train_drop_mark(const struct dl_dirs *d, const struct dl_row *hea
 static bool dl_train_restack(const struct dl_dirs *d, const struct dl_row *head,
                              struct dl_train *t, const struct dl_culprit *c)
 {
-    struct dl_row keep[DL_TRAIN_MAX - 1];
+    struct dl_row keep[DL_CULPRIT_MAX - 1];
     size_t kept = 0;
     for (size_t j = 0; j < t->n; j++)
         if (!c->hit[j + 1])
@@ -987,7 +992,8 @@ enum dl_cull { DL_CULL_NONE, DL_CULL_RESTACKED, DL_CULL_HEAD, DL_CULL_STOP };
 static enum dl_cull dl_train_cull(const struct dl_dirs *d, struct dl_row *head,
                                   struct dl_train *t)
 {
-    const char *from[DL_TRAIN_MAX], *to[DL_TRAIN_MAX];
+    if (t->n >= DL_CULPRIT_MAX) return DL_CULL_NONE;
+    const char *from[DL_CULPRIT_MAX], *to[DL_CULPRIT_MAX];
     struct dl_culprit c;
     from[0] = head->base;
     to[0] = head->local;
@@ -1112,13 +1118,16 @@ static int dl_train_bind_edit(struct dl_row *rows, size_t n, void *context)
 static void dl_train_log_bound(const struct dl_row *row,
                                const struct dl_train *t)
 {
-    char line[512];
-    int used = snprintf(line, sizeof(line), "train: seq=%lld heads %zu rows "
-                        "at %.40s:", row->seq, t->n + 1, row->local);
-    for (size_t j = 0; j < t->n && used > 0 && (size_t)used < sizeof(line);
-         j++)
-        used += snprintf(line + used, sizeof(line) - (size_t)used, " %lld",
-                         t->m[j].seq);
+    char line[128 + (DL_TRAIN_MAX - 1) * (1 + DL_TRAIN_SEQ_DIGITS)];
+    int written = snprintf(line, sizeof(line), "train: seq=%lld heads %zu rows "
+                           "at %.40s:", row->seq, t->n + 1, row->local);
+    if (written < 0 || (size_t)written >= sizeof(line)) return;
+    size_t used = (size_t)written;
+    for (size_t j = 0; j < t->n; j++) {
+        written = snprintf(line + used, sizeof(line) - used, " %lld", t->m[j].seq);
+        if (written < 0 || (size_t)written >= sizeof(line) - used) return;
+        used += (size_t)written;
+    }
     dl_log(row, line);
     dl_log(row, "\n");
 }
