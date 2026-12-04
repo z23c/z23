@@ -33,14 +33,14 @@ static bool parse_result_obj_int(const char *raw, const char *field,
 {
     const char *body = strstr(raw, "\r\n\r\n");
     if (!body) {
-        snprintf(err, err_sz, "no http body separator");
+        snprintf(err, err_sz, "Incomplete HTTP response; check the RPC host and port.");
         return false;
     }
     body += 4;
 
     struct json_value v = {0};
     if (!json_read(&v, body, strlen(body))) {
-        snprintf(err, err_sz, "json parse failed");
+        snprintf(err, err_sz, "Cannot read the RPC response as JSON; check the RPC endpoint.");
         json_free(&v);
         return false;
     }
@@ -55,13 +55,13 @@ static bool parse_result_obj_int(const char *raw, const char *field,
                 return false;
             }
         }
-        snprintf(err, err_sz, "no .result object");
+        snprintf(err, err_sz, "RPC response has no result object; check zclassicd's RPC service.");
         json_free(&v);
         return false;
     }
     const struct json_value *f = json_get(result, field);
     if (!f || f->type != JSON_INT) {
-        snprintf(err, err_sz, "result.%s missing or not an int", field);
+        snprintf(err, err_sz, "RPC result.%s must be a whole number; check zclassicd's RPC response.", field);
         json_free(&v);
         return false;
     }

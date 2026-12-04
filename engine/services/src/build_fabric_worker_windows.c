@@ -28,6 +28,6 @@ struct zcl_result build_fabric_worker_execute(
         -1,
         "windows-build-fabric-execution-refused: restricted-token Job Object "
         "low-integrity/AppContainer resource-limit network-denial sandbox "
-        "qualification is not complete");
+        "checks are incomplete. Use a qualified worker to run this build.");
 }
 #endif

@@ -180,8 +180,9 @@ static void note_unreachable(const struct slo_probe_config *cfg,
     if (r->streak >= cfg->blind_streak)
         SLO_NOTE(out,
                  "BLIND instance=%s unreachable for %lld consecutive polls "
-                 "(threshold %lld); fix the node or remove its row from the "
-                 "instance table detail=%s",
+                 "(threshold %lld); check that the node is running and "
+                 "reachable, or remove its entry from the instance table "
+                 "if you no longer use it detail=%s",
                  r->at->name, (long long)r->streak,
                  (long long)cfg->blind_streak, detail);
     else
