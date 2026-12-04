@@ -384,25 +384,25 @@ void cyber_dragon_enter_phase(cyber_dragon_t* dragon, dragon_phase_t phase) {
     
     switch (phase) {
         case DRAGON_PHASE_AERIAL:
-            printf("CYBER DRAGON: AERIAL COMBAT PHASE!\n");
+            printf("Cyber Dragon: the aerial battle has begun. Keep moving to avoid its attacks.\n");
             break;
             
         case DRAGON_PHASE_RAGE:
-            printf("CYBER DRAGON: RAGE MODE ACTIVATED!\n");
+            printf("Cyber Dragon is enraged and moves and turns faster. Keep your distance.\n");
             dragon->speed *= 1.5f;
             dragon->turn_rate *= 1.5f;
             dragon->aggression = 0.8f;
             break;
             
         case DRAGON_PHASE_FINAL:
-            printf("CYBER DRAGON: FINAL DESPERATION PHASE!\n");
+            printf("Cyber Dragon has entered its final phase. Its weak points are now exposed: aim for them.\n");
             dragon->speed *= 2.0f;
             dragon->aggression = 1.0f;
             dragon->weak_points_exposed = true;  // Permanent weak points
             break;
             
         case DRAGON_PHASE_DEATH:
-            printf("CYBER DRAGON: DEFEATED!\n");
+            printf("Cyber Dragon defeated! The boss battle is over.\n");
             dragon->current_attack = DRAGON_IDLE;
             cyber_dragon_spawn_death_explosion(dragon);
             break;

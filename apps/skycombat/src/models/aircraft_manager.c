@@ -60,7 +60,7 @@ static void steer_toward_target(managed_aircraft_t* ai, Vector3 to_target, float
 aircraft_manager_t* aircraft_manager_create(void) {
     aircraft_manager_t* manager = calloc(1, sizeof(aircraft_manager_t));
     if (!manager) {
-        fprintf(stderr, "ERROR: Failed to allocate aircraft manager\n");
+        fprintf(stderr, "ERROR: There is not enough memory to prepare the aircraft roster. Close other apps and try starting the game again.\n");
         return NULL;
     }
     

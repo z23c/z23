@@ -121,15 +121,15 @@ static float aircraft_wrap_coordinate(float coordinate) {
 void aircraft_wrap_position(aircraft_t* aircraft) {
     /* Recover each invalid component without discarding valid axes. */
     if (!isfinite(aircraft->position.x)) {
-        fprintf(stderr, "aircraft_wrap_position: nonfinite x; resetting to center\n");
+        fprintf(stderr, "The aircraft's horizontal position (x) is invalid. Resetting that position to the arena center so play can continue.\n");
         aircraft->position.x = 0;
     }
     if (!isfinite(aircraft->position.z)) {
-        fprintf(stderr, "aircraft_wrap_position: nonfinite z; resetting to center\n");
+        fprintf(stderr, "The aircraft's horizontal position (z) is invalid. Resetting that position to the arena center so play can continue.\n");
         aircraft->position.z = 0;
     }
     if (!isfinite(aircraft->position.y)) {
-        fprintf(stderr, "aircraft_wrap_position: nonfinite height; resetting to minimum\n");
+        fprintf(stderr, "The aircraft's height is invalid. Resetting it to the minimum flying height so play can continue.\n");
         aircraft->position.y = WORLD_MIN_HEIGHT;
     }
     aircraft->position.x = aircraft_wrap_coordinate(aircraft->position.x);
