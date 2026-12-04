@@ -20,9 +20,8 @@
  *     path handles that case instead — see boot_sd_watchdog.c)
  *   - dump_state_json shape
  *
- * This is the decision function, not the real 30 s wall-clock wait or an
- * actual re-exec — every case injects its own heartbeat/clock values, so
- * the whole file runs in well under a second. */
+ * Watchdog ages are injected. The lock test uses a bounded wait for
+ * completion while holding the real mutex. */
 
 #include "test/test_core.h"
 #include "util/supervisor_backstop.h"
@@ -30,12 +29,295 @@
 #include "util/boot_phase.h"
 #include "json/json.h"
 #include "config/boot_internal.h"
+#include "base/safe_alloc.h"
+#include "framework/condition.h"
+#include "platform/time_compat.h"
+#include "services/service_state_driver.h"
+#include "storage/progress_store.h"
+#include "supervisors/self_heal.h"
+#include "util/blocker.h"
+#include "util/reducer_drive_guard.h"
+#include "util/service_state.h"
+#include "validation/main_state.h"
+
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #define BS_CHECK(name, expr) do { \
     printf("supervisor_backstop: %s... ", (name)); \
     if ((expr)) printf("OK\n"); \
     else { printf("FAIL\n"); failures++; } \
 } while (0)
+
+static void *backstop_self_heal_pass(void *arg)
+{
+    int done_fd = *(int *)arg;
+    self_heal_test_run_once();
+    if (write(done_fd, "x", 1) != 1)
+        return arg;
+    return NULL;
+}
+
+static bool backstop_wait_signal(int fd, char expected)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    char signal_byte;
+    return poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN) &&
+           read(fd, &signal_byte, 1) == 1 && signal_byte == expected;
+}
+
+static int backstop_check_pass(void)
+{
+    int failures = 0;
+    int done[2];
+    int rc = pipe(done);
+    BS_CHECK("created pass completion pipe", rc == 0);
+    if (rc != 0)
+        return failures;
+    pthread_t worker;
+    rc = pthread_create(&worker, NULL, backstop_self_heal_pass, &done[1]);
+    BS_CHECK("started one self-heal pass", rc == 0);
+    if (rc == 0) {
+        bool completed = backstop_wait_signal(done[0], 'x');
+        BS_CHECK("self-heal pass completes while progress_store_tx_lock is held",
+                 completed);
+        if (!completed) {
+            progress_store_tx_unlock();
+            pthread_join(worker, NULL);
+            progress_store_tx_lock();
+        } else {
+            pthread_join(worker, NULL);
+        }
+    }
+    close(done[0]);
+    close(done[1]);
+    return failures;
+}
+
+static int backstop_poll_fd;
+
+static void backstop_poll_hook(bool before_driver)
+{
+    if (!before_driver) {
+        (void)!write(backstop_poll_fd, "d", 1);
+        return;
+    }
+    char resume;
+    if (write(backstop_poll_fd, "s", 1) == 1)
+        (void)!read(backstop_poll_fd, &resume, 1);
+}
+
+static bool backstop_wait_for_service_advance(void)
+{
+    int64_t deadline = platform_time_monotonic_us() + 1000000;
+    while (service_state_current() == SERVICE_STATE_SYNCING &&
+           platform_time_monotonic_us() < deadline)
+        platform_sleep_ms(1); /* real-clock: wait for the peer thread to enter persistence */
+    return service_state_current() == SERVICE_STATE_HEALTHY;
+}
+
+static int backstop_check_service_poll(int channel[2])
+{
+    int failures = 0;
+    backstop_poll_fd = channel[1];
+    self_heal_test_set_service_poll_hook(backstop_poll_hook);
+    progress_store_tx_lock();
+    bool started = self_heal_test_start_service_poll();
+    BS_CHECK("started the service-state observer", started);
+    if (started) {
+        self_heal_test_run_once();
+        BS_CHECK("observer finishes a deferred poll while the lock is held",
+                 backstop_wait_signal(channel[0], 'd'));
+        BS_CHECK("contended auxiliary poll defers the service-state transition",
+                 service_state_current() == SERVICE_STATE_SYNCING);
+    }
+    progress_store_tx_unlock();
+    if (started) {
+        self_heal_test_run_once();
+        bool at_driver = backstop_wait_signal(channel[0], 's');
+        BS_CHECK("observer retries after lock release", at_driver);
+        if (at_driver) {
+            /* Acquire after readiness was sampled, then let the real driver
+             * proceed toward persistence while the recovery pass runs. */
+            progress_store_tx_lock();
+            BS_CHECK("released observer into post-probe contention",
+                     write(channel[0], "x", 1) == 1);
+            BS_CHECK("observer enters persistence while the transaction lock is held",
+                     backstop_wait_for_service_advance());
+            failures += backstop_check_pass();
+            progress_store_tx_unlock();
+            BS_CHECK("observer completes its retry after contention ends",
+                     backstop_wait_signal(channel[0], 'd'));
+            BS_CHECK("observer publishes the service-state transition",
+                     service_state_current() == SERVICE_STATE_HEALTHY);
+        }
+    }
+    (void)shutdown(channel[0], SHUT_WR);
+    self_heal_stop();
+    self_heal_test_set_service_poll_hook(NULL);
+    if (started) {
+        BS_CHECK("service-state observer restarts after stop",
+                 self_heal_test_start_service_poll());
+        self_heal_stop();
+    }
+    return failures;
+}
+
+static int backstop_check_service_poll_start_failure(void)
+{
+    int failures = 0;
+    struct liveness_contract duplicate;
+    liveness_contract_init(&duplicate, "self_heal.service_poll");
+    supervisor_child_id id = supervisor_register(&duplicate);
+    BS_CHECK("registered observer name collision fixture", id != SUPERVISOR_INVALID_ID);
+    if (id == SUPERVISOR_INVALID_ID)
+        return failures;
+
+    const char *label = "thread_registry_trampoline";
+    zcl_alloc_fault_fail_next(label);
+    BS_CHECK("self-heal start fails when observer registration fails", !self_heal_start());
+    BS_CHECK("observer registration failure never attempts a thread spawn",
+             zcl_alloc_fault_armed_label() == label);
+    zcl_alloc_fault_clear();
+    BS_CHECK("observer startup failure sets the operator blocker",
+             blocker_exists("self_heal.unsupervised"));
+    self_heal_stop();
+    supervisor_unregister(id);
+
+    zcl_alloc_fault_fail_next(label);
+    BS_CHECK("self-heal start fails when observer spawn fails", !self_heal_start());
+    BS_CHECK("observer spawn reached the injected failure", !zcl_alloc_fault_armed_label());
+    zcl_alloc_fault_clear();
+    self_heal_stop();
+    self_heal_stop();
+
+    id = supervisor_register(&duplicate);
+    BS_CHECK("observer spawn failure releases its supervisor registration",
+             id != SUPERVISOR_INVALID_ID);
+    if (id != SUPERVISOR_INVALID_ID)
+        supervisor_unregister(id);
+    blocker_clear("self_heal.unsupervised");
+    return failures;
+}
+
+static int backstop_self_heal_under_contention(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "supervisor-backstop", "aux-lock");
+    bool opened = progress_store_open(dir);
+    BS_CHECK("opened isolated progress store", opened);
+    if (!opened) {
+        test_cleanup_tmpdir(dir);
+        return failures;
+    }
+
+    struct main_state ms;
+    main_state_init(&ms);
+    self_heal_register(&ms);
+    failures += backstop_check_service_poll_start_failure();
+    service_state_advance(SERVICE_STATE_SYNCING, "backstop fixture");
+    service_state_driver_test_set_overrides(100, 100, 0);
+
+    int channel[2];
+    int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, channel);
+    BS_CHECK("created observer fixture channel", rc == 0);
+    if (rc == 0) {
+        failures += backstop_check_service_poll(channel);
+        close(channel[0]);
+        close(channel[1]);
+    }
+
+    service_state_driver_test_clear_overrides();
+    service_state_advance(SERVICE_STATE_BOOT, "boot");
+    self_heal_test_reset();
+    condition_engine_reset_for_testing();
+    main_state_free(&ms);
+    progress_store_close();
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static void backstop_stalled_reducer(struct liveness_contract *contract)
+{
+    int fd = *(int *)contract->ctx;
+    reducer_drive_enter_labeled("backstop_fixture");
+    progress_store_tx_lock();
+    char release;
+    if (write(fd, "x", 1) == 1)
+        (void)!read(fd, &release, 1);
+    progress_store_tx_unlock();
+    reducer_drive_exit();
+}
+
+static void *backstop_run_due_ticks(void *arg)
+{
+    (void)arg;
+    supervisor_run_due_ticks_for_testing();
+    return NULL;
+}
+
+static int backstop_stalled_reducer_withholds(void)
+{
+    int failures = 0;
+    int channel[2];
+    int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, channel);
+    BS_CHECK("created reducer stall fixture channel", rc == 0);
+    if (rc != 0)
+        return failures;
+
+    const int64_t freeze = SUPERVISOR_BACKSTOP_DEFAULT_FREEZE_US;
+    struct liveness_contract reducer;
+    liveness_contract_init(&reducer, "backstop_fixture.reducer");
+    reducer.ctx = &channel[1];
+    reducer.on_tick = backstop_stalled_reducer;
+    atomic_store(&reducer.tick_pending, true);
+    supervisor_tick_runner_setup_for_testing(freeze / 1000000);
+    supervisor_child_id id = supervisor_register(&reducer);
+    BS_CHECK("registered reducer stall fixture", id != SUPERVISOR_INVALID_ID);
+    pthread_t worker;
+    rc = pthread_create(&worker, NULL, backstop_run_due_ticks, NULL);
+    BS_CHECK("started reducer stall fixture", rc == 0);
+    if (rc == 0) {
+        long tid = 0;
+        bool ready = backstop_wait_signal(channel[0], 'x') &&
+                     progress_store_tx_holder(&tid, NULL);
+        BS_CHECK("reducer drive holds the progress lock while parked",
+                 ready && reducer_drive_active() &&
+                 strcmp(supervisor_active_callback_name(), "backstop_fixture.reducer") == 0);
+        if (ready) {
+            supervisor_sweep_once_for_testing();
+            bool sweep_alive = boot_sd_watchdog_test_sweep_alive(
+                supervisor_sweep_heartbeat(),
+                platform_time_monotonic_us() - supervisor_sweep_last_us());
+            bool fresh = supervisor_tick_runner_last_hb_age_us() < freeze;
+            BS_CHECK("a healthy watchdog gate keeps pinging during lock ownership",
+                     boot_sd_watchdog_test_gate_decide(
+                         boot_sd_watchdog_test_runtime_pillars(sweep_alive, fresh, true),
+                         &tid, 1, true));
+            /* Inject the elapsed budget while the drive is actually parked,
+             * with no work or bounded-wait lease for the stalled pillar. */
+            supervisor_tick_runner_backdate_hb_for_testing(freeze);
+            bool tick_alive = boot_sd_watchdog_test_pillar_alive(
+                supervisor_tick_runner_last_hb_age_us() < freeze, false, false);
+            bool runtime_alive = boot_sd_watchdog_test_runtime_pillars(
+                sweep_alive, tick_alive, true);
+            BS_CHECK("stalled reducer withholds the watchdog ping with a fresh sweep",
+                     !boot_sd_watchdog_test_gate_decide(runtime_alive, &tid, 1, true));
+        }
+        (void)shutdown(channel[0], SHUT_WR);
+        pthread_join(worker, NULL);
+        BS_CHECK("reducer stall fixture released", !reducer_drive_active());
+    }
+    if (id != SUPERVISOR_INVALID_ID)
+        supervisor_unregister(id);
+    supervisor_reset_for_testing();
+    close(channel[0]);
+    close(channel[1]);
+    return failures;
+}
 
 int test_supervisor_backstop(void)
 {
@@ -312,6 +594,8 @@ int test_supervisor_backstop(void)
                  !boot_sd_watchdog_test_sweep_alive(7, freeze * 4));
     }
 
+    failures += backstop_self_heal_under_contention();
+    failures += backstop_stalled_reducer_withholds();
     supervisor_backstop_test_reset();
     return failures;
 }

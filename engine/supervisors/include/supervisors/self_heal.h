@@ -27,11 +27,10 @@ struct main_state;
  * "self_heal.unsupervised" blocker + emits EV_OPERATOR_NEEDED. */
 void self_heal_register(struct main_state *ms);
 
-/* Spawn the dedicated `zcl_self_heal` condition-runner thread. Must be called
- * after self_heal_register(). Idempotent. Returns true if the runner is
- * running (already-started counts as success); false if registration never
- * succeeded or the thread could not be spawned (a loud blocker is set on
- * spawn failure). The thread exits on the global shutdown flag. */
+/* Start the condition runner and its supervised service-state observer
+ * after self_heal_register(). Idempotent. Returns true when both threads
+ * started. Startup failures are logged and any partial start is rolled back.
+ * Both threads exit on the global shutdown flag. */
 bool self_heal_start(void);
 
 /* Non-blocking: ask the runner to stop without joining it, so a later
@@ -39,8 +38,8 @@ bool self_heal_start(void);
  * if the runner never started. */
 void self_heal_request_stop(void);
 
-/* Request the runner thread stop and join it. Idempotent; safe if never
- * started. Used by tests and orderly shutdown. */
+/* Stop and join the condition runner and its service-state observer.
+ * Idempotent and safe before start. */
 void self_heal_stop(void);
 
 #ifdef ZCL_TESTING
@@ -49,6 +48,16 @@ void self_heal_test_reset(void);
 
 /* Install the pause-hold condition filter without registering the runner. */
 void self_heal_test_install_hold_filter(void);
+
+/* Run one registered self-heal pass without starting the periodic worker. */
+void self_heal_test_run_once(void);
+
+/* Observe the optional worker after its readiness probe and after each poll
+ * completes or defers. Install and clear while the worker is stopped. */
+typedef void (*self_heal_test_service_poll_fn)(bool before_driver);
+void self_heal_test_set_service_poll_hook(self_heal_test_service_poll_fn hook);
+/* Start only the observer after registration, with passes driven by the test. */
+bool self_heal_test_start_service_poll(void);
 #endif
 
 #endif /* ZCL_SELF_HEAL_SUPERVISOR_H */
