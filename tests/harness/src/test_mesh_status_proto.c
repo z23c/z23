@@ -4,6 +4,10 @@
 #include "test/test_core.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/ed25519.h"
 #include "models/mesh_pairing.h"
 #include "session/mesh_status_proto.h"
@@ -61,7 +65,7 @@ static bool make_receipt(struct mesh_status_receipt_v1 *receipt,
     memcpy(receipt->responder_master_pubkey,
            request->target_master_pubkey, 32);
     ed25519_keypair(receipt->responder_online_pubkey, secret, seed);
-    memset(secret, 0, sizeof(secret));
+    memory_cleanse(secret, sizeof(secret));
     fill_bytes(receipt->responder_noise_static, 0x42);
     memcpy(receipt->transcript_hash, request->transcript_hash, 32);
     receipt->connection_generation = request->connection_generation;
@@ -456,10 +460,264 @@ static int receipt_request_binding(void)
     return failures;
 }
 
+static int pq_wire_checks(const uint8_t *wire, const uint8_t *pk)
+{
+    int failures = 0;
+    TEST_CASE("PQ status exact wire freshness pin and transactional decode") {
+        struct mesh_status_pq decoded, sentinel;
+        uint8_t trial[MESH_STATUS_PQ_WIRE_BYTES + 1], wrong[48];
+        memset(&sentinel, 0xa5, sizeof(sentinel));
+        decoded = sentinel;
+        ASSERT(mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                    100, pk, &decoded));
+        ASSERT_EQ(decoded.issued_at, 100u);
+        ASSERT_EQ(decoded.expires_at, 200u);
+        ASSERT_EQ(decoded.queue_depth, UINT32_MAX);
+        ASSERT_EQ(decoded.completed_jobs, UINT64_MAX);
+        ASSERT(mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                    200, NULL, &decoded));
+        decoded = sentinel;
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                     99, pk, &decoded));
+        ASSERT(memcmp(&decoded, &sentinel, sizeof(decoded)) == 0);
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                     201, pk, &decoded));
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES - 1,
+                                     150, pk, &decoded));
+        memcpy(trial, wire, MESH_STATUS_PQ_WIRE_BYTES);
+        trial[MESH_STATUS_PQ_WIRE_BYTES] = 0;
+        ASSERT(!mesh_status_pq_verify(trial, sizeof(trial), 150, pk, &decoded));
+        memcpy(wrong, pk, sizeof(wrong));
+        wrong[0] ^= 1;
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                     150, wrong, &decoded));
+        ASSERT(memcmp(&decoded, &sentinel, sizeof(decoded)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int pq_tamper_checks(const uint8_t *wire, const uint8_t *pk)
+{
+    int failures = 0;
+    TEST_CASE("PQ status rejects every canonical field mutation") {
+        const size_t offsets[] = {0, 8, 10, 12, 20, 28, 32, 36, 44,
+                                  48, 80, 143, 144, 192,
+                                  MESH_STATUS_PQ_WIRE_BYTES - 1};
+        uint8_t trial[MESH_STATUS_PQ_WIRE_BYTES];
+        struct mesh_status_pq out, sentinel;
+        memset(&sentinel, 0x5a, sizeof(sentinel));
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            memcpy(trial, wire, sizeof(trial));
+            trial[offsets[i]] ^= 0x80;
+            out = sentinel;
+            ASSERT(!mesh_status_pq_verify(trial, sizeof(trial), 150, pk, &out));
+            ASSERT(memcmp(&out, &sentinel, sizeof(out)) == 0);
+        }
+        memcpy(trial, wire, sizeof(trial));
+        memset(trial + 144, 0, 48);
+        ASSERT(!mesh_status_pq_verify(trial, sizeof(trial), 150, NULL, &out));
+    } TEST_END
+    return failures;
+}
+
+static int pq_invalid_sign(const struct mesh_status_pq *valid,
+                           const uint8_t *pk, const uint8_t *sk)
+{
+    int failures = 0;
+    TEST_CASE("PQ status invalid fields leave signature outputs untouched") {
+        struct mesh_status_pq trial;
+        uint8_t out[MESH_STATUS_PQ_WIRE_BYTES], sentinel[sizeof(out)];
+        uint8_t wrong[48];
+        size_t len = 73;
+        memset(sentinel, 0xa5, sizeof(sentinel));
+        memcpy(out, sentinel, sizeof(out));
+        trial = *valid;
+        trial.state_flags = 16;
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        trial = *valid;
+        trial.expires_at = trial.issued_at - 1;
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        trial = *valid;
+        trial.peer_name[63] = 'x';
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        trial = *valid;
+        trial.peer_name[0] = '/';
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        trial.peer_name[0] = 0;
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        trial = *valid;
+        memset(trial.peer_name, 'x', sizeof(trial.peer_name));
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        trial = *valid;
+        memset(trial.signer_pk, 0, sizeof(trial.signer_pk));
+        ASSERT(!mesh_status_pq_sign(&trial, pk, sk, out, sizeof(out), &len));
+        memcpy(wrong, pk, sizeof(wrong));
+        wrong[0] ^= 1;
+        ASSERT(!mesh_status_pq_sign(valid, wrong, sk, out, sizeof(out), &len));
+        trial = *valid;
+        memcpy(trial.signer_pk, wrong, sizeof(wrong));
+        ASSERT(!mesh_status_pq_sign(&trial, wrong, sk, out, sizeof(out), &len));
+        ASSERT(!mesh_status_pq_sign(valid, pk, sk, out, sizeof(out) - 1, &len));
+        ASSERT(!mesh_status_pq_sign(NULL, pk, sk, out, sizeof(out), &len));
+        ASSERT(!mesh_status_pq_sign(valid, NULL, sk, out, sizeof(out), &len));
+        ASSERT(!mesh_status_pq_sign(valid, pk, NULL, out, sizeof(out), &len));
+        ASSERT(!mesh_status_pq_sign(valid, pk, sk, NULL, sizeof(out), &len));
+        ASSERT(!mesh_status_pq_sign(valid, pk, sk, out, sizeof(out), NULL));
+        ASSERT_EQ(len, 73u);
+        ASSERT(memcmp(out, sentinel, sizeof(out)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int pq_alias_checks(const struct mesh_status_pq *status,
+                          const uint8_t *pk, const uint8_t *sk,
+                          const uint8_t *wire)
+{
+    int failures = 0;
+    TEST_CASE("PQ status refuses input output and full capacity aliases") {
+        union {
+            max_align_t align;
+            uint8_t bytes[MESH_STATUS_PQ_WIRE_BYTES + 512];
+        } arena;
+        uint8_t saved[sizeof(arena.bytes)];
+        size_t len = 41;
+        memset(arena.bytes, 0xa5, sizeof(arena.bytes));
+        memcpy(saved, arena.bytes, sizeof(saved));
+        ASSERT(!mesh_status_pq_sign(status, pk, sk, arena.bytes,
+                                    sizeof(arena.bytes), (size_t *)arena.bytes));
+        ASSERT(!mesh_status_pq_sign(status, status->signer_pk, sk,
+                                    arena.bytes, sizeof(arena.bytes), &len));
+        ASSERT(!mesh_status_pq_sign(status, sk + 48, sk,
+                                    arena.bytes, sizeof(arena.bytes), &len));
+        ASSERT(memcmp(saved, arena.bytes, sizeof(saved)) == 0);
+        struct mesh_status_pq *embedded = (void *)(arena.bytes + MESH_STATUS_PQ_WIRE_BYTES);
+        memcpy(embedded, status, sizeof(*embedded));
+        memcpy(saved, arena.bytes, sizeof(saved));
+        ASSERT(!mesh_status_pq_sign(embedded, pk, sk, arena.bytes,
+                                    sizeof(arena.bytes), &len));
+        ASSERT(memcmp(saved, arena.bytes, sizeof(saved)) == 0);
+        ASSERT_EQ(len, 41u);
+        memcpy(arena.bytes, wire, MESH_STATUS_PQ_WIRE_BYTES);
+        memcpy(saved, arena.bytes, sizeof(saved));
+        ASSERT(!mesh_status_pq_verify(arena.bytes, MESH_STATUS_PQ_WIRE_BYTES,
+                                      150, pk, (void *)arena.bytes));
+        ASSERT(memcmp(saved, arena.bytes, sizeof(saved)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int pq_all_sign_alias_pairs(const struct mesh_status_pq *status,
+                                   const uint8_t *pk, const uint8_t *sk)
+{
+    int failures = 0;
+    TEST_CASE("PQ signer rejects all ten pairwise buffer aliases") {
+        union {
+            max_align_t alignment;
+            uint8_t bytes[MESH_STATUS_PQ_WIRE_BYTES + 256];
+        } slots[5];
+        const size_t sizes[] = {sizeof(*status), 48, 96,
+                                MESH_STATUS_PQ_WIRE_BYTES, sizeof(size_t)};
+        for (size_t i = 0; i < 5; ++i) {
+            for (size_t j = i + 1; j < 5; ++j) {
+                void *p[5];
+                uint8_t saved[sizeof(slots)];
+                memset(slots, 0xa5, sizeof(slots));
+                for (size_t k = 0; k < 5; ++k)
+                    p[k] = slots[k].bytes;
+                memcpy(p[0], status, sizes[0]);
+                memcpy(p[1], pk, sizes[1]);
+                memcpy(p[2], sk, sizes[2]);
+                /* Alias only one pair; no production call may write any byte. */
+                p[j] = p[i];
+                memcpy(saved, slots, sizeof(slots));
+                const bool accepted = mesh_status_pq_sign(p[0], p[1], p[2],
+                                            p[3], sizes[3], p[4]);
+                const bool unchanged = memcmp(saved, slots, sizeof(slots)) == 0;
+                memory_cleanse(slots, sizeof(slots));
+                memory_cleanse(saved, sizeof(saved));
+                ASSERT(!accepted);
+                ASSERT(unchanged);
+            }
+        }
+    } TEST_END
+    return failures;
+}
+
+static int pq_verify_alias_checks(const uint8_t *wire, const uint8_t *pk)
+{
+    int failures = 0;
+    TEST_CASE("PQ verifier rejects pin aliases without touching output") {
+        struct mesh_status_pq out, saved;
+        memset(&out, 0xa5, sizeof(out));
+        saved = out;
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                     150, wire + 144, &out));
+        ASSERT(memcmp(&out, &saved, sizeof(out)) == 0);
+        memcpy(out.signer_pk, pk, 48);
+        saved = out;
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                     150, out.signer_pk, &out));
+        ASSERT(memcmp(&out, &saved, sizeof(out)) == 0);
+        ASSERT(!mesh_status_pq_verify(NULL, MESH_STATUS_PQ_WIRE_BYTES,
+                                     150, pk, &out));
+        ASSERT(!mesh_status_pq_verify(wire, MESH_STATUS_PQ_WIRE_BYTES,
+                                     150, pk, NULL));
+        ASSERT(memcmp(&out, &saved, sizeof(out)) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int pq_status_acceptance(void)
+{
+    int failures = 0;
+    uint8_t seed[72] = {1}, sk[96] = {0}, pk[48] = {0};
+    TEST_CASE("FIPS 205 SHAKE192s mesh status domain and signed roundtrip") {
+        struct mesh_status_pq status = {
+            .issued_at = 100, .expires_at = 200,
+            .queue_depth = UINT32_MAX, .active_jobs = 3,
+            .completed_jobs = UINT64_MAX, .state_flags = 15,
+            .peer_name = "peer-1.example_2",
+        };
+        uint8_t wire[MESH_STATUS_PQ_WIRE_BYTES];
+        size_t len = 0, sig_len = 0;
+        ASSERT_EQ(zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+                  seed, sizeof(seed), pk, sizeof(pk), sk, sizeof(sk)),
+                  ZCL_SLHDSA_OK);
+        memcpy(status.signer_pk, pk, sizeof(pk));
+        memset(status.last_artifact_root, 0x42, sizeof(status.last_artifact_root));
+        ASSERT(mesh_status_pq_sign(&status, pk, sk, wire, sizeof(wire), &len));
+        ASSERT_EQ(len, sizeof(wire));
+        ASSERT(memcmp(wire, "ZMSPQ1\0\0", 8) == 0);
+        ASSERT_EQ(zcl_read_u16_le(wire + 8), 1u);
+        ASSERT_EQ(zcl_read_u16_le(wire + 10), 1u);
+        ASSERT_EQ(zcl_read_u64_le(wire + 36), UINT64_MAX);
+        ASSERT(memcmp(wire + 144, pk, sizeof(pk)) == 0);
+        ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+               "z23.mesh.status.pq.v1", wire, MESH_STATUS_PQ_PAYLOAD_BYTES,
+               pk, sizeof(pk), wire + MESH_STATUS_PQ_PAYLOAD_BYTES,
+               MESH_STATUS_PQ_SIGNATURE_BYTES));
+        failures += pq_wire_checks(wire, pk);
+        failures += pq_tamper_checks(wire, pk);
+        failures += pq_invalid_sign(&status, pk, sk);
+        failures += pq_alias_checks(&status, pk, sk, wire);
+        failures += pq_all_sign_alias_pairs(&status, pk, sk);
+        failures += pq_verify_alias_checks(wire, pk);
+        ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+               "z23.mesh.receipt.pq.v1", wire, MESH_STATUS_PQ_PAYLOAD_BYTES,
+               sk, sizeof(sk), wire + MESH_STATUS_PQ_PAYLOAD_BYTES,
+               MESH_STATUS_PQ_SIGNATURE_BYTES, &sig_len));
+        ASSERT(!mesh_status_pq_verify(wire, sizeof(wire), 150, pk, &status));
+    } TEST_END
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(seed, sizeof(seed));
+    return failures;
+}
+
 int test_mesh_status_proto(void)
 {
     int failures = 0;
 
+    failures += pq_status_acceptance();
     failures += request_roundtrip();
     failures += request_strictness();
     failures += receipt_roundtrips();

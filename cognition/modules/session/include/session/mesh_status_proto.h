@@ -14,6 +14,39 @@
 #define MESH_STATUS_MAX_LIFETIME_SECONDS UINT64_C(60)
 #define MESH_STATUS_CAPSULE_MAX 4096u
 
+#define MESH_STATUS_PQ_PAYLOAD_BYTES 192u
+#define MESH_STATUS_PQ_SIGNATURE_BYTES 16224u
+#define MESH_STATUS_PQ_WIRE_BYTES \
+    (MESH_STATUS_PQ_PAYLOAD_BYTES + MESH_STATUS_PQ_SIGNATURE_BYTES)
+#define MESH_STATUS_PQ_ONLINE 1u
+#define MESH_STATUS_PQ_BUILDING 2u
+#define MESH_STATUS_PQ_REPRODUCING 4u
+#define MESH_STATUS_PQ_DRAINING 8u
+
+struct mesh_status_pq {
+    uint64_t issued_at;
+    uint64_t expires_at;
+    uint32_t queue_depth;
+    uint32_t active_jobs;
+    uint64_t completed_jobs;
+    uint32_t state_flags;
+    uint8_t last_artifact_root[32];
+    char peer_name[64];
+    uint8_t signer_pk[48];
+};
+
+/* Allocation-free SHAKE-192s status proof. All supplied ranges, including
+ * read-only inputs and the full out_cap, must be pairwise disjoint.
+ * Outputs remain untouched on failure. Freshness includes both endpoints.
+ * peer_name is a nonempty ASCII alphanumeric/underscore/hyphen/dot token,
+ * terminated and zero-padded within 64 bytes. Unknown state bits fail closed. */
+bool mesh_status_pq_sign(const struct mesh_status_pq *status,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out,
+    size_t out_cap, size_t *out_len);
+bool mesh_status_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now_unix, const uint8_t *expected_pk_opt,
+    struct mesh_status_pq *out);
+
 #define MESH_STATUS_REQUEST_V1_WIRE_BYTES 268u
 #define MESH_STATUS_RECEIPT_V1_FIXED_BYTES 400u
 #define MESH_STATUS_RECEIPT_V1_MAX_WIRE_BYTES \

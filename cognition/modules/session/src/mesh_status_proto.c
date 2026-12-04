@@ -8,6 +8,7 @@
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <string.h>
 
@@ -507,4 +508,162 @@ enum mesh_status_proto_error mesh_status_receipt_v1_matches_request(
                    receipt->expires_unix <= request->expires_unix
                ? MESH_STATUS_PROTO_OK
                : MESH_STATUS_PROTO_TIME;
+}
+
+/* PQ status is deliberately independent of the legacy receipt wire above. */
+static const uint8_t pq_status_magic[8] = {'Z', 'M', 'S', 'P', 'Q', '1', 0, 0};
+static const char pq_status_domain[] = "z23.mesh.status.pq.v1";
+
+struct pq_status_range {
+    const void *bytes;
+    size_t size;
+};
+
+static bool pq_status_disjoint(const struct pq_status_range *ranges, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!ranges[i].bytes || ranges[i].size == 0)
+            continue;
+        uintptr_t a = (uintptr_t)ranges[i].bytes;
+        for (size_t j = i + 1; j < n; j++) {
+            if (!ranges[j].bytes || ranges[j].size == 0)
+                continue;
+            uintptr_t b = (uintptr_t)ranges[j].bytes;
+            if (a <= b ? b - a < ranges[i].size : a - b < ranges[j].size)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool pq_status_name_valid(const char name[64])
+{
+    const char *end = memchr(name, '\0', 64);
+    if (!end || end == name)
+        return false;
+    const size_t len = (size_t)(end - name);
+    return strspn(name,
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == len &&
+        zcl_bytes_all_zero((const uint8_t *)end, 64 - len);
+}
+
+static bool pq_status_valid(const struct mesh_status_pq *status)
+{
+    const uint32_t known = MESH_STATUS_PQ_ONLINE | MESH_STATUS_PQ_BUILDING |
+        MESH_STATUS_PQ_REPRODUCING | MESH_STATUS_PQ_DRAINING;
+    return status->issued_at <= status->expires_at &&
+        (status->state_flags & ~known) == 0 &&
+        pq_status_name_valid(status->peer_name) &&
+        zcl_bytes_any_set(status->signer_pk, sizeof(status->signer_pk));
+}
+
+static void pq_status_write(const struct mesh_status_pq *status, uint8_t *wire)
+{
+    memcpy(wire, pq_status_magic, sizeof(pq_status_magic));
+    zcl_write_u16_le(wire + 8, 1);
+    zcl_write_u16_le(wire + 10, 1);
+    zcl_write_u64_le(wire + 12, status->issued_at);
+    zcl_write_u64_le(wire + 20, status->expires_at);
+    zcl_write_u32_le(wire + 28, status->queue_depth);
+    zcl_write_u32_le(wire + 32, status->active_jobs);
+    zcl_write_u64_le(wire + 36, status->completed_jobs);
+    zcl_write_u32_le(wire + 44, status->state_flags);
+    memcpy(wire + 48, status->last_artifact_root, 32);
+    memcpy(wire + 80, status->peer_name, 64);
+    memcpy(wire + 144, status->signer_pk, 48);
+}
+
+static void pq_status_read(struct mesh_status_pq *status, const uint8_t *wire)
+{
+    status->issued_at = zcl_read_u64_le(wire + 12);
+    status->expires_at = zcl_read_u64_le(wire + 20);
+    status->queue_depth = zcl_read_u32_le(wire + 28);
+    status->active_jobs = zcl_read_u32_le(wire + 32);
+    status->completed_jobs = zcl_read_u64_le(wire + 36);
+    status->state_flags = zcl_read_u32_le(wire + 44);
+    memcpy(status->last_artifact_root, wire + 48, 32);
+    memcpy(status->peer_name, wire + 80, 64);
+    memcpy(status->signer_pk, wire + 144, 48);
+}
+
+static bool pq_status_sign_inputs(const struct mesh_status_pq *status,
+    const uint8_t *pk, const uint8_t *sk, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (!status || !pk || !sk || !out || !out_len)
+        return false;
+    if (out_cap < MESH_STATUS_PQ_WIRE_BYTES)
+        return false;
+    const struct pq_status_range ranges[] = {
+        {status, sizeof(*status)}, {pk, 48}, {sk, 96},
+        {out, out_cap}, {out_len, sizeof(*out_len)},
+    };
+    if (!pq_status_disjoint(ranges, sizeof(ranges) / sizeof(ranges[0])))
+        return false;
+    return pq_status_valid(status) &&
+        memcmp(status->signer_pk, pk, 48) == 0 && memcmp(sk + 48, pk, 48) == 0;
+}
+
+bool mesh_status_pq_sign(const struct mesh_status_pq *status,
+    const uint8_t pk[48], const uint8_t sk[96], uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (!pq_status_sign_inputs(status, pk, sk, out, out_cap, out_len))
+        return false;
+    uint8_t wire[MESH_STATUS_PQ_WIRE_BYTES] = {0};
+    size_t signature_len = 0;
+    pq_status_write(status, wire);
+    bool valid = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        pq_status_domain, wire, MESH_STATUS_PQ_PAYLOAD_BYTES, sk, 96,
+        wire + MESH_STATUS_PQ_PAYLOAD_BYTES, MESH_STATUS_PQ_SIGNATURE_BYTES,
+        &signature_len);
+    if (valid && signature_len == MESH_STATUS_PQ_SIGNATURE_BYTES)
+        valid = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            pq_status_domain, wire, MESH_STATUS_PQ_PAYLOAD_BYTES, pk, 48,
+            wire + MESH_STATUS_PQ_PAYLOAD_BYTES, signature_len);
+    else
+        valid = false;
+    if (valid) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return valid;
+}
+
+static bool pq_status_verify_inputs(const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_pk_opt, struct mesh_status_pq *out)
+{
+    if (!wire || !out || wire_len != MESH_STATUS_PQ_WIRE_BYTES)
+        return false;
+    const struct pq_status_range ranges[] = {
+        {wire, wire_len}, {expected_pk_opt, 48}, {out, sizeof(*out)},
+    };
+    if (!pq_status_disjoint(ranges, sizeof(ranges) / sizeof(ranges[0])))
+        return false;
+    return memcmp(wire, pq_status_magic, sizeof(pq_status_magic)) == 0 &&
+        zcl_read_u16_le(wire + 8) == 1 && zcl_read_u16_le(wire + 10) == 1;
+}
+
+bool mesh_status_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now_unix, const uint8_t *expected_pk_opt,
+    struct mesh_status_pq *out)
+{
+    if (!pq_status_verify_inputs(wire, wire_len, expected_pk_opt, out))
+        return false;
+    struct mesh_status_pq status = {0};
+    pq_status_read(&status, wire);
+    bool valid = pq_status_valid(&status) && now_unix >= status.issued_at &&
+        now_unix <= status.expires_at;
+    if (expected_pk_opt)
+        valid = valid && memcmp(expected_pk_opt, status.signer_pk, 48) == 0;
+    if (valid)
+        valid = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            pq_status_domain, wire, MESH_STATUS_PQ_PAYLOAD_BYTES,
+            status.signer_pk, sizeof(status.signer_pk),
+            wire + MESH_STATUS_PQ_PAYLOAD_BYTES, MESH_STATUS_PQ_SIGNATURE_BYTES);
+    if (valid)
+        *out = status;
+    memory_cleanse(&status, sizeof(status));
+    return valid;
 }
