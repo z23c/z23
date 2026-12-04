@@ -55,19 +55,19 @@ static int pg_is_ch(const char *path)
 static int pg_copy(FILE *from, FILE *to)
 {
     if (fseek(from, 0, SEEK_SET) != 0)
-        return die("z23-lint: fseek failed\n", "");
+        return die("z23-lint: fseek failed — could not rewind the diagnostic report for reading; rerun the check and report this error if it persists\n", "");
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     while ((n = getline(&line, &cap, from)) >= 0) {
         if (fwrite(line, 1, (size_t)n, to) != (size_t)n) {
             free(line);
-            return die("z23-lint: write failed\n", "");
+            return die("z23-lint: write failed — could not copy the diagnostic report; check the output destination and available space, then rerun\n", "");
         }
     }
     int err = ferror(from);
     free(line);
-    return err ? die("z23-lint: read failed\n", "") : 0;
+    return err ? die("z23-lint: read failed — could not read the diagnostic report completely; rerun the check and report this error if it persists\n", "") : 0;
 }
 
 static int rpc_skip(const char *path)

@@ -156,7 +156,7 @@ static int ber_qstr(const char *buf, char *out, size_t cap)
 static int ber_unreadable(const char *path)
 {
     fprintf(stderr, "check_blocker_escape_registered: UNPROVEN — cannot read "
-                    "%s\n", path);
+                    "%s — the check could not finish; check that the file exists and you have permission to read it, then rerun\n", path);
     return 2;
 }
 

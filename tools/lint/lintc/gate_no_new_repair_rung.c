@@ -36,7 +36,7 @@ static int nrr_add(struct nrr_set *s, const char *path)
             return 0;
     n = strlen(path);
     if (s->n >= NRR_MAX || n >= RS_PATH)
-        return die("z23-lint: no-new-repair-rung overflow\n", "");
+        return die("z23-lint: no-new-repair-rung overflow — too many files or a path is too long to scan safely; shorten the path or ask a maintainer to review the scanner limits\n", "");
     memcpy(s->p[s->n++], path, n + 1);
     return 0;
 }
