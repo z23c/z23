@@ -143,15 +143,20 @@ static bool confirmation_allows(const struct zcl_command_spec *spec,
     case ZCL_COMMAND_CONFIRM_IDEMPOTENCY:
         if (!spec->input_keys || !keys_declare(spec->input_keys, "idempotency_key"))
             return refuse(why, "MUTATION_NO_CONFIRMATION_FLOW",
-                          "mutation declares no idempotency_key input; run it "
-                          "from the CLI instead", spec);
+                          "this command changes data but does not accept an "
+                          "idempotency_key to identify retries; run it from "
+                          "the command line instead", spec);
         if (!input_truthy(input, "idempotency_key"))
             return refuse(why, "IDEMPOTENCY_KEY_REQUIRED",
-                          "this mutation needs an idempotency_key", spec);
+                          "this command needs an idempotency_key to identify "
+                          "retries; provide a unique key for this operation "
+                          "and reuse it when retrying the same operation", spec);
         return true;
     default:
         return refuse(why, "MUTATION_NO_CONFIRMATION_FLOW",
-                      "mutating command has no confirmation flow", spec);
+                      "this command changes data but has no confirmation "
+                      "steps available through MCP; use z23_describe to "
+                      "check how to run it from the command line", spec);
     }
 }
 

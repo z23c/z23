@@ -316,8 +316,10 @@ static void mt_failed(int err)
         return;
     g.warned = true;
     LOG_WARN(MT_TAG,
-             "telemetry write failed (errno=%d); further failures are only "
-             "counted, in writer_failures",
+             "telemetry write failed (errno=%d); check free disk space and "
+             "write access to the datadir's mcp/telemetry directory. Further "
+             "failures are counted without repeated warnings; writer_failures "
+             "stores the count when it can be written",
              err);
 }
 

@@ -408,13 +408,15 @@ bool cm_warm_bound(const char *root, const uint8_t *m, size_t n, char *why,
     struct cm_host_paths paths = {.root = root};
     struct cm_bind b = {.paths = &paths, .why = why, .why_len = why_len};
     if (!cm_host_resource_root(paths.resource, &paths.resource_len))
-        return cm_bind_fail(&b, "compiler-resource-directory-unavailable");
+        return cm_bind_fail(&b, "compiler-resource-directory-unavailable: "
+                            "check that the compiler's resource directory is accessible");
     struct cm_lset s = {0};
     bool ok = vcs_semantic_section_v1_each(m, n, VCS_SEMANTIC_SECTION_V1_FILES,
                                            cm_bind_file_cb, &b) &&
               cm_lset(m, n, &s);
     if (!ok)
-        (void)cm_bind_fail(&b, "the previous manifest is unreadable");
+        (void)cm_bind_fail(&b, "the previous manifest is unreadable; "
+                          "generate a fresh manifest before reusing the warm session");
     for (size_t k = 0; ok && k < s.n; k++) {
         const char *name;
         int len;
