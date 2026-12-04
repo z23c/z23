@@ -635,6 +635,160 @@ static int ex_case_06(void)
     return failures;
 }
 
+static size_t ex_dashboard_pool_response(uint8_t *out, size_t max, bool native,
+                                    const struct explorer_compute_pool_view *pool,
+                                    bool show_local)
+{
+    const struct explorer_dashboard_rpc_view rpc = {
+        .compute_pool = pool, .show_local_compute_pool = show_local,
+    };
+    const struct explorer_dashboard_native_view chain = {
+        .compute_pool = pool, .show_local_compute_pool = show_local,
+    };
+    return native ? explorer_dashboard_view_native(out, max, &chain)
+                  : explorer_dashboard_view_rpc(out, max, &rpc);
+}
+
+static bool ex_render_dashboard_pool(uint8_t *out, size_t max, bool native,
+                                    const struct explorer_compute_pool_view *pool,
+                                    bool show_local)
+{
+    size_t n = ex_dashboard_pool_response(out, max, native, pool, show_local);
+    return n > 0 && n < max && strstr((char *)out, "</html>") != NULL;
+}
+
+static bool ex_dashboard_pool_empty(const char *html)
+{
+    return strstr(html, "Personal Compute Pool") &&
+           strstr(html, "No compute pool snapshot") &&
+           !strstr(html, "Connected Devices") &&
+           !strstr(html, "<meter");
+}
+
+static bool ex_dashboard_pool_summary(const char *html)
+{
+    return strstr(html, "Personal Compute Pool") &&
+           !strstr(html, "No compute pool snapshot") &&
+           strstr(html, ">2</div><div class='lbl'>Connected Devices") &&
+           strstr(html, ">1</div><div class='lbl'>Online") &&
+           strstr(html, ">1</div><div class='lbl'>Stale") &&
+           strstr(html, ">1</div><div class='lbl'>Offline") &&
+           strstr(html, "max='100' value='100' aria-label='Aggregate CPU headroom'");
+}
+
+static bool ex_dashboard_pool_rows(const char *html)
+{
+    return strstr(html, "max='100' value='0' aria-label='CPU utilization'") &&
+           strstr(html, "max='100' value='37' aria-label='CPU utilization'") &&
+           strstr(html, "max='100' value='100' aria-label='CPU utilization'") &&
+           strstr(html, "<td>lab-host.internal &lt;img src=x&gt;</td>") &&
+           strstr(html, "<td>arm64 &amp;&quot;&#39;&lt;&gt;</td>") &&
+           strstr(html, "class='pill pill-ok'>Online</span>") &&
+           strstr(html, "class='pill pill-warn'>Stale</span>") &&
+           strstr(html, "class='pill pill-bad'>Offline</span>") &&
+           !strstr(html, "<img src=x>");
+}
+
+static bool ex_dashboard_pool_redacted(const char *html)
+{
+    return ex_dashboard_pool_empty(html) &&
+           !strstr(html, "lab-host.internal") &&
+           !strstr(html, "/private/operator/compute-data") &&
+           !strstr(html, "device-secret-fixture") &&
+           !strstr(html, "arm64") && !strstr(html, "x86_64") &&
+           !strstr(html, "riscv64");
+}
+
+static int ex_dashboard_pool_cases(bool native)
+{
+    const struct explorer_compute_device_view devices[] = {
+        {"lab-host.internal <img src=x>", "arm64 &\"'<>", 37,
+         EXPLORER_COMPUTE_DEVICE_ONLINE},
+        {"/private/operator/compute-data", "x86_64", -10,
+         EXPLORER_COMPUTE_DEVICE_STALE},
+        {"device-secret-fixture", "riscv64", 120,
+         EXPLORER_COMPUTE_DEVICE_OFFLINE},
+    };
+    const struct explorer_compute_pool_view pool = {
+        .connected_count = 2, .online_count = 1, .stale_count = 1,
+        .offline_count = 1, .cpu_headroom_pct = 150,
+        .devices = devices, .device_count = sizeof(devices) / sizeof(devices[0]),
+    };
+    const struct explorer_compute_pool_view empty = {0};
+    const char *mode = native ? "native" : "RPC";
+    uint8_t out[65536];
+    const char *html = (const char *)out;
+    bool populated = ex_render_dashboard_pool(out, sizeof(out), native, &pool, true)
+        && ex_dashboard_pool_summary(html) && ex_dashboard_pool_rows(html);
+    bool absent = ex_render_dashboard_pool(out, sizeof(out), native, NULL, true)
+        && ex_dashboard_pool_empty(html);
+    bool blank = ex_render_dashboard_pool(out, sizeof(out), native, &empty, true)
+        && ex_dashboard_pool_empty(html);
+    bool redacted = ex_render_dashboard_pool(out, sizeof(out), native, &pool, false)
+        && ex_dashboard_pool_redacted(html);
+    printf("explorer: %s populated compute pool snapshot... %s\n",
+           mode, populated ? "OK" : "FAIL");
+    printf("explorer: %s empty and absent compute pool snapshot... %s\n",
+           mode, absent && blank ? "OK" : "FAIL");
+    printf("explorer: %s redacted compute pool snapshot... %s\n",
+           mode, redacted ? "OK" : "FAIL");
+    return !populated + !(absent && blank) + !redacted;
+}
+
+static bool ex_dashboard_pool_tight(uint8_t *out, size_t max, size_t full,
+                                    bool native,
+                                    const struct explorer_compute_pool_view *pool,
+                                    const char *expected)
+{
+    const char *html = (const char *)out;
+    bool omitted = ex_render_dashboard_pool(out, full, native, pool, true)
+        && strstr(html, "More devices omitted") && !strstr(html, expected);
+    size_t empty = ex_dashboard_pool_response(out, max, native, pool, false);
+    return omitted && empty > 0
+        && ex_render_dashboard_pool(out, empty + 1, native, pool, false)
+        && ex_dashboard_pool_empty(html)
+        && ex_dashboard_pool_response(out, empty, native, pool, false) == 0
+        && ex_dashboard_pool_response(out, empty, native, pool, true) == 0;
+}
+
+static int ex_dashboard_pool_buffer_cases(bool native)
+{
+    static const char raw[] = "<>&\"'";
+    static const char escaped[] = "&lt;&gt;&amp;&quot;&#39;";
+    char label[251], arch[96];
+    char expected[sizeof(escaped) * 69 + 32];
+    memset(label, 0, sizeof(label));
+    memset(arch, 0, sizeof(arch));
+    for (size_t i = 0; i < sizeof(label) - 1; ++i)
+        label[i] = raw[i % (sizeof(raw) - 1)];
+    for (size_t i = 0; i < sizeof(arch) - 1; ++i)
+        arch[i] = raw[i % (sizeof(raw) - 1)];
+
+    size_t off = 0;
+    APPEND(off, expected, sizeof(expected), "<td>");
+    for (size_t i = 0; i < 50; ++i)
+        APPEND(off, expected, sizeof(expected), "%s", escaped);
+    APPEND(off, expected, sizeof(expected), "</td><td>");
+    for (size_t i = 0; i < 19; ++i)
+        APPEND(off, expected, sizeof(expected), "%s", escaped);
+    APPEND(off, expected, sizeof(expected), "</td>");
+
+    const struct explorer_compute_device_view device = {.label = label, .arch = arch};
+    const struct explorer_compute_pool_view pool = {.devices = &device, .device_count = 1};
+    uint8_t out[8192];
+    const char *html = (const char *)out;
+    size_t full = ex_dashboard_pool_response(out, sizeof(out), native, &pool, true);
+    bool expanded = full > 0 && strstr(html, expected) && strstr(html, "</html>");
+    bool tight = expanded && ex_dashboard_pool_tight(out, sizeof(out), full, native,
+                                                    &pool, expected);
+    const char *mode = native ? "native" : "RPC";
+    printf("explorer: %s full compute pool HTML entity expansion... %s\n",
+           mode, expanded ? "OK" : "FAIL");
+    printf("explorer: %s tight compute pool buffers... %s\n",
+           mode, tight ? "OK" : "FAIL");
+    return !expanded + !tight;
+}
+
 static int ex_case_07(void)
 {
     int failures = 0;
@@ -2600,6 +2754,10 @@ int test_explorer(void)
     failures += ex_case_04();
     failures += ex_case_05();
     failures += ex_case_06();
+    failures += ex_dashboard_pool_cases(false);
+    failures += ex_dashboard_pool_cases(true);
+    failures += ex_dashboard_pool_buffer_cases(false);
+    failures += ex_dashboard_pool_buffer_cases(true);
     failures += ex_case_07();
     failures += ex_case_08();
     failures += ex_case_09();

@@ -148,6 +148,109 @@ static size_t emit_bootstrap_peer_band(uint8_t *r, size_t max, size_t off,
     return off;
 }
 
+static int dashboard_percent(int pct)
+{
+    if (pct < 0) return 0;
+    if (pct > 100) return 100;
+    return pct;
+}
+
+enum { COMPUTE_LABEL_CAP = 256, COMPUTE_ARCH_CAP = 96 };
+
+static size_t render_compute_device(char *row, size_t max,
+                                    const struct explorer_compute_device_view *device)
+{
+    const char *name = device->label ? device->label : "";
+    const char *architecture = device->arch ? device->arch : "";
+    if (strnlen(name, COMPUTE_LABEL_CAP) == COMPUTE_LABEL_CAP ||
+        strnlen(architecture, COMPUTE_ARCH_CAP) == COMPUTE_ARCH_CAP)
+        return 0;
+
+    const char *status = "Unknown";
+    const char *tone = "pill-info";
+    switch (device->status) {
+    case EXPLORER_COMPUTE_DEVICE_ONLINE:
+        status = "Online";
+        tone = "pill-ok";
+        break;
+    case EXPLORER_COMPUTE_DEVICE_STALE:
+        status = "Stale";
+        tone = "pill-warn";
+        break;
+    case EXPLORER_COMPUTE_DEVICE_OFFLINE:
+        status = "Offline";
+        tone = "pill-bad";
+        break;
+    default:
+        break;
+    }
+
+    char label[6 * COMPUTE_LABEL_CAP], arch[6 * COMPUTE_ARCH_CAP];
+    html_escape(label, sizeof(label), name);
+    html_escape(arch, sizeof(arch), architecture);
+    int pct = dashboard_percent(device->cpu_utilization_pct);
+    size_t off = 0;
+    APPEND(off, row, max,
+        "<tr><td>%s</td><td>%s</td><td><span class='pill %s'>%s</span></td>"
+        "<td><meter max='100' value='%d' aria-label='CPU utilization'></meter>"
+        " %d%%</td></tr>", label, arch, tone, status, pct, pct);
+    return off;
+}
+
+/* Finish the response only when the pool card and footer fit. A zero
+ * response length keeps callers from sending a partial HTTP 200. */
+static size_t finish_with_compute_pool(uint8_t *r, size_t max, size_t off,
+                                const struct explorer_compute_pool_view *pool,
+                                bool show_local)
+{
+    static const char heading[] =
+        "<section class='panel' aria-labelledby='compute-pool-heading'>"
+        "<h2 id='compute-pool-heading'>Personal Compute Pool</h2>";
+    if (!show_local || !pool || !pool->devices || pool->device_count == 0) {
+        static const char empty[] = "<p>No compute pool snapshot</p></section>";
+        if (max - off < sizeof(heading) + sizeof(empty) +
+                        sizeof(EXPLORER_FOOTER) - 2)
+            return 0;
+        APPEND(off, r, max, "%s%s%s", heading, empty, EXPLORER_FOOTER);
+        return off;
+    }
+
+    char summary[1024];
+    size_t summary_len = 0;
+    int headroom = dashboard_percent(pool->cpu_headroom_pct);
+    APPEND(summary_len, summary, sizeof(summary),
+        "%s<div class='stats-row'>"
+        "<div class='stat'><div class='num'>%zu</div><div class='lbl'>Connected Devices</div></div>"
+        "<div class='stat'><div class='num'>%zu</div><div class='lbl'>Online</div></div>"
+        "<div class='stat'><div class='num'>%zu</div><div class='lbl'>Stale</div></div>"
+        "<div class='stat'><div class='num'>%zu</div><div class='lbl'>Offline</div></div>"
+        "</div><p>Aggregate CPU headroom "
+        "<meter max='100' value='%d' aria-label='Aggregate CPU headroom'></meter>"
+        " %d%%</p><div class='table-wrap'><table><thead><tr>"
+        "<th scope='col'>Device</th><th scope='col'>Architecture</th>"
+        "<th scope='col'>Status</th><th scope='col'>CPU utilization</th>"
+        "</tr></thead><tbody>",
+        heading, pool->connected_count, pool->online_count, pool->stale_count,
+        pool->offline_count, headroom, headroom);
+
+    static const char close[] = "</tbody></table></div></section>";
+    static const char omitted[] = "<tr><td colspan='4'>More devices omitted</td></tr>";
+    const size_t reserve = sizeof(close) + sizeof(omitted) + sizeof(EXPLORER_FOOTER) - 2;
+    if (max - off < summary_len + reserve) return 0;
+    APPEND(off, r, max, "%s", summary);
+    for (size_t i = 0; i < pool->device_count; ++i) {
+        char row[6 * (COMPUTE_LABEL_CAP + COMPUTE_ARCH_CAP) + 256];
+        size_t n = render_compute_device(row, sizeof(row), &pool->devices[i]);
+        if (n == 0 || max - off < n + reserve) {
+            APPEND(off, r, max, "%s", omitted);
+            break;
+        }
+        APPEND(off, r, max, "%s", row);
+    }
+    APPEND(off, r, max, "%s%s", close, EXPLORER_FOOTER);
+    return off;
+}
+
 /* ── Dashboard (RPC proxy mode) ───────────────────────────── */
 
 size_t explorer_dashboard_view_rpc(uint8_t *r, size_t max,
@@ -199,8 +302,9 @@ size_t explorer_dashboard_view_rpc(uint8_t *r, size_t max,
             row->ago, row->ts, row->tx_count, row->difficulty);
     }
 
-    APPEND(off, r, max, "</table>" EXPLORER_FOOTER);
-    return off;
+    APPEND(off, r, max, "</table>");
+    return finish_with_compute_pool(r, max, off, v->compute_pool,
+                                    v->show_local_compute_pool);
 }
 
 /* ── Dashboard (native chain mode) ───────────────────────── */
@@ -261,6 +365,9 @@ size_t explorer_dashboard_view_native(uint8_t *r, size_t max,
         APPEND(off, r, max, "<a href='/explorer?page=%d'>Older &rarr;</a>", v->page + 1);
     APPEND(off, r, max, "</div>");
 
+    if (v->page == 0)
+        return finish_with_compute_pool(r, max, off, v->compute_pool,
+                                        v->show_local_compute_pool);
     APPEND(off, r, max, EXPLORER_FOOTER);
     return off;
 }

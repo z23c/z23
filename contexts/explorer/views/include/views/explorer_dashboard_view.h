@@ -11,6 +11,7 @@
 #ifndef ZCL_VIEWS_EXPLORER_DASHBOARD_VIEW_H
 #define ZCL_VIEWS_EXPLORER_DASHBOARD_VIEW_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -21,6 +22,32 @@ struct explorer_dashboard_network_view {
     size_t zclassic23_peers;
     size_t zclassic23_nodes_seen;
     size_t magicbean_peers;
+};
+
+enum explorer_compute_device_status {
+    EXPLORER_COMPUTE_DEVICE_UNKNOWN,
+    EXPLORER_COMPUTE_DEVICE_ONLINE,
+    EXPLORER_COMPUTE_DEVICE_STALE,
+    EXPLORER_COMPUTE_DEVICE_OFFLINE,
+};
+
+struct explorer_compute_device_view {
+    const char *label;
+    const char *arch;
+    int cpu_utilization_pct;
+    enum explorer_compute_device_status status;
+};
+
+/* Request-scoped telemetry. Counts describe the whole pool, and device_count
+ * is the length of the borrowed devices array. */
+struct explorer_compute_pool_view {
+    size_t connected_count;
+    size_t online_count;
+    size_t stale_count;
+    size_t offline_count;
+    int cpu_headroom_pct;
+    const struct explorer_compute_device_view *devices;
+    size_t device_count;
 };
 
 /* ── RPC-proxy mode ───────────────────────────────────────── */
@@ -50,6 +77,8 @@ struct explorer_dashboard_rpc_view {
     struct explorer_dashboard_network_view network;
     const struct explorer_dashboard_rpc_row *rows;
     int     row_count;
+    const struct explorer_compute_pool_view *compute_pool;
+    bool    show_local_compute_pool; /* Set only for a verified local owner. */
 };
 
 /* Render the RPC-proxy dashboard into r. Returns bytes written. */
@@ -84,6 +113,8 @@ struct explorer_dashboard_native_view {
     int      row_count;
     int      page;          /* current page (>= 0) */
     int      end_height;    /* lowest height shown on this page */
+    const struct explorer_compute_pool_view *compute_pool;
+    bool     show_local_compute_pool; /* Set only for a verified local owner. */
 };
 
 /* Render the native-chain dashboard into r. Returns bytes written. */
