@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-_Static_assert(sizeof "SEND SHIELDED TRANSACTION" <= ZCL_BLUE_REVIEW_LINE_SIZE,
+_Static_assert(sizeof "LOAD TRANSACTION IN Z23" <= ZCL_BLUE_REVIEW_LINE_SIZE,
     "every reset line literal fits a review line");
 
 static bool overlap(const void *left, size_t left_size,
@@ -29,8 +29,8 @@ void blue_shielded_review_app_reset(blue_shielded_review_app *app) {
     memset(app->lines, 0, sizeof app->lines);
     app->detail = app->page = 0;
     memcpy(app->lines[0], "CONNECT Z23", sizeof "CONNECT Z23");
-    memcpy(app->lines[1], "SEND SHIELDED TRANSACTION",
-        sizeof "SEND SHIELDED TRANSACTION");
+    memcpy(app->lines[1], "LOAD TRANSACTION IN Z23",
+        sizeof "LOAD TRANSACTION IN Z23");
     memcpy(app->lines[2], "READ ONLY; NO SIGNING",
         sizeof "READ ONLY; NO SIGNING");
 }

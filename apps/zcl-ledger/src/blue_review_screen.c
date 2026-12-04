@@ -218,7 +218,7 @@ static bool format_output_header(const output_selection *selection,
             selection->output.type == ZCL_TX_OUTPUT_P2PKH ? "P2PKH" :
             selection->output.type == ZCL_TX_OUTPUT_P2SH ? "P2SH" :
             selection->output.type == ZCL_TX_OUTPUT_OP_RETURN ? "OP_RETURN" :
-            "OTHER");
+            "CUSTOM");
 }
 
 static bool format_output_details(const zcl_tx_output *output,
