@@ -383,11 +383,11 @@ static bool walk_dir(struct walk_ctx *w, const char *rel)
     else
         n = snprintf(full, sizeof(full), "%s", w->repo_root);
     if (n <= 0 || (size_t)n >= sizeof(full))
-        LOG_FAIL("vcs", "walk path too long");
+        LOG_FAIL("vcs", "Cannot scan files: the folder path is too long. Try a shorter checkout path.");
 
     DIR *d = opendir(full);
     if (!d)
-        LOG_FAIL("vcs", "opendir %s: %s", full, strerror(errno));
+        LOG_FAIL("vcs", "Cannot open folder %s: %s. Check that it exists and you have permission to read it.", full, strerror(errno));
 
     /* Collect names first (sorted) so the walk order is deterministic. */
     char **names = NULL;
@@ -396,7 +396,7 @@ static bool walk_dir(struct walk_ctx *w, const char *rel)
     closedir(d);
     if (!ok) {
         walk_free_names(names, ncount);
-        LOG_FAIL("vcs", "readdir alloc failed");
+        LOG_FAIL("vcs", "Not enough memory to list the folder. Close unused applications and try again.");
     }
 
     walk_sort_names(names, ncount);

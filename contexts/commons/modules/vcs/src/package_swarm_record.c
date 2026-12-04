@@ -61,7 +61,7 @@ bool vcs_swarm_record_persist(const char *zcode_dir, const char *root_hex,
     snprintf(dir, sizeof(dir), "%s/downloads", zcode_dir);
     record_path(zcode_dir, root_hex, path, sizeof(path));
     if (!store_mkdir_p(dir) || !store_atomic_write(path, wire, sizeof(wire)))
-        LOG_FAIL(SWARM_RECORD_LOG, "download record persist failed for %.16s",
+        LOG_FAIL(SWARM_RECORD_LOG, "Cannot save download progress for %.16s. Check free disk space and write permission for the package store.",
                  root_hex);
     return true;
 }
@@ -96,7 +96,7 @@ bool vcs_swarm_record_load(const char *path, struct vcs_swarm_record *out)
     struct platform_positioned_file file;
     platform_positioned_file_init(&file);
     if (!platform_positioned_file_open(&file, path))
-        LOG_FAIL(SWARM_RECORD_LOG, "download record %s is not a real file",
+        LOG_FAIL(SWARM_RECORD_LOG, "Cannot open download progress at %s. Check that it is a regular file you have permission to read.",
                  path);
     size_t wire_len = 0;
     bool read_ok = record_read_open_file(&file, wire, &wire_len);
@@ -105,7 +105,7 @@ bool vcs_swarm_record_load(const char *path, struct vcs_swarm_record *out)
     bool supported = record_wire_supported(version, wire_len);
     if (!read_ok || !supported ||
         memcmp(wire, record_magic, sizeof(record_magic)) != 0)
-        LOG_FAIL(SWARM_RECORD_LOG, "download record %s has invalid wire",
+        LOG_FAIL(SWARM_RECORD_LOG, "Cannot read download progress at %s: the file could not be read completely or its format is damaged or unsupported.",
                  path);
     memset(out, 0, sizeof(*out));
     memcpy(out->root, wire + 10, 32);

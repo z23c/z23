@@ -594,8 +594,9 @@ bool vcs_badge_evaluate(enum vcs_badge_type type,
     snprintf(out->detail, sizeof(out->detail), "not eligible");
     if (!out->available) {
         belig_eval_unavailable(
-            out, "needs P2P facts that arrive with slices 11-12; "
-                 "honestly unavailable in v1 — never faked");
+            out, "This badge cannot be checked in this version because "
+                 "peer-to-peer activity evidence is unavailable. "
+                 "Check again when that evidence is supported.");
         return true;
     }
 
