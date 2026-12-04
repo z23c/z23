@@ -592,13 +592,13 @@ static struct zcl_result mesh_terminal_worker_resize_platform_arm(struct mesh_te
 {
     if (!w)
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_NULL,
-                       "resize: worker required");
+                       "resize: provide a terminal session to resize");
     if (w->master_fd < 0)
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_NOT_RUNNING,
-                       "resize: pty closed");
+                       "resize: terminal is closed; start a new session before resizing");
     if (!geometry_in_bounds(cols, rows))
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_GEOMETRY,
-                       "resize: cols/rows out of proto bounds");
+                       "resize: terminal size is outside the allowed range; use positive columns and rows within the terminal limits");
     struct winsize ws = { .ws_col = cols, .ws_row = rows };
     if (ioctl(w->master_fd, TIOCSWINSZ, &ws) != 0)
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_IO,

@@ -602,9 +602,9 @@ static bool rpc_agentsession(const struct json_value *params, bool help,
     const char *action = json_get_str(json_at(params, 0));
     const struct json_value *in = json_at(params, 1);
     if (!action || !action[0])
-        return ags_fail(result, "agentsession: action is required");
+        return ags_fail(result, "agentsession: choose an action; see agentsession help for the available actions");
     if (in && in->type != JSON_OBJ)
-        return ags_fail(result, "agentsession: second param must be an object");
+        return ags_fail(result, "agentsession: pass the action fields as a JSON object in the second parameter");
 
     return ags_dispatch_session_actions(action, in, result);
 }

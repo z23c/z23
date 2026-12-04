@@ -944,13 +944,13 @@ struct zcl_result mesh_terminal_worker_resize_platform_arm(struct mesh_terminal_
 {
     if (!w)
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_NULL,
-                       "resize: worker required");
+                       "resize: provide a terminal session to resize");
     if (!w->win_pc)
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_NOT_RUNNING,
-                       "resize: pty closed");
+                       "resize: terminal is closed; start a new session before resizing");
     if (!geometry_in_bounds(cols, rows))
         return ZCL_ERR(MESH_TERMINAL_WORKER_ERR_GEOMETRY,
-                       "resize: cols/rows out of proto bounds");
+                       "resize: terminal size is outside the allowed range; use positive columns and rows within the terminal limits");
     COORD size = { .X = (SHORT)cols, .Y = (SHORT)rows };
     HRESULT hr = ResizePseudoConsole((HPCON)w->win_pc, size);
     if (FAILED(hr))
