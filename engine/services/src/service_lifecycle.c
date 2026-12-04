@@ -52,7 +52,8 @@ struct zcl_result service_lifecycle_init(void)
         zcl_service_binding_catalog_check_v1(&bad_index);
     if (check != ZCL_SERVICE_BINDING_OK)
         return ZCL_ERR(SERVICE_LIFECYCLE_ERR_CATALOG,
-                       "declared service catalog rejected at index %zu (%s)",
+                       "declared service catalog rejected at index %zu (%s). "
+                       "Services cannot initialize; check this build's service declarations.",
                        bad_index, zcl_service_binding_result_name_v1(check));
 
     size_t count = 0;
@@ -60,7 +61,8 @@ struct zcl_result service_lifecycle_init(void)
         zcl_service_binding_catalog_v1(&count);
     if (!catalog || count == 0 || count > ZCL_SERVICE_BINDING_CATALOG_MAX)
         return ZCL_ERR(SERVICE_LIFECYCLE_ERR_CATALOG,
-                       "declared service catalog is unusable (count=%zu)",
+                       "declared service catalog is unusable (count=%zu). "
+                       "Services cannot initialize; check this build's service declarations.",
                        count);
 
     pthread_mutex_lock(&g_svclc_lock);
@@ -119,7 +121,8 @@ struct zcl_result service_lifecycle_register(const char *name)
 {
     if (!zcl_service_binding_find_v1(name))
         return ZCL_ERR(SERVICE_LIFECYCLE_ERR_UNKNOWN_SERVICE,
-                       "'%s' is not a declared service", name ? name : "");
+                       "'%s' is not a declared service; check the service name "
+                       "against this build's service catalog.", name ? name : "");
     return svclc_apply(name, ZCL_SERVICE_EVENT_REGISTER, NULL);
 }
 
@@ -178,7 +181,8 @@ struct zcl_result service_lifecycle_state(const char *name,
 {
     if (!out_state)
         return ZCL_ERR(SERVICE_LIFECYCLE_ERR_ARGUMENT,
-                       "service lifecycle state: out_state is NULL");
+                       "service lifecycle state: out_state is NULL; "
+                       "the caller must provide storage for the service state.");
     pthread_mutex_lock(&g_svclc_lock);
     struct service_lifecycle_row *row = g_initialized ? svclc_row(name) : NULL;
     if (!row) {

@@ -261,7 +261,8 @@ struct zcl_result snapsync_prepare_serve_step(struct snapsync_serve_step *step,
 
     if (!snapsync_serve_step_args_valid(step, node, buf, buf_size))
         return ZCL_ERR(-1, "prepare_serve_step: invalid args step=%p node=%p "
-                       "buf=%p size=%lld", (void*)step, (void*)node,
+                       "buf=%p size=%lld. Cannot send snapshot data; "
+                       "check the caller's peer and buffer inputs.", (void*)step, (void*)node,
                        (void*)buf, (long long)buf_size);
 
     memset(step, 0, sizeof(*step));
@@ -282,7 +283,8 @@ struct zcl_result snapsync_prepare_serve_step(struct snapsync_serve_step *step,
     }
 
     if (pos + 4 > buf_size)
-        return ZCL_ERR(-2, "prepare_serve_step: pos %lld + 4 > buf_size %lld",
+        return ZCL_ERR(-2, "prepare_serve_step: pos %lld + 4 > buf_size %lld. "
+                       "Snapshot chunk header is incomplete; regenerate the served snapshot.",
                        (long long)pos, (long long)buf_size);
 
     entries = buf[pos] | ((uint32_t)buf[pos + 1] << 8) |
@@ -296,14 +298,16 @@ struct zcl_result snapsync_prepare_serve_step(struct snapsync_serve_step *step,
         return ZCL_OK;
     }
     if (entries == 0 || entries > 1000)
-        return ZCL_ERR(-3, "prepare_serve_step: bad entry count %u at pos %lld",
+        return ZCL_ERR(-3, "prepare_serve_step: bad entry count %u at pos %lld. "
+                       "Expected 1 to 1000 entries; regenerate the served snapshot.",
                        entries, (long long)pos);
 
     scan = pos + 4;
     ok = snapsync_scan_chunk_entries(buf, buf_size, entries, &scan);
     if (!ok || scan > buf_size)
         return ZCL_ERR(-4, "prepare_serve_step: scan overflow scan=%lld "
-                       "buf_size=%lld entries=%u",
+                       "buf_size=%lld entries=%u. Snapshot chunk is incomplete or "
+                       "malformed; regenerate the served snapshot.",
                        (long long)scan, (long long)buf_size, entries);
 
     step->action = SNAPSYNC_SERVE_ACTION_SEND_CHUNK;

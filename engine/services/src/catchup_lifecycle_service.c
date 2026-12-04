@@ -85,17 +85,20 @@ static bool catchup_lifecycle_join_thread_bounded(pthread_t thread,
 
     if (rc == ETIMEDOUT) {
         LOG_WARN("catchup_lifecycle",
-                 "%s join timed out after %ds; retaining ownership",
+                 "%s join timed out after %ds; retaining ownership. "
+                 "Still waiting for the catchup worker to finish; shutdown may take longer.",
                  name ? name : "thread", timeout_sec);
     } else {
         LOG_WARN("catchup_lifecycle",
-                 "%s join failed rc=%d (%s); retaining ownership",
+                 "%s join failed rc=%d (%s); retaining ownership. "
+                 "Waiting again for the catchup worker; check node logs if shutdown stalls.",
                  name ? name : "thread", rc, strerror(rc));
     }
     int join_rc = pthread_join(thread, NULL);
     if (join_rc != 0) {
         LOG_WARN("catchup_lifecycle",
-                 "%s ownership join failed rc=%d (%s)",
+                 "%s ownership join failed rc=%d (%s). "
+                 "Could not confirm the catchup worker has stopped; check node logs before restarting.",
                  name ? name : "thread", join_rc, strerror(join_rc));
         return false;
     }
@@ -104,7 +107,8 @@ static bool catchup_lifecycle_join_thread_bounded(pthread_t thread,
     (void)timeout_sec;
     int rc = pthread_join(thread, NULL);
     if (rc != 0)
-        LOG_WARN("catchup_lifecycle", "%s join failed rc=%d (%s)",
+        LOG_WARN("catchup_lifecycle", "%s join failed rc=%d (%s). "
+                 "Could not confirm the catchup worker has stopped; check node logs before restarting.",
                  name ? name : "thread", rc, strerror(rc));
     return rc == 0;
 #endif
