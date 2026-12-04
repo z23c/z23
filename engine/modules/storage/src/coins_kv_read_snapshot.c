@@ -37,7 +37,7 @@ static bool snapshot_exec(sqlite3 *db, const char *sql, const char *operation)
     char *error = NULL;
     int rc = sqlite3_exec(db, sql, NULL, NULL, &error);
     if (rc != SQLITE_OK) {
-        LOG_WARN("coins_kv_read_snapshot", "%s failed rc=%d: %s",
+        LOG_WARN("coins_kv_read_snapshot", "Could not complete the database snapshot operation %s; check the database error before retrying. rc=%d: %s",
                  operation, rc, error ? error : sqlite3_errmsg(db));
         sqlite3_free(error);
         return false;

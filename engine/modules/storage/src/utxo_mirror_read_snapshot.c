@@ -42,7 +42,7 @@ struct utxo_mirror_read_snapshot {
 static bool umrs_exec(sqlite3 *db, const char *sql)
 {
     int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
-    if (rc != SQLITE_OK) LOG_WARN("utxo_copy", "read transaction operation failed rc=%d", rc);
+    if (rc != SQLITE_OK) LOG_WARN("utxo_copy", "Could not complete a database read operation on the copied unspent outputs; check the database copy is readable and retry. rc=%d", rc);
     return rc == SQLITE_OK;
 }
 

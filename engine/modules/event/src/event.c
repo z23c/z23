@@ -35,8 +35,8 @@ bool event_observe(enum event_type type, event_observer_fn fn, void *ctx)
 {
     if ((int)type < 0 || type >= EV_NUM_TYPES) return false;
     if (g_observers[type].count >= EVENT_MAX_OBSERVERS) {
-        fprintf(stderr, "event_observe: observer table full for %s "
-                "(max %d) — observer dropped\n",
+        fprintf(stderr, "event_observe: cannot add a notification handler for %s "
+                "(max %d) — this handler was not added; check for duplicate registrations\n",
                 event_type_name(type), EVENT_MAX_OBSERVERS);
         return false;
     }
@@ -97,8 +97,8 @@ bool event_observe_async(enum event_type type, event_observer_fn fn, void *ctx)
 {
     if ((int)type < 0 || type >= EV_NUM_TYPES) return false;
     if (g_async_observers[type].count >= EVENT_MAX_OBSERVERS) {
-        fprintf(stderr, "event_observe_async: observer table full for %s "
-                "(max %d) — observer dropped\n",
+        fprintf(stderr, "event_observe_async: cannot add a background notification handler for %s "
+                "(max %d) — this handler was not added; check for duplicate registrations\n",
                 event_type_name(type), EVENT_MAX_OBSERVERS);
         return false;
     }
