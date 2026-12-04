@@ -150,9 +150,9 @@ static void spawn_boss(ultimate_game_t* game) {
     // Screen effects
     effects_screen_flash(game->effects, WHITE, 1.0f);
     effects_screen_shake(game->effects, 5.0f, 2.0f);
-    effects_show_achievement(game->effects, "BOSS: CYBER DRAGON AWAKENS!");
+    effects_show_achievement(game->effects, "Boss battle: face the Cyber Dragon!");
     
-    printf("BOSS BATTLE INITIATED!\n");
+    printf("Boss battle started. Face the Cyber Dragon!\n");
 }
 
 static void handle_combat_ultimate(ultimate_game_t* game, input_state_fast_t* input, float dt) {

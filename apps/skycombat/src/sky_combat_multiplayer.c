@@ -127,7 +127,7 @@ static void render_hud(const aircraft_manager_t* aircraft_mgr,
         
         /* Kills/Deaths */
         char kd[64];
-        snprintf(kd, sizeof(kd), "K: %d  D: %d", player->kills, player->deaths);
+        snprintf(kd, sizeof(kd), "Kills: %d  Deaths: %d", player->kills, player->deaths);
         DrawText(kd, 50, GetScreenHeight() - 190, 20, WHITE);
     }
     
@@ -137,8 +137,8 @@ static void render_hud(const aircraft_manager_t* aircraft_mgr,
         DrawText("JOYSTICK CONTROLS:", 10, help_y, 18, GREEN);
         DrawText("Left Stick - Fly", 10, help_y + 25, 16, GRAY);
         DrawText("Right Stick - Camera", 10, help_y + 45, 16, GRAY);
-        DrawText("UR Paddle - BOOST!", 10, help_y + 65, 16, ORANGE);
-        DrawText("UL Paddle - Throttle", 10, help_y + 85, 16, GRAY);
+        DrawText("Upper right paddle - Boost", 10, help_y + 65, 16, ORANGE);
+        DrawText("Upper left paddle - Throttle", 10, help_y + 85, 16, GRAY);
         DrawText("L2 - Fire Weapon", 10, help_y + 105, 16, GRAY);
         DrawText("1-5 - Camera Views", 10, help_y + 125, 16, GRAY);
     } else {
