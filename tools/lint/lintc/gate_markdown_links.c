@@ -746,7 +746,11 @@ static int ml_report(int scanned, int local_targets)
                         g_ml_broken[i].line, g_ml_broken[i].raw,
                         g_ml_broken[i].resolved, g_ml_broken[i].why);
         ml_err_line("%s: FAIL \xE2\x80\x94 broken=%zu scanned=%d "
-                    "local_targets=%d", k_ml_gate, g_ml_nbroken, scanned,
+                    "local_targets=%d\n"
+                    "  Update each link above to an existing file or directory "
+                    "inside the repository.\n"
+                    "  Relative links start from the directory containing "
+                    "the Markdown file.", k_ml_gate, g_ml_nbroken, scanned,
                     local_targets);
         return 1;
     }

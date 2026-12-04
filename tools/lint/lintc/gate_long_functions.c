@@ -517,8 +517,8 @@ static int lf_print_enf(const struct lf_hits *enew, const struct lf_hits *egrow,
             printf("  REGRESSION (grew past its baselined length): %s\n",
                    egrow->m[i]);
         printf("\nFix options (preferred -> fallback):\n"
-               "  1. Split the function along its seams (named helpers per "
-               "phase/case)\n     so it stays under %d lines.\n"
+               "  1. Move each distinct step or case into a named helper\n"
+               "     so the function stays under %d lines.\n"
                "  2. For a baselined function that grew, shrink it back at or "
                "below its\n     recorded baseline length in %s.\n"
                "  3. Tag the signature line '// long-function-ok:<tag>' if it "
@@ -533,8 +533,8 @@ static int lf_print_enf(const struct lf_hits *enew, const struct lf_hits *egrow,
                nbase, LF_LIMIT);
     }
     lf_print_shrink(eshrink,
-                    "Baseline can tighten (functions shrank but are still "
-                    "over cap):");
+                    "These functions are shorter but still exceed the line "
+                    "limit; lower their recorded baseline lengths:");
     return fail;
 }
 

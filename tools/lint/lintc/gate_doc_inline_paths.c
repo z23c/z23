@@ -656,12 +656,13 @@ static void da_print_new_one(const struct da_state *S, const char *key)
 
 static void da_print_new(const struct da_state *S, const char **newk, int n_new)
 {
-    fprintf(stderr, "%s: FAIL — %d backticked path(s)/director(y|ies) in Markdown do not exist:\n",
+    fprintf(stderr, "%s: FAIL — %d Markdown path reference(s) point to a missing file or directory:\n",
             k_msg, n_new);
     for (int i = 0; i < n_new; i++)
         da_print_new_one(S, newk[i]);
     fputs("\n"
-          "  Fix the DOC to match the tree (never move code to match a doc).\n"
+          "  Update the documentation to use the current file or directory path.\n"
+          "  Keep code in its intended location when correcting a documentation path.\n"
           "  Find the real path:  z23 code sym --input='{\"name\":\"<symbol>\"}'\n"
           "                       git ls-files | grep '<basename>'\n"
           "  If the path is deliberately absent (a deleted file cited for git\n"
@@ -671,8 +672,8 @@ static void da_print_new(const struct da_state *S, const char **newk, int n_new)
 
 static void da_print_fixed(const char *baseline, const char **fixk, int n_fixed)
 {
-    fprintf(stderr, "%s: FAIL — %d baseline entr(y|ies) now resolve.\n", k_msg, n_fixed);
-    fprintf(stderr, "  This baseline is shrink-only. Delete these lines from %s:\n", baseline);
+    fprintf(stderr, "%s: FAIL — %d baseline path reference(s) now point to an existing path.\n", k_msg, n_fixed);
+    fprintf(stderr, "  These exceptions are no longer needed. Delete the listed lines from %s:\n", baseline);
     for (int i = 0; i < n_fixed; i++)
         fprintf(stderr, "  %s\n", fixk[i]);
 }
