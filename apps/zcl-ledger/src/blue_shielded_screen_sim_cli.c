@@ -174,7 +174,7 @@ int main(int argc, char **argv) {
     uint8_t *wire = NULL;
     size_t length = 0;
     if (!read_wire(argv[1], &wire, &length)) {
-        fputs("Expected a nonempty regular transaction file within 2 MiB.\n",
+        fputs("Could not read the transaction file. Choose a readable, nonempty regular file no larger than 2 MiB, then try again.\n",
             stderr);
         return 1;
     }
@@ -190,7 +190,7 @@ int main(int argc, char **argv) {
         blue_shielded_review_client_run(wire, length, branch,
             exchange, sim, &review, digest) &&
         capture_accessibility(sim);
-    if (!ok) fputs("Screen simulation failed; discard partial PNGs.\n",
+    if (!ok) fputs("Could not finish the screen preview. Discard any partial PNGs, check the transaction file and output folder, then try again.\n",
         stderr);
     free(sim);
     free(wire);

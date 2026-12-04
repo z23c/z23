@@ -20,7 +20,7 @@ static int write_views(const char *directory, const blue_host_gui_facts *facts) 
         int wrote = snprintf(path, sizeof path, "%s/%s", directory, names[i]);
         if (wrote < 0 || (size_t)wrote >= sizeof path ||
             !blue_host_gui_render_png(path, facts, dark[i], large[i])) {
-            fprintf(stderr, "offscreen render failed for %s\n", names[i]);
+            fprintf(stderr, "Could not save the preview image %s. Check that the output folder is writable and has free space, then try again.\n", names[i]);
             return 1;
         }
         puts(names[i]);
@@ -31,7 +31,7 @@ static int write_views(const char *directory, const blue_host_gui_facts *facts) 
 static int present_representative(const char *shot_path) {
     blue_host_gui_facts facts;
     if (!blue_host_gui_load_representative(&facts)) {
-        fputs("representative payment facts unavailable\n", stderr);
+        fputs("Could not load the sample payment for this preview. Close the preview and try again.\n", stderr);
         return 1;
     }
     blue_host_gui_bind_status status = blue_host_gui_bind(
@@ -39,7 +39,7 @@ static int present_representative(const char *shot_path) {
     if (status != BLUE_HOST_GUI_BIND_MATCH) return 1;
     int presented = blue_host_gui_present(&facts, shot_path);
     if (presented == 3)
-        fputs("windowed launcher failed: no window-system client is linked\n",
+        fputs("This build cannot open a desktop window. Use --offscreen DIRECTORY to save preview images in an existing folder.\n",
               stderr);
     return presented;
 }

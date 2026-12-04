@@ -64,12 +64,12 @@ int main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--large-text") == 0) out.large = true;
         else if (strcmp(argv[i], "--dark") == 0) out.dark = true;
-        else { fputs("Unknown screen option.\n", stderr); return 2; }
+        else { fputs("That screen option is not recognized. Use --large-text for larger text or --dark for a dark background.\n", stderr); return 2; }
     }
     uint8_t *wire = NULL;
     size_t length = 0;
     if (!read_transaction(argv[1], &wire, &length)) {
-        fputs("Cannot read a Blue-sized transaction.\n", stderr);
+        fputs("Could not read the transaction file for the Blue preview. Check the file path, read permission, and supported transaction size, then try again.\n", stderr);
         return 1;
     }
     zcl_tx_review review;
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
                                          save_page, &out);
     free(wire);
     if (!ok) {
-        fputs("Transaction or screen simulation failed; inspect any partial PNGs.\n",
+        fputs("Could not finish the transaction screen preview. Check the transaction file and that the output folder is writable. Any PNGs already saved may be incomplete.\n",
               stderr);
         return 1;
     }
