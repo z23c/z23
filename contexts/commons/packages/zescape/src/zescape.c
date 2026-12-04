@@ -158,11 +158,11 @@ const char *zescape_err_str(zescape_err e)
 {
     switch (e) {
     case ZESCAPE_OK:            return "ok";
-    case ZESCAPE_ERR_NULL:      return "null argument";
-    case ZESCAPE_ERR_SMALL:     return "output buffer too small";
-    case ZESCAPE_ERR_BAD_ESCAPE: return "unknown escape letter";
-    case ZESCAPE_ERR_TRUNCATED: return "truncated escape sequence";
+    case ZESCAPE_ERR_NULL:      return "required input or output is missing";
+    case ZESCAPE_ERR_SMALL:     return "there is not enough space to store the result";
+    case ZESCAPE_ERR_BAD_ESCAPE: return "the text contains an escape sequence that is not supported";
+    case ZESCAPE_ERR_TRUNCATED: return "the text ends before an escape sequence is complete";
     case ZESCAPE_ERR_BAD_HEX:   return "bad hex in \\x escape";
     }
-    return "unknown error";
+    return "the text conversion could not be completed for an unrecognized reason";
 }

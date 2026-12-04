@@ -77,10 +77,10 @@ const char *zhex_err_str(zhex_err e)
 {
     switch (e) {
     case ZHEX_OK:           return "ok";
-    case ZHEX_ERR_NULL:     return "null argument";
+    case ZHEX_ERR_NULL:     return "required input or output is missing";
     case ZHEX_ERR_ODD_LEN:  return "odd input length";
     case ZHEX_ERR_BAD_CHAR: return "non-hex character";
-    case ZHEX_ERR_SMALL:    return "output buffer too small";
+    case ZHEX_ERR_SMALL:    return "there is not enough space to store the result";
     }
-    return "unknown error";
+    return "the hex operation could not be completed for an unrecognized reason";
 }

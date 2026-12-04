@@ -311,10 +311,10 @@ const char *zhuman_err_str(zhuman_err e)
 {
     switch (e) {
     case ZHUMAN_OK:           return "ok";
-    case ZHUMAN_ERR_NULL:     return "null argument";
+    case ZHUMAN_ERR_NULL:     return "required input or output is missing";
     case ZHUMAN_ERR_FORMAT:   return "unrecognized format";
-    case ZHUMAN_ERR_OVERFLOW: return "value overflow";
-    case ZHUMAN_ERR_SMALL:    return "output buffer too small";
+    case ZHUMAN_ERR_OVERFLOW: return "the size or duration is too large to represent";
+    case ZHUMAN_ERR_SMALL:    return "there is not enough space to store the formatted result";
     }
-    return "unknown error";
+    return "the size or duration conversion could not be completed for an unrecognized reason";
 }

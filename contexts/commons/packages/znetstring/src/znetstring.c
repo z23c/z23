@@ -114,10 +114,10 @@ const char *znetstring_err_str(znetstring_err e)
 {
     switch (e) {
     case ZNETSTRING_OK: return "ok";
-    case ZNETSTRING_ERR_ARG: return "null argument";
-    case ZNETSTRING_ERR_RANGE: return "payload length out of range";
-    case ZNETSTRING_ERR_CAP: return "output buffer too small";
-    case ZNETSTRING_ERR_FORMAT: return "malformed or truncated netstring";
+    case ZNETSTRING_ERR_ARG: return "required input or output is missing";
+    case ZNETSTRING_ERR_RANGE: return "the message is too large for the supported netstring size";
+    case ZNETSTRING_ERR_CAP: return "there is not enough space to store the encoded message";
+    case ZNETSTRING_ERR_FORMAT: return "the netstring message is incomplete or does not follow the required format";
     }
-    return "unknown error";
+    return "the netstring operation could not be completed for an unrecognized reason";
 }
