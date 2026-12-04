@@ -2,11 +2,14 @@
 #include "test/test_core.h"
 #include "test/public_shape_fixture.h"
 #include "sha3/sha3.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
 #include "command/native_zcode_release_artifact_command.h"
 #include "config/command_catalog.h"
 #include "platform/private_file.h"
 #include "base/safe_alloc.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "util/util.h"
 #include "vcs/release_artifact.h"
 #include "vcs/package_public_shape.h"
@@ -629,6 +632,603 @@ static int artifact_metadata_mismatch_test(bool wrong_size)
     return failures;
 }
 
+/* ---- Signed release claims: SLH-DSA-SHAKE-192s ---- */
+
+/* One backing object for every aliased argument, so a refused call touches
+ * only bytes the caller owns. Claims end at byte 264; the offsets used below
+ * for keys, lengths and outputs sit clear of them. */
+union artifact_pq_arena {
+    max_align_t align;
+    struct vcs_release_artifact_pq art;
+    uint8_t bytes[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES + 1024u];
+};
+
+struct artifact_pq_edit {
+    size_t at;
+    uint8_t value;
+    size_t count;
+};
+
+/* Where the alias test lays its signed wire inside the arena. */
+enum { artifact_pq_wire_at = 272u };
+
+/* Public ACVP keyGen SHAKE-192s tcId 51 test material. */
+static bool artifact_pq_fixture_key(uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES])
+{
+    return zcl_hex_decode_lower(
+        "8732621860e9a6e1887be55f7af692b98eb4c10b2599f94a"
+        "d5cc9d6470d8b21136158e8b1710f1fbe03eced37ed4ac68"
+        "53fc64d46d7e1653ebbb36ed5fbc12c6e7cef3cb756482c8"
+        "c620452e864e8497e1b38a7b04449219acd9e4393f9c88ef",
+        sk, VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES);
+}
+
+static struct vcs_release_artifact_pq artifact_pq_labels(const uint8_t *pk)
+{
+    struct vcs_release_artifact_pq a = {
+        .artifact_bytes = UINT64_C(0x0102030405060708),
+        .released_at_unix = UINT64_C(0x70000001),
+        .release_flags = VCS_RELEASE_ARTIFACT_PQ_FLAG_REPRODUCED |
+            VCS_RELEASE_ARTIFACT_PQ_FLAG_PRERELEASE,
+        .version_tag = "1.2.3-rc.1",
+        .target_triple = "x86_64-unknown-linux-gnu"
+    };
+    memset(a.source_root, 0x11, sizeof a.source_root);
+    memset(a.artifact_sha3, 0x22, sizeof a.artifact_sha3);
+    memset(a.manifest_root, 0x33, sizeof a.manifest_root);
+    memcpy(a.publisher_pk, pk, sizeof a.publisher_pk);
+    return a;
+}
+
+/* Truncates rather than overrun the terminator slot; callers that care about
+ * the length assert it afterwards. */
+static void artifact_pq_set_label(char *dst, size_t cap, const char *text)
+{
+    size_t n = strlen(text);
+    memset(dst, 0, cap);
+    memcpy(dst, text, n < cap ? n : cap - 1u);
+}
+
+/* The public half of a secret key, copied into its own buffer. */
+static void artifact_pq_public_half(uint8_t pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES],
+    const uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES])
+{
+    memcpy(pk, sk + VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES - VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES,
+        VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES);
+}
+
+/* Sign with a separate public key buffer, as the contract requires. */
+static bool artifact_pq_signed(const uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES],
+    const struct vcs_release_artifact_pq *a, uint8_t *wire, size_t *len)
+{
+    uint8_t pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    artifact_pq_public_half(pk, sk);
+    return vcs_release_artifact_pq_sign(a, pk, sk, wire,
+        VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES, len);
+}
+
+static bool artifact_pq_same_claims(const struct vcs_release_artifact_pq *a,
+    const struct vcs_release_artifact_pq *b)
+{
+    return memcmp(a->source_root, b->source_root, sizeof a->source_root) == 0 &&
+        memcmp(a->artifact_sha3, b->artifact_sha3, sizeof a->artifact_sha3) == 0 &&
+        memcmp(a->manifest_root, b->manifest_root, sizeof a->manifest_root) == 0 &&
+        memcmp(a->publisher_pk, b->publisher_pk, sizeof a->publisher_pk) == 0 &&
+        a->artifact_bytes == b->artifact_bytes &&
+        a->released_at_unix == b->released_at_unix &&
+        a->release_flags == b->release_flags &&
+        memcmp(a->version_tag, b->version_tag, sizeof a->version_tag) == 0 &&
+        memcmp(a->target_triple, b->target_triple, sizeof a->target_triple) == 0;
+}
+
+static bool artifact_pq_filled(const uint8_t *bytes, size_t len, uint8_t value)
+{
+    for (size_t i = 0; i < len; ++i)
+        if (bytes[i] != value) return false;
+    return true;
+}
+
+/* The wire layout restated by offset, independent of the codec. */
+static void artifact_pq_expected_payload(uint8_t *p,
+    const struct vcs_release_artifact_pq *a)
+{
+    memset(p, 0, VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES);
+    memcpy(p, VCS_RELEASE_ARTIFACT_PQ_MAGIC, sizeof(VCS_RELEASE_ARTIFACT_PQ_MAGIC) - 1u);
+    zcl_write_u16_le(p + 7, (uint16_t)VCS_RELEASE_ARTIFACT_PQ_VERSION);
+    zcl_write_u16_le(p + 9, (uint16_t)ZCL_SLHDSA_ENV_SHAKE_192S);
+    memcpy(p + 11, a->source_root, sizeof a->source_root);
+    memcpy(p + 43, a->artifact_sha3, sizeof a->artifact_sha3);
+    memcpy(p + 75, a->manifest_root, sizeof a->manifest_root);
+    memcpy(p + 107, a->publisher_pk, sizeof a->publisher_pk);
+    zcl_write_u64_le(p + 155, a->artifact_bytes);
+    zcl_write_u64_le(p + 163, a->released_at_unix);
+    zcl_write_u32_le(p + 171, a->release_flags);
+    memcpy(p + 175, a->version_tag, sizeof a->version_tag);
+    memcpy(p + 207, a->target_triple, sizeof a->target_triple);
+}
+
+/* Raw SLH-DSA check of a signature over a payload under a domain: an oracle
+ * that shares nothing with the verify path under test. */
+static bool artifact_pq_raw_signature_ok(const char *domain, const uint8_t *payload,
+    const uint8_t *pk, const uint8_t *signature)
+{
+    uint8_t digest[32];
+    return zcl_slhdsa_envelope_digest(ZCL_SLHDSA_ENV_SHAKE_192S, domain, payload,
+               VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES, digest) &&
+        zcl_slhdsa_verify(ZCL_SLHDSA_SHAKE_192S, pk, VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES,
+            digest, sizeof digest, NULL, 0, signature,
+            VCS_RELEASE_ARTIFACT_PQ_SIGNATURE_BYTES) == ZCL_SLHDSA_OK;
+}
+
+/* Sign must refuse and leave the wire-sized output and the length as held. */
+static bool artifact_pq_sign_refused(const struct vcs_release_artifact_pq *a,
+    const uint8_t *pk, const uint8_t *sk,
+    uint8_t out[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES], size_t out_cap, size_t *out_len)
+{
+    memset(out, 0xa5, VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES);
+    *out_len = 0x5a5a;
+    if (vcs_release_artifact_pq_sign(a, pk, sk, out, out_cap, out_len))
+        return false;
+    return *out_len == 0x5a5a &&
+        artifact_pq_filled(out, VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES, 0xa5);
+}
+
+/* Verify must refuse and leave the caller's claims exactly as held. */
+static bool artifact_pq_verify_refused(const uint8_t *wire, size_t len,
+    const uint8_t *pin, struct vcs_release_artifact_pq *out)
+{
+    memset(out, 0xa5, sizeof *out);
+    if (vcs_release_artifact_pq_verify(wire, len, pin, out))
+        return false;
+    return artifact_pq_filled((const uint8_t *)out, sizeof *out, 0xa5);
+}
+
+/* A publisher-side signer that skips our validation: a genuine signature
+ * over whatever payload the test lays down. */
+static bool artifact_pq_forge(uint8_t *wire, const uint8_t *payload,
+    const uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES])
+{
+    size_t signature_len = 0;
+    memcpy(wire, payload, VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES);
+    return zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_RELEASE_ARTIFACT_PQ_DOMAIN, wire, VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES,
+        sk, VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES,
+        wire + VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES,
+        VCS_RELEASE_ARTIFACT_PQ_SIGNATURE_BYTES, &signature_len) &&
+        signature_len == VCS_RELEASE_ARTIFACT_PQ_SIGNATURE_BYTES;
+}
+
+/* The forged signature must be genuine, so only the body rules refuse it. */
+static bool artifact_pq_forged_refused(const uint8_t *wire, const uint8_t *pk,
+    struct vcs_release_artifact_pq *out)
+{
+    const uint8_t *signature = wire + VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES;
+    if (!artifact_pq_raw_signature_ok(VCS_RELEASE_ARTIFACT_PQ_DOMAIN, wire, pk, signature))
+        return false;
+    return artifact_pq_verify_refused(wire, VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES, NULL, out);
+}
+
+/* Sign with the arena's own claims must refuse and change no arena byte. */
+static bool artifact_pq_sign_refused_in_place(union artifact_pq_arena *arena,
+    const uint8_t *pk, const uint8_t *sk, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    union artifact_pq_arena before;
+    before = *arena;
+    if (vcs_release_artifact_pq_sign(&arena->art, pk, sk, out, out_cap, out_len))
+        return false;
+    return memcmp(arena, &before, sizeof before) == 0;
+}
+
+/* Verify of the wire the arena holds must refuse and change no arena byte,
+ * whether the claims sink lies inside the wire or the pin inside the claims. */
+static bool artifact_pq_arena_untouched_by_verify(union artifact_pq_arena *arena,
+    const uint8_t *pin, struct vcs_release_artifact_pq *out)
+{
+    union artifact_pq_arena before;
+    before = *arena;
+    if (vcs_release_artifact_pq_verify(arena->bytes + artifact_pq_wire_at,
+            VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES, pin, out))
+        return false;
+    return memcmp(arena, &before, sizeof before) == 0;
+}
+
+static int artifact_pq_roundtrip_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t wire[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES], again[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES];
+    uint8_t roomy[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES + 64u];
+    size_t len = 0, again_len = 0;
+    struct vcs_release_artifact_pq a, padded, edge, decoded;
+    const size_t claims_end = offsetof(struct vcs_release_artifact_pq, target_triple) +
+        VCS_RELEASE_ARTIFACT_PQ_TARGET_MAX;
+    TEST_CASE("pq release artifact signs reproducibly and verifies back to the same claims") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pk, sk);
+        a = artifact_pq_labels(pk);
+        ASSERT(artifact_pq_signed(sk, &a, wire, &len));
+        ASSERT_EQ(len, sizeof wire);
+        /* Struct padding is never signed: dirty tail bytes give the same wire. */
+        padded = a;
+        memset((uint8_t *)&padded + claims_end, 0xa5, sizeof padded - claims_end);
+        ASSERT(artifact_pq_signed(sk, &padded, again, &again_len));
+        ASSERT_EQ(again_len, len);
+        ASSERT(memcmp(wire, again, sizeof wire) == 0);
+        memset(&decoded, 0xa5, sizeof decoded);
+        ASSERT(vcs_release_artifact_pq_verify(wire, len, NULL, &decoded));
+        ASSERT(artifact_pq_same_claims(&decoded, &a));
+        memset(&decoded, 0, sizeof decoded);
+        ASSERT(vcs_release_artifact_pq_verify(wire, len, pk, &decoded));
+        ASSERT(artifact_pq_same_claims(&decoded, &a));
+        pk[47] ^= 1;
+        ASSERT(artifact_pq_verify_refused(wire, len, pk, &decoded));
+        pk[47] ^= 1;
+        /* The longest labels round trip; a roomier buffer reports the exact length
+         * and keeps every byte beyond the wire. */
+        edge = a;
+        artifact_pq_set_label(edge.version_tag, sizeof edge.version_tag,
+            "0123456789012345678901234567891");
+        artifact_pq_set_label(edge.target_triple, sizeof edge.target_triple,
+            "aarch64-unknown-linux-gnu-x86_64-pc-windows-msvc-x86_64-unknown");
+        ASSERT_EQ(strlen(edge.version_tag), VCS_RELEASE_ARTIFACT_PQ_VERSION_TAG_MAX - 1u);
+        ASSERT_EQ(strlen(edge.target_triple), VCS_RELEASE_ARTIFACT_PQ_TARGET_MAX - 1u);
+        memset(roomy, 0xa5, sizeof roomy);
+        ASSERT(vcs_release_artifact_pq_sign(&edge, pk, sk, roomy, sizeof roomy, &len));
+        ASSERT_EQ(len, sizeof wire);
+        ASSERT(artifact_pq_filled(roomy + len, sizeof roomy - len, 0xa5));
+        ASSERT(vcs_release_artifact_pq_verify(roomy, len, NULL, &decoded));
+        ASSERT(artifact_pq_same_claims(&decoded, &edge));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+
+static int artifact_pq_layout_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t wire[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES], expected[VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES];
+    uint8_t *signature = wire + VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES;
+    size_t len = 0;
+    struct vcs_release_artifact_pq a;
+    TEST_CASE("pq release artifact wire is byte-exact and signed under its own domain") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pk, sk);
+        a = artifact_pq_labels(pk);
+        ASSERT(artifact_pq_signed(sk, &a, wire, &len));
+        ASSERT_EQ(VCS_RELEASE_ARTIFACT_PQ_HEADER_BYTES, 11u);
+        ASSERT_EQ(VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES, 271u);
+        ASSERT_EQ(VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES, 48u);
+        ASSERT_EQ(VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES, 96u);
+        ASSERT_EQ(VCS_RELEASE_ARTIFACT_PQ_SIGNATURE_BYTES, 16224u);
+        ASSERT_EQ(len, 16495u);
+        ASSERT_EQ(VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES, len);
+        artifact_pq_expected_payload(expected, &a);
+        ASSERT(memcmp(wire, expected, sizeof expected) == 0);
+        ASSERT(artifact_pq_raw_signature_ok(VCS_RELEASE_ARTIFACT_PQ_DOMAIN, expected, pk,
+            signature));
+        /* The same signature proves nothing under a neighbouring domain. */
+        ASSERT(!artifact_pq_raw_signature_ok("z23.commons.release_artifact.pq.v2", expected, pk,
+            signature));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+
+static int artifact_pq_sign_refusals_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], bad_key[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES];
+    uint8_t pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES], bad_pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t out[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES];
+    size_t len = 0;
+    struct vcs_release_artifact_pq a, bad;
+    TEST_CASE("pq release artifact signing refuses bad claims keys capacity and arguments") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pk, sk);
+        a = artifact_pq_labels(pk);
+        bad = a; memset(bad.source_root, 0, sizeof bad.source_root);
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; memset(bad.artifact_sha3, 0, sizeof bad.artifact_sha3);
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; memset(bad.manifest_root, 0, sizeof bad.manifest_root);
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; memset(bad.publisher_pk, 0, sizeof bad.publisher_pk);
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.artifact_bytes = 0;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.release_flags = 0x80000000u;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.release_flags = UINT32_MAX;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        /* version_tag: 1..31 bytes of [A-Za-z0-9._-], NUL, then zeros */
+        bad = a; artifact_pq_set_label(bad.version_tag, sizeof bad.version_tag, "");
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; memset(bad.version_tag, 'v', sizeof bad.version_tag);
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.version_tag[4] = '/';
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.version_tag[4] = '+';
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.version_tag[4] = ' ';
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.version_tag[4] = (char)0xff;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.version_tag[20] = 1;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        /* target_triple: 1..63 bytes of [a-z0-9_-], non-empty hyphen-separated parts */
+        bad = a; artifact_pq_set_label(bad.target_triple, sizeof bad.target_triple, "");
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; memset(bad.target_triple, 't', sizeof bad.target_triple);
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.target_triple[0] = 'X';
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.target_triple[4] = '.';
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.target_triple[4] = '/';
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; bad.target_triple[40] = 1;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; artifact_pq_set_label(bad.target_triple, sizeof bad.target_triple, "-linux");
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; artifact_pq_set_label(bad.target_triple, sizeof bad.target_triple, "x86_64-");
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        bad = a; artifact_pq_set_label(bad.target_triple, sizeof bad.target_triple, "x86_64--linux");
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        /* the claims, the public key and the secret's public half must agree */
+        bad = a; bad.publisher_pk[0] ^= 1;
+        ASSERT(artifact_pq_sign_refused(&bad, pk, sk, out, sizeof out, &len));
+        memcpy(bad_pk, pk, sizeof bad_pk);
+        bad_pk[0] ^= 1;
+        ASSERT(artifact_pq_sign_refused(&a, bad_pk, sk, out, sizeof out, &len));
+        /* capacity, a wrapping extent, and every null argument */
+        ASSERT(artifact_pq_sign_refused(&a, pk, sk, out, sizeof out - 1u, &len));
+        ASSERT(artifact_pq_sign_refused(&a, pk, sk, out, 0, &len));
+        ASSERT(artifact_pq_sign_refused(&a, pk, sk, out, SIZE_MAX, &len));
+        /* Wrapped input spans must be refused before claims or keys are read. */
+        ASSERT(artifact_pq_sign_refused(
+            (const struct vcs_release_artifact_pq *)(uintptr_t)(UINTPTR_MAX - 7u),
+            pk, sk, out, sizeof out, &len));
+        ASSERT(artifact_pq_sign_refused(&a,
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 7u), sk,
+            out, sizeof out, &len));
+        ASSERT(artifact_pq_sign_refused(&a, pk,
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 7u),
+            out, sizeof out, &len));
+        ASSERT(!vcs_release_artifact_pq_sign(NULL, pk, sk, out, sizeof out, &len));
+        ASSERT(!vcs_release_artifact_pq_sign(&a, NULL, sk, out, sizeof out, &len));
+        ASSERT(!vcs_release_artifact_pq_sign(&a, pk, NULL, out, sizeof out, &len));
+        ASSERT(!vcs_release_artifact_pq_sign(&a, pk, sk, NULL, sizeof out, &len));
+        ASSERT(!vcs_release_artifact_pq_sign(&a, pk, sk, out, sizeof out, NULL));
+        ASSERT_EQ(len, 0x5a5a);
+        ASSERT(artifact_pq_filled(out, sizeof out, 0xa5));
+        /* A secret whose private half is corrupted still names the right public
+         * key, so only the self-check can refuse the signature it produces. */
+        memcpy(bad_key, sk, sizeof bad_key);
+        bad_key[0] ^= 1;
+        ASSERT(artifact_pq_sign_refused(&a, pk, bad_key, out, sizeof out, &len));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    memory_cleanse(bad_key, sizeof bad_key);
+    return failures;
+}
+
+static int artifact_pq_verify_refusals_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], pin[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t wire[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES];
+    uint8_t copy[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES + 16u];
+    size_t len = 0;
+    struct vcs_release_artifact_pq a, decoded;
+    /* First and last byte of every field, both ends of the signature. */
+    static const size_t bound[] = {
+        0, 6, 7, 8, 9, 10, 11, 42, 43, 74, 75, 106, 107, 154, 155, 162, 163, 170,
+        171, 174, 175, 206, 207, 270, 271, 272, 9000, 16494 };
+    TEST_CASE("pq release artifact verification refuses altered truncated and re-pinned wires") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pin, sk);
+        a = artifact_pq_labels(pin);
+        ASSERT(artifact_pq_signed(sk, &a, wire, &len));
+        for (size_t i = 0; i < sizeof bound / sizeof bound[0]; ++i) {
+            memcpy(copy, wire, sizeof wire);
+            copy[bound[i]] ^= 1;
+            ASSERT(artifact_pq_verify_refused(copy, len, pin, &decoded));
+        }
+        /* One bit is enough, even where the field is only zero padding. */
+        memcpy(copy, wire, sizeof wire);
+        copy[205] ^= 1;
+        ASSERT(artifact_pq_verify_refused(copy, len, pin, &decoded));
+        copy[205] ^= 1;
+        copy[260] ^= 1;
+        ASSERT(artifact_pq_verify_refused(copy, len, NULL, &decoded));
+        /* No truncation, no missing signature, no trailing byte, no absurd length. */
+        copy[sizeof wire] = 0;
+        ASSERT(artifact_pq_verify_refused(wire, len - 1u, pin, &decoded));
+        ASSERT(artifact_pq_verify_refused(wire, VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES, pin,
+            &decoded));
+        ASSERT(artifact_pq_verify_refused(copy, len + 1u, pin, &decoded));
+        ASSERT(artifact_pq_verify_refused(wire, 0, pin, &decoded));
+        ASSERT(artifact_pq_verify_refused(wire, SIZE_MAX, pin, &decoded));
+        /* The right pin passes; a null wire or claims sink is refused. */
+        memset(&decoded, 0, sizeof decoded);
+        ASSERT(vcs_release_artifact_pq_verify(wire, len, pin, &decoded));
+        ASSERT(artifact_pq_same_claims(&decoded, &a));
+        ASSERT(!vcs_release_artifact_pq_verify(NULL, len, pin, &decoded));
+        ASSERT(!vcs_release_artifact_pq_verify(wire, len, pin, NULL));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+
+static int artifact_pq_forged_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t forged[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES];
+    uint8_t payload[VCS_RELEASE_ARTIFACT_PQ_PAYLOAD_BYTES];
+    struct vcs_release_artifact_pq a, decoded;
+    /* Offsets follow the wire layout; each edit breaks exactly one rule. */
+    static const struct artifact_pq_edit edits[] = {
+        {0u, 'z', 1u},        /* magic */
+        {7u, 2u, 1u},         /* version */
+        {9u, 2u, 1u},         /* signature parameter set */
+        {11u, 0u, 32u},       /* zero source root */
+        {155u, 0u, 8u},       /* zero artifact bytes */
+        {174u, 0x80u, 1u},    /* flag outside the known mask */
+        {195u, 1u, 1u},       /* byte after the version tag's NUL */
+        {207u, 'X', 1u}       /* uppercase target */
+    };
+    TEST_CASE("pq release artifact verification refuses genuinely signed broken claims") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pk, sk);
+        a = artifact_pq_labels(pk);
+        for (size_t i = 0; i < sizeof edits / sizeof edits[0]; ++i) {
+            artifact_pq_expected_payload(payload, &a);
+            memset(payload + edits[i].at, edits[i].value, edits[i].count);
+            ASSERT(artifact_pq_forge(forged, payload, sk));
+            ASSERT(artifact_pq_forged_refused(forged, pk, &decoded));
+        }
+        /* Unforged, the same hand-built payload verifies: the edits are what refuse. */
+        artifact_pq_expected_payload(payload, &a);
+        ASSERT(artifact_pq_forge(forged, payload, sk));
+        ASSERT(vcs_release_artifact_pq_verify(forged, sizeof forged, pk, &decoded));
+        ASSERT(artifact_pq_same_claims(&decoded, &a));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+
+static int artifact_pq_alias_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t wire[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES], out[VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES];
+    size_t len = 0;
+    union artifact_pq_arena arena;
+    struct vcs_release_artifact_pq a, decoded;
+    TEST_CASE("pq release artifact refuses aliased and wrapped buffers without touching them") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pk, sk);
+        a = artifact_pq_labels(pk);
+        memset(&arena, 0, sizeof arena);
+        arena.art = a;
+        uint8_t *const key_in_arena = arena.bytes + 300u;
+        uint8_t *const secret_in_arena = arena.bytes + 400u;
+        uint8_t *const out_in_arena = arena.bytes + artifact_pq_wire_at;
+        uint8_t *const past_wire = arena.bytes + VCS_RELEASE_ARTIFACT_PQ_WIRE_BYTES + 300u;
+        const uint8_t *const wire_in_arena = out_in_arena;
+        memcpy(key_in_arena, pk, sizeof pk);
+        memcpy(secret_in_arena, sk, sizeof sk);
+        memcpy(past_wire, sk, sizeof sk);
+        ASSERT(artifact_pq_signed(sk, &arena.art, wire, &len));
+        /* output over the claims, the key, the secret or the length */
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, pk, sk, arena.bytes + 64u,
+            sizeof wire, &len));
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, key_in_arena, sk, out_in_arena,
+            sizeof wire, &len));
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, pk, secret_in_arena, out_in_arena,
+            sizeof wire, &len));
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, pk, sk, out_in_arena, sizeof wire,
+            (size_t *)(void *)(arena.bytes + 352u)));
+        /* the whole capacity counts, not only the bytes the wire would use */
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, pk, past_wire, out_in_arena,
+            sizeof arena.bytes - artifact_pq_wire_at, &len));
+        /* one buffer inside another: the key in the secret, or in the claims */
+        ASSERT(artifact_pq_sign_refused_in_place(&arena,
+            secret_in_arena + VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES, secret_in_arena,
+            out, sizeof out, &len));
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, arena.art.publisher_pk, sk, out,
+            sizeof out, &len));
+        /* the length inside the secret, or inside the claims */
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, pk, secret_in_arena, out, sizeof out,
+            (size_t *)(void *)secret_in_arena));
+        ASSERT(artifact_pq_sign_refused_in_place(&arena, pk, sk, out, sizeof out,
+            (size_t *)(void *)(arena.bytes + 8u)));
+        /* a capacity that wraps its address, and a missing length */
+        ASSERT(artifact_pq_sign_refused(&arena.art, pk, sk, out, SIZE_MAX, &len));
+        ASSERT(!vcs_release_artifact_pq_sign(&arena.art, pk, sk, out, sizeof out, NULL));
+        /* With the exact capacity the same buffers are disjoint and sign in place. */
+        ASSERT(vcs_release_artifact_pq_sign(&arena.art, pk, past_wire, out_in_arena,
+            sizeof wire, &len));
+        ASSERT_EQ(len, sizeof wire);
+        ASSERT(memcmp(out_in_arena, wire, sizeof wire) == 0);
+        /* A pin read out of the wire itself would only compare the embedded key
+         * with itself. */
+        ASSERT(artifact_pq_verify_refused(wire_in_arena, sizeof wire,
+            wire_in_arena + 107u, &decoded));
+        /* A pin inside the claims sink aliases it, though it holds the right key. */
+        memcpy(arena.bytes + 16u, pk, sizeof pk);
+        ASSERT(artifact_pq_arena_untouched_by_verify(&arena, arena.bytes + 16u, &arena.art));
+        /* Nothing changed, so the same wire still verifies with a separate pin. */
+        ASSERT(vcs_release_artifact_pq_verify(wire_in_arena, sizeof wire, pk, &decoded));
+        ASSERT(artifact_pq_same_claims(&decoded, &a));
+        /* Claims written inside the wire would corrupt it. */
+        ASSERT(artifact_pq_arena_untouched_by_verify(&arena, NULL,
+            (struct vcs_release_artifact_pq *)(void *)(arena.bytes + artifact_pq_wire_at + 16u)));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    memory_cleanse(&arena, sizeof arena);
+    return failures;
+}
+
+static int artifact_pq_digest_binding_test(void)
+{
+    int failures = 0;
+    uint8_t sk[VCS_RELEASE_ARTIFACT_PQ_SECRET_BYTES], pk[VCS_RELEASE_ARTIFACT_PQ_KEY_BYTES];
+    uint8_t source[32], sha3[32];
+    char endless[256];
+    struct vcs_release_artifact_pq a, invalid;
+    TEST_CASE("pq release artifact digest binding is exact in source artifact and target") {
+        ASSERT(artifact_pq_fixture_key(sk));
+        artifact_pq_public_half(pk, sk);
+        a = artifact_pq_labels(pk);
+        memcpy(source, a.source_root, sizeof source);
+        memcpy(sha3, a.artifact_sha3, sizeof sha3);
+        ASSERT(vcs_release_artifact_pq_matches_digest(&a, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3, NULL));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, NULL, sha3,
+            "x86_64-unknown-linux-gnu"));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, NULL,
+            "x86_64-unknown-linux-gnu"));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(NULL, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+        source[31] ^= 1;
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+        source[31] ^= 1;
+        sha3[0] ^= 1;
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+        sha3[0] ^= 1;
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3, ""));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3, "x86_64-unknown-linux"));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3,
+            "x86_64-unknown-linux-gnu2"));
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3,
+            "X86_64-unknown-linux-gnu"));
+        /* An expectation with no NUL is compared no further than the label. */
+        memset(endless, 'x', sizeof endless);
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&a, source, sha3, endless));
+        /* Broken claims never match, even when the three digests do. */
+        invalid = a;
+        invalid.version_tag[0] = '\0';
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&invalid, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+        invalid = a;
+        invalid.release_flags = 0x80000000u;
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&invalid, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+        invalid = a;
+        invalid.artifact_bytes = 0;
+        ASSERT(!vcs_release_artifact_pq_matches_digest(&invalid, source, sha3,
+            "x86_64-unknown-linux-gnu"));
+    } TEST_END
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
+
 int test_zcode_release_artifact(void)
 {
     return artifact_codec_tests() + artifact_root_tests() + artifact_store_tests()
@@ -636,5 +1236,9 @@ int test_zcode_release_artifact(void)
         + artifact_corruption_test(1) + artifact_corruption_test(2)
         + artifact_command_test() + artifact_authority_test()
         + artifact_metadata_mismatch_test(false)
-        + artifact_metadata_mismatch_test(true);
+        + artifact_metadata_mismatch_test(true)
+        + artifact_pq_roundtrip_test() + artifact_pq_layout_test()
+        + artifact_pq_sign_refusals_test() + artifact_pq_verify_refusals_test()
+        + artifact_pq_forged_test() + artifact_pq_alias_test()
+        + artifact_pq_digest_binding_test();
 }
