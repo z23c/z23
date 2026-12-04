@@ -131,7 +131,6 @@ static int dlt_receive_cases(void)
         return 1;
     }
     dlt_wt(&r, "mac", wt);
-
     TEST("land.receive: a good bundle queues a row from the lane worktree") {
         dlt_receive(&c, &r, bundle, "mac");
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
@@ -144,7 +143,6 @@ static int dlt_receive_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: failed fetch reports bounded ref readback") {
         char newer[700], old[100];
         ASSERT(DLT_GIT(old, sizeof(old), r.queue, "rev-parse", "refs/heads/remote/mac") == 0);
@@ -155,7 +153,6 @@ static int dlt_receive_cases(void)
         ASSERT(dlt_fetch_locked(&r, newer, "locked", NULL));
         PASS();
     }
-
     TEST("land.receive: --checkout from an unrelated cwd queues a row") {
         dlt_receive_at(&c, "/", bundle, "away", r.queue);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
@@ -165,7 +162,6 @@ static int dlt_receive_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: --checkout naming a non-checkout refuses "
          "RECEIVE_BAD_CHECKOUT") {
         dlt_receive_at(&c, r.queue, bundle, "away2", "/");
@@ -176,14 +172,12 @@ static int dlt_receive_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: a bundle with two heads refuses RECEIVE_BAD_BUNDLE") {
         dlt_receive(&c, &r, two, "dual");
         ASSERT(dlt_refused(&c, "RECEIVE_BAD_BUNDLE"));
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: a bad lane name refuses RECEIVE_BAD_LANE") {
         dlt_receive(&c, &r, bundle, "Bad_Lane");
         ASSERT(dlt_refused(&c, "RECEIVE_BAD_LANE"));
@@ -193,14 +187,12 @@ static int dlt_receive_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: a missing bundle refuses RECEIVE_BAD_BUNDLE") {
         dlt_receive(&c, &r, "/nonexistent/none.bundle", "mac");
         ASSERT(dlt_refused(&c, "RECEIVE_BAD_BUNDLE"));
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: a dirty lane worktree refuses and is left untouched") {
         char file[1000], again[700], before[100];
         (void)snprintf(file, sizeof(file), "%s/a.txt", wt);
@@ -218,7 +210,6 @@ static int dlt_receive_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.receive: an unsigned tip relays TIP_UNSIGNED") {
         (void)unsetenv("ZCL_LAND_ALLOW_UNSIGNED");
         dlt_receive(&c, &r, bundle, "fresh");
@@ -232,6 +223,17 @@ _test_next:;
     return failures;
 }
 
+static bool dlt_send_stub(const struct dlt_rig *r, const char *tip)
+{
+    char body[2400]; int n = snprintf(body, sizeof(body),
+        "#!/bin/sh\nprog=$1\nshift\n{ printf '%%s' \"$prog\"; for a in \"$@\"; do printf '\\t%%s' \"$a\"; "
+        "done; printf '\\n'; } >> '%s'\ncase $prog in\nscp) cp \"$4\" '%s/' ;;\n"
+        "ssh) case \"$*\" in *receive*) printf '%%s\\n' "
+        "'{\"schema\":\"zcl.result.v1\",\"command\":\"dev.land.receive\","
+        "\"status\":\"passed\",\"ok\":true,\"data\":{\"seq\":7,\"tip\":\"%s\"}}' ;; esac ;;\n"
+        "esac\nexit 0\n", r->log, r->inbox, tip);
+    return n > 0 && (size_t)n < sizeof(body) && dlt_write(r->stub, body, 0755);
+}
 static int dlt_send_cases(void)
 {
     int failures = 0;
@@ -242,7 +244,6 @@ static int dlt_send_cases(void)
         printf("rig setup FAILED\n");
         return 1;
     }
-
     TEST("land.send: a dirty tracked tree refuses SEND_DIRTY_TREE") {
         char p[900];
         (void)snprintf(p, sizeof(p), "%s/base.txt", r.sender);
@@ -256,7 +257,6 @@ static int dlt_send_cases(void)
                        "base.txt") == 0);
         PASS();
     }
-
     TEST("land.send: nothing ahead of origin/main refuses SEND_NOTHING_AHEAD") {
         dlt_send(&c, &r, NULL);
         ASSERT(dlt_refused(&c, "SEND_NOTHING_AHEAD"));
@@ -264,7 +264,6 @@ static int dlt_send_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send: a forbidden character in the note refuses") {
         ASSERT(dlt_commit(r.sender, "a.txt", "a\n"));
         dlt_send(&c, &r, "x; rm -rf ~");
@@ -276,16 +275,16 @@ static int dlt_send_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send: bundle holds origin/main..HEAD and the note is one "
          "quoted argument") {
         ASSERT(dlt_commit(r.sender, "b.txt", "b\n"));
+        ASSERT(DLT_GIT(tip, sizeof(tip), r.sender, "rev-parse", "HEAD") == 0);
+        tip[strcspn(tip, "\n")] = '\0';
+        ASSERT(dlt_send_stub(&r, tip));
         dlt_send(&c, &r, "fix the thing (v2)");
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(json_get_bool(json_get(json_get(&c.reply.data, "remote"), "ok")));
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "ahead")), (int64_t)2);
-        ASSERT(DLT_GIT(tip, sizeof(tip), r.sender, "rev-parse", "HEAD") == 0);
-        tip[strcspn(tip, "\n")] = '\0';
         (void)snprintf(copied, sizeof(copied), "%s/mac-%.12s.bundle", r.inbox,
                        tip);
         ASSERT(access(copied, F_OK) == 0);
@@ -306,7 +305,6 @@ static int dlt_send_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send: --remote_checkout is one quoted --checkout argument") {
         char logtext2[8192];
         dlt_send_co(&c, &r, NULL, "/srv/queue-co");
@@ -317,7 +315,6 @@ static int dlt_send_cases(void)
                NULL);
         PASS();
     }
-
     TEST("land.send: a relative or dashed remote_checkout refuses") {
         dlt_send_co(&c, &r, NULL, "relative/co");
         ASSERT(dlt_refused(&c, "SEND_BAD_ARGUMENT"));
@@ -330,8 +327,6 @@ static int dlt_send_cases(void)
         dlt_end(&c);
         PASS();
     }
-
-
     TEST("land.send: a failing precheck refuses before any bundle or ssh") {
         char lint[900], fail[900];
         (void)snprintf(fail, sizeof(fail), "%s/build", r.sender);
@@ -350,7 +345,6 @@ static int dlt_send_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send: precheck=skip sends with the note marker, no gate runs") {
         char logtext3[8192];
         (void)remove(r.log);
@@ -361,7 +355,6 @@ static int dlt_send_cases(void)
         ASSERT(strstr(logtext3, "'--note=why [precheck skipped]'") != NULL);
         PASS();
     }
-
     TEST("land.send: a bad or caller-supplied `sent` precheck refuses BAD_INPUT") {
         (void)remove(r.log);
         dlt_send_pc(&c, &r, "n", "bogus");
@@ -412,10 +405,21 @@ static bool dlt_relay_transport(const struct dlt_rig *rig, char binary[900])
         "    const char *mode = getenv(\"ZCL_DLT_RELAY_MODE\");\n"
         "    if (!mode) return 70;\n"
         "    if (argc >= 2 && !strcmp(argv[1], \"scp\") && !strcmp(mode, \"copy\")) return 2;\n"
+        "    if (!receive && !strcmp(mode, \"mkdir\")) { for (int i = 0; i < 2048; i++) putchar(' '); return 0; }\n"
         "    if (argc < 2 || strcmp(argv[1], \"ssh\") || !receive) return 0;\n"
-        "    if (strcmp(mode, \"success\") == 0) {\n"
+        "    if (!strcmp(mode, \"truncated\")) { fputs(\"{\\\"ok\\\":true\", stdout); return 0; }\n"
+        "    if (!strcmp(mode, \"overlong\")) {\n"
         "        puts(\"{\\\"ok\\\":true,\\\"seq\\\":7}\");\n"
-        "        return 0;\n    }\n"
+        "        for (int i = 0; i < 65536; i++) putchar(' ');\n"
+        "        return 0;\n"
+        "    }\n"
+        "    const char *tip = getenv(\"ZCL_DLT_ACK_TIP\");\n"
+        "    if ((!strcmp(mode, \"ack\") || !strcmp(mode, \"success\")) && tip) {\n"
+        "        printf(\"{\\\"schema\\\":\\\"zcl.result.v1\\\",\\\"command\\\":\\\"dev.land.receive\\\",\"\n"
+        "               \"\\\"status\\\":\\\"passed\\\",\\\"ok\\\":true,\\\"data\\\":{\\\"seq\\\":7,\\\"tip\\\":\\\"%s\\\"}}\\n\", tip);\n"
+        "        return 0;\n"
+        "    }\n"
+        "    if (!strcmp(mode, \"disconnect\")) return 255;\n"
         "    if (strcmp(mode, \"json\") == 0)\n"
         "        puts(\"{\\\"ok\\\":false,\\\"error\\\":{\\\"code\\\":\\\"COMMAND_COMPAT_ONLY\\\",\\\"message\\\":\\\"use z23-dev\\\"}}\");\n"
         "    else if (strcmp(mode, \"raw\") == 0)\n"
@@ -451,6 +455,7 @@ static void dlt_relay_captured_handler(const struct zcl_command_request *request
     (void)request;
     json_free(&reply->data);
     *reply = *dlt_relay_captured;
+    reply->scratch = (struct zcl_frame){0};
     json_init(&reply->data);
     if (!json_copy_checked(&reply->data, &dlt_relay_captured->data))
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
@@ -800,6 +805,41 @@ _test_next:
     return failures;
 }
 
+static int dlt_ack_cases(const struct dlt_rig *rig)
+{
+    int failures = 0;
+    struct dlt_call call;
+    struct fixture_env saved_tmp = {0};
+    char scratch[900], tip[80];
+    TEST("land.send: invalid acknowledgments refuse and release bundle scratch") {
+        int n = snprintf(scratch, sizeof(scratch), "%s/transport-tmp-XXXXXX", rig->base);
+        ASSERT(n > 0 && (size_t)n < sizeof(scratch) && mkdtemp(scratch));
+        ASSERT(fixture_env_save(&saved_tmp, "TMPDIR") && setenv("TMPDIR", scratch, 1) == 0);
+        const char *modes[] = {"truncated", "overlong", "ack", "ack", "disconnect"};
+        const char *tips[] = {"", "", "not-hex", rig->base_sha, ""};
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", modes[i], 1), 0);
+            ASSERT_EQ(setenv("ZCL_DLT_ACK_TIP", tips[i], 1), 0);
+            dlt_send(&call, rig, NULL);
+            bool refused = dlt_refused(&call, i == 4 ? "SEND_REMOTE_REFUSED" : "SEND_RELAY_FAILED");
+            dlt_end(&call);
+            ASSERT(refused);
+        }
+        ASSERT(DLT_GIT(tip, sizeof(tip), rig->sender, "rev-parse", "HEAD") == 0);
+        tip[strcspn(tip, "\n")] = 0;
+        ASSERT(setenv("ZCL_DLT_ACK_TIP", tip, 1) == 0 && setenv("ZCL_DLT_RELAY_MODE", "ack", 1) == 0);
+        dlt_send(&call, rig, NULL);
+        bool passed = call.reply.status == ZCL_COMMAND_STATUS_PASSED;
+        dlt_end(&call);
+        ASSERT(passed && fixture_env_restore(&saved_tmp) && rmdir(scratch) == 0);
+        PASS();
+    }
+_test_next:;
+    (void)fixture_env_restore(&saved_tmp);
+    (void)unsetenv("ZCL_DLT_ACK_TIP");
+    return failures;
+}
+
 static int dlt_relay_cases(void)
 {
     int failures = 0;
@@ -907,7 +947,16 @@ static int dlt_relay_cases(void)
         dlt_end(&call);
         PASS();
     }
+    TEST("land.send: oversized mkdir reply reports unconfirmed nonce cleanup") {
+        ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "mkdir", 1), 0); dlt_send(&call, &rig, NULL);
+        ASSERT(dlt_refused(&call, "SEND_COPY_FAILED"));
+        ASSERT(strstr(call.reply.error.next_action, "Remote bundle cleanup is unconfirmed") != NULL); dlt_end(&call);
+        PASS();
+    }
     TEST("land.send: serialized success still exposes data.remote") {
+        char tip[100];
+        ASSERT(DLT_GIT(tip, sizeof(tip), rig.sender, "rev-parse", "HEAD") == 0);
+        tip[strcspn(tip, "\n")] = 0; ASSERT_EQ(setenv("ZCL_DLT_ACK_TIP", tip, 1), 0);
         ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "success", 1), 0);
         dlt_send(&call, &rig, NULL);
         struct json_value doc = {0};
@@ -915,12 +964,14 @@ static int dlt_relay_cases(void)
         ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
         ASSERT_EQ(exit_code, ZCL_COMMAND_EXIT_OK);
         ASSERT(json_get_bool(json_get(&doc, "ok")));
-        ASSERT_EQ(json_get_int(json_get(json_get(json_get(&doc, "data"), "remote"), "seq")), (int64_t)7);
+        const struct json_value *remote = json_get(json_get(json_get(&doc, "data"), "remote"), "data");
+        ASSERT_EQ(json_get_int(json_get(remote, "seq")), (int64_t)7); ASSERT_STR_EQ(json_get_str(json_get(remote, "tip")), tip);
         ASSERT(!json_get(&doc, "error"));
         json_free(&doc);
         dlt_end(&call);
         PASS();
     }
+    failures += dlt_ack_cases(&rig);
     TEST("land.send: exact encoded diagnostic allowance fits; one byte more is explicitly omitted") {
         struct json_value empty = {0};
         json_set_object(&empty);
@@ -988,7 +1039,6 @@ static int dlt_single_cases(void)
     one[strcspn(one, "\n")] = '\0';
     two[strcspn(two, "\n")] = '\0';
     (void)snprintf(copied, sizeof(copied), "%s/mac-%.12s.bundle", r.inbox, one);
-
     TEST("land.send --commit: the second commit of a mixed branch refuses "
          "SEND_NOT_SINGLE") {
         dlt_send_x(&c, &r, two, NULL, true);
@@ -998,7 +1048,6 @@ static int dlt_single_cases(void)
         ASSERT(access(r.log, F_OK) != 0);
         PASS();
     }
-
     TEST("land.send --commit: an unresolvable or dashed commit refuses "
          "SEND_BAD_ARGUMENT") {
         dlt_send_x(&c, &r, "no-such-commit", NULL, true);
@@ -1009,13 +1058,12 @@ static int dlt_single_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send --commit: the first commit sends alone, dirty tree and "
          "all") {
         char p[900];
         (void)snprintf(p, sizeof(p), "%s/base.txt", r.sender);
         ASSERT(dlt_write(p, "dirty\n", 0644));
-        dlt_send_x(&c, &r, one, NULL, true);
+        ASSERT(dlt_send_stub(&r, one)); dlt_send_x(&c, &r, one, NULL, true);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "ahead")), (int64_t)1);
         ASSERT(strcmp(json_get_str(json_get(&c.reply.data, "commit")), one) == 0);
@@ -1038,7 +1086,6 @@ static int dlt_single_cases(void)
         ASSERT_STR_EQ(out, "1\n");
         PASS();
     }
-
     TEST("land.send --bundle_out: writes the bundle and its sha256 with no "
          "ssh or scp") {
         char b[900];
@@ -1075,7 +1122,6 @@ static int dlt_single_cases(void)
         ASSERT(strncmp(out, one, 40) == 0);
         PASS();
     }
-
     TEST("land.send: no lane on branch lane/<x> sends as lane <x>; a branch "
          "that is no lane name refuses naming it") {
         char b[900];
@@ -1106,7 +1152,6 @@ static int dlt_single_cases(void)
                        "Not_A_Lane") == 0);
         PASS();
     }
-
     TEST("land.send --bundle_out: an existing path refuses SEND_BUNDLE_EXISTS") {
         (void)snprintf(path, sizeof(path), "%s/out.bundle", r.base);
         dlt_send_x(&c, &r, one, path, false);
@@ -1115,7 +1160,6 @@ static int dlt_single_cases(void)
         ASSERT(access(r.log, F_OK) != 0);
         PASS();
     }
-
     TEST("land.send: no host and no bundle_out refuses SEND_BAD_ARGUMENT, "
          "and a commit outside the revision characters refuses too") {
         dlt_send_x(&c, &r, NULL, NULL, false);
@@ -1127,7 +1171,6 @@ static int dlt_single_cases(void)
         ASSERT(access(r.log, F_OK) != 0);
         PASS();
     }
-
     TEST("land.send --commit: a commit already on origin/main refuses "
          "SEND_NOTHING_AHEAD") {
         ASSERT(DLT_GIT(NULL, 0, r.sender, "push", "--quiet", "origin",
@@ -1317,7 +1360,6 @@ static int dlt_offer_cases(void)
     (void)snprintf(o, sizeof(o), "%s/o.bundle.offer.json", r.base);
     (void)snprintf(bad, sizeof(bad), "%s/bad.bundle", r.base);
     (void)snprintf(mo, sizeof(mo), "%s/mo.offer.json", r.base);
-
     TEST("land.send --bundle_out: writes <bundle_out>.offer.json and reports "
          "it as data.offer") {
         dlt_send_x(&c, &r, tip, b, false);
@@ -1338,7 +1380,6 @@ static int dlt_offer_cases(void)
         json_free(&doc);
         PASS();
     }
-
     TEST("land.check_offer: a sent bundle and its manifest check ok") {
         dlt_check(&c, r.queue, b, o, NULL);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
@@ -1356,7 +1397,6 @@ static int dlt_offer_cases(void)
     }
 
     failures += dlt_inline_offer_cases(&r, b, tip, bsha);
-
     TEST("land.check_offer: one flipped bundle byte refuses OFFER_SHA_MISMATCH") {
         ASSERT(dlt_flip(b, bad));
         dlt_check(&c, r.queue, bad, o, NULL);
@@ -1364,7 +1404,6 @@ static int dlt_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.check_offer: a manifest naming another commit refuses "
          "OFFER_HEAD_MISMATCH") {
         ASSERT(dlt_manifest(mo, "zcl.dev_land_offer.v1", r.base_sha,
@@ -1374,7 +1413,6 @@ static int dlt_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.check_offer: a manifest naming another base refuses "
          "OFFER_BASE_MISMATCH") {
         ASSERT(dlt_manifest(mo, "zcl.dev_land_offer.v1", tip, tip, bsha,
@@ -1384,7 +1422,6 @@ static int dlt_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.check_offer: a bad schema or malformed commit refuses "
          "OFFER_BAD_MANIFEST") {
         ASSERT(dlt_manifest(mo, "zcl.other.v1", tip, r.base_sha, bsha, "mac"));
@@ -1398,7 +1435,6 @@ static int dlt_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send --bundle_out: the offer base is the commit's parent even "
          "when origin/main has moved past it") {
         char mb[900], mof[900];
@@ -1417,7 +1453,6 @@ static int dlt_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send --bundle_out: an existing .offer.json refuses "
          "SEND_OFFER_EXISTS and writes no bundle") {
         char nb[900], no[900];
@@ -1473,7 +1508,6 @@ static int dlt_prereq_cases(void)
     ASSERT(dlt_slurp(b, blob, sizeof(blob)));
     ASSERT(strstr(blob, needle) != NULL && strstr(blob, needle)[511] == '-');
     ASSERT(dlt_sha_file(b, bsha));
-
     TEST("land.check_offer: a prerequisite over 600 bytes with '-' after "
          "the 511-byte read counts as one prerequisite") {
         ASSERT(dlt_manifest(mo, "zcl.dev_land_offer.v1", tip, base, bsha,
@@ -1518,7 +1552,6 @@ static int dlt_receipt_cases(void)
                    json_get_str(json_get(&c.reply.data, "bundle_sha256")));
     ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
     dlt_end(&c);
-
     TEST("land.attest_offer then verify_offer_receipt: a checked bundle gets "
          "a receipt that verifies ok, with and without --offer") {
         char text[1024];
@@ -1544,7 +1577,6 @@ static int dlt_receipt_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.attest_offer: an existing receipt_out refuses "
          "OFFER_RECEIPT_EXISTS") {
         dlt_attest(&c, r.queue, b, o, rc);
@@ -1552,7 +1584,6 @@ static int dlt_receipt_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.attest_offer: a tampered bundle refuses OFFER_SHA_MISMATCH "
          "and writes no receipt") {
         ASSERT(dlt_flip(b, bad));
@@ -1562,7 +1593,6 @@ static int dlt_receipt_cases(void)
         ASSERT(access(t3, F_OK) != 0);
         PASS();
     }
-
     TEST("land.verify_offer_receipt: one flipped signature digit refuses "
          "RECEIPT_SIGNATURE_INVALID") {
         ASSERT(dlt_tweak(rc, t1, "signature"));
@@ -1571,7 +1601,6 @@ static int dlt_receipt_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.verify_offer_receipt: a changed commit field refuses "
          "RECEIPT_SIGNATURE_INVALID") {
         ASSERT(dlt_tweak(rc, t2, "commit"));
@@ -1580,7 +1609,6 @@ static int dlt_receipt_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.verify_offer_receipt: a receipt that is not v1 refuses "
          "OFFER_RECEIPT_BAD") {
         ASSERT(dlt_write(t3, "{\"schema\":\"zcl.other.v1\"}\n", 0644));
@@ -1589,7 +1617,6 @@ static int dlt_receipt_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.verify_offer_receipt: another offer refuses "
          "RECEIPT_OFFER_MISMATCH") {
         ASSERT(dlt_manifest(mo, "zcl.dev_land_offer.v1", r.base_sha, r.base_sha,
@@ -1599,7 +1626,6 @@ static int dlt_receipt_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.verify_offer_receipt: a receipt signed by a key outside the "
          "allowlist refuses RECEIPT_SIGNER_UNKNOWN") {
         ASSERT(mkdir(st2, 0700) == 0);
@@ -1989,7 +2015,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
     (void)snprintf(av, sizeof(av), "%s agent-verify ONLY=@changed AGENT_VERIFY_BASE=%s "
                    "PROOF_COMPILE_BASE=%s \n", pre, base, base);
 
-
     TEST("land.reverify_offer --check=verify: a non-split commit through the "
          "rail passes, signs a receipt, and ran as a real clean commit") {
         g_rvf.mode = RVF_PASS;
@@ -2022,7 +2047,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         ASSERT(dlt_rv_clean(r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: not one plain commit refuses "
          "typed before the child: two commits REVERIFY_NOT_SINGLE, a merge "
          "REVERIFY_MERGE, an empty commit REVERIFY_APPLY") {
@@ -2031,7 +2055,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         ASSERT(dlt_rv_direct(r, base, 2, "REVERIFY_APPLY"));
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: no admission rail refuses "
          "REVERIFY_NO_RAIL, runs nothing and leaves nothing") {
         zcl_dlr_verify_seam_set(&norail);
@@ -2042,7 +2065,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: a run that selected zero "
          "groups refuses REVERIFY_EMPTY_SELECTION, never a pass") {
         g_rvf.mode = RVF_EMPTY;
@@ -2052,7 +2074,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: a selection against another "
          "base than the offered one refuses REVERIFY_SELECTION_BASE") {
         g_rvf.mode = RVF_BASE;
@@ -2063,7 +2084,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: exit 0 with no verdict file is "
          "not a pass: REVERIFY_VERIFY_FAILED") {
         g_rvf.mode = RVF_NOVERDICT;
@@ -2074,7 +2094,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: a failing long run refuses "
          "REVERIFY_VERIFY_FAILED with the exit and the END of the run") {
         g_rvf.mode = RVF_FAIL;
@@ -2091,7 +2110,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify: a child past timeout_s is "
          "killed and refuses REVERIFY_VERIFY_TIMEOUT, leaving nothing") {
         g_rvf.mode = RVF_TIMEOUT;
@@ -2102,7 +2120,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=gate: a pass runs exactly the prepare "
          "steps, then cold full lint, then agent-verify, all with the derived "
          "-jN, and signs the lint+agent_verify checks") {
@@ -2132,7 +2149,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         (void)unlink(rc);
         PASS();
     }
-
     TEST("land.reverify_offer --check=verify keeps its own default bound and "
          "argv: no prepare, no lint, 3600 s") {
         g_rvf.mode = RVF_PASS;
@@ -2146,7 +2162,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         ASSERT_STR_EQ(g_rvf.log, av);
         PASS();
     }
-
     TEST("land.reverify_offer --check=gate: a lint failure refuses "
          "REVERIFY_LINT_FAILED with the first FAIL line, and agent-verify "
          "never runs") {
@@ -2163,7 +2178,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=gate: lint exiting 0 without its "
          "closing line is not a pass: REVERIFY_LINT_FAILED") {
         g_rvf.mode = RVF_LINTSILENT;
@@ -2177,7 +2191,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=gate: a failing prepare step refuses "
          "REVERIFY_PREPARE_FAILED naming it; no later step runs") {
         g_rvf.mode = RVF_PREPFAIL;
@@ -2193,7 +2206,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer --check=gate: no admission rail refuses "
          "REVERIFY_NO_RAIL before any step") {
         zcl_dlr_verify_seam_set(&norail);
@@ -2204,7 +2216,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.reverify_offer: --check=cx is unchanged and still refuses a "
          "non-split commit; an unknown check or bad timeout_s is refused") {
         dlt_rv_mode(&c, r, b2, o2, rc2, "cx", 0);
@@ -2219,7 +2230,6 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         ASSERT(dlt_rv_clean(r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer: a check that is an integer or an empty string "
          "refuses OFFER_BAD_ARGUMENT naming input.check; it is never cx") {
         dlt_begin(&c, "dev.land.reverify_offer");
@@ -2294,7 +2304,6 @@ static int dlt_reverify_cases(void)
         printf("offer setup FAILED\n");
         return 1;
     }
-
     TEST("land.reverify_offer: a split commit re-runs dev cx check on its "
          "base and replies ok with the unit; nothing is left behind") {
         dlt_rv(&c, &r, b1, o1, NULL);
@@ -2313,7 +2322,6 @@ static int dlt_reverify_cases(void)
         ASSERT(dlt_rv_clean(&r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer --receipt_out: a pass signs a receipt with the "
          "five checks that verify_offer_receipt accepts") {
         dlt_rv(&c, &r, b1, o1, rc);
@@ -2332,7 +2340,6 @@ static int dlt_reverify_cases(void)
         ASSERT(dlt_rv_clean(&r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer: an existing receipt_out refuses "
          "OFFER_RECEIPT_EXISTS before any worktree is made") {
         dlt_rv(&c, &r, b1, o1, rc);
@@ -2341,7 +2348,6 @@ static int dlt_reverify_cases(void)
         ASSERT(dlt_rv_clean(&r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer: a failing dev cx check refuses "
          "REVERIFY_CX_FAILED with the child's code, and writes no receipt") {
         ASSERT(dlt_write(fail, "x\n", 0644));
@@ -2356,7 +2362,6 @@ static int dlt_reverify_cases(void)
         ASSERT(remove(fail) == 0);
         PASS();
     }
-
     TEST("land.reverify_offer: a commit touching two .c files refuses "
          "REVERIFY_NOT_A_SPLIT") {
         dlt_rv(&c, &r, b2, o2, rc2);
@@ -2366,7 +2371,6 @@ static int dlt_reverify_cases(void)
         ASSERT(dlt_rv_clean(&r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer: a .c change that deletes no baseline row "
          "refuses REVERIFY_NOT_A_SPLIT") {
         dlt_rv(&c, &r, b3, o3, NULL);
@@ -2375,7 +2379,6 @@ static int dlt_reverify_cases(void)
         ASSERT(dlt_rv_clean(&r, tmp));
         PASS();
     }
-
     TEST("land.reverify_offer: a tampered bundle refuses with check_offer's "
          "OFFER_SHA_MISMATCH, runs no cx check and leaves nothing") {
         ASSERT(remove(log) == 0);
@@ -2562,7 +2565,6 @@ static int dlt_send_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send --offer: retry after board-post failure preserves exact bundle identity and uses zero SSH") {
         struct stat st1, st2;
         memset(&g_dlt_off, 0, sizeof(g_dlt_off));
@@ -2633,7 +2635,6 @@ static int dlt_send_offer_cases(void)
         }
         PASS();
     }
-
     TEST("land.send --offer: rejects host and non-bool offer; default path works without bundle_out") {
         memset(&g_dlt_off, 0, sizeof(g_dlt_off));
         dlt_call_offer(&c, &r, one, NULL, "queue-host", NULL);
@@ -2654,7 +2655,6 @@ static int dlt_send_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
-
     TEST("land.send --offer: blocks git SSH transport via protocol.ssh.allow=never before invoking ssh") {
         char ssh_log[900], ssh_cmd[1024];
         (void)snprintf(ssh_log, sizeof(ssh_log), "%s/git-ssh-ran", r.base);

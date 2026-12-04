@@ -1,60 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * dev.land.receive / dev.land.send: submit from another machine.
- *
- * A host that cannot reach the queue host's single land queue sends its
- * unlanded commits as a git bundle and asks the queue host to queue them.
- *
- * send     (sending machine) refuses a dirty tracked tree (SEND_DIRTY_TREE),
- *          fetches origin/main, refuses when nothing is ahead
- *          (SEND_NOTHING_AHEAD), bundles HEAD ^origin/main, copies it to
- *          <host>:<inbox>/<lane>-<sha12>.bundle with scp, then runs
- *          `dev land receive` over ssh and relays the remote JSON reply as
- *          data.remote on success or bounded error.facts on refusal.
- *          ssh joins argv into a remote shell string, so every
- *          note, lane, path and host is checked against a closed character
- *          set (SEND_BAD_ARGUMENT) and each remote argument is single-quoted.
- *          --commit=<sha or ref> sends exactly that commit instead of HEAD:
- *          origin/main..<commit> must be that one commit (else
- *          SEND_NOT_SINGLE, whose message gives the command that makes it
- *          single). The bundle is built from the object store, so a dirty
- *          working tree is allowed with --commit: its changes cannot leak
- *          into the bundle. git bundle takes refs, not bare ids, so the
- *          commit is pinned under refs/z23-send/ for the bundle and that ref
- *          is removed again. --bundle_out=<absolute path> writes the bundle
- *          there instead (SEND_BUNDLE_EXISTS when the path exists), runs no
- *          ssh or scp and needs no --host: data.bundle, data.bundle_sha256,
- *          data.commit and data.lane, plus a READY line naming the commit and
- *          sha256, are the handoff to a queue host reached another way.
- *          It also writes <bundle_out>.offer.json (SEND_OFFER_EXISTS when
- *          that exists; reported as data.offer), a flat manifest
- *          {schema "zcl.dev_land_offer.v1", commit, base (the bundle's
- *          prerequisite from the bundle), bundle_sha256, lane} that the
- *          receiver checks with check_offer before it trusts the bundle.
- * check_offer, attest_offer, verify_offer_receipt: see
- *          native_dev_land_offer.c (their handler is reached from here).
- * receive (queue host) verifies the bundle in the checkout that owns the
- *          queue (RECEIVE_BAD_BUNDLE), fetches its single head into
- *          refs/heads/remote/<lane>, readies the detached worktree
- *          <state root>/land-remote/<lane> (never under land/, which the
- *          pre-push hook trusts; RECEIVE_WORKTREE_DIRTY when it holds tracked
- *          changes, which are never reset) and queues the tip through the
- *          in-process submit path, returning submit's reply unchanged.
- *          Admission: the host's file land/receive-policy under the dev
- *          state root ($XDG_STATE_HOME/z23/dev/land/receive-policy, beside
- *          queue.jsonl) holds one line `require_receipts=N`. Absent
- *          or N=0 changes nothing. With N>0 receive needs --offer and
- *          --receipts (RECEIVE_RECEIPTS_REQUIRED), runs check_offer's checks
- *          on the bundle (its OFFER_* codes), then qualify_offer's count
- *          with require=N (RECEIVE_NOT_QUALIFIED, evidence = qualify's code
- *          and counts), and only then verifies, fetches and queues. A
- *          malformed or unreadable policy refuses RECEIVE_BAD_POLICY. The
- *          caller has no input that lowers N.
- *
- * No shell anywhere: every child is an argv through the spawn seam. Tests
- * (ZCL_TESTING builds only) put one program in front of ssh and scp with
- * ZCL_LAND_REMOTE_XPORT, so no network is touched.
- */
+ * purpose: cross-host land submission using Git bundles and receipt admission. */
 
 #include "command/native_command.h"
 #include "command/native_dev_land_precheck.h"
@@ -62,6 +7,7 @@
 #include "command/native_devagent.h"
 
 #include "base/hex.h"
+#include "base/log_macros.h"
 #include "base/safe_alloc.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
@@ -72,9 +18,9 @@
 #include "platform/temp_directory.h"
 #include "util/spawn.h"
 #include "crypto/sha256.h"
-#include "dev_proof_signer.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,8 +40,61 @@
 #define DLR_DEFAULT_CMD "z23-dev"
 #define DLR_DEFAULT_INBOX ".cache/development-scratch/z23/land-inbox"
 
-const char *zcl_dlr_str(const struct zcl_command_request *req,
-                           const char *key)
+/* Cast the result so a negative formatting error also fails the bound. */
+#define DLR_FITS(buf, ...) ((size_t)snprintf(buf, sizeof(buf), __VA_ARGS__) < sizeof(buf))
+
+static FILE *dlr_open_regular(const char *path)
+{
+#if defined(_WIN32)
+    return fopen(path, "rb");
+#else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    FILE *f = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (!f) {
+        int error = errno;
+        if (close(fd) == 0)
+            errno = error == ENOENT ? EIO : EINVAL;
+    }
+    return f;
+#endif
+}
+
+static bool dlr_read_small(FILE *f, char *buf, size_t cap)
+{
+    size_t n = fread(buf, 1, cap - 1, f);
+    bool complete = feof(f) && !ferror(f) && !memchr(buf, 0, n);
+    buf[n] = 0;
+    return fclose(f) == 0 && complete;
+}
+
+static bool dlr_clear_scratch(const char *path, const char *dir)
+{
+    bool removed = !path[0] || remove(path) == 0 || errno == ENOENT;
+    return (!dir[0] || platform_private_directory_remove_empty(dir)) && removed;
+}
+
+/* The caller owns the destination directory. Git reopens only this snapshot. */
+static bool dlr_snapshot(const char *source, const char *dest)
+{
+    FILE *in = dlr_open_regular(source);
+    if (!in)
+        return false;
+    FILE *out = fopen(dest, "wbx");
+    bool ok = out != NULL;
+    char bytes[8192];
+    size_t n;
+    while (ok && (n = fread(bytes, 1, sizeof(bytes), in)) != 0)
+        ok = fwrite(bytes, 1, n, out) == n;
+    ok = ok && feof(in) && !ferror(in);
+    if (fclose(in) != 0)
+        ok = false;
+    return out && fclose(out) == 0 && ok;
+}
+
+const char *zcl_dlr_str(const struct zcl_command_request *req, const char *key)
 {
     const struct json_value *v;
     if (!req || !req->input)
@@ -107,7 +106,7 @@ const char *zcl_dlr_str(const struct zcl_command_request *req,
 }
 
 void zcl_dlr_fail(struct zcl_command_reply *reply, const char *leaf,
-                     const char *code, const char *phase, const char *msg,
+    const char *code, const char *phase, const char *msg,
                      const char *evidence)
 {
     (void)json_push_kv_str(&reply->data, "leaf", leaf);
@@ -123,7 +122,6 @@ static bool dlr_alnum(char c)
            (c >= '0' && c <= '9');
 }
 
-/* [a-z0-9][a-z0-9-]{0,47} */
 bool zcl_dlr_lane_ok(const char *s)
 {
     size_t n = s ? strlen(s) : 0;
@@ -154,86 +152,84 @@ bool zcl_dlr_arg_ok(const char *s, bool bare)
     return true;
 }
 
-/* ssh_alias or user@alias: no ':' (scp would read it as a path split). */
 static bool dlr_host_ok(const char *s)
 {
-    if (!s || !s[0] || s[0] == '-' || strlen(s) > 128)
+    if (!s || !dlr_alnum(s[0]) || strlen(s) > 128)
         return false;
-    for (const char *p = s; *p; p++)
-        if (!dlr_alnum(*p) && !strchr("._@-", *p))
-            return false;
-    return true;
+    const char *at = strchr(s, '@');
+    const char *host = at ? at + 1 : s;
+    return (!at || strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                   (size_t)(at - s)) && dlr_alnum(host[0]) &&
+           strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(host);
 }
 
-static int dlr_git(const char *dir, const char *const *args, char *out,
-                   size_t cap)
+static int dlr_git(const char *dir, const char *const *args, char *out, size_t cap)
 {
-    return zcl_native_dev_land_git(dir, args, out, cap, DLR_MS);
+    int rc = zcl_native_dev_land_git(dir, args, out, cap, DLR_MS);
+    return rc == 0 && strlen(out) == cap - 1 ? -1 : rc;
 }
 
-static void dlr_trim(char *s)
+static char *dlr_trim(char *s)
 {
     size_t n = strlen(s);
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
                      s[n - 1] == ' ' || s[n - 1] == '\t'))
         s[--n] = '\0';
+    return s;
 }
 
 bool zcl_dlr_sha_ok(const char *s, size_t *len)
 {
-    size_t n = 0;
-    while ((s[n] >= '0' && s[n] <= '9') || (s[n] >= 'a' && s[n] <= 'f'))
-        n++;
+    size_t n = s ? strspn(s, "0123456789abcdef") : 0;
     if (len)
         *len = n;
     return n == 40 || n == 64;
 }
 
-/* ── receive ───────────────────────────────────────────────────────────── */
+static size_t dlr_sha_len(const char *s)
+{
+    size_t n;
+    return zcl_dlr_sha_ok(s, &n) && !s[n] ? n : 0;
+}
 
+static bool dlr_sha_equal(const char *a, const char *b)
+{
+    size_t n = dlr_sha_len(a);
+    if (!n || n != dlr_sha_len(b))
+        return false;
+    volatile unsigned int diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff |= (unsigned char)a[i] ^ (unsigned char)b[i];
+    return diff == 0;
+}
 
-static void dlr_recv_fail(struct zcl_command_reply *reply, const char *code,
-                          const char *phase, const char *msg,
+static bool dlr_recv_fail(struct zcl_command_reply *reply, const char *code, const char *phase, const char *msg,
                           const char *evidence)
 {
     zcl_dlr_fail(reply, "dev.land.receive", code, phase, msg, evidence);
+    return false;
 }
 
 bool zcl_dlr_bundle_abs(const char *in, char *out, size_t cap)
 {
     char cwd[DLR_PATH];
-    if (in[0] == '-')
+    if (!in || !in[0] || in[0] == '-')
         return false;
     if (platform_path_is_absolute(in))
-        return snprintf(out, cap, "%s", in) < (int)cap;
+        return (size_t)snprintf(out, cap, "%s", in) < cap;
     if (!dlr_getcwd(cwd, sizeof(cwd)))
         return false;
-    return snprintf(out, cap, "%s/%s", cwd, in) < (int)cap;
+    return (size_t)snprintf(out, cap, "%s/%s", cwd, in) < cap;
 }
 
-/* git bundle verify of r->bundle in r->root. */
 bool zcl_dlr_bundle_verify_ok(const struct dlr_recv *r)
 {
     const char *args[] = {"bundle", "verify", r->bundle, NULL};
     char sink[512];
-    return dlr_git(r->root, args, sink, sizeof(sink)) == 0;
+    FILE *f = dlr_open_regular(r->bundle);
+    return f && fclose(f) == 0 && dlr_git(r->root, args, sink, sizeof(sink)) == 0;
 }
 
-static bool dlr_recv_bundle_verify(struct dlr_recv *r, const char *in,
-                                   struct zcl_command_reply *reply)
-{
-    if (!zcl_dlr_bundle_abs(in, r->bundle, sizeof(r->bundle)) ||
-        !zcl_dlr_bundle_verify_ok(r)) {
-        dlr_recv_fail(reply, "RECEIVE_BAD_BUNDLE", "verify",
-                      "git bundle verify refused the bundle; it is not a "
-                      "complete bundle on top of this checkout's history",
-                      in);
-        return false;
-    }
-    return true;
-}
-
-/* A bundle must carry exactly one head: "<sha> <ref>\n". */
 bool zcl_dlr_head_parse(struct dlr_recv *r)
 {
     const char *args[] = {"bundle", "list-heads", r->bundle, NULL};
@@ -245,30 +241,26 @@ bool zcl_dlr_head_parse(struct dlr_recv *r)
     dlr_trim(out);
     nl = strchr(out, '\n');
     if (nl || !zcl_dlr_sha_ok(out, &n) || out[n] != ' ' || !out[n + 1] ||
-        out[n + 1] == '-' ||
-        snprintf(r->ref, sizeof(r->ref), "%s", out + n + 1) >=
-            (int)sizeof(r->ref))
+        strpbrk(out + n + 1, ":* \t\r") || out[n + 1] == '-' ||
+        !DLR_FITS(r->ref, "%s", out + n + 1))
         return false;
-    out[n] = '\0';
-    (void)snprintf(r->sha, sizeof(r->sha), "%s", out);
+    memcpy(r->sha, out, n);
+    r->sha[n] = 0;
     return true;
 }
 
-static bool dlr_recv_head(struct dlr_recv *r, struct zcl_command_reply *reply)
+static bool dlr_recv_bundle(struct dlr_recv *r, struct zcl_command_reply *reply)
 {
-    if (zcl_dlr_head_parse(r))
+    if (zcl_dlr_bundle_verify_ok(r) && zcl_dlr_head_parse(r))
         return true;
-    dlr_recv_fail(reply, "RECEIVE_BAD_BUNDLE", "heads",
-                  "a bundle must carry exactly one head (HEAD ^origin/main "
-                  "makes one)",
-                  r->bundle);
-    return false;
+    return dlr_recv_fail(reply, "RECEIVE_BAD_BUNDLE", "verify",
+                  "bundle must verify against the checkout and carry exactly one head", r->bundle);
 }
 
 /* Read only the ref after a failed operation. A failed read is not evidence
  * that the ref is absent. Never include child output unless it is a full ID. */
 static void dlr_recv_fetch_facts(struct dlr_recv *r, struct zcl_command_reply *reply,
-                                 const char *command, int rc, const char *value)
+    const char *command, int rc, const char *value)
 {
     char observed[512] = {0};
     const char *rp[] = {"rev-parse", "--verify", "--quiet", r->branch, NULL};
@@ -282,21 +274,19 @@ static void dlr_recv_fetch_facts(struct dlr_recv *r, struct zcl_command_reply *r
     json_set_object(&facts);
     bool ok = json_push_kv_str(&facts, "command", command) &&
               json_push_kv_str(&facts, "ref_readback", known ? "observed" : "unobserved");
-    /* The spawn wrapper can return zero when wait status was not observed. */
     if (rc > 0) ok = ok && json_push_kv_int(&facts, "exit_code", rc);
     if (known) ok = ok && json_push_kv_str(&facts, "ref_sha", value);
     if (ok) (void)json_push_kv(&reply->data, "failure_facts", &facts);
     json_free(&facts);
 }
 
-static bool dlr_recv_fetch(struct dlr_recv *r, const char *lane,
-                           struct zcl_command_reply *reply)
+static bool dlr_recv_fetch(struct dlr_recv *r, const char *lane, struct zcl_command_reply *reply)
 {
     char spec[512], sink[512];
     const char *args[] = {"fetch", "--quiet", r->bundle, spec, NULL};
     const char *rp[] = {"rev-parse", "--verify", "--quiet", r->branch, NULL};
-    (void)snprintf(r->branch, sizeof(r->branch), "refs/heads/remote/%s", lane);
-    (void)snprintf(spec, sizeof(spec), "+%s:%s", r->ref, r->branch);
+    if (!DLR_FITS(r->branch, "refs/heads/remote/%s", lane) || !DLR_FITS(spec, "+%s:%s", r->ref, r->branch))
+        return dlr_recv_fail(reply, "RECEIVE_FETCH_FAILED", "fetch", "lane refspec exceeds its bound", lane);
     int rc = dlr_git(r->root, args, sink, sizeof(sink));
     const char *command = "fetch";
     if (rc == 0) {
@@ -304,16 +294,15 @@ static bool dlr_recv_fetch(struct dlr_recv *r, const char *lane,
         rc = dlr_git(r->root, rp, sink, sizeof(sink));
     }
     if (rc != 0) {
-        dlr_recv_fail(reply, "RECEIVE_FETCH_FAILED", "fetch",
-                      "could not fetch the bundle head into the lane ref",
+        dlr_recv_fail(reply, "RECEIVE_FETCH_FAILED", "fetch", "could not fetch the bundle head into the lane ref",
                       r->branch);
         dlr_recv_fetch_facts(r, reply, command, rc, NULL);
         return false;
     }
     dlr_trim(sink);
-    if (strcmp(sink, r->sha) != 0) {
+    if (!dlr_sha_equal(sink, r->sha)) {
         dlr_recv_fail(reply, "RECEIVE_FETCH_FAILED", "fetch",
-                      "fetched ref does not match the bundle head", r->branch);
+                  "fetched ref does not match the bundle head", r->branch);
         dlr_recv_fetch_facts(r, reply, "rev-parse", 0, sink);
         return false;
     }
@@ -323,75 +312,46 @@ static bool dlr_recv_fetch(struct dlr_recv *r, const char *lane,
 bool zcl_dlr_exists(const char *path)
 {
     struct stat st;
+#if !defined(_WIN32)
+    return lstat(path, &st) == 0;
+#else
     return stat(path, &st) == 0;
+#endif
 }
 
-static bool dlr_wt_path(struct dlr_recv *r, const char *lane,
-                        struct zcl_command_reply *reply)
+static bool dlr_recv_worktree(struct dlr_recv *r, const char *lane, struct zcl_command_reply *reply)
 {
-    char state[DLR_PATH];
-    if (platform_state_root(state, sizeof(state)) &&
-        snprintf(r->wt, sizeof(r->wt), "%s/land-remote/%s", state, lane) <
-            (int)sizeof(r->wt))
-        return true;
-    dlr_recv_fail(reply, "RECEIVE_STATE_FAILED", "worktree",
-                  "cannot resolve the owner-private state root",
-                  "platform_state_root");
-    return false;
-}
-
-/* Create, or move a clean one, detached at the tip; never reset a dirty one. */
-static bool dlr_recv_worktree(struct dlr_recv *r, const char *lane,
-                              struct zcl_command_reply *reply)
-{
-    char gitdir[DLR_PATH + 80], sink[2048];
+    char state[DLR_PATH], gitdir[DLR_PATH + 80], sink[2048];
     const char *st[] = {"status", "--porcelain", "--untracked-files=no", NULL};
     const char *co[] = {"checkout", "--quiet", "--detach", r->sha, NULL};
-    const char *add[] = {"worktree", "add", "--quiet", "--detach", r->wt,
-                         r->sha, NULL};
-    if (!dlr_wt_path(r, lane, reply))
-        return false;
-    (void)snprintf(gitdir, sizeof(gitdir), "%s/.git", r->wt);
-    if (!zcl_dlr_exists(gitdir)) {
-        if (dlr_git(r->root, add, sink, sizeof(sink)) == 0)
-            return true;
-    } else if (dlr_git(r->wt, st, sink, sizeof(sink)) != 0) {
-        dlr_recv_fail(reply, "RECEIVE_WORKTREE_FAILED", "worktree",
-                      "cannot inspect the lane worktree", r->wt);
-        return false;
-    } else if (sink[0]) {
-        dlr_recv_fail(reply, "RECEIVE_WORKTREE_DIRTY", "worktree",
-                      "the lane worktree has tracked changes; it is left "
-                      "untouched, clean or remove it and send again",
-                      r->wt);
-        return false;
-    } else if (dlr_git(r->wt, co, sink, sizeof(sink)) == 0) {
+    const char *add[] = {"worktree", "add", "--quiet", "--detach", r->wt, r->sha, NULL};
+    if (!platform_state_root(state, sizeof(state)) || !DLR_FITS(r->wt, "%s/land-remote/%s", state, lane) ||
+        !DLR_FITS(gitdir, "%s/.git", r->wt))
+        return dlr_recv_fail(reply, "RECEIVE_STATE_FAILED", "worktree", "cannot resolve lane worktree", lane);
+    bool exists = zcl_dlr_exists(gitdir);
+    if (exists && dlr_git(r->wt, st, sink, sizeof(sink)) != 0)
+        return dlr_recv_fail(reply, "RECEIVE_WORKTREE_FAILED", "worktree", "cannot inspect lane worktree", r->wt);
+    if (exists && sink[0])
+        return dlr_recv_fail(reply, "RECEIVE_WORKTREE_DIRTY", "worktree", "lane worktree has tracked changes", r->wt);
+    if (dlr_git(exists ? r->wt : r->root, exists ? co : add, sink, sizeof(sink)) == 0)
         return true;
-    }
-    dlr_recv_fail(reply, "RECEIVE_WORKTREE_FAILED", "worktree",
-                  "could not place the lane worktree at the tip", r->wt);
-    return false;
+    return dlr_recv_fail(reply, "RECEIVE_WORKTREE_FAILED", "worktree", "cannot place lane worktree at tip", r->wt);
 }
 
-static void dlr_recv_forecast_next(const char *root,
-                                   struct zcl_command_reply *reply)
+static void dlr_recv_forecast_next(const char *root, struct zcl_command_reply *reply)
 {
     const struct json_value *value = json_get(&reply->data, "seq");
     const char *state = json_get_str(json_get(&reply->data, "state"));
     int64_t seq = value ? json_get_int(value) : 0;
-    const char *args[] = {"rev-parse", "--verify",
-                          "refs/remotes/origin/main^{commit}", NULL};
+    const char *args[] = {"rev-parse", "--verify", "refs/remotes/origin/main^{commit}", NULL};
     char base[96] = {0}, input[192];
-    size_t n = 0;
     if (reply->status != ZCL_COMMAND_STATUS_PASSED || seq <= 0 ||
         !state || strcmp(state, "queued") != 0 ||
         zcl_native_dev_land_git(root, args, base, sizeof(base), 1000) != 0)
         return;
-    dlr_trim(base);
-    if (!zcl_dlr_sha_ok(base, &n) || n != 40 || base[n] != 0) return;
-    (void)snprintf(input, sizeof(input),
-                   "{\"forecast_seq\":%lld,\"forecast_base\":\"%s\"}",
-                   (long long)seq, base);
+    if (dlr_sha_len(dlr_trim(base)) != 40 ||
+        !DLR_FITS(input, "{\"forecast_seq\":%lld,\"forecast_base\":\"%s\"}", (long long)seq, base))
+        return;
     (void)zcl_command_reply_add_next(
         reply, "dev.land.speculate", input,
         "On the receiver: advisory forecast against its cached origin/main; recheck if it changes");
@@ -404,8 +364,7 @@ void zcl_dlr_test_forecast_next(const char *root, struct zcl_command_reply *repl
 }
 #endif
 
-static void dlr_recv_submit(const struct dlr_recv *r,
-                            const struct zcl_command_request *req,
+static void dlr_recv_submit(const struct dlr_recv *r, const struct zcl_command_request *req,
                             struct zcl_command_reply *reply)
 {
     struct zcl_command_request sub = *req;
@@ -413,42 +372,27 @@ static void dlr_recv_submit(const struct dlr_recv *r,
     const char *note = zcl_dlr_str(req, "note");
     json_init(&in);
     json_set_object(&in);
-    (void)json_push_kv_str(&in, "tip", r->sha);
-    /* No precheck key: the sender ran it, and the received entry below
-     * skips it by an internal flag no input value can set. A skip the
-     * sender chose is already in the note it sent. */
-    (void)json_push_kv_str(&in, "worktree", r->wt);
-    if (note)
-        (void)json_push_kv_str(&in, "note", note);
-    sub.input = &in;
-    zcl_native_dev_land_submit_received(&sub, r->root, reply);
-    dlr_recv_forecast_next(r->root, reply);
+    if (json_push_kv_str(&in, "tip", r->sha) &&
+        json_push_kv_str(&in, "worktree", r->wt) &&
+        (!note || json_push_kv_str(&in, "note", note))) {
+        sub.input = &in;
+        zcl_native_dev_land_submit_received(&sub, r->root, reply);
+        dlr_recv_forecast_next(r->root, reply);
+    } else {
+        dlr_recv_fail(reply, "RECEIVE_STATE_FAILED", "submit", "cannot allocate submit arguments", r->sha);
+    }
     json_free(&in);
 }
 
-/* The queue checkout: an explicit absolute --checkout=DIR (the marker check
- * still applies), else the walk up from the current directory. */
 static bool dlr_recv_root(const struct zcl_command_request *req,
-                         struct dlr_recv *r, struct zcl_command_reply *reply)
+                          struct dlr_recv *r, struct zcl_command_reply *reply)
 {
     const char *dir = zcl_dlr_str(req, "checkout");
-    if (!dir) {
-        if (zcl_devagent_checkout_root(NULL, r->root, sizeof(r->root)))
-            return true;
-        dlr_recv_fail(reply, "RECEIVE_NO_CHECKOUT", "checkout",
-                      "run this inside the checkout that owns the land "
-                      "queue, or pass --checkout=DIR",
-                      "no checkout root above the current directory");
-        return false;
-    }
-    if (dir[0] == '/' && zcl_dlr_arg_ok(dir, true) &&
+    if ((!dir || (dir[0] == '/' && zcl_dlr_arg_ok(dir, true))) &&
         zcl_devagent_checkout_root(dir, r->root, sizeof(r->root)))
         return true;
-    dlr_recv_fail(reply, "RECEIVE_BAD_CHECKOUT", "checkout",
-                  "--checkout must be an absolute path inside the checkout "
-                  "that owns the land queue",
-                  dir);
-    return false;
+    return dlr_recv_fail(reply, dir ? "RECEIVE_BAD_CHECKOUT" : "RECEIVE_NO_CHECKOUT", "checkout",
+                         "run inside the queue checkout or supply its absolute path", dir ? dir : "cwd");
 }
 
 /* The queue host's admission policy: the file receive-policy beside
@@ -459,10 +403,10 @@ static bool dlr_recv_root(const struct zcl_command_request *req,
 
 static bool dlr_policy_parse(const char *text, int *need)
 {
-    const char *p = text + strlen(DLR_POLICY_KEY);
-    int n = 0, digits = 0;
-    if (strncmp(text, DLR_POLICY_KEY, strlen(DLR_POLICY_KEY)) != 0)
+    if (strncmp(text, DLR_POLICY_KEY, sizeof(DLR_POLICY_KEY) - 1) != 0)
         return false;
+    const char *p = text + sizeof(DLR_POLICY_KEY) - 1;
+    int n = 0, digits = 0;
     for (; *p >= '0' && *p <= '9' && digits < 3; p++, digits++)
         n = n * 10 + (*p - '0');
     if (digits == 0 || digits > 2 || n > 16 ||
@@ -476,44 +420,27 @@ static bool dlr_recv_policy(int *need, struct zcl_command_reply *reply)
 {
     char state[DLR_PATH], path[DLR_PATH + 32], text[64];
     FILE *f;
-    size_t n;
-    bool ok;
     *need = 0;
-    if (!platform_state_root(state, sizeof(state)))
-        return true; /* no state root: the worktree step refuses as before */
-    if (snprintf(path, sizeof(path), "%s/land/receive-policy", state) >=
-        (int)sizeof(path)) {
-        dlr_recv_fail(reply, "RECEIVE_BAD_POLICY", "policy",
-                      "the receive-policy path is too long", state);
-        return false;
+    if (!platform_state_root(state, sizeof(state)) ||
+        !DLR_FITS(path, "%s/land/receive-policy", state)) {
+        return dlr_recv_fail(reply, "RECEIVE_BAD_POLICY", "policy",
+                  "cannot resolve the receive-policy path", "state root");
     }
-    f = fopen(path, "rb");
+    f = dlr_open_regular(path);
     if (!f) {
         if (errno == ENOENT)
             return true;
-        dlr_recv_fail(reply, "RECEIVE_BAD_POLICY", "policy",
-                      "receive-policy cannot be read", path);
-        return false;
+        return dlr_recv_fail(reply, "RECEIVE_BAD_POLICY", "policy", "receive-policy cannot be read", path);
     }
-    n = fread(text, 1, sizeof(text) - 1, f);
-    ok = !ferror(f);
-    (void)fclose(f);
-    text[n] = '\0';
-    if (ok && strlen(text) == n && dlr_policy_parse(text, need))
+    if (dlr_read_small(f, text, sizeof(text)) && dlr_policy_parse(text, need))
         return true;
     *need = 0;
-    dlr_recv_fail(reply, "RECEIVE_BAD_POLICY", "policy",
-                  "receive-policy must be exactly require_receipts=N, N 0 to "
-                  "16",
+    return dlr_recv_fail(reply, "RECEIVE_BAD_POLICY", "policy",
+                  "receive-policy must be exactly require_receipts=N, N 0 to 16",
                   path);
-    return false;
 }
 
-/* With require_receipts=N > 0 the offered commit must pass check_offer and
- * be qualified by N distinct re-verified signers before anything is fetched
- * or queued. Without a policy this is a no-op. */
-static bool dlr_recv_admit(const struct zcl_command_request *req,
-                           const struct dlr_recv *r, const char *bundle,
+static bool dlr_recv_admit(const struct zcl_command_request *req, const struct dlr_recv *r, const char *dir,
                            struct zcl_command_reply *reply)
 {
     const char *offer = zcl_dlr_str(req, "offer");
@@ -527,59 +454,64 @@ static bool dlr_recv_admit(const struct zcl_command_request *req,
         return false;
     if (need == 0)
         return true;
-    if (!offer || !receipts) {
-        dlr_recv_fail(reply, "RECEIVE_RECEIPTS_REQUIRED", "admit",
-                      "this queue host requires offer and receipts: it "
-                      "admits a commit only with qualified receipts",
+    if (!offer || !receipts)
+        return dlr_recv_fail(reply, "RECEIVE_RECEIPTS_REQUIRED", "admit",
+                  "this queue host requires offer and receipts: it admits a commit only with qualified receipts",
                       offer ? "input.receipts missing" : "input.offer missing");
-        return false;
+    char manifest[DLR_PATH];
+    if (!DLR_FITS(manifest, "%s/offer.json", dir) || !dlr_snapshot(offer, manifest)) {
+        if (!dlr_clear_scratch(manifest, ""))
+            return dlr_recv_fail(reply, "RECEIVE_CLEANUP_FAILED", "cleanup", "cannot remove offer snapshot", manifest);
+        return dlr_recv_fail(reply, "OFFER_BAD_MANIFEST", "admit", "cannot snapshot offer manifest", offer);
     }
-    if (!zcl_dlr_check_offer_at(r->root, bundle, offer, "dev.land.receive",
-                                reply))
-        return false;
     zcl_command_reply_init(&tmp, "zcl.land.v1");
-    ok = zcl_dlr_qualify(offer, receipts, need, &q, &tmp);
-    if (!ok) {
+    ok = zcl_dlr_check_offer_at(r->root, r->bundle, manifest, "dev.land.receive", reply);
+    if (ok && !(ok = zcl_dlr_qualify(manifest, receipts, need, &q, &tmp))) {
         char rej[200];
         zcl_dlr_rejected_text(&q, rej, sizeof(rej));
-        (void)snprintf(ev, sizeof(ev),
-                       "%s qualified=%d required=%d duplicates=%d %s", q.code,
-                       q.qualified, q.required, q.duplicates,
-                       rej[0] ? rej : tmp.error.evidence);
+        if (!DLR_FITS(ev, "%.60s qualified=%d required=%d duplicates=%d %.120s", q.code,
+                      q.qualified, q.required, q.duplicates, rej[0] ? rej : tmp.error.evidence))
+            memcpy(ev, "receipt diagnostics unavailable", sizeof("receipt diagnostics unavailable"));
         dlr_recv_fail(reply, "RECEIVE_NOT_QUALIFIED", "admit",
-                      "the offered commit is not qualified by enough "
-                      "distinct re-verified receipts",
+                  "the offered commit is not qualified by enough distinct re-verified receipts",
                       ev);
         zcl_dlr_push_rejected(reply, &q);
     }
     zcl_command_reply_free(&tmp);
+    if (!dlr_clear_scratch(manifest, ""))
+        return dlr_recv_fail(reply, "RECEIVE_CLEANUP_FAILED", "cleanup", "cannot remove offer snapshot", manifest);
     return ok;
 }
 
-static void dlr_receive(const struct zcl_command_request *req,
-                        struct zcl_command_reply *reply)
+static void dlr_receive(const struct zcl_command_request *req, struct zcl_command_reply *reply)
 {
-    struct dlr_recv *r;
     const char *lane = zcl_dlr_str(req, "lane");
     const char *bundle = zcl_dlr_str(req, "bundle");
     if (!zcl_dlr_lane_ok(lane) || !bundle) {
         dlr_recv_fail(reply, "RECEIVE_BAD_LANE", "input",
-                      "lane must match [a-z0-9][a-z0-9-]{0,47} and bundle "
-                      "must name a file",
+                  "lane must match [a-z0-9][a-z0-9-]{0,47} and bundle must name a file",
                       lane ? lane : "input.lane missing");
         return;
     }
-    r = zcl_calloc(1, sizeof(*r), "dev_land_remote.recv");
-    if (dlr_recv_root(req, r, reply) &&
-        dlr_recv_admit(req, r, bundle, reply) &&
-        dlr_recv_bundle_verify(r, bundle, reply) &&
-        dlr_recv_head(r, reply) && dlr_recv_fetch(r, lane, reply) &&
-        dlr_recv_worktree(r, lane, reply))
+    struct dlr_recv *r = zcl_reply_alloc(reply, sizeof(*r), "dev_land_remote.recv");
+    if (!r) {
+        dlr_recv_fail(reply, "RECEIVE_BAD_BUNDLE", "verify", "cannot allocate receive state", bundle);
+        return;
+    }
+    char source[DLR_PATH], dir[DLR_PATH] = "";
+    if (!dlr_recv_root(req, r, reply))
+        return;
+    if (!zcl_dlr_bundle_abs(bundle, source, sizeof(source)) ||
+        !platform_temp_directory_create("z23-land-recv-", dir, sizeof(dir)) ||
+        !DLR_FITS(r->bundle, "%s/bundle", dir) || !dlr_snapshot(source, r->bundle)) {
+        dlr_recv_fail(reply, "RECEIVE_BAD_BUNDLE", "verify", "invalid bundle path", bundle);
+    } else if (dlr_recv_admit(req, r, dir, reply) && dlr_recv_bundle(r, reply) &&
+               dlr_recv_fetch(r, lane, reply) && dlr_recv_worktree(r, lane, reply)) {
         dlr_recv_submit(r, req, reply);
-    free(r);
+    }
+    if (!dlr_clear_scratch(r->bundle, dir))
+        dlr_recv_fail(reply, "RECEIVE_CLEANUP_FAILED", "cleanup", "cannot remove bundle snapshot", dir);
 }
-
-/* ── send ──────────────────────────────────────────────────────────────── */
 
 struct dlr_send {
     const char *host, *lane, *note, *cmd, *inbox, *checkout;
@@ -593,41 +525,42 @@ struct dlr_send {
     char offer[DLR_PATH + 16];
     char tmpdir[PLATFORM_TEMP_PATH_MAX];
     char bundle[DLR_PATH];
-    char remote[DLR_PATH];
+    char remote_dir[DLR_PATH], remote[DLR_PATH];
     char dest[DLR_PATH + 160];
     char tmpref[DLR_PATH];
     char bsha[SHA256_OUTPUT_SIZE * 2 + 1];
     long ahead;
     char note_buf[DLR_NOTE_MAX + 1];
     char lane_buf[256];
-    /* The bundle's one prerequisite and the offer's base, when it is not
-     * origin/main with the commit's parent (zcl_dlr_bundle_pair); NULL for
-     * every send. */
+    bool remote_dir_attempted;
     const char *range_base;
 };
 
-static void dlr_send_fail(struct zcl_command_reply *reply, const char *code,
-                          const char *phase, const char *msg,
+static bool dlr_send_fail(struct zcl_command_reply *reply, const char *code, const char *phase, const char *msg,
                           const char *evidence)
 {
     zcl_dlr_fail(reply, "dev.land.send", code, phase, msg, evidence);
+    return false;
 }
 
-/* The names that reach ssh. --bundle_out needs no host, so the host may be
- * absent only then; a host that is present is still checked. */
+static bool dlr_endpoint_ok(const struct dlr_send *s)
+{
+    const char *command_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./_-";
+    return s->cmd[0] != '-' && strspn(s->cmd, command_chars) == strlen(s->cmd) && strlen(s->cmd) < DLR_PATH &&
+           zcl_dlr_arg_ok(s->inbox, true) && !strchr(s->inbox, ' ') &&
+           !strchr(s->inbox, ':') && strlen(s->inbox) < DLR_PATH - 100u;
+}
+
 static bool dlr_send_names_ok(const struct dlr_send *s)
 {
-    return ((!s->host && (s->out || s->offer_mode)) || dlr_host_ok(s->host)) &&
-           zcl_dlr_lane_ok(s->lane) && zcl_dlr_arg_ok(s->cmd, true) &&
-           zcl_dlr_arg_ok(s->inbox, true) && !strchr(s->inbox, ' ') &&
+    return (!s->host || dlr_host_ok(s->host)) && zcl_dlr_lane_ok(s->lane) && dlr_endpoint_ok(s) &&
            (!s->checkout || (s->checkout[0] == '/' &&
+                              strlen(s->checkout) < DLR_PATH &&
                               zcl_dlr_arg_ok(s->checkout, true))) &&
            (!s->note || (zcl_dlr_arg_ok(s->note, false) &&
                          strlen(s->note) <= DLR_NOTE_MAX));
 }
 
-/* A commit name is a git argument, never a shell word: revision characters
- * only, and never something that looks like an option. */
 static bool dlr_commit_ok(const char *s)
 {
     if (!s)
@@ -638,94 +571,45 @@ static bool dlr_commit_ok(const char *s)
                      "0123456789._/~^-") == n;
 }
 
-/* An absolute path in the closed character set, short enough for DLR_PATH. */
 static bool dlr_out_ok(const char *p)
 {
     return !p || (p[0] == '/' && strlen(p) < DLR_PATH &&
                   zcl_dlr_arg_ok(p, true));
 }
 
-/* bundle_out and its <bundle_out>.offer.json must both be absent: neither
- * is ever overwritten. */
-static bool dlr_send_out_free(struct dlr_send *s,
-                              struct zcl_command_reply *reply)
+static bool dlr_out_absent(const char *out, const char *offer, struct zcl_command_reply *reply)
 {
-    if (zcl_dlr_exists(s->out)) {
-        dlr_send_fail(reply, "SEND_BUNDLE_EXISTS", "bundle",
-                      "bundle_out already exists; it is never overwritten",
-                      s->out);
-        return false;
-    }
-    if (snprintf(s->offer, sizeof(s->offer), "%s.offer.json", s->out) >=
-        (int)sizeof(s->offer)) {
-        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "bundle_out is too long for its .offer.json sibling",
-                      "input.bundle_out");
-        return false;
-    }
-    if (zcl_dlr_exists(s->offer)) {
-        dlr_send_fail(reply, "SEND_OFFER_EXISTS", "offer",
-                      "the .offer.json beside bundle_out already exists; it "
-                      "is never overwritten",
-                      s->offer);
-        return false;
-    }
+    if (zcl_dlr_exists(out))
+        return dlr_send_fail(reply, "SEND_BUNDLE_EXISTS", "bundle", "bundle_out already exists", out);
+    if (zcl_dlr_exists(offer))
+        return dlr_send_fail(reply, "SEND_OFFER_EXISTS", "offer", "offer manifest already exists", offer);
     return true;
 }
 
-/* No --lane: the lane is the current branch, with a fleet "lane/" prefix
- * dropped (branch lane/<x> is lane <x>). A name that is still not a lane
- * refuses SEND_BAD_ARGUMENT naming it, so the caller knows what to pass. */
+static bool dlr_send_out_free(struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    if (!DLR_FITS(s->offer, "%s.offer.json", s->out))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "offer path exceeds its bound", s->out);
+    return dlr_out_absent(s->out, s->offer, reply);
+}
+
 static bool dlr_send_lane(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     const char *head[] = {"rev-parse", "--abbrev-ref", "HEAD", NULL};
-    char br[sizeof(s->lane_buf)], msg[400];
-    const char *name;
-    br[0] = '\0';
-    if (dlr_git(".", head, br, sizeof(br)) != 0)
-        br[0] = '\0';
-    dlr_trim(br);
-    name = strncmp(br, "lane/", 5) == 0 ? br + 5 : br;
+    char *br = s->lane_buf, msg[192];
+    if (dlr_git(".", head, br, sizeof(s->lane_buf)) != 0)
+        br[0] = 0;
+    const char *name = strncmp(dlr_trim(br), "lane/", 5) == 0 ? br + 5 : br;
     if (zcl_dlr_lane_ok(name)) {
-        (void)snprintf(s->lane_buf, sizeof(s->lane_buf), "%s", name);
-        s->lane = s->lane_buf;
+        s->lane = name;
         return true;
     }
-    (void)snprintf(msg, sizeof(msg),
-                   "no --lane given and the lane derived from the branch is "
-                   "\"%.100s\", which is not a lane name "
-                   "([a-z0-9][a-z0-9-]{0,47}); pass --lane=<name>",
-                   name);
-    dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", msg,
-                  br[0] ? br : "branch unreadable (detached HEAD or not a "
-                              "checkout)");
-    return false;
+    const char *fallback = "cannot derive lane from branch, pass --lane=<name>";
+    bool fits = DLR_FITS(msg, "branch lane \"%.100s\" is invalid, pass --lane=<name>", name);
+    return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", fits ? msg : fallback, br);
 }
 
-static bool dlr_parse_offer_flag(const struct zcl_command_request *req,
-                                 struct dlr_send *s,
-                                 struct zcl_command_reply *reply)
-{
-    const struct json_value *v = req && req->input ? json_get(req->input, "offer") : NULL;
-    if (!v)
-        return true;
-    if (v->type != JSON_BOOL) {
-        dlr_send_fail(reply, "BAD_INPUT", "input",
-                      "offer must be boolean", "input.offer");
-        return false;
-    }
-    s->offer_mode = json_get_bool(v);
-    if (s->offer_mode && s->host) {
-        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "offer mode publishes over the fleet swarm and board "
-                      "without ssh; omit host", "input.host");
-        return false;
-    }
-    return true;
-}
-
-static bool dlr_send_args(const struct zcl_command_request *req,
-                          struct dlr_send *s, struct zcl_command_reply *reply)
+static void dlr_send_read_args(const struct zcl_command_request *req, struct dlr_send *s)
 {
     s->host = zcl_dlr_str(req, "host");
     s->lane = zcl_dlr_str(req, "lane");
@@ -739,173 +623,100 @@ static bool dlr_send_args(const struct zcl_command_request *req,
         s->cmd = DLR_DEFAULT_CMD;
     if (!s->inbox)
         s->inbox = DLR_DEFAULT_INBOX;
-    if (!dlr_parse_offer_flag(req, s, reply))
-        return false;
-    if (!s->host && !s->out && !s->offer_mode) {
-        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "host is required unless bundle_out or offer is given: "
-                      "send copies the bundle to the queue host over scp and "
-                      "ssh",
-                      "input.host");
-        return false;
-    }
-    if (!s->lane && !dlr_send_lane(s, reply))
-        return false;
-    if (dlr_send_names_ok(s)) {
-        if (!dlr_commit_ok(s->commit) || !dlr_out_ok(s->out)) {
-            dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                          "commit must be 1-200 characters of "
-                          "[A-Za-z0-9._/~^-] not starting with '-'; "
-                          "bundle_out must be an absolute path "
-                          "of [A-Za-z0-9 ._,:/+=-]",
-                          "input.commit or input.bundle_out");
-            return false;
-        }
-        return !s->out || s->offer_mode || dlr_send_out_free(s, reply);
-    }
-    dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                  "host, lane, note, remote_cmd, inbox and remote_checkout may hold "
-                  "only "
-                  "[A-Za-z0-9 ._,:/()+=-] (no parentheses in host, "
-                  "remote_cmd or inbox; lane is [a-z0-9][a-z0-9-]{0,47}; "
-                  "note is at most 512 characters); ssh joins them into one "
-                  "remote shell string",
-                  "input.host, lane, note, remote_cmd, inbox or remote_checkout");
-    return false;
 }
 
-static bool dlr_send_git(struct dlr_send *s, const char *const *args,
-                         char *out, size_t cap, const char *code,
+static bool dlr_send_args(const struct zcl_command_request *req, struct dlr_send *s,
+                          struct zcl_command_reply *reply)
+{
+    const struct json_value *offer = json_get(req->input, "offer");
+    if (offer && offer->type != JSON_BOOL)
+        return dlr_send_fail(reply, "BAD_INPUT", "input", "offer must be boolean", "input.offer");
+    s->offer_mode = json_get_bool(offer);
+    dlr_send_read_args(req, s);
+    if (s->offer_mode && s->host)
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "omit host in offer mode", "input.host");
+    if (!s->host && !s->out && !s->offer_mode)
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "host is required for SSH send", "input.host");
+    if (!s->lane && !dlr_send_lane(s, reply))
+        return false;
+    if (!dlr_send_names_ok(s))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "invalid SSH transport argument",
+                             "input.host, lane, note, remote_cmd, inbox or remote_checkout");
+    if (!dlr_commit_ok(s->commit) || !dlr_out_ok(s->out))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "invalid commit name or absolute bundle path",
+                             "input.commit or input.bundle_out");
+    return s->offer_mode || !s->out || dlr_send_out_free(s, reply);
+}
+
+static bool dlr_send_git(struct dlr_send *s, const char *const *args, char *out, size_t cap, const char *code,
                          struct zcl_command_reply *reply)
 {
     if (dlr_git(s->root, args, out, cap) == 0) {
         dlr_trim(out);
         return true;
     }
-    dlr_send_fail(reply, code, "git", "a git step on the sending checkout "
+    return dlr_send_fail(reply, code, "git", "a git step on the sending checkout "
                   "failed", args[0]);
-    return false;
 }
 
-/* A bundle carries commits only, so tracked changes refuse the plain send.
- * --commit skips this: the bundle is made from the object store. */
 static bool dlr_send_clean(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    const char *dirty[] = {"status", "--porcelain", "--untracked-files=no",
-                           NULL};
+    const char *dirty[] = {"status", "--porcelain", "--untracked-files=no", NULL};
     char out[2048];
     if (!dlr_send_git(s, dirty, out, sizeof(out), "SEND_GIT_FAILED", reply))
         return false;
     if (out[0]) {
         dlr_send_fail(reply, "SEND_DIRTY_TREE", "tree",
-                      "tracked files have uncommitted changes; commit or "
-                      "stash them, a bundle carries commits only",
+                  "tracked files have uncommitted changes; commit or stash them, a bundle carries commits only",
                       s->root);
         return false;
     }
     return true;
 }
 
-static bool dlr_send_head(struct dlr_send *s, struct zcl_command_reply *reply)
+static bool dlr_send_tip(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    const char *count[] = {"rev-list", "--count", "origin/main..HEAD", NULL};
-    const char *head[] = {"rev-parse", "HEAD", NULL};
-    char out[2048];
+    char spec[256], out[32], msg[400];
+    const char *name = s->commit ? s->commit : "HEAD";
+    const char *resolve[] = {"rev-parse", "--verify", "--quiet", spec, NULL};
+    const char *count[] = {"rev-list", "--count", s->sha, "^origin/main", NULL};
+    if (!DLR_FITS(spec, "%s^{commit}", name) ||
+        dlr_git(s->root, resolve, s->sha, sizeof(s->sha)) != 0 || !dlr_sha_len(dlr_trim(s->sha))) {
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "cannot resolve a full commit ID", name);
+    }
     if (!dlr_send_git(s, count, out, sizeof(out), "SEND_GIT_FAILED", reply))
         return false;
-    s->ahead = strtol(out, NULL, 10);
-    if (s->ahead <= 0) {
-        dlr_send_fail(reply, "SEND_NOTHING_AHEAD", "tree",
-                      "HEAD has no commits beyond origin/main; there is "
-                      "nothing to send",
-                      "origin/main..HEAD is empty");
-        return false;
-    }
-    return dlr_send_git(s, head, s->sha, sizeof(s->sha), "SEND_GIT_FAILED",
-                        reply);
-}
-
-/* --commit=<name> to a full commit id in this checkout (SEND_BAD_ARGUMENT
- * when it does not resolve). */
-static bool dlr_send_resolve(struct dlr_send *s,
-                             struct zcl_command_reply *reply)
-{
-    char spec[256], out[128];
-    const char *argv[] = {"rev-parse", "--verify", "--quiet", spec, NULL};
-    size_t n = 0;
-    out[0] = '\0';
-    if (snprintf(spec, sizeof(spec), "%s^{commit}", s->commit) >=
-        (int)sizeof(spec))
-        goto bad;
-    if (dlr_git(s->root, argv, out, sizeof(out)) == 0) {
-        dlr_trim(out);
-        if (zcl_dlr_sha_ok(out, &n) && out[n] == '\0' &&
-            snprintf(s->sha, sizeof(s->sha), "%s", out) < (int)sizeof(s->sha))
-            return true;
-    }
-bad:
-    dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                  "--commit does not name a commit in this checkout",
-                  s->commit);
-    return false;
-}
-
-/* origin/main..<commit> must be exactly that commit. Zero means it has
- * already landed; more than one would bundle a stack, so refuse with the
- * one command that makes a single-commit branch. */
-static bool dlr_send_commit(struct dlr_send *s,
-                            struct zcl_command_reply *reply)
-{
-    char out[2048], msg[600];
-    if (!dlr_send_resolve(s, reply))
-        return false;
-    const char *count[] = {"rev-list", "--count", s->sha, "^origin/main",
-                           NULL};
-    if (!dlr_send_git(s, count, out, sizeof(out), "SEND_GIT_FAILED", reply))
-        return false;
-    s->ahead = strtol(out, NULL, 10);
-    if (s->ahead == 0) {
-        dlr_send_fail(reply, "SEND_NOTHING_AHEAD", "tree",
-                      "--commit is already on origin/main; there is nothing "
-                      "to send",
-                      s->commit);
-        return false;
-    }
-    if (s->ahead == 1)
+    char *end;
+    errno = 0;
+    s->ahead = strtol(out, &end, 10);
+    if (errno || end == out || *end || s->ahead < 0)
+        return dlr_send_fail(reply, "SEND_GIT_FAILED", "git", "invalid rev-list count", name);
+    if (!s->ahead)
+        return dlr_send_fail(reply, "SEND_NOTHING_AHEAD", "tree", "commit has nothing beyond origin/main", name);
+    if (!s->commit || s->ahead == 1)
         return true;
-    (void)snprintf(msg, sizeof(msg),
-                   "--commit is not exactly one commit beyond origin/main; "
-                   "make a single-commit branch with: git switch -c "
-                   "send/%s origin/main && git cherry-pick -S %s, then send "
-                   "the new commit",
-                   s->lane, s->commit);
-    dlr_send_fail(reply, "SEND_NOT_SINGLE", "tree", msg, s->commit);
-    return false;
+    if (!DLR_FITS(msg, "Use git switch -c send/%s origin/main && git cherry-pick -S %s", s->lane, name))
+        memcpy(msg, "select one commit beyond origin/main", sizeof("select one commit beyond origin/main"));
+    return dlr_send_fail(reply, "SEND_NOT_SINGLE", "tree", msg, name);
 }
 
-static bool dlr_send_prepare(struct dlr_send *s,
-                             struct zcl_command_reply *reply)
+static bool dlr_send_prepare(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     const char *top[] = {"rev-parse", "--show-toplevel", NULL};
     const char *fetch_plain[] = {"fetch", "--quiet", "origin", "main", NULL};
-    const char *fetch_no_ssh[] = {"-c", "protocol.ssh.allow=never",
-                                  "fetch", "--quiet", "origin", "main", NULL};
+    const char *fetch_no_ssh[] = {"-c", "protocol.ssh.allow=never", "fetch", "--quiet", "origin", "main", NULL};
     char out[2048];
-    if (dlr_git(".", top, s->root, sizeof(s->root)) != 0) {
-        dlr_send_fail(reply, "SEND_NO_CHECKOUT", "checkout",
-                      "run this inside the git checkout to send", "cwd");
-        return false;
-    }
+    if (dlr_git(".", top, s->root, sizeof(s->root)) != 0)
+        return dlr_send_fail(reply, "SEND_NO_CHECKOUT", "checkout", "run this inside the git checkout to send", "cwd");
     dlr_trim(s->root);
     if (!s->commit && !dlr_send_clean(s, reply))
         return false;
     if (!dlr_send_git(s, s->offer_mode ? fetch_no_ssh : fetch_plain,
                       out, sizeof(out), "SEND_FETCH_FAILED", reply))
         return false;
-    return s->commit ? dlr_send_commit(s, reply) : dlr_send_head(s, reply);
+    return dlr_send_tip(s, reply);
 }
 
-/* Test builds may put one program in front of ssh and scp. */
 static const char *dlr_xport_prefix(void)
 {
 #if defined(ZCL_TESTING)
@@ -916,25 +727,26 @@ static const char *dlr_xport_prefix(void)
 #endif
 }
 
-static int dlr_xport(const char *prog, const char *const *args, char *out,
-                     size_t cap)
+static int dlr_xport(const char *prog, const char *const *args, char *out, size_t cap, bool *complete)
 {
-    const char *argv[32];
-    size_t n = 0;
-    const char *pre = dlr_xport_prefix();
-    if (pre)
-        argv[n++] = pre;
-    argv[n++] = prog;
+    const char *argv[32] = {dlr_xport_prefix(), prog};
+    size_t n = 2;
+    *complete = false;
     for (size_t i = 0; args[i]; i++) {
         if (n + 2 > sizeof(argv) / sizeof(argv[0]))
             return -1;
         argv[n++] = args[i];
     }
     argv[n] = NULL;
-    return zcl_spawn_capture(argv, out, cap, DLR_MS);
+    struct zcl_spawn_binary_observation obs = {0};
+    struct zcl_result result = zcl_spawn_capture_binary(argv + !argv[0], out, cap - 1, DLR_MS, &obs);
+    out[obs.output_len] = 0;
+    *complete = obs.eof && !obs.overflow && !obs.timed_out &&
+                obs.exit_observed && (obs.exit_code != 0 || zcl_result_is_ok(result)) &&
+                !memchr(out, 0, obs.output_len);
+    return obs.exit_observed ? obs.exit_code : -1;
 }
 
-/* sha256 of a file, streamed in bounded reads, as lowercase hex. */
 bool zcl_dlr_file_sha256(const char *path, char hex[SHA256_OUTPUT_SIZE * 2 + 1])
 {
     unsigned char buf[8192];
@@ -942,7 +754,7 @@ bool zcl_dlr_file_sha256(const char *path, char hex[SHA256_OUTPUT_SIZE * 2 + 1])
     struct sha256_ctx ctx;
     size_t n;
     bool ok;
-    FILE *f = fopen(path, "rb");
+    FILE *f = dlr_open_regular(path);
     if (!f)
         return false;
     sha256_init(&ctx);
@@ -952,78 +764,83 @@ bool zcl_dlr_file_sha256(const char *path, char hex[SHA256_OUTPUT_SIZE * 2 + 1])
     if (fclose(f) != 0 || !ok)
         return false;
     sha256_finalize(&ctx, dig);
-    for (size_t i = 0; i < sizeof(dig); i++)
-        (void)snprintf(hex + 2 * i, 3, "%02x", dig[i]);
+    zcl_hex_encode(dig, sizeof(dig), hex);
     return true;
 }
 
-/* git bundle takes refs, not bare ids: --commit pins the commit under a
- * refs/z23-send/ ref for the bundle. The ref is removed after the send. */
 static bool dlr_send_pin(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    const char *upd[] = {"update-ref", s->tmpref, s->sha, NULL};
+    const char *nonce = strrchr(s->tmpdir, '/');
+#if defined(_WIN32)
+    if (!nonce)
+        nonce = strrchr(s->tmpdir, '\\');
+#endif
+    const char *upd[] = {"update-ref", s->tmpref, s->sha, "", NULL};
     char sink[1024];
-    if (snprintf(s->tmpref, sizeof(s->tmpref), "refs/z23-send/%s-%.12s",
-                 s->lane, s->sha) < (int)sizeof(s->tmpref) &&
+    if (nonce && DLR_FITS(s->tmpref, "refs/z23-send/%s", nonce + 1) &&
         dlr_git(s->root, upd, sink, sizeof(sink)) == 0)
         return true;
-    dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                  "cannot pin the commit for git bundle", s->sha);
-    return false;
+    s->tmpref[0] = 0;
+    return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot pin the commit for git bundle", s->sha);
 }
 
-static void dlr_send_unpin(const struct dlr_send *s)
+static bool dlr_send_unpin(const struct dlr_send *s)
 {
-    const char *del[] = {"update-ref", "-d", s->tmpref, NULL};
+    const char *del[] = {"update-ref", "-d", s->tmpref, s->sha, NULL};
     char sink[1024];
-    (void)dlr_git(s->root, del, sink, sizeof(sink));
+    return dlr_git(s->root, del, sink, sizeof(sink)) == 0;
 }
 
-/* Writes the bundle of origin/main..<tip> to path: HEAD, or the --commit. */
-static bool dlr_send_make(struct dlr_send *s, const char *path,
-                          struct zcl_command_reply *reply)
+static void dlr_send_cleanup(const struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    bool removed = dlr_clear_scratch(s->bundle, s->tmpdir);
+    bool unpinned = !s->tmpref[0] || dlr_send_unpin(s);
+    if (!removed || !unpinned)
+        dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup",
+                  "cannot remove local bundle or temporary ref", removed ? s->tmpref : s->tmpdir);
+}
+
+static bool dlr_send_make(struct dlr_send *s, const char *path, struct zcl_command_reply *reply)
 {
     char sink[1024], excluded[96];
-    const char *tip, *mk[] = {"bundle", "create", path, NULL, excluded, NULL};
-    (void)snprintf(excluded, sizeof(excluded), "^%s",
-                   s->range_base ? s->range_base : "origin/main");
+    if (!DLR_FITS(excluded, "^%s", s->range_base ? s->range_base : "origin/main"))
+        return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "invalid bundle prerequisite", path);
     if (s->commit && !dlr_send_pin(s, reply))
         return false;
-    tip = s->commit ? s->tmpref : "HEAD";
-    mk[3] = tip;
-    if (dlr_git(s->root, mk, sink, sizeof(sink)) == 0)
+    const char *mk[] = {"bundle", "create", path, s->commit ? s->tmpref : "HEAD", excluded, NULL};
+    struct dlr_recv made = {0};
+    if (DLR_FITS(made.root, "%s", s->root) && DLR_FITS(made.bundle, "%s", path) &&
+        dlr_git(s->root, mk, sink, sizeof(sink)) == 0 && zcl_dlr_head_parse(&made) &&
+        dlr_sha_equal(s->sha, made.sha))
         return true;
-    dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                  "git bundle create failed", path);
-    return false;
+    return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot create bundle for the requested commit", path);
 }
 
 static bool dlr_send_bundle(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    if (!platform_temp_directory_create("z23-land-send-", s->tmpdir,
-                                        sizeof(s->tmpdir)) ||
-        snprintf(s->bundle, sizeof(s->bundle), "%s/%s-%.12s.bundle", s->tmpdir,
-                 s->lane, s->sha) >= (int)sizeof(s->bundle) ||
-        snprintf(s->remote, sizeof(s->remote), "%s/%s-%.12s.bundle", s->inbox,
-                 s->lane, s->sha) >= (int)sizeof(s->remote) ||
-        snprintf(s->dest, sizeof(s->dest), "%s:%s", s->host, s->remote) >=
-            (int)sizeof(s->dest)) {
-        dlr_send_fail(reply, "SEND_TEMP_FAILED", "bundle",
-                      "cannot make the scratch directory for the bundle",
+    const char *nonce = NULL;
+    if (platform_temp_directory_create("z23-land-send-", s->tmpdir, sizeof(s->tmpdir))) {
+        nonce = strrchr(s->tmpdir, '/');
+#if defined(_WIN32)
+        if (!nonce)
+            nonce = strrchr(s->tmpdir, '\\');
+#endif
+    }
+    if (!nonce || !DLR_FITS(s->bundle, "%s/%s-%.12s.bundle", s->tmpdir, s->lane, s->sha) ||
+        !DLR_FITS(s->remote_dir, "%s/%s", s->inbox, nonce + 1) ||
+        !DLR_FITS(s->remote, "%s/%s-%.12s.bundle", s->remote_dir, s->lane, s->sha) ||
+        !DLR_FITS(s->dest, "%s:%s", s->host, s->remote)) {
+        s->bundle[0] = 0;
+        return dlr_send_fail(reply, "SEND_TEMP_FAILED", "bundle", "cannot make the scratch directory for the bundle",
                       "platform_temp_directory_create");
-        return false;
     }
     if (!dlr_send_make(s, s->bundle, reply))
         return false;
     if (zcl_dlr_file_sha256(s->bundle, s->bsha))
         return true;
-    dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                  "cannot read back the bundle to hash it", s->bundle);
-    return false;
+    return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot read back the bundle to hash it", s->bundle);
 }
 
-/* One JSON object plus a newline, created exclusively at path (an existing
- * file is never replaced); a partial file is removed again. */
 bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
 {
     char body[1024];
@@ -1035,34 +852,24 @@ bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
     body[n++] = '\n';
     ok = fwrite(body, 1, n, f) == n;
     ok = fclose(f) == 0 && ok;
-    if (!ok)
-        (void)remove(path);
+    if (!ok && !dlr_clear_scratch(path, ""))
+        LOG_ERROR("land-remote", "cannot remove incomplete manifest at %s", path);
     return ok;
 }
 
-/* A full 40-hex commit id and nothing after it. */
-static bool dlr_hex40_ok(const char *s)
-{
-    size_t n = 0;
-    return s && zcl_dlr_sha_ok(s, &n) && n == 40 && !s[n];
-}
-
-/* Writes the manifest for the bundle, including a stack's prerequisite. */
 static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     char prerequisite[48];
     int count = 0;
     struct json_value doc;
     bool ok = false;
-    /* Bind the manifest to the bundle actually written, including stacks. */
     if (!zcl_dlr_offer_prereq(s->out, prerequisite, &count) || count != 1 ||
-        !dlr_hex40_ok(prerequisite) ||
-        (s->range_base && strcmp(prerequisite, s->range_base) != 0)) {
-        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer",
-                      "the bundle must have exactly one valid prerequisite", s->out);
-        return false;
+        dlr_sha_len(prerequisite) != 40 ||
+        (s->range_base && !dlr_sha_equal(prerequisite, s->range_base))) {
+        return dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer",
+                  "the bundle must have exactly one valid prerequisite", s->out);
     }
-    (void)snprintf(s->base, sizeof(s->base), "%s", prerequisite);
+    memcpy(s->base, prerequisite, 41);
     json_init(&doc);
     json_set_object(&doc);
     ok = json_push_kv_str(&doc, "schema", "zcl.dev_land_offer.v1") &&
@@ -1073,197 +880,101 @@ static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
     ok = ok && zcl_dlr_json_write_new(&doc, s->offer);
     json_free(&doc);
     if (!ok)
-        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer",
-                      "cannot write the offer manifest beside bundle_out",
+        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer", "cannot write the offer manifest beside bundle_out",
                       s->offer);
     return ok;
 }
 
-/* The next step after --bundle_out. The READY line below names the commit and
- * the bundle hash only; the intake leaf needs root= and size= too, and root
- * exists only after the bundle is offered on the swarm. */
-static void dlr_send_next_action(const struct dlr_send *s,
-                                 struct zcl_command_reply *reply)
-{
-    char text[2 * DLR_PATH + 640], size[24] = "<bytes>";
-    struct stat st;
-    if (stat(s->out, &st) == 0 && st.st_size >= 0)
-        (void)snprintf(size, sizeof(size), "%lld", (long long)st.st_size);
-    if (snprintf(text, sizeof(text),
-                 "run `z23 fleet bundle offer --file=%s`, then post "
-                 "`READY root=<root from the offer> sha256=%s size=%s "
-                 "peer=<onion>` with scope=fleet (or use `dev land send "
-                 "--offer`); or carry the file to the queue host and run "
-                 "`dev land receive --bundle=%s --lane=%s` there",
-                 s->out, s->bsha, size, s->out, s->lane) >= (int)sizeof(text))
-        (void)snprintf(text, sizeof(text),
-                       "run `z23 fleet bundle offer --file=<bundle_out>`, "
-                       "then post `READY root=<root> sha256=<bundle_sha256> "
-                       "size=<bytes> peer=<onion>` with scope=fleet (or use "
-                       "`dev land send --offer`)");
-    (void)json_push_kv_str(&reply->data, "next_action", text);
-}
-
-/* An exact pair's bundle is made beside its destination under a name only
- * this call holds, then linked into place: link(2) never replaces, so a file
- * that appears at bundle_out after the up-front check is neither overwritten
- * nor, on any failure here, removed. A send keeps the plain path below. */
-static bool dlr_pair_stage(struct dlr_send *s, struct zcl_command_reply *reply)
+/* Link from a private same-filesystem directory so publish is exclusive. */
+static bool dlr_stage_out(struct dlr_send *s, struct zcl_command_reply *reply)
 {
 #if defined(_WIN32)
-    dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                  "an exact pair's bundle needs link(2)", s->out);
-    return false;
+    return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "exclusive bundle placement requires link", s->out);
 #else
-    char part[DLR_PATH + 32];
-    bool ok = false;
-    FILE *f;
-    if (snprintf(part, sizeof(part), "%s.part-%ld", s->out,
-                 (long)getpid()) >= (int)sizeof(part)) {
-        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "bundle_out is too long for its scratch sibling",
-                      "input.bundle_out");
+    char parent[DLR_PATH];
+    size_t n = (size_t)(strrchr(s->out, '/') - s->out);
+    memcpy(parent, s->out, n ? n : 1u);
+    parent[n ? n : 1u] = 0;
+    if (!platform_temp_directory_create_under(parent, "z23-land-send-", s->tmpdir, sizeof(s->tmpdir)) ||
+        !DLR_FITS(s->bundle, "%s/bundle", s->tmpdir)) {
+        return dlr_send_fail(reply, "SEND_TEMP_FAILED", "bundle", "cannot stage bundle beside destination", s->out);
+    }
+    if (!dlr_send_make(s, s->bundle, reply))
         return false;
+    if (zcl_dlr_file_sha256(s->bundle, s->bsha) && link(s->bundle, s->out) == 0) {
+        if (dlr_send_offer(s, reply))
+            return true;
+        if (remove(s->out) != 0)
+            return dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot remove unpublished bundle", s->out);
     }
-    f = fopen(part, "wx");
-    if (!f) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "cannot create a scratch file beside bundle_out", part);
-        return false;
-    }
-    (void)fclose(f);
-    if (!dlr_send_make(s, part, reply)) {
-        /* reply already names the failure */
-    } else if (!zcl_dlr_file_sha256(part, s->bsha)) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "cannot read back the bundle to hash it", part);
-    } else if (link(part, s->out) != 0) {
-        bool exists = errno == EEXIST;
-        dlr_send_fail(reply, exists ? "SEND_BUNDLE_EXISTS" : "SEND_BUNDLE_FAILED",
-                      "bundle",
-                      exists ? "bundle_out appeared while the pair was built; "
-                               "it is never overwritten"
-                             : "cannot place the bundle at bundle_out",
-                      s->out);
-    } else {
-        ok = true;
-    }
-    (void)remove(part);
-    return ok;
+    return dlr_send_fail(reply, errno == EEXIST ? "SEND_BUNDLE_EXISTS" : "SEND_BUNDLE_FAILED",
+                  "bundle", "cannot hash and place bundle exclusively", s->out);
 #endif
 }
 
-/* --bundle_out: the handoff for a machine with no ssh to the queue host. */
+static bool dlr_output_fields(const struct dlr_send *s, struct json_value *data)
+{
+    return json_push_kv_str(data, "bundle", s->out) &&
+           json_push_kv_str(data, "bundle_sha256", s->bsha) &&
+           json_push_kv_str(data, "commit", s->sha) &&
+           json_push_kv_str(data, "lane", s->lane) &&
+           json_push_kv_str(data, "offer", s->offer);
+}
+
 static void dlr_send_out(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    char ready[256];
-    if (s->range_base) {
-        /* Not ours until linked: nothing at bundle_out is ever removed
-         * unless this call's own link put it there. */
-        if (!dlr_pair_stage(s, reply))
-            return;
-    } else {
-        /* bundle_out did not exist (dlr_send_args), so any file at it now is
-         * this call's own partial output and is removed on failure. */
-        if (!dlr_send_make(s, s->out, reply)) {
-            (void)remove(s->out);
-            return;
-        }
-        if (!zcl_dlr_file_sha256(s->out, s->bsha)) {
-            (void)remove(s->out);
-            dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                          "cannot read back the bundle to hash it", s->out);
-            return;
-        }
-    }
-    if (!dlr_send_offer(s, reply)) {
-        (void)remove(s->out);
+    char ready[256], next[2 * DLR_PATH + 512];
+    if (!dlr_stage_out(s, reply))
         return;
-    }
-    /* The READY line is meant for the board, so it names no local path. */
-    if (snprintf(ready, sizeof(ready), "READY %s %s bundle_sha256=%s",
-                 s->lane, s->sha, s->bsha) >= (int)sizeof(ready)) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "the READY line does not fit", s->out);
-        return;
-    }
-    (void)json_push_kv_str(&reply->data, "leaf", "dev.land.send");
-    (void)json_push_kv_str(&reply->data, "bundle", s->out);
-    (void)json_push_kv_str(&reply->data, "bundle_sha256", s->bsha);
-    (void)json_push_kv_str(&reply->data, "commit", s->sha);
-    (void)json_push_kv_str(&reply->data, "lane", s->lane);
-    (void)json_push_kv_str(&reply->data, "offer", s->offer);
-    (void)json_push_kv_str(&reply->data, "ready", ready);
-    dlr_send_next_action(s, reply);
+    struct stat st;
+    long long size = stat(s->bundle, &st) == 0 ? (long long)st.st_size : 0;
+    if (!DLR_FITS(ready, "READY %s %s bundle_sha256=%s", s->lane, s->sha, s->bsha) ||
+        size <= 0 || !DLR_FITS(next, "Run `z23 fleet bundle offer --file=%s` and post "
+                               "`READY root=<root> sha256=%s size=%lld peer=<onion>` with scope=fleet, "
+                               "or run `dev land receive --bundle=%s --lane=%s` on the queue host.",
+                              s->out, s->bsha, size, s->out, s->lane) ||
+        !json_push_kv_str(&reply->data, "leaf", "dev.land.send") ||
+        !dlr_output_fields(s, &reply->data) || !json_push_kv_str(&reply->data, "ready", ready) ||
+        !json_push_kv_str(&reply->data, "next_action", next))
+        dlr_send_fail(reply, "SEND_RELAY_FAILED", "bundle", "cannot report retained bundle", s->out);
 }
 
-/* The refusals --bundle_out gives before any work: not an absolute path in the
- * closed character set (SEND_BAD_ARGUMENT), or bundle_out or its .offer.json
- * already there (SEND_BUNDLE_EXISTS, SEND_OFFER_EXISTS). Nothing is written. */
 bool zcl_dlr_bundle_out_free(const char *out, struct zcl_command_reply *reply)
 {
-    struct dlr_send *s = zcl_calloc(1, sizeof(*s), "dev_land_remote.out");
-    bool ok = false;
-    if (!s) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "cannot allocate the bundle check", "memory");
-        return false;
-    }
-    s->out = out;
-    if (!out || !out[0] || !dlr_out_ok(out) || out[0] != '/')
-        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "bundle_out must be an absolute path of "
-                      "[A-Za-z0-9 ._,:/+=-]", "input.bundle_out");
-    else
-        ok = dlr_send_out_free(s, reply);
-    free(s);
-    return ok;
+    char offer[DLR_PATH + 16];
+    if (!out || !dlr_out_ok(out) || !DLR_FITS(offer, "%s.offer.json", out))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "invalid absolute bundle path", "input.bundle_out");
+    return dlr_out_absent(out, offer, reply);
 }
 
-/* The exact pair's names, into s: a checkout, two commit ids, a lane. */
-static bool dlr_pair_args(struct dlr_send *s, const char *root,
-                          const char *commit, const char *base,
+static bool dlr_pair_args(struct dlr_send *s, const char *root, const char *commit, const char *base,
                           const char *lane)
 {
-    return root && lane && zcl_dlr_lane_ok(lane) && dlr_hex40_ok(commit) &&
-           dlr_hex40_ok(base) &&
-           snprintf(s->root, sizeof(s->root), "%s", root) <
-               (int)sizeof(s->root) &&
-           snprintf(s->sha, sizeof(s->sha), "%s", commit) <
-               (int)sizeof(s->sha);
+    return root && zcl_dlr_lane_ok(lane) && dlr_sha_len(commit) == 40 && dlr_sha_len(base) == 40 &&
+           DLR_FITS(s->root, "%s", root) && DLR_FITS(s->sha, "%s", commit);
 }
 
-/* The --bundle_out handoff for one exact pair: the bundle of base..commit made
- * from the object store of the checkout `root` (whose HEAD is `commit`, a
- * detached scratch worktree, so no ref is written) and the offer beside it,
- * created exclusively like a send's. The bundle's one prerequisite is `base`.
- * data.bundle, bundle_sha256, offer and commit on success; a refusal as in
- * a send. */
 bool zcl_dlr_bundle_pair(const char *root, const char *commit, const char *base,
-                         const char *out, const char *lane,
+    const char *out, const char *lane,
                          struct zcl_command_reply *reply)
 {
     struct dlr_send *s = zcl_calloc(1, sizeof(*s), "dev_land_remote.pair");
     bool ok = false;
-    if (!s) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "cannot allocate the bundle", "memory");
-        return false;
-    }
+    if (!s)
+        return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot allocate the bundle", "memory");
     if (!dlr_pair_args(s, root, commit, base, lane)) {
         dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "an exact pair needs a checkout, 40-hex commit and base "
-                      "and a lane name", "bundle pair");
+                  "an exact pair needs a checkout, 40-hex commit and base and a lane name", "bundle pair");
     } else if (!out || out[0] != '/' || !dlr_out_ok(out)) {
         dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "bundle_out must be an absolute path of "
-                      "[A-Za-z0-9 ._,:/+=-]", "input.bundle_out");
+                  "bundle_out must be an absolute path of [A-Za-z0-9 ._,:/+=-]", "input.bundle_out");
     } else {
         s->range_base = base;
         s->lane = lane;
         s->out = out;
         if (dlr_send_out_free(s, reply)) {
             dlr_send_out(s, reply);
+            dlr_send_cleanup(s, reply);
             ok = reply->error.code[0] == '\0';
         }
     }
@@ -1273,19 +984,40 @@ bool zcl_dlr_bundle_pair(const char *root, const char *commit, const char *base,
 
 static bool dlr_send_copy(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    char quoted[DLR_PATH + 8], sink[1024];
-    const char *mk[] = {"-o", "BatchMode=yes", s->host, "mkdir", "-p", "--",
-                        quoted, NULL};
+    char inbox[DLR_PATH + 8], dir[DLR_PATH + 8], sink[1024];
+    const char *mk[] = {"-o", "BatchMode=yes", s->host, "mkdir", "-p", "--", inbox,
+                  "&&", "mkdir", "-m", "700", "--", dir, NULL};
     const char *cp[] = {"-q", "-o", "BatchMode=yes", s->bundle, s->dest, NULL};
-    (void)snprintf(quoted, sizeof(quoted), "'%s'", s->inbox);
-    if (dlr_xport("ssh", mk, sink, sizeof(sink)) == 0 &&
-        dlr_xport("scp", cp, sink, sizeof(sink)) == 0)
-        return true;
+    bool complete;
+    bool paths = DLR_FITS(inbox, "'%s'", s->inbox) && DLR_FITS(dir, "'%s'", s->remote_dir);
+    s->remote_dir_attempted = paths;
+    if (paths && dlr_xport("ssh", mk, sink, sizeof(sink), &complete) == 0 && complete) {
+        if (dlr_xport("scp", cp, sink, sizeof(sink), &complete) == 0 && complete)
+            return true;
+    }
     dlr_send_fail(reply, "SEND_COPY_FAILED", "copy",
-                  "ssh or scp to the queue host failed; check the alias and "
-                  "that key login works without a prompt",
+                  "ssh or scp to the queue host failed; check the alias and that key login works without a prompt",
                   s->host);
     return false;
+}
+
+static void dlr_send_remote_cleanup(const struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    if (!s->remote_dir_attempted)
+        return;
+    char bundle[DLR_PATH + 8], dir[DLR_PATH + 8], sink[1024];
+    bool complete;
+    const char *rm[] = {"-o", "BatchMode=yes", s->host, "rm", "-f", "--", bundle, "&&", "rmdir", "--", dir, NULL};
+    if (DLR_FITS(bundle, "'%s'", s->remote) && DLR_FITS(dir, "'%s'", s->remote_dir) &&
+        dlr_xport("ssh", rm, sink, sizeof(sink), &complete) == 0 && complete)
+        return;
+    if (reply->error.code[0]) {
+        if (!DLR_FITS(reply->error.next_action, "Remote bundle cleanup is unconfirmed at %s:%s",
+                      s->host, s->remote_dir))
+            memcpy(reply->error.next_action, "Inspect the remote inbox for pending bundle cleanup",
+                   sizeof("Inspect the remote inbox for pending bundle cleanup"));
+    } else if (!json_push_kv_str(&reply->data, "remote_cleanup_pending", s->remote_dir))
+        dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "remote cleanup unconfirmed", s->remote_dir);
 }
 
 static bool dlr_relay_body(const char *out, struct json_value *target)
@@ -1322,35 +1054,76 @@ static bool dlr_relay_failure_facts(const char *out, struct zcl_command_reply *r
     return ok;
 }
 
-/* Success keeps data.remote; failures use the serializer's explicit facts
- * opt-in instead of ordinary partial data, which is intentionally private. */
-static void dlr_send_relay(const char *out, int rc,
-                           struct zcl_command_reply *reply)
+/* Detect duplicate protocol members, including keys spelled with escapes. */
+static const struct json_value *dlr_unique(const struct json_value *obj, const char *key)
 {
-    if (rc == 0) {
-        if (!dlr_relay_body(out, &reply->data))
-            dlr_send_fail(reply, "SEND_RELAY_FAILED", "receive",
-                          "cannot preserve the queue host reply", "remote reply allocation failed");
+    if (!obj || obj->type != JSON_OBJ)
+        return NULL;
+    const struct json_value *found = NULL;
+    for (size_t i = 0; i < obj->num_children; i++) {
+        if (strcmp(obj->keys[i], key))
+            continue;
+        if (found)
+            return NULL;
+        found = &obj->children[i];
+    }
+    return found;
+}
+
+static bool dlr_parse_object(struct json_value *doc, const char *out)
+{
+    /* The JSON tree uses C strings. An escaped NUL must never alias a key or ID. */
+    for (const char *p = out; (p = strchr(p, '\\')) != NULL; p++) {
+        if (strncmp(++p, "u0000", 5) == 0 || !*p)
+            return false;
+    }
+    return json_read(doc, out, strlen(out)) && doc->type == JSON_OBJ;
+}
+
+static bool dlr_json_text_is(const struct json_value *doc, const char *key, const char *expected)
+{
+    const char *text = json_get_str(dlr_unique(doc, key));
+    return text && strcmp(text, expected) == 0;
+}
+
+static bool dlr_ack(const struct json_value *doc, const char *commit)
+{
+    if (!json_get_bool(dlr_unique(doc, "ok")) || json_get(doc, "error"))
+        return false;
+    const struct json_value *data = dlr_unique(doc, "data");
+    const struct json_value *seq = dlr_unique(data, "seq");
+    return dlr_json_text_is(doc, "schema", "zcl.result.v1") && dlr_json_text_is(doc, "command", "dev.land.receive") &&
+           dlr_json_text_is(doc, "status", "passed") && seq && seq->type == JSON_INT && json_get_int(seq) > 0 &&
+           dlr_sha_equal(json_get_str(dlr_unique(data, "tip")), commit);
+}
+
+static void dlr_send_relay(const char *out, int rc, bool complete, const char *commit,
+    struct zcl_command_reply *reply)
+{
+    if (rc == 0 || !complete) {
+        struct json_value doc = {0};
+        bool accepted = complete && dlr_parse_object(&doc, out) &&
+                        dlr_ack(&doc, commit) && json_push_kv(&reply->data, "remote", &doc);
+        json_free(&doc);
+        if (!accepted)
+            dlr_send_fail(reply, "SEND_RELAY_FAILED", "receive", "queue acknowledgment could not be verified",
+                          complete ? "invalid or unavailable acknowledgment" : "incomplete SSH reply");
         return;
     }
     dlr_send_fail(reply, "SEND_REMOTE_REFUSED", "receive",
-                  "the queue host refused or failed; its diagnostic or explicit "
-                  "omission is in error.facts",
+                  "the queue host refused or failed; its diagnostic or explicit omission is in error.facts",
                   rc < 0 ? "ssh could not be launched" : "ssh exit nonzero");
     if (!dlr_relay_failure_facts(out, reply))
         dlr_send_fail(reply, "SEND_REMOTE_REFUSED", "receive",
-                      "the queue host refused or failed; its diagnostic could not be preserved",
+                  "the queue host refused or failed; its diagnostic could not be preserved",
                       "remote diagnostic allocation failed");
 }
 
-/* The local lint precheck, before the bundle is made; --precheck=skip
- * appends its marker to the note that travels to the queue host. */
-static bool dlr_send_precheck(struct dlr_send *s,
-                              const struct zcl_command_request *req,
+static bool dlr_send_precheck(struct dlr_send *s, const struct zcl_command_request *req,
                               struct zcl_command_reply *reply)
 {
-    (void)snprintf(s->note_buf, sizeof(s->note_buf), "%s",
-                   s->note ? s->note : "");
+    if (s->note)
+        memcpy(s->note_buf, s->note, strlen(s->note) + 1); /* Checked by dlr_send_names_ok. */
     if (!zcl_dev_land_precheck("dev.land.send", s->root, NULL,
                                zcl_dlr_str(req, "precheck"), NULL, false,
                                s->note_buf, sizeof(s->note_buf), reply))
@@ -1360,54 +1133,39 @@ static bool dlr_send_precheck(struct dlr_send *s,
     return true;
 }
 
-static void dlr_send_receive(const struct dlr_send *s,
-                             struct zcl_command_reply *reply)
+static bool dlr_receive_fields(const struct dlr_send *s, struct json_value *data)
 {
-    char b[DLR_PATH + 16], l[96], n[DLR_NOTE_MAX + 16], c[DLR_PATH + 16], *out;
-    const char *argv[16];
-    size_t k = 0;
-    int rc;
-    (void)snprintf(b, sizeof(b), "'--bundle=%s'", s->remote);
-    (void)snprintf(l, sizeof(l), "'--lane=%s'", s->lane);
-    argv[k++] = "-o";
-    argv[k++] = "BatchMode=yes";
-    argv[k++] = s->host;
-    argv[k++] = s->cmd;
-    argv[k++] = "dev";
-    argv[k++] = "land";
-    argv[k++] = "receive";
-    argv[k++] = b;
-    argv[k++] = l;
-    if (s->note) {
-        (void)snprintf(n, sizeof(n), "'--note=%s'", s->note);
-        argv[k++] = n;
-    }
-    if (s->checkout) {
-        (void)snprintf(c, sizeof(c), "'--checkout=%s'", s->checkout);
-        argv[k++] = c;
-    }
-    argv[k] = NULL;
-    out = zcl_calloc(1, DLR_OUT_CAP, "dev_land_remote.reply");
-    if (!out) {
-        dlr_send_fail(reply, "SEND_RELAY_FAILED", "receive",
-                      "cannot allocate the queue host reply capture", "remote reply allocation failed");
-        return;
-    }
-    rc = dlr_xport("ssh", argv, out, DLR_OUT_CAP);
-    (void)json_push_kv_str(&reply->data, "leaf", "dev.land.send");
-    (void)json_push_kv_str(&reply->data, "bundle", s->remote);
-    (void)json_push_kv_str(&reply->data, "head", s->sha);
-    (void)json_push_kv_int(&reply->data, "ahead", s->ahead);
-    (void)json_push_kv_str(&reply->data, "commit", s->sha);
-    (void)json_push_kv_str(&reply->data, "bundle_sha256", s->bsha);
-    dlr_send_relay(out, rc, reply);
-    free(out);
+    return json_push_kv_str(data, "leaf", "dev.land.send") && json_push_kv_str(data, "bundle", s->remote) &&
+           json_push_kv_str(data, "head", s->sha) && json_push_kv_int(data, "ahead", s->ahead) &&
+           json_push_kv_str(data, "commit", s->sha) && json_push_kv_str(data, "bundle_sha256", s->bsha);
 }
 
-/* Failure serialization exposes only failure_facts, not successful partial
- * data. Preserve the observed precheck alongside any receiver diagnostic. */
-static bool dlr_precheck_fields(struct json_value *facts,
-                                const struct json_value *data)
+static void dlr_send_receive(const struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    char bundle[DLR_PATH + 16], lane[64], note[DLR_NOTE_MAX + 16], checkout[DLR_PATH + 16];
+    const char *argv[12] = {"-o", "BatchMode=yes", s->host, s->cmd, "dev", "land", "receive", bundle, lane};
+    if (!DLR_FITS(bundle, "'--bundle=%s'", s->remote) || !DLR_FITS(lane, "'--lane=%s'", s->lane) ||
+        !DLR_FITS(note, "'--note=%s'", s->note ? s->note : "") ||
+        !DLR_FITS(checkout, "'--checkout=%s'", s->checkout ? s->checkout : "")) {
+        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "receive", "receive arguments exceed their bounds", s->host);
+        return;
+    }
+    size_t k = 9;
+    if (s->note)
+        argv[k++] = note;
+    if (s->checkout)
+        argv[k++] = checkout;
+    char *out = zcl_reply_alloc(reply, DLR_OUT_CAP, "dev_land_remote.reply");
+    if (!out || !dlr_receive_fields(s, &reply->data)) {
+        dlr_send_fail(reply, "SEND_RELAY_FAILED", "receive", "cannot allocate the queue host reply capture", s->host);
+        return;
+    }
+    bool complete = false;
+    int rc = dlr_xport("ssh", argv, out, DLR_OUT_CAP, &complete);
+    dlr_send_relay(out, rc, complete, s->sha, reply);
+}
+
+static bool dlr_precheck_fields(struct json_value *facts, const struct json_value *data)
 {
     static const char *const keys[] = {
         "precheck_ran", "precheck_skipped", "precheck_deferred",
@@ -1422,8 +1180,7 @@ static bool dlr_precheck_fields(struct json_value *facts,
     return true;
 }
 
-static bool dlr_existing_facts(struct json_value *facts,
-                               const struct json_value *existing)
+static bool dlr_existing_facts(struct json_value *facts, const struct json_value *existing)
 {
     if (existing)
         return json_copy_checked(facts, existing);
@@ -1431,11 +1188,10 @@ static bool dlr_existing_facts(struct json_value *facts,
     return facts->type == JSON_OBJ;
 }
 
-static void dlr_precheck_failure_facts(struct zcl_command_reply *reply,
-                                       const char *commit)
+static void dlr_precheck_failure_facts(struct zcl_command_reply *reply, const char *commit)
 {
     if (!reply->error.code[0] || !json_get(&reply->data, "precheck_ran") ||
-        !dlr_hex40_ok(commit))
+        dlr_sha_len(commit) != 40)
         return;
     struct json_value *existing = NULL;
     for (size_t i = 0; i < reply->data.num_children; i++)
@@ -1464,53 +1220,25 @@ static void dlr_precheck_failure_facts(struct zcl_command_reply *reply,
     json_free(&facts);
 }
 
-/* ── --offer mode: bundle + fleet.bundle.offer + private scope=fleet READY ── */
-
-typedef void (*dlr_sub_fn)(const struct zcl_command_request *,
-                           struct zcl_command_reply *);
+typedef void (*dlr_sub_fn)(const struct zcl_command_request *, struct zcl_command_reply *);
 
 static dlr_sub_fn g_dlr_offer_hook, g_dlr_post_hook;
 
-void zcl_dev_land_remote_offer_hooks_for_test(dlr_sub_fn offer_fn,
-                                              dlr_sub_fn post_fn);
-void zcl_dev_land_remote_offer_hooks_for_test(dlr_sub_fn offer_fn,
-                                              dlr_sub_fn post_fn)
+void zcl_dev_land_remote_offer_hooks_for_test(dlr_sub_fn offer_fn, dlr_sub_fn post_fn);
+void zcl_dev_land_remote_offer_hooks_for_test(dlr_sub_fn offer_fn, dlr_sub_fn post_fn)
 {
     g_dlr_offer_hook = offer_fn;
     g_dlr_post_hook = post_fn;
 }
 
-static bool dlr_hex64_ok(const char *s)
+static void dlr_sub_run(dlr_sub_fn fn, const char *path, const struct json_value *input,
+                        struct zcl_command_reply *reply)
 {
-    size_t n = 0;
-    return s && zcl_dlr_sha_ok(s, &n) && n == 64 && !s[n];
-}
-
-static bool dlr_sub_run(dlr_sub_fn fn, const char *path, const char *schema,
-                        const struct json_value *input,
-                        struct json_value *data_out, char code[64],
-                        char msg[256])
-{
-    struct zcl_command_request rq;
-    struct zcl_command_reply rp;
-    bool ok;
-    memset(&rq, 0, sizeof(rq));
-    rq.input = input;
-    rq.spec = zcl_command_registry_find(zcl_command_catalog(), path, NULL);
-    zcl_command_reply_init(&rp, schema);
-    fn(&rq, &rp);
-    ok = rp.status == ZCL_COMMAND_STATUS_PASSED;
-    if (ok && data_out) {
-        json_free(data_out);
-        *data_out = rp.data;
-        json_init(&rp.data);
-    }
-    if (!ok) {
-        (void)snprintf(code, 64, "%s", rp.error.code[0] ? rp.error.code : "SUB_FAILED");
-        (void)snprintf(msg, 256, "%s", rp.error.message[0] ? rp.error.message : "sub-command refused");
-    }
-    zcl_command_reply_free(&rp);
-    return ok;
+    struct zcl_command_request req = {
+        .input = input,
+        .spec = zcl_command_registry_find(zcl_command_catalog(), path, NULL),
+    };
+    fn(&req, reply);
 }
 
 static bool dlr_offer_ensure_dir(const char *root, char dir[DLR_PATH])
@@ -1522,26 +1250,22 @@ static bool dlr_offer_ensure_dir(const char *root, char dir[DLR_PATH])
         ".cache/development-scratch/z23/land-out",
     };
     for (size_t i = 0; i < sizeof(k_steps) / sizeof(k_steps[0]); i++) {
-        if (snprintf(dir, DLR_PATH, "%s/%s", root, k_steps[i]) >= (int)DLR_PATH ||
+        if ((size_t)snprintf(dir, DLR_PATH, "%s/%s", root, k_steps[i]) >= DLR_PATH ||
             !platform_private_directory_ensure(dir))
             return false;
     }
     return true;
 }
 
-static bool dlr_offer_default_path(struct dlr_send *s,
-                                   struct zcl_command_reply *reply)
+static bool dlr_offer_default_path(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     char dir[DLR_PATH];
     if (s->out)
         return true;
     if (!dlr_offer_ensure_dir(s->root, dir) ||
-        snprintf(s->out_buf, sizeof(s->out_buf), "%s/%s-%.12s.bundle",
-                 dir, s->lane, s->sha) >= (int)sizeof(s->out_buf)) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "cannot prepare the default land-out bundle path",
+        !DLR_FITS(s->out_buf, "%s/%s-%.12s.bundle", dir, s->lane, s->sha)) {
+        return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot prepare the default land-out bundle path",
                       s->root);
-        return false;
     }
     s->out = s->out_buf;
     return true;
@@ -1550,34 +1274,24 @@ static bool dlr_offer_default_path(struct dlr_send *s,
 static bool dlr_offer_read_manifest(const char *path, struct json_value *doc)
 {
     char buf[4096];
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return false;
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    bool eof = feof(f) && !ferror(f);
-    (void)fclose(f);
-    if (!eof || n == 0)
-        return false;
-    buf[n] = '\0';
-    return json_read(doc, buf, n) && doc->type == JSON_OBJ;
+    FILE *f = dlr_open_regular(path);
+    return f && dlr_read_small(f, buf, sizeof(buf)) && dlr_parse_object(doc, buf);
 }
 
-static bool dlr_offer_bundle_matches(struct dlr_send *s, const char *base,
-                                     const char *bsha)
+static bool dlr_offer_bundle_matches(struct dlr_send *s, const char *base, const char *bsha)
 {
     struct dlr_recv r = {0};
     char prereq[48];
     int count = 0;
-    if (snprintf(r.root, sizeof(r.root), "%s", s->root) >= (int)sizeof(r.root) ||
-        snprintf(r.bundle, sizeof(r.bundle), "%s", s->out) >= (int)sizeof(r.bundle))
+    if (!DLR_FITS(r.root, "%s", s->root) || !DLR_FITS(r.bundle, "%s", s->out))
         return false;
     return zcl_dlr_file_sha256(s->out, s->bsha) &&
-           !strcmp(s->bsha, bsha) &&
+           dlr_sha_equal(s->bsha, bsha) &&
            zcl_dlr_bundle_verify_ok(&r) &&
            zcl_dlr_head_parse(&r) &&
-           !strcmp(r.sha, s->sha) &&
+           dlr_sha_equal(r.sha, s->sha) &&
            zcl_dlr_offer_prereq(s->out, prereq, &count) &&
-           count == 1 && !strcmp(prereq, base);
+           count == 1 && dlr_sha_equal(prereq, base);
 }
 
 static bool dlr_offer_matches_existing(struct dlr_send *s)
@@ -1588,227 +1302,159 @@ static bool dlr_offer_matches_existing(struct dlr_send *s)
         json_free(&doc);
         return false;
     }
-    const char *schema = json_get_str(json_get(&doc, "schema"));
-    const char *commit = json_get_str(json_get(&doc, "commit"));
-    const char *base = json_get_str(json_get(&doc, "base"));
-    const char *bsha = json_get_str(json_get(&doc, "bundle_sha256"));
-    const char *lane = json_get_str(json_get(&doc, "lane"));
-    bool ok = schema && !strcmp(schema, "zcl.dev_land_offer.v1") &&
-              commit && !strcmp(commit, s->sha) &&
+    const char *commit = json_get_str(dlr_unique(&doc, "commit"));
+    const char *base = json_get_str(dlr_unique(&doc, "base"));
+    const char *bsha = json_get_str(dlr_unique(&doc, "bundle_sha256"));
+    const char *lane = json_get_str(dlr_unique(&doc, "lane"));
+    bool ok = dlr_json_text_is(&doc, "schema", "zcl.dev_land_offer.v1") &&
+              commit && dlr_sha_equal(commit, s->sha) &&
               lane && !strcmp(lane, s->lane) &&
-              dlr_hex40_ok(base) && dlr_hex64_ok(bsha) &&
+              dlr_sha_len(base) == 40 && dlr_sha_len(bsha) == 64 &&
               dlr_offer_bundle_matches(s, base, bsha);
     if (ok)
-        (void)snprintf(s->base, sizeof(s->base), "%s", base);
+        memcpy(s->base, base, 41);
     json_free(&doc);
     return ok;
 }
 
-static bool dlr_offer_prepare_bundle(struct dlr_send *s,
-                                     struct zcl_command_reply *reply)
+static bool dlr_offer_prepare_bundle(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     if (!dlr_offer_default_path(s, reply))
         return false;
-    if (snprintf(s->offer, sizeof(s->offer), "%s.offer.json", s->out) >=
-        (int)sizeof(s->offer)) {
-        dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
-                      "bundle_out is too long for its .offer.json sibling",
+    if (!DLR_FITS(s->offer, "%s.offer.json", s->out))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "bundle_out is too long for its .offer.json sibling",
                       "input.bundle_out");
-        return false;
-    }
     bool has_b = zcl_dlr_exists(s->out);
     bool has_o = zcl_dlr_exists(s->offer);
-    if (has_b && has_o) {
-        if (dlr_offer_matches_existing(s)) {
-            s->reused_bundle = true;
-            return true;
-        }
-        dlr_send_fail(reply, "SEND_BUNDLE_EXISTS", "bundle",
-                      "existing bundle_out does not match this commit/lane "
-                      "offer; it is never overwritten", s->out);
-        return false;
-    }
+    s->reused_bundle = has_b && has_o && dlr_offer_matches_existing(s);
+    if (s->reused_bundle)
+        return true;
     if (has_b || has_o)
-        return dlr_send_out_free(s, reply);
-    if (!dlr_send_make(s, s->out, reply)) {
-        (void)remove(s->out);
-        return false;
-    }
-    if (!zcl_dlr_file_sha256(s->out, s->bsha)) {
-        (void)remove(s->out);
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle",
-                      "cannot read back the bundle to hash it", s->out);
-        return false;
-    }
-    if (!dlr_send_offer(s, reply)) {
-        (void)remove(s->out);
-        return false;
-    }
-    return true;
-}
-
-static bool dlr_offer_format_ready(const struct dlr_send *s,
-                                   const char *root, int64_t size,
-                                   const char *peer, char *ready, size_t cap)
-{
-    int n;
-    if (peer && peer[0])
-        n = snprintf(ready, cap, "READY root=%s sha256=%s size=%lld peer=%s commit=%s base=%s lane=%s%s%s",
-                     root, s->bsha, (long long)size, peer, s->sha, s->base, s->lane,
-                     s->note && s->note[0] ? "\nNote: " : "",
-                     s->note && s->note[0] ? s->note : "");
-    else
-        n = snprintf(ready, cap, "READY root=%s sha256=%s size=%lld commit=%s base=%s lane=%s%s%s",
-                     root, s->bsha, (long long)size, s->sha, s->base, s->lane,
-                     s->note && s->note[0] ? "\nNote: " : "",
-                     s->note && s->note[0] ? s->note : "");
-    return n > 0 && (size_t)n < cap;
-}
-
-static void dlr_offer_fail_facts(const struct dlr_send *s, const char *stage,
-                                 const char *sub_code, const char *sub_msg,
-                                 const char *root, int64_t size,
-                                 const char *peer, const char *ready,
-                                 struct zcl_command_reply *reply)
-{
-    struct json_value facts;
-    json_init(&facts);
-    json_set_object(&facts);
-    (void)json_push_kv_str(&facts, "stage", stage);
-    (void)json_push_kv_bool(&facts, "retryable", true);
-    (void)json_push_kv_str(&facts, "bundle", s->out);
-    (void)json_push_kv_str(&facts, "bundle_sha256", s->bsha);
-    (void)json_push_kv_str(&facts, "offer", s->offer);
-    (void)json_push_kv_str(&facts, "commit", s->sha);
-    (void)json_push_kv_str(&facts, "lane", s->lane);
-    if (root && root[0])
-        (void)json_push_kv_str(&facts, "root", root);
-    if (size > 0)
-        (void)json_push_kv_int(&facts, "size", size);
-    if (peer && peer[0])
-        (void)json_push_kv_str(&facts, "peer", peer);
-    if (ready && ready[0])
-        (void)json_push_kv_str(&facts, "ready", ready);
-    (void)json_push_kv_str(&facts, "sub_code", sub_code);
-    (void)json_push_kv_str(&facts, "sub_message", sub_msg);
-    (void)json_push_kv(&reply->data, "failure_facts", &facts);
-    json_free(&facts);
+        return dlr_out_absent(s->out, s->offer, reply);
+    return dlr_stage_out(s, reply);
 }
 
 struct dlr_swarm_offer {
-    char root[65];
-    char peer[128];
+    char root[65], peer[63], ready[1024];
     int64_t size;
 };
 
-static bool dlr_offer_call_swarm(const struct dlr_send *s,
-                                 struct dlr_swarm_offer *sw,
-                                 struct zcl_command_reply *reply)
+static bool dlr_swarm_fields(const struct dlr_swarm_offer *sw, struct json_value *data)
 {
-    struct json_value q, data;
-    char scode[64] = "", smsg[256] = "";
-    memset(sw, 0, sizeof(*sw));
-    json_init(&q);
-    json_set_object(&q);
-    (void)json_push_kv_str(&q, "file", s->out);
-    json_init(&data);
-    bool ok = dlr_sub_run(g_dlr_offer_hook ? g_dlr_offer_hook
-                                           : zcl_native_handle_fleet_bundle_offer,
-                          "fleet.bundle.offer", "zcl.fleet_bundle_offer.v1",
-                          &q, &data, scode, smsg);
-    json_free(&q);
-    if (!ok) {
-        dlr_send_fail(reply, "SEND_SWARM_OFFER_FAILED", "offer",
-                      "fleet.bundle.offer failed; bundle retained for retry",
-                      scode);
-        dlr_offer_fail_facts(s, "fleet.bundle.offer", scode, smsg,
-                             NULL, 0, NULL, NULL, reply);
-        json_free(&data);
-        return false;
-    }
-    const char *root = json_get_str(json_get(&data, "root"));
-    const char *sha = json_get_str(json_get(&data, "sha256"));
-    const char *onion = json_get_str(json_get(&data, "onion"));
-    int64_t sz = json_get_int(json_get(&data, "size"));
-    bool valid = dlr_hex64_ok(root) && dlr_hex64_ok(sha) &&
-                 !strcmp(sha, s->bsha) && sz > 0;
-    if (valid) {
-        (void)snprintf(sw->root, sizeof(sw->root), "%s", root);
-        if (onion && onion[0])
-            (void)snprintf(sw->peer, sizeof(sw->peer), "%s", onion);
-        sw->size = sz;
-    } else {
-        dlr_send_fail(reply, "SEND_SWARM_OFFER_FAILED", "offer",
-                      "fleet.bundle.offer reply did not match the bundle sha256",
-                      s->out);
-        dlr_offer_fail_facts(s, "fleet.bundle.offer", "OFFER_REPLY_MISMATCH",
-                             "missing root/size or mismatched sha256",
-                             NULL, 0, NULL, NULL, reply);
-    }
-    json_free(&data);
-    return valid;
+    return (!sw->root[0] || (json_push_kv_str(data, "root", sw->root) &&
+                             json_push_kv_int(data, "size", sw->size))) &&
+           (!sw->peer[0] || json_push_kv_str(data, "peer", sw->peer)) &&
+           (!sw->ready[0] || json_push_kv_str(data, "ready", sw->ready));
 }
 
-static void dlr_send_offer_mode(struct dlr_send *s,
+static bool dlr_offer_refused(const struct dlr_send *s, const struct dlr_swarm_offer *sw, bool board,
+                              const char *code, const char *msg, struct zcl_command_reply *reply)
+{
+    const char *stage = board ? "fleet.board.post" : "fleet.bundle.offer";
+    struct json_value facts = {0};
+    json_set_object(&facts);
+    bool ok = dlr_output_fields(s, &facts) && dlr_swarm_fields(sw, &facts) &&
+              json_push_kv_str(&facts, "stage", stage) && json_push_kv_bool(&facts, "retryable", true) &&
+              json_push_kv_str(&facts, "sub_code", code) && json_push_kv_str(&facts, "sub_message", msg) &&
+              json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+    return dlr_send_fail(reply, board ? "SEND_BOARD_POST_FAILED" : "SEND_SWARM_OFFER_FAILED",
+                         board ? "post" : "offer", "offer not completed; bundle retained for retry",
+                         ok ? code : "cannot preserve failure facts");
+}
+
+static bool dlr_swarm_read(const struct dlr_send *s, const struct json_value *doc, struct dlr_swarm_offer *sw)
+{
+    const char *root = json_get_str(dlr_unique(doc, "root"));
+    const char *sha = json_get_str(dlr_unique(doc, "sha256"));
+    const char *onion = json_get_str(dlr_unique(doc, "onion"));
+    const struct json_value *size = dlr_unique(doc, "size");
+    if (dlr_sha_len(root) != 64 || !dlr_sha_equal(s->bsha, sha) || !size || size->type != JSON_INT)
+        return false;
+    struct stat st;
+    sw->size = json_get_int(size);
+    if (sw->size <= 0 || stat(s->out, &st) != 0 || sw->size != st.st_size)
+        return false;
+    if (json_get(doc, "onion") && (!onion || strlen(onion) != 62 || strcmp(onion + 56, ".onion") ||
+                                  strspn(onion, "abcdefghijklmnopqrstuvwxyz234567") != 56))
+        return false;
+    memcpy(sw->root, root, sizeof(sw->root));
+    if (onion)
+        memcpy(sw->peer, onion, sizeof(sw->peer));
+    return true;
+}
+
+static bool dlr_offer_call_swarm(const struct dlr_send *s, struct dlr_swarm_offer *sw,
                                 struct zcl_command_reply *reply)
 {
-    struct dlr_swarm_offer sw;
-    struct json_value pq, pdata;
-    char ready[1024], scode[64] = "", smsg[256] = "";
-    if (!dlr_offer_prepare_bundle(s, reply) ||
-        !dlr_offer_call_swarm(s, &sw, reply))
-        return;
-    if (!dlr_offer_format_ready(s, sw.root, sw.size, sw.peer,
-                                ready, sizeof(ready))) {
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "offer",
-                      "the private READY line does not fit", s->out);
-        return;
-    }
-    json_init(&pq);
-    json_set_object(&pq);
-    (void)json_push_kv_str(&pq, "kind", "offer");
-    (void)json_push_kv_str(&pq, "scope", "fleet");
-    (void)json_push_kv_str(&pq, "agent", s->lane);
-    (void)json_push_kv_str(&pq, "text", ready);
-    json_init(&pdata);
-    bool posted = dlr_sub_run(g_dlr_post_hook ? g_dlr_post_hook
-                                              : zcl_native_handle_fleet_board_post,
-                              "fleet.board.post", "zcl.fleet_board_post_id.v1",
-                              &pq, &pdata, scode, smsg);
-    json_free(&pq);
-    if (!posted) {
-        dlr_send_fail(reply, "SEND_BOARD_POST_FAILED", "post",
-                      "fleet.board.post failed; bundle and offer manifest are "
-                      "preserved unchanged for retry", scode);
-        dlr_offer_fail_facts(s, "fleet.board.post", scode, smsg,
-                             sw.root, sw.size, sw.peer, ready, reply);
-        json_free(&pdata);
-        return;
-    }
-    const char *pid = json_get_str(json_get(&pdata, "id"));
-    (void)json_push_kv_str(&reply->data, "leaf", "dev.land.send");
-    (void)json_push_kv_str(&reply->data, "bundle", s->out);
-    (void)json_push_kv_str(&reply->data, "bundle_sha256", s->bsha);
-    (void)json_push_kv_str(&reply->data, "commit", s->sha);
-    (void)json_push_kv_str(&reply->data, "lane", s->lane);
-    (void)json_push_kv_str(&reply->data, "offer", s->offer);
-    (void)json_push_kv_str(&reply->data, "root", sw.root);
-    (void)json_push_kv_int(&reply->data, "size", sw.size);
-    if (sw.peer[0])
-        (void)json_push_kv_str(&reply->data, "peer", sw.peer);
-    (void)json_push_kv_str(&reply->data, "scope", "fleet");
-    (void)json_push_kv_str(&reply->data, "kind", "offer");
-    if (pid && pid[0])
-        (void)json_push_kv_str(&reply->data, "post_id", pid);
-    (void)json_push_kv_str(&reply->data, "ready", ready);
-    (void)json_push_kv_bool(&reply->data, "reused_bundle", s->reused_bundle);
-    json_free(&pdata);
+    struct json_value input = {0};
+    json_set_object(&input);
+    struct zcl_command_reply remote;
+    zcl_command_reply_init(&remote, "zcl.fleet_bundle_offer.v1");
+    if (json_push_kv_str(&input, "file", s->out))
+        dlr_sub_run(g_dlr_offer_hook ? g_dlr_offer_hook : zcl_native_handle_fleet_bundle_offer,
+                    "fleet.bundle.offer", &input, &remote);
+    json_free(&input);
+    bool ok = remote.status == ZCL_COMMAND_STATUS_PASSED && dlr_swarm_read(s, &remote.data, sw);
+    if (!ok)
+        dlr_offer_refused(s, sw, false, remote.error.code[0] ? remote.error.code : "OFFER_REPLY_MISMATCH",
+                          remote.error.message[0] ? remote.error.message : "unavailable or invalid bundle identity",
+                          reply);
+    zcl_command_reply_free(&remote);
+    return ok;
 }
 
-static void dlr_send(const struct zcl_command_request *req,
-                     struct zcl_command_reply *reply)
+static bool dlr_board_fields(const struct dlr_send *s, const struct dlr_swarm_offer *sw,
+                            struct json_value *data, const char *id)
 {
-    struct dlr_send *s = zcl_calloc(1, sizeof(*s), "dev_land_remote.send");
+    return dlr_output_fields(s, data) && dlr_swarm_fields(sw, data) &&
+           json_push_kv_str(data, "leaf", "dev.land.send") && json_push_kv_str(data, "scope", "fleet") &&
+           json_push_kv_str(data, "kind", "offer") && json_push_kv_str(data, "post_id", id) &&
+           json_push_kv_bool(data, "reused_bundle", s->reused_bundle);
+}
+
+static void dlr_post_ready(const struct dlr_send *s, const struct dlr_swarm_offer *sw,
+                           struct zcl_command_reply *reply)
+{
+    struct json_value input = {0};
+    json_set_object(&input);
+    struct zcl_command_reply remote;
+    zcl_command_reply_init(&remote, "zcl.fleet_board_post_id.v1");
+    if (json_push_kv_str(&input, "kind", "offer") && json_push_kv_str(&input, "scope", "fleet") &&
+        json_push_kv_str(&input, "agent", s->lane) && json_push_kv_str(&input, "text", sw->ready))
+        dlr_sub_run(g_dlr_post_hook ? g_dlr_post_hook : zcl_native_handle_fleet_board_post,
+                    "fleet.board.post", &input, &remote);
+    json_free(&input);
+    const char *id = json_get_str(dlr_unique(&remote.data, "id"));
+    if (remote.status != ZCL_COMMAND_STATUS_PASSED || dlr_sha_len(id) != 64) {
+        dlr_offer_refused(s, sw, true, remote.error.code[0] ? remote.error.code : "BOARD_REPLY_INVALID",
+                          remote.error.message[0] ? remote.error.message : "unavailable or invalid post ID", reply);
+    } else if (!dlr_board_fields(s, sw, &reply->data, id)) {
+        dlr_send_fail(reply, "SEND_RELAY_FAILED", "post", "board post succeeded but its reply could not be stored", id);
+    }
+    zcl_command_reply_free(&remote);
+}
+
+static void dlr_send_offer_mode(struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    struct dlr_swarm_offer sw = {0};
+    if (!dlr_offer_prepare_bundle(s, reply) || !dlr_offer_call_swarm(s, &sw, reply))
+        return;
+    if (DLR_FITS(sw.ready, "READY root=%s sha256=%s size=%lld%s%s commit=%s base=%s lane=%s%s%s",
+                 sw.root, s->bsha, (long long)sw.size, sw.peer[0] ? " peer=" : "", sw.peer,
+                 s->sha, s->base, s->lane, s->note ? "\nNote: " : "", s->note ? s->note : ""))
+        dlr_post_ready(s, &sw, reply);
+    else
+        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "offer", "private READY line exceeds its bound", s->out);
+}
+
+static void dlr_send(const struct zcl_command_request *req, struct zcl_command_reply *reply)
+{
+    struct dlr_send *s = zcl_reply_alloc(reply, sizeof(*s), "dev_land_remote.send");
+    if (!s) {
+        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot allocate send state", "memory");
+        return;
+    }
     if (dlr_send_args(req, s, reply) && dlr_send_prepare(s, reply) &&
         dlr_send_precheck(s, req, reply)) {
         if (s->offer_mode)
@@ -1818,18 +1464,12 @@ static void dlr_send(const struct zcl_command_request *req,
         else if (dlr_send_bundle(s, reply) && dlr_send_copy(s, reply))
             dlr_send_receive(s, reply);
     }
-    if (s->bundle[0])
-        (void)remove(s->bundle);
-    if (s->tmpdir[0])
-        (void)platform_private_directory_remove_empty(s->tmpdir);
-    if (s->tmpref[0])
-        dlr_send_unpin(s);
+    dlr_send_remote_cleanup(s, reply);
+    dlr_send_cleanup(s, reply);
     dlr_precheck_failure_facts(reply, s->sha);
-    free(s);
 }
 
-void zcl_native_handle_dev_land_remote(const struct zcl_command_request *req,
-                                       struct zcl_command_reply *reply)
+void zcl_native_handle_dev_land_remote(const struct zcl_command_request *req, struct zcl_command_reply *reply)
 {
     const char *path;
     if (!reply)
@@ -1842,10 +1482,6 @@ void zcl_native_handle_dev_land_remote(const struct zcl_command_request *req,
     else if (zcl_dlr_offer_dispatch(path, req, reply))
         return;
     else
-        zcl_dlr_fail(reply, "dev.land.remote", "UNKNOWN_LEAF", "route",
-                 "this handler serves dev.land.send, dev.land.receive, "
-                 "dev.land.check_offer, dev.land.attest_offer, "
-                 "dev.land.verify_offer_receipt, dev.land.reverify_offer and "
-                 "dev.land.qualify_offer",
-                 path ? path : "no leaf resolved");
+        zcl_dlr_fail(reply, "dev.land.remote", "UNKNOWN_LEAF", "route", "unknown remote land command",
+                     path ? path : "no leaf resolved");
 }
