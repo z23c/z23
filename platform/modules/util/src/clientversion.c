@@ -52,17 +52,23 @@ const char *zcl_build_source_cas_sha3(void)
 
 void FormatVersion(int nVersion, char *out, size_t out_size)
 {
+    if (!out || out_size == 0) return;
     int major = nVersion / 1000000;
     int minor = (nVersion / 10000) % 100;
     int rev = (nVersion / 100) % 100;
     int build = nVersion % 100;
 
+    int written;
     if (build < 25)
-        snprintf(out, out_size, "%d.%d.%d-beta%d", major, minor, rev, build + 1);
+        written = snprintf(out, out_size, "%d.%d.%d-beta%d", major, minor, rev, build + 1);
     else if (build < 50)
-        snprintf(out, out_size, "%d.%d.%d-rc%d", major, minor, rev, build - 24);
+        written = snprintf(out, out_size, "%d.%d.%d-rc%d", major, minor, rev, build - 24);
     else if (build == 50)
-        snprintf(out, out_size, "%d.%d.%d", major, minor, rev);
+        written = snprintf(out, out_size, "%d.%d.%d", major, minor, rev);
     else
-        snprintf(out, out_size, "%d.%d.%d-%d", major, minor, rev, build - 50);
+        written = snprintf(out, out_size, "%d.%d.%d-%d", major, minor, rev, build - 50);
+    if (written < 0)
+        out[0] = '\0';
+    else if ((size_t)written >= out_size)
+        out[out_size - 1] = '\0'; /* Preserve the documented truncated prefix. */
 }

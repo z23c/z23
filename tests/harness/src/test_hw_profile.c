@@ -621,6 +621,33 @@ static int hwp_check_asymmetric_l3_fixture(void)
 
 /* Runs the synthetic /sys/dev/block fixtures: partition-shaped SSD,
  * whole-disk HDD, and a missing symlink degrading to known=false. */
+static int hwp_check_root_capacity(const char *root, const char *datadir)
+{
+    int failures = 0;
+    char padded[257];
+    size_t len = strlen(root);
+    HWP_CHECK("block fixture fits root capacity test", len < 255);
+    if (len >= 255) return failures;
+    memset(padded, '/', sizeof(padded) - 1);
+    memcpy(padded, root, len);
+    padded[255] = '\0';
+    hw_profile_set_block_root_for_testing(padded);
+    hw_profile_reset_for_testing();
+    hw_profile_init(datadir);
+    bool known = false;
+    HWP_CHECK("255-byte root resolves whole-disk HDD",
+              hw_profile_datadir_rotational(&known) && known);
+    padded[255] = '/';
+    padded[256] = '\0';
+    hw_profile_set_block_root_for_testing(padded);
+    hw_profile_reset_for_testing();
+    hw_profile_init(datadir);
+    known = true;
+    HWP_CHECK("256-byte root cannot alias its valid truncated prefix",
+              !hw_profile_datadir_rotational(&known) && !known);
+    return failures;
+}
+
 static int hwp_check_storage_rotational_fixture(void)
 {
     int failures = 0;
@@ -670,6 +697,7 @@ static int hwp_check_storage_rotational_fixture(void)
             HWP_CHECK("whole-disk HDD fixture: probe succeeded", hdd_known);
             HWP_CHECK("whole-disk HDD fixture: rotational == true",
                       hdd_known && hdd_rot);
+            failures += hwp_check_root_capacity(dev_block_dir, datadir);
         }
 
         /* A maj:min with no entry under the fixture block root gives
@@ -697,9 +725,34 @@ static int hwp_check_storage_rotational_fixture(void)
     return failures;
 }
 
+static int hwp_invalid_probe_inputs(void)
+{
+    int failures = 0;
+    char overlong[1024];
+    memset(overlong, 'x', sizeof(overlong) - 1);
+    overlong[sizeof(overlong) - 1] = '\0';
+    const char *roots[] = { "", overlong };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        hw_profile_set_block_root_for_testing(roots[i]);
+        hw_profile_reset_for_testing();
+        HWP_CHECK("invalid block root initializes safely", hw_profile_init("."));
+        bool known = true;
+        HWP_CHECK("unobserved storage remains unknown",
+                  !hw_profile_datadir_rotational(&known) && !known);
+        HWP_CHECK("optional known pointer may be NULL",
+                  !hw_profile_datadir_rotational(NULL));
+    }
+    hw_profile_set_block_root_for_testing(NULL);
+    hw_profile_reset_for_testing();
+    HWP_CHECK("empty datadir initializes safely", hw_profile_init(""));
+    hw_profile_reset_for_testing();
+    return failures;
+}
+
 int test_hw_profile(void)
 {
     int failures = 0;
+    failures += hwp_invalid_probe_inputs();
 
     failures += hwp_drain_batch_int_bounds();
 

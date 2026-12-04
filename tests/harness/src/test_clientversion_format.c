@@ -83,9 +83,35 @@ static int t_commit_getter_stable(void)
     return failures;
 }
 
+static int cvf_output_bounds(void)
+{
+    int failures = 0;
+    const int versions[] = { INT_MIN, -1, 0, 25, 50, 99, INT_MAX };
+    FormatVersion(0, NULL, 0);
+    FormatVersion(0, NULL, 16);
+    for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+        char full[64];
+        FormatVersion(versions[i], full, sizeof(full));
+        size_t len = strlen(full);
+        for (size_t cap = 0; cap <= len + 1; cap++) {
+            unsigned char out[64];
+            memset(out, 0xA5, sizeof(out));
+            FormatVersion(versions[i], (char *)out, cap);
+            CVF_CHECK("capacity boundary preserves canary", out[cap] == 0xA5);
+            if (cap > 0) {
+                size_t prefix = cap - 1;
+                CVF_CHECK("capacity boundary preserves terminated prefix",
+                          out[prefix] == 0 && memcmp(out, full, prefix) == 0);
+            }
+        }
+    }
+    return failures;
+}
+
 int test_clientversion_format(void)
 {
     int failures = 0;
+    failures += cvf_output_bounds();
 
     CVF_CHECK("canonical build bakes exact lowercase SHA-256 source authority",
               cvf_source_id_shape_valid(zcl_build_source_id_sha256()));

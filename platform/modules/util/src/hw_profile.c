@@ -138,6 +138,8 @@ static int64_t probe_ram_bytes(void)
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_sz = sysconf(_SC_PAGE_SIZE);
     if (pages <= 0 || page_sz <= 0) return 0;
+    if ((uintmax_t)pages > (uintmax_t)INT64_MAX / (uintmax_t)page_sz)
+        return 0;
     return (int64_t)pages * (int64_t)page_sz;
 #endif
 }
@@ -225,15 +227,17 @@ static bool probe_rotational_under(const char *block_root, dev_t dev,
                                    bool *out)
 {
     char link[HW_PROFILE_ROOT_MAX + 32];
-    snprintf(link, sizeof(link), "%s/%u:%u", block_root,
+    int written = snprintf(link, sizeof(link), "%s/%u:%u", block_root,
              platform_device_major(dev), platform_device_minor(dev));
+    if (written < 0 || (size_t)written >= sizeof(link)) return false;
 
     char resolved[PATH_MAX];
     if (!realpath(link, resolved)) return false;
 
     char partition_marker[sizeof(resolved) + 16];
-    snprintf(partition_marker, sizeof(partition_marker), "%s/partition",
+    written = snprintf(partition_marker, sizeof(partition_marker), "%s/partition",
              resolved);
+    if (written < 0 || (size_t)written >= sizeof(partition_marker)) return false;
 
     char parent[sizeof(resolved)];
     const char *dev_dir = resolved;
@@ -241,14 +245,15 @@ static bool probe_rotational_under(const char *block_root, dev_t dev,
         /* This device node is a partition (e.g. nvme0n1p2, sda1) — its
          * own directory has no queue/, only its whole-disk parent does.
          * Strip the last path component to reach the parent. */
-        snprintf(parent, sizeof(parent), "%s", resolved);
+        memcpy(parent, resolved, strlen(resolved) + 1);
         char *slash = strrchr(parent, '/');
         if (slash) *slash = '\0';
         dev_dir = parent;
     }
 
     char rot_path[sizeof(resolved) + 32];
-    snprintf(rot_path, sizeof(rot_path), "%s/queue/rotational", dev_dir);
+    written = snprintf(rot_path, sizeof(rot_path), "%s/queue/rotational", dev_dir);
+    if (written < 0 || (size_t)written >= sizeof(rot_path)) return false;
     char buf[8];
     if (!sysfs_read_line_local(rot_path, buf, sizeof(buf))) return false;
     *out = (buf[0] == '1');
@@ -279,7 +284,7 @@ static bool probe_datadir_rotational(const char *block_root,
     (void)out;
     return false;
 #else
-    if (!datadir || !*datadir) return false;
+    if (!block_root || !*block_root || !datadir || !*datadir || !out) return false;
     struct stat st;
     if (stat(datadir, &st) != 0) return false;
     return probe_rotational_under(block_root, st.st_dev, out);
@@ -309,7 +314,7 @@ bool hw_profile_init(const char *datadir)
 
     bool rot = false;
     char block_root_copy[HW_PROFILE_ROOT_MAX];
-    snprintf(block_root_copy, sizeof(block_root_copy), "%s", g_block_root);
+    memcpy(block_root_copy, g_block_root, sizeof(block_root_copy));
     st.rotational_known = probe_datadir_rotational(block_root_copy, datadir,
                                                     &rot);
     st.rotational = st.rotational_known && rot;
@@ -339,12 +344,12 @@ void hw_profile_reset_for_testing(void)
 void hw_profile_set_block_root_for_testing(const char *root)
 {
     pthread_mutex_lock(&g_lock);
-    if (root) {
-        snprintf(g_block_root, sizeof(g_block_root), "%s", root);
-    } else {
-        snprintf(g_block_root, sizeof(g_block_root), "%s",
-                 HW_PROFILE_BLOCK_ROOT_DEFAULT);
-    }
+    if (!root) root = HW_PROFILE_BLOCK_ROOT_DEFAULT;
+    size_t len = strlen(root);
+    /* Reject an overlong root rather than probing a different, truncated path. */
+    g_block_root[0] = '\0';
+    if (len < sizeof(g_block_root))
+        memcpy(g_block_root, root, len + 1);
     pthread_mutex_unlock(&g_lock);
 }
 #endif
@@ -571,10 +576,12 @@ bool hw_profile_pin_reducer_thread(pthread_t thread)
         int written = snprintf(cpuset_str + pos,
                                pos < sizeof(cpuset_str) ? sizeof(cpuset_str) - pos : 0,
                                "%s%d", i ? "," : "", cpus[i]);
-        if (written > 0 && (size_t)written < sizeof(cpuset_str) - pos)
+        if (written >= 0 && (size_t)written < sizeof(cpuset_str) - pos)
             pos += (size_t)written;
-        else
+        else {
+            cpuset_str[pos] = '\0'; /* Discard an incomplete CPU number. */
             break;
+        }
     }
 
     bool ok = cpu_topology_pin_thread(thread, domain);
