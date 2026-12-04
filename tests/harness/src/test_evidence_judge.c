@@ -557,7 +557,7 @@ static bool ejt_hole(FILE *f, int i, int64_t ts)
 
 static bool ejt_gap(FILE *f, int i, int64_t ts)
 {
-    int gap = (i >= 60 && i <= 69) ? 3 : 0;
+    int gap = (i >= 60 && i <= 69) ? 1 : 0;
     return ejt_soak_line(f, ts, gap, 1, EJT_SOAK_BASE - 500, 1500000, EJT_SHA_A);
 }
 
@@ -721,6 +721,112 @@ static int ejt_case_soak_identity_posture(void)
     return failures;
 }
 
+#define EJT_SOAK_PARITY "\"zd_height\":3000000,\"gap\":0,"
+#define EJT_SOAK_BIN "\"binary_sha256\":\"" EJT_SHA_A "\","
+#define EJT_SOAK_SEC "\"security_review_required\":false,\"security_posture_ok\":true,"
+#define EJT_SOAK_SRC "\"source_root_sha3\":\"" EJT_SHA_A "\","
+
+static bool ejt_adversarial_ledger(const char *dir, const char *middle)
+{
+    const char healthy[] = EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"ok\":true";
+    char file[700];
+    (void)mkdir(dir, 0700);
+    (void)snprintf(file, sizeof(file), "%s/evidence.jsonl", dir);
+    FILE *f = fopen(file, "wb");
+    bool ok = f != NULL;
+    for (int i = 0; ok && i <= 168; i++) {
+        int64_t ts = EJT_SOAK_BASE + (int64_t)i * 3600;
+        ok = fprintf(f, "{\"ts\":%lld,\"soak_height\":3000000,"
+                        "\"nrestarts\":1,\"active_enter_ts\":1699999500,%s}\n",
+                     (long long)ts, i == 80 ? middle : healthy) > 0;
+    }
+    return f && fclose(f) == 0 && ok;
+}
+
+static int ejt_case_soak_fail_closed(void)
+{
+    static const struct {
+        const char *name, *middle, *verdict, *reason;
+        int rc;
+    } cases[] = {
+        {"sk_lag", "\"zd_height\":3000002,\"gap\":2," EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"ok\":true",
+         "NOT_MET", "absolute_gap_gt_1_in_1_of_169_samples", 1},
+        {"sk_ahead", "\"zd_height\":2999998,\"gap\":-2," EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"ok\":false",
+         "NOT_MET", "absolute_gap_gt_1_in_1_of_169_samples", 1},
+        {"sk_false_gap", "\"zd_height\":2999998,\"gap\":0," EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"ok\":true",
+         "NOT_MET", "absolute_gap_gt_1_in_1_of_169_samples", 1},
+        {"sk_gap_min", "\"zd_height\":3000000,\"gap\":-9223372036854775808,"
+         EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"ok\":true",
+         "NOT_MET", "absolute_gap_gt_1_in_1_of_169_samples", 1},
+        {"sk_hash", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"soak_hash\":\"" EJT_SHA_A "\",\"zd_hash\":\"" EJT_SHA_B "\",\"ok\":true",
+         "NOT_MET", "equal_height_hash_mismatch_in_1_of_169_samples", 1},
+        {"sk_partial_hash", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"soak_hash\":\"" EJT_SHA_A "\",\"ok\":true",
+         "INSUFFICIENT", "block_hash_evidence_incomplete_in_1_of_169_samples", 2},
+        {"sk_partial_hash_unequal", "\"zd_height\":2999999,\"gap\":0,"
+         EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"soak_hash\":\"" EJT_SHA_A "\",\"ok\":true",
+         "INSUFFICIENT", "block_hash_evidence_incomplete_in_1_of_169_samples", 2},
+        {"sk_false_zero_gap", "\"zd_height\":2999999,\"gap\":0,"
+         EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC "\"ok\":true",
+         "MET", "covered_168.0h_hole_max_3600s_gap0_99.41pct", 0},
+        {"sk_matching_hash", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"soak_hash\":\"" EJT_SHA_A "\",\"zd_hash\":\"" EJT_SHA_A "\",\"ok\":true",
+         "MET", "covered_168.0h_hole_max_3600s_gap0_100.00pct", 0},
+        {"sk_one_ahead", "\"zd_height\":2999999,\"gap\":-1," EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"soak_hash\":\"" EJT_SHA_A "\",\"zd_hash\":\"" EJT_SHA_B "\",\"ok\":true",
+         "MET", "covered_168.0h_hole_max_3600s_gap0_99.41pct", 0},
+        {"sk_source", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC
+         "\"source_root_sha3\":\"" EJT_SHA_B "\",\"ok\":true",
+         "NOT_MET", "source_identity_changed_in_1_of_169_identity_samples", 1},
+        {"sk_source_missing", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC "\"ok\":true",
+         "INSUFFICIENT", "source_identity_unknown_in_1_of_169_samples", 2},
+        {"sk_binary", EJT_SOAK_PARITY EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"binary_sha256\":\"" EJT_SHA_B "\",\"ok\":true",
+         "NOT_MET", "binary_identity_changed_in_1_of_169_identity_samples", 1},
+        {"sk_review_missing", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SRC
+         "\"security_posture_ok\":true,\"ok\":true",
+         "INSUFFICIENT", "security_posture_unknown_in_1_of_169_samples", 2},
+        {"sk_posture_missing", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SRC
+         "\"security_review_required\":false,\"ok\":true",
+         "INSUFFICIENT", "security_posture_unknown_in_1_of_169_samples", 2},
+        {"sk_nested_posture", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SRC
+         "\"nested\":{" EJT_SOAK_SEC "\"ok\":true},\"ok\":true",
+         "INSUFFICIENT", "security_posture_unknown_in_1_of_169_samples", 2},
+        {"sk_incomplete_posture", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"verdict_complete\":false,\"ok\":true",
+         "INSUFFICIENT", "security_posture_unknown_in_1_of_169_samples", 2},
+        {"sk_duplicate_posture", EJT_SOAK_PARITY EJT_SOAK_BIN EJT_SOAK_SEC EJT_SOAK_SRC
+         "\"security_posture_ok\":false,\"ok\":true",
+         "INSUFFICIENT", "security_posture_unknown_in_1_of_169_samples", 2},
+    };
+    int failures = 0;
+    TEST("soak: a single adversarial sample refuses an otherwise healthy window") {
+        bool all = true;
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char dir[600], verdict_line[ZCL_JUDGE_REASON_MAX + 64];
+            ejt_path(dir, sizeof(dir), cases[i].name);
+            ASSERT(ejt_adversarial_ledger(dir, cases[i].middle));
+            ASSERT(ejt_soak_judge(dir, 168, EJT_FRESH, false));
+            (void)snprintf(verdict_line, sizeof(verdict_line),
+                           "soak-evidence: VERDICT=%s reason=%s\n",
+                           cases[i].verdict, cases[i].reason);
+            if (!ejt_is(cases[i].verdict, cases[i].rc) ||
+                strcmp(g_res.reason, cases[i].reason) != 0 || !ejt_has(verdict_line)) {
+                printf("%s: expected %s reason=%s, got %s reason=%s\n",
+                       cases[i].name, cases[i].verdict, cases[i].reason,
+                       g_res.verdict, g_res.reason);
+                all = false;
+            } else {
+                printf("%s %s", cases[i].name, verdict_line);
+            }
+        }
+        ASSERT(all);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int ejt_case_soak_window_edges(void)
 {
     int failures = 0;
@@ -744,6 +850,44 @@ static int ejt_case_soak_window_edges(void)
         ASSERT(ejt_soak_judge("/nonexistent/soak", 168, EJT_FRESH, false));
         ASSERT(ejt_is("INSUFFICIENT", 2) &&
                strcmp(g_res.reason, "no_evidence_file") == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool ejt_soak_min_ts(FILE *f, int i, int64_t ts)
+{
+    return ejt_healthy(f, i, INT64_MIN + ts - EJT_SOAK_BASE);
+}
+
+static bool ejt_soak_embedded_nul(FILE *f, int i, int64_t ts)
+{
+    if (i == 169)
+        return fputc(0, f) == 0 && ejt_healthy(f, i, ts);
+    return ejt_healthy(f, i, ts);
+}
+
+static int ejt_case_soak_raw_edges(void)
+{
+    static const struct {
+        const char *name, *reason;
+        int count;
+        ejt_edit edit;
+    } cases[] = {
+        {"sk_age_overflow", "timestamp_difference_out_of_range", 169, ejt_soak_min_ts},
+        {"sk_embedded_nul", "embedded_nul_in_evidence_file", 170, ejt_soak_embedded_nul},
+    };
+    int failures = 0;
+    TEST("soak: overflowing sample age and embedded NUL bytes refuse the ledger") {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char dir[600];
+            ejt_path(dir, sizeof(dir), cases[i].name);
+            ASSERT(ejt_soak_ledger(dir, cases[i].count, cases[i].edit));
+            ASSERT(ejt_soak_judge(dir, 168, EJT_FRESH, true));
+            printf("%s soak-evidence: VERDICT=%s reason=%s\n",
+                   cases[i].name, g_res.verdict, g_res.reason);
+            ASSERT(ejt_is("INSUFFICIENT", 2) && strcmp(g_res.reason, cases[i].reason) == 0);
+        }
         PASS();
     } _test_next:;
     return failures;
@@ -992,7 +1136,9 @@ int test_evidence_judge(void)
     failures += ejt_case_sw_skip_classes();
     failures += ejt_case_soak_verdicts();
     failures += ejt_case_soak_identity_posture();
+    failures += ejt_case_soak_fail_closed();
     failures += ejt_case_soak_window_edges();
+    failures += ejt_case_soak_raw_edges();
     failures += ejt_case_soak_parity();
     (void)test_rm_rf_recursive(g_root);
     if (failures == 0)

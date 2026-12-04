@@ -1,15 +1,17 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: The MVP C6 soak window judge. Reads the hourly evidence ledger
  *          and returns MET, NOT_MET or INSUFFICIENT over the trailing window
- *          anchored at the last sample, with the same report lines and
- *          verdict ladder the soak_evidence.sh judge printed.
+ *          anchored at the last sample, with the soak_evidence.sh report
+ *          format and strict C6 evidence checks.
  *
  * The verdict comes from parsed data only: an empty or short ledger is an
  * explicit INSUFFICIENT, never a pass. Exit: 0 MET, 1 NOT_MET, 2 otherwise. */
 
 #include "native_evidence_judge_util.h"
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "json/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,68 +20,133 @@
 #define SOAK_FILE_MAX ((size_t)1 << 30)
 #define SOAK_SHA_HEX 64
 
+enum soak_hash_status {
+    SOAK_HASH_UNREPORTED,
+    SOAK_HASH_MATCH,
+    SOAK_HASH_MISMATCH,
+    SOAK_HASH_INCOMPLETE,
+};
+
 struct soak_sample {
     int64_t ts;
     bool ok, sec_ok, sec_review, sec_known;
     struct ej_num soak_h, zd_h, gap, nrestarts, aet, rss;
+    enum soak_hash_status hashes;
+    bool source_reported;
     char bin[SOAK_SHA_HEX + 1]; /* "" unknown, else 64 hex digits */
+    char source[SOAK_SHA_HEX + 1];
+};
+
+struct soak_identity {
+    int64_t known, changed;
+    char first[SOAK_SHA_HEX + 1];
 };
 
 struct soak_stats {
     int64_t covered_sec, hole_max, op, ambiguous, soak_null, zd_null;
     int64_t ok_cnt, gap0, gapgt0, review, unknown, sec_gap, eligible;
-    int64_t bin_known, bin_ids, cnt, restart_unknown;
+    int64_t cnt, restart_unknown, wide_gap, hash_mismatch, hash_incomplete;
+    bool source_reported;
+    struct soak_identity bin, source;
     bool have_max_gap, have_nr, have_rss;
     int64_t max_gap, nr_first, nr_last, rss_first, rss_last;
-    char bin_id1[SOAK_SHA_HEX + 1];
 };
 
-static bool soak_hex64(const char *p)
+/* A repeated field is present but cannot supply evidence. */
+static const struct json_value *soak_field(const struct json_value *row, const char *key)
 {
-    for (int i = 0; i < SOAK_SHA_HEX; i++)
-        if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'a' && p[i] <= 'f')))
-            return false;
-    return true;
-}
-
-/* `"binary_sha256":("<64 hex>"|null)`; anything else leaves it unknown. */
-static void soak_parse_bin(const char *line, char *bin)
-{
-    const char *p = line;
-    bin[0] = '\0';
-    while ((p = strstr(p, "\"binary_sha256\":")) != NULL) {
-        p += strlen("\"binary_sha256\":");
-        if (strncmp(p, "null", 4) == 0)
-            return;
-        if (p[0] == '"' && soak_hex64(p + 1) && p[1 + SOAK_SHA_HEX] == '"') {
-            memcpy(bin, p + 1, SOAK_SHA_HEX);
-            bin[SOAK_SHA_HEX] = '\0';
-            return;
-        }
+    static const struct json_value ambiguous = {.type = JSON_NULL};
+    const struct json_value *value = NULL;
+    for (size_t i = 0; i < row->num_children; i++) {
+        if (strcmp(row->keys[i], key) != 0)
+            continue;
+        if (value)
+            return &ambiguous;
+        value = &row->children[i];
     }
+    return value;
 }
 
-static bool soak_parse_line(char *line, struct soak_sample *s)
+static struct ej_num soak_num(const struct json_value *row, const char *key)
 {
-    struct ej_num ts = ej_field_num(line, "ts", true);
+    const struct json_value *v = soak_field(row, key);
+    if (v && v->type == JSON_INT)
+        return (struct ej_num){EJ_NUM, v->val.i};
+    return (struct ej_num){EJ_MISSING, 0};
+}
+
+static void soak_read_identity(const struct json_value *v, char *id)
+{
+    const char *hex = json_get_str(v);
+    uint8_t bytes[SOAK_SHA_HEX / 2];
+    if (zcl_hex_decode_lower(hex, bytes, sizeof(bytes)))
+        memcpy(id, hex, SOAK_SHA_HEX + 1);
+}
+
+static enum soak_hash_status soak_read_hashes(const struct json_value *row,
+                                             const struct soak_sample *s)
+{
+    const struct json_value *ours = soak_field(row, "soak_hash");
+    const struct json_value *oracle = soak_field(row, "zd_hash");
+    if (!ours && !oracle)
+        return SOAK_HASH_UNREPORTED;
+    if (s->soak_h.kind != EJ_NUM || s->zd_h.kind != EJ_NUM)
+        return SOAK_HASH_INCOMPLETE;
+    const char *ours_hex = json_get_str(ours);
+    const char *oracle_hex = json_get_str(oracle);
+    uint8_t ours_bytes[SOAK_SHA_HEX / 2], oracle_bytes[SOAK_SHA_HEX / 2];
+    if (!zcl_hex_decode(ours_hex, ours_bytes, sizeof(ours_bytes)) ||
+        !zcl_hex_decode(oracle_hex, oracle_bytes, sizeof(oracle_bytes)))
+        return SOAK_HASH_INCOMPLETE;
+    if (s->soak_h.n != s->zd_h.n)
+        return SOAK_HASH_UNREPORTED;
+    return memcmp(ours_bytes, oracle_bytes, sizeof(ours_bytes)) == 0
+        ? SOAK_HASH_MATCH : SOAK_HASH_MISMATCH;
+}
+
+static void soak_read_posture(const struct json_value *row, struct soak_sample *s)
+{
+    const struct json_value *ok = soak_field(row, "security_posture_ok");
+    const struct json_value *review = soak_field(row, "security_review_required");
+    const struct json_value *complete = soak_field(row, "verdict_complete");
+    s->sec_review = json_get_bool(review);
+    s->sec_known = ok && ok->type == JSON_BOOL && review && review->type == JSON_BOOL &&
+                   (!complete || json_get_bool(complete));
+    s->sec_ok = s->sec_known && json_get_bool(ok);
+}
+
+static void soak_read_row(const struct json_value *row, struct soak_sample *s)
+{
+    s->ok = json_get_bool(soak_field(row, "ok"));
+    soak_read_posture(row, s);
+    s->soak_h = soak_num(row, "soak_height");
+    s->zd_h = soak_num(row, "zd_height");
+    s->gap = soak_num(row, "gap");
+    s->nrestarts = soak_num(row, "nrestarts");
+    s->aet = soak_num(row, "active_enter_ts");
+    s->rss = soak_num(row, "rss_kb");
+    s->hashes = soak_read_hashes(row, s);
+    soak_read_identity(soak_field(row, "binary_sha256"), s->bin);
+    const struct json_value *source = soak_field(row, "source_root_sha3");
+    s->source_reported = source != NULL;
+    soak_read_identity(source, s->source);
+}
+
+static bool soak_parse_line(const char *line, struct soak_sample *s)
+{
+    struct json_value row = {0};
+    bool object = json_read(&row, line, strlen(line)) && row.type == JSON_OBJ;
+    struct ej_num ts = object ? soak_num(&row, "ts") : (struct ej_num){EJ_MISSING, 0};
+    *s = (struct soak_sample){0};
+    if (ts.kind == EJ_NUM)
+        soak_read_row(&row, s);
+    else
+        /* Keep timestamped bad rows in the window as unknown evidence. */
+        ts = ej_field_num(line, "ts", false);
+    json_free(&row);
     if (ts.kind != EJ_NUM)
         return false;
     s->ts = ts.n;
-    s->ok = strstr(line, "\"ok\":true") != NULL;
-    s->sec_ok = strstr(line, "\"security_posture_ok\":true") != NULL;
-    s->sec_review = strstr(line, "\"security_review_required\":true") != NULL;
-    s->sec_known =
-        (strstr(line, "\"security_review_required\":true") ||
-         strstr(line, "\"security_review_required\":false")) &&
-        (strstr(line, "\"security_posture_ok\":true") ||
-         strstr(line, "\"security_posture_ok\":false"));
-    s->soak_h = ej_field_num(line, "soak_height", true);
-    s->zd_h = ej_field_num(line, "zd_height", true);
-    s->gap = ej_field_num(line, "gap", true);
-    s->nrestarts = ej_field_num(line, "nrestarts", true);
-    s->aet = ej_field_num(line, "active_enter_ts", true);
-    s->rss = ej_field_num(line, "rss_kb", true);
-    soak_parse_bin(line, s->bin);
     return true;
 }
 
@@ -172,47 +239,85 @@ static void soak_scan_gap(const struct soak_sample *s, struct soak_stats *st)
     if (!s->ok || s->gap.kind != EJ_NUM)
         return;
     st->ok_cnt++;
-    st->gap0 += s->gap.n == 0;
+    st->gap0 += s->gap.n == 0 && s->soak_h.kind == EJ_NUM &&
+                s->zd_h.kind == EJ_NUM && s->soak_h.n == s->zd_h.n;
     st->gapgt0 += s->gap.n > 0;
     if (!st->have_max_gap || s->gap.n > st->max_gap)
         st->max_gap = s->gap.n;
     st->have_max_gap = true;
 }
 
+static bool soak_gap_exceeds_limit(const struct soak_sample *s)
+{
+    if (s->gap.kind == EJ_NUM && (s->gap.n < -1 || s->gap.n > 1))
+        return true;
+    if (s->soak_h.kind != EJ_NUM || s->zd_h.kind != EJ_NUM)
+        return false;
+    int64_t a = s->soak_h.n, b = s->zd_h.n;
+    /* Subtract the smaller height in unsigned arithmetic to avoid overflow. */
+    uint64_t distance = a < b ? (uint64_t)b - (uint64_t)a : (uint64_t)a - (uint64_t)b;
+    return distance > 1;
+}
+
+static void soak_scan_identity(const char *id, struct soak_identity *identity)
+{
+    if (!id[0])
+        return;
+    identity->known++;
+    if (!identity->first[0])
+        memcpy(identity->first, id, sizeof(identity->first));
+    else if (strcmp(id, identity->first) != 0)
+        identity->changed++;
+}
+
 static void soak_scan_one(const struct soak_sample *s, struct soak_stats *st)
 {
     soak_scan_posture(s, st);
     soak_scan_gap(s, st);
+    st->wide_gap += soak_gap_exceeds_limit(s);
+    st->hash_mismatch += s->hashes == SOAK_HASH_MISMATCH;
+    st->hash_incomplete += s->hashes == SOAK_HASH_INCOMPLETE;
+    st->source_reported |= s->source_reported;
+    soak_scan_identity(s->bin, &st->bin);
+    soak_scan_identity(s->source, &st->source);
     if (s->rss.kind == EJ_NUM) {
         if (!st->have_rss)
             st->rss_first = s->rss.n;
         st->have_rss = true;
         st->rss_last = s->rss.n;
     }
-    if (s->bin[0]) {
-        st->bin_known++;
-        if (!st->bin_id1[0])
-            memcpy(st->bin_id1, s->bin, sizeof(st->bin_id1));
-        else if (strcmp(s->bin, st->bin_id1) != 0)
-            st->bin_ids++;
-    }
 }
 
-static void soak_scan(const struct soak_sample *s, size_t i0, size_t n,
+static bool soak_timestamp_delta(int64_t later, int64_t earlier, int64_t *delta)
+{
+    if (earlier < 0 && later > INT64_MAX + earlier)
+        return false;
+    if (earlier > 0 && later < INT64_MIN + earlier)
+        return false;
+    *delta = later - earlier;
+    return true;
+}
+
+static bool soak_scan(const struct soak_sample *s, size_t i0, size_t n,
                       struct soak_stats *st)
 {
     int64_t prev_nr = 0, prev_aet = 0;
     bool have_prev_nr = false, have_prev_aet = false;
     memset(st, 0, sizeof(*st));
     st->cnt = (int64_t)(n - i0);
-    st->covered_sec = s[n - 1].ts - s[i0].ts;
+    if (!soak_timestamp_delta(s[n - 1].ts, s[i0].ts, &st->covered_sec))
+        return false;
     for (size_t i = i0; i < n; i++) {
-        if (i > i0 && s[i].ts - s[i - 1].ts > st->hole_max)
-            st->hole_max = s[i].ts - s[i - 1].ts;
+        int64_t hole = 0;
+        if (i > i0 && !soak_timestamp_delta(s[i].ts, s[i - 1].ts, &hole))
+            return false;
+        if (hole > st->hole_max)
+            st->hole_max = hole;
         soak_scan_one(&s[i], st);
         soak_scan_restarts(s, i, st, &prev_nr, &prev_aet, &have_prev_nr,
                            &have_prev_aet);
     }
+    return true;
 }
 
 /* First window sample: the first at or after the cutoff before the last. */
@@ -257,28 +362,37 @@ static void soak_ladder_liveness(const struct soak_stats *st,
     else if (gap0_pct < ZCL_SOAK_GAP0_MIN_PCT)
         ej_verdictf(out, "NOT_MET", "gap_nonzero_in_%lld_of_%lld_ok_samples",
                  (long long)(st->ok_cnt - st->gap0), (long long)st->ok_cnt);
-    else
-        out->verdict[0] = '\0';
 }
 
-static void soak_ladder(const struct soak_stats *st, int64_t window_hours,
-                        struct zcl_judge_result *out, double gap0_pct)
+static void soak_ladder_window(const struct soak_stats *st, int64_t window_hours,
+                               struct zcl_judge_result *out)
 {
     int64_t cnt = st->cnt, need = window_hours * 3600;
     if (cnt < 2)
         ej_verdictf(out, "INSUFFICIENT", "too_few_samples");
-    else if (st->covered_sec + ZCL_SOAK_WINDOW_SLACK_SEC < need)
+    else if (st->covered_sec < need - ZCL_SOAK_WINDOW_SLACK_SEC)
         ej_verdictf(out, "INSUFFICIENT", "window_short_%llds_lt_%llds_slack%ds",
                  (long long)st->covered_sec, (long long)need,
                  ZCL_SOAK_WINDOW_SLACK_SEC);
-    else if (st->bin_ids > 0)
+    else if (st->bin.changed > 0)
         ej_verdictf(out, "NOT_MET",
                  "binary_identity_changed_in_%lld_of_%lld_identity_samples",
-                 (long long)st->bin_ids, (long long)st->bin_known);
-    else
-        soak_ladder_liveness(st, out, gap0_pct);
-    if (out->verdict[0])
-        return;
+                 (long long)st->bin.changed, (long long)st->bin.known);
+    else if (st->source.changed > 0)
+        ej_verdictf(out, "NOT_MET", "source_identity_changed_in_%lld_of_%lld_identity_samples",
+                 (long long)st->source.changed, (long long)st->source.known);
+    else if (st->wide_gap > 0)
+        ej_verdictf(out, "NOT_MET", "absolute_gap_gt_1_in_%lld_of_%lld_samples",
+                 (long long)st->wide_gap, (long long)cnt);
+    else if (st->hash_mismatch > 0)
+        ej_verdictf(out, "NOT_MET", "equal_height_hash_mismatch_in_%lld_of_%lld_samples",
+                 (long long)st->hash_mismatch, (long long)cnt);
+}
+
+static void soak_ladder_evidence(const struct soak_stats *st,
+                                 struct zcl_judge_result *out, double gap0_pct)
+{
+    int64_t cnt = st->cnt;
     if (st->unknown > 0)
         ej_verdictf(out, "INSUFFICIENT", "security_posture_unknown_in_%lld_of_%lld_samples",
                  (long long)st->unknown, (long long)cnt);
@@ -288,9 +402,15 @@ static void soak_ladder(const struct soak_stats *st, int64_t window_hours,
     else if (st->restart_unknown > 0)
         ej_verdictf(out, "INSUFFICIENT", "restart_evidence_unknown_in_%lld_of_%lld_samples",
                     (long long)st->restart_unknown, (long long)cnt);
-    else if (st->bin_known != cnt)
+    else if (st->bin.known != cnt)
         ej_verdictf(out, "INSUFFICIENT", "binary_identity_unknown_in_%lld_of_%lld_samples",
-                 (long long)(cnt - st->bin_known), (long long)cnt);
+                 (long long)(cnt - st->bin.known), (long long)cnt);
+    else if (st->source_reported && st->source.known != cnt)
+        ej_verdictf(out, "INSUFFICIENT", "source_identity_unknown_in_%lld_of_%lld_samples",
+                 (long long)(cnt - st->source.known), (long long)cnt);
+    else if (st->hash_incomplete > 0)
+        ej_verdictf(out, "INSUFFICIENT", "block_hash_evidence_incomplete_in_%lld_of_%lld_samples",
+                 (long long)st->hash_incomplete, (long long)cnt);
     else
         ej_verdictf(out, "MET", "covered_%.1fh_hole_max_%llds_gap0_%.2fpct",
                  (double)st->covered_sec / 3600.0, (long long)st->hole_max,
@@ -299,18 +419,17 @@ static void soak_ladder(const struct soak_stats *st, int64_t window_hours,
 
 static void soak_render(const struct soak_stats *st, const struct soak_sample *s,
                         size_t n, size_t i0, size_t file_n, int64_t malformed,
-                        const struct zcl_soak_judge_opts *o, int64_t now,
+                        const struct zcl_soak_judge_opts *o,
                         struct zcl_judge_result *out)
 {
     int64_t last = s[n - 1].ts;
     out->covered_hours = (double)st->covered_sec / 3600.0;
-    out->newest_age_sec = now - last;
     ej_cat(out, "soak-evidence: judge window_hours=%lld file=%s file_samples=%zu window_samples=%lld malformed=%lld\n",
            (long long)o->window_hours, o->file, file_n, (long long)st->cnt,
            (long long)malformed);
     ej_cat(out, "soak-evidence: window_covered_hours=%.3f window_covered_sec=%lld first_ts=%lld last_ts=%lld last_sample_age_sec=%lld allow_stale=%d\n",
            (double)st->covered_sec / 3600.0, (long long)st->covered_sec,
-           (long long)s[i0].ts, (long long)last, (long long)(now - last),
+           (long long)s[i0].ts, (long long)last, (long long)out->newest_age_sec,
            o->allow_stale ? 1 : 0);
     ej_cat(out, "soak-evidence: max_sampling_hole_sec=%lld hole_threshold_sec=%d\n",
            (long long)st->hole_max, ZCL_SOAK_HOLE_THRESHOLD_SEC);
@@ -340,8 +459,8 @@ static void soak_render_counts(const struct soak_stats *st,
            (long long)st->unknown, (long long)st->sec_gap);
     ej_cat(out, "soak-evidence: rss_first_kb=%s rss_last_kb=%s\n", rss_first, rss_last);
     ej_cat(out, "soak-evidence: binary_identity_samples=%lld/%lld distinct_beyond_first=%lld identity=%s\n",
-           (long long)st->bin_known, (long long)st->cnt, (long long)st->bin_ids,
-           st->bin_id1[0] ? st->bin_id1 : "null");
+           (long long)st->bin.known, (long long)st->cnt, (long long)st->bin.changed,
+           st->bin.first[0] ? st->bin.first : "null");
 }
 
 /* Keep the observed history in ledger order, including samples exactly at now. */
@@ -376,15 +495,24 @@ static bool soak_judge_samples(const struct zcl_soak_judge_opts *o,
         return true;
     }
     i0 = soak_window_start(s, n, o->window_hours);
-    soak_scan(s, i0, n, &st);
+    if (!soak_timestamp_delta(now, s[n - 1].ts, &out->newest_age_sec) ||
+        !soak_scan(s, i0, n, &st)) {
+        ej_verdictf(out, "INSUFFICIENT", "timestamp_difference_out_of_range");
+        ej_finish(out, "soak-evidence");
+        return true;
+    }
     gap0_pct = st.ok_cnt > 0 ? 100.0 * (double)st.gap0 / (double)st.ok_cnt : 0.0;
-    soak_render(&st, s, n, i0, file_n, malformed, o, now, out);
+    soak_render(&st, s, n, i0, file_n, malformed, o, out);
     soak_render_counts(&st, out, gap0_pct);
-    soak_ladder(&st, o->window_hours, out, gap0_pct);
+    soak_ladder_window(&st, o->window_hours, out);
+    if (!out->verdict[0])
+        soak_ladder_liveness(&st, out, gap0_pct);
+    if (!out->verdict[0])
+        soak_ladder_evidence(&st, out, gap0_pct);
     if (strcmp(out->verdict, "MET") == 0 && !o->allow_stale &&
-        now - s[n - 1].ts > ZCL_SOAK_HOLE_THRESHOLD_SEC)
+        out->newest_age_sec > ZCL_SOAK_HOLE_THRESHOLD_SEC)
         ej_verdictf(out, "INSUFFICIENT", "stale_evidence_age_%llds",
-                 (long long)(now - s[n - 1].ts));
+                 (long long)out->newest_age_sec);
     ej_finish(out, "soak-evidence");
     return true;
 }
@@ -402,16 +530,18 @@ bool zcl_soak_judge(const struct zcl_soak_judge_opts *opts,
         return false;
     memset(out, 0, sizeof(*out));
     buf = ej_slurp(opts->file, SOAK_FILE_MAX, &len);
-    if (!buf) {
+    if (!buf || memchr(buf, '\0', len)) {
         ej_cat(out, "soak-evidence: judge window_hours=%lld file=%s file_samples=0\n",
                (long long)opts->window_hours, opts->file);
-        ej_verdictf(out, "INSUFFICIENT", "no_evidence_file");
+        ej_verdictf(out, "INSUFFICIENT", buf ? "embedded_nul_in_evidence_file" :
+                    "no_evidence_file");
         ej_finish(out, "soak-evidence");
-        return true;
+        ok = true;
+    } else {
+        samples = soak_parse(buf, &n, &malformed);
+        ok = samples != NULL && soak_judge_samples(opts, samples, n, malformed, out);
+        free(samples);
     }
-    samples = soak_parse(buf, &n, &malformed);
-    ok = samples != NULL && soak_judge_samples(opts, samples, n, malformed, out);
-    free(samples);
     free(buf);
     return ok;
 }
