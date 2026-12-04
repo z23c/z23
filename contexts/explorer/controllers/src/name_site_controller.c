@@ -430,7 +430,7 @@ static size_t name_serve_gateway(const char *name, const char *target,
         LOG_WARN("name.gateway", "result alloc failed for '%s'", name);
         return name_gateway_view_unavailable(name, target,
             "GATEWAY_NO_MEMORY",
-            "This node could not allocate a relay buffer for that page.",
+            "There is not enough memory to load this page. Try again shortly or use the direct link below.",
             "503 Service Unavailable", resp, max);
     }
 
@@ -455,7 +455,7 @@ static size_t name_serve_gateway(const char *name, const char *target,
      * writing a truncated, length-lying response. */
     if (out == 0)
         return name_gateway_view_unavailable(name, target, "GATEWAY_TOO_LARGE",
-            "The relayed page did not fit this node's response buffer.",
+            "This page is too large to show here. Use the direct link below to open it.",
             "502 Bad Gateway", resp, max);
     return out;
 }

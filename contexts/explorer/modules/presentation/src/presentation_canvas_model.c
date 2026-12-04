@@ -22,7 +22,7 @@ bool zcl_present_window_canvas_from_model_v1(
     if (!model || !canvas || model->kind != ZCL_PRESENT_MODEL_CANVAS ||
         !zcl_present_model_validate_v1(model, error, error_cap))
         return canvas_model_error(error, error_cap,
-                                  "presentation canvas model is invalid");
+                                  "This chart could not be displayed. Close this window and try opening it again.");
     *canvas = (struct zcl_present_window_canvas_v1){
         .struct_size = sizeof(*canvas),
         .abi_version = ZCL_PRESENT_ABI_V1,

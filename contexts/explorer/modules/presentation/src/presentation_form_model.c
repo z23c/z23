@@ -23,7 +23,7 @@ bool zcl_present_window_form_from_model_v1(
          model->kind != ZCL_PRESENT_MODEL_INPUT_FORM) ||
         !zcl_present_model_validate_v1(model, error, error_cap))
         return form_model_error(error, error_cap,
-                                "presentation form model is invalid");
+                                "This form could not be displayed. Close this window and try opening it again.");
     *form = (struct zcl_present_window_form_v1){
         .struct_size = sizeof(*form),
         .abi_version = ZCL_PRESENT_ABI_V1,
