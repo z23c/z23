@@ -75,7 +75,7 @@ bool boot_header_probe_start(void *ctx)
         struct zcl_result hpr = header_probe_init(&cfg, svc->state, svc->params);
         if (!hpr.ok) {
             fprintf(stderr,  // obs-ok:header-probe-init-fail
-                    "[header-probe] init failed: %s\n", hpr.message);
+                    "[header-probe] Could not set up the sync progress check: %s\n", hpr.message);
             return false;
         }
     }
@@ -99,12 +99,12 @@ bool boot_header_probe_start(void *ctx)
     }
     header_probe_poll_register();
     if (header_probe_poll_is_registered()) {
-        printf("[header-probe] poll Job registered with net supervisor\n");
+        printf("[header-probe] Automatic sync progress checks are ready\n");
         return true;
     }
     fprintf(stderr,  // obs-ok:header-probe-poll-fallback
-            "[header-probe] WARN poll Job register failed; "
-            "header_probe RPC + state introspection still available\n");
+            "[header-probe] WARNING: Automatic sync progress checks could not start; "
+            "you can still check manually with header_probe RPC\n");
     return true;  /* non-fatal — manual native diagnostics still work */
 }
 
@@ -180,12 +180,12 @@ bool boot_gap_fill_start(void *ctx)
     disk_block_io_set_have_data_hook(boot_gap_fill_have_data_kick, NULL);
     struct zcl_result gr = gap_fill_start(svc->state, msg_get_download_mgr());
     if (gr.ok) {
-        printf("[gap-fill] background gap-fill service started\n");
+        printf("[gap-fill] Checking for missing block data in the background\n");
         return true;
     }
     gap_fill_set_dispatch_wake(NULL, NULL);
     disk_block_io_set_have_data_hook(NULL, NULL);
-    fprintf(stderr, "WARNING: gap_fill_start failed: %s:%d code=%d %s\n",
+    fprintf(stderr, "WARNING: Could not start downloading missing block data: %s:%d code=%d %s\n",
             gr.source_file, gr.source_line, gr.code, gr.message);
     return false;
 }

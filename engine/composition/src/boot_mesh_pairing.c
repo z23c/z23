@@ -344,7 +344,7 @@ static bool mesh_pair_held_delegation(const uint8_t remote_static[32],
                                   sizeof(*collect.held),
                               "mesh_pairing.delegations");
     if (!collect.held) {
-        LOG_ERROR("net.mesh_pairing", "delegation snapshot alloc failed");
+        LOG_ERROR("net.mesh_pairing", "Not enough memory to check pairing permissions; close unused applications and try again");
         return false;
     }
     collect.held_max = VCS_ZCODE_DHT_SERVICE_MAX_CHAIN_DELEGATIONS;

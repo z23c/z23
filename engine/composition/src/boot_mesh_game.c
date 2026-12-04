@@ -522,12 +522,12 @@ bool boot_mesh_game_register_service(void)
 void boot_mesh_game_wire(struct boot_svc_ctx *svc)
 {
     if (g_game_svc) {
-        LOG_ERROR(GAME_TAG, "wire: already wired");
+        LOG_ERROR(GAME_TAG, "Game connections are already set up; skipping duplicate setup");
         return;
     }
     g_game_svc = svc;
     if (!boot_mesh_game_register_service())
-        LOG_ERROR(GAME_TAG, "game stream service refused");
+        LOG_ERROR(GAME_TAG, "Could not enable game connections; check earlier log messages for details");
 }
 
 void boot_mesh_game_shutdown(void)
