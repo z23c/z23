@@ -37,6 +37,8 @@
 #include "vcs/package_attest.h"
 #include "vcs/package_attest_transport.h"
 #include "vcs/package_store.h"
+#include "slhdsa/slhdsa.h"
+#include "base/cleanse.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -817,12 +819,102 @@ static int t_admitting_is_not_accepting(void)
     return failures;
 }
 
+static bool zat_pq_random(void *ctx, uint8_t *out, size_t len)
+{
+    uint8_t *seed = ctx;
+    for (size_t i = 0; i < len; ++i) out[i] = (*seed)++;
+    return true;
+}
+
+static int zat_pq_checks(void)
+{
+    int failures = 0;
+    uint8_t sk[96], seed = 1;
+    struct vcs_attest_transport_pq v = {0}, decoded = {0};
+    uint8_t wire[VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES], pin[48];
+    size_t n = 0;
+    bool generated = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, zat_pq_random,
+        &seed, v.sender_pk, 48, sk, 96) == ZCL_SLHDSA_OK;
+    ZAT_CHECK("PQ keygen", generated);
+    if (!generated) { memory_cleanse(sk, sizeof sk); return failures + 1; }
+    memset(v.attest_root, 1, 32);
+    memset(v.package_root, 2, 32);
+    memset(v.carrier_root, 3, 32);
+    memset(v.relay_pk, 4, 48);
+    memcpy(v.peer_label, "relay-1.example", 15);
+    v.sent_at_unix = UINT64_MAX;
+    v.hop_count = 16;
+    v.transport_flags = UINT32_MAX;
+    memcpy(pin, v.sender_pk, 48);
+    bool signed_ok = vcs_attest_transport_pq_sign(&v, sk, wire, sizeof wire, &n);
+    ZAT_CHECK("PQ sign and pinned roundtrip", signed_ok && n == sizeof wire &&
+        vcs_attest_transport_pq_verify(wire, n, pin, &decoded) &&
+        memcmp(v.attest_root, decoded.attest_root, 32) == 0 &&
+        memcmp(v.package_root, decoded.package_root, 32) == 0 &&
+        memcmp(v.carrier_root, decoded.carrier_root, 32) == 0 &&
+        memcmp(v.sender_pk, decoded.sender_pk, 48) == 0 &&
+        memcmp(v.relay_pk, decoded.relay_pk, 48) == 0 &&
+        memcmp(v.peer_label, decoded.peer_label, 64) == 0 &&
+        v.sent_at_unix == decoded.sent_at_unix &&
+        v.hop_count == decoded.hop_count &&
+        v.transport_flags == decoded.transport_flags);
+    uint8_t peer[48]; char label[64];
+    memcpy(peer, v.relay_pk, 48); memcpy(label, v.peer_label, 64);
+    ZAT_CHECK("PQ relay match", vcs_attest_transport_pq_matches_peer(&v, peer, label));
+    peer[0] ^= 1;
+    ZAT_CHECK("PQ relay mismatch", !vcs_attest_transport_pq_matches_peer(&v, peer, label));
+    pin[0] ^= 1;
+    ZAT_CHECK("PQ wrong pin", !vcs_attest_transport_pq_verify(wire, n, pin, &decoded));
+    const size_t offsets[] = {0, 32, 64, 96, 144, 192, 200, 204, 208, 272, 16495};
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        wire[offsets[i]] ^= 1;
+        ZAT_CHECK("PQ every field and signature bound",
+            !vcs_attest_transport_pq_verify(wire, n, NULL, &decoded));
+        wire[offsets[i]] ^= 1;
+    }
+    ZAT_CHECK("PQ truncated", !vcs_attest_transport_pq_verify(wire, n - 1, NULL, &decoded));
+    v.hop_count = 17;
+    ZAT_CHECK("PQ hop bound", !vcs_attest_transport_pq_sign(&v, sk, wire, sizeof wire, &n));
+    v.hop_count = 0;
+    v.peer_label[0] = 'A';
+    ZAT_CHECK("PQ uppercase label", !vcs_attest_transport_pq_sign(&v, sk, wire, sizeof wire, &n));
+    v.peer_label[0] = 'r'; v.peer_label[63] = 'x';
+    ZAT_CHECK("PQ label padding", !vcs_attest_transport_pq_sign(&v, sk, wire, sizeof wire, &n));
+    v.peer_label[63] = 0;
+    union { struct vcs_attest_transport_pq value; size_t length;
+        uint8_t bytes[VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES + 512]; } alias = {0};
+    alias.value = v;
+    ZAT_CHECK("PQ input/output alias", !vcs_attest_transport_pq_sign(
+        &alias.value, sk, alias.bytes, sizeof alias.bytes, &n));
+    ZAT_CHECK("PQ full capacity alias", !vcs_attest_transport_pq_sign(
+        &alias.value, sk, alias.bytes + 1, sizeof alias.bytes - 1, &n));
+    ZAT_CHECK("PQ length/output alias", !vcs_attest_transport_pq_sign(
+        &v, sk, alias.bytes, sizeof alias.bytes, &alias.length));
+    ZAT_CHECK("PQ capacity tail overlaps length", !vcs_attest_transport_pq_sign(
+        &v, sk, alias.bytes, sizeof alias.bytes,
+        (size_t *)(void *)(alias.bytes + sizeof wire + 16)));
+    ZAT_CHECK("PQ key/output alias", !vcs_attest_transport_pq_sign(
+        &v, alias.bytes, alias.bytes, sizeof alias.bytes, &n));
+    ZAT_CHECK("PQ input/key alias", !vcs_attest_transport_pq_sign(
+        &alias.value, alias.bytes, wire, sizeof wire, &n));
+    ZAT_CHECK("PQ verify alias", !vcs_attest_transport_pq_verify(
+        alias.bytes, sizeof wire, NULL, &alias.value));
+    ZAT_CHECK("PQ wrap", !vcs_attest_transport_pq_sign(&v, sk,
+        (uint8_t *)(uintptr_t)(UINTPTR_MAX - 8u), sizeof wire, &n));
+    ZAT_CHECK("PQ capacity", !vcs_attest_transport_pq_sign(&v, sk, wire, 1, &n));
+    ZAT_CHECK("PQ null", !vcs_attest_transport_pq_sign(NULL, sk, wire, sizeof wire, &n));
+    sk[95] ^= 1;
+    ZAT_CHECK("PQ inconsistent key self verify", !vcs_attest_transport_pq_sign(&v, sk, wire, sizeof wire, &n));
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
 int test_zcode_attest_transport(void)
 {
     printf("\n=== zcode_attest_transport: attestations over the blob swarm "
            "===\n");
     int failures = 0;
     failures += t_root();
+    failures += zat_pq_checks();
     failures += t_offer_admit();
     failures += t_linked_offer();
     failures += t_binding();

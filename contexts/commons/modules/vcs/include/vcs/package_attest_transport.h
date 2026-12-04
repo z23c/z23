@@ -206,4 +206,29 @@ enum vcs_package_attest_transport_result vcs_package_attest_transport_admit(
     const uint8_t transport_root[32], const uint8_t *expect_package_root,
     struct vcs_package_attest_transport_outcome *out);
 
+/* Fixed wire: roots, keys, le64 time, le32 hops/flags, label, signature.
+ * All supplied regions must be pairwise disjoint and addressable; signing
+ * validates the full output capacity. Failures leave outputs untouched.
+ * Verify accepts an optional 48-byte sender pin, checked before cryptography.
+ * Freshness and relay authorization remain caller policy. */
+#define VCS_ATTEST_TRANSPORT_PQ_PAYLOAD_BYTES 272u
+#define VCS_ATTEST_TRANSPORT_PQ_SIGNATURE_BYTES 16224u
+#define VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES 16496u
+struct vcs_attest_transport_pq {
+    uint8_t attest_root[32], package_root[32], carrier_root[32];
+    uint8_t sender_pk[48], relay_pk[48];
+    uint64_t sent_at_unix;
+    uint32_t hop_count, transport_flags;
+    char peer_label[64];
+};
+[[nodiscard]] bool vcs_attest_transport_pq_sign(
+    const struct vcs_attest_transport_pq *value, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_attest_transport_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t *sender_pin,
+    struct vcs_attest_transport_pq *out);
+[[nodiscard]] bool vcs_attest_transport_pq_matches_peer(
+    const struct vcs_attest_transport_pq *value, const uint8_t peer_pk[48],
+    const char peer_label[64]);
+
 #endif /* ZCL_VCS_PACKAGE_ATTEST_TRANSPORT_H */

@@ -446,3 +446,127 @@ enum vcs_package_attest_transport_result vcs_package_attest_transport_admit(
     return att_done(out, att_admit_inner(store, zcode_dir, transport_root,
                                          expect_package_root, out));
 }
+
+/* Independent HASH_PQ_ONLY transport envelope; legacy APIs above unchanged. */
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+
+#define ATT_PQ_DOMAIN "z23.commons.attest_transport.pq.v1"
+struct att_pq_region { const void *ptr; size_t len; };
+
+static bool att_pq_regions(const struct att_pq_region *r, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)r[i].ptr;
+        if (!a || r[i].len > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)r[j].ptr;
+            if (a < b + r[j].len && b < a + r[i].len) return false;
+        }
+    }
+    return true;
+}
+
+static bool att_pq_label(const char label[64])
+{
+    bool ended = false;
+    if (!label[0]) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        unsigned char c = (unsigned char)label[i];
+        if (!c) { ended = true; continue; }
+        if (ended) return false;
+        if (c >= 'a' && c <= 'z') continue;
+        if (c >= '0' && c <= '9') continue;
+        if (c != '.' && c != '_' && c != '-') return false;
+    }
+    return ended;
+}
+
+static void att_pq_encode(const struct vcs_attest_transport_pq *v, uint8_t *w)
+{
+    memcpy(w, v->attest_root, 32);
+    memcpy(w + 32, v->package_root, 32);
+    memcpy(w + 64, v->carrier_root, 32);
+    memcpy(w + 96, v->sender_pk, 48);
+    memcpy(w + 144, v->relay_pk, 48);
+    zcl_write_u64_le(w + 192, v->sent_at_unix);
+    zcl_write_u32_le(w + 200, v->hop_count);
+    zcl_write_u32_le(w + 204, v->transport_flags);
+    memcpy(w + 208, v->peer_label, 64);
+}
+
+static void att_pq_decode(const uint8_t *w, struct vcs_attest_transport_pq *v)
+{
+    memcpy(v->attest_root, w, 32);
+    memcpy(v->package_root, w + 32, 32);
+    memcpy(v->carrier_root, w + 64, 32);
+    memcpy(v->sender_pk, w + 96, 48);
+    memcpy(v->relay_pk, w + 144, 48);
+    v->sent_at_unix = zcl_read_u64_le(w + 192);
+    v->hop_count = zcl_read_u32_le(w + 200);
+    v->transport_flags = zcl_read_u32_le(w + 204);
+    memcpy(v->peer_label, w + 208, 64);
+}
+
+bool vcs_attest_transport_pq_sign(const struct vcs_attest_transport_pq *v,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct att_pq_region r[] = {
+        {v, sizeof(*v)}, {sk, 96}, {out, out_cap}, {out_len, sizeof(*out_len)}};
+    if (!att_pq_regions(r, 4) || out_cap < VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES)
+        LOG_RETURN(false, ATT_LOG, "PQ signing regions invalid");
+    if (v->hop_count > 16u || !att_pq_label(v->peer_label))
+        LOG_RETURN(false, ATT_LOG, "PQ signing metadata invalid");
+    uint8_t scratch[VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES];
+    att_pq_encode(v, scratch);
+    size_t n = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ATT_PQ_DOMAIN, scratch, VCS_ATTEST_TRANSPORT_PQ_PAYLOAD_BYTES,
+        sk, 96, scratch + 272, VCS_ATTEST_TRANSPORT_PQ_SIGNATURE_BYTES, &n);
+    if (ok) ok = n == VCS_ATTEST_TRANSPORT_PQ_SIGNATURE_BYTES &&
+        zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S, ATT_PQ_DOMAIN,
+            scratch, 272, v->sender_pk, 48, scratch + 272, n);
+    if (ok) {
+        memcpy(out, scratch, sizeof scratch);
+        *out_len = sizeof scratch;
+    }
+    memory_cleanse(scratch, sizeof scratch);
+    if (!ok) LOG_RETURN(false, ATT_LOG, "PQ signature self verification failed");
+    return true;
+}
+
+bool vcs_attest_transport_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t *sender_pin, struct vcs_attest_transport_pq *out)
+{
+    const struct att_pq_region r[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {sender_pin, 48}};
+    if (!att_pq_regions(r, sender_pin ? 3 : 2) ||
+        wire_len != VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES)
+        LOG_RETURN(false, ATT_LOG, "PQ verification regions invalid");
+    struct vcs_attest_transport_pq v = {0};
+    att_pq_decode(wire, &v);
+    if (v.hop_count > 16u || !att_pq_label(v.peer_label))
+        LOG_RETURN(false, ATT_LOG, "PQ verification metadata invalid");
+    if (sender_pin && memcmp(sender_pin, v.sender_pk, 48) != 0)
+        LOG_RETURN(false, ATT_LOG, "PQ sender pin mismatch");
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S, ATT_PQ_DOMAIN,
+            wire, 272, v.sender_pk, 48, wire + 272, 16224))
+        LOG_RETURN(false, ATT_LOG, "PQ transport signature invalid");
+    *out = v;
+    return true;
+}
+
+bool vcs_attest_transport_pq_matches_peer(const struct vcs_attest_transport_pq *v,
+    const uint8_t peer_pk[48], const char peer_label[64])
+{
+    const struct att_pq_region r[] = {
+        {v, sizeof(*v)}, {peer_pk, 48}, {peer_label, 64}};
+    if (!att_pq_regions(r, 3))
+        LOG_RETURN(false, ATT_LOG, "PQ peer regions invalid");
+    if (v->hop_count > 16u || !att_pq_label(v->peer_label) || !att_pq_label(peer_label))
+        LOG_RETURN(false, ATT_LOG, "PQ peer metadata invalid");
+    if (memcmp(v->relay_pk, peer_pk, 48) || memcmp(v->peer_label, peer_label, 64))
+        LOG_RETURN(false, ATT_LOG, "PQ relay peer mismatch");
+    return true;
+}
