@@ -171,24 +171,24 @@ static bool zdn_delegate_check_window(const struct zcl_command_request *request,
   uint64_t now = (uint64_t)platform_time_wall_unix();
   bool supplied = false;
   if (!zdn_u64(request->input, "now", &now, &supplied)) {
-    zdn_fail(reply, "BAD_NOW", "normalize", "now must be uint64", ZDN_COMMAND);
+    zdn_fail(reply, "BAD_NOW", "normalize", "Enter now as a non-negative whole number of seconds since the Unix epoch.", ZDN_COMMAND);
     return false;
   }
   if (now > (uint64_t)INT64_MAX ||
       now > UINT64_MAX - VCS_ZCODE_DHT_DELEGATION_DEFAULT_SECONDS) {
     zdn_fail(reply, "BAD_NOW", "normalize",
-             "now is outside the supported signed time range", ZDN_COMMAND);
+             "The now value is too large. Use the current Unix time in seconds or omit now to use this computer's clock.", ZDN_COMMAND);
     return false;
   }
   uint64_t expiry = now + VCS_ZCODE_DHT_DELEGATION_DEFAULT_SECONDS;
   if (!zdn_u64(request->input, "expiry", &expiry, &supplied) || expiry <= now) {
     zdn_fail(reply, "BAD_WINDOW", "normalize",
-             "expiry must be a uint64 strictly after now", ZDN_COMMAND);
+             "Enter expiry as a non-negative whole number of Unix seconds later than now.", ZDN_COMMAND);
     return false;
   }
   if (expiry > (uint64_t)INT64_MAX) {
     zdn_fail(reply, "BAD_WINDOW", "normalize",
-             "expiry is outside the supported signed time range", ZDN_COMMAND);
+             "The expiry value is too large. Choose an earlier Unix time in seconds that is still later than now.", ZDN_COMMAND);
     return false;
   }
   *now_out = now;

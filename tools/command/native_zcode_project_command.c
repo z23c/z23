@@ -835,7 +835,7 @@ void zcl_native_handle_zcode_project_inspect(
     const char *workspace = zproject_str(request->input, "workspace");
     if (!workspace || !workspace[0]) {
         zproject_fail(reply, "BAD_WORKSPACE",
-                      "workspace must name one existing C23 package directory");
+                      "Choose an existing C23 package folder and provide its path in workspace.");
         return;
     }
     struct vcs_package_prepare_options options = {
@@ -859,7 +859,7 @@ void zcl_native_handle_zcode_project_inspect(
     vcs_package_prepared_free(&prepared);
     if (!ok)
         zproject_fail(reply, "PROJECT_INSPECT_OUTPUT",
-                      "the bounded project summary could not be rendered");
+                      "Could not prepare the project summary. Try inspecting the project again.");
 }
 
 void zcl_native_handle_zcode_project_init_plan(

@@ -112,7 +112,7 @@ static struct vcs_package_index *zc4_build_index(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "DATADIR_TOO_LONG",
                                "normalize", false, false,
-                               "datadir path too long", datadir);
+                               "The data folder path is too long. Choose a shorter path in datadir.", datadir);
         return NULL;
     }
     struct vcs_package_index *index = vcs_package_index_build(zcode_dir);
@@ -120,7 +120,7 @@ static struct vcs_package_index *zc4_build_index(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "INDEX_BUILD",
                                "execute", false, false,
-                               "the package index could not be built",
+                               "Could not read the package list. Check that the zcode folder is readable, then try again.",
                                zcode_dir);
     }
     return index;
