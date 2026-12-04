@@ -26,7 +26,7 @@ static int binary_stream(FILE *stream) {
 }
 
 static int malformed_stream(void) {
-  fprintf(stderr, "zhtml: unescape: malformed entity\n");
+  fprintf(stderr, "zhtml: unescape: invalid or oversized HTML entity. Check references such as &amp; for a closing semicolon.\n");
   return 1;
 }
 

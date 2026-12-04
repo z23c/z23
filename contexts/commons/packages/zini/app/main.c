@@ -40,7 +40,7 @@ static int cli_run(FILE *source, FILE *output) {
   size_t len = fread(input, 1, sizeof(input), source);
   int extra = len == sizeof(input) ? fgetc(source) : EOF;
   if (ferror(source) || extra != EOF) {
-    fprintf(stderr, "inidump: read error or input over 16 MiB bound\n");
+    fprintf(stderr, "inidump: cannot read the input, or it exceeds 16 MiB. Check the input file and use a file no larger than 16 MiB.\n");
     return 2;
   }
 
@@ -56,7 +56,7 @@ static int cli_run(FILE *source, FILE *output) {
   zini_foreach(ini, print_entry, &state);
   zini_destroy(ini);
   if (state.failed || fflush(output) != 0 || ferror(output)) {
-    fputs("inidump: output write failed\n", stderr);
+    fputs("inidump: could not write the complete output. Check the destination for available space and write access.\n", stderr);
     return 2;
   }
   if (state.emitted != expected) {

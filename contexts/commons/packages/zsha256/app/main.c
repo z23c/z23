@@ -11,7 +11,7 @@
 static int finish_output(int written)
 {
     if (written < 0 || fflush(stdout) != 0 || ferror(stdout)) {
-        fputs("zsha256: output write failed\n", stderr);
+        fputs("zsha256: could not write the complete digest. Check the output destination for available space and write access.\n", stderr);
         return 1;
     }
     return 0;
@@ -27,7 +27,7 @@ static int hash_stream(FILE *f, const char *label)
     while ((n = fread(buf, 1, sizeof buf, f)) > 0)
         zsha256_update(&ctx, buf, n);
     if (ferror(f)) {
-        fprintf(stderr, "zsha256: read error on %s\n", label);
+        fprintf(stderr, "zsha256: could not read all input from %s. Check the input source and try again.\n", label);
         return 1;
     }
     zsha256_final(&ctx, d);
@@ -52,7 +52,7 @@ static int hmac_stream(FILE *f, const char *label,
     while ((n = fread(buf, 1, sizeof buf, f)) > 0)
         zsha256_hmac_update(&ctx, buf, n);
     if (ferror(f)) {
-        fprintf(stderr, "zsha256: read error on %s\n", label);
+        fprintf(stderr, "zsha256: could not read all input from %s. Check the input source and try again.\n", label);
         return 1;
     }
     zsha256_hmac_final(&ctx, d);
