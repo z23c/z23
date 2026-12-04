@@ -51,13 +51,15 @@ const char *metaverse_grant_verdict_token(enum metaverse_grant_verdict v)
 static bool identity_well_formed(const struct metaverse_grant *g)
 {
     if (g->grant_id[0] == '\0') return false;
-    if (strlen(g->grant_id) != METAVERSE_GRANT_ID_LEN) return false;
-    if (g->holder[0] == '\0') return false;
+    if (memchr(g->grant_id, '\0', sizeof(g->grant_id)) !=
+        g->grant_id + METAVERSE_GRANT_ID_LEN) return false;
+    if (g->holder[0] == '\0' || !memchr(g->holder, '\0', sizeof(g->holder))) return false;
 
     if (g->depth > METAVERSE_GRANT_MAX_DEPTH) return false;
     if (g->lineage_count != (size_t)g->depth) return false;
     for (size_t i = 0; i < g->lineage_count; i++) {
-        if (g->lineage[i].grant_id[0] == '\0') return false;
+        if (g->lineage[i].grant_id[0] == '\0' ||
+            !memchr(g->lineage[i].grant_id, '\0', sizeof(g->lineage[i].grant_id))) return false;
     }
     return true;
 }
@@ -97,11 +99,19 @@ static bool rights_well_formed(const struct metaverse_grant *g)
            metaverse_query_mask_valid(g->queries);
 }
 
+static bool counterparties_well_formed(const struct metaverse_grant *g)
+{
+    if (g->counterparty_count > METAVERSE_GRANT_COUNTERPARTIES_MAX) return false;
+    for (size_t i = 0; i < g->counterparty_count; i++)
+        if (!memchr(g->counterparties[i], '\0', sizeof(g->counterparties[i]))) return false;
+    return true;
+}
+
 static bool limits_well_formed(const struct metaverse_grant *g)
 {
     if (g->max_value_zat < 0 || g->spent_zat < 0) return false;
     if (g->spent_zat > g->max_value_zat) return false;
-    if (g->counterparty_count > METAVERSE_GRANT_COUNTERPARTIES_MAX) return false;
+    if (!counterparties_well_formed(g)) return false;
     if (g->rate_limit > 0 && g->rate_window_seconds <= 0) return false;
     if (g->max_delegation_depth > METAVERSE_GRANT_MAX_DEPTH) return false;
     if (g->expires_height < 0 || g->expires_unix < 0) return false;
@@ -117,9 +127,16 @@ bool metaverse_grant_well_formed(const struct metaverse_grant *g)
 
 int64_t metaverse_grant_budget_remaining(const struct metaverse_grant *g)
 {
-    if (!g) return 0;
+    if (!g || g->spent_zat < 0 || g->max_value_zat < 0) return 0;
     if (g->spent_zat >= g->max_value_zat) return 0;
     return g->max_value_zat - g->spent_zat;
+}
+
+static bool window_elapsed(const struct metaverse_grant *g, int64_t now_unix)
+{
+    return now_unix >= g->window_start_unix &&
+           (uint64_t)now_unix - (uint64_t)g->window_start_unix >=
+               (uint64_t)g->rate_window_seconds;
 }
 
 uint32_t metaverse_grant_rate_remaining(const struct metaverse_grant *g,
@@ -129,7 +146,7 @@ uint32_t metaverse_grant_rate_remaining(const struct metaverse_grant *g,
     if (g->rate_limit == 0) return UINT32_MAX;
     /* A window that has elapsed is already rolled for decision purposes; the
      * counter is only physically reset when a commit is recorded. */
-    if (now_unix - g->window_start_unix >= g->rate_window_seconds)
+    if (g->rate_window_seconds > 0 && window_elapsed(g, now_unix))
         return g->rate_limit;
     if (g->window_used >= g->rate_limit) return 0;
     return g->rate_limit - g->window_used;
@@ -141,6 +158,8 @@ bool metaverse_grant_in_scope(const struct metaverse_grant *g,
     if (!g || !metaverse_property_id_valid(id)) return false;
     if (g->scope_form == METAVERSE_SCOPE_KINDS)
         return (g->kinds & metaverse_kind_bit(id->kind)) != 0u;
+    if (g->scope_form != METAVERSE_SCOPE_IDS || g->id_count > METAVERSE_GRANT_IDS_MAX)
+        return false;
     for (size_t i = 0; i < g->id_count; i++) {
         if (metaverse_property_id_equal(&g->ids[i], id)) return true;
     }
@@ -174,7 +193,7 @@ static enum metaverse_grant_verdict lineage_verdict(
     for (size_t i = 0; i < g->lineage_count; i++) {
         const struct metaverse_grant *a = ancestors[i];
         if (!a) return METAVERSE_GRANT_ANCESTOR_REVOKED;
-        if (strcmp(a->grant_id, g->lineage[i].grant_id) != 0)
+        if (strncmp(a->grant_id, g->lineage[i].grant_id, sizeof(a->grant_id)) != 0)
             return METAVERSE_GRANT_ANCESTOR_REVOKED;
         if (a->revoked) return METAVERSE_GRANT_ANCESTOR_REVOKED;
         if (a->revocation_generation != g->lineage[i].revocation_generation)
@@ -203,7 +222,8 @@ static enum metaverse_grant_verdict liveness_verdict(
 
 static bool actor_holds(const struct metaverse_grant *g, const char *actor)
 {
-    return actor[0] != '\0' && strcmp(actor, g->holder) == 0;
+    return actor[0] != '\0' &&
+           strncmp(actor, g->holder, sizeof(g->holder)) == 0;
 }
 
 /* The verdict for a named property that falls outside the grant's scope. */
@@ -444,6 +464,8 @@ enum metaverse_grant_verdict metaverse_grant_check_delegation(
         child->depth > METAVERSE_GRANT_MAX_DEPTH)
         return METAVERSE_GRANT_DELEGATION_DEPTH_EXCEEDED;
 
+    if (!metaverse_grant_well_formed(child)) return METAVERSE_GRANT_MALFORMED;
+
     return delegation_attenuation_verdict(g, child);
 }
 
@@ -472,18 +494,19 @@ bool metaverse_grant_record_commit(struct metaverse_grant *g,
     if (charge > metaverse_grant_budget_remaining(g))
         LOG_FAIL(GRANT_LOG,
                  "record commit: value %lld over remaining budget %lld "
-                 "(grant %s)",
+                 "(grant %.*s)",
                  (long long)req->value_zat,
-                 (long long)metaverse_grant_budget_remaining(g), g->grant_id);
+                 (long long)metaverse_grant_budget_remaining(g),
+                 (int)sizeof(g->grant_id), g->grant_id);
 
     if (g->rate_limit > 0) {
-        if (req->now_unix - g->window_start_unix >= g->rate_window_seconds) {
+        if (g->rate_window_seconds > 0 && window_elapsed(g, req->now_unix)) {
             g->window_start_unix = req->now_unix;
             g->window_used = 0;
         }
         if (g->window_used >= g->rate_limit)
-            LOG_FAIL(GRANT_LOG, "record commit: rate window full (grant %s)",
-                     g->grant_id);
+            LOG_FAIL(GRANT_LOG, "record commit: rate window full (grant %.*s)",
+                     (int)sizeof(g->grant_id), g->grant_id);
         g->window_used++;
     }
 
@@ -506,9 +529,10 @@ bool metaverse_grant_record_descendant_charge(
     int64_t charge = charge_for(req);
     if (charge > metaverse_grant_budget_remaining(ancestor))
         LOG_FAIL(GRANT_LOG,
-                 "lineage charge: value %lld over ancestor %s remaining budget "
+                 "lineage charge: value %lld over ancestor %.*s remaining budget "
                  "%lld",
-                 (long long)req->value_zat, ancestor->grant_id,
+                 (long long)req->value_zat, (int)sizeof(ancestor->grant_id),
+                 ancestor->grant_id,
                  (long long)metaverse_grant_budget_remaining(ancestor));
 
     /* ONLY the budget. The rate window bounds how often THIS grant's holder

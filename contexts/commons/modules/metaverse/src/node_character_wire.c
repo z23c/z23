@@ -559,9 +559,9 @@ static bool ncw_emit(char *out, size_t cap, size_t *n, const char *text)
     do {                                                                      \
         int wrote = snprintf(line, sizeof line, __VA_ARGS__);                 \
         if (wrote < 0 || (size_t)wrote >= sizeof line)                        \
-            return false;                                                     \
+            goto refuse;                                                     \
         if (!ncw_emit(out, cap, &n, line))                                    \
-            return false;                                                     \
+            goto refuse;                                                     \
     } while (0)
 
 bool node_character_receipt_render(const struct node_character_receipt *receipt,
@@ -624,4 +624,8 @@ bool node_character_receipt_render(const struct node_character_receipt *receipt,
              (unsigned long long)receipt->sheet.work.proofs_produced,
              (unsigned long long)receipt->sheet.work.peers_bootstrapped);
     return true;
+
+refuse:
+    out[0] = 0;
+    return false;
 }

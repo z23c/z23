@@ -1000,6 +1000,57 @@ static int t15_enumeration_is_never_served_as_inspection(void)
 
 /* ── entry point ────────────────────────────────────────────────────────────*/
 
+static int metaverse_grant_bounds_regression(void);
+
+static int t16_grant_bounds(void)
+{
+    int failures = 0;
+    struct metaverse_grant g = {0}, child;
+    struct metaverse_property_id id = { .kind = METAVERSE_KIND_CONTENT, .root = {1} };
+    memset(g.grant_id, 'a', METAVERSE_GRANT_ID_LEN);
+    strcpy(g.holder, "holder");
+    g.scope_form = METAVERSE_SCOPE_KINDS;
+    g.kinds = metaverse_kind_bit(id.kind);
+    g.actions = metaverse_action_bit(METAVERSE_ACTION_DELEGATE);
+    g.delegation_allowed = true;
+    g.max_delegation_depth = 1;
+    child = g;
+    child.depth = child.lineage_count = 1;
+    strcpy(child.lineage[0].grant_id, g.grant_id);
+    child.scope_form = METAVERSE_SCOPE_IDS;
+    child.id_count = METAVERSE_GRANT_IDS_MAX + 1u;
+    for (size_t i = 0; i < METAVERSE_GRANT_IDS_MAX; i++) child.ids[i] = id;
+    BA_CHECK("T16: oversized child scope is rejected",
+             metaverse_grant_check_delegation(&g, NULL, 0, &child, 0, 0) == METAVERSE_GRANT_MALFORMED);
+    BA_CHECK("T16: direct oversized scope is rejected", !metaverse_grant_in_scope(&child, &id));
+    child.id_count = 1;
+    g.counterparty_count = 1;
+    strcpy(g.counterparties[0], "peer");
+    for (size_t i = 0; i < METAVERSE_GRANT_COUNTERPARTIES_MAX; i++)
+        strcpy(child.counterparties[i], "peer");
+    child.counterparty_count = METAVERSE_GRANT_COUNTERPARTIES_MAX + 1u;
+    BA_CHECK("T16: oversized child counterparties are rejected",
+             metaverse_grant_check_delegation(&g, NULL, 0, &child, 0, 0) == METAVERSE_GRANT_MALFORMED);
+    memset(g.grant_id, 'a', sizeof(g.grant_id));
+    BA_CHECK("T16: unterminated grant ID is malformed", !metaverse_grant_well_formed(&g));
+    g.max_value_zat = INT64_MAX;
+    g.spent_zat = -1;
+    BA_CHECK("T16: invalid budget cannot overflow", metaverse_grant_budget_remaining(&g) == 0);
+    g.rate_limit = 2;
+    g.rate_window_seconds = 1;
+    g.window_start_unix = INT64_MIN;
+    g.window_used = 2;
+    BA_CHECK("T16: extreme elapsed window rolls", metaverse_grant_rate_remaining(&g, INT64_MAX) == 2);
+    g.window_start_unix = INT64_MAX;
+    BA_CHECK("T16: backwards extreme clock does not roll", metaverse_grant_rate_remaining(&g, INT64_MIN) == 0);
+    return failures;
+}
+
+static int metaverse_grant_bounds_regression(void)
+{
+    return t16_grant_bounds();
+}
+
 int test_metaverse_broker_authority(void)
 {
     int failures = 0;
@@ -1016,6 +1067,7 @@ int test_metaverse_broker_authority(void)
     failures += t12_mutation_refuses_and_mints_nothing();
     failures += t13_authority_generation_recheck();
     failures += t15_enumeration_is_never_served_as_inspection();
+    failures += metaverse_grant_bounds_regression();
 
     property_grant_service_reset();
     property_grant_service_configure(NULL);

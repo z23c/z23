@@ -329,8 +329,8 @@ bool character_apportion(const uint32_t weight[CHARACTER_ATTRIBUTE_COUNT],
             }
             /* strictly greater, so equal claims leave `best` where it is and
              * the lower index keeps the point. */
-            if (weight[i] * (bonus[best] + 1u) >
-                weight[best] * (bonus[i] + 1u))
+            if ((uint64_t)weight[i] * (bonus[best] + 1u) >
+                (uint64_t)weight[best] * (bonus[i] + 1u))
                 best = i;
         }
         /* The static assertion above makes this unreachable; leaving the

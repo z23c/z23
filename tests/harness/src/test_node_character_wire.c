@@ -561,6 +561,21 @@ static bool ncw_short_buffer_emptied(const struct node_character_receipt *r,
     return !node_character_receipt_render(r, small, cap) && small[0] == '\0';
 }
 
+static bool ncw_all_short_buffers(const struct node_character_receipt *r)
+{
+    char text[NODE_CHARACTER_SHEET_TEXT_MAX];
+    char small[NODE_CHARACTER_SHEET_TEXT_MAX];
+
+    if (!node_character_receipt_render(r, text, sizeof text))
+        return false;
+    for (size_t cap = 1; cap <= strlen(text); cap++) {
+        memset(small, 'x', sizeof small);
+        if (!ncw_short_buffer_emptied(r, small, cap) || small[cap] != 'x')
+            return false;
+    }
+    return !node_character_receipt_render(r, small, 0) && small[0] == '\0';
+}
+
 struct ncw_stranger_render {
     bool says_unverified;
     bool shows_wanderer;
@@ -862,6 +877,8 @@ int test_node_character_wire(void)
                   !node_character_receipt_render(&r, NULL, sizeof text));
 
         (void)node_character_sheet_verify(frame, sizeof frame, NULL, &r);
+        NCW_CHECK("every truncated rendering is empty and respects capacity",
+                  ncw_all_short_buffers(&r));
         small[0] = 'x';
         NCW_CHECK("a short buffer refuses the whole render and empties it",
                   ncw_short_buffer_emptied(&r, small, sizeof small));

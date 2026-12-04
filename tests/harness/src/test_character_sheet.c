@@ -1142,6 +1142,32 @@ static void t_show_one(void)
              total == CHARACTER_ATTRIBUTE_TOTAL);
 }
 
+static void cs_large_weights(void)
+{
+    uint32_t small[CHARACTER_ATTRIBUTE_COUNT] = { 1, 2, 3, 4, 5, 6 };
+    uint32_t large[CHARACTER_ATTRIBUTE_COUNT];
+    uint8_t expected[CHARACTER_ATTRIBUTE_COUNT], actual[CHARACTER_ATTRIBUTE_COUNT];
+
+    for (unsigned i = 0; i < CHARACTER_ATTRIBUTE_COUNT; i++)
+        large[i] = small[i] * (UINT32_MAX / 6u);
+    CS_CHECK("large weights preserve the exact proportional allocation",
+             character_apportion(small, expected) &&
+                 character_apportion(large, actual) &&
+                 memcmp(expected, actual, sizeof actual) == 0);
+}
+
+static void cs_in_place_property_id(void)
+{
+    struct metaverse_property_id id = {
+        .kind = METAVERSE_KIND_CHARACTER_SHEET, .root = { 1 }
+    };
+    struct metaverse_property_id expected = id;
+
+    CS_CHECK("a character property root survives in-place construction",
+             metaverse_property_id_make(id.kind, id.root, &id) &&
+                 metaverse_property_id_equal(&id, &expected));
+}
+
 int test_character_sheet(void)
 {
     g_failures = 0;
@@ -1153,6 +1179,8 @@ int test_character_sheet(void)
 
     t_refusals();
     t_total_is_structural();
+    cs_large_weights();
+    cs_in_place_property_id();
     t_fixed_total();
     t_root();
     t_text_form();

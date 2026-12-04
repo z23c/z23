@@ -137,13 +137,17 @@ bool metaverse_property_id_make(enum metaverse_kind kind,
                                 const uint8_t root[METAVERSE_ROOT_BYTES],
                                 struct metaverse_property_id *out)
 {
+    uint8_t saved_root[METAVERSE_ROOT_BYTES];
+
     if (!out)
         return false;
+    if (root)
+        memcpy(saved_root, root, sizeof saved_root);
     memset(out, 0, sizeof(*out));
-    if (!metaverse_kind_valid(kind) || !root || root_is_zero(root))
+    if (!metaverse_kind_valid(kind) || !root || root_is_zero(saved_root))
         return false;
     out->kind = kind;
-    memcpy(out->root, root, METAVERSE_ROOT_BYTES);
+    memcpy(out->root, saved_root, METAVERSE_ROOT_BYTES);
     return true;
 }
 
