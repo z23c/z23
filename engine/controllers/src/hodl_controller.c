@@ -77,11 +77,11 @@ static bool rpc_gethodlwave(const struct json_value *params, bool help,
         "\nResult: { buckets: [{label, value, pct, utxo_count}], summary }\n");
 
     if (!ctx->node_db || !ctx->node_db->open) {
-        json_set_str(result, "Coins database not available");
+        json_set_str(result, "Coin data is not available for the HODL chart. Wait for the node to finish starting, then try again.");
         return false;
     }
     if (!ctx->main_state || !active_chain_tip(&ctx->main_state->chain_active)) {
-        json_set_str(result, "Chain not loaded");
+        json_set_str(result, "The blockchain is not loaded yet. Wait for the node to finish starting, then try again.");
         return false;
     }
 

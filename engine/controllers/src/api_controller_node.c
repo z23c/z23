@@ -907,19 +907,19 @@ size_t api_serve_file_chunk(const char *hex, uint8_t *response,
             "HTTP/1.1 400 Bad Request\r\n"
             "Content-Type: application/json; charset=utf-8\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n", "Invalid SHA3 hash");
+            "Connection: close\r\n\r\n", "Check the file hash: enter exactly 64 hexadecimal characters (0-9, a-f or A-F).");
     if (!file_controller_get_manifest_copy(&manifest))
         return api_json_error(response, response_max,
-            JSON_404_HEADERS, "No manifest");
+            JSON_404_HEADERS, "The file list is not available on this node. Check that the file has been shared here and try again.");
     const struct file_chunk *chunk = file_manifest_find(&manifest, sha3);
     if (!chunk)
         return api_json_error(response, response_max,
-            JSON_404_HEADERS, "Chunk not found");
+            JSON_404_HEADERS, "This file chunk could not be found. Check the file hash and that the file is shared on this node.");
     uint8_t *data = NULL;
     uint32_t data_size = 0;
     if (!file_chunk_read(chunk, g_api_ctx.datadir, &data, &data_size))
         return api_json_error(response, response_max,
-            JSON_500_HEADERS, "Failed to read chunk");
+            JSON_500_HEADERS, "This node could not read the file chunk. Try again; if the problem continues, ask the node operator to check its file storage.");
 
     char canonical_hex[65];
     HexStr(sha3, sizeof(sha3), false, canonical_hex, sizeof(canonical_hex));

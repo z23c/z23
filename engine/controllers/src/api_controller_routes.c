@@ -605,7 +605,7 @@ static size_t api_dyn_service_catalog_show(
     struct json_value jr = {0};
     bool found = api_service_catalog_show_json(param, &jr);
     return api_dyn_json_lookup_finish(route, &jr, found, response,
-                                      response_max, "Service not found");
+                                      response_max, "This service could not be found. Check the service name and try again.");
 }
 
 static size_t api_dyn_service_operation_show(
@@ -618,7 +618,7 @@ static size_t api_dyn_service_operation_show(
     bool found = api_service_operation_show_json(param, &jr);
     return api_dyn_json_lookup_finish(route, &jr, found, response,
                                       response_max,
-                                      "Service operation not found");
+                                      "This service operation could not be found. Check the operation ID and try again.");
 }
 
 /* Each group owns a slice of the dispatch kinds. A group returns true
