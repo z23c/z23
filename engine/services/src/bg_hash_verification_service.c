@@ -87,7 +87,7 @@ static struct zcl_result bg_hash_verify_register_supervisor(
     struct bg_hash_verification_service *svc)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-3, "bg_hash_verify_start: supervisor_start failed");
+        return ZCL_ERR(-3, "Cannot start background hash verification because its supervisor could not start. Check the supervisor logs before retrying.");
 
     supervisor_child_id id = atomic_load(&g_bg_hash_supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -108,7 +108,7 @@ static struct zcl_result bg_hash_verify_register_supervisor(
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_chain_sup, &g_bg_hash_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-4, "bg_hash_verify_start: supervisor_register failed");
+        return ZCL_ERR(-4, "Cannot start background hash verification because its supervisor could not register the worker. Check the supervisor logs before retrying.");
     atomic_store(&g_bg_hash_supervisor_id, id);
     supervisor_progress(id, bg_hash_verify_progress_marker(svc));
     supervisor_tick(id);

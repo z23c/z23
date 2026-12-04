@@ -407,7 +407,7 @@ bool sync_benchmark_write_receipt(bool complete, const char *incomplete_reason)
     char datadir[sizeof(g_sb.datadir)];
     bool armed = sb_snapshot_armed_datadir(datadir, sizeof(datadir));
     if (!armed) {
-        LOG_WARN(SB_SUBSYS, "write_receipt: no datadir armed; skipping");
+        LOG_WARN(SB_SUBSYS, "Sync benchmark receipt was not saved: no data directory is configured. Initialize the benchmark with a data directory before saving.");
         return false;
     }
 
@@ -415,7 +415,7 @@ bool sync_benchmark_write_receipt(bool complete, const char *incomplete_reason)
     json_init(&receipt);
     if (!sync_benchmark_build_receipt(&receipt, complete, incomplete_reason)) {
         json_free(&receipt);
-        LOG_FAIL(SB_SUBSYS, "write_receipt: build failed");
+        LOG_FAIL(SB_SUBSYS, "Cannot assemble the sync benchmark receipt. Check earlier benchmark errors before retrying.");
         return false;
     }
 
@@ -434,7 +434,7 @@ bool sync_benchmark_write_receipt(bool complete, const char *incomplete_reason)
     char final_path[600];
     char tmp_path[640];
     if (!sb_format_final_path(final_path, sizeof(final_path), datadir)) {
-        LOG_FAIL(SB_SUBSYS, "write_receipt: datadir path too long");
+        LOG_FAIL(SB_SUBSYS, "Cannot save the sync benchmark receipt: its data directory path is too long. Use a shorter data directory path.");
         return false;
     }
 

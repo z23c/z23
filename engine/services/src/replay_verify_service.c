@@ -381,9 +381,9 @@ struct zcl_result replay_verify_run(const char *datadir,
                                     struct replay_verify_report *out)
 {
     if (!datadir || !datadir[0])
-        return ZCL_ERR(-1, "replay_verify_run: datadir is NULL/empty");
+        return ZCL_ERR(-1, "Cannot verify stored blocks without a data directory. Provide the directory containing the block log.");
     if (!out)
-        return ZCL_ERR(-1, "replay_verify_run: out report is NULL");
+        return ZCL_ERR(-1, "Cannot verify stored blocks without an output report. The caller must provide storage for the verification report.");
 
     /* Open the read-only legacy block log. */
     struct block_log_legacy *h = NULL;
