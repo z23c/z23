@@ -44,11 +44,12 @@ const char *metaverse_work_gap_reason(enum metaverse_work_gap gap)
                "from it";
     case METAVERSE_WORK_GAP_NO_TIP:
         return "this kind is settled by proof of work and the record is "
-               "anchored, but no chain tip was supplied to measure against";
+               "anchored, but no chain tip was supplied to measure against; "
+               "provide the current chain tip to calculate the depth";
     case METAVERSE_WORK_GAP_ANCHOR_ABOVE_TIP:
-        return "the record's anchor height is above the chain tip given, so "
-               "this tip does not contain it — no depth is reported rather "
-               "than a clamped zero";
+        return "the record's anchor height is above the chain tip given, "
+               "so depth is unavailable; check that both heights refer "
+               "to the same chain and that the tip is up to date";
     }
     return "the reason this measurement is absent was not recorded";
 }

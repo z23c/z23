@@ -52,7 +52,7 @@ static const struct {
 } pa_text[] = {
     [PLUGIN_ATTEST_OK] = { "PLUGIN_ATTEST_OK", "" },
     [PLUGIN_ATTEST_ARGUMENT] = { "PLUGIN_ATTEST_ARGUMENT",
-        "pass the documented arguments: z23 discover describe plugin.attest" },
+        "some arguments are missing or invalid; run z23 discover describe plugin.attest to see what to provide" },
     [PLUGIN_ATTEST_UPSTREAM] = { "PLUGIN_ATTEST_UPSTREAM",
         "fix the named file or key, then retry" },
     [PLUGIN_ATTEST_IO] = { "PLUGIN_ATTEST_IO",
@@ -64,7 +64,7 @@ static const struct {
     [PLUGIN_ATTEST_PINS_MALFORMED] = { "PLUGIN_ATTEST_PINS_MALFORMED",
         "fix the builder pin file: one 64 lowercase hex public key per line, # comments, at most 256 keys" },
     [PLUGIN_ATTEST_THRESHOLD_INVALID] = { "PLUGIN_ATTEST_THRESHOLD_INVALID",
-        "pass a threshold of at least 1" },
+        "choose a threshold of at least 1: this is the number of distinct trusted builders whose attestations must agree" },
     [PLUGIN_ATTEST_THRESHOLD_EXCEEDS_PINS] = { "PLUGIN_ATTEST_THRESHOLD_EXCEEDS_PINS",
         "pin more independent builder keys or lower the threshold; the threshold may not exceed the pinned builders" },
     [PLUGIN_ATTEST_TOO_MANY_FILES] = { "PLUGIN_ATTEST_TOO_MANY_FILES",

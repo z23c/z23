@@ -86,8 +86,9 @@ const char *metaverse_settlement_means(enum metaverse_settlement settlement)
         return "the identifier is a hash of the bytes: anyone holding them "
                "can verify it with no authority, chain, or peer involved";
     case METAVERSE_SETTLEMENT_PROOF_OF_WORK:
-        return "ownership is an ordering settled by accumulated proof of "
-               "work; the depth and chainwork below say how much";
+        return "ownership order is determined by accumulated proof of work; "
+               "check the confirmation depth and chainwork below to see "
+               "how much work supports this record";
     case METAVERSE_SETTLEMENT_LOCAL_DECLARATION:
         return "this node asserts it; nothing outside this node has agreed "
                "or disagreed, and no external record settles it";
@@ -99,8 +100,8 @@ const char *metaverse_settlement_means(enum metaverse_settlement settlement)
     case METAVERSE_SETTLEMENT_COUNT:
         break;
     }
-    return "no settlement class is declared for this kind, so nothing here "
-           "states how the claim is settled";
+    return "this kind does not say how its claim is settled; "
+           "check its supporting evidence before relying on the claim";
 }
 
 bool metaverse_settlement_work_measurable(enum metaverse_settlement s)
