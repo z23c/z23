@@ -152,7 +152,7 @@ static bool zdsc_projection(struct zdsc_build *build,
     build->index = vcs_zcode_science_index_build(workspace, now);
     if (!build->index) {
         zdsc_fail_run(reply, "INDEX_BUILD_FAILED",
-                      "the science index could not be built from the workspace CAS",
+                      "Could not prepare the science index from locally stored workspace content. Check that the workspace is readable, then try again.",
                       leaf);
         return false;
     }
@@ -160,7 +160,7 @@ static bool zdsc_projection(struct zdsc_build *build,
         workspace, build->index, allowlist, allowlist_count, genesis, now);
     if (!build->scan) {
         zdsc_fail_run(reply, "SCAN_FAILED",
-                      "the discovery scan could not be assembled", leaf);
+                      "Could not prepare discovery results. Check that the workspace content is readable, then try again.", leaf);
         return false;
     }
     memcpy(build->corpus_root, build->scan->corpus_root, 32);
@@ -358,7 +358,7 @@ static bool zdsc_discover_projection(struct zdsc_build *build,
     if (!build->index) {
         free(allowlist);
         zdsc_fail_run(reply, "INDEX_BUILD_FAILED",
-                      "the science index could not be built from the workspace CAS",
+                      "Could not prepare the science index from locally stored workspace content. Check that the workspace is readable, then try again.",
                       leaf);
         return false;
     }
@@ -372,7 +372,7 @@ static bool zdsc_discover_projection(struct zdsc_build *build,
     if (!build->scan) {
         vcs_zcode_science_index_free(build->index);
         zdsc_fail_run(reply, "SCAN_FAILED",
-                      "the discovery scan could not be assembled", leaf);
+                      "Could not prepare discovery results. Check that the workspace content is readable, then try again.", leaf);
         return false;
     }
     memcpy(build->corpus_root, build->scan->corpus_root, 32);

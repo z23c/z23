@@ -203,7 +203,7 @@ bool zcl_package_adopt_record_save(const char *datadir,
         !zpa_pathf(store, sizeof(store), "%s/adopted", zcode) ||
         !platform_directory_ensure(zcode, 0700) ||
         !platform_directory_ensure(store, 0700)) {
-        fprintf(stderr, "[zcode.package.adopt] cannot create %s/zcode/adopted\n",
+        fprintf(stderr, "[zcode.package.adopt] Could not prepare %s/zcode/adopted to save your copy's record. Check folder permissions and available space, then try again.\n",
                 datadir);
         return false;
     }

@@ -85,7 +85,7 @@ static bool workspace_binding_read_passport(
             passport, passport_wire, sizeof(passport_wire)) !=
             VCS_ZCODE_COMMONS_OK) {
         workspace_binding_fail(reply, "WORKSPACE_PASSPORT_INVALID", phase,
-                               "Passport decoding or Ed25519 verification failed");
+                               "Could not read the Passport or verify its signature. Check that you copied the complete Passport from its source, then try again.");
         return false;
     }
     *sequence = (uint64_t)sequence_value->val.i;
