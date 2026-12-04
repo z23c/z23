@@ -1402,8 +1402,32 @@ static bool link_may_run(const struct plan *pl)
     return true;
 }
 
+/* CPATH is an ordered colon-separated list on POSIX. Preserve empty and
+ * outside-root components. The preprocessed text still binds each header and
+ * its location, just as for an absolute -I under the same prefix map. */
+static void hash_cpath(struct sha3_256_ctx *h, const char *path,
+                       const struct rootmap *rm)
+{
+    hstr(h, "zcc:mapped-cpath");
+    for (;;) {
+        size_t n = strcspn(path, ":");
+        if (n >= rm->old_len && memcmp(path, rm->old, rm->old_len) == 0 &&
+            (n == rm->old_len || path[rm->old_len] == '/')) {
+            hstr(h, "mapped");
+            hstr(h, rm->repl);
+            hfield(h, path + rm->old_len, n - rm->old_len);
+        } else {
+            hstr(h, "raw");
+            hfield(h, path, n);
+        }
+        if (path[n] == '\0')
+            break;
+        path += n + 1u;
+    }
+}
+
 static bool hash_environment(struct sha3_256_ctx *h, bool keep_tmp,
-                             enum env_key_mode mode)
+                             enum env_key_mode mode, const struct rootmap *rm)
 {
     size_t n = 0;
     for (char **ep = environ; ep && *ep; ep++)
@@ -1427,7 +1451,10 @@ static bool hash_environment(struct sha3_256_ctx *h, bool keep_tmp,
         if (mode != ENV_KEY_FULL &&
             !key_env_allowed(e, keep_tmp, mode == ENV_KEY_ALLOW_PATH))
             continue;
-        hstr(h, e);
+        if (rm && strncmp(e, "CPATH=", 6u) == 0)
+            hash_cpath(h, e + 6u, rm);
+        else
+            hstr(h, e);
     }
     free(items);
     return ok;
@@ -1724,7 +1751,7 @@ static bool apple_tool_selection_key(char *const query[],
     hstr(&h, label); hstr(&h, driver); hstr(&h, digest);
     hstr(&h, developer);
     for (size_t i = 0; query[i]; i++) hstr(&h, query[i]);
-    if (!hash_environment(&h, true, ENV_KEY_FULL) ||
+    if (!hash_environment(&h, true, ENV_KEY_FULL, NULL) ||
         !apple_hash_search_dirs(&h, getenv("PATH"), "clang")) return false;
     sha3_256_finalize(&h, root);
     return true;
@@ -2142,6 +2169,18 @@ static enum env_key_mode env_key_mode_for(const struct plan *pl,
 #endif
 }
 
+static const struct rootmap *env_root_map(const struct plan *pl,
+                                         enum env_key_mode mode,
+                                         const struct rootmap *rm)
+{
+    /* Limit CPATH remapping to opted-in stock compiler invocations whose
+     * outputs are covered by the same rules as mapped argv paths. */
+    if (mode == ENV_KEY_FULL || link_may_run(pl) ||
+        getenv("DEPENDENCIES_OUTPUT") || getenv("SUNPRO_DEPENDENCIES"))
+        return NULL;
+    return rm;
+}
+
 static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
                            const char *cache_root)
 {
@@ -2174,10 +2213,13 @@ static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
      * whole cross-worktree hit rate, and for the fallback rule. */
     char cwd[PATH_MAX], recorded[PATH_MAX];
     const char *real = getcwd(cwd, sizeof cwd) ? cwd : NULL;
-    struct rootmap rm;
+    struct rootmap map;
+    const struct rootmap *rm = NULL;
     if (real && recorded_cwd(pl, real, recorded)) {
+        if (root_map(pl, real, &map))
+            rm = &map;
         hstr(h, recorded);
-        hash_argv(h, pl, real, root_map(pl, real, &rm) ? &rm : NULL);
+        hash_argv(h, pl, real, rm);
     } else {
         hstr(h, real ? real : "<nocwd>");
         hash_argv(h, pl, NULL, NULL);
@@ -2186,8 +2228,9 @@ static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
      * allowlist in key_env_allowed() names the ones that can change output.
      * Environment entry order is irrelevant unless a name is duplicated;
      * reject duplicates rather than guessing which value the compiler sees. */
-    return hash_environment(h, tmpdir_may_reach_object(pl),
-                            env_key_mode_for(pl, ccpath));
+    enum env_key_mode mode = env_key_mode_for(pl, ccpath);
+    return hash_environment(h, tmpdir_may_reach_object(pl), mode,
+                            env_root_map(pl, mode, rm));
 }
 
 #if defined(__linux__)
@@ -3023,28 +3066,34 @@ struct cache {
 static bool cache_open(struct cache *c)
 {
     const char *dir = getenv("ZCC_DIR");
+    int n;
     if (dir && dir[0]) {
-        snprintf(c->root, sizeof c->root, "%s", dir);
+        n = snprintf(c->root, sizeof c->root, "%s", dir);
     } else {
         const char *xdg = getenv("XDG_CACHE_HOME");
         const char *home = getenv("HOME");
         if (xdg && xdg[0])
-            snprintf(c->root, sizeof c->root, "%s/zcc", xdg);
+            n = snprintf(c->root, sizeof c->root, "%s/zcc", xdg);
         else if (home && home[0])
-            snprintf(c->root, sizeof c->root, "%s/.cache/zcc", home);
+            n = snprintf(c->root, sizeof c->root, "%s/.cache/zcc", home);
         else
             return false;
     }
-    snprintf(c->tmp, sizeof c->tmp, "%.3000s/tmp", c->root);
+    if (n < 0 || (size_t)n >= sizeof c->root)
+        return false;
+    n = snprintf(c->tmp, sizeof c->tmp, "%s/tmp", c->root);
+    /* Other cache paths bound the root and scratch prefixes at 3000 bytes. */
+    if (n < 0 || (size_t)n >= sizeof c->tmp || n > 3000)
+        return false;
     return mkdir_p(c->tmp);
 }
 
-static void entry_path(const struct cache *c, const char *kind,
+static bool entry_path(const struct cache *c, const char *kind,
                        const char *key, const char *ext, char out[PATH_MAX])
 {
-    /* Precision-bounded so the compiler can prove the join fits PATH_MAX. */
-    snprintf(out, PATH_MAX, "%.3000s/%.16s/%.2s/%.64s%.8s", c->root, kind,
-             key, key, ext);
+    int n = snprintf(out, PATH_MAX, "%s/%s/%.2s/%s%s", c->root, kind,
+                     key, key, ext);
+    return n >= 0 && n < PATH_MAX;
 }
 
 static bool entry_dir(const struct cache *c, const char *kind,
@@ -3419,12 +3468,15 @@ static void grow(const struct cache *c, long long bytes)
  * the bound would systematically discard exactly what the build keeps asking
  * for. A hit therefore refreshes the artifact, but only once it has gone
  * stale, so a fully warm rebuild of 41 907 objects performs zero writes. */
-static void touch_if_stale(const char *path, time_t mtime)
+static void touch_if_stale(const struct cache *c, const char *kind,
+                           const char *key, const char *ext, time_t mtime)
 {
     time_t now = zcc_wall_time();
     if (now == (time_t)-1 || now - mtime < ZCC_TOUCH_AFTER_SEC)
         return;
-    (void)utimensat(AT_FDCWD, path, NULL, 0);
+    char path[PATH_MAX];
+    if (entry_path(c, kind, key, ext, path))
+        (void)utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW);
 }
 
 /* One cache entry: every file sharing a key, treated as a unit. Compact on
@@ -3824,7 +3876,7 @@ struct zcc_result_meta {
     char key[HEXLEN];
     uint8_t flags;
     uint8_t reserved[7];
-    uint64_t lengths[3];
+    uint8_t lengths_le[3][8];
     uint8_t hashes[3][SHA3_256_OUTPUT_SIZE];
 };
 
@@ -3836,13 +3888,49 @@ static void result_hash(const struct buf *b, uint8_t out[SHA3_256_OUTPUT_SIZE])
     sha3_256_finalize(&h, out);
 }
 
-static bool result_matches(const struct buf *b, const struct zcc_result_meta *m,
-                           size_t slot)
+/* Inspect the descriptor that supplies the bytes and the output mode.
+ * O_NONBLOCK also makes an unexpected FIFO a miss even without a writer. */
+static int result_open(const char *path, struct stat *st)
 {
-    uint8_t digest[SHA3_256_OUTPUT_SIZE];
-    result_hash(b, digest);
-    return (uint64_t)b->len == m->lengths[slot] &&
-           memcmp(digest, m->hashes[slot], sizeof digest) == 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_size >= 0)
+        return fd;
+    close(fd);
+    errno = EINVAL;
+    return -1;
+}
+
+/* The descriptor may be modified in place after fstat. Bound the read to
+ * the expected length and require EOF immediately after the last byte. */
+static bool result_read_exact(int fd, void *out, size_t len)
+{
+    unsigned char *p = out;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len > 65536u ? 65536u : len);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    unsigned char extra;
+    ssize_t n;
+    do {
+        n = read(fd, &extra, 1);
+    } while (n < 0 && errno == EINTR);
+    return n == 0;
+}
+
+static bool result_read_buf(int fd, struct buf *out, uint64_t len)
+{
+    if (len > SIZE_MAX || !buf_reserve(out, (size_t)len) ||
+        !result_read_exact(fd, out->p, (size_t)len))
+        return false;
+    out->len = (size_t)len;
+    return true;
 }
 
 static bool result_read_meta(const struct cache *c, const char *ckey,
@@ -3851,25 +3939,23 @@ static bool result_read_meta(const struct cache *c, const char *ckey,
                              const char **reason)
 {
     char path[PATH_MAX];
-    struct buf b = { 0 };
-    entry_path(c, "obj", ckey, ".meta", path);
-    bool read_ok = read_file(path, &b);
-    bool ok = read_ok && b.len == sizeof *meta;
+    *reason = "meta-unavailable";
+    if (!entry_path(c, "obj", ckey, ".meta", path))
+        return false;
+    struct stat st;
+    int fd = result_open(path, &st);
+    if (fd < 0) {
+        *reason = errno == ENOENT ? "meta-missing" : "meta-unavailable";
+        return false;
+    }
     *reason = "meta-invalid";
-    if (!read_ok) {
-        struct stat st;
-        *reason = stat(path, &st) != 0 && errno == ENOENT
-            ? "meta-missing" : "meta-unavailable";
-    }
-    if (ok) {
-        memcpy(meta, b.p, sizeof *meta);
-        ok = memcmp(meta->magic, ZCC_RESULT_MAGIC, sizeof meta->magic) == 0 &&
-             memcmp(meta->key, ckey, HEXLEN) == 0 &&
-             (meta->flags & ~(ZCC_RESULT_DEP | ZCC_RESULT_ERR)) == 0 &&
-             (!pl->want_dep || (meta->flags & ZCC_RESULT_DEP));
-    }
-    buf_free(&b);
-    return ok;
+    bool ok = (uint64_t)st.st_size == sizeof *meta &&
+              result_read_exact(fd, meta, sizeof *meta);
+    return close(fd) == 0 && ok &&
+           memcmp(meta->magic, ZCC_RESULT_MAGIC, sizeof meta->magic) == 0 &&
+           memcmp(meta->key, ckey, HEXLEN) == 0 &&
+           (meta->flags & ~(ZCC_RESULT_DEP | ZCC_RESULT_ERR)) == 0 &&
+           (!pl->want_dep || (meta->flags & ZCC_RESULT_DEP));
 }
 
 static bool result_read_artifact(const struct cache *c, const char *ckey,
@@ -3885,12 +3971,20 @@ static bool result_read_artifact(const struct cache *c, const char *ckey,
         "bin-integrity", "dep-integrity", "err-integrity"
     };
     char path[PATH_MAX];
-    entry_path(c, "obj", ckey, ext, path);
     *reason = unavailable[slot];
-    if (stat(path, st) != 0 || !S_ISREG(st->st_mode) || !read_file(path, out))
+    if (!entry_path(c, "obj", ckey, ext, path))
+        return false;
+    int fd = result_open(path, st);
+    if (fd < 0)
         return false;
     *reason = integrity[slot];
-    return result_matches(out, meta, slot);
+    uint64_t len = zcl_read_u64_le(meta->lengths_le[slot]);
+    bool ok = (uint64_t)st->st_size == len && result_read_buf(fd, out, len);
+    if (close(fd) != 0 || !ok)
+        return false;
+    uint8_t digest[SHA3_256_OUTPUT_SIZE];
+    result_hash(out, digest);
+    return memcmp(digest, meta->hashes[slot], sizeof digest) == 0;
 }
 
 static void log_lookup_failure(const char *reason, const char *ckey,
@@ -3906,7 +4000,6 @@ static void log_lookup_failure(const char *reason, const char *ckey,
 static bool serve(const struct cache *c, const char *ckey,
                   const struct plan *pl)
 {
-    char art[PATH_MAX];
     struct buf bin = { 0 }, dep = { 0 }, err = { 0 };
     struct zcc_result_meta meta;
     struct stat bin_st, dep_st, err_st;
@@ -3914,7 +4007,6 @@ static bool serve(const struct cache *c, const char *ckey,
     bool ok = false;
     if (!result_read_meta(c, ckey, pl, &meta, &reason))
         goto done;
-    entry_path(c, "obj", ckey, ".bin", art);
     if (!result_read_artifact(c, ckey, ".bin", &meta, 0, &bin, &bin_st, &reason))
         goto done;
     if ((meta.flags & ZCC_RESULT_DEP) &&
@@ -3937,7 +4029,7 @@ static bool serve(const struct cache *c, const char *ckey,
         goto done;
     if (err.len > 0)
         (void)!write(STDERR_FILENO, err.p, err.len);
-    touch_if_stale(art, bin_st.st_mtime);
+    touch_if_stale(c, "obj", ckey, ".bin", bin_st.st_mtime);
     ok = true;
 done:
     if (!ok)
@@ -3961,10 +4053,10 @@ static bool store_sidecar(const struct cache *c, const char *ckey,
         !buf_replace_prefix(data, pl->mt_path, ZCC_MT_PLACEHOLDER))
         return false;
     meta->flags |= slot == 1u ? ZCC_RESULT_DEP : ZCC_RESULT_ERR;
-    meta->lengths[slot] = (uint64_t)data->len;
+    zcl_write_u64_le(meta->lengths_le[slot], (uint64_t)data->len);
     result_hash(data, meta->hashes[slot]);
-    entry_path(c, "obj", ckey, ext, dst);
-    if (!store_atomic(dir, dst, data->p, data->len, 0600))
+    if (!entry_path(c, "obj", ckey, ext, dst) ||
+        !store_atomic(dir, dst, data->p, data->len, 0600))
         return false;
     *added += (long long)data->len;
     return true;
@@ -4003,7 +4095,7 @@ static void store(const struct cache *c, const char *ckey,
     }
     memcpy(meta.magic, ZCC_RESULT_MAGIC, sizeof meta.magic);
     memcpy(meta.key, ckey, HEXLEN);
-    meta.lengths[0] = (uint64_t)b.len;
+    zcl_write_u64_le(meta.lengths_le[0], (uint64_t)b.len);
     result_hash(&b, meta.hashes[0]);
 
     /* THE OBJECT IS PUBLISHED LAST. serve() decides an entry exists by the
@@ -4030,13 +4122,13 @@ static void store(const struct cache *c, const char *ckey,
     if (errfile && !store_sidecar(c, ckey, dir, ".err", errfile, pl,
                                   &meta, 2u, &e, &added))
         goto done;
-    entry_path(c, "obj", ckey, ".meta", dst);
-    if (!store_atomic(dir, dst, (const unsigned char *)&meta,
+    if (!entry_path(c, "obj", ckey, ".meta", dst) ||
+        !store_atomic(dir, dst, (const unsigned char *)&meta,
                       sizeof meta, 0600))
         goto done;
     added += (long long)sizeof meta;
-    entry_path(c, "obj", ckey, ".bin", dst);
-    if (store_atomic(dir, dst, b.p, b.len, st.st_mode & 07777u))
+    if (entry_path(c, "obj", ckey, ".bin", dst) &&
+        store_atomic(dir, dst, b.p, b.len, st.st_mode & 07777u))
         added += (long long)b.len;
 done:
     buf_free(&b);
@@ -4083,7 +4175,8 @@ static bool manifest_write(const struct cache *c, const char *pkey,
                            const char *ckey, const struct deps *d)
 {
     char dir[PATH_MAX], dst[PATH_MAX];
-    if (d->failed || d->n > 100000u || !entry_dir(c, "man", pkey, dir))
+    if (d->failed || d->n > 100000u ||
+        !entry_path(c, "man", pkey, "", dst) || !entry_dir(c, "man", pkey, dir))
         return false;
     struct buf b = { 0 };
     char line[PATH_MAX + 128];
@@ -4104,7 +4197,6 @@ static bool manifest_write(const struct cache *c, const char *pkey,
         buf_free(&b);
         return false;
     }
-    entry_path(c, "man", pkey, "", dst);
     bool ok = store_atomic(dir, dst, b.p, b.len, 0600);
     if (ok)
         grow(c, (long long)b.len);
@@ -4193,7 +4285,8 @@ static bool manifest_verify(const struct cache *c, const char *pkey,
     char p[PATH_MAX];
     struct buf b = { 0 };
     struct stat mst;
-    entry_path(c, "man", pkey, "", p);
+    if (!entry_path(c, "man", pkey, "", p))
+        return false;
     if (stat(p, &mst) != 0 || !read_file(p, &b)) {
         buf_free(&b);
         return false;
@@ -4210,7 +4303,7 @@ static bool manifest_verify(const struct cache *c, const char *pkey,
     }
     buf_free(&b);
     if (ok)
-        touch_if_stale(p, mst.st_mtime);
+        touch_if_stale(c, "man", pkey, "", mst.st_mtime);
     return ok;
 }
 
@@ -5651,6 +5744,9 @@ static void audit_compare(bool audit, bool had_cached, const char *key,
                     "zcc: AUDIT the cached artifact did NOT match a "
                     "fresh build — the fresh one was kept; report "
                     "this and run --zcc-clear\n");
+    } else {
+        fprintf(stderr, "zcc: AUDIT cannot read fresh object %s\n",
+                pl->out_path);
     }
     buf_free(&fresh);
 }
@@ -5833,6 +5929,33 @@ static int zcc_flight_stage(const struct cache *c, const struct plan *pl,
     return 2;
 }
 
+static bool audit_read_cached(const struct cache *c, const char *ckey,
+                              struct buf *cached)
+{
+    char path[PATH_MAX];
+    if (!entry_path(c, "obj", ckey, ".bin", path)) {
+        fprintf(stderr, "zcc: AUDIT cached object path too long for %s\n", ckey);
+        return false;
+    }
+    struct stat st;
+    int fd = result_open(path, &st);
+    if (fd < 0) {
+        if (errno != ENOENT)
+            fprintf(stderr, "zcc: AUDIT cannot open cached object %s: %s\n",
+                    path, strerror(errno));
+        return false;
+    }
+    bool ok = result_read_buf(fd, cached, (uint64_t)st.st_size);
+    if (!ok)
+        fprintf(stderr, "zcc: AUDIT cannot read cached object %s\n", path);
+    if (close(fd) != 0) {
+        fprintf(stderr, "zcc: AUDIT cannot close cached object %s: %s\n",
+                path, strerror(errno));
+        return false;
+    }
+    return ok;
+}
+
 /* Miss (or audit): run the real compiler, capturing stderr so a later
  * hit can reproduce the warnings the developer would have seen. */
 static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
@@ -5845,12 +5968,7 @@ static int zcc_compile_miss(const struct cache *c, const struct plan *pl,
              (int)getpid());
 
     struct buf cached_before = { 0 };
-    bool had_cached = false;
-    if (audit) {
-        char art[PATH_MAX];
-        entry_path(c, "obj", ckey, ".bin", art);
-        had_cached = read_file(art, &cached_before);
-    }
+    bool had_cached = audit && audit_read_cached(c, ckey, &cached_before);
 
     int rc = run_argv(cc_argv, NULL, errfile);
 

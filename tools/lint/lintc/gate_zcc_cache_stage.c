@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "lintc_text.h"
 #include "lintc.h"
@@ -102,13 +103,63 @@ static int artifact_kind(const char *sf)
     return 0;
 }
 
+static int object_repair(const char *tag, const char *const *env,
+                         const char *clean, const char *reason)
+{
+    char rebuilt[ZC_SHA], warm[ZC_SHA];
+    int start = zc_lines(zc.log);
+    if (zc_stage_build(tag, env, rebuilt))
+        return 1;
+    zc_disp("MISS", zcf("%s object was served as a HIT", tag));
+    zc_want(zc_lookup_after(zc.log, start, reason),
+            zcf("%s object did not record its lookup failure", tag));
+    if (zc_stage_build(zcf("%s-warm", tag), env, warm))
+        return 1;
+    zc_disp("HIT", zcf("%s object was not repaired", tag));
+    zc_want(strcmp(clean, rebuilt) == 0 && strcmp(clean, warm) == 0,
+            zcf("%s object repair changed the clean object bytes", tag));
+    return 0;
+}
+
+static int flip_object_byte(const char *path)
+{
+    FILE *f = fopen(path, "r+b");
+    if (!f)
+        return 1;
+    int byte = fgetc(f);
+    bool changed = byte != EOF && fseek(f, 0, SEEK_SET) == 0 &&
+                   fputc(byte ^ 1, f) != EOF;
+    return fclose(f) != 0 || !changed;
+}
+
+static int object_integrity(void)
+{
+    const char *const env[] = { zc_zd("integrity-cache"), NULL };
+    char clean[ZC_SHA], art[ZC_PATH];
+    if (zc_stage_build("integrity-cold", env, clean) ||
+        !zc_find_suffix(zcw("integrity-cache/obj"), ".bin", art, sizeof art))
+        return 1;
+    if (flip_object_byte(art) || object_repair("tampered", env, clean, "bin-integrity") ||
+        truncate(art, 1) != 0 || object_repair("truncated", env, clean, "bin-integrity"))
+        return 1;
+    /* A cache leaf replaced by a link is invalid even if the target matches. */
+    const char *saved = zcw("integrity-original.bin");
+    if (rename(art, saved) != 0 || symlink(saved, art) != 0 ||
+        object_repair("symlinked", env, clean, "bin-unavailable"))
+        return 1;
+    struct stat st;
+    zc_want(lstat(art, &st) == 0 && S_ISREG(st.st_mode),
+            "object repair did not replace the symlink with a regular file");
+    return 0;
+}
+
 int zc_sec_artifacts(void)
 {
     static const char *const kinds[] = { "bin", "dep", "err", "meta" };
     for (size_t i = 0; i < 4; i++)
         if (artifact_kind(kinds[i]))
             return 1;
-    return 0;
+    return object_integrity();
 }
 
 static void rsp_obj(const char *src, const char *obj, const char *failmsg)

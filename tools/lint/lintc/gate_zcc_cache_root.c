@@ -110,6 +110,28 @@ static int pk_unshared(void)
     return 0;
 }
 
+static int pk_cpath(void)
+{
+    const char *a = zcw("portable.a"), *b = zcw("portable.b");
+    if (pk_put_pair("cpath.c", "#include <cpath.h>\n"
+                   "int pk_cpath(void) { return CPATH_VALUE; }\n") ||
+        csr_mkdirs(zcf("%s/search", a)) || csr_mkdirs(zcf("%s/search", b)) ||
+        pk_put_pair("search/cpath.h", "#define CPATH_VALUE 42\n"))
+        return 1;
+    const char *const ea[] = { zcf("CPATH=%s/search", a), NULL };
+    const char *const eb[] = { zcf("CPATH=%s/search", b), NULL };
+    const char *const fresh[] = { eb[0], "ZCC_DISABLE=1", NULL };
+    if (pk_cc(a, "cpath.c", zcw("cpath.a.o"), 1, NULL, NULL, ea) ||
+        pk_cc(b, "cpath.c", zcw("cpath.b.o"), 1, NULL, NULL, eb))
+        return 1;
+    zc_disp("HIT", "portable key: a mapped CPATH changed the object key");
+    if (pk_cc(b, "cpath.c", zcw("cpath.fresh.o"), 1, NULL, NULL, fresh))
+        return 1;
+    zc_want(zc_same(zcw("cpath.b.o"), zcw("cpath.fresh.o")),
+            "portable key: the mapped CPATH hit differs from a fresh compile");
+    return 0;
+}
+
 /* A specs file (or plugin, or -wrapper) can make the driver read anything: the
  * unrelated variable must then be part of the key. */
 static int pk_env_specs(void)
@@ -315,5 +337,5 @@ int zc_sec_portable(void)
 {
     return pk_fixture() || pk_shared() || pk_unshared() || pk_env() ||
            pk_env_default() || pk_env_nonstock() || pk_side_flags() ||
-           pk_side_artifacts();
+           pk_side_artifacts() || pk_cpath();
 }
