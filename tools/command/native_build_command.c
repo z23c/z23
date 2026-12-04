@@ -447,7 +447,7 @@ void zcl_native_handle_metaverse_build_worker_revoke(
 {
     if (bf_forward_live(request, reply, "build_worker_revoke_owned")) return;
     const char *worker_id = bf_arg(request, "worker_id");
-    if (!worker_id) { bf_fail(reply, "MISSING_WORKER_ID", "worker_id is required", "", false); return; }
+    if (!worker_id) { bf_fail(reply, "MISSING_WORKER_ID", "worker_id is required. Run z23 metaverse build worker list, then provide the worker_id of the worker you want to revoke.", "", false); return; }
     struct node_db local, *ndb = NULL;
     if (!bf_open_write(request, reply, &local, &ndb)) return;
     struct zcl_result result = build_fabric_worker_revoke(

@@ -64,7 +64,7 @@ static bool mesh_status_rpc(struct json_value *input, const char *method,
         mesh_status_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                          ZCL_COMMAND_EXIT_INTERNAL, "ARG_BUILD_FAILED",
                          "normalize", false,
-                         "could not encode the mesh status request", method);
+                         "could not encode the mesh status request. Try again; if this continues, report this error with the command you ran.", method);
         return false;
     }
     zcl_native_bridge_ensure_rpc();
@@ -74,7 +74,7 @@ static bool mesh_status_rpc(struct json_value *input, const char *method,
         mesh_status_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                          ZCL_COMMAND_EXIT_TRANSIENT, "NODE_UNAVAILABLE",
                          "dispatch", true,
-                         "the running node returned no mesh status response",
+                         "the running node returned no mesh status response. Run z23 status to check the node connection, then try again.",
                          method);
         return false;
     }
@@ -86,7 +86,7 @@ static bool mesh_status_rpc(struct json_value *input, const char *method,
         mesh_status_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                          ZCL_COMMAND_EXIT_INTERNAL, "BAD_RPC_BODY",
                          "serialize", false,
-                         "the mesh status RPC returned an unreadable body",
+                         "the mesh status RPC returned an unreadable body. Try again; if this continues, report this error with the command you ran.",
                          method);
         return false;
     }

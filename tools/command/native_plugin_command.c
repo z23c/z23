@@ -71,7 +71,7 @@ static bool plg_begin(const struct zcl_command_request *request,
     if (!request || !reply)
         return false;
     if (!zcl_native_plugin_root(root, cap)) {
-        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, what, "Plugin store requires an absolute home directory and a path within the size limit");
+        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, what, "Plugin store requires an absolute home directory and a path within the size limit. Check that your home directory setting is a full path and leaves room for /.z23/plugins.");
         return false;
     }
     return true;
