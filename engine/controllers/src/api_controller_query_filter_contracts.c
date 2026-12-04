@@ -85,7 +85,8 @@ k_query_filter_contracts[] = {
         "service=bootstrap&write_safety=public_read_only",
         "exact-match filters over the static operation catalog",
         "invalid_service_operation_filter",
-        "invalid service operation filter",
+        "The service operation filter could not be applied. "
+        "Check allowed_filters and use the example to try again.",
     },
     {
         API_QUERY_FILTER_NAME_SERVICE_DIRECTORY,
@@ -97,7 +98,8 @@ k_query_filter_contracts[] = {
         "exact-match filters over the verified ZNAM service record "
         "projection",
         "invalid_name_service_filter",
-        "invalid name service filter",
+        "The name service filter could not be applied. "
+        "Check allowed_filters and use the example to try again.",
     },
 };
 
@@ -538,7 +540,9 @@ void api_query_filter_error_json(const char *contract_name,
     json_push_kv_str(out, "error", contract ? contract->error_code : "");
     json_push_kv_str(out, "message",
                      message && message[0] ? message :
-                     contract ? contract->default_error : "invalid filter");
+                     contract ? contract->default_error :
+                     "The filter could not be applied. Check the request's "
+                     "filter names and values, then try again.");
     api_query_filter_allowed_filters_json(contract_name, &allowed);
     json_push_kv(out, "allowed_filters", &allowed);
     json_free(&allowed);

@@ -43,9 +43,10 @@ static void api_cache_on_stall(struct liveness_contract *c)
     struct blocker_record rec;
     if (blocker_init(&rec, "api_cache_refresh_stalled", "op.api_cache_refresh",
                      BLOCKER_TRANSIENT,
-                     "REST /api cache-refresh thread stopped heartbeating; "
-                     "/api/blocks,/stats,/supply,/hodl are serving a stale "
-                     "cache indefinitely"))
+                     "Automatic updates have stopped responding. Data from "
+                     "/api/blocks,/stats,/supply,/hodl may be out of date. "
+                     "Run z23 dumpstate blocker to inspect the problem "
+                     "before relying on these values."))
         (void)blocker_set(&rec);
 }
 

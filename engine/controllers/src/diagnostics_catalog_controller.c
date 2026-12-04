@@ -122,7 +122,8 @@ bool diag_rpc_statecatalog(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "statecatalog\n"
-        "\nReturn the machine-readable catalog for dumpstate.\n"
+        "\nList the available diagnostic reports and how to read them.\n"
+        "Use a report's native_command or drilldowns to inspect a problem.\n"
         "\nResult: { schema, count, subsystems:[{ name, description, "
         "state_class, owner_shape, owner_file, freshness, cost, "
         "safety_level, accepted_keys, tests, drilldowns, ... }] }");
