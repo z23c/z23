@@ -22,6 +22,28 @@ bool gui_ui_table_row_rect(struct gui_ui *ui, const struct gui_node *n, int64_t 
 
 #define GROUP_TITLE_X 14
 
+/* Layout dimensions are nonnegative; intermediate sums stay wide until stored. */
+static int32_t layout_size(int64_t value)
+{
+    if (value <= 0) return 0;
+    return value > INT32_MAX ? INT32_MAX : (int32_t)value;
+}
+
+static int32_t layout_pos(int64_t value)
+{
+    if (value < INT32_MIN) return INT32_MIN;
+    return value > INT32_MAX ? INT32_MAX : (int32_t)value;
+}
+
+static struct gui_rect layout_frame(struct gui_rect r)
+{
+    int64_t room_w = (int64_t)INT32_MAX - r.x;
+    int64_t room_h = (int64_t)INT32_MAX - r.y;
+    r.w = layout_size(room_w < r.w ? room_w : r.w);
+    r.h = layout_size(room_h < r.h ? room_h : r.h);
+    return r;
+}
+
 int32_t gui_px(const struct gui_ui *ui, int32_t logical)
 {
     if (!(ui->scale > 0) || !isfinite(ui->scale)) return 0;
@@ -249,27 +271,28 @@ static int32_t child_avail(const struct gui_ui *ui, const struct gui_node *n,
     int32_t growers = 0;
     for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next)
         if (visible(&ui->tree->nodes[c]) && ui->tree->nodes[c].grow > 0) growers += ui->tree->nodes[c].grow;
-    int32_t a = inner - fixed_sum - gui_px(ui, n->gap) * (count_visible(ui, n) - 1);
+    int64_t a = (int64_t)inner - fixed_sum - (int64_t)gui_px(ui, n->gap) * (count_visible(ui, n) - 1);
     if (growers > 1) a = a * ch->grow / growers; /* equal shares, as arrange gives them */
-    return a < 0 ? 0 : a;
+    return layout_size(a);
 }
 
 static void measure_children(struct gui_ui *ui, struct gui_node *n, int32_t avail_w)
 {
-    int32_t inner = avail_w > 0 ? avail_w - 2 * gui_px(ui, n->pad) : 0, fixed_sum = 0;
+    int32_t inner = avail_w > 0 ? layout_size((int64_t)avail_w - 2 * (int64_t)gui_px(ui, n->pad)) : 0, fixed_sum = 0;
     for (int pass = n->dir == GUI_COL ? 1 : 0; pass < 2; pass++)
         for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) {
             struct gui_node *ch = &ui->tree->nodes[c];
             if (!in_pass(n, ch, pass)) continue;
             measure(ui, c, child_avail(ui, n, ch, inner, fixed_sum));
-            if (pass == 0 && n->dir == GUI_ROW) fixed_sum += ch->nat_w;
+            if (pass == 0 && n->dir == GUI_ROW) fixed_sum = layout_size((int64_t)fixed_sum + ch->nat_w);
         }
 }
 
 static void measure_box(struct gui_ui *ui, struct gui_node *n, int32_t avail_w)
 {
     int32_t pad = gui_px(ui, n->pad), gap = gui_px(ui, n->gap);
-    int32_t main_sum = 0, cross_max = 0, count = 0;
+    int64_t main_sum = 0;
+    int32_t cross_max = 0, count = 0;
     bool col = n->dir == GUI_COL;
     measure_children(ui, n, avail_w);
     for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) {
@@ -280,9 +303,9 @@ static void measure_box(struct gui_ui *ui, struct gui_node *n, int32_t avail_w)
         if (cr > cross_max) cross_max = cr;
         count++;
     }
-    if (count > 1) main_sum += gap * (count - 1);
-    n->nat_w = 2 * pad + (col ? cross_max : main_sum);
-    n->nat_h = 2 * pad + (col ? main_sum : cross_max);
+    if (count > 1) main_sum += (int64_t)gap * (count - 1);
+    n->nat_w = layout_size(2 * (int64_t)pad + (col ? cross_max : main_sum));
+    n->nat_h = layout_size(2 * (int64_t)pad + (col ? main_sum : cross_max));
 }
 
 static int32_t guisp_natural(int64_t content, int32_t pad)
@@ -336,7 +359,8 @@ struct flow {
 
 static void flow_totals(const struct gui_ui *ui, const struct gui_node *n, struct flow *f)
 {
-    int32_t total = 0, count = 0;
+    int64_t total = 0;
+    int32_t count = 0;
     for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) {
         const struct gui_node *ch = &ui->tree->nodes[c];
         if (!visible(ch)) continue;
@@ -344,9 +368,8 @@ static void flow_totals(const struct gui_ui *ui, const struct gui_node *n, struc
         else f->grow_sum += ch->grow;
         count++;
     }
-    if (count > 1) total += f->gap * (count - 1);
-    f->extra = (f->col ? f->in.h : f->in.w) - total;
-    if (f->extra < 0) f->extra = 0;
+    if (count > 1) total += (int64_t)f->gap * (count - 1);
+    f->extra = layout_size((f->col ? f->in.h : f->in.w) - total);
 }
 
 /* Main-axis size of one child: its natural size, or its share of the slack. */
@@ -355,7 +378,7 @@ static int32_t main_size(struct flow *f, const struct gui_node *ch)
     if (ch->grow <= 0) return f->col ? ch->nat_h : ch->nat_w;
     f->seen_grow += ch->grow;
     int32_t share = f->seen_grow == f->grow_sum ? f->extra - f->given
-                                                : f->extra * ch->grow / f->grow_sum;
+                                                : (int32_t)((int64_t)f->extra * ch->grow / f->grow_sum);
     f->given += share;
     return share;
 }
@@ -367,7 +390,7 @@ static int32_t cross_size(const struct gui_node *n, const struct gui_node *ch, b
     bool fixed = col ? ch->w != 0 : ch->h != 0;
     if (n->align == GUI_ALIGN_STRETCH && !fixed && ch->kind != GUI_BUTTON) cross = cross_avail;
     if (ch->kind == GUI_PROGRESS || ch->kind == GUI_TABLE) cross = col && !ch->w ? cross_avail : cross;
-    return cross > cross_avail ? cross_avail : cross;
+    return layout_size(cross > cross_avail ? cross_avail : cross);
 }
 
 static struct gui_rect child_rect(const struct gui_node *n, const struct gui_node *ch,
@@ -377,8 +400,8 @@ static struct gui_rect child_rect(const struct gui_node *n, const struct gui_nod
     int32_t cross = cross_size(n, ch, f->col, cross_avail), off = 0;
     if (n->align == GUI_ALIGN_CENTER) off = (cross_avail - cross) / 2;
     else if (n->align == GUI_ALIGN_END) off = cross_avail - cross;
-    return f->col ? (struct gui_rect){ f->in.x + off, f->pos, cross, main }
-                  : (struct gui_rect){ f->pos, f->in.y + off, main, cross };
+    return f->col ? (struct gui_rect){ layout_pos((int64_t)f->in.x + off), f->pos, cross, main }
+                  : (struct gui_rect){ f->pos, layout_pos((int64_t)f->in.y + off), main, cross };
 }
 
 /* Distribute main-axis space and place children. */
@@ -386,8 +409,9 @@ static void arrange_children(struct gui_ui *ui, struct gui_node *n,
                              struct gui_rect box, int32_t top_inset)
 {
     int32_t pad = gui_px(ui, n->pad);
-    struct flow f = { .in = { box.x + pad, box.y + pad + top_inset, box.w - 2 * pad,
-                              box.h - 2 * pad - top_inset },
+    struct flow f = { .in = { layout_pos((int64_t)box.x + pad), layout_pos((int64_t)box.y + pad + top_inset),
+                              layout_size((int64_t)box.w - 2 * (int64_t)pad),
+                              layout_size((int64_t)box.h - 2 * (int64_t)pad - top_inset) },
                       .gap = gui_px(ui, n->gap), .col = n->dir == GUI_COL };
     flow_totals(ui, n, &f);
     f.pos = f.col ? f.in.y : f.in.x;
@@ -402,12 +426,13 @@ static void arrange_children(struct gui_ui *ui, struct gui_node *n,
             main = ch->nat_h;
         }
         arrange(ui, c, fr);
-        f.pos += main + f.gap;
+        f.pos = layout_pos((int64_t)f.pos + main + f.gap);
     }
 }
 
 static void arrange(struct gui_ui *ui, uint16_t i, struct gui_rect fr)
 {
+    fr = layout_frame(fr);
     struct gui_node *n = &ui->tree->nodes[i];
     n->frame = fr;
     if (n->kind == GUI_BOX || n->kind == GUI_TABS) arrange_children(ui, n, fr, 0);
@@ -440,7 +465,7 @@ static struct gui_rect popup_anchor(struct gui_ui *ui, const struct gui_node *n)
         const struct gui_table_state *st = gui_ui_table_find(ui, a->id);
         struct gui_rect row;
         if (st && gui_ui_table_row_rect(ui, a, st->selected, &row)) {
-            int32_t x = ui->last_mx > row.x && ui->last_mx < row.x + row.w ? ui->last_mx : row.x + gui_px(ui, 24);
+            int32_t x = ui->last_mx > row.x && ui->last_mx < (int64_t)row.x + row.w ? ui->last_mx : layout_pos((int64_t)row.x + gui_px(ui, 24));
             return (struct gui_rect){ x, row.y, 0, row.h };
         }
     }
@@ -452,16 +477,19 @@ static void layout_popup(struct gui_ui *ui, uint16_t i)
     struct gui_node *n = &ui->tree->nodes[i];
     if (!n->pad) n->pad = 4;
     measure_box(ui, n, 0);
-    int32_t w = n->w ? gui_px(ui, n->w) : n->nat_w, h = n->nat_h;
+    int32_t w = layout_size(n->w ? gui_px(ui, n->w) : n->nat_w), h = n->nat_h;
     struct gui_rect a = popup_anchor(ui, n);
-    int32_t x = a.x, y = a.y + a.h;
-    if (x + w > ui->w) x = ui->w - w;
-    if (y + h > ui->h) y = a.y - h > 0 ? a.y - h : ui->h - h;
-    n->frame = (struct gui_rect){ x < 0 ? 0 : x, y < 0 ? 0 : y, w, h };
+    int32_t x = a.x, y = layout_pos((int64_t)a.y + a.h);
+    if ((int64_t)x + w > ui->w) x = layout_pos((int64_t)ui->w - w);
+    if ((int64_t)y + h > ui->h) y = layout_pos((int64_t)a.y - h > 0 ? (int64_t)a.y - h : (int64_t)ui->h - h);
+    n->frame = layout_frame((struct gui_rect){ x < 0 ? 0 : x, y < 0 ? 0 : y, w, h });
     arrange_children(ui, n, n->frame, 0);
     int32_t pad = gui_px(ui, n->pad);
-    for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next)
-        ui->tree->nodes[c].frame.w = w - 2 * pad; /* menu items span the menu */
+    for (uint16_t c = n->first; c != GUI_NONE; c = ui->tree->nodes[c].next) {
+        struct gui_node *ch = &ui->tree->nodes[c];
+        ch->frame.w = layout_size((int64_t)w - 2 * (int64_t)pad);
+        ch->frame = layout_frame(ch->frame); /* menu items span the menu */
+    }
 }
 
 static void layout_dialog(struct gui_ui *ui, uint16_t i)
@@ -471,13 +499,15 @@ static void layout_dialog(struct gui_ui *ui, uint16_t i)
     if (!n->pad) n->pad = 20;
     if (!n->gap) n->gap = 12;
     int32_t dw = gui_px(ui, n->w ? n->w : 440);
-    if (dw > ui->w - 2 * gui_px(ui, 16)) dw = ui->w - 2 * gui_px(ui, 16);
+    int32_t max_w = layout_size((int64_t)ui->w - 2 * (int64_t)gui_px(ui, 16));
+    dw = layout_size(dw > max_w ? max_w : dw);
     int32_t px = gui_ui_text_px(ui, GS_TITLE), asc, desc, lh;
     gui_font_metrics(GUI_FONT_STRONG, px, &asc, &desc, &lh);
     int32_t inset = lh + gui_px(ui, 12);
     measure_box(ui, n, dw);
-    int32_t dh = n->nat_h + inset;
-    if (dh > ui->h - 2 * gui_px(ui, 16)) dh = ui->h - 2 * gui_px(ui, 16);
+    int32_t dh = layout_size((int64_t)n->nat_h + inset);
+    int32_t max_h = layout_size((int64_t)ui->h - 2 * (int64_t)gui_px(ui, 16));
+    if (dh > max_h) dh = max_h;
     n->frame = (struct gui_rect){ (ui->w - dw) / 2, (ui->h - dh) / 3, dw, dh };
     arrange_children(ui, n, n->frame, inset);
     /* Children of a dialog box were measured at dw; re-arranged above. */
@@ -496,6 +526,8 @@ static void layout_dialogs(struct gui_ui *ui, uint16_t i)
 void gui_ui_layout(struct gui_ui *ui, int32_t w, int32_t h)
 {
     struct gui_tree *t = ui->tree;
+    w = layout_size(w);
+    h = layout_size(h);
     ui->w = w;
     ui->h = h;
     gui_split_sync(ui);

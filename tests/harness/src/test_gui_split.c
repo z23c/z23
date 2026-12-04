@@ -565,6 +565,91 @@ bool gui_split_pool_intact(const struct gui_ui *ui)
     return intact;
 }
 
+static int extreme_layout(struct gui_ui *ui)
+{
+    int bad = 0;
+    struct gui_tree *t = ui->tree;
+    gui_tree_begin(t);
+    gui_tabs(t, "extreme");
+    gui_tab(t, "a", "A", "a", true);
+    gui_tab(t, "b", "B", "b", false);
+    gui_end(t);
+    S_CHECK(finish(t));
+    gui_ui_rebind(ui);
+    sn(t, "a")->grow = INT16_MAX;
+    sn(t, "b")->grow = INT16_MAX;
+    gui_ui_layout(ui, INT32_MAX, INT32_MAX);
+    S_CHECK(sn(t, "a")->frame.w == INT32_MAX / 2);
+    S_CHECK(sn(t, "b")->frame.w == INT32_MAX - INT32_MAX / 2);
+    sn(t, "extreme")->pad = INT16_MAX;
+    sn(t, "extreme")->gap = INT16_MAX;
+    gui_ui_set_scale(ui, 16);
+    gui_ui_layout(ui, 1, 1);
+    S_CHECK(sn(t, "a")->frame.w == 0 && sn(t, "a")->frame.h == 0);
+    gui_ui_layout(ui, INT32_MIN, -1);
+    S_CHECK(ui->w == 0 && ui->h == 0);
+    gui_ui_set_scale(ui, 1);
+    return bad;
+}
+
+static int extreme_flow(struct gui_ui *ui)
+{
+    int bad = 0;
+    struct gui_tree *t = ui->tree;
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_ROW, GS_BODY);
+    for (unsigned i = 0; i < 3; ++i) {
+        char id[16];
+        snprintf(id, sizeof(id), "box.%u", i);
+        gui_box(t, id, GUI_ROW, GS_BODY);
+        gui_spacer(t, 1);
+        gui_end(t);
+    }
+    gui_end(t);
+    S_CHECK(finish(t));
+    gui_ui_rebind(ui);
+    gui_ui_layout(ui, 10, 10);
+    /* A negative gap must not overflow slack or subsequent origins. */
+    sn(t, "root")->gap = INT16_MIN;
+    sn(t, "root")->pad = INT16_MIN;
+    gui_ui_layout(ui, INT32_MAX, INT32_MAX);
+    for (unsigned i = 0; i < t->count; ++i) {
+        struct gui_rect r = t->nodes[i].frame;
+        S_CHECK(r.w >= 0 && r.h >= 0);
+        S_CHECK((int64_t)r.x + r.w <= INT32_MAX);
+        S_CHECK((int64_t)r.y + r.h <= INT32_MAX);
+    }
+    return bad;
+}
+
+static int extreme_dialog(struct gui_ui *ui)
+{
+    int bad = 0;
+    struct gui_tree *t = ui->tree;
+    gui_tree_begin(t);
+    gui_box(t, "root", GUI_COL, GS_BODY);
+    gui_dialog(t, "dialog", "Title", "cancel");
+    gui_button(t, "ok", GS_BUTTON, "OK", "ok");
+    gui_end(t);
+    gui_dialog(t, "popup", "", "cancel");
+    gui_button(t, "item", GS_BUTTON, "Item", "item");
+    gui_end(t);
+    gui_end(t);
+    S_CHECK(finish(t));
+    gui_ui_rebind(ui);
+    sn(t, "popup")->w = INT16_MIN;
+    ui->last_mx = INT32_MAX;
+    ui->last_my = INT32_MIN;
+    gui_ui_layout(ui, 0, 0);
+    S_CHECK(sn(t, "dialog")->frame.w == 0);
+    S_CHECK(sn(t, "dialog")->frame.h == 0);
+    S_CHECK(sn(t, "popup")->frame.w == 0);
+    gui_ui_layout(ui, INT32_MAX, INT32_MAX);
+    S_CHECK(sn(t, "dialog")->frame.w > 0);
+    S_CHECK(sn(t, "popup")->frame.w == 0);
+    return bad;
+}
+
 int gui_split_tests(void)
 {
     struct gui_tree *t = gui_tree_new();
@@ -595,6 +680,9 @@ int gui_split_tests(void)
     bad += invalid_builders(t);
     bad += invalid_groups(t);
     bad += ninth_split(t);
+    bad += extreme_layout(ui);
+    bad += extreme_flow(ui);
+    bad += extreme_dialog(ui);
     gui_ui_free(ui);
     gui_tree_free(t);
     return bad;
