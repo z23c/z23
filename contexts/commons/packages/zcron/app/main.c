@@ -14,7 +14,8 @@ static int parse_epoch(const char *text, long long *epoch) {
   char *end;
   long long value = strtoll(text, &end, 10);
   if (end == text || *end || errno == ERANGE) {
-    fprintf(stderr, "zcron: bad epoch\n");
+    fprintf(stderr, "zcron: bad epoch\n"
+                    "Enter AFTER_EPOCH as a whole number of seconds since 1970-01-01 UTC.\n");
     return 2;
   }
   *epoch = value;
@@ -26,7 +27,8 @@ static int parse_count(const char *text, int *count) {
   char *end;
   long value = strtol(text, &end, 10);
   if (end == text || *end || errno == ERANGE || value < INT_MIN || value > INT_MAX) {
-    fprintf(stderr, "zcron: bad count\n");
+    fprintf(stderr, "zcron: bad count\n"
+                    "Enter COUNT as a whole number, for example 5 for five upcoming times.\n");
     return 2;
   }
   *count = (int)value;

@@ -17,7 +17,10 @@ static int usage(void)
     fprintf(stderr,
         "usage: zfmt u64 <n> | i64 <n> | hex <n> | pad <n> <width>\n"
         "       zfmt double <v> <precision>\n"
-        "       zfmt template <name> <count>\n");
+        "       zfmt template <name> <count>\n"
+        "Format a number, or create a greeting with a name and count.\n"
+        "Use decimal input for <n>, including when choosing hex output.\n"
+        "Example: zfmt pad 42 5\n");
     return 2;
 }
 

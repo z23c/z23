@@ -25,7 +25,10 @@ static bool read_input(FILE *in, char *buf, size_t cap, size_t *len) {
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    fprintf(stderr, "usage: zglob PATTERN < lines\n");
+    fprintf(stderr, "usage: zglob PATTERN < lines\n"
+                    "Print input lines that match a wildcard pattern.\n"
+                    "Quote the pattern so your shell passes it unchanged.\n"
+                    "Example: zglob '*.txt' < files.txt\n");
     return 2;
   }
   const char *pat = argv[1];
