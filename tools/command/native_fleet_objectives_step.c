@@ -331,7 +331,7 @@ static bool stp_verdicts(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "SNAPSHOT_READ",
                                "decide", false, false,
-                               "cannot read the objectives snapshot file", "");
+                               "Cannot read the objectives snapshot file. Check that it exists and is readable.", "");
         return false;
     }
     for (size_t i = 0; i < sc->n_landed; i++)

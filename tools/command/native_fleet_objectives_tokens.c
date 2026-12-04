@@ -1120,7 +1120,7 @@ static bool tpv_build(struct json_value *data, const struct tpv_read *rd,
          json_push_kv_int(data, "skipped", rd->skipped) &&
          json_push_kv_str(data, "screen", screen);
     if (!ok)
-        (void)snprintf(reason, cap, "out of memory building the %s report",
+        (void)snprintf(reason, cap, "Not enough memory to build the %s report. Free memory and try again.",
                        TPV_LEAF);
     return ok;
 }

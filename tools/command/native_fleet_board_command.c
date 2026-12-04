@@ -981,7 +981,7 @@ bool zcl_native_fleet_board_post_note(const char *text, char *why,
         why[0] = 0;
     if (!text || !text[0]) {
         if (why)
-            (void)snprintf(why, why_cap, "empty board post text");
+            (void)snprintf(why, why_cap, "The board post is empty. Add text and try again.");
         return false;
     }
     struct json_value out;
