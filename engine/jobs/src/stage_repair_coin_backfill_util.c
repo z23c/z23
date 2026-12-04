@@ -98,7 +98,9 @@ bool coin_backfill_meta_present(struct sqlite3 *db, const char *key,
     *present = false;
     if (!progress_meta_get(db, key, blob, sizeof(blob), &n, present))
         LOG_FAIL("coin_backfill",
-                 "[coin_backfill] meta read failed key=%s", key);
+                 "[coin_backfill] meta read failed key=%s; cannot check saved "
+                 "repair progress. Check database availability and access "
+                 "before retrying.", key);
     return true;
 }
 

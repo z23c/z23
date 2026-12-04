@@ -292,7 +292,9 @@ static enum coin_backfill_scan_verdict scan_restart_from_floor(
     if (!repair_marker_forget(db, REPAIR_MARKER_KIND_COIN_BACKFILL_SCAN,
                               hole_height, hole_hash->data)) {
         LOG_WARN("stage_repair",
-                 "[coin_backfill] scan record delete failed h=%d", hole_height);
+                 "[coin_backfill] scan record delete failed h=%d; cannot "
+                 "restart the repair scan from its lower bound. Check "
+                 "database write access before retrying.", hole_height);
         return COIN_SCAN_GAP;
     }
     struct uint256 seed;

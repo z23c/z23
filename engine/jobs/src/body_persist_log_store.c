@@ -114,7 +114,9 @@ static bool add_column_if_missing(sqlite3 *db, const char *alter_sql)
         return true;
     bool dup = err && strstr(err, "duplicate column name") != NULL;
     if (!dup)
-        LOG_WARN("body_persist", "[body_persist] schema alter failed: %s",
+        LOG_WARN("body_persist", "[body_persist] schema alter failed: %s; "
+                 "could not update the block storage log table. Check database "
+                 "write access and available disk space before retrying.",
                  err ? err : "(no message)");
     if (err) sqlite3_free(err);
     return dup;
