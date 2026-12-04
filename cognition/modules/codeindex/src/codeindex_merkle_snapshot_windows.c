@@ -58,7 +58,7 @@ bool ci_merkle_snapshot_image_load_windows(
 {
     snapshot_load_reset_outputs(image_out, length_out, found);
     if (!root || !leaf || !image_out || !length_out || !found)
-        LOG_FAIL("codeindex", "invalid Windows Merkle snapshot load input");
+        LOG_FAIL("codeindex", "Cannot load the saved code index: provide a source directory, cache filename, and all result buffers.");
     char path[CI_PATH_MAX];
     struct platform_directory_transaction directory;
     platform_directory_transaction_init(&directory);
@@ -133,7 +133,7 @@ bool ci_merkle_snapshot_image_save_windows(
     size_t length)
 {
     if (!root || !leaf || !image || !length)
-        LOG_FAIL("codeindex", "invalid Windows Merkle snapshot save input");
+        LOG_FAIL("codeindex", "Cannot save the code index: provide a source directory, cache filename, and non-empty snapshot data.");
     char path[CI_PATH_MAX];
     struct platform_directory_transaction directory;
     platform_directory_transaction_init(&directory);
@@ -166,7 +166,7 @@ bool ci_merkle_snapshot_image_forget_windows(const char *root,
                                              const char *leaf)
 {
     if (!root || !leaf)
-        LOG_FAIL("codeindex", "invalid Windows Merkle snapshot forget input");
+        LOG_FAIL("codeindex", "Cannot remove the saved code index: provide a source directory and cache filename.");
     char path[CI_PATH_MAX];
     struct platform_directory_transaction directory;
     platform_directory_transaction_init(&directory);

@@ -976,9 +976,12 @@ bool rpc_agent_anchor_status(const struct json_value *params, bool help,
 {
     RPC_HELP(help, result,
         "anchorstatus [datadir]\n"
-        "\nRead a mint-anchor datadir's kernel store (consensus.db) and return the\n"
-        "sovereign-anchor producer state. This is a no-cookie static command\n"
-        "for offline/transient anchor mint services.\n");
+        "\nShow the progress of creating a chain checkpoint (an anchor).\n"
+        "Reads consensus.db in the given data directory without connecting\n"
+        "to a running node or requiring an RPC authentication cookie.\n"
+        "Use the data directory of the checkpoint creation service; if omitted,\n"
+        "uses the current node's data directory, or the current directory\n"
+        "when no node data directory is available.\n");
 
     struct rpc_params p;
     rpc_params_init(&p, params);
