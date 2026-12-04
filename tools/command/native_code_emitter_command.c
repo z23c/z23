@@ -560,7 +560,7 @@ static bool emit_gather(struct zcl_command_reply *reply, struct emit_ctx *ctx)
                             "code_emitter_sites");
     if (!ctx->sites) {
         emit_fail(reply, ZCL_COMMAND_EXIT_INTERNAL, "ALLOC",
-                  "could not allocate the site table", "");
+                  "There is not enough memory to list where this text is emitted. Free some memory and try again.", "");
         return false;
     }
     const char *prefer_path = NULL;

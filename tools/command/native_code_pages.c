@@ -305,7 +305,7 @@ void zcl_native_handle_code_pages_get(const struct zcl_command_request *request,
     const char *commit = pages_arg(request, "commit");
     char actual[65];
     if (!zcl_code_pages_subject(root, commit, path, actual)) {
-        pages_refuse(reply, "CODE_PAGES_SUBJECT", "exact committed directory could not be verified");
+        pages_refuse(reply, "CODE_PAGES_SUBJECT", "The directory could not be verified at this commit. Check that the commit exists locally and the path names a directory in that commit.");
         return;
     }
     struct codeindex *ci = codeindex_open_retrieval_view(root);

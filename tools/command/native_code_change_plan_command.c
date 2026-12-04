@@ -379,7 +379,7 @@ static void plan_push_unknowns(struct json_value *unknowns, bool found,
     plan_push_string(unknowns,
                      "field access, ownership, locks, database/events/blockers are not yet indexed");
     if (read_len >= PLAN_PATH_CAP)
-        plan_push_string(unknowns, "read file list reached its bounded cap");
+        plan_push_string(unknowns, "Only part of the read file list is shown. Narrow the symbol, intent, or patch to see a more focused plan.");
 }
 
 void zcl_native_handle_code_change_plan(
