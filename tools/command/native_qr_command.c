@@ -31,17 +31,17 @@ void zcl_native_handle_qr_show(const struct zcl_command_request *request,
     const char *payload = json_get_str(json_get(request->input, "payload"));
     const char *title = json_get_str(json_get(request->input, "title"));
     if (!payload || !payload[0]) {
-        nqr_fail(reply, "MISSING_PAYLOAD", "payload must be a non-empty string");
+        nqr_fail(reply, "MISSING_PAYLOAD", "Add the text or link to show as a non-empty payload string.");
         return;
     }
     size_t payload_len = strnlen(
         payload, ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX + 1u);
     if (payload_len > ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX) {
-        nqr_fail(reply, "PAYLOAD_TOO_LARGE", "payload exceeds 2048 bytes");
+        nqr_fail(reply, "PAYLOAD_TOO_LARGE", "The QR payload is too long. Shorten it to 2048 bytes or fewer.");
         return;
     }
     if (title && strnlen(title, 81u) > 80u) {
-        nqr_fail(reply, "TITLE_TOO_LARGE", "title exceeds 80 bytes");
+        nqr_fail(reply, "TITLE_TOO_LARGE", "The QR title is too long. Shorten it to 80 bytes or fewer.");
         return;
     }
     struct zcl_present_model_v1 model;

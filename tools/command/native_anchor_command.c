@@ -54,19 +54,19 @@ void zcl_native_handle_core_anchor_compose(
     uint8_t hash_type = 0;
     if (!anchor_digest_parse(digest_hex, digest)) {
         anchor_fail(reply, "INVALID_DIGEST",
-                    "digest must be exactly 64 hexadecimal characters",
+                    "Enter the digest as exactly 64 hexadecimal characters (0-9, a-f).",
                     "digest");
         return;
     }
     if (!anchor_hash_type_parse(hash_name, &hash_type)) {
         anchor_fail(reply, "INVALID_HASH_TYPE",
-                    "hash_type must be sha2, sha2-256, sha3, or sha3-256",
+                    "Choose sha2, sha2-256, sha3, or sha3-256 for hash_type.",
                     hash_name);
         return;
     }
     if (label && !zanc_label_valid(label, strlen(label))) {
         anchor_fail(reply, "INVALID_LABEL",
-                    "label must be at most 32 bytes of printable UTF-8",
+                    "Use a printable UTF-8 label of 32 bytes or fewer, or omit label.",
                     "label");
         return;
     }

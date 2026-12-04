@@ -30,7 +30,7 @@ static void nnp_fail(struct zcl_command_reply *reply,
 static const char *nnp_rpc_error(const struct json_value *body)
 {
     if (!body)
-        return "missing response body";
+        return "The node returned no response body. Check your node connection before trying again.";
     if (body->type == JSON_STR)
         return json_get_str(body);
     if (body->type != JSON_OBJ)
@@ -41,7 +41,7 @@ static const char *nnp_rpc_error(const struct json_value *body)
             return json_get_str(error);
         if (error->type == JSON_OBJ)
             return json_get_str(json_get(error, "message"));
-        return "node returned an unstructured RPC error";
+        return "The node reported an error without details. Check the node log for the cause.";
     }
     const struct json_value *code = json_get(body, "code");
     const struct json_value *message = json_get(body, "message");
