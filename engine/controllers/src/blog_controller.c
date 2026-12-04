@@ -139,6 +139,7 @@ size_t blog_serve(const char *datadir, const char *path,
             "<html><head><style>body{background:#0a0a0a;color:#e0e0e0;"
             "font-family:monospace;text-align:center;padding:80px 20px}"
             "</style></head><body><h1>404 Not Found</h1>"
+            "<p>This node has no blog directory configured. Return home to find available pages.</p>"
             "<p><a href='/' style='color:#00ff88'>Return home</a></p>"
             "</body></html>";
         return http_response(out, out_len, 404, "text/html",
@@ -152,6 +153,7 @@ size_t blog_serve(const char *datadir, const char *path,
             "<html><head><style>body{background:#0a0a0a;color:#e0e0e0;"
             "font-family:monospace;text-align:center;padding:80px 20px}"
             "</style></head><body><h1>403 Forbidden</h1>"
+            "<p>This page address is not allowed. Return home and choose a page link.</p>"
             "<p><a href='/' style='color:#00ff88'>Return home</a></p>"
             "</body></html>";
         return http_response(out, out_len, 403, "text/html",
@@ -179,6 +181,7 @@ size_t blog_serve(const char *datadir, const char *path,
             "<html><head><style>body{background:#0a0a0a;color:#e0e0e0;"
             "font-family:monospace;text-align:center;padding:80px 20px}"
             "</style></head><body><h1>404 Not Found</h1>"
+            "<p>This blog page could not be found. Check the address or return home.</p>"
             "<p><a href='/' style='color:#00ff88'>Return home</a></p>"
             "</body></html>";
         return http_response(out, out_len, 404, "text/html",
@@ -189,13 +192,16 @@ size_t blog_serve(const char *datadir, const char *path,
             "<html><head><style>body{background:#0a0a0a;color:#e0e0e0;"
             "font-family:monospace;text-align:center;padding:80px 20px}"
             "</style></head><body><h1>403 Forbidden</h1>"
+            "<p>This blog file cannot be served safely. Return home and choose another page.</p>"
             "<p><a href='/' style='color:#00ff88'>Return home</a></p>"
             "</body></html>";
         return http_response(out, out_len, 403, "text/html",
                              body, strlen(body));
     }
     if (read_result != PLATFORM_SAFE_ROOT_READ_OK) {
-        const char *msg = "<h1>500 File too large</h1>";
+        const char *msg = "<h1>500 File too large</h1>"
+            "<p>The blog file could not be read or exceeds the response size limit. "
+            "Ask the site owner to check the file and its size.</p>";
         return http_response(out, out_len, 500, "text/html",
                              msg, strlen(msg));
     }

@@ -526,7 +526,8 @@ bool fleet_status_rpc(const struct json_value *params, bool help,
     s = zcl_calloc(1, sizeof *s, "fleet_status");
     if (!s || !fleet_status_current(s)) {
         free(s);
-        json_set_str(result, "out of memory");
+        json_set_str(result,
+            "There is not enough memory to read fleet status. Free memory on this node and try again.");
         return false;
     }
     fleet_status_render(s, result);

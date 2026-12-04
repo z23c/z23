@@ -165,7 +165,8 @@ static void umc_fail_absent(struct zcl_command_reply *reply)
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                            ZCL_COMMAND_EXIT_FAILED, "MIRROR_ABSENT",
                            "handle", false, false,
-                           "the utxo mirror service is not running", "");
+                           "The UTXO mirror service is not running. Check the node's "
+                           "startup logs before requesting a rebuild.", "");
 }
 
 /* ── In-node path ───────────────────────────────────────────── */
