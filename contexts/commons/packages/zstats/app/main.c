@@ -44,7 +44,7 @@ static bool accept_token(zstats *s, struct input_token *token)
 {
     double value;
     if (!parse_number(token->data, &value)) {
-        fprintf(stderr, "zstats: bad number on stdin\n");
+        fprintf(stderr, "zstats: bad number on stdin; separate numbers with spaces or newlines, for example: 1 2 3\n");
         return false;
     }
     zstats_add(s, value);
@@ -55,7 +55,7 @@ static bool accept_token(zstats *s, struct input_token *token)
 static int accept_byte(zstats *s, struct input_token *token, unsigned char byte)
 {
     if (byte == 0) {
-        fprintf(stderr, "zstats: bad number on stdin (NUL byte)\n");
+        fprintf(stderr, "zstats: bad number on stdin (NUL byte); use a text file with numbers separated by spaces or newlines\n");
         return 2;
     }
     if (isspace(byte)) {

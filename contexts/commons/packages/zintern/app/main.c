@@ -20,7 +20,7 @@ static int record_output(struct output_state *out, int result)
 static int finish_output(const struct output_state *out, int result)
 {
     if (out->attempted && (out->failed || fflush(stdout) != 0 || ferror(stdout))) {
-        fprintf(stderr, "zintern: output write failed\n");
+        fprintf(stderr, "zintern: output write failed; check that the destination is writable and has space, then try again\n");
         return 2;
     }
     return result;
@@ -53,7 +53,7 @@ static int run_lines(zintern *p, struct output_state *out)
         if (record_output(out, printf("%u\t%.*s\n", id, (int)n, line))) return 2;
     }
     if (ferror(stdin)) {
-        fprintf(stderr, "zintern: input read failed\n");
+        fprintf(stderr, "zintern: input read failed; check that the input file is readable, then try again\n");
         return 2;
     }
     return 0;

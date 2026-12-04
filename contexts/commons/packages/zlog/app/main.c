@@ -17,7 +17,7 @@ static void stderr_emit(void *ctx, const char *line)
 static int finish_output(FILE *out, int status)
 {
     if (fflush(out) == EOF || ferror(out)) {
-        fputs("zlog: write error\n", stderr);
+        fputs("zlog: write error; check that the log destination is writable and has space, then try again\n", stderr);
         return 1;
     }
     return status;
