@@ -330,6 +330,30 @@ static void inject_view(int num_peers, int64_t our_h, int64_t modal,
 }
 
 /* ── 3a. net_tip_regression ──────────────────────────────────────────── */
+static int tip_regression_bounds(void)
+{
+    int failures = 0;
+    net_tip_regression_test_reset();
+    net_tip_regression_test_set_now(1000);
+    inject_view(3, 100, INT64_MAX - 1, INT64_MAX, false, -1);
+    NM_CHECK(!net_tip_regression_test_detect());
+    net_tip_regression_test_set_now(1901);
+    inject_view(3, 100, INT64_MAX, INT64_MAX, false, -1);
+    NM_CHECK(!net_tip_regression_test_detect()); /* only one block advanced */
+
+    net_tip_regression_test_reset();
+    net_tip_regression_test_set_now(1000);
+    inject_view(3, 100, INT64_MAX - 2, INT64_MAX, false, -1);
+    NM_CHECK(!net_tip_regression_test_detect());
+    net_tip_regression_test_set_now(999);
+    inject_view(3, 100, INT64_MAX, INT64_MAX, false, -1);
+    NM_CHECK(!net_tip_regression_test_detect()); /* backward clock */
+    net_tip_regression_test_set_now(1901);
+    NM_CHECK(net_tip_regression_test_detect()); /* exact margin */
+    net_tip_regression_test_reset();
+    return failures;
+}
+
 static int test_tip_regression_condition(void)
 {
     int failures = 0;
@@ -549,6 +573,7 @@ int test_network_monitor(void)
     failures += test_prune_diagnostic();
     failures += test_consensus_view();
     failures += test_tip_regression_condition();
+    failures += tip_regression_bounds();
     failures += test_tip_regression_rejects_malformed_window();
     failures += test_fork_condition();
     failures += test_partition_condition();

@@ -77,7 +77,8 @@ static bool detect_net_tip_regression(void)
     int64_t modal_at = atomic_load(&g_modal_at_since);
     if (frozen >= ntr_regression_secs() &&
         modal_at >= 0 &&
-        modal >= modal_at + NET_TIP_REGRESSION_MODAL_MARGIN &&
+        modal >= modal_at &&
+        modal - modal_at >= NET_TIP_REGRESSION_MODAL_MARGIN &&
         maxh > our) {
         atomic_store(&g_our_height_at_detect, our);
         return true;
