@@ -653,7 +653,7 @@ static int hdl_preflight(const char *denylist, const char *scan_dir, const char 
 
     if (access(denylist, R_OK) != 0) {
         fprintf(err, "check_hotswap_denied_leaves: FATAL — denylist '%s' "
-                "missing/unreadable.\n", denylist);
+                "missing/unreadable. Restore the tracked denylist and check read permissions, then rerun this check.\n", denylist);
         fputs("  An absent denylist does NOT mean 'nothing is denied'. Refusing\n"
               "  to report 'clean' with no owner decision to enforce.\n", err);
         return 2;
@@ -661,12 +661,12 @@ static int hdl_preflight(const char *denylist, const char *scan_dir, const char 
     struct stat cst, sst;
     if (stat(catalog, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
         fprintf(err, "check_hotswap_denied_leaves: FATAL — command catalog "
-                "'%s' missing.\n", catalog);
+                "'%s' missing. Run this check from the repository root and confirm the command catalog directory exists.\n", catalog);
         return 2;
     }
     if (stat(scan_dir, &sst) != 0 || !S_ISDIR(sst.st_mode)) {
         fprintf(err, "check_hotswap_denied_leaves: FATAL — scan dir '%s' "
-                "missing.\n", scan_dir);
+                "missing. Check the scan directory path and run from the repository root.\n", scan_dir);
         return 2;
     }
     return 0;

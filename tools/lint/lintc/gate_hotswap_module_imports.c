@@ -863,7 +863,8 @@ static int hmi_take_override(struct hmi_ctx *c, const char *var,
     }
     size_t n = strlen(scratch);
     if (strncmp(v, scratch, n) != 0 || v[n] != '/') {
-        fprintf(c->err, "%s: FATAL — %s must live under %s, got: %s\n", k_gate,
+        fprintf(c->err, "%s: FATAL — %s must live under %s, got: %s\n"
+                "  Use a fixture inside that scratch directory for self-tests; unset the override for a normal repository check.\n", k_gate,
                 what, scratch, v);
         return 2;
     }

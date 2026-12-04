@@ -932,7 +932,9 @@ int check_windows_cross_syntax_run(int argc, char **argv)
     if (argc == 1 && argv[0] && strncmp(argv[0], "--screen-file=", 14) == 0 && argv[0][14])
         return wcs_begin_mode(0, argv[0] + 14);
     if (argc != 0) {
-        fprintf(stderr, "%s: usage: check-windows-cross-syntax [--screen-file=FILE]\n", k_wcs_gate);
+        fprintf(stderr, "%s: usage: check-windows-cross-syntax [--screen-file=FILE]\n"
+                "  Run without arguments for the full Windows syntax check, or use --screen-file=FILE for a partial local check of one source file.\n"
+                "  Use --self-test to check the lint tool itself. Choose one mode per run.\n", k_wcs_gate);
         return 2;
     }
     return wcs_begin(0);
