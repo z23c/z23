@@ -24,11 +24,11 @@ enum vcs_service_credit_result vcs_service_book_accept_receipt(
         vcs_service_receipt_verify(wire, len, &receipt);
     if (verr != VCS_SERVICE_RECEIPT_OK)
         LOG_RETURN(VCS_SERVICE_CREDIT_UNVERIFIED, "vcs.service-receipt",
-                   "accept: receipt verify failed (%d)", (int)verr);
+                   "Cannot credit this transfer: receipt verification failed (%d); request a valid receipt signed by both transfer participants", (int)verr);
 
     if (day < receipt.day_start || day > receipt.day_end)
         LOG_RETURN(VCS_SERVICE_CREDIT_WINDOW, "vcs.service-receipt",
-                   "accept: day %lld outside [%lld, %lld]",
+                   "Cannot credit this transfer for day %lld: the receipt covers days %lld through %lld; use a receipt covering the requested day",
                    (long long)day, (long long)receipt.day_start,
                    (long long)receipt.day_end);
 
@@ -38,7 +38,7 @@ enum vcs_service_credit_result vcs_service_book_accept_receipt(
         memcmp(local_pubkey, receipt.downloader_pubkey, 33) == 0;
     if (local_uploader == local_downloader)
         LOG_RETURN(VCS_SERVICE_CREDIT_NOT_PARTY, "vcs.service-receipt",
-                   "accept: local key is not exactly one receipt endpoint");
+                   "Cannot credit this transfer: the local key must identify exactly one participant; use the identity that sent or received the data");
 
     uint8_t receipt_id[VCS_SERVICE_RECEIPT_ID_BYTES];
     vcs_service_receipt_id(&receipt, receipt_id);

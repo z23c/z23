@@ -155,7 +155,7 @@ enum vcs_service_receipt_error vcs_service_receipt_serialize(
                    "serialize: null argument");
     if (cap < VCS_SERVICE_RECEIPT_WIRE_BYTES)
         LOG_RETURN(VCS_SERVICE_RECEIPT_ERR_WIRE, "vcs.service-receipt",
-                   "serialize: cap %zu < %u", cap,
+                   "Cannot save the transfer receipt: the output buffer holds %zu bytes; provide at least %u bytes", cap,
                    (unsigned)VCS_SERVICE_RECEIPT_WIRE_BYTES);
 
     size_t off = 0;
@@ -208,7 +208,7 @@ enum vcs_service_receipt_error vcs_service_receipt_parse(
     if (len != VCS_SERVICE_RECEIPT_WIRE_BYTES ||
         memcmp(wire, VCS_SERVICE_RECEIPT_MAGIC, 4) != 0)
         LOG_RETURN(VCS_SERVICE_RECEIPT_ERR_WIRE, "vcs.service-receipt",
-                   "parse: len %zu magic mismatch", len);
+                   "Cannot read the transfer receipt: its size (%zu bytes) or format is invalid; request a complete receipt from the sender", len);
 
     size_t off = 4;
     memcpy(out->uploader_pubkey, wire + off,

@@ -555,7 +555,7 @@ bool vcs_devloop_mirror_record(
         reused_out);
     if (!ok)
         LOG_WARN("vcs.devloop.mirror",
-                 "mirror receipt append or exact retry validation failed");
+                 "Could not record the mirror receipt or confirm a matching retry; check the repository's mirror receipt log and write access before retrying");
     return ok;
 #else
     char lock_path[PATH_MAX], log_path[PATH_MAX];
@@ -570,7 +570,7 @@ bool vcs_devloop_mirror_record(
         reused_out);
     if (!ok)
         LOG_WARN("vcs.devloop.mirror",
-                 "mirror receipt append or exact retry validation failed");
+                 "Could not record the mirror receipt or confirm a matching retry; check the repository's mirror receipt log and write access before retrying");
     return ok;
 #endif
 }
