@@ -19,6 +19,7 @@
 
 #include "test/test_core.h"
 #include "base/hex.h"
+#include "base/frame.h"
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex.h"
 #include "config/command_catalog.h"
@@ -1827,9 +1828,39 @@ static int test_code_packet_structured_only(void)
     return failures;
 }
 
+/* Also compiled by the bounded single-TU text-builder regression runner. */
+static int pkt_text_builder_bounds(void)
+{
+    struct zcl_frame frame = {0};
+    struct pk_sb sb = {.fr = &frame};
+    int failures = 0;
+    pk_sb_raw(&sb, "abc", 3);
+    char *saved = sb.p;
+    size_t cap = sb.cap;
+    pk_sb_raw(&sb, "x", SIZE_MAX);
+    failures += !sb.over || sb.p != saved || sb.len != 3 || sb.cap != cap;
+    failures += sb.p == NULL || strcmp(sb.p, "abc") != 0;
+    pk_sb_raw(&sb, "ignored", 7);
+    failures += sb.len != 3;
+    pk_sb_reset(&sb);
+    uint64_t before = frame.total;
+    pk_sb_add(&sb, "%*s", PK_SB_MAX, "");
+    failures += !sb.over || sb.p != NULL || frame.total != before;
+    pk_sb_reset(&sb);
+    pk_sb_add(&sb, "%*s", PK_SB_MAX - 1, "");
+    failures += sb.over || sb.len != PK_SB_MAX - 1;
+    failures += sb.p == NULL || sb.p[sb.len] != '\0';
+    before = frame.total;
+    pk_sb_add(&sb, "%s", "x");
+    failures += !sb.over || frame.total != before;
+    zcl_frame_free(&frame);
+    return failures;
+}
+
 int test_code_packet(void)
 {
     int failures = 0;
+    failures += pkt_text_builder_bounds();
     failures += test_code_packet_excerpt_verbatim();
     failures += test_code_packet_long_function_elided();
     failures += test_code_packet_file_context();

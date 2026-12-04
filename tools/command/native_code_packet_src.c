@@ -30,7 +30,7 @@ void pk_sb_reset(struct pk_sb *sb)
 
 static bool pk_sb_reserve(struct pk_sb *sb, size_t extra)
 {
-    if (sb->len + extra + 1 > PK_SB_MAX) {
+    if (sb->len >= PK_SB_MAX || extra >= PK_SB_MAX - sb->len) {
         sb->over = true;
         return false;
     }
@@ -65,7 +65,8 @@ void pk_sb_add(struct pk_sb *sb, const char *fmt, ...)
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n < 0) {
+    if (n < 0 || sb->len >= PK_SB_MAX ||
+        (size_t)n >= PK_SB_MAX - sb->len) {
         sb->over = true;
         return;
     }
