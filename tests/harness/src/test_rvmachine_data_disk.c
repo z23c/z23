@@ -793,10 +793,90 @@ static int t_public_owner(void)
     return failures;
 }
 
+/* S502 bounds cases: also extracted verbatim by the native focused runner. */
+static bool bounds_disk_read(void *ctx, uint64_t off, void *buf, size_t n)
+{
+    (void)ctx;
+    (void)off;
+    memset(buf, 0, n);
+    return true;
+}
+
+static int t_machine_bus_bounds(void)
+{
+    int failures = 0;
+    struct rvmachine *m = NULL;
+    struct rvmachine_config c = {.ram_bytes = RAM};
+    uint64_t value = UINT64_MAX;
+    TEST("rvmachine: bus NULL, wrapping and slot crossing accesses refuse") {
+        ASSERT_EQ(rvmachine_io_load(NULL, RVMACHINE_UART_BASE, 1, &value), -1);
+        ASSERT_EQ(rvmachine_io_store(NULL, RVMACHINE_UART_BASE, 1, 0), -1);
+        ASSERT_EQ(rvmachine_disk_open(&c.disk, 4097, bounds_disk_read, NULL), RVMACHINE_OK);
+        ASSERT_EQ(rvmachine_create(&m, &c), RVMACHINE_OK);
+        ASSERT_EQ(rvmachine_io_load(m, RVMACHINE_UART_BASE, 1, NULL), -1);
+        ASSERT_EQ(rvmachine_io_load(m, UINT64_MAX, 8, &value), -1);
+        ASSERT_EQ(rvmachine_io_load(m, RVMACHINE_VIRTIO_BASE + 4095, 2, &value), -1);
+        ASSERT_EQ(rvmachine_io_store(m, RVMACHINE_VIRTIO_BASE + 4095, 4, 0), -1);
+        ASSERT_EQ(rvmachine_io_load(m, RVMACHINE_VIRTIO_BASE, 4, &value), 0);
+        ASSERT_EQ(value, RVVIRTIO_MAGIC);
+        uint8_t byte = 0;
+        ASSERT(!m->blk.dev.mem.read(m, UINT64_MAX, &byte, 1));
+        ASSERT(!m->blk.dev.mem.read(m, RVMACHINE_RAM_BASE, NULL, 1));
+        ASSERT(!m->blk.dev.mem.write(m, RVMACHINE_RAM_BASE, NULL, 1));
+        ASSERT(!m->blk.dev.mem.read(NULL, RVMACHINE_RAM_BASE, &byte, 1));
+        ASSERT(!m->blk.dev.mem.read(m, RVMACHINE_RAM_BASE + RAM, &byte, 1));
+        ASSERT(m->blk.dev.mem.read(m, RVMACHINE_RAM_BASE + RAM, &byte, 0));
+        ASSERT(!rvmachine_disk_read(m->disk, UINT64_MAX, &byte, 1));
+        ASSERT(!rvmachine_disk_write(m->disk, 4096, &byte, SIZE_MAX));
+        ASSERT(rvmachine_disk_write(m->disk, 4096, &byte, 1));
+        PASS();
+    } _test_next:;
+    rvmachine_destroy(m);
+    return failures;
+}
+
+static int t_machine_loader_bounds(void)
+{
+    int failures = 0;
+    struct rvmachine *m = NULL;
+    struct rvmachine_config c = {.ram_bytes = RAM};
+    uint8_t image[128] = {0x7f, 'E', 'L', 'F', 2, 1};
+    uint8_t dtb[RVMACHINE_DTB_MAX];
+    size_t len = 99;
+    TEST("rvmachine: DTB sizes and ELF truncation refuse before writes") {
+        ASSERT_EQ(rvmachine_build_dtb(0, NULL, dtb, sizeof dtb, &len), RVMACHINE_ERR_ARG);
+        ASSERT_EQ(len, 0u);
+        ASSERT_EQ(rvmachine_build_dtb(UINT64_MAX, NULL, dtb, sizeof dtb, &len), RVMACHINE_ERR_ARG);
+        ASSERT_EQ(rvmachine_build_dtb(RAM, NULL, dtb, 1, &len), RVMACHINE_ERR_FDT);
+        ASSERT_EQ(rvmachine_retired(NULL), 0u);
+        ASSERT_EQ(rvmachine_time(NULL), 0u);
+        ASSERT_EQ(rvmachine_create(&m, &c), RVMACHINE_OK);
+        for (size_t n = 4; n < 64; n++)
+            ASSERT_EQ(rvmachine_load_kernel(m, image, n), RVMACHINE_ERR_IMAGE);
+        zcl_write_u16_le(image + 18, 243);
+        zcl_write_u64_le(image + 32, UINT64_MAX);
+        zcl_write_u16_le(image + 54, 56);
+        zcl_write_u16_le(image + 56, 1);
+        ASSERT_EQ(rvmachine_load_kernel(m, image, sizeof image), RVMACHINE_ERR_IMAGE);
+        size_t saved_size = m->mem.size;
+        m->mem.size = 1;
+        const uint8_t flat[4] = {0x6f, 0, 0, 0};
+        ASSERT_EQ(rvmachine_load_kernel(m, flat, sizeof flat), RVMACHINE_ERR_IMAGE_RANGE);
+        ASSERT(rvmachine_dtb(m, &len) == NULL);
+        ASSERT_EQ(len, 0u);
+        m->mem.size = saved_size;
+        ASSERT_EQ(rvmachine_load_kernel(m, flat, sizeof flat), RVMACHINE_OK);
+        PASS();
+    } _test_next:;
+    rvmachine_destroy(m);
+    return failures;
+}
+/* S502 bounds cases end. */
+
 int test_rvmachine_data_disk(void);
 int test_rvmachine_data_disk(void)
 {
-    return t_names() + t_commands() + t_bad_names() + t_lock() + t_slot_absent() +
+    return t_machine_bus_bounds() + t_machine_loader_bounds() + t_names() + t_commands() + t_bad_names() + t_lock() + t_slot_absent() +
            t_routing() + t_persistence() + t_errors() + t_boot() + t_levels() + t_z23_mode() + t_files() +
            t_status_state() + t_public_owner();
 }

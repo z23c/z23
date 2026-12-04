@@ -440,6 +440,7 @@ static void uart_store(struct rvmachine *m, uint64_t off, uint64_t val)
 
 static bool ram_span(const struct rvmachine *m, uint64_t gpa, size_t n)
 {
+    if (m == NULL || m->mem.bytes == NULL) return false;
     if (gpa < m->mem.base) return false;
     uint64_t off = gpa - m->mem.base;
     return off <= m->mem.size && n <= m->mem.size - off;
@@ -448,7 +449,7 @@ static bool ram_span(const struct rvmachine *m, uint64_t gpa, size_t n)
 static bool virtio_mem_read(void *ctx, uint64_t gpa, void *buf, size_t n)
 {
     struct rvmachine *m = ctx;
-    if (!ram_span(m, gpa, n)) return false;
+    if (buf == NULL || !ram_span(m, gpa, n)) return false;
     memcpy(buf, m->mem.bytes + (gpa - m->mem.base), n);
     return true;
 }
@@ -466,7 +467,7 @@ static void virtio_note_ram(struct rvmachine *m, uint64_t gpa, size_t n)
 static bool virtio_mem_write(void *ctx, uint64_t gpa, const void *buf, size_t n)
 {
     struct rvmachine *m = ctx;
-    if (!ram_span(m, gpa, n)) return false;
+    if (buf == NULL || !ram_span(m, gpa, n)) return false;
     memcpy(m->mem.bytes + (gpa - m->mem.base), buf, n);
     virtio_note_ram(m, gpa, n);
     return true;
@@ -598,6 +599,7 @@ static int virtio_load(struct rvmachine *m, uint64_t rel, unsigned nbytes,
     struct rvvirtio_dev *dev = virtio_slot(m, rel / RVMACHINE_VIRTIO_STRIDE);
     uint64_t off = rel % RVMACHINE_VIRTIO_STRIDE;
     uint64_t v;
+    if (nbytes > RVMACHINE_VIRTIO_STRIDE - off) return -1;
     if (off < RVVIRTIO_REG_CONFIG && (nbytes != 4u || (off & 3u) != 0u)) return -1;
     if (dev == NULL) {
         *out = off < RVVIRTIO_REG_CONFIG ? virtio_empty_read(off) : 0;
@@ -614,6 +616,7 @@ static int virtio_store(struct rvmachine *m, uint64_t rel, unsigned nbytes,
 {
     struct rvvirtio_dev *dev = virtio_slot(m, rel / RVMACHINE_VIRTIO_STRIDE);
     uint64_t off = rel % RVMACHINE_VIRTIO_STRIDE;
+    if (nbytes > RVMACHINE_VIRTIO_STRIDE - off) return -1;
     if (off < RVVIRTIO_REG_CONFIG && (nbytes != 4u || (off & 3u) != 0u)) return -1;
     if (dev != NULL && nbytes == 4u) {
         bool port_reset = dev == &m->con.dev && off == RVVIRTIO_REG_STATUS && val == 0u;
@@ -662,6 +665,7 @@ int rvmachine_io_load(void *ctx, uint64_t paddr, unsigned nbytes, uint64_t *out)
 {
     struct rvmachine *m = ctx;
     int rc = -1;
+    if (m == NULL || out == NULL) return -1;
     m->sched.io_events++;
     if (nbytes == 0 || nbytes > 8u) return -1;
     if (in_region(paddr, nbytes, RVMACHINE_UART_BASE, RVMACHINE_UART_SIZE)) {
@@ -680,6 +684,7 @@ int rvmachine_io_store(void *ctx, uint64_t paddr, unsigned nbytes, uint64_t val)
 {
     struct rvmachine *m = ctx;
     int rc = -1;
+    if (m == NULL) return -1;
     m->sched.io_events++;
     if (nbytes == 0 || nbytes > 8u) return -1;
     if (in_region(paddr, nbytes, RVMACHINE_UART_BASE, RVMACHINE_UART_SIZE)) {

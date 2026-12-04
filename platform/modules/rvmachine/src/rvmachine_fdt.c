@@ -178,6 +178,9 @@ enum rvmachine_status rvmachine_build_dtb(uint64_t ram_bytes, const char *bootar
 {
     struct dtb d;
     if (buf == NULL || len == NULL) return RVMACHINE_ERR_ARG;
+    *len = 0;
+    if (ram_bytes == 0 || ram_bytes > UINT64_MAX - RVMACHINE_RAM_BASE)
+        return RVMACHINE_ERR_ARG;
     if (bootargs != NULL && strlen(bootargs) >= RVMACHINE_BOOTARGS_MAX)
         return RVMACHINE_ERR_ARG;
     d.st = fdt_writer_init(&d.w, buf, cap);

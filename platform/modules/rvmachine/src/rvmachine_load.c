@@ -52,6 +52,8 @@ static bool is_elf64_riscv(const uint8_t *image, size_t len)
 static uint64_t image_ceiling(const struct rvmachine *m)
 {
     uint64_t limit = RVMACHINE_RAM_BASE + RVMACHINE_IMAGE_LIMIT;
+    if (m->mem.size < RVMACHINE_IMAGE_LIMIT)
+        limit = RVMACHINE_RAM_BASE + m->mem.size;
     return limit < m->dtb_addr ? limit : m->dtb_addr;
 }
 
@@ -233,6 +235,8 @@ enum rvmachine_status rvmachine_load_kernel(struct rvmachine *m,
 {
     enum rvmachine_status st;
     if (m == NULL || image == NULL) return RVMACHINE_ERR_ARG;
+    if (m->mem.bytes == NULL || m->mem.base != RVMACHINE_RAM_BASE)
+        return RVMACHINE_ERR_STATE;
     if (m->loaded) return RVMACHINE_ERR_STATE; /* one kernel per machine */
     if (has_elf_magic(image, len) && !is_elf64_riscv(image, len))
         return RVMACHINE_ERR_IMAGE; /* an ELF for another machine is not flat */

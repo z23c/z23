@@ -139,8 +139,12 @@ void rvmachine_destroy(struct rvmachine *m)
 const uint8_t *rvmachine_dtb(const struct rvmachine *m, size_t *len)
 {
     if (m == NULL || len == NULL) return NULL;
+    *len = 0;
+    if (m->mem.bytes == NULL || m->dtb_addr < m->mem.base) return NULL;
+    uint64_t off = m->dtb_addr - m->mem.base;
+    if (off > m->mem.size || m->dtb_len > m->mem.size - off) return NULL;
     *len = m->dtb_len;
-    return m->mem.bytes + (m->dtb_addr - RVMACHINE_RAM_BASE);
+    return m->mem.bytes + off;
 }
 
 void rvmachine_console_put(struct rvmachine *m, uint8_t byte)
@@ -210,12 +214,12 @@ void rvmachine_set_trace(struct rvmachine *m, uint64_t *ring, size_t cap)
 
 uint64_t rvmachine_retired(const struct rvmachine *m)
 {
-    return machine_retired(m);
+    return m != NULL ? machine_retired(m) : 0;
 }
 
 uint64_t rvmachine_time(const struct rvmachine *m)
 {
-    return machine_now(m);
+    return m != NULL ? machine_now(m) : 0;
 }
 
 const char *rvmachine_stop_name(enum rvmachine_stop stop)
