@@ -39,17 +39,17 @@ static bool msk_validate(const struct market_seller_key_row *row,
 {
     ar_errors_clear(errors);
     if (!row) {
-        ar_errors_add(errors, "row", "is NULL");
+        ar_errors_add(errors, "row", "is NULL; the seller signing identity is missing and could not be saved");
         return false;
     }
     validates_custom(errors, row->id == 1, "id", "must equal one");
     validates_custom(errors,
         row->encrypted_seed_len == MSK_ENCRYPTED_LEN,
-        "encrypted_seed", "has wrong envelope length");
+        "encrypted_seed", "has wrong envelope length; the protected seller signing identity is incomplete and could not be saved");
     static const uint8_t zero32[32] = {0};
     validates_custom(errors,
         memcmp(row->seller_pubkey, zero32, 32) != 0,
-        "seller_pubkey", "can't be all zero");
+        "seller_pubkey", "can't be all zero; a valid seller signing identity is needed to publish offers");
     validates_positive(errors, row, created_at);
     return !ar_errors_any(errors);
 }

@@ -94,7 +94,7 @@ static bool zslp_ledger_validate(const struct zslp_ledger_row *r,
 {
     ar_errors_clear(errors);
     if (!r) {
-        ar_errors_add(errors, "row", "is NULL");
+        ar_errors_add(errors, "row", "is NULL; the token balance record is missing and could not be saved");
         return false;
     }
     validates_non_negative(errors, r, vout);
@@ -102,7 +102,7 @@ static bool zslp_ledger_validate(const struct zslp_ledger_row *r,
     validates_non_negative(errors, r, created_height);
     if (r->role != ZSLP_LEDGER_TOKEN &&
         r->role != ZSLP_LEDGER_MINT_BATON)
-        ar_errors_add(errors, "role", "is invalid");
+        ar_errors_add(errors, "role", "is invalid; the balance record must represent tokens or permission to mint tokens");
     return !ar_errors_any(errors);
 }
 

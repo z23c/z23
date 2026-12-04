@@ -148,11 +148,11 @@ bool db_zslp_token_key_validate_record(const struct zslp_token_key_record *rec,
     validates_string_present(errors, rec->token_id, "token_id");
     validates_custom(errors,
         strlen(rec->token_id) <= ZSLP_TOKEN_KEY_MAX,
-        "token_id", "exceeds max length 64");
+        "token_id", "exceeds max length 64; use a token ID of 64 characters or fewer");
     validates_custom(errors,
         model_string_is_alnum(rec->token_id) ||
         (strlen(rec->token_id) == 64 && model_string_is_hex(rec->token_id)),
-        "token_id", "must be alphanumeric or 64-char hex");
+        "token_id", "must be alphanumeric or 64-char hex; copy the token ID without spaces or punctuation");
     validates_range(errors, rec, decimals, 0, 9);
     validates_non_negative(errors, rec, genesis_height);
     validates_non_negative(errors, rec, initial_quantity);
@@ -168,17 +168,17 @@ bool db_zslp_balance_validate(const struct db_zslp_balance *b,
     validates_non_negative(errors, b, balance);
     validates_custom(errors,
         strlen(b->token_id) <= ZSLP_TOKEN_KEY_MAX,
-        "token_id", "exceeds max length 64");
+        "token_id", "exceeds max length 64; use a token ID of 64 characters or fewer");
     validates_custom(errors,
         strlen(b->address) <= ZSLP_ADDRESS_MAX,
-        "address", "exceeds max length 128");
+        "address", "exceeds max length 128; check that you copied only the address");
     validates_custom(errors,
         model_string_is_printable(b->address),
-        "address", "contains non-printable characters");
+        "address", "contains non-printable characters; copy the address again without line breaks or hidden characters");
     validates_custom(errors,
         model_string_is_alnum(b->token_id) ||
         (strlen(b->token_id) == 64 && model_string_is_hex(b->token_id)),
-        "token_id", "must be alphanumeric or 64-char hex");
+        "token_id", "must be alphanumeric or 64-char hex; copy the token ID without spaces or punctuation");
     return !ar_errors_any(errors);
 }
 
