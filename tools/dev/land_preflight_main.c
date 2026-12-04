@@ -21,10 +21,11 @@ static void lp_usage(const char *argv0)
     fprintf(stderr,
             "usage: %s [--root DIR] [--def FILE] [--makefile FILE]\n"
             "       %s --selftest\n"
-            "Grades tools/dev/proof_dependencies.def rows that apply on this"
-            " host: each row must be present in the tree or buildable by a"
-            " make rule visible in the Makefile text (make is never run)."
-            " Exits 1 when any row is MISSING.\n",
+            "Checks the dependencies listed in tools/dev/proof_dependencies.def"
+            " for this host. Each required item must exist or have a build rule"
+            " in the Makefile text; this check never runs make."
+            " Exits 1 when any row is MISSING. Follow that row's fix command,"
+            " then run this check again.\n",
             argv0 ? argv0 : "land-preflight", argv0 ? argv0 : "land-preflight");
 }
 

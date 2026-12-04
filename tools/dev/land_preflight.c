@@ -464,7 +464,8 @@ static bool lp_parse_row(const char *call, struct lp_dep *row, FILE *err)
     }
     size_t n = (size_t)(q2 - q1 - 1);
     if (n == 0 || n >= sizeof row->path) {
-        fprintf(err, "land-preflight: row path empty or oversized\n");
+        fprintf(err, "land-preflight: a dependency path is empty or too long; "
+                     "use a nonempty path that fits the row's path limit\n");
         return false;
     }
     memcpy(row->path, q1 + 1, n);
@@ -561,7 +562,8 @@ static int lp_resolve_paths(const struct zcl_land_preflight_opts *opts,
                                      : "tools/dev/proof_dependencies.def")
         || !lp_path_join(mk, mk_cap, root,
                          opts->makefile ? opts->makefile : "Makefile")) {
-        fprintf(err, "land-preflight: root path too long\n");
+        fprintf(err, "land-preflight: a dependency-table or Makefile path is "
+                     "too long; use a shorter --root, --def, or --makefile path\n");
         return -1;
     }
     return 0;
@@ -572,7 +574,8 @@ static long lp_read_def(const char *def, char *buf, size_t cap, FILE *err)
 {
     FILE *f = fopen(def, "rb");
     if (!f) {
-        fprintf(err, "land-preflight: cannot open dep table %s: %s\n", def,
+        fprintf(err, "land-preflight: cannot open dependency table %s: %s. "
+                     "Check the --root and --def paths and file permissions.\n", def,
                 strerror(errno));
         return -1;
     }
@@ -582,7 +585,9 @@ static long lp_read_def(const char *def, char *buf, size_t cap, FILE *err)
         || memchr(buf, '\0', got) != NULL;
     (void)fclose(f);
     if (bad) {
-        fprintf(err, "land-preflight: cannot read dep table %s\n", def);
+        fprintf(err, "land-preflight: cannot read dependency table %s; check "
+                     "that it is readable, nonempty, within the size limit, "
+                     "and contains no NUL bytes\n", def);
         return -1;
     }
     buf[got] = '\0';
