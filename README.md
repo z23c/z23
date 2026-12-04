@@ -6,6 +6,29 @@ Z23 is a ZClassic full node and a C23 software lab. Run a node to verify the blo
 
 <a id="why-z23"></a>
 <a id="north-star"></a>
+
+## Why Z23
+
+The 1000x killer-app vision: one self-contained, zero-dependency C23 binary
+uniting four sovereign pillars across Linux, macOS and Windows:
+
+1. **Sovereign Money & Privacy:** a full ZClassic consensus node, transparent
+   and shielded wallet custody, and embedded Tor.
+2. **Self-Evolving P2P C23 Software Factory & Commons:** a content-addressed
+   P2P source/package swarm, deterministic local and cross-architecture builds,
+   and AI-assisted `wiki`, `lab` and `card` loops without central app stores,
+   registries or cloud gatekeepers.
+3. **100-Year Hash-Only Post-Quantum Trust:** FIPS 205 SLH-DSA and SHA3
+   authentication with exact source identity, designed for verification decades
+   from now; a longevity target, not a century-long security guarantee.
+4. **Zero-Dependency Native GUI & Open Economic Loop:** a fast native desktop
+   UI and P2P work, review, reproduction and patronage receipts so humans and
+   AI agents can build, verify and reward open software directly.
+
+These are architectural North Star targets, not a claim that the complete
+system is verified today. See [Development system vision](docs/agent/VISION.md)
+for current evidence and remaining gaps.
+
 <a id="connect-your-ai-to-a-local-app"></a>
 
 ## Start here

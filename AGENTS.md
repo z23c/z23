@@ -6,7 +6,13 @@ Shared by every coding agent (Claude Code, Codex, others). `CLAUDE.md` imports t
 
 Z23 is a public ZClassic full node in one self-contained C23 binary. It validates the chain bit-for-bit like `zclassicd`, joins P2P, holds transparent and shielded wallet state, and can serve over embedded Tor.
 An optional C23 Commons publishes, fetches, builds, reproduces and serves content-addressed packages without a central registry.
-North Star: software made for you, not imposed on you, with exact source identity and independent reproduction.
+North Star: a self-reproducing, zero-dependency C23 software organism uniting
+sovereign shielded money, P2P AI-driven software production and reproduction,
+and a native Linux, macOS and Windows GUI: owned by everyone and controlled
+by no one. Target quantum hardening is `HASH_PQ_ONLY`: FIPS 205 SLH-DSA + SHA3,
+zero new ECC, zero lattice in new trust mechanisms; existing chain consensus
+is unchanged. This is the architectural ambition, not a completed-system
+claim. See [VISION.md](docs/agent/VISION.md) for evidence and gaps.
 
 For a one-file experiment, run `z23 lab run <file.c>` in the confined lab. For an independently accepted package, start with `z23 zcode guide`. To change a trusted checkout, run `z23 code guide <path>`.
 

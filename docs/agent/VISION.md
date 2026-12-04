@@ -25,6 +25,60 @@ whichever AI the owner directs; no line depends on one vendor.
 
 <!-- claim: symbol-present lab.promote engine/composition/commands/lab.def # live lab-to-plugin leaf -->
 
+## The 1000x Killer-App Vision
+
+The North Star is one self-contained, zero-dependency C23 binary that lets
+people own money, create software, reproduce it independently and reward its
+authors. The multiplier comes from the four pillars working together:
+
+```text
++------------------------------+  +-------------------------------------+
+| Sovereign Shielded Money     |  | Self-Evolving P2P C23 Software      |
+| ZClassic node + wallet + Tor |  | Factory: source/package swarm, AI   |
+| Transparent + shielded keys  |  | wiki / lab / card, repeatable builds|
++---------------+--------------+  +------------------+------------------+
+                |                                    |
+                v                                    v
+        +-----------------------------------------------------+
+        | ONE SELF-REPRODUCING C23 BINARY                       |
+        | build -> verify -> share -> reproduce -> reward      |
+        | P2P work / review / reproduction / patronage receipts |
+        +-----------------------------------------------------+
+                ^                                    ^
+                |                                    |
++---------------+--------------+  +------------------+------------------+
+| Zero-Dep Native              |  | 100-Year Hash-Only Post-Quantum     |
+| Cross-Platform GUI           |  | Trust: FIPS 205 SLH-DSA + SHA3      |
+| Linux / macOS / Windows      |  | Exact source identity              |
++------------------------------+  +-------------------------------------+
+```
+
+The target replaces centralized cloud, registry, app-store and corporate
+software gatekeepers with locally controlled tools and independently checked
+peer evidence. The Commons would carry content-addressed source and packages;
+deterministic local and cross-architecture builds would let receivers verify
+each target's outputs. Humans and AI agents would use the same open economic
+loop to build, review, reproduce and reward software.
+
+**Architectural target:** self-reproduction means receiving an exact source
+and toolchain closure, rebuilding locally and sharing independently verified
+results. It does not authorize autonomous edits, execution or spending.
+`HASH_PQ_ONLY` means FIPS 205 SLH-DSA and SHA3 for new authentication and source
+trust: zero new ECC and zero lattice. It leaves existing ZClassic consensus
+unchanged. “100-year” names a design horizon for durable verification, not a
+proven security lifetime or a claim that existing shielded money is
+post-quantum. Zero dependency and native GUI parity across all three desktop
+platforms are end-state goals, not blanket release qualifications.
+
+**Verified scope on `main`:** the bounded command and proof primitives
+identified by the claim markers below are the evidence baseline. The mission
+table, three verbs and factory section distinguish those primitives from
+open work, including cross-host proof transport and durable quarantine.
+They do not establish an end-to-end self-reproducing binary, universal
+cross-architecture reproducibility, complete GUI parity or a deployed
+patronage economy. Verify a release against its exact source and receipts;
+the four-pillar diagram describes the destination.
+
 ## The idea
 
 Every piece of work is **one file and an oracle**. The file runs against
