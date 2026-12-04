@@ -280,6 +280,13 @@ static int check_discovery_index(void)
     return failures;
 }
 
+static bool ontology_row_complete(const struct json_value *first)
+{
+    return json_get(first, "unit") && json_get(first, "healthy_range") &&
+           json_get(first, "means") && json_get(first, "implies") &&
+           json_get(first, "next");
+}
+
 static int check_json_surface(void)
 {
     int failures = 0;
@@ -294,9 +301,7 @@ static int check_json_surface(void)
         const struct json_value *first = json_at(fields, 0);
         TO_CHECK("[ontology] a row carries unit, healthy_range, means, "
                  "implies and next",
-                 json_get(first, "unit") && json_get(first, "healthy_range") &&
-                 json_get(first, "means") && json_get(first, "implies") &&
-                 json_get(first, "next"));
+                 ontology_row_complete(first));
     }
     json_free(&out);
 
@@ -355,9 +360,50 @@ static int check_dump_state_json_wrapper_full(void)
     return failures;
 }
 
+static int check_ontology_bounds(void)
+{
+    int failures = 0;
+    struct json_value dump = {0};
+    const struct json_value *value = NULL;
+    struct telemetry_field f = { .path = "n", .operand = "base",
+        .rule = TFR_MIN_RATIO_OF, .threshold = 1000 };
+    json_set_object(&dump);
+    json_push_kv_int(&dump, "n", INT64_MAX);
+    json_push_kv_int(&dump, "base", INT64_MAX);
+    TO_CHECK("[bounds] equal maximum ratio", telemetry_field_evaluate(&f, &dump, &value) == TV_HEALTHY);
+    f.threshold = 1001;
+    TO_CHECK("[bounds] maximum below ratio", telemetry_field_evaluate(&f, &dump, &value) == TV_UNHEALTHY);
+    f.threshold = INT_MIN;
+    TO_CHECK("[bounds] negative threshold", telemetry_field_evaluate(&f, &dump, &value) == TV_HEALTHY);
+    json_free(&dump);
+    json_set_object(&dump);
+    json_push_kv_int(&dump, "n", INT64_MIN);
+    json_push_kv_int(&dump, "base", INT64_MAX);
+    f.threshold = -1000;
+    TO_CHECK("[bounds] minimum below negative ratio", telemetry_field_evaluate(&f, &dump, &value) == TV_UNHEALTHY);
+    f.threshold = -1001;
+    TO_CHECK("[bounds] minimum above negative ratio", telemetry_field_evaluate(&f, &dump, &value) == TV_HEALTHY);
+    f.path = NULL;
+    TO_CHECK("[bounds] null path", telemetry_field_evaluate(&f, &dump, &value) == TV_NOT_EVALUATED && !value);
+    f.path = "";
+    TO_CHECK("[bounds] empty path", telemetry_field_evaluate(&f, &dump, &value) == TV_NOT_EVALUATED);
+    f.path = "base.";
+    TO_CHECK("[bounds] trailing segment", telemetry_field_evaluate(&f, &dump, &value) == TV_ABSENT);
+    char out[2] = "x";
+    telemetry_field_healthy_range(&f, out, sizeof(out));
+    TO_CHECK("[bounds] range truncation", out[0] == '\0');
+    out[0] = 'x';
+    telemetry_field_healthy_range(&f, out, 0);
+    TO_CHECK("[bounds] zero capacity untouched", out[0] == 'x');
+    telemetry_field_healthy_range(&f, NULL, 1);
+    json_free(&dump);
+    return failures;
+}
+
 int test_telemetry_ontology(void)
 {
     int failures = 0;
+    failures += check_ontology_bounds();
     failures += check_table_shape();
     failures += check_the_motivating_field();
     failures += check_evaluator();

@@ -201,21 +201,15 @@ const char *telemetry_subsystem_at(size_t idx)
 
 const char *telemetry_unit_name(enum telemetry_unit u)
 {
-    switch (u) {
-    case TFU_COUNT_TOTAL:    return "count_total";
-    case TFU_GAUGE:          return "gauge";
-    case TFU_BOOL:           return "bool";
-    case TFU_ENUM:           return "enum";
-    case TFU_IDENTITY:       return "identity";
-    case TFU_SECONDS:        return "seconds";
-    case TFU_MICROSECONDS:   return "microseconds";
-    case TFU_UNIX_TIME:      return "unix_time";
-    case TFU_BYTES:          return "bytes";
-    case TFU_HEIGHT:         return "block_height";
-    case TFU_BLOCKS:         return "blocks";
-    case TFU_BPS_X1000:      return "blocks_per_second_x1000";
-    }
-    return "unknown";
+    static const char *const names[] = {
+        [TFU_COUNT_TOTAL] = "count_total", [TFU_GAUGE] = "gauge",
+        [TFU_BOOL] = "bool", [TFU_ENUM] = "enum", [TFU_IDENTITY] = "identity",
+        [TFU_SECONDS] = "seconds", [TFU_MICROSECONDS] = "microseconds",
+        [TFU_UNIX_TIME] = "unix_time", [TFU_BYTES] = "bytes",
+        [TFU_HEIGHT] = "block_height", [TFU_BLOCKS] = "blocks",
+        [TFU_BPS_X1000] = "blocks_per_second_x1000",
+    };
+    return (unsigned)u < sizeof(names) / sizeof(names[0]) ? names[u] : "unknown";
 }
 
 const char *telemetry_rule_name(enum telemetry_rule r)
@@ -244,46 +238,53 @@ const char *telemetry_severity_name(enum telemetry_severity s)
     return "unknown";
 }
 
-void telemetry_field_healthy_range(const struct telemetry_field *f,
+static int format_healthy_range(const struct telemetry_field *f,
                                    char *out, size_t out_sz)
 {
-    if (!out || out_sz == 0)
-        return;
-    out[0] = '\0';
-    if (!f)
-        return;
     const char *operand = f->operand ? f->operand : "?";
+    int n = -1;
     switch (f->rule) {
     case TFR_INFO:
-        snprintf(out, out_sz, "descriptive (no health verdict)");
+        n = snprintf(out, out_sz, "descriptive (no health verdict)");
         break;
     case TFR_EXPECT_ZERO:
-        snprintf(out, out_sz, "value == 0");
+        n = snprintf(out, out_sz, "value == 0");
         break;
     case TFR_EXPECT_NONZERO:
-        snprintf(out, out_sz, "value != 0");
+        n = snprintf(out, out_sz, "value != 0");
         break;
     case TFR_EXPECT_TRUE:
-        snprintf(out, out_sz, "value == true");
+        n = snprintf(out, out_sz, "value == true");
         break;
     case TFR_EXPECT_FALSE:
-        snprintf(out, out_sz, "value == false");
+        n = snprintf(out, out_sz, "value == false");
         break;
     case TFR_MIN_ABS:
-        snprintf(out, out_sz, "value >= %d", f->threshold);
+        n = snprintf(out, out_sz, "value >= %d", f->threshold);
         break;
     case TFR_MAX_ABS:
-        snprintf(out, out_sz, "value <= %d", f->threshold);
+        n = snprintf(out, out_sz, "value <= %d", f->threshold);
         break;
     case TFR_MIN_RATIO_OF:
-        snprintf(out, out_sz, "value >= %d.%03d * %s",
+        n = snprintf(out, out_sz, "value >= %d.%03d * %s",
                  f->threshold / 1000, f->threshold % 1000, operand);
         break;
     case TFR_MAX_RATIO_OF:
-        snprintf(out, out_sz, "value <= %d.%03d * %s",
+        n = snprintf(out, out_sz, "value <= %d.%03d * %s",
                  f->threshold / 1000, f->threshold % 1000, operand);
         break;
     }
+    return n;
+}
+
+void telemetry_field_healthy_range(const struct telemetry_field *f,
+                                   char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!f) return;
+    int n = format_healthy_range(f, out, out_sz);
+    if (n < 0 || (size_t)n >= out_sz) out[0] = '\0';
 }
 
 /* ── JSON rendering ──────────────────────────────────────────────────── */
@@ -443,7 +444,7 @@ static const struct json_value *resolve_path(const struct json_value *dump,
     const char *p = path;
     char seg[128];
 
-    if (strstr(path, "[]"))
+    if (!path || !path[0] || strstr(path, "[]"))
         return NULL;
     while (cur && *p) {
         const char *dot = strchr(p, '.');
@@ -456,6 +457,7 @@ static const struct json_value *resolve_path(const struct json_value *dump,
         if (!dot)
             break;
         p = dot + 1;
+        if (!*p) return NULL;
     }
     return cur;
 }
@@ -507,6 +509,41 @@ static enum telemetry_verdict evaluate_int_rule(
     }
 }
 
+/* Exact full-width unsigned product, represented by two uint64_t limbs. */
+static void ratio_product(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    uint64_t upper = 0;
+    *hi = 0;
+    *lo = 0;
+    while (b) {
+        if (b & 1) {
+            uint64_t old = *lo;
+            *lo += a;
+            *hi += upper + (*lo < old);
+        }
+        upper = (upper << 1) | (a >> 63);
+        a <<= 1;
+        b >>= 1;
+    }
+}
+
+/* Compare signed products without ever negating INT64_MIN or overflowing
+ * their 64-bit magnitudes. Threshold is an int, as declared by the API. */
+static int ratio_compare(int64_t value, int64_t base, int threshold)
+{
+    bool neg_l = value < 0, neg_r = threshold < 0;
+    uint64_t a = neg_l ? (uint64_t)(-(value + 1)) + 1 : (uint64_t)value;
+    int64_t t = threshold;
+    uint64_t b = neg_r ? (uint64_t)(-(t + 1)) + 1 : (uint64_t)t;
+    uint64_t lh, ll, rh, rl;
+    if (neg_l != neg_r) return neg_l ? -1 : 1;
+    ratio_product(a, 1000, &lh, &ll);
+    ratio_product((uint64_t)base, b, &rh, &rl);
+    int cmp = lh != rh ? (lh > rh ? 1 : -1) :
+              ll != rl ? (ll > rl ? 1 : -1) : 0;
+    return neg_l ? -cmp : cmp;
+}
+
 static enum telemetry_verdict evaluate_ratio_rule(
     const struct telemetry_field *f, const struct json_value *dump,
     const struct json_value *v)
@@ -521,28 +558,14 @@ static enum telemetry_verdict evaluate_ratio_rule(
      * operand's own row is where that gets judged, not here. */
     if (base <= 0)
         return TV_NOT_EVALUATED;
-    int64_t lhs = json_get_int(v) * 1000;
-    int64_t rhs = base * (int64_t)f->threshold;
-    return verdict_of(f->rule == TFR_MIN_RATIO_OF ? lhs >= rhs : lhs <= rhs);
+    int cmp = ratio_compare(json_get_int(v), base, f->threshold);
+    return verdict_of(f->rule == TFR_MIN_RATIO_OF ? cmp >= 0 : cmp <= 0);
 }
 
-enum telemetry_verdict telemetry_field_evaluate(
+static enum telemetry_verdict evaluate_resolved_rule(
     const struct telemetry_field *f, const struct json_value *dump,
-    const struct json_value **out_value)
+    const struct json_value *v)
 {
-    if (!out_value)
-        return TV_NOT_EVALUATED;
-    *out_value = NULL;
-    if (!f || !dump)
-        return TV_NOT_EVALUATED;
-    if (strstr(f->path, "[]"))
-        return TV_NOT_EVALUATED;
-
-    const struct json_value *v = resolve_path(dump, f->path);
-    if (!v)
-        return TV_ABSENT;
-    *out_value = v;
-
     switch (f->rule) {
     case TFR_EXPECT_TRUE:
     case TFR_EXPECT_FALSE:
@@ -559,6 +582,26 @@ enum telemetry_verdict telemetry_field_evaluate(
         break;
     }
     return TV_NOT_JUDGED;
+}
+
+enum telemetry_verdict telemetry_field_evaluate(
+    const struct telemetry_field *f, const struct json_value *dump,
+    const struct json_value **out_value)
+{
+    if (!out_value)
+        return TV_NOT_EVALUATED;
+    *out_value = NULL;
+    if (!f || !dump || !f->path || !f->path[0])
+        return TV_NOT_EVALUATED;
+    if (strstr(f->path, "[]"))
+        return TV_NOT_EVALUATED;
+
+    const struct json_value *v = resolve_path(dump, f->path);
+    if (!v)
+        return TV_ABSENT;
+    *out_value = v;
+
+    return evaluate_resolved_rule(f, dump, v);
 }
 
 /* One unhealthy field row becomes one finding object: the leaf's value as it

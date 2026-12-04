@@ -599,6 +599,61 @@ static int test_bool_argument_values(void)
     return failures;
 }
 
+static int test_util_invalid_inputs(void)
+{
+    int failures = 0;
+    char dd[512];
+    test_make_tmpdir(dd, sizeof(dd), "node_config_file", "datadir");
+    TEST("util: invalid inputs and truncated paths fail closed") {
+        char out[8];
+        const char *null_entry[] = { "z23", NULL, "-ignored=1" };
+        char oversized[MAX_ARG_LEN + 16];
+        memset(oversized, 'x', sizeof(oversized));
+        oversized[0] = '-';
+        oversized[sizeof(oversized) - 1] = '\0';
+        const char *oversized_args[] = { "z23", oversized, "-valid=1" };
+        ParseParameters(2, NULL);
+        ASSERT_EQ(g_nargs, 0);
+        ParseParameters(3, oversized_args);
+        ASSERT_EQ(g_nargs, 1);
+        ASSERT_STR_EQ(GetArg("-valid", ""), "1");
+        char path_out[4096];
+        ASSERT(SetDataDir(dd));
+        GetDataDir(false, path_out, sizeof(path_out));
+        ASSERT_STR_EQ(path_out, "");
+        GetConfigFilePath(NULL, path_out, sizeof(path_out));
+        ASSERT_STR_EQ(path_out, "");
+        memcpy(oversized, "-bad=", 5);
+        ParseParameters(3, oversized_args);
+        ASSERT_EQ(g_nargs, 1);
+        ASSERT_STR_EQ(GetArg("-valid", ""), "1");
+        ParseParameters(3, null_entry);
+        ASSERT_EQ(g_nargs, 0);
+        ASSERT_STR_EQ(GetArg(NULL, "fallback"), "fallback");
+        ASSERT_EQ(GetArgInt(NULL, 17), 17);
+        ASSERT(GetBoolArg(NULL, true));
+        ASSERT_EQ(LogPrintStr(NULL), 0);
+        const char *long_path[] = { "z23", "-datadir=/too-long" };
+        ASSERT(!ArgvDataDir(2, long_path, out, sizeof(out)));
+        ASSERT(!ArgvDataDir(2, long_path, NULL, 0));
+        ASSERT(!ArgvDataDir(2, long_path, out, 0));
+        ASSERT_STR_EQ(out, "");
+        GetConfigFilePath("/too-long", out, sizeof(out));
+        ASSERT_STR_EQ(out, "");
+        GetDefaultDataDirUnder("/too-long", out, sizeof(out));
+        ASSERT_STR_EQ(out, "");
+        ParseParameters(2, long_path);
+        GetDataDir(false, out, sizeof(out));
+        ASSERT_STR_EQ(out, "");
+        GetDataDir(false, NULL, 0);
+        GetDefaultDataDirUnder(NULL, NULL, 0);
+        PASS();
+    } _test_next:;
+    SetDataDir(NULL);
+    test_rm_rf(dd);
+    return failures;
+}
+
 static int test_profile_lookup(void)
 {
     int failures = 0;
@@ -634,6 +689,7 @@ int test_node_config_file(void)
     printf("\n=== node config file (<datadir>/%s) ===\n",
            ZCL_NODE_CONFIG_FILENAME);
 
+    failures += test_util_invalid_inputs();
     failures += test_profile_lookup();
     failures += test_command_line_always_wins();
     failures += test_file_cannot_move_the_datadir();

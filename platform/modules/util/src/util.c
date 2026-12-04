@@ -12,6 +12,7 @@
 #include "platform/private_directory.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,6 +36,8 @@ int g_nargs = 0;
 
 static char cachedDataDir[4096] = "";
 static char cachedDataDirNet[4096] = "";
+/* A rejected option must never redirect startup into the default datadir. */
+static bool args_overflow;
 
 void ClearDataDirCache(void)
 {
@@ -44,6 +47,7 @@ void ClearDataDirCache(void)
 
 static int find_arg(const char *key)
 {
+    if (!key) return -1;
     for (int i = 0; i < g_nargs; i++) {
         if (strcmp(g_args[i].key, key) == 0)
             return i;
@@ -51,57 +55,64 @@ static int find_arg(const char *key)
     return -1;
 }
 
-void ParseParameters(int argc, const char *const argv[])
+static bool parse_arg(const char *arg, char key[MAX_ARG_LEN],
+                      char value[MAX_ARG_LEN])
 {
-    ClearDataDirCache();
-    g_nargs = 0;
-    for (int i = 1; i < argc && g_nargs < MAX_ARGS; i++) {
-        const char *arg = argv[i];
-        const char *eq = strchr(arg, '=');
-        char key[MAX_ARG_LEN];
-        char value[MAX_ARG_LEN];
-
-        if (eq) {
-            size_t klen = (size_t)(eq - arg);
-            if (klen >= MAX_ARG_LEN) klen = MAX_ARG_LEN - 1;
-            memcpy(key, arg, klen);
-            key[klen] = '\0';
-            snprintf(value, MAX_ARG_LEN, "%s", eq + 1);
-        } else {
-            snprintf(key, MAX_ARG_LEN, "%s", arg);
-            value[0] = '\0';
-        }
-
-        if (key[0] != '-') break;
-
-        /* --foo → -foo */
-        const char *k = key;
-        if (k[0] == '-' && k[1] == '-')
-            k++;
-
-        int idx = find_arg(k);
-        if (idx >= 0) {
-            snprintf(g_args[idx].value, MAX_ARG_LEN, "%s", value);
-        } else {
-            snprintf(g_args[g_nargs].key, MAX_ARG_LEN, "%s", k);
-            snprintf(g_args[g_nargs].value, MAX_ARG_LEN, "%s", value);
-            g_nargs++;
-        }
+    const char *eq = strchr(arg, '=');
+    if (eq) {
+        size_t klen = (size_t)(eq - arg);
+        if (klen >= MAX_ARG_LEN || strlen(eq + 1) >= MAX_ARG_LEN) return false;
+        memcpy(key, arg, klen);
+        key[klen] = '\0';
+        memcpy(value, eq + 1, strlen(eq + 1) + 1);
+    } else {
+        if (strlen(arg) >= MAX_ARG_LEN) return false;
+        memcpy(key, arg, strlen(arg) + 1);
+        value[0] = '\0';
     }
+    return true;
+}
 
-    /* Interpret -nofoo as -foo=0 */
+static void interpret_negative_args(void)
+{
     for (int i = 0; i < g_nargs; i++) {
         if (strncmp(g_args[i].key, "-no", 3) == 0) {
             char positive[MAX_ARG_LEN];
-            snprintf(positive, sizeof(positive), "-%s", g_args[i].key + 3);
+            positive[0] = '-';
+            memcpy(positive + 1, g_args[i].key + 3, strlen(g_args[i].key + 3) + 1);
             if (find_arg(positive) < 0 && g_nargs < MAX_ARGS) {
                 bool val = !GetBoolArg(g_args[i].key, false);
-                snprintf(g_args[g_nargs].key, MAX_ARG_LEN, "%s", positive);
-                snprintf(g_args[g_nargs].value, MAX_ARG_LEN, "%d", val ? 1 : 0);
+                memcpy(g_args[g_nargs].key, positive, strlen(positive) + 1);
+                memcpy(g_args[g_nargs].value, val ? "1" : "0", 2);
                 g_nargs++;
             }
         }
     }
+}
+
+void ParseParameters(int argc, const char *const argv[])
+{
+    ClearDataDirCache();
+    g_nargs = 0;
+    args_overflow = false;
+    if (!argv) return;
+    for (int i = 1; i < argc && g_nargs < MAX_ARGS; i++) {
+        const char *arg = argv[i];
+        if (!arg || arg[0] != '-') break;
+        char key[MAX_ARG_LEN], value[MAX_ARG_LEN];
+        if (!parse_arg(arg, key, value)) {
+            args_overflow = true;
+            continue;
+        }
+        const char *k = key[1] == '-' ? key + 1 : key;
+        int idx = find_arg(k);
+        if (idx < 0) {
+            idx = g_nargs++;
+            memcpy(g_args[idx].key, k, strlen(k) + 1);
+        }
+        memcpy(g_args[idx].value, value, strlen(value) + 1);
+    }
+    interpret_negative_args();
 }
 
 
@@ -141,6 +152,16 @@ static char *config_line_text(char *line)
 
 /* Splits "flag=value" into a dash-prefixed key and value; false when the
  * line names no usable flag. */
+static bool config_bare(const char *s, char key[MAX_ARG_LEN],
+                        char value[MAX_ARG_LEN])
+{
+    if (strlen(s) >= MAX_ARG_LEN - 1) return false;
+    key[0] = '-';
+    memcpy(key + 1, s, strlen(s) + 1);
+    value[0] = '\0';
+    return true;
+}
+
 static bool config_split(char *s, char key[MAX_ARG_LEN],
                          char value[MAX_ARG_LEN])
 {
@@ -152,16 +173,7 @@ static bool config_split(char *s, char key[MAX_ARG_LEN],
     if (!*s)
         return false;
     char *eq = strchr(s, '=');
-    if (!eq) {
-        if (strlen(s) >= MAX_ARG_LEN - 1)
-            return false;
-        key[0] = '-';
-        snprintf(key + 1, MAX_ARG_LEN - 1, "%s", s);
-        /* Bare `-flag` is TRUE, matching ParseParameters' present-but-
-         * empty rule (GetBoolArg reads an empty value as true). */
-        value[0] = '\0';
-        return true;
-    }
+    if (!eq) return config_bare(s, key, value);
     size_t klen = (size_t)(eq - s);
     /* Trim space between the key and the '=' so `packagehost = 1`
      * is not read as a flag literally named "packagehost ". */
@@ -177,7 +189,7 @@ static bool config_split(char *s, char key[MAX_ARG_LEN],
         v++;
     if (strlen(v) >= MAX_ARG_LEN)
         return false;
-    snprintf(value, MAX_ARG_LEN, "%s", v);
+    memcpy(value, v, strlen(v) + 1);
     return true;
 }
 
@@ -207,6 +219,15 @@ static bool config_read_line(FILE *f, char line[MAX_ARG_LEN * 2])
     return true;
 }
 
+static bool config_line_has_key(char *line, const char *wanted)
+{
+    char key[MAX_ARG_LEN], value[MAX_ARG_LEN];
+    char *s = config_line_text(line);
+    if (!s || !config_split(s, key, value)) return false;
+    const char *normalized = key[0] == '-' && key[1] == '-' ? key + 1 : key;
+    return strcmp(normalized, wanted) == 0;
+}
+
 int ConfigFileHasKey(const char *path, const char *wanted)
 {
     if (!path || !wanted) return -1;
@@ -216,11 +237,7 @@ int ConfigFileHasKey(const char *path, const char *wanted)
     int found = 0;
     char line[MAX_ARG_LEN * 2];
     while (config_read_line(f, line)) {
-        char key[MAX_ARG_LEN], value[MAX_ARG_LEN];
-        char *s = config_line_text(line);
-        if (!s || !config_split(s, key, value)) continue;
-        const char *normalized = key[0] == '-' && key[1] == '-' ? key + 1 : key;
-        if (strcmp(normalized, wanted) == 0) {
+        if (config_line_has_key(line, wanted)) {
             found = 1;
             break;
         }
@@ -252,8 +269,8 @@ int ReadConfigFile(const char *path)
             continue;
         if (g_nargs >= MAX_ARGS)
             break;
-        snprintf(g_args[g_nargs].key, MAX_ARG_LEN, "%s", key);
-        snprintf(g_args[g_nargs].value, MAX_ARG_LEN, "%s", value);
+        memcpy(g_args[g_nargs].key, key, strlen(key) + 1);
+        memcpy(g_args[g_nargs].value, value, strlen(value) + 1);
         g_nargs++;
         applied++;
     }
@@ -271,16 +288,21 @@ void GetConfigFilePath(const char *datadir, char *out, size_t out_size)
     if (!out || out_size == 0)
         return;
     char dir[4096];
+    out[0] = '\0';
+    if (args_overflow) return;
     if (datadir && datadir[0]) {
-        snprintf(dir, sizeof(dir), "%s", datadir);
+        if (strlen(datadir) >= sizeof(dir)) return;
+        memcpy(dir, datadir, strlen(datadir) + 1);
     } else {
         int idx = find_arg("-datadir");
         if (idx >= 0 && g_args[idx].value[0])
-            snprintf(dir, sizeof(dir), "%s", g_args[idx].value);
+            memcpy(dir, g_args[idx].value, strlen(g_args[idx].value) + 1);
         else
             GetDefaultDataDir(dir, sizeof(dir));
     }
-    snprintf(out, out_size, "%s/%s", dir, ZCL_NODE_CONFIG_FILENAME);
+    if (!dir[0]) return;
+    int n = snprintf(out, out_size, "%s/%s", dir, ZCL_NODE_CONFIG_FILENAME);
+    if (n < 0 || (size_t)n >= out_size) out[0] = '\0';
 }
 
 /* Last nonempty -datadir= / --datadir= from ANYWHERE in argv.
@@ -311,8 +333,10 @@ bool ArgvDataDir(int argc, const char *const argv[], char *out, size_t out_size)
             continue;
         if (!a[9])
             continue;
-        snprintf(out, out_size, "%s", a + 9);
-        found = true;
+        size_t len = strlen(a + 9);
+        found = len < out_size;
+        if (found) memcpy(out, a + 9, len + 1);
+        else out[0] = '\0';
     }
     return found;
 }
@@ -368,8 +392,10 @@ bool LogAcceptCategory(const char *category)
 
 int LogPrintStr(const char *str)
 {
-    fputs(str, stderr);
-    return (int)strlen(str);
+    if (!str) return 0;
+    size_t len = strlen(str);
+    if (len > INT_MAX || fputs(str, stderr) == EOF) return -1;
+    return (int)len;
 }
 
 void GetDefaultDataDir(char *out, size_t out_size)
@@ -377,8 +403,9 @@ void GetDefaultDataDir(char *out, size_t out_size)
     GetDefaultDataDirUnder(getenv("HOME"), out, out_size);
 }
 
-void GetDefaultDataDirUnder(const char *home, char *out, size_t out_size)
+static int format_default_data_dir(const char *home, char *out, size_t out_size)
 {
+    int n;
 #ifdef _WIN32
     (void)home;
     char path[MAX_PATH];
@@ -394,37 +421,46 @@ void GetDefaultDataDirUnder(const char *home, char *out, size_t out_size)
     HRESULT status = folder ? folder(NULL, CSIDL_APPDATA, NULL, 0, path) : E_FAIL;
     if (shell) FreeLibrary(shell);
     if (status == S_OK)
-        snprintf(out, out_size, "%s\\ZClassic", path);
+        n = snprintf(out, out_size, "%s\\ZClassic", path);
     else
-        snprintf(out, out_size, "ZClassic");
+        n = snprintf(out, out_size, "ZClassic");
 #elif defined(__APPLE__)
     if (home && home[0])
-        snprintf(out, out_size, "%s/Library/Application Support/ZClassic", home);
+        n = snprintf(out, out_size, "%s/Library/Application Support/ZClassic", home);
     else
-        snprintf(out, out_size, "/ZClassic");
+        n = snprintf(out, out_size, "/ZClassic");
 #else
     if (home && home[0])
-        snprintf(out, out_size, "%s/.zclassic-c23", home);
+        n = snprintf(out, out_size, "%s/.zclassic-c23", home);
     else
-        snprintf(out, out_size, "/.zclassic-c23");
+        n = snprintf(out, out_size, "/.zclassic-c23");
 #endif
+    return n;
 }
 
-static void AppendNetworkDataDir(char *path, size_t path_size)
+void GetDefaultDataDirUnder(const char *home, char *out, size_t out_size)
+{
+    if (!out || !out_size) return;
+    int n = format_default_data_dir(home, out, out_size);
+    if (n < 0 || (size_t)n >= out_size) out[0] = '\0';
+}
+
+static bool AppendNetworkDataDir(char *path, size_t path_size)
 {
     const struct base_chain_params *bp = BaseParams();
     /* Research startup supplies the final profile directory. */
     if (chain_research_profile_current() || !bp || !bp->strDataDir[0])
-        return;
+        return true;
 
     size_t len = strlen(path);
     if (len + 1 >= path_size)
-        return;
+        return false;
 #ifdef _WIN32
-    snprintf(path + len, path_size - len, "\\%s", bp->strDataDir);
+    int n = snprintf(path + len, path_size - len, "\\%s", bp->strDataDir);
 #else
-    snprintf(path + len, path_size - len, "/%s", bp->strDataDir);
+    int n = snprintf(path + len, path_size - len, "/%s", bp->strDataDir);
 #endif
+    return n >= 0 && (size_t)n < path_size - len;
 }
 
 /* Create the data directory so that only the user running the node can read
@@ -456,42 +492,54 @@ bool SetDataDir(const char *datadir)
 
     char base[sizeof(cachedDataDir)];
     char network[sizeof(cachedDataDirNet)];
-    snprintf(base, sizeof(base), "%s", datadir);
-    snprintf(network, sizeof(network), "%s", datadir);
-    AppendNetworkDataDir(network, sizeof(network));
+    size_t len = strlen(datadir);
+    if (len >= sizeof(base)) return false;
+    memcpy(base, datadir, len + 1);
+    memcpy(network, datadir, len + 1);
+    if (!AppendNetworkDataDir(network, sizeof(network))) return false;
 
     if (!EnsurePrivateDataDir(base) || !EnsurePrivateDataDir(network))
         return false;
-    snprintf(cachedDataDir, sizeof(cachedDataDir), "%s", base);
-    snprintf(cachedDataDirNet, sizeof(cachedDataDirNet), "%s", network);
+    memcpy(cachedDataDir, base, strlen(base) + 1);
+    memcpy(cachedDataDirNet, network, strlen(network) + 1);
     return true;
+}
+
+static void resolve_data_dir(char *out, size_t out_size)
+{
+    int idx = find_arg("-datadir");
+    if (idx >= 0 && g_args[idx].value[0]) {
+        if (strlen(g_args[idx].value) >= out_size) return;
+        memcpy(out, g_args[idx].value, strlen(g_args[idx].value) + 1);
+    } else {
+        GetDefaultDataDir(out, out_size);
+    }
 }
 
 void GetDataDir(bool fNetSpecific, char *out, size_t out_size)
 {
+    if (!out || !out_size) return;
+    out[0] = '\0';
+    if (args_overflow) return;
     char *cached = fNetSpecific ? cachedDataDirNet : cachedDataDir;
     if (cached[0]) {
-        snprintf(out, out_size, "%s", cached);
+        if (strlen(cached) < out_size) memcpy(out, cached, strlen(cached) + 1);
         return;
     }
 
-    int idx = find_arg("-datadir");
-    if (idx >= 0 && g_args[idx].value[0]) {
-        snprintf(out, out_size, "%s", g_args[idx].value);
-    } else {
-        GetDefaultDataDir(out, out_size);
-    }
+    resolve_data_dir(out, out_size);
 
-    if (fNetSpecific) {
-        AppendNetworkDataDir(out, out_size);
-    }
-
-    if (!EnsurePrivateDataDir(out)) {
+    if (!out[0] || (fNetSpecific && !AppendNetworkDataDir(out, out_size))) {
         out[0] = '\0';
         return;
     }
 
-    snprintf(cached, 4096, "%s", out);
+    if (strlen(out) >= 4096 || !EnsurePrivateDataDir(out)) {
+        out[0] = '\0';
+        return;
+    }
+
+    memcpy(cached, out, strlen(out) + 1);
 }
 
 

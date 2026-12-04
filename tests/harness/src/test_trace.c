@@ -980,11 +980,78 @@ static int test_otlp_logs_startup(void)
 }
 #endif
 
+static int check_trace_bounds(void)
+{
+    int failures = 0;
+    TEST("trace: span bounds and timestamp overflow") {
+        struct trace_span s = { .trace_id = "12345678901234567890123456789012",
+            .span_id = "1234567890123456", .operation = "bounds" };
+        char out[8192];
+        ASSERT(trace_format_otlp(&s, UINT64_MAX / 1000, out, sizeof(out)));
+        ASSERT(!trace_format_otlp(&s, UINT64_MAX / 1000 + 1, out, sizeof(out)));
+        ASSERT(out[0] == '\0');
+        s.start_wall_us = UINT64_MAX;
+        ASSERT(!trace_format_otlp(&s, 0, out, sizeof(out)));
+        s.start_wall_us = 0;
+        s.attr_count = TRACE_MAX_ATTRS + 1;
+        ASSERT(!trace_format_otlp(&s, 0, out, sizeof(out)));
+        s.attr_count = -1;
+        trace_attr_str(&s, "key", "value");
+        trace_attr_int(&s, "key", 1);
+        ASSERT_EQ(s.attr_count, -1);
+        ASSERT(!trace_format_otlp(&s, 0, out, sizeof(out)));
+        s.attr_count = 0;
+        out[0] = 'x';
+        ASSERT(!trace_format_otlp(&s, 0, out, 0));
+        ASSERT(out[0] == 'x');
+        ASSERT(!trace_format_otlp(NULL, 0, out, sizeof(out)));
+        ASSERT(!trace_format_otlp(&s, 0, NULL, 100));
+        ASSERT(!trace_format_otlp(&s, 0, out, 1));
+        ASSERT(out[0] == '\0');
+        memset(s.trace_id, 'a', sizeof(s.trace_id));
+        ASSERT(!trace_format_otlp(&s, 0, out, sizeof(out)));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int check_trace_text_bounds(void)
+{
+    int failures = 0;
+    TEST("trace: reject long names and preserve escaped attributes") {
+        char long_name[TRACE_MAX_VAL_LEN + 1];
+        memset(long_name, 'x', sizeof(long_name) - 1);
+        long_name[sizeof(long_name) - 1] = '\0';
+        ASSERT(trace_start(long_name) == NULL);
+        struct trace_span s = { .trace_id = "12345678901234567890123456789012",
+            .span_id = "1234567890123456", .operation = "bounds" };
+        trace_attr_str(&s, long_name, "v");
+        trace_attr_str(&s, "k", long_name);
+        trace_attr_int(&s, "", 1);
+        ASSERT_EQ(s.attr_count, 0);
+        char control[TRACE_MAX_VAL_LEN];
+        memset(control, 1, sizeof(control) - 1);
+        control[sizeof(control) - 1] = '\0';
+        trace_attr_str(&s, "control", control);
+        char out[8192];
+        ASSERT(trace_format_otlp(&s, 0, out, sizeof(out)));
+        ASSERT(strstr(out, "\\u0001\\u0001") != NULL);
+        size_t n = strlen(out);
+        ASSERT(trace_format_otlp(&s, 0, out, n + 1));
+        ASSERT(!trace_format_otlp(&s, 0, out, n));
+        ASSERT(out[0] == '\0');
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_trace(void);
 
 int test_trace(void)
 {
     int failures = 0;
+    failures += check_trace_bounds();
+    failures += check_trace_text_bounds();
     failures += test_otlp_log();
     failures += test_otlp_log_held();
     failures += test_otlp_json();

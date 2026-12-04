@@ -83,10 +83,20 @@ static _Thread_local struct trace_tls tls_trace = { .depth = 0 };
 
 static void trace_install_log_mirror(void);
 
+/* Refuse oversized names rather than merging distinct truncated keys. */
+static bool trace_copy_text(char *dst, size_t cap, const char *src)
+{
+    size_t n = src ? strlen(src) : 0;
+    if (n >= cap) return false;
+    if (n) memcpy(dst, src, n);
+    dst[n] = '\0';
+    return true;
+}
+
 struct trace_span *trace_start(const char *operation)
 {
     trace_install_log_mirror();
-    if (!g_trace_enabled) return NULL;
+    if (!g_trace_enabled || (operation && strlen(operation) >= TRACE_MAX_OP_LEN)) return NULL;
 
     struct trace_span *s = zcl_malloc(sizeof(*s), "trace_span");
     if (!s) return NULL;
@@ -94,7 +104,7 @@ struct trace_span *trace_start(const char *operation)
 
     /* Operation name */
     if (operation) {
-        snprintf(s->operation, sizeof(s->operation), "%s", operation);
+        (void)trace_copy_text(s->operation, sizeof(s->operation), operation);
     }
 
     /* Generate span_id (8 random bytes → 16 hex chars) */
@@ -134,28 +144,21 @@ struct trace_span *trace_start(const char *operation)
 
 void trace_attr_str(struct trace_span *s, const char *key, const char *val)
 {
-    if (!s || !key) return;
-    if (s->attr_count >= TRACE_MAX_ATTRS) return;
-
-    struct trace_attr *a = &s->attrs[s->attr_count++];
-    snprintf(a->key, sizeof(a->key), "%s", key);
-    a->is_int = false;
-    if (val) {
-        snprintf(a->str_val, sizeof(a->str_val), "%s", val);
-    } else {
-        a->str_val[0] = '\0';
-    }
+    if (!s || !key || !key[0]) return;
+    if (s->attr_count < 0 || s->attr_count >= TRACE_MAX_ATTRS) return;
+    struct trace_attr attr = {0};
+    if (!trace_copy_text(attr.key, sizeof(attr.key), key) ||
+        !trace_copy_text(attr.str_val, sizeof(attr.str_val), val)) return;
+    s->attrs[s->attr_count++] = attr;
 }
 
 void trace_attr_int(struct trace_span *s, const char *key, int64_t val)
 {
-    if (!s || !key) return;
-    if (s->attr_count >= TRACE_MAX_ATTRS) return;
-
-    struct trace_attr *a = &s->attrs[s->attr_count++];
-    snprintf(a->key, sizeof(a->key), "%s", key);
-    a->is_int = true;
-    a->int_val = val;
+    if (!s || !key || !key[0]) return;
+    if (s->attr_count < 0 || s->attr_count >= TRACE_MAX_ATTRS) return;
+    struct trace_attr attr = { .is_int = true, .int_val = val };
+    if (!trace_copy_text(attr.key, sizeof(attr.key), key)) return;
+    s->attrs[s->attr_count++] = attr;
 }
 
 void trace_set_status(struct trace_span *s, enum trace_status status)
@@ -178,25 +181,30 @@ static int trace_otlp_status(enum trace_status status)
  * be exactly `want` hex digits of either case; out receives them lowercased
  * plus a NUL, so cap must be at least want + 1.  Anything else is refused,
  * including the all-zero id, which the OTLP trace model defines as invalid. */
+static bool trace_hex_digit(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
 static bool trace_otlp_hex(const char *id, size_t want, char *out, size_t cap)
 {
     bool nonzero = false;
-    if (!id || !out || cap < want + 1 || strlen(id) != want) return false;
+    if (!id || !out || cap <= want) return false;
     for (size_t i = 0; i < want; i++) {
         char c = id[i];
         if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        if (!trace_hex_digit(c)) return false;
         if (c != '0') nonzero = true;
         out[i] = c;
     }
     out[want] = '\0';
-    return nonzero;
+    return id[want] == '\0' && nonzero;
 }
 
 static bool trace_otlp_attr(const struct trace_attr *a, char *out, size_t cap)
 {
-    char key[TRACE_MAX_KEY_LEN * 2];
-    char val[TRACE_MAX_VAL_LEN * 2];
+    char key[TRACE_MAX_KEY_LEN * 6];
+    char val[TRACE_MAX_VAL_LEN * 6];
     int n;
     log_json_escape(key, sizeof(key), a->key);
     if (a->is_int) {
@@ -218,7 +226,7 @@ static bool trace_otlp_attrs(const struct trace_span *s, char *out, size_t cap)
     if (cap == 0) return false;
     out[0] = '\0';
     for (int i = 0; i < s->attr_count; i++) {
-        char one[384];
+        char one[1024];
         int w;
         if (!trace_otlp_attr(&s->attrs[i], one, sizeof(one))) return false;
         w = snprintf(out + n, cap - n, "%s%s", i ? "," : "", one);
@@ -228,28 +236,47 @@ static bool trace_otlp_attrs(const struct trace_span *s, char *out, size_t cap)
     return true;
 }
 
+static bool trace_span_fields_valid(const struct trace_span *s)
+{
+    if (s->attr_count < 0 || s->attr_count > TRACE_MAX_ATTRS) return false;
+    if (!memchr(s->operation, '\0', sizeof(s->operation))) return false;
+    for (int i = 0; i < s->attr_count; i++) {
+        const struct trace_attr *a = &s->attrs[i];
+        if (!a->key[0] || !memchr(a->key, '\0', sizeof(a->key))) return false;
+        if (!a->is_int && !memchr(a->str_val, '\0', sizeof(a->str_val))) return false;
+    }
+    return true;
+}
+
+static bool trace_span_ids(const struct trace_span *s, char trace_hex[33],
+                            char span_hex[17], char parent_hex[17])
+{
+    if (!trace_otlp_hex(s->trace_id, 32, trace_hex, 33)) return false;
+    if (!trace_otlp_hex(s->span_id, 16, span_hex, 17)) return false;
+    if (s->parent_span_id[0] &&
+        !trace_otlp_hex(s->parent_span_id, 16, parent_hex, 17)) return false;
+    return true;
+}
+
 bool trace_format_otlp(const struct trace_span *s, uint64_t end_wall_us,
                        char *out, size_t cap)
 {
     char trace_hex[33], span_hex[17], parent_hex[17];
-    char name[TRACE_MAX_OP_LEN * 2];
+    char name[TRACE_MAX_OP_LEN * 6];
     char attrs[4096];
     bool has_parent;
     uint64_t start_us, end_us;
     int n;
-    if (!s || !out || cap < 64) return false;
-    if (!trace_otlp_hex(s->trace_id, 32, trace_hex, sizeof(trace_hex)))
-        return false;
-    if (!trace_otlp_hex(s->span_id, 16, span_hex, sizeof(span_hex)))
-        return false;
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!s || !trace_span_fields_valid(s)) return false;
+    if (!trace_span_ids(s, trace_hex, span_hex, parent_hex)) return false;
     has_parent = s->parent_span_id[0] != '\0';
-    if (has_parent &&
-        !trace_otlp_hex(s->parent_span_id, 16, parent_hex, sizeof(parent_hex)))
-        return false;
     log_json_escape(name, sizeof(name), s->operation);
     if (!trace_otlp_attrs(s, attrs, sizeof(attrs))) return false;
     start_us = s->start_wall_us;
     end_us = end_wall_us < start_us ? start_us : end_wall_us;
+    if (end_us > UINT64_MAX / 1000ull) return false;
     if (has_parent) {
         n = snprintf(out, cap,
                      "{\"resourceSpans\":[{\"scopeSpans\":[{\"scope\":"
@@ -275,7 +302,11 @@ bool trace_format_otlp(const struct trace_span *s, uint64_t end_wall_us,
                      (unsigned long long)(end_us * 1000ull),
                      attrs, trace_otlp_status(s->status));
     }
-    return n > 0 && (size_t)n < cap;
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 /* Bounded writer for trace_format_otlp_log: every byte goes through
@@ -336,7 +367,12 @@ static void trace_log_put_esc(struct trace_log_out *o, const char *s)
             tmp[1] = esc;
             len = 2;
         } else if (*p < 0x20) {
-            len = (size_t)snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)*p);
+            int n = snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)*p);
+            if (n < 0 || (size_t)n >= sizeof(tmp)) {
+                o->failed = true;
+                return;
+            }
+            len = (size_t)n;
         } else {
             tmp[0] = (char)*p;
         }
@@ -392,9 +428,14 @@ static void trace_log_write_head(struct trace_log_out *o,
                                  const struct trace_log_record *r)
 {
     char num[32], sev_num[16];
-    snprintf(num, sizeof(num), "%llu",
+    int n = snprintf(num, sizeof(num), "%llu",
              (unsigned long long)(r->wall_us * 1000ull));
-    snprintf(sev_num, sizeof(sev_num), "%d", (int)r->severity);
+    int sev_n = snprintf(sev_num, sizeof(sev_num), "%d", (int)r->severity);
+    if (n < 0 || (size_t)n >= sizeof(num) ||
+        sev_n < 0 || (size_t)sev_n >= sizeof(sev_num)) {
+        o->failed = true;
+        return;
+    }
     trace_log_puts(o, "{\"resourceLogs\":[{\"resource\":{\"attributes\":"
                       "[{\"key\":\"service.name\",\"value\":"
                       "{\"stringValue\":\"");
@@ -580,18 +621,8 @@ void trace_otlp_logs_reset_for_testing(void)
     trace_install_log_mirror();
 }
 
-void trace_end(struct trace_span *s)
+static void trace_pop(const struct trace_span *s)
 {
-    if (!s) return;
-
-    uint64_t end_us = platform_time_monotonic_us();
-    uint64_t duration_us = (end_us >= s->start_us)
-                           ? (end_us - s->start_us) : 0;
-
-    /* Default status to OK if unset */
-    if (s->status == TRACE_STATUS_UNSET)
-        s->status = TRACE_STATUS_OK;
-
     /* Pop from thread-local stack */
     struct trace_tls *t = &tls_trace;
     if (t->depth > 0 && t->stack[t->depth - 1] == s) {
@@ -607,6 +638,22 @@ void trace_end(struct trace_span *s)
             }
         }
     }
+
+}
+
+void trace_end(struct trace_span *s)
+{
+    if (!s) return;
+
+    uint64_t end_us = platform_time_monotonic_us();
+    uint64_t duration_us = (end_us >= s->start_us)
+                           ? (end_us - s->start_us) : 0;
+
+    /* Default status to OK if unset */
+    if (s->status == TRACE_STATUS_UNSET)
+        s->status = TRACE_STATUS_OK;
+
+    trace_pop(s);
 
     /* Drop fast successful spans (after the stack pop above so parentage
      * stays correct). A slow child forces its same-thread parent to be slow
