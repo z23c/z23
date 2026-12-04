@@ -34,7 +34,7 @@ static bool bundle_rpc_run(
         params && json_size(params) ? json_at(params, 0) : NULL;
     if (!input || input->type != JSON_OBJ || json_get(input, "datadir")) {
         bundle_rpc_refuse(result, "INVALID_INPUT",
-                          "one input object without datadir is required");
+                          "Send one JSON object and leave out datadir; this command uses the running node's data folder.");
         return true;
     }
     if (!vcs_package_store_global()) {
@@ -86,7 +86,7 @@ static bool bundle_fetch(const struct json_value *params, bool help,
     const struct json_value *input = params && json_size(params) ? json_at(params, 0) : NULL;
     const struct json_value *continuation = json_get(input, "continuation");
     if (continuation && continuation->type != JSON_BOOL) {
-        bundle_rpc_refuse(result, "BAD_CONTINUATION", "continuation must be boolean");
+        bundle_rpc_refuse(result, "BAD_CONTINUATION", "Set continuation to true or false, or leave it out to start a new download.");
         return true;
     }
     return bundle_rpc_run(params, result, "zcl.fleet_bundle_fetch.v1",
@@ -101,7 +101,7 @@ static bool bundle_fetch_local(const struct json_value *params, bool help,
     const struct json_value *input = params && json_size(params) ? json_at(params, 0) : NULL;
     const struct json_value *local = json_get(input, "local_only");
     if (!local || local->type != JSON_BOOL || !json_get_bool(local)) {
-        bundle_rpc_refuse(result, "BAD_LOCAL_ONLY", "local_only must be true"); return true;
+        bundle_rpc_refuse(result, "BAD_LOCAL_ONLY", "Set local_only to true to use this local download command."); return true;
     }
     return bundle_rpc_run(params, result, "zcl.fleet_bundle_fetch.v1",
                           zcl_native_fleet_bundle_fetch_local);

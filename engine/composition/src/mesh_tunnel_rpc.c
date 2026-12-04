@@ -52,7 +52,7 @@ static void tun_refuse(struct json_value *result,
     json_set_object(result);
     json_push_kv_bool(result, "ok", false);
     json_push_kv_str(result, "refusal", mesh_tunnel_refusal_string(reason));
-    LOG_WARN("net.mesh_tunnel", "tunnel verb refused: %s",
+    LOG_WARN("net.mesh_tunnel", "Could not complete the tunnel connection request. Reason: %s",
              mesh_tunnel_refusal_string(reason));
 }
 

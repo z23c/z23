@@ -8,6 +8,6 @@ const char *boot_fleet_wiki_missing_message(struct node_db *ndb,
 {
     if (view == FLEET_WIKI_VIEW_PUBLIC && slug &&
         db_fleet_board_wiki_read_in(ndb, FLEET_WIKI_VIEW_FLEET, slug, row))
-        return "no public wiki page with that slug is held here (a fleet revision needs scope=fleet)";
+        return "This node has a fleet-only version of this page, but no public version. Read it with scope=fleet.";
     return "no wiki page with that slug is held here";
 }
