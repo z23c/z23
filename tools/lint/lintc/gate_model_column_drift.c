@@ -445,7 +445,8 @@ static int mcd_summary(const char *mode, const char *bpath, int violations,
     if (!bad)
         bad = printf("[%s] fix: declare the fields once in "
                      "engine/models/include/models/def/<model>_fields.def "
-                     "and derive the mapping (models/model_fields.h)\n",
+                     "and use models/model_fields.h to generate the column "
+                     "mapping. This keeps row reads in sync when fields change.\n",
                      k_mcd_name) < 0;
     if (!bad && strcmp(mode, "RATCHET") == 0)
         bad = printf("[%s] baseline: %s (%d entry(ies), may only SHRINK)\n",

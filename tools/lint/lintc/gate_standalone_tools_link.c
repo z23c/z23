@@ -292,7 +292,10 @@ static int stl_parse_args(int argc, char **argv, int *build_only, int *list)
         else if (strcmp(argv[i], "--list-targets") == 0)
             *list = 1;
         else {
-            fprintf(stderr, "%s: unknown argument '%s'\n", k_stl_gate, argv[i]);
+            fprintf(stderr, "%s: unknown argument '%s'\n"
+                    "  Use --list-targets to see which tools are checked, or\n"
+                    "  --build-only to build them without running smoke checks.\n",
+                    k_stl_gate, argv[i]);
             return 2;
         }
     }

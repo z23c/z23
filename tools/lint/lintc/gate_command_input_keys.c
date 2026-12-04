@@ -55,9 +55,10 @@ static bool cik_short(FILE *err, long count, const char *floor, const char *hint
     if (floor[0] && !*end && count >= f)
         return false;
     fprintf(err, "check_command_input_keys: FATAL — scan set is '%ld' (< floor"
-            " %s).\n  The scan producer (find/glob/grep) returned too little;"
-            " a\n  scanned dir/file was likely renamed, moved, or deleted.\n"
-            "  Refusing to report 'clean' off a hollow (empty) scan.\n",
+            " %s).\n  Too few items were found to check command input keys safely.\n"
+            "  Check the scan paths for renamed, moved, or missing files,\n"
+            "  and check that the configured minimum is a valid number.\n"
+            "  Restore the expected scan coverage before rerunning this check.\n",
             count, floor);
     if (hint[0])
         fprintf(err, "  %s\n", hint);
