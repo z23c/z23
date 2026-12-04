@@ -236,7 +236,7 @@ static bool fxc_reader(struct fxc *c, const char *file, const char *reader)
     t->reason = fxc_strs_has(&c->cand, reader) ? "include-resolution-change"
                                                : "facts-missing";
     (void)snprintf(t->detail, sizeof(t->detail),
-                   "the depfile graph says it reads %s", file);
+                   "Dependency records show this source reads %s; keep its checks in scope.", file);
     if (fxc_ends_with(file, ".c") && strcmp(file, reader) != 0)
         fxc_incomplete(c, t->reason, reader);
     return true;

@@ -293,7 +293,7 @@ bool fxi_object_cc_known(const struct fxi *x)
 enum fxi_codegen fxi_codegen_model(const struct fxi *x, const char **token)
 {
     if (!fxi_object_cc_known(x)) {
-        *token = "no known object compiler";
+        *token = "an unknown object compiler; provide compiler identity before narrowing verification";
         return FXI_CODEGEN_UNBOUNDED;
     }
     return fxi_codegen_model_of(x->identity, x->identity_len, token);

@@ -351,13 +351,13 @@ static const struct {
     const char *name, *reads;
 } fx_premises[] = {
     {ZCL_DEVLOOP_PREMISE_NO_REPAIR_GOAL, "no-repair-goal",
-     "no goal on the make command line is vendor-ready, deploy or install"},
+     "Required assumption: the make command line does not request vendor-ready, deploy or install."},
     {ZCL_DEVLOOP_PREMISE_EPOCH_ONE_COMPONENT, "epoch-one-component",
-     "the compile epoch $(call zcl_compile_epoch,...) computes with $(shell) "
-     "is one path component, or none"},
+     "Required assumption: $(call zcl_compile_epoch,...) uses $(shell) to "
+     "produce a single directory name or an empty value."},
     {ZCL_DEVLOOP_PREMISE_BUILD_READS_PLANNED_TREE, "build-reads-planned-tree",
-     "the build reads the tree the plan globbed, and an include that exists "
-     "under build/ is current"},
+     "Required assumption: the build reads the same source tree the plan "
+     "scanned, and existing include files under build/ are up to date."},
     {ZCL_DEVLOOP_PREMISE_NO_COMMAND_LINE_OVERRIDE, "no-command-line-override",
      "no command-line or make -e environment value overrides a variable the "
      "makefile sets with = or :="},
