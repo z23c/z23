@@ -116,7 +116,7 @@ static bool make_coinbase(struct transaction *tx, int height, int64_t value)
         LOG_FAIL("simnet.byz", "NULL coinbase output");
     transaction_init(tx);
     if (!transaction_alloc(tx, 1, 1))
-        LOG_FAIL("simnet.byz", "coinbase allocation failed");
+        LOG_FAIL("simnet.byz", "Not enough memory to build the coinbase transaction; free memory and retry the simulation");
 
     tx->version = 1;
     uint8_t sig[6] = {
@@ -145,7 +145,7 @@ static bool make_spend(struct transaction *tx, const struct uint256 *txid,
         LOG_FAIL("simnet.byz", "invalid spend builder input");
     transaction_init(tx);
     if (!transaction_alloc(tx, 1, 1))
-        LOG_FAIL("simnet.byz", "spend allocation failed");
+        LOG_FAIL("simnet.byz", "Not enough memory to build the spending transaction; free memory and retry the simulation");
 
     tx->version = 1;
     tx->vin[0].prevout.hash = *txid;

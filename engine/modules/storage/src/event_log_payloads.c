@@ -48,21 +48,21 @@ bool ev_block_header_serialize(const struct ev_block_header *h,
 {
     if (!h || !out)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_serialize: NULL h or out");
+                 "Cannot encode the block header: header or output buffer is missing; provide both and retry");
     if (h->nSolutionSize > EV_BLOCK_HEADER_MAX_SOLUTION)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_serialize: nSolutionSize %u > max %u",
+                 "Cannot encode the block header: solution exceeds the supported size; check the input (nSolutionSize %u > max %u)",
                  (unsigned)h->nSolutionSize,
                  (unsigned)EV_BLOCK_HEADER_MAX_SOLUTION);
     if (h->nSolutionSize > 0 && !solution)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_serialize: solution NULL but nSolutionSize=%u",
+                 "Cannot encode the block header: solution bytes are missing; provide the solution and retry (nSolutionSize=%u)",
                  (unsigned)h->nSolutionSize);
 
     size_t need = ev_block_header_wire_size(h->nSolutionSize);
     if (out_cap < need)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_serialize: out_cap=%zu < need=%zu",
+                 "Cannot encode the block header: output buffer is too small; provide a larger buffer and retry (out_cap=%zu < need=%zu)",
                  out_cap, need);
 
     size_t off = 0;
@@ -99,10 +99,10 @@ bool ev_block_header_parse(const uint8_t *in, size_t in_len,
 {
     if (!in || !h_out)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_parse: NULL in or h_out");
+                 "Cannot read the block header: input or output buffer is missing; provide both and retry");
     if (in_len < EV_BLOCK_HEADER_FIXED_BYTES)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_parse: truncated (got %zu < %u)",
+                 "Cannot read the block header: data is incomplete; provide the complete header and retry (got %zu < %u)",
                  in_len, (unsigned)EV_BLOCK_HEADER_FIXED_BYTES);
 
     size_t off = 0;
@@ -126,14 +126,14 @@ bool ev_block_header_parse(const uint8_t *in, size_t in_len,
 
     if (h_out->nSolutionSize > EV_BLOCK_HEADER_MAX_SOLUTION)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_parse: nSolutionSize %u > max %u",
+                 "Cannot read the block header: solution exceeds the supported size; check the input (nSolutionSize %u > max %u)",
                  (unsigned)h_out->nSolutionSize,
                  (unsigned)EV_BLOCK_HEADER_MAX_SOLUTION);
 
     size_t need = ev_block_header_wire_size(h_out->nSolutionSize);
     if (in_len < need)
         LOG_FAIL("event_log_payloads",
-                 "ev_block_header_parse: truncated solution "
+                 "Cannot read the block header: solution data is incomplete; provide the complete header and retry "
                  "(have %zu, need %zu)", in_len, need);
 
     if (solution_out) {

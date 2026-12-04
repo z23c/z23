@@ -253,7 +253,7 @@ static bool simnet_cluster_heap_push(struct simnet_cluster *cluster,
         uint32_t *grown = zcl_realloc(cluster->heap, new_cap * sizeof(*grown),
                                       "simnet_cluster_heap");
         if (!grown)
-            LOG_FAIL("simnet.cluster", "OOM growing ready heap to %zu", new_cap);
+            LOG_FAIL("simnet.cluster", "Not enough memory to queue %zu deliveries; retry with a smaller simulation", new_cap);
         cluster->heap = grown;
         cluster->heap_cap = new_cap;
     }
@@ -769,7 +769,7 @@ bool simnet_cluster_set_role(struct simnet_cluster *cluster, size_t node_id,
                                     sizeof(*cluster->roles),
                                     "simnet_cluster_roles");
         if (!cluster->roles)
-            LOG_FAIL("simnet.cluster", "OOM allocating role table");
+            LOG_FAIL("simnet.cluster", "Not enough memory for node roles; retry with fewer simulation nodes");
     }
     cluster->roles[node_id] = role;
     return true;

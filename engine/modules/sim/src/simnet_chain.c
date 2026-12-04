@@ -132,7 +132,7 @@ static bool simnet_chain_ensure_height(struct simnet_chain *chain, int height)
         zcl_realloc(chain->heights, new_count * sizeof(*grown),
                     "simnet_chain_heights");
     if (!grown)
-        LOG_FAIL("simnet.chain", "OOM growing height buckets to %zu",
+        LOG_FAIL("simnet.chain", "Not enough memory for %zu height buckets; retry with a smaller simulation",
                  new_count);
     for (size_t i = chain->height_count; i < new_count; i++)
         memset(&grown[i], 0, sizeof(grown[i]));
@@ -184,7 +184,7 @@ static bool simnet_chain_copy_path(struct simnet_block_entry *tip,
     struct simnet_block_entry **path =
         zcl_calloc(count, sizeof(*path), "simnet_chain_path");
     if (!path)
-        LOG_FAIL("simnet.chain", "OOM allocating path depth=%zu", count);
+        LOG_FAIL("simnet.chain", "Not enough memory for the chain path depth=%zu; retry with a shorter chain", count);
 
     size_t i = count;
     for (struct simnet_block_entry *e = tip; e; e = e->parent)
