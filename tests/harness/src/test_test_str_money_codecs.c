@@ -29,10 +29,65 @@
 
 #include <string.h>
 
+static int test_encoding_guards(void)
+{
+    int failures = 0;
+
+    TEST("encoding: null inputs and integer boundaries") {
+        char out[64];
+        int32_t n = 123;
+        bool invalid = false;
+        FormatMoney(INT64_MIN, out, sizeof(out));
+        ASSERT(strcmp(out, "-92233720368.54775808") == 0);
+        FormatMoney(0, NULL, 0);
+        out[0] = 'x';
+        FormatMoney(1, out, 1);
+        ASSERT_EQ(out[0], '\0');
+        ASSERT(!ParseMoney(NULL, NULL));
+        ASSERT(!ParseInt32("2147483648", &n));
+        ASSERT_EQ(n, 123);
+        ASSERT(!ParseInt32(NULL, &n));
+        ASSERT(!ParseFixedPoint(NULL, 8, NULL));
+        ASSERT(!IsHex(NULL));
+        ASSERT_EQ(ParseHex(NULL, NULL, 0), (size_t)0);
+        ASSERT_EQ(DecodeBase64(NULL, NULL, 0, &invalid), (size_t)0);
+        ASSERT(invalid);
+        ASSERT_EQ(DecodeBase64("TWFu", NULL, 1, &invalid), (size_t)0);
+        ASSERT(invalid);
+        unsigned char decoded[1];
+        ASSERT_EQ(DecodeBase64("TWFu", decoded, sizeof(decoded), &invalid), (size_t)1);
+        ASSERT(invalid);
+        HexStr(NULL, 1, false, out, sizeof(out));
+        ASSERT_EQ(out[0], '\0');
+        char sentinel = 'x';
+        SanitizeString(NULL, 0, &sentinel, 0);
+        ASSERT_EQ(sentinel, 'x');
+        SanitizeString(NULL, 0, out, sizeof(out));
+        ASSERT_EQ(out[0], '\0');
+        ASSERT_EQ(EncodeBase64(NULL, 1, out, sizeof(out)), (size_t)0);
+        ASSERT_EQ(out[0], '\0');
+        ASSERT_EQ(EncodeBase32(NULL, 1, out, sizeof(out)), (size_t)0);
+        ASSERT_EQ(out[0], '\0');
+        HexStr(NULL, 1, false, &sentinel, 0);
+        ASSERT_EQ(sentinel, 'x');
+        size_t written = 9;
+        ASSERT(ConvertBits(8, 5, true, NULL, 0, NULL, 0, &written));
+        ASSERT_EQ(written, (size_t)0);
+        ASSERT(!ConvertBits(8, 5, true, NULL, 1, NULL, 0, &written));
+        unsigned char byte = 0xff;
+        ASSERT(!ConvertBits(8, 5, true, &byte, 1, NULL, 1, &written));
+        ASSERT(!ConvertBits(8, 5, true, &byte, 1, NULL, 0, &written));
+        ASSERT_EQ(written, (size_t)0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_test_str_money_codecs(void);
 int test_test_str_money_codecs(void)
 {
-    int failures = 0;
+    int failures = test_encoding_guards();
 
     /* ───────────────────────── FormatMoney ───────────────────────── */
 
@@ -669,11 +724,11 @@ int test_test_str_money_codecs(void)
         PASS();
     }
 
-    TEST("ConvertBits: truncates cleanly when the output buffer is too small") {
+    TEST("ConvertBits: reports an output buffer that is too small") {
         unsigned char in[5] = {0xAB, 0xCD, 0xEF, 0x01, 0x23};
         unsigned char out[3];
         size_t out_len = 0;
-        ASSERT(ConvertBits(8, 5, true, in, 5, out, sizeof(out), &out_len));
+        ASSERT(!ConvertBits(8, 5, true, in, 5, out, sizeof(out), &out_len));
         ASSERT_EQ(out_len, (size_t)3);
         PASS();
     }

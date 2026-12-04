@@ -138,6 +138,14 @@ static void qr_case_encode_alloc_optional_diagnostic(void)
              tiny[0] == '\0' && tiny[1] == 'y');
 }
 
+static bool qr_optional_error_matches(size_t mode, const char *error,
+                                       const char *expected)
+{
+    if (mode == 0) return strcmp(error, expected) == 0;
+    if (mode == 1) return error[0] == '\0';
+    return strcmp(error, "stale error") == 0;
+}
+
 static void qr_case_render_refusal_outputs(void)
 {
     uint8_t sentinel = 0;
@@ -176,8 +184,7 @@ static void qr_case_render_refusal_outputs(void)
                 (cases[i].missing_pixels || pixels == NULL) &&
                 (cases[i].missing_side || side == 0));
             QR_CHECK("QR argument diagnostic respects optional buffer",
-                mode == 0 ? strcmp(err, cases[i].error) == 0 :
-                mode == 1 ? err[0] == '\0' : strcmp(err, "stale error") == 0);
+                qr_optional_error_matches(mode, err, cases[i].error));
         }
     }
 }
@@ -251,10 +258,29 @@ static void qr_case_render_size_refuses(void)
     }
 }
 
+static void qr_case_payload_bounds(void)
+{
+    char payload[ZCL_QR_MAX_PAYLOAD + 2u];
+    memset(payload, 'a', sizeof payload - 1);
+    payload[sizeof payload - 1] = '\0';
+    struct qr_matrix matrix;
+    char error[] = { 'x', 'y', 'z', '!' };
+    QR_CHECK("QR oversized payload diagnostic stays inside capacity",
+        !qr_matrix_encode(payload, &matrix, error, 3) &&
+        matrix.modules == NULL && matrix.width == 0 &&
+        memcmp(error, "QR\0!", sizeof error) == 0);
+    payload[ZCL_QR_MAX_PAYLOAD] = '\0';
+    bool encoded = qr_matrix_encode(payload, &matrix, error, 0);
+    QR_CHECK("QR exact maximum payload encodes with zero-capacity error",
+        encoded && matrix.modules != NULL && error[0] == 'Q');
+    qr_matrix_free(&matrix);
+}
+
 int test_qr(void)
 {
     printf("\n=== qr ===\n");
     (*qr_failures_ptr()) = 0;
+    qr_case_payload_bounds();
     QR_CHECK("native QR backend is compiled", qr_matrix_backend_available());
     if (!qr_matrix_backend_available()) return (*qr_failures_ptr());
 

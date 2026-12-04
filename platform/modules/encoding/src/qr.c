@@ -6,15 +6,21 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../../../vendor/qrcodegen/qrcodegen.h"
 
-static void qr_error(char *error, size_t cap, const char *message)
+static void qr_error(char *error, size_t cap, const char *format, ...)
 {
-    if (error && cap > 0)
-        snprintf(error, cap, "%s", message ? message : "QR operation failed");
+    if (!error || cap == 0) return;
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(error, cap, format, args);
+    va_end(args);
+    if (n < 0) error[0] = '\0';
+    else if ((size_t)n >= cap) error[cap - 1] = '\0';
 }
 
 bool qr_matrix_backend_available(void)
@@ -28,6 +34,24 @@ static bool qr_encoded_width_valid(uint32_t width)
            (size_t)width <= SIZE_MAX / (size_t)width;
 }
 
+static bool qr_payload_size(const char *payload, size_t *len,
+                            char *error, size_t error_cap)
+{
+    if (!payload || !payload[0]) {
+        qr_error(error, error_cap, "QR payload must not be empty");
+        return false;
+    }
+    size_t payload_len = 0;
+    while (payload_len <= ZCL_QR_MAX_PAYLOAD && payload[payload_len] != '\0')
+        ++payload_len;
+    if (payload_len > ZCL_QR_MAX_PAYLOAD) {
+        qr_error(error, error_cap, "QR payload exceeds 2048 bytes");
+        return false;
+    }
+    *len = payload_len;
+    return true;
+}
+
 bool qr_matrix_encode(const char *payload, struct qr_matrix *out,
                       char *error, size_t error_cap)
 {
@@ -37,15 +61,8 @@ bool qr_matrix_encode(const char *payload, struct qr_matrix *out,
     }
     out->modules = NULL;
     out->width = 0;
-    if (!payload || !payload[0]) {
-        qr_error(error, error_cap, "QR payload must not be empty");
-        return false;
-    }
-    size_t payload_len = strnlen(payload, ZCL_QR_MAX_PAYLOAD + 1u);
-    if (payload_len > ZCL_QR_MAX_PAYLOAD) {
-        qr_error(error, error_cap, "QR payload exceeds 2048 bytes");
-        return false;
-    }
+    size_t payload_len;
+    if (!qr_payload_size(payload, &payload_len, error, error_cap)) return false;
 
     uint8_t work[qrcodegen_BUFFER_LEN_MAX];
     uint8_t encoded[qrcodegen_BUFFER_LEN_MAX];
@@ -67,11 +84,9 @@ bool qr_matrix_encode(const char *payload, struct qr_matrix *out,
     size_t count = (size_t)width * (size_t)width;
     uint8_t *modules = zcl_malloc(count, "qr.matrix.modules");
     if (!modules) {
-        char message[128];
-        snprintf(message, sizeof message,
+        qr_error(error, error_cap,
                  "QR matrix allocation failed during encode (%zu bytes); "
                  "retry after freeing memory", count);
-        qr_error(error, error_cap, message);
         return false;
     }
     for (uint32_t y = 0; y < width; y++) {
@@ -136,15 +151,14 @@ bool qr_matrix_render_rgb(const struct qr_matrix *matrix, uint32_t scale,
     const char *args_error = qr_render_args_error(matrix, scale, quiet_modules,
                                                  pixels, side);
     if (args_error) {
-        qr_error(error, error_cap, args_error);
+        qr_error(error, error_cap, "%s", args_error);
         return false;
     }
     uint32_t out_side;
     size_t bytes;
     if (!qr_render_size(matrix->width, scale, quiet_modules,
                         &out_side, &bytes)) {
-        if (error && error_cap > 0)
-            snprintf(error, error_cap,
+        qr_error(error, error_cap,
                      "QR render dimensions overflow: width=%" PRIu32
                      " scale=%" PRIu32 " quiet=%" PRIu32
                      "; reduce width or scale",
@@ -153,11 +167,9 @@ bool qr_matrix_render_rgb(const struct qr_matrix *matrix, uint32_t scale,
     }
     uint8_t *rgb = zcl_malloc((size_t)bytes, "qr.render.rgb");
     if (!rgb) {
-        char message[128];
-        snprintf(message, sizeof message,
+        qr_error(error, error_cap,
                  "QR render allocation failed: %zu bytes, side=%u; "
                  "retry after freeing memory", bytes, (unsigned)out_side);
-        qr_error(error, error_cap, message);
         return false;
     }
     memset(rgb, 0xff, (size_t)bytes);

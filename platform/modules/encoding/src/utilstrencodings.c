@@ -17,8 +17,9 @@ static const char SAFE_UA[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW
 
 void SanitizeString(const char *str, int rule, char *out, size_t out_size)
 {
-    if (out_size == 0)
+    if (!out || out_size == 0)
         return;
+    if (!str) { out[0] = '\0'; return; }
     const char *safe = (rule == SAFE_CHARS_UA_COMMENT) ? SAFE_UA : SAFE_DEFAULT;
     size_t j = 0;
     for (size_t i = 0; str[i] && j + 1 < out_size; i++) {
@@ -53,6 +54,7 @@ signed char HexDigit(char c)
 
 bool IsHex(const char *str)
 {
+    if (!str) return false;
     size_t len = strlen(str);
     if (len == 0 || len % 2 != 0)
         return false;
@@ -65,6 +67,7 @@ bool IsHex(const char *str)
 
 size_t ParseHex(const char *psz, unsigned char *out, size_t out_size)
 {
+    if (!psz || !out) return 0;
     size_t count = 0;
     while (count < out_size) {
         while (isspace((unsigned char)*psz))
@@ -86,8 +89,9 @@ static const char base64_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr
 
 size_t EncodeBase64(const unsigned char *data, size_t len, char *out, size_t out_size)
 {
-    if (out_size == 0)
+    if (!out || out_size == 0)
         return 0;
+    if (!data && len) { out[0] = '\0'; return 0; }
     size_t j = 0;
     size_t acc = 0, bits = 0;
     for (size_t i = 0; i < len; i++) {
@@ -123,10 +127,22 @@ static const int decode64_table[256] = {
     -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
 };
 
+static bool base64_suffix_valid(const char *start, const char *p)
+{
+    const char *q = p;
+    while (*p) {
+        if (*p != '=') return false;
+        p++;
+    }
+    return (p - start) % 4 == 0 && p - q < 4;
+}
+
 size_t DecodeBase64(const char *p, unsigned char *out, size_t out_size, bool *invalid)
 {
+    if (!p || (!out && out_size)) { if (invalid) *invalid = true; return 0; }
     const char *start = p;
     size_t acc = 0, bits = 0, j = 0;
+    bool truncated = false;
 
     while (*p) {
         int x = decode64_table[(unsigned char)*p];
@@ -137,18 +153,13 @@ size_t DecodeBase64(const char *p, unsigned char *out, size_t out_size, bool *in
             bits -= 8;
             if (j < out_size)
                 out[j++] = (unsigned char)((acc >> bits) & 0xFF);
+            else
+                truncated = true;
         }
         p++;
     }
 
-    const char *q = p;
-    bool valid = true;
-    while (*p) {
-        if (*p != '=') { valid = false; break; }
-        p++;
-    }
-    valid = valid && (p - start) % 4 == 0 && p - q < 4;
-    if (invalid) *invalid = !valid;
+    if (invalid) *invalid = truncated || !base64_suffix_valid(start, p);
     return j;
 }
 
@@ -156,7 +167,8 @@ static const char base32_chars[] = "abcdefghijklmnopqrstuvwxyz234567";
 
 size_t EncodeBase32(const unsigned char *data, size_t len, char *out, size_t out_size)
 {
-    if (out_size == 0) return 0;
+    if (!out || out_size == 0) return 0;
+    if (!data && len) { out[0] = '\0'; return 0; }
     size_t j = 0, acc = 0, bits = 0;
     for (size_t i = 0; i < len; i++) {
         acc = (acc << 8) | data[i];
@@ -298,8 +310,8 @@ static inline int hex_neon_state(void)
 }
 #endif /* __aarch64__ && __ARM_NEON */
 
-/* Frozen portable reference. Body unchanged from before the NEON tier existed;
- * used directly as the fallback and as the oracle for the self-test above. */
+/* Portable reference, used as the fallback and self-test oracle. Subtract the
+ * used capacity before comparing, avoiding overflow in the space calculation. */
 static void hexstr_portable(const unsigned char *data, size_t len, bool spaces,
                             char *out, size_t out_size)
 {
@@ -307,7 +319,7 @@ static void hexstr_portable(const unsigned char *data, size_t len, bool spaces,
     size_t j = 0;
     for (size_t i = 0; i < len; i++) {
         size_t need = 2 + ((spaces && i > 0) ? 1 : 0);
-        if (j + need >= out_size)
+        if (out_size - j <= need)
             break;
         if (spaces && i > 0)
             out[j++] = ' ';
@@ -317,8 +329,16 @@ static void hexstr_portable(const unsigned char *data, size_t len, bool spaces,
     out[j] = '\0';
 }
 
+static bool hexstr_arguments_valid(const unsigned char *data, size_t len, char *out, size_t out_size)
+{
+    if (!out || !out_size) return false;
+    if (!data && len) { out[0] = '\0'; return false; }
+    return true;
+}
+
 void HexStr(const unsigned char *data, size_t len, bool spaces, char *out, size_t out_size)
 {
+    if (!hexstr_arguments_valid(data, len, out, out_size)) return;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     if (!spaces && out_size >= 3 && len >= 16) {
         /* Whole bytes whose two characters provably fit alongside a NUL. This
@@ -358,6 +378,7 @@ const char *HexStr_impl_name(void)
 
 static bool parse_prechecks(const char *str)
 {
+    if (!str) return false;
     size_t len = strlen(str);
     if (len == 0) return false;
     if (isspace((unsigned char)str[0]) || isspace((unsigned char)str[len - 1]))
@@ -373,9 +394,10 @@ bool ParseInt32(const char *str, int32_t *out)
     char *endp = NULL;
     errno = 0;
     long n = strtol(str, &endp, 10);
+    if (!endp || *endp != 0 || errno || n < INT32_MIN || n > INT32_MAX)
+        return false;
     if (out) *out = (int32_t)n;
-    return endp && *endp == 0 && !errno &&
-        n >= INT32_MIN && n <= INT32_MAX;
+    return true;
 }
 
 static const int64_t UPPER_BOUND = 1000000000000000000LL - 1LL;
@@ -503,13 +525,16 @@ static bool scale_mantissa_to_range(int64_t *mantissa, int64_t exponent)
 
 bool ParseFixedPoint(const char *val, int decimals, int64_t *amount_out)
 {
+    if (!val) return false;
+    size_t len = strlen(val);
+    if (len >= INT_MAX) return false;
     int64_t mantissa = 0;
     int64_t exponent = 0;
     int mantissa_tzeros = 0;
     bool mantissa_sign = false;
     bool exponent_sign = false;
     int ptr = 0;
-    int end = (int)strlen(val);
+    int end = (int)len;
     int point_ofs = 0;
 
     if (!parse_fixed_point_int_part(val, &ptr, end, &mantissa, &mantissa_tzeros, &mantissa_sign))
@@ -532,9 +557,7 @@ bool ParseFixedPoint(const char *val, int decimals, int64_t *amount_out)
         mantissa = -mantissa;
 
     exponent += decimals;
-    if (exponent < 0)
-        return false;
-    if (exponent >= 18)
+    if ((uint64_t)exponent >= 18)
         return false;
 
     if (!scale_mantissa_to_range(&mantissa, exponent))
@@ -546,13 +569,10 @@ bool ParseFixedPoint(const char *val, int decimals, int64_t *amount_out)
     return true;
 }
 
-bool ConvertBits(int frombits, int tobits, bool pad,
-                 const unsigned char *in, size_t in_len,
-                 unsigned char *out, size_t out_size, size_t *out_len)
+static bool convert_bits_data(int frombits, int tobits, bool pad,
+                              const unsigned char *in, size_t in_len,
+                              unsigned char *out, size_t out_size, size_t *out_len)
 {
-    /* Both alphabets must fit in the byte-sized input and output elements. */
-    if (frombits < 1 || frombits > 8 || tobits < 1 || tobits > 8)
-        return false;
     size_t acc = 0, bits = 0, j = 0;
     size_t maxv = ((size_t)1 << tobits) - 1;
     size_t max_acc = ((size_t)1 << (frombits + tobits - 1)) - 1;
@@ -562,17 +582,30 @@ bool ConvertBits(int frombits, int tobits, bool pad,
         bits += (size_t)frombits;
         while (bits >= (size_t)tobits) {
             bits -= (size_t)tobits;
-            if (j < out_size)
-                out[j++] = (unsigned char)((acc >> bits) & maxv);
+            if (j == out_size) { *out_len = j; return false; }
+            out[j++] = (unsigned char)((acc >> bits) & maxv);
         }
     }
     if (pad) {
-        if (bits && j < out_size)
+        if (bits && j == out_size) { *out_len = j; return false; }
+        if (bits)
             out[j++] = (unsigned char)((acc << (tobits - bits)) & maxv);
     } else if (bits >= (size_t)frombits || ((acc << (tobits - bits)) & maxv)) {
-        if (out_len) *out_len = j;
+        *out_len = j;
         return false;
     }
-    if (out_len) *out_len = j;
+    *out_len = j;
     return true;
+}
+
+bool ConvertBits(int frombits, int tobits, bool pad,
+                 const unsigned char *in, size_t in_len,
+                 unsigned char *out, size_t out_size, size_t *out_len)
+{
+    if (frombits < 1 || frombits > 8 || tobits < 1 || tobits > 8 ||
+        (!in && in_len) || (!out && out_size)) return false;
+    size_t written = 0;
+    bool ok = convert_bits_data(frombits, tobits, pad, in, in_len, out, out_size, &written);
+    if (out_len) *out_len = written;
+    return ok;
 }

@@ -160,10 +160,41 @@ static size_t build_nest(uint8_t *b, size_t depth)
     return s;
 }
 
+static int fdt_bounds_regression(void)
+{
+    int failures = 0;
+    TEST("fdt: null arguments and refused wide properties preserve state") {
+        uint8_t bytes[128];
+        memset(bytes, 0x5a, sizeof bytes);
+        struct fdt_writer w, before;
+        ASSERT_EQ(fdt_writer_init(NULL, bytes, sizeof bytes), FDT_ERR_ARG);
+        ASSERT_EQ(fdt_writer_init(&w, NULL, 0), FDT_ERR_ARG);
+        ASSERT_EQ(fdt_writer_init(&w, bytes, 0), FDT_OK);
+        memcpy(&before, &w, sizeof w);
+        ASSERT_EQ(fdt_begin_node(&w, ""), FDT_ERR_NO_SPACE);
+        ASSERT(memcmp(&w, &before, sizeof w) == 0);
+        ASSERT_EQ(bytes[0], 0x5a);
+        ASSERT_EQ(fdt_writer_init(&w, bytes, sizeof bytes), FDT_OK);
+        ASSERT_EQ(fdt_begin_node(&w, ""), FDT_OK);
+        memcpy(&before, &w, sizeof w);
+        uint8_t saved[sizeof bytes];
+        memcpy(saved, bytes, sizeof bytes);
+        ASSERT_EQ(fdt_prop(&w, "x", bytes, SIZE_MAX), FDT_ERR_NO_SPACE);
+        ASSERT(memcmp(&w, &before, sizeof w) == 0);
+        ASSERT(memcmp(bytes, saved, sizeof bytes) == 0);
+        ASSERT_EQ(fdt_prop(&w, "x", NULL, 1), FDT_ERR_ARG);
+        ASSERT_EQ(fdt_check(NULL, SIZE_MAX), FDT_ERR_ARG);
+        ASSERT_EQ(fdt_check(bytes, FDT_HEADER_SIZE - 1), FDT_ERR_TRUNCATED);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_test_fdt(void);
 int test_test_fdt(void)
 {
-    int failures = 0;
+    int failures = fdt_bounds_regression();
 
     TEST("riscv tree: writes, checks, and every property reads back exactly") {
         static uint8_t blob[4096];

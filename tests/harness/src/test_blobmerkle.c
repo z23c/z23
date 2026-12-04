@@ -338,10 +338,28 @@ static int bmt_storage(void)
     return failures;
 }
 
+static int bmt_null_path(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: null paths refuse root and proof without changing output") {
+        struct bmerk_item item = {.path = NULL, .path_len = 1};
+        ASSERT(bmt_refused(&item, 1, bmt_work, 1));
+        struct bmerk_result proof, saved;
+        ASSERT(bmerk_prove(bmt_items, 1, 0, bmt_work, 1, &proof));
+        memcpy(&saved, &proof, sizeof proof);
+        ASSERT(!bmerk_prove(&item, 1, 0, bmt_work, 1, &proof));
+        ASSERT(memcmp(&proof, &saved, sizeof proof) == 0);
+        ASSERT(!bmerk_verify_proof(&item, &proof, proof.root, 1, 0));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_blobmerkle(void)
 {
     bmt_fixture();
     int failures = bmt_vectors();
+    failures += bmt_null_path();
     failures += bmt_shapes();
     failures += bmt_tampering();
     failures += bmt_paths();

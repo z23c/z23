@@ -12,26 +12,45 @@
 
 void FormatMoney(CAmount n, char *out, size_t out_size)
 {
-    int64_t n_abs = n > 0 ? n : -n;
-    int64_t quotient = n_abs / COIN;
-    int64_t remainder = n_abs % COIN;
+    if (!out || out_size == 0) return;
+    uint64_t n_abs = n < 0 ? (uint64_t)(-(n + 1)) + 1 : (uint64_t)n;
+    uint64_t quotient = n_abs / COIN;
+    uint64_t remainder = n_abs % COIN;
 
     char buf[64];
-    int len = snprintf(buf, sizeof(buf), "%lld.%08lld",
-                       (long long)quotient, (long long)remainder);
+    int len = snprintf(buf, sizeof(buf), "%llu.%08llu",
+                       (unsigned long long)quotient, (unsigned long long)remainder);
+    if (len < 0 || (size_t)len >= sizeof(buf)) { out[0] = '\0'; return; }
 
     while (len > 1 && buf[len - 1] == '0' && buf[len - 2] != '.')
         len--;
     buf[len] = '\0';
 
-    if (n < 0)
-        snprintf(out, out_size, "-%s", buf);
-    else
-        snprintf(out, out_size, "%s", buf);
+    int written = snprintf(out, out_size, n < 0 ? "-%s" : "%s", buf);
+    if (written < 0) out[0] = '\0';
+    else if ((size_t)written >= out_size) out[out_size - 1] = '\0';
+}
+
+static int64_t parse_money_fraction(const char **cursor)
+{
+    int64_t units = 0, mult = CENT * 10;
+    while (isdigit((unsigned char)**cursor) && mult > 0) {
+        units += mult * (*(*cursor)++ - '0');
+        mult /= 10;
+    }
+    return units;
+}
+
+static bool money_trailing_space(const char *p)
+{
+    for (; *p; p++)
+        if (!isspace((unsigned char)*p)) return false;
+    return true;
 }
 
 bool ParseMoney(const char *pszIn, CAmount *nRet)
 {
+    if (!pszIn || !nRet) return false;
     int64_t nUnits = 0;
     const char *p = pszIn;
     while (isspace((unsigned char)*p))
@@ -42,11 +61,7 @@ bool ParseMoney(const char *pszIn, CAmount *nRet)
     for (; *p; p++) {
         if (*p == '.') {
             p++;
-            int64_t nMult = CENT * 10;
-            while (isdigit((unsigned char)*p) && nMult > 0) {
-                nUnits += nMult * (*p++ - '0');
-                nMult /= 10;
-            }
+            nUnits = parse_money_fraction(&p);
             break;
         }
         if (isspace((unsigned char)*p))
@@ -58,14 +73,9 @@ bool ParseMoney(const char *pszIn, CAmount *nRet)
     }
     whole[whole_len] = '\0';
 
-    for (; *p; p++)
-        if (!isspace((unsigned char)*p))
-            return false;
+    if (!money_trailing_space(p)) return false;
     if (whole_len > 10)
         return false;
-    if (nUnits < 0 || nUnits > COIN)
-        return false;
-
     int64_t nWhole = strtoll(whole, NULL, 10);
     *nRet = nWhole * COIN + nUnits;
     return true;
