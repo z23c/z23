@@ -115,7 +115,7 @@ static bool commit_proposal(const struct json_value *input, struct device_propos
     const char *expected = json_get_str(json_get(input, "expected_root"));
     if (!expected || strcmp(expected, "absent") ||
         !hex_input(input, "fingerprint", confirmed) || memcmp(confirmed, proposal->fingerprint, 32))
-        return device_fail(reply, "commit requires independently confirmed fingerprint and expected_root=absent", false);
+        return device_fail(reply, "Confirm the peer fingerprint independently, then supply it as fingerprint with expected_root=absent to commit this grant.", false);
     enum device_pairing_publication state = DEVICE_PAIRING_NOT_PUBLISHED;
     bool ok = db_device_pairing_insert(&proposal->store, &proposal->row, confirmed, &state);
     reply->error.mutated = true; /* Completed save or conservatively unknown effects. */
@@ -133,7 +133,7 @@ static bool pairing_action(const char *action, const struct json_value *input,
         return zcl_native_device_host_pairing(input, identity, commit, reply);
     struct device_proposal proposal;
     if (!proposal_read(input, identity, commit, &proposal))
-        return device_fail(reply, "peer_key, explicit supported capability and future expires_at within 30 days required", false);
+        return device_fail(reply, "Check peer_key, capability and expires_at. To commit, supply a supported capability and an expiry in the future, no more than 30 days away.", false);
     if (!proposal_emit(&reply->data, &proposal)) return false;
     if (commit) return commit_proposal(input, &proposal, reply);
     return json_push_kv_bool(&reply->data, "committed", false) &&
@@ -174,10 +174,10 @@ static bool revoke_action(const struct json_value *input, const struct device_id
     bool approval = json_get(input, "fingerprint") != NULL;
     bool expected = json_get(input, "expected_root") != NULL;
     if (approval != expected)
-        return device_fail(reply, "fingerprint and expected_root must be supplied together", false);
+        return device_fail(reply, "Supply fingerprint and expected_root together to approve revocation, or omit both to inspect the grant first.", false);
     if (!hex_input(input, "peer_key", peer) || !device_identity_pair_store(identity, peer, &store).ok ||
         !db_device_pairing_inspect(&store, peer, &row, root))
-        return device_fail(reply, "existing exact grant required for revoke inspection", false);
+        return device_fail(reply, "Could not inspect the grant. Check peer_key and the selected private profile, then retry with an existing grant.", false);
     if (!revoke_emit(&reply->data, &row, root, approval)) return false;
     if (approval) return revoke_publish(input, &store, peer, reply);
     return json_push_kv_bool(&reply->data, "committed", false);

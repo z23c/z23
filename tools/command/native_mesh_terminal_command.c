@@ -27,7 +27,8 @@ static int terminal_run(const char *pairing)
 {
     (void)pairing;
     fprintf(stderr, "z23: refused: PLATFORM_UNSUPPORTED: the terminal client "
-                    "needs a POSIX terminal\n");
+                    "needs a POSIX terminal. Run this command in a terminal on a "
+                    "supported POSIX system.\n");
     return ZCL_COMMAND_EXIT_BLOCKED;
 }
 
@@ -313,7 +314,7 @@ void zcl_native_handle_ops_mesh_terminal(
     zcl_command_reply_fail(
         reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
         "TERMINAL_CLI_ONLY", "dispatch", false, false,
-        "the terminal bridge needs the caller's terminal; run it as "
+        "The terminal bridge needs an interactive terminal. Open a terminal and run "
         "z23 ops mesh terminal --pairing_id=<64hex>",
         "ops.mesh.terminal");
 }

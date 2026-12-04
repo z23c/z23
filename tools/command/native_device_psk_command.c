@@ -106,16 +106,16 @@ static bool psk_written(struct zcl_command_reply *reply, enum psk_write written)
 {
     if (written == PSK_EXISTS)
         psk_refuse(reply, ZCL_COMMAND_EXIT_INVALID, "PSK_KEY_EXISTS", false,
-            "key path already exists (or is a symlink); it is never overwritten");
+            "The key path already exists or is a symlink. Choose a new file path; existing entries are never overwritten.");
     else if (written == PSK_UNSUPPORTED)
         psk_refuse(reply, ZCL_COMMAND_EXIT_BLOCKED, "PSK_UNSUPPORTED", false,
-            "durable private key creation is unsupported on Windows");
+            "Windows does not support durable private key creation here. Run this command on a supported POSIX system.");
     else if (written == PSK_UNCERTAIN)
         psk_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "PSK_KEY_CLEANUP_UNCERTAIN", true,
             "key file was created but could not be made durable or removed; inspect and delete it before retry");
     else if (written != PSK_WRITTEN)
         psk_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "PSK_KEY_IO", false,
-            "entropy or durable write failed; no key file was left behind");
+            "Could not generate or safely save the key. No key file was left behind. Check that the private directory is writable and storage is available before retrying.");
     return written == PSK_WRITTEN;
 }
 
