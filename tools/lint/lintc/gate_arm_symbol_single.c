@@ -511,10 +511,11 @@ static void asy_report_violations(int nv, const char *baseline,
             *tab = '\0';
         printf("  %s  ->  %s\n", shown[i], tab ? tab + 1 : "");
     }
-    printf("\n  Either hoist the function above the platform/feature split as ONE\n"
-           "  definition (strictest semantics of the arms it replaces), or mark\n"
-           "  both bodies 'static' if a real per-arm implementation is\n"
-           "  intentional. Adding a row to %s is NOT a fix.\n", baseline);
+    printf("\n  Move the shared function above the platform/feature #if branches so\n"
+           "  it has one definition, preserving the strictest behavior of each\n"
+           "  branch. If separate implementations are needed, mark both bodies\n"
+           "  'static' only when no external caller needs the symbol.\n"
+           "  Fix the definitions rather than adding a row to %s.\n", baseline);
 }
 
 static void asy_report_stale(int ns, const char *baseline,

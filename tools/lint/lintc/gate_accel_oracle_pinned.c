@@ -908,11 +908,13 @@ static void aop_ctx_free(struct aop_ctx *c)
 static int aop_inputs_present(const struct aop_cfg *cfg)
 {
     if (!aop_is_file(cfg->registry)) {
-        fprintf(stderr, AOP_GATE ": FATAL — missing %s\n", cfg->registry);
+        fprintf(stderr, AOP_GATE ": FATAL — missing %s\n"
+                "  Run from the repository root and restore the tracked oracle registry before retrying.\n", cfg->registry);
         return 2;
     }
     if (!aop_is_file(cfg->catalog)) {
-        fprintf(stderr, AOP_GATE ": FATAL — missing %s\n", cfg->catalog);
+        fprintf(stderr, AOP_GATE ": FATAL — missing %s\n"
+                "  Run from the repository root and restore the tracked test group catalog before retrying.\n", cfg->catalog);
         return 2;
     }
     return 0;

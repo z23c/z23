@@ -46,8 +46,9 @@ static size_t kfg_report(const struct kpi_floor *fl,
         fprintf(out, "; rows: %s\n", m->def->drill);
     }
     if (n > 0)
-        fprintf(out, "check-kpi-floor: scoreboard: z23 code kpi; fix the "
-                     "regression, never lower %s\n", k_kfg_floor);
+        fprintf(out, "check-kpi-floor: scoreboard: z23 code kpi; inspect the "
+                     "rows listed above to find and fix the regression. "
+                     "Keep the required quality floor in %s unchanged.\n", k_kfg_floor);
     return n;
 }
 
