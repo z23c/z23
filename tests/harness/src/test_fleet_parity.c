@@ -143,6 +143,35 @@ static int fp_case_line(void)
     return failures;
 }
 
+static int fp_case_null_bounds(void)
+{
+    struct zcl_parity_sample s = {.ok = true, .match = true};
+    char line[ZCL_PARITY_LINE_MAX];
+    size_t len = 99;
+    int failures = 0;
+    zcl_parity_take(fake_rpc, NULL, 7, NULL);
+    zcl_parity_take(NULL, NULL, 7, &s);
+    failures += fp_check(!s.ok && !s.match && s.ts == 7 && s.height == -1 &&
+                             !s.our_hash[0] && !s.oracle_hash[0],
+                         "missing RPC produces an initialized hole");
+    failures += fp_check(!zcl_parity_line(NULL, line, sizeof(line), &len) && len == 0,
+                         "missing sample clears length");
+    len = 99;
+    failures += fp_check(!zcl_parity_line(&s, NULL, sizeof(line), &len) && len == 0,
+                         "missing buffer clears length");
+    failures += fp_check(!zcl_parity_line(&s, line, sizeof(line), NULL),
+                         "missing length is refused");
+    for (size_t cap = 0; cap < 3; ++cap) {
+        line[0] = 'x';
+        len = 99;
+        failures += fp_check(!zcl_parity_line(&s, line, cap, &len) && len == 0,
+                             "tiny buffer clears length");
+        if (cap < 2)
+            failures += fp_check(line[0] == 'x', "no write without newline room");
+    }
+    return failures;
+}
+
 static bool fp_slurp(const char *path, char *buf, size_t cap)
 {
     FILE *f = fopen(path, "rb");
@@ -260,6 +289,7 @@ int test_fleet_parity(void)
     failures += fp_case_mismatch();
     failures += fp_case_failures();
     failures += fp_case_line();
+    failures += fp_case_null_bounds();
     failures += fp_case_append();
     failures += fp_case_leaf();
     if (failures == 0)

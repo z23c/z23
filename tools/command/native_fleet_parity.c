@@ -95,9 +95,13 @@ void zcl_parity_take(zcl_parity_rpc_fn rpc, void *ctx, int64_t ts,
 {
     int64_t tip_a = 0, tip_b = 0;
     char params[48];
+    if (!out)
+        return;
     memset(out, 0, sizeof(*out));
     out->ts = ts;
     out->height = -1;
+    if (!rpc)
+        return;
     if (!fp_int_result(rpc, ctx, 0, "getblockcount", NULL, &tip_a) ||
         !fp_int_result(rpc, ctx, 1, "getblockcount", NULL, &tip_b))
         return;
@@ -163,6 +167,11 @@ bool zcl_parity_line(const struct zcl_parity_sample *sample, char *buf,
     struct json_value o;
     size_t n = 0;
     bool ok;
+    if (!len)
+        return false;
+    *len = 0;
+    if (!sample || !buf || cap < 2)
+        return false;
     json_init(&o);
     ok = fp_object(&o, sample);
     if (ok && cap > 1)
