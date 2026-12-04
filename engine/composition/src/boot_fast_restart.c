@@ -767,7 +767,7 @@ bool boot_bg_quick_check_start(const struct boot_bg_quick_check_target *target)
     if (!copy)
         return false;
     *copy = *target;
-    if (thread_registry_spawn("bg_quick_check",
+    if (thread_registry_spawn("bg_quick_check",  // thread-supervision-ok:bounded quick_check, shutdown-cancelled, registry-reaped
                               boot_bg_quick_check_entry, copy, NULL) != 0) {
         fprintf(stderr,
                 "WARNING: failed to spawn background quick_check thread "

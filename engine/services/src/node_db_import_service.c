@@ -109,7 +109,7 @@ static bool import_job_start_decoders(struct import_job *job)
         LOG_FAIL("sync", "import_start_decoders: invalid args (job=%p)", (void *)job);
 
     for (int i = 0; i < job->num_decoders; i++) {
-        int rc = thread_registry_spawn("zcl_utxo_dec",
+        int rc = thread_registry_spawn("zcl_utxo_dec",  // thread-supervision-ok:one-shot pool, joined in import_job_join_decoders
                                            node_db_import_decoder_thread,
                                            job->ctx, &job->decoders[i]);
         if (rc != 0) {
@@ -127,7 +127,7 @@ static bool import_job_start_writer(struct import_job *job)
 {
     if (!job || !job->ctx)
         LOG_FAIL("sync", "import_start_writer: invalid args (job=%p)", (void *)job);
-    if (thread_registry_spawn("zcl_utxo_wr",
+    if (thread_registry_spawn("zcl_utxo_wr",  // thread-supervision-ok:one-shot writer, joined in import_job_join_writer
                                   node_db_import_writer_thread, job->ctx,
                                   &job->writer_thread) != 0) {
         fprintf(stderr, "UTXO import: FATAL — writer thread failed to start\n");

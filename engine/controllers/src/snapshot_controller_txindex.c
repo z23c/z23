@@ -864,7 +864,7 @@ bool snapshot_tx_index_job_start(struct snapshot_tx_index_job *job,
     }
     job->args.datadir = c23_datadir;
     job->result = -1;
-    if (thread_registry_spawn("zcl_snap_txidx",
+    if (thread_registry_spawn("zcl_snap_txidx",  // thread-supervision-ok:one-shot tx-index build, joined at shutdown
                                   build_tx_index_thread, job,
                                   &job->thread) != 0) {
         LOG_FAIL("snapshot", "tx_index_job_start: thread_registry_spawn failed for datadir %s", c23_datadir);

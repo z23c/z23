@@ -32,14 +32,14 @@
 # same as any other baseline entry.
 #
 # bounded: one-shot snapshot block-index/UTXO/wallet import workers
-# (zcl_snap_idx/zcl_snap_utxo/zcl_snap_wallet — already in
-# tools/lint/thread_supervision_baseline.txt Gate #23)
+# (zcl_snap_idx/zcl_snap_utxo/zcl_snap_wallet — marked
+# // thread-supervision-ok: at the spawn site, Gate #23)
 engine/controllers/src/snapshot_controller_import.c
 # bounded: one-shot snapshot tx-index import worker (zcl_snap_txidx —
-# Gate #23 baseline)
+# Gate #23 spawn-site marker)
 engine/controllers/src/snapshot_controller_txindex.c
 # bounded: one-shot catch-up sync + legacy-db import jobs
-# (zcl_catchup/zcl_db_import — Gate #23 baseline)
+# (zcl_catchup/zcl_db_import — Gate #23 spawn-site marker)
 engine/controllers/src/sync_controller_catchup_jobs.c
 # bounded: parallel-fold worker pool, joined at range-fold end (dynamic
 # per-worker thread names)
@@ -51,10 +51,10 @@ engine/jobs/src/validate_headers_pool.c
 # per-worker thread names)
 engine/jobs/src/validate_work_pool.c
 # bounded: one-shot boot-time block-file scan worker, joined (zcl_blk_scan
-# — Gate #23 baseline)
+# — Gate #23 spawn-site marker)
 engine/composition/src/boot_block_file_scan.c
 # bounded: one-shot boot-time fast-restart quick check, joined
-# (bg_quick_check — Gate #23 baseline)
+# (bg_quick_check — Gate #23 spawn-site marker)
 engine/composition/src/boot_fast_restart.c
 # observer: systemd WATCHDOG=1 heartbeat pinger; reads (does not drive) the
 # root supervisor's own sweep heartbeat as its liveness gate — see its
