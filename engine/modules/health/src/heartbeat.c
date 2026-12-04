@@ -190,6 +190,14 @@ void health_unregister(health_subsystem_id id)
     pthread_mutex_unlock(&g_mu);
 }
 
+/* Wall-clock rollback is not elapsed time; large forward gaps saturate. */
+static int64_t heartbeat_age_us(int64_t now, int64_t beat)
+{
+    if (now <= beat) return 0;
+    if (beat < 0 && now > INT64_MAX + beat) return INT64_MAX;
+    return now - beat;
+}
+
 int health_snapshot_all(struct health_snapshot *out, int max)
 {
     if (!out || max <= 0) return 0;
@@ -200,7 +208,7 @@ int health_snapshot_all(struct health_snapshot *out, int max)
     for (int i = 0; i < HEALTH_REGISTRY_CAP && n < max; i++) {
         if (!g_entries[i].active) continue;
         int64_t beat_us = atomic_load(&g_entries[i].last_beat_us);
-        int64_t age_us  = now_us - beat_us;
+        int64_t age_us  = heartbeat_age_us(now_us, beat_us);
         strncpy(out[n].name, g_entries[i].name, HEALTH_NAME_MAX);
         out[n].name[HEALTH_NAME_MAX - 1] = '\0';
         out[n].deadline_secs = g_entries[i].deadline_secs;
@@ -236,7 +244,7 @@ static void sweep_once(void)
     for (int i = 0; i < HEALTH_REGISTRY_CAP; i++) {
         if (!g_entries[i].active) continue;
         int64_t beat_us = atomic_load(&g_entries[i].last_beat_us);
-        int64_t age_us  = now_us - beat_us;
+        int64_t age_us  = heartbeat_age_us(now_us, beat_us);
         int64_t threshold_us = g_entries[i].deadline_secs * (int64_t)1000000;
         if (age_us < threshold_us) continue;
 

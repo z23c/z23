@@ -254,6 +254,51 @@ static const clock_iface_t heartbeat_fixed_clock = {
     .now_wall_ms = heartbeat_fixed_time,
 };
 
+static int64_t heartbeat_age_wall_ms;
+
+static int64_t heartbeat_age_time(void *self)
+{
+    (void)self;
+    return heartbeat_age_wall_ms;
+}
+
+static const clock_iface_t heartbeat_age_clock = {
+    .now_monotonic_ns = heartbeat_fixed_time,
+    .now_wall_ms = heartbeat_age_time,
+};
+
+static int heartbeat_age_bounds(void)
+{
+    const struct {
+        int64_t beat_ms, now_ms, age_secs;
+        bool stalled;
+    } cases[] = {
+        {1000, 1000, 0, false},
+        {2000, 1000, 0, false},
+        {1000, 4000, 3, true},
+        {-2000, -1000, 1, false},
+        {INT64_MIN / 1000, INT64_MAX / 1000, INT64_MAX / 1000000, true},
+        {INT64_MAX / 1000, INT64_MIN / 1000, 0, false},
+    };
+    const clock_iface_t *saved = clock_default();
+    clock_set_default(&heartbeat_age_clock);
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        heartbeat_age_wall_ms = cases[i].beat_ms;
+        health_subsystem_id id = health_register("test.age", 2, stall_cb, NULL);
+        heartbeat_age_wall_ms = cases[i].now_ms;
+        struct health_snapshot snapshot;
+        int count = health_snapshot_all(&snapshot, 1);
+        if (id == HEALTH_INVALID_ID || count != 1 ||
+            snapshot.last_beat_age_secs != cases[i].age_secs ||
+            snapshot.currently_stalled != cases[i].stalled) failures++;
+        health_unregister(id);
+    }
+    clock_set_default(saved);
+    printf("heartbeat: age bounds (6 cases): %s\n", failures ? "FAIL" : "OK");
+    return failures;
+}
+
 /* Each refused call must leave the occupied slot and remaining capacity intact. */
 static int heartbeat_refused_interval(bool periodic, int64_t seconds)
 {
@@ -665,6 +710,7 @@ static int heartbeat_normalized_names(void)
 int test_heartbeat(void)
 {
     int failures = 0;
+    failures += heartbeat_age_bounds();
     failures += heartbeat_normalized_names();
     failures += test_heartbeat_interrupted_sleep();
     failures += test_heartbeat_assertion_cleanup();
