@@ -119,7 +119,7 @@ bool ar_after_commit_enqueue(void (*fn)(void *record, void *ctx), void *ctx,
         struct ar_commit_entry *grown = zcl_realloc(
             g_queue, next * sizeof(*grown), "after_commit queue");
         if (!grown)
-            LOG_FAIL("db", "after_commit: cannot grow the hook queue to %zu",
+            LOG_FAIL("db", "Not enough memory to queue save notifications (%zu entries); free memory and try again",
                       next);
         g_queue = grown;
         g_cap = next;
@@ -127,7 +127,7 @@ bool ar_after_commit_enqueue(void (*fn)(void *record, void *ctx), void *ctx,
 
     void *copy = zcl_malloc(record_size, "after_commit record copy");
     if (!copy)
-        LOG_FAIL("db", "after_commit: cannot copy a %zu-byte record",
+        LOG_FAIL("db", "Not enough memory to copy saved details (%zu bytes) for a notification; free memory and try again",
                   record_size);
     memcpy(copy, record, record_size);
 

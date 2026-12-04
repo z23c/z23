@@ -60,7 +60,7 @@ bool db_swap_contract_validate(const struct swap_contract *swap,
 {
     ar_errors_clear(errors);
     if (!swap) {
-        ar_errors_add(errors, "swap", "is NULL");
+        ar_errors_add(errors, "swap", "is missing; provide the swap details and try again");
         return false;
     }
 
@@ -70,7 +70,7 @@ bool db_swap_contract_validate(const struct swap_contract *swap,
     if (swap->swap_id[0]) {
         validates_custom(errors,
             is_lowercase_hex(swap->swap_id),
-            "swap_id", "must be lowercase hex");
+            "swap_id", "must use only digits 0-9 and lowercase letters a-f; check the swap ID");
     }
     static const enum swap_role valid_roles[] = {
         SWAP_INITIATOR, SWAP_PARTICIPANT
@@ -86,11 +86,11 @@ bool db_swap_contract_validate(const struct swap_contract *swap,
     validates_inclusion_of(errors, swap, chain, valid_chains, 4);
     validates_custom(errors,
         memcmp(swap->secret_hash, zero32, 32) != 0,
-        "secret_hash", "can't be all zero");
+        "secret_hash", "cannot contain only zeros; check the swap details");
     if (swap->has_secret) {
         validates_custom(errors,
             memcmp(swap->secret, zero32, 32) != 0,
-            "secret", "can't be all zero when has_secret is true");
+            "secret", "cannot contain only zeros when provided; check the swap details");
     }
     validates_positive(errors, swap, amount);
     validates_not_zero(errors, swap, locktime);

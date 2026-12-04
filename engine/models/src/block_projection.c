@@ -16,7 +16,7 @@ bool db_block_first_missing_connected_height(struct node_db *ndb,
     if (height_out)
         *height_out = -1;
     if (!ndb || !ndb->open || !height_out)
-        LOG_FAIL("block", "first_missing_connected_height: invalid args");
+        LOG_FAIL("block", "Cannot check for missing saved blocks; an open database and a place to return the result are required");
     if (max_height < 0)
         return true;
 
@@ -36,7 +36,7 @@ bool db_block_first_missing_connected_height(struct node_db *ndb,
     int64_t connected = count_rc == SQLITE_ROW ? AR_COL_INT(count, 0) : -1;
     AR_FINALIZE(count);
     if (count_rc != SQLITE_ROW)
-        LOG_FAIL("block", "first_missing_connected_height: count failed: %s",
+        LOG_FAIL("block", "Could not count saved blocks; check the database error before trying again: %s",
                  sqlite3_errmsg(ndb->db));
     if (connected == (int64_t)max_height + 1)
         return true;
@@ -59,7 +59,7 @@ bool db_block_first_missing_connected_height(struct node_db *ndb,
         *height_out = (int)AR_COL_INT(s, 0);
     AR_FINALIZE(s);
     if (step_rc != SQLITE_ROW)
-        LOG_FAIL("block", "first_missing_connected_height: scan failed: %s",
+        LOG_FAIL("block", "Could not find gaps in saved blocks; check the database error before trying again: %s",
                  sqlite3_errmsg(ndb->db));
     return true;
 }
