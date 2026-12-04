@@ -154,7 +154,11 @@ static enum condition_remedy_result remedy_parity_slo_breach(void)
     if (blocker_init(&r, PARITY_SLO_BLOCKER_ID, PARITY_SLO_OWNER,
                      BLOCKER_TRANSIENT, reason))
         (void)blocker_set(&r);
-    LOG_WARN("condition", "[condition:parity_slo_breach] %s", reason);
+    LOG_WARN("condition", "[condition:parity_slo_breach] %s. "
+             "Chain comparison has remained unavailable or disagreed for "
+             "the configured time window. Check the comparison node's "
+             "connection and sync status; comparison checks will continue.",
+             reason);
     /* Non-destructive, observational: the mirror's own reconnect / re-agree
      * path is the recovery; this condition only names the standing SLO
      * breach so it cannot go unnoticed. */

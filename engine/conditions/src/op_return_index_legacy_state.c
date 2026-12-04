@@ -63,8 +63,9 @@ static enum condition_remedy_result remedy_op_return_index_legacy_state(void)
         (void)blocker_set(&r);
     }
     LOG_WARN("condition",
-             "[condition:op_return_index_legacy_state] raised blocker %s: "
-             "run `z23 app oprindex rebuild` to re-derive the catalog",
+             "[condition:op_return_index_legacy_state] catalog index uses an "
+             "older or unrecognized format (blocker %s). "
+             "Run `z23 app oprindex rebuild` to rebuild it from block data.",
              OP_RETURN_INDEX_LEGACY_STATE_BLOCKER_ID);
 
 #ifdef ZCL_TESTING

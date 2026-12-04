@@ -143,9 +143,9 @@ static enum condition_remedy_result remedy_snapshot_offer_ready(void)
 
     if (!snapshot_offer_currently_active()) {
         LOG_INFO("condition",
-                 "[condition:snapshot_offer_ready] offer no longer active "
-                 "(local=%d snapshot=%d peer=%d) — skip, not forcing "
-                 "SYNC_SNAPSHOT_RECEIVE from stale detect state",
+                 "[condition:snapshot_offer_ready] snapshot offer is no longer "
+                 "active (local=%d snapshot=%d peer=%d). Skipping this offer; "
+                 "check sync status to follow current progress.",
                  local_h, snap_h, peer_id);
         return COND_REMEDY_SKIP;
     }
