@@ -2,6 +2,10 @@
  * Purpose: prove ZC23 patronage offer/funding/settlement wire codecs and that
  * the simulated settlement lifecycle fails closed on every live-money path. */
 #include "test/test_core.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "slhdsa/slhdsa_kat.h"
 
 #include "crypto/ed25519.h"
 #include "keys/key.h"
@@ -1515,11 +1519,217 @@ static int patronage_commons_anchor_status_test(void)
     return failures;
 }
 
+static int patronage_funding_pq_test(void)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0}, seed[72] = {0}, pk[48] = {0};
+    /* Full-sized, aligned storage makes rejected alias probes valid objects. */
+    union {
+        struct zcode_patronage_funding_pq pledge;
+        size_t length;
+        uint8_t bytes[ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES + 256];
+    } alias;
+    TEST("patronage PQ: exact SHAKE-192s wire, boundaries and fail-closed buffers") {
+        uint8_t wire[ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES + 1];
+        uint8_t changed[sizeof wire], pin[48];
+        struct zcode_patronage_funding_pq pledge = {0}, parsed, sentinel;
+        size_t n = 99;
+        for (size_t i = 0; i < sizeof seed; ++i) seed[i] = (uint8_t)i;
+        ASSERT_EQ(zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+            seed, sizeof seed, pk, sizeof pk, sk, sizeof sk), ZCL_SLHDSA_OK);
+        memcpy(pledge.sponsor_pk, pk, sizeof pk);
+        pledge.amount_zatoshis = UINT64_C(0x010203040506);
+        pledge.pledged_at_unix = UINT64_C(0x0102030405060708);
+        pledge.expires_at_unix = UINT64_C(0x1112131415161718);
+        pledge.funding_flags = UINT32_MAX;
+        for (size_t i = 0; i < sizeof pledge.pledge_label; ++i)
+            pledge.pledge_label[i] = (uint8_t)(255 - i);
+        memset(pledge.policy_root, 0xff, sizeof pledge.policy_root);
+        ASSERT_EQ(ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES, 204u);
+        ASSERT_EQ(ZCODE_PATRONAGE_FUNDING_PQ_SIGNATURE_BYTES, 16224u);
+        ASSERT_EQ(ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES, 16428u);
+        ASSERT(zcode_patronage_funding_pq_sign(&pledge, sk, sizeof sk,
+            wire, sizeof wire, &n));
+        ASSERT_EQ(n, ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES);
+        ASSERT(memcmp(wire, pledge.goal_root, 32) == 0);
+        ASSERT(memcmp(wire + 32, pledge.policy_root, 32) == 0);
+        ASSERT(memcmp(wire + 64, pk, 48) == 0);
+        uint8_t integer[8];
+        zcl_write_u64_le(integer, pledge.amount_zatoshis);
+        ASSERT(memcmp(wire + 112, integer, 8) == 0);
+        zcl_write_u64_le(integer, pledge.pledged_at_unix);
+        ASSERT(memcmp(wire + 120, integer, 8) == 0);
+        zcl_write_u64_le(integer, pledge.expires_at_unix);
+        ASSERT(memcmp(wire + 128, integer, 8) == 0);
+        zcl_write_u32_le(integer, pledge.funding_flags);
+        ASSERT(memcmp(wire + 136, integer, 4) == 0);
+        ASSERT(memcmp(wire + 140, pledge.pledge_label, 64) == 0);
+        ASSERT(zcode_patronage_funding_pq_verify(wire, n, pk, &parsed));
+        ASSERT(memcmp(parsed.goal_root, pledge.goal_root, 32) == 0);
+        ASSERT(memcmp(parsed.policy_root, pledge.policy_root, 32) == 0);
+        ASSERT(memcmp(parsed.sponsor_pk, pk, 48) == 0);
+        ASSERT_EQ(parsed.amount_zatoshis, pledge.amount_zatoshis);
+        ASSERT_EQ(parsed.pledged_at_unix, pledge.pledged_at_unix);
+        ASSERT_EQ(parsed.expires_at_unix, pledge.expires_at_unix);
+        ASSERT_EQ(parsed.funding_flags, UINT32_MAX);
+        ASSERT(memcmp(parsed.pledge_label, pledge.pledge_label, 64) == 0);
+        ASSERT(zcode_patronage_funding_pq_verify(wire, n, NULL, &parsed));
+        ASSERT(zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_PATRONAGE_FUNDING_PQ_DOMAIN, wire, 204, pk, 48,
+            wire + 204, 16224));
+        ASSERT(!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.patronage_funding.pq.v2", wire, 204, pk, 48,
+            wire + 204, 16224));
+        memcpy(changed, wire, n);
+        size_t signature_n = 0;
+        ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.patronage_funding.pq.v2", wire, 204, sk, 96,
+            changed + 204, 16224, &signature_n));
+        ASSERT_EQ(signature_n, 16224u);
+        ASSERT(!zcode_patronage_funding_pq_verify(changed, n, pk, &parsed));
+        memset(&sentinel, 0xa5, sizeof sentinel);
+        const size_t offsets[] = {0, 32, 64, 111, 112, 120, 128,
+                                  136, 140, 203, 204, 16427};
+        for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+            memcpy(changed, wire, n);
+            changed[offsets[i]] ^= 1;
+            parsed = sentinel;
+            ASSERT(!zcode_patronage_funding_pq_verify(changed, n, NULL, &parsed));
+            ASSERT(memcmp(&parsed, &sentinel, sizeof parsed) == 0);
+        }
+        const size_t bad_sizes[] = {0, 203, 204, 16427, 16429, SIZE_MAX};
+        for (size_t i = 0; i < sizeof bad_sizes / sizeof bad_sizes[0]; ++i) {
+            parsed = sentinel;
+            ASSERT(!zcode_patronage_funding_pq_verify(wire, bad_sizes[i], pk, &parsed));
+            ASSERT(memcmp(&parsed, &sentinel, sizeof parsed) == 0);
+        }
+        memcpy(pin, pk, sizeof pin); pin[47] ^= 1;
+        ASSERT(!zcode_patronage_funding_pq_verify(wire, n, pin, &parsed));
+        ASSERT(!zcode_patronage_funding_pq_verify(NULL, n, pk, &parsed));
+        ASSERT(!zcode_patronage_funding_pq_verify(wire, n, pk, NULL));
+        ASSERT(zcode_patronage_funding_pq_active(&pledge, pledge.pledged_at_unix));
+        ASSERT(!zcode_patronage_funding_pq_active(&pledge, pledge.pledged_at_unix - 1));
+        ASSERT(zcode_patronage_funding_pq_active(&pledge, pledge.expires_at_unix - 1));
+        ASSERT(!zcode_patronage_funding_pq_active(&pledge, pledge.expires_at_unix));
+        ASSERT(!zcode_patronage_funding_pq_active(NULL, 0));
+        pledge.pledged_at_unix = 0; pledge.expires_at_unix = UINT64_MAX;
+        pledge.amount_zatoshis = ZCODE_PATRONAGE_FUNDING_PQ_MAX_MONEY;
+        ASSERT(zcode_patronage_funding_pq_active(&pledge, UINT64_MAX - 1));
+        ASSERT(!zcode_patronage_funding_pq_active(&pledge, UINT64_MAX));
+        pledge.amount_zatoshis = 1;
+        ASSERT(zcode_patronage_funding_pq_active(&pledge, 0));
+        pledge.expires_at_unix = 0;
+        ASSERT(!zcode_patronage_funding_pq_active(&pledge, 0));
+        /* Both money extremes and an empty validity interval are encodable. */
+        for (unsigned i = 0; i < 2; ++i) {
+            pledge.amount_zatoshis = i ? ZCODE_PATRONAGE_FUNDING_PQ_MAX_MONEY : 1;
+            pledge.pledged_at_unix = pledge.expires_at_unix = UINT64_MAX;
+            pledge.funding_flags = 0;
+            memset(pledge.goal_root, 0, 32);
+            memset(pledge.policy_root, 0, 32);
+            memset(pledge.pledge_label, 0, 64);
+            ASSERT(zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+                changed, sizeof changed, &n));
+            ASSERT(zcode_patronage_funding_pq_verify(changed, n, pk, &parsed));
+            ASSERT_EQ(parsed.amount_zatoshis, pledge.amount_zatoshis);
+            ASSERT_EQ(parsed.pledged_at_unix, UINT64_MAX);
+            ASSERT_EQ(parsed.expires_at_unix, UINT64_MAX);
+            ASSERT(!zcode_patronage_funding_pq_active(&parsed, UINT64_MAX));
+        }
+        /* Invalid values must fail before publishing any wire bytes. */
+        for (unsigned i = 0; i < 4; ++i) {
+            pledge.amount_zatoshis = i == 0 ? 0 : i == 1 ?
+                ZCODE_PATRONAGE_FUNDING_PQ_MAX_MONEY + 1 : i == 2 ? UINT64_MAX : 1;
+            pledge.pledged_at_unix = 1; pledge.expires_at_unix = 0;
+            if (i < 3) pledge.expires_at_unix = 2;
+            memset(changed, 0xa5, sizeof changed); n = 99;
+            ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, sizeof sk,
+                changed, sizeof changed, &n));
+            ASSERT_EQ(n, 0u);
+            for (size_t j = 0; j < sizeof changed; ++j) ASSERT_EQ(changed[j], 0xa5);
+            ASSERT(!zcode_patronage_funding_pq_active(&pledge, 1));
+        }
+        pledge.amount_zatoshis = 1; pledge.expires_at_unix = 2;
+        const size_t bad_keys[] = {0, 95, 97, SIZE_MAX};
+        for (size_t i = 0; i < sizeof bad_keys / sizeof bad_keys[0]; ++i)
+            ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, bad_keys[i],
+                changed, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(NULL, sk, 96, changed, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, NULL, 96, changed, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96, NULL, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96, changed, sizeof changed, NULL));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96, changed, 16427, &n));
+        pledge.sponsor_pk[0] ^= 1;
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96, changed, sizeof changed, &n));
+        pledge.sponsor_pk[0] ^= 1;
+        /* The embedded public key still matches; self-verification must catch
+         * a damaged secret seed before any temporary signature is published. */
+        sk[0] ^= 1;
+        memset(changed, 0xa5, sizeof changed);
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+            changed, sizeof changed, &n));
+        sk[0] ^= 1;
+        ASSERT_EQ(n, 0u);
+        for (size_t j = 0; j < sizeof changed; ++j) ASSERT_EQ(changed[j], 0xa5);
+        memset(&alias, 0xa5, sizeof alias);
+        alias.pledge = pledge;
+        ASSERT(!zcode_patronage_funding_pq_sign(&alias.pledge, sk, 96,
+            alias.bytes, sizeof alias.bytes, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, alias.bytes, 96,
+            alias.bytes, sizeof alias.bytes, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+            alias.bytes, sizeof alias.bytes, &alias.length));
+        ASSERT(!zcode_patronage_funding_pq_sign(&alias.pledge, alias.bytes, 96,
+            changed, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&alias.pledge, sk, 96,
+            changed, sizeof changed, &alias.length));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, alias.bytes, 96,
+            changed, sizeof changed, &alias.length));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+            changed, SIZE_MAX, &n));
+        /* Capacity is the entire output range, including the unused suffix. */
+        struct zcode_patronage_funding_pq *suffix =
+            (struct zcode_patronage_funding_pq *)(void *)(alias.bytes + 16432);
+        *suffix = pledge;
+        ASSERT(!zcode_patronage_funding_pq_sign(suffix, sk, 96,
+            alias.bytes, sizeof alias.bytes, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, alias.bytes + 16432, 96,
+            alias.bytes, sizeof alias.bytes, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+            alias.bytes, sizeof alias.bytes, (size_t *)(void *)(alias.bytes + 16432)));
+        const uintptr_t wrapped = UINTPTR_MAX - 3;
+        ASSERT(!zcode_patronage_funding_pq_sign(
+            (const struct zcode_patronage_funding_pq *)wrapped, sk, 96,
+            changed, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge,
+            (const uint8_t *)wrapped, 96, changed, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+            (uint8_t *)wrapped, sizeof changed, &n));
+        ASSERT(!zcode_patronage_funding_pq_sign(&pledge, sk, 96,
+            changed, sizeof changed, (size_t *)wrapped));
+        memcpy(alias.bytes, wire, 16428);
+        ASSERT(!zcode_patronage_funding_pq_verify(alias.bytes, 16428, pk, &alias.pledge));
+        ASSERT(!zcode_patronage_funding_pq_verify(alias.bytes, 16428, alias.bytes + 64, &parsed));
+        ASSERT(!zcode_patronage_funding_pq_verify(wire, 16428, alias.bytes, &alias.pledge));
+        ASSERT(!zcode_patronage_funding_pq_verify((const uint8_t *)wrapped,
+            16428, pk, &parsed));
+        ASSERT(!zcode_patronage_funding_pq_verify(wire, 16428,
+            (const uint8_t *)wrapped, &parsed));
+        ASSERT(!zcode_patronage_funding_pq_verify(wire, 16428, pk,
+            (struct zcode_patronage_funding_pq *)wrapped));
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof sk);
+    memory_cleanse(seed, sizeof seed);
+    memory_cleanse(&alias, sizeof alias);
+    return failures;
+}
+
 int test_zcode_patronage(void)
 {
     return patronage_intent_gift_test() + patronage_funding_codec_test() +
            patronage_settlement_lifecycle_test() + patronage_projection_test() +
            patronage_settlement_cli_test() +
            patronage_uniqueness_callback_test() +
-           patronage_commons_anchor_status_test();
+           patronage_commons_anchor_status_test() + patronage_funding_pq_test();
 }

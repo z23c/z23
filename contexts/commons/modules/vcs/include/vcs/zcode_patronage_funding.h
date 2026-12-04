@@ -79,4 +79,51 @@ vcs_zcode_patronage_funding_verify_cas(
     const struct vcs_zcode_patronage_funding_v1 *funding,
     const struct vcs_zcode_patronage_validation_context *context);
 
+/* S400: HASH_PQ_ONLY pledge. This is a signed statement, not a transfer or
+ * proof of funds. The legacy simulated-receipt interface above is unchanged.
+ * Wire: goal_root || policy_root || sponsor_pk || le64(amount_zatoshis) ||
+ * le64(pledged_at_unix) || le64(expires_at_unix) || le32(funding_flags) ||
+ * pledge_label || SLH-DSA-SHAKE-192s signature. Labels are opaque 64 bytes;
+ * all flag bits are bound without assigning transfer semantics. */
+#define ZCODE_PATRONAGE_FUNDING_PQ_DOMAIN "z23.zcode.patronage_funding.pq.v1"
+#define ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES 204u
+#define ZCODE_PATRONAGE_FUNDING_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES 16428u
+#define ZCODE_PATRONAGE_FUNDING_PQ_MAX_MONEY 2100000000000000ULL
+
+struct zcode_patronage_funding_pq {
+    uint8_t goal_root[32];
+    uint8_t policy_root[32];
+    uint8_t sponsor_pk[48];
+    uint64_t amount_zatoshis;
+    uint64_t pledged_at_unix;
+    uint64_t expires_at_unix;
+    uint32_t funding_flags;
+    uint8_t pledge_label[64];
+};
+
+/* Allocation-free. Every supplied range must be addressable, non-wrapping
+ * and pairwise disjoint, including inputs, the FULL out_cap and out_len.
+ * The 96-byte secret key must match sponsor_pk. Self-verification precedes
+ * publication. Failure leaves out unchanged; out_len becomes zero only
+ * after range validation succeeds (invalid/aliased ranges cause no writes).
+ * The caller owns and must cleanse the secret key. */
+[[nodiscard]] bool zcode_patronage_funding_pq_sign(
+    const struct zcode_patronage_funding_pq *pledge,
+    const uint8_t *sk, size_t sk_len,
+    uint8_t *out, size_t out_cap, size_t *out_len);
+
+/* Exact-sized wire only. expected_sponsor_pk is NULL or a 48-byte pin,
+ * checked before cryptographic verification. All supplied ranges must be
+ * non-wrapping and pairwise disjoint. Required out is unchanged on failure. */
+[[nodiscard]] bool zcode_patronage_funding_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_sponsor_pk,
+    struct zcode_patronage_funding_pq *out);
+
+/* Field validity and pledged_at <= now < expires_at only. Call verify first
+ * for untrusted input: this predicate does not authenticate a pledge. */
+[[nodiscard]] bool zcode_patronage_funding_pq_active(
+    const struct zcode_patronage_funding_pq *pledge, uint64_t now_unix);
+
 #endif

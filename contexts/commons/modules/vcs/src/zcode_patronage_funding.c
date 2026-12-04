@@ -6,6 +6,7 @@
 #include "base/serialize_le.h"
 #include "codec/cursor.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/signed_evidence.h"
 #include "vcs/vcs_object.h"
 
@@ -312,4 +313,133 @@ vcs_zcode_patronage_funding_verify_cas(
     }
     free(wire);
     return funding_check_intent(funding, &intent);
+}
+
+/* S400 uses only the platform's FIPS 205 hash-based envelope authority. */
+struct funding_pq_range {
+    const void *data;
+    size_t size;
+};
+
+static bool funding_pq_disjoint(const struct funding_pq_range *ranges,
+                                size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t start = (uintptr_t)ranges[i].data;
+        if (!ranges[i].data || ranges[i].size > UINTPTR_MAX - start)
+            return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t other = (uintptr_t)ranges[j].data;
+            if (ranges[i].size && ranges[j].size &&
+                start < other + ranges[j].size &&
+                other < start + ranges[i].size)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool funding_pq_fields(const struct zcode_patronage_funding_pq *p)
+{
+    return p->amount_zatoshis > 0 &&
+        p->amount_zatoshis <= ZCODE_PATRONAGE_FUNDING_PQ_MAX_MONEY &&
+        p->pledged_at_unix <= p->expires_at_unix;
+}
+
+static void funding_pq_encode(const struct zcode_patronage_funding_pq *p,
+                              uint8_t body[ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES])
+{
+    memcpy(body, p->goal_root, 32);
+    memcpy(body + 32, p->policy_root, 32);
+    memcpy(body + 64, p->sponsor_pk, 48);
+    zcl_write_u64_le(body + 112, p->amount_zatoshis);
+    zcl_write_u64_le(body + 120, p->pledged_at_unix);
+    zcl_write_u64_le(body + 128, p->expires_at_unix);
+    zcl_write_u32_le(body + 136, p->funding_flags);
+    memcpy(body + 140, p->pledge_label, 64);
+}
+
+static void funding_pq_decode(const uint8_t *body,
+                              struct zcode_patronage_funding_pq *p)
+{
+    memcpy(p->goal_root, body, 32);
+    memcpy(p->policy_root, body + 32, 32);
+    memcpy(p->sponsor_pk, body + 64, 48);
+    p->amount_zatoshis = zcl_read_u64_le(body + 112);
+    p->pledged_at_unix = zcl_read_u64_le(body + 120);
+    p->expires_at_unix = zcl_read_u64_le(body + 128);
+    p->funding_flags = zcl_read_u32_le(body + 136);
+    memcpy(p->pledge_label, body + 140, 64);
+}
+
+bool zcode_patronage_funding_pq_sign(
+    const struct zcode_patronage_funding_pq *pledge,
+    const uint8_t *sk, size_t sk_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct funding_pq_range ranges[] = {
+        {pledge, sizeof(*pledge)}, {sk, sk_len},
+        {out, out_cap}, {out_len, sizeof(*out_len)},
+    };
+    if (!funding_pq_disjoint(ranges, sizeof(ranges) / sizeof(ranges[0])))
+        return false;
+    *out_len = 0;
+    if (sk_len != 96 || out_cap < ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES)
+        return false;
+    if (!funding_pq_fields(pledge) || memcmp(pledge->sponsor_pk, sk + 48, 48))
+        return false;
+    uint8_t wire[ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES];
+    funding_pq_encode(pledge, wire);
+    size_t sig_len = 0;
+    uint8_t *sig = wire + ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES;
+    if (!zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_PATRONAGE_FUNDING_PQ_DOMAIN, wire,
+            ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES, sk, sk_len,
+            sig, ZCODE_PATRONAGE_FUNDING_PQ_SIGNATURE_BYTES, &sig_len))
+        return false;
+    if (sig_len != ZCODE_PATRONAGE_FUNDING_PQ_SIGNATURE_BYTES ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_PATRONAGE_FUNDING_PQ_DOMAIN, wire,
+            ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES, pledge->sponsor_pk, 48,
+            sig, sig_len))
+        return false;
+    memcpy(out, wire, sizeof(wire));
+    *out_len = sizeof(wire);
+    return true;
+}
+
+bool zcode_patronage_funding_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t *expected_sponsor_pk,
+    struct zcode_patronage_funding_pq *out)
+{
+    const struct funding_pq_range ranges[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {expected_sponsor_pk, 48},
+    };
+    size_t count = expected_sponsor_pk ? 3 : 2;
+    if (!funding_pq_disjoint(ranges, count)) return false;
+    if (wire_len != ZCODE_PATRONAGE_FUNDING_PQ_WIRE_BYTES) return false;
+    struct zcode_patronage_funding_pq parsed = {0};
+    funding_pq_decode(wire, &parsed);
+    if (!funding_pq_fields(&parsed)) return false;
+    if (expected_sponsor_pk &&
+        memcmp(expected_sponsor_pk, parsed.sponsor_pk, 48) != 0)
+        return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_PATRONAGE_FUNDING_PQ_DOMAIN, wire,
+            ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES, parsed.sponsor_pk, 48,
+            wire + ZCODE_PATRONAGE_FUNDING_PQ_PAYLOAD_BYTES,
+            ZCODE_PATRONAGE_FUNDING_PQ_SIGNATURE_BYTES))
+        return false;
+    *out = parsed;
+    return true;
+}
+
+bool zcode_patronage_funding_pq_active(
+    const struct zcode_patronage_funding_pq *pledge, uint64_t now_unix)
+{
+    const struct funding_pq_range range = {pledge, sizeof(*pledge)};
+    if (!funding_pq_disjoint(&range, 1)) return false;
+    return funding_pq_fields(pledge) &&
+        pledge->pledged_at_unix <= now_unix && now_unix < pledge->expires_at_unix;
 }
