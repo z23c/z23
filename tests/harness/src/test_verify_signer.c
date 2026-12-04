@@ -23,11 +23,147 @@ int test_verify_signer(void) { return 0; }
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define VSIG_SEALED "sealed"
 #define VSIG_PUBLISHED "published"
+
+int zcl_test_fixed_result_worker_main(int argc, char **argv);
+
+static void vsig_worker_child(struct vsg_world *w, char *outdir,
+                              int output, bool limit_file_size)
+{
+    if (dup2(output, STDOUT_FILENO) < 0) _exit(125);
+    close(output);
+    int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (null < 0 || dup2(null, STDERR_FILENO) < 0) _exit(125);
+    close(null);
+    if (chdir(w->cwd) != 0) _exit(125);
+    const struct rlimit limit = {0, 0};
+    if (limit_file_size && setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(125);
+    char *args[] = {"fixed_result_worker", "qualify", w->cwd, w->target,
+                    outdir, NULL};
+    _exit(zcl_test_fixed_result_worker_main(5, args));
+}
+
+static bool vsig_worker_refusal(struct vsg_world *w, char *outdir,
+                                bool limit_file_size, uint8_t frame[2048],
+                                size_t *len)
+{
+    int fds[2];
+    *len = 0;
+    if (pipe(fds) != 0) return false;
+    fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        close(fds[0]);
+        vsig_worker_child(w, outdir, fds[1], limit_file_size);
+    }
+    close(fds[1]);
+    ssize_t n = -1;
+    while (child > 0 && *len < 2048u) {
+        n = read(fds[0], frame + *len, 2048u - *len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        *len += (size_t)n;
+    }
+    close(fds[0]);
+    if (child < 0) return false;
+    int status;
+    pid_t done;
+    do { done = waitpid(child, &status, 0); } while (done < 0 && errno == EINTR);
+    return n == 0 && done == child && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 2;
+}
+
+static int vsig_test_worker_failure(struct vsg_world *w)
+{
+    static const char domain[] = "z23verify.fixed_result.worker_result.v2";
+    static const struct zcl_fr_spec spec[] = {
+        {"profile", ZCL_FR_KIND_TEXT, sizeof(ZCL_FR_PROFILE) - 1u},
+        {"target", ZCL_FR_KIND_TEXT, ZCL_FR_TARGET_LEN},
+        {"reason", ZCL_FR_KIND_TEXT, ZCL_FR_LABEL_MAX},
+        {"compiler_exit", ZCL_FR_KIND_U64, 0},
+        {"compiler_signal", ZCL_FR_KIND_U64, 0},
+    };
+    int failures = 0;
+    char outdir[PATH_MAX];
+    uint8_t frame[2048];
+    size_t len;
+    struct zcl_fr_value fields[sizeof(spec) / sizeof(spec[0])];
+    TEST("verify signer: compile failure emits one canonical worker result") {
+        ASSERT(vsg_path(outdir, w->build, "worker-failure"));
+        ASSERT(mkdir(outdir, 0700) == 0);
+        ASSERT(vsig_worker_refusal(w, outdir, true, frame, &len));
+        ASSERT(len > 0);
+        ASSERT(zcl_fr_decode(frame, len, domain, spec,
+                             sizeof(fields) / sizeof(fields[0]), fields) == NULL);
+        ASSERT(fields[0].len == sizeof(ZCL_FR_PROFILE) - 1u &&
+               memcmp(fields[0].bytes, ZCL_FR_PROFILE, fields[0].len) == 0);
+        ASSERT(fields[1].len == ZCL_FR_TARGET_LEN &&
+               memcmp(fields[1].bytes, w->target, fields[1].len) == 0);
+        ASSERT((fields[3].u64 > 0 && fields[4].u64 == 0) ||
+               (fields[3].u64 == 0 && fields[4].u64 > 0));
+        const char *reason = fields[4].u64 ? "compiler_signalled" : "preprocess_failed";
+        ASSERT(fields[2].len == strlen(reason) &&
+               memcmp(fields[2].bytes, reason, fields[2].len) == 0);
+        ASSERT_STR_EQ(zcl_fr_decode(frame, len - 1u, domain, spec,
+                                     sizeof(fields) / sizeof(fields[0]), fields),
+                      ZCL_FR_WHY_TRUNCATED);
+        ASSERT(len < sizeof(frame));
+        frame[len] = 0;
+        ASSERT_STR_EQ(zcl_fr_decode(frame, len + 1u, domain, spec,
+                                     sizeof(fields) / sizeof(fields[0]), fields),
+                      ZCL_FR_WHY_TRAILING);
+        ASSERT(rmdir(outdir) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int vsig_test_worker_output_paths(struct vsg_world *w)
+{
+    int failures = 0;
+    char outdir[PATH_MAX], link[PATH_MAX], object[PATH_MAX], nested[PATH_MAX];
+    char oversized[PATH_MAX + 1u];
+    uint8_t frame[2048];
+    size_t len;
+    TEST("verify signer: worker refuses unsafe output paths without clobber") {
+        ASSERT(vsg_path(outdir, w->build, "worker-paths"));
+        ASSERT(vsg_path(link, w->build, "worker-link"));
+        ASSERT(vsg_path(object, outdir, "result.o"));
+        ASSERT(mkdir(outdir, 0700) == 0 && symlink(outdir, link) == 0);
+        ASSERT(vsig_worker_refusal(w, link, false, frame, &len) && len == 0);
+        ASSERT(vsg_path(nested, outdir, "nested") && mkdir(nested, 0700) == 0);
+        ASSERT(vsg_path(nested, link, "nested"));
+        ASSERT(vsig_worker_refusal(w, nested, false, frame, &len) && len == 0);
+        ASSERT(unlink(link) == 0);
+        ASSERT(vsg_path(nested, outdir, "nested") && rmdir(nested) == 0);
+        ASSERT(vsig_worker_refusal(w, "", false, frame, &len) && len == 0);
+        memset(oversized, 'x', sizeof(oversized) - 1u);
+        oversized[0] = '/';
+        oversized[sizeof(oversized) - 1u] = '\0';
+        ASSERT(vsig_worker_refusal(w, oversized, false, frame, &len) && len == 0);
+        ASSERT(symlink("uncreated", object) == 0);
+        ASSERT(vsig_worker_refusal(w, outdir, false, frame, &len) && len == 0);
+        ASSERT(readlink(object, oversized, sizeof(oversized)) == 9);
+        ASSERT(unlink(object) == 0);
+        int fd = open(object, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        ASSERT(fd >= 0);
+        int sized = ftruncate(fd, 8 * 1024 * 1024 + 1);
+        int closed = close(fd);
+        ASSERT(sized == 0 && closed == 0);
+        ASSERT(vsig_worker_refusal(w, outdir, false, frame, &len) && len == 0);
+        struct stat st;
+        ASSERT(stat(object, &st) == 0 && st.st_size == 8 * 1024 * 1024 + 1);
+        ASSERT(unlink(object) == 0 && rmdir(outdir) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
 
 /* ── helpers ──────────────────────────────────────────────────────────── */
 
@@ -1516,6 +1652,7 @@ int test_verify_signer(void)
         vsig_test_fail_then_pass, vsig_test_pass_then_fail,
         vsig_test_lock,           vsig_test_failure_codec,
         vsig_test_failure_binding,
+        vsig_test_worker_failure, vsig_test_worker_output_paths,
     };
     int failures = 0;
     struct vsg_world *w = calloc(1u, sizeof(*w));
