@@ -218,10 +218,16 @@ void mesh_stream_service_unregister(const char *name)
 static bool stream_binds_session(const struct mesh_stream *st,
                                  const struct noise_transport_snapshot *snap)
 {
-    return snap && snap->established &&
-           memcmp(snap->transcript_hash, st->transcript_hash, 32) == 0 &&
-           snap->connection_generation == st->connection_generation &&
-           memcmp(snap->remote_static, st->peer_static, 32) == 0;
+    if (!snap || !snap->established ||
+        snap->connection_generation != st->connection_generation)
+        return false;
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 32; i++) {
+        diff |= (uint8_t)(snap->transcript_hash[i] ^ st->transcript_hash[i]);
+        diff |= (uint8_t)(snap->remote_static[i] ^ st->peer_static[i]);
+    }
+    return diff == 0;
 }
 
 /* Live streams only: a half-closed slot still holds its id so a verdict

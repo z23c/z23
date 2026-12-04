@@ -23,6 +23,7 @@
 
 #include "config/boot_internal.h"
 #include "config/runtime.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "models/mesh_pairing.h"
@@ -151,6 +152,8 @@ const char *mesh_tunnel_refusal_string(enum mesh_tunnel_refusal reason)
     case MESH_TUNNEL_REFUSED_NO_SUCH_TUNNEL: return "tunnel_no_such_tunnel";
     case MESH_TUNNEL_ENDED_LOCAL_CLOSE: return "tunnel_local_closed";
     case MESH_TUNNEL_ENDED_TARGET_DENIED: return "tunnel_target_denied";
+    case MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH:
+        return "tunnel_peer_identity_mismatch";
     }
     return "tunnel_unavailable";
 }
@@ -190,6 +193,14 @@ static bool tunnel_open_decode(const uint8_t *in, size_t len, uint16_t *port)
 
 /* ── Peer naming ─────────────────────────────────────────────────────── */
 
+static bool tunnel_peer_matches(const uint8_t a[32], const uint8_t b[32])
+{
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 32; i++)
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 /* The live pairing row for one Noise static, rendered as the pairing id
  * the operator sees everywhere else. No row means the node cannot name
  * the peer, and every decision that needs a name fails closed. */
@@ -203,7 +214,7 @@ static bool tunnel_peer_id(const uint8_t peer_static[32], int64_t now,
     struct db_mesh_pairing rows[64];
     int count = db_mesh_pairing_list(ndb, rows, sizeof(rows) / sizeof(rows[0]));
     for (int i = 0; i < count; i++) {
-        if (memcmp(rows[i].peer_noise_pubkey, peer_static, 32) != 0)
+        if (!tunnel_peer_matches(rows[i].peer_noise_pubkey, peer_static))
             continue;
         if (!mesh_pairing_allows(&rows[i], MESH_PAIRING_CAP_STATUS_READ, now))
             continue;
@@ -225,6 +236,28 @@ static bool tunnel_peer_static(const char *pairing_id, int64_t now,
         return false;
     memcpy(out, row.peer_noise_pubkey, 32);
     return true;
+}
+
+/* Re-read the pairing and bind the result to the existing peer identity. */
+#ifdef ZCL_TESTING
+static thread_local bool g_tun_test_replace_pairing_key;
+#endif
+
+static enum mesh_tunnel_refusal tunnel_pairing_check(
+    const char *pairing_id, const uint8_t peer_static[32])
+{
+    uint8_t current_static[32];
+    if (!tunnel_peer_static(pairing_id,
+                            (int64_t)platform_time_wall_time_t(),
+                            current_static))
+        return MESH_TUNNEL_REFUSED_PEER_UNPAIRED;
+#ifdef ZCL_TESTING
+    if (g_tun_test_replace_pairing_key)
+        current_static[0] ^= 1u;
+#endif
+    return tunnel_peer_matches(current_static, peer_static)
+               ? MESH_TUNNEL_OK
+               : MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH;
 }
 
 /* ── The allow table ─────────────────────────────────────────────────── */
@@ -446,6 +479,7 @@ static void tunnel_flush(struct mesh_stream *st,
             s->sock, s->pending + s->pending_off,
             (size_t)(s->pending_len - s->pending_off));
         if (n > 0) {
+            memory_cleanse(s->pending + s->pending_off, (size_t)n);
             s->pending_off += (uint32_t)n;
             s->bytes_from_peer += (uint64_t)n;
             s->last_byte_unix = tunnel_now_unix();
@@ -473,7 +507,9 @@ static void tunnel_drain_socket(struct mesh_stream *st,
         uint8_t buf[MESH_TUNNEL_CHUNK];
         int n = platform_socket_receive_nonblocking(s->sock, buf, take);
         if (n > 0) {
-            if (!mesh_stream_send(st, buf, (size_t)n)) {
+            bool sent = mesh_stream_send(st, buf, (size_t)n);
+            memory_cleanse(buf, (size_t)n);
+            if (!sent) {
                 /* The credit and the bound were both checked above, so a
                  * refusal here means the link is gone — and these bytes
                  * have already left the socket. End the tunnel by name
@@ -579,15 +615,20 @@ static void tunnel_service_data(struct mesh_stream *st,
 {
     (void)ctx;
     struct mesh_tunnel_session *s = st->service_state;
-    if (!s || payload_len == 0)
+    if (!s)
         return;
+    if (!payload || payload_len == 0) {
+        tunnel_end(st, MESH_TUNNEL_REFUSED_MALFORMED);
+        return;
+    }
     /* Slide what is still unwritten to the front first: the bytes already
      * gone are the credit already granted back, and what is left is what
      * the peer's remaining credit is measured against. */
     if (s->pending_off) {
-        memmove(s->pending, s->pending + s->pending_off,
-                s->pending_len - s->pending_off);
-        s->pending_len -= s->pending_off;
+        uint32_t unwritten = s->pending_len - s->pending_off;
+        memmove(s->pending, s->pending + s->pending_off, unwritten);
+        memory_cleanse(s->pending + unwritten, s->pending_off);
+        s->pending_len = unwritten;
         s->pending_off = 0;
     }
     /* The stream layer never delivers more than the credit this side
@@ -595,7 +636,7 @@ static void tunnel_service_data(struct mesh_stream *st,
      * after that slide the chunk always fits. A payload that does not is
      * the primitive behaving unlike its contract: end the tunnel by name
      * rather than grow past the window. */
-    if (s->pending_len + payload_len > MESH_TUNNEL_CHUNK) {
+    if (payload_len > MESH_TUNNEL_CHUNK - s->pending_len) {
         tunnel_end(st, MESH_TUNNEL_REFUSED_CAP);
         return;
     }
@@ -605,22 +646,6 @@ static void tunnel_service_data(struct mesh_stream *st,
      * finishes it and flushes what is waiting. */
     if (!s->connecting)
         tunnel_flush(st, s);
-}
-
-/* Whether the pairing that admitted an acceptor stream still grants it.
- * Missing database authority, or a row that cannot be read, is gone, revoked,
- * expired or stripped of the capability, ends the stream. A previous
- * admission cannot replace the current check: a live stream fails closed. */
-static bool tunnel_pairing_lost(const struct mesh_tunnel_session *s)
-{
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb)
-        return true;
-    struct db_mesh_pairing row;
-    if (!db_mesh_pairing_find(ndb, s->peer, &row))
-        return true;
-    return !mesh_pairing_allows(&row, MESH_PAIRING_CAP_STATUS_READ,
-                                (int64_t)platform_time_wall_time_t());
 }
 
 /* One live tunnel, once per stream tick: finish the dial if it is still
@@ -633,12 +658,13 @@ static void tunnel_stream_tick(struct mesh_stream *st, int64_t now)
     if (s->listener_id == 0 && s->peer[0] &&
         now >= s->next_pairing_check_unix) {
         s->next_pairing_check_unix = now + MESH_TUNNEL_PAIRING_RECHECK_SECONDS;
-        if (tunnel_pairing_lost(s)) {
+        enum mesh_tunnel_refusal pairing =
+            tunnel_pairing_check(s->peer, st->peer_static);
+        if (pairing != MESH_TUNNEL_OK) {
             LOG_WARN(TUN_TAG, "%s: pairing no longer grants stream %llu",
-                     mesh_tunnel_refusal_string(
-                         MESH_TUNNEL_REFUSED_PEER_UNPAIRED),
+                     mesh_tunnel_refusal_string(pairing),
                      (unsigned long long)st->id);
-            tunnel_end(st, MESH_TUNNEL_REFUSED_PEER_UNPAIRED);
+            tunnel_end(st, pairing);
             return;
         }
     }
@@ -683,7 +709,7 @@ static const char *tunnel_end_name(enum mesh_stream_refusal reason,
     if (reason != MESH_STREAM_CLOSED_BY_SERVICE)
         return mesh_stream_refusal_string(reason);
     for (int v = MESH_TUNNEL_REFUSED_MALFORMED;
-         v <= MESH_TUNNEL_ENDED_TARGET_DENIED; v++) {
+         v <= MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH; v++) {
         const char *token = mesh_tunnel_refusal_string(
             (enum mesh_tunnel_refusal)v);
         if (payload && len == strlen(token) && memcmp(payload, token, len) == 0) {
@@ -753,6 +779,7 @@ static void tunnel_service_release(struct mesh_stream *st, void *ctx)
             }
         tunnel_unlock();
     }
+    memory_cleanse(s->pending, sizeof(s->pending));
     free(s);
 }
 
@@ -778,10 +805,17 @@ static bool tunnel_register_service(void)
 
 /* One accept, turned into one stream. Runs with NO lock held, because
  * mesh_stream_open takes the lane lock (see the lock-order note). */
-static void tunnel_accept_one(const uint8_t peer_static[32],
+static void tunnel_accept_one(const char *peer, const uint8_t peer_static[32],
                               uint16_t remote_port, uint64_t listener_id,
                               platform_socket_t accepted)
 {
+    enum mesh_tunnel_refusal pairing = tunnel_pairing_check(peer, peer_static);
+    if (pairing != MESH_TUNNEL_OK) {
+        tunnel_note_end(listener_id, mesh_tunnel_refusal_string(pairing),
+                        false, tunnel_now_unix());
+        tunnel_socket_drop(&accepted);
+        return;
+    }
     struct mesh_tunnel_session *s =
         zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
     if (!s) {
@@ -820,6 +854,7 @@ static void tunnel_accept_one(const uint8_t peer_static[32],
 static void tunnel_listener_beat(void)
 {
     for (int round = 0; round < MESH_TUNNEL_ACCEPTS_PER_TICK; round++) {
+        char peer[65];
         uint8_t peer_static[32];
         uint16_t remote_port = 0;
         uint64_t listener_id = 0;
@@ -847,6 +882,7 @@ static void tunnel_listener_beat(void)
                 continue;
             }
             (void)platform_socket_set_nonblocking(got, true);
+            memcpy(peer, l->peer, sizeof(peer));
             memcpy(peer_static, l->peer_static, 32);
             remote_port = l->remote_port;
             listener_id = l->id;
@@ -855,7 +891,7 @@ static void tunnel_listener_beat(void)
         tunnel_unlock();
         if (accepted == PLATFORM_SOCKET_INVALID)
             return;
-        tunnel_accept_one(peer_static, remote_port, listener_id, accepted);
+        tunnel_accept_one(peer, peer_static, remote_port, listener_id, accepted);
     }
 }
 
@@ -1318,5 +1354,13 @@ void mesh_tunnel_test_tick(int64_t now_unix)
     tunnel_listener_beat();
     struct tunnel_tick_visit v = {now_unix};
     mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_tick_visit, &v);
+}
+
+void mesh_tunnel_test_tick_with_changed_pairing_key(int64_t now_unix)
+{
+    struct tunnel_tick_visit v = {now_unix};
+    g_tun_test_replace_pairing_key = true;
+    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_tick_visit, &v);
+    g_tun_test_replace_pairing_key = false;
 }
 #endif

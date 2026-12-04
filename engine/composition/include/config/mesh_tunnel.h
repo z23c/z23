@@ -8,6 +8,8 @@
  * new frame, no new pump for streams, no second session table. One local
  * TCP connection is one stream named "tcp"; the stream owns the framing,
  * the credit window, the idle mark, the per-peer cap and the lifetime.
+ * The underlying Noise transport owns record authentication, nonce
+ * ordering, rekey and key erasure.
  *
  * The two halves:
  *
@@ -102,6 +104,8 @@ enum mesh_tunnel_refusal {
     MESH_TUNNEL_ENDED_LOCAL_CLOSE = 9,
     /* An allow row that admitted this stream was removed while it was open. */
     MESH_TUNNEL_ENDED_TARGET_DENIED = 10,
+    /* The current pairing key differs from the bound Noise peer. */
+    MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH = 11,
 };
 
 /* "tunnel_target_not_allowed", "tunnel_peer_unpaired",
@@ -171,8 +175,8 @@ struct mesh_tunnel_allow_row {
 
 /* Open one local listener on 127.0.0.1. `local_port` of zero asks the OS
  * for a free port and `*bound_port_out` reports it. The peer must hold a
- * live pairing row on this node; the peer's own allow table is what
- * decides whether the far side will dial anything. */
+ * live pairing row on this node. Each accepted socket rechecks that pairing
+ * before OPEN. The peer's allow table decides whether the far side dials. */
 enum mesh_tunnel_refusal mesh_tunnel_listen(const char *peer_pairing_id,
                                             uint16_t remote_port,
                                             uint16_t local_port,
@@ -218,6 +222,8 @@ void mesh_tunnel_test_bind(struct boot_svc_ctx *svc);
 void mesh_tunnel_test_reset(void);
 void mesh_tunnel_test_set_now(int64_t now_unix);
 void mesh_tunnel_test_tick(int64_t now_unix);
+/* Tick live streams with a changed key returned by the pairing lookup. */
+void mesh_tunnel_test_tick_with_changed_pairing_key(int64_t now_unix);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_TUNNEL_H */

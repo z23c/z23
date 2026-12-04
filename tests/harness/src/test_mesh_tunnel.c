@@ -1293,6 +1293,187 @@ _test_next:
     return failures;
 }
 
+static int tunnel_peer_frame_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    uint16_t port = 0;
+    const uint64_t stream_id = 2;
+    const char *peer = wire->f->term_peer.pairing.pairing_id;
+    platform_socket_t target = PLATFORM_SOCKET_INVALID;
+    platform_socket_t served = PLATFORM_SOCKET_INVALID;
+    TEST("mesh tunnel: peer identity binds DATA and malformed DATA closes "
+         "the stream by name") {
+        mesh_stream_test_reset();
+        target = tunnel_listen_local(&port, 0);
+        ASSERT(target != PLATFORM_SOCKET_INVALID);
+        ASSERT_EQ(mesh_tunnel_allow(peer, port, "frame binding"), MESH_TUNNEL_OK);
+        uint8_t header[MESH_TUNNEL_OPEN_BYTES];
+        uint8_t frame[64], delivered[64];
+        size_t len = mesh_stream_test_open_frame(
+            stream_id, MESH_TUNNEL_CHUNK, MESH_TUNNEL_SERVICE_NAME, header,
+            tunnel_open_payload(port, header), frame, sizeof(frame));
+        ASSERT(len != 0);
+        ASSERT(mesh_stream_frame(wire->mp, wire->b, frame, len, NULL));
+        served = tunnel_accept_local(target);
+        ASSERT(served != PLATFORM_SOCKET_INVALID);
+        mesh_tunnel_test_tick(TUNNEL_TEST_PAIRED_AT);
+
+        uint8_t byte = 'p';
+        len = mesh_stream_test_data_frame(stream_id, &byte, 1, frame, sizeof(frame));
+        ASSERT(len != 0);
+        ASSERT(mesh_term_frame_roundtrip(wire->f->status_peer.ini,
+                                         wire->f->res_status, frame, len,
+                                         delivered, sizeof(delivered)));
+        struct noise_transport *bound = wire->b->transport;
+        wire->b->transport = wire->f->res_status;
+        bool consumed = mesh_stream_frame(wire->mp, wire->b, delivered, len, NULL);
+        wire->b->transport = bound;
+        ASSERT(consumed);
+        ASSERT_EQ(platform_socket_wait_readable(served, 0), 0);
+
+        ASSERT(mesh_stream_frame(wire->mp, wire->b, frame, len, NULL));
+        char got = 0;
+        ASSERT(tunnel_read_exact(served, &got, 1));
+        ASSERT_EQ(got, 'p');
+        tunnel_beat(wire, 1); /* Consume the WINDOW for that byte. */
+
+        len = mesh_stream_test_data_frame(stream_id, NULL, 0, frame, sizeof(frame));
+        ASSERT(len != 0);
+        ASSERT(mesh_stream_frame(wire->mp, wire->b, frame, len, NULL));
+        uint8_t answer[128];
+        size_t answer_len = 0;
+        ASSERT(tunnel_take_close(wire, "tunnel_malformed", answer,
+                                 sizeof(answer), &answer_len));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME),
+                  (size_t)0);
+        PASS();
+    }
+_test_next:
+    tunnel_drop(&served);
+    tunnel_drop(&target);
+    mesh_stream_test_reset();
+    (void)mesh_tunnel_deny(peer, port);
+    return failures;
+}
+
+static int tunnel_changed_pairing_key_case(struct tunnel_test_wire *wire,
+                                           const char *peer_b)
+{
+    int failures = 0;
+    struct tunnel_live_conn c;
+    tunnel_live_init(&c);
+    const char *peer = wire->f->term_peer.pairing.pairing_id;
+    TEST("mesh tunnel: a changed pairing key closes an established acceptor "
+         "with tunnel_peer_identity_mismatch") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_live_open(peer, peer_b, "changed-pairing-key", &c));
+        tunnel_beat(wire, 2);
+        ASSERT(tunnel_live_accept(&c));
+        tunnel_beat(wire, 2);
+        ASSERT(tunnel_roundtrip(wire, c.client, c.served));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME),
+                  (size_t)2);
+
+        mesh_tunnel_test_tick_with_changed_pairing_key(TUNNEL_TEST_PAIRED_AT +
+                                                        1000);
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME),
+                  (size_t)1);
+        uint8_t answer[TUNNEL_TEST_WIRE_MAX];
+        size_t answer_len = 0;
+        ASSERT(tunnel_take_close(wire, "tunnel_peer_identity_mismatch", answer,
+                                 sizeof(answer), &answer_len));
+        ASSERT(mesh_stream_frame(wire->mp, wire->a, answer, answer_len, NULL));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME),
+                  (size_t)0);
+        PASS();
+    }
+_test_next:
+    tunnel_live_drop(&c);
+    (void)mesh_tunnel_close(c.id);
+    (void)mesh_tunnel_deny(peer, c.port);
+    tunnel_beat(wire, 4);
+    return failures;
+}
+
+static int tunnel_record_boundary_case(struct mesh_term_fixture *f)
+{
+    int failures = 0;
+    uint8_t *sealed = NULL, *wire = NULL, *plain = NULL;
+    struct noise_transport *send = f->status_peer.ini;
+    struct noise_transport *receive = f->res_status;
+    TEST("mesh tunnel: Noise hands DATA to the next epoch and rejects a "
+         "duplicate record") {
+        uint8_t frame[64], delivered[64];
+        uint8_t byte = 'r';
+        size_t len = mesh_stream_test_data_frame(2, &byte, 1, frame,
+                                                 sizeof(frame));
+        ASSERT(len != 0);
+        /* This independent, single-threaded fixture has no queued records. */
+        send->rec.send_n = SESSION_REKEY_FRAME_LIMIT - 1;
+        receive->rec.recv_n = SESSION_REKEY_FRAME_LIMIT - 1;
+        uint32_t epoch = send->rec.send_epoch;
+        ASSERT(mesh_term_frame_roundtrip(send, receive, frame, len, delivered,
+                                         sizeof(delivered)));
+        ASSERT_EQ(receive->rec.recv_epoch, epoch);
+        ASSERT_EQ(receive->rec.recv_n, SESSION_REKEY_FRAME_LIMIT);
+
+        size_t sealed_len = 0, wire_len = 0, plain_len = 0;
+        ASSERT(noise_transport_write(send, frame, len, &sealed, &sealed_len));
+        ASSERT(noise_transport_feed(receive, sealed, sealed_len, &wire,
+                                    &wire_len, &plain, &plain_len));
+        ASSERT_EQ(wire_len, (size_t)0);
+        ASSERT_EQ(plain_len, len);
+        ASSERT(memcmp(plain, frame, len) == 0);
+        ASSERT_EQ(send->rec.send_epoch, epoch + 1);
+        ASSERT_EQ(receive->rec.recv_epoch, epoch + 1);
+        ASSERT_EQ(receive->rec.recv_n, UINT64_C(1));
+        free(wire);
+        free(plain);
+        wire = NULL;
+        plain = NULL;
+        ASSERT(!noise_transport_feed(receive, sealed, sealed_len, &wire,
+                                     &wire_len, &plain, &plain_len));
+        ASSERT_EQ(plain_len, (size_t)0);
+        ASSERT_EQ(receive->state, NOISE_FAILED);
+        ASSERT_EQ(receive->rec.recv_n, UINT64_C(1));
+        PASS();
+    }
+_test_next:
+    free(sealed);
+    free(wire);
+    free(plain);
+    return failures;
+}
+
+static int tunnel_revoked_entrance_case(struct tunnel_test_wire *wire,
+                                        const char *peer_b)
+{
+    int failures = 0;
+    uint64_t id = 0;
+    uint16_t entrance = 0;
+    platform_socket_t client = PLATFORM_SOCKET_INVALID;
+    struct mesh_tunnel_row row;
+    TEST("mesh tunnel: a listener refuses new connections after its pairing "
+         "is revoked") {
+        ASSERT_EQ(mesh_tunnel_listen(peer_b, 22, 0, &id, &entrance),
+                  MESH_TUNNEL_OK);
+        ASSERT(db_mesh_pairing_revoke(&wire->f->ndb, peer_b, 2400));
+        client = tunnel_dial_local(entrance);
+        ASSERT(client != PLATFORM_SOCKET_INVALID);
+        mesh_tunnel_test_tick(TUNNEL_TEST_PAIRED_AT);
+        ASSERT(tunnel_row_of(id, &row));
+        ASSERT_EQ(row.streams_total, UINT64_C(0));
+        ASSERT_EQ(row.streams_failed_total, UINT64_C(1));
+        ASSERT(strcmp(row.last_stream_end_reason, "tunnel_peer_unpaired") == 0);
+        ASSERT(wire->a_queue->next == NULL);
+        PASS();
+    }
+_test_next:
+    tunnel_drop(&client);
+    (void)mesh_tunnel_close(id);
+    return failures;
+}
+
 int test_mesh_tunnel(void)
 {
     int failures = tunnel_allow_text_cases();
@@ -1587,7 +1768,6 @@ int test_mesh_tunnel(void)
     }
 
     failures += tunnel_deny_live_case(&wire, peer_b);
-    /* The revoke case ends with the shared pairing revoked, so it runs last. */
     failures += tunnel_health_flow_case(&wire, peer_b);
     failures += tunnel_health_inbound_case(&wire, peer_b);
     failures += tunnel_health_refused_case(&wire, peer_b);
@@ -1595,7 +1775,12 @@ int test_mesh_tunnel(void)
     failures += tunnel_health_scan_case(&wire, peer_b);
     failures += tunnel_health_rpc_case(&wire, peer_b);
     failures += tunnel_missing_db_live_case(&wire, peer_b, &dbsvc);
+    failures += tunnel_peer_frame_case(&wire);
+    failures += tunnel_changed_pairing_key_case(&wire, peer_b);
+    failures += tunnel_record_boundary_case(&f);
+    /* Both revocation cases permanently retire one fixture pairing. */
     failures += tunnel_revoke_live_case(&wire, peer_b);
+    failures += tunnel_revoked_entrance_case(&wire, peer_b);
 
 _test_next:
     tunnel_drop(&client);
