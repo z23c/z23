@@ -140,8 +140,13 @@ static bool bfr_median_for_stage(sqlite3 *db, const char *stage, int64_t *out)
 /* max(5000ms, 4 * median) breach → raise the named, non-fatal blocker. */
 static void bfr_check_regression(const char *stage, int64_t ms, int64_t median)
 {
-    int64_t threshold = median * 4;
-    if (threshold < 5000) threshold = 5000;
+    /* History is signed SQLite INTEGER data. Clamp before multiplying so
+     * even extreme stored samples cannot overflow or raise a false alarm. */
+    int64_t threshold = 5000;
+    if (median > INT64_MAX / 4)
+        threshold = INT64_MAX;
+    else if (median > 1250)
+        threshold = median * 4;
     if (ms <= threshold) return;
 
     struct blocker_record r;

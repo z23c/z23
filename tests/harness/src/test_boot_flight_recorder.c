@@ -190,6 +190,38 @@ static int bfr_test_regression_threshold_boundary(struct node_db *ndb)
     return failures;
 }
 
+static int bfr_test_extreme_medians(struct node_db *ndb)
+{
+    int failures = 0;
+    const struct {
+        const char *stage;
+        int64_t median;
+        int64_t ms;
+        bool fires;
+    } cases[] = {
+        { "max_median", INT64_MAX, INT64_MAX, false },
+        { "overflow_median", INT64_MAX / 4 + 1, INT64_MAX, false },
+        { "last_safe_median", INT64_MAX / 4, INT64_MAX, true },
+        { "min_median", INT64_MIN, 5001, true },
+        { "negative_median", -1, 5000, false },
+        { "floor_median", 1250, 5000, false },
+        { "above_floor_median", 1251, 5005, true },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        blocker_clear("boot.stage_regression");
+        for (int j = 0; j < 3; j++) {
+            BFR_CHECK("seed extreme median", bfr_insert_history_row(ndb->db,
+                      3001 + j, cases[i].stage, cases[i].median));
+        }
+        boot_flight_recorder_mark(cases[i].stage, cases[i].ms);
+        boot_flight_recorder_finish(ndb);
+        BFR_CHECK(cases[i].stage,
+                  blocker_exists("boot.stage_regression") == cases[i].fires);
+    }
+    blocker_clear("boot.stage_regression");
+    return failures;
+}
+
 static int bfr_test_epoch_retention_pruning(struct node_db *ndb)
 {
     int failures = 0;
@@ -709,6 +741,7 @@ int test_boot_flight_recorder(void)
     failures += bfr_test_regression_needs_three_samples(&ndb);
     failures += bfr_test_regression_fires_on_breach(&ndb);
     failures += bfr_test_regression_threshold_boundary(&ndb);
+    failures += bfr_test_extreme_medians(&ndb);
     failures += bfr_test_epoch_retention_pruning(&ndb);
     failures += bfr_test_loop_guard_spaced_boots(&ndb);
     failures += bfr_test_loop_guard_quick_boots(&ndb);
