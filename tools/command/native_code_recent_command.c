@@ -90,7 +90,8 @@ void zcl_native_handle_code_recent(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_PATH",
                                "normalize", false, false,
-                               "code recent requires a repo-relative path", "");
+                               "Choose a file or folder relative to the repository root, "
+                               "for example: z23 code recent tools/ --since=HEAD~1", "");
         return;
     }
     const char *since = recent_str(request, "since");
@@ -98,14 +99,16 @@ void zcl_native_handle_code_recent(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_SINCE",
                                "normalize", false, false,
-                               "code recent requires a `since` commit-ish", "");
+                               "Choose a starting commit with --since, "
+                               "for example --since=HEAD~1 or --since=<commit hash>", "");
         return;
     }
     if (strlen(since) > CODE_RECENT_SINCE_MAX) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "SINCE_TOO_LONG",
                                "normalize", false, false,
-                               "since exceeds the 128-byte commit-ish bound",
+                               "The starting commit reference is longer than 128 bytes. "
+                               "Use a shorter reference, such as a commit hash.",
                                since);
         return;
     }

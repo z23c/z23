@@ -251,7 +251,8 @@ void zcl_native_handle_code_facts(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_OPEN",
                                "dispatch", true, false,
-                               "could not open or rebuild the code index", root);
+                               "The code index could not be opened or rebuilt. "
+                               "Check that the source folder is readable and writable, then retry.", root);
         return;
     }
 
@@ -261,8 +262,9 @@ void zcl_native_handle_code_facts(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "FACT_CENSUS_FAILED",
                                "dispatch", true, false,
-                               "the writer census could not read the source "
-                               "tree; see node log for the failing path", root);
+                               "The scan of stored values and their writers could not read "
+                               "the source files. Check the node log for the failing path "
+                               "and confirm that path is readable.", root);
         return;
     }
 

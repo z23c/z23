@@ -232,7 +232,8 @@ void zcl_native_handle_code_focus(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID,
                                "BAD_CODE_FOCUS_INPUT", "validate", false,
-                               false, "code focus input must be one JSON object",
+                               false, "Provide code focus input as one JSON object; "
+                               "use {\"list\":true} to see available specialists.",
                                "code.focus");
         return;
     }
@@ -250,7 +251,8 @@ void zcl_native_handle_code_focus(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID,
                                "UNKNOWN_SPECIALIST", "validate", false, false,
-                               "no specialist with that name; run code focus --list",
+                               "That specialist name was not found. "
+                               "Run z23 code focus --list to choose an available specialist.",
                                name);
         return;
     }
@@ -262,7 +264,8 @@ void zcl_native_handle_code_focus(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_OPEN",
                                "dispatch", true, false,
-                               "could not open or rebuild the code index",
+                               "The code index could not be opened or rebuilt. "
+                               "Check that the source folder is readable and writable, then retry.",
                                root);
         return;
     }
@@ -276,7 +279,9 @@ void zcl_native_handle_code_focus(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "FOCUS_EVIDENCE",
                                "dispatch", true, false,
-                               "recorded focus evidence was unreadable",
+                               "The recorded focus evidence could not be read. "
+                               "Check the logs for details and confirm that the recorded "
+                               "evidence files are readable and valid.",
                                root);
         return;
     }
@@ -292,7 +297,8 @@ void zcl_native_handle_code_focus(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "FOCUS_RANK",
                                "dispatch", true, false,
-                               "could not rank the specialist territory",
+                               "The files for this specialist could not be ranked. "
+                               "Check the logs for details, then retry.",
                                name);
         return;
     }
