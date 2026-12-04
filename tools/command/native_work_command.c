@@ -107,10 +107,10 @@ static bool work_owner(const struct zcl_command_request *request,
         work_input_str(request, "owner"), WORK_OWNER_BOARD_KEY, owner);
     if (s == WORK_OWNER_BAD)
         work_fail(reply, "BAD_OWNER", "normalize",
-                  "owner must be a 64-character host public key in hex");
+                  "Enter the card owner's host public key as owner=<64 hex characters>.");
     else if (s == WORK_OWNER_REQUIRED)
         work_fail(reply, "OWNER_REQUIRED", "normalize",
-                  "no owner key is pinned in this build; pass "
+                  "This build has no saved owner key. Choose whose work cards to read with "
                   "owner=<64-hex host key of the card owner>");
     return s == WORK_OWNER_OK;
 }

@@ -45,18 +45,18 @@ static bool app_record_validate(const struct app_launch_record *rec,
 {
     ar_errors_clear(errors);
     validates_custom(errors, rec->id[0] && strlen(rec->id) <= APP_LAUNCH_ID_MAX,
-                     "id", "must be 1-32 bytes");
+                     "id", "Use an app name between 1 and 32 bytes long.");
     validates_custom(errors, strspn(rec->id, "abcdefghijklmnopqrstuvwxyz"
                                              "0123456789-") == strlen(rec->id),
-                     "id", "must be a-z, 0-9 and -");
+                     "id", "Use only lowercase letters (a-z), digits (0-9), and hyphens (-).");
     validates_custom(errors, rec->pid > 1 && rec->pid <= INT32_MAX,
                      "pid", "must be a process id");
     validates_custom(errors, rec->start_time > 0, "start_time",
                      "must be the kernel start time");
     validates_custom(errors, rec->executable[0] == '/', "executable",
-                     "must be absolute");
+                     "Use an absolute path starting with / to identify the app executable.");
     validates_custom(errors, app_record_text_ok(rec->executable), "executable",
-                     "must not hold control bytes");
+                     "Use an executable path without control characters, such as tabs or newlines.");
     return !ar_errors_any(errors);
 }
 

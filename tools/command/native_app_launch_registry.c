@@ -291,7 +291,7 @@ static bool app_tsv_names(struct app_tsv *t, struct app_launch_entry *e,
                           const char *id, const char *aliases)
 {
     if (!app_name_valid(id, strlen(id)))
-        return app_tsv_fail(t, "id must be 1-32 of a-z, 0-9 and -", id);
+        return app_tsv_fail(t, "Use an app name of 1-32 lowercase letters, digits, or hyphens", id);
     (void)app_copy(e->id, sizeof(e->id), id, strlen(id));
     if (strcmp(aliases, "-") != 0 && !app_split_aliases(e, aliases))
         return app_tsv_fail(t, "aliases must be - or up to 4 comma-separated "
@@ -310,7 +310,7 @@ static bool app_tsv_executable(struct app_tsv *t, struct app_launch_entry *e,
 {
     const char *why;
     if (exe[0] != '/')
-        return app_tsv_fail(t, "executable must be an absolute path", exe);
+        return app_tsv_fail(t, "Use an absolute path starting with / for the app executable", exe);
     if (!app_copy(e->executable, sizeof(e->executable), exe, strlen(exe)))
         return app_tsv_fail(t, "executable path is too long", "");
     switch (app_exe_check(exe, true, e->executable, &why)) {
