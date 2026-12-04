@@ -130,7 +130,7 @@ struct cm_function *cm_function_add(struct cm_core *c,
                                     const struct cm_function *fn)
 {
     if (!cm_grow((void **)&c->fns, &c->capfns, c->nfns, sizeof(*c->fns))) {
-        (void)cm_fail(c, "out of memory");
+        (void)cm_fail(c, "out of memory while recording function details; free some memory and retry the scan");
         return NULL;
     }
     c->fns[c->nfns] = *fn;

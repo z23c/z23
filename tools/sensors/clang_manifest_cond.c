@@ -139,7 +139,7 @@ static bool cc_name(struct cc_emit *e, const char *s, size_t n)
         return true;
     to = zcl_malloc(n + 3, "clang_manifest.cond_to");
     if (to == NULL)
-        return cm_fail(e->c, "out of memory");
+        return cm_fail(e->c, "out of memory while recording a conditional macro; free some memory and retry the scan");
     (void)snprintf(to, n + 3, "m:%.*s", (int)n, s);
     if (e->f->origin == VCS_SEMANTIC_ORIGIN_V1_SYSTEM) {
         const char *key = to + 2;
@@ -152,7 +152,7 @@ static bool cc_name(struct cc_emit *e, const char *s, size_t n)
     site = zcl_malloc(site_n, "clang_manifest.cond_site");
     if (site == NULL) {
         free(to);
-        return cm_fail(e->c, "out of memory");
+        return cm_fail(e->c, "out of memory while recording a conditional macro; free some memory and retry the scan");
     }
     (void)snprintf(site, site_n, "%s%s", VCS_SEMANTIC_FACTS_COND_SITE,
                    e->f->path);

@@ -60,7 +60,7 @@ bool cm_unknown(struct cm_core *c, const char *site, uint8_t kind,
     if (!c->facts || site == NULL)
         return true;
     if (!cm_grow((void **)&c->occ, &c->capocc, c->nocc, sizeof(*c->occ)))
-        return cm_fail(c, "out of memory");
+        return cm_fail(c, "out of memory while recording unknown effects; free some memory and retry the scan");
     o = &c->occ[c->nocc];
     o->site = cm_strdup(site);
     o->detail = cm_strdup(detail != NULL ? detail : "");
@@ -68,7 +68,7 @@ bool cm_unknown(struct cm_core *c, const char *site, uint8_t kind,
     if (o->site == NULL || o->detail == NULL) {
         free(o->site);
         free(o->detail);
-        return cm_fail(c, "out of memory");
+        return cm_fail(c, "out of memory while recording unknown effects; free some memory and retry the scan");
     }
     c->nocc++;
     return true;
