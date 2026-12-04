@@ -516,6 +516,60 @@ static bool zs_length_describes_body(const char *response)
            declared == strlen(payload + 4);
 }
 
+static bool zs_index_showcase_complete(const char *r)
+{
+    static const char *const required[] = {
+        "<section class='hero'", "hero-kicker", "C23 SOFTWARE COMMONS",
+        "ZERO CENTRAL REGISTRY", "HASH_PQ_ONLY",
+        "Build, verify, and share exact C23 software",
+        "href='/zcode/packages'>Browse exact packages</a>",
+        "href='/release/guides/z23.sh-apps.txt'>Try Native Apps</a>",
+        "href='/zcode/develop'>Develop</a>", "href='/explorer'>Explorer</a>",
+        "Exact Source Identity", "SHA3-256 package roots",
+        "Independent Reproduction", "deterministic cross-architecture",
+        "local verifier attestations", "Missing evidence is shown as missing",
+        "100-Year Quantum Security", "FIPS 205 SLH-DSA-SHAKE-192s",
+        "SHA3/SHAKE256", "Zero new ECC, zero lattice",
+        "Native C23 Apps &amp; AI Customization", "Sky Combat", "via MCP",
+        ".z23share bundles peer-to-peer", "SIMULATION",
+        "no live ZCODE token exists", "published releases",
+        "settled score facts", "earned badges", "local swarm",
+        "</main><footer>", "</footer></body></html>"
+    };
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+        if (!strstr(r, required[i]))
+            return false;
+    }
+    return true;
+}
+
+static int t_index_showcase(void)
+{
+    int failures = 0;
+    /* Max-width counters exercise the longest formatted index, including
+     * its real inline stylesheet. g_resp is heap-owned by the group. */
+    size_t n = zcode_view_index(SIZE_MAX, UINT64_MAX, SIZE_MAX, false,
+                                g_resp, 65536);
+    ZS_CHECK("showcase fits onion response", n > 0 && n < 65536);
+    const char *r = (const char *)g_resp;
+    ZS_CHECK("showcase pillars and CTAs survive inline CSS",
+             zs_index_showcase_complete(r));
+    ZS_CHECK("showcase HTTP length describes complete body",
+             zs_length_describes_body(r));
+    ZS_CHECK("showcase response length includes every byte", n == strlen(r));
+    /* An exactly sized buffer lacks space for NUL: refuse, don't serve a
+     * truncated success. The following byte is outside the offered span. */
+    g_resp[n] = 0x5a;
+    size_t short_n = zcode_view_index(SIZE_MAX, UINT64_MAX, SIZE_MAX, false,
+                                      g_resp, n);
+    ZS_CHECK("showcase small transport refuses without overflow",
+             short_n == 0 && g_resp[0] == 0 && g_resp[n] == 0x5a);
+    n = zcode_view_index(0, 0, 0, true, g_resp, 65536);
+    ZS_CHECK("showcase empty live node remains complete",
+             n > 0 && zs_index_showcase_complete((const char *)g_resp));
+    return failures;
+}
+
 static int t_development_public(void)
 {
     int failures = 0;
@@ -1329,6 +1383,7 @@ int test_zcode_site(void)
     mkdir(dd, 0755);
 
     char root_hex[65] = "", lic[96] = "";
+    failures += t_index_showcase();
     failures += t_development_public();
     failures += t_routes_and_agreement(dd);
     /* Re-derive the fixture root/license for the download + swarm tests

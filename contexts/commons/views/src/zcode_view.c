@@ -110,33 +110,58 @@ size_t zcode_view_index(size_t packages, uint64_t settled_facts,
                         size_t badges, bool swarm_live,
                         uint8_t *resp, size_t max)
 {
-    char body[16384];
+    /* The shared shell inlines ~14 KiB of CSS. Reserve room for the
+     * showcase too, within the 64 KiB onion response budget. */
+    char body[32768];
     size_t off = 0;
     int n = zcode_body_start(body, sizeof(body), "Exact C23 software");
-    if (n > 0) off = (size_t)n;
+    if (n <= 0 || (size_t)n >= sizeof(body) - 1) {
+        LOG_ERROR("zcode.site", "index shell exceeds body capacity");
+        return 0;
+    }
+    off = (size_t)n;
 
     n = snprintf(body + off, sizeof(body) - off,
-        "<h1>Build, verify, and share exact C23 software</h1>"
-        "<p>Open a package, understand the exact version this node has, "
+        "<section class='hero' aria-labelledby='commons-title'>"
+        "<p class='hero-kicker eyebrow'>C23 SOFTWARE COMMONS &middot; "
+        "ZERO CENTRAL REGISTRY &middot; HASH_PQ_ONLY</p>"
+        "<h1 id='commons-title'>Build, verify, and share exact C23 software</h1>"
+        "<p class='lede'>Open a package, understand the exact version this node has, "
         "inspect its evidence, and decide whether to use or share it. "
         "Runnable examples and change tools appear only when their exact "
         "package facts exist; this site never guesses behavior.</p>"
         "<p><a class='btn' href='/zcode/packages'>Browse exact packages</a>"
-        "</p>"
-        "<div class='grid'>"
-        "<div class='card'><h2><a href='/zcode/packages'>Packages</a></h2>"
+        " <a class='btn secondary' href='/release/guides/z23.sh-apps.txt'>"
+        "Try Native Apps</a> "
+        "<a href='/zcode/develop'>Develop</a> &middot; "
+        "<a href='/explorer'>Explorer</a></p></section>"
+        "<section aria-label='Commons pillars'><div class='proof-grid'>"
+        "<article class='card'><h2>Exact Source Identity</h2>"
         "<div class='kv'><b>published releases</b>"
         "<span class='val'>%zu</span></div>"
-        "<p>Understand, verify, obtain, and share content-addressed C23 "
-        "releases from this node.</p></div>"
-        "<div class='card'><h2>Independent evidence</h2>"
-        "<p>Package pages show the exact source identity and every local "
-        "verifier attestation. Missing evidence is shown as missing.</p>"
-        "</div></div>"
-        "<h2>Community signals <span class='pill'>SIMULATION</span></h2>"
+        "<p>Content-addressed SHA3-256 package roots identify exact source "
+        "bytes. Browse <a href='/zcode/packages'>published releases</a> "
+        "from this node, with zero central registry.</p></article>"
+        "<article class='card'><h2>Independent Reproduction</h2>"
+        "<p>Inspect deterministic cross-architecture builds and local "
+        "verifier attestations. Missing evidence is shown as missing.</p>"
+        "</article>"
+        "<article class='card'><h2>100-Year Quantum Security</h2>"
+        "<p>A long-horizon design target, not a lifetime guarantee: "
+        "HASH_PQ_ONLY envelopes use FIPS 205 SLH-DSA-SHAKE-192s and "
+        "SHA3/SHAKE256. Zero new ECC, zero lattice.</p></article>"
+        "<article class='card'><h2>Native C23 Apps &amp; AI Customization</h2>"
+        "<p>Install Sky Combat and zero-dependency native C23 apps locally. "
+        "Customize with your AI via MCP, then share .z23share bundles "
+        "peer-to-peer. <a href='/release/guides/z23.sh-apps.txt'>"
+        "Start with the native apps guide</a>.</p></article>"
+        "</div></section>"
+        "<section aria-labelledby='community-signals'>"
+        "<h2 id='community-signals'>Community signals "
+        "<span class='pill'>SIMULATION</span></h2>"
         "<p class='meta'>Scores, rankings, and rewards are simulations; no "
         "live ZCODE token exists. They never replace package evidence.</p>"
-        "<div class='grid'>"
+        "<div class='proof-grid'>"
         "<div class='card'><h3><a href='/zcode/leaderboard'>Rankings</a></h3>"
         "<div class='kv'><b>settled score facts</b>"
         "<span class='val'>%llu</span></div>"
@@ -150,13 +175,21 @@ size_t zcode_view_index(size_t packages, uint64_t settled_facts,
         "<div class='kv'><b>local swarm</b><span class='val'>%s</span></div>"
         "<p>Package pages show how many peers currently advertise a "
         "package in this node's local swarm view.</p></div>"
-        "</div>",
+        "</div></section>",
         packages, (unsigned long long)settled_facts, badges,
         swarm_live ? "running" : "not running (one-shot view)");
-    if (n > 0) off += (size_t)n;
+    if (n < 0 || (size_t)n >= sizeof(body) - off) {
+        LOG_ERROR("zcode.site", "index content exceeds body capacity");
+        return 0;
+    }
+    off += (size_t)n;
 
     n = zcode_body_end(body + off, sizeof(body) - off);
-    if (n > 0) off += (size_t)n;
+    if (n <= 0 || (size_t)n >= sizeof(body) - off - 1) {
+        LOG_ERROR("zcode.site", "index footer exceeds body capacity");
+        return 0;
+    }
+    off += (size_t)n;
     return zcode_html_response(body, off, resp, max);
 }
 
