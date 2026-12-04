@@ -94,7 +94,7 @@ static size_t factoids_record_most_tx_in_block(char *r, size_t max,
                       "ORDER BY b.num_tx DESC LIMIT 1";
     if (sql_query_row_i64_3(db, sql, &row)) {
         RECORD_ROW("Most transactions in a block",
-            "%" PRId64 " tx", row.v1, row.v0, row.v2);
+            "%" PRId64 " transactions", row.v1, row.v0, row.v2);
     }
     return off;
 }
@@ -249,7 +249,7 @@ static size_t factoids_record_hodl_dormant_supply(char *r, size_t max,
             "<tr><td>Supply dormant &gt; 1 year (HODL wave)</td>"
             "<td>%.2f%% now \xc2\xb7 peak %.2f%%</td>"
             "<td><a href='/explorer/block/%" PRId64 "'>%" PRId64 "</a></td>"
-            "<td style='color:#666'>latest sample</td>"
+            "<td style='color:#666'>latest recorded measurement</td>"
             "<td><code>%s</code></td></tr>",
             latest, peak, sample_h, sample_h, rcpt);
     }

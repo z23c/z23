@@ -65,10 +65,10 @@ size_t factoids_emit_section_1_genesis(uint8_t *buf, size_t cap, size_t off,
         "with no founder's reward tax and the same Equihash (200,9) proof-of-work. "
         "Community-driven from day one.</p>"
         "<table>"
-        "<tr><td><b>Genesis Hash</b></td><td><code style='word-break:break-all'>"
+        "<tr><td><b>First block ID (hash)</b></td><td><code style='word-break:break-all'>"
         "<a href='/explorer/block/0'>%.64s</a></code></td></tr>"
         "<tr><td><b>Timestamp</b></td><td>%s (Unix: 1478403829)</td></tr>"
-        "<tr><td><b>Genesis Coinbase</b></td><td><code style='word-break:break-all'>"
+        "<tr><td><b>First mining reward transaction</b></td><td><code style='word-break:break-all'>"
         "<a href='/explorer/tx/%.64s'>%.16s...</a></code></td></tr>"
         "<tr><td><b>Message Start</b></td><td><code>0x24 0xe9 0x27 0x64</code></td></tr>"
         "<tr><td><b>Default Port</b></td><td>8033 (mainnet), 18033 (testnet)</td></tr>"
@@ -77,7 +77,7 @@ size_t factoids_emit_section_1_genesis(uint8_t *buf, size_t cap, size_t off,
         "<tr><td><b>Equihash Params</b></td><td>N=200, K=9 (memory-hard, ASIC-resistant) "
         "for blocks 0\xe2\x80\x93" "585,317 (1344-byte solution). The Bubbles upgrade at "
         "block 585,318 switches to N=192, K=7 (400-byte solution).</td></tr>"
-        "<tr><td><b>PoW Limit</b></td><td><code>0x0007ffff...fff</code></td></tr>"
+        "<tr><td><b>Mining target limit</b></td><td><code>0x0007ffff...fff</code></td></tr>"
         "<tr><td><b>SHA3 Receipt</b></td><td><code>%s</code></td></tr>"
         "</table></div>",
         genesis_hash, tstr, genesis_coinbase, genesis_coinbase, gen_receipt);

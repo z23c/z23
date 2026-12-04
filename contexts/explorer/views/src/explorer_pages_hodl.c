@@ -235,18 +235,18 @@ static void hodl_page_model_init(struct hodl_page_model *m,
              hodl->skipped_rows);
     if (cached_snapshot) {
         snprintf(m->hero_subject, sizeof(m->hero_subject),
-                 "Transparent UTXO value");
+                 "Value of unspent public coins");
         snprintf(m->snapshot_label, sizeof(m->snapshot_label),
                  "verified cached snapshot");
         snprintf(m->value_label, sizeof(m->value_label),
-                 "Transparent UTXO value");
+                 "Value of unspent public coins");
     } else {
         snprintf(m->hero_subject, sizeof(m->hero_subject),
-                 "Transparent UTXO value");
+                 "Value of unspent public coins");
         snprintf(m->snapshot_label, sizeof(m->snapshot_label),
                  "current verified snapshot");
         snprintf(m->value_label, sizeof(m->value_label),
-                 "Current transparent UTXO value");
+                 "Current value of unspent public coins");
     }
 }
 
