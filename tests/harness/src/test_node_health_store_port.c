@@ -57,9 +57,79 @@ static bool make_fixture_db(sqlite3 **out_db)
     return true;
 }
 
+#if !defined(_WIN32)
+/* A 1023-byte DB filename fits the old buffer, but its WAL suffix does not.
+ * The old code stats the DB itself and incorrectly reports its size as WAL.
+ * This physical-path fixture exceeds ordinary Windows CRT path limits. */
+static int nhs_long_wal_path(void)
+{
+    int failures = 0;
+    char path[1100];
+    size_t ends[6];
+    size_t depth = 0;
+    sqlite3 *db = NULL;
+    sqlite3_vfs *base = sqlite3_vfs_find(NULL);
+    if (!base) return 1;
+    sqlite3_vfs vfs = *base;
+    vfs.zName = "nhs-long-path";
+    vfs.mxPathname = sizeof path;
+    NHS_CHECK("long-path VFS registers", sqlite3_vfs_register(&vfs, 0) == SQLITE_OK);
+    if (!test_mkdtemp(path, sizeof path, "nhs_long")) {
+        failures++;
+        goto done;
+    }
+    ends[depth++] = strlen(path);
+    if (strlen(path) > 800) {
+        failures++;
+        goto cleanup;
+    }
+    while (strlen(path) < 800 && depth < 6) {
+        size_t len = strlen(path);
+        path[len++] = '/';
+        memset(path + len, 'd', 180);
+        path[len + 180] = '\0';
+        int rc = mkdir(path, 0700);
+        if (rc != 0) {
+            path[ends[depth - 1]] = '\0';
+            failures++;
+            goto cleanup;
+        }
+        ends[depth++] = strlen(path);
+    }
+    size_t len = strlen(path);
+    path[len++] = '/';
+    memset(path + len, 'f', 1023 - len);
+    path[1023] = '\0';
+    bool opened = sqlite3_open_v2(path, &db,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, vfs.zName) == SQLITE_OK;
+    NHS_CHECK("long-path DB opens", opened);
+    if (opened) {
+        struct node_health_store_sqlite_ctx ctx;
+        struct node_health_store_port port = {0};
+        NHS_CHECK("long-path bind", node_health_store_sqlite_bind(&ctx, NULL, db, &port));
+        int64_t wal = 12345;
+        NHS_CHECK("truncated WAL path rejected", !port.wal_size_bytes(port.self, &wal));
+        NHS_CHECK("truncated WAL leaves output untouched", wal == 12345);
+    }
+    sqlite3_close(db);
+    unlink(path);
+cleanup:
+    while (depth > 0) {
+        path[ends[--depth]] = '\0';
+        if (rmdir(path) != 0) failures++;
+    }
+done:
+    NHS_CHECK("long-path VFS unregisters", sqlite3_vfs_unregister(&vfs) == SQLITE_OK);
+    return failures;
+}
+#endif
+
 int test_node_health_store_port(void)
 {
     int failures = 0;
+#if !defined(_WIN32)
+    failures += nhs_long_wal_path();
+#endif
 
     /* ---- empty tables: COALESCE(-1) and count 0 ---- */
     {

@@ -75,7 +75,9 @@ static bool nhs_wal_size_bytes(void *self, int64_t *out)
         return false;
     char wal_path[1024];
     struct stat wal_st;
-    snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    if (n < 0 || (size_t)n >= sizeof(wal_path))
+        return false;
     if (stat(wal_path, &wal_st) != 0)
         return false;
     *out = wal_st.st_size;
