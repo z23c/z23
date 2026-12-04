@@ -418,8 +418,8 @@ static int lso_fail_policy(FILE *out, const char *path)
         || fputs("\n"
                  "FAIL: block_source_policy must honor\n"
                  "      in->mirror_lag_sla_breach_blocks in mirror_fallback_allowed().\n"
-                 "      Without it, the mirror is gated strictly behind local\n"
-                 "      retries — exactly the bug we shipped this gate to prevent.\n",
+                 "      Check this input before requiring more local retries,\n"
+                 "      so a lagging node can fall back to the mirror.\n",
                  out) < 0)
         return die("z23-lint: write failed\n", "");
     return 1;

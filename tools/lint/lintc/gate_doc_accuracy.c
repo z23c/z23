@@ -345,7 +345,9 @@ static int da_compare_report(const struct da_set *mk, const struct da_set *dc,
     int fail = 0;
     if (mk->n != dc->n) {
         fprintf(out, "FAIL: gate COUNT mismatch — Makefile LINT_GATES has %d "
-                "check-* gates, docs/DEFENSIVE_CODING.md documents %d\n",
+                "check-* gates, docs/DEFENSIVE_CODING.md documents %d\n"
+                "      Update the LINT-GATES-BEGIN/END documentation block to "
+                "match LINT_GATES; the differences are listed below.\n",
                 mk->n, dc->n);
         fail = 1;
     }

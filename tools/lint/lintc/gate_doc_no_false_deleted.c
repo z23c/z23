@@ -283,8 +283,9 @@ static int dfn_false_claim(const struct dfn_row *row, const char *hit,
                 "EXISTS and is live-called from %s.\n",
                 row->symbol, hit, row->code, live))
         return 2;
-    return dfn_put("      -> Either the doc lies (fix the doc) or the code is "
-                   "truly dead (then delete %s).\n", row->code);
+    return dfn_put("      -> Update the documentation to describe how %s is "
+                   "still used. If removal is intended, check its callers "
+                   "before removing the code.\n", row->code);
 }
 
 /* One row: fires only when the claim, the code and a live caller all hold. */
