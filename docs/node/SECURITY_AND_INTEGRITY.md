@@ -2,6 +2,32 @@
 
 # Security and Integrity Model
 
+## What Z23 Protects for You
+
+Plain English, before the boundary tables. Z23 is still pre-v1 (see Current
+status). These are the protections the code draws today. Known gaps stay in
+that status section.
+
+- **Your keys stay on your computer.** They live in your data directory. A
+  wallet backup status check reports whether a backup is healthy. It does not
+  print the backup path, the recovery words, or a private key.
+  <!-- claim: symbol-present wallet_backup_status_to_json contexts/wallet/controllers/src/wallet_diagnostic_backup.c # status JSON omits paths and key material -->
+- **An unreadable wallet stops startup.** If keys are already on disk and
+  cannot be loaded safely, the node refuses to boot. It does not write a new
+  empty wallet over them. The everyday steps are the checklist in
+  [Wallet persistence recovery](./WALLET_PERSISTENCE_RECOVERY.md).
+  <!-- claim: symbol-present BOOT_WALLET_PERSISTENCE_OPEN_FAILED engine/composition/src/boot_refusal_reports.c # unreadable keys refuse boot -->
+- **Backup encryption is on only when you set a password.**
+  `WALLET_BACKUP_PASSWORD` wraps the backup file. With no password, the node
+  still writes the backup and warns, so a second copy exists.
+  <!-- claim: symbol-present wallet_backup_encrypt_file contexts/wallet/services/src/wallet_backup_crypto.c # a password wraps the backup file -->
+- **A status check does not move money.** Reading backup status writes
+  nothing. Creating a backup or restoring one asks you to confirm before it
+  writes.
+  <!-- claim: symbol-present core.wallet.backup.status engine/composition/commands/core.def # wallet backup status is the read -->
+  <!-- claim: symbol-present core.wallet.backup.now engine/composition/commands/core.def # on-demand backup asks for confirm -->
+  <!-- claim: symbol-present core.wallet.restore engine/composition/commands/core.def # restore asks for confirm -->
+
 Use this page to inspect Z23's security boundaries, choose isolated checks, and
 interpret build-verification results. Start with a source checkout; the native
 commands also need a built `build/bin/z23`. Use only resources you own or have

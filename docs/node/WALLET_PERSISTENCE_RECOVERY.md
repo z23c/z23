@@ -1,5 +1,60 @@
 # Wallet persistence recovery
 
+## 60-Second Everyday Safety Checklist
+
+Read this before any repair. The sections under it are the full procedure.
+
+**Your coins are the keys in `node.db`.** They live inside the node data
+directory. There is no separate wallet file to copy by itself. A new empty
+data directory is a new empty wallet. It does not hold the old coins.
+
+**Backups are a second copy, outside that directory.** While the node is
+running it writes backup files of its own and checks each copy before it
+treats the backup as good. Set `WALLET_BACKUP_PASSWORD` when you want those
+files encrypted. With no password, the backup is still written, and the keys
+are still in it. Section 4, Rotated wallet backups, is the full account.
+<!-- claim: symbol-present wallet_backup_encrypt_file contexts/wallet/services/src/wallet_backup_crypto.c # a password wraps the backup file -->
+
+**Check wallet backup status without opening the file.** This asks the
+running node. It does not print the backup path, the recovery words, or a
+key. The path in the example is a fixture, so this page never aims the
+command at a live wallet. Replace `/tmp/z23-wallet-fixture` with the data
+directory of the node you mean to check, and keep `--datadir` on the command.
+
+```sh
+z23 core wallet backup status --datadir=/tmp/z23-wallet-fixture
+```
+
+A calm result has `healthy` true, `backup_available` true, and
+`total_failures` at zero. `encrypted_backup_available` true means a
+password-wrapped backup is on record. If that is false, follow `next_action`
+before you treat the backup as enough. If the node is not running, this
+command cannot answer. Copy the data directory first (section 1) and use
+section 4. Do not boot a damaged copy just to see a status line.
+<!-- claim: symbol-present core.wallet.backup.status engine/composition/commands/core.def # wallet backup status leaf -->
+<!-- claim: symbol-present wallet_backup_status_to_json contexts/wallet/controllers/src/wallet_diagnostic_backup.c # status JSON omits backup paths and key material -->
+
+**Never share these.** The twelve recovery words. The wallet passphrase.
+`WALLET_BACKUP_PASSWORD`. A backup file. `node.db`. A photo or paste of any
+of those. Anyone who has the words, the passphrase, or an unencrypted backup
+can spend the coins. The status reply above is safe to read. The files are
+not.
+
+**If a disk fails, stop.** Do not delete `node.db` to start clean. Do not
+make a fresh data directory and call it recovered.
+
+1. If the disk still mounts, copy the whole data directory to another disk
+   before any repair. Section 1 is that copy.
+2. Backup files kept outside the data directory (section 4) are the copy
+   that survives when the original disk does not.
+3. Restore only after the node is stopped, and only by section 4a. A
+   restore asks you to confirm. This checklist has no restore command.
+
+What the software is built to protect is summarized in
+[Security and integrity](./SECURITY_AND_INTEGRITY.md). Then use the
+boot-refusal table below. Those refusals are the node protecting the keys
+that are already on disk.
+
 The node refused to boot because it found wallet keys on disk that it could
 not safely load. It stopped instead of generating a fresh keypool over them.
 That refusal is the protection: an earlier version of this code took the
