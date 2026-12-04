@@ -53,12 +53,12 @@ static bool fetch_resolve_image(const char *from, char out[CI_PATH_MAX],
     struct stat st;
     if (lstat(from, &st) != 0)
         return fetch_refuse(report, "FETCH_FROM_MISSING",
-                            "the fetch source does not exist", from);
+                            "Cannot find the source index. Check the --from path.", from);
     if (S_ISREG(st.st_mode)) {
         int n = snprintf(out, CI_PATH_MAX, "%s", from);
         if (n <= 0 || n >= CI_PATH_MAX)
             return fetch_refuse(report, "FETCH_FROM_MISSING",
-                                "the fetch source path is too long", from);
+                                "The source index path is too long. Use a shorter path.", from);
         return true;
     }
     if (!S_ISDIR(st.st_mode))
@@ -73,13 +73,14 @@ static bool fetch_resolve_image(const char *from, char out[CI_PATH_MAX],
         int n = snprintf(out, CI_PATH_MAX, "%s%s", from, suffixes[i]);
         if (n <= 0 || n >= CI_PATH_MAX)
             return fetch_refuse(report, "FETCH_FROM_MISSING",
-                                "the fetch source path is too long", from);
+                                "The source index path is too long. Use a shorter path.", from);
         struct stat cand;
         if (lstat(out, &cand) == 0 && S_ISREG(cand.st_mode))
             return true;
     }
     return fetch_refuse(report, "FETCH_FROM_MISSING",
-                        "no published index.kv under the fetch source", from);
+                        "No index.kv found here. Use --from to choose a checkout "
+                        "with a built index, its .codeindex folder, or index.kv file.", from);
 }
 
 /* Open the image with the same owner-controlled capability discipline

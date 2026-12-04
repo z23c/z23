@@ -171,15 +171,15 @@ static bool build_roots_match(const char *root,
 {
     uint8_t current_source_root[32], current_dep_root[32];
     if (!ci_source_roots_sha3(root, current_source_root, source_stat_out))
-        LOG_FAIL("codeindex", "source freshness scan failed under %s", root);
+        LOG_FAIL("codeindex", "Cannot check source files in %s. Check that the checkout is readable and retry.", root);
     if (memcmp(built_source_root, current_source_root, 32) != 0)
-        LOG_FAIL("codeindex", "source root changed during memory build under %s",
+        LOG_FAIL("codeindex", "Source files in %s changed while building the index. Retry after edits finish.",
                  root);
     if (!ci_deps_scan_roots(root, NULL, NULL, current_dep_root, dep_stat_out))
-        LOG_FAIL("codeindex", "dependency freshness scan failed under %s", root);
+        LOG_FAIL("codeindex", "Cannot check build dependencies in %s. Check that the checkout and build files are readable and retry.", root);
     if (memcmp(built_dep_root, current_dep_root, 32) != 0)
         LOG_FAIL("codeindex",
-                 "dependency root changed during memory build under %s", root);
+                 "Build dependencies in %s changed while building the index. Retry after the build finishes.", root);
     return true;
 }
 
