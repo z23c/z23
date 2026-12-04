@@ -225,9 +225,9 @@ static enum condition_remedy_result remedy_stage_step_budget_exceeded(void)
 
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "stage '%s' step_us_ewma=%lld exceeds budget_us=%lld "
-             "(observational only — never gates or slows the fold; clears "
-             "the instant this stage's EWMA falls back under budget)",
+             "Sync stage '%s' average step time=%lld us exceeds budget=%lld us. "
+             "Sync continues; this warning clears when timing recovers. "
+             "If it persists, check CPU and disk load.",
              name, (long long)ewma, (long long)budget);
 
     struct blocker_record r;

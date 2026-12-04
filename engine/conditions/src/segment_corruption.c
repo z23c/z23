@@ -125,7 +125,8 @@ static bool detect_segment_corruption(void)
     atomic_store(&g_corrupt_first, (int64_t)first);
     atomic_store(&g_corrupt_count, (int64_t)count);
     LOG_WARN("condition",
-             "[condition:segment_corruption] seg-%u-%u corrupt: %s (%s)",
+             "[condition:segment_corruption] stored block segment seg-%u-%u "
+             "could not be verified: %s (%s). Automatic recovery will be attempted.",
              first, count, cseg_status_str(st), err);
     return true;
 }
@@ -147,13 +148,13 @@ static enum condition_remedy_result remedy_segment_corruption(void)
     if (st != CSEG_OK) {
         LOG_WARN("condition",
                  "[condition:segment_corruption] repair seg-%lld-%lld failed: "
-                 "%s (%s)", (long long)first, (long long)count,
+                 "%s (%s). Check storage access and disk errors before retrying.", (long long)first, (long long)count,
                  cseg_status_str(st), err);
         return COND_REMEDY_FAILED;
     }
     LOG_WARN("condition",
-             "[condition:segment_corruption] unlinked corrupt seg-%lld-%lld; "
-             "reads fall back to blk*.dat, sealer will re-seal",
+             "[condition:segment_corruption] removed damaged segment seg-%lld-%lld; "
+             "the node will read original block files (blk*.dat) while rebuilding the segment",
              (long long)first, (long long)count);
 
     /* Healer seam: if the authoritative on-disk body is also unreadable, the

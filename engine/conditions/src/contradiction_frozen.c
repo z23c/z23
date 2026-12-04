@@ -35,8 +35,9 @@ static enum condition_remedy_result remedy_contradiction_frozen(void)
      * condition "cleared" the instant the contradiction flapped away for
      * an unrelated reason, falsely crediting a no-op remedy. FAILED keeps
      * the attempt counted so it accrues toward operator escalation. */
-    LOG_WARN("condition", "[condition:contradiction_frozen] no auto-repair; "
-             "operator follow-up required");
+    LOG_WARN("condition", "[condition:contradiction_frozen] chain evidence "
+             "sources disagree; automatic repair is paused. Review the "
+             "reported disagreement before choosing a repair.");
     return COND_REMEDY_FAILED;
 }
 
