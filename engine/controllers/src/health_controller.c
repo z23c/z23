@@ -640,7 +640,9 @@ static bool rpc_getsyncwatchdog(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "getsyncwatchdog\n"
-        "\nReturn sync watchdog status including recovery history.\n"
+        "\nCheck whether the node is catching up with the chain and see\n"
+        "which recovery steps it has already tried. For more detail,\n"
+        "run getsyncdiag.\n"
         "\nResult: object with watchdog state, checks_run, recoveries, etc.");
 
     json_set_object(result);
@@ -670,7 +672,10 @@ static bool rpc_getsyncdiag(const struct json_value *params, bool help,
     (void)params;
     RPC_HELP(help, result,
         "getsyncdiag\n"
-        "\nReturn combined sync diagnostics: watchdog, header counters, sync state.\n"
+        "\nSee how the node is catching up with the chain, including its\n"
+        "current sync state, received block headers, and recovery history.\n"
+        "Compare chain_height with best_header_height to see how far the\n"
+        "node still needs to catch up.\n"
         "\nResult: object with watchdog, headers, sync_state, chain_height, "
         "best_header_height.");
 

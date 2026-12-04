@@ -665,10 +665,10 @@ bool rpc_healthcheck(const struct json_value *params, bool help,
 {
     RPC_HELP(help, result,
         "healthcheck ( full|{\"mode\":\"full\"} )\n"
-        "\nReturn bounded node health status for monitoring. The default\n"
-        "path must stay cheap and always return valid JSON before the RPC\n"
-        "watchdog deadline; pass full or {\"mode\":\"full\"} for the detailed\n"
-        "evidence path.\n"
+        "\nCheck the node's health and whether it is serving requests.\n"
+        "The default is a quick summary. For more detail when investigating\n"
+        "a problem, pass full or {\"mode\":\"full\"}. The detailed check\n"
+        "may take longer.\n"
         "\nResult:\n"
         "  { \"schema\":\"zcl.healthcheck.v1\", \"healthy\": true/false,\n"
         "    \"serving\": true/false, \"result_completeness\":\"bounded\", "
