@@ -24,7 +24,7 @@ size_t explorer_view_tx_not_found_rpc(const char *param,
                                       uint8_t *r, size_t max)
 {
     char msg[256];
-    snprintf(msg, sizeof(msg), "TxID: <code>%s</code>", param ? param : "");
+    snprintf(msg, sizeof(msg), "Check the transaction ID and try again. TxID: <code>%s</code>", param ? param : "");
     return explorer_emit_error_page(r, max, 404, "Transaction Not Found", msg);
 }
 
@@ -159,7 +159,8 @@ size_t explorer_view_tx_invalid(uint8_t *r, size_t max)
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<link rel='stylesheet' href='/explorer/style.css'></head><body>"
         EXPLORER_NAV "<h2>Invalid Transaction ID</h2>"
-        "<p>Expected 64 hex characters.</p>" EXPLORER_FOOTER);
+        "<p>Expected 64 hex characters. Copy the complete transaction ID "
+        "(using only 0-9 and a-f) and try again.</p>" EXPLORER_FOOTER);
     if (n <= 0) return 0;
     return (size_t)n >= max ? max - 1 : (size_t)n;
 }
@@ -175,7 +176,8 @@ size_t explorer_view_tx_not_found(const char *safe_param,
         "<link rel='stylesheet' href='/explorer/style.css'></head><body>"
         EXPLORER_NAV "<h2>Transaction Not Found</h2>"
         "<p>TxID: <code>%s</code></p>"
-        "<p style='color:#666'>Not in mempool or tx index.</p>" EXPLORER_FOOTER,
+        "<p style='color:#666'>This node has no record of this transaction in its "
+        "pending transactions or transaction index. Check the transaction ID and try again.</p>" EXPLORER_FOOTER,
         safe_param ? safe_param : "");
     if (n <= 0) return 0;
     return (size_t)n >= max ? max - 1 : (size_t)n;

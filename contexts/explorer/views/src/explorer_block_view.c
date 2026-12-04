@@ -20,7 +20,8 @@
 
 size_t explorer_view_block_not_found_rpc(uint8_t *r, size_t max)
 {
-    return explorer_emit_error_page(r, max, 404, "Block Not Found", "The requested block was not found");
+    return explorer_emit_error_page(r, max, 404, "Block Not Found",
+        "The requested block was not found. Check the block height or hash and try again.");
 }
 
 /* ── Block Not Found (native path) ────────────────────────── */
@@ -29,7 +30,7 @@ size_t explorer_view_block_not_found(const char *safe_param,
                                      uint8_t *r, size_t max)
 {
     char msg[256];
-    snprintf(msg, sizeof(msg), "No block found for: <code>%s</code>", safe_param ? safe_param : "");
+    snprintf(msg, sizeof(msg), "Check the block height or hash and try again. No block found for: <code>%s</code>", safe_param ? safe_param : "");
     return explorer_emit_error_page(r, max, 404, "Block Not Found", msg);
 }
 

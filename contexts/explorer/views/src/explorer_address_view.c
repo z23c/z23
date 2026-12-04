@@ -25,7 +25,7 @@ static size_t explorer_invalid_response(const char *detail, bool address,
         EXPLORER_NAV "<h2>%s</h2><p>%s%s%s</p>" EXPLORER_FOOTER,
         address ? "Invalid Address" : "Invalid Search Query",
         address ? "<code>" : "", detail ? detail : "",
-        address ? "</code> is not a valid ZClassic address." : "");
+        address ? "</code> is not a valid ZClassic address. Copy the complete address and try again." : "");
     if (n <= 0) return 0;
     return (size_t)n >= max ? max - 1 : (size_t)n;
 }
