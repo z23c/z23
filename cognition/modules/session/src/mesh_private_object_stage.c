@@ -142,7 +142,7 @@ static enum mesh_private_object_stage_error stage_read_cancel(
     if (journal_size == base)
         return MESH_PRIVATE_OBJECT_STAGE_OK;
     if (journal_size != base + MESH_PRIVATE_OBJECT_FRAME_CANCEL_BYTES) {
-        LOG_ERROR(STAGE_SUBSYS, "resume journal has a torn cancel record");
+        LOG_ERROR(STAGE_SUBSYS, "The saved transfer cancellation record is incomplete. Start a new transfer in a separate folder instead of resuming this one.");
         return MESH_PRIVATE_OBJECT_STAGE_CORRUPT;
     }
     uint8_t wire[MESH_PRIVATE_OBJECT_FRAME_CANCEL_BYTES];
@@ -154,7 +154,7 @@ static enum mesh_private_object_stage_error stage_read_cancel(
         view.kind != MESH_PRIVATE_OBJECT_FRAME_CANCEL ||
         memcmp(view.body.cancel.transfer_id, stage->transfer_id, 32) != 0) {
         memory_cleanse(wire, sizeof(wire));
-        LOG_ERROR(STAGE_SUBSYS, "resume journal cancel record is invalid");
+        LOG_ERROR(STAGE_SUBSYS, "The saved transfer cancellation record could not be read or verified. Start a new transfer in a separate folder instead of resuming this one.");
         return MESH_PRIVATE_OBJECT_STAGE_CORRUPT;
     }
     stage->cancel = view.body.cancel;

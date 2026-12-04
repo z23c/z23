@@ -471,10 +471,10 @@ static void rx_evaluation_diagnostic(
     enum zcl_retrieval_experiment_error error, size_t task, size_t count)
 {
     if (task < count) {
-        LOG_ERROR("retrieval", "project task=%zu error=%s", task,
+        LOG_ERROR("retrieval", "project task=%zu error=%s. Could not prepare this search evaluation task. Check its search results and evaluation inputs before retrying.", task,
                   rx_evaluation_error(error));
     } else {
-        LOG_ERROR("retrieval", "evaluation error=EVALUATION tasks=%zu", count);
+        LOG_ERROR("retrieval", "evaluation error=EVALUATION tasks=%zu. Could not evaluate the search results. Check the evaluation inputs before retrying.", count);
     }
 }
 
