@@ -600,7 +600,7 @@ static bool lab_exit_policy(struct lab_proc *out)
     if (sigaction(SIGCHLD, NULL, &action) != 0 ||
         action.sa_handler == SIG_IGN || (action.sa_flags & SA_NOCLDWAIT)) {
         snprintf(out->detail, sizeof(out->detail),
-                 "SIGCHLD policy cannot retain child exit status");
+                 "Cannot read the program's exit status with this SIGCHLD policy. Run the lab from a process that retains child exit status.");
         return false;
     }
     return true;

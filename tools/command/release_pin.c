@@ -59,7 +59,7 @@ static bool rp_full(const struct release_pin_set *set,
     if (set->count + set->pair_count < RELEASE_PIN_MAX)
         return false;
     zcl_native_refuse(reply, "TOO_MANY_PINS", "normalize",
-            "the pin set holds at most 256 distinct owner pins", command);
+            "The pin set supports up to 256 distinct owner pins. Remove an unneeded pin from this request or its pin file, then retry.", command);
     return true;
 }
 

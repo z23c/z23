@@ -172,13 +172,13 @@ static int ba_scratch_open(const struct ba_config *cfg, struct ba_scratch *sc)
         snprintf(sc->dir, sizeof(sc->dir), "%s/job.XXXXXX", pool) >=
             (int)sizeof(sc->dir) ||
         !mkdtemp(sc->dir)) {
-        (void)fprintf(stderr, "devbuild: cannot create scratch under %s: %s\n",
+        (void)fprintf(stderr, "devbuild: cannot create a temporary build directory under %s: %s. Check available space and directory permissions, then retry.\n",
                       cfg->scratch_root, strerror(errno));
         return BA_EXIT_SCRATCH;
     }
     sc->fd = open(sc->dir, O_RDONLY | O_DIRECTORY);
     if (sc->fd < 0 || flock(sc->fd, LOCK_EX) != 0) {
-        (void)fprintf(stderr, "devbuild: cannot lock scratch %s: %s\n",
+        (void)fprintf(stderr, "devbuild: cannot lock the temporary build directory %s: %s. Check directory access and filesystem lock support, then retry.\n",
                       sc->dir, strerror(errno));
         return BA_EXIT_SCRATCH;
     }
