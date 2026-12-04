@@ -214,7 +214,8 @@ struct zcl_result beta6_bs_chunk_request_decode(struct byte_stream *in,
     memset(out, 0, sizeof(*out));
     if (!stream_read_u32_le(in, &out->file_index) ||
         !stream_read_u64_le(in, &out->offset) || !stream_read_u32_le(in, &out->length))
-        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "beta6 chunk request is truncated");
+        return ZCL_ERR(BETA6_BS_ERR_REFUSED,
+                       "The snapshot download request is incomplete. Send the full request again.");
     return ZCL_OK;
 }
 

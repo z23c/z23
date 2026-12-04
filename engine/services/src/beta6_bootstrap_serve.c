@@ -333,11 +333,14 @@ struct zcl_result beta6_bs_read_chunk(const struct beta6_bs_chunk_request *reque
     if (!armed.ok)
         return armed;
     if (request->length == 0 || request->length > BETA6_BS_CHUNK_SIZE)
-        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "invalid beta6 bootstrap chunk length %u",
+        return ZCL_ERR(BETA6_BS_ERR_REFUSED,
+                       "The snapshot download request asks for an unsupported chunk size (%u bytes). "
+                       "Use a nonzero size within the snapshot manifest's chunk limit.",
                        (unsigned)request->length);
     if (request->file_index >= g_manifest.file_count)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
-                       "beta6 bootstrap chunk file index %u out of range (%zu served)",
+                       "Snapshot file %u is out of range; only %zu files are shared. "
+                       "Refresh the snapshot manifest and retry with a listed file.",
                        (unsigned)request->file_index, g_manifest.file_count);
     struct zcl_result safe =
         beta6_bs_check_data_path(g_manifest.files[request->file_index].path);

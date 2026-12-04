@@ -219,13 +219,13 @@ struct zcl_result beta6_bs_quota_check(const char *key, bool whitelisted,
     UNLOCK(g_quota_lock);
     if (verdict == BETA6_BS_ERR_QUOTA_STOPPED)
         return ZCL_ERR(BETA6_BS_ERR_QUOTA_STOPPED,
-                       "beta6 bucket %s is over the daily serve cap and throttling "
-                       "is off",
+                       "Snapshot sharing for network group %s has reached its daily "
+                       "limit. Try again when the 24-hour sharing window resets.",
                        key);
     if (verdict == BETA6_BS_ERR_QUOTA_SPACING)
         return ZCL_ERR(BETA6_BS_ERR_QUOTA_SPACING,
-                       "beta6 bucket %s is over the daily serve cap; throttled until "
-                       "the next spacing gap",
+                       "Snapshot sharing for network group %s has reached its daily "
+                       "limit and is continuing at a slower rate. Wait briefly, then retry.",
                        key);
     return ZCL_OK;
 }
