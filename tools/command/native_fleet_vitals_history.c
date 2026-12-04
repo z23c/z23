@@ -190,7 +190,7 @@ void zcl_native_handle_fleet_vitals_history(
     char dir[512];
     if (!datadir || datadir[0] != '/' ||
         (size_t)snprintf(dir, sizeof dir, "%s/fleet_ledger", datadir) >= sizeof dir) {
-        history_refuse(reply, "HISTORY_DATADIR", "an absolute bounded datadir is required");
+        history_refuse(reply, "HISTORY_DATADIR", "The data directory path is missing, relative or too long. Use a shorter absolute path for datadir.");
         return;
     }
     struct vcs_zcode_dht_delegation delegation;

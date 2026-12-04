@@ -118,7 +118,7 @@ static bool obj_pair_state_dir(const struct zcl_objectives_options *options, cha
 static void obj_pair_unmeasured(struct zcl_objective_value *v, const char *what, const char *dir)
 {
     v->measured = false;
-    (void)snprintf(v->reason, sizeof(v->reason), "%s: %s", what, dir[0] ? dir : "(no state directory)");
+    (void)snprintf(v->reason, sizeof(v->reason), "%s: %s", what, dir[0] ? dir : "(no state directory; check HOME and the pairing store path)");
 }
 
 struct zcl_objective_value zcl_objectives_device_pair_ttl_h(const struct zcl_objectives_options *options)

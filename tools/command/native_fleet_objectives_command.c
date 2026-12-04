@@ -68,7 +68,7 @@ static bool obj_push_next(struct json_value *data, const struct json_value *rows
     ok = zcl_objectives_next(rows, &next) && json_push_kv(data, "next", &next);
     if (!ok)
         LOG_ERROR("fleet.objectives",
-                  "cannot attach next to the reply (%zu rows)",
+                  "Could not include the next objective in the reply (%zu rows). Retry the command.",
                   rows->num_children);
     json_free(&next);
     return ok;
