@@ -18,6 +18,10 @@ enum { PSP_LINE = 8192, PSP_STMT = 65536, PSP_STAGE = 8192,
        PSP_ROWS = 1024, PSP_ROW = 512, PSP_VAL = 32 };
 
 int psp_main(FILE *out, FILE *err);
+int psp_cpy(char *dst, size_t cap, const char *src);
+int psp_parse_count(const char *s, int *out);
+int psp_add_count(int *sum, int count);
+int psp_next_tok(const char **pp, char *tok, size_t cap);
 int psp_git_ls_sh_with(pid_t (*spawn)(void));
 int psp_err2(const char *what, const char *arg, long n);
 int psp_each_line(const char *path, int (*cb)(void *, const char *, size_t),

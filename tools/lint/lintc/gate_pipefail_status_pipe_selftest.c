@@ -285,27 +285,110 @@ static int psps_baseline_cases(const char *root)
     return bad;
 }
 
+static int psps_bounds_copy(void)
+{
+    char tiny[4];
+    char big[80];
+    int bad = 0;
+    memset(tiny, 'Q', sizeof tiny);
+    memset(big, 'A', sizeof big - 1);
+    big[sizeof big - 1] = '\0';
+    bad |= psp_cpy(NULL, 4, "ab") == 2 ? 0 : 1;
+    bad |= (psp_cpy(tiny, 0, "ab") == 2 && tiny[0] == 'Q') ? 0 : 1;
+    bad |= (psp_cpy(tiny, sizeof tiny, NULL) == 2 && tiny[0] == 'Q') ? 0 : 1;
+    bad |= (psp_cpy(tiny, sizeof tiny, big) == 2 && tiny[0] == 'Q') ? 0 : 1;
+    bad |= (psp_cpy(tiny, sizeof tiny, "ab") == 0 && strcmp(tiny, "ab") == 0)
+           ? 0 : 1;
+    return bad;
+}
+
+static int psps_count_reject(void)
+{
+    int n = 7;
+    int bad = 0;
+    bad |= (psp_parse_count(NULL, &n) == 2 && psp_parse_count("", &n) == 2
+            && psp_parse_count("-1", &n) == 2 && n == 7) ? 0 : 1;
+    bad |= (psp_parse_count("12x", &n) == 2
+            && psp_parse_count("999999999999999999999", &n) == 2
+            && n == 7) ? 0 : 1;
+    bad |= psp_parse_count("2147483648", &n) == 2 ? 0 : 1;
+    return bad;
+}
+
+static int psps_count_accept(void)
+{
+    int n = 1;
+    int sum = 2000000000;
+    int bad = 0;
+    bad |= (psp_parse_count("0", &n) == 0 && n == 0) ? 0 : 1;
+    bad |= (psp_parse_count("00042", &n) == 0 && n == 42) ? 0 : 1;
+    bad |= (psp_parse_count("2147483647", &n) == 0 && n == 2147483647) ? 0 : 1;
+    bad |= (psp_add_count(&sum, 2000000000) == 2 && sum == 2000000000) ? 0 : 1;
+    bad |= (psp_add_count(&sum, 1) == 0 && sum == 2000000001) ? 0 : 1;
+    return bad;
+}
+
+static int psps_bounds_tok(void)
+{
+    char tok[8];
+    const char *p = "abcdefgHIJ rest";
+    int bad = 0;
+    memset(tok, 'Q', sizeof tok);
+    bad |= psp_next_tok(NULL, tok, sizeof tok) == 2 ? 0 : 1;
+    bad |= (psp_next_tok(&p, tok, sizeof tok) == 2 && tok[0] == 'Q') ? 0 : 1;
+    p = "  abc\tdef";
+    bad |= (psp_next_tok(&p, tok, sizeof tok) == 1 && strcmp(tok, "abc") == 0)
+           ? 0 : 1;
+    bad |= (psp_next_tok(&p, tok, sizeof tok) == 1 && strcmp(tok, "def") == 0)
+           ? 0 : 1;
+    bad |= psp_next_tok(&p, tok, sizeof tok) == 0 ? 0 : 1;
+    bad |= psp_next_tok(&p, tok, 0) == 2 ? 0 : 1;
+    return bad;
+}
+
+static int psps_bounds(void)
+{
+    int bad = psps_bounds_copy();
+    bad |= psps_count_reject();
+    bad |= psps_count_accept();
+    bad |= psps_bounds_tok();
+    if (bad)
+        fprintf(stderr, PSPS_GATE " selftest: bounds failed\n");
+    return bad ? 1 : 0;
+}
+
+static int psps_open_scratch(char *root, char *empty, char *stale)
+{
+    const char *td = env_or("TMPDIR", "/tmp");
+    if (ovf(snprintf(root, PSPS_PATH, "%s/z23-lint-pipefail.XXXXXX", td),
+             PSPS_PATH))
+        return 2;
+    if (!mkdtemp(root))
+        return die("z23-lint: mkdtemp failed for selftest scratch\n", "");
+    if (ovf(snprintf(empty, PSPS_PATH, "%s/empty_baseline.txt", root),
+             PSPS_PATH))
+        return 2;
+    if (ovf(snprintf(stale, PSPS_PATH, "%s/stale_baseline.txt", root),
+             PSPS_PATH))
+        return 2;
+    if (csr_write(empty, "") || csr_write(stale, ""))
+        return die("z23-lint: cannot create selftest baselines\n", "");
+    return 0;
+}
+
 int check_pipefail_status_pipe_selftest(void)
 {
-    int rc = psps_guards();
+    int rc = psps_bounds();
+    if (rc)
+        return rc;
+    rc = psps_guards();
     if (rc)
         return rc;
     psps_build();
     char root[PSPS_PATH], empty[PSPS_PATH], stale[PSPS_PATH];
-    const char *td = env_or("TMPDIR", "/tmp");
-    if (ovf(snprintf(root, sizeof root, "%s/z23-lint-pipefail.XXXXXX", td),
-             sizeof root))
-        return 2;
-    if (!mkdtemp(root))
-        return die("z23-lint: mkdtemp failed for selftest scratch\n", "");
-    if (ovf(snprintf(empty, sizeof empty, "%s/empty_baseline.txt", root),
-             sizeof empty))
-        return 2;
-    if (ovf(snprintf(stale, sizeof stale, "%s/stale_baseline.txt", root),
-             sizeof stale))
-        return 2;
-    if (csr_write(empty, "") || csr_write(stale, ""))
-        return die("z23-lint: cannot create selftest baselines\n", "");
+    rc = psps_open_scratch(root, empty, stale);
+    if (rc)
+        return rc;
     int bad = 0;
     for (size_t i = 0; i < sizeof k_psps_cases / sizeof k_psps_cases[0];
          i++) {

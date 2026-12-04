@@ -377,8 +377,68 @@ static int bo_st_close_err(void)
     return 0;
 }
 
+static int bo_st_pathspec(void)
+{
+    char out[160], tiny[4];
+    char roots[1][RS_PATH];
+    int bad = 0;
+    memset(tiny, 'Q', sizeof tiny);
+    memset(roots, 0, sizeof roots);
+    memcpy(roots[0], "engine", 7);
+    bad |= bo_pathspec_msg(NULL, 0, NULL, 8) == 2 ? 0 : 1;
+    bad |= (bo_pathspec_msg(NULL, 0, tiny, 0) == 2 && tiny[0] == 'Q') ? 0 : 1;
+    bad |= bo_pathspec_msg(NULL, 0, out, sizeof out) == 0 ? 0 : 1;
+    bad |= strstr(out, ":!:platform/modules/base/*") ? 0 : 1;
+    bad |= bo_pathspec_msg(roots, 1, out, sizeof out) == 0 ? 0 : 1;
+    bad |= (strstr(out, "engine/*.c") && strstr(out, "engine/*.h")) ? 0 : 1;
+    bad |= bo_pathspec_msg(roots, 1, tiny, sizeof tiny) == 2 ? 0 : 1;
+    return bad;
+}
+
+static int bo_st_split_len(void)
+{
+    char split[2][RS_PATH];
+    char longtok[RS_PATH + 2];
+    int n = -1;
+    int bad = 0;
+    memset(longtok, 'b', RS_PATH);
+    longtok[RS_PATH] = '\0';
+    bad |= bo_split_ws(longtok, split, 2, &n) == 2 ? 0 : 1;
+    longtok[RS_PATH - 1] = '\0';
+    bad |= (bo_split_ws(longtok, split, 2, &n) == 0 && n == 1
+            && strcmp(split[0], longtok) == 0) ? 0 : 1;
+    return bad;
+}
+
+static int bo_st_split(void)
+{
+    char split[4][RS_PATH];
+    int n = -1;
+    int bad = 0;
+    bad |= bo_split_ws(NULL, split, 4, &n) == 2 ? 0 : 1;
+    bad |= (bo_split_ws("  engine\ttools ", split, 4, &n) == 0 && n == 2
+            && strcmp(split[0], "engine") == 0
+            && strcmp(split[1], "tools") == 0) ? 0 : 1;
+    bad |= bo_split_ws("engine", NULL, 4, &n) == 2 ? 0 : 1;
+    bad |= bo_split_ws("engine", split, 4, NULL) == 2 ? 0 : 1;
+    bad |= bo_split_ws("engine", split, -1, &n) == 2 ? 0 : 1;
+    bad |= bo_st_split_len() == 0 ? 0 : 1;
+    return bad;
+}
+
+static int bo_st_bounds(void)
+{
+    int bad = bo_st_pathspec();
+    bad |= bo_st_split();
+    if (bad)
+        fprintf(stderr, "byte-order bounds selftest failed\n");
+    return bad ? 1 : 0;
+}
+
 int check_byte_order_codec_single_selftest(void)
 {
+    if (bo_st_bounds())
+        return 1;
     char td[4096];
     if (bo_st_scratch_base(td, sizeof td))
         return 2;

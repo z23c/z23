@@ -20,6 +20,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,12 +40,24 @@ static int cic_digits(const char *s)
     return 1;
 }
 
-static unsigned long cic_u32(const char *s)
+/* 1 and *out set when s is a full unsigned long. Rejects a NULL, an empty
+ * string, trailing junk, and a value that would wrap. */
+static int cic_u32(const char *s, unsigned long *out)
 {
     unsigned long v = 0;
-    for (; *s; s++)
-        v = v * 10UL + (unsigned long)(*s - '0');
-    return v;
+    if (!s || !out || !s[0])
+        return 0;
+    for (; *s; s++) {
+        unsigned long d;
+        if (*s < '0' || *s > '9')
+            return 0;
+        d = (unsigned long)(*s - '0');
+        if (v > (ULONG_MAX - d) / 10UL)
+            return 0;
+        v = v * 10UL + d;
+    }
+    *out = v;
+    return 1;
 }
 
 static int cic_prefix_sed(const char *output)
@@ -71,89 +84,133 @@ static int cic_prefix_log(const char *buf)
     return cic_prefix_sed(buf);
 }
 
-static void cic_take_az(const char *buf, const char *key, char *out, size_t cap)
+/* 0 after writing a token that fits. 2 on NULL, a zero cap, or a token that
+ * would not fit with its NUL — never a wrapped cap-1 and never a cut token. */
+static int cic_take_az(const char *buf, const char *key, char *out, size_t cap)
 {
+    size_t klen;
+    const char *p;
+    if (!out || cap == 0 || !buf || !key)
+        return 2;
     out[0] = '\0';
-    size_t klen = strlen(key);
-    for (const char *p = buf; (p = strstr(p, key)) != NULL; ) {
-        p += klen;
+    klen = strlen(key);
+    for (p = buf; (p = strstr(p, key)) != NULL; ) {
         size_t n = 0;
+        p += klen;
         while (p[n] >= 'A' && p[n] <= 'Z')
             n++;
         if (p[n] != '"')
             continue;
         if (n >= cap)
-            n = cap - 1;
+            return 2;
         memcpy(out, p, n);
         out[n] = '\0';
-        return;
+        return 0;
     }
+    return 0;
 }
 
-static void cic_take_num(const char *buf, const char *key, char *out, size_t cap)
+static int cic_num_end(char c)
 {
+    return c == '\0' || strchr(",}] \t\r\n", c) != NULL;
+}
+
+static int cic_take_num(const char *buf, const char *key, char *out, size_t cap)
+{
+    size_t klen;
+    const char *p;
+    if (!out || cap == 0 || !buf || !key)
+        return 2;
     out[0] = '\0';
-    size_t klen = strlen(key);
-    for (const char *p = buf; (p = strstr(p, key)) != NULL; ) {
+    klen = strlen(key);
+    for (p = buf; (p = strstr(p, key)) != NULL; ) {
+        size_t n = 0;
         p += klen;
         if (*p < '0' || *p > '9')
             continue;
-        size_t n = 0;
         while (p[n] >= '0' && p[n] <= '9')
             n++;
+        if (!cic_num_end(p[n]))
+            return 2;
         if (n >= cap)
-            n = cap - 1;
+            return 2;
         memcpy(out, p, n);
         out[n] = '\0';
-        return;
+        return 0;
     }
+    return 0;
 }
 
-static void cic_take_q(const char *buf, const char *key, char *out, size_t cap)
+static int cic_take_q(const char *buf, const char *key, char *out, size_t cap)
 {
+    const char *p;
+    size_t klen, n = 0;
+    if (!out || cap == 0 || !buf || !key)
+        return 2;
     out[0] = '\0';
-    size_t klen = strlen(key);
-    const char *p = strstr(buf, key);
+    klen = strlen(key);
+    p = strstr(buf, key);
     if (!p)
-        return;
+        return 0;
     p += klen;
-    size_t n = 0;
     while (p[n] && p[n] != '"')
         n++;
     if (n >= cap)
-        n = cap - 1;
+        return 2;
     memcpy(out, p, n);
     out[n] = '\0';
+    return 0;
+}
+
+static int cic_ceiling_token(const char *p, char *out, size_t cap)
+{
+    size_t i = 0;
+    while (p[i] && !isspace((unsigned char)p[i]))
+        i++;
+    if (i >= cap)
+        return die("z23-lint: derived buffer overflow\n", "");
+    memcpy(out, p, i);
+    out[i] = '\0';
+    return 0;
 }
 
 static int cic_ceiling(const char *path, char *out, size_t cap)
 {
-    out[0] = '\0';
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
+    FILE *f;
     char *line = NULL;
     size_t lcap = 0;
-    ssize_t n;
+    ssize_t nread;
     int rc = 0;
-    while ((n = getline(&line, &lcap, f)) >= 0) {
+    if (!out || cap == 0 || !path)
+        return 2;
+    out[0] = '\0';
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    while ((nread = getline(&line, &lcap, f)) >= 0) {
+        char *p;
+        (void)nread;
         if (line[0] == '#')
             continue;
-        char *p = line;
+        p = line;
         while (*p && isspace((unsigned char)*p))
             p++;
         if (*p == '\0')
             continue;
-        size_t i = 0;
-        while (p[i] && !isspace((unsigned char)p[i]))
-            i++;
-        if (i >= cap)
-            i = cap - 1;
-        memcpy(out, p, i);
-        out[i] = '\0';
+        rc = cic_ceiling_token(p, out, cap);
         break;
     }
     return fin(f, line, path, rc);
+}
+
+/* 1 when ceiling is digits that fit in unsigned long. A value that would
+ * wrap is the same fatal as a non-numeric baseline. */
+static int cic_ceiling_ok(const char *ceiling)
+{
+    unsigned long n = 0;
+    if (!cic_digits(ceiling) || !cic_u32(ceiling, &n))
+        return 0;
+    return 1;
 }
 
 static int cic_cov_require(const char *bin, const char *baseline,
@@ -176,7 +233,7 @@ static int cic_cov_require(const char *bin, const char *baseline,
     }
     if (cic_ceiling(baseline, ceiling, ceil_cap))
         return 2;
-    if (!cic_digits(ceiling)) {
+    if (!cic_ceiling_ok(ceiling)) {
         if (fputs("check-codeindex-coverage: FATAL — baseline must contain one nonnegative integer\n",
                   stderr) < 0)
             return die("z23-lint: write failed\n", "");
@@ -215,40 +272,65 @@ static int cic_cov_collect(char *cmd, size_t cmd_cap, char *ceiling,
     return 0;
 }
 
+/* 2 when the coverage reply cannot be read as counts that fit. A token
+ * longer than its buffer is a hard error, never a cut number. */
+static int cic_cov_counts(const char *captured, const char *ceiling,
+                          char *verdict, size_t vcap, char *missing,
+                          size_t mcap, char *summary, size_t scap,
+                          unsigned long *miss_n, unsigned long *ceil_n)
+{
+    int bad;
+    if (!miss_n || !ceil_n)
+        return 2;
+    bad = cic_take_az(captured, "\"verdict\":\"", verdict, vcap)
+        || cic_take_num(captured, "\"missing_files\":", missing, mcap)
+        || cic_take_q(captured, "\"summary\":\"", summary, scap)
+        || !cic_digits(missing)
+        || !cic_u32(missing, miss_n)
+        || !cic_u32(ceiling, ceil_n);
+    return bad ? 2 : 0;
+}
+
+static int cic_cov_note(const char *captured, const char *banner, int fail)
+{
+    if (fputs(banner, stderr) < 0)
+        return die("z23-lint: write failed\n", "");
+    int rc = cic_prefix_sed(captured);
+    return rc ? rc : fail;
+}
+
+static int cic_cov_over(const char *captured, const char *summary,
+                        const char *ceiling)
+{
+    if (fprintf(stderr,
+                "check-codeindex-coverage: FAIL — %s; shrink-only ceiling=%s\n",
+                summary, ceiling) < 0)
+        return die("z23-lint: write failed\n", "");
+    int rc = cic_prefix_sed(captured);
+    return rc ? rc : 1;
+}
+
 static int cic_cov_check(const char *cmd, char *captured, size_t cap,
                          const char *ceiling, char *summary, size_t summary_cap)
 {
     int code = 0;
     int rc = capture_cmd(cmd, captured, cap, &code);
+    char verdict[32], missing[32];
+    unsigned long miss_n = 0, ceil_n = 0;
     if (rc)
         return rc;
-    if (code != 0) {
-        if (fputs("check-codeindex-coverage: FATAL — code coverage could not measure the tree\n",
-                  stderr) < 0)
-            return die("z23-lint: write failed\n", "");
-        rc = cic_prefix_sed(captured);
-        return rc ? rc : 2;
-    }
-    char verdict[32], missing[32];
-    cic_take_az(captured, "\"verdict\":\"", verdict, sizeof verdict);
-    cic_take_num(captured, "\"missing_files\":", missing, sizeof missing);
-    cic_take_q(captured, "\"summary\":\"", summary, summary_cap);
-    if (!cic_digits(missing)) {
-        if (fputs("check-codeindex-coverage: FATAL — malformed code coverage reply\n",
-                  stderr) < 0)
-            return die("z23-lint: write failed\n", "");
-        rc = cic_prefix_sed(captured);
-        return rc ? rc : 2;
-    }
-    unsigned long miss_n = cic_u32(missing), ceil_n = cic_u32(ceiling);
-    if (miss_n > ceil_n) {
-        if (fprintf(stderr,
-                    "check-codeindex-coverage: FAIL — %s; shrink-only ceiling=%s\n",
-                    summary, ceiling) < 0)
-            return die("z23-lint: write failed\n", "");
-        rc = cic_prefix_sed(captured);
-        return rc ? rc : 1;
-    }
+    if (code != 0)
+        return cic_cov_note(captured,
+            "check-codeindex-coverage: FATAL — code coverage could not measure the tree\n",
+            2);
+    if (cic_cov_counts(captured, ceiling, verdict, sizeof verdict,
+                       missing, sizeof missing, summary, summary_cap,
+                       &miss_n, &ceil_n))
+        return cic_cov_note(captured,
+            "check-codeindex-coverage: FATAL — malformed code coverage reply\n",
+            2);
+    if (miss_n > ceil_n)
+        return cic_cov_over(captured, summary, ceiling);
     if (strcmp(verdict, "GREEN") != 0 && miss_n == 0) {
         if (fputs("check-codeindex-coverage: FATAL — zero misses did not earn GREEN\n",
                   stderr) < 0)
@@ -429,8 +511,116 @@ static int cic_st_restore_green(struct cic_st *st)
     return 0;
 }
 
+static int cic_bounds_u32_bad(void)
+{
+    unsigned long v = 1;
+    char over[48];
+    int bad = 0;
+    if (snprintf(over, sizeof over, "%lu9", ULONG_MAX) < 0)
+        return 1;
+    bad |= (cic_u32(NULL, &v) || cic_u32("", &v) || cic_u32("12a", &v)
+            || cic_u32("-3", &v) || v != 1) ? 1 : 0;
+    bad |= cic_u32(over, &v) ? 1 : 0;
+    return bad;
+}
+
+static int cic_bounds_u32_ok(void)
+{
+    unsigned long v = 9;
+    char maxs[32];
+    int bad = 0;
+    if (snprintf(maxs, sizeof maxs, "%lu", ULONG_MAX) < 0)
+        return 1;
+    bad |= (cic_u32("0", &v) && v == 0) ? 0 : 1;
+    bad |= (cic_u32("00042", &v) && v == 42UL) ? 0 : 1;
+    bad |= (cic_u32(maxs, &v) && v == ULONG_MAX) ? 0 : 1;
+    return bad;
+}
+
+static int cic_bounds_take(void)
+{
+    char out[8], tiny[4];
+    const char *huge =
+        "\"missing_files\":123456789012345678901234567890123456789012345678901234567890";
+    const char *okn = "pre \"missing_files\":42 post";
+    const char *az = "\"verdict\":\"GREEN\"";
+    const char *q = "\"summary\":\"hello\"";
+    int bad = 0;
+    memset(out, 'Q', sizeof out);
+    memset(tiny, 'Q', sizeof tiny);
+    bad |= cic_take_num(huge, "\"missing_files\":", NULL, 8) == 2 ? 0 : 1;
+    bad |= (cic_take_num(huge, "\"missing_files\":", out, 0) == 2
+            && out[0] == 'Q') ? 0 : 1;
+    bad |= cic_take_num(huge, "\"missing_files\":", tiny, sizeof tiny) == 2
+           ? 0 : 1;
+    bad |= (cic_take_num(okn, "\"missing_files\":", out, sizeof out) == 0
+            && strcmp(out, "42") == 0) ? 0 : 1;
+    bad |= (cic_take_az(az, "\"verdict\":\"", out, sizeof out) == 0
+            && strcmp(out, "GREEN") == 0) ? 0 : 1;
+    bad |= (cic_take_q(q, "\"summary\":\"", out, sizeof out) == 0
+            && strcmp(out, "hello") == 0) ? 0 : 1;
+    bad |= cic_take_q(q, "\"summary\":\"", tiny, sizeof tiny) == 2 ? 0 : 1;
+    return bad;
+}
+
+static int cic_bounds_num_suffix(void)
+{
+    char out[8];
+    int bad = 0;
+    bad |= cic_take_num("\"missing_files\":0junk", "\"missing_files\":",
+                        out, sizeof out) == 2 ? 0 : 1;
+    bad |= cic_take_num("\"missing_files\":0e100", "\"missing_files\":",
+                        out, sizeof out) == 2 ? 0 : 1;
+    bad |= (cic_take_num("\"missing_files\":42}", "\"missing_files\":",
+                         out, sizeof out) == 0 && strcmp(out, "42") == 0)
+           ? 0 : 1;
+    return bad;
+}
+
+static int cic_bounds_ceiling(void)
+{
+    char out[8];
+    char path[4096];
+    const char *tok = "123456789012345678901234567890\n";
+    const char *td = env_or("TMPDIR", "test-tmp");
+    int fd, bad = 0;
+    if (ovf(snprintf(path, sizeof path, "%s/z23-cic-ceil-XXXXXX", td),
+            sizeof path))
+        return 1;
+    memset(out, 'Q', sizeof out);
+    bad |= cic_ceiling(NULL, out, sizeof out) == 2 ? 0 : 1;
+    bad |= (cic_ceiling("/no/such/z23-cic-baseline", out, 0) == 2
+            && out[0] == 'Q') ? 0 : 1;
+    fd = mkstemp(path);
+    if (fd < 0)
+        return 1;
+    if (write(fd, tok, strlen(tok)) != (ssize_t)strlen(tok)) {
+        close(fd);
+        unlink(path);
+        return 1;
+    }
+    close(fd);
+    bad |= cic_ceiling(path, out, 4) == 2 ? 0 : 1;
+    unlink(path);
+    return bad;
+}
+
+static int cic_bounds_selftest(void)
+{
+    int bad = cic_bounds_u32_bad();
+    bad |= cic_bounds_u32_ok();
+    bad |= cic_bounds_take();
+    bad |= cic_bounds_num_suffix();
+    bad |= cic_bounds_ceiling();
+    if (bad)
+        fprintf(stderr, "check-codeindex-coverage: bounds selftest failed\n");
+    return bad ? 1 : 0;
+}
+
 int check_codeindex_coverage_selftest(void)
 {
+    if (cic_bounds_selftest())
+        return 1;
     static char logb[256 * 1024];
     struct cic_st st;
     memset(&st, 0, sizeof st);
@@ -717,6 +907,8 @@ static int gp_st_pat(const char *fmt, const char *name, const char *line,
 
 int check_group_purpose_selftest(void)
 {
+    if (cic_bounds_selftest())
+        return 1;
     static const char k_fix[] =
         "prefix \"nope\"\n"
         "static const char *const k_product_contexts[] = {\n"

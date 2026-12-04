@@ -105,8 +105,18 @@ int bo_default_roots(char out[][RS_PATH], int max, int *n)
     return 0;
 }
 
+static int bo_split_args_ok(const char *s, const void *out, int max,
+                            const int *n)
+{
+    if (!s || !out || !n || max < 0)
+        return 0;
+    return 1;
+}
+
 int bo_split_ws(const char *s, char out[][RS_PATH], int max, int *n)
 {
+    if (!bo_split_args_ok(s, out, max, n))
+        return die("z23-lint: byte-order-codec root set overflow\n", "");
     *n = 0;
     const char *p = s;
     while (*p) {
@@ -436,23 +446,34 @@ int bo_find_hits(const struct bo_pathset *scan, const struct bo_regexes *r,
  * UNPROVEN "could not run" message names the same pathspec set the shell
  * gate printed, when the native index reader fails (e.g. no .git at all,
  * as in a git-archive sandbox). */
+static int bo_ps_fit(char *out, size_t cap, size_t *used, int n)
+{
+    (void)out;
+    if (n < 0 || *used >= cap || (size_t)n >= cap - *used)
+        return die("z23-lint: byte-order-codec pathspec overflow\n", "");
+    *used += (size_t)n;
+    return 0;
+}
+
 int bo_pathspec_msg(const char roots[][RS_PATH], int nroots, char *out,
                     size_t cap)
 {
     size_t used = 0;
+    if (!out || cap == 0 || nroots < 0)
+        return die("z23-lint: byte-order-codec pathspec overflow\n", "");
+    if (nroots > 0 && !roots)
+        return die("z23-lint: byte-order-codec pathspec overflow\n", "");
     out[0] = '\0';
     for (int i = 0; i < nroots; i++) {
         int n = snprintf(out + used, cap - used, "%s%s/*.c %s/*.h",
                          i ? " " : "", roots[i], roots[i]);
-        if (n < 0 || used + (size_t)n >= cap)
-            return die("z23-lint: byte-order-codec pathspec overflow\n", "");
-        used += (size_t)n;
+        if (bo_ps_fit(out, cap, &used, n))
+            return 2;
     }
     for (int i = 0; i < BO_NEXCL; i++) {
         int n = snprintf(out + used, cap - used, " :!:%s*", k_bo_excl[i]);
-        if (n < 0 || used + (size_t)n >= cap)
-            return die("z23-lint: byte-order-codec pathspec overflow\n", "");
-        used += (size_t)n;
+        if (bo_ps_fit(out, cap, &used, n))
+            return 2;
     }
     return 0;
 }

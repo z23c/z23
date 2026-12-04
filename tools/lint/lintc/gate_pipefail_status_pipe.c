@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <glob.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -43,43 +44,133 @@ static int psp_nrows;
 static char psp_bpath[PSP_BASE][PSP_PATH], psp_bval[PSP_BASE][PSP_VAL];
 static int psp_bn;
 
-/* Bounded copy; an over-long value is a hard error (ovf), never truncated. */
-static void psp_cpy(char *dst, size_t cap, const char *src)
+/* Bounded copy. NULL, a zero cap, or a source that does not fit with its
+ * NUL is a hard error. The destination is left untouched. */
+int psp_cpy(char *dst, size_t cap, const char *src)
 {
-    size_t n = strlen(src);
-    ovf(n >= cap ? (int)cap : (int)n, cap);
+    size_t n;
+    if (!dst || !src || cap == 0)
+        return 2;
+    n = strlen(src);
+    if (n >= cap)
+        return die("z23-lint: derived buffer overflow\n", "");
     memcpy(dst, src, n + 1);
+    return 0;
+}
+
+/* 0 and *out set when s is a nonnegative int. Rejects a sign, junk, and a
+ * value that does not fit in int (atoi of that value is undefined). */
+int psp_parse_count(const char *s, int *out)
+{
+    long v = 0;
+    if (!s || !out || !*s)
+        return 2;
+    for (; *s; s++) {
+        int d;
+        if (*s < '0' || *s > '9')
+            return 2;
+        d = *s - '0';
+        if (v > (LONG_MAX - d) / 10)
+            return 2;
+        v = v * 10 + d;
+    }
+    if (v > INT_MAX)
+        return 2;
+    *out = (int)v;
+    return 0;
+}
+
+/* Add a nonnegative count into a running int sum, or return 2 on overflow. */
+int psp_add_count(int *sum, int count)
+{
+    if (!sum || count < 0 || *sum < 0 || *sum > INT_MAX - count)
+        return 2;
+    *sum += count;
+    return 0;
+}
+
+/* Next whitespace-separated token. 0 = end, 1 = token written, 2 = the
+ * token does not fit (caller state and tok are left unchanged). */
+int psp_next_tok(const char **pp, char *tok, size_t cap)
+{
+    const char *p, *start;
+    size_t n;
+    if (!pp || !*pp || !tok || cap == 0)
+        return 2;
+    p = *pp;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (!*p) {
+        *pp = p;
+        tok[0] = '\0';
+        return 0;
+    }
+    start = p;
+    while (*p && *p != ' ' && *p != '\t')
+        p++;
+    n = (size_t)(p - start);
+    if (n >= cap)
+        return 2;
+    memcpy(tok, start, n);
+    tok[n] = '\0';
+    *pp = p;
+    return 1;
 }
 
 /* ── scan-set collection ─────────────────────────────────────────────── */
-static void psp_add_file(const char *p)
+static int psp_add_file(const char *p)
 {
-    ovf(psp_nfiles, PSP_FILES);
-    psp_cpy(psp_files[psp_nfiles], PSP_PATH, p);
+    if (psp_nfiles < 0 || psp_nfiles >= PSP_FILES)
+        return die("z23-lint: derived buffer overflow\n", "");
+    if (psp_cpy(psp_files[psp_nfiles], PSP_PATH, p))
+        return 2;
     psp_nfiles++;
+    return 0;
 }
 
-static void psp_glob_env(const char *spec)
+static int psp_glob_one(const char *tok)
+{
+    glob_t g;
+    int gr;
+    size_t i;
+    memset(&g, 0, sizeof g);
+    gr = glob(tok, 0, NULL, &g);
+    if (gr != 0) {
+        globfree(&g);
+        return gr == GLOB_NOMATCH ? 0 : 2;
+    }
+    for (i = 0; i < g.gl_pathc; i++) {
+        if (psp_add_file(g.gl_pathv[i])) {
+            globfree(&g);
+            return 2;
+        }
+    }
+    globfree(&g);
+    return 0;
+}
+
+static int psp_glob_env(const char *spec)
 {
     char tok[PSP_PATH];
-    size_t o = 0;
-    const char *p = spec;
-    while (*p) {
-        while (*p == ' ' || *p == '\t')
-            p++;
-        if (!*p)
-            break;
-        o = 0;
-        while (*p && *p != ' ' && *p != '\t' && o + 1 < sizeof tok)
-            tok[o++] = *p++;
-        tok[o] = '\0';
-        glob_t g;
-        if (glob(tok, 0, NULL, &g) == 0) {
-            for (size_t i = 0; i < g.gl_pathc && psp_nfiles < PSP_FILES; i++)
-                psp_add_file(g.gl_pathv[i]);
-        }
-        globfree(&g);
+    const char *p;
+    if (!spec)
+        return 2;
+    p = spec;
+    for (;;) {
+        int n = psp_next_tok(&p, tok, sizeof tok);
+        if (n == 0)
+            return 0;
+        if (n != 1 || psp_glob_one(tok))
+            return 2;
     }
+}
+
+static int psp_take_listed(const char *ln)
+{
+    struct stat sb;
+    if (stat(ln, &sb) == 0 && S_ISREG(sb.st_mode))
+        return psp_add_file(ln);
+    return 0;
 }
 
 static bool psp_wait_ok(pid_t pid)
@@ -114,15 +205,16 @@ int psp_git_ls_sh_with(pid_t (*spawn)(void))
         got += (size_t)r;
     close(fd[0]);
     bool waited = psp_wait_ok(pid);
+    if (got == sizeof buf - 1)
+        return psp_err2("git listing buffer", NULL, (long)sizeof buf);
     if (r < 0 || !waited)
         return 1;
     buf[got] = '\0';
     char *save = NULL;
-    for (char *ln = strtok_r(buf, "\n", &save); ln && psp_nfiles < PSP_FILES;
+    for (char *ln = strtok_r(buf, "\n", &save); ln;
          ln = strtok_r(NULL, "\n", &save)) {
-        struct stat sb;
-        if (stat(ln, &sb) == 0 && S_ISREG(sb.st_mode))
-            psp_add_file(ln);
+        if (psp_take_listed(ln))
+            return 2;
     }
     return 0;
 }
@@ -163,12 +255,14 @@ static int psp_base_cb(void *ctx, const char *line, size_t n)
     char *sp2 = sp ? strrchr(buf, ' ') : NULL;
     if (!sp2) {
         psp_trim(buf);
-        psp_cpy(psp_bpath[psp_bn], PSP_PATH, buf);
+        if (psp_cpy(psp_bpath[psp_bn], PSP_PATH, buf))
+            return 2;
         psp_bval[psp_bn][0] = '\0';
     } else {
         *sp2 = '\0';
-        psp_cpy(psp_bpath[psp_bn], PSP_PATH, buf);
-        psp_cpy(psp_bval[psp_bn], PSP_VAL, sp2 + 1);
+        if (psp_cpy(psp_bpath[psp_bn], PSP_PATH, buf)
+            || psp_cpy(psp_bval[psp_bn], PSP_VAL, sp2 + 1))
+            return 2;
     }
     psp_bn++;
     return 0;
@@ -188,11 +282,17 @@ static int psp_nviol, psp_ntol, psp_nstale;
 
 static int psp_collect(FILE *err, const char *gl, int floor)
 {
+    int gr;
     psp_nfiles = psp_bn = psp_nrows = 0;
-    if (gl)
-        psp_glob_env(gl);
-    else if (psp_git_ls_sh()) {
-        psp_nfiles = 0; /* git oracle broken: empty scan, floor fires */
+    if (gl) {
+        if (psp_glob_env(gl))
+            return 2;
+    } else {
+        gr = psp_git_ls_sh();
+        if (gr == 2)
+            return 2;
+        if (gr)
+            psp_nfiles = 0; /* git oracle broken: empty scan, floor fires */
     }
     if (psp_nfiles < floor) {
         fprintf(err, PSP_GATE ": FATAL — scan set is '%d' (< floor %d).\n"
@@ -211,7 +311,8 @@ static int psp_collect(FILE *err, const char *gl, int floor)
             continue;
         if (psp_nrows >= PSP_ROWS)
             return psp_err2("count rows", NULL, (long)PSP_ROWS);
-        psp_cpy(psp_rpath[psp_nrows], PSP_PATH, psp_files[i]);
+        if (psp_cpy(psp_rpath[psp_nrows], PSP_PATH, psp_files[i]))
+            return 2;
         psp_rcount[psp_nrows] = c;
         psp_rline[psp_nrows] = fl;
         psp_nrows++;
@@ -233,29 +334,34 @@ static int psp_load_base(FILE *err, const char *base_p, int *sum)
     }
     *sum = 0;
     for (int i = 0; i < psp_bn; i++) {
-        const char *v = psp_bval[i];
-        int ok = v[0] != '\0';
-        for (const char *p = v; *p; p++)
-            if (*p < '0' || *p > '9')
-                ok = 0;
-        if (!ok) {
+        int count = 0;
+        if (psp_parse_count(psp_bval[i], &count)) {
             fprintf(err, "[" PSP_GATE "] FATAL — baseline row '%s' has a "
-                    "non-numeric count '%s' in %s\n", psp_bpath[i], v,
-                    base_p);
+                    "non-numeric count '%s' in %s\n", psp_bpath[i],
+                    psp_bval[i], base_p);
             return 2;
         }
-        *sum += atoi(v);
+        if (psp_add_count(sum, count)) {
+            fprintf(err, "[" PSP_GATE "] FATAL — baseline sum overflow at "
+                    "'%s' in %s\n", psp_bpath[i], base_p);
+            return 2;
+        }
     }
     return 0;
 }
 
-static long psp_classify(void)
+static int psp_classify(FILE *err, long *total_out)
 {
     long total_sites = 0;
     psp_nviol = psp_ntol = psp_nstale = 0;
     static int hit[PSP_BASE];
     memset(hit, 0, sizeof hit);
     for (int r = 0; r < psp_nrows; r++) {
+        int allowed = 0;
+        if (psp_rcount[r] > 0 && total_sites > LONG_MAX - psp_rcount[r]) {
+            fprintf(err, "[" PSP_GATE "] FATAL — site total overflow\n");
+            return 2;
+        }
         total_sites += psp_rcount[r];
         int bi = -1;
         for (int i = 0; i < psp_bn; i++)
@@ -263,7 +369,12 @@ static long psp_classify(void)
                 bi = i;
         if (bi >= 0) {
             hit[bi] = 1;
-            if (psp_rcount[r] <= (long)atoi(psp_bval[bi])) {
+            if (psp_parse_count(psp_bval[bi], &allowed)) {
+                fprintf(err, "[" PSP_GATE "] FATAL — baseline count for %s\n",
+                        psp_bpath[bi]);
+                return 2;
+            }
+            if (psp_rcount[r] <= (long)allowed) {
                 viol_put(psp_toler[psp_ntol++], PSP_ROW, "%s (%ld/%s)",
                          psp_rpath[r], psp_rcount[r], psp_bval[bi]);
                 continue;
@@ -284,7 +395,19 @@ static long psp_classify(void)
             viol_put(psp_stale[psp_nstale++], PSP_ROW,
                      "%s (baseline says %s, actual 0)", psp_bpath[i],
                      psp_bval[i]);
-    return total_sites;
+    *total_out = total_sites;
+    return 0;
+}
+
+static int psp_env_count(FILE *err, const char *name, const char *s,
+                         int *out)
+{
+    if (psp_parse_count(s, out)) {
+        fprintf(err, "[" PSP_GATE "] FATAL — %s is not a nonnegative int\n",
+                name);
+        return 2;
+    }
+    return 0;
 }
 
 static void psp_ceiling(FILE *out, const char *base_p, int baseline_sum,
@@ -385,15 +508,20 @@ int psp_main(FILE *out, FILE *err)
     const char *mode = env_or("ZCL_LINT_MODE", "FAIL");
     const char *base_p = env_or("ZCL_PIPEFAIL_GATE_BASELINE",
                                 "tools/lint/pipefail_status_pipe_baseline.txt");
-    int ceiling = atoi(env_or("ZCL_PIPEFAIL_GATE_CEILING", "104"));
     const char *gl = getenv("ZCL_PIPEFAIL_GATE_SCAN_GLOB");
-    int floor = atoi(env_or("ZCL_PIPEFAIL_GATE_FILE_FLOOR",
-                            gl ? "1" : "200"));
-    int baseline_sum = 0;
+    int ceiling = 0, floor = 0, baseline_sum = 0;
+    long total_sites = 0;
+    if (psp_env_count(err, "ZCL_PIPEFAIL_GATE_CEILING",
+                       env_or("ZCL_PIPEFAIL_GATE_CEILING", "104"), &ceiling)
+        || psp_env_count(err, "ZCL_PIPEFAIL_GATE_FILE_FLOOR",
+                         env_or("ZCL_PIPEFAIL_GATE_FILE_FLOOR",
+                                gl ? "1" : "200"), &floor))
+        return 2;
     if (psp_collect(err, gl, floor) || psp_load_base(err, base_p, &baseline_sum))
         return 2;
     int baseline_count = psp_bn;
-    long total_sites = psp_classify();
+    if (psp_classify(err, &total_sites))
+        return 2;
     psp_ceiling(out, base_p, baseline_sum, ceiling);
     if (strcmp(mode, "UPDATE") == 0)
         return psp_update(err, out, base_p);
