@@ -367,6 +367,58 @@ static int rm_check_bind_failure(sqlite3 *db, const uint8_t hash[32])
     return failures;
 }
 
+static int rm_check_meta_lengths(sqlite3 *db)
+{
+    int failures = 0;
+    const char byte = 'x';
+    const size_t oversized[] = {(size_t)INT_MAX + 1, SIZE_MAX,
+                               (size_t)UINT_MAX + (SIZE_MAX > UINT_MAX)};
+    RM_CHECK("meta length seed", progress_meta_set(db, "s730_length", &byte, 1));
+    for (size_t i = 0; i < sizeof(oversized) / sizeof(oversized[0]); i++) {
+        RM_CHECK("meta oversized own-tx refused",
+            !progress_meta_set(db, "s730_length", &byte, oversized[i]));
+        RM_CHECK("meta oversized in-tx refused",
+            !progress_meta_set_in_tx(db, "s730_length", &byte, oversized[i]));
+    }
+    char got = 0;
+    size_t len = 0;
+    bool found = false;
+    RM_CHECK("meta rejected lengths preserve blob",
+        progress_meta_get(db, "s730_length", &got, 1, &len, &found) &&
+        found && len == 1 && got == byte);
+    RM_CHECK("meta empty NULL blob accepted",
+        progress_meta_set(db, "s730_empty", NULL, 0));
+    RM_CHECK("meta NULL nonempty refused",
+        !progress_meta_set(db, "s730_length", NULL, 1));
+    return failures;
+}
+
+static int rm_check_meta_bind_failure(sqlite3 *db)
+{
+    int failures = 0;
+    char key[128];
+    memset(key, 'k', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    RM_CHECK("meta long key seed", progress_meta_set(db, key, "old", 3));
+    int prior = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 64);
+    RM_CHECK("meta key bind failure refused", !progress_meta_set(db, key, "new", 3));
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, prior);
+    char got[3] = {0};
+    size_t len = 0;
+    bool found = false;
+    RM_CHECK("meta bind failure preserves value",
+        progress_meta_get(db, key, got, sizeof(got), &len, &found) &&
+        found && len == 3 && memcmp(got, "old", 3) == 0);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "SELECT count(*) FROM progress_meta WHERE key IS NULL", -1, &stmt, NULL);
+    RM_CHECK("meta bind failure creates no NULL key",
+        rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+        sqlite3_column_int(stmt, 0) == 0);
+    sqlite3_finalize(stmt);
+    return failures;
+}
+
 int test_repair_marker(void);
 int test_repair_marker(void)
 {
@@ -391,6 +443,8 @@ int test_repair_marker(void)
     failures += rm_check_payload(db, h1);
     failures += rm_check_gc_below(db, h1);
     failures += rm_check_raise_floor(db);
+    failures += rm_check_meta_lengths(db);
+    failures += rm_check_meta_bind_failure(db);
 
     struct rm_legacy_fix fx;
     failures += rm_seed_legacy_keys(db, &fx);

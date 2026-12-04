@@ -12,6 +12,7 @@
 #include "storage/progress_store.h"
 #include "base/serialize_le.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -46,15 +47,17 @@ static bool progress_meta_set_stmt(sqlite3 *db, const char *key,
 {
     if (!db || !key || !key[0]) return false;
     if (value_len > 0 && !value) return false;
+    if (value_len > INT_MAX)
+        return false;  // raw-return-ok:blob-length-not-representable-by-sqlite-bind
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db,
         "INSERT OR REPLACE INTO progress_meta(key, value) VALUES(?, ?)",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) return false;
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmt, 2, value ? value : "", (int)value_len,
-                      SQLITE_TRANSIENT);
-    rc = sqlite3_step(stmt);  // raw-sql-ok:kernel-primitive
+    bool bound = sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_blob(stmt, 2, value ? value : "", (int)value_len,
+                          SQLITE_TRANSIENT) == SQLITE_OK;
+    rc = bound ? sqlite3_step(stmt) : SQLITE_ERROR;  // raw-sql-ok:kernel-primitive
     sqlite3_finalize(stmt);
     return rc == SQLITE_DONE;
 }
