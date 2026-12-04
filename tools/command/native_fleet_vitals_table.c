@@ -17,10 +17,11 @@
  * NO INPUT (no machines key): this box alone, measured now, with a note on
  *        what a remote row needs. Never a refusal. With fewer than two measured
  *        machines nothing is compared, so best is null and no machine is recommended.
- *        This command reads only numbers measured during the call, never ledger rows.
- * OUTPUT zcl.fleet_vitals_table.v1: rows[] (input order; each carries age_s 0,
- *        spare_cores_centi, load1_per_core_centi, jobs_running, jobs_queued and
- *        spare_rank), best, advice, age_note and screen (rank order). A machine that fails
+ *        This command probes live and never reads ledger rows. A remote reporting
+ *        positive age_s is shown as stale and excluded from the comparison.
+ * OUTPUT zcl.fleet_vitals_table.v1: rows[] (input order; reachable rows carry
+ *        age_s, spare_cores_centi, load1_per_core_centi, jobs_running, jobs_queued
+ *        and spare_rank), best, advice, age_note and screen (rank order). A machine that fails
  *        is {label, reachable:false, error}; it never fails the call. Error
  *        codes: DEADLINE, SPAWN_FAILED, REMOTE_EXIT, BAD_REPLY,
  *        SSH_UNRESOLVED, SELF_UNRESOLVED.
@@ -69,6 +70,7 @@
 #include "util/spawn.h"
 #include "util/workpool.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,8 +99,10 @@ struct vt_machine {
     char error[24];
     int64_t rtt_ms;
     struct zcl_fleet_vitals_now now;
+    int64_t age_s;
+    int64_t cpu_busy_pct; /* -1 when unreported or invalid */
     bool implicit;      /* the no-input default row */
-    int64_t spare_centi; /* (cpus - load1) * 100; INT64_MIN when unknown */
+    int64_t spare_centi; /* estimated idle centi-cores; INT64_MIN when unknown */
     int rank;           /* 1 = most spare capacity; 0 = not ranked */
     /* remote plumbing */
     const char *ssh;
@@ -396,10 +400,22 @@ static int64_t vt_field(const struct json_value *data, const char *key)
     return n >= 0 && n < INT64_C(1000000000000000) ? n : -2;
 }
 
-/* The remote reply: zcl.result.v1 with data zcl.fleet_vitals_read.v1. */
-static bool vt_parse_reply(const char *text, struct zcl_fleet_vitals_now *now)
+static void vt_read_utilization(struct vt_machine *m, const struct json_value *data)
 {
-    const char *start = strchr(text, '{');
+    int64_t age = vt_field(data, "age_s");
+    m->age_s = age > 0 ? age : 0;
+    const struct json_value *v = json_get(data, "cpu_busy_pct");
+    if (!v || (v->type != JSON_INT && v->type != JSON_REAL))
+        return;
+    double busy = json_get_real(v);
+    if (isfinite(busy) && busy >= 0.0)
+        m->cpu_busy_pct = busy > 100.0 ? 100 : (int64_t)busy;
+}
+
+/* The remote reply: zcl.result.v1 with data zcl.fleet_vitals_read.v1. */
+static bool vt_parse_reply(struct vt_machine *m)
+{
+    const char *start = strchr(m->capture, '{');
     struct json_value root = {0};
     if (!start || !json_read(&root, start, strlen(start)))
         return false;
@@ -407,6 +423,7 @@ static bool vt_parse_reply(const char *text, struct zcl_fleet_vitals_now *now)
     const char *schema = data && data->type == JSON_OBJ ? vt_str(data, "schema") : NULL;
     bool ok = schema && !strcmp(schema, "zcl.fleet_vitals_read.v1");
     if (ok) {
+        struct zcl_fleet_vitals_now *now = &m->now;
         struct {
             const char *key;
             int64_t *dst;
@@ -425,6 +442,7 @@ static bool vt_parse_reply(const char *text, struct zcl_fleet_vitals_now *now)
         }
         const char *host = vt_str(data, "host");
         snprintf(now->host, sizeof now->host, "%s", host ? host : "");
+        vt_read_utilization(m, data);
     }
     json_free(&root);
     return ok;
@@ -479,7 +497,7 @@ static void vt_remote(struct vt_machine *m)
         vt_set_error(m, "REMOTE_LEAF_MISSING");
     else if (rc != 0)
         vt_set_error(m, "REMOTE_EXIT");
-    else if (!vt_parse_reply(m->capture, &m->now))
+    else if (!vt_parse_reply(m))
         vt_set_error(m, "BAD_REPLY");
     else
         m->reachable = true;
@@ -496,6 +514,7 @@ static bool vt_job(void *item)
 static bool vt_arm(struct vt_machine *m, const char *ssh, const char *self,
                    const char *ssh_error, int deadline)
 {
+    m->cpu_busy_pct = -1;
     if (m->no_route) {
         vt_set_error(m, "NO_ROUTE");
         return false;
@@ -556,25 +575,35 @@ static void vt_measure_all(struct vt_machine *m, size_t count, int deadline)
 
 /* ---- spare capacity ---------------------------------------------------- */
 
-#define VT_COLS 9
+#define VT_COLS 10
+#define VT_UTIL_CELLS 10
 
-/* (cpus - load1) in centi-cores; negative means the box is over-committed. */
+/* Direct CPU busy share estimates idle cores. The load estimate can go
+ * negative when the system has more work than CPUs. */
 static void vt_spare(struct vt_machine *m)
 {
     const struct zcl_fleet_vitals_now *n = &m->now;
     m->spare_centi = INT64_MIN;
-    if (m->reachable && n->cpus > 0 && n->load1_centi >= 0)
+    if (!m->reachable || m->age_s > 0 || n->cpus <= 0)
+        return;
+    if (m->cpu_busy_pct >= 0)
+        m->spare_centi = n->cpus * (100 - m->cpu_busy_pct);
+    else if (n->load1_centi >= 0)
         m->spare_centi = n->cpus * 100 - n->load1_centi;
 }
 
-/* More spare cores first; at equal spare show known queues before unknown. */
+/* More spare cores first, then shorter known queue, then label. */
 static bool vt_ahead(const struct vt_machine *a, const struct vt_machine *b)
 {
     if (a->spare_centi != b->spare_centi)
         return a->spare_centi > b->spare_centi;
     int64_t qa = a->now.jobs_queued, qb = b->now.jobs_queued;
-    if (qa < 0 || qb < 0) return qa >= 0 && qb < 0;
-    return qa < qb;
+    if (qa != qb) {
+        if (qa < 0 || qb < 0)
+            return qa >= 0;
+        return qa < qb;
+    }
+    return strcmp(a->label, b->label) < 0;
 }
 
 /* Fills m[i].rank (1 = most spare) and order[] (rank order, then every
@@ -645,8 +674,6 @@ static void vt_centi(char *out, size_t cap, int64_t centi)
 
 static void vt_fill_unreached(const struct vt_machine *m, char c[VT_COLS][160])
 {
-    for (size_t k = 1; k < VT_COLS; ++k)
-        snprintf(c[k], 160, "-");
     if (m->no_route) {
         snprintf(c[5], 160, "\xC2\xB7\xC2\xB7 no tunnel route \xC2\xB7\xC2\xB7");
         snprintf(c[6], 160, "\xC2\xB7\xC2\xB7 no tunnel route \xC2\xB7\xC2\xB7");
@@ -675,16 +702,46 @@ static void vt_fill_mem_disk(const struct zcl_fleet_vitals_now *n, char c[VT_COL
     }
 }
 
+static void vt_fill_utilization(const struct vt_machine *m, char out[160])
+{
+    char bar[] = "[----------]";
+    const char *status = !m->reachable ? "offline" : m->age_s > 0 ? "stale" : NULL;
+    if (status) {
+        snprintf(out, 160, "%s %s", bar, status);
+        return;
+    }
+    int64_t pct = m->cpu_busy_pct;
+    const char *source = "CPU";
+    if (pct < 0) {
+        const struct zcl_fleet_vitals_now *n = &m->now;
+        if (n->cpus <= 0 || n->load1_centi < 0) {
+            snprintf(out, 160, "%s unknown", bar);
+            return;
+        }
+        pct = (n->load1_centi + n->cpus / 2) / n->cpus;
+        source = "load1/cpus";
+    }
+    size_t filled = pct >= 100 ? VT_UTIL_CELLS : (size_t)((pct * VT_UTIL_CELLS + 50) / 100);
+    memset(bar + 1, '#', filled);
+    snprintf(out, 160, "%s %lld%% %s", bar, (long long)pct, source);
+}
+
 static void vt_fill_cells(const struct vt_machine *m, char c[VT_COLS][160])
 {
     snprintf(c[0], 160, "%s", m->label);
+    for (size_t k = 1; k < VT_COLS - 1; ++k)
+        snprintf(c[k], 160, "-");
+    vt_fill_utilization(m, c[9]);
     if (m->no_route || !m->reachable) {
         vt_fill_unreached(m, c);
         return;
     }
+    snprintf(c[8], 160, "%lld", (long long)m->rtt_ms);
+    if (m->age_s > 0) {
+        snprintf(c[7], 160, "%llds stale", (long long)m->age_s);
+        return;
+    }
     const struct zcl_fleet_vitals_now *n = &m->now;
-    for (size_t k = 1; k < 5; ++k)
-        snprintf(c[k], 160, "-");
     if (n->cpus >= 0)
         snprintf(c[1], 160, "%lld", (long long)n->cpus);
     if (n->load1_centi >= 0)
@@ -696,7 +753,6 @@ static void vt_fill_cells(const struct vt_machine *m, char c[VT_COLS][160])
                  (long long)n->jobs_queued);
     vt_fill_mem_disk(n, c);
     snprintf(c[7], 160, "0s live");
-    snprintf(c[8], 160, "%lld", (long long)m->rtt_ms);
 }
 
 static void vt_put(char *out, size_t cap, size_t *len, const char *s)
@@ -798,7 +854,7 @@ static void vt_screen(const struct vt_machine *m, size_t count, const size_t ord
 {
     static const char *const heads[VT_COLS] = {
         "machine", "cpus", "load1", "spare cores", "build queue",
-        "memory used/total G", "disk used/total G pct", "age", "rtt ms"};
+        "memory used/total G", "disk used/total G pct", "age", "rtt ms", "utilization"};
     struct vt_cells *cells = zcl_calloc(1, sizeof *cells, "vitals table cells");
     size_t len = 0, w[VT_COLS];
     out[0] = '\0';
@@ -828,7 +884,7 @@ static void vt_screen(const struct vt_machine *m, size_t count, const size_t ord
     snprintf(total, sizeof total, "%zu/%zu machines reachable\n", up, count);
     vt_put(out, cap, &len, total);
     vt_put(out, cap, &len,
-           "every number above was measured during this call (age 0s); none is recorded or cached\n");
+           "live readings were measured during this call (age 0s); stale readings are unranked\n");
     vt_put(out, cap, &len, advice);
     vt_put(out, cap, &len, "\n");
     free(cells);
@@ -859,14 +915,13 @@ static bool vt_push_load_cpu(struct json_value *row, const struct vt_machine *m)
     /* spare may be negative (over-committed), so it is not clamped to null */
     struct json_value null = {0};
     json_set_null(&null);
-    if (ok && m->spare_centi != INT64_MIN)
-        ok = json_push_kv_int(row, "spare_cores_centi", m->spare_centi) &&
-             json_push_kv_int(row, "load1_per_core_centi", n->load1_centi / n->cpus);
-    else if (ok)
-        ok = json_push_kv(row, "spare_cores_centi", &null) &&
-             json_push_kv(row, "load1_per_core_centi", &null);
+    if (ok)
+        ok = m->spare_centi == INT64_MIN ? json_push_kv(row, "spare_cores_centi", &null) :
+             json_push_kv_int(row, "spare_cores_centi", m->spare_centi);
     json_free(&null);
-    return ok && vt_push(row, "spare_rank", m->rank ? m->rank : -1);
+    int64_t load_per_core = n->cpus > 0 && n->load1_centi >= 0 ? n->load1_centi / n->cpus : -1;
+    return ok && vt_push(row, "load1_per_core_centi", load_per_core) &&
+           vt_push(row, "spare_rank", m->rank ? m->rank : -1);
 }
 
 static bool vt_push_mem_disk(struct json_value *row, const struct zcl_fleet_vitals_now *n)
@@ -889,7 +944,7 @@ static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
     if (ok && !m->reachable)
         ok = json_push_kv_str(&row, "error", m->error);
     else if (ok)
-        ok = json_push_kv_int(&row, "age_s", 0) && vt_push_load_cpu(&row, m) &&
+        ok = json_push_kv_int(&row, "age_s", m->age_s) && vt_push_load_cpu(&row, m) &&
              vt_push_mem_disk(&row, &m->now);
     ok = ok && json_push_back(rows, &row);
     json_free(&row);
@@ -914,7 +969,7 @@ static bool vt_summary_json(struct json_value *data, const struct vt_machine *m,
     json_free(&null);
     return ok && json_push_kv_str(data, "advice", advice) &&
            json_push_kv_str(data, "age_note",
-                            "every number was measured during this call (age_s 0); none is recorded or cached") &&
+                            "live readings were measured during this call (age_s 0); stale readings are unranked") &&
            (!implicit || json_push_kv_str(data, "note", k_vt_implicit_note));
 }
 

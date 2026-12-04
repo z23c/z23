@@ -479,6 +479,126 @@ static bool vt_best_is_null(const struct json_value *d)
     return best && best->type == JSON_NULL;
 }
 
+static const char k_fake_ssh_utilization[] =
+    "#!/bin/sh\n"
+    "while [ \"$1\" != \"--\" ]; do shift; done\n"
+    "shift\n"
+    "case \"$1\" in\n"
+    "  alder) metrics='\"cpus\":8,\"load1_centi\":800,\"cpu_busy_pct\":125.5,\"jobs_queued\":0';;\n"
+    "  amber|birch) metrics='\"cpus\":8,\"load1_centi\":800,\"cpu_busy_pct\":50,\"jobs_queued\":0';;\n"
+    "  cedar) metrics='\"cpus\":4,\"load1_centi\":100';;\n"
+    "  dust) metrics='\"cpus\":64,\"load1_centi\":0,\"cpu_busy_pct\":0,\"age_s\":120';;\n"
+    "  ember) metrics='\"cpus\":4,\"load1_centi\":900';;\n"
+    "  fern) metrics='\"cpus\":2,\"cpu_busy_pct\":0';;\n"
+    "  *) exit 3;;\n"
+    "esac\n"
+    "printf '{\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\",%s}}\\n' \"$metrics\"\n";
+
+static const char *vt_screen_row(const char *screen, const char *label)
+{
+    char prefix[160];
+    snprintf(prefix, sizeof prefix, "\n\xE2\x94\x82 %s ", label);
+    return strstr(screen, prefix);
+}
+
+static bool vt_screen_row_has(const char *screen, const char *label, const char *expected)
+{
+    const char *row = vt_screen_row(screen, label);
+    if (!row)
+        return false;
+    const char *end = strchr(row + 1, '\n');
+    const char *match = strstr(row + 1, expected);
+    return end && match && match + strlen(expected) <= end;
+}
+
+static bool vt_screen_ordered(const char *screen, const char *const *labels, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        screen = vt_screen_row(screen, labels[i]);
+        if (!screen)
+            return false;
+        ++screen;
+    }
+    return true;
+}
+
+static int vt_utilization(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_utilization");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: CPU and load bars show headroom, with stale and offline badges") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_utilization, 0700));
+        const char *names[] = {"dust", "birch", "cedar", "gone", "amber", "ember", "fern"};
+        struct vt_reply r;
+        ASSERT(vt_call_remotes(&f, names, sizeof names / sizeof names[0], &r) && vt_ok(&r));
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        const char *screen = vt_str(d, "screen");
+        ASSERT(vt_screen_row_has(screen, "amber", "[#####-----] 50% CPU"));
+        ASSERT(vt_screen_row_has(screen, "birch", "[#####-----] 50% CPU"));
+        ASSERT(vt_screen_row_has(screen, "cedar", "[###-------] 25% load1/cpus"));
+        ASSERT(vt_screen_row_has(screen, "ember", "[##########] 225% load1/cpus"));
+        ASSERT(vt_screen_row_has(screen, "fern", "[----------] 0% CPU"));
+        ASSERT(vt_screen_row_has(screen, "dust", "[----------] stale"));
+        ASSERT(vt_screen_row_has(screen, "gone", "[----------] offline"));
+        ASSERT_STR_EQ(vt_str(d, "best"), "amber");
+        /* Input order differs from headroom order, including the exact tie. */
+        const int ranks[] = {0, 2, 3, 0, 1, 5, 4};
+        for (size_t i = 0; i < sizeof ranks / sizeof ranks[0]; ++i) {
+            const struct json_value *row = json_at(rows, i);
+            ASSERT_STR_EQ(vt_str(row, "label"), names[i]);
+            if (ranks[i])
+                ASSERT_EQ(vt_int(row, "spare_rank"), ranks[i]);
+        }
+        const struct json_value *stale = json_at(rows, 0);
+        ASSERT(json_get_bool(json_get(stale, "reachable")));
+        ASSERT_EQ(vt_int(stale, "age_s"), 120);
+        const struct json_value *stale_rank = json_get(stale, "spare_rank");
+        ASSERT(stale_rank && stale_rank->type == JSON_NULL);
+        ASSERT(json_get(json_at(rows, 3), "spare_rank") == NULL);
+        ASSERT_EQ(vt_int(json_at(rows, 4), "spare_cores_centi"), 400);
+        ASSERT_EQ(vt_int(json_at(rows, 4), "load1_per_core_centi"), 100);
+        const struct json_value *missing_load = json_get(json_at(rows, 6), "load1_per_core_centi");
+        ASSERT(missing_load && missing_load->type == JSON_NULL);
+        const char *ordered[] = {"amber", "birch", "cedar", "fern", "ember", "dust", "gone"};
+        ASSERT(vt_screen_ordered(screen, ordered, sizeof ordered / sizeof ordered[0]));
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+static int vt_equal_core_utilization_order(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_equal_core_utilization");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: equal-core machines rank by CPU utilization and direct CPU clamps at 100%") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_utilization, 0700));
+        /* Both machines report eight cores, the same load1 and an empty queue. */
+        const char *names[] = {"alder", "amber"};
+        const char *ordered[] = {"amber", "alder"};
+        struct vt_reply r;
+        ASSERT(vt_call_remotes(&f, names, sizeof names / sizeof names[0], &r) && vt_ok(&r));
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        const char *screen = vt_str(d, "screen");
+        ASSERT(vt_screen_row_has(screen, "alder", "[##########] 100% CPU"));
+        ASSERT(vt_screen_row_has(screen, "amber", "[#####-----] 50% CPU"));
+        ASSERT(vt_screen_ordered(screen, ordered, sizeof ordered / sizeof ordered[0]));
+        ASSERT_EQ(vt_int(json_at(rows, 0), "spare_cores_centi"), 0);
+        ASSERT_EQ(vt_int(json_at(rows, 0), "spare_rank"), 2);
+        ASSERT_EQ(vt_int(json_at(rows, 1), "spare_rank"), 1);
+        ASSERT_STR_EQ(vt_str(d, "best"), "amber");
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
 /* Equal spare cores must not turn an unreported queue into an empty queue. */
 static const char k_fake_ssh_ties[] =
     "#!/bin/sh\n"
@@ -659,6 +779,8 @@ int test_fleet_vitals_table(void)
     failures += vt_no_route();
     failures += vt_leaf_missing();
     failures += vt_spare_rank();
+    failures += vt_utilization();
+    failures += vt_equal_core_utilization_order();
     failures += vt_queue_ties();
     failures += vt_one_machine();
     failures += vt_all_overloaded();
