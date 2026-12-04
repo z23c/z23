@@ -509,11 +509,73 @@ static int dtt_torn_unknown(void)
     zcl_snapshot_publish_end(&g_snap_env, 0);
     return failures;
 }
+static int dtt_label_bounds(void)
+{
+    int failures = 0;
+    struct txn_trace_entry entry = {0};
+    char label[sizeof(entry.label) + 1];
+    memset(label, 'x', sizeof(label) - 1);
+    label[sizeof(label) - 1] = '\0';
+    trace_owner_label(&entry, label);
+    dtt_check("overlong owner has unambiguous fallback",
+        strcmp(entry.label, "unnamed") == 0, &failures);
+    label[sizeof(entry.label) - 1] = '\0';
+    trace_owner_label(&entry, label);
+    dtt_check("exact owner capacity fits", strcmp(entry.label, label) == 0, &failures);
+    trace_owner_label(&entry, NULL);
+    dtt_check("NULL owner has fallback", strcmp(entry.label, "unnamed") == 0, &failures);
+    dtt_check("short SQL keyword safe", !is_txn_control_sql("B"), &failures);
+    dtt_check("keyword boundary enforced", !is_txn_control_sql("BEGINNING"), &failures);
+    dtt_check("whitespace keyword accepted", is_txn_control_sql(" \t\r\nBEGIN;"), &failures);
+    return failures;
+}
+
+static int dtt_argument_bounds(void)
+{
+    int failures = 0;
+    dtt_check("NULL JSON output refuses", !dtt_dump(NULL, NULL), &failures);
+    dtt_register(NULL, NULL);
+    dtt_unregister(NULL);
+    dtt_check("NULL callback context tolerated",
+        trace_cb(SQLITE_TRACE_STMT, NULL, NULL, "BEGIN") == 0, &failures);
+    dtt_check("NULL SQL ignored",
+        trace_cb(SQLITE_TRACE_STMT, NULL, NULL, NULL) == 0, &failures);
+    char sql[TXN_TRACE_SQL_MAX + 32];
+    memset(sql, 'x', sizeof(sql) - 1);
+    sql[sizeof(sql) - 1] = '\0';
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(":memory:", &db,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
+    dtt_check("bounds fixture opens", rc == SQLITE_OK, &failures);
+    if (rc != SQLITE_OK) { sqlite3_close(db); return failures; }
+    sqlite3_stmt *stmt = NULL;
+    sql[0] = '/'; sql[1] = '*';
+    memcpy(sql + sizeof(sql) - sizeof("*/ SELECT * FROM t"),
+           "*/ SELECT * FROM t", sizeof("*/ SELECT * FROM t"));
+    dtt_check("bounds table created", sqlite3_exec(db,
+        "CREATE TABLE t(v); INSERT INTO t VALUES(1)", NULL, NULL, NULL) == SQLITE_OK, &failures);
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    dtt_check("long SQL prepares", rc == SQLITE_OK, &failures);
+    dtt_check("long SQL stays busy", sqlite3_step(stmt) == SQLITE_ROW, &failures);
+    struct txn_trace_entry entry = { .db = db, .label = "bounds" };
+    struct txn_trace_observation observation = {0};
+    observe_connection(&entry, &observation);
+    dtt_check("long SQL is bounded and marked truncated",
+        observation.details == 1 && observation.detail[0].sql_truncated &&
+        strlen(observation.detail[0].sql) == TXN_TRACE_SQL_MAX - 1, &failures);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_db_txn_trace(void);
 int test_db_txn_trace(void)
 {
     atomic_store(&g_enabled_cache, 1);
+    int bounds_failures = dtt_argument_bounds();
+    bounds_failures += dtt_label_bounds();
     int failures = dtt_unseeded();
+    failures += bounds_failures;
     failures += dtt_nomutex_unknown();
     failures += dtt_fullmutex_inspection();
     dtt.db = NULL;

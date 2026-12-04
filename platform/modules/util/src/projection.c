@@ -111,6 +111,20 @@ bool projection_is_open(const projection_t *p)
 
 /* ── Queries ───────────────────────────────────────────────────────── */
 
+/* SQLite TEXT may contain embedded NULs, which a C string cannot represent. */
+static bool projection_copy_text(sqlite3_stmt *stmt, char *out, size_t cap)
+{
+    const unsigned char *text = sqlite3_column_text(stmt, 0);
+    int bytes = sqlite3_column_bytes(stmt, 0);
+    if (!text || bytes < 0 || (size_t)bytes >= cap)
+        return false;
+    if (memchr(text, '\0', (size_t)bytes))
+        return false;
+    memcpy(out, text, (size_t)bytes);
+    out[bytes] = '\0';
+    return true;
+}
+
 int projection_query_int64(projection_t *p, const char *sql, int64_t *out)
 {
     if (!p || !p->open || !sql || !out) {
@@ -147,16 +161,17 @@ int projection_query_int64(projection_t *p, const char *sql, int64_t *out)
         sqlite3_finalize(stmt);
         return -1;
     }
-    *out = (int64_t)sqlite3_column_int64(stmt, 0);
+    int64_t value = (int64_t)sqlite3_column_int64(stmt, 0);
 
     /* Reject multi-row results to keep the typed contract crisp. */
     int rc2 = sqlite3_step(stmt);  // raw-sql-ok:kernel-primitive
     sqlite3_finalize(stmt);
-    if (rc2 == SQLITE_ROW) {
+    if (rc2 != SQLITE_DONE) {
         fprintf(stderr,  // obs-ok:projection-bad-shape
-            "[projection] query: more than one row, use a richer typed query\n");
+            "[projection] query: expected end of result\n");
         return -1;
     }
+    *out = value;
     return 0;
 }
 
@@ -186,11 +201,7 @@ int projection_query_text(projection_t *p, const char *sql,
         sqlite3_finalize(stmt);
         return -1;
     }
-    if (sqlite3_column_count(stmt) < 1) {
-        fprintf(stderr, "[projection] query_text: zero columns\n");  // obs-ok:projection-bad-shape
-        sqlite3_finalize(stmt);
-        return -1;
-    }
+    /* SQLITE_ROW guarantees at least one result column. */
     if (sqlite3_column_type(stmt, 0) != SQLITE_TEXT) {
         fprintf(stderr,  // obs-ok:projection-bad-shape
             "[projection] query_text: col0 type=%d (want TEXT)\n",
@@ -199,14 +210,16 @@ int projection_query_text(projection_t *p, const char *sql,
         return -1;
     }
 
-    const unsigned char *txt = sqlite3_column_text(stmt, 0);
-    snprintf(out, out_cap, "%s", txt ? (const char *)txt : "");
+    if (!projection_copy_text(stmt, out, out_cap)) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
 
     int rc2 = sqlite3_step(stmt);  // raw-sql-ok:kernel-primitive
     sqlite3_finalize(stmt);
-    if (rc2 == SQLITE_ROW) {
+    if (rc2 != SQLITE_DONE) {
         fprintf(stderr,  // obs-ok:projection-bad-shape
-            "[projection] query_text: more than one row, use a richer typed query\n");
+            "[projection] query_text: expected end of result\n");
         out[0] = '\0';
         return -1;
     }
@@ -249,14 +262,15 @@ int projection_query_double(projection_t *p, const char *sql, double *out)
         sqlite3_finalize(stmt);
         return -1;
     }
-    *out = sqlite3_column_double(stmt, 0);
+    double value = sqlite3_column_double(stmt, 0);
 
     int rc2 = sqlite3_step(stmt);  // raw-sql-ok:kernel-primitive
     sqlite3_finalize(stmt);
-    if (rc2 == SQLITE_ROW) {
+    if (rc2 != SQLITE_DONE) {
         fprintf(stderr,  // obs-ok:projection-bad-shape
-            "[projection] query_double: more than one row, use a richer typed query\n");
+            "[projection] query_double: expected end of result\n");
         return -1;
     }
+    *out = value;
     return 0;
 }

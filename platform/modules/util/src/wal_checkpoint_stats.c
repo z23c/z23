@@ -89,6 +89,18 @@ bool wal_ckpt_outcome_reclaimed_nothing(enum wal_ckpt_outcome o)
     return o == WAL_CKPT_NOOP || o == WAL_CKPT_BUSY || o == WAL_CKPT_ERROR;
 }
 
+/* Saturate diagnostic totals instead of publishing negative counts on wrap.
+ * All increments are positive; reset is the only writer of zero. */
+static void wcs_add_total(_Atomic int64_t *counter, int64_t amount)
+{
+    int64_t old = atomic_load_explicit(counter, memory_order_relaxed);
+    int64_t next;
+    do {
+        next = old > INT64_MAX - amount ? INT64_MAX : old + amount;
+    } while (!atomic_compare_exchange_weak_explicit(counter, &old, next,
+                memory_order_relaxed, memory_order_relaxed));
+}
+
 /* ── recording ───────────────────────────────────────────────────────── */
 
 void wal_ckpt_stats_note(const struct wal_ckpt_record *r)
@@ -96,33 +108,30 @@ void wal_ckpt_stats_note(const struct wal_ckpt_record *r)
     if (!r)
         return;
 
-    atomic_fetch_add_explicit(&g_wcs.attempts_total, 1, memory_order_relaxed);
+    wcs_add_total(&g_wcs.attempts_total, 1);
 
     switch (r->outcome) {
     case WAL_CKPT_DRAINED:
-        atomic_fetch_add_explicit(&g_wcs.drained_total, 1,
-                                  memory_order_relaxed);
+        wcs_add_total(&g_wcs.drained_total, 1);
         break;
     case WAL_CKPT_PARTIAL:
-        atomic_fetch_add_explicit(&g_wcs.partial_total, 1,
-                                  memory_order_relaxed);
+        wcs_add_total(&g_wcs.partial_total, 1);
         break;
     case WAL_CKPT_NOOP:
-        atomic_fetch_add_explicit(&g_wcs.noop_total, 1, memory_order_relaxed);
+        wcs_add_total(&g_wcs.noop_total, 1);
         break;
     case WAL_CKPT_BUSY:
-        atomic_fetch_add_explicit(&g_wcs.busy_total, 1, memory_order_relaxed);
+        wcs_add_total(&g_wcs.busy_total, 1);
         break;
     case WAL_CKPT_ERROR:
-        atomic_fetch_add_explicit(&g_wcs.error_total, 1, memory_order_relaxed);
+        wcs_add_total(&g_wcs.error_total, 1);
         break;
     case WAL_CKPT_UNKNOWN:
         break;
     }
 
     if (r->ckpt_frames > 0)
-        atomic_fetch_add_explicit(&g_wcs.frames_moved_total, r->ckpt_frames,
-                                  memory_order_relaxed);
+        wcs_add_total(&g_wcs.frames_moved_total, r->ckpt_frames);
 
     atomic_store_explicit(&g_wcs.last_unix, platform_time_wall_unix(),
                           memory_order_relaxed);
@@ -154,8 +163,7 @@ void wal_ckpt_stats_note_periodic_timing(int64_t wait_us, int64_t exec_us)
                                        memory_order_relaxed))
         atomic_store_explicit(&g_wcs.periodic_max_exec_us, exec_us,
                               memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_wcs.periodic_runs_total, 1,
-                              memory_order_relaxed);
+    wcs_add_total(&g_wcs.periodic_runs_total, 1);
 }
 
 void wal_ckpt_stats_set_periodic_armed(bool armed, const char *state)

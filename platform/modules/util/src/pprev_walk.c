@@ -41,11 +41,12 @@ struct block_index *pprev_walk_safe(struct block_index *start,
      * until the chain ends. Useful for callers that just want
      * the cycle/cap guard without a stop condition. */
     while (cur && (!keep_going || keep_going(cur, user))) {
-        if (steps++ >= max_steps) {
+        if (steps >= max_steps) {
             emit_violation(cur, NULL, steps, max_steps,
                            call_site, "step_cap");
             return NULL;
         }
+        steps++;
         struct block_index *prev = cur->pprev;
         if (!prev) return cur; /* normal end of chain */
         if (prev->nHeight >= cur->nHeight) {

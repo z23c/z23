@@ -284,9 +284,32 @@ static int t_pprev_walk_depth_cycle(void)
     return failures;
 }
 
+static int t_pprev_walk_boundaries(void)
+{
+    int failures = 0;
+    TEST("pprev walk: extreme heights, cap boundary and optional outputs") {
+        struct block_index low = {0}, high = {0};
+        low.nHeight = INT_MIN;
+        high.nHeight = INT_MAX;
+        high.pprev = &low;
+        uint64_t before = pprev_walk_violations();
+        ASSERT(pprev_walk_safe(&high, NULL, NULL, INT_MAX, NULL) == &low);
+        ASSERT(pprev_walk_safe(&high, NULL, NULL, 1, "") == NULL);
+        ASSERT(pprev_walk_violations() == before + 1);
+        ASSERT(pprev_walk_depth(&high, 1, NULL, NULL) == 1);
+        struct block_index *root = &high;
+        ASSERT(pprev_walk_depth(NULL, INT_MAX, NULL, &root) == 0);
+        ASSERT(root == NULL);
+        ASSERT(pprev_walk_until_target(&high, NULL, INT_MAX, NULL) == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_pprev_walk(void)
 {
     int failures = 0;
+    failures += t_pprev_walk_boundaries();
 
     failures += t_pprev_walk_until_height_normal();
     failures += t_pprev_walk_until_height_cycle();

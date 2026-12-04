@@ -83,8 +83,7 @@ static bool is_txn_control_sql(const char *sql)
 {
     if (!sql)
         return false;
-    while (*sql == ' ' || *sql == '\t' || *sql == '\n' || *sql == '\r')
-        sql++;
+    sql += strspn(sql, " \t\n\r");
     /* Case-insensitive leading-keyword check. */
     static const char *kw[] = {
         "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "END", NULL
@@ -93,8 +92,7 @@ static bool is_txn_control_sql(const char *sql)
         size_t n = strlen(kw[i]);
         if (strncasecmp(sql, kw[i], n) == 0) {
             char after = sql[n];
-            if (after == '\0' || after == ' ' || after == '\t' ||
-                after == ';' || after == '\n' || after == '\r')
+            if (strchr(" \t;\n\r", after))
                 return true;
         }
     }
@@ -112,7 +110,7 @@ static int trace_cb(unsigned type, void *ctx, void *p, void *x)
     const struct txn_trace_entry *e = (const struct txn_trace_entry *)ctx;
     fprintf(stderr,  // obs-ok:opt-in-debug-tracer (ZCL_DB_TXN_TRACE=1 only)
             "[db-txn-trace] STMT owner=%s db=%p tid=%lu sql=\"%s\"\n",
-            e ? e->label : "?", (void *)e->db,
+            e ? e->label : "?", e ? (void *)e->db : NULL,
             (unsigned long)pthread_self(), sql ? sql : "(null)");
     fflush(stderr);
     return 0;
@@ -158,9 +156,12 @@ static void observe_connection(struct txn_trace_entry *entry,
             struct txn_trace_detail *d = &o->detail[o->details++];
             d->stmt = (uintptr_t)stmt;
             const char *sql = sqlite3_sql(stmt);
-            d->sql_truncated = sql && strnlen(sql, sizeof(d->sql)) == sizeof(d->sql);
-            snprintf(d->sql, sizeof(d->sql), "%.*s", (int)sizeof(d->sql) - 1,
-                     sql ? sql : "(null)");
+            const char *text = sql ? sql : "(null)";
+            size_t n = 0;
+            while (n < sizeof(d->sql) - 1 && text[n]) n++;
+            d->sql_truncated = text[n] != '\0';
+            memcpy(d->sql, text, n);
+            d->sql[n] = '\0';
         }
     }
     sqlite3_mutex_leave(mutex);
@@ -249,6 +250,16 @@ static void ensure_dumper_started_locked(void)
     }
 }
 
+static void trace_owner_label(struct txn_trace_entry *entry, const char *label)
+{
+    int n = snprintf(entry->label, sizeof(entry->label), "%s",
+                     label ? label : "unnamed");
+    if (n < 0 || (size_t)n >= sizeof(entry->label)) {
+        /* Never publish an ambiguous, truncated owner name. */
+        memcpy(entry->label, "unnamed", sizeof("unnamed"));
+    }
+}
+
 void zcl_db_txn_trace_register(sqlite3 *db, const char *label)
 {
     if (!db || !zcl_db_txn_trace_enabled())
@@ -274,9 +285,8 @@ void zcl_db_txn_trace_register(sqlite3 *db, const char *label)
         return;
     }
 
+    trace_owner_label(&g_entries[slot], label);
     g_entries[slot].db = db;
-    snprintf(g_entries[slot].label, sizeof(g_entries[slot].label), "%s",
-             label ? label : "unnamed");
 
     /* ctx is the stable registry-entry address (fixed array). */
     if (mutex)

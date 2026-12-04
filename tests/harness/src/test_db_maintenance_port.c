@@ -132,6 +132,33 @@ static int t_wal_size_commits(void)
  * only then do drained/noop/partial split on the counts. The 0/0 empty
  * WAL is a drain, not a no-op. Pure — called directly. One function per
  * TEST, as the harness's hardcoded `goto _test_next` requires. */
+static int t_wal_stats_bounds(void)
+{
+    int failures = 0;
+    TEST("WAL stats: wide totals saturate and NULL operations are harmless") {
+        wal_ckpt_stats_reset();
+        wal_ckpt_stats_note(NULL);
+        wal_ckpt_stats_snapshot(NULL);
+        struct wal_ckpt_record r = { .outcome = WAL_CKPT_DRAINED,
+            .log_frames = INT64_MAX, .ckpt_frames = INT64_MAX };
+        wal_ckpt_stats_note(&r);
+        r.ckpt_frames = 1;
+        wal_ckpt_stats_note(&r);
+        wal_ckpt_stats_note_periodic_timing(INT64_MAX, INT64_MAX);
+        wal_ckpt_stats_note_periodic_timing(-1, 0);
+        struct wal_ckpt_stats stats;
+        wal_ckpt_stats_snapshot(&stats);
+        ASSERT_EQ(stats.frames_moved_total, INT64_MAX);
+        ASSERT_EQ(stats.attempts_total, 2);
+        ASSERT_EQ(stats.periodic_runs_total, 1);
+        ASSERT_EQ(stats.periodic_last_wait_us, INT64_MAX);
+        ASSERT(strcmp(stats.last_source, "unknown") == 0);
+        wal_ckpt_stats_reset();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int t_wal_ckpt_classify_ranking(void)
 {
     int failures = 0;
@@ -663,6 +690,7 @@ int test_db_maintenance_port(void)
     } _test_next:;
 
     failures += t_wal_path_bounds();
+    failures += t_wal_stats_bounds();
     failures += t_dbmp_checkpoint_refusals();
     failures += t_wal_ckpt_classify_ranking();
     failures += t_wal_ckpt_classify_unknown();

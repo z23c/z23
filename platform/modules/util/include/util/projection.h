@@ -84,7 +84,9 @@ bool projection_is_open(const projection_t *p);
 int projection_query_int64(projection_t *p, const char *sql, int64_t *out);
 
 /* Run a parameter-free SELECT that returns one TEXT column from one row.
- * Copies up to out_cap - 1 bytes and always NUL-terminates on success.
+ * Requires room for the complete text and its NUL terminator.
+ * Truncation returns -1 and clears out[0]. A NULL output or zero capacity
+ * returns -1 without writing. Other failures leave output empty or untouched.
  * Returns 0 on success, -1 on the same shape/argument failures as
  * projection_query_int64. */
 int projection_query_text(projection_t *p, const char *sql,

@@ -57,6 +57,37 @@ static void write_counter(sqlite3 *db, const char *name, int64_t value)
     sqlite3_finalize(st);
 }
 
+static int projection_text_bounds(projection_t *p)
+{
+    int failures = 0;
+    char out[4] = "old";
+    PRJ_CHECK("text exact fit", projection_query_text(p, "SELECT 'abc'", out, sizeof(out)) == 0 && strcmp(out, "abc") == 0);
+    PRJ_CHECK("text truncation refuses", projection_query_text(p, "SELECT 'abcd'", out, sizeof(out)) == -1 && out[0] == '\0');
+    out[0] = 'x';
+    PRJ_CHECK("zero capacity untouched", projection_query_text(p, "SELECT 'a'", out, 0) == -1 && out[0] == 'x');
+    PRJ_CHECK("NULL output refuses", projection_query_text(p, "SELECT 'a'", NULL, 4) == -1);
+    PRJ_CHECK("one byte empty text", projection_query_text(p, "SELECT ''", out, 1) == 0 && out[0] == '\0');
+    PRJ_CHECK("one byte nonempty refuses", projection_query_text(p, "SELECT 'a'", out, 1) == -1 && out[0] == '\0');
+    PRJ_CHECK("text multirow refuses", projection_query_text(p, "SELECT 'a' UNION ALL SELECT 'b'", out, sizeof(out)) == -1 && out[0] == '\0');
+    PRJ_CHECK("empty SQL refuses", projection_query_text(p, "", out, sizeof(out)) == -1 && out[0] == '\0');
+    PRJ_CHECK("embedded NUL refuses", projection_query_text(p, "SELECT char(97,0,98)", out, sizeof(out)) == -1 && out[0] == '\0');
+    return failures;
+}
+
+static int projection_scalar_failures(projection_t *p)
+{
+    int failures = 0;
+    int64_t integer = 42;
+    double real = 42.0;
+    PRJ_CHECK("integer multirow preserves output", projection_query_int64(p, "SELECT 1 UNION ALL SELECT 2", &integer) == -1 && integer == 42);
+    PRJ_CHECK("real multirow preserves output", projection_query_double(p, "SELECT 1.0 UNION ALL SELECT 2.0", &real) == -1 && real == 42.0);
+    PRJ_CHECK("integer empty SQL refuses", projection_query_int64(p, "", &integer) == -1 && integer == 42);
+    PRJ_CHECK("real NULL SQL refuses", projection_query_double(p, NULL, &real) == -1 && real == 42.0);
+    PRJ_CHECK("int64 maximum", projection_query_int64(p, "SELECT 9223372036854775807", &integer) == 0 && integer == INT64_MAX);
+    PRJ_CHECK("int64 minimum", projection_query_int64(p, "SELECT -9223372036854775808", &integer) == 0 && integer == INT64_MIN);
+    return failures;
+}
+
 int test_projection(void)
 {
     printf("\n=== projection tests ===\n");
@@ -179,6 +210,8 @@ int test_projection(void)
 
         projection_t *p = projection_open(path);
         int64_t v = 0;
+        failures += projection_text_bounds(p);
+        failures += projection_scalar_failures(p);
 
         /* Zero rows */
         int rc = projection_query_int64(p,
