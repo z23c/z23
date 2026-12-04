@@ -78,8 +78,9 @@ struct zcl_result app_image_env_root(uint8_t out[32])
                            "otherwise check the developer directory. Retry.",
                        VCS_BUILD_COMPILER_V1);
 #else
-        return ZCL_ERR(-1, "host toolchain rooted at %s could not be captured; "
-                           "verify the compiler, linker and runtime files",
+        return ZCL_ERR(-1, "Cannot capture the build tools at %s. "
+                           "Check that the compiler, linker and runtime files "
+                           "are installed and readable, then retry.",
                        VCS_BUILD_COMPILER_V1);
 #endif
     if (!vcs_toolchain_capsule_v1_root(&capsule, out))

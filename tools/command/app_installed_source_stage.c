@@ -63,17 +63,17 @@ bool app_installed_source_stage(const struct app_installed_source *source,
     if (!ais_stage_inputs(source, scratch, scratch_cap, source_path, source_cap))
         return app_installed_source_message(why, why_cap, "Verified retained source and output buffers are required.");
     if (!platform_temp_directory_create("z23-installed-source-", scratch, scratch_cap))
-        return app_installed_source_message(why, why_cap, "Cannot create private source scratch.");
+        return app_installed_source_message(why, why_cap, "Cannot create a private temporary folder for the app source. Check temporary-folder permissions and free space, then retry.");
     char staged[PLATFORM_TEMP_PATH_MAX + 16];
     if (!ais_stage_reconstruct(source, scratch, staged, sizeof(staged), source_cap))
-        return app_installed_source_message(why, why_cap, "Cannot reconstruct the retained source bundle.");
+        return app_installed_source_message(why, why_cap, "Cannot restore the saved app source. Check temporary-folder permissions and free space, then retry with the verified source bundle.");
     struct vcs_package_prepared prepared;
     vcs_package_prepared_init(&prepared);
     enum vcs_package_prepare_error err = vcs_package_prepare_content(staged, &prepared, why, why_cap);
     bool ok = err == VCS_PACKAGE_PREPARE_OK && ais_stage_matches(source, &prepared);
     vcs_package_prepared_free(&prepared);
     if (!ok) return app_installed_source_message(why, why_cap,
-        "Reconstructed source does not derive the pinned package and recipe.");
+        "Cannot verify that the restored app source matches the saved package and build instructions. Check the source bundle and retry.");
     memcpy(source_path, staged, strlen(staged) + 1);
     return true;
 }

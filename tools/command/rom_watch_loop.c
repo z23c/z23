@@ -90,8 +90,10 @@ static void rom_watch_render_frame(struct json_value *body, bool ok,
     } else {
         /* A fetch error is one diagnostic line, not a loop abort — the next
          * poll may well succeed (node still booting, transient RPC). */
-        (void)snprintf(text, text_size, "rom watch: fetch failed: %s\n",
-                       err[0] ? err : "unknown error");
+        (void)snprintf(text, text_size,
+                       "rom watch: fetch failed: %s. Retrying automatically; "
+                       "press Ctrl-C to stop.\n",
+                       err[0] ? err : "no error details were provided");
     }
 }
 
