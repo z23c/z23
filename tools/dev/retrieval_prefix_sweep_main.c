@@ -51,7 +51,8 @@ int main(int argc, char **argv)
     struct rx_slot slot[6];
     struct zcl_rx_tools tools;
     if (zcl_dev_checkout_root(root, sizeof root) != 0) {
-        rx_main_fail("checkout root is unavailable");
+        rx_main_fail("cannot locate the checkout from this executable's path. "
+                     "Run the helper from the checkout's build/bin directory.");
         return 1;
     }
     slot[0] = (struct rx_slot){checker, sizeof checker, NULL,
@@ -65,7 +66,9 @@ int main(int argc, char **argv)
     slot[4] = (struct rx_slot){jsonq, sizeof jsonq, "ZCL_JSONQ", "build/bin/jsonq"};
     slot[5] = (struct rx_slot){sha3, sizeof sha3, "ZCL_AGENT_SHA3", "build/bin/agent_sha3"};
     if (rx_fill(root, slot, 6) != 0) {
-        rx_main_fail("tool path does not fit");
+        rx_main_fail("a tool path is too long. Use a shorter checkout path or "
+                     "shorten the ZCL_RETRIEVAL_EVAL, ZCL_JSONQ, or ZCL_AGENT_SHA3 "
+                     "override path, then retry.");
         return 1;
     }
     tools.checker = checker;

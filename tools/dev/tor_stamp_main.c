@@ -11,7 +11,10 @@ static int ts_usage(void)
     fprintf(stderr,
             "usage: tor-stamp require-full NODE [CONTEXT]\n"
             "       tor-stamp write-sidecar NODE\n"
-            "       tor-stamp show NODE\n");
+            "       tor-stamp show NODE\n"
+            "NODE is the path to the node executable. Use show to read its Tor stamp,\n"
+            "require-full to check for full Tor support, or write-sidecar to save\n"
+            "the stamp and binary digest beside it. CONTEXT labels a failed check.\n");
     return 2;
 }
 

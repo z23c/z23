@@ -40,7 +40,8 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
     fprintf(stderr,
-            "publish-build-alias: Windows alias publication is unavailable\n");
+            "publish-build-alias: Windows alias publication is unavailable. "
+            "Run this build step on a supported Unix host.\n");
     return 2;
 #else
     struct zcl_publish_alias req;
@@ -49,12 +50,16 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "publish-build-alias: usage: publish-build-alias CANDIDATE "
                 "ALIAS SESSION SOURCE COMPLETE MUTATION EPOCH COMPILER_ID "
-                "PROFILE COMPILE_FLAGS LINK_FLAGS CC CXX [VERIFY_TOOL]\n");
+                "PROFILE COMPILE_FLAGS LINK_FLAGS CC CXX [VERIFY_TOOL]\n"
+                "This is a build-system helper. Retry through the checkout's build\n"
+                "target so it supplies the candidate and verification details.\n");
         return 2;
     }
     if (pba_session_from_exe(session, sizeof session) != 0) {
         fprintf(stderr,
-                "publish-build-alias: epoch verifier is not executable\n");
+                "publish-build-alias: cannot locate the epoch verifier from this "
+                "executable's path. Run the helper from the checkout's build/bin "
+                "directory.\n");
         return 2;
     }
     memset(&req, 0, sizeof req);
