@@ -3,8 +3,11 @@
 #include "vcs/zcode_reproduction_request.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
 #include "codec/cursor.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/package_build.h"
 #include "vcs/zcode_score_receipt.h"
 
@@ -234,4 +237,176 @@ enum vcs_zcode_reproduction_error vcs_zcode_reproduction_request_root(
     sha3_256_write(&sha, wire, sizeof(wire));
     sha3_256_finalize(&sha, out);
     return VCS_ZCODE_REPRODUCTION_OK;
+}
+
+/* PQ requests deliberately have no persistence or execution authority. */
+
+static const uint8_t reproduction_pq_magic[8] = {'Z','2','3','R','R','P','Q','\n'};
+
+struct reproduction_pq_span { const void *p; size_t n; };
+
+static bool reproduction_pq_disjoint(const struct reproduction_pq_span *s,
+                                      size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!s[i].p || s[i].n > UINTPTR_MAX - (uintptr_t)s[i].p) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t a = (uintptr_t)s[i].p, b = (uintptr_t)s[j].p;
+            if (a <= b ? b - a < s[i].n : a - b < s[j].n) return false;
+        }
+    }
+    return true;
+}
+
+static bool reproduction_pq_triple_char(unsigned char c)
+{
+    switch (c) {
+    case '_': return true;
+    default: return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    }
+}
+
+static bool reproduction_pq_triple_tail(const char triple[64], size_t n)
+{
+    for (; n < 64; ++n) if (triple[n]) return false;
+    return true;
+}
+
+static bool reproduction_pq_triple(const char triple[64])
+{
+    size_t n = 0, hyphens = 0, component = 0;
+    while (n < 64 && triple[n]) {
+        unsigned char c = (unsigned char)triple[n++];
+        if (c == '-') {
+            if (!component) return false;
+            ++hyphens;
+            component = 0;
+        } else {
+            if (!reproduction_pq_triple_char(c)) return false;
+            ++component;
+        }
+    }
+    if (n == 64 || !component || hyphens < 2) return false;
+    return reproduction_pq_triple_tail(triple, n);
+}
+
+static bool reproduction_pq_fields(const struct zcode_reproduction_request_pq *r)
+{
+    const uint8_t *roots[] = {r->source_root, r->recipe_lock_root,
+        r->expected_artifact_root, r->requester_pk};
+    for (size_t i = 0; i < 4; ++i)
+        if (!zcl_bytes_any_set(roots[i], i == 3 ? 48 : 32)) return false;
+    return r->deadline_unix >= r->requested_at_unix &&
+        r->min_distinct_reproducers != 0 && reproduction_pq_triple(r->target_triple);
+}
+
+static void reproduction_pq_encode(const struct zcode_reproduction_request_pq *r,
+                                   uint8_t body[240])
+{
+    memcpy(body, reproduction_pq_magic, 8);
+    zcl_write_u16_le(body + 8, 1);
+    zcl_write_u16_le(body + 10, ZCL_SLHDSA_ENV_SHAKE_192S);
+    memcpy(body + 12, r->source_root, 32);
+    memcpy(body + 44, r->recipe_lock_root, 32);
+    memcpy(body + 76, r->expected_artifact_root, 32);
+    memcpy(body + 108, r->requester_pk, 48);
+    zcl_write_u64_le(body + 156, r->requested_at_unix);
+    zcl_write_u64_le(body + 164, r->deadline_unix);
+    zcl_write_u32_le(body + 172, r->min_distinct_reproducers);
+    memcpy(body + 176, r->target_triple, 64);
+}
+
+static void reproduction_pq_decode(const uint8_t body[240],
+                                   struct zcode_reproduction_request_pq *r)
+{
+    memset(r, 0, sizeof(*r));
+    memcpy(r->source_root, body + 12, 32);
+    memcpy(r->recipe_lock_root, body + 44, 32);
+    memcpy(r->expected_artifact_root, body + 76, 32);
+    memcpy(r->requester_pk, body + 108, 48);
+    r->requested_at_unix = zcl_read_u64_le(body + 156);
+    r->deadline_unix = zcl_read_u64_le(body + 164);
+    r->min_distinct_reproducers = zcl_read_u32_le(body + 172);
+    memcpy(r->target_triple, body + 176, 64);
+}
+
+bool zcode_reproduction_request_pq_sign(
+    const struct zcode_reproduction_request_pq *request,
+    const uint8_t pk[48], const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct reproduction_pq_span spans[] = {
+        {request, sizeof(*request)}, {pk, 48}, {sk, 96},
+        {out, out_cap}, {out_len, sizeof(*out_len)}};
+    if (!reproduction_pq_disjoint(spans, 5)) return false;
+    if (out_cap < ZCODE_REPRODUCTION_REQUEST_PQ_WIRE_BYTES) return false;
+    if (!reproduction_pq_fields(request)) return false;
+    if (memcmp(request->requester_pk, pk, 48) || memcmp(pk, sk + 48, 48))
+        return false;
+    uint8_t scratch[ZCODE_REPRODUCTION_REQUEST_PQ_WIRE_BYTES];
+    size_t sig_len = 0;
+    reproduction_pq_encode(request, scratch);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_REPRODUCTION_REQUEST_PQ_DOMAIN, scratch, 240, sk, 96,
+        scratch + 240, sizeof(scratch) - 240, &sig_len);
+    if (ok) ok = sig_len == 16224;
+    if (ok) ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_REPRODUCTION_REQUEST_PQ_DOMAIN, scratch, 240, pk, 48,
+        scratch + 240, 16224);
+    if (ok) {
+        memcpy(out, scratch, sizeof(scratch));
+        *out_len = sizeof(scratch);
+    }
+    memory_cleanse(scratch, sizeof(scratch));
+    return ok;
+}
+
+static bool reproduction_pq_header(const uint8_t *wire, size_t len)
+{
+    if (len != ZCODE_REPRODUCTION_REQUEST_PQ_WIRE_BYTES) return false;
+    return memcmp(wire, reproduction_pq_magic, 8) == 0 &&
+        zcl_read_u16_le(wire + 8) == 1 &&
+        zcl_read_u16_le(wire + 10) == ZCL_SLHDSA_ENV_SHAKE_192S;
+}
+
+static bool reproduction_pq_admitted(
+    const struct zcode_reproduction_request_pq *r, uint64_t now,
+    const uint8_t expected_pk[48])
+{
+    if (!reproduction_pq_fields(r)) return false;
+    if (now < r->requested_at_unix || now > r->deadline_unix) return false;
+    return !expected_pk || memcmp(expected_pk, r->requester_pk, 48) == 0;
+}
+
+bool zcode_reproduction_request_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now,
+    const uint8_t expected_pk[48], struct zcode_reproduction_request_pq *out)
+{
+    const struct reproduction_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {expected_pk, 48}};
+    if (!reproduction_pq_disjoint(spans, expected_pk ? 3 : 2)) return false;
+    if (!reproduction_pq_header(wire, wire_len)) return false;
+    struct zcode_reproduction_request_pq candidate;
+    reproduction_pq_decode(wire, &candidate);
+    bool ok = reproduction_pq_admitted(&candidate, now, expected_pk);
+    if (ok) ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_REPRODUCTION_REQUEST_PQ_DOMAIN, wire, 240,
+        candidate.requester_pk, 48, wire + 240, 16224);
+    if (ok) {
+        candidate.verified = true;
+        memcpy(out, &candidate, sizeof(candidate));
+    }
+    memory_cleanse(&candidate, sizeof(candidate));
+    return ok;
+}
+
+bool zcode_reproduction_request_pq_active(
+    const struct zcode_reproduction_request_pq *request,
+    const uint8_t source_root[32], const uint8_t recipe_lock_root[32], uint64_t now)
+{
+    if (!request || !source_root || !recipe_lock_root) return false;
+    if (!request->verified || !reproduction_pq_fields(request)) return false;
+    if (now < request->requested_at_unix || now > request->deadline_unix) return false;
+    return memcmp(source_root, request->source_root, 32) == 0 &&
+        memcmp(recipe_lock_root, request->recipe_lock_root, 32) == 0;
 }

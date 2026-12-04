@@ -4,6 +4,7 @@
 #define ZCL_VCS_ZCODE_REPRODUCTION_REQUEST_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #define VCS_ZCODE_REPRODUCTION_REQUEST_DOMAIN \
@@ -87,5 +88,37 @@ enum vcs_zcode_reproduction_error vcs_zcode_reproduction_request_parse(
 enum vcs_zcode_reproduction_error vcs_zcode_reproduction_request_root(
     const struct vcs_zcode_reproduction_request_v1 *request,
     uint8_t out[32]);
+
+#define ZCODE_REPRODUCTION_REQUEST_PQ_DOMAIN "z23.zcode.reproduction_request.pq.v1"
+#define ZCODE_REPRODUCTION_REQUEST_PQ_BODY_BYTES 240u
+#define ZCODE_REPRODUCTION_REQUEST_PQ_WIRE_BYTES 16464u
+
+struct zcode_reproduction_request_pq {
+    uint8_t source_root[32];
+    uint8_t recipe_lock_root[32];
+    uint8_t expected_artifact_root[32];
+    uint8_t requester_pk[48];
+    uint64_t requested_at_unix;
+    uint64_t deadline_unix;
+    uint32_t min_distinct_reproducers;
+    char target_triple[64];
+    bool verified;
+};
+
+/* Pure codecs: all supplied spans must be pairwise disjoint and accessible.
+ * Sign uses the entire out_cap span for alias checks. Failure leaves outputs
+ * unchanged. Verify alone sets verified; callers must preserve that provenance.
+ * A NULL expected_pk disables the optional signer pin. Times are inclusive. */
+[[nodiscard]] bool zcode_reproduction_request_pq_sign(
+    const struct zcode_reproduction_request_pq *request,
+    const uint8_t pk[48], const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool zcode_reproduction_request_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now,
+    const uint8_t expected_pk[48], struct zcode_reproduction_request_pq *out);
+[[nodiscard]] bool zcode_reproduction_request_pq_active(
+    const struct zcode_reproduction_request_pq *request,
+    const uint8_t source_root[32], const uint8_t recipe_lock_root[32],
+    uint64_t now);
 
 #endif /* ZCL_VCS_ZCODE_REPRODUCTION_REQUEST_H */
