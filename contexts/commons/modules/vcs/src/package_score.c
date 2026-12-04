@@ -377,13 +377,13 @@ bool vcs_score_set_add(struct vcs_score_set *set, const char *unit,
                        size_t len)
 {
     if (!set || (!unit && len > 0)) {
-        LOG_FAIL(SCORE_LOG, "null set/unit in set_add");
+        LOG_FAIL(SCORE_LOG, "Cannot score this code: supply a unit set and the source bytes.");
         return false;
     }
     if (len == 0)
         return true;
     if (len > VCS_SCORE_MAX_UNIT_BYTES) {
-        LOG_FAIL(SCORE_LOG, "unit over %u bytes dropped",
+        LOG_FAIL(SCORE_LOG, "Cannot score this code unit: it exceeds the %u-byte limit. Split it into smaller units.",
                  VCS_SCORE_MAX_UNIT_BYTES);
         return false;
     }
@@ -393,7 +393,7 @@ bool vcs_score_set_add(struct vcs_score_set *set, const char *unit,
         char **nitems = zcl_realloc(set->items, ncap * sizeof(*nitems),
                                     "score_set_items");
         if (!nitems) {
-            LOG_FAIL(SCORE_LOG, "grow unit set to %zu", ncap);
+            LOG_FAIL(SCORE_LOG, "Not enough memory to track %zu code units. Close other applications and try again.", ncap);
             return false;
         }
         set->items = nitems;
@@ -401,7 +401,7 @@ bool vcs_score_set_add(struct vcs_score_set *set, const char *unit,
     }
     char *copy = zcl_malloc(len + 1u, "score_unit");
     if (!copy) {
-        LOG_FAIL(SCORE_LOG, "copy %zu-byte unit", len);
+        LOG_FAIL(SCORE_LOG, "Not enough memory to copy this %zu-byte code unit. Close other applications and try again.", len);
         return false;
     }
     memcpy(copy, unit, len);

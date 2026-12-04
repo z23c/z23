@@ -216,7 +216,7 @@ bool vcs_verifier_policy_load(struct vcs_verifier_policy *policy,
         fclose(f);
         if (err_out)
             *err_out = VCS_VERIFIER_POLICY_ERR_IO;
-        LOG_FAIL(POLICY_LOG, "alloc policy text for %s", path);
+        LOG_FAIL(POLICY_LOG, "Not enough memory to read verifier policy %s. Close other applications and try again.", path);
     }
     size_t len = fread(text, 1, VCS_VERIFIER_POLICY_MAX_FILE_BYTES, f);
     bool bad = ferror(f) || !feof(f); /* !feof: longer than the bound */

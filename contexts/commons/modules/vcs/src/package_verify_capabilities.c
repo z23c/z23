@@ -794,13 +794,13 @@ static bool pkgcap_options_ok(const struct vcs_pkgcap_options *options,
     if (!options || !options->package_dir || !options->package_dir[0])
         return pkgcap_verdict(out, VCS_PKGCAP_UNPROVEN,
                               VCS_PKGCAP_RULE_NULL_ARGUMENT,
-                              "no package directory supplied");
+                              "No package directory supplied. Choose the package folder to check.");
     if (!options->table_path || !options->table_path[0])
         return pkgcap_verdict(
             out, VCS_PKGCAP_UNPROVEN, VCS_PKGCAP_RULE_NO_TABLE,
-            "no capability symbol table supplied: without one the claim can "
-            "only be believed, and a believed claim is what this check "
-            "exists to replace");
+            "No capability symbol table supplied. Provide the pinned symbol "
+            "table so the package's declared permissions can be checked "
+            "against its source.");
     return true;
 }
 
