@@ -132,6 +132,8 @@ static int apply_znam_register(struct node_db *ndb, const struct transaction *tx
 {
     if (!have_owner)
         return 0;   /* owner unresolvable → reject (non-P2PKH input) */
+    if (height < 0 || height > INT32_MAX - ZNAM_REGISTRATION_TERM_BLOCKS)
+        return 1;   /* expiry cannot be represented; caller logs refusal */
     struct znam_entry existing;
     if (db_znam_find(ndb, zm->name, &existing))
         return 0;   /* FCFS: name already taken */
@@ -221,6 +223,8 @@ static int apply_znam_renew(struct node_db *ndb, const struct transaction *tx,
     if (!db_znam_find(ndb, zm->name, &e))
         return 0;   /* name must exist */
     int32_t base = e.expiry_height > height ? e.expiry_height : height;
+    if (height < 0 || base > INT32_MAX - ZNAM_REGISTRATION_TERM_BLOCKS)
+        return 1;   /* preserve the existing row; caller logs refusal */
     e.expiry_height = base + ZNAM_REGISTRATION_TERM_BLOCKS;
     memcpy(e.last_update_txid, tx->hash.data, 32);
     return !db_znam_save(ndb, &e);

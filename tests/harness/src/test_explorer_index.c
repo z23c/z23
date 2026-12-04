@@ -97,6 +97,46 @@ static bool run_znam_op(struct node_db *ndb, const uint8_t *script,
 /* Owner-authorization + RENEW-fold regressions for apply_znam (path A).
  * Bug 1: SET_RECORD/SET_TEXT applied with no owner check (identity spoof).
  * Bug 2: RENEW was a silent no-op. */
+static int test_znam_registration_bounds(struct node_db *ndb)
+{
+    uint8_t script[256];
+    struct znam_entry row = {0};
+    const int limit = INT32_MAX - ZNAM_REGISTRATION_TERM_BLOCKS;
+    size_t len = znam_build_register(script, sizeof(script), "znbounds",
+                                     ZNAM_TYPE_TADDR, "t1target");
+    if (!run_znam_op(ndb, script, len, 0xA1, 0, limit + 1) ||
+        db_znam_find(ndb, "znbounds", &row))
+        return 1;
+    if (!run_znam_op(ndb, script, len, 0xA1, 0, limit) ||
+        !db_znam_find(ndb, "znbounds", &row) ||
+        row.expiry_height != INT32_MAX)
+        return 1;
+    return 0;
+}
+
+static int test_znam_renewal_bounds(struct node_db *ndb)
+{
+    uint8_t script[256];
+    struct znam_entry row = {0}, after = {0};
+    const int limit = INT32_MAX - ZNAM_REGISTRATION_TERM_BLOCKS;
+    if (!db_znam_find(ndb, "znbounds", &row))
+        return 1;
+    size_t len = znam_build_renew(script, sizeof(script), "znbounds");
+    if (!run_znam_op(ndb, script, len, 0xA1, 0, 100) ||
+        !db_znam_find(ndb, "znbounds", &after) ||
+        after.expiry_height != row.expiry_height ||
+        memcmp(after.last_update_txid, row.last_update_txid, 32) != 0)
+        return 1;
+    row.expiry_height = limit;
+    if (!db_znam_save(ndb, &row) ||
+        !run_znam_op(ndb, script, len, 0xA1, 0, 100) ||
+        !db_znam_find(ndb, "znbounds", &after) ||
+        after.expiry_height != INT32_MAX)
+        return 1;
+    printf("znam expiry bounds: OK\n");
+    return 0;
+}
+
 static int test_znam_apply_auth(struct node_db *ndb)
 {
     int failures = 0;
@@ -1095,6 +1135,8 @@ int test_explorer_index(void)
 
     /* ZNAM apply-path authorization + RENEW regressions (same node.db). */
     failures += test_znam_apply_auth(&ndb);
+    failures += test_znam_registration_bounds(&ndb);
+    failures += test_znam_renewal_bounds(&ndb);
 
     node_db_close(&ndb);
 
