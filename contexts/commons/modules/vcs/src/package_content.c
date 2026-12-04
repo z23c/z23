@@ -103,10 +103,10 @@ static bool content_manifest_matches(const struct vcs_package_manifest *manifest
         !vcs_package_manifest_root(manifest, derived) ||
         memcmp(derived, package_root, 32) != 0 ||
         manifest->files[file_index].size > SIZE_MAX)
-        LOG_FAIL(CONTENT_LOG, "content file manifest/root mismatch");
+        LOG_FAIL(CONTENT_LOG, "Could not match the requested file to this package; verify the package file list and content hash before retrying.");
     for (size_t i = 1; i < manifest->count; i++) {
         if (strcmp(manifest->files[i - 1].path, manifest->files[i].path) >= 0)
-            LOG_FAIL(CONTENT_LOG, "content manifest is not in canonical path order");
+            LOG_FAIL(CONTENT_LOG, "The package file list is not in the required path order; use the package manifest builder to sort it before retrying.");
     }
     return true;
 }

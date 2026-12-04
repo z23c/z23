@@ -77,14 +77,14 @@ static const struct json_value *fastobj_sidecar_key_components(
 {
     const char *schema = json_get_str(json_get(doc, "schema"));
     if (!schema || strcmp(schema, VCS_FASTOBJ_SIDECAR_SCHEMA) != 0) {
-        (void)snprintf(err, err_cap, "sidecar schema is not %s",
+        (void)snprintf(err, err_cap, "Cache metadata must use %s; rebuild this cache entry to refresh it.",
                        VCS_FASTOBJ_SIDECAR_SCHEMA);
         return NULL;
     }
     const struct json_value *kc = json_get(doc, "key_components");
     if (!kc || kc->type != JSON_OBJ) {
         (void)snprintf(err, err_cap,
-                       "sidecar has no key_components object");
+                       "Cache metadata is missing its key_components object; rebuild this cache entry to refresh it.");
         return NULL;
     }
     return kc;

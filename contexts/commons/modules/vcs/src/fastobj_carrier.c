@@ -695,7 +695,7 @@ static bool fc_export_put_manifest(struct vcs_package_store *store,
     bool ok = true;
     if (!vcs_package_manifest_serialize(manifest, wire, wire_len) ||
         !vcs_package_manifest_root(manifest, root)) {
-        (void)snprintf(err, err_cap, "carrier manifest serialize failed");
+        (void)snprintf(err, err_cap, "Could not prepare the cache package file list; check the cache entries and try exporting again.");
         ok = false;
     }
     uint8_t stored_root[32] = {0};
@@ -708,7 +708,7 @@ static bool fc_export_put_manifest(struct vcs_package_store *store,
             ok = false;
         } else if (memcmp(stored_root, root, 32) != 0) {
             (void)snprintf(err, err_cap,
-                           "store computed a different carrier root");
+                           "The stored cache package does not match its expected content hash; verify the local store before retrying the export.");
             ok = false;
         }
     }
