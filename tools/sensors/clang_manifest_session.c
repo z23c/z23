@@ -950,12 +950,14 @@ int cm_session_main(int argc, char **argv)
         return 2;
     }
     if (getcwd(ss.cwd, sizeof(ss.cwd)) == NULL) {
-        fprintf(stderr, "clang-manifest: session: no current directory\n");
+        fprintf(stderr, "clang-manifest: session: cannot access the current directory; "
+                        "change to an accessible checkout directory and try again\n");
         return 2;
     }
     buf = zcl_malloc(CM_SESSION_LINE_MAX + 1, "clang_manifest.session_line");
     if (buf == NULL) {
-        fprintf(stderr, "clang-manifest: session: no memory for a request\n");
+        fprintf(stderr, "clang-manifest: session: not enough memory to read a request; "
+                        "free memory or close other programs and try again\n");
         return 2;
     }
     ss.inject_mismatch = inject != NULL && strcmp(inject, "1") == 0;

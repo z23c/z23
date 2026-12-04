@@ -55,7 +55,7 @@ bool cm_absolute(struct cm_core *c, const char *path, char out[PATH_MAX])
                 ? snprintf(joined, sizeof(joined), "%s", path)
                 : snprintf(joined, sizeof(joined), "%s/%s", c->root, path);
     if (w < 0 || (size_t)w >= sizeof(joined) || (size_t)w >= PATH_MAX)
-        return cm_fail(c, "path too long: %s", path);
+        return cm_fail(c, "path too long; use a shorter checkout or file path: %s", path);
     if (realpath(joined, out) != NULL)
         return true;
     memcpy(out, joined, (size_t)w + 1);

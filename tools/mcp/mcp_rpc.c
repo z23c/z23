@@ -843,7 +843,8 @@ static void mcp_do_tools_call(const struct mcp_endpoint *ep,
     struct mcp_refusal why = {0};
     bool is_error = false, ok = true;
     if (!tool) {
-        mcp_reply_error(reply, id, MCP_ERR_INVALID_PARAMS, "unknown tool");
+        mcp_reply_error(reply, id, MCP_ERR_INVALID_PARAMS,
+                        "unknown tool; use tools/list to find an available tool name");
         return;
     }
     if (args && args->type != JSON_OBJ) {
@@ -866,7 +867,8 @@ static void mcp_do_tools_call(const struct mcp_endpoint *ep,
         mcp_reply_tool_text(reply, id, ep, text.p ? text.p : "", text.len,
                             is_error);
     else
-        mcp_reply_error(reply, id, MCP_ERR_INTERNAL, "tool failed");
+        mcp_reply_error(reply, id, MCP_ERR_INTERNAL,
+                        "tool failed to produce a reply; check the server logs for details");
     mcp_buf_free(&text);
     json_free(&empty);
 }
