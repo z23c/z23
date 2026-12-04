@@ -249,7 +249,7 @@ static void operator_push_security_posture(
     json_push_kv_str(&posture, "next_action",
                      capture->security_posture_next_action[0]
                          ? capture->security_posture_next_action
-                         : "inspect security posture");
+                         : "Check the node's security status for details before making it publicly available.");
     json_push_kv(parent, "security_posture", &posture);
     json_free(&posture);
 }

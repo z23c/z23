@@ -249,7 +249,7 @@ bool onion_remote_status_check_args(const struct json_value *onion,
     if (timeout->type != JSON_INT || v < ONION_REMOTE_STATUS_TIMEOUT_MIN ||
         v > ONION_REMOTE_STATUS_TIMEOUT_MAX) {
         rs_fail(err, ZCL_NATIVE_BODY_INVALID, "BAD_TIMEOUT",
-                "timeout_secs must be an integer 5..60");
+                "Choose a timeout of 5 to 60 seconds using a whole number for timeout_secs, then try again.");
         return false;
     }
     *timeout_out = (int)v;

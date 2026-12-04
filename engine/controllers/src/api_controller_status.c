@@ -778,7 +778,7 @@ void api_refold_status_json(struct json_value *result)
                          : "missing_verified_anchor_snapshot");
     json_push_kv_str(result, "next_action",
                      status_ok ? st.next_action
-                               : "check anchor snapshot status internals");
+                               : "Snapshot status is unavailable. Try again; if this continues, check the node log for snapshot errors.");
 
     struct json_value checkpoint;
     json_init(&checkpoint);
