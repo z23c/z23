@@ -118,7 +118,8 @@ bool app_copy_build_store(const char *datadir, const uint8_t fork[32],
                             "records");
     if (!ok)
         zcl_package_copy_fail(reply, "PATH_TOO_LONG", false,
-                              "the datadir path is too long", datadir);
+                              "The data directory path is too long to store "
+                              "this build. Use a shorter data directory path.", datadir);
     return ok;
 }
 

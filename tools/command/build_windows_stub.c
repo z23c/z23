@@ -66,7 +66,8 @@ bool zcl_native_ops_host_build_try_run(const char *const *words, size_t count,
     (void)words;
     (void)count;
     (void)consumed;
-    (void)fprintf(stderr, "devbuild: the build queue needs a POSIX host\n");
+    (void)fprintf(stderr, "devbuild: the build queue is unavailable on Windows. "
+                          "Run this command on a Linux or other POSIX host.\n");
     *rc = BA_EXIT_USAGE;
     return true;
 }

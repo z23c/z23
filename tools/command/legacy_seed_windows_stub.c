@@ -40,7 +40,8 @@ bool lseed_datadir_in_use(const char *datadir, long *pid_out)
 
 static enum lseed_refusal unsupported(char *why, size_t cap)
 {
-    (void)snprintf(why, cap, "legacy seed is not available on Windows");
+    (void)snprintf(why, cap, "Legacy seed is unavailable on Windows. "
+                           "Run this command on a supported POSIX host.");
     return LSEED_BAD_INPUT;
 }
 
