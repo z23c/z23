@@ -33,7 +33,7 @@ bool boot_supervisor_backstop_register(struct boot_svc_ctx *svc)
         boot_error_report(BOOT_ERROR_FATAL,
             "BOOT_SUPERVISOR_BACKSTOP_REGISTER_REFUSED",
             "supervisor.backstop",
-            "supervisor backstop register refused: no boot service context",
+            "Cannot set up the background-task watchdog: startup information is missing. Restart Z23 to try again.",
             NULL, 0,
             "stage=supervisor_backstop_no_context");
         return false;

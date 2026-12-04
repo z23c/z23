@@ -35,10 +35,10 @@ static bool boot_canary_watch_start(void *ctx)
     if (!canary_sentinel_watch_resolve_dir(dir, sizeof(dir)))
         dir[0] = '\0';
     if (canary_sentinel_poll_is_registered())
-        printf("[canary-watch] armed: 60s supervised sentinel scan (dir=%s)\n",
+        printf("[canary-watch] checking saved chain-test results every 60 seconds (dir=%s)\n",
                dir[0] ? dir : "unresolved");
     else
-        printf("[canary-watch] dormant (supervisor registration missed)\n");
+        printf("[canary-watch] automatic chain-test checks could not start; restart Z23 to try again\n");
     return true; /* non-fatal: introspection still works either way */
 }
 
@@ -55,7 +55,7 @@ bool boot_canary_watch_register(struct boot_svc_ctx *svc)
         boot_error_report(BOOT_ERROR_FATAL,
             "BOOT_CANARY_WATCH_REGISTER_REFUSED",
             "canary.watch",
-            "canary watch register refused: no boot service context",
+            "Cannot set up automatic chain-test checks: startup information is missing. Restart Z23 to try again.",
             NULL, 0,
             "stage=canary_watch_no_context");
         return false;

@@ -65,8 +65,8 @@ void boot_block_prefetch_start(const struct app_context *ctx,
         return; /* lever OFF (default) — no worker, cold reads as today */
     if (!ms) {
         LOG_WARN("block_prefetch",
-                 "[block_prefetch] -prefetch-blocks set but no main_state; "
-                 "skipping (fold reads cold)");
+                 "[block_prefetch] -prefetch-blocks requested, but chain state is unavailable; "
+                 "blocks will be read when needed");
         return;
     }
 
@@ -78,11 +78,11 @@ void boot_block_prefetch_start(const struct app_context *ctx,
                               boot_bp_cursor, NULL,
                               boot_bp_pos, ms)) {
         LOG_WARN("block_prefetch",
-                 "[block_prefetch] start failed — fold reads cold (fail-safe)");
+                 "[block_prefetch] could not start reading blocks ahead; blocks will be read when needed");
         return;
     }
     LOG_INFO("block_prefetch",
-             "[block_prefetch] -prefetch-blocks: read-ahead worker started");
+             "[block_prefetch] -prefetch-blocks: reading upcoming blocks ahead to reduce disk waits");
 }
 
 void boot_block_prefetch_stop(void)
