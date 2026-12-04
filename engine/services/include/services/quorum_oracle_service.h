@@ -13,10 +13,11 @@
  * repair pages never downgrade or refresh that current-height evidence.
  *
  * Verdict logic:
- *   - If at least `min_agree` non-error sources return the same hash,
- *     the quorum matches.
+ *   - If a unique largest group of non-error sources returns the same hash
+ *     and meets `min_agree`, the quorum matches.
  *   - If two sources return DIFFERENT non-error hashes, the quorum
  *     disagrees and oracle_policy is fed the disagreement.
+ *   - A tied peer tally reports a split and contributes no agreement.
  *
  * Callers that need stronger trust than "zclassicd only" (e.g.
  * rolling-anchor window commit) should consult this service. */
@@ -40,10 +41,10 @@ enum quorum_oracle_source {
 };
 
 struct quorum_oracle_source_result {
-    bool present;                /* did this source contribute a hash? */
+    bool present;                /* source supplied evidence or reported an error */
     bool error;                  /* present && error → RPC/IO failure */
-    char hash_hex[65];           /* lowercased, NUL-terminated */
-    int peer_count;              /* QO_SRC_PEER: unique live peers in vote */
+    char hash_hex[65];           /* on peer tie, a tied hash differing from local */
+    int peer_count;              /* QO_SRC_PEER: live peers backing hash_hex */
 };
 
 enum quorum_oracle_verdict {
@@ -61,7 +62,7 @@ struct quorum_oracle_result {
 };
 
 struct quorum_oracle_config {
-    int min_agree;               /* default 2 */
+    int min_agree;               /* 1..QO_SRC_NUM; NULL config defaults to 2 */
 };
 
 void quorum_oracle_init(const struct quorum_oracle_config *cfg);
@@ -69,8 +70,8 @@ void quorum_oracle_init(const struct quorum_oracle_config *cfg);
 /* Synchronous probe. Returns ZCL_OK on a completed probe (verdict +
  * per-source fields populated in *out, including QO_VERDICT_NO_DATA);
  * returns non-ok only on logic-level argument failure (NULL out,
- * negative height). On QO_VERDICT_QUORUM_SPLIT the disagreement is
- * forwarded to oracle_policy. */
+ * negative height), or an invalid configured threshold. A pair of
+ * disagreeing hashes is forwarded to oracle_policy when the quorum splits. */
 struct zcl_result quorum_oracle_probe(int height, struct quorum_oracle_result *out);
 
 void quorum_oracle_record_peer_header_vote(uint32_t peer_id,
@@ -101,11 +102,14 @@ struct qo_peer_vote_view {
     int64_t  unix_time;   /* wall clock when the vote was recorded */
 };
 
-/* Copies up to `max` present votes into out[]; returns the number copied. */
+/* Copies up to `max` live votes into out[]; returns the number copied. */
 int quorum_oracle_peer_votes_snapshot(struct qo_peer_vote_view *out,
                                       size_t max);
 
 #ifdef ZCL_TESTING
+/* Reset one-shot initialization between threshold fixtures. */
+void quorum_oracle_config_reset_for_test(void);
+
 /* Clear only the in-memory peer-vote register. Tests use this to prove its
  * bounded replacement semantics without resetting unrelated oracle policy or
  * probe counters. */
