@@ -740,7 +740,7 @@ bool proof_validate_stage_init(struct main_state *ms)
 {
     if (!ms) LOG_FAIL("proof_validate", "init: NULL main_state");
     sqlite3 *db = progress_store_db();
-    if (!db) LOG_FAIL("proof_validate", "init: progress_store not open");
+    if (!db) LOG_FAIL("proof_validate", "Cannot start checking block proofs: the sync progress database is not open. Check earlier database errors in the log.");
     pthread_mutex_lock(&g_lock);
     if (g_stage != NULL) {
         bool same = (g_ms == ms);
@@ -768,7 +768,7 @@ bool proof_validate_stage_init(struct main_state *ms)
     g_stage = s;
     pthread_mutex_unlock(&g_lock);
 
-    LOG_INFO("proof_validate", "[proof_validate] stage initialised");
+    LOG_INFO("proof_validate", "[proof_validate] Ready to check block proofs.");
     return true;
 }
 

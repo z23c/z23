@@ -827,7 +827,7 @@ bool script_validate_stage_init(struct main_state *ms)
 
     sqlite3 *db = progress_store_db();
     if (!db) LOG_FAIL("script_validate",
-        "init: progress_store not open");
+        "Cannot start checking transaction scripts: the sync progress database is not open. Check earlier database errors in the log.");
 
     pthread_mutex_lock(&g_lock);
     if (g_stage != NULL) {
@@ -860,7 +860,7 @@ bool script_validate_stage_init(struct main_state *ms)
         g_prevout = script_validate_created_index_prevout;
     pthread_mutex_unlock(&g_lock);
 
-    LOG_INFO("script_validate", "[script_validate] stage initialised");
+    LOG_INFO("script_validate", "[script_validate] Ready to check transaction scripts.");
     return true;
 }
 

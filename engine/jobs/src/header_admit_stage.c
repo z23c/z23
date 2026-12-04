@@ -669,7 +669,7 @@ bool header_admit_stage_init(struct main_state *ms)
 
     sqlite3 *db = progress_store_db();
     if (!db) LOG_FAIL("header_admit",
-        "init: progress_store not open");
+        "Cannot start checking incoming block headers: the sync progress database is not open. Check earlier database errors in the log.");
 
     pthread_mutex_lock(&g_lock);
 
@@ -711,7 +711,7 @@ bool header_admit_stage_init(struct main_state *ms)
     pthread_mutex_unlock(&g_lock);
 
     LOG_INFO("header_admit",
-             "[header_admit] stage initialised (authoritative)");
+             "[header_admit] Ready to check incoming block headers.");
     return true;
 }
 
