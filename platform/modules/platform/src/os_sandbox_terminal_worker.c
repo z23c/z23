@@ -308,7 +308,7 @@ static bool pidns_ack(int fd, bool send)
 
 [[noreturn]] static void pidns_setup_fail(int report, pid_t child)
 {
-    static const char message[] = "kit PID wrapper cleanup or handshake failed";
+    static const char message[] = "kit PID wrapper cleanup or handshake failed. The compiler could not start safely; check system resources and try again.";
     if (report >= 0) {
         ssize_t n;
         do { n = write(report, message, sizeof(message) - 1); } while (n < 0 && errno == EINTR);

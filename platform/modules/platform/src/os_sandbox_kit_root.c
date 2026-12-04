@@ -20,7 +20,7 @@
 static struct zcl_result kit_error(const char *stage)
 {
     int error = errno;
-    return ZCL_ERR(-1, "kit root %s: errno=%d (%s)", stage, error, strerror(error));
+    return ZCL_ERR(-1, "Could not prepare the compiler's protected files (%s). Check available memory and sandbox support: errno=%d (%s)", stage, error, strerror(error));
 }
 static bool kit_write_all(int fd, const uint8_t *bytes, size_t length)
 {

@@ -286,7 +286,7 @@ static bool cf_label(const char *root, const wchar_t *sddl, DWORD action)
         ok = error == ERROR_SUCCESS;
         if (!ok)
             LOG_ERROR("confined_process",
-                      "write-root label refused: api=TreeSetNamedSecurityInfoW "
+                      "Could not set protected folder permissions. Check folder access for this account: api=TreeSetNamedSecurityInfoW "
                       "action=%lu win32=%lu", (unsigned long)action,
                       (unsigned long)error);
     }
