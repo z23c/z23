@@ -22,7 +22,7 @@ static struct zcl_result bfr_refuse(
     if (out)
         (void)snprintf(out->first_bad_invariant,
                        sizeof(out->first_bad_invariant), "%s", invariant);
-    return ZCL_ERR(-1, "%s", invariant);
+    return ZCL_ERR(-1, "Build release checks did not pass: %s. Review this check before trying again.", invariant);
 }
 
 static void bfr_worker_id(const uint8_t pubkey[32], char out[65])

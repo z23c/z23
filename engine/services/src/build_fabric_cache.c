@@ -314,7 +314,7 @@ static struct zcl_result bfc_corrupt(
     struct build_fabric_cache_report *report, const char *detail)
 {
     report->disposition = BUILD_FABRIC_CACHE_CORRUPT;
-    return ZCL_ERR(-1, "exact build cache refused: %s", detail);
+    return ZCL_ERR(-1, "Saved build results could not be reused: %s. Retry with a fresh build.", detail);
 }
 
 static void bfc_report_reset(struct build_fabric_cache_report *report)

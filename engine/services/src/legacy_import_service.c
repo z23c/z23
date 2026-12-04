@@ -971,24 +971,24 @@ static void legacy_import_log_pass12_failure(int code, int num_files,
     switch (code) {
     case LEGACY_IMPORT_OOM_FLAGS:
         LOG_WARN_IN("legacy_import_service_run", "legacy_import",
-                    "legacy_import: OOM allocating %d file-match flags", num_files);
+                    "Not enough memory to check %d legacy block files. Close other apps and retry the import.", num_files);
         break;
     case LEGACY_IMPORT_ABORT_P1:
         LOG_INFO_IN("legacy_import_service_run", "legacy_import",
-                    "legacy import aborted: shutdown requested (pass 1)");
+                    "Legacy import stopped because the node is shutting down (pass 1).");
         break;
     case LEGACY_IMPORT_THREAD_P1:
         LOG_WARN_IN("legacy_import_service_run", "legacy_import",
-                    "legacy_import: failed to start pass-1 scan thread");
+                    "Could not start scanning legacy block files (pass 1). Close other apps and retry the import.");
         legacy_import_join_started(batch->threads, batch->started);
         break;
     case LEGACY_IMPORT_ABORT_P2:
         LOG_INFO_IN("legacy_import_service_run", "legacy_import",
-                    "legacy import aborted: shutdown requested (pass 2)");
+                    "Legacy import stopped because the node is shutting down (pass 2).");
         break;
     case LEGACY_IMPORT_UNSTABLE:
         LOG_WARN_IN("legacy_import_service_run", "legacy_import",
-                    "legacy block file changed during immutable pass 2");
+                    "A legacy block file changed while being read (pass 2). Retry the import using a stable copy of the block files.");
         break;
     default:
         break;
