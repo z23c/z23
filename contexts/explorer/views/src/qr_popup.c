@@ -152,7 +152,7 @@ static void draw_card_header(struct zcl_present_canvas *canvas,
                             COLOR_INK);
     const char *subtitle = is_deposit
         ? "Scan this code with your wallet"
-        : "Scan or copy the payload";
+        : "Scan this code or copy its text";
     zcl_present_canvas_text(canvas, 25, 127, subtitle, strlen(subtitle), 14u,
                             COLOR_MUTED);
 }
@@ -161,7 +161,7 @@ static void draw_card_payload(struct zcl_present_canvas *canvas,
                               const struct qr_popup_card *card)
 {
     zcl_present_canvas_line(canvas, 24, 528, 415, 528, COLOR_RULE);
-    const char *label = card->is_deposit ? "Address" : "Payload";
+    const char *label = card->is_deposit ? "Address" : "Text";
     zcl_present_canvas_text(canvas, 24, 542, label, strlen(label), 12u,
                             COLOR_MUTED);
     uint32_t address_height = canvas_wrapped_text(
@@ -179,8 +179,8 @@ static void draw_card_payload(struct zcl_present_canvas *canvas,
     }
 
     const char *footer = card->is_deposit
-        ? "C  Copy payment URI        Esc  Close"
-        : "C  Copy payload        Esc  Close";
+        ? "C  Copy payment link        Esc  Close"
+        : "C  Copy text        Esc  Close";
     canvas_center_text(canvas, 642, footer, 11u, COLOR_MUTED);
 }
 

@@ -396,17 +396,17 @@ int ui_present_child_main(void)
         }
         if (nr == 0) break;
         if (errno == EINTR) continue;
-        (void)fprintf(stderr, "Could not read presentation request.\n"); // obs-ok:detached-child-terminal-diagnostic
+        (void)fprintf(stderr, "Could not read the window content. Try opening it again.\n"); // obs-ok:detached-child-terminal-diagnostic
         return 2;
     }
     if (used > ZCL_PRESENT_MODEL_WIRE_MAX) {
-        (void)fprintf(stderr, "Presentation request is oversized.\n"); // obs-ok:detached-child-terminal-diagnostic
+        (void)fprintf(stderr, "There is too much content for this window. Try showing fewer items.\n"); // obs-ok:detached-child-terminal-diagnostic
         return 2;
     }
 
     char why[192];
     if (!ui_present_model_show(raw, used, why, sizeof(why))) {
-        (void)fprintf(stderr, "Presentation window failed: %s\n", why); // obs-ok:detached-child-terminal-diagnostic
+        (void)fprintf(stderr, "Could not open the window: %s\n", why); // obs-ok:detached-child-terminal-diagnostic
         return 1;
     }
     return 0;

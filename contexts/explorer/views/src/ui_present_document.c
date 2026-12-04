@@ -106,7 +106,7 @@ bool ui_present_document_from_model(
 {
     if (!model || !out)
         return document_error(error, error_cap,
-                              "presentation document input is missing");
+                              "This window is missing its content. Try opening it again.");
     *out = (struct ui_present_document){0};
     char why[192];
     if (!zcl_present_model_validate_v1(model, why, sizeof(why)))
@@ -116,7 +116,7 @@ bool ui_present_document_from_model(
     out->is_qr = model->kind == ZCL_PRESENT_MODEL_QR_CARD;
     if (!zcl_present_zclassic_icon_rgba(out->icon, sizeof(out->icon)))
         return document_error(error, error_cap,
-                              "ZClassic presentation icon is unavailable");
+                              "The window icon could not be loaded. Try opening it again.");
     if (out->is_qr)
         return document_compose_qr(out, error, error_cap);
     return document_compose_pages(out, error, error_cap);
