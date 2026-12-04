@@ -28,13 +28,13 @@ bool inv_report_array_grow(void **arr, int *cap, int count,
     while (new_cap <= count) {
         if (new_cap > INT_MAX / 2)
             LOG_FAIL("codeindex.inventory",
-                     "report array '%s' capacity overflow", label);
+                     "The code report has too many '%s' entries. Try a smaller source tree.", label);
         new_cap *= 2;
     }
     size_t bytes;
     if (!zcl_size_mul((size_t)new_cap, elem_size, &bytes))
         LOG_FAIL("codeindex.inventory",
-                 "report array '%s' byte-size overflow", label);
+                 "The code report needs too much memory for '%s'. Try a smaller source tree.", label);
     void *p = zcl_realloc(*arr, bytes, label);
     if (!p) return false;
     *arr = p;

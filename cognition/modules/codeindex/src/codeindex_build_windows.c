@@ -669,7 +669,7 @@ static const char *windows_build_stage(
      * writes that key; without it every Windows `code have` rebuilds. */
     uint8_t sealed_merkle[32];
     if (!windows_source_merkle_now(ci->root, sealed_merkle)) {
-        return "Windows source Merkle root failed";
+        return "Could not fingerprint the Windows source files. Check that the source folder is readable and try again.";
     }
 
     uint8_t built_source_stat[32], built_dep_stat[32];
@@ -677,14 +677,14 @@ static const char *windows_build_stage(
                                built_source_stat, built_dep_stat) ||
         !ci_store_meta_set(*store, "source_merkle_root_sha3",
                            sealed_merkle, sizeof(sealed_merkle))) {
-        return "build or seal Windows staging store failed";
+        return "Could not prepare the new Windows code index. Check available memory and try again.";
     }
 
     if (!windows_source_merkle_held(ci->root, sealed_merkle)) {
         return "source Merkle root changed during Windows rebuild";
     }
     if (!ci_store_write_image_child(*store, stage)) {
-        return "serialize Windows staging store failed";
+        return "Could not save the new Windows code index. Check free disk space and folder permissions, then try again.";
     }
     ci_store_close(*store);
     *store = NULL;

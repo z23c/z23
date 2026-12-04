@@ -613,7 +613,7 @@ static bool inv_guard_index_build(struct inv_scan *s, int file_index,
     size_t bytes;
     if (!zcl_size_mul((size_t)n, sizeof(struct inv_guard_key), &bytes))
         LOG_FAIL("codeindex.inventory",
-                 "body guard index byte-size overflow");
+                 "There are too many conditional definitions to analyze this file. Try a smaller source file.");
     struct inv_guard_key *keys =
         zcl_malloc(bytes, "ci_inventory_body_guard_index");
     if (!keys) return false;
