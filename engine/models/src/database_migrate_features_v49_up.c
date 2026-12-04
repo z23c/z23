@@ -207,12 +207,12 @@ static int db_migrate_step_63(struct node_db *ndb, int *current_ver,
         "COMMIT;"
         "PRAGMA foreign_keys=ON;")) {
         (void)node_db_exec(ndb, "ROLLBACK;PRAGMA foreign_keys=ON;");
-        LOG_ERR("db", "migrate v63: atomic file-offer rebuild failed");
+        LOG_ERR("db", "migrate v63: could not update saved file offers; check the database error above before retrying");
     }
     if (!node_db_exec(ndb,
             "INSERT OR IGNORE INTO schema_migrations(version) "
             "VALUES('063')"))
-        LOG_ERR("db", "migrate v63: migration stamp failed");
+        LOG_ERR("db", "migrate v63: could not record the database update; check the database error above before retrying");
     *floor_ver = 63; /* BREAKING: file_offers CHECK rebuild */
     DB_MIGRATE_PERSIST_VERSION_FLOOR(ndb, 63, *floor_ver);
     *current_ver = 63;
@@ -283,12 +283,12 @@ static int db_migrate_step_64(struct node_db *ndb, int *current_ver,
         "COMMIT;"
         "PRAGMA foreign_keys=ON;")) {
         (void)node_db_exec(ndb, "ROLLBACK;PRAGMA foreign_keys=ON;");
-        LOG_ERR("db", "migrate v64: atomic payment-claim rebuild failed");
+        LOG_ERR("db", "migrate v64: could not update saved payment claims; check the database error above before retrying");
     }
     if (!node_db_exec(ndb,
             "INSERT OR IGNORE INTO schema_migrations(version) "
             "VALUES('064')"))
-        LOG_ERR("db", "migrate v64: migration stamp failed");
+        LOG_ERR("db", "migrate v64: could not record the database update; check the database error above before retrying");
     *floor_ver = 64; /* BREAKING: market_payment_claims CHECK rebuild */
     DB_MIGRATE_PERSIST_VERSION_FLOOR(ndb, 64, *floor_ver);
     *current_ver = 64;

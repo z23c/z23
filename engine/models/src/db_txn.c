@@ -108,9 +108,9 @@ struct db_txn *db_txn_begin(struct node_db *db, const char *label)
     if (g_disk_critical_probe && g_disk_critical_probe()) {
         emit_rejected(label, "disk_critical");
         LOG_NULL("db",
-                 "db_txn: REJECTED label='%s' — disk CRITICAL (free below "
-                 "refuse threshold); write back-pressure engaged until reclaim "
-                 "frees space", label);
+                 "Cannot save '%s': disk space is too low. "
+                 "Saving can resume when enough space is available; "
+                 "free space on the drive if this continues", label);
     }
 
     /* Refuse nesting. The node_db layer only supports one transaction
@@ -121,8 +121,8 @@ struct db_txn *db_txn_begin(struct node_db *db, const char *label)
     if (status.tx_open) {
         emit_rejected(label, "already_open");
         LOG_NULL("db",
-                "db_txn: REJECTED nesting for label='%s' "
-                "(underlying tx already open)", label);
+                "Cannot start saving '%s' while another database save is open; "
+                "finish or cancel that save before trying again", label);
     }
 
     if (!node_db_begin(db)) {

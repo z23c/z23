@@ -91,7 +91,7 @@ static bool verify_dense_anchor_at(struct mmb_leaf_store *store,
         return true;  /* dense anchor absent — nothing to check */
 
     if (!store || !expected_root)
-        LOG_FAIL("utxo_root_ladder", "verify_dense_anchor: NULL input");
+        LOG_FAIL("utxo_root_ladder", "Cannot check saved block history without its stored hashes and expected result; include this error when reporting the problem");
 
     uint64_t need = (uint64_t)height + 1;
     if (store->num_leaves < need) {
@@ -106,13 +106,13 @@ static bool verify_dense_anchor_at(struct mmb_leaf_store *store,
         const uint8_t *leaf_hash = mmb_leaf_store_get(store, i);
         if (!leaf_hash)
             LOG_FAIL("utxo_root_ladder",
-                    "verify_dense_anchor: leaf %llu missing from store "
-                    "despite num_leaves=%llu",
+                    "Cannot check saved block history: hash %llu is missing "
+                    "from %llu stored hashes; include this error when reporting the problem",
                     (unsigned long long)i,
                     (unsigned long long)store->num_leaves);
         if (mmb_append_hash(&m, leaf_hash) < 0)
             LOG_FAIL("utxo_root_ladder",
-                    "verify_dense_anchor: mmb_append_hash failed at leaf %llu",
+                    "Cannot check saved block history: could not add hash %llu to the check; include this error when reporting the problem",
                     (unsigned long long)i);
     }
 
@@ -124,8 +124,8 @@ static bool verify_dense_anchor_at(struct mmb_leaf_store *store,
 
     if (out_mismatch_root) memcpy(out_mismatch_root, recomputed, 32);
     LOG_WARN("utxo_root_ladder",
-            "DIVERGENT dense mmb_root at h=%d: this node's own leaf-store "
-            "pipeline no longer reproduces the locked dense anchor",
+            "Saved block history does not match the expected result at height %d; "
+            "include this error when reporting the problem",
             height);
     return false;
 }
