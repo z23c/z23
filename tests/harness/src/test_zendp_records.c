@@ -38,9 +38,11 @@
 
 #include "base/log_level.h"
 #include "config/boot_endpoint_records.h"
+#include "config/boot_onion_discovery.h"
 #include "crypto/ed25519.h"
 #include "encoding/utilstrencodings.h"
 #include "platform/time_compat.h"
+#include "vcs/zdesc_swarm.h"
 #include "vcs/zendp_swarm.h"
 #include "zid/zdesc.h"
 #include "zid/zendp.h"
@@ -610,10 +612,103 @@ static int zr_case_mixed_directory(void)
     return failures;
 }
 
+/* Seed the cached projection to exercise discovery independently of the
+ * wire decoder, which already rejects malformed signed bodies. */
+static void zr_cached_endpoint(struct zendp_entry *entry, const char *host,
+                               uint16_t port, int height)
+{
+    entry->used = true;
+    entry->anchor.state = ZENDP_ANCHOR_ACTIVE;
+    entry->doc.expiry = ZR_EXPIRY;
+    zr_make_endpoint(&entry->ep);
+    memcpy(entry->ep.onion, host, strlen(host) + 1);
+    entry->ep.onion_port = port;
+    entry->ep.height = (uint32_t)height;
+}
+
+static int zr_case_onion_discovery(void)
+{
+    int failures = 0;
+    struct zendp_directory *dir = zendp_directory_global();
+    ZR_CHECK("onion discovery starts with an empty fixture", dir->count == 0);
+    if (dir->count != 0)
+        return failures;
+
+    static const char *const bad_hosts[] = {
+        "abcdefghijklmnop.onion", "127.0.0.1", "example.org",
+        "../peer.onion", "peer\n.onion", "short.onio",
+        "1classictwothreesignedendpointrecordgoldenvectorbbbbbbbb.onion",
+    };
+    struct onion_peer peers[2] = {0};
+    dir->count = 1;
+    for (size_t i = 0; i < sizeof(bad_hosts) / sizeof(bad_hosts[0]); i++) {
+        zr_cached_endpoint(&dir->e[0], bad_hosts[i], 8033, 1);
+        ZR_CHECK("onion discovery refuses malformed and clearnet hosts",
+                 boot_signed_onion_peers(NULL, peers, 2) == 0);
+    }
+
+    zr_cached_endpoint(&dir->e[0], ZR_ONION, 0, 1);
+    ZR_CHECK("onion discovery refuses port 0",
+             boot_signed_onion_peers(NULL, peers, 2) == 0);
+
+    dir->count = 2;
+    zr_cached_endpoint(&dir->e[1], ZR_ONION, UINT16_MAX, 2);
+    ZR_CHECK("onion discovery admits a valid v3 onion after a refused record",
+             boot_signed_onion_peers(NULL, peers, 2) == 1 &&
+             strcmp(peers[0].hostname, ZR_ONION) == 0 && peers[0].height == 2);
+
+    zr_cached_endpoint(&dir->e[0], "", 0, 1);
+    dir->e[0].ep.flags = ZENDP_HAS_IPV4;
+    dir->e[0].ep.ipv4[0] = 127;
+    dir->e[0].ep.ipv4_port = 8033;
+    ZR_CHECK("onion discovery skips a clearnet-only record without losing the onion",
+             boot_signed_onion_peers(NULL, peers, 2) == 1 && peers[0].height == 2);
+
+    zr_cached_endpoint(&dir->e[0], ZR_ONION, 1, 3);
+    ZR_CHECK("onion discovery admits port 1 within its reserved capacity",
+             boot_signed_onion_peers(NULL, peers, 2) == 1 && peers[0].height == 3);
+
+    dir->e[0].ep.onion[ZENDP_ONION_LEN] = 'x';
+    ZR_CHECK("onion discovery refuses an unterminated cache entry",
+             boot_signed_onion_peers(NULL, peers, 2) == 1 && peers[0].height == 2);
+    zendp_directory_init(dir);
+    return failures;
+}
+
+static int zr_case_descriptor_discovery(void)
+{
+    int failures = 0;
+    struct zdesc_directory *dir = zdesc_directory_global();
+    ZR_CHECK("descriptor discovery starts with an empty fixture", dir->count == 0);
+    if (dir->count != 0)
+        return failures;
+
+    dir->count = 2;
+    for (size_t i = 0; i < dir->count; i++) {
+        struct zdesc_entry *entry = &dir->e[i];
+        entry->used = true;
+        entry->doc.expiry = ZR_EXPIRY;
+        entry->desc.not_before = ZR_NOT_BEFORE;
+        memcpy(entry->desc.onion, ZR_ONION, sizeof(ZR_ONION));
+    }
+    dir->e[0].desc.onion[ZDESC_ONION_LEN] = 'x';
+
+    struct onion_peer peers[2] = { [1] = { .height = 42 } };
+    int found = boot_signed_onion_peers(NULL, peers, 2);
+    ZR_CHECK("descriptor discovery skips malformed entries and preserves a valid v3 onion",
+             found == 1 && memcmp(peers[0].hostname, ZR_ONION, sizeof(ZR_ONION)) == 0);
+    ZR_CHECK("descriptor discovery leaves the reserved slot untouched",
+             peers[1].height == 42);
+    zdesc_directory_init(dir);
+    return failures;
+}
+
 int test_zendp_records(void)
 {
     int failures = 0;
     printf("\n=== endpoint records: what the node loads at start ===\n");
+    failures += zr_case_onion_discovery();
+    failures += zr_case_descriptor_discovery();
     failures += zr_case_empty();
     failures += zr_case_chain_refusals();
     failures += zr_case_bytes_refusals();

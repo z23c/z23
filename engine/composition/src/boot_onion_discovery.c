@@ -38,53 +38,84 @@
 
 #include "config/boot_endpoint_records.h"
 
+#include "base/log_macros.h"
+#include "net/onion_peer_merge.h"
 #include "platform/time_compat.h"
 #include "vcs/zdesc_swarm.h"
+#include "vcs/zendp_swarm.h"
 
-#include <stdio.h>
 #include <string.h>
 
 #define BOOT_SIGNED_PEERS_MAX 32u
+#define BOOT_ONION_LOG "boot.onion_discovery"
 
-static int boot_signed_onion_peers(void *unused_ctx, struct onion_peer *out,
-                                   size_t max)
+static size_t boot_collect_endpoint_onions(uint64_t now, struct onion_peer *out,
+                                          size_t max)
+{
+    /* Snapshot the whole bounded directory so refused records cannot use up
+     * the output quota before we reach the usable ones. */
+    struct zendp_record_view records[ZENDP_DIR_MAX];
+    size_t count = zendp_global_records(now, records, ZENDP_DIR_MAX);
+    size_t kept = 0;
+    for (size_t i = 0; i < count && kept < max; i++) {
+        const struct zendp *ep = &records[i].ep;
+        if (ep->onion[ZENDP_ONION_LEN] != '\0') {
+            LOG_WARN(BOOT_ONION_LOG, "refusing endpoint record with unterminated hostname");
+            continue;
+        }
+        /* The signed-body validator logs malformed claims and enforces
+         * 1..65535 through the nonzero uint16_t port before narrowing. */
+        if (!zendp_valid(ep))
+            continue;
+        if (!(ep->flags & ZENDP_HAS_ONION))
+            continue;
+
+        out[kept] = (struct onion_peer){ .height = (int)ep->height };
+        memcpy(out[kept].hostname, ep->onion, sizeof(ep->onion));
+        kept++;
+    }
+    return kept;
+}
+
+static size_t boot_collect_descriptor_onions(uint64_t now, struct onion_peer *out,
+                                            size_t max)
+{
+    char hosts[ZDESC_DIR_MAX][ZDESC_ONION_LEN + 1];
+    size_t count = zdesc_global_onions(now, hosts, ZDESC_DIR_MAX);
+    size_t kept = 0;
+    for (size_t i = 0; i < count && kept < max; i++) {
+        if (hosts[i][ZDESC_ONION_LEN] != '\0' || !onion_hostname_valid(hosts[i])) {
+            LOG_WARN(BOOT_ONION_LOG, "refusing descriptor without a valid v3 onion hostname");
+            continue;
+        }
+        /* Descriptors carry neither a port nor a height. */
+        out[kept] = (struct onion_peer){0};
+        memcpy(out[kept].hostname, hosts[i], sizeof(hosts[i]));
+        kept++;
+    }
+    return kept;
+}
+
+int boot_signed_onion_peers(void *unused_ctx, struct onion_peer *out, size_t max)
 {
     (void)unused_ctx;
-    if (!out || max == 0)
-        return 0;
+    if (max < 2)
+        return 0; /* Leave the sole slot to the unsigned source. */
+    if (!out)
+        LOG_RETURN(0, BOOT_ONION_LOG, "signed discovery has no output buffer");
     if (max > BOOT_SIGNED_PEERS_MAX)
         max = BOOT_SIGNED_PEERS_MAX;
 
-    /* Half the slate, rounded down, is the ceiling for every signed
-     * source combined. With max == 1 that is 0 and the unsigned scrape
-     * keeps the only slot — deliberately: discovery must degrade toward
-     * the source that always works. */
+    int64_t now = platform_time_wall_unix();
+    if (now <= 0)
+        LOG_RETURN(0, BOOT_ONION_LOG, "signed discovery cannot read wall time");
+
     size_t budget = max / 2u;
-    if (budget == 0)
-        return 0;
-
-    /* Chain-anchored endpoint records first. */
-    int n = boot_endpoint_record_peers(NULL, out, budget);
-    if (n < 0)
-        n = 0;
-    if ((size_t)n >= budget)
-        return n;
-
-    /* Then signed descriptors, into whatever the records left. */
-    size_t room = budget - (size_t)n;
-    char hosts[BOOT_SIGNED_PEERS_MAX][ZDESC_ONION_LEN + 1];
-    if (room > BOOT_SIGNED_PEERS_MAX)
-        room = BOOT_SIGNED_PEERS_MAX;
-    size_t d = zdesc_global_onions((uint64_t)platform_time_wall_unix(), hosts,
-                                   room);
-    for (size_t i = 0; i < d; i++) {
-        memcpy(out[n].hostname, hosts[i], sizeof(hosts[i]));
-        /* A descriptor carries no height; both consumers treat this as
-         * display/storage only. */
-        out[n].height = 0;
-        n++;
-    }
-    return n;
+    size_t kept = boot_collect_endpoint_onions((uint64_t)now, out, budget);
+    if (kept < budget)
+        kept += boot_collect_descriptor_onions((uint64_t)now, out + kept,
+                                              budget - kept);
+    return (int)kept;
 }
 
 void boot_onion_discovery_register(onion_blog_serve_fn blog_serve,
@@ -100,7 +131,8 @@ void boot_onion_discovery_register(onion_blog_serve_fn blog_serve,
      * each record against the chain as it goes. On the BOOT THREAD, once
      * — the discovery projection below runs on the shared supervisor
      * tick runner, where a blocking node.db read is exactly the hazard
-     * that has had this node killed by its own watchdog. */
+     * that has had this node killed by its own watchdog. The loader
+     * reports rejected records and returns the number installed. */
     (void)boot_endpoint_records_load(datadir);
 
     /* The load decides each record's chain verdict ONCE. This is what

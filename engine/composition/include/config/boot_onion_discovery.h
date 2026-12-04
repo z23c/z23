@@ -7,6 +7,10 @@
 
 #include "net/onion_service.h"
 
+/* Signed discovery callback. Emits only validated v3 onion candidates and
+ * reserves at least half of max for the other discovery sources. */
+int boot_signed_onion_peers(void *unused_ctx, struct onion_peer *out, size_t max);
+
 /* Register EVERY discovery source with the onion service, and close the
  * chain binding that signed endpoint records need:
  *   - the unsigned wallet scrape passed in as `peer_discover` (kept:
