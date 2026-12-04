@@ -19,6 +19,7 @@
 #include "util/thread_liveness.h"
 #include "util/thread_registry.h"
 #include <pthread.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
@@ -227,16 +228,33 @@ void metrics_print_art(void)
     printf("\n");
 }
 
+static int metrics_project_height(int cur_height, int64_t cur_time,
+                                  int64_t now, int64_t spacing)
+{
+    if (cur_time >= now)
+        return cur_height;
+    if (spacing <= 0) spacing = 150;
+    /* Ordered signed timestamps can span the entire uint64_t range. */
+    uint64_t elapsed = (uint64_t)now - (uint64_t)cur_time;
+    uint64_t blocks = elapsed / (uint64_t)spacing;
+    uint64_t room = (uint64_t)((int64_t)INT_MAX - cur_height);
+    if (blocks > room)
+        return INT_MAX;
+    int64_t estimate = (int64_t)cur_height + (int64_t)blocks;
+    int64_t rounded = ((estimate + 5) / 10) * 10;
+    return rounded > INT_MAX ? INT_MAX : (int)rounded;
+}
+
 static int estimate_net_height(const struct consensus_params *cp,
                                int cur_height, int64_t cur_time)
 {
-    int64_t now = GetAdjustedTime();
-    if (cur_time >= now)
-        return cur_height;
-    int spacing = (int)consensus_pow_target_spacing(cp, cur_height);
-    if (spacing <= 0) spacing = 150;
-    int est = cur_height + (int)((now - cur_time) / spacing);
-    return ((est + 5) / 10) * 10;
+    return metrics_project_height(cur_height, cur_time, GetAdjustedTime(),
+                                   consensus_pow_target_spacing(cp, cur_height));
+}
+
+static int64_t metrics_download_percent(int height, int net_height)
+{
+    return (int64_t)height * 100 / net_height;
 }
 
 /* `ext` is this tick's external-gauge snapshot (see metrics.h): it carries
@@ -270,9 +288,9 @@ static int print_stats(struct metrics_context *ctx,
             net_h = estimate_net_height(&ctx->params->consensus,
                                         hdr_height, hdr_time);
         if (net_h < 1) net_h = 1;
-        int pct = height * 100 / net_h;
-        printf("     Downloading blocks | %d / ~%d (%d%%)           \n",
-               height, net_h, pct);
+        int64_t pct = metrics_download_percent(height, net_h);
+        printf("     Downloading blocks | %d / ~%d (%lld%%)           \n",
+               height, net_h, (long long)pct);
     } else {
         printf("           Block height | %d                      \n",
                height);

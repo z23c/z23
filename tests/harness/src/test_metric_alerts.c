@@ -23,6 +23,11 @@
 #include <string.h>
 #ifndef _WIN32
 #include <sys/wait.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include "platform/time_compat.h"
@@ -919,6 +924,28 @@ static int test_peer_offence_payload_extent(void)
 
 /* ── Entry point ────────────────────────────────────────────── */
 
+static int test_console_height_bounds(void)
+{
+    int failures = 0;
+    TEST("metric_alerts: console height arithmetic stays bounded") {
+        ASSERT_EQ(metrics_project_height(100, 0, 1500, 150), 110);
+        ASSERT_EQ(metrics_project_height(100, 0, 1500, 0), 110);
+        ASSERT_EQ(metrics_project_height(100, 0, 1500, -1), 110);
+        ASSERT_EQ(metrics_project_height(123, 1500, 1500, 150), 123);
+        ASSERT_EQ(metrics_project_height(123, 1501, 1500, 150), 123);
+        ASSERT_EQ(metrics_project_height(INT_MAX, 0, 1, 150), INT_MAX);
+        ASSERT_EQ(metrics_project_height(INT_MAX - 1, 0, 2, 1), INT_MAX);
+        ASSERT_EQ(metrics_project_height(0, INT64_MIN, INT64_MAX, 1), INT_MAX);
+        ASSERT_EQ(metrics_project_height(INT_MIN, INT64_MIN, INT64_MAX, 1), INT_MAX);
+        ASSERT_EQ(metrics_project_height(100, 0, INT64_MAX, INT64_MAX), 100);
+        ASSERT_EQ(metrics_download_percent(INT_MAX, INT_MAX), 100);
+        ASSERT_EQ(metrics_download_percent(INT_MAX, 1), (int64_t)INT_MAX * 100);
+        ASSERT_EQ(metrics_download_percent(INT_MIN, 1), (int64_t)INT_MIN * 100);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_metric_alerts(void);
 
 int test_metric_alerts(void)
@@ -931,6 +958,7 @@ int test_metric_alerts(void)
 #endif
     int failures = 0;
 
+    failures += test_console_height_bounds();
     failures += test_worker_display_hint();
     failures += test_subscription_retries();
     failures += test_rule_count_and_names();
