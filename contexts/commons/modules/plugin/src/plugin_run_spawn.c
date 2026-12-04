@@ -114,7 +114,7 @@ static bool prs_caps_supported(struct plugin_run *run)
     };
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
         if (run->capabilities & prs_cap_bit(unsupported[i])) {
-            prs_detail(run, "capability not available", unsupported[i]);
+            prs_detail(run, "This plugin needs a feature that is not supported yet; try another plugin", unsupported[i]);
             return false;
         }
     }
@@ -424,7 +424,7 @@ enum plugin_run_status prs_child_start(struct plugin_run *run)
     struct prs_start s = {.log_read = -1, .log_write = -1, .data_fd = -1,
                           .grant_image = -1, .grant_data = -1};
     if (!prs_open_channels(run, &s)) {
-        prs_detail(run, "descriptor setup failed", strerror(errno));
+        prs_detail(run, "Could not prepare plugin communication; check system resources and retry", strerror(errno));
         prs_start_release(&s, false);
         return PLUGIN_RUN_ERR_SPAWN;
     }

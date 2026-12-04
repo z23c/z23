@@ -282,14 +282,14 @@ static bool av2_ordered_dirs_ok(const char *const *v, size_t n,
         return false;
     for (size_t i = 0; i < n; i++)
         if (!vcs_action_v2_path_canonical(v[i], true)) {
-            av2_why(why, why_len, "dir is not canonical", v[i]);
+            av2_why(why, why_len, "Directory path is not in the required format; check the build recipe", v[i]);
             return false;
         }
     if (n < 2)
         return true;
     const char **sorted = zcl_malloc(sizeof(char *) * n, "action dir index");
     if (!sorted) {
-        av2_why(why, why_len, "dir index allocation failed", label);
+        av2_why(why, why_len, "Not enough memory to check build directories; close other apps and retry", label);
         return false;
     }
     memcpy(sorted, v, sizeof(char *) * n);
@@ -298,7 +298,7 @@ static bool av2_ordered_dirs_ok(const char *const *v, size_t n,
     for (size_t i = 1; ok && i < n; i++)
         ok = strcmp(sorted[i - 1], sorted[i]) != 0;
     if (!ok)
-        av2_why(why, why_len, "dir repeated in an ordered list", label);
+        av2_why(why, why_len, "Directory appears more than once; remove the duplicate from the build recipe", label);
     free(sorted);
     return ok;
 }

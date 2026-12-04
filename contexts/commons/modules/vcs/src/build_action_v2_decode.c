@@ -395,7 +395,7 @@ bool vcs_action_preimage_v2_decode(
     size_t off[VCS_ACTION_FIELD_V2_COUNT] = {0};
     size_t plen[VCS_ACTION_FIELD_V2_COUNT] = {0};
     if (!av2_spans(bytes, len, off, plen)) {
-        av2_why(why, why_len, "preimage framing is invalid", NULL);
+        av2_why(why, why_len, "Build record is incomplete or has an unsupported format; obtain a fresh copy", NULL);
         return false;
     }
     struct av2_storage *s = zcl_calloc(1, sizeof(*s), "action preimage");
@@ -403,7 +403,7 @@ bool vcs_action_preimage_v2_decode(
                       : NULL;
     if (!s || !strings) {
         free(s);
-        av2_why(why, why_len, "preimage decode allocation failed", NULL);
+        av2_why(why, why_len, "Not enough memory to read the build record; close other apps and retry", NULL);
         return false;
     }
     s->strings = strings;
@@ -411,7 +411,7 @@ bool vcs_action_preimage_v2_decode(
     out->storage = s;
     if (!av2_parse_fields(bytes, off, plen, s, &out->view)) {
         vcs_action_preimage_v2_decoded_free(out);
-        av2_why(why, why_len, "preimage field payload is invalid", NULL);
+        av2_why(why, why_len, "Build record contains unreadable fields; obtain a fresh copy", NULL);
         return false;
     }
     if (!vcs_action_preimage_v2_check(&out->view, why, why_len)) {
