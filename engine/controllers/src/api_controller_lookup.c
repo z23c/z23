@@ -658,7 +658,7 @@ size_t do_lookup(enum lookup_type type, const char *param,
 {
     if (!ensure_lookup_thread()) {
         return api_json_error(response, response_max, JSON_503_HEADERS,
-                          "Lookup worker unavailable");
+                          "The node could not start the lookup service. Try again shortly; if this continues, check the node logs.");
     }
 
     pthread_mutex_lock(&g_lookup_mutex);

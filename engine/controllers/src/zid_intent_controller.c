@@ -353,7 +353,7 @@ static const char *ziic_parse_commit_plan_id(
     const char *plan_hex = json_get_str(json_get(input, "plan_id"));
     if (!plan_hex || strlen(plan_hex) != 64 || !IsHex(plan_hex) ||
         ParseHex(plan_hex, plan_id, 32) != 32)
-        return "ZID commit requires a 64-hex plan_id";
+        return "ZID commit needs a plan_id containing exactly 64 hexadecimal characters. Use the plan_id returned by the plan step.";
     return NULL;
 }
 

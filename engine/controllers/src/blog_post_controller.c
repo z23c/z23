@@ -345,7 +345,7 @@ static const char *blog_anchor_plan_request_build(
     if (strlen(scope) >= sizeof(request->wallet_scope) ||
         strlen(name) >= sizeof(request->blog_name) ||
         strlen(idempotency) >= sizeof(request->idempotency_key))
-        return "blog_anchor plan input exceeds bounds";
+        return "Blog anchor input is too long. Shorten wallet_scope, name, or idempotency_key and try again.";
     (void)snprintf(request->wallet_scope, sizeof(request->wallet_scope),
                    "%s", scope);
     (void)snprintf(request->blog_name, sizeof(request->blog_name), "%s",
