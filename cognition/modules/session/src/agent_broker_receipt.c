@@ -99,7 +99,7 @@ void broker_replay_receipt(struct agent_broker_session *session,
     char first[65];
     zcl_hex_encode(slot->resp.receipt_id, MVAP_RECEIPT_ID_LEN, first);
     (void)snprintf(receipt.detail, sizeof(receipt.detail),
-                   "REPLAYED request_id=%u: executed nothing; "
+                   "REPLAYED request_id=%u: request already handled; no action repeated; "
                    "first_receipt=%s", request->request_id, first);
     (void)agent_audit_append(session->audit, &receipt);
 }
