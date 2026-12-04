@@ -40,10 +40,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define ORT_BIG (VCS_PACKAGE_CHUNK_BYTES + 29u) /* two chunks */
@@ -326,6 +329,152 @@ static bool ort_no_seed_leak(const struct ort_fx *fx, const struct ort_cmd *c)
     return clean;
 }
 
+static int ort_refuses_clean(const struct ort_fx *fx, const char *code,
+                            const char *what)
+{
+    size_t files = ort_count(fx->rel), receipts = ort_count(fx->data);
+    struct ort_cmd c;
+    ort_run(fx, fx->landed, &c);
+    bool clean = ort_count(fx->rel) == files && ort_count(fx->data) == receipts;
+    int failures = ort_check(ort_code(&c, code) && clean &&
+                             ort_no_seed_leak(fx, &c), what);
+    ort_free(&c);
+    if (!clean) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/z23-%.12s.v2.zid", fx->rel, fx->landed);
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/release-sign-%.12s.receipt",
+                 fx->data, fx->landed);
+        unlink(path);
+    }
+    return failures;
+}
+
+static int ort_test_seed_safety(const struct ort_fx *fx)
+{
+    int failures = 0;
+    char link_target[PATH_MAX];
+    snprintf(link_target, sizeof(link_target), "%s/key-target", fx->dir);
+    if (rename(fx->seed, link_target) != 0)
+        return ort_check(false, "symlinked seed fixture");
+    if (symlink(link_target, fx->seed) == 0)
+        failures += ort_refuses_clean(fx, "BAD_SEED_FILE", "symlinked seed refused");
+    else
+        failures += ort_check(false, "symlinked seed fixture");
+    if (rename(link_target, fx->seed) != 0 || chmod(fx->pq_seed, 0644) != 0)
+        return failures + ort_check(false, "unsafe seed fixture");
+    failures += ort_refuses_clean(fx, "BAD_PQ_SEED_FILE", "world-readable PQ seed refused");
+    if (chmod(fx->pq_seed, 0400) != 0)
+        return failures + ort_check(false, "read-only PQ seed fixture");
+
+    const char upper[] = "7C7C7C7C7C7C7C7C7C7C7C7C7C7C7C7C"
+                         "7C7C7C7C7C7C7C7C7C7C7C7C7C7C7C7C";
+    if (!ort_write(fx->seed, upper, sizeof(upper) - 1u, 0600))
+        return failures + ort_check(false, "uppercase seed fixture");
+    failures += ort_refuses_clean(fx, "BAD_SEED_FILE", "uppercase seed refused");
+    char overlong[67];
+    snprintf(overlong, sizeof(overlong), "%s\nx", fx->seed_hex);
+    if (!ort_write(fx->seed, overlong, sizeof(overlong) - 1u, 0600))
+        return failures + ort_check(false, "overlong seed fixture");
+    failures += ort_refuses_clean(fx, "BAD_SEED_FILE", "seed suffix after newline refused");
+    return failures + ort_check(ort_write(fx->seed, fx->seed_hex, 64u, 0600),
+                                "restored seed fixture");
+}
+
+static int ort_test_manifest_syntax(const struct ort_fx *fx)
+{
+    char path[PATH_MAX], digest[65], line[128];
+    snprintf(path, sizeof(path), "%s/MANIFEST.sha256", fx->rel);
+    ort_sha_hex(fx->big, ORT_BIG, digest);
+    for (size_t i = 0; i < 64u; i++)
+        if (digest[i] >= 'a' && digest[i] <= 'f')
+            digest[i] = (char)(digest[i] - 'a' + 'A');
+    int n = snprintf(line, sizeof(line), "%s  z23\n", digest);
+    if (!ort_write(path, line, (size_t)n, 0644))
+        return ort_check(false, "uppercase digest fixture");
+    int failures = ort_refuses_clean(fx, "RELEASE_MANIFEST_MISMATCH",
+                                     "uppercase manifest digest refused");
+    line[0] = 'g';
+    if (!ort_write(path, line, (size_t)n, 0644))
+        return failures + ort_check(false, "non-hex digest fixture");
+    failures += ort_refuses_clean(fx, "RELEASE_MANIFEST_MISMATCH",
+                                  "non-hex manifest digest refused");
+    ort_sha_hex(fx->big, ORT_BIG, digest);
+    n = snprintf(line, sizeof(line), "%s  z23\n%cignored\n", digest, 0);
+    if (!ort_write(path, line, (size_t)n, 0644))
+        return failures + ort_check(false, "embedded-NUL manifest fixture");
+    failures += ort_refuses_clean(fx, "RELEASE_MANIFEST_MISMATCH",
+                                  "embedded NUL in manifest refused");
+    return failures + ort_check(ort_write_manifest(fx), "restored manifest fixture");
+}
+
+static int ort_test_output_safety(const struct ort_fx *fx)
+{
+    char path[PATH_MAX], target[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/z23-%.12s.v2.zid", fx->rel, fx->landed);
+    snprintf(target, sizeof(target), "%s/absent", fx->dir);
+    if (symlink(target, path) != 0)
+        return ort_check(false, "symlinked output fixture");
+    int failures = ort_refuses_clean(fx, "RELEASE_DOC_EXISTS", "dangling output symlink refused");
+    failures += ort_check(!ort_exists(fx->dir, "absent") && unlink(path) == 0,
+                          "output symlink target remains absent");
+    if (rename(fx->rel, target) != 0 || symlink(target, fx->rel) != 0)
+        return failures + ort_check(false, "symlinked release directory fixture");
+    failures += ort_refuses_clean(fx, "BAD_RELEASE_DIR", "symlinked release directory refused");
+    return failures + ort_check(unlink(fx->rel) == 0 && rename(target, fx->rel) == 0,
+                                "restored release directory fixture");
+}
+
+static int ort_test_staging_and_receipt_symlinks(const struct ort_fx *fx)
+{
+    char path[PATH_MAX], target[PATH_MAX];
+    snprintf(target, sizeof(target), "%s/absent", fx->dir);
+    snprintf(path, sizeof(path), "%s/z23-%.12s.v2.zid.staging", fx->rel, fx->landed);
+    if (symlink(target, path) != 0)
+        return ort_check(false, "symlinked staging fixture");
+    int failures = ort_refuses_clean(fx, "RELEASE_WRITE_FAILED", "symlinked staging leaf refused");
+    failures += ort_check(!ort_exists(fx->dir, "absent") && unlink(path) == 0,
+                          "staging symlink and its target are untouched");
+
+    snprintf(path, sizeof(path), "%s/release-sign-%.12s.receipt", fx->data, fx->landed);
+    if (symlink(target, path) != 0)
+        return failures + ort_check(false, "symlinked receipt fixture");
+    failures += ort_refuses_clean(fx, "RELEASE_RECEIPT_EXISTS", "symlinked receipt leaf refused");
+    return failures + ort_check(!ort_exists(fx->dir, "absent") && unlink(path) == 0,
+                                "receipt symlink and its target are untouched");
+}
+
+static int ort_test_short_write(const struct ort_fx *fx)
+{
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        const struct rlimit limit = {1024, 1024};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit) != 0)
+            _exit(2);
+        struct ort_cmd c;
+        ort_run(fx, fx->landed, &c);
+        int failed = ort_check(ort_code(&c, "RELEASE_WRITE_FAILED") &&
+                               strcmp(c.reply.error.message,
+                                      "partial write to the staging file") == 0 &&
+                               ort_no_seed_leak(fx, &c),
+                               "signature write returned a positive short count");
+        ort_free(&c);
+        fflush(stdout);
+        _exit(failed);
+    }
+    int status;
+    int failures = ort_check(child > 0 && waitpid(child, &status, 0) == child &&
+                     WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                     "file-size limit exercised partial signature write");
+    char leaf[96], stage[96];
+    snprintf(leaf, sizeof(leaf), "z23-%.12s.v2.zid", fx->landed);
+    snprintf(stage, sizeof(stage), "z23-%.12s.v2.zid.staging", fx->landed);
+    return failures + ort_check(!ort_exists(fx->rel, leaf) &&
+                                !ort_exists(fx->rel, stage),
+                                "partial write leaves final and staging paths absent");
+}
+
 /* The independent fold: vcs package root over the listed files plus the
  * manifest, built here with the content API (not the leaf's reader). */
 static bool ort_expected_root(const struct ort_fx *fx, uint8_t root[32],
@@ -371,6 +520,30 @@ static bool ort_store_manifest(const struct ort_fx *fx,
         vcs_package_store_close(store);
     free(wire);
     return ok;
+}
+
+static int ort_test_truncated_doc(const struct ort_fx *fx)
+{
+    char path[PATH_MAX], text[2u * ZID_DOC_V2_MAX + 2u];
+    snprintf(path, sizeof(path), "%s/z23-%.12s.v2.zid", fx->rel, fx->landed);
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, text, sizeof(text)) : -1;
+    if (fd >= 0)
+        close(fd);
+    snprintf(path, sizeof(path), "%s/truncated.zid", fx->dir);
+    /* Strip the LF and one full signature byte, leaving valid hex. */
+    if (n <= 3 || !ort_write(path, text, (size_t)n - 3u, 0600))
+        return ort_check(false, "truncated signature fixture");
+    struct ort_cmd c;
+    ort_init(&c, "zcl.ops_release_sign_test.v1");
+    json_push_kv_str(&c.input, "file", path);
+    json_push_kv_str(&c.input, "pin", fx->pin_line);
+    json_push_kv_bool(&c.input, "require_pq", true);
+    zcl_native_handle_zcode_release_verify(&c.request, &c.reply);
+    int failures = ort_check(ort_code(&c, "PQ_CONTAINER_MALFORMED"),
+                              "truncated SLH-DSA signature refused");
+    ort_free(&c);
+    return failures;
 }
 
 static int ort_test_good(struct ort_fx *fx)
@@ -677,7 +850,13 @@ int test_ops_release_sign(void)
         printf("ops_release_sign: fixture... FAIL\n");
         return 1;
     }
+    failures += ort_test_seed_safety(&fx);
+    failures += ort_test_manifest_syntax(&fx);
+    failures += ort_test_output_safety(&fx);
+    failures += ort_test_staging_and_receipt_symlinks(&fx);
+    failures += ort_test_short_write(&fx);
     failures += ort_test_good(&fx);
+    failures += ort_test_truncated_doc(&fx);
     failures += ort_test_inspect(&fx);
     failures += ort_test_not_landed(&fx);
     failures += ort_test_tamper(&fx);
