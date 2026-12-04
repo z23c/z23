@@ -362,12 +362,12 @@ zxml_status zxml_close(zxml *x) {
 const char *zxml_strerror(zxml_status st) {
   switch (st) {
   case ZXML_OK: return "ok";
-  case ZXML_ERR_SINK: return "sink write failed";
-  case ZXML_ERR_STATE: return "call not valid in writer state";
-  case ZXML_ERR_NAME: return "invalid element/attribute name";
-  case ZXML_ERR_UTF8: return "text is not well-formed UTF-8";
-  case ZXML_ERR_TEXT: return "illegal byte sequence in text";
-  case ZXML_ERR_DEPTH: return "nesting too deep";
+  case ZXML_ERR_SINK: return "The XML output could not be written.";
+  case ZXML_ERR_STATE: return "This step cannot be completed at the current position in the XML document.";
+  case ZXML_ERR_NAME: return "The element or attribute name does not follow XML naming rules.";
+  case ZXML_ERR_UTF8: return "The text contains an invalid UTF-8 character sequence.";
+  case ZXML_ERR_TEXT: return "The text contains a character sequence that XML does not allow.";
+  case ZXML_ERR_DEPTH: return "The XML document has too many nested elements.";
   }
   return "unknown error";
 }

@@ -34,9 +34,9 @@ const char *zjson_status_name(zjson_status st) {
   switch (st) {
   case ZJSON_OK: return "ok";
   case ZJSON_OVERFLOW: return "overflow";
-  case ZJSON_STATE: return "state";
-  case ZJSON_DEPTH: return "depth";
-  case ZJSON_ENCODING: return "encoding";
+  case ZJSON_STATE: return "This step cannot be completed at the current position in the JSON document.";
+  case ZJSON_DEPTH: return "The JSON document has too many nested objects or arrays.";
+  case ZJSON_ENCODING: return "The text contains an invalid UTF-8 character sequence.";
   }
   return "unknown";
 }

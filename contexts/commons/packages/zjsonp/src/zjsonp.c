@@ -23,7 +23,7 @@ const char *zjsonp_status_name(zjsonp_status st) {
   switch (st) {
   case ZJRP_OK: return "ok";
   case ZJRP_DONE: return "done";
-  case ZJRP_SYNTAX: return "syntax";
+  case ZJRP_SYNTAX: return "The input does not follow the JSON format.";
   case ZJRP_DEPTH: return "depth";
   }
   return "unknown";
