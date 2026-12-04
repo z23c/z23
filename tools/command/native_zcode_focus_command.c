@@ -287,7 +287,7 @@ static bool zfocus_load_base(
     vcs_zcode_agent_context_init(&base->context);
     if (!workspace || !workspace[0] || !work || !work[0]) {
         zfocus_fail(reply, "BAD_FOCUS_PUBLICATION_INPUT", "validate",
-                    "explicit workspace and work identity are required");
+                    "Choose the work to publish focus for: provide both workspace and work.");
         return false;
     }
     if (!story_load_work(request, workspace, work, NULL,

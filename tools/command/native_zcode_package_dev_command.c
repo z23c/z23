@@ -292,7 +292,7 @@ void zcl_native_handle_zcode_package_dev_prepare(
         zpd_prepare_next_export(request, reply);
     if (!ok)
         zpd_fail(reply, "PACKAGE_PREPARE_OUTPUT",
-                 "bounded canonical output could not be rendered");
+                 "The package preparation reply could not be created within its size and memory limits. Try again; if this continues, use zcode package dev prepare export to write the package details to files.");
 }
 
 struct zpd_export_state {

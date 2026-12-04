@@ -687,7 +687,7 @@ static void check_refuse(struct zcl_command_reply *reply, bool ok, size_t need,
     if (reply->status != ZCL_COMMAND_STATUS_PASSED)
         return;
     if (!ok) {
-        lab_fail(reply, "LAB_ALLOC", "serialize", "the verdict could not be built");
+        lab_fail(reply, "LAB_ALLOC", "serialize", "The check result could not be prepared for display. Try again; if this continues, close unused apps to free memory.");
         return;
     }
     char message[256];
