@@ -1106,7 +1106,7 @@ bool boot_sd_watchdog_start(void *ctx)
         /* No pet thread = no heartbeat once boot progress goes quiet. Fail
          * the service start: under WatchdogSec a silently un-petted unit is
          * a kill loop waiting for the first long collect stall. */
-        LOG_FAIL("sd_watchdog", "pet thread spawn failed");
+        LOG_FAIL("sd_watchdog", "could not start the background heartbeat for the system service manager; check available memory and system thread limits before restarting");
         return false;
     }
     atomic_store(&g_pet_handle_set, true);

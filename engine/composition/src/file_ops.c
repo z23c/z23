@@ -281,7 +281,7 @@ bool dir_copy(const char *src_dir, const char *dst_dir)
         return false;
     (void)zcl_tree_remove(dst_dir);
     if (!platform_private_directory_ensure(dst_dir)) {
-        fprintf(stderr, "Warning: private directory refused: %s\n", dst_dir);
+        fprintf(stderr, "Warning: private directory refused: %s. Could not create or verify a private destination folder; check the path and folder permissions before retrying.\n", dst_dir);
         platform_directory_list_free(&entries);
         platform_directory_list_free(&directories);
         return false;
@@ -305,7 +305,7 @@ bool dir_copy(const char *src_dir, const char *dst_dir)
     platform_directory_list_free(&directories);
     printf(" %d files", copied);
     if (failed > 0)
-        fprintf(stderr, "\nWarning: %d files failed to copy in %s\n",
+        fprintf(stderr, "\nWarning: %d files failed to copy in %s. The copy is incomplete; check available space and folder permissions before retrying.\n",
                 failed, dst_dir);
     return failed == 0;
 #endif

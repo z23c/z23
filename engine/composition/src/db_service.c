@@ -125,12 +125,12 @@ static void db_service_recover_emit(const struct db_service_recover_log *lg)
                  lg->job_type, lg->err, lg->owner_tid, lg->txn_age, lg->reps);
     if (lg->recovering)
         LOG_WARN("db_service",
-                 "recovering poisoned WAL snapshot: job_type=%d err=%d — "
-                 "rolling back the leaked read transaction and retrying the "
-                 "job once",
+                 "recovering an outdated database view: job_type=%d err=%d — "
+                 "closing an unfinished database read and retrying the "
+                 "job once; no action is needed for this retry",
                  lg->job_type, lg->err);
     if (lg->rollback_failed)
-        LOG_WARN("db_service", "poisoned-snapshot rollback failed: %s",
+        LOG_WARN("db_service", "could not close the unfinished database read: %s; check earlier database errors for the cause",
                  lg->errmsg);
 }
 
