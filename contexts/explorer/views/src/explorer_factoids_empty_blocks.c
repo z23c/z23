@@ -17,8 +17,8 @@ size_t factoids_emit_section_15_empty_blocks(uint8_t *buf, size_t cap, size_t of
 
     APPEND(off, r, max,
         "<h2 id='empty'>15. Empty Blocks Analysis</h2>"
-        "<p style='color:#888'>Blocks with only a coinbase transaction "
-        "(num_tx = 1, no user transactions).</p>");
+        "<p style='color:#888'>These blocks contain only the mining reward "
+        "transaction (called coinbase), with no user transactions.</p>");
 
     {
         int64_t empty_total = fq_i64(db,

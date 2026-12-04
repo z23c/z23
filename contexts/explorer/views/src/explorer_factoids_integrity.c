@@ -54,8 +54,9 @@ size_t factoids_emit_section_17_integrity(uint8_t *buf, size_t cap, size_t off,
     APPEND(off, r, max,
         "<div class='card' style='margin-top:16px'>"
         "<h3>How to Verify</h3>"
-        "<p style='color:#888'>Recompute by replaying blocks from genesis. "
-        "Each block's hash chains:</p>"
+        "<p style='color:#888'>To check the integrity hash above, calculate "
+        "SHA3-256 using the listed range of blocks in order. "
+        "For each block, include these fields:</p>"
         "<code style='display:block;padding:12px;background:#0c0c0c;border-radius:4px;"
         "word-break:break-all;color:#ccc'>"
         "rolling_SHA3 += (height_le64 || time_le64 || num_tx_le32 || "

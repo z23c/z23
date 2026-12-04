@@ -119,9 +119,9 @@ size_t explorer_view_network(const char *datadir, uint8_t *r, size_t max)
 
     APPEND(off, response, max,
         "<div class='content'><h1>Network</h1>"
-        "<p style='color:#888'>Every node the crawler has seen — the banked "
-        "census and advertised-address topology. Read-only and "
-        "observational; consensus is never affected.</p>");
+        "<p style='color:#888'>Computers discovered on the ZClassic network "
+        "and the addresses they share with each other. These observations "
+        "may not include every computer on the network.</p>");
 
     census_reader *cr = NULL;
     enum census_read_status st = census_read_open(datadir, &cr);
@@ -130,9 +130,9 @@ size_t explorer_view_network(const char *datadir, uint8_t *r, size_t max)
             "<div class='card'>"
             "<p style='color:#ffd93d;font-size:18px'>census empty: indexer "
             "not yet populated</p>"
-            "<p style='color:#888'>The network crawler has not written the "
-            "census store (<code>%s</code>, node_census table) yet. This page "
-            "populates automatically once the indexer runs.</p></div>",
+            "<p style='color:#888'>Network information is not available "
+            "right now (<code>%s</code>). Check back later; this page "
+            "will show computers as they are discovered.</p></div>",
             CENSUS_PEERS_DB_BASENAME);
         APPEND(off, response, max, EXPLORER_FOOTER);
         return off;
