@@ -66,10 +66,10 @@ static bool entry_text_valid(const char *text, size_t length)
 struct zcl_result device_host_runtime_entry_parse(struct json_value *out, const char *text, size_t length, bool receiver)
 {
     if (!out || !entry_text_valid(text, length))
-        return ZCL_ERR(-1, "missing output or invalid bounded HOST runtime input text");
+        return ZCL_ERR(-1, "HOST input needs an output object and 1-4096 bytes of text without null characters; check the supplied input.");
     if (json_read(out, text, length) && entry_object_valid(out, receiver)) return ZCL_OK;
     json_free(out); json_init(out);
-    return ZCL_ERR(-2, "cannot parse or validate HOST runtime JSON object, fields or types");
+    return ZCL_ERR(-2, "HOST input must be a JSON object with exactly the required fields; check field names, types, and allowed ranges.");
 }
 #if defined(__linux__) || defined(__APPLE__)
 #include "platform/socket_compat.h"

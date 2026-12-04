@@ -317,8 +317,8 @@ bool slo_page_evaluate(const char *ledger_path,
     }
     if (!loaded) {
         add_cond(out, "stale_ledger", NULL,
-                 "ledger file missing or empty at %s (prober has written no "
-                 "sample; it may be dead or never started)", ledger_path);
+                 "No monitoring samples are available at %s; check that the "
+                 "monitoring probe is running and can write to this ledger.", ledger_path);
         snprintf(out->summary, sizeof(out->summary),
                  "canonical_samples=0 newest_canonical_age=na stale=1 "
                  "unreachable=0 no_advance=0 reason=no_ledger_file");

@@ -169,7 +169,7 @@ struct zcl_result device_identity_pair_store(const struct device_identity *ident
                                              struct device_pairing_store *store)
 {
     if (!identity || !peer || !store)
-        return ZCL_ERR(1, "missing device pairing identity");
+        return ZCL_ERR(1, "Device pairing needs a local identity, a peer public key, and an output store; provide all three.");
     static const uint8_t domain[] = "zcl.owner-device.profile.v1";
     bool first = memcmp(identity->public_key, peer, 32) < 0;
     uint8_t profile[32];
@@ -181,6 +181,6 @@ struct zcl_result device_identity_pair_store(const struct device_identity *ident
     sha3_256_finalize(&hash, profile);
     if (!device_pairing_store_open(store, identity->directory, profile,
                                    identity->public_key))
-        return ZCL_ERR(1, "device pairing profile unavailable");
+        return ZCL_ERR(1, "Cannot open the device pairing profile; check access to the trusted identity directory.");
     return ZCL_OK;
 }
