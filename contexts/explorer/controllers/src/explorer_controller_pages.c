@@ -461,15 +461,15 @@ size_t serve_factoids(uint8_t *r, size_t max)
     }
     if (index_tip >= 0 && tip >= 0 && index_tip > tip)
         return explorer_view_loading_placeholder(r, max,
-            "Factoids Index Warming",
-            "#33ff99", "Historian data is being computed from blockchain.");
+            "Preparing blockchain facts",
+            "#33ff99", "We are gathering facts from the blockchain. Please check back shortly.");
 
     /* Not cached yet -- trigger background computation */
     explorer_start_once(&g_factoids_computing, factoids_compute_thread,
                         "factoids_compute");
     return explorer_view_loading_placeholder(r, max,
-        "Factoids Index Warming",
-        "#33ff99", "Historian data is being computed from blockchain.");
+        "Preparing blockchain facts",
+        "#33ff99", "We are gathering facts from the blockchain. Please check back shortly.");
 }
 
 #ifdef ZCL_TESTING

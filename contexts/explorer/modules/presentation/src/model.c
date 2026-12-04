@@ -307,7 +307,7 @@ bool zcl_present_model_qr_from_payload_v1(
     (void)snprintf(model->request_id, sizeof(model->request_id), "qr-card");
     memcpy(model->title, title, title_len + 1u);
     (void)snprintf(model->summary, sizeof(model->summary),
-                   "Scan or copy the exact payload");
+                   "Scan the QR code or copy its full contents");
     model->item_count = (uint32_t)(
         (payload_len + ZCL_PRESENT_MODEL_VALUE_MAX - 1u) /
         ZCL_PRESENT_MODEL_VALUE_MAX);

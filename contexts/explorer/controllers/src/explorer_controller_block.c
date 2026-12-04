@@ -215,7 +215,7 @@ static size_t pack_block_tx_rows(struct explorer_block_tx_row *rows, struct bloc
 
         row->type_tags[0] = '\0';
         if (is_cb) snprintf(row->type_tags, sizeof(row->type_tags),
-                            "<span class='tag tag-cb'>Coinbase</span> ");
+                            "<span class='tag tag-cb'>Mining reward</span> ");
         if (has_shielded) {
             size_t tl = strlen(row->type_tags);
             snprintf(row->type_tags + tl, sizeof(row->type_tags) - tl,
