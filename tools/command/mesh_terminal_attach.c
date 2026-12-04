@@ -125,8 +125,8 @@ static const struct {
 } g_gloss_table[] = {
     {"worker-exited", "the remote shell exited"},
     {"requested", "the session was closed on request"},
-    {"idle-timeout", "no input or output for 600 s"},
-    {"lifetime-limit", "the 3600 s session limit was reached"},
+    {"idle-timeout", "no input or output for 600 s (10 minutes); reconnect when you are ready"},
+    {"lifetime-limit", "the 3600 s session limit was reached (1 hour); reconnect to start a new session"},
     {"byte-limit", "the session byte budget (set by the node; default 1 GiB out, 16 MiB in) was used up"},
     {"session-lost", "the link to the peer was lost"},
     {"shutdown", "the remote node is shutting down"},

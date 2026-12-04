@@ -456,7 +456,8 @@ static void lab_compile_once(const struct lab_dirs *d,
     memset(c, 0, sizeof(*c));
     lab_command_text(&args, c->command, sizeof(c->command));
     if (!lab_proc_init(&proc)) {
-        snprintf(c->detail, sizeof(c->detail), "allocation failed");
+        snprintf(c->detail, sizeof(c->detail),
+                 "Not enough memory to prepare the compiler. Close unused programs and try again.");
         return;
     }
     g_compiles++;

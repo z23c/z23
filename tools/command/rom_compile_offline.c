@@ -318,11 +318,13 @@ bool rom_compile_offline_compose(const char *datadir, struct json_value *out,
         LOG_FAIL("rom_offline", "null out");
     }
     if (!datadir || !datadir[0]) {
-        off_set_err(err, errlen, "rom offline: empty datadir");
+        off_set_err(err, errlen,
+                    "rom offline: empty datadir; provide the producer's data directory.");
         LOG_FAIL("rom_offline", "empty datadir");
     }
     if (strlen(datadir) >= 1024) {
-        off_set_err(err, errlen, "rom offline: datadir too long");
+        off_set_err(err, errlen,
+                    "rom offline: datadir too long; use a path shorter than 1024 bytes.");
         LOG_FAIL("rom_offline", "datadir too long: %zu", strlen(datadir));
     }
 
