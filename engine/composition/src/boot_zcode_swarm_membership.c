@@ -156,13 +156,15 @@ void boot_zcode_swarm_send(struct msg_processor *mp, struct p2p_node *node,
 {
     if (!p2p_node_begin_message(node, "zpkgswm",
                                 mp->params->pchMessageStart)) {
-        LOG_ERROR("net.zcode_swarm", "begin_message failed for peer %lld",
+        LOG_ERROR("net.zcode_swarm", "Could not prepare a package-sharing "
+                  "message for peer %lld; check the peer connection",
                   (long long)node->id);
         return;
     }
     p2p_node_write_message_data(node, frame, frame_len);
     if (!p2p_node_end_message(node))
-        LOG_ERROR("net.zcode_swarm", "end_message failed for peer %lld",
+        LOG_ERROR("net.zcode_swarm", "Could not queue a package-sharing "
+                  "message for peer %lld; check the peer connection",
                   (long long)node->id);
 }
 

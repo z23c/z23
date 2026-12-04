@@ -104,7 +104,9 @@ void board_cursor_write(const char *path, const struct board_cursor *rows,
     for (size_t i = 0; i < n; i++)
         board_cursor_pack(&rows[i], buf + 8u + i * BOARD_CURSOR_REC);
     if (!board_cursor_save(path, buf, bytes))
-        LOG_WARN("fleet.board", "fleet pull cursor was not saved: path=%s", path);
+        LOG_WARN("fleet.board", "Board sync progress could not be saved; "
+                 "some posts may be checked again after restart. Check free "
+                 "disk space and write access: path=%s", path);
     free(buf);
 }
 

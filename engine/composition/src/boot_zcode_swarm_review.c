@@ -327,7 +327,9 @@ static bool boot_review_terminal_tick(struct node_db *ndb, unsigned i, bool *war
     if (boot_review_recovery_reconcile(ndb, i)) return true;
     int archived = boot_review_recovery_archive_terminal(ndb, i);
     if (archived < 0 && !*warned) {
-        LOG_WARN("net.zcode_swarm", "review record %u retained: terminal inspection or archive failed", i);
+        LOG_WARN("net.zcode_swarm", "Saved review %u has been kept because "
+                 "its final status could not be checked or archived; "
+                 "check database access and free disk space", i);
         *warned = true;
     }
     return archived != 0;
