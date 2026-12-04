@@ -58,7 +58,9 @@ int ccg_macros_load(const struct ccg_cfg *cfg, const char *root, struct ccg_macr
     if (!text && !(cfg->repo && strcmp(root, cfg->repo) == 0))
         text = zcl_strdup("", "ccg_cflags");
     if (!text) {
-        fputs("check_capability_closure: FATAL \xe2\x80\x94 cannot read current CFLAGS\n", cfg->err);
+        fputs("check_capability_closure: FATAL \xe2\x80\x94 cannot read current CFLAGS\n"
+              "  The check needs the compiler flags to identify code included in this build.\n"
+              "  Check the earlier build-query errors and rerun from the repository root.\n", cfg->err);
         return 1;
     }
     for (char *tok = strtok_r(text, " \t\n", &save); tok && !bad; tok = strtok_r(NULL, " \t\n", &save))

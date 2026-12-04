@@ -124,7 +124,9 @@ static int rlb_git(char *out, size_t cap, size_t *olen, char *const argv[])
 static int rlb_ent_add(const char *path)
 {
     if (rlb_gn >= RLB_FILES) {
-        fprintf(stderr, "%s: source file list exceeds %d\n", RLB_GATE,
+        fprintf(stderr, "%s: source file list exceeds %d\n"
+                "  The check cannot scan every source file within its current limit.\n"
+                "  Ask a lint maintainer to review RLB_FILES before rerunning.\n", RLB_GATE,
                 RLB_FILES);
         return 2;
     }

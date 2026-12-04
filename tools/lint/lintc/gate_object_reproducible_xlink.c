@@ -100,7 +100,8 @@ int or_xlink_tool(struct or_ctx *x)
     if (or_hash_file(x->xldbuf, x->xldsha))
         return -1;
     printf("check-object-reproducible: REFUSED LINKER_UNREADABLE: case %s: "
-           "%s was found but could not be read and hashed", x->cs->name,
+           "%s was found but could not be read and hashed; check that the "
+           "linker file is readable and still exists, then rerun the check", x->cs->name,
            x->xldbuf);
     return OR_REFUSED;
 }
