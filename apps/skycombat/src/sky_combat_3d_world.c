@@ -135,9 +135,9 @@ void draw_game() {
         DrawText("  Mouse - Look around", 20, 150, 16, WHITE);
         DrawText("  Space/Ctrl - Up/Down", 20, 170, 16, WHITE);
         DrawText("  Shift - Boost", 20, 190, 16, WHITE);
-        DrawText("  H - Toggle help", 20, 210, 16, WHITE);
-        DrawText("  P - Pause", 20, 230, 16, WHITE);
-        DrawText("  F1 - Debug info", 20, 250, 16, WHITE);
+        DrawText("  H - Show or hide help", 20, 210, 16, WHITE);
+        DrawText("  P - Pause or resume", 20, 230, 16, WHITE);
+        DrawText("  F1 - Show or hide diagnostics", 20, 250, 16, WHITE);
     }
     
     /* Debug info */
@@ -188,9 +188,9 @@ int main() {
     printf("  WASD + Mouse - Fly around\n");
     printf("  Space/Ctrl - Up/Down\n");
     printf("  Shift - Boost\n");
-    printf("  H - Help\n");
-    printf("  P - Pause\n");
-    printf("  F1 - Debug\n\n");
+    printf("  H - Show or hide help\n");
+    printf("  P - Pause or resume\n");
+    printf("  F1 - Show or hide diagnostics\n\n");
     
     /* Main game loop */
     while (!WindowShouldClose()) {

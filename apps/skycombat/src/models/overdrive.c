@@ -193,7 +193,7 @@ void overdrive_draw_ui(overdrive_system_t* overdrive, int x, int y) {
         float cooldown_pct = 1.0f - (overdrive->cooldown / OVERDRIVE_COOLDOWN);
         int fill_width = (int)(bar_width * cooldown_pct);
         DrawRectangle(x, y, fill_width, bar_height, DARKBLUE);
-        DrawText("COOLDOWN", x + 5, y + 3, 18, LIGHTGRAY);
+        DrawText("Recharging...", x + 5, y + 3, 18, LIGHTGRAY);
     } else {
         // Charging
         int fill_width = (int)(bar_width * (overdrive->energy / OVERDRIVE_MAX_ENERGY));
@@ -217,10 +217,10 @@ void overdrive_draw_ui(overdrive_system_t* overdrive, int x, int y) {
         
         // Text
         if (overdrive->energy >= OVERDRIVE_MIN_ENERGY) {
-            DrawText("OVERDRIVE READY! (Press Y)", x + 5, y + 3, 18, WHITE);
+            DrawText("Press Y: Overdrive", x + 5, y + 3, 18, WHITE);
         } else {
             char text[32];
-            snprintf(text, sizeof(text), "OVERDRIVE: %d%%", (int)overdrive_get_charge_percent(overdrive));
+            snprintf(text, sizeof(text), "Charging: %d%%", (int)overdrive_get_charge_percent(overdrive));
             DrawText(text, x + 5, y + 3, 18, WHITE);
         }
     }

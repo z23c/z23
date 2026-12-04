@@ -186,12 +186,12 @@ void draw_aircraft_hud() {
     /* Speed indicator */
     float speed = Vector3Length(aircraft->velocity);
     DrawText(TextFormat("SPEED: %.0f", speed), 10, 10, 20, GREEN);
-    DrawText(TextFormat("ALT: %.0f", aircraft->position.y), 10, 40, 20, GREEN);
+    DrawText(TextFormat("ALTITUDE: %.0f", aircraft->position.y), 10, 40, 20, GREEN);
     
     /* Throttle bar */
     DrawRectangle(10, 70, 20, 100, DARKGRAY);
     DrawRectangle(10, 170 - (int)(aircraft->throttle * 100), 20, (int)(aircraft->throttle * 100), GREEN);
-    DrawText("THR", 10, 175, 10, WHITE);
+    DrawText("Throttle", 10, 175, 10, WHITE);
     
     /* Health bar */
     DrawRectangle(10, 200, 100, 20, DARKGRAY);
@@ -222,7 +222,7 @@ void draw_aircraft_hud() {
     
     /* Altitude warning */
     if (aircraft->position.y < 100.0f && !aircraft->landing_gear) {
-        DrawText("LOW ALTITUDE", GetScreenWidth()/2 - 80, 100, 24, RED);
+        DrawText("LOW ALTITUDE - Climb", GetScreenWidth()/2 - 80, 100, 24, RED);
     }
     
 }
