@@ -224,7 +224,8 @@ static int cph_preflight(const char *root, const char *hroot,
                          const char *baseline)
 {
     if (!lintc_is_dir(root)) {
-        fprintf(stderr, "[%s] UNPROVEN: scan root missing: %s\n", k_cph_name,
+        fprintf(stderr, "[%s] UNPROVEN: scan root missing: %s\n"
+                "  Run from the repository root, or set ZCL_CONTROLLER_PRIVATE_SCAN_ROOT to an existing source directory.\n", k_cph_name,
                 root);
         return 2;
     }
@@ -237,7 +238,8 @@ static int cph_preflight(const char *root, const char *hroot,
         return 2;
     }
     if (hroot[0] && !lintc_is_dir(hroot)) {
-        fprintf(stderr, "[%s] UNPROVEN: controller header root missing: %s\n",
+        fprintf(stderr, "[%s] UNPROVEN: controller header root missing: %s\n"
+                "  Set ZCL_CONTROLLER_PRIVATE_HEADER_ROOT to an existing controller header directory.\n",
                 k_cph_name, hroot);
         return 2;
     }
@@ -251,7 +253,8 @@ static int cph_preflight(const char *root, const char *hroot,
         return 2;
     }
     if (access(baseline, R_OK) != 0) {
-        fprintf(stderr, "[%s] UNPROVEN: baseline missing: %s\n", k_cph_name,
+        fprintf(stderr, "[%s] UNPROVEN: baseline missing: %s\n"
+                "  Check that the tracked baseline is readable, or correct ZCL_CONTROLLER_PRIVATE_BASELINE.\n", k_cph_name,
                 baseline);
         return 2;
     }

@@ -142,7 +142,9 @@ static int csf_forbidden(const char *label, const struct csf_fam *f)
     if (!f->present)
         return 0;
     fprintf(stderr, "ci-symbol-floor: FAIL: forbidden C++ ABI family required "
-            "by C23 node: %s%s\n", label, f->max);
+            "by C23 node: %s%s\n"
+            "  Check the link inputs and remove the dependency on the C++ runtime.\n",
+            label, f->max);
     return 1;
 }
 
@@ -155,12 +157,14 @@ static int csf_elf_check(const char *bin)
     off_t end = 0;
     FILE *f = fopen(bin, "rb");
     if (!f) {
-        fprintf(stderr, "ci-symbol-floor: FAIL: binary not readable: %s\n", bin);
+        fprintf(stderr, "ci-symbol-floor: FAIL: binary not readable: %s\n"
+                "  Check that the built binary exists and you have permission to read it.\n", bin);
         return 1;
     }
     if (fseeko(f, 0, SEEK_END) != 0 || (end = ftello(f)) < 0) {
         fclose(f);
-        fprintf(stderr, "ci-symbol-floor: FAIL: cannot size %s\n", bin);
+        fprintf(stderr, "ci-symbol-floor: FAIL: cannot size %s\n"
+                "  Point ZCL_SYMBOL_FLOOR_BIN to a readable regular binary file.\n", bin);
         return 1;
     }
     s.f = f;

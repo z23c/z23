@@ -219,9 +219,10 @@ static int fsc_finish(const struct fsc_acc *a, FILE *out)
         && fprintf(out, "[framework_shape_check] %d allowlisted violation(s) "
                    "ignored\n", a->allow) < 0)
         return die("z23-lint: write failed\n", "");
-    if (fprintf(out, "[framework_shape_check] write to "
-                "tools/lint/framework_shape_allowlist.txt to allowlist "
-                "existing violations\n") < 0)
+    if (fprintf(out, "[framework_shape_check] Move each reported file into the "
+                "appropriate source folder listed above. For existing violations, "
+                "check tools/lint/framework_shape_allowlist.txt before changing "
+                "the allowlist.\n") < 0)
         return die("z23-lint: write failed\n", "");
     return (a->viol > 0
             && (a->fail_mode || strcmp(a->mode, "RATCHET") == 0)) ? 1 : 0;
