@@ -386,7 +386,7 @@ bool mesh_pairing_service_list_after(
     if (!mesh_pairing_list_arguments_valid(ndb, now, out, max, count, counts))
         LOG_FAIL("mesh_pairing", "list_after: invalid list arguments");
     if (skip > INT64_MAX)
-        LOG_FAIL("mesh_pairing", "list_after: skip exceeds SQLite offset range");
+        LOG_FAIL("mesh_pairing", "Cannot list paired devices: the requested offset is too large. Request an earlier page.");
     if (max > MESH_PAIRING_LIST_MAX)
         max = MESH_PAIRING_LIST_MAX;
     if (!db_mesh_pairing_count_states(ndb, now, counts))

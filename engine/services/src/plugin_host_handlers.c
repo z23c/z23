@@ -229,7 +229,7 @@ struct zcl_result plugin_host_node_init(struct plugin_host_node *node, struct no
                                         const char *plugin_name)
 {
     if (node == nullptr || ro_ndb == nullptr || chain == nullptr || plugin_name == nullptr)
-        return ZCL_ERR(-1, "plugin host node: null argument");
+        return ZCL_ERR(-1, "Cannot set up plugin access: provide a node, database, chain and plugin name.");
     if (!ro_ndb->open || ro_ndb->db == nullptr ||
         sqlite3_db_readonly(ro_ndb->db, "main") != 1)
         return ZCL_ERR(-1, "plugin host node: ndb must be an open read-only connection "
@@ -241,7 +241,7 @@ struct zcl_result plugin_host_node_init(struct plugin_host_node *node, struct no
     size_t len = strnlen(plugin_name, PLUGIN_HOST_NAME_MAX * 4);
     if (strip_controls(node->plugin, sizeof node->plugin, (const uint8_t *)plugin_name, len) == 0) {
         memset(node, 0, sizeof *node);
-        return ZCL_ERR(-1, "plugin host node: empty plugin name");
+        return ZCL_ERR(-1, "Cannot set up plugin access: provide a plugin name with visible characters.");
     }
     return ZCL_OK;
 }

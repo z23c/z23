@@ -40,7 +40,7 @@ bool zcl_app_event_sync_frontier(struct node_db *ndb, const char *app_id,
         return false; // raw-return-ok:argument-shape-checked-by-caller
     memset(out, 0, sizeof(*out));
     if (!ndb->open) {
-        LOG_WARN(APP_SYNC_TAG, "local frontier unreadable: store is closed");
+        LOG_WARN(APP_SYNC_TAG, "Cannot read local app sync progress: the database is closed. Retry after the database opens.");
         return false;
     }
     out->rows = db_app_event_count(ndb, app_id, topic);
