@@ -71,7 +71,7 @@ static bool fo_parse_cli_args(int argc, char **argv, const char **ledger_arg,
         else if (fo_arg_value(argv[i], "--days=", &v)) *days_arg = v;
         else if (strcmp(argv[i], "--check") == 0) *check_mode = true;
         else {
-            (void)fprintf(stderr, "z23-fleet-observe: unknown argument '%s'\n",
+            (void)fprintf(stderr, "z23-fleet-observe: unknown argument '%s'. Use --ledger=PATH, --days=N, --out=PATH or --check.\n",
                           argv[i]);
             return false;
         }
@@ -85,7 +85,7 @@ static int fo_write_generated_def(const char *out_arg, size_t obs_count,
     FILE *f = fopen(out_arg, "w");
 
     if (!f) {
-        (void)fprintf(stderr, "z23-fleet-observe: cannot write '%s'\n",
+        (void)fprintf(stderr, "z23-fleet-observe: cannot write '%s'. Check that the parent directory exists and allows writing, or choose another --out=PATH.\n",
                       out_arg);
         return 2;
     }

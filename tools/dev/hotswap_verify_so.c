@@ -50,14 +50,14 @@ static int sha3_only(const char *path)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        fprintf(stderr, "hotswap-verify: cannot open %s\n", path);
+        fprintf(stderr, "hotswap-verify: cannot open %s. Check the file path and read permissions, then retry.\n", path);
         return 1;
     }
     char hex[65];
     bool ok = hotswap_artifact_sha3_fd(fd, hex);
     (void)close(fd);
     if (!ok) {
-        fprintf(stderr, "hotswap-verify: SHA3-256 of %s failed\n", path);
+        fprintf(stderr, "hotswap-verify: SHA3-256 of %s failed. Use a readable, seekable file and retry.\n", path);
         return 1;
     }
     printf("artifact_sha3 : %s\n", hex);

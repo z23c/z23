@@ -8,7 +8,7 @@
 static int finish_output(const char *label)
 {
     if (fflush(stdout) == 0 && !ferror(stdout)) return 0;
-    fprintf(stderr, "%s output write failed\n", label);
+    fprintf(stderr, "%s output write failed. Check that the output destination is open and has space, then retry.\n", label);
     return 1;
 }
 
