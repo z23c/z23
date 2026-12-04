@@ -39,7 +39,9 @@ bool hub_io_send(int fd, const uint8_t *frame, size_t total)
 bool hub_io_send_frame(int fd, uint8_t type, const uint8_t *payload, size_t len)
 {
     uint8_t frame[MESH_TERMINAL_HUB_FRAME_MAX];
-    if (len && payload)
+    if (len > MESH_TERMINAL_HUB_PAYLOAD_MAX || (len && !payload))
+        return false;
+    if (len)
         memcpy(frame + MESH_TERMINAL_HUB_HEADER_BYTES, payload, len);
     size_t total = mesh_terminal_hub_frame_seal(frame, type, len);
     return total != 0 && hub_io_send(fd, frame, total);

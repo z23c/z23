@@ -42,6 +42,43 @@ static int check(int failures, bool ok, const char *label)
     return failures + (ok ? 0 : 1);
 }
 
+static int send_frame_bounds_case(void)
+{
+    int sv[2];
+    int failures = 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return check(0, false, "send frame: socket fixture");
+    uint8_t payload[MESH_TERMINAL_HUB_PAYLOAD_MAX + 1u] = {0};
+    failures = check(failures,
+        !hub_io_send_frame(sv[0], MESH_TERMINAL_HUB_DATA, payload, sizeof(payload)),
+        "send frame: oversized payload refused");
+    failures = check(failures,
+        !hub_io_send_frame(sv[0], MESH_TERMINAL_HUB_DATA, payload, SIZE_MAX),
+        "send frame: SIZE_MAX refused");
+    failures = check(failures,
+        !hub_io_send_frame(sv[0], MESH_TERMINAL_HUB_DATA, NULL, 1),
+        "send frame: missing payload refused");
+    uint8_t wire[MESH_TERMINAL_HUB_FRAME_MAX];
+    failures = check(failures,
+        recv(sv[1], wire, sizeof(wire), MSG_DONTWAIT) < 0 && errno == EAGAIN,
+        "send frame: refusals emit no bytes");
+    bool sent = hub_io_send_frame(sv[0], MESH_TERMINAL_HUB_DATA, payload,
+                                  MESH_TERMINAL_HUB_PAYLOAD_MAX);
+    ssize_t got = sent ? recv(sv[1], wire, sizeof(wire), MSG_WAITALL) : -1;
+    failures = check(failures, got == (ssize_t)sizeof(wire) &&
+        memcmp(wire + MESH_TERMINAL_HUB_HEADER_BYTES, payload,
+               MESH_TERMINAL_HUB_PAYLOAD_MAX) == 0,
+        "send frame: maximum payload preserved");
+    sent = hub_io_send_frame(sv[0], MESH_TERMINAL_HUB_READY, NULL, 0);
+    got = sent ? recv(sv[1], wire, MESH_TERMINAL_HUB_HEADER_BYTES, MSG_WAITALL) : -1;
+    failures = check(failures, got == MESH_TERMINAL_HUB_HEADER_BYTES &&
+        wire[0] == MESH_TERMINAL_HUB_READY && wire[1] == 0 && wire[2] == 0,
+        "send frame: empty NULL payload accepted");
+    close(sv[0]);
+    close(sv[1]);
+    return failures;
+}
+
 static void base_cfg(struct mesh_terminal_hub_serve_cfg *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -734,10 +771,11 @@ static int pty_write_case(void)
 
 int test_mesh_terminal_hub_bounds(const char *fbsh, const char *dir)
 {
+    int frame_failures = send_frame_bounds_case();
     g_fbsh = fbsh;
     g_dir = dir;
     signal(SIGPIPE, SIG_IGN);
-    return stop_orphan_case() + audit_race_case() + client_stop_case() +
+    return frame_failures + stop_orphan_case() + audit_race_case() + client_stop_case() +
            client_tail_case() + busy_count_case() +
            stale_slot_case() + wedged_stop_case() + natural_stop_case() +
            pty_write_case();
