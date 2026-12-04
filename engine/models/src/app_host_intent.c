@@ -84,7 +84,7 @@ static void host_validate_pending(const struct db_app_host_intent *r, struct ar_
 {
     if (r->pending) {
         struct fleet_board_post post = {0};
-        validates_custom(errors, r->enabled && host_wire_valid(r, &post), "pending", "is invalid or unbound");
+        validates_custom(errors, r->enabled && host_wire_valid(r, &post), "pending", "hosting update cannot be verified; enable hosting and prepare a new update for this app and host");
     } else {
         validates_custom(errors, !r->pending_wire_len && !host_nonzero(r->pending_id, 32) &&
             !r->pending_created_at && !r->pending_generation, "pending", "is inconsistent");
@@ -101,7 +101,7 @@ static void host_validate_state(const struct db_app_host_intent *r, struct ar_er
     validates_custom(errors, endpoint_ok, "slot", "is inconsistent");
     if (!r->enabled)
         validates_custom(errors, !r->pending && !r->due_at && !r->retry_count && !r->renewal_slot,
-                         "enabled", "disabled intent has work");
+                         "enabled", "hosting is off but updates are still scheduled; clear pending updates and the renewal schedule");
     host_validate_pending(r, errors);
 }
 

@@ -34,7 +34,7 @@ bool mesh_capability_grant_id_derive(
     char out[MESH_CAPABILITY_GRANT_ID_HEX + 1])
 {
     if (!grant || !out || !capability_hex_id(grant->pairing_id))
-        LOG_FAIL("mesh_capability", "derive: invalid arguments or pairing");
+        LOG_FAIL("mesh_capability", "Cannot create the file receive permission ID; provide the permission record, an output buffer, and a pairing ID of 64 lowercase hexadecimal characters");
     static const uint8_t domain[] =
         "zcl.mesh.capability.private-object-receive.v2";
     uint8_t fields[80];

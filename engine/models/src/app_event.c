@@ -102,10 +102,10 @@ bool db_app_event_validate(const struct db_app_event *record,
     validates_custom(errors, event->kind > 0,
                      "kind", "must be positive");
     validates_custom(errors, event->sequence > 0 && event->sequence <= INT64_MAX,
-                     "sequence", "is outside storage range");
+                     "sequence", "cannot be saved; use a number from 1 to 9223372036854775807");
     validates_custom(errors,
                      event->created_at > 0 && event->created_at <= INT64_MAX,
-                     "created_at", "is outside storage range");
+                     "created_at", "cannot be saved; use a timestamp from 1 to 9223372036854775807");
     validates_custom(errors, zcl_bytes_any_set(event->event_id, 32),
                      "event_id", "is empty");
     validates_custom(errors, zcl_bytes_any_set(event->chain_id, 32),
@@ -115,7 +115,7 @@ bool db_app_event_validate(const struct db_app_event *record,
     validates_custom(errors,
                      event->payload.len <= ZCL_APP_EVENT_PAYLOAD_MAX &&
                      (event->payload.len == 0 || event->payload.data),
-                     "payload", "is absent or oversized");
+                     "payload", "is missing or too large; provide a data buffer for nonempty content and stay within the app event size limit");
     validates_custom(errors,
                      event->signature_len >= 8 &&
                      event->signature_len <= ZCL_APP_EVENT_SIGNATURE_MAX,
