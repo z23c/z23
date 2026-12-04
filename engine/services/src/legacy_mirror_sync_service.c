@@ -806,7 +806,7 @@ struct zcl_result lms_request_catchup_result_internal(const char *reason)
     struct legacy_mirror_sync_stats s;
     legacy_mirror_sync_stats_snapshot(&s);
     struct zcl_result r = ZCL_ERR(-1,
-        "legacy_mirror catchup failed reason=%s blocker=%s error=%s",
+        "Sync check failed; review reason=%s blocker=%s error=%s",
         reason ? reason : "", s.last_blocker_id[0] ? s.last_blocker_id : "",
         s.last_error[0] ? s.last_error : "");
     LOG_WARN("legacy_mirror", "%s", r.message);

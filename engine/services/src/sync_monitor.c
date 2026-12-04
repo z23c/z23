@@ -602,7 +602,7 @@ static struct zcl_result queue_body_snapshot(
     zcl_mutex_lock(&ms->cs_main);
     if (target_height < 0) {
         zcl_mutex_unlock(&ms->cs_main);
-        return ZCL_ERR(-2, "frontier body queue: invalid target=%d",
+        return ZCL_ERR(-2, "Cannot request a sync block at a negative height; use a height of zero or greater. target=%d",
                        target_height);
     }
 

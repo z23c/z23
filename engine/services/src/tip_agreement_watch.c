@@ -367,7 +367,7 @@ bool tip_agreement_read_ledger(const char *path,
         LOG_FAIL("tip_agreement", "report output is NULL");
     scan_init(out);
     if (!path || !path[0])
-        LOG_FAIL("tip_agreement", "ledger path is NULL/empty");
+        LOG_FAIL("tip_agreement", "Cannot read the peer-agreement history without a file path. Provide the history file path and try again.");
     /* Overlong rows count as malformed; a line with no newline at EOF is
      * counted SEPARATELY and never handed over as a sample — a torn append
      * must not be able to become the last row scanned, which is the row every
@@ -375,7 +375,7 @@ bool tip_agreement_read_ledger(const char *path,
     if (!evidence_ledger_scan_tail(path, TIP_AGREEMENT_TAIL_BYTES, scan_row,
                                    out, &out->malformed_rows,
                                    &out->incomplete_rows))
-        LOG_FAIL("tip_agreement", "ledger tail read rejected path '%s'", path);
+        LOG_FAIL("tip_agreement", "Cannot read the peer-agreement history. Check that the file is readable, then try again. path '%s'", path);
     scan_finish(out);
     return true;
 }
@@ -387,7 +387,7 @@ bool tip_agreement_resolve_ledger(char *out, size_t cap)
     if (!evidence_ledger_resolve_path(TIP_AGREEMENT_LEDGER_DIR_ENV,
                                       TIP_AGREEMENT_LEDGER_HOME_REL,
                                       TIP_AGREEMENT_LEDGER_FILE, out, cap))
-        LOG_FAIL("tip_agreement", "could not resolve the agreement ledger path");
+        LOG_FAIL("tip_agreement", "Cannot locate the peer-agreement history. Check HOME and ZCL_PARITY_LEDGER_DIR, then try again.");
     return true;
 }
 
