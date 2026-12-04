@@ -190,6 +190,20 @@ static size_t trim_clip(char *clip, size_t cl)
     return cl - a;
 }
 
+/* Refused-paste toasts: why, then what to do. Each is under 390 px, a toast's room at 640 px wide. */
+#define PASTE_TOO_LONG "That text is too long for this field. Paste a shorter piece."
+#define PASTE_NO_ROOM "There isn't room for that text. Remove some text first."
+
+/* The rule a field keeps, for a character the field refused. */
+static const char *paste_rule(enum gui_input_kind k)
+{
+    switch (k) {
+    case GUI_IN_AMOUNT: return "An amount takes digits and one dot, up to 8 decimals.";
+    case GUI_IN_ADDRESS: return "An address takes letters and digits only.";
+    default: return "That text has an invisible character, such as a tab.";
+    }
+}
+
 static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s)
 {
     char clip[4104], saved[4104]; /* include lookahead past a 4096-byte payment link */
@@ -198,7 +212,7 @@ static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
     size_t a, b;
     sel_range(s, &a, &b);
     if (s->len - (b - a) + cl > s->cap || s->len >= sizeof(saved)) {
-        gui_ui_toast(ui, "That text is too long for this field", 3000);
+        gui_ui_toast(ui, cl > s->cap ? PASTE_TOO_LONG : PASTE_NO_ROOM, 3000);
         return;
     }
     /* A refused paste changes nothing: keep a copy of the state to restore. */
@@ -206,12 +220,15 @@ static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_sta
     memcpy(saved, s->buf, sl + 1);
     size_t i = 0;
     while (i < cl) {
-        if (gui_ui_text_insert(ui, n, gui_utf8_next(clip, cl, &i))) continue;
+        uint32_t cp = gui_utf8_next(clip, cl, &i);
+        /* Repaired broken bytes are longer, so a paste that passed the check above can still run out of room. */
+        const char *why = allowed(s, n->ikind, cp) ? PASTE_NO_ROOM : paste_rule(n->ikind);
+        if (gui_ui_text_insert(ui, n, cp)) continue;
         memcpy(s->buf, saved, sl + 1);
         s->len = sl;
         s->caret = sc;
         s->anchor = sa;
-        gui_ui_toast(ui, "That text can't be pasted here", 3000);
+        gui_ui_toast(ui, why, 3000);
         changed(ui, n, s);
         return;
     }
