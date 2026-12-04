@@ -59,16 +59,21 @@ static const char *bundle_token(enum no_state_source_bundle_status b)
 }
 
 /* STABLE reason — no volatile heights/timestamps, so the blocker's identity is
- * constant across re-fires (blocker.h keys rate-limit + escalation on it). */
+ * constant across re-fires (blocker.h keys rate-limit + escalation on it).
+ *
+ * Length matters: the text is formatted into BLOCKER_REASON_MAX (256) and the
+ * next step sits at the END, so this wording is kept under that cap on purpose
+ * (247 bytes with the longest fetch/bundle tokens). A longer one silently
+ * loses the only sentence that says what to do about it. */
 static void build_reason(char *out, size_t cap,
                          enum no_state_source_fetch_outcome fetch,
                          enum no_state_source_bundle_status bundle)
 {
     snprintf(out, cap,
-             "no fast-start state source at boot (fetch=%s bundle=%s) — the "
-             "node is doing full from-genesis IBD; to fast-start, pass "
-             "-fileservice=HOST:PORT, drop a consensus bundle in "
-             "<datadir>/bundles/, or let a peer offer one",
+             "No shortcut: this node is verifying the entire chain from the "
+             "first block. Safe but slow (it can take days); the notice clears "
+             "itself. To start faster: -fileservice=HOST:PORT, or a bundle in "
+             "<datadir>/bundles/ (fetch=%s bundle=%s)",
              fetch_token(fetch), bundle_token(bundle));
 }
 
@@ -94,9 +99,9 @@ void no_state_source_raise(const struct no_state_source_facts *f)
     atomic_store(&g_baseline_hstar, f->baseline_hstar);
     raise_blocker(f->fetch, f->bundle);
     LOG_WARN(NSS_SUBSYS,
-             "[condition:%s] no fast-start state source (fetch=%s bundle=%s) — "
-             "named blocker %s; node proceeds with from-genesis IBD (clears on "
-             "H* climb or a state source landing)",
+             "[condition:%s] no shortcut: the node verifies the whole chain "
+             "from the first block (fetch=%s bundle=%s); blocker %s raised "
+             "(clears when the chain starts to advance or a state source lands)",
              NSS_NAME, fetch_token(f->fetch), bundle_token(f->bundle),
              NO_STATE_SOURCE_BLOCKER_ID);
 }

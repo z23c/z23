@@ -53,11 +53,10 @@ static _Atomic int32_t g_baseline_hstar = 0;
  * height an operator needs lives in the log line and the test-visible facts,
  * not here.
  *
- * Length matters: blocker_init truncates at BLOCKER_REASON_MAX (256) and the
- * actionable tail — the bundles/ path an operator can act on — sits at the
- * END, so this wording is kept under that cap deliberately (228 bytes
- * formatted). A longer one silently loses the only sentence that says what to
- * do about it. */
+ * Length matters: the text is formatted into BLOCKER_REASON_MAX (256) and the
+ * next step sits at the END, so this wording is kept under that cap on purpose
+ * (250 bytes formatted). A longer one is cut silently before blocker_init can
+ * mark it, and loses the only sentence that says what to do about it. */
 static _Atomic bool g_rung_only = false;
 
 static void build_reason(char *out, size_t cap)
@@ -66,17 +65,16 @@ static void build_reason(char *out, size_t cap)
         /* A FlySync island refuses every offer but its checkpoint rung, so a
          * keystone or newer offer is not "stale" here: name what is missing. */
         snprintf(out, cap,
-                 "no peer offers the checkpoint rung bundle: a FlySync node "
-                 "takes only that one (none once it is installed), so other "
-                 "offers are not taken; a waiting node falls back to normal "
-                 "sync when its wait closes; see node.log");
+                 "No peer offered the checkpoint rung bundle. This node "
+                 "accepts only that one, so other offers were not used. It now "
+                 "syncs the usual way; see node.log for details");
         return;
     }
     snprintf(out, cap,
-             "no connected peer offered a state bundle within %d blocks of "
-             "its own tip — the node is doing full from-genesis IBD; see "
-             "node.log for the newest height any peer offered, or drop a "
-             "fresher consensus bundle in <datadir>/bundles/",
+             "No peer had a recent copy of the chain state (at most %d blocks "
+             "old). This node verifies the whole chain from the first block "
+             "instead; safe but slow. For a faster start, add a newer peer "
+             "(-addnode=HOST:PORT) or a fresher bundle in <datadir>/bundles/",
              STALE_OFFERS_ONLY_FRESHNESS_WINDOW_BLOCKS);
 }
 
@@ -105,19 +103,19 @@ void stale_offers_only_raise(const struct stale_offers_only_facts *f)
     raise_blocker();
     if (f->rung_only) {
         LOG_WARN(SOO_SUBSYS,
-                 "[condition:%s] no peer offers the checkpoint rung, the only "
-                 "bundle a FlySync node takes (newest_height_seen=%d "
-                 "peers_offering=%u offers_seen=%u) — named blocker "
-                 "%s", SOO_NAME, f->newest_height_seen, f->peers_offering,
+                 "[condition:%s] no peer offered the checkpoint rung bundle, "
+                 "the only one this node takes (newest_height_seen=%d "
+                 "peers_offering=%u offers_seen=%u); blocker %s raised",
+                 SOO_NAME, f->newest_height_seen, f->peers_offering,
                  f->offers_seen, STALE_OFFERS_ONLY_BLOCKER_ID);
         return;
     }
     LOG_WARN(SOO_SUBSYS,
-             "[condition:%s] all connected peers' state offers are stale "
+             "[condition:%s] no peer had a recent copy of the chain state "
              "(newest_height_seen=%d peers_offering=%u offers_seen=%u "
-             "baseline_hstar=%d) — named blocker %s; node proceeds with "
-             "from-genesis IBD (clears on H* climb past %d or an acceptable "
-             "offer landing)",
+             "baseline_hstar=%d); blocker %s raised, the node verifies the "
+             "chain from the first block (clears when its tip passes %d or an "
+             "acceptable offer is chosen)",
              SOO_NAME, f->newest_height_seen, f->peers_offering,
              f->offers_seen, f->baseline_hstar, STALE_OFFERS_ONLY_BLOCKER_ID,
              f->newest_height_seen);

@@ -90,12 +90,17 @@ static enum condition_remedy_result remedy_net_tip_regression(void)
 {
     struct network_consensus_view v = {0};
     (void)network_monitor_get_view(&v);
+    int secs = ntr_regression_secs();
+    /* Rounded up so a window under one minute never reads "0 min". */
+    int mins = secs / 60 + (secs % 60 != 0);
     char reason[BLOCKER_REASON_MAX];
     snprintf(reason, sizeof(reason),
-             "our_height=%lld modal=%lld max=%lld delta=%lld frozen>=%ds",
-             (long long)v.our_height, (long long)v.modal_height,
-             (long long)v.max_height, (long long)v.delta,
-             ntr_regression_secs());
+             "The network moved on and this node stayed put for %d min or "
+             "more. The node keeps retrying; if it persists, add a peer with "
+             "-addnode=HOST:PORT (our_height=%lld modal=%lld max=%lld "
+             "delta=%lld frozen>=%ds)",
+             mins, (long long)v.our_height, (long long)v.modal_height,
+             (long long)v.max_height, (long long)v.delta, secs);
 
     struct blocker_record r;
     if (blocker_init(&r, NET_TIP_REGRESSION_BLOCKER_ID, NET_TIP_REGRESSION_OWNER,

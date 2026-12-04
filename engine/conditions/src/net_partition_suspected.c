@@ -116,14 +116,30 @@ static bool detect_net_partition_suspected(void)
 static enum condition_remedy_result remedy_net_partition_suspected(void)
 {
     int sig_a = atomic_load(&g_sig_a_at_detect);
+    int secs = nps_partition_secs();
+    /* Rounded up so a window under one minute never reads "0 min". */
+    int mins = secs / 60 + (secs % 60 != 0);
     char reason[BLOCKER_REASON_MAX];
-    snprintf(reason, sizeof(reason),
-             "signal=%s peers=%d our_height=%lld max_height=%lld window>=%ds",
-             sig_a ? "peer_collapse" : "frozen_behind",
-             atomic_load(&g_peers_at_detect),
-             (long long)atomic_load(&g_our_at_detect),
-             (long long)atomic_load(&g_max_at_detect),
-             nps_partition_secs());
+    if (sig_a) {
+        snprintf(reason, sizeof(reason),
+                 "Cut off from the network: under %d peers for %d min or more. "
+                 "The node retries on its own; if it persists, check your "
+                 "network or firewall (signal=peer_collapse peers=%d our_height=%lld "
+                 "max_height=%lld window>=%ds)",
+                 NET_PARTITION_MIN_PEERS, mins,
+                 atomic_load(&g_peers_at_detect),
+                 (long long)atomic_load(&g_our_at_detect),
+                 (long long)atomic_load(&g_max_at_detect), secs);
+    } else {
+        snprintf(reason, sizeof(reason),
+                 "Stuck behind the network: nothing has moved for %d min or "
+                 "more. The node retries on its own; if it persists, add a "
+                 "peer with -addnode=HOST:PORT (signal=frozen_behind peers=%d "
+                 "our_height=%lld max_height=%lld window>=%ds)",
+                 mins, atomic_load(&g_peers_at_detect),
+                 (long long)atomic_load(&g_our_at_detect),
+                 (long long)atomic_load(&g_max_at_detect), secs);
+    }
 
     struct blocker_record r;
     if (blocker_init(&r, NET_PARTITION_BLOCKER_ID, NET_PARTITION_OWNER,
