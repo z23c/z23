@@ -403,6 +403,8 @@ int main(int argc, char **argv)
         return print_verdict(ag_eval_path(argv[2], argv[3], argc == 5 ? argv[4] : NULL));
     if (argc == 3 && strcmp(argv[1], "--replay") == 0) return cmd_replay(argv[2]);
     fprintf(stderr,
-            "usage: z23-agent-guard [--bash CMD | --path TOOL FILE [CONTENT] | --replay FILE]\n");
+            "usage: z23-agent-guard [--bash CMD | --path TOOL FILE [CONTENT] | --replay FILE]\n"
+            "Check a command with --bash, a file operation with --path, or a saved transcript with --replay.\n"
+            "Quote CMD or CONTENT when it contains spaces. With no arguments, provide hook JSON on standard input.\n");
     return 64;
 }

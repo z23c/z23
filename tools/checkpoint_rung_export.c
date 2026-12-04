@@ -48,7 +48,8 @@ static int checkpoint_rung_export_parse_cli(int argc, char **argv,
         if (strncmp(argv[i], "--chainwork=", 12) == 0) {
             if (!zcl_hex_decode(argv[i] + 12, chainwork, 32)) {
                 fprintf(stderr, "checkpoint_rung_export: --chainwork must be "
-                                "64 hex chars (32-byte big-endian)\n");
+                                "64 hex chars (32-byte big-endian)\n"
+                                "Copy the full chainwork value after --chainwork=, without spaces.\n");
                 return 2;
             }
             *have_chainwork = true;
@@ -57,7 +58,8 @@ static int checkpoint_rung_export_parse_cli(int argc, char **argv,
         } else if (!*out_dir) {
             *out_dir = argv[i];
         } else {
-            fprintf(stderr, "checkpoint_rung_export: unexpected arg '%s'\n",
+            fprintf(stderr, "checkpoint_rung_export: unexpected arg '%s'\n"
+                            "Provide one bundle path and one output directory; the only optional flag is --chainwork=.\n",
                     argv[i]);
             return 2;
         }
@@ -65,7 +67,9 @@ static int checkpoint_rung_export_parse_cli(int argc, char **argv,
     if (!*bundle_path || !*out_dir) {
         fprintf(stderr,
                 "usage: %s BUNDLE.sqlite OUT_DIR [--chainwork=<64hex-BE>]\n"
-                "  0 = rung written; 1 = derive/IO error; 2 = usage error\n",
+                "  0 = rung written; 1 = derive/IO error; 2 = usage error\n"
+                "Read a checkpoint bundle and export its rung files to an existing output directory.\n"
+                "The bundle is opened read-only. Supply --chainwork to set chainwork; otherwise it remains zero.\n",
                 argv[0]);
         return 2;
     }

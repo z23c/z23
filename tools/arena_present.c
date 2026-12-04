@@ -76,7 +76,9 @@ static const char *ap_parse_args(int argc, char **argv,
             *out_path = argv[++i];
         else
             return "usage: arena_present --replay <file> "
-                   "[--out <model-wire-file>]";
+                   "[--out <model-wire-file>]\n"
+                   "Choose a saved arena replay with --replay. Add --out to save the presentation model to a file; "
+                   "otherwise it is written to standard output.";
     }
     return NULL;
 }
