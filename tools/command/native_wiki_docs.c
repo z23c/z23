@@ -92,10 +92,9 @@ bool wk_docs_open(const struct zcl_command_request *request,
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                            ZCL_COMMAND_EXIT_BLOCKED, "DOCS_UNAVAILABLE",
                            "resolve", false, false,
-                           "no docs directory found; looked at the docsdir "
-                           "input, the checkout docs directory, the "
-                           "executable's directory and its parents, and the "
-                           "share/z23/docs directory of the install prefix",
+                           "Z23 could not find the documentation. Set docsdir to a "
+                           "readable Z23 documentation directory containing README.md, "
+                           "or install the documentation beside the executable.",
                            "docsdir");
     return false;
 }

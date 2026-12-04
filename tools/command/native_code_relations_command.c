@@ -315,7 +315,7 @@ void zcl_native_handle_code_relations(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_NAME",
                                "normalize", false, false,
-                               "code provenance relations requires a symbol name",
+                               "Choose a symbol to inspect. Pass its name in the name input.",
                                "");
         return;
     }
@@ -326,7 +326,8 @@ void zcl_native_handle_code_relations(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_OPEN",
                                "dispatch", true, false,
-                               "could not open or rebuild the source index", root);
+                               "The source index could not be opened or rebuilt. "
+                               "Check that the source checkout is readable, then retry.", root);
         return;
     }
 

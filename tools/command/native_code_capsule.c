@@ -381,7 +381,8 @@ static bool code_capsule_emit_generation(struct codeindex *ci,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_GENERATION",
                                "derive", false, false,
-                               "code index generation metadata is unavailable",
+                               "The code index cannot identify its source and dependencies. "
+                               "Check that the source checkout is readable, then retry.",
                                "source_root_sha3,dep_root_sha3");
         return false;
     }
