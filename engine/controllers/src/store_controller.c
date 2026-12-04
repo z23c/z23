@@ -80,7 +80,10 @@ static size_t serve_create_order(sqlite3 *db, int64_t product_id,
     if (!db_store_product_find_active(&ndb, product_id, &product)) {
         return store_response_length(snprintf((char *)resp, max,
             "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\n"
-            "Connection: close\r\n\r\n<h1>Product not found</h1>"), max);
+            "Connection: close\r\n\r\n<h1>Product not found</h1>"
+            "<p>This product is not available. Return to the store to choose "
+            "another product.</p>"
+            "<p><a href='/store/products'>Back to store</a></p>"), max);
     }
 
     /* Generate the unique payment address for this order.
@@ -110,7 +113,10 @@ static size_t serve_create_order(sqlite3 *db, int64_t product_id,
         printf("store: order INSERT failed: %s\n", sqlite3_errmsg(db));
         return store_response_length(snprintf((char *)resp, max,
             "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/html\r\n"
-            "Connection: close\r\n\r\n<h1>Order creation failed</h1>"), max);
+            "Connection: close\r\n\r\n<h1>Order creation failed</h1>"
+            "<p>We could not save your order. Please try again in a few "
+            "minutes. If this keeps happening, contact the store owner.</p>"
+            "<p><a href='/store/products'>Back to store</a></p>"), max);
     }
     int64_t order_id = order.id;
 

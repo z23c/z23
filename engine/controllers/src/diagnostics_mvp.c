@@ -120,15 +120,21 @@ static bool mvp_c8_qualified(const struct mvp_evidence *ev)
 static const char *mvp_c8_missing_reason(const struct mvp_evidence *ev)
 {
     if (!ev->c8_canary_present || !ev->c8_genesis_pass)
-        return "current from=genesis replay-canary PASS not supplied";
+        return "A passing replay from the first block is missing. Ask the node "
+               "operator to run the replay-canary check from genesis.";
     if (!ev->c8_genesis_fresh)
-        return "replay-canary PASS freshness within 7 days not qualified";
+        return "The passing replay's freshness has not been verified as less "
+               "than 7 days old. Ask the node operator for a fresh replay-canary check.";
     if (!ev->c8_running_identity_match)
-        return "replay-canary PASS not bound to running source and artifact";
+        return "The passing replay has not been matched to the running build. "
+               "Ask the node operator to verify its source and artifact identity.";
     if (!ev->c8_live_coarse_match)
-        return "current live coarse parity match not supplied";
+        return "A current basic comparison with the reference node is missing. "
+               "Ask the node operator to check live coarse parity.";
     if (!ev->c8_full_window_qualified)
-        return "identity-bound zero-mismatch 168h parity coverage not supplied";
+        return "A full 168-hour (168h) comparison with no mismatches has not been "
+               "verified for this build. Ask the node operator to check the "
+               "parity coverage and build identity.";
     return "fresh exact genesis PASS, live coarse match and qualified 168h "
            "zero-mismatch parity coverage";
 }

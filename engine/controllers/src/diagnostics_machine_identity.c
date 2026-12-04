@@ -265,10 +265,10 @@ static void push_readiness_blockers(
     json_push_kv_str(
         out, "next_action",
         (expired || expiring)
-            ? "renew the delegation with zcode.network.delegate using the master seed file"
+            ? "Ask the node owner to renew the network delegation with zcode.network.delegate using the master seed file."
         : identity_ready
-            ? "complete owner-confirmed pairing, then request the paired machine's status with ops mesh status"
-            : "enable the Noise transport and authenticated DHT identity before pairing");
+            ? "Ask the node owner to confirm pairing, then use ops mesh status to check the paired machine."
+            : "Before pairing, ask the node owner to enable Noise encrypted connections and the authenticated DHT network identity.");
 }
 
 bool machine_identity_dump_state_json(struct json_value *out, const char *key)
