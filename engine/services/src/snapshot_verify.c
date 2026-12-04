@@ -999,7 +999,8 @@ struct zcl_result snapsync_awaiting_flyclient_from(
     bool *out_awaiting)
 {
     if (!svc || !out_awaiting)
-        return ZCL_ERR(-1, "flyclient wait: invalid arguments");
+        return ZCL_ERR(-1, "Cannot check whether snapshot proof is pending: "
+                       "provide both the snapshot service and an output flag.");
 
     snapsync_service_lock_internal();
     *out_awaiting = svc->state == SNAPSYNC_NEGOTIATING &&

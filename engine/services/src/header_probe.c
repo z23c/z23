@@ -443,7 +443,8 @@ static struct zcl_result hp_load_credentials(const struct header_probe_config *c
                 g_hp.rpc_port = port_from_conf;
         } else {
             return ZCL_ERR(-1,
-                "no RPC credentials: pass via config or ~/.zclassic/zclassic.conf");
+                "Header sync needs RPC credentials. Set rpc_user and rpc_password "
+                "in the probe config, or rpcuser and rpcpassword in ~/.zclassic/zclassic.conf.");
         }
     }
 

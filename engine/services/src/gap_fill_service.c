@@ -129,7 +129,8 @@ static void gap_fill_on_stall(struct liveness_contract *c)
 static struct zcl_result gap_fill_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-3, "gap_fill: supervisor_start failed");
+        return ZCL_ERR(-3, "Block gap recovery could not start its progress monitor. "
+                       "Check earlier supervisor errors before retrying.");
 
     int64_t deadline = gap_fill_supervisor_deadline_secs();
     supervisor_child_id id = atomic_load(&g_gf.supervisor_id);
@@ -149,7 +150,8 @@ static struct zcl_result gap_fill_register_supervisor(void)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_chain_sup, &g_gap_fill_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-4, "gap_fill: supervisor_register failed");
+        return ZCL_ERR(-4, "Block gap recovery could not register with its progress monitor. "
+                       "Check earlier supervisor errors before retrying.");
     atomic_store(&g_gf.supervisor_id, id);
     supervisor_progress(id, gap_fill_progress_marker());
     supervisor_tick(id);
