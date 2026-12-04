@@ -247,7 +247,7 @@ static void apv_offer(const struct zcl_command_request *request, struct apv_work
         apv_prepared_reply(w, reply);
     else if (!apv_model(w, prepare, why, sizeof(why)) ||
         !app_confirm_show(&w->view, presenter, context, why, sizeof(why)))
-        apv_fail(reply, "CONFIRMATION_UNAVAILABLE", "The exact personalization plan could not be displayed.");
+        apv_fail(reply, "CONFIRMATION_UNAVAILABLE", "The personalization plan could not be shown for your review. Try Personalize again to review it before confirming.");
     else if (w->view.confirmed) apv_commit(request, w, reply);
     else if (!json_push_kv_str(&reply->data, "status", "canceled"))
         apv_fail(reply, "OUT_OF_MEMORY", "Cannot describe cancellation.");

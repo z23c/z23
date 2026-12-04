@@ -55,7 +55,7 @@ void zcl_native_handle_ops_telemetry_zcode_summary(
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
             "ZCODE_TELEMETRY_FILL_FAILED", "collect", true, false,
-            "the zcode telemetry collector could not fill its snapshot",
+            "Z23 could not collect the current zcode status. Try this status request again shortly.",
             "contexts/commons/services/src/zcode_telemetry_fill.c");
         return;
     }
@@ -70,7 +70,7 @@ void zcl_native_handle_ops_telemetry_zcode_summary(
         zcl_command_reply_fail(
             reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
             "ZCODE_TELEMETRY_RENDER_FAILED", "render", true, false,
-            "the zcode telemetry snapshot could not be rendered",
+            "Z23 collected the zcode status but could not prepare the response. Try this status request again shortly.",
             rendered ? "attach" : "telemetry_render");
     }
 }

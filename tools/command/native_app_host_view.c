@@ -23,8 +23,8 @@ static bool ahv_clipboard(const struct app_host_ready *ready, void *context)
 static const char *ahv_summary(const struct app_host_snapshot *s)
 {
     if (s->available) return "Available while this window stays open.";
-    if (s->finished && s->outcome == APP_HOST_FAILED) return "Sharing ended unexpectedly.";
-    if (s->finished && s->outcome == APP_HOST_EXPIRED) return "Sharing time ended.";
+    if (s->finished && s->outcome == APP_HOST_FAILED) return "Sharing ended unexpectedly. Start sharing again to create a new link for your friend.";
+    if (s->finished && s->outcome == APP_HOST_EXPIRED) return "Sharing time ended. Start sharing again if your friend still needs the app.";
     if (s->terminal || s->finished) return "This link is no longer available.";
     return s->stop ? "Stopping. Please wait." : "Connecting. Please wait.";
 }
