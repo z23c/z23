@@ -83,7 +83,7 @@ static const struct api_service_contract k_api_services[] = {
             "local_full_node_validation_is_authoritative_external_sources_are_advisory",
         .privacy_model = "public_chain_status_no_wallet_material",
         .user_story =
-            "operator opens one status page or agent call and sees whether the node is serving the verified ZCL frontier",
+            "Open the status page to see how far your node has verified the chain and whether it is ready to serve data. Check agentdiagnose if it needs attention.",
         .public_read = true,
         .operator_private_write = false,
     },

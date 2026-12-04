@@ -878,16 +878,17 @@ static void status_brief_fill_invalid_error(struct zcl_native_body_err *err,
         else
             (void)snprintf(err->message, sizeof(err->message),
                           "node status unavailable: RPC agent returned an "
-                          "unparsable response");
+                          "unparsable response. Check that the node is running, then try again.");
     } else if (v->version_skew) {
         (void)snprintf(err->message, sizeof(err->message),
-                      "invalid %s: node binary "
-                      "predates the CLI contract (missing field %s)",
+                      "invalid %s: node "
+                      "predates the CLI contract (field %s). Match CLI/node versions.",
                       status_schema_seen(agent), v->field);
     } else {
         (void)snprintf(err->message, sizeof(err->message),
                       "invalid %s: missing/invalid "
-                      "field %s", status_schema_seen(agent), v->field);
+                      "field %s. Match node and CLI versions.",
+                      status_schema_seen(agent), v->field);
     }
 }
 

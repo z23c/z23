@@ -39,7 +39,8 @@ void diag_push_explorer_index_state_json(struct json_value *out,
     json_set_object(&obj);
     if (!ndb || !ndb->open || !ndb->db) {
         json_push_kv_str(&obj, "state", "unknown");
-        json_push_kv_str(&obj, "reason", "database unavailable");
+        json_push_kv_str(&obj, "reason",
+                         "The explorer database is unavailable. Check node status before trying again.");
         json_push_kv(out, "explorer_index_state", &obj);
         json_free(&obj);
         return;
@@ -55,7 +56,8 @@ void diag_push_explorer_index_state_json(struct json_value *out,
     if (!datadir || !datadir[0] ||
         !explorer_open_readonly_db(datadir, &read_db)) {
         json_push_kv_str(&obj, "state", "unknown");
-        json_push_kv_str(&obj, "reason", "read-only database unavailable");
+        json_push_kv_str(&obj, "reason",
+                         "The explorer database could not be opened for reading. Check the node data folder and read permissions.");
         json_push_kv(out, "explorer_index_state", &obj);
         json_free(&obj);
         return;
