@@ -18,7 +18,7 @@ uintptr_t os_proc_windows_start_self_original(void)
     STARTUPINFOW startup = { .cb = sizeof(startup) };
     PROCESS_INFORMATION child = {0};
     if (!CreateProcessW(image, line, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child)) {
-        fprintf(stderr, "os_proc: self-relaunch failed win32=%lu\n", (unsigned long)GetLastError());
+        fprintf(stderr, "os_proc: Cannot start another copy of this program; check that the executable is available and allowed to run (win32=%lu).\n", (unsigned long)GetLastError());
         return 0;
     }
     CloseHandle(child.hThread);

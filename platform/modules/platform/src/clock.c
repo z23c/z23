@@ -34,7 +34,7 @@ static int64_t real_now_monotonic_ns(void *self)
          * return zero so callers see a stuck clock rather than UB. */
         int e = errno;
         fprintf(stderr, // obs-ok:platform-primitive
-            "[platform] %s:%d %s(): clock_gettime(CLOCK_MONOTONIC) failed errno=%d\n",
+            "[platform] %s:%d %s(): Cannot read elapsed time; check system clock support (errno=%d).\n",
             __FILE__, __LINE__, __func__, e);
         return 0;
     }
@@ -48,7 +48,7 @@ static int64_t real_now_wall_ms(void *self)
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         int e = errno;
         fprintf(stderr, // obs-ok:platform-primitive
-            "[platform] %s:%d %s(): clock_gettime(CLOCK_REALTIME) failed errno=%d\n",
+            "[platform] %s:%d %s(): Cannot read the current date and time; check system clock support (errno=%d).\n",
             __FILE__, __LINE__, __func__, e);
         return 0;
     }
@@ -121,7 +121,7 @@ int64_t clock_now_monotonic_raw_us(void)
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         int e = errno;
         fprintf(stderr, // obs-ok:platform-primitive
-            "[platform] %s:%d %s(): clock_gettime(CLOCK_MONOTONIC) fallback failed errno=%d\n",
+            "[platform] %s:%d %s(): Cannot read elapsed time, even with the backup clock; check system clock support (errno=%d).\n",
             __FILE__, __LINE__, __func__, e);
         return 0;
     }
@@ -149,7 +149,7 @@ int64_t clock_now_boottime_ms(void)
         return ms;
     int e = errno;
     fprintf(stderr, // obs-ok:platform-primitive
-        "[platform] %s:%d %s(): clock_gettime(CLOCK_MONOTONIC) failed errno=%d\n",
+        "[platform] %s:%d %s(): Cannot read time since startup; check system clock support (errno=%d).\n",
         __FILE__, __LINE__, __func__, e);
     return 0;
 }

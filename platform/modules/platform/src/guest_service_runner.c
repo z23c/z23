@@ -58,7 +58,7 @@ bool guest_service_runner_destroy(struct guest_service_runner *r)
 {
     if (!r) return true;
     if (r->observation.in_slice || r->observation.accounting_pending) {
-        (void)runner_fail(RVMACHINE_ERR_STATE, "destruction before run return or final charge");
+        (void)runner_fail(RVMACHINE_ERR_STATE, "Cannot close the guest program yet; wait for its current run to finish and its resource usage to be recorded.");
         return false;
     }
     rvmachine_destroy(r->machine);
@@ -115,7 +115,7 @@ static enum rvmachine_status runner_run_slice(struct guest_service_runner *r,
         r->wait_guest_time = rvmachine_time(r->machine);
     } else if (status == RVMACHINE_OK) r->waiting = false;
     if (status != RVMACHINE_OK && status != RVMACHINE_ERR_WAITING)
-        return runner_fail(status, "machine slice failed");
+        return runner_fail(status, "The guest program could not finish this run; check its input and execution limits before retrying.");
     return status;
 }
 static enum rvmachine_status runner_slice_clock(struct guest_service_runner *r,
