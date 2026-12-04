@@ -49,7 +49,9 @@ static int selftest_child(int argc, wchar_t **argv)
 
 static void usage(void)
 {
-    fwprintf(stderr, L"usage: z23-headless-run --cwd ABS --log ABS -- ABS_EXE [args...]\n");
+    fwprintf(stderr, L"usage: z23-headless-run --cwd ABS --log ABS -- ABS_EXE [args...]\n"
+             L"Use absolute paths for the working directory, log file, and executable. "
+             L"Quote paths containing spaces and keep -- before the executable.\n");
 }
 
 static bool run_arguments_are_invalid(int argc, wchar_t **argv)

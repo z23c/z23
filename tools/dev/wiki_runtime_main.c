@@ -128,7 +128,9 @@ static bool wr_cli_export(const struct json_value *receipt)
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fputs("usage: z23-wiki-runtime PLAN.json (propagation only; lifecycle required)\n", stderr);
+        fputs("usage: z23-wiki-runtime PLAN.json (propagation only; lifecycle required)\n"
+              "Pass a plan for already prepared nodes. This checks wiki propagation; "
+              "full lifecycle qualification is still required.\n", stderr);
         return 2;
     }
     (void)signal(SIGINT, wr_signal); (void)signal(SIGTERM, wr_signal);
@@ -143,7 +145,7 @@ int main(int argc, char **argv)
     } else wr_cli_refusal(&receipt, why);
     free(plan);
     bool exported = wr_cli_export(&receipt); json_free(&receipt);
-    if (!exported) { fputs("wiki-runtime: receipt export failed; qualification refused\n", stderr); return 2; }
+    if (!exported) { fputs("wiki-runtime: receipt export failed; qualification refused. Check that stdout is writable, then retry.\n", stderr); return 2; }
     if (!passed) fprintf(stderr, "wiki-runtime: %s\n", why ? why : "propagation refused");
     /* Zero means only the explicitly named propagation dependency passed.
      * The receipt ALWAYS refuses full lifecycle/runtime qualification. */

@@ -127,7 +127,7 @@ static bool scan_directory(struct dependency_scan *scan, const char *path,
     struct platform_directory_list directories = {0}, files = {0};
     if (!platform_directory_list_children_sorted(path, &directories, &files)) {
         int walk_errno = errno;
-        return refuse(scan, "cannot walk %s: %s", path, strerror(walk_errno));
+        return refuse(scan, "cannot walk %s: %s; check directory access and retry", path, strerror(walk_errno));
     }
     char child[ZCL_DEPENDENCY_LINK_PATH_MAX];
     int child_errno = 0;
@@ -149,7 +149,7 @@ static bool scan_directory(struct dependency_scan *scan, const char *path,
         return refuse(scan, "path_too_long:%s",
                       relative_path(scan, path));
     if (stop == SCAN_STOP_METADATA)
-        return refuse(scan, "cannot walk %s: %s", child,
+        return refuse(scan, "cannot walk %s: %s; check file access and retry", child,
                       strerror(child_errno));
     if (stop == SCAN_STOP_CALLBACK)
         return refuse(scan, "callback_refused:%s",
