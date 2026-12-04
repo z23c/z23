@@ -335,21 +335,21 @@ static SSL_CTX *tls_init(const char *cert_path, const char *key_path)
 {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx)
-        LOG_NULL("rpc", "TLS: SSL_CTX_new failed");
+        LOG_NULL("rpc", "TLS: cannot prepare a secure RPC connection; check available memory and OpenSSL configuration");
 
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 
     if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1) {
         SSL_CTX_free(ctx);
-        LOG_NULL("rpc", "TLS: failed to load certificate: %s", cert_path);
+        LOG_NULL("rpc", "TLS: cannot load certificate: %s; check that the certificate chain is readable and in PEM format", cert_path);
     }
     if (SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1) {
         SSL_CTX_free(ctx);
-        LOG_NULL("rpc", "TLS: failed to load private key: %s", key_path);
+        LOG_NULL("rpc", "TLS: cannot load private key: %s; check that the key file is readable and in PEM format", key_path);
     }
     if (SSL_CTX_check_private_key(ctx) != 1) {
         SSL_CTX_free(ctx);
-        LOG_NULL("rpc", "TLS: cert/key mismatch");
+        LOG_NULL("rpc", "TLS: the certificate and private key do not match; configure a matching pair for secure RPC");
     }
 
     return ctx;

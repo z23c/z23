@@ -130,7 +130,7 @@ bool coins_view_db_get_coins(struct coins_view_db *cvdb,
                             &res);
     if (st != COINS_RECORD_DECODE_OK) {
         free(val);
-        LOG_FAIL("coins_db", "get_coins: CCoins decode failed: %s",
+        LOG_FAIL("coins_db", "get_coins: cannot read stored coin record: %s; check earlier storage diagnostics before retrying",
                  coins_record_decode_status_name(st));
     }
     out->height = res.height;

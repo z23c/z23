@@ -61,7 +61,7 @@ bool bmr_open(const char *blocks_dir, struct blocks_mmap **out)
 
     if (platform_directory_probe_real(blocks_dir) !=
         PLATFORM_DIRECTORY_PROBE_OK) {
-        fprintf(stderr, "[bmr] not a directory: %s\n", blocks_dir);
+        fprintf(stderr, "[bmr] cannot use block directory: %s; check that the path is a real directory and is accessible\n", blocks_dir);
         return false;
     }
 
