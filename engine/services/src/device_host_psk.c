@@ -615,7 +615,7 @@ static struct zcl_result host_domain_result(enum device_host_psk_result value, e
     (void)error;
     const char *name = (unsigned)value < sizeof(names) / sizeof(names[0]) ? names[value] : "invalid_state";
     int code = (unsigned)value < sizeof(names) / sizeof(names[0]) ? -100 - (int)value : -199;
-    return ZCL_ERR(code, "%s: host psk %s", operation, name);
+    return ZCL_ERR(code, "%s: Device connection could not continue (%s). Check the pairing status on both devices before trying again.", operation, name);
 }
 
 struct zcl_result device_host_psk_start(struct device_host_psk_session *session,

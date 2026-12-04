@@ -311,7 +311,7 @@ static const struct operator_verdict_row operator_verdict_rows[] = {
         .kind = OPERATOR_VERDICT_DOWNLOAD,
         .status = "degraded",
         .primary = "download_state_unavailable",
-        .next_action = "restore download-manager telemetry",
+        .next_action = "Download progress is unavailable. Run the suggested sync diagnostic command to investigate.",
         .next_command = "z23 core sync diagnose",
     },
     {
@@ -326,7 +326,7 @@ static const struct operator_verdict_row operator_verdict_rows[] = {
         .kind = OPERATOR_VERDICT_GAP_IDLE,
         .status = "degraded",
         .primary = "download_queue_idle",
-        .next_action = "inspect sync/download progress",
+        .next_action = "Downloads are idle. Run the suggested sync diagnostic command and check the node log.",
         .next_command = "z23 core sync diagnose",
         .next_command2 = "z23 getnodelog",
     },
@@ -334,7 +334,7 @@ static const struct operator_verdict_row operator_verdict_rows[] = {
         .kind = OPERATOR_VERDICT_SYNC,
         .status = "degraded",
         .primary = "sync_not_at_tip",
-        .next_action = "inspect the raw sync state",
+        .next_action = "Sync has not reached the latest block. Run the suggested sync diagnostic command to check progress.",
         .next_command = "z23 core sync diagnose",
     },
     {

@@ -151,7 +151,7 @@ static bool wd_persist_load(void)
     if (!progress_meta_get(db, CHAIN_TIP_WD_KEY_STUCK_HEIGHT,
                            &stuck, sizeof(stuck), &got, &found))
         LOG_FAIL("chain_tip_watchdog",
-                 "progress_meta_get(stuck_height) failed");
+                 "Could not read the saved sync stall height (progress_meta_get). Check the node log for storage errors.");
 
     if (found && got == sizeof(stuck)) {
         atomic_store(&g_persisted_stuck_height, stuck);
@@ -160,7 +160,7 @@ static bool wd_persist_load(void)
         if (!progress_meta_get(db, CHAIN_TIP_WD_KEY_RESTARTS,
                                &count, sizeof(count), &got, &found))
             LOG_FAIL("chain_tip_watchdog",
-                     "progress_meta_get(restarts) failed");
+                     "Could not read the saved sync restart count (progress_meta_get). Check the node log for storage errors.");
         if (found && got == sizeof(count) && count >= 0)
             atomic_store(&g_no_progress_restarts, (int)count);
     }
@@ -180,11 +180,11 @@ static bool wd_persist_store(int64_t stuck_height, int restarts)
     if (!progress_meta_set(db, CHAIN_TIP_WD_KEY_STUCK_HEIGHT,
                            &stuck_height, sizeof(stuck_height)))
         LOG_FAIL("chain_tip_watchdog",
-                 "progress_meta_set(stuck_height) failed");
+                 "Could not save the sync stall height (progress_meta_set). Check the node log for storage errors.");
     if (!progress_meta_set(db, CHAIN_TIP_WD_KEY_RESTARTS,
                            &count, sizeof(count)))
         LOG_FAIL("chain_tip_watchdog",
-                 "progress_meta_set(restarts) failed");
+                 "Could not save the sync restart count (progress_meta_set). Check the node log for storage errors.");
     return true;
 }
 
