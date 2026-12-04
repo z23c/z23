@@ -2,14 +2,19 @@
  * Purpose: signed independent-replication qualification adversarial tests. */
 #include "test/test_core.h"
 
+#include "base/cleanse.h"
+#include "base/hex.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 #include "services/experience_compilation_service.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/vcs_object.h"
 #include "vcs/zcode_attention_verified.h"
 #include "vcs/zcode_heuristic_replication.h"
 #include "vcs/zcode_science.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -1741,6 +1746,967 @@ static int hr_check_empty_scientific_frontier(
     return failures;
 }
 
+/* ── SLH-DSA-SHAKE-192s signed replication receipts, pq.v1 ───────────── */
+
+#define HRPQ_WIRE ZCODE_HEURISTIC_REPLICATION_PQ_WIRE_BYTES
+#define HRPQ_BODY ZCODE_HEURISTIC_REPLICATION_PQ_BODY_BYTES
+#define HRPQ_SIG ZCODE_HEURISTIC_REPLICATION_PQ_SIG_BYTES
+#define HRPQ_PK ZCODE_HEURISTIC_REPLICATION_PQ_PK_BYTES
+#define HRPQ_SK ZCODE_HEURISTIC_REPLICATION_PQ_SK_BYTES
+#define HRPQ_DOMAIN ZCODE_HEURISTIC_REPLICATION_PQ_DOMAIN
+#define HRPQ_OK ZCODE_HEURISTIC_REPLICATION_PQ_OK
+#define HRPQ_ERROR(name_) ZCODE_HEURISTIC_REPLICATION_PQ_##name_##_ERROR
+
+_Static_assert(HRPQ_WIRE == 16513u && HRPQ_BODY == 289u &&
+                   HRPQ_SIG == 16224u,
+               "heuristic replication pq.v1 is a 289-byte body and a "
+               "16224-byte SLH-DSA-SHAKE-192s signature");
+
+struct hr_pq_fixture {
+    struct zcode_heuristic_replication_pq receipt;
+    uint8_t replicator_pk[HRPQ_PK];
+    uint8_t replicator_sk[HRPQ_SK];
+    /* The author is named, never asked to sign or verify: bytes suffice. */
+    uint8_t author_pk[HRPQ_PK];
+};
+
+/* Full-sized alias buffers: the byte view of each union covers its widest
+ * member, so no alias case reads or writes outside the union. Every view of
+ * hr_pq_alias starts at the same address; each hr_pq_out_then_* puts one
+ * more span just past a wire-sized output. */
+union hr_pq_alias {
+    struct zcode_heuristic_replication_pq receipt;
+    uint8_t wire[HRPQ_WIRE];
+    uint8_t secret[HRPQ_SK];
+    struct {
+        uint8_t seed[HRPQ_SK - HRPQ_PK];
+        uint8_t public_key[HRPQ_PK];
+    } halves;
+    uint8_t public_key[HRPQ_PK];
+    size_t length;
+};
+
+union hr_pq_out_then_length {
+    struct {
+        uint8_t wire[HRPQ_WIRE];
+        size_t length;
+    } spans;
+    uint8_t flat[HRPQ_WIRE + 16u];
+};
+
+union hr_pq_out_then_public_key {
+    struct {
+        uint8_t wire[HRPQ_WIRE];
+        uint8_t public_key[HRPQ_PK];
+    } spans;
+    uint8_t flat[HRPQ_WIRE + HRPQ_PK];
+};
+
+union hr_pq_out_then_secret {
+    struct {
+        uint8_t wire[HRPQ_WIRE];
+        uint8_t secret[HRPQ_SK];
+    } spans;
+    uint8_t flat[HRPQ_WIRE + HRPQ_SK];
+};
+
+union hr_pq_out_then_receipt {
+    struct {
+        uint8_t wire[HRPQ_WIRE];
+        struct zcode_heuristic_replication_pq receipt;
+    } spans;
+    uint8_t flat[HRPQ_WIRE + 16u +
+                 sizeof(struct zcode_heuristic_replication_pq)];
+};
+
+_Static_assert(offsetof(union hr_pq_out_then_length, spans.length) <
+                   HRPQ_WIRE + 16u,
+               "the declared capacity reaches the length output");
+_Static_assert(offsetof(union hr_pq_out_then_public_key, spans.public_key) ==
+                   HRPQ_WIRE,
+               "the public key follows the wire-sized output directly");
+_Static_assert(offsetof(union hr_pq_out_then_secret, spans.secret) ==
+                   HRPQ_WIRE,
+               "the secret key follows the wire-sized output directly");
+_Static_assert(offsetof(union hr_pq_out_then_receipt, spans.receipt) <
+                   HRPQ_WIRE + 16u,
+               "the declared capacity reaches the receipt");
+
+static bool hr_pq_all_bytes(const uint8_t *bytes, size_t len, uint8_t value)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != value) return false;
+    return true;
+}
+
+/* Arm the sentinel outputs, then report whether a refusal left them so. */
+static void hr_pq_arm(uint8_t out[HRPQ_WIRE], size_t *out_len)
+{
+    memset(out, 0xa5, HRPQ_WIRE);
+    *out_len = SIZE_MAX;
+}
+
+static bool hr_pq_out_kept(const uint8_t out[HRPQ_WIRE], size_t out_len)
+{
+    return out_len == SIZE_MAX && hr_pq_all_bytes(out, HRPQ_WIRE, 0xa5);
+}
+
+static bool hr_pq_hash_is(const uint8_t *bytes, const char *hex)
+{
+    uint8_t expected[32];
+    return zcl_hex_decode_lower(hex, expected, sizeof(expected)) &&
+           memcmp(bytes, expected, sizeof(expected)) == 0;
+}
+
+static bool hr_pq_fixture_build(struct hr_pq_fixture *f)
+{
+    /* Public test material from ACVP keyGen SHAKE-192s tcId 51, the key
+     * test_appb_bundle.c pins too. A secret key ends in its public key. */
+    memset(f, 0, sizeof(*f));
+    f->receipt = (struct zcode_heuristic_replication_pq){
+        .replicated_at_unix = INT64_C(0x0102030405060708),
+        .sample_count = UINT64_C(0x1122334455667788),
+        .delta_bps = 0,
+        .target_triple = "x86_64-unknown-linux-gnu",
+    };
+    hr_root(f->receipt.heuristic_root, 0x11);
+    hr_root(f->receipt.baseline_root, 0x22);
+    hr_root(f->receipt.dataset_root, 0x33);
+    if (!zcl_hex_decode_lower(
+            "8732621860e9a6e1887be55f7af692b98eb4c10b2599f94a"
+            "d5cc9d6470d8b21136158e8b1710f1fbe03eced37ed4ac68"
+            "53fc64d46d7e1653ebbb36ed5fbc12c6e7cef3cb756482c8"
+            "c620452e864e8497e1b38a7b04449219acd9e4393f9c88ef",
+            f->replicator_sk, sizeof(f->replicator_sk)))
+        return false;
+    memcpy(f->replicator_pk, f->replicator_sk + HRPQ_SK - HRPQ_PK, HRPQ_PK);
+    for (size_t i = 0; i < HRPQ_PK; i++)
+        f->author_pk[i] = (uint8_t)(0xa0u + i);
+    memcpy(f->receipt.replicator_pk, f->replicator_pk, HRPQ_PK);
+    memcpy(f->receipt.author_pk, f->author_pk, HRPQ_PK);
+    return true;
+}
+
+/* Every signed field of a equals the field of b; the signature is not
+ * compared. */
+static bool hr_pq_same_fields(const struct zcode_heuristic_replication_pq *a,
+    const struct zcode_heuristic_replication_pq *b)
+{
+    return memcmp(a->heuristic_root, b->heuristic_root, 32) == 0 &&
+           memcmp(a->baseline_root, b->baseline_root, 32) == 0 &&
+           memcmp(a->dataset_root, b->dataset_root, 32) == 0 &&
+           memcmp(a->replicator_pk, b->replicator_pk, HRPQ_PK) == 0 &&
+           memcmp(a->author_pk, b->author_pk, HRPQ_PK) == 0 &&
+           a->replicated_at_unix == b->replicated_at_unix &&
+           a->sample_count == b->sample_count &&
+           a->delta_bps == b->delta_bps &&
+           a->replication_flags == b->replication_flags &&
+           memcmp(a->target_triple, b->target_triple,
+                  ZCODE_HEURISTIC_REPLICATION_PQ_TARGET_BYTES) == 0;
+}
+
+/* Sign a copy of the fixture receipt, then verify the wire back. */
+static bool hr_pq_roundtrip(const struct hr_pq_fixture *f,
+    const struct zcode_heuristic_replication_pq *receipt,
+    uint8_t wire[HRPQ_WIRE],
+    struct zcode_heuristic_replication_pq *decoded)
+{
+    size_t wire_len = 0;
+    memset(decoded, 0, sizeof(*decoded));
+    return zcode_heuristic_replication_pq_sign(receipt, f->replicator_pk,
+               f->replicator_sk, wire, HRPQ_WIRE, &wire_len) == HRPQ_OK &&
+           wire_len == HRPQ_WIRE &&
+           zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE,
+               f->replicator_pk, decoded) == HRPQ_OK;
+}
+
+static int hr_check_pq_wire(const struct hr_pq_fixture *f,
+                            uint8_t wire[HRPQ_WIRE])
+{
+    /* 0x0102030405060708 and 0x1122334455667788 with the least significant
+     * byte first, as the wire comment in the header describes them. The
+     * delta is zero: an exact replay. */
+    static const uint8_t at_unix[8] = {8, 7, 6, 5, 4, 3, 2, 1};
+    static const uint8_t samples[8] = {0x88, 0x77, 0x66, 0x55,
+                                       0x44, 0x33, 0x22, 0x11};
+    uint8_t expected[HRPQ_BODY], roomy[HRPQ_WIRE + 16u];
+    size_t wire_len = 0;
+    int failures = 0;
+    memset(wire, 0, HRPQ_WIRE);
+    memset(roomy, 0xa5, sizeof(roomy));
+    /* One SLH-DSA-SHAKE-192s sign costs about a second, so each sign in this
+     * file carries every check that can share it. */
+    enum zcode_heuristic_replication_pq_error error =
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            f->replicator_sk, roomy, sizeof(roomy), &wire_len);
+    memcpy(wire, roomy, HRPQ_WIRE);
+    HR_CHECK("pq-sign-writes-the-exact-wire-length",
+             error == HRPQ_OK && wire_len == HRPQ_WIRE);
+    HR_CHECK("pq-sign-leaves-bytes-past-the-wire-untouched",
+             error == HRPQ_OK &&
+                 hr_pq_all_bytes(roomy + HRPQ_WIRE,
+                                 sizeof(roomy) - HRPQ_WIRE, 0xa5));
+    HR_CHECK("pq-wire-header-is-magic-version-and-algorithm",
+             error == HRPQ_OK && memcmp(wire, "Z23HRPQ", 7) == 0 &&
+                 wire[7] == 1 && wire[8] == 1);
+
+    /* The canonical encoding, written here by hand from that comment. The
+     * zero delta and the zero flags stay zero. */
+    memset(expected, 0, sizeof(expected));
+    memcpy(expected, "Z23HRPQ", 7);
+    expected[7] = 1;
+    expected[8] = 1;
+    memset(expected + 9, 0x11, 32);
+    memset(expected + 41, 0x22, 32);
+    memset(expected + 73, 0x33, 32);
+    memcpy(expected + 105, f->replicator_pk, HRPQ_PK);
+    memcpy(expected + 153, f->author_pk, HRPQ_PK);
+    memcpy(expected + 201, at_unix, 8);
+    memcpy(expected + 209, samples, 8);
+    memcpy(expected + 225, "x86_64-unknown-linux-gnu", 24);
+    HR_CHECK("pq-wire-body-is-the-canonical-little-endian-encoding",
+             error == HRPQ_OK && memcmp(wire, expected, HRPQ_BODY) == 0);
+    return failures;
+}
+
+static int hr_check_pq_verify(const struct hr_pq_fixture *f,
+                              const uint8_t wire[HRPQ_WIRE])
+{
+    struct zcode_heuristic_replication_pq decoded;
+    uint8_t digest[32], signature_hash[32];
+    int failures = 0;
+    memset(&decoded, 0x5a, sizeof(decoded));
+    enum zcode_heuristic_replication_pq_error error =
+        zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE,
+                                              f->replicator_pk, &decoded);
+    HR_CHECK("pq-verify-accepts-a-well-formed-receipt-under-its-pin",
+             error == HRPQ_OK);
+    /* The wire was built by hand in hr_check_pq_wire; decoding it must give
+     * back exactly the fixture's ten signed fields and the wire's signature. */
+    HR_CHECK("pq-verify-decodes-every-signed-field",
+             error == HRPQ_OK && hr_pq_same_fields(&decoded, &f->receipt));
+    HR_CHECK("pq-verify-fills-the-signature-from-the-wire",
+             error == HRPQ_OK &&
+                 memcmp(decoded.signature, wire + HRPQ_BODY, HRPQ_SIG) == 0);
+    /* An exact replay: a zero delta is a result, not a missing one. */
+    HR_CHECK("pq-an-exact-replay-with-a-zero-delta-is-carried",
+             error == HRPQ_OK && f->receipt.delta_bps == 0 &&
+                 decoded.delta_bps == 0);
+    error = zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE, NULL,
+                                                  NULL);
+    HR_CHECK("pq-verify-alone-needs-neither-a-pin-nor-an-output",
+             error == HRPQ_OK);
+    error = zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE,
+                                                  f->author_pk, NULL);
+    HR_CHECK("pq-verify-refuses-a-foreign-pin",
+             error == HRPQ_ERROR(PIN));
+    /* The pin is compared over all 48 bytes, the last one included. */
+    uint8_t near_pin[HRPQ_PK];
+    memcpy(near_pin, f->replicator_pk, HRPQ_PK);
+    near_pin[HRPQ_PK - 1u] ^= 1u;
+    error = zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE, near_pin,
+                                                  NULL);
+    HR_CHECK("pq-verify-refuses-a-pin-differing-in-its-last-byte",
+             error == HRPQ_ERROR(PIN));
+
+    /* An independent SHA3-256 of the envelope frame, derived with OpenSSL
+     * from the pinned body: "z23.slhdsa.env.v1" NUL, alg 1, domain length
+     * 37, the domain, le64(289) and SHA3-256(body). */
+    HR_CHECK("pq-envelope-digest-matches-an-independent-sha3-kat",
+             zcl_slhdsa_envelope_digest(ZCL_SLHDSA_ENV_SHAKE_192S,
+                                        HRPQ_DOMAIN, wire, HRPQ_BODY,
+                                        digest) &&
+                 hr_pq_hash_is(digest,
+                     "5b6ede5bf09b5007d0b1a1e99a8f7ab9"
+                     "7a5587389ae8d1a9a25cb8aaae726e13"));
+    /* Nothing but that digest is signed: an empty context, no framing. */
+    HR_CHECK("pq-signature-is-a-pure-fips-205-signature-over-that-digest",
+             zcl_slhdsa_verify(ZCL_SLHDSA_SHAKE_192S, f->replicator_pk,
+                               HRPQ_PK, digest, sizeof(digest), NULL, 0,
+                               wire + HRPQ_BODY, HRPQ_SIG) ==
+                 ZCL_SLHDSA_OK);
+    /* Deterministic signing: this key and body give exactly these bytes, in
+     * every build, which is also the witness that signing is deterministic. */
+    sha3_256(wire + HRPQ_BODY, HRPQ_SIG, signature_hash);
+    HR_CHECK("pq-signature-bytes-are-the-pinned-deterministic-signature",
+             hr_pq_hash_is(signature_hash,
+                 "3c84d49e821011eb9074986863e912e3"
+                 "e6242256ed2892fb27f186cae928695d"));
+    return failures;
+}
+
+static bool hr_pq_sign_refuses(
+    const struct hr_pq_fixture *f,
+    const struct zcode_heuristic_replication_pq *receipt,
+    enum zcode_heuristic_replication_pq_error expected)
+{
+    uint8_t out[HRPQ_WIRE];
+    size_t out_len = SIZE_MAX;
+    memset(out, 0xa5, sizeof(out));
+    return zcode_heuristic_replication_pq_sign(receipt, f->replicator_pk,
+               f->replicator_sk, out, sizeof(out), &out_len) == expected &&
+           out_len == SIZE_MAX &&
+           hr_pq_all_bytes(out, sizeof(out), 0xa5);
+}
+
+static int hr_check_pq_sign_refusals(const struct hr_pq_fixture *f)
+{
+    struct zcode_heuristic_replication_pq copy;
+    int failures = 0;
+#define HR_PQ_SIGN_REFUSES(name_, statement_, error_) do {                    \
+        copy = f->receipt;                                                    \
+        statement_;                                                           \
+        HR_CHECK(name_, hr_pq_sign_refuses(f, &copy, error_));                \
+    } while (0)
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-heuristic-root",
+        memset(copy.heuristic_root, 0, 32), HRPQ_ERROR(ROOT));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-baseline-root",
+        memset(copy.baseline_root, 0, 32), HRPQ_ERROR(ROOT));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-dataset-root",
+        memset(copy.dataset_root, 0, 32), HRPQ_ERROR(ROOT));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-replicator-key",
+        memset(copy.replicator_pk, 0, HRPQ_PK), HRPQ_ERROR(KEY));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-author-key",
+        memset(copy.author_pk, 0, HRPQ_PK), HRPQ_ERROR(KEY));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-the-author-replicating-itself",
+        memcpy(copy.author_pk, copy.replicator_pk, HRPQ_PK),
+        HRPQ_ERROR(SELF_REPLICATION));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-replication-time",
+        copy.replicated_at_unix = 0, HRPQ_ERROR(TIME));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-negative-replication-time",
+        copy.replicated_at_unix = -1, HRPQ_ERROR(TIME));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-zero-sample-count",
+        copy.sample_count = 0, HRPQ_ERROR(SAMPLE));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-delta-below-minus-10000-bps",
+        copy.delta_bps = -10001, HRPQ_ERROR(DELTA));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-delta-above-10000-bps",
+        copy.delta_bps = 10001, HRPQ_ERROR(DELTA));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-an-unknown-low-flag-bit",
+        copy.replication_flags = 4u, HRPQ_ERROR(FLAG));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-an-unknown-high-flag-bit",
+        copy.replication_flags = 0x80000000u, HRPQ_ERROR(FLAG));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-an-empty-target-triple",
+        memset(copy.target_triple, 0, sizeof(copy.target_triple)),
+        HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-an-uppercase-target-triple",
+        copy.target_triple[0] = 'X', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-nonzero-tail",
+        copy.target_triple[63] = 'a', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-leading-hyphen",
+        copy.target_triple[0] = '-', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-trailing-hyphen",
+        copy.target_triple[24] = '-', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-doubled-hyphen",
+        copy.target_triple[7] = '-', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-dot",
+        copy.target_triple[6] = '.', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-space",
+        copy.target_triple[6] = ' ', HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-a-target-with-a-high-byte",
+        copy.target_triple[0] = (char)0x80, HRPQ_ERROR(TARGET));
+    HR_PQ_SIGN_REFUSES("pq-sign-refuses-an-unterminated-64-byte-target",
+        memset(copy.target_triple, 'a', sizeof(copy.target_triple)),
+        HRPQ_ERROR(TARGET));
+#undef HR_PQ_SIGN_REFUSES
+    return failures;
+}
+
+static int hr_check_pq_sign_arguments(const struct hr_pq_fixture *f)
+{
+    uint8_t out[HRPQ_WIRE], corrupt_sk[HRPQ_SK];
+    size_t out_len = SIZE_MAX;
+    int failures = 0;
+    /* Every case starts from armed sentinels, so one failure cannot carry
+     * into the next through a shared output. */
+#define HR_PQ_SIGN_CHECK(name_, call_, error_) do {                            \
+        hr_pq_arm(out, &out_len);                                              \
+        HR_CHECK(name_,                                                        \
+                 (call_) == error_ && hr_pq_out_kept(out, out_len));           \
+    } while (0)
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-null-receipt",
+        zcode_heuristic_replication_pq_sign(NULL, f->replicator_pk,
+            f->replicator_sk, out, HRPQ_WIRE, &out_len),
+        HRPQ_ERROR(ARGUMENT));
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-null-public-key",
+        zcode_heuristic_replication_pq_sign(&f->receipt, NULL,
+            f->replicator_sk, out, HRPQ_WIRE, &out_len),
+        HRPQ_ERROR(ARGUMENT));
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-null-secret-key",
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            NULL, out, HRPQ_WIRE, &out_len),
+        HRPQ_ERROR(ARGUMENT));
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-null-output-buffer",
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            f->replicator_sk, NULL, 0, &out_len),
+        HRPQ_ERROR(ARGUMENT));
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-null-length-output",
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            f->replicator_sk, out, HRPQ_WIRE, NULL),
+        HRPQ_ERROR(ARGUMENT));
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-capacity-below-the-wire",
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            f->replicator_sk, out, HRPQ_WIRE - 1u, &out_len),
+        HRPQ_ERROR(CAPACITY));
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-public-key-other-than-the-receipts",
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->author_pk,
+            f->replicator_sk, out, HRPQ_WIRE, &out_len),
+        HRPQ_ERROR(KEY));
+    /* Both key comparisons cover all 48 bytes, the last one included. */
+    struct zcode_heuristic_replication_pq other = f->receipt;
+    uint8_t near_sk[HRPQ_SK];
+    other.replicator_pk[HRPQ_PK - 1u] ^= 1u;
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-receipt-key-differing-in-its-last-byte",
+        zcode_heuristic_replication_pq_sign(&other, f->replicator_pk,
+            f->replicator_sk, out, HRPQ_WIRE, &out_len),
+        HRPQ_ERROR(KEY));
+    memcpy(near_sk, f->replicator_sk, HRPQ_SK);
+    near_sk[HRPQ_SK - 1u] ^= 1u;
+    HR_PQ_SIGN_CHECK("pq-sign-refuses-a-secret-key-embedding-another-key",
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            near_sk, out, HRPQ_WIRE, &out_len),
+        HRPQ_ERROR(KEY));
+    memory_cleanse(near_sk, sizeof(near_sk));
+#undef HR_PQ_SIGN_CHECK
+
+    /* The replicator's own consistent key pair is still the wrong one for a
+     * receipt that names somebody else. */
+    other = f->receipt;
+    memcpy(other.replicator_pk, f->author_pk, HRPQ_PK);
+    memcpy(other.author_pk, f->replicator_pk, HRPQ_PK);
+    hr_pq_arm(out, &out_len);
+    HR_CHECK("pq-sign-refuses-a-key-pair-the-receipt-does-not-name",
+             zcode_heuristic_replication_pq_sign(&other, f->replicator_pk,
+                 f->replicator_sk, out, HRPQ_WIRE, &out_len) ==
+                     HRPQ_ERROR(KEY) && hr_pq_out_kept(out, out_len));
+
+    /* This secret key still ends in the right public key, but its seed is
+     * corrupt, so the signature it gives cannot verify. */
+    hr_pq_arm(out, &out_len);
+    memcpy(corrupt_sk, f->replicator_sk, HRPQ_SK);
+    corrupt_sk[0] ^= 1u;
+    HR_CHECK("pq-sign-writes-nothing-unless-its-own-signature-verifies",
+             zcode_heuristic_replication_pq_sign(&f->receipt,
+                 f->replicator_pk, corrupt_sk, out, HRPQ_WIRE, &out_len) ==
+                     HRPQ_ERROR(SIGNATURE) &&
+                 hr_pq_out_kept(out, out_len));
+    memory_cleanse(corrupt_sk, sizeof(corrupt_sk));
+    return failures;
+}
+
+static int hr_check_pq_sign_aliases(const struct hr_pq_fixture *f)
+{
+    /* Every one of the ten pairs among receipt, replicator_pk,
+     * replicator_sk, out and out_len. Each case arms the separate output,
+     * snapshots the aliased object and expects a refusal that wrote
+     * nowhere. The keys in the buffers are the real ones, so nothing but
+     * the sharing of a byte can cause the refusal. */
+    union hr_pq_alias a, b, before;
+    uint8_t out[HRPQ_WIRE];
+    size_t out_len = SIZE_MAX;
+    int failures = 0;
+#define HR_PQ_ALIAS(name_, object_, call_) do {                                \
+        hr_pq_arm(out, &out_len);                                              \
+        before = object_;                                                      \
+        HR_CHECK(name_, (call_) == HRPQ_ERROR(OVERLAP) &&                      \
+                 hr_pq_out_kept(out, out_len) &&                               \
+                 memcmp(object_.wire, before.wire, HRPQ_WIRE) == 0);           \
+    } while (0)
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    a.receipt = f->receipt;
+    memcpy(b.secret, f->replicator_sk, HRPQ_SK);
+
+    /* The receipt against each of the other four spans. */
+    HR_PQ_ALIAS("pq-sign-refuses-an-output-aliasing-the-receipt", a,
+        zcode_heuristic_replication_pq_sign(&a.receipt, f->replicator_pk,
+            f->replicator_sk, a.wire, HRPQ_WIRE, &out_len));
+    HR_PQ_ALIAS("pq-sign-refuses-a-public-key-aliased-into-the-receipt", a,
+        zcode_heuristic_replication_pq_sign(&a.receipt,
+            a.receipt.replicator_pk, f->replicator_sk, out, HRPQ_WIRE,
+            &out_len));
+    /* The receipt's three roots are where a secret key would sit; the real
+     * key's first 96 bytes serve as non-zero roots, so it stays signable. */
+    memcpy(a.secret, f->replicator_sk, HRPQ_SK);
+    HR_PQ_ALIAS("pq-sign-refuses-a-secret-key-aliased-into-the-receipt", a,
+        zcode_heuristic_replication_pq_sign(&a.receipt, f->replicator_pk,
+            a.secret, out, HRPQ_WIRE, &out_len));
+    HR_PQ_ALIAS("pq-sign-refuses-a-length-output-aliased-into-the-receipt",
+        a,
+        zcode_heuristic_replication_pq_sign(&a.receipt, f->replicator_pk,
+            f->replicator_sk, out, HRPQ_WIRE, &a.length));
+
+    /* The public key against each of the other three spans. */
+    HR_PQ_ALIAS("pq-sign-refuses-a-public-key-aliased-into-the-secret-key",
+        b,
+        zcode_heuristic_replication_pq_sign(&f->receipt,
+            b.halves.public_key, b.secret, out, HRPQ_WIRE, &out_len));
+    HR_PQ_ALIAS("pq-sign-refuses-an-output-aliasing-the-public-key", b,
+        zcode_heuristic_replication_pq_sign(&f->receipt, b.public_key,
+            f->replicator_sk, b.wire, HRPQ_WIRE, &out_len));
+    HR_PQ_ALIAS("pq-sign-refuses-a-length-output-aliased-into-the-public-key",
+        b,
+        zcode_heuristic_replication_pq_sign(&f->receipt, b.public_key,
+            f->replicator_sk, out, HRPQ_WIRE, &b.length));
+
+    /* The secret key against each of the other two spans. */
+    HR_PQ_ALIAS("pq-sign-refuses-an-output-aliasing-the-secret-key", b,
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            b.secret, b.wire, HRPQ_WIRE, &out_len));
+    HR_PQ_ALIAS("pq-sign-refuses-a-length-output-aliased-into-the-secret-key",
+        b,
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            b.secret, out, HRPQ_WIRE, &b.length));
+
+    /* The output against its own length. */
+    HR_PQ_ALIAS("pq-sign-refuses-a-length-output-aliasing-the-output", b,
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            f->replicator_sk, b.wire, HRPQ_WIRE, &b.length));
+#undef HR_PQ_ALIAS
+
+    memory_cleanse(&a, sizeof(a));
+    memory_cleanse(&b, sizeof(b));
+    memory_cleanse(&before, sizeof(before));
+    return failures;
+}
+
+static int hr_check_pq_sign_capacity(const struct hr_pq_fixture *f)
+{
+    /* A wire-sized output followed by one more span, all inside one object.
+     * A wire-sized write would stop short of that span; only the declared
+     * capacity reaches it. */
+    union hr_pq_out_then_length after_length;
+    union hr_pq_out_then_public_key after_public_key;
+    union hr_pq_out_then_secret after_secret;
+    union hr_pq_out_then_receipt after_receipt;
+    uint8_t out[HRPQ_WIRE];
+    size_t out_len = SIZE_MAX;
+    int failures = 0;
+#define HR_PQ_REACHES(name_, wire_, call_, trailing_intact_) do {              \
+        hr_pq_arm(out, &out_len);                                              \
+        HR_CHECK(name_, (call_) == HRPQ_ERROR(OVERLAP) &&                      \
+                 hr_pq_out_kept(out, out_len) &&                               \
+                 hr_pq_all_bytes(wire_, HRPQ_WIRE, 0) &&                       \
+                 (trailing_intact_));                                          \
+    } while (0)
+    memset(&after_length, 0, sizeof(after_length));
+    memset(&after_public_key, 0, sizeof(after_public_key));
+    memset(&after_secret, 0, sizeof(after_secret));
+    memset(&after_receipt, 0, sizeof(after_receipt));
+    after_length.spans.length = SIZE_MAX;
+    memcpy(after_public_key.spans.public_key, f->replicator_pk, HRPQ_PK);
+    memcpy(after_secret.spans.secret, f->replicator_sk, HRPQ_SK);
+    after_receipt.spans.receipt = f->receipt;
+
+    HR_PQ_REACHES("pq-capacity-reaches-the-length-output",
+        after_length.spans.wire,
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            f->replicator_sk, after_length.spans.wire,
+            sizeof(after_length.flat), &after_length.spans.length),
+        after_length.spans.length == SIZE_MAX &&
+            hr_pq_all_bytes(after_length.flat + HRPQ_WIRE,
+                offsetof(union hr_pq_out_then_length, spans.length) -
+                    HRPQ_WIRE, 0));
+    HR_PQ_REACHES("pq-capacity-reaches-the-public-key",
+        after_public_key.spans.wire,
+        zcode_heuristic_replication_pq_sign(&f->receipt,
+            after_public_key.spans.public_key, f->replicator_sk,
+            after_public_key.spans.wire, sizeof(after_public_key.flat),
+            &out_len),
+        memcmp(after_public_key.spans.public_key, f->replicator_pk,
+               HRPQ_PK) == 0);
+    HR_PQ_REACHES("pq-capacity-reaches-the-secret-key",
+        after_secret.spans.wire,
+        zcode_heuristic_replication_pq_sign(&f->receipt, f->replicator_pk,
+            after_secret.spans.secret, after_secret.spans.wire,
+            sizeof(after_secret.flat), &out_len),
+        memcmp(after_secret.spans.secret, f->replicator_sk, HRPQ_SK) == 0);
+    HR_PQ_REACHES("pq-capacity-reaches-the-receipt",
+        after_receipt.spans.wire,
+        zcode_heuristic_replication_pq_sign(&after_receipt.spans.receipt,
+            f->replicator_pk, f->replicator_sk, after_receipt.spans.wire,
+            sizeof(after_receipt.flat), &out_len),
+        memcmp(&after_receipt.spans.receipt, &f->receipt,
+               sizeof(f->receipt)) == 0 &&
+            hr_pq_all_bytes(after_receipt.flat + HRPQ_WIRE,
+                offsetof(union hr_pq_out_then_receipt, spans.receipt) -
+                    HRPQ_WIRE, 0));
+#undef HR_PQ_REACHES
+
+    /* A capacity that runs past the top of the address space is refused
+     * before any byte of the output is read. */
+    hr_pq_arm(out, &out_len);
+    HR_CHECK("pq-sign-refuses-a-capacity-wrapping-the-address-space",
+             zcode_heuristic_replication_pq_sign(&f->receipt,
+                 f->replicator_pk, f->replicator_sk, out, SIZE_MAX,
+                 &out_len) == HRPQ_ERROR(OVERLAP) &&
+                 hr_pq_out_kept(out, out_len));
+    HR_CHECK("pq-sign-refuses-a-span-wrapping-the-address-space",
+             zcode_heuristic_replication_pq_sign(&f->receipt,
+                 f->replicator_pk, f->replicator_sk,
+                 (uint8_t *)(uintptr_t)(UINTPTR_MAX - 4u), 16u,
+                 &out_len) == HRPQ_ERROR(OVERLAP) &&
+                 hr_pq_out_kept(out, out_len));
+
+    memory_cleanse(&after_secret, sizeof(after_secret));
+    return failures;
+}
+
+static bool hr_pq_verify_refuses(
+    const uint8_t *wire, size_t wire_len, const uint8_t *pin,
+    enum zcode_heuristic_replication_pq_error expected)
+{
+    struct zcode_heuristic_replication_pq out;
+    memset(&out, 0x5a, sizeof(out));
+    return zcode_heuristic_replication_pq_verify(wire, wire_len, pin,
+                                                 &out) == expected &&
+           hr_pq_all_bytes((const uint8_t *)&out, sizeof(out), 0x5a);
+}
+
+static int hr_check_pq_verify_refusals(const struct hr_pq_fixture *f,
+                                       const uint8_t wire[HRPQ_WIRE])
+{
+    static const size_t signed_offsets[] = {9, 41, 73, 105, 153, 201, 209,
+                                            225};
+    uint8_t mutated[HRPQ_WIRE], crafted[HRPQ_WIRE];
+    size_t signature_len = 0;
+    bool bound = true;
+    int failures = 0;
+#define HR_PQ_WIRE_REFUSES(name_, statement_, error_) do {                    \
+        memcpy(mutated, wire, HRPQ_WIRE);                                     \
+        statement_;                                                           \
+        HR_CHECK(name_,                                                      \
+                 hr_pq_verify_refuses(mutated, HRPQ_WIRE, NULL, error_));     \
+    } while (0)
+    HR_CHECK("pq-verify-refuses-a-truncated-wire",
+             hr_pq_verify_refuses(wire, HRPQ_WIRE - 1u, NULL,
+                                  HRPQ_ERROR(WIRE)));
+    HR_CHECK("pq-verify-refuses-a-longer-wire",
+             hr_pq_verify_refuses(wire, HRPQ_WIRE + 1u, NULL,
+                                  HRPQ_ERROR(WIRE)));
+    HR_CHECK("pq-verify-refuses-a-bare-body",
+             hr_pq_verify_refuses(wire, HRPQ_BODY, NULL, HRPQ_ERROR(WIRE)));
+    HR_CHECK("pq-verify-refuses-an-empty-wire",
+             hr_pq_verify_refuses(wire, 0, NULL, HRPQ_ERROR(WIRE)));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-flipped-magic-byte",
+        mutated[0] ^= 1u, HRPQ_ERROR(WIRE));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-flipped-last-magic-byte",
+        mutated[6] ^= 0x80u, HRPQ_ERROR(WIRE));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-newer-version",
+        mutated[7] = 2u, HRPQ_ERROR(VERSION));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-version",
+        mutated[7] = 0u, HRPQ_ERROR(VERSION));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-shake-256s-algorithm",
+        mutated[8] = 2u, HRPQ_ERROR(ALG));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-algorithm",
+        mutated[8] = 0u, HRPQ_ERROR(ALG));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-an-algorithm-of-255",
+        mutated[8] = 255u, HRPQ_ERROR(ALG));
+    /* The header comes first: an unknown algorithm outranks a zero root. */
+    HR_PQ_WIRE_REFUSES("pq-verify-judges-the-header-before-the-fields",
+        (mutated[8] = 255u, memset(mutated + 9, 0, 32)),
+        HRPQ_ERROR(ALG));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-heuristic-root",
+        memset(mutated + 9, 0, 32), HRPQ_ERROR(ROOT));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-baseline-root",
+        memset(mutated + 41, 0, 32), HRPQ_ERROR(ROOT));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-dataset-root",
+        memset(mutated + 73, 0, 32), HRPQ_ERROR(ROOT));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-replicator-key",
+        memset(mutated + 105, 0, HRPQ_PK), HRPQ_ERROR(KEY));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-author-key",
+        memset(mutated + 153, 0, HRPQ_PK), HRPQ_ERROR(KEY));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-the-author-replicating-itself",
+        memcpy(mutated + 153, mutated + 105, HRPQ_PK),
+        HRPQ_ERROR(SELF_REPLICATION));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-replication-time",
+        memset(mutated + 201, 0, 8), HRPQ_ERROR(TIME));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-negative-replication-time",
+        mutated[208] = 0x80u, HRPQ_ERROR(TIME));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-zero-sample-count",
+        memset(mutated + 209, 0, 8), HRPQ_ERROR(SAMPLE));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-delta-below-minus-10000-bps",
+        (memset(mutated + 217, 0xff, 4), mutated[217] = 0xef,
+         mutated[218] = 0xd8),
+        HRPQ_ERROR(DELTA));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-delta-above-10000-bps",
+        (memset(mutated + 217, 0, 4), mutated[217] = 0x11,
+         mutated[218] = 0x27),
+        HRPQ_ERROR(DELTA));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-an-unknown-low-flag-bit",
+        mutated[221] = 4u, HRPQ_ERROR(FLAG));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-an-unknown-high-flag-bit",
+        mutated[224] = 0x80u, HRPQ_ERROR(FLAG));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-an-empty-target-triple",
+        memset(mutated + 225, 0, 64), HRPQ_ERROR(TARGET));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-an-uppercase-target-triple",
+        mutated[225] = 'X', HRPQ_ERROR(TARGET));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-target-with-a-nonzero-tail",
+        mutated[288] = 'a', HRPQ_ERROR(TARGET));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-target-with-a-leading-hyphen",
+        mutated[225] = '-', HRPQ_ERROR(TARGET));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-target-with-a-trailing-hyphen",
+        mutated[249] = '-', HRPQ_ERROR(TARGET));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-target-with-a-doubled-hyphen",
+        mutated[232] = '-', HRPQ_ERROR(TARGET));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-an-unterminated-64-byte-target",
+        memset(mutated + 225, 'a', 64), HRPQ_ERROR(TARGET));
+
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-flipped-first-signature-byte",
+        mutated[HRPQ_BODY] ^= 1u, HRPQ_ERROR(SIGNATURE));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-flipped-middle-signature-byte",
+        mutated[HRPQ_BODY + HRPQ_SIG / 2u] ^= 0x80u,
+        HRPQ_ERROR(SIGNATURE));
+    HR_PQ_WIRE_REFUSES("pq-verify-refuses-a-flipped-last-signature-byte",
+        mutated[HRPQ_WIRE - 1u] ^= 1u, HRPQ_ERROR(SIGNATURE));
+    for (size_t i = 0; i < sizeof(signed_offsets) / sizeof(signed_offsets[0]);
+         i++) {
+        memcpy(mutated, wire, HRPQ_WIRE);
+        mutated[signed_offsets[i]] ^= 1u;
+        bound = bound && hr_pq_verify_refuses(mutated, HRPQ_WIRE, NULL,
+                                              HRPQ_ERROR(SIGNATURE));
+    }
+    HR_CHECK("pq-verify-refuses-a-flipped-byte-under-every-signed-field",
+             bound);
+
+    /* The pin is judged before the signature: a broken signature never
+     * turns a foreign pin into a signature error, or the reverse. */
+    memcpy(mutated, wire, HRPQ_WIRE);
+    memset(mutated + HRPQ_BODY, 0, HRPQ_SIG);
+    HR_CHECK("pq-verify-judges-a-foreign-pin-before-the-signature",
+             hr_pq_verify_refuses(mutated, HRPQ_WIRE, f->author_pk,
+                                  HRPQ_ERROR(PIN)));
+    HR_CHECK("pq-verify-refuses-an-all-zero-signature-under-the-right-pin",
+             hr_pq_verify_refuses(mutated, HRPQ_WIRE, f->replicator_pk,
+                                  HRPQ_ERROR(SIGNATURE)));
+
+    /* sign never builds this wire, so seal the body with the envelope
+     * itself: a self-replication whose signature is valid. */
+    memcpy(crafted, wire, HRPQ_WIRE);
+    memcpy(crafted + 153, crafted + 105, HRPQ_PK);
+    bool sealed = zcl_slhdsa_envelope_sign(
+                      ZCL_SLHDSA_ENV_SHAKE_192S, HRPQ_DOMAIN, crafted,
+                      HRPQ_BODY, f->replicator_sk, HRPQ_SK,
+                      crafted + HRPQ_BODY, HRPQ_SIG, &signature_len) &&
+                  signature_len == HRPQ_SIG &&
+                  zcl_slhdsa_envelope_verify(
+                      ZCL_SLHDSA_ENV_SHAKE_192S, HRPQ_DOMAIN, crafted,
+                      HRPQ_BODY, f->replicator_pk, HRPQ_PK,
+                      crafted + HRPQ_BODY, HRPQ_SIG);
+    HR_CHECK("pq-a-self-replication-seals-and-verifies-at-the-envelope",
+             sealed);
+    HR_CHECK("pq-verify-refuses-a-validly-signed-self-replication",
+             hr_pq_verify_refuses(crafted, HRPQ_WIRE, f->replicator_pk,
+                                  HRPQ_ERROR(SELF_REPLICATION)));
+    HR_CHECK("pq-verify-refuses-a-self-replication-without-a-pin",
+             hr_pq_verify_refuses(crafted, HRPQ_WIRE, NULL,
+                                  HRPQ_ERROR(SELF_REPLICATION)));
+    HR_CHECK("pq-verify-judges-independence-before-the-pin",
+             hr_pq_verify_refuses(crafted, HRPQ_WIRE, f->author_pk,
+                                  HRPQ_ERROR(SELF_REPLICATION)));
+#undef HR_PQ_WIRE_REFUSES
+    return failures;
+}
+
+static int hr_check_pq_verify_aliases(const struct hr_pq_fixture *f,
+                                      const uint8_t wire[HRPQ_WIRE])
+{
+    /* All three pairs among wire, the pin and out, each with a sentinel
+     * output of its own and a snapshot of the aliased object. */
+    union hr_pq_alias twin, before;
+    union hr_pq_out_then_receipt after;
+    struct zcode_heuristic_replication_pq out;
+    int failures = 0;
+#define HR_PQ_VERIFY_CHECK(name_, call_, error_) do {                          \
+        memset(&out, 0x5a, sizeof(out));                                       \
+        HR_CHECK(name_, (call_) == error_ &&                                   \
+                 hr_pq_all_bytes((const uint8_t *)&out, sizeof(out), 0x5a) &&  \
+                 memcmp(twin.wire, before.wire, HRPQ_WIRE) == 0);              \
+    } while (0)
+    memset(&twin, 0, sizeof(twin));
+    memcpy(twin.wire, wire, HRPQ_WIRE);
+    /* The receipt view names the real replicator, so only the sharing of
+     * a byte can cause a refusal. */
+    memcpy(twin.receipt.replicator_pk, f->replicator_pk, HRPQ_PK);
+    before = twin;
+
+    HR_PQ_VERIFY_CHECK("pq-verify-refuses-an-output-aliasing-the-wire",
+        zcode_heuristic_replication_pq_verify(twin.wire, HRPQ_WIRE, NULL,
+                                              &twin.receipt),
+        HRPQ_ERROR(OVERLAP));
+    HR_PQ_VERIFY_CHECK("pq-verify-refuses-a-pin-aliased-into-the-output",
+        zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE,
+            twin.receipt.replicator_pk, &twin.receipt),
+        HRPQ_ERROR(OVERLAP));
+    HR_PQ_VERIFY_CHECK("pq-verify-refuses-a-pin-aliased-into-the-wire",
+        zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE,
+                                              wire + 105, &out),
+        HRPQ_ERROR(OVERLAP));
+    HR_PQ_VERIFY_CHECK("pq-verify-refuses-a-pin-aliased-without-an-output",
+        zcode_heuristic_replication_pq_verify(wire, HRPQ_WIRE,
+                                              wire + 105, NULL),
+        HRPQ_ERROR(OVERLAP));
+    HR_PQ_VERIFY_CHECK(
+        "pq-verify-refuses-a-length-wrapping-the-address-space",
+        zcode_heuristic_replication_pq_verify(wire, SIZE_MAX, NULL, &out),
+        HRPQ_ERROR(OVERLAP));
+    HR_PQ_VERIFY_CHECK("pq-verify-refuses-a-null-wire",
+        zcode_heuristic_replication_pq_verify(NULL, 0, NULL, &out),
+        HRPQ_ERROR(ARGUMENT));
+    HR_PQ_VERIFY_CHECK(
+        "pq-verify-refuses-a-wire-span-wrapping-the-address-space",
+        zcode_heuristic_replication_pq_verify(
+            (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 4u), 16u, NULL, &out),
+        HRPQ_ERROR(OVERLAP));
+#undef HR_PQ_VERIFY_CHECK
+
+    /* A wire followed by its output inside one object: a wire-sized read
+     * would stop short of the output; only the declared length reaches it. */
+    memset(&after, 0, sizeof(after));
+    memcpy(after.spans.wire, wire, HRPQ_WIRE);
+    HR_CHECK("pq-verify-judges-aliasing-over-the-whole-declared-length",
+             zcode_heuristic_replication_pq_verify(after.spans.wire,
+                 sizeof(after.flat), NULL, &after.spans.receipt) ==
+                     HRPQ_ERROR(OVERLAP) &&
+                 hr_pq_all_bytes((const uint8_t *)&after.spans.receipt,
+                                 sizeof(after.spans.receipt), 0) &&
+                 memcmp(after.spans.wire, wire, HRPQ_WIRE) == 0);
+    return failures;
+}
+
+static int hr_check_pq_matches(const struct hr_pq_fixture *f)
+{
+    struct zcode_heuristic_replication_pq other = f->receipt;
+    uint8_t changed[32];
+    int failures = 0;
+    memcpy(changed, f->receipt.heuristic_root, 32);
+    changed[31] ^= 1u;
+    HR_CHECK("pq-matches-the-replayed-heuristic-against-its-baseline",
+             zcode_heuristic_replication_pq_matches(&f->receipt,
+                 f->receipt.heuristic_root, f->receipt.baseline_root));
+    HR_CHECK("pq-matches-no-other-heuristic",
+             !zcode_heuristic_replication_pq_matches(&f->receipt, changed,
+                     f->receipt.baseline_root) &&
+                 !zcode_heuristic_replication_pq_matches(&f->receipt,
+                     f->receipt.heuristic_root, changed));
+    /* The dataset, the keys and the outcome are free to differ. */
+    hr_root(other.dataset_root, 0x44);
+    hr_root(other.replicator_pk, 0x55);
+    hr_root(other.author_pk, 0x66);
+    other.replicated_at_unix += 1;
+    other.sample_count = 1;
+    other.delta_bps = 10000;
+    other.replication_flags = ZCODE_HEURISTIC_REPLICATION_PQ_KNOWN_FLAGS;
+    memset(other.target_triple, 0, sizeof(other.target_triple));
+    other.target_triple[0] = 'a';
+    HR_CHECK("pq-matches-regardless-of-dataset-keys-and-outcome",
+             zcode_heuristic_replication_pq_matches(&other,
+                 f->receipt.heuristic_root, f->receipt.baseline_root));
+    hr_root(changed, 0);
+    HR_CHECK("pq-matches-refuses-null-arguments",
+             !zcode_heuristic_replication_pq_matches(NULL,
+                 f->receipt.heuristic_root, f->receipt.baseline_root) &&
+                 !zcode_heuristic_replication_pq_matches(&f->receipt, NULL,
+                         f->receipt.baseline_root) &&
+                 !zcode_heuristic_replication_pq_matches(&f->receipt,
+                         f->receipt.heuristic_root, NULL));
+    /* An all-zero expected root is no wildcard, not even for a receipt that
+     * was never valid and carries that zero root itself. */
+    other = f->receipt;
+    hr_root(other.heuristic_root, 0);
+    HR_CHECK("pq-matches-never-accepts-a-zero-expected-heuristic-root",
+             !zcode_heuristic_replication_pq_matches(&f->receipt, changed,
+                     f->receipt.baseline_root) &&
+                 !zcode_heuristic_replication_pq_matches(&other, changed,
+                         f->receipt.baseline_root));
+    other = f->receipt;
+    hr_root(other.baseline_root, 0);
+    HR_CHECK("pq-matches-never-accepts-a-zero-expected-baseline-root",
+             !zcode_heuristic_replication_pq_matches(&f->receipt,
+                     f->receipt.heuristic_root, changed) &&
+             !zcode_heuristic_replication_pq_matches(&other,
+                     f->receipt.heuristic_root, changed));
+    return failures;
+}
+
+static int hr_check_pq_boundaries(const struct hr_pq_fixture *f)
+{
+    /* 63 bytes of [a-z0-9_-]: the longest triple that keeps its NUL. */
+    static const char longest[] = "0123456789" "0123456789" "0123456789"
+        "0123456789" "0123456789" "0123456789" "abc";
+    union hr_pq_out_then_public_key after;
+    struct zcode_heuristic_replication_pq receipt = f->receipt, decoded;
+    uint8_t wire[HRPQ_WIRE];
+    size_t wire_len = 0;
+    int failures = 0;
+    _Static_assert(sizeof(longest) == 64u, "63 characters and a NUL");
+    /* One sign for four properties: the low edge of every range; a dirty
+     * signature slot does not stop a sign or change a field; two keys that
+     * differ in one byte are still two keys; an output of exactly the wire
+     * size is no alias of the key that follows it. */
+    memset(&after, 0, sizeof(after));
+    memcpy(after.spans.public_key, f->replicator_pk, HRPQ_PK);
+    receipt.delta_bps = -10000;
+    receipt.sample_count = UINT64_MAX;
+    receipt.replicated_at_unix = INT64_MAX;
+    receipt.replication_flags = ZCODE_HEURISTIC_REPLICATION_PQ_KNOWN_FLAGS;
+    memcpy(receipt.target_triple, longest, sizeof(longest));
+    memcpy(receipt.author_pk, f->replicator_pk, HRPQ_PK);
+    receipt.author_pk[HRPQ_PK - 1u] ^= 1u;
+    memset(receipt.signature, 0xa5, sizeof(receipt.signature));
+    memset(&decoded, 0, sizeof(decoded));
+    bool carried =
+        zcode_heuristic_replication_pq_sign(&receipt, after.spans.public_key,
+            f->replicator_sk, after.spans.wire, HRPQ_WIRE, &wire_len) ==
+            HRPQ_OK &&
+        wire_len == HRPQ_WIRE &&
+        zcode_heuristic_replication_pq_verify(after.spans.wire, HRPQ_WIRE,
+            f->replicator_pk, &decoded) == HRPQ_OK;
+    HR_CHECK("pq-sign-and-verify-carry-the-greatest-valid-values",
+             carried && hr_pq_same_fields(&decoded, &receipt));
+    HR_CHECK("pq-exact-capacity-leaves-the-following-key-alone",
+             memcmp(after.spans.public_key, f->replicator_pk, HRPQ_PK) == 0);
+
+    receipt = f->receipt;
+    receipt.delta_bps = 10000;
+    receipt.sample_count = 1;
+    receipt.replicated_at_unix = 1;
+    receipt.replication_flags =
+        ZCODE_HEURISTIC_REPLICATION_PQ_FLAG_HELD_OUT_DATASET;
+    memset(receipt.target_triple, 0, sizeof(receipt.target_triple));
+    receipt.target_triple[0] = 'a';
+    receipt.target_triple[1] = '-';
+    receipt.target_triple[2] = '0';
+    HR_CHECK("pq-sign-and-verify-carry-the-least-valid-values",
+             hr_pq_roundtrip(f, &receipt, wire, &decoded) &&
+                 hr_pq_same_fields(&decoded, &receipt));
+    return failures;
+}
+
+static int hr_check_pq_receipts(void)
+{
+    struct hr_pq_fixture f;
+    uint8_t wire[HRPQ_WIRE];
+    int failures = 0;
+    memset(wire, 0, sizeof(wire));
+    bool built = hr_pq_fixture_build(&f);
+    HR_CHECK("pq-fixture-holds-two-distinct-slh-dsa-shake-192s-keys", built &&
+                 memcmp(f.replicator_pk, f.author_pk, HRPQ_PK) != 0);
+    if (built) {
+        failures += hr_check_pq_wire(&f, wire);
+        failures += hr_check_pq_verify(&f, wire);
+        failures += hr_check_pq_boundaries(&f);
+        failures += hr_check_pq_sign_refusals(&f);
+        failures += hr_check_pq_sign_arguments(&f);
+        failures += hr_check_pq_sign_aliases(&f);
+        failures += hr_check_pq_sign_capacity(&f);
+        failures += hr_check_pq_verify_refusals(&f, wire);
+        failures += hr_check_pq_verify_aliases(&f, wire);
+        failures += hr_check_pq_matches(&f);
+    }
+    memory_cleanse(&f, sizeof(f));
+    return failures;
+}
+
 int test_zcode_heuristic_replication(void)
 {
     int failures = 0;
@@ -1833,6 +2799,7 @@ int test_zcode_heuristic_replication(void)
     failures += hr_check_experience_replica(workspace, &compiled);
     failures += hr_check_empty_scientific_frontier(workspace, &f, &snapshot,
         &lifecycle, &qualified);
+    failures += hr_check_pq_receipts();
 
     test_cleanup_tmpdir(workspace);
     return failures;
