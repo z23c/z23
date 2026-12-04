@@ -81,7 +81,9 @@ onion_ann_projection_t *onion_ann_projection_open(const char *path,
 {
     if (!path || !path[0] || !log) {
         fprintf(stderr,  // obs-ok:onion-ann-projection-open
-                "[onion_ann_projection] open: invalid args path=%p log=%p\n",
+                "[onion_ann_projection] Cannot open the Tor announcement database: "
+                "a database path and event log are required. Check the startup "
+                "configuration. path=%p log=%p\n",
                 (const void *)path, (void *)log);
         return NULL;
     }
@@ -91,7 +93,8 @@ onion_ann_projection_t *onion_ann_projection_open(const char *path,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:onion-ann-projection-open
-                "[onion_ann_projection] sqlite open failed: %s\n",
+                "[onion_ann_projection] Cannot open the Tor announcement database. "
+                "Check that its folder exists and is writable: %s\n",
                 db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
         if (db) sqlite3_close(db);
         return NULL;

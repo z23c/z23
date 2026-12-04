@@ -84,7 +84,9 @@ hodl_history_projection_t *hodl_history_projection_open(
 {
     if (!path || !path[0] || !log) {
         fprintf(stderr,  // obs-ok:hodl-history-projection-open
-                "[hodl_history_projection] open: invalid args path=%p log=%p\n",
+                "[hodl_history_projection] Cannot open the coin age history database: "
+                "a database path and event log are required. Check the startup "
+                "configuration. path=%p log=%p\n",
                 (const void *)path, (void *)log);
         return NULL;
     }
@@ -94,7 +96,8 @@ hodl_history_projection_t *hodl_history_projection_open(
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:hodl-history-projection-open
-                "[hodl_history_projection] sqlite open failed: %s\n",
+                "[hodl_history_projection] Cannot open the coin age history database. "
+                "Check that its folder exists and is writable: %s\n",
                 db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
         if (db) sqlite3_close(db);
         return NULL;

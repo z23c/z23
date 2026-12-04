@@ -90,7 +90,9 @@ mempool_projection_t *mempool_projection_open(const char *projection_path,
 {
     if (!projection_path || !projection_path[0] || !log) {
         fprintf(stderr,  // obs-ok:mempool-projection-open
-                "[mempool_projection] open: invalid args path=%p log=%p\n",
+                "[mempool_projection] Cannot open the pending transaction database: "
+                "a database path and event log are required. Check the startup "
+                "configuration. path=%p log=%p\n",
                 (const void *)projection_path, (void *)log);
         return NULL;
     }
@@ -100,7 +102,8 @@ mempool_projection_t *mempool_projection_open(const char *projection_path,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:mempool-projection-open
-                "[mempool_projection] sqlite open failed: %s\n",
+                "[mempool_projection] Cannot open the pending transaction database. "
+                "Check that its folder exists and is writable: %s\n",
                 db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
         if (db) sqlite3_close(db);
         return NULL;
