@@ -151,7 +151,7 @@ static bool sbp_write_atomic(const char *staging, const char *final_path,
     struct platform_private_file staged;
     platform_private_file_init(&staged);
     if (!platform_private_file_open_locked_create_wait(staging, &staged))
-        LOG_FAIL(SBP_SUBSYS, "could not stage '%s'", staging);
+        LOG_FAIL(SBP_SUBSYS, "Could not open the temporary source bundle '%s'. Check directory permissions and available disk space before retrying.", staging);
     bool ok = platform_private_file_truncate(&staged, 0) &&
         platform_private_file_write_at(&staged, wire, wire_len, 0) &&
         platform_private_file_flush(&staged) &&
@@ -160,7 +160,7 @@ static bool sbp_write_atomic(const char *staging, const char *final_path,
         (void)platform_private_file_retire(&staged, staging);
     platform_private_file_close(&staged);
     if (!ok)
-        LOG_FAIL(SBP_SUBSYS, "could not publish '%s'", final_path);
+        LOG_FAIL(SBP_SUBSYS, "Could not save the source bundle to '%s'. Check directory permissions and available disk space before retrying.", final_path);
     return ok;
 }
 

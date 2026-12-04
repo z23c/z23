@@ -68,7 +68,7 @@ bool syncsvc_should_begin_peer_sync(const struct p2p_node *node,
                                     enum sync_state sync_state)
 {
     if (!node)
-        LOG_FAIL("header_sync", "begin_peer_sync: null node");
+        LOG_FAIL("header_sync", "Header sync cannot start because no peer was supplied. Wait for a peer connection before retrying.");
     /* Inbound peers stay refused (anti-eclipse) unless the peer comes from
      * an operator-named target: services/configured_sync_peers.h holds the
      * rule and why it grants no more trust than the outbound dial. */

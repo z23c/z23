@@ -167,7 +167,7 @@ static void dbm_on_stall(struct liveness_contract *c)
 static struct zcl_result dbm_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-13, "db_maint: supervisor_start failed");
+        return ZCL_ERR(-13, "Database maintenance could not start its health monitor. Check the supervisor logs before retrying.");
 
     supervisor_child_id id = atomic_load(&g_dbm.supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -187,7 +187,7 @@ static struct zcl_result dbm_register_supervisor(void)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_op_sup, &g_dbm_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-14, "db_maint: supervisor_register failed");
+        return ZCL_ERR(-14, "Database maintenance could not register with its health monitor. Check the supervisor logs before retrying.");
     atomic_store(&g_dbm.supervisor_id, id);
     supervisor_progress(id, atomic_load(&g_dbm.loop_ticks));
     supervisor_tick(id);
