@@ -458,12 +458,13 @@ int zcl_native_dev_loop_wait_selftest(const char *bin, const char *root)
     const char *use_bin;
     if (use_root == NULL || use_root[0] == '\0') {
         if (zcl_dev_checkout_root(checkout, sizeof checkout) != 0)
-            return ndw_fail("native-dev-loop-wait-selftest: missing dev binary: checkout");
+            return ndw_fail("native-dev-loop-wait-selftest: missing dev binary: checkout could not be located; provide the checkout root and dev binary paths");
         use_root = checkout;
     }
     use_bin = ndw_bin(bin, use_root, owned, sizeof owned);
     if (use_bin == NULL || access(use_bin, X_OK) != 0) {
-        fprintf(stderr, "native-dev-loop-wait-selftest: missing dev binary: %s\n",
+        fprintf(stderr, "native-dev-loop-wait-selftest: missing dev binary: %s\n"
+                        "Provide an executable zclassic23-dev path, or set ZCL_DEV_LOOP_TEST_BIN when no binary path is supplied, and retry.\n",
                 use_bin != NULL ? use_bin : "");
         return 2;
     }

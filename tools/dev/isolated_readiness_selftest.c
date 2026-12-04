@@ -380,14 +380,14 @@ static int ir_all(const char *env_sh, const char *jsonq)
     char fixture[PATH_MAX];
     int rc;
     if (env_sh == NULL || env_sh[0] == '\0' || jsonq == NULL || jsonq[0] == '\0')
-        return ir_fail("env script or jsonq is unset");
+        return ir_fail("env script or jsonq is unset; provide the isolated_node_env.sh path and the jsonq executable path");
     if (access(jsonq, X_OK) != 0) {
         fprintf(stderr, "isolated_node_env: FATAL: readiness selftest "
                         "requires make jsonq\n");
         return 1;
     }
     if (ir_scratch(fixture, sizeof fixture) != 0)
-        return ir_fail("scratch");
+        return ir_fail("scratch directory could not be created; set TMPDIR to a writable directory with a shorter path and retry");
     rc = ir_checks(env_sh, jsonq, fixture);
     ir_rm(fixture);
     if (rc != 0)

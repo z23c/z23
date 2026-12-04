@@ -555,9 +555,9 @@ static int fss_run(const char *library)
     int rc;
     memset(&job, 0, sizeof job);
     if (library == NULL || library[0] == '\0' || access(library, R_OK) != 0)
-        return fss_fail("library is unreadable");
+        return fss_fail("library is unreadable; provide a readable tools/scripts/fleet_source_status.sh path");
     if (strlen(library) >= sizeof job.library)
-        return fss_fail("library path does not fit");
+        return fss_fail("library path does not fit; use a shorter checkout path and retry");
     memcpy(job.library, library, strlen(library) + 1);
     saved = umask(077);
     rc = fss_workdir(&job);
@@ -568,7 +568,7 @@ static int fss_run(const char *library)
     umask(saved);
     fss_end(&job);
     if (rc != 0)
-        return fss_fail("git fixture failed");
+        return fss_fail("git fixture failed; check the diagnostics above, Git availability, and TMPDIR write access before retrying");
     if (job.fail)
         return fss_fail(NULL);
     printf("check_fleet_source_status: PASS\n");
