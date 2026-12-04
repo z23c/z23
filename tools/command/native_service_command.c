@@ -186,7 +186,7 @@ static const struct zcl_service_binding_v1 *svc_require_binding(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_SERVICE",
                                "normalize", false, false,
-                               "service is required", "");
+                               "Choose a service by setting service to its name. Run z23 app service list to see available names.", "");
         return NULL;
     }
     const struct zcl_service_binding_v1 *binding =
@@ -195,9 +195,9 @@ static const struct zcl_service_binding_v1 *svc_require_binding(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                                ZCL_COMMAND_EXIT_BLOCKED, "UNKNOWN_SERVICE",
                                "resolve", false, false,
-                               "no such declared service", name);
+                               "This service name is not recognized. Run z23 app service list and choose a name from the list.", name);
         (void)zcl_command_reply_add_next(reply, "app.service.list", "{}",
-                                         "list declared services");
+                                         "Show available service names");
         return NULL;
     }
     return binding;

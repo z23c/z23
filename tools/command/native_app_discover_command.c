@@ -193,14 +193,14 @@ static bool adc_ingest_call(const char *frame, struct json_value *body,
 {
     char *params = zcl_malloc(ADC_PARAMS_MAX, "app.discover.rpc");
     if (!params) {
-        zcl_package_copy_fail(reply, "ALLOC", false, "cannot prepare the board request", ADC_COMMAND);
+        zcl_package_copy_fail(reply, "ALLOC", false, "There is not enough memory to prepare the app offer request. Close other apps and try again.", ADC_COMMAND);
         return false;
     }
     int n = snprintf(params, ADC_PARAMS_MAX, "[{\"frame\":\"%s\"}]", frame);
     if (n <= 0 || (size_t)n >= ADC_PARAMS_MAX) {
         free(params);
         zcl_package_copy_fail(reply, "INPUT_TOO_LARGE", false,
-                              "the signed offer frame does not fit one board request", ADC_COMMAND);
+                              "This signed app offer is too large to send. Ask the publisher for a new app link.", ADC_COMMAND);
         return false;
     }
     zcl_native_bridge_ensure_rpc();

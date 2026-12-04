@@ -790,7 +790,7 @@ static void app_list_launchable_body(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "OUT_OF_MEMORY",
                                "render", true, false,
-                               "cannot allocate the launchable list", "");
+                               "There is not enough memory to list apps you can open. Close other apps and try again.", "");
         return;
     }
     if (!app_launch_env_from_process(&w->env, why, sizeof(why)))
@@ -813,7 +813,7 @@ static void app_list_launchable_body(
     if (reply->status == ZCL_COMMAND_STATUS_PASSED && !app_list_kept_next(&list, reply))
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
             "KEPT_LIST_REFUSED", "list", false, false,
-            "cannot encode kept source navigation", "");
+            "The next step for viewing your kept app source could not be prepared. Try listing your apps again.", "");
     json_free(&list);
     app_list_config(&w->env, &w->reg, &reply->data);
     zcl_app_list_copies(zcl_native_command_datadir(), &reply->data);
