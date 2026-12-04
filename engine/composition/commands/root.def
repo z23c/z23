@@ -5,7 +5,7 @@
  * engine/composition/commands/yardsale.def), not here. */
 
 ZCL_COMMAND_READY_READ(
-    "status", "", "", "Node and wallet readiness with one next action",
+    "status", "", "", "Check your node and wallet, and see what to do next",
     "The safe real-money front door: node health and sync, wallet readiness, "
     "receive/send capability, custody-authoritative spendable/pending/reserved "
     "amounts, encryption, encrypted backup, Sapling prover/checkpoint posture, "
@@ -22,20 +22,20 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE,
     zcl_native_bridge_command)
 
-ZCL_COMMAND_BRANCH("core", "", "Consensus-bound node capabilities",
+ZCL_COMMAND_BRANCH("core", "", "Run your node and manage your wallet",
                    ZCL_COMMAND_LAYER_CORE)
-ZCL_COMMAND_BRANCH("app", "", "Capability-scoped sovereign applications",
+ZCL_COMMAND_BRANCH("app", "", "Use apps with permissions you control",
                    ZCL_COMMAND_LAYER_APP)
-ZCL_COMMAND_BRANCH("dev", "", "Native edit, proof, and publication loop",
+ZCL_COMMAND_BRANCH("dev", "", "Develop, test, and publish changes",
                    ZCL_COMMAND_LAYER_DEV)
 ZCL_COMMAND_BRANCH("ops", "", "Node diagnostics",
                    ZCL_COMMAND_LAYER_OPS)
-ZCL_COMMAND_BRANCH("discover", "", "Search and describe the command registry",
+ZCL_COMMAND_BRANCH("discover", "", "Find commands and learn how to use them",
                    ZCL_COMMAND_LAYER_DISCOVER)
 
 ZCL_COMMAND_READY_READ(
     "discover.help", "discover", "help,dev.help",
-    "Show one branch or leaf without loading the whole tree",
+    "Show a command's help or its subcommands",
     "One registry node's immediate children or a leaf's contract, derived from "
     "the static in-binary command registry; deterministic and node-free.", 0,
     "help,menu,branch,context", "zcl.discover.path_input.v1",
@@ -52,7 +52,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "discover.search", "discover", "search,dev.search,dev.diagnose.search",
-    "Rank at most five commands by local deterministic intent search",
+    "Find up to five commands for what you want to do",
     "At most five registry commands ranked by deterministic local intent "
     "match against the static catalog; no node contact; empty when nothing "
     "scores.", 0,
@@ -72,7 +72,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "discover.validate", "discover", "",
-    "Check an example against a command input transport contract",
+    "Check example input without running the command",
     "Validate a bounded example object using the local registry without "
     "invoking the target. A pass covers represented transport rules only; "
     "handler requirements, policy, authority and availability are unchecked. "
@@ -90,7 +90,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "discover.schema", "discover", "",
-    "Return the compact input or output schema contract for one leaf",
+    "Show a command's input or output format",
     "The requested-side schema id and legacy allowed key list for one leaf. "
     "Input adds represented transport types and bounds from the shared validator; "
     "unrepresented fields and handler constraints remain incomplete. Transport "
@@ -110,7 +110,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "discover.wiki", "discover", "wiki",
-    "Walk the docs knowledge tree one topic at a time",
+    "Browse guides and source files by topic",
     "One docs/ topic, or with the `code` prefix one source directory of the "
     "repository, with no node running: its title and summary, immediate "
     "sub-topics and pages (a reply holds as many as fit its budget, at most 64; "
@@ -156,7 +156,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "discover.read", "discover", "",
-    "Read one docs page in bounded UTF-8-safe chunks",
+    "Read a guide or source file a section at a time",
     "One Markdown page under docs/, or a .c, .h, .def, .sh or .md source file "
     "under code/, with no node running: `bytes` (default 4096, at most "
     "16384) from `offset`, cut on a UTF-8 boundary, with the page title, its "

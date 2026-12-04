@@ -17,7 +17,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 
 ZCL_COMMAND_READY_READ(
-    "ops.diagnose", "ops", "", "Operator diagnosis",
+    "ops.diagnose", "ops", "", "Find the main problem and next step",
     "A triage summary — the current primary blocker, likely cause, and "
     "suggested next action — synthesized live from node state at call time.", 0,
     "diagnose,triage,operator,summary", "zcl.command.empty_input.v1",
@@ -41,7 +41,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 
 ZCL_COMMAND_READY_READ(
-    "ops.logs", "ops", "", "Log regex tail",
+    "ops.logs", "ops", "", "Find recent log lines matching a pattern",
     "The most recent node.log lines matching the pattern within the window, "
     "newest-scanned-first via a server-side reverse tail; bounded by max_lines, "
     "not the full log.", ZCL_COMMAND_LIST_BUDGET,
@@ -68,7 +68,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 
 ZCL_COMMAND_READY_READ(
-    "ops.metrics", "ops", "", "Metrics",
+    "ops.metrics", "ops", "", "Show current node measurements",
     "The node's current counters and gauges sampled live at call time; "
     "instantaneous values (counters are cumulative since boot), not a "
     "time series.", ZCL_COMMAND_LIST_BUDGET,
@@ -81,7 +81,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 
 ZCL_COMMAND_READY_READ(
-    "ops.state", "ops", "", "Subsystem state",
+    "ops.state", "ops", "", "Inspect one part of the node",
     "One subsystem's introspection snapshot from the running node's diagnostics "
     "registry (the dumpstate primitive); consistent for that subsystem at "
     "capture time, shape varies per subsystem. Pass the boolean explain=true on a "
@@ -105,7 +105,7 @@ ZCL_COMMAND_READY_READ(
  * source tree a release binary does not carry. Same catalog, one renderer
  * (diag_rpc_statecatalog); node-free, because the registry is compiled in. */
 ZCL_COMMAND_READY_READ(
-    "ops.statecatalog", "ops", "", "State subsystem catalog",
+    "ops.statecatalog", "ops", "", "List the parts you can inspect",
     "Every subsystem `ops state` accepts, from the in-binary diagnostics "
     "registry. With no input: `count` and the COMPLETE `names` list, which "
     "is what you need to call ops state at all and is never truncated. Add "
@@ -147,10 +147,10 @@ ZCL_COMMAND_READY_READ(
  * the primary invocation surface, so the canonical path barely shows. */
 ZCL_COMMAND_BRANCH("ops.debug", "ops", "Diagnostics",
                    ZCL_COMMAND_LAYER_OPS)
-ZCL_COMMAND_BRANCH("ops.debug.refold", "ops.debug", "Refold proof",
+ZCL_COMMAND_BRANCH("ops.debug.refold", "ops.debug", "Check saved computation rates",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
-    "ops.debug.refold.verdict", "ops.debug.refold", "", "Refold rate verdict",
+    "ops.debug.refold.verdict", "ops.debug.refold", "", "Check computation rates from saved samples",
     "Classify a bounded JSONL sample file with the shared C23 H* rate classifier. "
     "Each record requires nonnegative `mono_ns` and `hstar` integers; optional "
     "`ts` is wall-clock display metadata and never affects rates. Monotonic "
@@ -166,7 +166,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_refold_verdict)
 ZCL_COMMAND_READY_READ(
     "ops.debug.explain", "ops.debug", "explain,ops.explain",
-    "Explain a subsystem in plain prose",
+    "Explain one part of the node",
     "A plain-prose explanation of one subsystem (sync, blockers, health, …) "
     "generated from live node state at call time; narrative, not a stable "
     "machine schema.", 0,
@@ -182,7 +182,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.meaning", "ops.debug", "meaning,ops.meaning",
-    "What a telemetry field means, and which report answers a question",
+    "Explain a measurement or find a report",
     "The field-level ontology for network telemetry read straight out of the "
     "binary: per field its unit, a machine-evaluable healthy range, what an "
     "unhealthy value implies and the next command; plus the question index "
@@ -206,7 +206,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.profile", "ops.debug", "profile,ops.profile",
-    "Sample thread CPU + stage rates",
+    "Measure CPU use and work rates",
     "Per-thread CPU and wait-channel samples plus stage advance rates gathered "
     "over `seconds` of live sampling; a wall-clock snapshot of that window, not "
     "cumulative.", ZCL_COMMAND_LIST_BUDGET,
@@ -225,7 +225,7 @@ ZCL_COMMAND_READY_READ(
  * the recognizer in tools/command/native_command.c owns the bare word. */
 ZCL_COMMAND_READY_READ(
     "ops.debug.version", "ops.debug", "version,ops.version",
-    "Report version, source id and Tor build",
+    "Show version, source, and Tor details",
     "This binary's identity read at call time with no node: the major.minor."
     "revision version, the authoritative source_id_sha256, and "
     "tor, which is \"full\" when this build links the real Tor and \"stub\" "
@@ -243,7 +243,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.producer", "ops.debug", "ops.producer.status",
-    "Read a producer datadir's fold progress + receipt",
+    "Show a producer's saved computation progress",
     "One producer datadir's fold cursor, receipt, and anchor ETA read from "
     "progress.kv (not process memory or human logs); reflects successful "
     "durable apply samples and names the compiled anchor as its target.", 0,
@@ -259,7 +259,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_producer_status)
 
 ZCL_COMMAND_READY_READ(
-    "ops.debug.rom", "ops.debug", "ops.rom", "ROM compilation fold progress",
+    "ops.debug.rom", "ops.debug", "ops.rom", "Show compiled computation progress",
     "Live ROM-compile-fold telemetry (dumpstate rom_compile) read from THIS "
     "running node at call time — height/target/percent/rate/ETA, the eight "
     "reducer stages' step_us_ewma, the ROM pipeline rows (fold -> seal -> "
@@ -282,7 +282,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_rom)
 
 ZCL_COMMAND_READY_READ(
-    "ops.debug.backtrace", "ops.debug", "", "Dump every thread's backtrace",
+    "ops.debug.backtrace", "ops.debug", "", "Show what each thread is doing",
     "A captured backtrace for every live thread plus the log path it was "
     "written to, dumped by the running node at call time; a point-in-time "
     "snapshot of all threads.", ZCL_COMMAND_LIST_BUDGET,
@@ -295,7 +295,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_debug_backtrace)
 
 ZCL_COMMAND_READY_READ(
-    "ops.debug.bundle", "ops.debug", "", "Write one-shot debug bundle JSON",
+    "ops.debug.bundle", "ops.debug", "", "Save a troubleshooting report",
     "One JSON document with every registered state dumper, the build "
     "identity, and the supervisor stall summary, written by the running "
     "node to <datadir>/debug-bundle-<utc>.json at call time; the same "
@@ -316,12 +316,12 @@ ZCL_COMMAND_READY_READ(
  * test_branch_menus_shallow), so a new top-level branch would overflow it.
  * Each leaf carries short bare-root aliases (kpi, milestone, selfheal) so the
  * deep canonical path barely shows in practice. */
-ZCL_COMMAND_BRANCH("ops.debug.dash", "ops.debug", "Operator rollup dashboards",
+ZCL_COMMAND_BRANCH("ops.debug.dash", "ops.debug", "View node reports",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.slo", "ops.debug.dash", "ops.slo",
-    "External public-node SLO evidence",
+    "Show public node reliability checks",
     "A bounded, node-free fold of complete rows from the external uptime "
     "probe ledger. Reports per-instance reachability, oracle gap, longest "
     "outage, sample age, window coverage, parse defects and capacity limits. "
@@ -341,7 +341,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.kpi", "ops.debug.dash", "kpi,ops.kpi",
-    "One-shot subsystem KPI dashboard",
+    "Show key node measurements",
     "Every subsystem KPI — height, peers, sync, validation, health, mempool, "
     "wallet, chain, network — read live in one shot; each nested field is the "
     "raw result of the corresponding read RPC at call time.",
@@ -356,7 +356,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.snapshot", "ops.debug.dash", "ops.snapshot",
-    "Operator snapshot payload",
+    "Show a node status snapshot",
     "The exact native operator snapshot: bounded target-owned component "
     "snapshots, capture coherence, height/hash/work evidence, typed blockers, "
     "invariants, and the summary projection, forwarded as captured.", 0,
@@ -371,7 +371,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.summary", "ops.debug.dash", "ops.summary",
-    "Fail-closed operator summary",
+    "Show node status with required checks",
     "The operator summary projection — the `summary` sub-object of the native "
     "operator snapshot — a one-glance never-optimistic verdict read live at "
     "call time.", 0,
@@ -385,7 +385,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.milestone", "ops.debug.dash", "milestone,ops.milestone",
-    "Version milestone progress",
+    "Show version milestone progress",
     "Node-computed progress toward the next version milestone — "
     "systems/goals/subgoals bars and MVP acceptance criteria — computed live "
     "at call time.", 0,
@@ -399,7 +399,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.mirror", "ops.debug.dash", "ops.mirror",
-    "zclassicd mirror lockstep",
+    "Show progress against the reference node",
     "Canonical z23/zclassicd mirror lockstep status — both heights and "
     "hashes, lag, reachability, running state, and catch-up counters — read "
     "live at call time.", 0,
@@ -413,7 +413,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.debug.dash.selfheal", "ops.debug.dash", "selfheal,ops.selfheal",
-    "Self-heal recovery counters",
+    "Show automatic recovery counts",
     "Self-heal UTXO recovery counters — tx-index hits, bounded scan "
     "hits/exhaustion, total scanned blocks, and the active scan depth limit — "
     "sampled live at call time.", 0,
@@ -436,11 +436,11 @@ ZCL_COMMAND_READY_READ(
  * that path is the unrelated ROM *compile*-fold telemetry subsystem despite
  * the shared "ROM" word; the underscore form also matches the sibling
  * seed/fetch lanes' dumpstate subsystem names (`rom_seed`, `rom_fetch`). */
-ZCL_COMMAND_BRANCH("ops.debug.rom_seed", "ops.debug", "ROM-seed policy",
+ZCL_COMMAND_BRANCH("ops.debug.rom_seed", "ops.debug", "Manage shared starter files",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.debug.rom_seed.status", "ops.debug.rom_seed", "",
-    "ROM-seed policy + live counters",
+    "Show starter file sharing settings and counts",
     "The live seeding policy (enabled, bandwidth/concurrency caps, "
     "generosity-boost window), upload counters, and local serve-log ledger "
     "availability, read from this node's in-process policy state at call "
@@ -455,7 +455,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_rom_seed_status)
 ZCL_COMMAND_READY_COMMAND(
     "ops.debug.rom_seed.enable", "ops.debug.rom_seed", "",
-    "Enable ROM-seed serving",
+    "Enable starter file sharing",
     "The settled policy+counters state after turning ROM-seed serving on; "
     "idempotent, so enabling an already-enabled policy returns the same "
     "settled state.", 0,
@@ -471,7 +471,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_rom_seed_enable)
 ZCL_COMMAND_READY_COMMAND(
     "ops.debug.rom_seed.disable", "ops.debug.rom_seed", "",
-    "Disable ROM-seed serving",
+    "Disable starter file sharing",
     "The settled policy+counters state after turning ROM-seed serving off "
     "(new uploads are refused; the caller is expected to consult "
     "rom_seed_policy_admit_upload on its existing serve path); idempotent, "
@@ -489,7 +489,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_rom_seed_disable)
 ZCL_COMMAND_READY_READ(
     "ops.debug.rom_seed.artifacts", "ops.debug.rom_seed", "",
-    "List served ROM artifacts + seed stats",
+    "List shared starter files and counts",
     "Every artifact this node has served at least one chunk of, with "
     "bytes/chunks/distinct-peer totals folded from the local serve-log "
     "ledger; the seed engine's artifact registry (digests, names) joins in "
@@ -505,7 +505,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_rom_seed_artifacts)
 ZCL_COMMAND_READY_COMMAND(
     "ops.debug.rom_seed.publish", "ops.debug.rom_seed", "",
-    "Publish this node's starter artifacts to the swarm",
+    "Share this node's starter files with peers",
     "The now-served ROM artifact catalog after a single idempotent re-scan of "
     "<datadir> + <datadir>/bundles/: every consensus-state bundle and header-"
     "chain seed already on disk is (re)registered with the seeder — carrying "
@@ -539,7 +539,7 @@ ZCL_COMMAND_BRANCH("ops.debug.rom_fetch", "ops.debug", "ROM-fetch engine",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.debug.rom_fetch.status", "ops.debug.rom_fetch", "",
-    "ROM-fetch engine status",
+    "Show starter file download status",
     "The fetch engine's last attempt (peer, filename, size, chunks done, "
     "ok/fail + detail), in-progress flag, and cumulative "
     "attempts/successes/failures/bytes-installed, read live from this "
@@ -563,7 +563,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_rom_fetch_status)
 ZCL_COMMAND_READY_COMMAND(
     "ops.debug.rom_fetch.bundle", "ops.debug.rom_fetch", "",
-    "Fetch + verify a ROM artifact from a peer",
+    "Download and verify a starter file from a peer",
     "Downloads a ROM artifact (e.g. the consensus-state bundle) from a "
     "seeding peer's file service and verifies it BY CONTENT against the "
     "digests supplied here — the operator commits to (root, whole_sha3, "
@@ -589,7 +589,7 @@ ZCL_COMMAND_BRANCH("ops.mesh", "ops", "Mesh",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.identity", "ops.mesh", "ops.machine.status,machine.status",
-    "Report this machine's mesh identity readiness",
+    "Check this machine's connection identity",
     "A redacted live-daemon capsule of exact source and binary identity, "
     "platform/environment, stable public Noise fingerprint, encrypted "
     "transport, authenticated DHT identity, confinement, hot-swap support, "
@@ -606,7 +606,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_identity)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.status", "ops.mesh", "",
-    "Request one paired machine's signed status receipt",
+    "Request signed status from a paired machine",
     "Uses an established Noise session or spends up to 15 seconds acquiring "
     "one current signed direct route, then waits up to 15 seconds for the "
     "signed receipt (multiplexed on zpkgswm) and projects its status token, "
@@ -627,7 +627,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_status)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.terminal", "ops.mesh", "",
-    "Attach this terminal to a confined shell on one paired machine",
+    "Open a restricted terminal on a paired machine",
     "CLI-only bridge to the mesh terminal lane: opens a terminal session on "
     "the paired peer through this node's mesh_terminal_* RPCs over the "
     "established Noise session, then relays keystrokes and screen bytes "
@@ -664,7 +664,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_ops_mesh_terminal)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.machines", "ops.mesh", "",
-    "List paired machines: durable verified evidence plus a live probe",
+    "List paired machines and check their connections",
     "Every durable pairing record — active, expired, and revoked — rendered "
     "from the observation store with redacted identity fingerprints, pairing "
     "authority state, and the latest independently verified signed status "
@@ -752,7 +752,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_pair_plan)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.pair.commit", "ops.mesh.pair", "",
-    "Pair one connected machine with status-read authority",
+    "Pair a machine to allow status checks",
     "The ceremony gate. --fingerprint is MANDATORY: the out-of-band compared "
     "peer Noise fingerprint (ops mesh pair plan here, ops mesh identity on "
     "the other machine). Re-derives the live session and held delegation at "
@@ -814,7 +814,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_ops_mesh_pair_revoke)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.join", "ops.mesh", "",
-    "Join a peer from a verified session invite",
+    "Connect to a peer using a verified invitation",
     "Dials the invite endpoint and reports join_status.peered after the "
     "P2P handshake (VERSION/VERACK). Does not substitute addnode in the "
     "operator contract: this leaf is the join entry.",
@@ -832,7 +832,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_ops_mesh_join)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.join_status", "ops.mesh", "",
-    "Report whether a mesh join has peered",
+    "Check whether the peer connection succeeded",
     "join_status for one endpoint: peered=true only after VERSION/VERACK.",
     ZCL_COMMAND_RESULT_BUDGET,
     "mesh,join,status,peered,session",
@@ -844,10 +844,10 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
     ZCL_COMMAND_CAP_CHAIN_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_join_status)
-ZCL_COMMAND_BRANCH("ops.postmortem", "ops", "Postmortems",
+ZCL_COMMAND_BRANCH("ops.postmortem", "ops", "Review saved failure reports",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
-    "ops.postmortem.list", "ops.postmortem", "", "List captured postmortems",
+    "ops.postmortem.list", "ops.postmortem", "", "List saved failure reports",
     "Every durably captured failure postmortem (id, time, summary) from the "
     "node's postmortem store; complete at call time, newest first.",
     ZCL_COMMAND_LIST_BUDGET,
@@ -873,10 +873,10 @@ ZCL_COMMAND_PLANNED_READ(
     ZCL_COMMAND_CAP_DEV_STATE_READ,
     "postmortem replay argument mapping is a Wave 2.2 deliverable")
 
-ZCL_COMMAND_BRANCH("ops.recovery", "ops", "Recovery ops",
+ZCL_COMMAND_BRANCH("ops.recovery", "ops", "Check and repair node data",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
-    "ops.recovery.status", "ops.recovery", "", "Refold and recovery progress",
+    "ops.recovery.status", "ops.recovery", "", "Show computation and recovery progress",
     "The current refold/recovery cursor and progress read live from the node; "
     "reflects the in-flight rebuild state at call time.", 0,
     "recovery,refold,status,rebuild", "zcl.command.empty_input.v1",
@@ -906,7 +906,7 @@ ZCL_COMMAND_PLANNED_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "ops.recovery.utxo_mirror", "ops.recovery", "",
-    "Rebuild the utxo projection from the authority",
+    "Rebuild the unspent coin view from trusted records",
     "Rebuilds the node.db utxos projection wholesale from one coins_kv "
     "snapshot, verifies the staged rows against that snapshot's SHA3 "
     "commitment, and commits only on a match; a mismatch rolls back and "
@@ -928,11 +928,11 @@ ZCL_COMMAND_READY_COMMAND(
  * not a dev-only convenience: the hourly janitor unit calls this on fleet
  * machines that carry the release binary and no checkout, which is why the
  * tree is `ops` and not `dev` (engine/composition/commands/README.md). */
-ZCL_COMMAND_BRANCH("ops.host", "ops", "Host maintenance",
+ZCL_COMMAND_BRANCH("ops.host", "ops", "Maintain this machine",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.host.gc", "ops.host", "",
-    "Classify and reclaim dev-proof worktrees or inactive build epochs",
+    "Review or remove unused development files",
     "On Linux, checkout with spare_age_days selects only the codeindex spare at least that many days old (minimum 1); it uses the producer rebuild lock and skips an owner marker. "
     "Otherwise checkout selects inactive build epochs in that explicit checkout; "
     "epoch_keep defaults to 3, or use 1 to retain only the current and protected "
@@ -1009,11 +1009,11 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_host_jobs)
 
-ZCL_COMMAND_BRANCH("ops.host.legacy", "ops.host", "Legacy zclassicd nodes",
+ZCL_COMMAND_BRANCH("ops.host.legacy", "ops.host", "Manage reference zclassicd nodes",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.host.legacy.status", "ops.host.legacy", "ops.legacy.status",
-    "Legacy zclassicd oracle and bootstrap node status",
+    "Check reference and starter zclassicd nodes",
     "Per configured instance: the binary's sha256 against its pin (match, "
     "mismatch, missing, unpinned), running or not (pid file or a lock held on "
     "<datadir>/.lock), the legacy RPC height, the z23 tip and the gap, and "
@@ -1034,7 +1034,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_host_legacy_status)
 ZCL_COMMAND_READY_COMMAND(
     "ops.host.legacy.seed", "ops.host.legacy", "ops.legacy.seed",
-    "Seed a new legacy datadir from a synced one",
+    "Copy synced data to start a new zclassicd node",
     "Plan, stage, finish. step=plan (default) runs every refusal and returns "
     "the plan_id. step=stage (confirm:true and plan_id) copies the immutable "
     "blk/rev files into <target>.tmp while the source may still run; "
@@ -1069,12 +1069,12 @@ ZCL_COMMAND_READY_COMMAND(
  * the aliases. The ledgers live in ZCL_SLO_LEDGER_DIR (default
  * ~/.local/state/zclassic23-slo) and keep the row formats their history was
  * written in. */
-ZCL_COMMAND_BRANCH("ops.host.slo", "ops.host", "Node SLO monitors",
+ZCL_COMMAND_BRANCH("ops.host.slo", "ops.host", "Check node reliability",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_COMMAND(
     "ops.host.slo.probe", "ops.host.slo", "ops.slo.probe",
-    "Probe the local nodes from outside and append one ledger row each",
+    "Check nodes from outside and record each result",
     "One cycle of the external uptime prober. Dials the canonical and dev "
     "instances and the legacy zclassicd oracle over RPC the way any outside "
     "client would, then appends one row per instance to uptime-ledger.jsonl: "
@@ -1100,7 +1100,7 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "ops.host.slo.page", "ops.host.slo", "ops.slo.page",
-    "Page when the prober ledger shows a stalled or dark node",
+    "Send an alert when node checks show a problem",
     "Reads the whole retained uptime ledger and tests four conditions: "
     "stale_ledger (the prober itself stopped), probe_coverage (sampling fell "
     "below half the expected rate), canonical_unreachable and "
@@ -1124,7 +1124,7 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "ops.host.slo.judge", "ops.host.slo", "ops.slo.judge",
-    "Judge whether an instance held the SLO bar for the trailing window",
+    "Check recent node reliability against its target",
     "Answers one question over the prober ledger and the pager log: did the "
     "instance satisfy the hold bar continuously for the trailing window "
     "(default 72 hours)? Six criteria in a fixed order: reachability, gap to "
@@ -1149,7 +1149,7 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_READ(
     "ops.host.slo.soak", "ops.host.slo", "ops.soak.judge",
-    "Judge the 168 h soak evidence ledger (MVP C6)",
+    "Check seven days of recorded reliability results",
     "Reads the hourly soak evidence ledger and answers MET, NOT_MET or "
     "INSUFFICIENT over the trailing window anchored at the last sample: "
     "coverage, sampling holes, operator interventions inferred from "
@@ -1174,7 +1174,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.host.slo.stopwatch", "ops.host.slo", "ops.stopwatch.judge",
-    "Judge the last row of a stopwatch ledger (MVP C3)",
+    "Check the latest recorded timing result",
     "Reads the last row of a wall-clock stopwatch ledger (history.jsonl) and "
     "answers PASS, FAIL, STALE, THIN_FIXTURE, LAGGING_FIXTURE, UNBOUND, "
     "WRONG_ARTIFACT or INCOMPLETE. A row older than max_age_secs (default 24 "
@@ -1199,7 +1199,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "ops.host.slo.tip_agreement", "ops.host.slo", "ops.tip-agreement.judge",
-    "Judge the windowed off-host tip-hash agreement ledger",
+    "Check recorded chain agreement from outside the host",
     "Reads the agreement ledger the off-host recorder appends to and answers "
     "PASS, DISAGREE, NO_EVIDENCE, THIN_EVIDENCE, MALFORMED or STALE. Every "
     "row in [now - window_hours*3600, now] is graded, not only the last one. "
@@ -1224,11 +1224,11 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_tip_agreement_judge)
 
-ZCL_COMMAND_BRANCH("ops.mesh.device", "ops.mesh", "Offline owner device identity and grants",
+ZCL_COMMAND_BRANCH("ops.mesh.device", "ops.mesh", "Manage device identities and permissions offline",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.init", "ops.mesh.device", "",
-    "Initialize an offline private device identity",
+    "Create a private device identity offline",
     "Creates an absent owner-private profile exclusively; the profile location is relied on unverified. Public identity and actual publication durability are reported; unknown initialization requires reconciliation, never automatic retry. Starts no service or network connection.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,owner,identity,offline",
     "zcl.device.init.input.v1", "zcl.device.profile.v1", "directory", "directory",
@@ -1240,7 +1240,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.device.identity", "ops.mesh.device", "",
-    "Observe an existing offline device identity",
+    "Show an existing offline device identity",
     "Validates an existing private profile (location relied on unverified) and exact key binding; returns public key and fingerprint only. Reads never repair, create, infer owner consent or prove historical durability.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,owner,identity,offline",
     "zcl.device.identity.input.v1", "zcl.device.profile.v1", "directory", "directory",
@@ -1251,7 +1251,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRAIT_IDEMPOTENT, ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_device)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.device.plan", "ops.mesh.device", "",
-    "Preview an explicit offline device grant",
+    "Preview offline device permissions",
     "Read-only HOST proposal: backend=1 uses canonical SSH public blobs; backend=2 uses opaque credential_id and key_epoch (1..INT64_MAX), with canonical endpoints derived locally. Both explicit ports (zero denies) and expiry are required. Plan never reads secret input. Insert proposes paired_at; exact-root upgrade preserves it. Proposal root is not approval or possession proof. Status/guest defaults remain proposals and grant no host authority.",
     ZCL_COMMAND_LIST_BUDGET, "mesh,device,owner,pairing,offline",
     "zcl.device.plan.input.v1", "zcl.device.grant.v1",
@@ -1263,7 +1263,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRAIT_IDEMPOTENT, ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_device)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.commit", "ops.mesh.device", "",
-    "Approve a complete exact offline device grant",
+    "Approve the specified offline device permissions",
     "Status/guest insert requires fingerprint and expected_root=absent. HOST requires explicit backend binding/ports/paired_at/expiry; backend=2 imports owner-private exact32 secret_file using credential_id and key_epoch and independently confirmed_proposal_root; expected_root=absent inserts, exact inspected root upgrades. Commit never regenerates paired_at. Revoked grants stay revoked. Representation does not prove possession or backend qualification; no network or wallet authority.",
     ZCL_COMMAND_LIST_BUDGET, "mesh,device,owner,pairing,offline",
     "zcl.device.commit.input.v1", "zcl.device.grant.v1",
@@ -1277,7 +1277,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.revoke", "ops.mesh.device", "",
-    "Inspect or approve exact offline grant revocation",
+    "Review or approve removing offline permissions",
     "Without approval fields reads the current exact full-wire root. Mutation requires fingerprint and expected_root together and compares the root under the exclusive authority lock. Revocation is sticky; stale approvals refuse. Starts no service.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,owner,pairing,revocation,offline",
     "zcl.device.revoke.input.v1", "zcl.device.grant.v1",
@@ -1290,7 +1290,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.prepare-secret", "ops.mesh.device", "",
-    "Prepare one private pair-purpose import source",
+    "Prepare private files for a specific pairing",
     "Requires existing profile (location relied on unverified), peer_key, capability=host-forward, backend=2, absent destination in an existing owner-private parent and confirm=true. Generates independent OS random secret32 and opaque credential ID; returns public ID and publication only, never secret/path/hash. Creates inert import input, no grant or service. Interrupted artifacts are preserved; no automatic retry/reconciliation. Ancestors relied on unverified and no hostile same-UID swaps required; Windows durable preparation unsupported.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,owner,pairing,secret,offline",
     "zcl.device.prepare-secret.input.v1", "zcl.device.secret-source.v1",
@@ -1301,10 +1301,10 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_PLAN_COMMIT,
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE, ZCL_COMMAND_CAP_NONE,
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device)
-ZCL_COMMAND_BRANCH("ops.mesh.device.psk", "ops.mesh.device", "HOST hash-PSK secret files", ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_BRANCH("ops.mesh.device.psk", "ops.mesh.device", "Manage shared tunnel secrets", ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.psk.new", "ops.mesh.device.psk", "",
-    "Create a new 32-byte HOST PSK file and print its fingerprint",
+    "Create a tunnel secret file and show its fingerprint",
     "Writes 32 host CSPRNG bytes to a NEW file (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600) beneath an existing owner-private 0700 parent, then fsyncs file and directory. An existing path or symlink refuses with PSK_KEY_EXISTS. The reply carries only psk_fingerprint, the first 16 hex of domain-separated SHA3-256 over the key, never key bytes or path; commit secret_file shows the same fingerprint for out-of-band comparison. No grant, import or service.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,host,psk,secret,keygen,offline",
     "zcl.device.psk.new.input.v1", "zcl.device.psk.new.v1",
@@ -1315,10 +1315,10 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
     ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE, ZCL_COMMAND_CAP_NONE,
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device_psk_new)
-ZCL_COMMAND_BRANCH("ops.mesh.device.pair", "ops.mesh.device", "Fleet hash-PSK pairing epochs and weekly renewal", ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_BRANCH("ops.mesh.device.pair", "ops.mesh.device", "Manage tunnel pairings and weekly renewal", ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.device.pair.status", "ops.mesh.device.pair", "",
-    "List every hash-PSK pairing epoch with its expiry",
+    "List tunnel pairings and expiry dates",
     "Reads each <peer>-e<N>/client.json under state_dir and the grant its profile holds: state (active, expired, revoked), expires_at and expires_in_s against the local clock, revoked_at, credential id, key_epoch and the psk_fingerprint only (the first 16 hex of a domain-separated SHA3-256, never key bytes). renew_due is true when the soonest active expiry is within renew_before_s (3600..2592000 seconds, default 259200 = 72 h) or no epoch is active. Unreadable epochs are omitted, never guessed. Mutates nothing and reaches no network.",
     ZCL_COMMAND_LIST_BUDGET, "mesh,device,pairing,expiry,renewal,fleet",
     "zcl.device.pair.status.input.v1", "zcl.device.pair.status.v1", "state_dir,peer,renew_before_s", "",
@@ -1329,7 +1329,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRAIT_IDEMPOTENT, ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_device_pair_status)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.pair.renew", "ops.mesh.device.pair", "",
-    "Plan or confirm the next hash-PSK pairing epoch for a peer",
+    "Preview or confirm renewing a peer's tunnel pairing",
     "Without confirm: reads the current epoch N (expiry, credential, psk_fingerprint, the evidence slot digest and hub unit it is bound to), reports renew_due against renew_before_s (3600..2592000 seconds, default 259200 = 72 h), and returns the exact steps and a plan_id over the pairing, evidence, unit and running binary; mutates nothing. Grant duration grant_days is 1..30 days (default 7). With confirm:true and that plan_id it re-derives the plan (any drift refuses RENEW_PLAN_MISMATCH), then composes the existing init, psk new, plan, commit and revoke leaves to create epoch N+1 on the client profile under state_dir and the hub profile under hub_state_dir (a directory reachable from this host), writes the hub route and unit environment, requires a loopback smoke round trip of the target banner through N+1, and only then writes the client route and revokes N on both sides. Any failure revokes N+1, restores the environment, burns the epoch and leaves N in force with a typed RENEW_* code. The PSK is imported from one owner-private source file by both commits and removed; no PSK byte is read, printed or logged. Writes a renewal receipt through the authority receipt idiom. A hub on another host is not reached: this leaf has no ssh or systemctl.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,pairing,renewal,epoch,fleet",
     "zcl.device.pair.renew.input.v1", "zcl.device.pair.renew.v1",
@@ -1342,7 +1342,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device_pair_renew)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.pair.export", "ops.mesh.device.pair", "",
-    "Export one client pairing epoch as a self-contained archive",
+    "Export a client tunnel pairing as an archive",
     "Reads one client epoch directory under state_dir (<peer>-e<N>: the client route, the epoch profile, any secret files) and writes a deterministic length-prefixed record stream (magic Z23PEA01, a header carrying peer, route_id, epoch and the client host's intended profile directory taken from client.json's directory field, then one sorted name/mode/size/bytes record per file) to an absent caller-supplied destination at 0600. epoch defaults to the newest readable epoch; an existing destination refuses EXPORT_DEST_EXISTS and an unreadable epoch or grant refuses EXPORT_EPOCH_UNREADABLE. Equal epochs export byte-identical archives, so the sha256 in the typed result (archive, bytes, sha256, epoch, peer, route_id, directory, files) names the exact bytes an import expects. Pure filesystem + sha256; no network, ssh or fork/exec; no secret byte is read into any reply or log.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,pairing,epoch,export,fleet,cross-host",
     "zcl.device.pair.export.input.v1", "zcl.device.pair.export.v1",
@@ -1355,7 +1355,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_DETERMINISTIC, zcl_native_handle_ops_mesh_device_pair_export)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.pair.import", "ops.mesh.device.pair", "",
-    "Import an exported pairing epoch under a local state root",
+    "Import a tunnel pairing into local storage",
     "Reads one archive written by ops.mesh.device.pair.export, verifies every byte against the caller's expected_sha256 (IMPORT_SHA_MISMATCH refuses before anything is written), then materializes <peer>-e<N> under state_root, creating an absent state root owner-only, with owner-only directories (0700) and files (0600), rewriting client.json's directory from the archive header's original client-host path to the destination root's own profile path (the cross-host path fix). An existing epoch directory refuses IMPORT_EPOCH_EXISTS; a malformed record stream refuses IMPORT_FORMAT_REFUSED and an archive without a client route IMPORT_ROUTE_REFUSED. Prints the typed result: epoch, peer, route_id, rewritten directory, archive bytes and file count. Pure filesystem + sha256; no network, ssh or fork/exec.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,pairing,epoch,import,fleet,cross-host",
     "zcl.device.pair.import.input.v1", "zcl.device.pair.import.v1",
@@ -1366,11 +1366,11 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
     ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE,
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device_pair_import)
-ZCL_COMMAND_BRANCH("ops.mesh.device.host", "ops.mesh.device", "Foreground owner-approved hash-PSK host transport",
+ZCL_COMMAND_BRANCH("ops.mesh.device.host", "ops.mesh.device", "Run approved secure machine connections",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.host.client", "ops.mesh.device.host", "",
-    "Run one raw foreground selected-route HOST client",
+    "Run a tunnel client on the selected route",
     "Linux and macOS foreground raw CLI only, before node/config startup. Exactly one --input JSON or --input-file=<absolute owner file>; stdout contains only authenticated application bytes, stderr public tokens. Explicit profile (location relied on unverified), peer/root/directional target_port, route_id/literal IPv4/route_port, confirm=true and finite connect/handshake/session/idle milliseconds required (hard maxima session 28800000 = 8 h, idle 1800000 = 30 min; grant expiry and revocation still end a session sooner). No DNS, shell, automatic backup, RPC/JSON stream fallback or guest authority. Stdin/stdout exclusive pipe/connected-stream descriptions independent of stderr; original status flags restored. Fresh session after restart/restore; restore entropy qualification is separate.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,host,psk,raw,foreground",
     "zcl.device.host.client.input.v1", "zcl.device.host.raw.v1",
@@ -1381,10 +1381,10 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_PLAN_COMMIT,
     ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE,
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device_host_runtime)
-ZCL_COMMAND_BRANCH("ops.mesh.device.host.package", "ops.mesh.device.host", "Exact installed HOST tunnel execution", ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_BRANCH("ops.mesh.device.host.package", "ops.mesh.device.host", "Run the approved installed tunnel", ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.host.package.run", "ops.mesh.device.host.package", "",
-    "Run exact owner-accepted installed bin/tunnel in foreground",
+    "Run the installed tunnel approved by the owner",
     "Linux raw CLI only, before node/config startup. Exact datadir/package_root/receipt_id/artifact_sha3, accept_execution=true and runtime_policy=host_os required. role is client or receiver; runtime_input is the existing bounded nonsecret HOST JSON with absolute profile directory. Fixed argv/env/CWD and bin/tunnel only; no shell or arbitrary executable. launch_ms/execution_ms/cleanup_ms bound process observation, excluding filesystem acquisition. Sealed top image is pinned; mutable system loader/libc are used as-is, not verified, pinned or confined. HUP forwards bounded engine drain; hard cancel/deadline wins. CLEAN requires engine exit and descendant/supervisor reap; incomplete cleanup exits nonzero with explicit owner-EOF custody handoff, not success. JSON/RPC stream execution refuses.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,host,package,installed,raw",
     "zcl.device.host.package.input.v1", "zcl.device.host.raw.v1",
@@ -1397,7 +1397,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device_host_runtime)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.host.receiver", "ops.mesh.device.host", "",
-    "Run a finite foreground receiver for one exact HOST pair/root",
+    "Run a limited receiver for one tunnel pairing",
     "Linux and macOS raw CLI only (macOS requires a loopback listener and refuses allow_external), no node/config startup or stdout JSON. One --input JSON or --input-file=<absolute owner file>. Explicit profile (location relied on unverified), selected peer/root/target_port and literal listen_address/listen_port (zero explicitly ephemeral); confirm=true and allow_external required for nonloopback. Finite lifetime/session/handshake/idle limits (hard maxima lifetime 86400000 = 24 h, session 28800000 = 8 h, idle 1800000 = 30 min; grant expiry and revocation still end a session sooner), max_active1..4 and max_sessions1..64; sessions count only after PSK authentication and 256 pre-auth failures close the listener. Stderr listener token proves bind/listen only. Target is literal loopback, connected only after mutual confirmation by guarded PSK IO. Revoke/root change or signal closes owned listener/contexts. No built-in supervision/autostart; platform/deploy/examples/z23-tunnel-receiver.service is an optional example user unit, not an installed or qualified deployment. No private delivery or guest-restore qualification.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,host,psk,receiver,foreground",
     "zcl.device.host.receiver.input.v1", "zcl.device.host.raw.v1",
@@ -1410,7 +1410,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_mesh_device_host_runtime)
 ZCL_COMMAND_READY_READ(
     "ops.mesh.device.host.bench", "ops.mesh.device.host", "",
-    "Measure PSK tunnel throughput in-process",
+    "Measure tunnel transfer speed",
     "Runs the real receiver/client PSK bridge pair over in-process sockets with a throwaway paired authority in a private temp profile that is removed afterwards; never opens a real pairing profile. mib 1..512 per direction (default 64), repeats 1..5 (default 3). Returns zcl.tunnel_bench.v1 with median and per-run MiB/s, records, acquisitions per record, build flags, source id and load. Optional absolute receipt_out is written atomically.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,host,psk,tunnel,benchmark",
     "zcl.tunnel_bench.input.v1", "zcl.tunnel_bench.v1", "mib,repeats,receipt_out", "",
@@ -1421,7 +1421,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRAIT_NONE, ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_mesh_device_host_bench)
 ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.device.host.shell", "ops.mesh.device.host", "",
-    "Open an ssh shell through the HOST tunnel in one command",
+    "Open an SSH terminal through the tunnel",
     "Linux and macOS raw CLI only, before node/config startup. ssh is resolved once from PATH (absolute entries only; an empty or relative entry refuses) and that path is probed and exec()ed with a fixed argv, no /bin/sh: KexAlgorithms pinned to sntrup761x25519-sha512@openssh.com (mlkem768x25519-sha256 first when ssh -Q kex offers it), StrictHostKeyChecking=yes, ControlPath=none, ProxyCommand=<this binary> ops mesh device host client --input-file=<route_input>, then -- user@host. user/host are [A-Za-z0-9._-] with an alphanumeric first byte; route_input is an absolute owner regular client input file in [A-Za-z0-9._/-]; anything else refuses because ssh runs ProxyCommand through a shell. dry_run=true runs no ssh probe and executes nothing: it prints the resolved ssh path, kex_probe:skipped and both candidate argv shapes as JSON.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,device,host,psk,ssh,shell,raw,foreground",
     "zcl.device.host.shell.input.v1", "zcl.device.host.shell.v1",
@@ -1436,11 +1436,11 @@ ZCL_COMMAND_READY_COMMAND(
 /* ops.slot: install a fetched release as a binary slot, only when the owner
  * who signed it is one the receiver pinned. This is the receiver half of the
  * fleet binary swarm; it needs no chain, no wallet and zero ZCL. */
-ZCL_COMMAND_BRANCH("ops.release", "ops", "Fleet release signing",
+ZCL_COMMAND_BRANCH("ops.release", "ops", "Verify and sign releases",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_READ(
     "ops.release.inspect", "ops.release", "",
-    "Derive the package root of a flat POSIX release directory",
+    "Verify release files and calculate their package identifier",
     "On POSIX, checks every file listed in MANIFEST.sha256 and derives the same "
     "mode-sensitive package root as ops release sign, including the "
     "manifest itself. Unlisted files are ignored; member requires an exact "
@@ -1456,7 +1456,7 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_COMMAND(
     "ops.release.sign", "ops.release", "",
-    "Sign a landed-main fleet release with the ZRS1 hybrid release key",
+    "Sign a release already accepted into main",
     "Signs the release in release_dir as a ZRS1 v2 hybrid doc (Ed25519 + "
     "SLH-DSA-SHAKE-128s) named z23, version = the first 32 hex of `commit` "
     "(the version field is capped at 32 characters), and writes "
@@ -1491,11 +1491,11 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_ops_release_sign)
 
-ZCL_COMMAND_BRANCH("ops.slot", "ops", "Binary slots",
+ZCL_COMMAND_BRANCH("ops.slot", "ops", "Manage installed program versions",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.slot.install", "ops.slot", "",
-    "Install a signed, pinned release binary as a z23 slot",
+    "Install a signed release from a trusted owner",
     "Installs the checked-out binary `from` as <slots>/<name>/z23 only when "
     "every link of the chain holds: the `release` .zid verifies against the "
     "current time; its signer is one of the owner keys you pinned (`pin` "
@@ -1535,7 +1535,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_ops_slot_install)
 ZCL_COMMAND_READY_COMMAND(
     "ops.slot.activate", "ops.slot", "",
-    "Move service instances onto an installed slot, one at a time, with rollback",
+    "Switch services to an installed version with rollback",
     "For each instance in order: records its last-good slot, writes a systemd "
     "--user drop-in <unit>.d/z23-slot.conf (temp + rename) pointing "
     "ExecStart's binary at <slots>/<slot>/z23, runs daemon-reload, restarts "
@@ -1577,7 +1577,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_ops_slot_activate)
 ZCL_COMMAND_READY_COMMAND(
     "ops.slot.status", "ops.slot", "",
-    "Report the slot each instance runs, its last-good and installed slots",
+    "Show running, last working, and installed versions",
     "Read-only. For each instance of an allow-listed service_class "
     "(tunnel-receiver, gateway, node) reports the slot its z23-slot.conf drop-in "
     "points at (empty when it runs the unit's own binary) and the last-good "
@@ -1595,11 +1595,11 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     zcl_native_handle_ops_slot_status)
 
-ZCL_COMMAND_BRANCH("ops.node", "ops", "Local node unit control",
+ZCL_COMMAND_BRANCH("ops.node", "ops", "Manage this machine's node service",
                    ZCL_COMMAND_LAYER_OPS)
 ZCL_COMMAND_READY_COMMAND(
     "ops.node.restart", "ops.node", "",
-    "Restart this host's node unit (z23-node.service, or the legacy zclassic23.service when it is the only active node unit), then report tip height and uptime",
+    "Restart this machine's node and check that it responds",
     "Two steps. A call without confirm changes nothing: it selects the node unit, reads the node's tip height and process uptime, and returns a plan_id that is valid for five minutes and one use, bound to the selected unit. The same call with that plan_id and confirm:true re-checks the selection, refuses NODE_UNIT_CHANGED if the active unit moved since the plan, then runs exactly one `systemctl --user restart <unit>` of the planned unit and polls the node's own RPC until it answers or wait_s (1..120, default 120) seconds pass. Unit selection: z23-node.service is the default; zclassic23.service is used when it is the only active node unit. Both active is NODE_UNIT_AMBIGUOUS, and neither active or an unrecognised answer is NODE_UNIT_NOT_FOUND; nothing restarts then. Reply: unit, restarted:true, "
     "height_before, uptime_s_before, height_after, uptime_s_after and a note "
     "`restarted, answering at height H`; NODE_NOT_ANSWERING when the node is "
@@ -1655,7 +1655,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_ops_telegram_send)
 ZCL_COMMAND_READY_READ(
     "ops.telegram.inbox", "ops.telegram", "telegram.inbox",
-    "Take new direct messages from allowlisted users",
+    "Read new direct messages from approved users",
     "One getUpdates call from the saved offset. By default returns allowlisted direct messages and advances the offset. With reliable=true, one private pending batch is replayed until its receipt is acknowledged with ack; only acknowledgment advances the offset. An optional negative group_chat_id must be explicitly allowed and reliable mode enabled; human messages in that group are untrusted input. Pending batches block legacy polls and filter changes. One poller per bot is required across hosts.",
     ZCL_COMMAND_EXTENDED_LIST_BUDGET, "telegram,inbox,receive,poll,messages",
     "zcl.telegram.inbox.input.v1", "zcl.telegram.inbox.v1", "wait_s,reliable,group_chat_id,ack", "",
@@ -1667,7 +1667,7 @@ ZCL_COMMAND_READY_READ(
     zcl_native_handle_ops_telegram_inbox)
 ZCL_COMMAND_READY_COMMAND(
     "ops.telegram.configure", "ops.telegram", "telegram.configure",
-    "Write the Telegram credentials file from stdin",
+    "Save Telegram credentials from standard input",
     "Reads TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and optional TELEGRAM_ALLOW_FROM lines from stdin, never from arguments, validates them and replaces ~/.config/z23/telegram.env atomically with mode 0600. Z23_TELEGRAM_ENV names another path. The reply never repeats the token. Owner authority: not offered to MCP callers.",
     ZCL_COMMAND_RESULT_BUDGET, "telegram,configure,credentials,setup",
     "zcl.command.empty_input.v1", "zcl.telegram.configure.v1", "", "",

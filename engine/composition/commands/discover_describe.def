@@ -1,6 +1,6 @@
 ZCL_COMMAND_READY_READ(
     "discover.describe", "discover", "",
-    "Describe one leaf's schemas, safety, authority, and availability",
+    "Show a command's inputs, outputs, permissions, and limits",
     "One leaf's full contract — schemas, policy, semantics, and availability — "
     "from the static in-binary registry; deterministic and complete for that "
     "leaf.", 0,
