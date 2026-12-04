@@ -32,7 +32,7 @@ static struct zcl_result gia_blob(const char *repo, const uint8_t root[32], uint
     *bytes = 0;
     if (expected > SIZE_MAX ||
         vcs_object_load_raw_bounded(repo, root, (size_t)expected, out, bytes) != 0)
-        return ZCL_ERR(-1, "bounded CAS load refused");
+        return ZCL_ERR(-1, "Could not read the stored file within the allowed size. Check that the download is complete.");
     struct sha3_256_ctx hash;
     uint8_t digest[32], tag = VCS_TAG_BLOB;
     sha3_256_init(&hash);
@@ -44,7 +44,7 @@ static struct zcl_result gia_blob(const char *repo, const uint8_t root[32], uint
         free(*out);
         *out = NULL;
         *bytes = 0;
-        return ZCL_ERR(-1, "CAS copied size/root mismatch");
+        return ZCL_ERR(-1, "The stored file does not match its expected size or fingerprint. Download a fresh copy.");
     }
     return ZCL_OK;
 }
@@ -67,7 +67,7 @@ static struct zcl_result gia_image_digest(const struct guest_image_admission *h)
     sha256_write(&hash, h->image, h->bytes);
     sha256_finalize(&hash, digest);
     if (memcmp(digest, h->observation.image_sha256, 32) != 0)
-        return ZCL_ERR(-1, "copied image SHA256 mismatch");
+        return ZCL_ERR(-1, "The image does not match its expected fingerprint. Download a fresh copy before trying again.");
     return ZCL_OK;
 }
 void guest_image_admission_close(struct guest_image_admission **handle)
@@ -95,7 +95,7 @@ static struct zcl_result gia_observation(const char *repo, const uint8_t root[32
         return ZCL_ERR(-1, "observation CAS copy refused");
     bool ok = vcs_guest_image_observation_decode(wire, bytes, out);
     free(wire);
-    if (!ok) return ZCL_ERR(-1, "observation decode refused");
+    if (!ok) return ZCL_ERR(-1, "Could not read the image verification record. Obtain a complete, valid record before trying again.");
     return ZCL_OK;
 }
 static struct zcl_result gia_pre_read(const char *repo, const uint8_t root[32],

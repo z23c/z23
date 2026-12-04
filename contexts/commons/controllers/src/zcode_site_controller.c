@@ -279,8 +279,8 @@ static size_t zs_handle_packages(const char *zcode_dir, const char *query,
     index = vcs_package_index_build(zcode_dir);
     if (!index)
         return zs_simple_error("500 Internal Server Error",
-                               "index unavailable",
-                               "the package index could not be built",
+                               "Package list unavailable",
+                               "We could not load the package list. Please try again.",
                                resp, max);
     struct vcs_package_search search = {0};
     if (keyword_rc > 0)

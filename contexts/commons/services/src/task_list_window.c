@@ -24,7 +24,7 @@ static struct zcl_result tlw_paint(struct task_list_window *window)
     char error[256];
     struct zcl_present_model_bitmap_v1 next = {0};
     if (!zcl_present_model_render_list_v1(&model, &next, error, sizeof(error)))
-        return ZCL_ERR(-1, "task-list: display failed: %s", error);
+        return ZCL_ERR(-1, "We could not display your tasks. Please reopen Tasks. Details: %s", error);
     zcl_present_model_bitmap_free_v1(&window->bitmap);
     window->bitmap = next;
     window->page.pixels = next.pixels;
@@ -132,13 +132,13 @@ static struct zcl_result tlw_run(struct task_list_window *window)
     struct zcl_result finished = task_editor_finish(window->list.editor);
     zcl_present_model_bitmap_free_v1(&window->bitmap);
     if (!finished.ok) return finished;
-    if (!opened) return ZCL_ERR(-1, "task-list: native window unavailable: %s", error);
+    if (!opened) return ZCL_ERR(-1, "We could not open the Tasks window. Please try again. Details: %s", error);
     return window->display;
 }
 
 static struct zcl_result tlw_journey(struct task_editor *editor, struct task_update *update)
 {
-    if (!editor) return ZCL_ERR(-1, "task-list: durable editor owner required");
+    if (!editor) return ZCL_ERR(-1, "Tasks needs an open task editor. Please reopen Tasks.");
     struct task_list_window window = { .display = ZCL_OK };
     task_list_init(&window.list, editor);
     window.list.update = update;
