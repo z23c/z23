@@ -183,7 +183,7 @@ const char *name_gateway_status_message(enum name_gateway_status s)
 {
     switch (s) {
     case NAME_GATEWAY_OK:
-        return "Fetched.";
+        return "The site responded. Its content is shown below.";
     case NAME_GATEWAY_DISABLED:
         return "This node does not relay third-party sites. The name still "
                "resolves — the link below goes to it directly, and needs a "
@@ -195,12 +195,12 @@ const char *name_gateway_status_message(enum name_gateway_status s)
         return "This node's Tor is not running, so it cannot reach the "
                "target. The name resolved fine.";
     case NAME_GATEWAY_FETCH_FAILED:
-        return "The target did not answer within this node's deadline, or "
-               "the circuit failed.";
+        return "The site did not respond in time, or its Tor connection "
+               "failed. Try again later or open the link in a Tor-capable browser.";
     case NAME_GATEWAY_EMPTY:
-        return "The target answered with nothing to show.";
+        return "The site returned an empty response. Try again later or open the link in a Tor-capable browser.";
     }
-    return "Unknown gateway status.";
+    return "The node could not identify the gateway result. Retry the request; if this continues, report it to the node operator.";
 }
 
 enum name_gateway_status name_gateway_fetch(const char *target,

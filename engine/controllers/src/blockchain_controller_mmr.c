@@ -62,7 +62,7 @@ bool rpc_getmmrroot(const struct json_value *params, bool help,
     uint64_t leaves = 0;
     uint32_t peaks = 0;
     if (!rpc_blockchain_mmr_snapshot(root, &leaves, &peaks)) {
-        json_set_str(result, "MMR not initialized");
+        json_set_str(result, "The block-hash history is not ready yet. Wait for node initialization to finish, then retry getmmrroot.");
         LOG_FAIL("blockchain", "getmmrroot: MMR not initialized");
     }
 

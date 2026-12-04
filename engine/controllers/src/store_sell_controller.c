@@ -102,7 +102,7 @@ static bool rpc_storesell_list_product(const struct json_value *params,
     const struct json_value *in = json_at(params, 0);
     if (!in || in->type != JSON_OBJ)
         return ssc_refuse(result, "INVALID_ARGS",
-                          "the first parameter must be the product object",
+                          "Pass the product as a JSON object in the first parameter. Use help storesell_list_product to check the required fields.",
                           "storesell_list_product",
                           ZCL_COMMAND_EXIT_INVALID);
 
