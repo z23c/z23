@@ -76,7 +76,7 @@ static void boot_stale_locks_check_pid_lock(const char *path,
 
     enum os_proc_liveness liveness = os_proc_pid_liveness((uint64_t)pid);
     if (liveness == OS_PROC_LIVENESS_DEAD) {
-        printf("Removing stale %s LOCK (pid %ld dead)\n", label, pid);
+        printf("Removing stale %s LOCK (pid %ld dead). The previous process has stopped; startup is continuing. Check progress with: z23 status\n", label, pid);
         if (platform_private_file_retire_if_identity(&lock, path, &identity) &&
             removed_out)
             *removed_out = true;
@@ -90,9 +90,9 @@ static void boot_stale_locks_check_pid_lock(const char *path,
         *running_out = true;
     if (print_running) {
         fprintf(stderr,
-                "ERROR: LevelDB locked by pid %ld (still running)\n"
-                "Kill the other process or use a different datadir.\n",
-                pid);
+                "ERROR: LevelDB locked by pid %ld (still running or not verifiable).\n"
+                "Another process may be using this data directory. Inspect it before stopping anything with: ps -p %ld\n",
+                pid, pid);
     }
 }
 
@@ -101,14 +101,14 @@ boot_stale_locks_preflight(const char *datadir)
 {
     struct boot_stale_locks_result result = {0};
     if (!datadir || !*datadir) {
-        fprintf(stderr, "[boot] Cannot inspect stale locks: invalid datadir\n");
+        fprintf(stderr, "[boot] Cannot inspect stale locks: invalid datadir. No data directory was selected. Check startup options with: z23 -help\n");
         return result;
     }
 
     char lock_path[1024];
     if (!boot_stale_locks_path(lock_path, sizeof(lock_path), datadir,
                                "blocks/index/LOCK")) {
-        fprintf(stderr, "[boot] Cannot inspect stale locks: datadir too long\n");
+        fprintf(stderr, "[boot] Cannot inspect stale locks: datadir too long. Choose a shorter directory path; check startup options with: z23 -help\n");
         return result;
     }
     boot_stale_locks_check_pid_lock(lock_path, "LevelDB", true,
@@ -117,7 +117,7 @@ boot_stale_locks_preflight(const char *datadir)
 
     if (!boot_stale_locks_path(lock_path, sizeof(lock_path), datadir,
                                "chainstate/LOCK")) {
-        fprintf(stderr, "[boot] Cannot inspect stale locks: datadir too long\n");
+        fprintf(stderr, "[boot] Cannot inspect stale locks: datadir too long. Choose a shorter directory path; check startup options with: z23 -help\n");
         return result;
     }
     boot_stale_locks_check_pid_lock(lock_path, "chainstate", false,
@@ -126,12 +126,12 @@ boot_stale_locks_preflight(const char *datadir)
 
     if (!boot_stale_locks_path(lock_path, sizeof(lock_path), datadir,
                                "node.db-wal")) {
-        fprintf(stderr, "[boot] Cannot inspect stale locks: datadir too long\n");
+        fprintf(stderr, "[boot] Cannot inspect stale locks: datadir too long. Choose a shorter directory path; check startup options with: z23 -help\n");
         return result;
     }
     if (access(lock_path, F_OK) == 0) {
         result.sqlite_wal_present = true;
-        printf("SQLite WAL file exists (normal after crash recovery)\n");
+        printf("SQLite WAL file exists (normal after crash recovery). The database will check it during startup. Check progress with: z23 status\n");
     }
 
     return result;

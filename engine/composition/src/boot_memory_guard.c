@@ -55,13 +55,14 @@ void boot_block_index_memory_warn(int64_t persisted_height)
         fprintf(stderr,
             "[boot] WARNING: block index estimated at %zuMB "
             "(%lld entries x %zu bytes + hash map)\n"
-            "[boot] System has %zuMB RAM. This may cause OOM.\n",
+            "[boot] System has %zuMB RAM. The node may run out of memory and stop.\n"
+            "[boot] Close other applications or use a machine with more RAM; check progress with: z23 status\n",
             est_mem / (1024 * 1024), (long long)est_count,
             sizeof(struct block_index),
             sys_ram / (1024 * 1024));
     }
     printf("[boot] system_ram=%zuMB block_index_estimate=%zuMB "
-           "(%lld entries)\n",
+           "(%lld entries). Startup is continuing. Check progress with: z23 status\n",
            sys_ram / (1024 * 1024), est_mem / (1024 * 1024),
            (long long)est_count);
 }
@@ -73,7 +74,7 @@ void boot_block_index_memory_log_loaded(size_t entry_count,
     size_t map_bytes = map_capacity * sizeof(struct block_map_entry);
     size_t total_bytes = entry_bytes + map_bytes;
     printf("[boot] block_index: %zu entries, %zu bytes/entry, "
-           "index=%zuMB map=%zuMB total=%zuMB\n",
+           "index=%zuMB map=%zuMB total=%zuMB. Block index loaded. Check progress with: z23 status\n",
            entry_count, sizeof(struct block_index),
            entry_bytes / (1024 * 1024),
            map_bytes / (1024 * 1024),

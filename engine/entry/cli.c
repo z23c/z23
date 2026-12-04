@@ -9,6 +9,7 @@
 #include "json/json.h"
 #include "encoding/utilstrencodings.h"
 #include "platform/socket_compat.h"
+#include "base/safe_alloc.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,17 @@
  * the client indefinitely. Both overridable for tests. */
 #define CLI_CONNECT_MS 2000
 #define CLI_RECV_SEC   10
+
+static bool cli_wait_connected(platform_socket_t sock, int budget_ms)
+{
+    struct platform_socket_poll_entry entry = { .socket = sock };
+    int pr;
+    do {
+        pr = platform_socket_wait_writable_many(&entry, 1, budget_ms);
+    } while (pr < 0 &&
+             platform_socket_error_interrupted(platform_socket_last_error()));
+    return pr > 0 && entry.writable && !entry.error;
+}
 
 /* Non-blocking connect bounded by CLI_CONNECT_MS. Returns 0 on success.
  * Every socket operation goes through platform/socket_compat.h so the client
@@ -36,13 +48,7 @@ static int cli_connect_deadline(platform_socket_t sock,
     }
     if (!platform_socket_error_in_progress(platform_socket_last_error()))
         return -1;
-    struct platform_socket_poll_entry entry = { .socket = sock };
-    int pr;
-    do {
-        pr = platform_socket_wait_writable_many(&entry, 1, budget_ms);
-    } while (pr < 0 &&
-             platform_socket_error_interrupted(platform_socket_last_error()));
-    if (pr <= 0 || !entry.writable || entry.error)
+    if (!cli_wait_connected(sock, budget_ms))
         return -1;
     int soerr = 0;
     if (platform_socket_pending_error(sock, &soerr) != 0 || soerr != 0)
@@ -63,7 +69,7 @@ static bool read_cookie(const char *datadir)
     if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
         fprintf(stderr, "error=DATADIR_TOO_LONG the cookie path exceeds "
                 "the %zu-byte path buffer — refusing (no silent "
-                "truncation)\n", sizeof(path));
+                "truncation). Choose a shorter data directory; check options with: zclassic-cli\n", sizeof(path));
         return false;
     }
     FILE *f = fopen(path, "r");
@@ -94,7 +100,7 @@ static bool cli_send_http_request(platform_socket_t sock, const char *body,
     if (EncodeBase64((const unsigned char *)g_cookie, cookie_len,
                      auth_b64, sizeof(auth_b64)) !=
         ((cookie_len + 2) / 3) * 4) {
-        fprintf(stderr, "Cannot encode RPC credentials\n");
+        fprintf(stderr, "Cannot encode RPC credentials. The sign-in request could not be prepared. Check the node with: z23 status\n");
         return false;
     }
 
@@ -110,7 +116,7 @@ static bool cli_send_http_request(platform_socket_t sock, const char *body,
     if (hlen < 0 || (size_t)hlen >= sizeof(header) ||
         !platform_socket_send_all(sock, header, (size_t)hlen) ||
         !platform_socket_send_all(sock, body, body_len)) {
-        fprintf(stderr, "Cannot send request to %s:%d\n", g_host, g_port);
+        fprintf(stderr, "Cannot send request to %s:%d. The connection did not complete the request. Check the node with: z23 status\n", g_host, g_port);
         return false;
     }
     return true;
@@ -124,14 +130,14 @@ static bool rpc_compose_params(const char *method, const char **params,
 {
     struct json_value value;
     if (!rpc_convert_values(method, params, nparams, &value)) {
-        fprintf(stderr, "Failed to parse parameters\n");
+        fprintf(stderr, "Failed to parse parameters. A command argument is invalid. Check command usage with: zclassic-cli help\n");
         json_free(&value);
         return false;
     }
     size_t needed = json_write(&value, buf, cap);
     json_free(&value);
     if (needed >= cap) {
-        fprintf(stderr, "request too large: serialized parameters do not fit\n");
+        fprintf(stderr, "request too large: serialized parameters do not fit. Send fewer parameters; check usage with: zclassic-cli help\n");
         return false;
     }
     return true;
@@ -142,14 +148,14 @@ static bool rpc_compose_params(const char *method, const char **params,
 static char *rpc_call(const char *body, size_t body_cap, int composed_len)
 {
     if (!rpc_request_fits(body_cap, composed_len)) {
-        fprintf(stderr, "request too large\n");
+        fprintf(stderr, "request too large. Send fewer parameters; check usage with: zclassic-cli help\n");
         return NULL;
     }
     size_t body_len = (size_t)composed_len;
     platform_socket_t sock = platform_socket_open(AF_INET, SOCK_STREAM, 0,
                                                   true, false);
     if (sock == PLATFORM_SOCKET_INVALID) {
-        fprintf(stderr, "Cannot create socket\n");
+        fprintf(stderr, "Cannot create socket. The system could not open a network connection. Check the node with: z23 status\n");
         return NULL;
     }
 
@@ -158,14 +164,14 @@ static char *rpc_call(const char *body, size_t body_cap, int composed_len)
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)g_port);
     if (platform_socket_parse_address(AF_INET, g_host, &addr.sin_addr) != 1) {
-        fprintf(stderr, "Cannot parse RPC host %s\n", g_host);
+        fprintf(stderr, "Cannot parse RPC host %s. Use a numeric IPv4 address; try the local node with: zclassic-cli -rpcconnect=127.0.0.1 getblockcount\n", g_host);
         platform_socket_close(sock);
         return NULL;
     }
 
     if (cli_connect_deadline(sock, (struct sockaddr *)&addr, sizeof(addr),
                              CLI_CONNECT_MS) < 0) {
-        fprintf(stderr, "Cannot connect to %s:%d\n", g_host, g_port);
+        fprintf(stderr, "Cannot connect to %s:%d. The node may be stopped, still starting, or unreachable. Check it with: z23 status\n", g_host, g_port);
         platform_socket_close(sock);
         return NULL;
     }
@@ -183,14 +189,19 @@ static char *rpc_call(const char *body, size_t body_cap, int composed_len)
 
     /* Read response */
     size_t cap = 65536, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) { platform_socket_close(sock); return NULL; }
+    char *buf = zcl_malloc(cap, "RPC response");
+    if (!buf) {
+        fprintf(stderr, "Not enough memory to read the node reply. Close other applications; check the node with: z23 status\n");
+        platform_socket_close(sock);
+        return NULL;
+    }
 
     for (;;) {
         if (len + 4096 > cap) {
             cap *= 2;
-            char *grown = realloc(buf, cap);
+            char *grown = zcl_realloc(buf, cap, "RPC response growth");
             if (!grown) {
+                fprintf(stderr, "Not enough memory to finish reading the node reply. Close other applications; check the node with: z23 status\n");
                 free(buf);
                 platform_socket_close(sock);
                 return NULL;
@@ -220,7 +231,7 @@ static bool cli_set_rpcport(const char *s)
     int64_t port;
     if (!strspn(s, "+0123456789") || !zcl_parse_i64(s, &port) ||
         port < 1 || port > 65535) {
-        fprintf(stderr, "Invalid RPC port: expected 1..65535\n");
+        fprintf(stderr, "Invalid RPC port: expected 1..65535. Try the default local port with: zclassic-cli -rpcport=18232 getblockcount\n");
         return false;
     }
     g_port = (int)port;
@@ -238,7 +249,7 @@ static int cli_parse_options(int argc, char **argv, char *datadir, size_t cap)
                 fprintf(stderr, "error=DATADIR_TOO_LONG -datadir=DIR exceeds "
                         "the %zu-byte path buffer — refusing (no silent "
                         "truncation): a chopped cookie path can authenticate "
-                        "against the wrong node\n", cap);
+                        "against the wrong node. Choose a shorter data directory; check options with: zclassic-cli\n", cap);
                 return -1;
             }
         } else if (strncmp(argv[i], "-rpcport=", 9) == 0) {
@@ -265,7 +276,7 @@ int main(int argc, char **argv)
         if (n < 0 || (size_t)n >= sizeof(datadir)) {
             fprintf(stderr, "error=DATADIR_TOO_LONG the default datadir "
                     "exceeds the %zu-byte path buffer — refusing (no "
-                    "silent truncation)\n", sizeof(datadir));
+                    "silent truncation). Choose a shorter data directory; check options with: zclassic-cli\n", sizeof(datadir));
             return 1;
         }
     }
@@ -291,7 +302,7 @@ int main(int argc, char **argv)
 
     if (!read_cookie(datadir)) {
         fprintf(stderr, "Cannot read cookie from %s/.cookie\n"
-                "Is the node running?\n", datadir);
+                "The node may be stopped, still starting, or using a different data directory. Check it with: z23 status\n", datadir);
         return 1;
     }
 
@@ -315,7 +326,7 @@ int main(int argc, char **argv)
 
     char *response = rpc_call(body, sizeof(body), blen);
     if (!response) {
-        fprintf(stderr, "RPC call failed\n");
+        fprintf(stderr, "RPC call failed. No complete reply was available. Check the node with: z23 status\n");
         return 1;
     }
 

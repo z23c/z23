@@ -43,18 +43,27 @@ static HANDLE g_datadir_handle = INVALID_HANDLE_VALUE;
 static struct platform_private_file g_pidfile;
 static bool g_pidfile_initialized;
 
+static bool persist_windows_pidfile(const char *text, int length,
+                                    size_t capacity, HANDLE directory)
+{
+    return length > 0 && (size_t)length < capacity &&
+        platform_private_file_truncate(&g_pidfile, 0) &&
+        platform_private_file_write_at(&g_pidfile, text, (size_t)length, 0) &&
+        platform_private_file_flush(&g_pidfile) && FlushFileBuffers(directory);
+}
+
 bool boot_datadir_lock_acquire(const char *datadir)
 {
     if (!datadir || !datadir[0]) {
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_UNSET", BDL_PHASE,
-                          "no data directory was resolved", NULL, 0,
+                          "No data directory was selected. Check startup options with: z23 -help", NULL, 0,
                           "datadir=%s", datadir ? "(empty string)" : "(null)");
         return false;
     }
     if (g_datadir_handle != INVALID_HANDLE_VALUE) {
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCK_REENTERED",
                           BDL_PHASE,
-                          "this process already holds a datadir lock", NULL, 0,
+                          "This node already locked a data directory. Check it with: z23 status", NULL, 0,
                           "datadir=%s pid=%lu", datadir,
                           (unsigned long)GetCurrentProcessId());
         return false;
@@ -65,7 +74,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
                                                    &directory_native)) {
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_NOT_PRIVATE",
                           BDL_PHASE,
-                          "the Windows datadir must be a real owner-private directory",
+                          "The data directory must be a real directory accessible only to its owner. Check startup options with: z23 -help",
                           NULL, 0, "datadir=%s", datadir);
         return false;
     }
@@ -82,7 +91,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
         g_pidfile_initialized = false;
         platform_private_directory_close(directory_native);
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCKED", BDL_PHASE,
-                          "another process holds the datadir or its private lock file is invalid",
+                          "Another process may be using this data directory, or its lock file is unsafe. Check the node with: z23 status",
                           NULL, 0, "datadir=%s lockfile=%s windows_error=%lu",
                           datadir, BDL_PIDFILE, (unsigned long)lock_err);
         return false;
@@ -91,17 +100,13 @@ bool boot_datadir_lock_acquire(const char *datadir)
     char text[32];
     int length = snprintf(text, sizeof(text), "%lu\n",
                           (unsigned long)GetCurrentProcessId());
-    if (length <= 0 || (size_t)length >= sizeof(text) ||
-        !platform_private_file_truncate(&g_pidfile, 0) ||
-        !platform_private_file_write_at(&g_pidfile, text, (size_t)length, 0) ||
-        !platform_private_file_flush(&g_pidfile) ||
-        !FlushFileBuffers(directory)) {
+    if (!persist_windows_pidfile(text, length, sizeof(text), directory)) {
         platform_private_file_close(&g_pidfile);
         g_pidfile_initialized = false;
         platform_private_directory_close(directory_native);
         boot_error_report(BOOT_ERROR_FATAL,
                           "BOOT_DATADIR_LOCK_PERSIST_FAILED", BDL_PHASE,
-                          "the datadir lock could not be durably recorded",
+                          "The node could not save its data directory lock. Check startup options with: z23 -help",
                           NULL, 0, "datadir=%s lockfile=%s", datadir,
                           BDL_PIDFILE);
         return false;
@@ -139,6 +144,11 @@ static int g_pidfile_fd = -1;
 static dev_t g_directory_device;
 static ino_t g_directory_inode;
 static pid_t g_lock_owner;
+
+static bool pidfile_is_private(int stat_rc, const struct stat *st)
+{
+    return stat_rc == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1;
+}
 
 static bool write_all(int fd, const char *buf, size_t len)
 {
@@ -183,12 +193,6 @@ static long lock_holder_pid(int fd)
         return 0;
     return lock_holder_pid_parse(buf);
 }
-
-/* The suggestion every "this datadir is unavailable" refusal shares: a second
- * node needs a second datadir. Always true, always runnable. */
-static const char *const k_second_instance_reason =
-    "a second node instance needs its OWN data directory; two processes "
-    "writing one datadir corrupt the SQLite and LevelDB stores";
 
 /* Derive the datadir's parent path: the prefix before the last slash, "/"
  * for a root-level path, "." when the path contains no slash. */
@@ -283,14 +287,12 @@ static void report_datadir_open_failure(const char *datadir)
             { mk, "create the directory INCLUDING its parents; the node's "
                   "own create attempt is single-level and fails when a "
                   "parent is missing" },
-            { ls, "confirm the parent directory exists and is writable by "
-                  "the user running the node" },
         };
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_MISSING",
                           BDL_PHASE,
                           "the data directory does not exist and the "
                           "node could not create it",
-                          next, 2, "datadir=%s parent=%s open_errno=%s",
+                          next, 1, "datadir=%s parent=%s open_errno=%s",
                           datadir, parent, strerror(e));
     } else if (e == EACCES || e == EPERM) {
         /* List the PARENT as well as the datadir: a denial is just as
@@ -302,13 +304,12 @@ static void report_datadir_open_failure(const char *datadir)
             { lsd, "compare the owner and mode of the datadir AND its "
                    "parent against the user running the node; a missing "
                    "+x on the parent denies the datadir too" },
-            { "id -un", "print the user this process runs as" },
         };
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_UNREADABLE",
                           BDL_PHASE,
                           "the data directory exists but this user cannot "
                           "open it",
-                          next, 2, "datadir=%s uid=%ld open_errno=%s",
+                          next, 1, "datadir=%s uid=%ld open_errno=%s",
                           datadir, (long)getuid(), strerror(e));
     } else if (e == ENOTDIR) {
         report_datadir_not_a_directory(datadir, parent, path_stats, e);
@@ -366,8 +367,8 @@ static void report_pidfile_not_private(const char *datadir, int stat_rc,
     };
     boot_error_report(BOOT_ERROR_FATAL,
                       "BOOT_DATADIR_LOCKFILE_NOT_PRIVATE", BDL_PHASE,
-                      "the datadir lock file is not a private regular "
-                      "file, so holding a lock on it proves nothing",
+                      "The node cannot safely use this lock file. "
+                      "It must be a regular file with no extra hard links.",
                       next, 1,
                       "datadir=%s lockfile=%s st_mode=0%lo nlink=%lu "
                       "stat_errno=%s",
@@ -389,14 +390,12 @@ static void report_flock_failure(const char *datadir, int e, long holder)
                 { ps, "identify the process that holds the lock before "
                       "stopping anything; it is normally the node service "
                       "for this datadir" },
-                { "z23 -datadir=/path/to/other/datadir",
-                  k_second_instance_reason },
             };
             boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCKED",
                               BDL_PHASE,
-                              "another process already holds this data "
-                              "directory",
-                              next, 2,
+                              "Another process is already using this data "
+                              "directory. Check the process before starting another node.",
+                              next, 1,
                               "datadir=%s holder_pid=%ld lockfile=%s",
                               datadir, holder, BDL_PIDFILE);
         } else {
@@ -404,15 +403,13 @@ static void report_flock_failure(const char *datadir, int e, long holder)
                 { ls, "the lock file records the owning PID but was empty "
                       "or unparseable here; its mtime still dates the "
                       "holder's start" },
-                { "z23 -datadir=/path/to/other/datadir",
-                  k_second_instance_reason },
             };
             boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCKED",
                               BDL_PHASE,
-                              "another process already holds this data "
-                              "directory and did not record a readable "
-                              "PID",
-                              next, 2,
+                              "Another process is already using this data "
+                              "directory, but its process number could not be read. "
+                              "Inspect the lock file before starting another node.",
+                              next, 1,
                               "datadir=%s holder_pid=unknown lockfile=%s",
                               datadir, BDL_PIDFILE);
         }
@@ -426,8 +423,7 @@ static void report_flock_failure(const char *datadir, int e, long holder)
         };
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCK_FAILED",
                           BDL_PHASE,
-                          "the datadir lock could not be taken for a "
-                          "reason other than contention",
+                          "The file system could not lock this data directory.",
                           next, 1, "datadir=%s flock_errno=%s",
                           datadir, strerror(e));
     }
@@ -469,13 +465,10 @@ bool boot_datadir_lock_acquire(const char *datadir)
         return false;
     }
     if (g_pidfile_fd >= 0) {
-        /* No next[]: this is an internal ordering violation, not an operator
-         * condition. Naming a command would be a guess. */
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_LOCK_REENTERED",
                           BDL_PHASE,
-                          "this process already holds a datadir lock — "
-                          "boot_datadir_lock_acquire is not re-entrant and a "
-                          "second call would leak the first descriptor",
+                          "This node tried to lock its data directory twice. "
+                          "Check whether it is running with: z23 status",
                           NULL, 0, "datadir=%s held_fd=%d pid=%ld",
                           datadir, g_pidfile_fd, (long)getpid());
         return false;
@@ -500,7 +493,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
 
     struct stat st;
     int stat_rc = fstat(fd, &st);
-    if (stat_rc != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+    if (!pidfile_is_private(stat_rc, &st)) {
         report_pidfile_not_private(datadir, stat_rc, &st, fd, dir_fd);
         return false;
     }
@@ -529,7 +522,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
         };
         boot_error_report(BOOT_ERROR_FATAL,
                           "BOOT_DATADIR_LOCK_PERSIST_FAILED", BDL_PHASE,
-                          "the datadir lock could not be durably recorded",
+                          "The node could not save its data directory lock. Check the disk's available space.",
                           next, 1, "datadir=%s lockfile=%s write_errno=%s",
                           datadir, BDL_PIDFILE, strerror(e));
         return false;
@@ -540,7 +533,7 @@ bool boot_datadir_lock_acquire(const char *datadir)
         int saved = errno;
         (void)flock(fd, LOCK_UN); close(fd); close(dir_fd);
         boot_error_report(BOOT_ERROR_FATAL, "BOOT_DATADIR_IDENTITY_FAILED",
-                          BDL_PHASE, "cannot verify datadir identity", NULL, 0,
+                          BDL_PHASE, "The node could not verify its data directory. Check the node with: z23 status", NULL, 0,
                           "datadir=%s errno=%d", datadir, saved);
         return false;
     }
@@ -583,15 +576,24 @@ void boot_datadir_lock_release(void)
     g_pidfile_fd = -1;
     g_lock_owner = 0;
     if (flock(fd, LOCK_UN) != 0) {
-        fprintf(stderr, "[boot] Cannot explicitly unlock data directory: %s\n",
+        fprintf(stderr, "[boot] Cannot explicitly unlock data directory: %s. Check whether the node is still running with: z23 status\n",
                 strerror(errno));
     }
     if (close(fd) != 0) {
-        fprintf(stderr, "[boot] Cannot close datadir lock descriptor: %s\n",
+        fprintf(stderr, "[boot] Cannot close datadir lock descriptor: %s. Check whether the node is still running with: z23 status\n",
                 strerror(errno));
     }
 }
 
+#endif
+
+#if !defined(_WIN32)
+static bool pidfile_matches_named(int directory_fd, const struct stat *held)
+{
+    struct stat named;
+    return fstatat(directory_fd, BDL_PIDFILE, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+           named.st_dev == held->st_dev && named.st_ino == held->st_ino;
+}
 #endif
 
 bool boot_datadir_lock_matches_fd(int directory_fd)
@@ -599,13 +601,12 @@ bool boot_datadir_lock_matches_fd(int directory_fd)
 #if defined(_WIN32)
     (void)directory_fd; return false;
 #else
-    struct stat dir, held, named;
+    struct stat dir, held;
     return directory_fd >= 0 && g_pidfile_fd >= 0 && g_lock_owner == getpid() &&
            fstat(directory_fd, &dir) == 0 && S_ISDIR(dir.st_mode) &&
            dir.st_dev == g_directory_device && dir.st_ino == g_directory_inode &&
            fstat(g_pidfile_fd, &held) == 0 && S_ISREG(held.st_mode) &&
            held.st_nlink == 1 &&
-           fstatat(directory_fd, BDL_PIDFILE, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
-           named.st_dev == held.st_dev && named.st_ino == held.st_ino;
+           pidfile_matches_named(directory_fd, &held);
 #endif
 }
