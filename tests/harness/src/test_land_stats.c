@@ -1260,9 +1260,9 @@ static void dls_budget_fixture(const char *dir, char *name, size_t name_cap,
     for (int i = 0; i < DLS_B_DAYS; i++) {
         long long end = start + (long long)i * 86400;
         (void)fprintf(fp,
-            "{\"seq\":%d,\"ts\":\"2026-10-16T00:00:00Z\",\"state\":\"landed\","
+            "{\"seq\":%lld,\"ts\":\"2026-10-16T00:00:00Z\",\"state\":\"landed\","
             "\"started\":%lld,\"terminal_recorded_at\":%lld,\"detail\":\"x\"}\n",
-            999000 + i, end - 500000, end);
+            9223372036854775000LL + i, end - 500000, end);
     }
     for (int i = 0; i < 33; i++) {
         char phase[24], dim[64];
@@ -1293,25 +1293,26 @@ static void dls_budget_fixture(const char *dir, char *name, size_t name_cap,
     for (int i = 0; i < DLS_B_UNATTR; i++) {
         long long end = start + 20000 + i * 10;
         (void)fprintf(fp,
-            "{\"seq\":%d,\"state\":\"landed\",\"started\":%lld,"
-            "\"terminal_recorded_at\":%lld}\n", 997000 + i, end - 300, end);
+            "{\"seq\":%lld,\"state\":\"landed\",\"started\":%lld,"
+            "\"terminal_recorded_at\":%lld}\n",
+            9223372036854774000LL + i, end - 300, end);
     }
     if (fclose(fp) != 0)
         abort();
 }
 
 /* Nine full runs at the widest under budget-r2gate: eight failing groups
- * of 64 digits each; the ninth is the newest and the one reported. */
+ * of 128 digits each; the ninth is the newest and the one reported. */
 static void dls_budget_custody(const char *dir)
 {
-    char root[600], commit[41], suite[2048], groups[1024], name[80];
+    char root[600], commit[41], suite[2048], groups[2048], name[160];
     (void)snprintf(root, sizeof(root), "%s/budget-r2gate", dir);
     if (platform_directory_create(root, 0700) != 0)
         abort();
     groups[0] = '\0';
     for (int i = 0; i < 8; i++) {
         size_t len = strlen(groups);
-        (void)snprintf(name, sizeof(name), "%064d", i);
+        (void)snprintf(name, sizeof(name), "%0128d", i);
         (void)snprintf(groups + len, sizeof(groups) - len, "%s\"%s\"", i ? "," : "", name);
     }
     for (int i = 0; i < DLS_B_RUNS; i++) {
@@ -1325,6 +1326,39 @@ static void dls_budget_custody(const char *dir)
         dls_matrix_run_fixture(root, name, i == DLS_B_RUNS - 1 ? "1" : "0",
                                "-j28\ntest-parallel", commit, suite);
     }
+}
+
+enum { DLS_DENSE_COPIES = 3996 };
+
+static int64_t dls_budget_dense(const char *ledger, int64_t *top_slot)
+{
+    const long long start = DLS_NOW - 720LL * 3600;
+    int64_t added = 0;
+    FILE *fp = fopen(ledger, "ab");
+    if (!fp)
+        abort();
+    *top_slot = 900;
+    for (int i = 0; i < 32; i++) {
+        char phase[24], dim[64];
+        (void)snprintf(phase, sizeof(phase), "phase-%017d", i);
+        (void)snprintf(dim, sizeof(dim), "dimension-%012d-%040d", i, i);
+        for (int j = 0; j < DLS_DENSE_COPIES; j++) {
+            int day = j % DLS_B_DAYS;
+            long long end = start + (long long)day * 86400 +
+                            (day == DLS_B_DAYS - 1 ? 0 : 7200 + i);
+            int64_t duration = end - 1;
+            (void)fprintf(fp,
+                "{\"seq\":%d,\"state\":\"failed\",\"phase\":\"%s\",\"dimension\":\"%s\","
+                "\"started\":1,\"terminal_recorded_at\":%lld}\n",
+                8000000 + i * DLS_DENSE_COPIES + j, phase, dim, end);
+            added += duration;
+            if (i == 31)
+                *top_slot += duration;
+        }
+    }
+    if (fclose(fp) != 0)
+        abort();
+    return added;
 }
 
 static int dls_budget_case(const char *dir)
@@ -1388,6 +1422,93 @@ static int dls_budget_case(const char *dir)
         PASS();
         printf("   worst case %zu of %zu budget bytes, %zu bindings shown\n", bytes,
                (size_t)c.request.spec->budget_bytes, n);
+    }
+
+    TEST("land.stats: dense ledger serializes within the real command budget") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        const struct zcl_command_spec *spec =
+            zcl_command_registry_find(reg, DLS_PATH, NULL);
+        struct zcl_command_context ctx = {
+            .registry = reg, .operator_lane = "dev",
+            .granted_capabilities = UINT64_MAX,
+            .authority_ceiling = ZCL_COMMAND_AUTH_OWNER, .dev_build = true};
+        struct json_value input, doc;
+        enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_INTERNAL;
+        char wire[32769], top_dim[64];
+        int64_t top_slot;
+        int64_t added = dls_budget_dense(ledger, &top_slot);
+        size_t len;
+        json_init(&input);
+        json_set_object(&input);
+        (void)json_push_kv_str(&input, "outcomes", ledger);
+        (void)json_push_kv_str(&input, "attempts", dls_attempts);
+        (void)json_push_kv_str(&input, "r2gate", dls_r2gate);
+        (void)json_push_kv_int(&input, "now", DLS_NOW);
+        (void)json_push_kv_int(&input, "hours", 720);
+        ASSERT(spec && spec->budget_bytes == 32768);
+        struct zcl_command_spec executable = *spec;
+        executable.availability = ZCL_COMMAND_READY;
+        executable.compat_target = "";
+        executable.handler = zcl_native_handle_dev_land_stats;
+        len = zcl_command_registry_execute_json(reg, &executable, &ctx, &input, true,
+            "dev.land.stats", "normal", 0, 0, NULL, wire, sizeof(wire), &exit_code);
+        json_free(&input);
+        ASSERT(len > 0 && len < sizeof(wire));
+        ASSERT(len <= (size_t)spec->budget_bytes);
+        json_init(&doc);
+        ASSERT(json_read(&doc, wire, len));
+        if (!dls_flag(&doc, "ok"))
+            printf("land.stats: dense serializer refused: %s\n",
+                   json_get_str(json_get(json_get(&doc, "error"), "code")));
+        ASSERT(dls_flag(&doc, "ok"));
+        const struct json_value *data = json_get(&doc, "data");
+        const struct json_value *totals = json_get(data, "totals");
+        const struct json_value *days = json_get(data, "days");
+        const struct json_value *fails = json_get(data, "failures_by");
+        const struct json_value *duration = json_get(data, "landed_duration");
+        ASSERT_EQ(dls_int(totals, "landed"), 371);
+        ASSERT_EQ(dls_int(totals, "failed"), 33 + 32 * DLS_DENSE_COPIES);
+        ASSERT_EQ(dls_int(totals, "busy_s"), 16171700 + added);
+        ASSERT_EQ(dls_int(json_get(data, "source"), "rows_read"),
+                  404 + 32 * DLS_DENSE_COPIES);
+        ASSERT_EQ(dls_int(duration, "n"), 371);
+        ASSERT_EQ(dls_int(duration, "median_s"), 3000);
+        ASSERT_EQ(dls_int(duration, "p90_s"), 3000);
+        ASSERT(dls_flag(data, "truncated"));
+        ASSERT(dls_flag(data, "screen_truncated"));
+        json_free(&doc);
+
+        dls_run(&c, ledger, 720);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        bytes = json_write(&c.reply.data, NULL, 0);
+        ASSERT(bytes > 1024);
+        c.request.success_data_budget_provided = true;
+        c.request.success_data_budget = bytes - 1024;
+        zcl_command_reply_free(&c.reply);
+        zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
+        zcl_native_handle_dev_land_stats(&c.request, &c.reply);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_write(&c.reply.data, NULL, 0) <= c.request.success_data_budget);
+        data = &c.reply.data;
+        days = json_get(data, "days");
+        fails = json_get(data, "failures_by");
+        ASSERT(dls_flag(data, "screen_truncated"));
+        ASSERT(dls_int(data, "days_omitted") > 0);
+        ASSERT(dls_int(data, "failures_omitted") > 0);
+        ASSERT(json_size(days) > 0 && json_size(days) <= (size_t)DLS_B_DAYS);
+        ASSERT_EQ(dls_int(data, "days_omitted"),
+                  DLS_B_DAYS - (int)json_size(days));
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(days, json_size(days) - 1), "day")),
+                      "2026-11-15");
+        ASSERT(json_size(fails) > 0 && json_size(fails) <= 32);
+        ASSERT_EQ(dls_int(data, "failures_omitted"), 32 - (int)json_size(fails));
+        (void)snprintf(top_dim, sizeof(top_dim), "dimension-%012d-%040d", 31, 31);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(fails, 0), "dimension")), top_dim);
+        ASSERT_EQ(dls_int(json_at(fails, 0), "slot_s"), top_slot);
+        dls_end(&c);
+        PASS();
+        printf("   dense case %zu of %zu wire bytes\n", len,
+               (size_t)spec->budget_bytes);
     }
 
     /* A 33rd step name cannot be summed: the reading is refused. The newest
@@ -1558,12 +1679,37 @@ int test_land_stats(void)
         zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
         zcl_native_handle_dev_land_stats(&c.request, &c.reply);
         ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(!dls_flag(&c.reply.data, "truncated"));
         c.request.success_data_budget--;
+        zcl_command_reply_free(&c.reply);
+        zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
+        zcl_native_handle_dev_land_stats(&c.request, &c.reply);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_write(&c.reply.data, NULL, 0) <= c.request.success_data_budget);
+        ASSERT(dls_flag(&c.reply.data, "truncated"));
+        ASSERT(dls_flag(&c.reply.data, "screen_truncated"));
+        ASSERT_EQ(dls_int(&c.reply.data, "days_omitted"), 0);
+        ASSERT_EQ(dls_int(&c.reply.data, "failures_omitted"), 0);
+        ASSERT_EQ(dls_int(dls_sub(&c, "totals"), "landed"), 3);
+        ASSERT_EQ(dls_int(dls_sub(&c, "totals"), "failed"), 3);
+        ASSERT_EQ(dls_int(dls_sub(&c, "totals"), "busy_s"), 3380);
+        ASSERT_EQ(dls_int(dls_sub(&c, "landed_duration"), "median_s"), 700);
+        ASSERT_EQ(dls_int(dls_sub(&c, "landed_duration"), "p90_s"), 1000);
+        c.request.success_data_budget = 128;
         zcl_command_reply_free(&c.reply);
         zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
         zcl_native_handle_dev_land_stats(&c.request, &c.reply);
         ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_FAILED);
         ASSERT_STR_EQ(c.reply.error.code, "BUDGET_TOO_SMALL");
+        ASSERT_EQ((int)json_size(&c.reply.data), 0);
+        c.request.success_data_budget_provided = false;
+        zcl_alloc_fault_fail_next("json_push_kv_key");
+        zcl_command_reply_free(&c.reply);
+        zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
+        zcl_native_handle_dev_land_stats(&c.request, &c.reply);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "OUT_OF_MEMORY");
+        ASSERT_STR_EQ(c.reply.error.phase, "render");
         ASSERT_EQ((int)json_size(&c.reply.data), 0);
         PASS();
     }

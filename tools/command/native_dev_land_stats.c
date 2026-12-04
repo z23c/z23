@@ -21,8 +21,11 @@
  * ledger row first, shown while they fit LS_BINDING_BYTES and the rest
  * counted in bindings_omitted. A binding is ambiguous when its
  * pair has more than one attempt directory, regardless of timestamps.
- * Every capped list is sized to fit the leaf's reply budget with all of
- * them full at once; test_land_stats.c fills them and serializes.
+ * The report is measured against the reply budget. It trims one row at a time
+ * with a summary screen, empties screen before the final rows, and keeps the
+ * newest days and highest-slot failure groups that fit; truncation flags and
+ * omitted counts say exactly what was projected. Totals, source and
+ * landed_duration stay whole.
  * matrix{} reads the local r2gate custody: every run directory counted,
  * the full test-parallel runs counted passed and failed, the newest eight
  * in recent[] and the newest one in latest{} with the suite's own counts,
@@ -98,10 +101,9 @@
 #define LS_FAIL_TARGET_PERMILLE 50
 #define LS_PATH 1024u
 #define LS_DETAIL_MAX 128u
-/* Every capped list full at once must still leave the reply inside the
- * leaf's budget (test_land_stats.c fills them all and serializes). Lists
- * of short rows are capped by count; the one whose rows carry two
- * 105-byte keys is capped by the bytes it serializes to. */
+/* Short rows are capped by count; binding rows carry two 105-byte keys and
+ * are capped by their serialized bytes. The report projection independently
+ * measures the complete reply, including days, failures_by and screen. */
 #define LS_BINDING_BYTES 6144u
 #define LS_STEP_MAX 32u
 #define LS_STEP_NAME_MAX 64u
@@ -296,6 +298,11 @@ static struct ls_day *ls_day_for(struct ls_stats *s, int64_t day)
     return &s->days[s->ndays++];
 }
 
+static int64_t ls_add_duration(int64_t total, int64_t duration)
+{
+    return duration > INT64_MAX - total ? INT64_MAX : total + duration;
+}
+
 static void ls_note_failure(struct ls_stats *s, const struct json_value *row,
                             int64_t dur)
 {
@@ -316,7 +323,7 @@ static void ls_note_failure(struct ls_stats *s, const struct json_value *row,
         return;
     }
     f->rows++;
-    f->slot_s += dur;
+    f->slot_s = ls_add_duration(f->slot_s, dur);
 }
 
 /* Room for one more landed duration; false (and s->oom) when it cannot grow.
@@ -521,11 +528,11 @@ static void ls_row(struct ls_stats *s, const struct json_value *row)
     if (start > 0 && end >= start)
         dur = end - start;
     s->rows[st]++;
-    s->busy_s += dur;
+    s->busy_s = ls_add_duration(s->busy_s, dur);
     d = ls_day_for(s, end / LS_DAY_S);
     if (d) {
         d->rows[st]++;
-        d->busy_s += dur;
+        d->busy_s = ls_add_duration(d->busy_s, dur);
     } else {
         s->day_overflow++;
     }
@@ -781,7 +788,6 @@ static bool ls_attempt_header(const char *line, const char *leaf)
         strlen(leaf + n) == 6;
 }
 
-
 static void ls_read_phases(struct ls_stats *s, const char *path, const char *leaf)
 {
     char line[LS_LINE_MAX + 2];
@@ -813,7 +819,8 @@ static void ls_read_phases(struct ls_stats *s, const char *path, const char *lea
 static void ls_attempt_entry(struct ls_stats *s, const char *root, const char *name)
 {
     char path[LS_PATH];
-    if (snprintf(path, sizeof(path), "%s/%s/phases.txt", root, name) >= (int)sizeof(path)) {
+    int n = snprintf(path, sizeof(path), "%s/%s/phases.txt", root, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
         s->attempt_error = true;
         return;
     }
@@ -823,7 +830,8 @@ static void ls_attempt_entry(struct ls_stats *s, const char *root, const char *n
 static bool ls_attempt_is_directory(const char *root, const char *name)
 {
     char path[LS_PATH];
-    return snprintf(path, sizeof(path), "%s/%s", root, name) < (int)sizeof(path) &&
+    int n = snprintf(path, sizeof(path), "%s/%s", root, name);
+    return n > 0 && (size_t)n < sizeof(path) &&
            platform_directory_probe_real(path) == PLATFORM_DIRECTORY_PROBE_OK;
 }
 
@@ -937,7 +945,6 @@ static bool ls_failed_owned_file(const struct platform_positioned_file *file)
 #endif
 }
 
-
 static bool ls_failed_file_ready(struct platform_positioned_file *f,
                                  struct platform_positioned_file_snapshot *before)
 {
@@ -945,7 +952,6 @@ static bool ls_failed_file_ready(struct platform_positioned_file *f,
         platform_positioned_file_snapshot(f, before) &&
         before->size > 0 && before->size <= LS_FAILED_PHASE_BYTES;
 }
-
 
 static bool ls_failed_read_all(const struct platform_positioned_file *f,
                                char *body, size_t size)
@@ -958,7 +964,6 @@ static bool ls_failed_read_all(const struct platform_positioned_file *f,
     }
     return true;
 }
-
 
 static char *ls_failed_snapshot(struct ls_stats *s, const char *attempt, size_t *size)
 {
@@ -993,7 +998,6 @@ static bool ls_failed_cpu_value(const char *text, uint64_t *out)
 {
     return ls_number(text, out) && *out <= INT64_MAX;
 }
-
 
 static int ls_failed_cpu_line(char *line, size_t length, size_t row,
     const char *attempt, struct ls_failed_cpu_pair *cpu)
@@ -1049,7 +1053,6 @@ static int ls_failed_phase(struct ls_stats *s, const char *attempt, uint64_t *cp
     return result;
 }
 
-
 /* Exclude any uniquely bound landed observation from the failed bucket; the
  * landed phase projection already counts that same physical attempt. */
 static bool ls_failed_overlaps_landed(const struct ls_stats *s, const char *attempt)
@@ -1085,7 +1088,6 @@ static void ls_failed_phases(struct ls_stats *s)
         s->failed_observed_rows += ref->rows;
     }
 }
-
 
 /* Nearest-rank percentile of a sorted array; p in percent. */
 static int64_t ls_pct(const int64_t *sorted, size_t n, int p)
@@ -1202,10 +1204,16 @@ static void ls_train_groups(struct ls_stats *s)
     }
 }
 
-/* Rounded permille of num over den; den > 0. */
+/* Rounded permille of nonnegative num over den; den > 0. */
 static int64_t ls_permille(int64_t num, int64_t den)
 {
-    return (num * 1000 + den / 2) / den;
+    int64_t whole = num / den, add = num % den, rem = den / 2, frac = 0;
+    for (int i = 0; i < 1000; ++i) {
+        if (rem >= den - add) { rem -= den - add; ++frac; }
+        else rem += add;
+    }
+    if (whole > (INT64_MAX - frac) / 1000) return INT64_MAX;
+    return whole * 1000 + frac;
 }
 
 static void ls_ymd(int64_t day, char *out, size_t cap)
@@ -1244,20 +1252,22 @@ static int64_t ls_failure_permille(const struct ls_stats *s)
     return verdicts > 0 ? ls_permille(s->rows[LS_FAILED], verdicts) : -1;
 }
 
-static void ls_push_null(struct json_value *obj, const char *key)
+static bool ls_push_null(struct json_value *obj, const char *key)
 {
     struct json_value nul;
     json_init(&nul);
     json_set_null(&nul);
-    (void)json_push_kv(obj, key, &nul);
+    bool ok = json_push_kv(obj, key, &nul);
     json_free(&nul);
+    return ok;
 }
 
-static void ls_attach(struct json_value *obj, const char *key,
+static bool ls_attach(struct json_value *obj, const char *key,
                       struct json_value *child)
 {
-    (void)json_push_kv(obj, key, child);
+    bool ok = json_push_kv(obj, key, child);
     json_free(child);
+    return ok;
 }
 
 static void ls_new_obj(struct json_value *v)
@@ -1336,8 +1346,9 @@ static bool ls_matrix_identity(const char *root, const char *name,
                                struct ls_matrix_rec *r, char tree[41])
 {
     char path[LS_PATH], identity[256];
-    (void)snprintf(path, sizeof(path), "%s/%s/archive/source-identity.txt", root, name);
-    return ls_slurp(path, identity, sizeof(identity)) &&
+    int n = snprintf(path, sizeof(path), "%s/%s/archive/source-identity.txt", root, name);
+    return n > 0 && (size_t)n < sizeof(path) &&
+           ls_slurp(path, identity, sizeof(identity)) &&
            sscanf(identity, "commit=%40[0-9a-f]\ntree=%40[0-9a-f]", r->commit, tree) == 2 &&
            strlen(r->commit) == 40 && strlen(tree) == 40;
 }
@@ -1350,8 +1361,9 @@ static bool ls_matrix_suite(const char *root, const char *name,
 {
     char path[LS_PATH], text[LS_MATRIX_TEXT];
     const struct json_value *f, *e;
-    (void)snprintf(path, sizeof(path), "%s/%s/archive/test-verdict.json", root, name);
-    if (!ls_slurp(path, text, sizeof(text)) || !json_read(v, text, strlen(text)))
+    int n = snprintf(path, sizeof(path), "%s/%s/archive/test-verdict.json", root, name);
+    if (n <= 0 || (size_t)n >= sizeof(path) ||
+        !ls_slurp(path, text, sizeof(text)) || !json_read(v, text, strlen(text)))
         return false;
     f = json_get(v, "groups_failed");
     e = json_get(v, "ended_unix");
@@ -1439,9 +1451,10 @@ static void ls_matrix_run(struct ls_stats *s, const char *root, const char *name
     bool have_suite;
     int scope;
     m->runs++;
-    (void)snprintf(path, sizeof(path), "%s/%s/archive/job-verdict.txt", root, name);
+    int n = snprintf(path, sizeof(path), "%s/%s/archive/job-verdict.txt", root, name);
     memset(&r, 0, sizeof(r));
-    if (!ls_slurp(path, verdict, sizeof(verdict)))
+    if (n <= 0 || (size_t)n >= sizeof(path) ||
+        !ls_slurp(path, verdict, sizeof(verdict)))
         return;
     scope = ls_matrix_scope(verdict, &r.make_rc);
     if (scope < 0 || !ls_matrix_identity(root, name, &r, tree))
@@ -1475,7 +1488,9 @@ static void ls_matrix(struct ls_stats *s, const char *root)
             ls_matrix_run(s, root, entry->d_name);
         errno = 0;
     }
-    if (errno || closedir(dir) != 0)
+    int read_err = errno;
+    int close_rc = closedir(dir);
+    if (read_err || close_rc != 0)
         m->readable = false;
 }
 
@@ -1484,62 +1499,63 @@ static const char *ls_verdict_name(const struct ls_matrix_rec *r)
     return r->verdict == 1 ? "pass" : r->verdict == 2 ? "fail" : "none";
 }
 
-static void ls_matrix_row(const struct ls_matrix_rec *r, struct json_value *row)
+static bool ls_matrix_row(const struct ls_matrix_rec *r, struct json_value *row)
 {
     ls_new_obj(row);
-    (void)json_push_kv_str(row, "run", r->run);
-    (void)json_push_kv_str(row, "commit", r->commit);
-    (void)json_push_kv_int_or_null(row, "ended_unix", r->ended_unix > 0, r->ended_unix);
-    (void)json_push_kv_int_or_null(row, "groups_failed", r->verdict != 0, r->groups_failed);
-    (void)json_push_kv_int(row, "make_rc", r->make_rc);
-    (void)json_push_kv_str(row, "verdict", ls_verdict_name(r));
+    return json_push_kv_str(row, "run", r->run) &&
+        json_push_kv_str(row, "commit", r->commit) &&
+        json_push_kv_int_or_null(row, "ended_unix", r->ended_unix > 0, r->ended_unix) &&
+        json_push_kv_int_or_null(row, "groups_failed", r->verdict != 0, r->groups_failed) &&
+        json_push_kv_int(row, "make_rc", r->make_rc) &&
+        json_push_kv_str(row, "verdict", ls_verdict_name(r));
 }
 
-static void ls_matrix_json(const struct ls_stats *s, int64_t now, struct json_value *out)
+static bool ls_matrix_json(const struct ls_stats *s, int64_t now, struct json_value *out)
 {
     const struct ls_matrix *m = &s->matrix;
     struct json_value v, row, list, fails, val;
     size_t i;
+    bool ok = true;
     ls_new_obj(&v);
-    (void)json_push_kv_bool(&v, "readable", m->readable);
-    (void)json_push_kv_int(&v, "runs", m->runs);
-    (void)json_push_kv_int(&v, "with_verdict", m->with_verdict);
-    (void)json_push_kv_int(&v, "full_runs", m->full_runs);
-    (void)json_push_kv_int(&v, "full_passed", m->full_passed);
-    (void)json_push_kv_int(&v, "full_failed", m->full_failed);
+    ok &= json_push_kv_bool(&v, "readable", m->readable);
+    ok &= json_push_kv_int(&v, "runs", m->runs);
+    ok &= json_push_kv_int(&v, "with_verdict", m->with_verdict);
+    ok &= json_push_kv_int(&v, "full_runs", m->full_runs);
+    ok &= json_push_kv_int(&v, "full_passed", m->full_passed);
+    ok &= json_push_kv_int(&v, "full_failed", m->full_failed);
     if (m->have_latest) {
-        ls_matrix_row(&m->latest, &row);
-        (void)json_push_kv_str(&row, "tree", m->tree);
-        (void)json_push_kv_int_or_null(&row, "age_s", m->latest.ended_unix > 0,
+        ok &= ls_matrix_row(&m->latest, &row);
+        ok &= json_push_kv_str(&row, "tree", m->tree);
+        ok &= json_push_kv_int_or_null(&row, "age_s", m->latest.ended_unix > 0,
                                        now - m->latest.ended_unix);
-        (void)json_push_kv_str(&row, "mode", m->mode);
-        (void)json_push_kv_int(&row, "groups_total", m->groups_total);
-        (void)json_push_kv_int(&row, "groups_ran", m->groups_ran);
-        (void)json_push_kv_int(&row, "groups_cached", m->groups_cached);
-        (void)json_push_kv_int_or_null(&row, "self_skips", m->self_skips_known, m->self_skips);
-        (void)json_push_kv_bool(&row, "failed_groups_truncated", m->failed_truncated);
+        ok &= json_push_kv_str(&row, "mode", m->mode);
+        ok &= json_push_kv_int(&row, "groups_total", m->groups_total);
+        ok &= json_push_kv_int(&row, "groups_ran", m->groups_ran);
+        ok &= json_push_kv_int(&row, "groups_cached", m->groups_cached);
+        ok &= json_push_kv_int_or_null(&row, "self_skips", m->self_skips_known, m->self_skips);
+        ok &= json_push_kv_bool(&row, "failed_groups_truncated", m->failed_truncated);
         json_init(&fails);
         json_set_array(&fails);
         for (i = 0; i < m->nfailed; i++) {
             json_init(&val);
             json_set_str(&val, m->failed[i]);
-            (void)json_push_back(&fails, &val);
+            ok &= val.type == JSON_STR && json_push_back(&fails, &val);
             json_free(&val);
         }
-        ls_attach(&row, "failed_groups", &fails);
-        ls_attach(&v, "latest", &row);
+        ok &= ls_attach(&row, "failed_groups", &fails);
+        ok &= ls_attach(&v, "latest", &row);
     } else {
-        ls_push_null(&v, "latest");
+        ok &= ls_push_null(&v, "latest");
     }
     json_init(&list);
     json_set_array(&list);
     for (i = 0; i < m->nrecent; i++) {
-        ls_matrix_row(&m->recent[i], &row);
-        (void)json_push_back(&list, &row);
+        ok &= ls_matrix_row(&m->recent[i], &row);
+        ok &= json_push_back(&list, &row);
         json_free(&row);
     }
-    ls_attach(&v, "recent", &list);
-    ls_attach(out, "matrix", &v);
+    ok &= ls_attach(&v, "recent", &list);
+    return ok & ls_attach(out, "matrix", &v);
 }
 
 static int64_t ls_mean_busy(const struct ls_stats *s)
@@ -1550,93 +1566,88 @@ static int64_t ls_mean_busy(const struct ls_stats *s)
     return s->ndays ? (sum + (int64_t)s->ndays / 2) / (int64_t)s->ndays : 0;
 }
 
-static void ls_totals(const struct ls_stats *s, struct json_value *out)
+static bool ls_totals(const struct ls_stats *s, struct json_value *out)
 {
     int64_t rate = ls_failure_permille(s);
+    bool ok = true;
     for (int i = 0; i < LS_NSTATES; i++)
-        (void)json_push_kv_int(out, ls_state_names[i], s->rows[i]);
-    if (rate < 0)
-        ls_push_null(out, "failure_rate_permille");
-    else
-        (void)json_push_kv_int(out, "failure_rate_permille", rate);
-    (void)json_push_kv_int(out, "failure_target_permille", LS_FAIL_TARGET_PERMILLE);
-    (void)json_push_kv_int(out, "busy_s", s->busy_s);
-    (void)json_push_kv_int(out, "days_with_rows", (int64_t)s->ndays);
-    (void)json_push_kv_int(out, "busy_permille_mean_of_days", ls_mean_busy(s));
+        ok &= json_push_kv_int(out, ls_state_names[i], s->rows[i]);
+    ok &= json_push_kv_int_or_null(out, "failure_rate_permille", rate >= 0, rate);
+    ok &= json_push_kv_int(out, "failure_target_permille", LS_FAIL_TARGET_PERMILLE);
+    ok &= json_push_kv_int(out, "busy_s", s->busy_s);
+    ok &= json_push_kv_int(out, "days_with_rows", (int64_t)s->ndays);
+    return ok & json_push_kv_int(out, "busy_permille_mean_of_days", ls_mean_busy(s));
 }
 
-static void ls_days(const struct ls_stats *s, struct json_value *out)
+static bool ls_days(const struct ls_stats *s, size_t first, size_t count,
+                    struct json_value *out)
 {
+    bool ok = true;
     json_init(out);
     json_set_array(out);
-    for (size_t i = 0; i < s->ndays; i++) {
+    for (size_t i = first; i < first + count; i++) {
         struct json_value row;
         char ymd[16];
         ls_new_obj(&row);
         ls_ymd(s->days[i].day, ymd, sizeof(ymd));
-        (void)json_push_kv_str(&row, "day", ymd);
-        (void)json_push_kv_int(&row, "busy_s", s->days[i].busy_s);
-        (void)json_push_kv_int(&row, "busy_permille",
+        ok &= json_push_kv_str(&row, "day", ymd);
+        ok &= json_push_kv_int(&row, "busy_s", s->days[i].busy_s);
+        ok &= json_push_kv_int(&row, "busy_permille",
                                ls_permille(s->days[i].busy_s, LS_DAY_S));
         for (int k = 0; k < LS_NSTATES; k++)
-            (void)json_push_kv_int(&row, ls_state_names[k], s->days[i].rows[k]);
-        (void)json_push_back(out, &row);
+            ok &= json_push_kv_int(&row, ls_state_names[k], s->days[i].rows[k]);
+        ok &= json_push_back(out, &row);
         json_free(&row);
     }
+    return ok;
 }
 
-static void ls_fails(const struct ls_stats *s, struct json_value *out)
+static bool ls_fails(const struct ls_stats *s, size_t count, struct json_value *out)
 {
+    bool ok = true;
     json_init(out);
     json_set_array(out);
-    for (size_t i = 0; i < s->nfails; i++) {
+    for (size_t i = 0; i < count; i++) {
         struct json_value row;
         ls_new_obj(&row);
-        (void)json_push_kv_str(&row, "phase", s->fails[i].phase);
-        (void)json_push_kv_str(&row, "dimension", s->fails[i].dimension);
-        (void)json_push_kv_int(&row, "rows", s->fails[i].rows);
-        (void)json_push_kv_int(&row, "slot_s", s->fails[i].slot_s);
-        (void)json_push_kv_int(&row, "slot_min", (s->fails[i].slot_s + 30) / 60);
-        (void)json_push_back(out, &row);
+        ok &= json_push_kv_str(&row, "phase", s->fails[i].phase);
+        ok &= json_push_kv_str(&row, "dimension", s->fails[i].dimension);
+        ok &= json_push_kv_int(&row, "rows", s->fails[i].rows);
+        ok &= json_push_kv_int(&row, "slot_s", s->fails[i].slot_s);
+        ok &= json_push_kv_int(&row, "slot_min",
+            s->fails[i].slot_s / 60 + (s->fails[i].slot_s % 60 >= 30));
+        ok &= json_push_back(out, &row);
         json_free(&row);
     }
+    return ok;
 }
 
-static void ls_attempt_json(const struct ls_stats *s, struct json_value *out)
+static bool ls_attempt_json(const struct ls_stats *s, struct json_value *out)
 {
     struct json_value v, list, row, val;
+    bool ok = true;
     ls_new_obj(&v);
-    (void)json_push_kv_bool(&v, "readable", s->attempts_readable);
-    (void)json_push_kv_int(&v, "landed_rows", s->rows[LS_LANDED]);
-    (void)json_push_kv_int(&v, "rows_attributed", s->attributed);
-    (void)json_push_kv_int(&v, "rows_unattributed", s->unattributed);
-    if (s->attempts_readable) {
-        (void)json_push_kv_int(&v, "proof_pairs_retried", s->proof_pairs_retried);
-        (void)json_push_kv_int(&v, "proof_rows_unattributed_retried",
-                               s->proof_rows_unattributed_retried);
-    } else {
-        ls_push_null(&v, "proof_pairs_retried");
-        ls_push_null(&v, "proof_rows_unattributed_retried");
-    }
-    (void)json_push_kv_int(&v, "unattributed_seqs_omitted", s->unknown_seqs_omitted);
+    ok &= json_push_kv_bool(&v, "readable", s->attempts_readable);
+    ok &= json_push_kv_int(&v, "landed_rows", s->rows[LS_LANDED]);
+    ok &= json_push_kv_int(&v, "rows_attributed", s->attributed);
+    ok &= json_push_kv_int(&v, "rows_unattributed", s->unattributed);
+    ok &= json_push_kv_int_or_null(&v, "proof_pairs_retried", s->attempts_readable,
+                                   s->proof_pairs_retried);
+    ok &= json_push_kv_int_or_null(&v, "proof_rows_unattributed_retried",
+        s->attempts_readable, s->proof_rows_unattributed_retried);
+    ok &= json_push_kv_int(&v, "unattributed_seqs_omitted", s->unknown_seqs_omitted);
     json_init(&list);
     json_set_array(&list);
     for (size_t i = 0; i < s->nunknown_seqs; i++) {
         json_init(&val);
         json_set_int(&val, s->unknown_seqs[i]);
-        (void)json_push_back(&list, &val);
+        ok &= json_push_back(&list, &val);
         json_free(&val);
     }
-    ls_attach(&v, "unattributed_seqs", &list);
-    if (s->attempts_readable) {
-        (void)json_push_kv_int(&v, "found", s->attempts_found);
-        (void)json_push_kv_int(&v, "missing", s->attempts_missing);
-        (void)json_push_kv_int(&v, "max_per_pair", s->max_per_pair);
-    } else {
-        ls_push_null(&v, "found");
-        ls_push_null(&v, "missing");
-        ls_push_null(&v, "max_per_pair");
-    }
+    ok &= ls_attach(&v, "unattributed_seqs", &list);
+    ok &= json_push_kv_int_or_null(&v, "found", s->attempts_readable, s->attempts_found);
+    ok &= json_push_kv_int_or_null(&v, "missing", s->attempts_readable, s->attempts_missing);
+    ok &= json_push_kv_int_or_null(&v, "max_per_pair", s->attempts_readable, s->max_per_pair);
     if (s->attempts_readable) {
         /* Sorted newest first already: show rows until the next would pass
          * the byte budget; everything after it is counted, not shown. */
@@ -1647,131 +1658,120 @@ static void ls_attempt_json(const struct ls_stats *s, struct json_value *out)
             const struct ls_binding *b = &s->bindings[shown];
             size_t width;
             ls_new_obj(&row);
-            (void)json_push_kv_str(&row, "pair_prefix", b->key);
-            (void)json_push_kv_int(&row, "rows", b->rows);
-            (void)json_push_kv_int(&row, "attempts", b->attempts);
-            (void)json_push_kv_bool(&row, "ambiguous", b->ambiguous);
+            ok &= json_push_kv_str(&row, "pair_prefix", b->key);
+            ok &= json_push_kv_int(&row, "rows", b->rows);
+            ok &= json_push_kv_int(&row, "attempts", b->attempts);
+            ok &= json_push_kv_bool(&row, "ambiguous", b->ambiguous);
             if (b->newest)
-                (void)json_push_kv_str(&row, "newest", b->newest);
+                ok &= json_push_kv_str(&row, "newest", b->newest);
             else
-                ls_push_null(&row, "newest");
+                ok &= ls_push_null(&row, "newest");
             width = json_write(&row, NULL, 0) + 1;
             if (used + width > LS_BINDING_BYTES) {
                 json_free(&row);
                 break;
             }
-            (void)json_push_back(&list, &row);
+            ok &= json_push_back(&list, &row);
             json_free(&row);
             used += width;
         }
-        ls_attach(&v, "bindings", &list);
-        (void)json_push_kv_int(&v, "bindings_omitted", (int64_t)(s->nbindings - shown));
+        ok &= ls_attach(&v, "bindings", &list);
+        ok &= json_push_kv_int(&v, "bindings_omitted", (int64_t)(s->nbindings - shown));
     } else {
-        ls_push_null(&v, "bindings");
-        (void)json_push_kv_int(&v, "bindings_omitted", 0);
+        ok &= ls_push_null(&v, "bindings");
+        ok &= json_push_kv_int(&v, "bindings_omitted", 0);
     }
-    ls_attach(out, "attempts", &v);
+    return ok & ls_attach(out, "attempts", &v);
 }
 
-static void ls_failed_cpu_json(const struct ls_stats *s, struct json_value *out)
+static bool ls_failed_cpu_json(const struct ls_stats *s, struct json_value *out)
 {
     struct json_value v;
+    bool ok = true;
     ls_new_obj(&v);
-    (void)json_push_kv_str(&v, "source", "retained_mutable_phases_not_receipt_bound");
-    (void)json_push_kv_str(&v, "unit", "cpu_seconds");
-    (void)json_push_kv_str(&v, "measurement", "terminal_self_plus_reaped_children");
-    (void)json_push_kv_int(&v, "failed_rows", s->rows[LS_FAILED]);
-    (void)json_push_kv_int(&v, "sampled_rows", s->failed_observed_rows);
-    (void)json_push_kv_int(&v, "sampled_attempts", s->failed_observed_attempts);
-    (void)json_push_kv_int(&v, "unavailable_attempts", s->failed_unavailable_attempts);
-    (void)json_push_kv_int(&v, "unknown_rows", s->failed_unknown_rows);
-    (void)json_push_kv_bool(&v, "all_read_failed_rows_observed", s->failed_unknown_rows == 0);
-    (void)json_push_kv_int(&v, "overlap_with_landed_rows", s->failed_overlap_rows);
-    (void)json_push_kv_int(&v, "omitted_rows", s->failed_omitted_rows);
+    ok &= json_push_kv_str(&v, "source", "retained_mutable_phases_not_receipt_bound");
+    ok &= json_push_kv_str(&v, "unit", "cpu_seconds");
+    ok &= json_push_kv_str(&v, "measurement", "terminal_self_plus_reaped_children");
+    ok &= json_push_kv_int(&v, "failed_rows", s->rows[LS_FAILED]);
+    ok &= json_push_kv_int(&v, "sampled_rows", s->failed_observed_rows);
+    ok &= json_push_kv_int(&v, "sampled_attempts", s->failed_observed_attempts);
+    ok &= json_push_kv_int(&v, "unavailable_attempts", s->failed_unavailable_attempts);
+    ok &= json_push_kv_int(&v, "unknown_rows", s->failed_unknown_rows);
+    ok &= json_push_kv_bool(&v, "all_read_failed_rows_observed", s->failed_unknown_rows == 0);
+    ok &= json_push_kv_int(&v, "overlap_with_landed_rows", s->failed_overlap_rows);
+    ok &= json_push_kv_int(&v, "omitted_rows", s->failed_omitted_rows);
     if (s->failed_observed_attempts)
-        (void)json_push_kv_real(&v, "observed_cpu_s", (double)s->failed_cpu_ms / 1000.0);
+        ok &= json_push_kv_real(&v, "observed_cpu_s", (double)s->failed_cpu_ms / 1000.0);
     else
-        ls_push_null(&v, "observed_cpu_s");
-    ls_attach(out, "failed_proof_cpu", &v);
+        ok &= ls_push_null(&v, "observed_cpu_s");
+    return ok & ls_attach(out, "failed_proof_cpu", &v);
 }
 
-
-static void ls_extra_json(struct ls_stats *s, struct json_value *out)
+static bool ls_extra_json(struct ls_stats *s, struct json_value *out)
 {
     struct json_value v, steps;
-    if (s->nwaits)
-        qsort(s->waits, s->nwaits, sizeof(*s->waits), ls_cmp_i64);
+    bool ok = true;
     ls_new_obj(&v);
-    (void)json_push_kv_int(&v, "rows", (int64_t)s->nwaits);
-    if (s->nwaits) {
-        (void)json_push_kv_int(&v, "median_s", ls_pct(s->waits, s->nwaits, 50));
-        (void)json_push_kv_int(&v, "p90_s", ls_pct(s->waits, s->nwaits, 90));
-    } else {
-        ls_push_null(&v, "median_s");
-        ls_push_null(&v, "p90_s");
-    }
-    ls_attach(out, "queue_wait", &v);
-    ls_attempt_json(s, out);
-    ls_failed_cpu_json(s, out);
+    ok &= json_push_kv_int(&v, "rows", (int64_t)s->nwaits);
+    ok &= json_push_kv_int_or_null(&v, "median_s", s->nwaits > 0,
+                                   ls_pct(s->waits, s->nwaits, 50));
+    ok &= json_push_kv_int_or_null(&v, "p90_s", s->nwaits > 0,
+                                   ls_pct(s->waits, s->nwaits, 90));
+    ok &= ls_attach(out, "queue_wait", &v);
+    ok &= ls_attempt_json(s, out);
+    ok &= ls_failed_cpu_json(s, out);
     if (!s->attempts_readable) {
-        ls_push_null(out, "proof_steps");
-        return;
+        ok &= ls_push_null(out, "proof_steps");
+        return ok;
     }
     json_init(&steps);
     json_set_array(&steps);
     for (size_t i = 0; i < s->nsteps; i++) {
         ls_new_obj(&v);
-        (void)json_push_kv_str(&v, "step", s->steps[i].name);
-        (void)json_push_kv_int(&v, "rows", s->steps[i].rows);
-        (void)json_push_kv_real(&v, "elapsed_s", (double)s->steps[i].elapsed_ms / 1000.0);
+        ok &= json_push_kv_str(&v, "step", s->steps[i].name);
+        ok &= json_push_kv_int(&v, "rows", s->steps[i].rows);
+        ok &= json_push_kv_real(&v, "elapsed_s", (double)s->steps[i].elapsed_ms / 1000.0);
         if (s->steps[i].cpu_known)
-            (void)json_push_kv_real(&v, "cpu_s", (double)s->steps[i].cpu_us / 1000000.0);
+            ok &= json_push_kv_real(&v, "cpu_s", (double)s->steps[i].cpu_us / 1000000.0);
         else
-            ls_push_null(&v, "cpu_s");
-        (void)json_push_back(&steps, &v);
+            ok &= ls_push_null(&v, "cpu_s");
+        ok &= json_push_back(&steps, &v);
         json_free(&v);
     }
-    ls_attach(out, "proof_steps", &steps);
+    return ok & ls_attach(out, "proof_steps", &steps);
 }
 
-static void ls_groups_json(const struct ls_stats *s, struct json_value *out)
+static bool ls_groups_json(const struct ls_stats *s, struct json_value *out)
 {
     struct json_value v;
+    bool ok = true;
     ls_new_obj(&v);
-    (void)json_push_kv_int(&v, "proofs", s->train_proofs);
-    (void)json_push_kv_int(&v, "rows", s->rows[LS_LANDED]);
-    (void)json_push_kv_int(&v, "rows_unattributed",
+    ok &= json_push_kv_int(&v, "proofs", s->train_proofs);
+    ok &= json_push_kv_int(&v, "rows", s->rows[LS_LANDED]);
+    ok &= json_push_kv_int(&v, "rows_unattributed",
                            s->unidentified_rows + s->train_unattributed);
-    (void)json_push_kv_int(&v, "measured_proofs", s->train_measured);
-    (void)json_push_kv_int(&v, "membership_unknown_proofs", s->train_unknown);
-    if (s->train_measured) {
-        (void)json_push_kv_int(&v, "median_rows_per_proof", s->train_median);
-        (void)json_push_kv_int(&v, "max_rows_per_proof", s->train_max);
-    } else {
-        ls_push_null(&v, "median_rows_per_proof");
-        ls_push_null(&v, "max_rows_per_proof");
-    }
-    ls_attach(out, "trains", &v);
+    ok &= json_push_kv_int(&v, "measured_proofs", s->train_measured);
+    ok &= json_push_kv_int(&v, "membership_unknown_proofs", s->train_unknown);
+    ok &= json_push_kv_int_or_null(&v, "median_rows_per_proof", s->train_measured > 0,
+                                   s->train_median);
+    ok &= json_push_kv_int_or_null(&v, "max_rows_per_proof", s->train_measured > 0,
+                                   s->train_max);
+    ok &= ls_attach(out, "trains", &v);
     ls_new_obj(&v);
-    (void)json_push_kv_int(&v, "distinct", s->notes_distinct);
-    (void)json_push_kv_int(&v, "repeated", s->notes_repeated);
-    (void)json_push_kv_int(&v, "rows_in_repeated", s->notes_repeated_rows);
-    ls_attach(out, "notes", &v);
+    ok &= json_push_kv_int(&v, "distinct", s->notes_distinct);
+    ok &= json_push_kv_int(&v, "repeated", s->notes_repeated);
+    ok &= json_push_kv_int(&v, "rows_in_repeated", s->notes_repeated_rows);
+    ok &= ls_attach(out, "notes", &v);
     ls_new_obj(&v);
-    (void)json_push_kv_int(&v, "notes", s->notes_named);
-    (void)json_push_kv_int(&v, "landed_first", s->notes_first_pass);
-    if (s->notes_named)
-        (void)json_push_kv_int(&v, "permille", s->notes_first_pass * 1000 / s->notes_named);
-    else
-        ls_push_null(&v, "permille");
-    (void)json_push_kv_int(&v, "unlanded", s->notes_unlanded);
-    (void)json_push_kv_int(&v, "lead_rows", (int64_t)s->nleads);
-    if (s->nleads) {
-        (void)json_push_kv_int(&v, "lead_median_s", ls_pct(s->leads, s->nleads, 50));
-    } else {
-        ls_push_null(&v, "lead_median_s");
-    }
-    ls_attach(out, "first_pass", &v);
+    ok &= json_push_kv_int(&v, "notes", s->notes_named);
+    ok &= json_push_kv_int(&v, "landed_first", s->notes_first_pass);
+    ok &= json_push_kv_int_or_null(&v, "permille", s->notes_named > 0,
+        s->notes_named ? ls_permille(s->notes_first_pass, s->notes_named) : 0);
+    ok &= json_push_kv_int(&v, "unlanded", s->notes_unlanded);
+    ok &= json_push_kv_int(&v, "lead_rows", (int64_t)s->nleads);
+    ok &= json_push_kv_int_or_null(&v, "lead_median_s", s->nleads > 0,
+                                   ls_pct(s->leads, s->nleads, 50));
+    return ok & ls_attach(out, "first_pass", &v);
 }
 
 static bool ls_covered(const struct ls_stats *s, const struct ls_src *src)
@@ -1780,26 +1780,34 @@ static bool ls_covered(const struct ls_stats *s, const struct ls_src *src)
            (!src->capped || (s->oldest_end > 0 && s->oldest_end < s->window_start));
 }
 
-static void ls_source(const struct ls_stats *s, const struct ls_src *src,
+static bool ls_source(const struct ls_stats *s, const struct ls_src *src,
                       const char *path, struct json_value *out)
 {
-    (void)json_push_kv_str(out, "path", path);
-    (void)json_push_kv_int(out, "bytes_total", src->bytes_total);
-    (void)json_push_kv_int(out, "bytes_read", src->bytes_read);
-    (void)json_push_kv_int(out, "bytes_max", LS_BYTES_MAX);
-    (void)json_push_kv_bool(out, "capped", src->capped);
-    (void)json_push_kv_bool(out, "rows_capped", src->rows_capped);
-    (void)json_push_kv_bool(out, "window_covered", ls_covered(s, src));
-    (void)json_push_kv_int(out, "rows_read", s->read_rows);
-    (void)json_push_kv_int(out, "rows_skipped", s->skipped);
-    (void)json_push_kv_int(out, "lines_oversized", s->oversized);
-    (void)json_push_kv_int(out, "days_dropped_rows", s->day_overflow);
-    (void)json_push_kv_int(out, "failure_groups_dropped_rows", s->fail_overflow);
+    return json_push_kv_str(out, "path", path) &&
+        json_push_kv_int(out, "bytes_total", src->bytes_total) &&
+        json_push_kv_int(out, "bytes_read", src->bytes_read) &&
+        json_push_kv_int(out, "bytes_max", LS_BYTES_MAX) &&
+        json_push_kv_bool(out, "capped", src->capped) &&
+        json_push_kv_bool(out, "rows_capped", src->rows_capped) &&
+        json_push_kv_bool(out, "window_covered", ls_covered(s, src)) &&
+        json_push_kv_int(out, "rows_read", s->read_rows) &&
+        json_push_kv_int(out, "rows_skipped", s->skipped) &&
+        json_push_kv_int(out, "lines_oversized", s->oversized) &&
+        json_push_kv_int(out, "days_dropped_rows", s->day_overflow) &&
+        json_push_kv_int(out, "failure_groups_dropped_rows", s->fail_overflow);
 }
 
 struct ls_buf {
     char *out;
     size_t cap, n;
+    bool truncated;
+};
+
+enum ls_screen_mode { LS_SCREEN_FULL, LS_SCREEN_SUMMARY, LS_SCREEN_NONE };
+
+struct ls_view {
+    size_t day_first, ndays, nfails;
+    enum ls_screen_mode screen;
 };
 
 static void ls_put(struct ls_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -1808,11 +1816,22 @@ static void ls_put(struct ls_buf *b, const char *fmt, ...)
 {
     va_list ap;
     int w;
+    if (b->cap == 0) {
+        b->truncated = true;
+        return;
+    }
+    size_t left = b->cap - b->n;
     va_start(ap, fmt);
-    w = vsnprintf(b->out + b->n, b->cap - b->n, fmt, ap);
+    w = vsnprintf(b->out + b->n, left, fmt, ap);
     va_end(ap);
-    if (w > 0)
-        b->n = (size_t)w < b->cap - b->n ? b->n + (size_t)w : b->cap - 1;
+    if (w < 0) {
+        b->truncated = true;
+    } else if ((size_t)w >= left) {
+        b->n = b->cap - 1;
+        b->truncated = true;
+    } else {
+        b->n += (size_t)w;
+    }
 }
 
 static void ls_screen_head(struct ls_buf *b, const struct ls_stats *s,
@@ -1879,7 +1898,7 @@ static void ls_screen_extra(struct ls_buf *b, const struct ls_stats *s)
            (long long)s->notes_named);
     if (s->notes_named)
         ls_put(b, " (%lld permille), unlanded %lld",
-               (long long)(s->notes_first_pass * 1000 / s->notes_named),
+               (long long)(ls_permille(s->notes_first_pass, s->notes_named)),
                (long long)s->notes_unlanded);
     if (s->nleads)
         ls_put(b, "; lead to main median %lld s over %lld notes",
@@ -1919,73 +1938,104 @@ static void ls_screen_matrix(struct ls_buf *b, const struct ls_stats *s)
 }
 
 /* The short human screen, written to out (cap bytes, always terminated). */
-static void ls_screen(const struct ls_stats *s, const struct ls_src *src,
-                      int64_t hours, int64_t med, int64_t p90, char *out,
-                      size_t cap)
+static bool ls_screen(const struct ls_stats *s, const struct ls_src *src,
+                      int64_t hours, int64_t med, int64_t p90,
+                      const struct ls_view *view, char *out, size_t cap)
 {
-    struct ls_buf b = {out, cap, 0};
+    struct ls_buf b = {out, cap, 0, false};
+    if (cap == 0)
+        return true;
     out[0] = '\0';
     ls_screen_head(&b, s, hours, med, p90);
-    for (size_t i = 0; i < s->ndays; i++) {
-        char ymd[16];
-        int64_t pm = ls_permille(s->days[i].busy_s, LS_DAY_S);
-        ls_ymd(s->days[i].day, ymd, sizeof(ymd));
-        ls_put(&b, "slot %s: %lld.%lld%% busy\n", ymd, (long long)(pm / 10),
-               (long long)(pm % 10));
+    if (view->screen == LS_SCREEN_SUMMARY) {
+        ls_put(&b, "day/failure screen detail omitted to fit response budget\n");
+    } else {
+        for (size_t i = view->day_first; i < view->day_first + view->ndays; i++) {
+            char ymd[16];
+            int64_t pm = ls_permille(s->days[i].busy_s, LS_DAY_S);
+            ls_ymd(s->days[i].day, ymd, sizeof(ymd));
+            ls_put(&b, "slot %s: %lld.%lld%% busy\n", ymd, (long long)(pm / 10),
+                   (long long)(pm % 10));
+        }
+        for (size_t i = 0; i < view->nfails; i++)
+            ls_put(&b, "failed %s/%s: %lld row(s), %lld slot min\n",
+                   s->fails[i].phase[0] ? s->fails[i].phase : "-",
+                   s->fails[i].dimension[0] ? s->fails[i].dimension : "-",
+                   (long long)s->fails[i].rows,
+                   (long long)(s->fails[i].slot_s / 60 +
+                               (s->fails[i].slot_s % 60 >= 30)));
     }
-    for (size_t i = 0; i < s->nfails; i++)
-        ls_put(&b, "failed %s/%s: %lld row(s), %lld slot min\n",
-               s->fails[i].phase[0] ? s->fails[i].phase : "-",
-               s->fails[i].dimension[0] ? s->fails[i].dimension : "-",
-               (long long)s->fails[i].rows,
-               (long long)((s->fails[i].slot_s + 30) / 60));
     if (src->capped || src->rows_capped)
         ls_put(&b, "capped: read the last %lld of %lld bytes%s\n",
                (long long)src->bytes_read, (long long)src->bytes_total,
                ls_covered(s, src) ? "" : "; the window is only partly covered");
     ls_screen_extra(&b, s);
     ls_screen_matrix(&b, s);
+    return b.truncated;
 }
 
-static void ls_report(struct ls_stats *s, const struct ls_src *src,
-                      const char *path, int64_t hours, int64_t now,
-                      struct zcl_command_reply *reply)
+static void ls_sort_report(struct ls_stats *s)
 {
-    struct json_value totals, days, fails, landed, source;
-    int64_t med, p90;
-    char screen[8192];
     qsort(s->days, s->ndays, sizeof(s->days[0]), ls_cmp_day);
     qsort(s->fails, s->nfails, sizeof(s->fails[0]), ls_cmp_fail);
     if (s->nlanded)
         qsort(s->landed_s, s->nlanded, sizeof(*s->landed_s), ls_cmp_i64);
+    if (s->nwaits)
+        qsort(s->waits, s->nwaits, sizeof(*s->waits), ls_cmp_i64);
     if (s->attempts_readable && s->nbindings)
         qsort(s->bindings, s->nbindings, sizeof(*s->bindings), ls_cmp_binding);
+}
+
+static bool ls_render(struct ls_stats *s, const struct ls_src *src,
+                      const char *path, int64_t hours, int64_t now,
+                      const struct ls_view *view, struct zcl_command_reply *reply)
+{
+    struct json_value totals, days, fails, landed, source;
+    int64_t med, p90;
+    char screen[8192];
+    bool screen_truncated, ok = true;
+    json_set_object(&reply->data);
     med = ls_pct(s->landed_s, s->nlanded, 50);
     p90 = ls_pct(s->landed_s, s->nlanded, 90);
     ls_new_obj(&totals);
     ls_new_obj(&landed);
     ls_new_obj(&source);
-    ls_totals(s, &totals);
-    ls_days(s, &days);
-    ls_fails(s, &fails);
-    (void)json_push_kv_int(&landed, "n", (int64_t)s->nlanded);
-    (void)json_push_kv_int(&landed, "median_s", med);
-    (void)json_push_kv_int(&landed, "p90_s", p90);
-    ls_source(s, src, path, &source);
-    ls_extra_json(s, &reply->data);
-    ls_groups_json(s, &reply->data);
-    ls_matrix_json(s, now, &reply->data);
-    ls_screen(s, src, hours, med, p90, screen, sizeof(screen));
-    (void)json_push_kv_int(&reply->data, "hours", hours);
-    (void)json_push_kv_int(&reply->data, "window_s", hours * 3600);
-    (void)json_push_kv_int(&reply->data, "now", now);
-    ls_attach(&reply->data, "source", &source);
-    ls_attach(&reply->data, "totals", &totals);
-    ls_attach(&reply->data, "days", &days);
-    ls_attach(&reply->data, "failures_by", &fails);
-    ls_attach(&reply->data, "landed_duration", &landed);
-    (void)json_push_kv_str(&reply->data, "screen", screen);
+    ok &= ls_totals(s, &totals);
+    ok &= ls_days(s, view->day_first, view->ndays, &days);
+    ok &= ls_fails(s, view->nfails, &fails);
+    ok &= json_push_kv_int(&landed, "n", (int64_t)s->nlanded);
+    ok &= json_push_kv_int(&landed, "median_s", med);
+    ok &= json_push_kv_int(&landed, "p90_s", p90);
+    ok &= ls_source(s, src, path, &source);
+    ok &= ls_extra_json(s, &reply->data);
+    ok &= ls_groups_json(s, &reply->data);
+    ok &= ls_matrix_json(s, now, &reply->data);
+    if (view->screen == LS_SCREEN_NONE) {
+        screen[0] = '\0';
+        screen_truncated = true;
+    } else {
+        screen_truncated = view->screen != LS_SCREEN_FULL;
+        screen_truncated |= ls_screen(s, src, hours, med, p90, view,
+                                      screen, sizeof(screen));
+    }
+    ok &= json_push_kv_int(&reply->data, "hours", hours);
+    ok &= json_push_kv_int(&reply->data, "window_s", hours * 3600);
+    ok &= json_push_kv_int(&reply->data, "now", now);
+    ok &= ls_attach(&reply->data, "source", &source);
+    ok &= ls_attach(&reply->data, "totals", &totals);
+    ok &= ls_attach(&reply->data, "days", &days);
+    ok &= ls_attach(&reply->data, "failures_by", &fails);
+    ok &= ls_attach(&reply->data, "landed_duration", &landed);
+    ok &= json_push_kv_str(&reply->data, "screen", screen);
+    ok &= json_push_kv_bool(&reply->data, "truncated",
+        screen_truncated || view->ndays < s->ndays || view->nfails < s->nfails);
+    ok &= json_push_kv_int(&reply->data, "days_omitted",
+                           (int64_t)(s->ndays - view->ndays));
+    ok &= json_push_kv_int(&reply->data, "failures_omitted",
+                           (int64_t)(s->nfails - view->nfails));
+    ok &= json_push_kv_bool(&reply->data, "screen_truncated", screen_truncated);
     reply->status = ZCL_COMMAND_STATUS_PASSED;
+    return ok;
 }
 
 /* A refused request: code names the class, stage where it was refused. */
@@ -1997,20 +2047,59 @@ static void ls_refuse(struct zcl_command_reply *reply, int exit_code,
                            stage, false, false, msg, evidence);
 }
 
-static void ls_check_report_budget(const struct zcl_command_request *request,
-                                   struct zcl_command_reply *reply)
+static size_t ls_report_budget(const struct zcl_command_request *request)
 {
     size_t budget = request && request->spec && request->spec->budget_bytes > 0
         ? (size_t)request->spec->budget_bytes : SIZE_MAX;
+    if (request && request->budget_bytes > 0 && request->budget_bytes < budget)
+        budget = request->budget_bytes;
     if (request && request->success_data_budget_provided &&
         request->success_data_budget < budget)
         budget = request->success_data_budget;
-    if (json_write(&reply->data, NULL, 0) > budget) {
-        json_set_object(&reply->data);
-        ls_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "BUDGET_TOO_SMALL", "report",
-                  "the serialized land stats exceed the reply budget; try fewer hours",
-                  "dev.land.stats");
+    return budget;
+}
+
+static bool ls_view_shrink(const struct ls_stats *s, struct ls_view *view)
+{
+    if (view->screen == LS_SCREEN_FULL) { view->screen = LS_SCREEN_SUMMARY; return true; }
+    size_t keep = view->screen == LS_SCREEN_SUMMARY;
+    if (view->ndays > keep && view->ndays >= view->nfails) {
+        view->ndays--;
+        view->day_first = s->ndays - view->ndays;
+        return true;
     }
+    if (view->nfails > keep) {
+        view->nfails--;
+        return true;
+    }
+    if (view->screen == LS_SCREEN_SUMMARY) { view->screen = LS_SCREEN_NONE; return true; }
+    return false;
+}
+
+static void ls_fit_report(const struct zcl_command_request *request,
+                          struct ls_stats *s, const struct ls_src *src,
+                          const char *path, int64_t hours, int64_t now,
+                          struct zcl_command_reply *reply)
+{
+    struct ls_view view = {0, s->ndays, s->nfails, LS_SCREEN_FULL};
+    size_t budget = ls_report_budget(request);
+    ls_sort_report(s);
+    for (;;) {
+        if (!ls_render(s, src, path, hours, now, &view, reply)) {
+            json_set_object(&reply->data);
+            ls_refuse(reply, ZCL_COMMAND_EXIT_INTERNAL, "OUT_OF_MEMORY", "render",
+                      "cannot allocate the land stats report", "dev.land.stats");
+            return;
+        }
+        if (json_write(&reply->data, NULL, 0) <= budget)
+            return;
+        if (!ls_view_shrink(s, &view))
+            break;
+    }
+    json_set_object(&reply->data);
+    ls_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "BUDGET_TOO_SMALL", "report",
+              "the fixed land stats summary exceeds the reply budget",
+              "dev.land.stats");
 }
 
 static void ls_invalid(struct zcl_command_reply *reply, const char *msg,
@@ -2038,10 +2127,15 @@ static bool ls_path(const struct json_value *in, const char *key, const char *su
 {
     const struct json_value *v = in ? json_get(in, key) : NULL;
     char root[512];
-    if (v && v->type == JSON_STR && json_get_str(v) && json_get_str(v)[0])
-        return snprintf(out, cap, "%s", json_get_str(v)) < (int)cap;
-    return platform_state_root(root, sizeof(root)) &&
-           snprintf(out, cap, "%s/%s", root, suffix) < (int)cap;
+    int n;
+    if (v && v->type == JSON_STR && json_get_str(v) && json_get_str(v)[0]) {
+        n = snprintf(out, cap, "%s", json_get_str(v));
+    } else {
+        if (!platform_state_root(root, sizeof(root)))
+            return false;
+        n = snprintf(out, cap, "%s/%s", root, suffix);
+    }
+    return n > 0 && (size_t)n < cap;
 }
 
 /* r2gate writes its custody beside the dev state root (.../z23/r2gate-v2,
@@ -2051,15 +2145,19 @@ static bool ls_r2gate_path(const struct json_value *in, char *out, size_t cap)
     const struct json_value *v = in ? json_get(in, "r2gate") : NULL;
     char root[512];
     char *slash;
-    if (v && v->type == JSON_STR && json_get_str(v) && json_get_str(v)[0])
-        return snprintf(out, cap, "%s", json_get_str(v)) < (int)cap;
-    if (!platform_state_root(root, sizeof(root)))
-        return false;
-    slash = strrchr(root, '/');
-    if (!slash || slash == root)
-        return false;
-    *slash = '\0';
-    return snprintf(out, cap, "%s/r2gate-v2", root) < (int)cap;
+    int n;
+    if (v && v->type == JSON_STR && json_get_str(v) && json_get_str(v)[0]) {
+        n = snprintf(out, cap, "%s", json_get_str(v));
+    } else {
+        if (!platform_state_root(root, sizeof(root)))
+            return false;
+        slash = strrchr(root, '/');
+        if (!slash || slash == root)
+            return false;
+        *slash = '\0';
+        n = snprintf(out, cap, "%s/r2gate-v2", root);
+    }
+    return n > 0 && (size_t)n < cap;
 }
 
 /* The three row-indexed tables, each one frame block: zeroed, and collected
@@ -2137,8 +2235,7 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
             ls_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "ATTEMPT_UNREADABLE", "read",
                       "an attempt's phases cannot be read", attempts);
         else {
-            ls_report(s, &src, path, hours, now, reply);
-            ls_check_report_budget(request, reply);
+            ls_fit_report(request, s, &src, path, hours, now, reply);
         }
     }
 }
