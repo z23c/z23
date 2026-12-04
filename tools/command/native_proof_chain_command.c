@@ -542,8 +542,9 @@ static bool pcw_rung2_check_merkle(struct pcw_walk *w, struct pcw_rung *r,
     if (iv && iv->type == JSON_INT)
         index = json_get_int(iv);
     if (index < 0) {
-        pcw_set(r, PCW_FAILED, "`merkle_index` is negative (%lld)",
-                (long long)index);
+        pcw_set(r, PCW_FAILED,
+                "`merkle_index` is %lld; a transaction's position in a block "
+                "counts from 0", (long long)index);
         return false;
     }
     pcw_field_int(r, "merkle_index", index);
@@ -553,8 +554,8 @@ static bool pcw_rung2_check_merkle(struct pcw_walk *w, struct pcw_rung *r,
     const char *branch_hex = json_get_str(json_get(input, "merkle_branch"));
     if (!pcw_parse_branch(branch_hex, sib, &branch_len)) {
         pcw_set(r, PCW_FAILED,
-                "`merkle_branch` must be a multiple of 32 bytes of hex "
-                "(at most %d siblings)", PCW_MAX_BRANCH);
+                "`merkle_branch` must be whole 32-byte siblings as hex (64 "
+                "characters each, at most %d)", PCW_MAX_BRANCH);
         return false;
     }
     pcw_field_int(r, "branch_len", (int64_t)branch_len);
@@ -608,8 +609,8 @@ static void pcw_rung2_tx_inclusion(struct pcw_walk *w,
     }
     if (dec == PCW_TX_DECODE_BAD_HEX) {
         pcw_set(r, PCW_FAILED,
-                "`tx` is not even-length hex within the %d-byte cap",
-                PCW_TX_MAX);
+                "`tx` is not valid hex: hex digits only, an even count of "
+                "them, and at most %d bytes", PCW_TX_MAX);
         return;
     }
     if (dec != PCW_TX_DECODE_OK) {
@@ -623,8 +624,8 @@ static void pcw_rung2_tx_inclusion(struct pcw_walk *w,
 
     if (!w->have_header) {
         pcw_set(r, PCW_NOT_CHECKED,
-                "the block header did not decode at rung 1, so there is no "
-                "merkle root to check inclusion against");
+                "no usable block header (none was supplied, or rung 1 could "
+                "not decode it), so there is no merkle root to check against");
         return;
     }
     pcw_field_uint256(r, "merkle_root", &w->header.hashMerkleRoot);
@@ -762,7 +763,7 @@ static void pcw_rung5_record_proof(struct pcw_walk *w,
     pcw_field_str(r, "root_source",
                   w->root_from_chain
                       ? "on-chain anchored digest (confirmed at rung 4)"
-                      : "supplied --root, NOT confirmed against the "
+                      : "supplied `root`, NOT confirmed against the "
                         "on-chain anchor (see rung 4)");
 
     if (!w->have_doc) {
@@ -795,8 +796,8 @@ static void pcw_rung5_record_proof(struct pcw_walk *w,
     size_t wire_len = pcw_unhex(proof_hex, wire, sizeof(wire));
     if (wire_len == 0) {
         pcw_set(r, PCW_FAILED,
-                "`proof` is not even-length hex within the %d-byte "
-                "zid_proof cap", (int)ZID_PROOF_WIRE_MAX);
+                "`proof` is not valid hex: hex digits only, an even count "
+                "of them, and at most %d bytes", (int)ZID_PROOF_WIRE_MAX);
         return;
     }
     /* Pre-reads for a precise detail ONLY — zid_proof_decode below is the
@@ -915,24 +916,50 @@ static bool pcw_open_identity_db(const char *datadir, sqlite3 **db_out,
         return true;
     case ZCL_NODE_DB_RO_NO_DATADIR:
     case ZCL_NODE_DB_RO_PATH_TOO_LONG:
-        (void)snprintf(why, why_size, "the datadir path is missing or "
-                                      "too long");
+        (void)snprintf(why, why_size,
+                       "the `datadir` value is empty or too long");
         return false;
     case ZCL_NODE_DB_RO_ABSENT:
         (void)snprintf(why, why_size,
-                       "there is no node.db under the given `datadir` — "
-                       "rung 7 reads the identity projection a node folded; "
-                       "check the path, or boot the node once");
+                       "there is no node.db under `datadir`, so there was "
+                       "nothing to read here: this rung needs the database "
+                       "a node builds while it syncs. Check the path, or "
+                       "start the node once so it creates node.db");
+        return false;
+    case ZCL_NODE_DB_RO_UNRECOVERED_LOG:
+        (void)snprintf(why, why_size,
+                       "node.db under `datadir` has a node.db-wal with no "
+                       "node.db-shm beside it, so it was not read: reading "
+                       "the log would create a file in your datadir. Copy "
+                       "node.db-shm alongside, or let the owning node "
+                       "recover the log once");
         return false;
     case ZCL_NODE_DB_RO_UNREADABLE:
     default:
         (void)snprintf(why, why_size,
-                       "node.db exists under the given `datadir` but would "
-                       "not open read-only, so the identity projection was "
-                       "NOT consulted — check permissions; this is not the "
-                       "same as the key being unanchored");
+                       "node.db exists under `datadir` but could not be "
+                       "opened read-only, so this rung read nothing. Check "
+                       "that it is an intact SQLite database you can read; "
+                       "this says nothing about whether the key is anchored");
         return false;
     }
+}
+
+/* The anchor row's facts, published before the verdict so that a failing
+ * rung shows the height, txid and status it read. */
+static void pcw_rung7_show_anchor(struct pcw_rung *r,
+                                  const struct zid_identity *row)
+{
+    pcw_field_int(r, "anchor_height", (int64_t)row->anchor_height);
+    pcw_field_hash(r, "anchor_txid", row->anchor_txid, 32);
+    pcw_field_str(r, "anchor_status", row->status);
+    pcw_field_str(r, "anchor_source", row->source);
+    if (row->name[0])
+        pcw_field_str(r, "anchor_name", row->name);
+    if (row->owner_address[0])
+        pcw_field_str(r, "anchor_owner_address", row->owner_address);
+    if (row->has_successor)
+        pcw_field_hash(r, "successor", row->successor_pubkey, 32);
 }
 
 /* Rung 7 is the ONE rung that cannot be answered from caller-supplied
@@ -940,12 +967,12 @@ static bool pcw_open_identity_db(const char *datadir, sqlite3 **db_out,
  * question only a folded chain can answer, and a document cannot carry
  * its own answer to it — a self-asserted anchor is worth nothing.
  *
- * So it is EXPLICITLY opt-in on `datadir`, and only on `datadir` supplied
- * as an input key: it deliberately does NOT fall back to the CLI's global
- * --datadir the way zcode.release.verify does, because node-freeness is
- * this command's headline property and a chain read must be something the
- * caller asked for, never something that happened to be configured. With
- * no `datadir` the rung stays not_checked and says exactly what to pass.
+ * So it is EXPLICITLY opt-in on `datadir` supplied as an input key (a
+ * `--datadir=<dir>` typed on THIS command line arrives as that key; the
+ * CLI-bound default does not, unlike zcode.release.verify), because
+ * node-freeness is this command's headline property and a chain read must
+ * be something the caller asked for. With no `datadir` the rung stays
+ * not_checked and says exactly what to pass.
  *
  * NEVER infer this rung from rungs 1-6: a valid signature proves the
  * document came from that key, not that the key is anchored on-chain or
@@ -985,10 +1012,10 @@ static void pcw_rung7_identity_anchor(struct pcw_walk *w,
     const char *datadir = pcw_input_str(input, "datadir");
     if (!datadir) {
         pcw_set(r, PCW_NOT_CHECKED,
-                "no `datadir` supplied — this rung is the one that needs a "
-                "folded chain (the zid_identities projection); pass "
-                "--datadir=<node datadir> to have your OWN node say whether "
-                "this key is anchored and still active");
+                "no `datadir` supplied. This rung needs the database of a "
+                "node that has synced: add \"datadir\":\"<dir>\" to --input "
+                "JSON and this walk reads it to say "
+                "whether the key is anchored and still active");
         return;
     }
 
@@ -1007,23 +1034,14 @@ static void pcw_rung7_identity_anchor(struct pcw_walk *w,
 
     if (!found) {
         pcw_set(r, PCW_FAILED,
-                "this master key has no anchor row in the identity "
-                "projection the node at the given datadir has folded — you "
-                "would be trusting the key on the publisher's word alone "
-                "(a node behind the anchor height reads the same way)");
+                "this master key has no anchor row in the database of the "
+                "node at `datadir`, so for now you would be trusting the "
+                "key on the publisher's word alone (a node behind the "
+                "anchor height reads the same way)");
         return;
     }
 
-    pcw_field_int(r, "anchor_height", (int64_t)row.anchor_height);
-    pcw_field_hash(r, "anchor_txid", row.anchor_txid, 32);
-    pcw_field_str(r, "anchor_status", row.status);
-    pcw_field_str(r, "anchor_source", row.source);
-    if (row.name[0])
-        pcw_field_str(r, "anchor_name", row.name);
-    if (row.owner_address[0])
-        pcw_field_str(r, "anchor_owner_address", row.owner_address);
-    if (row.has_successor)
-        pcw_field_hash(r, "successor", row.successor_pubkey, 32);
+    pcw_rung7_show_anchor(r, &row);
 
     if (strcmp(row.status, ZID_IDENTITY_STATUS_REVOKED) == 0) {
         pcw_set(r, PCW_FAILED,
@@ -1069,6 +1087,16 @@ static bool pcw_snapshot_same(const struct platform_positioned_file_snapshot *a,
            a->changed_nanoseconds == b->changed_nanoseconds;
 }
 
+/* `text`'s first `n` bytes with trailing whitespace removed: the length
+ * that remains. */
+static int64_t pcw_trim_trailing_ws(char *text, int64_t n)
+{
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' ||
+                     text[n - 1] == ' ' || text[n - 1] == '\t'))
+        n--;
+    return n;
+}
+
 /* Read `doc_file` into `file_hex` (capacity `cap`), trimming trailing
  * whitespace and NUL-terminating. Fills why/why_size and returns false on
  * any failure. */
@@ -1081,14 +1109,17 @@ static bool pcw_read_doc_file(const char *doc_file, char *file_hex, size_t cap,
     bool opened = platform_positioned_file_open(&file, doc_file) &&
                   platform_positioned_file_snapshot(&file, &snapshot);
     if (!opened) {
-        (void)snprintf(why, why_size, "cannot open doc_file: %s",
+        (void)snprintf(why, why_size, "cannot open the `doc_file` path: %s",
                        strerror(errno));
         return false;
     }
     if (snapshot.size == 0 || snapshot.size >= cap) {
         platform_positioned_file_close(&file);
         (void)snprintf(why, why_size,
-                       "doc_file is empty or exceeds the bounded document size");
+                       "`doc_file` is %s: it should hold one zid document "
+                       "of at most %d bytes, as hex",
+                       snapshot.size == 0 ? "empty" : "too large",
+                       (int)ZID_DOC_MAX);
         return false;
     }
     int64_t n = platform_positioned_file_read(
@@ -1099,12 +1130,12 @@ static bool pcw_read_doc_file(const char *doc_file, char *file_hex, size_t cap,
     platform_positioned_file_close(&file);
     if (!stable || (n >= 0 && (uint64_t)n != snapshot.size)) n = -1;
     if (n <= 0) {
-        (void)snprintf(why, why_size, "doc_file is empty or unreadable");
+        (void)snprintf(why, why_size,
+                       "`doc_file` could not be read in full, or it changed "
+                       "while being read; let it settle and try again");
         return false;
     }
-    while (n > 0 && (file_hex[n - 1] == '\n' || file_hex[n - 1] == '\r' ||
-                     file_hex[n - 1] == ' ' || file_hex[n - 1] == '\t'))
-        n--;
+    n = pcw_trim_trailing_ws(file_hex, n);
     file_hex[n] = '\0';
     return true;
 }
@@ -1121,9 +1152,10 @@ static const char *pcw_doc_hex_source(const struct json_value *input,
         return doc_hex;
     if (!doc_file) {
         (void)snprintf(why, why_size,
-                       "give --doc=<hex> (a zid document, e.g. from "
-                       "`zcode release sign`) or --doc_file=<path to a "
-                       "saved .zid>");
+                       "no document to walk. Give one as `doc` (hex, e.g. "
+                       "from `zcode release sign`) or `doc_file` (a saved "
+                       ".zid path), in --input or as --doc=<hex> / "
+                       "--doc_file=<path>");
         return NULL;
     }
     return pcw_read_doc_file(doc_file, file_hex, ZID_DOC_MAX * 2 + 2, why,
@@ -1145,8 +1177,9 @@ static bool pcw_load_doc(const struct json_value *input, struct pcw_walk *w,
     size_t len = pcw_unhex(doc_hex, w->doc_wire, sizeof(w->doc_wire));
     if (len == 0) {
         (void)snprintf(why, why_size,
-                       "the document must be even-length hex, at most %d "
-                       "bytes", (int)ZID_DOC_MAX);
+                       "the document must be valid hex (hex digits only, an "
+                       "even count of them), at most %d bytes",
+                       (int)ZID_DOC_MAX);
         return false;
     }
     if (!zid_doc_decode(&w->doc, w->doc_wire, len)) {

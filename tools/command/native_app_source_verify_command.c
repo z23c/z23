@@ -43,7 +43,7 @@ void zcl_native_handle_app_source_verify(const struct zcl_command_request *reque
     if (!reply) return;
     if (!request || !asv_inputs(request->input)) {
         zcl_package_copy_fail(reply, "BAD_INPUT", false,
-            "Provide exactly app, artifact_dir, projection_sha3 and image_file as strings.",
+            "In --input JSON, provide exactly app, artifact_dir, projection_sha3 and image_file as non-empty strings.",
             "app.source.verify");
         return;
     }
@@ -57,7 +57,7 @@ void zcl_native_handle_app_source_verify(const struct zcl_command_request *reque
     if (!ok) zcl_package_copy_fail(reply, "SOURCE_ARTIFACT_INVALID", false, why, "app.source.verify");
     else if (strcmp(source.app, zcl_package_copy_str(in, "app")))
         zcl_package_copy_fail(reply, "APP_MISMATCH", false,
-            "The pinned source artifacts name a different app.", "app.source.verify");
+            "The pinned source artifacts name a different app. Check app and artifact_dir in --input JSON.", "app.source.verify");
     else if (!asv_result(&reply->data, &source)) {
         json_free(&reply->data); json_set_object(&reply->data);
         zcl_package_copy_fail(reply, "OUT_OF_MEMORY", false,

@@ -35,7 +35,7 @@ static struct zcl_result ncr_str_array(const struct json_value *input,
     *n = 0;
     if (!v) return ZCL_OK;
     if (v->type != JSON_ARR || v->num_children > cap)
-        return ZCL_ERR(-1, "confined-input: %s must be a bounded array of strings", key);
+        return ZCL_ERR(-1, "confined-input: %s must be a JSON array of at most %zu strings", key, cap);
     for (size_t i = 0; i < v->num_children; ++i) {
         if (v->children[i].type != JSON_STR)
             return ZCL_ERR(-1, "confined-input: %s entries must be strings", key);
@@ -88,7 +88,7 @@ static struct zcl_result ncr_identity(const struct json_value *input,
         return ZCL_ERR(-1, "confined-input: datadir, program and exact lowercase package_root, receipt_id, artifact_sha3 are required");
     ZCL_CHECK(package_resident_artifact_read(datadir, root_b, receipt_b, program, artifact));
     if (strcmp(artifact->accepted.image_sha3_hex, digest) != 0)
-        return ZCL_ERR(-1, "confined-input: explicitly accepted artifact digest differs from installed receipt");
+        return ZCL_ERR(-1, "confined-input: explicitly accepted artifact digest differs from installed receipt; check artifact_sha3 and receipt_id against the artifact you intended to run");
     return ZCL_OK;
 }
 
@@ -99,7 +99,7 @@ static struct zcl_result ncr_timeout(const struct json_value *input, uint32_t *m
     if (!v) return ZCL_OK;
     if (v->type != JSON_INT || json_get_int(v) <= 0 ||
         json_get_int(v) > PACKAGE_RESIDENT_RUN_TIMEOUT_MAX_MS)
-        return ZCL_ERR(-1, "confined-input: timeout_ms must be 1..%u", PACKAGE_RESIDENT_RUN_TIMEOUT_MAX_MS);
+        return ZCL_ERR(-1, "confined-input: timeout_ms must be an integer from 1 to %u milliseconds; omit it for the 30000 ms default", PACKAGE_RESIDENT_RUN_TIMEOUT_MAX_MS);
     *ms = (uint32_t)json_get_int(v);
     return ZCL_OK;
 }
