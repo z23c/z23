@@ -7,6 +7,9 @@
 
 #include "vcs/build_action.h"
 
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/sha3.h"
 #include "platform/positioned_file.h"
 #include "util/spawn.h"
@@ -1084,4 +1087,154 @@ bool vcs_build_action_v1_root(const struct vcs_build_action_v1 *action,
 {
     return vcs_build_action_v1_root_for_kind(
         VCS_BUILD_ACTION_KIND_V1, action, out);
+}
+
+/* S459: fixed-size, allocation-free HASH_PQ_ONLY build authorization. */
+
+struct build_pq_span { const void *p; size_t n; };
+
+static bool build_pq_disjoint(const struct build_pq_span *s, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)s[i].p;
+        if (!a || s[i].n > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)s[j].p;
+            if (a < b + s[j].n && b < a + s[i].n) return false;
+        }
+    }
+    return true;
+}
+
+static bool build_pq_char(unsigned char c, bool target)
+{
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    if (c == '_' || c == '-') return true;
+    return !target && (c == '.' || c == '/');
+}
+
+static bool build_pq_target_parts(const char *text, size_t n)
+{
+    bool hyphen = false;
+    if (text[0] == '-' || text[n - 1] == '-') return false;
+    for (size_t i = 1; i < n; ++i) {
+        if (text[i] == '-') {
+            if (text[i - 1] == '-') return false;
+            hyphen = true;
+        }
+    }
+    return hyphen;
+}
+
+static bool build_pq_text(const char text[64], bool target)
+{
+    size_t n = 0;
+    while (n < 64 && text[n]) {
+        if (!build_pq_char((unsigned char)text[n], target)) return false;
+        ++n;
+    }
+    if (n == 0 || n == 64) return false;
+    for (size_t i = n; i < 64; ++i)
+        if (text[i]) return false;
+    return !target || build_pq_target_parts(text, n);
+}
+
+static bool build_pq_valid(const struct vcs_build_action_pq *a)
+{
+    return a->timeout_secs > 0 && a->mem_limit_mib > 0 &&
+        build_pq_text(a->target_triple, true) &&
+        build_pq_text(a->action_slug, false);
+}
+
+static void build_pq_pack(const struct vcs_build_action_pq *a, uint8_t *p)
+{
+    memcpy(p, a->input_tree_root, 32);
+    memcpy(p + 32, a->command_sha3, 32);
+    memcpy(p + 64, a->toolchain_root, 32);
+    memcpy(p + 96, a->issuer_pk, 48);
+    zcl_write_u64_le(p + 144, a->issued_at_unix);
+    zcl_write_u32_le(p + 152, a->timeout_secs);
+    zcl_write_u32_le(p + 156, a->mem_limit_mib);
+    zcl_write_u32_le(p + 160, a->action_flags);
+    memcpy(p + 164, a->target_triple, 64);
+    memcpy(p + 228, a->action_slug, 64);
+}
+
+static void build_pq_unpack(const uint8_t *p, struct vcs_build_action_pq *a)
+{
+    memset(a, 0, sizeof(*a));
+    memcpy(a->input_tree_root, p, 32);
+    memcpy(a->command_sha3, p + 32, 32);
+    memcpy(a->toolchain_root, p + 64, 32);
+    memcpy(a->issuer_pk, p + 96, 48);
+    a->issued_at_unix = zcl_read_u64_le(p + 144);
+    a->timeout_secs = zcl_read_u32_le(p + 152);
+    a->mem_limit_mib = zcl_read_u32_le(p + 156);
+    a->action_flags = zcl_read_u32_le(p + 160);
+    memcpy(a->target_triple, p + 164, 64);
+    memcpy(a->action_slug, p + 228, 64);
+}
+
+bool vcs_build_action_pq_sign(const struct vcs_build_action_pq *action,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct build_pq_span spans[] = {
+        {action, sizeof(*action)}, {sk, 96}, {out, out_cap},
+        {out_len, sizeof(*out_len)}
+    };
+    if (!build_pq_disjoint(spans, 4) || out_cap < VCS_BUILD_ACTION_PQ_WIRE_SIZE)
+        return false;
+    if (!build_pq_valid(action)) return false;
+    uint8_t wire[VCS_BUILD_ACTION_PQ_WIRE_SIZE];
+    size_t sig_len = 0;
+    build_pq_pack(action, wire);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_BUILD_ACTION_PQ_DOMAIN, wire, 292, sk, 96, wire + 292,
+        16224, &sig_len);
+    if (ok) ok = sig_len == 16224 && zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_BUILD_ACTION_PQ_DOMAIN, wire, 292,
+        action->issuer_pk, 48, wire + 292, sig_len);
+    if (ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return ok;
+}
+
+bool vcs_build_action_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t issuer_pin[48], struct vcs_build_action_pq *out)
+{
+    const struct build_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {issuer_pin, 48}
+    };
+    if (wire_len != VCS_BUILD_ACTION_PQ_WIRE_SIZE ||
+        !build_pq_disjoint(spans, issuer_pin ? 3 : 2)) return false;
+    if (issuer_pin && memcmp(wire + 96, issuer_pin, 48) != 0) return false;
+    struct vcs_build_action_pq action;
+    build_pq_unpack(wire, &action);
+    bool ok = build_pq_valid(&action) && zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, VCS_BUILD_ACTION_PQ_DOMAIN, wire, 292,
+        action.issuer_pk, 48, wire + 292, 16224);
+    if (ok) memcpy(out, &action, sizeof(action));
+    memory_cleanse(&action, sizeof(action));
+    return ok;
+}
+
+bool vcs_build_action_pq_matches_action(const struct vcs_build_action_pq *signed_action,
+    const struct vcs_build_action_pq *expected)
+{
+    const struct build_pq_span spans[] = {
+        {signed_action, sizeof(*signed_action)}, {expected, sizeof(*expected)}
+    };
+    if (!build_pq_disjoint(spans, 2)) return false;
+    if (!build_pq_valid(signed_action) || !build_pq_valid(expected)) return false;
+    uint8_t a[292], b[292];
+    build_pq_pack(signed_action, a);
+    build_pq_pack(expected, b);
+    bool ok = memcmp(a, b, sizeof(a)) == 0;
+    memory_cleanse(a, sizeof(a));
+    memory_cleanse(b, sizeof(b));
+    return ok;
 }

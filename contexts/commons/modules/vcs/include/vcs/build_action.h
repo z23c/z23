@@ -479,4 +479,28 @@ bool vcs_action_preimage_v2_input_closure(
     const uint8_t *bytes, size_t len, struct vcs_build_input_closure_v1 *out,
     char *why, size_t why_len);
 
+/* S459 wire: 292-byte canonical payload followed by a 16224-byte signature.
+ * Numeric fields use little endian. Text is nonempty and zero padded.
+ * Signing is deterministic; failure leaves caller outputs unchanged. All
+ * arguments must occupy disjoint, non-wrapping ranges (full out_cap included).
+ * Verification authenticates bytes, not freshness or authorization policy.
+ * matches_action compares all payload fields of a verified and expected action. */
+#define VCS_BUILD_ACTION_PQ_DOMAIN "z23.commons.build_action.pq.v1"
+#define VCS_BUILD_ACTION_PQ_WIRE_SIZE 16516u
+struct vcs_build_action_pq {
+    uint8_t input_tree_root[32], command_sha3[32], toolchain_root[32];
+    uint8_t issuer_pk[48];
+    uint64_t issued_at_unix;
+    uint32_t timeout_secs, mem_limit_mib, action_flags;
+    char target_triple[64], action_slug[64];
+};
+[[nodiscard]] bool vcs_build_action_pq_sign(
+    const struct vcs_build_action_pq *action, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_build_action_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t issuer_pin[48], struct vcs_build_action_pq *out);
+[[nodiscard]] bool vcs_build_action_pq_matches_action(
+    const struct vcs_build_action_pq *signed_action,
+    const struct vcs_build_action_pq *expected);
+
 #endif /* ZCL_VCS_BUILD_ACTION_H */

@@ -3545,6 +3545,120 @@ static void test_capsule_observation(void)
         !vcs_toolchain_capsule_v1_observed_root(&capsule, "darwin-arm64", root));
 }
 
+/* S459 regressions: used by the existing action_root group. */
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
+
+static bool ar_pq_random(void *ctx, uint8_t *out, size_t n)
+{
+    unsigned char *counter = ctx;
+    for (size_t i = 0; i < n; ++i) out[i] = (*counter)++;
+    return true;
+}
+
+static void test_build_action_pq(void)
+{
+    uint8_t sk[96], wire[VCS_BUILD_ACTION_PQ_WIRE_SIZE];
+    struct vcs_build_action_pq a = {0}, decoded = {0}, changed;
+    unsigned char counter = 1;
+    size_t n = 17;
+    bool generated = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S,
+        ar_pq_random, &counter, a.issuer_pk, 48, sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    AR_CHECK("pq keygen", generated);
+    if (!generated) { memory_cleanse(sk, sizeof(sk)); return; }
+    memset(a.input_tree_root, 1, 32);
+    memset(a.command_sha3, 2, 32);
+    memset(a.toolchain_root, 3, 32);
+    a.issued_at_unix = UINT64_MAX;
+    a.timeout_secs = 90; a.mem_limit_mib = 1024; a.action_flags = UINT32_MAX;
+    memcpy(a.target_triple, "linux-x86_64", 13);
+    memcpy(a.action_slug, "build/unit.o-v1", 16);
+    bool signed_ok = vcs_build_action_pq_sign(&a, sk, wire, sizeof(wire), &n);
+    AR_CHECK("pq sign and exact length", signed_ok && n == sizeof(wire));
+    if (!signed_ok) { memory_cleanse(sk, sizeof(sk)); return; }
+    AR_CHECK("pq pinned verify", vcs_build_action_pq_verify(wire, n, a.issuer_pk, &decoded));
+    AR_CHECK("pq matches all fields", vcs_build_action_pq_matches_action(&decoded, &a));
+    AR_CHECK("pq unpinned verify", vcs_build_action_pq_verify(wire, n, NULL, &decoded));
+    uint8_t pin[48]; memcpy(pin, a.issuer_pk, 48); pin[0] ^= 1;
+    AR_CHECK("pq wrong issuer", !vcs_build_action_pq_verify(wire, n, pin, &decoded));
+    AR_CHECK("pq truncated", !vcs_build_action_pq_verify(wire, n - 1, NULL, &decoded));
+    AR_CHECK("pq oversized", !vcs_build_action_pq_verify(wire, n + 1, NULL, &decoded));
+    static const size_t offsets[] = {0, 32, 64, 96, 144, 152, 156, 160, 164, 228, 292, 16515};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        wire[offsets[i]] ^= 1;
+        AR_CHECK("pq each bound field and signature tamper",
+            !vcs_build_action_pq_verify(wire, n, NULL, &decoded));
+        wire[offsets[i]] ^= 1;
+    }
+    AR_CHECK("pq domain isolation", !zcl_slhdsa_envelope_verify(
+        ZCL_SLHDSA_ENV_SHAKE_192S, "z23.commons.build_action.pq.v2",
+        wire, 292, a.issuer_pk, 48, wire + 292, 16224));
+    changed = a; changed.timeout_secs = 0;
+    AR_CHECK("pq zero timeout", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    changed = a; changed.mem_limit_mib = 0;
+    AR_CHECK("pq zero memory", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    static const char *const targets[] = {"", "linux", "-linux", "linux-", "linux--x", "Linux-x", "linux-x.y", "linux/x"};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+        changed = a; memset(changed.target_triple, 0, 64);
+        memcpy(changed.target_triple, targets[i], strlen(targets[i]));
+        AR_CHECK("pq invalid target", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    }
+    changed = a; changed.action_slug[0] = '\0';
+    AR_CHECK("pq empty slug", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    changed = a; changed.action_slug[0] = 'A';
+    AR_CHECK("pq invalid slug", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    changed = a; memset(changed.action_slug, 'x', 64);
+    AR_CHECK("pq unterminated", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    changed = a; changed.target_triple[63] = 'x';
+    AR_CHECK("pq target padding", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    changed = a; changed.action_slug[63] = 'x';
+    AR_CHECK("pq slug padding", !vcs_build_action_pq_sign(&changed, sk, wire, n, &n));
+    changed = a; changed.command_sha3[0] ^= 1;
+    AR_CHECK("pq mismatched action", !vcs_build_action_pq_matches_action(&decoded, &changed));
+    sk[95] ^= 1;
+    AR_CHECK("pq self verify rejects mismatched secret", !vcs_build_action_pq_sign(&a, sk, wire, n, &n));
+    sk[95] ^= 1;
+    union { struct vcs_build_action_pq action; size_t len; uint8_t bytes[VCS_BUILD_ACTION_PQ_WIRE_SIZE + 128]; } alias;
+    size_t repeat_len = 0;
+    AR_CHECK("pq deterministic signature", vcs_build_action_pq_sign(&a, sk,
+        alias.bytes, sizeof(alias), &repeat_len) && repeat_len == n &&
+        memcmp(alias.bytes, wire, n) == 0);
+    changed = decoded;
+    wire[292] ^= 1;
+    AR_CHECK("pq verify failure preserves output",
+        !vcs_build_action_pq_verify(wire, n, NULL, &decoded) &&
+        memcmp(&decoded, &changed, sizeof(decoded)) == 0);
+    wire[292] ^= 1;
+    sk[95] ^= 1;
+    repeat_len = 123;
+    AR_CHECK("pq sign failure preserves output",
+        !vcs_build_action_pq_sign(&a, sk, alias.bytes, sizeof(alias), &repeat_len) &&
+        repeat_len == 123 && memcmp(alias.bytes, wire, n) == 0);
+    sk[95] ^= 1;
+    alias.action = a;
+    AR_CHECK("pq output/action alias", !vcs_build_action_pq_sign(&alias.action, sk, alias.bytes, sizeof(alias), &n));
+    AR_CHECK("pq output/key alias", !vcs_build_action_pq_sign(&a, alias.bytes, alias.bytes, sizeof(alias), &n));
+    AR_CHECK("pq output/length alias", !vcs_build_action_pq_sign(&a, sk, alias.bytes, sizeof(alias), &alias.len));
+    AR_CHECK("pq input/key alias", !vcs_build_action_pq_sign(&alias.action, alias.bytes, wire, n, &n));
+    AR_CHECK("pq input/length alias", !vcs_build_action_pq_sign(&alias.action, sk, wire, n, &alias.len));
+    AR_CHECK("pq key/length alias", !vcs_build_action_pq_sign(&a, alias.bytes, wire, n, &alias.len));
+    memcpy(alias.bytes, wire, sizeof(wire));
+    AR_CHECK("pq verify output alias", !vcs_build_action_pq_verify(alias.bytes, n, NULL, &alias.action));
+    AR_CHECK("pq verify pin alias", !vcs_build_action_pq_verify(alias.bytes, n, alias.bytes + 96, &decoded));
+    AR_CHECK("pq verify output/pin alias", !vcs_build_action_pq_verify(wire, n, alias.bytes, &alias.action));
+    AR_CHECK("pq full capacity overlap", !vcs_build_action_pq_sign(&a, alias.bytes + sizeof(wire),
+        alias.bytes, sizeof(alias), &n));
+    AR_CHECK("pq address wrap", !vcs_build_action_pq_sign(&a, alias.bytes + sizeof(wire),
+        (uint8_t *)(UINTPTR_MAX - 4), sizeof(wire), &n));
+    AR_CHECK("pq null action", !vcs_build_action_pq_sign(NULL, sk, wire, n, &n));
+    AR_CHECK("pq null length", !vcs_build_action_pq_sign(&a, sk, wire, n, NULL));
+    AR_CHECK("pq short capacity", !vcs_build_action_pq_sign(&a, sk, wire, 1, &n));
+    AR_CHECK("pq null wire", !vcs_build_action_pq_verify(NULL, n, NULL, &decoded));
+    AR_CHECK("pq null decoded", !vcs_build_action_pq_verify(wire, n, NULL, NULL));
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(&alias, sizeof(alias));
+}
 int test_action_root(void)
 {
 #if defined(__linux__) && ATOMIC_INT_LOCK_FREE == 2
@@ -3559,6 +3673,7 @@ int test_action_root(void)
     int codec_failures = action_root_codec_checks();
     g_failures = 0;
     test_capsule_observation();
+    test_build_action_pq();
     test_derivation();
     test_derive_snapshot_not_commit();
     test_builtin_dir_parse();
