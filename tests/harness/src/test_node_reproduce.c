@@ -706,6 +706,245 @@ static int t_reproduce_release_profile(void)
     return failures;
 }
 
+/* S463 uses real SHAKE-192s keys and signatures, never crypto stubs. */
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
+
+static bool nr_pq_random(void *ctx, uint8_t *out, size_t n)
+{
+    uint8_t *counter = ctx;
+    for (size_t i = 0; i < n; ++i) out[i] = (*counter)++;
+    return true;
+}
+
+/* Full-sized backing objects keep every alias argument within a real object,
+ * including the 96-byte key, 48-byte pin and sizeof(proof) views. */
+union nr_pq_buffer {
+    struct vcs_node_reproduce_pq proof;
+    size_t length;
+    struct {
+        uint8_t prefix[VCS_NODE_REPRO_PQ_WIRE_BYTES];
+        struct vcs_node_reproduce_pq proof;
+        size_t length;
+        uint8_t sk[96];
+    } tail;
+    uint8_t bytes[VCS_NODE_REPRO_PQ_WIRE_BYTES + 512];
+};
+
+static int nr_pq_alias_tests(struct vcs_node_reproduce_pq *p, uint8_t sk[96],
+                             const uint8_t *wire)
+{
+    int failures = 0;
+    union nr_pq_buffer a = {0}, b = {0}, c = {0}, d = {0};
+    union nr_pq_buffer *slots[] = {&a, &b, &c, &d};
+    /* Every pair among proof, key, full-capacity output, and length. */
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = i + 1; j < 4; ++j) {
+            void *args[] = {slots[0], slots[1], slots[2], slots[3]};
+            args[j] = args[i];
+            NR_CHECK("PQ sign pairwise alias refused",
+                !vcs_node_reproduce_pq_sign(args[0], args[1], args[2],
+                    sizeof(a.bytes), args[3]));
+        }
+    }
+    memcpy(a.bytes, wire, VCS_NODE_REPRO_PQ_WIRE_BYTES);
+    NR_CHECK("PQ verify output aliases wire",
+        !vcs_node_reproduce_pq_verify(a.bytes, VCS_NODE_REPRO_PQ_WIRE_BYTES,
+            NULL, &a.proof));
+    NR_CHECK("PQ verify pin aliases wire",
+        !vcs_node_reproduce_pq_verify(a.bytes, VCS_NODE_REPRO_PQ_WIRE_BYTES,
+            a.bytes + 96, &b.proof));
+    NR_CHECK("PQ verify output aliases pin",
+        !vcs_node_reproduce_pq_verify(a.bytes, VCS_NODE_REPRO_PQ_WIRE_BYTES,
+            b.bytes, &b.proof));
+    NR_CHECK("PQ binary aliases wire",
+        !vcs_node_reproduce_pq_matches_binary(a.bytes,
+            VCS_NODE_REPRO_PQ_WIRE_BYTES, NULL, a.bytes, 3));
+    NR_CHECK("PQ binary aliases pin",
+        !vcs_node_reproduce_pq_matches_binary(a.bytes,
+            VCS_NODE_REPRO_PQ_WIRE_BYTES, b.bytes, b.bytes, 3));
+    NR_CHECK("PQ match pin aliases wire",
+        !vcs_node_reproduce_pq_matches_binary(a.bytes,
+            VCS_NODE_REPRO_PQ_WIRE_BYTES, a.bytes, b.bytes, 3));
+    size_t n = 77;
+    /* Put proof in the unused capacity beyond the actual wire write. */
+    b.tail.proof = *p;
+    NR_CHECK("PQ sign checks full output capacity",
+        !vcs_node_reproduce_pq_sign(&b.tail.proof, sk, b.bytes,
+            sizeof(b.bytes), &n) && n == 77);
+    NR_CHECK("PQ sign checks length in unused output capacity",
+        !vcs_node_reproduce_pq_sign(p, sk, b.bytes,
+            sizeof(b.bytes), &b.tail.length));
+    NR_CHECK("PQ sign checks key in unused output capacity",
+        !vcs_node_reproduce_pq_sign(p, b.tail.sk, b.bytes,
+            sizeof(b.bytes), &n));
+    const void *wrap = (const void *)(UINTPTR_MAX - 1u);
+    NR_CHECK("PQ wrapped proof refused",
+        !vcs_node_reproduce_pq_sign(wrap, sk, c.bytes, sizeof(c.bytes), &n));
+    NR_CHECK("PQ wrapped key refused",
+        !vcs_node_reproduce_pq_sign(p, wrap, c.bytes, sizeof(c.bytes), &n));
+    NR_CHECK("PQ wrapped output refused",
+        !vcs_node_reproduce_pq_sign(p, sk, (void *)wrap, sizeof(c.bytes), &n));
+    NR_CHECK("PQ wrapped length refused",
+        !vcs_node_reproduce_pq_sign(p, sk, c.bytes, sizeof(c.bytes), (void *)wrap));
+    NR_CHECK("PQ wrapped wire refused",
+        !vcs_node_reproduce_pq_verify(wrap, VCS_NODE_REPRO_PQ_WIRE_BYTES,
+            NULL, &b.proof));
+    NR_CHECK("PQ wrapped pin refused",
+        !vcs_node_reproduce_pq_verify(wire, VCS_NODE_REPRO_PQ_WIRE_BYTES,
+            wrap, &b.proof));
+    NR_CHECK("PQ wrapped decoded output refused",
+        !vcs_node_reproduce_pq_verify(wire, VCS_NODE_REPRO_PQ_WIRE_BYTES,
+            NULL, (void *)wrap));
+    NR_CHECK("PQ wrapped binary refused",
+        !vcs_node_reproduce_pq_matches_binary(wire,
+            VCS_NODE_REPRO_PQ_WIRE_BYTES, NULL, wrap, 3));
+    return failures;
+}
+
+static int nr_pq_invalid_tests(const struct vcs_node_reproduce_pq *p,
+                               uint8_t sk[96])
+{
+    int failures = 0;
+    uint8_t wire[VCS_NODE_REPRO_PQ_WIRE_BYTES];
+    const char *tags[] = {"", "bad tag", "bad/tag", "bad:tag", "bad\x80"};
+    const char *triples[] = {"", "linux", "-linux", "linux-", "x--linux",
+                            "X-linux", "x-linux.gnu", "x/linux-gnu"};
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i) {
+        struct vcs_node_reproduce_pq bad = *p;
+        memset(bad.release_tag, 0, sizeof(bad.release_tag));
+        memcpy(bad.release_tag, tags[i], strlen(tags[i]));
+        size_t n = 77;
+        NR_CHECK("PQ invalid release refused",
+            !vcs_node_reproduce_pq_sign(&bad, sk, wire, sizeof(wire), &n) && n == 77);
+    }
+    for (size_t i = 0; i < sizeof(triples) / sizeof(triples[0]); ++i) {
+        struct vcs_node_reproduce_pq bad = *p;
+        memset(bad.target_triple, 0, sizeof(bad.target_triple));
+        memcpy(bad.target_triple, triples[i], strlen(triples[i]));
+        size_t n = 77;
+        NR_CHECK("PQ invalid triple refused",
+            !vcs_node_reproduce_pq_sign(&bad, sk, wire, sizeof(wire), &n));
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        struct vcs_node_reproduce_pq bad = *p;
+        size_t n = 77;
+        if (i == 0) bad.binary_bytes = 0;
+        if (i == 1) memcpy(bad.builder_pk, bad.reproducer_pk, 48);
+        if (i == 2) memset(bad.release_tag, 'a', sizeof(bad.release_tag));
+        if (i == 3) bad.release_tag[31] = 'a';
+        if (i == 4) memset(bad.target_triple, 'a', sizeof(bad.target_triple));
+        if (i == 5) bad.target_triple[63] = 'a';
+        NR_CHECK("PQ invalid metadata refused",
+            !vcs_node_reproduce_pq_sign(&bad, sk, wire, sizeof(wire), &n));
+    }
+    return failures;
+}
+
+static int nr_pq_verify_tests(const struct vcs_node_reproduce_pq *p,
+                             const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    struct vcs_node_reproduce_pq decoded;
+    uint8_t wrong_pin[48] = {0};
+    NR_CHECK("PQ canonical little endian layout",
+        wire[192] == 8 && wire[199] == 1 && wire[200] == 3 &&
+        wire[208] == 0xef && wire[211] == 0x89);
+    NR_CHECK("PQ verify with signer pin",
+        vcs_node_reproduce_pq_verify(wire, n, p->reproducer_pk, &decoded) &&
+        memcmp(p, &decoded, sizeof(*p)) == 0);
+    NR_CHECK("PQ verify without pin",
+        vcs_node_reproduce_pq_verify(wire, n, NULL, &decoded));
+    NR_CHECK("PQ wrong pin refused",
+        !vcs_node_reproduce_pq_verify(wire, n, wrong_pin, &decoded));
+    NR_CHECK("PQ binary match",
+        vcs_node_reproduce_pq_matches_binary(wire, n, p->reproducer_pk,
+            (const uint8_t *)"abc", 3));
+    NR_CHECK("PQ binary mismatch and size mismatch",
+        !vcs_node_reproduce_pq_matches_binary(wire, n, NULL,
+            (const uint8_t *)"abd", 3) &&
+        !vcs_node_reproduce_pq_matches_binary(wire, n, NULL,
+            (const uint8_t *)"abc", 2));
+    NR_CHECK("PQ domain separation",
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.commons.node_reproduce.pq.v2", wire, 308,
+            p->reproducer_pk, 48, wire + 308, 16224));
+    return failures;
+}
+
+static int nr_pq_null_tests(const struct vcs_node_reproduce_pq *p,
+                           const uint8_t sk[96], const uint8_t *wire, size_t n)
+{
+    int failures = 0;
+    struct vcs_node_reproduce_pq decoded;
+    uint8_t copy[VCS_NODE_REPRO_PQ_WIRE_BYTES + 1];
+    NR_CHECK("PQ null arguments refused",
+        !vcs_node_reproduce_pq_sign(NULL, sk, copy, sizeof(copy), &n) &&
+        !vcs_node_reproduce_pq_sign(p, NULL, copy, sizeof(copy), &n) &&
+        !vcs_node_reproduce_pq_sign(p, sk, NULL, sizeof(copy), &n) &&
+        !vcs_node_reproduce_pq_sign(p, sk, copy, sizeof(copy), NULL) &&
+        !vcs_node_reproduce_pq_verify(NULL, n, NULL, &decoded) &&
+        !vcs_node_reproduce_pq_verify(wire, n, NULL, NULL) &&
+        !vcs_node_reproduce_pq_matches_binary(wire, n, NULL, NULL, 3));
+    return failures;
+}
+
+static int t_node_reproduce_pq(void)
+{
+    int failures = 0;
+    uint8_t sk[96] = {0}, counter = 1;
+    struct vcs_node_reproduce_pq p = {0}, decoded;
+    uint8_t wire[VCS_NODE_REPRO_PQ_WIRE_BYTES + 1];
+    uint8_t copy[sizeof(wire)];
+    size_t n = 77;
+    bool keyed = zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, nr_pq_random,
+        &counter, p.reproducer_pk, 48, sk, sizeof(sk)) == ZCL_SLHDSA_OK;
+    NR_CHECK("PQ SHAKE-192s fixture keygen", keyed);
+    if (!keyed) { memory_cleanse(sk, sizeof(sk)); return failures; }
+    memset(p.source_tree_root, 0x11, 32);
+    memset(p.toolchain_root, 0x22, 32);
+    memset(p.builder_pk, 0x33, 48);
+    p.reproduced_at_unix = UINT64_C(0x0102030405060708);
+    p.binary_bytes = 3;
+    p.repro_flags = UINT32_C(0x89abcdef);
+    memcpy(p.release_tag, "v1.2_RC-3", 10);
+    memcpy(p.target_triple, "x86_64-linux-gnu", 17);
+    zcl_sha3_256((const uint8_t *)"abc", 3, p.binary_sha3);
+    memset(wire, 0x5a, sizeof(wire));
+    bool signed_ok = vcs_node_reproduce_pq_sign(&p, sk, wire, sizeof(wire), &n);
+    NR_CHECK("PQ sign exact signature length and untouched tail",
+        signed_ok && n == VCS_NODE_REPRO_PQ_WIRE_BYTES && wire[n] == 0x5a);
+    if (!signed_ok) { memory_cleanse(sk, sizeof(sk)); return failures; }
+    failures += nr_pq_verify_tests(&p, wire, n);
+    const size_t offsets[] = {0,32,64,96,144,192,200,208,212,244,308,16531};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        memcpy(copy, wire, sizeof(copy));
+        copy[offsets[i]] ^= 1;
+        memset(&decoded, 0x5a, sizeof(decoded));
+        struct vcs_node_reproduce_pq before = decoded;
+        NR_CHECK("PQ tampering rejected without output mutation",
+            !vcs_node_reproduce_pq_verify(copy, n, NULL, &decoded) &&
+            memcmp(&before, &decoded, sizeof(decoded)) == 0);
+    }
+    NR_CHECK("PQ truncated and trailing wire refused",
+        !vcs_node_reproduce_pq_verify(wire, n - 1, NULL, &decoded) &&
+        !vcs_node_reproduce_pq_verify(wire, n + 1, NULL, &decoded));
+    failures += nr_pq_null_tests(&p, sk, wire, n);
+    NR_CHECK("PQ short output unchanged",
+        !vcs_node_reproduce_pq_sign(&p, sk, copy, n - 1, &n) &&
+        n == VCS_NODE_REPRO_PQ_WIRE_BYTES);
+    failures += nr_pq_invalid_tests(&p, sk);
+    failures += nr_pq_alias_tests(&p, sk, wire);
+    p.reproducer_pk[0] ^= 1;
+    memset(copy, 0x5a, sizeof(copy));
+    NR_CHECK("PQ mismatched secret key self-verification refuses publication",
+        !vcs_node_reproduce_pq_sign(&p, sk, copy, sizeof(copy), &n) &&
+        copy[0] == 0x5a && copy[sizeof(copy) - 1] == 0x5a);
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
 int test_node_reproduce(void)
 {
     int failures = 0;
@@ -717,6 +956,7 @@ int test_node_reproduce(void)
     failures += t_codec_roundtrip();
     failures += t_codec_rejections();
     failures += t_names_are_total();
+    failures += t_node_reproduce_pq();
     failures += t_reproduce_receipt_format();
     failures += t_reproduce_refusals();
     failures += t_reproduce_build_failures();

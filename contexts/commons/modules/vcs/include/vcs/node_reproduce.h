@@ -222,4 +222,37 @@ bool vcs_node_receipt_decode(const char *text, size_t len,
 size_t vcs_node_receipt_encode(const struct vcs_node_receipt *receipt,
                                char *buf, size_t cap);
 
+/* Canonical PQ proof: 308-byte payload followed by a 16224-byte signature.
+ * Payload order is the struct's field order, with integers little endian;
+ * struct padding is never serialized. Flags are opaque signed caller policy.
+ * All arguments must have non-wrapping, pairwise disjoint storage, including
+ * read-only inputs, full out_cap and out_len. Failure leaves outputs intact.
+ * verify accepts a NULL pin (untrusted signer); otherwise checks it first.
+ * matches_binary verifies the signature then checks SHA3-256 and byte count.
+ * Independent keys attest independent identities, not independent hardware. */
+#define VCS_NODE_REPRO_PQ_DOMAIN "z23.commons.node_reproduce.pq.v1"
+#define VCS_NODE_REPRO_PQ_PAYLOAD_BYTES 308u
+#define VCS_NODE_REPRO_PQ_SIGNATURE_BYTES 16224u
+#define VCS_NODE_REPRO_PQ_WIRE_BYTES (308u + 16224u)
+struct vcs_node_reproduce_pq {
+    uint8_t source_tree_root[32];
+    uint8_t binary_sha3[32];
+    uint8_t toolchain_root[32];
+    uint8_t reproducer_pk[48];
+    uint8_t builder_pk[48];
+    uint64_t reproduced_at_unix;
+    uint64_t binary_bytes;
+    uint32_t repro_flags;
+    char release_tag[32];
+    char target_triple[64];
+};
+[[nodiscard]] bool vcs_node_reproduce_pq_sign(
+    const struct vcs_node_reproduce_pq *proof, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool vcs_node_reproduce_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t reproducer_pin[48],
+    struct vcs_node_reproduce_pq *out);
+[[nodiscard]] bool vcs_node_reproduce_pq_matches_binary(
+    const uint8_t *wire, size_t wire_len, const uint8_t reproducer_pin[48],
+    const uint8_t *binary, size_t binary_len);
 #endif /* ZCL_VCS_NODE_REPRODUCE_H */

@@ -669,3 +669,169 @@ size_t vcs_node_receipt_encode(const struct vcs_node_receipt *receipt,
 #undef NR_APPEND
     return n;
 }
+
+/* S463: the fixed-size HASH_PQ_ONLY node reproduction envelope. */
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "sha3/sha3.h"
+
+struct nr_pq_span { const void *p; size_t n; };
+
+/* Validate every range before dereference or output initialization. */
+static bool nr_pq_spans(const struct nr_pq_span *s, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)s[i].p;
+        if (!s[i].p || s[i].n > UINTPTR_MAX - a)
+            return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)s[j].p;
+            if (s[i].n && s[j].n && a < b + s[j].n && b < a + s[i].n)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool nr_pq_char(unsigned char c, bool triple)
+{
+    if (c >= 'a' && c <= 'z') return true;
+    if (c >= '0' && c <= '9') return true;
+    if (c == '_' || c == '-') return true;
+    return !triple && ((c >= 'A' && c <= 'Z') || c == '.');
+}
+
+static bool nr_pq_triple(const char *s, size_t n)
+{
+    bool hyphen = false;
+    if (s[0] == '-' || s[n - 1] == '-') return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '-') {
+            if (i > 0 && s[i - 1] == '-') return false;
+            hyphen = true;
+        }
+    }
+    return hyphen;
+}
+
+static bool nr_pq_text(const char *s, size_t cap, bool triple)
+{
+    const char *end = memchr(s, 0, cap);
+    if (!end || end == s) return false;
+    size_t n = (size_t)(end - s);
+    for (size_t i = 0; i < n; ++i)
+        if (!nr_pq_char((unsigned char)s[i], triple)) return false;
+    for (size_t i = n; i < cap; ++i)
+        if (s[i]) return false;
+    if (triple) return nr_pq_triple(s, n);
+    return true;
+}
+
+static bool nr_pq_valid(const struct vcs_node_reproduce_pq *p)
+{
+    return p->binary_bytes > 0 &&
+        memcmp(p->reproducer_pk, p->builder_pk, 48) != 0 &&
+        nr_pq_text(p->release_tag, sizeof(p->release_tag), false) &&
+        nr_pq_text(p->target_triple, sizeof(p->target_triple), true);
+}
+
+static void nr_pq_encode(const struct vcs_node_reproduce_pq *p, uint8_t *w)
+{
+    memcpy(w, p->source_tree_root, 32);
+    memcpy(w + 32, p->binary_sha3, 32);
+    memcpy(w + 64, p->toolchain_root, 32);
+    memcpy(w + 96, p->reproducer_pk, 48);
+    memcpy(w + 144, p->builder_pk, 48);
+    zcl_write_u64_le(w + 192, p->reproduced_at_unix);
+    zcl_write_u64_le(w + 200, p->binary_bytes);
+    zcl_write_u32_le(w + 208, p->repro_flags);
+    memcpy(w + 212, p->release_tag, 32);
+    memcpy(w + 244, p->target_triple, 64);
+}
+
+static void nr_pq_decode(const uint8_t *w, struct vcs_node_reproduce_pq *p)
+{
+    memset(p, 0, sizeof(*p));
+    memcpy(p->source_tree_root, w, 32);
+    memcpy(p->binary_sha3, w + 32, 32);
+    memcpy(p->toolchain_root, w + 64, 32);
+    memcpy(p->reproducer_pk, w + 96, 48);
+    memcpy(p->builder_pk, w + 144, 48);
+    p->reproduced_at_unix = zcl_read_u64_le(w + 192);
+    p->binary_bytes = zcl_read_u64_le(w + 200);
+    p->repro_flags = zcl_read_u32_le(w + 208);
+    memcpy(p->release_tag, w + 212, 32);
+    memcpy(p->target_triple, w + 244, 64);
+}
+
+bool vcs_node_reproduce_pq_sign(const struct vcs_node_reproduce_pq *proof,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct nr_pq_span spans[] = {
+        {proof, sizeof(*proof)}, {sk, 96}, {out, out_cap},
+        {out_len, sizeof(*out_len)}
+    };
+    if (!nr_pq_spans(spans, 4) || out_cap < VCS_NODE_REPRO_PQ_WIRE_BYTES)
+        return false;
+    if (!nr_pq_valid(proof)) return false;
+    uint8_t wire[VCS_NODE_REPRO_PQ_WIRE_BYTES];
+    size_t n = 0;
+    nr_pq_encode(proof, wire);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_NODE_REPRO_PQ_DOMAIN, wire, VCS_NODE_REPRO_PQ_PAYLOAD_BYTES,
+        sk, 96, wire + VCS_NODE_REPRO_PQ_PAYLOAD_BYTES,
+        VCS_NODE_REPRO_PQ_SIGNATURE_BYTES, &n);
+    if (ok) {
+        ok = n == VCS_NODE_REPRO_PQ_SIGNATURE_BYTES &&
+            zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                VCS_NODE_REPRO_PQ_DOMAIN, wire, VCS_NODE_REPRO_PQ_PAYLOAD_BYTES,
+                proof->reproducer_pk, 48,
+                wire + VCS_NODE_REPRO_PQ_PAYLOAD_BYTES, n);
+    }
+    if (ok) {
+        memcpy(out, wire, sizeof(wire));
+        *out_len = sizeof(wire);
+    }
+    memory_cleanse(wire, sizeof(wire));
+    return ok;
+}
+
+bool vcs_node_reproduce_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t reproducer_pin[48], struct vcs_node_reproduce_pq *out)
+{
+    const struct nr_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof(*out)},
+        {reproducer_pin, reproducer_pin ? 48 : 0}
+    };
+    if (!nr_pq_spans(spans, reproducer_pin ? 3 : 2) ||
+        wire_len != VCS_NODE_REPRO_PQ_WIRE_BYTES) return false;
+    struct vcs_node_reproduce_pq p;
+    nr_pq_decode(wire, &p);
+    if (!nr_pq_valid(&p)) return false;
+    if (reproducer_pin && memcmp(reproducer_pin, p.reproducer_pk, 48) != 0)
+        return false;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_NODE_REPRO_PQ_DOMAIN, wire, VCS_NODE_REPRO_PQ_PAYLOAD_BYTES,
+        p.reproducer_pk, 48, wire + VCS_NODE_REPRO_PQ_PAYLOAD_BYTES,
+        VCS_NODE_REPRO_PQ_SIGNATURE_BYTES)) return false;
+    *out = p;
+    return true;
+}
+
+bool vcs_node_reproduce_pq_matches_binary(const uint8_t *wire, size_t wire_len,
+    const uint8_t reproducer_pin[48], const uint8_t *binary, size_t binary_len)
+{
+    const struct nr_pq_span spans[] = {
+        {wire, wire_len}, {binary, binary_len},
+        {reproducer_pin, reproducer_pin ? 48 : 0}
+    };
+    if (!nr_pq_spans(spans, reproducer_pin ? 3 : 2)) return false;
+    struct vcs_node_reproduce_pq p;
+    if (!vcs_node_reproduce_pq_verify(wire, wire_len, reproducer_pin, &p))
+        return false;
+    if (binary_len != p.binary_bytes) return false;
+    uint8_t digest[32];
+    zcl_sha3_256(binary, binary_len, digest);
+    return memcmp(digest, p.binary_sha3, sizeof(digest)) == 0;
+}
