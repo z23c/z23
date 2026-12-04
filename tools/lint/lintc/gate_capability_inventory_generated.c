@@ -510,7 +510,10 @@ static int cig_floor_check(const struct cig_meta_fields *m, FILE *err)
         char cbuf[32], rbuf[32];
         cig_num(cbuf, sizeof cbuf, m->capabilities);
         cig_num(rbuf, sizeof rbuf, m->roots_found);
-        fprintf(err, "%s: FATAL — census floor failed\n", k_cig_gate);
+        fprintf(err, "%s: FATAL — census floor failed\n"
+                "  The inventory needs at least 1000 capabilities and 500 resolved test roots.\n"
+                "  Check that the generator scanned the complete checkout, then regenerate\n"
+                "  with make docs-capability-inventory. Keep the minimum counts unchanged.\n", k_cig_gate);
         fprintf(err, "  capabilities=%s roots_found=%s\n", cbuf, rbuf);
         return 2;
     }

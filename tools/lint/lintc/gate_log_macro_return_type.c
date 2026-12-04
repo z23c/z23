@@ -876,7 +876,10 @@ static int lmr_report(const struct lmr_buf *bad)
     fputs("FAIL: LOG_* macro return-type mismatches found:\n", stdout);
     fputs(bad->p, stdout);
     fputs("Use LOG_FAIL only in bool-returning functions, LOG_ERR only in int-returning "
-          "handlers/functions, and LOG_NULL only in pointer-returning functions.\n", stdout);
+          "handlers/functions, and LOG_NULL only in pointer-returning functions.\n"
+          "These macros return from the function that calls them. Choose the macro\n"
+          "that matches each listed function's return type so failures return the\n"
+          "expected value.\n", stdout);
     return 1;
 }
 

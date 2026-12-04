@@ -108,7 +108,9 @@ static int arg_preflight(const struct arg_io *io, struct arg_defs *d)
     const char *const req[] = { arg_gen_src, arg_template };
     for (size_t i = 0; i < sizeof req / sizeof req[0]; i++)
         if (access(req[i], F_OK) != 0) {
-            fprintf(io->err, "%s: FATAL — missing %s\n", arg_name, req[i]);
+            fprintf(io->err, "%s: FATAL — missing %s\n"
+                    "  The API reference needs this source file. Restore it from Git,\n"
+                    "  or update the generator and this check if it moved.\n", arg_name, req[i]);
             return 2;
         }
     if (arg_def_list(d) != 0)
@@ -116,7 +118,9 @@ static int arg_preflight(const struct arg_io *io, struct arg_defs *d)
     int missing = 0;
     for (size_t i = 0; i < d->n; i++)
         if (access(d->path[i], F_OK) != 0) {
-            fprintf(io->err, "%s: FATAL — %s includes %s, which does not exist\n",
+            fprintf(io->err, "%s: FATAL — %s includes %s, which does not exist\n"
+                    "  Restore the missing command catalog, or update the generator's\n"
+                    "  include path if the catalog moved.\n",
                     arg_name, arg_gen_src, d->path[i]);
             missing = 1;
         }
