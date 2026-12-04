@@ -106,7 +106,7 @@ static int insert_line(zslot *t, const char *line, struct output_state *out)
     unsigned long long value;
     if (!parse_unsigned(line + 1, 10, UINT32_MAX, &value, &end) ||
         (*end && *end != '\n')) {
-        fprintf(stderr, "zslot: bad insert '%s'", line);
+        fprintf(stderr, "zslot: use i N to insert a whole number from 0 to 4294967295; received '%s'", line);
         return 2;
     }
     uint32_t n = (uint32_t)value;
@@ -122,7 +122,7 @@ static int id_line(zslot *t, const char *line, struct output_state *out)
     unsigned long long value;
     if (!parse_unsigned(line + 1, 16, UINT64_MAX, &value, &end) ||
         (*end && *end != '\n')) {
-        fprintf(stderr, "zslot: bad id '%s'", line);
+        fprintf(stderr, "zslot: use g ID or r ID with a hexadecimal ID printed by insert; received '%s'", line);
         return 2;
     }
     zslot_id id = (zslot_id)value;

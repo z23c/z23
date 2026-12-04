@@ -26,7 +26,7 @@ static void bump(zmap *m, const char *word, size_t len) {
   key[len] = '\0';
   uintptr_t count = (uintptr_t)zmap_get(m, key);
   if (!zmap_put(m, key, (void *)(count + 1), nullptr)) {
-    fprintf(stderr, "wordfreq: out of memory\n");
+    fprintf(stderr, "wordfreq: not enough memory to count the words; try a smaller input\n");
     exit(2);
   }
 }

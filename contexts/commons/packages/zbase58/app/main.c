@@ -31,13 +31,16 @@ static uint8_t *read_all(FILE *f, size_t *out_len)
 int main(int argc, char **argv)
 {
     if (argc < 2 || (strcmp(argv[1], "encode") != 0 && strcmp(argv[1], "decode") != 0)) {
-        fprintf(stderr, "usage: zbase58 <encode|decode>\n");
+        fprintf(stderr, "usage: zbase58 <encode|decode>\n"
+                "Read from standard input and write the result to standard output.\n"
+                "Use encode for binary data or decode for Base58 text.\n"
+                "Example: zbase58 encode < input.bin > output.txt\n");
         return 2;
     }
 
     size_t len = 0;
     uint8_t *data = read_all(stdin, &len);
-    if (!data) { fprintf(stderr, "zbase58: out of memory\n"); return 1; }
+    if (!data) { fprintf(stderr, "zbase58: not enough memory to read the input; try a smaller input\n"); return 1; }
 
     if (strcmp(argv[1], "encode") == 0) {
         size_t cap = zbase58_encoded_max(len) + 1;
