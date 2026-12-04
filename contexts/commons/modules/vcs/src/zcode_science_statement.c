@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Canonical bounded zcl.science_statement.v1 and relation-set wires. */
+ * purpose: Canonical bounded zcl.science_statement.v1, relation-set and
+ * pq.v1 experiment-receipt wires. */
 
 #include "vcs/zcode_science.h"
 
@@ -715,4 +716,319 @@ vcs_zcode_vector_navigation_preregistration_validate_bindings(
                sizeof(prereg_root)) != 0)
         return VCS_ZCODE_SCIENCE_ERR_STUDY_MISMATCH;
     return VCS_ZCODE_SCIENCE_OK;
+}
+
+/* ── FIPS 205 SLH-DSA-SHAKE-192s signed experiment receipt (pq.v1) ───── */
+
+static const uint8_t receipt_pq_magic[8] = {'Z','C','S','R','P','Q','\r','\n'};
+
+static_assert(ZCL_SLHDSA_ENV_SHAKE_192S == 1 &&
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES == 48 &&
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES == 96 &&
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES == 16224 &&
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES ==
+                      12u + 3u * 32u + 48u + 8u + 8u + 1u + 2u + 2u + 64u &&
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES ==
+                      VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES + 16224u,
+              "pq.v1 fixes the SLH-DSA-SHAKE-192s tag and wire lengths");
+
+struct receipt_pq_span {
+    const void *base;
+    size_t len;
+};
+
+/* True when any span would run past the top of the address space or any two
+ * spans intersect. Subtraction cannot overflow, and a wrapping span is
+ * reported before anything reads it. */
+static bool receipt_pq_spans_alias(const struct receipt_pq_span *spans,
+                                   size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t a = (uintptr_t)spans[i].base;
+        if (spans[i].len > UINTPTR_MAX - a) return true;
+        for (size_t j = i + 1; j < count; j++) {
+            uintptr_t b = (uintptr_t)spans[j].base;
+            if (a <= b ? b - a < spans[i].len : a - b < spans[j].len)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Content bytes, one NUL, then zeros to the field width. */
+static bool receipt_pq_slug_valid(
+    const char slug[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES])
+{
+    if (slug[0] == '\0' ||
+        memchr(slug, '\0', VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES) == NULL)
+        return false;
+    size_t len = strspn(slug, "abcdefghijklmnopqrstuvwxyz0123456789._-");
+    return slug[len] == '\0' &&
+           zcl_bytes_all_zero((const uint8_t *)slug + len,
+                              VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES - len);
+}
+
+static enum vcs_zcode_science_error receipt_pq_roots(
+    const struct vcs_zcode_science_receipt_pq *receipt)
+{
+    const uint8_t *roots[] = {
+        receipt->hypothesis_root, receipt->dataset_root,
+        receipt->result_root,
+    };
+    const size_t count = sizeof roots / sizeof roots[0];
+    for (size_t i = 0; i < count; i++)
+        if (!root_nonzero(roots[i])) return VCS_ZCODE_SCIENCE_ERR_ROOT_ZERO;
+    if (!zcl_bytes_any_set(receipt->researcher_pk,
+                           VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES))
+        return VCS_ZCODE_SCIENCE_ERR_PUBKEY_ZERO;
+    for (size_t i = 0; i < count; i++)
+        for (size_t j = i + 1; j < count; j++)
+            if (memcmp(roots[i], roots[j], 32) == 0)
+                return VCS_ZCODE_SCIENCE_ERR_ROOT_REUSED;
+    return VCS_ZCODE_SCIENCE_OK;
+}
+
+static enum vcs_zcode_science_error receipt_pq_measures(
+    const struct vcs_zcode_science_receipt_pq *receipt)
+{
+    if (receipt->recorded_at_unix <= 0)
+        return VCS_ZCODE_SCIENCE_ERR_TIME_ORDER;
+    if (receipt->sample_count == 0 ||
+        receipt->metric_bps > VCS_ZCODE_SCIENCE_RECEIPT_PQ_MAX_METRIC_BPS)
+        return VCS_ZCODE_SCIENCE_ERR_LIMIT;
+    if (receipt->outcome_code <
+            VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_SUPPORTS_HYPOTHESIS ||
+        receipt->outcome_code >= VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_COUNT)
+        return VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME;
+    if ((receipt->receipt_flags &
+         ~VCS_ZCODE_SCIENCE_RECEIPT_PQ_KNOWN_FLAGS) != 0)
+        return VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS;
+    return receipt_pq_slug_valid(receipt->experiment_slug)
+               ? VCS_ZCODE_SCIENCE_OK
+               : VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG;
+}
+
+enum vcs_zcode_science_error vcs_zcode_science_receipt_pq_validate(
+    const struct vcs_zcode_science_receipt_pq *receipt)
+{
+    if (!receipt) return VCS_ZCODE_SCIENCE_ERR_NULL;
+    enum vcs_zcode_science_error error = receipt_pq_roots(receipt);
+    if (error != VCS_ZCODE_SCIENCE_OK) return error;
+    return receipt_pq_measures(receipt);
+}
+
+static void receipt_pq_write_body(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    uint8_t wire[VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES])
+{
+    size_t off = 0;
+    put_bytes(wire, &off, receipt_pq_magic, sizeof(receipt_pq_magic));
+    put_u16(wire, &off, VCS_ZCODE_SCIENCE_RECEIPT_PQ_VERSION);
+    put_u16(wire, &off, (uint16_t)VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG);
+    const uint8_t *roots[] = {
+        receipt->hypothesis_root, receipt->dataset_root,
+        receipt->result_root,
+    };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++)
+        put_bytes(wire, &off, roots[i], 32);
+    put_bytes(wire, &off, receipt->researcher_pk,
+              VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES);
+    put_u64(wire, &off, (uint64_t)receipt->recorded_at_unix);
+    put_u64(wire, &off, receipt->sample_count);
+    wire[off++] = receipt->outcome_code;
+    put_u16(wire, &off, receipt->metric_bps);
+    put_u16(wire, &off, receipt->receipt_flags);
+    put_bytes(wire, &off, receipt->experiment_slug,
+              VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES);
+}
+
+static void receipt_pq_read_body(
+    const uint8_t wire[VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES],
+    struct vcs_zcode_science_receipt_pq *receipt)
+{
+    size_t off = sizeof(receipt_pq_magic) + 2u + 2u;
+    uint8_t *roots[] = {
+        receipt->hypothesis_root, receipt->dataset_root,
+        receipt->result_root,
+    };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++)
+        get_bytes(wire, &off, roots[i], 32);
+    get_bytes(wire, &off, receipt->researcher_pk,
+              VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES);
+    receipt->recorded_at_unix = (int64_t)get_u64(wire, &off);
+    receipt->sample_count = get_u64(wire, &off);
+    receipt->outcome_code = wire[off++];
+    receipt->metric_bps = get_u16(wire, &off);
+    receipt->receipt_flags = get_u16(wire, &off);
+    get_bytes(wire, &off, receipt->experiment_slug,
+              VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES);
+}
+
+static enum vcs_zcode_science_error receipt_pq_header(
+    const uint8_t wire[VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES])
+{
+    if (memcmp(wire, receipt_pq_magic, sizeof(receipt_pq_magic)) != 0)
+        return VCS_ZCODE_SCIENCE_ERR_WIRE_MAGIC;
+    size_t off = sizeof(receipt_pq_magic);
+    if (get_u16(wire, &off) != VCS_ZCODE_SCIENCE_RECEIPT_PQ_VERSION)
+        return VCS_ZCODE_SCIENCE_ERR_VERSION;
+    return get_u16(wire, &off) == (uint16_t)VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG
+               ? VCS_ZCODE_SCIENCE_OK
+               : VCS_ZCODE_SCIENCE_ERR_RECEIPT_ALG;
+}
+
+/* FIPS 205 secret key layout: SK.seed || SK.prf || PK.seed || PK.root, so a
+ * public key is the trailing 2n bytes of its secret key. */
+static bool receipt_pq_keys_bind(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t pk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    const uint8_t sk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES])
+{
+    return memcmp(receipt->researcher_pk, pk,
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES) == 0 &&
+           memcmp(pk, sk + VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES -
+                           VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES,
+                  VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES) == 0;
+}
+
+static enum vcs_zcode_science_error receipt_pq_sign_gate(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t pk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    const uint8_t sk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES],
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (!receipt || !pk || !sk || !out || !out_len)
+        return VCS_ZCODE_SCIENCE_ERR_NULL;
+    const struct receipt_pq_span spans[] = {
+        {receipt, sizeof *receipt},
+        {pk, VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES},
+        {sk, VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES},
+        {out, out_cap},
+        {out_len, sizeof *out_len},
+    };
+    if (receipt_pq_spans_alias(spans, sizeof spans / sizeof spans[0]))
+        return VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP;
+    if (out_cap < VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES)
+        return VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE;
+    enum vcs_zcode_science_error error =
+        vcs_zcode_science_receipt_pq_validate(receipt);
+    if (error != VCS_ZCODE_SCIENCE_OK) return error;
+    if (!zcl_bytes_all_zero(receipt->signature,
+                            VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES))
+        return VCS_ZCODE_SCIENCE_ERR_SIGNATURE;
+    return receipt_pq_keys_bind(receipt, pk, sk)
+               ? VCS_ZCODE_SCIENCE_OK
+               : VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY;
+}
+
+/* Writes the body in place, signs it, and proves the signature under pk. */
+static enum vcs_zcode_science_error receipt_pq_seal(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t pk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    const uint8_t sk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES],
+    uint8_t wire[VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES])
+{
+    receipt_pq_write_body(receipt, wire);
+    uint8_t *sig = wire + VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES;
+    size_t sig_len = 0;
+    if (!zcl_slhdsa_envelope_sign(
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN, wire,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES, sk,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES, sig,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES, &sig_len) ||
+        sig_len != VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES ||
+        !zcl_slhdsa_envelope_verify(
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN, wire,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES, pk,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES, sig, sig_len))
+        return VCS_ZCODE_SCIENCE_ERR_SIGNATURE;
+    return VCS_ZCODE_SCIENCE_OK;
+}
+
+enum vcs_zcode_science_error vcs_zcode_science_receipt_pq_sign(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t pk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    const uint8_t sk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES],
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    enum vcs_zcode_science_error error =
+        receipt_pq_sign_gate(receipt, pk, sk, out, out_cap, out_len);
+    if (error != VCS_ZCODE_SCIENCE_OK) return error;
+    uint8_t wire[VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES];
+    error = receipt_pq_seal(receipt, pk, sk, wire);
+    if (error != VCS_ZCODE_SCIENCE_OK) return error;
+    memcpy(out, wire, sizeof wire);
+    *out_len = sizeof wire;
+    return VCS_ZCODE_SCIENCE_OK;
+}
+
+/* Header, fields, optional pin, then signature, cheapest refusal first. */
+static enum vcs_zcode_science_error receipt_pq_check(
+    const uint8_t wire[VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES],
+    const uint8_t
+        expected_researcher_pk_opt[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    struct vcs_zcode_science_receipt_pq *receipt)
+{
+    enum vcs_zcode_science_error error = receipt_pq_header(wire);
+    if (error != VCS_ZCODE_SCIENCE_OK) return error;
+    receipt_pq_read_body(wire, receipt);
+    error = vcs_zcode_science_receipt_pq_validate(receipt);
+    if (error != VCS_ZCODE_SCIENCE_OK) return error;
+    if (expected_researcher_pk_opt &&
+        memcmp(expected_researcher_pk_opt, receipt->researcher_pk,
+               VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES) != 0)
+        return VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN;
+    const uint8_t *sig = wire + VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES;
+    if (zcl_bytes_all_zero(sig, VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES))
+        return VCS_ZCODE_SCIENCE_ERR_SIGNATURE;
+    if (!zcl_slhdsa_envelope_verify(
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN, wire,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES, receipt->researcher_pk,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES, sig,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES))
+        return VCS_ZCODE_SCIENCE_ERR_SIGNATURE;
+    memcpy(receipt->signature, sig, VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES);
+    return VCS_ZCODE_SCIENCE_OK;
+}
+
+enum vcs_zcode_science_error vcs_zcode_science_receipt_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t
+        expected_researcher_pk_opt[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    struct vcs_zcode_science_receipt_pq *out)
+{
+    if (!wire || !out) return VCS_ZCODE_SCIENCE_ERR_NULL;
+    const size_t pin_len =
+        expected_researcher_pk_opt ? VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES : 0;
+    const struct receipt_pq_span spans[] = {
+        {wire, wire_len},
+        {expected_researcher_pk_opt, pin_len},
+        {out, sizeof *out},
+    };
+    if (receipt_pq_spans_alias(spans, sizeof spans / sizeof spans[0]))
+        return VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP;
+    memset(out, 0, sizeof *out);
+    if (wire_len != VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES)
+        return VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE;
+    enum vcs_zcode_science_error error =
+        receipt_pq_check(wire, expected_researcher_pk_opt, out);
+    if (error != VCS_ZCODE_SCIENCE_OK) memset(out, 0, sizeof *out);
+    return error;
+}
+
+bool vcs_zcode_science_receipt_pq_matches_experiment(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t expected_hypothesis_root[32],
+    const uint8_t expected_dataset_root[32])
+{
+    if (!receipt || !expected_hypothesis_root || !expected_dataset_root)
+        return false;
+    return zcl_bytes_any_set(expected_hypothesis_root, 32) &&
+           zcl_bytes_any_set(expected_dataset_root, 32) &&
+           memcmp(receipt->hypothesis_root, expected_hypothesis_root,
+                  32) == 0 &&
+           memcmp(receipt->dataset_root, expected_dataset_root, 32) == 0;
 }

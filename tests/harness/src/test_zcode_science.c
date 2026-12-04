@@ -3,16 +3,20 @@
 
 #include "test/test_core.h"
 
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha256.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/build_action.h"
 #include "vcs/signed_evidence.h"
 #include "vcs/zcode_science.h"
 
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 static void zs_root(uint8_t out[32], uint8_t value)
@@ -1450,6 +1454,902 @@ static int test_zs_vector_navigation_preregistration(void)
     return failures;
 }
 
+/* ── FIPS 205 SLH-DSA-SHAKE-192s signed experiment receipts (pq.v1) ────── */
+
+#define ZS_PQ_PK VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES
+#define ZS_PQ_SK VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES
+#define ZS_PQ_SIG VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES
+#define ZS_PQ_BODY VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES
+#define ZS_PQ_WIRE VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES
+#define ZS_PQ_RECEIPT struct vcs_zcode_science_receipt_pq
+
+/* Where each bound field sits on the wire: magic 8 + version 2 + alg 2. */
+enum {
+    ZS_PQ_AT_HYPOTHESIS = 12,
+    ZS_PQ_AT_DATASET = 44,
+    ZS_PQ_AT_RESULT = 76,
+    ZS_PQ_AT_RESEARCHER = 108,
+    ZS_PQ_AT_RECORDED = 156,
+    ZS_PQ_AT_COUNT = 164,
+    ZS_PQ_AT_OUTCOME = 172,
+    ZS_PQ_AT_METRIC = 173,
+    ZS_PQ_AT_FLAGS = 175,
+    ZS_PQ_AT_SLUG = 177
+};
+
+/* Public test material: ACVP keyGen SHAKE-192s tcId 51, the key
+ * test_appb_bundle.c already pins. It is no secret; it is cleansed after
+ * use anyway, as every secret key in a test should be. */
+static const char zs_pq_sk_hex[] =
+    "8732621860e9a6e1887be55f7af692b98eb4c10b2599f94a"
+    "d5cc9d6470d8b21136158e8b1710f1fbe03eced37ed4ac68"
+    "53fc64d46d7e1653ebbb36ed5fbc12c6e7cef3cb756482c8"
+    "c620452e864e8497e1b38a7b04449219acd9e4393f9c88ef";
+static const char zs_pq_slug[] = "retrieval.pair-measure.v1";
+
+/* One SLH-DSA-SHAKE-192s signature costs about a second on scalar SHAKE, so
+ * the group buys exactly three: this canonical wire, a second researcher's
+ * wire, and one in the alias test. The 64 bytes after the canonical wire are
+ * a sentinel proving that sign never writes past the length it reports. */
+static struct {
+    bool ready;
+    uint8_t wire[ZS_PQ_WIRE + 64];
+    uint8_t researcher_b[ZS_PQ_PK];
+    uint8_t wire_b[ZS_PQ_WIRE];
+} zs_pq;
+
+static void zs_receipt_pq_fields(ZS_PQ_RECEIPT *receipt,
+                                 const uint8_t pk[ZS_PQ_PK])
+{
+    zs_root(receipt->hypothesis_root, 0x11);
+    zs_root(receipt->dataset_root, 0x22);
+    zs_root(receipt->result_root, 0x33);
+    memcpy(receipt->researcher_pk, pk, ZS_PQ_PK);
+    receipt->recorded_at_unix = 1700000000;
+    receipt->sample_count = 10000;
+    receipt->outcome_code =
+        VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_SUPPORTS_HYPOTHESIS;
+    receipt->metric_bps = 9500;
+    receipt->receipt_flags = 0;
+    memset(receipt->experiment_slug, 0, sizeof(receipt->experiment_slug));
+    memcpy(receipt->experiment_slug, zs_pq_slug, sizeof zs_pq_slug);
+}
+
+static void zs_receipt_pq(ZS_PQ_RECEIPT *receipt, const uint8_t pk[ZS_PQ_PK])
+{
+    memset(receipt, 0, sizeof(*receipt));
+    zs_receipt_pq_fields(receipt, pk);
+}
+
+static bool zs_pq_public_key(uint8_t pk[ZS_PQ_PK])
+{
+    uint8_t sk[ZS_PQ_SK];
+    bool ok = zcl_hex_decode_lower(zs_pq_sk_hex, sk, ZS_PQ_SK);
+    if (ok) memcpy(pk, sk + ZS_PQ_SK - ZS_PQ_PK, ZS_PQ_PK);
+    memory_cleanse(sk, sizeof sk);
+    return ok;
+}
+
+static bool zs_pq_secret_key(uint8_t sk[ZS_PQ_SK])
+{
+    return zcl_hex_decode_lower(zs_pq_sk_hex, sk, ZS_PQ_SK);
+}
+
+static bool zs_pq_sign(const uint8_t pk[ZS_PQ_PK], const uint8_t sk[ZS_PQ_SK],
+                       const ZS_PQ_RECEIPT *receipt,
+                       uint8_t out[ZS_PQ_WIRE])
+{
+    size_t out_len = 0;
+    return vcs_zcode_science_receipt_pq_sign(receipt, pk, sk, out, ZS_PQ_WIRE,
+                                             &out_len) ==
+               VCS_ZCODE_SCIENCE_OK &&
+           out_len == ZS_PQ_WIRE;
+}
+
+static bool zs_pq_all(const uint8_t *bytes, size_t len, uint8_t value)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != value) return false;
+    return true;
+}
+
+static void zs_sha3(const uint8_t *bytes, size_t len, uint8_t out[32])
+{
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, bytes, len);
+    sha3_256_finalize(&ctx, out);
+}
+
+/* Deterministic randomness callback for the second researcher's key. */
+static bool zs_pq_rng(void *context, uint8_t *out, size_t len)
+{
+    unsigned *counter = context;
+    for (size_t i = 0; i < len; i++)
+        out[i] = (uint8_t)((*counter += 1u) ^ 0x5au);
+    return true;
+}
+
+static bool zs_pq_fixtures(void)
+{
+    uint8_t pk[ZS_PQ_PK], sk[ZS_PQ_SK], sk_b[ZS_PQ_SK];
+    ZS_PQ_RECEIPT receipt;
+    unsigned counter = 0;
+    if (zs_pq.ready) return true;
+    memset(zs_pq.wire, 0xa5, sizeof zs_pq.wire);
+    bool ok = zs_pq_secret_key(sk);
+    if (ok) {
+        memcpy(pk, sk + ZS_PQ_SK - ZS_PQ_PK, ZS_PQ_PK);
+        zs_receipt_pq(&receipt, pk);
+        ok = zs_pq_sign(pk, sk, &receipt, zs_pq.wire);
+    }
+    memory_cleanse(sk, sizeof sk);
+    ok = ok && zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, zs_pq_rng, &counter,
+                                 zs_pq.researcher_b, ZS_PQ_PK, sk_b,
+                                 ZS_PQ_SK) == ZCL_SLHDSA_OK;
+    if (ok) {
+        zs_receipt_pq(&receipt, zs_pq.researcher_b);
+        ok = zs_pq_sign(zs_pq.researcher_b, sk_b, &receipt, zs_pq.wire_b);
+    }
+    memory_cleanse(sk_b, sizeof sk_b);
+    zs_pq.ready = ok;
+    return ok;
+}
+
+static int test_zs_receipt_pq_kat(void)
+{
+    int failures = 0;
+    TEST("zcode_science: pq.v1 receipt signs one canonical body under a pinned digest") {
+        uint8_t wire[ZS_PQ_WIRE], pk[ZS_PQ_PK], digest[32], payload[32];
+        char body_hex[2 * ZS_PQ_BODY + 1], hash_hex[65];
+        ZS_PQ_RECEIPT expected, parsed;
+        ASSERT_EQ(ZS_PQ_BODY, 241u);
+        ASSERT_EQ(ZS_PQ_WIRE, 16465u);
+        ASSERT_EQ(sizeof(ZS_PQ_RECEIPT), 16456u);
+        ASSERT_EQ(offsetof(ZS_PQ_RECEIPT, recorded_at_unix), 144u);
+        ASSERT_EQ(offsetof(ZS_PQ_RECEIPT, signature), 230u);
+        ASSERT(zs_pq_fixtures());
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        ASSERT(memcmp(wire, "ZCSRPQ\r\n", 8) == 0);
+        ASSERT(memcmp(wire + 8, "\x01\x00\x01\x00", 4) == 0);
+        zcl_hex_encode(wire, ZS_PQ_BODY, body_hex);
+        ASSERT_STR_EQ(body_hex,
+            "5a43535250510d0a010001001111111111111111111111111111111111111111111111111111"
+            "1111111111112222222222222222222222222222222222222222222222222222222222222222"
+            "333333333333333333333333333333333333333333333333333333333333333353fc64d46d7e"
+            "1653ebbb36ed5fbc12c6e7cef3cb756482c8c620452e864e8497e1b38a7b04449219acd9e439"
+            "3f9c88ef00f15365000000001027000000000000011c25000072657472696576616c2e706169"
+            "722d6d6561737572652e76310000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000");
+
+        /* The signature covers exactly this digest. The value was derived
+         * with OpenSSL SHA3-256 over the documented frame: "z23.slhdsa.env.v1"
+         * NUL || alg 01 || domain length 1f || domain || le64(241) ||
+         * SHA3-256(body). */
+        ASSERT(zcl_slhdsa_envelope_digest(
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG,
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN, wire, ZS_PQ_BODY, digest));
+        zcl_hex_encode(digest, 32, hash_hex);
+        ASSERT_STR_EQ(hash_hex,
+            "a4eaa2878d391a5b2789e8a239048dc7613f5c0be8cecd14e869db90858055e7");
+        zs_sha3(wire, ZS_PQ_BODY, payload);
+        zcl_hex_encode(payload, 32, hash_hex);
+        ASSERT_STR_EQ(hash_hex,
+            "68988a96a948c3ee5046f21d4e82f17d06fb14cefe3890728f7f19b60335e4f0");
+
+        /* A pure FIPS 205 signature over that digest with an empty context:
+         * any conforming verifier reproduces the verdict from the key. */
+        ASSERT(zs_pq_public_key(pk));
+        ASSERT_EQ(zcl_slhdsa_verify(
+                      ZCL_SLHDSA_SHAKE_192S, pk, ZS_PQ_PK, digest, 32, NULL, 0,
+                      wire + ZS_PQ_BODY, ZS_PQ_SIG),
+                  ZCL_SLHDSA_OK);
+        zs_sha3(wire + ZS_PQ_BODY, ZS_PQ_SIG, digest);
+        zcl_hex_encode(digest, 32, hash_hex);
+        ASSERT_STR_EQ(hash_hex,
+            "fb6bc3f8bce3760b04602c20acc9615ec974dc23ac7be1ec1355d2c791df3f7e");
+        zs_sha3(wire, ZS_PQ_WIRE, digest);
+        zcl_hex_encode(digest, 32, hash_hex);
+        ASSERT_STR_EQ(hash_hex,
+            "1433b0ee7bcdeb3dc6a69741835474b9e704bff3ad5de6cd53bb288d3c183d0a");
+        ASSERT(zs_pq_all(zs_pq.wire + ZS_PQ_WIRE, 64, 0xa5));
+
+        /* Round trip: the fields, the zero padding, then the signature. */
+        zs_receipt_pq(&expected, pk);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, &parsed),
+                  VCS_ZCODE_SCIENCE_OK);
+        ASSERT(memcmp(&parsed, &expected,
+                      offsetof(ZS_PQ_RECEIPT, signature)) == 0);
+        ASSERT(zs_pq_all((const uint8_t *)&parsed + sizeof parsed - 2, 2, 0));
+        ASSERT(memcmp(parsed.signature, wire + ZS_PQ_BODY, ZS_PQ_SIG) == 0);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&parsed),
+                  VCS_ZCODE_SCIENCE_OK);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, pk, &parsed),
+                  VCS_ZCODE_SCIENCE_OK);
+        ASSERT(memcmp(parsed.signature, wire + ZS_PQ_BODY, ZS_PQ_SIG) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static void zs_receipt_pq_slug(ZS_PQ_RECEIPT *receipt, const char *text)
+{
+    memset(receipt->experiment_slug, 0, sizeof(receipt->experiment_slug));
+    memcpy(receipt->experiment_slug, text, strlen(text));
+}
+
+static int test_zs_receipt_pq_validate(void)
+{
+    int failures = 0;
+    TEST("zcode_science: pq.v1 receipt fields form a closed vocabulary") {
+        uint8_t pk[ZS_PQ_PK];
+        ZS_PQ_RECEIPT receipt, bad;
+        ASSERT(zs_pq_public_key(pk));
+        zs_receipt_pq(&receipt, pk);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(NULL),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&receipt),
+                  VCS_ZCODE_SCIENCE_OK);
+        /* The slot verify fills is not a field. */
+        bad = receipt;
+        bad.signature[0] = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+
+        bad = receipt;
+        memset(bad.hypothesis_root, 0, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_ZERO);
+        bad = receipt;
+        memset(bad.dataset_root, 0, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_ZERO);
+        bad = receipt;
+        memset(bad.result_root, 0, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_ZERO);
+        bad = receipt;
+        memset(bad.researcher_pk, 0, ZS_PQ_PK);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_PUBKEY_ZERO);
+        /* All 48 key bytes are judged, not only the first 32: a key that is
+         * zero through byte 31 still names a researcher. */
+        bad = receipt;
+        memset(bad.researcher_pk, 0, 32);
+        memset(bad.researcher_pk + 32, 1, ZS_PQ_PK - 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        /* One object cannot play two roles. */
+        bad = receipt;
+        memcpy(bad.dataset_root, bad.hypothesis_root, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_REUSED);
+        bad = receipt;
+        memcpy(bad.result_root, bad.dataset_root, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_REUSED);
+        bad = receipt;
+        memcpy(bad.result_root, bad.hypothesis_root, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_REUSED);
+
+        bad = receipt;
+        bad.recorded_at_unix = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_TIME_ORDER);
+        bad.recorded_at_unix = -1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_TIME_ORDER);
+        bad.recorded_at_unix = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        bad.recorded_at_unix = INT64_MAX;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+
+        bad = receipt;
+        bad.sample_count = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_LIMIT);
+        bad.sample_count = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        bad.sample_count = UINT64_MAX;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        bad = receipt;
+        bad.metric_bps = VCS_ZCODE_SCIENCE_RECEIPT_PQ_MAX_METRIC_BPS;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        bad.metric_bps = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        bad.metric_bps = VCS_ZCODE_SCIENCE_RECEIPT_PQ_MAX_METRIC_BPS + 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_LIMIT);
+
+        bad = receipt;
+        bad.outcome_code = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME);
+        bad.outcome_code = VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_COUNT;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME);
+        bad.outcome_code = 255;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME);
+        for (uint8_t outcome =
+                 VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_SUPPORTS_HYPOTHESIS;
+             outcome < VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_COUNT; outcome++) {
+            bad = receipt;
+            bad.outcome_code = outcome;
+            ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                      VCS_ZCODE_SCIENCE_OK);
+        }
+
+        bad = receipt;
+        bad.receipt_flags = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS);
+        bad.receipt_flags = 0x8000;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS);
+        bad.receipt_flags = 0xffff;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS);
+
+        /* Slug: non-empty, [a-z0-9._-], content then NUL then zeros. */
+        static const char *const bad_slugs[] = {
+            "", "A", "Retrieval", "pair measure", "pair/measure",
+            "pair_measure\n", "\x7f", "\x80", "\xff", "pair+measure",
+        };
+        for (size_t i = 0; i < sizeof bad_slugs / sizeof bad_slugs[0]; i++) {
+            bad = receipt;
+            zs_receipt_pq_slug(&bad, bad_slugs[i]);
+            ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                      VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG);
+        }
+        static const char *const good_slugs[] = {
+            "a", "0", ".", "_", "-", "a0._-z9", "x63",
+        };
+        for (size_t i = 0; i < sizeof good_slugs / sizeof good_slugs[0]; i++) {
+            bad = receipt;
+            zs_receipt_pq_slug(&bad, good_slugs[i]);
+            ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                      VCS_ZCODE_SCIENCE_OK);
+        }
+        bad = receipt;
+        memset(bad.experiment_slug, 'a', sizeof bad.experiment_slug);
+        bad.experiment_slug[63] = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_OK);
+        bad.experiment_slug[63] = 'a';
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG);
+        bad = receipt;
+        zs_receipt_pq_slug(&bad, "ab");
+        bad.experiment_slug[63] = 'c';
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_validate(&bad),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG);
+
+        /* Wire values, the algorithm tag and the error vocabulary. */
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_SUPPORTS_HYPOTHESIS, 1);
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_REFUTES_HYPOTHESIS, 2);
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_INCONCLUSIVE, 3);
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_EXECUTION_FAILED, 4);
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_COUNT, 5);
+        ASSERT_STR_EQ(VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN,
+                      "z23.zcode.science_receipt.pq.v1");
+        ASSERT(zcl_slhdsa_envelope_domain_valid(
+            VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN));
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG,
+                  ZCL_SLHDSA_ENV_SHAKE_192S);
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_PQ_VERSION, 1u);
+        ASSERT_EQ(VCS_ZCODE_SCIENCE_RECEIPT_PQ_KNOWN_FLAGS, 0u);
+        ASSERT_EQ(ZS_PQ_PK, 48u);
+        ASSERT_EQ(ZS_PQ_SK, 96u);
+        ASSERT_EQ(ZS_PQ_SIG, 16224u);
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_ALG),
+                      "receipt-algorithm-invalid");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME),
+                      "receipt-outcome-invalid");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG),
+                      "receipt-slug-invalid");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS),
+                      "receipt-flags-invalid");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY),
+                      "receipt-key-mismatch");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN),
+                      "receipt-researcher-mismatch");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP),
+                      "receipt-buffers-alias");
+        ASSERT_STR_EQ(vcs_zcode_science_error_string(
+                          VCS_ZCODE_SCIENCE_ERR_RELATION_MISMATCH),
+                      "science-relation-root-mismatch");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_zs_receipt_pq_sign_gate(void)
+{
+    int failures = 0;
+    TEST("zcode_science: pq.v1 signing refuses bad keys, dirty slots and short buffers untouched") {
+        uint8_t pk[ZS_PQ_PK], sk[ZS_PQ_SK], out[ZS_PQ_WIRE];
+        ZS_PQ_RECEIPT receipt, bad;
+        size_t out_len = 0x5a;
+        ASSERT(zs_pq_secret_key(sk));
+        memcpy(pk, sk + ZS_PQ_SK - ZS_PQ_PK, ZS_PQ_PK);
+        zs_receipt_pq(&receipt, pk);
+        memset(out, 0xa5, sizeof out);
+
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      NULL, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, NULL, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, pk, NULL, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, pk, sk, NULL, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, pk, sk, out, ZS_PQ_WIRE, NULL),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, pk, sk, out, ZS_PQ_WIRE - 1, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, pk, sk, out, 0, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE);
+
+        /* Every field rule is a refusal before any signing work. */
+        bad = receipt;
+        bad.sample_count = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_LIMIT);
+        bad = receipt;
+        bad.metric_bps = 10001;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_LIMIT);
+        bad = receipt;
+        bad.outcome_code = VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_COUNT;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME);
+        bad = receipt;
+        zs_receipt_pq_slug(&bad, "Pair-Measure");
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG);
+        bad = receipt;
+        bad.receipt_flags = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS);
+        bad = receipt;
+        bad.recorded_at_unix = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_TIME_ORDER);
+        bad = receipt;
+        memset(bad.dataset_root, 0, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_ZERO);
+        bad = receipt;
+        memcpy(bad.result_root, bad.hypothesis_root, 32);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_ROOT_REUSED);
+
+        /* Signing never edits a receipt, so a filled signature slot is
+         * refused rather than overwritten. */
+        bad = receipt;
+        bad.signature[ZS_PQ_SIG - 1] = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_SIGNATURE);
+
+        /* The receipt, the public key and the secret key must name one key. */
+        bad = receipt;
+        bad.researcher_pk[0] ^= 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY);
+        bad = receipt;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &bad, zs_pq.researcher_b, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY);
+        sk[ZS_PQ_SK - 1] ^= 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &receipt, pk, sk, out, ZS_PQ_WIRE, &out_len),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY);
+        sk[ZS_PQ_SK - 1] ^= 1;
+        memory_cleanse(sk, sizeof sk);
+
+        /* No refusal above wrote anything anywhere. */
+        ASSERT_EQ(out_len, 0x5a);
+        ASSERT(zs_pq_all(out, sizeof out, 0xa5));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* A wire followed by a receipt inside one declared object: every interior
+ * pointer in the alias test stays in bounds, and the capacity of a buffer can
+ * be made to reach the receipt or stop short of it. */
+struct zs_pq_ahead {
+    uint8_t head[ZS_PQ_WIRE + 64];
+    ZS_PQ_RECEIPT receipt;
+};
+
+union zs_pq_room {
+    ZS_PQ_RECEIPT receipt;
+    struct zs_pq_ahead ahead;
+    uint8_t bytes[sizeof(struct zs_pq_ahead)];
+};
+
+static int test_zs_receipt_pq_sign_alias(void)
+{
+    int failures = 0;
+    TEST("zcode_science: pq.v1 signing judges spans by their full declared length") {
+        static union zs_pq_room plain, ahead;
+        static ZS_PQ_RECEIPT snapshot;
+        uint8_t pk[ZS_PQ_PK], keys_keep[ZS_PQ_PK + ZS_PQ_SK];
+        alignas(size_t) uint8_t sk[ZS_PQ_SK];
+        size_t out_len = 0x5a;
+        const enum vcs_zcode_science_error alias =
+            VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP;
+        ASSERT(zs_pq_secret_key(sk));
+        memcpy(pk, sk + ZS_PQ_SK - ZS_PQ_PK, ZS_PQ_PK);
+        memcpy(keys_keep, pk, ZS_PQ_PK);
+        memcpy(keys_keep + ZS_PQ_PK, sk, ZS_PQ_SK);
+        memset(&plain, 0, sizeof plain);
+        memset(&ahead, 0, sizeof ahead);
+        zs_receipt_pq(&plain.receipt, pk);
+        zs_receipt_pq(&ahead.ahead.receipt, pk);
+        memcpy(&snapshot, &ahead.ahead.receipt, sizeof snapshot);
+
+        /* out is the receipt, starts inside it, or is a key. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &plain.receipt, pk, sk, plain.bytes, ZS_PQ_WIRE,
+                      &out_len),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &plain.receipt, pk, sk, plain.bytes + 8, ZS_PQ_WIRE,
+                      &out_len),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, sk, ZS_PQ_WIRE, &out_len),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, pk, ZS_PQ_WIRE, &out_len),
+                  alias);
+        /* The written wire stops short of the receipt; only the declared
+         * capacity reaches it, or runs off the address space. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, ahead.ahead.head,
+                      offsetof(struct zs_pq_ahead, receipt) + 1, &out_len),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, ahead.ahead.head, SIZE_MAX,
+                      &out_len),
+                  alias);
+        /* out_len inside the receipt or the secret key. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, ahead.ahead.head,
+                      offsetof(struct zs_pq_ahead, receipt),
+                      (size_t *)(void *)ahead.ahead.receipt.hypothesis_root),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, ahead.ahead.head,
+                      offsetof(struct zs_pq_ahead, receipt),
+                      (size_t *)(void *)sk),
+                  alias);
+        /* A span that would run past the top of the address space is refused
+         * before anything reads or writes it. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &plain.receipt, pk, sk,
+                      (uint8_t *)(uintptr_t)(UINTPTR_MAX - 64), ZS_PQ_WIRE,
+                      &out_len),
+                  alias);
+        /* No refusal above wrote anything anywhere. */
+        ASSERT(memcmp(&plain.receipt, &snapshot, sizeof snapshot) == 0);
+        ASSERT(memcmp(&ahead.ahead.receipt, &snapshot, sizeof snapshot) == 0);
+        ASSERT(zs_pq_all(ahead.ahead.head, sizeof ahead.ahead.head, 0));
+        ASSERT(memcmp(pk, keys_keep, ZS_PQ_PK) == 0);
+        ASSERT(memcmp(sk, keys_keep + ZS_PQ_PK, ZS_PQ_SK) == 0);
+        ASSERT_EQ(out_len, 0x5a);
+
+        /* The one real signature in this test: the same out with a capacity
+         * that stops short of the receipt is accepted. Padding never reaches
+         * the wire, so a receipt whose padding is all 0xff signs to the
+         * canonical bytes, and nothing lands past the reported length. */
+        memset(&ahead.ahead.receipt, 0xff, sizeof ahead.ahead.receipt);
+        zs_receipt_pq_fields(&ahead.ahead.receipt, pk);
+        memset(ahead.ahead.receipt.signature, 0, ZS_PQ_SIG);
+        memcpy(&snapshot, &ahead.ahead.receipt, sizeof snapshot);
+        memset(ahead.ahead.head, 0xa5, sizeof ahead.ahead.head);
+        out_len = 0x5a;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_sign(
+                      &ahead.ahead.receipt, pk, sk, ahead.ahead.head,
+                      offsetof(struct zs_pq_ahead, receipt), &out_len),
+                  VCS_ZCODE_SCIENCE_OK);
+        memory_cleanse(sk, sizeof sk);
+        ASSERT_EQ(out_len, ZS_PQ_WIRE);
+        ASSERT(zs_pq_fixtures());
+        ASSERT(memcmp(ahead.ahead.head, zs_pq.wire, ZS_PQ_WIRE) == 0);
+        ASSERT(zs_pq_all(ahead.ahead.head + ZS_PQ_WIRE,
+                         sizeof ahead.ahead.head - ZS_PQ_WIRE, 0xa5));
+        /* Signing never edits the receipt, padding included. */
+        ASSERT(memcmp(&ahead.ahead.receipt, &snapshot, sizeof snapshot) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_zs_receipt_pq_verify_refuses(void)
+{
+    int failures = 0;
+    TEST("zcode_science: pq.v1 verification refuses each altered byte class before trusting it") {
+        static union zs_pq_room ahead;
+        static const struct {
+            size_t at;
+            uint8_t value;
+            size_t len;
+            enum vcs_zcode_science_error error;
+        } fields[] = {
+            {ZS_PQ_AT_COUNT, 0x00, 8, VCS_ZCODE_SCIENCE_ERR_LIMIT},
+            {ZS_PQ_AT_METRIC + 1, 0x27, 1, VCS_ZCODE_SCIENCE_ERR_LIMIT},
+            {ZS_PQ_AT_FLAGS, 0x01, 1, VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS},
+            {ZS_PQ_AT_OUTCOME, 0x09, 1, VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME},
+            {ZS_PQ_AT_RECORDED + 7, 0xff, 1, VCS_ZCODE_SCIENCE_ERR_TIME_ORDER},
+            {ZS_PQ_AT_SLUG, 'A', 1, VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG},
+            {ZS_PQ_AT_SLUG + 63, 'x', 1, VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG},
+            {ZS_PQ_AT_DATASET, 0x00, 32, VCS_ZCODE_SCIENCE_ERR_ROOT_ZERO},
+            {ZS_PQ_AT_RESULT, 0x11, 32, VCS_ZCODE_SCIENCE_ERR_ROOT_REUSED},
+            {ZS_PQ_AT_RESEARCHER, 0x00, 48, VCS_ZCODE_SCIENCE_ERR_PUBKEY_ZERO},
+        };
+        uint8_t *wire = ahead.ahead.head;
+        ZS_PQ_RECEIPT *parsed = &ahead.ahead.receipt;
+        const uint8_t *parsed_bytes = (const uint8_t *)parsed;
+        uint8_t pk[ZS_PQ_PK], zero_pin[ZS_PQ_PK];
+        const enum vcs_zcode_science_error alias =
+            VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP;
+        ASSERT(zs_pq_public_key(pk));
+        ASSERT(zs_pq_fixtures());
+        memset(&ahead, 0xa5, sizeof ahead);
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        memset(zero_pin, 0, sizeof zero_pin);
+
+        /* NULL arguments change nothing. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      NULL, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, NULL),
+                  VCS_ZCODE_SCIENCE_ERR_NULL);
+        ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0xa5));
+        /* Alias: wire, pin and out are pairwise disjoint, and a wrapping span
+         * is refused unread. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      ahead.bytes, offsetof(struct zs_pq_ahead, receipt) + 1,
+                      NULL, parsed),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, wire + ZS_PQ_AT_RESEARCHER, parsed),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, (const uint8_t *)parsed, parsed),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, (ZS_PQ_RECEIPT *)(void *)wire),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, SIZE_MAX, NULL, parsed),
+                  alias);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      (const uint8_t *)(uintptr_t)1, SIZE_MAX, NULL, parsed),
+                  alias);
+        ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0xa5));
+        /* Length is exact, and every later refusal leaves *out all zero. */
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE - 1, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE + 1, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, 0, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_WIRE_SIZE);
+        ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0));
+
+        /* Header: magic, version, algorithm tag. */
+        wire[0] ^= 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_WIRE_MAGIC);
+        wire[0] ^= 1;
+        wire[8] = 2;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_VERSION);
+        wire[8] = 1;
+        wire[9] = 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_VERSION);
+        wire[9] = 0;
+        wire[10] = ZCL_SLHDSA_ENV_SHAKE_256S;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_ALG);
+        wire[10] = 0;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_ALG);
+        wire[10] = ZCL_SLHDSA_ENV_SHAKE_192S;
+        ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0));
+
+        /* Fields are judged from the wire and refuse before the signature
+         * is looked at, each with its own rule. */
+        for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+            memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+            memset(wire + fields[i].at, fields[i].value, fields[i].len);
+            ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                          wire, ZS_PQ_WIRE, NULL, parsed),
+                      fields[i].error);
+            ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0));
+        }
+
+        /* The researcher pin is compared first, so a wrong pin is reported
+         * even when the signature is also wrong. */
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        memset(wire + ZS_PQ_BODY, 0x5c, ZS_PQ_SIG);
+        wire[ZS_PQ_AT_RESEARCHER] ^= 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, pk, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      zs_pq.wire, ZS_PQ_WIRE, zero_pin, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN);
+        pk[47] ^= 1;
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      zs_pq.wire, ZS_PQ_WIRE, pk, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN);
+        pk[47] ^= 1;
+        ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0));
+
+        /* A cleared or altered signature never passes. */
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        memset(wire + ZS_PQ_BODY, 0, ZS_PQ_SIG);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_SIGNATURE);
+        static const size_t signature_spots[] = {0, 1, 631, 8063, 16222, 16223};
+        for (size_t i = 0;
+             i < sizeof signature_spots / sizeof signature_spots[0]; i++) {
+            memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+            wire[ZS_PQ_BODY + signature_spots[i]] ^= 0x80;
+            ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                          wire, ZS_PQ_WIRE, NULL, parsed),
+                      VCS_ZCODE_SCIENCE_ERR_SIGNATURE);
+        }
+
+        /* One researcher's signature never vouches for another's key. */
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        memcpy(wire + ZS_PQ_AT_RESEARCHER, zs_pq.researcher_b, ZS_PQ_PK);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, parsed),
+                  VCS_ZCODE_SCIENCE_ERR_SIGNATURE);
+
+        /* Every byte of the body is bound: flipping any one of them, header
+         * included, is refused and leaves *out all zero. */
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        for (size_t at = 0; at < ZS_PQ_BODY; at++) {
+            wire[at] ^= 1;
+            bool refused = vcs_zcode_science_receipt_pq_verify(
+                               wire, ZS_PQ_WIRE, NULL, parsed) !=
+                           VCS_ZCODE_SCIENCE_OK;
+            wire[at] ^= 1;
+            ASSERT(refused);
+            ASSERT(zs_pq_all(parsed_bytes, sizeof *parsed, 0));
+        }
+        ASSERT(memcmp(wire, zs_pq.wire, ZS_PQ_WIRE) == 0);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, pk, parsed),
+                  VCS_ZCODE_SCIENCE_OK);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_zs_receipt_pq_researchers(void)
+{
+    int failures = 0;
+    TEST("zcode_science: pq.v1 receipts of two researchers name one experiment by its roots") {
+        uint8_t wire[ZS_PQ_WIRE], wrong[32], digest[32];
+        char hash_hex[65], key_hex[2 * ZS_PQ_PK + 1];
+        ZS_PQ_RECEIPT receipt, other, changed;
+        ASSERT(zs_pq_fixtures());
+
+        /* The second key comes from the public FIPS 205 keygen, and the wire
+         * it signs is pinned the same way as the first. */
+        zcl_hex_encode(zs_pq.researcher_b, ZS_PQ_PK, key_hex);
+        ASSERT_STR_EQ(key_hex,
+            "6b68696e6f6c6d62636061666764651a1b18191e1f1c1d12621c26d8dbd6ecaf"
+            "070e7e20fffe6159082b9679ad410f16");
+        zs_sha3(zs_pq.wire_b, ZS_PQ_WIRE, digest);
+        zcl_hex_encode(digest, 32, hash_hex);
+        ASSERT_STR_EQ(hash_hex,
+            "d8318e1dbdf543e1be8ed3e677c06d3b4b494cd7e5069c39f51f2458faef78bf");
+
+        memcpy(wire, zs_pq.wire, ZS_PQ_WIRE);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, zs_pq.researcher_b, &other),
+                  VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN);
+        memcpy(wire, zs_pq.wire_b, ZS_PQ_WIRE);
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      wire, ZS_PQ_WIRE, NULL, &other),
+                  VCS_ZCODE_SCIENCE_OK);
+        ASSERT(memcmp(other.researcher_pk, zs_pq.researcher_b, ZS_PQ_PK) == 0);
+        ASSERT(memcmp(other.signature, wire + ZS_PQ_BODY, ZS_PQ_SIG) == 0);
+
+        /* matches_experiment compares the two roots that name an experiment. */
+        ASSERT(vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, other.hypothesis_root, other.dataset_root));
+        memcpy(wrong, other.hypothesis_root, 32);
+        wrong[31] ^= 1;
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, wrong, other.dataset_root));
+        memcpy(wrong, other.dataset_root, 32);
+        wrong[0] ^= 1;
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, other.hypothesis_root, wrong));
+        zs_root(wrong, 0);
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, wrong, other.dataset_root));
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, other.hypothesis_root, wrong));
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            NULL, other.hypothesis_root, other.dataset_root));
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, NULL, other.dataset_root));
+        ASSERT(!vcs_zcode_science_receipt_pq_matches_experiment(
+            &other, other.hypothesis_root, NULL));
+
+        /* The outcome, the slug and the researcher are not its name. */
+        changed = other;
+        changed.result_root[0] ^= 1;
+        changed.outcome_code =
+            VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_REFUTES_HYPOTHESIS;
+        changed.experiment_slug[0] = 'x';
+        ASSERT(vcs_zcode_science_receipt_pq_matches_experiment(
+            &changed, other.hypothesis_root, other.dataset_root));
+        ASSERT_EQ(vcs_zcode_science_receipt_pq_verify(
+                      zs_pq.wire, ZS_PQ_WIRE, NULL, &receipt),
+                  VCS_ZCODE_SCIENCE_OK);
+        ASSERT(vcs_zcode_science_receipt_pq_matches_experiment(
+            &receipt, other.hypothesis_root, other.dataset_root));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_zcode_science(void)
 {
     int failures = 0;
@@ -1467,6 +2367,12 @@ int test_zcode_science(void)
     failures += test_zs_relation_set_codec();
     failures += test_zs_statement_codec();
     failures += test_zs_vector_navigation_preregistration();
+    failures += test_zs_receipt_pq_kat();
+    failures += test_zs_receipt_pq_validate();
+    failures += test_zs_receipt_pq_sign_gate();
+    failures += test_zs_receipt_pq_sign_alias();
+    failures += test_zs_receipt_pq_verify_refuses();
+    failures += test_zs_receipt_pq_researchers();
     printf("=== zcode_science: %d failures ===\n", failures);
     return failures;
 }

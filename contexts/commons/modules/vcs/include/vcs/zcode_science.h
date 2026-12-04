@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/build_action.h"
 #include "vcs/zcode_dev.h"
 
@@ -296,6 +298,13 @@ enum vcs_zcode_science_error {
     VCS_ZCODE_SCIENCE_ERR_RELATION_TYPE,
     VCS_ZCODE_SCIENCE_ERR_RELATION_ORDER,
     VCS_ZCODE_SCIENCE_ERR_RELATION_MISMATCH,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_ALG,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN,
+    VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP,
 };
 
 const char *vcs_zcode_science_error_string(
@@ -758,5 +767,109 @@ vcs_zcode_vector_navigation_preregistration_validate_bindings(
     const struct vcs_zcode_vector_navigation_preregistration_v1 *prereg,
     const struct vcs_zcode_study_spec_v1 *study,
     const struct vcs_zcode_science_statement_v1 *statement);
+
+/* ── FIPS 205 SLH-DSA-SHAKE-192s signed experiment receipt (pq.v1) ───── */
+
+/* Immutable wire values: never renumber or reuse a value. Append new values
+ * before the *_COUNT sentinel and pin the new value in the enum KAT. */
+enum vcs_zcode_science_receipt_outcome {
+    VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_SUPPORTS_HYPOTHESIS = 1,
+    VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_REFUTES_HYPOTHESIS = 2,
+    VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_INCONCLUSIVE = 3,
+    VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_EXECUTION_FAILED = 4,
+    VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_COUNT = 5,
+};
+
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN "z23.zcode.science_receipt.pq.v1"
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_VERSION 1u
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_ALG ZCL_SLHDSA_ENV_SHAKE_192S
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES \
+    ((size_t)ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE)
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES \
+    ((size_t)ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE)
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES \
+    ((size_t)ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE)
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES 64u
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_MAX_METRIC_BPS 10000u
+/* pq.v1 defines no receipt flag. Every set bit is refused, so a receipt that
+ * carries semantics this code does not know never passes as a plain one. */
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_KNOWN_FLAGS 0u
+/* body: magic 8 + version 2 + alg 2 + three roots 96 + researcher_pk 48 +
+ * recorded_at_unix 8 + sample_count 8 + outcome_code 1 + metric_bps 2 +
+ * receipt_flags 2 + experiment_slug 64. The signature follows the body. */
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES 241u
+#define VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES \
+    (VCS_ZCODE_SCIENCE_RECEIPT_PQ_BODY_BYTES + \
+     VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES)
+
+/* One recorded experiment outcome, signed by the researcher whose
+ * SLH-DSA-SHAKE-192s key it names. The signed bytes are the canonical
+ * little-endian body "ZCSRPQ\r\n" || version || alg || the fields in struct
+ * order, with no padding; signature is a zcl_slhdsa_envelope over the body
+ * under VCS_ZCODE_SCIENCE_RECEIPT_PQ_DOMAIN. A signature proves that the
+ * named researcher key signed these bytes: it grants no correctness,
+ * storage, publication or execution authority. Nothing is allocated.
+ *
+ * A receipt is valid once hypothesis_root, dataset_root, result_root and
+ * researcher_pk are non-zero, the three roots are pairwise distinct,
+ * recorded_at_unix is positive, sample_count is non-zero, metric_bps is at
+ * most VCS_ZCODE_SCIENCE_RECEIPT_PQ_MAX_METRIC_BPS, outcome_code is a
+ * VCS_ZCODE_SCIENCE_RECEIPT_OUTCOME_*, receipt_flags lies inside
+ * VCS_ZCODE_SCIENCE_RECEIPT_PQ_KNOWN_FLAGS, and experiment_slug is a
+ * non-empty NUL-padded run of [a-z0-9._-]. validate checks those fields
+ * only; verify alone fills the signature slot. */
+struct vcs_zcode_science_receipt_pq {
+    uint8_t hypothesis_root[32];
+    uint8_t dataset_root[32];
+    uint8_t result_root[32];
+    uint8_t researcher_pk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES];
+    int64_t recorded_at_unix;
+    uint64_t sample_count;
+    uint8_t outcome_code;
+    uint16_t metric_bps;
+    uint16_t receipt_flags;
+    char experiment_slug[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SLUG_BYTES];
+    uint8_t signature[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SIG_BYTES];
+};
+
+/* sign also requires an all-zero receipt->signature (signing never edits the
+ * receipt), receipt->researcher_pk equal to pk, and pk equal to the public
+ * key carried inside sk. It writes exactly
+ * VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES bytes to out and that length to
+ * *out_len only after the signature verifies under pk; on refusal out and
+ * *out_len are untouched.
+ *
+ * sign and verify answer VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP unless their
+ * buffers are pairwise disjoint over their full declared lengths: for sign
+ * receipt, pk, sk, out[0..out_cap) and out_len; for verify wire, the pin and
+ * out. A span that would run past the top of the address space counts as an
+ * alias and is never read.
+ *
+ * verify accepts exactly VCS_ZCODE_SCIENCE_RECEIPT_PQ_WIRE_BYTES and fills
+ * out only when the header, the fields, the optional researcher pin and the
+ * signature all pass. A non-NULL expected_researcher_pk_opt is compared
+ * before the signature is verified. A refusal leaves *out all zero; NULL or
+ * aliased arguments leave it untouched.
+ *
+ * matches_experiment is a pure predicate: no signature is checked, so verify
+ * first. Only the two roots that name the experiment are compared. A NULL
+ * argument or an all-zero expected root never matches. */
+[[nodiscard]] enum vcs_zcode_science_error
+vcs_zcode_science_receipt_pq_validate(
+    const struct vcs_zcode_science_receipt_pq *receipt);
+[[nodiscard]] enum vcs_zcode_science_error vcs_zcode_science_receipt_pq_sign(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t pk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    const uint8_t sk[VCS_ZCODE_SCIENCE_RECEIPT_PQ_SK_BYTES],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] enum vcs_zcode_science_error vcs_zcode_science_receipt_pq_verify(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t
+        expected_researcher_pk_opt[VCS_ZCODE_SCIENCE_RECEIPT_PQ_PK_BYTES],
+    struct vcs_zcode_science_receipt_pq *out);
+[[nodiscard]] bool vcs_zcode_science_receipt_pq_matches_experiment(
+    const struct vcs_zcode_science_receipt_pq *receipt,
+    const uint8_t expected_hypothesis_root[32],
+    const uint8_t expected_dataset_root[32]);
 
 #endif /* ZCL_VCS_ZCODE_SCIENCE_H */

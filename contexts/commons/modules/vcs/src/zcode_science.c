@@ -140,6 +140,13 @@ static const struct vcs_zcode_science_error_text
       "science-relation-order-invalid" },
     { VCS_ZCODE_SCIENCE_ERR_RELATION_MISMATCH,
       "science-relation-root-mismatch" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_ALG, "receipt-algorithm-invalid" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_OUTCOME, "receipt-outcome-invalid" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_SLUG, "receipt-slug-invalid" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_FLAGS, "receipt-flags-invalid" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_KEY, "receipt-key-mismatch" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_PIN, "receipt-researcher-mismatch" },
+    { VCS_ZCODE_SCIENCE_ERR_RECEIPT_OVERLAP, "receipt-buffers-alias" },
 };
 
 static const char *vcs_zcode_science_error_text_lookup(
