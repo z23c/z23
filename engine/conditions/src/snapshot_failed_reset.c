@@ -44,7 +44,9 @@ static enum condition_remedy_result remedy_snapshot_failed_reset(void)
 #ifdef ZCL_TESTING
     atomic_fetch_add(&g_test_remedy_calls, 1);
 #endif
-    LOG_WARN("condition", "[condition:snapshot_failed_reset] peer=%u elapsed=%llds " "height=%d utxos=%llu staged=%lld action=blacklist_reset", (unsigned)atomic_load(&g_peer_at_detect), (long long)atomic_load(&g_elapsed_at_detect), atomic_load(&g_height_at_detect), (unsigned long long)atomic_load(&g_utxos_at_detect), (long long)atomic_load(&g_staged_at_detect));
+    LOG_WARN("condition", "[condition:snapshot_failed_reset] peer=%u elapsed=%llds " "height=%d utxos=%llu staged=%lld action=blacklist_reset; "
+             "The snapshot download failed. Z23 is trying to leave this download "
+             "and resume normal sync. Keep Z23 connected while it recovers.", (unsigned)atomic_load(&g_peer_at_detect), (long long)atomic_load(&g_elapsed_at_detect), atomic_load(&g_height_at_detect), (unsigned long long)atomic_load(&g_utxos_at_detect), (long long)atomic_load(&g_staged_at_detect));
     return snapsync_check_failed_reset() ? COND_REMEDY_OK : COND_REMEDY_SKIP;
 }
 

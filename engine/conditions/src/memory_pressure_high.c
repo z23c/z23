@@ -72,7 +72,9 @@ static enum condition_remedy_result remedy_memory_pressure_high(void)
 
     LOG_INFO("condition",
              "[condition:memory_pressure_high] level=%s rss_before=%lld "
-             "rss_after=%lld freed_estimate_bytes=%lld",
+             "rss_after=%lld freed_estimate_bytes=%lld; "
+             "Memory use is high. Z23 is trying to release memory automatically. "
+             "If this continues, close other memory-heavy applications.",
              mem_pressure_level_name(mem_pressure_current()),
              (long long)(have_before ? before.rss_bytes : -1),
              (long long)(have_after ? after.rss_bytes : -1),

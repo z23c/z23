@@ -97,7 +97,9 @@ static enum condition_remedy_result remedy_snapshot_complete_resume(void)
 #endif
 
     if (!svc || !ms) {
-        LOG_WARN("condition", "[condition:snapshot_complete_resume] missing runtime " "svc=%p ms=%p height=%d action=resume_headers", (void *)svc, (void *)ms, height);
+        LOG_WARN("condition", "[condition:snapshot_complete_resume] missing runtime " "svc=%p ms=%p height=%d action=resume_headers; "
+                 "Z23 cannot resume sync yet because the snapshot service or chain "
+                 "state is unavailable. If this continues, check node.log for startup errors.", (void *)svc, (void *)ms, height);
         return COND_REMEDY_FAILED;
     }
 
