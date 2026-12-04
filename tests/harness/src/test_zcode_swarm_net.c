@@ -130,6 +130,8 @@
 #include "base/bytes.h"
 #include "base/cleanse.h"
 #include "sha3/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "slhdsa/slhdsa_kat.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -8453,6 +8455,357 @@ static int zwn_t_work_pull_leaf_pointer_rules(void)
     return failures;
 }
 
+struct zwn_pq_fixture {
+    struct zcode_work_pull_pq receipt;
+    uint8_t pk[48], sk[96];
+    uint8_t wire[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES + 1];
+};
+
+static bool zwn_pq_setup(struct zwn_pq_fixture *f)
+{
+    uint8_t seed[72];
+    for (size_t i = 0; i < sizeof(seed); ++i)
+        seed[i] = (uint8_t)(i + 1);
+    bool ok = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof(seed), f->pk, sizeof(f->pk), f->sk, sizeof(f->sk)) ==
+        ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof(seed));
+    if (!ok) return false;
+    memset(&f->receipt, 0, sizeof(f->receipt));
+    memset(f->receipt.task_root, 0x21, 32);
+    memset(f->receipt.input_root, 0x32, 32);
+    memcpy(f->receipt.worker_pk, f->pk, 48);
+    f->receipt.claimed_at_unix = 100;
+    f->receipt.lease_expires_at_unix = 200;
+    f->receipt.lease_nonce = 1;
+    memcpy(f->receipt.target_triple, "x86_64-linux-gnu", 16);
+    return zcode_work_pull_pq_sign(&f->receipt, f->sk, f->pk, f->wire);
+}
+
+static int zwn_pq_roundtrip(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    struct zcode_work_pull_pq parsed;
+    uint8_t wrong_task[32] = {1};
+    TEST("S368: FIPS 205 work-pull roundtrip and inclusive lease") {
+        ASSERT(zcode_work_pull_pq_verify(f->wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 100, f->pk, &parsed));
+        ASSERT(memcmp(parsed.task_root, f->receipt.task_root, 32) == 0);
+        ASSERT(memcmp(parsed.input_root, f->receipt.input_root, 32) == 0);
+        ASSERT(memcmp(parsed.worker_pk, f->pk, 48) == 0);
+        ASSERT_EQ(parsed.claimed_at_unix, 100);
+        ASSERT_EQ(parsed.lease_expires_at_unix, 200);
+        ASSERT_EQ(parsed.lease_nonce, 1);
+        ASSERT(memcmp(parsed.target_triple, f->receipt.target_triple, 64) == 0);
+        ASSERT(zcode_work_pull_pq_lease_active(&parsed, parsed.task_root, 100));
+        ASSERT(zcode_work_pull_pq_lease_active(&parsed, parsed.task_root, 200));
+        ASSERT(!zcode_work_pull_pq_lease_active(&parsed, wrong_task, 150));
+        ASSERT(!zcode_work_pull_pq_lease_active(&parsed, parsed.task_root, 99));
+        ASSERT(!zcode_work_pull_pq_lease_active(&parsed, parsed.task_root, 201));
+        parsed.lease_nonce ^= 2;
+        ASSERT(!zcode_work_pull_pq_lease_active(&parsed, parsed.task_root, 150));
+        ASSERT(zcode_work_pull_pq_verify(f->wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 200, NULL, &parsed));
+        ASSERT(!zcode_work_pull_pq_lease_active(NULL, wrong_task, 150));
+        ASSERT(!zcode_work_pull_pq_lease_active(&parsed, NULL, 150));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool zwn_pq_refuses(const uint8_t *wire, size_t len, uint64_t now,
+                           const uint8_t *pin)
+{
+    struct zcode_work_pull_pq out, before;
+    memset(&out, 0xa5, sizeof(out));
+    memcpy(&before, &out, sizeof(out));
+    return !zcode_work_pull_pq_verify(wire, len, now, pin, &out) &&
+        memcmp(&out, &before, sizeof(out)) == 0;
+}
+
+static int zwn_pq_wire_refusals(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[sizeof(f->wire)], wrong_pk[48];
+    static const size_t offsets[] = {
+        0, 8, 9, 10, 11, 12, 44, 76, 124, 132, 140, 148, 211, 212,
+        VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES - 1
+    };
+    TEST("S368: signed bytes, framing, freshness and worker pin fail closed") {
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            memcpy(wire, f->wire, sizeof(wire));
+            wire[offsets[i]] ^= 1;
+            ASSERT(zwn_pq_refuses(wire, VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES,
+                                  150, f->pk));
+        }
+        ASSERT(zwn_pq_refuses(f->wire, 0, 150, NULL));
+        ASSERT(zwn_pq_refuses(f->wire, 223, 150, NULL));
+        ASSERT(zwn_pq_refuses(f->wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES - 1, 150, NULL));
+        ASSERT(zwn_pq_refuses(f->wire, sizeof(f->wire), 150, NULL));
+        ASSERT(zwn_pq_refuses(f->wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 99, NULL));
+        ASSERT(zwn_pq_refuses(f->wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 201, NULL));
+        memcpy(wrong_pk, f->pk, 48);
+        wrong_pk[0] ^= 1;
+        ASSERT(zwn_pq_refuses(f->wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 150, wrong_pk));
+        ASSERT(zwn_pq_refuses(NULL, VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES,
+                              150, NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static void zwn_pq_damage_fields(struct zcode_work_pull_pq *bad, unsigned i)
+{
+    static const char *const targets[] = {"X-b-c", "a--b", "", "a-b-", "a.b-c-d"};
+    if (i >= 8) {
+        memset(bad->target_triple, 0, 64);
+        memcpy(bad->target_triple, targets[i - 8], strlen(targets[i - 8]));
+        return;
+    }
+    switch (i) {
+    case 0: memset(bad->task_root, 0, 32); break;
+    case 1: memset(bad->input_root, 0, 32); break;
+    case 2: memset(bad->worker_pk, 0, 48); break;
+    case 3: bad->lease_nonce = 0; break;
+    case 4: bad->claimed_at_unix = 201; break;
+    case 5: bad->target_triple[63] = 'x'; break;
+    case 6: memset(bad->target_triple, 'a', 64); break;
+    default: bad->worker_pk[0] ^= 1; break;
+    }
+}
+
+static int zwn_pq_invalid_fields(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    struct zcode_work_pull_pq bad;
+    uint8_t out[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES];
+    uint8_t before[sizeof(out)];
+    TEST("S368: invalid canonical fields never modify signing output") {
+        memset(before, 0xa6, sizeof(before));
+        for (unsigned i = 0; i < 13; ++i) {
+            bad = f->receipt;
+            zwn_pq_damage_fields(&bad, i);
+            memcpy(out, before, sizeof(out));
+            ASSERT(!zcode_work_pull_pq_sign(&bad, f->sk, f->pk, out));
+            ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zwn_pq_secret_refusals(struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t out[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES], before[sizeof(out)];
+    uint8_t bad_sk[96];
+    memcpy(bad_sk, f->sk, 96);
+    TEST("S368: mismatched keys and corrupt secret fail before output commit") {
+        memset(before, 0x67, sizeof(before));
+        memcpy(out, before, sizeof(out));
+        bad_sk[48] ^= 1;
+        ASSERT(!zcode_work_pull_pq_sign(&f->receipt, bad_sk, f->pk, out));
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        bad_sk[48] ^= 1;
+        bad_sk[0] ^= 1;
+        ASSERT(!zcode_work_pull_pq_sign(&f->receipt, bad_sk, f->pk, out));
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        ASSERT(!zcode_work_pull_pq_sign(NULL, f->sk, f->pk, out));
+        ASSERT(!zcode_work_pull_pq_sign(&f->receipt, NULL, f->pk, out));
+        ASSERT(!zcode_work_pull_pq_sign(&f->receipt, f->sk, NULL, out));
+        ASSERT(!zcode_work_pull_pq_sign(&f->receipt, f->sk, f->pk, NULL));
+        ASSERT(memcmp(out, before, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    memory_cleanse(bad_sk, sizeof(bad_sk));
+    return failures;
+}
+
+static int zwn_pq_domain_replay(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[sizeof(f->wire)];
+    size_t sig_len = 0;
+    memcpy(wire, f->wire, sizeof(wire));
+    TEST("S368: another envelope domain cannot authenticate work-pull bytes") {
+        ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.work_pull.pq.v2", wire,
+            VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES, f->sk, 96,
+            wire + VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES,
+            VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES, &sig_len));
+        ASSERT_EQ(sig_len, VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES);
+        ASSERT(zwn_pq_refuses(wire, VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES,
+                              150, NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zwn_pq_signed_noncanonical(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    uint8_t wire[sizeof(f->wire)];
+    size_t sig_len;
+    TEST("S368: authentic signatures cannot bless noncanonical fields") {
+        for (unsigned i = 0; i < 7; ++i) {
+            memcpy(wire, f->wire, sizeof(wire));
+            switch (i) {
+            case 0: memset(wire + 12, 0, 32); break;
+            case 1: memset(wire + 44, 0, 32); break;
+            case 2: memset(wire + 140, 0, 8); break;
+            case 3: wire[211] = 1; break;
+            case 4: wire[148] = 'X'; break;
+            case 5: memset(wire + 132, 0, 8); break;
+            default: memset(wire + 148, 'a', 64); break;
+            }
+            ASSERT(zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+                VCS_ZCODE_WORK_PULL_PQ_DOMAIN, wire,
+                VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES, f->sk, 96,
+                wire + VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES,
+                VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES, &sig_len));
+            ASSERT(zwn_pq_refuses(wire, VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES,
+                                  150, NULL));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zwn_pq_time_boundaries(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    struct zcode_work_pull_pq r = f->receipt, parsed;
+    uint8_t wire[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES];
+    TEST("S368: zero and maximum u64 equal-endpoint leases are inclusive") {
+        for (unsigned i = 0; i < 2; ++i) {
+            r.claimed_at_unix = i ? UINT64_MAX : 0;
+            r.lease_expires_at_unix = r.claimed_at_unix;
+            r.lease_nonce = UINT64_MAX;
+            ASSERT(zcode_work_pull_pq_sign(&r, f->sk, f->pk, wire));
+            ASSERT(zcode_work_pull_pq_verify(wire, sizeof(wire),
+                r.claimed_at_unix, f->pk, &parsed));
+            ASSERT(zcode_work_pull_pq_lease_active(&parsed,
+                parsed.task_root, r.claimed_at_unix));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zwn_pq_aliases(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    union { max_align_t alignment; uint8_t bytes[70000]; } arena;
+    uint8_t before[sizeof(arena.bytes)];
+    static const size_t positions[] = {0, 17000, 34000, 51000};
+    TEST("S368: every sign argument pair refuses exact and partial overlap") {
+        for (unsigned a = 0; a < 4; ++a) {
+            for (unsigned b = a + 1; b < 4; ++b) {
+                for (size_t delta = 0; delta <= 8; delta += 8) {
+                    size_t p[4];
+                    memcpy(p, positions, sizeof(p));
+                    p[b] = p[a] + delta;
+                    memset(arena.bytes, 0xa5, sizeof(arena.bytes));
+                    memcpy(before, arena.bytes, sizeof(before));
+                    ASSERT(!zcode_work_pull_pq_sign(
+                        (const struct zcode_work_pull_pq *)(arena.bytes + p[0]),
+                        arena.bytes + p[1], arena.bytes + p[2],
+                        arena.bytes + p[3]));
+                    ASSERT(memcmp(arena.bytes, before, sizeof(before)) == 0);
+                }
+            }
+        }
+        PASS();
+    } _test_next:;
+    memory_cleanse(&arena, sizeof(arena));
+    memory_cleanse(before, sizeof(before));
+    (void)f;
+    return failures;
+}
+
+static int zwn_pq_verify_aliases(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    struct zcode_work_pull_pq out;
+    uint8_t wire[sizeof(f->wire)], before[sizeof(wire)];
+    memcpy(wire, f->wire, sizeof(wire));
+    memcpy(before, wire, sizeof(before));
+    TEST("S368: verification refuses aliased inputs and output") {
+        ASSERT(!zcode_work_pull_pq_verify(wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 150, NULL,
+            (struct zcode_work_pull_pq *)(void *)wire));
+        ASSERT(memcmp(wire, before, sizeof(wire)) == 0);
+        ASSERT(!zcode_work_pull_pq_verify(wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 150, wire + 76, &out));
+        memset(&out, 0xa5, sizeof(out));
+        ASSERT(!zcode_work_pull_pq_verify(wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 150, out.worker_pk, &out));
+        ASSERT(!zcode_work_pull_pq_verify(wire,
+            VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES, 150, NULL, NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zwn_pq_valid_aliases(const struct zwn_pq_fixture *f)
+{
+    int failures = 0;
+    union { max_align_t alignment; uint8_t bytes[70000]; } arena;
+    uint8_t before[sizeof(arena.bytes)];
+    TEST("S368: otherwise valid signing inputs refuse all six overlapping pairs") {
+        for (unsigned i = 0; i < 6; ++i) {
+            size_t sk = 17000, pk = 34000, out = 51000;
+            switch (i) {
+            case 0: sk = offsetof(struct zcode_work_pull_pq, signature); break;
+            case 1: pk = offsetof(struct zcode_work_pull_pq, worker_pk); break;
+            case 2: out = 8; break;
+            case 3: pk = sk + 48; break;
+            case 4: out = sk + 8; break;
+            default: out = pk + 8; break;
+            }
+            memset(arena.bytes, 0, sizeof(arena.bytes));
+            memcpy(arena.bytes, &f->receipt, sizeof(f->receipt));
+            memcpy(arena.bytes + sk, f->sk, 96);
+            memcpy(arena.bytes + pk, f->pk, 48);
+            memcpy(before, arena.bytes, sizeof(before));
+            ASSERT(!zcode_work_pull_pq_sign(
+                (const struct zcode_work_pull_pq *)(void *)arena.bytes,
+                arena.bytes + sk, arena.bytes + pk, arena.bytes + out));
+            ASSERT(memcmp(arena.bytes, before, sizeof(before)) == 0);
+        }
+        PASS();
+    } _test_next:;
+    memory_cleanse(&arena, sizeof(arena));
+    memory_cleanse(before, sizeof(before));
+    return failures;
+}
+
+static int zwn_pq_receipts(void)
+{
+    int failures = 0;
+    struct zwn_pq_fixture f = {0};
+    TEST("S368: deterministic FIPS 205 work-pull fixture") {
+        ASSERT(zwn_pq_setup(&f));
+        failures += zwn_pq_roundtrip(&f);
+        failures += zwn_pq_wire_refusals(&f);
+        failures += zwn_pq_invalid_fields(&f);
+        failures += zwn_pq_secret_refusals(&f);
+        failures += zwn_pq_domain_replay(&f);
+        failures += zwn_pq_signed_noncanonical(&f);
+        failures += zwn_pq_time_boundaries(&f);
+        failures += zwn_pq_aliases(&f);
+        failures += zwn_pq_verify_aliases(&f);
+        failures += zwn_pq_valid_aliases(&f);
+        PASS();
+    } _test_next:;
+    memory_cleanse(f.sk, sizeof(f.sk));
+    return failures;
+}
+
 static int zwn_t_work_pull_receipts(void)
 {
     int failures = 0;
@@ -8461,6 +8814,7 @@ static int zwn_t_work_pull_receipts(void)
     failures += zwn_t_work_pull_leaf_settle();
     failures += zwn_t_work_pull_leaf_pending();
     failures += zwn_t_work_pull_leaf_pointer_rules();
+    failures += zwn_pq_receipts();
     return failures;
 }
 #endif

@@ -4,7 +4,10 @@
 #include "vcs/zcode_work_pull_receipt.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
+#include "base/serialize_le.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/vcs_object.h"
 
 #include <stdlib.h>
@@ -374,4 +377,173 @@ enum vcs_zcode_work_pull_receipt_result vcs_zcode_work_pull_observe(
                        io, &r);
     return result == VCS_ZCODE_WORK_PULL_RECEIPT_OK
         ? result : pull_observe_clear(io, result);
+}
+
+/* PQ leases deliberately do not share the legacy receipt codec. */
+
+static const uint8_t pull_pq_magic[12] = {
+    'Z', '2', '3', 'W', 'P', 'P', 'Q', 0, 1, 0, 1, 0
+};
+
+struct pull_pq_range {
+    const void *data;
+    size_t size;
+};
+
+static bool pull_pq_disjoint(const struct pull_pq_range *ranges, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t a = (uintptr_t)ranges[i].data;
+        if (!a || ranges[i].size > UINTPTR_MAX - a)
+            return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)ranges[j].data;
+            if (a < b + ranges[j].size && b < a + ranges[i].size)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool pull_pq_target_char(unsigned char c)
+{
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789_";
+    return memchr(alphabet, c, sizeof(alphabet) - 1u) != NULL;
+}
+
+static bool pull_pq_padding(const char target[64], size_t start)
+{
+    for (size_t i = start; i < 64; ++i)
+        if (target[i])
+            return false;
+    return true;
+}
+
+static bool pull_pq_target(const char target_triple[64])
+{
+    size_t parts = 0, component = 0, i = 0;
+    for (; i < 64 && target_triple[i]; ++i) {
+        unsigned char c = (unsigned char)target_triple[i];
+        if (c == '-') {
+            if (!component || ++parts > 2)
+                return false;
+            component = 0;
+        } else {
+            if (!pull_pq_target_char(c))
+                return false;
+            ++component;
+        }
+    }
+    if (i == 64 || parts != 2 || !component)
+        return false;
+    return pull_pq_padding(target_triple, i);
+}
+
+static bool pull_pq_shape(const struct zcode_work_pull_pq *r)
+{
+    return zcl_bytes_any_set(r->task_root, 32) &&
+        zcl_bytes_any_set(r->input_root, 32) &&
+        zcl_bytes_any_set(r->worker_pk, 48) && r->lease_nonce != 0 &&
+        r->lease_expires_at_unix >= r->claimed_at_unix &&
+        pull_pq_target(r->target_triple);
+}
+
+static void pull_pq_body(const struct zcode_work_pull_pq *r,
+                         uint8_t wire[VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES])
+{
+    memcpy(wire, pull_pq_magic, sizeof(pull_pq_magic));
+    memcpy(wire + 12, r->task_root, 32);
+    memcpy(wire + 44, r->input_root, 32);
+    memcpy(wire + 76, r->worker_pk, 48);
+    zcl_write_u64_le(wire + 124, r->claimed_at_unix);
+    zcl_write_u64_le(wire + 132, r->lease_expires_at_unix);
+    zcl_write_u64_le(wire + 140, r->lease_nonce);
+    memcpy(wire + 148, r->target_triple, 64);
+}
+
+bool zcode_work_pull_pq_sign(const struct zcode_work_pull_pq *r,
+    const uint8_t sk[96], const uint8_t pk[48],
+    uint8_t out[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES])
+{
+    const struct pull_pq_range ranges[] = {
+        {r, sizeof(*r)}, {sk, 96}, {pk, 48},
+        {out, VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES},
+    };
+    if (!pull_pq_disjoint(ranges, 4))
+        return false;
+    if (!pull_pq_shape(r) || memcmp(pk, sk + 48, 48) != 0 ||
+        memcmp(pk, r->worker_pk, 48) != 0)
+        return false;
+    uint8_t staged[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES] = {0};
+    size_t sig_len = 0;
+    pull_pq_body(r, staged);
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_ZCODE_WORK_PULL_PQ_DOMAIN, staged,
+        VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES, sk, 96,
+        staged + VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES,
+        VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES, &sig_len);
+    if (ok)
+        ok = sig_len == VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES &&
+            zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                VCS_ZCODE_WORK_PULL_PQ_DOMAIN, staged,
+                VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES, pk, 48,
+                staged + VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES, sig_len);
+    if (ok)
+        memcpy(out, staged, sizeof(staged));
+    memory_cleanse(staged, sizeof(staged));
+    return ok;
+}
+
+static bool pull_pq_authentic(const struct zcode_work_pull_pq *r,
+                              uint64_t now)
+{
+    if (!pull_pq_shape(r) || now < r->claimed_at_unix ||
+        now > r->lease_expires_at_unix)
+        return false;
+    uint8_t body[VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES];
+    pull_pq_body(r, body);
+    bool ok = zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        VCS_ZCODE_WORK_PULL_PQ_DOMAIN, body, sizeof(body), r->worker_pk, 48,
+        r->signature, sizeof(r->signature));
+    memory_cleanse(body, sizeof(body));
+    return ok;
+}
+
+bool zcode_work_pull_pq_verify(const uint8_t *wire, size_t wire_len,
+    uint64_t now, const uint8_t expected_worker[48],
+    struct zcode_work_pull_pq *out)
+{
+    const struct pull_pq_range ranges[] = {
+        {wire, wire_len}, {out, sizeof(*out)}, {expected_worker, 48},
+    };
+    if (!pull_pq_disjoint(ranges, expected_worker ? 3 : 2) ||
+        wire_len != VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES)
+        return false;
+    if (memcmp(wire, pull_pq_magic, sizeof(pull_pq_magic)) != 0)
+        return false;
+    struct zcode_work_pull_pq staged = {0};
+    memcpy(staged.task_root, wire + 12, 32);
+    memcpy(staged.input_root, wire + 44, 32);
+    memcpy(staged.worker_pk, wire + 76, 48);
+    staged.claimed_at_unix = zcl_read_u64_le(wire + 124);
+    staged.lease_expires_at_unix = zcl_read_u64_le(wire + 132);
+    staged.lease_nonce = zcl_read_u64_le(wire + 140);
+    memcpy(staged.target_triple, wire + 148, 64);
+    memcpy(staged.signature, wire + VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES,
+           sizeof(staged.signature));
+    bool pinned = !expected_worker ||
+        memcmp(expected_worker, staged.worker_pk, 48) == 0;
+    bool ok = pinned && pull_pq_authentic(&staged, now);
+    if (ok)
+        memcpy(out, &staged, sizeof(staged));
+    memory_cleanse(&staged, sizeof(staged));
+    return ok;
+}
+
+bool zcode_work_pull_pq_lease_active(const struct zcode_work_pull_pq *r,
+    const uint8_t task_root[32], uint64_t now)
+{
+    return r && task_root &&
+        memcmp(r->task_root, task_root, 32) == 0 &&
+        pull_pq_authentic(r, now);
 }

@@ -153,4 +153,42 @@ enum vcs_zcode_work_pull_receipt_result vcs_zcode_work_pull_receipt_reverify(
     struct vcs_package_store *store,
     const struct vcs_zcode_work_receipt_v1 *receipt);
 
+
+/* S368: independent, allocation-free SHAKE-192s worker lease. This is not
+ * an accepted-work receipt and confers no execution or acceptance authority.
+ * Wire: magic[8], le16(version=1), le16(algorithm=1), task[32], input[32],
+ * worker[48], le64(issued), le64(expires), le64(lease_nonce), target_triple[64], sig[16224].
+ * Target has three nonempty lowercase ASCII/digit/underscore components,
+ * separated by exactly two hyphens, a NUL, then only zero padding.
+ * Sign and verify arguments must be pairwise disjoint (including read-only
+ * inputs). The lease predicate permits its task argument inside receipt.
+ * Outputs remain byte-for-byte unchanged on failure. */
+#define VCS_ZCODE_WORK_PULL_PQ_DOMAIN "z23.zcode.work_pull.pq.v1"
+#define VCS_ZCODE_WORK_PULL_PQ_BODY_BYTES 212u
+#define VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES 16224u
+#define VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES 16436u
+struct zcode_work_pull_pq {
+    uint8_t task_root[32];
+    uint8_t input_root[32];
+    uint8_t worker_pk[48];
+    uint64_t claimed_at_unix;
+    uint64_t lease_expires_at_unix;
+    uint64_t lease_nonce;
+    char target_triple[64];
+    uint8_t signature[VCS_ZCODE_WORK_PULL_PQ_SIGNATURE_BYTES];
+};
+[[nodiscard]] bool zcode_work_pull_pq_sign(
+    const struct zcode_work_pull_pq *receipt,
+    const uint8_t secret_key[96], const uint8_t public_key[48],
+    uint8_t wire_out[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES]);
+[[nodiscard]] bool zcode_work_pull_pq_verify(
+    const uint8_t *wire, size_t wire_len, uint64_t now_unix,
+    const uint8_t expected_worker[48],
+    struct zcode_work_pull_pq *receipt_out);
+/* Rechecks the signature, task binding and inclusive freshness interval.
+ * A fabricated or mutated decoded struct is never sufficient evidence. */
+[[nodiscard]] bool zcode_work_pull_pq_lease_active(
+    const struct zcode_work_pull_pq *receipt,
+    const uint8_t task_root[32], uint64_t now_unix);
+
 #endif /* ZCL_VCS_ZCODE_WORK_PULL_RECEIPT_H */
