@@ -761,7 +761,8 @@ static char *rpc_finish_reply(char *buf, size_t len, size_t cap,
         free(buf);
         return rpc_transport_error(
             "node answered only partially before the deadline (truncated "
-            "reply) — the node is busy or wedged; retry, or inspect "
+            "reply). The response is incomplete. Try again shortly. "
+            "If this continues, check node health with "
             "`ops state --subsystem=supervisor`");
     }
     return buf;

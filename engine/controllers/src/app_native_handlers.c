@@ -70,7 +70,7 @@ char *zcl_native_zslp_listtokens_body(const struct json_value *args,
     if (!out) {
         err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
         snprintf(err->message, sizeof(err->message),
-                 "could not serialize the wrapped token index");
+                 "The token list could not be prepared. Try again shortly.");
         LOG_NULL("native.app", "tokens.list wrap alloc failed (%zu bytes)",
                  need + 1);
     }
@@ -127,8 +127,8 @@ char *zcl_native_app_protocols_body(const struct json_value *args,
     if (!out) {
         err->status = ZCL_NATIVE_BODY_INTERNAL;
         snprintf(err->message, sizeof(err->message),
-                 "could not build or serialize the application protocols "
-                 "index");
+                 "The application protocol list could not be prepared. "
+                 "Try again shortly.");
         LOG_NULL("native.app", "app.protocols index build failed");
     }
     return out;

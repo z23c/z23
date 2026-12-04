@@ -35,7 +35,8 @@ void status_push_json_error(struct json_value *obj,
     struct json_value err;
     json_init(&err);
     json_set_object(&err);
-    json_push_kv_str(&err, "message", message ? message : "unknown error");
+    json_push_kv_str(&err, "message", message ? message :
+                     "Status details could not be loaded. Try again shortly.");
     json_push_kv(obj, err_key, &err);
     json_free(&err);
 }
