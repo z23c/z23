@@ -31,7 +31,7 @@ static struct vcs_swarm_receipt_session *receipt_session(
     s_session = vcs_swarm_receipt_session_open(zcode_dir);
     if (!s_session)
         LOG_ERROR("net.zcode_swarm",
-                  "receipt identity unavailable; receipts stay off");
+                  "Package delivery receipts are disabled because the signing identity could not be opened. Check the package directory and its permissions before restarting.");
     return s_session;
 }
 

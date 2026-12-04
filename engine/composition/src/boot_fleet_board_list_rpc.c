@@ -50,7 +50,7 @@ void fb_op_show(struct node_db *ndb, const struct json_value *in,
         !fb_render_post_fields(result, &row, true) ||
         !fb_show_store_offset(result, &row))
         fb_error(result, "READ_PROJECTION_FAILED",
-                 "cannot faithfully construct the post; retry the read");
+                 "The complete post could not be prepared for display. Please try reading it again.");
 }
 bool fb_render_list(struct json_value *result,
                            const struct db_fleet_board_post *rows, int n)

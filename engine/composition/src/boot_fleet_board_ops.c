@@ -73,13 +73,13 @@ bool boot_fleet_board_answer_catalog(const struct json_value *params, bool help,
     in = fb_input(params);
     op = in ? fb_str(in, "op", NULL) : NULL;
     if (!op || !op[0]) {
-        fb_error(result, "MISSING_OP", "op is required");
+        fb_error(result, "MISSING_OP", "Choose an action with op; use op=ops to see the available actions.");
         return true;
     }
     if (strcmp(op, "ops") == 0) {
         if (!boot_fleet_board_ops_write(result))
             fb_error(result, "BOARD_ALLOC_FAILED",
-                     "the op list could not be built");
+                     "The list of available actions could not be prepared. Please try again.");
         return true;
     }
     *in_out = in;
