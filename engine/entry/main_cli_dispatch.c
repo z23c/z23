@@ -86,7 +86,12 @@ static int cli_take_datadir_flag(const char *arg, struct cli_target_args *t)
      * re-check so the copy never depends on that ordering. */
     if (cli_flag_value_overflows_path_buffer(arg))
         return cli_refuse_overlong_datadir(arg);
-    snprintf(t->datadir, t->datadir_cap, "%s", arg + 9);
+    size_t length = strlen(arg + 9);
+    if (!t->datadir || length >= t->datadir_cap) {
+        fprintf(stderr, "error=DATADIR_TOO_LONG detail=selected datadir buffer cannot hold the complete path\n");
+        return ZCL_COMMAND_EXIT_INVALID;
+    }
+    memcpy(t->datadir, arg + 9, length + 1);
     t->datadir_set = true;
     return CLI_ARGS_OK;
 }
@@ -170,7 +175,7 @@ static int cli_take_positional(const char *arg, struct cli_target_args *t)
         t->method = arg;
         return CLI_ARGS_OK;
     }
-    if (t->nparams >= CLI_MAX_PARAMS) {
+    if (!t->params || t->nparams < 0 || t->nparams >= CLI_MAX_PARAMS) {
         fprintf(stderr, "Too many RPC parameters (max %d)\n", CLI_MAX_PARAMS);
         return 1;
     }

@@ -14,6 +14,8 @@
 #include "test/test_core.h"
 #include "controllers/rpc_client.h"
 #include "rpc/client.h"
+#include "kernel/command_registry.h"
+#include "../../../engine/entry/main_cli_dispatch.h"
 #include "test/test_rpc_priv.h"
 #include "base/safe_alloc.h"
 #include "platform/socket_compat.h"
@@ -637,6 +639,7 @@ int check_rpc_node_client_sends_max_sized_request(void)
 #include "../../../engine/entry/main_cli_modes.c"
 #include "../../../engine/entry/main_cli_modes_repair_utxos.c"
 #undef ZCL_RPC_COMPOSER_TEST
+#include "../../../engine/entry/main_cli_dispatch.c"
 
 static bool rpc_test_prefix_equal(const struct json_value *actual,
                                   const struct json_value *expected)
@@ -765,6 +768,57 @@ static bool rpc_test_repair_numbers(void)
     return true;
 }
 
+static bool rpc_test_datadir_bounds(void)
+{
+    char path[4] = "old";
+    char *directory[] = {"z23", "-datadir=abcd"};
+    struct cli_target_args t = {.datadir = path, .datadir_cap = sizeof(path)};
+    if (cli_parse_target_args(2, directory, &t) != ZCL_COMMAND_EXIT_INVALID ||
+        strcmp(path, "old") != 0 || t.datadir_set)
+        return false;
+    t.datadir_cap = 0;
+    directory[1] = "-datadir=";
+    if (cli_parse_target_args(2, directory, &t) != ZCL_COMMAND_EXIT_INVALID ||
+        strcmp(path, "old") != 0 || t.datadir_set)
+        return false;
+    t.datadir = NULL;
+    t.datadir_cap = sizeof(path);
+    if (cli_parse_target_args(2, directory, &t) != ZCL_COMMAND_EXIT_INVALID ||
+        t.datadir_set)
+        return false;
+    t.datadir = path;
+    directory[1] = "-datadir=abc";
+    if (cli_parse_target_args(2, directory, &t) != CLI_ARGS_OK ||
+        strcmp(path, "abc") != 0 || !t.datadir_set)
+        return false;
+    return true;
+}
+
+static bool rpc_test_positional_bounds(void)
+{
+    struct cli_target_args t = {0};
+    const char *params[CLI_MAX_PARAMS] = {0};
+    char *positional[] = {"z23", "value"};
+    t.method = "getinfo";
+    t.params = params;
+    t.nparams = -1;
+    if (cli_parse_target_args(2, positional, &t) != 1 || t.nparams != -1)
+        return false;
+    t.nparams = CLI_MAX_PARAMS;
+    if (cli_parse_target_args(2, positional, &t) != 1 ||
+        t.nparams != CLI_MAX_PARAMS)
+        return false;
+    t.nparams = 0;
+    t.params = NULL;
+    if (cli_parse_target_args(2, positional, &t) != 1 || t.nparams != 0)
+        return false;
+    t.params = params;
+    t.nparams = CLI_MAX_PARAMS - 1;
+    return cli_parse_target_args(2, positional, &t) == CLI_ARGS_OK &&
+           t.nparams == CLI_MAX_PARAMS &&
+           strcmp(params[CLI_MAX_PARAMS - 1], "value") == 0;
+}
+
 int check_rpc_string_conversion_cases(void)
 {
     printf("rpc_convert_values string allocation refusal and null policy... ");
@@ -775,6 +829,8 @@ int check_rpc_string_conversion_cases(void)
     ok = rpc_test_allocation_sweep(false) && ok;
     ok = rpc_test_allocation_sweep(true) && ok;
     ok = rpc_test_repair_numbers() && ok;
+    ok = rpc_test_datadir_bounds() && ok;
+    ok = rpc_test_positional_bounds() && ok;
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
