@@ -22,13 +22,13 @@ static const struct agent_contract_review_surface g_agent_review_surfaces[] = {
         "progress.kv fact log plus reducer stages; projections and API are derived views"),
     REVIEW_FIELD(
         "agentops.architecture_review", 2, "best_existing_primitive",
-        "diagnostics_registry + dumpstate: one table maps subsystem names to C dumpers"),
+        "Use dumpstate to inspect a subsystem; diagnostics_registry lists the available names"),
     REVIEW_FIELD(
         "agentops.architecture_review", 3, "main_dry_problem",
-        "native CLI, live RPC, REST, and helper scripts still expose overlapping shapes"),
+        "Command-line, RPC, REST, and helper scripts still return the same information in different formats"),
     REVIEW_FIELD(
         "agentops.architecture_review", 4, "api_direction",
-        "one C-owned JSON builder per contract; transports proxy it without reshaping"),
+        "Build each JSON response once in C and return the same format through every interface"),
     REVIEW_FIELD(
         "agentops.architecture_review", 5, "preferred_payload",
         "versioned JSON with direct decision fields and explicit drill-down commands"),

@@ -104,6 +104,6 @@ void agent_push_contract_transport_summary_json(struct json_value *arr)
 
     agent_transport_push_str(arr, native);
     agent_transport_push_str(arr,
-                             rest_first ? "rest: no REST-only agent route"
+                             rest_first ? "rest: no REST-only agent route; use a native command listed above"
                                         : rest);
 }

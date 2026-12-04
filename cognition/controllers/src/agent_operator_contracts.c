@@ -93,8 +93,8 @@ void agent_push_condition_summary_contract_json(
     json_push_kv_str(&obj, "native_state_command",
                      "z23 dumpstate condition_engine");
     json_push_kv_str(&obj, "semantics",
-                     "summary only; use native_state_command for the registered "
-                     "condition list, attempts, thresholds, and detail");
+                     "For the full condition list, retry attempts, limits, and details, "
+                     "run z23 dumpstate condition_engine (native_state_command)");
     json_push_kv(out, "conditions", &obj);
     json_free(&obj);
 }
