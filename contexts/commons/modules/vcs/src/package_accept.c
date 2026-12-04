@@ -72,7 +72,7 @@ struct vcs_package_accept *vcs_package_accept_new(void)
     struct vcs_package_accept *accept =
         zcl_malloc(sizeof(*accept), "vcs_package_accept");
     if (!accept)
-        LOG_NULL("vcs.accept", "alloc package accept");
+        LOG_NULL("vcs.accept", "Not enough memory to check package acceptance. Close unused applications and try again.");
     accept->pubs = NULL;
     accept->pubs_count = 0;
     accept->pubs_cap = 0;

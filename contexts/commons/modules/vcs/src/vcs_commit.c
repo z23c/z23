@@ -63,7 +63,7 @@ static bool read_preimage_fields(const uint8_t *in, struct vcs_commit *out)
     size_t off = 0;
     out->version = vcs_rd_u32le(in + off); off += 4;
     if (out->version != VCS_COMMIT_VERSION)
-        LOG_FAIL("vcs", "bad commit version %u", out->version);
+        LOG_FAIL("vcs", "Cannot read commit version %u. Check that your Z23 version supports this commit format.", out->version);
     memcpy(out->parent, in + off, 32); off += 32;
     memcpy(out->tree_hash, in + off, 32); off += 32;
     memcpy(out->sealset_hash, in + off, 32); off += 32;
