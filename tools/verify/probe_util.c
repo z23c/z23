@@ -22,7 +22,8 @@ extern char **environ;
 void pu_argv_add(struct pu_argv *a, const char *arg)
 {
     if (a->n >= PU_ARGV_MAX) {
-        fputs("probe_util: argument vector full\n", stderr);
+        fputs("probe_util: argument vector full. "
+              "Reduce the number of arguments and try again.\n", stderr);
         exit(70);
     }
     a->v[a->n++] = arg;
@@ -48,7 +49,8 @@ const char *pu_at(const char *dir, const char *name)
     char *p = slot[next++ % 8u];
     pu_poll_signal();
     if (snprintf(p, PU_PATH_MAX, "%s/%s", dir, name) >= (int)PU_PATH_MAX) {
-        fputs("probe_util: path too long\n", stderr);
+        fputs("probe_util: path too long. "
+              "Use a shorter directory or file name and try again.\n", stderr);
         exit(70);
     }
     return p;

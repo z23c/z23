@@ -31,15 +31,16 @@ struct probe {
 static int validate(const char *compiler, const char *standard)
 {
     if (strcmp(standard, "-std=c23") != 0 && strcmp(standard, "-std=c2x") != 0) {
-        fprintf(stderr, "unsupported standard: %s\n", standard);
+        fprintf(stderr, "unsupported standard: %s. Use -std=c23 or -std=c2x.\n", standard);
         return 2;
     }
     if (compiler[0] != '/') {
-        fputs("compiler path must be absolute\n", stderr);
+        fputs("compiler path must be absolute. Use /usr/bin/gcc for this check.\n", stderr);
         return 2;
     }
     if (strcmp(compiler, "/usr/bin/gcc") != 0) {
-        fputs("qualification supports only root-owned /usr/bin/gcc\n", stderr);
+        fputs("qualification supports only root-owned /usr/bin/gcc. "
+              "Run this check with /usr/bin/gcc.\n", stderr);
         return 2;
     }
     return 0;

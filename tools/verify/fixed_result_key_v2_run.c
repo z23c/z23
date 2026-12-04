@@ -34,7 +34,8 @@ static int frk_selftest(void)
     bool ok = true;
     for (const char *const *s = frk_sources; *s; ++s)
         if (access(*s, R_OK) != 0) {
-            fprintf(stderr, "missing compile input: %s\n", *s);
+            fprintf(stderr, "missing compile input: %s. "
+                    "Run from the repository root and check that this file is readable.\n", *s);
             ok = false;
         }
     puts(ok ? "fixed_result_key_v2_run_selftest=PASS"
@@ -50,7 +51,8 @@ static int frk_run(void)
     const char *scratch = getenv("TMPDIR");
     int rc;
     if (!scratch || scratch[0] != '/') {
-        fputs("usage: run from the repository root through devbuild\n", stderr);
+        fputs("usage: run from the repository root through devbuild. "
+              "TMPDIR must name an absolute path to a scratch directory.\n", stderr);
         return 2;
     }
     if (snprintf(templ, sizeof templ, "%s/z23-fixed-key-v2.XXXXXX", scratch) >=
