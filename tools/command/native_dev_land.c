@@ -13208,6 +13208,7 @@ static bool dl_step_scope_pick(const struct zcl_command_request *req,
                 dl_reason_or_path(why, qpath));
         return false;
     }
+    dlrb_preview_tend(rows, count);
     bool have = dl_step_pick_row(rows, count, &pick, &inflight);
     free(rows);
     return dl_step_scope_pick(req, reply, have, &pick);
@@ -13279,7 +13280,8 @@ static bool dl_step_enter(const struct zcl_command_request *req,
         return false;
     if (!json_get(req->input, "seq"))
         dl_pool_sweep_and_log(d);
-    return true;
+    /* Release cleared or expired parked rows before picking the next row. */
+    return dlrb_tend_report(d, reply);
 }
 
 static void dl_step_queue_precheck(const struct zcl_command_request *req,
@@ -13342,9 +13344,6 @@ static void dl_step(const struct zcl_command_request *req,
         dl_unlock(slot);
         return;
     }
-    /* Release the parked rows of a red-main episode that cleared or aged
-     * out before picking, so they rebase and prove again in queue order. */
-    dlrb_tend(&d);
     char queue_why[128] = {0};
     if (!dl_load_rows(qpath, &rows, &nrows, queue_why,
                       sizeof(queue_why))) {

@@ -184,6 +184,10 @@ bool dlrb_on_failure(const struct dl_dirs *d, struct dl_row *row,
 void dlrb_on_pass(const struct dl_dirs *d, struct dl_row *row);
 /* Release the parked rows of every episode that is no longer live. */
 void dlrb_tend(const struct dl_dirs *d);
+/* Report durable releases or a queue failure. A false result stops the step. */
+bool dlrb_tend_report(const struct dl_dirs *d, struct zcl_command_reply *reply);
+/* Project expiry onto a private queue snapshot for scoped row selection. */
+void dlrb_preview_tend(struct dl_row *rows, size_t n);
 bool dlrb_push_status(struct json_value *data, const struct dl_row *rows,
                       size_t n);
 bool dlrb_screen(const struct dl_row *rows, size_t n, char *screen,

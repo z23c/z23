@@ -390,14 +390,14 @@ size_t dlrb_append(const struct dl_row *r, char *out, size_t cap,
 }
 
 static bool dlrb_load(const struct dl_dirs *d, struct dl_row **rows,
-                      size_t *n)
+                      size_t *n, char *why, size_t why_cap)
 {
     char qpath[4096 + 32];
     *rows = NULL;
     *n = 0;
     return snprintf(qpath, sizeof(qpath), "%s/queue.jsonl", d->land) <
                (int)sizeof(qpath) &&
-           dl_load_rows(qpath, rows, n, NULL, 0);
+           dl_load_rows(qpath, rows, n, why, why_cap);
 }
 
 /* The paths base..local changes, through the land leaf's git seam. */
@@ -838,7 +838,7 @@ static bool dlrb_decide(const struct dl_dirs *d, const struct dl_row *row,
     (void)snprintf(m->group, sizeof(m->group), "%s", group);
     m->at = now;
     *fresh = false;
-    if (!dlrb_load(d, &rows, &n))
+    if (!dlrb_load(d, &rows, &n, NULL, 0))
         return false;
     park = dlrb_live_mark(rows, n, group, p, now, m) ||
            dlrb_memory_mark(rows, n, row, group, p, now, m);
@@ -1006,6 +1006,7 @@ static void dlrb_release_one(struct dl_row *r, const struct dlrb_release *rel,
 static int dlrb_release_rows(struct dl_row *rows, size_t n, void *context)
 {
     struct dlrb_release *rel = context;
+    bool changed = false;
     for (size_t i = 0; i < n; i++) {
         struct dlrb_mark m;
         if (strcmp(rows[i].state, "queued") != 0 ||
@@ -1013,34 +1014,143 @@ static int dlrb_release_rows(struct dl_row *rows, size_t n, void *context)
             strcmp(m.group, rel->group) != 0 ||
             (!dlrb_is_parked(&rows[i]) && !rel->clear))
             continue;
+        if (dlrb_is_parked(&rows[i]))
+            rel->count++;
         dlrb_release_one(&rows[i], rel, &m);
-        rel->count++;
+        changed = true;
     }
-    return rel->count ? 1 : 0;
+    return changed ? 1 : 0;
 }
 
-static void dlrb_release(const struct dl_dirs *d, const char *group,
-                         bool clear, long long stale_before)
+struct dlrb_expiry {
+    struct dlrb_policy policy;
+    long long now;
+    struct dlrb_episode episodes[DLRB_EPISODES];
+    size_t count;
+    size_t released[DLRB_EPISODES];
+};
+
+static const char *dlrb_expiry_reason(const struct dlrb_expiry *exp,
+                                      const struct dlrb_episode *episode)
 {
-    struct dlrb_release rel = { group, clear, stale_before, 0 };
-    (void)dl_rows_edit(d, dlrb_release_rows, &rel);
+    if (!exp->policy.enabled)
+        return "breaker_disabled";
+    if (episode->since_at < exp->now - exp->policy.max_s)
+        return "episode_expired";
+    if (episode->newest_at < exp->now - exp->policy.age_s)
+        return "evidence_expired";
+    return NULL;
+}
+
+static bool dlrb_expiry_scan(struct dlrb_expiry *exp, const struct dl_row *rows,
+                             size_t n)
+{
+    exp->count = dlrb_episodes(rows, n, exp->episodes, DLRB_EPISODES);
+    for (size_t i = 0; i < exp->count; i++)
+        if (dlrb_expiry_reason(exp, &exp->episodes[i]))
+            return true;
+    return false;
+}
+
+static int dlrb_expire_rows(struct dl_row *rows, size_t n, void *context)
+{
+    struct dlrb_expiry *exp = context;
+    bool changed = false;
+    if (!dlrb_expiry_scan(exp, rows, n))
+        return 0;
+    for (size_t i = 0; i < exp->count; i++) {
+        const struct dlrb_episode *episode = &exp->episodes[i];
+        if (!dlrb_expiry_reason(exp, episode))
+            continue;
+        struct dlrb_release rel = { episode->group, !exp->policy.enabled,
+                                     exp->now - exp->policy.max_s, 0 };
+        if (dlrb_release_rows(rows, n, &rel))
+            changed = true;
+        exp->released[i] = rel.count;
+    }
+    return changed ? 1 : 0;
+}
+
+void dlrb_preview_tend(struct dl_row *rows, size_t n)
+{
+    struct dlrb_expiry exp = { .now = dlrb_now() };
+    dlrb_policy_read(&exp.policy);
+    (void)dlrb_expire_rows(rows, n, &exp);
+}
+
+static bool dlrb_push_release(struct json_value *arr, const struct dlrb_expiry *exp,
+                               size_t i)
+{
+    const struct dlrb_episode *episode = &exp->episodes[i];
+    struct json_value item;
+    json_init(&item);
+    json_set_object(&item);
+    bool ok = json_push_kv_str(&item, "group", episode->group) &&
+              json_push_kv_str(&item, "reason", dlrb_expiry_reason(exp, episode)) &&
+              json_push_kv_int(&item, "evidence_age_s", exp->now - episode->newest_at) &&
+              json_push_kv_int(&item, "episode_age_s", exp->now - episode->since_at) &&
+              json_push_kv_int(&item, "released", (int64_t)exp->released[i]) &&
+              json_push_back(arr, &item);
+    json_free(&item);
+    return ok;
+}
+
+static bool dlrb_push_releases(struct json_value *data, const struct dlrb_expiry *exp)
+{
+    struct json_value arr;
+    size_t released = 0;
+    bool ok = true;
+    json_init(&arr);
+    json_set_array(&arr);
+    for (size_t i = 0; ok && i < exp->count; i++) {
+        if (!exp->released[i])
+            continue;
+        released += exp->released[i];
+        ok = dlrb_push_release(&arr, exp, i);
+    }
+    ok = ok && json_push_kv_int(data, "main_red_released", (int64_t)released) &&
+         json_push_kv(data, "main_red_releases", &arr);
+    json_free(&arr);
+    return ok;
+}
+
+bool dlrb_tend_report(const struct dl_dirs *d, struct zcl_command_reply *reply)
+{
+    struct dlrb_expiry exp = { .now = dlrb_now() };
+    struct dl_row *rows = NULL;
+    size_t n = 0;
+    char why[128] = {0};
+    dlrb_policy_read(&exp.policy);
+    if (!dlrb_load(d, &rows, &n, why, sizeof(why))) {
+        if (reply)
+            dl_fail(reply, "QUEUE_READ_FAILED", "slot", "cannot read the queue file",
+                    why[0] ? why : d->land);
+        return false;
+    }
+    bool expired = dlrb_expiry_scan(&exp, rows, n);
+    free(rows);
+    if (!expired)
+        return true;
+    if (!dl_rows_edit(d, dlrb_expire_rows, &exp)) {
+        if (reply) {
+            (void)json_push_kv_int(&reply->data, "main_red_released", 0);
+            dl_fail(reply, "QUEUE_WRITE_FAILED", "main_red_release",
+                    "cannot durably rewrite the queue to release parked rows", d->land);
+        }
+        return false;
+    }
+    if (reply && !dlrb_push_releases(&reply->data, &exp)) {
+        dl_fail(reply, "REPLY_BUILD_FAILED", "main_red_release",
+                "cannot build the parked-row release report", d->land);
+        return false;
+    }
+    return true;
 }
 
 void dlrb_tend(const struct dl_dirs *d)
 {
-    struct dlrb_policy p;
-    struct dlrb_episode e[DLRB_EPISODES];
-    struct dl_row *rows = NULL;
-    size_t n = 0;
-    dlrb_policy_read(&p);
-    if (!dlrb_load(d, &rows, &n))
-        return;
-    size_t count = dlrb_episodes(rows, n, e, DLRB_EPISODES);
-    free(rows);
-    long long now = dlrb_now();
-    for (size_t i = 0; i < count; i++)
-        if (!p.enabled || !dlrb_episode_live(&e[i], &p, now))
-            dlrb_release(d, e[i].group, !p.enabled, now - p.max_s);
+    if (!dlrb_tend_report(d, NULL))
+        fprintf(stderr, "dev land: cannot tend parked episodes in %s\n", d->land);
 }
 
 /* ── clearing ────────────────────────────────────────────────────────── */
@@ -1184,7 +1294,7 @@ void dlrb_on_pass(const struct dl_dirs *d, struct dl_row *row)
     struct dl_row *rows = NULL;
     size_t n = 0;
     dlrb_policy_read(&p);
-    if (!p.enabled || !dlrb_load(d, &rows, &n))
+    if (!p.enabled || !dlrb_load(d, &rows, &n, NULL, 0))
         return;
     dlrb_marked_groups(rows, n, &gs);
     free(rows);
@@ -1196,6 +1306,7 @@ void dlrb_on_pass(const struct dl_dirs *d, struct dl_row *row)
     for (size_t i = 0; i < gs.n; i++) {
         if (!dlrb_proof_ran(d, row, gs.g[i]))
             continue;
+        size_t mark_len = strlen(mk.group);
         /* A group the marker cannot name must keep its evidence and its
          * parked rows, or the landing would clear what it never records. */
         if (!dlrb_list_add(mk.group, sizeof(mk.group), gs.g[i])) {
@@ -1203,9 +1314,15 @@ void dlrb_on_pass(const struct dl_dirs *d, struct dl_row *row)
                         "marker; its evidence stays until a later pass\n");
             continue;
         }
+        struct dlrb_release rel = { gs.g[i], true, 0, 0 };
+        if (!dl_rows_edit(d, dlrb_release_rows, &rel)) {
+            mk.group[mark_len] = '\0';
+            dl_log(row, "main red: cannot durably clear parked rows; "
+                        "the pass will not record this group as cleared\n");
+            continue;
+        }
         dl_log(row, "main red: this proof passed a group with recent "
                     "failures; its evidence and parked rows are cleared\n");
-        dlrb_release(d, gs.g[i], true, 0);
     }
     mk.since = row->seq > 0 ? row->seq : 1;
     mk.since_at = mk.at = dlrb_now();

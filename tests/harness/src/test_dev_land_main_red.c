@@ -754,6 +754,9 @@ static int dlr_case_mine_keys(void)
 #if !defined(_WIN32)
 #include "command/native_dev_land_red_breaker.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #define DLR_REPAIR_GROUP "test_red_fixture"
 
 static bool dlr_repair_branch(struct dlx_rig *rig, int seq, const char *path,
@@ -791,7 +794,7 @@ static bool dlr_repair_call(const char *verb, const char *state, int seq)
     return ok;
 }
 
-static bool dlr_repair_setup(struct dlx_rig *rig, const char *tag)
+static bool dlr_parked_setup(struct dlx_rig *rig, const char *tag)
 {
     char rig_tag[96];
     dlx_isolate(tag);
@@ -809,12 +812,87 @@ static bool dlr_repair_setup(struct dlx_rig *rig, const char *tag)
             !dlr_repair_call("step", i == 3 ? "parked" : "failed", i))
             return false;
     }
+    return true;
+}
+
+static bool dlr_repair_setup(struct dlx_rig *rig, const char *tag)
+{
+    if (!dlr_parked_setup(rig, tag)) return false;
     for (int i = 4; i <= 6; i++) {
         char path[40];
         (void)snprintf(path, sizeof(path), "innocent-%d.txt", i);
         if (!dlr_repair_branch(rig, i, path, NULL)) return false;
     }
     return true;
+}
+
+static int dlr_set_parked_age(struct dl_row *rows, size_t n, void *context)
+{
+    (void)context;
+    if (n != 1 || rows[0].seq != 3 || !dlrb_is_parked(&rows[0]))
+        return -1;
+    (void)snprintf(rows[0].red_main, sizeof(rows[0].red_main),
+                   "parked:" DLR_REPAIR_GROUP ":1:9990:10000");
+    return 1;
+}
+
+static bool dlr_expired_setup(struct dlx_rig *rig)
+{
+    struct dl_dirs d = {0};
+    if (!dlr_parked_setup(rig, "red_expired_only")) return false;
+    dlx_landdir(d.land, sizeof(d.land));
+    return dl_rows_edit(&d, dlr_set_parked_age, NULL) &&
+           setenv("ZCL_LAND_RED_MAIN_AGE_S", "100", 1) == 0 &&
+           setenv("ZCL_LAND_RED_MAIN_MAX_S", "1000", 1) == 0 &&
+           setenv("ZCL_LAND_RED_MAIN_NOW", "10101", 1) == 0;
+}
+
+static int dlr_case_expired_parked_only(void)
+{
+    int failures = 0;
+    struct dlx_call c = {0};
+    char land[1024], temp[1200] = {0};
+    bool blocked = false;
+    TEST("land red main: expired parked-only queue reports a failed rewrite and retries the scoped step") {
+        struct dlx_rig rig;
+        ASSERT(dlr_expired_setup(&rig));
+        dlx_landdir(land, sizeof(land));
+        int len = snprintf(temp, sizeof(temp), "%s/queue.jsonl.tmp", land);
+        ASSERT(len > 0 && len < (int)sizeof(temp));
+        blocked = mkdir(temp, 0700) == 0;
+        ASSERT(blocked);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c));
+        ASSERT_STR_EQ(dlx_err_code(&c), "QUEUE_WRITE_FAILED");
+        ASSERT_EQ(dlx_int(&c, "main_red_released"), 0);
+        dlx_end(&c);
+        ASSERT_EQ(rmdir(temp), 0);
+        blocked = false;
+        dlx_begin(&c, "step");
+        ASSERT(json_push_kv_int(&c.input, "seq", 3));
+        /* Drive uses this same scoped step before it runs the proof. */
+        zcl_native_handle_dev_land(&c.request, &c.reply);
+        ASSERT(dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "started");
+        ASSERT_EQ(dlx_int(&c, "seq"), 3);
+        ASSERT_EQ(dlx_int(&c, "main_red_released"), 1);
+        const struct json_value *releases = dlx_arr(&c, "main_red_releases");
+        ASSERT(releases && releases->num_children == 1);
+        const struct json_value *release = &releases->children[0];
+        ASSERT(dlx_eq_str(json_get_str(json_get(release, "group")), DLR_REPAIR_GROUP));
+        ASSERT(dlx_eq_str(json_get_str(json_get(release, "reason")), "evidence_expired"));
+        ASSERT_EQ(json_get_int(json_get(release, "evidence_age_s")), 101);
+        ASSERT_EQ(json_get_int(json_get(release, "episode_age_s")), 111);
+        PASS();
+    } _test_next:;
+    if (blocked) (void)rmdir(temp);
+    dlx_end(&c);
+    unsetenv("ZCL_LAND_RED_MAIN_NOW");
+    unsetenv("ZCL_LAND_RED_MAIN_AGE_S");
+    unsetenv("ZCL_LAND_RED_MAIN_MAX_S");
+    unsetenv("ZCL_LAND_PROOF_STUB_RED_GROUP");
+    dlx_restore();
+    return failures;
 }
 
 static int dlr_case_repair_paths(void)
@@ -1047,7 +1125,8 @@ static int dlr_case_repair_held_broken(void)
 int test_dev_land_main_red_advisory(void)
 {
 #if !defined(_WIN32)
-    int repair = dlr_case_repair_paths() + dlr_case_repair_git() + dlr_case_repair_first() +
+    int repair = dlr_case_expired_parked_only() + dlr_case_repair_paths() +
+                 dlr_case_repair_git() + dlr_case_repair_first() +
                  dlr_case_repair_held_broken();
 #else
     int repair = 0;
