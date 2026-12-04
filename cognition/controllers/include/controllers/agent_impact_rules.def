@@ -2329,8 +2329,11 @@ AGENT_IMPACT_RULE("engine/services/include/services/build_fabric_worker_report.h
  * profile name and verdict vocabulary are bound by assertion to
  * general-audience.v1 / market_review_state on the hosting path: a rename on
  * either side must fail a test, not drift into a signed statement that no
- * longer means what the node does. */
-AGENT_IMPACT_RULE("contexts/commons/modules/vcs/src/moderation_attestation_object.c|contexts/commons/modules/vcs/src/moderation_attestation_compose.c|contexts/commons/modules/vcs/include/vcs/moderation_attestation.h|tests/harness/src/test_zcode_moderation_attestation.c", "zcode_moderation_attestation file_market_moderation")
+ * longer means what the node does. The FIPS 205 envelope
+ * (z23.commons.moderation_attest.pq.v1, moderation_attestation_pq.c) shares
+ * that vocabulary and that group: its sign-off states the same verdict codes
+ * under a hash-based signature. */
+AGENT_IMPACT_RULE("contexts/commons/modules/vcs/src/moderation_attestation_object.c|contexts/commons/modules/vcs/src/moderation_attestation_compose.c|contexts/commons/modules/vcs/src/moderation_attestation_pq.c|contexts/commons/modules/vcs/include/vcs/moderation_attestation.h|tests/harness/src/test_zcode_moderation_attestation.c", "zcode_moderation_attestation file_market_moderation")
 /* LANE hot-swap reach: the load-verification path and the controller TUs whose
  * module leaf tables it made honest. Before tools/dev/hotswap_verify_so.c
  * every hot-swap test drove hotswap_module_admit() with a struct FABRICATED in

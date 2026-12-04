@@ -23,18 +23,31 @@
  *     attestations from keys the operator did not list can flip serve.
  *  5. MODERATION NEVER TOUCHES CONSENSUS. The same block header gets the
  *     same accept/reject answer, with the same reject_reason and DoS score,
- *     before and after every node in the set attests it HIDDEN. */
+ *     before and after every node in the set attests it HIDDEN.
+ *  6. THE PQ ENVELOPE IS ONE FIPS 205 SIGNATURE over exactly its bound
+ *     fields. The signed bytes, the signature and the moderator pin are
+ *     pinned known answers; the payload is re-derived by hand and verified
+ *     through the raw envelope API; every field, every shape class, every
+ *     alias (including one that wraps the address space) and every missing
+ *     argument fails closed; the pin is the reader's own list and refuses
+ *     before any signature arithmetic. */
 
 #include "test/test_core.h"
 
+#include "base/bytes.h"
+#include "base/cleanse.h"
 #include "base/hex.h"
+#include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "models/review_state.h"
 #include "primitives/block.h"
 #include "services/market_moderation_service.h"
+#include "sha3/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "validation/check_block.h"
 #include "vcs/moderation_attestation.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -1243,6 +1256,881 @@ static int test_moderation_never_gates_consensus(void)
     return failures;
 }
 
+/* ---------------------------------------------------------------------- */
+/* 6. THE PQ ENVELOPE: one FIPS 205 SLH-DSA-SHAKE-192s signature over the  */
+/*    bound statement, and every refusal around it.                        */
+/* ---------------------------------------------------------------------- */
+
+/* Public test material: NIST ACVP SLH-DSA keyGen, SHAKE-192s, tcId 52 and
+ * tcId 53 (platform/modules/slhdsa/tests/slhdsa_vectors.h). */
+static const char pq_moderator_sk_hex[] =
+    "22e218fd23a45bd5a278aa21b074dac17a36e46e3827eef3"
+    "23ba02558513b211afd25f22a22323fcfbe87aac99b9b99a"
+    "767fd586fdb379f246ce9c2bb49e050bdbf280c6abb73860"
+    "eb35c478e9d6ea857fb725bc299eb6a309825ef1ebf4b099";
+static const char pq_stranger_sk_hex[] =
+    "b9aba1df17445b13ae60ed55c30821ed5371e03bad5a9a91"
+    "aee75485c0a32f7706d2f9ad677ca6d73eb4d1399c4e46bb"
+    "1901f970aeecc96c1c19d591f4f2a0eef09530687abceea3"
+    "63e6c325ed0e9f6d462c544879bb10f5ee78e19a03ce5126";
+
+/* Pinned known answers for the statement pq_cases signs. The payload and pin
+ * rows were derived independently with OpenSSL's SHA3-256 over the documented
+ * bytes; the signature row is FIPS 205's deterministic result and is
+ * identical under gcc and clang. A change to any is a WIRE CHANGE and must be
+ * a deliberate schema bump, never a quiet edit. */
+static const char pq_payload_kat[] =
+    "4354121386ee9175b5673133633e45690f0b557bab5fec4dbe438f3cf069b54e";
+static const char pq_signature_kat[] =
+    "90c080493d920d2e0c0bf60e9dc44c5c8da93fc3e303e608ca23f66a579e3811";
+static const char pq_pin_kat[] =
+    "c921c44c6ce1e130b257e723a3c02affca83a83d378000e32ec921ca0a2691a7";
+
+#define PQ_ISSUED_AT INT64_C(1700000000)
+#define PQ_EXPIRES_AT INT64_C(1700600000)
+/* 63 bytes: the slug field at its full width. */
+#define PQ_SLUG \
+    "reviewed.clean.general-audience.v1.two-independent-reviewers.ok"
+#define PQ_STRANGER_SLUG "419-scam"
+#define PQ_ENVELOPE_BYTES (sizeof(struct vcs_moderation_attest_pq))
+#define PQ_SPARE 4096u
+#define PQ_CANARY 0xa5u
+#define PQ_ROOT_BYTES VCS_MODERATION_ATTEST_PQ_ROOT_BYTES
+#define PQ_SK_BYTES VCS_MODERATION_ATTEST_PQ_SECRET_KEY_BYTES
+#define PQ_PK_BYTES VCS_MODERATION_ATTEST_PQ_PUBLIC_KEY_BYTES
+#define PQ_SIG_BYTES VCS_MODERATION_ATTEST_PQ_SIGNATURE_BYTES
+#define PQ_PAYLOAD_BYTES VCS_MODERATION_ATTEST_PQ_PAYLOAD_BYTES
+
+/* Two envelopes and their byte image in one object, so every alias offset
+ * below stays inside a single object and the sanitizers see a true overflow
+ * if the implementation steps outside the span it was given. */
+union pq_arena {
+    struct vcs_moderation_attest_pq envelope[2];
+    uint8_t bytes[2 * sizeof(struct vcs_moderation_attest_pq)];
+};
+
+/* An envelope followed by PQ_SPARE bytes of declared-but-unwritten room. */
+union pq_room {
+    struct vcs_moderation_attest_pq envelope;
+    uint8_t bytes[sizeof(struct vcs_moderation_attest_pq) + PQ_SPARE];
+};
+
+struct pq_fixtures {
+    union pq_room reviewed;
+    struct vcs_moderation_attest_pq hidden;
+};
+
+static void pq_paint(uint8_t *out, size_t len, uint8_t value)
+{
+    memset(out, (int)value, len);
+}
+
+static bool pq_painted(const uint8_t *bytes, size_t len, uint8_t value)
+{
+    for (size_t i = 0; i < len; i++)
+        if (bytes[i] != value) return false;
+    return true;
+}
+
+/* The documented payload laid out by hand: an independent image of what
+ * FIPS 205 must have signed. */
+static void pq_hand_payload(const struct vcs_moderation_attest_pq *envelope,
+                            uint8_t out[PQ_PAYLOAD_BYTES])
+{
+    memset(out, 0, PQ_PAYLOAD_BYTES);
+    memcpy(out, envelope->subject_root, 32);
+    memcpy(out + 32, envelope->evidence_root, 32);
+    memcpy(out + 64, envelope->policy_root, 32);
+    memcpy(out + 96, envelope->moderator_pk, 48);
+    zcl_write_u64_le(out + 144, (uint64_t)envelope->issued_at_unix);
+    zcl_write_u64_le(out + 152, (uint64_t)envelope->expires_at_unix);
+    zcl_write_u32_le(out + 160, envelope->schema_version);
+    zcl_write_u32_le(out + 164, envelope->verdict_code);
+    memcpy(out + 168, envelope->reason_slug, 64);
+}
+
+static bool pq_digest_is(const uint8_t *bytes, size_t len, const char *kat)
+{
+    uint8_t digest[32], expected[32];
+    zcl_sha3_256(bytes, len, digest);
+    return zcl_hex_decode_lower(kat, expected, sizeof expected) &&
+           memcmp(digest, expected, sizeof digest) == 0;
+}
+
+/* A 32-byte value against its pinned hex: the pin is itself a digest. */
+static bool pq_bytes_are(const uint8_t *bytes, size_t len, const char *kat)
+{
+    uint8_t expected[32];
+    return len == sizeof expected &&
+           zcl_hex_decode_lower(kat, expected, sizeof expected) &&
+           memcmp(bytes, expected, len) == 0;
+}
+
+/* The raw envelope API, bypassing this module: what FIPS 205 itself
+ * accepts. */
+static bool pq_raw_verify(enum zcl_slhdsa_envelope_alg alg, const char *domain,
+                          const uint8_t payload[PQ_PAYLOAD_BYTES],
+                          const uint8_t *moderator_pk,
+                          const uint8_t *signature)
+{
+    return zcl_slhdsa_envelope_verify(alg, domain, payload, PQ_PAYLOAD_BYTES,
+                                      moderator_pk, PQ_PK_BYTES, signature,
+                                      PQ_SIG_BYTES);
+}
+
+/* The canonical reviewed_ok statement, signed into (out, out_cap). */
+static enum vcs_moderation_attest_pq_status pq_sign_reviewed(
+    struct vcs_moderation_attest_pq *out, size_t out_cap,
+    const uint8_t *moderator_sk, const uint8_t *subject,
+    const uint8_t *evidence, const uint8_t *policy, const char *slug)
+{
+    return vcs_moderation_attest_pq_sign(out, out_cap, subject, evidence,
+                                         policy, moderator_sk, PQ_ISSUED_AT,
+                                         PQ_EXPIRES_AT,
+                                         VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+                                         slug);
+}
+
+/* Signs the canonical statement through the given buffers and reports
+ * whether the call answered `want` and left the arena exactly as painted. */
+static bool pq_sign_refused(
+    union pq_arena *arena, size_t out_cap, const uint8_t *moderator_sk,
+    const uint8_t *subject, const uint8_t *evidence, const uint8_t *policy,
+    const char *slug, enum vcs_moderation_attest_pq_status want)
+{
+    return pq_sign_reviewed(&arena->envelope[0], out_cap, moderator_sk,
+                            subject, evidence, policy, slug) == want &&
+           pq_painted(arena->bytes, sizeof arena->bytes, PQ_CANARY);
+}
+
+/* Loads one public fixture key, runs the body, and wipes the key on every
+ * exit path, including a failed assertion inside the body. */
+static int pq_with_key(
+    const char *sk_hex,
+    int (*body)(const uint8_t *moderator_sk, void *context), void *context)
+{
+    uint8_t sk[PQ_SK_BYTES];
+    const bool loaded = zcl_hex_decode_lower(sk_hex, sk, sizeof sk);
+    const int failed = loaded ? body(sk, context) : 1;
+    memory_cleanse(sk, sizeof sk);
+    return failed;
+}
+
+#define PQ_VERIFY(envelope) vcs_moderation_attest_pq_verify((envelope), NULL)
+
+static int test_pq_round_trip(const uint8_t moderator_sk[PQ_SK_BYTES],
+                              const struct pq_fixtures *f)
+{
+    int failures = 0;
+    const struct vcs_moderation_attest_pq *envelope = &f->reviewed.envelope;
+    TEST("moderation PQ: sign -> verify round trip, pinned bytes, independent "
+         "FIPS 205 framing") {
+        /* The verifying key travels inside the envelope and is the public
+         * half of the FIPS 205 secret key. */
+        const uint8_t *moderator_pk = moderator_sk + PQ_SK_BYTES - PQ_PK_BYTES;
+        uint8_t payload[PQ_PAYLOAD_BYTES];
+        uint8_t pin[32];
+        uint8_t digest[32];
+        char hex[65];
+
+        ASSERT(memcmp(envelope->moderator_pk, moderator_pk, PQ_PK_BYTES) == 0);
+        ASSERT_EQ(envelope->schema_version, VCS_MODERATION_ATTEST_PQ_VERSION);
+        ASSERT_EQ(envelope->verdict_code,
+                  (uint32_t)VCS_MODERATION_ATTEST_PQ_REVIEWED_OK);
+        ASSERT_EQ(envelope->issued_at_unix, PQ_ISSUED_AT);
+        ASSERT_EQ(envelope->expires_at_unix, PQ_EXPIRES_AT);
+        ASSERT_STR_EQ(envelope->reason_slug, PQ_SLUG);
+        ASSERT_EQ(strlen(PQ_SLUG), (size_t)63);
+        ASSERT_EQ(PQ_VERIFY(envelope), VCS_MODERATION_ATTEST_PQ_OK);
+        /* Capacity beyond the envelope is accepted and nothing lands in it. */
+        ASSERT(pq_painted(f->reviewed.bytes + PQ_ENVELOPE_BYTES, PQ_SPARE,
+                          PQ_CANARY));
+
+        /* PINNED BYTES: the payload, the signature and the moderator pin. */
+        pq_hand_payload(envelope, payload);
+        ASSERT(pq_digest_is(payload, sizeof payload, pq_payload_kat));
+        ASSERT(pq_digest_is(envelope->signature, sizeof envelope->signature,
+                            pq_signature_kat));
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(moderator_pk, pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        ASSERT(pq_bytes_are(pin, sizeof pin, pq_pin_kat));
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(envelope, pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        zcl_sha3_256(envelope->signature, sizeof envelope->signature, digest);
+        zcl_hex_encode(digest, sizeof digest, hex);
+        printf("moderation_attest.pq.v1.signature=%s\n", hex);
+
+        /* INDEPENDENT FRAMING: the hand-built payload verifies under the
+         * documented domain and algorithm, and under nothing else. */
+        ASSERT(pq_raw_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                             VCS_MODERATION_ATTEST_PQ_DOMAIN, payload,
+                             moderator_pk, envelope->signature));
+        ASSERT(!pq_raw_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                              "z23.commons.moderation_attest.pq.v2", payload,
+                              moderator_pk, envelope->signature));
+        ASSERT(!pq_raw_verify(ZCL_SLHDSA_ENV_SHAKE_256S,
+                              VCS_MODERATION_ATTEST_PQ_DOMAIN, payload,
+                              moderator_pk, envelope->signature));
+        payload[100] ^= 0x01u; /* the key named inside the payload */
+        ASSERT(!pq_raw_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                              VCS_MODERATION_ATTEST_PQ_DOMAIN, payload,
+                              moderator_pk, envelope->signature));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_second_moderator(const struct pq_fixtures *f)
+{
+    int failures = 0;
+    const struct vcs_moderation_attest_pq *hidden = &f->hidden;
+    const struct vcs_moderation_attest_pq *reviewed = &f->reviewed.envelope;
+    TEST("moderation PQ: a second moderator, verdict and slug are bound the "
+         "same way") {
+        uint8_t pin[32], reviewed_pin[32];
+        uint8_t payload[PQ_PAYLOAD_BYTES];
+        struct vcs_moderation_attest_pq statement;
+
+        ASSERT_STR_EQ(hidden->reason_slug, PQ_STRANGER_SLUG); /* digit first */
+        ASSERT_EQ(hidden->verdict_code,
+                  (uint32_t)VCS_MODERATION_ATTEST_PQ_HIDDEN);
+        ASSERT_EQ(hidden->issued_at_unix, PQ_ISSUED_AT + 600);
+        ASSERT_EQ(hidden->expires_at_unix, PQ_EXPIRES_AT - 600);
+        ASSERT(memcmp(hidden->moderator_pk, reviewed->moderator_pk,
+                      PQ_PK_BYTES) != 0);
+        ASSERT(memcmp(hidden->signature, reviewed->signature, PQ_SIG_BYTES) !=
+               0);
+        ASSERT_EQ(PQ_VERIFY(hidden), VCS_MODERATION_ATTEST_PQ_OK);
+
+        /* Each moderator verifies under its own pin and under nobody else's:
+         * the pin is what keeps one moderator's bytes from being read as
+         * another's. */
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(hidden->moderator_pk,
+                                                        pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(
+                      reviewed->moderator_pk, reviewed_pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        ASSERT(memcmp(pin, reviewed_pin, sizeof pin) != 0);
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(hidden, pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(hidden, reviewed_pin),
+                  VCS_MODERATION_ATTEST_PQ_PIN);
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(reviewed, pin),
+                  VCS_MODERATION_ATTEST_PQ_PIN);
+
+        /* The zero padding after a short slug is signed: one flipped padding
+         * byte is not the message FIPS 205 signed... */
+        pq_hand_payload(hidden, payload);
+        ASSERT(pq_raw_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                             VCS_MODERATION_ATTEST_PQ_DOMAIN, payload,
+                             hidden->moderator_pk, hidden->signature));
+        payload[168 + 9] ^= 0x01u; /* the first byte after the NUL */
+        ASSERT(!pq_raw_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                              VCS_MODERATION_ATTEST_PQ_DOMAIN, payload,
+                              hidden->moderator_pk, hidden->signature));
+        /* ...and a non-canonical slug is refused by shape, whatever
+         * signature is attached to it. */
+        statement = *hidden;
+        statement.reason_slug[9] = 'x';
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(&statement, pin),
+                  VCS_MODERATION_ATTEST_PQ_SLUG);
+        ASSERT(!vcs_moderation_attest_pq_active(&statement, PQ_ISSUED_AT));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_tamper(const struct pq_fixtures *f)
+{
+    int failures = 0;
+    TEST("moderation PQ: every bound field is under the signature and every "
+         "shape class fails closed") {
+        static const size_t signature_spots[] = {0, 1, 8111, 16222, 16223};
+        const struct vcs_moderation_attest_pq *reviewed =
+            &f->reviewed.envelope;
+        struct vcs_moderation_attest_pq mutated = *reviewed;
+        struct vcs_moderation_attest_pq empty = {0};
+
+        /* ONE FLIPPED BIT in any bound field: the signature no longer covers
+         * the statement, and nothing else notices. */
+        mutated.subject_root[31] ^= 0x01u;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.evidence_root[0] ^= 0x80u;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.policy_root[16] ^= 0x10u;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.moderator_pk[47] ^= 0x01u; /* attributed to another key */
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.issued_at_unix += 1; /* backdated */
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.expires_at_unix += 3600; /* the window extended */
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.verdict_code = VCS_MODERATION_ATTEST_PQ_HIDDEN;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.reason_slug[14] = 'x'; /* the reason */
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        for (size_t i = 0;
+             i < sizeof signature_spots / sizeof signature_spots[0]; i++) {
+            mutated = *reviewed;
+            mutated.signature[signature_spots[i]] ^= 0x01u;
+            ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        }
+
+        /* SHAPE CLASSES: each refused with its own status, before any
+         * signature arithmetic. */
+        ASSERT_EQ(PQ_VERIFY(&empty), VCS_MODERATION_ATTEST_PQ_SCHEMA);
+        mutated.schema_version = 2;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SCHEMA);
+        mutated.schema_version = 0;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SCHEMA);
+        mutated = *reviewed;
+        memset(mutated.subject_root, 0, 32);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_ROOT);
+        mutated = *reviewed;
+        memset(mutated.evidence_root, 0, 32);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_ROOT);
+        mutated = *reviewed;
+        memset(mutated.policy_root, 0, 32);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_ROOT);
+        mutated = *reviewed;
+        mutated.issued_at_unix = 0;
+        mutated.expires_at_unix = 1;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_TIME);
+        mutated = *reviewed;
+        mutated.expires_at_unix = mutated.issued_at_unix; /* never opens */
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_TIME);
+        mutated.expires_at_unix -= 1;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_TIME);
+        /* A sign-off that outlives the cap is not a statement; the cap itself
+         * is shape-legal and only the signature refuses it. */
+        mutated.expires_at_unix =
+            mutated.issued_at_unix + ZCL_MODERATION_MAX_LIFETIME_SECS + 1;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_TIME);
+        mutated.expires_at_unix =
+            mutated.issued_at_unix + ZCL_MODERATION_MAX_LIFETIME_SECS;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        /* Extreme timestamps must not overflow the window check. */
+        mutated.issued_at_unix = 1;
+        mutated.expires_at_unix = INT64_MAX;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_TIME);
+        /* A short window at the very top of the range is shape-legal: the
+         * check subtracts and cannot wrap. Only the signature refuses it. */
+        mutated = *reviewed;
+        mutated.issued_at_unix = INT64_MAX - 1;
+        mutated.expires_at_unix = INT64_MAX;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        mutated = *reviewed;
+        mutated.verdict_code = 0;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_VERDICT);
+        mutated.verdict_code = VCS_MODERATION_ATTEST_PQ_VERDICT_COUNT;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_VERDICT);
+        mutated.verdict_code = UINT32_MAX;
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_VERDICT);
+        mutated = *reviewed;
+        memset(mutated.reason_slug, 0, sizeof mutated.reason_slug);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SLUG);
+        mutated = *reviewed;
+        mutated.reason_slug[0] = 'R';
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SLUG);
+        mutated.reason_slug[8] = ' ';
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SLUG);
+        mutated = *reviewed;
+        memset(mutated.reason_slug, 'a', sizeof mutated.reason_slug);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SLUG);
+        mutated = *reviewed;
+        memset(mutated.moderator_pk, 0, sizeof mutated.moderator_pk);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_KEY);
+        mutated = *reviewed;
+        memset(mutated.signature, 0, sizeof mutated.signature);
+        ASSERT_EQ(PQ_VERIFY(&mutated), VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_pin_gate(const struct pq_fixtures *f)
+{
+    int failures = 0;
+    const struct vcs_moderation_attest_pq *reviewed = &f->reviewed.envelope;
+    TEST("moderation PQ: the pin is the reader's own list and refuses before "
+         "the signature") {
+        uint8_t pin[32], stranger_pin[32], out_pin[32];
+        uint8_t key[PQ_PK_BYTES];
+        struct vcs_moderation_attest_pq forged = *reviewed;
+        struct vcs_moderation_attest_pq impostor = *reviewed;
+
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(
+                      reviewed->moderator_pk, pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        pin[31] ^= 0x01u;
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(reviewed, pin),
+                  VCS_MODERATION_ATTEST_PQ_PIN);
+
+        /* ORDER: a corrupt signature under a pin this reader holds answers
+         * SIGNATURE; the same bytes under a pin it does not hold answer PIN,
+         * which shows the pin refused them before any signature work. */
+        forged.signature[5] ^= 0x01u;
+        pin[31] ^= 0x01u;
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(&forged, pin),
+                  VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        pin[31] ^= 0x01u;
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(&forged, pin),
+                  VCS_MODERATION_ATTEST_PQ_PIN);
+
+        /* A statement re-attributed to a second key. Under that key's pin
+         * the signature refuses it; under the signing moderator's pin the
+         * pin itself refuses it, because the key inside is not that one. */
+        memcpy(impostor.moderator_pk, f->hidden.moderator_pk, PQ_PK_BYTES);
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(impostor.moderator_pk,
+                                                        stranger_pin),
+                  VCS_MODERATION_ATTEST_PQ_OK);
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(&impostor, stranger_pin),
+                  VCS_MODERATION_ATTEST_PQ_SIGNATURE);
+        pin[31] ^= 0x01u;
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(&impostor, pin),
+                  VCS_MODERATION_ATTEST_PQ_PIN);
+
+        /* THE PIN HELPER ITSELF: cleared on every refusal except an alias,
+         * which lies inside a key the caller still holds. */
+        memcpy(key, reviewed->moderator_pk, sizeof key);
+        pq_paint(out_pin, sizeof out_pin, PQ_CANARY);
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(NULL, out_pin),
+                  VCS_MODERATION_ATTEST_PQ_ARGUMENT);
+        ASSERT(zcl_bytes_all_zero(out_pin, sizeof out_pin));
+        pq_paint(out_pin, sizeof out_pin, PQ_CANARY);
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(key, NULL),
+                  VCS_MODERATION_ATTEST_PQ_ARGUMENT);
+        ASSERT(pq_painted(out_pin, sizeof out_pin, PQ_CANARY));
+        memset(key, 0, sizeof key);
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(key, out_pin),
+                  VCS_MODERATION_ATTEST_PQ_KEY);
+        ASSERT(zcl_bytes_all_zero(out_pin, sizeof out_pin));
+        memcpy(key, reviewed->moderator_pk, sizeof key);
+        ASSERT_EQ(vcs_moderation_attest_pq_moderator_pin(key, key + 16),
+                  VCS_MODERATION_ATTEST_PQ_ALIAS);
+        ASSERT(memcmp(key, reviewed->moderator_pk, sizeof key) == 0);
+        /* verify refuses a pin that lies inside the envelope. */
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(reviewed,
+                                                  reviewed->moderator_pk + 16),
+                  VCS_MODERATION_ATTEST_PQ_ALIAS);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_alias_and_capacity(const uint8_t moderator_sk[PQ_SK_BYTES])
+{
+    int failures = 0;
+    TEST("moderation PQ: every buffer of a call is disjoint, the output "
+         "counts for out_cap and the slug for its own bytes, even across the "
+         "top of the address space") {
+        union pq_arena arena;
+        uint8_t subject[32], evidence[32], policy[32];
+        /* The slug "ok" in the bytes the next cases share with a root. */
+        char pair[96] = "ok";
+        uint8_t *out = arena.bytes;
+        struct vcs_moderation_attest_pq *envelope = &arena.envelope[0];
+        const size_t room = PQ_ENVELOPE_BYTES + 64u;
+        const enum vcs_moderation_attest_pq_status alias =
+            VCS_MODERATION_ATTEST_PQ_ALIAS;
+        const enum vcs_moderation_attest_pq_status capacity =
+            VCS_MODERATION_ATTEST_PQ_CAPACITY;
+
+        mod_fill(subject, 0x11);
+        mod_fill(evidence, 0x22);
+        mod_fill(policy, 0x33);
+        pq_paint(arena.bytes, sizeof arena.bytes, PQ_CANARY);
+
+        /* THE OUTPUT AGAINST EACH INPUT: at its start, inside its tail, and
+         * straddling its end. A refusal leaves the arena as painted. */
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk, out,
+                               evidence, policy, PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               out + PQ_ENVELOPE_BYTES - 32, evidence, policy,
+                               PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               out + PQ_ENVELOPE_BYTES - 1, evidence, policy,
+                               PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               subject, out + 8, policy, PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               subject, evidence, out + 4096, PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES,
+                               out + PQ_ENVELOPE_BYTES - 8, subject, evidence,
+                               policy, PQ_SLUG, alias));
+        /* And straddling its start from before, which only the second
+         * wrap-around distance can see. */
+        ASSERT_EQ(pq_sign_reviewed(&arena.envelope[1], PQ_ENVELOPE_BYTES,
+                                   moderator_sk,
+                                   out + PQ_ENVELOPE_BYTES - 1, evidence,
+                                   policy, PQ_SLUG),
+                  alias);
+        ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+
+        /* A SLUG STORED INSIDE THE OUTPUT: an alias like any other, found
+         * once the slug's own extent is known, and the string itself is
+         * left exactly as it was. */
+        out[16400] = 'o';
+        out[16401] = 'k';
+        out[16402] = '\0';
+        ASSERT_EQ(pq_sign_reviewed(envelope, PQ_ENVELOPE_BYTES, moderator_sk,
+                                   subject, evidence, policy,
+                                   (const char *)(out + 16400)),
+                  alias);
+        ASSERT(out[16400] == 'o' && out[16401] == 'k' && out[16402] == '\0');
+        pq_paint(out + 16400, 3, PQ_CANARY);
+        ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+
+        /* INPUTS AGAINST EACH OTHER: every pair is checked, not only the
+         * output's. Two roots given the same address; two roots that share
+         * one byte, past the output's end; a root inside the key; and a slug
+         * that shares a byte with a root. The slug counts for the bytes
+         * through its NUL and for nothing past it. */
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               evidence, evidence, policy, PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               out + PQ_ENVELOPE_BYTES + 8,
+                               out + PQ_ENVELOPE_BYTES + 39, policy, PQ_SLUG,
+                               alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               moderator_sk + PQ_SK_BYTES - PQ_ROOT_BYTES,
+                               evidence, policy, PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES, moderator_sk,
+                               (const uint8_t *)pair + 2, evidence, policy,
+                               pair, alias));
+        /* So a root that begins at the byte AFTER that NUL is not an alias,
+         * even though it lies inside the slug's 64-byte field. That root is
+         * all zero, so the shape checks refuse it and no signature is
+         * spent. */
+        ASSERT_EQ(pq_sign_reviewed(envelope, PQ_ENVELOPE_BYTES, moderator_sk,
+                                   (const uint8_t *)pair + 3, evidence, policy,
+                                   pair),
+                  VCS_MODERATION_ATTEST_PQ_ROOT);
+        ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+
+        /* out_cap IS THE OUTPUT'S EXTENT. Room the caller declares past the
+         * envelope is still reserved, its last byte included... */
+        ASSERT(pq_sign_refused(&arena, room, moderator_sk,
+                               out + PQ_ENVELOPE_BYTES + 33, evidence, policy,
+                               PQ_SLUG, alias));
+        ASSERT(pq_sign_refused(&arena, room, moderator_sk,
+                               out + PQ_ENVELOPE_BYTES + 63, evidence, policy,
+                               PQ_SLUG, alias));
+        /* ...and the byte after it is free. That call passes the alias
+         * check and is refused by the shape checks for its empty slug, so no
+         * signature is spent. */
+        ASSERT_EQ(pq_sign_reviewed(envelope, room, moderator_sk,
+                                   out + PQ_ENVELOPE_BYTES + 64, evidence,
+                                   policy, ""),
+                  VCS_MODERATION_ATTEST_PQ_SLUG);
+        ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+
+        /* CAPACITY COMES FIRST: a byte short of the envelope, or none at
+         * all, is refused before anything is read, even where the output
+         * would alias an input. */
+        ASSERT(pq_sign_refused(&arena, PQ_ENVELOPE_BYTES - 1, moderator_sk,
+                               subject, evidence, policy, PQ_SLUG, capacity));
+        ASSERT(pq_sign_refused(&arena, 1, moderator_sk, subject, evidence,
+                               policy, PQ_SLUG, capacity));
+        ASSERT(pq_sign_refused(&arena, 0, moderator_sk, out, evidence, policy,
+                               PQ_SLUG, capacity));
+        ASSERT_EQ(pq_sign_reviewed((struct vcs_moderation_attest_pq *)evidence,
+                                   0, moderator_sk, subject, evidence, policy,
+                                   PQ_SLUG),
+                  capacity);
+        ASSERT(pq_painted(evidence, sizeof evidence, 0x22));
+
+        /* A capacity that spans the whole address space is an alias, never a
+         * licence to write. */
+        ASSERT(pq_sign_refused(&arena, SIZE_MAX, moderator_sk, subject,
+                               evidence, policy, PQ_SLUG, alias));
+
+        /* ADDRESS WRAP. The output range ends past the top of the address
+         * space and comes back round onto the subject root, so only
+         * wrap-around arithmetic sees the alias. Both addresses are wild on
+         * purpose: the call must refuse from the addresses alone, before it
+         * touches either. */
+        ASSERT_EQ(pq_sign_reviewed(
+                      (struct vcs_moderation_attest_pq *)(uintptr_t)(
+                          UINTPTR_MAX - 63u),
+                      PQ_ENVELOPE_BYTES, moderator_sk,
+                      (const uint8_t *)(uintptr_t)4096u, evidence, policy,
+                      PQ_SLUG),
+                  alias);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_sign_refusals(const uint8_t moderator_sk[PQ_SK_BYTES])
+{
+    /* Every statement below is refused by shape, so none reaches FIPS 205. */
+    static const struct {
+        int64_t issued_at_unix;
+        int64_t expires_at_unix;
+        uint32_t verdict_code;
+        const char *slug;
+        enum vcs_moderation_attest_pq_status want;
+    } statements[] = {
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "", VCS_MODERATION_ATTEST_PQ_SLUG},
+        /* PQ_SLUG's width plus one: no NUL inside the 64-byte field. */
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "reviewed.clean.general-audience.v1.two-independent-reviewers.okx",
+         VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "Upper", VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "has space", VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "has/slash", VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "-lead", VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         ".dot", VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         "_under", VCS_MODERATION_ATTEST_PQ_SLUG},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, 0, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_VERDICT},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_VERDICT_COUNT,
+         PQ_SLUG, VCS_MODERATION_ATTEST_PQ_VERDICT},
+        {PQ_ISSUED_AT, PQ_EXPIRES_AT, UINT32_MAX, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_VERDICT},
+        {0, 1, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_TIME},
+        {-1, PQ_EXPIRES_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_TIME},
+        {PQ_ISSUED_AT, PQ_ISSUED_AT, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK,
+         PQ_SLUG, VCS_MODERATION_ATTEST_PQ_TIME},
+        {PQ_ISSUED_AT, PQ_ISSUED_AT - 1,
+         VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_TIME},
+        {PQ_ISSUED_AT,
+         PQ_ISSUED_AT + ZCL_MODERATION_MAX_LIFETIME_SECS + 1,
+         VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_TIME},
+        {1, INT64_MAX, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_TIME},
+        {INT64_MAX, INT64_MAX, VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG,
+         VCS_MODERATION_ATTEST_PQ_TIME},
+    };
+    int failures = 0;
+    TEST("moderation PQ: sign never mints a statement verify would refuse, "
+         "and a refusal writes nothing") {
+        union pq_arena arena;
+        uint8_t subject[32], evidence[32], policy[32];
+        mod_fill(subject, 0x11);
+        mod_fill(evidence, 0x22);
+        mod_fill(policy, 0x33);
+        pq_paint(arena.bytes, sizeof arena.bytes, PQ_CANARY);
+
+        for (size_t i = 0; i < sizeof statements / sizeof statements[0]; i++) {
+            ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                          &arena.envelope[0], PQ_ENVELOPE_BYTES, subject,
+                          evidence, policy, moderator_sk,
+                          statements[i].issued_at_unix,
+                          statements[i].expires_at_unix,
+                          statements[i].verdict_code, statements[i].slug),
+                      statements[i].want);
+            ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+        }
+        /* AN ALL-ZERO ROOT is not a subject, evidence or policy. */
+        memset(subject, 0, 32);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      &arena.envelope[0], PQ_ENVELOPE_BYTES, subject, evidence,
+                      policy, moderator_sk, PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  VCS_MODERATION_ATTEST_PQ_ROOT);
+        mod_fill(subject, 0x11);
+        memset(evidence, 0, 32);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      &arena.envelope[0], PQ_ENVELOPE_BYTES, subject, evidence,
+                      policy, moderator_sk, PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  VCS_MODERATION_ATTEST_PQ_ROOT);
+        mod_fill(evidence, 0x22);
+        memset(policy, 0, 32);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      &arena.envelope[0], PQ_ENVELOPE_BYTES, subject, evidence,
+                      policy, moderator_sk, PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  VCS_MODERATION_ATTEST_PQ_ROOT);
+        ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_missing_buffers(const uint8_t moderator_sk[PQ_SK_BYTES])
+{
+    int failures = 0;
+    TEST("moderation PQ: a missing buffer is an argument error and never a "
+         "write") {
+        union pq_arena arena;
+        uint8_t subject[32], evidence[32], policy[32], pin[32];
+        struct vcs_moderation_attest_pq *envelope = &arena.envelope[0];
+        const enum vcs_moderation_attest_pq_status argument =
+            VCS_MODERATION_ATTEST_PQ_ARGUMENT;
+
+        mod_fill(subject, 0x11);
+        mod_fill(evidence, 0x22);
+        mod_fill(policy, 0x33);
+        pq_paint(arena.bytes, sizeof arena.bytes, PQ_CANARY);
+
+        /* The capacity is deliberately zero for the rows after the first: a
+         * missing buffer outranks a short one. */
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      NULL, PQ_ENVELOPE_BYTES, subject, evidence, policy,
+                      moderator_sk, PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  argument);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      envelope, 0, NULL, evidence, policy, moderator_sk,
+                      PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  argument);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      envelope, 0, subject, NULL, policy, moderator_sk,
+                      PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  argument);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      envelope, 0, subject, evidence, NULL, moderator_sk,
+                      PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  argument);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      envelope, 0, subject, evidence, policy, NULL,
+                      PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG),
+                  argument);
+        ASSERT_EQ(vcs_moderation_attest_pq_sign(
+                      envelope, 0, subject, evidence, policy, moderator_sk,
+                      PQ_ISSUED_AT, PQ_EXPIRES_AT,
+                      VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, NULL),
+                  argument);
+        ASSERT(pq_painted(arena.bytes, sizeof arena.bytes, PQ_CANARY));
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(NULL, NULL), argument);
+        ASSERT_EQ(vcs_moderation_attest_pq_verify(NULL, pin), argument);
+        ASSERT(!vcs_moderation_attest_pq_active(NULL, PQ_ISSUED_AT));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pq_active_window(const struct pq_fixtures *f)
+{
+    int failures = 0;
+    const struct vcs_moderation_attest_pq *envelope = &f->reviewed.envelope;
+    TEST("moderation PQ: active is the reader's clock inside a half-open "
+         "window, and nothing malformed is ever active") {
+        struct vcs_moderation_attest_pq mutated = *envelope;
+        struct vcs_moderation_attest_pq empty = {0};
+
+        ASSERT(vcs_moderation_attest_pq_active(envelope, PQ_ISSUED_AT));
+        ASSERT(vcs_moderation_attest_pq_active(envelope, PQ_ISSUED_AT + 1));
+        ASSERT(vcs_moderation_attest_pq_active(envelope, PQ_EXPIRES_AT - 1));
+        /* Not yet valid, expired at the boundary, far outside either way. A
+         * withheld refresh decays to inactive with no new bytes. */
+        ASSERT(!vcs_moderation_attest_pq_active(envelope, PQ_ISSUED_AT - 1));
+        ASSERT(!vcs_moderation_attest_pq_active(envelope, PQ_EXPIRES_AT));
+        ASSERT(!vcs_moderation_attest_pq_active(envelope, PQ_EXPIRES_AT + 1));
+        ASSERT(!vcs_moderation_attest_pq_active(envelope, INT64_MIN));
+        ASSERT(!vcs_moderation_attest_pq_active(envelope, INT64_MAX));
+
+        /* NEVER ACTIVE: a shape refuse, an unsigned statement, the absence
+         * of a statement. */
+        mutated.verdict_code = VCS_MODERATION_ATTEST_PQ_VERDICT_COUNT;
+        ASSERT(!vcs_moderation_attest_pq_active(&mutated, PQ_ISSUED_AT));
+        mutated = *envelope;
+        memset(mutated.signature, 0, sizeof mutated.signature);
+        ASSERT(!vcs_moderation_attest_pq_active(&mutated, PQ_ISSUED_AT));
+        ASSERT(!vcs_moderation_attest_pq_active(&empty, PQ_ISSUED_AT));
+
+        /* ONE VOCABULARY from the hosting path through both signature forms
+         * (the header binds it at compile time), and the documented layout. */
+        ASSERT_STR_EQ(zcl_moderation_verdict_string(
+                          (enum zcl_moderation_verdict_v1)
+                              VCS_MODERATION_ATTEST_PQ_REVIEWED_OK),
+                      "reviewed_ok");
+        ASSERT_STR_EQ(zcl_moderation_verdict_string(
+                          (enum zcl_moderation_verdict_v1)
+                              VCS_MODERATION_ATTEST_PQ_HIDDEN),
+                      "hidden");
+        ASSERT_EQ(PQ_PK_BYTES, (size_t)48);
+        ASSERT_EQ(PQ_SK_BYTES, (size_t)96);
+        ASSERT_EQ(PQ_SIG_BYTES, (size_t)16224);
+        ASSERT_EQ(offsetof(struct vcs_moderation_attest_pq, signature),
+                  (size_t)232);
+        ASSERT_EQ(sizeof(struct vcs_moderation_attest_pq), (size_t)16456);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int pq_sign_hidden(const uint8_t *stranger_sk, void *context)
+{
+    struct pq_fixtures *f = context;
+    uint8_t subject[32], evidence[32], policy[32];
+    mod_fill(subject, 0x44);
+    mod_fill(evidence, 0x55);
+    mod_fill(policy, 0x66);
+    return vcs_moderation_attest_pq_sign(
+               &f->hidden, sizeof f->hidden, subject, evidence, policy,
+               stranger_sk, PQ_ISSUED_AT + 600, PQ_EXPIRES_AT - 600,
+               VCS_MODERATION_ATTEST_PQ_HIDDEN, PQ_STRANGER_SLUG) !=
+           VCS_MODERATION_ATTEST_PQ_OK;
+}
+
+/* Signs the two fixture envelopes, then runs every PQ case over them. */
+static int pq_cases(const uint8_t *moderator_sk, void *context)
+{
+    struct pq_fixtures *f = context;
+    uint8_t subject[32], evidence[32], policy[32];
+    mod_fill(subject, 0x11);
+    mod_fill(evidence, 0x22);
+    mod_fill(policy, 0x33);
+    pq_paint(f->reviewed.bytes + PQ_ENVELOPE_BYTES, PQ_SPARE, PQ_CANARY);
+    if (vcs_moderation_attest_pq_sign(
+            &f->reviewed.envelope, sizeof f->reviewed.bytes, subject, evidence,
+            policy, moderator_sk, PQ_ISSUED_AT, PQ_EXPIRES_AT,
+            VCS_MODERATION_ATTEST_PQ_REVIEWED_OK, PQ_SLUG) !=
+            VCS_MODERATION_ATTEST_PQ_OK ||
+        pq_with_key(pq_stranger_sk_hex, pq_sign_hidden, f) != 0) {
+        printf("FAIL at %s:%d (a PQ fixture sign was refused)\n", __FILE__,
+               __LINE__);
+        return 1;
+    }
+    return test_pq_round_trip(moderator_sk, f) +
+           test_pq_second_moderator(f) + test_pq_tamper(f) +
+           test_pq_pin_gate(f) +
+           test_pq_alias_and_capacity(moderator_sk) +
+           test_pq_sign_refusals(moderator_sk) +
+           test_pq_missing_buffers(moderator_sk) +
+           test_pq_active_window(f);
+}
+
+static int test_moderation_pq_envelope(void)
+{
+    int failures = 0;
+    TEST("moderation PQ: two FIPS 205 envelopes carry every PQ case") {
+        /* One FIPS 205 signature costs about a second, so the whole case set
+         * shares these two. pq_cases owns them from sign to last case. */
+        struct pq_fixtures fixtures;
+        ASSERT_EQ(pq_with_key(pq_moderator_sk_hex, pq_cases, &fixtures), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_zcode_moderation_attestation(void)
 {
     int failures = test_attestation_codec() +
@@ -1252,7 +2140,8 @@ int test_zcode_moderation_attestation(void)
                    test_composition_negative_controls() +
                    test_supersession_and_replay() +
                    test_no_single_node_is_required() +
-                   test_moderation_never_gates_consensus();
+                   test_moderation_never_gates_consensus() +
+                   test_moderation_pq_envelope();
     printf("=== zcode_moderation_attestation: %d failures ===\n", failures);
     return failures;
 }
