@@ -5,7 +5,16 @@
 #include "test/test_core.h"
 #include "health/heartbeat.h"
 #include "util/thread_registry.h"
+#include "util/thread_liveness.h"
+#include "util/thread_profile.h"
+#include "util/thread_work_probe.h"
+#include "util/safe_alloc.h"
+#include "json/json.h"
 
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -16,6 +25,104 @@ struct worker_ctx {
     _Atomic int started;
     _Atomic int exited;
 };
+
+static void *tr_worker(void *arg);
+
+static int t_introspection_liveness_bounds(void)
+{
+    int failures = 0;
+    TEST("thread_liveness: reject missing and truncated names before registration") {
+        struct thread_liveness_child child = { .id = SUPERVISOR_INVALID_ID };
+        char name[BLOCKER_ID_MAX + 1];
+        memset(name, 'x', sizeof name - 1);
+        name[sizeof name - 1] = '\0';
+        ASSERT_EQ(thread_liveness_register(NULL, "x", 0, 0), SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(thread_liveness_register(&child, NULL, 0, 0), SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(thread_liveness_register(&child, "", 0, 0), SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(thread_liveness_register(&child, name, 0, 0), SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(child.blocker_id[0], '\0');
+        ASSERT_EQ(atomic_load(&child.id), SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(thread_liveness_register_restartable(
+            &child, name, 0, 0, tr_worker, NULL, 1, 1), SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(child.storm_blocker_id[0], '\0');
+        ASSERT_EQ(atomic_load(&child.id), SUPERVISOR_INVALID_ID);
+        /* Names must fit both the blocker and the supervisor identity. */
+        name[SUPERVISOR_NAME_MAX - 1] = '\0';
+        ASSERT(thread_liveness_register(&child, name, 0, 0) != SUPERVISOR_INVALID_ID);
+        ASSERT_EQ(strlen(child.contract.name), SUPERVISOR_NAME_MAX - 1);
+        ASSERT_EQ(strlen(child.blocker_id), sizeof "thread_stalled_" + SUPERVISOR_NAME_MAX - 2);
+        thread_liveness_retire(&child);
+        name[SUPERVISOR_NAME_MAX - 1] = 'x';
+        name[SUPERVISOR_NAME_MAX] = '\0';
+        ASSERT_EQ(thread_liveness_register(&child, name, 0, 0), SUPERVISOR_INVALID_ID);
+        thread_liveness_beat(NULL, 0);
+        thread_liveness_retire(NULL);
+        thread_liveness_worker_alive(NULL);
+        thread_liveness_worker_exited(NULL);
+        thread_liveness_stop_begin(NULL);
+        thread_liveness_stop_finish(NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int t_introspection_wait_bounds(void)
+{
+    int failures = 0;
+    TEST("thread_work_probe: NULL and exact signed deadline boundaries") {
+        struct thread_bounded_wait wait = THREAD_BOUNDED_WAIT_INIT;
+        struct thread_work_sample sample = { .observed = true };
+        ASSERT(!thread_work_probe_sample(1, NULL));
+        ASSERT(!thread_work_probe_advanced(NULL, &sample));
+        ASSERT(!thread_work_probe_advanced(&sample, NULL));
+        ASSERT(!thread_bounded_wait_begin_at(NULL, 0, 1));
+        ASSERT_EQ(thread_bounded_wait_deadline(NULL), 0);
+        ASSERT(!thread_bounded_wait_active_at(NULL, 0));
+        thread_bounded_wait_end(NULL);
+        ASSERT(thread_bounded_wait_begin_at(&wait, INT64_MAX - 1, 1));
+        ASSERT_EQ(thread_bounded_wait_deadline(&wait), INT64_MAX);
+        ASSERT(thread_bounded_wait_active_at(&wait, INT64_MAX - 1));
+        ASSERT(!thread_bounded_wait_active_at(&wait, INT64_MAX));
+        ASSERT(!thread_bounded_wait_begin_at(&wait, INT64_MAX, 1));
+        ASSERT_EQ(thread_bounded_wait_deadline(&wait), 0);
+        ASSERT(!thread_bounded_wait_begin_at(&wait, -1, 1));
+        ASSERT(!thread_bounded_wait_begin_at(&wait, 0, 0));
+        ASSERT(!thread_bounded_wait_begin_at(&wait, 0, INT64_MIN));
+        ASSERT(!thread_bounded_wait_begin_at(&wait, 0, INT64_MAX));
+        ASSERT(thread_bounded_wait_begin_at(&wait, 0, THREAD_BOUNDED_WAIT_MAX_US));
+        ASSERT(!thread_bounded_wait_begin_at(&wait, 0, THREAD_BOUNDED_WAIT_MAX_US + 1));
+        ASSERT_EQ(thread_bounded_wait_deadline(&wait), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int t_introspection_profile_bounds(void)
+{
+    int failures = 0;
+    TEST("thread_profile: NULL output, extreme options and allocation failure") {
+        struct thread_profile_opts opts = { .sample_ms = INT_MIN, .top_n = INT_MAX };
+        struct json_value out;
+        json_init(&out);
+        ASSERT(!thread_profile_sample(NULL, NULL));
+        ASSERT(thread_profile_sample(&opts, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "sample_ms")), 50);
+        ASSERT(json_get_int(json_get(&out, "reported_threads")) > 0);
+        ASSERT(json_get_int(json_get(&out, "reported_threads")) <= THREAD_PROFILE_TOP_MAX);
+        json_free(&out);
+        opts.sample_ms = INT_MAX;
+        opts.top_n = INT_MIN;
+        zcl_alloc_fault_fail_next("thread_profile.entries");
+        bool ok = thread_profile_sample(&opts, &out);
+        zcl_alloc_fault_clear();
+        ASSERT(!ok);
+        ASSERT_EQ(out.type, JSON_OBJ);
+        ASSERT_EQ(out.num_children, 0);
+        json_free(&out);
+        PASS();
+    } _test_next:;
+    return failures;
+}
 
 #if defined(__APPLE__)
 struct darwin_stack_ctx {
@@ -235,7 +342,7 @@ static int t_registry_rejects_null_entry(void)
 
     TEST("thread_registry: spawn(NULL entry) rejects without leaking slot") {
         int rc = thread_registry_spawn("bad", NULL, NULL, NULL);
-        ASSERT(rc != 0);
+        ASSERT_EQ(rc, EINVAL);
         ASSERT_EQ(thread_registry_live_count(), 0);
         ASSERT_EQ(thread_registry_unreaped_count(), 0);
         PASS();
@@ -290,10 +397,15 @@ static int t_registry_snapshot(void)
         ASSERT(strncmp(few[1].name, "tr-snap-1", sizeof(few[1].name)) == 0);
 
         /* Zero cap writes nothing and reports 0. */
+        unsigned char saved[sizeof out[0]];
+        memcpy(saved, &out[0], sizeof saved);
         ASSERT_EQ(thread_registry_snapshot(out, 0), 0);
+        ASSERT_EQ(thread_registry_snapshot(out, -1), 0);
+        ASSERT_EQ(thread_registry_snapshot(NULL, 1), 0);
+        ASSERT(memcmp(&out[0], saved, sizeof saved) == 0);
 
         thread_registry_request_shutdown();
-        ASSERT_EQ(thread_registry_join_all(10), 0);
+        ASSERT_EQ(thread_registry_join_all(INT_MAX), 0);
         PASS();
     } _test_next:;
     return failures;
@@ -341,6 +453,9 @@ int test_thread_registry(void)
 {
     printf("\n=== thread_registry tests ===\n");
     int failures = 0;
+    failures += t_introspection_liveness_bounds();
+    failures += t_introspection_wait_bounds();
+    failures += t_introspection_profile_bounds();
 #if defined(__APPLE__)
     failures += t_registry_darwin_stack_headroom();
 #endif

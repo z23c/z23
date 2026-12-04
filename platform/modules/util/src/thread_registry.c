@@ -15,6 +15,8 @@
 #include "util/signal_handler.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -237,6 +239,22 @@ static bool thread_registry_tid_is_excluded(
     return false;
 }
 
+/* Saturate at time_t's actual limit, including 32-bit MinGW time_t builds. */
+static void thread_registry_join_deadline(struct timespec *ts, int timeout_sec)
+{
+    platform_time_realtime_timespec(ts);
+    uintmax_t limit = _Generic(ts->tv_sec,
+        char: CHAR_MAX, signed char: SCHAR_MAX, unsigned char: UCHAR_MAX,
+        short: SHRT_MAX, unsigned short: USHRT_MAX,
+        int: INT_MAX, long: LONG_MAX, long long: LLONG_MAX,
+        unsigned int: UINT_MAX, unsigned long: ULONG_MAX,
+        unsigned long long: ULLONG_MAX);
+    if (ts->tv_sec > 0 && (uintmax_t)timeout_sec > limit - (uintmax_t)ts->tv_sec)
+        ts->tv_sec = (time_t)limit;
+    else
+        ts->tv_sec += timeout_sec;
+}
+
 int thread_registry_join_all_except(int timeout_sec,
                                     const pthread_t *excluded,
                                     size_t excluded_count)
@@ -261,8 +279,7 @@ int thread_registry_join_all_except(int timeout_sec,
             continue;
 
         struct timespec ts;
-        platform_time_realtime_timespec(&ts);
-        ts.tv_sec += timeout_sec;
+        thread_registry_join_deadline(&ts, timeout_sec);
 
         int rc = platform_thread_join_until(tid, NULL, &ts);
         if (rc == 0) {

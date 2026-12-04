@@ -41,12 +41,15 @@ static void tl_on_stall(struct liveness_contract *self)
      * resumed heartbeat does NOT clear. */
     if (r == SUPERVISOR_STALL_REPEATED_RESTART) {
         char reason[BLOCKER_REASON_MAX];
-        snprintf(reason, sizeof reason,
+        int n = snprintf(reason, sizeof reason,
                  "supervised thread '%s' died and was auto-restarted too many "
                  "times within the intensity window (restart storm) — giving "
                  "up to avoid infinite respawn; operator must diagnose and "
                  "restart the node",
                  self->name);
+        if (n < 0 || (size_t)n >= sizeof reason)
+            memcpy(reason, "supervised thread restart storm",
+                   sizeof "supervised thread restart storm");
         struct blocker_record rec;
         if (blocker_init(&rec, c->storm_blocker_id, "thread_liveness",
                          BLOCKER_PERMANENT, reason)) {
@@ -60,10 +63,13 @@ static void tl_on_stall(struct liveness_contract *self)
     }
 
     char reason[BLOCKER_REASON_MAX];
-    snprintf(reason, sizeof reason,
+    int n = snprintf(reason, sizeof reason,
              "supervised thread '%s' stopped heartbeating (%s) — its loop is "
              "wedged or exited without retiring; clears when it ticks again",
              self->name, supervisor_stall_reason_name(r));
+    if (n < 0 || (size_t)n >= sizeof reason)
+        memcpy(reason, "supervised thread heartbeat stalled",
+               sizeof "supervised thread heartbeat stalled");
 
     struct blocker_record rec;
     if (blocker_init(&rec, c->blocker_id, "thread_liveness",
@@ -177,6 +183,15 @@ supervisor_child_id thread_liveness_register(struct thread_liveness_child *c,
         atomic_load_explicit(&c->id, memory_order_acquire);
     if (existing != SUPERVISOR_INVALID_ID) return existing;  /* idempotent */
 
+    /* Supervisor names are identities too: refuse a lossy registration. */
+    if (strlen(name) >= SUPERVISOR_NAME_MAX) return SUPERVISOR_INVALID_ID;
+    /* blocker-id: thread_stalled_* */
+    int n = snprintf(c->blocker_id, sizeof c->blocker_id,
+                     "thread_stalled_%s", name);
+    if (n < 0 || (size_t)n >= sizeof c->blocker_id) {
+        c->blocker_id[0] = '\0';
+        return SUPERVISOR_INVALID_ID;
+    }
     liveness_contract_init(&c->contract, name);
     /* Child-driven heartbeat: the supervisor never calls on_tick. */
     atomic_store(&c->contract.period_secs, (int64_t)0);
@@ -187,8 +202,6 @@ supervisor_child_id thread_liveness_register(struct thread_liveness_child *c,
     c->contract.on_stall = tl_on_stall;
 
     atomic_store(&c->blocker_standing, false);
-    /* blocker-id: thread_stalled_* */
-    snprintf(c->blocker_id, sizeof c->blocker_id, "thread_stalled_%s", name);
 
     supervisor_child_id id = supervisor_register(&c->contract);  // supervisor-root-ok:cross-cutting-infra-thread
     /* Release-publish the id: restartable callers spawn the worker BEFORE
@@ -245,6 +258,13 @@ supervisor_child_id thread_liveness_register_restartable(
         atomic_load_explicit(&c->id, memory_order_acquire);
     if (existing != SUPERVISOR_INVALID_ID) return existing;  /* idempotent */
 
+    /* blocker-id: thread_restart_storm_* */
+    int n = snprintf(c->storm_blocker_id, sizeof c->storm_blocker_id,
+                     "thread_restart_storm_%s", name);
+    if (n < 0 || (size_t)n >= sizeof c->storm_blocker_id) {
+        c->storm_blocker_id[0] = '\0';
+        return SUPERVISOR_INVALID_ID;
+    }
     /* Base registration (heartbeat-driven ROOT child, same as the plain path)
      * plus the restart wiring. Note the contract's on_stall is tl_on_stall,
      * which branches on REPEATED_RESTART to name the permanent storm blocker. */
@@ -255,9 +275,6 @@ supervisor_child_id thread_liveness_register_restartable(
     c->thread_name  = name;   /* process lifetime per the contract */
     c->worker_entry = entry;
     c->worker_arg   = arg;
-    /* blocker-id: thread_restart_storm_* */
-    snprintf(c->storm_blocker_id, sizeof c->storm_blocker_id,
-             "thread_restart_storm_%s", name);
     if (!atomic_load(&c->restart_lock_init)) {
         pthread_mutex_init(&c->restart_lock, NULL);
         atomic_store(&c->restart_lock_init, true);
