@@ -142,4 +142,43 @@ enum vcs_zcode_dht_delegation_error vcs_zcode_dht_delegation_roster_check(
 bool vcs_zcode_dht_delegation_node_id(
     uint8_t out[32], const struct vcs_zcode_dht_delegation *delegation);
 
+/* Canonical wire: magic[0..4), version[4], algorithm[5], root[6..54),
+ * delegate[54..102), namespace[102..134), permissions[134..138),
+ * issued[138..146), expires[146..154), revocation epoch[154..162), then
+ * signature[162..16386). Integers are little endian. The SLH-DSA envelope
+ * authenticates the complete prefix under PQ_DOMAIN. */
+#define ZCODE_DHT_DELEGATION_PQ_MAGIC "ZDPQ"
+#define ZCODE_DHT_DELEGATION_PQ_VERSION 1u
+#define ZCODE_DHT_DELEGATION_PQ_ALGORITHM 1u
+#define ZCODE_DHT_DELEGATION_PQ_DOMAIN "z23.zcode.dht.delegation.pq.v1"
+#define ZCODE_DHT_DELEGATION_PQ_BODY_BYTES 162u
+#define ZCODE_DHT_DELEGATION_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_DHT_DELEGATION_PQ_WIRE_BYTES 16386u
+#define ZCODE_DHT_DELEGATION_PQ_PUBLISH UINT32_C(1)
+#define ZCODE_DHT_DELEGATION_PQ_RESEED UINT32_C(2)
+#define ZCODE_DHT_DELEGATION_PQ_ATTEST UINT32_C(4)
+
+struct zcode_dht_delegation_pq {
+    uint8_t root_pk[48], delegate_pk[48], namespace_key[32];
+    uint32_t permissions;
+    uint64_t issued_at, expires_at, revocation_epoch;
+    uint8_t signature[ZCODE_DHT_DELEGATION_PQ_SIGNATURE_BYTES];
+};
+
+/* Sign requires exact output size and pairwise disjoint output, struct and
+ * secret spans. The input signature is ignored. root_pk must equal sk+48.
+ * Every output is untouched on failure. No function allocates. */
+[[nodiscard]] bool zcode_dht_delegation_pq_sign(uint8_t *out, size_t out_len,
+    const struct zcode_dht_delegation_pq *d, const uint8_t root_sk[96]);
+/* out must be disjoint from wire and the optional pin. A NULL pin leaves
+ * root trust to the caller. Both validity endpoints are inclusive. */
+[[nodiscard]] bool zcode_dht_delegation_pq_verify(
+    struct zcode_dht_delegation_pq *out, const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_root[48], uint64_t now_unix);
+/* Rechecks authenticity, exact scope/delegate, permission subset and epoch. */
+[[nodiscard]] bool zcode_dht_delegation_pq_authorizes(
+    const struct zcode_dht_delegation_pq *d, const uint8_t delegate[48],
+    const uint8_t namespace_key[32], uint32_t permissions, uint64_t now_unix,
+    uint64_t min_revocation_epoch);
+
 #endif /* ZCL_VCS_ZCODE_DHT_DELEGATION_H */

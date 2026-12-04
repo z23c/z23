@@ -4,6 +4,8 @@
 #include "vcs/zcode_dht_delegation.h"
 
 #include "base/bytes.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "base/serialize_le.h"
 #include "vcs/zcode_dht.h"
 #include "zid/zendp.h"
@@ -422,4 +424,144 @@ enum vcs_zcode_dht_delegation_error vcs_zcode_dht_delegation_roster_check(
         memcmp(delegation->noise_static_pubkey, expected_noise_static, 32) != 0)
         return VCS_ZCODE_DHT_DELEGATION_NOISE_KEY;
     return VCS_ZCODE_DHT_DELEGATION_OK;
+}
+
+/* Post-quantum delegation is independent of the frozen ZID codecs above. */
+static const char pq_domain[] = ZCODE_DHT_DELEGATION_PQ_DOMAIN;
+
+static bool pq_overlap(const void *a, size_t na, const void *b, size_t nb)
+{
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x <= y ? y - x < na : x - y < nb;
+}
+
+static bool pq_fields_valid(const struct zcode_dht_delegation_pq *d)
+{
+    return zcl_bytes_any_set(d->root_pk, 48) &&
+           zcl_bytes_any_set(d->delegate_pk, 48) &&
+           zcl_bytes_any_set(d->namespace_key, 32) &&
+           memcmp(d->root_pk, d->delegate_pk, 48) != 0 &&
+           d->permissions != 0 && (d->permissions & ~UINT32_C(7)) == 0 &&
+           d->issued_at <= d->expires_at;
+}
+
+static void pq_body(uint8_t out[ZCODE_DHT_DELEGATION_PQ_BODY_BYTES],
+                    const struct zcode_dht_delegation_pq *d)
+{
+    memcpy(out, ZCODE_DHT_DELEGATION_PQ_MAGIC, 4);
+    out[4] = ZCODE_DHT_DELEGATION_PQ_VERSION;
+    out[5] = ZCODE_DHT_DELEGATION_PQ_ALGORITHM;
+    memcpy(out + 6, d->root_pk, 48);
+    memcpy(out + 54, d->delegate_pk, 48);
+    memcpy(out + 102, d->namespace_key, 32);
+    zcl_write_u32_le(out + 134, d->permissions);
+    zcl_write_u64_le(out + 138, d->issued_at);
+    zcl_write_u64_le(out + 146, d->expires_at);
+    zcl_write_u64_le(out + 154, d->revocation_epoch);
+}
+
+static void pq_read(struct zcode_dht_delegation_pq *d, const uint8_t *wire)
+{
+    memcpy(d->root_pk, wire + 6, 48);
+    memcpy(d->delegate_pk, wire + 54, 48);
+    memcpy(d->namespace_key, wire + 102, 32);
+    d->permissions = zcl_read_u32_le(wire + 134);
+    d->issued_at = zcl_read_u64_le(wire + 138);
+    d->expires_at = zcl_read_u64_le(wire + 146);
+    d->revocation_epoch = zcl_read_u64_le(wire + 154);
+    memcpy(d->signature, wire + ZCODE_DHT_DELEGATION_PQ_BODY_BYTES,
+           sizeof d->signature);
+}
+
+static bool pq_signature_valid(const struct zcode_dht_delegation_pq *d,
+                               const uint8_t *body)
+{
+    return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        pq_domain, body, ZCODE_DHT_DELEGATION_PQ_BODY_BYTES, d->root_pk, 48,
+        d->signature, sizeof d->signature);
+}
+
+static bool pq_sign_disjoint(uint8_t *out, size_t n,
+                            const struct zcode_dht_delegation_pq *d,
+                            const uint8_t *sk)
+{
+    return !pq_overlap(out, n, d, sizeof *d) &&
+           !pq_overlap(out, n, sk, 96) &&
+           !pq_overlap(d, sizeof *d, sk, 96);
+}
+
+bool zcode_dht_delegation_pq_sign(uint8_t *out, size_t out_len,
+    const struct zcode_dht_delegation_pq *d, const uint8_t root_sk[96])
+{
+    if (!out || !d || !root_sk) return false;
+    if (out_len != ZCODE_DHT_DELEGATION_PQ_WIRE_BYTES) return false;
+    if (!pq_sign_disjoint(out, out_len, d, root_sk)) return false;
+    if (!pq_fields_valid(d) || memcmp(d->root_pk, root_sk + 48, 48))
+        return false;
+    uint8_t scratch[ZCODE_DHT_DELEGATION_PQ_WIRE_BYTES];
+    pq_body(scratch, d);
+    uint8_t *sig = scratch + ZCODE_DHT_DELEGATION_PQ_BODY_BYTES;
+    size_t sig_len = 0;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        pq_domain, scratch, ZCODE_DHT_DELEGATION_PQ_BODY_BYTES, root_sk, 96,
+        sig, ZCODE_DHT_DELEGATION_PQ_SIGNATURE_BYTES, &sig_len);
+    if (ok)
+        ok = sig_len == ZCODE_DHT_DELEGATION_PQ_SIGNATURE_BYTES &&
+             zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+                 pq_domain, scratch, ZCODE_DHT_DELEGATION_PQ_BODY_BYTES,
+                 d->root_pk, 48, sig, sig_len);
+    if (ok) memcpy(out, scratch, sizeof scratch);
+    memory_cleanse(scratch, sizeof scratch);
+    return ok;
+}
+
+static bool pq_frame_valid(const uint8_t *wire, size_t n)
+{
+    return n == ZCODE_DHT_DELEGATION_PQ_WIRE_BYTES &&
+           memcmp(wire, ZCODE_DHT_DELEGATION_PQ_MAGIC, 4) == 0 &&
+           wire[4] == ZCODE_DHT_DELEGATION_PQ_VERSION &&
+           wire[5] == ZCODE_DHT_DELEGATION_PQ_ALGORITHM;
+}
+
+static bool pq_current(const struct zcode_dht_delegation_pq *d, uint64_t now)
+{
+    return pq_fields_valid(d) && now >= d->issued_at && now <= d->expires_at;
+}
+
+bool zcode_dht_delegation_pq_verify(struct zcode_dht_delegation_pq *out,
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_root[48],
+    uint64_t now_unix)
+{
+    if (!out || !wire) return false;
+    if (!pq_frame_valid(wire, wire_len)) return false;
+    if (pq_overlap(out, sizeof *out, wire, wire_len)) return false;
+    if (expected_root && pq_overlap(out, sizeof *out, expected_root, 48))
+        return false;
+    struct zcode_dht_delegation_pq d = {0};
+    pq_read(&d, wire);
+    bool ok = pq_current(&d, now_unix);
+    if (expected_root && memcmp(expected_root, d.root_pk, 48)) ok = false;
+    if (ok) ok = pq_signature_valid(&d, wire);
+    if (ok) *out = d;
+    memory_cleanse(&d, sizeof d);
+    return ok;
+}
+
+bool zcode_dht_delegation_pq_authorizes(
+    const struct zcode_dht_delegation_pq *d, const uint8_t delegate[48],
+    const uint8_t namespace_key[32], uint32_t permissions, uint64_t now_unix,
+    uint64_t min_revocation_epoch)
+{
+    if (!d || !delegate || !namespace_key) return false;
+    if (!permissions || (permissions & ~UINT32_C(7))) return false;
+    if (!pq_current(d, now_unix)) return false;
+    if (d->revocation_epoch < min_revocation_epoch) return false;
+    if (memcmp(d->delegate_pk, delegate, 48) ||
+        memcmp(d->namespace_key, namespace_key, 32) ||
+        (d->permissions & permissions) != permissions) return false;
+    uint8_t body[ZCODE_DHT_DELEGATION_PQ_BODY_BYTES];
+    pq_body(body, d);
+    bool ok = pq_signature_valid(d, body);
+    memory_cleanse(body, sizeof body);
+    return ok;
 }
