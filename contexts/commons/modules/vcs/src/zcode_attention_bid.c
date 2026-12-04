@@ -7,6 +7,7 @@
 #include "base/bytes.h"
 #include "codec/cursor.h"
 #include "crypto/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/vcs_object.h"
 
 #include <stdbool.h>
@@ -1020,4 +1021,126 @@ enum vcs_zcode_attention_error vcs_zcode_attention_store_pair(
     memcpy(heuristic_root_out, heuristic_root, 32);
     memcpy(bid_root_out, bid_root, 32);
     return VCS_ZCODE_ATTENTION_OK;
+}
+
+/* The PQ claim deliberately has a separate domain and wire from legacy bids. */
+struct attention_pq_span { const void *data; size_t bytes; };
+
+static bool attention_pq_spans(const struct attention_pq_span *spans, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        if (!spans[i].data ||
+            (uintptr_t)spans[i].data > UINTPTR_MAX - spans[i].bytes)
+            return false;
+        for (size_t j = 0; j < i; ++j)
+            if (memory_overlaps(spans[i].data, spans[i].bytes,
+                                spans[j].data, spans[j].bytes)) return false;
+    }
+    return true;
+}
+
+static bool attention_pq_valid(const struct zcode_attention_bid_pq *bid)
+{
+    if (!bid->bid_zatoshis ||
+        bid->bid_zatoshis > ZCODE_ATTENTION_BID_PQ_MAX_ZATOSHIS ||
+        bid->placed_at_unix > bid->expires_at_unix || !bid->topic_slug[0]) return false;
+    bool ended = false;
+    for (size_t i = 0; i < sizeof bid->topic_slug; ++i) {
+        unsigned char c = (unsigned char)bid->topic_slug[i];
+        if (!c) ended = true;
+        else if (ended || !((c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return ended;
+}
+
+static bool attention_pq_encode(const struct zcode_attention_bid_pq *b,
+                                uint8_t body[ZCODE_ATTENTION_BID_PQ_BODY_BYTES])
+{
+    struct zcl_codec_writer w;
+    zcl_codec_writer_init(&w, body, ZCODE_ATTENTION_BID_PQ_BODY_BYTES);
+    size_t n;
+    return zcl_codec_write_bytes(&w, b->subject_root, 32) &&
+        zcl_codec_write_bytes(&w, b->policy_root, 32) &&
+        zcl_codec_write_bytes(&w, b->bidder_pk, 48) &&
+        zcl_codec_write_u64le(&w, b->bid_zatoshis) &&
+        zcl_codec_write_u64le(&w, b->placed_at_unix) &&
+        zcl_codec_write_u64le(&w, b->expires_at_unix) &&
+        zcl_codec_write_u32le(&w, b->bid_flags) &&
+        zcl_codec_write_bytes(&w, (const uint8_t *)b->topic_slug, 64) &&
+        zcl_codec_writer_finish(&w, &n) &&
+        n == ZCODE_ATTENTION_BID_PQ_BODY_BYTES;
+}
+
+bool zcode_attention_bid_pq_sign(const struct zcode_attention_bid_pq *bid,
+    const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    const struct attention_pq_span spans[] = {
+        {bid, sizeof *bid}, {sk, 96}, {out, out_cap},
+        {out_len, sizeof *out_len}
+    };
+    if (!attention_pq_spans(spans, 4) ||
+        out_cap < ZCODE_ATTENTION_BID_PQ_WIRE_BYTES ||
+        !attention_pq_valid(bid)) return false;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES];
+    size_t sig_len = 0;
+    if (!attention_pq_encode(bid, wire) ||
+        !zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_ATTENTION_BID_PQ_DOMAIN, wire,
+            ZCODE_ATTENTION_BID_PQ_BODY_BYTES, sk, 96,
+            wire + ZCODE_ATTENTION_BID_PQ_BODY_BYTES,
+            ZCODE_ATTENTION_BID_PQ_SIGNATURE_BYTES, &sig_len) ||
+        sig_len != ZCODE_ATTENTION_BID_PQ_SIGNATURE_BYTES ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_ATTENTION_BID_PQ_DOMAIN, wire,
+            ZCODE_ATTENTION_BID_PQ_BODY_BYTES, bid->bidder_pk, 48,
+            wire + ZCODE_ATTENTION_BID_PQ_BODY_BYTES, sig_len)) return false;
+    memcpy(out, wire, sizeof wire);
+    *out_len = sizeof wire;
+    return true;
+}
+
+static bool attention_pq_decode(const uint8_t *wire,
+                                struct zcode_attention_bid_pq *bid)
+{
+    struct zcl_codec_reader r;
+    zcl_codec_reader_init(&r, wire, ZCODE_ATTENTION_BID_PQ_BODY_BYTES);
+    return zcl_codec_read_bytes(&r, bid->subject_root, 32) &&
+        zcl_codec_read_bytes(&r, bid->policy_root, 32) &&
+        zcl_codec_read_bytes(&r, bid->bidder_pk, 48) &&
+        zcl_codec_read_u64le(&r, &bid->bid_zatoshis) &&
+        zcl_codec_read_u64le(&r, &bid->placed_at_unix) &&
+        zcl_codec_read_u64le(&r, &bid->expires_at_unix) &&
+        zcl_codec_read_u32le(&r, &bid->bid_flags) &&
+        zcl_codec_read_bytes(&r, (uint8_t *)bid->topic_slug, 64) &&
+        zcl_codec_reader_finish(&r) && attention_pq_valid(bid);
+}
+
+bool zcode_attention_bid_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_pk[48], struct zcode_attention_bid_pq *out)
+{
+    const struct attention_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof *out}, {expected_pk, 48}
+    };
+    if (!attention_pq_spans(spans, expected_pk ? 3 : 2) ||
+        wire_len != ZCODE_ATTENTION_BID_PQ_WIRE_BYTES) return false;
+    struct zcode_attention_bid_pq bid = {0};
+    if (!attention_pq_decode(wire, &bid) ||
+        (expected_pk && memcmp(expected_pk, bid.bidder_pk, 48)) ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_ATTENTION_BID_PQ_DOMAIN, wire,
+            ZCODE_ATTENTION_BID_PQ_BODY_BYTES, bid.bidder_pk, 48,
+            wire + ZCODE_ATTENTION_BID_PQ_BODY_BYTES,
+            ZCODE_ATTENTION_BID_PQ_SIGNATURE_BYTES)) return false;
+    *out = bid;
+    return true;
+}
+
+bool zcode_attention_bid_pq_active(const struct zcode_attention_bid_pq *bid,
+                                  uint64_t now)
+{
+    const struct attention_pq_span span = {bid, sizeof *bid};
+    return attention_pq_spans(&span, 1) && attention_pq_valid(bid) &&
+        now >= bid->placed_at_unix && now < bid->expires_at_unix;
 }

@@ -1,16 +1,16 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: immutable heuristic and Pareto attention-bid contracts. */
 #include "vcs/zcode_attention_bid.h"
-
 #include "test/test_core.h"
 #include "vcs/vcs_object.h"
 #include "crypto/sha3.h"
-
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/cleanse.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #define AB_CHECK(name_, expression_) do {                                  \
     if (expression_) {                                                     \
         printf("  zcode_attention_bid: %s... OK\n", (name_));             \
@@ -19,12 +19,10 @@
         failures++;                                                        \
     }                                                                      \
 } while (0)
-
 static void ab_root(uint8_t out[32], uint8_t tag)
 {
     memset(out, tag, 32);
 }
-
 static void ab_valid_heuristic(struct vcs_zcode_heuristic_v1 *heuristic,
                                uint8_t tag)
 {
@@ -50,7 +48,6 @@ static void ab_valid_heuristic(struct vcs_zcode_heuristic_v1 *heuristic,
     heuristic->requested_context_bytes = 64u * 1024u;
     heuristic->requested_output_bytes = 1024u * 1024u;
 }
-
 static void ab_derived_heuristic(
     struct vcs_zcode_heuristic_v1 *child,
     const struct vcs_zcode_heuristic_v1 *parent, uint8_t tag)
@@ -63,7 +60,6 @@ static void ab_derived_heuristic(
     ab_root(child->provenance_root, (uint8_t)(tag + 2u));
     (void)vcs_zcode_heuristic_root(parent, child->parent_roots[0]);
 }
-
 static void ab_order_two_parents(
     struct vcs_zcode_heuristic_v1 parents[2])
 {
@@ -76,7 +72,6 @@ static void ab_order_two_parents(
         parents[1] = swap;
     }
 }
-
 static void ab_composed_heuristic(
     struct vcs_zcode_heuristic_v1 *child,
     const struct vcs_zcode_heuristic_v1 parents[2], uint8_t tag)
@@ -90,7 +85,6 @@ static void ab_composed_heuristic(
     (void)vcs_zcode_heuristic_root(&parents[0], child->parent_roots[0]);
     (void)vcs_zcode_heuristic_root(&parents[1], child->parent_roots[1]);
 }
-
 static void ab_valid_focus(struct vcs_zcode_focus_v1 *focus)
 {
     memset(focus, 0, sizeof(*focus));
@@ -113,7 +107,6 @@ static void ab_valid_focus(struct vcs_zcode_focus_v1 *focus)
     ab_root(focus->required_evidence_root, 21);
     ab_root(focus->authority_limits_root, 22);
 }
-
 static void ab_valid_bid(struct vcs_zcode_attention_bid_v1 *bid,
                          const struct vcs_zcode_heuristic_v1 *heuristic)
 {
@@ -139,7 +132,6 @@ static void ab_valid_bid(struct vcs_zcode_attention_bid_v1 *bid,
     bid->expected_latency_us = 1000000;
     bid->expected_cost_milliunits = 100;
 }
-
 static void ab_query(struct vcs_zcode_attention_frontier_query *query,
                      uint8_t priority_class)
 {
@@ -153,7 +145,6 @@ static void ab_query(struct vcs_zcode_attention_frontier_query *query,
     ab_root(query->bid_evaluator_root, 5);
     query->priority_class = priority_class;
 }
-
 static bool ab_roots_equal(const struct vcs_zcode_attention_bid_v1 *left,
                            const struct vcs_zcode_attention_bid_v1 *right)
 {
@@ -164,7 +155,6 @@ static bool ab_roots_equal(const struct vcs_zcode_attention_bid_v1 *left,
                VCS_ZCODE_ATTENTION_OK &&
            memcmp(left_root, right_root, 32) == 0;
 }
-
 static bool ab_all_zero(const uint8_t *bytes, size_t count)
 {
     for (size_t i = 0; i < count; i++) {
@@ -172,7 +162,6 @@ static bool ab_all_zero(const uint8_t *bytes, size_t count)
     }
     return true;
 }
-
 static void ab_improve_axis(struct vcs_zcode_attention_bid_v1 *bid,
                             size_t axis)
 {
@@ -189,7 +178,6 @@ static void ab_improve_axis(struct vcs_zcode_attention_bid_v1 *bid,
     default: break;
     }
 }
-
 /* Golden wire pins, generated at e1b05d3a1 from the code below. A symmetric
  * field reorder in serialize and parse changes these bytes and fails here. */
 static const char ab_golden_heuristic_sha3[] =
@@ -204,7 +192,6 @@ static const char ab_golden_bid_hex[] =
     "5656565656565656565656565656565657575757575757575757575757575757"
     "57575757575757575757575757575757" "2923421f5b1b74178d13a60fbf0bff01"
     "0807060504030201" "8877665544332211";
-
 static void ab_hex(const uint8_t *bytes, size_t count, char *out)
 {
     static const char digits[] = "0123456789abcdef";
@@ -214,7 +201,6 @@ static void ab_hex(const uint8_t *bytes, size_t count, char *out)
     }
     out[2 * count] = '\0';
 }
-
 static bool ab_unhex(const char *hex, uint8_t *out, size_t count)
 {
     if (strlen(hex) != 2 * count) return false;
@@ -234,7 +220,6 @@ static bool ab_unhex(const char *hex, uint8_t *out, size_t count)
     }
     return true;
 }
-
 static void ab_golden_heuristic(struct vcs_zcode_heuristic_v1 *heuristic)
 {
     vcs_zcode_heuristic_init(heuristic);
@@ -264,7 +249,6 @@ static void ab_golden_heuristic(struct vcs_zcode_heuristic_v1 *heuristic)
     heuristic->requested_context_bytes = 1048576u + 99u;
     heuristic->requested_output_bytes = UINT64_C(536870912) + 7u;
 }
-
 static void ab_golden_bid(struct vcs_zcode_attention_bid_v1 *bid)
 {
     vcs_zcode_attention_bid_init(bid);
@@ -287,7 +271,6 @@ static void ab_golden_bid(struct vcs_zcode_attention_bid_v1 *bid)
     bid->expected_latency_us = UINT64_C(0x0102030405060708);
     bid->expected_cost_milliunits = UINT64_C(0x1122334455667788);
 }
-
 static void ab_swap_u16le(uint8_t *left, uint8_t *right)
 {
     uint8_t tmp[2];
@@ -295,7 +278,6 @@ static void ab_swap_u16le(uint8_t *left, uint8_t *right)
     memcpy(left, right, 2);
     memcpy(right, tmp, 2);
 }
-
 static int ab_golden_heuristic_wire(void)
 {
     int failures = 0;
@@ -317,7 +299,6 @@ static int ab_golden_heuristic_wire(void)
              memcmp(&parsed, &heuristic, sizeof(heuristic)) == 0);
     return failures;
 }
-
 static int ab_golden_bid_wire(void)
 {
     int failures = 0;
@@ -349,7 +330,6 @@ static int ab_golden_bid_wire(void)
              moved.expected_user_value_bp != bid.expected_user_value_bp);
     return failures;
 }
-
 /* Scenario checks split out of test_zcode_attention_bid. Each returns its
  * own failure count so the entry point stays under the complexity cap. */
 static int ab_check_heuristic_wire_and_shape(
@@ -385,7 +365,6 @@ static int ab_check_heuristic_wire_and_shape(
              vcs_zcode_heuristic_root(&parsed_heuristic, changed_root) ==
                  VCS_ZCODE_ATTENTION_OK &&
              memcmp(heuristic_root, changed_root, 32) != 0);
-
     uint8_t saved = heuristic_wire[13];
     heuristic_wire[13] = 1;
     AB_CHECK("heuristic-reserved-refusal",
@@ -400,7 +379,6 @@ static int ab_check_heuristic_wire_and_shape(
                                        heuristic_wire_bytes,
                                        &parsed_heuristic) ==
                  VCS_ZCODE_ATTENTION_MAGIC);
-
     struct vcs_zcode_heuristic_v1 invalid = *heuristic;
     invalid.evaluator_roots[1][0] = 4;
     AB_CHECK("heuristic-evaluator-order-refusal",
@@ -430,7 +408,6 @@ static int ab_check_heuristic_wire_and_shape(
                  VCS_ZCODE_ATTENTION_OK);
     return failures;
 }
-
 static int ab_check_derived_lineage_resolution(
     const struct vcs_zcode_heuristic_v1 *heuristic)
 {
@@ -475,7 +452,6 @@ static int ab_check_derived_lineage_resolution(
              vcs_zcode_heuristic_validate_derivation(
                  &changed_derived, heuristic, 1) ==
                  VCS_ZCODE_ATTENTION_BINDING);
-
     uint8_t *const frozen_lineage_roots[] = {
         derived.task_root, derived.source_root,
         derived.agent_context_root, derived.ontology_context_root,
@@ -497,7 +473,6 @@ static int ab_check_derived_lineage_resolution(
              all_lineage_mutations_refused);
     return failures;
 }
-
 static int ab_check_compose_lineage_and_wire_edges(
     struct vcs_zcode_heuristic_v1 *heuristic,
     uint8_t *heuristic_wire)
@@ -534,7 +509,6 @@ static int ab_check_compose_lineage_and_wire_edges(
     AB_CHECK("non-compose-derivation-has-one-parent",
              vcs_zcode_heuristic_validate(&invalid) ==
                  VCS_ZCODE_ATTENTION_DERIVATION);
-
     invalid = *heuristic;
     invalid.requested_context_bytes =
         VCS_ZCODE_HEURISTIC_MAX_CONTEXT_BYTES + 1u;
@@ -597,7 +571,6 @@ static int ab_check_compose_lineage_and_wire_edges(
                  &heuristic_alias.object) == VCS_ZCODE_ATTENTION_ALIAS);
     return failures;
 }
-
 static int ab_check_attention_bid_binding(
     const struct vcs_zcode_heuristic_v1 *heuristic,
     const uint8_t heuristic_root[32])
@@ -659,7 +632,6 @@ static int ab_check_attention_bid_binding(
     AB_CHECK("metric-bound-refusal",
              vcs_zcode_attention_bid_validate(&bid) ==
                  VCS_ZCODE_ATTENTION_METRIC);
-
     ab_valid_bid(&bid, heuristic);
     struct vcs_zcode_heuristic_v1 mismatched = *heuristic;
     mismatched.proposed_rule_root[0]++;
@@ -690,7 +662,6 @@ static int ab_check_attention_bid_binding(
     AB_CHECK("unauthorized-evaluator-refusal",
              vcs_zcode_attention_bid_validate_for_heuristic(
                  &bid, heuristic) == VCS_ZCODE_ATTENTION_BINDING);
-
     uint8_t stale_wire[VCS_ZCODE_ATTENTION_BID_WIRE_BYTES];
     memset(stale_wire, 0xa5, sizeof(stale_wire));
     ab_valid_bid(&bid, heuristic);
@@ -743,7 +714,6 @@ static int ab_check_attention_bid_binding(
                  &parsed_bid) == VCS_ZCODE_ATTENTION_WIRE_SIZE);
     return failures;
 }
-
 static int ab_check_store_pair_cas_readback(
     char *store_workspace, size_t store_workspace_bytes,
     struct vcs_zcode_heuristic_v1 *heuristic)
@@ -777,7 +747,6 @@ static int ab_check_store_pair_cas_readback(
     AB_CHECK("store-pair-canonical-cas-readback", stored_exact);
     free(stored_bid_wire);
     free(stored_heuristic_wire);
-
     memset(stored_heuristic_root, 0xa5, sizeof(stored_heuristic_root));
     memset(stored_bid_root, 0xa5, sizeof(stored_bid_root));
     AB_CHECK("store-pair-idempotent",
@@ -789,7 +758,6 @@ static int ab_check_store_pair_cas_readback(
              memcmp(stored_bid_root, first_bid_root, 32) == 0);
     return failures;
 }
-
 static int ab_check_store_pair_derived_parent(
     char *store_workspace,
     const struct vcs_zcode_heuristic_v1 *heuristic,
@@ -810,7 +778,6 @@ static int ab_check_store_pair_derived_parent(
              !ab_all_zero(stored_heuristic_root,
                           sizeof(stored_heuristic_root)) &&
              !ab_all_zero(stored_bid_root, sizeof(stored_bid_root)));
-
     char missing_parent_workspace[512];
     test_make_tmpdir(missing_parent_workspace,
                      sizeof(missing_parent_workspace),
@@ -828,7 +795,6 @@ static int ab_check_store_pair_derived_parent(
     (void)test_rm_rf_recursive(missing_parent_workspace);
     return failures;
 }
-
 static int ab_check_store_pair_binding_zero(
     char *store_workspace,
     struct vcs_zcode_heuristic_v1 *heuristic,
@@ -850,7 +816,6 @@ static int ab_check_store_pair_binding_zero(
              ab_all_zero(stored_heuristic_root,
                          sizeof(stored_heuristic_root)) &&
              ab_all_zero(stored_bid_root, sizeof(stored_bid_root)));
-
     ab_valid_bid(bid, heuristic);
     struct vcs_zcode_attention_bid_v1 mismatched_store_bid = *bid;
     mismatched_store_bid.source_root[0]++;
@@ -884,7 +849,6 @@ static int ab_check_store_pair_binding_zero(
     (void)test_rm_rf_recursive(store_workspace);
     return failures;
 }
-
 static int ab_check_store_pair_corrupt_cas(
     const struct vcs_zcode_heuristic_v1 *heuristic,
     const struct vcs_zcode_attention_bid_v1 *bid)
@@ -916,7 +880,6 @@ static int ab_check_store_pair_corrupt_cas(
     (void)test_rm_rf_recursive(corrupt_workspace);
     return failures;
 }
-
 static bool ab_selection_has_zero_two_and_three(const size_t *selected,
                                                 size_t returned_count)
 {
@@ -928,7 +891,6 @@ static bool ab_selection_has_zero_two_and_three(const size_t *selected,
     }
     return has_zero && has_two && has_three;
 }
-
 static int ab_check_pareto_frontier_membership(
     struct vcs_zcode_attention_bid_v1 bids[6],
     struct vcs_zcode_heuristic_v1 heuristics[6],
@@ -941,7 +903,6 @@ static int ab_check_pareto_frontier_membership(
         ab_valid_heuristic(&heuristics[i], (uint8_t)(40 + i));
         ab_valid_bid(&bids[i], &heuristics[i]);
     }
-
     bids[1].expected_user_value_bp--;
     bids[1].information_gain_bp--;
     bids[1].blocker_relief_bp--;
@@ -965,7 +926,6 @@ static int ab_check_pareto_frontier_membership(
     bids[5].overlap_bp++;
     bids[5].expected_latency_us++;
     bids[5].expected_cost_milliunits++;
-
     ab_query(query, VCS_ZCODE_ATTENTION_P2_PRODUCTIVITY);
     AB_CHECK("pareto-frontier-preserves-tradeoffs-and-equals",
              vcs_zcode_attention_frontier_project(
@@ -978,7 +938,6 @@ static int ab_check_pareto_frontier_membership(
                  selected, report->returned_count));
     return failures;
 }
-
 static int ab_check_frontier_capacity_and_priority_isolation(
     const struct vcs_zcode_attention_bid_v1 bids[6],
     const struct vcs_zcode_heuristic_v1 heuristics[6],
@@ -1004,7 +963,6 @@ static int ab_check_frontier_capacity_and_priority_isolation(
              selected[0] == 4);
     return failures;
 }
-
 static int ab_check_frontier_permutation_and_duplicate_refusals(
     const struct vcs_zcode_attention_bid_v1 bids[6],
     const struct vcs_zcode_heuristic_v1 heuristics[6],
@@ -1054,7 +1012,6 @@ static int ab_check_frontier_permutation_and_duplicate_refusals(
                  duplicate, 2, duplicate_heuristics, query,
                  selected, 6, report) ==
                  VCS_ZCODE_ATTENTION_BINDING);
-
     duplicate[0] = bids[0];
     duplicate[1] = bids[0];
     duplicate_heuristics[1] = heuristics[0];
@@ -1064,7 +1021,6 @@ static int ab_check_frontier_permutation_and_duplicate_refusals(
                  duplicate, 2, duplicate_heuristics, query,
                  selected, 6, report) ==
                  VCS_ZCODE_ATTENTION_DUPLICATE);
-
     duplicate[0] = bids[0];
     duplicate[1] = bids[0];
     duplicate_heuristics[1] = heuristics[0];
@@ -1078,7 +1034,6 @@ static int ab_check_frontier_permutation_and_duplicate_refusals(
                  VCS_ZCODE_ATTENTION_DUPLICATE);
     return failures;
 }
-
 static int ab_check_frontier_bounds_and_axis_directions(
     const struct vcs_zcode_attention_bid_v1 bids[6],
     const struct vcs_zcode_heuristic_v1 heuristics[6],
@@ -1099,7 +1054,6 @@ static int ab_check_frontier_bounds_and_axis_directions(
                  bids, VCS_ZCODE_ATTENTION_FRONTIER_MAX_BIDS + 1u,
                  heuristics, query, selected, 6, report) ==
                  VCS_ZCODE_ATTENTION_COUNT);
-
     struct vcs_zcode_heuristic_v1 axis_heuristics[2];
     struct vcs_zcode_attention_bid_v1 axis_bids[2];
     size_t axis_selected[2];
@@ -1119,7 +1073,6 @@ static int ab_check_frontier_bounds_and_axis_directions(
     AB_CHECK("all-nine-pareto-axis-directions", all_axis_directions);
     return failures;
 }
-
 static int ab_check_automatic_hard_priority(
     struct vcs_zcode_attention_bid_v1 auto_bids[4],
     struct vcs_zcode_heuristic_v1 auto_heuristics[4],
@@ -1159,7 +1112,6 @@ static int ab_check_automatic_hard_priority(
     auto_bids[3].overlap_bp = 0;
     auto_bids[3].expected_latency_us = 0;
     auto_bids[3].expected_cost_milliunits = 0;
-
     ab_query(auto_query, VCS_ZCODE_ATTENTION_PRIORITY_AUTO);
     AB_CHECK("automatic-choice-enforces-hard-priority",
              vcs_zcode_attention_frontier_choose(
@@ -1171,7 +1123,6 @@ static int ab_check_automatic_hard_priority(
              choice_report->frontier.class_candidate_count == 1 &&
              choice_report->frontier.frontier_count == 1 &&
              auto_selected[0] == 0);
-
     auto_bids[0].priority_class = VCS_ZCODE_ATTENTION_P3_RESEARCH;
     AB_CHECK("removing-last-p0-reveals-p1",
              vcs_zcode_attention_frontier_choose(
@@ -1184,7 +1135,6 @@ static int ab_check_automatic_hard_priority(
              auto_selected[0] == 1);
     return failures;
 }
-
 static int ab_check_automatic_lower_class_stability(
     struct vcs_zcode_attention_bid_v1 auto_bids[4],
     struct vcs_zcode_heuristic_v1 auto_heuristics[4],
@@ -1225,7 +1175,6 @@ static int ab_check_automatic_lower_class_stability(
              memcmp(selected_before_lower, selected_after_lower, 32) == 0);
     return failures;
 }
-
 static int ab_check_automatic_choice_edges(
     struct vcs_zcode_attention_bid_v1 auto_bids[4],
     struct vcs_zcode_heuristic_v1 auto_heuristics[4],
@@ -1271,7 +1220,229 @@ static int ab_check_automatic_choice_edges(
                  VCS_ZCODE_ATTENTION_PRIORITY_AUTO);
     return failures;
 }
-
+/* S407 uses a genuine deterministic FIPS 205 key, never a stub signer. */
+static void ab_pq_bad_case(struct zcode_attention_bid_pq *bad, unsigned i)
+{
+        switch (i) {
+        case 0: bad->bid_zatoshis = 0; break;
+        case 1: bad->bid_zatoshis = ZCODE_ATTENTION_BID_PQ_MAX_ZATOSHIS + 1; break;
+        case 2: bad->expires_at_unix = 0; break;
+        case 3: bad->expires_at_unix = bad->placed_at_unix - 1; break;
+        case 4: bad->topic_slug[0] = 0; break;
+        case 5: bad->topic_slug[0] = 'A'; break;
+        case 6: bad->topic_slug[0] = '/'; break;
+        case 7: bad->topic_slug[0] = (char)0x80; break;
+        case 8: memset(bad->topic_slug, 'a', 64); break;
+        default: bad->topic_slug[63] = 'a'; break;
+        }
+}
+static int ab_pq_bounds(struct zcode_attention_bid_pq bid, const uint8_t sk[96],
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; size_t n = 77;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire];
+    struct zcode_attention_bid_pq parsed; memcpy(wire, baseline, sizeof wire);
+    struct zcode_attention_bid_pq edge = bid;
+    edge.bid_zatoshis = ZCODE_ATTENTION_BID_PQ_MAX_ZATOSHIS;
+    edge.placed_at_unix = 0; edge.expires_at_unix = UINT64_MAX;
+    memset(edge.topic_slug, 'z', 63); edge.topic_slug[63] = 0;
+    AB_CHECK("pq-max-amount-slug-and-time", zcode_attention_bid_pq_active(&edge, 0) &&
+        zcode_attention_bid_pq_active(&edge, UINT64_MAX - 1) &&
+        !zcode_attention_bid_pq_active(&edge, UINT64_MAX) &&
+        zcode_attention_bid_pq_sign(&edge, sk, changed, sizeof changed, &n) &&
+        zcode_attention_bid_pq_verify(changed, sizeof changed, NULL, &parsed));
+    edge = bid; edge.expires_at_unix = edge.placed_at_unix;
+    AB_CHECK("pq-empty-time-window", !zcode_attention_bid_pq_active(&edge, edge.placed_at_unix) &&
+        zcode_attention_bid_pq_sign(&edge, sk, changed, sizeof changed, &n) &&
+        zcode_attention_bid_pq_verify(changed, sizeof changed, NULL, &parsed));
+    return failures;
+}
+static int ab_pq_metadata(struct zcode_attention_bid_pq bid, const uint8_t sk[96],
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; size_t n = 77;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire];
+    memcpy(wire, baseline, sizeof wire);
+    bool invalid = true;
+    for (unsigned i = 0; i < 10; ++i) {
+        struct zcode_attention_bid_pq bad = bid;
+        ab_pq_bad_case(&bad, i);
+        memcpy(changed, wire, sizeof wire); n = 77;
+        if (zcode_attention_bid_pq_sign(&bad, sk, changed, sizeof changed, &n) ||
+            n != 77 || memcmp(changed, wire, sizeof wire) ||
+            zcode_attention_bid_pq_active(&bad, 10)) invalid = false;
+    }
+    AB_CHECK("pq-invalid-metadata-sign-and-active-atomic", invalid);
+    failures += ab_pq_bounds(bid, sk, wire);
+    return failures;
+}
+static int ab_pq_wrap(struct zcode_attention_bid_pq bid, const uint8_t sk[96],
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; size_t n = 77;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire];
+    struct zcode_attention_bid_pq parsed; memcpy(wire, baseline, sizeof wire);
+    const uint8_t *wrap = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 15);
+    AB_CHECK("pq-wrapped-struct-and-length",
+        !zcode_attention_bid_pq_sign((const struct zcode_attention_bid_pq *)(const void *)wrap, sk, changed, sizeof changed, &n) &&
+        !zcode_attention_bid_pq_sign(&bid, sk, changed, sizeof changed, (size_t *)(uintptr_t)(UINTPTR_MAX - sizeof(size_t) + 1)) &&
+        !zcode_attention_bid_pq_verify(wire, sizeof wire, NULL, (struct zcode_attention_bid_pq *)(void *)wrap) &&
+        !zcode_attention_bid_pq_active((const struct zcode_attention_bid_pq *)(const void *)wrap, 10));
+    AB_CHECK("pq-wrapped-spans", !zcode_attention_bid_pq_sign(&bid, wrap, changed, sizeof changed, &n) &&
+        !zcode_attention_bid_pq_sign(&bid, sk, (uint8_t *)wrap, sizeof changed, &n) &&
+        !zcode_attention_bid_pq_sign(&bid, sk, changed, SIZE_MAX, &n) &&
+        !zcode_attention_bid_pq_verify(wrap, sizeof wire, NULL, &parsed) &&
+        !zcode_attention_bid_pq_verify(wire, sizeof wire, wrap, &parsed));
+    return failures;
+}
+static int ab_pq_alias(struct zcode_attention_bid_pq bid, const uint8_t sk[96],
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; size_t n = 77;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire];
+    uint8_t snapshot[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES];
+    struct zcode_attention_bid_pq parsed; memcpy(wire, baseline, sizeof wire);
+    union { uint8_t bytes[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES + 512];
+        struct zcode_attention_bid_pq bid; size_t length; } alias;
+    memset(&alias, 0xa5, sizeof alias); alias.bid = bid;
+    memcpy(snapshot, alias.bytes, sizeof snapshot); n = 77;
+    AB_CHECK("pq-sign-bid-output-alias", !zcode_attention_bid_pq_sign(&alias.bid, sk,
+        alias.bytes, sizeof alias.bytes, &n) && n == 77 && !memcmp(snapshot, alias.bytes, sizeof snapshot));
+    AB_CHECK("pq-sign-input-input-alias", !zcode_attention_bid_pq_sign(&alias.bid,
+        alias.bytes, changed, sizeof changed, &n));
+    AB_CHECK("pq-sign-key-output-alias", !zcode_attention_bid_pq_sign(&bid,
+        alias.bytes, alias.bytes, sizeof alias.bytes, &n));
+    AB_CHECK("pq-sign-length-aliases", !zcode_attention_bid_pq_sign(&bid, sk,
+        alias.bytes, sizeof alias.bytes, &alias.length) &&
+        !zcode_attention_bid_pq_sign(&alias.bid, sk, changed, sizeof changed, &alias.length) &&
+        !zcode_attention_bid_pq_sign(&bid, alias.bytes, changed, sizeof changed, &alias.length));
+    memcpy(alias.bytes, wire, sizeof wire);
+    AB_CHECK("pq-verify-pairwise-aliases", !zcode_attention_bid_pq_verify(alias.bytes,
+        sizeof wire, NULL, &alias.bid) && !zcode_attention_bid_pq_verify(alias.bytes,
+        sizeof wire, alias.bytes + 64, &parsed) && !zcode_attention_bid_pq_verify(wire,
+        sizeof wire, alias.bytes, &alias.bid));
+    AB_CHECK("pq-full-capacity-tail-alias", !zcode_attention_bid_pq_sign(&bid, sk,
+        alias.bytes, sizeof alias.bytes, (size_t *)(void *)(alias.bytes + 16432)));
+    failures += ab_pq_wrap(bid, sk, wire);
+    return failures;
+}
+static int ab_pq_verify_refusals(struct zcode_attention_bid_pq bid, const uint8_t sk[96],
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; size_t n = 77;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire];
+    struct zcode_attention_bid_pq parsed, sentinel;
+    memcpy(wire, baseline, sizeof wire); memcpy(changed, wire, sizeof wire);
+    memset(&sentinel, 0xa5, sizeof sentinel);
+    parsed = sentinel;
+    AB_CHECK("pq-null-and-length-verify", !zcode_attention_bid_pq_verify(NULL, sizeof wire, NULL, &parsed) &&
+        !zcode_attention_bid_pq_verify(wire, sizeof wire, NULL, NULL) &&
+        !zcode_attention_bid_pq_verify(wire, sizeof wire - 1, NULL, &parsed) &&
+        !zcode_attention_bid_pq_verify(wire, sizeof wire + 1, NULL, &parsed) &&
+        !memcmp(&parsed, &sentinel, sizeof parsed) && !zcode_attention_bid_pq_active(NULL, 0));
+    bid.bidder_pk[0] ^= 1; n = 77;
+    AB_CHECK("pq-selfverify-mismatched-key-atomic", !zcode_attention_bid_pq_sign(&bid, sk,
+        changed, sizeof changed, &n) && n == 77 && !memcmp(changed, wire, sizeof wire));
+    bid.bidder_pk[0] ^= 1;
+    failures += ab_pq_alias(bid, sk, wire);
+    return failures;
+}
+static int ab_pq_refusals(struct zcode_attention_bid_pq bid, const uint8_t sk[96],
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; size_t n = 77;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire];
+    memcpy(wire, baseline, sizeof wire); memcpy(changed, wire, sizeof wire); n = 77;
+    AB_CHECK("pq-null-and-capacity-sign", !zcode_attention_bid_pq_sign(NULL, sk, changed, sizeof changed, &n) &&
+        !zcode_attention_bid_pq_sign(&bid, NULL, changed, sizeof changed, &n) &&
+        !zcode_attention_bid_pq_sign(&bid, sk, NULL, sizeof changed, &n) &&
+        !zcode_attention_bid_pq_sign(&bid, sk, changed, sizeof changed, NULL) &&
+        !zcode_attention_bid_pq_sign(&bid, sk, changed, sizeof changed - 1, &n) &&
+        n == 77 && !memcmp(changed, wire, sizeof wire));
+    failures += ab_pq_verify_refusals(bid, sk, wire);
+    return failures;
+}
+static int ab_pq_roundtrip(struct zcode_attention_bid_pq bid,
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0; struct zcode_attention_bid_pq parsed = {0};
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES]; memcpy(wire, baseline, sizeof wire);
+    AB_CHECK("pq-pinned-roundtrip", zcode_attention_bid_pq_verify(wire,
+        sizeof wire, bid.bidder_pk, &parsed) && memcmp(bid.subject_root, parsed.subject_root, 112) == 0 &&
+        parsed.bid_zatoshis == bid.bid_zatoshis && parsed.placed_at_unix == bid.placed_at_unix &&
+        parsed.expires_at_unix == bid.expires_at_unix && parsed.bid_flags == bid.bid_flags &&
+        !memcmp(parsed.topic_slug, bid.topic_slug, 64));
+    AB_CHECK("pq-unpinned-roundtrip", zcode_attention_bid_pq_verify(wire,
+        sizeof wire, NULL, &parsed));
+    return failures;
+}
+static int ab_pq_wire(struct zcode_attention_bid_pq bid, const uint8_t *wire)
+{
+    int failures = 0;
+    AB_CHECK("pq-wire-offsets", memcmp(wire, bid.subject_root, 32) == 0 &&
+        memcmp(wire + 32, bid.policy_root, 32) == 0 &&
+        memcmp(wire + 64, bid.bidder_pk, 48) == 0 && wire[112] == 1 &&
+        wire[120] == 10 && wire[128] == 20 && wire[136] == 255 &&
+        memcmp(wire + 140, bid.topic_slug, 64) == 0);
+    return failures;
+}
+static int ab_pq_tamper(struct zcode_attention_bid_pq bid,
+    const uint8_t baseline[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES])
+{
+    int failures = 0;
+    uint8_t wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES], changed[sizeof wire], pin[48];
+    struct zcode_attention_bid_pq parsed, sentinel;
+    memcpy(wire, baseline, sizeof wire);
+    memset(&sentinel, 0xa5, sizeof sentinel);
+    static const size_t offsets[] = {0,31,32,63,64,111,112,119,120,127,
+        128,135,136,139,140,145,203,204,8320,16427};
+    bool tamper = true;
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        memcpy(changed, wire, sizeof wire); changed[offsets[i]] ^= 1;
+        parsed = sentinel;
+        if (zcode_attention_bid_pq_verify(changed, sizeof changed, NULL, &parsed) ||
+            memcmp(&parsed, &sentinel, sizeof parsed)) tamper = false;
+    }
+    AB_CHECK("pq-every-field-and-signature-tamper-atomic", tamper);
+    memcpy(pin, bid.bidder_pk, 48); pin[47] ^= 1;
+    parsed = sentinel;
+    AB_CHECK("pq-pin-mismatch-atomic", !zcode_attention_bid_pq_verify(wire,
+        sizeof wire, pin, &parsed) && !memcmp(&parsed, &sentinel, sizeof parsed));
+    AB_CHECK("pq-time-boundaries", !zcode_attention_bid_pq_active(&bid, 9) &&
+        zcode_attention_bid_pq_active(&bid, 10) && zcode_attention_bid_pq_active(&bid, 19) &&
+        !zcode_attention_bid_pq_active(&bid, 20) && !zcode_attention_bid_pq_active(&bid, UINT64_MAX));
+    return failures;
+}
+static int ab_pq_contract(void)
+{
+    int failures = 0; uint8_t seed[72], sk[96], wire[ZCODE_ATTENTION_BID_PQ_WIRE_BYTES];
+    struct zcode_attention_bid_pq bid = {0};
+    for (size_t i = 0; i < sizeof seed; ++i) seed[i] = (uint8_t)i;
+    bool keyed = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof seed, bid.bidder_pk, 48, sk, sizeof sk) == ZCL_SLHDSA_OK;
+    memory_cleanse(seed, sizeof seed);
+    AB_CHECK("pq-real-keygen", keyed);
+    if (!keyed) { memory_cleanse(sk, sizeof sk); return failures; }
+    memset(bid.subject_root, 1, 32); memset(bid.policy_root, 2, 32);
+    bid.bid_zatoshis = 1; bid.placed_at_unix = 10; bid.expires_at_unix = 20;
+    bid.bid_flags = UINT32_MAX; memcpy(bid.topic_slug, "a0_-z", 6);
+    size_t n = 77;
+    memset(wire, 0xa5, sizeof wire);
+    bool signed_ok = zcode_attention_bid_pq_sign(&bid, sk, wire, sizeof wire, &n);
+    AB_CHECK("pq-sign-exact-size", signed_ok && n == sizeof wire);
+    if (!signed_ok) { memory_cleanse(sk, sizeof sk); return failures; }
+    failures += ab_pq_roundtrip(bid, wire);
+    failures += ab_pq_wire(bid, wire);
+    AB_CHECK("pq-domain", zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        ZCODE_ATTENTION_BID_PQ_DOMAIN, wire, 204, bid.bidder_pk, 48, wire + 204, 16224));
+    AB_CHECK("pq-wrong-domain", !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.zcode.attention_bid.pq.v2", wire, 204, bid.bidder_pk, 48, wire + 204, 16224));
+    failures += ab_pq_tamper(bid, wire);
+    failures += ab_pq_metadata(bid, sk, wire);
+    failures += ab_pq_refusals(bid, sk, wire);
+    memory_cleanse(sk, sizeof sk);
+    return failures;
+}
 int test_zcode_attention_bid(void)
 {
     int failures = 0;
@@ -1284,7 +1455,6 @@ int test_zcode_attention_bid(void)
     failures += ab_check_compose_lineage_and_wire_edges(
         &heuristic, heuristic_wire);
     failures += ab_check_attention_bid_binding(&heuristic, heuristic_root);
-
     char store_workspace[512];
     struct vcs_zcode_heuristic_v1 derived;
     struct vcs_zcode_attention_bid_v1 stored_bid;
@@ -1295,7 +1465,6 @@ int test_zcode_attention_bid(void)
     failures += ab_check_store_pair_binding_zero(
         store_workspace, &heuristic, &derived, &stored_bid);
     failures += ab_check_store_pair_corrupt_cas(&heuristic, &stored_bid);
-
     struct vcs_zcode_heuristic_v1 heuristics[6];
     struct vcs_zcode_attention_bid_v1 bids[6];
     struct vcs_zcode_attention_frontier_query query;
@@ -1309,7 +1478,6 @@ int test_zcode_attention_bid(void)
         bids, heuristics, &query, &report, selected);
     failures += ab_check_frontier_bounds_and_axis_directions(
         bids, heuristics, &query, &report, selected);
-
     struct vcs_zcode_heuristic_v1 auto_heuristics[4];
     struct vcs_zcode_attention_bid_v1 auto_bids[4];
     struct vcs_zcode_attention_frontier_query auto_query;
@@ -1324,8 +1492,8 @@ int test_zcode_attention_bid(void)
     failures += ab_check_automatic_choice_edges(
         auto_bids, auto_heuristics, &auto_query, auto_selected,
         &choice_report);
-
     failures += ab_golden_heuristic_wire();
     failures += ab_golden_bid_wire();
+    failures += ab_pq_contract();
     return failures;
 }

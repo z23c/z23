@@ -4,6 +4,7 @@
 #define ZCL_VCS_ZCODE_ATTENTION_BID_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "vcs/zcode_focus.h"
@@ -308,5 +309,34 @@ vcs_zcode_attention_frontier_choose_with_lineage(
     const struct vcs_zcode_attention_frontier_query *query,
     size_t *out_indices, size_t out_capacity,
     struct vcs_zcode_attention_choice_report *report);
+
+/* Wire offsets: roots 0/32, key 64, LE64 amount/placed/expires 112/120/128,
+ * LE32 flags 136, zero-padded lowercase slug 140, signature 204. */
+#define ZCODE_ATTENTION_BID_PQ_DOMAIN "z23.zcode.attention_bid.pq.v1"
+#define ZCODE_ATTENTION_BID_PQ_BODY_BYTES 204u
+#define ZCODE_ATTENTION_BID_PQ_SIGNATURE_BYTES 16224u
+#define ZCODE_ATTENTION_BID_PQ_WIRE_BYTES 16428u
+#define ZCODE_ATTENTION_BID_PQ_MAX_ZATOSHIS UINT64_C(2100000000000000)
+struct zcode_attention_bid_pq {
+    uint8_t subject_root[32], policy_root[32], bidder_pk[48];
+    uint64_t bid_zatoshis, placed_at_unix, expires_at_unix;
+    uint32_t bid_flags;
+    char topic_slug[64];
+};
+/* Supplied spans must be accessible and pairwise disjoint, including full
+ * output capacity and length slot. Address wrap is refused. Outputs remain
+ * unchanged on failure. Sign self-verifies before publishing. Verify checks
+ * an optional raw key pin before cryptography. Slugs use a-z, 0-9, '_' or
+ * '-', then NUL and zero padding. Claims grant no custody/payment authority. */
+[[nodiscard]] bool zcode_attention_bid_pq_sign(
+    const struct zcode_attention_bid_pq *bid, const uint8_t sk[96],
+    uint8_t *out, size_t out_cap, size_t *out_len);
+[[nodiscard]] bool zcode_attention_bid_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_pk[48],
+    struct zcode_attention_bid_pq *out);
+/* Structural claim validity and placed_at_unix <= now < expires_at_unix;
+ * this does not authenticate a struct supplied directly by a caller. */
+[[nodiscard]] bool zcode_attention_bid_pq_active(
+    const struct zcode_attention_bid_pq *bid, uint64_t now);
 
 #endif /* ZCL_VCS_ZCODE_ATTENTION_BID_H */
