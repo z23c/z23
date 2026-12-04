@@ -655,11 +655,11 @@ struct zcl_result market_moderation_review_counts(
     pthread_mutex_unlock(&g_mm_mutex);
     if (!ndb || !ndb->open) {
         LOG_ERROR(MM_TAG, "review counts: node db unavailable");
-        return ZCL_ERR(-2, "review counts: node db unavailable");
+        return ZCL_ERR(-2, "Listing review totals are unavailable because the local database is not open. Try again when the node is ready.");
     }
     if (!db_file_offer_review_counts(ndb, counts)) {
         LOG_ERROR(MM_TAG, "review counts: query failed");
-        return ZCL_ERR(-3, "review counts: query failed");
+        return ZCL_ERR(-3, "We could not load the listing review totals. Try again; if this continues, check the node logs.");
     }
     return ZCL_OK;
 }

@@ -555,7 +555,7 @@ static struct zcl_result mp_claim(
     const struct market_purchase_private_payload *payload,
     struct file_payment *payment)
 {
-    if (!row->has_txid) return ZCL_ERR(-30, "purchase has no transaction id");
+    if (!row->has_txid) return ZCL_ERR(-30, "No payment transaction is recorded yet. Check the purchase status before trying again.");
     memset(payment, 0, sizeof(*payment));
     payment->version = FILE_MARKET_PAYMENT_VERSION;
     memcpy(payment->network_genesis, payload->network_genesis, 32);
@@ -582,7 +582,7 @@ struct zcl_result market_purchase_status(
     struct vault_intent_row row;
     if (!vault_intent_find(rt->node_db, plan_id, &row) ||
         strcmp(row.application_kind, MARKET_PURCHASE_APPLICATION) != 0)
-        return ZCL_ERR(-33, "market purchase plan not found");
+        return ZCL_ERR(-33, "We could not find this purchase. Check the purchase plan ID and try again.");
     uint8_t plain[MARKET_PURCHASE_PAYLOAD_MAX]; size_t plain_len = 0;
     struct market_purchase_private_payload payload;
     struct zcl_result decrypted = market_purchase_payload_decrypt(

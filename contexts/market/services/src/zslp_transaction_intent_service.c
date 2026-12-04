@@ -124,12 +124,12 @@ static struct zcl_result zti_token_request_validate(
 {
     if (strlen(r->token_id) != 64 ||
         !zslp_service_is_hex_string(r->token_id, 64) || r->units == 0)
-        return ZCL_ERR(-6, "token_id must be 64 hex and units must be positive");
+        return ZCL_ERR(-6, "Enter a 64-character token ID using 0-9 and a-f, and an amount greater than zero.");
     if (r->operation == ZSLP_INTENT_BURN)
         return ZCL_OK;
     if (r->operation != ZSLP_INTENT_MINT &&
         r->operation != ZSLP_INTENT_SEND)
-        return ZCL_ERR(-7, "unknown ZSLP intent operation");
+        return ZCL_ERR(-7, "This token action is not supported. Choose mint, send, or burn.");
     struct zslp_token_transfer_request transfer = {
         .token_id = r->token_id, .recipient_addr = r->recipient,
         .amount = r->units, .strict_chain_addr = true,
