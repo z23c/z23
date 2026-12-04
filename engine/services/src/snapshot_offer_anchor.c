@@ -64,10 +64,12 @@ static struct zcl_result anchor_read_height(sqlite3 *db, int32_t *height)
     }
     sqlite3_finalize(st);
     if (!well_formed)
-        return ZCL_ERR(-3, "snapshot anchor: no well-formed mirror cursor");
+        return ZCL_ERR(-3, "Cannot offer a snapshot: the mirror sync position is "
+                       "missing or invalid. Check mirror sync status and logs");
     /* Height 0 is genesis, which no offer may name. */
     if (cursor < 2 || cursor > (int64_t)INT32_MAX)
-        return ZCL_ERR(-4, "snapshot anchor: mirror cursor %lld names no anchor",
+        return ZCL_ERR(-4, "Cannot offer a snapshot: mirror sync position %lld "
+                       "has no usable snapshot height. Check mirror sync status",
                        (long long)cursor);
     *height = (int32_t)(cursor - 1);
     return ZCL_OK;
@@ -101,7 +103,8 @@ static struct zcl_result anchor_read_block(sqlite3 *db,
     }
     sqlite3_finalize(st);
     if (!found)
-        return ZCL_ERR(-6, "snapshot anchor: no validated block at height %d",
+        return ZCL_ERR(-6, "Cannot offer a snapshot: no validated block at height "
+                       "%d. Check block validation and mirror sync status",
                        out->height);
     return ZCL_OK;
 }
@@ -138,8 +141,9 @@ static struct zcl_result anchor_read_mmr_root(sqlite3 *db,
     if (step == ZCL_STEP_ERROR)
         return err;
     if (!contiguous || next != out->height + 1)
-        return ZCL_ERR(-12, "snapshot anchor: validated blocks stop short of "
-                       "height %d", out->height);
+        return ZCL_ERR(-12, "Cannot offer a snapshot: validated block history is "
+                       "incomplete through height %d. Check block sync status "
+                       "and validation logs", out->height);
     mmr_root(&m, out->mmr_root);
     return ZCL_OK;
 }
@@ -164,7 +168,8 @@ static struct zcl_result anchor_check_rows_below_cursor(sqlite3 *db,
     if (step == ZCL_STEP_ERROR)
         return err;
     if (step == ZCL_STEP_ROW)
-        return ZCL_ERR(-8, "snapshot anchor: mirror holds rows past height %d",
+        return ZCL_ERR(-8, "Cannot offer a snapshot: mirror rows extend past "
+                       "snapshot height %d. Check mirror sync status and logs",
                        height);
     return ZCL_OK;
 }
@@ -191,7 +196,8 @@ static struct zcl_result anchor_read_in_txn(sqlite3 *db,
         return r;
     utxo_commitment_sha3_compute(db, out->utxo_root, &out->num_utxos);
     if (out->num_utxos == 0 || !anchor_bytes32_nonzero(out->utxo_root))
-        return ZCL_ERR(-9, "snapshot anchor: empty mirror at height %d",
+        return ZCL_ERR(-9, "Cannot offer a snapshot: mirror data is empty or has "
+                       "no usable root at height %d. Check mirror sync logs",
                        out->height);
     return ZCL_OK;
 }
@@ -235,10 +241,13 @@ struct zcl_result snapshot_offer_anchor_check_payload(
     const uint8_t payload_sha3[32], uint64_t payload_count)
 {
     if (!anchor || !payload_sha3)
-        return ZCL_ERR(-1, "snapshot anchor: payload check needs both sides");
+        return ZCL_ERR(-1, "Cannot verify the snapshot: its anchor or payload "
+                       "hash is missing. Supply both before retrying");
     if (payload_count != anchor->num_utxos ||
         memcmp(payload_sha3, anchor->utxo_root, 32) != 0)
-        return ZCL_ERR(-11, "snapshot anchor: payload is not the set at %d",
+        return ZCL_ERR(-11, "Snapshot verification failed: the payload count or "
+                       "hash differs from the mirror at height %d. Recreate "
+                       "the snapshot from a consistent mirror before offering it",
                        anchor->height);
     return ZCL_OK;
 }

@@ -174,8 +174,9 @@ static void rc_log_unresolved(void)
     char shown[512];
     rc_format_names(shown, sizeof(shown), &now_set);
     LOG_WARN("recovery_coordinator",
-             "[recovery_coordinator] no cheap self-heal owns the unresolved "
-             "critical(s): %s — named typed blocker "
+             "[recovery_coordinator] automatic recovery has no matching repair "
+             "for these critical conditions: %s; inspect their status and logs "
+             "before choosing a repair. Blocker: "
              "recovery_coordinator.no_applicable_rung", shown);
     atomic_fetch_add(&g_log_emits, 1u);
 }
@@ -251,7 +252,9 @@ void recovery_coordinator_register(struct main_state *ms)
     atomic_store(&g_id, supervisor_register_in_domain(g_chain_sup, &g_contract));
     if (atomic_load(&g_id) == SUPERVISOR_INVALID_ID)
         LOG_WARN("recovery_coordinator",
-                 "[recovery_coordinator] WARN register failed");
+                 "[recovery_coordinator] recovery monitoring could not start; "
+                 "check supervisor registration errors in the logs. Unresolved "
+                 "critical conditions will not be escalated by this monitor");
 }
 
 bool recovery_coordinator_dump_state_json(struct json_value *out, const char *key)

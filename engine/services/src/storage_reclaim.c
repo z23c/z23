@@ -164,8 +164,9 @@ struct storage_reclaim_result storage_reclaim_derived(const char *datadir)
     atomic_fetch_add(&g_reclaim_runs, 1);
 
     LOG_INFO("storage_reclaim",
-             "[reclaim] derived bytes freed: sources_ok=%d/%d tmp_removed=%d "
-             "tmp_bytes=%lld datadir=%s",
+             "[reclaim] cleanup finished: sources_ok=%d/%d tmp_removed=%d "
+             "tmp_bytes=%lld datadir=%s; if disk space is still low, free space "
+             "outside the node data directory before retrying",
              r.sources_ok, r.sources_total, r.tmp_files_removed,
              (long long)r.tmp_bytes_removed, datadir ? datadir : "");
     return r;
