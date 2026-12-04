@@ -26,6 +26,7 @@
 #include "net/tor_integration.h"
 #include "net/tor_request_state.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -333,11 +334,168 @@ static int test_tor_watch_start_limit(void)
         ASSERT(!tor_integration_retry_start("/nonexistent-datadir", 39258));
         ASSERT(!tor_integration_is_enabled());
 
-        boot_tor_watch_disarm(&w);
-        tor_integration_set_start_count_for_test(0);
-        tor_integration_stop();
         PASS();
     } _test_next:;
+    boot_tor_watch_disarm(&w);
+    if (app_tor_real_build_linked())
+        tor_integration_set_start_count_for_test(0);
+    tor_integration_stop();
+    return failures;
+}
+
+/* A backward sample or a deadline that does not fit in int64 must not start
+ * another retry, and must not stick a wrapped deadline that fires early or
+ * never. */
+static int test_tor_watch_clock_bounds(void)
+{
+    int failures = 0;
+    struct boot_tor_watch w = {0};
+
+    TEST("tor_watch_clock_bounds_do_not_wrap_or_stick") {
+        const int64_t sec = 1000000LL;
+        const int64_t t = 1000LL * sec;
+        g_restart_calls = 0;
+        boot_tor_watch_arm(&w, "/nonexistent-datadir", count_restart, NULL);
+
+        /* End-of-range sample on a fresh watch: refuse, leave the schedule
+         * due for the next honest sample. */
+        ASSERT(!boot_tor_watch_retry(&w, INT64_MAX));
+        ASSERT_EQ(g_restart_calls, 0);
+        ASSERT_EQ(atomic_load(&w.attempts), 0);
+        ASSERT_EQ(atomic_load(&w.last_attempt_us), 0);
+        ASSERT_EQ(atomic_load(&w.next_attempt_us), 0);
+        ASSERT(!boot_tor_watch_due(&w, -1));
+        ASSERT(!boot_tor_watch_retry(&w, -1));
+        ASSERT(!boot_tor_watch_confirm_up(&w, true, -1));
+        ASSERT_EQ(g_restart_calls, 0);
+
+        ASSERT(boot_tor_watch_retry(&w, t));
+        ASSERT_EQ(g_restart_calls, 1);
+        ASSERT_EQ(atomic_load(&w.next_attempt_us), t + 5 * sec);
+
+        /* Corrupt markers must not look like "already elapsed". */
+        atomic_store(&w.next_attempt_us, (int64_t)-1);
+        ASSERT(!boot_tor_watch_due(&w, t + 5 * sec));
+        atomic_store(&w.next_attempt_us, t + 5 * sec);
+        atomic_store(&w.last_attempt_us, (int64_t)-1);
+        ASSERT(!boot_tor_watch_due(&w, t + 5 * sec));
+        ASSERT(!boot_tor_watch_confirm_up(&w, true, t + BOOT_TOR_UP_SETTLE_US));
+        ASSERT_EQ(atomic_load(&w.attempts), 1);
+        atomic_store(&w.last_attempt_us, t);
+
+        /* Backward sample: no retry, no settle, deadline unchanged. */
+        ASSERT(!boot_tor_watch_due(&w, t - 1));
+        ASSERT(!boot_tor_watch_retry(&w, t - 1));
+        ASSERT(!boot_tor_watch_confirm_up(&w, true, t - sec));
+        ASSERT_EQ(g_restart_calls, 1);
+        ASSERT_EQ(atomic_load(&w.attempts), 1);
+        ASSERT_EQ(atomic_load(&w.next_attempt_us), t + 5 * sec);
+
+        ASSERT(!boot_tor_watch_due(&w, t + 5 * sec - 1));
+        ASSERT(boot_tor_watch_due(&w, t + 5 * sec));
+        ASSERT(!boot_tor_watch_confirm_up(&w, true, t + BOOT_TOR_UP_SETTLE_US - 1));
+        ASSERT(boot_tor_watch_confirm_up(&w, true, t + BOOT_TOR_UP_SETTLE_US));
+        ASSERT_EQ(atomic_load(&w.attempts), 0);
+        ASSERT(boot_tor_watch_due(&w, t + BOOT_TOR_UP_SETTLE_US));
+
+        boot_tor_watch_disarm(&w);
+        boot_tor_watch_arm(&w, "/nonexistent-datadir", count_restart, NULL);
+        g_restart_calls = 0;
+
+        /* now + first delay lands on INT64_MAX. The next delay does not. */
+        const int64_t edge = INT64_MAX - BOOT_TOR_RETRY_FIRST_US;
+        ASSERT(boot_tor_watch_retry(&w, edge));
+        ASSERT_EQ(g_restart_calls, 1);
+        ASSERT_EQ(atomic_load(&w.next_attempt_us), INT64_MAX);
+        ASSERT_EQ(atomic_load(&w.last_attempt_us), edge);
+        ASSERT(!boot_tor_watch_due(&w, edge));
+        ASSERT(boot_tor_watch_due(&w, INT64_MAX));
+        ASSERT(!boot_tor_watch_confirm_up(&w, true, INT64_MAX));
+        ASSERT(!boot_tor_watch_retry(&w, INT64_MAX));
+        ASSERT_EQ(g_restart_calls, 1);
+        ASSERT_EQ(atomic_load(&w.attempts), 1);
+        ASSERT_EQ(atomic_load(&w.next_attempt_us), INT64_MAX);
+        ASSERT_EQ(atomic_load(&w.last_attempt_us), edge);
+
+        boot_tor_watch_disarm(&w);
+        PASS();
+    } _test_next:;
+    boot_tor_watch_disarm(&w);
+    return failures;
+}
+
+/* Oversized and malformed paths are refused. A short buffer stays empty
+ * instead of keeping a truncated status or reason. */
+static int test_tor_watch_refuses_bad_path(void)
+{
+    int failures = 0;
+    struct boot_tor_watch w = {0};
+    char reason[BOOT_TOR_REASON_MAX];
+
+    TEST("tor_watch_refuses_oversized_or_malformed_path") {
+        char big[600];
+        memset(big, 'a', sizeof(big) - 1u);
+        big[sizeof(big) - 1u] = '\0';
+        boot_tor_watch_arm(&w, big, count_restart, NULL);
+        ASSERT(!atomic_load(&w.armed));
+        ASSERT(boot_tor_watch_current() != &w);
+        ASSERT_EQ(w.datadir[0], '\0');
+
+        boot_tor_watch_arm(&w, "", count_restart, NULL);
+        ASSERT(!atomic_load(&w.armed));
+        boot_tor_watch_arm(&w, "/nonexistent/tor\nwatch", count_restart, NULL);
+        ASSERT(!atomic_load(&w.armed));
+        boot_tor_watch_arm(&w, NULL, count_restart, NULL);
+        ASSERT(!atomic_load(&w.armed));
+
+        memset(reason, 'Z', sizeof(reason));
+        ASSERT_EQ((int)boot_tor_log_scan_fault("/nonexistent/tor.log", -1,
+                                               reason, sizeof(reason)),
+                  (int)BOOT_TOR_FAULT_NONE);
+        ASSERT_EQ(reason[0], '\0');
+
+        memset(reason, 'Z', sizeof(reason));
+        ASSERT_EQ((int)boot_tor_log_scan_fault("/nonexistent/tor\n.log", 0,
+                                               reason, sizeof(reason)),
+                  (int)BOOT_TOR_FAULT_NONE);
+        ASSERT_EQ(reason[0], '\0');
+
+        char path[5000];
+        memset(path, 'b', sizeof(path) - 1u);
+        path[0] = '/';
+        path[sizeof(path) - 1u] = '\0';
+        memset(reason, 'Z', sizeof(reason));
+        ASSERT_EQ((int)boot_tor_log_scan_fault(path, 0, reason, sizeof(reason)),
+                  (int)BOOT_TOR_FAULT_NONE);
+        ASSERT_EQ(reason[0], '\0');
+
+        boot_tor_watch_arm(&w, "/nonexistent-datadir", count_restart, NULL);
+        ASSERT(atomic_load(&w.armed));
+        ASSERT(boot_tor_watch_current() == &w);
+
+        char kept[1];
+        kept[0] = 'Z';
+        boot_tor_watch_capture_fault(&w, kept, 0);
+        boot_tor_watch_status(&w, kept, 0);
+        ASSERT_EQ(kept[0], 'Z');
+
+        boot_tor_watch_capture_fault(&w, kept, sizeof(kept));
+        ASSERT_EQ(kept[0], '\0');
+
+        tor_integration_stop();
+        char label[64];
+        boot_tor_watch_status(NULL, label, sizeof(label));
+        ASSERT_STR_EQ(label, "tor=off");
+        char tiny[4];
+        memset(tiny, 'Q', sizeof(tiny));
+        boot_tor_watch_status(NULL, tiny, sizeof(tiny));
+        ASSERT_EQ(tiny[0], '\0');
+
+        boot_tor_watch_disarm(&w);
+        ASSERT(boot_tor_watch_current() == NULL);
+        PASS();
+    } _test_next:;
+    boot_tor_watch_disarm(&w);
     return failures;
 }
 
@@ -353,6 +511,8 @@ int test_tor_watch(void)
     failures += test_tor_watch_retry_is_not_up_at_once();
     failures += test_tor_watch_status_labels();
     failures += test_tor_watch_start_limit();
+    failures += test_tor_watch_clock_bounds();
+    failures += test_tor_watch_refuses_bad_path();
     printf("Tor start watch: %d failures\n", failures);
     return failures;
 }

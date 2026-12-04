@@ -7,6 +7,7 @@
 #include "net/tor_integration.h"
 #include "util/log_macros.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -16,17 +17,59 @@
  * Same shape as app_runtime_set_current() in config/runtime.h. */
 static _Atomic(struct boot_tor_watch *) g_tor_watch;
 
+/* Longest path accepted before fopen. Longer input is refused, not truncated. */
+enum { TOR_WATCH_PATH_MAX = 4096 };
+
+/* ── Clock arithmetic ──────────────────────────────────────────────── */
+
+/* Both operands are non-negative, so the bound check itself cannot overflow. */
+static bool tor_i64_add_pos(int64_t a, int64_t b, int64_t *out)
+{
+    if (!out || a < 0 || b < 0)
+        return false;
+    if (a > INT64_MAX - b)
+        return false;
+    *out = a + b;
+    return true;
+}
+
+static bool tor_i64_mul_pos(int64_t a, int64_t b, int64_t *out)
+{
+    if (!out || b <= 0 || a < 0)
+        return false;
+    if (a > INT64_MAX / b)
+        return false;
+    *out = a * b;
+    return true;
+}
+
+/* Elapsed settle time. A backward or negative sample is not settled and is
+ * not subtracted, so it cannot wrap into a huge positive elapsed. */
+static bool tor_up_settled(int64_t now_us, int64_t last_us)
+{
+    if (now_us < 0 || last_us < 0)
+        return false;
+    if (now_us < last_us)
+        return false;
+    return now_us - last_us >= BOOT_TOR_UP_SETTLE_US;
+}
+
 /* ── Pure helpers ──────────────────────────────────────────────────── */
 
 int64_t boot_tor_watch_delay_us(int attempts)
 {
+    if (attempts <= 0)
+        return BOOT_TOR_RETRY_FIRST_US;
     int64_t delay = BOOT_TOR_RETRY_FIRST_US;
     for (int i = 0; i < attempts; i++) {
-        if (delay >= BOOT_TOR_RETRY_CAP_US / BOOT_TOR_RETRY_GROWTH)
+        int64_t grown = 0;
+        if (delay >= BOOT_TOR_RETRY_CAP_US ||
+            !tor_i64_mul_pos(delay, BOOT_TOR_RETRY_GROWTH, &grown) ||
+            grown >= BOOT_TOR_RETRY_CAP_US)
             return BOOT_TOR_RETRY_CAP_US;
-        delay *= BOOT_TOR_RETRY_GROWTH;
+        delay = grown;
     }
-    return delay > BOOT_TOR_RETRY_CAP_US ? BOOT_TOR_RETRY_CAP_US : delay;
+    return delay;
 }
 
 const char *boot_tor_fault_name(enum boot_tor_fault fault)
@@ -122,7 +165,38 @@ bool boot_tor_redact_onion(const char *line, char *out, size_t cap)
     return true;
 }
 
-/* ── tor.log scan ──────────────────────────────────────────────────── */
+/* ── bounded copy and tor.log scan ─────────────────────────────────── */
+
+/* `cap` counts the trailing NUL. Control bytes are refused: a datadir or
+ * log path is a single path, never a multi-line or truncated prefix. */
+static bool tor_path_fits(const char *text, size_t cap)
+{
+    if (!text || cap == 0u)
+        return false;
+    size_t n = 0;
+    while (text[n] != '\0') {
+        unsigned char c = (unsigned char)text[n];
+        if (c < 0x20u || c == 0x7fu)
+            return false;
+        n++;
+        if (n >= cap)
+            return false;
+    }
+    return text[0] != '\0';
+}
+
+/* `wrote` is snprintf's return. Truncation or an encoding error clears
+ * `out` so a short buffer never keeps a partial label or reason. */
+static bool tor_format_fit(char *out, size_t cap, int wrote)
+{
+    if (!out || cap == 0u)
+        return false;
+    if (wrote < 0 || (size_t)wrote >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
 
 static bool tor_log_is_warning(const char *line)
 {
@@ -142,55 +216,107 @@ static void tor_log_fold_line(char *line, enum boot_tor_fault *best,
     (void)boot_tor_redact_onion(line, out, cap);
 }
 
-enum boot_tor_fault boot_tor_log_scan_fault(const char *path, long scan_from,
-                                            char *out, size_t cap)
+static void tor_reason_clear(char *out, size_t cap)
 {
-    if (out && cap > 0)
+    if (out && cap > 0u)
         out[0] = '\0';
-    if (!path || !out || cap == 0)
-        return BOOT_TOR_FAULT_NONE;
+}
 
+static bool tor_log_args_ok(const char *path, char *out, size_t cap,
+                            long scan_from)
+{
+    if (!path || !out || cap == 0u)
+        return false;
+    if (!tor_path_fits(path, TOR_WATCH_PATH_MAX)) {
+        LOG_WARN("onion_tor",
+                 "tor log path refused; empty, malformed, or longer than %d",
+                 TOR_WATCH_PATH_MAX - 1);
+        return false;
+    }
+    if (scan_from < 0) {
+        LOG_WARN("onion_tor", "tor log scan offset %ld refused", scan_from);
+        return false;
+    }
+    return true;
+}
+
+static FILE *tor_log_open_at(const char *path, long scan_from)
+{
     FILE *f = fopen(path, "r");
     if (!f) {
         LOG_WARN("onion_tor", "tor log unreadable at %s; reason unnamed",
-                  path);
-        return BOOT_TOR_FAULT_NONE;
+                 path);
+        return NULL;
     }
     if (scan_from > 0 && fseek(f, scan_from, SEEK_SET) != 0) {
         LOG_WARN("onion_tor", "tor log seek to %ld failed at %s",
-                  scan_from, path);
-        fclose(f);
-        return BOOT_TOR_FAULT_NONE;
+                 scan_from, path);
+        (void)fclose(f);
+        return NULL;
     }
+    return f;
+}
+
+static bool tor_log_finish(FILE *f, const char *path)
+{
+    int bad = ferror(f) != 0;
+    if (fclose(f) != 0)
+        bad = 1;
+    if (bad)
+        LOG_WARN("onion_tor", "tor log read failed at %s; reason unnamed",
+                 path);
+    return bad == 0;
+}
+
+/* fgets keeps the newline; a status/blocker string must not carry one. */
+static void tor_log_strip_breaks(char *out)
+{
+    size_t n = strlen(out);
+    while (n > 0u && (out[n - 1u] == '\n' || out[n - 1u] == '\r')) {
+        n--;
+        out[n] = '\0';
+    }
+}
+
+enum boot_tor_fault boot_tor_log_scan_fault(const char *path, long scan_from,
+                                            char *out, size_t cap)
+{
+    tor_reason_clear(out, cap);
+    if (!tor_log_args_ok(path, out, cap, scan_from))
+        return BOOT_TOR_FAULT_NONE;
+
+    FILE *f = tor_log_open_at(path, scan_from);
+    if (!f)
+        return BOOT_TOR_FAULT_NONE;
 
     enum boot_tor_fault best = BOOT_TOR_FAULT_NONE;
     char line[512];
-    while (fgets(line, (int)sizeof(line), f))
+    while (fgets(line, (int)sizeof(line), f) != NULL)
         tor_log_fold_line(line, &best, out, cap);
-    fclose(f);
-
-    /* fgets keeps the newline; a status/blocker string must not carry one. */
-    size_t n = strlen(out);
-    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
-        out[--n] = '\0';
+    if (!tor_log_finish(f, path)) {
+        tor_reason_clear(out, cap);
+        return BOOT_TOR_FAULT_NONE;
+    }
+    tor_log_strip_breaks(out);
     return best;
 }
 
 /* Byte offset the scan should start from: the last BOOT_TOR_LOG_TAIL_BYTES
  * of the file, so a log that has appended across many boots does not make
- * the scan quote a dead instance's warning. */
+ * the scan quote a dead instance's warning. A failed size check returns 0, which
+ * scans from the start rather than seeking to a wrapped offset. */
 static long tor_log_tail_offset(const char *path)
 {
     FILE *f = fopen(path, "r");
     if (!f)
         return 0;
-    long size = 0;
+    long size = -1;
     if (fseek(f, 0, SEEK_END) == 0)
         size = ftell(f);
-    fclose(f);
-    if (size <= BOOT_TOR_LOG_TAIL_BYTES)
+    (void)fclose(f);
+    if (size <= (long)BOOT_TOR_LOG_TAIL_BYTES)
         return 0;
-    return size - BOOT_TOR_LOG_TAIL_BYTES;
+    return size - (long)BOOT_TOR_LOG_TAIL_BYTES;
 }
 
 /* ── Arm / observe / retry ─────────────────────────────────────────── */
@@ -207,8 +333,16 @@ void boot_tor_watch_arm(struct boot_tor_watch *w, const char *datadir,
     }
     if (atomic_load(&w->armed))
         return;
+    if (!tor_path_fits(datadir, sizeof(w->datadir))) {
+        w->datadir[0] = '\0';
+        LOG_WARN("onion_tor",
+                 "tor watch not armed; datadir is empty, malformed, or "
+                 "longer than %zu bytes",
+                 sizeof(w->datadir) - 1u);
+        return;
+    }
 
-    snprintf(w->datadir, sizeof(w->datadir), "%s", datadir);
+    memmove(w->datadir, datadir, strlen(datadir) + 1);
     w->restart = restart;
     w->restart_ctx = restart_ctx;
     atomic_store(&w->attempts, 0);
@@ -245,22 +379,21 @@ bool boot_tor_watch_failed(const struct boot_tor_watch *w)
     return tor_integration_is_requested() && !tor_integration_is_enabled();
 }
 
-void boot_tor_watch_capture_fault(struct boot_tor_watch *w,
-                                  char *out, size_t cap)
+static void tor_capture_limit(struct boot_tor_watch *w, char *out, size_t cap)
 {
-    if (!out || cap == 0)
-        return;
-    out[0] = '\0';
-    if (!w)
-        return;
-    if (tor_integration_start_limit_reached()) {
-        atomic_store(&w->fault, (int)BOOT_TOR_FAULT_START_LIMIT);
-        snprintf(out, cap, "Tor has used all %d starts one process allows; "
-                 "restart the node to bring the onion back. The node keeps "
-                 "validating.", TOR_MAX_STARTS_IN_PROCESS);
-        return;
-    }
+    atomic_store(&w->fault, (int)BOOT_TOR_FAULT_START_LIMIT);
+    int n = snprintf(out, cap,
+                     "Tor has used all %d starts one process allows; "
+                     "restart the node to bring the onion back. The node keeps "
+                     "validating.",
+                     TOR_MAX_STARTS_IN_PROCESS);
+    if (!tor_format_fit(out, cap, n))
+        LOG_WARN("onion_tor",
+                 "tor start-limit reason does not fit in %zu bytes", cap);
+}
 
+static void tor_capture_log(struct boot_tor_watch *w, char *out, size_t cap)
+{
     char path[1024];
     enum boot_tor_fault fault = BOOT_TOR_FAULT_EXITED;
     if (tor_log_path(w->datadir, path, sizeof(path))) {
@@ -274,17 +407,45 @@ void boot_tor_watch_capture_fault(struct boot_tor_watch *w,
                  "reason stays unquoted");
     }
     atomic_store(&w->fault, (int)fault);
-    if (out[0] == '\0')
-        snprintf(out, cap, "embedded Tor exited during startup (%s)",
-                 boot_tor_fault_name(fault));
+    if (out[0] != '\0')
+        return;
+    int n = snprintf(out, cap, "embedded Tor exited during startup (%s)",
+                     boot_tor_fault_name(fault));
+    if (!tor_format_fit(out, cap, n))
+        LOG_WARN("onion_tor",
+                 "tor exit reason does not fit in %zu bytes", cap);
+}
+
+void boot_tor_watch_capture_fault(struct boot_tor_watch *w,
+                                  char *out, size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    out[0] = '\0';
+    if (!w)
+        return;
+    if (tor_integration_start_limit_reached()) {
+        tor_capture_limit(w, out, cap);
+        return;
+    }
+    tor_capture_log(w, out, cap);
+}
+
+/* Keep clock validation shared by the due check and the retry entry point. */
+static bool tor_retry_clock_ok(const struct boot_tor_watch *w, int64_t now_us)
+{
+    int64_t last = atomic_load(&w->last_attempt_us);
+    return last >= 0 && now_us >= last;
 }
 
 bool boot_tor_watch_due(const struct boot_tor_watch *w, int64_t now_us)
 {
     if (!w || !atomic_load(&w->armed) || tor_integration_start_limit_reached())
         return false;
+    if (!tor_retry_clock_ok(w, now_us))
+        return false;
     int64_t due = atomic_load(&w->next_attempt_us);
-    return due == 0 || now_us >= due;
+    return due >= 0 && now_us >= due;
 }
 
 bool boot_tor_watch_retry(struct boot_tor_watch *w, int64_t now_us)
@@ -292,24 +453,35 @@ bool boot_tor_watch_retry(struct boot_tor_watch *w, int64_t now_us)
     if (!w || !atomic_load(&w->armed) || !w->restart ||
         tor_integration_start_limit_reached())
         return false;
+    if (!tor_retry_clock_ok(w, now_us))
+        return false;
 
     int attempts = atomic_load(&w->attempts);
+    if (attempts < 0)
+        attempts = 0;
     int64_t delay = boot_tor_watch_delay_us(attempts);
-    atomic_store(&w->attempts, attempts + 1);
+    int64_t next = 0;
+    if (!tor_i64_add_pos(now_us, delay, &next))
+        return false;
+
+    int stored = attempts;
+    if (attempts < INT_MAX)
+        stored = attempts + 1;
+    atomic_store(&w->attempts, stored);
     atomic_store(&w->last_attempt_us, now_us);
-    atomic_store(&w->next_attempt_us, now_us + delay);
+    atomic_store(&w->next_attempt_us, next);
 
     LOG_WARN("onion_tor",
              "retrying embedded Tor start: attempt=%d reason=%s "
              "next_retry_in=%llds",
-             attempts + 1,
+             stored,
              boot_tor_fault_name((enum boot_tor_fault)atomic_load(&w->fault)),
-             (long long)(delay / 1000000));
+             (long long)(delay / 1000000LL));
     bool ok = w->restart(w->restart_ctx);
     if (!ok)
         LOG_WARN("onion_tor",
                  "embedded Tor start attempt %d returned failure; the watch "
-                 "keeps retrying", attempts + 1);
+                 "keeps retrying", stored);
     return ok;
 }
 
@@ -325,9 +497,9 @@ void boot_tor_watch_note_up(struct boot_tor_watch *w)
 bool boot_tor_watch_confirm_up(struct boot_tor_watch *w, bool running,
                                int64_t now_us)
 {
-    if (!running)
+    if (!running || now_us < 0)
         return false;
-    if (w && now_us - atomic_load(&w->last_attempt_us) < BOOT_TOR_UP_SETTLE_US)
+    if (w && !tor_up_settled(now_us, atomic_load(&w->last_attempt_us)))
         return false;
     boot_tor_watch_note_up(w);
     return true;
@@ -335,28 +507,37 @@ bool boot_tor_watch_confirm_up(struct boot_tor_watch *w, bool running,
 
 /* ── Status leg ────────────────────────────────────────────────────── */
 
+/* The pet thread calls this. A short buffer becomes an empty label, which
+ * the ready line omits; this leg does not log. */
+static bool tor_status_put(char *out, size_t cap, const char *text)
+{
+    int n = snprintf(out, cap, "%s", text);
+    return tor_format_fit(out, cap, n);
+}
+
 void boot_tor_watch_status(const struct boot_tor_watch *w,
                            char *out, size_t cap)
 {
-    if (!out || cap == 0)
+    if (!out || cap == 0u)
         return;
     if (!tor_integration_is_requested() && !tor_integration_is_enabled()) {
-        snprintf(out, cap, "tor=off");
+        (void)tor_status_put(out, cap, "tor=off");
         return;
     }
     if (tor_integration_is_ready() || tor_integration_is_usable()) {
-        snprintf(out, cap, "tor=ok");
+        (void)tor_status_put(out, cap, "tor=ok");
         return;
     }
     if (!w || !atomic_load(&w->armed) || tor_integration_is_enabled()) {
         /* The thread is alive (or the watch is not armed yet): Tor is
          * bootstrapping. That is a different operator answer from "it never
          * came up", which is the whole point of this leg. */
-        snprintf(out, cap, "tor=starting");
+        (void)tor_status_put(out, cap, "tor=starting");
         return;
     }
     enum boot_tor_fault fault = tor_integration_start_limit_reached()
         ? BOOT_TOR_FAULT_START_LIMIT
         : (enum boot_tor_fault)atomic_load(&w->fault);
-    snprintf(out, cap, "tor=failed(%s)", boot_tor_fault_name(fault));
+    int n = snprintf(out, cap, "tor=failed(%s)", boot_tor_fault_name(fault));
+    (void)tor_format_fit(out, cap, n);
 }
