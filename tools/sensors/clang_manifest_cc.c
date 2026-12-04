@@ -499,7 +499,9 @@ char *cm_object_cc_text(struct cm_core *c)
         return out;
     }
     if (!cm_cc_digest(c->object_cc, c->cc_snapshot, d)) {
-        (void)cm_fail(c, "cannot read the object compiler %s", c->object_cc);
+        (void)cm_fail(c, "cannot read the object compiler %s; check that the "
+                         "file exists and you have permission to read it",
+                      c->object_cc);
         return NULL;
     }
     cm_hex(d, hex);

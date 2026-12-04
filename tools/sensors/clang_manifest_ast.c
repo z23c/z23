@@ -49,7 +49,8 @@ static char *cm_type_str(struct cm_state *st, CXType t)
     char *s = cm_take_string(clang_getTypeSpelling(clang_getCanonicalType(t)));
     if (s == NULL || s[0] == '\0') {
         (void)cm_fail(&st->core,
-                      "type printer: unsupported or missing type spelling");
+                      "type printer: unsupported or missing type spelling; "
+                      "check that this libclang version supports the source's types");
         free(s);
         return cm_strdup("");
     }

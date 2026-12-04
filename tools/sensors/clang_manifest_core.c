@@ -119,7 +119,8 @@ bool cm_core_init(struct cm_core *c, const char *root)
 {
     const char *home = getenv("HOME");
     if (realpath(root, c->root) == NULL || chdir(c->root) != 0)
-        return cm_fail(c, "cannot enter root %s", root);
+        return cm_fail(c, "cannot enter root %s; check that the directory exists "
+                          "and you have permission to open it", root);
     c->root_len = strlen(c->root);
     /* cm_spell refuses a host path under the home directory; with no
      * resolved home it would spell such a path @sys/<abs> and write the
