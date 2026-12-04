@@ -446,14 +446,14 @@ bool block_prefetch_start(const char *datadir,
 
     if (!cursor_fn || !pos_fn) {
         LOG_WARN("block_prefetch",
-                 "[block_prefetch] start: NULL cursor_fn/pos_fn — not starting");
+                 "[block_prefetch] Cannot start block prefetching: cursor_fn or pos_fn is missing. Provide both callbacks before starting.");
         return false;
     }
 
     pthread_mutex_lock(&g_mu);
     if (g_running) {
         pthread_mutex_unlock(&g_mu);
-        LOG_WARN("block_prefetch", "[block_prefetch] start: already running");
+        LOG_WARN("block_prefetch", "[block_prefetch] Block prefetching is already running; stop the current worker before starting another.");
         return false;
     }
     g_cfg = local;
@@ -493,15 +493,15 @@ bool block_prefetch_start(const char *datadir,
     atomic_store(&g_child_id, cid);
     if (cid == SUPERVISOR_INVALID_ID)
         LOG_WARN("block_prefetch",
-                 "[block_prefetch] supervisor registry full — running "
-                 "unsupervised");
+                 "[block_prefetch] Supervisor registration is unavailable; block prefetching will run "
+                 "without supervision. Check supervisor capacity and diagnostics.");
 
     // thread-supervision-ok:single-worker joined in block_prefetch_stop; idle-blocked on g_cv, warms a bounded window
     int rc = thread_registry_spawn("block_prefetch", bp_worker_entry, NULL,
                                    &g_thread);
     if (rc != 0) {
         LOG_WARN("block_prefetch",
-                 "[block_prefetch] worker spawn failed rc=%d — fold reads cold",
+                 "[block_prefetch] Cannot start the prefetch worker rc=%d; block processing will read from storage without prefetching. Check thread resources before retrying.",
                  rc);
         supervisor_unregister(atomic_load(&g_child_id));
         atomic_store(&g_child_id, SUPERVISOR_INVALID_ID);
@@ -590,7 +590,7 @@ bool block_prefetch_dump_state_json(struct json_value *out, const char *key)
 {
     (void)key;
     if (!out)
-        LOG_FAIL("block_prefetch", "dump_state_json: NULL out");
+        LOG_FAIL("block_prefetch", "Cannot report block prefetch status: the output object is missing. Pass a valid JSON output object.");
     json_set_object(out);
 
     bool running = block_prefetch_running();

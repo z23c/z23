@@ -42,7 +42,7 @@ void long_op_begin(struct long_op_scope *s, const char *label)
 {
     if (!s) {
         fprintf(stderr,
-                "[long_op] %s:%d %s(): NULL scope pointer\n",
+                "[long_op] %s:%d %s(): Cannot track operation progress without a scope; pass a valid scope.\n",
                 __FILE__, __LINE__, __func__);
         return;
     }
@@ -68,7 +68,7 @@ void long_op_begin(struct long_op_scope *s, const char *label)
         /* Table full — still log/emit, but the scope won't gate the
          * watchdog. Better than silent drop. */
         fprintf(stderr,
-                "[long_op] %s:%d %s(): table full, '%s' not registered\n",
+                "[long_op] %s:%d %s(): Progress tracking is full; '%s' will still emit events but will not suppress the watchdog. End unused scopes before starting more.\n",
                 __FILE__, __LINE__, __func__, s->label);
     }
 

@@ -150,7 +150,7 @@ void event_install_crash_handler(void)
     signal(SIGILL, crash_signal_handler);
 #elif defined(__APPLE__)
     if (signal_handler_thread_prepare() != 0) {
-        fprintf(stderr, "event: crash stack preparation failed\n");
+        fprintf(stderr, "event: Cannot prepare the crash reporting stack; crash handlers were not installed. Check available memory and retry.\n");
         return;
     }
     struct sigaction sa = {.sa_sigaction = crash_signal_darwin,
