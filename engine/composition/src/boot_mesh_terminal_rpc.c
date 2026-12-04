@@ -80,11 +80,11 @@ static const char *mesh_terminal_open_refusal_message(
         return "the paired peer has no unique active ZID delegation "
                "that authorizes this pairing";
     case MESH_TERMINAL_OPEN_BUSY:
-        return "the bounded client session table is full";
+        return "all remote terminal sessions are in use; close a session and try again";
     case MESH_TERMINAL_OPEN_SEND_FAILED:
-        return "the peer send queue refused the open frame";
+        return "could not send the terminal request to the paired device; try again";
     default:
-        return "the mesh terminal lane is unavailable";
+        return "remote terminal access is unavailable; try again later";
     }
 }
 

@@ -67,7 +67,7 @@ static const char *mesh_status_begin_failure_message(
          "the paired peer has no established Noise session and "
          "no current direct route is available"},
         {MESH_STATUS_BEGIN_ROUTE_PENDING,
-         "a bounded direct route is still being acquired"},
+         "still connecting to the paired device; try again shortly"},
         {MESH_STATUS_BEGIN_ROUTE_IDENTITY_MISMATCH,
          "the direct endpoint presented the wrong Noise identity"},
         {MESH_STATUS_BEGIN_ROUTE_DOWNGRADE,
@@ -79,14 +79,14 @@ static const char *mesh_status_begin_failure_message(
         {MESH_STATUS_BEGIN_PEER_IDENTITY_UNAVAILABLE,
          "the paired peer has no unique active ZID delegation "
          "bound to this Noise session"},
-        {MESH_STATUS_BEGIN_BUSY, "the bounded pending-request table is full"},
+        {MESH_STATUS_BEGIN_BUSY, "too many status requests are waiting; try again shortly"},
         {MESH_STATUS_BEGIN_SEND_FAILED,
-         "the peer send queue refused the request frame"},
+         "could not send the status request to the paired device; try again"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
         if (rows[i].result == result)
             return rows[i].message;
-    return "the mesh status lane is unavailable";
+    return "paired-device status is unavailable; try again later";
 }
 
 static bool rpc_mesh_status_request(const struct json_value *params, bool help,

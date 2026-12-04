@@ -199,11 +199,11 @@ bool boot_join_thread_bounded(pthread_t thread,
 
     if (rc == ETIMEDOUT) {
         fprintf(stderr,
-                "[shutdown] %s join timed out after %ds; retaining ownership\n",
+                "[shutdown] %s is still stopping after %ds; waiting for it to finish safely\n",
                 name ? name : "thread", timeout_sec);
     } else {
         fprintf(stderr,
-                "[shutdown] %s join failed rc=%d (%s); retaining ownership\n",
+                "[shutdown] could not confirm that %s stopped, rc=%d (%s); waiting for it to finish safely\n",
                 name ? name : "thread", rc, strerror(rc));
     }
     pthread_join(thread, NULL);
