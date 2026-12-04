@@ -907,7 +907,10 @@ static int cm_usage(void)
             "       z23-clang-manifest object-cc --root DIR --cc CC [--toolchain-id HEX]\n"
             "       z23-clang-manifest root FILE\n"
             "       z23-clang-manifest dump FILE\n"
-            "       z23-clang-manifest diff OLD NEW\n");
+            "       z23-clang-manifest diff OLD NEW\n"
+            "\nCreate a source manifest with emit, then use root to read its fingerprint,\n"
+            "dump to inspect its sections, or diff to compare two manifests.\n"
+            "For emit, put the source file's compiler arguments after --.\n");
     return 2;
 }
 

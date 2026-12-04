@@ -61,7 +61,7 @@ EVP_PKEY *acme_account_key_generate(void)
 {
     EVP_PKEY *key = EVP_EC_gen("P-256");
     if (!key)
-        LOG_NULL("acme", "cannot generate an EC P-256 ACME account key");
+        LOG_NULL("acme", "cannot generate an EC P-256 ACME account key; check that your OpenSSL installation supports P-256, then try again");
     return key;
 }
 

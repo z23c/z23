@@ -60,12 +60,12 @@ static bool read_json(const char *json, size_t len, struct json_value *out)
     if (!json)
         LOG_FAIL("acme", "cannot parse a null response body");
     if (len == 0)
-        LOG_FAIL("acme", "cannot parse an empty response body");
+        LOG_FAIL("acme", "cannot parse an empty response body; check the certificate authority service status, then try again");
     if (len > ACME_MAX_JSON)
         LOG_FAIL("acme", "refusing a %zu-byte JSON body: over the %u-byte cap",
                  len, ACME_MAX_JSON);
     if (!json_read(out, json, len))
-        LOG_FAIL("acme", "response body is not valid JSON");
+        LOG_FAIL("acme", "response body is not valid JSON; check that the configured URL points to an ACME service");
     if (out->type != JSON_OBJ) {
         json_free(out);
         LOG_FAIL("acme", "response body is not a JSON object");
