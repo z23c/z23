@@ -140,14 +140,14 @@ static bool bind_config_refused(const struct broker_provider_ctx *c,
 {
     if (!c->composed) {
         refuse(why, why_cap,
-               "the broker provider was never composed: no configuration and "
-               "therefore no authority");
+               "the broker provider is not configured; configure it before "
+               "starting a session");
         return true;
     }
     if (c->grant_id[0] && c->grant_spec[0]) {
         refuse(why, why_cap,
-               "--grant-id= and --grant-spec= were both given; the operator "
-               "must name ONE authority, not two");
+               "--grant-id= and --grant-spec= were both given; choose one "
+               "grant source and remove the other option");
         return true;
     }
     if (!c->grant_id[0] && !c->grant_spec[0]) {
@@ -156,14 +156,14 @@ static bool bind_config_refused(const struct broker_provider_ctx *c,
          * authority, and the broker serves named refusals rather than
          * inventing a default grant nobody issued. */
         refuse(why, why_cap,
-               "no --grant-id= and no --grant-spec=: this broker is UNGRANTED "
-               "(registering a provider grants nothing)");
+               "this broker is UNGRANTED; provide --grant-id= or --grant-spec= "
+               "to select a grant (registering a provider grants nothing)");
         return true;
     }
     if (!c->datadir[0]) {
         refuse(why, why_cap,
-               "no -datadir=DIR: the broker will not guess a datadir, because "
-               "the guess would be the operator's live node");
+               "provide -datadir=DIR to select the node data directory; "
+               "the broker will not default to your live node");
         return true;
     }
     return false;

@@ -84,19 +84,18 @@ static const char *const k_result_strings[] = {
         "the key that signed it holds no role granting this post kind on "
         "this node",
     [FLEET_BOARD_ERR_QUOTA]     =
-        "this key has spent its public-post quota: too many posts in the "
-        "rolling window, or too many stored for this key already",
+        "this signing key has reached its public-post limit for recent "
+        "posts or stored posts; wait for the posting window or stored posts to expire",
     [FLEET_BOARD_ERR_STORAGE]   =
-        "board storage could not append the post; the node log names the "
-        "database cause",
+        "the post could not be saved; check the node log for the database "
+        "error before trying again",
     [FLEET_BOARD_ERR_WIKI_QUOTA] =
-        "this key has spent its wiki window: too many wiki revisions in the "
-        "rolling window",
+        "this signing key has posted too many wiki revisions recently; "
+        "wait for the posting window to pass before trying again",
     [FLEET_BOARD_ERR_WIKI_FULL] =
-        "this key holds its ceiling of wiki revisions and either none is "
-        "superseded by a newer one and none has outlived its ttl, or this "
-        "revision is older than a stored revision of its page, so nothing "
-        "can be replaced",
+        "this signing key has reached its stored wiki revision limit; "
+        "no replaced or expired revision can be removed, or this revision "
+        "is older than the saved page; submit a newer revision or wait for expiry",
 };
 static_assert(sizeof k_result_strings / sizeof k_result_strings[0] ==
                   (size_t)FLEET_BOARD_ERR_WIKI_FULL + 1u,

@@ -44,20 +44,20 @@ static struct zcl_result dir_ok(const char *dir, char *out, size_t out_cap,
                                 size_t *out_len)
 {
     if (!out || out_cap == 0 || !out_len)
-        return ZCL_ERR(MVS_ERR_BAD_ARGS, "out buffer is required");
+        return ZCL_ERR(MVS_ERR_BAD_ARGS, "provide an output buffer, its capacity, and a length output");
     *out_len = 0;
     if (!dir || !dir[0])
-        return ZCL_ERR(MVS_ERR_BAD_ARGS, "dir is required");
+        return ZCL_ERR(MVS_ERR_BAD_ARGS, "provide the broker directory path in dir");
     if (dir[0] != '/')
         return ZCL_ERR(MVS_ERR_BAD_ARGS,
-                       "dir must be an absolute path, got '%s'", dir);
+                       "dir must start with '/'; use the full directory path instead of '%s'", dir);
     if (strnlen(dir, MVS_DIR_MAX + 1) > MVS_DIR_MAX)
-        return ZCL_ERR(MVS_ERR_BAD_ARGS, "dir longer than %d bytes",
+        return ZCL_ERR(MVS_ERR_BAD_ARGS, "directory path exceeds %d bytes; use a shorter path",
                        MVS_DIR_MAX);
     struct stat st;
     if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))
         return ZCL_ERR(MVS_ERR_NOT_A_DIR,
-                       "'%s' is not an existing directory", dir);
+                       "cannot access '%s' as a directory; check that it exists and you have access", dir);
     return ZCL_OK;
 }
 
