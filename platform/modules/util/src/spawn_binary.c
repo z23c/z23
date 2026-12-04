@@ -27,6 +27,7 @@ static bool private_pipe_create(int p[2])
 }
 bool zcl_spawn_private_pipe(int p[2])
 {
+    if (!p) return false;
     if (!private_pipe_create(p)) return false;
     for (int i = 0; i < 2; i++) {
         if (p[i] > STDERR_FILENO) continue;
@@ -53,6 +54,10 @@ void zcl_spawn_private_prefork(const int *fds, size_t count)
 }
 #endif
 #endif
+static bool spawn_binary_argv_valid(const char *const argv[])
+{
+    return argv && argv[0] && argv[0][0];
+}
 
 /* One exact capture for both stderr dispositions: the success predicate
  * and every observation field are the same, so only the child's stderr
@@ -71,7 +76,7 @@ static struct zcl_result spawn_capture_binary_impl(
         memset(out, 0, sizeof(*out));
         out->exit_code = -1;
     }
-    if (!out || !argv || !argv[0] || !buf || cap == 0 || timeout_ms <= 0)
+    if (!out || !spawn_binary_argv_valid(argv) || !buf || cap == 0 || timeout_ms <= 0)
         return ZCL_ERR(-1, "spawn: exact binary capture requires bounded inputs");
 #ifdef _WIN32
     (void)merge_stderr;
@@ -99,7 +104,7 @@ static bool spawn_observer_args(const char *const argv[], const void *buf, size_
     int timeout_ms, zcl_spawn_bytes_fn observe, const bool *refused,
     const struct zcl_spawn_binary_observation *out)
 {
-    return out && refused && observe && argv && argv[0] && buf && cap && timeout_ms > 0;
+    return out && refused && observe && spawn_binary_argv_valid(argv) && buf && cap && timeout_ms > 0;
 }
 #if !defined(_WIN32)
 static bool spawn_observer_complete(int rc, const bool *refused, const bool *cancelled,
@@ -136,10 +141,8 @@ struct zcl_result zcl_spawn_capture_binary_cancelable_measured(
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled,
     struct zcl_spawn_binary_observation *out, struct zcl_spawn_measure *measure)
 {
-    if (cancelled) *cancelled = false;
-    if (measure) memset(measure, 0, sizeof(*measure));
-    if (out) { memset(out, 0, sizeof(*out)); out->exit_code = -1; }
-    if (!out || !argv || !argv[0] || !buf || !cap || timeout_ms <= 0)
+    spawn_observer_clear(cancelled, NULL, out, measure);
+    if (!out || !spawn_binary_argv_valid(argv) || !buf || !cap || timeout_ms <= 0)
         return ZCL_ERR(-1, "spawn: exact binary capture requires bounded inputs");
 #ifdef _WIN32
     (void)should_cancel; (void)cancel_ctx;
@@ -186,6 +189,10 @@ char **zcl_spawn_env_without_z23_output(void)
         found = found || strncmp(environ[n], key, sizeof(key) - 1) == 0;
     if (!found)
         return NULL;
+    if (n >= SIZE_MAX / sizeof(char *)) {
+        LOG_ERROR("spawn", "child environment pointer array is too large");
+        return NULL;
+    }
     char **copy = malloc((n + 1) * sizeof(*copy)); // raw-alloc-ok:spawn-prefork-env
     if (!copy) {
         LOG_ERROR("spawn", "cannot filter Z23_OUTPUT from the child environment");

@@ -40,7 +40,7 @@ static int sysinit_cmp(const void *a, const void *b)
     const struct sysinit_record *ra = a;
     const struct sysinit_record *rb = b;
     if (ra->stage != rb->stage)
-        return (int)ra->stage - (int)rb->stage;
+        return (ra->stage > rb->stage) - (ra->stage < rb->stage);
     if (ra->order != rb->order)
         return (ra->order > rb->order) - (ra->order < rb->order);
     return strcmp(ra->name, rb->name);
@@ -55,7 +55,7 @@ static void sysinit_sort(void)
 
 bool sysinit_register(const struct sysinit_record *rec)
 {
-    if (!rec || !rec->init || !rec->name)
+    if (!rec || !rec->init || !rec->name || !rec->name[0])
         LOG_FAIL("sysinit", "malformed record (rec=%p)", (const void *)rec);
     if (g_count >= SYSINIT_MAX)
         LOG_FAIL("sysinit", "table full (%d) — cannot register '%s'",
@@ -117,13 +117,16 @@ size_t sysinit_ordering_snapshot(char *buf, size_t buf_sz)
 {
     sysinit_sort();
     size_t off = 0;
-    if (buf && buf_sz) buf[0] = '\0';
+    if (!buf || !buf_sz) return g_count;
+    buf[0] = '\0';
     for (size_t i = 0; i < g_count; i++) {
-        int n = snprintf(buf ? buf + off : NULL,
-                         buf && buf_sz > off ? buf_sz - off : 0,
+        size_t remaining = buf_sz - off;
+        int n = snprintf(buf + off, remaining,
                          "%s %d %s\n", boot_stage_name(g_records[i].stage),
                          g_records[i].order, g_records[i].name);
-        if (n > 0) off += (size_t)n;
+        if (n < 0) { buf[off] = '\0'; break; }
+        if ((size_t)n >= remaining) break;
+        off += (size_t)n;
     }
     return g_count;
 }

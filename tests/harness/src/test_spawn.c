@@ -720,6 +720,46 @@ static int test_spawn_binary_exact(void)
     return failures;
 }
 
+static bool spawn_bounds_observer(const void *bytes, size_t len, void *ctx)
+{
+    (void)bytes; (void)len; (void)ctx;
+    return true;
+}
+
+static int test_spawn_binary_argument_bounds(void)
+{
+    int failures = 0;
+    TEST("spawn: binary invalid arguments preserve bytes and clear observations") {
+        const char *empty[] = {"", NULL};
+        const char *missing[] = {NULL};
+        const char *valid[] = {"/usr/bin/printf", "x", NULL};
+        const char *const *invalid[] = {NULL, missing, empty};
+        unsigned char bytes[2] = {0xa5, 0x5a};
+        struct zcl_spawn_binary_observation out;
+        struct zcl_spawn_measure measure;
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            bool cancelled = true, refused = true;
+            memset(&out, 0xff, sizeof(out));
+            ASSERT(!zcl_spawn_capture_binary(invalid[i], bytes, sizeof(bytes), 100, &out).ok);
+            ASSERT(out.exit_code == -1 && out.output_len == 0 && !out.exit_observed);
+            ASSERT(!zcl_spawn_capture_binary_merged(invalid[i], bytes, sizeof(bytes), 100, &out).ok);
+            ASSERT(!zcl_spawn_capture_binary_cancelable_measured(invalid[i], bytes, sizeof(bytes),
+                100, NULL, NULL, &cancelled, &out, &measure).ok);
+            ASSERT(!cancelled && !measure.launched && out.exit_code == -1);
+            ASSERT(!zcl_spawn_capture_binary_observe(invalid[i], bytes, sizeof(bytes), 100,
+                NULL, NULL, &cancelled, spawn_bounds_observer, NULL, NULL, &refused, &out, &measure).ok);
+            ASSERT(!refused && !measure.launched && out.exit_code == -1);
+        }
+        ASSERT(!zcl_spawn_capture_binary(valid, bytes, 0, 100, &out).ok);
+        ASSERT(!zcl_spawn_capture_binary(valid, NULL, 1, 100, &out).ok);
+        ASSERT(!zcl_spawn_capture_binary(valid, bytes, sizeof(bytes), 0, &out).ok);
+        ASSERT(!zcl_spawn_capture_binary(valid, bytes, sizeof(bytes), 100, NULL).ok);
+        ASSERT(bytes[0] == 0xa5 && bytes[1] == 0x5a);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* Exact bounded capture over the existing POSIX spawn owner. */
 static int test_spawn_exact_cancelable(void)
 {
@@ -731,7 +771,8 @@ static int test_spawn_exact_cancelable(void)
         struct zcl_spawn_measure measure = {0}; bool canceled = false;
         struct zcl_result r = zcl_spawn_capture_binary_cancelable_measured(argv, bytes, 3, 3000,
             NULL, NULL, &canceled, &out, &measure);
-        ASSERT(r.ok && !canceled && measure.launched && measure.reaped);
+        ASSERT(r.ok);
+        ASSERT(!canceled && measure.launched && measure.reaped);
         ASSERT(out.output_len == 3 && out.eof && !out.overflow && out.exit_observed);
         ASSERT(bytes[0] == 'A' && bytes[1] == 0 && bytes[2] == 'B' && bytes[3] == 9);
         r = zcl_spawn_capture_binary_cancelable_measured(argv, bytes, 2, 3000,
@@ -756,6 +797,12 @@ static void spawn_observe_end(void *ctx)
     f->ends++; f->ended_before_reap = !f->measure->reaped;
 }
 
+static bool spawn_observer_ack_ready(const struct spawn_observer_fixture *f)
+{
+    return f->handshake && ((f->acknowledgments == 0 && f->bytes >= 5) ||
+                            (f->acknowledgments == 1 && f->bytes >= 9));
+}
+
 static bool spawn_observe_fragment(const void *bytes, size_t len, void *ctx)
 {
     struct spawn_observer_fixture *f = ctx;
@@ -763,8 +810,7 @@ static bool spawn_observe_fragment(const void *bytes, size_t len, void *ctx)
     f->calls++;
     if (f->ends) f->after_end++;
     f->bytes += len;
-    if (f->handshake && ((f->acknowledgments == 0 && f->bytes >= 5) ||
-                         (f->acknowledgments == 1 && f->bytes >= 9))) {
+    if (spawn_observer_ack_ready(f)) {
         if (kill((pid_t)f->measure->pid, SIGUSR1) != 0) f->signal_failed = true;
         f->acknowledgments++;
     }
@@ -1160,8 +1206,8 @@ static bool spawn_prefork_evidence_ok(int rc, const struct zcl_spawn_evidence *e
                                      const char *out, bool anchored)
 {
     /* Legacy capture returns zero for ECHILD; evidence must still say unknown. */
-    bool status_ok = anchored ? rc == 0 && !e->exit_observed && e->exit_code == -1 :
-        rc == 0 && e->exit_observed && e->exit_code == 0;
+    bool status_ok = rc == 0 && e->exit_observed == !anchored &&
+        e->exit_code == (anchored ? -1 : 0);
     return status_ok && e->stdout_complete && e->stderr_complete && !strcmp(out, "OUT") &&
         e->stdout_len == 3 && !memcmp(e->stdout_tail, "OUT", 3) &&
         e->stderr_len == 3 && !memcmp(e->stderr_tail, "ERR", 3);
@@ -1280,6 +1326,7 @@ static int test_spawn_platform_arm(void)
     failures += test_spawn_capture_real_exit_code();
     failures += test_spawn_pty_capture_observes_terminal();
     failures += test_spawn_binary_exact();
+    failures += test_spawn_binary_argument_bounds();
     failures += test_spawn_binary_large();
     failures += test_spawn_binary_refusals();
     failures += test_spawn_binary_unknown_exit();

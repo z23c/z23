@@ -43,10 +43,44 @@ static void fini_a(void *ctx) { (void)ctx; trace_append("~a"); }
 static void fini_b(void *ctx) { (void)ctx; trace_append("~b"); }
 static void fini_c(void *ctx) { (void)ctx; trace_append("~c"); }
 
+static int test_sysinit_snapshot_bounds(void)
+{
+    int failures = 0;
+    sysinit_reset_for_testing();
+    struct sysinit_record rec = {.stage = BOOT_STAGE_READY, .init = init_a,
+        .order = INT_MIN, .name = "long_first_record"};
+    SI_CHECK("bounds register first", sysinit_register(&rec));
+    rec.name = "long_second_record";
+    rec.order = INT_MAX;
+    SI_CHECK("bounds register second", sysinit_register(&rec));
+    char full[128];
+    SI_CHECK("bounds full count", sysinit_ordering_snapshot(full, sizeof(full)) == 2);
+    SI_CHECK("NULL snapshot count", sysinit_ordering_snapshot(NULL, SIZE_MAX) == 2);
+    for (size_t cap = 0; cap <= strlen(full) + 1; cap++) {
+        unsigned char guarded[130];
+        memset(guarded, 0xa5, sizeof(guarded));
+        SI_CHECK("short snapshot count",
+            sysinit_ordering_snapshot((char *)guarded + 1, cap) == 2);
+        SI_CHECK("snapshot preserves bounds", guarded[0] == 0xa5 && guarded[cap + 1] == 0xa5);
+        if (cap) {
+            size_t prefix = strlen(full) < cap ? strlen(full) : cap - 1;
+            SI_CHECK("snapshot is terminated prefix", guarded[prefix + 1] == 0 &&
+                memcmp(guarded + 1, full, prefix) == 0);
+        }
+    }
+    rec.name = NULL;
+    SI_CHECK("NULL name refused", !sysinit_register(&rec));
+    rec.name = "";
+    SI_CHECK("empty name refused", !sysinit_register(&rec));
+    sysinit_reset_for_testing();
+    return failures;
+}
+
 int test_sysinit(void)
 {
     printf("\n=== sysinit tests ===\n");
     int failures = 0;
+    failures += test_sysinit_snapshot_bounds();
 
     /* ── deterministic sort ─────────────────────────────────────────
      * Register out of order across two stages with mixed `order`; the
