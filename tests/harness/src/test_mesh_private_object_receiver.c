@@ -3,8 +3,10 @@
 
 #include "test/test_core.h"
 
+#include "base/hex.h"
 #include "crypto/curve25519.h"
 #include "crypto/ed25519.h"
+#include "platform/directory_transaction.h"
 #include "session/mesh_private_object_crypto.h"
 #include "session/mesh_private_object_root.h"
 #include "services/mesh_private_object_receiver.h"
@@ -87,7 +89,8 @@ static bool receiver_fixture_derive_and_sign(struct receiver_fixture *f)
             MESH_PRIVATE_OBJECT_PROTO_OK;
 }
 
-static bool receiver_fixture_make(struct receiver_fixture *f, uint8_t tag)
+static bool receiver_fixture_make_with_root(
+    struct receiver_fixture *f, uint8_t tag, bool wrong_plaintext_root)
 {
     memset(f, 0, sizeof(*f));
     uint8_t source_secret[32], ignored_secret[32];
@@ -128,12 +131,20 @@ static bool receiver_fixture_make(struct receiver_fixture *f, uint8_t tag)
         plain[0][i] = (uint8_t)(i * 29u + 7u + tag);
     for (size_t i = 0; i < 7; i++)
         plain[1][i] = (uint8_t)(0xd0u + i + tag);
-    if (!receiver_fixture_plaintext_root(f, plain) ||
-        !receiver_fixture_seal_chunks(f, source_secret, plain))
+    if (!receiver_fixture_plaintext_root(f, plain))
+        return false;
+    if (wrong_plaintext_root)
+        f->offer.plaintext_root[0] ^= 1u;
+    if (!receiver_fixture_seal_chunks(f, source_secret, plain))
         return false;
     if (!receiver_fixture_ciphertext_root(f))
         return false;
     return receiver_fixture_derive_and_sign(f);
+}
+
+static bool receiver_fixture_make(struct receiver_fixture *f, uint8_t tag)
+{
+    return receiver_fixture_make_with_root(f, tag, false);
 }
 
 static bool receiver_admission_make(
@@ -173,10 +184,12 @@ static bool receiver_emit_refuse(
     return false;
 }
 
-static int receiver_resume(void)
+static bool receiver_no_payload_files(const char *path);
+
+static int receiver_order_and_disconnect(void)
 {
     int failures = 0;
-    TEST_CASE("private receiver pipelines, reopens, and completes exact chunks") {
+    TEST_CASE("private receiver enforces chunk order and cleans up on disconnect") {
         char dir[512];
         test_make_tmpdir(dir, sizeof(dir), "mesh_private_receiver", "resume");
         struct receiver_fixture f;
@@ -238,7 +251,24 @@ static int receiver_resume(void)
         result = mesh_private_object_receiver_chunk(
             receiver, &chunk, &admission, 7, &outcome);
         ASSERT(result.ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_CORRELATION);
+        chunk.chunk_request_id = emitted.requests[0].chunk_request_id;
+        chunk.chunk_index = 0;
+        chunk.sealed = f.sealed[0];
+        chunk.sealed_len = (uint32_t)f.sealed_len[0];
+        result = mesh_private_object_receiver_chunk(
+            receiver, &chunk, &admission, 7, &outcome);
+        ASSERT(result.ok);
         ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_OK);
+        result = mesh_private_object_receiver_chunk(
+            receiver, &chunk, &admission, 7, &outcome);
+        ASSERT(result.ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_CORRELATION);
+        ASSERT(mesh_private_object_receiver_disconnect(receiver, 8).ok);
+        ASSERT_EQ(mesh_private_object_receiver_active(receiver), 1);
+        ASSERT(mesh_private_object_receiver_disconnect(receiver, 7).ok);
+        ASSERT(receiver_no_payload_files(dir));
+        ASSERT_EQ(mesh_private_object_receiver_active(receiver), 0);
         mesh_private_object_receiver_free(receiver);
 
         receiver = NULL;
@@ -247,21 +277,32 @@ static int receiver_resume(void)
         ASSERT(result.ok);
         admission.reason = MESH_PRIVATE_OBJECT_ADMISSION_RESUME;
         result = mesh_private_object_receiver_admit(
-            receiver, &f.offer, &admission, 9, 200, &outcome);
+            receiver, &f.offer, &admission, 9,
+            UINT64_MAX - f.offer.chunk_count, &outcome);
         ASSERT(result.ok);
-        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_RESUME);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_OK);
         memset(&emitted, 0, sizeof(emitted));
         result = mesh_private_object_receiver_drive(
             receiver, &admission, 9, 2000, receiver_emit,
             &emitted, &count, &outcome);
         ASSERT(result.ok);
         ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_OK);
-        ASSERT_EQ(count, 1);
+        ASSERT_EQ(count, 2);
         ASSERT_EQ(emitted.requests[0].chunk_index, 0);
+        ASSERT_EQ(emitted.requests[0].chunk_request_id, UINT64_MAX - 2);
+        ASSERT_EQ(emitted.requests[1].chunk_request_id, UINT64_MAX - 1);
         chunk.chunk_request_id = emitted.requests[0].chunk_request_id;
         chunk.chunk_index = 0;
         chunk.sealed = f.sealed[0];
         chunk.sealed_len = (uint32_t)f.sealed_len[0];
+        result = mesh_private_object_receiver_chunk(
+            receiver, &chunk, &admission, 9, &outcome);
+        ASSERT(result.ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_OK);
+        chunk.chunk_request_id = emitted.requests[1].chunk_request_id;
+        chunk.chunk_index = 1;
+        chunk.sealed = f.sealed[1];
+        chunk.sealed_len = (uint32_t)f.sealed_len[1];
         result = mesh_private_object_receiver_chunk(
             receiver, &chunk, &admission, 9, &outcome);
         ASSERT(result.ok);
@@ -466,8 +507,158 @@ static int receiver_cancel_before_chunk(void)
     return failures;
 }
 
+static bool receiver_no_payload_files(const char *path)
+{
+    struct platform_directory_transaction dir;
+    struct platform_directory_names names = {0};
+    platform_directory_transaction_init(&dir);
+    bool ok = platform_directory_transaction_open(&dir, path) &&
+        platform_directory_transaction_list_regular(&dir, &names);
+    for (size_t i = 0; ok && i < names.count; i++) {
+        const char *suffix = strrchr(names.items[i], '.');
+        ok = suffix && strcmp(suffix, ".lock") == 0;
+    }
+    platform_directory_names_free(&names);
+    platform_directory_transaction_close(&dir);
+    return ok;
+}
+
+enum receiver_failure {
+    RECEIVER_WRONG_CIPHERTEXT_ROOT,
+    RECEIVER_WRONG_PLAINTEXT_ROOT,
+    RECEIVER_OVERSIZED_CHUNK,
+    RECEIVER_TRUNCATED_CHUNK,
+    RECEIVER_TRUNCATED_STAGE,
+    RECEIVER_SHUTDOWN,
+};
+
+static bool receiver_truncate_stage(
+    const char *path, const uint8_t transfer_id[32])
+{
+    char leaf[sizeof("mpos-") + 64 + sizeof(".data") - 1];
+    memcpy(leaf, "mpos-", 5);
+    zcl_hex_encode(transfer_id, 32, leaf + 5);
+    memcpy(leaf + 69, ".data", sizeof(".data"));
+    struct platform_directory_transaction dir;
+    struct platform_directory_child data;
+    platform_directory_transaction_init(&dir);
+    platform_directory_child_init(&data);
+    bool ok = platform_directory_transaction_open(&dir, path) &&
+        platform_directory_child_open(&dir, leaf, &data) &&
+        platform_directory_child_truncate(&data, 0);
+    platform_directory_child_close(&data);
+    platform_directory_transaction_close(&dir);
+    return ok;
+}
+
+static int receiver_transfer_failure(enum receiver_failure failure)
+{
+    int failures = 0;
+    const char *cases[] = {
+        [RECEIVER_WRONG_CIPHERTEXT_ROOT] = "private receiver discards a bad ciphertext root",
+        [RECEIVER_WRONG_PLAINTEXT_ROOT] = "private receiver discards a bad plaintext root",
+        [RECEIVER_OVERSIZED_CHUNK] = "private receiver discards an oversized chunk",
+        [RECEIVER_TRUNCATED_CHUNK] = "private receiver discards a truncated chunk",
+        [RECEIVER_TRUNCATED_STAGE] = "private receiver discards a truncated stage",
+        [RECEIVER_SHUTDOWN] = "private receiver shutdown discards unfinished stages",
+    };
+    TEST_CASE(cases[failure]) {
+        char dir[512];
+        test_make_tmpdir(dir, sizeof(dir), "mesh_private_receiver", "discard");
+        struct receiver_fixture f;
+        ASSERT(receiver_fixture_make_with_root(
+            &f, 10, failure == RECEIVER_WRONG_PLAINTEXT_ROOT));
+        if (failure == RECEIVER_WRONG_CIPHERTEXT_ROOT) {
+            f.offer.ciphertext_root[0] ^= 1u;
+            ASSERT(receiver_fixture_derive_and_sign(&f));
+        }
+        struct mesh_private_object_admission admission;
+        ASSERT(receiver_admission_make(&f.offer, &admission));
+        struct mesh_private_object_receiver *receiver = NULL;
+        ASSERT(mesh_private_object_receiver_create(
+            dir, f.target_secret, &receiver).ok);
+        enum mesh_private_object_receiver_result outcome;
+        struct mesh_private_object_offer_v1 oversized = f.offer;
+        oversized.object_size_bytes = MESH_PRIVATE_OBJECT_MAX_OBJECT_BYTES + 1;
+        ASSERT(mesh_private_object_receiver_admit(
+            receiver, &oversized, &admission, 31, 500, &outcome).ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_AUTH);
+        oversized.object_size_bytes = UINT64_MAX;
+        oversized.ciphertext_size_bytes = 0;
+        oversized.chunk_count = UINT32_MAX;
+        ASSERT(mesh_private_object_receiver_admit(
+            receiver, &oversized, &admission, 31, 500, &outcome).ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_AUTH);
+        ASSERT(mesh_private_object_receiver_admit(
+            receiver, &f.offer, &admission, 31, UINT64_MAX, &outcome).ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_EXHAUSTED);
+        ASSERT(receiver_no_payload_files(dir));
+        ASSERT(mesh_private_object_receiver_admit(
+            receiver, &f.offer, &admission, 31, 500, &outcome).ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_OK);
+        struct receiver_emissions emitted = {0};
+        size_t count = 0;
+        ASSERT(mesh_private_object_receiver_drive(
+            receiver, &admission, 31, 5000, receiver_emit,
+            &emitted, &count, &outcome).ok);
+        ASSERT_EQ(count, 2);
+        struct mesh_private_object_chunk_v1 chunk = {
+            .chunk_request_id = emitted.requests[0].chunk_request_id,
+            .chunk_index = UINT32_MAX,
+            .sealed = f.sealed[0],
+            .sealed_len = (uint32_t)f.sealed_len[0],
+        };
+        memcpy(chunk.transfer_id, admission.transfer_id, 32);
+        memcpy(chunk.offer_request_id, f.offer.request_id, 32);
+        ASSERT(mesh_private_object_receiver_chunk(
+            receiver, &chunk, &admission, 31, &outcome).ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_CORRELATION);
+        chunk.chunk_index = 0;
+        ASSERT(mesh_private_object_receiver_chunk(
+            receiver, &chunk, &admission, 31, &outcome).ok);
+        ASSERT_EQ(outcome, MESH_PRIVATE_OBJECT_RECEIVER_OK);
+        if (failure == RECEIVER_SHUTDOWN) {
+            mesh_private_object_receiver_free(receiver);
+            receiver = NULL;
+        } else {
+            chunk.chunk_request_id = emitted.requests[1].chunk_request_id;
+            chunk.chunk_index = 1;
+            chunk.sealed = f.sealed[1];
+            chunk.sealed_len = (uint32_t)f.sealed_len[1];
+            enum mesh_private_object_receiver_result expected =
+                MESH_PRIVATE_OBJECT_RECEIVER_AUTH;
+            if (failure == RECEIVER_OVERSIZED_CHUNK) {
+                chunk.sealed_len = UINT32_MAX;
+                expected = MESH_PRIVATE_OBJECT_RECEIVER_BINDING;
+            }
+            if (failure == RECEIVER_TRUNCATED_CHUNK) {
+                chunk.sealed_len--;
+                expected = MESH_PRIVATE_OBJECT_RECEIVER_BINDING;
+            }
+            if (failure == RECEIVER_TRUNCATED_STAGE) {
+                ASSERT(receiver_truncate_stage(dir, admission.transfer_id));
+                expected = MESH_PRIVATE_OBJECT_RECEIVER_CORRUPT;
+            }
+            ASSERT(mesh_private_object_receiver_chunk(
+                receiver, &chunk, &admission, 31, &outcome).ok);
+            ASSERT_EQ(outcome, expected);
+            ASSERT_EQ(mesh_private_object_receiver_active(receiver), 0);
+        }
+        ASSERT(receiver_no_payload_files(dir));
+        mesh_private_object_receiver_free(receiver);
+        test_rm_rf_recursive(dir);
+    } TEST_END
+    return failures;
+}
+
 int test_mesh_private_object_receiver(void)
 {
-    return receiver_resume() + receiver_capacity_and_cancel() +
-           receiver_cancel_before_chunk();
+    return receiver_order_and_disconnect() + receiver_capacity_and_cancel() +
+           receiver_cancel_before_chunk() +
+           receiver_transfer_failure(RECEIVER_WRONG_CIPHERTEXT_ROOT) +
+           receiver_transfer_failure(RECEIVER_WRONG_PLAINTEXT_ROOT) +
+           receiver_transfer_failure(RECEIVER_OVERSIZED_CHUNK) +
+           receiver_transfer_failure(RECEIVER_TRUNCATED_CHUNK) +
+           receiver_transfer_failure(RECEIVER_TRUNCATED_STAGE) +
+           receiver_transfer_failure(RECEIVER_SHUTDOWN);
 }

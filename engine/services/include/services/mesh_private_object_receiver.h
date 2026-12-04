@@ -44,6 +44,11 @@ struct zcl_result mesh_private_object_receiver_create(
 void mesh_private_object_receiver_free(
     struct mesh_private_object_receiver *receiver);
 
+/* Call on peer teardown to discard its unfinished stages. Receiver free
+ * discards unfinished stages for all peers. Completed stages are retained. */
+struct zcl_result mesh_private_object_receiver_disconnect(
+    struct mesh_private_object_receiver *receiver, uint64_t peer_token);
+
 /* The caller serializes all calls on one worker. Every admit, drive, and
  * chunk operation carries a fresh successful target-local admission decision.
  * The emitter only enqueues bytes and must not re-enter the receiver. */
