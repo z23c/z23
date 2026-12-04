@@ -536,6 +536,21 @@ static int case_group_of_ids(void)
     return failures;
 }
 
+/* num * 10000 can exceed 2^64. The wrapped product used to divide into a
+ * small ratio; the wide product stays exact, or saturates when it cannot. */
+static int case_pct_wide(void)
+{
+    int failures = 0;
+    KPI_CHECK("a product past 2^64 still divides back to the numerator",
+              kpi_pct_hundredths(UINT64_C(1844674407370956), 10000) ==
+                      UINT64_C(1844674407370956) &&
+                  kpi_pct_hundredths(UINT64_MAX, UINT64_MAX) == 10000 &&
+                  kpi_pct_hundredths(1, 2) == 5000);
+    KPI_CHECK("a hundredths value that cannot fit saturates",
+              kpi_pct_hundredths(UINT64_MAX, 1) == UINT64_MAX);
+    return failures;
+}
+
 /* The pre-existing ids are unchanged, so an older ledger still compares. */
 static int case_legacy_ids(void)
 {
@@ -887,6 +902,55 @@ static int case_floor_unmeasured(const char *path)
     return failures;
 }
 
+static bool floor_write(const char *path, const char *prefix, size_t n,
+                        const char *tail)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return false;
+    bool ok = fwrite(prefix, 1, n, f) == n && fputs(tail, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+static bool floor_load_one(const char *path, const char *id, uint64_t value)
+{
+    struct kpi_floor fl;
+    unsigned bad = 0;
+    return kpi_floor_load(path, &fl, &bad) && bad == 0 && fl.count == 1 &&
+           strcmp(fl.id[0], id) == 0 && fl.value[0] == value;
+}
+
+/* KPI_FLOOR_LINE is 512, so 511 bytes is one full fgets with no newline. */
+static int case_floor_overlong(const char *path)
+{
+    int failures = 0;
+    char head[512];
+    struct kpi_floor fl;
+    unsigned bad = 0;
+
+    memset(head, 'x', 511);
+    head[0] = '#';
+    KPI_CHECK("a long comment cannot mint the metric named in its tail",
+              floor_write(path, head, 511, "cmd.tested 1\ncode.size_debt 2\n") &&
+                  floor_load_one(path, "code.size_debt", 2));
+
+    head[1] = '\r';
+    KPI_CHECK("a carriage return cannot expose an overlong comment tail",
+              floor_write(path, head, 511, "cmd.tested 1\ncode.size_debt 2\n") &&
+                  floor_load_one(path, "code.size_debt", 2));
+
+    memset(head, 'z', 511);
+    memcpy(head, "cmd.tested 1", 12);
+    KPI_CHECK("an overlong data row is refused on its own line",
+              floor_write(path, head, 511, "zzz\ncode.size_debt 2\n") &&
+                  !kpi_floor_load(path, &fl, &bad) && bad == 1);
+
+    KPI_CHECK("a short final row without a newline still loads",
+              spill(path, "cmd.tested 9") && kpi_floor_load(path, &fl, &bad) &&
+                  fl.count == 1 && fl.value[0] == 9);
+    return failures;
+}
+
 static int case_floor(void)
 {
     int failures = 0;
@@ -898,6 +962,7 @@ static int case_floor(void)
     failures += case_floor_refusals(path);
     failures += case_floor_steps(path);
     failures += case_floor_unmeasured(path);
+    failures += case_floor_overlong(path);
     test_cleanup_tmpdir(dir);
     return failures;
 }
@@ -915,6 +980,7 @@ int test_kpi(void)
     failures += case_parsers();
     failures += case_group_names();
     failures += case_group_of_ids();
+    failures += case_pct_wide();
     failures += case_legacy_ids();
     failures += case_cmd_scoreboard();
     failures += case_tree_metrics();

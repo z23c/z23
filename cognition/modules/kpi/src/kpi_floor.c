@@ -70,16 +70,38 @@ static bool kpi_floor_blank(const char *s)
     return *s == '\0' || *s == '\n' || *s == '\r' || *s == '#';
 }
 
-/* Every row of `f` into `out`; `*lineno` ends on the first bad line. */
+/* Drop the unread tail of a buffer that filled before end-of-line. */
+static bool kpi_floor_discard_tail(FILE *f)
+{
+    int c;
+    while ((c = fgetc(f)) != EOF && c != '\n')
+        ;
+    return ferror(f) == 0;
+}
+
+/* Every row of `f` into `out`; `*lineno` ends on the first bad line.
+ * A comment may run past the buffer; a data row that does is refused,
+ * so the next read cannot treat the tail of either as its own row. */
 static bool kpi_floor_rows(FILE *f, struct kpi_floor *out, unsigned *lineno)
 {
     char line[KPI_FLOOR_LINE];
     while (fgets(line, sizeof line, f)) {
+        const char *s;
+        bool saw_end = strchr(line, '\n') != NULL;
+        bool partial = !saw_end && !feof(f);
         ++*lineno;
-        const char *s = line + strspn(line, " \t");
+        if (partial && !kpi_floor_discard_tail(f))
+            return false;
+        s = line + strspn(line, " \t");
+        if (partial) {
+            if (s[0] != '#')
+                return false;
+            continue;
+        }
         if (kpi_floor_blank(s))
             continue;
         line[strcspn(line, "\r\n")] = '\0';
+        s = line + strspn(line, " \t");
         if (!kpi_floor_row(s, out))
             return false;
     }

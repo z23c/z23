@@ -560,9 +560,64 @@ static int cis_inventory_fault_cases(const char *workspace)
     return failures;
 }
 
+#if defined(ZCL_TESTING)
+static int cis_doc_append_bounds(void)
+{
+    int failures = 0;
+    char field[16], saved[16], wide[1024];
+    const unsigned char utf[] = {
+        'a', 'b', 0xE2, 0x82, 0xAC, 'x', 'y', 'z', 'Q'
+    };
+
+    memset(field, 0, sizeof field);
+    CIS_CHECK("doc field joins parts that fit",
+              codeindex_test_doc_append(field, sizeof field, " | ", "Alpha", 5) &&
+                  codeindex_test_doc_append(field, sizeof field, " | ", "Beta", 4) &&
+                  strcmp(field, "Alpha | Beta") == 0);
+
+    memset(field, 'a', 12);
+    field[12] = '\0';
+    memcpy(saved, field, sizeof saved);
+    CIS_CHECK("doc field refuses a separator that does not fit",
+              !codeindex_test_doc_append(field, sizeof field, ":::::", "Z", 1) &&
+                  memcmp(field, saved, sizeof saved) == 0);
+
+    memset(field, 0, sizeof field);
+    CIS_CHECK("doc field cuts on a UTF-8 boundary",
+              !codeindex_test_doc_append(field, 8, "", (const char *)utf,
+                                         sizeof utf) &&
+                  strcmp(field, "ab...") == 0);
+
+    memset(field, 0, sizeof field);
+    CIS_CHECK("doc field marks an ASCII cut and ignores a null separator",
+              codeindex_test_doc_append(field, sizeof field, NULL, "Hi", 2) &&
+                  !codeindex_test_doc_append(field, sizeof field, "",
+                                             "abcdefghijklmnopqrstuvwxyz", 26) &&
+                  strcmp(field, "Hiabcdefghij...") == 0);
+
+    memset(wide, 'h', 1022);
+    wide[1022] = '\0';
+    CIS_CHECK("a full headings field does not read past its cap",
+              !codeindex_test_doc_append(wide, sizeof wide, " | ", "Next", 4) &&
+                  wide[1022] == '\0' && strlen(wide) == 1022);
+
+    CIS_CHECK("doc field rejects a null buffer and a zero cap",
+              !codeindex_test_doc_append(NULL, 8, " | ", "Z", 1) &&
+                  !codeindex_test_doc_append(field, 0, " | ", "Z", 1) &&
+                  strcmp(field, "Hiabcdefghij...") == 0);
+    return failures;
+}
+#else
+static int cis_doc_append_bounds(void)
+{
+    return 0;
+}
+#endif
+
 int test_codeindex_inventory_schema(void)
 {
     int failures = 0;
+    failures += cis_doc_append_bounds();
     char temporary[PLATFORM_TEMP_PATH_MAX] = {0}, root[PLATFORM_TEMP_PATH_MAX];
     bool ready = platform_temp_directory_create("z23-codeindex-schema-",
                                                 temporary, sizeof(temporary)) &&

@@ -39,4 +39,11 @@ int codeindex_docs_match(struct codeindex *ci, const char *terms,
 bool codeindex_symbol_at(struct codeindex *ci, const char *path, int line,
                          struct ci_symbol *out, bool *found);
 
+#ifdef ZCL_TESTING
+/* Exercise the prose field append: true when `text` fit, false when the
+ * field was left unchanged or ended in "...". */
+bool codeindex_test_doc_append(char *field, size_t cap, const char *sep,
+                               const char *text, size_t text_len);
+#endif
+
 #endif /* ZCL_CODEINDEX_DOCS_H */

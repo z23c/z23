@@ -445,9 +445,46 @@ bool kpi_count_baseline_rows(const char *path, uint64_t *out)
 }
 
 
+/* Low 64 bits of a*b in *lo, high 64 in *hi. */
+static void kpi_mul128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    uint64_t a_hi = a >> 32, a_lo = a & 0xffffffffu;
+    uint64_t b_hi = b >> 32, b_lo = b & 0xffffffffu;
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffu) + (p2 & 0xffffffffu);
+    *hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    *lo = (p0 & 0xffffffffu) | (mid << 32);
+}
+
+/* (hi:lo) / den. Caller guarantees hi < den, so the quotient fits. */
+static uint64_t kpi_div128(uint64_t hi, uint64_t lo, uint64_t den)
+{
+    uint64_t quot = 0, rem = hi;
+    for (int i = 63; i >= 0; i--) {
+        uint64_t top = rem >> 63;
+        rem = (rem << 1) | ((lo >> (unsigned)i) & 1u);
+        if (top || rem >= den) {
+            rem -= den;
+            quot |= UINT64_C(1) << (unsigned)i;
+        }
+    }
+    return quot;
+}
+
+/* Hundredths of a percent. A product that does not fit saturates at
+ * UINT64_MAX instead of wrapping to a small, wrong ratio. */
 uint64_t kpi_pct_hundredths(uint64_t num, uint64_t den)
 {
-    return den == 0 ? 0 : (num * 10000u) / den;
+    uint64_t hi = 0, lo = 0;
+    if (den == 0)
+        return 0;
+    kpi_mul128(num, 10000u, &hi, &lo);
+    if (hi >= den)
+        return UINT64_MAX;
+    return kpi_div128(hi, lo, den);
 }
 
 /* ── groups ──────────────────────────────────────────────────────────── */

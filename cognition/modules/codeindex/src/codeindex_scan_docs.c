@@ -18,6 +18,101 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(_WIN32) || defined(ZCL_TESTING)
+/* Bytes of `s` before NUL or `cap`, whichever comes first. */
+static size_t doc_bounded_len(const char *s, size_t cap)
+{
+    size_t n = 0;
+    if (!s)
+        return 0;
+    while (n < cap && s[n] != '\0')
+        n++;
+    return n;
+}
+
+static bool doc_append_args(char *field, size_t cap, const char *text,
+                            size_t text_len)
+{
+    return field != NULL && cap > 0 && (text_len == 0 || text != NULL);
+}
+
+/* True when sep + text + NUL fit after `used` bytes. `used < cap`. */
+static bool doc_room_for(size_t used, size_t sep_len, size_t text_len,
+                         size_t cap)
+{
+    return sep_len < cap - used && text_len <= cap - used - sep_len - 1;
+}
+
+static bool doc_append_fit(char *field, size_t used, size_t sep_len,
+                           const char *sep, const char *text, size_t text_len)
+{
+    if (sep_len)
+        memcpy(field + used, sep, sep_len);
+    if (text_len)
+        memcpy(field + used + sep_len, text, text_len);
+    field[used + sep_len + text_len] = '\0';
+    return true;
+}
+
+/* Shrink `keep` so it does not end inside a UTF-8 continuation byte. */
+static size_t doc_utf8_keep(const char *text, size_t text_len, size_t keep)
+{
+    if (keep > text_len)
+        keep = text_len;
+    while (keep > 0 && keep < text_len &&
+           ((unsigned char)text[keep] & 0xC0u) == 0x80u)
+        keep--;
+    return keep;
+}
+
+static bool doc_append_cut(char *field, size_t cap, size_t used, size_t sep_len,
+                           const char *sep, const char *text, size_t text_len)
+{
+    size_t room, keep;
+    if (sep_len > cap - used - 1 || !text)
+        return false;
+    room = cap - used - sep_len - 1;
+    if (room <= 3)
+        return false;
+    keep = doc_utf8_keep(text, text_len, room - 3);
+    if (sep_len)
+        memcpy(field + used, sep, sep_len);
+    if (keep)
+        memcpy(field + used + sep_len, text, keep);
+    memcpy(field + used + sep_len + keep, "...", 4);
+    return false;
+}
+
+/* Append `text` to a capped field with `sep` between parts. A part that does
+ * not fit is cut at a UTF-8 boundary and the field ends in a visible "...";
+ * returns false once the field is full or the separator itself will not fit.
+ * Lengths are subtracted only after a room check, so a long separator cannot
+ * wrap `cap - used - sep_len` and walk off `text`. */
+static bool doc_append(char *field, size_t cap, const char *sep,
+                       const char *text, size_t text_len)
+{
+    size_t used, sep_len;
+    if (!doc_append_args(field, cap, text, text_len)) return false;
+    used = doc_bounded_len(field, cap);
+    if (used + 1 >= cap)
+        return false;
+    if (!sep)
+        sep = "";
+    sep_len = used ? doc_bounded_len(sep, cap) : 0;
+    if (doc_room_for(used, sep_len, text_len, cap))
+        return doc_append_fit(field, used, sep_len, sep, text, text_len);
+    return doc_append_cut(field, cap, used, sep_len, sep, text, text_len);
+}
+
+#ifdef ZCL_TESTING
+bool codeindex_test_doc_append(char *field, size_t cap, const char *sep,
+                               const char *text, size_t text_len)
+{
+    return doc_append(field, cap, sep, text, text_len);
+}
+#endif
+#endif /* POSIX scanner or test-only append probe */
+
 /* The whole prose scanner (read, parse, store) is POSIX-only; the guard below
  * opens here and closes after doc_store_one. */
 #if !defined(_WIN32)
@@ -184,31 +279,6 @@ static bool doc_read_file(const char *root, const char *relpath, char **out,
 }
 
 /* ── parsing ──────────────────────────────────────────────────────────── */
-
-/* Append `text` to a capped field with `sep` between parts. A part that does
- * not fit is cut at a UTF-8 boundary and the field ends in a visible "...";
- * returns false once the field is full. */
-static bool doc_append(char *field, size_t cap, const char *sep,
-                       const char *text, size_t text_len)
-{
-    size_t used = strlen(field);
-    size_t sep_len = used ? strlen(sep) : 0;
-    if (used + 1 >= cap) return false;
-    if (used + sep_len + text_len + 1 <= cap) {
-        memcpy(field + used, sep, sep_len);
-        memcpy(field + used + sep_len, text, text_len);
-        field[used + sep_len + text_len] = '\0';
-        return true;
-    }
-    size_t room = cap - used - sep_len - 1;
-    if (room <= 3) return false;
-    size_t keep = room - 3;
-    while (keep > 0 && ((unsigned char)text[keep] & 0xC0u) == 0x80u) keep--;
-    memcpy(field + used, sep, sep_len);
-    memcpy(field + used + sep_len, text, keep);
-    memcpy(field + used + sep_len + keep, "...", 4);
-    return false;
-}
 
 struct doc_line {
     const char *p;
