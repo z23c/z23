@@ -21,7 +21,8 @@ int main(void)
     if (!source || !source[0]) {
         if (zcl_dev_checkout_root(root, sizeof root) != 0 ||
             setenv("ZCL_GIT_HOOK_SOURCE_ROOT", root, 0) != 0) {
-            fprintf(stderr, "refresh-git-hooks: cannot locate the checkout\n");
+            fprintf(stderr, "refresh-git-hooks: could not locate the checkout or set its source path. "
+                            "Set ZCL_GIT_HOOK_SOURCE_ROOT to the checkout's full path and retry.\n");
             return 2;
         }
     }

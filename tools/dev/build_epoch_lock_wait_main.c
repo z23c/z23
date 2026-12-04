@@ -101,7 +101,10 @@ int main(int argc, char **argv)
     if (argc != 5) {
         fprintf(stderr,
                 "build-epoch-lock-wait: usage: build-epoch-lock-wait "
-                "TAG FD LOCK_FILE KIND\n");
+                "TAG FD LOCK_FILE KIND\n"
+                "Wait for a build lock. TAG labels the caller; FD is an open file descriptor\n"
+                "for LOCK_FILE; KIND labels the lock in diagnostics. Run this through the\n"
+                "build driver so it can pass the open descriptor.\n");
         return 2;
     }
     errno = 0;

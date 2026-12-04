@@ -329,11 +329,11 @@ static void rfc_sermon(const char *floor)
 {
     printf("\n");
     printf("fuzz-ci: FAIL: a harness ran under %s executions/second.\n", floor);
-    printf("fuzz-ci:       It did not crash \xe2\x80\x94 it barely ran, which is worse,\n");
-    printf("fuzz-ci:       because it reports green while testing almost nothing.\n");
-    printf("fuzz-ci:       Profile the harness (strace -c -w is usually enough)\n");
-    printf("fuzz-ci:       and hoist whatever it repeats per iteration into\n");
-    printf("fuzz-ci:       LLVMFuzzerInitialize. Do NOT lower this floor.\n");
+    printf("fuzz-ci:       No crash was reported, but the run was too slow to meet\n");
+    printf("fuzz-ci:       the required test coverage rate.\n");
+    printf("fuzz-ci:       Profile the slow harness (for example, with strace -c -w).\n");
+    printf("fuzz-ci:       Look for setup repeated on every input that can safely\n");
+    printf("fuzz-ci:       move to LLVMFuzzerInitialize, then rerun. Do NOT lower this floor.\n");
 }
 
 static int rfc_summary(const char *slot, const char *floor, struct rfc_row *rows,
