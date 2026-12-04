@@ -245,7 +245,7 @@ static struct zcl_result mp_download_record_chunk(
     memcpy(record.chunk_sha3, chunk->sha3, 32);
     record.created_at = rt->now_unix;
     if (!node_db_begin(rt->node_db))
-        return ZCL_ERR(-65, "download progress transaction could not begin");
+        return ZCL_ERR(-65, "Could not start saving download progress. Try the download again.");
     bool saved = db_market_download_chunk_save(rt->node_db, &record);
     if (saved) {
         download->chunks_received++;
@@ -255,7 +255,7 @@ static struct zcl_result mp_download_record_chunk(
     }
     if (!saved || !node_db_commit(rt->node_db)) {
         (void)node_db_rollback(rt->node_db);
-        return ZCL_ERR(-66, "download progress could not be committed atomically");
+        return ZCL_ERR(-66, "Could not save download progress safely. Try the download again.");
     }
     return ZCL_OK;
 }

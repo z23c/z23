@@ -657,7 +657,7 @@ struct territory_brief *territory_brief_build(
     const struct territory_trust_ledger *trust)
 {
     struct territory_brief *b = zcl_calloc(1, sizeof(*b), "territory_brief");
-    if (!b) LOG_NULL("territory", "brief for %s", name ? name : "(null)");
+    if (!b) LOG_NULL("territory", "Not enough memory to summarize %s. Free memory and try again.", name ? name : "(null)");
 
     b->report = territory_scorecard(ci, root, name, rs, router);
     if (!b->report) { free(b); return NULL; }

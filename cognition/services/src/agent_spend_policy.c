@@ -303,7 +303,7 @@ static void asp_authorize_intent_commit(
     (void)scope; /* the node rechecks the row's bound wallet identity */
     if (!plan || strlen(plan) != 64) {
         asp_refuse(out, "POLICY_AMOUNT",
-                   "intent commit requires one durable 64-hex plan_id", leaf);
+                   "To confirm this plan, provide its saved plan_id as 64 hexadecimal characters.", leaf);
         return;
     }
     bool managed = false;
