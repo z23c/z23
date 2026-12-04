@@ -100,7 +100,7 @@ static void print_result(const char *label, const struct simnet_tx_result *r)
 {
     char hex[65];
     uint256_get_hex(&r->txid, hex);
-    printf("    %-28s txid=%s fee=%lld zats size=%zu bytes\n", label, hex,
+    printf("    %-28s transaction ID=%s fee=%lld zats transaction size=%zu bytes\n", label, hex,
            (long long)r->fee, r->tx_size);
 }
 

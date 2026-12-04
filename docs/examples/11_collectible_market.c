@@ -97,7 +97,7 @@
  * plain fprintf+exit stands in for the repo's LOG_FAIL/zcl_malloc rules. */
 static void must(bool ok, const char *what)
 {
-    if (!ok) { fprintf(stderr, "FAIL: %s\n", what); exit(1); }
+    if (!ok) { fprintf(stderr, "FAIL: %s\nThe collectible market example stopped at this step. Check the step above before running it again.\n", what); exit(1); }
 }
 
 /* ---------------------------------------------------------------------
