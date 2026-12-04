@@ -5,6 +5,7 @@
 #include "platform/fd_path.h"
 #include "platform/private_directory.h"
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,6 +18,8 @@
 static bool progress_directory_wide_to_utf8(const wchar_t *wide, char *out,
                                             size_t out_size)
 {
+    if (!wide || !out || out_size == 0 || out_size > INT_MAX)
+        return false; /* raw-return-ok:invalid-conversion-buffer */
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
                                 NULL, 0, NULL, NULL);
     return n > 0 && (size_t)n <= out_size &&
@@ -60,9 +63,21 @@ static bool progress_directory_canonical_from_handle(HANDLE dir, char *out,
 }
 #endif
 
+static bool progress_directory_open_args_valid(const char *directory,
+    const char *child, char *path, size_t path_size, uintptr_t *handle)
+{
+    return directory && directory[0] && child && child[0] &&
+           path && path_size > 0 && handle;
+}
+
 bool progress_directory_open(const char *directory, const char *child,
                              char *path, size_t path_size, uintptr_t *handle)
 {
+    if (!progress_directory_open_args_valid(directory, child, path, path_size,
+                                             handle)) {
+        fprintf(stderr, "[progress_directory] open: invalid argument\n");
+        return false;
+    }
 #if defined(_WIN32)
     if (!platform_private_directory_open_validated(directory, handle))
         return false;

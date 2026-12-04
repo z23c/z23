@@ -9,6 +9,7 @@
 #include "test/test_core.h"
 
 #include "storage/progress_store.h"
+#include "../../../../engine/modules/storage/src/progress_store_directory.h"
 #include "util/hw_profile.h"
 
 #include <pthread.h>
@@ -104,10 +105,54 @@ static bool po_garble_page(const char *path)
 
 static int test_progress_store_lock_order(void);
 
+static int po_directory_open_arguments(void)
+{
+    int failures = 0;
+    char path[512] = "unchanged";
+    uintptr_t handle = UINTPTR_MAX;
+    struct {
+        const char *directory;
+        const char *child;
+        char *path;
+        size_t capacity;
+        uintptr_t *handle;
+    } invalid[] = {
+        {NULL, "db", path, sizeof(path), &handle},
+        {"", "db", path, sizeof(path), &handle},
+        {".", NULL, path, sizeof(path), &handle},
+        {".", "", path, sizeof(path), &handle},
+        {".", "db", NULL, sizeof(path), &handle},
+        {".", "db", path, 0, &handle},
+        {".", "db", path, sizeof(path), NULL},
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        PO_CHECK("invalid directory-open argument rejected",
+                 !progress_directory_open(invalid[i].directory, invalid[i].child,
+                     invalid[i].path, invalid[i].capacity, invalid[i].handle));
+    }
+    PO_CHECK("invalid arguments preserve outputs",
+             handle == UINTPTR_MAX && strcmp(path, "unchanged") == 0);
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "ps_directory", "arguments");
+    PO_CHECK("truncated child path rejected",
+             !progress_directory_open(dir, "db", path, 1, &handle));
+    PO_CHECK("truncation publishes no handle", handle == UINTPTR_MAX);
+    bool opened = progress_directory_open(dir, "db", path, sizeof(path), &handle);
+    PO_CHECK("valid directory open succeeds", opened);
+    if (opened) {
+        PO_CHECK("opened directory retains identity",
+                 progress_directory_same(handle, handle));
+        progress_directory_close(handle);
+    }
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_progress_store_open_sizing(void)
 {
     printf("\n=== progress_store open sizing tests ===\n");
     int failures = 0;
+    failures += po_directory_open_arguments();
 
     /* Per-class folding ceilings: every class's documented pair pinned via
      * the pure selector, HIGH against the legacy canonical literals so a
