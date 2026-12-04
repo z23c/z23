@@ -136,7 +136,9 @@ void rpc_table_must_append(struct rpc_table *t, const struct rpc_command *cmd)
             cmd->category ? cmd->category : "(null)",
             reason, t->num_commands);
     fprintf(stderr,  // obs-ok:abort-follows-this-line
-            "FATAL: rpc_table_must_append(\"%s\") failed: %s (count=%zu/%d)\n",
+            "FATAL: rpc_table_must_append(\"%s\") failed: %s (count=%zu/%d). "
+            "RPC startup cannot continue. Report this registration error with "
+            "the command name and reason to the maintainer.\n",
             cmd->name ? cmd->name : "(null)", reason,
             t->num_commands, MAX_RPC_COMMANDS);
     abort(); // abort-ok: a duplicate or overflowing command name at static registration is a build-time bug; a node serving a half-built RPC table is worse than one that refuses to start

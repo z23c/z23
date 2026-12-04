@@ -376,7 +376,8 @@ static double metrics_sample_rss_mb(bool *unavailable)
     struct os_proc_mem mem = {.rss_bytes = -1};
     if (!os_proc_mem_read(&mem) || mem.rss_bytes < 0) {
         if (!*unavailable)
-            fprintf(stderr, "metrics: RSS unavailable: process memory reader did not provide a resident set\n");
+            fprintf(stderr, "metrics: RSS unavailable: process memory reader did not provide a resident set. "
+                    "Current memory use could not be measured; check operating system process metrics if you need a reading now.\n");
         *unavailable = true;
         return -1.0;
     }

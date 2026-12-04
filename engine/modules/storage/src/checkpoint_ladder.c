@@ -368,7 +368,8 @@ static void ladder_raise_blocker(int32_t height, const char *detail)
              detail ? detail : "");
     if (!blocker_init(&b, LADDER_BLOCKER_ID, LADDER_SUBSYS, BLOCKER_PERMANENT,
                       reason)) {
-        LOG_WARN(LADDER_SUBSYS, "blocker_init failed for ladder mismatch");
+        LOG_WARN(LADDER_SUBSYS, "blocker_init failed for ladder mismatch. "
+                 "Could not prepare the checkpoint mismatch report; inspect the checkpoint ladder diagnostics before continuing.");
         return;
     }
     (void)blocker_set(&b);
