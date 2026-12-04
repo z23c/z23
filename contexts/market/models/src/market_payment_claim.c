@@ -37,7 +37,7 @@ bool db_market_payment_claim_validate(
         file_payment_auth_verify_for_offer(&record->payment,
                                             &record->offer) ==
             FILE_PAYMENT_AUTH_OK,
-        "claim_wire", "must verify against the signed offer");
+        "claim_wire", "could not be verified against the seller's signed offer. Check that the payment is for this offer.");
     validates_custom(errors, market_payment_status_valid(record->status),
                      "status", "is invalid");
     validates_string_present(errors, record->status_reason,
@@ -51,7 +51,7 @@ bool db_market_payment_claim_validate(
         validates_custom(errors,
             record->output_index >= 0 && record->block_height > 0 &&
             record->confirmations >= (int)FILE_MARKET_PAYMENT_MIN_CONFIRMATIONS,
-            "status", "confirmed requires canonical output and confirmations");
+            "status", "cannot be confirmed without a payment output on the current chain and enough confirmations. Refresh the payment status.");
     }
     return !ar_errors_any(errors);
 }

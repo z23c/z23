@@ -33,24 +33,24 @@ bool db_market_content_validate(const struct market_content_record *record,
     validates_custom(errors, platform_path_is_absolute(record->private_path) &&
         strnlen(record->private_path, MARKET_CONTENT_PATH_MAX) <
             MARKET_CONTENT_PATH_MAX,
-        "private_path", "must be a bounded absolute canonical path");
+        "private_path", "must be a full file path within the path length limit. Choose the file again.");
     validates_positive(errors, record, size_bytes);
     validates_custom(errors,
         file_market_num_chunks_for_size(record->size_bytes,
                                         &expected_chunks) &&
         expected_chunks == record->num_chunks &&
         record->num_chunks <= MARKET_CONTENT_MAX_CHUNKS,
-        "num_chunks", "must exactly cover the bounded content size");
+        "num_chunks", "does not match the file size or exceeds the file limit. Register the file again.");
     validates_custom(errors, record->chunk_hashes &&
         record->chunk_hashes_len == (size_t)record->num_chunks * 32u,
-        "chunk_hashes", "must contain one digest per chunk");
+        "chunk_hashes", "must include a verification hash for each file part. Register the file again.");
     validates_positive(errors, record, registered_at);
     if (record->chunk_hashes &&
         record->chunk_hashes_len == (size_t)record->num_chunks * 32u) {
         uint8_t root[32];
         sha3_256(record->chunk_hashes, record->chunk_hashes_len, root);
         validates_custom(errors, memcmp(root, record->root_hash, 32) == 0,
-                         "root_hash", "must commit the complete manifest");
+                         "root_hash", "does not match the file's verification hashes. Register the file again.");
     }
     return !ar_errors_any(errors);
 }

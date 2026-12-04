@@ -91,13 +91,13 @@ bool db_yardsale_plan_validate(
         return false;
     }
     validates_custom(errors, zcl_is_lower_hex(row->plan_root, 64), "plan_root",
-                     "must be a SHA3 root");
+                     "must be a 64-character lowercase hexadecimal plan ID. Create a new plan and use its ID.");
     validates_custom(errors,
                      strcmp(row->kind, YARDSALE_PLAN_KIND_ARM) == 0 ||
                          strcmp(row->kind, YARDSALE_PLAN_KIND_BUY) == 0,
                      "kind", "must be arm or buy");
     validates_custom(errors, zcl_is_lower_hex(row->request_hash, 64),
-                     "request_hash", "must be a SHA3 request identity");
+                     "request_hash", "must be a 64-character lowercase hexadecimal request ID. Create a new plan and try again.");
     validates_custom(errors, yardsale_payload_hex_valid(row->payload_hex),
                      "payload_hex", "must be even-length lowercase hex");
     validates_custom(errors, yardsale_state_valid(row->state), "state",
