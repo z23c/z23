@@ -241,6 +241,179 @@ static bool admission_fixture_open(struct admission_fixture *f,
     return true;
 }
 
+static int admission_expect_refusal(
+    struct admission_fixture *f,
+    const struct mesh_private_object_offer_v1 *offer,
+    const struct noise_transport_snapshot *session, uint64_t now,
+    enum mesh_private_object_admission_reason expected)
+{
+    int failures = 0;
+    TEST_CASE("private-object refusal leaves output and durable claim untouched") {
+        struct db_mesh_capability_grant before, after;
+        struct mesh_private_object_admission refused;
+        const uint8_t zero[32] = {0};
+        char grant_id[MESH_CAPABILITY_GRANT_ID_HEX + 1];
+        zcl_hex_encode(offer->grant_id, 32, grant_id);
+        ASSERT(db_mesh_capability_grant_find(&f->ndb, grant_id, &before));
+        memset(&refused, 0xa5, sizeof(refused));
+        struct zcl_result result = mesh_private_object_admit_offer(
+            &f->ndb, f->genesis, offer, session, &f->delegation,
+            f->local_master, f->local_noise, now, &refused);
+        ASSERT(result.ok);
+        ASSERT_EQ(refused.reason, expected);
+        ASSERT(memcmp(refused.offer_root, zero, 32) == 0);
+        ASSERT(memcmp(refused.transfer_id, zero, 32) == 0);
+        ASSERT_EQ(refused.pairing_revocation_generation, 0u);
+        ASSERT_EQ(refused.grant_revocation_generation, 0u);
+        ASSERT(db_mesh_capability_grant_find(&f->ndb, grant_id, &after));
+        ASSERT_EQ(after.claimed_at, before.claimed_at);
+        ASSERT_EQ(after.consumed_at, before.consumed_at);
+        ASSERT_EQ(after.revoked_at, before.revoked_at);
+        ASSERT_EQ(after.revocation_generation, before.revocation_generation);
+        ASSERT(memcmp(after.transfer_id, before.transfer_id, 32) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int admission_resign_and_refuse(
+    struct admission_fixture *f, struct mesh_private_object_offer_v1 *offer,
+    uint64_t now, enum mesh_private_object_admission_reason expected)
+{
+    int failures = 0;
+    TEST_CASE("adversarial offer has a valid request ID and signature") {
+        ASSERT_EQ(mesh_private_object_offer_request_id_v1_derive(
+                      offer, f->grant.nonce, offer->request_id),
+                  MESH_PRIVATE_OBJECT_PROTO_OK);
+        ASSERT_EQ(mesh_private_object_offer_v1_sign(offer, f->online_seed),
+                  MESH_PRIVATE_OBJECT_PROTO_OK);
+        ASSERT_EQ(mesh_private_object_offer_v1_validate(offer),
+                  MESH_PRIVATE_OBJECT_PROTO_OK);
+        failures += admission_expect_refusal(
+            f, offer, &f->session, now, expected);
+    } TEST_END
+    return failures;
+}
+
+static int admission_unclaimed_refusals(struct admission_fixture *f)
+{
+    struct noise_transport_snapshot wrong_peer = f->session;
+    wrong_peer.remote_static[0] ^= 1;
+    int failures = admission_expect_refusal(
+        f, &f->offer, &wrong_peer, 2200,
+        MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH);
+
+    struct mesh_private_object_offer_v1 trial = f->offer;
+    trial.plaintext_root[31] ^= 1;
+    failures += admission_resign_and_refuse(
+        f, &trial, 2200, MESH_PRIVATE_OBJECT_ADMISSION_ROOT_MISMATCH);
+    trial = f->offer;
+    trial.ciphertext_root[31] ^= 1;
+    failures += admission_resign_and_refuse(
+        f, &trial, 2200, MESH_PRIVATE_OBJECT_ADMISSION_ROOT_MISMATCH);
+
+    return failures;
+}
+
+static int admission_expiry_refused(struct admission_fixture *f)
+{
+    int failures = admission_expect_refusal(
+        f, &f->offer, &f->session, f->offer.expires_unix,
+        MESH_PRIVATE_OBJECT_ADMISSION_EXPIRED);
+    struct mesh_private_object_offer_v1 trial = f->offer;
+    trial.issued_unix = (uint64_t)f->grant.expires_at - 100;
+    trial.expires_unix = (uint64_t)f->grant.expires_at + 1;
+    failures += admission_resign_and_refuse(
+        f, &trial, (uint64_t)f->grant.expires_at,
+        MESH_PRIVATE_OBJECT_ADMISSION_EXPIRED);
+    return failures;
+}
+
+static int admission_other_pairing_refused(struct admission_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("an established paired peer cannot use another pairing's grant") {
+        struct db_mesh_pairing other = f->pairing;
+        struct db_mesh_capability_grant grant = f->grant;
+        struct mesh_private_object_offer_v1 trial = f->offer;
+        memcpy(other.peer_noise_pubkey, f->local_noise, 32);
+        ASSERT(mesh_pairing_id_derive(
+            other.network_genesis, other.peer_master_pubkey,
+            other.peer_noise_pubkey, other.pairing_id));
+        ASSERT(db_mesh_pairing_insert(&f->ndb, &other));
+        memcpy(grant.pairing_id, other.pairing_id, sizeof(grant.pairing_id));
+        ASSERT(mesh_capability_grant_id_derive(&grant, grant.grant_id));
+        ASSERT(db_mesh_capability_grant_insert(&f->ndb, &grant));
+        ASSERT(zcl_hex_decode_lower(grant.grant_id, trial.grant_id, 32));
+        failures += admission_resign_and_refuse(
+            f, &trial, 2200, MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH);
+        trial = f->offer;
+        ASSERT(zcl_hex_decode_lower(other.pairing_id, trial.pairing_id, 32));
+        failures += admission_resign_and_refuse(
+            f, &trial, 2200, MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH);
+    } TEST_END
+    return failures;
+}
+
+static int admission_quota_refused(struct admission_fixture *f,
+                                  uint64_t transfer_slack,
+                                  uint64_t storage_slack)
+{
+    int failures = 0;
+    TEST_CASE("each byte limit independently refuses an oversized object") {
+        struct db_mesh_capability_grant grant = f->grant;
+        struct mesh_private_object_offer_v1 trial = f->offer;
+        grant.transfer_limit_bytes += transfer_slack;
+        grant.storage_limit_bytes += storage_slack;
+        ASSERT(mesh_capability_grant_id_derive(&grant, grant.grant_id));
+        ASSERT(db_mesh_capability_grant_insert(&f->ndb, &grant));
+        ASSERT(zcl_hex_decode_lower(grant.grant_id, trial.grant_id, 32));
+        trial.object_size_bytes++;
+        trial.ciphertext_size_bytes++;
+        failures += admission_resign_and_refuse(
+            f, &trial, 2200, MESH_PRIVATE_OBJECT_ADMISSION_QUOTA_EXCEEDED);
+    } TEST_END
+    return failures;
+}
+
+static int admission_revocation_is_terminal(struct admission_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("revocation denies resume even before the revocation timestamp") {
+        ASSERT(db_mesh_capability_grant_revoke(
+            &f->ndb, f->grant.grant_id, 2220));
+        failures += admission_expect_refusal(
+            f, &f->offer, &f->session, 2220,
+            MESH_PRIVATE_OBJECT_ADMISSION_REVOKED);
+        failures += admission_expect_refusal(
+            f, &f->offer, &f->session, 2219,
+            MESH_PRIVATE_OBJECT_ADMISSION_REVOKED);
+    } TEST_END
+    return failures;
+}
+
+static int admission_other_transfer_refused(struct admission_fixture *f)
+{
+    int failures = 0;
+    TEST_CASE("a claimed grant never exposes a second transfer admission") {
+        struct db_mesh_capability_grant grant = f->grant;
+        struct mesh_private_object_offer_v1 trial = f->offer;
+        uint8_t prior_transfer[32];
+        admission_fill(prior_transfer, 0xa4);
+        grant.wall_limit_seconds++;
+        ASSERT(mesh_capability_grant_id_derive(&grant, grant.grant_id));
+        ASSERT(db_mesh_capability_grant_insert(&f->ndb, &grant));
+        ASSERT(zcl_hex_decode_lower(grant.grant_id, trial.grant_id, 32));
+        ASSERT_EQ(db_mesh_capability_grant_claim(
+                      &f->ndb, grant.grant_id, prior_transfer,
+                      f->pairing.revocation_generation,
+                      grant.revocation_generation, 2202),
+                  MESH_CAPABILITY_CLAIM_NEW);
+        failures += admission_resign_and_refuse(
+            f, &trial, 2203, MESH_PRIVATE_OBJECT_ADMISSION_CLAIM_REFUSED);
+    } TEST_END
+    return failures;
+}
+
 static int admission_claim_and_refuse(struct admission_fixture *f)
 {
     int failures = 0;
@@ -262,6 +435,9 @@ static int admission_claim_and_refuse(struct admission_fixture *f)
             f->local_master, f->local_noise, 2200, &admitted);
         ASSERT(result.ok);
         ASSERT_EQ(admitted.reason, MESH_PRIVATE_OBJECT_ADMISSION_NEW);
+        failures += admission_expect_refusal(
+            f, &f->offer, &f->session, 2199,
+            MESH_PRIVATE_OBJECT_ADMISSION_TIME_MISMATCH);
         result = mesh_private_object_admit_offer(
             &f->ndb, f->genesis, &f->offer, &f->session, &f->delegation,
             f->local_master, f->local_noise, 2201, &resumed);
@@ -335,7 +511,14 @@ int test_mesh_private_object_admission(void)
         failures++;
         goto done;
     }
+    failures += admission_unclaimed_refusals(&fixture);
+    failures += admission_other_pairing_refused(&fixture);
+    failures += admission_quota_refused(&fixture, 1, 0);
+    failures += admission_quota_refused(&fixture, 0, 2);
     failures += admission_claim_and_refuse(&fixture);
+    failures += admission_other_transfer_refused(&fixture);
+    failures += admission_expiry_refused(&fixture);
+    failures += admission_revocation_is_terminal(&fixture);
 done:
     if (fixture.ndb.open)
         node_db_close(&fixture.ndb);

@@ -26,6 +26,11 @@ enum mesh_private_object_admission_reason {
     MESH_PRIVATE_OBJECT_ADMISSION_TIME_MISMATCH,
     MESH_PRIVATE_OBJECT_ADMISSION_NONCE_MISMATCH,
     MESH_PRIVATE_OBJECT_ADMISSION_CLAIM_REFUSED,
+    MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH,
+    MESH_PRIVATE_OBJECT_ADMISSION_ROOT_MISMATCH,
+    MESH_PRIVATE_OBJECT_ADMISSION_EXPIRED,
+    MESH_PRIVATE_OBJECT_ADMISSION_REVOKED,
+    MESH_PRIVATE_OBJECT_ADMISSION_QUOTA_EXCEEDED,
 };
 
 struct mesh_private_object_admission {
@@ -40,7 +45,9 @@ struct mesh_private_object_admission {
  * session, active source delegation, target-local identities, pairing, and
  * exact durable grant. NEW/RESUME atomically claims the grant for the derived
  * transfer id. Expected policy refusals return ZCL_OK with a non-success
- * reason; infrastructure failure returns a non-ok zcl_result. */
+ * reason and zero binding fields. Infrastructure failure returns a non-ok
+ * zcl_result. Use trusted, nondecreasing receiver Unix time for now_unix.
+ * Resume also rejects times earlier than the durable first claim. */
 struct zcl_result mesh_private_object_admit_offer(
     struct node_db *ndb, const uint8_t network_genesis[32],
     const struct mesh_private_object_offer_v1 *offer,

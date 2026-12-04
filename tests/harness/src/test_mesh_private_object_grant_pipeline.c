@@ -162,6 +162,32 @@ static void grant_pipeline_expectation(
     expected->required_deny_mask = MESH_PRIVATE_OBJECT_DENY_REQUIRED;
 }
 
+static int grant_pipeline_resigned_root_refused(
+    const struct db_mesh_capability_grant *grant,
+    const struct mesh_private_object_offer_v1 *offer,
+    const struct mesh_private_object_offer_expectation_v1 *expected,
+    const uint8_t online_seed[32])
+{
+    int failures = 0;
+    TEST_CASE("a signed replacement root cannot reuse the encrypted grant") {
+        struct mesh_private_object_offer_v1 substitute = *offer;
+        substitute.ciphertext_root[31] ^= 1;
+        ASSERT_EQ(mesh_private_object_offer_request_id_v1_derive(
+                      &substitute, grant->nonce, substitute.request_id),
+                  MESH_PRIVATE_OBJECT_PROTO_OK);
+        ASSERT_EQ(mesh_private_object_offer_v1_sign(&substitute, online_seed),
+                  MESH_PRIVATE_OBJECT_PROTO_OK);
+        ASSERT_EQ(mesh_private_object_offer_v1_validate(&substitute),
+                  MESH_PRIVATE_OBJECT_PROTO_OK);
+        struct mesh_private_object_offer_expectation_v1 bound = *expected;
+        memcpy(bound.request_id, substitute.request_id, 32);
+        ASSERT_EQ(mesh_private_object_offer_v1_matches(
+                      &substitute, &bound, 2160),
+                  MESH_PRIVATE_OBJECT_PROTO_EXPECTATION);
+    } TEST_END
+    return failures;
+}
+
 static int grant_encrypt_offer_pipeline(void)
 {
     int failures = 0;
@@ -229,6 +255,8 @@ static int grant_encrypt_offer_pipeline(void)
         tampered.ciphertext_root[0] ^= 1;
         ASSERT_EQ(mesh_private_object_offer_v1_validate(&tampered),
                   MESH_PRIVATE_OBJECT_PROTO_SIGNATURE);
+        failures += grant_pipeline_resigned_root_refused(
+            &grant, &offer, &expected, online_seed);
     } TEST_END
     return failures;
 }

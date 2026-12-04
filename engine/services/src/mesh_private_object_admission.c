@@ -18,16 +18,6 @@ static struct zcl_result admission_refuse(
     return ZCL_OK;
 }
 
-static bool admission_session_matches(
-    const struct mesh_private_object_offer_v1 *offer,
-    const struct noise_transport_snapshot *session)
-{
-    return session->established &&
-           memcmp(offer->source_noise_static, session->remote_static, 32) == 0 &&
-           memcmp(offer->transcript_hash, session->transcript_hash, 32) == 0 &&
-           offer->connection_generation == session->connection_generation;
-}
-
 static bool admission_delegation_matches(
     const struct mesh_private_object_offer_v1 *offer,
     const struct vcs_zcode_dht_delegation *delegation)
@@ -45,38 +35,31 @@ static bool admission_delegation_matches(
 static bool admission_pairing_matches(
     const struct mesh_private_object_offer_v1 *offer,
     const struct db_mesh_pairing *pairing,
-    const struct vcs_zcode_dht_delegation *delegation, uint64_t now)
+    const struct vcs_zcode_dht_delegation *delegation)
 {
     uint8_t pairing_id[32];
     return zcl_hex_decode_lower(pairing->pairing_id, pairing_id, 32) &&
            memcmp(pairing_id, offer->pairing_id, 32) == 0 &&
            memcmp(pairing->network_genesis, offer->network_genesis, 32) == 0 &&
-           memcmp(pairing->peer_master_pubkey,
-                  offer->source_master_pubkey, 32) == 0 &&
-           memcmp(pairing->peer_noise_pubkey,
-                  offer->source_noise_static, 32) == 0 &&
-           delegation->doc.seq >= pairing->delegation_sequence &&
-           pairing->revoked_at == 0 && now >= (uint64_t)pairing->paired_at &&
-           now < (uint64_t)pairing->expires_at &&
-           pairing->revocation_generation ==
-               offer->pairing_revocation_generation;
+           delegation->doc.seq >= pairing->delegation_sequence;
 }
 
-static bool admission_grant_exact(
+static bool admission_quota_exceeded(
     const struct mesh_private_object_offer_v1 *offer,
     const struct db_mesh_capability_grant *grant)
 {
-    uint8_t grant_id[32];
-    uint64_t storage_needed = offer->object_size_bytes +
-                              offer->ciphertext_size_bytes;
-    return zcl_hex_decode_lower(grant->grant_id, grant_id, 32) &&
-           memcmp(grant_id, offer->grant_id, 32) == 0 &&
-           memcmp(grant->plaintext_root, offer->plaintext_root, 32) == 0 &&
-           memcmp(grant->ciphertext_root, offer->ciphertext_root, 32) == 0 &&
-           grant->object_size_bytes == offer->object_size_bytes &&
+    return offer->ciphertext_size_bytes > grant->transfer_limit_bytes ||
+           offer->ciphertext_size_bytes > grant->storage_limit_bytes ||
+           offer->object_size_bytes >
+               grant->storage_limit_bytes - offer->ciphertext_size_bytes;
+}
+
+static bool admission_grant_geometry_matches(
+    const struct mesh_private_object_offer_v1 *offer,
+    const struct db_mesh_capability_grant *grant)
+{
+    return grant->object_size_bytes == offer->object_size_bytes &&
            grant->ciphertext_size_bytes == offer->ciphertext_size_bytes &&
-           grant->storage_limit_bytes >= storage_needed &&
-           grant->transfer_limit_bytes >= offer->ciphertext_size_bytes &&
            grant->max_chunk_bytes == offer->chunk_size &&
            grant->chunk_count == offer->chunk_count &&
            grant->deny_mask == offer->deny_mask;
@@ -116,7 +99,12 @@ static enum mesh_private_object_admission_reason admission_identity_refusal(
     if (mesh_private_object_offer_v1_validate(offer) !=
         MESH_PRIVATE_OBJECT_PROTO_OK)
         return MESH_PRIVATE_OBJECT_ADMISSION_OFFER_INVALID;
-    if (!admission_session_matches(offer, session))
+    if (!session->established)
+        return MESH_PRIVATE_OBJECT_ADMISSION_SESSION_MISMATCH;
+    if (memcmp(offer->source_noise_static, session->remote_static, 32) != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH;
+    if (memcmp(offer->transcript_hash, session->transcript_hash, 32) != 0 ||
+        offer->connection_generation != session->connection_generation)
         return MESH_PRIVATE_OBJECT_ADMISSION_SESSION_MISMATCH;
     if (!admission_delegation_matches(offer, delegation))
         return MESH_PRIVATE_OBJECT_ADMISSION_DELEGATION_INVALID;
@@ -131,12 +119,27 @@ static enum mesh_private_object_admission_reason admission_pairing_refusal(
     struct db_mesh_pairing *pairing)
 {
     if (!db_mesh_pairing_find(ndb, pairing_id, pairing) ||
-        !admission_pairing_matches(offer, pairing, delegation, now_unix))
+        !admission_pairing_matches(offer, pairing, delegation))
+        return MESH_PRIVATE_OBJECT_ADMISSION_PAIRING_INVALID;
+    if (memcmp(pairing->peer_master_pubkey,
+               offer->source_master_pubkey, 32) != 0 ||
+        memcmp(pairing->peer_noise_pubkey, offer->source_noise_static, 32) != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH;
+    if (pairing->revoked_at != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_REVOKED;
+    if (now_unix >= (uint64_t)pairing->expires_at)
+        return MESH_PRIVATE_OBJECT_ADMISSION_EXPIRED;
+    if (now_unix < (uint64_t)pairing->paired_at ||
+        pairing->revocation_generation != offer->pairing_revocation_generation)
         return MESH_PRIVATE_OBJECT_ADMISSION_PAIRING_INVALID;
     enum mesh_pairing_reason delegated =
         mesh_pairing_service_authorize_delegation(
             ndb, network_genesis, pairing_id, delegation,
             offer->source_noise_static, (int64_t)now_unix);
+    if (delegated == MESH_PAIRING_ALREADY_REVOKED)
+        return MESH_PRIVATE_OBJECT_ADMISSION_REVOKED;
+    if (delegated == MESH_PAIRING_EXPIRED)
+        return MESH_PRIVATE_OBJECT_ADMISSION_EXPIRED;
     if (delegated != MESH_PAIRING_OK)
         return admission_delegation_authority_failure(delegated)
                    ? MESH_PRIVATE_OBJECT_ADMISSION_DELEGATION_INVALID
@@ -151,8 +154,17 @@ static enum mesh_private_object_admission_reason admission_grant_refusal(
 {
     if (!db_mesh_capability_grant_find(ndb, grant_id, grant))
         return MESH_PRIVATE_OBJECT_ADMISSION_GRANT_INVALID;
-    if (memcmp(grant->pairing_id, pairing_id, MESH_PAIRING_ID_HEX + 1) != 0 ||
-        !admission_grant_exact(offer, grant))
+    if (memcmp(grant->pairing_id, pairing_id, MESH_PAIRING_ID_HEX + 1) != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_PEER_MISMATCH;
+    struct ar_errors errors;
+    if (!db_mesh_capability_grant_validate(grant, &errors))
+        return MESH_PRIVATE_OBJECT_ADMISSION_GRANT_INVALID;
+    if (memcmp(grant->plaintext_root, offer->plaintext_root, 32) != 0 ||
+        memcmp(grant->ciphertext_root, offer->ciphertext_root, 32) != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_ROOT_MISMATCH;
+    if (admission_quota_exceeded(offer, grant))
+        return MESH_PRIVATE_OBJECT_ADMISSION_QUOTA_EXCEEDED;
+    if (!admission_grant_geometry_matches(offer, grant))
         return MESH_PRIVATE_OBJECT_ADMISSION_LIMIT_MISMATCH;
     return MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT;
 }
@@ -169,14 +181,29 @@ static bool admission_target_mismatch(
            memcmp(grant->target_noise_static, local_noise_static, 32) != 0;
 }
 
-static bool admission_window_mismatch(
+static enum mesh_private_object_admission_reason admission_window_refusal(
     const struct mesh_private_object_offer_v1 *offer,
-    const struct db_mesh_capability_grant *grant, uint64_t now_unix)
+    const struct db_mesh_capability_grant *grant, int64_t now)
 {
-    return now_unix < offer->issued_unix || now_unix >= offer->expires_unix ||
-           offer->issued_unix < (uint64_t)grant->not_before ||
-           offer->expires_unix > (uint64_t)grant->expires_at ||
-           offer->expires_unix - offer->issued_unix > grant->wall_limit_seconds;
+    if (grant->revoked_at != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_REVOKED;
+    if (now >= grant->expires_at || (uint64_t)now >= offer->expires_unix)
+        return MESH_PRIVATE_OBJECT_ADMISSION_EXPIRED;
+    if (now < grant->not_before || now < grant->claimed_at ||
+        (uint64_t)now < offer->issued_unix ||
+        offer->issued_unix < (uint64_t)grant->not_before ||
+        offer->expires_unix > (uint64_t)grant->expires_at ||
+        offer->expires_unix - offer->issued_unix > grant->wall_limit_seconds)
+        return MESH_PRIVATE_OBJECT_ADMISSION_TIME_MISMATCH;
+    return MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT;
+}
+
+static bool admission_request_id_equal(const uint8_t a[32], const uint8_t b[32])
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < 32; ++i)
+        diff |= a[i] ^ b[i];
+    return diff == 0;
 }
 
 static bool admission_request_id_mismatch(
@@ -187,22 +214,38 @@ static bool admission_request_id_mismatch(
     return mesh_private_object_offer_request_id_v1_derive(
                offer, grant->nonce, expected_request) !=
                MESH_PRIVATE_OBJECT_PROTO_OK ||
-           memcmp(expected_request, offer->request_id, 32) != 0;
+           !admission_request_id_equal(expected_request, offer->request_id);
 }
 
 static enum mesh_private_object_admission_reason admission_claim_reason(
-    enum mesh_capability_claim_result claimed)
+    struct node_db *ndb, const struct mesh_private_object_offer_v1 *offer,
+    const struct db_mesh_capability_grant *grant,
+    const struct mesh_private_object_admission *candidate, int64_t now)
 {
-    static const struct {
-        enum mesh_capability_claim_result claimed;
-        enum mesh_private_object_admission_reason reason;
-    } rows[] = {
-        {MESH_CAPABILITY_CLAIM_NEW, MESH_PRIVATE_OBJECT_ADMISSION_NEW},
-        {MESH_CAPABILITY_CLAIM_RESUME, MESH_PRIVATE_OBJECT_ADMISSION_RESUME},
-    };
-    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
-        if (rows[i].claimed == claimed)
-            return rows[i].reason;
+    enum mesh_capability_claim_result claimed = db_mesh_capability_grant_claim(
+        ndb, grant->grant_id, candidate->transfer_id,
+        candidate->pairing_revocation_generation,
+        candidate->grant_revocation_generation, now);
+    if (claimed == MESH_CAPABILITY_CLAIM_NEW)
+        return MESH_PRIVATE_OBJECT_ADMISSION_NEW;
+
+    /* A concurrent first claim can be newer than the snapshot used above.
+     * Resume is read-only, so recheck the durable time floor and revocation. */
+    struct db_mesh_capability_grant current;
+    if (!db_mesh_capability_grant_find(ndb, grant->grant_id, &current))
+        return MESH_PRIVATE_OBJECT_ADMISSION_CLAIM_REFUSED;
+    enum mesh_private_object_admission_reason refusal =
+        admission_window_refusal(offer, &current, now);
+    if (refusal != MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT)
+        return refusal;
+    if (claimed == MESH_CAPABILITY_CLAIM_RESUME &&
+        current.consumed_at == 0 &&
+        current.revocation_generation == grant->revocation_generation)
+        return MESH_PRIVATE_OBJECT_ADMISSION_RESUME;
+    struct db_mesh_pairing current_pairing;
+    if (db_mesh_pairing_find(ndb, grant->pairing_id, &current_pairing) &&
+        current_pairing.revoked_at != 0)
+        return MESH_PRIVATE_OBJECT_ADMISSION_REVOKED;
     return MESH_PRIVATE_OBJECT_ADMISSION_CLAIM_REFUSED;
 }
 
@@ -245,21 +288,26 @@ struct zcl_result mesh_private_object_admit_offer(
     if (admission_target_mismatch(offer, &grant, local_master_pubkey,
                                   local_noise_static))
         return admission_refuse(out, MESH_PRIVATE_OBJECT_ADMISSION_TARGET_MISMATCH);
-    if (admission_window_mismatch(offer, &grant, now_unix))
-        return admission_refuse(out, MESH_PRIVATE_OBJECT_ADMISSION_TIME_MISMATCH);
+    refusal = admission_window_refusal(offer, &grant, (int64_t)now_unix);
+    if (refusal != MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT)
+        return admission_refuse(out, refusal);
     if (admission_request_id_mismatch(offer, &grant))
         return admission_refuse(out, MESH_PRIVATE_OBJECT_ADMISSION_NONCE_MISMATCH);
-    if (mesh_private_object_offer_v1_root(offer, out->offer_root) !=
+    struct mesh_private_object_admission candidate = {
+        .pairing_revocation_generation = pairing.revocation_generation,
+        .grant_revocation_generation = grant.revocation_generation,
+    };
+    if (mesh_private_object_offer_v1_root(offer, candidate.offer_root) !=
         MESH_PRIVATE_OBJECT_PROTO_OK)
         return ZCL_ERR(-1, "private-object offer root failed after validation");
     if (mesh_private_object_offer_transfer_id_v1(
-            offer, out->transfer_id) != MESH_PRIVATE_OBJECT_PROTO_OK)
+            offer, candidate.transfer_id) != MESH_PRIVATE_OBJECT_PROTO_OK)
         return ZCL_ERR(-1, "private-object transfer id failed after validation");
-    out->pairing_revocation_generation = pairing.revocation_generation;
-    out->grant_revocation_generation = grant.revocation_generation;
-    enum mesh_capability_claim_result claimed = db_mesh_capability_grant_claim(
-        ndb, grant_id, out->transfer_id, pairing.revocation_generation,
-        grant.revocation_generation, (int64_t)now_unix);
-    out->reason = admission_claim_reason(claimed);
+    candidate.reason = admission_claim_reason(
+        ndb, offer, &grant, &candidate, (int64_t)now_unix);
+    if (candidate.reason != MESH_PRIVATE_OBJECT_ADMISSION_NEW &&
+        candidate.reason != MESH_PRIVATE_OBJECT_ADMISSION_RESUME)
+        return admission_refuse(out, candidate.reason);
+    *out = candidate;
     return ZCL_OK;
 }
