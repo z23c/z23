@@ -38,9 +38,14 @@ static enum zssh_error kex_policy_check(const struct zssh_kex_policy *pol)
     if (!pol || (pol->role != ZSSH_ROLE_CLIENT && pol->role != ZSSH_ROLE_SERVER))
         ZSSH_FAIL(ZSSH_E_INTERNAL, "bad kex policy");
     if (pol->allowed == 0 || (pol->allowed & ~known) != 0)
-        ZSSH_FAIL(ZSSH_E_CONFIG, "kex policy allowed set 0x%x invalid", pol->allowed);
+        ZSSH_FAIL(ZSSH_E_CONFIG,
+                  "SSH key-exchange selection 0x%x is invalid; select at least "
+                  "one supported key-exchange algorithm and no unknown options",
+                  pol->allowed);
     if (pol->require_pq && !(pol->allowed & ZSSH_KEX_MLKEM768X25519_SHA256))
-        ZSSH_FAIL(ZSSH_E_CONFIG, "require_pq without the hybrid");
+        ZSSH_FAIL(ZSSH_E_CONFIG,
+                  "Post-quantum SSH is required, but its key exchange is disabled; "
+                  "enable mlkem768x25519-sha256 in the allowed algorithms");
     return ZSSH_E_NONE;
 }
 

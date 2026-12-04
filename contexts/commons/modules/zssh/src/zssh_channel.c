@@ -277,7 +277,9 @@ enum zssh_error zssh_chan_client_open_failure(struct zssh_chan *c,
     if (recipient != 0 || c->state != ZSSH_CH_OPEN_SENT)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "unexpected OPEN_FAILURE");
     c->state = ZSSH_CH_CLOSED;
-    ZSSH_FAIL(ZSSH_E_CHANNEL_REFUSED, "peer refused channel open (reason %u)",
+    ZSSH_FAIL(ZSSH_E_CHANNEL_REFUSED,
+              "The SSH peer refused the tunnel (reason %u); check the "
+              "destination address, port and the peer's forwarding settings",
               (unsigned)reason);
 }
 

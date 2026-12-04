@@ -447,7 +447,9 @@ enum zssh_error zssh_auth_check_request(const struct zssh_auth_request *req,
     memory_cleanse(pk, sizeof pk);
     memory_cleanse(sd, sizeof sd);
     if (!ok)
-        ZSSH_FAIL(ZSSH_E_AUTH_REFUSED, "userauth request refused");
+        ZSSH_FAIL(ZSSH_E_AUTH_REFUSED,
+                  "SSH sign-in was refused; check the user name and that the "
+                  "client uses the key authorized on this server");
     return ZSSH_E_NONE;
 }
 
