@@ -193,7 +193,7 @@ static enum zcl_fleet_bundle_status zfb_write_out(
         return zfb_refuse(out,
                           platform_file_shape_read(path) != PLATFORM_FILE_SHAPE_MISSING
                               ? "OUT_EXISTS" : "OUT_UNWRITABLE",
-                          "the output file could not be created exclusively",
+                          "The output file could not be created without replacing an existing file. Choose an unused path in a writable directory, then retry.",
                           false, false);
     bool written = platform_private_file_write_at(&file, bytes, len, 0) &&
                    platform_private_file_flush(&file);

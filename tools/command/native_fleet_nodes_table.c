@@ -294,7 +294,7 @@ static bool nodes_within_budget(struct zcl_command_reply *reply)
     if (bytes + NODES_TABLE_ENVELOPE_RESERVE <= NODES_TABLE_ENVELOPE_BYTES)
         return true;
     nodes_fail(reply, "NODES_TABLE_BUDGET",
-               "the table does not fit the reply envelope");
+               "The node table is too large to return. Report this limit with the number of stored mesh pairings.");
     return false;
 }
 

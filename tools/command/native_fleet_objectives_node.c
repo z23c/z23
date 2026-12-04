@@ -169,7 +169,7 @@ static bool obj_node_brief(const struct zcl_objectives_options *options,
     free(own);
     if (!ok) {
         json_free(doc);
-        obj_node_reason(v, "the status brief is not a JSON object", "");
+        obj_node_reason(v, "The status brief is not a JSON object. If using a brief file, provide the complete JSON status response, then retry.", "");
     }
     return ok;
 }
