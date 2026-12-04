@@ -42,14 +42,14 @@ static bool tx_index_before_save(void *record, void *ctx)
     const struct db_tx_index *t = record;
     static const uint8_t zero[32] = {0};
     if (memcmp(t->txid, zero, 32) == 0) {
-        LOG_FAIL("tx_index", "before_save REJECTED: null txid");
+        LOG_FAIL("tx_index", "Cannot save this transaction: its identifier is all zeros. Provide a valid transaction ID.");
     }
     if (t->block_height < 0) {
-        LOG_FAIL("tx_index", "before_save REJECTED: negative height %d",
+        LOG_FAIL("tx_index", "Cannot save this transaction: its block height is %d. Use a height of zero or greater.",
                  t->block_height);
     }
     if (t->file_num < 0) {
-        LOG_FAIL("tx_index", "before_save REJECTED: negative file_num %d",
+        LOG_FAIL("tx_index", "Cannot save this transaction: its file number is %d. Use a file number of zero or greater.",
                  t->file_num);
     }
     return true;

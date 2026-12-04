@@ -50,12 +50,12 @@ static bool block_before_save(void *record, void *ctx)
     (void)ctx;
     const struct db_block *b = record;
     if (b->height < 0) {
-        LOG_FAIL("block", "before_save REJECTED: negative height %d", b->height);
+        LOG_FAIL("block", "Cannot save this block: its height is %d. Use a height of zero or greater.", b->height);
     }
     /* Check hash is not all zeros */
     static const uint8_t zero[32] = {0};
     if (memcmp(b->hash, zero, 32) == 0) {
-        LOG_FAIL("block", "before_save REJECTED: null hash");
+        LOG_FAIL("block", "Cannot save this block: its identifier is all zeros. Provide a valid block hash.");
     }
     return true;
 }
