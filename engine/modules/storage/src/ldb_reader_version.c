@@ -628,7 +628,8 @@ static bool collect_wal_numbers(const char *dir, const struct ldb_version *v,
 {
     DIR *d = opendir(dir);
     if (!d) {
-        *err = ldb_errf("ldb: cannot list %s", dir);
+        *err = ldb_errf("ldb: cannot list %s; check that the database directory "
+                        "exists and you have permission to read it", dir);
         return false;
     }
     size_t cap = 0;
@@ -646,7 +647,8 @@ static bool collect_wal_numbers(const char *dir, const struct ldb_version *v,
             if (!nl) {
                 free(*logs);
                 closedir(d);
-                *err = ldb_strdup("ldb: out of memory listing write-ahead logs");
+                *err = ldb_strdup("ldb: out of memory listing write-ahead logs; "
+                                 "close unused applications to free memory, then retry");
                 return false;
             }
             *logs = nl;

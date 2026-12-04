@@ -41,18 +41,24 @@ bool overlay_registry_add(struct overlay_registry *reg,
                           const struct overlay_descriptor *desc)
 {
     if (!reg || !desc)
-        LOG_FAIL("overlay", "overlay_registry_add: NULL reg/desc");
+        LOG_FAIL("overlay", "Could not register the app's data reader: "
+                 "its registration details are missing. Report this to the app developer.");
     if (!desc->apply)
-        LOG_FAIL("overlay", "overlay_registry_add: NULL apply callback");
+        LOG_FAIL("overlay", "Could not register the app's data reader: "
+                 "its update handler is missing. Report this to the app developer.");
     if (!desc->name || !desc->name[0])
-        LOG_FAIL("overlay", "overlay_registry_add: missing overlay name");
+        LOG_FAIL("overlay", "Could not register the app's data reader: "
+                 "its name is missing. Report this to the app developer.");
     if (!lokad_well_formed(desc->lokad))
-        LOG_FAIL("overlay", "overlay_registry_add: malformed lokad tag");
+        LOG_FAIL("overlay", "Could not register the app's data reader: "
+                 "its data identifier is invalid. Report this to the app developer.");
     if (reg->count >= OVERLAY_REGISTRY_MAX)
-        LOG_FAIL("overlay", "overlay_registry_add: registry full (%d)",
+        LOG_FAIL("overlay", "Could not register another app data reader: "
+                 "the limit of %d readers has been reached. Report this to the app developer.",
                  OVERLAY_REGISTRY_MAX);
     if (overlay_registry_find(reg, desc->lokad))
-        LOG_FAIL("overlay", "overlay_registry_add: duplicate lokad '%.4s'",
+        LOG_FAIL("overlay", "Could not register the app's data reader: "
+                 "data identifier '%.4s' is already in use. Report this to the app developer.",
                  desc->lokad);
 
     reg->entries[reg->count++] = *desc;

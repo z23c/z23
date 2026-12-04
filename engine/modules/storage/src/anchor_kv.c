@@ -142,7 +142,8 @@ bool anchor_kv_ensure_schema(sqlite3 *db)
         ") WITHOUT ROWID",
         NULL, NULL, &err);
     if (rc != SQLITE_OK) {
-        LOG_WARN(ANCHOR_SUBSYS, "ensure_schema failed: %s",
+        LOG_WARN(ANCHOR_SUBSYS, "Could not prepare the shielded history database. "
+                 "Check available disk space and data directory permissions: %s",
                  err ? err : sqlite3_errmsg(db));
         if (err) sqlite3_free(err);
         return false;
