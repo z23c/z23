@@ -452,6 +452,55 @@ static int dvi_mail_reset_checks(void)
     return failures;
 }
 
+/* S591 focused regression: also compiled by the lightweight standalone driver. */
+static bool dvi_null_inputs(sqlite3 *db)
+{
+    struct dev_index_search_result out;
+    char err[128];
+    if (dev_index_search(NULL, "x", NULL, 1, &out, err, sizeof(err)) ||
+        dev_index_search(db, "x", NULL, 1, NULL, err, sizeof(err)))
+        return false;
+    struct dev_index_source src = {.kind = DEV_INDEX_KIND_LOG_LINES};
+    struct dev_index_fields fields;
+    return !dev_index_parse_line(NULL, "x", &fields) &&
+        !dev_index_parse_line(&src, NULL, &fields) &&
+        !dev_index_parse_line(&src, "x", NULL) &&
+        dev_index_parse_line(&src, "normal log", &fields) &&
+        strcmp(fields.kind, "log") == 0;
+}
+
+static bool dvi_search_input_bounds(void)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return false;
+    }
+    struct dev_index_search_result out;
+    char err[128];
+    char query[1100];
+    memset(query, 'a', 1020);
+    query[1020] = '"';
+    query[1021] = '\0';
+    bool ok = !dev_index_search(db, query, NULL, 1, &out, err, sizeof(err)) &&
+        strcmp(err, "query exceeds encoded search limit") == 0;
+    memset(query, 'x', sizeof(query) - 1);
+    query[sizeof(query) - 1] = '\0';
+    ok &= !dev_index_search(db, query, NULL, 1, &out, err, sizeof(err)) &&
+        strcmp(err, "query exceeds encoded search limit") == 0;
+    memset(query, '"', 600);
+    query[600] = '\0';
+    ok &= !dev_index_search(db, query, NULL, 1, &out, err, sizeof(err)) &&
+        strcmp(err, "query exceeds encoded search limit") == 0;
+    for (size_t i = 0; i < sizeof(query) - 1; i++)
+        query[i] = i % 2 ? ' ' : 'x';
+    query[sizeof(query) - 1] = '\0';
+    ok &= !dev_index_search(db, query, NULL, 1, &out, err, sizeof(err)) &&
+        strcmp(err, "query exceeds encoded search limit") == 0;
+    ok &= dvi_null_inputs(db);
+    return sqlite3_close(db) == SQLITE_OK && ok;
+}
+
 int test_dev_index(void);
 int test_dev_index(void)
 {
@@ -508,6 +557,10 @@ int test_dev_index(void)
         "\"phase\":\"\"}\n"));
 
     char err[256];
+
+    TEST("index: NULL arguments and truncated search queries are refused") {
+        ASSERT(dvi_search_input_bounds());
+    }
 
     TEST("index: status on a never-ingested root reports no index, "
         "and creates nothing") {

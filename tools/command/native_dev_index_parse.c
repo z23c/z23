@@ -225,6 +225,8 @@ static bool dev_index_parse_log(const char *line, struct dev_index_fields *f)
 bool dev_index_parse_line(const struct dev_index_source *src,
                           const char *line, struct dev_index_fields *f)
 {
+    if (!src || !line || !f)
+        return false;
     memset(f, 0, sizeof(*f));
     switch (src->kind) {
     case DEV_INDEX_KIND_BOARD_ROWS:

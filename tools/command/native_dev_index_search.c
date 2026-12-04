@@ -18,14 +18,16 @@
  * string, doubling any embedded '"' the way FTS5's quoting requires.
  * Split out of dev_index_build_match_query so that function stays one
  * word-splitting loop plus one call. */
-static void dev_index_append_quoted_word(const char **p, char *out,
+static bool dev_index_append_quoted_word(const char **p, char *out,
                                          size_t *used, size_t out_cap)
 {
-    if (*used > 0 && *used + 1 < out_cap)
+    if (*used > 0)
         out[(*used)++] = ' ';
-    if (*used + 1 < out_cap)
-        out[(*used)++] = '"';
-    while (**p && **p != ' ' && **p != '\t' && *used + 2 < out_cap) {
+    out[(*used)++] = '"';
+    while (**p && **p != ' ' && **p != '\t') {
+        size_t width = **p == '"' ? 2u : 1u;
+        if (out_cap - *used < width + 2)
+            return false;
         if (**p == '"') {
             out[(*used)++] = '"';
             out[(*used)++] = '"';
@@ -34,8 +36,8 @@ static void dev_index_append_quoted_word(const char **p, char *out,
         }
         (*p)++;
     }
-    if (*used + 1 < out_cap)
-        out[(*used)++] = '"';
+    out[(*used)++] = '"';
+    return true;
 }
 
 /* FTS5's query syntax gives ':' a meaning (a column-name filter) our single-
@@ -48,7 +50,7 @@ static void dev_index_append_quoted_word(const char **p, char *out,
  * "kind:result" quoted matches the one kind:result term literally.
  * Multiple quoted words stay implicitly ANDed, FTS5's default between
  * adjacent terms. */
-static void dev_index_build_match_query(const char *query, char *out,
+static bool dev_index_build_match_query(const char *query, char *out,
                                         size_t out_cap)
 {
     size_t used = 0;
@@ -58,9 +60,13 @@ static void dev_index_build_match_query(const char *query, char *out,
             p++;
         if (!*p)
             break;
-        dev_index_append_quoted_word(&p, out, &used, out_cap);
+        if (!dev_index_append_quoted_word(&p, out, &used, out_cap))
+            return false;
     }
     out[used] = '\0';
+    while (*p == ' ' || *p == '\t')
+        p++;
+    return !*p;
 }
 
 static bool dev_index_prepare_search(sqlite3 *db, const char *match_query,
@@ -108,30 +114,30 @@ static void dev_index_fill_hit(sqlite3_stmt *st,
                   text ? (const char *)text : "");
 }
 
-bool dev_index_search(sqlite3 *db, const char *query,
-                      const char *source_id_filter, size_t limit,
-                      struct dev_index_search_result *out, char *err,
-                      size_t err_cap)
+/* Validate caller-owned arguments before touching the result buffer. */
+static bool dev_index_search_inputs(sqlite3 *db, const char *query,
+                                    struct dev_index_search_result *out,
+                                    char *err, size_t err_cap)
 {
+    if (!db || !out) {
+        if (err && err_cap)
+            (void)snprintf(err, err_cap, "database and result are required");
+        return false;
+    }
     memset(out, 0, sizeof(*out));
     if (!query || !query[0]) {
         if (err && err_cap)
             (void)snprintf(err, err_cap, "query must be non-empty");
         return false;
     }
-    if (limit == 0)
-        limit = DEV_INDEX_SEARCH_DEFAULT_LIMIT;
-    if (limit > DEV_INDEX_SEARCH_MAX_HITS)
-        limit = DEV_INDEX_SEARCH_MAX_HITS;
+    return true;
+}
 
-    char match_query[1024];
-    dev_index_build_match_query(query, match_query, sizeof(match_query));
-
-    sqlite3_stmt *st = NULL;
-    if (!dev_index_prepare_search(db, match_query, source_id_filter, limit,
-                                  &st, err, err_cap))
-        return false;
-
+/* Collect bounded hits and always release the prepared statement. */
+static bool dev_index_collect_hits(sqlite3 *db, sqlite3_stmt *st,
+                                   struct dev_index_search_result *out,
+                                   char *err, size_t err_cap)
+{
     int rc;
     while (out->count < DEV_INDEX_SEARCH_MAX_HITS &&
           (rc = sqlite3_step(st)) == SQLITE_ROW) // raw-sql-ok:index-store
@@ -142,4 +148,30 @@ bool dev_index_search(sqlite3 *db, const char *query,
                       sqlite3_errmsg(db));
     sqlite3_finalize(st);
     return ok;
+}
+
+bool dev_index_search(sqlite3 *db, const char *query,
+                      const char *source_id_filter, size_t limit,
+                      struct dev_index_search_result *out, char *err,
+                      size_t err_cap)
+{
+    if (!dev_index_search_inputs(db, query, out, err, err_cap))
+        return false;
+    if (limit == 0)
+        limit = DEV_INDEX_SEARCH_DEFAULT_LIMIT;
+    if (limit > DEV_INDEX_SEARCH_MAX_HITS)
+        limit = DEV_INDEX_SEARCH_MAX_HITS;
+
+    char match_query[1024];
+    if (!dev_index_build_match_query(query, match_query, sizeof(match_query))) {
+        if (err && err_cap)
+            (void)snprintf(err, err_cap, "query exceeds encoded search limit");
+        return false;
+    }
+
+    sqlite3_stmt *st = NULL;
+    if (!dev_index_prepare_search(db, match_query, source_id_filter, limit,
+                                  &st, err, err_cap))
+        return false;
+    return dev_index_collect_hits(db, st, out, err, err_cap);
 }
