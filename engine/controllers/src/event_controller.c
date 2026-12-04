@@ -57,7 +57,8 @@ static bool rpc_eventlog(const struct json_value *params, bool help,
     if (buf_size > 16 * 1024 * 1024) buf_size = 16 * 1024 * 1024;
     char *buf = zcl_malloc(buf_size, "eventlog json buf");
     if (!buf) {
-        json_set_str(result, "out of memory");
+        json_set_str(result,
+            "Not enough memory to read recent events. Retry with a smaller count.");
         return false;
     }
 
@@ -100,7 +101,8 @@ static bool rpc_getreorghistory(const struct json_value *params, bool help,
     size_t buf_size = (size_t)count * 256 + 256;
     char *buf = zcl_malloc(buf_size, "reorghistory json buf");
     if (!buf) {
-        json_set_str(result, "out of memory");
+        json_set_str(result,
+            "Not enough memory to read reorganization history. Retry with a smaller count.");
         return false;
     }
 

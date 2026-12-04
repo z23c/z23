@@ -308,7 +308,9 @@ void timeline_push_filters(struct json_value *out,
     json_push_kv_int(&filters, "returned_limit", f ? f->count : 0);
     timeline_push_optional_filter_fields(&filters, f);
     json_push_kv_str(&filters, "semantics",
-        "filters apply server-side over a bounded scan of the retained structured event ring; height/stage/condition/deploy/lane match typed event payload text");
+        "Filters search a limited number of recent events retained by the node. "
+        "Height, stage, condition, deploy, and lane match text in event details. "
+        "Increase scan_count to search more retained events; older events may no longer be available.");
     json_push_kv(out, "filters", &filters);
     json_free(&filters);
 }

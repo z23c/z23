@@ -116,9 +116,9 @@ static void timeline_push_log_references(struct json_value *out,
              "z23 getnodelog '%s'", pattern);
     timeline_push_str(&refs, cmd);
     timeline_push_str(&refs,
-        "z23 eventlog <scan_count> for the raw retained ring view");
+        "Run z23 eventlog <scan_count> to read recent retained events without timeline filters.");
     timeline_push_str(&refs,
-        "event seq cursors are in events[].seq and head_seq");
+        "Use events[].seq and head_seq to identify event sequence positions.");
     json_push_kv(out, "log_references", &refs);
     json_free(&refs);
 }
