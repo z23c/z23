@@ -52,7 +52,7 @@ static bool scan_first_missing_connected(struct node_db *canonical,
     if (!canonical || !canonical->open || !canonical->path[0] ||
         !height_out) {
         LOG_ERROR("projection_backfill",
-                  "hole scan refused: canonical database unavailable");
+                  "Cannot check for missing saved blocks: the node database is not available; check earlier database errors");
         return false;
     }
 
@@ -140,7 +140,7 @@ bool boot_projection_finalize_cursor(struct node_db *ndb,
     const struct block_index *slot = active_chain_at(chain, target);
     if (!slot || !slot->phashBlock) {
         LOG_ERROR("projection_backfill",
-                  "finalize cursor refused: no active slot at %d", target);
+                  "Cannot update saved sync progress: block %d is missing from the active chain; check earlier sync errors", target);
         return false;
     }
     int previous = node_db_sync_get_tip_height(ndb);
@@ -151,7 +151,7 @@ bool boot_projection_finalize_cursor(struct node_db *ndb,
                  previous, chain_tip, target, target + 1, chain_tip);
     if (!node_db_sync_set_tip(ndb, slot->phashBlock->data, target)) {
         LOG_ERROR("projection_backfill",
-                  "finalize cursor: set_tip failed at %d", target);
+                  "Could not save sync progress at block %d; check earlier database errors", target);
         return false;
     }
     if (cursor_out)

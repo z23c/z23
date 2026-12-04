@@ -45,20 +45,20 @@ static void verify_rom_hex32(char out[65], const uint8_t in[32])
 void boot_verify_rom(const char *datadir)
 {
     if (!datadir || !datadir[0]) {
-        fprintf(stderr, "FAIL: -verify-rom: empty datadir\n");
+        fprintf(stderr, "FAIL: -verify-rom: no data folder was provided; select one with -datadir=<path>\n");
         LOG_WARN(VERIFY_ROM_SUBSYS, "empty datadir");
         _exit(EXIT_FAILURE);
     }
     const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
     if (!cp) {
-        fprintf(stderr, "FAIL: -verify-rom: no compiled SHA3 UTXO checkpoint to "
-                        "verify against\n");
+        fprintf(stderr, "FAIL: -verify-rom: this build has no saved-balance checkpoint to "
+                        "compare against; use a build that includes one\n");
         LOG_WARN(VERIFY_ROM_SUBSYS, "no compiled checkpoint");
         _exit(EXIT_FAILURE);
     }
     sqlite3 *pdb = progress_store_db();
     if (!pdb) {
-        fprintf(stderr, "FAIL: -verify-rom: progress store not open\n");
+        fprintf(stderr, "FAIL: -verify-rom: the sync progress database is not open; check earlier startup errors\n");
         LOG_WARN(VERIFY_ROM_SUBSYS, "progress store not open");
         _exit(EXIT_FAILURE);
     }

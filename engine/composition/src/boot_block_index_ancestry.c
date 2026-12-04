@@ -426,7 +426,7 @@ int resolve_orphan_pprev_from_disk(struct main_state *ms,
     }
 
     if (read_errors > 0)
-        fprintf(stderr, "resolve_orphan_pprev: %d disk read errors\n",
+        fprintf(stderr, "Could not read saved block links: %d disk read errors; check that the saved block files are readable\n",
                 read_errors);
 
     /* Propagate heights from pprev chains.
@@ -451,7 +451,7 @@ int resolve_orphan_pprev_from_disk(struct main_state *ms,
         size_t stack_cap = 4096;
         struct block_index **stack = zcl_malloc(stack_cap * sizeof(*stack), "boot.index.orphan_stack");
         if (!stack) {
-            fprintf(stderr, "resolve_orphan_pprev: stack alloc failed\n");
+            fprintf(stderr, "Not enough memory to update saved block heights; close other applications and try again\n");
             goto skip_height;
         }
 
