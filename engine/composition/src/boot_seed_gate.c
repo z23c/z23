@@ -68,13 +68,12 @@ void boot_seed_refuse_shieldless_or_die(const char *path)
         return;
 
     fprintf(stderr,
-        "FATAL: -load-snapshot-at-own-height: %s is a v%u TRANSPARENT-ONLY seed "
-        "with no shielded history (anchors/nullifiers), but its height h=%lld is "
-        "past Sapling activation h=%lld. A mainnet node WILL wedge at the first "
-        "shielded tx above the seed (utxo_apply.anchor_backfill_gap + "
-        "nullifier_backfill_gap). REFUSING up front. Use the consensus-bundle "
-        "install (-install-consensus-bundle=<bundle>), which carries complete "
-        "shielded state, or a v2/v3 snapshot instead.\n",
+        "FATAL: -load-snapshot-at-own-height: %s is a v%u snapshot "
+        "missing shielded transaction history. Its block height %lld is "
+        "at or after the Sapling upgrade at block %lld, so this history is "
+        "required to continue syncing. Startup stopped to avoid getting stuck. "
+        "Use -install-consensus-bundle=<bundle> with complete shielded history, "
+        "or a v2/v3 snapshot instead.\n",
         path, ver, (long long)seed_h, (long long)sapling_activation);
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
         "load_snapshot_at_own_height shieldless_past_sapling version=%u "
@@ -115,8 +114,8 @@ bool boot_seed_oneshot_headers_preflight(const struct app_context *ctx,
             "header_tip=%lld", (long long)seed_h, (long long)hdr_tip);
         return false;
     }
-    fprintf(stderr, "[boot] -coldstart-seed-oneshot: headers prerequisite OK "
-            "(header tip h=%lld >= seed h=%lld) — proceeding to seed.\n",
+    fprintf(stderr, "[boot] -coldstart-seed-oneshot: required block headers are ready "
+            "(header height %lld >= snapshot height %lld) — loading the snapshot.\n",
             (long long)hdr_tip, (long long)seed_h);
     return true;
 }

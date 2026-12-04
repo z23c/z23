@@ -85,8 +85,8 @@ bool boot_node_db_migration_accept(struct node_db *ndb, int rc)
             "node.db requires a newer compatible binary; preserve the database files");
         boot_error_report(BOOT_ERROR_FATAL, "NODE_DB_SCHEMA_NEWER",
                           "db.open_migrate",
-                          "node.db requires a newer compatible binary; boot stopped. "
-                          "Preserve node.db and its WAL and use a compatible binary.",
+                          "Startup stopped: node.db was created by a newer version of Z23. "
+                          "Keep node.db and its companion files together and use a compatible newer version.",
                           NULL, 0, "rc=%d", rc);
         event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                     "node_db_schema_downgrade_refused rc=%d", rc);
@@ -97,8 +97,8 @@ bool boot_node_db_migration_accept(struct node_db *ndb, int rc)
     node_db_close(ndb);
     boot_error_report(BOOT_ERROR_FATAL, "NODE_DB_MIGRATION_FAILED",
                       "db.open_migrate",
-                      "node.db migration failed; boot stopped. "
-                      "Inspect the preceding database error before retrying.",
+                      "Startup stopped because Z23 could not update node.db. "
+                      "Check the database error above for details before trying again.",
                       NULL, 0, "rc=%d", rc);
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
                 "node_db_migration_failed rc=%d", rc);

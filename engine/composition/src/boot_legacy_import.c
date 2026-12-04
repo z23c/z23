@@ -69,16 +69,16 @@ bool boot_dispatch_blocks_table_hydrate(struct node_db *ndb, struct main_state *
     bool want = boot_need_blocks_table_hydrate(
         (int64_t)ms->map_block_index.size, blocks_rows);
     LOG_INFO("block_index",
-             "blocks-table hydrate dispatch: map_size=%zu "
+             "Checking saved block records: map_size=%zu "
              "blocks_table_rows=%lld -> %s",
              ms->map_block_index.size, (long long)blocks_rows,
-             want ? "bulk hydrate (deterministic)"
-                  : "skip (map already covers blocks table)");
+             want ? "loading saved records into memory"
+                  : "skipping saved-record loading");
     if (!want)
         return false;
     struct zcl_result hydrated = load_block_index_from_blocks_table(ndb, ms);
     if (!hydrated.ok)
-        LOG_WARN("block_index", "blocks-table hydrate refused: %s",
+        LOG_WARN("block_index", "Could not load saved block records. Details: %s",
                  hydrated.message);
     return hydrated.ok;
 }
