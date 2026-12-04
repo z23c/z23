@@ -21,7 +21,7 @@ struct zcl_result research_digest_read(unsigned char *raw, size_t raw_cap)
         return ZCL_ERR(-2, "Digest cap refused");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->genesis_wire || d->genesis_wire_len == 0)
-        return ZCL_ERR(-3, "Research digest missing");
+        return ZCL_ERR(-3, "Ironwood's starting block is unavailable, so its fingerprint cannot be read. Check that this build includes the Ironwood research profile.");
     sha256_init(&ctx);
     sha256_write(&ctx, (const unsigned char *)d->genesis_wire,
                  d->genesis_wire_len);

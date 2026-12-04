@@ -27,13 +27,13 @@ struct zcl_result research_blockhash_read(unsigned char *raw, size_t raw_cap)
         return ZCL_ERR(-2, "Blockhash cap refused");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->genesis_wire || d->genesis_wire_len <= BLOCK_HEADER_SIZE)
-        return ZCL_ERR(-3, "Research blockhash missing");
+        return ZCL_ERR(-3, "Ironwood's starting block is missing or incomplete. Check that this build includes the complete Ironwood research profile.");
     n = d->genesis_wire[BLOCK_HEADER_SIZE];
     if (n >= ONE_BYTE_COMPACT)
-        return ZCL_ERR(-4, "Solution length refused");
+        return ZCL_ERR(-4, "Ironwood's starting block uses a proof length this reader cannot handle. Check that your build and Ironwood research profile are compatible.");
     prefix = (size_t)BLOCK_HEADER_SIZE + 1u + n;
     if (prefix > d->genesis_wire_len)
-        return ZCL_ERR(-3, "Research blockhash missing");
+        return ZCL_ERR(-3, "Ironwood's starting block is missing or incomplete. Check that this build includes the complete Ironwood research profile.");
     hash256((const unsigned char *)d->genesis_wire, prefix, hash);
     memcpy(raw, hash, HASH_LEN);
     return ZCL_OK;

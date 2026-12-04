@@ -23,7 +23,7 @@ struct zcl_result research_magic_read(unsigned char *magic, size_t magic_cap)
         return ZCL_ERR(-2, "Magic cap refused");
     d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     if (!d || !d->chain)
-        return ZCL_ERR(-3, "Research magic missing");
+        return ZCL_ERR(-3, "Ironwood network settings are unavailable. Check that this build includes the Ironwood research profile.");
     sha3_256((const unsigned char *)magic_label, sizeof magic_label - 1,
              digest);
     memcpy(magic, digest, MESSAGE_START_SIZE);
