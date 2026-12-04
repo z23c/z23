@@ -16,7 +16,7 @@ static bool profile_validate(const struct device_profile_row *row, struct ar_err
     ar_errors_clear(errors);
     uint8_t bits = 0;
     for (size_t i = 0; i < 32; ++i) bits |= row->public_key[i];
-    validates_custom(errors, bits != 0, "identity", "must be nonzero");
+    validates_custom(errors, bits != 0, "identity", "is empty; set up a device identity before saving this profile");
     return !ar_errors_any(errors);
 }
 

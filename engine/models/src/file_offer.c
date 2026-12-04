@@ -59,23 +59,23 @@ bool db_file_offer_validate(const struct file_offer *offer,
         file_market_num_chunks_for_size(offer->size_bytes,
                                         &expected_chunks) &&
         expected_chunks == offer->num_chunks,
-        "num_chunks", "must exactly cover size_bytes");
+        "num_chunks", "does not match the file size; create the file offer again");
     if (offer->price_per_mb > 0) {
         validates_custom(errors,
             file_offer_auth_validate_at(
                 offer, (int64_t)platform_time_wall_time_t()) ==
                 FILE_OFFER_AUTH_OK &&
             file_offer_auth_verify_signature(offer) == FILE_OFFER_AUTH_OK,
-            "seller_signature", "must verify for the canonical paid offer");
+            "seller_signature", "could not be verified for this paid file offer; ask the seller for a new offer");
         uint8_t expected_id[32] = {0};
         validates_custom(errors,
             file_offer_auth_offer_id(offer, expected_id) ==
                 FILE_OFFER_AUTH_OK &&
             memcmp(expected_id, offer->offer_id, 32) == 0,
-            "offer_id", "must commit the complete signed offer wire");
+            "offer_id", "does not match the signed file offer; ask the seller for a new offer");
     } else {
         validates_custom(errors, offer->auth_version == 0,
-            "auth_version", "free legacy offers must be unsigned");
+            "auth_version", "is not supported for a free file offer; create the offer again without a signature");
     }
     validates_non_negative(errors, offer, last_seen);
     validates_range(errors, offer, ttl, 1, FILE_MARKET_MAX_TTL);

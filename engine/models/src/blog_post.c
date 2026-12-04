@@ -272,11 +272,11 @@ bool db_blog_post_validate(const struct db_blog_post *post,
     validates_custom(errors, znam_validate_name(post->blog_name),
                      "blog_name", "is not a valid ZNAM name");
     validates_custom(errors, db_blog_slug_valid(post->slug),
-                     "slug", "is not canonical");
+                     "slug", "is not a valid web address name; use lowercase letters, numbers, and hyphens; start and end with a letter or number");
     validates_custom(errors, db_blog_title_valid(post->title),
-                     "title", "is empty or contains control bytes");
+                     "title", "cannot be used; enter a shorter, nonempty title with valid text and no hidden formatting characters");
     validates_custom(errors, db_blog_body_valid(post->body),
-                     "body", "is empty or contains control bytes");
+                     "body", "cannot be used; enter shorter, nonempty text without hidden formatting characters; line breaks and tabs are allowed");
     validates_custom(errors, zcl_bytes_any_set(post->author_key_id, 20),
                      "author_key_id", "is empty");
     validates_custom(errors,
