@@ -125,11 +125,11 @@ static bool wire_send_bad_checksum(struct simnet_wire *wire, size_t peer_id)
 static bool wire_send_oversized(struct simnet_wire *wire, size_t peer_id)
 {
     if (!wire || peer_id >= wire->peer_count)
-        LOG_FAIL("simnet.wire.peer", "invalid oversized peer=%zu", peer_id);
+        LOG_FAIL("simnet.wire.peer", "Cannot send an oversized test message; select an existing simulation peer peer=%zu", peer_id);
     size_t total = MSG_HEADER_SIZE + 1u;
     uint8_t *frame = zcl_malloc(total, "simnet_wire_oversized_frame");
     if (!frame)
-        LOG_FAIL("simnet.wire.peer", "OOM oversized frame");
+        LOG_FAIL("simnet.wire.peer", "Not enough memory for an oversized test message; reduce simulation load and retry");
 
     struct msg_header hdr;
     msg_header_init_full(&hdr, wire->params->pchMessageStart, "ping",

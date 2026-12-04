@@ -22,12 +22,12 @@ bool simnet_trace_writer_open(struct simnet_trace_writer *w,
         return false;
     memset(w, 0, sizeof(*w));
     if (strlen(path) >= sizeof(w->path)) {
-        LOG_FAIL("simnet.trace", "trace path too long: %s", path);
+        LOG_FAIL("simnet.trace", "Trace file path is too long; choose a shorter path: %s", path);
     }
     snprintf(w->path, sizeof(w->path), "%s", path);
     w->fp = fopen(path, "ab");
     if (!w->fp) {
-        LOG_FAIL("simnet.trace", "failed to open trace file %s", path);
+        LOG_FAIL("simnet.trace", "Could not open trace file %s; check that its folder exists and is writable", path);
     }
     return true;
 }

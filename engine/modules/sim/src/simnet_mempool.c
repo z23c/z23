@@ -219,7 +219,7 @@ bool simnet_mempool_add(struct simnet *s, const struct transaction *tx,
 bool simnet_mempool_mint(struct simnet *s)
 {
     if (!s || !s->initialized)
-        LOG_FAIL("simnet.mempool", "uninitialized simnet");
+        LOG_FAIL("simnet.mempool", "Simulation is not ready; initialize it before creating a block");
 
     size_t n = s->mempool_count;
     bool ok = simnet_mint_txs(s, s->mempool_txs, n);
