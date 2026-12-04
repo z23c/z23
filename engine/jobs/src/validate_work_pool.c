@@ -67,7 +67,8 @@ bool vwp_pool_start(struct vwp_pool *pool, vwp_job_fn run_job, int n_threads)
         free(pool->threads);
         free(pool->thread_started);
         memset(pool, 0, sizeof(*pool));
-        LOG_FAIL("validate_pool", "[validate_pool] worker array alloc failed");
+        LOG_FAIL("validate_pool", "[validate_pool] not enough memory to allocate "
+                 "validation worker records; free memory before retrying.");
     }
     pthread_mutex_init(&pool->mu, NULL);
     pthread_cond_init(&pool->cv_take, NULL);
@@ -81,7 +82,9 @@ bool vwp_pool_start(struct vwp_pool *pool, vwp_job_fn run_job, int n_threads)
                                         &pool->threads[i]);
         if (rc != 0) {
             LOG_WARN("validate_pool",
-                     "[validate_pool] worker %d spawn failed: rc=%d", i, rc);
+                     "[validate_pool] could not start validation worker %d: "
+                     "rc=%d; check available memory and system thread limits "
+                     "before retrying.", i, rc);
             pthread_mutex_lock(&pool->mu);
             pool->stop = true;
             pthread_cond_broadcast(&pool->cv_take);

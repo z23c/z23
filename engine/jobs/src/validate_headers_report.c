@@ -90,7 +90,9 @@ bool validate_headers_stage_window_report(
              * in this bool function returned TRUE and skipped the
              * tx unlock below — a lock leak on every real DB error. */
             LOG_WARN("validate_headers",
-                     "window report count prepare failed: %s",
+                     "Could not prepare the header validation count report; "
+                     "check the database error below before requesting the "
+                     "report again: %s",
                      em ? em : "(null)");
         progress_store_tx_unlock();
         return false;
@@ -111,7 +113,9 @@ bool validate_headers_stage_window_report(
         if (validate_headers_report_err_is_real_db_error(em2))
             /* LOG_WARN, not LOG_ERR — see the count-prepare branch. */
             LOG_WARN("validate_headers",
-                     "window report fail prepare failed: %s",
+                     "Could not prepare the first failed header report; "
+                     "check the database error below before requesting the "
+                     "report again: %s",
                      em2 ? em2 : "(null)");
         progress_store_tx_unlock();
         return false;

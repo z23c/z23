@@ -135,8 +135,8 @@ bool rewind_to_nearest_self_verified_base(int32_t at_or_below,
     sqlite3 *db = progress_store_db();
     if (!db) {
         LOG_WARN("rewind_driver",
-                 "[rewind_driver] %s: progress db unavailable — cannot drive "
-                 "recovery", why);
+                 "[rewind_driver] %s: progress database is unavailable; recovery "
+                 "cannot start. Check earlier database errors before retrying.", why);
         return false;  // raw-return-ok:logged-above
     }
     /* ms is optional: stage_rederive_range re-creates created_outputs itself and
@@ -147,8 +147,9 @@ bool rewind_to_nearest_self_verified_base(int32_t at_or_below,
     int32_t served_floor = -1;
     if (!rewind_hstar_with_floor(db, &hstar, &served_floor)) {
         LOG_WARN("rewind_driver",
-                 "[rewind_driver] %s: H* recompute failed — cannot locate a "
-                 "re-derive window", why);
+                 "[rewind_driver] %s: could not determine the verified chain tip "
+                 "(H*); recovery cannot select a block range. Check earlier "
+                 "database and verification errors before retrying.", why);
         return false;  // raw-return-ok:logged-above
     }
     rewind_result_set_hstar(out, hstar);
@@ -201,8 +202,9 @@ bool rewind_to_nearest_self_verified_base(int32_t at_or_below,
     struct stage_rederive_range_result rr = {0};
     if (!stage_rederive_range(db, ms, (int)rederive_from, (int)hstar, &rr)) {
         LOG_WARN("rewind_driver",
-                 "[rewind_driver] %s: stage_rederive_range [%d,%d] hit a store "
-                 "error", why, (int)rederive_from, (int)hstar);
+                 "[rewind_driver] %s: could not rebuild blocks [%d,%d] because "
+                 "of a storage error. Check earlier database errors before "
+                 "retrying recovery.", why, (int)rederive_from, (int)hstar);
         return false;  // raw-return-ok:logged-above
     }
 
