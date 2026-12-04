@@ -68,9 +68,11 @@ struct zcl_result snapsync_stage_promote_active_internal(
 {
     if (!ndb || !svc || !local_root) {
         LOG_WARN(SNAPSYNC_SUBSYS,
-                 "activate: invalid args ndb=%p svc=%p root=%p",
+                 "Cannot activate snapshot: database, service or root input "
+                 "is missing; check the snapshot caller (ndb=%p svc=%p root=%p)",
                  (void *)ndb, (const void *)svc, (const void *)local_root);
-        return ZCL_ERR(-1, "activate: null args ndb=%p svc=%p root=%p",
+        return ZCL_ERR(-1, "Cannot activate snapshot: database, service or root input "
+                       "is missing; check the snapshot caller (ndb=%p svc=%p root=%p)",
                        (void *)ndb, (const void *)svc,
                        (const void *)local_root);
     }

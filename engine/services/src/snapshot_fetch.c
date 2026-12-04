@@ -63,15 +63,18 @@ struct zcl_result snapsync_discard_staging_txn_internal(struct node_db *ndb,
                                            const char *reason)
 {
     if (!ndb || !ndb->open)
-        return ZCL_ERR(-1, "discard_staging_txn: ndb null or not open");
+        return ZCL_ERR(-1, "Cannot clear staged snapshot data: the node database "
+                       "is not open; retry after database startup completes");
     DB_TXN_SCOPE(txn, ndb, label ? label : "snapsync.discard_staging");
     if (!txn)
-        return ZCL_ERR(-2, "discard_staging_txn: failed to open db_txn scope");
+        return ZCL_ERR(-2, "Cannot start a transaction to clear staged snapshot "
+                       "data; check database logs and available disk space before retrying");
     struct zcl_result r = snapsync_discard_staging_internal(ndb, reason);
     if (!r.ok)
         return r;
     if (!db_txn_commit(txn))
-        return ZCL_ERR(-3, "discard_staging_txn: db_txn_commit failed");
+        return ZCL_ERR(-3, "Could not commit staged snapshot cleanup; check "
+                       "database logs and available disk space before retrying");
     return ZCL_OK;
 }
 

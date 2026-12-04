@@ -50,7 +50,8 @@ struct zcl_result snapshot_manifest_parse(struct snapshot_manifest *out,
     if (!out) {
         if (result)
             *result = SNAPSHOT_MANIFEST_NULL_ARG;
-        return ZCL_ERR(-1, "snapshot_manifest_parse: null arg out=%p s=%p",
+        return ZCL_ERR(-1, "Cannot read snapshot details: output or input is missing; "
+                       "provide both before retrying (out=%p s=%p)",
                        (void *)out, (void *)s);
     }
 
@@ -68,7 +69,8 @@ struct zcl_result snapshot_manifest_parse(struct snapshot_manifest *out,
         if (result)
             *result = SNAPSHOT_MANIFEST_TRUNCATED;
         return ZCL_ERR(-2,
-                       "snapshot_manifest_parse: truncated manifest pos=%zu/%zu",
+                       "Snapshot details are incomplete; request a new offer "
+                       "from the peer (pos=%zu/%zu)",
                        s->read_pos, s->size);
     }
 
@@ -76,7 +78,8 @@ struct zcl_result snapshot_manifest_parse(struct snapshot_manifest *out,
         if (result)
             *result = SNAPSHOT_MANIFEST_TRAILING_BYTES;
         return ZCL_ERR(-3,
-                       "snapshot_manifest_parse: trailing bytes pos=%zu/%zu",
+                       "Snapshot details contain unexpected extra data; check "
+                       "peer version compatibility before retrying (pos=%zu/%zu)",
                        s->read_pos, s->size);
     }
     *out = decoded;
