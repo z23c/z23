@@ -52,7 +52,7 @@ static bool cr_board_inbox_failure(const char *key,
     const struct zcl_command_input_descriptor *d, char *why, size_t why_size)
 {
     if (why && why_size)
-        snprintf(why, why_size, "input key '%s' must be a whole number from %" PRId64 " to %" PRId64,
+        snprintf(why, why_size, "input key '%s' must be a whole number from %" PRId64 " to %" PRId64 "; choose a value in this range and try again",
                  key, d->minimum, d->maximum);
     return false;
 }

@@ -228,20 +228,20 @@ static bool snapshot_finalize(FILE *out, const char *tmp_path,
 
     if (fseek(out, 0, SEEK_SET) != 0 ||
         fwrite(header, 1, sizeof(header), out) != sizeof(header)) {
-        LOG_WARN("coins_kv", "snapshot_write: header rewrite failed");
+        LOG_WARN("coins_kv", "Could not finish the snapshot header; check free disk space and try saving again");
         fclose(out);
         unlink(tmp_path);
         return false;
     }
     if (fflush(out) != 0) {
-        LOG_WARN("coins_kv", "snapshot_write: fflush failed");
+        LOG_WARN("coins_kv", "Could not finish writing the snapshot; check free disk space and try saving again");
         fclose(out);
         unlink(tmp_path);
         return false;
     }
     fclose(out);
     if (rename(tmp_path, out_path) != 0) {
-        LOG_WARN("coins_kv", "snapshot_write: rename(%s -> %s) failed",
+        LOG_WARN("coins_kv", "Could not move the snapshot from %s to %s; check destination folder permissions and try saving again",
                  tmp_path, out_path);
         unlink(tmp_path);
         return false;

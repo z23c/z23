@@ -40,23 +40,23 @@ static bool replace_one_ready(const struct zcl_command_spec *spec,
 {
     if (command_registry_is_branch(spec)) {
         if (why && why_sz)
-            snprintf(why, why_sz, "leaf '%s' is a branch, not swappable",
+            snprintf(why, why_sz, "command '%s' is a menu (branch); choose a command within it to update",
                      path);
-        LOG_FAIL("kernel.command", "leaf '%s' is a branch, not swappable",
+        LOG_FAIL("kernel.command", "command '%s' is a menu (branch); choose a command within it to update",
                  path);
     }
     if (spec->availability != ZCL_COMMAND_READY) {
         if (why && why_sz)
-            snprintf(why, why_sz, "leaf '%s' is not READY", path);
-        LOG_FAIL("kernel.command", "leaf '%s' is not READY", path);
+            snprintf(why, why_sz, "command '%s' is not READY (available); choose an available command to update", path);
+        LOG_FAIL("kernel.command", "command '%s' is not READY (available); choose an available command to update", path);
     }
     if (spec->effect != ZCL_COMMAND_EFFECT_READ) {
         if (why && why_sz)
             snprintf(why, why_sz,
-                     "leaf '%s' is mutating/destructive (effect=%s)", path,
+                     "command '%s' can change data (mutating/destructive, effect=%s); only read-only commands can be updated", path,
                      zcl_command_effect_name(spec->effect));
         LOG_FAIL("kernel.command",
-                 "refusing mutating/destructive leaf '%s' (effect=%s)", path,
+                 "command '%s' can change data (mutating/destructive, effect=%s); only read-only commands can be updated", path,
                  zcl_command_effect_name(spec->effect));
     }
     return true;
@@ -69,8 +69,8 @@ static bool replace_one_unique(const struct zcl_command_handler_override *overri
     for (size_t j = 0; j < i; j++) {
         if (strcmp(overrides[j].path, path) == 0) {
             if (why && why_sz)
-                snprintf(why, why_sz, "duplicate override '%s'", path);
-            LOG_FAIL("kernel.command", "duplicate override '%s'", path);
+                snprintf(why, why_sz, "command '%s' is listed more than once; keep only one update for it", path);
+            LOG_FAIL("kernel.command", "command '%s' is listed more than once; keep only one update for it", path);
         }
     }
     return true;
