@@ -142,7 +142,7 @@ static void fo_err(char *err, size_t cap, size_t line_no, const char *msg)
 {
     if (!err || cap == 0)
         return;
-    (void)snprintf(err, cap, "rows.tsv:%zu: %s", line_no, msg);
+    (void)snprintf(err, cap, "rows.tsv:%zu: %s. Check this row against the ledger format in docs/agent/EXECUTOR_HEURISTICS.md.", line_no, msg);
 }
 
 bool fo_parse_line(const char *line, size_t line_no, struct fo_row *out,

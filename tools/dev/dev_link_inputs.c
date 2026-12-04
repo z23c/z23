@@ -204,8 +204,8 @@ static bool li_report(struct json_value *report, const char *source,
     return json_push_kv_str(report, "path", source) &&
         json_push_kv_str(report, "status", items->num_children ? "observed" : "unknown") &&
         json_push_kv_bool(report, "coverage_complete", false) &&
-        json_push_kv_str(report, "coverage", "last successful normal release/wiki/dev links only") &&
-        json_push_kv_str(report, "archive_extraction", "not measured; archive members are available inputs") &&
+        json_push_kv_str(report, "coverage", "Covers only the last successful normal release, wiki, and dev links; check current build evidence before relying on these observations.") &&
+        json_push_kv_str(report, "archive_extraction", "Archive members were available to the linker; this report does not measure which members it extracted.") &&
         json_push_kv_str(report, "current_configuration", "unknown") &&
         json_push_kv_str(report, "evidence_authority", "local_unsigned_build_observation") &&
         json_push_kv_int(report, "unreadable_or_absent_observations", (int64_t)unreadable) &&

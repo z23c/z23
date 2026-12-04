@@ -535,7 +535,7 @@ static bool wr_receipt_policy(const struct wr_plan *plan, bool passed,
         json_push_kv_str(receipt, "run", plan->run) &&
         json_push_kv_int(receipt, "participants", (int64_t)plan->count) &&
         json_push_kv_str(receipt, "artifact_observation", "owner-provenance-only; endpoint-artifact-not-probed") &&
-        json_push_kv_str(receipt, "scope", "two superseding revisions; no CAS/fork/lifecycle qualification") &&
+        json_push_kv_str(receipt, "scope", "Checks two successive revisions, with the second replacing the first. Compare-and-swap, forks, and lifecycle behavior still need qualification; complete the owner's lifecycle acceptance before claiming full qualification.") &&
         json_push_kv_str(receipt, "reason", passed ? "owner-lifecycle-acceptance-required" :
             (why && *why ? *why : "failed"));
 }
