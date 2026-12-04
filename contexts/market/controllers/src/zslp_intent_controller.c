@@ -244,9 +244,9 @@ static struct zcl_result ztic_runtime(struct zslp_intent_runtime *out,
 {
     struct wallet_rpc_context *ctx = wallet_rpc_context_current();
     if (!out || !vault_intent_context_ready(ctx, result))
-        return ZCL_ERR(-1, "ZSLP custody context is not ready");
+        return ZCL_ERR(-1, "Your wallet is not ready for this token transaction. Check your wallet status and try again when it is ready.");
     struct block_index *tip = active_chain_tip(&ctx->main_state->chain_active);
-    if (!tip) return ZCL_ERR(-2, "ZSLP active tip is unavailable");
+    if (!tip) return ZCL_ERR(-2, "The node has no current chain state for this token transaction. Check its sync status and try again when the chain is available.");
     memset(out, 0, sizeof(*out));
     out->node_db = ctx->node_db;
     out->read_money = ztic_money; out->money_ctx = ctx;

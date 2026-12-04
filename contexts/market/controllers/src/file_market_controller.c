@@ -588,7 +588,7 @@ static bool rpc_zmarket_purchase_plan(const struct json_value *params,
     struct market_purchase_request request = {0};
     if (!market_purchase_plan_args_ok(in, &args, &request))
         return market_purchase_refuse(result,
-            ZCL_ERR(-1, "complete exact purchase-plan input is required"));
+            ZCL_ERR(-1, "To prepare your purchase, provide wallet_scope, offer_id, source_address, chunk_start, chunks_paid, and idempotency_key. Check each value and try again."));
     market_purchase_plan_args_fill(&args, &request);
     struct market_purchase_runtime runtime;
     struct zcl_result ready = market_purchase_runtime(&runtime, true);
@@ -613,7 +613,7 @@ static bool rpc_zmarket_purchase_commit(const struct json_value *params,
     uint8_t plan_id[32];
     if (!scope || !zcl_hex_decode(plan, plan_id, 32))
         return market_purchase_refuse(result,
-            ZCL_ERR(-1, "wallet_scope and exact plan_id are required"));
+            ZCL_ERR(-1, "To confirm your purchase, provide wallet_scope and the 64-character hexadecimal plan_id from your purchase preview."));
     struct market_purchase_runtime runtime;
     struct zcl_result ready = market_purchase_runtime(&runtime, true);
     if (!ready.ok) return market_purchase_refuse(result, ready);
@@ -637,7 +637,7 @@ static bool rpc_zmarket_purchase_status(const struct json_value *params,
     uint8_t plan_id[32];
     if (!zcl_hex_decode(plan, plan_id, 32))
         return market_purchase_refuse(result,
-            ZCL_ERR(-1, "exact plan_id is required"));
+            ZCL_ERR(-1, "To check your purchase, provide the 64-character hexadecimal plan_id from your purchase preview."));
     struct market_purchase_runtime runtime;
     struct zcl_result ready = market_purchase_runtime(&runtime, false);
     if (!ready.ok) return market_purchase_refuse(result, ready);

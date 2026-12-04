@@ -27,10 +27,10 @@ const char *yardsale_error_string(int error)
     switch ((enum yardsale_error)error) {
     case YARDSALE_OK: return "ok";
     case YARDSALE_ERR_NULL: return "null argument";
-    case YARDSALE_ERR_AD_UNKNOWN: return "no remembered sign with that root";
-    case YARDSALE_ERR_NOT_CONFIGURED: return "yardsale port not configured";
-    case YARDSALE_ERR_PENDING_FULL: return "pending-buy table full";
-    case YARDSALE_ERR_NO_PENDING: return "no pending buy for that sign";
+    case YARDSALE_ERR_AD_UNKNOWN: return "This listing is not available on this node. Refresh the listings and choose an available offer.";
+    case YARDSALE_ERR_NOT_CONFIGURED: return "Yardsale is not ready on this node. Check the node's Yardsale setup before trying again.";
+    case YARDSALE_ERR_PENDING_FULL: return "This node has reached its limit for pending purchases. Wait for an existing purchase to finish before trying again.";
+    case YARDSALE_ERR_NO_PENDING: return "There is no pending purchase for this listing. Check your purchase status before starting a new purchase.";
     case YARDSALE_ERR_KEY_COUNT: return "one privkey per buyer input required";
     case YARDSALE_ERR_CEREMONY_BASE: break; /* handled above */
     }
