@@ -379,6 +379,109 @@ static int fws_plan_cases(void)
     return failures;
 }
 
+/* FWS_ENTRY with its one rule and its `updated` replaced. */
+static bool fws_entry_variant(char *body, size_t cap, const char *rule,
+                              const char *updated)
+{
+    int n = snprintf(body, cap,
+        "{\"schema\":\"zcl.fleet_wiki_entry.v1\",\"topic\":\"scoped-topic\","
+        "\"summary\":\"A lesson only the fleet may read.\","
+        "\"lessons\":[{\"rule\":\"%s\",\"why\":\"It names a host.\","
+        "\"evidence\":\"docs/agent/WIKI.md\"}],"
+        "\"applies_to\":[\"fleet\"],\"updated\":\"%s\"}", rule, updated);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int fws_malformed_cases(struct node_db *db)
+{
+    int failures = 0;
+    struct zcl_command_reply bad;
+    struct fleet_board_status before, after;
+    TEST("wiki scope: a malformed slug or scope is refused by name and stores nothing") {
+        /* A hyphen on an edge, a capital, a separator or dot (path
+         * traversal included), a space or control byte, a non-ASCII
+         * letter. */
+        static const char *const slugs[] = {
+            "-lead", "trail-", "Upper", "with space", "a/b", "..",
+            "../escape", "line\nbreak", "caf\xC3\xA9"};
+        /* Case, surrounding blanks, a path form, a control byte inside the
+         * word, `legacy`, and a numeric form: only the two words public and
+         * fleet name a scope, and each is matched exactly. */
+        static const char *const scopes[] = {
+            "PUBLIC", "Fleet", "fleet ", " fleets", "public/", "../fleet",
+            "fle\tet", "legacy", "2"};
+        ASSERT(db_fleet_board_status(db, 0, &before));
+        /* An empty slug is refused by the leaf before any RPC is made. */
+        ASSERT(fws_write("", NULL, "body", NULL, NULL, &bad));
+        ASSERT_EQ(bad.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(bad.error.code, "MISSING_ARGS");
+        zcl_command_reply_free(&bad);
+        for (size_t i = 0; i < sizeof(slugs) / sizeof(slugs[0]); i++) {
+            ASSERT(fws_write(slugs[i], NULL, "body", NULL, NULL, &bad));
+            ASSERT_EQ(bad.status, ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(bad.error.code, "BOARD_REFUSED");
+            ASSERT_STR_EQ(bad.error.message,
+                          "slug is not [a-z0-9-] within 64 bytes");
+            zcl_command_reply_free(&bad);
+        }
+        for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); i++) {
+            ASSERT(fws_write("scoped-well", scopes[i], "body", NULL, NULL, &bad));
+            ASSERT_EQ(bad.status, ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(bad.error.code, "BAD_SCOPE");
+            ASSERT_STR_EQ(bad.error.message, "scope must be public or fleet");
+            zcl_command_reply_free(&bad);
+        }
+        ASSERT(db_fleet_board_status(db, 0, &after));
+        ASSERT_EQ(after.posts, before.posts);
+        ASSERT(!fws_list_has(NULL, "scoped-well"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fws_entry_refusals(struct node_db *db)
+{
+    int failures = 0;
+    struct zcl_command_reply reply;
+    struct fleet_board_status before, after;
+    TEST("wiki scope: an entry with a control character or an unreal date is refused as BAD_ENTRY in either scope and stores nothing") {
+        /* \302\233 is U+009B (CSI) as raw bytes. */
+        static const char *const rule_bad = "\302\23331m Never run lint.";
+        static const char *const date_bad = "2026-02-30T09:00:00Z";
+        char body[512];
+        ASSERT(db_fleet_board_status(db, 0, &before));
+        /* The same entry unbroken is accepted in the fleet scope; each
+         * refusal below differs from it by one field. */
+        ASSERT(fws_entry_variant(body, sizeof(body), "Keep it in the fleet.",
+                                 "2026-11-03T09:00:00Z"));
+        ASSERT(fws_write("scoped-entry", "fleet", body, NULL, "entry", &reply));
+        ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_PASSED);
+        zcl_command_reply_free(&reply);
+        ASSERT(fws_entry_variant(body, sizeof(body), rule_bad,
+                                 "2026-11-03T09:00:00Z"));
+        ASSERT(fws_write("scoped-entry", NULL, body, NULL, "entry", &reply));
+        ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(reply.error.code, "BAD_ENTRY");
+        ASSERT_STR_EQ(reply.error.message,
+                      "lesson rule must be 1..200 printable bytes");
+        zcl_command_reply_free(&reply);
+        ASSERT(fws_entry_variant(body, sizeof(body), "Keep it in the fleet.",
+                                 date_bad));
+        ASSERT(fws_write("scoped-entry", "fleet", body, NULL, "entry", &reply));
+        ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(reply.error.code, "BAD_ENTRY");
+        ASSERT_STR_EQ(reply.error.message,
+                      "updated must be ISO-8601 UTC, YYYY-MM-DDTHH:MM:SSZ");
+        zcl_command_reply_free(&reply);
+        ASSERT(db_fleet_board_status(db, 0, &after));
+        ASSERT_EQ(after.posts, before.posts + 1);
+        ASSERT(!fws_list_has(NULL, "scoped-entry"));
+        ASSERT(fws_list_has("fleet", "scoped-entry"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_fleet_wiki_scope(void)
 {
     int failures = 0;
@@ -400,7 +503,8 @@ int test_fleet_wiki_scope(void)
         fws_table = &table;
         node_rpc_client_set_test_hook(fws_rpc);
         failures += fws_scope_cases(&db) + fws_hidden_cases(&db) +
-                    fws_cross_cases() + fws_write_op_cases(&db) + fws_plan_cases();
+                    fws_cross_cases() + fws_write_op_cases(&db) + fws_plan_cases() +
+                    fws_malformed_cases(&db) + fws_entry_refusals(&db);
     } else {
         TEST("wiki scope: the in-memory store opens") { ASSERT(opened); PASS(); }
         _test_next:;

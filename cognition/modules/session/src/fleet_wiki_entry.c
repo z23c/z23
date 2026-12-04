@@ -17,7 +17,22 @@ static bool entry_fail(const char **why_out, const char *why)
     return false;
 }
 
-/* A string value of min_len..max_len bytes with no control bytes. */
+/* No control character in s[0..n): not C0 (U+0000..U+001F), DEL (U+007F),
+ * nor a C1 control (U+0080..U+009F, the two-byte sequence C2 80..9F). `s`
+ * is well-formed UTF-8 here, so C2 is a lead byte and never a lone tail. */
+static bool entry_printable(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7fu)
+            return false;
+        if (c == 0xC2u && i + 1 < n && (unsigned char)s[i + 1] <= 0x9Fu)
+            return false;
+    }
+    return true;
+}
+
+/* A string value of min_len..max_len bytes with no control character. */
 static bool entry_text_ok(const struct json_value *v, size_t min_len,
                           size_t max_len)
 {
@@ -26,11 +41,7 @@ static bool entry_text_ok(const struct json_value *v, size_t min_len,
     size_t n = strlen(v->val.s);
     if (n < min_len || n > max_len || !zutf8_validate_n(v->val.s, n))
         return false;
-    for (size_t i = 0; i < n; i++)
-        if ((unsigned char)v->val.s[i] < 0x20u ||
-            (unsigned char)v->val.s[i] == 0x7fu)
-            return false;
-    return true;
+    return entry_printable(v->val.s, n);
 }
 
 static bool entry_keys_in(const struct json_value *obj,
@@ -45,7 +56,32 @@ static bool entry_keys_in(const struct json_value *obj,
     return present == obj->num_children;
 }
 
-/* YYYY-MM-DDTHH:MM:SSZ with in-range fields. */
+static unsigned entry_digits2(const char *s)
+{
+    return (unsigned)(s[0] - '0') * 10u + (unsigned)(s[1] - '0');
+}
+
+/* s is "dddd-dd-ddTdd:dd:ddZ" with a digit at every d: a real calendar
+ * day, and a time of day inside it. A day past its month's length names
+ * no date, and a reader would only shift it into the next month. */
+static bool entry_calendar_ok(const char *s)
+{
+    static const unsigned char length[12] = {31, 28, 31, 30, 31, 30,
+                                             31, 31, 30, 31, 30, 31};
+    unsigned year = entry_digits2(s) * 100u + entry_digits2(s + 2);
+    unsigned month = entry_digits2(s + 5), day = entry_digits2(s + 8);
+    if (month < 1u || month > 12u || day < 1u)
+        return false;
+    /* The Gregorian rule: 2000 and 2024 are leap years, 1900 and 2100 are
+     * not. */
+    bool leap = month == 2u && year % 4u == 0u &&
+                (year % 100u != 0u || year % 400u == 0u);
+    unsigned last = length[month - 1u] + (leap ? 1u : 0u);
+    return day <= last && entry_digits2(s + 11) <= 23u &&
+           entry_digits2(s + 14) <= 59u && entry_digits2(s + 17) <= 59u;
+}
+
+/* YYYY-MM-DDTHH:MM:SSZ naming a real UTC calendar day. */
 static bool entry_updated_ok(const struct json_value *v)
 {
     static const char shape[] = "dddd-dd-ddTdd:dd:ddZ";
@@ -57,13 +93,7 @@ static bool entry_updated_ok(const struct json_value *v)
         if (digit ? !isdigit((unsigned char)s[i]) : s[i] != shape[i])
             return false;
     }
-    int month = (s[5] - '0') * 10 + (s[6] - '0');
-    int day = (s[8] - '0') * 10 + (s[9] - '0');
-    int hour = (s[11] - '0') * 10 + (s[12] - '0');
-    int minute = (s[14] - '0') * 10 + (s[15] - '0');
-    int second = (s[17] - '0') * 10 + (s[18] - '0');
-    return month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
-           hour <= 23 && minute <= 59 && second <= 59;
+    return entry_calendar_ok(s);
 }
 
 static const char *entry_lesson_violation(const struct json_value *lesson)

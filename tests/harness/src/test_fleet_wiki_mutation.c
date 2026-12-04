@@ -1163,8 +1163,352 @@ static int fwm_atfile_cli(void)
     return failures;
 }
 
+/* ── Entry invariants: a real date, printable text, a protected review ──
+ *
+ * The store decides what a wiki row is by parsing its body with the same
+ * functions: a body read as a review is lineage evidence that quota pressure
+ * may never replace, and an entry's `updated` feeds a reader's age and
+ * staleness. What these functions admit is therefore a storage decision. */
+
+/* A valid entry whose `updated` is the 20 bytes `updated`. */
+static bool fwm_entry_dated(const char *updated, struct json_value *entry,
+                            const char **why)
+{
+    static const char head[] =
+        "{\"schema\":\"zcl.fleet_wiki_entry.v1\",\"topic\":\"dated-lesson\","
+        "\"summary\":\"A dated lesson.\",\"lessons\":[{\"rule\":\"Date the "
+        "lesson.\",\"why\":\"\",\"evidence\":\"\"}],\"applies_to\":[],"
+        "\"updated\":\"";
+    char text[sizeof(head) + 22];
+    memcpy(text, head, sizeof(head) - 1);
+    memcpy(text + sizeof(head) - 1, updated, 20);
+    text[sizeof(head) + 19] = '"';
+    text[sizeof(head) + 20] = '}';
+    text[sizeof(head) + 21] = '\0';
+    return fleet_wiki_entry_parse(text, sizeof(text) - 1, entry, why);
+}
+
+static int fwm_entry_calendar(void)
+{
+    int failures = 0;
+    TEST("wiki entry: updated must name a real UTC calendar day") {
+        static const char *const real[] = {
+            "2024-02-29T00:00:00Z", "2000-02-29T23:59:59Z",
+            "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z",
+            "2026-04-30T12:30:30Z"};
+        /* Fields each in range that name no day of the calendar: Feb 30,
+         * the 31st of a 30-day month, Feb 29 outside a leap year (1900 and
+         * 2100 are divisible by 100 but not 400). A reader would otherwise
+         * take Feb 30 as Mar 2 without a word. */
+        static const char *const unreal[] = {
+            "2026-02-29T00:00:00Z", "1900-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z", "2026-02-30T00:00:00Z",
+            "2026-04-31T00:00:00Z", "2026-06-31T00:00:00Z",
+            "2026-09-31T00:00:00Z", "2026-11-31T00:00:00Z",
+            "2026-12-32T00:00:00Z", "2026-00-15T00:00:00Z",
+            "2026-13-01T00:00:00Z", "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z", "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z"};
+        struct json_value entry;
+        const char *why = NULL;
+        for (size_t i = 0; i < sizeof(real) / sizeof(real[0]); i++) {
+            why = NULL;
+            ASSERT(fwm_entry_dated(real[i], &entry, &why));
+            json_free(&entry);
+        }
+        for (size_t i = 0; i < sizeof(unreal) / sizeof(unreal[0]); i++) {
+            why = NULL;
+            ASSERT(!fwm_entry_dated(unreal[i], &entry, &why));
+            ASSERT_STR_EQ(why,
+                "updated must be ISO-8601 UTC, YYYY-MM-DDTHH:MM:SSZ");
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* A valid entry whose summary, one lesson rule and one applies_to label are
+ * the given JSON string sources (each well under 200 bytes). */
+static bool fwm_entry_text(const char *summary, const char *rule,
+                           const char *applies, struct json_value *entry,
+                           const char **why)
+{
+    char text[1024];
+    int n = snprintf(text, sizeof(text),
+        "{\"schema\":\"zcl.fleet_wiki_entry.v1\",\"topic\":\"printable\","
+        "\"summary\":\"%s\",\"lessons\":[{\"rule\":\"%s\",\"why\":\"\","
+        "\"evidence\":\"\"}],\"applies_to\":[\"%s\"],"
+        "\"updated\":\"2026-12-03T00:00:00Z\"}", summary, rule, applies);
+    return n > 0 && (size_t)n < sizeof(text) &&
+        fleet_wiki_entry_parse(text, (size_t)n, entry, why);
+}
+
+struct fwm_text_refusal {
+    const char *summary, *rule, *applies;
+    const char *why;
+};
+
+static int fwm_entry_controls(void)
+{
+    int failures = 0;
+    TEST("wiki entry: no field carries a control character; C0, DEL and C1 are refused while printable text of any script is kept") {
+        /* Octal escapes end after three digits, so a hex-digit letter may
+         * follow one; a hex escape would swallow it. \302\233 is U+009B. */
+        static const char *const kept[] = {
+            "plain ascii", "caf\xC3\xA9 au lait", "\342\200\224dash",
+            "\xF0\x9F\x93\x9A shelf", "a\342\200\203b", "\xC2\xA0nbsp"};
+        /* C1 controls U+0080..U+009F: PAD, NEL, CSI and APC, as raw bytes
+         * and once by JSON escape. A raw C0 byte is not JSON at all, so
+         * C0 arrives escaped; U+00A0 is the first Latin-1 code point that
+         * is not a control. */
+        static const struct fwm_text_refusal refused[] = {
+            {"\302\23331m", "r", "docs",
+             "summary must be 1..200 printable bytes"},
+            {"\\u009B31m", "r", "docs",
+             "summary must be 1..200 printable bytes"},
+            {"\xC2\x80", "r", "docs", "summary must be 1..200 printable bytes"},
+            {"\xC2\x85", "r", "docs", "summary must be 1..200 printable bytes"},
+            {"\xC2\x9F", "r", "docs", "summary must be 1..200 printable bytes"},
+            {"\\u001B[31m", "r", "docs",
+             "summary must be 1..200 printable bytes"},
+            {"x\x7F", "r", "docs", "summary must be 1..200 printable bytes"},
+            {"s", "\302\233", "docs",
+             "lesson rule must be 1..200 printable bytes"},
+            {"s", "r", "\302\233",
+             "applies_to must be at most 16 strings of 1..64 bytes"},
+        };
+        struct json_value entry;
+        const char *why = NULL;
+        for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+            why = NULL;
+            ASSERT(fwm_entry_text(kept[i], kept[i], kept[i], &entry, &why));
+            json_free(&entry);
+        }
+        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            why = NULL;
+            ASSERT(!fwm_entry_text(refused[i].summary, refused[i].rule,
+                                   refused[i].applies, &entry, &why));
+            ASSERT_STR_EQ(why, refused[i].why);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* A comment review of the id 0x11 repeated, with `rationale` (JSON source
+ * of at most 120 bytes, so the body cannot reach the end of its buffer). */
+static enum fleet_wiki_review_status fwm_review_saying(const char *rationale,
+    struct json_value *out, const char **why)
+{
+    char body[288];
+    int n = snprintf(body, sizeof(body),
+        "{\"schema\":\"zcl.fleet_wiki_review.v1\","
+        "\"target\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"verdict\":\"comment\",\"rationale\":\"%s\"}", rationale);
+    if (n <= 0 || (size_t)n >= sizeof(body))
+        return FLEET_WIKI_REVIEW_INVALID;
+    return fleet_wiki_review_parse(body, (size_t)n, out, why);
+}
+
+static int fwm_review_text(void)
+{
+    int failures = 0;
+    TEST("wiki review: a rationale is printable text, and the reserved schema is never read as an inert body") {
+        static const char *const kept[] = {"Checked these bytes.",
+            "caf\xC3\xA9 \xE2\x80\x94 reviewed", "ok \xC2\xA0"};
+        /* \302\233 is U+009B (CSI) as raw bytes; \\u009B is the same code
+         * point by JSON escape. */
+        static const char *const refused[] = {"\302\23331m red", "\xC2\x80",
+            "\xC2\x9F", "\\u009B31m", "\\u001B[31m", "x\\u007F"};
+        /* Each parses as JSON and names the reserved schema, yet breaks
+         * one rule. The store reads NOT_REVIEW as a plain, replaceable
+         * page: these must be INVALID, never NOT_REVIEW. */
+        static const char *const typed[] = {
+            "{\"schema\":\"zcl.fleet_wiki_review.v1\"}",
+            "{\"schema\":\"zcl.fleet_wiki_review.v1\",\"target\":"
+            "\"0000000000000000000000000000000000000000000000000000000000000000\","
+            "\"verdict\":\"approve\",\"rationale\":\"x\"}",
+            "{\"schema\":\"zcl.fleet_wiki_review.v1\",\"target\":"
+            "\"1111111111111111111111111111111111111111111111111111111111111111\","
+            "\"verdict\":\"approve \",\"rationale\":\"x\"}",
+            "{\"schema\":\"zcl.fleet_wiki_review.v1\",\"target\":"
+            "\"1111111111111111111111111111111111111111111111111111111111111111\","
+            "\"verdict\":\"approve\",\"rationale\":\"x\",\"rationale\":\"y\"}",
+            "{\"schema\":\"zcl.fleet_wiki_review.v1\",\"target\":"
+            "\"1111111111111111111111111111111111111111111111111111111111111111\","
+            "\"verdict\":\"approve\",\"rating\":6,\"rationale\":\"x\"}"};
+        struct json_value review;
+        const char *why = NULL;
+        for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+            why = NULL;
+            ASSERT_EQ(fwm_review_saying(kept[i], &review, &why),
+                      FLEET_WIKI_REVIEW_VALID);
+            json_free(&review);
+        }
+        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            why = NULL;
+            ASSERT_EQ(fwm_review_saying(refused[i], &review, &why),
+                      FLEET_WIKI_REVIEW_INVALID);
+            ASSERT_STR_EQ(why,
+                "review rationale must be 1..1000 printable UTF-8 bytes");
+        }
+        for (size_t i = 0; i < sizeof(typed) / sizeof(typed[0]); i++) {
+            why = NULL;
+            ASSERT_EQ(fleet_wiki_review_parse(typed[i], strlen(typed[i]),
+                      &review, &why), FLEET_WIKI_REVIEW_INVALID);
+            ASSERT(why != NULL);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* ── Time: a revision is durable history, its timestamp is bounded ────── */
+
+/* fwm_post addressed to `slug`. The slug is signed, so the post is signed
+ * again with the same author key (fwm_review_resign derives it as fwm_post
+ * does). A slug that does not fit is not written truncated. */
+static bool fwm_post_at(struct fleet_board_post *post, unsigned author,
+    const char *marker, const char *slug, const char *body, int64_t now,
+    const uint8_t *parent)
+{
+    if (!fwm_post(post, author, marker, body, now, parent))
+        return false;
+    int n = snprintf(post->slug, sizeof(post->slug), "%s", slug);
+    if (n < 0 || (size_t)n >= sizeof(post->slug))
+        return false;
+    return fwm_review_resign(post, author);
+}
+
+static int fwm_revision_lifetime(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("wiki mutation: a revision never expires: decades past its ttl it survives reclaim, stays readable and takes a successor") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct fleet_board_post page, next;
+        struct db_fleet_board_post out;
+        enum fleet_board_result refusal = FLEET_BOARD_OK;
+        int64_t removed = -1, checked = 0;
+        /* Signed in 1970 with one minute of ttl. Reclaim and the successor
+         * below come 31.7 years later (FWM_NOW is still January 1970). */
+        const int64_t later = FWM_NOW + INT64_C(1000000000);
+        ASSERT(fwm_post_at(&page, 19, "lifetime-first", "lifetime-page",
+                           "durable body", 1000, NULL));
+        ASSERT_EQ(fwm_write(&db, &page, NULL, &out), FLEET_WIKI_WRITE_OK);
+        ASSERT_EQ(out.expires_at, 1060);
+        ASSERT(out.expires_at < later - INT64_C(315360000));
+        ASSERT_EQ(db_fleet_board_reclaim_expired(&db, later, &removed),
+                  FLEET_BOARD_RECLAIM_DONE);
+        ASSERT_EQ(removed, 0);
+        ASSERT(db_fleet_board_have(&db, page.id));
+        ASSERT(db_fleet_board_wiki_read(&db, "lifetime-page", &out));
+        ASSERT(memcmp(out.post.id, page.id, 32) == 0);
+        /* A successor signed decades later still finds and names it. */
+        ASSERT(fwm_post_at(&next, 19, "lifetime-second", "lifetime-page",
+                           "durable body v2", later, page.id));
+        ASSERT_EQ(db_fleet_board_wiki_write(&db, &next, page.id, later, &out,
+                  &refusal), FLEET_WIKI_WRITE_OK);
+        ASSERT_EQ(refusal, FLEET_BOARD_OK);
+        ASSERT(db_fleet_board_chain_verify(&db, &checked));
+        ASSERT_EQ(checked, 2);
+        ASSERT(db_fleet_board_have(&db, page.id));
+        PASS();
+    } _test_next:;
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int fwm_time_refusals(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("wiki mutation: a revision past the skew ceiling or beyond the signed clock is refused unstored; the ceiling itself is admitted") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        struct fleet_board_post edge, late, beyond;
+        struct db_fleet_board_post out;
+        enum fleet_board_result refusal = FLEET_BOARD_OK;
+        struct fleet_board_status status;
+        int64_t high = fleet_board_arrival_checkpoint();
+        /* Exactly FLEET_BOARD_FUTURE_SKEW_MAX ahead of now is the edge. */
+        ASSERT(fwm_post_at(&edge, 19, "time-edge", "time-edge", "edge",
+                           FWM_NOW + FLEET_BOARD_FUTURE_SKEW_MAX, NULL));
+        ASSERT_EQ(db_fleet_board_wiki_write(&db, &edge, NULL, FWM_NOW, &out,
+                  &refusal), FLEET_WIKI_WRITE_OK);
+        ASSERT_EQ(refusal, FLEET_BOARD_OK);
+        ASSERT_EQ(out.arrival, high + 1);
+        /* One second further is a future revision. */
+        ASSERT(fwm_post_at(&late, 19, "time-late", "time-late", "late",
+                           FWM_NOW + FLEET_BOARD_FUTURE_SKEW_MAX + 1, NULL));
+        refusal = FLEET_BOARD_OK;
+        ASSERT_EQ(db_fleet_board_wiki_write(&db, &late, NULL, FWM_NOW, &out,
+                  &refusal), FLEET_WIKI_WRITE_REFUSED);
+        ASSERT_EQ(refusal, FLEET_BOARD_ERR_FUTURE);
+        /* Above INT64_MAX the unsigned signed field reads negative as the
+         * Unix seconds the store keeps. */
+        ASSERT(fwm_post_at(&beyond, 19, "time-beyond", "time-beyond", "beyond",
+                           FWM_NOW, NULL));
+        beyond.created_at = (uint64_t)INT64_MAX + 1u;
+        ASSERT(fwm_review_resign(&beyond, 19));
+        refusal = FLEET_BOARD_OK;
+        ASSERT_EQ(fleet_board_post_verify(&beyond), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_wiki_write(&db, &beyond, NULL, FWM_NOW, &out,
+                  &refusal), FLEET_WIKI_WRITE_REFUSED);
+        ASSERT_EQ(refusal, FLEET_BOARD_ERR_FUTURE);
+        ASSERT_EQ(fleet_board_arrival_checkpoint(), high + 1);
+        ASSERT(db_fleet_board_status(&db, FWM_NOW, &status));
+        ASSERT_EQ(status.posts, 1);
+        PASS();
+    } _test_next:;
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int fwm_time_edges(void)
+{
+    int failures = 0;
+    TEST("wiki mutation: the codec's own clock edges: an expired post dies at exactly created_at + ttl, a wiki revision never does, and ttl is 1..30 days") {
+        struct fleet_board_post post;
+        ASSERT(fwm_post(&post, 19, "time-probe", "probe", FWM_NOW, NULL));
+        /* now is a real clock, so now + skew cannot overflow; the stamp
+         * moves. An ordinary post: live until the second its ttl ends. */
+        post.created_at = 1000;
+        post.ttl = 60;
+        post.kind = FLEET_BOARD_KIND_NOTE;
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1059), FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1060), FLEET_BOARD_ERR_EXPIRED);
+        /* A revision is never expired: this one is read in 2100. */
+        post.kind = FLEET_BOARD_KIND_WIKI;
+        ASSERT_EQ(fleet_board_post_check_time(&post, INT64_C(4102444800)),
+                  FLEET_BOARD_OK);
+        /* Future only past the skew edge: now + 300 is still admitted. */
+        post.created_at = 1000 + FLEET_BOARD_FUTURE_SKEW_MAX;
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1000), FLEET_BOARD_OK);
+        post.created_at = 1001 + FLEET_BOARD_FUTURE_SKEW_MAX;
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1000),
+                  FLEET_BOARD_ERR_FUTURE);
+        /* ttl: zero is refused, the 30-day ceiling admitted, one more not. */
+        post.created_at = 1000;
+        post.ttl = 0;
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1000), FLEET_BOARD_ERR_TTL);
+        post.ttl = FLEET_BOARD_TTL_MAX;
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1000), FLEET_BOARD_OK);
+        post.ttl = FLEET_BOARD_TTL_MAX + 1;
+        ASSERT_EQ(fleet_board_post_check_time(&post, 1000), FLEET_BOARD_ERR_TTL);
+        /* The largest stamp the field holds is still future to any clock. */
+        post.ttl = 60;
+        post.created_at = (uint64_t)INT64_MAX;
+        ASSERT_EQ(fleet_board_post_check_time(&post, FWM_NOW),
+                  FLEET_BOARD_ERR_FUTURE);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_fleet_wiki_mutation(void)
 {
     return fwm_scope_head() + fwm_plan_confirm() + fwm_atfile_cli() +fwm_review_native_faults() + fwm_review_rpc() + fwm_review_parser() + fwm_review_queries() + fwm_review_quota() + fwm_review_boundaries() + fwm_review_peer_order() + fwm_review_admission() + fwm_review_missing() + fwm_replay_cas() + fwm_race_case() + fwm_storage_cases() +
-        fwm_sequence_overflow() + fwm_eviction_case() + fwm_head_step_case();
+        fwm_sequence_overflow() + fwm_eviction_case() + fwm_head_step_case() +
+        fwm_entry_calendar() + fwm_entry_controls() + fwm_review_text() +
+        fwm_revision_lifetime() + fwm_time_refusals() + fwm_time_edges();
 }
