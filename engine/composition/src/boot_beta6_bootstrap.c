@@ -190,7 +190,9 @@ static void start_side_listener(struct boot_svc_ctx *svc)
     char ip[64] = { 0 };
     uint16_t port = 0;
     if (!parse_listen(listen, ip, sizeof(ip), &port)) {
-        LOG_WARN("beta6boot", "-beta6-bootstrap-listen must be <ip>:<port>, got '%s'",
+        LOG_WARN("beta6boot", "Cannot start the beta6 download listener: "
+                 "-beta6-bootstrap-listen needs an IPv4 address and port "
+                 "(for example, 127.0.0.1:18036), got '%s'. Check this setting",
                  listen);
         return;
     }
@@ -198,7 +200,8 @@ static void start_side_listener(struct boot_svc_ctx *svc)
         beta6_bs_listen_start(ip, port, svc->params->pchMessageStart,
                               svc->params->strNetworkID, svc->app_ctx->params_dir);
     if (!started.ok)
-        LOG_WARN("beta6boot", "beta6 bootstrap listener did not start: %s",
+        LOG_WARN("beta6boot", "The beta6 download listener could not start: %s. "
+                 "Check -beta6-bootstrap-listen and whether its port is in use",
                  started.message);
 }
 

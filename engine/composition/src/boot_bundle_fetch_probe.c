@@ -122,7 +122,8 @@ static bool bbf_manifest_jobs_init(
             for (size_t k = 0; k < i; k++)
                 free(jobs[k].digests);
             LOG_WARN("boot_bundle_fetch",
-                     "manifest probe: OOM allocating digest tables");
+                     "Not enough memory to check download details. Close "
+                     "other applications to free memory, then try again");
             return false;
         }
         jobs[i].peer = &peers[i];

@@ -56,17 +56,17 @@ void bbf_reseed_landed(const char *datadir, const struct rom_fetch_manifest *m)
             rom_seed_register(datadir, reseed_name, m->whole_sha3, NULL);
         if (rrc == ROM_REG_OK)
             LOG_INFO(BBF_SUBSYS,
-                     "reseed: registered fetched bundle '%s' with rom_seed — "
-                     "this node now serves it to the swarm", reseed_name);
+                     "Downloaded bundle '%s' is ready to share with other "
+                     "nodes", reseed_name);
         else
             LOG_WARN(BBF_SUBSYS,
-                     "reseed: could not register fetched bundle '%s' (rc=%d) "
-                     "— not served; the next rom_seed scan re-checks it",
+                     "Downloaded bundle '%s' is not being shared (rc=%d). "
+                     "The next automatic file scan will check it again",
                      reseed_name, (int)rrc);
     } else {
         LOG_WARN(BBF_SUBSYS,
-                 "reseed: bundle relative name overflow — the next rom_seed "
-                 "scan will pick it up");
+                 "The downloaded bundle's file name is too long to register "
+                 "for sharing here. The next automatic file scan will find it");
     }
 }
 
