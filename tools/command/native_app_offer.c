@@ -184,14 +184,14 @@ bool zcl_app_offer_exact(const char *id, struct zcl_app_offer_row *row,
         zcl_command_reply_init(why, "zcl.app_offer.inner.v1");
         zcl_command_reply_fail(why, ZCL_COMMAND_STATUS_FAILED,
             ZCL_COMMAND_EXIT_INTERNAL, "ALLOC", "prepare", false, false,
-            "board show input", ZCL_APP_OFFER_BOARD_SHOW);
+            "Could not prepare the app offer lookup. Try again.", ZCL_APP_OFFER_BOARD_SHOW);
         return false;
     }
     if (!ok) return false;
     if (!zcl_app_offer_from_post(&why->data, row) || strcmp(row->post_id, id)) {
         zcl_command_reply_fail(why, ZCL_COMMAND_STATUS_FAILED,
             ZCL_COMMAND_EXIT_FAILED, "OFFER_INVALID", "execute", false, false,
-            "exact offer is invalid, expired or has a different id", ZCL_APP_OFFER_BOARD_SHOW);
+            "This app offer is invalid, expired or does not match the selected offer. Refresh the app list and choose an offer again.", ZCL_APP_OFFER_BOARD_SHOW);
         return false;
     }
     return true;

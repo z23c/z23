@@ -258,11 +258,11 @@ static bool ahf_host(struct an_scratch *scratch, const struct ahf_identity *iden
         .publisher = identity->publisher, .carrier_sha256 = sha, .carrier_size = size,
         .network = zcl_native_command_network(), .duration_ms = 86400000u};
     struct app_host_owner *owner = app_host_owner_start(&args);
-    if (!owner) { ahf_failure(reply, "HOST_UNAVAILABLE", "Cannot start sharing.", scratch->path, identity, true); return false; }
+    if (!owner) { ahf_failure(reply, "HOST_UNAVAILABLE", "Could not start sharing. Open My Apps and try Share a link again.", scratch->path, identity, true); return false; }
     char why[256]; bool shown = app_host_view_run(owner, presenter, ctx, why, sizeof(why));
     app_host_owner_stop(owner);
     if (!app_host_owner_join(owner, result)) {
-        *retain = true; ahf_failure(reply, "HOST_CLEANUP_UNKNOWN", "Sharing stopped could not be confirmed.", NULL, identity, true);
+        *retain = true; ahf_failure(reply, "HOST_CLEANUP_UNKNOWN", "Could not confirm that sharing has stopped. The link may still be available.", NULL, identity, true);
         ahf_cleanup_unconfirmed(reply, scratch->path); return false;
     }
     app_host_owner_free(owner);

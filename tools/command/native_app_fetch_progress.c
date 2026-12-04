@@ -30,7 +30,7 @@ static void afp_update(void *context, const struct zcl_present_window_event_v1 *
     *allow_close = atomic_load_explicit(&p->done, memory_order_acquire);
     if (close_requested && !p->closed) {
         p->closed = true;
-        (void)snprintf(p->view.model.summary, sizeof(p->view.model.summary), "Waiting for the current download to finish before closing. No Receive will start.");
+        (void)snprintf(p->view.model.summary, sizeof(p->view.model.summary), "Waiting for the current download to finish before closing. The app will not be received.");
         p->view.page.pixels = p->waiting.pixels;
         *redraw = !*allow_close;
     }
@@ -43,7 +43,7 @@ static bool afp_prepare(struct afp *p)
     (void)snprintf(m->title, sizeof(m->title), "Downloading original app files");
     (void)snprintf(m->summary, sizeof(m->summary), "Downloading and checking the selected app. Closing waits for the download to finish.");
     if (!app_confirm_prepare(&p->view, why, sizeof(why))) return false;
-    (void)snprintf(m->summary, sizeof(m->summary), "Waiting for the current download to finish before closing. No Receive will start.");
+    (void)snprintf(m->summary, sizeof(m->summary), "Waiting for the current download to finish before closing. The app will not be received.");
     if (!zcl_present_model_render_page_v1(m, 0, &p->waiting, why, sizeof(why))) return false;
     (void)snprintf(m->summary, sizeof(m->summary), "Downloading and checking the selected app. Closing waits for the download to finish.");
     p->view.page = (struct zcl_present_window_v1){.struct_size = sizeof(p->view.page),
