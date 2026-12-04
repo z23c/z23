@@ -106,7 +106,8 @@ static const char *mv_dir(const struct zcl_command_request *request,
     const char *dir = json_get_str(json_get(request->input, "dir"));
     if (!dir || !dir[0]) {
         mv_fail(reply, ZCL_COMMAND_EXIT_INVALID, "MISSING_DIR",
-                "dir is required: the broker directory to read", "dir");
+                "Choose the folder where your agent broker saved its records; "
+                "pass that folder as dir.", "dir");
         return NULL;
     }
     return dir;

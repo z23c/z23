@@ -68,7 +68,8 @@ static struct zcl_result verify_mission_bytes(
   uint8_t *wire = NULL, derived[32];
   size_t wire_len = 0;
   if (vcs_object_load_raw(workspace, root, &wire, &wire_len) != 0)
-    return ZCL_ERR(-1, "space-scout-mission-read-failed");
+    return ZCL_ERR(-1, "space-scout-mission-read-failed: Could not read the saved "
+                       "scout mission. Check that the workspace folder is accessible, then try again.");
   struct vcs_space_scout_mission_v1 decoded;
   enum vcs_space_scout_result parsed = vcs_space_scout_mission_decode(
       &decoded, wire, wire_len);

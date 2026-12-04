@@ -438,8 +438,9 @@ static size_t ms_handle_commons(const char *workspace, uint8_t *resp,
         vcs_zcode_commons_projection_build(workspace);
     if (!projection)
         return ms_simple_error("500 Internal Server Error",
-                               "commons projection unavailable",
-                               "the read-only CAS projection rebuild failed",
+                               "Commons could not be loaded",
+                               "We could not read the saved Commons records. "
+                               "Check that the workspace folder is accessible, then reload this page.",
                                resp, max);
     size_t n = metaverse_view_commons(projection, resp, max);
     vcs_zcode_commons_projection_free(projection);
