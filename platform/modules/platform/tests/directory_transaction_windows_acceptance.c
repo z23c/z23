@@ -2,9 +2,49 @@
  * Purpose: Verify retained private-directory transactions on Windows. */
 #include "platform/directory_transaction.h"
 #include "platform/private_directory.h"
+#include "platform/private_file.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+static bool invalid_destination_case(const char *path, size_t resolved_cap,
+                                      size_t parent_cap)
+{
+    char resolved[8] = "saved", parent[8] = "saved";
+    errno = 0;
+    if (platform_private_destination_resolve(path, resolved, resolved_cap,
+                                              parent, parent_cap)) return false;
+#if defined(_WIN32)
+    if (GetLastError() != ERROR_INVALID_PARAMETER) return false;
+#else
+    if (errno != EINVAL) return false;
+#endif
+    return !strcmp(resolved, "saved") && !strcmp(parent, "saved");
+}
+
+static bool invalid_arguments(void)
+{
+    return invalid_destination_case(NULL, 8, 8) &&
+           invalid_destination_case("", 8, 8) &&
+           invalid_destination_case("leaf", 0, 8) &&
+           invalid_destination_case("leaf", 8, 0);
+}
+
+static bool null_outputs(void)
+{
+    char buffer[8] = "saved";
+    errno = 0;
+    if (platform_private_destination_resolve("leaf", NULL, 8, buffer, 8))
+        return false;
+    if (errno != EINVAL || strcmp(buffer, "saved")) return false;
+    errno = 0;
+    return !platform_private_destination_resolve("leaf", buffer, 8, NULL, 8) &&
+           errno == EINVAL && !strcmp(buffer, "saved");
+}
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -897,6 +937,7 @@ static bool fixture_path_pins(struct directory_fixture *f)
 
 int main(int argc, char **argv)
 {
+    if (!invalid_arguments() || !null_outputs()) return fail("invalid arguments");
     if (argc == 3 && strcmp(argv[1], "--lock-child") == 0)
         return lock_contender_exit_code(argv[2]);
     struct directory_fixture storage = { 0 };
@@ -958,5 +999,80 @@ cleanup:
     return fixture_cleanup(f, result);
 }
 #else
-int main(void) { return 77; }
+#include <stdlib.h>
+#include <unistd.h>
+
+static bool native_io_bounds(void)
+{
+    struct platform_directory_child child;
+    platform_directory_child_init(&child);
+    char byte = 'x';
+    errno = 0;
+    if (platform_directory_child_read(NULL, &byte, 1, 0) != -1 || errno != EINVAL)
+        return false;
+    errno = 0;
+    if (platform_directory_child_write(&child, NULL, 1, 0) || errno != EINVAL)
+        return false;
+    errno = 0;
+    if (platform_directory_child_read(&child, &byte, 1, UINT64_MAX) != -1 || errno != EINVAL)
+        return false;
+    errno = 0;
+    return !platform_directory_child_truncate(NULL, 0) && errno == EINVAL;
+}
+
+static bool native_retained_io(struct platform_directory_transaction *dir,
+                               struct platform_directory_child *child)
+{
+    char byte = 0;
+    return platform_directory_child_create(dir, "leaf", child) &&
+        platform_directory_child_write(child, "x", 1, 0) &&
+        platform_directory_child_read(child, &byte, 1, 0) == 1 && byte == 'x' &&
+        platform_directory_child_truncate(child, 0) &&
+        platform_directory_child_flush(child) && platform_directory_transaction_flush(dir);
+}
+
+static bool native_round_trip(void)
+{
+    const char *temporary = getenv("TMPDIR");
+    if (!temporary || !temporary[0]) temporary = ".";
+    char root[4096];
+    int n = snprintf(root, sizeof(root), "%s/z23-s412-XXXXXX", temporary);
+    if (n < 0 || (size_t)n >= sizeof(root) || !mkdtemp(root)) return false;
+    struct platform_directory_transaction dir;
+    struct platform_directory_child child;
+    platform_directory_transaction_init(&dir);
+    platform_directory_child_init(&child);
+    bool ok = platform_directory_transaction_open(&dir, root) &&
+              native_retained_io(&dir, &child);
+    platform_directory_child_close(&child);
+    if (!platform_directory_child_unlink(&dir, "leaf", true)) ok = false;
+    platform_directory_transaction_close(&dir);
+    if (rmdir(root)) ok = false;
+    return ok;
+}
+
+static bool native_destination_capacity(void)
+{
+    char parent[4096], resolved[4096];
+    if (!platform_private_destination_resolve("leaf", resolved, sizeof(resolved),
+                                              parent, sizeof(parent))) return false;
+    size_t length = strlen(resolved);
+    if (!platform_private_destination_resolve("leaf", resolved, length + 1,
+                                              parent, sizeof(parent))) return false;
+    if (platform_private_destination_resolve("leaf", resolved, length,
+                                             parent, sizeof(parent))) return false;
+    if (resolved[length - 1] != '\0') return false;
+    errno = 0;
+    return !platform_directory_transaction_open(NULL, "leaf") && errno == EINVAL;
+}
+
+int main(void)
+{
+    int failures = !invalid_arguments() + !null_outputs();
+    failures += !native_io_bounds();
+    failures += !native_round_trip();
+    failures += !native_destination_capacity();
+    printf("directory_transaction/private_destination: %d failures\n", failures);
+    return failures != 0;
+}
 #endif

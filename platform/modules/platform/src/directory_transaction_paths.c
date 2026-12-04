@@ -13,8 +13,9 @@
 bool platform_directory_transaction_parent(
     const char *path, struct platform_directory_transaction *parent,
     char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u]) {
-    if (!parent || !leaf) {
+    if (!parent || !leaf || !path || !path[0]) {
         errno = EINVAL;
+        SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
     char resolved[4096], directory[4096];
@@ -115,22 +116,36 @@ int platform_directory_transaction_read_fd(const char *path, bool private_owner_
     return fd;
 }
 
+static bool atomic_write_arguments(const char *path, const void *data, size_t size) {
+    if (!path || !path[0] || (!data && size)) {
+        errno = EINVAL;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    return true;
+}
+
+static bool atomic_temporary_leaf(const char *leaf, char *temporary, size_t capacity) {
+    int count = snprintf(temporary, capacity, "%s.tmp.%lu", leaf,
+                         (unsigned long)GetCurrentProcessId());
+    if (count < 0 || (size_t)count >= capacity) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return true;
+}
+
 bool platform_directory_transaction_write_atomic(const char *path, const void *data,
                                                  size_t size) {
+    if (!atomic_write_arguments(path, data, size)) return false;
     struct platform_directory_transaction parent;
     struct platform_directory_child child;
     platform_directory_transaction_init(&parent);
     platform_directory_child_init(&child);
     char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u];
     char temporary[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u];
-    bool ok = platform_directory_transaction_parent(path, &parent, leaf);
-    int count = ok ? snprintf(temporary, sizeof(temporary), "%s.tmp.%lu", leaf,
-                              (unsigned long)GetCurrentProcessId())
-                   : -1;
-    if (ok && (count <= 0 || (size_t)count >= sizeof(temporary))) {
-        errno = ENAMETOOLONG;
-        ok = false;
-    }
+    bool ok = platform_directory_transaction_parent(path, &parent, leaf) &&
+              atomic_temporary_leaf(leaf, temporary, sizeof(temporary));
     if (ok) {
         enum platform_directory_result opened = platform_directory_child_open_result(
             &parent, temporary, true, false, &child, NULL);

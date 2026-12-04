@@ -6,6 +6,10 @@
 #include "base/safe_alloc.h"
 
 #include <stdint.h>
+#include <errno.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,8 +87,13 @@ bool platform_private_destination_resolve(
     size_t parent_size)
 {
     if (!platform_private_destination_arguments_valid(
-            path, resolved, resolved_size, parent, parent_size))
+            path, resolved, resolved_size, parent, parent_size)) {
+        errno = EINVAL;
+#if defined(_WIN32)
+        SetLastError(ERROR_INVALID_PARAMETER);
+#endif
         return false;
+    }
     if (platform_private_path_resolve(path, resolved, resolved_size, parent,
                                       parent_size))
         return true;

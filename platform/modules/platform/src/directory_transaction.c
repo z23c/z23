@@ -67,6 +67,11 @@ static bool valid_leaf(const char *leaf)
 
 static int name_compare(const void *a, const void *b)
 { return strcmp(*(char *const *)a, *(char *const *)b); }
+static bool invalid_io_arguments(void) { errno = EINVAL;
+#if defined(_WIN32)
+    SetLastError(ERROR_INVALID_PARAMETER);
+#endif
+    return false; }
 
 #ifdef ZCL_TESTING
 static thread_local size_t directory_sort_calls;
@@ -377,8 +382,11 @@ bool platform_directory_transaction_open(struct platform_directory_transaction *
                                          const char *path)
 {
     uintptr_t handle = 0;
-    if (!d ||
-        !platform_private_directory_open_validated_traverse(path, &handle))
+    if (!d || !path || !path[0]) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if (!platform_private_directory_open_validated_traverse(path, &handle))
         return false;
     d->native = handle;
     return true;
@@ -672,8 +680,7 @@ static enum platform_directory_result directory_child_move_between_platform(
     /* From this instruction onward the old name is no longer authoritative,
      * even if a later flush/revalidation fails. Preserve that fact for callers
      * so an ordinary false result can never trigger cleanup of the old leaf. */
-    (void)snprintf(source->leaf, sizeof(source->leaf), "%s",
-                   destination_leaf);
+    memmove(source->leaf, destination_leaf, strlen(destination_leaf) + 1u);
 
     if (!move_publication_durable(source_dir, destination_dir, destination_leaf,
                                   &before))
@@ -858,11 +865,11 @@ static int dd(const struct platform_directory_transaction *d) { return (int)d->n
 static int ff(const struct platform_directory_child *f) { return (int)f->native; }
 bool platform_directory_transaction_open(struct platform_directory_transaction *d,
                                          const char *path)
-{ uintptr_t h; if (!d || !platform_private_directory_open_validated_traverse(path, &h)) return false; d->native = h; return true; }
+{ uintptr_t h; if (!d || !path || !path[0]) { errno = EINVAL; return false; } if (!platform_private_directory_open_validated_traverse(path, &h)) return false; d->native = h; return true; }
 void platform_directory_transaction_close(struct platform_directory_transaction *d)
 { if (d && d->native != UINTPTR_MAX) { close(dd(d)); d->native = UINTPTR_MAX; } }
 bool platform_directory_transaction_flush(struct platform_directory_transaction *d)
-{ return d && fsync(dd(d)) == 0; }
+{ if (!d) { errno = EINVAL; return false; } int rc; do { rc = fsync(dd(d)); } while (rc < 0 && errno == EINTR); return rc == 0; }
 static bool errno_open_refused(int error)
 {
     return error == EACCES || error == EPERM || error == ELOOP;
@@ -963,10 +970,12 @@ bool platform_directory_child_info(struct platform_directory_child *f,
     };
     return true;
 }
-int64_t platform_directory_child_read(struct platform_directory_child *f,void*d,size_t s,uint64_t o){ssize_t n;do{n=pread(ff(f),d,s,(off_t)o);}while(n<0&&errno==EINTR);return n;}
-bool platform_directory_child_write(struct platform_directory_child *f,const void*d,size_t s,uint64_t o){const unsigned char*b=d;size_t done=0;while(done<s){ssize_t n=pwrite(ff(f),b+done,s-done,(off_t)(o+done));if(n<0&&errno==EINTR)continue;if(n<=0)return false;done+=(size_t)n;}return true;}
-bool platform_directory_child_truncate(struct platform_directory_child *f,uint64_t s){return ftruncate(ff(f),(off_t)s)==0;}
-bool platform_directory_child_flush(struct platform_directory_child *f){return fsync(ff(f))==0;}
+static bool child_io_valid(const struct platform_directory_child *f, const void *data, size_t size, uint64_t offset)
+{ if (!f || (!data && size) || size > (size_t)SSIZE_MAX || offset > INT64_MAX || size > (uint64_t)INT64_MAX - offset) { errno = EINVAL; return false; } off_t end = (off_t)(offset + size); if (end < 0 || (uint64_t)end != offset + size) { errno = EINVAL; return false; } return true; }
+int64_t platform_directory_child_read(struct platform_directory_child *f,void*d,size_t s,uint64_t o){if(!child_io_valid(f,d,s,o))return -1;ssize_t n;do{n=pread(ff(f),d,s,(off_t)o);}while(n<0&&errno==EINTR);return n;}
+bool platform_directory_child_write(struct platform_directory_child *f,const void*d,size_t s,uint64_t o){if(!child_io_valid(f,d,s,o))return false;const unsigned char*b=d;size_t done=0;while(done<s){ssize_t n=pwrite(ff(f),b+done,s-done,(off_t)(o+done));if(n<0&&errno==EINTR)continue;if(n<=0)return false;done+=(size_t)n;}return true;}
+bool platform_directory_child_truncate(struct platform_directory_child *f,uint64_t s){if(!child_io_valid(f,NULL,0,s))return false;int rc;do{rc=ftruncate(ff(f),(off_t)s);}while(rc<0&&errno==EINTR);return rc==0;}
+bool platform_directory_child_flush(struct platform_directory_child *f){if(!f){errno=EINVAL;return false;}int rc;do{rc=fsync(ff(f));}while(rc<0&&errno==EINTR);return rc==0;}
 static bool directory_volume(struct platform_directory_transaction *directory,
                              uint64_t *volume)
 {
@@ -1109,6 +1118,7 @@ bool platform_directory_child_read_exact(struct platform_directory_child *f,
                                          void *data, size_t size,
                                          uint64_t offset)
 {
+    if (!f || (!data && size)) return invalid_io_arguments();
     unsigned char *bytes = data;
     size_t done = 0;
     while (done < size) {
@@ -1125,6 +1135,7 @@ bool platform_directory_child_write_exact(struct platform_directory_child *f,
                                           const void *data, size_t size,
                                           uint64_t offset)
 {
+    if (!f || (!data && size)) return invalid_io_arguments();
     const unsigned char *bytes = data;
     size_t done = 0;
     while (done < size) {
