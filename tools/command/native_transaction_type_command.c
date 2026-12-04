@@ -213,7 +213,7 @@ void zcl_native_handle_transaction_types_list(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CATALOG_FAILED",
                                "render", false, false,
-                               "transaction type catalog could not be rendered",
+                               "The list of transaction types could not be prepared. Try this command again.",
                                "");
 }
 
@@ -234,7 +234,7 @@ void zcl_native_handle_transaction_micro_lab(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL,
                                "MICRO_LAB_RENDER_FAILED", "render", false,
-                               false, "micro-lab campaign could not be rendered",
+                               false, "The transaction practice campaign could not be prepared. Try this command again.",
                                "");
 }
 
@@ -247,7 +247,7 @@ void zcl_native_handle_transaction_wire_catalog(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL,
                                "WIRE_CATALOG_FAILED", "render", false, false,
-                               "transaction wire catalog could not be rendered",
+                               "The transaction format catalog could not be prepared. Try this command again.",
                                "");
 }
 

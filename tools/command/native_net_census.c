@@ -39,7 +39,7 @@ static void census_reply_not_populated(struct zcl_command_reply *reply,
     census_read_db_path(datadir, path, sizeof(path));
     (void)json_push_kv_bool(&reply->data, "populated", false);
     (void)json_push_kv_str(&reply->data, "note",
-                           "census empty: indexer not yet populated");
+                           "census empty: no network observations are available yet. Try again after the node has collected peer information.");
     (void)json_push_kv_str(&reply->data, "db_path", path);
 }
 

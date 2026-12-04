@@ -326,7 +326,7 @@ void zcl_native_handle_ops_mesh_device_pair_status(const struct zcl_command_requ
     uint32_t epochs[PAIR_EPOCH_LIST_MAX];
     if (!reply) return;
     if (!request || !request->input || !pair_status_inputs(request->input, state, peer, &scan.before_s)) {
-        pair_status_fail(reply, "PAIR_STATUS_INPUT_REFUSED", "state_dir must be an absolute path, peer a short lowercase name and renew_before_s 3600..2592000");
+        pair_status_fail(reply, "PAIR_STATUS_INPUT_REFUSED", "Check the pairing inputs: use an absolute state_dir path, a short lowercase peer name, and renew_before_s between 3600 and 2592000 seconds (1 hour to 30 days).");
         return;
     }
     size_t count = pair_epoch_list(state, peer, epochs, PAIR_EPOCH_LIST_MAX);
