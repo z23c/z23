@@ -289,7 +289,7 @@ bool app_receive_preview_create(const struct json_value *d, const char *datadir,
     if (!out) return arp_fail(r, "BAD_PREVIEW_INPUT", "preview output is required");
     *out = NULL;
     struct app_receive_preview *p = zcl_calloc(1, sizeof(*p), "app-receive-preview");
-    if (!p) return arp_fail(r, "OUT_OF_MEMORY", "cannot allocate received preview identity");
+    if (!p) return arp_fail(r, "OUT_OF_MEMORY", "There is not enough memory to prepare a preview of the received app. Close unused apps, then try again.");
     if (!arp_locations(p, d, datadir, r) || !arp_received(p, d, r) || !arp_state(p, r)) {
         free(p); return false;
     }

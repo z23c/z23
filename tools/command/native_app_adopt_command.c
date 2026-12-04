@@ -185,7 +185,7 @@ static bool ac_tasks_identity(const struct ac_plan *p, struct zcl_command_reply 
     if (!p->tasks_pin) return true;
     struct package_resident_record kept = {0};
     if (!ac_tasks_kept_read(p->datadir, &kept)) {
-        ac_fail(reply, "TASKS_STATE_UNAVAILABLE", "Cannot inspect the kept Tasks identity.", AC_COMMAND);
+        ac_fail(reply, "TASKS_STATE_UNAVAILABLE", "The saved Tasks copy could not be checked. Choose it again before making a personal copy.", AC_COMMAND);
         return false;
     }
     bool ok = kept.generation == p->tasks_generation &&

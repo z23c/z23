@@ -707,7 +707,7 @@ void zcl_native_handle_app_customize(const struct zcl_command_request *request,
                                       struct zcl_command_reply *reply)
 {
     struct ac_read *a = zcl_calloc(1, sizeof(*a), "app-customize");
-    if (!a) { zcl_package_copy_fail(reply, "OUT_OF_MEMORY", false, "cannot allocate source context", "app.customize"); return; }
+    if (!a) { zcl_package_copy_fail(reply, "OUT_OF_MEMORY", false, "There is not enough memory to read this app's source. Close unused apps, then try again.", "app.customize"); return; }
     a->reply = reply; json_init(&a->data); json_set_object(&a->data);
     bool ok = ac_read_context(a, request->input);
     ok = ac_finish_context(a, request, ok);
