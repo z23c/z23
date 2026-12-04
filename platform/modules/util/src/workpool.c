@@ -63,8 +63,8 @@ bool workpool_init(struct workpool *wp, int num_threads, size_t queue_cap,
 {
     if (!wp || !fn || queue_cap == 0)
         return false;
-    if (queue_cap == SIZE_MAX) {
-        fprintf(stderr, "workpool_init: queue capacity cannot hold the extra ring slot\n");
+    if (queue_cap > SIZE_MAX / sizeof(void *) - 1) {
+        fprintf(stderr, "workpool_init: queue allocation size overflows\n");
         return false;
     }
 
@@ -143,6 +143,8 @@ void workpool_destroy(struct workpool *wp)
 
 void workpool_submit(struct workpool *wp, void **items, size_t count)
 {
+    if (!wp || (!items && count != 0))
+        return;
     for (size_t i = 0; i < count; i++) {
         zcl_mutex_lock(&wp->mutex);
 
@@ -166,6 +168,8 @@ void workpool_submit(struct workpool *wp, void **items, size_t count)
 
 bool workpool_wait(struct workpool *wp)
 {
+    if (!wp)
+        return false;
     zcl_mutex_lock(&wp->mutex);
     while (wp->pending > 0)
         zcl_cond_wait(&wp->cond_done, &wp->mutex);
@@ -177,6 +181,8 @@ bool workpool_wait(struct workpool *wp)
 
 bool workpool_run(struct workpool *wp, void **items, size_t count)
 {
+    if (!wp || (!items && count != 0))
+        return false;
     workpool_submit(wp, items, count);
     return workpool_wait(wp);
 }

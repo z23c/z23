@@ -9,39 +9,6 @@
 #include "command/native_command.h"
 #include "controllers/agent_impact_rules.h"
 
-/* Observe the real initializer's allocation boundary without relying on the
- * host's zero-size allocation result or entering a zero-capacity worker. */
-static unsigned wp_probe_allocations;
-static void *wp_probe_calloc(size_t count, size_t size, const char *label,
-                             const char *file, int line)
-{
-    (void)count; (void)size; (void)label; (void)file; (void)line;
-    wp_probe_allocations++;
-    return NULL;
-}
-
-static bool wp_probe_init(struct workpool *, int, size_t, workpool_fn);
-[[maybe_unused]] static void wp_probe_destroy(struct workpool *);
-[[maybe_unused]] static void wp_probe_submit(struct workpool *, void **, size_t);
-[[maybe_unused]] static bool wp_probe_wait(struct workpool *);
-[[maybe_unused]] static bool wp_probe_run(struct workpool *, void **, size_t);
-[[maybe_unused]] static int wp_probe_num_threads(const struct workpool *);
-#define workpool_init wp_probe_init
-#define workpool_destroy wp_probe_destroy
-#define workpool_submit wp_probe_submit
-#define workpool_wait wp_probe_wait
-#define workpool_run wp_probe_run
-#define workpool_num_threads wp_probe_num_threads
-#define zcl_calloc_impl wp_probe_calloc
-#include "../../../platform/modules/util/src/workpool.c"
-#undef zcl_calloc_impl
-#undef workpool_num_threads
-#undef workpool_run
-#undef workpool_wait
-#undef workpool_submit
-#undef workpool_destroy
-#undef workpool_init
-
 /* ── Simple work functions for testing ─────────────────────── */
 
 static bool wp_always_true(void *item)  { (void)item; return true; }
@@ -130,12 +97,12 @@ static int t_wp_reject_overflow_cap(void)
     int failures = 0;
     printf("workpool: reject overflowing capacity before allocation... ");
     struct workpool wp;
-    wp_probe_allocations = 0;
-    ASSERT(!wp_probe_init(&wp, 1, SIZE_MAX, wp_always_true));
-    ASSERT_EQ(wp_probe_allocations, 0);
-    /* The adjacent representable addition still reaches allocation. */
-    ASSERT(!wp_probe_init(&wp, 1, SIZE_MAX - 1, wp_always_true));
-    ASSERT_EQ(wp_probe_allocations, 1);
+    uint64_t before = zcl_alloc_failure_count();
+    ASSERT(!workpool_init(&wp, 1, SIZE_MAX, wp_always_true));
+    ASSERT(!workpool_init(&wp, 1, SIZE_MAX / sizeof(void *), wp_always_true));
+    if (sizeof(void *) > 1)
+        ASSERT(!workpool_init(&wp, 1, SIZE_MAX - 1, wp_always_true));
+    ASSERT_EQ(zcl_alloc_failure_count(), before);
     PASS();
     _test_next: return failures;
 }
@@ -359,11 +326,30 @@ static int t_wp_reset_after_failure(void)
     _test_next: return failures;
 }
 
+static int t_wp_null_arguments(void)
+{
+    int failures = 0;
+    struct workpool wp;
+    ASSERT(!workpool_init(NULL, 1, 1, wp_always_true));
+    workpool_submit(NULL, NULL, 1);
+    ASSERT(!workpool_wait(NULL));
+    ASSERT(!workpool_run(NULL, NULL, 0));
+    ASSERT(workpool_init(&wp, 1, 1, wp_always_true));
+    workpool_submit(&wp, NULL, 1);
+    bool rejected = !workpool_run(&wp, NULL, 1);
+    bool empty_ok = workpool_run(&wp, NULL, 0);
+    workpool_destroy(&wp);
+    ASSERT(rejected && empty_ok);
+    PASS();
+    _test_next: return failures;
+}
+
 int test_workpool(void)
 {
     int failures = 0;
     printf("\n=== Workpool Tests ===\n");
 
+    failures += t_wp_null_arguments();
     failures += t_wp_init_destroy();
     failures += t_wp_auto_threads();
     failures += t_wp_reject_null_fn();

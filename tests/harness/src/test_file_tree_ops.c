@@ -789,10 +789,27 @@ static int test_one_mount_removal(void)
 }
 #endif
 
+static int test_tree_invalid_paths(void)
+{
+    int failures = 0;
+    ASSERT(!zcl_tree_copy(NULL, "", 0, NULL, NULL).ok);
+    ASSERT(!zcl_tree_copy("", NULL, 0, NULL, NULL).ok);
+    ASSERT(!zcl_tree_copy("", ".", 0, NULL, NULL).ok);
+    ASSERT(!zcl_tree_copy(".", "", 0, NULL, NULL).ok);
+    ASSERT(!zcl_tree_copy(".", NULL, 0, NULL, NULL).ok);
+    ASSERT(!zcl_tree_remove(NULL).ok);
+    ASSERT(!zcl_tree_remove("").ok);
+    ASSERT(!zcl_mkdir_p(NULL, 0700).ok);
+    ASSERT(!zcl_mkdir_p("", 0700).ok);
+    PASS();
+    _test_next: return failures;
+}
+
 static int test_file_tree_ops_platform_arm(void)
 {
     int failures = 0;
 
+    failures += test_tree_invalid_paths();
     failures += test_copy_null_source();
 #if defined(__linux__)
     failures += test_copy_source_read_failure();

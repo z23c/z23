@@ -384,12 +384,28 @@ static int mbx_check_mpsc_threaded(void)
     return failures;
 }
 
+static int mbx_check_null_bounds(void)
+{
+    int failures = 0;
+    MBX_CHECK("multiplication overflow", mailbox_create(SIZE_MAX, 2) == NULL);
+    MBX_CHECK("NULL send", !mailbox_try_send(NULL, NULL));
+    MBX_CHECK("NULL recv", !mailbox_try_recv(NULL, NULL));
+    mailbox_t *m = mailbox_create(1, sizeof(int));
+    if (!m) return failures + 1;
+    MBX_CHECK("NULL message", !mailbox_try_send(m, NULL));
+    MBX_CHECK("NULL output", !mailbox_try_recv(m, NULL));
+    MBX_CHECK("NULL arguments preserve depth", mailbox_depth(m) == 0);
+    mailbox_destroy(m);
+    return failures;
+}
+
 int test_mailbox(void)
 {
     printf("\n=== mailbox tests ===\n");
     int failures = 0;
 
     /* ── create / destroy / validation ──────────────────────────── */
+    failures += mbx_check_null_bounds();
     failures += mbx_check_create_destroy();
 
     /* ── SPSC: 1000 messages preserve FIFO order ────────────────── */

@@ -115,6 +115,8 @@ static struct zcl_result copy_bytes(int in, int out, char *iobuf,
                 return ZCL_ERR(-1, "write failed: %s: %s", dst_disp,
                                strerror(errno));
             }
+            if (w == 0)
+                return ZCL_ERR(-1, "write made no progress: %s", dst_disp);
             off += (size_t)w;
         }
     }
@@ -304,6 +306,8 @@ static struct zcl_result copy_dir(DIR *sd, int d_dfd, unsigned flags,
         errno = 0;
         struct dirent *ent = readdir(sd);
         if (!ent) {
+            if (errno == EINTR)
+                continue;
             if (errno != 0)
                 return ZCL_ERR(-1, "readdir failed: %s: %s", src_disp,
                                strerror(errno));
@@ -376,6 +380,9 @@ struct zcl_result zcl_tree_copy(const char *src, const char *dst,
         return ZCL_ERR(-1, "zcl_tree_copy: NULL src; supply a source path");
     if (!dst)
         return ZCL_ERR(-1, "zcl_tree_copy: NULL dst; supply a destination path");
+
+    if (!*src || !*dst)
+        return ZCL_ERR(-1, "zcl_tree_copy: empty path");
 
     struct stat st;
     if (fstatat(AT_FDCWD, src, &st, AT_SYMLINK_NOFOLLOW) != 0)
@@ -527,6 +534,8 @@ static struct zcl_result remove_dir(DIR *d, int depth, const char *disp, struct 
         errno = 0;
         struct dirent *ent = readdir(d);
         if (!ent) {
+            if (errno == EINTR)
+                continue;
             if (errno != 0)
                 return ZCL_ERR(-1, "readdir failed: %s: %s", disp,
                                strerror(errno));
@@ -627,8 +636,8 @@ struct zcl_result zcl_test_tree_remove_wrong_mount(int root_fd)
 
 struct zcl_result zcl_tree_remove(const char *path)
 {
-    if (!path)
-        return ZCL_ERR(-1, "zcl_tree_remove: NULL path");
+    if (!path || !*path)
+        return ZCL_ERR(-1, "zcl_tree_remove: empty path");
 
     struct stat st;
     if (fstatat(AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW) != 0) {
