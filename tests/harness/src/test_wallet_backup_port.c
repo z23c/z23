@@ -633,6 +633,60 @@ static int wbp_restore_faults(void)
     return failures;
 }
 
+/* NULL, empty, quoted, and overlong names must not reach snprintf %s or a
+ * truncated SQL statement. *out stays untouched and no backup file is created. */
+static int wbp_identifier_cases(const struct wallet_backup_store_port *port)
+{
+    int failures = 0;
+    int64_t n = 42;
+    char huge[80];
+    char err[96];
+    char rejected[256];
+    const char *null_name[] = { NULL };
+    const char *long_name[] = { huge };
+    struct wallet_backup_table_stat st;
+    enum wallet_backup_store_status rc;
+    struct stat fst;
+
+    memset(huge, 'a', sizeof huge - 1);
+    huge[sizeof huge - 1] = '\0';
+    WBP_CHECK("count_rows rejects NULL table",
+              !port->count_rows(port->self, NULL, &n) && n == 42);
+    WBP_CHECK("count_rows rejects empty table",
+              !port->count_rows(port->self, "", &n) && n == 42);
+    WBP_CHECK("count_rows rejects overlong table",
+              !port->count_rows(port->self, huge, &n) && n == 42);
+    WBP_CHECK("count_rows rejects quoted table",
+              !port->count_rows(port->self, "wallet_keys'", &n) && n == 42);
+    WBP_CHECK("count_rows_in_file rejects NULL table",
+              port->count_rows_in_file(port->self, "unused.db", NULL) == -1);
+    WBP_CHECK("count_rows_in_file rejects overlong table",
+              port->count_rows_in_file(port->self, "unused.db", huge) == -1);
+
+    snprintf(rejected, sizeof rejected, "%s/wbp_ident_reject.sqlite", WBP_DIR);
+    wbp_rm(rejected);
+    memset(&st, 0x5a, sizeof st);
+    err[0] = '\0';
+    rc = port->write_snapshot(port->self, rejected, "unused-src",
+                              null_name, 1, &st, err, sizeof err);
+    WBP_CHECK("snapshot rejects NULL table name", rc == WB_STORE_COPY_FAILED);
+    WBP_CHECK("NULL table name is not stored truncated", st.table[0] == '\0');
+    WBP_CHECK("NULL table name sets an error", err[0] != '\0');
+    WBP_CHECK("NULL table name creates no file", stat(rejected, &fst) != 0);
+
+    memset(&st, 0x5a, sizeof st);
+    err[0] = '\0';
+    rc = port->write_snapshot(port->self, rejected, "unused-src",
+                              long_name, 1, &st, err, sizeof err);
+    WBP_CHECK("snapshot rejects overlong table name",
+              rc == WB_STORE_COPY_FAILED);
+    WBP_CHECK("overlong table name is not stored truncated",
+              st.table[0] == '\0');
+    WBP_CHECK("overlong table name creates no file", stat(rejected, &fst) != 0);
+    wbp_rm(rejected);
+    return failures;
+}
+
 int test_wallet_backup_port(void)
 {
     int failures = 0;
@@ -680,6 +734,7 @@ int test_wallet_backup_port(void)
     bool cr_bad = port.count_rows(port.self, "no_such_table", &bogus);
     WBP_CHECK("count_rows missing table false", !cr_bad);
     WBP_CHECK("count_rows missing leaves out untouched", bogus == -123);
+    failures += wbp_identifier_cases(&port);
 
     /* write_snapshot copies present tables and RECORDS missing ones. */
     char copy_err[256] = {0};

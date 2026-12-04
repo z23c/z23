@@ -29,6 +29,7 @@
 #include "util/ar_step_readonly.h"
 
 #include <sqlite3.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -333,9 +334,45 @@ static int test_history_service(void)
     return failures;
 }
 
+/* A stride ceiling near INT64_MAX used to wrap. The port must refuse that
+ * sample instead of returning a negative or truncated height. */
+static int hh_stride_align_cases(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    struct hodl_history_port port = {0};
+    int64_t next = -1;
+    const int64_t huge = INT64_C(9000000000000000000);
+    const int64_t stride = INT64_C(1000000000000000000);
+
+    HH_CHECK("stride fixture builds", make_fixture_db(&db));
+    if (!db)
+        return failures + 1;
+    HH_CHECK("stride in-range seed",
+             exec_sql(db, "INSERT INTO blocks(hash,height,time) "
+                          "VALUES (x'01',15,1);") &&
+             set_projection_tip(db, 40));
+    HH_CHECK("stride bind", hodl_history_sqlite_bind(db, &port));
+    HH_CHECK("stride ceiling 15 -> 20",
+             port.next_fill_height(port.self, 10, 40, &next) && next == 20);
+
+    HH_CHECK("stride overflow seed",
+             exec_sql(db, "DELETE FROM blocks; "
+                          "INSERT INTO blocks(hash,height,time) "
+                          "VALUES (x'02',9000000000000000000,1);") &&
+             set_projection_tip(db, huge));
+    next = -1;
+    HH_CHECK("stride overflow does not wrap the cursor",
+             port.next_fill_height(port.self, stride, huge, &next) &&
+             next == 0);
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_hodl_history_port(void)
 {
     int failures = test_history_numeric_storage();
+    failures += hh_stride_align_cases();
     const int64_t YEAR = 31557600;
 
     failures += test_history_adapter();

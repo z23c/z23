@@ -14,6 +14,7 @@
 #include "util/log_macros.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 
@@ -288,15 +289,46 @@ static int64_t hh_max_filled_height(void *self)
     return v;
 }
 
-static int64_t hh_first_indexed_sample_height(sqlite3 *db,
-                                              int64_t stride,
-                                              int64_t source_tip)
+/* Ceiling of a sample onto the stride grid. False when `stride` is not
+ * positive or `min_height + stride - 1` / the following product cannot be
+ * represented as int64. The old open formula overflowed signed int64 and
+ * wrapped the next-fill cursor. */
+static bool hh_align_stride(int64_t min_height, int64_t stride, int64_t *out)
 {
-    if (!db || stride <= 0 || source_tip <= 0)
-        return stride;
+    int64_t bias;
+    int64_t steps;
 
+    if (!out || stride <= 0)
+        return false;
+    if (min_height <= stride) {
+        *out = stride;
+        return true;
+    }
+    bias = stride - 1;
+    if (min_height > INT64_MAX - bias)
+        return false;
+    steps = (min_height + bias) / stride;
+    if (steps > 0 && stride > INT64_MAX / steps)
+        return false;
+    *out = steps * stride;
+    return true;
+}
+
+static bool hh_first_indexed_sample_height(sqlite3 *db,
+                                           int64_t stride,
+                                           int64_t source_tip,
+                                           int64_t *out_start)
+{
     sqlite3_stmt *s = NULL;
     int64_t min_height = 0;
+    int rc;
+
+    if (!out_start)
+        return false;
+    *out_start = stride;
+    if (!db || stride <= 0 || source_tip <= 0)
+        return true;
+
     if (sqlite3_prepare_v2(db,
             "SELECT COALESCE(MIN(height), 0) FROM blocks "
             "WHERE height > 0 AND height <= ?1",
@@ -304,10 +336,10 @@ static int64_t hh_first_indexed_sample_height(sqlite3 *db,
         LOG_WARN("hodl_history",
                  "prepare first indexed sample SQL failed: %s",
                  sqlite3_errmsg(db));
-        return stride;
+        return true;
     }
     sqlite3_bind_int64(s, 1, source_tip);
-    int rc = AR_STEP_ROW_READONLY(s);
+    rc = AR_STEP_ROW_READONLY(s);
     if (rc == SQLITE_ROW)
         min_height = sqlite3_column_int64(s, 0);
     sqlite3_finalize(s);
@@ -315,11 +347,9 @@ static int64_t hh_first_indexed_sample_height(sqlite3 *db,
         LOG_WARN("hodl_history",
                  "first indexed sample step rc=%d: %s",
                  rc, sqlite3_errmsg(db));
-        return stride;
+        return true;
     }
-    if (min_height <= stride)
-        return stride;
-    return ((min_height + stride - 1) / stride) * stride;
+    return hh_align_stride(min_height, stride, out_start);
 }
 
 static bool hh_close_reader_result(sqlite3 *reader, bool owned_reader, bool result)
@@ -340,9 +370,10 @@ static bool hh_next_fill_scan_range(sqlite3 *reader,
         source_tip = target;
     if (source_tip < stride)
         return false;
-    int64_t start = hh_first_indexed_sample_height(reader, stride, source_tip);
-    if (start > source_tip)
-        return false;
+    int64_t start = 0;
+    if (!hh_first_indexed_sample_height(reader, stride, source_tip, &start) ||
+        start > source_tip)
+        return false; /* raw-return-ok:stride-align */
     *out_start = start;
     *out_source_tip = source_tip;
     return true;

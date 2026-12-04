@@ -93,9 +93,69 @@ static bool seed_scenario(sqlite3 *db)
     return true;
 }
 
+/* An overlong column used to be snprintf'd into the row and returned as if
+ * it were complete. Those rows are omitted, and a too-small buffer is not
+ * reported as a found address. */
+static int wv_overlong_field_cases(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    struct wallet_view_port port = {0};
+    struct wallet_view_receive_address addrs[4];
+    struct wallet_view_held_token toks[4];
+    char long_addr[200];
+    char sql[320];
+    char out[8];
+    int n;
+    int na;
+    int nt;
+
+    memset(long_addr, 'z', sizeof long_addr - 1);
+    long_addr[sizeof long_addr - 1] = '\0';
+    if (!make_fixture_db(&db)) {
+        WV_CHECK("overlong fixture", false);
+        return failures;
+    }
+    n = snprintf(sql, sizeof sql,
+                 "INSERT INTO wallet_sapling_keys(address) VALUES ('%s'),"
+                 "('zs1ok');", long_addr);
+    WV_CHECK("overlong seed fits", n > 0 && (size_t)n < sizeof sql);
+    WV_CHECK("overlong seed", n > 0 && exec_sql(db, sql));
+    WV_CHECK("overlong bind", wallet_view_sqlite_bind(db, &port));
+
+    memset(addrs, 0, sizeof addrs);
+    na = port.list_receive_addresses(port.self, addrs, 4);
+    WV_CHECK("overlong address omitted", na == 1);
+    WV_CHECK("fitting address kept",
+             na == 1 && strcmp(addrs[0].address, "zs1ok") == 0);
+
+    memset(out, 'X', sizeof out);
+    WV_CHECK("first address refuses overlong",
+             !port.first_sapling_address(port.self, out, sizeof out));
+    WV_CHECK("refused address cleared", out[0] == '\0');
+    WV_CHECK("first address rejects NULL",
+             !port.first_sapling_address(port.self, NULL, sizeof out));
+    WV_CHECK("first address rejects zero cap",
+             !port.first_sapling_address(port.self, out, 0));
+
+    WV_CHECK("ticker schema",
+             exec_sql(db, "INSERT INTO wallet_keys(pubkey_hash) VALUES (x'AA');"
+                          "INSERT INTO zslp_tokens(token_id,ticker,decimals) "
+                          "VALUES (x'33','TICKER_TOO_LONG_FOR_FIELD',0);"
+                          "INSERT INTO zslp_transfers(token_id,to_addr,tx_type,"
+                          "amount) VALUES (x'33',x'AA','SEND',5);"));
+    memset(toks, 0, sizeof toks);
+    nt = port.list_held_tokens(port.self, toks, 4);
+    WV_CHECK("overlong ticker omitted", nt == 0);
+
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_wallet_view_port(void)
 {
     int failures = 0;
+    failures += wv_overlong_field_cases();
 
     /* ---- Layer 1: adapter through the port directly ---- */
     {

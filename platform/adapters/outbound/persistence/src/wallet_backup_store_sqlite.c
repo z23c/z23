@@ -102,14 +102,60 @@ static bool wbs_store_source_path(void *self, char *out, size_t cap)
     return true;
 }
 
+/* Wallet table names are trusted identifiers, but they are still interpolated
+ * into SQL. Refuse NULL, empty, overlong, or non-identifier text before any
+ * snprintf so a truncated statement cannot be prepared. */
+static bool wbs_ident_char(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static bool wbs_ident_ok(const char *table)
+{
+    size_t n = 0;
+
+    if (!table || table[0] == '\0')
+        return false;
+    for (const unsigned char *p = (const unsigned char *)table; *p; ++p) {
+        if (!wbs_ident_char(*p))
+            return false;
+        n++;
+        if (n >= WALLET_BACKUP_TABLE_NAME_MAX)
+            return false;
+    }
+    return true;
+}
+
+/* Format `table` into dst. `twice` repeats it for CREATE TABLE t AS SELECT
+ * FROM src.t. False leaves dst empty when the identifier or the rendered
+ * statement does not fit. */
+static bool wbs_format_sql(char *dst, size_t cap, const char *fmt,
+                           const char *table, bool twice)
+{
+    int n;
+
+    if (!dst || cap == 0 || !wbs_ident_ok(table))
+        return false;
+    n = twice ? snprintf(dst, cap, fmt, table, table)
+              : snprintf(dst, cap, fmt, table);
+    if (n < 0 || (size_t)n >= cap) {
+        dst[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 /* "SELECT count(*) FROM <table>" over the bound source connection. */
 static bool wbs_store_count_rows(void *self, const char *table, int64_t *out)
 {
     struct wallet_backup_store_sqlite_ctx *c = ctx_of(self);
-    if (!c || !c->src_db || !table || !out)
-        return false;
     char sql[128];
-    snprintf(sql, sizeof(sql), "SELECT count(*) FROM %s", table);
+
+    if (!c || !c->src_db || !out ||
+        !wbs_format_sql(sql, sizeof sql, "SELECT count(*) FROM %s",
+                        table, false))
+        return false; /* raw-return-ok:refused-identifier */
     sqlite3_stmt *st = NULL;
     bool ok = false;
     if (sqlite3_prepare_v2(c->src_db, sql, -1, &st, NULL) == SQLITE_OK && st) {
@@ -127,9 +173,12 @@ static bool wbs_store_count_rows(void *self, const char *table, int64_t *out)
 static int64_t wbs_store_src_count(sqlite3 *dst, const char *table)
 {
     char sql[192];
-    snprintf(sql, sizeof(sql), "SELECT count(*) FROM src.%s", table);
-    sqlite3_stmt *st = NULL;
     int64_t n = -1;
+
+    if (!wbs_format_sql(sql, sizeof sql, "SELECT count(*) FROM src.%s",
+                        table, false))
+        return -1;
+    sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(dst, sql, -1, &st, NULL) == SQLITE_OK && st) {
         if (AR_STEP_ROW_READONLY(st) == SQLITE_ROW)
             n = sqlite3_column_int64(st, 0);
@@ -190,9 +239,10 @@ static void wbs_stats_init(struct wallet_backup_table_stat *out_stats,
         return;
     for (size_t i = 0; i < n_tables; i++) {
         out_stats[i].table[0] = '\0';
-        if (tables && tables[i])
-            snprintf(out_stats[i].table, sizeof(out_stats[i].table),
-                     "%s", tables[i]);
+        if (tables &&
+            !wbs_format_sql(out_stats[i].table, sizeof out_stats[i].table,
+                            "%s", tables[i], false))
+            out_stats[i].table[0] = '\0';
         out_stats[i].present_in_source = false;
         out_stats[i].rows = -1;
     }
@@ -217,9 +267,10 @@ static bool wbs_attach_source(sqlite3 *dst, const char *src_path)
 static bool wbs_source_has_table(sqlite3 *dst, const char *table)
 {
     char exists_sql[256];
-    snprintf(exists_sql, sizeof(exists_sql),
-        "SELECT name FROM src.sqlite_master "
-        "WHERE type='table' AND name='%s'", table);
+    if (!wbs_format_sql(exists_sql, sizeof exists_sql,
+            "SELECT name FROM src.sqlite_master "
+            "WHERE type='table' AND name='%s'", table, false))
+        return false; /* raw-return-ok:refused-identifier */
     sqlite3_stmt *chk = NULL;
     bool src_has = false;
     if (sqlite3_prepare_v2(dst, exists_sql, -1, &chk, NULL) == SQLITE_OK && chk) {
@@ -271,16 +322,24 @@ static bool wbs_copy_tables(sqlite3 *dst, const char *dst_path,
     size_t copied = 0;
     for (size_t i = 0; i < n_tables; i++) {
         const char *table = tables[i];
-        snprintf(stat[i].table, sizeof(stat[i].table), "%s",
-                 table ? table : "");
         stat[i].rows = -1;
+        if (!wbs_format_sql(stat[i].table, sizeof stat[i].table, "%s",
+                            table, false)) {
+            wbs_err(out_copy_err, copy_err_cap,
+                    "refusing unsafe table identifier");
+            return false;
+        }
         if (!wbs_source_has_table(dst, table)) continue;
         stat[i].present_in_source = true;
 
         char sql[256];
         char *errmsg = NULL;
-        snprintf(sql, sizeof(sql),
-            "CREATE TABLE %s AS SELECT * FROM src.%s", table, table);
+        if (!wbs_format_sql(sql, sizeof sql,
+                "CREATE TABLE %s AS SELECT * FROM src.%s", table, true)) {
+            wbs_err(out_copy_err, copy_err_cap,
+                    "refusing unsafe table identifier");
+            return false;
+        }
         if (sqlite3_exec(dst, sql, NULL, NULL, &errmsg) != SQLITE_OK) {
             wbs_err(out_copy_err, copy_err_cap, "copy %s: %s", table,
                     errmsg ? errmsg : "?");
@@ -321,6 +380,34 @@ static enum wallet_backup_store_status wbs_snapshot_status(
     return WB_STORE_OK;
 }
 
+/* Refuse a list that will not fit the stack snapshot, and any name that
+ * cannot be interpolated without truncation or a quote break. */
+static bool wbs_tables_acceptable(const char *const *tables, size_t n_tables,
+                                  char *err, size_t err_cap)
+{
+    if (n_tables > WBS_MAX_TABLES) {
+        wbs_err(err, err_cap,
+                "table list of %zu exceeds the %d-table snapshot cap",
+                n_tables, WBS_MAX_TABLES);
+        return false;
+    }
+    for (size_t i = 0; i < n_tables; i++) {
+        if (!tables || !wbs_ident_ok(tables[i])) {
+            wbs_err(err, err_cap, "refusing unsafe table identifier");
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Validate the snapshot's required connection, paths and list pointer. */
+static bool wbs_snapshot_args_ok(const struct wallet_backup_store_sqlite_ctx *c,
+                                 const char *dst_path, const char *src_path,
+                                 const char *const *tables, size_t n_tables)
+{
+    return c && dst_path && src_path && (tables || n_tables == 0);
+}
+
 static enum wallet_backup_store_status wbs_store_write_snapshot(
     void *self,
     const char *dst_path,
@@ -335,14 +422,10 @@ static enum wallet_backup_store_status wbs_store_write_snapshot(
     if (out_copy_err && copy_err_cap)
         out_copy_err[0] = '\0';
     wbs_stats_init(out_stats, tables, n_tables);
-    if (!c || !dst_path || !src_path || (!tables && n_tables > 0))
+    if (!wbs_snapshot_args_ok(c, dst_path, src_path, tables, n_tables))
         return WB_STORE_OPEN_DST_FAILED;
-    if (n_tables > WBS_MAX_TABLES) {
-        wbs_err(out_copy_err, copy_err_cap,
-                "table list of %zu exceeds the %d-table snapshot cap",
-                n_tables, WBS_MAX_TABLES);
+    if (!wbs_tables_acceptable(tables, n_tables, out_copy_err, copy_err_cap))
         return WB_STORE_COPY_FAILED;
-    }
 
     /* Open the destination as a fresh empty db. */
     sqlite3 *dst = NULL;
@@ -388,14 +471,18 @@ static int64_t wbs_store_count_rows_in_file(void *self,
                                             const char *table)
 {
     (void)self;
-    if (!file_path || !table)
+    if (!file_path || !wbs_ident_ok(table))
         return -1;
     int64_t n = -1;
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(file_path, &db, SQLITE_OPEN_READONLY, NULL)
             == SQLITE_OK) {
         char sql[128];
-        snprintf(sql, sizeof(sql), "SELECT count(*) FROM %s", table);
+        if (!wbs_format_sql(sql, sizeof sql, "SELECT count(*) FROM %s",
+                            table, false)) {
+            sqlite3_close(db);
+            return -1;
+        }
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && st) {
             if (AR_STEP_ROW_READONLY(st) == SQLITE_ROW)

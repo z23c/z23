@@ -12,10 +12,40 @@
 
 #include "util/ar_step_readonly.h"
 
+#include <limits.h>
 #include <stdio.h>
 
 /* `self` aliases the sqlite3* directly — there is no wrapper struct. */
 static inline sqlite3 *db_of(void *self) { return (sqlite3 *)self; }
+
+/* List results are returned as int. A size_t cap above INT_MAX would make
+ * `(int)count` implementation-defined. */
+static size_t wv_bound_rows(size_t max)
+{
+    return max > (size_t)INT_MAX ? (size_t)INT_MAX : max;
+}
+
+/* Copy src into dst only when the whole string fits. A truncated field is
+ * cleared and refused so callers never publish a partial address or id. */
+static bool wv_copy_field(char *dst, size_t cap, const char *src)
+{
+    int n;
+
+    if (!dst || cap == 0 || !src)
+        return false;
+    n = snprintf(dst, cap, "%s", src);
+    if (n < 0 || (size_t)n >= cap) {
+        dst[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* SQL NULL is an empty optional display field. */
+static bool wv_copy_optional_field(char *dst, size_t cap, const char *src)
+{
+    return wv_copy_field(dst, cap, src ? src : "");
+}
 
 static int wv_list_receive_addresses_sqlite(
     void *self, struct wallet_view_receive_address *out, size_t max)
@@ -24,6 +54,7 @@ static int wv_list_receive_addresses_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -38,7 +69,8 @@ static int wv_list_receive_addresses_sqlite(
         const char *raw = (const char *)sqlite3_column_text(s, 0);
         if (!raw || !raw[0])
             continue;
-        snprintf(out[count].address, sizeof(out[count].address), "%s", raw);
+        if (!wv_copy_field(out[count].address, sizeof out[count].address, raw))
+            continue;
         count++;
     }
     sqlite3_finalize(s);
@@ -52,6 +84,7 @@ static int wv_list_held_tokens_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -73,8 +106,9 @@ static int wv_list_held_tokens_sqlite(
 
         if (!tid || !ticker)
             continue;
-        snprintf(out[count].token_id, sizeof(out[count].token_id), "%s", tid);
-        snprintf(out[count].ticker, sizeof(out[count].ticker), "%s", ticker);
+        if (!wv_copy_field(out[count].token_id, sizeof out[count].token_id, tid) ||
+            !wv_copy_field(out[count].ticker, sizeof out[count].ticker, ticker))
+            continue;
         out[count].decimals = decimals;
         count++;
     }
@@ -94,6 +128,7 @@ static int wv_list_token_cards_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -112,9 +147,10 @@ static int wv_list_token_cards_sqlite(
     while (AR_STEP_ROW_READONLY(s) == SQLITE_ROW && count < max) {
         const char *ticker = (const char *)sqlite3_column_text(s, 0);
         out[count].token_id[0] = '\0';
-        snprintf(out[count].ticker, sizeof(out[count].ticker), "%s",
-                 ticker ? ticker : "");
         out[count].name[0] = '\0';
+        if (!wv_copy_field(out[count].ticker, sizeof out[count].ticker,
+                           ticker ? ticker : ""))
+            continue;
         out[count].decimals = sqlite3_column_int(s, 2);
         out[count].balance = sqlite3_column_int64(s, 3);
         count++;
@@ -130,6 +166,7 @@ static int wv_list_token_balances_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -152,12 +189,13 @@ static int wv_list_token_balances_sqlite(
         const char *tid = (const char *)sqlite3_column_text(s, 0);
         const char *ticker = (const char *)sqlite3_column_text(s, 1);
         const char *name = (const char *)sqlite3_column_text(s, 2);
-        snprintf(out[count].token_id, sizeof(out[count].token_id), "%s",
-                 tid ? tid : "");
-        snprintf(out[count].ticker, sizeof(out[count].ticker), "%s",
-                 ticker ? ticker : "");
-        snprintf(out[count].name, sizeof(out[count].name), "%s",
-                 name ? name : "");
+        if (!wv_copy_optional_field(out[count].token_id,
+                                    sizeof out[count].token_id, tid) ||
+            !wv_copy_optional_field(out[count].ticker,
+                                    sizeof out[count].ticker, ticker) ||
+            !wv_copy_optional_field(out[count].name,
+                                    sizeof out[count].name, name))
+            continue;
         out[count].decimals = sqlite3_column_int(s, 3);
         out[count].balance = sqlite3_column_int64(s, 4);
         count++;
@@ -173,6 +211,7 @@ static int wv_list_unspent_coins_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -189,13 +228,14 @@ static int wv_list_unspent_coins_sqlite(
         const char *txid = (const char *)sqlite3_column_text(s, 0);
         if (!txid)
             continue;
-        snprintf(out[count].txid, sizeof(out[count].txid), "%s", txid);
+        const char *stype = (const char *)sqlite3_column_text(s, 4);
+        if (!wv_copy_field(out[count].txid, sizeof out[count].txid, txid) ||
+            !wv_copy_field(out[count].type, sizeof out[count].type,
+                           stype ? stype : "Standard"))
+            continue;
         out[count].vout = sqlite3_column_int(s, 1);
         out[count].value = sqlite3_column_int64(s, 2);
         out[count].height = sqlite3_column_int(s, 3);
-        const char *stype = (const char *)sqlite3_column_text(s, 4);
-        snprintf(out[count].type, sizeof(out[count].type), "%s",
-                 stype ? stype : "Standard");
         count++;
     }
     sqlite3_finalize(s);
@@ -209,6 +249,7 @@ static int wv_list_note_groups_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -225,10 +266,11 @@ static int wv_list_note_groups_sqlite(
         return 0;
 
     while (AR_STEP_ROW_READONLY(s) == SQLITE_ROW && count < max) {
-        out[count].value = sqlite3_column_int64(s, 0);
         const char *addr = (const char *)sqlite3_column_text(s, 1);
-        snprintf(out[count].address, sizeof(out[count].address), "%s",
-                 addr ? addr : "");
+        if (!wv_copy_field(out[count].address, sizeof out[count].address,
+                           addr ? addr : ""))
+            continue;
+        out[count].value = sqlite3_column_int64(s, 0);
         out[count].count = sqlite3_column_int(s, 2);
         out[count].min_height = sqlite3_column_int(s, 3);
         out[count].max_height = sqlite3_column_int(s, 4);
@@ -258,6 +300,7 @@ static int wv_list_ledger_rows_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -323,9 +366,8 @@ static int wv_list_ledger_rows_sqlite(
 
     while (AR_STEP_ROW_READONLY(s) == SQLITE_ROW && count < max) {
         const char *txid = (const char *)sqlite3_column_text(s, 0);
-        if (!txid)
+        if (!wv_copy_field(out[count].txid, sizeof out[count].txid, txid))
             continue;
-        snprintf(out[count].txid, sizeof(out[count].txid), "%s", txid);
         out[count].height = sqlite3_column_int(s, 1);
         out[count].block_time = sqlite3_column_int64(s, 2);
         out[count].from_me = sqlite3_column_int(s, 3);
@@ -379,6 +421,7 @@ static int wv_list_recent_notes_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -412,11 +455,12 @@ static int wv_list_recent_notes_sqlite(
         sqlite3_bind_int(s, 1, limit);
 
     while (AR_STEP_ROW_READONLY(s) == SQLITE_ROW && count < max) {
+        const char *addr = (const char *)sqlite3_column_text(s, 2);
+        if (!wv_copy_optional_field(out[count].address,
+                                    sizeof out[count].address, addr))
+            continue;
         out[count].value = sqlite3_column_int64(s, 0);
         out[count].height = sqlite3_column_int(s, 1);
-        const char *addr = (const char *)sqlite3_column_text(s, 2);
-        snprintf(out[count].address, sizeof(out[count].address), "%s",
-                 addr ? addr : "");
         out[count].block_time =
             with_block_time ? sqlite3_column_int64(s, 3) : 0;
         count++;
@@ -432,6 +476,7 @@ static int wv_list_peers_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !out || max == 0)
         return 0;
 
@@ -446,9 +491,10 @@ static int wv_list_peers_sqlite(
         const char *subver = (const char *)sqlite3_column_text(s, 1);
         if (!addr)
             continue;
-        snprintf(out[count].addr, sizeof(out[count].addr), "%s", addr);
-        snprintf(out[count].subver, sizeof(out[count].subver), "%s",
-                 subver ? subver : "unknown");
+        if (!wv_copy_field(out[count].addr, sizeof out[count].addr, addr) ||
+            !wv_copy_field(out[count].subver, sizeof out[count].subver,
+                           subver ? subver : "unknown"))
+            continue;
         out[count].starting_height = sqlite3_column_int(s, 2);
         out[count].inbound = sqlite3_column_int(s, 3);
         count++;
@@ -477,10 +523,8 @@ static bool wv_first_sapling_address_sqlite(
 
     if (AR_STEP_ROW_READONLY(s) == SQLITE_ROW) {
         const char *a = (const char *)sqlite3_column_text(s, 0);
-        if (a) {
-            snprintf(out, outmax, "%s", a);
+        if (a && a[0] && wv_copy_field(out, outmax, a))
             found = true;
-        }
     }
     sqlite3_finalize(s);
     return found;
@@ -525,6 +569,7 @@ static int wv_list_tx_outputs_sqlite(
     sqlite3_stmt *s = NULL;
     size_t count = 0;
 
+    max = wv_bound_rows(max);
     if (!db || !upper_txid || !out || max == 0)
         return 0;
 
