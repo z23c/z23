@@ -42,7 +42,7 @@ static bool adv_row_valid(const struct zcl_app_offer_row *row)
 static bool adv_offer(struct zcl_present_model_v1 *m, const struct zcl_app_offer_row *row,
     size_t index, size_t count)
 {
-    (void)snprintf(m->summary, sizeof(m->summary), "Available advertisement %zu of %zu. Review before trusting.", index + 1, count);
+    (void)snprintf(m->summary, sizeof(m->summary), "App listing %zu of %zu. Review the app and publisher before deciding to trust it.", index + 1, count);
     app_confirm_action(&m->actions[0], ZCL_PRESENT_ACTION_SELECT, "review", "Review this app");
     app_confirm_action(&m->actions[1], ZCL_PRESENT_ACTION_SELECT, "previous", "Previous");
     app_confirm_action(&m->actions[2], ZCL_PRESENT_ACTION_SELECT, "next", "Next");
@@ -50,7 +50,7 @@ static bool adv_offer(struct zcl_present_model_v1 *m, const struct zcl_app_offer
     return app_confirm_field(m, "App: ", row->offer.name) &&
         app_confirm_field(m, "Publisher: ", row->offer.publisher) &&
         app_confirm_field(m, "Package: ", row->offer.root) &&
-        app_confirm_field(m, "Next: ", "Downloads first. Receive asks before trust or running.");
+        app_confirm_field(m, "Next: ", "The app downloads first. You will be asked before trusting or running it.");
 }
 bool app_discover_view(struct zcl_present_model_v1 *model,
     const struct zcl_app_offer_row *row, size_t index, size_t count)

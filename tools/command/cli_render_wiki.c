@@ -111,7 +111,7 @@ static void w_node_hints(struct wbuf *b, const struct json_value *data)
     /* The renderer never sees the flags the command was typed with
      * (--docsdir, --codedir, ...), so the hint names only what to add. */
     if (after && after->type == JSON_INT)
-        w_printf(b, "\nmore: run the same command with --after=%lld\n",
+        w_printf(b, "\nThere are more topics to browse.\nmore: run the same command with --after=%lld\n",
                  (long long)json_get_int(after));
     if (first && first[0])
         w_printf(b, "%snext: %s\n", after ? "" : "\n", first);
@@ -152,7 +152,7 @@ static void w_page(struct wbuf *b, const struct zcl_cli_render_env *e,
     if (text)
         w_printf(b, "%s\n", text);
     if (noff && noff->type == JSON_INT)
-        w_printf(b, "\nmore: run the same command with --offset=%lld\n",
+        w_printf(b, "\nThis page continues. To keep reading:\nmore: run the same command with --offset=%lld\n",
                  (long long)json_get_int(noff));
 }
 

@@ -52,7 +52,8 @@ bool zcl_cli_confirm_ask(const struct zcl_cli_confirm *c,
         return true;
     if (c->ask)
         return c->ask(c->ctx, question ? question : "");
-    fprintf(stderr, "%s [y/N] ", question ? question : "Continue?");
+    fprintf(stderr, "%s Type y for yes, or press Enter for no. [y/N] ",
+            question ? question : "Would you like to continue?");
     fflush(stderr);
     return zcl_cli_confirm_read_answer(stdin);
 }
