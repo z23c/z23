@@ -270,7 +270,7 @@ static size_t content_list(const struct metaverse_adapter_ctx *ctx,
         report->integrity_gap_count = 1;
         snprintf(report->integrity_reason,
                  sizeof(report->integrity_reason),
-                 "manifest name scan allocation failed");
+                 "Not enough memory to list saved content. Close unused apps and try again.");
         return 0;
     }
     if (!mv_manifest_names(ctx->zcode_dir, names, MV_MANIFEST_SCAN_MAX,
@@ -279,7 +279,7 @@ static size_t content_list(const struct metaverse_adapter_ctx *ctx,
         report->integrity_gap_count = 1;
         snprintf(report->integrity_reason,
                  sizeof(report->integrity_reason),
-                 "manifest directory scan failed after readiness check");
+                 "Could not read the saved content list. Check access to the zcode manifests folder and try again.");
         return 0;
     }
 

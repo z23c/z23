@@ -107,7 +107,7 @@ static bool znam_show(const struct metaverse_adapter_ctx *ctx,
                                          &record);
     if (found == METAVERSE_SOURCE_ERROR) {
         metaverse_view_undetermined(
-            out, "the canonical ZNAM registration lookup failed");
+            out, "Could not look up this ZNAM name in the node's records. Try again; if this continues, check the node's logs.");
         return true;
     }
     if (found == METAVERSE_SOURCE_ABSENT) {

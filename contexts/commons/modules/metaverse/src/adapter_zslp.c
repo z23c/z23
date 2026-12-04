@@ -99,7 +99,7 @@ static bool zslp_show(const struct metaverse_adapter_ctx *ctx,
     found = ctx->zslp->find_genesis(ctx->zslp->opaque, id->root, &record);
     if (found == METAVERSE_SOURCE_ERROR) {
         metaverse_view_undetermined(
-            out, "the canonical ZSLP asset lookup failed");
+            out, "Could not look up this ZSLP token in the node's records. Try again; if this continues, check the node's logs.");
         return true;
     }
     if (found == METAVERSE_SOURCE_ABSENT) {
