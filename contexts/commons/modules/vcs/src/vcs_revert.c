@@ -37,14 +37,14 @@ static bool mkdir_parents(const char *repo, const char *relpath)
     char full[VCS_FA_PATH_MAX];
     int n = snprintf(full, sizeof(full), "%s/%s", repo, relpath);
     if (n <= 0 || (size_t)n >= sizeof(full))
-        LOG_FAIL("vcs", "path too long");
+        LOG_FAIL("vcs", "The restore path is too long. Use a shorter repository location or file path and try again.");
     /* Walk components, mkdir each dir up to (not including) the final name. */
     for (char *p = full + strlen(repo) + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
             if (mkdir(full, 0755) != 0 && errno != EEXIST) {
                 *p = '/';
-                LOG_FAIL("vcs", "mkdir %s: %s", full, strerror(errno));
+                LOG_FAIL("vcs", "Could not create a folder needed to restore files at %s: %s. Check the parent folder's permissions and available space.", full, strerror(errno));
             }
             *p = '/';
         }

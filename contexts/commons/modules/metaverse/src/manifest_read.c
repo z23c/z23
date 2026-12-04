@@ -569,7 +569,7 @@ bool mv_zcode_store_ready(const struct metaverse_adapter_ctx *ctx,
 {
     if (!ctx) {
         if (reason && reason_cap)
-            snprintf(reason, reason_cap, "no adapter context");
+            snprintf(reason, reason_cap, "The content store connection is not set up. Open the local content store before trying again.");
         return false;
     }
     return mv_store_enumerable(ctx->zcode_dir, reason, reason_cap);

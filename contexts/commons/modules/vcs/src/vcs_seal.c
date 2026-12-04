@@ -43,12 +43,12 @@ static bool globs_from_default(char ***out_globs, size_t *out_n)
 {
     char **g = zcl_calloc(K_DEFAULT_GLOB_COUNT, sizeof(*g), "vcs_globs");
     if (!g)
-        LOG_FAIL("vcs", "calloc default globs");
+        LOG_FAIL("vcs", "Not enough memory to load the default protected paths. Close other applications and try again.");
     for (size_t i = 0; i < K_DEFAULT_GLOB_COUNT; i++) {
         g[i] = zcl_strdup(k_default_globs[i], "vcs_glob");
         if (!g[i]) {
             vcs_seal_free_globs(g, i);
-            LOG_FAIL("vcs", "strdup default glob");
+            LOG_FAIL("vcs", "Not enough memory to copy a default protected path. Close other applications and try again.");
         }
     }
     *out_globs = g;
