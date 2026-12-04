@@ -582,9 +582,9 @@ bool ci_group_emit_all(struct ci_store *s)
     char module_path[64] = "";
     enum emit_modules_result modules = emit_module_groups(s, mods, nmod, &i, module_path);
     if (modules == k_modules_no_owner)
-        LOG_FAIL("codeindex", "module lacks architecture owner: %s", mods[i]);
+        LOG_FAIL("codeindex", "Cannot place module %s in the code guide. Add its owning area to the code index's module map and try again.", mods[i]);
     if (modules == k_modules_bad_path)
-        LOG_FAIL("codeindex", "invalid module path: %s", module_path);
+        LOG_FAIL("codeindex", "Cannot add this module path to the code guide: %s. Check the module map for a supported path and try again.", module_path);
     if (modules != k_modules_written) return false;
     if (!emit_workspace_shape_groups(s)) return false;
     return true;

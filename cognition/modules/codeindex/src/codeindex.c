@@ -186,12 +186,12 @@ bool codeindex_enable_bulk_reads(struct codeindex *ci)
 {
     sqlite3 *db = ci ? ci_store_db(ci->store) : NULL;
     if (!db)
-        LOG_FAIL("codeindex", "bulk read cache requires a database");
+        LOG_FAIL("codeindex", "Cannot prepare code search without an open index database. Open the code index and try again.");
     ci_store_lock(ci->store);
     int rc = sqlite3_exec(db, "PRAGMA cache_size=-8192", NULL, NULL, NULL);
     ci_store_unlock(ci->store);
     if (rc != SQLITE_OK)
-        LOG_FAIL("codeindex", "bulk read cache pragma failed: %s",
+        LOG_FAIL("codeindex", "Could not prepare the code search cache. Check that the index database is accessible and try again: %s",
                  sqlite3_errstr(rc));
     return true;
 }
@@ -206,7 +206,7 @@ bool codeindex_source_root_sha3(struct codeindex *ci, uint8_t out[32])
                            &found))
         LOG_FAIL("codeindex", "read source_root_sha3");
     if (!found || len != 32)
-        LOG_FAIL("codeindex", "invalid source_root_sha3 metadata");
+        LOG_FAIL("codeindex", "The code index has a missing or invalid source fingerprint (source_root_sha3). Rebuild the code index and try again.");
     return true;
 }
 

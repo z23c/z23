@@ -60,10 +60,10 @@ long long codeindex_generation_age_s(const char *root, long long now_unix)
 static const char *owner_claim_line(long long pid, long long heartbeat_unix,
                                     char *line, size_t cap, int *n_out)
 {
-    if (pid <= 0 || heartbeat_unix <= 0) return "invalid owner claim";
+    if (pid <= 0 || heartbeat_unix <= 0) return "Cannot register the index updater: its process ID and last check-in time must be positive. Check the updater settings and try again.";
     int n = snprintf(line, cap, "%s %lld %lld\n", CI_OWNER_MAGIC, pid,
                      heartbeat_unix);
-    if (n <= 0 || (size_t)n >= cap) return "owner claim does not fit";
+    if (n <= 0 || (size_t)n >= cap) return "The index updater record exceeds the supported size. Report this error with the updater's process ID and check-in time.";
     *n_out = n;
     return NULL;
 }
@@ -72,11 +72,11 @@ static const char *owner_claim_paths(const char *root, char *path,
                                      size_t path_cap, char *tmp,
                                      size_t tmp_cap, char *dir, size_t dir_cap)
 {
-    if (!owner_path(root, path, path_cap)) return "invalid owner claim";
+    if (!owner_path(root, path, path_cap)) return "Cannot locate the index updater record. Supply a nonempty checkout path within the supported length.";
     int tn = snprintf(tmp, tmp_cap, "%s.tmp", path);
     int dn = snprintf(dir, dir_cap, "%s/.codeindex", root);
     if (tn <= 0 || (size_t)tn >= tmp_cap || dn <= 0 || (size_t)dn >= dir_cap)
-        return "owner claim path too long";
+        return "The path for the index updater record is too long. Use a shorter checkout path and try again.";
     return NULL;
 }
 
@@ -89,10 +89,10 @@ static const char *owner_claim_dir_ensure(const char *dir)
      * arm goes through the private-directory seam codeindex_build_windows.c
      * already uses for its own owner-private index directory. */
     if (!platform_private_directory_ensure(dir))
-        return "create index directory for owner marker";
+        return "Could not create the index updater's .codeindex directory. Check the checkout's write permissions and available disk space.";
 #else
     if (mkdir(dir, 0700) != 0 && errno != EEXIST)
-        return "create index directory for owner marker";
+        return "Could not create the index updater's .codeindex directory. Check the checkout's write permissions and available disk space.";
 #endif
     return NULL;
 }
@@ -104,13 +104,13 @@ static const char *owner_marker_publish(const char *tmp, const char *path,
      * is shorter than a page and a single write of it is atomic in practice
      * on every filesystem this runs on; truncate-then-write would not be. */
     FILE *f = fopen(tmp, "wb");
-    if (!f) return "open owner marker for write";
+    if (!f) return "Could not open the index updater record for writing. Check the .codeindex directory's write permissions and available disk space.";
     bool ok = fwrite(line, 1, len, f) == len;
     ok = fflush(f) == 0 && ok;
     ok = fclose(f) == 0 && ok;
     if (!ok || platform_path_replace(tmp, path) != 0) {
         (void)remove(tmp);
-        return "publish owner marker";
+        return "Could not save the index updater record. Check the .codeindex directory's write permissions and available disk space, then try again.";
     }
     return NULL;
 }
