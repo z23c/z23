@@ -3,6 +3,7 @@
 
 #include "command/native_command.h"
 
+#include "base/utc_tm.h"
 #include "controllers/rpc_client.h"
 #include "controllers/status_native_handlers.h"
 #include "json/json.h"
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define NPS_LEAF "app.presentation.status"
 
@@ -75,7 +77,8 @@ static void nps_add_chain_status_items(const struct json_value *status,
         (void)snprintf(value, sizeof(value), "%lld", (long long)height);
     else
         (void)snprintf(value, sizeof(value), "unavailable");
-    nps_item(model, "chain-height", "Chain height H*", value,
+    nps_item(model, "chain-height", "Chain height (verified by this node)",
+             value,
              published ? ZCL_PRESENT_STATUS_GREEN : ZCL_PRESENT_STATUS_YELLOW);
 
     bool gap_known = nps_bool(status, "sync_gap_known", false);
@@ -108,7 +111,7 @@ static void nps_add_onion_service_item(const struct json_value *health,
     const char *onion = nps_str(checks, "onion_address");
     (void)snprintf(value, sizeof(value), "%s", !checks ? "unavailable" :
                    (onion_ready && onion && onion[0] ? onion :
-                    (tor_enabled ? "enabled, not ready" : "disabled")));
+                    (tor_enabled ? "enabled, not ready yet" : "disabled")));
     nps_item(model, "onion", "Onion service", value,
              !checks ? ZCL_PRESENT_STATUS_YELLOW :
              (onion_ready ? ZCL_PRESENT_STATUS_GREEN :
@@ -116,10 +119,21 @@ static void nps_add_onion_service_item(const struct json_value *health,
                             ZCL_PRESENT_STATUS_NEUTRAL)));
 }
 
+/* UTC calendar time for a Unix second time_t can hold; else the raw number. */
+static void nps_backup_when(char *out, size_t cap, int64_t unix_time)
+{
+    time_t when = (time_t)unix_time;
+    struct tm broken;
+    if (unix_time <= 0 || (int64_t)when != unix_time ||
+        !zcl_utc_tm(when, &broken) ||
+        strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &broken) == 0)
+        (void)snprintf(out, cap, "unix time %lld", (long long)unix_time);
+}
+
 static void nps_add_wallet_backup_item(const struct json_value *backup,
                                        struct zcl_present_model_v1 *model)
 {
-    char value[257];
+    char value[257], when[40];
     int64_t runs = nps_int(backup, "total_runs", -1);
     int64_t failures = nps_int(backup, "total_failures", -1);
     int64_t last_run = nps_int(backup, "last_run_unix", -1);
@@ -127,12 +141,13 @@ static void nps_add_wallet_backup_item(const struct json_value *backup,
     if (runs < 0)
         (void)snprintf(value, sizeof(value), "unavailable");
     else if (runs == 0)
-        (void)snprintf(value, sizeof(value), "no completed backup");
-    else
+        (void)snprintf(value, sizeof(value), "no backup has completed yet");
+    else {
+        nps_backup_when(when, sizeof(when), last_run);
         (void)snprintf(value, sizeof(value),
-                       "last=%lld runs=%lld failures=%lld",
-                       (long long)last_run, (long long)runs,
-                       (long long)failures);
+                       "%lld runs, %lld failed; last run %s",
+                       (long long)runs, (long long)failures, when);
+    }
     bool backup_green = runs > 0 && failures == 0 &&
                         (!backup_error || !backup_error[0]);
     nps_item(model, "wallet-backup", "Wallet backup", value,
@@ -171,7 +186,9 @@ bool zcl_native_presentation_status_model_from_facts(
 {
     if (!status || status->type != JSON_OBJ || !model) {
         if (why && why_cap)
-            (void)snprintf(why, why_cap, "canonical status facts are missing");
+            (void)snprintf(why, why_cap,
+                           "the node's status facts are missing, so there is "
+                           "nothing to show");
         return false;
     }
     zcl_present_model_init_v1(model, ZCL_PRESENT_MODEL_STATUS_CARD);
@@ -179,7 +196,8 @@ bool zcl_native_presentation_status_model_from_facts(
                    "node-status");
     (void)snprintf(model->title, sizeof(model->title), "Node status");
     (void)snprintf(model->summary, sizeof(model->summary),
-                   "Canonical node facts captured now; peer height is an untrusted availability hint.");
+                   "Read from this node just now. The peer gap rests on what "
+                   "other peers claim, so it is a hint, not a verified fact.");
 
     nps_add_chain_status_items(status, model);
     nps_add_onion_service_item(health, model);
@@ -230,7 +248,8 @@ void zcl_native_handle_presentation_status(
     if (!nps_parse_body(status_raw, &status)) {
         nps_fail(reply, "NODE_STATUS_UNAVAILABLE",
                  body_error.message[0] ? body_error.message :
-                 "canonical node status is unavailable");
+                 "the node's status could not be read; check that the node is "
+                 "running, then try again");
         return;
     }
     bool have_health = nps_parse_body(

@@ -175,17 +175,21 @@ static void npps_signed_observation_items(
     bool provider_found, bool provider_read)
 {
     npps_item(model, "pointer", "SIGNED OBSERVATION - Pointer published",
-              pointer_found ? "Exact package -> carrier record observed" :
-              pointer_read ? "No exact signed pointer observed" :
-                             "DHT projection unavailable",
+              pointer_found ? "A signed pointer record for this exact package "
+                              "was seen" :
+              pointer_read ? "No signed pointer record for this exact package "
+                             "seen yet" :
+                             "The network index (DHT) could not be read here",
               pointer_found ? ZCL_PRESENT_STATUS_GREEN :
               pointer_read ? ZCL_PRESENT_STATUS_NEUTRAL :
                              ZCL_PRESENT_STATUS_RED,
               pointer_found);
     npps_item(model, "provider", "SIGNED OBSERVATION - Provider published",
-              provider_found ? "Exact carrier provider record observed" :
-              provider_read ? "No exact signed provider observed" :
-                              "DHT projection unavailable",
+              provider_found ? "A signed provider record for this exact package "
+                              "was seen" :
+              provider_read ? "No signed provider record for this exact "
+                             "package seen yet" :
+                              "The network index (DHT) could not be read here",
               provider_found ? ZCL_PRESENT_STATUS_GREEN :
               provider_read ? ZCL_PRESENT_STATUS_NEUTRAL :
                               ZCL_PRESENT_STATUS_RED,
@@ -197,15 +201,18 @@ static void npps_peer_observation_items(
     bool exact_fetch, bool download_failed)
 {
     npps_item(model, "discovery", "PEER OBSERVATION - Peer discovered",
-              peer_discovered ? "Same non-self provider binds both records" :
-                                "No exact non-self record pair observed",
+              peer_discovered ? "Both signed records name the same other node" :
+                                "The signed records do not yet name the same "
+                                "other node",
               peer_discovered ? ZCL_PRESENT_STATUS_GREEN :
                                 ZCL_PRESENT_STATUS_NEUTRAL,
               peer_discovered);
     npps_item(model, "fetch", "PEER OBSERVATION - Exact bytes fetched",
-              exact_fetch ? "Carrier complete, imported, and peer bytes received" :
-              download_failed ? "Named carrier download failure" :
-                                "No complete peer-bound fetch observed",
+              exact_fetch ? "Downloaded in full with bytes from another node, "
+                            "and stored here" :
+              download_failed ? "The download from the network failed" :
+                                "No complete download from another node "
+                                "seen yet",
               exact_fetch ? ZCL_PRESENT_STATUS_GREEN :
               download_failed ? ZCL_PRESENT_STATUS_RED :
                                 ZCL_PRESENT_STATUS_NEUTRAL,
@@ -228,7 +235,8 @@ bool zcl_native_presentation_publication_status_model_from_facts(
                                         transport_root, confirmation,
                                         local_node_id, package)) {
         (void)snprintf(why, why_cap,
-                       "exact package publication facts are unavailable");
+                       "the facts needed to show this package's publication "
+                       "are missing, so nothing can be shown");
         return false;
     }
 
@@ -269,16 +277,18 @@ bool zcl_native_presentation_publication_status_model_from_facts(
         (unsigned)provider_found + (unsigned)peer_discovered +
         (unsigned)exact_fetch;
     (void)snprintf(model->summary, sizeof(model->summary),
-                   "%u/5 re-derivable stages observed for package %.12s...; human confirmation remains in its exact response.",
+                   "%u of 5 publishing stages seen for package %.12s...; "
+                   "your confirmation is kept in its own separate response",
                    observed, package_root);
     (void)snprintf(model->exact_root, sizeof(model->exact_root), "%s",
                    package_root);
     npps_item(model, "confirmation", "HUMAN DECISION - Confirmation",
-              "Separate exact response; intentionally not re-derived",
+              "Kept in a separate confirmation response; this card does not "
+              "re-check it",
               ZCL_PRESENT_STATUS_YELLOW, false);
     npps_item(model, "local-commit", "LOCAL OBSERVATION - Local commit",
-              local_complete ? "Exact package is complete in this node" :
-                               "Not observed on this node",
+              local_complete ? "This exact package is complete on this node" :
+                               "Not seen on this node yet",
               local_complete ? ZCL_PRESENT_STATUS_GREEN :
                                ZCL_PRESENT_STATUS_NEUTRAL,
               local_complete);

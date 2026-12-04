@@ -703,8 +703,9 @@ static bool zwork_status_load_open(const char *workspace, const char *work,
     load->index = vcs_zcode_task_index_build(workspace, now);
     if (!load->index) {
         zwork_fail(reply, "WORK_INDEX_FAILED", "rebuild",
-                   "canonical task projection could not be rebuilt", true,
-                   false);
+                   "the task list for this workspace could not be rebuilt, so "
+                   "no work can be shown; check that the workspace path is "
+                   "right and readable, then try again", true, false);
         return false;
     }
     bool ambiguous = false;
@@ -714,8 +715,11 @@ static bool zwork_status_load_open(const char *workspace, const char *work,
     if (!load->entry || !load->goal) {
         zwork_fail(reply, ambiguous ? "AMBIGUOUS_WORK" : "WORK_NOT_FOUND",
                    "resolve", ambiguous
-                     ? "work prefix resolves to more than one canonical task"
-                     : "no verified canonical task matches this work alias",
+                     ? "this work name matches more than one task; use more "
+                       "characters of the task id, or \"latest\""
+                     : "no task with a readable goal matches this work name in "
+                       "this workspace; use \"latest\", or at least 8 "
+                       "characters of a task id",
                    false, false);
         zwork_status_load_close(load);
         return false;
@@ -726,7 +730,9 @@ static bool zwork_status_load_open(const char *workspace, const char *work,
         !zwork_policy_load(workspace, load->entry->proof_policy_root_hex,
                            &load->policy)) {
         zwork_fail(reply, "PATCH_SUMMARY_FAILED", "rebuild",
-                   "latest canonical patch or its source blobs could not be reverified",
+                   "the latest change set for this task could not be "
+                   "re-checked against its stored sources, so its status "
+                   "cannot be trusted",
                    false, false);
         zwork_status_load_close(load);
         return false;
@@ -801,7 +807,8 @@ static void zwork_status_render(struct zcl_command_reply *reply,
     json_free(&proof_json); json_free(&expert);
     if (!ok)
         zwork_fail(reply, "WORK_STATUS_OUTPUT", "render",
-                   "human work status could not be rendered", false, false);
+                   "the work status could not be assembled; nothing was "
+                   "changed", false, false);
 }
 
 void zcl_native_handle_zcode_work_status(

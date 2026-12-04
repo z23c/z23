@@ -124,8 +124,12 @@ static bool nc_bootwait_owner_ready(const char *datadir,
                                     : "BOOT_OWNER_UNVERIFIED",
         "execute", true, false,
         owner == NC_BOOT_OWNER_FREE
-            ? "the last beacon says serving, but no node holds the datadir; start the node and retry bootwait"
-            : "cannot verify the datadir owner lock; check pidfile access and retry bootwait",
+            ? "no node is running on this data directory now, so the ready "
+              "status on disk is left over from an earlier run; start the "
+              "node with this datadir, then run bootwait again"
+            : "the boot status says the node is ready, but a running node "
+              "could not be confirmed on this data directory; check that "
+              "zclassic23.pid there is readable, then run bootwait again",
         datadir);
     return false;
 }
@@ -143,6 +147,19 @@ static void nc_bootwait_serving_reply(const char *datadir, int polls,
     reply->exit_code = ZCL_COMMAND_EXIT_OK;
 }
 
+/* Meaning first, the reader's reason second; the bare reason when both would
+ * not fit, because the reply field truncates without a sign. */
+static const char *nc_bootstatus_unreadable(const char *why, char *message,
+                                             size_t cap)
+{
+    if (!why[0])
+        why = "no boot_status.json yet";
+    int n = snprintf(message, cap,
+                     "no boot status could be read (%s); the node may not "
+                     "have started with this data directory yet", why);
+    return n < 0 || (size_t)n >= cap ? why : message;
+}
+
 void zcl_native_handle_core_node_bootstatus(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -154,25 +171,31 @@ void zcl_native_handle_core_node_bootstatus(
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_DATADIR",
                                "normalize", false, false,
-                               "no datadir given and no --datadir default",
+                               "no data directory (datadir) was given and no "
+                               "default applies, so there is no node to "
+                               "check; add -datadir=DIR (or \"datadir\" in "
+                               "the JSON input), naming the folder the node "
+                               "runs from",
                                "core.node.bootstatus");
         nc_add_describe_next(reply, request->spec->path,
-                             "inspect the boot-status datadir input");
+                             "see how this command takes its datadir");
         return;
     }
 
     struct boot_status_snapshot snap;
-    char why[192];
+    char why[192], message[sizeof(reply->error.message)];
     if (!boot_status_read(datadir, &snap, why, sizeof(why))) {
         /* No beacon yet: the node has not started booting (or is a build
          * without the writer). Fail closed (exit 3) — never invent a status. */
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                                ZCL_COMMAND_EXIT_BLOCKED, "NO_BOOT_STATUS",
                                "execute", true, false,
-                               why[0] ? why : "no boot_status.json yet",
+                               nc_bootstatus_unreadable(why, message,
+                                                        sizeof(message)),
                                datadir);
         nc_add_string_next(reply, "core.node.bootwait", "datadir", datadir,
-                           "wait for the beacon to appear");
+                           "wait until the node writes its boot status and "
+                           "is ready");
         return;
     }
     (void)json_push_kv_str(&reply->data, "datadir", datadir);
@@ -196,8 +219,8 @@ static bool nc_bootwait_bounded_int(const struct json_value *input,
     }
     char msg[160];
     (void)snprintf(msg, sizeof(msg),
-                   "%s must be a JSON integer in the range %lld..%lld", key,
-                   (long long)lo, (long long)hi);
+                   "%s must be a whole number of milliseconds from %lld "
+                   "to %lld", key, (long long)lo, (long long)hi);
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                            ZCL_COMMAND_EXIT_INVALID, "INVALID_INPUT",
                            "normalize", false, false, msg,
