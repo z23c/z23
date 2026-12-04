@@ -66,7 +66,8 @@ static void baseline_worker(const char *repo_root, const char *log_path)
      * never holds them past the watcher's own lifetime. */
     if (!os_proc_close_inherited_fds()) {
         fprintf(stderr, "[vcs.devloop] initial baseline refused: could "
-                        "not close inherited descriptors: %s\n",
+                        "not close inherited descriptors: %s. Retry the dev loop; "
+                        "if this continues, check the process file-descriptor limits.\n",
                 strerror(errno));
         _exit(1);
     }
@@ -76,7 +77,8 @@ static void baseline_worker(const char *repo_root, const char *log_path)
     if (result.status == VCS_DEVLOOP_ANCHOR_OK)
         fprintf(stderr, "[vcs.devloop] initial baseline complete\n");
     else
-        fprintf(stderr, "[vcs.devloop] initial baseline failed: %s\n",
+        fprintf(stderr, "[vcs.devloop] initial baseline failed: %s. "
+                        "Check this repository's .zvcs/bootstrap.log before retrying.\n",
                 result.error[0] ? result.error : "unknown error");
     _exit(result.status == VCS_DEVLOOP_ANCHOR_OK ? 0 : 1);
 }

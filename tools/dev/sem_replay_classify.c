@@ -40,7 +40,9 @@ bool sr_keep_objects(const char *repo, const struct sr_snap *snap, const char *d
         snprintf(dst, sizeof(dst), "%s/%s.o", dir, snap->v[i].tu);
         ok = keep_one(src, dst);
         if (!ok)
-            fprintf(stderr, "sem-replay: cannot keep %s: %s\n", src, strerror(errno));
+            fprintf(stderr, "sem-replay: cannot preserve object %s: %s. "
+                            "Check that the build object exists and the backup directory "
+                            "is writable with enough free space, then retry.\n", src, strerror(errno));
     }
     return ok;
 }

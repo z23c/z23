@@ -161,7 +161,7 @@ int main(int argc, char **argv)
      * atomically, so concurrent creators can never replace each other. */
     struct stat st;
     if (!*argv[1] || lstat(argv[1], &st) == 0 || errno != ENOENT) {
-        fputs("output path unavailable\n", stderr);
+        fputs("Cannot use the output path. Choose a new directory name and check that its parent directory is accessible.\n", stderr);
         return 1;
     }
     struct byte_stream genesis;
@@ -176,13 +176,13 @@ int main(int argc, char **argv)
     }
     if (ok) ok = save_pair(argv[1], manifest, mlen, genesis.data, genesis.size);
     stream_free(&genesis);
-    if (!ok) { fputs("profile generation or exclusive output failed\n", stderr); return 1; }
+    if (!ok) { fputs("Could not generate or save the offline test profile. Check free space and parent-directory write permission, then retry with an unused output path.\n", stderr); return 1; }
     char hash_hex[65]; uint256_get_hex(&hash, hash_hex);
     fputs("profile=", stdout); profile_print_hex(p.digest, 32);
     printf(" genesis=%s catalog=", hash_hex); profile_print_hex(selected.catalog, 32);
     printf(" files=%s/result/{manifest.bin,genesis.bin}\n", argv[1]);
     if (fflush(stdout) != 0 || ferror(stdout)) {
-        fprintf(stderr, "Profile files published at %s/result. Identity output write failed.\n", argv[1]);
+        fprintf(stderr, "Profile files published at %s/result. Identity output write failed. Check the output destination; keep the published files before retrying.\n", argv[1]);
         return 1;
     }
     return 0;
