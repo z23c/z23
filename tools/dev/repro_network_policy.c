@@ -588,11 +588,11 @@ static int rnp_dispatch(const char *repo)
     if (repo == NULL || repo[0] == '\0')
         return rnp_fail("repo is required");
     if (strchr(repo, '\'') != NULL)
-        return rnp_fail("repo path is not safe to quote");
+        return rnp_fail("repo path is not safe to quote; use a checkout path without single quotes");
     if (rnp_keep_capture() != 0)
         return 1;
     if (rnp_sandbox(sandbox, sizeof sandbox) != 0)
-        return rnp_fail("could not create the policy sandbox");
+        return rnp_fail("could not create the policy sandbox; check temporary-directory permissions and available space");
     rc = rnp_body(repo, sandbox);
     rnp_rm(sandbox);
     if (rc != 0)

@@ -79,7 +79,8 @@ static int rps_usage(const char *argv0, int argc, char **argv)
     if (argc == 2 && argv != NULL && argv[1] != NULL &&
         strcmp(argv[1], "--check") == 0)
         return 0;
-    fprintf(stderr, "retrieval-profile-sweep: FAIL \xe2\x80\x94 usage: %s --check\n",
+    fprintf(stderr, "retrieval-profile-sweep: FAIL \xe2\x80\x94 usage: %s --check\n"
+                    "Run with --check to compare context-window profiles using the frozen evidence.\n",
             name);
     return 1;
 }

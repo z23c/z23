@@ -46,7 +46,8 @@ static int rx_usage(const char *argv0, int argc, char **argv)
                                                          : "retrieval-prefix-sweep";
     if (argc == 2 && argv != NULL && argv[1] != NULL && strcmp(argv[1], "--check") == 0)
         return 0;
-    fprintf(stderr, "retrieval-prefix-sweep: FAIL \xe2\x80\x94 usage: %s --check\n", name);
+    fprintf(stderr, "retrieval-prefix-sweep: FAIL \xe2\x80\x94 usage: %s --check\n"
+                    "Run with --check to replay the frozen six-prefix experiment.\n", name);
     return 1;
 }
 
