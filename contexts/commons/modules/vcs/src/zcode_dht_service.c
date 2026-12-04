@@ -464,8 +464,12 @@ dht_service_delegation_verified(struct vcs_zcode_dht_service *s,
       vcs_zcode_dht_delegation_verify(&s->delegation, s->genesis,
                                       p->local_noise_static, 0, NULL,
                                       p->now.wall_unix);
-  if (delegation_error == VCS_ZCODE_DHT_DELEGATION_OK)
+  if (delegation_error == VCS_ZCODE_DHT_DELEGATION_OK) {
+    /* A retry can load an operator-renewed document. Retire the old warning
+     * only after the replacement passes every verification check. */
+    blocker_clear("zcode_dht.own_delegation_expired");
     return true;
+  }
   snprintf(s->disabled_reason, sizeof(s->disabled_reason), "DELEGATION_%s",
            vcs_zcode_dht_delegation_error_string(delegation_error));
   vcs_zcode_dht_service_set_error(s, "local delegation verification failed");

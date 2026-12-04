@@ -5839,17 +5839,25 @@ static int test_own_delegation_expired_names_blocker(void) {
     memset(noise, 0x22, sizeof(noise));
     ASSERT(fixture_identity(dir, 0x61, genesis, noise));
 
-    /* fixture_identity signs with expiry=90000. Create at a wall time past
-     * that — the delegation load succeeds, verify does not. */
+    /* The expiry is exclusive: the last second before it is usable. */
+    struct vcs_zcode_dht_service *healthy =
+        fixture_service_at(dir, genesis, noise, 89999);
+    ASSERT(healthy != NULL);
+    struct vcs_zcode_dht_service_status status;
+    vcs_zcode_dht_service_status(healthy, &status);
+    ASSERT(status.enabled);
+    vcs_zcode_dht_service_free(healthy, test_time(89999));
+
+    /* fixture_identity signs with expiry=90000. Include the exact boundary,
+     * then retry past it: loading succeeds, verification does not. */
     for (int attempt = 0; attempt < 3; attempt++) {
       struct vcs_zcode_dht_service *s =
-          fixture_service_at(dir, genesis, noise, 90001 + (uint64_t)attempt);
+          fixture_service_at(dir, genesis, noise, 90000 + (uint64_t)attempt);
       ASSERT(s != NULL);
-      struct vcs_zcode_dht_service_status status;
       vcs_zcode_dht_service_status(s, &status);
       ASSERT(!status.enabled);
       ASSERT_STR_EQ(status.disabled_reason, "DELEGATION_expired");
-      vcs_zcode_dht_service_free(s, test_time(90001 + (uint64_t)attempt));
+      vcs_zcode_dht_service_free(s, test_time(90000 + (uint64_t)attempt));
     }
 
     struct blocker_snapshot snap[BLOCKER_CAP];
@@ -5865,6 +5873,35 @@ static int test_own_delegation_expired_names_blocker(void) {
     ASSERT(strcmp(snap[found].owner_subsystem, "zcode_dht") == 0);
     ASSERT(strstr(snap[found].reason, "master ZID seed") != NULL);
     ASSERT(strstr(snap[found].reason, "zcode.network.delegate") != NULL);
+
+    /* Simulate operator renewal with the same master and online keys. An
+     * invalid replacement must not clear the warning; a verified one must. */
+    struct vcs_zcode_dht_delegation previous, renewed;
+    uint8_t master[32];
+    char err[160];
+    memset(master, 0x61, sizeof(master));
+    ASSERT(vcs_zcode_dht_delegation_load(dir, &previous, err, sizeof(err)));
+    ASSERT_EQ(vcs_zcode_dht_delegation_sign(
+                  &renewed, genesis, previous.online_pubkey, noise, 120,
+                  previous.beacon_hash, 90000, 179000, 2, master),
+              VCS_ZCODE_DHT_DELEGATION_OK);
+    memory_cleanse(master, sizeof(master));
+    ASSERT(vcs_zcode_dht_delegation_save(dir, &renewed, err, sizeof(err)));
+    uint8_t wrong_noise[32];
+    memset(wrong_noise, 0x33, sizeof(wrong_noise));
+    healthy = fixture_service_at(dir, genesis, wrong_noise, 90003);
+    ASSERT(healthy != NULL);
+    vcs_zcode_dht_service_status(healthy, &status);
+    ASSERT(!status.enabled);
+    ASSERT(blocker_exists("zcode_dht.own_delegation_expired"));
+    vcs_zcode_dht_service_free(healthy, test_time(90003));
+
+    healthy = fixture_service_at(dir, genesis, noise, 90003);
+    ASSERT(healthy != NULL);
+    vcs_zcode_dht_service_status(healthy, &status);
+    ASSERT(status.enabled);
+    ASSERT(!blocker_exists("zcode_dht.own_delegation_expired"));
+    vcs_zcode_dht_service_free(healthy, test_time(90003));
 
     blocker_reset_for_testing();
     cleanup_fixture(dir);
