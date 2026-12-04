@@ -44,7 +44,9 @@ static int mal_add(struct mal_set *s, const char *path)
             return 0;
     n = strlen(path);
     if (s->n >= MAL_MAX || n >= RS_PATH)
-        return die("z23-lint: model-ar-lifecycle overflow\n", "");
+        return die("z23-lint: model-ar-lifecycle overflow — too many model "
+                   "files or a file path is too long; shorten the path or "
+                   "ask a maintainer to review the scan limits.\n", "");
     memcpy(s->p[s->n++], path, n + 1);
     return 0;
 }

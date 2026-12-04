@@ -365,7 +365,9 @@ static int crs_verdict(struct crs_viol *v, const struct bln_set *allowed,
 {
     int rc;
     if (v->overflow) {
-        fprintf(stderr, "%s: violation rows exceed %d\n", k_crs_gate,
+        fprintf(stderr, "%s: violation rows exceed %d; the report is "
+                "incomplete. Fix raw SQLite writes in smaller batches "
+                "and rerun this check.\n", k_crs_gate,
                 CRS_ROWS);
         return crs_done(2);
     }

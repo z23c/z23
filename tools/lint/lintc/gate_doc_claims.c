@@ -74,7 +74,10 @@ void dc_state_reset(void)
 int dc_viol_add(const char *fmt, ...)
 {
     if (dc_viol_n >= DC_VIOL) {
-        fprintf(stderr, "check_doc_claims: violations exceed %d\n", DC_VIOL);
+        fprintf(stderr, "check_doc_claims: violations exceed %d; the report "
+                "is incomplete. Use --scan DIR to check a smaller set of "
+                "documents, fix the reported claims, then rerun the full "
+                "check.\n", DC_VIOL);
         return 2;
     }
     va_list ap;
@@ -82,7 +85,9 @@ int dc_viol_add(const char *fmt, ...)
     int n = vsnprintf(dc_viol[dc_viol_n], DC_VIOL_SZ, fmt, ap);
     va_end(ap);
     if (ovf(n, DC_VIOL_SZ)) {
-        fprintf(stderr, "check_doc_claims: violation text exceeds %d\n",
+        fprintf(stderr, "check_doc_claims: violation text exceeds %d bytes; "
+                "a diagnostic could not fit. Shorten the claim or its "
+                "paths, then rerun this check.\n",
                 DC_VIOL_SZ);
         return 2;
     }
@@ -511,16 +516,20 @@ static int dc_run_tail(void)
 
 static void dc_print_help(void)
 {
-    puts("Lint gate - BOUND DOC CLAIMS (doc-freshness, HARD).");
+    puts("Check that annotated documentation claims still match the repository.");
     puts("");
     puts("  <!-- claim: <predicate> <arg> [<arg>] [# free-text note] -->");
     puts("");
     puts("Predicates: file-present, file-absent, symbol-present,");
-    puts("symbol-absent, gate-passes, gate-fails. The gate fails when a");
-    puts("predicate stops holding.");
+    puts("symbol-absent, gate-passes, gate-fails. Each predicate checks a");
+    puts("condition, such as whether a file exists. If a claim no longer");
+    puts("matches, update the documentation or fix the underlying code.");
     puts("");
     puts("Usage: z23-lint check-doc-claims [--global | --doc=PATH |");
     puts("       --list | --selftest | --scan DIR | --help]");
+    puts("");
+    puts("With no options, check tracked Markdown documents. Use --scan DIR");
+    puts("to check documents in another folder against this repository.");
 }
 
 /* The three tunables from the environment, each at its default unless it is
