@@ -33,8 +33,11 @@
  *      comparator (MATCH; every named divergence rule; the detail names
  *      the path and hashes), the receipts-directory scan (distinct build
  *      events agreeing byte-for-byte reproduce; one receipt does not; a
- *      tampered output is reported loudly), and the eligibility gates
- *      passing on a recorded reproduction with no quorum at all.
+ *      tampered output is reported loudly), the eligibility gates
+ *      passing on a recorded reproduction with no quorum at all, and the
+ *      SLH-DSA-SHAKE-192s independent reproduction attestation (domain
+ *      separation, disjoint signers, canonical text, address-wrap and
+ *      alias refusal, pin-before-verify, self-verify before publish).
  *   3c. zcode package attest import: a signed wire files into
  *      attestations/ through the handler (idempotent re-import), verify
  *      then counts the imported wires, a tampered wire is refused naming
@@ -116,6 +119,10 @@
 #include "vcs/package_recipe.h"
 #include "vcs/package_release.h"
 #include "vcs/package_reproduce.h"
+#include "vcs/package_reproduce_pq.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "vcs/package_verify_policy.h"
 #include "vcs/vcs.h"
 
@@ -3330,6 +3337,657 @@ static int zr_fail_invalid(const struct vcs_package_build_receipt *ref,
     return failures;
 }
 
+static bool zr_pq_zero(const uint8_t *p, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (p[i] != 0)
+            return false;
+    return true;
+}
+
+static void zr_pq_put(char *dst, const char *text)
+{
+    size_t n = strlen(text);
+    memset(dst, 0, VCS_PACKAGE_REPRODUCE_PQ_TEXT_LEN);
+    if (n < VCS_PACKAGE_REPRODUCE_PQ_TEXT_LEN)
+        memcpy(dst, text, n);
+}
+
+static void zr_pq_fill(struct vcs_package_reproduce_pq *c, const uint8_t *rpk,
+                       const uint8_t *bpk)
+{
+    memset(c, 0, sizeof *c);
+    memset(c->source_root, 0x11, 32);
+    memset(c->recipe_root, 0x22, 32);
+    memset(c->artifact_sha3, 0x33, 32);
+    memcpy(c->reproducer_pk, rpk, VCS_PACKAGE_REPRODUCE_PQ_PK_LEN);
+    memcpy(c->builder_pk, bpk, VCS_PACKAGE_REPRODUCE_PQ_PK_LEN);
+    c->reproduced_at_unix = 0x0102030405060708ull;
+    c->artifact_bytes = 0x1112131415161718ull;
+    c->repro_flags = 0xA1B2C3D4u;
+    zr_pq_put(c->target_triple, "x86_64-unknown-linux-gnu");
+    zr_pq_put(c->package_name, "commons/package_reproduce");
+}
+
+static bool zr_pq_key(uint8_t tag, uint8_t pk[VCS_PACKAGE_REPRODUCE_PQ_PK_LEN],
+                      uint8_t sk[VCS_PACKAGE_REPRODUCE_PQ_SK_LEN])
+{
+    uint8_t seed[72];
+    memset(seed, tag, sizeof seed);
+    return zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed, sizeof seed,
+                                      pk, VCS_PACKAGE_REPRODUCE_PQ_PK_LEN, sk,
+                                      VCS_PACKAGE_REPRODUCE_PQ_SK_LEN) ==
+           ZCL_SLHDSA_OK;
+}
+
+static int zr_pq_text(const uint8_t *rpk, const uint8_t *bpk)
+{
+    struct vcs_package_reproduce_pq c;
+    char big[64];
+    int failures = 0;
+    zr_pq_fill(&c, rpk, bpk);
+    ZV_CHECK("pq: structural commitments match",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    ZV_CHECK("pq: matches rejects a null attestation",
+             !vcs_package_reproduce_pq_matches_repro(
+                 NULL, c.source_root, c.recipe_root, c.artifact_sha3));
+    {
+        uint8_t want[32];
+        memset(want, 0x11, 32);
+        c.source_root[0] ^= 1;
+        ZV_CHECK("pq: one-bit source drift does not match",
+                 !vcs_package_reproduce_pq_matches_repro(
+                     &c, want, c.recipe_root, c.artifact_sha3));
+        zr_pq_fill(&c, rpk, bpk);
+        memset(want, 0x22, 32);
+        c.recipe_root[7] ^= 1;
+        ZV_CHECK("pq: one-bit recipe drift does not match",
+                 !vcs_package_reproduce_pq_matches_repro(
+                     &c, c.source_root, want, c.artifact_sha3));
+        zr_pq_fill(&c, rpk, bpk);
+        memset(want, 0x33, 32);
+        c.artifact_sha3[31] ^= 1;
+        ZV_CHECK("pq: one-bit artifact drift does not match",
+                 !vcs_package_reproduce_pq_matches_repro(
+                     &c, c.source_root, c.recipe_root, want));
+    }
+    zr_pq_fill(&c, rpk, bpk);
+    c.artifact_bytes = 0;
+    ZV_CHECK("pq: a zero-byte artifact is not a reproduction",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    memcpy(c.builder_pk, c.reproducer_pk, VCS_PACKAGE_REPRODUCE_PQ_PK_LEN);
+    ZV_CHECK("pq: identical signer keys are not independent",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    zr_pq_put(c.target_triple, "a-b");
+    ZV_CHECK("pq: minimal hyphenated triple is accepted",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "aarch64-pc-windows-msvc");
+    ZV_CHECK("pq: windows triple is accepted",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "x86_64-w64-mingw32");
+    ZV_CHECK("pq: mingw triple is accepted",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "a0_-z");
+    ZV_CHECK("pq: triple alphabet includes digits and underscore",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "a");
+    ZV_CHECK("pq: a triple without a hyphen is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "-a");
+    ZV_CHECK("pq: a leading hyphen is an empty triple segment",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "a-");
+    ZV_CHECK("pq: a trailing hyphen is an empty triple segment",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "a--b");
+    ZV_CHECK("pq: a doubled hyphen is an empty triple segment",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "A-b");
+    ZV_CHECK("pq: an uppercase triple is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "a-b.c");
+    ZV_CHECK("pq: a dotted triple is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.target_triple, "a/b");
+    ZV_CHECK("pq: a slashed triple is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    zr_pq_put(c.target_triple, "a-b");
+    c.target_triple[4] = 'x';
+    ZV_CHECK("pq: a non-zero triple pad is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    memset(c.target_triple, 'a', VCS_PACKAGE_REPRODUCE_PQ_TEXT_LEN);
+    c.target_triple[1] = '-';
+    ZV_CHECK("pq: a triple with no NUL is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    memset(big, 'b', 63);
+    big[0] = 'a';
+    big[1] = '-';
+    big[63] = '\0';
+    zr_pq_fill(&c, rpk, bpk);
+    zr_pq_put(c.target_triple, big);
+    ZV_CHECK("pq: a 63-character triple is accepted",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    zr_pq_put(c.package_name, "a0._/-z");
+    ZV_CHECK("pq: package name alphabet is accepted",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.package_name, "../x");
+    ZV_CHECK("pq: a relative package name is a name, not a path policy",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.package_name, "A");
+    ZV_CHECK("pq: an uppercase package name is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.package_name, "a b");
+    ZV_CHECK("pq: a spaced package name is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_put(c.package_name, "a\\b");
+    ZV_CHECK("pq: a backslash in a package name is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    c.package_name[0] = '\0';
+    ZV_CHECK("pq: an empty package name is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    c.package_name[strlen(c.package_name) + 1] = 'z';
+    ZV_CHECK("pq: a non-zero package-name pad is refused",
+             !vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3));
+    zr_pq_fill(&c, rpk, bpk);
+    c.artifact_bytes = UINT64_MAX;
+    c.reproduced_at_unix = 0;
+    memset(c.signature, 0xa5, 32);
+    ZV_CHECK("pq: the maximum artifact length is accepted",
+             vcs_package_reproduce_pq_matches_repro(
+                 &c, c.source_root, c.recipe_root, c.artifact_sha3) &&
+                 c.reproduced_at_unix == 0 && c.signature[0] == 0xa5);
+    return failures;
+}
+
+static int zr_pq_fast_sign(const uint8_t *rpk, const uint8_t *bpk,
+                           const uint8_t *sk)
+{
+    struct vcs_package_reproduce_pq c;
+    uint8_t out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + 8];
+    size_t len = 91;
+    int failures = 0;
+    zr_pq_fill(&c, rpk, bpk);
+    memset(out, 0xa5, sizeof out);
+    ZV_CHECK("pq: sign rejects a null claim",
+             vcs_package_reproduce_pq_sign(NULL, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT &&
+                 len == 91 && out[0] == 0xa5);
+    ZV_CHECK("pq: sign rejects a null secret",
+             vcs_package_reproduce_pq_sign(&c, NULL,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT);
+    ZV_CHECK("pq: sign rejects a null output",
+             vcs_package_reproduce_pq_sign(&c, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, NULL,
+                                           sizeof out, &len) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT);
+    ZV_CHECK("pq: sign rejects a null length",
+             vcs_package_reproduce_pq_sign(&c, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, NULL) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT);
+    len = 91;
+    ZV_CHECK("pq: a short secret is an argument error and clears the wire",
+             vcs_package_reproduce_pq_sign(&c, sk, 95, out, sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT &&
+                 len == 0 && zr_pq_zero(out, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN) &&
+                 out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN] == 0xa5);
+    memset(out, 0xa5, sizeof out);
+    len = 91;
+    ZV_CHECK("pq: a short output buffer is range and clears only that buffer",
+             vcs_package_reproduce_pq_sign(
+                 &c, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                 VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN - 1, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 len == 0 &&
+                 zr_pq_zero(out, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN - 1) &&
+                 out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN - 1] == 0xa5);
+    return failures;
+}
+
+static int zr_pq_fast_claim(const uint8_t *rpk, const uint8_t *bpk,
+                            const uint8_t *sk)
+{
+    struct vcs_package_reproduce_pq c;
+    uint8_t out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + 8];
+    size_t len = 91;
+    int failures = 0;
+    zr_pq_fill(&c, rpk, bpk);
+    c.artifact_bytes = 0;
+    memset(out, 0xa5, sizeof out);
+    ZV_CHECK("pq: sign names a zero-byte artifact",
+             vcs_package_reproduce_pq_sign(&c, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_BYTES &&
+                 len == 0 && zr_pq_zero(out, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN));
+    zr_pq_fill(&c, rpk, bpk);
+    memcpy(c.builder_pk, c.reproducer_pk, VCS_PACKAGE_REPRODUCE_PQ_PK_LEN);
+    memset(out, 0xa5, sizeof out);
+    len = 91;
+    ZV_CHECK("pq: sign refuses a builder key equal to the reproducer",
+             vcs_package_reproduce_pq_sign(&c, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_INDEPENDENT &&
+                 len == 0 && zr_pq_zero(out, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN));
+    zr_pq_fill(&c, rpk, bpk);
+    zr_pq_put(c.target_triple, "nohyphen");
+    memset(out, 0xa5, sizeof out);
+    len = 91;
+    ZV_CHECK("pq: sign names a bad target triple",
+             vcs_package_reproduce_pq_sign(&c, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_TEXT &&
+                 len == 0 && zr_pq_zero(out, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN) &&
+                 out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN] == 0xa5);
+    zr_pq_fill(&c, rpk, bpk);
+    zr_pq_put(c.package_name, "Bad");
+    memset(out, 0xa5, sizeof out);
+    len = 91;
+    ZV_CHECK("pq: sign names a bad package name",
+             vcs_package_reproduce_pq_sign(&c, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_TEXT &&
+                 len == 0);
+    return failures;
+}
+
+enum { ZR_PQ_SLACK = 256 };
+
+static int zr_pq_alias(const struct vcs_package_reproduce_pq *claim,
+                       const uint8_t *sk)
+{
+    union {
+        struct vcs_package_reproduce_pq claim;
+        unsigned char bytes[sizeof(struct vcs_package_reproduce_pq) + ZR_PQ_SLACK];
+    } obj, obj_before;
+    union {
+        size_t out_len;
+        unsigned char bytes[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + ZR_PQ_SLACK];
+    } lenu, len_before;
+    union {
+        unsigned char bytes[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + ZR_PQ_SLACK];
+        uint8_t sk[VCS_PACKAGE_REPRODUCE_PQ_SK_LEN];
+    } sku, sk_before;
+    union {
+        struct vcs_package_reproduce_pq parsed;
+        unsigned char bytes[sizeof(struct vcs_package_reproduce_pq) + ZR_PQ_SLACK];
+    } ver, ver_before;
+    uint8_t wire[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN];
+    struct vcs_package_reproduce_pq parsed, parsed_before;
+    uint8_t separate[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN];
+    size_t len = 91;
+    int failures = 0;
+
+    memset(&obj, 0xa5, sizeof obj);
+    obj.claim = *claim;
+    memcpy(obj.claim.signature, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN);
+    memcpy(&obj_before, &obj, sizeof obj);
+    ZV_CHECK("pq: output overlapping the claim is alias",
+             vcs_package_reproduce_pq_sign(
+                 &obj.claim, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, obj.bytes,
+                 sizeof obj.bytes, &len) == VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 len == 91 && memcmp(&obj, &obj_before, sizeof obj) == 0);
+    memset(separate, 0xa5, sizeof separate);
+    len = 91;
+    ZV_CHECK("pq: secret living inside the claim is alias",
+             vcs_package_reproduce_pq_sign(
+                 &obj.claim, obj.claim.signature, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN,
+                 separate, sizeof separate, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 len == 91 && separate[0] == 0xa5);
+    memory_cleanse(&obj, sizeof obj);
+
+    memset(&lenu, 0xa5, sizeof lenu);
+    memcpy(&len_before, &lenu, sizeof lenu);
+    ZV_CHECK("pq: out_len inside the full output span is alias",
+             vcs_package_reproduce_pq_sign(
+                 claim, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, lenu.bytes,
+                 sizeof lenu.bytes, &lenu.out_len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 memcmp(&lenu, &len_before, sizeof lenu) == 0);
+
+    memset(&sku, 0xa5, sizeof sku);
+    memcpy(sku.bytes, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN);
+    memcpy(&sk_before, &sku, sizeof sku);
+    len = 91;
+    ZV_CHECK("pq: secret overlapping the full output span is alias",
+             vcs_package_reproduce_pq_sign(
+                 claim, sku.bytes, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, sku.bytes + 16,
+                 sizeof sku.bytes - 16, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 len == 91 && memcmp(&sku, &sk_before, sizeof sku) == 0);
+    memory_cleanse(&sku, sizeof sku);
+    memory_cleanse(&sk_before, sizeof sk_before);
+
+    memset(&ver, 0xa5, sizeof ver);
+    memcpy(&ver_before, &ver, sizeof ver);
+    ZV_CHECK("pq: verify output overlapping the wire is alias",
+             vcs_package_reproduce_pq_verify(
+                 ver.bytes, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN, NULL, 0,
+                 &ver.parsed) == VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 memcmp(&ver, &ver_before, sizeof ver) == 0);
+    memset(wire, 0x5a, sizeof wire);
+    memset(&parsed, 0xa5, sizeof parsed);
+    parsed_before = parsed;
+    ZV_CHECK("pq: a pin inside the wire is alias",
+             vcs_package_reproduce_pq_verify(
+                 wire, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN,
+                 wire + VCS_PACKAGE_REPRODUCE_PQ_OFF_REPRODUCER,
+                 VCS_PACKAGE_REPRODUCE_PQ_PK_LEN, &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 memcmp(&parsed, &parsed_before, sizeof parsed) == 0);
+    memset(&obj, 0xa5, sizeof obj);
+    obj.claim = *claim;
+    memcpy(&obj_before, &obj, sizeof obj);
+    memset(separate, 0xa5, sizeof separate);
+    ZV_CHECK("pq: out_len overlapping the claim is alias",
+             vcs_package_reproduce_pq_sign(
+                 &obj.claim, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, separate,
+                 sizeof separate, (size_t *)&obj.claim) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ALIAS &&
+                 separate[0] == 0xa5 &&
+                 memcmp(&obj, &obj_before, sizeof obj) == 0);
+    memory_cleanse(&obj, sizeof obj);
+    return failures;
+}
+
+static int zr_pq_wrap(const struct vcs_package_reproduce_pq *claim,
+                      const uint8_t *sk)
+{
+    union {
+        unsigned char bytes[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + 8];
+        struct vcs_package_reproduce_pq parsed;
+    } out, before;
+    struct vcs_package_reproduce_pq parsed, parsed_before;
+    size_t len = 91;
+    uint8_t *hi = (uint8_t *)(uintptr_t)(UINTPTR_MAX - 16u);
+    size_t *hi_len = (size_t *)(uintptr_t)(UINTPTR_MAX - 2u);
+    uint8_t *lo = (uint8_t *)(uintptr_t)16u;
+    int failures = 0;
+
+    memset(&out, 0xa5, sizeof out);
+    memcpy(&before, &out, sizeof out);
+    ZV_CHECK("pq: an output span that wraps is range",
+             vcs_package_reproduce_pq_sign(claim, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, hi,
+                                           64, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 len == 91 && memcmp(&out, &before, sizeof out) == 0);
+    ZV_CHECK("pq: an out_len that wraps is range",
+             vcs_package_reproduce_pq_sign(
+                 claim, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out.bytes,
+                 sizeof out.bytes, hi_len) == VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 memcmp(&out, &before, sizeof out) == 0);
+    ZV_CHECK("pq: full out_cap of SIZE_MAX wraps",
+             vcs_package_reproduce_pq_sign(
+                 claim, sk, VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out.bytes, SIZE_MAX,
+                 &len) == VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 len == 91 && memcmp(&out, &before, sizeof out) == 0);
+    ZV_CHECK("pq: a secret span that wraps is range",
+             vcs_package_reproduce_pq_sign(claim, hi,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN,
+                                           out.bytes, sizeof out.bytes, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 len == 91 && memcmp(&out, &before, sizeof out) == 0);
+    memset(&parsed, 0xa5, sizeof parsed);
+    parsed_before = parsed;
+    ZV_CHECK("pq: a verify wire that wraps is range",
+             vcs_package_reproduce_pq_verify(hi, 64, NULL, 0, &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 memcmp(&parsed, &parsed_before, sizeof parsed) == 0);
+    ZV_CHECK("pq: a verify length of SIZE_MAX wraps",
+             vcs_package_reproduce_pq_verify(out.bytes, SIZE_MAX, NULL, 0,
+                                            &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_RANGE &&
+                 memcmp(&parsed, &parsed_before, sizeof parsed) == 0);
+    ZV_CHECK("pq: a short low wire is an argument and is not read",
+             vcs_package_reproduce_pq_verify(lo, 128, NULL, 0, &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT &&
+                 memcmp(&parsed, &parsed_before, sizeof parsed) == 0);
+    ZV_CHECK("pq: a null pin with a length is an argument",
+             vcs_package_reproduce_pq_verify(out.bytes,
+                                            VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN,
+                                            NULL, 48, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT);
+    ZV_CHECK("pq: verify rejects a null wire",
+             vcs_package_reproduce_pq_verify(NULL, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN,
+                                            NULL, 0, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT);
+    ZV_CHECK("pq: verify rejects a null output",
+             vcs_package_reproduce_pq_verify(out.bytes,
+                                            VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN,
+                                            NULL, 0, NULL) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT);
+    return failures;
+}
+
+static int zr_pq_publish(const uint8_t *rpk, const uint8_t *sk,
+                         const uint8_t *bpk, struct vcs_package_reproduce_pq *claim,
+                         uint8_t *out, size_t out_cap, size_t *len)
+{
+    uint8_t again[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN];
+    size_t len2 = 0;
+    int failures = 0;
+    static const uint8_t time_le[8] = {0x08, 0x07, 0x06, 0x05,
+                                      0x04, 0x03, 0x02, 0x01};
+    static const uint8_t bytes_le[8] = {0x18, 0x17, 0x16, 0x15,
+                                       0x14, 0x13, 0x12, 0x11};
+    static const uint8_t flags_le[4] = {0xd4, 0xc3, 0xb2, 0xa1};
+
+    zr_pq_fill(claim, rpk, bpk);
+    memset(claim->signature, 0x5a, 32);
+    memset(out, 0xa5, out_cap);
+    ZV_CHECK("pq: shake-192s signature length is 16224",
+             zcl_slhdsa_envelope_sig_len(ZCL_SLHDSA_ENV_SHAKE_192S) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_SIG_LEN &&
+                 zcl_slhdsa_envelope_domain_valid(
+                     VCS_PACKAGE_REPRODUCE_PQ_DOMAIN) &&
+                 strcmp(VCS_PACKAGE_REPRODUCE_PQ_DOMAIN,
+                        "z23.commons.package_reproduce.pq.v1") == 0);
+    ZV_CHECK("pq: sign publishes a self-verified attestation",
+             vcs_package_reproduce_pq_sign(claim, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           out_cap, len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_OK &&
+                 *len == VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN &&
+                 out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN] == 0xa5);
+    ZV_CHECK("pq: time, length and flags are little endian",
+             memcmp(out + VCS_PACKAGE_REPRODUCE_PQ_OFF_TIME, time_le, 8) == 0 &&
+                 memcmp(out + VCS_PACKAGE_REPRODUCE_PQ_OFF_BYTES, bytes_le, 8) ==
+                     0 &&
+                 memcmp(out + VCS_PACKAGE_REPRODUCE_PQ_OFF_FLAGS, flags_le, 4) ==
+                     0);
+    memset(claim->signature, 0xa5, sizeof claim->signature);
+    ZV_CHECK("pq: signing is deterministic and ignores the input signature",
+             vcs_package_reproduce_pq_sign(claim, sk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, again,
+                                           sizeof again, &len2) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_OK &&
+                 len2 == *len && memcmp(out, again, *len) == 0);
+    return failures;
+}
+
+static int zr_pq_open(const uint8_t *rpk, const uint8_t *bpk, const uint8_t *out,
+                      size_t len)
+{
+    struct vcs_package_reproduce_pq parsed;
+    int failures = 0;
+    ZV_CHECK("pq: verify accepts an unpinned attestation",
+             vcs_package_reproduce_pq_verify(out, len, NULL, 0, &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_OK &&
+                 parsed.reproduced_at_unix == 0x0102030405060708ull &&
+                 parsed.artifact_bytes == 0x1112131415161718ull &&
+                 parsed.repro_flags == 0xA1B2C3D4u &&
+                 strcmp(parsed.target_triple, "x86_64-unknown-linux-gnu") == 0 &&
+                 strcmp(parsed.package_name, "commons/package_reproduce") == 0 &&
+                 memcmp(parsed.reproducer_pk, rpk, 48) == 0 &&
+                 memcmp(parsed.builder_pk, bpk, 48) == 0 &&
+                 memcmp(parsed.reproducer_pk, parsed.builder_pk, 48) != 0);
+    ZV_CHECK("pq: the parsed attestation matches the reproduction",
+             vcs_package_reproduce_pq_matches_repro(
+                 &parsed, parsed.source_root, parsed.recipe_root,
+                 parsed.artifact_sha3));
+    ZV_CHECK("pq: the reproducer pin is accepted",
+             vcs_package_reproduce_pq_verify(out, len, rpk,
+                                            VCS_PACKAGE_REPRODUCE_PQ_PK_LEN,
+                                            &parsed) == VCS_PACKAGE_REPRODUCE_PQ_OK);
+    return failures;
+}
+
+static int zr_pq_signed(const uint8_t *rpk, const uint8_t *sk,
+                        const uint8_t *bpk, const uint8_t *bsk)
+{
+    struct vcs_package_reproduce_pq claim, parsed, wrong;
+    uint8_t out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN + 8];
+    uint8_t again[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN];
+    uint8_t badpin[VCS_PACKAGE_REPRODUCE_PQ_PK_LEN];
+    size_t len = 0;
+    int failures = zr_pq_publish(rpk, sk, bpk, &claim, out, sizeof out, &len);
+    if (len != VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN)
+        return failures;
+    failures += zr_pq_open(rpk, bpk, out, len);
+    memcpy(badpin, rpk, sizeof badpin);
+    badpin[0] ^= 1;
+    ZV_CHECK("pq: a wrong pin is refused before the signature matters",
+             vcs_package_reproduce_pq_verify(out, len, badpin, sizeof badpin,
+                                            &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_PIN);
+    memcpy(again, out, len);
+    again[len - 1] ^= 1;
+    ZV_CHECK("pq: a wrong pin wins over a tampered signature",
+             vcs_package_reproduce_pq_verify(again, len, badpin, sizeof badpin,
+                                            &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_PIN);
+    ZV_CHECK("pq: a tampered signature is refused",
+             vcs_package_reproduce_pq_verify(again, len, NULL, 0, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_SIGNATURE);
+    ZV_CHECK("pq: a correct pin still refuses a tampered signature",
+             vcs_package_reproduce_pq_verify(again, len, rpk,
+                                            VCS_PACKAGE_REPRODUCE_PQ_PK_LEN,
+                                            &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_SIGNATURE);
+    memcpy(again, out, len);
+    again[0] ^= 1;
+    ZV_CHECK("pq: a tampered source root is refused",
+             vcs_package_reproduce_pq_verify(again, len, rpk,
+                                            VCS_PACKAGE_REPRODUCE_PQ_PK_LEN,
+                                            &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_SIGNATURE);
+    memcpy(again, out, len);
+    again[VCS_PACKAGE_REPRODUCE_PQ_OFF_FLAGS] ^= 1;
+    ZV_CHECK("pq: a tampered flag byte is refused",
+             vcs_package_reproduce_pq_verify(again, len, NULL, 0, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_SIGNATURE);
+    memcpy(again, out, len);
+    memcpy(again + VCS_PACKAGE_REPRODUCE_PQ_OFF_BUILDER,
+           again + VCS_PACKAGE_REPRODUCE_PQ_OFF_REPRODUCER,
+           VCS_PACKAGE_REPRODUCE_PQ_PK_LEN);
+    ZV_CHECK("pq: verify refuses equal keys before the signature",
+             vcs_package_reproduce_pq_verify(again, len, NULL, 0, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_INDEPENDENT);
+    memcpy(again, out, len);
+    memset(again + VCS_PACKAGE_REPRODUCE_PQ_OFF_BYTES, 0, 8);
+    ZV_CHECK("pq: verify refuses a zero artifact length",
+             vcs_package_reproduce_pq_verify(again, len, NULL, 0, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_BYTES);
+    memcpy(again, out, len);
+    again[VCS_PACKAGE_REPRODUCE_PQ_OFF_TRIPLE] = 'A';
+    ZV_CHECK("pq: verify refuses a non-canonical triple",
+             vcs_package_reproduce_pq_verify(again, len, NULL, 0, &parsed) ==
+                 VCS_PACKAGE_REPRODUCE_PQ_ERR_TEXT);
+    memset(&parsed, 0x3c, sizeof parsed);
+    wrong = parsed;
+    ZV_CHECK("pq: a short wire is an argument and leaves the output",
+             vcs_package_reproduce_pq_verify(out, len - 1, NULL, 0, &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT &&
+                 memcmp(&parsed, &wrong, sizeof parsed) == 0);
+    ZV_CHECK("pq: a short pin is an argument and leaves the output",
+             vcs_package_reproduce_pq_verify(out, len, rpk, 47, &parsed) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_ARGUMENT &&
+                 memcmp(&parsed, &wrong, sizeof parsed) == 0);
+    wrong = claim;
+    memset(out, 0xa5, sizeof out);
+    len = 91;
+    ZV_CHECK("pq: a builder secret cannot sign the reproducer attestation",
+             vcs_package_reproduce_pq_sign(&wrong, bsk,
+                                           VCS_PACKAGE_REPRODUCE_PQ_SK_LEN, out,
+                                           sizeof out, &len) ==
+                     VCS_PACKAGE_REPRODUCE_PQ_ERR_SIGNATURE &&
+                 len == 0 && zr_pq_zero(out, VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN) &&
+                 out[VCS_PACKAGE_REPRODUCE_PQ_WIRE_LEN] == 0xa5);
+    return failures;
+}
+
+static int zr_pq_attest(void)
+{
+    uint8_t rpk[VCS_PACKAGE_REPRODUCE_PQ_PK_LEN];
+    uint8_t bpk[VCS_PACKAGE_REPRODUCE_PQ_PK_LEN];
+    uint8_t rsk[VCS_PACKAGE_REPRODUCE_PQ_SK_LEN];
+    uint8_t bsk[VCS_PACKAGE_REPRODUCE_PQ_SK_LEN];
+    struct vcs_package_reproduce_pq claim;
+    int failures = 0;
+    int keys_ok;
+    memset(rpk, 0, sizeof rpk);
+    memset(bpk, 0, sizeof bpk);
+    memset(rsk, 0, sizeof rsk);
+    memset(bsk, 0, sizeof bsk);
+    keys_ok = zr_pq_key(0x41, rpk, rsk) && zr_pq_key(0x42, bpk, bsk) &&
+              memcmp(rpk, bpk, sizeof rpk) != 0;
+    ZV_CHECK("pq: two distinct shake-192s keys", keys_ok);
+    if (keys_ok) {
+        failures += zr_pq_text(rpk, bpk);
+        failures += zr_pq_fast_sign(rpk, bpk, rsk);
+        failures += zr_pq_fast_claim(rpk, bpk, rsk);
+        zr_pq_fill(&claim, rpk, bpk);
+        failures += zr_pq_alias(&claim, rsk);
+        failures += zr_pq_wrap(&claim, rsk);
+        failures += zr_pq_signed(rpk, rsk, bpk, bsk);
+    }
+    memory_cleanse(rsk, sizeof rsk);
+    memory_cleanse(bsk, sizeof bsk);
+    ZV_CHECK("pq: fixture secret keys are cleansed",
+             zr_pq_zero(rsk, sizeof rsk) && zr_pq_zero(bsk, sizeof bsk));
+    return failures;
+}
+
 static int t_reproduce(void)
 {
     int failures = 0;
@@ -3386,6 +4044,7 @@ static int t_reproduce(void)
      * verdict a solo, single-toolchain publisher gets is identical to a
      * two-toolchain publisher's. */
     failures += zr_owner_directive(package_root, recipe_root);
+    failures += zr_pq_attest();
     return failures;
 }
 
