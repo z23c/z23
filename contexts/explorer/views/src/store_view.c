@@ -426,10 +426,10 @@ static size_t store_emit_json(struct json_value *doc, const char *status,
 const char *store_order_status_text(int status)
 {
     switch (status) {
-    case STORE_ORDER_PENDING: return "Pending Payment";
+    case STORE_ORDER_PENDING: return "Pending Payment: waiting for your payment";
     case STORE_ORDER_PAID: return "Payment Received";
     case STORE_ORDER_SENT: return "Tokens Sent";
-    case STORE_ORDER_FAILED: return "Mint Failed (contact support)";
+    case STORE_ORDER_FAILED: return "Could not create your tokens. Contact the store for help.";
     default: return "Unknown";
     }
 }

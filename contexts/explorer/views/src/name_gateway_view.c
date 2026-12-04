@@ -213,7 +213,7 @@ size_t name_gateway_view_unavailable(const char *name, const char *target,
         "<main id='content'>"
         "<h1>%s</h1>"
         "<div class='card'>"
-        "<h3>Not relayed <span class='pill pill-warn'>%s</span></h3>"
+        "<h3>Could not load this page <span class='pill pill-warn'>%s</span></h3>"
         "<p>%s</p>"
         "<div class='kv'><b>target</b><span class='val mono'>%s</span></div>",
         safe_name, safe_code, safe_msg, safe_target);
@@ -226,7 +226,7 @@ size_t name_gateway_view_unavailable(const char *name, const char *target,
             safe_host);
     }
     SITE_APPEND(off, body, sizeof(body),
-        "<p><a href='/names/%s'>See this name's on-chain record</a> &middot; "
+        "<p><a href='/names/%s'>See this name's details</a> &middot; "
         "<a href='/names'>&larr; all names</a></p></div>", safe_name);
     n = name_view_body_end(body + off, sizeof(body) - off);
     if (n > 0) off += (size_t)n;

@@ -563,10 +563,10 @@ size_t name_view_register_result(const char *name, const char *value,
 static const char *name_error_headline(enum name_resolve_status s)
 {
     switch (s) {
-    case NAME_RESOLVE_MALFORMED:            return "That is not a name";
+    case NAME_RESOLVE_MALFORMED:            return "Check the name and try again";
     case NAME_RESOLVE_ABSENT:               return "Nobody has claimed this name";
-    case NAME_RESOLVE_NO_SUCH_TARGET:       return "Registered, but not for that";
-    case NAME_RESOLVE_TYPE_UNKNOWN:         return "No such target type";
+    case NAME_RESOLVE_NO_SUCH_TARGET:       return "This name has no address for the service you requested";
+    case NAME_RESOLVE_TYPE_UNKNOWN:         return "This service type is not supported";
     case NAME_RESOLVE_REGISTRY_UNAVAILABLE: return "Cannot look that up right now";
     case NAME_RESOLVE_OK:                   break;
     }
