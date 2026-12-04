@@ -66,10 +66,9 @@ void boot_seed_fresh_genesis(struct main_state *ms, const struct chain_params *p
         reducer_ingest_try_seed_anchor(0, g->phashBlock->data, "fresh-genesis-boot");
         return;
     }
-    LOG_INFO("boot", "fresh-genesis seed withheld: the header chain (best h=%d) owns the "
-             "compiled checkpoint, nothing is applied (tip_finalize cursor 0, empty "
-             "tip_finalize_log, no coins frontier, no install stamp) and the installable "
-             "bundle %s is staged; every cursor stays 0 for the checkpoint install, as on "
-             "the first boot",
+    LOG_INFO("boot", "Preparing the first start from a verified checkpoint: "
+             "downloaded block headers (best height=%d) match the built-in checkpoint "
+             "and bundle %s is ready to install. No chain state has been applied yet; "
+             "keeping the starting position unchanged for installation. No action needed.",
              ms->pindex_best_header ? ms->pindex_best_header->nHeight : -1, bundle);
 }

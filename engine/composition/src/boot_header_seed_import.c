@@ -171,9 +171,9 @@ static bool hsi_seed_marked_failed(const char *src)
 {
     char failp[PATH_MAX];
     if (!hsi_failed_marker_path(src, failp, sizeof(failp))) {
-        LOG_WARN(HSI_SUBSYS, "header-seed import skipped: the never-stuck "
-                 "marker path for %s does not fit, so a discarded seed could "
-                 "not be remembered", src);
+        LOG_WARN(HSI_SUBSYS, "header-seed import skipped: the failure-record "
+                 "path for %s is too long to remember a failed import; "
+                 "use a shorter data directory path", src);
         return true;
     }
     if (access(failp, F_OK) != 0)
@@ -193,12 +193,12 @@ static void hsi_mark_seed_failed(const char *src)
     int fd = open(failp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         LOG_WARN(HSI_SUBSYS, "header-seed import: could not write the "
-                 "never-stuck marker %s: %s", failp, strerror(errno));
+                 "failed-import record %s: %s; check available disk space and directory permissions", failp, strerror(errno));
         return;
     }
     if (close(fd) != 0)
-        LOG_WARN(HSI_SUBSYS, "header-seed import: close of the never-stuck "
-                 "marker %s failed: %s", failp, strerror(errno));
+        LOG_WARN(HSI_SUBSYS, "header-seed import: could not close the "
+                 "failed-import record %s: %s; check the disk for errors", failp, strerror(errno));
 }
 
 /* Release the NAME of the arena the seed's flat load mapped beside the seed.
@@ -212,8 +212,8 @@ static void hsi_release_seed_arena_name(const char *dir)
     if (n < 0 || (size_t)n >= sizeof(arena))
         return; /* unreachable: dir is shorter than the seed path */
     if (unlink(arena) != 0 && errno != ENOENT)
-        LOG_WARN(HSI_SUBSYS, "header-seed import: could not unlink the loader "
-                 "arena %s: %s", arena, strerror(errno));
+        LOG_WARN(HSI_SUBSYS, "header-seed import: could not remove the temporary "
+                 "loading file %s: %s; check directory permissions", arena, strerror(errno));
 }
 
 /* An import by an earlier version kept a replaceable stub aside at

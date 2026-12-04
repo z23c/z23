@@ -155,8 +155,8 @@ void boot_bundle_fetch_arm_peer_seeds(struct node_db *ndb)
     if (n <= 0) {
         LOG_INFO(BBFPS_SUBSYS,
                  "peer-discovered seeds: no peer has advertised a file service "
-                 "to this node yet (file_services table empty) — the "
-                 "instant-on seed set falls back to operator-named seeds only");
+                 "to this node yet — startup downloads will use only the "
+                 "sources you configured");
         return;
     }
     if (n > BBFPS_MAX)
@@ -185,19 +185,19 @@ void boot_bundle_fetch_arm_peer_seeds(struct node_db *ndb)
 
     if (g_armed_count == 0) {
         LOG_INFO(BBFPS_SUBSYS,
-                 "peer-discovered seeds: %d cached peer endpoint(s), none "
-                 "usable (%zu advertised no port, %zu unusable address) — "
-                 "operator-named seeds only",
+                 "peer-discovered seeds: %d saved peer download address(es), none "
+                 "usable (%zu missing a port, %zu unusable address) — "
+                 "startup downloads will use only the sources you configured",
                  n, skipped_no_port, skipped_addr);
         return;
     }
 
     boot_bundle_fetch_set_peer_source(bbfps_provide, NULL);
     LOG_INFO(BBFPS_SUBSYS,
-             "peer-discovered seeds: armed %zu of %d cached peer file-service "
-             "endpoint(s) advertised over zfileaddr — instant-on can now find "
-             "a bundle seed with no operator flag (an address only; every byte "
-             "stays content-verified and the install stays checkpoint-bound)",
+             "peer-discovered seeds: ready to try %zu of %d saved peer download "
+             "address(es) — startup can now look for a bundle without extra "
+             "configuration. Downloaded content will still be verified and "
+             "installation must match the checkpoint",
              g_armed_count, n);
 }
 
