@@ -182,7 +182,7 @@ struct zcl_result task_list_action(struct task_list *list, uint32_t action)
 {
     if (!list || !list->editor) return ZCL_ERR(-1, "task-list: durable editor required");
     tl_read_notice(list);
-    if (action >= 4) return tl_failure(list, ZCL_ERR(-1, "Unknown task action."));
+    if (action >= 4) return tl_failure(list, ZCL_ERR(-1, "This action is unavailable. Choose an action shown in Tasks."));
     if (list->updates && list->update) return task_update_panel_action(list, action);
     if (list->menu) return tl_menu(list, action);
     if (action == 3) {
@@ -459,7 +459,7 @@ static void tl_summary(const struct task_list *list, struct zcl_present_model_v1
 
 struct zcl_result task_list_model(const struct task_list *list, struct zcl_present_model_v1 *model)
 {
-    if (!list || !list->editor || !model) return ZCL_ERR(-1, "task-list: visual owner and output required");
+    if (!list || !list->editor || !model) return ZCL_ERR(-1, "Could not display your task list. Copy any unsaved text before reopening Tasks.");
     ZCL_CHECK(task_editor_model(list->editor, model));
     model->kind = ZCL_PRESENT_MODEL_TABLE;
     model->item_count = 0;

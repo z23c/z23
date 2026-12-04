@@ -122,7 +122,7 @@ struct zcl_result task_editor_select(struct task_editor *editor, uint64_t id)
     if (!editor || editor->pending || editor->dirty)
         return ZCL_ERR(-1, "task-editor: save the current draft before changing selection");
     if (id && !te_selected(editor, id))
-        return ZCL_ERR(-1, "task-editor: selected task no longer exists");
+        return ZCL_ERR(-1, "This task is no longer available. Choose another task.");
     editor->selected_id = id;
     editor->closing = false;
     te_title(editor);
@@ -135,7 +135,7 @@ struct zcl_result task_editor_type(struct task_editor *editor,
     uint8_t character, bool backspace)
 {
     if (!editor || editor->edit_serial == UINT64_MAX)
-        return ZCL_ERR(-1, "task-editor: edit state is unavailable or exhausted");
+        return ZCL_ERR(-1, "Editing cannot continue. Copy any unsaved text before reopening Tasks.");
     if (!zcl_present_window_form_edit_v1(&editor->form, 0, character, backspace))
         return ZCL_OK;
     te_observe(editor);
@@ -183,7 +183,7 @@ static struct zcl_result te_receive(struct task_editor *editor)
 {
     struct task_editor_save *job = editor->pending;
     int rc = pthread_join(job->thread, NULL);
-    if (rc) return te_failure(editor, ZCL_ERR(rc, "task-editor: save worker release failed"));
+    if (rc) return te_failure(editor, ZCL_ERR(rc, "Could not confirm that saving finished. Keep Tasks open and try again shortly."));
     struct zcl_result result = job->result;
     editor->mutated |= job->mutated;
     if (result.ok) {

@@ -250,7 +250,7 @@ static struct zcl_result tu_compatible(struct task_update_job *job)
     for (size_t i = 0; i < 2; ++i) {
         uint32_t length = 0;
         size_t received = 0;
-        if (!ta_state_encode(states[i], expected, &length)) return ZCL_ERR(-1, "Task codec failed.");
+        if (!ta_state_encode(states[i], expected, &length)) return ZCL_ERR(-1, "Could not prepare your tasks for the update preview. Keep using the current version.");
         ZCL_CHECK(tu_read(job->scratch, names[i], actual, sizeof(actual), &received));
         if (received != length || memcmp(expected, actual, length) != 0)
             return ZCL_ERR(-1, "This program cannot preserve current tasks and undo. Working version retained.");
