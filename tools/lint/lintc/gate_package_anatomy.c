@@ -621,7 +621,8 @@ int check_package_anatomy_run(int argc, char **argv)
         return pka_check_root(root, 1);
     if (strcmp(argv[0], "--root") == 0) {
         if (argc != 2) {
-            fprintf(stderr, "%s: --root requires exactly one directory\n",
+            fprintf(stderr, "%s: --root requires exactly one directory\n"
+                    "  Use --root DIR to choose the directory containing the packages to check.\n",
                     k_pka_gate);
             return 2;
         }
@@ -631,9 +632,12 @@ int check_package_anatomy_run(int argc, char **argv)
     if (strcmp(argv[0], ".") == 0 || argv[0][0] == '\0')
         return pka_check_root(root, 1);
     if (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0) {
-        printf("usage: check_package_anatomy [--root DIR]\n");
+        printf("usage: check_package_anatomy [--root DIR]\n"
+               "Check that packages have the required files and manifest entries.\n"
+               "Use --root DIR to check a different package directory.\n");
         return 0;
     }
-    fprintf(stderr, "%s: unknown argument '%s'\n", k_pka_gate, argv[0]);
+    fprintf(stderr, "%s: unknown argument '%s'\n"
+            "  Use --help for usage or --root DIR to choose the package directory.\n", k_pka_gate, argv[0]);
     return 2;
 }

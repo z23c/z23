@@ -40,7 +40,8 @@ static int changed_object(const char *source, char *object,
     char *objects[] = {object};
     int rc = ccd_run_nm(objects, 1, 0, CCD_NM_BATCH, strip, &nm);
     if (rc || ccd_nm_failed(&nm)) {
-        fprintf(stderr, "changed capability: UNPROVEN cannot read object for %s\n", source);
+        fprintf(stderr, "changed capability: UNPROVEN cannot read object for %s\n"
+                "  Rebuild the object and check that nm is available, then rerun this check.\n", source);
         ccd_nm_free(&nm);
         return 2;
     }

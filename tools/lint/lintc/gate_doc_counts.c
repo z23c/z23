@@ -453,7 +453,8 @@ static int dcn_stage_doc(const struct dcn_counts *c, int fix)
 {
     struct stat st;
     if (stat(k_dcn_doc, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(stderr, "FAIL: %s not found\n", k_dcn_doc);
+        fprintf(stderr, "FAIL: %s not found\n"
+                "  Run this check from the repository root and make sure this documentation file is present.\n", k_dcn_doc);
         return 1;
     }
     if (!fix)
