@@ -38,7 +38,7 @@ static bool boot_remove_stranded_scratch_dir(const char *path)
 
     dir_remove_tree(path);
     bool removed = access(path, F_OK) != 0;
-    printf("[boot] removed stranded scratch dir %s (rc=%d)\n",
+    printf("[boot] Temporary folder cleanup: %s (rc=%d; 0 means removed, -1 means still present)\n",
            path, removed ? 0 : -1);
     return removed;
 }
@@ -78,7 +78,7 @@ boot_blocktree_cleanup_prepare(const char *datadir,
     if (!datadir || !*datadir) {
         result.invalid_datadir = true;
         fprintf(stderr,
-                "[boot] Cannot prepare block tree cleanup: invalid datadir\n");
+                "[boot] Cannot prepare startup cleanup: no data folder was provided. Set -datadir to your data folder.\n");
         return result;
     }
 
@@ -88,7 +88,7 @@ boot_blocktree_cleanup_prepare(const char *datadir,
         if (blocktree_path && blocktree_path_n > 0)
             blocktree_path[0] = '\0';
         fprintf(stderr,
-                "[boot] Cannot prepare block tree cleanup: datadir too long\n");
+                "[boot] Cannot prepare startup cleanup: the data folder path is too long. Use a shorter path with -datadir.\n");
         return result;
     }
     result.blocktree_path_ready = true;

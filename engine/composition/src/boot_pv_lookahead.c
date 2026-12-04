@@ -52,20 +52,20 @@ void boot_pv_lookahead_start(const struct app_context *ctx,
         return; /* explicitly disabled — proof_validate verifies inline */
     if (!ms) {
         LOG_WARN("pv_lookahead",
-                 "[pv_lookahead] -pv-lookahead set but no main_state; skipping "
-                 "(proof_validate verifies inline)");
+                 "[pv_lookahead] Background proof checks (-pv-lookahead) need "
+                 "the node state to be ready; proofs will be checked as each block is processed.");
         return;
     }
 
     if (!proof_validate_lookahead_start()) {
         LOG_WARN("pv_lookahead",
-                 "[pv_lookahead] start failed — proof_validate verifies inline "
-                 "(fail-safe)");
+                 "[pv_lookahead] Background proof checks could not start; "
+                 "proofs will still be checked as each block is processed. No action is needed.");
         return;
     }
     g_pvla_started = true;
     LOG_INFO("pv_lookahead",
-             "[pv_lookahead] cross-block proof pre-verification pool started "
+             "[pv_lookahead] Background proof checks started "
              "(-pv-lookahead)");
 }
 

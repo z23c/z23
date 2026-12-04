@@ -38,12 +38,12 @@ void boot_lookahead_pools_start(const struct app_context *ctx,
     g_svla_started = ms && script_validate_lookahead_start();
     if (g_svla_started)
         LOG_INFO("sv_lookahead",
-                 "[sv_lookahead] cross-height script pre-verification pool "
+                 "[sv_lookahead] Background transaction script checks "
                  "started (-sv-lookahead)");
     else
         LOG_WARN("sv_lookahead",
-                 "[sv_lookahead] -sv-lookahead set but the pool did not start; "
-                 "script_validate verifies inline (fail-safe)");
+                 "[sv_lookahead] Background transaction script checks (-sv-lookahead) could not start; "
+                 "scripts will still be checked as each block is processed. No action is needed.");
 }
 
 void boot_sv_lookahead_stop(void)
