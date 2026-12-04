@@ -30,7 +30,7 @@ static bool hl_open(struct gui_window *w, const struct gui_window_desc *d,
 {
     struct headless *h = zcl_calloc(1, sizeof(*h), "gui_headless");
     if (!h) {
-        if (err && cap) snprintf(err, cap, "out of memory opening headless window");
+        if (err && cap) snprintf(err, cap, "Not enough memory to open the virtual display. Close unused apps and try again.");
         return false;
     }
     w->be = h;

@@ -37,7 +37,7 @@ static bool noui_ThreadSafeQuestion(const char *message, const char *noninteract
 
 static void noui_InitMessage(const char *message)
 {
-    LogPrintf("init message: %s\n", message);
+    LogPrintf("Starting up: %s\n", message);
 }
 
 void noui_connect(void)

@@ -47,12 +47,12 @@ static const char *descriptor_inspection_refusal(int source_fd,
 {
     if (source_fd < 0 || destination_fd < 0) {
         *error = 0;
-        return "invalid descriptor";
+        return "cannot copy: a file is not open; reopen both files and try again";
     }
     if (fstat(source_fd, source) != 0 ||
         fstat(destination_fd, destination) != 0) {
         *error = errno;
-        return "descriptor inspection failed";
+        return "cannot read file details before copying; check file access and try again";
     }
     return NULL;
 }
