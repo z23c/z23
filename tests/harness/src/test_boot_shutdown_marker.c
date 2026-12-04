@@ -11,6 +11,7 @@
 #include "util/thread_registry.h"
 #include "sha3/sha3.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -848,11 +849,16 @@ static int bsm_check_capture_decision(void)
 static bool bsm_numeric_parse(const char *key, const char *value,
                                struct shutdown_clean_binding *out)
 {
+    const char *size = strcmp(key, "node_db_size") == 0 ? value : "0";
+    const char *counter = strcmp(key, "node_db_change_counter") == 0
+        ? value : "0";
+    const char *schema = strcmp(key, "schema_version") == 0 ? value : "0";
     char text[1024];
     int n = snprintf(text, sizeof(text),
-        "magic=ZCLSHUT\nversion=2\nwal_checkpointed=1\n%s=%s\n"
-        "node_db_size=0\nnode_db_change_counter=0\n"
-        "node_db_version_valid_for=0\nschema_version=0\n", key, value);
+        "0\nmagic=ZCLSHUT\nversion=2\nwal_checkpointed=1\n"
+        "node_db_size=%s\nnode_db_change_counter=%s\n"
+        "node_db_version_valid_for=0\nschema_version=%s\n",
+        size, counter, schema);
     return n > 0 && (size_t)n < sizeof(text) &&
            boot_shutdown_marker_parse(text, (size_t)n, out);
 }
@@ -913,22 +919,224 @@ static bool bsm_signed_value(const char *value, bool expected)
 {
     struct shutdown_clean_binding b = {.valid = true, .fr_valid = true};
     char text[2048];
-    int prefix = snprintf(text, sizeof(text), "fr_tip_height=%s\n", value);
-    if (prefix <= 0 || (size_t)prefix >= sizeof(text)) return false;
-    int n = boot_shutdown_marker_format(text + prefix, sizeof(text) - (size_t)prefix, 0, &b);
+    int n = boot_shutdown_marker_format(text, sizeof(text), 0, &b);
+    if (n <= 0 || (size_t)n >= sizeof(text))
+        return false;
+    char *field = strstr(text, "fr_tip_height=");
+    char *newline = field ? strchr(field, '\n') : NULL;
+    if (!field || !newline)
+        return false;
+    char tail[2048];
+    size_t tail_len = strlen(newline) + 1;
+    memcpy(tail, newline, tail_len);
+    char *value_at = field + strlen("fr_tip_height=");
+    size_t remaining = sizeof(text) - (size_t)(value_at - text);
+    int changed = snprintf(value_at, remaining, "%s%s", value, tail);
     struct shutdown_clean_binding got;
-    return n > 0 && (size_t)n < sizeof(text) - (size_t)prefix &&
-        boot_shutdown_marker_parse(text, (size_t)(prefix + n), &got) && got.fr_valid == expected;
+    return changed > 0 && (size_t)changed < remaining &&
+        boot_shutdown_marker_parse(text,
+            (size_t)(value_at - text) + (size_t)changed, &got) &&
+        got.fr_valid == expected;
 }
 
 static int bsm_check_signed_grammar(void)
 {
     int failures = 0;
-    BSM_CHECK("signed field accepts minus one", bsm_signed_value("-1", true));
-    BSM_CHECK("signed field accepts INT64_MIN", bsm_signed_value("-9223372036854775808", true));
+    BSM_CHECK("height accepts zero", bsm_signed_value("0", true));
+    BSM_CHECK("height rejects minus one", bsm_signed_value("-1", false));
+    BSM_CHECK("height rejects INT64_MIN",
+              bsm_signed_value("-9223372036854775808", false));
     BSM_CHECK("signed field rejects underflow", bsm_signed_value("-9223372036854775809", false));
     BSM_CHECK("signed field rejects suffix", bsm_signed_value("100junk", false));
     BSM_CHECK("signed field rejects plus", bsm_signed_value("+1", false));
+    return failures;
+}
+
+static int bsm_oversized_marker(char *out, size_t out_size)
+{
+    struct shutdown_clean_binding b = {
+        .valid = true, .node_db_size = 4096, .change_counter = 3,
+        .version_valid_for = 3, .schema_version = 3,
+        .cdb_valid = true, .cdb_size = 4096, .cdb_change_counter = 3,
+        .cdb_version_valid_for = 3,
+    };
+    int n = boot_shutdown_marker_format(out, out_size, 1713100000LL, &b);
+    if (n <= 0 || (size_t)n >= out_size)
+        return -1;
+    int label = snprintf(out + n, out_size - (size_t)n, "future_padding=");
+    if (label < 0 || (size_t)label >= out_size - (size_t)n)
+        return -1;
+    size_t used = (size_t)n + (size_t)label;
+    while (used < 2200 && used + 1 < out_size)
+        out[used++] = 'x';
+    if (used + 1 >= out_size)
+        return -1;
+    out[used++] = '\n';
+    out[used] = '\0';
+    return (int)used;
+}
+
+static int bsm_check_strict_marker_grammar(void)
+{
+    int failures = 0;
+    struct shutdown_clean_binding b = {
+        .valid = true, .node_db_size = 100, .change_counter = 3,
+        .version_valid_for = 3, .schema_version = 3,
+    };
+    struct shutdown_clean_binding got;
+    char buf[1024];
+    int n = boot_shutdown_marker_format(buf, sizeof(buf), 1713100000LL, &b);
+    BSM_CHECK("marker parse rejects a truncated final record",
+              n > 1 && !boot_shutdown_marker_parse(buf, (size_t)n - 1, &got));
+
+    char duplicate[1024];
+    int dn = snprintf(duplicate, sizeof(duplicate), "%snode_db_size=101\n", buf);
+    BSM_CHECK("marker parse rejects duplicate keys",
+              n > 0 && dn > 0 && (size_t)dn < sizeof(duplicate) &&
+              !boot_shutdown_marker_parse(duplicate, (size_t)dn, &got));
+
+    char oversized[2304];
+    int on = bsm_oversized_marker(oversized, sizeof(oversized));
+    BSM_CHECK("marker parse rejects oversized otherwise-valid content",
+              on > 2048 &&
+              !boot_shutdown_marker_parse(oversized, (size_t)on, &got));
+    return failures;
+}
+
+static bool bsm_stored_marker_is_unclean(const char *dir, const char *marker,
+                                         const char *content, int content_size)
+{
+    char node_db[512], consensus_db[512];
+    snprintf(node_db, sizeof(node_db), "%s/node.db", dir);
+    snprintf(consensus_db, sizeof(consensus_db), "%s/consensus.db", dir);
+    boot_shutdown_marker_reset_for_test();
+    bool stored = bsm_write_db_header(node_db, 3) &&
+                  bsm_write_db_header(consensus_db, 3) &&
+                  bsm_store_marker_text(marker, content, content_size);
+    bool unclean = stored && boot_shutdown_marker_detect_unclean(dir);
+    struct shutdown_clean_binding binding;
+    bool cached = boot_shutdown_marker_peek_fast_restart_binding(&binding);
+    bool node_deferred = boot_shutdown_marker_quick_check_probe(node_db) &&
+                         boot_shutdown_marker_quick_check_was_deferred() &&
+                         !boot_shutdown_marker_quick_check_was_skipped();
+    bool node_probe = boot_shutdown_marker_quick_check_probe(node_db);
+    bool consensus_probe =
+        boot_shutdown_marker_consensus_quick_check_probe(consensus_db);
+    boot_shutdown_marker_reset_for_test();
+    return unclean && !cached && node_deferred && !node_probe &&
+           !consensus_probe;
+}
+
+static int bsm_check_corrupt_marker_fail_closed(void)
+{
+    int failures = 0;
+    struct bsm_marker_write w = {0};
+    bsm_prepare_marker_datadir(&w);
+    struct shutdown_clean_binding b = {
+        .valid = true, .node_db_size = 4096, .change_counter = 3,
+        .version_valid_for = 3, .schema_version = 3,
+        .cdb_valid = true, .cdb_size = 4096, .cdb_change_counter = 3,
+        .cdb_version_valid_for = 3,
+        .fr_valid = true, .fr_tip_height = 10,
+        .fr_coins_best_height = 9, .fr_block_index_count = 11,
+    };
+    char buf[1024];
+    int n = boot_shutdown_marker_format(buf, sizeof(buf), 1713100000LL, &b);
+    BSM_CHECK("truncated on-disk marker is unclean and caches nothing",
+              n > 1 && bsm_stored_marker_is_unclean(w.dir, w.marker, buf, n - 1));
+
+    char *hash = strstr(buf, "fr_tip_hash=");
+    if (hash)
+        hash[strlen("fr_tip_hash=")] = 'z';
+    BSM_CHECK("corrupt SHA3-256 marker binding is unclean",
+              hash && bsm_stored_marker_is_unclean(w.dir, w.marker, buf, n));
+
+    char oversized[2304];
+    int on = bsm_oversized_marker(oversized, sizeof(oversized));
+    BSM_CHECK("oversized on-disk marker is unclean",
+              on > 2048 && bsm_stored_marker_is_unclean(
+                  w.dir, w.marker, oversized, on));
+
+    const char legacy[] = "1713100000\n";
+    boot_shutdown_marker_reset_for_test();
+    bool stored = bsm_store_marker_text(w.marker, legacy,
+                                        (int)strlen(legacy));
+    BSM_CHECK("well-formed legacy marker remains clean",
+              stored && !boot_shutdown_marker_detect_unclean(w.dir));
+    boot_shutdown_marker_reset_for_test();
+    test_rm_rf_recursive(w.dir);
+    return failures;
+}
+
+static bool bsm_no_marker_staging_files(const char *dir)
+{
+    DIR *stream = opendir(dir);
+    if (!stream)
+        return false;
+    bool clean = true;
+    struct dirent *entry;
+    while ((entry = readdir(stream)) != NULL) {
+        if (strncmp(entry->d_name, ".shutdown_clean.tmp.", 20) == 0) {
+            clean = false;
+            break;
+        }
+    }
+    return closedir(stream) == 0 && clean;
+}
+
+static int bsm_check_atomic_persistence_boundaries(void)
+{
+    int failures = 0;
+    struct bsm_marker_write w = {0};
+    bsm_prepare_marker_datadir(&w);
+    bool seeded = bsm_write_file(w.marker,
+        "stale marker contents that must be replaced rather than appended\n");
+    unsigned long before = platform_private_flush_events();
+    bool wrote = seeded && boot_shutdown_marker_write_clean(w.dir);
+    unsigned long after = platform_private_flush_events();
+    BSM_CHECK("atomic marker replacement fsyncs file and parent",
+              wrote && after - before >= 3 && bsm_no_marker_staging_files(w.dir));
+    BSM_CHECK("atomic marker replacement leaves one well-formed legacy marker",
+              bsm_read_file(w.marker, w.buf, sizeof(w.buf)) &&
+              strlen(w.buf) < sizeof(w.buf) - 1 &&
+              sscanf(w.buf, "%ld\n", &w.stamp) == 1 && w.stamp > 0);
+
+    (void)unlink(w.marker);
+    bool directory = mkdir(w.marker, 0700) == 0;
+    BSM_CHECK("non-regular marker destination refuses write and cleans staging",
+              directory && !boot_shutdown_marker_write_clean(w.dir) &&
+              bsm_no_marker_staging_files(w.dir));
+    test_rm_rf_recursive(w.dir);
+    return failures;
+}
+
+static int bsm_check_symlink_marker_refusal(void)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    struct bsm_marker_write w = {0};
+    bsm_prepare_marker_datadir(&w);
+    char target[512];
+    int tn = snprintf(target, sizeof(target), "%s/marker-target", w.dir);
+    bool setup = tn > 0 && (size_t)tn < sizeof(target) &&
+                 bsm_write_file(target, "1713100000\n") &&
+                 symlink("marker-target", w.marker) == 0;
+    boot_shutdown_marker_reset_for_test();
+    bool unclean = setup && boot_shutdown_marker_detect_unclean(w.dir);
+    struct stat marker_stat;
+    BSM_CHECK("symlink marker is refused as unclean without following target",
+              unclean && lstat(w.marker, &marker_stat) == 0 &&
+              S_ISLNK(marker_stat.st_mode));
+    BSM_CHECK("clean writer refuses a symlink destination and leaves no staging",
+              !boot_shutdown_marker_write_clean(w.dir) &&
+              lstat(w.marker, &marker_stat) == 0 &&
+              S_ISLNK(marker_stat.st_mode) &&
+              bsm_no_marker_staging_files(w.dir));
+    boot_shutdown_marker_reset_for_test();
+    test_rm_rf_recursive(w.dir);
+#else
+    BSM_CHECK("symlink marker refusal is POSIX-only", true);
+#endif
     return failures;
 }
 
@@ -940,11 +1148,15 @@ int test_boot_shutdown_marker(void)
     failures += bsm_check_u32_limits();
     failures += bsm_check_schema_limits();
     failures += bsm_check_signed_grammar();
+    failures += bsm_check_strict_marker_grammar();
 
     failures += bsm_check_wal_without_marker();
     failures += bsm_check_clean_marker_consumed();
     failures += bsm_check_first_boot_quiet();
     failures += bsm_check_write_clean_timestamp();
+    failures += bsm_check_corrupt_marker_fail_closed();
+    failures += bsm_check_atomic_persistence_boundaries();
+    failures += bsm_check_symlink_marker_refusal();
 
     BSM_CHECK("invalid datadir fails closed",
               !boot_shutdown_marker_detect_unclean(NULL) &&

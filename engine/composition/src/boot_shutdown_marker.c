@@ -19,6 +19,7 @@
 #include <string.h>
 
 #define ZCL_SHUTDOWN_MARKER_NAME ".shutdown_clean"
+#define ZCL_SHUTDOWN_MARKER_CONTENT_MAX 2047u
 
 /* ── Module-level cache ───────────────────────────────────────────────
  * detect_unclean() parses the marker's v2 binding into g_cached_binding
@@ -87,6 +88,46 @@ static int marker_append_block_files(char *buf, size_t n, int off,
     return off + add;
 }
 
+static int marker_append_fast_restart(char *buf, size_t n, int off,
+                                      const struct shutdown_clean_binding *b)
+{
+    if (!b->fr_valid)
+        return off;
+    if (b->fr_tip_height < 0 || b->fr_coins_best_height < 0 ||
+        b->fr_block_index_count < 0 || b->fr_mmb_leaves < 0 ||
+        b->fr_sapling_ckpt_height < 0)
+        return -1;
+    char tip_hex[65], coins_hex[65];
+    zcl_hex_encode(b->fr_tip_hash, 32, tip_hex);
+    zcl_hex_encode(b->fr_coins_best_hash, 32, coins_hex);
+    int add = snprintf(buf + off, n - (size_t)off,
+                "fast_restart=1\n"
+                "fr_tip_height=%lld\n"
+                "fr_tip_hash=%s\n"
+                "fr_coins_best_height=%lld\n"
+                "fr_coins_best_hash=%s\n"
+                "fr_block_index_count=%lld\n"
+                "fr_mmb_leaves=%lld\n"
+                "fr_sapling_ckpt_height=%lld\n",
+                (long long)b->fr_tip_height, tip_hex,
+                (long long)b->fr_coins_best_height, coins_hex,
+                (long long)b->fr_block_index_count,
+                (long long)b->fr_mmb_leaves,
+                (long long)b->fr_sapling_ckpt_height);
+    if (add < 0 || (size_t)add >= n - (size_t)off)
+        return add < 0 ? add : (int)n;
+    return off + add;
+}
+
+static int marker_append_optional(char *buf, size_t n, int off,
+                                  const struct shutdown_clean_binding *b)
+{
+    int next = marker_append_fast_restart(buf, n, off, b);
+    if (next < 0 || (size_t)next >= n)
+        return next;
+    return marker_append_block_files(buf, n, next, b);
+}
+
 int boot_shutdown_marker_format(char *buf, size_t n, int64_t unix_seconds,
                                 const struct shutdown_clean_binding *b)
 {
@@ -126,33 +167,7 @@ int boot_shutdown_marker_format(char *buf, size_t n, int64_t unix_seconds,
         off += offc;
     }
 
-    /* Tier-2 P2 fast-restart binding (optional; version stays 2 so a pre-P2
-     * binary still parses the quick_check identity and simply ignores these
-     * unknown keys). */
-    if (b->fr_valid) {
-        char tip_hex[65], coins_hex[65];
-        zcl_hex_encode(b->fr_tip_hash, 32, tip_hex);
-        zcl_hex_encode(b->fr_coins_best_hash, 32, coins_hex);
-        int off2 = snprintf(buf + off, n - (size_t)off,
-                    "fast_restart=1\n"
-                    "fr_tip_height=%lld\n"
-                    "fr_tip_hash=%s\n"
-                    "fr_coins_best_height=%lld\n"
-                    "fr_coins_best_hash=%s\n"
-                    "fr_block_index_count=%lld\n"
-                    "fr_mmb_leaves=%lld\n"
-                    "fr_sapling_ckpt_height=%lld\n",
-                    (long long)b->fr_tip_height, tip_hex,
-                    (long long)b->fr_coins_best_height, coins_hex,
-                    (long long)b->fr_block_index_count,
-                    (long long)b->fr_mmb_leaves,
-                    (long long)b->fr_sapling_ckpt_height);
-        if (off2 < 0)
-            return off2;
-        off += off2;
-    }
-
-    return marker_append_block_files(buf, n, off, b);
+    return marker_append_optional(buf, n, off, b);
 }
 
 /* Return the value string for `key=` if present on any line of [text,text+len),
@@ -174,6 +189,8 @@ static bool marker_find_kv(const char *text, size_t len,
             text[line_start + key_len] == '=') {
             const char *v = text + line_start + key_len + 1;
             size_t v_len = line_len - key_len - 1;
+            if (!val)
+                return true;
             if (v_len >= val_n || memchr(v, '\0', v_len))
                 return false;
             memcpy(val, v, v_len);
@@ -198,6 +215,90 @@ static bool marker_decimal(const char *value, bool nonnegative)
     if (*value < '0' || *value > '9') return false;
     while (*value >= '0' && *value <= '9') value++;
     return *value == '\0';
+}
+
+static bool marker_timestamp_valid(const char *text, size_t len)
+{
+    char value[32];
+    char *end = NULL;
+    if (len < 2 || len > sizeof(value) || text[len - 1] != '\n' ||
+        memchr(text, '\n', len - 1))
+        return false;
+    memcpy(value, text, len - 1);
+    value[len - 1] = '\0';
+    if (!marker_decimal(value, false))
+        return false;
+    errno = 0;
+    (void)strtoll(value, &end, 10);
+    return errno == 0 && end && *end == '\0';
+}
+
+static bool marker_key_char_valid(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static bool marker_key_value_valid(const char *line, size_t len)
+{
+    size_t key_len = 0;
+    while (key_len < len && line[key_len] != '=') {
+        if (!marker_key_char_valid(line[key_len]))
+            return false;
+        key_len++;
+    }
+    if (key_len == 0 || key_len >= len)
+        return false;
+    for (size_t i = key_len + 1; i < len; i++) {
+        unsigned char c = (unsigned char)line[i];
+        if (c < 0x20 || c > 0x7e || c == '=')
+            return false;
+    }
+    return true;
+}
+
+static bool marker_key_repeated(const char *text, size_t first, size_t last,
+                                size_t key_len)
+{
+    size_t i = first;
+    while (i < last) {
+        size_t end = i;
+        while (end < last && text[end] != '\n')
+            end++;
+        if (end - i > key_len && text[i + key_len] == '=' &&
+            memcmp(text + i, text + last, key_len) == 0)
+            return true;
+        i = end + 1;
+    }
+    return false;
+}
+
+static bool marker_text_syntax_valid(const char *text, size_t len)
+{
+    if (!text || len == 0 || len > ZCL_SHUTDOWN_MARKER_CONTENT_MAX ||
+        text[len - 1] != '\n')
+        return false;
+    const char *newline = memchr(text, '\n', len);
+    if (!newline)
+        return false;
+    size_t first = (size_t)(newline - text) + 1;
+    if (!marker_timestamp_valid(text, first))
+        return false;
+    size_t i = first;
+    while (i < len) {
+        size_t end = i;
+        while (end < len && text[end] != '\n')
+            end++;
+        size_t line_len = end - i;
+        const char *equals = memchr(text + i, '=', line_len);
+        if (!equals || !marker_key_value_valid(text + i, line_len))
+            return false;
+        size_t key_len = (size_t)(equals - (text + i));
+        if (marker_key_repeated(text, first, i, key_len))
+            return false;
+        i = end + 1;
+    }
+    return true;
 }
 
 static bool marker_parse_i64(const char *text, size_t len, const char *key,
@@ -277,18 +378,18 @@ static bool marker_parse_base_binding(const char *text, size_t len,
 static bool marker_parse_fast_restart(const char *text, size_t len,
                                       struct shutdown_clean_binding *out)
 {
-    return marker_parse_i64(text, len, "fr_tip_height", false,
+    return marker_parse_i64(text, len, "fr_tip_height", true,
                             &out->fr_tip_height) &&
            marker_parse_hash(text, len, "fr_tip_hash", out->fr_tip_hash) &&
-           marker_parse_i64(text, len, "fr_coins_best_height", false,
+           marker_parse_i64(text, len, "fr_coins_best_height", true,
                             &out->fr_coins_best_height) &&
            marker_parse_hash(text, len, "fr_coins_best_hash",
                              out->fr_coins_best_hash) &&
            marker_parse_i64(text, len, "fr_block_index_count", true,
                             &out->fr_block_index_count) &&
-           marker_parse_i64(text, len, "fr_mmb_leaves", false,
+           marker_parse_i64(text, len, "fr_mmb_leaves", true,
                             &out->fr_mmb_leaves) &&
-           marker_parse_i64(text, len, "fr_sapling_ckpt_height", false,
+           marker_parse_i64(text, len, "fr_sapling_ckpt_height", true,
                             &out->fr_sapling_ckpt_height);
 }
 
@@ -298,7 +399,7 @@ bool boot_shutdown_marker_parse(const char *text, size_t len,
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
-    if (!text || len == 0)
+    if (!marker_text_syntax_valid(text, len))
         return false;
     if (!marker_parse_base_binding(text, len, out))
         return false;
@@ -324,6 +425,68 @@ bool boot_shutdown_marker_parse(const char *text, size_t len,
         marker_parse_u32(text, len, "consensus_db_version_valid_for",
                          &out->cdb_version_valid_for);
     return true;
+}
+
+static bool marker_schema_version_valid(const char *text, size_t len)
+{
+    char value[64];
+    char *end = NULL;
+    if (!marker_find_kv(text, len, "schema_version", value, sizeof(value)) ||
+        !marker_decimal(value, false))
+        return false;
+    errno = 0;
+    long parsed = strtol(value, &end, 10);
+    return errno == 0 && *end == '\0' && parsed >= INT_MIN && parsed <= INT_MAX;
+}
+
+static bool marker_has_any_key(const char *text, size_t len,
+                               const char *const *keys, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (marker_find_kv(text, len, keys[i], NULL, 0))
+            return true;
+    }
+    return false;
+}
+
+static bool marker_optional_group_valid(const char *text, size_t len,
+                                        const char *const *keys, size_t count,
+                                        bool binding_valid)
+{
+    return !marker_has_any_key(text, len, keys, count) || binding_valid;
+}
+
+static bool boot_shutdown_marker_validate(const char *text, size_t len,
+                                          struct shutdown_clean_binding *out)
+{
+    static const char *const fr_keys[] = {
+        "fast_restart", "fr_tip_height", "fr_tip_hash",
+        "fr_coins_best_height", "fr_coins_best_hash", "fr_block_index_count",
+        "fr_mmb_leaves", "fr_sapling_ckpt_height"
+    };
+    static const char *const cdb_keys[] = {
+        "consensus_db_size", "consensus_db_change_counter",
+        "consensus_db_version_valid_for"
+    };
+    static const char *const bf_keys[] = {"block_files", "block_files_sha3"};
+    if (!marker_text_syntax_valid(text, len))
+        return false;
+    if (marker_timestamp_valid(text, len)) {
+        memset(out, 0, sizeof(*out));
+        return true;
+    }
+    if (!boot_shutdown_marker_parse(text, len, out) ||
+        !marker_schema_version_valid(text, len))
+        return false;
+    return marker_optional_group_valid(text, len, fr_keys,
+                                       sizeof(fr_keys) / sizeof(fr_keys[0]),
+                                       out->fr_valid) &&
+           marker_optional_group_valid(text, len, cdb_keys,
+                                       sizeof(cdb_keys) / sizeof(cdb_keys[0]),
+                                       out->cdb_valid) &&
+           marker_optional_group_valid(text, len, bf_keys,
+                                       sizeof(bf_keys) / sizeof(bf_keys[0]),
+                                       out->bf_valid);
 }
 
 bool boot_shutdown_marker_can_skip(const struct shutdown_clean_binding *b,
@@ -389,13 +552,16 @@ static void node_db_wal_identity_read(
     const char *node_db_path, struct node_db_file_identity *out)
 {
     char wal[1200];
+    out->wal_present = true;
     int n = snprintf(wal, sizeof(wal), "%s-wal", node_db_path);
-    if (n > 0 && (size_t)n < sizeof(wal)) {
-        struct platform_file_metadata metadata;
-        out->wal_present =
-            platform_file_metadata_read(wal, &metadata) ==
-                PLATFORM_FILE_METADATA_OK && metadata.size > 0;
-    }
+    if (n <= 0 || (size_t)n >= sizeof(wal))
+        return;
+    struct platform_file_metadata metadata;
+    enum platform_file_metadata_result result =
+        platform_file_metadata_read(wal, &metadata);
+    out->wal_present = result == PLATFORM_FILE_METADATA_OK
+        ? metadata.size > 0
+        : result != PLATFORM_FILE_METADATA_MISSING;
 }
 
 bool node_db_file_identity_read(const char *node_db_path,
@@ -533,26 +699,31 @@ static void boot_shutdown_marker_reset_cached_bindings(void)
 static bool boot_shutdown_marker_read_locked(
     struct platform_private_file *marker, struct shutdown_clean_binding *out)
 {
-    uint64_t marker_size = 0;
-    char buf[2048];
-    if (!platform_private_file_size(marker, &marker_size) || marker_size == 0 ||
-        marker_size >= sizeof(buf) ||
-        !platform_private_file_read_at(marker, buf, (size_t)marker_size, 0))
+    struct platform_positioned_file view = {.native = marker->native};
+    struct platform_positioned_file_snapshot before;
+    struct platform_positioned_file_snapshot after;
+    char buf[ZCL_SHUTDOWN_MARKER_CONTENT_MAX + 1];
+    if (!platform_positioned_file_snapshot(&view, &before) || before.size == 0)
         return false;
-    return boot_shutdown_marker_parse(buf, (size_t)marker_size, out);
+    int64_t read_size = platform_positioned_file_read(&view, buf, sizeof(buf), 0);
+    return read_size > 0 &&
+           read_size <= (int64_t)ZCL_SHUTDOWN_MARKER_CONTENT_MAX &&
+           (uint64_t)read_size == before.size &&
+           platform_positioned_file_snapshot(&view, &after) &&
+           marker_snapshot_equal(&before, &after) &&
+           boot_shutdown_marker_validate(buf, (size_t)read_size, out);
 }
 
-static void boot_shutdown_marker_cache_locked(
-    struct platform_private_file *marker)
+static void boot_shutdown_marker_cache_binding(
+    const struct shutdown_clean_binding *parsed)
 {
-    struct shutdown_clean_binding parsed;
-    if (!boot_shutdown_marker_read_locked(marker, &parsed))
+    if (!parsed->valid)
         return;
-    g_cached_binding = parsed;
-    if (parsed.fr_valid)
-        g_cached_fr = parsed;
-    if (parsed.cdb_valid)
-        g_cached_cdb = parsed;
+    g_cached_binding = *parsed;
+    if (parsed->fr_valid)
+        g_cached_fr = *parsed;
+    if (parsed->cdb_valid)
+        g_cached_cdb = *parsed;
 }
 
 /* The marker is only ever replaced whole, by rename, so a reader that takes
@@ -571,13 +742,14 @@ static bool boot_shutdown_marker_read_unlocked(
     if (!platform_positioned_file_open(&file, marker_path))
         return false;
     bool ok = platform_positioned_file_snapshot(&file, &before) &&
-              before.size > 0 && before.size < sizeof(buf) &&
+              before.size > 0 &&
+              before.size <= ZCL_SHUTDOWN_MARKER_CONTENT_MAX &&
               platform_positioned_file_read(&file, buf, (size_t)before.size,
                                             0) == (int64_t)before.size &&
               platform_positioned_file_snapshot(&file, &after) &&
               marker_snapshot_equal(&before, &after);
     platform_positioned_file_close(&file);
-    return ok && boot_shutdown_marker_parse(buf, (size_t)before.size, out);
+    return ok && boot_shutdown_marker_validate(buf, (size_t)before.size, out);
 }
 
 bool boot_shutdown_marker_peek_verified_clean(const char *datadir,
@@ -624,34 +796,44 @@ bool boot_shutdown_marker_detect_unclean(const char *datadir)
         return false;
     }
 
-    struct platform_file_metadata wal_metadata;
-    bool wal_exists =
-        platform_file_metadata_read(wal_path, &wal_metadata) ==
-            PLATFORM_FILE_METADATA_OK && wal_metadata.size > 0;
+    struct platform_file_metadata wal_metadata = {0};
+    enum platform_file_metadata_result wal_result =
+        platform_file_metadata_read(wal_path, &wal_metadata);
+    bool wal_exists = wal_result == PLATFORM_FILE_METADATA_OK &&
+                      wal_metadata.size > 0;
+    bool wal_refused = wal_result != PLATFORM_FILE_METADATA_OK &&
+                       wal_result != PLATFORM_FILE_METADATA_MISSING;
+    struct platform_file_metadata marker_metadata;
+    enum platform_file_metadata_result marker_result =
+        platform_file_metadata_read(marker_path, &marker_metadata);
+    bool marker_named = marker_result != PLATFORM_FILE_METADATA_MISSING;
     struct platform_private_file marker;
     struct platform_private_file_identity marker_identity;
     platform_private_file_init(&marker);
-    bool marker_exists = platform_private_file_open_locked(marker_path, &marker) &&
-                         platform_private_file_identity(&marker,
-                                                        &marker_identity);
-    bool unclean = !marker_exists && wal_exists;
+    bool marker_open = marker_result == PLATFORM_FILE_METADATA_OK &&
+                       platform_private_file_open_locked(marker_path, &marker);
+    bool marker_identified = marker_open &&
+        platform_private_file_identity(&marker, &marker_identity);
 
-    /* Cache the v2 content-binding (if any) BEFORE unlinking, so
-     * node_db_open's quick_check-skip probe can consult it. A parse failure
-     * or a WAL present → no cached binding → the probe defers an existing
-     * node.db to the background recheck instead of blocking listen.
-     * The same parse also yields the Tier-2 fast-restart binding (g_cached_fr),
-     * kept separate so the quick_check probe's consume does not wipe it. */
     boot_shutdown_marker_reset_cached_bindings();
-    if (marker_exists && !wal_exists)
-        boot_shutdown_marker_cache_locked(&marker);
-
-    boot_shutdown_marker_report_state(unclean, marker_exists, &wal_metadata);
-
-    if (marker_exists)
-        (void)platform_private_file_retire_if_identity(
+    struct shutdown_clean_binding parsed;
+    bool marker_valid = marker_identified &&
+        boot_shutdown_marker_read_locked(&marker, &parsed);
+    if (marker_valid && !wal_exists)
+        boot_shutdown_marker_cache_binding(&parsed);
+    bool unclean = wal_refused ||
+                   (marker_named ? !marker_valid : wal_exists);
+    bool retired = true;
+    if (marker_identified) {
+        retired = platform_private_file_retire_if_identity(
             &marker, marker_path, &marker_identity);
+        if (!retired)
+            unclean = true;
+    }
     platform_private_file_close(&marker);
+    if (unclean)
+        boot_shutdown_marker_reset_cached_bindings();
+    boot_shutdown_marker_report_state(unclean, marker_valid, &wal_metadata);
     return unclean;
 }
 
@@ -722,18 +904,33 @@ static bool boot_shutdown_marker_staging_create(
     return created;
 }
 
+static bool boot_shutdown_marker_destination_replaceable(const char *resolved)
+{
+    struct platform_file_metadata metadata;
+    enum platform_file_metadata_result result =
+        platform_file_metadata_read(resolved, &metadata);
+    return result == PLATFORM_FILE_METADATA_MISSING ||
+           result == PLATFORM_FILE_METADATA_OK;
+}
+
 static bool boot_shutdown_marker_publish(
     struct platform_private_file *staging, const char *tmp,
     const char *resolved, const char *parent,
     const char *content, size_t content_size)
 {
-    bool ok = platform_private_file_write_at(staging, content, content_size, 0) &&
-              platform_private_file_flush(staging) &&
-              platform_private_file_replace(staging, tmp, resolved) &&
-              platform_private_parent_flush(parent);
+    uint64_t staging_size = 0;
+    bool ok = platform_private_file_size(staging, &staging_size) &&
+              staging_size == 0 &&
+              platform_private_file_write_at(staging, content, content_size, 0) &&
+              platform_private_file_flush(staging);
+    bool published = ok && platform_private_file_replace(staging, tmp, resolved);
+    if (published)
+        ok = platform_private_parent_flush(parent);
     platform_private_file_close(staging);
-    if (!ok)
-        (void)platform_private_file_unlink_missing_ok(tmp);
+    if (published && !ok && !platform_private_file_unlink_missing_ok(resolved))
+        fprintf(stderr, "[boot] Cannot retire shutdown marker after parent flush failure\n");
+    if (!ok && !platform_private_file_unlink_missing_ok(tmp))
+        fprintf(stderr, "[boot] Cannot remove failed shutdown marker staging file\n");
     return ok;
 }
 
@@ -775,7 +972,8 @@ bool boot_shutdown_marker_write_clean(const char *datadir)
     char resolved[1024];
     char parent[1024];
     if (!platform_private_path_resolve(path, resolved, sizeof(resolved), parent,
-                                       sizeof(parent)))
+                                       sizeof(parent)) ||
+        !boot_shutdown_marker_destination_replaceable(resolved))
         return false;
     struct platform_private_file staging;
     platform_private_file_init(&staging);
