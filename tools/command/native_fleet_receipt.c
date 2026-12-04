@@ -148,12 +148,14 @@ static bool fr_inputs(const struct zcl_command_request *request,
     *verdict = fr_str(request ? request->input : NULL, "verdict");
     if (!*item || !zcl_goals_receipt_target(*item)) {
         fr_refuse(reply, "RECEIPT_ITEM_UNKNOWN",
-                  "item is one of C1, C2, C4, C5 or C7", "input.item", false);
+                  "Unknown receipt item. Set item to C1, C2, C4, C5 or C7.",
+                  "input.item", false);
         return false;
     }
     if (!fr_verdict_known(*verdict)) {
         fr_refuse(reply, "RECEIPT_VERDICT_UNKNOWN",
-                  "verdict is one of pass, fail or skip", "input.verdict",
+                  "Unknown receipt verdict. Set verdict to pass, fail or skip.",
+                  "input.verdict",
                   false);
         return false;
     }

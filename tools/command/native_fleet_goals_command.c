@@ -132,7 +132,8 @@ void zcl_native_handle_fleet_goals(const struct zcl_command_request *request,
     json_free(&summary);
     json_free(&rows);
     if (!ok) {
-        goals_fail(reply, "the report card could not be assembled");
+        goals_fail(reply, "Could not prepare the fleet goals report. "
+                          "Check available memory and try again.");
         return;
     }
     reply->status = ZCL_COMMAND_STATUS_PASSED;

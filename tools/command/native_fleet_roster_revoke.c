@@ -87,8 +87,9 @@ static bool frr_box_read(const struct zcl_command_request *request,
     if (zcl_hex_decode_lower(hex, plan->box, sizeof(plan->box)))
         return true;
     frr_fail(reply, "FLEET_HEAD_INVALID", "normalize",
-             "box_pubkey must be exactly 64 lowercase hex digits: the "
-             "box_pubkey `fleet machines` prints.",
+             "The machine public key is missing or invalid. Run `fleet "
+             "machines` and copy its box_pubkey value: exactly 64 lowercase "
+             "hexadecimal digits.",
              FLEET_ENROL_WHY_HEAD_INVALID);
     return false;
 }
