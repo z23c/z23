@@ -214,8 +214,8 @@ static bool rfc_parse_bundle_endpoint(struct zcl_command_reply *reply,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "MISSING_PEER",
                                "parse", false, false,
-                               "input.peer is required (the seeder's "
-                               "file-service host)", RFC_SUBSYS);
+                               "Enter the sharing node's file-service host "
+                               "in input.peer, then try again.", RFC_SUBSYS);
         return false;
     }
     if (!(*out_dir)[0])
@@ -224,15 +224,16 @@ static bool rfc_parse_bundle_endpoint(struct zcl_command_reply *reply,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "NO_OUT_DIR",
                                "parse", false, false,
-                               "no input.out_dir given and the node datadir "
-                               "is not available to this process", RFC_SUBSYS);
+                               "Choose a download folder in input.out_dir. "
+                               "This process cannot use the node's data folder.", RFC_SUBSYS);
         return false;
     }
     if (!rfc_parse_port(port_s, port)) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "BAD_PORT",
                                "parse", false, false,
-                               "input.port must be 1..65535", RFC_SUBSYS);
+                               "Enter a port number from 1 to 65535 in "
+                               "input.port, then try again.", RFC_SUBSYS);
         return false;
     }
     return true;

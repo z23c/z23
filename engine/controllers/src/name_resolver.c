@@ -78,8 +78,8 @@ const char *name_resolve_status_message(enum name_resolve_status s)
                "owner — ask them to add one, or look at the records it "
                "does carry.";
     case NAME_RESOLVE_TYPE_UNKNOWN:
-        return "No such ZCL Name target type. Valid types are onion, zaddr, "
-               "taddr, btc, ltc, doge, content.";
+        return "That target type is not supported. Choose onion, zaddr, "
+               "taddr, btc, ltc, doge, or content and try again.";
     case NAME_RESOLVE_REGISTRY_UNAVAILABLE:
         return "This node's name registry is not available right now, so "
                "the name could not be looked up. This says nothing about "

@@ -172,7 +172,8 @@ const char *rcx_parse_result_name(enum rcx_parse_result result)
 /* Static refusal details. None carries a capability's contents. */
 static const char k_rcx_absent[] =
     "no live capability for the presented id";
-static const char k_rcx_invalid[] = "capability invalid";
+static const char k_rcx_invalid[] =
+    "This access permission is not valid. Ask the node owner for a new one.";
 static const char k_rcx_expired[] = "capability expired";
 static const char k_rcx_revoked[] = "capability revoked";
 static const char k_rcx_wrong_node[] = "capability bound to another node";
