@@ -222,7 +222,9 @@ static int run_probe(struct probe *p)
     const char *home = getenv("HOME");
     char templ[PU_PATH_MAX];
     if (!home || !*home) {
-        fprintf(stderr, "usage: %s (run from the repository root with HOME set)\n", g_script);
+        fprintf(stderr, "usage: %s (run from the repository root with HOME set)\n"
+                "The launcher check needs HOME to create temporary files.\n"
+                "Set HOME to your writable home directory, then try again.\n", g_script);
         return 2;
     }
     snprintf(templ, sizeof templ, "%s/.z23-launcher-probe.XXXXXX", home);

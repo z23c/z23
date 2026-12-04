@@ -511,7 +511,10 @@ int main(int argc, char **argv)
     bool ok = argc == 4 && !strcmp(argv[2], "/usr/bin/gcc") &&
               (!strcmp(argv[3], "-std=c2x") || !strcmp(argv[3], "-std=c23"));
     if (!ok) {
-        fprintf(stderr, "usage: %s /usr/bin/gcc -std=c2x|-std=c23\n", g_name);
+        fprintf(stderr, "usage: %s /usr/bin/gcc -std=c2x|-std=c23\n"
+                "Check the verification tools using the system GCC compiler.\n"
+                "Run from the repository root and choose one C standard flag\n"
+                "supported by your GCC: -std=c2x or -std=c23.\n", g_name);
         return 2;
     }
     g_cc = argv[2];

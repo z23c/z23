@@ -19,7 +19,10 @@ int main(int argc, char **argv)
 {
     umask(0077);
     if (argc != 3 || strcmp(argv[1], "publish") != 0) {
-        fprintf(stderr, "fixed_result_publisher_refuse=request_shape_unsupported\n");
+        fprintf(stderr, "fixed_result_publisher_refuse=request_shape_unsupported\n"
+                "Please specify the staged record to publish.\n"
+                "Usage: z23-fixed-result-publisher publish <record-sha3>\n"
+                "Use the record's SHA3 hash, not a file path.\n");
         return 2;
     }
     struct zcl_frp_result r;
