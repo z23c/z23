@@ -433,7 +433,7 @@ static bool doc_store_one(sqlite3 *db, const char *root, const char *relpath)
 bool ci_docs_refresh(struct ci_store *store, const char *root)
 {
 #if !defined(_WIN32)
-    if (!store || !root) LOG_FAIL("codeindex", "null arg to docs_refresh");
+    if (!store || !root) LOG_FAIL("codeindex", "Cannot update the documentation index: provide an open index and source folder.");
     sqlite3 *db = ci_store_db(store);
     struct doc_paths paths = {0};
     bool ok = db && sqlite3_exec(db, "DELETE FROM docs", NULL, NULL, NULL) ==
@@ -442,7 +442,7 @@ bool ci_docs_refresh(struct ci_store *store, const char *root)
     for (size_t i = 0; ok && i < paths.n; i++)
         ok = doc_store_one(db, root, paths.v[i]);
     free(paths.v);
-    if (!ok) LOG_FAIL("codeindex", "prose scan failed under %s", root);
+    if (!ok) LOG_FAIL("codeindex", "Cannot update the documentation index in %s. Check that the source folder is readable and the index is writable, then retry.", root);
     return true;
 #else
     /* Windows generations carry an empty docs table until a native walk exists. */

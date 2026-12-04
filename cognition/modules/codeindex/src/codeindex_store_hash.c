@@ -322,12 +322,12 @@ bool ci_store_retrieval_projection_root(struct ci_store *store,
                                         uint8_t out[32])
 {
     if (!store || !out)
-        LOG_FAIL("codeindex", "null retrieval projection argument");
+        LOG_FAIL("codeindex", "Cannot verify search-index contents: provide an open index and a destination for its checksum.");
     uint8_t result[32];
     ci_store_lock(store);
     bool ok = projection_root_locked(store, result);
     ci_store_unlock(store);
-    if (!ok) LOG_FAIL("codeindex", "canonical retrieval projection failed");
+    if (!ok) LOG_FAIL("codeindex", "Cannot calculate the search-index checksum. Check the index database is readable, then retry.");
     memcpy(out, result, sizeof(result));
     return true;
 }

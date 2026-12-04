@@ -338,14 +338,14 @@ bool codeindex_inventory_artifact_identical(
     bool *identical)
 {
     if (!report || !artifact_path || !identical)
-        LOG_FAIL("codeindex.inventory_render", "compare needs report, path and output");
+        LOG_FAIL("codeindex.inventory_render", "Cannot compare the inventory: provide a report, file path and result destination.");
     *identical = false;
     FILE *committed = fopen(artifact_path, "rb");
     if (!committed) return true; /* absent is stale, not an error */
     FILE *rendered = tmpfile();
     if (!rendered) {
         fclose(committed);
-        LOG_FAIL("codeindex.inventory_render", "cannot create render buffer");
+        LOG_FAIL("codeindex.inventory_render", "Cannot create a temporary file for the inventory comparison. Check temporary-folder space and permissions, then retry.");
     }
     bool ok = codeindex_inventory_render(rendered, report) &&
               fflush(rendered) == 0 && fseek(rendered, 0, SEEK_SET) == 0;
@@ -353,6 +353,6 @@ bool codeindex_inventory_artifact_identical(
     fclose(rendered);
     fclose(committed);
     if (!ok)
-        LOG_FAIL("codeindex.inventory_render", "live report render failed");
+        LOG_FAIL("codeindex.inventory_render", "Cannot write the current inventory report for comparison. Check temporary-folder space and permissions, then retry.");
     return true;
 }
