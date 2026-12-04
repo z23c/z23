@@ -31,7 +31,7 @@ static struct zcl_result open_store(struct tasks_host *host, struct package_resi
     if (n < 0 || (size_t)n >= sizeof(package_directory) ||
         !platform_private_directory_ensure(host->directory) ||
         !platform_private_directory_ensure(package_directory))
-        return ZCL_ERR(-1, "tasks: private directory unavailable");
+        return ZCL_ERR(-1, "Tasks could not open its private folder. Check folder permissions and available storage, then try again.");
     return package_resident_store_open_task_app(store, host->directory, "local/tasks");
 }
 

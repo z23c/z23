@@ -227,7 +227,7 @@ bool zapp_speech_client_ops(const char *files, const char *scope, char *out, siz
     const atomic_bool *cancel)
 {
     if (!files || !scope || !out || !cap) return false;
-    snprintf(out, cap, "The laptop host did not answer.");
+    snprintf(out, cap, "The laptop host did not answer. Check the USB connection and keep the host running, then try again.");
     struct json_value response = {0};
     bool ok = request(files, "hostops", "scope", scope, NULL, &response, cancel, out, cap);
     const struct json_value *ops = ok ? json_get(&response, "ops") : NULL;
