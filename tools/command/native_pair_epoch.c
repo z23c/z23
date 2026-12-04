@@ -854,7 +854,7 @@ static void pe_unsupported(struct zcl_command_reply *reply, const char *command)
 {
     if (reply)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED, "UNSUPPORTED_PLATFORM", "normalize",
-                               false, false, "pairing epoch export and import need POSIX file semantics", command);
+                               false, false, "Pairing backup and restore are unavailable on this platform. Export or import the pairing on a supported POSIX system, such as Linux.", command);
 }
 
 static void pe_export(const struct zcl_command_request *request,

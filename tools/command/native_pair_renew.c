@@ -16,7 +16,7 @@ static void pr_handle(const struct zcl_command_request *request, struct zcl_comm
     (void)request;
     if (reply)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED, "UNSUPPORTED_PLATFORM", "normalize",
-                               false, false, "pairing renewal needs POSIX file semantics", "ops.mesh.device.pair.renew");
+                               false, false, "Pairing renewal is unavailable on this platform. Renew the pairing on a supported POSIX system, such as Linux.", "ops.mesh.device.pair.renew");
 }
 #else
 #include "crypto/sha256.h"

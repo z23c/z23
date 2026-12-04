@@ -272,12 +272,12 @@ static bool prr_paths(struct prr *run)
 static bool prr_make_dirs(struct prr *run)
 {
     if (access(run->cdir, F_OK) == 0 || access(run->hdir, F_OK) == 0) {
-        prr_fail(run, "RENEW_EPOCH_EXISTS", "preflight", "epoch N+1 already exists on a side; plan again to count past it");
+        prr_fail(run, "RENEW_EPOCH_EXISTS", "preflight", "The next pairing version already exists on the client or hub. Run the renewal plan again to choose the next unused version.");
         return false;
     }
     run->made_dirs = mkdir(run->cdir, 0700) == 0;
     if (!run->made_dirs || mkdir(run->hdir, 0700) != 0 || mkdir(run->csecret_dir, 0700) != 0) {
-        prr_fail(run, "RENEW_DIRS_FAILED", "init", "epoch N+1 directories could not be created owner-private");
+        prr_fail(run, "RENEW_DIRS_FAILED", "init", "The new pairing folders could not be created with owner-only access. Check the parent folders and their permissions, then run the renewal plan again.");
         return false;
     }
     return true;
