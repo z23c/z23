@@ -231,7 +231,7 @@ static int exchange(installer *device, uint8_t ins, uint8_t p1,
                                     response, sizeof response,
                                     &response_length, 60000) < 0 ||
         response_length < 2) {
-        fprintf(stderr, "No HID reply to command %02x.\n", ins);
+        fprintf(stderr, "Your Ledger Blue did not return a complete reply to command %02x. Check the device screen and USB connection before trying again.\n", ins);
         return -1;
     }
     if (exchange_check_status(ins, data, length, response, response_length) < 0)

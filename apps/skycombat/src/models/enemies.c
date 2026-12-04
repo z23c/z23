@@ -877,7 +877,7 @@ void enemies_spawn_massive_wave(enemy_manager_t* manager) {
     current = massive_wave_bombers(manager, current, 3*enemies_to_spawn/4);
     massive_wave_swarm(manager, enemies_to_spawn - current);
 
-    printf("MASSIVE ENEMY WAVE SPAWNED: %d enemies!\n", manager->active_count);
+    printf("Practice wave ready: %d enemies. Fly toward the targets to begin.\n", manager->active_count);
 }
 
 // Original practice targets function

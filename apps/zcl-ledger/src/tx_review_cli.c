@@ -66,7 +66,7 @@ static int send_transaction(int fd, const uint8_t *wire, size_t length) {
     command[5] = (uint8_t)length;
     command[6] = (uint8_t)(length >> 8);
     if (send_expected(fd, command, 7, NULL, 0) < 0) {
-        fputs("Blue review begin failed.\n", stderr);
+        fputs("Could not start transaction review on your Ledger Blue. Check the device screen and USB connection, then try again.\n", stderr);
         return -1;
     }
     for (size_t offset = 0; offset < length; offset += 220) {
@@ -75,7 +75,7 @@ static int send_transaction(int fd, const uint8_t *wire, size_t length) {
         command[4] = (uint8_t)count;
         memcpy(command + 5, wire + offset, count);
         if (send_expected(fd, command, 5 + count, NULL, 0) < 0) {
-            fprintf(stderr, "Blue review chunk at byte %zu failed.\n", offset);
+            fprintf(stderr, "Could not send transaction data to your Ledger Blue at byte %zu. Check the device screen and USB connection, then start the review again.\n", offset);
             return -1;
         }
     }
