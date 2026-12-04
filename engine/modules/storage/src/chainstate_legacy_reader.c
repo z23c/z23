@@ -162,7 +162,7 @@ bool chainstate_legacy_open(const char *chainstate_path, void **out_handle)
      * us — read-only walk. */
     if (!db_wrapper_open(&h->db, chainstate_path, 8u << 20, false, false)) {
         free(h);
-        LOG_FAIL("chainstate_legacy", "db_wrapper_open failed");
+        LOG_FAIL("chainstate_legacy", "Could not open the legacy chain database. Check the database path, read permissions, and whether another node is using it.");
     }
 
     /* Pre-size scratch for the common case (one vout). */

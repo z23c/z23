@@ -261,7 +261,7 @@ static void bpc_segment_sync_store_locked(const char *datadir)
     enum cseg_status st = chain_segment_store_open(dir, &s, err, sizeof(err));
     if (st != CSEG_OK) {
         LOG_WARN("block_parse_cache",
-                 "segment store open failed dir=%s: %s (%s) — using blk*.dat",
+                 "Could not open stored block segments dir=%s: %s (%s) — continuing with block files (blk*.dat)",
                  dir, cseg_status_str(st), err);
         return;
     }

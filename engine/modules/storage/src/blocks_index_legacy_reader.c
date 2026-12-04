@@ -443,8 +443,8 @@ bool bilr_open(const char *blocks_index_dir, struct bilr **out)
     if (!db_wrapper_open(&r->db, blocks_index_dir,
                          16u << 20, false, false)) {
         fprintf(stderr,
-                "[bilr] open failed: %s "
-                "(LOCK held? stop zclassicd or snapshot the dir first)\n",
+                "[bilr] Could not open the legacy block index: %s. "
+                "Check the path and read permissions. If zclassicd is using it, stop it or read from a consistent snapshot instead.\n",
                 blocks_index_dir);
         free(r);
         return false;
