@@ -11,11 +11,11 @@
 const char *zbuf_err_str(zbuf_err e) {
   switch (e) {
   case ZBUF_OK: return "ok";
-  case ZBUF_ERR_ARG: return "invalid argument";
+  case ZBUF_ERR_ARG: return "The byte buffer received an invalid argument.";
   case ZBUF_ERR_FULL: return "buffer bound reached";
-  case ZBUF_ERR_OOM: return "out of memory";
+  case ZBUF_ERR_OOM: return "There is not enough memory to grow the byte buffer.";
   }
-  return "unknown error";
+  return "The byte buffer returned an unrecognized error.";
 }
 
 static zbuf_err zbuf__invalid(zbuf *b) {

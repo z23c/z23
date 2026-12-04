@@ -17,14 +17,14 @@ static size_t zarg__nlen(const char *s, size_t cap) {
 const char *zarg_err_str(zarg_err e) {
   switch (e) {
   case ZARG_OK: return "ok";
-  case ZARG_ERR_ARG: return "invalid argument";
-  case ZARG_ERR_RANGE: return "bound exceeded";
-  case ZARG_ERR_UNKNOWN: return "unknown option";
-  case ZARG_ERR_MISSING: return "missing option value";
-  case ZARG_ERR_BADVALUE: return "invalid option value";
-  case ZARG_ERR_USAGE: return "invalid spec table";
+  case ZARG_ERR_ARG: return "The option parser received an invalid argument.";
+  case ZARG_ERR_RANGE: return "The input exceeds the option parser's supported limits.";
+  case ZARG_ERR_UNKNOWN: return "This option is not recognized. Check the available options.";
+  case ZARG_ERR_MISSING: return "This option needs a value.";
+  case ZARG_ERR_BADVALUE: return "This option's value is not valid. Check the expected format.";
+  case ZARG_ERR_USAGE: return "The application's option definitions are not valid.";
   }
-  return "unknown error";
+  return "The option parser returned an unrecognized error.";
 }
 
 static int zarg__long_name_ok(const char *s) {

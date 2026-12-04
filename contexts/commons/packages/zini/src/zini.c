@@ -71,7 +71,7 @@ static const char *parse_section(struct parser *p, const char *line, size_t i,
                                  size_t body) {
   if (line[body - 1] != ']' ||
       memchr(line + i + 1, ']', body - i - 2))
-    return "malformed section header";
+    return "The section header must enclose its name in [ and ] with no text after ].";
   size_t name_len = body - i - 2;
   const char *name = line + i + 1;
   while (name_len > 0 && is_blank(*name)) {
@@ -137,12 +137,12 @@ static const char *parse_key_value(struct parser *p, const char *line,
                                    size_t i, size_t body) {
   const char *eq = memchr(line + i, '=', body - i);
   if (!eq)
-    return "expected key=value or [section]";
+    return "Use key=value for a setting or [section] for a section header.";
   size_t key_len = (size_t)(eq - (line + i));
   while (key_len > 0 && is_blank(line[i + key_len - 1]))
     key_len--;
   if (key_len == 0)
-    return "empty key";
+    return "A setting needs a name before the = sign.";
 
   /* Value: trim, then strip an inline comment. */
   size_t vstart = (size_t)(eq - line) + 1;
