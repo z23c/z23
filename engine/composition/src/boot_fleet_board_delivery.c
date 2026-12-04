@@ -246,8 +246,8 @@ size_t board_delivery_flush(struct node_db *store)
                  "dropped; the push itself is unaffected");
     }
     if (saved > 0 && !db_fleet_board_delivery_prune(store, FLEET_BOARD_DELIVERY_KEEP))
-        LOG_WARN("fleet.board", "delivery record prune failed; the table "
-                 "keeps growing until a later prune succeeds");
+        LOG_WARN("fleet.board", "Could not remove old delivery records; they "
+                 "will keep using storage until a later cleanup succeeds.");
     return saved;
 }
 

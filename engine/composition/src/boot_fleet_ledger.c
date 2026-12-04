@@ -786,14 +786,14 @@ size_t boot_fleet_ledger_grandfather(struct zcl_fleet_ledger *ledger)
 void boot_fleet_ledger_wire(struct boot_svc_ctx *svc)
 {
     if (!svc || !svc->datadir) {
-        LOG_ERROR("fleet.ledger", "wire: no datadir");
+        LOG_ERROR("fleet.ledger", "Cannot start fleet history sharing: no data directory was provided. Check the node's data directory setting.");
         return;
     }
     ledger_lock();
     bool already = g_ledger_svc != NULL;
     zcl_mutex_unlock(&g_ledger_lock);
     if (already) {
-        LOG_ERROR("fleet.ledger", "wire: already wired");
+        LOG_ERROR("fleet.ledger", "Fleet history sharing is already set up; skipping the duplicate setup request.");
         return;
     }
 
@@ -809,7 +809,7 @@ void boot_fleet_ledger_wire(struct boot_svc_ctx *svc)
         !boot_mesh_local_identity(ndb, svc->datadir, master, online_pub,
                                   online_seed)) {
         LOG_WARN("fleet.ledger",
-                 "identity unavailable; the fleet ledger stays closed");
+                 "Cannot verify this node's identity; fleet history sharing remains off. Check the node's identity setup before trying again.");
         return;
     }
     memset(online_seed, 0, sizeof online_seed); /* this lane never signs */
@@ -817,14 +817,14 @@ void boot_fleet_ledger_wire(struct boot_svc_ctx *svc)
     char dir[512];
     if ((size_t)snprintf(dir, sizeof dir, "%s/fleet_ledger", svc->datadir) >=
         sizeof dir) {
-        LOG_ERROR("fleet.ledger", "wire: datadir path too long");
+        LOG_ERROR("fleet.ledger", "Cannot start fleet history sharing: the data directory path is too long. Use a shorter path.");
         return;
     }
     struct zcl_fleet_report report;
     struct zcl_fleet_ledger *ledger =
         zcl_fleet_ledger_open(dir, master, online_pub, &report);
     if (!ledger) {
-        LOG_ERROR("fleet.ledger", "store refused to open: %s",
+        LOG_ERROR("fleet.ledger", "Cannot open fleet history storage: %s. Check the data directory's permissions and available space.",
                   zcl_fleet_status_label(report.status));
         return;
     }
@@ -851,7 +851,7 @@ void boot_fleet_ledger_wire(struct boot_svc_ctx *svc)
                  " holds carry the worker role", held);
 
     if (!boot_fleet_ledger_register_service()) {
-        LOG_ERROR("fleet.ledger", "ledger stream service refused");
+        LOG_ERROR("fleet.ledger", "Cannot enable fleet history sharing. Check earlier service setup errors before trying again.");
         return;
     }
 
@@ -861,7 +861,7 @@ void boot_fleet_ledger_wire(struct boot_svc_ctx *svc)
     g_ledger_child = supervisor_register_in_domain(g_net_sup,
                                                    &g_ledger_contract);
     if (g_ledger_child == SUPERVISOR_INVALID_ID) {
-        LOG_ERROR("fleet.ledger", "pull supervisor register failed");
+        LOG_ERROR("fleet.ledger", "Cannot schedule fleet history updates. Check earlier background service errors before trying again.");
         return;
     }
     supervisor_set_period(g_ledger_child, 1);

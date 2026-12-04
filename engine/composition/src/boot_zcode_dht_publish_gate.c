@@ -74,11 +74,11 @@ static struct vcs_package_store *gate_fresh_package_store(
    * the resident node opened its handle. Rebuild the derived catalog from
    * authoritative disk objects before publication judges the carrier. */
   if (!vcs_package_store_refresh(store)) {
-    LOG_ERROR("net.zcode_dht", "publish gate: package store refresh refused");
+    LOG_ERROR("net.zcode_dht", "Cannot publish the package listing: the local package catalog could not be refreshed. Check the package storage errors before trying again.");
     gate_error(result, "TRANSPORT_IMPORT_REFUSED",
-               "the local package store changed and its complete catalog"
-               " could not be reconstructed; repair the store before"
-               " publishing this package pointer");
+               "The locally stored packages changed, but their full list"
+               " could not be rebuilt. Check the package storage errors"
+               " and resolve them before publishing this package listing.");
     return NULL;
   }
   return store;
