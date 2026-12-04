@@ -393,7 +393,7 @@ bool mem_pressure_start(void)
                                            MEM_PRESSURE_POLL_SECS,
                                            mem_pressure_health_tick, NULL);
     if (g_health_id == HEALTH_INVALID_ID)
-        LOG_FAIL("mem_pressure", "start: health_register_periodic failed");
+        LOG_FAIL("mem_pressure", "Memory monitoring could not start; check earlier health-monitor errors before retrying");
     return true;
 }
 

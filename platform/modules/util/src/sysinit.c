@@ -77,8 +77,8 @@ struct zcl_result sysinit_run_stage(enum boot_stage stage, void *ctx)
         struct zcl_result r = g_records[i].init(ctx);
         if (!r.ok) {
             fprintf(stderr,  // obs-ok:sysinit-boundary-fail-precedes-return
-                "[sysinit] %s record '%s' (%s) FAILED code=%d %s — "
-                "boundary NOT advanced\n",
+                "[sysinit] %s startup step '%s' (%s) failed code=%d %s — "
+                "startup paused; check the error above before retrying\n",
                 boot_stage_name(stage), g_records[i].name,
                 g_records[i].subsystem ? g_records[i].subsystem : "?",
                 r.code, r.message);

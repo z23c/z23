@@ -70,7 +70,7 @@ atomic_uint_least64_t *boot_scan_counter(const char *name)
         if (!atomic_exchange_explicit(&g_full_warned, true,
                                       memory_order_relaxed))
             LOG_WARN("boot_scan",
-                     "counter table full (%d) — '%s' will not be counted",
+                     "Startup progress tracking is full (%d counters); '%s' will not be counted. Startup can continue; report this warning if you need this progress detail",
                      BOOT_SCAN_MAX_COUNTERS, name);
         return NULL;
     }
