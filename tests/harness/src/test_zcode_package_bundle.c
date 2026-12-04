@@ -29,6 +29,7 @@
 #include "vcs/package_release.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_store.h"
+#include "vcs/source_bundle.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -941,12 +942,57 @@ static int zpb_selected_bundle(const struct zpb_world *w)
     return failures;
 }
 
+/* Invalid borrowed spans must be refused before source capture or allocation.
+ * In particular, SIZE_MAX used to wrap the encoder's allocation sum. */
+static bool zpb_invalid_write_inputs(void)
+{
+    const uint8_t byte = 0, tree[32] = {0};
+    struct zcl_package_bundle_wires wires = {
+        .release = &byte, .release_len = 1,
+        .manifest = &byte, .manifest_len = 1,
+        .recipe = &byte, .recipe_len = 1,
+    };
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.zcode_package_bundle.v1");
+    bool ok = !zcl_package_bundle_write("unused", "unused", tree, &wires, NULL);
+    struct zcl_package_bundle_wires oversized = wires, combined = wires;
+    struct zcl_package_bundle_wires missing = wires, manifest = wires;
+    oversized.release_len = SIZE_MAX;
+    manifest.manifest_len = SIZE_MAX / 2u + 1u;
+    combined.release_len = VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES / 2u;
+    combined.recipe_len = VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES / 2u;
+    missing.recipe = NULL;
+    const struct {
+        const char *output, *dir;
+        const uint8_t *tree;
+        const struct zcl_package_bundle_wires *wires;
+    } cases[] = {
+        {"unused", "unused", tree, NULL},
+        {"unused", "unused", tree, &oversized},
+        {"unused", "unused", tree, &manifest},
+        {"unused", "unused", tree, &combined},
+        {"unused", "unused", tree, &missing},
+        {NULL, "unused", tree, &wires}, {"", "unused", tree, &wires},
+        {"unused", NULL, tree, &wires}, {"unused", "", tree, &wires},
+        {"unused", "unused", NULL, &wires},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (zcl_package_bundle_write(cases[i].output, cases[i].dir,
+                                     cases[i].tree, cases[i].wires, &reply) ||
+            strcmp(reply.error.code, "SHARE_FILE_INPUT") != 0)
+            ok = false;
+    }
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
 int test_zcode_package_bundle(void)
 {
     int failures = 0;
-    struct zpb_world w;
+    struct zpb_world w = {0};
     chain_params_select(CHAIN_MAIN);
     TEST("zcode package bundle: alice forks skycombat and saves an edit") {
+        ASSERT(zpb_invalid_write_inputs());
         ASSERT(zpb_world_init(&w));
         PASS();
     } _test_next:;

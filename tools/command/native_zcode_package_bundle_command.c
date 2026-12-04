@@ -143,12 +143,31 @@ static bool zpb_put_wire(struct zcl_codec_writer *w, const uint8_t *bytes,
            zcl_codec_write_bytes(w, bytes, len);
 }
 
+/* Bound each add before computing the allocation size, including on 32-bit
+ * hosts. The file budget is also stricter than every u32 wire length. */
+static bool zpb_size(const struct zcl_package_bundle_wires *wires,
+                     size_t source_len, size_t *total)
+{
+    size_t size = ZPB_MAGIC_BYTES + 4u * 5u + 32u;
+    const size_t lengths[] = {wires->release_len, wires->manifest_len,
+                              wires->recipe_len, source_len};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        if (lengths[i] > UINT32_MAX ||
+            lengths[i] > VCS_SOURCE_BUNDLE_MAX_WIRE_BYTES - size)
+            return false;
+        size += lengths[i];
+    }
+    *total = size;
+    return true;
+}
+
 static bool zpb_encode(const struct zcl_package_bundle_wires *wires,
                        const uint8_t tree[32], const uint8_t *source,
                        size_t source_len, struct zpb_file *out)
 {
-    size_t total = ZPB_MAGIC_BYTES + 4u * 5u + wires->release_len +
-                   wires->manifest_len + wires->recipe_len + 32u + source_len;
+    size_t total = 0;
+    if (!zpb_size(wires, source_len, &total))
+        return false;
     struct zcl_codec_writer w;
     size_t written = 0;
     out->bytes = zcl_malloc(total, "zcode.package.bundle.file");
@@ -167,11 +186,30 @@ static bool zpb_encode(const struct zcl_package_bundle_wires *wires,
            zcl_codec_writer_finish(&w, &written) && written == total;
 }
 
+static bool zpb_inputs_valid(const char *output, const char *copy_dir,
+                              const uint8_t *tree,
+                              const struct zcl_package_bundle_wires *wires)
+{
+    size_t minimum = 0;
+    return output && output[0] && copy_dir && copy_dir[0] && tree && wires &&
+           wires->release && wires->manifest && wires->recipe &&
+           zpb_size(wires, 0, &minimum);
+}
+
 bool zcl_package_bundle_write(const char *output, const char *copy_dir,
                               const uint8_t tree[32],
                               const struct zcl_package_bundle_wires *wires,
                               struct zcl_command_reply *reply)
 {
+    if (!reply)
+        return false;
+    if (!zpb_inputs_valid(output, copy_dir, tree, wires)) {
+        zcl_package_copy_fail(reply, "SHARE_FILE_INPUT", true,
+                              "supply output, copy directory, tree and "
+                              "bounded release, manifest and recipe wires",
+                              "zcode.package.bundle.write");
+        return false;
+    }
     uint8_t *source = NULL;
     size_t source_len = 0;
     struct vcs_source_bundle_metrics metrics;
