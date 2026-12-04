@@ -208,7 +208,7 @@ static void bs_on_stall(struct liveness_contract *c)
 static struct zcl_result bs_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-5, "binary_staleness: supervisor_start failed");
+        return ZCL_ERR(-5, "Cannot start update monitoring: the service supervisor could not start. Check earlier supervisor logs for the cause.");
 
     supervisor_child_id id = atomic_load(&g_bs.supervisor_id);
     if (id != SUPERVISOR_INVALID_ID) {
@@ -228,7 +228,7 @@ static struct zcl_result bs_register_supervisor(void)
     supervisor_domains_init();
     id = supervisor_register_in_domain(g_op_sup, &g_bs_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-6, "binary_staleness: supervisor_register failed");
+        return ZCL_ERR(-6, "Cannot supervise update monitoring. Check supervisor logs and available service slots before retrying.");
     atomic_store(&g_bs.supervisor_id, id);
     supervisor_progress(id, atomic_load(&g_bs.loop_ticks));
     supervisor_tick(id);

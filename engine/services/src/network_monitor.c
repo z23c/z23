@@ -551,7 +551,8 @@ static void nm_on_stall(struct liveness_contract *c)
 {
     (void)c;
     LOG_WARN("network_monitor",
-             "sampler heartbeat lapsed (ticks=%lld) — sampler may be wedged",
+             "Network monitoring has stopped reporting progress (ticks=%lld). "
+             "Its observations may be out of date; check network_monitor logs for the cause.",
              (long long)atomic_load(&g_nm.loop_ticks));
 }
 
@@ -578,7 +579,7 @@ static void *nm_thread_fn(void *arg)
 static struct zcl_result nm_register_supervisor(void)
 {
     if (!supervisor_start())
-        return ZCL_ERR(-5, "network_monitor: supervisor_start failed");
+        return ZCL_ERR(-5, "Cannot start network monitoring: the service supervisor could not start. Check earlier supervisor logs for the cause.");
 
     liveness_contract_init(&g_nm_contract, "net.network_monitor");
     atomic_store(&g_nm_contract.period_secs, 0); /* self-heartbeats */
@@ -590,7 +591,7 @@ static struct zcl_result nm_register_supervisor(void)
     supervisor_child_id id = supervisor_register_in_domain(g_net_sup,
                                                            &g_nm_contract);
     if (id == SUPERVISOR_INVALID_ID)
-        return ZCL_ERR(-6, "network_monitor: supervisor_register failed");
+        return ZCL_ERR(-6, "Cannot supervise network monitoring. Check supervisor logs and available service slots before retrying.");
     atomic_store(&g_nm.supervisor_id, id);
     return ZCL_OK;
 }

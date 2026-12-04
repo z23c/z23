@@ -304,9 +304,11 @@ static void probe_finished(const struct configured_endpoint *endpoint, bool ok,
         LOG_INFO("header_sync", "configured sync peer identity probe "
                  "completed Noise XX with target=%s", addr);
     } else {
-        LOG_WARN("header_sync", "configured sync peer identity probe of "
-                 "target=%s did not complete a Noise XX handshake; an inbound "
-                 "session from its IP stays refused as a header source", addr);
+        LOG_WARN("header_sync", "Could not confirm the identity of configured "
+                 "sync peer target=%s: the Noise XX handshake did not complete. "
+                 "An incoming connection from its IP address alone cannot be "
+                 "used for header sync. Check that the configured peer is "
+                 "reachable and supports Noise connections.", addr);
     }
 }
 
