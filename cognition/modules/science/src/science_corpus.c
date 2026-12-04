@@ -133,10 +133,10 @@ static bool measure_source(const char *root, const char *rel, const char *name,
     char path[SCIENCE_CORPUS_PATH_MAX];
     int n = snprintf(path, sizeof path, "%s/%s/%s", root, rel, name);
     if (n <= 0 || (size_t)n >= sizeof path)
-        LOG_FAIL("science.corpus", "path too long under %s/%s", root, rel);
+        LOG_FAIL("science.corpus", "Source file path is too long under %s/%s; use a shorter checkout path.", root, rel);
     uint64_t lines = 0;
     if (!count_file(path, &out->lines, &out->bytes, &lines))
-        LOG_FAIL("science.corpus", "could not read %s", path);
+        LOG_FAIL("science.corpus", "Could not read source file %s; check that it is readable and unchanged, then retry.", path);
     if (science_corpus_is_test_path(path + strlen(root) + 1))
         out->test_lines += lines;
     else
@@ -303,7 +303,7 @@ bool science_corpus_measure(const char *root, const char *inventory_path,
         return false;
     memset(out, 0, sizeof *out);
     if (!root || !root[0])
-        LOG_FAIL("science.corpus", "measure needs a source root");
+        LOG_FAIL("science.corpus", "Choose the source checkout directory to measure, then try again.");
 
     for (size_t i = 0; i < sizeof(k_roots) / sizeof(k_roots[0]); i++)
         if (!walk_dir(root, k_roots[i], true, out))

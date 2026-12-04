@@ -146,13 +146,13 @@ static size_t str_hash(const char *s)
 static bool toks_grow(struct zcl_retrieval *r)
 {
     if (r->cap_toks > SIZE_MAX / (2 * sizeof(struct token_entry)))
-        LOG_FAIL("retrieval", "token table too large to grow: %zu", r->cap_toks);
+        LOG_FAIL("retrieval", "Search index has too many word entries to grow (%zu); index fewer documents.", r->cap_toks);
 
     size_t nc = r->cap_toks * 2;
     struct token_entry *nt =
         zcl_calloc(nc, sizeof *nt, "retrieval_toks_grow");
     if (!nt)
-        LOG_FAIL("retrieval", "token table grow to %zu failed", nc);
+        LOG_FAIL("retrieval", "Not enough memory for %zu search word entries; free memory or index fewer documents, then rebuild the index.", nc);
 
     for (size_t i = 0; i < r->cap_toks; i++) {
         if (!r->toks[i].token)

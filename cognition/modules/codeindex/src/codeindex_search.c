@@ -18,7 +18,7 @@ enum { CI_STORY_INITIAL_ROWS = 64, CI_STORY_MAX_ROWS = 65536 };
 static bool story_add_size(size_t *total, size_t add)
 {
     if (!total || SIZE_MAX - *total < add)
-        LOG_FAIL("codeindex", "story document size overflow");
+        LOG_FAIL("codeindex", "Search text for a source file is too large to prepare; reduce that file's size or number of symbols.");
     *total += add;
     return true;
 }
@@ -28,7 +28,7 @@ static bool story_append(char *out, size_t cap, size_t *used,
 {
     size_t len = strlen(field);
     if (*used > cap || len > cap - *used || cap - *used - len < 1)
-        LOG_FAIL("codeindex", "story document exceeded its allocation");
+        LOG_FAIL("codeindex", "Search text does not fit its prepared buffer; report this code-search error with the command you ran.");
     memcpy(out + *used, field, len);
     *used += len;
     out[(*used)++] = '\n';
