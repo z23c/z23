@@ -84,7 +84,8 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     const struct crypto_scheme *s =
         crypto_registry_lookup(CRYPTO_SIG_ECDSA_SECP256K1);
     if (!s || s->kind != CRYPTO_KIND_SIG || !s->fn.sig_verify) {
-        fprintf(stderr, "fuzz_ecdsa: no ecdsa-secp256k1 scheme registered\n");
+        fprintf(stderr, "fuzz_ecdsa: no usable ecdsa-secp256k1 verifier is registered. "
+                        "Check that the harness links the crypto registry and its ECDSA verifier.\n");
         abort();
     }
     g_candidate = s->fn.sig_verify;

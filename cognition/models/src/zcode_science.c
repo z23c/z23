@@ -111,7 +111,7 @@ bool db_zcode_science_plan_save(
 {
     sqlite3_stmt *st = NULL;
     if (!ndb || !ndb->open || !row)
-        LOG_FAIL("model", "db_zcode_science_plan_save: bad args");
+        LOG_FAIL("model", "db_zcode_science_plan_save: cannot save the science plan. Provide an open database and a plan record.");
     AR_ADHOC_SAVE(ndb, st,
         "INSERT INTO zcode_science_plans "
         "(plan_root,kind,request_hash,wire_hex,result_root,state,"
@@ -354,9 +354,9 @@ bool db_zcode_science_projection_clear(struct node_db *ndb)
         "zcode_science_votes", "zcode_science_reviews",
     };
     if (!ndb || !ndb->open)
-        LOG_FAIL("model", "db_zcode_science_projection_clear: bad args");
+        LOG_FAIL("model", "db_zcode_science_projection_clear: cannot clear the science projection. Provide an open database.");
     for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++)
         if (!entry_delete_all(ndb, tables[i]))
-            LOG_FAIL("model", "db_zcode_science_projection_clear: delete failed: %s", tables[i]);
+            LOG_FAIL("model", "db_zcode_science_projection_clear: could not clear table %s. Check the preceding database error before retrying.", tables[i]);
     return true;
 }

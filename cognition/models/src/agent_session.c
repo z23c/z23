@@ -109,7 +109,7 @@ bool agent_session_save(struct node_db *ndb, const struct db_agent_session *s)
     struct ar_callbacks *cbs;
 
     if (!ndb || !ndb->open || !s) {
-        LOG_FAIL("model", "agent_session_save: bad args");
+        LOG_FAIL("model", "agent_session_save: cannot save the session. Provide an open database and a session record.");
         return false;
     }
     cbs = agent_session_callbacks_ready();
@@ -173,7 +173,7 @@ bool agent_session_find(struct node_db *ndb, const char *session_id,
 {
     sqlite3_stmt *st = NULL;
     if (!ndb || !ndb->open || !session_id || !out) {
-        LOG_FAIL("model", "agent_session_find: bad args");
+        LOG_FAIL("model", "agent_session_find: cannot look up the session. Provide an open database, a session ID, and an output record.");
         return false;
     }
     AR_QUERY_ONE_BOOL(ndb, st,
@@ -208,7 +208,7 @@ bool agent_session_revoke(struct node_db *ndb, const char *session_id)
 {
     struct db_agent_session s;
     if (!ndb || !ndb->open || !session_id) {
-        LOG_FAIL("model", "agent_session_revoke: bad args");
+        LOG_FAIL("model", "agent_session_revoke: cannot revoke the session. Provide an open database and a session ID.");
         return false;
     }
     if (!agent_session_find(ndb, session_id, &s))
