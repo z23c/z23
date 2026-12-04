@@ -63,46 +63,106 @@ static bool zs_copy_route_segment(char *out, size_t out_size,
     return true;
 }
 
-/* Percent/`+` decode (the name_site_controller convention). */
-static void zs_url_decode(char *dst, size_t dstmax, const char *src,
-                          size_t srclen)
+/* views/zcode_view.c copies an attachment name into safe_name[80]. */
+#define ZS_ATTACHMENT_NAME_MAX 79u
+
+/* One decoded percent-byte, or 0 when the pair is missing or not hex. */
+static int zs_percent_byte(const char *src, size_t srclen, size_t si,
+                           unsigned char *out)
 {
-    size_t di = 0;
-    if (!dstmax)
-        return;
-    for (size_t si = 0; si < srclen && di < dstmax - 1; si++) {
-        char c = src[si];
-        if (c == '%' && si + 2 < srclen) {
-            char h1 = src[si + 1], h2 = src[si + 2];
-            int hi = zcl_hex_nibble(h1, true);
-            int lo = zcl_hex_nibble(h2, true);
-            if (hi >= 0 && lo >= 0) {
-                dst[di++] = (char)((hi << 4) | lo);
-                si += 2;
-                continue;
-            }
-        }
-        dst[di++] = (c == '+') ? ' ' : c;
-    }
-    dst[di] = '\0';
+    int hi, lo;
+    if (si + 2 >= srclen)
+        return 0;
+    hi = zcl_hex_nibble(src[si + 1], true);
+    lo = zcl_hex_nibble(src[si + 2], true);
+    if (hi < 0 || lo < 0)
+        return 0;
+    *out = (unsigned char)((hi << 4) | lo);
+    return 1;
 }
 
-/* Extract the bounded, decoded q= value from a query string ("" when
- * absent). */
-static void zs_query_keyword(const char *query, char *out, size_t outmax)
+/* Percent/`+` decode. (size_t)-1 when the decoded form does not fit, src is
+ * missing, or a decoded byte is NUL (a C string would silently drop the
+ * tail). Invalid % sequences stay literal, matching the previous decoder. */
+static size_t zs_url_decode(char *dst, size_t dstmax, const char *src,
+                            size_t srclen)
 {
-    if (outmax)
-        out[0] = '\0';
-    if (!query || !outmax)
-        return;
-    const char *p = strstr(query, "q=");
-    if (!p)
-        return;
-    p += 2;
-    size_t len = 0;
-    while (p[len] && p[len] != '&')
-        len++;
-    zs_url_decode(out, outmax, p, len);
+    size_t di = 0;
+    if (!dst || dstmax == 0)
+        return (size_t)-1;
+    if (!src) {
+        dst[0] = '\0';
+        return srclen == 0 ? 0 : (size_t)-1;
+    }
+    for (size_t si = 0; si < srclen; si++) {
+        unsigned char c = (unsigned char)src[si];
+        if (c == '%' && zs_percent_byte(src, srclen, si, &c))
+            si += 2;
+        else if (c == '+')
+            c = ' ';
+        if (c == 0 || di >= dstmax - 1) {
+            dst[0] = '\0';
+            return (size_t)-1;
+        }
+        dst[di++] = (char)c;
+    }
+    dst[di] = '\0';
+    return di;
+}
+
+/* One q= parameter, matched at a '&' boundary. 0 = absent or empty,
+ * 1 = keyword stored, -1 = rejected (too long, embedded NUL, bad buffer).
+ * strstr("q=") is wrong: "req=" and "xq=" contain that substring. */
+static int zs_query_keyword(const char *query, char *out, size_t outmax)
+{
+    const char *p;
+    if (!out || outmax < 2)
+        return -1;
+    out[0] = '\0';
+    if (!query)
+        return 0;
+    p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        if (len >= 2 && p[0] == 'q' && p[1] == '=') {
+            size_t n = zs_url_decode(out, outmax, p + 2, len - 2);
+            if (n == (size_t)-1)
+                return -1;
+            return n > 0 ? 1 : 0;
+        }
+        p = amp ? amp + 1 : p + len;
+    }
+    return 0;
+}
+
+/* Operator hex may be any case. On-disk names are lowercase encode output. */
+static bool zs_canonical_hex(const char *text, size_t nbytes,
+                             char *out, size_t out_cap)
+{
+    uint8_t raw[33];
+    if (!text || !out || nbytes == 0 || nbytes > sizeof(raw))
+        return false;
+    if (out_cap < nbytes * 2u + 1u)
+        return false;
+    bool decoded = zcl_hex_decode(text, raw, nbytes);
+    if (!decoded)
+        return false;
+    zcl_hex_encode(raw, nbytes, out);
+    return true;
+}
+
+/* Manifest attachment name: full root plus the .manifest suffix, inside
+ * the view's 79-byte filename budget. -1 when it would be truncated. */
+static int zs_manifest_filename(const char *root_hex, char *out, size_t cap)
+{
+    int n;
+    if (!root_hex || !out || cap == 0)
+        return -1;
+    n = snprintf(out, cap, "zcode-%s.manifest", root_hex);
+    if (n <= 0 || (size_t)n >= cap || (size_t)n > ZS_ATTACHMENT_NAME_MAX)
+        return -1;
+    return n;
 }
 
 /* Read one bounded file fully (allocates *out; caller frees). False when
@@ -176,12 +236,17 @@ static bool zs_datadir(const char *datadir, char out[4400])
 static size_t zs_handle_index(const char *zcode_dir, uint8_t *resp,
                               size_t max)
 {
-    size_t packages = 0;
+    /* A missing releases directory is an empty index object. NULL is a
+     * failed read; rendering it as zero packages would look like a library
+     * that has nothing published. */
     struct vcs_package_index *index = vcs_package_index_build(zcode_dir);
-    if (index) {
-        packages = vcs_package_index_count(index);
-        vcs_package_index_free(index);
-    }
+    if (!index)
+        return zs_simple_error("500 Internal Server Error",
+                               "index unavailable",
+                               "the package index could not be built",
+                               resp, max);
+    size_t packages = vcs_package_index_count(index);
+    vcs_package_index_free(index);
     uint64_t facts = 0;
     struct vcs_reward_ledger *ledger = vcs_reward_ledger_load(zcode_dir);
     if (ledger) {
@@ -203,16 +268,22 @@ static size_t zs_handle_index(const char *zcode_dir, uint8_t *resp,
 static size_t zs_handle_packages(const char *zcode_dir, const char *query,
                                  uint8_t *resp, size_t max)
 {
-    struct vcs_package_index *index = vcs_package_index_build(zcode_dir);
+    char keyword[64];
+    int keyword_rc = zs_query_keyword(query, keyword, sizeof(keyword));
+    struct vcs_package_index *index;
+    if (keyword_rc < 0)
+        return zs_simple_error("400 Bad Request", "search query rejected",
+                               "q must be one parameter of at most 63 decoded "
+                               "bytes and must not contain a NUL",
+                               resp, max);
+    index = vcs_package_index_build(zcode_dir);
     if (!index)
         return zs_simple_error("500 Internal Server Error",
                                "index unavailable",
                                "the package index could not be built",
                                resp, max);
-    char keyword[64];
-    zs_query_keyword(query, keyword, sizeof(keyword));
     struct vcs_package_search search = {0};
-    if (keyword[0])
+    if (keyword_rc > 0)
         search.keyword = keyword;
     const struct vcs_package_index_entry *rows[ZCODE_VIEW_MAX_ROWS];
     size_t total = vcs_package_index_search(index, &search, rows,
@@ -408,9 +479,12 @@ static size_t zs_handle_publisher(const char *zcode_dir,
                                   const char *publisher_hex, uint8_t *resp,
                                   size_t max)
 {
+    char canonical[67];
     uint8_t pubkey[33];
     if (!zcl_hex_decode(publisher_hex, pubkey, 33))
         return zcode_view_publisher_not_found(publisher_hex, resp, max);
+    zcl_hex_encode(pubkey, 33, canonical);
+    publisher_hex = canonical;
 
     struct vcs_package_index *index = vcs_package_index_build(zcode_dir);
     if (!index)
@@ -601,9 +675,15 @@ static size_t zs_download_manifest(const char *zcode_dir,
     if (!zs_read_object(path, VCS_PACKAGE_MANIFEST_MAX_WIRE_BYTES, &wire,
                         &wire_len))
         return zcode_view_package_not_found(root_hex, resp, max);
-    char filename[96];
-    snprintf(filename, sizeof(filename), "zcode-manifest-%s.manifest",
-             root_hex);
+    char filename[80];
+    if (zs_manifest_filename(root_hex, filename, sizeof(filename)) < 0) {
+        free(wire);
+        return zs_simple_error("500 Internal Server Error",
+                               "download name too long",
+                               "the manifest filename does not fit the "
+                               "attachment header; nothing was sent",
+                               resp, max);
+    }
     size_t written = zcode_download_response(wire, wire_len, filename,
                                              resp, max);
     free(wire);
@@ -622,7 +702,10 @@ static bool zs_chunk_hash(const char *zcode_dir, const char *root_hex,
                           uint8_t committed[32])
 {
     char path[4500];
-    snprintf(path, sizeof(path), "%s/manifests/%s", zcode_dir, root_hex);
+    int pn = snprintf(path, sizeof(path), "%s/manifests/%s", zcode_dir,
+                      root_hex);
+    if (pn <= 0 || (size_t)pn >= sizeof(path))
+        return false;
     uint8_t *wire = NULL;
     size_t wire_len = 0;
     struct vcs_package_manifest manifest;
@@ -647,9 +730,19 @@ static size_t zs_chunk_response(uint8_t *bytes, size_t bytes_len,
                                 unsigned long chunk_index, bool sliced,
                                 size_t offset, uint8_t *resp, size_t max)
 {
-    char filename[112];
-    snprintf(filename, sizeof(filename), "zcode-chunk-%.8s-%lu-%lu.bin",
-             root_hex, file_index, chunk_index);
+    char filename[80];
+    int fn = snprintf(filename, sizeof(filename),
+                      "zcode-chunk-%.8s-%lu-%lu.bin",
+                      root_hex ? root_hex : "", file_index, chunk_index);
+    if (fn <= 0 || (size_t)fn >= sizeof(filename) ||
+        (size_t)fn > ZS_ATTACHMENT_NAME_MAX) {
+        free(bytes);
+        return zs_simple_error("500 Internal Server Error",
+                               "download name too long",
+                               "the chunk filename does not fit the "
+                               "attachment header; nothing was sent",
+                               resp, max);
+    }
     if (sliced && offset >= bytes_len) {
         free(bytes);
         return zcode_view_package_not_found(root_hex, resp, max);
@@ -745,12 +838,12 @@ static size_t zs_handle_download(const char *zcode_dir, const char *rest,
         return zcode_view_package_not_found("invalid", resp, max);
     const char *slash = strchr(rest, '/');
 
-    uint8_t root[32];
-    if (!zcl_hex_decode(root_hex, root, 32))
+    char canonical[65];
+    if (!zs_canonical_hex(root_hex, 32, canonical, sizeof(canonical)))
         return zcode_view_package_not_found(root_hex, resp, max);
 
     if (!slash)
-        return zs_download_manifest(zcode_dir, root_hex, resp, max);
+        return zs_download_manifest(zcode_dir, canonical, resp, max);
 
     /* Chunk form: the remainder must be exactly <file>/<chunk>. */
     const char *file_str = slash + 1;
@@ -765,7 +858,7 @@ static size_t zs_handle_download(const char *zcode_dir, const char *rest,
     const char *chunk_str = csep + 1;
     if (strchr(chunk_str, '/') || !coords[0] || !chunk_str[0])
         return zcode_view_package_not_found(root_hex, resp, max);
-    return zs_download_chunk(zcode_dir, root_hex, coords, chunk_str, false,
+    return zs_download_chunk(zcode_dir, canonical, coords, chunk_str, false,
                              0, resp, max);
 }
 
@@ -780,7 +873,8 @@ static bool zs_slice_number(const char *s, size_t limit, size_t *out)
         if (s[i] < '0' || s[i] > '9')
             return false;
         unsigned digit = (unsigned)(s[i] - '0');
-        if (n > (limit - digit) / 10u)
+        /* digit > limit underflows the unsigned subtraction below. */
+        if (digit > limit || n > (limit - digit) / 10u)
             return false;
         n = n * 10u + digit;
     }
@@ -804,16 +898,30 @@ static size_t zs_slice_request(const char *zcode_dir, const char *rest,
         *slash = 0;
         parts[i] = slash + 1;
     }
-    uint8_t root[32];
+    char canonical[65];
     size_t file, chunk, offset;
-    if (!zcl_hex_decode_lower(parts[0], root, sizeof(root)) ||
+    if (!zs_canonical_hex(parts[0], 32, canonical, sizeof(canonical)) ||
         strcmp(parts[3], "slice") ||
         !zs_slice_number(parts[1], 1000000u, &file) ||
         !zs_slice_number(parts[2], 64u, &chunk) ||
         !zs_slice_number(parts[4], VCS_PACKAGE_CHUNK_BYTES - 1u, &offset))
         return zcode_view_package_not_found("invalid", resp, max);
-    return zs_download_chunk(zcode_dir, parts[0], parts[1], parts[2], true,
+    return zs_download_chunk(zcode_dir, canonical, parts[1], parts[2], true,
                              offset, resp, max);
+}
+
+/* Offset just past the first CRLFCRLF, or 0. Scans only the written bytes. */
+static size_t zs_header_end(const uint8_t *resp, size_t n)
+{
+    size_t i;
+    if (!resp || n < 4)
+        return 0;
+    for (i = 0; i + 3 < n; i++) {
+        if (resp[i] == '\r' && resp[i + 1] == '\n' &&
+            resp[i + 2] == '\r' && resp[i + 3] == '\n')
+            return i + 4;
+    }
+    return 0;
 }
 
 static size_t zs_slice_route(const char *method, const char *path,
@@ -822,15 +930,22 @@ static size_t zs_slice_route(const char *method, const char *path,
 {
     bool head = method && strcmp(method, "HEAD") == 0;
     size_t n;
+    size_t prefix;
     if ((!head && (!method || strcmp(method, "GET"))) || strchr(path, '?') || body_len)
         n = zcode_view_package_not_found("invalid", resp, max);
     else
         n = zs_slice_request(zcode_dir, route + 16, resp, max);
-    if (head && n) {
-        char *end = strstr((char *)resp, "\r\n\r\n");
-        return end ? (size_t)(end + 4 - (char *)resp) : 0;
-    }
-    return n;
+    if (!head || !n)
+        return n;
+    /* A missing terminator used to return 0 after strstr walked off. */
+    prefix = zs_header_end(resp, n);
+    if (prefix == 0)
+        return zs_simple_error("500 Internal Server Error",
+                               "response headers incomplete",
+                               "HEAD could not find the header "
+                               "terminator; nothing was sent",
+                               resp, max);
+    return prefix;
 }
 
 /* The index, the package list, one package and one publisher. Sets *n and
@@ -950,3 +1065,34 @@ size_t zcode_site_handle_request(const char *method, const char *path,
         return n;
     return zcode_view_route_not_found(route, response, response_max);
 }
+
+#ifdef ZCL_TESTING
+int zcode_site_test_query_keyword(const char *query, char *out, size_t cap)
+{
+    return zs_query_keyword(query, out, cap);
+}
+
+bool zcode_site_test_canonical_hex(const char *text, size_t nbytes,
+                                   char *out, size_t out_cap)
+{
+    return zs_canonical_hex(text, nbytes, out, out_cap);
+}
+
+int zcode_site_test_manifest_filename(const char *root_hex, char *out,
+                                      size_t cap)
+{
+    return zs_manifest_filename(root_hex, out, cap);
+}
+
+bool zcode_site_test_slice_number(const char *text, size_t limit, size_t *out)
+{
+    if (!text || !out)
+        return false;
+    return zs_slice_number(text, limit, out);
+}
+
+size_t zcode_site_test_header_end(const uint8_t *resp, size_t n)
+{
+    return zs_header_end(resp, n);
+}
+#endif

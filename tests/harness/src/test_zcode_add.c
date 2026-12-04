@@ -4657,6 +4657,30 @@ static int t_programs(void)
     return failures;
 }
 
+#ifdef _WIN32
+static int za_worker_windows_path(const char *executable)
+{
+    int failures = 0;
+    char win_exe[640], parent[640], found[4096];
+    char expect[sizeof(parent) + sizeof("/z23-package-verify-dev")];
+    size_t n = 0;
+    char *sep;
+    for (const char *p = executable; *p && n + 1 < sizeof(win_exe); p++)
+        win_exe[n++] = (*p == '/') ? '\\' : *p;
+    win_exe[n] = '\0';
+    snprintf(parent, sizeof(parent), "%s", win_exe);
+    sep = strrchr(parent, '\\');
+    if (sep)
+        *sep = '\0';
+    snprintf(expect, sizeof(expect), "%s/z23-package-verify-dev", parent);
+    ZA_CHECK("Windows executable path still finds the verifier beside it",
+             sep && pkgl_worker_path_for_executable(win_exe, found,
+                                                    sizeof(found)).ok &&
+             strcmp(found, expect) == 0);
+    return failures;
+}
+#endif
+
 static int t_worker_literal_path(void)
 {
     int failures = 0;
@@ -4675,6 +4699,11 @@ static int t_worker_literal_path(void)
     ZA_CHECK("trailing kernel marker does not change verifier directory", prepared &&
         pkgl_worker_path_for_executable(executable, found, sizeof(found)).ok &&
         strcmp(found, worker) == 0);
+#ifdef _WIN32
+    /* The same directory, named with the separators GetModuleFileNameW uses.
+     * The joined verifier path keeps a '/' before the file name. */
+    failures += za_worker_windows_path(executable);
+#endif
     (void)snprintf(release_worker, sizeof(release_worker),
                    "%s/z23-package-verify", directory);
     bool replaced = za_rm_rf(worker) && za_mkdir_p(worker) &&

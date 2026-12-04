@@ -630,6 +630,17 @@ static int registry_case_named_refusals(const char *dd,
              strcmp(c.reply.error.code, "KIND_UNAVAILABLE") == 0);
     mv_cmd_free(&c);
 
+    /* A negative limit must be named, not silently replaced by the default. */
+    mv_cmd_init(&c);
+    (void)json_push_kv_str(&c.input, "datadir", dd);
+    (void)json_push_kv_int(&c.input, "limit", -3);
+    zcl_native_handle_metaverse_property_list(&c.request, &c.reply);
+    MV_CHECK("cli: a negative limit is refused with BAD_LIMIT",
+             c.reply.status != ZCL_COMMAND_STATUS_PASSED &&
+             strcmp(c.reply.error.code, "BAD_LIMIT") == 0 &&
+             strstr(c.reply.error.message, "positive") != NULL);
+    mv_cmd_free(&c);
+
     /* An unknown kind name in list must be named, not silently ignored. */
     mv_cmd_init(&c);
     (void)json_push_kv_str(&c.input, "datadir", dd);

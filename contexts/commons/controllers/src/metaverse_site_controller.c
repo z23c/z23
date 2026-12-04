@@ -315,8 +315,11 @@ static void ms_space_scan(const char *workspace, struct ms_space_scan *scan)
         char shard_path[4400];
         n = snprintf(shard_path, sizeof(shard_path), "%s/%s", objects,
                      shard->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(shard_path))
-            continue;
+        if (n <= 0 || (size_t)n >= sizeof(shard_path)) {
+            /* A shard we cannot name is missing data, not an empty store. */
+            scan->truncated = true;
+            break;
+        }
         DIR *dir = opendir(shard_path);
         if (!dir)
             continue;

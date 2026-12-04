@@ -315,6 +315,29 @@ static bool mv_require_datadir(const struct zcl_command_request *request,
     return false;
 }
 
+/* Zero keeps the default page. A negative limit is a named refusal. */
+static bool mv_list_limit(const struct json_value *input,
+                          struct zcl_command_reply *reply, size_t *limit)
+{
+    const struct json_value *limit_v = json_get(input, "limit");
+    int64_t want;
+
+    if (!limit_v)
+        return true;
+    want = json_get_int(limit_v);
+    if (want < 0) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_INVALID, "BAD_LIMIT",
+                               "normalize", false, false,
+                               "limit must be zero or a positive count",
+                               "limit");
+        return false;
+    }
+    if (want > 0)
+        *limit = (size_t)want;
+    return true;
+}
+
 void zcl_native_handle_metaverse_property_list(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -324,7 +347,6 @@ void zcl_native_handle_metaverse_property_list(
     struct property_catalog_query q;
     struct property_catalog_page *page;
     struct zcl_result r;
-    const struct json_value *limit_v;
     struct property_catalog_sources sources;
     struct sqlite3 *sql = NULL;
     struct node_db ndb;
@@ -338,13 +360,8 @@ void zcl_native_handle_metaverse_property_list(
 
     memset(&q, 0, sizeof(q));
     q.limit = MV_CMD_ITEM_CAP_DEFAULT;
-    limit_v = json_get(request->input, "limit");
-    if (limit_v) {
-        int64_t want = json_get_int(limit_v);
-
-        if (want > 0)
-            q.limit = (size_t)want;
-    }
+    if (!mv_list_limit(request->input, reply, &q.limit))
+        return;
     kind_name = mv_input_str(request->input, "kind");
     if (kind_name && kind_name[0]) {
         q.kind = metaverse_kind_from_name(kind_name);

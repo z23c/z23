@@ -1,49 +1,14 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * test_zcode_site — the ZCODE Library onion/HTTPS site gate (slice 13:
- * contexts/commons/controllers/src/zcode_site_controller.c +
- * contexts/explorer/views/src/zcode_view{,_pages}.c).
- *
- * Coverage:
- *   1. Route coverage: every route in the slice contract (/zcode,
- *      /zcode/packages, /zcode/package/<root>, /zcode/publisher/<key>,
- *      /zcode/leaderboard + the four periods, /zcode/badges,
- *      /zcode/download/<root>[/f/c]) renders a complete HTTP response
- *      from one fixture store.
- *   2. PROJECTION AGREEMENT (the adversarial one): the same fixture state
- *      is read by the typed commands (zcode.package.search/show,
- *      zcode.contributor.show, zcode.leaderboard.all) and by the site —
- *      the name, semver, package root, byte count, earned score, and
- *      rank facts rendered into the HTML match the command projections
- *      exactly. No website database, no second package truth.
- *   3. HTML escaping: a reflected hostile search query and a hostile
- *      view-level package/publisher name render escaped (&lt;...&gt;),
- *      never as raw markup.
- *   4. Bounded output: a 20-package store renders the capped 16-row
- *      search page with the truncation note, inside the onion response
- *      budget.
- *   5. Download safety: the manifest route serves the exact persisted
- *      wire bytes and a chunk route serves the exact chunk bytes, both
- *      with Content-Disposition: attachment + X-Content-Type-Options:
- *      nosniff; a corrupted CAS object is a named integrity failure,
- *      never served bytes.
- *   6. Honest 404s: unknown package root, unknown publisher, unknown
- *      route, malformed hex, and an unknown period all render named 404
- *      pages.
- *   7. Swarm advertisers: a peer ANNOUNCE delivered to a node-global
- *      engine shows up as the package page's advertiser count.
- *
- * Fixtures run in-process on ./test-tmp datadirs (the
- * test_zcode_contributor/test_zcode_rank/test_zcode_badge patterns). */
+ * ZCODE Library site gate: routes, command/site projection agreement,
+ * escaping, bounded pages, download bytes, named 404s, and swarm counts.
+ * Fixtures run in-process on ./test-tmp datadirs. */
 
 #include "test/test_core.h"
-
 #include "command/native_command.h"
-
 #include "controllers/zcode_site_controller.h"
 #include "base/hex.h"
 #include "views/zcode_view.h"
-
 #include "chain/chainparams.h"
 #include "json/json.h"
 #include "keys/key.h"
@@ -65,7 +30,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-
 #define ZS_CHECK(name, expr) do {                                     \
     if (expr) { printf("  zcode_site: %s... OK\n", (name)); }         \
     else { printf("  zcode_site: %s... FAIL\n", (name)); failures++; } \
@@ -857,8 +821,8 @@ static bool zs_manifest_headers_ok(const char *r, size_t len)
 {
     return len > 0 && strstr(r, "HTTP/1.1 200 OK") == r &&
            strstr(r, "Content-Type: application/octet-stream") &&
-           strstr(r, "Content-Disposition: attachment; filename="
-                     "\"zcode-manifest-") &&
+           strstr(r, "Content-Disposition: attachment; filename=\"zcode-") &&
+           strstr(r, ".manifest\"") &&
            strstr(r, "X-Content-Type-Options: nosniff");
 }
 
@@ -1415,6 +1379,159 @@ static int t_swarm(const char *dd, const char *root_hex)
     return failures;
 }
 
+/* Direct probes of the fetch/search bounds. HTTP cases use the same rules. */
+extern int zcode_site_test_query_keyword(const char *query, char *out, size_t cap);
+extern bool zcode_site_test_canonical_hex(const char *text, size_t nbytes,
+                                         char *out, size_t out_cap);
+extern int zcode_site_test_manifest_filename(const char *root_hex, char *out, size_t cap);
+extern bool zcode_site_test_slice_number(const char *text, size_t limit, size_t *out);
+extern size_t zcode_site_test_header_end(const uint8_t *resp, size_t n);
+
+static int t_fetch_bounds_unit(void)
+{
+    int failures = 0;
+    char out[64], query[96];
+    int rc = zcode_site_test_query_keyword("req=nomatch&q=demo", out,
+                                           sizeof(out));
+    ZS_CHECK("query boundary keeps q=demo",
+             rc == 1 && strcmp(out, "demo") == 0);
+    rc = zcode_site_test_query_keyword("req=nomatch", out, sizeof(out));
+    ZS_CHECK("embedded q= is not a parameter", rc == 0 && out[0] == '\0');
+    memcpy(query, "q=", 2);
+    memset(query + 2, 'b', 80);
+    query[82] = '\0';
+    rc = zcode_site_test_query_keyword(query, out, sizeof(out));
+    ZS_CHECK("overlong q is rejected", rc < 0 && out[0] == '\0');
+    rc = zcode_site_test_query_keyword("q=de%00mo", out, sizeof(out));
+    ZS_CHECK("embedded NUL in q is rejected", rc < 0 && out[0] == '\0');
+    rc = zcode_site_test_query_keyword("q=%64%65%6d%6f", out, sizeof(out));
+    ZS_CHECK("percent-encoded q decodes to demo",
+             rc == 1 && strcmp(out, "demo") == 0);
+    rc = zcode_site_test_query_keyword(NULL, out, sizeof(out));
+    ZS_CHECK("NULL query is absent", rc == 0 && out[0] == '\0');
+    rc = zcode_site_test_query_keyword("q=demo", NULL, 8);
+    ZS_CHECK("NULL query buffer is rejected", rc < 0);
+    return failures;
+}
+
+static int t_fetch_identity_bounds(void)
+{
+    int failures = 0;
+    char hex[65], name[80];
+    const char *root = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    bool ok = zcode_site_test_canonical_hex(
+        "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+        32, hex, sizeof(hex));
+    ZS_CHECK("canonical package root is lowercase",
+             ok && strcmp(hex,
+                          "abcdef0123456789abcdef0123456789"
+                          "abcdef0123456789abcdef0123456789") == 0);
+    ZS_CHECK("short package root is rejected",
+             !zcode_site_test_canonical_hex("abcd", 32, hex, sizeof(hex)));
+    ZS_CHECK("NULL package root is rejected",
+             !zcode_site_test_canonical_hex(NULL, 32, hex, sizeof(hex)));
+    int n = zcode_site_test_manifest_filename(root, name, sizeof(name));
+    size_t slice = 99;
+    uint8_t hdr[12];
+    ZS_CHECK("manifest filename keeps the full root and suffix",
+             n == 79 && strncmp(name, "zcode-", 6) == 0 &&
+             strncmp(name + 6, root, 64) == 0 &&
+             strcmp(name + 70, ".manifest") == 0);
+    ZS_CHECK("slice digit above the limit does not underflow",
+             !zcode_site_test_slice_number("4", 3, &slice) && slice == 99);
+    ZS_CHECK("slice limit itself is accepted",
+             zcode_site_test_slice_number("3", 3, &slice) && slice == 3);
+    memcpy(hdr, "abcd\r\n\r\nWXYZ", 12);
+    ZS_CHECK("HEAD scan stops at the bytes written",
+             zcode_site_test_header_end(hdr, 4) == 0 &&
+             zcode_site_test_header_end(hdr, 8) == 8);
+    return failures;
+}
+
+static int t_fetch_http_search(const char *dd)
+{
+    int failures = 0;
+    size_t len = 0;
+    const char *r = zs_get(dd, "/zcode/packages?req=nomatch", &len);
+    ZS_CHECK("req= does not steal the package search",
+             len > 0 && strstr(r, "HTTP/1.1 200") == r &&
+             strstr(r, "alice/demo"));
+    r = zs_get(dd, "/zcode/packages?req=nomatch&q=demo", &len);
+    ZS_CHECK("q= after another parameter still searches",
+             len > 0 && strstr(r, "HTTP/1.1 200") == r &&
+             strstr(r, "alice/demo"));
+    r = zs_get(dd, "/zcode/packages?q=%64%65%6d%6f", &len);
+    ZS_CHECK("percent-encoded search finds demo",
+             len > 0 && strstr(r, "HTTP/1.1 200") == r &&
+             strstr(r, "alice/demo"));
+    return failures;
+}
+
+static int t_fetch_http_bad_query(const char *dd)
+{
+    int failures = 0;
+    size_t len = 0;
+    char query[128];
+    memcpy(query, "/zcode/packages?q=", 18);
+    memset(query + 18, 'b', 80);
+    query[98] = '\0';
+    const char *r = zs_get(dd, query, &len);
+    ZS_CHECK("overlong search is a named 400",
+             len > 0 && strstr(r, "HTTP/1.1 400") == r &&
+             strstr(r, "search query rejected"));
+    r = zs_get(dd, "/zcode/packages?q=de%00mo", &len);
+    ZS_CHECK("NUL search is a named 400",
+             len > 0 && strstr(r, "HTTP/1.1 400") == r &&
+             strstr(r, "search query rejected") &&
+             !strstr(r, "alice/demo"));
+    return failures;
+}
+
+static int t_fetch_http_manifest(const char *dd, const char *root_hex)
+{
+    int failures = 0;
+    size_t len = 0;
+    char upper[65], route[180], expect[120];
+    for (size_t i = 0; root_hex[i] && i < 64; i++) {
+        char c = root_hex[i];
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 'a' + 'A');
+        upper[i] = c;
+    }
+    upper[64] = '\0';
+    snprintf(route, sizeof(route), "/zcode/download/%s", upper);
+    snprintf(expect, sizeof(expect), "filename=\"zcode-%s.manifest\"",
+             root_hex);
+    const char *r = zs_get(dd, route, &len);
+    ZS_CHECK("uppercase download root serves the lowercase manifest",
+             root_hex[0] && len > 0 && strstr(r, "HTTP/1.1 200 OK") == r &&
+             strstr(r, expect));
+    return failures;
+}
+
+static int t_fetch_http_bad_index(void)
+{
+    int failures = 0;
+    size_t len = 0;
+    const char *bad = "./test-tmp/zcode_site_bad_index";
+    char zdir[256], releases[280];
+    test_rm_rf_recursive(bad);
+    mkdir("./test-tmp", 0755);
+    mkdir(bad, 0755);
+    snprintf(zdir, sizeof(zdir), "%s/zcode", bad);
+    snprintf(releases, sizeof(releases), "%s/releases", zdir);
+    mkdir(zdir, 0755);
+    FILE *blocked = fopen(releases, "wb");
+    if (blocked)
+        fclose(blocked);
+    const char *r = zs_get(bad, "/zcode", &len);
+    ZS_CHECK("failed package index is a named 500",
+             blocked && len > 0 && strstr(r, "HTTP/1.1 500") == r &&
+             strstr(r, "index unavailable"));
+    test_rm_rf_recursive(bad);
+    return failures;
+}
+
 /* ══ group entry ═════════════════════════════════════════════════════ */
 
 int test_zcode_site(void)
@@ -1469,6 +1586,12 @@ int test_zcode_site(void)
     failures += t_not_found(dd);
     failures += t_download_slices(dd);
     failures += t_route_query_boundaries(dd);
+    failures += t_fetch_bounds_unit();
+    failures += t_fetch_identity_bounds();
+    failures += t_fetch_http_search(dd);
+    failures += t_fetch_http_bad_query(dd);
+    failures += t_fetch_http_manifest(dd, root_hex);
+    failures += t_fetch_http_bad_index();
     failures += t_error_length(dd);
 
     const char *dd2 = "./test-tmp/zcode_site_bounded";

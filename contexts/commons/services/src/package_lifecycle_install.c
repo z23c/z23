@@ -81,12 +81,19 @@ static bool pkgl_worker_runnable(const char *path)
 #endif
 }
 
-/* The worker ships beside whatever binary is running. Resolving it from
- * /proc/self/exe — never from PATH — means a PATH entry can never substitute
- * a different program into the only place that compiles. The one fallback is
- * the build tree's own build/bin, because the fast-test lane runs its binary
- * out of a per-epoch subdirectory; it is still a fixed relative path, not a
- * search. */
+/* The worker ships beside this binary, never from PATH. The one fallback
+ * is build/bin, for the fast-test lane's per-epoch subdirectory. */
+static char *pkgl_exe_dir_split(char *exe)
+{
+    char *slash = strrchr(exe, '/');
+#ifdef _WIN32
+    char *bslash = strrchr(exe, '\\');
+    if (bslash && (!slash || bslash > slash))
+        slash = bslash;
+#endif
+    return slash;
+}
+
 struct zcl_result pkgl_worker_path_for_executable(const char *executable,
                                                  char *out, size_t cap)
 {
@@ -96,9 +103,7 @@ struct zcl_result pkgl_worker_path_for_executable(const char *executable,
     int n = snprintf(exe, sizeof(exe), "%s", executable);
     if (n < 0 || (size_t)n >= sizeof(exe))
         return ZCL_ERR(-1, "executable path too long");
-    /* A kernel deletion marker trails the basename, so taking its parent
-     * already excludes it. Preserve literal marker text in directory names. */
-    char *slash = strrchr(exe, '/');
+    char *slash = pkgl_exe_dir_split(exe);
     if (!slash)
         return ZCL_ERR(-1, "resolved executable path has no directory component");
     *slash = '\0';
