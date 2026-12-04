@@ -41,7 +41,7 @@ static const char k_generic[] =
     " dev test build user you fred admin node home root local host runner "
     "ubuntu debian docker ci app main src lib bin tmp data work ";
 static const char k_hint[] =
-    "git ls-files returned almost nothing — wrong cwd, or not a checkout";
+    "git ls-files returned almost nothing — run this check from the Z23 repository root";
 
 enum { NOP_FILES = 24000, NOP_PATH = 640, NOP_TOKN = 512, NOP_TOK = 160,
        NOP_PAT = 256, NOP_BUF = 8 << 20, NOP_OVR = 65536 };
@@ -66,7 +66,7 @@ static int g_err;
 
 int nop_ovf(const char *what, int n)
 {
-    fprintf(stderr, "%s: %s exceeds %d\n", nop_gate_name, what, n);
+    fprintf(stderr, "%s: %s exceeds %d; reduce the input size and retry\n", nop_gate_name, what, n);
     return 2;
 }
 

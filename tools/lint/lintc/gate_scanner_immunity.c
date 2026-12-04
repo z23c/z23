@@ -178,7 +178,7 @@ static void si_assert(const char *desc, int rc, int want_zero)
         n = snprintf(msg, sizeof msg, "FAIL: %s (rc=%d, expected nonzero)",
                      desc, rc);
     if (ovf(n, sizeof msg)) {
-        fprintf(stderr, "%s: assert message exceeds %d\n", k_si_tag, SI_MSG);
+        fprintf(stderr, "%s: assert message exceeds %d; shorten the test description and retry\n", k_si_tag, SI_MSG);
         si_fail = 1;
         return;
     }

@@ -169,7 +169,9 @@ static int ons_fail_no_emit(FILE *out)
 
 static int ons_fail_missing(const char *path, FILE *out)
 {
-    if (fprintf(out, "FAIL: %s not found (the EV_OPERATOR_NEEDED sink)\n",
+    if (fprintf(out, "FAIL: %s not found (the EV_OPERATOR_NEEDED sink)\n"
+                "      Restore this alert handler file so requests for operator help\n"
+                "      can reach the configured notification services.\n",
                 path) < 0)
         return die("z23-lint: write failed\n", "");
     return 1;
