@@ -49,7 +49,8 @@
 static char *pnh_oom(struct zcl_native_body_err *err, const char *what)
 {
     err->status = ZCL_NATIVE_BODY_INTERNAL;
-    (void)snprintf(err->message, sizeof(err->message), "malloc failed for %s",
+    (void)snprintf(err->message, sizeof(err->message),
+                   "Not enough memory for %s. Free some memory and try again.",
                    what);
     LOG_NULL("native.policy", "malloc failed for %s", what);
 }

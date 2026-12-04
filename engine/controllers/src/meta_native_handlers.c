@@ -20,7 +20,8 @@ static char *meta_native_oom(struct zcl_native_body_err *err, size_t cap,
                              const char *what)
 {
     err->status = ZCL_NATIVE_BODY_INTERNAL;
-    snprintf(err->message, sizeof(err->message), "malloc failed for %s", what);
+    snprintf(err->message, sizeof(err->message),
+             "Not enough memory for %s. Free some memory and try again.", what);
     if (cap > 0)
         LOG_NULL("native.meta", "malloc failed for %s (%zu bytes)", what, cap);
     LOG_NULL("native.meta", "malloc failed for %s", what);
@@ -105,14 +106,14 @@ char *zcl_native_consensus_report_body(const struct json_value *args,
     if (n == 0) {
         err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
         snprintf(err->message, sizeof(err->message),
-                 "consensus report generation returned empty");
+                 "The consensus report could not be generated. Check the node logs for details and try again.");
         LOG_NULL("native.meta", "consensus_report_json returned 0 bytes");
     }
     char *out = strdup(body);
     if (!out) {
         err->status = ZCL_NATIVE_BODY_INTERNAL;
         snprintf(err->message, sizeof(err->message),
-                 "strdup failed for consensus report");
+                 "Not enough memory to prepare the consensus report. Free some memory and try again.");
         LOG_NULL("native.meta", "strdup failed for consensus_report (%zu bytes)", n);
     }
     return out;

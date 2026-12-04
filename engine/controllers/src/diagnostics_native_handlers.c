@@ -32,7 +32,7 @@ char *zcl_native_sql_body(const struct json_value *args,
     if (!out) {
         err->status = ZCL_NATIVE_BODY_UNAVAILABLE;
         snprintf(err->message, sizeof(err->message),
-                 "RPC %s returned null", "dbquery");
+                 "No response was available for %s. Check the node's RPC connection and logs before retrying.", "dbquery");
         LOG_NULL("native.diag", "RPC %s returned null", "dbquery");
     }
     return out;
@@ -59,7 +59,7 @@ char *zcl_native_node_log_body(const struct json_value *args,
     if (!pjson) {
         err->status = ZCL_NATIVE_BODY_INTERNAL;
         snprintf(err->message, sizeof(err->message),
-                 "could not serialize local getnodelog parameters");
+                 "could not serialize local getnodelog parameters. Free some memory and try again.");
         LOG_NULL("native.diag", "%s", err->message);
     }
 
