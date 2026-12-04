@@ -122,7 +122,7 @@ bool db_principal_validate(const struct db_principal *p, struct ar_errors *error
     validates_custom(errors,
         (int)p->key_kind == PRINCIPAL_KEY_SECP256K1 ||
         (int)p->key_kind == PRINCIPAL_KEY_ED25519,
-        "key_kind", "is not a known key scheme");
+        "key_kind", "must use a supported key type: secp256k1 or ed25519");
     validates_custom(errors,
         (int)p->role >= PRINCIPAL_ROLE_GUEST &&
         (int)p->role <= PRINCIPAL_ROLE_OWNER,
@@ -136,7 +136,7 @@ bool db_principal_validate(const struct db_principal *p, struct ar_errors *error
     /* The invariant: the persisted mask is EXACTLY the role's authz mask. */
     validates_custom(errors,
         p->granted_capabilities == authz_caps_for_role(p->role),
-        "granted_capabilities", "must equal the role's authorized mask");
+        "granted_capabilities", "must match the permissions allowed for the selected role");
     return !ar_errors_any(errors);
 }
 

@@ -55,14 +55,14 @@ bool db_zid_domain_validate(const struct zid_domain *d,
     }
     validates_string_present(errors, d->domain_name, "domain_name");
     validates_custom(errors, zd_name_ok(d->domain_name), "domain_name",
-                     "is not 1..63 lowercase alphanumerics/hyphens");
+                     "must use 1 to 63 characters: lowercase letters, numbers, or hyphens");
     validates_non_negative(errors, d, num_leaves);
     validates_max(errors, d, num_leaves, (int64_t)ZID_DOMAIN_LEAVES_MAX);
     validates_non_negative(errors, d, updated_at);
     /* An anchored domain must name the height it was anchored at: a txid
      * with no height cannot be located on the chain later. */
     validates_custom(errors, !d->anchored || d->anchored_height >= 0,
-                     "anchored_height", "must be >= 0 when anchored");
+                     "anchored_height", "must include a block height of zero or greater when recorded on the chain");
     return !ar_errors_any(errors);
 }
 
@@ -76,7 +76,7 @@ bool db_zid_domain_leaf_validate(const struct zid_domain_leaf *l,
     }
     validates_string_present(errors, l->domain_name, "domain_name");
     validates_custom(errors, zd_name_ok(l->domain_name), "domain_name",
-                     "is not 1..63 lowercase alphanumerics/hyphens");
+                     "must use 1 to 63 characters: lowercase letters, numbers, or hyphens");
     validates_non_negative(errors, l, leaf_index);
     validates_max(errors, l, leaf_index, (int64_t)ZID_DOMAIN_LEAVES_MAX - 1);
     /* An all-zero digest is a caller that forgot to fill the leaf, not a

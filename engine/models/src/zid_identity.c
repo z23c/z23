@@ -53,10 +53,10 @@ bool db_zid_identity_validate(const struct zid_identity *r,
         zid_str_eq(r->status, ZID_IDENTITY_STATUS_ACTIVE) ||
         zid_str_eq(r->status, ZID_IDENTITY_STATUS_REVOKED);
     validates_custom(errors, status_known, "status",
-                     "must be one of active|rotated|revoked");
+                     "must be active, rotated (key replaced), or revoked (no longer valid)");
 
     validates_custom(errors, r->has_successor == rotated, "successor_pubkey",
-                     "must be present if and only if status is 'rotated'");
+                     "must include a replacement key only when status is 'rotated'; otherwise remove it");
     validates_custom(errors,
                      !r->has_successor ||
                          !zid_blob_is_zero(r->successor_pubkey, 32),
