@@ -19,7 +19,8 @@ static bool sample(render_fn fn, const char *raw, const char *state,
     fn(&c, &v, state);
     bool ok = fclose(f) == 0 && text && strstr(text, expect) &&
               (!reject || !strstr(text, reject));
-    if (!ok) fprintf(stderr, "timings selftest: expected %s; got %s\n", expect, text ? text : "(null)");
+    if (!ok) fprintf(stderr, "timings selftest: expected %s; got %s\n"
+                            "The timing report check did not pass. Compare the expected text with the output above before retrying.\n", expect, text ? text : "(null)");
     free(text); json_free(&v); return ok;
 }
 static bool lint_cases(void)

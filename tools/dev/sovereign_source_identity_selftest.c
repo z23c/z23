@@ -14,7 +14,8 @@
 
 static int ssi_fail(const char *msg)
 {
-    fprintf(stderr, "sovereign-source-identity-selftest: FAIL: %s\n", msg);
+    fprintf(stderr, "sovereign-source-identity-selftest: FAIL: %s\n"
+                    "The source identity check did not pass. Review the detail above before relying on this source identity.\n", msg);
     return 1;
 }
 

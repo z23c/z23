@@ -72,13 +72,15 @@ struct cls_job {
 
 static int cls_fail(const char *msg)
 {
-    fprintf(stderr, "checkout-lock-selftest: FAIL: %s\n", msg);
+    fprintf(stderr, "checkout-lock-selftest: FAIL: %s\n"
+                    "The checkout lock check did not pass. Review the detail above before retrying.\n", msg);
     return 1;
 }
 
 static int cls_fail2(const char *prefix, const char *detail)
 {
-    fprintf(stderr, "checkout-lock-selftest: FAIL: %s%s\n", prefix, detail);
+    fprintf(stderr, "checkout-lock-selftest: FAIL: %s%s\n"
+                    "The checkout lock check did not pass. Review the detail above before retrying.\n", prefix, detail);
     return 1;
 }
 
