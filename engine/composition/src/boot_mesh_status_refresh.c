@@ -365,7 +365,7 @@ void boot_mesh_status_refresh_start(struct boot_svc_ctx *svc)
     refresh_lock();
     if (g_refresh_child != SUPERVISOR_INVALID_ID || g_refresh_svc) {
         zcl_mutex_unlock(&g_refresh_lock);
-        LOG_ERROR("net.mesh_status", "refresh already started");
+        LOG_ERROR("net.mesh_status", "Status updates for paired computers are already running");
         return;
     }
     g_refresh_svc = svc;
@@ -385,7 +385,7 @@ void boot_mesh_status_refresh_start(struct boot_svc_ctx *svc)
             g_refresh_child, "paired peers may be absent indefinitely");
     } else {
         g_refresh_svc = NULL;
-        LOG_ERROR("net.mesh_status", "refresh supervisor register failed");
+        LOG_ERROR("net.mesh_status", "Could not start automatic status updates for paired computers; check the startup log for related errors");
     }
     zcl_mutex_unlock(&g_refresh_lock);
 }

@@ -80,21 +80,21 @@ static void drift_escape(enum declaration_drift_kind kind,
 
     if (!fn) {
         LOG_WARN("boot.declaration_drift",
-                 "escape %s: no reconciler installed (the detecting organ is "
-                 "not wired yet) — blocker %s stays named for the operator",
+                 "Automatic repair %s is unavailable; issue %s remains open. "
+                 "Check the requested settings and running services",
                  action, blocker_id);
         return;
     }
     if (fn(ctx)) {
         blocker_clear(blocker_id);
         LOG_INFO("boot.declaration_drift",
-                 "escape %s: reconciler reports convergence; cleared %s",
+                 "Automatic repair %s reports that the mismatch is resolved; cleared issue %s",
                  action, blocker_id);
         return;
     }
     LOG_WARN("boot.declaration_drift",
-             "escape %s: still diverged after reconcile attempt — %s stays "
-             "named", action, blocker_id);
+             "Automatic repair %s did not resolve the mismatch; issue %s remains "
+             "open. Check the requested settings and running services", action, blocker_id);
 }
 
 static void config_reload_escape(const struct blocker_snapshot *snap)
@@ -147,7 +147,8 @@ void boot_config_reload_divergence_raise(const char *scope)
                      BLOCKER_DEPENDENCY, CONFIG_RELOAD_REASON))
         drift_finish_and_set(&r, CONFIG_RELOAD_ESCAPE_ACTION);
     LOG_WARN("boot.declaration_drift",
-             "config reload diverged from request (scope=%s) — blocker %s",
+             "The reloaded settings do not match your request (scope=%s); "
+             "issue %s. Check which settings took effect",
              boot_declaration_drift_last_scope(DECLARATION_DRIFT_CONFIG_RELOAD),
              CONFIG_RELOAD_DIVERGED_BLOCKER_ID);
 }
@@ -162,8 +163,8 @@ void boot_service_declaration_divergence_raise(const char *scope)
                      SERVICE_DECL_REASON))
         drift_finish_and_set(&r, SERVICE_DECLARATION_ESCAPE_ACTION);
     LOG_WARN("boot.declaration_drift",
-             "service declaration diverged from observation (scope=%s) — "
-             "blocker %s; the declaration is NOT applied to reality",
+             "The service list does not match the services running (scope=%s); "
+             "issue %s. Check the running services; the list does not change them",
              boot_declaration_drift_last_scope(DECLARATION_DRIFT_SERVICE_DECL),
              SERVICE_DECLARATION_DIVERGED_BLOCKER_ID);
 }

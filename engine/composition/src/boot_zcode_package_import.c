@@ -80,7 +80,7 @@ static enum import_pending_step import_pending_step(
     char hex[65];
     zcl_hex_encode(root, 32, hex);
     if (status.state != VCS_SWARM_DL_COMPLETE) {
-        LOG_INFO(PACKAGE_IMPORT_LOG, "routed carrier %.16s ended %s: %s",
+        LOG_INFO(PACKAGE_IMPORT_LOG, "Package download %.16s stopped (%s): %s. Request the download again to retry",
                  hex, vcs_swarm_download_state_string(status.state),
                  status.rule ? status.rule : "no rule");
         return IMPORT_PENDING_DROPPED;
@@ -89,13 +89,13 @@ static enum import_pending_step import_pending_step(
     enum vcs_package_transport_result rc =
         vcs_swarm_engine_import_transport(engine, root, &imported);
     if (rc != VCS_PACKAGE_TRANSPORT_OK) {
-        LOG_WARN(PACKAGE_IMPORT_LOG, "routed carrier %.16s refused: %s", hex,
+        LOG_WARN(PACKAGE_IMPORT_LOG, "Could not unpack package download %.16s: %s. Check the reported reason before retrying", hex,
                  vcs_package_transport_result_string(rc));
         return IMPORT_PENDING_DROPPED;
     }
     char package_hex[65];
     zcl_hex_encode(imported.package_root, 32, package_hex);
-    LOG_INFO(PACKAGE_IMPORT_LOG, "routed carrier %.16s reconstructed %.16s",
+    LOG_INFO(PACKAGE_IMPORT_LOG, "Package download %.16s unpacked; package %.16s is ready",
              hex, package_hex);
     return IMPORT_PENDING_IMPORTED;
 }
@@ -147,8 +147,8 @@ void boot_zcode_package_import_render(struct vcs_swarm_engine *engine,
     if (engine && fetch_result == VCS_SWARM_FETCH_OK &&
         !import_pending_arm(transport_root))
         LOG_WARN(PACKAGE_IMPORT_LOG,
-                 "routed carrier %.16s: pending-import table full; "
-                 "reconstructed on the next fetch request", hex);
+                 "Package download %.16s: the unpacking queue is full. "
+                 "Request the download again to unpack it", hex);
     if (!engine || fetch_result != VCS_SWARM_FETCH_ALREADY_COMPLETE)
         return;
     import_pending_disarm(transport_root);
