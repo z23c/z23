@@ -5,6 +5,7 @@
 #include "test/test_core.h"
 #include "command/native_command.h"
 #include "command/native_package_artifact.h"
+#include "command/native_zcode_dev_publish_priv.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "dev/devloop.h"
@@ -23,6 +24,55 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int test_zcode_publish_input_bounds(void);
+int test_zcode_publish_input_bounds(void)
+{
+    int failures = 0;
+    uint8_t *bytes = NULL;
+    size_t length = 0;
+    TEST_CASE("publish hex decoder rejects invalid inputs and preserves byte bounds") {
+        ASSERT(!zpub_decode_hex("00", 1, NULL, &length));
+        ASSERT(!zpub_decode_hex("00", 1, &bytes, NULL));
+        ASSERT(!zpub_decode_hex(NULL, 1, &bytes, &length));
+        ASSERT(!zpub_decode_hex("", 1, &bytes, &length));
+        ASSERT(!zpub_decode_hex("0", 1, &bytes, &length));
+        ASSERT(!zpub_decode_hex("00", 0, &bytes, &length));
+        ASSERT(!zpub_decode_hex("0000", 1, &bytes, &length));
+        ASSERT(!zpub_decode_hex("AB", 1, &bytes, &length));
+        ASSERT(bytes == NULL && length == 0);
+        ASSERT(zpub_decode_hex("00ff", 2, &bytes, &length));
+        ASSERT(length == 2 && bytes[0] == 0 && bytes[1] == 255);
+        free(bytes); bytes = NULL;
+        /* This limit used to wrap to zero when multiplied by two. */
+        ASSERT(zpub_decode_hex("01", SIZE_MAX / 2u + 1u, &bytes, &length));
+        ASSERT(length == 1 && bytes[0] == 1);
+    } TEST_END
+    free(bytes);
+    return failures;
+}
+
+static int artifact_publish_failure_guidance(void)
+{
+    int failures = 0;
+    struct zcl_command_reply reply = {0};
+    TEST_CASE("publish failures always explain the next step") {
+        zpub_fail(&reply, NULL, NULL);
+        ASSERT(strcmp(reply.error.code, "PUBLISH_FAILED") == 0);
+        ASSERT(strstr(reply.error.message, "zcode publish plan") != NULL);
+        zpub_fail(&reply, "", "");
+        ASSERT(strcmp(reply.error.code, "PUBLISH_FAILED") == 0);
+        ASSERT(reply.error.message[0]);
+        zpub_fail(&reply, "BAD_INPUT", "Correct source_root to 64 lowercase hex.");
+        ASSERT(strcmp(reply.error.code, "BAD_INPUT") == 0);
+        ASSERT(strcmp(reply.error.message,
+                      "Correct source_root to 64 lowercase hex.") == 0);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT(reply.exit_code == ZCL_COMMAND_EXIT_INVALID);
+        ASSERT(!reply.error.mutated);
+    } TEST_END
+    return failures;
+}
 #if !defined(_WIN32)
 #include <unistd.h>
 #include <sys/stat.h>
@@ -721,7 +771,8 @@ static int artifact_seal_hint_spelling(const char *body, const char *manifest, c
 int test_zcode_package_artifact(void);
 int test_zcode_package_artifact(void)
 {
-    int failures = artifact_seal_hint_spelling("release-body.wire", "./manifest.wire", "./recipe.wire") +
+    int failures = test_zcode_publish_input_bounds() + artifact_publish_failure_guidance() +
+        artifact_seal_hint_spelling("release-body.wire", "./manifest.wire", "./recipe.wire") +
         artifact_seal_hint_spelling("/release-body.wire", "/manifest.wire", "/recipe.wire") +
         artifact_seal_hint_spelling(NULL, "<artifact_dir>/manifest.wire", "<artifact_dir>/recipe.wire") +
         artifact_seal_hint_length(119) + artifact_seal_hint_length(120) +
@@ -740,6 +791,8 @@ int test_zcode_package_artifact(void)
     struct json_value input = {0}; struct zcl_command_request request = {.input = &input};
     zcl_native_handle_zcode_package_dev_prepare_export(&request, &reply);
     bool refused = reply.status == ZCL_COMMAND_STATUS_FAILED && !reply.error.mutated;
-    zcl_command_reply_free(&reply); return refused ? 0 : 1;
+    zcl_command_reply_free(&reply);
+    return (refused ? 0 : 1) + test_zcode_publish_input_bounds() +
+        artifact_publish_failure_guidance();
 }
 #endif

@@ -75,8 +75,13 @@ void zpub_fail(struct zcl_command_reply *reply, const char *code,
                       const char *detail)
 {
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
-                           ZCL_COMMAND_EXIT_INVALID, code, "validate", false,
-                           false, detail, "zcode.publish");
+                           ZCL_COMMAND_EXIT_INVALID,
+                           code && code[0] ? code : "PUBLISH_FAILED",
+                           "validate", false, false,
+                           detail && detail[0] ? detail :
+                               "Publication failed validation; run zcode publish "
+                               "plan and correct the reported inputs before retrying.",
+                           "zcode.publish");
 }
 
 static bool zpub_load_wire(const char *workspace, const char *hex,
@@ -460,11 +465,13 @@ bool zpub_push_hex(struct json_value *out, const char *key,
 bool zpub_decode_hex(const char *hex, size_t max_bytes,
                             uint8_t **bytes_out, size_t *len_out)
 {
+    if (!bytes_out || !len_out)
+        return false;
     *bytes_out = NULL;
     *len_out = 0;
     size_t hex_len = hex ? strlen(hex) : 0;
     if (hex_len == 0 || (hex_len & 1u) != 0 ||
-        hex_len > max_bytes * 2u)
+        hex_len / 2u > max_bytes)
         return false;
     size_t len = hex_len / 2u;
     uint8_t *bytes = zcl_malloc(len, "zcode.publish.input");
