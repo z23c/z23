@@ -398,10 +398,12 @@ static int ntf_finish(const struct ntf_set *base, const struct ntf_set *found,
                       const char *baseline_path, FILE *out, FILE *err)
 {
     if (ntf_compare(err, base, found, baseline_path)) {
-        fputs("\nMove a new/grown bare \"/tmp fixture literal onto "
+        fputs("\nKeep temporary test files inside test-tmp/ so interrupted "
+              "tests do not leave files in the shared system directory. "
+              "Replace each new or added hard-coded temporary path with "
               "test_mkdtemp()/test_mkstemp()/test_fmt_tmpdir() (test_core.h) "
-              "under test-tmp/, or pin a legitimate exception as a "
-              "shrink-only row in ", out);
+              "under test-tmp/. Review any legitimate exception before "
+              "recording it in the shrink-only baseline: ", out);
         fputs(baseline_path, out);
         fputs(".\n", out);
         return 1;

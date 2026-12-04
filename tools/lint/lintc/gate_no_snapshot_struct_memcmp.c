@@ -431,11 +431,11 @@ static int hsw2_fail(const struct hsw2_viol *v)
         return die("z23-lint: write failed\n", "");
     if (fprintf(stderr, "FAIL: raw memcmp()/bcmp() over a struct %s object.\n",
                k_hsw2_struct) < 0
-        || fputs("  The struct carries 8 bytes of never-initialized alignment\n", stderr) == EOF
-        || fputs("  padding (see platform/modules/platform/include/platform/positioned_file.h),\n",
+        || fputs("  This snapshot includes unused alignment bytes called\n", stderr) == EOF
+        || fputs("  padding (see platform/modules/platform/include/platform/positioned_file.h).\n",
                 stderr) == EOF
-        || fputs("  so comparing the whole object by raw bytes can report an\n", stderr) == EOF
-        || fputs("  UNCHANGED file as changed. Use\n", stderr) == EOF
+        || fputs("  Comparing those bytes can mark an unchanged file as changed.\n", stderr) == EOF
+        || fputs("  Compare the snapshot fields safely with\n", stderr) == EOF
         || fputs("  platform_positioned_file_snapshot_equal() instead.\n", stderr) == EOF
         || fputc('\n', stderr) == EOF)
         return die("z23-lint: write failed\n", "");

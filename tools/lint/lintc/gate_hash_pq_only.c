@@ -145,7 +145,7 @@ static int hpq86_key(struct hpq86_input *in, const char *kind,
     struct hpq86_inventory *t = in->inventory;
     size_t room = sizeof t->arena - t->occupied;
     if (t->count == HPQ86_KEYS)
-        return die("hash-pq-only: finding table full at %s\n", in->path);
+        return die("hash-pq-only: finding table full at %s; the scan could not finish. Report this checker limit to the maintainers.\n", in->path);
     if (strpbrk(in->path, "\t\r\n") || strpbrk(value, "\t\r\n"))
         return die("hash-pq-only: unrepresentable finding at %s\n", in->path);
     char *key = t->arena + t->occupied;
@@ -733,7 +733,7 @@ int check_hash_pq_only_run(int argc, char **argv)
 {
     bool emit = argc == 1 && strcmp(argv[0], "--emit-baseline") == 0;
     if (argc && !emit)
-        return die("usage: check-hash-pq-only %s\n", "[--emit-baseline]");
+        return die("usage: check-hash-pq-only %s\nRun without options to check dependencies. Use --emit-baseline to print the current baseline to standard output for review.\n", "[--emit-baseline]");
     int rc = hpq86_start();
     if (rc)
         return rc;
