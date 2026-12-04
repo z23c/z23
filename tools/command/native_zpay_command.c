@@ -90,7 +90,7 @@ static bool zpayc_decode_field(const struct json_value *input, const char *key,
         return true;
     char detail[128];
     (void)snprintf(detail, sizeof(detail),
-                   "%s must be exactly %zu hexadecimal characters", key,
+                   "Provide %s as exactly %zu hexadecimal characters (0-9, a-f or A-F).", key,
                    out_len * 2);
     zpayc_fail(reply, "BAD_HEX_FIELD", key, detail);
     return false;

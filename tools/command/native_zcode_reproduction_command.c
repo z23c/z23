@@ -169,14 +169,14 @@ static void zrr_handle(const struct zcl_command_request *request,
     }
     if (!workspace_ready) {
         zrr_fail(reply, "REPRODUCTION_WORKSPACE_CREATE_REFUSED",
-                 "explicit scratch workspace root could not be created");
+                 "Could not create the scratch workspace. Check that its parent directory exists and is writable.");
         return;
     }
     if (persist &&
         (!vcs_object_store_init(workspace) ||
          !vcs_object_put_addressed(workspace, root, wire, sizeof(wire)))) {
         zrr_fail(reply, "REPRODUCTION_CHALLENGE_STORE_REFUSED",
-                 "scratch CAS refused the canonical request");
+                 "Could not save the reproduction request in the scratch workspace. Check available space and directory permissions.");
         return;
     }
     zrr_render(&reply->data, &parsed, root, persist);

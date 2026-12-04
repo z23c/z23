@@ -308,14 +308,14 @@ static bool pdv_source_args(const struct zcl_command_request *request,
     if (!file || !file[0]) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                                "PLUGIN_ARGUMENT", "dev", false, false,
-                               "file must be a nonempty source path string",
+                               "Provide file as the path to your plugin source file.",
                                "omit file for executable mode");
         return false;
     }
     if (json_get(request->input, "interface") && dev->interface_version != 2) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                                "PLUGIN_ARGUMENT", "dev", false, false,
-                               "file source mode builds an interface 2 plugin",
+                               "Building a plugin from source requires interface 2. Omit interface or set it to 2.",
                                "omit interface or pass interface=2");
         return false;
     }
