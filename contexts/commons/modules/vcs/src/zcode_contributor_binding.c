@@ -9,6 +9,7 @@
 #include "base/serialize_le.h"
 #include "core/hash.h"
 #include "crypto/ed25519.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "vcs/signed_evidence.h"
 
 #include <secp256k1.h>
@@ -1073,4 +1074,117 @@ enum vcs_zcode_binding_error vcs_zcode_contributor_binding_validate_chain_v2(
         }
     }
     return VCS_ZCODE_BINDING_OK;
+}
+
+/* Independent hash-based binding; legacy v1/v2 bytes remain frozen. */
+struct binding_pq_span { const void *data; size_t size; };
+
+static bool binding_pq_spans(const struct binding_pq_span *spans, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        uintptr_t a = (uintptr_t)spans[i].data;
+        if (!a || spans[i].size > UINTPTR_MAX - a) return false;
+        for (size_t j = 0; j < i; ++j) {
+            uintptr_t b = (uintptr_t)spans[j].data;
+            if (a < b + spans[j].size && b < a + spans[i].size)
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool binding_pq_fields(const struct zcode_contributor_binding_pq *b)
+{
+    if (b->expires_at_unix < b->bound_at_unix || !b->handle[0]) return false;
+    const char *end = memchr(b->handle, 0, sizeof b->handle);
+    if (!end) return false;
+    size_t length = (size_t)(end - b->handle);
+    if (strspn(b->handle, "abcdefghijklmnopqrstuvwxyz0123456789._-") != length)
+        return false;
+    for (size_t i = length; i < sizeof b->handle; ++i)
+        if (b->handle[i]) return false;
+    return true;
+}
+
+static void binding_pq_encode(const struct zcode_contributor_binding_pq *b,
+                              uint8_t out[ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES])
+{
+    memcpy(out, b->contributor_pk, 48);
+    memcpy(out + 48, b->payout_commitment, 32);
+    memcpy(out + 80, b->profile_root, 32);
+    zcl_write_u64_le(out + 112, b->bound_at_unix);
+    zcl_write_u64_le(out + 120, b->expires_at_unix);
+    zcl_write_u32_le(out + 128, b->binding_flags);
+    memcpy(out + 132, b->handle, 64);
+}
+
+static void binding_pq_decode(const uint8_t *wire,
+                              struct zcode_contributor_binding_pq *b)
+{
+    memcpy(b->contributor_pk, wire, 48);
+    memcpy(b->payout_commitment, wire + 48, 32);
+    memcpy(b->profile_root, wire + 80, 32);
+    b->bound_at_unix = zcl_read_u64_le(wire + 112);
+    b->expires_at_unix = zcl_read_u64_le(wire + 120);
+    b->binding_flags = zcl_read_u32_le(wire + 128);
+    memcpy(b->handle, wire + 132, 64);
+}
+
+bool zcode_contributor_binding_pq_sign(
+    const struct zcode_contributor_binding_pq *binding,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    const struct binding_pq_span spans[] = {
+        {binding, sizeof *binding}, {sk, sk_len}, {out, out_cap},
+        {out_len, sizeof *out_len}
+    };
+    if (!binding_pq_spans(spans, 4) ||
+        sk_len != ZCODE_CONTRIBUTOR_BINDING_PQ_SK_BYTES ||
+        out_cap < ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES) return false;
+    if (!binding_pq_fields(binding) ||
+        memcmp(sk + 48, binding->contributor_pk, 48)) return false;
+    uint8_t wire[ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES];
+    size_t sig_len = 0;
+    binding_pq_encode(binding, wire);
+    if (!zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_CONTRIBUTOR_BINDING_PQ_DOMAIN, wire, ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES, sk, sk_len,
+            wire + ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES, ZCODE_CONTRIBUTOR_BINDING_PQ_SIG_BYTES, &sig_len))
+        return false;
+    if (sig_len != ZCODE_CONTRIBUTOR_BINDING_PQ_SIG_BYTES ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_CONTRIBUTOR_BINDING_PQ_DOMAIN, wire, ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES,
+            binding->contributor_pk, 48, wire + ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES, sig_len)) return false;
+    memcpy(out, wire, sizeof wire);
+    *out_len = sizeof wire;
+    return true;
+}
+
+bool zcode_contributor_binding_pq_verify(const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_pk[48], struct zcode_contributor_binding_pq *out)
+{
+    const struct binding_pq_span spans[] = {
+        {wire, wire_len}, {out, sizeof *out}, {expected_pk, 48}
+    };
+    if (!binding_pq_spans(spans, expected_pk ? 3 : 2) ||
+        wire_len != ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES) return false;
+    if (expected_pk && memcmp(expected_pk, wire, 48)) return false;
+    struct zcode_contributor_binding_pq binding = {0};
+    binding_pq_decode(wire, &binding);
+    if (!binding_pq_fields(&binding) ||
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            ZCODE_CONTRIBUTOR_BINDING_PQ_DOMAIN, wire, ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES,
+            binding.contributor_pk, 48, wire + ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES,
+            ZCODE_CONTRIBUTOR_BINDING_PQ_SIG_BYTES)) return false;
+    *out = binding;
+    return true;
+}
+
+bool zcode_contributor_binding_pq_active(
+    const struct zcode_contributor_binding_pq *binding, uint64_t now_unix)
+{
+    const struct binding_pq_span span = {binding, sizeof *binding};
+    return binding_pq_spans(&span, 1) && binding_pq_fields(binding) &&
+           now_unix >= binding->bound_at_unix &&
+           now_unix < binding->expires_at_unix;
 }

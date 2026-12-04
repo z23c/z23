@@ -33,6 +33,9 @@
 #include "command/native_command.h"
 
 #include "chain/chainparams.h"
+#include "base/cleanse.h"
+#include "slhdsa/slhdsa_kat.h"
+#include "slhdsa/slhdsa_envelope.h"
 #include "crypto/ed25519.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -1894,6 +1897,399 @@ static int t_binding_v2_chain(void)
     return failures;
 }
 
+/* S401: the PQ wire commits the entire canonical tuple. Buffers in the
+ * alias cases are deliberately full sized, even when passed as a key. */
+union zcbpq_storage {
+    struct zcode_contributor_binding_pq binding;
+    size_t length;
+    uint8_t bytes[ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES + 256];
+};
+
+struct zcbpq_fixture {
+    uint8_t seed[72], sk[96], wrong_sk[96], wrong_pk[48];
+    struct zcode_contributor_binding_pq b, back, changed;
+    uint8_t wire[ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES];
+    uint8_t again[ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES];
+    size_t len, len2;
+};
+
+static int zcbpq_init(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    memset(f->seed, 0x23, sizeof(f->seed));
+    bool ready = zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        f->seed, sizeof(f->seed), f->b.contributor_pk, sizeof(f->b.contributor_pk),
+        f->sk, sizeof(f->sk)) == ZCL_SLHDSA_OK;
+    memset(f->seed, 0x45, sizeof(f->seed));
+    ready = ready && zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        f->seed, sizeof(f->seed), f->wrong_pk, sizeof(f->wrong_pk), f->wrong_sk,
+        sizeof(f->wrong_sk)) == ZCL_SLHDSA_OK;
+    memset(f->b.payout_commitment, 0x51, sizeof(f->b.payout_commitment));
+    memset(f->b.profile_root, 0x72, sizeof(f->b.profile_root));
+    f->b.bound_at_unix = 100;
+    f->b.expires_at_unix = 200;
+    f->b.binding_flags = UINT32_C(0x12345678);
+    memcpy(f->b.handle, "contributor-23", 15);
+    ready = ready && zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk),
+        f->wire, sizeof(f->wire), &f->len);
+    ZC4_CHECK("pq: SHAKE192s fixture signs", ready && f->len == sizeof(f->wire));
+    return ready ? failures : failures + 1;
+}
+
+static int zcbpq_roundtrip(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    ZC4_CHECK("pq: roundtrip with optional pin",
+        zcode_contributor_binding_pq_verify(f->wire, f->len, NULL, &f->back) &&
+        memcmp(&f->b, &f->back, sizeof(f->b)) == 0 &&
+        zcode_contributor_binding_pq_verify(f->wire, f->len, f->b.contributor_pk,
+                                           &f->back) &&
+        !zcode_contributor_binding_pq_verify(f->wire, f->len, f->wrong_pk, &f->back));
+    ZC4_CHECK("pq: deterministic signature",
+        zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk), f->again,
+                                         sizeof(f->again), &f->len2) &&
+        f->len == f->len2 && memcmp(f->wire, f->again, f->len) == 0);
+    return failures;
+}
+
+static int zcbpq_tuple(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    ZC4_CHECK("pq: exact tuple offsets and little endian integers",
+        memcmp(f->wire, f->b.contributor_pk, 48) == 0 &&
+        memcmp(f->wire + 48, f->b.payout_commitment, 32) == 0 &&
+        memcmp(f->wire + 80, f->b.profile_root, 32) == 0 &&
+        f->wire[112] == 100 && f->wire[113] == 0 && f->wire[119] == 0 &&
+        f->wire[120] == 200 && f->wire[121] == 0 && f->wire[127] == 0 &&
+        memcmp(f->wire + 132, f->b.handle, 64) == 0);
+    ZC4_CHECK("pq: flags little endian",
+        f->wire[128] == 0x78 && f->wire[129] == 0x56 &&
+        f->wire[130] == 0x34 && f->wire[131] == 0x12);
+    return failures;
+}
+
+static int zcbpq_domain(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    ZC4_CHECK("pq: domain separation",
+        zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.contributor_binding.pq.v1", f->wire, 196,
+            f->b.contributor_pk, 48, f->wire + 196, 16224) &&
+        !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            "z23.zcode.contributor_binding.pq.v2", f->wire, 196,
+            f->b.contributor_pk, 48, f->wire + 196, 16224));
+    return failures;
+}
+
+static int zcbpq_tamper(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    /* Every tuple field, including zero handle padding, and both signature
+     * ends must be authenticated. This also checks canonical wire parsing. */
+    bool tamper = true;
+    static const size_t body_offsets[] = {0, 47, 48, 79, 80, 111,
+        112, 119, 120, 127, 128, 131, 132, 139, 140, 195};
+    for (size_t j = 0; j < sizeof(body_offsets)/sizeof(body_offsets[0]); j++) {
+        size_t i = body_offsets[j];
+        memcpy(f->again, f->wire, f->len);
+        f->again[i] ^= 1;
+        tamper = !zcode_contributor_binding_pq_verify(f->again, f->len, NULL,
+                                                     &f->back) && tamper;
+    }
+    static const size_t sig_offsets[] = {196, 197, 8192, 16419};
+    for (size_t i = 0; i < sizeof(sig_offsets)/sizeof(sig_offsets[0]); i++) {
+        memcpy(f->again, f->wire, f->len);
+        f->again[sig_offsets[i]] ^= 1;
+        tamper = !zcode_contributor_binding_pq_verify(f->again, f->len, NULL,
+                                                     &f->back) && tamper;
+    }
+    ZC4_CHECK("pq: every tuple field and signature tamper rejected", tamper);
+    return failures;
+}
+
+static int zcbpq_secret(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    memset(f->again, 0xa5, sizeof(f->again));
+    f->len2 = 987;
+    ZC4_CHECK("pq: wrong secret cannot publish or mutate output",
+        !zcode_contributor_binding_pq_sign(&f->b, f->wrong_sk, sizeof(f->wrong_sk),
+            f->again, sizeof(f->again), &f->len2) && f->len2 == 987 && f->again[0] == 0xa5 &&
+        f->again[sizeof(f->again)-1] == 0xa5);
+    memcpy(f->wrong_sk, f->sk, sizeof(f->sk));
+    f->wrong_sk[0] ^= 1; /* Embedded public-key suffix still matches. */
+    bool unchanged = !zcode_contributor_binding_pq_sign(&f->b, f->wrong_sk,
+        sizeof(f->wrong_sk), f->again, sizeof(f->again), &f->len2) && f->len2 == 987;
+    for (size_t i = 0; i < sizeof(f->again); i++)
+        unchanged = f->again[i] == 0xa5 && unchanged;
+    ZC4_CHECK("pq: corrupted secret seed self-verifies before publishing",
+              unchanged);
+    return failures;
+}
+
+static int zcbpq_active(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    ZC4_CHECK("pq: inclusive bound and exclusive expiry",
+        !zcode_contributor_binding_pq_active(&f->b, 99) &&
+        zcode_contributor_binding_pq_active(&f->b, 100) &&
+        zcode_contributor_binding_pq_active(&f->b, 199) &&
+        !zcode_contributor_binding_pq_active(&f->b, 200) &&
+        !zcode_contributor_binding_pq_active(&f->b, UINT64_MAX) &&
+        !zcode_contributor_binding_pq_active(NULL, 100));
+    return failures;
+}
+
+static int zcbpq_times(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    f->changed = f->b;
+    f->changed.expires_at_unix = f->changed.bound_at_unix;
+    ZC4_CHECK("pq: equal bounds sign and verify but never active",
+        !zcode_contributor_binding_pq_active(&f->changed, 100) &&
+        zcode_contributor_binding_pq_sign(&f->changed, f->sk, sizeof(f->sk), f->again,
+                                          sizeof(f->again), &f->len2) &&
+        zcode_contributor_binding_pq_verify(f->again, f->len2, NULL, &f->back));
+    f->changed.expires_at_unix = 99;
+    ZC4_CHECK("pq: reversed time interval rejected",
+        !zcode_contributor_binding_pq_active(&f->changed, 100));
+    f->changed = f->b;
+    f->changed.bound_at_unix = 0;
+    ZC4_CHECK("pq: zero bound is permitted",
+        zcode_contributor_binding_pq_active(&f->changed, 0) &&
+        zcode_contributor_binding_pq_sign(&f->changed, f->sk, sizeof(f->sk), f->again,
+                                          sizeof(f->again), &f->len2) &&
+        zcode_contributor_binding_pq_verify(f->again, f->len2, NULL, &f->back));
+    return failures;
+}
+
+static int zcbpq_handles(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    bool handles = true;
+    static const char *bad_handles[] = {"", "Alice", "a b", "a/b", "a:b"};
+    for (size_t i = 0; i < sizeof(bad_handles)/sizeof(bad_handles[0]); i++) {
+        f->changed = f->b;
+        memset(f->changed.handle, 0, sizeof(f->changed.handle));
+        snprintf(f->changed.handle, sizeof(f->changed.handle), "%s", bad_handles[i]);
+        handles = !zcode_contributor_binding_pq_sign(&f->changed, f->sk, sizeof(f->sk),
+            f->again, sizeof(f->again), &f->len2) && handles;
+    }
+    f->changed = f->b;
+    memset(f->changed.handle, 'a', sizeof(f->changed.handle));
+    handles = !zcode_contributor_binding_pq_sign(&f->changed, f->sk, sizeof(f->sk),
+        f->again, sizeof(f->again), &f->len2) && handles;
+    f->changed = f->b;
+    f->changed.handle[63] = 'x';
+    handles = !zcode_contributor_binding_pq_sign(&f->changed, f->sk, sizeof(f->sk),
+        f->again, sizeof(f->again), &f->len2) && handles;
+    ZC4_CHECK("pq: invalid or noncanonical handles rejected", handles);
+    return failures;
+}
+
+static int zcbpq_sizes(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    bool sizes = true;
+    static const size_t bad_sizes[] = {0, 1, 196, 16419, 16421, SIZE_MAX};
+    for (size_t i = 0; i < sizeof(bad_sizes)/sizeof(bad_sizes[0]); i++)
+        sizes = !zcode_contributor_binding_pq_verify(f->wire, bad_sizes[i],
+            NULL, &f->back) && sizes;
+    ZC4_CHECK("pq: exact wire size and argument validation", sizes &&
+        !zcode_contributor_binding_pq_verify(NULL, f->len, NULL, &f->back) &&
+        !zcode_contributor_binding_pq_verify(f->wire, f->len, NULL, NULL) &&
+        !zcode_contributor_binding_pq_sign(NULL, f->sk, sizeof(f->sk), f->again,
+                                          sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, NULL, sizeof(f->sk), f->again,
+                                          sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, 95, f->again,
+                                          sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, 97, f->again,
+                                          sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk), NULL,
+                                          sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk), f->again,
+                                          sizeof(f->again)-1, &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk), f->again,
+                                          sizeof(f->again), NULL));
+    return failures;
+}
+
+static int zcbpq_aliases(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    union zcbpq_storage slots[4];
+    bool aliases = true;
+    for (size_t i = 0; i < 4; i++) {
+        for (size_t j = i + 1; j < 4; j++) {
+          for (size_t offset = 0; offset <= 8; offset += 8) {
+            memset(slots, 0, sizeof(slots));
+            slots[0].binding = f->b;
+            memcpy(slots[1].bytes, f->sk, sizeof(f->sk));
+            const struct zcode_contributor_binding_pq *bp = &slots[0].binding;
+            const uint8_t *sp = slots[1].bytes;
+            uint8_t *op = slots[2].bytes;
+            size_t *lp = &slots[3].length;
+            /* Merge each pair of the four external sign spans. */
+            if (j == 1) sp = slots[i].bytes + offset;
+            if (j == 2) op = slots[i].bytes + offset;
+            if (j == 3) lp = (size_t *)(void *)(slots[i].bytes + offset);
+            aliases = !zcode_contributor_binding_pq_sign(bp, sp, sizeof(f->sk),
+                op, sizeof(f->wire), lp) && aliases;
+          }
+        }
+    }
+    memory_cleanse(slots, sizeof(slots));
+    ZC4_CHECK("pq: sign span alias pairs rejected", aliases);
+    return failures;
+}
+
+static int zcbpq_verify_aliases(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    union zcbpq_storage slots[4];
+    bool aliases = true;
+    for (size_t i = 0; i < 3; i++) {
+        for (size_t j = i + 1; j < 3; j++) {
+          for (size_t offset = 0; offset <= 8; offset += 8) {
+            memset(slots, 0, sizeof(slots));
+            memcpy(slots[0].bytes, f->wire, sizeof(f->wire));
+            memcpy(slots[1].bytes, f->b.contributor_pk, 48);
+            const uint8_t *wp = slots[0].bytes;
+            const uint8_t *pp = slots[1].bytes;
+            struct zcode_contributor_binding_pq *bp = &slots[2].binding;
+            if (j == 1) pp = slots[i].bytes + offset;
+            if (j == 2) bp = (struct zcode_contributor_binding_pq *)(void *)
+                                 (slots[i].bytes + offset);
+            aliases = !zcode_contributor_binding_pq_verify(wp, sizeof(f->wire),
+                                                          pp, bp) && aliases;
+          }
+        }
+    }
+    /* An out_cap tail is still owned output, even beyond the wire bytes. */
+    memset(slots, 0, sizeof(slots));
+    size_t *tail_len = (size_t *)(void *)(slots[2].bytes + sizeof(f->wire) + 4);
+    aliases = !zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk),
+        slots[2].bytes, sizeof(slots[2].bytes), tail_len) && aliases;
+    memory_cleanse(slots, sizeof(slots));
+    ZC4_CHECK("pq: all external span pairs and full capacity alias rejected",
+              aliases);
+    return failures;
+}
+
+static int zcbpq_tail_inputs(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    union zcbpq_storage storage = {0};
+    size_t offset = sizeof(f->wire) + 4;
+    struct zcode_contributor_binding_pq *tail =
+        (struct zcode_contributor_binding_pq *)(void *)(storage.bytes + offset);
+    *tail = f->b;
+    ZC4_CHECK("pq: full output capacity includes binding in tail",
+        !zcode_contributor_binding_pq_sign(tail, f->sk, sizeof(f->sk),
+            storage.bytes, sizeof(storage.bytes), &f->len2));
+    memcpy(storage.bytes + offset, f->sk, sizeof(f->sk));
+    ZC4_CHECK("pq: full output capacity includes secret in tail",
+        !zcode_contributor_binding_pq_sign(&f->b, storage.bytes + offset,
+            sizeof(f->sk), storage.bytes, sizeof(storage.bytes), &f->len2));
+    memory_cleanse(&storage, sizeof(storage));
+    return failures;
+}
+
+static int zcbpq_verify_unchanged(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    struct zcode_contributor_binding_pq sentinel;
+    memset(&sentinel, 0xa5, sizeof(sentinel));
+    f->back = sentinel;
+    ZC4_CHECK("pq: wrong pin leaves complete output unchanged",
+        !zcode_contributor_binding_pq_verify(f->wire, f->len, f->wrong_pk,
+                                            &f->back) &&
+        memcmp(&sentinel, &f->back, sizeof(sentinel)) == 0);
+    memcpy(f->again, f->wire, sizeof(f->wire));
+    f->again[196] ^= 1;
+    ZC4_CHECK("pq: bad signature leaves complete output unchanged",
+        !zcode_contributor_binding_pq_verify(f->again, f->len, NULL,
+                                            &f->back) &&
+        memcmp(&sentinel, &f->back, sizeof(sentinel)) == 0);
+    return failures;
+}
+
+static int zcbpq_maximums(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    f->changed = f->b;
+    memset(f->changed.handle, 'a', 63);
+    f->changed.handle[0] = '.';
+    f->changed.handle[1] = '_';
+    f->changed.handle[63] = '\0';
+    f->changed.bound_at_unix = UINT64_MAX - 1;
+    f->changed.expires_at_unix = UINT64_MAX;
+    ZC4_CHECK("pq: maximum handle and uint64 bounds roundtrip",
+        zcode_contributor_binding_pq_sign(&f->changed, f->sk, sizeof(f->sk),
+            f->again, sizeof(f->again), &f->len2) &&
+        zcode_contributor_binding_pq_verify(f->again, f->len2, NULL, &f->back) &&
+        memcmp(&f->changed, &f->back, sizeof(f->changed)) == 0);
+    ZC4_CHECK("pq: uint64 time bounds do not wrap",
+        !zcode_contributor_binding_pq_active(&f->changed, 0) &&
+        zcode_contributor_binding_pq_active(&f->changed, UINT64_MAX - 1) &&
+        !zcode_contributor_binding_pq_active(&f->changed, UINT64_MAX));
+    return failures;
+}
+
+static int zcbpq_wrap(struct zcbpq_fixture *f)
+{
+    int failures = 0;
+    const uint8_t *wrapped = (const uint8_t *)(uintptr_t)(UINTPTR_MAX - 7u);
+    ZC4_CHECK("pq: wrapping address spans rejected before access",
+        !zcode_contributor_binding_pq_verify(wrapped, sizeof(f->wire), NULL,
+                                            &f->back) &&
+        !zcode_contributor_binding_pq_verify(f->wire, sizeof(f->wire), wrapped,
+                                            &f->back) &&
+        !zcode_contributor_binding_pq_sign(&f->b, wrapped, sizeof(f->sk), f->again,
+                                          sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk),
+            (uint8_t *)(uintptr_t)(UINTPTR_MAX - 7u), sizeof(f->again), &f->len2) &&
+        !zcode_contributor_binding_pq_verify(f->wire, sizeof(f->wire), NULL,
+            (struct zcode_contributor_binding_pq *)(uintptr_t)
+                (UINTPTR_MAX - 7u)) &&
+        !zcode_contributor_binding_pq_sign(
+            (const struct zcode_contributor_binding_pq *)(uintptr_t)
+                (UINTPTR_MAX - 7u), f->sk, sizeof(f->sk), f->again, sizeof(f->again),
+                &f->len2) &&
+        !zcode_contributor_binding_pq_sign(&f->b, f->sk, sizeof(f->sk), f->again,
+            sizeof(f->again), (size_t *)(uintptr_t)(UINTPTR_MAX - 3u)) &&
+        !zcode_contributor_binding_pq_active(
+            (const struct zcode_contributor_binding_pq *)(uintptr_t)
+                (UINTPTR_MAX - 7u), 100));
+    return failures;
+}
+
+static int t_binding_pq(void)
+{
+    struct zcbpq_fixture f = {0};
+    int failures = zcbpq_init(&f);
+    if (failures == 0) {
+        failures += zcbpq_roundtrip(&f);
+        failures += zcbpq_tuple(&f);
+        failures += zcbpq_domain(&f);
+        failures += zcbpq_tamper(&f);
+        failures += zcbpq_secret(&f);
+        failures += zcbpq_active(&f);
+        failures += zcbpq_times(&f);
+        failures += zcbpq_handles(&f);
+        failures += zcbpq_sizes(&f);
+        failures += zcbpq_aliases(&f);
+        failures += zcbpq_verify_aliases(&f);
+        failures += zcbpq_tail_inputs(&f);
+        failures += zcbpq_verify_unchanged(&f);
+        failures += zcbpq_maximums(&f);
+        failures += zcbpq_wrap(&f);
+    }
+    memory_cleanse(&f, sizeof(f));
+    return failures;
+}
+
 int test_zcode_contributor(void)
 {
     printf("\n=== zcode_contributor: identity + ZNAM pointers ===\n");
@@ -1918,6 +2314,7 @@ int test_zcode_contributor(void)
     failures += t_binding_v2_recover();
     failures += t_binding_v2_time_order();
     failures += t_binding_v2_chain();
+    failures += t_binding_pq();
     printf("=== zcode_contributor complete: %d failure(s) ===\n", failures);
     return failures;
 }

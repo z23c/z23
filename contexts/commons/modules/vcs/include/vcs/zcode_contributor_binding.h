@@ -329,4 +329,42 @@ enum vcs_zcode_binding_error vcs_zcode_contributor_binding_validate_chain_v2(
     const struct vcs_zcode_contributor_binding_v2 *links, size_t count,
     int64_t now_unix);
 
+/* Independent PQ tuple, encoded in field order with little-endian integers,
+ * followed by a deterministic SLH-DSA-SHAKE-192s envelope signature. */
+#define ZCODE_CONTRIBUTOR_BINDING_PQ_DOMAIN "z23.zcode.contributor_binding.pq.v1"
+#define ZCODE_CONTRIBUTOR_BINDING_PQ_PK_BYTES 48u
+#define ZCODE_CONTRIBUTOR_BINDING_PQ_SK_BYTES 96u
+#define ZCODE_CONTRIBUTOR_BINDING_PQ_SIG_BYTES 16224u
+#define ZCODE_CONTRIBUTOR_BINDING_PQ_BODY_BYTES 196u
+#define ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES 16420u
+
+struct zcode_contributor_binding_pq {
+    uint8_t contributor_pk[48];
+    uint8_t payout_commitment[32];
+    uint8_t profile_root[32];
+    uint64_t bound_at_unix, expires_at_unix;
+    uint32_t binding_flags;
+    char handle[64];
+};
+
+/* All supplied spans must be accessible, stable and pairwise disjoint,
+ * including full out_cap and out_len. Refusal leaves outputs unchanged.
+ * Handle is nonempty lowercase ASCII [a-z0-9._-], NUL-terminated with a
+ * zero tail. Times require bound_at_unix <= expires_at_unix. Flags are
+ * opaque signed data. Sign self-verifies before publishing any output.
+ * Verify requires out; expected_pk may be NULL to omit the raw 48-byte
+ * contributor key pin. A supplied pin is checked before crypto. */
+[[nodiscard]] bool zcode_contributor_binding_pq_sign(
+    const struct zcode_contributor_binding_pq *binding,
+    const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
+    size_t *out_len);
+[[nodiscard]] bool zcode_contributor_binding_pq_verify(
+    const uint8_t *wire, size_t wire_len, const uint8_t expected_pk[48],
+    struct zcode_contributor_binding_pq *out);
+/* Structural/time predicate only: authenticate with verify before use.
+ * Active exactly when bound_at_unix <= now_unix < expires_at_unix. An
+ * equal-bound interval is valid signed data but is never active. */
+[[nodiscard]] bool zcode_contributor_binding_pq_active(
+    const struct zcode_contributor_binding_pq *binding, uint64_t now_unix);
+
 #endif /* ZCL_VCS_ZCODE_CONTRIBUTOR_BINDING_H */
