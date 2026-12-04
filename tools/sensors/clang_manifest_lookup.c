@@ -965,10 +965,10 @@ static bool cm_scan_file(struct cm_core *c, const struct cm_file *f,
     if (f->size == 0)
         return true;
     if (f->live == NULL)
-        return cm_fail(c, "%s was not tokenized", f->path);
+        return cm_fail(c, "%s was not tokenized; rerun the sensor to collect compiler tokens before scanning includes", f->path);
     ok = cm_splice(f->contents, f->size, lang.trigraphs, &t);
     if (!ok)
-        (void)cm_fail(c, "cannot splice %s", f->path);
+        (void)cm_fail(c, "cannot splice %s; the sensor could not prepare source lines for the include scan", f->path);
     else if ((code = cm_code_of(f, &t)) == NULL)
         ok = cm_fail(c, "out of memory");
     for (size_t i = 0; ok && i < t.n; i++)
@@ -985,7 +985,7 @@ bool cm_scan_has_include(struct cm_core *c, const char *const *argv,
     const struct cm_file *main = cm_main_file(c);
     char name[PATH_MAX];
     if (main == NULL)
-        return cm_fail(c, "no main file");
+        return cm_fail(c, "no main file; check that the compiler command names a readable source file");
     if (!cm_scan_argv(c, main, argv, argc))
         return false;
     for (size_t k = 0; k < c->nfiles; k++)

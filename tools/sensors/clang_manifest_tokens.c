@@ -799,7 +799,7 @@ static bool cm_tok_pass(struct cm_state *st, struct cm_file *f,
 {
     struct cm_toks toks;
     if (!cm_tok_range(st->tu, (CXFile)f->key, from, f->size, &toks))
-        return cm_fail(&st->core, "cannot tokenize %s", f->path);
+        return cm_fail(&st->core, "cannot tokenize %s; the compiler could not locate the requested source range", f->path);
     w->restart = 0;
     w->prev_end = from;
     if (w->restart_bol) {
@@ -814,7 +814,7 @@ static bool cm_tok_pass(struct cm_state *st, struct cm_file *f,
                        "unsupported translation-unit language: %s in %s",
                        w->refused, f->path);
     if (w->restart != 0 && w->restart <= from)
-        return cm_fail(&st->core, "cannot tokenize %s past offset %zu",
+        return cm_fail(&st->core, "cannot tokenize %s past offset %zu; the compiler token scan stopped making progress",
                        f->path, w->restart);
     return true;
 }
