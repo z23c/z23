@@ -323,7 +323,7 @@ int zcl_hooks_status(const char *root)
 {
 #if defined(_WIN32)
     (void)root;
-    puts("hooks-status: unavailable on Windows");
+    puts("hooks-status: unavailable on Windows; inspect core.hooksPath with 'git config --get core.hooksPath' and check that directory for pre-push.exe.");
     return 0;
 #else
     char owned[PATH_MAX];

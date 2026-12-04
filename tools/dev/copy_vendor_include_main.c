@@ -17,7 +17,9 @@
 #if !defined(_WIN32)
 static void cvi_usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s --selftest | SOURCE_ROOT DESTINATION_ROOT\n",
+    fprintf(stderr, "usage: %s --selftest | SOURCE_ROOT DESTINATION_ROOT\n"
+            "Copy vendor headers from a prepared source checkout to the destination checkout.\n"
+            "Use checkout root paths, or --selftest to check the copy tool.\n",
             argv0 ? argv0 : "copy-vendor-include");
 }
 

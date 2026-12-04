@@ -475,7 +475,7 @@ int main(int argc, char **argv)
     }
     unsigned long long parsed = 0;
     if (!parse_timeout_arg(argv[1], &parsed) || argv[2][0] != '/') {
-        fprintf(stderr, "z23_bounded_run: invalid timeout or non-absolute program\n");
+        fprintf(stderr, "z23_bounded_run: invalid timeout or non-absolute program; use a timeout of 1 to 4294967295 milliseconds and the full path to the program.\n");
         return RUN_INFRA;
     }
     return run_bounded((uint64_t)parsed, &argv[2]);
