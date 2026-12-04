@@ -198,7 +198,9 @@ static int resolve_peer(const char *host, const char *port, uint64_t deadline,
         freeaddrinfo(*res);
         *res = NULL;
     }
-    fputs("p2p_version_probe: name resolution exhausted the handshake budget\n", stderr);
+    fputs("p2p_version_probe: name resolution exhausted the handshake budget\n"
+          "  Looking up the peer's address took too long. Check your network and DNS settings,\n"
+          "  or retry with the peer's numeric IP address to skip the lookup.\n", stderr);
     return RC_NO_HANDSHAKE;
 }
 

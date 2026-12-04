@@ -622,19 +622,23 @@ static bool ic_render(struct ic_page *p, FILE *in)
 int main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: infocard SPEC OUT.png\n");
+        fprintf(stderr, "usage: infocard SPEC OUT.png\n"
+                        "  Turn a text card specification into a PNG image.\n"
+                        "  Use - for SPEC to read from standard input.\n");
         return 2;
     }
     FILE *in = strcmp(argv[1], "-") == 0 ? stdin : fopen(argv[1], "r");
     if (!in) {
-        fprintf(stderr, "infocard: cannot open %s\n", argv[1]);
+        fprintf(stderr, "infocard: cannot open %s\n"
+                        "  Check that the specification file exists and you have permission to read it.\n", argv[1]);
         return 2;
     }
     struct ic_page page = {0};
     bool ok = ic_render(&page, in);
     if (in != stdin) fclose(in);
     if (ok && !png_write_rgb(argv[2], page.pixels, page.canvas.width, page.canvas.height)) {
-        fprintf(stderr, "infocard: cannot write %s\n", argv[2]);
+        fprintf(stderr, "infocard: cannot write %s\n"
+                        "  Check that the output folder exists, is writable, and has enough free space.\n", argv[2]);
         ok = false;
     }
     free(page.pixels);

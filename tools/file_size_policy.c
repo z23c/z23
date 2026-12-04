@@ -202,7 +202,8 @@ struct policy_run {
 
 static void die_oom(void)
 {
-    fprintf(stderr, GATE_NAME ": FATAL — out of memory\n");
+    fprintf(stderr, GATE_NAME ": FATAL — out of memory\n"
+                    "  The file-size check could not finish. Free some memory, then run it again.\n");
     exit(2);
 }
 
