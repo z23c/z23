@@ -1127,6 +1127,165 @@ static bool dlx_prepare_log_contains(const char *path, const char *text)
     return ok;
 }
 
+static int dlx_prepare_actionable_output(void)
+{
+    int failures = 0;
+    TEST("land: preparation triage prefers compiler and linker diagnostics") {
+        char root[1024], why[512];
+        static const char compiler[] =
+            "test_zcode_dev_objects.c:11998:8: error: type example has incompatible definitions";
+        test_make_tmpdir(root, sizeof(root), "dev_land", "prepare_triage");
+        ASSERT(dlx_write_dep(root, "Makefile",
+            "compiler:\n"
+            "\t@printf '%s\\n' 'FAIL wrapper' "
+            "'test_compile: PASS (error: synthetic)' "
+            "'test_zcode_dev_objects.c:7:3: warning: quoted error: text' "
+            "'test_zcode_dev_objects.c:11998:8: error: type example has incompatible definitions' >&2\n"
+            "\t@exit 1\n"
+            "note:\n"
+            "\t@printf '%s\\n' 'test.c:4:2: note: previous error: synthetic' "
+            "'test.c:9:2: error: actual failure' >&2\n"
+            "\t@exit 1\n"
+            "error_warning:\n"
+            "\t@printf '%s\\n' 'test.c:4:2: error: warning: unsupported configuration' >&2\n"
+            "\t@exit 1\n"
+            "undefined:\n"
+            "\t@printf '%s\\n' 'link.o: undefined reference to missing_symbol' >&2\n"
+            "\t@exit 1\n"
+            "multiple:\n"
+            "\t@printf '%s\\n' 'link.o: multiple definition of duplicate_symbol' >&2\n"
+            "\t@exit 1\n"
+            "lld:\n"
+            "\t@printf '%s\\n' 'ld.lld: error: duplicate symbol: duplicate_symbol' >&2\n"
+            "\t@exit 1\n"
+            "warning:\n"
+            "\t@printf '%s\\n' 'test.c:2:1: warning: quoted error: text' "
+            "'make: *** [Makefile:42: warning] Error 1' >&2\n"
+            "\t@exit 1\n"
+            "empty:\n\t@exit 1\n"));
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "compiler", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, compiler);
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "note", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, "test.c:9:2: error: actual failure");
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "error_warning", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, "test.c:4:2: error: warning: unsupported configuration");
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "undefined", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, "link.o: undefined reference to missing_symbol");
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "multiple", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, "link.o: multiple definition of duplicate_symbol");
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "lld", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, "ld.lld: error: duplicate symbol: duplicate_symbol");
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "warning", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT_STR_EQ(why, "make: *** [Makefile:42: warning] Error 1");
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "empty", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT(strstr(why, "empty] Error 1") != NULL);
+        char small[15];
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "compiler", 10000, 60000,
+            false, NULL, NULL, small, sizeof(small)) != 0);
+        ASSERT_STR_EQ(small, "test_zcode_dev");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_prepare_invalid_invocation(void)
+{
+    int failures = 0;
+    TEST("land: invalid preparation invocations refuse before launching make") {
+        char root[1024], log[1200], marker[1200], why[512];
+        test_make_tmpdir(root, sizeof(root), "dev_land", "prepare_invalid");
+        (void)snprintf(log, sizeof(log), "%s/attempt.log", root);
+        (void)snprintf(marker, sizeof(marker), "%s/launched", root);
+        ASSERT(dlx_write_dep(root, "Makefile", "invalid:\n\t@touch launched\n"));
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "-n", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT(access(marker, F_OK) != 0);
+        ASSERT(strstr(why, "invalid make target") != NULL);
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "MODE=debug", 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT(access(marker, F_OK) != 0);
+        ASSERT(strstr(why, "invalid make target") != NULL);
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "invalid", 10000, 60000,
+            false, zcl_dev_land_prepare_log_for_test, log, why, 0) != 0);
+        ASSERT(access(marker, F_OK) != 0);
+        ASSERT(dlx_prepare_log_contains(log, "invalid diagnostic buffer"));
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "invalid", 0, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT(access(marker, F_OK) != 0);
+        ASSERT(strstr(why, "invalid make budget") != NULL);
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, "invalid", 10000, 0,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT(access(marker, F_OK) != 0);
+        ASSERT(strstr(why, "invalid make budget") != NULL);
+        char target[300];
+        memset(target, 'x', sizeof(target) - 1);
+        target[sizeof(target) - 1] = '\0';
+        ASSERT(zcl_dev_land_prepare_make_for_test(root, target, 10000, 60000,
+            false, NULL, NULL, why, sizeof(why)) != 0);
+        ASSERT(strstr(why, "make target too long") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+struct dlx_prepare_begin_calls {
+    size_t count;
+    char names[6][96];
+    bool refuse_compile;
+};
+
+static bool dlx_prepare_begin(void *context, const char *target)
+{
+    struct dlx_prepare_begin_calls *calls = context;
+    if (calls->count >= sizeof(calls->names) / sizeof(calls->names[0]))
+        return false;
+    (void)snprintf(calls->names[calls->count++], 96, "%s", target);
+    return !calls->refuse_compile || strcmp(target, "proof-compile-changed") != 0;
+}
+
+static int dlx_prepare_compile_gate(void)
+{
+    int failures = 0;
+    TEST("land: strict compile failure refuses before proof plan production") {
+        char root[1024], plan[1200], why[512];
+        struct dlx_prepare_begin_calls calls = {0};
+        test_make_tmpdir(root, sizeof(root), "dev_land", "prepare_compile");
+        (void)snprintf(plan, sizeof(plan), "%s/build/dev-proof/plan.env", root);
+        ASSERT(dlx_write_dep(root, "Makefile",
+            "proof-compile-changed:\n"
+            "\t@printf '%s\\n' 'FAIL wrapper' "
+            "'test_zcode_dev_objects.c:11998:8: error: type example has incompatible definitions' >&2\n"
+            "\t@exit 1\n"
+            "build/dev-proof/plan.env:\n"
+            "\t@mkdir -p build/dev-proof\n"
+            "\t@echo must-not-run > build/dev-proof/plan.env\n"));
+        ASSERT(!zcl_dev_land_restart_plan_prepare_observed(root, why, sizeof(why),
+            NULL, &calls, dlx_prepare_begin));
+        ASSERT_STR_EQ(why,
+            "test_zcode_dev_objects.c:11998:8: error: type example has incompatible definitions");
+        ASSERT(calls.count == 1);
+        ASSERT_STR_EQ(calls.names[0], "proof-compile-changed");
+        ASSERT(access(plan, F_OK) != 0);
+        calls.refuse_compile = true;
+        ASSERT(!zcl_dev_land_restart_plan_prepare_observed(root, why, sizeof(why),
+            NULL, &calls, dlx_prepare_begin));
+        ASSERT_STR_EQ(why, "preparation progress persistence refused");
+        ASSERT(calls.count == 2);
+        ASSERT_STR_EQ(calls.names[1], "proof-compile-changed");
+        ASSERT(access(plan, F_OK) != 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int dlx_prepare_failed_output(void)
 {
     int failures = 0;
@@ -1178,6 +1337,7 @@ static int dlx_prepare_bounded_output(void)
         ASSERT(zcl_dev_land_prepare_make_for_test(root, "large", 10000, 60000,
             false, zcl_dev_land_prepare_log_for_test, log, why, sizeof(why)) != 0);
         ASSERT(dlx_prepare_log_contains(log, "captured_bytes=262143 possibly_truncated=1"));
+        ASSERT(strstr(why, "captured output truncated") != NULL);
         ASSERT(unlink(log) == 0);
         ASSERT(zcl_dev_land_prepare_make_for_test(root, "slow", 5000, 60000,
             false, zcl_dev_land_prepare_log_for_test, log, why, sizeof(why)) != 0);
@@ -1708,6 +1868,9 @@ int test_dev_land_final_plan_preparation(void)
     failures += dlx_equal_tree_ancestry();
     failures += dlx_equal_tree_before_merge_base();
     failures += dlx_lint_failure_detail();
+    failures += dlx_prepare_actionable_output();
+    failures += dlx_prepare_invalid_invocation();
+    failures += dlx_prepare_compile_gate();
     failures += dlx_prepare_failed_output();
     failures += dlx_prepare_bounded_output();
     failures += dlx_prepare_budget();
@@ -1717,27 +1880,50 @@ int test_dev_land_final_plan_preparation(void)
     failures += dlx_progress_hold_fallback();
     TEST("land: final preparation refreshes an existing plan and preserves make failures") {
         char root[1024], path[1200], body[128], why[512];
+        struct dlx_prepare_begin_calls calls = {0};
         size_t len = 0;
         test_make_tmpdir(root, sizeof(root), "dev_land", "final_plan");
         ASSERT(dlx_write_dep(root, "Makefile",
-            ".PHONY: FORCE\nFORCE:\n"
+            ".PHONY: FORCE proof-compile-changed\nFORCE:\n"
+            "proof-compile-changed:\n"
+            "\t@mkdir -p build\n"
+            "\t@echo compile >> build/order.log\n"
             "build/dev-proof/plan.env: FORCE\n"
             "\t@mkdir -p build/dev-proof\n"
-            "\t@cp prepared-input build/dev-proof/plan.env\n"));
+            "\t@cp prepared-input build/dev-proof/plan.env\n"
+            "\t@echo plan >> build/order.log\n"));
         ASSERT(dlx_write_dep(root, "prepared-input", "generation-one\n"));
-        ASSERT(zcl_dev_land_restart_plan_prepare(root, why, sizeof(why)));
+        ASSERT(zcl_dev_land_restart_plan_prepare_observed(root, why, sizeof(why),
+            NULL, &calls, dlx_prepare_begin));
         ASSERT(dlx_write_dep(root, "prepared-input", "generation-two\n"));
-        ASSERT(zcl_dev_land_restart_plan_prepare(root, why, sizeof(why)));
+        ASSERT(zcl_dev_land_restart_plan_prepare_observed(root, why, sizeof(why),
+            NULL, &calls, dlx_prepare_begin));
+        ASSERT(calls.count == 4);
+        ASSERT_STR_EQ(calls.names[0], "proof-compile-changed");
+        ASSERT_STR_EQ(calls.names[1], ZCL_DEV_PROOF_PLAN_REL);
+        ASSERT_STR_EQ(calls.names[2], "proof-compile-changed");
+        ASSERT_STR_EQ(calls.names[3], ZCL_DEV_PROOF_PLAN_REL);
         ASSERT((size_t)snprintf(path, sizeof(path), "%s/build/dev-proof/plan.env", root) < sizeof(path));
         ASSERT(dlx_slurp(path, body, sizeof(body), &len));
         ASSERT(len == strlen("generation-two\n"));
         ASSERT(memcmp(body, "generation-two\n", len) == 0);
+        ASSERT((size_t)snprintf(path, sizeof(path), "%s/build/order.log", root) < sizeof(path));
+        ASSERT(dlx_slurp(path, body, sizeof(body), &len));
+        ASSERT(len == strlen("compile\nplan\ncompile\nplan\n"));
+        ASSERT(memcmp(body, "compile\nplan\ncompile\nplan\n", len) == 0);
         ASSERT(dlx_write_dep(root, "Makefile",
-            ".PHONY: FORCE\nFORCE:\n"
+            ".PHONY: FORCE proof-compile-changed\nFORCE:\n"
+            "proof-compile-changed:\n"
+            "\t@echo compile >> build/order.log\n"
             "build/dev-proof/plan.env: FORCE\n"
             "\t@echo 'FAIL: final preparation refused' >&2\n\t@exit 1\n"));
-        ASSERT(!zcl_dev_land_restart_plan_prepare(root, why, sizeof(why)));
+        ASSERT(!zcl_dev_land_restart_plan_prepare_observed(root, why, sizeof(why),
+            NULL, &calls, dlx_prepare_begin));
         ASSERT(strstr(why, "final preparation refused") != NULL);
+        ASSERT(calls.count == 6);
+        ASSERT_STR_EQ(calls.names[4], "proof-compile-changed");
+        ASSERT_STR_EQ(calls.names[5], ZCL_DEV_PROOF_PLAN_REL);
+        ASSERT((size_t)snprintf(path, sizeof(path), "%s/build/dev-proof/plan.env", root) < sizeof(path));
         ASSERT(dlx_slurp(path, body, sizeof(body), &len));
         ASSERT(len == strlen("generation-two\n"));
         ASSERT(memcmp(body, "generation-two\n", len) == 0);

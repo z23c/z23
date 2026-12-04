@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: dev.land preparation of the landing worktree's make products --
- *          the proof plan and the sealed proof's checker binaries --
- *          right before proof admission.
+ *          strict changed-TU compilation, the proof plan and the sealed
+ *          proof's checker binaries -- right before proof admission.
  *
  * Split out of tools/command/native_dev_land.c (which is at its file-size
  * ceiling). native_dev_land.c owns the queue and rows; this file only asks
@@ -37,9 +37,11 @@ void zcl_dev_land_prepare_log_for_test(void *path, const char *text);
 #endif
 
 /* Prepare the native Make proof metadata after all landing inputs are ready.
- * Re-run its FORCE target even when a plan exists: earlier preparation may
- * have changed source metadata. Uses the bounded real Make adapter; false
- * leaves a diagnostic and never accepts a stale file after Make failure. */
+ * Run proof-compile-changed first so strict changed-TU and changed-capability
+ * failures refuse before bundle admission. Re-run the plan's FORCE target even
+ * when a plan exists: earlier preparation may have changed source metadata.
+ * Uses the bounded real Make adapter; false leaves a diagnostic and never
+ * accepts a stale file after Make failure. */
 bool zcl_dev_land_restart_plan_prepare(const char *wt, char *why,
                                        size_t why_cap);
 
