@@ -101,9 +101,11 @@ struct swarm_peer {
     uint8_t announced[VCS_SWARM_MAX_LOCAL_ANNOUNCES][32];
     uint64_t announced_tick[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     uint64_t announced_offer[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
+    uint64_t announced_at[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
+    bool announced_retried[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     size_t announced_count;
     /* Sliding window over the receiver's hourly unique-root budget: monotonic
-     * seconds of the last 64 new-root sends (ring; 512 bytes per peer, so
+     * seconds of the last 64 sends (ring; 512 bytes per peer, so
      * 32 KiB for VCS_SWARM_MAX_PEERS). A send needs the 64th-previous one
      * to be older than the window plus margin. */
     uint64_t ann_ring[VCS_SWARM_MAX_LOCAL_ANNOUNCES];

@@ -92,7 +92,7 @@ bool vcs_swarm_public_serveable(struct vcs_swarm_engine *engine,
  *
  * The receiver re-anchors its window at whatever frame arrives first after
  * expiry, so a fixed sender window can be out of phase with it. The sender
- * therefore uses a SLIDING window: a ring of the last 64 new-root send
+ * therefore uses a SLIDING window: a ring of the last 64 send
  * times, and a send is allowed only when the 64th-previous one is at least
  * WINDOW + MARGIN old. Any interval shorter than the window then holds at
  * most 64 sends, wherever the receiver anchors its own.
@@ -111,6 +111,8 @@ bool vcs_swarm_public_serveable(struct vcs_swarm_engine *engine,
  * advertised on the receiver until the session ends; a new session starts
  * from the current shelf, pins and newest first. */
 #define SWARM_ANNOUNCE_WINDOW_MARGIN 300u
+#define SWARM_ANNOUNCE_SEND_WINDOW (VCS_SWARM_ANNOUNCE_WINDOW_TICKS + \
+                                    SWARM_ANNOUNCE_WINDOW_MARGIN)
 
 static uint64_t announce_now(void)
 {
@@ -123,8 +125,7 @@ static bool announce_budget_open(const struct swarm_peer *peer)
     if (peer->ann_ring_count < VCS_SWARM_MAX_LOCAL_ANNOUNCES)
         return true;
     uint64_t oldest = peer->ann_ring[peer->ann_ring_pos];
-    return announce_now() >= oldest + VCS_SWARM_ANNOUNCE_WINDOW_TICKS +
-                                 SWARM_ANNOUNCE_WINDOW_MARGIN;
+    return announce_now() >= oldest + SWARM_ANNOUNCE_SEND_WINDOW;
 }
 
 int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
@@ -160,11 +161,15 @@ int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
 void vcs_swarm_announce_commit(struct swarm_peer *peer, int slot,
                                const uint8_t root[32], uint64_t offer, bool priority)
 {
+    peer->announced_retried[slot] = (size_t)slot < peer->announced_count &&
+        memcmp(peer->announced[slot], root, 32) == 0;
     memcpy(peer->announced[slot], root, 32);
     peer->announced_offer[slot] = offer;
     if ((size_t)slot == peer->announced_count)
         peer->announced_count++;
-    peer->ann_ring[peer->ann_ring_pos] = announce_now();
+    uint64_t now = announce_now();
+    peer->announced_at[slot] = now;
+    peer->ann_ring[peer->ann_ring_pos] = now;
     peer->ann_priority[peer->ann_ring_pos] = priority;
     peer->ann_ring_pos = (peer->ann_ring_pos + 1) % VCS_SWARM_MAX_LOCAL_ANNOUNCES;
     if (peer->ann_ring_count < VCS_SWARM_MAX_LOCAL_ANNOUNCES)
@@ -179,8 +184,7 @@ bool vcs_swarm_announce_priority_open(const struct swarm_peer *peer)
     size_t priority = 0;
     for (size_t i = 0; i < peer->ann_ring_count; ++i)
         if (peer->ann_priority[i] && (now < peer->ann_ring[i] ||
-            now - peer->ann_ring[i] < VCS_SWARM_ANNOUNCE_WINDOW_TICKS +
-                                        SWARM_ANNOUNCE_WINDOW_MARGIN))
+            now - peer->ann_ring[i] < SWARM_ANNOUNCE_SEND_WINDOW))
             priority++;
     return priority < VCS_SWARM_MAX_LOCAL_ANNOUNCES / 2u;
 }
@@ -246,6 +250,20 @@ bool vcs_swarm_announce_root_due(const struct vcs_swarm_engine *engine,
     int announced = peer_announced_index(peer, root);
     return announced < 0 || announce_retry_due(
         engine, peer, announced, retries, engine->ticked ? engine->last_tick : 0);
+}
+
+static bool announce_ordinary_due(const struct vcs_swarm_engine *engine,
+    const struct swarm_peer *peer, const uint8_t root[32], bool retries)
+{
+    int slot = peer_announced_index(peer, root);
+    if (slot < 0) return true;
+    if (!announce_retry_due(engine, peer, slot, retries, engine->last_tick))
+        return false;
+    /* Give a lost frame one prompt retry. Later periodic sends still cost
+     * budget because the receiver may not have recorded the root. */
+    return !peer->announced_retried[slot] ||
+           announce_now() >= peer->announced_at[slot] +
+                             SWARM_ANNOUNCE_SEND_WINDOW;
 }
 
 static bool announce_queue(struct vcs_swarm_engine *engine, uint64_t peer,
@@ -322,7 +340,7 @@ static size_t announce_ordinary(struct vcs_swarm_engine *engine, struct swarm_pe
     bool retries = !announce_has_new(engine, p, shelf + pending, n - pending);
     size_t queued = 0;
     for (size_t i = pending; i < n; ++i) {
-        if (!vcs_swarm_announce_root_due(engine, p, shelf[i].root, retries)) continue;
+        if (!announce_ordinary_due(engine, p, shelf[i].root, retries)) continue;
         int sent = announce_send(engine, p, &shelf[i], shelf, n, false);
         if (sent < 0) break;
         queued += (size_t)sent;

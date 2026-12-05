@@ -1972,6 +1972,50 @@ static bool bundle_exact_frame(struct sw_node *n, uint64_t peer,
            !vcs_swarm_engine_next_outbound(n->engine, peer, &target, wire, &len);
 }
 
+static int bundle_case_shelf_retry_budget(void)
+{
+    int failures = 0;
+    struct bundle_pair p;
+    if (!bundle_pair_open(&p, "shelf_retry_budget")) {
+        bundle_pair_close(&p);
+        return 1;
+    }
+    enum { T0 = 2600000, ROOTS = 6, STEP = 15 };
+    bundle_mono_set(0);
+    platform_clock_set_source(&g_bundle_clock);
+    bool seeded = true;
+    for (uint8_t i = 0; i < ROOTS; ++i) {
+        uint8_t root[32];
+        seeded &= bundle_fair_put(&p.seed, 0xf8, i, root);
+    }
+    size_t frames = vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+    SW_CHECK("shelf retry budget: six pinned roots queue initially",
+             seeded && frames == ROOTS &&
+             bundle_drop_outbound(&p.seed, BUNDLE_SEEDER_HANDLE) == ROOTS);
+    size_t retries = 0;
+    for (uint64_t elapsed = STEP; elapsed <= VCS_SWARM_ANNOUNCE_WINDOW_TICKS;
+         elapsed += STEP) {
+        bundle_mono_set(elapsed);
+        vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0 + elapsed);
+        (void)vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+        retries += bundle_drop_outbound(&p.seed, BUNDLE_SEEDER_HANDLE);
+    }
+    SW_CHECK("shelf retry budget: an hour of ticks queues one retry per root",
+             retries == ROOTS && frames + retries < VCS_POLICY_FREE_ANNOUNCE_PER_HOUR);
+    char path[1200];
+    bundle_make_path(path, sizeof(path), &p.seed, "fresh.bundle");
+    const uint8_t bytes[] = {0xf8, 100};
+    struct zcl_fleet_bundle_outcome offered;
+    SW_CHECK("shelf retry budget: fresh bundle offer queues its exact root",
+             bundle_write_file(path, bytes, sizeof(bytes)) &&
+             zcl_fleet_bundle_offer(p.seed.store, p.seed.engine, path, &offered) ==
+                 ZCL_FLEET_BUNDLE_DONE && offered.announced == 1 &&
+             bundle_exact_frame(&p.seed, BUNDLE_SEEDER_HANDLE, offered.root));
+    platform_clock_clear_source();
+    bundle_pair_close(&p);
+    return failures;
+}
+
 static int bundle_exact_retry(struct sw_node n, const char *path,
                                const uint8_t root[32]);
 
@@ -2430,6 +2474,7 @@ int t_swarm_bundle_transfer(void)
     failures += bundle_case_complete_on_full_session();
     failures += bundle_case_rotation_on_full_session();
     failures += bundle_case_retry_on_full_receiver();
+    failures += bundle_case_shelf_retry_budget();
     failures += bundle_case_back_loaded_window();
     failures += bundle_case_timeout_messages();
     failures += bundle_case_summary_fits();

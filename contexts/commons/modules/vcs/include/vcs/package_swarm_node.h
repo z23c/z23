@@ -189,9 +189,10 @@ size_t vcs_swarm_engine_peer_ids(struct vcs_swarm_engine *engine,
  * not already announced to this peer (bounded
  * VCS_SWARM_MAX_LOCAL_ANNOUNCES). Per-peer dedupe makes immediate repeat
  * calls cheap. Membership syncs retry a previously queued root after
- * VCS_SWARM_ANNOUNCE_RETRY_TICKS engine ticks so one lost queue/wire frame
- * cannot hide retained content for the rest of the session. Retries reuse
- * their root's slot and share the same conservative send-rate budget, since
+ * VCS_SWARM_ANNOUNCE_RETRY_TICKS engine ticks to recover a lost frame.
+ * Further periodic retries wait a full sender
+ * window since the last send. Retries reuse their root's slot and share
+ * the same conservative send-rate budget, since
  * the receiver may have rejected the original at a full advertisement table.
  * New content takes precedence: retries wait for a call with no new root.
  * Content completed or published AFTER the peer joined still propagates on
