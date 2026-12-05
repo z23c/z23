@@ -14,6 +14,38 @@
 #include "util/spawn.h"
 #include "vcs/vcs_object.h"
 
+static bool epoch_parse_fixture(const char *text, bool expected)
+{
+    FILE *file = tmpfile();
+    if (!file) return false;
+    size_t len = strlen(text);
+    bool ok = fwrite(text, 1, len, file) == len && fseek(file, 0, SEEK_SET) == 0 &&
+        zcl_dev_warm_tu_parse_depfile(file, "/work", "epoch/a.o", "a.c") == expected;
+    return fclose(file) == 0 && ok;
+}
+
+static int test_epoch_depfile(void)
+{
+    unsigned failures = 0;
+    TEST("epoch Make depfile parser accepts continuations and refuses unsafe rules") {
+        ASSERT(epoch_parse_fixture("epoch/a.o: /work/a.c \\\n"
+                                   "  include/my\\ header.h\n"
+                                   "include/my\\ header.h:\n", true));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c ../escape.h\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c /work-other/header.h\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c lib/../header.h\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c header\\q.h\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c\nother.o: b.c\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c\n\theader.h:\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: a.c\n.DEFAULT:\n", false));
+        ASSERT(epoch_parse_fixture("epoch/b.o: a.c\n", false));
+        ASSERT(epoch_parse_fixture("epoch/a.o: b.c a.c\n", false));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
 #if !defined(_WIN32)
 #include <fcntl.h>
 
@@ -126,7 +158,7 @@ struct tu_fixture {
 static bool tu_fixture_compile(const char *cwd, const char *source, const char *stem,
                                struct tu_fixture *f)
 {
-    char compiler[PATH_MAX], object[64], dep[64], output[4096] = {0};
+    char compiler[PATH_MAX], object[128], dep[128], output[4096] = {0};
     const char *cc = getenv("CC");
     /* The test Makefile exports "zcc /path/to/clang". Observe the real
      * driver, as a compile-cache wrapper cannot provide driver facts. */
@@ -466,6 +498,81 @@ _test_next:
     return (int)failures;
 }
 
+static bool epoch_test_directory(const char *work, const char *epoch)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/build", work);
+    if (mkdir(path, 0700) != 0) return false;
+    snprintf(path, sizeof(path), "%s/build/dev-obj", work);
+    if (mkdir(path, 0700) != 0) return false;
+    snprintf(path, sizeof(path), "%s/build/dev-obj/epochs", work);
+    if (mkdir(path, 0700) != 0) return false;
+    snprintf(path, sizeof(path), "%s/%s", work, epoch);
+    return mkdir(path, 0700) == 0;
+}
+
+static int test_warm_tu_epoch(const char *root)
+{
+    unsigned failures = 0;
+    char work[PATH_MAX], store[PATH_MAX], output[PATH_MAX];
+    snprintf(work, sizeof(work), "%s/epoch-work", root);
+    snprintf(store, sizeof(store), "%s/epoch-store", root);
+    snprintf(output, sizeof(output), "%s/epoch-work/build/dev-obj/epochs/profile", root);
+    const struct zcl_dev_warm_tu_epoch_unit ua = {
+        "build/dev-obj/epochs/profile", "a.o", "a.d", "a.c",
+    }, ub = {
+        "build/dev-obj/epochs/profile", "b.o", "b.d", "b.c",
+    };
+    const uint8_t build[32] = {9}, other[32] = {10};
+    struct tu_fixture a = {0}, b = {0};
+    TEST("epoch TU harvest and seed restore unchanged object and depfile across A-B-A") {
+        ASSERT(indexed_snapshot(work, "int b(void) { return 2; }\n"));
+        ASSERT(epoch_test_directory(work, ua.epoch) && mkdir(store, 0700) == 0);
+        ASSERT(tu_fixture_compile(work, "a.c", "build/dev-obj/epochs/profile/a", &a));
+        ASSERT(tu_fixture_compile(work, "b.c", "build/dev-obj/epochs/profile/b", &b));
+        ASSERT_EQ(zcl_dev_warm_tu_harvest_epoch(store, build, &ua, a.observation, &a.compiled),
+                  ZCL_DEV_WARM_TU_HIT);
+        ASSERT_EQ(zcl_dev_warm_tu_harvest_epoch(store, build, &ub, b.observation, &b.compiled),
+                  ZCL_DEV_WARM_TU_HIT);
+        const char tampered[] = "build/dev-obj/epochs/profile/a.o: a.c ../escape.h\n";
+        ASSERT(write_fixture(a.dep, tampered, sizeof(tampered) - 1));
+        ASSERT_EQ(zcl_dev_warm_tu_harvest_epoch(store, build, &ua, a.observation, &a.compiled),
+                  ZCL_DEV_WARM_TU_REFUSED);
+        ASSERT(tu_remove_outputs(&a) && tu_remove_outputs(&b));
+        ASSERT(rmdir(output) == 0 && mkdir(output, 0700) == 0);
+
+        ASSERT(tu_write_fixture(work, "late/shared.h", "#define VALUE 47\n"));
+        ASSERT_EQ(zcl_dev_warm_tu_seed_epoch(store, build, &ua, &a.replay), ZCL_DEV_WARM_TU_MISS);
+        ASSERT(tu_no_outputs(&a));
+        ASSERT_EQ(zcl_dev_warm_tu_seed_epoch(store, other, &ub, &b.replay), ZCL_DEV_WARM_TU_MISS);
+        const char *argv[32];
+        ASSERT(b.replay.argc < sizeof(argv) / sizeof(argv[0]));
+        memcpy(argv, b.replay.argv, b.replay.argc * sizeof(argv[0]));
+        argv[b.replay.argc] = "-O2";
+        struct zcl_action_root_request changed = b.replay;
+        changed.argv = argv;
+        ++changed.argc;
+        ASSERT_EQ(zcl_dev_warm_tu_seed_epoch(store, build, &ub, &changed), ZCL_DEV_WARM_TU_MISS);
+        changed = b.replay;
+        changed.toolchain_root[0] ^= 1u;
+        ASSERT_EQ(zcl_dev_warm_tu_seed_epoch(store, build, &ub, &changed), ZCL_DEV_WARM_TU_MISS);
+        ASSERT(tu_no_outputs(&b));
+        ASSERT_EQ(zcl_dev_warm_tu_seed_epoch(store, build, &ub, &b.replay), ZCL_DEV_WARM_TU_HIT);
+        ASSERT(indexed_restore_matches(store, &b));
+
+        ASSERT(tu_write_fixture(work, "late/shared.h", "#define VALUE 31\n"));
+        ASSERT_EQ(zcl_dev_warm_tu_seed_epoch(store, build, &ua, &a.replay), ZCL_DEV_WARM_TU_HIT);
+        ASSERT(indexed_restore_matches(store, &a));
+        PASS();
+    }
+_test_next:
+    zcl_action_root_result_free(&a.compiled);
+    zcl_action_root_result_free(&b.compiled);
+    zcl_compile_observation_close(a.observation);
+    zcl_compile_observation_close(b.observation);
+    return (int)failures;
+}
+
 static int test_indexed_duplicate_seal(const char *root)
 {
     unsigned failures = 0;
@@ -730,15 +837,16 @@ _test_next:;
 
 int test_dev_proof_rootless_cache(void)
 {
+    int failures = test_epoch_depfile();
 #if !defined(_WIN32)
     char root[PATH_MAX - 150];
     test_make_tmpdir(root, sizeof(root), "rootless_cache", "roundtrip");
     if (!root[0] || setenv("XDG_STATE_HOME", root, 1) != 0) return 1;
-    int failures = 0;
 #if defined(__linux__)
     failures += test_warm(root);
     failures += test_warm_tu(root);
     failures += test_indexed_warm_tu(root);
+    failures += test_warm_tu_epoch(root);
     failures += test_indexed_duplicate_seal(root);
     failures += test_warm_make(root);
 #endif
@@ -746,8 +854,6 @@ int test_dev_proof_rootless_cache(void)
     (void)unsetenv("ZCL_DEV_PROOF_WARM_STORE");
     (void)unsetenv("XDG_STATE_HOME");
     (void)test_rm_rf_recursive(root);
-    return failures;
-#else
-    return 0;
 #endif
+    return failures;
 }

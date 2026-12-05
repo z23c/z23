@@ -222,3 +222,280 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_restore_indexed_dir(const char *sto
     }
     return stats;
 }
+
+#define EPOCH_PATH_CAP 4096
+#define EPOCH_DEP_CAP (1024u * 1024u)
+
+enum dep_token { DEP_INVALID, DEP_END, DEP_WORD, DEP_COLON, DEP_LINE };
+
+struct dep_reader { // hardening-ok: stdio reads with one-byte lookahead and a fixed file cap
+    FILE *file;
+    int ch;
+    size_t bytes;
+};
+
+static void dep_next(struct dep_reader *r)
+{
+    r->ch = r->bytes++ <= EPOCH_DEP_CAP ? fgetc(r->file) : 0;
+}
+
+/* Only space escapes and newline folds are admitted. Refuse Make expansion,
+ * comments, alternate rule operators and all ambiguous backslash sequences. */
+static enum dep_token dep_word(struct dep_reader *r, char word[EPOCH_PATH_CAP])
+{
+    size_t n = 0;
+    while (r->ch != EOF && !strchr(" \t\n:", r->ch)) {
+        int ch = r->ch;
+        dep_next(r);
+        if (ch == '\\') {
+            ch = r->ch;
+            dep_next(r);
+            if (ch == '\n') {
+                if (r->ch == EOF) return DEP_INVALID;
+                if (n) break;
+                continue;
+            }
+            if (ch != ' ') return DEP_INVALID;
+        }
+        if (ch < ' ' || ch == 127 || strchr("$#;|%*?[]=&()~", ch) ||
+            n + 1 == EPOCH_PATH_CAP)
+            return DEP_INVALID;
+        word[n++] = (char)ch;
+    }
+    word[n] = 0;
+    return n ? DEP_WORD : DEP_END;
+}
+
+static enum dep_token dep_token(struct dep_reader *r, char word[EPOCH_PATH_CAP])
+{
+    for (;;) {
+        switch (r->ch) {
+        case EOF: return ferror(r->file) ? DEP_INVALID : DEP_END;
+        case ' ': case '\t': dep_next(r); break;
+        case ':': dep_next(r); return DEP_COLON;
+        case '\n': dep_next(r); return DEP_LINE;
+        case 0: return DEP_INVALID;
+        default: {
+            enum dep_token token = dep_word(r, word);
+            if (token != DEP_END) return token;
+            break;
+        }
+        }
+    }
+}
+
+static bool epoch_relative(const char *path)
+{
+    char absolute[EPOCH_PATH_CAP];
+    if (!path || !*path || *path == '/') return false;
+    int n = snprintf(absolute, sizeof(absolute), "/%s", path);
+    return n > 0 && (size_t)n < sizeof(absolute) &&
+           zcl_action_root_builtin_dir_canonical(absolute) &&
+           strcmp(absolute, "/") != 0;
+}
+
+static const char *dep_path(const char *root, const char *path, bool external)
+{
+    if (strstr(path, "build/hotswap-fast/.resident-")) return NULL;
+    if (*path == '/') {
+        size_t len = strlen(root);
+        if (strncmp(root, path, len) == 0 && path[len] == '/')
+            path += len + 1;
+        else
+            return external && zcl_action_root_builtin_dir_canonical(path) ? path : NULL;
+    }
+    return epoch_relative(path) ? path : NULL;
+}
+
+static bool dep_phony_target(const char *root, const char *word, bool external)
+{
+    const char *path = dep_path(root, word, external);
+    return path && (path[0] != '.' || strchr(path, '/'));
+}
+
+static bool dep_phony(struct dep_reader *r, const char *root, bool external)
+{
+    char word[EPOCH_PATH_CAP];
+    for (;;) {
+        if (r->ch == '\t' || r->ch == ' ' || r->ch == '\\') return false;
+        enum dep_token token = dep_token(r, word);
+        if (token == DEP_END) return true;
+        if (token == DEP_LINE) continue;
+        if (token != DEP_WORD || !dep_phony_target(root, word, external) ||
+            dep_token(r, word) != DEP_COLON || dep_token(r, word) != DEP_LINE)
+            return false;
+    }
+}
+
+static bool dep_expected(struct dep_reader *r, const char *root, const char *expected)
+{
+    char word[EPOCH_PATH_CAP];
+    if (dep_token(r, word) != DEP_WORD) return false;
+    const char *path = dep_path(root, word, false);
+    return path && strcmp(path, expected) == 0;
+}
+
+static bool dep_rule(FILE *file, const char *root, const char *object,
+                     const char *source, bool external)
+{
+    if (!file || !zcl_action_root_builtin_dir_canonical(root) ||
+        !epoch_relative(object) || !epoch_relative(source))
+        return false;
+    struct dep_reader r = {.file = file};
+    dep_next(&r);
+    char word[EPOCH_PATH_CAP];
+    if (!dep_expected(&r, root, object) || dep_token(&r, word) != DEP_COLON ||
+        !dep_expected(&r, root, source))
+        return false;
+    enum dep_token token;
+    while ((token = dep_token(&r, word)) == DEP_WORD)
+        if (!dep_path(root, word, external)) return false;
+    return token == DEP_LINE && dep_phony(&r, root, external);
+}
+
+bool zcl_dev_warm_tu_parse_depfile(FILE *file, const char *worktree,
+    const char *object, const char *source)
+{
+    return dep_rule(file, worktree, object, source, false);
+}
+
+#if defined(__linux__)
+struct epoch_paths {
+    char object[EPOCH_PATH_CAP], dep[EPOCH_PATH_CAP];
+};
+
+static bool epoch_arg_is(const struct zcl_action_root_request *action,
+    const char *flag, const char *expected)
+{
+    const char *value = NULL;
+    for (size_t i = 1; i < action->argc; ++i) {
+        if (strcmp(action->argv[i], flag)) continue;
+        if (value || ++i == action->argc) return false;
+        value = action->argv[i];
+    }
+    return value && strcmp(value, expected) == 0;
+}
+
+static bool epoch_paths_match(const struct zcl_action_root_request *action,
+    const struct zcl_dev_warm_tu_epoch_unit *unit, struct epoch_paths *paths)
+{
+    size_t len = strlen(unit->object);
+    int obj = snprintf(paths->object, sizeof(paths->object), "%s/%s",
+                       unit->epoch, unit->object);
+    int dep = snprintf(paths->dep, sizeof(paths->dep), "%s/%s",
+                       unit->epoch, unit->depfile);
+    return obj > 0 && (size_t)obj < sizeof(paths->object) &&
+        dep == obj && len > 2 && strlen(unit->depfile) == len &&
+        strcmp(unit->object + len - 2, ".o") == 0 &&
+        strcmp(unit->depfile + len - 2, ".d") == 0 &&
+        memcmp(unit->object, unit->depfile, len - 2) == 0 &&
+        epoch_arg_is(action, "-o", paths->object) && epoch_arg_is(action, "-MF", paths->dep);
+}
+
+static bool epoch_action(const struct zcl_action_root_request *action)
+{
+    if (!action || !action->argv || action->argc < 2 || action->argc > 256 ||
+        !action->argv[0] || action->argv[0][0] != '/' ||
+        !zcl_action_root_builtin_dir_canonical(action->root)) return false;
+    bool md = false;
+    for (size_t i = 0; i < action->argc; ++i) {
+        const char *arg = action->argv[i];
+        if (!arg || strcmp(arg, "-MMD") == 0) return false;
+        if (strcmp(arg, "-MD") == 0) md = true;
+    }
+    return md;
+}
+
+static bool epoch_request(const struct zcl_action_root_request *action,
+    const struct zcl_dev_warm_tu_epoch_unit *unit, struct epoch_paths *paths)
+{
+    return unit && epoch_relative(unit->epoch) && epoch_relative(unit->object) &&
+        epoch_relative(unit->depfile) && epoch_relative(unit->source) &&
+        epoch_action(action) && epoch_paths_match(action, unit, paths);
+}
+
+static bool epoch_depfile(const struct zcl_action_root_request *action,
+    const struct zcl_dev_warm_tu_epoch_unit *unit, const struct epoch_paths *paths)
+{
+    char dir[EPOCH_PATH_CAP];
+    const char *slash = strrchr(paths->dep, '/');
+    int n = snprintf(dir, sizeof(dir), "%s/%.*s", action->root,
+                     (int)(slash - paths->dep), paths->dep);
+    int parent = n > 0 && (size_t)n < sizeof(dir) ? hint_store(dir) : -1;
+    if (parent < 0) return false;
+    int fd = openat(parent, slash + 1, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    (void)close(parent);
+    if (fd < 0) return false;
+    struct stat st;
+    FILE *file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
+    if (!file) {
+        (void)close(fd);
+        return false;
+    }
+    /* Native v2 rederivation admits and hashes only recognized system paths. */
+    bool ok = dep_rule(file, action->root, paths->object, unit->source, true);
+    return fclose(file) == 0 && ok;
+}
+
+/* Bind the literal invocation and driver bytes alongside the current native
+ * toolchain facts. The v2 codec can virtualize argv entries. */
+static bool epoch_identity(const uint8_t build[32], const char *source,
+    const struct zcl_action_root_request *action, uint8_t out[32])
+{
+    static const uint8_t domain[] = "z23.warm-tu.epoch.v1";
+    uint8_t driver[32];
+    if (!zcl_action_root_file_sha3(action->argv[0], driver)) return false;
+    struct sha3_256_ctx hash;
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, domain, sizeof(domain));
+    sha3_256_write(&hash, build, 32);
+    sha3_256_write(&hash, driver, sizeof(driver));
+    sha3_256_write(&hash, (const uint8_t *)source, strlen(source) + 1);
+    for (size_t i = 0; i < action->argc; ++i) {
+        const char *arg = action->argv[i];
+        sha3_256_write(&hash, (const uint8_t *)arg, strlen(arg) + 1);
+    }
+    sha3_256_finalize(&hash, out);
+    return true;
+}
+#endif
+
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_harvest_epoch(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
+    const struct zcl_compile_observation *observation,
+    const struct zcl_action_root_result *compiled)
+{
+#if defined(__linux__)
+    struct epoch_paths paths;
+    const struct zcl_action_root_request *action = zcl_compile_observation_request(observation);
+    uint8_t identity[32];
+    if (!build_system_id || !epoch_request(action, unit, &paths) ||
+        !epoch_depfile(action, unit, &paths) ||
+        !epoch_identity(build_system_id, unit->source, action, identity))
+        return ZCL_DEV_WARM_TU_REFUSED;
+    return zcl_dev_warm_tu_seal_indexed(store, identity, observation, compiled);
+#else
+    (void)store; (void)build_system_id; (void)unit; (void)observation; (void)compiled;
+    return ZCL_DEV_WARM_TU_REFUSED;
+#endif
+}
+
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seed_epoch(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
+    const struct zcl_action_root_request *action)
+{
+#if defined(__linux__)
+    struct epoch_paths paths;
+    uint8_t identity[32];
+    if (!build_system_id || !epoch_request(action, unit, &paths) ||
+        !epoch_identity(build_system_id, unit->source, action, identity))
+        return ZCL_DEV_WARM_TU_REFUSED;
+    struct zcl_action_root_request replay = *action;
+    replay.compile_t0 = (struct zcl_action_root_t0){0};
+    replay.depfile = paths.dep;
+    return zcl_dev_warm_tu_restore_indexed(store, identity, &replay, true);
+#else
+    (void)store; (void)build_system_id; (void)unit; (void)action;
+    return ZCL_DEV_WARM_TU_REFUSED;
+#endif
+}

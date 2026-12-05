@@ -4,6 +4,7 @@
 #define ZCL_DEV_PROOF_WARM_TU_INDEX_H
 
 #include "dev_proof_rootless_cache.h"
+#include <stdio.h>
 
 /* The Linux index uses an existing absolute store and clean relative output
  * paths. A successful read supplies only a candidate for verified restore. */
@@ -25,5 +26,31 @@ enum zcl_dev_warm_tu_status zcl_dev_warm_tu_restore_indexed(const char *store,
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_restore_indexed_dir(const char *store,
     const uint8_t build_system_id[32], const struct zcl_action_root_request *actions,
     size_t count, bool install_depfile);
+
+/* Validate one Make dependency rule and optional empty -MP rules. Paths
+ * are relative to worktree or absolute within it. The stream is borrowed. */
+bool zcl_dev_warm_tu_parse_depfile(FILE *file, const char *worktree,
+    const char *object, const char *source);
+
+/* Paths are relative to the canonical worktree (epoch, source) or to the
+ * epoch (object, depfile). The caller owns stable input snapshots and
+ * output directories, including their existing parent directories. */
+struct zcl_dev_warm_tu_epoch_unit {
+    const char *epoch;
+    const char *object;
+    const char *depfile;
+    const char *source;
+};
+
+/* Harvest only a successful native -MD observation. Seed needs fresh
+ * compile-only facts for the intended argv and environment. The signed
+ * verifier binds the cwd and output spellings across snapshots. */
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_harvest_epoch(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
+    const struct zcl_compile_observation *observation,
+    const struct zcl_action_root_result *compiled);
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seed_epoch(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
+    const struct zcl_action_root_request *action);
 
 #endif
