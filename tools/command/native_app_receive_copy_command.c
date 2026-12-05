@@ -4,7 +4,14 @@
  * zcode.package.bundle.receive as an inner call, which skips MCP policy.
  *
  * Plan: zcode.package.bundle.verify, then the receive plan into the first
- * free <datadir>/copies/<name>-<n>; nothing is written. Confirm receives
+ * free <datadir>/copies/<name>-<n>; nothing is written. The plan reply
+ * also carries cross-device portability metadata (customized,
+ * build_mode, cross_device_portable, cross_device_note) read from the
+ * same single verified read (the verify reply's own build_mode), never
+ * from a second opening of the file, so a receiving client can say what
+ * building it needs before anything is kept and the classification always
+ * names the exact file the plan_id and release_id were bound to. Confirm
+ * receives
  * trusting exactly the publisher and package root the verify read from the
  * file (never a value the caller typed), then builds (app.build) and opens
  * (app.run.copy) that build's exact image. Tasks packages instead use their
@@ -18,6 +25,7 @@
 #include "command/native_app_receive_copy.h"
 #include "command/native_zcode_package_copy.h"
 
+#include "base/bytes.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "json/json.h"
@@ -190,6 +198,54 @@ static bool zrv_copy_input(struct zrv *z, struct json_value *in)
 {
     const char *kv[] = {"copy", z->name, "datadir", z->datadir};
     return zcl_app_input(in, kv, 4);
+}
+
+/* ── cross-device portability metadata for the plan reply ───────────── */
+
+/* The verified release names a non-zero parent root: the share is a
+ * customized derivative, not an unmodified original. */
+static bool zrv_customized(const struct zrv *z)
+{
+    const char *root = zcl_app_inner_str(&z->verify, "parent_release_root");
+    uint8_t bytes[32];
+    return root && zcl_hex_decode_lower(root, bytes, sizeof(bytes)) &&
+           zcl_bytes_any_set(bytes, sizeof bytes);
+}
+
+/* The build form of the tree the verified share carries, answered by the
+ * verify leaf's own classification of its single read: a package-root
+ * Makefile entry is the makefile form (app.build routes it through the
+ * host make); a recipe declaring buildable programs is the recipe form;
+ * a tree with neither has no build form. The verify's single read of the
+ * file answers this — the plan never reopens the file after it, so no
+ * later swap can make the build form describe a different file than the
+ * plan_id and release_id name. Descriptive metadata only, never a trust
+ * decision; the confirm still routes the build through app.build's own
+ * build-form rule. */
+static void zrv_portability(struct zrv *z)
+{
+    struct json_value *d = &z->reply->data;
+    const char *mode = zcl_app_inner_str(&z->verify, "build_mode");
+    static const struct zrv_form {
+        const char *mode, *note;
+        bool portable;
+    } forms[] = {
+        {"makefile", "makefile: requires a compatible host build "
+                     "toolchain on the receiving device", false},
+        {"recipe", "recipe: builds portably on Linux, macOS and Windows "
+                   "with Z23", true},
+        {"none", "none: neither Makefile nor recipe with buildable programs "
+                 "found", false},
+    };
+    (void)json_push_kv_bool(d, "customized", zrv_customized(z));
+    for (size_t i = 0; mode && i < sizeof(forms) / sizeof(forms[0]); i++)
+        if (strcmp(mode, forms[i].mode) == 0) {
+            (void)json_push_kv_str(d, "build_mode", forms[i].mode);
+            (void)json_push_kv_bool(d, "cross_device_portable",
+                                    forms[i].portable);
+            (void)json_push_kv_str(d, "cross_device_note", forms[i].note);
+            return;
+        }
 }
 
 /* Offer a plan only; the caller must inspect the kept copy and resolve the error. */
@@ -701,6 +757,7 @@ void zcl_native_handle_app_receive_copy(const struct zcl_command_request *reques
             char next[4 * APP_COPY_BUILD_PATH + 160], plan_hex[65];
             zcl_hex_encode(z->plan_id, sizeof(z->plan_id), plan_hex);
             zrv_describe(z, "plan");
+            zrv_portability(z);
             zcl_package_copy_push_root(&reply->data, "plan_id", z->plan_id);
             (void)json_push_kv_bool(&reply->data, "executed", false);
             if (zcl_app_hint(next, sizeof(next),

@@ -4,7 +4,10 @@
  * plus the receive trust record. Layout and record: native_zcode_package_bundle.h.
  *
  * Nothing here signs, builds or executes. Verify and the receive plan write
- * only private scratch they remove. The receive confirm keeps the package
+ * only private scratch they remove. The verify's single read also answers
+ * the tree's build form (build_mode: makefile, recipe or none), so callers
+ * like app.receive-copy describe what building the kept copy needs without
+ * ever opening the file a second time. The receive confirm keeps the package
  * through zcl_native_zcode_local_publication_commit (the publish.commit
  * lifecycle), makes the copy through the zcode.package.fork leaf itself, and
  * only then writes the owner's trust record. */
@@ -12,6 +15,7 @@
 #include "command/native_zcode_package_bundle.h"
 #include "command/native_zcode_package_copy.h"
 
+#include "command/app_copy_build.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "codec/cursor.h"
@@ -291,6 +295,24 @@ static void zpb_free(struct zpb_receive *s)
     free(s->file.bytes);
     free(s);
 }
+
+/* ── the verified build form ────────────────────────────────────────── */
+
+/* The build form of the tree the ONE verified read of the file carries,
+ * classified identically to app.build and app.share-copy: an exact root
+ * "Makefile" entry is the makefile form; otherwise a recipe declaring
+ * buildable programs is the recipe form; a tree with neither has no build
+ * form (app.build refuses NO_BUILD_FORM). Descriptive metadata only, never
+ * a trust decision. */
+static const char *zpb_build_mode(const struct zpb_receive *s)
+{
+    if (vcs_package_manifest_find(&s->share.manifest, "Makefile") != NULL)
+        return "makefile";
+    return app_copy_build_recipe_form(&s->share.recipe,
+                                      s->share.release.name, NULL, NULL)
+               ? "recipe" : "none";
+}
+
 static struct zpb_receive *zpb_new(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply,
                                    const char *command)
@@ -324,6 +346,7 @@ static void zpb_describe(struct zpb_receive *s, const char *stage)
                                    s->share.release.parent_root);
     (void)json_push_kv_int(d, "files", (int64_t)s->share.report.file_count);
     (void)json_push_kv_int(d, "bytes", (int64_t)s->share.report.total_bytes);
+    (void)json_push_kv_str(d, "build_mode", zpb_build_mode(s));
     (void)json_push_kv_bool(d, "verified", true);
     (void)json_push_kv_bool(d, "executed", false);
 }

@@ -18,9 +18,14 @@
  * --release-key reads, kept at ~/.z23/zcode_publisher.key and made 0600 on
  * first use. Signing happens inside plugin_dist_release_key_sign; the secret
  * never reaches this file. Either confirm can also write one .z23share file
- * (native_zcode_package_bundle.h) that a friend receives with no node. */
+ * (native_zcode_package_bundle.h) that a friend receives with no node. Both
+ * the plan and the confirm reply carry the prepared tree's build form
+ * (build_mode: makefile, recipe or none) classified exactly as
+ * zcode.package.bundle.verify classifies the same wires, so a caller
+ * (app.share-copy) reports the form of the exact tree that was signed. */
 
 #include "command/native_command.h"
+#include "command/app_copy_build.h"
 #include "command/native_zcode_package_bundle.h"
 #include "command/native_zcode_package_copy.h"
 #include "command/native_app_personalize_command.h"
@@ -34,6 +39,7 @@
 #include "plugin/plugin_pack.h"
 #include "util/file_tree_ops.h"
 #include "vcs/package_accept.h"
+#include "vcs/package_manifest.h"
 #include "vcs/package_prepare.h"
 #include "vcs/package_publish.h"
 #include "vcs/package_release.h"
@@ -516,6 +522,21 @@ static bool zps_prepare_head(struct zps_share *s)
     return ok;
 }
 
+/* The build form of the prepared tree (the materialized saved tree this
+ * command signs), classified exactly as zpb_build_mode classifies the same
+ * wires once they are verified from a share file: an exact root "Makefile"
+ * manifest entry is the makefile form; otherwise a recipe declaring
+ * buildable programs is the recipe form; a tree with neither has no build
+ * form. Descriptive metadata only, never a trust decision. */
+static const char *zps_build_mode(const struct zps_share *s)
+{
+    if (vcs_package_manifest_find(&s->prepared.manifest, "Makefile") != NULL)
+        return "makefile";
+    return app_copy_build_recipe_form(&s->prepared.recipe,
+                                      s->prepared.release.name, NULL, NULL)
+               ? "recipe" : "none";
+}
+
 static void zps_describe(struct zps_share *s, const char *stage)
 {
     struct json_value *data = &s->reply->data;
@@ -529,6 +550,7 @@ static void zps_describe(struct zps_share *s, const char *stage)
     (void)json_push_kv_str(data, "semver", s->prepared.release.semver);
     (void)json_push_kv_int(data, "publisher_sequence",
                            (int64_t)s->prepared.release.publisher_sequence);
+    (void)json_push_kv_str(data, "build_mode", zps_build_mode(s));
 }
 
 /* The one command the owner runs next: sign confirms its own plan; a share
@@ -687,6 +709,8 @@ static void zps_commit(struct zps_share *s)
         zcl_package_copy_push_root(&s->reply->data, "version",
                                    s->copy.selected_version);
         zps_push_fingerprint(s);
+        (void)json_push_kv_str(&s->reply->data, "build_mode",
+                               zps_build_mode(s));
         if (s->output)
             zps_share_file(s, wire, wire_len);
     }

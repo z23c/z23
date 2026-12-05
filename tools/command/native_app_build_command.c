@@ -326,9 +326,8 @@ static bool zab_release_recipe(struct zab *z, struct vcs_package_recipe *recipe,
  * form refuses, naming both. */
 static bool zab_build_form(struct zab *z)
 {
-    char path[ZAB_PATH], short_name[128];
-    if (zcl_path_join(path, sizeof(path), zab_source(z), "Makefile") &&
-        platform_file_shape_read(path) == PLATFORM_FILE_SHAPE_REGULAR) {
+    char short_name[128];
+    if (app_copy_build_has_root_makefile(zab_source(z))) {
         z->recipe_build = false;
         return true;
     }

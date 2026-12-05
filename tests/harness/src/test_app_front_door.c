@@ -11,7 +11,8 @@
  * Share readiness: a recipe-form copy's share answers as app open's own
  *   read-only checks do for the tree it signed (its kept install), and the
  *   build it asks for names the datadir the share ran in; a built
- *   make-form copy's reply is pinned key for key.
+ *   make-form copy's reply is pinned key for key; a dirty multi-file
+ *   recipe copy's plan still answers recipe and cross-device portable.
  * Refusals:
  *   - MCP refuses app.copy, app.share and app.receive (owner authority) and
  *     runs app.save and app.run.copy plan-first;
@@ -1350,8 +1351,9 @@ static bool afd_make_pin_reply(const struct afd_leaf *l, const char *output)
 {
     static const char *const keys[] = {"stage", "copy", "name", "release_id",
         "package_root", "version", "share_file", "publisher_fingerprint",
-        "publisher", "renamed", "opens_now", "friend_needs", "share_line",
-        "next", "executed"};
+        "publisher", "renamed", "opens_now", "customized", "build_mode",
+        "cross_device_portable", "cross_device_note", "friend_needs",
+        "share_line", "next", "executed"};
     static const char *const identity[] = {"name", "release_id", "package_root",
         "version", "publisher_fingerprint", "publisher", "share_line"};
     char next[2 * APP_COPY_BUILD_PATH + 512];
@@ -1399,6 +1401,7 @@ static int afd_share_make_pin(struct afd_world *w)
     free(old_home);
     return failures;
 }
+
 
 /* The confirm half makes the owner's signing key on first use; the front
  * door tells the person once, with the path, and not on the next copy. */
@@ -2159,6 +2162,368 @@ static int afd_recipe_ready(struct afd_world *w)
     return failures;
 }
 
+/* ── share plan: the honest three-way build-form classification ────── */
+
+/* The source's directories: include, src and app. */
+static bool afd_form_dirs(const char *src)
+{
+    static const char *const dirs[] = {"include", "src", "app"};
+    char dir[AFD_PATH];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        int n = snprintf(dir, sizeof(dir), "%s/%s", src, dirs[i]);
+        if (n <= 0 || (size_t)n >= sizeof(dir) || mkdir(dir, 0700) != 0)
+            return false;
+    }
+    return true;
+}
+
+/* The stub files of one form source. */
+static bool afd_form_files(const char *src, bool makefile, bool programs)
+{
+    return afd_put(src, "include/tiny.h", k_header) &&
+        afd_put(src, "zcode-package.json", programs ? k_prog_meta : k_meta) &&
+        afd_put(src, "src/main.c", programs ? k_prog_library : k_main_v1) &&
+        (!programs || afd_put(src, "app/main.c", k_prog_main)) &&
+        (!makefile || afd_put(src, "Makefile", k_makefile));
+}
+
+/* One source tree carrying the requested form: a root Makefile, a program
+ * recipe (app/main.c in zcode-package.json), or neither. */
+static bool afd_form_source(const struct afd_world *w, const char *leaf,
+                            bool makefile, bool programs, char *src,
+                            size_t cap)
+{
+    char saved[AFD_PATH];
+    (void)snprintf(src, cap, "%s/%s-src", w->root, leaf);
+    /* afd_license reads the checkout's LICENSE by a relative path; earlier
+     * cases may have left the process in another directory. */
+    bool ok = getcwd(saved, sizeof(saved)) != NULL &&
+              chdir(w->saved_cwd) == 0 && mkdir(src, 0700) == 0 &&
+              afd_license(src) && chdir(saved) == 0;
+    if (!ok && chdir(saved) != 0)
+        printf("  [form source: could not return to %s]\n", saved);
+    return ok && afd_form_dirs(src) &&
+        afd_form_files(src, makefile, programs);
+}
+
+/* Seed one prepared source into a fresh datadir as its release. */
+static bool afd_form_seed(const char *datadir, const char *src,
+                          const char *key, char release_hex[65])
+{
+    char pubhex[PLUGIN_HEX_PUBLIC_KEY + 1], detail[256] = {0};
+    struct plugin_dist_published why;
+    struct vcs_package_prepare_options o = {
+        .dir = src, .publisher_sequence = 1, .reward_address = "",
+        .chain_id = "zclassic-main",
+    };
+    struct vcs_package_prepared p;
+    uint8_t *wire = NULL;
+    size_t wire_len = 0;
+    vcs_package_prepared_init(&p);
+    bool ok = plugin_keygen(key, pubhex) == PLUGIN_OK &&
+        plugin_dist_release_key_sign(key, NULL, o.publisher_pubkey, NULL,
+                                     &why) == PLUGIN_DIST_OK &&
+        vcs_package_prepare(&o, &p, detail, sizeof(detail)) ==
+            VCS_PACKAGE_PREPARE_OK &&
+        plugin_dist_release_key_sign(key, p.signing_digest,
+                                     o.publisher_pubkey, p.release.signature,
+                                     &why) == PLUGIN_DIST_OK &&
+        vcs_package_release_serialize(&p.release, &wire, &wire_len) ==
+            VCS_PACKAGE_RELEASE_OK;
+    struct zcl_command_reply r;
+    zcl_command_reply_init(&r, "zcl.test.app_front_door.v1");
+    const struct zcl_native_local_publication pub = {
+        .datadir = datadir, .source_directory = src,
+        .release_wire = wire, .release_wire_len = wire_len,
+        .manifest_wire = p.manifest_wire,
+        .manifest_wire_len = p.manifest_wire_len,
+        .recipe_wire = p.recipe_wire, .recipe_wire_len = p.recipe_wire_len,
+    };
+    if (ok)
+        zcl_native_zcode_local_publication_commit(&pub, &r);
+    ok = ok && r.status == ZCL_COMMAND_STATUS_PASSED;
+    if (ok)
+        zcl_hex_encode(p.signing_digest, 32, release_hex);
+    else
+        printf("  [form seed: %s %s]\n", r.error.code, r.error.message);
+    zcl_command_reply_free(&r);
+    free(wire);
+    vcs_package_prepared_free(&p);
+    return ok;
+}
+
+/* Fork the seeded release into a copy under copies/: the plan, then the
+ * same input with that plan_id and confirm. */
+static bool afd_form_fork(const char *release_hex, const char *datadir,
+                          const char *copy_dir)
+{
+    struct afd_leaf l;
+    char plan[65];
+    afd_open_leaf(&l);
+    bool ok = json_push_kv_str(&l.in, "root", release_hex) &&
+        json_push_kv_str(&l.in, "destination", copy_dir) &&
+        json_push_kv_str(&l.in, "datadir", datadir) &&
+        afd_exec("zcode.package.fork", &l) &&
+        strlen(afd_get(&l, "plan_id")) == 64;
+    if (ok) {
+        (void)snprintf(plan, sizeof(plan), "%s", afd_get(&l, "plan_id"));
+        zcl_command_reply_free(&l.out);
+        zcl_command_reply_init(&l.out, "zcl.test.app_front_door.v1");
+        ok = json_push_kv_str(&l.in, "plan_id", plan) &&
+             json_push_kv_bool(&l.in, "confirm", true) &&
+             afd_exec("zcode.package.fork", &l) && afd_passed(&l);
+    }
+    if (!ok)
+        printf("  [fork: %s %s]\n", l.out.error.code, l.out.error.message);
+    afd_close_leaf(&l);
+    return ok;
+}
+
+/* One app.share-copy reply on the forked copy: its portability metadata
+ * must name exactly `mode` (makefile, recipe or none) at `stage`, with the
+ * matching portability and note, so a copy with neither form is never
+ * claimed portable. */
+static bool afd_form_mode_reply(const struct afd_leaf *l, const char *stage,
+                                const char *mode)
+{
+    static const struct { const char *mode, *note; bool portable; } forms[] = {
+        {"makefile", "makefile: requires a compatible host build toolchain "
+                     "on the receiving device", false},
+        {"recipe", "recipe: builds portably on Linux, macOS and Windows with "
+                   "Z23", true},
+        {"none", "none: neither Makefile nor recipe with buildable programs "
+                 "found", false},
+    };
+    bool matched = false;
+    bool ok = afd_passed(l) && !strcmp(afd_get(l, "stage"), stage) &&
+        !strcmp(afd_get(l, "build_mode"), mode);
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i)
+        if (strcmp(mode, forms[i].mode) == 0) {
+            matched = true;
+            ok = ok && afd_flag(l, "cross_device_portable", forms[i].portable) &&
+                strcmp(afd_get(l, "cross_device_note"), forms[i].note) == 0;
+        }
+    if (!ok)
+        printf("  [share reply stage=%s mode=%s: status=%d code=%s got=%s]\n",
+               stage, mode, (int)l->out.status, l->out.error.code,
+               afd_get(l, "build_mode"));
+    return ok && matched;
+}
+
+/* One app.share-copy plan on the forked copy. */
+static bool afd_form_share_plan(const char *datadir, const char *copy_dir,
+                                const char *output, const char *mode)
+{
+    struct afd_leaf l;
+    afd_open_leaf(&l);
+    bool ok = json_push_kv_str(&l.in, "copy", copy_dir) &&
+        json_push_kv_str(&l.in, "datadir", datadir) &&
+        json_push_kv_str(&l.in, "output", output) &&
+        afd_exec("app.share-copy", &l) &&
+        afd_form_mode_reply(&l, "plan", mode);
+    afd_close_leaf(&l);
+    return ok;
+}
+
+/* Seed a fresh datadir with the requested form, fork the release into a
+ * copy, and read that copy's app.share-copy plan. */
+static bool afd_share_form_plan(const struct afd_world *w, const char *leaf,
+                                bool makefile, bool programs,
+                                const char *mode)
+{
+    char src[AFD_PATH], home[AFD_PATH], datadir[AFD_PATH], copies[AFD_PATH];
+    char copy_dir[AFD_PATH], key[AFD_PATH], output[AFD_PATH], release_hex[65];
+    char *old_home = NULL;
+    bool captured = afd_route_env_capture("HOME", &old_home);
+    bool ok = captured;
+    (void)snprintf(home, sizeof(home), "%s/%s-home", w->root, leaf);
+    (void)snprintf(datadir, sizeof(datadir), "%s/%s-data", w->root, leaf);
+    (void)snprintf(copies, sizeof(copies), "%s/copies", datadir);
+    (void)snprintf(copy_dir, sizeof(copy_dir), "%s/%s-1", copies, leaf);
+    (void)snprintf(key, sizeof(key), "%s/%s.key", w->root, leaf);
+    (void)snprintf(output, sizeof(output), "%s/%s.z23share", w->root, leaf);
+    ok = ok && afd_form_source(w, leaf, makefile, programs, src, sizeof(src)) &&
+        mkdir(home, 0700) == 0 && mkdir(datadir, 0700) == 0 &&
+        mkdir(copies, 0700) == 0 &&
+        afd_form_seed(datadir, src, key, release_hex) &&
+        setenv("HOME", home, 1) == 0 &&
+        afd_form_fork(release_hex, datadir, copy_dir) &&
+        afd_form_share_plan(datadir, copy_dir, output, mode);
+    if (captured && !afd_route_env_restore("HOME", old_home)) ok = false;
+    free(old_home);
+    return ok;
+}
+
+/* The plan's classification matches app.build's routing for all three
+ * forms: a Makefile, a program recipe, and a tree with neither. */
+static int afd_share_form_modes(struct afd_world *w)
+{
+    int failures = 0;
+    TEST("app.share-copy: the plan names the copy's build form honestly") {
+        ASSERT(afd_share_form_plan(w, "form-make", true, false, "makefile"));
+        ASSERT(afd_share_form_plan(w, "form-recipe", false, true, "recipe"));
+        ASSERT(afd_share_form_plan(w, "form-none", false, false, "none"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* The verified share file names its own build form; the share that wrote
+ * it must have reported the same one. */
+static bool afd_verify_share_mode(const char *path, const char *mode)
+{
+    struct afd_leaf l; afd_open_leaf(&l);
+    bool ok = json_push_kv_str(&l.in, "file", path) && afd_exec("zcode.package.bundle.verify", &l) &&
+        afd_passed(&l) && strcmp(afd_get(&l, "stage"), "verify") == 0 &&
+        strcmp(afd_get(&l, "build_mode"), mode) == 0;
+    if (!ok)
+        printf("  [verify mode=%s: status=%d code=%s got=%s]\n", mode,
+               (int)l.out.status, l.out.error.code, afd_get(&l, "build_mode"));
+    afd_close_leaf(&l); return ok;
+}
+
+/* An unrelated symlink inside a clean recipe copy is invisible to VCS: the
+ * copy reports no unsaved edits and the signer materializes the saved tree,
+ * which never contained it. The plan and the confirm must both answer the
+ * recipe form — never "none" as a live-directory prepare would — and
+ * zcode.package.bundle.verify must name the same form for the share file
+ * the confirm wrote. */
+
+/* Seed the recipe-form release, fork its copy, and leave one unrelated
+ * dangling symlink in the copy's working directory. */
+static bool afd_share_symlink_seed(const struct afd_world *w, const char *leaf,
+                                   char src[AFD_PATH], char home[AFD_PATH],
+                                   char datadir[AFD_PATH],
+                                   char copy_dir[AFD_PATH],
+                                   char release_hex[65])
+{
+    char copies[AFD_PATH], key[AFD_PATH], link[AFD_PATH];
+    char *old_home = NULL;
+    bool captured = afd_route_env_capture("HOME", &old_home);
+    bool ok;
+    (void)snprintf(copies, sizeof(copies), "%s/copies", datadir);
+    (void)snprintf(key, sizeof(key), "%s/%s.key", w->root, leaf);
+    (void)snprintf(link, sizeof(link), "%s/unrelated-link", copy_dir);
+    ok = captured && afd_form_source(w, leaf, false, true, src, AFD_PATH) &&
+        mkdir(home, 0700) == 0 && mkdir(datadir, 0700) == 0 &&
+        mkdir(copies, 0700) == 0 &&
+        afd_form_seed(datadir, src, key, release_hex) &&
+        setenv("HOME", home, 1) == 0 &&
+        afd_form_fork(release_hex, datadir, copy_dir) &&
+        symlink("missing-target", link) == 0;
+    if (captured && !afd_route_env_restore("HOME", old_home)) ok = false;
+    free(old_home);
+    return ok;
+}
+
+/* Plan then confirm one share of that copy, then verify the file it wrote,
+ * all naming the recipe form. */
+static bool afd_share_symlink_leaf(const char *datadir, const char *copy_dir,
+                                   const char *output)
+{
+    struct afd_leaf l;
+    char plan[65];
+    bool ok;
+    afd_open_leaf(&l);
+    ok = json_push_kv_str(&l.in, "copy", copy_dir) &&
+        json_push_kv_str(&l.in, "datadir", datadir) &&
+        json_push_kv_str(&l.in, "output", output) &&
+        afd_exec("app.share-copy", &l) &&
+        afd_form_mode_reply(&l, "plan", "recipe");
+    if (ok) {
+        (void)snprintf(plan, sizeof(plan), "%s", afd_get(&l, "plan_id"));
+        zcl_command_reply_free(&l.out);
+        zcl_command_reply_init(&l.out, "zcl.test.app_front_door.v1");
+        ok = json_push_kv_str(&l.in, "plan_id", plan) &&
+            json_push_kv_bool(&l.in, "confirm", true) &&
+            afd_exec("app.share-copy", &l) &&
+            afd_form_mode_reply(&l, "commit", "recipe");
+    }
+    afd_close_leaf(&l);
+    return ok && afd_verify_share_mode(output, "recipe");
+}
+
+static bool afd_share_symlink_case(struct afd_world *w, const char *leaf)
+{
+    char src[AFD_PATH], home[AFD_PATH], datadir[AFD_PATH];
+    char copy_dir[AFD_PATH], output[AFD_PATH], release_hex[65];
+    (void)snprintf(home, sizeof(home), "%s/%s-home", w->root, leaf);
+    (void)snprintf(datadir, sizeof(datadir), "%s/%s-data", w->root, leaf);
+    (void)snprintf(copy_dir, sizeof(copy_dir), "%s/copies/%s-1", datadir, leaf);
+    (void)snprintf(output, sizeof(output), "%s/%s.z23share", w->root, leaf);
+    return afd_share_symlink_seed(w, leaf, src, home, datadir, copy_dir,
+                                  release_hex) &&
+        afd_share_symlink_leaf(datadir, copy_dir, output);
+}
+
+static int afd_share_form_symlink(struct afd_world *w)
+{
+    int failures = 0;
+    TEST("app.share-copy: an unrelated symlink in a clean recipe copy leaves "
+         "the plan, the confirm and verify all answering recipe") {
+        ASSERT(afd_share_symlink_case(w, "form-symlink"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* The edited tracked header: one byte-level change among many tracked
+ * files, so the copy is dirty and its save will snapshot the tracked set. */
+static const char k_header_dirty[] =
+    "#define TINY_NAME \"tinyapp\"\n#define TINY_EDIT 1\n";
+
+/* Seed the recipe-form release, fork its copy, then edit one tracked file
+ * so the copy is dirty while every tracked file stays present. */
+static bool afd_share_dirty_seed(const struct afd_world *w, const char *leaf,
+                                 char home[AFD_PATH], char datadir[AFD_PATH],
+                                 char copy_dir[AFD_PATH])
+{
+    char src[AFD_PATH], copies[AFD_PATH], key[AFD_PATH], release_hex[65];
+    char *old_home = NULL;
+    bool captured = afd_route_env_capture("HOME", &old_home);
+    bool ok;
+    (void)snprintf(copies, sizeof(copies), "%s/copies", datadir);
+    (void)snprintf(key, sizeof(key), "%s/%s.key", w->root, leaf);
+    ok = captured && afd_form_source(w, leaf, false, true, src, AFD_PATH) &&
+        mkdir(home, 0700) == 0 && mkdir(datadir, 0700) == 0 &&
+        mkdir(copies, 0700) == 0 &&
+        afd_form_seed(datadir, src, key, release_hex) &&
+        setenv("HOME", home, 1) == 0 &&
+        afd_form_fork(release_hex, datadir, copy_dir) &&
+        afd_put(copy_dir, "include/tiny.h", k_header_dirty);
+    if (captured && !afd_route_env_restore("HOME", old_home)) ok = false;
+    free(old_home);
+    return ok;
+}
+
+/* One unsaved edit among many tracked files must not change the plan's
+ * answer: a dirty tree's form comes from staging its tracked set leaf by
+ * leaf into scratch, so it still names the recipe form as cross-device
+ * portable — never "none", which a staging run that closed a borrowed
+ * root descriptor mid-copy would misreport. */
+static bool afd_share_dirty_case(struct afd_world *w, const char *leaf)
+{
+    char home[AFD_PATH], datadir[AFD_PATH];
+    char copy_dir[AFD_PATH], output[AFD_PATH];
+    (void)snprintf(home, sizeof(home), "%s/%s-home", w->root, leaf);
+    (void)snprintf(datadir, sizeof(datadir), "%s/%s-data", w->root, leaf);
+    (void)snprintf(copy_dir, sizeof(copy_dir), "%s/copies/%s-1", datadir, leaf);
+    (void)snprintf(output, sizeof(output), "%s/%s.z23share", w->root, leaf);
+    return afd_share_dirty_seed(w, leaf, home, datadir, copy_dir) &&
+        afd_form_share_plan(datadir, copy_dir, output, "recipe");
+}
+
+static int afd_share_form_dirty(struct afd_world *w)
+{
+    int failures = 0;
+    TEST("app.share-copy: a dirty multi-file recipe copy still plans recipe "
+         "and cross-device portable") {
+        ASSERT(afd_share_dirty_case(w, "form-dirty"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static bool afd_verify_share_file(const char *path)
 {
     struct afd_leaf l; afd_open_leaf(&l);
@@ -2358,6 +2723,9 @@ int test_app_front_door(void)
     if (!failures) {
         failures += afd_changed_dependencies(&w);
         failures += afd_share_make_pin(&w);
+        failures += afd_share_form_modes(&w);
+        failures += afd_share_form_symlink(&w);
+        failures += afd_share_form_dirty(&w);
     }
 #if defined(ZCL_TESTING)
     if (!failures)

@@ -24,18 +24,33 @@
  * plan shows the same closure and env roots (app_copy_build_carry), and the
  * copy opens again without a rebuild. Otherwise the reply says to build.
  *
- * A copy with no regular root Makefile is the recipe form: app open opens
+ * A copy with no regular root Makefile is not assumed portable: its build
+ * form is classified from the tree the share actually signs — a clean copy's
+ * saved tree materialized as the signer materializes it, a dirty copy's
+ * tracked set staged as its save snapshots it — exactly as app.build routes
+ * it, so an unrelated symlink or ignored file in the working directory never
+ * changes the answer. A root Makefile is
+ * the makefile form. Without one, the release recipe the copy descends
+ * from declaring buildable programs is the recipe form: app open opens
  * its kept install, not a build record, and nothing carries across roots.
  * The share then answers opens_now as app open's own read-only checks do
  * for the tree it just signed (adoption, the package roots, the filed
  * receipt, one bin/ program and that program verified against the
  * receipt); when it does not open, build_note names the first refusal and
- * the build hint names the datadir the share ran in.
+ * the build hint names the datadir the share ran in. A copy with neither
+ * form is "none": not cross-device portable, and the friend's app.build
+ * will refuse NO_BUILD_FORM, so no build is suggested.
  *
  * The reply tells the owner what the friend will be asked to confirm (the
  * short and full publisher fingerprint and the exact package root of the
  * shared release, the values the friend's `z23 app open FILE.z23share`
- * shows), to pass on another way, and what the friend must install. */
+ * shows), to pass on another way, and what the friend must install. The
+ * plan and confirm replies also carry cross-device portability metadata
+ * (customized, build_mode, cross_device_portable, cross_device_note):
+ * whether the copy is a customized derivative and whether the friend's
+ * device can build it with Z23 alone. When the inner bundle.sign reply
+ * runs, its own build_mode for the exact tree it signed is the one
+ * reported; otherwise the local classification above answers. */
 
 #include "command/native_command.h"
 
@@ -45,6 +60,7 @@
 #include "command/native_zcode_package_bundle.h"
 #include "command/native_zcode_package_copy.h"
 
+#include "base/bytes.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "json/json.h"
@@ -57,6 +73,7 @@
 #include "util/file_io.h"
 #include "util/file_tree_ops.h"
 #include "util/path_util.h"
+#include "vcs/package_recipe.h"
 #include "vcs/package_release.h"
 
 #include <stdio.h>
@@ -72,6 +89,16 @@
 #define ZSH_META "zcode-package.json"
 #define ZSH_META_MAX (64u << 10)
 #define ZSH_NAME_MAX (VCS_PACKAGE_RELEASE_NAME_MAX + 1u)
+
+/* Which build form the copy carries, answering exactly as app.build routes
+ * it: makefile (a regular root Makefile), recipe (no Makefile and a
+ * release recipe declaring buildable programs) or none (neither, which
+ * app.build refuses NO_BUILD_FORM). */
+enum zsh_build_form {
+    ZSH_BUILD_NONE = 0,
+    ZSH_BUILD_MAKEFILE,
+    ZSH_BUILD_RECIPE,
+};
 
 struct zsh {
     const struct json_value *input;
@@ -90,6 +117,8 @@ struct zsh {
     bool opens_now;                    /* the copy opens without a build */
     char build_why[256];               /* why not, when known */
     bool dirty;
+    enum zsh_build_form form;          /* as app.build routes the copy */
+    bool customized;                   /* the copy descends from a release */
     bool have_key;
     uint8_t pubkey[VCS_PACKAGE_RELEASE_PUBKEY_BYTES];
     char old_name[ZSH_NAME_MAX];
@@ -105,6 +134,23 @@ struct zsh {
 
 /* ── the copy, the key and the name ──────────────────────────────────── */
 
+/* The build form of the copy, classified from the tree the share actually
+ * signs, never the live working directory: a clean copy is its saved tree
+ * as the signer materializes it, a dirty one is the tracked set its save
+ * will snapshot (an unrelated symlink or ignored file is skipped by both,
+ * so it never changes the form), and app.build routes that same tree. */
+static enum zsh_build_form zsh_build_form(const struct zsh *z,
+                                          const struct zcl_package_copy *copy)
+{
+    const char *mode = app_copy_build_copy_mode(z->datadir, z->dir, copy,
+                                                z->dirty);
+    if (strcmp(mode, "makefile") == 0)
+        return ZSH_BUILD_MAKEFILE;
+    if (strcmp(mode, "recipe") == 0)
+        return ZSH_BUILD_RECIPE;
+    return ZSH_BUILD_NONE;
+}
+
 /* The copy, its head and whether it has unsaved edits; the copy is closed
  * again before any inner leaf opens it. */
 static bool zsh_state(struct zsh *z)
@@ -118,11 +164,15 @@ static bool zsh_state(struct zsh *z)
     bool ok = zcl_package_copy_unsaved_readonly(&copy, &changes);
     zcl_hex_encode(copy.head_version, 32, z->head);
     memcpy(z->fork, copy.fork_version, 32);
+    z->customized = zcl_bytes_any_set(copy.parent_release, sizeof copy.parent_release);
+    z->dirty = changes > 0;
+    /* The form follows the tree the share signs, so a dirty copy is staged
+     * from its tracked set, not prepared in place. */
+    z->form = zsh_build_form(z, &copy);
     zcl_package_copy_close(&copy);
     if (!ok)
         zcl_package_copy_fail(z->reply, "STATUS_FAILED", false,
                               "the copy's status scan failed", z->dir);
-    z->dirty = changes > 0;
     return ok;
 }
 
@@ -303,6 +353,40 @@ static bool zsh_plan(struct zsh *z, struct zcl_command_reply *inner)
     return true;
 }
 
+/* ── cross-device portability metadata ──────────────────────────────── */
+
+/* What the friend's device needs to build the shared tree. The signer's own
+ * build_mode for the exact tree it signed — both its plan and its confirm
+ * carry it — is always the one reported; the local classification covers
+ * the plans the signer has not answered yet (a save plan, or no key yet).
+ * A recipe app builds portably with Z23; a makefile app depends on the host
+ * build toolchain; a tree with neither form builds nowhere (app.build
+ * refuses NO_BUILD_FORM). `customized` says whether the copy descends from
+ * a published release rather than an unmodified original. */
+static bool zsh_push_portability(struct zsh *z,
+                                 const struct zcl_command_reply *inner)
+{
+    static const char *const modes[] = {"none", "makefile", "recipe"};
+    struct json_value *d = &z->reply->data;
+    const char *reported = zcl_app_inner_str(inner, "build_mode");
+    if (reported && strcmp(reported, "makefile") && strcmp(reported, "recipe") &&
+        strcmp(reported, "none"))
+        reported = NULL;
+    const char *mode = reported ? reported : modes[z->form];
+    bool recipe = strcmp(mode, "recipe") == 0;
+    bool makefile = strcmp(mode, "makefile") == 0;
+    return json_push_kv_bool(d, "customized", z->customized) &&
+        json_push_kv_str(d, "build_mode", mode) &&
+        json_push_kv_bool(d, "cross_device_portable", recipe) &&
+        json_push_kv_str(d, "cross_device_note", recipe
+            ? "recipe: builds portably on Linux, macOS and Windows with Z23"
+            : makefile
+            ? "makefile: requires a compatible host build toolchain on the "
+              "receiving device"
+            : "none: neither Makefile nor recipe with buildable programs "
+              "found");
+}
+
 static void zsh_plan_reply(struct zsh *z, const struct zcl_command_reply *in)
 {
     struct json_value *d = &z->reply->data;
@@ -318,6 +402,7 @@ static void zsh_plan_reply(struct zsh *z, const struct zcl_command_reply *in)
     (void)json_push_kv_str(d, "publishes_as", as);
     (void)json_push_kv_bool(d, "saves_first", z->dirty || z->rename);
     (void)json_push_kv_bool(d, "makes_key", !z->have_key);
+    (void)zsh_push_portability(z, in);
     zcl_app_push_publisher(d, zcl_app_inner_str(in, "publisher_fingerprint"));
     zcl_package_copy_push_root(d, "plan_id", z->plan_id);
     (void)json_push_kv_bool(d, "executed", false);
@@ -349,16 +434,6 @@ static bool zsh_key_make(struct zsh *z)
 /* ── the recipe form: what app open's read-only checks answer ───────── */
 
 #if !defined(_WIN32)
-/* The build-form rule app.build and app open route by: a regular root
- * Makefile is the make form, where the share stays as it was. */
-static bool zsh_recipe_form(const struct zsh *z)
-{
-    char path[APP_COPY_BUILD_PATH];
-    struct stat st;
-    return zcl_path_join(path, sizeof(path), z->dir, "Makefile") &&
-           !(lstat(path, &st) == 0 && S_ISREG(st.st_mode));
-}
-
 /* The adoption app open requires, refused as it refuses it. */
 static bool zsh_adopted(struct zsh *z, const struct zcl_package_copy *copy,
                         struct zcl_command_reply *why)
@@ -470,14 +545,16 @@ static void zsh_recipe_ready(struct zsh *z)
 
 /* Whether the copy opens now with no rebuild: its build is current, or the
  * build from before the rename is carried to the renamed tree. A recipe
- * form copy has no build record; app open's own checks answer for it.
- * Never fails the share: a copy that does not open is told to build. */
+ * form copy has no build record; app open's own checks answer for it. A
+ * none form copy has no build route at all: app.build's plan refuses it,
+ * naming both missing forms. Never fails the share: a copy that does not
+ * open is told to build. */
 static void zsh_keep_build(struct zsh *z)
 {
     struct app_copy_build_keys now;
     struct zcl_command_reply why;
 #if !defined(_WIN32)
-    if (zsh_recipe_form(z)) {
+    if (z->form == ZSH_BUILD_RECIPE) {
         zsh_recipe_ready(z);
         return;
     }
@@ -523,6 +600,9 @@ static bool zsh_commit_next(const struct zsh *z, char *next, size_t cap)
                      "friend runs: %s", ZSH_FRIEND_NEEDS, friend_cmd);
     if (n <= 0 || (size_t)n >= cap) return false;
     if (z->opens_now) return true;
+    /* A none form copy has no build to run; the build_note names the
+     * refusal, and no build is suggested. */
+    if (z->form == ZSH_BUILD_NONE) return true;
     if (!zcl_app_hint(build, sizeof(build), z->datadir,
                       "build %s", z->name)) return false;
     int appended = snprintf(next + n, cap - (size_t)n, "; run %s before opening your copy again", build);
@@ -576,6 +656,7 @@ static bool zsh_commit_reply(struct zsh *z, const struct zcl_command_reply *s)
     char next[2 * APP_COPY_BUILD_PATH + 512];
     if (!zsh_copy_identity(z, s) || !json_push_kv_bool(d, "renamed", z->rename) ||
         !json_push_kv_bool(d, "opens_now", z->opens_now)) return false;
+    if (!zsh_push_portability(z, s)) return false;
     if (!z->opens_now && z->build_why[0])
         if (!json_push_kv_str(d, "build_note", z->build_why)) return false;
     return json_push_kv_str(d, "friend_needs", ZSH_FRIEND_NEEDS) &&

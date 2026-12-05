@@ -5457,6 +5457,10 @@ static bool tag_discover_empty_card(void *context, const struct zcl_present_mode
     return true;
 }
 /* ── `app discover`: first-contact discovery by link ──────────────────── */
+/* The stub publisher every catalog row carries, as 66 lowercase hex. */
+#define TAG_DISCOVER_PUB \
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
 struct tag_discover_stub {
     unsigned jobs;
     bool catalog_url_ok, direct_url_ok;
@@ -5477,7 +5481,7 @@ static bool tag_discover_job(void *context, const struct app_network_job_args *a
         (void)snprintf(row->offer.name, sizeof(row->offer.name), "rem/game");
         (void)snprintf(row->offer.root, sizeof(row->offer.root), "%s", TAG_CARRIER);
         (void)snprintf(row->offer.publisher, sizeof(row->offer.publisher),
-                       "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+                       "%s", TAG_DISCOVER_PUB);
         (void)snprintf(row->post_id, sizeof(row->post_id),
                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
         row->created_at = platform_time_wall_unix() - 90;
@@ -5560,6 +5564,49 @@ static bool tag_discover_line_ok(const struct zcl_command_reply *reply, char sel
     memcpy(selected, strstr(second, "offer=") + 6, 65); return true;
 }
 
+/* The string fields of one structured offer, exactly as the goal's clients
+ * select by: name, both fingerprints, the package root, the offer id and
+ * the onion the listing was fetched from. */
+static bool tag_discover_offer_fields(const struct json_value *offer,
+                                      const char *id)
+{
+    char shortfp[20];
+    return zcl_app_short_fingerprint(TAG_DISCOVER_PUB, shortfp) &&
+        !strcmp(json_get_str(json_get(offer, "name")), "rem/game") &&
+        !strcmp(json_get_str(json_get(offer, "short_fingerprint")), shortfp) &&
+        !strcmp(json_get_str(json_get(offer, "publisher")), TAG_DISCOVER_PUB) &&
+        !strcmp(json_get_str(json_get(offer, "package_root")), TAG_CARRIER) &&
+        !strcmp(json_get_str(json_get(offer, "offer_id")), id) &&
+        !strcmp(json_get_str(json_get(offer, "source")), TAG_ONION);
+}
+
+/* One structured offer: every field well formed, with a live age in
+ * seconds (never a negative clock skew). */
+static bool tag_discover_offer_ok(const struct json_value *offers,
+                                  size_t index, const char *id)
+{
+    const struct json_value *offer = json_at(offers, index);
+    const struct json_value *created = json_get(offer, "created_at");
+    const struct json_value *age = json_get(offer, "age_s");
+    int64_t age_s = age && age->type == JSON_INT ? json_get_int(age) : -1;
+    return offer && offer->type == JSON_OBJ &&
+        created && created->type == JSON_INT &&
+        json_get_int(created) > 0 && age_s >= 90 && age_s <= 120 &&
+        tag_discover_offer_fields(offer, id);
+}
+
+/* data.offers: the structured twin of data.lines, one object per distinct
+ * signed post in the same order, so cross-device clients never parse the
+ * display text. */
+static bool tag_discover_offers_ok(const struct zcl_command_reply *reply)
+{
+    static const char second_id[] = "1111111111111111111111111111111111111111111111111111111111111111";
+    const struct json_value *offers = json_get(&reply->data, "offers");
+    return offers && offers->type == JSON_ARR && json_size(offers) == 2 &&
+        tag_discover_offer_ok(offers, 0, TAG_DISCOVER_OFFER) &&
+        tag_discover_offer_ok(offers, 1, second_id);
+}
+
 /* The listing shape: same lines as the app get catalog, nothing stored. */
 static bool tag_discover_listing_ok(const struct zcl_command_spec *spec,
                                     struct tag_discover_stub *stub,
@@ -5574,7 +5621,8 @@ static bool tag_discover_listing_ok(const struct zcl_command_spec *spec,
         g_tag.posts == posts && g_tag.offers == offers &&
         count && count->type == JSON_INT && json_get_int(count) == 2 &&
         stored && stored->type == JSON_BOOL && !json_get_bool(stored) &&
-        tag_discover_line_ok(&reply, selected);
+        tag_discover_line_ok(&reply, selected) &&
+        tag_discover_offers_ok(&reply);
     zcl_command_reply_free(&reply);
     return ok;
 }

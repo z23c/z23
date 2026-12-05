@@ -110,6 +110,7 @@ struct receive_fixture {
     char datadir[900], destination[900], file[900], alternate[900], backup[900], key[900];
     char publisher[67], package[65], release[65];
     const char *release_namespace, *chain_id;
+    const char *parent_release_hex; /* non-zero parent root, when set */
 };
 static bool rt_bundle(struct receive_fixture *f, const char *output, uint64_t sequence)
 {
@@ -129,6 +130,13 @@ static bool rt_bundle(struct receive_fixture *f, const char *output, uint64_t se
     if (ok && f->release_namespace) {
         (void)snprintf(prepared.release.name, sizeof(prepared.release.name), "%s", f->release_namespace);
         ok = vcs_package_release_id(&prepared.release, prepared.signing_digest) == VCS_PACKAGE_RELEASE_OK;
+    }
+    if (ok && f->parent_release_hex) {
+        prepared.release.has_parent = true;
+        ok = zcl_hex_decode_lower(f->parent_release_hex,
+                                  prepared.release.parent_root, 32) &&
+             vcs_package_release_id(&prepared.release,
+                                    prepared.signing_digest) == VCS_PACKAGE_RELEASE_OK;
     }
     ok = ok && plugin_dist_release_key_sign(f->key, prepared.signing_digest,
             options.publisher_pubkey, prepared.release.signature, &why) == PLUGIN_DIST_OK &&
@@ -2930,9 +2938,143 @@ static int rz_plan_identity_case(void)
     return failures;
 }
 
+/* The plan reply's cross-device portability metadata, as a client reads it
+ * before anything is kept: build_mode and cross_device_portable name the
+ * build form the confirm will route, and customized is a real JSON bool
+ * that is true only when the verified release names a parent root. */
+static const char *rz_portability_note(const char *mode)
+{
+    if (strcmp(mode, "recipe") == 0)
+        return "recipe: builds portably on Linux, macOS and Windows with Z23";
+    if (strcmp(mode, "makefile") == 0)
+        return "makefile: requires a compatible host build toolchain on the "
+               "receiving device";
+    return "none: neither Makefile nor recipe with buildable programs found";
+}
+
+static bool rz_plan_portability_ok(const struct zcl_command_reply *reply,
+                                   const char *mode, bool portable,
+                                   bool customized)
+{
+    const struct json_value *d = &reply->data;
+    const struct json_value *customized_v = json_get(d, "customized");
+    const struct json_value *portable_v = json_get(d, "cross_device_portable");
+    const char *stage = json_get_str(json_get(d, "stage"));
+    const char *note = json_get_str(json_get(d, "cross_device_note"));
+    return reply->status == ZCL_COMMAND_STATUS_PASSED && stage &&
+        strcmp(stage, "plan") == 0 &&
+        customized_v && customized_v->type == JSON_BOOL &&
+        json_get_bool(customized_v) == customized &&
+        portable_v && portable_v->type == JSON_BOOL &&
+        json_get_bool(portable_v) == portable &&
+        !strcmp(json_get_str(json_get(d, "build_mode")), mode) &&
+        note && strcmp(note, rz_portability_note(mode)) == 0;
+}
+
+static bool rz_plan_portability(struct receive_fixture *f, const char *mode,
+                                bool portable, bool customized)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.app_receive.v1");
+    bool ran = rt_input(&input, f);
+    struct zcl_command_request request = {.input = &input};
+    if (ran) zcl_native_handle_app_receive_copy(&request, &reply);
+    bool ok = ran && rz_plan_portability_ok(&reply, mode, portable, customized);
+    if (!ok)
+        printf("  [portability status=%d code=%s stage=%s mode=%s]\n",
+               reply.status, reply.error.code,
+               json_get_str(json_get(&reply.data, "stage")),
+               json_get_str(json_get(&reply.data, "build_mode")));
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+/* The verify leaf's own reply names the build mode of its single verified
+ * read of the file: the plan's classification comes from that reply and
+ * never from a second opening of the file after it, so no swap between
+ * the verify and the plan can make the two disagree. */
+static bool rz_verify_mode(const struct receive_fixture *f, const char *mode)
+{
+    struct json_value in;
+    struct zcl_command_reply reply;
+    json_init(&in);
+    json_set_object(&in);
+    zcl_command_reply_init(&reply, "zcl.app_receive.v1");
+    bool ok = json_push_kv_str(&in, "file", f->file) &&
+        zcl_app_inner_call("zcode.package.bundle.verify", &in, &reply, NULL) &&
+        reply.status == ZCL_COMMAND_STATUS_PASSED &&
+        strcmp(json_get_str(json_get(&reply.data, "build_mode")), mode) == 0;
+    if (!ok)
+        printf("  [verify mode=%s code=%s]\n",
+               json_get_str(json_get(&reply.data, "build_mode")),
+               reply.error.code);
+    zcl_command_reply_free(&reply);
+    json_free(&in);
+    return ok;
+}
+
+/* The makefile-form fixture whose release names a non-zero parent root: a
+ * customized derivative rather than an unmodified original. */
+static bool rt_setup_parented(struct receive_fixture *f)
+{
+    if (!rt_setup_form(f, true, true)) return false;
+    f->parent_release_hex =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    int n = rt_bundle(f, f->alternate, 1)
+        ? snprintf(f->file, sizeof(f->file), "%s", f->alternate) : -1;
+    return n > 0 && (size_t)n < sizeof(f->file);
+}
+
+static int rz_portability_case(void)
+{
+    int failures = 0;
+    struct receive_fixture f = {0};
+    TEST("receive-copy plan reports cross-device portability and customization") {
+        ASSERT(rt_setup_form(&f, true, true));
+        ASSERT(rz_plan_portability(&f, "makefile", false, false));
+        ASSERT(rz_verify_mode(&f, "makefile"));
+        ASSERT(test_rm_rf_recursive(f.world.root) == 0);
+        memset(&f, 0, sizeof(f));
+        ASSERT(rt_setup_form(&f, false, true));
+        ASSERT(rz_plan_portability(&f, "recipe", true, false));
+        ASSERT(rz_verify_mode(&f, "recipe"));
+        ASSERT(test_rm_rf_recursive(f.world.root) == 0);
+        memset(&f, 0, sizeof(f));
+        /* No Makefile and a recipe with no programs: neither build form,
+         * so nothing is claimed portable. */
+        ASSERT(rt_setup_form(&f, false, false));
+        ASSERT(rz_plan_portability(&f, "none", false, false));
+        ASSERT(rz_verify_mode(&f, "none"));
+        ASSERT(test_rm_rf_recursive(f.world.root) == 0);
+        memset(&f, 0, sizeof(f));
+        /* A lowercase "makefile" without a recipe does not match app.build's
+         * exact root "Makefile" rule, so verify and receive-copy agree with
+         * app.build (NO_BUILD_FORM) and report "none". */
+        ASSERT(rt_setup_form(&f, false, false) &&
+               abc_put(f.world.src, "makefile", k_makefile));
+        int moved = rt_bundle(&f, f.alternate, 2)
+            ? snprintf(f.file, sizeof(f.file), "%s", f.alternate) : -1;
+        ASSERT(moved > 0 && (size_t)moved < sizeof(f.file));
+        ASSERT(rz_plan_portability(&f, "none", false, false));
+        ASSERT(rz_verify_mode(&f, "none"));
+        ASSERT(test_rm_rf_recursive(f.world.root) == 0);
+        memset(&f, 0, sizeof(f));
+        ASSERT(rt_setup_parented(&f));
+        ASSERT(rz_plan_portability(&f, "makefile", false, true));
+        PASS();
+    } _test_next:;
+    if (f.world.root[0] && test_rm_rf_recursive(f.world.root) != 0) ++failures;
+    return failures;
+}
+
 int test_app_receive(void)
 {
     int failures = rz_plan_identity_case();
+    failures += rz_portability_case();
     failures += rt_wrap_cases();
     failures += rb_cases();
     failures += rt_stale_sequence_case();

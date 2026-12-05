@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("tools/command/app_copy_build.c", CAP_NONE, "Derives copy paths and roots; record persistence and image reads are delegated to app_image helpers, with reply-owned scratch")
+ZCL_MODULE_CAPABILITY("tools/command/app_copy_build.c", CAP_FS_READ|CAP_FS_WRITE, "Derives copy paths and roots; record persistence and image reads are delegated to app_image helpers, with reply-owned scratch; the POSIX dirty-copy staging reads each tracked leaf and writes it exclusively into the private disposable scratch through pinned O_NOFOLLOW descriptors, and scratch creation and removal are delegated to the platform and tree-op modules")

@@ -2,7 +2,9 @@
  * Purpose: `app discover` — first-contact discovery. One explicit onion or
  * app link, fetched over Tor by the same sandboxed one-shot worker the
  * open-link flow uses. Without --offer it lists the room's offers exactly
- * like the `app get` catalog and stores nothing. With --offer=<64 hex> and
+ * like the `app get` catalog and stores nothing; data.offers carries each
+ * distinct offer as a structured object alongside the display lines. With
+ * --offer=<64 hex> and
  * --yes it fetches that one signed offer post and hands the raw frame to
  * the node's fleet_board_ingest RPC, whose chain (validate, time window,
  * Ed25519 verify, PUBLIC gate, quota) is the ONLY path that writes the
@@ -77,40 +79,78 @@ static void adc_fail_network(struct zcl_command_reply *reply,
 
 #endif
 
-/* List each distinct signed post so every displayed offer can be selected. */
+/* The earlier row that already listed this post id, if any. */
+static bool adc_row_repeat(const struct zcl_app_offer_row *rows, size_t i)
+{
+    for (size_t j = 0; j < i; j++)
+        if (!strcmp(rows[i].post_id, rows[j].post_id)) return true;
+    return false;
+}
+
+/* One offer as a structured object, the machine-readable twin of its line
+ * beside it, so cross-device clients never parse the display text. */
+static bool adc_offer_json(struct json_value *item,
+                           const struct zcl_app_offer_row *row,
+                           int64_t now, const char *source)
+{
+    char shortfp[20];
+    int64_t age_s = now - row->created_at;
+    if (age_s < 0) age_s = 0;
+    if (!zcl_app_short_fingerprint(row->offer.publisher, shortfp)) return false;
+    return json_push_kv_str(item, "name", row->offer.name) &&
+        json_push_kv_str(item, "short_fingerprint", shortfp) &&
+        json_push_kv_str(item, "publisher", row->offer.publisher) &&
+        json_push_kv_str(item, "package_root", row->offer.root) &&
+        json_push_kv_str(item, "offer_id", row->post_id) &&
+        json_push_kv_int(item, "created_at", row->created_at) &&
+        json_push_kv_int(item, "age_s", age_s) &&
+        json_push_kv_str(item, "source", source);
+}
+
+/* List each distinct signed post so every displayed offer can be selected;
+ * data.offers carries the same offers as structured objects. */
 static bool adc_lines(struct zcl_command_reply *reply,
-                      const struct zcl_app_offer_row *rows, size_t count)
+                      const struct zcl_app_offer_row *rows, size_t count,
+                      const char *source)
 {
     struct json_value lines;
     json_init(&lines);
     json_set_array(&lines);
+    struct json_value offers;
+    json_init(&offers);
+    json_set_array(&offers);
+    int64_t now = platform_time_wall_unix();
     size_t identities = 0;
     for (size_t i = 0; i < count; i++) {
-        bool seen = false;
-        for (size_t j = 0; j < i; j++)
-            if (!strcmp(rows[i].post_id, rows[j].post_id)) {
-                seen = true; break;
-            }
-        if (seen) continue;
+        if (adc_row_repeat(rows, i)) continue;
         char line[512], age[32], shortfp[20];
-        zcl_app_offer_age(rows[i].created_at, platform_time_wall_unix(), age, sizeof(age));
+        zcl_app_offer_age(rows[i].created_at, now, age, sizeof(age));
         if (!zcl_app_short_fingerprint(rows[i].offer.publisher, shortfp)) {
-            json_free(&lines); return false;
+            json_free(&lines); json_free(&offers); return false;
         }
         int n = snprintf(line, sizeof(line), "%s %s %.16s %s ago offer=%s",
                          rows[i].offer.name, shortfp, rows[i].offer.root, age, rows[i].post_id);
         struct json_value item;
         json_init(&item);
         json_set_str(&item, line);
-        bool ok = n > 0 && (size_t)n < sizeof(line) && json_push_back(&lines, &item);
+        struct json_value offer;
+        json_init(&offer);
+        json_set_object(&offer);
+        bool ok = n > 0 && (size_t)n < sizeof(line) &&
+            json_push_back(&lines, &item) &&
+            adc_offer_json(&offer, &rows[i], now, source) &&
+            json_push_back(&offers, &offer);
         json_free(&item);
-        if (!ok) { json_free(&lines); return false; }
+        json_free(&offer);
+        if (!ok) { json_free(&lines); json_free(&offers); return false; }
         identities++;
     }
     bool ok = json_push_kv(&reply->data, "lines", &lines) &&
+        json_push_kv(&reply->data, "offers", &offers) &&
         json_push_kv_int(&reply->data, "count", (int64_t)identities) &&
         json_push_kv_bool(&reply->data, "stored", false);
     json_free(&lines);
+    json_free(&offers);
     return ok;
 }
 
@@ -321,7 +361,7 @@ static bool adc_list(struct zcl_command_reply *reply,
     struct app_network_job_result result;
     memset(&result, 0, sizeof(result));
     if (!adc_job(datadir, "catalog", url, &result, reply)) return false;
-    if (!adc_lines(reply, result.rows, result.count)) {
+    if (!adc_lines(reply, result.rows, result.count, link->onion)) {
         zcl_package_copy_fail(reply, "ALLOC", false, "catalog output", ADC_COMMAND);
         return false;
     }

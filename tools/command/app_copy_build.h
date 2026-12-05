@@ -11,13 +11,21 @@
  *     records};
  *   - carrying a build record across a change that touches no build input
  *     (app.share's rename of the package), so the copy opens again without
- *     a rebuild.
+ *     a rebuild;
+ *   - the recipe half of app.build's build-form rule, so every leaf that
+ *     names a copy's build form (app.share-copy, app.receive-copy,
+ *     zcode.package.bundle.verify) answers exactly as the build routes it,
+ *     and the copy's own mode classified from the tree a share signs
+ *     (materialized when clean, staged from the tracked set when dirty);
+ *     never from the live working directory's untracked strays.
  * Every refusal fails the reply with one named code. */
 
 #ifndef ZCL_TOOLS_COMMAND_APP_COPY_BUILD_H
 #define ZCL_TOOLS_COMMAND_APP_COPY_BUILD_H
 
 #include "command/native_zcode_package_copy.h"
+
+#include "vcs/package_recipe.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -35,6 +43,47 @@ struct app_copy_build_store {
  * its canonical real path. BAD_COPY or COPY_MISSING otherwise. */
 bool app_copy_build_dir(const char *datadir, const char *copy, char *out,
                         size_t cap, struct zcl_command_reply *reply);
+
+/* The recipe half of app.build's build-form rule (native_app_build_command.c
+ * zab_build_form), over a parsed recipe and the release name it belongs to:
+ * true only when the recipe declares at least one program, the first
+ * program's install output resolves (bin/<short name>, the part of
+ * release_name after the publisher's slash), and the recipe root is
+ * computable. The package short name is bounded by the release grammar
+ * (VCS_PACKAGE_RELEASE_NAME_HALF_MAX). `program_out` and `root_out` are
+ * optional and receive those two values. Pure: no filesystem, no
+ * allocation, no trust decision. */
+/* True only when `dir` holds a real, immediate regular file named exact
+ * "Makefile" (byte-for-byte match on directory entry name, so case-insensitive
+ * volumes agree with VCS manifests and app.build's exact-case rule). */
+bool app_copy_build_has_root_makefile(const char *dir);
+
+bool app_copy_build_recipe_form(const struct vcs_package_recipe *recipe,
+                                const char *release_name,
+                                char program_out[VCS_PACKAGE_PATH_MAX],
+                                uint8_t root_out[32]);
+
+/* The copy's build mode ("makefile", "recipe" or "none"), classified from
+ * the tree the share actually signs, never the live working directory: a
+ * clean copy is materialized from its saved selected tree (the same
+ * readonly disposable materialization the bundle signer runs), a dirty one
+ * is staged from its tracked worktree set (the same walk a save snapshots,
+ * so an unrelated symlink or ignored file is skipped identically), and
+ * vcs_package_prepare runs on that private scratch. The dirty staging is
+ * descriptor-bound: both roots are opened once and every directory
+ * component and leaf is opened with openat O_NOFOLLOW (the leaf
+ * fstat-verified regular, the destination leaf created O_EXCL), so no
+ * pathname step can be swapped for a symlink. "makefile" is an exact root
+ * "Makefile" manifest entry; "recipe" is a recipe declaring buildable
+ * programs; "none" is neither. Never fails and never touches persistent
+ * state: on any refusal the mode is "none" and the scratch is removed.
+ * Windows has no disposable scratch (zcl_tree_remove refuses there, so one
+ * would leak): it classifies the copy directory itself without creating
+ * one. No raw free. */
+const char *app_copy_build_copy_mode(const char *datadir,
+                                     const char *copy_dir,
+                                     const struct zcl_package_copy *copy,
+                                     bool dirty);
 
 /* package_root and dependency_root of the open, clean copy's tree.
  * RELEASE_UNKNOWN or PACKAGE_INVALID otherwise. */
