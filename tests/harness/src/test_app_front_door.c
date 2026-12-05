@@ -2325,15 +2325,54 @@ static bool afd_form_share_plan(const char *datadir, const char *copy_dir,
     return ok;
 }
 
-/* Seed a fresh datadir with the requested form, fork the release into a
- * copy, and read that copy's app.share-copy plan. */
+static bool afd_form_build_line(const struct asf_door *run, const char *expected,
+                                bool committed)
+{
+    const char *plan = strstr(run->text, "\n  build: ");
+    const char *done = strstr(run->text, "\ndone: z23 app ");
+    size_t len = strlen(expected);
+    if (run->rc != 0 || !plan || strncmp(plan, expected, len) != 0)
+        return false;
+    const char *second = strstr(plan + 1, "\n  build: ");
+    if (!committed)
+        return !done && !second;
+    return done && second && plan < done && done < second &&
+        strncmp(second, expected, len) == 0 && !strstr(second + 1, "\n  build: ");
+}
+
+static bool afd_form_front_doors(const struct afd_world *w, const char *home,
+                                 const char *datadir, const char *copy_dir,
+                                 const char *expected)
+{
+    struct asf_door run;
+    char path[AFD_PATH];
+    const char *copy_name = strrchr(copy_dir, '/') + 1;
+    int n = snprintf(path, sizeof(path), "%s/%s.z23share", home, copy_name);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return false;
+    afd_door(home, datadir, "share", copy_name, ZCL_CLI_CONFIRM_YES, &run);
+    if (!afd_form_build_line(&run, expected, true)) {
+        printf("  [share expected %s%s]\n", expected, run.text);
+        return false;
+    }
+    afd_door(w->b_home, w->b_datadir, "receive", path,
+             ZCL_CLI_CONFIRM_PLAN_ONLY, &run);
+    if (afd_form_build_line(&run, expected, false))
+        return true;
+    printf("  [receive expected %s%s]\n", expected, run.text);
+    return false;
+}
+
+/* Check the leaf plan and both front doors using the same copy and share. */
 static bool afd_share_form_plan(const struct afd_world *w, const char *leaf,
                                 bool makefile, bool programs,
-                                const char *mode)
+                                const char *mode, const char *expected)
 {
     char src[AFD_PATH], home[AFD_PATH], datadir[AFD_PATH], copies[AFD_PATH];
     char copy_dir[AFD_PATH], key[AFD_PATH], output[AFD_PATH], release_hex[65];
+    char cwd[AFD_PATH];
     char *old_home = NULL;
+    if (!getcwd(cwd, sizeof(cwd))) return false;
     bool captured = afd_route_env_capture("HOME", &old_home);
     bool ok = captured;
     (void)snprintf(home, sizeof(home), "%s/%s-home", w->root, leaf);
@@ -2348,7 +2387,9 @@ static bool afd_share_form_plan(const struct afd_world *w, const char *leaf,
         afd_form_seed(datadir, src, key, release_hex) &&
         setenv("HOME", home, 1) == 0 &&
         afd_form_fork(release_hex, datadir, copy_dir) &&
-        afd_form_share_plan(datadir, copy_dir, output, mode);
+        afd_form_share_plan(datadir, copy_dir, output, mode) &&
+        afd_form_front_doors(w, home, datadir, copy_dir, expected);
+    if (chdir(cwd) != 0) ok = false;
     if (captured && !afd_route_env_restore("HOME", old_home)) ok = false;
     free(old_home);
     return ok;
@@ -2359,10 +2400,13 @@ static bool afd_share_form_plan(const struct afd_world *w, const char *leaf,
 static int afd_share_form_modes(struct afd_world *w)
 {
     int failures = 0;
-    TEST("app.share-copy: the plan names the copy's build form honestly") {
-        ASSERT(afd_share_form_plan(w, "form-make", true, false, "makefile"));
-        ASSERT(afd_share_form_plan(w, "form-recipe", false, true, "recipe"));
-        ASSERT(afd_share_form_plan(w, "form-none", false, false, "none"));
+    TEST("app share and app receive show the build form and its portability") {
+        ASSERT(afd_share_form_plan(w, "form-make", true, false, "makefile",
+                                   "\n  build: makefile (host-dependent)\n"));
+        ASSERT(afd_share_form_plan(w, "form-recipe", false, true, "recipe",
+                                   "\n  build: recipe (cross-device portable)\n"));
+        ASSERT(afd_share_form_plan(w, "form-none", false, false, "none",
+                                   "\n  build: none (source-only)\n"));
         PASS();
     } _test_next:;
     return failures;

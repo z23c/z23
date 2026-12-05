@@ -314,7 +314,9 @@ static int fd_refused(struct fd_run *r)
 
 static void fd_print_build(struct fd_run *r)
 {
-    if (strcmp(r->door->verb, "publish") && strcmp(r->door->verb, "get"))
+    const char *verb = r->door->verb;
+    if (strcmp(verb, "publish") && strcmp(verb, "get") &&
+        strcmp(verb, "share") && strcmp(verb, "receive"))
         return;
     const char *mode = fd_str(r, "build_mode");
     if (!mode) return;
