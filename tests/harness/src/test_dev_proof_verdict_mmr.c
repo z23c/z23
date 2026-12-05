@@ -609,6 +609,253 @@ _test_next:;
     return failures;
 }
 
+static bool vm_admit_fixture(struct vm_rig *r, const char *tag,
+                             uint8_t pubkey[32], uint8_t head_root[32],
+                             uint8_t second_root[32])
+{
+    uint8_t roots[2][32];
+    struct zcl_dev_vmmr_chain chain;
+    const char *w = NULL;
+    char why[96];
+    bool present = false;
+    if (!vm_rig_open(r, tag) ||
+        !vm_leaf(r->pair, 41, "test_vm_admit_a", ZCL_DEV_VERDICT_LEAF_PASS,
+                 10, roots[0]) ||
+        !vm_leaf(r->pair, 42, "test_vm_admit_b", ZCL_DEV_VERDICT_LEAF_PASS,
+                 11, roots[1]) ||
+        !vm_copy(r->pair, r->objects, roots[0]) ||
+        !vm_copy(r->pair, r->objects, roots[1]) ||
+        !zcl_dev_vmmr_append(r->mmr, (const uint8_t (*)[32])roots, 2, 1000,
+                             &chain, why, sizeof(why)) ||
+        !zcl_dev_proof_signer_public(pubkey, &present, &w) || !present)
+        return false;
+    memcpy(head_root, chain.head_root, 32);
+    memcpy(second_root, roots[1], 32);
+    zcl_dev_vmmr_release(&chain);
+    return true;
+}
+
+static bool vm_admit_outputs_cleared(uint32_t index, const uint8_t root[32])
+{
+    uint8_t zero[32] = {0};
+    return index == 0 && memcmp(root, zero, 32) == 0;
+}
+
+#if !defined(_WIN32)
+static bool vm_flip_byte(const char *path, long offset)
+{
+    FILE *f = fopen(path, "r+b");
+    int byte;
+    bool ok;
+    if (!f) return false;
+    ok = fseek(f, offset, SEEK_SET) == 0 && (byte = fgetc(f)) != EOF &&
+         fseek(f, offset, SEEK_SET) == 0 && fputc(byte ^ 1, f) != EOF;
+    return fclose(f) == 0 && ok;
+}
+
+static bool vm_object_path(char *out, size_t cap, const struct vm_rig *r,
+                           const uint8_t root[32])
+{
+    char hex[65];
+    zcl_hex_encode(root, 32, hex);
+    int n = snprintf(out, cap, "%s/objects/.zvcs/objects/%c%c/%s", r->mmr,
+                     hex[0], hex[1], hex + 2);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static int vm_admit_pass_checks(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: signed PASS admission verifies exact closure and head") {
+        uint8_t pub[32], wrong_pub[32], head[32], root[32], key[32], zero[32] = {0};
+        uint8_t out_root[32];
+        uint32_t index;
+        char why[96];
+        ASSERT(vm_admit_fixture(&r, "admit_hit", pub, head, root));
+        vm_key(key, 42);
+        index = 99;
+        memset(out_root, 0xa5, 32);
+        ASSERT(zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                       &index, out_root, why, sizeof(why)));
+        ASSERT(index == 1 && memcmp(out_root, head, 32) == 0 && why[0] == 0);
+        memcpy(wrong_pub, pub, 32);
+        wrong_pub[0] ^= 1;
+        index = 99;
+        memset(out_root, 0xa5, 32);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, wrong_pub, head,
+                                        "test_vm_admit_b", key, &index,
+                                        out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_history_invalid");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, zero, head, "test_vm_admit_b",
+                                        key, &index, out_root, why,
+                                        sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_zero_pubkey");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, zero, "test_vm_admit_b",
+                                        key, &index, out_root, why,
+                                        sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_zero_head_root");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", zero,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_zero_closure");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        key[0] ^= 1;
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_closure_missing");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_missing",
+                                        key, &index, out_root, why,
+                                        sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_group_missing");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_admit_tamper_checks(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: admission refuses leaf, head and truncation tampering") {
+        uint8_t pub[32], head[32], root[32], key[32], out_root[32];
+        uint32_t index = 99;
+        char why[96], path[PATH_MAX];
+        ASSERT(vm_admit_fixture(&r, "admit_tamper", pub, head, root));
+        vm_key(key, 42);
+        ASSERT(vm_object_path(path, sizeof(path), &r, root));
+        ASSERT(chmod(path, 0600) == 0);
+        ASSERT(vm_flip_byte(path, 200));
+        memset(out_root, 0xa5, 32);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_leaf_invalid");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(vm_flip_byte(path, 200));
+        ASSERT(snprintf(path, sizeof(path), "%s/chain.log", r.mmr) > 0);
+        ASSERT(vm_flip_byte(path, 1 + 1167));
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_history_invalid");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(vm_flip_byte(path, 1 + 1167));
+        ASSERT(truncate(path, 20) == 0);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_history_invalid");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_admit_rollback_checks(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: admission refuses rollback of a complete checkpoint") {
+        uint8_t roots[2][32], pub[32], head[32], key[32], out_root[32];
+        struct zcl_dev_vmmr_chain chain;
+        struct stat st;
+        const char *w = NULL;
+        uint32_t index = 99;
+        char why[96], path[PATH_MAX];
+        bool present = false;
+        ASSERT(vm_rig_open(&r, "admit_rollback"));
+        ASSERT(vm_leaf(r.pair, 51, "test_vm_admit_a", ZCL_DEV_VERDICT_LEAF_PASS,
+                       10, roots[0]));
+        ASSERT(vm_leaf(r.pair, 52, "test_vm_admit_b", ZCL_DEV_VERDICT_LEAF_PASS,
+                       11, roots[1]));
+        ASSERT(vm_copy(r.pair, r.objects, roots[0]) &&
+               vm_copy(r.pair, r.objects, roots[1]));
+        ASSERT(zcl_dev_vmmr_append(r.mmr, (const uint8_t (*)[32])roots, 1, 1000,
+                                   NULL, why, sizeof(why)));
+        ASSERT(snprintf(path, sizeof(path), "%s/chain.log", r.mmr) > 0 &&
+               stat(path, &st) == 0);
+        ASSERT(zcl_dev_vmmr_append(r.mmr, (const uint8_t (*)[32])(roots + 1), 1,
+                                   1001, &chain, why, sizeof(why)));
+        memcpy(head, chain.head_root, 32);
+        zcl_dev_vmmr_release(&chain);
+        ASSERT(zcl_dev_proof_signer_public(pub, &present, &w) && present);
+        ASSERT(truncate(path, st.st_size) == 0);
+        vm_key(key, 52);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_head_root");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_admit_full_scan_checks(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: a matching PASS does not hide a later damaged leaf") {
+        uint8_t pub[32], head[32], root[32], key[32], out_root[32];
+        uint32_t index = 99;
+        char why[96], path[PATH_MAX];
+        ASSERT(vm_admit_fixture(&r, "admit_full_scan", pub, head, root));
+        vm_key(key, 41);
+        ASSERT(vm_object_path(path, sizeof(path), &r, root));
+        ASSERT(vm_flip_byte(path, 200));
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_a", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_leaf_invalid");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(vm_flip_byte(path, 200) && unlink(path) == 0);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_a", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_leaf_unreadable");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_admit_symlink_checks(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: admission refuses symlinks to intact leaf and objects") {
+        uint8_t pub[32], head[32], root[32], key[32], out_root[32];
+        uint32_t index = 99;
+        char why[96], path[PATH_MAX], target[PATH_MAX];
+        ASSERT(vm_admit_fixture(&r, "admit_symlink", pub, head, root));
+        vm_key(key, 42);
+        ASSERT(vm_object_path(path, sizeof(path), &r, root));
+        ASSERT(snprintf(target, sizeof(target), "%s.valid", path) > 0 &&
+               rename(path, target) == 0 &&
+               symlink(strrchr(target, '/') + 1, path) == 0);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_leaf_unreadable");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(unlink(path) == 0 && rename(target, path) == 0);
+        ASSERT(snprintf(target, sizeof(target), "%s.valid", r.objects) > 0 &&
+               rename(r.objects, target) == 0 &&
+               symlink("objects.valid", r.objects) == 0);
+        ASSERT(!zcl_dev_vmmr_admit_pass(r.mmr, pub, head, "test_vm_admit_b", key,
+                                        &index, out_root, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_admit_objects");
+        ASSERT(vm_admit_outputs_cleared(index, out_root));
+        ASSERT(unlink(r.objects) == 0 && rename(target, r.objects) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif
+
 static int vm_producer_check(void)
 {
     int failures = 0;
@@ -700,6 +947,13 @@ int test_dev_proof_verdict_mmr(void)
     failures += vm_divergence_check();
     failures += vm_sample_check();
     failures += vm_closure_checks();
+#if !defined(_WIN32)
+    failures += vm_admit_pass_checks();
+    failures += vm_admit_tamper_checks();
+    failures += vm_admit_rollback_checks();
+    failures += vm_admit_full_scan_checks();
+    failures += vm_admit_symlink_checks();
+#endif
     failures += vm_producer_check();
     if (vm_keydir[0]) (void)test_rm_rf_recursive(vm_keydir);
     return failures;

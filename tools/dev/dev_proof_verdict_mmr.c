@@ -17,11 +17,16 @@
 
 #include <limits.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 #define VM_WIRE VCS_ZCODE_OBSERVATION_MMR_WIRE_BYTES
 #define VM_BATCH VCS_ZCODE_OBSERVATION_MMR_BATCH_MAX
@@ -45,38 +50,121 @@ const char *zcl_dev_vmmr_dir(void)
     return s && s[0] == '/' && strlen(s) < PATH_MAX - 64 ? s : NULL;
 }
 
-static bool vm_path(const char *dir, const char *leaf, char *out, size_t cap)
+static bool vm_equal(const uint8_t *a, const uint8_t *b, size_t len)
 {
-    return dir && dir[0] && snprintf(out, cap, "%s/%s", dir, leaf) < (int)cap;
+    volatile uint8_t different = 0;
+    for (size_t i = 0; i < len; i++) different |= a[i] ^ b[i];
+    return different == 0;
 }
 
-/* The whole file, bounded. *present is false for an absent file. */
-static bool vm_read_file(const char *path, uint8_t **bytes, size_t *len,
-                         bool *present)
+static bool vm_nonzero(const uint8_t *bytes, size_t len)
 {
-    FILE *f = fopen(path, "rb");
-    long size;
-    uint8_t *buf;
+    volatile uint8_t any = 0;
+    for (size_t i = 0; i < len; i++) any |= bytes[i];
+    return any != 0;
+}
+
+static bool vm_path(const char *dir, const char *leaf, char *out, size_t cap)
+{
+    int n;
+    if (!dir || !dir[0]) return false;
+    n = snprintf(out, cap, "%s/%s", dir, leaf);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool vm_read_exact(int fd, uint8_t *buf, size_t size)
+{
+    size_t off = 0;
+    while (off < size) {
+        ssize_t got = read(fd, buf + off, size - off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        off += (size_t)got;
+    }
+    for (;;) {
+        uint8_t extra;
+        ssize_t got = read(fd, &extra, 1);
+        if (got < 0 && errno == EINTR) continue;
+        return got == 0;
+    }
+}
+
+/* The whole regular file, bounded. *present is false only for ENOENT. */
+static bool vm_read_file(const char *path, size_t limit, uint8_t **bytes,
+                         size_t *len, bool *present)
+{
+    struct stat st;
+    uint8_t *buf = NULL;
+    size_t size;
+    bool ok = false;
+    int fd;
     *bytes = NULL;
     *len = 0;
-    *present = f != NULL;
-    if (!f) return errno == ENOENT;
-    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0 ||
-        (unsigned long)size > VM_FILE_MAX || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return false;
+    *present = false;
+    fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_BINARY);
+    if (fd < 0) {
+        *present = errno != ENOENT;
+        return errno == ENOENT;
     }
-    buf = zcl_malloc((size_t)size + 1, "vmmr_chain_read");
-    if (!buf || fread(buf, 1, (size_t)size, f) != (size_t)size) {
-        free(buf);
-        fclose(f);
-        return false;
-    }
-    fclose(f);
+    *present = true;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uintmax_t)st.st_size > limit) goto done;
+    size = (size_t)st.st_size;
+    buf = zcl_malloc(size + 1, "vmmr_file_read");
+    if (!buf || !vm_read_exact(fd, buf, size)) goto done;
     *bytes = buf;
-    *len = (size_t)size;
-    return true;
+    *len = size;
+    buf = NULL;
+    ok = true;
+done:
+    free(buf);
+    if (close(fd) != 0) {
+        free(*bytes);
+        *bytes = NULL;
+        *len = 0;
+        return false;
+    }
+    return ok;
 }
+
+#if !defined(_WIN32)
+static bool vm_read_file_at(int parent_fd, const char *name, size_t limit,
+                            uint8_t **bytes, size_t *len, bool *present)
+{
+    struct stat st;
+    uint8_t *buf = NULL;
+    size_t size;
+    bool ok = false;
+    int fd;
+    *bytes = NULL;
+    *len = 0;
+    *present = false;
+    fd = openat(parent_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        *present = errno != ENOENT;
+        return errno == ENOENT;
+    }
+    *present = true;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uintmax_t)st.st_size > limit) goto done;
+    size = (size_t)st.st_size;
+    buf = zcl_malloc(size + 1, "vmmr_file_read_at");
+    if (!buf || !vm_read_exact(fd, buf, size)) goto done;
+    *bytes = buf;
+    *len = size;
+    buf = NULL;
+    ok = true;
+done:
+    free(buf);
+    if (close(fd) != 0) {
+        free(*bytes);
+        *bytes = NULL;
+        *len = 0;
+        return false;
+    }
+    return ok;
+}
+#endif
 
 void zcl_dev_vmmr_release(struct zcl_dev_vmmr_chain *chain)
 {
@@ -124,8 +212,9 @@ static size_t vm_record_step(const uint8_t *p, size_t remain,
     return need;
 }
 
-bool zcl_dev_vmmr_load(const char *dir, struct zcl_dev_vmmr_chain *out,
-                       char *why, size_t why_len)
+static bool vm_load_key(const char *dir, const uint8_t expected_pubkey[32],
+                        struct zcl_dev_vmmr_chain *out, char *why,
+                        size_t why_len)
 {
     char path[PATH_MAX];
     uint8_t *bytes = NULL, *roots = NULL, issuer[32];
@@ -136,13 +225,15 @@ bool zcl_dev_vmmr_load(const char *dir, struct zcl_dev_vmmr_chain *out,
     memset(out, 0, sizeof(*out));
     if (!vm_path(dir, "chain.log", path, sizeof(path)))
         return vm_fail(why, why_len, "verdict_mmr_path");
-    if (!vm_read_file(path, &bytes, &len, &present))
+    if (!vm_read_file(path, VM_FILE_MAX, &bytes, &len, &present))
         return vm_fail(why, why_len, "verdict_mmr_unreadable");
     if (!present || len == 0) {
         free(bytes);
         return true;
     }
-    if (!vm_issuer(issuer)) {
+    if (expected_pubkey)
+        memcpy(issuer, expected_pubkey, 32);
+    else if (!vm_issuer(issuer)) {
         free(bytes);
         return vm_fail(why, why_len, "verdict_mmr_no_signer");
     }
@@ -163,6 +254,50 @@ bool zcl_dev_vmmr_load(const char *dir, struct zcl_dev_vmmr_chain *out,
     }
     *out = chain;
     return true;
+}
+
+#if !defined(_WIN32)
+static bool vm_load_key_at(int dir_fd, const uint8_t expected_pubkey[32],
+                           struct zcl_dev_vmmr_chain *out, char *why,
+                           size_t why_len)
+{
+    uint8_t *bytes = NULL, *roots = NULL;
+    size_t len = 0, off = 0, used;
+    bool present = false;
+    struct zcl_dev_vmmr_chain chain = {0};
+    memset(out, 0, sizeof(*out));
+    if (!vm_read_file_at(dir_fd, "chain.log", VM_FILE_MAX, &bytes, &len,
+                         &present))
+        return vm_fail(why, why_len, "verdict_mmr_unreadable");
+    if (!present || len == 0) {
+        free(bytes);
+        return true;
+    }
+    while (off < len) {
+        used = vm_record_step(bytes + off, len - off, expected_pubkey, &chain,
+                              &roots);
+        if (used == 0) {
+            free(bytes);
+            free(roots);
+            return vm_fail(why, why_len, "verdict_mmr_history_invalid");
+        }
+        off += used;
+    }
+    free(bytes);
+    chain.roots = roots;
+    if (!vcs_zcode_observation_mmr_root(&chain.head, chain.head_root)) {
+        free(roots);
+        return vm_fail(why, why_len, "verdict_mmr_history_invalid");
+    }
+    *out = chain;
+    return true;
+}
+#endif
+
+bool zcl_dev_vmmr_load(const char *dir, struct zcl_dev_vmmr_chain *out,
+                       char *why, size_t why_len)
+{
+    return vm_load_key(dir, NULL, out, why, why_len);
 }
 
 struct vm_extend {
@@ -224,9 +359,23 @@ static uint8_t *vm_build_records(const struct zcl_dev_vmmr_chain *chain,
 static bool vm_write_records(const char *path, const uint8_t *records,
                              size_t len)
 {
-    FILE *f = fopen(path, "ab");
-    bool ok = f && fwrite(records, 1, len, f) == len && fflush(f) == 0;
-    if (f && fclose(f) != 0) ok = false;
+    struct stat st;
+    size_t off = 0;
+    bool ok = true;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW |
+                        O_NONBLOCK | O_CLOEXEC | O_BINARY, 0600);
+    if (fd < 0) return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) ok = false;
+    while (ok && off < len) {
+        ssize_t put = write(fd, records + off, len - off);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) {
+            ok = false;
+            break;
+        }
+        off += (size_t)put;
+    }
+    if (close(fd) != 0) ok = false;
     return ok;
 }
 
@@ -315,6 +464,64 @@ static bool vm_parse_line(const char *line, size_t n, struct vm_line *out)
            zcl_hex_decode_lower(root, out->root, 32);
 }
 
+static bool vm_object_read(const char *store, const uint8_t root[32],
+                           uint8_t **raw, size_t *len)
+{
+    char hex[65], suffix[80], path[PATH_MAX];
+    bool present = false;
+    int n;
+    zcl_hex_encode(root, 32, hex);
+    n = snprintf(suffix, sizeof(suffix), ".zvcs/objects/%c%c/%s", hex[0],
+                 hex[1], hex + 2);
+    bool ok = n >= 0 && (size_t)n < sizeof(suffix) &&
+              vm_path(store, suffix, path, sizeof(path)) &&
+              vm_read_file(path, ZCL_DEV_VERDICT_LEAF_WIRE_BYTES, raw, len,
+                           &present) &&
+              present && *len == ZCL_DEV_VERDICT_LEAF_WIRE_BYTES;
+    if (!ok) {
+        free(*raw);
+        *raw = NULL;
+        *len = 0;
+    }
+    return ok;
+}
+
+#if !defined(_WIN32)
+static bool vm_object_read_at(int objects_fd, const uint8_t root[32],
+                              uint8_t **raw, size_t *len)
+{
+    char hex[65], prefix[3];
+    bool present = false, ok = false;
+    int zvcs_fd = -1, objects_dir_fd = -1, prefix_fd = -1;
+    zcl_hex_encode(root, 32, hex);
+    prefix[0] = hex[0];
+    prefix[1] = hex[1];
+    prefix[2] = '\0';
+    zvcs_fd = openat(objects_fd, ".zvcs",
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (zvcs_fd < 0) goto done;
+    objects_dir_fd = openat(zvcs_fd, "objects",
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (objects_dir_fd < 0) goto done;
+    prefix_fd = openat(objects_dir_fd, prefix,
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (prefix_fd < 0) goto done;
+    ok = vm_read_file_at(prefix_fd, hex + 2, ZCL_DEV_VERDICT_LEAF_WIRE_BYTES,
+                         raw, len, &present) &&
+         present && *len == ZCL_DEV_VERDICT_LEAF_WIRE_BYTES;
+done:
+    if (prefix_fd >= 0 && close(prefix_fd) != 0) ok = false;
+    if (objects_dir_fd >= 0 && close(objects_dir_fd) != 0) ok = false;
+    if (zvcs_fd >= 0 && close(zvcs_fd) != 0) ok = false;
+    if (!ok) {
+        free(*raw);
+        *raw = NULL;
+        *len = 0;
+    }
+    return ok;
+}
+#endif
+
 /* Re-read the pair store's leaf and re-verify it for exactly this line. */
 static bool vm_leaf_load(const char *store, const struct vm_line *l,
                          uint8_t wire[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES])
@@ -324,13 +531,10 @@ static bool vm_leaf_load(const char *store, const struct vm_line *l,
     struct zcl_dev_verdict_leaf_v1 leaf;
     char why[80];
     bool ok;
-    if (vcs_object_load_raw_bounded(store, l->root,
-                                    ZCL_DEV_VERDICT_LEAF_WIRE_BYTES, &raw,
-                                    &len) != 0)
-        return false;
+    if (!vm_object_read(store, l->root, &raw, &len)) return false;
     ok = zcl_dev_verdict_leaf_parse(raw, len, &leaf, why, sizeof(why)) &&
          zcl_dev_verdict_leaf_root(&leaf, derived, why, sizeof(why)) &&
-         memcmp(derived, l->root, 32) == 0 &&
+         vm_equal(derived, l->root, 32) &&
          leaf.verdict == ZCL_DEV_VERDICT_LEAF_PASS &&
          zcl_dev_verdict_leaf_verify(&leaf, l->key, l->group, why,
                                      sizeof(why));
@@ -344,9 +548,9 @@ static bool vm_root_known(const struct zcl_dev_vmmr_chain *c,
                           const uint8_t root[32])
 {
     for (size_t i = 0; i < c->leaf_count; i++)
-        if (memcmp(c->roots + i * 32u, root, 32) == 0) return true;
+        if (vm_equal(c->roots + i * 32u, root, 32)) return true;
     for (size_t i = 0; i < n; i++)
-        if (memcmp(batch + i * 32u, root, 32) == 0) return true;
+        if (vm_equal(batch + i * 32u, root, 32)) return true;
     return false;
 }
 
@@ -482,13 +686,10 @@ static bool vm_entry_load(const char *objects, const uint8_t root[32],
     size_t len = 0;
     char why[80];
     bool ok;
-    if (vcs_object_load_raw_bounded(objects, root,
-                                    ZCL_DEV_VERDICT_LEAF_WIRE_BYTES, &raw,
-                                    &len) != 0)
-        return false;
+    if (!vm_object_read(objects, root, &raw, &len)) return false;
     ok = zcl_dev_verdict_leaf_parse(raw, len, &e->leaf, why, sizeof(why)) &&
          zcl_dev_verdict_leaf_root(&e->leaf, derived, why, sizeof(why)) &&
-         memcmp(derived, root, 32) == 0;
+         vm_equal(derived, root, 32);
     free(raw);
     if (!ok) return false;
     memcpy(e->root, root, 32);
@@ -554,7 +755,7 @@ enum zcl_dev_observation_verdict zcl_dev_vmmr_admit(
     roots = zcl_malloc((ix->count ? ix->count : 1u) * 32u, "vmmr_admit_roots");
     if (!roots) return ZCL_DEV_OBSERVATION_MISSING;
     for (size_t i = 0; i < ix->count; i++)
-        if (memcmp(ix->entries[i].leaf.key, key, 32) == 0)
+        if (vm_equal(ix->entries[i].leaf.key, key, 32))
             memcpy(roots[n++], ix->entries[i].root, 32);
     if (n == 0) {
         free(roots);
@@ -571,6 +772,143 @@ enum zcl_dev_observation_verdict zcl_dev_vmmr_admit(
         return ZCL_DEV_OBSERVATION_MISSING;
     }
     return v;
+}
+
+#if !defined(_WIN32)
+static bool vm_admit_scan(const struct zcl_dev_vmmr_chain *chain,
+                          int objects_fd, const char *group,
+                          const uint8_t closure[32], uint32_t *leaf_index,
+                          char *why, size_t why_len)
+{
+    bool group_seen = false, matched = false;
+    size_t group_len = strlen(group);
+    for (uint32_t i = 0; i < chain->leaf_count; i++) {
+        const uint8_t *root = chain->roots + (size_t)i * 32u;
+        struct zcl_dev_verdict_leaf_v1 leaf;
+        uint8_t *raw = NULL, derived[32];
+        size_t len = 0;
+        char token[80];
+        bool group_match;
+        if (!vm_object_read_at(objects_fd, root, &raw, &len))
+            return vm_fail(why, why_len, "verdict_mmr_admit_leaf_unreadable");
+        bool valid = zcl_dev_verdict_leaf_parse(raw, len, &leaf, token,
+                                                sizeof(token)) &&
+                     zcl_dev_verdict_leaf_root(&leaf, derived, token,
+                                               sizeof(token)) &&
+                     vm_equal(derived, root, 32);
+        free(raw);
+        if (!valid)
+            return vm_fail(why, why_len, "verdict_mmr_admit_leaf_invalid");
+        if (!zcl_dev_verdict_leaf_verify(&leaf, leaf.key, leaf.group, token,
+                                         sizeof(token)))
+            return vm_fail(why, why_len, "verdict_mmr_admit_leaf_signature");
+        group_match = leaf.group_len == group_len &&
+                      memcmp(leaf.group, group, group_len) == 0;
+        group_seen |= group_match;
+        if (!group_match || !vm_equal(leaf.key, closure, 32)) continue;
+        if (leaf.verdict != ZCL_DEV_VERDICT_LEAF_PASS)
+            return vm_fail(why, why_len, "verdict_mmr_admit_not_pass");
+        if (!matched) *leaf_index = i;
+        matched = true;
+    }
+    if (matched) return true;
+    return vm_fail(why, why_len, group_seen ? "verdict_mmr_admit_closure_missing"
+                                            : "verdict_mmr_admit_group_missing");
+}
+
+static const char *vm_admit_invalid(const char *dir,
+                                    const uint8_t expected_pubkey[32],
+                                    const uint8_t expected_head_root[32],
+                                    const char *group_name,
+                                    const uint8_t closure_sha3[32],
+                                    const uint32_t *out_leaf_index,
+                                    const uint8_t out_head_root[32])
+{
+    if (!dir || !expected_pubkey || !expected_head_root || !group_name ||
+        !group_name[0] || !closure_sha3 || !out_leaf_index || !out_head_root ||
+        strlen(group_name) >= ZCL_DEV_VERDICT_LEAF_GROUP_BYTES)
+        return "verdict_mmr_admit_arguments";
+    if (!vm_nonzero(expected_pubkey, 32))
+        return "verdict_mmr_admit_zero_pubkey";
+    if (!vm_nonzero(expected_head_root, 32))
+        return "verdict_mmr_admit_zero_head_root";
+    if (!vm_nonzero(closure_sha3, 32))
+        return "verdict_mmr_admit_zero_closure";
+    return NULL;
+}
+
+static bool vm_admit_refuse(uint32_t *index, uint8_t root[32], char *why,
+                            size_t why_cap)
+{
+    *index = 0;
+    memset(root, 0, 32);
+    if (why && why_cap && !why[0])
+        return vm_fail(why, why_cap, "verdict_mmr_admit_path");
+    return false;
+}
+
+#endif
+
+bool zcl_dev_vmmr_admit_pass(const char *dir,
+                             const uint8_t expected_pubkey[32],
+                             const uint8_t expected_head_root[32],
+                             const char *group_name,
+                             const uint8_t closure_sha3[32],
+                             uint32_t *out_leaf_index,
+                             uint8_t out_head_root[32], char *why,
+                             size_t why_cap)
+{
+    if (out_leaf_index) *out_leaf_index = 0;
+    if (out_head_root) memset(out_head_root, 0, 32);
+#if !defined(_WIN32)
+    struct zcl_dev_vmmr_chain chain;
+    const char *invalid;
+    int dir_fd, objects_fd;
+    bool ok;
+    if (why && why_cap) why[0] = '\0';
+    invalid = vm_admit_invalid(dir, expected_pubkey, expected_head_root,
+                               group_name, closure_sha3, out_leaf_index,
+                               out_head_root);
+    if (invalid) return vm_fail(why, why_cap, invalid);
+    dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) return vm_fail(why, why_cap, "verdict_mmr_admit_dir");
+    if (!vm_load_key_at(dir_fd, expected_pubkey, &chain, why, why_cap)) {
+        (void)close(dir_fd);
+        return false;
+    }
+    if (chain.records == 0 || chain.leaf_count == 0) {
+        (void)close(dir_fd);
+        zcl_dev_vmmr_release(&chain);
+        return vm_fail(why, why_cap, "verdict_mmr_admit_store_empty");
+    }
+    if (!vm_equal(chain.head_root, expected_head_root, 32)) {
+        (void)close(dir_fd);
+        zcl_dev_vmmr_release(&chain);
+        return vm_fail(why, why_cap, "verdict_mmr_admit_head_root");
+    }
+    objects_fd = openat(dir_fd, "objects", O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                           O_CLOEXEC);
+    (void)close(dir_fd);
+    if (objects_fd < 0) {
+        zcl_dev_vmmr_release(&chain);
+        return vm_fail(why, why_cap, "verdict_mmr_admit_objects");
+    }
+    ok = vm_admit_scan(&chain, objects_fd, group_name, closure_sha3,
+                       out_leaf_index, why, why_cap);
+    if (close(objects_fd) != 0) ok = false;
+    zcl_dev_vmmr_release(&chain);
+    if (!ok)
+        return vm_admit_refuse(out_leaf_index, out_head_root, why, why_cap);
+    memcpy(out_head_root, expected_head_root, 32);
+    return true;
+#else
+    (void)dir;
+    (void)expected_pubkey;
+    (void)expected_head_root;
+    (void)group_name;
+    (void)closure_sha3;
+    return vm_fail(why, why_cap, "vmmr_admit_unsupported_win32");
+#endif
 }
 
 /* ── Sampling and divergence ────────────────────────────────────────────── */

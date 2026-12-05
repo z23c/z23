@@ -115,6 +115,19 @@ struct zcl_dev_vmmr_index *zcl_dev_vmmr_index_open(
     char *why, size_t why_len);
 void zcl_dev_vmmr_index_close(struct zcl_dev_vmmr_index *index);
 
+/* Verify the signed MMR history under expected_pubkey, pin its head to
+ * expected_head_root, rehash and verify every leaf, and admit only an exact
+ * signed PASS group/closure pair. Outputs stay zero and `why` names the refusal
+ * on every failure. */
+bool zcl_dev_vmmr_admit_pass(const char *dir,
+                             const uint8_t expected_pubkey[32],
+                             const uint8_t expected_head_root[32],
+                             const char *group_name,
+                             const uint8_t closure_sha3[32],
+                             uint32_t *out_leaf_index,
+                             uint8_t out_head_root[32], char *why,
+                             size_t why_cap);
+
 /* Audit-only: conflicts and FAIL remain diagnostic, but PASS always returns
  * MISSING/unqualified because local history has no independent rollback
  * anchor. No test may be skipped on this result. */
