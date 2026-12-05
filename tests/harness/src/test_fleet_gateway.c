@@ -981,6 +981,10 @@ static int gw_t_handshake(void)
         ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 0), "maxItems")), 16);
         ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 1), "maxLength")), 16384);
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "required_arch"), "type")), "string");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "require_gpu"), "type")), "boolean");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "min_vram_mb"), "type")), "integer");
+        ASSERT_EQ(json_get_int(json_get(json_get(place_properties, "min_vram_mb"), "minimum")), 0);
+        ASSERT_EQ(json_get_int(json_get(json_get(place_properties, "min_vram_mb"), "maximum")), 1048576);
         ASSERT(json_get(place_properties, "operation") == NULL);
         ASSERT(json_get(place_properties, "peer") == NULL);
         ASSERT(json_get(place_properties, "peer_binary") == NULL);
@@ -3113,6 +3117,18 @@ _test_next:;
     "\"[{\\\"peer\\\":\\\"" peer_ "\\\",\\\"reachable\\\":true," \
     "\\\"spare_cores_centi\\\":300,\\\"jobs_queued\\\":0,\\\"rtt_ms\\\":20}]\""
 
+/* GPU-annotated rows matching the landed dev.fleet.job GPU telemetry
+ * contract: a CPU-only row, one small-VRAM GPU row and one large-VRAM
+ * GPU row, each tuple-consistent (gpu_available == gpu_count > 0, no
+ * positive VRAM without GPUs). */
+#define GW_PLACE_GPU_ROWS \
+    "[{\"peer\":\"cpu-only\",\"reachable\":true,\"spare_cores_centi\":1600," \
+    "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vram_mb\":0}," \
+    "{\"peer\":\"gpu8\",\"reachable\":true,\"spare_cores_centi\":1200," \
+    "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":8192}," \
+    "{\"peer\":\"gpu24\",\"reachable\":true,\"spare_cores_centi\":800," \
+    "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576}]"
+
 /* Faster direct samples plus a slower onion one: under the default
  * onion_only policy the onion transport must still be selected. */
 #define GW_ROUTE_SAMPLES \
@@ -3167,6 +3183,40 @@ static bool gw_fake_node_scope_refusal(const char *path, const char *log)
                      "printf '%%s' '{\"ok\":true,\"data\":"
                      "{\"fake\":\"leaf-replied\"}}'\n"
                      "exit 0;;\n"
+                     "esac\n",
+                     log, log, log);
+    if (n <= 0 || (size_t)n >= sizeof(text))
+        return false;
+    if (!gw_write_text(path, text))
+        return false;
+    return chmod(path, 0755) == 0;
+}
+
+/* A fake node that admits the brief-scope probe and answers the place leaf
+ * exactly as the landed dev.fleet.job fails closed: one typed
+ * NO_ELIGIBLE_PEER envelope, mutated false, non-zero exit. The gateway
+ * must relay that typed refusal as the tool result, never as a transport
+ * error. */
+static bool gw_fake_node_no_eligible(const char *path, const char *log)
+{
+    char text[900];
+    int n = snprintf(text, sizeof(text),
+                     "#!/bin/sh\n"
+                     "printf '%%s\\n' \"$*\" >> \"%s\"\n"
+                     "cat >> \"%s\"\n"
+                     "printf '\\n' >> \"%s\"\n"
+                     "case \"$*\" in\n"
+                     "\"fleet steer vitals --input=-\")\n"
+                     "printf '%%s' '{\"ok\":true,\"data\":{\"probe\":true}}'\n"
+                     "exit 0;;\n"
+                     "*)\n"
+                     "printf '%%s' '{\"ok\":false,\"status\":\"failed\","
+                     "\"error\":{\"code\":\"NO_ELIGIBLE_PEER\","
+                     "\"error_code\":\"NO_ELIGIBLE_PEER\","
+                     "\"message\":\"no eligible peer available\","
+                     "\"phase\":\"validate\",\"retryable\":false,"
+                     "\"human_action_required\":false,\"mutated\":false}}'\n"
+                     "exit 1;;\n"
                      "esac\n",
                      log, log, log);
     if (n <= 0 || (size_t)n >= sizeof(text))
@@ -3322,6 +3372,44 @@ static bool gw_route_big_text_refused(const char *bin, const char *fake,
         return false;
     }
     free(body);
+    return gw_fake_log(log) == NULL;
+}
+
+/* Bad fleet_place GPU values and one unknown key, each with valid
+ * candidates: every one must be refused before any fork, with the
+ * gateway's own token, so the fake node's log never appears. False
+ * (with the case named) when one was not. */
+static bool gw_place_bad_gpu_types_refused(const char *bin, const char *fake,
+                                           const char *log, const char *gid)
+{
+    static const char *const bad[] = {
+        "{\"require_gpu\":1,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"require_gpu\":\"true\",\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"require_gpu\":null,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"require_gpu\":true,\"require_gpu\":false,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":-1,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":1048577,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":1.0,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":\"16384\",\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":true,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":null,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"min_vram_mb\":0,\"min_vram_mb\":1,\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+        "{\"gpu_vendor\":\"nvidia\",\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char *body;
+        int st = 0;
+        body = gw_call_via_tool(bin, fake, "fleet_place", bad[i],
+                                330 + (int)i, gid, &st);
+        if (!body || st != 200 || !gw_body_has(body, "\"code\":-32602") ||
+            !gw_body_has(body, "PLACE_ARGUMENT") ||
+            gw_body_has(body, "leaf-replied")) {
+            printf("place bad-gpu case %zu was not refused\n", i);
+            free(body);
+            return false;
+        }
+        free(body);
+    }
     return gw_fake_log(log) == NULL;
 }
 
@@ -3650,6 +3738,150 @@ static int gw_t_readonly_place_route(void)
         ASSERT(strstr(rec, "fleet steer vitals --input=-") != NULL);
         ASSERT(strstr(rec, "dev fleet job") == NULL);
         ASSERT(strstr(rec, "fleet link route") == NULL);
+        free(rec);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+/* The fleet_place GPU constraint pass-through: the schema-declared
+ * require_gpu and min_vram_mb ride the gateway-built leaf input beside
+ * the forced operation:"place" (and are invented for no caller that
+ * omitted them), mistyped values are refused before any fork, and the
+ * leaf's typed NO_ELIGIBLE_PEER is relayed as the tool result. */
+static int gw_t_readonly_place_gpu(void)
+{
+    int failures = 0;
+    TEST("gateway: fleet_place forwards GPU constraints with place forced") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[512];
+        char *body, *rec;
+        const char *leaf;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_gpu");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        snprintf(args, sizeof(args),
+                 "{\"grant\":\"%s\",\"candidates\":[" GW_PLACE_ROW("box-g")
+                 "],\"require_gpu\":true,\"min_vram_mb\":16384}",
+                 gid);
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 292, NULL,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "leaf-replied"));
+        ASSERT(!gw_body_has(body, gid));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        /* The probe, then the leaf on its own CLI path: exactly the same
+         * shape as the non-GPU call, so the constraints add no forks. */
+        ASSERT(gw_fake_log_lines(rec) == 4);
+        ASSERT(strstr(rec, "dev fleet job --input=-") != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"candidates\"") != NULL);
+        ASSERT(strstr(leaf, "\"require_gpu\":true") != NULL);
+        ASSERT(strstr(leaf, "\"min_vram_mb\":16384") != NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        ASSERT(strstr(leaf, gid) == NULL);
+        free(rec);
+        /* The same call without the GPU keys: neither key is invented
+         * for the leaf — omitted stays omitted. */
+        snprintf(args, sizeof(args),
+                 "{\"grant\":\"%s\",\"candidates\":[" GW_PLACE_ROW("box-g")
+                 "]}",
+                 gid);
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 293, NULL,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"candidates\"") != NULL);
+        ASSERT(strstr(leaf, "require_gpu") == NULL);
+        ASSERT(strstr(leaf, "min_vram_mb") == NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        free(rec);
+        PASS();
+    }
+    TEST("gateway: fleet_place refuses bad GPU values before spawn") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64];
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_gpu_refuse");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        /* require_gpu must be one JSON boolean and min_vram_mb one JSON
+         * integer in 0..1048576 — a number, string, bool or null is
+         * never coerced — and a GPU-flavored unknown key is an unknown
+         * key. All are refused before any fork. */
+        ASSERT(gw_place_bad_gpu_types_refused(bin, fake, log, gid));
+        {
+            char *body = gw_call_via_tool(bin, fake, "fleet_place",
+                "{\"gpu_vendor\":\"nvidia\",\"candidates\":[" GW_PLACE_ROW("box-g") "]}",
+                350, gid, &st);
+            ASSERT(body != NULL);
+            ASSERT(gw_body_has(body, "\"code\":-32602"));
+            ASSERT(gw_body_has(body, "PLACE_ARGUMENT_REFUSED"));
+            ASSERT(gw_body_has(body, "refuses key 'gpu_vendor'"));
+            ASSERT(!gw_body_has(body, "leaf-replied"));
+            free(body);
+        }
+        ASSERT(gw_fake_log(log) == NULL);
+        PASS();
+    }
+    TEST("gateway: fleet_place relays the leaf's typed no-eligible refusal") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[512];
+        char *body, *rec;
+        const char *leaf;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_no_eligible");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_no_eligible(fake, log));
+        /* A GPU constraint no row satisfies: the leaf's own typed
+         * NO_ELIGIBLE_PEER (mutated false, non-zero exit) must reach the
+         * caller as isError:true content — never as a transport error. */
+        snprintf(args, sizeof(args),
+                 "{\"require_gpu\":true,\"min_vram_mb\":32768,"
+                 "\"candidates\":" GW_PLACE_GPU_ROWS "}");
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 294, gid,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":true"));
+        ASSERT(gw_body_has(body, "NO_ELIGIBLE_PEER"));
+        ASSERT(gw_body_has(body, "no eligible peer available"));
+        ASSERT(gw_body_has(body, "\\\"mutated\\\":false"));
+        ASSERT(!gw_body_has(body, "\"isError\":false"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        /* The probe admitted the credential first, then the leaf was
+         * forked with the forwarded constraints — the refusal is the
+         * leaf's verdict on a constrained request, not a lost one. */
+        ASSERT(strstr(rec, "fleet steer vitals --input=-") != NULL);
+        ASSERT(strstr(rec, "dev fleet job --input=-") != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"require_gpu\":true") != NULL);
+        ASSERT(strstr(leaf, "\"min_vram_mb\":32768") != NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
         free(rec);
         PASS();
     }
@@ -5648,6 +5880,7 @@ static const struct gw_case g_gw_cases[] = {
     GW_CASE(gw_t_child_status, 2),
     GW_CASE(gw_t_error_next, 2),
     GW_CASE(gw_t_readonly_place_route, 2),
+    GW_CASE(gw_t_readonly_place_gpu, 2),
     GW_CASE(gw_t_auth, 1),
     GW_CASE(gw_t_oauth, 1),
     GW_CASE(gw_t_register_bounds, 0),
@@ -5688,6 +5921,7 @@ static const char *const g_gw_original[] = {
     "gw_t_bound_pressure",
 #endif
     "gw_t_child_status", "gw_t_error_next", "gw_t_readonly_place_route",
+    "gw_t_readonly_place_gpu",
     "gw_t_auth", "gw_t_oauth",
     "gw_t_register_bounds",
     "gw_t_conn_bounds", "gw_t_csrf", "gw_t_life_send_ack",

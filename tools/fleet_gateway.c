@@ -1012,8 +1012,8 @@ static const struct gw_tool gw_tools[] = {
      "List the node's kept and installed app offers through the strictly read-only app.get handler. Requires brief scope. Optional datadir selects an absolute profile path. Selection, receive, install, confirmation and execution keys are refused. The read never sweeps orphans, fetches, copies or runs an app.",
      "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"datadir\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4399,\"description\":\"Optional absolute profile path.\"}}}"},
     {"fleet_place", "place", "Rank PCN placement",
-     "Rank Z23 Personal Compute Network placement candidates and name the machine expected to finish soonest, through the strictly read-only dev.fleet.job place read. Requires brief scope. operation is hard-coded to place by this gateway: operation, peer, peer_binary, cwd, expected_head, task, group, job_id, timeout_s and no_cache are refused before the node is forked. candidates (required) is a JSON array, or JSON text holding one (text that parses to anything else is refused before the fork), of 1..16 machine rows shaped like fleet.vitals.table rows: peer or label, reachable, spare_cores_centi on a reachable routed row, plus optional jobs_running, jobs_queued, mem_avail_mib, rtt_ms, no_route and arch; malformed rows are refused wholesale as INVALID_CANDIDATES. Optional required_arch keeps only rows whose arch matches. The reply ranks every candidate best-first with its integer score or exact exclude_reason, and selected is null with advice when nothing is eligible. The credential is admitted by the node's own brief-scope check first, so a narrow, expired or revoked grant is refused with the node's typed reason; the leaf input carries no grant. Arguments travel as structured JSON over stdin, never through a shell. This read starts nothing and writes no state.",
-     "{\"type\":\"object\",\"required\":[\"candidates\"],\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"candidates\":{\"description\":\"1..16 machine rows shaped like fleet.vitals.table rows; a JSON array or JSON text holding one.\",\"anyOf\":[{\"type\":\"array\",\"minItems\":1,\"maxItems\":16},{\"type\":\"string\",\"minLength\":1,\"maxLength\":16384}]},\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096,\"description\":\"Optional exact row arch to require; rows that disagree are excluded with arch_mismatch.\"}}}"},
+     "Rank Z23 Personal Compute Network placement candidates and name the machine expected to finish soonest, through the strictly read-only dev.fleet.job place read. Requires brief scope. operation is hard-coded to place by this gateway: operation, peer, peer_binary, cwd, expected_head, task, group, job_id, timeout_s and no_cache are refused before the node is forked. candidates (required) is a JSON array, or JSON text holding one (text that parses to anything else is refused before the fork), of 1..16 machine rows shaped like fleet.vitals.table rows: peer or label, reachable, spare_cores_centi on a reachable routed row, plus optional jobs_running, jobs_queued, mem_avail_mib, rtt_ms, no_route and arch; malformed rows are refused wholesale as INVALID_CANDIDATES. Optional required_arch keeps only rows whose arch matches. Optional require_gpu is a boolean that keeps only rows whose gpu_available and gpu_count qualify; optional min_vram_mb is an integer from 0 to 1048576 that keeps only rows with at least that much GPU VRAM. Rows may carry gpu_count, gpu_available and gpu_vram_mb like fleet.vitals.table telemetry; unqualified rows are excluded with no_gpu or insufficient_vram, and a constrained placement with no eligible row fails closed with NO_ELIGIBLE_PEER. The reply ranks every candidate best-first with its integer score or exact exclude_reason, and selected is null with advice when nothing is eligible. The credential is admitted by the node's own brief-scope check first, so a narrow, expired or revoked grant is refused with the node's typed reason; the leaf input carries no grant. Arguments travel as structured JSON over stdin, never through a shell. This read starts nothing and writes no state.",
+     "{\"type\":\"object\",\"required\":[\"candidates\"],\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"candidates\":{\"description\":\"1..16 machine rows shaped like fleet.vitals.table rows; a JSON array or JSON text holding one.\",\"anyOf\":[{\"type\":\"array\",\"minItems\":1,\"maxItems\":16},{\"type\":\"string\",\"minLength\":1,\"maxLength\":16384}]},\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096,\"description\":\"Optional exact row arch to require; rows that disagree are excluded with arch_mismatch.\"},\"require_gpu\":{\"type\":\"boolean\",\"description\":\"Optional; keep only rows whose gpu_available and gpu_count qualify.\"},\"min_vram_mb\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576,\"description\":\"Optional minimum GPU VRAM in MiB; rows with less are excluded with insufficient_vram.\"}}}"},
     {"fleet_link_route", "link-route", "Rank PCN transport route",
      "Evaluate the Z23 Personal Compute Network automatic transport selection for one peer, through the strictly read-only fleet.link.route read. Requires brief scope. Omitted policy stays onion_only, so selection stays on onion even when direct_udp or direct_tcp is faster and onion_only_enforced is true; direct_allowed ranks direct_udp, then direct_tcp, then relay, then onion and fails over when a higher transport is lossy or backing off. scope is intra_fleet (the default) or inter_fleet; paired defaults true; join_in_progress defaults false; now_ms defaults 10000. samples is an array, or JSON text of one, of at most 32 observations with transport, reachable, rtt_us and loss_pct_x100. Unknown keys, duplicate keys, non-object arguments and bad value types are refused before the node is forked (policy and scope one of their two names, the flags booleans, now_ms an exact integer of at least 1, samples an array of objects or JSON text of one); the node answers bad sample-row fields and ranges with its own typed INVALID_INPUT. The credential is admitted by the node's own brief-scope check first; the leaf input carries no grant. The read writes nothing and contacts no peer.",
      "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"policy\":{\"type\":\"string\",\"enum\":[\"onion_only\",\"direct_allowed\"]},\"scope\":{\"type\":\"string\",\"enum\":[\"intra_fleet\",\"inter_fleet\"]},\"paired\":{\"type\":\"boolean\"},\"join_in_progress\":{\"type\":\"boolean\"},\"now_ms\":{\"type\":\"integer\",\"minimum\":1},\"samples\":{\"description\":\"At most 32 transport observations; a JSON array or JSON text holding one.\",\"anyOf\":[{\"type\":\"array\",\"maxItems\":32},{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}]}}}"},
@@ -1657,8 +1657,8 @@ static void gw_forward_call(struct gw_buf *b, const struct json_value *id,
  * NODE itself performs (fleet.steer.vitals before the fork, its typed
  * refusal relayed as the tool result); and a leaf input the gateway
  * BUILT from only the listed keys, each once, each value's type checked,
- * operation hard-coded to place, and the grant never travelling to a
- * leaf that takes none. */
+ * operation hard-coded to place, GPU constraints passed through, and the
+ * grant never travelling to a leaf that takes none. */
 
 enum gw_leaf_verdict {
     GW_LEAF_CLEAN = 0,
@@ -1669,7 +1669,7 @@ enum gw_leaf_verdict {
     GW_LEAF_MISSING
 };
 
-enum { GW_LEAF_KEYS_MAX = 6, GW_LEAF_KEY_CAP = 64, GW_LEAF_TEXT_MAX = 4096 };
+enum { GW_LEAF_KEYS_MAX = 6, GW_LEAF_KEY_CAP = 64, GW_LEAF_TEXT_MAX = 4096, GW_PLACE_VRAM_MAX_MB = 1048576 };
 
 struct gw_leaf_refusal {
     enum gw_leaf_verdict verdict;
@@ -1677,7 +1677,7 @@ struct gw_leaf_refusal {
 };
 
 /* Each leaf's argument keys, stated once for scan, build and dispatch. */
-static const char *const gw_place_keys[] = {"candidates", "required_arch"};
+static const char *const gw_place_keys[] = {"candidates", "required_arch", "require_gpu", "min_vram_mb"};
 static const char *const gw_route_keys[] = {
     "policy", "scope", "paired", "join_in_progress", "now_ms", "samples"
 };
@@ -1755,14 +1755,14 @@ static bool gw_leaf_keys_clean(const struct json_value *args,
     return true;
 }
 
-/* fleet_place: candidates is required — an array, or JSON text that
- * parses to one, checked before any fork; required_arch, when present,
- * is one nonempty string. */
+/* fleet_place, all before any fork: candidates is required — an array
+ * or JSON text parsing to one; required_arch, when present, one nonempty
+ * string; require_gpu one boolean; min_vram_mb one integer 0..GW_PLACE_VRAM_MAX_MB. */
 static bool gw_place_args_clean(const struct json_value *args,
                                 struct gw_leaf_refusal *r)
 {
-    const struct json_value *candidates, *arch;
-    if (!gw_leaf_keys_clean(args, gw_place_keys, 2, r))
+    const struct json_value *candidates, *arch, *v;
+    if (!gw_leaf_keys_clean(args, gw_place_keys, 4, r))
         return false;
     candidates = json_get(args, "candidates");
     if (!candidates) {
@@ -1773,6 +1773,12 @@ static bool gw_place_args_clean(const struct json_value *args,
         return gw_leaf_type_refusal(r);
     arch = json_get(args, "required_arch");
     if (arch && (arch->type != JSON_STR || !json_get_str(arch)[0]))
+        return gw_leaf_type_refusal(r);
+    v = json_get(args, "require_gpu");
+    if (v && v->type != JSON_BOOL)
+        return gw_leaf_type_refusal(r);
+    v = json_get(args, "min_vram_mb");
+    if (v && (v->type != JSON_INT || v->val.i < 0 || v->val.i > GW_PLACE_VRAM_MAX_MB))
         return gw_leaf_type_refusal(r);
     return true;
 }
@@ -1834,12 +1840,12 @@ static void gw_leaf_refusal_words(bool place,
         const char *detail[2];
     } words[] = {
         {GW_LEAF_UNKNOWN_KEY, {"PLACE_ARGUMENT_REFUSED", "LINK_ROUTE_KEY_REFUSED"},
-         {"place takes only candidates and required_arch; operation is hard-coded to place",
+         {"place takes only candidates, required_arch, require_gpu and min_vram_mb; operation is hard-coded to place",
           "fleet.link.route takes only policy, scope, paired, join_in_progress, now_ms and samples"}},
         {GW_LEAF_DUPLICATE_KEY, {"PLACE_ARGUMENT_DUPLICATE", "LINK_ROUTE_ARGUMENT_DUPLICATE"},
          {"state each argument once", "state each argument once"}},
         {GW_LEAF_TYPE, {"PLACE_ARGUMENT_INVALID", "LINK_ROUTE_ARGUMENT_INVALID"},
-         {"candidates must be a JSON array or JSON text holding one, and required_arch one nonempty string",
+         {"candidates must be a JSON array or JSON text holding one, required_arch one nonempty string, require_gpu one boolean, and min_vram_mb an integer from 0 to 1048576",
           "policy and scope one of their two names, paired and join_in_progress booleans, now_ms an exact integer of at least 1, and samples an array of objects or JSON text of one"}},
         {GW_LEAF_MISSING, {"PLACE_ARGUMENT_REQUIRED", "LINK_ROUTE_ARGUMENT_INVALID"},
          {"candidates is required", "arguments must be one JSON object"}},
@@ -1875,8 +1881,7 @@ static void gw_leaf_refuse(struct gw_buf *b, const struct json_value *id,
 }
 
 /* The leaf input: the gateway's own serialization of the allowed members
- * (grant excluded), preceded by inject when the leaf needs a hard-coded
- * member. Caller bytes never ride through. */
+ * (grant excluded), preceded by inject for a hard-coded member. */
 static bool gw_leaf_input_build(struct gw_buf *out,
                                 const struct json_value *args,
                                 const char *inject,
@@ -1906,9 +1911,8 @@ static bool gw_leaf_input_build(struct gw_buf *out,
 
 /* Brief-scope admission through the node itself: fleet.steer.vitals with
  * the caller's credential, a read the rig already proves works with a
- * brief grant. ok:false is the node's typed grant refusal, relayed as
- * this tool's result; ok:true with a non-zero exit is the envelope
- * disagreement gw_reply_node_envelope names. */
+ * brief grant. ok:false is the node's typed refusal relayed as the tool
+ * result; ok:true with a non-zero exit is an envelope disagreement. */
 static bool gw_brief_admission(struct gw_buf *b, const struct json_value *id,
                                const char *node, const char *credential)
 {
@@ -1953,10 +1957,9 @@ static bool gw_brief_admission(struct gw_buf *b, const struct json_value *id,
     return admitted;
 }
 
-/* One read-only leaf call: argument scan (before any fork), the input the
- * gateway builds, brief-scope admission through the node, then the leaf
- * itself. carry is the header credential; without it the argument grant
- * is the credential. */
+/* One read-only leaf call: the argument scan (before any fork), the
+ * gateway-built input, brief-scope admission through the node, then the
+ * leaf itself. carry is the header credential, else the argument grant. */
 static void gw_readonly_leaf_call(struct gw_buf *b,
                                   const struct json_value *id,
                                   const struct gw_tool *t, const char *node,
@@ -1966,26 +1969,24 @@ static void gw_readonly_leaf_call(struct gw_buf *b,
     struct gw_leaf_refusal refusal;
     struct gw_buf input;
     const char *const *keys;
-    const char *credential, *inject, *tool;
+    const char *credential, *inject;
     size_t nkeys;
     bool place = strcmp(t->name, "fleet_place") == 0;
     memset(&refusal, 0, sizeof(refusal));
     if (place) {
         keys = gw_place_keys;
-        nkeys = 2;
+        nkeys = 4;
         inject = "\"operation\":\"place\"";
-        tool = "fleet_place";
         if (!gw_place_args_clean(args, &refusal)) {
-            gw_leaf_refuse(b, id, tool, true, &refusal);
+            gw_leaf_refuse(b, id, t->name, true, &refusal);
             return;
         }
     } else {
         keys = gw_route_keys;
         nkeys = 6;
         inject = NULL;
-        tool = "fleet_link_route";
         if (!gw_route_args_clean(args, &refusal)) {
-            gw_leaf_refuse(b, id, tool, false, &refusal);
+            gw_leaf_refuse(b, id, t->name, false, &refusal);
             return;
         }
     }
