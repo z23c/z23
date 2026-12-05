@@ -9,6 +9,7 @@
 
 #include "test/test_core.h"
 
+#include "command/native_command.h"
 #include "command/native_fleet.h"
 #include "command/native_pair_common.h"
 #include "base/hex.h"
@@ -30,6 +31,11 @@
 #include <unistd.h>
 
 extern int read_entire_file(const char *path, char **out_buf);
+
+/* The canonical arch helpers the vitals leaves share, implemented in
+ * tools/command/native_fleet_vitals_read.c. */
+extern void zcl_fleet_vitals_arch(char *out, size_t cap);
+extern bool zcl_fleet_vitals_arch_clean(const char *text);
 
 #define VT_TEXT_MAX 131072u
 
@@ -365,6 +371,249 @@ static int vt_gpu_contradict(void)
         json_free(&r.root);
     } TEST_END
     vt_fixture_close(&f);
+    return failures;
+}
+
+/* fake-ssh replies for the arch column: a peer that reports one, an older
+ * peer that omits it, one that reports JSON null, and malformed values
+ * the strict token gate fleet.vitals rejects: wrong type, dirty charset
+ * (dev.fleet.job's fj_place_arch takes that verbatim — its check never
+ * refuses a space or non-token byte), and the 64-byte length the
+ * placement itself refuses wholesale. longarch is exactly 63 bytes, the
+ * longest string the placement accepts. */
+static const char k_fake_ssh_arch[] =
+    "#!/bin/sh\n"
+    "while [ \"$1\" != \"--\" ]; do shift; done\n"
+    "shift\n"
+    "case \"$1\" in\n"
+    "  armpeer) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"armpeer\",\"cpus\":8,"
+    "\"arch\":\"aarch64\"}}\\n'; exit 0;;\n"
+    "  oldpeer) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"oldpeer\",\"cpus\":4}}\\n'; exit 0;;\n"
+    "  nulled) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"nulled\",\"cpus\":4,"
+    "\"arch\":null}}\\n'; exit 0;;\n"
+    "  badtype) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badtype\","
+    "\"arch\":8}}\\n'; exit 0;;\n"
+    "  badchar) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badchar\","
+    "\"arch\":\"x86 64\"}}\\n'; exit 0;;\n"
+    "  badlen) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badlen\","
+    "\"arch\":\"aaaaaaaaa" "aaaaaaaaa" "aaaaaaaaa" "aaaaaaaaa" "aaaaaaaaa"
+    "aaaaaaaaa" "aaaaaaaaa" "a" "\"}}\\n'; exit 0;;\n"
+    "  longarch) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"longarch\","
+    "\"arch\":\"aaaaaaaaa" "aaaaaaaaa" "aaaaaaaaa" "aaaaaaaaa" "aaaaaaaaa"
+    "aaaaaaaaa" "aaaaaaaaa" "\"}}\\n'; exit 0;;\n"
+    "  hang) exec sleep 30;;\n"
+    "esac\n"
+    "exit 3\n";
+
+static int vt_arch_rows(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_arch");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: a peer's arch propagates and a missing one stays null") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_arch, 0700));
+        struct json_value input = {0}, list = {0}, m;
+        vt_input(&input, &list);
+        m = vt_local("here");
+        vt_add(&list, &m);
+        m = vt_remote("arm-box", f.route, "/opt/z23/bin/z23", "armpeer");
+        vt_add(&list, &m);
+        m = vt_remote("old-box", f.route, "/opt/z23/bin/z23", "oldpeer");
+        vt_add(&list, &m);
+        m = vt_remote("nulled-box", f.route, "/opt/z23/bin/z23", "nulled");
+        vt_add(&list, &m);
+        m = vt_remote("hang-box", f.route, "/opt/z23/bin/z23", "hang");
+        vt_add(&list, &m);
+        json_set_object(&m);
+        (void)json_push_kv_str(&m, "label", "r3");
+        vt_add(&list, &m);
+        (void)json_push_kv(&input, "machines", &list);
+        (void)json_push_kv_int(&input, "deadline_ms", 1000);
+        struct vt_reply r;
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        json_free(&list);
+        ASSERT(vt_ok(&r));
+        const struct json_value *rows = json_get(vt_data(&r), "rows");
+        ASSERT(rows && rows->type == JSON_ARR && json_size(rows) == 6);
+        const struct json_value *here = json_at(rows, 0), *arm = json_at(rows, 1),
+                                 *old = json_at(rows, 2), *nulled = json_at(rows, 3),
+                                 *hang = json_at(rows, 4), *noroute = json_at(rows, 5);
+        /* local row: the same canonical string the read leaf reports */
+        char want[64];
+        zcl_fleet_vitals_arch(want, sizeof want);
+#if !defined(_WIN32)
+        ASSERT(want[0]); /* a POSIX box always names its architecture */
+#endif
+        if (want[0]) {
+            ASSERT_STR_EQ(vt_str(here, "arch"), want);
+            ASSERT(zcl_fleet_vitals_arch_clean(vt_str(here, "arch")));
+            ASSERT(strlen(vt_str(here, "arch")) < 64);
+        } else {
+            ASSERT(vt_is_null(here, "arch"));
+        }
+        /* a live remote reading carries its own spelling, unfolded */
+        ASSERT(json_get_bool(json_get(arm, "reachable")));
+        ASSERT_STR_EQ(vt_str(arm, "arch"), "aarch64");
+        /* an older slot omits the field; an explicit null is the same fact */
+        ASSERT(json_get_bool(json_get(old, "reachable")));
+        ASSERT(vt_is_null(old, "arch"));
+        ASSERT(json_get_bool(json_get(nulled, "reachable")));
+        ASSERT(vt_is_null(nulled, "arch"));
+        /* no remote reading arrived for the unreachable and no-route rows:
+         * null, never a fabricated arch */
+        ASSERT(!json_get_bool(json_get(hang, "reachable")));
+        ASSERT_STR_EQ(vt_str(hang, "error"), "DEADLINE");
+        ASSERT(vt_is_null(hang, "arch"));
+        ASSERT_STR_EQ(vt_str(noroute, "source"), "no_route");
+        ASSERT(!json_get_bool(json_get(noroute, "reachable")));
+        ASSERT(vt_is_null(noroute, "arch"));
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+/* A present arch outside the strict token gate fleet.vitals keeps is a
+ * bad reply — the gate also rejects values dev.fleet.job's fj_place_arch
+ * would take verbatim, since the placement's own check never refuses a
+ * space or non-token byte — so no row ever carries a placement fact
+ * dev.fleet.job would reject wholesale. */
+static int vt_arch_bad(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_badarch");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: a malformed remote arch is a bad reply, not a wrong fact") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_arch, 0700));
+        static const char *const bad[] = {
+            "bad-type", "bad-char", "bad-len",
+        };
+        static const char *const bad_alias[] = {
+            "badtype", "badchar", "badlen",
+        };
+        struct json_value input = {0}, list = {0}, m;
+        vt_input(&input, &list);
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+            m = vt_remote(bad[i], f.route, "/opt/z23/bin/z23", bad_alias[i]);
+            vt_add(&list, &m);
+        }
+        m = vt_remote("long-box", f.route, "/opt/z23/bin/z23", "longarch");
+        vt_add(&list, &m);
+        (void)json_push_kv(&input, "machines", &list);
+        (void)json_push_kv_int(&input, "deadline_ms", 1000);
+        struct vt_reply r;
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        json_free(&list);
+        ASSERT(vt_ok(&r));
+        const struct json_value *rows = json_get(vt_data(&r), "rows");
+        ASSERT(rows && json_size(rows) == 4);
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+            const struct json_value *row = json_at(rows, i);
+            ASSERT_STR_EQ(vt_str(row, "label"), bad[i]);
+            ASSERT(!json_get_bool(json_get(row, "reachable")));
+            ASSERT_STR_EQ(vt_str(row, "error"), "BAD_REPLY");
+            ASSERT(vt_is_null(row, "arch"));
+        }
+        /* 63 bytes is the longest clean arch the placement accepts */
+        const struct json_value *longarch = json_at(rows, 3);
+        ASSERT(json_get_bool(json_get(longarch, "reachable")));
+        ASSERT(strlen(vt_str(longarch, "arch")) == 63);
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+/* One direct dev.fleet.job place call, the same seam test_dev_job.c uses:
+ * the real local row is ranked against its own reported arch. */
+struct vt_place_call {
+    struct json_value input;
+    struct zcl_command_request request;
+    struct zcl_command_reply reply;
+};
+
+static void vt_place_call_begin(struct vt_place_call *c, struct json_value *candidates,
+                                const char *required_arch)
+{
+    json_init(&c->input);
+    json_set_object(&c->input);
+    memset(&c->request, 0, sizeof c->request);
+    c->request.input = &c->input;
+    (void)json_push_kv_str(&c->input, "operation", "place");
+    (void)json_push_kv(&c->input, "candidates", candidates);
+    (void)json_push_kv_str(&c->input, "required_arch", required_arch);
+    zcl_command_reply_init(&c->reply, "zcl.dev_job.v1");
+}
+
+static void vt_place_call_end(struct vt_place_call *c)
+{
+    zcl_command_reply_free(&c->reply);
+    json_free(&c->input);
+}
+
+static int vt_arch_place_parity(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet_vitals_table: the local row's arch is accepted and compared by dev.fleet.job") {
+        struct json_value input = {0};
+        struct vt_reply r;
+        json_set_object(&input);
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        ASSERT(vt_ok(&r));
+        const struct json_value *rows = json_get(vt_data(&r), "rows");
+        const struct json_value *row = rows && json_size(rows) == 1 ? json_at(rows, 0) : NULL;
+        ASSERT(row && json_get_bool(json_get(row, "reachable")));
+        const struct json_value *arch_field = json_get(row, "arch");
+        ASSERT(arch_field && (arch_field->type == JSON_STR || arch_field->type == JSON_NULL));
+#if !defined(_WIN32)
+        /* the row dev.fleet.job receives carries a real arch, and place
+         * filters it exactly: matching keeps the row off the arch exclusion,
+         * a different required_arch excludes it as arch_mismatch. */
+        const char *arch = vt_str(row, "arch");
+        char want[64];
+        zcl_fleet_vitals_arch(want, sizeof want);
+        ASSERT(want[0]);
+        ASSERT_STR_EQ(arch, want);
+        ASSERT(zcl_fleet_vitals_arch_clean(arch));
+        ASSERT(strlen(arch) < 64);
+        struct json_value candidates = {0};
+        json_set_array(&candidates);
+        ASSERT(json_push_back(&candidates, row));
+        struct vt_place_call a;
+        vt_place_call_begin(&a, &candidates, arch);
+        zcl_native_handle_dev_fleet_job(&a.request, &a.reply);
+        ASSERT(a.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *rank = json_at(json_get(&a.reply.data, "ranking"), 0);
+        ASSERT(rank);
+        ASSERT_STR_EQ(vt_str(rank, "peer"), vt_str(row, "label"));
+        ASSERT(strcmp(vt_str(rank, "exclude_reason"), "arch_mismatch") != 0);
+        vt_place_call_end(&a);
+        struct vt_place_call b;
+        vt_place_call_begin(&b, &candidates, "some-other-arch");
+        zcl_native_handle_dev_fleet_job(&b.request, &b.reply);
+        ASSERT(b.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        rank = json_at(json_get(&b.reply.data, "ranking"), 0);
+        ASSERT(rank);
+        ASSERT_STR_EQ(vt_str(rank, "exclude_reason"), "arch_mismatch");
+        vt_place_call_end(&b);
+        json_free(&candidates);
+#endif
+        json_free(&r.root);
+    } TEST_END
     return failures;
 }
 
@@ -1392,6 +1641,9 @@ int test_fleet_vitals_table(void)
     int failures = 0;
     failures += vt_gpu_rows();
     failures += vt_gpu_contradict();
+    failures += vt_arch_rows();
+    failures += vt_arch_bad();
+    failures += vt_arch_place_parity();
     failures += vt_table_mixed();
     failures += vt_refusals();
     failures += vt_no_route();

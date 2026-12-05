@@ -32,6 +32,11 @@
  * OUTPUT zcl.fleet_vitals_table.v1: rows[] (input order; reachable rows carry
  *        age_s, spare_cores_centi, load1_per_core_centi, jobs_running, jobs_queued
  *        and spare_rank), best, advice, age_note and screen (rank order).
+ *        Every row carries arch: the peer's canonical architecture string
+ *        from its fleet.vitals.read (the uname(2) spelling amd64 folds to
+ *        x86_64) — what dev.fleet.job's required_arch compares. JSON null
+ *        when no remote reading arrived (unreachable, no_route) or an older
+ *        slot omitted the field; never fabricated.
  *        Every row carries gpu_count, gpu_available, gpu_vendor and
  *        gpu_vram_mb (null when unknown). A remote zcl.fleet_vitals_read.v1
  *        that omits those fields stays reachable and uses 0, false, "none"
@@ -106,6 +111,13 @@
 #include <unistd.h>
 #endif
 
+/* The canonical host architecture both vitals leaves share, implemented in
+ * tools/command/native_fleet_vitals_read.c (declared here so this slice's
+ * file set stays disjoint; the same extern seam
+ * tools/command/native_fleet_steer_carriage.c already uses). */
+extern void zcl_fleet_vitals_arch(char *out, size_t cap);
+extern bool zcl_fleet_vitals_arch_clean(const char *text);
+
 #define VT_MACHINES_MAX 16u
 #define VT_ROSTER_EXTRA (VT_MACHINES_MAX - 1u)
 #define VT_CAPTURE_MAX (64u * 1024u)
@@ -128,6 +140,7 @@ struct vt_machine {
     struct zcl_fleet_vitals_now now;
     int64_t age_s;
     int64_t cpu_busy_pct; /* -1 when unreported or invalid */
+    char arch[64];        /* canonical arch; empty when unreported */
     bool implicit;      /* the no-input default row */
     int64_t spare_centi; /* estimated idle centi-cores; INT64_MIN when unknown */
     int rank;           /* 1 = most spare capacity; 0 = not ranked */
@@ -736,6 +749,33 @@ static bool vt_read_gpu(struct zcl_fleet_vitals_now *now, const struct json_valu
     return vt_gpu_fields_agree(now);
 }
 
+/* The remote arch: absent or null is an older peer and stays empty; a
+ * present value must pass the strict token gate fleet.vitals enforces
+ * (at most 63 bytes, no leading hyphen, token charset) — a subset
+ * compatible with dev.fleet.job's fj_place_arch, which takes any
+ * non-empty JSON string of at most 63 bytes verbatim and never refuses
+ * a space or non-token byte of its own. A wrong type, dirty charset or
+ * over-length string would make every placement fact on the row
+ * suspect, so the row is a bad reply rather than a silently wrong
+ * placement fact. */
+static bool vt_read_arch(struct vt_machine *m, const struct json_value *data)
+{
+    const struct json_value *v = json_get(data, "arch");
+    const char *text;
+    m->arch[0] = '\0';
+    if (!v || v->type == JSON_NULL)
+        return true;
+    if (v->type != JSON_STR)
+        return false;
+    text = json_get_str(v);
+    if (!text[0])
+        return true;
+    if (!zcl_fleet_vitals_arch_clean(text))
+        return false;
+    snprintf(m->arch, sizeof m->arch, "%s", text);
+    return true;
+}
+
 /* The remote reply: zcl.result.v1 with data zcl.fleet_vitals_read.v1.
  * GPU fields are optional so a slot older than this reading still parses. */
 static bool vt_parse_reply(struct vt_machine *m)
@@ -770,6 +810,8 @@ static bool vt_parse_reply(struct vt_machine *m)
         vt_read_utilization(m, data);
         if (ok)
             ok = vt_read_gpu(now, data);
+        if (ok)
+            ok = vt_read_arch(m, data);
     }
     json_free(&root);
     return ok;
@@ -849,6 +891,7 @@ static bool vt_arm(struct vt_machine *m, const char *ssh, const char *self,
     if (m->local) {
         zcl_fleet_vitals_measure(&m->now);
         zcl_fleet_vitals_measure_queue(&m->now);
+        zcl_fleet_vitals_arch(m->arch, sizeof m->arch);
         m->reachable = true;
         return false;
     }
@@ -1361,6 +1404,16 @@ static bool vt_push_gpu(struct json_value *row, const struct vt_machine *m)
            vt_push(row, "gpu_vram_mb", vram);
 }
 
+/* The arch dev.fleet.job's required_arch compares: the peer's canonical
+ * string when a live reading carried one, null when no reading arrived
+ * (unreachable, no_route) or an older slot omitted it. Never fabricated. */
+static bool vt_push_arch(struct json_value *row, const struct vt_machine *m)
+{
+    if (m->reachable && m->arch[0])
+        return json_push_kv_str(row, "arch", m->arch);
+    return vt_push_null(row, "arch");
+}
+
 static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
 {
     struct json_value row = {0};
@@ -1373,7 +1426,8 @@ static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
     else if (ok)
         ok = json_push_kv_int(&row, "age_s", m->age_s) && vt_push_load_cpu(&row, m) &&
              vt_push_mem_disk(&row, &m->now);
-    ok = ok && vt_push_gpu(&row, m) && vt_push_link(&row, m) && json_push_back(rows, &row);
+    ok = ok && vt_push_gpu(&row, m) && vt_push_arch(&row, m) && vt_push_link(&row, m) &&
+         json_push_back(rows, &row);
     json_free(&row);
     return ok;
 }

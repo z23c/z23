@@ -8,7 +8,11 @@
  * give is JSON null, never zero.
  *
  * OUTPUT (zcl.fleet_vitals_read.v1)
- *   schema, host (hostname, at most 64 bytes), cpus, load1_centi,
+ *   schema, host (hostname, at most 64 bytes), arch (the canonical CPU
+ *   architecture dev.fleet.job's required_arch compares: uname(2)'s own
+ *   machine spelling with amd64 folded to x86_64, the one alias the
+ *   platform vocabulary folds; JSON null when the box cannot name one),
+ *   cpus, load1_centi,
  *   load5_centi, load15_centi, mem_total_mib, mem_avail_mib, mem_used_mib,
  *   disk_total_mib, disk_used_mib, disk_free_mib (the home filesystem; free
  *   is what an unprivileged user may use, used is total minus free),
@@ -65,6 +69,7 @@
 #include <time.h>
 
 #if !defined(_WIN32)
+#include <sys/utsname.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
@@ -389,6 +394,89 @@ static void vitals_home(char *out, size_t cap)
         snprintf(out, cap, "%s", "/");
 }
 
+/* ── canonical host architecture ───────────────────────────────────────── */
+
+/* One arch byte: the token charset dev.fleet.job's fj_token allows. */
+static bool vitals_arch_byte(unsigned char c)
+{
+    switch (c) {
+    case '_':
+    case '-':
+    case '.':
+        return true;
+    default:
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9');
+    }
+}
+
+/* A canonical arch string is the strict token subset fleet.vitals keeps:
+ * non-empty, at most 63 bytes, no leading hyphen, and only letters,
+ * digits, '_', '-' and '.' — a subset compatible with dev.fleet.job's
+ * fj_place_arch, whose own acceptance is wider: any non-empty JSON string
+ * of at most 63 bytes, taken verbatim with no charset or hyphen rule. A
+ * row carrying this clean token is never refused as a malformed
+ * candidate. */
+bool zcl_fleet_vitals_arch_clean(const char *text);
+bool zcl_fleet_vitals_arch_clean(const char *text)
+{
+    size_t n, i;
+    if (!text || !text[0] || text[0] == '-')
+        return false;
+    n = strlen(text);
+    if (n > 63)
+        return false;
+    for (i = 0; i < n; ++i)
+        if (!vitals_arch_byte((unsigned char)text[i]))
+            return false;
+    return true;
+}
+
+/* This box's canonical CPU architecture: the exact string dev.fleet.job's
+ * required_arch compares. It is uname(2)'s machine spelling with amd64
+ * folded to x86_64 — the one alias the platform vocabulary already folds
+ * (front_door_platform.c) — so Apple silicon stays arm64 and Linux stays
+ * aarch64: those name two platform families, not one machine. A box whose
+ * architecture cannot be named gets "" (JSON null, never a guess). Pure
+ * C23, no subprocess: uname(2) on POSIX, the compiler's target spelling
+ * otherwise. */
+void zcl_fleet_vitals_arch(char *out, size_t cap);
+void zcl_fleet_vitals_arch(char *out, size_t cap)
+{
+    static const char compiled[] =
+#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64)
+        "x86_64"
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+        "arm64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        "aarch64"
+#elif defined(__riscv) && (__riscv_xlen == 64)
+        "riscv64"
+#elif defined(__arm__) || defined(_M_ARM)
+        "arm"
+#elif defined(__i386__) || defined(_M_IX86)
+        "i386"
+#else
+        ""
+#endif
+    ;
+    out[0] = '\0';
+#if !defined(_WIN32)
+    {
+        struct utsname u;
+        if (uname(&u) == 0 && u.machine[0]) {
+            const char *machine = strcmp(u.machine, "amd64") == 0 ? "x86_64" : u.machine;
+            if (zcl_fleet_vitals_arch_clean(machine) && strlen(machine) < cap) {
+                (void)snprintf(out, cap, "%s", machine);
+                return;
+            }
+        }
+    }
+#endif
+    if (compiled[0] && strlen(compiled) < cap)
+        (void)snprintf(out, cap, "%s", compiled);
+}
+
 static void vitals_load(struct zcl_fleet_vitals_now *out)
 {
     out->load5_centi = out->load15_centi = -1;
@@ -451,6 +539,30 @@ static bool vitals_push(struct json_value *obj, const char *key, int64_t value)
     bool ok = json_push_kv(obj, key, &null);
     json_free(&null);
     return ok;
+}
+
+/* A string fact this box cannot give is null, never "" or a guess. */
+static bool vitals_push_str(struct json_value *obj, const char *key, const char *value)
+{
+    if (value && value[0])
+        return json_push_kv_str(obj, key, value);
+    struct json_value null = {0};
+    json_set_null(&null);
+    bool ok = json_push_kv(obj, key, &null);
+    json_free(&null);
+    return ok;
+}
+
+/* The host identity facts: name, canonical arch, CPU count and load. */
+static bool vitals_push_host(struct json_value *data, const struct zcl_fleet_vitals_now *now,
+                             const char *arch)
+{
+    return json_push_kv_str(data, "host", now->host) &&
+           vitals_push_str(data, "arch", arch) &&
+           vitals_push(data, "cpus", now->cpus) &&
+           vitals_push(data, "load1_centi", now->load1_centi) &&
+           vitals_push(data, "load5_centi", now->load5_centi) &&
+           vitals_push(data, "load15_centi", now->load15_centi);
 }
 
 enum vitals_cpu_tick {
@@ -572,14 +684,12 @@ void zcl_native_handle_fleet_vitals_read(
         return;
     zcl_command_reply_init(reply, "zcl.fleet_vitals_read.v1");
     struct zcl_fleet_vitals_now now;
+    char arch[64];
     zcl_fleet_vitals_measure(&now);
     zcl_fleet_vitals_measure_queue(&now);
+    zcl_fleet_vitals_arch(arch, sizeof arch);
     bool ok = json_push_kv_str(&reply->data, "schema", "zcl.fleet_vitals_read.v1") &&
-              json_push_kv_str(&reply->data, "host", now.host) &&
-              vitals_push(&reply->data, "cpus", now.cpus) &&
-              vitals_push(&reply->data, "load1_centi", now.load1_centi) &&
-              vitals_push(&reply->data, "load5_centi", now.load5_centi) &&
-              vitals_push(&reply->data, "load15_centi", now.load15_centi) &&
+              vitals_push_host(&reply->data, &now, arch) &&
               vitals_push(&reply->data, "mem_total_mib", now.mem_total_mib) &&
               vitals_push(&reply->data, "mem_avail_mib", now.mem_avail_mib) &&
               vitals_push(&reply->data, "mem_used_mib", now.mem_used_mib) &&

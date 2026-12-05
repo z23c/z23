@@ -44,6 +44,8 @@ enum vr_cpu_tick {
 
 extern int64_t zcl_fleet_vitals_cpu_delta(const uint64_t *before, const uint64_t *after);
 extern bool zcl_fleet_vitals_cpu_json(struct json_value *data, int64_t busy_pct, int64_t age_ms);
+extern void zcl_fleet_vitals_arch(char *arch, size_t cap);
+extern bool zcl_fleet_vitals_arch_clean(const char *text);
 
 static int vr_cpu_delta(void)
 {
@@ -234,6 +236,24 @@ static int vr_read_leaf(void)
         const struct json_value *d = json_get(&root, "data");
         ASSERT_STR_EQ(vr_str(d, "schema"), "zcl.fleet_vitals_read.v1");
         ASSERT(strlen(vr_str(d, "host")) <= 64);
+        /* arch: the canonical placement string dev.fleet.job's required_arch
+         * compares exactly — a clean token under fj_place_arch's 64-byte
+         * cap, never fabricated. */
+        char want_arch[64];
+        const struct json_value *arch = json_get(d, "arch");
+        zcl_fleet_vitals_arch(want_arch, sizeof want_arch);
+#if !defined(_WIN32)
+        ASSERT(want_arch[0]); /* a POSIX box always names its architecture */
+#endif
+        ASSERT(arch != NULL);
+        if (want_arch[0]) {
+            ASSERT(arch->type == JSON_STR);
+            ASSERT_STR_EQ(json_get_str(arch), want_arch);
+            ASSERT(zcl_fleet_vitals_arch_clean(json_get_str(arch)));
+            ASSERT(strlen(json_get_str(arch)) < 64);
+        } else {
+            ASSERT(arch->type == JSON_NULL);
+        }
         ASSERT(vr_int(d, "cpus") > 0);
         ASSERT(vr_int(d, "mem_total_mib") > 0);
         ASSERT(vr_int(d, "mem_used_mib") <= vr_int(d, "mem_total_mib"));
