@@ -161,8 +161,10 @@ static const struct mcp_tool mcp_tools[] = {
      "List the games and desktop apps apps_open can start (the Sky Combat "
      "airplane game, plus any in the owner's apps.tsv): id, aliases, kind, "
      "installed, raise, path and running_pid; also the installed App "
-     "manifests. Use it to find which games and apps this host can play or "
-     "open. Same reply as z23_run app.list.",
+     "manifests. Kept copies report build_mode (makefile, recipe or none) "
+     "and cross_device_portable (true iff build_mode is recipe). Use it to "
+     "find which games and apps this host can play or open. Same reply as "
+     "z23_run app.list.",
      "{\"type\":\"object\",\"properties\":{}}",
      true},
     {"apps_open",
@@ -243,8 +245,8 @@ static const struct mcp_tool mcp_tools[] = {
     {"apps_inspect",
      "Verify one local .z23share file before receiving it. Pass its absolute "
      "path. Same reply as zcode.package.bundle.verify: name, package root, "
-     "publisher fingerprint and verified. Needs no node, writes nothing and "
-     "keeps nothing.",
+     "publisher fingerprint, verified, build_mode and cross_device_portable. "
+     "Needs no node, writes nothing and keeps nothing.",
      "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4399}},\"required\":[\"file\"],\"additionalProperties\":false}",
      true},
     {"apps_catalog",
@@ -290,7 +292,9 @@ static const struct mcp_tool mcp_tools[] = {
      "\"host\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64}},\"required\":[\"id\",\"out\"],"
      "\"additionalProperties\":false}", true},
     {"z23_fleet_vitals",
-     "Read machine vitals for this machine or the enrolled Z23 Personal Compute Network roster.",
+     "Read machine vitals for this machine or the enrolled Z23 Personal Compute "
+     "Network roster. Telemetry includes CPU, memory, disk, canonical arch and "
+     "GPU readiness (gpu_available, gpu_count, gpu_vendor and gpu_vram_mb).",
      "{\"type\":\"object\",\"properties\":{"
      "\"machines\":{\"type\":\"string\",\"enum\":[\"local\",\"roster\"],\"default\":\"local\"},"
      "\"deadline_ms\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":20000},"
@@ -298,7 +302,9 @@ static const struct mcp_tool mcp_tools[] = {
      "\"additionalProperties\":false}", true},
     {"z23_fleet_place",
      "Rank machine vitals and advise which peer is expected to finish soonest. "
-     "Optional require_gpu is a boolean. Optional min_vram_mb is an integer from 0 to 1048576. "
+     "candidates accepts 1 to 16 machine vitals rows or 'roster' for live PCN "
+     "roster vitals. Optional required_arch pins the canonical architecture, "
+     "require_gpu is a boolean and min_vram_mb is an integer from 0 to 1048576. "
      "operation is always place.",
      "{\"type\":\"object\",\"properties\":{\"candidates\":{"
      "\"description\":\"Pass 1 to 16 machine vitals rows as an array or JSON array string, "

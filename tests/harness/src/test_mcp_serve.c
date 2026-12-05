@@ -819,6 +819,27 @@ static bool ms_named_readonly(struct ms *m, const char *want)
     return ok && found;
 }
 
+static bool ms_description_has(struct ms *m, const char *want,
+                               const char *const parts[], size_t part_count)
+{
+    struct json_value doc;
+    json_init(&doc);
+    bool ok = json_read(&doc, m->line, strlen(m->line)), found = false;
+    const struct json_value *tools = json_get(json_get(&doc, "result"), "tools");
+    for (size_t i = 0; ok && i < json_size(tools); i++) {
+        const struct json_value *tool = json_at(tools, i);
+        const char *name = json_get_str(json_get(tool, "name"));
+        if (!name || strcmp(name, want)) continue;
+        const char *description = json_get_str(json_get(tool, "description"));
+        found = description != NULL;
+        for (size_t j = 0; found && j < part_count; j++)
+            found = strstr(description, parts[j]) != NULL;
+        break;
+    }
+    json_free(&doc);
+    return ok && found;
+}
+
 static int case_list(struct ms *m)
 {
     int failures = 0;
@@ -829,6 +850,19 @@ static int case_list(struct ms *m)
             "apps_share", "apps_personalize", "apps_inspect", "apps_catalog",
             "z23_board_poll", "z23_fleet_offer", "z23_fleet_vitals", "z23_fleet_place",
             "z23_fleet_link", "z23_fleet_link_route"
+        };
+        static const char *const apps_list_desc[] = {
+            "build_mode", "makefile", "recipe", "none", "cross_device_portable", "true iff"
+        };
+        static const char *const apps_inspect_desc[] = {
+            "build_mode", "cross_device_portable"
+        };
+        static const char *const vitals_desc[] = {
+            "CPU", "memory", "disk", "arch", "gpu_available", "gpu_count",
+            "gpu_vendor", "gpu_vram_mb"
+        };
+        static const char *const place_desc[] = {
+            "1 to 16", "roster", "required_arch", "require_gpu", "min_vram_mb"
         };
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
@@ -841,6 +875,14 @@ static int case_list(struct ms *m)
             ASSERT(p[8 + strlen(name)] == '"');
         }
         ASSERT_EQ(names, sizeof ordered / sizeof ordered[0]);
+        ASSERT(ms_description_has(m, "apps_list", apps_list_desc,
+                                  sizeof apps_list_desc / sizeof apps_list_desc[0]));
+        ASSERT(ms_description_has(m, "apps_inspect", apps_inspect_desc,
+                                  sizeof apps_inspect_desc / sizeof apps_inspect_desc[0]));
+        ASSERT(ms_description_has(m, "z23_fleet_vitals", vitals_desc,
+                                  sizeof vitals_desc / sizeof vitals_desc[0]));
+        ASSERT(ms_description_has(m, "z23_fleet_place", place_desc,
+                                  sizeof place_desc / sizeof place_desc[0]));
         ASSERT(ms_named_readonly(m, "z23_fleet_vitals"));
         ASSERT(ms_named_readonly(m, "z23_fleet_place"));
         ASSERT(has(m, "pass 'roster' to discover live PCN roster vitals"));
@@ -886,7 +928,27 @@ static bool ms_fleet_read_refused(struct ms *m, const char *tool, const char *ar
            has(m, "BAD_ARGUMENT") && !has(m, "zcl.result.v1");
 }
 
-static int case_fleet_vitals(struct ms *m)
+static bool ms_local_vitals_contract(struct ms *m)
+{
+    struct json_value wire, body;
+    json_init(&wire); json_init(&body);
+    bool ok = json_read(&wire, m->line, strlen(m->line));
+    const struct json_value *is_error = json_get(json_get(&wire, "result"), "isError");
+    const char *text = json_get_str(json_get(json_at(
+        json_get(json_get(&wire, "result"), "content"), 0), "text"));
+    ok = ok && is_error && is_error->type == JSON_BOOL && !json_get_bool(is_error) &&
+         text && json_read(&body, text, strlen(text));
+    const struct json_value *row = json_at(json_get(json_get(&body, "data"), "rows"), 0);
+    const char *arch = json_get_str(json_get(row, "arch"));
+    const struct json_value *available = json_get(row, "gpu_available");
+    const struct json_value *count = json_get(row, "gpu_count");
+    ok = ok && arch && arch[0] && available && available->type == JSON_BOOL &&
+         count && count->type == JSON_INT;
+    json_free(&body); json_free(&wire);
+    return ok;
+}
+
+static int case_fleet_vitals(struct ms *m, const char *home)
 {
     static const char *const rejected[] = {
         "{\"machines\":[]}", "{\"machines\":{}}", "{\"machines\":\"[]\"}",
@@ -896,18 +958,26 @@ static int case_fleet_vitals(struct ms *m)
         "{\"budget_bytes\":255}", "{\"machines\":\"local\",\"machines\":\"roster\"}"
     };
     int failures = 0;
+    char jobdir[PATH_MAX + 32], fleetdir[PATH_MAX + 32];
+    (void)snprintf(jobdir, sizeof jobdir, "%s/.local/state/z23/dev/devjob", home);
+    (void)snprintf(fleetdir, sizeof fleetdir, "%s/.local/state/z23/fleet", home);
     TEST_CASE("PCN vitals reads local and roster vitals and refuses caller routing") {
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(access(fleetdir, F_OK) == -1 && errno == ENOENT);
         ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{}"));
         ASSERT(has(m, "zcl.fleet_vitals_table.v1") && has(m, "\"isError\":false"));
         ASSERT(has(m, "\\\"source\\\":\\\"local\\\"") && !has(m, "roster_available"));
         ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{\"machines\":\"local\",\"deadline_ms\":1000}"));
         ASSERT(has(m, "\\\"source\\\":\\\"local\\\"") && has(m, "\"isError\":false"));
+        ASSERT(ms_local_vitals_contract(m));
         ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{\"machines\":\"roster\",\"deadline_ms\":20000}"));
         ASSERT(has(m, "roster_available") && has(m, "\"isError\":false"));
         ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{\"budget_bytes\":256}"));
         ASSERT(has(m, "\\\"truncated\\\":true") && has(m, "\"isError\":false"));
         for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i)
             ASSERT(ms_fleet_read_refused(m, "z23_fleet_vitals", rejected[i]));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(access(fleetdir, F_OK) == -1 && errno == ENOENT);
     } TEST_END
     return failures;
 }
@@ -2348,7 +2418,7 @@ static int case_session(const char *home, const char *checkout)
         return 1;
     }
     failures += case_list(&m);
-    failures += case_fleet_vitals(&m);
+    failures += case_fleet_vitals(&m, home);
     failures += case_fleet_place(&m, home);
     failures += case_fleet_place_roster(&m, home);
     failures += case_fleet_link(&m);
