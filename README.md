@@ -11,25 +11,28 @@
 
 ## Why Z23
 
-The 1000x killer-app vision: one self-contained, zero-dependency C23 binary
-uniting four sovereign pillars across Linux, macOS and Windows:
+![Z23: Your Personal Compute Network — Vibe code anywhere faster. Pool and balance CPU across all your devices](docs/assets/z23-personal-compute-network.jpg)
 
-1. **Sovereign Money & Privacy:** a full ZClassic consensus node, transparent
-   and shielded wallet custody, and embedded Tor.
-2. **Self-Evolving P2P C23 Software Factory & Commons:** a content-addressed
-   P2P source/package swarm, deterministic local and cross-architecture builds,
-   and AI-assisted `wiki`, `lab` and `card` loops without central app stores,
-   registries or cloud gatekeepers.
-3. **100-Year Hash-Only Post-Quantum Trust:** FIPS 205 SLH-DSA and SHA3
-   authentication with exact source identity, designed for verification decades
-   from now; a longevity target, not a century-long security guarantee.
-4. **Zero-Dependency Native GUI & Open Economic Loop:** a fast native desktop
-   UI and P2P work, review, reproduction and patronage receipts so humans and
-   AI agents can build, verify and reward open software directly.
+**Your personal compute network.** Vibe code from your laptop while your
+desktop builds and your Mac runs tests. That’s the idea behind pooling and
+balancing CPU across every machine you own, from the mini PC under your desk
+to the server in your rack. Put those idle cores to work so builds, tests,
+and AI runs finish sooner. Your code, your data, your machines, all under
+your control.
 
-These are architectural North Star targets, not a claim that the complete
-system is verified today. See [Development system vision](docs/agent/VISION.md)
-for current evidence and remaining gaps.
+**Verify it yourself.** Check every block against ZClassic consensus on your
+own node. The software network's goal is to let you check every build,
+package, and receipt on your own machine, pinning exact source with SHA3 and
+verifying hash-only post-quantum signatures with FIPS 205 SLH-DSA.
+
+The target is **one self-contained, zero-dependency C23 binary** that runs a
+ZClassic full node with transparent and shielded wallet custody and embedded
+Tor. Use that same binary to build and test C23 apps, share them as
+reproducible packages peer to peer, and drive it all from any AI through one
+native command registry. Skip the cloud gatekeepers, central app stores, and
+brittle runtime stacks.
+
+See the [MVP status](docs/quality/MVP.md) for what’s verified on `main` and the [architecture roadmap](docs/agent/VISION.md) for what’s ahead.
 
 <a id="connect-your-ai-to-a-local-app"></a>
 

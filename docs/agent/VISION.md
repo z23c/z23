@@ -55,8 +55,8 @@ authors. The multiplier comes from the four pillars working together:
                 |                                    |
 +---------------+--------------+  +------------------+------------------+
 | Zero-Dep Native              |  | 100-Year Hash-Only Post-Quantum     |
-| Cross-Platform GUI           |  | Trust: FIPS 205 SLH-DSA + SHA3      |
-| Linux / macOS / Windows      |  | Exact source identity              |
+| Cross-Platform GUI           |  | Verification: FIPS 205 SLH-DSA +    |
+| Linux / macOS / Windows      |  | SHA3, exact source identity         |
 +------------------------------+  +-------------------------------------+
 ```
 
@@ -70,9 +70,9 @@ loop to build, review, reproduce and reward software.
 **Architectural target:** self-reproduction means receiving an exact source
 and toolchain closure, rebuilding locally and sharing independently verified
 results. It does not authorize autonomous edits, execution or spending.
-`HASH_PQ_ONLY` means FIPS 205 SLH-DSA and SHA3 for new authentication and source
-trust: zero new ECC and zero lattice. It leaves existing ZClassic consensus
-unchanged. “100-year” names a design horizon for durable verification, not a
+`HASH_PQ_ONLY` means FIPS 205 SLH-DSA and SHA3 for new authentication and
+source verification: zero new ECC and zero lattice. It leaves existing ZClassic
+consensus unchanged. “100-year” names a design horizon for durable verification, not a
 proven security lifetime or a claim that existing shielded money is
 post-quantum. Zero dependency and native GUI parity across all three desktop
 platforms are end-state goals, not blanket release qualifications.

@@ -10,8 +10,8 @@ North Star: a self-reproducing, zero-dependency C23 software organism uniting
 sovereign shielded money, P2P AI-driven software production and reproduction,
 and a native Linux, macOS and Windows GUI: owned by everyone and controlled
 by no one. Target quantum hardening is `HASH_PQ_ONLY`: FIPS 205 SLH-DSA + SHA3,
-zero new ECC, zero lattice in new trust mechanisms; existing chain consensus
-is unchanged. This is the architectural ambition, not a completed-system
+zero new ECC, zero lattice in new verification mechanisms; existing chain
+consensus is unchanged. This is the architectural ambition, not a completed-system
 claim. See [VISION.md](docs/agent/VISION.md) for evidence and gaps.
 
 For a one-file experiment, run `z23 lab run <file.c>` in the confined lab. For an independently accepted package, start with `z23 zcode guide`. To change a trusted checkout, run `z23 code guide <path>`.
