@@ -1943,6 +1943,14 @@ static int test_app_menu_render(void)
 
 /* ── unit: PCN dashboard, diagnostics and placement ────────────────── */
 
+static bool cr_pure_ascii(const char *out)
+{
+    for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
+        if (*p > 0x7e)
+            return false;
+    return true;
+}
+
 static bool cr_ascii_lines_within(const char *out, size_t width)
 {
     const char *p = out;
@@ -2390,6 +2398,295 @@ static int test_pcn_place_gpu_render(void)
     return failures;
 }
 
+static int test_pcn_vitals_read_gpu(void)
+{
+    int failures = 0;
+    TEST("PCN vitals read renders a GPU box with arch in pure ASCII") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.read\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_read.v1\",\"data\":{"
+            "\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"gpu-box\","
+            "\"arch\":\"x86_64\",\"cpus\":16,\"load1_centi\":125,"
+            "\"load5_centi\":80,\"load15_centi\":40,\"cpu_busy_pct\":12,"
+            "\"cpu_idle_pct\":88,\"mem_avail_mib\":12000,\"mem_total_mib\":32000,"
+            "\"mem_used_mib\":20000,\"disk_free_mib\":80000,"
+            "\"disk_total_mib\":200000,\"disk_used_mib\":120000,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
+            "\"gpu_vram_mb\":24576}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.read", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(n == strlen(out));
+        ASSERT(strstr(out, "Z23 Personal Compute Network vitals") != NULL);
+        ASSERT(strstr(out, "host: gpu-box\n") != NULL);
+        ASSERT(strstr(out, "arch: x86_64\n") != NULL);
+        ASSERT(strstr(out, "cpu: 12% busy, 16 cores, load 1.25 / 0.80 / 0.40\n") != NULL);
+        ASSERT(strstr(out, "memory: 12000 / 32000 MiB avail/total\n") != NULL);
+        ASSERT(strstr(out, "disk: 80000 / 200000 MiB free/total\n") != NULL);
+        ASSERT(strstr(out, "gpu: nvidia 24576M\n") != NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 100));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.read", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_vitals_read_cpu(void)
+{
+    int failures = 0;
+    TEST("PCN vitals read renders a CPU-only box and null VRAM as the table does") {
+        const char *cpu =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.read\","
+            "\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\","
+            "\"host\":\"cpu-box\",\"cpus\":null,\"load1_centi\":null,"
+            "\"load5_centi\":null,\"load15_centi\":null,\"cpu_busy_pct\":null,"
+            "\"mem_avail_mib\":null,\"mem_total_mib\":null,"
+            "\"disk_free_mib\":null,\"disk_total_mib\":null,"
+            "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\","
+            "\"gpu_vram_mb\":null}}";
+        const char *null_vram =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.read\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_read.v1\",\"data\":{"
+            "\"host\":\"gpu-unk\",\"cpus\":8,\"load1_centi\":100,"
+            "\"cpu_busy_pct\":3,\"mem_avail_mib\":1024,\"mem_total_mib\":4096,"
+            "\"disk_free_mib\":2048,\"disk_total_mib\":8192,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
+            "\"gpu_vram_mb\":null}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        char out[4096];
+        size_t n = zcl_cli_render_doc(cpu, strlen(cpu), "fleet.vitals.read", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(n == strlen(out));
+        ASSERT(strstr(out, "host: cpu-box\n") != NULL);
+        ASSERT(strstr(out, "arch:") == NULL);
+        ASSERT(strstr(out, "cpu: - busy, - cores, load - / - / -\n") != NULL);
+        ASSERT(strstr(out, "memory: - / - MiB avail/total\n") != NULL);
+        ASSERT(strstr(out, "disk: - / - MiB free/total\n") != NULL);
+        ASSERT(strstr(out, "gpu: -\n") != NULL);
+        ASSERT(strstr(out, "nvidia") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = zcl_cli_render_doc(null_vram, strlen(null_vram), "fleet.vitals.read",
+                               &e, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "gpu: 1x nvidia\n") != NULL);
+        ASSERT(strstr(out, "arch:") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_doctor_ok(void)
+{
+    int failures = 0;
+    TEST("PCN doctor renders an ok verdict and a GPU pcn_compute row") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":{"
+            "\"schema\":\"zcl.fleet_doctor.v1\",\"state\":\"ok\",\"next\":\"\","
+            "\"checks\":["
+            "{\"name\":\"node\",\"state\":\"ok\","
+            "\"detail\":\"A node is running and answered.\",\"next\":\"\"},"
+            "{\"name\":\"pcn_compute\",\"state\":\"ok\","
+            "\"detail\":\"gpu=nvidia (1x, 24576 MiB); route_policy_default=onion_only\","
+            "\"next\":\"z23 fleet vitals read\",\"informational\":true}],"
+            "\"pcn_compute\":{\"gpu_available\":true,\"gpu_count\":1,"
+            "\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576,"
+            "\"route_policy_default\":\"onion_only\"}}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        char cells[256];
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(n == strlen(out));
+        ASSERT(strstr(out, "Z23 Personal Compute Network doctor") != NULL);
+        ASSERT(strstr(out, "verdict: ok\n") != NULL);
+        ASSERT(strstr(out, "compute: nvidia 24576M  route onion_only\n") != NULL);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "CHECK"));
+        ASSERT(strcmp(cells, "CHECK STATE DETAIL") == 0);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "pcn_compute"));
+        ASSERT(strcmp(cells,
+                      "pcn_compute ok gpu=nvidia (1x, 24576 MiB); "
+                      "route_policy_default=onion_only") == 0);
+        ASSERT(strstr(out, "next:\n") != NULL);
+        ASSERT(strstr(out, "  pcn_compute: z23 fleet vitals read\n") != NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 100));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_doctor_warn(void)
+{
+    int failures = 0;
+    TEST("PCN doctor renders warn and fail rows with next hints in pure ASCII") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":{"
+            "\"schema\":\"zcl.fleet_doctor.v1\",\"state\":\"fail\","
+            "\"next\":\"z23 core status\",\"checks\":["
+            "{\"name\":\"node\",\"state\":\"fail\","
+            "\"detail\":\"No node \\u20ac\\u001b answered.\","
+            "\"next\":\"z23 core status\"},"
+            "{\"name\":\"pcn_compute\",\"state\":\"warn\","
+            "\"detail\":\"gpu=unknown; route_policy_default=onion_only\","
+            "\"next\":\"z23 fleet vitals read\"}],"
+            "\"pcn_compute\":{\"gpu_available\":false,\"gpu_count\":0,"
+            "\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null,"
+            "\"route_policy_default\":\"onion_only\"}}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(n == strlen(out));
+        ASSERT(strstr(out, "verdict: fail\n") != NULL);
+        ASSERT(strstr(out, "compute: -  route onion_only\n") != NULL);
+        ASSERT(strstr(out, "No node ???? answered.") != NULL);
+        ASSERT(strstr(out, "pcn_compute") != NULL);
+        ASSERT(strstr(out, "warn") != NULL);
+        ASSERT(strstr(out, "next:\n") != NULL);
+        ASSERT(strstr(out, "  z23 core status\n") != NULL);
+        ASSERT(strstr(out, "  node: z23 core status\n") != NULL);
+        ASSERT(strstr(out, "  pcn_compute: z23 fleet vitals read\n") != NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 100));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Join spaces and newlines so a wrapped sentence can be matched whole. */
+static void cr_collapse_ws(char *out, size_t cap, const char *in)
+{
+    size_t n = 0;
+    bool gap = false;
+    if (cap == 0)
+        return;
+    for (; in && *in && n + 1 < cap; ++in) {
+        if (*in == ' ' || *in == '\n') {
+            gap = true;
+            continue;
+        }
+        if (gap && n != 0)
+            out[n++] = ' ';
+        gap = false;
+        out[n++] = *in;
+    }
+    out[n] = '\0';
+}
+
+static int cr_count_substr(const char *hay, const char *needle)
+{
+    int count = 0;
+    size_t len = needle ? strlen(needle) : 0;
+    if (!hay || len == 0)
+        return 0;
+    for (const char *p = strstr(hay, needle); p; p = strstr(p + len, needle))
+        count++;
+    return count;
+}
+
+static int test_pcn_doctor_delegate_wrap(void)
+{
+    int failures = 0;
+    TEST("PCN doctor wraps FD_NEXT_DELEGATE_MISSING at width 40 and 80") {
+        /* Exact FD_NEXT_DELEGATE_MISSING text from native_fleet_doctor.c. */
+        static const char hint[] =
+            "anchor the master key first (z23 core identity anchor, "
+            "once the node folds it), then z23 zcode network delegate "
+            "with seed_file while the node runs";
+        const char *fmt =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":{"
+            "\"schema\":\"zcl.fleet_doctor.v1\",\"state\":\"fail\","
+            "\"next\":\"%s\",\"checks\":[{\"name\":\"delegation\","
+            "\"state\":\"missing\",\"detail\":\"No ZID delegation is loaded.\","
+            "\"next\":\"%s\"}]}}";
+        const int widths[] = {40, 80};
+        char doc[2048];
+        char out[8192];
+        char flat[8192];
+        int wrote = snprintf(doc, sizeof(doc), fmt, hint, hint);
+        ASSERT(wrote > 0);
+        ASSERT((size_t)wrote < sizeof(doc));
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+            struct zcl_cli_render_env e = cr_env(widths[i], false);
+            size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                          out, sizeof(out));
+            ASSERT(n > 0);
+            ASSERT(n == strlen(out));
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
+            ASSERT(strstr(out, "z23 zcode network delegate") != NULL);
+            ASSERT(strstr(out, "seed_file") != NULL);
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(cr_count_substr(flat, hint) == 2);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_read_doctor_refuse(void)
+{
+    int failures = 0;
+    TEST("PCN vitals read and doctor refuse unknown shapes and accept verdict") {
+        const char *unknown =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.nope.v1\",\"data\":{}}";
+        const char *not_object =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":[]}";
+        const char *null_data =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.fleet_vitals_read.v1\",\"data\":null}";
+        const char *by_verdict =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{"
+            "\"schema\":\"zcl.fleet_doctor.v1\",\"verdict\":\"degraded\","
+            "\"checks\":[]}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        char out[2048];
+        ASSERT(zcl_cli_render_doc(unknown, strlen(unknown), "fleet.doctor", &e,
+                                  out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_doc(not_object, strlen(not_object), "fleet.doctor",
+                                  &e, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_doc(null_data, strlen(null_data),
+                                  "fleet.vitals.read", &e, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_doc(by_verdict, strlen(by_verdict), "fleet.doctor",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "verdict: degraded\n") != NULL);
+        ASSERT(cr_pure_ascii(out));
+        e.human = false;
+        ASSERT(zcl_cli_render_doc(by_verdict, strlen(by_verdict), "fleet.doctor",
+                                  &e, out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── group entry ───────────────────────────────────────────────────── */
 
 int test_cli_render(void)
@@ -2402,6 +2699,12 @@ int test_cli_render(void)
     failures += test_pcn_route_render();
     failures += test_pcn_place_render();
     failures += test_pcn_place_gpu_render();
+    failures += test_pcn_vitals_read_gpu();
+    failures += test_pcn_vitals_read_cpu();
+    failures += test_pcn_doctor_ok();
+    failures += test_pcn_doctor_warn();
+    failures += test_pcn_doctor_delegate_wrap();
+    failures += test_pcn_read_doctor_refuse();
     failures += test_next_input_cleanup(
         "next action: absent input initializes storage before cleanup", NULL);
     failures += test_next_input_cleanup(
