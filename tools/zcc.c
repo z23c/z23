@@ -5377,6 +5377,11 @@ static bool epoch_publish(bool coverage,
                       renameat(artifacts->parent_fd, record_tmp,
                                artifacts->parent_fd,
                                artifacts->record_name) == 0);
+    if (ready && !published) {
+        int error = errno;
+        fprintf(stderr, "zcc --epoch-object: publication renameat failed errno=%d (%s)\n",
+                error, strerror(error));
+    }
     if (coverage && !published) {
         (void)unlinkat(artifacts->parent_fd, record_tmp, 0);
         (void)unlinkat(artifacts->parent_fd, artifacts->record_name, 0);

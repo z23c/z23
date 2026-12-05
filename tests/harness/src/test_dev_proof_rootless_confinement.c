@@ -183,6 +183,25 @@ static int pty_denials(const struct proof_fixture *fx)
     return 0;
 }
 
+static int publish_staged_object(const struct proof_fixture *fx)
+{
+    int parent = open(fx->dir[SCRATCH], O_RDONLY | O_DIRECTORY);
+    if (parent < 0) return 85;
+    int staging = openat(parent, "nested", O_RDONLY | O_DIRECTORY);
+    if (staging < 0) return 86;
+    int fd = openat(staging, "unit.o", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || close(fd) != 0) return 87;
+    if (renameat(staging, "unit.o", parent, "unit.o") != 0) {
+        int error = errno;
+        fprintf(stderr, "Landlock staged object renameat: errno=%d (%s)\n",
+                error, strerror(error));
+        return 88;
+    }
+    if (renameat(parent, "unit.o", AT_FDCWD, fx->fresh[MMR]) != -1 ||
+        errno != EACCES) return 89;
+    return close(staging) == 0 && close(parent) == 0 ? 0 : 90;
+}
+
 static int pty_child(const struct proof_fixture *fx)
 {
     int rc = enter_policy(fx, true, false);
@@ -200,7 +219,10 @@ static int pty_child(const struct proof_fixture *fx)
     cfmakeraw(&term);
     if (tcsetattr(slave, TCSANOW, &term) != 0) return 76;
     if (!pty_transfer(master, slave) || !pty_transfer(slave, master)) return 77;
-    return pty_denials(fx);
+    rc = pty_denials(fx);
+    if (rc != 0) return rc;
+    rc = refused_operations(fx);
+    return rc != 0 ? rc : publish_staged_object(fx);
 }
 #endif
 
@@ -395,7 +417,7 @@ int test_dev_proof_rootless_confinement(void)
     failures += check_child("same-UID proof child has only its scoped file access",
                             enforcement_child, 0);
 #if defined(__linux__)
-    failures += check_child("Landlock PTY round-trip preserves scoped access denials",
+    failures += check_child("Landlock PTYs and staged publication preserve scoped denials",
                             pty_child, 0);
 #endif
     failures += check_child("allow_exec=false leaves reads and scratch writes usable",

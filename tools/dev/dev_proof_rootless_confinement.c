@@ -32,6 +32,9 @@
 #define SYS_landlock_add_rule 445
 #define SYS_landlock_restrict_self 446
 #endif
+#ifndef LANDLOCK_ACCESS_FS_REFER
+#define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+#endif
 #ifndef LANDLOCK_ACCESS_FS_TRUNCATE
 #define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
 #endif
@@ -158,8 +161,12 @@ static int add_pty_limit_rule(int fd, const struct os_sandbox_path_rule *rule)
     struct stat st;
     if (fstat(rule->fd, &st) != 0) return -1;
     struct landlock_path_beneath_attr grant = { .parent_fd = rule->fd };
-    if (rule->allow_read && S_ISDIR(st.st_mode))
-        grant.allowed_access |= LANDLOCK_ACCESS_FS_READ_DIR;
+    if (S_ISDIR(st.st_mode)) {
+        if (rule->allow_read)
+            grant.allowed_access |= LANDLOCK_ACCESS_FS_READ_DIR;
+        if (rule->allow_create)
+            grant.allowed_access |= LANDLOCK_ACCESS_FS_REFER;
+    }
     if (rule->allow_write)
         grant.allowed_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
     if (!grant.allowed_access) return 0;
@@ -167,13 +174,16 @@ static int add_pty_limit_rule(int fd, const struct os_sandbox_path_rule *rule)
 }
 
 /* The platform facade bundles directory reads and truncation with file
- * access. Intersect those two rights with the pre-PTY grants. The facade
- * supplies IOCTL_DEV from ABI 5 for the terminal ioctls on both ends. */
+ * access. Intersect those two rights with the pre-PTY grants. Every
+ * Landlock layer implicitly denies REFER, so mirror the facade's REFER
+ * grants on the proof's create-enabled directories. The facade supplies
+ * IOCTL_DEV from ABI 5 for the terminal ioctls on both ends. */
 static struct zcl_result limit_pty_rights(const struct os_sandbox_path_rule *rules,
                                           size_t pty_start)
 {
     const struct landlock_ruleset_attr attr = {
-        .handled_access_fs = LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_TRUNCATE,
+        .handled_access_fs = LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_TRUNCATE |
+                             LANDLOCK_ACCESS_FS_REFER,
     };
     int fd = (int)syscall(SYS_landlock_create_ruleset, &attr,
                          sizeof(attr.handled_access_fs), 0);
