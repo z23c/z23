@@ -121,6 +121,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -434,7 +435,7 @@ static bool child_env_excluded(const char *entry)
     if (orchestration_env(entry)) return true;
     static const char *const controls[] = {
         "ZCC_DIR=", "ZCC_LOG=", "ZCC_MAX_MB=", "ZCC_STRICT=",
-        "ZCC_AUDIT=", "ZCC_DISABLE=", "ZCC_DISPATCH_TIMING="
+        "ZCC_AUDIT=", "ZCC_DISABLE=", "ZCC_DISPATCH_TIMING=", "ZCC_OBSERVE_LEDGER="
     };
     for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
         if (strncmp(entry, controls[i], strlen(controls[i])) == 0)
@@ -5392,8 +5393,10 @@ static void epoch_retract(bool coverage,
         (void)unlinkat(artifacts->parent_fd, artifacts->record_name, 0);
 }
 
-static int zcc_dispatch(int argc, char **argv, bool replace_on_bypass,
-                        const char *diagnostic_output);
+static int zcc_dispatch_impl(int argc, char **argv, bool replace_on_bypass,
+                             const char *diagnostic_output);
+static void observe_epoch(int argc, char **argv, const char *output,
+                          const char *source, const struct epoch_artifacts *artifacts);
 
 /* ── Admitted verifier object (proof mode only) ─────────────────────────
  * A landing proof's driver -- the lander's pinned z23-dev, never this
@@ -5577,7 +5580,7 @@ static int epoch_compile_or_serve(int argc, char **argv, const char *mode,
         (void)snprintf(detail, sizeof detail, "admitted:%s", why);
         admitted_log("MISS", detail, output);
     }
-    return zcc_dispatch(compiler_argc, cc, false, output);
+    return zcc_dispatch_impl(compiler_argc, cc, false, output);
 }
 
 static int epoch_compile_timed(int argc, char **argv, const char *mode,
@@ -5640,6 +5643,35 @@ static bool epoch_publish_checked(const struct epoch_authority *authority,
     return published;
 }
 
+static int epoch_finish_compile(const struct epoch_authority *authority,
+                                struct epoch_artifacts *artifacts,
+                                bool coverage, int lock_fd, int rc)
+{
+    bool complete = epoch_compile_complete(rc, coverage, artifacts);
+    const char *reason = complete ? epoch_stage_reason(authority, artifacts) : NULL;
+    if (!complete || reason) {
+        epoch_abort_stage(artifacts, lock_fd);
+        if (rc != 0)
+            return rc;
+        if (reason)
+            fprintf(stderr, "zcc --epoch-object: authority_reason=%s\n", reason);
+        return epoch_fail(!complete ? "compiler did not create a complete object"
+                                   : "compile authority changed during compilation");
+    }
+    int admission_fd = epoch_admission_acquire(authority, artifacts);
+    if (admission_fd < 0) {
+        epoch_abort_stage(artifacts, lock_fd);
+        return epoch_fail("could not acquire stable-publication admission");
+    }
+    bool published = epoch_publish_checked(authority, artifacts, coverage,
+                                           admission_fd);
+    epoch_artifacts_close(artifacts, !coverage || !published);
+    close(admission_fd);
+    if (lock_fd >= 0)
+        close(lock_fd);
+    return published ? 0 : epoch_fail("atomic object publication failed");
+}
+
 static int epoch_compile_publish(int argc, char **argv, const char *mode,
                                  const char *output, const char *source,
                                  const struct epoch_authority *authority)
@@ -5662,30 +5694,11 @@ static int epoch_compile_publish(int argc, char **argv, const char *mode,
     }
     int rc = epoch_compile_timed(argc, argv, mode, output, source,
                                  &artifacts, compiler_argc, cc);
+    rc = epoch_finish_compile(authority, &artifacts, coverage, lock_fd, rc);
+    if (rc == 0)
+        observe_epoch(compiler_argc - 1, cc + 1, output, source, &artifacts);
     free(cc);
-    bool complete = epoch_compile_complete(rc, coverage, &artifacts);
-    const char *reason = complete ? epoch_stage_reason(authority, &artifacts) : NULL;
-    if (!complete || reason) {
-        epoch_abort_stage(&artifacts, lock_fd);
-        if (rc != 0)
-            return rc;
-        if (reason)
-            fprintf(stderr, "zcc --epoch-object: authority_reason=%s\n", reason);
-        return epoch_fail(!complete ? "compiler did not create a complete object"
-                                   : "compile authority changed during compilation");
-    }
-    int admission_fd = epoch_admission_acquire(authority, &artifacts);
-    if (admission_fd < 0) {
-        epoch_abort_stage(&artifacts, lock_fd);
-        return epoch_fail("could not acquire stable-publication admission");
-    }
-    bool published = epoch_publish_checked(authority, &artifacts, coverage,
-                                           admission_fd);
-    epoch_artifacts_close(&artifacts, !coverage || !published);
-    close(admission_fd);
-    if (lock_fd >= 0)
-        close(lock_fd);
-    return published ? 0 : epoch_fail("atomic object publication failed");
+    return rc;
 }
 
 static int cmd_epoch_object(int argc, char **argv)
@@ -5885,8 +5898,19 @@ static int zcc_run_uncached(struct plan *pl, char **cc_argv,
                             bool replace_on_bypass)
 {
     plan_free(pl);
-    return replace_on_bypass ? exec_direct(cc_argv)
-                             : run_argv(cc_argv, NULL, NULL);
+    if (!replace_on_bypass)
+        return run_argv(cc_argv, NULL, NULL);
+    const char *ledger = getenv("ZCC_OBSERVE_LEDGER");
+    if (!ledger || ledger[0] != '/')
+        return exec_direct(cc_argv);
+    pid_t child = fork();
+    if (child < 0)
+        return exec_direct(cc_argv);
+    if (child == 0) {
+        (void)unsetenv("ZCC_OBSERVE_LEDGER");
+        _exit(exec_direct(cc_argv));
+    }
+    return run_argv_wait(child);
 }
 
 /* True when this invocation must not use the cache: disabled, planned as a
@@ -6090,8 +6114,8 @@ static bool zcc_special_command(int argc, char **argv, int *rc)
     return false;
 }
 
-static int zcc_dispatch(int argc, char **argv, bool replace_on_bypass,
-                        const char *diagnostic_output)
+static int zcc_dispatch_impl(int argc, char **argv, bool replace_on_bypass,
+                             const char *diagnostic_output)
 {
     int special_rc = 0;
     if (zcc_special_command(argc, argv, &special_rc))
@@ -6170,6 +6194,255 @@ static int zcc_dispatch(int argc, char **argv, bool replace_on_bypass,
     int rc = zcc_compile_miss(&c, &pl, cc_argv, ckey, pkey, have_pkey, audit,
                               &deps, flight_fd);
     plan_free(&pl);
+    return rc;
+}
+
+/* Cache planning can stop early on valid uncached compiles. Read their
+ * original arguments here too, without changing the cache's parsed plan. */
+static bool observe_other_mode(const char *arg)
+{
+    return arg[0] == '@' || strcmp(arg, "-") == 0 ||
+           strcmp(arg, "-fsyntax-only") == 0 || strcmp(arg, "-S") == 0 ||
+           strcmp(arg, "-E") == 0 || strcmp(arg, "-M") == 0 || strcmp(arg, "-MM") == 0;
+}
+
+static bool observe_operand_option(const char *arg)
+{
+    static const char *const options[] = {
+        "-x", "-Xclang", "-Xpreprocessor", "-Xassembler", "-L", "-D", "-U",
+        "-include-pch", "-target", "--target", "-isysroot", "--sysroot",
+        "-resource-dir", "-B", "-arch"
+    };
+    if (epoch_option_has_operand(arg))
+        return true;
+    for (size_t i = 0; i < sizeof options / sizeof options[0]; i++)
+        if (strcmp(arg, options[i]) == 0)
+            return true;
+    return false;
+}
+
+static bool observe_file_operand(const char *arg)
+{
+    return arg[0] != '-' && is_regular(arg) && !is_link_input(arg);
+}
+
+static bool observe_outputs(struct plan *obs, bool want_dep, const char *explicit_dep)
+{
+    if (strlen(obs->out_path) >= sizeof obs->dep_buf)
+        return false;
+    plan_resolve_dep_path(obs, want_dep, explicit_dep);
+    return obs->dep_path && is_regular(obs->out_path) && is_regular(obs->dep_path);
+}
+
+static bool observe_inputs(struct plan *obs, const char **source, bool *keep)
+{
+    bool compile = false, want_dep = false;
+    bool omit_system = false;
+    const char *explicit_dep = NULL;
+    for (int i = 1; i < obs->argc; i++) {
+        const char *arg = obs->argv[i];
+        if (observe_other_mode(arg))
+            return false;
+        omit_system |= strcmp(arg, "-MMD") == 0;
+        if (strcmp(arg, "-c") == 0)
+            compile = true;
+        else if (plan_parse_dep_option(obs, obs->argc, obs->argv, &i,
+                                       &want_dep, &explicit_dep))
+            continue;
+        else if (strcmp(arg, "-o") == 0 && i + 1 < obs->argc)
+            obs->out_path = obs->argv[++i];
+        else if (observe_operand_option(arg))
+            i++;
+        else if (observe_file_operand(arg)) {
+            if (*source)
+                return false;
+            *source = arg;
+        }
+    }
+    *keep = !omit_system && epoch_keep_system_deps(obs->argc, obs->argv, 0);
+    return compile && *source && obs->out_path &&
+           observe_outputs(obs, want_dep, explicit_dep);
+}
+
+struct observation_line {
+    char bytes[16u * 1024u];
+    size_t len;
+};
+
+static bool observe_add(struct observation_line *line, const char *s, size_t len)
+{
+    if (len > sizeof line->bytes - line->len)
+        return false;
+    memcpy(line->bytes + line->len, s, len);
+    line->len += len;
+    return true;
+}
+
+static bool observe_text(struct observation_line *line, const char *s)
+{
+    return observe_add(line, s, strlen(s));
+}
+
+/* JSON strings are UTF-8. Unrepresentable filesystem bytes drop the record
+ * rather than substituting characters in replay arguments. */
+static size_t observe_utf8(const unsigned char *s)
+{
+    unsigned lead = s[0];
+    if (lead < 0xc2u || lead > 0xf4u)
+        return 0;
+    size_t len = lead < 0xe0u ? 2u : (lead < 0xf0u ? 3u : 4u);
+    unsigned scalar = lead & (0x7fu >> len);
+    for (size_t i = 1; i < len; i++) {
+        if ((s[i] & 0xc0u) != 0x80u)
+            return 0;
+        scalar = (scalar << 6) | (s[i] & 0x3fu);
+    }
+    static const unsigned minimum[] = { 0, 0, 0x80, 0x800, 0x10000 };
+    if (scalar < minimum[len] || scalar > 0x10ffffu ||
+        (scalar >= 0xd800u && scalar <= 0xdfffu))
+        return 0;
+    return len;
+}
+
+static bool observe_string(struct observation_line *line, const char *prefix,
+                           const char *s)
+{
+    if (!observe_text(line, prefix) || !observe_add(line, "\"", 1))
+        return false;
+    for (; *s;) {
+        unsigned char byte = (unsigned char)*s;
+        char escape[7];
+        const char *encoded = s;
+        size_t len = 1;
+        if (byte < 0x20u) {
+            (void)snprintf(escape, sizeof escape, "\\u%04x", (unsigned)byte);
+            encoded = escape;
+            len = 6;
+        } else if (byte == '"' || byte == '\\') {
+            escape[0] = '\\';
+            escape[1] = *s;
+            encoded = escape;
+            len = 2;
+        } else if (byte >= 0x80u) {
+            len = observe_utf8((const unsigned char *)s);
+            if (!len)
+                return false;
+        }
+        if (!observe_add(line, encoded, len))
+            return false;
+        s += encoded == s ? len : 1u;
+    }
+    return observe_add(line, "\"", 1);
+}
+
+static int observe_open(const char *path)
+{
+    char parent[PATH_MAX];
+    const char *leaf = strrchr(path, '/');
+    size_t len = (size_t)(leaf - path);
+    if (len >= sizeof parent || !leaf[1])
+        return -1;
+    memcpy(parent, path, len ? len : 1);
+    parent[len ? len : 1] = '\0';
+    int dir = epoch_open_path_dir(parent);
+    if (dir < 0)
+        return -1;
+    int fd = openat(dir, leaf + 1, O_CREAT | O_WRONLY | O_APPEND |
+                    O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    close(dir);
+    return fd;
+}
+
+static void observe_append(const char *path, const struct observation_line *line)
+{
+    int fd = observe_open(path);
+    if (fd < 0)
+        return;
+    struct stat st;
+    struct sigaction ignore = { .sa_handler = SIG_IGN }, previous;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        sigemptyset(&ignore.sa_mask) == 0 &&
+        sigaction(SIGXFSZ, &ignore, &previous) == 0) {
+        (void)!write(fd, line->bytes, line->len);
+        (void)sigaction(SIGXFSZ, &previous, NULL);
+    }
+    close(fd);
+}
+
+struct observation_publication {
+    const char *object;
+    const char *depfile;
+};
+
+static bool observe_publication(struct observation_line *line,
+                                const struct observation_publication *published)
+{
+    return !published ||
+           (observe_string(line, ",\"published_object\":", published->object) &&
+            observe_string(line, ",\"published_depfile\":", published->depfile));
+}
+
+static void observe_compile(const char *path, const struct plan *obs,
+                            const char *source, bool keep,
+                            const struct observation_publication *published)
+{
+    char cwd[PATH_MAX], compiler[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd) || !resolve_cc(obs->argv[0], compiler))
+        return;
+    struct observation_line line = { 0 };
+    if (!observe_string(&line, "{\"schema\":\"zcl.zcc_compile_obs.v1\",\"cwd\":", cwd) ||
+        !observe_string(&line, ",\"compiler\":", compiler) ||
+        !observe_string(&line, ",\"object\":", obs->out_path) ||
+        !observe_string(&line, ",\"depfile\":", obs->dep_path) ||
+        !observe_string(&line, ",\"source\":", source) ||
+        !observe_publication(&line, published) ||
+        !observe_text(&line, keep ? ",\"keep_system_deps\":true,\"argv\":["
+                                  : ",\"keep_system_deps\":false,\"argv\":["))
+        return;
+    for (int i = 0; i < obs->argc; i++)
+        if (!observe_string(&line, i ? "," : "", obs->argv[i]))
+            return;
+    if (observe_text(&line, "]}\n"))
+        observe_append(path, &line);
+}
+
+static void observe_epoch(int argc, char **argv, const char *output,
+                          const char *source, const struct epoch_artifacts *artifacts)
+{
+    const char *ledger = getenv("ZCC_OBSERVE_LEDGER");
+    if (!ledger || ledger[0] != '/')
+        return;
+    /* Keep the actual staged argv and separately name the files available
+     * to harvest after the epoch publisher returns. */
+    char depfile[PATH_MAX];
+    int n = snprintf(depfile, sizeof depfile, "%s/%s",
+                     artifacts->parent_path, artifacts->dep_name);
+    if (n < 0 || (size_t)n >= sizeof depfile)
+        return;
+    struct observation_publication published = { .object = output, .depfile = depfile };
+    struct plan obs = { .argc = argc, .argv = argv, .out_path = artifacts->object,
+                        .dep_path = artifacts->depfile };
+    observe_compile(ledger, &obs, source, artifacts->keep_system_deps, &published);
+}
+
+static void observe_direct(const char *ledger, int argc, char **argv)
+{
+    struct plan obs = { .argc = argc, .argv = argv };
+    const char *source = NULL;
+    bool keep = false;
+    if (observe_inputs(&obs, &source, &keep))
+        observe_compile(ledger, &obs, source, keep, NULL);
+}
+
+static int zcc_dispatch(int argc, char **argv, bool replace_on_bypass,
+                        const char *diagnostic_output)
+{
+    const char *ledger = getenv("ZCC_OBSERVE_LEDGER");
+    if (!ledger || ledger[0] != '/' || argc < 2 || argv[1][0] == '-')
+        return zcc_dispatch_impl(argc, argv, replace_on_bypass, diagnostic_output);
+    int rc = zcc_dispatch_impl(argc, argv, replace_on_bypass, diagnostic_output);
+    if (rc == 0)
+        observe_direct(ledger, argc - 1, argv + 1);
     return rc;
 }
 

@@ -52,7 +52,9 @@ struct zc_group_res {
     int overflow;
 };
 
-static int zc_find_zcc(void)
+/* Also used by the real-compiler observation selftest. */
+int zc_find_zcc(void);
+int zc_find_zcc(void)
 {
     char out[ZC_PATH];
     struct zc_cmd c = { .argv = ZC_ARGV(zcf("%s/tools/dev/zcc_bootstrap.sh", zc.root)),

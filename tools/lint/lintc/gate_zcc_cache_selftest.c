@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * purpose: selftest of the check-zcc-cache helpers that need no compiler:
+ * purpose: selftest of compile observations and the check-zcc-cache helpers:
  * child capture and exit/signal codes, env set/unset in the child, log line
  * counting and LOOKUP matching, first-occurrence sed, recursive artifact
  * find and byte compare.
@@ -12,11 +12,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include "lintc_text.h"
 #include "lintc.h"
 #include "gate_zcc_cache_priv.h"
+
+int zc_find_zcc(void);
 
 static int zs_fail(const char *what)
 {
@@ -201,6 +204,80 @@ static int zs_read_small(const char *path, char *buf, size_t cap)
     return 0;
 }
 
+static int zs_observation_line(const char *ledger, const char *cc)
+{
+    char line[ZC_OUT], expected[ZC_OUT];
+    int n = snprintf(expected, sizeof expected,
+        "{\"schema\":\"zcl.zcc_compile_obs.v1\",\"cwd\":\"%s\",\"compiler\":\"%s\","
+        "\"object\":\"observation.o\",\"depfile\":\"observation.d\","
+        "\"source\":\"observation.c\",\"keep_system_deps\":true,"
+        "\"argv\":[\"%s\",\"-c\",\"-MD\",\"-o\",\"observation.o\","
+        "\"-DOBS=\\\"a\\\\\\\\q\\\"\",\"observation.c\"]}\n", zc.work, cc, cc);
+    if (ovf(n, sizeof expected) || zc_lines(ledger) != 1 ||
+        zs_read_small(ledger, line, sizeof line) != 0 || strcmp(line, expected) != 0)
+        return zs_fail("exact compile observation JSONL");
+    return 0;
+}
+
+static int zs_observe_compile(const char *cc, const char *ledger_env)
+{
+    struct zc_cmd cmd = {
+        .cwd = zc.work,
+        .argv = ZC_ARGV(zc.zcc, cc, "-c", "-MD", "-o", "observation.o",
+                        "-DOBS=\"a\\\\q\"", "observation.c"),
+        .env = ZC_ENV(zc_zd("observe-cache"), zcf("ZCC_LOG=%s", zcw("observe.log")),
+                      ledger_env, "ZCC_KEEP_SYSTEM_DEPS=1", "ZCC_DISABLE",
+                      "ZCC_AUDIT", "ZCC_STRICT", "ZCC_VERIFIED")
+    };
+    return zc_run(&cmd);
+}
+
+static int zs_observation_warm(const char *cc, const char *ledger, const char *enabled)
+{
+    const char *log = zcw("observe.log");
+    if (zs_observe_compile(cc, "ZCC_OBSERVE_LEDGER") ||
+        !zc_disp_in(log, "HIT", "ledger disabled for warm compile") ||
+        zs_observation_line(ledger, cc))
+        return zs_fail("unset ledger changed the cache key or appended");
+    if (zs_observe_compile(cc, enabled) || !zc_disp_in(log, "HIT", "observed cache hit") ||
+        zc_lines(ledger) != 2)
+        return zs_fail("cache hit did not append one observation");
+    return 0;
+}
+
+static int zs_observation_symlink(const char *cc, const char *ledger)
+{
+    const char *link = zcw("ledger-link");
+    if (symlink(ledger, link) != 0 ||
+        zs_observe_compile(cc, zcf("ZCC_OBSERVE_LEDGER=%s", link)) ||
+        zc_lines(ledger) != 2)
+        return zs_fail("symlink ledger was followed or failed the compile");
+    puts("check_zcc_cache: compile observation ledger OK (cold, warm, unset, symlink)");
+    return 0;
+}
+
+static int zs_observations(void)
+{
+    struct utsname un;
+    if (uname(&un) == 0 && strncmp(un.sysname, "MINGW", 5) == 0)
+        return 0;
+    char cc[ZC_PATH];
+    const char *configured = getenv("CC");
+    if (!configured || !zc_which(configured, cc, sizeof cc))
+        if (!zc_which("cc", cc, sizeof cc))
+            return zs_fail("compile observation compiler");
+    if (!getcwd(zc.root, sizeof zc.root) || zc_find_zcc() ||
+        zc_put("observation.c", "#include <stddef.h>\nsize_t observation(void) { return 7; }\n"))
+        return zs_fail("compile observation fixture setup");
+    const char *ledger = zcw("ledger.jsonl");
+    const char *enabled = zcf("ZCC_OBSERVE_LEDGER=%s", ledger);
+    if (zs_observe_compile(cc, enabled) ||
+        !zc_disp_in(zcw("observe.log"), "MISS", "observed compile") ||
+        zs_observation_line(ledger, cc))
+        return zs_fail("cold compile observation");
+    return zs_observation_warm(cc, ledger, enabled) || zs_observation_symlink(cc, ledger);
+}
+
 static int zs_parallel_partial_and_foreign(void)
 {
     char huge[ZC_PATH];
@@ -278,7 +355,7 @@ int check_zcc_cache_selftest(void)
         return zs_fail("scratch directory");
     rc = zs_child() || zs_wait_owner() || zs_files() || zs_text() ||
          zs_changed_selection() || zc_boot_status_selftest() ||
-         zs_parallel_groups();
+         zs_parallel_groups() || zs_observations();
     rap_rm_rf(zc.work);
     if (rc == 0)
         puts("check_zcc_cache: selftest OK (child ownership, capture, exit and signal codes, "
