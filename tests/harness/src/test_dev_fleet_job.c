@@ -7,6 +7,7 @@
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "test/fixture_environment.h"
 
 struct fjt_call {
     struct json_value input;
@@ -245,6 +246,21 @@ static int fjt_malformed(void)
         PASS();
     }
 
+    TEST("dev.fleet.job placement: only the exact roster sentinel is special") {
+        static const char *const candidates[] = {"bogus", "{}", ""};
+        for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; ++i) {
+            struct fjt_call c;
+            char input[256];
+            ASSERT(snprintf(input, sizeof input,
+                "{\"operation\":\"place\",\"candidates\":\"%s\"}", candidates[i]) > 0);
+            ASSERT(fjt_begin(&c, input));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            ASSERT(fjt_error(&c, "INVALID_CANDIDATES"));
+            fjt_end(&c);
+        }
+        PASS();
+    }
+
     TEST("dev.fleet.job GPU placement: invalid constraints are refused") {
         static const char *const constraints[] = {
             "\"require_gpu\":1", "\"require_gpu\":\"true\"",
@@ -285,6 +301,60 @@ static int fjt_malformed(void)
         PASS();
     }
 _test_next:;
+    return failures;
+}
+
+static int fjt_roster_place(void)
+{
+    int failures = 0;
+    char root[512];
+    struct fixture_env home = {0}, xdg = {0}, state = {0};
+    test_make_tmpdir(root, sizeof root, "fleet_job_roster", "empty");
+    if (!root[0] || !fixture_env_save(&home, "HOME") ||
+        !fixture_env_save(&xdg, "XDG_STATE_HOME") ||
+        !fixture_env_save(&state, "ZCL_STATE_ROOT") ||
+        setenv("HOME", root, 1) != 0 || setenv("XDG_STATE_HOME", root, 1) != 0 ||
+        setenv("ZCL_STATE_ROOT", root, 1) != 0) {
+        ++failures;
+        goto _test_next;
+    }
+    TEST("dev.fleet.job placement: roster discovery is read-only on an empty local roster") {
+        struct fjt_call c;
+        fjt_transport_calls = 0;
+        ASSERT(fjt_begin(&c, "{\"operation\":\"place\",\"candidates\":\"roster\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "candidates_source")), "roster");
+        ASSERT_EQ(fjt_int(&c.reply.data, "candidate_count"), 0);
+        ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 0);
+        const struct json_value *selected = json_get(&c.reply.data, "selected");
+        ASSERT(selected && selected->type == JSON_NULL);
+        ASSERT_EQ(fjt_transport_calls, 0);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job placement: roster GPU constraints retain the no-eligible contract") {
+        struct fjt_call c;
+        fjt_transport_calls = 0;
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"candidates\":\"roster\","
+            "\"require_gpu\":true,\"min_vram_mb\":16384}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+        ASSERT(!c.reply.error.mutated);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "candidates_source")), "roster");
+        ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 0);
+        ASSERT_EQ(fjt_transport_calls, 0);
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    bool restored = fixture_env_restore(&home);
+    restored = fixture_env_restore(&xdg) && restored;
+    restored = fixture_env_restore(&state) && restored;
+    if (!restored) ++failures;
+    if (root[0]) (void)test_rm_rf_recursive(root);
     return failures;
 }
 
@@ -352,6 +422,7 @@ int test_dev_fleet_job(void)
     failures += fjt_require_gpu();
     failures += fjt_vram_and_fail_closed();
     failures += fjt_malformed();
+    failures += fjt_roster_place();
     failures += fjt_default_and_ties();
     if (!failures) printf("test_dev_fleet_job: all passed\n");
     else printf("test_dev_fleet_job: %d FAILED\n", failures);

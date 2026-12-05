@@ -311,10 +311,9 @@ static bool fj_wait_valid(const char *id, int64_t timeout)
 }
 
 /* ── place: deterministic fastest-peer placement (read-only) ──────────
- * Ranks a caller-supplied list of candidate machines shaped like
- * fleet.vitals.table rows and names the one expected to finish a
- * development workload soonest. Nothing is spawned and nothing is
- * mutated: place never probes the machines itself. */
+ * Ranks caller-supplied candidates or live roster vitals and names the
+ * machine expected to finish a development workload soonest. Nothing is
+ * spawned and nothing is mutated. */
 
 enum { FJ_PLACE_MAX = 16, FJ_PLACE_MEM_FLOOR_MIB = 512,
        FJ_PLACE_RTT_PENALTY_MAX = 500, FJ_PLACE_SPARE_ABS_MAX = 1000000,
@@ -743,15 +742,28 @@ static bool fj_evaluate(const struct json_value *input, const struct json_value 
     return true;
 }
 
+static bool fj_roster_candidates(const struct json_value *input)
+{
+    const struct json_value *candidates = json_get(input, "candidates");
+    return candidates && candidates->type == JSON_STR &&
+           !strcmp(json_get_str(candidates), "roster");
+}
+
+static bool fj_auto_evaluate(const struct zcl_command_request *request, const char *fallback,
+                             struct fj_placement *p, struct zcl_command_reply *reply);
+
 static void fj_place(const struct zcl_command_request *request,
                      struct zcl_command_reply *reply)
 {
     if (!fj_place_keys_clean(request->input, reply)) return;
     struct fj_placement p = {0};
-    if (!fj_evaluate(request->input, json_get(request->input, "candidates"), false, NULL, &p, reply))
-        return;
+    bool roster = fj_roster_candidates(request->input);
+    bool evaluated = roster ? fj_auto_evaluate(request, NULL, &p, reply) :
+        fj_evaluate(request->input, json_get(request->input, "candidates"), false, NULL, &p, reply);
+    if (!evaluated) return;
     bool constrained = fj_gpu_constrained(request->input);
-    if (!fj_place_reply(reply, p.rows, p.count, p.order, p.eligible, constrained)) {
+    if (!fj_place_reply(reply, p.rows, p.count, p.order, p.eligible, constrained) ||
+        (roster && !json_push_kv_str(&reply->data, "candidates_source", "roster"))) {
         fj_fail(reply, "PLACE_REPLY_FAILED", "could not build the placement reply");
         return;
     }
@@ -767,7 +779,8 @@ static bool fj_auto_evaluate(const struct zcl_command_request *request, const ch
                              struct fj_placement *p, struct zcl_command_reply *reply)
 {
     const struct json_value *candidates = json_get(request->input, "candidates");
-    if (candidates) return fj_evaluate(request->input, candidates, false, fallback, p, reply);
+    if (candidates && !fj_roster_candidates(request->input))
+        return fj_evaluate(request->input, candidates, false, fallback, p, reply);
 
     const struct zcl_command_spec *spec =
         zcl_command_registry_find(zcl_command_catalog(), "fleet.vitals.table", NULL);
