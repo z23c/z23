@@ -45,6 +45,8 @@
 #include "services/wallet_recovery_service.h"
 #include "command/native_fleet.h"
 #include "config/command_catalog.h"
+#include "config/native_command_handlers_gen.h"
+#include "controllers/rpc_client.h"
 #include "json/json.h"
 #include "crypto/ed25519.h"
 #include "fleet_enrol.h"
@@ -170,6 +172,8 @@ static const struct rlw_leaf g_rlw_leaves[] = {
     /* fleet.doctor composes fleet.nodes.table (the guarded read-only open)
      * and node RPC reads; it never writes the datadir it is pointed at. */
     { "fleet.doctor",           zcl_native_handle_fleet_doctor,
+      NULL, NULL,               NULL, NULL, NULL },
+    { "fleet.steer.apps-catalog", zcl_native_handle_fleet_steer_apps_catalog,
       NULL, NULL,               NULL, NULL, NULL },
 /* z23-toolgen:begin datadir-leaves - generated, do not edit */
     { "fleet.nodes.table",      zcl_native_handle_fleet_nodes_table,
@@ -782,6 +786,26 @@ static bool rlw_reply_discloses_unread(const struct json_value *data)
     return refused;
 }
 
+/* An empty profile has no board to serve. Keep catalog reads off live RPC. */
+static char *rlw_catalog_rpc(const char *method, const char *params)
+{
+    (void)method;
+    (void)params;
+    return strdup("{\"ok\":false,\"code\":\"NODE_DB_UNAVAILABLE\"}");
+}
+
+static void rlw_dispatch(const struct rlw_leaf *lf,
+                         const struct zcl_command_request *request,
+                         struct zcl_command_reply *reply)
+{
+    bool catalog = lf->fn == zcl_native_handle_fleet_steer_apps_catalog;
+    if (catalog)
+        node_rpc_client_set_test_hook(rlw_catalog_rpc);
+    lf->fn(request, reply);
+    if (catalog)
+        node_rpc_client_set_test_hook(NULL);
+}
+
 static bool rlw_invoke_refused(const struct rlw_leaf *lf, const char *datadir,
                                char *code_out, size_t code_size)
 {
@@ -793,7 +817,7 @@ static bool rlw_invoke_refused(const struct rlw_leaf *lf, const char *datadir,
             zcl_command_registry_find(zcl_command_catalog(), lf->path, NULL) : NULL };
     struct zcl_command_reply reply;
     zcl_command_reply_init(&reply, "zcl.read_leaf_probe.v1");
-    lf->fn(&request, &reply);
+    rlw_dispatch(lf, &request, &reply);
     bool refused = reply.exit_code != 0 || reply.error.code[0] != '\0';
     if (!refused && reply.data.type == JSON_OBJ)
         refused = rlw_reply_declares_not_ready(&reply.data);
@@ -832,7 +856,7 @@ static void rlw_invoke(const struct rlw_leaf *lf, const char *datadir)
             zcl_command_registry_find(zcl_command_catalog(), lf->path, NULL) : NULL };
     struct zcl_command_reply reply;
     zcl_command_reply_init(&reply, "zcl.read_leaf_probe.v1");
-    lf->fn(&request, &reply);
+    rlw_dispatch(lf, &request, &reply);
     printf("    [%s] status=%d exit=%d code=%s\n", lf->path, (int)reply.status,
            (int)reply.exit_code, reply.error.code[0] ? reply.error.code : "-");
     zcl_command_reply_free(&reply);
@@ -879,7 +903,14 @@ static int t_absent_node_db_is_not_created(void)
             RLW_CHECK(name, got_before && before[0] == '\0');
         }
 
-        rlw_invoke(lf, dir);
+        if (lf->fn == zcl_native_handle_fleet_steer_apps_catalog) {
+            char code[64];
+            bool refused = rlw_invoke_refused(lf, dir, code, sizeof(code));
+            RLW_CHECK("fleet.steer.apps-catalog: empty profile reaches board read",
+                      refused && strcmp(code, "BOARD_UNREADABLE") == 0);
+        } else {
+            rlw_invoke(lf, dir);
+        }
 
         char after[4096];
         bool got_after = rlw_dir_set(dir, after, sizeof(after));

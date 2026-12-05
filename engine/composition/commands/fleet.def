@@ -753,6 +753,40 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_brief)
 
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.vitals", "fleet.steer", "",
+    "Measure machine vitals through a brief-scoped steering grant",
+    "Runs the native fleet.vitals.table read after brief-scope admission. "
+    "Omit machines or use local for this box; roster queries this box plus "
+    "the operator's enrolled fleet roster. deadline_ms is 1000 to 20000. "
+    "Arrays and caller-controlled routes, host aliases and executable paths "
+    "are refused before dispatch. No shell interpolation or state mutation.", 32768,
+    "fleet,steer,vitals,load,memory,disk,machines",
+    "zcl.fleet_vitals_table_input.v1", "zcl.fleet_vitals_table.v1",
+    "grant,machines,deadline_ms", "",
+    "z23 fleet steer vitals",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_vitals)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.apps-catalog", "fleet.steer", "",
+    "List app offers through a brief-scoped steering grant",
+    "Runs the read-only app.get catalog handler after brief-scope admission. "
+    "Only an optional absolute datadir is accepted. It never sweeps orphans, "
+    "fetches, receives, installs, copies or runs an app.", 16384,
+    "fleet,steer,apps,catalog,kept,installed",
+    "zcl.app_get.input.v1", "zcl.app_get.v1",
+    "grant,datadir", "",
+    "z23 fleet steer apps-catalog",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_apps_catalog)
+
 ZCL_COMMAND_READY_COMMAND(
     "fleet.steer.send", "fleet.steer", "",
     "One bounded batch of directives to named fleet agents",

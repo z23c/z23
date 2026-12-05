@@ -11231,6 +11231,20 @@ static void fmc_grant_revoke(const struct zcl_command_request *req,
 /* Admit the call for one verb scope. False with the reply failed when the
  * credential is refused; otherwise *who names the caller (operator mode
  * when no grant was presented). */
+static bool fmc_grant_input_valid(const struct zcl_command_request *request)
+{
+    const struct json_value *value = NULL;
+    size_t seen = 0;
+    if (!request->input || request->input->type != JSON_OBJ) return false;
+    for (size_t i = 0; i < request->input->num_children; i++) {
+        if (strcmp(request->input->keys[i], "grant") != 0) continue;
+        seen++;
+        value = &request->input->children[i];
+    }
+    if (seen == 0) return true;
+    return seen == 1 && value->type == JSON_STR && json_get_str(value)[0];
+}
+
 static bool fmc_admit(const struct zcl_command_request *request,
                       struct zcl_command_reply *reply, const char *scope,
                       const char *need, struct fmc_caller *who)
@@ -11240,6 +11254,11 @@ static bool fmc_admit(const struct zcl_command_request *request,
     memset(who, 0, sizeof(*who));
     if (!request || !request->input) {
         fmc_fail(reply, "BAD_INPUT", need, "request.input was missing");
+        return false;
+    }
+    if (!fmc_grant_input_valid(request)) {
+        fmc_fail(reply, "STEER_GRANT_INVALID",
+                 "grant must be one nonempty string", "grant shape");
         return false;
     }
     refused = fmc_grant_check_row(fmc_str(request, "grant"), scope, &row);
@@ -11285,6 +11304,74 @@ static void fmc_enter_who(const struct zcl_command_request *request,
     struct fmc_caller who;
     if (fmc_admit(request, reply, scope, need, &who))
         run(request, reply, &who);
+}
+
+static bool fmc_read_key_allowed(const char *key, const char *const *allowed)
+{
+    for (size_t i = 0; allowed[i]; i++)
+        if (!strcmp(key, allowed[i])) return true;
+    return false;
+}
+
+static void fmc_read_sibling(const struct zcl_command_request *request,
+                             struct zcl_command_reply *reply, const char *path,
+                             const char *const *allowed, bool local_vitals,
+                             void (*handler)(const struct zcl_command_request *,
+                                             struct zcl_command_reply *))
+{
+    struct json_value input;
+    struct zcl_command_request sub = *request;
+    json_init(&input);
+    json_set_object(&input);
+    if (!request->input || request->input->type != JSON_OBJ) {
+        fmc_fail(reply, "BAD_INPUT", "read arguments must be an object", "input");
+        goto done;
+    }
+    for (size_t i = 0; i < request->input->num_children; i++) {
+        const char *key = request->input->keys[i];
+        if (!strcmp(key, "grant") ||
+            (local_vitals && !strcmp(key, "machines"))) continue;
+        if (!fmc_read_key_allowed(key, allowed) ||
+            !json_push_kv(&input, key, &request->input->children[i])) {
+            fmc_fail(reply, "BAD_INPUT", "read argument is not allowed", key);
+            goto done;
+        }
+    }
+    sub.input = &input;
+    sub.spec = zcl_command_registry_find(zcl_command_catalog(), path, NULL);
+    if (!sub.spec) {
+        fmc_fail(reply, "UNKNOWN_COMMAND", "read sibling is unavailable", path);
+        goto done;
+    }
+    handler(&sub, reply);
+done:
+    json_free(&input);
+}
+
+static void fmc_do_vitals(const struct zcl_command_request *request,
+                          struct zcl_command_reply *reply)
+{
+    static const char *const allowed[] = {"machines", "deadline_ms", NULL};
+    const struct json_value *machines = json_get(request->input, "machines");
+    const char *selector = machines && machines->type == JSON_STR
+        ? json_get_str(machines) : NULL;
+    bool local = !machines || (selector && !strcmp(selector, "local"));
+    bool roster = selector && !strcmp(selector, "roster");
+    if (!local && !roster) {
+        fmc_fail(reply, "TABLE_INPUT_REFUSED",
+                 "machines must be local or roster", "machines");
+        return;
+    }
+    fmc_read_sibling(request, reply, "fleet.vitals.table", allowed,
+                     selector && local, zcl_native_handle_fleet_vitals_table);
+}
+
+static void fmc_do_apps_catalog(const struct zcl_command_request *request,
+                                struct zcl_command_reply *reply)
+{
+    static const char *const allowed[] = {"datadir", NULL};
+    fmc_read_sibling(request, reply, "app.get", allowed, false,
+                     zcl_native_handle_app_get_readonly);
 }
 
 static bool fmc_mail_obs_name(const char *name)
@@ -11400,6 +11487,22 @@ void zcl_native_handle_fleet_steer_brief(
                   "fleet.steer.brief takes grant,since,limit,json,changes_only,generation,all or offer_host,before_created_at,before_id; "
                   "all=true shows stale observations, not remote state",
                   fmc_do_brief_mode);
+}
+
+void zcl_native_handle_fleet_steer_vitals(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    fmc_enter(request, reply, "brief",
+              "fleet.steer.vitals takes grant,machines,deadline_ms",
+              fmc_do_vitals);
+}
+
+void zcl_native_handle_fleet_steer_apps_catalog(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    fmc_enter(request, reply, "brief",
+              "fleet.steer.apps-catalog takes grant,datadir",
+              fmc_do_apps_catalog);
 }
 
 void zcl_native_handle_fleet_steer_send(

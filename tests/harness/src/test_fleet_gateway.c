@@ -814,12 +814,12 @@ static int gw_t_handshake(void)
         struct json_value catalog = {0};
         ASSERT(json_read(&catalog, b, strlen(b)));
         const struct json_value *tools = json_get(json_get(&catalog, "result"), "tools");
-        ASSERT(tools && json_size(tools) == 8);
+        ASSERT(tools && json_size(tools) == 10);
         const char *const names[] = {
-            "steer_brief", "steer_send", "steer_evidence", "steer_deliver", "wiki_find", "wiki_read", "wiki_write", "steer_mailbox"
+            "steer_brief", "steer_send", "steer_evidence", "steer_deliver", "wiki_find", "wiki_read", "wiki_write", "steer_mailbox", "fleet_vitals", "apps_catalog"
         };
         const char *const titles[] = {
-            "Observe fleet", "Delegate work", "Inspect evidence", "Stage source", "Find knowledge", "Read knowledge", "Save knowledge", "Read own mail"
+            "Observe fleet", "Delegate work", "Inspect evidence", "Stage source", "Find knowledge", "Read knowledge", "Save knowledge", "Read own mail", "Measure fleet vitals", "List app catalog"
         };
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
             const struct json_value *tool = json_at(tools, i);
@@ -933,6 +933,31 @@ static int gw_t_handshake(void)
         ASSERT_STR_EQ(json_get_str(json_get(json_get(read_properties, "id"), "pattern")), "^[0-9a-f]{64}$");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(read_properties, "offset"), "type")), "integer");
         ASSERT_EQ(json_get_int(json_get(json_get(read_properties, "bytes"), "maximum")), 1024);
+        for (size_t i = 8; i < 10; i++) {
+            const struct json_value *tool = json_at(tools, i);
+            const struct json_value *schema = json_get(tool, "inputSchema");
+            const struct json_value *annotations = json_get(tool, "annotations");
+            ASSERT(json_get_bool(json_get(annotations, "readOnlyHint")));
+            ASSERT(!json_get_bool(json_get(annotations, "destructiveHint")));
+            ASSERT(!json_get_bool(json_get(schema, "additionalProperties")));
+            ASSERT(json_get(schema, "required") == NULL);
+        }
+        const struct json_value *vitals_properties = json_get(
+            json_get(json_at(tools, 8), "inputSchema"), "properties");
+        const struct json_value *machine_selector = json_get(vitals_properties, "machines");
+        const struct json_value *machine_enum = json_get(machine_selector, "enum");
+        ASSERT_STR_EQ(json_get_str(json_get(machine_selector, "type")), "string");
+        ASSERT_EQ(json_size(machine_enum), 2);
+        ASSERT_STR_EQ(json_get_str(json_at(machine_enum, 0)), "local");
+        ASSERT_STR_EQ(json_get_str(json_at(machine_enum, 1)), "roster");
+        ASSERT(json_get(machine_selector, "anyOf") == NULL);
+        ASSERT_EQ(json_get_int(json_get(json_get(vitals_properties, "deadline_ms"), "minimum")), 1000);
+        ASSERT_EQ(json_get_int(json_get(json_get(vitals_properties, "deadline_ms"), "maximum")), 20000);
+        const struct json_value *catalog_properties = json_get(
+            json_get(json_at(tools, 9), "inputSchema"), "properties");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(catalog_properties, "datadir"), "type")), "string");
+        ASSERT(json_get(catalog_properties, "name") == NULL);
+        ASSERT(json_get(catalog_properties, "confirm") == NULL);
         json_free(&catalog);
         /* A schema-driven client only sends what the schema names: a
          * remote agent answering its directive needs `kind` advertised,
@@ -1138,6 +1163,130 @@ static bool gw_token_leaks(const char *tok)
         (void)fclose(f);
     free(buf);
     return leaked;
+}
+
+static char *gw_read_tool(const char *name, const char *arguments, int id,
+                          const char *grant, int *status)
+{
+    char request[2048];
+    int n = snprintf(request, sizeof(request),
+        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"%s\",\"arguments\":%s}}", id, name, arguments);
+    if (n <= 0 || (size_t)n >= sizeof(request)) return NULL;
+    return gw_post_auth("/steer", request, grant, status);
+}
+
+static int gw_t_readonly_catalogs(void)
+{
+    int failures = 0;
+    TEST("gateway: read-only catalogs require brief scope") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char narrow[64], valid[64];
+        int status = 0;
+        ASSERT(gw_mint(node, "evidence", narrow));
+        ASSERT(gw_mint(node, "brief", valid));
+        const char *const names[] = {"fleet_vitals", "apps_catalog"};
+        const char *const malformed[] = {
+            "{\"grant\":\"\"}", "{\"grant\":123}",
+            "{\"grant\":\"first\",\"grant\":\"second\"}"
+        };
+        for (size_t i = 0; i < 2; i++) {
+            char *body = gw_read_tool(names[i], "{}", 100 + (int)i, NULL, &status);
+            ASSERT(body != NULL && status == 401);
+            ASSERT(gw_body_has(body, "grant required"));
+            free(body);
+            body = gw_read_tool(names[i], "{}", 110 + (int)i, narrow, &status);
+            ASSERT(body != NULL);
+            ASSERT(gw_body_has(body, "\"isError\":true"));
+            ASSERT(gw_body_has(body, "STEER_GRANT_SCOPE"));
+            free(body);
+            for (size_t j = 0; j < 3; j++) {
+                body = gw_read_tool(names[i], malformed[j],
+                    140 + (int)(i * 3 + j), valid, &status);
+                ASSERT(body != NULL);
+                ASSERT(gw_body_has(body, "\"code\":-32002"));
+                ASSERT(gw_body_has(body, "GRANT_ARGUMENT_INVALID"));
+                ASSERT(!gw_body_has(body, "\"isError\":false"));
+                free(body);
+            }
+        }
+        PASS();
+    }
+    TEST("gateway: fleet_vitals measures locally and refuses bad input") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char grant[64];
+        int status = 0;
+        ASSERT(gw_mint(node, "brief", grant));
+        char *body = gw_read_tool("fleet_vitals", "{}", 120, grant, &status);
+        ASSERT(body != NULL);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "zcl.fleet_vitals_table.v1"));
+        ASSERT(gw_body_has(body, "rows"));
+        free(body);
+        body = gw_read_tool("fleet_vitals", "{\"machines\":\"local\"}",
+                            123, grant, &status);
+        ASSERT(body != NULL && gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "zcl.fleet_vitals_table.v1"));
+        free(body);
+        body = gw_read_tool("fleet_vitals", "{\"machines\":\"roster\"}",
+                            124, grant, &status);
+        ASSERT(body != NULL && gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "zcl.fleet_vitals_table.v1"));
+        ASSERT(gw_body_has(body, "roster_available"));
+        ASSERT(gw_body_has(body, "rows"));
+        free(body);
+        body = gw_read_tool("fleet_vitals",
+            "{\"machines\":[{\"label\":\"peer\",\"route_file\":\"/client.json\","
+            "\"host_alias\":\"peer\",\"slot\":\"/remote-z23\"}]}",
+            125, grant, &status);
+        ASSERT(body != NULL && gw_body_has(body, "\"isError\":true"));
+        ASSERT(gw_body_has(body, "INVALID_INPUT"));
+        free(body);
+        body = gw_read_tool("fleet_vitals",
+            "{\"machines\":\"roster; touch /tmp/refused\"}", 121, grant, &status);
+        ASSERT(body != NULL && gw_body_has(body, "\"isError\":true"));
+        ASSERT(gw_body_has(body, "TABLE_INPUT_REFUSED"));
+        free(body);
+        body = gw_read_tool("fleet_vitals", "{\"deadline_ms\":999}",
+                            122, grant, &status);
+        ASSERT(body != NULL && gw_body_has(body, "TABLE_DEADLINE_REFUSED"));
+        free(body);
+        PASS();
+    }
+    TEST("gateway: apps_catalog lists without orphan cleanup") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char grant[64], dir[1024], orphan[1100], carrier[1200], args[1400];
+        int status = 0;
+        ASSERT(gw_mint(node, "brief", grant));
+        ASSERT(snprintf(dir, sizeof(dir), "%s/catalog-profile",
+                        getenv("XDG_STATE_HOME")) > 0);
+        ASSERT(mkdir(dir, 0700) == 0);
+        ASSERT(snprintf(orphan, sizeof(orphan),
+            "%s/.app-get-0123456789abcdef0123456789abcdef", dir) > 0);
+        ASSERT(mkdir(orphan, 0700) == 0);
+        ASSERT(snprintf(carrier, sizeof(carrier), "%s/offer.z23share", orphan) > 0);
+        FILE *file = fopen(carrier, "w");
+        ASSERT(file != NULL);
+        ASSERT(fputs("stay\n", file) >= 0 && fclose(file) == 0);
+        time_t old = time(NULL) - 26 * 3600;
+        struct timespec times[2] = {{.tv_sec = old, .tv_nsec = 0},
+                                    {.tv_sec = old, .tv_nsec = 0}};
+        ASSERT(utimensat(AT_FDCWD, carrier, times, 0) == 0);
+        ASSERT(utimensat(AT_FDCWD, orphan, times, 0) == 0);
+        ASSERT(snprintf(args, sizeof(args), "{\"datadir\":\"%s\"}", dir) > 0);
+        char *body = gw_read_tool("apps_catalog", args, 130, grant, &status);
+        ASSERT(body != NULL);
+        ASSERT(gw_body_has(body, "\"isError\":true"));
+        ASSERT(gw_body_has(body, "BOARD_UNREADABLE"));
+        ASSERT(gw_body_has(body, "mutated\\\":false"));
+        free(body);
+        file = fopen(carrier, "r");
+        ASSERT(file != NULL);
+        ASSERT(fclose(file) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
 }
 
 static int gw_t_calls(void)
@@ -4873,6 +5022,7 @@ static const struct gw_case g_gw_cases[] = {
     GW_CASE(gw_t_routes, 0),
     GW_CASE(gw_t_handshake, 0),
     GW_CASE(gw_t_calls, 1),
+    GW_CASE(gw_t_readonly_catalogs, 1),
     GW_CASE(gw_t_deliver_bound, 1),
     GW_CASE(gw_t_node_input_bound, 0),
 #if defined(__linux__)
@@ -4914,8 +5064,8 @@ static const struct gw_case g_gw_cases[] = {
  * sub-suite that never joins it fails the base group instead of silently
  * going unrun. */
 static const char *const g_gw_original[] = {
-    "gw_t_routes", "gw_t_handshake", "gw_t_calls", "gw_t_deliver_bound",
-    "gw_t_node_input_bound",
+    "gw_t_routes", "gw_t_handshake", "gw_t_calls", "gw_t_readonly_catalogs",
+    "gw_t_deliver_bound", "gw_t_node_input_bound",
 #if defined(__linux__)
     "gw_t_bound_pressure",
 #endif

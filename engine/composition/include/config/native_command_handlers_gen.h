@@ -868,6 +868,8 @@ void zcl_native_handle_fleet_roles_revoke(const struct zcl_command_request *, st
 void zcl_native_handle_fleet_roles_check(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_link_probe(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_steer_brief(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_steer_vitals(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_steer_apps_catalog(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_steer_send(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_steer_presence(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_steer_evidence(const struct zcl_command_request *, struct zcl_command_reply *);
