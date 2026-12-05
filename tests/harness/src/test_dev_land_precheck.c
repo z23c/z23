@@ -14,6 +14,7 @@
 #include "platform/logical_cpu.h"
 
 #if !defined(_WIN32)
+#include <paths.h>
 #include <poll.h>
 
 bool dlx_stack_precheck_fixture(int shape, char *wt, size_t wt_cap,
@@ -1541,8 +1542,6 @@ static bool dlx_pc_tip_not_head_refused(void)
 }
 
 void zcl_native_dev_land_test_qualify_head(bool on);
-void zcl_native_dev_land_submit_received(const struct zcl_command_request *request,
-                                         struct zcl_command_reply *reply);
 
 static const char *const DLX_PC_ALL_GATES =
     "check-file-size-ceiling\ncheck-cyclomatic-complexity\n"
@@ -1594,7 +1593,7 @@ static bool dlx_pc_received_skips_gates(void)
         !dlx_pc_file(&rig, "precheck-fail", "check-core-seal"))
         return false;
     dlx_pc_submit(&c, &rig, NULL, "r");
-    zcl_native_dev_land_submit_received(&c.request, &c.reply);
+    zcl_native_dev_land_submit_received(&c.request, NULL, &c.reply);
     ok = dlx_ok(&c);
     dlx_end(&c);
     ok = ok && dlx_queue_has_one() && dlx_pc_queued_note("r") &&
@@ -1712,7 +1711,7 @@ static bool dlx_pc_explicit_budget(int mode)
     else (void)json_push_kv_int(&c.input, "precheck_budget_ms", 360000);
     if (mode == 5) (void)json_push_kv_bool(&c.input, "qualify", true);
     bool ran = true;
-    if (mode == 6) zcl_native_dev_land_submit_received(&c.request, &c.reply);
+    if (mode == 6) zcl_native_dev_land_submit_received(&c.request, NULL, &c.reply);
     else ran = dlx_run(&c);
     bool ok = ran && (mode == 0 ? dlx_ok(&c) :
         (!dlx_ok(&c) && !strcmp(dlx_err_code(&c), "BAD_INPUT")));
@@ -2037,6 +2036,47 @@ static bool dlx_pc_need_case(const char *tag, const char *gate, const char *want
     return ok;
 }
 
+static bool dlx_pc_outside_worktree_submit(const char *root)
+{
+    char home[PLATFORM_TEMP_PATH_MAX + sizeof("/home")];
+    snprintf(home, sizeof(home), "%s/home", root);
+    if (!dlx_mkdir_p(home) || setenv("HOME", home, 1) != 0 ||
+        setenv("ZCL_TEST_TMPROOT", root, 1) != 0 || chdir("/") != 0)
+        return false;
+    struct dlx_rig rig;
+    struct dlx_call c;
+    dlx_isolate("outside_worktree_submit");
+    if (!dlx_rig_make(&rig, "outside_worktree_rig"))
+        return false;
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    dlx_submit(&c, &rig, rig.tip);
+    (void)json_push_kv_str(&c.input, "precheck", "skip");
+    bool ok = dlx_run(&c) && !strcmp(dlx_err_code(&c), "WORKTREE_UNAVAILABLE") &&
+              strstr(dlx_err_evidence(&c), "landing_source_worktree_outside_receiver_scope:") &&
+              strstr(c.reply.error.message, "~/.z23/lanes/<name>") &&
+              dlx_pc_no_queue();
+    if (!ok)
+        fprintf(stderr, "outside worktree submit: code=%s queued=%d\n",
+                dlx_err_code(&c), dlx_queue_has_one());
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlx_pc_outside_worktree_refused(void)
+{
+    char root[PLATFORM_TEMP_PATH_MAX];
+    if (!platform_temp_directory_create_under(_PATH_TMP, "z23-land-submit-", root, sizeof(root)))
+        return false;
+    pid_t child = fork();
+    if (child == 0)
+        _exit(dlx_pc_outside_worktree_submit(root) ? 0 : 1);
+    int status = 0;
+    pid_t waited = child > 0 ? waitpid(child, &status, 0) : -1;
+    int cleanup = test_rm_rf_recursive(root);
+    return child > 0 && waited == child && cleanup == 0 &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int dlx_case_precheck(void)
 {
     int failures = dlx_case_history_precheck() + dlx_pc_mode_cases() +
@@ -2089,6 +2129,10 @@ int dlx_case_precheck(void)
     }
     TEST("land: submit refuses a lane whose precheck gate fails and queues nothing") {
         ASSERT(dlx_pc_failing_gate_refused());
+        PASS();
+    }
+    TEST("land: submit refuses a system-temp worktree outside HOME before enqueue") {
+        ASSERT(dlx_pc_outside_worktree_refused());
         PASS();
     }
     TEST("land: timeout exposes bounded partial gate output on the wire") {

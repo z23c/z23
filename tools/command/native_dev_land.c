@@ -686,8 +686,7 @@ static void dl_pool_sweep_and_log(const struct dl_dirs *d)
  * is exactly the kind of file a crafted row can appear in without ever
  * going through dl_submit's own checkout-root resolution — so the row
  * parser rejects non-path shapes without consulting mutable filesystem
- * state. Before use, the locator must also be an existing directory under
- * the user's home or beside the checkout doing the landing. */
+ * state. Submit and drive require a directory under HOME or the checkout parent. */
 static bool dl_worktree_shape_ok(const char *wt)
 {
     if (!wt || !wt[0])
@@ -713,36 +712,34 @@ static bool dl_worktree_under_home(const char *wt)
     return false;
 }
 
-static bool dl_worktree_under_checkout(const char *wt)
+static bool dl_worktree_under_checkout(const char *wt, const char *checkout)
 {
-    char checkout[4096], *slash;
-    if (zcl_devagent_checkout_root(NULL, checkout, sizeof(checkout)) &&
-        (slash = strrchr(checkout, '/')) != NULL && slash != checkout) {
-        size_t plen = (size_t)(slash - checkout);
-        if (strncmp(wt, checkout, plen) == 0 &&
-            (wt[plen] == '/' || wt[plen] == '\0'))
-            return true;
-    }
-    return false;
+    char root[4096];
+    if (!checkout && zcl_devagent_checkout_root(NULL, root, sizeof(root)))
+        checkout = root;
+    const char *slash = checkout ? strrchr(checkout, '/') : NULL;
+    if (!slash || slash == checkout) return false;
+    size_t plen = (size_t)(slash - checkout);
+    return strncmp(wt, checkout, plen) == 0 && (wt[plen] == '/' || wt[plen] == '\0');
 }
 
 /* Availability and local path authority are execution preconditions, not
  * reasons to forget an admitted request when another checkout reads it. */
-static const char *dl_worktree_source_error(const char *wt)
+static const char *dl_worktree_source_error(const char *wt, const char *checkout)
 {
     struct stat st;
     if (!wt || !wt[0] || !dl_worktree_shape_ok(wt))
         return "landing_source_worktree_invalid: supply an absolute checkout path";
     if (stat(wt, &st) != 0 || !S_ISDIR(st.st_mode))
         return "landing_source_worktree_unavailable: the checkout directory is missing or inaccessible";
-    if (!dl_worktree_under_home(wt) && !dl_worktree_under_checkout(wt))
+    if (!dl_worktree_under_home(wt) && !dl_worktree_under_checkout(wt, checkout))
         return "landing_source_worktree_outside_receiver_scope: use a checkout under the receiver's HOME or its checkout parent";
     return NULL;
 }
 
 static bool dl_worktree_ok(const char *wt)
 {
-    return !wt || !wt[0] || !dl_worktree_source_error(wt);
+    return !wt || !wt[0] || !dl_worktree_source_error(wt, NULL);
 }
 
 #if !defined(_WIN32)
@@ -4129,21 +4126,23 @@ static bool dl_submit_precheck(const struct zcl_command_request *req,
                                  note_buf, cap, budget ? json_get_int(budget) : 0, reply);
 }
 
-static bool dl_submit_resolve_root(const struct zcl_command_request *req,
+static bool dl_submit_resolve_root(const struct zcl_command_request *req, const char *checkout,
                                    char *root, size_t cap,
                                    struct zcl_command_reply *reply)
 {
     const char *worktree = dl_str(req, "worktree");
-    root[0] = '\0';
-    if (worktree) {
-        (void)snprintf(root, cap, "%s", worktree);
-    } else if (!zcl_devagent_checkout_root(NULL, root, cap)) {
+    if (!worktree && !zcl_devagent_checkout_root(NULL, root, cap)) {
         dl_fail(reply, "NO_CHECKOUT", "submit",
                 "run this inside a Z23 checkout or pass --worktree",
                 "no checkout root above the current directory");
         return false;
     }
-    return true;
+    const char *why = worktree && !platform_directory_canonical_real(worktree, root, cap)
+        ? "cannot resolve --worktree to an existing directory" : dl_worktree_source_error(root, checkout);
+    if (!why) return true;
+    dl_fail(reply, "WORKTREE_UNAVAILABLE", "submit",
+            "use a persistent worktree under HOME, such as ~/.z23/lanes/<name>", why);
+    return false;
 }
 
 /* 2026-12-01 18:12:46Z: a test fixture ran `git config user.email
@@ -4364,7 +4363,6 @@ struct dl_submission {
     char engine_refs[DL_ENGINE_REFS_CAP];
 };
 
-
 /* A duplicate discovered during claim checking retains its original row. */
 static bool dl_submit_claim_early(struct dl_submission *s,
                                   struct zcl_command_reply *reply)
@@ -4400,7 +4398,7 @@ static bool dl_submit_verify_tip(struct dl_submission *s, const char *tip, bool 
 }
 
 static bool dl_submit_initial(const struct zcl_command_request *req,
-                              bool sender_checked, bool qualify,
+                              bool sender_checked, bool qualify, const char *checkout,
                               struct dl_submission *s,
                               struct zcl_command_reply *reply)
 {
@@ -4412,22 +4410,20 @@ static bool dl_submit_initial(const struct zcl_command_request *req,
         return false;
     }
     const char *tip = dl_submit_tip(req, reply);
-    if (!tip) return false;
+    if (!tip || !dl_submit_resolve_root(req, checkout, s->root, sizeof(s->root), reply)) return false;
     if (!dl_dirs_make(&s->dirs)) {
         dl_state_dir_fail(reply, "submit", &s->dirs);
         return false;
     }
     dl_pool_sweep_and_log(&s->dirs);
-    if (!dl_submit_resolve_root(req, s->root, sizeof(s->root), reply) ||
-        !dl_submit_verify_tip(s, tip, qualify, reply)) return false;
+    if (!dl_submit_verify_tip(s, tip, qualify, reply)) return false;
     const char *note = dl_str(req, "note");
     if (note && strlen(note) > DL_NOTE_MAX) {
         dl_fail(reply, "BAD_INPUT", "submit", "note is at most 512 characters",
                 "input.note over the row budget");
         return false;
     }
-    /* An existing immutable request attaches before qualification and does
-     * not repeat gates that belong to its original queue row. */
+    /* Attach to an existing immutable request before rerunning any gates. */
     if (dl_submit_prelookup(&s->dirs, s->root, s->full, s->qpath,
                             sizeof(s->qpath), reply)) return false;
     return dl_submit_claim_early(s, reply);
@@ -4489,14 +4485,14 @@ static void dl_submit_enqueue(struct dl_submission *s,
 }
 
 static void dl_submit(const struct zcl_command_request *req,
-                      bool sender_checked, const char *refs,
+                      bool sender_checked, const char *refs, const char *checkout,
                       struct zcl_command_reply *reply)
 {
     struct dl_submission s = {0};
     if (refs) (void)snprintf(s.engine_refs, sizeof(s.engine_refs), "%s", refs);
     const struct json_value *flag = json_get(req->input, "qualify");
     bool qualify = flag && flag->type == JSON_BOOL && flag->val.b;
-    if (!dl_submit_initial(req, sender_checked, qualify, &s, reply)) return;
+    if (!dl_submit_initial(req, sender_checked, qualify, checkout, &s, reply)) return;
     if (qualify && !dl_submit_qualified(req, &s, reply)) return;
     if (!dl_submit_precheck(req, &s.dirs, s.root, s.top, s.full, sender_checked,
                             &s.qualify, s.note, sizeof(s.note), reply)) return;
@@ -7006,7 +7002,7 @@ int dl_rebase(const struct dl_dirs *d, struct dl_row *row,
             "submodule", "update", "--init", "--no-fetch", "--",
             "vendor/tor", NULL
         };
-        const char *reason = dl_worktree_source_error(row->worktree);
+        const char *reason = dl_worktree_source_error(row->worktree, NULL);
         if (reason) {
             (void)snprintf(why, why_cap, "%s", reason);
             return -1;
@@ -17139,6 +17135,7 @@ static const struct dl_next_entry k_dl_next[] = {
     {"QUEUE_WRITE_FAILED", "check permissions and free space of the land state directory named in error.evidence, then retry z23 dev land @A"},
     {"OUTCOME_WRITE_FAILED", "check permissions and free space of the land state directory named in error.evidence, then retry z23 dev land @A"},
     {"WORKTREE_STATE_UNAVAILABLE", "read the path named in error.evidence, repair it, then retry z23 dev land @A"},
+    {"WORKTREE_UNAVAILABLE", "use a persistent worktree under HOME and retry z23 dev land @A --worktree=<path>"},
     {"STEP_BUSY", "wait for the holder named in error.evidence to finish, then retry z23 dev land @A"},
     {"DRIVE_BUSY", "wait for the holder named in error.evidence to finish, then retry z23 dev land @A"},
     {"DRIVE_LOCK_UNAVAILABLE", "wait for the holder named in error.evidence to finish, then retry z23 dev land @A"},
@@ -17293,7 +17290,7 @@ static void dl_handle(const struct zcl_command_request *request,
     }
     if (dl_hold_action(action, request, reply)) return;
     if (strcmp(action, "submit") == 0) {
-        dl_submit(request, false, NULL, reply);
+        dl_submit(request, false, NULL, NULL, reply);
         return;
     }
     if (strcmp(action, "fence_replace") == 0) {
@@ -17399,7 +17396,7 @@ void zcl_native_handle_dev_land_speculate(const struct zcl_command_request *requ
  * exactly the submit handler above, so none of submit's checks is duplicated.
  * The git runner is the same no-shell dl_git every other step uses. */
 void zcl_native_dev_land_submit_received(const struct zcl_command_request *request,
-                                struct zcl_command_reply *reply)
+                                const char *checkout, struct zcl_command_reply *reply)
 {
     if (!reply)
         return;
@@ -17408,7 +17405,7 @@ void zcl_native_dev_land_submit_received(const struct zcl_command_request *reque
                 "request.input was missing");
         return;
     }
-    dl_submit(request, true, NULL, reply);
+    dl_submit(request, true, NULL, checkout, reply);
 }
 
 /* The CLI-equivalent submit for tools/command/native_dev_land_plan.c: the same
@@ -17419,7 +17416,7 @@ void zcl_native_dev_land_submit_local(const struct zcl_command_request *request,
 {
     if (!reply)
         return;
-    dl_submit(request, false, refs, reply);
+    dl_submit(request, false, refs, NULL, reply);
     if (reply->exit_code != ZCL_COMMAND_EXIT_OK && reply->error.code[0] &&
         !reply->error.next_action[0]) {
         char step[sizeof(reply->error.next_action)];

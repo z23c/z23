@@ -18,8 +18,6 @@
 
 
 void zcl_native_dev_land_test_qualify_head(bool on);
-void zcl_native_dev_land_submit_received(const struct zcl_command_request *,
-                                         struct zcl_command_reply *);
 
 /* Use the real claim command against the isolated repository ledger. */
 static bool dlx_claim_fixture_guarded(const char *owner, const char *file, const char *guard)
@@ -150,7 +148,7 @@ static bool dlx_claim_case_call(struct dlx_rig *rig, unsigned mode, const char *
         zcl_native_dev_land_test_qualify_head(true);
     } else dlx_pc_submit(&c, rig, mode == 7 ? "skip" : NULL, "claim fixture");
     bool ok;
-    if (mode == 9) { zcl_native_dev_land_submit_received(&c.request, &c.reply); ok = true; }
+    if (mode == 9) { zcl_native_dev_land_submit_received(&c.request, NULL, &c.reply); ok = true; }
     else ok = dlx_run(&c);
     if (mode == 8) zcl_native_dev_land_test_qualify_head(false);
     ok = ok && dlx_claim_case_verdict(&c, rig, mode, foreign);

@@ -421,7 +421,7 @@ static void dlr_recv_submit(const struct dlr_recv *r,
     if (note)
         (void)json_push_kv_str(&in, "note", note);
     sub.input = &in;
-    zcl_native_dev_land_submit_received(&sub, reply);
+    zcl_native_dev_land_submit_received(&sub, r->root, reply);
     dlr_recv_forecast_next(r->root, reply);
     json_free(&in);
 }

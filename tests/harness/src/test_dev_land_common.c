@@ -920,7 +920,7 @@ static bool dlx_failed_admission_visible(const char *expected_tip)
     return ok;
 }
 
-static bool dlx_missing_submitter(const struct dlx_rig *rig)
+static bool dlx_missing_submitter(const struct dlx_rig *rig, const char *receiver)
 {
     struct dlx_call c;
     char moved[4096];
@@ -934,7 +934,7 @@ static bool dlx_missing_submitter(const struct dlx_rig *rig)
     bool ok = dlx_run(&c) && dlx_ok(&c);
     long long second = dlx_int(&c, "seq");
     dlx_end(&c);
-    if (!ok || second != 2 ||
+    if (!ok || second != 2 || chdir(receiver) != 0 ||
         snprintf(moved, sizeof(moved), "%s-moved", rig->clone) >= (int)sizeof(moved) ||
         rename(rig->clone, moved) != 0)
         return false;
@@ -952,9 +952,11 @@ static bool dlx_missing_submitter(const struct dlx_rig *rig)
 }
 
 /* Run only in a child: cwd and fixture environment cannot leak to other cases. */
-static bool dlx_receiver_continuity(const struct dlx_rig *rig, const char *receiver)
+static bool dlx_receiver_continuity(const struct dlx_rig *rig, const char *receiver,
+                                    const char *submitter)
 {
-    return chdir(receiver) == 0 && dlx_queue_has_one() && dlx_missing_submitter(rig);
+    return chdir(receiver) == 0 && dlx_queue_has_one() && chdir(submitter) == 0 &&
+        dlx_missing_submitter(rig, receiver);
 }
 
 static bool dlx_outside_home(const char *path)
@@ -1008,7 +1010,7 @@ bool dlx_queue_outside_home(const char *base)
     bool ok = dlx_run(&c) && dlx_ok(&c);
     dlx_end(&c);
     return ok && dlx_queue_has_one() && chdir("engine") == 0 && dlx_queue_has_one() &&
-        dlx_receiver_continuity(&rig, receiver);
+        dlx_receiver_continuity(&rig, receiver, root);
 }
 
 bool dlx_run_in_child(bool (*body)(const char *base))
@@ -1149,14 +1151,15 @@ bool dlx_step_beside_checkout(const char *base)
         !dlx_mkdir_p(proofs) || chdir(proofs) != 0)
         return false;
     dlx_isolate("step_beside");
-    if (!dlx_rig_make(&rig, "step_beside_rig") || !dlx_plant_checkout_markers(root))
+    if (!dlx_rig_make(&rig, "step_beside_rig") || !dlx_plant_checkout_markers(root) ||
+        chdir(root) != 0)
         return false;
     setenv("ZCL_LAND_PROOF_STUB", "running", 1);
     setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
     dlx_submit(&c, &rig, rig.tip);
     bool ok = dlx_run(&c) && dlx_ok(&c);
     dlx_end(&c);
-    if (!ok || chdir(root) != 0)
+    if (!ok)
         return false;
     dlx_begin(&c, "step");
     ok = dlx_run(&c) && dlx_ok(&c) && strcmp(dlx_str(&c, "state"), "started") == 0;

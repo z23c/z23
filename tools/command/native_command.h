@@ -1521,9 +1521,9 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
  * (tools/command/native_dev_land_remote.c). The first two are the narrow
  * entries it borrows from tools/command/native_dev_land.c. */
 /* Receive-only: the sending host already ran the precheck, so this entry
- * skips it. Not reachable from any input key. */
+ * skips it. checkout is the receiver's validated checkout root. */
 void zcl_native_dev_land_submit_received(const struct zcl_command_request *request,
-                                struct zcl_command_reply *reply);
+                                const char *checkout, struct zcl_command_reply *reply);
 int zcl_native_dev_land_git(const char *dir, const char *const *args,
                             char *out, size_t cap, int timeout_ms);
 /* dev.agent.worker — resident dev-only queue consumer

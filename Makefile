@@ -7789,6 +7789,7 @@ LINT_FAST_GATES := \
     check-no-raw-sqlite-in-controllers \
     check-model-validation \
     check-model-ar-lifecycle \
+    check-model-column-drift \
     check-one-write-path \
     check-before-save-hooks \
     check-pthread-create \
@@ -7901,6 +7902,7 @@ lint-changed: $(EQUIHASH_FACT_TOOL) $(LINTC_TOOL) $(FILE_SIZE_POLICY_BIN) $(TOOL
 # Keep the fast set suitable for the edit loop; move cheap recurring failures
 # there when they can save a failed landing submission.
 # check-kpi-floor (522 ms) failed land row 757's full proof lint; it is in LINT_FAST_GATES.
+# check-model-column-drift (185 ms) failed full proof lint after lint-fast passed.
 # check-no-new-bash (280 ms median) failed 2 lane full-lint runs on 2026-10-23.
 # check-no-block-index-flat (301 ms median) failed 1 lane full-lint run on 2026-10-23.
 # check-hardening-ratchet (835 ms median) failed 1 lane full-lint run on 2026-10-23.
