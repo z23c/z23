@@ -1402,6 +1402,98 @@ static int64_t dj_place_sel_int(const struct dj_call *c, const char *key)
     return v && v->type == JSON_INT ? json_get_int(v) : -1;
 }
 
+static bool dj_auto_start_input(struct dj_call *c, const char *peer, const char *rows,
+                                bool as_array)
+{
+    dj_begin(c);
+    bool ok = json_push_kv_str(&c->input, "operation", "start") &&
+        json_push_kv_str(&c->input, "peer", peer) &&
+        json_push_kv_str(&c->input, "cwd", "/work/tree") &&
+        json_push_kv_str(&c->input, "expected_head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") &&
+        json_push_kv_str(&c->input, "task", "build");
+    if (!rows) return ok;
+    if (!as_array) return ok && json_push_kv_str(&c->input, "candidates", rows);
+    struct json_value arr = {0};
+    ok = ok && json_read(&arr, rows, strlen(rows)) && json_push_kv(&c->input, "candidates", &arr);
+    json_free(&arr);
+    return ok;
+}
+
+static bool dj_auto_start_result(const struct dj_call *c, bool automatic)
+{
+    const struct json_value *p = json_get(&c->reply.data, "placement");
+    if (!dj_ok(c) || dj_fleet_calls != 1 || !dj_fleet_argv_ok ||
+        strcmp(dj_str(c, "peer"), "r2") || !dj_fleet_followup_next(c, "/opt/z23-dev"))
+        return false;
+    if (!automatic) return !p;
+    const char *peer = json_get_str(json_get(p, "selected_peer"));
+    const char *reason = json_get_str(json_get(p, "reason"));
+    return json_get_bool(json_get(p, "auto_selected")) && peer && !strcmp(peer, "worker-b") &&
+           reason && *reason && json_get_int(json_get(p, "score")) == 798 &&
+           json_get_int(json_get(p, "eligible_count")) == 1 &&
+           json_get_int(json_get(p, "considered_count")) == 3;
+}
+
+static bool dj_auto_start_refused(const struct dj_call *c, const char *exclude,
+                                  unsigned launches)
+{
+    if (c->reply.error.mutated || dj_fleet_calls || g_launch_count != launches) return false;
+    return dj_error_is(c, "NO_ELIGIBLE_PEER") && dj_int(c, "eligible_count") == 0 &&
+           dj_int(c, "candidate_count") == (*exclude ? 1 : 0) &&
+           !strcmp(dj_place_rank_str(c, 0, "exclude_reason"), exclude);
+}
+
+static int dj_auto_start_cases(void)
+{
+    static const char rows[] =
+        "[{\"peer\":\"r1\",\"reachable\":true,\"spare_cores_centi\":1200},"
+        "{\"peer\":\"worker-b\",\"host_alias\":\"r2\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,\"spare_cores_centi\":800,\"rtt_ms\":10},"
+        "{\"peer\":\"r3\",\"reachable\":false}]";
+    static const struct {
+        const char *rows, *exclude, *peer;
+        bool as_array, refused;
+    } cases[] = {
+        {rows, NULL, "auto", true, false},
+        {rows, NULL, "auto", false, false},
+        {NULL, NULL, "r2", false, false},
+        {"[{\"peer\":\"r2\",\"reachable\":false}]", "unreachable", "auto", false, true},
+        {"[{\"peer\":\"r2\",\"reachable\":true,\"spare_cores_centi\":800,\"mem_avail_mib\":256}]",
+         "insufficient_memory", "auto", true, true},
+        {NULL, "", "auto", false, true},
+        {"[{\"peer\":\"r2\",\"slot\":\"/opt/z23\",\"reachable\":true,\"spare_cores_centi\":800}]",
+         "invalid_dispatch_route", "auto", true, true},
+        {"[{\"peer\":\"r2\",\"reachable\":true,\"spare_cores_centi\":1200}]",
+         "no_dispatch_slot", "auto", true, true},
+        {"[{\"peer\":\"r2\",\"host_alias\":\"-bad\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,\"spare_cores_centi\":1200}]",
+         "invalid_dispatch_route", "auto", true, true},
+    };
+    int failures = 0;
+    zcl_fleet_job_set_test_transport(dj_fleet_transport);
+    dj_fleet_response = "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,"
+        "\"data\":{\"state\":\"started\",\"job_id\":\"job1\","
+        "\"preflight_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}";
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        struct dj_call c;
+        bool automatic = !strcmp(cases[i].peer, "auto");
+        bool ok = dj_auto_start_input(&c, cases[i].peer, cases[i].rows, cases[i].as_array);
+        if (!automatic) ok = ok && json_push_kv_str(&c.input, "peer_binary", "/opt/z23-dev");
+        const struct zcl_command_spec *spec =
+            zcl_command_registry_find(zcl_command_catalog(), "dev.fleet.job", NULL);
+        char why[256];
+        ok = ok && spec && zcl_command_registry_input_validate(spec, &c.input, why, sizeof why);
+        dj_fleet_calls = 0;
+        unsigned launches = g_launch_count;
+        if (ok) zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ok = ok && (cases[i].refused ? dj_auto_start_refused(&c, cases[i].exclude, launches)
+                                      : dj_auto_start_result(&c, automatic));
+        if (!ok) { printf("dev.fleet.job auto start row %zu... FAIL\n", i); ++failures; }
+        dj_end(&c);
+    }
+    zcl_fleet_job_set_test_transport(NULL);
+    printf("dev.fleet.job: auto start %s\n", failures ? "FAIL" : "PASS");
+    return failures;
+}
+
 static int dj_place_cases(void)
 {
     int failures = 0;
@@ -1722,6 +1814,7 @@ int test_dev_job(void)
     zcl_dev_job_set_hooks(&hooks);
     failures += dj_test_unknown_liveness(&hooks);
     failures += dj_fleet_peer_cases();
+    failures += dj_auto_start_cases();
     failures += dj_fleet_followup_cases();
     failures += dj_followup_serialization_cases();
     failures += dj_fleet_registry_rejects_argv();

@@ -3459,6 +3459,9 @@ ZCL_COMMAND_DEV_COMMAND(
     "best-first with its score or exact exclude_reason and selects the "
     "machine expected to finish soonest; with no eligible row it still "
     "answers ok with selected null and advice. "
+    "Start with peer=auto ranks candidates or roster vitals. Dispatch needs routed "
+    "candidates today."
+    " NO_ELIGIBLE_PEER starts nothing. "
     "Results are observations, not source-identity proof receipts.", 8192,
     "fleet,job,build,test,lint,place", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
     "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch", "",
