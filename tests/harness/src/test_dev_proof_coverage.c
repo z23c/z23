@@ -27,9 +27,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define DPC_LOCAL "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-#define DPC_BASE "cafecafecafecafecafecafecafecafecafecafecafe"
+/* 40 hex chars: a 20-byte commit digest. oid_decode accepts only 20 or 32. */
+#define DPC_LOCAL "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+#define DPC_BASE "cafecafecafecafecafecafecafecafecafecafe"
 #define DPC_GROUPS 3u
 
 static char g_dpc_state[4096];
@@ -851,9 +853,181 @@ static int test_dpc_inspect(void)
     return failures;
 }
 
+/* Envelope coverage-root offset. Matches COV_OFF_COVERAGE_ROOT. */
+#define DPC_OFF_COVERAGE_ROOT 24u
+
+static bool dpc_refused(const char *store, const uint8_t *envelope,
+    const uint8_t *blob, size_t blob_len,
+    const struct zcl_dev_coverage_binding *binding, uint32_t expected,
+    const char *want)
+{
+    char why[160] = {0};
+    bool admitted = zcl_dev_coverage_manifest_verify(
+        store, envelope, ZCL_DEV_COVERAGE_WIRE_BYTES, blob, blob_len,
+        binding, expected, why, sizeof(why));
+    return !admitted && strcmp(why, want) == 0;
+}
+
+/* Re-sign the unsigned prefix so a one-bit root edit is judged by the
+ * coverage-root compare, not by the signature check that precedes it. */
+static bool dpc_resign(uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES])
+{
+    static const uint8_t domain[] = "zcl.dev_proof_coverage_sig.v1";
+    uint8_t message[sizeof(domain) - 1u + ZCL_DEV_COVERAGE_UNSIGNED_WIRE_BYTES];
+    const char *signer_why = NULL;
+    (void)memcpy(message, domain, sizeof(domain) - 1u);
+    (void)memcpy(message + sizeof(domain) - 1u, envelope,
+                 ZCL_DEV_COVERAGE_UNSIGNED_WIRE_BYTES);
+    return zcl_dev_proof_signer_sign(
+        message, sizeof(message),
+        envelope + ZCL_DEV_COVERAGE_UNSIGNED_WIRE_BYTES,
+        envelope + ZCL_DEV_COVERAGE_UNSIGNED_WIRE_BYTES +
+            ZCL_DEV_PROOF_PUBKEY_BYTES,
+        &signer_why);
+}
+
+/* A leaf-shaped symlink beside the real objects. The name is 62 hex
+ * characters, the CAS leaf width under a two-character shard. */
+static bool dpc_plant_leaf_symlink(const char *store, const uint8_t root[32])
+{
+    char hex[ZCL_DEV_PROOF_ROOT_BYTES * 2u + 1u];
+    char link_path[4096];
+    zcl_hex_encode(root, ZCL_DEV_PROOF_ROOT_BYTES, hex);
+    int n = snprintf(link_path, sizeof(link_path),
+                     "%s/.zvcs/objects/%c%c/"
+                     "0123456789abcdef0123456789abcdef"
+                     "0123456789abcdef0123456789abcd",
+                     store, hex[0], hex[1]);
+    if (n < 0 || (size_t)n >= sizeof(link_path)) return false;
+    return symlink("outside-the-store", link_path) == 0;
+}
+
+static int test_dpc_symlink_log(void)
+{
+    int failures = 0;
+    char root[4096], store[4096], real_log[4096], link_log[4096];
+    test_make_tmpdir(root, sizeof(root), "dev_proof_coverage", "symlinklog");
+    dpc_isolate("symlinklog");
+    (void)snprintf(store, sizeof(store), "%s/store", root);
+    (void)snprintf(real_log, sizeof(real_log), "%s/real.log", root);
+    (void)snprintf(link_log, sizeof(link_log), "%s/test.log", root);
+    uint8_t emitted[DPC_GROUPS][32];
+    struct zcl_dev_coverage_binding binding;
+    (void)dpc_binding(&binding); /* fixed valid fixture OIDs; cannot fail */
+    TEST_CASE("dev_proof_coverage: a symlinked runner log is refused") {
+        ASSERT(dpc_fixture(store, real_log, emitted));
+        ASSERT(symlink(real_log, link_log) == 0);
+        char why[160] = {0};
+        uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES];
+        uint8_t *blob = NULL;
+        size_t blob_len = 0;
+        ASSERT(!dpc_derive(store, link_log, &binding, DPC_GROUPS, envelope,
+                           &blob, &blob_len, why, sizeof(why)));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_LOG_UNAVAILABLE) == 0);
+        free(blob);
+    }
+    TEST_END
+    dpc_restore();
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
+static int test_dpc_symlink_leaf(void)
+{
+    int failures = 0;
+    char root[4096], store[4096], log_path[4096];
+    test_make_tmpdir(root, sizeof(root), "dev_proof_coverage", "symlinkleaf");
+    dpc_isolate("symlinkleaf");
+    (void)snprintf(store, sizeof(store), "%s/store", root);
+    (void)snprintf(log_path, sizeof(log_path), "%s/test.log", root);
+    uint8_t emitted[DPC_GROUPS][32];
+    struct zcl_dev_coverage_binding binding;
+    (void)dpc_binding(&binding); /* fixed valid fixture OIDs; cannot fail */
+    TEST_CASE("dev_proof_coverage: a symlinked CAS leaf refuses enumeration") {
+        ASSERT(dpc_fixture(store, log_path, emitted));
+        ASSERT(dpc_plant_leaf_symlink(store, emitted[0]));
+        char why[160] = {0};
+        uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES];
+        uint8_t *blob = NULL;
+        size_t blob_len = 0;
+        ASSERT(!dpc_derive(store, log_path, &binding, DPC_GROUPS, envelope,
+                           &blob, &blob_len, why, sizeof(why)));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_STORE_INCOMPLETE) == 0);
+        free(blob);
+    }
+    TEST_END
+    dpc_restore();
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
+static int test_dpc_single_bit_roots(void)
+{
+    int failures = 0;
+    char root[4096], store[4096], log_path[4096];
+    test_make_tmpdir(root, sizeof(root), "dev_proof_coverage", "bittamper");
+    dpc_isolate("bittamper");
+    (void)snprintf(store, sizeof(store), "%s/store", root);
+    (void)snprintf(log_path, sizeof(log_path), "%s/test.log", root);
+    uint8_t emitted[DPC_GROUPS][32];
+    struct zcl_dev_coverage_binding binding;
+    (void)dpc_binding(&binding); /* fixed valid fixture OIDs; cannot fail */
+    TEST_CASE("dev_proof_coverage: one-bit binding or coverage-root tamper is refused") {
+        ASSERT(dpc_fixture(store, log_path, emitted));
+        char why[160] = {0};
+        uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES];
+        uint8_t *blob = NULL;
+        size_t blob_len = 0;
+        ASSERT(dpc_derive(store, log_path, &binding, DPC_GROUPS, envelope,
+                          &blob, &blob_len, why, sizeof(why)));
+
+        struct zcl_dev_coverage_binding bit = binding;
+        bit.local_commit[0] ^= 0x01;
+        ASSERT(dpc_refused(store, envelope, blob, blob_len, &bit, DPC_GROUPS,
+                           ZCL_DEV_COVERAGE_WHY_BINDING));
+        bit = binding;
+        bit.remote_base[0] ^= 0x01;
+        ASSERT(dpc_refused(store, envelope, blob, blob_len, &bit, DPC_GROUPS,
+                           ZCL_DEV_COVERAGE_WHY_BINDING));
+        bit = binding;
+        bit.child_set_root[0] ^= 0x01;
+        ASSERT(dpc_refused(store, envelope, blob, blob_len, &bit, DPC_GROUPS,
+                           ZCL_DEV_COVERAGE_WHY_BINDING));
+        bit = binding;
+        bit.impact_policy_root[0] ^= 0x01;
+        ASSERT(dpc_refused(store, envelope, blob, blob_len, &bit, DPC_GROUPS,
+                           ZCL_DEV_COVERAGE_WHY_BINDING));
+
+        envelope[DPC_OFF_COVERAGE_ROOT] ^= 0x01;
+        ASSERT(dpc_resign(envelope));
+        ASSERT(dpc_refused(store, envelope, blob, blob_len, &binding,
+                           DPC_GROUPS, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID));
+        free(blob);
+
+        uint8_t empty_env[ZCL_DEV_COVERAGE_WIRE_BYTES];
+        uint8_t *empty_blob = NULL;
+        size_t empty_len = 0;
+        why[0] = 0;
+        ASSERT(dpc_derive(NULL, NULL, &binding, 0, empty_env, &empty_blob,
+                          &empty_len, why, sizeof(why)));
+        empty_env[DPC_OFF_COVERAGE_ROOT] ^= 0x01;
+        ASSERT(dpc_resign(empty_env));
+        ASSERT(dpc_refused(NULL, empty_env, NULL, 0, &binding, 0,
+                           ZCL_DEV_COVERAGE_WHY_BLOB_INVALID));
+        free(empty_blob);
+    }
+    TEST_END
+    dpc_restore();
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 int test_dev_proof_coverage(void)
 {
     int failures = 0;
+    failures += test_dpc_symlink_log();
+    failures += test_dpc_symlink_leaf();
+    failures += test_dpc_single_bit_roots();
     failures += test_dpc_inspect();
     failures += test_dpc_real_log_shape();
     failures += test_dpc_nul_record();

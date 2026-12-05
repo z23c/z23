@@ -12,9 +12,14 @@
 #include "platform/directory_compat.h"
 #include "sha3/sha3.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* Envelope wire layout, little-endian integers (see header):
  *   0   magic[8] = "Z23COV1\0"
@@ -73,10 +78,76 @@ static bool cov_fail_group(char *why, size_t cap, const char *token,
     return false;
 }
 
+/* Equality over a root, key or commit digest. Every byte is read; the
+ * ordering comparators below stay on memcmp. */
+static bool cov_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
+}
+
 static bool cov_root_is_zero(const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES])
 {
     static const uint8_t zero[ZCL_DEV_PROOF_ROOT_BYTES] = {0};
-    return memcmp(root, zero, sizeof(zero)) == 0;
+    return cov_ct_eq(root, zero, sizeof(zero));
+}
+
+/* Read-only open of one regular file. A final symlink is not followed
+ * (O_NOFOLLOW). FIFOs are opened nonblocking and then refused, with
+ * directories, by the S_ISREG check. The caller owns the FILE and fclose
+ * closes the descriptor. */
+static FILE *cov_open_regular(const char *path)
+{
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd;
+    do {
+        fd = open(path, flags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        return NULL;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+        (void)close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) (void)close(fd);
+    return f;
+}
+
+/* The regular-file listing omits symlinks. One symlink in a shard is an
+ * object the projection did not load; skipping it would hide a leaf. */
+static bool cov_shard_symlink(const char *shard_path)
+{
+    DIR *dir = opendir(shard_path);
+    if (!dir) return true;
+    int dfd = dirfd(dir);
+    bool bad = dfd < 0;
+    while (!bad) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (!ent) {
+            bad = errno != 0;
+            break;
+        }
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        struct stat st;
+        if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            S_ISLNK(st.st_mode))
+            bad = true;
+    }
+    if (closedir(dir) != 0) return true;
+    return bad;
 }
 
 /* ── Runner-log parsing ────────────────────────────────────────────────
@@ -211,6 +282,9 @@ static bool cov_log_scan(FILE *f, struct zcl_dev_coverage_log_row *rows,
     bool continuation = false;
     size_t len;
     while ((len = cov_log_chunk(f, line)) != 0) {
+        /* A short read from an I/O error is not a clean EOF record. */
+        if (ferror(f))
+            return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_LOG_UNAVAILABLE);
         if (memchr(line, 0, len))
             return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_LOG_INVALID);
         bool terminated = len > 0 && line[len - 1] == '\n';
@@ -240,11 +314,13 @@ bool zcl_dev_coverage_log_rows(const char *log_path, uint32_t expected,
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_ARGUMENTS);
     *out_count = 0;
     if (expected == 0) return true;
-    FILE *f = fopen(log_path, "r");
+    FILE *f = cov_open_regular(log_path);
     if (!f) return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_LOG_UNAVAILABLE);
     bool ok = cov_log_scan(f, rows, rows_cap, out_count, why, why_len);
-    (void)fclose(f);
+    int closed = fclose(f);
     if (!ok) return false;
+    if (closed != 0)
+        return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_LOG_UNAVAILABLE);
     if (*out_count != expected)
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_COUNT_MISMATCH);
     return true;
@@ -283,21 +359,23 @@ static bool cov_store_load_leaf(const char *path,
     struct zcl_dev_verdict_leaf_v1 *leaf, bool *eligible)
 {
     *eligible = false;
-    FILE *f = fopen(path, "rb");
+    FILE *f = cov_open_regular(path);
     if (!f) return false;
     uint8_t wire[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
     size_t got = fread(wire, 1, sizeof(wire), f);
     int extra = fgetc(f);
-    (void)fclose(f);
-    if (got != sizeof(wire) || extra != EOF) return false;
+    bool io_err = ferror(f) != 0;
+    if (fclose(f) != 0) io_err = true;
+    if (io_err || got != sizeof(wire) || extra != EOF) return false;
     char why[80];
     uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
     if (!zcl_dev_verdict_leaf_parse(wire, sizeof(wire), leaf,
                                     why, sizeof(why)) ||
         !zcl_dev_verdict_leaf_root(leaf, derived, why, sizeof(why)) ||
-        memcmp(derived, root, sizeof(derived)) != 0)
+        !cov_ct_eq(derived, root, sizeof(derived)))
         return false;
     char group[ZCL_DEV_VERDICT_LEAF_GROUP_BYTES];
+    if ((size_t)leaf->group_len >= sizeof(group)) return false;
     (void)memcpy(group, leaf->group, leaf->group_len);
     group[leaf->group_len] = 0;
     *eligible = zcl_dev_verdict_leaf_verify(leaf, leaf->key, group,
@@ -312,7 +390,8 @@ static bool cov_enumerate_shard(struct cov_store *store, size_t *cap,
     char *why, size_t why_len)
 {
     struct platform_directory_list files = {0};
-    if (!platform_directory_list_regular_sorted(shard_path, &files))
+    if (cov_shard_symlink(shard_path) ||
+        !platform_directory_list_regular_sorted(shard_path, &files))
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_STORE_INCOMPLETE);
     bool ok = true;
     for (size_t i = 0; i < files.count && ok; i++) {
@@ -380,8 +459,9 @@ static bool cov_store_enumerate(const char *store_root, struct cov_store *store,
     store->present = true;
 
     char objects_path[4096];
-    if (snprintf(objects_path, sizeof(objects_path), "%s/%s", store_root,
-                 COV_OBJECTS_SUBDIR) >= (int)sizeof(objects_path))
+    int objects_n = snprintf(objects_path, sizeof(objects_path), "%s/%s",
+                             store_root, COV_OBJECTS_SUBDIR);
+    if (objects_n < 0 || objects_n >= (int)sizeof(objects_path))
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_ARGUMENTS);
     /* A store root that never received a leaf has no object tree yet (a
      * proof whose every executed group was unqualified): complete and empty,
@@ -444,7 +524,8 @@ static bool cov_classify(const struct cov_store *store,
     *n_pass = 0;
     for (size_t i = 0; i < store->count; i++) {
         const struct cov_leaf *leaf = &store->leaves[i];
-        if (!leaf->eligible || memcmp(leaf->leaf.key, key, 32) != 0 ||
+        if (!leaf->eligible ||
+            !cov_ct_eq(leaf->leaf.key, key, ZCL_DEV_VERDICT_LEAF_KEY_BYTES) ||
             !cov_leaf_group_matches(&leaf->leaf, group_len, group))
             continue;
         if (leaf->leaf.verdict == ZCL_DEV_VERDICT_LEAF_FAIL) {
@@ -467,7 +548,8 @@ static bool cov_classify(const struct cov_store *store,
         for (size_t i = 0; i < n_listed; i++) {
             bool found = false;
             for (size_t j = 0; j < *n_pass; j++) {
-                if (memcmp(listed[i], pass_roots[j], 32) == 0) {
+                if (cov_ct_eq(listed[i], pass_roots[j],
+                              ZCL_DEV_PROOF_ROOT_BYTES)) {
                     found = true;
                     break;
                 }
@@ -674,14 +756,15 @@ static bool cov_envelope_binding(const uint8_t *wire,
         wire[COV_OFF_LOCAL_LEN] != binding->local_commit_len ||
         wire[COV_OFF_BASE_LEN] != binding->remote_base_len ||
         (binding->local_commit_len &&
-         memcmp(wire + COV_OFF_LOCAL, binding->local_commit,
-                binding->local_commit_len) != 0) ||
+         !cov_ct_eq(wire + COV_OFF_LOCAL, binding->local_commit,
+                    binding->local_commit_len)) ||
         (binding->remote_base_len &&
-         memcmp(wire + COV_OFF_BASE, binding->remote_base,
-                binding->remote_base_len) != 0) ||
-        memcmp(wire + COV_OFF_CHILD_SET_ROOT, binding->child_set_root, 32) != 0 ||
-        memcmp(wire + COV_OFF_IMPACT_ROOT, binding->impact_policy_root,
-               32) != 0)
+         !cov_ct_eq(wire + COV_OFF_BASE, binding->remote_base,
+                    binding->remote_base_len)) ||
+        !cov_ct_eq(wire + COV_OFF_CHILD_SET_ROOT, binding->child_set_root,
+                   ZCL_DEV_PROOF_ROOT_BYTES) ||
+        !cov_ct_eq(wire + COV_OFF_IMPACT_ROOT, binding->impact_policy_root,
+                   ZCL_DEV_PROOF_ROOT_BYTES))
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_BINDING);
     return true;
 }
@@ -815,7 +898,8 @@ static bool cov_derive_resolve(const char *store_root,
     for (uint32_t r = 0; r < n_rows; r++) {
         bool found = rows[r].unqualified;
         for (size_t i = 0; i < resolved[r].n_roots; i++) {
-            if (memcmp(resolved[r].roots[i], rows[r].root, 32) == 0) {
+            if (cov_ct_eq(resolved[r].roots[i], rows[r].root,
+                          ZCL_DEV_PROOF_ROOT_BYTES)) {
                 found = true;
                 break;
             }
@@ -945,7 +1029,7 @@ static bool cov_verify_rows_extract(const uint8_t *blob, size_t blob_len,
     *n_listed_out = NULL;
     uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
     cov_coverage_root(blob, blob_len, derived);
-    if (memcmp(derived, coverage_root, 32) != 0)
+    if (!cov_ct_eq(derived, coverage_root, ZCL_DEV_PROOF_ROOT_BYTES))
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID);
     size_t consumed = 0;
     if (!cov_blob_rows(blob, blob_len, row_count, &consumed) ||
@@ -1048,7 +1132,8 @@ bool zcl_dev_coverage_manifest_verify(const char *store_root,
         /* The empty mandatory set has exactly one encoding. */
         uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
         cov_coverage_root(blob, 0, derived);
-        return (blob_len == 0 && memcmp(derived, coverage_root, 32) == 0) ||
+        return (blob_len == 0 &&
+                cov_ct_eq(derived, coverage_root, ZCL_DEV_PROOF_ROOT_BYTES)) ||
                cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID);
     }
 
