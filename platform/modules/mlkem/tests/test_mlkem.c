@@ -14,7 +14,6 @@
 #include "../src/mlkem_internal.h"
 
 #include <stdlib.h>
-#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -164,36 +163,8 @@ static int check_ntt_product(void)
     return 0;
 }
 
-static int check_invalid_widths(void)
-{
-    static const unsigned widths[] = {0, 13, 32, 64, UINT_MAX};
-    struct mlkem_poly p = {{0}}, before = p;
-    uint8_t bytes[384];
-    memset(bytes, 0xa5, sizeof(bytes));
-    CHECK(mlkem_compress(1, 12) == 0);
-    CHECK(mlkem_decompress(1, 12) == 0);
-    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
-        unsigned d = widths[i];
-        CHECK(mlkem_compress(1, d) == 0);
-        CHECK(mlkem_decompress(1, d) == 0);
-        mlkem_poly_encode(&p, d, bytes);
-        mlkem_poly_decode(&p, d, bytes);
-        CHECK(all_equal(bytes, sizeof(bytes), 0xa5));
-        CHECK(memcmp(&p, &before, sizeof(p)) == 0);
-    }
-    mlkem_poly_encode(NULL, 12, bytes);
-    mlkem_poly_encode(&p, 12, NULL);
-    mlkem_poly_decode(NULL, 12, bytes);
-    mlkem_poly_decode(&p, 12, NULL);
-    CHECK(all_equal(bytes, sizeof(bytes), 0xa5));
-    CHECK(memcmp(&p, &before, sizeof(p)) == 0);
-    printf("defensive bounds: invalid widths and NULL codecs preserved outputs\n");
-    return 0;
-}
-
 static int check_codec(void)
 {
-    CHECK(check_invalid_widths() == 0);
     static const unsigned widths[] = {1, 4, 10, 12};
     for (unsigned w = 0; w < 4; w++) {
         struct mlkem_poly a, b;

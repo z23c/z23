@@ -14,6 +14,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "vcs/package_verify_capabilities.h"
+#include "vcs_pq_span_internal.h"
 
 #include "package_prepare_internal.h"
 
@@ -1185,23 +1186,9 @@ bool vcs_package_verify_capabilities(const struct vcs_pkgcap_options *options,
 
 /* Signed capability attestations authenticate an auditor's claim, not the
  * completeness of the source scanner above. No I/O or allocation below. */
-struct pkgcap_pq_span { const void *ptr; size_t len; };
 
 /* Reject wrap before any dereference, including optional and oversized spans.
  * Inputs are mutually disjoint too; output capacity means the FULL capacity. */
-static bool pkgcap_pq_spans(const struct pkgcap_pq_span *spans, size_t count)
-{
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t a = (uintptr_t)spans[i].ptr;
-        if (!a || spans[i].len > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)spans[j].ptr;
-            if (a < b + spans[j].len && b < a + spans[i].len)
-                return false;
-        }
-    }
-    return true;
-}
 
 static bool pkgcap_pq_name(const char name[64])
 {
@@ -1256,12 +1243,12 @@ bool vcs_pkg_verify_caps_pq_sign(const struct vcs_pkg_verify_caps_pq *proof,
     const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
     size_t *out_len)
 {
-    const struct pkgcap_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {proof, sizeof(*proof)}, {sk, sk_len},
         {out, out_cap}, {out_len, sizeof(*out_len)}
     };
     /* raw-return-ok: malformed/aliased buffers must remain untouched. */
-    if (!pkgcap_pq_spans(spans, sizeof(spans) / sizeof(spans[0]))) return false;
+    if (!vcs_pq_spans_disjoint(spans, sizeof(spans) / sizeof(spans[0]))) return false;
     *out_len = 0;
     if (sk_len != VCS_PKG_VERIFY_CAPS_PQ_SK_BYTES ||
         out_cap < VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES) return false;
@@ -1293,12 +1280,12 @@ bool vcs_pkg_verify_caps_pq_sign(const struct vcs_pkg_verify_caps_pq *proof,
 bool vcs_pkg_verify_caps_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t *expected_auditor_pk, struct vcs_pkg_verify_caps_pq *out)
 {
-    const struct pkgcap_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {wire, wire_len}, {out, sizeof(*out)}, {expected_auditor_pk, 48}
     };
     size_t count = expected_auditor_pk ? 3 : 2;
     /* raw-return-ok: do not access wrapped, null or overlapping buffers. */
-    if (!pkgcap_pq_spans(spans, count)) return false;
+    if (!vcs_pq_spans_disjoint(spans, count)) return false;
     if (wire_len != VCS_PKG_VERIFY_CAPS_PQ_WIRE_BYTES) return false;
     /* Pin check intentionally precedes expensive signature verification. */
     if (expected_auditor_pk && memcmp(expected_auditor_pk, wire + 96, 48))

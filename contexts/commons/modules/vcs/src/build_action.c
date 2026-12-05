@@ -1096,11 +1096,13 @@ struct build_pq_span { const void *p; size_t n; };
 static bool build_pq_disjoint(const struct build_pq_span *s, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
-        uintptr_t a = (uintptr_t)s[i].p;
-        if (!a || s[i].n > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)s[j].p;
-            if (a < b + s[j].n && b < a + s[i].n) return false;
+        uintptr_t lo = (uintptr_t)s[i].p;
+        if (lo == 0 || s[i].n > UINTPTR_MAX - lo) return false;
+        uintptr_t hi = lo + s[i].n;
+        for (size_t j = i + 1; j < count; ++j) {
+            uintptr_t olo = (uintptr_t)s[j].p;
+            if (olo == 0 || s[j].n > UINTPTR_MAX - olo) return false;
+            if (lo < olo + s[j].n && olo < hi) return false;
         }
     }
     return true;

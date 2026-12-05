@@ -3,6 +3,7 @@
  * package_accept — implementation. See vcs/package_accept.h. */
 
 #include "vcs/package_accept.h"
+#include "vcs_pq_span_internal.h"
 
 #include "base/cleanse.h"
 #include "base/serialize_le.h"
@@ -357,26 +358,7 @@ bool vcs_package_accept_lookup(const struct vcs_package_accept *accept,
 }
 
 /* The PQ statement codec deliberately does not access the acceptance store. */
-struct accept_pq_range {
-    const void *ptr;
-    size_t len;
-};
 
-static bool accept_pq_ranges(const struct accept_pq_range *ranges, size_t count)
-{
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t start = (uintptr_t)ranges[i].ptr;
-        if (!start || ranges[i].len > UINTPTR_MAX - start)
-            return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t other = (uintptr_t)ranges[j].ptr;
-            if (start < other + ranges[j].len &&
-                other < start + ranges[i].len)
-                return false;
-        }
-    }
-    return true;
-}
 
 static bool accept_pq_name_char(unsigned char c)
 {
@@ -439,11 +421,11 @@ bool vcs_package_accept_pq_sign(const struct vcs_package_accept_pq *acceptance,
     const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
     size_t *out_len)
 {
-    const struct accept_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {acceptance, sizeof(*acceptance)}, {sk, sk_len}, {out, out_cap},
         {out_len, sizeof(*out_len)},
     };
-    if (!accept_pq_ranges(ranges, sizeof(ranges) / sizeof(ranges[0])))
+    if (!vcs_pq_spans_disjoint(ranges, sizeof(ranges) / sizeof(ranges[0])))
         LOG_FAIL("vcs.accept.pq", "sign invalid or overlapping ranges");
     if (sk_len != VCS_PACKAGE_ACCEPT_PQ_SK_BYTES ||
         out_cap < VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES || !accept_pq_valid(acceptance))
@@ -474,12 +456,12 @@ bool vcs_package_accept_pq_sign(const struct vcs_package_accept_pq *acceptance,
 bool vcs_package_accept_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t *operator_pk_pin, struct vcs_package_accept_pq *out)
 {
-    const struct accept_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {wire, wire_len}, {out, sizeof(*out)},
         {operator_pk_pin, VCS_PACKAGE_ACCEPT_PQ_PK_BYTES},
     };
     size_t count = operator_pk_pin ? 3u : 2u;
-    if (!accept_pq_ranges(ranges, count) ||
+    if (!vcs_pq_spans_disjoint(ranges, count) ||
         wire_len != VCS_PACKAGE_ACCEPT_PQ_WIRE_BYTES)
         LOG_FAIL("vcs.accept.pq", "verify invalid length or overlapping ranges");
     struct vcs_package_accept_pq decoded = {0};
@@ -502,8 +484,8 @@ bool vcs_package_accept_pq_matches_acceptance(
     const struct vcs_package_accept_pq *a,
     const struct vcs_package_accept_pq *b)
 {
-    const struct accept_pq_range ranges[] = {{a, sizeof(*a)}, {b, sizeof(*b)}};
-    if (!accept_pq_ranges(ranges, 2))
+    const struct vcs_pq_span ranges[] = {{a, sizeof(*a)}, {b, sizeof(*b)}};
+    if (!vcs_pq_spans_disjoint(ranges, 2))
         LOG_FAIL("vcs.accept.pq", "match invalid or overlapping ranges");
     if (!accept_pq_valid(a) || !accept_pq_valid(b))
         LOG_FAIL("vcs.accept.pq", "match noncanonical statement");

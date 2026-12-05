@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: Canonical signed publication intents; no execution authority. */
 #include "vcs/zcode_publication.h"
+#include "vcs_pq_span_internal.h"
 #include "vcs/signed_evidence.h"
 #include "vcs/vcs_object.h"
 #include <stdlib.h>
@@ -1173,20 +1174,7 @@ bool vcs_zcode_remote_receipt_v2_store_verified(
 }
 
 /* The PQ codec stages every write so refusal cannot alter caller storage. */
-struct publication_pq_span { const void *ptr; size_t len; };
 
-static bool publication_pq_disjoint(const struct publication_pq_span *s, size_t n)
-{
-    for (size_t i = 0; i < n; ++i) {
-        uintptr_t a = (uintptr_t)s[i].ptr;
-        if (!a || s[i].len > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)s[j].ptr;
-            if (a < b + s[j].len && b < a + s[i].len) return false;
-        }
-    }
-    return true;
-}
 
 static bool publication_pq_token(const char *s, size_t n)
 {
@@ -1245,8 +1233,8 @@ static void publication_pq_decode(const uint8_t *wire,
 bool zcode_publication_pq_id(const struct zcode_publication_pq *p,
     uint8_t out_id[32])
 {
-    const struct publication_pq_span spans[] = {{p, sizeof(*p)}, {out_id, 32}};
-    if (!publication_pq_disjoint(spans, 2)) return false;
+    const struct vcs_pq_span spans[] = {{p, sizeof(*p)}, {out_id, 32}};
+    if (!vcs_pq_spans_disjoint(spans, 2)) return false;
     if (!publication_pq_valid(p)) return false;
     uint8_t body[ZCODE_PUBLICATION_PQ_BODY_BYTES], digest[32];
     publication_pq_body(p, body);
@@ -1274,9 +1262,9 @@ static bool publication_pq_authenticate(const uint8_t *wire,
 bool zcode_publication_pq_sign(const struct zcode_publication_pq *p,
     const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    const struct publication_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {p, sizeof(*p)}, {sk, 96}, {out, out_cap}, {out_len, sizeof(*out_len)}};
-    if (!publication_pq_disjoint(spans, 4)) return false;
+    if (!vcs_pq_spans_disjoint(spans, 4)) return false;
     if (out_cap < ZCODE_PUBLICATION_PQ_WIRE_BYTES) return false;
     if (!publication_pq_valid(p) || memcmp(p->publisher_pk, sk + 48, 48)) return false;
     uint8_t wire[ZCODE_PUBLICATION_PQ_WIRE_BYTES] = {0};
@@ -1299,9 +1287,9 @@ bool zcode_publication_pq_sign(const struct zcode_publication_pq *p,
 bool zcode_publication_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t pinned_pk[48], struct zcode_publication_pq *out)
 {
-    const struct publication_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {wire, wire_len}, {out, sizeof(*out)}, {pinned_pk, 48}};
-    if (!publication_pq_disjoint(spans, pinned_pk ? 3 : 2)) return false;
+    if (!vcs_pq_spans_disjoint(spans, pinned_pk ? 3 : 2)) return false;
     if (wire_len != ZCODE_PUBLICATION_PQ_WIRE_BYTES) return false;
     struct zcode_publication_pq parsed = {0};
     uint8_t body[ZCODE_PUBLICATION_PQ_BODY_BYTES];
@@ -1320,9 +1308,9 @@ bool zcode_publication_pq_verify(const uint8_t *wire, size_t wire_len,
 bool zcode_publication_pq_chains_from(const struct zcode_publication_pq *next,
     const struct zcode_publication_pq *previous)
 {
-    const struct publication_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {next, sizeof(*next)}, {previous, sizeof(*previous)}};
-    if (!publication_pq_disjoint(spans, 2)) return false;
+    if (!vcs_pq_spans_disjoint(spans, 2)) return false;
     if (!publication_pq_valid(next) || !publication_pq_valid(previous)) return false;
     if (previous->revision == UINT64_MAX ||
         next->revision != previous->revision + 1) return false;

@@ -2,6 +2,7 @@
  * purpose: Canonical human confirmation and inert build-release evidence. */
 
 #include "vcs/build_release_qualification.h"
+#include "vcs_pq_span_internal.h"
 
 #include "base/bytes.h"
 #include "base/cleanse.h"
@@ -308,20 +309,7 @@ enum vcs_build_release_evidence_error vcs_build_release_qualification_v2_root(
 }
 
 /* PQ qualification v1: fixed fields, little-endian integers, then signature. */
-struct brqp_span { const void *p; size_t n; };
 
-static bool brqp_disjoint(const struct brqp_span *s, size_t count)
-{
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t a = (uintptr_t)s[i].p;
-        if (!s[i].p || s[i].n > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)s[j].p;
-            if (a < b + s[j].n && b < a + s[i].n) return false;
-        }
-    }
-    return true;
-}
 
 static bool brqp_character(unsigned char c, bool target)
 {
@@ -406,10 +394,10 @@ static bool brqp_signature(const uint8_t *wire, const uint8_t *pk)
 bool vcs_build_release_qual_pq_sign(const struct vcs_build_release_qual_pq *q,
     const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    const struct brqp_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {q, sizeof *q}, {sk, 96}, {out, out_cap}, {out_len, sizeof *out_len}
     };
-    if (!brqp_disjoint(spans, 4)) return false;
+    if (!vcs_pq_spans_disjoint(spans, 4)) return false;
     if (out_cap < VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES) return false;
     if (!brqp_valid(q) || memcmp(sk + 48, q->qualifier_pk, 48)) return false;
     uint8_t wire[VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES];
@@ -431,11 +419,11 @@ bool vcs_build_release_qual_pq_sign(const struct vcs_build_release_qual_pq *q,
 bool vcs_build_release_qual_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t *optional_qualifier_pin, struct vcs_build_release_qual_pq *out)
 {
-    const struct brqp_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {wire, wire_len}, {out, sizeof *out}, {optional_qualifier_pin, 48}
     };
     size_t count = optional_qualifier_pin ? 3 : 2;
-    if (!brqp_disjoint(spans, count)) return false;
+    if (!vcs_pq_spans_disjoint(spans, count)) return false;
     if (wire_len != VCS_BUILD_RELEASE_QUAL_PQ_WIRE_BYTES) return false;
     struct vcs_build_release_qual_pq q;
     brqp_decode(wire, &q);
@@ -461,11 +449,11 @@ bool vcs_build_release_qual_pq_matches_release(
 {
     size_t tag_n = brqp_input_text_size(release_tag, 32);
     size_t target_n = brqp_input_text_size(target_triple, 64);
-    const struct brqp_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {q, sizeof *q}, {release_root, 32}, {manifest_root, 32},
         {release_tag, tag_n}, {target_triple, target_n}
     };
-    if (!brqp_disjoint(spans, 5) || !tag_n || !target_n) return false;
+    if (!vcs_pq_spans_disjoint(spans, 5) || !tag_n || !target_n) return false;
     if (!brqp_valid(q)) return false;
     return !memcmp(q->release_root, release_root, 32) &&
            !memcmp(q->manifest_root, manifest_root, 32) &&

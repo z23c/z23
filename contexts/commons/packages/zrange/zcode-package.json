@@ -9,7 +9,7 @@
   "dependencies": [
     {
       "name": "zsemver/zsemver",
-      "root": "f11fdc3c476501bf6ed1eaa7cd0a68c6d9338473699bfc158d226dcef4ff51c4",
+      "root": "25d0914b276ecb026e172f552c77ac66cf7122ff49182a77d5921ab83aee3886",
       "semver": "0.1.0"
     }
   ],

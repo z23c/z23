@@ -9,7 +9,7 @@
   "dependencies": [
     {
       "name": "zmap/zmap",
-      "root": "12730a87c901f5f7ebd268a3f34af7f41ed17a2ae4ce22a81742b3f4c6dd2cf1",
+      "root": "b9c5fec187784aa8a213de81ba4820c53dd2e34953ae6fc5527ef92ec6ce59b3",
       "semver": "0.1.0"
     }
   ],

@@ -2,6 +2,7 @@
  * purpose: Durable signed receipt for one independently verified work pull. */
 
 #include "vcs/zcode_work_pull_receipt.h"
+#include "vcs_pq_span_internal.h"
 
 #include "base/bytes.h"
 #include "base/cleanse.h"
@@ -385,25 +386,7 @@ static const uint8_t pull_pq_magic[12] = {
     'Z', '2', '3', 'W', 'P', 'P', 'Q', 0, 1, 0, 1, 0
 };
 
-struct pull_pq_range {
-    const void *data;
-    size_t size;
-};
 
-static bool pull_pq_disjoint(const struct pull_pq_range *ranges, size_t count)
-{
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t a = (uintptr_t)ranges[i].data;
-        if (!a || ranges[i].size > UINTPTR_MAX - a)
-            return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)ranges[j].data;
-            if (a < b + ranges[j].size && b < a + ranges[i].size)
-                return false;
-        }
-    }
-    return true;
-}
 
 static bool pull_pq_target_char(unsigned char c)
 {
@@ -465,11 +448,11 @@ bool zcode_work_pull_pq_sign(const struct zcode_work_pull_pq *r,
     const uint8_t sk[96], const uint8_t pk[48],
     uint8_t out[VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES])
 {
-    const struct pull_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {r, sizeof(*r)}, {sk, 96}, {pk, 48},
         {out, VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES},
     };
-    if (!pull_pq_disjoint(ranges, 4))
+    if (!vcs_pq_spans_disjoint(ranges, 4))
         return false;
     if (!pull_pq_shape(r) || memcmp(pk, sk + 48, 48) != 0 ||
         memcmp(pk, r->worker_pk, 48) != 0)
@@ -513,10 +496,10 @@ bool zcode_work_pull_pq_verify(const uint8_t *wire, size_t wire_len,
     uint64_t now, const uint8_t expected_worker[48],
     struct zcode_work_pull_pq *out)
 {
-    const struct pull_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {wire, wire_len}, {out, sizeof(*out)}, {expected_worker, 48},
     };
-    if (!pull_pq_disjoint(ranges, expected_worker ? 3 : 2) ||
+    if (!vcs_pq_spans_disjoint(ranges, expected_worker ? 3 : 2) ||
         wire_len != VCS_ZCODE_WORK_PULL_PQ_WIRE_BYTES)
         return false;
     if (memcmp(wire, pull_pq_magic, sizeof(pull_pq_magic)) != 0)

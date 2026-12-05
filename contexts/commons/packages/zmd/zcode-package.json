@@ -8,12 +8,12 @@
   "source_dir": "src",
   "dependencies": [
     {
-      "root": "90b5f8be68870258a747691ca8d469be54538804061d1432eb9a9c88766536af",
+      "root": "2b0c7be9ab16481cc1c447ad3744772dd91a15761e1fd3bbd8e0169772a952ad",
       "name": "zutf8/zutf8",
       "semver": "0.1.0"
     },
     {
-      "root": "999e7bfed0c4c3a097ae651e2d0ba9781591e8ed766b46549ac357998bdb39ae",
+      "root": "5b4f7db51d0e32fd1a48c8671b8ab9c57a0d64b4c094dd76087e4dd3fb0a0f42",
       "name": "zhtml/zhtml",
       "semver": "0.1.0"
     }

@@ -137,6 +137,7 @@ ZCL_WINDOWS_ACCEPTANCE_bundle_exporter_refusal_SOURCES := \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_bundle_exporter_refusal_FLAGS := -DZCL_TESTING
+ZCL_WINDOWS_ACCEPTANCE_bundle_exporter_refusal_LIBS := -l:libwinpthread.a
 ZCL_WINDOWS_ACCEPTANCE_cli_render_env_SOURCES := \
 	platform/modules/platform/tests/cli_render_env_windows_acceptance.c \
 	tools/command/cli_render.c \
@@ -462,8 +463,11 @@ ZCL_WINDOWS_ACCEPTANCE_directory_compat_SOURCES := \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_directory_transaction_SOURCES := \
 	platform/modules/platform/tests/directory_transaction_windows_acceptance.c \
+	platform/modules/platform/src/directory_compat.c \
 	platform/modules/platform/src/directory_path_pin.c \
 	platform/modules/platform/src/directory_transaction.c \
+	platform/modules/platform/src/private_destination.c \
+	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/base/src/safe_alloc.c

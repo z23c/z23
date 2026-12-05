@@ -9,7 +9,7 @@
   "dependencies": [
     {
       "name": "zsha1/zsha1",
-      "root": "ac2439ce46505d82616c16db7a3a2690f249d4fd5a379ea0ebf57d4b4ec2792b",
+      "root": "de80f89480f2341a26b4fbb12138f320c6e755fea9dcb389bc857c08c93a3072",
       "semver": "0.1.0"
     }
   ],

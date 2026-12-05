@@ -15,6 +15,7 @@
  * swarm engine's job and the caller drives it. */
 
 #include "vcs/package_attest_transport.h"
+#include "vcs_pq_span_internal.h"
 
 #include "vcs/blob_store.h"
 #include "vcs/package_attest.h"
@@ -453,20 +454,7 @@ enum vcs_package_attest_transport_result vcs_package_attest_transport_admit(
 #include "base/serialize_le.h"
 
 #define ATT_PQ_DOMAIN "z23.commons.attest_transport.pq.v1"
-struct att_pq_region { const void *ptr; size_t len; };
 
-static bool att_pq_regions(const struct att_pq_region *r, size_t count)
-{
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t a = (uintptr_t)r[i].ptr;
-        if (!a || r[i].len > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)r[j].ptr;
-            if (a < b + r[j].len && b < a + r[i].len) return false;
-        }
-    }
-    return true;
-}
 
 static bool att_pq_label(const char label[64])
 {
@@ -512,9 +500,9 @@ static void att_pq_decode(const uint8_t *w, struct vcs_attest_transport_pq *v)
 bool vcs_attest_transport_pq_sign(const struct vcs_attest_transport_pq *v,
     const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    const struct att_pq_region r[] = {
+    const struct vcs_pq_span r[] = {
         {v, sizeof(*v)}, {sk, 96}, {out, out_cap}, {out_len, sizeof(*out_len)}};
-    if (!att_pq_regions(r, 4) || out_cap < VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES)
+    if (!vcs_pq_spans_disjoint(r, 4) || out_cap < VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES)
         LOG_RETURN(false, ATT_LOG, "PQ signing regions invalid");
     if (v->hop_count > 16u || !att_pq_label(v->peer_label))
         LOG_RETURN(false, ATT_LOG, "PQ signing metadata invalid");
@@ -539,9 +527,9 @@ bool vcs_attest_transport_pq_sign(const struct vcs_attest_transport_pq *v,
 bool vcs_attest_transport_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t *sender_pin, struct vcs_attest_transport_pq *out)
 {
-    const struct att_pq_region r[] = {
+    const struct vcs_pq_span r[] = {
         {wire, wire_len}, {out, sizeof(*out)}, {sender_pin, 48}};
-    if (!att_pq_regions(r, sender_pin ? 3 : 2) ||
+    if (!vcs_pq_spans_disjoint(r, sender_pin ? 3 : 2) ||
         wire_len != VCS_ATTEST_TRANSPORT_PQ_WIRE_BYTES)
         LOG_RETURN(false, ATT_LOG, "PQ verification regions invalid");
     struct vcs_attest_transport_pq v = {0};
@@ -560,9 +548,9 @@ bool vcs_attest_transport_pq_verify(const uint8_t *wire, size_t wire_len,
 bool vcs_attest_transport_pq_matches_peer(const struct vcs_attest_transport_pq *v,
     const uint8_t peer_pk[48], const char peer_label[64])
 {
-    const struct att_pq_region r[] = {
+    const struct vcs_pq_span r[] = {
         {v, sizeof(*v)}, {peer_pk, 48}, {peer_label, 64}};
-    if (!att_pq_regions(r, 3))
+    if (!vcs_pq_spans_disjoint(r, 3))
         LOG_RETURN(false, ATT_LOG, "PQ peer regions invalid");
     if (v->hop_count > 16u || !att_pq_label(v->peer_label) || !att_pq_label(peer_label))
         LOG_RETURN(false, ATT_LOG, "PQ peer metadata invalid");

@@ -9,7 +9,7 @@
   "dependencies": [
     {
       "name": "zsha256/zsha256",
-      "root": "1718606af180103a3c718da2ead41711d49541c7ccd510c0ab3e87d33dfc801d",
+      "root": "83dfdf89a385cef5fbc2be3495f7b8d98ba1cc6323213b0e21cbaaa26ab4cd0b",
       "semver": "0.1.0"
     }
   ],

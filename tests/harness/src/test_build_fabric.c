@@ -7292,14 +7292,6 @@ static int bf_feedback_numbers(void)
 #include "slhdsa/slhdsa.h"
 #include "base/cleanse.h"
 
-/* Fixture randomness only: deliberately reproducible and never production RNG. */
-static bool bf_pq_fixture_random(void *context, uint8_t *out, size_t len)
-{
-    uint8_t *counter = context;
-    for (size_t i = 0; i < len; ++i) out[i] = (*counter)++;
-    return true;
-}
-
 static void bf_pq_invalid_numeric(struct vcs_build_release_qual_pq *bad,
                                   unsigned invalid)
 {

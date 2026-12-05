@@ -129,6 +129,9 @@ int test_zcode_review_outbox(void)
             findings, sizeof(findings) - 1u, &slot, &saved), BOOT_REVIEW_OUTBOX_INVALID);
         PASS();
     } _test_next:;
-    if (store) vcs_package_store_close(store); if (db.open) node_db_close(&db); if (dir[0]) test_rm_rf(dir); if (dir2[0]) test_rm_rf(dir2);
+    if (store) vcs_package_store_close(store);
+    if (db.open) node_db_close(&db);
+    if (dir[0]) test_rm_rf(dir);
+    if (dir2[0]) test_rm_rf(dir2);
     return failures;
 }

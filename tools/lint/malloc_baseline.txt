@@ -65,8 +65,6 @@ contexts/commons/packages/zvec/src/zvec.c:malloc
 contexts/commons/packages/zvec/tests/test_zvec.c:malloc
 contexts/commons/packages/zwalk/src/zwalk.c:malloc
 contexts/commons/packages/zwalk/src/zwalk.c:realloc
-engine/entry/cli.c:malloc
-engine/entry/cli.c:realloc
 engine/entry/main_cli_modes.c:malloc
 engine/entry/main_cli_modes.c:realloc
 platform/adapters/outbound/persistence/src/block_log_file.c:calloc

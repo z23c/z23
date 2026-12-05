@@ -1618,7 +1618,7 @@ static int zv_pq_sign_null(const struct zv_pq_ctx *ctx)
 
 /* Inputs live inside the output buffer. Each is a true copy, so only the
  * alias rule stands between the call and a successful signature. */
-static int zv_pq_sign_alias(const struct zv_pq_ctx *ctx)
+static int zv_pq_sign_alias_ctx(const struct zv_pq_ctx *ctx)
 {
     int failures = 0;
     const struct zv_pq_keys *k = &ctx->authority_a;
@@ -2010,7 +2010,7 @@ static int zv_pq_suite(void)
         failures += zv_pq_verify_alias();
         failures += zv_pq_verify_null_and_wrap();
         failures += zv_pq_sign_null(&ctx);
-        failures += zv_pq_sign_alias(&ctx);
+        failures += zv_pq_sign_alias_ctx(&ctx);
         failures += zv_pq_sign_extents(&ctx);
         failures += zv_pq_sign_adjacent_and_wrap(&ctx);
         failures += zv_pq_sign_keys(&ctx);

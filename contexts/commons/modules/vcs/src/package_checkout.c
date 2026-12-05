@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "vcs/package_checkout.h"
+#include "vcs_pq_span_internal.h"
 
 #if defined(_WIN32)
 #include <string.h>
@@ -352,31 +353,13 @@ enum vcs_package_checkout_result vcs_package_checkout(
 #include "base/cleanse.h"
 #include "base/serialize_le.h"
 
-struct checkout_pq_range {
-    const void *ptr;
-    size_t len;
-};
 
 /* Check endpoints before dereferencing anything, including output lengths. */
-static bool checkout_pq_ranges(const struct checkout_pq_range *ranges, size_t n)
-{
-    for (size_t i = 0; i < n; ++i) {
-        uintptr_t a = (uintptr_t)ranges[i].ptr;
-        if (!a || ranges[i].len > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)ranges[j].ptr;
-            if (a < b + ranges[j].len && b < a + ranges[i].len)
-                return false;
-        }
-    }
-    return true;
-}
 
 static bool checkout_pq_name_byte(unsigned char c)
 {
-    if (c >= 'a' && c <= 'z') return true;
-    if (c >= '0' && c <= '9') return true;
-    return c == '.' || c == '_' || c == '/' || c == '-';
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           (c != 0 && strchr("._/-", (int)c) != NULL);
 }
 
 static bool checkout_pq_valid(const struct vcs_package_checkout_pq *r)
@@ -424,11 +407,11 @@ static void checkout_pq_decode(const uint8_t *wire,
 bool vcs_package_checkout_pq_sign(const struct vcs_package_checkout_pq *receipt,
     const uint8_t sk[96], uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    const struct checkout_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {receipt, sizeof(*receipt)}, {sk, 96}, {out, out_cap},
         {out_len, sizeof(*out_len)}
     };
-    if (!checkout_pq_ranges(ranges, 4) ||
+    if (!vcs_pq_spans_disjoint(ranges, 4) ||
         out_cap < VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES) return false;
     if (!checkout_pq_valid(receipt)) return false;
     uint8_t wire[VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES] = {0};
@@ -453,10 +436,10 @@ bool vcs_package_checkout_pq_sign(const struct vcs_package_checkout_pq *receipt,
 bool vcs_package_checkout_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t client_pin[48], struct vcs_package_checkout_pq *out)
 {
-    const struct checkout_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {wire, wire_len}, {out, sizeof(*out)}, {client_pin, 48}
     };
-    if (!checkout_pq_ranges(ranges, client_pin ? 3u : 2u) ||
+    if (!vcs_pq_spans_disjoint(ranges, client_pin ? 3u : 2u) ||
         wire_len != VCS_PACKAGE_CHECKOUT_PQ_WIRE_BYTES) return false;
     struct vcs_package_checkout_pq receipt = {0};
     checkout_pq_decode(wire, &receipt);
@@ -475,11 +458,11 @@ bool vcs_package_checkout_pq_matches_tree(
     const uint8_t package_root[32], const uint8_t tree_root[32],
     const uint8_t manifest_root[32], uint32_t file_count, uint64_t total_bytes)
 {
-    const struct checkout_pq_range ranges[] = {
+    const struct vcs_pq_span ranges[] = {
         {receipt, sizeof(*receipt)}, {package_root, 32},
         {tree_root, 32}, {manifest_root, 32}
     };
-    if (!checkout_pq_ranges(ranges, 4)) return false;
+    if (!vcs_pq_spans_disjoint(ranges, 4)) return false;
     return checkout_pq_valid(receipt) && receipt->file_count == file_count &&
         receipt->total_bytes == total_bytes &&
         memcmp(receipt->package_root, package_root, 32) == 0 &&

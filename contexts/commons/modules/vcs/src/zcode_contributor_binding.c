@@ -4,6 +4,7 @@
  * vcs/zcode_contributor_binding.h for the wire layout and semantics. */
 
 #include "vcs/zcode_contributor_binding.h"
+#include "vcs_pq_span_internal.h"
 
 #include "base/bytes.h"
 #include "base/serialize_le.h"
@@ -1077,21 +1078,7 @@ enum vcs_zcode_binding_error vcs_zcode_contributor_binding_validate_chain_v2(
 }
 
 /* Independent hash-based binding; legacy v1/v2 bytes remain frozen. */
-struct binding_pq_span { const void *data; size_t size; };
 
-static bool binding_pq_spans(const struct binding_pq_span *spans, size_t n)
-{
-    for (size_t i = 0; i < n; ++i) {
-        uintptr_t a = (uintptr_t)spans[i].data;
-        if (!a || spans[i].size > UINTPTR_MAX - a) return false;
-        for (size_t j = 0; j < i; ++j) {
-            uintptr_t b = (uintptr_t)spans[j].data;
-            if (a < b + spans[j].size && b < a + spans[i].size)
-                return false;
-        }
-    }
-    return true;
-}
 
 static bool binding_pq_fields(const struct zcode_contributor_binding_pq *b)
 {
@@ -1135,11 +1122,11 @@ bool zcode_contributor_binding_pq_sign(
     const uint8_t *sk, size_t sk_len, uint8_t *out, size_t out_cap,
     size_t *out_len)
 {
-    const struct binding_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {binding, sizeof *binding}, {sk, sk_len}, {out, out_cap},
         {out_len, sizeof *out_len}
     };
-    if (!binding_pq_spans(spans, 4) ||
+    if (!vcs_pq_spans_disjoint(spans, 4) ||
         sk_len != ZCODE_CONTRIBUTOR_BINDING_PQ_SK_BYTES ||
         out_cap < ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES) return false;
     if (!binding_pq_fields(binding) ||
@@ -1163,10 +1150,10 @@ bool zcode_contributor_binding_pq_sign(
 bool zcode_contributor_binding_pq_verify(const uint8_t *wire, size_t wire_len,
     const uint8_t expected_pk[48], struct zcode_contributor_binding_pq *out)
 {
-    const struct binding_pq_span spans[] = {
+    const struct vcs_pq_span spans[] = {
         {wire, wire_len}, {out, sizeof *out}, {expected_pk, 48}
     };
-    if (!binding_pq_spans(spans, expected_pk ? 3 : 2) ||
+    if (!vcs_pq_spans_disjoint(spans, expected_pk ? 3 : 2) ||
         wire_len != ZCODE_CONTRIBUTOR_BINDING_PQ_WIRE_BYTES) return false;
     if (expected_pk && memcmp(expected_pk, wire, 48)) return false;
     struct zcode_contributor_binding_pq binding = {0};
@@ -1183,8 +1170,8 @@ bool zcode_contributor_binding_pq_verify(const uint8_t *wire, size_t wire_len,
 bool zcode_contributor_binding_pq_active(
     const struct zcode_contributor_binding_pq *binding, uint64_t now_unix)
 {
-    const struct binding_pq_span span = {binding, sizeof *binding};
-    return binding_pq_spans(&span, 1) && binding_pq_fields(binding) &&
+    const struct vcs_pq_span span = {binding, sizeof *binding};
+    return vcs_pq_spans_disjoint(&span, 1) && binding_pq_fields(binding) &&
            now_unix >= binding->bound_at_unix &&
            now_unix < binding->expires_at_unix;
 }

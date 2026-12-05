@@ -6,6 +6,7 @@
  * remote acceptance remain unknown. Mail/board reports cannot promote it.
  * Landing steering is copied only when its candidate commit and seq match. */
 #include "command/native_fleet_steer_tasks.h"
+#include "base/hex.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -43,11 +44,8 @@ static bool ft_copy(struct json_value *out, const char *key,
 
 static bool ft_sha(const char *s)
 {
-    if (!s || strlen(s) != 40) return false;
-    for (size_t i = 0; i < 40; i++)
-        if (!((s[i] >= '0' && s[i] <= '9') ||
-              (s[i] >= 'a' && s[i] <= 'f'))) return false;
-    return true;
+    uint8_t raw[20];
+    return s && strlen(s) == 40u && zcl_hex_decode_lower(s, raw, sizeof(raw));
 }
 
 static const char *ft_fresh(long long observed, long long now)
