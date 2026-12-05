@@ -693,10 +693,12 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "app.publish", "app", "", "Publish",
-    "Plan and confirm publication of a signed copy to the public apps board.",
-    ZCL_COMMAND_RESULT_BUDGET,
+    "Plan and confirm publication of a signed copy to the public apps board. "
+    "--qr=true adds a scannable code of the published offer after confirm; "
+    "the plan id ignores qr.",
+    ZCL_COMMAND_LARGE_LIST_BUDGET,
     "app,publish,share,catalog,board", "zcl.app_publish.input.v1",
-    "zcl.app_publish.v1", "copy,datadir,token,plan_id,confirm", "copy",
+    "zcl.app_publish.v1", "copy,datadir,token,plan_id,confirm,qr", "copy",
     "z23 app publish skycombat-1", ZCL_COMMAND_LAYER_APP,
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,

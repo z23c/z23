@@ -2257,6 +2257,209 @@ static size_t tag_glob(const char *dir, const char *pattern)
 
 /* ── A publishes ────────────────────────────────────────────────────── */
 
+struct tag_qr_hold {
+    uint8_t *bytes;
+    size_t len;
+    char sha[65];
+    char text[TAG_TEXT];
+    int offers, posts;
+    struct json_value board;
+};
+
+static bool tag_qr_hold_save(struct tag_qr_hold *h)
+{
+    memset(h, 0, sizeof(*h));
+    h->len = g_tag.len;
+    h->offers = g_tag.offers;
+    h->posts = g_tag.posts;
+    memcpy(h->sha, g_tag.sha, sizeof(h->sha));
+    memcpy(h->text, g_tag.text, sizeof(h->text));
+    json_init(&h->board);
+    if (g_tag.len && g_tag.bytes) {
+        h->bytes = malloc(g_tag.len);
+        if (!h->bytes)
+            return false;
+        memcpy(h->bytes, g_tag.bytes, g_tag.len);
+    }
+    if (!json_copy_checked(&h->board, &g_tag.board)) {
+        free(h->bytes);
+        h->bytes = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void tag_qr_hold_restore(struct tag_qr_hold *h)
+{
+    free(g_tag.bytes);
+    g_tag.bytes = h->bytes;
+    h->bytes = NULL;
+    g_tag.len = h->len;
+    memcpy(g_tag.sha, h->sha, sizeof(g_tag.sha));
+    memcpy(g_tag.text, h->text, sizeof(g_tag.text));
+    g_tag.offers = h->offers;
+    g_tag.posts = h->posts;
+    json_free(&g_tag.board);
+    g_tag.board = h->board;
+    json_init(&h->board);
+}
+
+static bool tag_publish_no_qr(const struct json_value *data)
+{
+    return !json_get(data, "qr_payload") && !json_get(data, "qr_modules") &&
+           !json_get(data, "qr_ascii") && !json_get(data, "qr_error");
+}
+
+static bool tag_publish_plan(struct asf_leaf *l, const struct tag_world *w, int qr)
+{
+    asf_open(l);
+    bool ok = json_push_kv_str(&l->in, "copy", w->j.copy) &&
+              json_push_kv_str(&l->in, "datadir", w->j.a_datadir);
+    if (qr >= 0)
+        ok = ok && json_push_kv_bool(&l->in, "qr", qr == 1);
+    if (!ok || !asf_pass("app.publish", l))
+        return false;
+    const struct json_value *executed = json_get(&l->out.data, "executed");
+    return executed && executed->type == JSON_BOOL && !json_get_bool(executed) &&
+           tag_publish_no_qr(&l->out.data);
+}
+
+static bool tag_publish_confirm(struct asf_leaf *l, const struct tag_world *w, int qr)
+{
+    char token[33], plan[65];
+    (void)snprintf(token, sizeof(token), "%s", asf_get(l, "token"));
+    (void)snprintf(plan, sizeof(plan), "%s", asf_get(l, "plan_id"));
+    json_free(&l->in);
+    json_init(&l->in);
+    json_set_object(&l->in);
+    zcl_command_reply_free(&l->out);
+    zcl_command_reply_init(&l->out, "zcl.test.app_get.v1");
+    bool ok = json_push_kv_str(&l->in, "copy", w->j.copy) &&
+              json_push_kv_str(&l->in, "datadir", w->j.a_datadir) &&
+              json_push_kv_str(&l->in, "token", token) &&
+              json_push_kv_str(&l->in, "plan_id", plan) &&
+              json_push_kv_bool(&l->in, "confirm", true);
+    if (qr >= 0)
+        ok = ok && json_push_kv_bool(&l->in, "qr", qr == 1);
+    return ok && asf_pass("app.publish", l);
+}
+
+static bool tag_qr_row(const char *row, size_t len, size_t side)
+{
+    size_t cols = 0, i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)row[i];
+        if (c == ' ') {
+            i++;
+            cols++;
+        } else if (c == 0xE2 && i + 2u < len &&
+                   (unsigned char)row[i + 1u] == 0x96 &&
+                   ((unsigned char)row[i + 2u] == 0x80 ||
+                    (unsigned char)row[i + 2u] == 0x84 ||
+                    (unsigned char)row[i + 2u] == 0x88)) {
+            i += 3u;
+            cols++;
+        } else
+            return false;
+    }
+    return cols == side;
+}
+
+static bool tag_qr_geometry(const char *ascii, int64_t modules)
+{
+    if (!ascii || modules < 21 || modules > 177 || ((modules - 21) % 4) != 0)
+        return false;
+    size_t side = (size_t)modules + 8u;
+    size_t expect = (side + 1u) / 2u;
+    size_t rows = 0;
+    const char *p = ascii;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        if (!nl || !tag_qr_row(p, (size_t)(nl - p), side))
+            return false;
+        rows++;
+        p = nl + 1;
+    }
+    return rows == expect;
+}
+
+static int tag_publish_qr_plain(struct tag_world *w)
+{
+    struct tag_qr_hold hold;
+    struct asf_leaf omitted, off, on;
+    bool saved = false;
+    memset(&omitted, 0, sizeof(omitted));
+    memset(&off, 0, sizeof(off));
+    memset(&on, 0, sizeof(on));
+    int failures = 0;
+    TEST("app publish: omitted and false qr keep the plan and publish reply") {
+        saved = tag_qr_hold_save(&hold);
+        ASSERT(saved);
+        ASSERT(tag_publish_plan(&omitted, w, -1));
+        size_t fields = omitted.out.data.num_children;
+        ASSERT(fields > 0);
+        ASSERT(tag_publish_plan(&off, w, 0));
+        ASSERT_EQ(off.out.data.num_children, fields);
+        ASSERT(tag_publish_plan(&on, w, 1));
+        ASSERT_EQ(on.out.data.num_children, fields);
+        ASSERT(strlen(asf_get(&omitted, "plan_id")) == 64);
+        ASSERT(tag_publish_confirm(&on, w, 0));
+        ASSERT(tag_publish_no_qr(&on.out.data));
+        ASSERT(asf_flag(&on, "executed"));
+        ASSERT(strlen(asf_get(&on, "post_id")) == 64);
+        ASSERT(strlen(asf_get(&on, "public_link")) > 0);
+        ASSERT(strlen(asf_get(&on, "next")) > 0);
+        PASS();
+    } _test_next:;
+    asf_close(&omitted);
+    asf_close(&off);
+    asf_close(&on);
+    if (saved)
+        tag_qr_hold_restore(&hold);
+    return failures;
+}
+
+static int tag_publish_qr_code(struct tag_world *w)
+{
+    struct tag_qr_hold hold;
+    struct asf_leaf coded;
+    bool saved = false;
+    memset(&coded, 0, sizeof(coded));
+    int failures = 0;
+    TEST("app publish: qr=true renders the published offer") {
+        saved = tag_qr_hold_save(&hold);
+        ASSERT(saved);
+        ASSERT(tag_publish_plan(&coded, w, -1));
+        ASSERT(tag_publish_no_qr(&coded.out.data));
+        ASSERT(tag_publish_confirm(&coded, w, 1));
+        const char *payload = json_get_str(json_get(&coded.out.data, "qr_payload"));
+        const char *ascii = json_get_str(json_get(&coded.out.data, "qr_ascii"));
+        const struct json_value *modules = json_get(&coded.out.data, "qr_modules");
+        ASSERT(payload && g_tag.text[0] && strcmp(payload, g_tag.text) == 0);
+        ASSERT(modules && modules->type == JSON_INT && json_get_int(modules) >= 21);
+        ASSERT(ascii && ascii[0] && tag_qr_geometry(ascii, json_get_int(modules)));
+        ASSERT(!json_get(&coded.out.data, "qr_error"));
+        ASSERT(asf_flag(&coded, "executed"));
+        ASSERT(strlen(asf_get(&coded, "post_id")) == 64);
+        ASSERT(strlen(asf_get(&coded, "name")) > 0);
+        ASSERT(strlen(asf_get(&coded, "package_root")) == 64);
+        ASSERT(strlen(asf_get(&coded, "publisher_fingerprint")) == 66);
+        PASS();
+    } _test_next:;
+    asf_close(&coded);
+    if (saved)
+        tag_qr_hold_restore(&hold);
+    return failures;
+}
+
+static int tag_publish_qr(struct tag_world *w)
+{
+    int failures = tag_publish_qr_plain(w);
+    if (failures == 0)
+        failures += tag_publish_qr_code(w);
+    return failures;
+}
+
 static int tag_a_plan(struct tag_world *w)
 {
     int failures = 0;
@@ -7189,6 +7392,7 @@ int test_app_get(void)
         failures += tag_publish_unknown(&w);
     if (failures == 0)
         failures += tag_a_publish(&w);
+    if (failures == 0) failures += tag_publish_qr(&w);
     if (failures == 0) failures += tag_publish_long_name(&w);
     if (failures == 0) failures += tag_published_continuation(&w);
     if (failures == 0) failures += tag_world_cases(&w);

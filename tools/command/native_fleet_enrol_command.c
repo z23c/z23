@@ -80,44 +80,6 @@ static const char *fe_qr_record(const char *text, const char *prefix)
     return len && !record[len] ? record : NULL;
 }
 
-static unsigned fe_qr_dark(const struct qr_matrix *matrix, size_t x, size_t y)
-{
-    if (x < ZCL_QR_QUIET_MODULES || y < ZCL_QR_QUIET_MODULES)
-        return 0;
-    x -= ZCL_QR_QUIET_MODULES;
-    y -= ZCL_QR_QUIET_MODULES;
-    return x < matrix->width && y < matrix->width &&
-           (matrix->modules[y * matrix->width + x] & 1u);
-}
-
-static char *fe_qr_terminal(struct zcl_command_reply *reply,
-                            const struct qr_matrix *matrix)
-{
-    /* Pair rows with half-blocks for square modules in a monospace
-     * terminal. The four-module quiet zone uses the light background. */
-    static const char *const blocks[] = { " ", "▀", "▄", "█" };
-    size_t side = matrix->width + 2u * ZCL_QR_QUIET_MODULES;
-    size_t rows = (side + 1u) / 2u;
-    char *text = zcl_reply_alloc(reply, rows * (side * 3u + 1u) + 1u,
-                                 "fleet.qr_terminal");
-    if (!text)
-        return NULL;
-    char *out = text;
-    for (size_t y = 0; y < side; y += 2u) {
-        for (size_t x = 0; x < side; x++) {
-            unsigned top = fe_qr_dark(matrix, x, y);
-            unsigned bottom = fe_qr_dark(matrix, x, y + 1u);
-            const char *block = blocks[top + 2u * bottom];
-            size_t len = strlen(block);
-            memcpy(out, block, len);
-            out += len;
-        }
-        *out++ = '\n';
-    }
-    *out = '\0';
-    return text;
-}
-
 static void fe_qr_reply(const struct json_value *input,
                          struct zcl_command_reply *reply,
                          const char *prefix, const char *record)
@@ -140,8 +102,9 @@ static void fe_qr_reply(const struct json_value *input,
                     error, true);
         return;
     }
-    const char *ascii = fe_qr_terminal(reply, &matrix);
-    bool ok = ascii &&
+    size_t capacity = qr_matrix_terminal_capacity(&matrix);
+    char *ascii = zcl_reply_alloc(reply, capacity, "fleet.qr_terminal");
+    bool ok = qr_matrix_render_terminal(&matrix, ascii, capacity) &&
         json_push_kv_str(&reply->data, "qr_payload", payload) &&
         json_push_kv_int(&reply->data, "qr_modules", matrix.width) &&
         json_push_kv_str(&reply->data, "qr_ascii", ascii);

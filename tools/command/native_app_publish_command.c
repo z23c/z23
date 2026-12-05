@@ -9,6 +9,7 @@
 #include "command/app_selection.h"
 #include "command/native_fleet_bundle.h"
 #include "command/native_zcode_package_copy.h"
+#include "encoding/qr.h"
 #include "json/json.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -23,7 +24,10 @@
 
 #define AP_COMMAND "app.publish"
 #define AP_PATH 4400
+static_assert(ZCL_APP_OFFER_TEXT_MAX <= ZCL_QR_MAX_PAYLOAD,
+              "published offer text fits one QR symbol");
 struct ap_state {
+    const struct zcl_command_request *request;
     const struct json_value *input;
     struct zcl_command_reply *reply;
     const char *name, *datadir;
@@ -241,6 +245,92 @@ static bool ap_public_link(const struct ap_state *s, const char *id, char link[1
     return n > 0 && n < 160 && app_network_link_parse(link, &parsed) &&
         parsed.exact && !strcmp(parsed.post_id, id);
 }
+static size_t ap_qr_allowance(const struct zcl_command_request *request)
+{
+    if (request && request->success_data_budget_provided)
+        return request->success_data_budget;
+    size_t budget = ZCL_COMMAND_LARGE_LIST_BUDGET;
+    if (request && request->spec && request->spec->budget_bytes > 0)
+        budget = (size_t)request->spec->budget_bytes;
+    return budget > 1024u ? budget - 1024u : 0u;
+}
+
+static bool ap_qr_extra_fits(const struct zcl_command_request *request,
+                             const struct zcl_command_reply *reply,
+                             const struct json_value *extra)
+{
+    size_t extra_bytes = json_write(extra, NULL, 0);
+    size_t have = json_write(&reply->data, NULL, 0);
+    size_t need = extra_bytes > 0 ? have + extra_bytes - 1u : SIZE_MAX;
+    return extra_bytes >= 2u && have > 2u && need <= ap_qr_allowance(request);
+}
+
+static void ap_qr_note(const struct zcl_command_request *request,
+                       struct zcl_command_reply *reply, const char *why)
+{
+    struct json_value extra;
+    json_init(&extra);
+    json_set_object(&extra);
+    bool fits = json_push_kv_str(&extra, "qr_error", why) &&
+                ap_qr_extra_fits(request, reply, &extra);
+    json_free(&extra);
+    if (fits)
+        (void)json_push_kv_str(&reply->data, "qr_error", why);
+}
+
+static const char *ap_qr_stage_attach(struct ap_state *s, const char *text,
+                                      const struct qr_matrix *matrix)
+{
+    size_t capacity = qr_matrix_terminal_capacity(matrix);
+    char *ascii = zcl_reply_alloc(s->reply, capacity, "app.qr_terminal");
+    if (!qr_matrix_render_terminal(matrix, ascii, capacity))
+        return "qr_reply_allocation_failed";
+    struct json_value staged;
+    json_init(&staged);
+    if (!json_copy_checked(&staged, &s->reply->data)) {
+        json_free(&staged);
+        return "qr_reply_allocation_failed";
+    }
+    bool built = json_push_kv_str(&staged, "qr_payload", text) &&
+                 json_push_kv_int(&staged, "qr_modules", (int64_t)matrix->width) &&
+                 json_push_kv_str(&staged, "qr_ascii", ascii);
+    size_t total = built ? json_write(&staged, NULL, 0) : 0;
+    if (!built || total < 2u) {
+        json_free(&staged);
+        return "qr_reply_allocation_failed";
+    }
+    if (total > ap_qr_allowance(s->request)) {
+        json_free(&staged);
+        return "qr_reply_exceeds_budget";
+    }
+    json_free(&s->reply->data);
+    s->reply->data = staged;
+    return NULL;
+}
+
+/* Presentation only. A failed code leaves the published post in place. */
+static void ap_qr_attach(struct ap_state *s, const char *text)
+{
+    if (s->reply->status != ZCL_COMMAND_STATUS_PASSED ||
+        !json_get_bool(json_get(s->input, "qr")))
+        return;
+    if (!text || strlen(text) > ZCL_QR_MAX_PAYLOAD) {
+        ap_qr_note(s->request, s->reply, "qr_payload_out_of_bounds");
+        return;
+    }
+    struct qr_matrix matrix;
+    char error[128];
+    error[0] = '\0';
+    if (!qr_matrix_encode(text, &matrix, error, sizeof(error))) {
+        ap_qr_note(s->request, s->reply, error[0] ? error : "qr_encode_failed");
+        return;
+    }
+    const char *why = ap_qr_stage_attach(s, text, &matrix);
+    qr_matrix_free(&matrix);
+    if (why)
+        ap_qr_note(s->request, s->reply, why);
+}
+
 static bool ap_post_fields(struct ap_state *s, const char *id, const char *next, const char *link)
 {
     return json_push_kv_str(&s->reply->data, "public_link", link) &&
@@ -403,7 +493,8 @@ void zcl_native_app_publish_snapshot(const char *name, const struct app_selectio
 void zcl_native_handle_app_publish(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
 {
-    struct ap_state s = {.input = request ? request->input : NULL, .reply = reply};
+    struct ap_state s = {.request = request, .input = request ? request->input : NULL,
+                         .reply = reply};
     s.name = zcl_package_copy_str(s.input, "copy");
     s.datadir = zcl_package_copy_datadir(s.input, reply, AP_COMMAND);
     if (!s.datadir || !ap_onion(&s) || !ap_token(&s) || !ap_plan(&s)) return;
@@ -421,4 +512,5 @@ void zcl_native_handle_app_publish(const struct zcl_command_request *request,
     bool offered = shared && ap_verify(&s) && ap_offer(&s, text);
     if (!ap_cleanup(&s, shared || reply->error.mutated) || !offered) return;
     ap_post(&s, text);
+    ap_qr_attach(&s, text);
 }

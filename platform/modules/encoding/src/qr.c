@@ -110,6 +110,50 @@ void qr_matrix_free(struct qr_matrix *matrix)
     matrix->width = 0;
 }
 
+static unsigned qr_terminal_dark(const struct qr_matrix *matrix, size_t x, size_t y)
+{
+    if (x < ZCL_QR_QUIET_MODULES || y < ZCL_QR_QUIET_MODULES)
+        return 0;
+    x -= ZCL_QR_QUIET_MODULES;
+    y -= ZCL_QR_QUIET_MODULES;
+    return x < matrix->width && y < matrix->width &&
+           (matrix->modules[y * matrix->width + x] & 1u);
+}
+
+size_t qr_matrix_terminal_capacity(const struct qr_matrix *matrix)
+{
+    if (!matrix || !matrix->modules || !qr_encoded_width_valid(matrix->width))
+        return 0;
+    size_t side = matrix->width + 2u * ZCL_QR_QUIET_MODULES;
+    size_t rows = (side + 1u) / 2u;
+    return rows * (side * 3u + 1u) + 1u;
+}
+
+bool qr_matrix_render_terminal(const struct qr_matrix *matrix,
+                               char *out, size_t out_cap)
+{
+    size_t needed = qr_matrix_terminal_capacity(matrix);
+    if (!out || !needed || out_cap < needed)
+        return false;
+
+    /* Space, upper half, lower half, and full block in UTF-8. */
+    static const char *const blocks[] = { " ", "\xe2\x96\x80", "\xe2\x96\x84", "\xe2\x96\x88" };
+    size_t side = matrix->width + 2u * ZCL_QR_QUIET_MODULES;
+    for (size_t y = 0; y < side; y += 2u) {
+        for (size_t x = 0; x < side; x++) {
+            unsigned top = qr_terminal_dark(matrix, x, y);
+            unsigned bottom = qr_terminal_dark(matrix, x, y + 1u);
+            const char *block = blocks[top + 2u * bottom];
+            size_t len = strlen(block);
+            memcpy(out, block, len);
+            out += len;
+        }
+        *out++ = '\n';
+    }
+    *out = '\0';
+    return true;
+}
+
 /* Argument gate + out-param hygiene for qr_matrix_render_rgb. */
 static const char *qr_render_args_error(const struct qr_matrix *matrix,
                                  uint32_t scale, uint32_t quiet_modules,

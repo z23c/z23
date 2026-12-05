@@ -25,6 +25,13 @@ bool qr_matrix_encode(const char *payload, struct qr_matrix *out,
                       char *error, size_t error_cap);
 void qr_matrix_free(struct qr_matrix *matrix);
 
+/* Capacity including the NUL, or zero for an invalid matrix. The UTF-8
+ * renderer writes half-blocks and a four-module quiet zone. On failure
+ * it leaves the output buffer untouched. */
+size_t qr_matrix_terminal_capacity(const struct qr_matrix *matrix);
+bool qr_matrix_render_terminal(const struct qr_matrix *matrix,
+                               char *out, size_t out_cap);
+
 /* Render a scanner-safe RGB image with integer module scaling. The caller
  * owns *pixels and releases it with free(). On false, each supplied output
  * is cleared (*pixels=NULL, *side=0), and a supplied error buffer with
