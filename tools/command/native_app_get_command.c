@@ -1153,6 +1153,8 @@ struct ag_request {
     struct zcl_command_reply *reply;
     const char *name, *root, *publisher, *offer, *datadir;
     char token[33];
+    struct zcl_app_offer uri_offer;
+    char uri_text[ZCL_APP_OFFER_TEXT_MAX + 1u];
     struct zcl_app_offer_row *rows;
     size_t count;
 };
@@ -1251,12 +1253,28 @@ static void ag_limit(struct ag_request *r, const struct zcl_app_offer *identity,
     if (built) (void)json_push_kv_str(&r->reply->data, "next_offer", next);
 }
 
+#ifdef ZCL_TESTING
+static bool (*ag_plan_hook)(const struct zcl_app_offer_row *, const char *,
+    const struct json_value *, const char *, int64_t, struct zcl_command_reply *);
+void zcl_test_app_get_plan_hook(bool (*hook)(const struct zcl_app_offer_row *,
+    const char *, const struct json_value *, const char *, int64_t,
+    struct zcl_command_reply *))
+{
+    ag_plan_hook = hook;
+}
+#endif
+
 static bool ag_attempt(struct ag_request *r, const struct zcl_app_offer_row *row,
                        int64_t timeout_s, struct zcl_command_error *last)
 {
     struct zcl_command_reply attempt;
     zcl_command_reply_init(&attempt, "zcl.app_get.v1");
+#ifdef ZCL_TESTING
+    bool ok = ag_plan_hook ? ag_plan_hook(row, r->datadir, r->input, r->token, timeout_s, &attempt) :
+        ag_plan_one(row, r->datadir, r->input, r->token, timeout_s, &attempt);
+#else
     bool ok = ag_plan_one(row, r->datadir, r->input, r->token, timeout_s, &attempt);
+#endif
     if (ok) {
         if (!json_copy_checked(&r->reply->data, &attempt.data))
             zcl_package_copy_fail(r->reply, "ALLOC", zcl_package_copy_confirmed(r->input), "copying result", AG_COMMAND);
@@ -1321,11 +1339,22 @@ static void ag_catalog_local_next(struct zcl_command_reply *reply, const char *d
                        "Saved-app navigation could not be prepared for this profile.");
 }
 
+#ifdef ZCL_TESTING
+static bool (*ag_rows_hook)(struct zcl_app_offer_row *, size_t *);
+void zcl_test_app_get_rows_hook(bool (*hook)(struct zcl_app_offer_row *, size_t *))
+{
+    ag_rows_hook = hook;
+}
+#endif
+
 static bool ag_load_rows(struct ag_request *r)
 {
     size_t capacity = r->offer ? 1 : ZCL_APP_OFFER_ROWS_MAX;
     r->rows = zcl_calloc(capacity, sizeof(*r->rows), "app.get.catalog");
     if (!r->rows) { zcl_package_copy_fail(r->reply, "ALLOC", false, "catalog allocation", AG_COMMAND); return false; }
+#ifdef ZCL_TESTING
+    if (ag_rows_hook) return ag_rows_hook(r->rows, &r->count);
+#endif
     struct zcl_command_reply why;
     bool found = r->offer ? zcl_app_offer_exact(r->offer, r->rows, &why) :
         zcl_app_offer_catalog(r->rows, capacity, &r->count, &why);
@@ -1339,6 +1368,27 @@ static bool ag_load_rows(struct ag_request *r)
     return found;
 }
 
+static bool ag_uri(struct ag_request *r, bool allow_sweep)
+{
+    const struct json_value *value = json_get(r->input, "uri");
+    if (!value) return true;
+    const char *uri = value->type == JSON_STR ? json_get_str(value) : NULL;
+    bool conflict = json_get(r->input, "name") || json_get(r->input, "root") ||
+        json_get(r->input, "publisher") || json_get(r->input, "offer_id") || !allow_sweep;
+    size_t prefix = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    if (conflict || !uri || !uri[0] || strncmp(uri, ZCL_APP_OFFER_URI_PREFIX, prefix) ||
+        !zcl_app_offer_uri_unwrap(uri, r->uri_text, sizeof(r->uri_text)) ||
+        !zcl_app_offer_parse_text_or_uri(uri, strlen(uri), &r->uri_offer)) {
+        zcl_package_copy_fail(r->reply, "BAD_INPUT", false,
+            "uri must be one canonical app offer without other selection keys", AG_COMMAND);
+        return false;
+    }
+    r->name = r->uri_offer.name;
+    r->root = r->uri_offer.root;
+    r->publisher = r->uri_offer.publisher;
+    return true;
+}
+
 static bool ag_prepare(struct ag_request *r, const struct zcl_command_request *request,
                        struct zcl_command_reply *reply, bool allow_sweep)
 {
@@ -1348,6 +1398,7 @@ static bool ag_prepare(struct ag_request *r, const struct zcl_command_request *r
     r->root = zcl_package_copy_str(r->input, "root");
     r->publisher = zcl_package_copy_str(r->input, "publisher");
     r->offer = zcl_package_copy_str(r->input, "offer_id");
+    if (!ag_uri(r, allow_sweep)) return false;
     if (!allow_sweep && (r->name || r->root || r->publisher || r->offer)) {
         zcl_package_copy_fail(reply, "BAD_INPUT", false,
                               "read-only catalog listing refuses selection keys", AG_COMMAND);

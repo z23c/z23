@@ -706,10 +706,10 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "app.get", "app", "", "Get",
-    "List public offers or verify and receive an exact app identity.",
+    "List public offers or verify and receive an exact app identity; uri accepts a canonical scanned offer and keeps the same verification and consent plan.",
     16384,
     "app,get,catalog,receive,board", "zcl.app_get.input.v1",
-    "zcl.app_get.v1", "name,root,publisher,offer_id,token,datadir,plan_id,confirm", "",
+    "zcl.app_get.v1", "name,root,publisher,offer_id,uri,token,datadir,plan_id,confirm", "",
     "z23 app get alice/game", ZCL_COMMAND_LAYER_APP,
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,

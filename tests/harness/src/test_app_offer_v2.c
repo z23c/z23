@@ -1,8 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: Pin legacy offer bytes, canonical v2 routes, the z23://app/offer
- * QR URI codec and consent hashes. */
+ * QR URI codec, app.get URI intake and consent hashes. */
 #include "command/native_app_offer.h"
+#include "json/json.h"
 #include "net/acme_b64url.h"
+#include "platform/private_directory.h"
+#include "platform/temp_directory.h"
 #include "vcs/app_offer.h"
 #include <stdio.h>
 #include <string.h>
@@ -28,6 +31,13 @@
     if (!(condition)) { \
         fprintf(stderr, "app offer v2 line %d: %s\n", __LINE__, #condition); \
         return 1; \
+    } \
+} while (0)
+
+#define AOFF2_CLEANUP_CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "app offer v2 line %d: %s\n", __LINE__, #condition); \
+        goto cleanup; \
     } \
 } while (0)
 
@@ -388,12 +398,164 @@ static int aoff2_uri_canon_and_overlap_tests(void)
     return 0;
 }
 
+extern void zcl_native_handle_app_get(const struct zcl_command_request *,
+                                      struct zcl_command_reply *);
+extern void zcl_native_handle_app_get_readonly(const struct zcl_command_request *,
+                                               struct zcl_command_reply *);
+extern void zcl_test_app_get_plan_hook(bool (*)(const struct zcl_app_offer_row *,
+    const char *, const struct json_value *, const char *, int64_t,
+    struct zcl_command_reply *));
+extern void zcl_test_app_get_rows_hook(bool (*)(struct zcl_app_offer_row *, size_t *));
+
+static unsigned aoff2_transport_calls;
+static char aoff2_plan_token[33];
+static char aoff2_datadir[PLATFORM_TEMP_PATH_MAX];
+
+static bool aoff2_intake_call(const char *path, const struct json_value *input,
+                              struct zcl_command_reply *out)
+{
+    (void)path;
+    (void)input;
+    zcl_command_reply_init(out, "zcl.test.app_offer_uri.v1");
+    ++aoff2_transport_calls;
+    return false;
+}
+
+static bool aoff2_rows_hook(struct zcl_app_offer_row *row, size_t *count)
+{
+    if (!zcl_app_offer_parse(AOFF2_OLD, sizeof(AOFF2_OLD) - 1u, &row->offer)) return false;
+    (void)snprintf(row->post_id, sizeof(row->post_id), "%s", AOFF2_HASH);
+    (void)snprintf(row->host, sizeof(row->host), "%s", AOFF2_HASH);
+    row->created_at = 1;
+    *count = 1;
+    return true;
+}
+
+static bool aoff2_plan_hook(const struct zcl_app_offer_row *row, const char *datadir,
+    const struct json_value *input, const char *token, int64_t timeout,
+    struct zcl_command_reply *out)
+{
+    (void)input;
+    (void)timeout;
+    if (strcmp(datadir, aoff2_datadir) || strcmp(row->offer.name, "org/pkg") ||
+        strcmp(row->offer.root, AOFF2_HASH) || strcmp(row->offer.publisher, AOFF2_PUB))
+        return false;
+    (void)snprintf(aoff2_plan_token, sizeof(aoff2_plan_token), "%s", token);
+    return json_push_kv_str(&out->data, "name", row->offer.name) &&
+           json_push_kv_str(&out->data, "package_root", row->offer.root) &&
+           json_push_kv_str(&out->data, "publisher_fingerprint", row->offer.publisher) &&
+           json_push_kv_str(&out->data, "offer_id", row->post_id) &&
+           json_push_kv_str(&out->data, "token", token) &&
+           json_push_kv_bool(&out->data, "executed", false);
+}
+
+static bool aoff2_uri_refused(const char *uri, const char *conflict, bool readonly)
+{
+    struct json_value input;
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    json_init(&input);
+    json_set_object(&input);
+    zcl_command_reply_init(&reply, "zcl.test.app_offer_uri.v1");
+    unsigned calls = aoff2_transport_calls;
+    bool built = json_push_kv_str(&input, "uri", uri) &&
+                 (!conflict || json_push_kv_str(&input, conflict, AOFF2_HASH));
+    if (built) {
+        if (readonly) zcl_native_handle_app_get_readonly(&request, &reply);
+        else zcl_native_handle_app_get(&request, &reply);
+    }
+    bool ok = built && reply.status == ZCL_COMMAND_STATUS_FAILED &&
+              !strcmp(reply.error.code, "BAD_INPUT") && !reply.error.mutated &&
+              aoff2_transport_calls == calls;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int aoff2_get_uri_refusal_tests(void)
+{
+    int result = 1;
+    char uri[ZCL_APP_OFFER_URI_MAX];
+    char changed[ZCL_APP_OFFER_URI_MAX];
+    AOFF2_CHECK(zcl_app_offer_uri_format(AOFF2_OLD, uri, sizeof(uri)));
+    aoff2_transport_calls = 0;
+    zcl_app_offer_set_call(aoff2_intake_call);
+    const char *bad[] = {"", AOFF2_OLD, "https://app/offer?offer=ew",
+        ZCL_APP_OFFER_URI_PREFIX, "z23://app/offer?offer=ew"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+        AOFF2_CLEANUP_CHECK(aoff2_uri_refused(bad[i], NULL, false));
+    (void)snprintf(changed, sizeof(changed), "%s==", uri);
+    AOFF2_CLEANUP_CHECK(aoff2_uri_refused(changed, NULL, false));
+    memcpy(changed, uri, strlen(uri) + 1u);
+    changed[strlen(changed) - 1u] = 'R';
+    AOFF2_CLEANUP_CHECK(aoff2_uri_refused(changed, NULL, false));
+    static const char reordered[] =
+        "{\"schema\":\"zcl.app_offer.v1\",\"root\":\"" AOFF2_HASH
+        "\",\"name\":\"org/pkg\",\"publisher\":\"" AOFF2_PUB
+        "\",\"carrier\":\"" AOFF2_HASH "\",\"sha256\":\"" AOFF2_HASH
+        "\",\"size\":1,\"onion\":\"" AOFF2_ONION "\"}";
+    size_t prefix = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    memcpy(changed, ZCL_APP_OFFER_URI_PREFIX, prefix);
+    AOFF2_CLEANUP_CHECK(acme_b64url_encode(reordered, sizeof(reordered) - 1u,
+        changed + prefix, sizeof(changed) - prefix) > 0);
+    AOFF2_CLEANUP_CHECK(aoff2_uri_refused(changed, NULL, false));
+    const char *keys[] = {"name", "root", "publisher", "offer_id"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        AOFF2_CLEANUP_CHECK(aoff2_uri_refused(uri, keys[i], false));
+    AOFF2_CLEANUP_CHECK(aoff2_uri_refused(uri, NULL, true));
+    result = 0;
+cleanup:
+    zcl_app_offer_set_call(NULL);
+    return result;
+}
+
+static int aoff2_get_uri_plan_tests(void)
+{
+    int result = 1;
+    char uri[ZCL_APP_OFFER_URI_MAX];
+    AOFF2_CHECK(zcl_app_offer_uri_format(AOFF2_OLD, uri, sizeof(uri)));
+    AOFF2_CHECK(platform_temp_directory_create("z23-aoff2-", aoff2_datadir,
+                                               sizeof(aoff2_datadir)));
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.app_offer_uri.v1");
+    aoff2_transport_calls = 0;
+    zcl_app_offer_set_call(aoff2_intake_call);
+    zcl_test_app_get_rows_hook(aoff2_rows_hook);
+    zcl_test_app_get_plan_hook(aoff2_plan_hook);
+    AOFF2_CLEANUP_CHECK(json_push_kv_str(&input, "uri", uri) &&
+                        json_push_kv_str(&input, "datadir", aoff2_datadir));
+    zcl_native_handle_app_get(&request, &reply);
+    AOFF2_CLEANUP_CHECK(reply.status == ZCL_COMMAND_STATUS_PASSED && !reply.error.mutated);
+    AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "name")), "org/pkg"));
+    AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "package_root")), AOFF2_HASH));
+    AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "publisher_fingerprint")), AOFF2_PUB));
+    AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "token")), aoff2_plan_token));
+    AOFF2_CLEANUP_CHECK(strlen(aoff2_plan_token) == 32 && aoff2_transport_calls == 0);
+    result = 0;
+cleanup:
+    zcl_test_app_get_plan_hook(NULL);
+    zcl_test_app_get_rows_hook(NULL);
+    zcl_app_offer_set_call(NULL);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    if (!platform_private_directory_remove_empty(aoff2_datadir)) {
+        fprintf(stderr, "app offer v2: temporary directory cleanup failed\n");
+        result = 1;
+    }
+    return result;
+}
+
 int test_app_offer_v2(void);
 int test_app_offer_v2(void)
 {
     return aoff2_legacy_tests() + aoff2_round_trip_tests()
          + aoff2_bad_wire_tests() + aoff2_endpoint_tests()
          + aoff2_uri_tests() + aoff2_uri_canon_and_overlap_tests()
-         + aoff2_mutation_tests()
+         + aoff2_mutation_tests() + aoff2_get_uri_refusal_tests()
+         + aoff2_get_uri_plan_tests()
          + aoff2_bounds_tests() + aoff2_legacy_bounds_tests();
 }
