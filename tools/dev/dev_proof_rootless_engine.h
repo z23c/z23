@@ -5,13 +5,15 @@
 #include "dev_proof_budget.h"
 #include "dev_proof_rootless_confinement.h"
 
+enum { ZCL_DEV_ROOTLESS_READ_GRANTS = 64 };
+
 struct zcl_dev_rootless_engine_policy {
     struct zcl_dev_proof_rootless_policy policy;
     char paths[4][4096];
     char worktree[4096];
     bool logs_fd_only;
-    char read_paths[32][4096];
-    const char *ro_dirs[32];
+    char read_paths[ZCL_DEV_ROOTLESS_READ_GRANTS][4096];
+    const char *ro_dirs[ZCL_DEV_ROOTLESS_READ_GRANTS];
     const char *additional_rw_dirs[2];
 };
 bool zcl_dev_rootless_confinement_armed(void);

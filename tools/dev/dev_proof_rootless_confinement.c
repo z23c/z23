@@ -50,6 +50,46 @@ const char *zcl_dev_proof_rootless_backend_name(enum zcl_dev_proof_rootless_back
 /* Match the existing Seatbelt package profile's limit on both backends. */
 enum { MAX_PROOF_GRANTS = 128 };
 
+#if defined(__linux__)
+static const struct {
+    const char *path;
+    unsigned int minor_number;
+    bool writable;
+} proof_devices[] = {
+    {"/dev/null", 3, true},
+    {"/dev/zero", 5, false},
+    {"/dev/full", 7, true},
+    {"/dev/random", 8, false},
+    {"/dev/urandom", 9, false},
+};
+
+static bool valid_proof_device(const struct os_sandbox_path_rule *rule,
+                               const struct stat *st)
+{
+    if (!S_ISCHR(st->st_mode) || major(st->st_rdev) != 1 ||
+        rule->allow_create || rule->allow_execute) return false;
+    for (size_t i = 0; i < sizeof(proof_devices) / sizeof(proof_devices[0]); ++i)
+        if (minor(st->st_rdev) == proof_devices[i].minor_number &&
+            rule->allow_write == proof_devices[i].writable &&
+            strcmp(rule->path, proof_devices[i].path) == 0) return true;
+    return false;
+}
+
+static struct zcl_result add_device_grants(struct os_sandbox_path_rule *rules,
+                                           size_t *count)
+{
+    const size_t devices = sizeof(proof_devices) / sizeof(proof_devices[0]);
+    if (devices > MAX_PROOF_GRANTS - *count)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "no room for proof devices");
+    for (size_t i = 0; i < devices; ++i)
+        rules[(*count)++] = (struct os_sandbox_path_rule){
+            .path = proof_devices[i].path, .allow_read = true,
+            .allow_write = proof_devices[i].writable,
+        };
+    return ZCL_OK;
+}
+#endif
+
 static bool valid_path(const char *path)
 {
     if (!path || path[0] != '/') return false;
@@ -153,9 +193,7 @@ static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t
                        index, strerror(errno));
     if (!S_ISDIR(st.st_mode) && !(data && S_ISREG(st.st_mode))
 #if defined(__linux__)
-        && !(rule->allow_write && !rule->allow_create &&
-             strcmp(rule->path, "/dev/null") == 0 && S_ISCHR(st.st_mode) &&
-             major(st.st_rdev) == 1 && minor(st.st_rdev) == 3)
+        && !valid_proof_device(rule, &st)
 #endif
         )
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
@@ -244,12 +282,9 @@ static struct zcl_result confine(const struct zcl_dev_proof_rootless_policy *pol
     if (!result.ok) return result;
 #if defined(__linux__)
     if (policy->allow_exec) {
-        if (count == MAX_PROOF_GRANTS)
-            return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "no room for proof null device");
-        /* Build scripts reopen the null device for shell redirections. */
-        rules[count++] = (struct os_sandbox_path_rule){
-            .path = "/dev/null", .allow_read = true, .allow_write = true,
-        };
+        /* Build redirections and harness fixtures open these devices. */
+        result = add_device_grants(rules, &count);
+        if (!result.ok) return result;
     }
 #endif
     if (zcl_dev_proof_rootless_backend() == ZCL_DEV_PROOF_ROOTLESS_NONE)

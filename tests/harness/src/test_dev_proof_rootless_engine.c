@@ -336,7 +336,16 @@ static int check_landing_original_plan(bool production_state)
             "LC_ALL=C; export LC_ALL\n"
             "make --no-print-directory dev-proof-producer || exit 20\n"
             "cat \"$1\" >/dev/null || exit 22\n"
+            "cat /proc/self/stat /proc/stat /proc/meminfo >/dev/null || exit 24\n"
+            "for device in zero random urandom; do\n"
+            "head -c 1 \"/dev/$device\" >/dev/null || exit 25\n"
+            "done\n"
+            "if [ -d /sys ]; then\n"
+            "ls /sys >/dev/null || exit 26\n"
+            "if (: > /sys/z23-rootless-write-probe); then exit 27; fi\n"
+            "fi\n"
             "if (: < \"$HOME/.gitconfig\") || (: < \"$XDG_CONFIG_HOME/git/config\"); then exit 23; fi\n"
+            "if (: > \"$HOME/.gitconfig\") || (: > /proc/self/comm); then exit 28; fi\n"
             "for protected do\n"
             "if (printf bad > \"$protected\"); then exit 21; fi\n"
             "done\n",
@@ -348,7 +357,7 @@ static int check_landing_original_plan(bool production_state)
         struct zcl_dev_proof_step_report report;
         int rc = zcl_dev_rootless_run_watched(dirs[WT], log, argv, &budget, &report,
             dirs[LOGS_DIR], dirs[WT], state);
-        ASSERT(engine_denials_logged(log, 15));
+        ASSERT(engine_denials_logged(log, 17u + (access("/sys", F_OK) == 0)));
         ASSERT_EQ(rc, 0);
         ASSERT_EQ(report.rc, 0);
         ASSERT(getenv("GIT_CONFIG_GLOBAL") == NULL);

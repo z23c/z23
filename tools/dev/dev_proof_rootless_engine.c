@@ -265,7 +265,18 @@ static bool compiler_read_grants(struct zcl_dev_rootless_engine_policy *out)
     return true;
 }
 
-static bool fixture_read_grants(struct zcl_dev_rootless_engine_policy *out)
+#if defined(__linux__)
+static bool linux_data_grant(struct zcl_dev_rootless_engine_policy *out,
+                             const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    return S_ISDIR(st.st_mode) && !overlaps_writable(out, path) &&
+        add_read_root(out, path);
+}
+#endif
+
+static bool data_read_grants(struct zcl_dev_rootless_engine_policy *out)
 {
     static const char *const names[] = {
         "ZCL_TEST_BG_UNDO_HISTORY", "ZCL_TEST_BG_UNDO_VIEW", "ZCL_TEST_GELI_FIXTURE_PACKET",
@@ -273,6 +284,11 @@ static bool fixture_read_grants(struct zcl_dev_rootless_engine_policy *out)
         "ZCL_TEST_FREEBSD_RELEASE_KERNEL", "ZCL_TEST_FREEBSD_RELEASE_DISK",
     };
     size_t start = out->policy.ro_count;
+#if defined(__linux__)
+    /* Make leases read procfs ancestry, and the vitals runner enumerates
+     * procfs and sysfs. Keep these in the read-only tail of the policy. */
+    if (!linux_data_grant(out, "/proc") || !linux_data_grant(out, "/sys")) return false;
+#endif
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         const char *path = getenv(names[i]);
         if (!path || !*path) continue;
@@ -309,7 +325,7 @@ static bool read_grants(struct zcl_dev_rootless_engine_policy *out,
         }
         if (overlaps_writable(out, resolved) || !add_read_root(out, resolved)) return false;
     }
-    return git_read_grants(out, root) && compiler_read_grants(out) && fixture_read_grants(out);
+    return git_read_grants(out, root) && compiler_read_grants(out) && data_read_grants(out);
 }
 
 static bool writable_paths(const char *generation, const char *logs,
