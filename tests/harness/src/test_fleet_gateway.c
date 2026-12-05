@@ -909,18 +909,60 @@ _test_next:;
     return failures;
 }
 
+static bool gw_json_string_is(const struct json_value *v, const char *want)
+{
+    const char *s = json_get_str(v);
+    return s && strcmp(s, want) == 0;
+}
+
+static bool gw_ops_land_schema(const struct json_value *properties)
+{
+    const struct json_value *seq = json_get(properties, "seq");
+    const struct json_value *tip = json_get(properties, "tip");
+    const struct json_value *note = json_get(properties, "note");
+    return gw_json_string_is(json_get(seq, "type"), "integer") &&
+           json_get_int(json_get(seq, "minimum")) == 1 &&
+           gw_json_string_is(json_get(tip, "type"), "string") &&
+           json_get_int(json_get(tip, "minLength")) == 12 &&
+           json_get_int(json_get(tip, "maxLength")) == 64 &&
+           gw_json_string_is(json_get(tip, "pattern"), "^[0-9a-f]{12,64}$") &&
+           gw_json_string_is(json_get(note, "type"), "string") &&
+           json_get_int(json_get(note, "minLength")) == 1 &&
+           json_get_int(json_get(note, "maxLength")) == 128;
+}
+
+static bool gw_ops_schema(const struct json_value *tool, const char *prose,
+                          bool land)
+{
+    const struct json_value *schema = json_get(tool, "inputSchema");
+    const struct json_value *properties = json_get(schema, "properties");
+    const struct json_value *extra = json_get(schema, "additionalProperties");
+    const struct json_value *grant = json_get(properties, "grant");
+    const char *description = json_get_str(json_get(tool, "description"));
+    return gw_json_string_is(json_get(schema, "type"), "object") &&
+           extra && extra->type == JSON_BOOL && !extra->val.b &&
+           !json_get(schema, "required") &&
+           json_size(properties) == (land ? 4u : 1u) &&
+           gw_json_string_is(json_get(grant, "type"), "string") &&
+           description && strstr(description, "Requires brief scope") &&
+           strstr(description, prose) &&
+           json_get_bool(json_get(json_get(tool, "annotations"), "readOnlyHint")) &&
+           (!land || gw_ops_land_schema(properties));
+}
+
 static int gw_t_handshake(void)
 {
     int failures = 0;
     /* ASSERT jumps to _test_next, so this tree is released on failure
      * and on the success fall-through. */
     struct json_value catalog = {0};
+    char *b = NULL;
     int adv = 0;
     int evidence_contract = 0;
     int place_roster = 0;
     TEST("gateway: initialize negotiates, tools list the verbs") {
         int st = 0;
-        char *b = gw_post("/steer",
+        b = gw_post("/steer",
                           "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":"
                           "\"initialize\",\"params\":{\"protocolVersion\":"
                           "\"2025-06-18\"}}",
@@ -967,12 +1009,15 @@ static int gw_t_handshake(void)
         ASSERT(!gw_body_has(b, "steer_drop"));
         ASSERT(json_read(&catalog, b, strlen(b)));
         const struct json_value *tools = json_get(json_get(&catalog, "result"), "tools");
-        ASSERT(tools && json_size(tools) == 12);
+        ASSERT(tools && json_size(tools) == 16);
         const char *const names[] = {
-            "steer_brief", "steer_send", "steer_evidence", "steer_deliver", "wiki_find", "wiki_read", "wiki_write", "steer_mailbox", "fleet_vitals", "apps_catalog", "fleet_place", "fleet_link_route"
+            "steer_brief", "steer_send", "steer_evidence", "steer_deliver", "wiki_find", "wiki_read", "wiki_write", "steer_mailbox", "fleet_vitals", "apps_catalog", "fleet_place", "fleet_link_route",
+            "fleet_doctor", "land_status", "fleet_goals", "node_status"
         };
         const char *const titles[] = {
-            "Observe fleet", "Delegate work", "Inspect evidence", "Stage source", "Find knowledge", "Read knowledge", "Save knowledge", "Read own mail", "Measure fleet vitals", "List app catalog", "Rank PCN placement", "Rank PCN transport route"
+            "Observe fleet", "Delegate work", "Inspect evidence", "Stage source", "Find knowledge", "Read knowledge", "Save knowledge", "Read own mail", "Measure fleet vitals", "List app catalog", "Rank PCN placement", "Rank PCN transport route",
+            "Check fleet readiness", "Read landing queue and proof status",
+            "Read fleet goals and scorecard", "Read node sync status"
         };
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
             const struct json_value *tool = json_at(tools, i);
@@ -988,6 +1033,10 @@ static int gw_t_handshake(void)
             ASSERT(strstr(credential, "caller.sender") != NULL);
             ASSERT(strstr(credential, "agent label") != NULL);
         }
+        ASSERT(gw_ops_schema(json_at(tools, 12), "GPU readiness", false));
+        ASSERT(gw_ops_schema(json_at(tools, 13), "proof snapshot", true));
+        ASSERT(gw_ops_schema(json_at(tools, 14), "A+ scorecard", false));
+        ASSERT(gw_ops_schema(json_at(tools, 15), "core.status.brief", false));
         const struct json_value *send_schema = json_get(json_at(tools, 1), "inputSchema");
         const struct json_value *ready = json_get(json_get(send_schema, "properties"), "require_ready");
         ASSERT_STR_EQ(json_get_str(json_get(ready, "type")), "boolean");
@@ -1190,10 +1239,10 @@ static int gw_t_handshake(void)
         b = gw_post("/steer", "{oops", &st);
         ASSERT(b != NULL);
         ASSERT(gw_body_has(b, "\"code\":-32700"));
-        free(b);
         PASS();
     }
 _test_next:;
+    free(b);
     json_free(&catalog);
     return failures;
 }
@@ -1393,6 +1442,69 @@ static char *gw_read_tool(const char *name, const char *arguments, int id,
     return gw_post_auth("/steer", request, grant, status);
 }
 
+/* Always release response bytes before returning a verdict to an assertion. */
+static bool gw_ops_call(const char *name, const char *args, const char *grant,
+                        int status_want, struct json_value *reply)
+{
+    int status = 0;
+    char *body = gw_read_tool(name, args, 131, grant, &status);
+    bool ok = body && status == status_want &&
+              (!grant || !strstr(body, grant)) &&
+              json_read(reply, body, strlen(body));
+    free(body);
+    return ok;
+}
+
+static bool gw_ops_rpc_refused(const char *name, const char *args,
+                               const char *grant, int status, int code)
+{
+    struct json_value reply = {0};
+    bool ok = gw_ops_call(name, args, grant, status, &reply) &&
+              json_get_int(json_get(json_get(&reply, "error"), "code")) == code &&
+              !json_get(&reply, "result");
+    json_free(&reply);
+    return ok;
+}
+
+static bool gw_ops_native_call(const char *name, const char *args,
+                               const char *grant, bool error,
+                               struct json_value *data)
+{
+    struct json_value reply = {0};
+    bool ok = false;
+    if (gw_ops_call(name, args, grant, 200, &reply)) {
+        const struct json_value *result = json_get(&reply, "result");
+        const struct json_value *is_error = json_get(result, "isError");
+        const struct json_value *item = json_at(json_get(result, "content"), 0);
+        const char *text = json_get_str(json_get(item, "text"));
+        ok = is_error && is_error->type == JSON_BOOL && is_error->val.b == error &&
+             text && json_read(data, text, strlen(text));
+    }
+    json_free(&reply);
+    return ok;
+}
+
+static bool gw_ops_scope_refused(const char *name, const char *grant)
+{
+    struct json_value data = {0};
+    bool ok = gw_ops_native_call(name, "{}", grant, true, &data) &&
+              gw_json_string_is(json_get(&data, "code"), "STEER_GRANT_SCOPE");
+    json_free(&data);
+    return ok;
+}
+
+static bool gw_ops_live(const char *name, const char *args, const char *grant,
+                        const char *schema, const char *field, bool offline)
+{
+    struct json_value data = {0};
+    bool ok = gw_ops_native_call(name, args, grant, offline, &data);
+    if (ok && schema)
+        ok = gw_json_string_is(json_get(&data, "schema"), schema);
+    ok = ok && json_get(&data, field) && !json_get(&data, "wallet");
+    json_free(&data);
+    return ok;
+}
+
 static int gw_t_readonly_catalogs(void)
 {
     int failures = 0;
@@ -1504,6 +1616,42 @@ static int gw_t_readonly_catalogs(void)
         file = fopen(carrier, "r");
         ASSERT(file != NULL);
         ASSERT(fclose(file) == 0);
+        PASS();
+    }
+    TEST("gateway: live operational reads require brief and reject unsafe input") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char narrow[64], brief[64];
+        ASSERT(gw_mint(node, "evidence", narrow));
+        ASSERT(gw_mint(node, "brief", brief));
+        const char *const names[] = {
+            "fleet_doctor", "land_status", "fleet_goals", "node_status"
+        };
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            ASSERT(gw_ops_rpc_refused(names[i], "{}", NULL, 401, -32001));
+            ASSERT(gw_ops_scope_refused(names[i], narrow));
+            ASSERT(gw_ops_rpc_refused(names[i],
+                "{\"datadir\":\"$(false); /untrusted-profile\"}", brief, 200, -32602));
+            ASSERT(gw_ops_rpc_refused(names[i], "[]", brief, 200, -32602));
+        }
+        const char *const bad_land[] = {
+            "{\"poll\":true}", "{\"unit_dir\":\"/untrusted-profile\"}",
+            "{\"seq\":0}", "{\"seq\":1.5}", "{\"seq\":1,\"seq\":2}",
+            "{\"tip\":\"0123456789a\"}", "{\"tip\":\"0123456789ab;false\"}",
+            "{\"note\":\"\"}", "{\"note\":false}"
+        };
+        for (size_t i = 0; i < sizeof(bad_land) / sizeof(bad_land[0]); i++)
+            ASSERT(gw_ops_rpc_refused("land_status", bad_land[i], brief, 200, -32602));
+        ASSERT(gw_ops_live("fleet_doctor", "{}", brief, "zcl.fleet_doctor.v1",
+                           "local_gpu_available", false));
+        ASSERT(gw_ops_live("land_status", "{\"seq\":1}", brief, NULL, "mine", false));
+        ASSERT(gw_ops_live("land_status", "{\"tip\":\"0123456789ab\"}", brief, NULL, "mine", false));
+        ASSERT(gw_ops_live("land_status", "{\"note\":\"literal;$(false)\"}",
+                           brief, NULL, "mine", false));
+        ASSERT(gw_ops_live("fleet_goals", "{}", brief, "zcl.fleet_goals.v1",
+                           "summary", false));
+        /* The isolated profile has no RPC cookie. Require the typed native
+         * status refusal, through the live gateway, without touching a node. */
+        ASSERT(gw_ops_live("node_status", "{}", brief, NULL, "code", true));
         PASS();
     }
 _test_next:;
@@ -3147,6 +3295,24 @@ static char *gw_call_via(const char *bin, const char *node, int *st)
     return b;
 }
 
+static bool gw_ops_status_projection(const char *bin, const char *node)
+{
+    pid_t saved_pid = g_gw_pid;
+    int saved_port = g_gw_port;
+    struct json_value data = {0};
+    bool ok = gw_spawn_as(bin, node, g_gw_state, 0) &&
+              gw_ops_native_call("node_status", "{}",
+                  "00000000000000000000000000000000", false, &data) &&
+              json_size(&data) == 2 &&
+              json_get_int(json_get(&data, "hstar")) == 42 &&
+              gw_json_string_is(json_get(&data, "sync_state"), "following");
+    gw_stop();
+    g_gw_pid = saved_pid;
+    g_gw_port = saved_port;
+    json_free(&data);
+    return ok;
+}
+
 static int gw_t_child_status(void)
 {
     int failures = 0;
@@ -3176,6 +3342,18 @@ static int gw_t_child_status(void)
         GW_ASSERT_BODY(b, "\"code\":-32000");
         GW_ASSERT_BODY(b, "node did not answer");
         GW_ASSERT_BODY_NOT(b, "child-status");
+        PASS();
+    }
+    TEST("gateway: node status sends only approved sync fields") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        char dir[512], fake[600];
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "status_projection");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(gw_fake_node_envelope(fake,
+            "{\"ok\":true,\"data\":{\"hstar\":42,\"sync_state\":\"following\","
+            "\"wallet\":{\"balance\":19},\"wallet_spend_allowed\":true,"
+            "\"trust\":{\"wallet_view_ready\":true}}}", 0));
+        ASSERT(gw_ops_status_projection(bin, fake));
         PASS();
     }
 _test_next:;

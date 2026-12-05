@@ -10751,7 +10751,8 @@ $(BIN_DIR)/fleet-board-bridge: tools/fleet_board_bridge.c \
 FLEET_GATEWAY_BIN = $(BIN_DIR)/z23-fleet-gateway
 .PHONY: fleet-gateway
 fleet-gateway: $(FLEET_GATEWAY_BIN)
-$(FLEET_GATEWAY_BIN): tools/fleet_gateway.c \
+$(FLEET_GATEWAY_BIN): tools/fleet_gateway.c tools/fleet_gateway_ops.c \
+    tools/fleet_gateway_internal.h \
     platform/modules/json/src/json.c platform/modules/base/src/cleanse.c \
     platform/modules/base/src/safe_alloc.c \
     platform/modules/platform/src/os_proc.c \
