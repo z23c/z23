@@ -1954,6 +1954,9 @@ static int test_app_menu_render(void)
         ASSERT(strstr(out, "/h/skycombat-1.zapp") != NULL);
         ASSERT(strstr(out, "z23 app share skycombat-1 --yes") != NULL);
         ASSERT(strstr(out, "\"schema\"") == NULL);
+        ASSERT(strstr(out, "build mode") == NULL);
+        ASSERT(strstr(out, "portable") == NULL);
+        ASSERT(strstr(out, "note") == NULL);
         PASS();
     }
     TEST("app.tasks lists each task with its done mark") {
@@ -2034,6 +2037,325 @@ static bool cr_ascii_lines_within(const char *out, size_t width)
         p = nl ? nl + 1 : p + len;
     }
     return true;
+}
+
+/* app.share-copy and app.receive-copy: build form and portability. */
+static int test_app_share_receive_render(void)
+{
+    int failures = 0;
+    char out[4096];
+    char cmd[256];
+    TEST("app.share-copy plan shows a portable recipe") {
+        size_t n = cr_app_render("app.share-copy",
+            "{\"stage\":\"plan\",\"copy\":\"skycombat-1\","
+            "\"output\":\"/h/skycombat-1.zapp\","
+            "\"publishes_as\":\"me/skycombat\",\"saves_first\":false,"
+            "\"makes_key\":true,\"build_mode\":\"recipe\","
+            "\"cross_device_portable\":true,"
+            "\"cross_device_note\":\"recipe: builds portably on Linux, "
+            "macOS and Windows with Z23\","
+            "\"next\":\"z23 app share skycombat-1 --yes\"}",
+            out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(out[0] != '{');
+        ASSERT(strstr(out, "app share skycombat-1  (plan, nothing written yet)") != NULL);
+        ASSERT(strstr(out, "publishes as  me/skycombat") != NULL);
+        ASSERT(strstr(out, "file          /h/skycombat-1.zapp") != NULL);
+        ASSERT(strstr(out, "saves first   no") != NULL);
+        ASSERT(strstr(out, "new key       yes") != NULL);
+        ASSERT(strstr(out, "build mode    recipe") != NULL);
+        ASSERT(strstr(out, "portable      yes") != NULL);
+        ASSERT(strstr(out, "note          recipe: builds portably on Linux, "
+                           "macOS and Windows with Z23") != NULL);
+        ASSERT(strstr(out, "z23 app share skycombat-1 --yes") != NULL);
+        ASSERT(strstr(out, "cross-device") == NULL);
+        ASSERT(strstr(out, "\"schema\"") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    }
+    TEST("app.share-copy commit shows a host-only makefile note") {
+        const char *data =
+            "{\"stage\":\"commit\",\"copy\":\"host-1\","
+            "\"output\":\"/h/host-1.zapp\",\"publishes_as\":\"me/host\","
+            "\"build_mode\":\"makefile\",\"cross_device_portable\":false,"
+            "\"cross_device_note\":\"makefile: requires a compatible host "
+            "build toolchain on the receiving device\","
+            "\"next\":\"z23 app share host-1 --yes\"}";
+        size_t n = cr_app_render("app.share-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(out[0] != '{');
+        ASSERT(strstr(out, "app share host-1") != NULL);
+        ASSERT(strstr(out, "(plan, nothing written yet)") == NULL);
+        ASSERT(strstr(out, "stage         commit") != NULL);
+        ASSERT(strstr(out, "saves first") == NULL);
+        ASSERT(strstr(out, "new key") == NULL);
+        ASSERT(strstr(out, "build mode    makefile") != NULL);
+        ASSERT(strstr(out, "portable      no") != NULL);
+        ASSERT(strstr(out, "note          makefile: requires a compatible "
+                           "host build toolchain on the") != NULL);
+        ASSERT(strstr(out, "receiving device") != NULL);
+        ASSERT(strstr(out, "z23 app share host-1 --yes") != NULL);
+        ASSERT(strstr(out, "cross-device") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.share-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "build mode    makefile") != NULL);
+        ASSERT(strstr(out, "portable      no") != NULL);
+        ASSERT(strstr(out, "makefile: requires a") != NULL);
+        ASSERT(strstr(out, "compatible host build") != NULL);
+        ASSERT(strstr(out, "toolchain on the") != NULL);
+        ASSERT(strstr(out, "receiving device") != NULL);
+        ASSERT(cr_recover_command(out, "  next          ", cmd, sizeof(cmd)));
+        ASSERT(strcmp(cmd, "z23 app share host-1 --yes") == 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    }
+    TEST("app.receive-copy plan shows a portable recipe at 80 and 40") {
+        const char *next =
+            "z23 -datadir=/h/data app open friend.z23share --plan-id="
+            CR_PLAN_ID " --yes";
+        const char *data =
+            "{\"stage\":\"plan\",\"file\":\"friend.z23share\","
+            "\"copy\":\"friend\",\"destination\":\"/h/copies/friend\","
+            "\"publisher\":\"pub-keep-out\",\"package\":\"pkg\","
+            "\"version\":\"1.0.0\",\"customized\":false,\"received\":false,"
+            "\"build_mode\":\"recipe\",\"cross_device_portable\":true,"
+            "\"cross_device_note\":\"recipe: builds portably on Linux, "
+            "macOS and Windows with Z23\","
+            "\"plan_id\":\"" CR_PLAN_ID "\",\"executed\":false,"
+            "\"next\":\"z23 -datadir=/h/data app open friend.z23share "
+            "--plan-id=" CR_PLAN_ID " --yes\"}";
+        size_t n = cr_app_render("app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(out[0] != '{');
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(strstr(out, "file          friend.z23share") != NULL);
+        ASSERT(strstr(out, "destination   /h/copies/friend") != NULL);
+        ASSERT(strstr(out, "  stage") == NULL);
+        ASSERT(strstr(out, "build mode    recipe") != NULL);
+        ASSERT(strstr(out, "portable      yes") != NULL);
+        ASSERT(strstr(out, "note          recipe: builds portably on Linux, "
+                           "macOS and Windows with Z23") != NULL);
+        ASSERT(cr_recover_command(out, "  next          ", cmd, sizeof(cmd)));
+        ASSERT(strcmp(cmd, next) == 0);
+        ASSERT(strstr(out, "pub-keep-out") == NULL);
+        ASSERT(strstr(out, "1.0.0") == NULL);
+        ASSERT(strstr(out, "cross-device") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(strstr(out, "nothing written yet") != NULL);
+        ASSERT(strstr(out, "file          friend.z23share") != NULL);
+        ASSERT(strstr(out, "destination   /h/copies/friend") != NULL);
+        ASSERT(strstr(out, "build mode    recipe") != NULL);
+        ASSERT(strstr(out, "portable      yes") != NULL);
+        ASSERT(strstr(out, "recipe: builds portably") != NULL);
+        ASSERT(strstr(out, "on Linux, macOS and") != NULL);
+        ASSERT(strstr(out, "Windows with Z23") != NULL);
+        ASSERT(cr_recover_command(out, "  next          ", cmd, sizeof(cmd)));
+        ASSERT(strcmp(cmd, next) == 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    }
+    TEST("app.receive-copy wraps long file and destination at 80 and 40") {
+        char file[96], dest[96], data[384];
+        memset(file, 'x', 70);
+        file[70] = '\0';
+        memset(dest, 'y', 70);
+        dest[70] = '\0';
+        int wrote = snprintf(data, sizeof(data),
+                             "{\"stage\":\"plan\",\"copy\":\"friend\","
+                             "\"file\":\"/srv/in/%sENDFILE\","
+                             "\"destination\":\"/srv/copies/%sENDDEST\"}",
+                             file, dest);
+        ASSERT(wrote > 0 && wrote < (int)sizeof(data));
+        size_t n = cr_app_render("app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "ENDFILE") != NULL);
+        ASSERT(strstr(out, "ENDDEST") != NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "nothing written yet") != NULL);
+        ASSERT(strstr(out, "ENDFILE") != NULL);
+        ASSERT(strstr(out, "ENDDEST") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    }
+    TEST("app.receive-copy commit shows a host-only makefile at 80 and 40") {
+        const char *data =
+            "{\"stage\":\"commit\",\"file\":\"friend.z23share\","
+            "\"copy\":\"friend\",\"destination\":\"/h/copies/friend\","
+            "\"build_mode\":\"makefile\",\"cross_device_portable\":false,"
+            "\"cross_device_note\":\"makefile: requires a compatible host "
+            "build toolchain on the receiving device\","
+            "\"received\":true,\"next\":\"z23 app build friend\"}";
+        size_t n = cr_app_render("app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(out[0] != '{');
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "nothing written yet") == NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(strstr(out, "file          friend.z23share") != NULL);
+        ASSERT(strstr(out, "destination   /h/copies/friend") != NULL);
+        ASSERT(strstr(out, "stage         commit") != NULL);
+        ASSERT(strstr(out, "build mode    makefile") != NULL);
+        ASSERT(strstr(out, "portable      no") != NULL);
+        ASSERT(strstr(out, "note          makefile: requires a compatible "
+                           "host build toolchain on the") != NULL);
+        ASSERT(strstr(out, "receiving device") != NULL);
+        ASSERT(strstr(out, "z23 app build friend") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "nothing written yet") == NULL);
+        ASSERT(strstr(out, "stage         commit") != NULL);
+        ASSERT(strstr(out, "build mode    makefile") != NULL);
+        ASSERT(strstr(out, "portable      no") != NULL);
+        ASSERT(strstr(out, "makefile: requires a") != NULL);
+        ASSERT(strstr(out, "compatible host build") != NULL);
+        ASSERT(strstr(out, "toolchain on the") != NULL);
+        ASSERT(strstr(out, "receiving device") != NULL);
+        ASSERT(strstr(out, "z23 app build friend") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    }
+    TEST("app.receive-copy uses the file name and preview_next when absent") {
+        const char *kept =
+            "{\"stage\":\"commit\",\"received\":true,"
+            "\"file\":\"drop.z23share\","
+            "\"destination\":\"/h/drop\",\"build_mode\":\"none\","
+            "\"cross_device_portable\":false,"
+            "\"preview_next\":\"z23 app tasks\"}";
+        size_t n = cr_app_render("app.receive-copy", kept, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive drop.z23share\n") != NULL);
+        ASSERT(strstr(out, "nothing written yet") == NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(strstr(out, "stage         commit") != NULL);
+        ASSERT(strstr(out, "build mode    none") != NULL);
+        ASSERT(strstr(out, "portable      no") != NULL);
+        ASSERT(strstr(out, "note") == NULL);
+        ASSERT(strstr(out, "  next          z23 app tasks") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.receive-copy", kept, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive drop.z23share\n") != NULL);
+        ASSERT(strstr(out, "stage         commit") != NULL);
+        ASSERT(strstr(out, "  next          z23 app tasks") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        n = cr_app_render("app.receive-copy", "{\"stage\":\"plan\"}",
+                          out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive bundle\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(strstr(out, "file") == NULL);
+        ASSERT(strstr(out, "destination") == NULL);
+        ASSERT(strstr(out, "build mode") == NULL);
+        ASSERT(strstr(out, "portable") == NULL);
+        ASSERT(strstr(out, "note") == NULL);
+        ASSERT(strstr(out, "next") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.receive-copy", "{\"stage\":\"plan\"}",
+                            out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive bundle\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "nothing written yet") != NULL);
+        ASSERT(strstr(out, "(plan") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    }
+    TEST("app.receive-copy omits empty and wrong-type fields") {
+        const char *data =
+            "{\"stage\":\"plan\",\"copy\":\"friend\","
+            "\"file\":\"\",\"destination\":false,"
+            "\"build_mode\":\"\","
+            "\"cross_device_portable\":\"yes\","
+            "\"cross_device_note\":123,"
+            "\"next\":\"\"}";
+        size_t n = cr_app_render("app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(out[0] != '{');
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "file") == NULL);
+        ASSERT(strstr(out, "destination") == NULL);
+        ASSERT(strstr(out, "build mode") == NULL);
+        ASSERT(strstr(out, "portable") == NULL);
+        ASSERT(strstr(out, "note") == NULL);
+        ASSERT(strstr(out, "yes") == NULL);
+        ASSERT(strstr(out, "123") == NULL);
+        ASSERT(strstr(out, "false") == NULL);
+        ASSERT(strstr(out, "next") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render_w(40, "app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "app receive friend\n") != NULL);
+        ASSERT(strstr(out, "  plan          nothing written yet\n") != NULL);
+        ASSERT(strstr(out, "nothing written yet") != NULL);
+        ASSERT(strstr(out, "file") == NULL);
+        ASSERT(strstr(out, "destination") == NULL);
+        ASSERT(strstr(out, "build mode") == NULL);
+        ASSERT(strstr(out, "yes") == NULL);
+        ASSERT(strstr(out, "123") == NULL);
+        ASSERT(strstr(out, "false") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    }
+    TEST("app.receive-copy keeps a 60-character file path ASCII at width 40") {
+        /* No copy. The path is 60 ASCII bytes and its basename is longer
+         * than 24, so the header is the short placeholder and the path
+         * wraps on the file lines instead of growing an ellipsis. */
+        char file[64];
+        char data[160];
+        char glued[96];
+        memset(file, 'a', 60);
+        memcpy(file, "/in/", 4);
+        file[60] = '\0';
+        ASSERT(strlen(file) == 60u);
+        int wrote = snprintf(data, sizeof(data),
+                             "{\"stage\":\"commit\",\"file\":\"%s\"}", file);
+        ASSERT(wrote > 0 && wrote < (int)sizeof(data));
+        size_t n = cr_app_render_w(40, "app.receive-copy", data, out, sizeof(out));
+        ASSERT(n > 0u);
+        ASSERT(strstr(out, "app receive bundle\n") != NULL);
+        ASSERT(strstr(out, "\xE2\x80\xA6") == NULL);
+        for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
+            ASSERT((*p >= 0x20 && *p <= 0x7e) || *p == '\n');
+        const char *row = strstr(out, "  file          ");
+        ASSERT(row != NULL);
+        size_t g = 0;
+        while (row != NULL && g < sizeof(glued)) {
+            const char *val = row + 16; /* "  " + 12-column key + "  " */
+            const char *nl = strchr(val, '\n');
+            ASSERT(nl != NULL);
+            size_t take = (size_t)(nl - val);
+            ASSERT(g + take < sizeof(glued));
+            memcpy(glued + g, val, take);
+            g += take;
+            row = nl + 1;
+            if (strncmp(row, "                ", 16) != 0)
+                break;
+        }
+        glued[g] = '\0';
+        ASSERT(strcmp(glued, file) == 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 /* Collapse one rendered table line to single-spaced cells, starting at
@@ -2806,6 +3128,7 @@ int test_cli_render(void)
     failures += test_start_hint();
     failures += test_lab_run_render();
     failures += test_app_menu_render();
+    failures += test_app_share_receive_render();
 
     const char *stale = NULL;
     if (!cr_bin_fresh(&stale)) {

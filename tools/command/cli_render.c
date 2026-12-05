@@ -2262,6 +2262,22 @@ static const char *app_yes_no(const struct json_value *v)
     return json_get_bool(v) ? "yes" : "no";
 }
 
+/* Build form, whether another device can build it, and the note.
+ * A missing or empty field leaves its line out. */
+static void app_portability_rows(struct buf *b,
+                                 const struct zcl_cli_render_env *e,
+                                 size_t kw, const struct json_value *data)
+{
+    const struct json_value *portable =
+        json_get(data, "cross_device_portable");
+    const char *note = lab_str(json_get(data, "cross_device_note"));
+    app_kv_field(b, e, kw, "build mode", data, "build_mode");
+    if (portable && portable->type == JSON_BOOL)
+        emit_kv(b, e, kw, "portable", app_yes_no(portable));
+    if (note[0])
+        emit_kv_wrap(b, e, kw, "note", note);
+}
+
 /* z23 app inspect <app>: what the registry knows, and how to build it. */
 static void render_app_inspect(struct buf *b,
                                const struct zcl_cli_render_env *e,
@@ -2375,11 +2391,75 @@ static void render_app_share_copy(struct buf *b,
     } else {
         app_kv_field(b, e, 12, "stage", data, "stage");
     }
+    if (lab_str(json_get(data, "build_mode"))[0])
+        app_portability_rows(b, e, 12, data);
     const char *next = lab_str(json_get(data, "next"));
     if (next[0]) {
         buf_putc(b, '\n');
         emit_kv_command(b, e, 12, "next", next);
     }
+}
+
+/* Name in the receive header. "app receive " is 12 columns, so the label
+ * stays at most 24 and a 40-column header never grows an ellipsis. A short
+ * copy wins. With no copy, the bundle file contributes only its basename
+ * (text after the last '/' or '\\'); a missing or longer name is "bundle".
+ * The full path still prints on the file line below. */
+static const char *app_receive_label(const struct json_value *data)
+{
+    const char *copy = lab_str(json_get(data, "copy"));
+    if (copy[0] != '\0')
+        return strlen(copy) <= (size_t)24 ? copy : "bundle";
+    const char *file = lab_str(json_get(data, "file"));
+    const char *base = file;
+    for (const char *p = file; *p != '\0'; ++p)
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    if (base[0] != '\0' && strlen(base) <= (size_t)24)
+        return base;
+    return "bundle";
+}
+
+/* The confirming command. `preview_next` stands in when `next` is absent. */
+static void app_receive_next(struct buf *b,
+                             const struct zcl_cli_render_env *e,
+                             const struct json_value *data)
+{
+    const char *next = lab_str(json_get(data, "next"));
+    if (!next[0])
+        next = lab_str(json_get(data, "preview_next"));
+    if (!next[0])
+        return;
+    buf_putc(b, '\n');
+    emit_kv_command(b, e, 12, "next", next);
+}
+
+/* z23 app receive <bundle>: the file, where it lands, and the next command.
+ * The header stays within a narrow terminal; a plan says nothing is written
+ * yet on its own line, and long paths wrap instead of clipping. */
+static void render_app_receive_copy(struct buf *b,
+                                    const struct zcl_cli_render_env *e,
+                                    const struct json_value *root)
+{
+    const struct json_value *data = json_get(root, "data");
+    bool plan = strcmp(lab_str(json_get(data, "stage")), "plan") == 0;
+    const char *file = lab_str(json_get(data, "file"));
+    const char *dest = lab_str(json_get(data, "destination"));
+    char head[160];
+    (void)snprintf(head, sizeof(head), "app receive %s",
+                   app_receive_label(data));
+    emit_header(b, e, head);
+    buf_putc(b, '\n');
+    if (plan)
+        emit_kv(b, e, 12, "plan", "nothing written yet");
+    if (file[0])
+        emit_kv_wrap(b, e, 12, "file", file);
+    if (dest[0])
+        emit_kv_wrap(b, e, 12, "destination", dest);
+    if (!plan)
+        app_kv_field(b, e, 12, "stage", data, "stage");
+    app_portability_rows(b, e, 12, data);
+    app_receive_next(b, e, data);
 }
 
 /* z23 app tasks: the saved list, one line per task. */
@@ -2515,6 +2595,7 @@ static const struct {
     { "app.inspect", render_app_inspect },
     { "app.seed", render_app_seed },
     { "app.share-copy", render_app_share_copy },
+    { "app.receive-copy", render_app_receive_copy },
     { "app.tasks", render_app_tasks },
     { "app.service.list", render_app_service_list },
     { "app.transaction-types.list", render_app_tx_types },
