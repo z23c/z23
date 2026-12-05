@@ -1972,15 +1972,16 @@ static int test_pcn_vitals_render(void)
             "\"mem_avail_mib\":4096,\"jobs_running\":1,\"jobs_queued\":2,\"rtt_ms\":0},"
             "{\"label\":\"gpu-box\",\"source\":\"live\",\"reachable\":true,"
             "\"transport\":\"ssh_tunnel\",\"link_health\":\"fast\",\"spare_cores_centi\":1200,"
-            "\"mem_free_mib\":8192,\"gpu_count\":1,\"gpu_available\":1,\"gpu_vendor\":\"amd\","
+            "\"mem_free_mib\":8192,\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"amd\","
             "\"gpu_vram_mb\":16384,\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":12},"
             "{\"label\":\"slow-box\",\"source\":\"live\",\"reachable\":true,"
             "\"transport\":\"udp_direct\",\"link_health\":\"slow\",\"spare_cores_centi\":200,"
-            "\"mem_avail_mib\":1024,\"gpu_count\":2,\"gpu_available\":1,\"gpu_vendor\":\"nvidia\","
-            "\"jobs_running\":3,\"jobs_queued\":4,\"rtt_ms\":350,"
+            "\"mem_avail_mib\":1024,\"gpu_count\":2,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
+            "\"gpu_vram_mb\":null,\"jobs_running\":3,\"jobs_queued\":4,\"rtt_ms\":350,"
             "\"slow_reason\":\"high round-trip latency (>=250ms)\"},"
             "{\"label\":\"isolated\",\"source\":\"no_route\",\"reachable\":false,"
             "\"error\":\"NO_ROUTE\",\"transport\":\"unrouted\",\"link_health\":\"unrouted\","
+            "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null,"
             "\"slow_reason\":\"no tunnel route configured\"}],"
             "\"note\":\"Live PCN measurements.\"}}";
         const char *adversarial =
@@ -1988,7 +1989,7 @@ static int test_pcn_vitals_render(void)
             "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
             "\"rows\":[{\"label\":\"hostile\",\"source\":\"live\",\"reachable\":true,"
             "\"transport\":\"udp_\\u001b[31m\\u20ac\",\"link_health\":\"fast\","
-            "\"gpu_count\":1,\"gpu_vendor\":\"am\\u001bd\\u20ac\",\"gpu_vram_mb\":16384}],"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"am\\u001bd\\u20ac\",\"gpu_vram_mb\":16384}],"
             "\"note\":\"A long PCN note that wraps cleanly at forty columns without raw bytes.\"}}";
         struct zcl_cli_render_env e = cr_env(160, false);
         char out[8192];
@@ -1998,7 +1999,8 @@ static int test_pcn_vitals_render(void)
         ASSERT(strstr(out, "Z23 Personal Compute Network machines") != NULL);
         ASSERT(strstr(out, "local") && strstr(out, "ok local"));
         ASSERT(strstr(out, "8.00") && strstr(out, "12.00") && strstr(out, "2.00"));
-        ASSERT(strstr(out, "amd 16384M") && strstr(out, "nvidia x1"));
+        ASSERT(strstr(out, "amd 16384M") && strstr(out, "2x nvidia"));
+        ASSERT(strstr(out, "none") == NULL);
         ASSERT(strstr(out, "1/2") && strstr(out, "3/4"));
         ASSERT(strstr(out, "degraded udp_direct") != NULL);
         ASSERT(strstr(out, "high round-trip latency (>=250ms)") != NULL);
@@ -2025,6 +2027,37 @@ static int test_pcn_vitals_render(void)
         e.human = false;
         ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
                                   out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_gpu_unavailable(void)
+{
+    int failures = 0;
+    TEST("PCN GPU independently refuses false, none and absent counts") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{\"rows\":["
+            "{\"label\":\"false\",\"reachable\":true,\"transport\":\"local\","
+            "\"gpu_available\":false,\"gpu_count\":1,\"gpu_vendor\":\"nvidia\"},"
+            "{\"label\":\"none\",\"reachable\":true,\"transport\":\"local\","
+            "\"gpu_available\":true,\"gpu_count\":1,\"gpu_vendor\":\"none\"},"
+            "{\"label\":\"missing\",\"reachable\":true,\"transport\":\"local\","
+            "\"gpu_available\":1,\"gpu_vendor\":\"nvidia\"},"
+            "{\"label\":\"null\",\"reachable\":true,\"transport\":\"local\","
+            "\"gpu_available\":true,\"gpu_count\":null,\"gpu_vendor\":\"nvidia\"},"
+            "{\"label\":\"wrong\",\"reachable\":true,\"transport\":\"local\","
+            "\"gpu_available\":true,\"gpu_count\":\"1\",\"gpu_vendor\":\"nvidia\"}]}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "false") && strstr(out, "missing") && strstr(out, "null"));
+        ASSERT(strstr(out, "wrong") && strstr(out, "machines: 5 reachable / 5 total"));
+        ASSERT(strstr(out, "nvidia") == NULL);
+        ASSERT(strstr(out, "1x") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 100));
         PASS();
     } _test_next:;
     return failures;
@@ -2074,6 +2107,87 @@ static int test_pcn_link_render(void)
                                   out, sizeof(out)) > 0);
         ASSERT(cr_ascii_lines_within(out, 40));
         ASSERT(strstr(out, "slow reason: packet loss detected (>=5%~") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_route_render(void)
+{
+    int failures = 0;
+    TEST("PCN route renders producer states and hostile input") {
+        const char *onion =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.route\","
+            "\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_link_route.v1\","
+            "\"selected\":\"onion\",\"has_route\":true,\"reason\":\"onion_only\","
+            "\"policy_refusal\":\"onion_only\",\"onion_only_enforced\":true,"
+            "\"probe_due\":false,\"probe_transport\":null,\"next_probe_at_ms\":0}}";
+        const char *direct =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.route\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_link_route.v1\",\"data\":{"
+            "\"selected\":\"direct_udp\",\"has_route\":true,\"reason\":\"direct_selected\","
+            "\"policy_refusal\":\"none\",\"onion_only_enforced\":false,"
+            "\"probe_due\":false,\"probe_transport\":null,\"next_probe_at_ms\":0}}";
+        const char *fallback =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.route\","
+            "\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_link_route.v1\","
+            "\"selected\":\"onion\",\"has_route\":true,\"reason\":\"direct_allowed\","
+            "\"policy_refusal\":\"none\",\"onion_only_enforced\":false,"
+            "\"probe_due\":true,\"probe_transport\":\"direct_udp\",\"next_probe_at_ms\":1200}}";
+        const char *unreachable =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.route\","
+            "\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_link_route.v1\","
+            "\"selected\":null,\"has_route\":false,\"reason\":\"all_unreachable\","
+            "\"policy_refusal\":\"none\",\"onion_only_enforced\":false,"
+            "\"probe_due\":false,\"probe_transport\":null,\"next_probe_at_ms\":5000}}";
+        const char *hostile =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.route\","
+            "\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_link_route.v1\","
+            "\"selected\":\"on\\u001b[31m\\u20ac_with_a_very_long_transport_name\","
+            "\"has_route\":true,\"reason\":\"hostile_\\u001b[2J\\u20ac_reason_that_is_too_long\","
+            "\"policy_refusal\":\"refusal_\\u001b\\u20ac\",\"onion_only_enforced\":true,"
+            "\"probe_due\":true,\"probe_transport\":\"onion\\u001b\\u20ac\","
+            "\"next_probe_at_ms\":999999}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(onion, strlen(onion), "fleet.link.route", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "Z23 Personal Compute Network route") != NULL);
+        ASSERT(strstr(out, "selected: onion") != NULL);
+        ASSERT(strstr(out, "reason: onion_only") != NULL);
+        ASSERT(strstr(out, "policy: onion_only (onion_only)") != NULL);
+        ASSERT(strstr(out, "probe: idle\n") != NULL);
+        ASSERT(strstr(out, "next_probe_at_ms:") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 100));
+        ASSERT(zcl_cli_render_doc(direct, strlen(direct), "fleet.link.route", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "selected: direct_udp") != NULL);
+        ASSERT(strstr(out, "policy: direct_allowed") != NULL);
+        ASSERT(strstr(out, "probe: idle\n") != NULL);
+        ASSERT(strstr(out, "next_probe_at_ms:") == NULL);
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(fallback, strlen(fallback), "fleet.link.route",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "selected: onion") != NULL);
+        ASSERT(strstr(out, "policy: direct_allowed") != NULL);
+        ASSERT(strstr(out, "probe: due (direct_udp)\n") != NULL);
+        ASSERT(strstr(out, "next_probe_at_ms: 1200\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(unreachable, strlen(unreachable),
+                                  "fleet.link.route", &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "selected: none") != NULL);
+        ASSERT(strstr(out, "reason: all_unreachable") != NULL);
+        ASSERT(strstr(out, "probe: idle\n") != NULL);
+        ASSERT(strstr(out, "next_probe_at_ms: 5000\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(hostile, strlen(hostile), "fleet.link.route",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "selected: on?[31m???") != NULL);
+        ASSERT(strstr(out, "reason: hostile_?[2J???") != NULL);
+        ASSERT(strstr(out, "~\n") != NULL);
+        ASSERT(strstr(out, "policy: onion_only (refusal_???" "?)") != NULL);
+        ASSERT(strstr(out, "next_probe_at_ms: 999999\n") != NULL);
         PASS();
     } _test_next:;
     return failures;
@@ -2141,7 +2255,9 @@ int test_cli_render(void)
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
     failures += test_pcn_vitals_render();
+    failures += test_pcn_gpu_unavailable();
     failures += test_pcn_link_render();
+    failures += test_pcn_route_render();
     failures += test_pcn_place_render();
     failures += test_next_input_cleanup(
         "next action: absent input initializes storage before cleanup", NULL);

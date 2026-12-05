@@ -130,21 +130,23 @@ static void pcn_status(char *out, size_t cap, const struct json_value *row)
 
 static void pcn_gpu(char *out, size_t cap, const struct json_value *row)
 {
-    int64_t count = 0, available = 0, vram = 0;
+    int64_t count = 0, avail_i = 0, vram = 0;
+    const struct json_value *available_value = json_get(row, "gpu_available");
+    bool available = available_value && available_value->type == JSON_BOOL
+                         ? json_get_bool(available_value)
+                         : pcn_int(row, "gpu_available", &avail_i) && avail_i > 0;
     char vendor[PCN_CELL_CAP];
     pcn_clean(vendor, sizeof(vendor), pcn_str(row, "gpu_vendor"));
     (void)pcn_int(row, "gpu_count", &count);
-    (void)pcn_int(row, "gpu_available", &available);
     (void)pcn_int(row, "gpu_vram_mb", &vram);
-    if (count <= 0 || !vendor[0]) {
+    if (!available || count <= 0 || !vendor[0] || strcmp(vendor, "none") == 0) {
         (void)snprintf(out, cap, "-");
         return;
     }
     if (vram > 0)
         (void)snprintf(out, cap, "%s %lldM", vendor, (long long)vram);
     else
-        (void)snprintf(out, cap, "%s x%lld", vendor,
-                       (long long)(available > 0 ? available : count));
+        (void)snprintf(out, cap, "%lldx %s", (long long)count, vendor);
 }
 
 static void pcn_vitals_row(char cells[PCN_VITALS_COLS][PCN_CELL_CAP],
@@ -347,6 +349,37 @@ static void pcn_link(struct pcn_buf *b, const struct zcl_cli_render_env *env,
         pcn_linef(b, width, "recommended backoff: %lld ms", (long long)backoff);
 }
 
+static void pcn_route(struct pcn_buf *b, const struct zcl_cli_render_env *env,
+                      const struct json_value *data)
+{
+    char clean[256];
+    int64_t next = 0;
+    size_t width = (size_t)env->width;
+    bool has_route = json_get_bool(json_get(data, "has_route"));
+    pcn_linef(b, width, "Z23 Personal Compute Network route");
+    pcn_clean(clean, sizeof(clean), pcn_str(data, "selected"));
+    pcn_linef(b, width, "selected: %s",
+              has_route && clean[0] ? clean : "none");
+    pcn_clean(clean, sizeof(clean), pcn_str(data, "reason"));
+    pcn_linef(b, width, "reason: %s", clean[0] ? clean : "-");
+    if (json_get_bool(json_get(data, "onion_only_enforced"))) {
+        pcn_clean(clean, sizeof(clean), pcn_str(data, "policy_refusal"));
+        pcn_linef(b, width, "policy: onion_only (%s)",
+                  clean[0] ? clean : "refusal");
+    } else {
+        pcn_linef(b, width, "policy: direct_allowed");
+    }
+    (void)pcn_int(data, "next_probe_at_ms", &next);
+    if (json_get_bool(json_get(data, "probe_due"))) {
+        pcn_clean(clean, sizeof(clean), pcn_str(data, "probe_transport"));
+        pcn_linef(b, width, "probe: due (%s)", clean[0] ? clean : "-");
+    } else {
+        pcn_linef(b, width, "probe: idle");
+    }
+    if (next > 0)
+        pcn_linef(b, width, "next_probe_at_ms: %lld", (long long)next);
+}
+
 static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                       const struct json_value *data)
 {
@@ -398,8 +431,12 @@ size_t zcl_cli_render_pcn(const struct json_value *root,
     if (!pcn_args_valid(root, env, out, cap))
         return 0;
     const struct json_value *data = json_get(root, "data");
+    if (!data || data->type != JSON_OBJ)
+        return 0;
     const char *schema = pcn_str(root, "data_schema");
-    if (!data || data->type != JSON_OBJ || !schema)
+    if (!schema)
+        schema = pcn_str(data, "schema");
+    if (!schema)
         return 0;
     struct pcn_buf b = {.p = out, .cap = cap, .len = 0, .overflow = false};
     out[0] = '\0';
@@ -410,6 +447,8 @@ size_t zcl_cli_render_pcn(const struct json_value *root,
         pcn_vitals(&b, env, data);
     } else if (strcmp(schema, "zcl.fleet_link_probe.v1") == 0) {
         pcn_link(&b, env, data);
+    } else if (strcmp(schema, "zcl.fleet_link_route.v1") == 0) {
+        pcn_route(&b, env, data);
     } else if (strcmp(schema, "zcl.dev_job.v1") == 0 &&
                json_get(data, "ranking") &&
                json_get(data, "ranking")->type == JSON_ARR) {
