@@ -380,16 +380,16 @@ static bool cr_match_tasks(const char *path, const char *key,
     return false;
 }
 
-/* fleet.vitals.table: the machine list is an array of at most 64 objects (the
- * leaf owns the 16-machine bound and every field refusal, each with its own
- * code) or the same list as JSON text from a shell. */
+/* fleet.vitals.table machines and dev.fleet.job candidates: a JSON array
+ * of at most 64 vitals machines or 16 placement candidates (each leaf owns
+ * every row refusal, each with its own code) or the same list as text. */
 static bool cr_match_vitals_table(const char *path, const char *key,
                                  const struct json_value *value, bool *type_ok)
 {
-    if (strcmp(path, "fleet.vitals.table") != 0 || strcmp(key, "machines") != 0)
-        return false;
-    *type_ok = (value->type == JSON_ARR && value->num_children <= 64u) ||
-               cr_nonempty_str(value, 16384);
+    size_t rows = (!strcmp(path, "fleet.vitals.table") && !strcmp(key, "machines")) ? 64 :
+                  (!strcmp(path, "dev.fleet.job") && !strcmp(key, "candidates")) ? 16 : 0;
+    if (!rows) return false;
+    *type_ok = (value->type == JSON_ARR && value->num_children <= rows) || cr_nonempty_str(value, 16384);
     return true;
 }
 

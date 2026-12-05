@@ -1340,6 +1340,374 @@ static int dj_fixed_goals(void)
     return failures;
 }
 
+/* ── dev.fleet.job place: read-only fastest-peer placement ───────────────
+ * The candidate rows are fleet.vitals.table-shaped fixtures supplied by the
+ * test; place must rank them without spawning anything, so no transport is
+ * installed: an accidental spawn would hang or fail the call. */
+
+static bool dj_place_input(struct dj_call *c, const char *candidates,
+                           bool as_array, const char *required_arch)
+{
+    dj_begin(c);
+    bool ok = json_push_kv_str(&c->input, "operation", "place");
+    if (ok && candidates) {
+        if (as_array) {
+            struct json_value arr;
+            json_init(&arr);
+            ok = json_read(&arr, candidates, strlen(candidates)) &&
+                 json_push_kv(&c->input, "candidates", &arr);
+            json_free(&arr);
+        } else {
+            ok = json_push_kv_str(&c->input, "candidates", candidates);
+        }
+    }
+    if (ok && required_arch)
+        ok = json_push_kv_str(&c->input, "required_arch", required_arch);
+    return ok;
+}
+
+static const struct json_value *dj_place_selected(const struct dj_call *c)
+{
+    return json_get(&c->reply.data, "selected");
+}
+
+static const struct json_value *dj_place_rank(const struct dj_call *c, size_t i)
+{
+    return json_at(json_get(&c->reply.data, "ranking"), i);
+}
+
+static const char *dj_place_rank_str(const struct dj_call *c, size_t i,
+                                     const char *key)
+{
+    const char *s = json_get_str(json_get(dj_place_rank(c, i), key));
+    return s ? s : "";
+}
+
+static int64_t dj_place_rank_int(const struct dj_call *c, size_t i,
+                                 const char *key)
+{
+    const struct json_value *v = json_get(dj_place_rank(c, i), key);
+    return v && v->type == JSON_INT ? json_get_int(v) : -1;
+}
+
+static const char *dj_place_sel_str(const struct dj_call *c, const char *key)
+{
+    const char *s = json_get_str(json_get(dj_place_selected(c), key));
+    return s ? s : "";
+}
+
+static int64_t dj_place_sel_int(const struct dj_call *c, const char *key)
+{
+    const struct json_value *v = json_get(dj_place_selected(c), key);
+    return v && v->type == JSON_INT ? json_get_int(v) : -1;
+}
+
+static int dj_place_cases(void)
+{
+    int failures = 0;
+
+    TEST("dev.fleet.job place: scores spare cores, queue depth and rtt") {
+        static const char rows[] =
+            "[{\"label\":\"busy\",\"reachable\":true,\"spare_cores_centi\":1200,\"jobs_queued\":2},"
+            "{\"label\":\"lan\",\"reachable\":true,\"spare_cores_centi\":850,\"rtt_ms\":5},"
+            "{\"label\":\"far\",\"reachable\":true,\"spare_cores_centi\":1300,\"rtt_ms\":3000},"
+            "{\"label\":\"over\",\"reachable\":true,\"spare_cores_centi\":600,\"jobs_queued\":7}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, NULL));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        const struct json_value *sel = dj_place_selected(&c);
+        ASSERT(sel && sel->type == JSON_OBJ);
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer"), "busy");
+        ASSERT_EQ(dj_place_sel_int(&c, "score"), 1000);
+        ASSERT_EQ(dj_place_sel_int(&c, "spare_cores_centi"), 1200);
+        ASSERT_EQ(dj_place_sel_int(&c, "jobs_queued"), 2);
+        ASSERT_EQ(dj_place_sel_int(&c, "rtt_ms"), 0);
+        ASSERT(dj_place_sel_str(&c, "reason")[0] != 0);
+        ASSERT_EQ(dj_int(&c, "candidate_count"), 4);
+        ASSERT_EQ(dj_int(&c, "eligible_count"), 4);
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 0, "peer"), "busy");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 1, "peer"), "lan");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 2, "peer"), "far");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 3, "peer"), "over");
+        /* 850-1 for the 5 ms LAN hop; the far row's penalty is capped at 500. */
+        ASSERT_EQ(dj_place_rank_int(&c, 1, "score"), 849);
+        ASSERT_EQ(dj_place_rank_int(&c, 2, "score"), 800);
+        ASSERT_EQ(dj_place_rank_int(&c, 3, "score"), -100);
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: accepts candidates as JSON text") {
+        static const char rows[] =
+            "[{\"peer\":\"solo\",\"peer_binary\":\"/opt/z23-dev\",\"reachable\":true,\"spare_cores_centi\":400}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, false, NULL));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer"), "solo");
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer_binary"), "/opt/z23-dev");
+        ASSERT_EQ(dj_int(&c, "eligible_count"), 1);
+        ASSERT_EQ(dj_int(&c, "candidate_count"), 1);
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: excluded rows carry their exact reason") {
+        static const char rows[] =
+            "[{\"label\":\"dead\",\"reachable\":false,\"spare_cores_centi\":500},"
+            "{\"label\":\"noroute\",\"reachable\":true,\"no_route\":true,\"spare_cores_centi\":500},"
+            "{\"label\":\"arm\",\"reachable\":true,\"spare_cores_centi\":500,\"arch\":\"aarch64\"},"
+            "{\"label\":\"noarch\",\"reachable\":true,\"spare_cores_centi\":500},"
+            "{\"label\":\"lowmem\",\"reachable\":true,\"spare_cores_centi\":500,\"mem_avail_mib\":511,\"arch\":\"x86_64\"},"
+            "{\"label\":\"ok\",\"reachable\":true,\"spare_cores_centi\":400,\"mem_avail_mib\":512,\"arch\":\"x86_64\"},"
+            "{\"label\":\"nomem\",\"reachable\":true,\"spare_cores_centi\":300,\"arch\":\"x86_64\"}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, "x86_64"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        ASSERT_EQ(dj_int(&c, "candidate_count"), 7);
+        ASSERT_EQ(dj_int(&c, "eligible_count"), 2);
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer"), "ok");
+        /* eligible best-first, then excluded rows in input order */
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 0, "peer"), "ok");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 1, "peer"), "nomem");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 2, "peer"), "dead");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 3, "peer"), "noroute");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 4, "peer"), "arm");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 5, "peer"), "noarch");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 6, "peer"), "lowmem");
+        ASSERT(json_get_bool(json_get(dj_place_rank(&c, 0), "eligible")));
+        ASSERT(!json_get_bool(json_get(dj_place_rank(&c, 2), "eligible")));
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 2, "exclude_reason"), "unreachable");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 3, "exclude_reason"), "no_route");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 4, "exclude_reason"), "arch_mismatch");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 5, "exclude_reason"), "arch_mismatch");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 6, "exclude_reason"), "insufficient_memory");
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: real fleet.vitals.table rows place honestly") {
+        /* rows exactly as fleet.vitals.table emits them: a healthy live
+         * peer, an unreachable row that carries no metrics, and a no_route
+         * row whose only marker is source no_route with reachable false. */
+        static const char rows[] =
+            "[{\"label\":\"mac\",\"source\":\"live\",\"reachable\":true,\"age_s\":2,"
+            "\"host\":\"m1\",\"rtt_ms\":12,\"cpus\":100,\"load1_centi\":40,"
+            "\"load5_centi\":42,\"load15_centi\":44,\"jobs_running\":1,\"jobs_queued\":0,"
+            "\"spare_cores_centi\":900,\"load1_per_core_centi\":0,\"spare_rank\":0,"
+            "\"mem_total_mib\":32768,\"mem_avail_mib\":8192,\"mem_used_mib\":24576,"
+            "\"disk_total_mib\":1000000,\"disk_used_mib\":500000,\"disk_free_mib\":500000,"
+            "\"uptime_s\":3600},"
+            "{\"label\":\"down\",\"source\":\"live\",\"reachable\":false,\"error\":\"ssh timeout\"},"
+            "{\"label\":\"nobox\",\"source\":\"no_route\",\"reachable\":false,\"error\":\"no route\"}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, NULL));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer"), "mac");
+        ASSERT_EQ(dj_int(&c, "candidate_count"), 3);
+        ASSERT_EQ(dj_int(&c, "eligible_count"), 1);
+        /* 900 - 0 queued - 12/5 rounded down */
+        ASSERT_EQ(dj_place_rank_int(&c, 0, "score"), 898);
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 1, "peer"), "down");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 1, "exclude_reason"), "unreachable");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 2, "peer"), "nobox");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 2, "exclude_reason"), "no_route");
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: ties break by spare, queue, rtt then order") {
+        static const char rows[] =
+            "[{\"peer\":\"p1\",\"peer_binary\":\"/opt/z23-dev\",\"reachable\":true,\"spare_cores_centi\":900,\"jobs_queued\":1},"
+            "{\"label\":\"t0\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,\"spare_cores_centi\":800},"
+            "{\"label\":\"t2\",\"reachable\":true,\"spare_cores_centi\":800},"
+            "{\"label\":\"t1\",\"reachable\":true,\"spare_cores_centi\":800,\"rtt_ms\":4}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, NULL));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        /* every row scores 800: spare breaks the first tie, rtt the next,
+         * input order the last; the label/slot aliases rank like peer. */
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer"), "p1");
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer_binary"), "/opt/z23-dev");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 0, "peer"), "p1");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 1, "peer"), "t0");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 2, "peer"), "t2");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 3, "peer"), "t1");
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: no eligible peer is an ok answer with advice") {
+        static const char rows[] =
+            "[{\"peer\":\"dead\",\"reachable\":false,\"spare_cores_centi\":900},"
+            "{\"peer\":\"noroute\",\"reachable\":true,\"no_route\":true,\"spare_cores_centi\":900}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, false, NULL));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        const struct json_value *sel = dj_place_selected(&c);
+        ASSERT(sel && sel->type == JSON_NULL);
+        ASSERT_STR_EQ(dj_str(&c, "advice"), "no eligible peer available");
+        ASSERT_EQ(dj_int(&c, "candidate_count"), 2);
+        ASSERT_EQ(dj_int(&c, "eligible_count"), 0);
+        ASSERT(!json_get_bool(json_get(dj_place_rank(&c, 0), "eligible")));
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 0, "exclude_reason"), "unreachable");
+        ASSERT_STR_EQ(dj_place_rank_str(&c, 1, "exclude_reason"), "no_route");
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: malformed candidates refuse as INVALID_CANDIDATES") {
+        static const struct { const char *candidates; bool as_array; } cases[] = {
+            {"[]", true},
+            {"[]", false},
+            {"not json", false},
+            {"{\"peer\":\"x\"}", false},
+            {"[{\"reachable\":true,\"spare_cores_centi\":10}]", true},
+            {"[{\"peer\":\"bad name\",\"reachable\":true,\"spare_cores_centi\":10}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":\"yes\",\"spare_cores_centi\":10}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":\"10\"}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":1000000000000}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":10,\"peer_binary\":\"relative/z23-dev\"}]", true},
+            {"[{\"peer\":\"x\",\"label\":\"y\",\"reachable\":true,\"spare_cores_centi\":10}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":10,\"peer_binary\":\"/a/z23-dev\",\"slot\":\"/b/z23-dev\"}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":10,\"arch\":123}]", true},
+            {"[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":10,\"jobs_queued\":-1}]", true},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            struct dj_call c;
+            ASSERT(dj_place_input(&c, cases[i].candidates, cases[i].as_array, NULL));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            if (!dj_error_is(&c, "INVALID_CANDIDATES"))
+                printf("place malformed case %zu refused as %s: %s\n", i,
+                       c.reply.error.code, c.reply.error.message);
+            ASSERT(dj_error_is(&c, "INVALID_CANDIDATES"));
+            dj_end(&c);
+        }
+        /* one row over the 16-machine bound */
+        char rows[1200];
+        rows[0] = '[';
+        size_t at = 1;
+        for (int i = 0; i < 17; i++)
+            at += (size_t)snprintf(rows + at, sizeof rows - at,
+                "{\"peer\":\"m\",\"reachable\":true,\"spare_cores_centi\":1},");
+        ASSERT(at > 2 && at < sizeof rows);
+        rows[at - 1] = ']';
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, NULL));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_error_is(&c, "INVALID_CANDIDATES"));
+        dj_end(&c);
+        /* candidates absent, and candidates of a non-array, non-string type */
+        dj_begin(&c);
+        (void)json_push_kv_str(&c.input, "operation", "place");
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_error_is(&c, "INVALID_CANDIDATES"));
+        dj_end(&c);
+        dj_begin(&c);
+        (void)json_push_kv_str(&c.input, "operation", "place");
+        (void)json_push_kv_int(&c.input, "candidates", 7);
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_error_is(&c, "INVALID_CANDIDATES"));
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: refuses keys that belong to start or wait") {
+        static const char rows[] =
+            "[{\"peer\":\"x\",\"reachable\":true,\"spare_cores_centi\":1}]";
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, NULL) &&
+               json_push_kv_str(&c.input, "peer", "r2"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_error_is(&c, "INVALID_INPUT"));
+        dj_end(&c);
+        dj_begin(&c);
+        (void)json_push_kv_str(&c.input, "operation", "start");
+        (void)json_push_kv_str(&c.input, "cwd", g_repo);
+        (void)json_push_kv_str(&c.input, "expected_head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        (void)json_push_kv_str(&c.input, "task", "lint");
+        (void)json_push_kv_str(&c.input, "candidates", rows);
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_error_is(&c, "INVALID_INPUT"));
+        dj_end(&c);
+        dj_begin(&c);
+        (void)json_push_kv_str(&c.input, "operation", "wait");
+        (void)json_push_kv_str(&c.input, "job_id", "job1");
+        (void)json_push_kv_str(&c.input, "required_arch", "x86_64");
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_error_is(&c, "INVALID_INPUT"));
+        dj_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: registry and CLI admit the place contract") {
+        const struct zcl_command_spec *spec = zcl_command_registry_find(
+            zcl_command_catalog(), "dev.fleet.job", NULL);
+        char why[256];
+        struct json_value input;
+        json_init(&input);
+        json_set_object(&input);
+        bool built = json_push_kv_str(&input, "operation", "place") &&
+            json_push_kv_str(&input, "candidates",
+                "[{\"peer\":\"r2\",\"peer_binary\":\"/opt/z23-dev\",\"reachable\":true,\"spare_cores_centi\":800}]") &&
+            json_push_kv_str(&input, "required_arch", "x86_64");
+        bool valid = built && spec &&
+            zcl_command_registry_input_validate(spec, &input, why, sizeof why);
+        if (!valid)
+            printf("place registry validation: %s\n", why);
+        json_free(&input);
+        ASSERT(valid);
+        /* the release catalog exposes only the compatibility boundary */
+        const char *args[] = {"fleet", "job", "--operation=place",
+            "--candidates=[{\"peer\":\"r2\",\"reachable\":true,\"spare_cores_centi\":800}]",
+            "--required_arch=x86_64", "--json"};
+        int rc = zcl_native_command_main("dev", args, 6, "", 0, CHAIN_MAIN, false);
+        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_BLOCKED);
+        args[3] = "--candidates=";
+        int invalid = zcl_native_command_main("dev", args, 6, "", 0, CHAIN_MAIN, false);
+        ASSERT_EQ(invalid, ZCL_COMMAND_EXIT_INVALID);
+        PASS();
+    }
+
+    TEST("dev.fleet.job place: registry dispatches a native JSON array") {
+        static const char rows[] =
+            "[{\"peer\":\"r2\",\"peer_binary\":\"/opt/z23-dev\",\"reachable\":true,"
+            "\"spare_cores_centi\":800,\"mem_avail_mib\":4096}]";
+        const struct zcl_command_spec *spec = zcl_command_registry_find(
+            zcl_command_catalog(), "dev.fleet.job", NULL);
+        char why[256];
+        struct dj_call c;
+        ASSERT(dj_place_input(&c, rows, true, NULL));
+        /* the registry input contract types a native JSON_ARRAY candidates;
+         * the release catalog keeps this dev leaf handler-less (compat
+         * boundary), so dispatch is the validated contract plus the native
+         * handler, the same route dj_fleet_one uses. */
+        bool valid = spec && zcl_command_registry_input_validate(spec, &c.input,
+                                                                 why, sizeof why);
+        if (!valid)
+            printf("place registry validation: %s\n", why);
+        ASSERT(valid);
+        c.request.spec = spec;
+        c.request.invoked_name = spec->path;
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(dj_ok(&c));
+        ASSERT_STR_EQ(dj_place_sel_str(&c, "peer"), "r2");
+        ASSERT_EQ(dj_int(&c, "candidate_count"), 1);
+        ASSERT_EQ(dj_int(&c, "eligible_count"), 1);
+        dj_end(&c);
+        PASS();
+    }
+
+_test_next:;
+    return failures;
+}
+
 int test_dev_job(void);
 int test_dev_job(void)
 {
@@ -1366,6 +1734,7 @@ int test_dev_job(void)
     failures += dj_fleet_cache_registry_case();
     failures += dj_fleet_cache_cli_case();
     failures += dj_fixed_goals();
+    failures += dj_place_cases();
     failures += dj_android_cases(&hooks);
 
     TEST("dev.fleet.job: unsafe peer is rejected before SSH") {

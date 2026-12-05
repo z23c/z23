@@ -3437,14 +3437,31 @@ ZCL_COMMAND_DEV_READ(
 /* Typed fleet jobs use SSH machine authorization and local job admission. */
 ZCL_COMMAND_DEV_COMMAND(
     "dev.fleet.job", "dev.fleet", "",
-    "Start or observe a typed development job on an SSH peer",
+    "Start, observe or place a typed development job on an SSH peer",
     "Accepts build, dev-bin, lint, lint-fast-preflight or a registered test group. A remote peer is "
     "reached through authorized SSH; the receiver validates the workspace "
     "and observed HEAD and uses its local job and host admission rail. "
     "For a test start, no_cache:true requests uncached execution. "
+    "operation=place is read-only and starts nothing: candidates (a JSON "
+    "array, or JSON text holding one, of 1..16 machine rows shaped like "
+    "fleet.vitals.table rows: peer or label, optional peer_binary or slot, "
+    "reachable, spare_cores_centi required only from a reachable, routed "
+    "row (an unreachable or no-route row may omit it and it defaults to "
+    "0), optional jobs_running, jobs_queued, mem_avail_mib, rtt_ms, "
+    "no_route (the explicit flag or source no_route) and arch; other row "
+    "fields are ignored) is refused wholesale as INVALID_CANDIDATES when "
+    "any row is malformed, then filtered honestly (no_route, "
+    "unreachable, arch_mismatch when required_arch is given and the row "
+    "arch differs or is missing, insufficient_memory below 512 MiB) and "
+    "scored in integer arithmetic: max(spare_cores_centi,0) - "
+    "jobs_queued*100 - min(rtt_ms/5,500), ties broken by spare cores, "
+    "queue depth, rtt and input order. The reply ranks every candidate "
+    "best-first with its score or exact exclude_reason and selects the "
+    "machine expected to finish soonest; with no eligible row it still "
+    "answers ok with selected null and advice. "
     "Results are observations, not source-identity proof receipts.", 8192,
-    "fleet,job,build,test,lint", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
-    "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache", "",
+    "fleet,job,build,test,lint,place", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
+    "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch", "",
     "z23-dev dev fleet job --operation=start --task=lint --cwd=/worktree --expected_head=<sha>",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,

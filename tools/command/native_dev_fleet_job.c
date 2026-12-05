@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: typed development jobs over an authorized SSH peer. */
+ * purpose: typed development jobs over an authorized SSH peer, plus the
+ * read-only place ranking of candidate machines. */
 #include "command/native_command.h"
 #include "command/native_dev_job.h"
 #include "base/hex.h"
@@ -305,11 +306,364 @@ static bool fj_wait_valid(const char *id, int64_t timeout)
     return fj_token(id, 64) && timeout >= 1 && timeout <= 230;
 }
 
+/* ── place: deterministic fastest-peer placement (read-only) ──────────
+ * Ranks a caller-supplied list of candidate machines shaped like
+ * fleet.vitals.table rows and names the one expected to finish a
+ * development workload soonest. Nothing is spawned and nothing is
+ * mutated: place never probes the machines itself. */
+
+enum { FJ_PLACE_MAX = 16, FJ_PLACE_MEM_FLOOR_MIB = 512,
+       FJ_PLACE_RTT_PENALTY_MAX = 500, FJ_PLACE_SPARE_ABS_MAX = 1000000,
+       FJ_PLACE_JOBS_MAX = 1000000, FJ_PLACE_MEM_MAX_MIB = 1000000000,
+       FJ_PLACE_RTT_MAX_MS = 3600000 };
+
+struct fj_row {
+    char peer[65];
+    char slot[1024];
+    char arch[64];
+    int64_t spare;
+    int64_t queued;
+    int64_t running;
+    int64_t mem_mib; /* INT64_MIN when the row did not report memory */
+    int64_t rtt_ms;
+    int64_t score;
+    size_t index;
+    bool reachable;
+    bool no_route;
+    bool eligible;
+    const char *exclude;
+};
+
+/* One row string field: NULL when absent or empty, a wrong type is
+ * malformed. The caller pre-sets *ok and checks it after the call. */
+static const char *fj_row_str(const struct json_value *row, const char *key,
+                              bool *ok)
+{
+    const struct json_value *v = json_get(row, key);
+    if (!v || v->type == JSON_NULL) return NULL;
+    if (v->type != JSON_STR) { *ok = false; return NULL; }
+    const char *s = json_get_str(v);
+    return s[0] ? s : NULL;
+}
+
+/* The machine name: "peer" or "label"; two conflicting names are malformed. */
+static bool fj_place_name(const struct json_value *row, char *peer, size_t cap)
+{
+    bool ok = true;
+    const char *a = fj_row_str(row, "peer", &ok);
+    const char *b = fj_row_str(row, "label", &ok);
+    const char *name = a ? a : b;
+    if (!ok || (a && b && strcmp(a, b) != 0)) return false;
+    if (!name || !fj_token(name, 64) || strlen(name) >= cap) return false;
+    (void)snprintf(peer, cap, "%s", name);
+    return true;
+}
+
+/* The remote executable: "peer_binary" or "slot"; conflicts are malformed. */
+static bool fj_place_slot(const struct json_value *row, char *slot, size_t cap)
+{
+    bool ok = true;
+    const char *a = fj_row_str(row, "peer_binary", &ok);
+    const char *b = fj_row_str(row, "slot", &ok);
+    const char *path = a ? a : b;
+    if (!ok || (a && b && strcmp(a, b) != 0)) return false;
+    if (!path) return true;
+    if (!fj_path(path) || strlen(path) >= cap) return false;
+    (void)snprintf(slot, cap, "%s", path);
+    return true;
+}
+
+static bool fj_place_arch(const struct json_value *row, char *arch, size_t cap)
+{
+    bool ok = true;
+    const char *s = fj_row_str(row, "arch", &ok);
+    if (!ok || !s) return ok;
+    if (strlen(s) >= cap) return false;
+    (void)snprintf(arch, cap, "%s", s);
+    return true;
+}
+
+/* An optional measured integer: null means the row did not measure it. */
+static bool fj_place_int(const struct json_value *row, const char *key,
+                         int64_t lo, int64_t hi, int64_t *out)
+{
+    const struct json_value *v = json_get(row, key);
+    if (!v || v->type == JSON_NULL) return true;
+    if (v->type != JSON_INT) return false;
+    int64_t n = json_get_int(v);
+    if (n < lo || n > hi) return false;
+    *out = n;
+    return true;
+}
+
+static bool fj_place_bool(const struct json_value *row, const char *key,
+                          bool *out)
+{
+    const struct json_value *v = json_get(row, key);
+    if (!v || v->type == JSON_NULL) return true;
+    if (v->type != JSON_BOOL) return false;
+    *out = json_get_bool(v);
+    return true;
+}
+
+/* A real fleet.vitals.table no-route row: either the explicit
+ * "no_route":true flag or "source":"no_route" (its reachable is false).
+ * Either form excludes the row from placement. */
+static bool fj_place_no_route(const struct json_value *row, bool *out)
+{
+    if (!fj_place_bool(row, "no_route", out)) return false;
+    const struct json_value *v = json_get(row, "source");
+    if (!v || v->type == JSON_NULL) return true;
+    if (v->type != JSON_STR) return false;
+    if (strcmp(json_get_str(v), "no_route") == 0) *out = true;
+    return true;
+}
+
+/* spare_cores_centi is required from a reachable, routed row; an
+ * unreachable or no-route fleet.vitals.table row omits it (or reports
+ * null) and it defaults to 0. A wrong type or an out-of-range value is
+ * still refused. */
+static bool fj_place_spare(const struct json_value *row, const struct fj_row *m,
+                           int64_t *spare)
+{
+    if (!fj_place_int(row, "spare_cores_centi", -FJ_PLACE_SPARE_ABS_MAX,
+                     FJ_PLACE_SPARE_ABS_MAX, spare))
+        return false;
+    if (*spare == INT64_MIN) {
+        if (m->reachable && !m->no_route) return false;
+        *spare = 0;
+    }
+    return true;
+}
+
+/* One candidate row, validated strictly into a fixed shape. Unknown row
+ * fields (the rest of a fleet.vitals.table row) are ignored. */
+static bool fj_place_row(const struct json_value *row, struct fj_row *m)
+{
+    const struct json_value *reach = json_get(row, "reachable");
+    if (row->type != JSON_OBJ || !reach || reach->type != JSON_BOOL) return false;
+    memset(m, 0, sizeof *m);
+    m->spare = INT64_MIN;
+    m->mem_mib = INT64_MIN;
+    if (!fj_place_no_route(row, &m->no_route)) return false;
+    m->reachable = json_get_bool(reach);
+    if (!fj_place_spare(row, m, &m->spare)) return false;
+    if (!fj_place_name(row, m->peer, sizeof m->peer)) return false;
+    if (!fj_place_slot(row, m->slot, sizeof m->slot)) return false;
+    if (!fj_place_arch(row, m->arch, sizeof m->arch)) return false;
+    return fj_place_int(row, "jobs_running", 0, FJ_PLACE_JOBS_MAX, &m->running) &&
+           fj_place_int(row, "jobs_queued", 0, FJ_PLACE_JOBS_MAX, &m->queued) &&
+           fj_place_int(row, "mem_avail_mib", -1, FJ_PLACE_MEM_MAX_MIB, &m->mem_mib) &&
+           fj_place_int(row, "rtt_ms", 0, FJ_PLACE_RTT_MAX_MS, &m->rtt_ms);
+}
+
+/* The candidates input: a JSON array, or JSON text holding one. */
+static bool fj_place_parse(const struct json_value *input, struct fj_row *m,
+                           size_t *count)
+{
+    const struct json_value *cand = json_get(input, "candidates");
+    struct json_value text;
+    json_init(&text);
+    const struct json_value *arr = cand;
+    if (cand && cand->type == JSON_STR) {
+        const char *raw = json_get_str(cand);
+        if (!json_read(&text, raw, strlen(raw))) return false;
+        arr = &text;
+    }
+    if (!arr || arr->type != JSON_ARR || !arr->num_children ||
+        arr->num_children > FJ_PLACE_MAX) {
+        json_free(&text);
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; ok && i < arr->num_children; i++)
+        ok = fj_place_row(json_at(arr, i), &m[i]);
+    size_t n = arr->num_children;
+    json_free(&text);
+    if (ok) *count = n;
+    return ok;
+}
+
+/* The integer score: spare centi-cores minus one core per queued job
+ * minus a bounded latency penalty. Reproducible integer arithmetic. */
+static void fj_place_score(struct fj_row *m)
+{
+    int64_t base = m->spare > 0 ? m->spare : 0;
+    int64_t queue = m->queued > 0 ? m->queued * 100 : 0;
+    int64_t latency = m->rtt_ms > 0 ? m->rtt_ms / 5 : 0;
+    if (latency > FJ_PLACE_RTT_PENALTY_MAX) latency = FJ_PLACE_RTT_PENALTY_MAX;
+    m->score = base - queue - latency;
+}
+
+/* Eligibility under the owner-authorized peer policies, with the exact
+ * exclusion reason carried per row. no_route is named before
+ * unreachable: a real fleet.vitals.table no-route row carries both
+ * source "no_route" and reachable false, and no_route is the honest
+ * reason. */
+static void fj_place_filter(struct fj_row *m, const char *required_arch)
+{
+    if (m->no_route) m->exclude = "no_route";
+    else if (!m->reachable) m->exclude = "unreachable";
+    else if (required_arch && (!m->arch[0] || strcmp(m->arch, required_arch)))
+        m->exclude = "arch_mismatch";
+    else if (m->mem_mib >= 0 && m->mem_mib < FJ_PLACE_MEM_FLOOR_MIB)
+        m->exclude = "insufficient_memory";
+    else m->eligible = true;
+}
+
+/* Best-first order: score, then spare cores, queue depth, rtt, input
+ * order. Deterministic on every platform: no floats, no clock. */
+static bool fj_place_before(const struct fj_row *a, const struct fj_row *b)
+{
+    if (a->score != b->score) return a->score > b->score;
+    if (a->spare != b->spare) return a->spare > b->spare;
+    if (a->queued != b->queued) return a->queued < b->queued;
+    if (a->rtt_ms != b->rtt_ms) return a->rtt_ms < b->rtt_ms;
+    return a->index < b->index;
+}
+
+/* Eligible rows best-first, then excluded rows in input order; returns
+ * the eligible count. */
+static size_t fj_place_order(const struct fj_row *m, size_t count,
+                             size_t *order)
+{
+    size_t n = 0, eligible;
+    for (size_t i = 0; i < count; i++)
+        if (m[i].eligible) order[n++] = i;
+    eligible = n;
+    for (size_t i = 0; i < count; i++)
+        if (!m[i].eligible) order[n++] = i;
+    for (size_t i = 1; i < eligible; i++) {
+        size_t key = order[i], j = i;
+        while (j > 0 && fj_place_before(&m[key], &m[order[j - 1]])) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = key;
+    }
+    return eligible;
+}
+
+static bool fj_place_rank_row(struct json_value *arr, const struct fj_row *m)
+{
+    struct json_value row;
+    json_init(&row);
+    json_set_object(&row);
+    bool ok = json_push_kv_str(&row, "peer", m->peer) &&
+              json_push_kv_bool(&row, "eligible", m->eligible) &&
+              json_push_kv_int(&row, "spare_cores_centi", m->spare) &&
+              json_push_kv_int(&row, "jobs_queued", m->queued) &&
+              json_push_kv_int(&row, "rtt_ms", m->rtt_ms);
+    if (ok && m->eligible) ok = json_push_kv_int(&row, "score", m->score);
+    if (ok && !m->eligible) ok = json_push_kv_str(&row, "exclude_reason", m->exclude);
+    if (ok) ok = json_push_back(arr, &row);
+    json_free(&row);
+    return ok;
+}
+
+static bool fj_place_selected(struct zcl_command_reply *reply,
+                              const struct fj_row *m)
+{
+    char reason[160];
+    (void)snprintf(reason, sizeof reason,
+        "score %lld: %lld spare centi-cores, %lld queued, %lld ms rtt",
+        (long long)m->score, (long long)m->spare, (long long)m->queued,
+        (long long)m->rtt_ms);
+    struct json_value sel;
+    json_init(&sel);
+    json_set_object(&sel);
+    bool ok = json_push_kv_str(&sel, "peer", m->peer) &&
+              json_push_kv_str(&sel, "peer_binary", m->slot) &&
+              json_push_kv_int(&sel, "score", m->score) &&
+              json_push_kv_int(&sel, "spare_cores_centi", m->spare) &&
+              json_push_kv_int(&sel, "jobs_queued", m->queued) &&
+              json_push_kv_int(&sel, "rtt_ms", m->rtt_ms) &&
+              json_push_kv_str(&sel, "reason", reason);
+    if (ok) ok = json_push_kv(&reply->data, "selected", &sel);
+    json_free(&sel);
+    return ok;
+}
+
+/* The whole reply: counts, the full best-first ranking, the selected
+ * machine, and the no-eligible answer. */
+static bool fj_place_reply(struct zcl_command_reply *reply,
+                           const struct fj_row *m, size_t count,
+                           const size_t *order, size_t eligible)
+{
+    struct json_value ranking, null;
+    json_init(&ranking);
+    json_set_array(&ranking);
+    json_init(&null);
+    json_set_null(&null);
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; i++)
+        ok = fj_place_rank_row(&ranking, &m[order[i]]);
+    ok = ok && json_push_kv_int(&reply->data, "candidate_count", (int64_t)count) &&
+         json_push_kv_int(&reply->data, "eligible_count", (int64_t)eligible) &&
+         json_push_kv(&reply->data, "ranking", &ranking);
+    if (ok && eligible) ok = fj_place_selected(reply, &m[order[0]]);
+    if (ok && !eligible)
+        ok = json_push_kv(&reply->data, "selected", &null) &&
+             json_push_kv_str(&reply->data, "advice", "no eligible peer available");
+    json_free(&null);
+    json_free(&ranking);
+    return ok;
+}
+
+/* place reads only candidates and required_arch; keys that belong to
+ * start or wait are refused, not ignored. */
+static bool fj_place_keys_clean(const struct json_value *input,
+                                struct zcl_command_reply *reply)
+{
+    static const char *const rejected[] = {
+        "peer", "peer_binary", "cwd", "expected_head",
+        "task", "group", "job_id", "timeout_s"
+    };
+    for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; i++) {
+        if (json_get(input, rejected[i])) {
+            fj_fail(reply, "INVALID_INPUT",
+                    "place takes only candidates and required_arch");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void fj_place(const struct zcl_command_request *request,
+                     struct zcl_command_reply *reply)
+{
+    if (!fj_place_keys_clean(request->input, reply)) return;
+    struct fj_row m[FJ_PLACE_MAX];
+    size_t count = 0, order[FJ_PLACE_MAX];
+    if (!fj_place_parse(request->input, m, &count)) {
+        fj_fail(reply, "INVALID_CANDIDATES",
+                "candidates must be a JSON array (or JSON text of one) of 1..16 machine rows "
+                "with peer and reachable, plus spare_cores_centi on a reachable, routed row");
+        return;
+    }
+    const char *required_arch = fj_str(request->input, "required_arch");
+    const char *arch = *required_arch ? required_arch : NULL;
+    for (size_t i = 0; i < count; i++) {
+        m[i].index = i;
+        fj_place_score(&m[i]);
+        fj_place_filter(&m[i], arch);
+    }
+    size_t eligible = fj_place_order(m, count, order);
+    if (!fj_place_reply(reply, m, count, order, eligible)) {
+        fj_fail(reply, "PLACE_REPLY_FAILED", "could not build the placement reply");
+        return;
+    }
+    reply->status = ZCL_COMMAND_STATUS_PASSED;
+    reply->exit_code = ZCL_COMMAND_EXIT_OK;
+}
+
+
 /* Optional fields must not silently become absent when malformed. */
 static bool fj_input_shape(const struct json_value *input)
 {
     static const char *const strings[] = {
-        "operation", "peer", "peer_binary", "cwd", "expected_head", "task", "group", "job_id"
+        "operation", "peer", "peer_binary", "cwd", "expected_head", "task",
+        "group", "job_id", "required_arch"
     };
     if (!input || input->type != JSON_OBJ) return false;
     for (size_t i = 0; i < sizeof strings / sizeof strings[0]; i++) {
@@ -329,8 +683,14 @@ static bool fj_operation_valid(const struct json_value *input, const char *op,
     if (json_get(input, "no_cache") && (strcmp(op, "start") || strcmp(task, "test"))) {
         fj_fail(reply, "INVALID_INPUT", "no_cache is only valid when starting a test"); return false;
     }
-    if (strcmp(op, "start") && strcmp(op, "wait")) {
-        fj_fail(reply, "INVALID_INPUT", "operation must be start or wait"); return false;
+    if (json_get(input, "candidates") && strcmp(op, "place")) {
+        fj_fail(reply, "INVALID_INPUT", "candidates is only valid when placing"); return false;
+    }
+    if (json_get(input, "required_arch") && strcmp(op, "place")) {
+        fj_fail(reply, "INVALID_INPUT", "required_arch is only valid when placing"); return false;
+    }
+    if (strcmp(op, "start") && strcmp(op, "wait") && strcmp(op, "place")) {
+        fj_fail(reply, "INVALID_INPUT", "operation must be start, wait or place"); return false;
     }
     return true;
 }
@@ -349,8 +709,9 @@ void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *request,
     const struct json_value *tv = json_get(in, "timeout_s");
     int64_t timeout = tv && tv->type == JSON_INT ? json_get_int(tv) : 60;
     const struct json_value *cache = json_get(in, "no_cache");
-    bool no_cache = cache && json_get_bool(cache);
+    bool no_cache = json_get_bool(cache);
     if (!fj_operation_valid(in, op, task, reply)) return;
+    if (!strcmp(op, "place")) { fj_place(request, reply); return; }
     if (!fj_peer_valid(peer, slot)) {
         fj_fail(reply, "INVALID_INPUT", "invalid peer or executable path"); return;
     }
