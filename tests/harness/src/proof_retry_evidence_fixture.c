@@ -341,6 +341,61 @@ static bool retry_edge_symlink(struct retry_edge *e)
     return ok;
 }
 
+static bool retry_edge_refusal(struct retry_edge *e, const char *name, const char *line)
+{
+    bool ok = retry_edge_attempt(e, name) && retry_fixture_text(e->log, line);
+    struct zcl_retry_evidence_result r = {0};
+    if (ok) r = zcl_dev_proof_retry_evidence(e->gen, e->log, e->attempt, "test_hex_codec");
+    ok = ok && r.status == ZCL_RETRY_EVIDENCE_UNAVAILABLE && r.observed == 0 &&
+        r.retained == 0 && r.errors == 1;
+    if (test_rm_rf_recursive(e->attempt) != 0) ok = false;
+    return ok;
+}
+
+static bool retry_edge_malformed_names(struct retry_edge *e)
+{
+    char group[160], path[256], line[512];
+    memset(group, 'g', sizeof(group) - 1); group[sizeof(group) - 1] = 0;
+    memset(path, 'p', sizeof(path) - 1); path[sizeof(path) - 1] = 0;
+    int a = snprintf(line, sizeof(line), "RETRY-FIRST-PRESERVED %s first_log=../../outside\n", group);
+    bool group_ok = a > 0 && (size_t)a < sizeof(line) && retry_edge_refusal(e, "long-group", line);
+    a = snprintf(line, sizeof(line), "RETRY-FIRST-PRESERVED test_hex_codec first_log=%s\n", path);
+    bool path_ok = a > 0 && (size_t)a < sizeof(line) && retry_edge_refusal(e, "long-path", line);
+    return group_ok && path_ok;
+}
+
+static bool retry_edge_bad_indices(struct retry_edge *e)
+{
+    static const char *const indices[] = {"01", "18446744073709551616", "999999999999999999999999999999999999999999"};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
+        char line[512], name[32];
+        int n = snprintf(line, sizeof(line),
+            "RETRY-FIRST-PRESERVED test_hex_codec first_log=./test-tmp/test_parallel_1_%s.log.first\n", indices[i]);
+        int m = snprintf(name, sizeof(name), "bad-index-%zu", i);
+        ok = n > 0 && (size_t)n < sizeof(line) && m > 0 && (size_t)m < sizeof(name) &&
+            retry_edge_refusal(e, name, line) && ok;
+    }
+    return ok;
+}
+
+static bool retry_edge_hardlink(struct retry_edge *e)
+{
+    char other[4096];
+    int n = snprintf(other, sizeof(other), "%s.linked", e->source);
+    bool linked = n > 0 && (size_t)n < sizeof(other) && retry_edge_attempt(e, "hardlink") &&
+        unlink(e->source) == 0 && retry_fixture_text(e->source, "hardlink evidence\n") &&
+        link(e->source, other) == 0;
+    bool ok = linked && retry_fixture_text(e->log, e->line);
+    struct zcl_retry_evidence_result r = {0};
+    if (ok) r = zcl_dev_proof_retry_evidence(e->gen, e->log, e->attempt, "test_hex_codec");
+    ok = ok && r.status == ZCL_RETRY_EVIDENCE_PARTIAL && r.errors == 1 &&
+        retry_fixture_manifest(e->attempt, "status=copy_error");
+    if (linked && unlink(other) != 0) ok = false;
+    if (test_rm_rf_recursive(e->attempt) != 0) ok = false;
+    return ok;
+}
+
 static bool retry_edge_generation_mode(struct retry_edge *e)
 {
     bool ok = retry_edge_attempt(e, "generation_mode") &&
@@ -354,6 +409,11 @@ static bool retry_edge_generation_mode(struct retry_edge *e)
     return ok;
 }
 
+static bool retry_edge_adversarial(struct retry_edge *e)
+{
+    return retry_edge_malformed_names(e) && retry_edge_bad_indices(e) && retry_edge_hardlink(e);
+}
+
 /* Bounded inputs and no-follow refusal, independent from the real runner. */
 bool proof_retry_fixture_edges(void)
 {
@@ -365,10 +425,13 @@ bool proof_retry_fixture_edges(void)
     bool log_fifo = retry_edge_log_fifo(&e);
     bool cap = retry_edge_cap(&e);
     bool many = retry_edge_many(&e), writable = retry_edge_writable(&e), symlink_ok = retry_edge_symlink(&e);
+    bool adversarial = retry_edge_adversarial(&e);
     bool cleaned = test_rm_rf_recursive(e.gen) == 0;
-    bool ok = generation_mode && missing && nul && mutation && fifo && log_fifo && cap && many && writable && symlink_ok && cleaned;
-    if (!ok) fprintf(stderr, "retry evidence edges generation_mode=%d missing=%d nul=%d mutation=%d fifo=%d log_fifo=%d cap=%d many=%d writable=%d symlink=%d cleanup=%d\n",
-                     generation_mode, missing, nul, mutation, fifo, log_fifo, cap, many, writable, symlink_ok, cleaned);
+    bool ok = generation_mode && missing && nul && mutation && fifo && log_fifo && cap && many && writable &&
+        symlink_ok && adversarial && cleaned;
+    if (!ok) fprintf(stderr, "retry evidence edges generation_mode=%d missing=%d nul=%d mutation=%d fifo=%d log_fifo=%d cap=%d many=%d writable=%d symlink=%d adversarial=%d cleanup=%d\n",
+                     generation_mode, missing, nul, mutation, fifo, log_fifo, cap, many, writable, symlink_ok,
+                     adversarial, cleaned);
     return ok;
 }
 #else
