@@ -4,6 +4,8 @@
 
 #include "mcp_policy.h"
 
+#include "command/native_command.h"
+
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -477,4 +479,29 @@ bool mcp_policy_allows(const struct zcl_command_spec *spec,
                       "mutating core-layer commands are not available here",
                       spec);
     return confirmation_allows(spec, registry, input, why);
+}
+
+bool mcp_policy_fleet_vitals(const struct zcl_command_spec *spec)
+{
+    return spec && spec->path && strcmp(spec->path, "fleet.vitals.table") == 0 &&
+           spec->handler == zcl_native_handle_fleet_vitals_table &&
+           spec->effect == ZCL_COMMAND_EFFECT_READ &&
+           spec->layer == ZCL_COMMAND_LAYER_OPS &&
+           spec->scope == ZCL_COMMAND_SCOPE_LOCAL &&
+           spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
+}
+
+bool mcp_policy_fleet_place(const struct zcl_command_spec *spec)
+{
+#ifdef ZCL_DEV_BUILD
+    return spec && spec->path && strcmp(spec->path, "dev.fleet.job") == 0 &&
+           spec->handler == zcl_native_handle_dev_fleet_job &&
+           spec->effect == ZCL_COMMAND_EFFECT_MUTATE &&
+           spec->layer == ZCL_COMMAND_LAYER_DEV &&
+           spec->scope == ZCL_COMMAND_SCOPE_LOCAL &&
+           spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
+#else
+    (void)spec;
+    return false;
+#endif
 }

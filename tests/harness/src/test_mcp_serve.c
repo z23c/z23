@@ -820,14 +820,26 @@ static bool ms_named_readonly(struct ms *m, const char *want)
 static int case_list(struct ms *m)
 {
     int failures = 0;
-    TEST_CASE("tools/list holds exactly the fifteen tools") {
+    TEST_CASE("tools/list holds the seventeen tools in registration order") {
+        static const char *const ordered[] = {
+            "z23_search", "z23_describe", "z23_run", "z23_code",
+            "apps_list", "apps_open", "apps_keep", "apps_adopt", "apps_receive",
+            "apps_share", "apps_personalize", "apps_inspect", "apps_catalog",
+            "z23_board_poll", "z23_fleet_offer", "z23_fleet_vitals", "z23_fleet_place"
+        };
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
                           "\"tools/list\"}"));
         /* "name":" is a tool name; apps_open's schema key is "name":{. */
-        for (const char *p = m->line; (p = strstr(p, "\"name\":\"")); p++)
-            names++;
-        ASSERT_EQ(names, 15u);
+        for (const char *p = m->line; (p = strstr(p, "\"name\":\"")); p++) {
+            ASSERT(names < sizeof ordered / sizeof ordered[0]);
+            const char *name = ordered[names++];
+            ASSERT(strncmp(p + 8, name, strlen(name)) == 0);
+            ASSERT(p[8 + strlen(name)] == '"');
+        }
+        ASSERT_EQ(names, sizeof ordered / sizeof ordered[0]);
+        ASSERT(ms_named_readonly(m, "z23_fleet_vitals"));
+        ASSERT(ms_named_readonly(m, "z23_fleet_place"));
         ASSERT(has(m, "\"name\":\"apps_list\"") && has(m, "\"name\":\"apps_open\""));
         ASSERT(has(m, "\"name\":\"apps_keep\""));
         ASSERT(has(m, "\"name\":\"apps_adopt\""));
@@ -854,6 +866,80 @@ static int case_list(struct ms *m)
         ASSERT(has(m, "\"find\",\"body\""));
         ASSERT(has(m, "\"refs\",\"link-inputs\""));
         ASSERT(has(m, "reports observed consumers with incomplete coverage"));
+    } TEST_END
+    return failures;
+}
+
+static bool ms_fleet_read_refused(struct ms *m, const char *tool, const char *args)
+{
+    return ms_tool(m, 2, tool, args) && has(m, "\"isError\":true") &&
+           has(m, "BAD_ARGUMENT") && !has(m, "zcl.result.v1");
+}
+
+static int case_fleet_vitals(struct ms *m)
+{
+    static const char *const rejected[] = {
+        "{\"machines\":[]}", "{\"machines\":{}}", "{\"machines\":\"[]\"}",
+        "{\"machines\":\"other\"}", "{\"machines\":null}",
+        "{\"route_file\":\"route.json\"}", "{\"host_alias\":\"peer\"}", "{\"slot\":\"z23\"}",
+        "{\"deadline_ms\":999}", "{\"deadline_ms\":20001}", "{\"deadline_ms\":1000.5}",
+        "{\"budget_bytes\":255}", "{\"machines\":\"local\",\"machines\":\"roster\"}"
+    };
+    int failures = 0;
+    TEST_CASE("PCN vitals reads local and roster vitals and refuses caller routing") {
+        ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{}"));
+        ASSERT(has(m, "zcl.fleet_vitals_table.v1") && has(m, "\"isError\":false"));
+        ASSERT(has(m, "\\\"source\\\":\\\"local\\\"") && !has(m, "roster_available"));
+        ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{\"machines\":\"local\",\"deadline_ms\":1000}"));
+        ASSERT(has(m, "\\\"source\\\":\\\"local\\\"") && has(m, "\"isError\":false"));
+        ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{\"machines\":\"roster\",\"deadline_ms\":20000}"));
+        ASSERT(has(m, "roster_available") && has(m, "\"isError\":false"));
+        ASSERT(ms_tool(m, 2, "z23_fleet_vitals", "{\"budget_bytes\":256}"));
+        ASSERT(has(m, "\\\"truncated\\\":true") && has(m, "\"isError\":false"));
+        for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i)
+            ASSERT(ms_fleet_read_refused(m, "z23_fleet_vitals", rejected[i]));
+    } TEST_END
+    return failures;
+}
+
+static int case_fleet_place(struct ms *m, const char *home)
+{
+    static const char *const rejected[] = {
+        "{\"operation\":\"start\"}", "{\"operation\":\"wait\"}", "{\"operation\":\"place\"}",
+        "{\"cwd\":\"checkout\"}", "{\"peer\":\"remote\"}", "{\"peer_binary\":\"/bin/z23\"}",
+        "{\"expected_head\":\"HEAD\"}", "{\"task\":\"lint\"}", "{\"group\":\"mcp_serve\"}",
+        "{\"job_id\":\"a-job\"}", "{\"timeout_s\":1}", "{\"no_cache\":true}",
+        "{}", "{\"candidates\":[]}", "{\"candidates\":{}}", "{\"required_arch\":8}",
+        "{\"candidates\":[{}],\"candidates\":[{}]}",
+        "{\"candidates\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"
+    };
+    int failures = 0;
+    char jobdir[PATH_MAX + 32];
+    (void)snprintf(jobdir, sizeof jobdir, "%s/.local/state/z23/dev/devjob", home);
+    TEST_CASE("PCN placement ranks candidates and refuses job operations without mutation") {
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(ms_tool(m, 2, "z23_fleet_place", "{\"required_arch\":\"x86_64\",\"candidates\":["
+                       "{\"peer\":\"slow\",\"reachable\":true,\"arch\":\"x86_64\",\"spare_cores_centi\":300},"
+                       "{\"peer\":\"fast\",\"reachable\":true,\"arch\":\"x86_64\",\"spare_cores_centi\":700,"
+                       "\"jobs_queued\":1,\"rtt_ms\":25},"
+                       "{\"label\":\"offline\",\"source\":\"no_route\",\"reachable\":false},"
+                       "{\"peer\":\"different\",\"arch\":\"aarch64\",\"reachable\":true,\"spare_cores_centi\":900}]}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "dev.fleet.job"));
+        ASSERT(has(m, "\\\"selected_peer\\\":\\\"fast\\\""));
+        ASSERT(has(m, "\\\"ranking\\\":[{\\\"peer\\\":\\\"fast\\\""));
+        ASSERT(has(m, "\\\"score\\\":595") && has(m, "\\\"score\\\":300"));
+        ASSERT(has(m, "\\\"exclude_reason\\\":\\\"no_route\\\""));
+        ASSERT(has(m, "\\\"exclude_reason\\\":\\\"arch_mismatch\\\""));
+        ASSERT(ms_tool(m, 2, "z23_fleet_place",
+                       "{\"candidates\":\"[{\\\"peer\\\":\\\"offline\\\",\\\"reachable\\\":false}]\"}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "\\\"selected_peer\\\":null"));
+        ASSERT(has(m, "\\\"exclude_reason\\\":\\\"unreachable\\\""));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i)
+            ASSERT(ms_fleet_read_refused(m, "z23_fleet_place", rejected[i]));
+        ASSERT(ms_tool(m, 2, "z23_fleet_place", "{\"candidates\":[{}]}"));
+        ASSERT(has(m, "\"isError\":true") && has(m, "INVALID_CANDIDATES"));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
     } TEST_END
     return failures;
 }
@@ -1974,6 +2060,8 @@ static int case_session(const char *home, const char *checkout)
         return 1;
     }
     failures += case_list(&m);
+    failures += case_fleet_vitals(&m);
+    failures += case_fleet_place(&m, home);
     failures += case_read_leaf(&m);
     failures += case_docs_search(&m);
     failures += case_cli_spelling(&m);

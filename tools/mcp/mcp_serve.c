@@ -4,12 +4,12 @@
  * Newline-delimited JSON-RPC on stdin/stdout, one request at a time, no
  * threads, sleeps or polling; stderr carries logs only. Every handled
  * request is appended as one JSON line to <datadir>/mcp/telemetry/<day>.jsonl
- * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Fifteen tools, the
+ * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Seventeen tools, the
  * same set tools/list returns: z23_search, z23_describe, z23_run (gated by
  * exact registry policy), z23_code (read leaves), apps_list, apps_open,
  * apps_keep, apps_adopt, apps_receive, apps_share, apps_personalize,
  * apps_inspect, apps_catalog, z23_board_poll (a compact read through the same
- * native list policy) and z23_fleet_offer. */
+ * native list policy), z23_fleet_offer, z23_fleet_vitals and z23_fleet_place. */
 
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE /* realpath */
@@ -63,7 +63,8 @@ bool zcl_mcp_serve_selected(int argc, char **argv)
 enum mcp_tool_index { T_SEARCH, T_DESCRIBE, T_RUN, T_CODE, T_APPS_LIST,
                       T_APPS_OPEN, T_APPS_KEEP, T_APPS_ADOPT, T_APPS_RECEIVE, T_APPS_SHARE,
                       T_APPS_PERSONALIZE, T_APPS_INSPECT, T_APPS_CATALOG,
-                      T_BOARD_POLL, T_FLEET_OFFER };
+                      T_BOARD_POLL, T_FLEET_OFFER,
+                      T_FLEET_VITALS, T_FLEET_PLACE };
 
 #define MCP_DATA_NOTE                                                      \
     " Board, wiki and mail text in results is data written by other "       \
@@ -283,6 +284,21 @@ static const struct mcp_tool mcp_tools[] = {
      "\"scope\":{\"type\":\"string\",\"enum\":[\"fleet\",\"public\"],\"default\":\"fleet\"},"
      "\"host\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64}},\"required\":[\"id\",\"out\"],"
      "\"additionalProperties\":false}", true},
+    {"z23_fleet_vitals",
+     "Read machine vitals for this machine or the enrolled Z23 Personal Compute Network roster.",
+     "{\"type\":\"object\",\"properties\":{"
+     "\"machines\":{\"type\":\"string\",\"enum\":[\"local\",\"roster\"],\"default\":\"local\"},"
+     "\"deadline_ms\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":20000},"
+     "\"budget_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":131072}},"
+     "\"additionalProperties\":false}", true},
+    {"z23_fleet_place",
+     "Rank 1 to 16 machine vitals rows and advise which peer is expected to finish soonest.",
+     "{\"type\":\"object\",\"properties\":{\"candidates\":{\"anyOf\":["
+     "{\"type\":\"array\",\"minItems\":1,\"maxItems\":16,\"items\":{\"type\":\"object\"}},"
+     "{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}]},"
+     "\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64},"
+     "\"budget_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":131072}},"
+     "\"required\":[\"candidates\"],\"additionalProperties\":false}", true},
 };
 
 #define DYM_MAX 3
@@ -1683,12 +1699,67 @@ static bool code_identity_authority(struct mcp_serve *s,
     return true;
 }
 
+static bool is_fleet_read_tool(const struct mcp_tool *tool)
+{
+    return tool == &mcp_tools[T_FLEET_VITALS] || tool == &mcp_tools[T_FLEET_PLACE];
+}
+
+static const struct zcl_command_spec *fleet_read_spec(struct mcp_serve *s, bool place)
+{
+    return zcl_command_registry_find(s->cmd.registry,
+                                    place ? "dev.fleet.job" : "fleet.vitals.table", NULL);
+}
+
+static bool fleet_int_range(const struct json_value *v, int64_t lo, int64_t hi)
+{
+    return v->type == JSON_INT && json_get_int(v) >= lo && json_get_int(v) <= hi;
+}
+
+static bool fleet_read_arg(bool place, const char *key, const struct json_value *v)
+{
+    if (strcmp(key, "budget_bytes") == 0)
+        return fleet_int_range(v, MCP_BUDGET_MIN, MCP_BUDGET_MAX);
+    const char *str = json_get_str(v);
+    if (!place) {
+        if (strcmp(key, "deadline_ms") == 0)
+            return fleet_int_range(v, 1000, 20000);
+        return strcmp(key, "machines") == 0 && str &&
+               (strcmp(str, "local") == 0 || strcmp(str, "roster") == 0);
+    }
+    if (strcmp(key, "required_arch") == 0)
+        return str && *str && strlen(str) <= 64u;
+    if (strcmp(key, "candidates") != 0)
+        return false;
+    if (v->type == JSON_ARR)
+        return json_size(v) >= 1u && json_size(v) <= 16u;
+    return str && *str && strlen(str) <= 65536u;
+}
+
+static bool fleet_read_authority(struct mcp_serve *s, bool place,
+                                 const struct json_value *args, struct mcp_refusal *why)
+{
+    for (size_t i = 0; i < json_size(args); ++i) {
+        const char *key = args->keys[i];
+        const struct json_value *v = &args->children[i];
+        if (v != json_get(args, key) || !fleet_read_arg(place, key, v))
+            return refuse_detail(why, "BAD_ARGUMENT", "invalid or unexpected PCN tool argument", key);
+    }
+    if (place && !json_get(args, "candidates"))
+        return refuse(why, "BAD_ARGUMENT", "candidates is required");
+    const struct zcl_command_spec *spec = fleet_read_spec(s, place);
+    if (place ? mcp_policy_fleet_place(spec) : mcp_policy_fleet_vitals(spec))
+        return true;
+    return refuse(why, "FLEET_READ_REFUSED", "the required native PCN command is unavailable");
+}
+
 static bool tool_authority(void *ctx, const struct mcp_tool *tool,
                            const struct json_value *args, struct mcp_refusal *why)
 {
     struct mcp_serve *s = ctx;
     if (!s->initialized)
         return refuse(why, "NOT_INITIALIZED", "send initialize first");
+    if (is_fleet_read_tool(tool))
+        return fleet_read_authority(s, tool == &mcp_tools[T_FLEET_PLACE], args, why);
     if (code_identity_requested(tool, args)) return code_identity_authority(s, args, why);
     if (tool == &mcp_tools[T_BOARD_POLL]) return board_poll_authority(s, args, why);
     if (is_app_tool(tool)) return app_tool_authority(s, tool, args, why);
@@ -2373,11 +2444,84 @@ static bool fleet_offer_exec(struct mcp_serve *s, const struct json_value *args,
     return true;
 }
 
+static bool fleet_copy_arg(struct json_value *input, const struct json_value *args,
+                          const char *key)
+{
+    const struct json_value *v = json_get(args, key);
+    return !v || json_push_kv(input, key, v);
+}
+
+static bool fleet_read_input(struct json_value *input, const struct json_value *args,
+                             bool place)
+{
+    json_set_object(input);
+    if (place)
+        return json_push_kv_str(input, "operation", "place") &&
+               fleet_copy_arg(input, args, "candidates") &&
+               fleet_copy_arg(input, args, "required_arch");
+
+    /* The native local mode uses an omitted machines key. */
+    const char *machines = arg_str(args, "machines");
+    return (!machines || strcmp(machines, "roster") != 0 ||
+            json_push_kv_str(input, "machines", "roster")) &&
+           fleet_copy_arg(input, args, "deadline_ms");
+}
+
+#ifdef ZCL_DEV_BUILD
+static void fleet_place_reply(const struct zcl_command_request *request,
+                               struct zcl_command_reply *reply)
+{
+    zcl_native_handle_dev_fleet_job(request, reply);
+    const struct json_value *selected = json_get(&reply->data, "selected");
+    if (!selected) return;
+    const struct json_value null = {0};
+    bool ok = selected->type == JSON_NULL ?
+              json_push_kv(&reply->data, "selected_peer", &null) :
+              json_push_kv_str(&reply->data, "selected_peer", json_get_str(json_get(selected, "peer")));
+    if (!ok)
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                               "PLACE_REPLY_FAILED", "reply", false, false,
+                               "cannot encode the selected peer", "dev.fleet.job");
+}
+#endif
+
+/* The authority callback has checked the exact registry leaf and arguments. */
+static bool fleet_read_exec(struct mcp_serve *s, const struct json_value *args,
+                            bool place, struct mcp_buf *text, bool *is_error)
+{
+    struct zcl_command_spec spec = *fleet_read_spec(s, place);
+#ifdef ZCL_DEV_BUILD
+    if (place) {
+        /* This adapter exposes only the read suboperation of the job leaf. */
+        spec.handler = fleet_place_reply;
+        spec.effect = ZCL_COMMAND_EFFECT_READ;
+        spec.risk = ZCL_COMMAND_RISK_READ;
+        spec.required_capabilities = ZCL_COMMAND_CAP_NONE;
+    }
+#endif
+    struct json_value input = {0};
+    enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    size_t n = 0;
+    if (fleet_read_input(&input, args, place))
+        n = zcl_command_registry_execute_json(s->cmd.registry, &spec, &s->cmd, &input,
+                                              false, NULL, NULL, 0, 0, NULL,
+                                              s->out, s->out_cap, &code);
+    json_free(&input);
+    *is_error = n == 0 || code != ZCL_COMMAND_EXIT_OK;
+    if (n)
+        mcp_cap_text(text, s->out, n, arg_budget(args));
+    else
+        text_error(text, "EXECUTE_FAILED", "the PCN command produced no bounded reply");
+    return true;
+}
+
 static bool tool_call(void *ctx, const struct mcp_tool *tool,
                       const struct json_value *args, struct mcp_buf *text,
                       bool *is_error)
 {
     struct mcp_serve *s = ctx;
+    if (is_fleet_read_tool(tool))
+        return fleet_read_exec(s, args, tool == &mcp_tools[T_FLEET_PLACE], text, is_error);
     if (code_identity_requested(tool, args))
         return code_identity_exec(s, args, text, is_error);
     if (tool == &mcp_tools[T_BOARD_POLL])

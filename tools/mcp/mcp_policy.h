@@ -106,6 +106,11 @@ bool mcp_policy_app_inspect(const struct zcl_command_spec *spec);
 bool mcp_policy_app_catalog(const struct zcl_command_spec *spec,
                             const struct json_value *input);
 
+/* Dedicated PCN adapters. The mixed-effect job leaf is authorized only for
+ * the fixed placement request constructed by the adapter. */
+bool mcp_policy_fleet_vitals(const struct zcl_command_spec *spec);
+bool mcp_policy_fleet_place(const struct zcl_command_spec *spec);
+
 /* True when the leaf can return wallet-private data: it declares the wallet
  * request capability, or it is one of the named amount-bearing leaves that do
  * not (metaverse custody reports, agent grant and spend telemetry, store purchases).
