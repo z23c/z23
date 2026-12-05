@@ -17,14 +17,105 @@
 
 #include "command/native_command.h"
 #include "json/json.h"
+#include "mcp/mcp_rpc.h"
 #include "plugin/plugin_store.h"
+
+#include <stdio.h>
+#include <string.h>
+
+struct mpc_dispatch_counts {
+    unsigned authority;
+    unsigned calls;
+};
+
+static bool mpc_count_authority(void *ctx, const struct mcp_tool *tool,
+                                const struct json_value *args,
+                                struct mcp_refusal *why)
+{
+    struct mpc_dispatch_counts *counts = ctx;
+    (void)tool;
+    (void)args;
+    (void)why;
+    counts->authority++;
+    return true;
+}
+
+static bool mpc_count_call(void *ctx, const struct mcp_tool *tool,
+                           const struct json_value *args, struct mcp_buf *text,
+                           bool *is_error)
+{
+    struct mpc_dispatch_counts *counts = ctx;
+    (void)tool;
+    (void)args;
+    counts->calls++;
+    *is_error = false;
+    mcp_buf_str(text, "called");
+    return true;
+}
+
+static int mpc_case_duplicate_keys(void)
+{
+    int failures = 0;
+    struct mpc_dispatch_counts counts = {0};
+    const struct mcp_tool tool = {"z23_run", "Counting tool", "{\"type\":\"object\"}", false};
+    const struct mcp_endpoint ep = {
+        .tools = &tool, .tool_count = 1, .ctx = &counts,
+        .authority = mpc_count_authority, .call = mpc_count_call,
+    };
+#define MPC_REQUEST "\"jsonrpc\":\"2.0\",\"id\":1,"
+#define MPC_CALL MPC_REQUEST "\"method\":\"tools/call\","
+#define MPC_PARAMS "\"params\":{\"name\":\"z23_run\""
+    const struct {
+        const char *frame;
+        const char *error;
+    } cases[] = {
+        {"{" MPC_CALL MPC_PARAMS ",\"arguments\":{},\"arguments\":{}}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_CALL MPC_PARAMS ",\"arguments\":{},\"\\u0061rguments\":{}}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_CALL MPC_PARAMS ",\"name\":\"z23_run\"}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_CALL MPC_PARAMS ",\"a\":0,\"b\":0,\"c\":0,\"d\":0,\"e\":0,\"f\":0,"
+         "\"g\":0,\"h\":0,\"i\":0,\"j\":0,\"k\":0,\"l\":0,\"m\":0,\"n\":0,\"o\":0,"
+         "\"p\":0,\"a\":1}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_CALL "\"method\":\"tools/call\"," MPC_PARAMS "}}", "\"id\":null,\"error\":{\"code\":-32600,"},
+        {"{" MPC_CALL "\"\\u006dethod\":\"tools/call\"," MPC_PARAMS "}}", "\"id\":null,\"error\":{\"code\":-32600,"},
+        {"{" MPC_CALL MPC_PARAMS "},\"params\":{}}", "\"id\":null,\"error\":{\"code\":-32600,"},
+        {"{" MPC_CALL "\"id\":2," MPC_PARAMS "}}", "\"id\":null,\"error\":{\"code\":-32600,"},
+        {"{" MPC_CALL "\"jsonrpc\":\"2.0\"," MPC_PARAMS "}}", "\"id\":null,\"error\":{\"code\":-32600,"},
+        {"{" MPC_REQUEST "\"method\":\"initialize\",\"params\":{\"x\":1,\"x\":2}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_REQUEST "\"method\":\"tools/list\",\"params\":{\"x\":1,\"x\":2}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_REQUEST "\"method\":\"resources/list\",\"params\":{\"x\":1,\"x\":2}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+        {"{" MPC_REQUEST "\"method\":\"prompts/list\",\"params\":{\"x\":1,\"x\":2}}", "\"id\":1,\"error\":{\"code\":-32602,"},
+    };
+    const char valid[] =
+        "{" MPC_CALL "\"extension\":true,"
+        MPC_PARAMS ",\"arguments\":{\"x\":1,\"x\":2},\"_meta\":{}}}";
+#undef MPC_PARAMS
+#undef MPC_CALL
+#undef MPC_REQUEST
+    TEST_CASE("MCP rejects duplicate envelope and params keys before authority or dispatch") {
+        struct mcp_buf reply;
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            mcp_buf_init(&reply);
+            enum mcp_dispatch_result result =
+                mcp_dispatch(&ep, cases[i].frame, strlen(cases[i].frame), &reply);
+            bool refused = reply.p && strstr(reply.p, cases[i].error);
+            mcp_buf_free(&reply);
+            ASSERT(result == MCP_REPLY && refused);
+            ASSERT(counts.authority == 0 && counts.calls == 0);
+        }
+        mcp_buf_init(&reply);
+        enum mcp_dispatch_result result = mcp_dispatch(&ep, valid, sizeof(valid) - 1, &reply);
+        bool called = reply.p && strstr(reply.p, "\"text\":\"called\"");
+        mcp_buf_free(&reply);
+        ASSERT(result == MCP_REPLY && called);
+        ASSERT(counts.authority == 1 && counts.calls == 1);
+    } TEST_END
+    return failures;
+}
 
 #if defined(__linux__)
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -240,15 +331,15 @@ static int mpc_case_run(void)
 
 int test_mcp_plugin_call(void)
 {
-    int failures = 0;
     printf("\n=== MCP plugin call tests ===\n");
+    int failures = mpc_case_duplicate_keys();
 #if !defined(__linux__)
     printf("mcp_plugin_call: SKIP (Linux only)\n");
 #else
     struct stat st;
     if (stat(MPC_BIN, &st) != 0 || stat(MPC_FIXTURE, &st) != 0) {
         printf("mcp_plugin_call: SKIP (%s or %s missing)\n", MPC_BIN, MPC_FIXTURE);
-        return 0;
+        return failures;
     }
     failures += mpc_case_run();
 #endif

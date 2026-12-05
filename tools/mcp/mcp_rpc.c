@@ -5,8 +5,10 @@
 
 #include "mcp_rpc.h"
 
+#include "base/frame.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "util/compare.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -897,16 +899,58 @@ static bool mcp_id_ok(const struct json_value *id)
     return id && (id->type == JSON_STR || id->type == JSON_INT);
 }
 
+static bool mcp_version_ok(const struct json_value *version)
+{
+    return version && version->type == JSON_STR && json_get_str(version) &&
+           strcmp(json_get_str(version), "2.0") == 0;
+}
+
+static bool mcp_unique_keys(const struct json_value *obj, struct mcp_buf *reply,
+                            const struct json_value *id, int code,
+                            const char *message)
+{
+    if (!obj || obj->type != JSON_OBJ || obj->num_children < 2)
+        return true;
+
+    /* Sort decoded key pointers without changing the object or its children. */
+    struct zcl_frame scratch = {0};
+    const char *local_keys[16];
+    size_t count = obj->num_children;
+    const char **keys = local_keys;
+    if (count > sizeof(local_keys) / sizeof(local_keys[0]))
+        keys = zcl_frame_calloc(&scratch, count, sizeof(*keys), "MCP object keys");
+    if (!keys) {
+        zcl_frame_free(&scratch);
+        reply->oom = true;
+        return false;
+    }
+    for (size_t i = 0; i < count; i++)
+        keys[i] = obj->keys[i];
+    qsort(keys, count, sizeof(*keys), zcl_cmp_cstr);
+    for (size_t i = 1; i < count; i++) {
+        if (strcmp(keys[i - 1], keys[i]) == 0) {
+            zcl_frame_free(&scratch);
+            mcp_reply_error(reply, id, code, message);
+            return false;
+        }
+    }
+    zcl_frame_free(&scratch);
+    return true;
+}
+
 static enum mcp_dispatch_result mcp_dispatch_root(
     const struct mcp_endpoint *ep, const struct json_value *root,
     struct mcp_buf *reply)
 {
-    const struct json_value *id, *method, *version;
+    const struct json_value *id, *method, *version, *params;
     if (root->type != JSON_OBJ) {
         mcp_reply_error(reply, NULL, MCP_ERR_INVALID_REQUEST,
                         "request must be a single JSON object");
         return MCP_REPLY;
     }
+    if (!mcp_unique_keys(root, reply, NULL, MCP_ERR_INVALID_REQUEST,
+                         "request contains duplicate keys"))
+        return MCP_REPLY;
     id = json_get(root, "id");
     method = json_get(root, "method");
     if (!method && (json_get(root, "result") || json_get(root, "error")))
@@ -917,8 +961,7 @@ static enum mcp_dispatch_result mcp_dispatch_root(
         return MCP_REPLY;
     }
     version = json_get(root, "jsonrpc");
-    if (!version || version->type != JSON_STR || !json_get_str(version) ||
-        strcmp(json_get_str(version), "2.0") != 0) {
+    if (!mcp_version_ok(version)) {
         mcp_reply_error(reply, id, MCP_ERR_INVALID_REQUEST,
                         "jsonrpc must be the string \"2.0\"");
         return MCP_REPLY;
@@ -928,9 +971,13 @@ static enum mcp_dispatch_result mcp_dispatch_root(
                         "method must be a string");
         return MCP_REPLY;
     }
+    params = json_get(root, "params");
+    if (!mcp_unique_keys(params, reply, id, MCP_ERR_INVALID_PARAMS,
+                         "params contains duplicate keys"))
+        return MCP_REPLY;
     if (!id)
         return MCP_NO_REPLY;
-    mcp_route(ep, json_get_str(method), id, json_get(root, "params"), reply);
+    mcp_route(ep, json_get_str(method), id, params, reply);
     return MCP_REPLY;
 }
 
