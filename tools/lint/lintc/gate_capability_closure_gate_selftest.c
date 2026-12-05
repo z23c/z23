@@ -20,7 +20,7 @@
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
-enum { CGS_CASES = 41, CGS_FILLER = 500 };
+enum { CGS_CASES = 42 };
 
 static const char k_fx0[] = "build/dev-obj/epochs/fx0";
 
@@ -34,7 +34,7 @@ static const char k_plain[] = "static int local_only(int x) { return x + 1; }\n"
 struct cgs_res { char *text; int rc; };
 
 /* The host's gate setup with every ambient knob pinned for the fixture. */
-static void cgs_cfg(struct ccg_cfg *cfg)
+static void cgs_cfg_floor(struct ccg_cfg *cfg)
 {
     ccg_host_cfg(cfg);
     cfg->symmetry = 1;
@@ -42,6 +42,12 @@ static void cgs_cfg(struct ccg_cfg *cfg)
     cfg->cflags = NULL;
     cfg->record = NULL;
     cfg->repo = NULL;
+}
+
+static void cgs_cfg(struct ccg_cfg *cfg)
+{
+    cgs_cfg_floor(cfg);
+    cfg->min_objects = 1;
 }
 
 static int cgs_cc_once(const char *src, const char *obj, const char *flag, int c23)
@@ -81,15 +87,16 @@ static int cgs_filler(const struct ccs_fx *fx)
 }
 
 /* Hard links filler_1..N of one compiled unit under fx/dir_rel. */
-static int cgs_links(const struct ccs_fx *fx, const char *from_rel, const char *dir_rel, const char *ext)
+static int cgs_links(const struct ccs_fx *fx, const char *from_rel, const char *dir_rel, const char *ext,
+                     size_t count)
 {
     char from[CCD_PATH], to[CCD_PATH], rel[CCD_PATH];
     ccs_path(fx, from_rel, from);
     ccs_path(fx, dir_rel, to);
     if (csr_mkdirs(to) != 0)
         return -1;
-    for (int i = 1; i <= CGS_FILLER; i++) {
-        snprintf(rel, sizeof rel, "%s/filler_%d.%s", dir_rel, i, ext);
+    for (size_t i = 1; i <= count; i++) {
+        snprintf(rel, sizeof rel, "%s/filler_%zu.%s", dir_rel, i, ext);
         ccs_path(fx, rel, to);
         if (link(from, to) != 0)
             return -1;
@@ -97,26 +104,32 @@ static int cgs_links(const struct ccs_fx *fx, const char *from_rel, const char *
     return 0;
 }
 
-/* The anti-hollow floor of filler objects, each with its source: an object
- * without a source in the tree is foreign and not graded. */
-static int cgs_epoch(const struct ccs_fx *fx, const char *dir)
+/* Each filler object has its source. Most cases need only a minimal epoch;
+ * the census boundary and multi-batch cases use production-sized fixtures. */
+static int cgs_epoch(const struct ccs_fx *fx, const char *dir, size_t count)
 {
     char objs[CCD_PATH], srcs[CCD_PATH];
     snprintf(objs, sizeof objs, "%s/%s/filler", dir, k_fx0);
     snprintf(srcs, sizeof srcs, "%s/filler", dir);
-    return cgs_links(fx, ".filler.o", objs, "o") == 0 && cgs_links(fx, ".filler.c", srcs, "c") == 0 ? 0 : -1;
+    return cgs_links(fx, ".filler.o", objs, "o", count) == 0
+        && cgs_links(fx, ".filler.c", srcs, "c", count) == 0 ? 0 : -1;
 }
 
 /* A fixture root: the filler epoch, the one classified symbol (connect is
  * CAP_NETWORK) and exactly the given module rows. */
-static int cgs_base(const struct ccs_fx *fx, const char *dir, const char *rows)
+static int cgs_base_count(const struct ccs_fx *fx, const char *dir, const char *rows, size_t count)
 {
     char rel[CCD_PATH];
-    int bad = cgs_epoch(fx, dir);
+    int bad = cgs_epoch(fx, dir, count);
     snprintf(rel, sizeof rel, "%s/engine/composition/capability_symbols.def", dir);
     bad |= ccs_put(fx, rel, "ZCL_CAPABILITY_SYMBOL(\"connect\", CAP_NETWORK, \"\")\n");
     snprintf(rel, sizeof rel, "%s/engine/composition/module_capabilities.def", dir);
     return bad | ccs_put(fx, rel, rows);
+}
+
+static int cgs_base(const struct ccs_fx *fx, const char *dir, const char *rows)
+{
+    return cgs_base_count(fx, dir, rows, 1);
 }
 
 /* Writes dir/src and compiles it to its epoch object, .c becoming .o. */
@@ -225,8 +238,8 @@ static int cgs_case_d(const struct ccs_fx *fx)
 {
     struct ccg_cfg cfg;
     char row[CCD_PATH];
-    cgs_cfg(&cfg);
-    if (cgs_base(fx, "d", cgs_row(row, sizeof row, "fixture_src/declared_user.c", "CAP_NETWORK")) != 0
+    cgs_cfg_floor(&cfg);
+    if (cgs_base_count(fx, "d", cgs_row(row, sizeof row, "fixture_src/declared_user.c", "CAP_NETWORK"), CCD_NM_BATCH) != 0
         || cgs_unit(fx, "d", "fixture_src/declared_user.c", k_use, NULL) != 0
         || ccs_put(fx, "d/.restart-base.c", "extern int aggregate_only_unknown(void);\n"
                                            "int aggregate_edge(void) { return aggregate_only_unknown(); }\n") != 0
@@ -239,17 +252,23 @@ static int cgs_case_d(const struct ccs_fx *fx)
     return failures;
 }
 
-/* E. an epoch below the object floor is UNPROVEN, never a clean pass. */
+static int cgs_case_nm_batches(const struct ccs_fx *fx)
+{
+    static const char *const need[] = { "UNPROVEN", "nm reported an error scanning", "bad batch.o", NULL };
+    struct ccg_cfg cfg;
+    cgs_cfg_floor(&cfg);
+    if (ccs_put(fx, "d/build/dev-obj/epochs/fx0/build/bad batch.o", "invalid object\n") != 0)
+        return ccs_say(0, "D: corrupt batch fixture");
+    return cgs_check(fx, "d", &cfg, 2, need, "D: a corrupt object in a multi-batch scan is UNPROVEN");
+}
+
+/* E. An epoch one object below the production floor is UNPROVEN. */
 static int cgs_case_e(const struct ccs_fx *fx)
 {
     struct ccg_cfg cfg;
-    const char *const need[] = { "UNPROVEN", NULL };
-    char rel[CCD_PATH];
-    cgs_cfg(&cfg);
-    ccs_path(fx, "e/build/dev-obj/epochs/fx0", rel);
-    if (csr_mkdirs(rel) != 0 || ccs_put(fx, "e/engine/composition/capability_symbols.def",
-                                        "ZCL_CAPABILITY_SYMBOL(\"connect\", CAP_NETWORK, \"\")\n") != 0
-        || ccs_put(fx, "e/engine/composition/module_capabilities.def", "") != 0)
+    const char *const need[] = { "UNPROVEN", "holds only 499", "production objects (floor 500)", NULL };
+    cgs_cfg_floor(&cfg);
+    if (cgs_base_count(fx, "e", "", cfg.min_objects - 1) != 0)
         return ccs_say(0, "E: fixture");
     return cgs_check(fx, "e", &cfg, 2, need, "E: an epoch below the object floor is UNPROVEN, exit 2, never 0");
 }
@@ -929,7 +948,9 @@ static int cgs_case_iw(const struct ccs_fx *fx)
 
 static int cgs_cases(const struct ccs_fx *fx)
 {
-    return cgs_case_iw(fx) + cgs_fortified_symbols() + cgs_case_a(fx) + cgs_case_b(fx) + cgs_case_c(fx) + cgs_case_d(fx) + cgs_case_e(fx) + cgs_case_f(fx) +
+    int clean = cgs_case_d(fx);
+    int broken = clean ? 1 : cgs_case_nm_batches(fx);
+    return clean + broken + cgs_case_iw(fx) + cgs_fortified_symbols() + cgs_case_a(fx) + cgs_case_b(fx) + cgs_case_c(fx) + cgs_case_e(fx) + cgs_case_f(fx) +
            cgs_case_g(fx) + cgs_case_h() + cgs_case_i(fx) + cgs_case_j(fx) + cgs_case_k(fx) + cgs_case_l() +
            cgs_case_m(fx) + cgs_case_n1(fx) + cgs_case_n2(fx) + cgs_case_o(fx) + cgs_case_p(fx) + cgs_case_q(fx) +
            cgs_case_r(fx) + cgs_case_s(fx) + cgs_case_t(fx) + cgs_case_u(fx) + cgs_case_v(fx) + cgs_case_w(fx) +

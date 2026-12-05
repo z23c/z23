@@ -10,6 +10,12 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#endif
 #include <regex.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +26,7 @@
 #include "gate_capability_closure_priv.h"
 #include "lintc.h"
 #include "lintc_proc.h"
+#include "lintc_sig.h"
 
 static void *ccd_grow(void *p, size_t *cap, size_t need, size_t elem)
 {
@@ -210,50 +217,51 @@ static void ccd_undecorate(char **name)
     *d = '\0';
 }
 
-static int ccd_nm_push(struct ccd_nm *o, const char *path, size_t pl, const char *type, const char *name)
+static int ccd_parse_line(char *line, int strip, struct ccd_nm *o)
 {
-    size_t tl = strlen(type), nl = strlen(name);
-    if (pl > SIZE_MAX - tl || pl + tl > SIZE_MAX - nl ||
-        pl + tl + nl > SIZE_MAX - 3 || o->n == SIZE_MAX)
+    char *colon = (char *)ccd_path_colon(line), *tok[3];
+    if (!colon)
+        return 0;
+    size_t m = ccd_tokens(colon + 1, tok);
+    if (m != 2 && m != 3)
+        return 0;
+    char *name = tok[m - 1];
+    if (strip)
+        ccd_undecorate(&name);
+    struct ccd_nmrow *rows = o->n < o->cap ? o->row : ccd_grow(o->row, &o->cap, o->n + 1, sizeof *rows);
+    if (!rows)
         return -1;
-    struct ccd_nmrow *r = o->n < o->cap ? o->row : ccd_grow(o->row, &o->cap, o->n + 1, sizeof *r);
-    /* A failed row allocation must leave the container owner up to date. */
-    if (r)
-        o->row = r;
-    char *b = r ? malloc(pl + tl + nl + 3) : NULL; // raw-alloc-ok:lint-runtime
-    if (!b)
-        return -1;
-    memcpy(b, path, pl);
-    b[pl] = '\0';
-    memcpy(b + pl + 1, type, tl + 1);
-    memcpy(b + pl + tl + 2, name, nl + 1);
-    o->row[o->n++] = (struct ccd_nmrow){ b, b + pl + 1, b + pl + tl + 2 };
+    *colon = '\0';
+    o->row = rows;
+    rows[o->n++] = (struct ccd_nmrow){ line, tok[m - 2], name };
     return 0;
 }
 
-static int ccd_parse_line(char *line, int strip, struct ccd_nm *o)
+struct ccd_nm_text {
+    struct ccd_nm_text *next;
+    char *data;
+};
+
+/* Publish ownership before parsing, so even partial rows remain valid. */
+static int ccd_nm_parse_owned(char **data, int strip, struct ccd_nm *out)
 {
-    const char *colon = ccd_path_colon(line);
-    char *tok[3], *name;
-    size_t pl, m;
-    if (!colon)
-        return 0;
-    pl = (size_t)(colon - line);
-    m = ccd_tokens((char *)colon + 1, tok);
-    if (m != 2 && m != 3)
-        return 0;
-    name = tok[m - 1];
-    if (strip)
-        ccd_undecorate(&name);
-    return ccd_nm_push(o, line, pl, tok[m - 2], name);
+    struct ccd_nm_text *link = malloc(sizeof *link); // raw-alloc-ok:lint-runtime
+    if (!link)
+        return -1;
+    *link = (struct ccd_nm_text){ .next = out->text, .data = *data };
+    out->text = link;
+    *data = NULL;
+    char *save = NULL;
+    int rc = 0;
+    for (char *l = strtok_r(link->data, "\n", &save); l && rc == 0; l = strtok_r(NULL, "\n", &save))
+        rc = ccd_parse_line(l, strip, out);
+    return rc;
 }
 
 int ccd_parse_nm(const char *text, int strip, struct ccd_nm *out)
 {
-    char *copy = strndup(text, strlen(text)), *save = NULL;
-    int rc = copy ? 0 : -1;
-    for (char *l = copy ? strtok_r(copy, "\n", &save) : NULL; l && rc == 0; l = strtok_r(NULL, "\n", &save))
-        rc = ccd_parse_line(l, strip, out);
+    char *copy = strdup(text);
+    int rc = copy ? ccd_nm_parse_owned(&copy, strip, out) : -1;
     free(copy);
     return rc;
 }
@@ -265,8 +273,12 @@ int ccd_nm_failed(const struct ccd_nm *nm)
 
 void ccd_nm_free(struct ccd_nm *nm)
 {
-    for (size_t i = 0; i < nm->n; i++)
-        free(nm->row[i].path);
+    while (nm->text) {
+        struct ccd_nm_text *text = nm->text;
+        nm->text = text->next;
+        free(text->data);
+        free(text);
+    }
     free(nm->row);
     free(nm->err);
     *nm = (struct ccd_nm){ 0 };
@@ -331,9 +343,9 @@ static int ccd_exit(int rc, int code, int lost)
     return rc < 0 ? 127 : rc > 0 ? 0 : code ? code : lost ? 1 : 0;
 }
 
-static int ccd_nm_take(const struct lcp_buf *out, const char *errpath, int strip, struct ccd_nm *o)
+static int ccd_nm_take(struct lcp_buf *out, const char *errpath, int strip, struct ccd_nm *o)
 {
-    if (out->data && ccd_parse_nm(out->data, strip, o) != 0)
+    if (out->data && ccd_nm_parse_owned(&out->data, strip, o) != 0)
         return -1;
     return ccd_collect_err(errpath, o);
 }
@@ -356,15 +368,245 @@ static int ccd_nm_batch(char *const *objs, size_t n, int defined_only, int strip
     return bad ? -1 : rc > 0;
 }
 
+static size_t ccd_nm_count(char *const *objs, size_t n, size_t batch)
+{
+    size_t bytes = 0, cnt = 0;
+    while (cnt < n && cnt < batch && bytes < CCD_NM_BYTES)
+        bytes += strlen(objs[cnt++]) + 1;
+    return cnt;
+}
+
+#if defined(__linux__)
+enum { CCD_NM_WORKERS = 8, CCD_NM_POLL_MS = 10 };
+
+struct ccd_nm_job {
+    char errpath[CCD_PATH];
+    struct lcp_buf out;
+    size_t cap;
+    pid_t pid;
+    int code;
+    bool started;
+};
+
+static void ccd_nm_child(char *const *argv, const int fds[2])
+{
+    close(fds[0]);
+    setpgid(0, 0);
+    lsc_reset_in_child();
+    if (dup2(fds[1], STDOUT_FILENO) < 0)
+        _exit(127);
+    if (fds[1] != STDOUT_FILENO)
+        close(fds[1]);
+    int null = open("/dev/null", O_WRONLY);
+    if (null < 0 || dup2(null, STDERR_FILENO) < 0)
+        _exit(127);
+    if (null != STDERR_FILENO)
+        close(null);
+    execvp(argv[0], argv);
+    _exit(127);
+}
+
+static int ccd_nm_start(struct ccd_nm_job *job, struct pollfd *pfd, char *const *objs,
+                        size_t n, int defined_only)
+{
+    char *argv[CCD_NM_BATCH + 8];
+    int fds[2];
+    if (ccd_errfile(job->errpath, sizeof job->errpath) != 0) {
+        job->errpath[0] = '\0';
+        return -1;
+    }
+    job->code = 127;
+    if (pipe(fds) != 0)
+        return 0;
+    ccd_nm_argv(argv, job->errpath, objs, n, defined_only);
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0) {
+        job->pid = fork();
+        if (job->pid == 0)
+            ccd_nm_child(argv, fds);
+    }
+    close(fds[1]);
+    if (job->pid <= 0) {
+        close(fds[0]);
+        return 0;
+    }
+    job->started = true;
+    setpgid(job->pid, job->pid);
+    *pfd = (struct pollfd){ .fd = fds[0], .events = POLLIN };
+    return 0;
+}
+
+static int ccd_nm_read(struct ccd_nm_job *job, struct pollfd *pfd)
+{
+    char buf[8192];
+    ssize_t rd = read(pfd->fd, buf, sizeof buf);
+    if (rd < 0)
+        return errno == EINTR ? 1 : errno == EAGAIN ? 0 : -1;
+    if (rd == 0) {
+        close(pfd->fd);
+        pfd->fd = -1;
+        return 0;
+    }
+    struct lcp_buf *out = &job->out;
+    if (out->lost == LCP_LOST_NOMEM)
+        return 1;
+    if ((size_t)rd > LCP_CAP - out->len) {
+        rd = (ssize_t)(LCP_CAP - out->len);
+        out->lost = LCP_LOST_TRUNCATED;
+    }
+    size_t len = out->len + (size_t)rd;
+    if (len + 1 > job->cap) {
+        char *data = ccd_grow(out->data, &job->cap, len + 1, 1);
+        if (!data) {
+            out->lost = LCP_LOST_NOMEM;
+            return 1;
+        }
+        out->data = data;
+    }
+    memcpy(out->data + out->len, buf, (size_t)rd);
+    out->data[len] = '\0';
+    out->len = len;
+    return 1;
+}
+
+static int ccd_nm_reap(struct ccd_nm_job *job)
+{
+    int st;
+    if (job->pid <= 0)
+        return 0;
+    pid_t rc = waitpid(job->pid, &st, WNOHANG);
+    if (rc <= 0)
+        return rc == 0 || errno == EINTR ? 1 : -1;
+    job->pid = 0;
+    job->code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    return 0;
+}
+
+static int ccd_nm_drain(struct ccd_nm_job *job, struct pollfd *pfd)
+{
+    int rc = 0;
+    while (pfd->fd >= 0 && (rc = ccd_nm_read(job, pfd)) > 0)
+        ;
+    if (pfd->fd >= 0) {
+        close(pfd->fd);
+        pfd->fd = -1;
+    }
+    return rc;
+}
+
+static int ccd_nm_wait(struct ccd_nm_job *jobs, struct pollfd *fds, size_t n)
+{
+    bool pending;
+    do {
+        lsc_unblock();
+        int rc = lsc_pending() ? 0 : poll(fds, n, CCD_NM_POLL_MS);
+        int pollerr = errno;
+        lsc_block();
+        if (lsc_pending())
+            return 1;
+        if (rc < 0 && pollerr != EINTR)
+            return -1;
+        pending = false;
+        for (size_t i = 0; i < n; i++) {
+            if (rc > 0 && fds[i].revents && ccd_nm_read(&jobs[i], &fds[i]) < 0)
+                return -1;
+            int running = ccd_nm_reap(&jobs[i]);
+            if (running < 0)
+                return -1;
+            if (running == 0 && ccd_nm_drain(&jobs[i], &fds[i]) < 0)
+                return -1;
+            pending |= running > 0;
+        }
+    } while (pending);
+    return 0;
+}
+
+static void ccd_nm_clean(struct ccd_nm_job *jobs, struct pollfd *fds, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (fds[i].fd >= 0)
+            close(fds[i].fd);
+        if (jobs[i].pid > 0)
+            kill(-jobs[i].pid, SIGKILL);
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (jobs[i].pid > 0)
+            while (waitpid(jobs[i].pid, NULL, 0) < 0 && errno == EINTR)
+                ;
+        if (jobs[i].errpath[0])
+            unlink(jobs[i].errpath);
+        lcp_buf_free(&jobs[i].out);
+    }
+}
+
+/* As with the serial runner, give a forwarded termination signal one grace
+ * period, then kill the groups so a surviving descendant cannot outlive it. */
+static void ccd_nm_interrupt(struct ccd_nm_job *jobs, size_t n, int sig)
+{
+    pid_t groups[CCD_NM_WORKERS] = {0};
+    for (size_t i = 0; i < n; i++) {
+        if (jobs[i].pid <= 0)
+            continue;
+        groups[i] = jobs[i].pid;
+        kill(-groups[i], sig);
+    }
+    for (int elapsed = 0; elapsed < CCD_GRACE_MS; elapsed += CCD_NM_POLL_MS) {
+        bool running = false;
+        for (size_t i = 0; i < n; i++)
+            running |= ccd_nm_reap(&jobs[i]) > 0;
+        if (!running)
+            break;
+        poll(NULL, 0, CCD_NM_POLL_MS);
+    }
+    for (size_t i = 0; i < n; i++)
+        if (groups[i] > 0)
+            kill(-groups[i], SIGKILL);
+}
+
+/* Drain all the pipes together, then aggregate in argument order. No output
+ * from a later job can change the first failing status or the row order. */
+static int ccd_nm_wave(char *const *objs, size_t n, int defined_only, size_t batch, int strip,
+                       struct ccd_nm *out, size_t *taken)
+{
+    struct ccd_nm_job jobs[CCD_NM_WORKERS] = {0};
+    struct pollfd fds[CCD_NM_WORKERS];
+    size_t used = 0;
+    int rc = 0;
+    *taken = 0;
+    while (*taken < n && used < CCD_NM_WORKERS && rc == 0) {
+        size_t count = ccd_nm_count(objs + *taken, n - *taken, batch);
+        fds[used].fd = -1;
+        rc = ccd_nm_start(&jobs[used], &fds[used], objs + *taken, count, defined_only);
+        used++;
+        *taken += count;
+    }
+    if (rc == 0)
+        rc = ccd_nm_wait(jobs, fds, used);
+    if (rc == 1)
+        ccd_nm_interrupt(jobs, used, lsc_pending());
+    for (size_t i = 0; rc == 0 && i < used; i++) {
+        if (!out->rc)
+            out->rc = ccd_exit(0, jobs[i].code, jobs[i].out.lost);
+        if (jobs[i].started)
+            rc = ccd_nm_take(&jobs[i].out, jobs[i].errpath, strip, out);
+    }
+    ccd_nm_clean(jobs, fds, used);
+    return rc;
+}
+#endif
+
 int ccd_run_nm(char *const *objs, size_t n, int defined_only, size_t batch, int strip, struct ccd_nm *out)
 {
     if (batch == 0 || batch > CCD_NM_BATCH)
         batch = CCD_NM_BATCH;
     for (size_t at = 0, cnt; at < n; at += cnt) {
-        size_t bytes = 0;
-        for (cnt = 0; at + cnt < n && cnt < batch && bytes < CCD_NM_BYTES; cnt++)
-            bytes += strlen(objs[at + cnt]) + 1;
-        int rc = ccd_nm_batch(objs + at, cnt, defined_only, strip, out);
+        cnt = ccd_nm_count(objs + at, n - at, batch);
+        int rc;
+#if defined(__linux__)
+        if (cnt < n - at)
+            rc = ccd_nm_wave(objs + at, n - at, defined_only, batch, strip, out, &cnt);
+        else
+#endif
+            rc = ccd_nm_batch(objs + at, cnt, defined_only, strip, out);
         if (rc != 0)
             return rc;
     }

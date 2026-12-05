@@ -33,10 +33,12 @@ int ccd_coverage_applicable(enum ccd_os os, const char *path);
  * never pick an older epoch while calling it newest. */
 int ccd_find_epoch(const char *root, char *out, size_t cap);
 
-/* One nm record, "path\0type\0name\0" in a single block. */
+/* One nm record; all fields point into the scan's owned output buffers. */
 struct ccd_nmrow { char *path, *type, *name; };
+struct ccd_nm_text;
 struct ccd_nm {
     struct ccd_nmrow *row;
+    struct ccd_nm_text *text;
     size_t n, cap;
     int rc;        /* first nonzero nm exit status, 0 when every call succeeded */
     char *err;     /* all nm stderr text, NULL when none */
@@ -103,6 +105,7 @@ int ccd_grants(const char *raw, const char *want);
  * environment; the selftest builds its own per fixture. */
 struct ccg_cfg {
     enum ccd_os os;       /* host class: target selection and coverage exclusions */
+    size_t min_objects;   /* full production floor or the explicit fixture minimum */
     int strip;            /* Mach-O underscore and $VARIANT decoration in nm names */
     int symmetry;         /* a declared class the object never uses is a violation */
     long baseline;        /* shrink-only count of declared rows with no compiled object */

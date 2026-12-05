@@ -127,15 +127,17 @@ static int ccs_cc(const struct ccs_fx *fx, const char *src, const char *obj)
 
 /* Compiles empty translation units, one with an export, and a corrupt file.
  * Mach-O empty units still carry compiler-generated local section labels. */
-static int ccs_nm_objs(const struct ccs_fx *fx, char paths[4][CCD_PATH])
+static int ccs_nm_objs(const struct ccs_fx *fx, char paths[5][CCD_PATH])
 {
-    static const char *const rel[] = { "o/empty.o", "o/fill.o", "o/empty2.o", "o/bad.o" };
-    for (int i = 0; i < 4; i++)
+    static const char *const rel[] = { "o/empty.o", "o/fill.o", "o/empty2.o", "o/bad.o", "o/ref space.o" };
+    for (size_t i = 0; i < sizeof rel / sizeof *rel; i++)
         ccs_path(fx, rel[i], paths[i]);
     return ccs_put(fx, "o/empty.c", "typedef int empty_not_on_this_platform;\n") == 0
         && ccs_put(fx, "o/fill.c", "static int g(int x) { return x + 1; }\nint filler_export(int x) { return g(x); }\n") == 0
-        && ccs_put(fx, "o/bad.o", "this is not an object file\n") == 0 && ccs_cc(fx, "o/empty.c", "o/empty.o") == 0
-        && ccs_cc(fx, "o/fill.c", "o/fill.o") == 0 && ccs_cc(fx, "o/empty.c", "o/empty2.o") == 0;
+        && ccs_put(fx, "o/ref.c", "extern int filler_export(int);\nint call(void) { return filler_export(3); }\n") == 0
+        && ccs_put(fx, "o/bad.o", "this is not an object file\n") == 0
+        && ccs_cc(fx, "o/empty.c", "o/empty.o") == 0 && ccs_cc(fx, "o/fill.c", "o/fill.o") == 0
+        && ccs_cc(fx, "o/empty.c", "o/empty2.o") == 0 && ccs_cc(fx, "o/ref.c", "o/ref space.o") == 0;
 }
 
 /* Row i of the per-object scan must match the batch scan; empty-unit marker
@@ -150,9 +152,48 @@ static int ccs_nm_row_same(const struct ccd_nm *one, const struct ccd_nm *all, s
     return (filled || marker) && ccs_row(all, i, one->row[i].path, one->row[i].type, one->row[i].name);
 }
 
+static int ccs_nm_equal(const struct ccd_nm *a, const struct ccd_nm *b)
+{
+    if (a->n != b->n || a->rc != b->rc || a->errlen != b->errlen)
+        return 0;
+    if (a->errlen && memcmp(a->err, b->err, a->errlen) != 0)
+        return 0;
+    for (size_t i = 0; i < a->n; i++)
+        if (!ccs_row(b, i, a->row[i].path, a->row[i].type, a->row[i].name))
+            return 0;
+    return 1;
+}
+
+static int ccs_nm_batches(char *const objs[], size_t n, int strip, struct ccd_nm *serial, struct ccd_nm *split)
+{
+    for (size_t i = 0; i < n; i++)
+        if (ccd_run_nm(objs + i, 1, 0, 1, strip, serial) != 0)
+            return 0;
+    return ccd_run_nm(objs, n, 0, 1, strip, split) == 0 && ccs_nm_equal(serial, split);
+}
+
+static int ccs_case_nm_batches(char p[5][CCD_PATH], int strip)
+{
+    char *objs[] = {p[0], p[1], p[4], p[2], p[3]};
+    struct ccd_nm serial = {0}, split = {0};
+    int same = ccs_nm_batches(objs, 5, strip, &serial, &split);
+    int def = 0, undef = 0;
+    for (size_t i = 0; i < split.n; i++) {
+        def |= ccs_row(&split, i, p[1], "T", "filler_export");
+        undef |= ccs_row(&split, i, p[4], "U", "filler_export");
+    }
+    int failures = ccs_say(same && def && undef,
+                           "nm: split batches retain exact ordered rows, including a spaced object path and a cross-object reference");
+    failures += ccs_say(ccd_nm_failed(&split) && split.err && strstr(split.err, p[3]),
+                        "nm: a failed batch retains the corrupt object's diagnostic");
+    ccd_nm_free(&serial);
+    ccd_nm_free(&split);
+    return failures;
+}
+
 static int ccs_case_nm(const struct ccs_fx *fx)
 {
-    char p[4][CCD_PATH];
+    char p[5][CCD_PATH];
     int ok = ccs_nm_objs(fx, p);
     char *objs[] = { p[0], p[1], p[2] }, *badv[] = { p[1], p[3] };
     const char *const rows[3] = { p[0], p[1], p[2] };
@@ -171,6 +212,7 @@ static int ccs_case_nm(const struct ccs_fx *fx)
                     "M: native empty units parse without failure; the export is a T row");
     s += ccs_say(same, "nm: one object per call yields the same rows as one batch");
     s += ccs_say(fail, "nm: a corrupt object makes the scan failed (caller reports UNPROVEN)");
+    s += ok ? ccs_case_nm_batches(p, strip) : 1;
     ccd_nm_free(&one);
     ccd_nm_free(&all);
     ccd_nm_free(&broken);

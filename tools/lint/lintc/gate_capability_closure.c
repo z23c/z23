@@ -525,10 +525,11 @@ static int ccg_objects(struct ccg_scan *s)
     if (rc != 0)
         return ccg_fatal(s, "out of memory scanning", s->epoch);
     ccg_foreign_report(s);
-    if (s->objs.n < CCG_MIN_OBJECTS) {
+    if (s->objs.n < s->cfg->min_objects) {
         ccg_say(s, "check_capability_closure: UNPROVEN " CCG_DASH " %s holds only %zu\n"
-                   "  production objects (floor %d).\n"
-                   "  A stale or partial build epoch, not a clean scan.\n", s->epoch, s->objs.n, CCG_MIN_OBJECTS);
+                   "  production objects (floor %zu).\n"
+                   "  A stale or partial build epoch, not a clean scan.\n", s->epoch, s->objs.n,
+                s->cfg->min_objects);
         return 2;
     }
     return 0;
@@ -1021,6 +1022,7 @@ void ccg_host_cfg(struct ccg_cfg *cfg)
     char base[16];
     snprintf(base, sizeof base, "%d", CCG_HOST_BASELINE);
     cfg->os = ccg_host_os();
+    cfg->min_objects = CCG_MIN_OBJECTS;
     cfg->strip = cfg->os == CCD_DARWIN;
     cfg->symmetry = strcmp(env_or("ZCL_CAP_CLOSURE_ENFORCE_SYMMETRY", cfg->os == CCD_DARWIN ? "0" : "1"), "1") == 0;
     cfg->baseline = strtol(env_or("ZCL_CAP_CLOSURE_COVERAGE_BASELINE", base), NULL, 10);
