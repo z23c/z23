@@ -3126,6 +3126,289 @@ static void observation_ancestor_churn(struct observation_fixture *fixture)
     (void)fx_remove(fixture->root, "churn.enable");
 }
 
+/* ---- replay facts capture (zcl_compile_observation_prepare_replay) ---- */
+
+static bool ar_str_eq(const char *a, const char *b)
+{
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+static bool ar_str_vec_eq(const char *const *a, const char *const *b)
+{
+    if (!a || !b)
+        return false;
+    size_t i = 0;
+    while (a[i] || b[i]) {
+        if (!ar_str_eq(a[i], b[i]))
+            return false;
+        i++;
+    }
+    return true;
+}
+
+static bool ar_ref_eq(const struct vcs_action_root_ref_v2 *a,
+                      const struct vcs_action_root_ref_v2 *b)
+{
+    return a->present == b->present &&
+        (!a->present || memcmp(a->root, b->root, 32) == 0);
+}
+
+/* Counts and pointers; compile_t0 is deliberately excluded (a replay
+ * capture names no compile start by contract, asserted separately). */
+static bool ar_request_identity_eq(const struct zcl_action_root_request *a,
+                                   const struct zcl_action_root_request *b)
+{
+    return a->argc == b->argc && a->stage_version == b->stage_version &&
+        a->abi_generation == b->abi_generation &&
+        a->virtual_count == b->virtual_count &&
+        a->system_dir_count == b->system_dir_count &&
+        a->toolchain_root_count == b->toolchain_root_count &&
+        a->producer_count == b->producer_count &&
+        a->abi_count == b->abi_count &&
+        a->require_producers == b->require_producers &&
+        a->virtual_input_token == b->virtual_input_token &&
+        a->virtual_input_path == b->virtual_input_path;
+}
+
+static bool ar_request_bound_eq(const struct zcl_action_root_request *a,
+                                const struct zcl_action_root_request *b)
+{
+    return ar_str_eq(a->root, b->root) &&
+        ar_str_eq(a->stage_kind, b->stage_kind) &&
+        ar_str_eq(a->depfile, b->depfile) &&
+        ar_str_eq(a->sysroot, b->sysroot) &&
+        memcmp(a->toolchain_root, b->toolchain_root, 32) == 0 &&
+        memcmp(a->sysroot_objects_sha3, b->sysroot_objects_sha3, 32) == 0 &&
+        ar_ref_eq(&a->harness, &b->harness) &&
+        ar_ref_eq(&a->fixtures, &b->fixtures) &&
+        ar_ref_eq(&a->policy, &b->policy);
+}
+
+static bool ar_request_vectors_eq(const struct zcl_action_root_request *a,
+                                  const struct zcl_action_root_request *b)
+{
+    if (!ar_str_vec_eq(a->child_env, b->child_env))
+        return false;
+    for (size_t i = 0; i < a->argc; i++)
+        if (!ar_str_eq(a->argv[i], b->argv[i]))
+            return false;
+    for (size_t i = 0; i < a->virtual_count; i++)
+        if (!ar_str_eq(a->virtual_from[i], b->virtual_from[i]) ||
+            !ar_str_eq(a->virtual_to[i], b->virtual_to[i]))
+            return false;
+    return true;
+}
+
+static bool ar_request_dirs_eq(const struct zcl_action_root_request *a,
+                               const struct zcl_action_root_request *b)
+{
+    for (size_t i = 0; i < a->system_dir_count; i++)
+        if (!ar_str_eq(a->system_dirs[i], b->system_dirs[i]) ||
+            !ar_str_eq(a->system_dirs_raw[i], b->system_dirs_raw[i]))
+            return false;
+    for (size_t i = 0; i < a->toolchain_root_count; i++)
+        if (!ar_str_eq(a->toolchain_roots[i], b->toolchain_roots[i]))
+            return false;
+    if (a->linker.links != b->linker.links)
+        return false;
+    if (!a->linker.links)
+        return true;
+    if (a->linker.argc != b->linker.argc)
+        return false;
+    for (size_t i = 0; i < a->linker.argc; i++)
+        if (!ar_str_eq(a->linker.argv[i], b->linker.argv[i]))
+            return false;
+    return ar_str_eq(a->linker.ld, b->linker.ld) &&
+        ar_str_eq(a->linker.collect2, b->linker.collect2);
+}
+
+/* Two requests match byte-for-byte on every action-root input. */
+static bool observation_request_matches(const struct zcl_action_root_request *a,
+                                        const struct zcl_action_root_request *b)
+{
+    return a && b && ar_request_identity_eq(a, b) &&
+        ar_request_bound_eq(a, b) && ar_request_vectors_eq(a, b) &&
+        ar_request_dirs_eq(a, b);
+}
+
+/* The pinned environment names "zcc /path/to/clang": observe the real
+ * driver, as a wrapper cannot provide driver facts. */
+static bool observation_replay_compiler(char compiler[PATH_MAX])
+{
+    const char *cc = getenv("CC");
+    const char *driver = cc ? strrchr(cc, ' ') : NULL;
+    if (driver)
+        cc = driver + 1;
+    if (cc && cc[0] == '/' && realpath(cc, compiler))
+        return true;
+    return realpath("/usr/bin/cc", compiler) != NULL;
+}
+
+static bool observation_replay_capture(struct observation_fixture *fixture,
+    const char *const *argv, size_t argc, const char *depfile,
+    struct zcl_compile_observation **out)
+{
+    struct zcl_action_root_result diagnostic = {0};
+    bool ok = zcl_compile_observation_prepare_replay(fixture->root, argv,
+        argc, depfile, out, &diagnostic);
+    if (!ok)
+        printf("  observation replay capture: %s: %s\n",
+               diagnostic.miss, diagnostic.why);
+    zcl_action_root_result_free(&diagnostic);
+    return ok;
+}
+
+/* While replay-only the request is populated (stage, compiler identity,
+ * canonical cwd, argv, env) and names no compile start. */
+static bool observation_replay_shape_ok(const struct zcl_compile_observation *o,
+    const struct observation_fixture *fixture, const char *compiler,
+    size_t argc)
+{
+    static const uint8_t empty[32];
+    const struct zcl_action_root_request *r = zcl_compile_observation_request(o);
+    return r && r->argc == argc && r->stage_version == 1 &&
+        strcmp(r->stage_kind, "c23.compile.observed") == 0 &&
+        ar_str_eq(r->argv[0], compiler) && ar_str_eq(r->root, fixture->root) &&
+        r->child_env && r->child_env[0] &&
+        memcmp(r->toolchain_root, empty, 32) != 0 &&
+        !r->compile_t0.set &&
+        zcl_compile_observation_cwd(o) == r->root &&
+        zcl_compile_observation_argv(o) == r->argv &&
+        zcl_compile_observation_env(o) == r->child_env;
+}
+
+static bool observation_replay_finish_refused(struct zcl_compile_observation *o)
+{
+    struct zcl_action_root_result refusal = {0};
+    bool refused = !zcl_compile_observation_finish(o, true, &refusal) &&
+        strcmp(refusal.miss, "replay_only") == 0;
+    zcl_action_root_result_free(&refusal);
+    return refused;
+}
+
+static bool observation_replay_compile_real(struct observation_fixture *fixture,
+    const char *const *argv, size_t argc, const char *depfile,
+    struct zcl_compile_observation **observed,
+    struct zcl_action_root_result *compiled)
+{
+    struct zcl_action_root_result diagnostic = {0};
+    bool ok = zcl_compile_observation_begin(fixture->root, argv, argc, depfile,
+                                            observed, &diagnostic) &&
+        observation_compile(*observed) &&
+        zcl_compile_observation_finish(*observed, true, compiled);
+    if (!ok && (diagnostic.miss[0] || compiled->miss[0]))
+        printf("  observation replay real compile: %s: %s / %s: %s\n",
+               diagnostic.miss, diagnostic.why, compiled->miss, compiled->why);
+    zcl_action_root_result_free(&diagnostic);
+    return ok;
+}
+
+static bool observation_replay_requests_match(
+    const struct zcl_compile_observation *replay,
+    const struct zcl_compile_observation *observed)
+{
+    return observation_request_matches(
+        zcl_compile_observation_request(replay),
+        zcl_compile_observation_request(observed));
+}
+
+static bool observation_replay_rederives(const struct zcl_compile_observation *o,
+    const struct zcl_action_root_result *compiled)
+{
+    struct zcl_action_root_result replayed = {0};
+    bool ok = zcl_action_root_derive(zcl_compile_observation_request(o),
+                                     &replayed) &&
+        compiled && memcmp(replayed.root, compiled->root, 32) == 0;
+    zcl_action_root_result_free(&replayed);
+    return ok;
+}
+
+static bool observation_replay_late_refused(struct observation_fixture *fixture,
+    const char *const *argv, size_t argc, const char *depfile)
+{
+    struct zcl_compile_observation *late = NULL;
+    bool refused = observation_replay_capture(fixture, argv, argc, depfile,
+                                              &late) &&
+        observation_replay_finish_refused(late);
+    zcl_compile_observation_close(late);
+    return refused;
+}
+
+static void observation_replay_facts(struct observation_fixture *fixture)
+{
+    char compiler[PATH_MAX];
+    if (!observation_replay_compiler(compiler)) {
+        AR_CHECK("observation replay compiler resolved", false);
+        return;
+    }
+    /* A real -c -MD -MP -MF ... -MT ... -o ... invocation, captured before
+     * any compile has run. */
+    const char *argv[17] = {
+        compiler, "-std=c23", "-O2", "-DTEXT=\"hello space\"", "-I", "inc",
+        "-MD", "-MP", "-c", "unit.c", "-o", "replay.o", "-MF", "replay.d",
+        "-MT", "replay.o", NULL
+    };
+    const char *quoted[17] = {
+        compiler, "-std=c23", "-O2", "-DTEXT=\"hello space\"", "-I", "inc",
+        "-MD", "-MP", "-c", "unit.c", "-o", "replay.o", "-MF", "replay.d",
+        "-MQ", "replay.o", NULL
+    };
+    size_t argc = sizeof(argv) / sizeof(argv[0]) - 1;
+    struct zcl_compile_observation *replay = NULL, *observed = NULL;
+    struct zcl_action_root_result compiled = {0};
+    bool captured = observation_replay_capture(fixture, argv, argc, argv[13],
+                                               &replay);
+    AR_CHECK("observation replay facts captured before any compile",
+        captured && observation_replay_shape_ok(replay, fixture, compiler, argc));
+    AR_CHECK("observation replay facts refuse finish before any compile",
+        observation_replay_finish_refused(replay));
+    AR_CHECK("observation replay facts admit an -MQ target",
+        observation_replay_late_refused(fixture, quoted, argc, argv[13]));
+    bool real = observation_replay_compile_real(fixture, argv, argc, argv[13],
+                                                &observed, &compiled);
+    AR_CHECK("observation replay request matches a real compile request",
+        real && observation_replay_requests_match(replay, observed));
+    AR_CHECK("observation replay request re-derives the compile action root",
+        observation_replay_rederives(replay, &compiled));
+    /* Even a genuinely fresh depfile from the real compile must not let a
+     * replay-only capture certify one. */
+    AR_CHECK("observation replay facts refuse finish after a real compile",
+        observation_replay_late_refused(fixture, argv, argc, argv[13]));
+    zcl_compile_observation_close(observed);
+    zcl_compile_observation_close(replay);
+    zcl_action_root_result_free(&compiled);
+    (void)fx_remove(fixture->root, "replay.o");
+    (void)fx_remove(fixture->root, "replay.d");
+}
+
+static void observation_replay_refusals(struct observation_fixture *fixture)
+{
+    char compiler[PATH_MAX];
+    if (!observation_replay_compiler(compiler))
+        return;
+    const char *missing_c[9] = { compiler, "-std=c23", "-MD", "unit.c",
+        "-o", "x.o", "-MF", "x.d", NULL };
+    const char *bad_target[11] = { compiler, "-c", "unit.c", "-o", "x.o",
+        "-MD", "-MF", "x.d", "-MT", "bad$target", NULL };
+    struct zcl_compile_observation *refused = NULL;
+    struct zcl_action_root_result diagnostic = {0};
+    AR_CHECK("observation replay facts refuse argv without -c",
+        !zcl_compile_observation_prepare_replay(fixture->root, missing_c, 8,
+            "x.d", &refused, &diagnostic) && !refused);
+    AR_CHECK("observation replay facts refuse malformed -MT",
+        !zcl_compile_observation_prepare_replay(fixture->root, bad_target, 10,
+            "x.d", &refused, &diagnostic) && !refused);
+    AR_CHECK("observation replay facts refuse a noncanonical cwd",
+        !zcl_compile_observation_prepare_replay("/nonexistent-replay-cwd",
+            missing_c, 8, "x.d", &refused, &diagnostic) && !refused);
+    AR_CHECK("observation replay facts refuse incomplete requests",
+        !zcl_compile_observation_prepare_replay(fixture->root, NULL, 0, NULL,
+            &refused, &diagnostic) && !refused &&
+        strcmp(diagnostic.miss, "request_incomplete") == 0);
+    zcl_compile_observation_close(refused);
+    zcl_action_root_result_free(&diagnostic);
+}
+
 static void observation_refusals(struct observation_fixture *fixture)
 {
     const char *refused[] = { "-MMD", "-shared", "-Wl,-z,now",
@@ -3490,6 +3773,8 @@ static void test_compile_observation(void)
     observation_driver_refusals(&fixture);
     observation_driver_chain(&fixture);
     observation_ancestor_churn(&fixture);
+    observation_replay_facts(&fixture);
+    observation_replay_refusals(&fixture);
     test_rm_rf_recursive(fixture.root);
 }
 #endif

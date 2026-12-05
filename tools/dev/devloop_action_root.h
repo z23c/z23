@@ -277,6 +277,19 @@ bool zcl_compile_observation_begin(
     const char *root, const char *const *argv, size_t argc, const char *depfile,
     struct zcl_compile_observation **out,
     struct zcl_action_root_result *diagnostic);
+/* Replay facts capture: begin's exact capture (argument grammar, driver
+ * facts, child environment, request assembly) with no compile behind it.
+ * Neither the object nor the depfile needs to exist yet. The observation is
+ * marked replay-only: it names no compile start (compile_t0 stays unset),
+ * and zcl_compile_observation_finish refuses it with miss "replay_only",
+ * so no warm-store harvest can ever mistake it for a completed compile
+ * observation. While replay-only, the populated request is reachable
+ * through zcl_compile_observation_request; cwd/argv/env accessors and
+ * close work as for begin. */
+bool zcl_compile_observation_prepare_replay(
+    const char *root, const char *const *argv, size_t argc, const char *depfile,
+    struct zcl_compile_observation **out,
+    struct zcl_action_root_result *diagnostic);
 const char *zcl_compile_observation_cwd(const struct zcl_compile_observation *o);
 const char *const *zcl_compile_observation_argv(const struct zcl_compile_observation *o);
 const char *const *zcl_compile_observation_env(const struct zcl_compile_observation *o);

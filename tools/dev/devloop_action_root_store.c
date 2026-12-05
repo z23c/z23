@@ -2726,7 +2726,7 @@ struct zcl_compile_observation {
     const char *outputs[2];
     const char *virtual_from[2], *tokens[2], *target;
     struct stat previous_dep;
-    bool had_dep, finished, accepted;
+    bool had_dep, finished, accepted, replay_only;
     uint8_t identity[32];
 };
 
@@ -3068,6 +3068,43 @@ bool zcl_compile_observation_begin(const char *source_root,
         argv, argc, depfile, out, diagnostic);
 }
 
+/* Begin's capture with no compile behind it: the same argument grammar,
+ * driver facts, child environment and request, marked replay-only so
+ * finish (and every harvest behind it) fails closed on it. No T0 is
+ * taken: compile_t0 stays unset, which the warm-store seal also requires
+ * before an observation can certify a compile. */
+bool zcl_compile_observation_prepare_replay(const char *root,
+    const char *const *argv, size_t argc,
+    const char *depfile, struct zcl_compile_observation **out,
+    struct zcl_action_root_result *diagnostic)
+{
+    if (out)
+        *out = NULL;
+    if (diagnostic)
+        memset(diagnostic, 0, sizeof(*diagnostic));
+    if (!diagnostic)
+        return false;
+    if (!out || !aco_request_complete(root, argv, argc, depfile))
+        return aco_miss(diagnostic, "request_incomplete", "missing compile inputs");
+    struct zcl_compile_observation *o = zcl_calloc(1, sizeof(*o), "replay observation");
+    if (!o)
+        return aco_miss(diagnostic, "out_of_memory", "compile observation");
+    struct ars_miss miss = {0};
+    if (!aco_capture_before(o, root, root, argv, argc, depfile, &miss)) {
+        free(o);
+        return aco_miss(diagnostic, miss.code[0] ? miss.code : "argv_unrecognised",
+                        miss.why[0] ? miss.why : "unsupported compile or output path");
+    }
+    o->replay_only = true;
+    aco_request(o);
+    if (!ars_harness_capture(&o->hook, &miss) || !o->hook.req.harness.present) {
+        zcl_compile_observation_close(o);
+        return aco_miss(diagnostic, "harness_image_unavailable", "observer image unavailable");
+    }
+    *out = o;
+    return true;
+}
+
 static bool aco_outputs_bound(const struct zcl_compile_observation *o)
 {
     char resolved[PATH_MAX];
@@ -3128,6 +3165,24 @@ static bool aco_dep_verified(const struct zcl_compile_observation *o,
     return true;
 }
 
+/* The driver and every backend program it would run must still resolve to
+ * the same file they resolved to when the compile started. */
+static bool aco_exec_stable(const struct zcl_compile_observation *o)
+{
+#if defined(_WIN32)
+    (void)o;
+    return true;
+#else
+    const struct zcl_action_root_t0 *t0 = &o->hook.req.compile_t0;
+    if (!ars_exec_path_stable(o->argv[0], t0, NULL))
+        return false;
+    for (size_t i = 0; i < o->hook.driver.backend_n; i++)
+        if (!ars_exec_path_stable(o->hook.driver.backend[i], t0, NULL))
+            return false;
+    return true;
+#endif
+}
+
 bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
     bool compile_succeeded, struct zcl_action_root_result *result)
 {
@@ -3136,6 +3191,11 @@ bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
     if (!o || o->finished)
         return aco_miss(result, "observation_consumed", "finish is single-use");
     o->finished = true;
+    /* A replay-only capture proves no compile: it must never certify one,
+     * whatever the caller reports and whatever depfile state exists. */
+    if (o->replay_only)
+        return aco_miss(result, "replay_only",
+                        "replay facts capture is not a completed compile");
     if (!compile_succeeded)
         return aco_miss(result, "closure_unobserved", "compile did not succeed");
     if (!aco_dep_verified(o, result))
@@ -3148,14 +3208,7 @@ bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
     bool same = ars_harness_finish(&o->hook, &miss) &&
         ars_driver_fresh(&o->hook.driver) &&
         aco_facts(o, current, identity, &miss) &&
-        memcmp(identity, o->identity, 32) == 0;
-#if !defined(_WIN32)
-    if (same)
-        same = ars_exec_path_stable(o->argv[0], &o->hook.req.compile_t0, NULL);
-    for (size_t i = 0; same && i < o->hook.driver.backend_n; i++)
-        same = ars_exec_path_stable(o->hook.driver.backend[i],
-                                    &o->hook.req.compile_t0, NULL);
-#endif
+        memcmp(identity, o->identity, 32) == 0 && aco_exec_stable(o);
     free(current);
     if (!same)
         return aco_miss(result, "toolchain_changed", "driver/capsule changed during compile");
@@ -3171,7 +3224,7 @@ const char *const *zcl_compile_observation_env(const struct zcl_compile_observat
 { return o ? o->hook.env.v : NULL; }
 const struct zcl_action_root_request *zcl_compile_observation_request(
     const struct zcl_compile_observation *o)
-{ return o && o->accepted ? &o->hook.req : NULL; }
+{ return o && (o->accepted || o->replay_only) ? &o->hook.req : NULL; }
 void zcl_compile_observation_close(struct zcl_compile_observation *o)
 {
     if (o && o->hook.harness_image)
