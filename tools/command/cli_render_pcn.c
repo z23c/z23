@@ -15,6 +15,7 @@
 
 #define PCN_ROWS_MAX 16u
 #define PCN_VITALS_COLS 8u
+#define PCN_SPARE_COL 2u
 #define PCN_CELL_CAP 96u
 
 struct pcn_buf {
@@ -102,6 +103,8 @@ static void pcn_int_text(char *out, size_t cap, const struct json_value *obj,
         (void)snprintf(out, cap, "-");
 }
 
+/* Magnitude goes through uint64_t. Negating INT64_MIN as int64_t is
+ * undefined, and (uint64_t)0 - (uint64_t)value is defined for it. */
 static void pcn_centi(char *out, size_t cap, int64_t value)
 {
     uint64_t magnitude = value < 0 ? (uint64_t)0 - (uint64_t)value
@@ -109,6 +112,17 @@ static void pcn_centi(char *out, size_t cap, int64_t value)
     (void)snprintf(out, cap, "%s%llu.%02llu", value < 0 ? "-" : "",
                    (unsigned long long)(magnitude / 100),
                    (unsigned long long)(magnitude % 100));
+}
+
+/* spare_cores_centi is cpus minus load1. A negative value is overload. */
+static void pcn_spare_cell(char *out, size_t cap, int64_t spare)
+{
+    char number[48];
+    pcn_centi(number, sizeof(number), spare);
+    if (spare < 0)
+        (void)snprintf(out, cap, "busy(%s)", number);
+    else
+        (void)snprintf(out, cap, "%s", number);
 }
 
 static void pcn_status(char *out, size_t cap, const struct json_value *row)
@@ -183,7 +197,7 @@ static void pcn_vitals_row(char cells[PCN_VITALS_COLS][PCN_CELL_CAP],
         (void)snprintf(cells[0], PCN_CELL_CAP, "?");
     pcn_status(cells[1], PCN_CELL_CAP, row);
     if (pcn_int(row, "spare_cores_centi", &spare))
-        pcn_centi(cells[2], PCN_CELL_CAP, spare);
+        pcn_spare_cell(cells[2], PCN_CELL_CAP, spare);
     else
         (void)snprintf(cells[2], PCN_CELL_CAP, "-");
     if (!pcn_int(row, "mem_avail_mib", &memory))
@@ -214,7 +228,7 @@ static size_t pcn_table_width(const size_t *widths, size_t cols)
     return total;
 }
 
-static void pcn_fit_widths(size_t *widths, size_t cols, size_t terminal)
+static void pcn_fit_open(size_t *widths, size_t cols, size_t terminal)
 {
     while (pcn_table_width(widths, cols) > terminal) {
         size_t widest = 0;
@@ -222,6 +236,31 @@ static void pcn_fit_widths(size_t *widths, size_t cols, size_t terminal)
             if (widths[c] > widths[widest])
                 widest = c;
         if (widths[widest] <= 1)
+            break;
+        --widths[widest];
+    }
+}
+
+/* Hold the spare column until every other column is one character wide,
+ * so SPARE and busy(-N.NN) stay readable at 40 and 80 columns. */
+static void pcn_fit_widths(size_t *widths, size_t cols, size_t terminal,
+                           size_t protect)
+{
+    if (protect >= cols) {
+        pcn_fit_open(widths, cols, terminal);
+        return;
+    }
+    while (pcn_table_width(widths, cols) > terminal) {
+        size_t widest = cols;
+        for (size_t c = 0; c < cols; ++c) {
+            if (c == protect || widths[c] <= 1u)
+                continue;
+            if (widest == cols || widths[c] > widths[widest])
+                widest = c;
+        }
+        if (widest >= cols && widths[protect] > 1u)
+            widest = protect;
+        if (widest >= cols || widths[widest] <= 1u)
             break;
         --widths[widest];
     }
@@ -247,7 +286,7 @@ static void pcn_cell(struct pcn_buf *b, const char *text, size_t width,
 static void pcn_table(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                       size_t cols, const char *const *headers,
                       char cells[PCN_ROWS_MAX][PCN_VITALS_COLS][PCN_CELL_CAP],
-                      size_t rows)
+                      size_t rows, size_t protect)
 {
     size_t widths[PCN_VITALS_COLS] = {0};
     for (size_t c = 0; c < cols; ++c) {
@@ -256,7 +295,7 @@ static void pcn_table(struct pcn_buf *b, const struct zcl_cli_render_env *env,
             if (strlen(cells[r][c]) > widths[c])
                 widths[c] = strlen(cells[r][c]);
     }
-    pcn_fit_widths(widths, cols, (size_t)env->width);
+    pcn_fit_widths(widths, cols, (size_t)env->width, protect);
     pcn_puts(b, "  ");
     for (size_t c = 0; c < cols; ++c)
         pcn_cell(b, headers[c], widths[c], c + 1 == cols);
@@ -313,11 +352,66 @@ static void pcn_vitals_gpu_summary(struct pcn_buf *b, size_t width,
         pcn_linef(b, width, "gpus: none available");
 }
 
+static bool pcn_line_is_next(const char *text)
+{
+    return text && strncmp(text, "next:", 5) == 0;
+}
+
+static bool pcn_has_next_line(const char *text)
+{
+    if (pcn_line_is_next(text))
+        return true;
+    while (text && (text = strchr(text, '\n')) != NULL) {
+        ++text;
+        if (pcn_line_is_next(text))
+            return true;
+    }
+    return false;
+}
+
+static const char pcn_roster_hint[] =
+    "next: z23 fleet vitals table --machines=roster";
+static const char pcn_roster_hint_head[] = "next: z23 fleet vitals table";
+static const char pcn_roster_hint_tail[] = "  --machines=roster";
+
+/* One machine and no next-line yet: name the roster command. The one-line
+ * form is 46 columns. A narrower terminal gets the flag on its own indented
+ * line. A terminal too narrow for either piece gets no hint, so a clipped
+ * half-command is never printed. */
+static void pcn_vitals_roster_hint(struct pcn_buf *b, size_t width, size_t rows)
+{
+    if (rows != 1u || pcn_has_next_line(b->p))
+        return;
+    if (width >= sizeof(pcn_roster_hint) - 1u) {
+        pcn_linef(b, width, "%s", pcn_roster_hint);
+        return;
+    }
+    if (width >= sizeof(pcn_roster_hint_head) - 1u &&
+        width >= sizeof(pcn_roster_hint_tail) - 1u) {
+        pcn_linef(b, width, "%s", pcn_roster_hint_head);
+        pcn_linef(b, width, "%s", pcn_roster_hint_tail);
+    }
+}
+
+/* A payload that already carries next text is printed first. The roster
+ * hint then sees that line and stays silent. */
+static void pcn_vitals_payload_next(struct pcn_buf *b, size_t width,
+                                    const struct json_value *data)
+{
+    const char *next = pcn_str(data, "next");
+    char clean[512];
+    if (!next || !next[0])
+        return;
+    pcn_clean(clean, sizeof(clean), next);
+    if (clean[0])
+        pcn_wrapped(b, "next: ", clean, width);
+}
+
 static void pcn_vitals(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                        const struct json_value *data)
 {
     static const char *const headers[PCN_VITALS_COLS] = {
-        "MACHINE", "STATUS/LINK", "CPU", "RAM_MIB", "GPU", "RUN/Q", "RTT_MS", "DETAIL"
+        "MACHINE", "STATUS/LINK", "SPARE", "RAM_MIB", "GPU", "RUN/Q", "RTT_MS", "DETAIL"
     };
     const struct json_value *rows = json_get(data, "rows");
     size_t total = rows && rows->type == JSON_ARR ? rows->num_children : 0;
@@ -335,7 +429,7 @@ static void pcn_vitals(struct pcn_buf *b, const struct zcl_cli_render_env *env,
     }
     pcn_linef(b, (size_t)env->width, "Z23 Personal Compute Network machines");
     pcn_puts(b, "\n");
-    pcn_table(b, env, PCN_VITALS_COLS, headers, cells, shown);
+    pcn_table(b, env, PCN_VITALS_COLS, headers, cells, shown, PCN_SPARE_COL);
     if (total > shown)
         pcn_linef(b, (size_t)env->width, "... (%zu more, use --json for all)",
                   total - shown);
@@ -345,6 +439,8 @@ static void pcn_vitals(struct pcn_buf *b, const struct zcl_cli_render_env *env,
     const char *note = pcn_str(data, "note");
     if (note && note[0])
         pcn_wrapped(b, "note: ", note, (size_t)env->width);
+    pcn_vitals_payload_next(b, (size_t)env->width, data);
+    pcn_vitals_roster_hint(b, (size_t)env->width, total);
 }
 
 static void pcn_link_rtt(char *out, size_t cap, const struct json_value *data)
@@ -508,8 +604,9 @@ static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
     pcn_place_advice(b, (size_t)env->width, data);
     pcn_puts(b, "\n");
     pcn_place_fill(cells, ranking, shown, has_arch);
-    pcn_table(b, env, has_arch ? 5 : 4, has_arch ? headers5 : headers4,
-              cells, shown);
+    size_t place_cols = has_arch ? 5u : 4u;
+    pcn_table(b, env, place_cols, has_arch ? headers5 : headers4,
+              cells, shown, place_cols);
     if (total > shown)
         pcn_linef(b, (size_t)env->width, "... (%zu more, use --json for all)",
                   total - shown);

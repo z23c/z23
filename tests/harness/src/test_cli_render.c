@@ -2613,6 +2613,219 @@ static int test_pcn_vitals_render(void)
     return failures;
 }
 
+static int test_pcn_vitals_spare_header(void)
+{
+    int failures = 0;
+    TEST("PCN vitals table labels spare cores at 40 and 80 columns") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":["
+            "{\"label\":\"a\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":1250,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"b\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":0,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"c\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-5599,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"d\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-1,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0}]}}";
+        const char *extreme =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":["
+            "{\"label\":\"a\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":1250,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"b\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":0,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"c\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-5599,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"d\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-1,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"e\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-9223372036854775808,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0}]}}";
+        const int widths[] = {80, 40};
+        char out[8192];
+        char cells[256];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            struct zcl_cli_render_env e = cr_env(widths[i], false);
+            ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table",
+                                      &e, out, sizeof(out)) > 0);
+            ASSERT(strstr(out, "SPARE") != NULL);
+            ASSERT(strstr(out, "CPU") == NULL);
+            /* +1250, 0, -5599 and -1 stay exact at both widths. */
+            ASSERT(strstr(out, "12.50") != NULL);
+            ASSERT(strstr(out, "0.00") != NULL);
+            ASSERT(strstr(out, "busy(0.00)") == NULL);
+            ASSERT(strstr(out, "busy(12.50)") == NULL);
+            ASSERT(strstr(out, "busy(-55.99)") != NULL);
+            ASSERT(strstr(out, "busy(-0.01)") != NULL);
+            ASSERT(strstr(out, "next:") == NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
+            if (widths[i] >= 80) {
+                cr_collapse_cells(cells, sizeof(cells), strstr(out, "MACHINE"));
+                ASSERT(strcmp(cells,
+                              "MACHINE STATUS/LINK SPARE RAM_MIB GPU RUN/Q "
+                              "RTT_MS DETAIL") == 0);
+            }
+            /* INT64_MIN is exact at 80. At 40 the cell is clipped inside
+             * the column; the render must still be ASCII and in width. */
+            ASSERT(zcl_cli_render_doc(extreme, strlen(extreme),
+                                      "fleet.vitals.table", &e, out,
+                                      sizeof(out)) > 0);
+            ASSERT(strstr(out, "12.50") != NULL);
+            ASSERT(strstr(out, "0.00") != NULL);
+            ASSERT(strstr(out, "busy(-55.99)") != NULL);
+            ASSERT(strstr(out, "busy(-0.01)") != NULL);
+            ASSERT(strstr(out, "next:") == NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
+            if (widths[i] >= 80)
+                ASSERT(strstr(out, "busy(-92233720368547758.08)") != NULL);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int cr_count_substr(const char *hay, const char *needle);
+
+static int test_pcn_vitals_roster_hint(void)
+{
+    int failures = 0;
+    TEST("PCN vitals table hints at the roster only for one machine") {
+        const char *busy =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[{\"label\":\"local\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-5599,\"mem_avail_mib\":4096,"
+            "\"jobs_running\":1,\"jobs_queued\":2,\"rtt_ms\":0}]}}";
+        const char *idle =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[{\"label\":\"local\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":1250,\"mem_avail_mib\":4096,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0}]}}";
+        const char *zero =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[{\"label\":\"local\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":0,\"mem_avail_mib\":4096,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0}]}}";
+        const char *two =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":["
+            "{\"label\":\"a\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":1250,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":0},"
+            "{\"label\":\"b\",\"source\":\"live\",\"reachable\":true,"
+            "\"transport\":\"ssh_tunnel\",\"link_health\":\"fast\","
+            "\"spare_cores_centi\":-5599,\"mem_avail_mib\":1,"
+            "\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":4}]}}";
+        const char *none =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[]}}";
+        const char *hint = "next: z23 fleet vitals table --machines=roster\n";
+        const char *hint_head = "next: z23 fleet vitals table\n";
+        const char *hint_tail = "  --machines=roster\n";
+        const char *preset =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"next\":\"keep the measured box\","
+            "\"rows\":[{\"label\":\"local\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\","
+            "\"spare_cores_centi\":-5599,\"mem_avail_mib\":4096,"
+            "\"jobs_running\":1,\"jobs_queued\":2,\"rtt_ms\":0}]}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(busy, strlen(busy), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "SPARE") != NULL);
+        ASSERT(strstr(out, "CPU") == NULL);
+        ASSERT(strstr(out, "busy(-55.99)") != NULL);
+        ASSERT(cr_count_substr(out, hint) == 1);
+        ASSERT(cr_count_substr(out, "next:") == 1);
+        ASSERT(strstr(out, hint_tail) == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(busy, strlen(busy), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "SPARE") != NULL);
+        ASSERT(strstr(out, "busy(-55.99)") != NULL);
+        ASSERT(strstr(out, hint) == NULL);
+        ASSERT(cr_count_substr(out, hint_head) == 1);
+        ASSERT(cr_count_substr(out, hint_tail) == 1);
+        ASSERT(cr_count_substr(out, "--machines=roster") == 1);
+        ASSERT(strstr(out, "next: z23 fleet vitals table --") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        e = cr_env(80, false);
+        ASSERT(zcl_cli_render_doc(idle, strlen(idle), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "12.50") != NULL);
+        ASSERT(strstr(out, "busy(") == NULL);
+        ASSERT(cr_count_substr(out, hint) == 1);
+        ASSERT(zcl_cli_render_doc(zero, strlen(zero), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "0.00") != NULL);
+        ASSERT(strstr(out, "busy(") == NULL);
+        ASSERT(cr_count_substr(out, hint) == 1);
+        ASSERT(zcl_cli_render_doc(preset, strlen(preset), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "next: keep the measured box\n") != NULL);
+        ASSERT(cr_count_substr(out, "next:") == 1);
+        ASSERT(strstr(out, "--machines=roster") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(preset, strlen(preset), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "next: keep the measured box\n") != NULL);
+        ASSERT(cr_count_substr(out, "next:") == 1);
+        ASSERT(strstr(out, "--machines=roster") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        e = cr_env(80, false);
+        ASSERT(zcl_cli_render_doc(two, strlen(two), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "12.50") != NULL);
+        ASSERT(strstr(out, "busy(-55.99)") != NULL);
+        ASSERT(strstr(out, "next:") == NULL);
+        ASSERT(zcl_cli_render_doc(none, strlen(none), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "SPARE") != NULL);
+        ASSERT(strstr(out, "next:") == NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 80));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_pcn_vitals_gpu_summary(void)
 {
     int failures = 0;
@@ -3341,6 +3554,8 @@ int test_cli_render(void)
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
     failures += test_pcn_vitals_render();
+    failures += test_pcn_vitals_spare_header();
+    failures += test_pcn_vitals_roster_hint();
     failures += test_pcn_vitals_gpu_summary();
     failures += test_pcn_gpu_unavailable();
     failures += test_pcn_link_render();
