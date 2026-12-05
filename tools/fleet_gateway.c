@@ -61,9 +61,15 @@
  * TOOL SURFACE (frozen with the verbs). initialize / notifications /
  * tools.list / tools.call for steer_brief, steer_send, steer_evidence,
  * steer_deliver, wiki_find, wiki_read, wiki_write, steer_mailbox,
- * fleet_vitals and apps_catalog. The catalog reads require brief scope;
- * wiki reads require evidence scope; PUBLIC node-signed wiki publication
- * requires wiki-write.
+ * fleet_vitals, apps_catalog, fleet_place and fleet_link_route. The
+ * catalog, placement and transport-route reads require brief scope; the
+ * last two exec read-only leaves outside fleet steer, so the GATEWAY
+ * itself asks the node to admit the caller's credential (the node's own
+ * brief-scope check through fleet.steer.vitals) before the leaf is
+ * forked, and builds the leaf input itself: operation is hard-coded to
+ * place, execution keys and value types are refused before any fork,
+ * and the grant never travels to a leaf that takes none. Wiki reads
+ * require evidence scope; PUBLIC node-signed wiki publication requires wiki-write.
  * Stateless: no session ids. One JSON-RPC request per POST; parse,
  * invalid-request, method-not-found and invalid-params errors are typed.
  * GET /healthz answers readiness. Everything else is 404; GET on /steer
@@ -624,7 +630,6 @@ static void gw_parse_header(struct gw_http *h, const char *line)
     h->content_length = (size_t)n;
 }
 
-
 /* Authorization value: Bearer scheme only; the token rides h->auth. */
 
 /* ── buffered request reader ────────────────────────────────────────────
@@ -828,8 +833,10 @@ static void gw_node_feed(int fd, const char *json, size_t n)
     close(fd);
 }
 
-/* Run: <node> fleet steer <verb> --input=-, with the JSON input written to
- * the child's STDIN.
+/* Run: <node> <words...> --input=-, with the JSON input written to the
+ * child's STDIN. The steer verbs ride "fleet steer <verb>"; the two
+ * read-only leaves outside fleet steer ride their own CLI paths. The
+ * words are compile-time constants, so argv cannot overflow.
  *
  * WHY NOT argv. The input carries the caller's bearer grant, and an argv
  * string is world-readable for the life of the process: /proc/<pid>/cmdline
@@ -843,8 +850,11 @@ static void gw_node_feed(int fd, const char *json, size_t n)
  * grown as it arrives rather than reserved up front. The child consumes its
  * whole stdin before it writes an answer, so feeding then reading cannot
  * deadlock on a full pipe. */
-static struct gw_node_out gw_node_exec(const char *node, const char *verb,
-                                       const char *input_json)
+enum { GW_NODE_ARGV_MAX = 8 };
+
+static struct gw_node_out gw_node_exec_words(const char *node,
+                                             const char *const *words,
+                                             const char *input_json)
 {
     struct gw_node_out out;
     struct gw_buf reply;
@@ -872,10 +882,13 @@ static struct gw_node_out gw_node_exec(const char *node, const char *verb,
         return out;
     }
     if (pid == 0) {
-        char *const argv[] = {
-            (char *)node, (char *)"fleet", (char *)"steer", (char *)verb,
-            (char *)GW_ARG_PREFIX "-", NULL
-        };
+        char *argv[GW_NODE_ARGV_MAX];
+        size_t w = 0;
+        argv[w++] = (char *)node;
+        for (size_t i = 0; words[i] != NULL; i++)
+            argv[w++] = (char *)words[i];
+        argv[w++] = (char *)GW_ARG_PREFIX "-";
+        argv[w] = NULL;
         dup2(fds[1], STDOUT_FILENO);
         dup2(in[0], STDIN_FILENO);
         close(fds[0]);
@@ -900,6 +913,14 @@ static struct gw_node_out gw_node_exec(const char *node, const char *verb,
     out.text = reply.p;
     out.len = reply.len;
     return out;
+}
+
+/* The steer adapter route every steer verb rides: fleet steer <verb>. */
+static struct gw_node_out gw_node_exec(const char *node, const char *verb,
+                                       const char *input_json)
+{
+    const char *const steer[] = {"fleet", "steer", verb, NULL};
+    return gw_node_exec_words(node, steer, input_json);
 }
 
 /* The same call for a small gateway-built input (the OAuth mint). */
@@ -930,6 +951,24 @@ struct gw_tool {
     const char *desc;
     const char *schema;
 };
+
+/* The two read-only leaves that are not steer verbs: the node CLI words
+ * each execs, keyed by tool name. NULL for every other tool means the
+ * fleet steer <verb> route. Their rows never forward caller bytes;
+ * gw_readonly_leaf_call builds the input from the allowed keys only. */
+static const char *const gw_place_words[] = {"dev", "fleet", "job", NULL};
+static const char *const gw_route_words[] = {"fleet", "link", "route", NULL};
+
+static const char *const *gw_tool_path(const struct gw_tool *t)
+{
+    if (!t)
+        return NULL;
+    if (strcmp(t->name, "fleet_place") == 0)
+        return gw_place_words;
+    if (strcmp(t->name, "fleet_link_route") == 0)
+        return gw_route_words;
+    return NULL;
+}
 
 static const struct gw_tool gw_tools[] = {
     {"steer_brief", "brief", "Observe fleet",
@@ -972,6 +1011,12 @@ static const struct gw_tool gw_tools[] = {
     {"apps_catalog", "apps-catalog", "List app catalog",
      "List the node's kept and installed app offers through the strictly read-only app.get handler. Requires brief scope. Optional datadir selects an absolute profile path. Selection, receive, install, confirmation and execution keys are refused. The read never sweeps orphans, fetches, copies or runs an app.",
      "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"datadir\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4399,\"description\":\"Optional absolute profile path.\"}}}"},
+    {"fleet_place", "place", "Rank PCN placement",
+     "Rank Z23 Personal Compute Network placement candidates and name the machine expected to finish soonest, through the strictly read-only dev.fleet.job place read. Requires brief scope. operation is hard-coded to place by this gateway: operation, peer, peer_binary, cwd, expected_head, task, group, job_id, timeout_s and no_cache are refused before the node is forked. candidates (required) is a JSON array, or JSON text holding one (text that parses to anything else is refused before the fork), of 1..16 machine rows shaped like fleet.vitals.table rows: peer or label, reachable, spare_cores_centi on a reachable routed row, plus optional jobs_running, jobs_queued, mem_avail_mib, rtt_ms, no_route and arch; malformed rows are refused wholesale as INVALID_CANDIDATES. Optional required_arch keeps only rows whose arch matches. The reply ranks every candidate best-first with its integer score or exact exclude_reason, and selected is null with advice when nothing is eligible. The credential is admitted by the node's own brief-scope check first, so a narrow, expired or revoked grant is refused with the node's typed reason; the leaf input carries no grant. Arguments travel as structured JSON over stdin, never through a shell. This read starts nothing and writes no state.",
+     "{\"type\":\"object\",\"required\":[\"candidates\"],\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"candidates\":{\"description\":\"1..16 machine rows shaped like fleet.vitals.table rows; a JSON array or JSON text holding one.\",\"anyOf\":[{\"type\":\"array\",\"minItems\":1,\"maxItems\":16},{\"type\":\"string\",\"minLength\":1,\"maxLength\":16384}]},\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096,\"description\":\"Optional exact row arch to require; rows that disagree are excluded with arch_mismatch.\"}}}"},
+    {"fleet_link_route", "link-route", "Rank PCN transport route",
+     "Evaluate the Z23 Personal Compute Network automatic transport selection for one peer, through the strictly read-only fleet.link.route read. Requires brief scope. Omitted policy stays onion_only, so selection stays on onion even when direct_udp or direct_tcp is faster and onion_only_enforced is true; direct_allowed ranks direct_udp, then direct_tcp, then relay, then onion and fails over when a higher transport is lossy or backing off. scope is intra_fleet (the default) or inter_fleet; paired defaults true; join_in_progress defaults false; now_ms defaults 10000. samples is an array, or JSON text of one, of at most 32 observations with transport, reachable, rtt_us and loss_pct_x100. Unknown keys, duplicate keys, non-object arguments and bad value types are refused before the node is forked (policy and scope one of their two names, the flags booleans, now_ms an exact integer of at least 1, samples an array of objects or JSON text of one); the node answers bad sample-row fields and ranges with its own typed INVALID_INPUT. The credential is admitted by the node's own brief-scope check first; the leaf input carries no grant. The read writes nothing and contacts no peer.",
+     "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"grant\":{\"type\":\"string\",\"description\":\"Optional credential token. Omit when Authorization supplies it. Never caller.sender or an agent label; from is sender identity.\"},\"policy\":{\"type\":\"string\",\"enum\":[\"onion_only\",\"direct_allowed\"]},\"scope\":{\"type\":\"string\",\"enum\":[\"intra_fleet\",\"inter_fleet\"]},\"paired\":{\"type\":\"boolean\"},\"join_in_progress\":{\"type\":\"boolean\"},\"now_ms\":{\"type\":\"integer\",\"minimum\":1},\"samples\":{\"description\":\"At most 32 transport observations; a JSON array or JSON text holding one.\",\"anyOf\":[{\"type\":\"array\",\"maxItems\":32},{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}]}}}"},
 };
 
 static const struct gw_tool *gw_tool_by_name(const char *name)
@@ -1016,6 +1061,8 @@ static void gw_json_write_scalar(struct gw_buf *b, const struct json_value *v)
         char n[40];
         snprintf(n, sizeof(n), "%.17g", v->val.d);
         gw_buf_str(b, n);
+        if (!strpbrk(n, ".eE"))
+            gw_buf_str(b, ".0");
         break;
     }
     default:
@@ -1172,6 +1219,8 @@ static void gw_reply_tools_list(struct gw_buf *b, const struct json_value *id)
             strcmp(gw_tools[i].verb, "mailbox") == 0 ||
             strcmp(gw_tools[i].verb, "vitals") == 0 ||
             strcmp(gw_tools[i].verb, "apps-catalog") == 0 ||
+            strcmp(gw_tools[i].verb, "place") == 0 ||
+            strcmp(gw_tools[i].verb, "link-route") == 0 ||
             strcmp(gw_tools[i].verb, "wiki-find") == 0 || strcmp(gw_tools[i].verb, "wiki-read") == 0)
             gw_buf_str(b, ",\"annotations\":{\"readOnlyHint\":true,"
                           "\"destructiveHint\":false,\"idempotentHint\":true,"
@@ -1573,7 +1622,11 @@ static void gw_forward_call(struct gw_buf *b, const struct json_value *id,
 {
     struct gw_node_out out;
     struct json_value env;
-    out = gw_node_exec(node, t->verb, arg);
+    const char *const *words = gw_tool_path(t);
+    if (words)
+        out = gw_node_exec_words(node, words, arg);
+    else
+        out = gw_node_exec(node, t->verb, arg);
     if (out.nomem) {
         gw_rpc_error(b, id, -32603, "gateway resources exhausted");
         return;
@@ -1592,6 +1645,377 @@ static void gw_forward_call(struct gw_buf *b, const struct json_value *id,
     free(out.text);
     gw_reply_node_envelope(b, id, &env, out.exit_code);
     json_free(&env);
+}
+
+/* ── strictly read-only leaves outside fleet steer ────────────────────────
+ *
+ * fleet_place (dev.fleet.job, operation=place) and fleet_link_route
+ * (fleet.link.route) answer the PCN placement and transport-route
+ * questions. Their node leaves take operator authority and no grant
+ * key, so the GATEWAY holds the credential side here: the one-credential
+ * rule gw_credential enforces for every tool; brief-scope admission the
+ * NODE itself performs (fleet.steer.vitals before the fork, its typed
+ * refusal relayed as the tool result); and a leaf input the gateway
+ * BUILT from only the listed keys, each once, each value's type checked,
+ * operation hard-coded to place, and the grant never travelling to a
+ * leaf that takes none. */
+
+enum gw_leaf_verdict {
+    GW_LEAF_CLEAN = 0,
+    GW_LEAF_NOT_OBJECT,
+    GW_LEAF_UNKNOWN_KEY,
+    GW_LEAF_DUPLICATE_KEY,
+    GW_LEAF_TYPE,
+    GW_LEAF_MISSING
+};
+
+enum { GW_LEAF_KEYS_MAX = 6, GW_LEAF_KEY_CAP = 64, GW_LEAF_TEXT_MAX = 4096 };
+
+struct gw_leaf_refusal {
+    enum gw_leaf_verdict verdict;
+    char key[GW_LEAF_KEY_CAP]; /* the offending key, when one is named */
+};
+
+/* Each leaf's argument keys, stated once for scan, build and dispatch. */
+static const char *const gw_place_keys[] = {"candidates", "required_arch"};
+static const char *const gw_route_keys[] = {
+    "policy", "scope", "paired", "join_in_progress", "now_ms", "samples"
+};
+
+/* The rank of one string in a name table, or -1. */
+static int gw_leaf_key_rank(const char *key, const char *const *allowed,
+                            size_t nallowed)
+{
+    if (!key)
+        return -1;
+    for (size_t i = 0; i < nallowed; i++)
+        if (strcmp(key, allowed[i]) == 0)
+            return (int)i;
+    return -1;
+}
+
+/* Mark one value-type refusal. */
+static bool gw_leaf_type_refusal(struct gw_leaf_refusal *r)
+{
+    r->verdict = GW_LEAF_TYPE;
+    return false;
+}
+
+/* One embedded-array argument: a JSON array, or JSON text (at most
+ * text_max bytes) parsing to one, every element an object when objects_only. */
+static bool gw_json_array_value(const struct json_value *v, size_t text_max,
+                                 bool objects_only)
+{
+    const struct json_value *arr = v->type == JSON_ARR ? v : NULL;
+    struct json_value parsed;
+    bool ok = false;
+    json_init(&parsed);
+    if (v->type == JSON_STR) {
+        const char *text = json_get_str(v);
+        if (strlen(text) <= text_max &&
+            json_read(&parsed, text, strlen(text)))
+            arr = &parsed;
+    }
+    if (arr && arr->type == JSON_ARR) {
+        ok = true;
+        for (size_t i = 0; ok && i < arr->num_children; i++)
+            ok = !objects_only || arr->children[i].type == JSON_OBJ;
+    }
+    json_free(&parsed);
+    return ok;
+}
+
+/* One leaf's arguments: only the listed keys, each stated once, on one
+ * JSON object. grant is never listed — gw_credential has already refused
+ * a duplicate, empty or non-string grant — so this scan skips it. */
+static bool gw_leaf_keys_clean(const struct json_value *args,
+                               const char *const *allowed, size_t nallowed,
+                               struct gw_leaf_refusal *r)
+{
+    bool seen[GW_LEAF_KEYS_MAX] = {false};
+    if (!args || args->type != JSON_OBJ) {
+        r->verdict = GW_LEAF_NOT_OBJECT;
+        return false;
+    }
+    for (size_t i = 0; i < args->num_children; i++) {
+        const char *key = args->keys[i];
+        int rank;
+        if (key && strcmp(key, "grant") == 0)
+            continue;
+        rank = gw_leaf_key_rank(key, allowed, nallowed);
+        if (rank < 0 || seen[rank]) {
+            r->verdict = rank < 0 ? GW_LEAF_UNKNOWN_KEY
+                                  : GW_LEAF_DUPLICATE_KEY;
+            snprintf(r->key, sizeof(r->key), "%s",
+                     args->keys[i] ? args->keys[i] : "");
+            return false;
+        }
+        seen[rank] = true;
+    }
+    return true;
+}
+
+/* fleet_place: candidates is required — an array, or JSON text that
+ * parses to one, checked before any fork; required_arch, when present,
+ * is one nonempty string. */
+static bool gw_place_args_clean(const struct json_value *args,
+                                struct gw_leaf_refusal *r)
+{
+    const struct json_value *candidates, *arch;
+    if (!gw_leaf_keys_clean(args, gw_place_keys, 2, r))
+        return false;
+    candidates = json_get(args, "candidates");
+    if (!candidates) {
+        r->verdict = GW_LEAF_MISSING;
+        return false;
+    }
+    if (!gw_json_array_value(candidates, GW_CAP_NODE_INPUT, false))
+        return gw_leaf_type_refusal(r);
+    arch = json_get(args, "required_arch");
+    if (arch && (arch->type != JSON_STR || !json_get_str(arch)[0]))
+        return gw_leaf_type_refusal(r);
+    return true;
+}
+
+/* fleet_link_route's scalar values, refused before any fork: policy and
+ * scope one of their two names, flags booleans, now_ms an int >= 1. */
+static bool gw_route_values_clean(const struct json_value *args,
+                                  struct gw_leaf_refusal *r)
+{
+    static const char *const policies[] = {"onion_only", "direct_allowed"};
+    static const char *const scopes[] = {"intra_fleet", "inter_fleet"};
+    static const char *const *const names[] = {policies, scopes};
+    static const char *const keys[] = {"policy", "scope"};
+    static const char *const flags[] = {"paired", "join_in_progress"};
+    const struct json_value *v;
+    for (size_t i = 0; i < 2; i++) {
+        v = json_get(args, keys[i]);
+        if (v && (v->type != JSON_STR ||
+                  gw_leaf_key_rank(json_get_str(v), names[i], 2) < 0))
+            return gw_leaf_type_refusal(r);
+    }
+    for (size_t i = 0; i < 2; i++) {
+        v = json_get(args, flags[i]);
+        if (v && v->type != JSON_BOOL)
+            return gw_leaf_type_refusal(r);
+    }
+    v = json_get(args, "now_ms");
+    if (v && (v->type != JSON_INT || v->val.i < 1))
+        return gw_leaf_type_refusal(r);
+    return true;
+}
+
+/* fleet_link_route: every key is optional; a present value's type is
+ * refused before any fork. Rows, the 32-count and now_ms's ceiling
+ * stay the leaf's own typed INVALID_INPUT. */
+static bool gw_route_args_clean(const struct json_value *args,
+                                struct gw_leaf_refusal *r)
+{
+    const struct json_value *v;
+    if (!gw_leaf_keys_clean(args, gw_route_keys, 6, r))
+        return false;
+    if (!gw_route_values_clean(args, r))
+        return false;
+    v = json_get(args, "samples");
+    if (v && !gw_json_array_value(v, GW_LEAF_TEXT_MAX, true))
+        return gw_leaf_type_refusal(r);
+    return true;
+}
+
+/* The typed token and fixed sentence for one verdict, per tool ([0]
+ * fleet_place, [1] fleet_link_route; only the KEY is ever echoed). */
+static void gw_leaf_refusal_words(bool place,
+                                  enum gw_leaf_verdict verdict,
+                                  const char **token, const char **detail)
+{
+    static const struct {
+        enum gw_leaf_verdict verdict;
+        const char *token[2];
+        const char *detail[2];
+    } words[] = {
+        {GW_LEAF_UNKNOWN_KEY, {"PLACE_ARGUMENT_REFUSED", "LINK_ROUTE_KEY_REFUSED"},
+         {"place takes only candidates and required_arch; operation is hard-coded to place",
+          "fleet.link.route takes only policy, scope, paired, join_in_progress, now_ms and samples"}},
+        {GW_LEAF_DUPLICATE_KEY, {"PLACE_ARGUMENT_DUPLICATE", "LINK_ROUTE_ARGUMENT_DUPLICATE"},
+         {"state each argument once", "state each argument once"}},
+        {GW_LEAF_TYPE, {"PLACE_ARGUMENT_INVALID", "LINK_ROUTE_ARGUMENT_INVALID"},
+         {"candidates must be a JSON array or JSON text holding one, and required_arch one nonempty string",
+          "policy and scope one of their two names, paired and join_in_progress booleans, now_ms an exact integer of at least 1, and samples an array of objects or JSON text of one"}},
+        {GW_LEAF_MISSING, {"PLACE_ARGUMENT_REQUIRED", "LINK_ROUTE_ARGUMENT_INVALID"},
+         {"candidates is required", "arguments must be one JSON object"}},
+        {GW_LEAF_NOT_OBJECT, {"PLACE_ARGUMENT_INVALID", "LINK_ROUTE_ARGUMENT_INVALID"},
+         {"arguments must be one JSON object", "arguments must be one JSON object"}},
+    };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        if (words[i].verdict != verdict)
+            continue;
+        *token = words[i].token[place ? 0 : 1];
+        *detail = words[i].detail[place ? 0 : 1];
+        return;
+    }
+    *token = place ? "PLACE_ARGUMENT_INVALID" : "LINK_ROUTE_ARGUMENT_INVALID";
+    *detail = "arguments must be one JSON object";
+}
+
+/* A refusal the caller can act on, before anything is forked. */
+static void gw_leaf_refuse(struct gw_buf *b, const struct json_value *id,
+                           const char *tool, bool place,
+                           const struct gw_leaf_refusal *r)
+{
+    const char *token = NULL, *detail = NULL;
+    char msg[320];
+    gw_leaf_refusal_words(place, r->verdict, &token, &detail);
+    if (r->verdict == GW_LEAF_UNKNOWN_KEY || r->verdict == GW_LEAF_DUPLICATE_KEY)
+        snprintf(msg, sizeof(msg), "%s refuses key '%s': %s; %s", tool,
+                 r->key, token, detail);
+    else
+        snprintf(msg, sizeof(msg), "%s arguments refused: %s; %s", tool,
+                 token, detail);
+    gw_rpc_error(b, id, -32602, msg);
+}
+
+/* The leaf input: the gateway's own serialization of the allowed members
+ * (grant excluded), preceded by inject when the leaf needs a hard-coded
+ * member. Caller bytes never ride through. */
+static bool gw_leaf_input_build(struct gw_buf *out,
+                                const struct json_value *args,
+                                const char *inject,
+                                const char *const *allowed, size_t nallowed)
+{
+    bool first = true;
+    gw_buf_put(out, "{", 1);
+    if (inject) {
+        gw_buf_str(out, inject);
+        first = false;
+    }
+    if (args) {
+        for (size_t i = 0; i < args->num_children; i++) {
+            if (gw_leaf_key_rank(args->keys[i], allowed, nallowed) < 0)
+                continue;
+            if (!first)
+                gw_buf_put(out, ",", 1);
+            first = false;
+            gw_buf_json_str(out, args->keys[i] ? args->keys[i] : "");
+            gw_buf_put(out, ":", 1);
+            gw_json_write(out, &args->children[i]);
+        }
+    }
+    gw_buf_put(out, "}", 1);
+    return !out->oom && out->p;
+}
+
+/* Brief-scope admission through the node itself: fleet.steer.vitals with
+ * the caller's credential, a read the rig already proves works with a
+ * brief grant. ok:false is the node's typed grant refusal, relayed as
+ * this tool's result; ok:true with a non-zero exit is the envelope
+ * disagreement gw_reply_node_envelope names. */
+static bool gw_brief_admission(struct gw_buf *b, const struct json_value *id,
+                               const char *node, const char *credential)
+{
+    struct gw_buf input;
+    struct gw_node_out out;
+    struct json_value env;
+    const struct json_value *okv;
+    bool admitted;
+    memset(&input, 0, sizeof(input));
+    gw_buf_str(&input, "{\"grant\":");
+    gw_buf_json_str(&input, credential);
+    gw_buf_put(&input, "}", 1);
+    if (input.oom || !input.p) {
+        gw_buf_free(&input);
+        gw_rpc_error(b, id, -32603, "gateway resources exhausted");
+        return false;
+    }
+    out = gw_node_exec(node, "vitals", input.p);
+    gw_buf_free(&input);
+    if (out.nomem) {
+        gw_rpc_error(b, id, -32603, "gateway resources exhausted");
+        return false;
+    }
+    if (!out.ok) {
+        gw_rpc_error(b, id, -32000, "node did not answer");
+        return false;
+    }
+    json_init(&env);
+    if (!json_read(&env, out.text, out.len)) {
+        json_free(&env);
+        free(out.text);
+        gw_rpc_error(b, id, -32000, "node answer did not parse");
+        return false;
+    }
+    free(out.text);
+    okv = json_get(&env, "ok");
+    admitted = okv && okv->type == JSON_BOOL && okv->val.b &&
+               out.exit_code == 0;
+    if (!admitted)
+        gw_reply_node_envelope(b, id, &env, out.exit_code);
+    json_free(&env);
+    return admitted;
+}
+
+/* One read-only leaf call: argument scan (before any fork), the input the
+ * gateway builds, brief-scope admission through the node, then the leaf
+ * itself. carry is the header credential; without it the argument grant
+ * is the credential. */
+static void gw_readonly_leaf_call(struct gw_buf *b,
+                                  const struct json_value *id,
+                                  const struct gw_tool *t, const char *node,
+                                  const struct json_value *args,
+                                  const char *carry)
+{
+    struct gw_leaf_refusal refusal;
+    struct gw_buf input;
+    const char *const *keys;
+    const char *credential, *inject, *tool;
+    size_t nkeys;
+    bool place = strcmp(t->name, "fleet_place") == 0;
+    memset(&refusal, 0, sizeof(refusal));
+    if (place) {
+        keys = gw_place_keys;
+        nkeys = 2;
+        inject = "\"operation\":\"place\"";
+        tool = "fleet_place";
+        if (!gw_place_args_clean(args, &refusal)) {
+            gw_leaf_refuse(b, id, tool, true, &refusal);
+            return;
+        }
+    } else {
+        keys = gw_route_keys;
+        nkeys = 6;
+        inject = NULL;
+        tool = "fleet_link_route";
+        if (!gw_route_args_clean(args, &refusal)) {
+            gw_leaf_refuse(b, id, tool, false, &refusal);
+            return;
+        }
+    }
+    memset(&input, 0, sizeof(input));
+    if (!gw_leaf_input_build(&input, args, inject, keys, nkeys)) {
+        gw_buf_free(&input);
+        gw_rpc_error(b, id, -32603, "gateway resources exhausted");
+        return;
+    }
+    if (input.len > GW_CAP_NODE_INPUT) {
+        char msg[128];
+        gw_input_refusal(msg, sizeof(msg), input.len);
+        gw_buf_free(&input);
+        gw_rpc_error(b, id, -32602, msg);
+        return;
+    }
+    credential = carry;
+    if (!credential)
+        (void)gw_grant_argument(args, &credential);
+    if (!credential) {
+        gw_buf_free(&input);
+        gw_rpc_error(b, id, -32603, "credential was not carried");
+        return;
+    }
+    if (!gw_brief_admission(b, id, node, credential)) {
+        gw_buf_free(&input);
+        return;
+    }
+    gw_forward_call(b, id, t, node, input.p);
+    gw_buf_free(&input);
 }
 
 /* Preserve legacy argument bytes unless a schema-flattening client supplies
@@ -1660,6 +2084,12 @@ static void gw_reply_tool_call(struct gw_buf *b, const struct json_value *id,
     if (!gw_credential(b, id, bearer, bearer_bad, args, pl->args_obj, &carry,
                        challenge))
         return;
+    if (gw_tool_path(t)) {
+        /* A read-only leaf outside fleet steer: the same credential rule,
+         * then a gateway-built input and node-side brief admission. */
+        gw_readonly_leaf_call(b, id, t, node, args, carry);
+        return;
+    }
     memset(&mapped, 0, sizeof(mapped));
     cursor = gw_brief_cursor_map(t, args, &mapped);
     if (cursor < 0) {

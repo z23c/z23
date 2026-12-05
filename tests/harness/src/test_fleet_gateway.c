@@ -814,12 +814,12 @@ static int gw_t_handshake(void)
         struct json_value catalog = {0};
         ASSERT(json_read(&catalog, b, strlen(b)));
         const struct json_value *tools = json_get(json_get(&catalog, "result"), "tools");
-        ASSERT(tools && json_size(tools) == 10);
+        ASSERT(tools && json_size(tools) == 12);
         const char *const names[] = {
-            "steer_brief", "steer_send", "steer_evidence", "steer_deliver", "wiki_find", "wiki_read", "wiki_write", "steer_mailbox", "fleet_vitals", "apps_catalog"
+            "steer_brief", "steer_send", "steer_evidence", "steer_deliver", "wiki_find", "wiki_read", "wiki_write", "steer_mailbox", "fleet_vitals", "apps_catalog", "fleet_place", "fleet_link_route"
         };
         const char *const titles[] = {
-            "Observe fleet", "Delegate work", "Inspect evidence", "Stage source", "Find knowledge", "Read knowledge", "Save knowledge", "Read own mail", "Measure fleet vitals", "List app catalog"
+            "Observe fleet", "Delegate work", "Inspect evidence", "Stage source", "Find knowledge", "Read knowledge", "Save knowledge", "Read own mail", "Measure fleet vitals", "List app catalog", "Rank PCN placement", "Rank PCN transport route"
         };
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
             const struct json_value *tool = json_at(tools, i);
@@ -958,6 +958,57 @@ static int gw_t_handshake(void)
         ASSERT_STR_EQ(json_get_str(json_get(json_get(catalog_properties, "datadir"), "type")), "string");
         ASSERT(json_get(catalog_properties, "name") == NULL);
         ASSERT(json_get(catalog_properties, "confirm") == NULL);
+        /* The two read-only leaves appended after apps_catalog: same
+         * closed-schema and read-only annotations, place requiring
+         * candidates and the route tool advertising the leaf's exact
+         * inputs with nothing required. */
+        for (size_t i = 10; i < 12; i++) {
+            const struct json_value *tool = json_at(tools, i);
+            const struct json_value *schema = json_get(tool, "inputSchema");
+            const struct json_value *annotations = json_get(tool, "annotations");
+            ASSERT(json_get_bool(json_get(annotations, "readOnlyHint")));
+            ASSERT(!json_get_bool(json_get(annotations, "destructiveHint")));
+            ASSERT(!json_get_bool(json_get(schema, "additionalProperties")));
+        }
+        const struct json_value *place_tool = json_at(tools, 10);
+        const struct json_value *place_schema = json_get(place_tool, "inputSchema");
+        const struct json_value *place_required = json_get(place_schema, "required");
+        ASSERT_EQ(json_size(place_required), 1);
+        ASSERT_STR_EQ(json_get_str(json_at(place_required, 0)), "candidates");
+        const struct json_value *place_properties = json_get(place_schema, "properties");
+        const struct json_value *place_candidates = json_get(place_properties, "candidates");
+        ASSERT_EQ(json_size(json_get(place_candidates, "anyOf")), 2);
+        ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 0), "maxItems")), 16);
+        ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 1), "maxLength")), 16384);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "required_arch"), "type")), "string");
+        ASSERT(json_get(place_properties, "operation") == NULL);
+        ASSERT(json_get(place_properties, "peer") == NULL);
+        ASSERT(json_get(place_properties, "peer_binary") == NULL);
+        ASSERT(json_get(place_properties, "cwd") == NULL);
+        ASSERT(json_get(place_properties, "expected_head") == NULL);
+        ASSERT(json_get(place_properties, "task") == NULL);
+        ASSERT(json_get(place_properties, "group") == NULL);
+        ASSERT(json_get(place_properties, "job_id") == NULL);
+        ASSERT(json_get(place_properties, "timeout_s") == NULL);
+        ASSERT(json_get(place_properties, "no_cache") == NULL);
+        const struct json_value *route_tool = json_at(tools, 11);
+        const struct json_value *route_schema = json_get(route_tool, "inputSchema");
+        ASSERT(json_get(route_schema, "required") == NULL);
+        const struct json_value *route_properties = json_get(route_schema, "properties");
+        const struct json_value *policy_enum = json_get(json_get(route_properties, "policy"), "enum");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(route_properties, "policy"), "type")), "string");
+        ASSERT_EQ(json_size(policy_enum), 2);
+        ASSERT_STR_EQ(json_get_str(json_at(policy_enum, 0)), "onion_only");
+        ASSERT_STR_EQ(json_get_str(json_at(policy_enum, 1)), "direct_allowed");
+        ASSERT_EQ(json_size(json_get(json_get(route_properties, "scope"), "enum")), 2);
+        ASSERT_STR_EQ(json_get_str(json_at(json_get(json_get(route_properties, "scope"), "enum"), 0)), "intra_fleet");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(route_properties, "paired"), "type")), "boolean");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(route_properties, "join_in_progress"), "type")), "boolean");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(route_properties, "now_ms"), "type")), "integer");
+        ASSERT_EQ(json_get_int(json_get(json_get(route_properties, "now_ms"), "minimum")), 1);
+        ASSERT_EQ(json_size(json_get(json_get(route_properties, "samples"), "anyOf")), 2);
+        ASSERT(json_get(route_properties, "peer") == NULL);
+        ASSERT(json_get(route_properties, "operation") == NULL);
         json_free(&catalog);
         /* A schema-driven client only sends what the schema names: a
          * remote agent answering its directive needs `kind` advertised,
@@ -3040,6 +3091,572 @@ _test_next:;
     return failures;
 }
 
+/* ── fleet_place and fleet_link_route: read-only PCN leaves ──────────────
+ *
+ * The two leaves appended after apps_catalog are not steer verbs: the
+ * gateway builds their node input itself, refuses every execution key
+ * before anything is forked, and asks the node to admit the caller's
+ * brief-scope credential through fleet.steer.vitals before the leaf runs.
+ * The real node proves the admission gate and the route read; a
+ * recording fake node proves what was actually execed — the probe, the
+ * leaf's own CLI path, the hard-coded operation, the grant staying out
+ * of the leaf input, and that a refused call forks nothing at all. */
+
+/* One placement candidate row, shaped like a fleet.vitals.table row. */
+#define GW_PLACE_ROW(peer_) \
+    "{\"peer\":\"" peer_ "\",\"reachable\":true," \
+    "\"spare_cores_centi\":300,\"jobs_queued\":0,\"rtt_ms\":20}"
+
+/* The same row as JSON text: what a schema-flattening client that
+ * cannot nest an array sends as one candidates string. */
+#define GW_PLACE_ROW_TEXT(peer_) \
+    "\"[{\\\"peer\\\":\\\"" peer_ "\\\",\\\"reachable\\\":true," \
+    "\\\"spare_cores_centi\\\":300,\\\"jobs_queued\\\":0,\\\"rtt_ms\\\":20}]\""
+
+/* Faster direct samples plus a slower onion one: under the default
+ * onion_only policy the onion transport must still be selected. */
+#define GW_ROUTE_SAMPLES \
+    "[{\"transport\":\"direct_udp\",\"reachable\":true,\"rtt_us\":1000," \
+    "\"loss_pct_x100\":0}," \
+    "{\"transport\":\"direct_tcp\",\"reachable\":true,\"rtt_us\":1000," \
+    "\"loss_pct_x100\":0}," \
+    "{\"transport\":\"onion\",\"reachable\":true,\"rtt_us\":90000," \
+    "\"loss_pct_x100\":0}]"
+
+/* A recording fake node: every exec's argv words and stdin JSON are
+ * appended to the log, then one fixed envelope is answered. */
+static bool gw_fake_node_record(const char *path, const char *log,
+                                const char *envelope)
+{
+    char text[700];
+    int n = snprintf(text, sizeof(text),
+                     "#!/bin/sh\n"
+                     "printf '%%s\\n' \"$*\" >> \"%s\"\n"
+                     "cat >> \"%s\"\n"
+                     "printf '\\n' >> \"%s\"\n"
+                     "printf '%%s' '%s'\n"
+                     "exit 0\n",
+                     log, log, log, envelope);
+    if (n <= 0 || (size_t)n >= sizeof(text))
+        return false;
+    if (!gw_write_text(path, text))
+        return false;
+    return chmod(path, 0755) == 0;
+}
+
+/* A fake node that refuses the brief-scope probe exactly as the node
+ * refuses a narrow grant, and answers the leaf if one is ever forked. */
+static bool gw_fake_node_scope_refusal(const char *path, const char *log)
+{
+    char text[900];
+    int n = snprintf(text, sizeof(text),
+                     "#!/bin/sh\n"
+                     "printf '%%s\\n' \"$*\" >> \"%s\"\n"
+                     "cat >> \"%s\"\n"
+                     "printf '\\n' >> \"%s\"\n"
+                     "case \"$*\" in\n"
+                     "\"fleet steer vitals --input=-\")\n"
+                     "printf '%%s' '{\"ok\":false,\"status\":\"failed\","
+                     "\"error\":{\"code\":\"STEER_GRANT_SCOPE\","
+                     "\"error_code\":\"STEER_GRANT_SCOPE\","
+                     "\"message\":\"the grant does not allow this verb\","
+                     "\"phase\":\"execute\",\"retryable\":false,"
+                     "\"human_action_required\":false,\"mutated\":false}}'\n"
+                     "exit 2;;\n"
+                     "*)\n"
+                     "printf '%%s' '{\"ok\":true,\"data\":"
+                     "{\"fake\":\"leaf-replied\"}}'\n"
+                     "exit 0;;\n"
+                     "esac\n",
+                     log, log, log);
+    if (n <= 0 || (size_t)n >= sizeof(text))
+        return false;
+    if (!gw_write_text(path, text))
+        return false;
+    return chmod(path, 0755) == 0;
+}
+
+/* The fake's log, or NULL when the gateway forked nothing at all. */
+static char *gw_fake_log(const char *path)
+{
+    char *buf = malloc(4096);
+    FILE *f;
+    size_t n;
+    if (!buf)
+        return NULL;
+    f = fopen(path, "rb");
+    if (!f) {
+        free(buf);
+        return NULL;
+    }
+    n = fread(buf, 1, 4095, f);
+    (void)fclose(f);
+    buf[n] = '\0';
+    return buf;
+}
+
+static long gw_fake_log_lines(const char *log)
+{
+    long lines = 0;
+    for (const char *p = log; *p; p++)
+        if (*p == '\n')
+            lines++;
+    return lines;
+}
+
+/* The last line of the log: the newest node input. */
+static const char *gw_fake_log_last(const char *log)
+{
+    const char *end = log + strlen(log);
+    const char *nl;
+    while (end > log && end[-1] == '\n')
+        end--;
+    nl = end;
+    while (nl > log && nl[-1] != '\n')
+        nl--;
+    return nl;
+}
+
+/* One tools/call through a gateway whose node is `node_bin`; the suite's
+ * own gateway is parked and restored around it (gw_call_via's pattern).
+ * gw_call_via_request takes a prebuilt request for bodies too large for
+ * gw_read_tool's stack buffer. */
+static char *gw_call_via_request(const char *bin, const char *node_bin,
+                                 const char *request, const char *bearer,
+                                 int *st)
+{
+    pid_t saved_pid = g_gw_pid;
+    int saved_port = g_gw_port;
+    char *b = NULL;
+    *st = 0;
+    if (gw_spawn_as(bin, node_bin, g_gw_state, 0))
+        b = gw_post_auth("/steer", request, bearer, st);
+    gw_stop();
+    g_gw_pid = saved_pid;
+    g_gw_port = saved_port;
+    return b;
+}
+
+static char *gw_call_via_tool(const char *bin, const char *node_bin,
+                              const char *tool, const char *arguments,
+                              int id, const char *bearer, int *st)
+{
+    char request[2048];
+    int n = snprintf(request, sizeof(request),
+        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"%s\",\"arguments\":%s}}", id, tool,
+        arguments);
+    if (n <= 0 || (size_t)n >= sizeof(request))
+        return NULL;
+    return gw_call_via_request(bin, node_bin, request, bearer, st);
+}
+
+/* Bad fleet_link_route value types: every one must be refused before
+ * any fork, with the gateway's own token, so the fake node's log never
+ * appears. False (with the case named) when one was not. */
+static bool gw_route_bad_types_refused(const char *bin, const char *fake,
+                                       const char *log, const char *gid)
+{
+    static const char *const bad[] = {
+        "{\"paired\":\"false\"}",
+        "{\"join_in_progress\":1}",
+        "{\"now_ms\":1.0}",
+        "{\"now_ms\":0}",
+        "{\"now_ms\":\"5000\"}",
+        "{\"policy\":5}",
+        "{\"policy\":\"fastest\"}",
+        "{\"scope\":\"everywhere\"}",
+        "{\"samples\":[1]}",
+        "{\"samples\":\"{}\"}",
+        "{\"samples\":5}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char *body;
+        int st = 0;
+        body = gw_call_via_tool(bin, fake, "fleet_link_route", bad[i],
+                                300 + (int)i, gid, &st);
+        if (!body || st != 200 || !gw_body_has(body, "\"code\":-32602") ||
+            !gw_body_has(body, "LINK_ROUTE_ARGUMENT_INVALID") ||
+            gw_body_has(body, "leaf-replied")) {
+            printf("route bad-type case %zu was not refused\n", i);
+            free(body);
+            return false;
+        }
+        free(body);
+    }
+    return gw_fake_log(log) == NULL;
+}
+
+/* A samples JSON text past its 4096-byte cap — a valid array of 200
+ * observations, too long to carry — is refused the same way, before the
+ * fork, whatever its rows would say. */
+static bool gw_route_big_text_refused(const char *bin, const char *fake,
+                                      const char *log, const char *gid)
+{
+    static const char row[] = "{\\\"transport\\\":\\\"onion\\\"}";
+    char request[8448], big[8192];
+    char *body;
+    size_t n = 13, rows = 0;
+    int cnt, st = 0;
+    memcpy(big, "{\"samples\":\"[", 13);
+    while (rows < 200 && n + sizeof(row) + 9 < sizeof(big)) {
+        if (n > 13)
+            big[n++] = ',';
+        memcpy(big + n, row, sizeof(row) - 1);
+        n += sizeof(row) - 1;
+        rows++;
+    }
+    memcpy(big + n, "]\"}", 3);
+    big[n + 3] = '\0';
+    cnt = snprintf(request, sizeof(request),
+                   "{\"jsonrpc\":\"2.0\",\"id\":320,\"method\":"
+                   "\"tools/call\",\"params\":{\"name\":"
+                   "\"fleet_link_route\",\"arguments\":%s}}", big);
+    if (cnt <= 0 || (size_t)cnt >= sizeof(request))
+        return false;
+    body = gw_call_via_request(bin, fake, request, gid, &st);
+    if (!body || st != 200 || !gw_body_has(body, "\"code\":-32602") ||
+        !gw_body_has(body, "LINK_ROUTE_ARGUMENT_INVALID") ||
+        gw_body_has(body, "leaf-replied")) {
+        free(body);
+        return false;
+    }
+    free(body);
+    return gw_fake_log(log) == NULL;
+}
+
+static int gw_t_readonly_place_route(void)
+{
+    int failures = 0;
+    TEST("gateway: place and route tools require brief scope") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char narrow[64], valid[64], args[512];
+        int status = 0;
+        const char *const names[] = {"fleet_place", "fleet_link_route"};
+        const char *const malformed[] = {
+            "{\"grant\":\"\"}", "{\"grant\":123}",
+            "{\"grant\":\"first\",\"grant\":\"second\"}"
+        };
+        ASSERT(gw_mint(node, "evidence", narrow));
+        ASSERT(gw_mint(node, "brief", valid));
+        for (size_t i = 0; i < 2; i++) {
+            int id = 150 + (int)i;
+            char *body = gw_read_tool(names[i], "{}", id, NULL, &status);
+            ASSERT(body != NULL && status == 401);
+            ASSERT(gw_body_has(body, "grant required"));
+            free(body);
+            /* Valid arguments, so the node's own admission probe is what
+             * refuses the narrow grant. */
+            snprintf(args, sizeof(args), "%s",
+                     i == 0
+                         ? "{\"candidates\":[" GW_PLACE_ROW("box-a") "]}"
+                         : "{}");
+            body = gw_read_tool(names[i], args, id + 10, narrow, &status);
+            ASSERT(body != NULL);
+            ASSERT(gw_body_has(body, "\"isError\":true"));
+            ASSERT(gw_body_has(body, "STEER_GRANT_SCOPE"));
+            free(body);
+            for (size_t j = 0; j < 3; j++) {
+                body = gw_read_tool(names[i], malformed[j],
+                                    id + 20 + (int)j, valid, &status);
+                ASSERT(body != NULL);
+                ASSERT(gw_body_has(body, "\"code\":-32002"));
+                ASSERT(gw_body_has(body, "GRANT_ARGUMENT_INVALID"));
+                ASSERT(!gw_body_has(body, "\"isError\":false"));
+                free(body);
+            }
+        }
+        PASS();
+    }
+    TEST("gateway: fleet_link_route reads the real route leaf") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char grant[64], args[512];
+        int status = 0;
+        char *body;
+        ASSERT(gw_mint(node, "brief", grant));
+        snprintf(args, sizeof(args), "{\"samples\":" GW_ROUTE_SAMPLES "}");
+        body = gw_read_tool("fleet_link_route", args, 170, grant, &status);
+        ASSERT(body != NULL);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "zcl.fleet_link_route.v1"));
+        /* Policy omitted: the leaf keeps its onion_only default, so the
+         * faster direct samples must not win. */
+        ASSERT(gw_body_has(body, "\\\"selected\\\":\\\"onion\\\""));
+        ASSERT(gw_body_has(body, "\\\"onion_only_enforced\\\":true"));
+        ASSERT(!gw_body_has(body, grant));
+        free(body);
+        snprintf(args, sizeof(args),
+                 "{\"policy\":\"direct_allowed\",\"samples\":"
+                 GW_ROUTE_SAMPLES "}");
+        body = gw_read_tool("fleet_link_route", args, 171, grant, &status);
+        ASSERT(body != NULL);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "\\\"selected\\\":\\\"direct_udp\\\""));
+        ASSERT(gw_body_has(body, "\\\"onion_only_enforced\\\":false"));
+        ASSERT(!gw_body_has(body, grant));
+        free(body);
+        PASS();
+    }
+    TEST("gateway: fleet_place forks dev.fleet.job with place forced") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[512];
+        char *body, *rec;
+        const char *leaf;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_route");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        snprintf(args, sizeof(args),
+                 "{\"grant\":\"%s\",\"candidates\":[" GW_PLACE_ROW("box-a")
+                 "]}",
+                 gid);
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 180, NULL,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "leaf-replied"));
+        ASSERT(!gw_body_has(body, gid));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        /* The credential was admitted by the probe first: one steer
+         * call, then the leaf on its own CLI path. */
+        ASSERT(gw_fake_log_lines(rec) == 4);
+        ASSERT(strstr(rec, "fleet steer vitals --input=-") != NULL);
+        ASSERT(strstr(rec, "dev fleet job --input=-") != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"candidates\"") != NULL);
+        ASSERT(strstr(leaf, "\"peer\":\"box-a\"") != NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        ASSERT(strstr(leaf, gid) == NULL);
+        free(rec);
+        /* The same call with JSON-text candidates: the string parses to
+         * one array, so the leaf is forked and the text rides as its
+         * candidates, grant still absent. */
+        snprintf(args, sizeof(args),
+                 "{\"grant\":\"%s\",\"candidates\":"
+                 GW_PLACE_ROW_TEXT("box-s") "}",
+                 gid);
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 181, NULL,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "leaf-replied"));
+        ASSERT(!gw_body_has(body, gid));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        ASSERT(gw_fake_log_lines(rec) == 8);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"candidates\":\"[") != NULL);
+        ASSERT(strstr(leaf, "box-s") != NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        ASSERT(strstr(leaf, gid) == NULL);
+        free(rec);
+        PASS();
+    }
+    TEST("gateway: fleet_place refuses execution keys before spawn") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64];
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_refuse");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        const char *const refused[] = {
+            "{\"operation\":\"start\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"operation\":\"place\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"peer\":\"box-b\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"peer_binary\":\"/remote-z23\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"cwd\":\"/worktree\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"expected_head\":\"0123\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"task\":\"lint\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"group\":\"g\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"job_id\":\"9\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"timeout_s\":60,\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"no_cache\":true,\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+            "{\"candidates\":[" GW_PLACE_ROW("box-b") "],\"candidates\":[" GW_PLACE_ROW("box-c") "]}",
+            "{\"candidates\":5}",
+            "{\"candidates\":\"{}\"}",
+            "{\"candidates\":\"not one array\"}",
+            "{\"candidates\":[" GW_PLACE_ROW("box-b") "],\"required_arch\":\"\"}",
+            "{}",
+        };
+        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            char *body = gw_call_via_tool(bin, fake, "fleet_place",
+                                          refused[i], 200 + (int)i, gid, &st);
+            ASSERT(body != NULL && st == 200);
+            ASSERT(gw_body_has(body, "\"code\":-32602"));
+            ASSERT(gw_body_has(body, "PLACE_ARGUMENT"));
+            ASSERT(!gw_body_has(body, "leaf-replied"));
+            ASSERT(!gw_body_has(body, "\"isError\":false"));
+            free(body);
+            /* Nothing was forked: the log was never even created. */
+            ASSERT(gw_fake_log(log) == NULL);
+        }
+        /* The hard-coded operation is named when it is attempted. */
+        {
+            char *body = gw_call_via_tool(bin, fake, "fleet_place",
+                "{\"operation\":\"start\",\"candidates\":[" GW_PLACE_ROW("box-b") "]}",
+                260, gid, &st);
+            ASSERT(body != NULL);
+            ASSERT(gw_body_has(body, "refuses key 'operation'"));
+            ASSERT(gw_body_has(body, "PLACE_ARGUMENT_REFUSED"));
+            free(body);
+        }
+        /* Non-object arguments hit the same credential rule every tool
+         * answers to: the header grant cannot be carried. */
+        {
+            char *body = gw_call_via_tool(bin, fake, "fleet_place", "[1,2]",
+                                          261, gid, &st);
+            ASSERT(body != NULL);
+            ASSERT(gw_body_has(body, "\"code\":-32602"));
+            ASSERT(gw_body_has(body, "grant cannot be carried"));
+            free(body);
+            ASSERT(gw_fake_log(log) == NULL);
+        }
+        PASS();
+    }
+    TEST("gateway: fleet_link_route forwards only route keys") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[512];
+        char *body, *rec;
+        const char *leaf;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "route_forward");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        snprintf(args, sizeof(args), "{\"samples\":" GW_ROUTE_SAMPLES "}");
+        body = gw_call_via_tool(bin, fake, "fleet_link_route", args, 280,
+                                gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(!gw_body_has(body, gid));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        ASSERT(gw_fake_log_lines(rec) == 4);
+        ASSERT(strstr(rec, "fleet link route --input=-") != NULL);
+        leaf = gw_fake_log_last(rec);
+        /* Omitted policy stays omitted: the leaf keeps the onion_only
+         * default, and the grant never travels to the leaf. */
+        ASSERT(strstr(leaf, "\"samples\"") != NULL);
+        ASSERT(strstr(leaf, "policy") == NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        free(rec);
+        snprintf(args, sizeof(args),
+                 "{\"policy\":\"direct_allowed\",\"scope\":\"inter_fleet\","
+                 "\"paired\":false,\"join_in_progress\":true,\"now_ms\":5000,"
+                 "\"samples\":" GW_ROUTE_SAMPLES "}");
+        body = gw_call_via_tool(bin, fake, "fleet_link_route", args, 281,
+                                gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"policy\":\"direct_allowed\"") != NULL);
+        ASSERT(strstr(leaf, "\"scope\":\"inter_fleet\"") != NULL);
+        ASSERT(strstr(leaf, "\"paired\":false") != NULL);
+        ASSERT(strstr(leaf, "\"join_in_progress\":true") != NULL);
+        ASSERT(strstr(leaf, "\"now_ms\":5000") != NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        free(rec);
+        /* An integral REAL keeps its type through the gateway's own
+         * serialization: failures 1.0 must reach the leaf as 1.0, not
+         * coerced to integer 1 (the node's route leaf types failures
+         * JSON_INT and would silently accept the coerced form). */
+        snprintf(args, sizeof(args),
+                 "{\"samples\":[{\"transport\":\"onion\","
+                 "\"reachable\":true,\"failures\":1.0}]}");
+        body = gw_call_via_tool(bin, fake, "fleet_link_route", args, 284,
+                                gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"failures\":1.0") != NULL &&
+               strstr(leaf, "\"failures\":1}") == NULL);
+        free(rec);
+        /* Unknown and duplicate keys are refused before any fork: reset
+         * the log and prove nothing new lands in it. */
+        ASSERT(unlink(log) == 0);
+        body = gw_call_via_tool(bin, fake, "fleet_link_route",
+                                "{\"peer\":\"box-a\"}", 282, gid, &st);
+        ASSERT(body != NULL);
+        ASSERT(gw_body_has(body, "\"code\":-32602"));
+        ASSERT(gw_body_has(body, "LINK_ROUTE_KEY_REFUSED"));
+        ASSERT(gw_body_has(body, "refuses key 'peer'"));
+        ASSERT(!gw_body_has(body, "leaf-replied"));
+        free(body);
+        body = gw_call_via_tool(bin, fake, "fleet_link_route",
+            "{\"policy\":\"onion_only\",\"policy\":\"direct_allowed\"}",
+            283, gid, &st);
+        ASSERT(body != NULL);
+        ASSERT(gw_body_has(body, "LINK_ROUTE_ARGUMENT_DUPLICATE"));
+        ASSERT(gw_body_has(body, "refuses key 'policy'"));
+        free(body);
+        /* Bad value TYPES are refused before any fork as well: the
+         * flags must be booleans, now_ms an exact integer of at least
+         * 1 (a float is never coerced), policy and scope one of their
+         * two names, and samples an array of objects or JSON text of
+         * one — never the node's own typed INVALID_INPUT after a fork. */
+        ASSERT(gw_route_bad_types_refused(bin, fake, log, gid));
+        ASSERT(gw_route_big_text_refused(bin, fake, log, gid));
+        ASSERT(gw_fake_log(log) == NULL);
+        PASS();
+    }
+    TEST("gateway: a refused admission never forks the leaf") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[512];
+        char *body, *rec;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "scope_refuse");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_scope_refusal(fake, log));
+        snprintf(args, sizeof(args),
+                 "{\"candidates\":[" GW_PLACE_ROW("box-a") "]}");
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 290, gid,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":true"));
+        ASSERT(gw_body_has(body, "STEER_GRANT_SCOPE"));
+        ASSERT(!gw_body_has(body, "leaf-replied"));
+        ASSERT(!gw_body_has(body, gid));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        /* Only the admission probe ran; the leaf never forked. */
+        ASSERT(gw_fake_log_lines(rec) == 2);
+        ASSERT(strstr(rec, "fleet steer vitals --input=-") != NULL);
+        ASSERT(strstr(rec, "dev fleet job") == NULL);
+        ASSERT(strstr(rec, "fleet link route") == NULL);
+        free(rec);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 /* Exercise the real gateway and node using an unseen isolated recipient. */
 static bool gw_ready_send_cases(const char *grant)
 {
@@ -5030,6 +5647,7 @@ static const struct gw_case g_gw_cases[] = {
 #endif
     GW_CASE(gw_t_child_status, 2),
     GW_CASE(gw_t_error_next, 2),
+    GW_CASE(gw_t_readonly_place_route, 2),
     GW_CASE(gw_t_auth, 1),
     GW_CASE(gw_t_oauth, 1),
     GW_CASE(gw_t_register_bounds, 0),
@@ -5069,7 +5687,8 @@ static const char *const g_gw_original[] = {
 #if defined(__linux__)
     "gw_t_bound_pressure",
 #endif
-    "gw_t_child_status", "gw_t_error_next", "gw_t_auth", "gw_t_oauth",
+    "gw_t_child_status", "gw_t_error_next", "gw_t_readonly_place_route",
+    "gw_t_auth", "gw_t_oauth",
     "gw_t_register_bounds",
     "gw_t_conn_bounds", "gw_t_csrf", "gw_t_life_send_ack",
     "gw_t_life_complete", "gw_t_life_restart", "gw_t_compat_pass",
