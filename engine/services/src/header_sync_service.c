@@ -17,6 +17,7 @@
 #include "chain/chain.h"
 #include <stdlib.h>
 #include <stdint.h>
+#include <limits.h>
 #include <time.h>
 #include <stdatomic.h>
 #include "util/log_macros.h"
@@ -32,6 +33,58 @@ static _Atomic int     g_stale_window_count = 0;
 static _Atomic int64_t g_stale_window_min = 0;
 static _Atomic int64_t g_stale_window_max = 0;
 #define STALE_SUMMARY_WINDOW_SECS ((int64_t)60)
+#define SYNCSVC_MAX_HEADERS_RESULTS ((uint64_t)2000)
+
+static bool syncsvc_hash_equal(const struct uint256 *a,
+                               const struct uint256 *b)
+{
+    uint32_t diff = 0;
+    for (size_t i = 0; i < sizeof(a->data); i++)
+        diff |= (uint32_t)(a->data[i] ^ b->data[i]);
+    return diff == 0;
+}
+
+static int64_t syncsvc_elapsed_seconds(int64_t now_seconds,
+                                       int64_t start_seconds)
+{
+    if (now_seconds < 0 || start_seconds < 0 || now_seconds < start_seconds)
+        return -1;  // raw-return-ok:invalid-time-order-has-no-elapsed-duration
+    return now_seconds - start_seconds;
+}
+
+static bool syncsvc_peer_is_valid(const struct p2p_node *node)
+{
+    return node && node->id >= 0;
+}
+
+static int syncsvc_increment_saturating(_Atomic int *counter)
+{
+    int current = atomic_load_explicit(counter, memory_order_relaxed);
+    for (;;) {
+        if (current >= INT_MAX)
+            return INT_MAX;
+        int next = current < 0 ? 1 : current + 1;
+        if (atomic_compare_exchange_weak_explicit(counter, &current, next,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed))
+            return current > 0 ? current : 0;
+    }
+}
+
+static bool syncsvc_log_every_tenth(int *counter)
+{
+    if (*counter < 0 || *counter >= 10)
+        *counter = 0;
+    int slot = *counter;
+    *counter = slot + 1;
+    return slot == 0;
+}
+
+static bool syncsvc_header_batch_valid(size_t accepted, uint64_t total_count)
+{
+    return total_count <= SYNCSVC_MAX_HEADERS_RESULTS &&
+           accepted <= total_count;
+}
 
 static bool syncsvc_locator_grow(struct block_locator *loc, size_t *alloc,
                                  const char *realloc_label)
@@ -51,6 +104,11 @@ static bool syncsvc_locator_grow(struct block_locator *loc, size_t *alloc,
     return true;
 }
 
+static bool syncsvc_locator_tip_valid(const struct block_index *tip)
+{
+    return tip && tip->phashBlock && tip->nHeight >= 0;
+}
+
 static void syncsvc_build_locator_from_tip(struct block_locator *loc,
                                            const struct block_index *tip,
                                            const char *alloc_label,
@@ -62,7 +120,7 @@ static void syncsvc_build_locator_from_tip(struct block_locator *loc,
     int step = 1;
     int counter = 0;
 
-    if (!loc || !tip || !tip->phashBlock)
+    if (!loc || !syncsvc_locator_tip_valid(tip))
         return;
 
     alloc = 32;
@@ -71,7 +129,7 @@ static void syncsvc_build_locator_from_tip(struct block_locator *loc,
     if (!loc->vhave)
         return;
 
-    while (walk && walk->phashBlock && idx < MAX_LOCATOR_HASHES) {
+    while (syncsvc_locator_tip_valid(walk) && idx < MAX_LOCATOR_HASHES) {
         if (idx == alloc) {
             if (!syncsvc_locator_grow(loc, &alloc, realloc_label))
                 break;
@@ -88,7 +146,7 @@ static void syncsvc_build_locator_from_tip(struct block_locator *loc,
          * block_index_get_ancestor only reads the skip list; its sealed
          * core signature is non-const. */
         const struct block_index *prev = walk;
-        int next_height = walk->nHeight - step;
+        int next_height = walk->nHeight >= step ? walk->nHeight - step : -1;
         walk = next_height >= 0
             ? block_index_get_ancestor((struct block_index *)walk, next_height)
             : NULL;
@@ -114,11 +172,13 @@ void syncsvc_evaluate_header_batch(struct sync_header_batch *result,
     if (!result) return;
     *result = empty;
 
+    if (!syncsvc_header_batch_valid(accepted, total_count))
+        return;
+
     result->should_warn_all_rejected = result->should_probe_after_reject =
         (accepted == 0 && total_count > 0);
     result->should_emit_received = (accepted > 0);
-    /* ZClassic/Zcash MAX_HEADERS_RESULTS is 160, not Bitcoin's 2000.
-     * Request more headers if the batch was full (peer likely has more). */
+    /* Legacy peers fill at 160 and ZCL23 peers may fill at 2000. */
     result->should_request_more_headers =
         (accepted > 0 && total_count >= 160 &&
          last_header && last_header->phashBlock);
@@ -127,6 +187,8 @@ void syncsvc_evaluate_header_batch(struct sync_header_batch *result,
 bool syncsvc_all_rejected_is_stall(uint64_t total_count, int our_height,
                                    int peer_height)
 {
+    if (!syncsvc_header_batch_valid(0, total_count))
+        return false;  // raw-return-ok:oversized-batch-is-not-a-normal-stall
     /* A lone header while we are behind is a BIP 130 tip announcement
      * that cannot connect yet (bad-prevblk): normal, not a stall. */
     return !(total_count == 1 && our_height < peer_height);
@@ -172,6 +234,8 @@ void syncsvc_plan_header_processing(struct sync_header_processing_plan *plan,
 
     if (!plan) return;
     *plan = empty;
+    if (!syncsvc_header_batch_valid(accepted, total_count))
+        return;
 
     syncsvc_evaluate_header_batch(&plan->batch, accepted, total_count,
                                   last_header);
@@ -247,9 +311,8 @@ bool syncsvc_should_log_accepted_headers(const struct p2p_node *node,
         return true;
 
     if (node && node->starting_height > 0 &&
-        header_tip->nHeight < node->starting_height - 2000) {
-        return (headers_log_count++ % 10 == 0);
-    }
+        (int64_t)header_tip->nHeight < (int64_t)node->starting_height - 2000)
+        return syncsvc_log_every_tenth(&headers_log_count);
 
     return true;
 }
@@ -258,8 +321,8 @@ bool syncsvc_is_initial_block_download(const struct p2p_node *node,
                                        int our_height)
 {
     if (!node) return false;
-    return (node->starting_height > 0 &&
-            our_height < node->starting_height - 144);
+    return node->starting_height > 0 &&
+           (int64_t)our_height < (int64_t)node->starting_height - 144;
 }
 
 static void syncsvc_note_stale_interval(int64_t base)
@@ -268,12 +331,14 @@ static void syncsvc_note_stale_interval(int64_t base)
      * per-peer line), then emit one summary when the window rolls over. */
     const memory_order rx = memory_order_relaxed;
     int64_t now = platform_time_wall_unix();
+    if (now < 0)
+        return;
     int64_t window_start = atomic_load_explicit(&g_stale_window_start_unix, rx);
     if (window_start == 0) {
         atomic_store_explicit(&g_stale_window_start_unix, now, rx);
         window_start = now;
     }
-    if (atomic_fetch_add_explicit(&g_stale_window_count, 1, rx) == 0) {
+    if (syncsvc_increment_saturating(&g_stale_window_count) == 0) {
         atomic_store_explicit(&g_stale_window_min, base, rx);
         atomic_store_explicit(&g_stale_window_max, base, rx);
     } else {
@@ -282,7 +347,8 @@ static void syncsvc_note_stale_interval(int64_t base)
         if (base > atomic_load_explicit(&g_stale_window_max, rx))
             atomic_store_explicit(&g_stale_window_max, base, rx);
     }
-    if (now - window_start >= STALE_SUMMARY_WINDOW_SECS) {
+    if (syncsvc_elapsed_seconds(now, window_start) >=
+        STALE_SUMMARY_WINDOW_SECS) {
         /* count is per-probe fold events (a backed-off peer is probed
          * repeatedly inside one window) — an over-estimate of distinct
          * peers, so labelled "observations". min/max bound the intervals. */
@@ -361,7 +427,7 @@ bool syncsvc_should_request_headers(const struct p2p_node *node,
 {
     /* Outbound peers, plus an inbound peer from an operator-named target
      * (services/configured_sync_peers.h). */
-    if (!syncsvc_peer_may_serve_headers(node))
+    if (!syncsvc_peer_is_valid(node) || !syncsvc_peer_may_serve_headers(node))
         return false;  // raw-return-ok:ineligible-peer-is-an-answer-not-an-error
     if (node->state < PEER_SYNCING_HEADERS) return false;
 
@@ -374,8 +440,9 @@ bool syncsvc_should_request_headers(const struct p2p_node *node,
         return false;
 
     int64_t interval = syncsvc_getheaders_interval(node, our_height);
-    return (now_seconds - atomic_load_explicit(&node->last_getheaders_time,
-                                                memory_order_relaxed)) > interval;
+    int64_t last_request = atomic_load_explicit(&node->last_getheaders_time,
+                                                memory_order_relaxed);
+    return syncsvc_elapsed_seconds(now_seconds, last_request) > interval;
 }
 
 void syncsvc_plan_periodic_getheaders(struct sync_getheaders_action *action,
@@ -403,7 +470,8 @@ void syncsvc_plan_periodic_getheaders(struct sync_getheaders_action *action,
 void syncsvc_note_headers_requested(struct p2p_node *node,
                                     int64_t now_seconds)
 {
-    if (!node) return;
+    if (!syncsvc_peer_is_valid(node) || now_seconds < 0)
+        return;
     atomic_store_explicit(&node->last_getheaders_time, now_seconds,
                           memory_order_relaxed);
 }
@@ -416,22 +484,28 @@ void syncsvc_note_headers_requested(struct p2p_node *node,
 void syncsvc_note_headers_received(struct p2p_node *node,
                                    size_t newly_added)
 {
-    if (!node) return;
-    /* Any batch, new or replayed, means a request chain is alive here, so
-     * the periodic re-kick only restarts quiet peers. */
-    atomic_store_explicit(&node->last_getheaders_time,
-                          (int64_t)platform_time_wall_time_t(),
+    if (!syncsvc_peer_is_valid(node) ||
+        (uint64_t)newly_added > SYNCSVC_MAX_HEADERS_RESULTS)
+        return;
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    if (now < 0)
+        return;
+
+    /* Any bounded batch, new or replayed, means this request chain is alive. */
+    atomic_store_explicit(&node->last_getheaders_time, now,
                           memory_order_relaxed);
     if (newly_added > 0) {
+        uint64_t delivered = (uint64_t)newly_added;
         atomic_store_explicit(&node->getheaders_stale_count, 0,
                               memory_order_relaxed);
-        atomic_store_explicit(&node->last_useful_headers_time,
-                              (int64_t)platform_time_wall_time_t(),
+        atomic_store_explicit(&node->last_useful_headers_time, now,
                               memory_order_relaxed);
-        node->total_headers_delivered += (uint64_t)newly_added;
+        if (UINT64_MAX - node->total_headers_delivered < delivered)
+            node->total_headers_delivered = UINT64_MAX;
+        else
+            node->total_headers_delivered += delivered;
     } else {
-        atomic_fetch_add_explicit(&node->getheaders_stale_count, 1,
-                                  memory_order_relaxed);
+        (void)syncsvc_increment_saturating(&node->getheaders_stale_count);
     }
 }
 
@@ -449,19 +523,54 @@ bool syncsvc_should_scan_block_files_after_headers(size_t accepted,
     return true;
 }
 
+static struct zcl_result syncsvc_locator_ensure_genesis(
+    struct block_locator *loc, const struct uint256 *genesis_hash)
+{
+    if (loc->num_hashes > MAX_LOCATOR_HASHES) {
+        size_t invalid_count = loc->num_hashes;
+        block_locator_free(loc);
+        return ZCL_ERR(-4, "invalid locator count %zu", invalid_count);
+    }
+    for (size_t i = 0; i < loc->num_hashes; i++) {
+        if (syncsvc_hash_equal(&loc->vhave[i], genesis_hash))
+            return ZCL_OK;
+    }
+    if (loc->num_hashes == MAX_LOCATOR_HASHES) {
+        loc->vhave[MAX_LOCATOR_HASHES - 1] = *genesis_hash;
+        return ZCL_OK;
+    }
+
+    size_t needed = loc->num_hashes + 1;
+    if (needed > MAX_LOCATOR_HASHES ||
+        needed > SIZE_MAX / sizeof(struct uint256)) {
+        block_locator_free(loc);
+        return ZCL_ERR(-4, "locator count overflow at %zu hashes", needed);
+    }
+    struct uint256 *new_vhave = zcl_realloc(
+        loc->vhave, needed * sizeof(struct uint256),
+        "header_sync.getheaders_locator");
+    if (!new_vhave) {
+        block_locator_free(loc);
+        return ZCL_ERR(-3, "realloc failed for %zu hashes", needed);
+    }
+    loc->vhave = new_vhave;
+    loc->vhave[loc->num_hashes] = *genesis_hash;
+    loc->num_hashes = needed;
+    return ZCL_OK;
+}
+
 struct zcl_result syncsvc_build_getheaders_locator(struct block_locator *loc,
                                       const struct active_chain *chain,
                                       const struct block_index *from,
                                       const struct block_index *best_header_fallback,
                                       const struct uint256 *genesis_hash)
 {
-    bool has_genesis = false;
-    size_t i;
-
-    if (!loc || !genesis_hash)
-        return ZCL_ERR(-1, "null loc=%d genesis_hash=%d", !loc, !genesis_hash);
-
+    if (!loc)
+        return ZCL_ERR(-1, "null loc=1 genesis_hash=%d", !genesis_hash);
     block_locator_init(loc);
+    if (!genesis_hash)
+        return ZCL_ERR(-1, "null loc=0 genesis_hash=1");
+
     if (from) {
         syncsvc_build_locator_from_tip(loc, from,
                                        "header_sync locator index",
@@ -492,27 +601,7 @@ struct zcl_result syncsvc_build_getheaders_locator(struct block_locator *loc,
         return ZCL_OK;
     }
 
-    for (i = 0; i < loc->num_hashes; i++) {
-        if (uint256_eq(&loc->vhave[i], genesis_hash)) {
-            has_genesis = true;
-            break;
-        }
-    }
-
-    if (!has_genesis) {
-        struct uint256 *new_vhave = zcl_realloc(loc->vhave,
-            (loc->num_hashes + 1) * sizeof(struct uint256),
-            "header_sync.getheaders_locator");
-        if (!new_vhave) {
-            block_locator_free(loc);
-            return ZCL_ERR(-3, "realloc failed for %zu hashes", loc->num_hashes + 1);
-        }
-        loc->vhave = new_vhave;
-        loc->vhave[loc->num_hashes] = *genesis_hash;
-        loc->num_hashes++;
-    }
-
-    return ZCL_OK;
+    return syncsvc_locator_ensure_genesis(loc, genesis_hash);
 }
 
 enum sync_header_log_mode syncsvc_header_log_mode(
@@ -524,7 +613,7 @@ enum sync_header_log_mode syncsvc_header_log_mode(
         return SYNC_HEADER_LOG_NONE;
 
     if (in_ibd) {
-        if (g_getheaders_log_count++ % 10 == 0)
+        if (syncsvc_log_every_tenth(&g_getheaders_log_count))
             return SYNC_HEADER_LOG_IBD;
         return SYNC_HEADER_LOG_NONE;
     }
@@ -550,8 +639,11 @@ bool syncsvc_should_release_snapshot_anchor(
     const struct block_index *anchor,
     const struct block_index *header_tip)
 {
-    return anchor && header_tip &&
-           header_tip->nHeight >= anchor->nHeight + zcl_finality_depth();
+    if (!anchor || !header_tip)
+        return false;
+    int depth = zcl_finality_depth();
+    return depth >= 0 &&
+           (int64_t)header_tip->nHeight >= (int64_t)anchor->nHeight + depth;
 }
 
 bool syncsvc_should_begin_blocks_download(enum sync_state sync_state,
@@ -568,30 +660,49 @@ static bool syncsvc_header_walk_matches_tip(
 {
     if (verify == tip)
         return true;
-    if (verify && tip && verify->nHeight == tip->nHeight &&
-        verify->phashBlock && tip->phashBlock &&
-        uint256_eq(verify->phashBlock, tip->phashBlock)) {
-        return true;
-    }
-    if (verify && tip && verify->nHeight == tip->nHeight)
-        return true;
+    return verify && tip && verify->nHeight == tip->nHeight &&
+           verify->phashBlock && tip->phashBlock &&
+           syncsvc_hash_equal(verify->phashBlock, tip->phashBlock);
+}
 
-    return false;
+struct syncsvc_header_walk {
+    const struct block_index *stop;
+    const struct block_index *last_valid;
+    bool ordered;
+};
+
+static bool syncsvc_parent_is_ordered(const struct block_index *block)
+{
+    return !block->pprev ||
+           (int64_t)block->pprev->nHeight + 1 == (int64_t)block->nHeight;
+}
+
+static struct syncsvc_header_walk syncsvc_walk_to_height(
+    const struct block_index *candidate, int our_height)
+{
+    struct syncsvc_header_walk walk = {candidate, NULL, false};
+
+    while (walk.stop && walk.stop->nHeight > our_height) {
+        if (!syncsvc_parent_is_ordered(walk.stop))
+            return walk;
+        walk.last_valid = walk.stop;
+        walk.stop = walk.stop->pprev;
+    }
+    walk.ordered = true;
+    return walk;
 }
 
 bool syncsvc_headers_chain_from_tip(const struct block_index *candidate,
                                     const struct block_index *tip,
                                     int our_height)
 {
-    const struct block_index *verify = candidate;
-    const struct block_index *last_valid = NULL;
-
-    while (verify && verify->nHeight > our_height) {
-        last_valid = verify;
-        verify = verify->pprev;
-    }
-
-    if (syncsvc_header_walk_matches_tip(verify, tip))
+    if (!candidate || candidate->nHeight < 0)
+        return false;
+    struct syncsvc_header_walk walk = syncsvc_walk_to_height(candidate,
+                                                             our_height);
+    if (!walk.ordered)
+        return false;
+    if (syncsvc_header_walk_matches_tip(walk.stop, tip))
         return true;
 
     /* After snapshot sync, the chain walks back to the snapshot anchor
@@ -600,8 +711,8 @@ bool syncsvc_headers_chain_from_tip(const struct block_index *candidate,
      * accept this as a valid chain root. The anchor has FlyClient + SHA3
      * evidence and represents a verified chain point. */
     struct block_index *anchor = snapsync_get_anchor();
-    if (!verify && anchor && last_valid) {
-        const struct block_index *check = last_valid;
+    if (!walk.stop && anchor && walk.last_valid) {
+        const struct block_index *check = walk.last_valid;
         while (check && check != anchor)
             check = check->pprev;
         if (check == anchor)
@@ -612,8 +723,7 @@ bool syncsvc_headers_chain_from_tip(const struct block_index *candidate,
      * import) but the candidate has strictly more chain work than our
      * tip, accept it. Block download + connect_block will still fully
      * validate everything — this check is just a sanity gate. */
-    if (candidate && tip &&
-        candidate->nHeight > our_height &&
+    if (tip && candidate->nHeight >= our_height &&
         arith_uint256_compare(&candidate->nChainWork, &tip->nChainWork) > 0)
         return true;
 
@@ -623,14 +733,9 @@ bool syncsvc_headers_chain_from_tip(const struct block_index *candidate,
 static bool syncsvc_candidate_has_pprev_gap(
     const struct block_index *candidate, int our_height)
 {
-    bool has_pprev_gap = false;
-    if (candidate->nHeight > our_height) {
-        const struct block_index *w = candidate;
-        while (w && w->nHeight > our_height)
-            w = w->pprev;
-        has_pprev_gap = (w == NULL);
-    }
-    return has_pprev_gap;
+    struct syncsvc_header_walk walk = syncsvc_walk_to_height(candidate,
+                                                             our_height);
+    return walk.ordered && candidate->nHeight > our_height && !walk.stop;
 }
 
 static bool syncsvc_header_needs_block(const struct block_index *walk)
@@ -736,13 +841,25 @@ static bool configured_inbound_body_rules_fire(const struct p2p_node *node,
     return true;
 }
 
+static bool syncsvc_body_is_recent(int64_t last_body_time,
+                                   int64_t now_seconds)
+{
+    if (last_body_time <= 0)
+        return false;
+    if (now_seconds < last_body_time)
+        return true;
+    int64_t age = syncsvc_elapsed_seconds(now_seconds, last_body_time);
+    return age >= 0 && age < SYNC_BODY_STALL_TIMEOUT_SECS;
+}
+
 bool syncsvc_should_disconnect_stale_header_peer(const struct p2p_node *node,
                                                   int our_height,
                                                   int best_header_height,
                                                   int64_t last_body_time,
                                                   int64_t now_seconds)
 {
-    if (!node) return false;
+    if (!syncsvc_peer_is_valid(node))
+        return false;  // raw-return-ok:invalid-peer-id-is-not-a-sync-candidate
     if (!syncsvc_is_initial_block_download(node, our_height))
         return false;  // raw-return-ok:only-relevant-during-ibd-not-an-error
     if (node->state < PEER_SYNCING_HEADERS)
@@ -770,7 +887,7 @@ bool syncsvc_should_disconnect_stale_header_peer(const struct p2p_node *node,
      * consciously given IBD gating, the loopback lifeline, rule B's
      * per-stall-cycle rotation, and the peer-floor conditions. */
     if (node->starting_height > 0 &&
-        best_header_height >= node->starting_height - 144)
+        (int64_t)best_header_height >= (int64_t)node->starting_height - 144)
         return false;
 
     /* Header and body usefulness are independent during deep IBD. A peer
@@ -782,8 +899,7 @@ bool syncsvc_should_disconnect_stale_header_peer(const struct p2p_node *node,
      * still evict never-serving or delivered-then-dark peers on the body
      * evidence they own. A future timestamp is treated as recent rather than
      * turning clock skew into peer churn. */
-    if (last_body_time > 0 &&
-        now_seconds - last_body_time < SYNC_BODY_STALL_TIMEOUT_SECS)
+    if (syncsvc_body_is_recent(last_body_time, now_seconds))
         return false;
 
     /* If peer has never delivered useful headers, use connection time. */
@@ -792,7 +908,8 @@ bool syncsvc_should_disconnect_stale_header_peer(const struct p2p_node *node,
     if (ref_time == 0)
         ref_time = node->time_connected;
 
-    return (now_seconds - ref_time) >= HEADER_STALL_TIMEOUT_SECS;
+    return syncsvc_elapsed_seconds(now_seconds, ref_time) >=
+           HEADER_STALL_TIMEOUT_SECS;
 }
 
 bool syncsvc_should_disconnect_body_stalled_peer(const struct p2p_node *node,
@@ -801,8 +918,8 @@ bool syncsvc_should_disconnect_body_stalled_peer(const struct p2p_node *node,
                                                   uint64_t body_timed_out,
                                                   int64_t now_seconds)
 {
-    if (!node)
-        return false;
+    if (!syncsvc_peer_is_valid(node))
+        return false;  // raw-return-ok:invalid-peer-id-is-not-a-sync-candidate
     /* Only when we still NEED bodies. At/near tip a peer legitimately
      * delivers no body for long stretches (block cadence ~150s), so the
      * discipline is IBD-gated exactly like the stale-header rule. */
@@ -826,7 +943,8 @@ bool syncsvc_should_disconnect_body_stalled_peer(const struct p2p_node *node,
     /* Grace: never judge a peer inside its first stall window. */
     int64_t ref_time = node->time_connected ? node->time_connected
                                             : now_seconds;
-    return (now_seconds - ref_time) >= SYNC_BODY_STALL_TIMEOUT_SECS;
+    return syncsvc_elapsed_seconds(now_seconds, ref_time) >=
+           SYNC_BODY_STALL_TIMEOUT_SECS;
 }
 
 bool syncsvc_is_header_sync_stalled(enum sync_state state,
@@ -842,7 +960,8 @@ bool syncsvc_is_header_sync_stalled(enum sync_state state,
         return false;
     if (last_advance_time == 0)
         return false;
-    return (now_seconds - last_advance_time) >= HEADER_STALL_TIMEOUT_SECS;
+    return syncsvc_elapsed_seconds(now_seconds, last_advance_time) >=
+           HEADER_STALL_TIMEOUT_SECS;
 }
 
 bool syncsvc_should_request_headers_with_fallback(const struct p2p_node *node,
@@ -850,7 +969,8 @@ bool syncsvc_should_request_headers_with_fallback(const struct p2p_node *node,
                                                    int64_t now_seconds,
                                                    bool header_stall_active)
 {
-    if (!node) return false;
+    if (!syncsvc_peer_is_valid(node))
+        return false;  // raw-return-ok:invalid-peer-id-is-not-a-sync-candidate
     /* Even during a stall, a peer we KNOW is at/behind us cannot extend
      * our header frontier — asking it just burns a stale round. Unknown-
      * height peers (starting_height<0) stay eligible. Net policy only. */
@@ -870,6 +990,7 @@ bool syncsvc_should_request_headers_with_fallback(const struct p2p_node *node,
         interval = 10;
     else
         interval = 30; /* tighter during stall */
-    return (now_seconds - atomic_load_explicit(&node->last_getheaders_time,
-                                                memory_order_relaxed)) > interval;
+    int64_t last_request = atomic_load_explicit(&node->last_getheaders_time,
+                                                memory_order_relaxed);
+    return syncsvc_elapsed_seconds(now_seconds, last_request) > interval;
 }

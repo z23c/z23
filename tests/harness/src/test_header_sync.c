@@ -326,6 +326,166 @@ static int header_sync_unknown_height_far_peer(void)
     return 1;
 }
 
+static bool header_batch_has_no_action(const struct sync_header_batch *batch)
+{
+    return !batch->should_warn_all_rejected &&
+           !batch->should_emit_received &&
+           !batch->should_request_more_headers &&
+           !batch->should_probe_after_reject;
+}
+
+static int header_sync_rejects_malformed_batches(void)
+{
+    static const struct {
+        size_t accepted;
+        uint64_t total;
+    } bad[] = {
+        {1, 0}, {0, 2001}, {2001, 2001}, {SIZE_MAX, UINT64_MAX}
+    };
+    struct block_index tip = {0};
+    struct block_index candidate = {0};
+    struct uint256 hash = {0};
+    struct uint256 out_hashes[2];
+    int32_t out_heights[2];
+    int failed = 0;
+
+    tip.phashBlock = &hash;
+    tip.nHeight = 1;
+    candidate.phashBlock = &hash;
+    candidate.nHeight = 2;
+    candidate.pprev = &tip;
+
+    printf("header_sync: malformed and oversized batches have no actions... ");
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct sync_header_batch batch;
+        struct sync_header_processing_plan plan;
+
+        syncsvc_evaluate_header_batch(&batch, bad[i].accepted, bad[i].total,
+                                      &candidate);
+        syncsvc_plan_header_processing(&plan, bad[i].accepted, bad[i].total,
+                                       &candidate, SYNC_HEADERS_DOWNLOAD,
+                                       &candidate, &tip, 1, out_hashes,
+                                       out_heights, 2);
+        if (!header_batch_has_no_action(&batch) ||
+            plan.download.has_candidate || plan.should_set_sync_state ||
+            plan.should_queue_needed_blocks)
+            failed = 1;
+    }
+
+    struct sync_header_batch legacy;
+    syncsvc_evaluate_header_batch(&legacy, 5, 2000, &candidate);
+    bool legacy_ok = legacy.should_emit_received &&
+                     legacy.should_request_more_headers;
+    if (!failed && legacy_ok) {
+        printf("OK\n");
+        return 0;
+    }
+    printf("FAIL\n");
+    return 1;
+}
+
+static int header_sync_rejects_invalid_ancestry(void)
+{
+    struct block_index active = {0};
+    struct block_index fork = {0};
+    struct block_index candidate = {0};
+    struct block_index increasing = {0};
+    struct uint256 h0 = {0};
+    struct uint256 h1 = {0};
+    struct uint256 h2 = {0};
+    struct uint256 h3 = {0};
+
+    h0.data[0] = 1;
+    h1.data[0] = 2;
+    h2.data[0] = 3;
+    h3.data[0] = 4;
+    active.nHeight = 1;
+    active.phashBlock = &h1;
+    fork.nHeight = 1;
+    fork.phashBlock = &h2;
+    candidate.nHeight = 2;
+    candidate.phashBlock = &h3;
+    candidate.pprev = &fork;
+
+    printf("header_sync: mismatched and increasing ancestry rejected... ");
+    bool mismatch_rejected =
+        !syncsvc_headers_chain_from_tip(&candidate, &active, 1);
+    fork.phashBlock = &h1;
+    bool exact_match_accepted =
+        syncsvc_headers_chain_from_tip(&candidate, &active, 1);
+
+    active.nHeight = 0;
+    active.phashBlock = &h0;
+    increasing.nHeight = 3;
+    increasing.phashBlock = &h2;
+    increasing.pprev = &active;
+    candidate.pprev = &increasing;
+    bool increasing_rejected =
+        !syncsvc_headers_chain_from_tip(&candidate, &active, 0);
+
+    bool ok = mismatch_rejected && exact_match_accepted && increasing_rejected;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int header_sync_rejects_negative_locator_tip(void)
+{
+    struct block_index invalid = {0};
+    struct uint256 invalid_hash = {0};
+    struct uint256 genesis = {0};
+    struct block_locator loc;
+
+    invalid_hash.data[0] = 0xAA;
+    genesis.data[0] = 0x01;
+    invalid.phashBlock = &invalid_hash;
+    invalid.nHeight = -1;
+    block_locator_init(&loc);
+
+    printf("header_sync: negative locator tip falls back to genesis... ");
+    struct zcl_result r = syncsvc_build_getheaders_locator(
+        &loc, NULL, &invalid, NULL, &genesis);
+    bool ok = r.ok && loc.num_hashes == 1 && loc.vhave &&
+              uint256_eq(&loc.vhave[0], &genesis);
+    block_locator_free(&loc);
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int header_sync_rejects_invalid_request_times(void)
+{
+    struct p2p_node n = make_test_node(1000, 500);
+
+    printf("header_sync: backward and invalid request clocks fail closed... ");
+    bool backward = !syncsvc_should_request_headers(&n, 1000, 499);
+    syncsvc_note_headers_requested(&n, -1);
+    bool negative_note_rejected = n.last_getheaders_time == 500;
+    n.last_getheaders_time = -500;
+    bool negative_last = !syncsvc_should_request_headers(&n, 1000, 0);
+    n.last_getheaders_time = 0;
+    bool negative_now = !syncsvc_should_request_headers(&n, 1000, -1);
+    bool max_now_due = syncsvc_should_request_headers(&n, 1000, INT64_MAX);
+    bool ok = backward && negative_note_rejected && negative_last &&
+              negative_now && max_now_due;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int header_sync_rejects_invalid_peer_id(void)
+{
+    struct p2p_node n = make_test_node(1000, 0);
+    n.id = -1;
+
+    printf("header_sync: negative peer IDs cannot mutate sync state... ");
+    bool no_request = !syncsvc_should_request_headers(&n, 1000, 1000);
+    syncsvc_note_headers_requested(&n, 100);
+    bool request_untouched = n.last_getheaders_time == 0;
+    syncsvc_note_headers_received(&n, 1);
+    bool delivery_untouched = n.total_headers_delivered == 0;
+    bool ok = no_request && request_untouched && delivery_untouched;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_header_sync(void)
 {
     int failures = 0;
@@ -335,8 +495,12 @@ int test_header_sync(void)
     failures += header_sync_check_planning_and_batch_evaluation();
     failures += header_sync_check_locator_timing_and_anchor_release();
     failures += header_sync_unknown_height_far_peer();
-
     failures += header_sync_replay_suppresses_rekick();
+    failures += header_sync_rejects_malformed_batches();
+    failures += header_sync_rejects_invalid_ancestry();
+    failures += header_sync_rejects_negative_locator_tip();
+    failures += header_sync_rejects_invalid_request_times();
+    failures += header_sync_rejects_invalid_peer_id();
 
     return failures;
 }

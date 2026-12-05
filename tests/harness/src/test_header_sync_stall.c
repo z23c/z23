@@ -30,6 +30,7 @@
 #include "net/net.h"
 #include "sync/sync_planner.h"
 #include "net/netaddr.h"
+#include "chain/chain.h"
 
 /* Helper: build a minimal p2p_node for testing stall detection. */
 static struct p2p_node make_stall_node(int starting_height, bool inbound,
@@ -376,6 +377,122 @@ static int check_inbound_fallback_rules(void)
     return failures;
 }
 
+static int check_header_counter_boundaries(void)
+{
+    struct p2p_node n = make_stall_node(10000, false, 1000);
+
+    printf("header_sync_stall: delivery counters saturate at their limits... ");
+    n.total_headers_delivered = UINT64_MAX - 1;
+    syncsvc_note_headers_received(&n, 10);
+    bool total_saturated = n.total_headers_delivered == UINT64_MAX;
+    n.getheaders_stale_count = INT_MAX;
+    syncsvc_note_headers_received(&n, 0);
+    bool stale_saturated = n.getheaders_stale_count == INT_MAX;
+
+    n = make_stall_node(10000, false, 1000);
+    n.last_getheaders_time = 123;
+    n.last_useful_headers_time = 456;
+    n.total_headers_delivered = 7;
+    n.getheaders_stale_count = 4;
+    syncsvc_note_headers_received(&n, 2001);
+    bool oversized_ignored = n.last_getheaders_time == 123 &&
+                             n.last_useful_headers_time == 456 &&
+                             n.total_headers_delivered == 7 &&
+                             n.getheaders_stale_count == 4;
+    bool ok = total_saturated && stale_saturated && oversized_ignored;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int check_backward_clock_boundaries(void)
+{
+    printf("header_sync_stall: backward and negative clocks never stall... ");
+    bool backward = !syncsvc_is_header_sync_stalled(
+        SYNC_HEADERS_DOWNLOAD, 5000, 1000, 999);
+    bool negative_last = !syncsvc_is_header_sync_stalled(
+        SYNC_HEADERS_DOWNLOAD, 5000, -1000, 0);
+    bool max_now_safe = syncsvc_is_header_sync_stalled(
+        SYNC_HEADERS_DOWNLOAD, 5000, 1, INT64_MAX);
+
+    struct p2p_node n = make_stall_node(10000, false, 0);
+    n.last_useful_headers_time = -1000;
+    bool stale_refused = !syncsvc_should_disconnect_stale_header_peer(
+        &n, 100, 100, 0, 0);
+    n.time_connected = -1000;
+    n.last_useful_headers_time = 0;
+    bool body_refused = !syncsvc_should_disconnect_body_stalled_peer(
+        &n, 100, 0, SYNC_BODY_STALL_MIN_TIMEOUTS, 0);
+
+    bool ok = backward && negative_last && max_now_safe && stale_refused &&
+              body_refused;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int check_invalid_peer_id_refused(void)
+{
+    struct p2p_node n = make_stall_node(10000, false, 1000);
+    n.id = -1;
+
+    printf("header_sync_stall: negative peer IDs are refused cleanly... ");
+    bool header_refused = !syncsvc_should_disconnect_stale_header_peer(
+        &n, 100, 100, 0, 1120);
+    bool body_refused = !syncsvc_should_disconnect_body_stalled_peer(
+        &n, 100, 0, SYNC_BODY_STALL_MIN_TIMEOUTS, 1120);
+    bool fallback_refused = !syncsvc_should_request_headers_with_fallback(
+        &n, 100, 1120, true);
+    bool ok = header_refused && body_refused && fallback_refused;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int check_clean_peer_handoff_on_stall(void)
+{
+    struct p2p_node stale = make_stall_node(10000, false, 1000);
+    struct p2p_node replacement = make_stall_node(10000, true, 1120);
+    replacement.id = 2;
+    replacement.state = PEER_ACTIVE;
+
+    printf("header_sync_stall: stalled peer hands off to one fresh peer... ");
+    bool evict_stale = syncsvc_should_disconnect_stale_header_peer(
+        &stale, 100, 100, 0, 1120);
+    bool stall_active = syncsvc_is_header_sync_stalled(
+        SYNC_HEADERS_DOWNLOAD, 5000, 1000, 1120);
+    bool ask_replacement = syncsvc_should_request_headers_with_fallback(
+        &replacement, 100, 1120, stall_active);
+    syncsvc_note_headers_requested(&replacement, 1120);
+    bool no_duplicate = !syncsvc_should_request_headers_with_fallback(
+        &replacement, 100, 1121, stall_active);
+    replacement.last_getheaders_time = 2000;
+    bool backward_safe = !syncsvc_should_request_headers_with_fallback(
+        &replacement, 100, 1120, stall_active);
+    bool ok = evict_stale && stall_active && ask_replacement &&
+              no_duplicate && backward_safe;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int check_unbounded_contiguous_ancestry(void)
+{
+    enum { CHAIN_HEIGHT = 2050 };
+    struct block_index chain[CHAIN_HEIGHT];
+    struct uint256 genesis_hash = {0};
+
+    memset(chain, 0, sizeof(chain));
+    chain[0].phashBlock = &genesis_hash;
+    for (size_t i = 0; i < (size_t)CHAIN_HEIGHT; i++) {
+        chain[i].nHeight = (int)i;
+        if (i > 0)
+            chain[i].pprev = &chain[i - 1];
+    }
+
+    printf("header_sync_stall: contiguous ancestry beyond 2048 accepted... ");
+    bool ok = syncsvc_headers_chain_from_tip(&chain[CHAIN_HEIGHT - 1],
+                                             &chain[0], 0);
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_header_sync_stall(void)
 {
     int failures = 0;
@@ -391,6 +508,11 @@ int test_header_sync_stall(void)
     failures += check_whitelist_exemption_seam();
     failures += check_header_stall_detection_states();
     failures += check_inbound_fallback_rules();
+    failures += check_header_counter_boundaries();
+    failures += check_backward_clock_boundaries();
+    failures += check_invalid_peer_id_refused();
+    failures += check_clean_peer_handoff_on_stall();
+    failures += check_unbounded_contiguous_ancestry();
 
     return failures;
 }
