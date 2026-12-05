@@ -100,12 +100,14 @@ endif
 ifneq ($(words $(ZCL_SUB_SELECTED)),1)
 $(error t-sub requires a single subsystem; use make t-sub-list)
 endif
+ifneq ($(ZCL_SUB_SELECTED),all)
 ifeq ($(filter $(ZCL_SUBSYSTEMS),$(ZCL_SUB_SELECTED)),)
 $(error unknown t-sub subsystem '$(SUB)'; use make t-sub-list)
 endif
 t-sub: private export ZCL_SUB_TEST_ONLY := $(ONLY)
 t-sub: $(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT) $(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED).inputs.txt
 	@"$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT)" "$$ZCL_SUB_TEST_ONLY"
+endif
 endif
 
 ZCL_SUB_OBJ_FLAGS := -ffunction-sections -fdata-sections -MMD -MP
@@ -164,6 +166,8 @@ endef
 # Keep it with the local history by default. Reuse the same signer on warm runs.
 # The default nonce is fixed for reproducible single runs. Supply successive
 # AUDIT_NONCE values for periodic auditing (one hit in every 32 per closure).
+# ZCL_SUB_VMMR_STORE, ZCL_SUB_VMMR_NONCE, and ZCL_SUB_VMMR_FORCE_COLD are sweep
+# aliases and apply only inside the SUB=all rule below.
 VMMR_STORE ?= $(BUILD_DIR)/vmmr-sub
 VMMR_SIGNER_HOME ?= $(abspath $(VMMR_STORE))/state
 AUDIT_NONCE ?= 1
@@ -176,6 +180,118 @@ endif
 zcl_sub_quote = '$(subst ','"'"',$(1))'
 
 .PHONY: t-sub-vmmr zcl-sub-check-build-id
+ifeq ($(ZCL_SUB_SELECTED),all)
+# Sweep spellings. A command-line VMMR_STORE, AUDIT_NONCE, or FORCE_COLD still
+# wins. Single-subsystem runs do not consult these aliases.
+ifdef ZCL_SUB_VMMR_STORE
+VMMR_STORE := $(ZCL_SUB_VMMR_STORE)
+endif
+ifdef ZCL_SUB_VMMR_NONCE
+AUDIT_NONCE := $(ZCL_SUB_VMMR_NONCE)
+endif
+ifdef ZCL_SUB_VMMR_FORCE_COLD
+FORCE_COLD := $(ZCL_SUB_VMMR_FORCE_COLD)
+endif
+# Prerequisites are the whole set, so -j builds every subsystem together.
+# The recipe then runs ZCL_SUBSYSTEMS in list order and counts outcomes.
+# A verdict is one line of nine single-space fields, checked with POSIX awk.
+# $(...) drops trailing newlines, so a sentinel keeps the child's exact stdout.
+# Exactly one trailing newline is accepted; a blank line after the verdict fails.
+# A shell glob star accepts elapsed_us=1junk, and {64} is not portable awk.
+# closure= is 8 bytes plus 64 lowercase hex digits, so that field's length is 72.
+t-sub: private export ZCL_SUB_TEST_ONLY := $(ONLY)
+t-sub: $(foreach s,$(ZCL_SUBSYSTEMS),$(BIN_DIR)/test_sub_$(s)$(ZCL_SUB_EXEEXT))
+	@set -euf; \
+	  passed=0; failed=0; \
+	  for sub in $(ZCL_SUBSYSTEMS); do \
+	    if "$(BIN_DIR)/test_sub_$$sub$(ZCL_SUB_EXEEXT)" "$$ZCL_SUB_TEST_ONLY"; then \
+	      passed=$$((passed + 1)); \
+	    else \
+	      failed=$$((failed + 1)); \
+	    fi; \
+	  done; \
+	  printf '%s\n' "SUBSYSTEM RUN ALL total=$(words $(ZCL_SUBSYSTEMS)) passed=$$passed failed=$$failed"; \
+	  [ "$$failed" -eq 0 ]
+
+t-sub-vmmr: $(foreach s,$(ZCL_SUBSYSTEMS),$(BIN_DIR)/test_sub_$(s)$(ZCL_SUB_EXEEXT)) \
+	$(foreach s,$(ZCL_SUBSYSTEMS),$(BIN_DIR)/test_sub_$(s).inputs.txt) \
+	$(ZCL_SUB_VMMR_BIN)
+	@set -euf; \
+	  case $(call zcl_sub_quote,$(FORCE_COLD)) in \
+	    0) cold= ;; \
+	    1) cold=--force-cold ;; \
+	    *) printf '%s\n' 'FORCE_COLD must be 0 or 1' >&2; exit 2 ;; \
+	  esac; \
+	  policy=; \
+	  if policy_line=$$($(ZCL_SUB_HASH) tools/dev/test_subsystems.mk); then \
+	    policy=$${policy_line%% *}; \
+	  fi; \
+	  ran=0; skipped=0; audit=0; failed=0; \
+	  nl=$$(printf '\n.'); nl=$${nl%.}; \
+	  for sub in $(ZCL_SUBSYSTEMS); do \
+	    build_id=; \
+	    id_file="$(BUILD_DIR)/sub-obj/$$sub/build-id"; \
+	    if [ -r "$$id_file" ]; then \
+	      IFS= read -r build_id < "$$id_file" || build_id=; \
+	    fi; \
+	    if [ -z "$$build_id" ] || [ -z "$$policy" ]; then \
+	      printf '%s\n' "sub-vmmr: $$sub build-id or policy-id missing" >&2; \
+	      failed=$$((failed + 1)); \
+	      continue; \
+	    fi; \
+	    rc=0; \
+	    raw=$$(set +e; XDG_STATE_HOME=$(call zcl_sub_quote,$(abspath $(VMMR_SIGNER_HOME))) \
+	      "$(ZCL_SUB_VMMR_BIN)" --root "$(CURDIR)" \
+	      --store $(call zcl_sub_quote,$(abspath $(VMMR_STORE))) --sub "$$sub" \
+	      --bin "$(BIN_DIR)/test_sub_$$sub$(ZCL_SUB_EXEEXT)" \
+	      --manifest "$(BIN_DIR)/test_sub_$$sub.inputs.txt" \
+	      --build-id "$$build_id" --policy-id "$$policy" \
+	      --nonce $(call zcl_sub_quote,$(AUDIT_NONCE)) $$cold; r=$$?; printf '.'; exit $$r) || rc=$$?; \
+	    raw=$${raw%.}; \
+	    if [ -n "$$raw" ]; then printf '%s' "$$raw"; case "$$raw" in *$$nl) ;; *) printf '\n' ;; esac; fi; \
+	    if [ "$$rc" -ne 0 ]; then \
+	      failed=$$((failed + 1)); \
+	    else \
+	      case "$$raw" in \
+	        *$$nl) \
+	          line=$${raw%$$nl}; \
+	          case "$$line" in \
+	            *$$nl*) failed=$$((failed + 1)) ;; \
+	            *) \
+	              verdict_kind=$$(printf '%s\n' "$$line" | LC_ALL=C awk -v subname="$$sub" ' \
+	                BEGIN { kind = "failed" } \
+	                NR == 1 { \
+	                  n = split($$0, f, " "); \
+	                  joined = f[1] " " f[2] " " f[3] " " f[4] " " f[5] " " f[6] " " f[7] " " f[8] " " f[9]; \
+	                  if (n == 9 && $$0 == joined && \
+	                      f[1] == "SUBSYSTEM" && f[2] == "VMMR" && f[3] == "VERDICT" && \
+	                      f[4] == ("sub=" subname) && \
+	                      f[7] ~ /^elapsed_us=[0-9]+$$/ && \
+	                      f[8] ~ /^inputs_hashed=[0-9]+$$/ && \
+	                      f[9] ~ /^closure=[0-9a-f]+$$/ && length(f[9]) == 72) { \
+	                    if (f[5] == "outcome=SUB_RAN_PASSED_RECORDED" && f[6] == "child_exit=0") \
+	                      kind = "ran"; \
+	                    else if (f[5] == "outcome=SUB_SKIPPED_VERIFIED" && f[6] == "child_exit=-1") \
+	                      kind = "skipped"; \
+	                    else if (f[5] == "outcome=SUB_RAN_PASSED_AUDIT" && f[6] == "child_exit=0") \
+	                      kind = "audit"; \
+	                  } \
+	                } \
+	                END { if (NR != 1) kind = "failed"; printf "%s\n", kind }'); \
+	              case "$$verdict_kind" in \
+	                ran) ran=$$((ran + 1)) ;; \
+	                skipped) skipped=$$((skipped + 1)) ;; \
+	                audit) audit=$$((audit + 1)) ;; \
+	                *) failed=$$((failed + 1)) ;; \
+	              esac ;; \
+	          esac ;; \
+	        *) failed=$$((failed + 1)) ;; \
+	      esac; \
+	    fi; \
+	  done; \
+	  printf '%s\n' "SUBSYSTEM VMMR ALL total=$(words $(ZCL_SUBSYSTEMS)) ran=$$ran skipped=$$skipped audit=$$audit failed=$$failed"; \
+	  [ "$$failed" -eq 0 ]
+else
 t-sub-vmmr: $(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT) \
 	$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED).inputs.txt $(ZCL_SUB_VMMR_BIN)
 	@set -eu; \
@@ -192,6 +308,7 @@ t-sub-vmmr: $(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT) \
 	    --manifest "$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED).inputs.txt" \
 	    --build-id "$$build_id" --policy-id "$${policy%% *}" \
 	    --nonce $(call zcl_sub_quote,$(AUDIT_NONCE)) "$$@"
+endif
 
 # Section GC retains the subsystem runner and its signing/CAS path while
 # discarding the other proof, admission and node-facing entry points.
