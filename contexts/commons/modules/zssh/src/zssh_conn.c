@@ -108,10 +108,17 @@ static bool msg_known(uint8_t m)
     return false;
 }
 
+static bool conn_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 static bool ns_eq(struct zssh_namelist l, const char *lit)
 {
     size_t n = strlen(lit);
-    return l.len == n && (n == 0 || memcmp(l.p, lit, n) == 0);
+    return l.len == n && conn_ct_eq(l.p, (const uint8_t *)lit, n);
 }
 
 /* ======================================================================== *
@@ -149,12 +156,19 @@ static enum zssh_error ctrl_begin(struct zssh_impl *s, struct zssh_wr *w)
     return ZSSH_E_NONE;
 }
 
+static bool rekey_counters_valid(const struct zssh_pkt_dir *d)
+{
+    return d->packets < ZSSH_MAX_SESSION_PACKETS && d->bytes <= ZSSH_MAX_SESSION_BYTES;
+}
+
 enum zssh_error zssh_conn_commit(struct zssh_impl *s, const struct zssh_wr *w)
 {
     uint8_t pad[ZSSH_PAD_RANDOM_MAX];
     size_t total = 0;
     if (!w || !w->p || w->off == 0) ZSSH_FAIL(ZSSH_E_INTERNAL, "no payload to commit");
     if (!zssh_wr_ok(w)) ZSSH_FAIL(ZSSH_E_TOO_LARGE, "payload builder overflowed");
+    if (!rekey_counters_valid(&s->tx))
+        ZSSH_FAIL(ZSSH_E_REKEY_LIMIT, "transmit rekey counters exceed session bounds");
     uint8_t *base = w->p - ZSSH_PKT_HDR;
     size_t cap = ZSSH_PKT_HDR + w->cap + ZSSH_PAD_RANDOM_MAX + ZSSH_TAG_LEN;
     if (!s->rand(s->rand_ctx, pad, sizeof pad)) {
@@ -184,6 +198,20 @@ static enum zssh_error queue_disconnect(struct zssh_impl *s, enum zssh_disconnec
     return e;
 }
 
+static void wipe_tx_scratch(struct zssh_impl *s)
+{
+    struct zssh_txq *q = &s->txq;
+    if (q->head > q->tail || q->tail > sizeof q->buf) {
+        memory_cleanse(q, sizeof *q);
+        zssh_txq_init(q);
+        return;
+    }
+    /* Committed bytes stay drainable; every other queue byte is scratch. */
+    memory_cleanse(q->buf, q->head);
+    memory_cleanse(q->buf + q->tail, sizeof q->buf - q->tail);
+    q->reserved = 0;
+}
+
 void zssh_conn_wipe_secrets(struct zssh_impl *s)
 {
     zssh_kex_wipe(&s->kex);
@@ -192,6 +220,7 @@ void zssh_conn_wipe_secrets(struct zssh_impl *s)
     memory_cleanse(s->host_seed, sizeof s->host_seed);
     memory_cleanse(s->user_seed, sizeof s->user_seed);
     memory_cleanse(s->rxbuf, sizeof s->rxbuf);
+    wipe_tx_scratch(s);
     s->rxlen = 0;
     s->rx_total = 0;
 }
@@ -362,7 +391,10 @@ static enum zssh_error queue_kexinit(struct zssh_impl *s)
 {
     uint8_t cookie[16];
     struct zssh_wr w;
-    if (!s->rand(s->rand_ctx, cookie, sizeof cookie)) ZSSH_FAIL(ZSSH_E_RANDOM, "cookie draw failed");
+    if (!s->rand(s->rand_ctx, cookie, sizeof cookie)) {
+        memory_cleanse(cookie, sizeof cookie);
+        ZSSH_FAIL(ZSSH_E_RANDOM, "cookie draw failed");
+    }
     enum zssh_error e = ctrl_begin(s, &w);
     if (e == ZSSH_E_NONE) e = zssh_kex_build_kexinit(&s->policy, cookie, &w);
     if (e == ZSSH_E_NONE && (!zssh_wr_ok(&w) || w.off > ZSSH_KEXINIT_MAX))
@@ -374,6 +406,7 @@ static enum zssh_error queue_kexinit(struct zssh_impl *s)
         else s->kex.i_s_len = w.off;
         e = zssh_conn_commit(s, &w);
     }
+    memory_cleanse(cookie, sizeof cookie);
     return e;
 }
 
@@ -490,10 +523,71 @@ static enum zssh_error on_newkeys(struct zssh_impl *s, size_t len)
     return ZSSH_E_NONE;
 }
 
+static bool utf8_lead(uint8_t b, uint32_t *cp, size_t *extra)
+{
+    if (b >= 0xc2 && b <= 0xdf) { *cp = b & 0x1f; *extra = 1; }
+    else if (b >= 0xe0 && b <= 0xef) { *cp = b & 0x0f; *extra = 2; }
+    else if (b >= 0xf0 && b <= 0xf4) { *cp = b & 0x07; *extra = 3; }
+    else return false;
+    return true;
+}
+
+static bool disconnect_text_valid(const uint8_t *s, size_t n)
+{
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = s[i++];
+        size_t extra;
+        if (cp < 0x80) {
+            if (cp == 0) return false;
+            continue;
+        }
+        if (!utf8_lead(s[i - 1], &cp, &extra) || n - i < extra) return false;
+        for (size_t j = 0; j < extra; j++) {
+            if ((s[i] & 0xc0) != 0x80) return false;
+            cp = (cp << 6) | (s[i++] & 0x3f);
+        }
+        if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+            (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return false;
+    }
+    return true;
+}
+
+static enum zssh_error peer_disconnect(const uint8_t *p, size_t len)
+{
+    struct zssh_rd r;
+    const uint8_t *text;
+    size_t text_len;
+    zssh_rd_init(&r, p, len);
+    (void)zssh_rd_u8(&r);
+    (void)zssh_rd_u32(&r);
+    zssh_rd_string(&r, &text, &text_len);
+    if (!disconnect_text_valid(text, text_len))
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "invalid DISCONNECT description UTF-8");
+    zssh_rd_string(&r, &text, &text_len);
+    if (!zssh_rd_done(&r)) ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed DISCONNECT");
+    return ZSSH_E_PEER_DISCONNECT;
+}
+
+static enum zssh_error peer_rekey(const uint8_t *p, size_t len)
+{
+    struct zssh_rd r;
+    const uint8_t *field;
+    size_t field_len;
+    zssh_rd_init(&r, p, len);
+    if (zssh_rd_u8(&r) != ZSSH_MSG_KEXINIT) ZSSH_FAIL(ZSSH_E_PROTOCOL, "not a KEXINIT");
+    zssh_rd_bytes(&r, &field, 16);
+    for (int i = 0; i < ZSSH_KI_COUNT; i++) zssh_rd_string(&r, &field, &field_len);
+    (void)zssh_rd_bool(&r);
+    (void)zssh_rd_u32(&r);
+    if (!zssh_rd_done(&r)) ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed rekey KEXINIT");
+    ZSSH_FAIL(ZSSH_E_REKEY_UNSUPPORTED, "peer KEXINIT after NEWKEYS");
+}
+
 static enum zssh_error dispatch_kex(struct zssh_impl *s, const uint8_t *p, size_t len)
 {
     uint8_t m = p[0];
-    if (m == ZSSH_MSG_DISCONNECT) return ZSSH_E_PEER_DISCONNECT;
+    if (m == ZSSH_MSG_DISCONNECT) return peer_disconnect(p, len);
     if (!zssh_kex_msg_allowed(m, s->kex_phase)) {
         if (s->kex_phase == ZSSH_KP_WAIT_KEXINIT)
             ZSSH_FAIL(ZSSH_E_STRICT_KEX_REQUIRED, "message %u before KEXINIT", (unsigned)m);
@@ -702,10 +796,9 @@ static enum zssh_error dispatch_post(struct zssh_impl *s, const uint8_t *p, size
 {
     uint8_t m = p[0];
     if (!msg_known(m)) return unimplemented_once(s);
-    if (m == ZSSH_MSG_DISCONNECT) return ZSSH_E_PEER_DISCONNECT;
+    if (m == ZSSH_MSG_DISCONNECT) return peer_disconnect(p, len);
     if (m == ZSSH_MSG_IGNORE || m == ZSSH_MSG_DEBUG) return ZSSH_E_NONE;
-    if (m == ZSSH_MSG_KEXINIT)
-        ZSSH_FAIL(ZSSH_E_REKEY_UNSUPPORTED, "peer KEXINIT after NEWKEYS");
+    if (m == ZSSH_MSG_KEXINIT) return peer_rekey(p, len);
     if (m == ZSSH_MSG_SERVICE_REQUEST || m == ZSSH_MSG_SERVICE_ACCEPT)
         return handle_service(s, m, p, len);
     if (m >= ZSSH_MSG_USERAUTH_REQUEST && m <= ZSSH_MSG_USERAUTH_PK_OK)
@@ -754,7 +847,7 @@ static enum zssh_error version_line_done(struct zssh_impl *s)
     size_t n = s->rxlen;
     bool cr = n > 0 && s->rxbuf[n - 1] == '\r';
     size_t len = cr ? n - 1 : n;
-    if (len < 4 || memcmp(s->rxbuf, "SSH-", 4) != 0) {
+    if (len < 4 || !conn_ct_eq(s->rxbuf, (const uint8_t *)"SSH-", 4)) {
         /* RFC 4253 4.2: only a client tolerates text before the banner. */
         if (s->role != ZSSH_ROLE_CLIENT || s->prebanner_lines >= ZSSH_MAX_PREBANNER_LINES)
             ZSSH_FAIL(ZSSH_E_VERSION, "no identification string");
@@ -762,7 +855,7 @@ static enum zssh_error version_line_done(struct zssh_impl *s)
         s->rxlen = 0;
         return ZSSH_E_NONE;
     }
-    if (!cr || len <= 8 || memcmp(s->rxbuf, "SSH-2.0-", 8) != 0)
+    if (!cr || len <= 8 || !conn_ct_eq(s->rxbuf, (const uint8_t *)"SSH-2.0-", 8))
         ZSSH_FAIL(ZSSH_E_VERSION, "unsupported identification string");
     for (size_t i = 0; i < len; i++)
         if (s->rxbuf[i] < 0x20 || s->rxbuf[i] > 0x7e)
@@ -823,7 +916,9 @@ static enum zssh_error rx_dispatch(struct zssh_impl *s)
     const uint8_t *pl = nullptr;
     size_t pln = 0;
     size_t total = s->rx_total;
-    enum zssh_error e = zssh_pkt_open(&s->rx, s->rxbuf, total, &pl, &pln);
+    enum zssh_error e = ZSSH_E_REKEY_LIMIT;
+    if (!rekey_counters_valid(&s->rx)) ZSSH_LOG("receive rekey counters exceed session bounds");
+    else e = zssh_pkt_open(&s->rx, s->rxbuf, total, &pl, &pln);
     if (e == ZSSH_E_NONE) e = zssh_conn_dispatch(s, pl, pln);
     memory_cleanse(s->rxbuf, total);
     s->rxlen = 0;

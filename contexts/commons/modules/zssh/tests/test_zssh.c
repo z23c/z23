@@ -60,6 +60,8 @@ static uint8_t g_outbuf[OUTBUF + 512];
 
 enum hmode { HM_NONE, HM_IGN_EARLY, HM_IGN_MID, HM_ZERO_QS, HM_FLIP_SIG, HM_BREAK_STRICT };
 static enum hmode g_hm;
+static uint8_t g_early_msg;
+static bool g_early_bad_utf8;
 
 struct drive {
     size_t in_chunk, out_chunk;
@@ -95,17 +97,25 @@ static size_t after_version(const uint8_t *b, size_t n)
     return 0;
 }
 
-/* Client side: splice one SSH_MSG_IGNORE packet into the first flight. */
+/* Client side: splice one hand-crafted packet into the first flight. */
 static size_t hook_insert_ignore(uint8_t *b, size_t n, size_t cap)
 {
     if (g_d.hook_calls[CL]++ != 0) return n;
     size_t off = after_version(b, n);
     if (g_hm == HM_IGN_MID && off + 4 <= n) off += 4u + zssh_get_u32(b + off);
-    static const uint8_t ign[16] = { 0, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (off > n || n + sizeof ign > cap) return n;
-    memmove(b + off + sizeof ign, b + off, n - off);
-    memcpy(b + off, ign, sizeof ign);
-    return n + sizeof ign;
+    uint8_t ign[24] = { 0, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    size_t wire = 16;
+    if (g_early_msg == ZSSH_MSG_DISCONNECT) {
+        wire = sizeof ign; ign[3] = 20; ign[4] = g_early_bad_utf8 ? 5 : 6; ign[5] = g_early_msg; ign[9] = 11;
+        if (g_early_bad_utf8) { ign[13] = 1; ign[14] = 0xc0; }
+    } else if (g_early_msg) {
+        ign[4] = 10; ign[5] = g_early_msg;
+        memset(ign + 6, 0, sizeof ign - 6u);
+    }
+    if (off > n || n + wire > cap) return n;
+    memmove(b + off + wire, b + off, n - off);
+    memcpy(b + off, ign, wire);
+    return n + wire;
 }
 
 /* Server side: damage the KEX reply (31) in the chosen way. */
@@ -248,34 +258,19 @@ static void pair_init(const struct opt *o, size_t in_chunk, size_t out_chunk)
     CHECK(b == ZSSH_OK || g_arm_who == SV);
 }
 
-static bool both_state(enum zssh_state s)
-{
-    return zssh_state(&g_conn[CL]) == s && zssh_state(&g_conn[SV]) == s;
-}
+static bool both_state(enum zssh_state s) { return zssh_state(&g_conn[CL]) == s && zssh_state(&g_conn[SV]) == s; }
 
 static bool handshake(const struct opt *o, size_t in_chunk, size_t out_chunk)
-{
-    pair_init(o, in_chunk, out_chunk);
-    run_quiet();
-    return both_state(ZSSH_STATE_CHANNEL);
-}
+{ pair_init(o, in_chunk, out_chunk); run_quiet(); return both_state(ZSSH_STATE_CHANNEL); }
 
-static void kex_secrets_gone(int i)
-{
-    struct zssh_impl *s = IMPL(i);
-    CHECK(all_zero(s->kex.x25519_sk, sizeof s->kex.x25519_sk));
-    CHECK(all_zero(s->kex.mlkem_dk, sizeof s->kex.mlkem_dk));
+static void kex_secrets_gone(int i) { struct zssh_impl *s = IMPL(i);
+    CHECK(all_zero(s->kex.x25519_sk, sizeof s->kex.x25519_sk)); CHECK(all_zero(s->kex.mlkem_dk, sizeof s->kex.mlkem_dk));
     CHECK(all_zero(s->kex.k, sizeof s->kex.k));
 }
 
-static void all_secrets_gone(int i)
-{
-    struct zssh_impl *s = IMPL(i);
-    kex_secrets_gone(i);
-    CHECK(all_zero(s->host_seed, sizeof s->host_seed));
-    CHECK(all_zero(s->user_seed, sizeof s->user_seed));
-    CHECK(all_zero(s->tx.key, sizeof s->tx.key));
-    CHECK(all_zero(s->rx.key, sizeof s->rx.key));
+static void all_secrets_gone(int i) { struct zssh_impl *s = IMPL(i); kex_secrets_gone(i);
+    CHECK(all_zero(s->host_seed, sizeof s->host_seed)); CHECK(all_zero(s->user_seed, sizeof s->user_seed));
+    CHECK(all_zero(s->tx.key, sizeof s->tx.key)); CHECK(all_zero(s->rx.key, sizeof s->rx.key));
     CHECK(all_zero(s->rxbuf, sizeof s->rxbuf));
 }
 
@@ -455,9 +450,7 @@ static void g_init_refusals(void)
 }
 
 /* ---- version exchange ----------------------------------------------------- */
-static void fresh(int role_idx, enum zssh_role role)
-{
-    g_rng[role_idx] = (struct rng){ 77, 0, 0 };
+static void fresh(int role_idx, enum zssh_role role) { g_rng[role_idx] = (struct rng){ 77, 0, 0 };
     struct zssh_config cfg = { .role = role, .rand = rng_fn, .rand_ctx = &g_rng[role_idx],
         .kex_allowed = 3, .user = "relay" };
     if (role == ZSSH_ROLE_SERVER) { cfg.host_seed = g_hseed; cfg.authorized_user_pk = g_upk; }
@@ -466,19 +459,12 @@ static void fresh(int role_idx, enum zssh_role role)
 }
 
 static enum zssh_status feed_all(int i, const char *s, size_t n, size_t *consumed)
-{
-    return zssh_input(&g_conn[i], (const uint8_t *)s, n, consumed);
-}
+{ return zssh_input(&g_conn[i], (const uint8_t *)s, n, consumed); }
 
 static void version_fails(int i, enum zssh_role role, const char *s, size_t n)
-{
-    size_t c = 0;
-    fresh(i, role);
-    CHECK(feed_all(i, s, n, &c) == ZSSH_STATUS_FAILED);
-    CHECK(zssh_error(&g_conn[i]) == ZSSH_E_VERSION);
-    CHECK(c <= n);
-    size_t c2 = 99;
-    CHECK(feed_all(i, "x", 1, &c2) == ZSSH_STATUS_FAILED && c2 == 0);   /* sticky */
+{ size_t c = 0, c2 = 99; fresh(i, role);
+    CHECK(feed_all(i, s, n, &c) == ZSSH_STATUS_FAILED); CHECK(zssh_error(&g_conn[i]) == ZSSH_E_VERSION);
+    CHECK(c <= n); CHECK(feed_all(i, "x", 1, &c2) == ZSSH_STATUS_FAILED && c2 == 0);   /* sticky */
     CHECK(zssh_error(&g_conn[i]) == ZSSH_E_VERSION);
 }
 
@@ -655,11 +641,7 @@ static void g_transcript_equal(void)
 
 /* ---- key exchange negatives ------------------------------------------------ */
 static void expect_pair_failed(int i, enum zssh_error e)
-{
-    CHECK(zssh_state(&g_conn[i]) == ZSSH_STATE_FAILED);
-    CHECK(zssh_error(&g_conn[i]) == e);
-    all_secrets_gone(i);
-}
+{ CHECK(zssh_state(&g_conn[i]) == ZSSH_STATE_FAILED); CHECK(zssh_error(&g_conn[i]) == e); all_secrets_gone(i); }
 
 static void g_kex_negative(void)
 {
@@ -729,13 +711,21 @@ static void g_kex_negative(void)
     g_hm = HM_IGN_MID;
     run_quiet();
     expect_pair_failed(SV, ZSSH_E_PROTOCOL);
-    /* a DISCONNECT at the same spot is honoured (allowed in every phase) */
-    opt_default(&o);
-    pair_init(&o, 1u << 20, 65536);
-    run_quiet();
-    CHECK(both_state(ZSSH_STATE_CHANNEL));
+    static const uint8_t bad_phase[] = { ZSSH_MSG_USERAUTH_REQUEST, ZSSH_MSG_CHANNEL_OPEN,
+                                         ZSSH_MSG_CHANNEL_REQUEST };
+    for (size_t i = 0; i < sizeof bad_phase; i++) {
+        g_early_msg = bad_phase[i]; pair_init(&o, 1u << 20, 65536); g_hm = HM_IGN_EARLY; run_quiet();
+        expect_pair_failed(SV, ZSSH_E_STRICT_KEX_REQUIRED);
+    }
+    g_early_msg = ZSSH_MSG_USERAUTH_REQUEST;
+    pair_init(&o, 1u << 20, 65536); g_hm = HM_IGN_MID; run_quiet(); expect_pair_failed(SV, ZSSH_E_PROTOCOL);
+    g_early_msg = 0;
+    /* Complete DISCONNECT packets are honoured during initial KEX; bad UTF-8 is refused. */
+    opt_default(&o); g_early_msg = ZSSH_MSG_DISCONNECT;
+    pair_init(&o, 1u << 20, 65536); g_hm = HM_IGN_EARLY; run_quiet(); expect_pair_failed(SV, ZSSH_E_PEER_DISCONNECT);
+    g_early_bad_utf8 = true; pair_init(&o, 1u << 20, 65536); g_hm = HM_IGN_EARLY; run_quiet(); expect_pair_failed(SV, ZSSH_E_PROTOCOL);
+    g_early_msg = 0; g_early_bad_utf8 = false;
 }
-
 /* ---- authentication --------------------------------------------------------- */
 static size_t mk_auth(uint8_t *buf, int kind, const uint8_t *seed, const uint8_t *pk)
 {
@@ -896,21 +886,12 @@ static void g_wrong_user_key(void)
 
 /* ---- post-auth raw messages ------------------------------------------------- */
 static unsigned raw_roundtrip(const uint8_t *pl, size_t n)
-{
-    size_t rl = 0;
-    raw_send(CL, pl, n);
-    step(SV);
-    return raw_next(CL, SV, &rl) ? g_raw[0] : 0;
-}
+{ size_t rl = 0; raw_send(CL, pl, n); step(SV); return raw_next(CL, SV, &rl) ? g_raw[0] : 0; }
 
 /* g_raw holds the server's last packet, which must be its DISCONNECT. */
 static void server_failed_with(enum zssh_error e, unsigned disc_reason)
-{
-    CHECK(zssh_state(&g_conn[SV]) == ZSSH_STATE_FAILED && zssh_error(&g_conn[SV]) == e);
-    CHECK(g_raw[0] == ZSSH_MSG_DISCONNECT);
-    CHECK(zssh_get_u32(g_raw + 1) == disc_reason);
-    all_secrets_gone(SV);
-}
+{ CHECK(zssh_state(&g_conn[SV]) == ZSSH_STATE_FAILED); CHECK(zssh_error(&g_conn[SV]) == e);
+  CHECK(g_raw[0] == ZSSH_MSG_DISCONNECT); CHECK(zssh_get_u32(g_raw + 1) == disc_reason); all_secrets_gone(SV); }
 
 static void g_post_auth_messages(void)
 {
@@ -933,14 +914,17 @@ static void g_post_auth_messages(void)
     CHECK(zssh_state(&g_conn[SV]) == ZSSH_STATE_FAILED && zssh_error(&g_conn[SV]) == ZSSH_E_REKEY_UNSUPPORTED);
     all_secrets_gone(SV);
     /* and from the server side towards the client */
-    snap_restore(1);
-    pol.role = ZSSH_ROLE_SERVER;
-    zssh_wr_init(&w, ki, sizeof ki);
-    CHECK(zssh_kex_build_kexinit(&pol, cookie, &w) == ZSSH_E_NONE);
-    raw_send(SV, ki, w.off);
-    step(CL);
-    CHECK(zssh_error(&g_conn[CL]) == ZSSH_E_REKEY_UNSUPPORTED);
-    CHECK(raw_next(SV, CL, &rl) && g_raw[0] == ZSSH_MSG_DISCONNECT);
+    snap_restore(1); pol.role = ZSSH_ROLE_SERVER; zssh_wr_init(&w, ki, sizeof ki);
+    CHECK(zssh_kex_build_kexinit(&pol, cookie, &w) == ZSSH_E_NONE); raw_send(SV, ki, w.off); step(CL);
+    CHECK(zssh_error(&g_conn[CL]) == ZSSH_E_REKEY_UNSUPPORTED); CHECK(raw_next(SV, CL, &rl) && g_raw[0] == ZSSH_MSG_DISCONNECT);
+    /* A well-formed rekey KEXINIT above the initial-KEX cap is still REKEY_UNSUPPORTED. */
+    snap_restore(1); pol.role = ZSSH_ROLE_CLIENT; static uint8_t long_rekey[ZSSH_KEXINIT_MAX + 1u];
+    zssh_wr_init(&w, long_rekey, sizeof long_rekey); CHECK(zssh_kex_build_kexinit(&pol, cookie, &w) == ZSSH_E_NONE);
+    size_t extra = sizeof long_rekey - w.off, names = zssh_get_u32(long_rekey + 17);
+    memmove(long_rekey + 21 + names + extra, long_rekey + 21 + names, w.off - 21 - names);
+    memset(long_rekey + 21 + names, 'x', extra); zssh_put_u32(long_rekey + 17, (uint32_t)(names + extra));
+    CHECK(raw_roundtrip(long_rekey, sizeof long_rekey) == ZSSH_MSG_DISCONNECT);
+    server_failed_with(ZSSH_E_REKEY_UNSUPPORTED, ZSSH_DISC_KEY_EXCHANGE_FAILED);
 
     /* unknown message: UNIMPLEMENTED once (with the packet's sequence number), then ignored */
     snap_restore(1);
@@ -1016,6 +1000,25 @@ static void g_post_auth_messages(void)
     uint8_t dis[1 + 4 + 4 + 4] = { ZSSH_MSG_DISCONNECT, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0 };
     CHECK(raw_roundtrip(dis, sizeof dis) == 0);
     CHECK(zssh_state(&g_conn[SV]) == ZSSH_STATE_FAILED && zssh_error(&g_conn[SV]) == ZSSH_E_PEER_DISCONNECT);
+    static const uint8_t short_dis[] = { ZSSH_MSG_DISCONNECT }, bad_dis[] = { ZSSH_MSG_DISCONNECT, 0,0,0,11, 0,0,0,1 };
+    static const uint8_t trailing_dis[] = { ZSSH_MSG_DISCONNECT, 0,0,0,11, 0,0,0,0, 0,0,0,0, 0 }, short_rekey[] = { ZSSH_MSG_KEXINIT };
+    static const struct { const uint8_t *p; size_t n; enum zssh_error e; } malformed[] = {
+        { short_dis, sizeof short_dis, ZSSH_E_PROTOCOL }, { bad_dis, sizeof bad_dis, ZSSH_E_PROTOCOL },
+        { trailing_dis, sizeof trailing_dis, ZSSH_E_PROTOCOL }, { short_rekey, sizeof short_rekey, ZSSH_E_PROTOCOL },
+    };
+    for (size_t i = 0; i < sizeof malformed / sizeof malformed[0]; i++) {
+        snap_restore(1);
+        CHECK(raw_roundtrip(malformed[i].p, malformed[i].n) == ZSSH_MSG_DISCONNECT);
+        server_failed_with(malformed[i].e, ZSSH_DISC_PROTOCOL_ERROR);
+    }
+    /* An exec request is refused until authentication and channel confirmation. */
+    auth_pause();
+    zssh_wr_init(&w, buf, sizeof buf);
+    zssh_wr_u8(&w, ZSSH_MSG_CHANNEL_REQUEST); zssh_wr_u32(&w, 0); zssh_wr_cstr(&w, "exec");
+    zssh_wr_bool(&w, true); zssh_wr_cstr(&w, "true");
+    raw_send(CL, buf, w.off); step(SV);
+    CHECK(raw_next(CL, SV, &rl) && g_raw[0] == ZSSH_MSG_DISCONNECT);
+    server_failed_with(ZSSH_E_PROTOCOL, ZSSH_DISC_PROTOCOL_ERROR);
 }
 
 /* ---- back-pressure ---------------------------------------------------------- */
@@ -1450,45 +1453,47 @@ static void g_misuse(void)
 
 #include "test_zssh_e2e.inc"  /* bulk-transfer and review-round groups (1500-line ceiling) */
 
+static void g_failure_zeroization(void)
+{
+    uint8_t secret[1000], committed[1100];
+    size_t acc = 0;
+    memset(secret, 0xa5, sizeof secret); fresh_channel();
+    CHECK(zssh_channel_send(&g_conn[CL], secret, sizeof secret, &acc) == ZSSH_OK && acc == sizeof secret);
+    struct zssh_txq *q = &IMPL(CL)->txq;
+    size_t pending = zssh_txq_pending(q);
+    CHECK(pending <= sizeof committed); memcpy(committed, q->buf + q->head, pending);
+    g_rng[CL].fail_at = g_rng[CL].calls + 1u;
+    CHECK(zssh_channel_send(&g_conn[CL], secret, sizeof secret, &acc) == ZSSH_FAILED && acc == 0);
+    CHECK(zssh_txq_pending(q) == pending && memcmp(q->buf + q->head, committed, pending) == 0);
+    CHECK(q->reserved == 0);
+    CHECK(all_zero(q->buf + q->tail, sizeof q->buf - q->tail));
+    all_secrets_gone(CL);
+    zssh_wipe(&g_conn[CL]); CHECK(all_zero(&IMPL(CL)->kex, sizeof IMPL(CL)->kex));
+
+    fresh_channel(); snap_take(1);
+    IMPL(CL)->tx.bytes = UINT64_MAX;
+    CHECK(zssh_channel_send(&g_conn[CL], (const uint8_t *)"x", 1, &acc) == ZSSH_FAILED && acc == 0);
+    CHECK(zssh_error(&g_conn[CL]) == ZSSH_E_REKEY_LIMIT); all_secrets_gone(CL);
+    snap_restore(1);
+    CHECK(zssh_channel_send(&g_conn[CL], (const uint8_t *)"abc", 3, &acc) == ZSSH_OK && acc == 3);
+    drain_all(CL); IMPL(SV)->rx.bytes = UINT64_MAX; step(SV);
+    CHECK(zssh_error(&g_conn[SV]) == ZSSH_E_REKEY_LIMIT); all_secrets_gone(SV);
+}
+
 /* ---- main ---------------------------------------------------------------------------- */
 int main(void)
 {
-    fill_key(g_hseed, g_hpk, 1);
-    fill_key(g_hseed2, g_hpk2, 2);
-    fill_key(g_useed, g_upk, 3);
-    fill_key(g_useed2, g_upk2, 4);
+    fill_key(g_hseed, g_hpk, 1); fill_key(g_hseed2, g_hpk2, 2);
+    fill_key(g_useed, g_upk, 3); fill_key(g_useed2, g_upk2, 4);
 
-    RUN(g_null_args);
-    RUN(g_init_refusals);
-    RUN(g_version);
-    RUN(g_handshake_matrix);
-    RUN(g_transcript_equal);
-    RUN(g_kex_negative);
-    RUN(g_witness_kex_policy);
-    RUN(g_auth_boundaries);
-    RUN(g_auth_probe_then_sign);
-    RUN(g_wrong_user_key);
-    RUN(g_post_auth_messages);
-    RUN(g_data_large_chunks);
-    RUN(g_data_tiny_drains);
-    RUN(g_data_one_byte);
-    RUN(g_backpressure);
-    RUN(g_half_close);
-    RUN(g_transport_eof);
-    RUN(g_eof_clean);
-    RUN(g_rng_sweep);
-    RUN(g_partial_prefix);
-    RUN(g_tamper);
-    RUN(g_misuse);
-    RUN(g_reserve_saturation);
-    RUN(g_wrong_session);
-    RUN(g_misuse_terminal);
-    RUN(g_pump_input_stop);
-    RUN(g_send_runt_again);
-    RUN(g_rekey_limit);
-    RUN(g_trailing_and_terminal_pump);
-    RUN(g_open_wrong_target);
-    RUN(g_send_adjust_again);
+    RUN(g_null_args); RUN(g_init_refusals); RUN(g_version); RUN(g_handshake_matrix);
+    RUN(g_transcript_equal); RUN(g_kex_negative); RUN(g_witness_kex_policy); RUN(g_auth_boundaries);
+    RUN(g_auth_probe_then_sign); RUN(g_wrong_user_key); RUN(g_post_auth_messages); RUN(g_data_large_chunks);
+    RUN(g_data_tiny_drains); RUN(g_data_one_byte); RUN(g_backpressure); RUN(g_half_close);
+    RUN(g_transport_eof); RUN(g_eof_clean); RUN(g_rng_sweep); RUN(g_partial_prefix);
+    RUN(g_tamper); RUN(g_misuse); RUN(g_reserve_saturation); RUN(g_wrong_session);
+    RUN(g_misuse_terminal); RUN(g_pump_input_stop); RUN(g_send_runt_again); RUN(g_rekey_limit);
+    RUN(g_trailing_and_terminal_pump); RUN(g_open_wrong_target); RUN(g_send_adjust_again); RUN(g_failure_zeroization);
 
     printf("test_zssh: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
