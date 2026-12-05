@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <unistd.h>
+#endif
 
 #if defined(_WIN32)
 #define PQ_TEST_STATE_ENV "ZCL_STATE_ROOT"
@@ -313,6 +317,235 @@ static int pq_restrictive_umask(void)
 }
 #endif
 
+static bool pq_all_zero(const uint8_t *bytes, size_t size)
+{
+    for (size_t i = 0; i < size; ++i) {
+        if (bytes[i] != 0) return false;
+    }
+    return true;
+}
+
+static bool pq_private_write(const char *path, const void *bytes, size_t size)
+{
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_create(path, &file)) return false;
+    bool ok = platform_private_file_write_at(&file, bytes, size, 0);
+    platform_private_file_close(&file);
+    return ok;
+}
+
+/* Every public entry refuses an unusable key the same way: false, the reason
+ * named, and the caller's pk, sig and present outputs left zeroed instead of
+ * half-written. Callers prefill the outputs, so a skip is not a silent pass. */
+static bool pq_refused_clean(const char *reason, uint8_t *public, uint8_t *sig)
+{
+    const size_t pk_bytes = ZCL_DEV_PROOF_PQ_PK_BYTES;
+    const size_t sig_bytes = ZCL_DEV_PROOF_PQ_SIG_BYTES;
+    const char *why = NULL;
+    bool present = true;
+    memset(public, 0xA6, pk_bytes);
+    memset(sig, 0xA6, sig_bytes);
+    if (zcl_dev_proof_pq_sign(pq_message, sizeof(pq_message), public, sig, &why) ||
+        !why || strcmp(why, reason) != 0 || !pq_all_zero(public, pk_bytes) ||
+        !pq_all_zero(sig, sig_bytes)) return false;
+    memset(public, 0xA6, pk_bytes);
+    why = NULL;
+    if (zcl_dev_proof_pq_public(public, &present, &why) || present || !why ||
+        strcmp(why, reason) != 0 || !pq_all_zero(public, pk_bytes)) return false;
+    memset(public, 0xA6, pk_bytes);
+    why = NULL;
+    if (zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message), public, sig,
+                                        &why) ||
+        !why || strcmp(why, reason) != 0) return false;
+    return true;
+}
+
+#if !defined(_WIN32)
+/* Entries under `dir` whose name begins with `prefix`; -1 when unlistable. */
+static int pq_dir_prefixed(const char *dir, const char *prefix)
+{
+    DIR *handle = opendir(dir);
+    if (!handle) return -1;
+    int count = 0;
+    const size_t n = strlen(prefix);
+    for (struct dirent *entry; (entry = readdir(handle)) != NULL;) {
+        if (strncmp(entry->d_name, prefix, n) == 0) count++;
+    }
+    closedir(handle);
+    return count;
+}
+
+static int pq_key_object_refusal(void)
+{
+    int failures = 0;
+    char root[PATH_MAX] = "", saved[PATH_MAX], key[PATH_MAX], real[PATH_MAX];
+    char dir[PATH_MAX];
+    char encoded[ZCL_DEV_PROOF_PQ_SK_BYTES * 2u + 3u];
+    static uint8_t public[ZCL_DEV_PROOF_PQ_PK_BYTES];
+    static uint8_t sig[ZCL_DEV_PROOF_PQ_SIG_BYTES];
+    static const mode_t modes[] = {0644, 0660, 0601, 0700, 0400};
+    struct stat status;
+    bool present = false, had_state = getenv(PQ_TEST_STATE_ENV) != NULL;
+    const char *why = NULL;
+    if (had_state) (void)snprintf(saved, sizeof(saved), "%s", getenv(PQ_TEST_STATE_ENV));
+    TEST("S62: symlinked, FIFO, wrong-mode, oversized and truncated PQ keys refuse cleanly") {
+        test_make_tmpdir(root, sizeof(root), "dev_proof_signer", "pq_objects");
+        ASSERT(setenv(PQ_TEST_STATE_ENV, root, 1) == 0);
+        ASSERT(zcl_dev_proof_pq_paths(key, sizeof(key), NULL, 0));
+        const char *slash = strrchr(key, '/');
+        ASSERT(slash != NULL);
+        int count = snprintf(dir, sizeof(dir), "%.*s", (int)(slash - key), key);
+        ASSERT(count > 0 && (size_t)count < sizeof(dir));
+        count = snprintf(real, sizeof(real), "%s/elsewhere.key", root);
+        ASSERT(count > 0 && (size_t)count < sizeof(real));
+        zcl_hex_encode(pq_sk, sizeof(pq_sk), encoded);
+        encoded[ZCL_DEV_PROOF_PQ_SK_BYTES * 2u] = '\n';
+        /* A valid private key elsewhere must not be reachable through a link. */
+        ASSERT(pq_private_write(real, encoded, sizeof(encoded) - 2u));
+        ASSERT(symlink(real, key) == 0);
+        ASSERT(pq_refused_clean("signer_key_unreadable", public, sig));
+        ASSERT(lstat(key, &status) == 0 && S_ISLNK(status.st_mode));
+        ASSERT(unlink(key) == 0);
+        /* A FIFO is refused by its type, without blocking a reader on it. */
+        ASSERT(mkfifo(key, 0600) == 0);
+        ASSERT(chmod(key, 0600) == 0);
+        ASSERT(pq_refused_clean("signer_key_unreadable", public, sig));
+        ASSERT(lstat(key, &status) == 0 && S_ISFIFO(status.st_mode));
+        ASSERT(unlink(key) == 0);
+        /* Valid bytes under any mode but exact owner read/write are refused
+         * and never repaired in place. */
+        ASSERT(pq_fixture_write(key, encoded, sizeof(encoded) - 2u));
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+            ASSERT(chmod(key, modes[i]) == 0);
+            ASSERT(pq_refused_clean("signer_key_unreadable", public, sig));
+            ASSERT(lstat(key, &status) == 0 && (status.st_mode & 07777) == modes[i]);
+        }
+        ASSERT(chmod(key, 0600) == 0);
+        /* Exact mode, wrong length: one byte long and cut short. */
+        encoded[ZCL_DEV_PROOF_PQ_SK_BYTES * 2u + 1u] = '\n';
+        ASSERT(pq_fixture_write(key, encoded, sizeof(encoded) - 1u));
+        ASSERT(pq_refused_clean("signer_key_unreadable", public, sig));
+        const char seventeenth = encoded[17];
+        encoded[17] = '\n';
+        ASSERT(pq_fixture_write(key, encoded, 18u));
+        ASSERT(pq_refused_clean("signer_key_unreadable", public, sig));
+        encoded[17] = seventeenth;
+        /* The same bytes under the exact private mode are the usable key, and
+         * no refusal replaced it or left a staging file behind. */
+        ASSERT(pq_fixture_write(key, encoded, sizeof(encoded) - 2u));
+        ASSERT(stat(key, &status) == 0 && status.st_size == 193);
+        ASSERT((status.st_mode & 07777) == 0600);
+        ASSERT(zcl_dev_proof_pq_public(public, &present, &why));
+        ASSERT(present && memcmp(public, pq_pk, sizeof(public)) == 0);
+        ASSERT(pq_dir_prefixed(dir, ".pq-") == 0);
+        ASSERT(stat(real, &status) == 0);
+        PASS();
+    } _test_next:;
+    memory_cleanse(encoded, sizeof(encoded));
+    if (had_state) setenv(PQ_TEST_STATE_ENV, saved, 1);
+    else unsetenv(PQ_TEST_STATE_ENV);
+    if (root[0]) (void)test_rm_rf_recursive(root);
+    return failures;
+}
+#endif
+
+static int pq_single_bit_tamper(void)
+{
+    int failures = 0;
+    char root[PATH_MAX] = "", saved[PATH_MAX], allow[PATH_MAX];
+    static uint8_t own[ZCL_DEV_PROOF_PQ_PK_BYTES], foreign[ZCL_DEV_PROOF_PQ_PK_BYTES];
+    static const uint8_t masks[] = {0x01, 0x80};
+    static const size_t offsets[] = {0u, ZCL_DEV_PROOF_PQ_SIG_BYTES / 2u,
+                                     ZCL_DEV_PROOF_PQ_SIG_BYTES - 1u};
+    const char *why = NULL;
+    bool had_state = getenv(PQ_TEST_STATE_ENV) != NULL;
+    if (had_state) (void)snprintf(saved, sizeof(saved), "%s", getenv(PQ_TEST_STATE_ENV));
+    TEST("S62: one flipped bit in a trusted PQ public key or signature refuses by name") {
+        test_make_tmpdir(root, sizeof(root), "dev_proof_signer", "pq_tamper");
+        ASSERT(setenv(PQ_TEST_STATE_ENV, root, 1) == 0);
+        ASSERT(zcl_dev_proof_pq_paths(NULL, 0, allow, sizeof(allow)));
+        ASSERT(zcl_dev_proof_pq_sign(pq_message, sizeof(pq_message), own, pq_again, &why));
+        for (size_t m = 0; m < sizeof(masks) / sizeof(masks[0]); ++m) {
+            for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+                pq_again[offsets[i]] ^= masks[m];
+                ASSERT(!zcl_dev_proof_pq_verify(pq_message, sizeof(pq_message), own, pq_again));
+                ASSERT(!zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message),
+                                                        own, pq_again, &why));
+                ASSERT(why && strcmp(why, "signature_invalid") == 0);
+                pq_again[offsets[i]] ^= masks[m];
+                ASSERT(zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message),
+                                                       own, pq_again, &why));
+            }
+            for (size_t i = 0; i < 2u; ++i) {
+                size_t at = i ? sizeof(own) - 1u : 0u;
+                own[at] ^= masks[m];
+                ASSERT(!zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message),
+                                                        own, pq_again, &why));
+                ASSERT(why && strcmp(why, "signer_unknown") == 0);
+                own[at] ^= masks[m];
+            }
+        }
+        /* An allowlisted key is refused the same way, bit for bit. */
+        ASSERT(pq_allow(allow, pq_pk));
+        ASSERT(zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message), pq_pk, pq_sig, &why));
+        memcpy(foreign, pq_pk, sizeof(foreign));
+        foreign[17] ^= 0x10;
+        ASSERT(!zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message), foreign, pq_sig, &why));
+        ASSERT(why && strcmp(why, "signer_unknown") == 0);
+        pq_sig[7000] ^= 0x08;
+        ASSERT(!zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message), pq_pk, pq_sig, &why));
+        ASSERT(why && strcmp(why, "signature_invalid") == 0);
+        pq_sig[7000] ^= 0x08;
+        ASSERT(zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message), pq_pk, pq_sig, &why));
+        PASS();
+    } _test_next:;
+    if (had_state) setenv(PQ_TEST_STATE_ENV, saved, 1);
+    else unsetenv(PQ_TEST_STATE_ENV);
+    if (root[0]) (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
+static int pq_refusal_output_clearing(void)
+{
+    int failures = 0;
+    char root[PATH_MAX] = "", saved[PATH_MAX];
+    static uint8_t public[ZCL_DEV_PROOF_PQ_PK_BYTES];
+    static uint8_t sig[ZCL_DEV_PROOF_PQ_SIG_BYTES];
+    const char *why = NULL;
+    bool present = true, had_state = getenv(PQ_TEST_STATE_ENV) != NULL;
+    if (had_state) (void)snprintf(saved, sizeof(saved), "%s", getenv(PQ_TEST_STATE_ENV));
+    TEST("S62: a refused PQ sign leaves pk and sig zeroed and names the reason") {
+        test_make_tmpdir(root, sizeof(root), "dev_proof_signer", "pq_refusal");
+        ASSERT(setenv(PQ_TEST_STATE_ENV, root, 1) == 0);
+        memset(public, 0xA6, sizeof(public));
+        memset(sig, 0xA6, sizeof(sig));
+        ASSERT(!zcl_dev_proof_pq_sign(pq_message, sizeof(pq_message), public, NULL, &why));
+        ASSERT(why && strcmp(why, "signer_arguments_invalid") == 0);
+        ASSERT(pq_all_zero(public, sizeof(public)));
+        /* An output that is also a supplied range is left alone; every output
+         * disjoint from it is still cleared. */
+        why = NULL;
+        memset(public, 0xA6, sizeof(public));
+        ASSERT(!zcl_dev_proof_pq_sign(sig, 1u, public, sig, &why));
+        ASSERT(why && strcmp(why, "signer_arguments_invalid") == 0);
+        ASSERT(pq_all_zero(public, sizeof(public)));
+        ASSERT(!pq_all_zero(sig, sizeof(sig)));
+        why = NULL;
+        ASSERT(!zcl_dev_proof_pq_public(NULL, &present, &why));
+        ASSERT(why && strcmp(why, "signer_arguments_invalid") == 0);
+        ASSERT(!present);
+        why = NULL;
+        ASSERT(!zcl_dev_proof_pq_verify_trusted(pq_message, sizeof(pq_message), public, NULL, &why));
+        ASSERT(why && strcmp(why, "signer_arguments_invalid") == 0);
+        PASS();
+    } _test_next:;
+    if (had_state) setenv(PQ_TEST_STATE_ENV, saved, 1);
+    else unsetenv(PQ_TEST_STATE_ENV);
+    if (root[0]) (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 int dev_proof_signer_pq_test_run(void);
 int dev_proof_signer_pq_test_run(void)
 {
@@ -323,7 +556,10 @@ int dev_proof_signer_pq_test_run(void)
     failures += pq_existing_key();
 #if !defined(_WIN32)
     failures += pq_restrictive_umask();
+    failures += pq_key_object_refusal();
 #endif
+    failures += pq_single_bit_tamper();
+    failures += pq_refusal_output_clearing();
     memory_cleanse(pq_sk, sizeof(pq_sk));
     memory_cleanse(pq_seed, sizeof(pq_seed));
     return failures;

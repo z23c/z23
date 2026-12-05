@@ -75,6 +75,17 @@ static void pq_clear(struct pq_span out, const struct pq_span *s, size_t n)
         memory_cleanse((void *)out.ptr, out.len);
 }
 
+/* Constant-time equality for public keys read from disk. Every byte is read
+ * whatever the prefix, and the fold is volatile so the compiler cannot
+ * collapse it back into an early-exit memcmp. */
+static bool pq_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
+{
+    volatile uint8_t difference = 0;
+    for (size_t i = 0; i < len; ++i)
+        difference = (uint8_t)(difference | (uint8_t)(a[i] ^ b[i]));
+    return difference == 0;
+}
+
 struct pq_random {
     const uint8_t *bytes;
     size_t len;
@@ -233,6 +244,11 @@ bool zcl_dev_proof_pq_paths(char *key, size_t kc, char *allow, size_t ac)
     return false;
 }
 
+/* The key is read only through the platform seam: O_RDONLY | O_NOFOLLOW |
+ * O_NONBLOCK, then fstat S_ISREG, so a symlink, FIFO, socket or directory
+ * at the key path is refused without blocking. Exactly 192 hex characters
+ * plus one optional newline; the owner and the exact 0600 mode (no group,
+ * other or execute bit) are checked before and after the read. */
 static bool pqf_read(const char *path, uint8_t sk[96], bool *present)
 {
     struct platform_private_file f;
@@ -240,62 +256,90 @@ static bool pqf_read(const char *path, uint8_t sk[96], bool *present)
     uint64_t size = 0;
     *present = false;
     platform_private_file_init(&f);
+    /* Cleared first, so the early exit below leaves nothing behind either. */
+    memory_cleanse(sk, 96u);
     if (!platform_private_file_open_observation(path, &f))
         return platform_private_path_absent(path);
     bool ok = platform_private_file_validate_owner_private(&f) &&
-              platform_private_file_size(&f, &size) && (size == 192u || size == 193u) &&
+              platform_private_file_size(&f, &size) &&
+              (size == 192u || size == 193u) &&
               platform_private_file_read_at(&f, hex, (size_t)size, 0) &&
+              platform_private_file_validate_owner_private(&f) &&
               (size == 192u || hex[192] == '\n');
     platform_private_file_close(&f);
     hex[192] = 0; /* Also accept existing newline-free keys. */
     if (ok) ok = !memchr(hex, 0, 192u) && zcl_hex_decode(hex, sk, 96u);
     memory_cleanse(hex, sizeof(hex));
+    /* A refused key never leaves partial secret bytes with the caller. */
+    if (!ok) memory_cleanse(sk, 96u);
     *present = ok;
     return ok;
 }
 
+/* The staging descriptor already carries O_CREAT | O_EXCL | O_NOFOLLOW and
+ * mode 0600 from the platform seam; the umask can only have cleared bits, so
+ * the exact mode is restored before any secret byte reaches the file, and
+ * the key is fsynced before the caller publishes it. */
 static bool pqf_write_key(struct platform_private_file *file, uint8_t sk[96])
 {
+    /* Cleared first, so the early exits below leave nothing behind either. */
+    memory_cleanse(sk, 96u);
 #if !defined(_WIN32)
     if (fchmod((int)file->native, 0600) != 0) return false;
 #endif
     if (!platform_private_file_validate_owner_private(file)) return false;
-    uint8_t seed[72], pk[48];
-    char hex[193];
+    uint8_t seed[72] = {0}, pk[48] = {0};
+    char hex[193] = {0};
     bool ok = rng_fill(seed, sizeof(seed)) && zcl_dev_proof_pq_keygen(seed, pk, sk);
     memory_cleanse(seed, sizeof(seed));
-    if (!ok) return false;
-    zcl_hex_encode(sk, 96u, hex);
-    hex[192] = '\n';
-    ok = platform_private_file_write_at(file, hex, sizeof(hex), 0) &&
-         platform_private_file_authority_flush(file);
+    if (ok) {
+        zcl_hex_encode(sk, 96u, hex);
+        hex[192] = '\n';
+        ok = platform_private_file_write_at(file, hex, sizeof(hex), 0) &&
+             platform_private_file_authority_flush(file);
+    }
     memory_cleanse(hex, sizeof(hex));
+    /* A key that was not written durably is not handed on. */
+    if (!ok) memory_cleanse(sk, 96u);
     return ok;
 }
 
+/* A unique sibling staging file (mode 0600) receives the key, then an atomic
+ * no-replace rename publishes it. Every refusal or lost race retires the
+ * staging file by identity, so an existing key is never clobbered and no
+ * temporary survives a failed attempt. */
 static bool pqf_create(const char *path, uint8_t sk[96], bool *exists)
 {
     char staging[4096], destination[4096], parent[4096], suffix[33];
-    uint8_t nonce[16];
+    uint8_t nonce[16] = {0};
     struct platform_private_file file;
+    *exists = false;
     platform_private_file_init(&file);
-    if (!platform_private_path_resolve(path, destination, sizeof(destination),
-                                       parent, sizeof(parent)) ||
-        !rng_fill(nonce, sizeof(nonce))) return false;
-    zcl_hex_encode(nonce, sizeof(nonce), suffix);
-    int n = snprintf(staging, sizeof(staging), "%s/.pq-%s", parent, suffix);
-    if (n <= 0 || (size_t)n >= sizeof(staging) ||
-        !platform_private_file_create(staging, &file)) return false;
-    bool ok = pqf_write_key(&file, sk) &&
+    /* Cleared first, so the early exit below leaves nothing behind either. */
+    memory_cleanse(sk, 96u);
+    bool ok = platform_private_path_resolve(path, destination, sizeof(destination),
+                                            parent, sizeof(parent)) &&
+              rng_fill(nonce, sizeof(nonce));
+    if (ok) {
+        zcl_hex_encode(nonce, sizeof(nonce), suffix);
+        int n = snprintf(staging, sizeof(staging), "%s/.pq-%s", parent, suffix);
+        ok = n > 0 && (size_t)n < sizeof(staging) &&
+             platform_private_file_create(staging, &file);
+    }
+    memory_cleanse(nonce, sizeof(nonce));
+    if (!ok) return false;
+    ok = pqf_write_key(&file, sk) &&
               platform_private_file_publish_no_clobber(&file, staging, destination, exists);
     if (!ok || *exists) {
         if (!platform_private_file_retire(&file, staging)) ok = false;
     }
     platform_private_file_close(&file);
     bool synced = platform_private_parent_flush(parent);
-    if (ok && synced && !*exists)
+    ok = ok && synced;
+    if (ok && !*exists)
         LOG_INFO("dev-proof-pq", "signer_key_created path=%s", path);
-    return ok && synced;
+    if (!ok) memory_cleanse(sk, 96u);
+    return ok;
 }
 
 static bool pqf_load(uint8_t sk[96], bool create, bool *present,
@@ -372,7 +416,7 @@ static bool pqf_line(const char *line, size_t size, const uint8_t *pk, bool *fou
     memcpy(text, line + begin, 96u);
     text[96] = 0;
     if (!zcl_hex_decode(text, decoded, sizeof(decoded))) return false;
-    if (memcmp(decoded, pk, sizeof(decoded)) == 0) *found = true;
+    if (pq_bytes_equal(decoded, pk, sizeof(decoded))) *found = true;
     return true;
 }
 
@@ -439,7 +483,7 @@ bool zcl_dev_proof_pq_verify_trusted(const uint8_t *msg, size_t len,
     bool safe = pqf_reason(why, ranges, 3, valid ? NULL : "signer_arguments_invalid");
     if (!valid || !safe) return false;
     if (!zcl_dev_proof_pq_public(own, &present, why)) return false;
-    if (!(present && memcmp(own, pk, sizeof(own)) == 0) && !pqf_allowed(pk))
+    if (!(present && pq_bytes_equal(own, pk, sizeof(own))) && !pqf_allowed(pk))
         return pqf_fail(why, "signer_unknown");
     if (!zcl_dev_proof_pq_verify(msg, len, pk, sig))
         return pqf_fail(why, "signature_invalid");
