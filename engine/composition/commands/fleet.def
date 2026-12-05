@@ -1232,9 +1232,13 @@ ZCL_COMMAND_READY_READ(
     "argv, concurrently, each under its own deadline. At most 16 machines. "
     "A machine that cannot be reached shows as unreachable with an error "
     "code and never fails the call. With no input it shows this box alone. "
-    "Each row carries spare cores, build queue depth and age, and the "
-    "screen ranks machines by spare cores; every number is measured during "
-    "the call. It writes nothing.",
+    "Passing machines as the string roster reads the verified enrolment "
+    "roster already on disk: this box plus up to 15 enrolled machines. It "
+    "creates no key and writes nothing. An enrolled machine with no tunnel "
+    "route is shown and not probed. Every row reports transport, link "
+    "health and a slow-path reason. Each row carries spare cores, build "
+    "queue depth and age, and the screen ranks machines by spare cores; "
+    "every number is measured during the call. It writes nothing.",
     32768,
     "fleet,vitals,table,load,memory,disk,machines",
     "zcl.fleet_vitals_table_input.v1", "zcl.fleet_vitals_table.v1",

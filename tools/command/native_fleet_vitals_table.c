@@ -13,18 +13,29 @@
  * INPUT  machines[1..16] {label [a-z0-9-]{1,16}, and either local:true or
  *        route_file (absolute path of a client.json), slot (absolute path of
  *        the REMOTE z23) and host_alias [A-Za-z0-9._-]{1,64}};
+ *        or the exact string "roster";
  *        deadline_ms 1000..20000 (default 8000).
  * NO INPUT (no machines key): this box alone, measured now, with a note on
  *        what a remote row needs. Never a refusal. With fewer than two measured
  *        machines nothing is compared, so best is null and no machine is recommended.
  *        This command probes live and never reads ledger rows. A remote reporting
  *        positive age_s is shown as stale and excluded from the comparison.
+ * ROSTER machines:"roster" reads the verified enrolment roster already on
+ *        disk (fleet_roster_each_existing). Row 0 is always this box. Up to
+ *        15 further enrolled machines follow, newest enrolment per box pubkey.
+ *        A name that is not a 1..16 label is skipped. No tunnel route is
+ *        invented: an enrolled machine is shown as no_route and not probed.
+ *        A missing roster returns this box alone with roster_available false
+ *        and never fails the call. The read uses only existing-state entry
+ *        points and creates no key and no directory.
  * OUTPUT zcl.fleet_vitals_table.v1: rows[] (input order; reachable rows carry
  *        age_s, spare_cores_centi, load1_per_core_centi, jobs_running, jobs_queued
- *        and spare_rank), best, advice, age_note and screen (rank order). A machine that fails
- *        is {label, reachable:false, error}; it never fails the call. Error
- *        codes: DEADLINE, SPAWN_FAILED, REMOTE_EXIT, BAD_REPLY,
- *        SSH_UNRESOLVED, SELF_UNRESOLVED.
+ *        and spare_rank), best, advice, age_note and screen (rank order).
+ *        Every row also carries transport, link_health and slow_reason.
+ *        A machine that fails is {label, reachable:false, error}; it never
+ *        fails the call. Error codes: DEADLINE, SPAWN_FAILED, REMOTE_EXIT,
+ *        BAD_REPLY, SSH_UNRESOLVED, SELF_UNRESOLVED, NO_ROUTE,
+ *        REMOTE_LEAF_MISSING.
  * REFUSALS (before any spawn) TABLE_INPUT_REFUSED, TABLE_TOO_MANY_MACHINES,
  *        TABLE_LABEL_REFUSED, TABLE_ALIAS_REFUSED, TABLE_ROUTE_REFUSED,
  *        TABLE_SLOT_REFUSED, TABLE_DEADLINE_REFUSED. */
@@ -42,6 +53,11 @@
     "argv, concurrently, each under its own deadline. At most 16 machines. ",
     "A machine that cannot be reached shows as unreachable with an error ",
     "code and never fails the call. With no input it shows this box alone. ",
+    "Passing machines as the string roster reads the verified enrolment ",
+    "roster already on disk: this box plus up to 15 enrolled machines. It ",
+    "creates no key and writes nothing. An enrolled machine with no tunnel ",
+    "route is shown and not probed. Every row reports transport, link ",
+    "health and a slow-path reason. ",
     "Each row carries spare cores, build queue depth and age, and the screen ",
     "ranks machines by spare cores; every number is measured during the ",
     "call. It writes nothing."
@@ -63,9 +79,12 @@
 #include "command/native_fleet.h"
 
 #include "base/safe_alloc.h"
+#include "base/cleanse.h"
+#include "fleet_enrol.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "platform/os_proc.h"
+#include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "util/spawn.h"
 #include "util/workpool.h"
@@ -81,6 +100,7 @@
 #endif
 
 #define VT_MACHINES_MAX 16u
+#define VT_ROSTER_EXTRA (VT_MACHINES_MAX - 1u)
 #define VT_CAPTURE_MAX (64u * 1024u)
 #define VT_DEADLINE_MIN 1000
 #define VT_DEADLINE_MAX 20000
@@ -350,15 +370,186 @@ static void vt_default_machine(struct vt_machine *m)
     m->implicit = true;
 }
 
+/* ---- roster (existing state only; never creates a key or a directory) - */
+
+#define VT_ROSTER_SCAN_MAX 64
+
+struct vt_roster_pick {
+    uint8_t box[FLEET_ENROL_PUBKEY_BYTES];
+    int64_t enrolled_at;
+    char label[17];
+};
+
+struct vt_roster_acc {
+    struct vt_roster_pick picks[VT_ROSTER_SCAN_MAX];
+    size_t count;
+    uint8_t self[FLEET_ENROL_PUBKEY_BYTES];
+    bool have_self;
+    char local[17];
+};
+
+static bool vt_text_is_roster(const char *text)
+{
+    return text && strcmp(text, "roster") == 0;
+}
+
+static bool vt_roster_name_ok(const char *name)
+{
+    return vt_label_valid(name) && vt_token_valid(name, 16);
+}
+
+static bool vt_roster_on_disk(void)
+{
+    char path[FLEET_ENROL_PATH_MAX];
+    if (!fleet_enrol_state_path_existing("machines.roster", path, sizeof path))
+        return false;
+    return !platform_private_path_absent(path);
+}
+
+static bool vt_roster_self_key(uint8_t out[FLEET_ENROL_PUBKEY_BYTES])
+{
+    const char *why = NULL;
+    bool present = false;
+    uint8_t seed[FLEET_ENROL_SEED_BYTES] = {0};
+    bool ok = fleet_enrol_key_read_existing(seed, out, &present, &why) && present;
+    memory_cleanse(seed, sizeof seed);
+    return ok;
+}
+
+/* The operator key the roster was sealed under, or this box's own key when
+ * this box is the manager and has never joined another operator. */
+static bool vt_roster_operator(uint8_t out[FLEET_ENROL_PUBKEY_BYTES])
+{
+    const char *why = NULL;
+    bool joined = false;
+    if (!fleet_enrol_operator_read_existing(out, &joined, &why))
+        return false;
+    if (joined)
+        return true;
+    return vt_roster_self_key(out);
+}
+
+static bool vt_roster_index(const struct vt_roster_acc *acc, const uint8_t *box, size_t *at)
+{
+    for (size_t i = 0; i < acc->count; ++i) {
+        if (!memcmp(acc->picks[i].box, box, FLEET_ENROL_PUBKEY_BYTES)) {
+            *at = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vt_roster_emitted_label(const struct vt_machine *m, size_t count,
+                                    const char *local, const char *name)
+{
+    if (!name || !name[0] || (local[0] && !strcmp(name, local)))
+        return true;
+    for (size_t i = 1; i < count; ++i)
+        if (!strcmp(m[i].label, name))
+            return true;
+    return false;
+}
+
+static void vt_roster_store(struct vt_roster_acc *acc, size_t at,
+                            const struct fleet_machine *machine)
+{
+    const char *name = machine->receipt.invite.name;
+    if (machine->enrolled_at < acc->picks[at].enrolled_at)
+        return;
+    acc->picks[at].enrolled_at = machine->enrolled_at;
+    if (vt_roster_name_ok(name))
+        snprintf(acc->picks[at].label, sizeof acc->picks[at].label, "%s", name);
+    else
+        acc->picks[at].label[0] = '\0';
+}
+
+static void vt_roster_add(struct vt_roster_acc *acc, const struct fleet_machine *machine)
+{
+    if (acc->count >= VT_ROSTER_SCAN_MAX)
+        return;
+    size_t at = acc->count++;
+    memcpy(acc->picks[at].box, machine->receipt.box_pubkey, FLEET_ENROL_PUBKEY_BYTES);
+    acc->picks[at].enrolled_at = INT64_MIN;
+    acc->picks[at].label[0] = '\0';
+    vt_roster_store(acc, at, machine);
+}
+
+static void vt_roster_visit(const struct fleet_machine *machine, void *user)
+{
+    struct vt_roster_acc *acc = user;
+    size_t at = 0;
+    if (acc->have_self &&
+        !memcmp(machine->receipt.box_pubkey, acc->self, FLEET_ENROL_PUBKEY_BYTES))
+        return;
+    if (vt_roster_index(acc, machine->receipt.box_pubkey, &at))
+        vt_roster_store(acc, at, machine);
+    else
+        vt_roster_add(acc, machine);
+}
+
+/* The roster names the machine and nothing else. A tunnel route, remote
+ * binary and host alias are not on the row, and this command does not
+ * invent them: the machine is shown and not probed. Label validity and
+ * collision checks run after newest-per-box selection so a superseded
+ * enrolment can never win over a newer one. */
+static void vt_roster_fill(struct vt_machine *m, size_t *count,
+                           const struct vt_roster_acc *acc)
+{
+    *count = 1;
+    for (size_t i = 0; i < acc->count && *count < VT_MACHINES_MAX; ++i) {
+        if (vt_roster_emitted_label(m, *count, acc->local, acc->picks[i].label))
+            continue;
+        struct vt_machine *row = &m[*count];
+        memset(row, 0, sizeof *row);
+        snprintf(row->label, sizeof row->label, "%s", acc->picks[i].label);
+        row->no_route = true;
+        *count += 1;
+    }
+}
+
+static bool vt_input_roster(const struct json_value *input, struct vt_machine *m,
+                            size_t *count, int *deadline, bool *roster_mode,
+                            bool *roster_available, struct zcl_command_reply *reply)
+{
+    uint8_t op[FLEET_ENROL_PUBKEY_BYTES];
+    struct vt_roster_acc acc;
+    struct fleet_roster_scan scan;
+    const char *why = NULL;
+    *roster_mode = true;
+    *roster_available = false;
+    if (!vt_deadline(input, deadline)) {
+        vt_refuse(reply, "TABLE_DEADLINE_REFUSED",
+                  "deadline_ms is 1000 to 20000; refused before any spawn", "deadline_ms");
+        return false;
+    }
+    vt_default_machine(&m[0]);
+    m[0].implicit = false;
+    *count = 1;
+    if (!vt_roster_on_disk() || !vt_roster_operator(op))
+        return true;
+    memset(&acc, 0, sizeof acc);
+    acc.have_self = vt_roster_self_key(acc.self);
+    snprintf(acc.local, sizeof acc.local, "%s", m[0].label);
+    if (!fleet_roster_each_existing(op, vt_roster_visit, &acc, &scan, &why))
+        return true;
+    *roster_available = true;
+    vt_roster_fill(m, count, &acc);
+    return true;
+}
+
 /* Fills `m`/`count` or the refusal; nothing is spawned here. */
 static bool vt_input(const struct zcl_command_request *request,
                      struct vt_machine m[VT_MACHINES_MAX], size_t *count,
-                     int *deadline, struct zcl_command_reply *reply)
+                     int *deadline, bool *roster_mode, bool *roster_available,
+                     struct zcl_command_reply *reply)
 {
     const struct json_value *input = request ? request->input : NULL;
     const struct json_value *list = input ? json_get(input, "machines") : NULL;
     struct json_value parsed = {0};
     const char *why = NULL;
+    *roster_mode = false;
+    *roster_available = false;
     if (!list) { /* no machines key at all: this box alone, never a refusal */
         if (!vt_deadline(input, deadline)) {
             vt_refuse(reply, "TABLE_DEADLINE_REFUSED",
@@ -369,11 +560,14 @@ static bool vt_input(const struct zcl_command_request *request,
         *count = 1;
         return true;
     }
-    if (list && list->type == JSON_STR) { /* the CLI may carry it as JSON text */
+    if (list->type == JSON_STR && vt_text_is_roster(json_get_str(list)))
+        return vt_input_roster(input, m, count, deadline, roster_mode, roster_available, reply);
+    if (list->type == JSON_STR) { /* the CLI may carry the array as JSON text */
         const char *text = json_get_str(list);
         if (!text || !json_read(&parsed, text, strlen(text)))
             why = "TABLE_INPUT_REFUSED";
-        list = &parsed;
+        else
+            list = &parsed;
     }
     if (!why)
         why = vt_shape_refusal(list, input, deadline);
@@ -934,6 +1128,90 @@ static bool vt_push_mem_disk(struct json_value *row, const struct zcl_fleet_vita
            vt_push(row, "disk_free_mib", n->disk_free_mib) && vt_push(row, "uptime_s", n->uptime_s);
 }
 
+static const char *vt_transport(const struct vt_machine *m)
+{
+    if (m->local)
+        return "local";
+    if (m->no_route)
+        return "unrouted";
+    return "ssh_tunnel";
+}
+
+static const char *vt_link_health(const struct vt_machine *m)
+{
+    if (m->local)
+        return "local";
+    if (m->no_route)
+        return "unrouted";
+    if (!m->reachable)
+        return "unreachable";
+    if (m->rtt_ms < 50)
+        return "fast";
+    if (m->rtt_ms < 250)
+        return "moderate";
+    return "slow";
+}
+
+static const char *vt_unreachable_reason(const char *error)
+{
+    if (!strcmp(error, "DEADLINE"))
+        return "probe deadline exceeded";
+    if (!strcmp(error, "SPAWN_FAILED"))
+        return "ssh spawn failed";
+    if (!strcmp(error, "REMOTE_EXIT"))
+        return "remote command exited non-zero";
+    if (!strcmp(error, "BAD_REPLY"))
+        return "remote reply was not a vitals reading";
+    if (!strcmp(error, "SSH_UNRESOLVED"))
+        return "ssh client was not found";
+    if (!strcmp(error, "SELF_UNRESOLVED"))
+        return "this binary path could not be resolved";
+    if (!strcmp(error, "REMOTE_LEAF_MISSING"))
+        return "remote host does not provide fleet vitals read";
+    if (!strcmp(error, "NO_ROUTE"))
+        return "no tunnel route configured";
+    return "remote host unreachable";
+}
+
+static bool vt_reason_clear(const struct vt_machine *m)
+{
+    return m->local || (m->reachable && !m->no_route && m->rtt_ms < 50);
+}
+
+static const char *vt_slow_reason(const struct vt_machine *m)
+{
+    if (vt_reason_clear(m))
+        return NULL;
+    if (m->no_route)
+        return "no tunnel route configured";
+    if (m->reachable && m->rtt_ms < 250)
+        return "moderate round-trip latency (50-249ms)";
+    if (m->reachable)
+        return "high round-trip latency (>=250ms)";
+    return vt_unreachable_reason(m->error);
+}
+
+static bool vt_push_null(struct json_value *obj, const char *key)
+{
+    struct json_value null = {0};
+    json_set_null(&null);
+    bool ok = json_push_kv(obj, key, &null);
+    json_free(&null);
+    return ok;
+}
+
+static bool vt_push_link(struct json_value *row, const struct vt_machine *m)
+{
+    const char *reason = vt_slow_reason(m);
+    bool ok = json_push_kv_str(row, "transport", vt_transport(m)) &&
+              json_push_kv_str(row, "link_health", vt_link_health(m));
+    if (!ok)
+        return false;
+    if (reason)
+        return json_push_kv_str(row, "slow_reason", reason);
+    return vt_push_null(row, "slow_reason");
+}
+
 static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
 {
     struct json_value row = {0};
@@ -946,7 +1224,7 @@ static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
     else if (ok)
         ok = json_push_kv_int(&row, "age_s", m->age_s) && vt_push_load_cpu(&row, m) &&
              vt_push_mem_disk(&row, &m->now);
-    ok = ok && json_push_back(rows, &row);
+    ok = ok && vt_push_link(&row, m) && json_push_back(rows, &row);
     json_free(&row);
     return ok;
 }
@@ -959,6 +1237,7 @@ static const char k_vt_implicit_note[] =
     "measured machines nothing is compared and no machine is recommended.";
 
 static bool vt_summary_json(struct json_value *data, const struct vt_machine *m, bool implicit,
+                            bool roster_mode, bool roster_available,
                             const size_t order[VT_MACHINES_MAX], size_t ranked, const char *advice)
 {
     struct json_value null = {0};
@@ -967,10 +1246,13 @@ static bool vt_summary_json(struct json_value *data, const struct vt_machine *m,
     bool ok = best ? json_push_kv_str(data, "best", best->label)
                      : json_push_kv(data, "best", &null);
     json_free(&null);
-    return ok && json_push_kv_str(data, "advice", advice) &&
-           json_push_kv_str(data, "age_note",
-                            "live readings were measured during this call (age_s 0); stale readings are unranked") &&
-           (!implicit || json_push_kv_str(data, "note", k_vt_implicit_note));
+    ok = ok && json_push_kv_str(data, "advice", advice) &&
+         json_push_kv_str(data, "age_note",
+                          "live readings were measured during this call (age_s 0); stale readings are unranked") &&
+         (!implicit || json_push_kv_str(data, "note", k_vt_implicit_note));
+    if (ok && roster_mode)
+        ok = json_push_kv_bool(data, "roster_available", roster_available);
+    return ok;
 }
 
 void zcl_native_handle_fleet_vitals_table(
@@ -984,11 +1266,12 @@ void zcl_native_handle_fleet_vitals_table(
     char *screen = zcl_calloc(1, 16384, "vitals table screen");
     size_t count = 0;
     int deadline = VT_DEADLINE_DEFAULT;
+    bool roster_mode = false, roster_available = false;
     if (!m || !screen) {
         vt_refuse(reply, "TABLE_ALLOC",
                   "Not enough memory to build the machine table. Free some memory, then retry.",
                   "alloc");
-    } else if (vt_input(request, m, &count, &deadline, reply)) {
+    } else if (vt_input(request, m, &count, &deadline, &roster_mode, &roster_available, reply)) {
         vt_measure_all(m, count, deadline);
         size_t order[VT_MACHINES_MAX];
         size_t ranked = vt_rank(m, count, order);
@@ -1002,7 +1285,8 @@ void zcl_native_handle_fleet_vitals_table(
         vt_screen(m, count, order, advice, screen, 16384);
         ok = ok && json_push_kv_str(&reply->data, "schema", "zcl.fleet_vitals_table.v1") &&
              json_push_kv(&reply->data, "rows", &rows) &&
-             vt_summary_json(&reply->data, m, m[0].implicit, order, ranked, advice) &&
+             vt_summary_json(&reply->data, m, m[0].implicit, roster_mode, roster_available,
+                             order, ranked, advice) &&
              json_push_kv_str(&reply->data, "screen", screen);
         json_free(&rows);
         if (ok) {

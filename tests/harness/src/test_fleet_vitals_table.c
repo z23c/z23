@@ -10,6 +10,7 @@
 #include "test/test_core.h"
 
 #include "config/command_catalog.h"
+#include "fleet_enrol.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 
@@ -752,6 +753,294 @@ static int vt_no_input(void)
     return failures;
 }
 
+static const char k_fake_ssh_link[] =
+    "#!/bin/sh\n"
+    ": > \"$FAKE_DIR/spawned\"\n"
+    "while [ \"$1\" != \"--\" ]; do shift; done\n"
+    "shift\n"
+    "case \"$1\" in\n"
+    "  mid) sleep 0.08;;\n"
+    "  slow) sleep 0.30;;\n"
+    "  hang) exec sleep 30;;\n"
+    "  fast) ;;\n"
+    "  *) exit 3;;\n"
+    "esac\n"
+    "printf '%s\\n' '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"box\",\"cpus\":2,"
+    "\"load1_centi\":10}}'\n"
+    "exit 0\n";
+
+static bool vt_null_field(const struct json_value *obj, const char *key)
+{
+    const struct json_value *v = obj ? json_get(obj, key) : NULL;
+    return v && v->type == JSON_NULL;
+}
+
+static bool vt_link_is(const struct json_value *row, const char *transport,
+                       const char *health, const char *reason)
+{
+    if (strcmp(vt_str(row, "transport"), transport) != 0)
+        return false;
+    if (strcmp(vt_str(row, "link_health"), health) != 0)
+        return false;
+    if (!reason)
+        return vt_null_field(row, "slow_reason");
+    return strcmp(vt_str(row, "slow_reason"), reason) == 0;
+}
+
+static const struct json_value *vt_row_named(const struct json_value *rows, const char *label)
+{
+    for (size_t i = 0; i < json_size(rows); ++i)
+        if (strcmp(vt_str(json_at(rows, i), "label"), label) == 0)
+            return json_at(rows, i);
+    return NULL;
+}
+
+static int vt_link_classes(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_link");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: transport, link_health and slow_reason classify every row") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_link, 0700));
+        struct json_value input = {0}, list = {0}, m;
+        vt_input(&input, &list);
+        m = vt_local("here");
+        vt_add(&list, &m);
+        json_set_object(&m);
+        (void)json_push_kv_str(&m, "label", "noroute");
+        vt_add(&list, &m);
+        const char *routed[] = {"fast", "mid", "slow", "hang"};
+        for (size_t i = 0; i < 4; ++i) {
+            m = vt_remote(routed[i], f.route, "/opt/z23/bin/z23", routed[i]);
+            vt_add(&list, &m);
+        }
+        (void)json_push_kv(&input, "machines", &list);
+        (void)json_push_kv_int(&input, "deadline_ms", 1000);
+        struct vt_reply r;
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        json_free(&list);
+        ASSERT(vt_ok(&r));
+        const struct json_value *rows = json_get(vt_data(&r), "rows");
+        ASSERT(rows && json_size(rows) == 6);
+        const struct json_value *here = json_at(rows, 0);
+        const struct json_value *noroute = json_at(rows, 1);
+        const struct json_value *fast = json_at(rows, 2);
+        const struct json_value *mid = json_at(rows, 3);
+        const struct json_value *slow = json_at(rows, 4);
+        const struct json_value *hang = json_at(rows, 5);
+        ASSERT(vt_link_is(here, "local", "local", NULL));
+        ASSERT_STR_EQ(vt_str(here, "source"), "local");
+        ASSERT(vt_link_is(noroute, "unrouted", "unrouted", "no tunnel route configured"));
+        ASSERT_STR_EQ(vt_str(noroute, "source"), "no_route");
+        ASSERT(!json_get_bool(json_get(noroute, "reachable")));
+        int64_t fast_rtt = vt_int(fast, "rtt_ms");
+        int64_t mid_rtt = vt_int(mid, "rtt_ms");
+        int64_t slow_rtt = vt_int(slow, "rtt_ms");
+        if (fast_rtt < 0 || fast_rtt >= 50 || mid_rtt < 50 || mid_rtt >= 250 || slow_rtt < 250)
+            printf("link rtt fast=%lld mid=%lld slow=%lld\n",
+                   (long long)fast_rtt, (long long)mid_rtt, (long long)slow_rtt);
+        ASSERT(fast_rtt >= 0 && fast_rtt < 50);
+        ASSERT(vt_link_is(fast, "ssh_tunnel", "fast", NULL));
+        ASSERT_STR_EQ(vt_str(fast, "source"), "live");
+        ASSERT(mid_rtt >= 50 && mid_rtt < 250);
+        ASSERT(vt_link_is(mid, "ssh_tunnel", "moderate",
+                          "moderate round-trip latency (50-249ms)"));
+        ASSERT(slow_rtt >= 250);
+        ASSERT(vt_link_is(slow, "ssh_tunnel", "slow",
+                          "high round-trip latency (>=250ms)"));
+        ASSERT(vt_link_is(hang, "ssh_tunnel", "unreachable", "probe deadline exceeded"));
+        ASSERT_STR_EQ(vt_str(hang, "error"), "DEADLINE");
+        ASSERT(!json_get_bool(json_get(hang, "reachable")));
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+struct vt_state {
+    char dir[512];
+    char *prior_xdg;
+    char *prior_home;
+    bool open;
+};
+
+static bool vt_state_open(struct vt_state *s, const char *prefix)
+{
+    const char *xdg = getenv("XDG_STATE_HOME");
+    const char *home = getenv("HOME");
+    memset(s, 0, sizeof *s);
+    if ((xdg && !(s->prior_xdg = strdup(xdg))) || (home && !(s->prior_home = strdup(home))))
+        return false;
+    if (!test_mkdtemp(s->dir, sizeof s->dir, prefix))
+        return false;
+    s->open = setenv("XDG_STATE_HOME", s->dir, 1) == 0 && setenv("HOME", s->dir, 1) == 0;
+    return s->open;
+}
+
+static void vt_state_close(struct vt_state *s)
+{
+    if (s->open) {
+        if (s->prior_xdg)
+            (void)setenv("XDG_STATE_HOME", s->prior_xdg, 1);
+        else
+            (void)unsetenv("XDG_STATE_HOME");
+        if (s->prior_home)
+            (void)setenv("HOME", s->prior_home, 1);
+        else
+            (void)unsetenv("HOME");
+    }
+    free(s->prior_xdg);
+    free(s->prior_home);
+    if (s->dir[0])
+        test_rm_rf(s->dir);
+}
+
+/* A second box key, minted by the enrolment loader, then the original box
+ * key is put back. The loader names the algorithm; this file does not. */
+static bool vt_extra_box(const char *held, uint8_t seed[32], uint8_t pub[32])
+{
+    char path[FLEET_ENROL_PATH_MAX];
+    bool present = false;
+    if (!fleet_enrol_state_path("box.ed25519", path, sizeof path) || rename(path, held) != 0)
+        return false;
+    bool ok = fleet_enrol_key_load(seed, pub, true, &present, NULL) && present;
+    return rename(held, path) == 0 && ok;
+}
+
+static bool vt_seal_row(const uint8_t op_seed[32], const uint8_t op_pub[32],
+                        const uint8_t box_seed[32], const uint8_t box_pub[32],
+                        const char *name, int64_t enrolled_at, uint16_t port)
+{
+    uint8_t invite_wire[FLEET_ENROL_INVITE_WIRE_MAX];
+    uint8_t receipt_wire[FLEET_ENROL_RECEIPT_WIRE_MAX];
+    char text[FLEET_ENROL_MACHINE_TEXT_MAX];
+    struct fleet_invite invite;
+    struct fleet_receipt receipt;
+    struct fleet_box_facts facts;
+    size_t invite_len = 0, receipt_len = 0;
+    memset(&facts, 0, sizeof facts);
+    (void)snprintf(facts.hostname, sizeof facts.hostname, "%s", name);
+    return fleet_invite_mint(name, 24, "", op_seed, op_pub, 1700000000, text, sizeof text,
+                             &invite, NULL) &&
+           fleet_invite_parse(text, &invite, invite_wire, sizeof invite_wire, &invite_len, NULL) &&
+           fleet_receipt_mint(invite_wire, invite_len, "", &facts, "", box_seed, box_pub, NULL,
+                              text, sizeof text, NULL) &&
+           fleet_receipt_parse(text, &receipt, receipt_wire, sizeof receipt_wire, &receipt_len,
+                               NULL) &&
+           fleet_machine_mint(receipt_wire, receipt_len, enrolled_at, port, op_seed, op_pub, text,
+                              sizeof text, NULL) &&
+           fleet_roster_append(text, NULL);
+}
+
+static int vt_roster_absent(void)
+{
+    int failures = 0;
+    struct vt_state state = {0};
+    bool open = vt_state_open(&state, "fleet_vitals_roster_none");
+    TEST_CASE("fleet_vitals_table: machines roster with no roster on disk is this box alone") {
+        ASSERT(open);
+        struct json_value input = {0};
+        json_set_object(&input);
+        (void)json_push_kv_str(&input, "machines", "roster");
+        struct vt_reply r;
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        ASSERT(vt_ok(&r));
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        const struct json_value *available = json_get(d, "roster_available");
+        ASSERT(rows && json_size(rows) == 1);
+        ASSERT(available && available->type == JSON_BOOL && !json_get_bool(available));
+        ASSERT(json_get(d, "note") == NULL);
+        ASSERT(vt_link_is(json_at(rows, 0), "local", "local", NULL));
+        ASSERT_STR_EQ(vt_str(json_at(rows, 0), "source"), "local");
+        json_free(&r.root);
+        char created[600];
+        struct stat st;
+        snprintf(created, sizeof created, "%s/z23", state.dir);
+        ASSERT(lstat(created, &st) != 0);
+    } TEST_END
+    vt_state_close(&state);
+    return failures;
+}
+
+static int vt_roster_enrolled(void)
+{
+    int failures = 0;
+    struct vt_fixture f = {0};
+    struct vt_state state = {0};
+    bool open = vt_fixture_open(&f, "fleet_vitals_roster") &&
+                vt_state_open(&state, "fleet_vitals_roster_state");
+    TEST_CASE("fleet_vitals_table: machines roster lists this box and enrolled peers, and does not probe them") {
+        uint8_t op_seed[32], op_pub[32];
+        uint8_t peer_seed[32], peer_pub[32], skip_seed[32], skip_pub[32];
+        uint8_t annex_seed[32], annex_pub[32];
+        char held_peer[600], held_skip[600], held_annex[600];
+        bool present = false;
+        ASSERT(open);
+        ASSERT(fleet_enrol_key_load(op_seed, op_pub, true, &present, NULL) && present);
+        ASSERT(snprintf(held_peer, sizeof held_peer, "%s/held-peer", state.dir) > 0);
+        ASSERT(snprintf(held_skip, sizeof held_skip, "%s/held-skip", state.dir) > 0);
+        ASSERT(snprintf(held_annex, sizeof held_annex, "%s/held-annex", state.dir) > 0);
+        ASSERT(vt_extra_box(held_peer, peer_seed, peer_pub));
+        ASSERT(vt_extra_box(held_skip, skip_seed, skip_pub));
+        ASSERT(vt_extra_box(held_annex, annex_seed, annex_pub));
+        ASSERT(vt_seal_row(op_seed, op_pub, op_seed, op_pub, "vt-selfbox", 50,
+                           FLEET_ENROL_PORT_FIRST));
+        ASSERT(vt_seal_row(op_seed, op_pub, peer_seed, peer_pub, "vt-peer-old", 100,
+                           (uint16_t)(FLEET_ENROL_PORT_FIRST + 1)));
+        ASSERT(vt_seal_row(op_seed, op_pub, skip_seed, skip_pub, "vt-superseded", 150,
+                           (uint16_t)(FLEET_ENROL_PORT_FIRST + 2)));
+        ASSERT(vt_seal_row(op_seed, op_pub, skip_seed, skip_pub, "vt-long-name-skip", 200,
+                           (uint16_t)(FLEET_ENROL_PORT_FIRST + 2)));
+        ASSERT(vt_seal_row(op_seed, op_pub, annex_seed, annex_pub, "vt-long-name-first", 250,
+                           (uint16_t)(FLEET_ENROL_PORT_FIRST + 3)));
+        ASSERT(vt_seal_row(op_seed, op_pub, annex_seed, annex_pub, "vt-annex", 300,
+                           (uint16_t)(FLEET_ENROL_PORT_FIRST + 3)));
+        ASSERT(vt_seal_row(op_seed, op_pub, peer_seed, peer_pub, "vt-peer-new", 900,
+                           (uint16_t)(FLEET_ENROL_PORT_FIRST + 4)));
+        struct json_value input = {0};
+        json_set_object(&input);
+        (void)json_push_kv_str(&input, "machines", "roster");
+        struct vt_reply r;
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        ASSERT(vt_ok(&r));
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        const struct json_value *available = json_get(d, "roster_available");
+        ASSERT(rows && json_size(rows) == 3);
+        ASSERT(available && available->type == JSON_BOOL && json_get_bool(available));
+        ASSERT_STR_EQ(vt_str(json_at(rows, 0), "source"), "local");
+        ASSERT(vt_link_is(json_at(rows, 0), "local", "local", NULL));
+        const struct json_value *peer = vt_row_named(rows, "vt-peer-new");
+        const struct json_value *annex = vt_row_named(rows, "vt-annex");
+        ASSERT(peer && annex);
+        ASSERT(vt_row_named(rows, "vt-peer-old") == NULL);
+        ASSERT(vt_row_named(rows, "vt-superseded") == NULL);
+        ASSERT(vt_row_named(rows, "vt-long-name-skip") == NULL);
+        ASSERT(vt_row_named(rows, "vt-long-name-first") == NULL);
+        ASSERT(vt_row_named(rows, "vt-selfbox") == NULL);
+        ASSERT(vt_link_is(peer, "unrouted", "unrouted", "no tunnel route configured"));
+        ASSERT(vt_link_is(annex, "unrouted", "unrouted", "no tunnel route configured"));
+        ASSERT_STR_EQ(vt_str(peer, "source"), "no_route");
+        ASSERT_STR_EQ(vt_str(annex, "source"), "no_route");
+        ASSERT(!json_get_bool(json_get(peer, "reachable")));
+        struct stat st;
+        ASSERT(lstat(f.marker, &st) != 0);
+        json_free(&r.root);
+        memset(op_seed, 0, sizeof op_seed);
+        memset(peer_seed, 0, sizeof peer_seed);
+        memset(skip_seed, 0, sizeof skip_seed);
+        memset(annex_seed, 0, sizeof annex_seed);
+    } TEST_END
+    vt_state_close(&state);
+    vt_fixture_close(&f);
+    return failures;
+}
+
 static int vt_empty_list(void)
 {
     int failures = 0;
@@ -787,6 +1076,9 @@ int test_fleet_vitals_table(void)
     failures += vt_normal_comparison();
     failures += vt_no_input();
     failures += vt_empty_list();
+    failures += vt_link_classes();
+    failures += vt_roster_absent();
+    failures += vt_roster_enrolled();
     if (failures == 0)
         printf("test_fleet_vitals_table: all passed\n");
     else
