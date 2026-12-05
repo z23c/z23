@@ -297,11 +297,15 @@ static const struct mcp_tool mcp_tools[] = {
      "\"budget_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":131072}},"
      "\"additionalProperties\":false}", true},
     {"z23_fleet_place",
-     "Rank 1 to 16 machine vitals rows and advise which peer is expected to finish soonest.",
+     "Rank 1 to 16 machine vitals rows and advise which peer is expected to finish soonest. "
+     "Optional require_gpu is a boolean. Optional min_vram_mb is an integer from 0 to 1048576. "
+     "operation is always place.",
      "{\"type\":\"object\",\"properties\":{\"candidates\":{\"anyOf\":["
      "{\"type\":\"array\",\"minItems\":1,\"maxItems\":16,\"items\":{\"type\":\"object\"}},"
      "{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}]},"
      "\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64},"
+     "\"require_gpu\":{\"type\":\"boolean\"},"
+     "\"min_vram_mb\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576},"
      "\"budget_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":131072}},"
      "\"required\":[\"candidates\"],\"additionalProperties\":false}", true},
     {"z23_fleet_link",
@@ -1753,24 +1757,45 @@ static bool fleet_int_range(const struct json_value *v, int64_t lo, int64_t hi)
     return v->type == JSON_INT && json_get_int(v) >= lo && json_get_int(v) <= hi;
 }
 
-static bool fleet_read_arg(bool place, const char *key, const struct json_value *v)
+/* Matches the z23_fleet_place schema string bound. A real, bool, string or
+ * null is not an integer, so 1.0 and "16384" fail closed here. */
+enum { MCP_PLACE_VRAM_MAX_MB = 1048576 };
+
+static bool fleet_place_text(const struct json_value *v, size_t max_len)
 {
-    if (strcmp(key, "budget_bytes") == 0)
-        return fleet_int_range(v, MCP_BUDGET_MIN, MCP_BUDGET_MAX);
     const char *str = json_get_str(v);
-    if (!place) {
-        if (strcmp(key, "deadline_ms") == 0)
-            return fleet_int_range(v, 1000, 20000);
-        return strcmp(key, "machines") == 0 && str &&
-               (strcmp(str, "local") == 0 || strcmp(str, "roster") == 0);
-    }
+    return str && *str && strlen(str) <= max_len;
+}
+
+/* Place keys only. Execution keys (operation, peer, cwd, task, ...) are
+ * refused. require_gpu must be a boolean. min_vram_mb must be an integer
+ * in 0..MCP_PLACE_VRAM_MAX_MB. */
+static bool fleet_place_arg(const char *key, const struct json_value *v)
+{
     if (strcmp(key, "required_arch") == 0)
-        return str && *str && strlen(str) <= 64u;
+        return fleet_place_text(v, 64u);
+    if (strcmp(key, "require_gpu") == 0)
+        return v->type == JSON_BOOL;
+    if (strcmp(key, "min_vram_mb") == 0)
+        return fleet_int_range(v, 0, MCP_PLACE_VRAM_MAX_MB);
     if (strcmp(key, "candidates") != 0)
         return false;
     if (v->type == JSON_ARR)
         return json_size(v) >= 1u && json_size(v) <= 16u;
-    return str && *str && strlen(str) <= 65536u;
+    return fleet_place_text(v, 65536u);
+}
+
+static bool fleet_read_arg(bool place, const char *key, const struct json_value *v)
+{
+    if (strcmp(key, "budget_bytes") == 0)
+        return fleet_int_range(v, MCP_BUDGET_MIN, MCP_BUDGET_MAX);
+    if (place)
+        return fleet_place_arg(key, v);
+    const char *str = json_get_str(v);
+    if (strcmp(key, "deadline_ms") == 0)
+        return fleet_int_range(v, 1000, 20000);
+    return strcmp(key, "machines") == 0 && str &&
+           (strcmp(str, "local") == 0 || strcmp(str, "roster") == 0);
 }
 
 static bool fleet_read_authority(struct mcp_serve *s, bool place,
@@ -2657,14 +2682,22 @@ static bool fleet_copy_arg(struct json_value *input, const struct json_value *ar
     return !v || json_push_kv(input, key, v);
 }
 
+/* operation stays place. GPU keys are copied only when the caller sent them. */
+static bool fleet_place_input(struct json_value *input, const struct json_value *args)
+{
+    return json_push_kv_str(input, "operation", "place") &&
+           fleet_copy_arg(input, args, "candidates") &&
+           fleet_copy_arg(input, args, "required_arch") &&
+           fleet_copy_arg(input, args, "require_gpu") &&
+           fleet_copy_arg(input, args, "min_vram_mb");
+}
+
 static bool fleet_read_input(struct json_value *input, const struct json_value *args,
                              bool place)
 {
     json_set_object(input);
     if (place)
-        return json_push_kv_str(input, "operation", "place") &&
-               fleet_copy_arg(input, args, "candidates") &&
-               fleet_copy_arg(input, args, "required_arch");
+        return fleet_place_input(input, args);
 
     /* The native local mode uses an omitted machines key. */
     const char *machines = arg_str(args, "machines");

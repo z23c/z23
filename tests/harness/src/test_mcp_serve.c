@@ -841,6 +841,8 @@ static int case_list(struct ms *m)
         ASSERT_EQ(names, sizeof ordered / sizeof ordered[0]);
         ASSERT(ms_named_readonly(m, "z23_fleet_vitals"));
         ASSERT(ms_named_readonly(m, "z23_fleet_place"));
+        ASSERT(has(m, "\"require_gpu\":{\"type\":\"boolean\"}"));
+        ASSERT(has(m, "\"min_vram_mb\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576}"));
         ASSERT(ms_named_readonly(m, "z23_fleet_link"));
         ASSERT(ms_named_readonly(m, "z23_fleet_link_route"));
         /* samples string cap is the native registry bound, not 65536. */
@@ -907,16 +909,41 @@ static int case_fleet_vitals(struct ms *m)
     return failures;
 }
 
+/* Leaf-valid candidates. Execution-key refusals include this array so a
+ * regressed allowlist cannot still return BAD_ARGUMENT for a missing field. */
+#define MS_PLACE_CANDIDATES \
+    "\"candidates\":[{\"peer\":\"gpu\",\"reachable\":true,\"spare_cores_centi\":300}]"
+
 static int case_fleet_place(struct ms *m, const char *home)
 {
     static const char *const rejected[] = {
-        "{\"operation\":\"start\"}", "{\"operation\":\"wait\"}", "{\"operation\":\"place\"}",
-        "{\"cwd\":\"checkout\"}", "{\"peer\":\"remote\"}", "{\"peer_binary\":\"/bin/z23\"}",
-        "{\"expected_head\":\"HEAD\"}", "{\"task\":\"lint\"}", "{\"group\":\"mcp_serve\"}",
-        "{\"job_id\":\"a-job\"}", "{\"timeout_s\":1}", "{\"no_cache\":true}",
+        "{\"operation\":\"start\"," MS_PLACE_CANDIDATES "}",
+        "{\"operation\":\"wait\"," MS_PLACE_CANDIDATES "}",
+        "{\"operation\":\"place\"," MS_PLACE_CANDIDATES "}",
+        "{\"cwd\":\"checkout\"," MS_PLACE_CANDIDATES "}",
+        "{\"peer\":\"remote\"," MS_PLACE_CANDIDATES "}",
+        "{\"peer_binary\":\"/bin/z23\"," MS_PLACE_CANDIDATES "}",
+        "{\"expected_head\":\"HEAD\"," MS_PLACE_CANDIDATES "}",
+        "{\"task\":\"lint\"," MS_PLACE_CANDIDATES "}",
+        "{\"group\":\"mcp_serve\"," MS_PLACE_CANDIDATES "}",
+        "{\"job_id\":\"a-job\"," MS_PLACE_CANDIDATES "}",
+        "{\"timeout_s\":1," MS_PLACE_CANDIDATES "}",
+        "{\"no_cache\":true," MS_PLACE_CANDIDATES "}",
+        "{\"not_a_place_key\":true," MS_PLACE_CANDIDATES "}",
         "{}", "{\"candidates\":[]}", "{\"candidates\":{}}", "{\"required_arch\":8}",
         "{\"candidates\":[{}],\"candidates\":[{}]}",
-        "{\"candidates\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"
+        "{\"candidates\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"require_gpu\":1}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"require_gpu\":\"true\"}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"require_gpu\":null}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":-1}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":1048577}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":1.0}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":\"16384\"}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":true}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":null}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"require_gpu\":true,\"require_gpu\":false}",
+        "{\"candidates\":[{\"peer\":\"gpu\"}],\"min_vram_mb\":0,\"min_vram_mb\":1}"
     };
     int failures = 0;
     char jobdir[PATH_MAX + 32];
@@ -936,6 +963,32 @@ static int case_fleet_place(struct ms *m, const char *home)
         ASSERT(has(m, "\\\"exclude_reason\\\":\\\"no_route\\\""));
         ASSERT(has(m, "\\\"exclude_reason\\\":\\\"arch_mismatch\\\""));
         ASSERT(ms_tool(m, 2, "z23_fleet_place",
+                       "{\"require_gpu\":true,\"min_vram_mb\":16384,\"candidates\":["
+                       "{\"peer\":\"cpu-only\",\"reachable\":true,\"spare_cores_centi\":1600,"
+                       "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vram_mb\":0},"
+                       "{\"peer\":\"gpu8\",\"reachable\":true,\"spare_cores_centi\":1200,"
+                       "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":8192},"
+                       "{\"peer\":\"gpu24\",\"reachable\":true,\"spare_cores_centi\":800,"
+                       "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576}]}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "dev.fleet.job"));
+        ASSERT(has(m, "\\\"selected_peer\\\":\\\"gpu24\\\""));
+        ASSERT(has(m, "\\\"gpu_vram_mb\\\":24576"));
+        ASSERT(has(m, "\\\"exclude_reason\\\":\\\"no_gpu\\\""));
+        ASSERT(has(m, "\\\"exclude_reason\\\":\\\"insufficient_vram\\\""));
+        ASSERT(!has(m, "\\\"selected_peer\\\":\\\"cpu-only\\\""));
+        ASSERT(!has(m, "\\\"selected_peer\\\":\\\"gpu8\\\""));
+        ASSERT(ms_tool(m, 2, "z23_fleet_place",
+                       "{\"min_vram_mb\":32768,\"candidates\":["
+                       "{\"peer\":\"cpu-only\",\"reachable\":true,\"spare_cores_centi\":1600,"
+                       "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vram_mb\":0},"
+                       "{\"peer\":\"gpu8\",\"reachable\":true,\"spare_cores_centi\":1200,"
+                       "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":8192},"
+                       "{\"peer\":\"gpu24\",\"reachable\":true,\"spare_cores_centi\":800,"
+                       "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576}]}"));
+        ASSERT(has(m, "\"isError\":true") && has(m, "NO_ELIGIBLE_PEER"));
+        ASSERT(has(m, "\\\"mutated\\\":false"));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(ms_tool(m, 2, "z23_fleet_place",
                        "{\"candidates\":\"[{\\\"peer\\\":\\\"offline\\\",\\\"reachable\\\":false}]\"}"));
         ASSERT(has(m, "\"isError\":false") && has(m, "\\\"selected_peer\\\":null"));
         ASSERT(has(m, "\\\"exclude_reason\\\":\\\"unreachable\\\""));
@@ -948,6 +1001,7 @@ static int case_fleet_place(struct ms *m, const char *home)
     } TEST_END
     return failures;
 }
+#undef MS_PLACE_CANDIDATES
 
 static int case_fleet_link(struct ms *m)
 {
