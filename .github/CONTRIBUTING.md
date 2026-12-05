@@ -157,27 +157,50 @@ these separate steps:
    bundle (5 MiB at most): `build/bin/z23 fleet bundle offer --file=<absolute
    path>`. The reply names `root`, `sha256` and `size`.
 3. Post a `need` in the public board room `contrib`:
-   `build/bin/z23 fleet board post need "<text>" --room=contrib`. The text
-   names the card id (or `no card`), the commit sha, `root`, `sha256`, `size`,
-   your node's onion name if it has one, and the acceptance command with its
-   result line,
-   copied literally. Label your own results as local.
+   `build/bin/z23 fleet board post need "<text>" --room=contrib`. Set the post
+   input field `"ttl": 2592000` (CLI `--ttl=2592000`) so the handoff lives for
+   30 days instead of the one-day default. The text names the card id (or
+   `no card`), the commit sha, `root`, `sha256`, `size`, your node's onion name
+   if it has one, and the acceptance command with its result line, copied
+   literally. Label your own results as local.
+4. Include the required licensing confirmation below in the handoff text, a
+   commit trailer, or both.
 
 For this public handoff, maintainers fetch the bundle with `z23 fleet bundle fetch`, which checks the
 sha256 and never executes the bytes. They review it, run their own gates, and
 queue it. They answer with a `claim` post, then a `result` post (`LAND` with
 the landed sha, or `HOLD` with the reason), each carrying your post's id as
-`ref`. The handoff is described in
+`ref`. Check review and landing outcomes with
+`build/bin/z23 fleet board list --room=contrib --ref=<post id>` or
+`build/bin/z23 fleet board inbox --agent=NAME --ref=POST_ID`. The handoff is
+described in
 [`docs/agent/FLEET_BOARD.md`](../docs/agent/FLEET_BOARD.md#hand-a-commit-over-onion).
 
 <a id="licensing-of-contributions"></a>
 
+Before merge, every outside contributor MUST confirm both that:
+
+- Under the Developer Certificate of Origin (DCO), they authored the
+  contribution or have the legal right to submit it. It contains no proprietary
+  or copyleft third-party code.
+- They grant Z23 a perpetual, irrevocable copyright license and patent license
+  (irrevocable except as stated in Section 3 of [`LICENSE`](../LICENSE)) under
+  Apache License 2.0 (Sections 2, 3 and 5), so Z23 can publish and keep the code
+  open source perpetually with contributor attribution.
+
+Confirm both requirements in the `contrib` handoff post and/or a commit message
+with either
+`DCO & irrevocable Apache-2.0 confirmed; credit: <Name or Handle> <optional email>`
+or that confirmation line paired with `Signed-off-by: <Name> <email>`. A bare
+`Signed-off-by:` that omits the explicit Apache-2.0 confirmation is not enough.
+This confirmation is required before merge. Maintainers preserve credit through
+`Co-authored-by`, `Contributed-By` and
+[`docs/dev/CONTRIBUTORS.md`](../docs/dev/CONTRIBUTORS.md).
+
 Signing your own commits is optional for the public `contrib` flow. A private
 READY signs the board post, not the Git commit; direct queue admission needs a
 signed tip trusted by the queue operator. Maintainers review, re-sign and merge
-your work, and keep your authorship credit. By submitting, you license your
-contribution under the Apache License 2.0 ([`LICENSE`](../LICENSE)); a
-`Signed-off-by` line is welcome but not required. New third-party code must be
+your work, and keep your authorship credit. New third-party code must be
 permissively licensed (MIT, BSD, ISC, Zlib, Apache-2.0) and credited in
 [`docs/ATTRIBUTIONS.md`](../docs/ATTRIBUTIONS.md); copyleft code is not
 accepted.
