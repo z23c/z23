@@ -761,6 +761,22 @@ _test_next:;
     return failures;
 }
 
+/* fleet_place must advertise the exact roster discovery string beside the
+ * array forms of candidates: the schema property text and the tool prose
+ * both name it. Returns the failure count. */
+static int gw_place_roster_advertised(const struct json_value *tool)
+{
+    int failures = 0;
+    const struct json_value *props = json_get(json_get(tool, "inputSchema"), "properties");
+    const struct json_value *candidates = json_get(props, "candidates");
+    const char *prop_desc = json_get_str(json_get(candidates, "description"));
+    const char *tool_desc = json_get_str(json_get(tool, "description"));
+    ASSERT(prop_desc && strstr(prop_desc, "the exact string roster") != NULL);
+    ASSERT(tool_desc && strstr(tool_desc, "the exact string roster") != NULL);
+_test_next:;
+    return failures;
+}
+
 static int gw_t_handshake(void)
 {
     int failures = 0;
@@ -980,6 +996,9 @@ static int gw_t_handshake(void)
         ASSERT_EQ(json_size(json_get(place_candidates, "anyOf")), 2);
         ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 0), "maxItems")), 16);
         ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 1), "maxLength")), 16384);
+        /* The exact roster discovery string is advertised beside the array
+         * forms: schema property text and tool prose both name it. */
+        ASSERT(gw_place_roster_advertised(place_tool) == 0);
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "required_arch"), "type")), "string");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "require_gpu"), "type")), "boolean");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "min_vram_mb"), "type")), "integer");
@@ -3576,6 +3595,17 @@ static int gw_t_readonly_place_route(void)
             "{\"candidates\":5}",
             "{\"candidates\":\"{}\"}",
             "{\"candidates\":\"not one array\"}",
+            /* roster discovery accepts one exact string; every other
+             * spelling — case, padding, emptiness, nonsense, a number —
+             * is refused before the node is forked, like any other
+             * non-array candidates value. */
+            "{\"candidates\":\"ROSTER\"}",
+            "{\"candidates\":\"roster \"}",
+            "{\"candidates\":\" roster\"}",
+            "{\"candidates\":\"\"}",
+            "{\"candidates\":\"not-json\"}",
+            "{\"candidates\":\"bogus\"}",
+            "{\"candidates\":123}",
             "{\"candidates\":[" GW_PLACE_ROW("box-b") "],\"required_arch\":\"\"}",
             "{}",
         };
@@ -3748,8 +3778,10 @@ _test_next:;
 /* The fleet_place GPU constraint pass-through: the schema-declared
  * require_gpu and min_vram_mb ride the gateway-built leaf input beside
  * the forced operation:"place" (and are invented for no caller that
- * omitted them), mistyped values are refused before any fork, and the
- * leaf's typed NO_ELIGIBLE_PEER is relayed as the tool result. */
+ * omitted them), the exact candidates string "roster" rides the same
+ * input for live roster discovery, mistyped values are refused before
+ * any fork, and the leaf's typed NO_ELIGIBLE_PEER is relayed as the
+ * tool result. */
 static int gw_t_readonly_place_gpu(void)
 {
     int failures = 0;
@@ -3810,6 +3842,51 @@ static int gw_t_readonly_place_gpu(void)
         ASSERT(strstr(leaf, "require_gpu") == NULL);
         ASSERT(strstr(leaf, "min_vram_mb") == NULL);
         ASSERT(strstr(leaf, "grant") == NULL);
+        free(rec);
+        PASS();
+    }
+    TEST("gateway: fleet_place forwards the exact roster candidates string") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[512];
+        char *body, *rec;
+        const char *leaf;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_roster");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        /* Live roster discovery with every constraint attached: the exact
+         * string passes gateway validation and reaches the stub node's
+         * stdin unchanged, place still forced, grant still absent. */
+        snprintf(args, sizeof(args),
+                 "{\"grant\":\"%s\",\"candidates\":\"roster\","
+                 "\"required_arch\":\"x86_64\",\"require_gpu\":true,"
+                 "\"min_vram_mb\":16000}",
+                 gid);
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 296, NULL,
+                                &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "leaf-replied"));
+        ASSERT(!gw_body_has(body, gid));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        /* The probe, then the leaf: the roster string adds no forks. */
+        ASSERT(gw_fake_log_lines(rec) == 4);
+        ASSERT(strstr(rec, "fleet steer vitals --input=-") != NULL);
+        ASSERT(strstr(rec, "dev fleet job --input=-") != NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"candidates\":\"roster\"") != NULL);
+        ASSERT(strstr(leaf, "\"required_arch\":\"x86_64\"") != NULL);
+        ASSERT(strstr(leaf, "\"require_gpu\":true") != NULL);
+        ASSERT(strstr(leaf, "\"min_vram_mb\":16000") != NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        ASSERT(strstr(leaf, gid) == NULL);
         free(rec);
         PASS();
     }
