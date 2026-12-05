@@ -859,7 +859,8 @@ static int case_list(struct ms *m)
         };
         static const char *const vitals_desc[] = {
             "CPU", "memory", "disk", "arch", "gpu_available", "gpu_count",
-            "gpu_vendor", "gpu_vram_mb"
+            "gpu_vendor", "gpu_vram_mb", "gpu_machines_available",
+            "gpu_total_count", "gpu_max_vram_mb"
         };
         static const char *const place_desc[] = {
             "1 to 16", "roster", "required_arch", "require_gpu", "min_vram_mb"
@@ -928,6 +929,43 @@ static bool ms_fleet_read_refused(struct ms *m, const char *tool, const char *ar
            has(m, "BAD_ARGUMENT") && !has(m, "zcl.result.v1");
 }
 
+static bool ms_nonnegative_int(const struct json_value *value)
+{
+    return value && value->type == JSON_INT && json_get_int(value) >= 0;
+}
+
+static bool ms_gpu_summary_contract(const struct json_value *data, bool row_available,
+                                    int64_t row_count, int64_t row_vram)
+{
+    const struct json_value *machines = json_get(data, "gpu_machines_available");
+    const struct json_value *total = json_get(data, "gpu_total_count");
+    const struct json_value *max_vram = json_get(data, "gpu_max_vram_mb");
+    bool ok = ms_nonnegative_int(machines) && ms_nonnegative_int(total) &&
+              ms_nonnegative_int(max_vram);
+    bool has_gpu = row_available && row_count > 0;
+    return ok && json_get_int(machines) == (has_gpu ? 1 : 0) &&
+           json_get_int(total) == (has_gpu ? row_count : 0) &&
+           json_get_int(max_vram) == (has_gpu && row_vram > 0 ? row_vram : 0);
+}
+
+static bool ms_vitals_row_contract(const struct json_value *row, bool *row_available,
+                                   int64_t *row_count, int64_t *row_vram)
+{
+    const char *arch = json_get_str(json_get(row, "arch"));
+    const struct json_value *available = json_get(row, "gpu_available");
+    const struct json_value *count = json_get(row, "gpu_count");
+    const struct json_value *vram = json_get(row, "gpu_vram_mb");
+    bool ok = row && row->type == JSON_OBJ && arch && arch[0] &&
+              available && available->type == JSON_BOOL && ms_nonnegative_int(count) &&
+              vram && (vram->type == JSON_NULL ||
+                       (vram->type == JSON_INT && json_get_int(vram) >= 0));
+    if (!ok) return false;
+    *row_available = json_get_bool(available);
+    *row_count = json_get_int(count);
+    *row_vram = (vram->type == JSON_INT) ? json_get_int(vram) : 0;
+    return true;
+}
+
 static bool ms_local_vitals_contract(struct ms *m)
 {
     struct json_value wire, body;
@@ -938,12 +976,13 @@ static bool ms_local_vitals_contract(struct ms *m)
         json_get(json_get(&wire, "result"), "content"), 0), "text"));
     ok = ok && is_error && is_error->type == JSON_BOOL && !json_get_bool(is_error) &&
          text && json_read(&body, text, strlen(text));
-    const struct json_value *row = json_at(json_get(json_get(&body, "data"), "rows"), 0);
-    const char *arch = json_get_str(json_get(row, "arch"));
-    const struct json_value *available = json_get(row, "gpu_available");
-    const struct json_value *count = json_get(row, "gpu_count");
-    ok = ok && arch && arch[0] && available && available->type == JSON_BOOL &&
-         count && count->type == JSON_INT;
+    const struct json_value *data = json_get(&body, "data");
+    const struct json_value *rows = json_get(data, "rows");
+    bool row_available = false;
+    int64_t row_count = 0, row_vram = 0;
+    ok = ok && rows && rows->type == JSON_ARR && json_size(rows) >= 1 &&
+         ms_vitals_row_contract(json_at(rows, 0), &row_available, &row_count, &row_vram) &&
+         ms_gpu_summary_contract(data, row_available, row_count, row_vram);
     json_free(&body); json_free(&wire);
     return ok;
 }

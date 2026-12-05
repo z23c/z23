@@ -294,7 +294,10 @@ static const struct mcp_tool mcp_tools[] = {
     {"z23_fleet_vitals",
      "Read machine vitals for this machine or the enrolled Z23 Personal Compute "
      "Network roster. Telemetry includes CPU, memory, disk, canonical arch and "
-     "GPU readiness (gpu_available, gpu_count, gpu_vendor and gpu_vram_mb).",
+     "GPU readiness (gpu_available, gpu_count, gpu_vendor and gpu_vram_mb). "
+     "Host arch is null for unreachable hosts or older slots. "
+     "Cluster-wide gpu_machines_available, gpu_total_count and gpu_max_vram_mb "
+     "summarize reachable GPU-bearing machines only.",
      "{\"type\":\"object\",\"properties\":{"
      "\"machines\":{\"type\":\"string\",\"enum\":[\"local\",\"roster\"],\"default\":\"local\"},"
      "\"deadline_ms\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":20000},"
