@@ -31,7 +31,12 @@
  *        points and creates no key and no directory.
  * OUTPUT zcl.fleet_vitals_table.v1: rows[] (input order; reachable rows carry
  *        age_s, spare_cores_centi, load1_per_core_centi, jobs_running, jobs_queued
- *        and spare_rank), best, advice, age_note and screen (rank order).
+ *        and spare_rank), best, advice, age_note and screen (rank order), and
+ *        the cluster GPU summary gpu_machines_available, gpu_total_count and
+ *        gpu_max_vram_mb: over reachable machines with gpu_available and a
+ *        positive gpu_count only, so an unreachable machine never contributes;
+ *        gpu_max_vram_mb is the largest known positive gpu_vram_mb, 0 when no
+ *        reachable GPU machine reports one.
  *        Every row carries arch: the peer's canonical architecture string
  *        from its fleet.vitals.read (the uname(2) spelling amd64 folds to
  *        x86_64) — what dev.fleet.job's required_arch compares. JSON null
@@ -1439,13 +1444,86 @@ static const char k_vt_implicit_note[] =
     "during this call and never reads recorded fleet vitals ledger rows; with fewer than two "
     "measured machines nothing is compared and no machine is recommended.";
 
-static bool vt_summary_json(struct json_value *data, const struct vt_machine *m, bool implicit,
-                            bool roster_mode, bool roster_available,
-                            const size_t order[VT_MACHINES_MAX], size_t ranked, const char *advice)
+/* Cluster-wide GPU readiness over the measured rows: how many reachable
+ * machines have a GPU, how many devices they hold in total, and the largest
+ * known VRAM. A machine contributes only when it is reachable and reports
+ * gpu_available with a positive gpu_count; unknown VRAM (<= 0) never raises
+ * the max, and the device total saturates at INT64_MAX instead of wrapping
+ * or silently dropping a row that would overflow it. */
+static int64_t vt_gpu_sat_add(int64_t acc, int64_t add)
+{
+    if (add > INT64_MAX - acc)
+        return INT64_MAX;
+    return acc + add;
+}
+
+static void vt_gpu_summary(const struct vt_machine *m, size_t count,
+                           int64_t *machines_out, int64_t *gpus_out,
+                           int64_t *max_vram_out)
+{
+    *machines_out = 0;
+    *gpus_out = 0;
+    *max_vram_out = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!m[i].reachable || !m[i].now.gpu_available || m[i].now.gpu_count <= 0)
+            continue;
+        *machines_out += 1;
+        *gpus_out = vt_gpu_sat_add(*gpus_out, m[i].now.gpu_count);
+        if (m[i].now.gpu_vram_mb > *max_vram_out)
+            *max_vram_out = m[i].now.gpu_vram_mb;
+    }
+}
+
+#if defined(ZCL_TESTING)
+/* Pure-data seams for the cluster GPU summary, declared extern only in
+ * tests/harness/src/test_fleet_vitals_table.c (the seam pattern
+ * zcl_test_library_received_model already uses). The flat arrays build an
+ * in-memory machine table holding just the four fields vt_gpu_summary
+ * reads, so the reachable guard is provable without an ssh round trip;
+ * the saturating add is exposed with int64 operands, which the int
+ * gpu_count field cannot reach on its own. */
+void zcl_test_fleet_vitals_gpu_summary(const bool *reachable, const bool *gpu_available,
+                                       const int *gpu_count, const int64_t *gpu_vram_mb,
+                                       size_t count, int64_t *machines_out,
+                                       int64_t *gpus_out, int64_t *max_vram_out)
+{
+    struct vt_machine m[VT_MACHINES_MAX] = {0};
+    if (count > VT_MACHINES_MAX)
+        count = VT_MACHINES_MAX;
+    for (size_t i = 0; i < count; ++i) {
+        m[i].reachable = reachable[i];
+        m[i].now.gpu_available = gpu_available[i];
+        m[i].now.gpu_count = gpu_count[i];
+        m[i].now.gpu_vram_mb = gpu_vram_mb[i];
+    }
+    vt_gpu_summary(m, count, machines_out, gpus_out, max_vram_out);
+}
+
+int64_t zcl_test_fleet_vitals_gpu_sat_add(int64_t acc, int64_t add)
+{
+    return vt_gpu_sat_add(acc, add);
+}
+#endif /* ZCL_TESTING */
+
+static bool vt_push_gpu_summary(struct json_value *data, int64_t machines,
+                                int64_t gpus, int64_t max_vram)
+{
+    return json_push_kv_int(data, "gpu_machines_available", machines) &&
+           json_push_kv_int(data, "gpu_total_count", gpus) &&
+           json_push_kv_int(data, "gpu_max_vram_mb", max_vram);
+}
+
+static bool vt_summary_json(struct json_value *data, const struct vt_machine *m,
+                            size_t count, bool implicit, bool roster_mode,
+                            bool roster_available,
+                            const size_t order[VT_MACHINES_MAX], size_t ranked,
+                            const char *advice)
 {
     struct json_value null = {0};
     json_set_null(&null);
     const struct vt_machine *best = vt_best(m, order, ranked);
+    int64_t gpu_machines = 0, gpu_total = 0, gpu_max_vram = 0;
+    vt_gpu_summary(m, count, &gpu_machines, &gpu_total, &gpu_max_vram);
     bool ok = best ? json_push_kv_str(data, "best", best->label)
                      : json_push_kv(data, "best", &null);
     json_free(&null);
@@ -1455,7 +1533,7 @@ static bool vt_summary_json(struct json_value *data, const struct vt_machine *m,
          (!implicit || json_push_kv_str(data, "note", k_vt_implicit_note));
     if (ok && roster_mode)
         ok = json_push_kv_bool(data, "roster_available", roster_available);
-    return ok;
+    return ok && vt_push_gpu_summary(data, gpu_machines, gpu_total, gpu_max_vram);
 }
 
 void zcl_native_handle_fleet_vitals_table(
@@ -1488,8 +1566,8 @@ void zcl_native_handle_fleet_vitals_table(
         vt_screen(m, count, order, advice, screen, 16384, reply);
         ok = ok && json_push_kv_str(&reply->data, "schema", "zcl.fleet_vitals_table.v1") &&
              json_push_kv(&reply->data, "rows", &rows) &&
-             vt_summary_json(&reply->data, m, m[0].implicit, roster_mode, roster_available,
-                             order, ranked, advice) &&
+             vt_summary_json(&reply->data, m, count, m[0].implicit, roster_mode,
+                             roster_available, order, ranked, advice) &&
              json_push_kv_str(&reply->data, "screen", screen);
         json_free(&rows);
         if (ok) {

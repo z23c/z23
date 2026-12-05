@@ -37,6 +37,14 @@ extern int read_entire_file(const char *path, char **out_buf);
 extern void zcl_fleet_vitals_arch(char *out, size_t cap);
 extern bool zcl_fleet_vitals_arch_clean(const char *text);
 
+/* Pure-data seams for the cluster GPU summary, defined in
+ * tools/command/native_fleet_vitals_table.c only under ZCL_TESTING. */
+extern void zcl_test_fleet_vitals_gpu_summary(const bool *reachable, const bool *gpu_available,
+                                              const int *gpu_count, const int64_t *gpu_vram_mb,
+                                              size_t count, int64_t *machines_out,
+                                              int64_t *gpus_out, int64_t *max_vram_out);
+extern int64_t zcl_test_fleet_vitals_gpu_sat_add(int64_t acc, int64_t add);
+
 #define VT_TEXT_MAX 131072u
 
 struct vt_reply {
@@ -1194,6 +1202,238 @@ static int vt_no_input(void)
     return failures;
 }
 
+/* fake-ssh replies for the cluster GPU summary: a reachable machine with two
+ * devices and 24576 MiB total VRAM, a reachable machine with one device and
+ * unknown VRAM, a reachable CPU-only machine, and one that answers with eight
+ * 81920 MiB devices but exits non-zero, so it is unreachable and its tempting
+ * numbers must never reach the summary. */
+static const char k_fake_ssh_gpu_sum[] =
+    "#!/bin/sh\n"
+    "while [ \"$1\" != \"--\" ]; do shift; done\n"
+    "shift\n"
+    "case \"$1\" in\n"
+    "  twin) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"twin\",\"cpus\":8,"
+    "\"gpu_count\":2,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
+    "\"gpu_vram_mb\":24576}}\\n'; exit 0;;\n"
+    "  blind) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"blind\",\"cpus\":8,"
+    "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"amd\"}}\\n'; exit 0;;\n"
+    "  cpuonly) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"cpuonly\",\"cpus\":4,"
+    "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\"}}\\n'; exit 0;;\n"
+    "  gonegpu) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"gonegpu\",\"cpus\":8,"
+    "\"gpu_count\":8,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
+    "\"gpu_vram_mb\":81920}}\\n'; exit 2;;\n"
+    "esac\n"
+    "exit 3\n";
+
+/* A cluster GPU summary field must be a present JSON integer >= 0. */
+static bool vt_summary_int(const struct json_value *obj, const char *key, int64_t *out)
+{
+    const struct json_value *v = obj ? json_get(obj, key) : NULL;
+    if (!v || v->type != JSON_INT)
+        return false;
+    *out = json_get_int(v);
+    return *out >= 0;
+}
+
+/* A reachable row, folded while the reply tree is alive so a summary test
+ * can free the tree before asserting (json_at and json_get are NULL-safe,
+ * so a failed call's missing rows stay NULL without ternaries). */
+static bool vt_row_reachable(const struct json_value *row)
+{
+    return row && json_get_bool(json_get(row, "reachable"));
+}
+
+/* One reachable GPU row's expected shape. vram_null expects a JSON null
+ * (an omitted field would also read as INT64_MIN, so the type check stays
+ * for that case). */
+static bool vt_gpu_row_shape(const struct json_value *row, int64_t count,
+                             int64_t vram, bool vram_null)
+{
+    if (!vt_row_reachable(row))
+        return false;
+    if (vt_int(row, "gpu_count") != count)
+        return false;
+    if (vram_null)
+        return vt_is_null(row, "gpu_vram_mb");
+    return vt_int(row, "gpu_vram_mb") == vram;
+}
+
+static int vt_gpu_summary_mixed(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_gpusum");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: the GPU summary counts reachable GPU machines only") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_gpu_sum, 0700));
+        const char *names[] = {"twin", "blind", "cpuonly", "gonegpu"};
+        struct vt_reply r;
+        /* every result is taken while the reply tree is alive, the tree is
+         * freed, and only then asserted: an assertion can jump past no
+         * cleanup, and no string outlives the tree it points into */
+        bool called = vt_call_remotes(&f, names, sizeof names / sizeof names[0], &r);
+        bool ok = called && vt_ok(&r);
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        bool rows_ok = rows && json_size(rows) == 4;
+        const struct json_value *twin = json_at(rows, 0), *blind = json_at(rows, 1),
+                                 *cpu = json_at(rows, 2), *gone = json_at(rows, 3);
+        bool twin_row = vt_gpu_row_shape(twin, 2, 24576, false);
+        bool blind_row = vt_gpu_row_shape(blind, 1, 0, true);
+        bool cpu_row = vt_row_reachable(cpu) && vt_is_bool(cpu, "gpu_available", false);
+        bool gone_row = gone && !json_get_bool(json_get(gone, "reachable")) &&
+                        strcmp(vt_str(gone, "error"), "REMOTE_EXIT") == 0;
+        int64_t machines = -1, total = -1, vram = -1;
+        bool have_machines = vt_summary_int(d, "gpu_machines_available", &machines);
+        bool have_total = vt_summary_int(d, "gpu_total_count", &total);
+        bool have_vram = vt_summary_int(d, "gpu_max_vram_mb", &vram);
+        json_free(&r.root);
+        ASSERT(called);
+        ASSERT(ok);
+        ASSERT(rows_ok);
+        ASSERT(twin_row);
+        ASSERT(blind_row);
+        ASSERT(cpu_row);
+        ASSERT(gone_row);
+        ASSERT(have_machines);
+        ASSERT(have_total);
+        ASSERT(have_vram);
+        ASSERT_EQ(machines, 2);
+        ASSERT_EQ(total, 3);
+        ASSERT_EQ(vram, 24576);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+static int vt_gpu_summary_zero(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_gpuzero");
+    TEST_CASE("fleet_vitals_table: no reachable GPU machine gives three zero summary fields") {
+        ASSERT(open);
+        /* oldread and quick omit the GPU keys, gpuok0 reports zero devices,
+         * hang never answers: no reachable machine has a GPU. */
+        const char *names[] = {"oldread", "gpuok0", "quick", "hang"};
+        struct vt_reply r;
+        /* results first, free the reply tree, then assert (see the mixed
+         * GPU summary test) so no path leaks the tree */
+        bool called = vt_call_remotes(&f, names, sizeof names / sizeof names[0], &r);
+        bool ok = called && vt_ok(&r);
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        bool rows_ok = rows && json_size(rows) == 4;
+        bool reach[4] = {false, false, false, false};
+        for (size_t i = 0; rows_ok && i < 4; ++i)
+            reach[i] = json_get_bool(json_get(json_at(rows, i), "reachable"));
+        int64_t machines = -1, total = -1, vram = -1;
+        bool have_machines = vt_summary_int(d, "gpu_machines_available", &machines);
+        bool have_total = vt_summary_int(d, "gpu_total_count", &total);
+        bool have_vram = vt_summary_int(d, "gpu_max_vram_mb", &vram);
+        json_free(&r.root);
+        ASSERT(called);
+        ASSERT(ok);
+        ASSERT(rows_ok);
+        ASSERT(reach[0] && reach[1] && reach[2]);
+        ASSERT(!reach[3]);
+        ASSERT(have_machines);
+        ASSERT(have_total);
+        ASSERT(have_vram);
+        ASSERT_EQ(machines, 0);
+        ASSERT_EQ(total, 0);
+        ASSERT_EQ(vram, 0);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+static int vt_gpu_summary_local(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet_vitals_table: the live local row drives the summary fields") {
+        struct json_value input = {0};
+        json_set_object(&input);
+        struct vt_reply r;
+        bool called = vt_call("fleet.vitals.table", &input, &r);
+        json_free(&input);
+        /* results first, free the reply tree, then assert (see the mixed
+         * GPU summary test) so no path leaks input or the tree */
+        bool ok = called && vt_ok(&r);
+        const struct json_value *d = vt_data(&r), *rows = json_get(d, "rows");
+        bool rows_ok = rows && json_size(rows) == 1;
+        const struct json_value *row = json_at(rows, 0);
+        bool row_reachable = vt_row_reachable(row);
+        int64_t want_machines = 0, want_total = 0, want_vram = 0;
+        if (row && json_get_bool(json_get(row, "gpu_available")) && vt_int(row, "gpu_count") > 0) {
+            want_machines = 1;
+            want_total = vt_int(row, "gpu_count");
+            if (vt_int(row, "gpu_vram_mb") > 0)
+                want_vram = vt_int(row, "gpu_vram_mb");
+        }
+        int64_t machines = -1, total = -1, vram = -1;
+        bool have_machines = vt_summary_int(d, "gpu_machines_available", &machines);
+        bool have_total = vt_summary_int(d, "gpu_total_count", &total);
+        bool have_vram = vt_summary_int(d, "gpu_max_vram_mb", &vram);
+        json_free(&r.root);
+        ASSERT(called);
+        ASSERT(ok);
+        ASSERT(rows_ok);
+        ASSERT(row_reachable);
+        ASSERT(have_machines);
+        ASSERT(have_total);
+        ASSERT(have_vram);
+        ASSERT_EQ(machines, want_machines);
+        ASSERT_EQ(total, want_total);
+        ASSERT_EQ(vram, want_vram);
+    } TEST_END
+    return failures;
+}
+
+/* Direct pure-data proof of the rule the ssh tests can only reach end to
+ * end: an unreachable machine whose GPU fields are fully populated
+ * contributes nothing to the summary. Deleting the reachable guard in
+ * vt_gpu_summary turns these counts to 3, 11 and 81920 and fails here. */
+static int vt_gpu_summary_guard(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet_vitals_table: an unreachable row with populated GPU fields never counts") {
+        /* gonegpu from the mixed test: eight 81920 MiB devices, exit 2 */
+        const bool reachable[] = {false, true, true};
+        const bool available[] = {true, true, true};
+        const int count[] = {8, 2, 1};
+        const int64_t vram[] = {81920, 24576, 0};
+        int64_t machines = -1, total = -1, max_vram = -1;
+        zcl_test_fleet_vitals_gpu_summary(reachable, available, count, vram, 3,
+                                          &machines, &total, &max_vram);
+        ASSERT_EQ(machines, 2);
+        ASSERT_EQ(total, 3);
+        ASSERT_EQ(max_vram, 24576);
+    } TEST_END
+    return failures;
+}
+
+/* The device total saturates at INT64_MAX: a row that would overflow the
+ * running total caps it there instead of wrapping or being dropped, so the
+ * total never falls back below an earlier machine's contribution. The int
+ * gpu_count field cannot reach this on its own, so the seam takes int64. */
+static int vt_gpu_summary_saturation(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet_vitals_table: the device total saturates at INT64_MAX") {
+        ASSERT_EQ(zcl_test_fleet_vitals_gpu_sat_add(5, 8), 13);
+        ASSERT_EQ(zcl_test_fleet_vitals_gpu_sat_add(0, INT64_MAX), INT64_MAX);
+        /* the case a skip-the-addition implementation gets wrong */
+        ASSERT_EQ(zcl_test_fleet_vitals_gpu_sat_add(INT64_MAX - 4, 8), INT64_MAX);
+        ASSERT_EQ(zcl_test_fleet_vitals_gpu_sat_add(INT64_MAX, 1), INT64_MAX);
+        ASSERT_EQ(zcl_test_fleet_vitals_gpu_sat_add(INT64_MAX, INT64_MAX), INT64_MAX);
+    } TEST_END
+    return failures;
+}
+
 static const char k_fake_ssh_link[] =
     "#!/bin/sh\n"
     ": > \"$FAKE_DIR/spawned\"\n"
@@ -1656,6 +1896,11 @@ int test_fleet_vitals_table(void)
     failures += vt_all_overloaded();
     failures += vt_normal_comparison();
     failures += vt_no_input();
+    failures += vt_gpu_summary_mixed();
+    failures += vt_gpu_summary_zero();
+    failures += vt_gpu_summary_local();
+    failures += vt_gpu_summary_guard();
+    failures += vt_gpu_summary_saturation();
     failures += vt_empty_list();
     failures += vt_link_classes();
     failures += vt_roster_absent();
