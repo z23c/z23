@@ -10,11 +10,17 @@
 #include "test/test_core.h"
 
 #include "command/native_fleet.h"
+#include "command/native_pair_common.h"
+#include "base/hex.h"
 #include "config/command_catalog.h"
+#include "crypto/sha3.h"
 #include "fleet_enrol.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "services/device_identity.h"
+#include "util/util.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,8 +93,13 @@ static bool vt_write(const char *path, const char *text, mode_t mode)
     if (fd < 0)
         return false;
     size_t length = strlen(text);
-    bool ok = write(fd, text, length) == (ssize_t)length && fchmod(fd, mode) == 0;
+    bool ok = write(fd, text, length) == (ssize_t)length;
+#if defined(_WIN32)
+    return close(fd) == 0 && ok && chmod(path, mode) == 0;
+#else
+    ok = ok && fchmod(fd, mode) == 0;
     return close(fd) == 0 && ok;
+#endif
 }
 
 static struct json_value vt_local(const char *label)
@@ -127,7 +138,7 @@ static void vt_input(struct json_value *input, struct json_value *list)
 
 static const char k_fake_ssh[] =
     "#!/bin/sh\n"
-    ": > \"$FAKE_DIR/spawned\"\n"
+    "printf '%s\\n' \"$@\" > \"$FAKE_DIR/spawned\"\n"
     "while [ \"$1\" != \"--\" ]; do shift; done\n"
     "shift\n"
     "printf '%s\\n' \"$@\" > \"$FAKE_DIR/argv-$1\"\n"
@@ -969,6 +980,7 @@ static bool vt_link_is(const struct json_value *row, const char *transport,
     return strcmp(vt_str(row, "slow_reason"), reason) == 0;
 }
 
+#if !defined(_WIN32)
 static const struct json_value *vt_row_named(const struct json_value *rows, const char *label)
 {
     for (size_t i = 0; i < json_size(rows); ++i)
@@ -976,6 +988,7 @@ static const struct json_value *vt_row_named(const struct json_value *rows, cons
             return json_at(rows, i);
     return NULL;
 }
+#endif
 
 static int vt_link_classes(void)
 {
@@ -1080,6 +1093,7 @@ static void vt_state_close(struct vt_state *s)
         test_rm_rf(s->dir);
 }
 
+#if !defined(_WIN32)
 /* A second box key, minted by the enrolment loader, then the original box
  * key is put back. The loader names the algorithm; this file does not. */
 static bool vt_extra_box(const char *held, uint8_t seed[32], uint8_t pub[32])
@@ -1117,6 +1131,97 @@ static bool vt_seal_row(const uint8_t op_seed[32], const uint8_t op_pub[32],
            fleet_roster_append(text, NULL);
 }
 
+static bool vt_pair_grant(const struct device_identity *identity, const uint8_t peer[32],
+                          uint64_t now, uint64_t expires, uint8_t root[32])
+{
+    struct device_pairing_store store;
+    if (!device_identity_pair_store(identity, peer, &store).ok)
+        return false;
+    struct db_device_pairing row = {
+        .capabilities = DEVICE_PAIRING_CAP_HOST_FORWARD, .paired_at = now - 60,
+        .expires_at = expires,
+    };
+    memcpy(row.local_key, identity->public_key, 32);
+    memcpy(row.peer_key, peer, 32);
+    memcpy(row.profile, store.profile, 32);
+    row.host_scope.outbound_port = 28022;
+    row.host_scope.binding.backend_profile = DEVICE_PAIRING_HOST_SHAKE256_WRAP_PSK;
+    struct device_pairing_psk_binding *binding = &row.host_scope.binding.psk;
+    binding->credential_id[0] = 91;
+    binding->key_epoch = 1;
+    bool first = memcmp(row.local_key, peer, 32) < 0;
+    memcpy(binding->endpoint_a, first ? row.local_key : peer, 32);
+    memcpy(binding->endpoint_b, first ? peer : row.local_key, 32);
+    uint8_t secret[32] = {17}, proposal[32];
+    struct device_pairing_psk_publication report;
+    return device_pairing_host_proposal_root(&row, proposal) &&
+           db_device_pairing_insert_host_psk(&store, &row, secret, proposal, &report) &&
+           db_device_pairing_inspect(&store, peer, &row, root);
+}
+
+static bool vt_pair_epoch(const char *state, unsigned epoch, const uint8_t peer[32],
+                          uint64_t now, uint64_t expires)
+{
+    char dir[PAIR_PATH_MAX + 16], profile[PAIR_PATH_MAX + 32], route[PAIR_PATH_MAX + 32];
+    snprintf(dir, sizeof dir, "%s/quick-e%u", state, epoch);
+    snprintf(profile, sizeof profile, "%s/profile", dir);
+    snprintf(route, sizeof route, "%s/client.json", dir);
+    if (mkdir(dir, 0700) != 0)
+        return false;
+    struct device_identity identity = {0};
+    struct device_identity_publication_report report;
+    uint8_t root[32];
+    bool ok = device_identity_open(&identity, profile, true, &report).ok &&
+              vt_pair_grant(&identity, peer, now, expires, root);
+    device_identity_close(&identity);
+    if (!ok)
+        return false;
+    char peer_hex[65], root_hex[65], text[PAIR_PATH_MAX + 512];
+    zcl_hex_encode(peer, 32, peer_hex);
+    zcl_hex_encode(root, 32, root_hex);
+    int n = snprintf(text, sizeof text,
+                     "{\"directory\":\"%s\",\"peer_key\":\"%s\",\"expected_root\":\"%s\","
+                     "\"target_port\":28022,\"route_id\":\"client-quick-e%u\","
+                     "\"route_address\":\"127.0.0.1\",\"route_port\":29022,\"connect_ms\":500,"
+                     "\"handshake_ms\":500,\"session_ms\":1000,\"idle_ms\":1000,\"confirm\":true}",
+                     profile, peer_hex, root_hex, epoch);
+    return n > 0 && (size_t)n < sizeof text && vt_write(route, text, 0600);
+}
+
+/* Ignore access times so reads are allowed. Directory change times also
+ * detect transient creation and removal of files. */
+static bool vt_tree_metadata(const char *path, struct sha3_256_ctx *hash)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return false;
+    sha3_256_write(hash, (const uint8_t *)path, strlen(path) + 1);
+#if defined(__APPLE__)
+    struct timespec mtime = st.st_mtimespec, ctime = st.st_ctimespec;
+#else
+    struct timespec mtime = st.st_mtim, ctime = st.st_ctim;
+#endif
+    int64_t metadata[] = { (int64_t)st.st_mode, (int64_t)st.st_ino, (int64_t)st.st_size,
+                           mtime.tv_sec, mtime.tv_nsec, ctime.tv_sec, ctime.tv_nsec };
+    sha3_256_write(hash, (const uint8_t *)metadata, sizeof metadata);
+    if (!S_ISDIR(st.st_mode))
+        return true;
+    DIR *dir = opendir(path);
+    if (!dir)
+        return false;
+    bool ok = true;
+    const struct dirent *entry;
+    while (ok && (entry = readdir(dir))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        char child[PAIR_PATH_MAX + 512];
+        int n = snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
+        ok = n > 0 && (size_t)n < sizeof child && vt_tree_metadata(child, hash);
+    }
+    return closedir(dir) == 0 && ok;
+}
+#endif
+
 static int vt_roster_absent(void)
 {
     int failures = 0;
@@ -1143,11 +1248,14 @@ static int vt_roster_absent(void)
         struct stat st;
         snprintf(created, sizeof created, "%s/z23", state.dir);
         ASSERT(lstat(created, &st) != 0);
+        snprintf(created, sizeof created, "%s/.local", state.dir);
+        ASSERT(lstat(created, &st) != 0);
     } TEST_END
     vt_state_close(&state);
     return failures;
 }
 
+#if !defined(_WIN32)
 static int vt_roster_enrolled(void)
 {
     int failures = 0;
@@ -1155,7 +1263,7 @@ static int vt_roster_enrolled(void)
     struct vt_state state = {0};
     bool open = vt_fixture_open(&f, "fleet_vitals_roster") &&
                 vt_state_open(&state, "fleet_vitals_roster_state");
-    TEST_CASE("fleet_vitals_table: machines roster lists this box and enrolled peers, and does not probe them") {
+    TEST_CASE("fleet_vitals_table: roster probes the active paired epoch and preserves unpaired rows") {
         uint8_t op_seed[32], op_pub[32];
         uint8_t peer_seed[32], peer_pub[32], skip_seed[32], skip_pub[32];
         uint8_t annex_seed[32], annex_pub[32];
@@ -1179,13 +1287,29 @@ static int vt_roster_enrolled(void)
                            (uint16_t)(FLEET_ENROL_PORT_FIRST + 2)));
         ASSERT(vt_seal_row(op_seed, op_pub, annex_seed, annex_pub, "vt-long-name-first", 250,
                            (uint16_t)(FLEET_ENROL_PORT_FIRST + 3)));
-        ASSERT(vt_seal_row(op_seed, op_pub, annex_seed, annex_pub, "vt-annex", 300,
+        ASSERT(vt_seal_row(op_seed, op_pub, annex_seed, annex_pub, "annex", 300,
                            (uint16_t)(FLEET_ENROL_PORT_FIRST + 3)));
-        ASSERT(vt_seal_row(op_seed, op_pub, peer_seed, peer_pub, "vt-peer-new", 900,
+        ASSERT(vt_seal_row(op_seed, op_pub, peer_seed, peer_pub, "quick", 900,
                            (uint16_t)(FLEET_ENROL_PORT_FIRST + 4)));
+        char local[600], local_state[600], pair_dir[PAIR_PATH_MAX], datadir[600];
+        snprintf(local, sizeof local, "%s/.local", state.dir);
+        snprintf(local_state, sizeof local_state, "%s/.local/state", state.dir);
+        snprintf(datadir, sizeof datadir, "%s/datadir", state.dir);
+        ASSERT(mkdir(local, 0700) == 0 && mkdir(local_state, 0700) == 0);
+        ASSERT(SetDataDir(datadir));
+        ASSERT(pair_default_state_dir(pair_dir) && mkdir(pair_dir, 0700) == 0);
+        uint64_t now = pair_now();
+        ASSERT(vt_pair_epoch(pair_dir, 2, peer_pub, now, now + 3600));
+        ASSERT(vt_pair_epoch(pair_dir, 3, peer_pub, now, now - 1));
+        struct sha3_256_ctx before, after;
+        uint8_t before_hash[32], after_hash[32];
+        sha3_256_init(&before);
+        ASSERT(vt_tree_metadata(state.dir, &before));
+        sha3_256_finalize(&before, before_hash);
         struct json_value input = {0};
         json_set_object(&input);
         (void)json_push_kv_str(&input, "machines", "roster");
+        (void)json_push_kv_int(&input, "deadline_ms", 1000);
         struct vt_reply r;
         ASSERT(vt_call("fleet.vitals.table", &input, &r));
         json_free(&input);
@@ -1196,31 +1320,53 @@ static int vt_roster_enrolled(void)
         ASSERT(available && available->type == JSON_BOOL && json_get_bool(available));
         ASSERT_STR_EQ(vt_str(json_at(rows, 0), "source"), "local");
         ASSERT(vt_link_is(json_at(rows, 0), "local", "local", NULL));
-        const struct json_value *peer = vt_row_named(rows, "vt-peer-new");
-        const struct json_value *annex = vt_row_named(rows, "vt-annex");
+        const struct json_value *peer = vt_row_named(rows, "quick");
+        const struct json_value *annex = vt_row_named(rows, "annex");
         ASSERT(peer && annex);
         ASSERT(vt_row_named(rows, "vt-peer-old") == NULL);
         ASSERT(vt_row_named(rows, "vt-superseded") == NULL);
         ASSERT(vt_row_named(rows, "vt-long-name-skip") == NULL);
         ASSERT(vt_row_named(rows, "vt-long-name-first") == NULL);
         ASSERT(vt_row_named(rows, "vt-selfbox") == NULL);
-        ASSERT(vt_link_is(peer, "unrouted", "unrouted", "no tunnel route configured"));
+        ASSERT_STR_EQ(vt_str(peer, "transport"), "ssh_tunnel");
+        ASSERT_STR_EQ(vt_str(peer, "source"), "live");
+        ASSERT(vt_int(peer, "rtt_ms") >= 0);
+        ASSERT_EQ(vt_int(peer, "cpus"), 4);
         ASSERT(vt_link_is(annex, "unrouted", "unrouted", "no tunnel route configured"));
-        ASSERT_STR_EQ(vt_str(peer, "source"), "no_route");
         ASSERT_STR_EQ(vt_str(annex, "source"), "no_route");
-        ASSERT(!json_get_bool(json_get(peer, "reachable")));
-        struct stat st;
-        ASSERT(lstat(f.marker, &st) != 0);
+        ASSERT_STR_EQ(vt_str(annex, "error"), "NO_ROUTE");
+        ASSERT(vt_is_bool(annex, "reachable", false));
+        FILE *marker = fopen(f.marker, "r");
+        ASSERT(marker);
+        char argv[4096] = {0}, want[PAIR_PATH_MAX + 32];
+        size_t length = fread(argv, 1, sizeof argv - 1, marker);
+        ASSERT(fclose(marker) == 0 && length > 0 && length < sizeof argv - 1);
+        snprintf(want, sizeof want, "--input-file=%s/quick-e2/client.json\n", pair_dir);
+        ASSERT(strstr(argv, want) != NULL);
+        ASSERT(strstr(argv, "quick-e3/client.json") == NULL);
+        ASSERT(strstr(argv, "\nquick\nz23\nfleet\nvitals\nread\n--json\n") != NULL);
+        ASSERT(strstr(g_vt_text, state.dir) == NULL && strstr(g_vt_text, "client.json") == NULL);
+        uint8_t secret[32] = {17};
+        char secret_hex[65], peer_hex[65];
+        zcl_hex_encode(secret, sizeof secret, secret_hex);
+        zcl_hex_encode(peer_pub, sizeof peer_pub, peer_hex);
+        ASSERT(strstr(g_vt_text, secret_hex) == NULL && strstr(g_vt_text, peer_hex) == NULL);
+        sha3_256_init(&after);
+        ASSERT(vt_tree_metadata(state.dir, &after));
+        sha3_256_finalize(&after, after_hash);
+        ASSERT(memcmp(before_hash, after_hash, sizeof before_hash) == 0);
         json_free(&r.root);
         memset(op_seed, 0, sizeof op_seed);
         memset(peer_seed, 0, sizeof peer_seed);
         memset(skip_seed, 0, sizeof skip_seed);
         memset(annex_seed, 0, sizeof annex_seed);
     } TEST_END
+    ClearDataDirCache();
     vt_state_close(&state);
     vt_fixture_close(&f);
     return failures;
 }
+#endif
 
 static int vt_empty_list(void)
 {
@@ -1261,7 +1407,9 @@ int test_fleet_vitals_table(void)
     failures += vt_empty_list();
     failures += vt_link_classes();
     failures += vt_roster_absent();
+#if !defined(_WIN32)
     failures += vt_roster_enrolled();
+#endif
     if (failures == 0)
         printf("test_fleet_vitals_table: all passed\n");
     else

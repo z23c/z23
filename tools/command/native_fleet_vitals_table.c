@@ -23,8 +23,9 @@
  * ROSTER machines:"roster" reads the verified enrolment roster already on
  *        disk (fleet_roster_each_existing). Row 0 is always this box. Up to
  *        15 further enrolled machines follow, newest enrolment per box pubkey.
- *        A name that is not a 1..16 label is skipped. No tunnel route is
- *        invented: an enrolled machine is shown as no_route and not probed.
+ *        A name that is not a 1..16 label is skipped. Active paired routes
+ *        are probed using the peer name as the SSH alias and z23 on its PATH.
+ *        An enrolled machine without a route is shown as no_route.
  *        A missing roster returns this box alone with roster_available false
  *        and never fails the call. The read uses only existing-state entry
  *        points and creates no key and no directory.
@@ -83,8 +84,8 @@
 
 #include "command/native_command.h"
 #include "command/native_fleet.h"
+#include "command/native_pair_common.h"
 
-#include "base/safe_alloc.h"
 #include "base/cleanse.h"
 #include "fleet_enrol.h"
 #include "json/json.h"
@@ -117,7 +118,7 @@ struct vt_machine {
     char label[17];
     bool local;
     bool no_route; /* valid input with no tunnel route: shown, never probed */
-    char route[1024];
+    char route[PAIR_PATH_MAX];
     char slot[1024];
     char alias[65];
     /* outcome */
@@ -494,14 +495,16 @@ static void vt_roster_visit(const struct fleet_machine *machine, void *user)
         vt_roster_add(acc, machine);
 }
 
-/* The roster names the machine and nothing else. A tunnel route, remote
- * binary and host alias are not on the row, and this command does not
- * invent them: the machine is shown and not probed. Label validity and
- * collision checks run after newest-per-box selection so a superseded
- * enrolment can never win over a newer one. */
+/* Check labels after newest-per-box selection so a superseded enrolment
+ * cannot supply the name used to look up the paired route. */
 static void vt_roster_fill(struct vt_machine *m, size_t *count,
                            const struct vt_roster_acc *acc)
 {
+#if !defined(_WIN32)
+    char pair_dir[PAIR_PATH_MAX];
+    bool have_pair_dir = pair_default_state_dir(pair_dir);
+    uint64_t now = pair_now();
+#endif
     *count = 1;
     for (size_t i = 0; i < acc->count && *count < VT_MACHINES_MAX; ++i) {
         if (vt_roster_emitted_label(m, *count, acc->local, acc->picks[i].label))
@@ -510,6 +513,15 @@ static void vt_roster_fill(struct vt_machine *m, size_t *count,
         memset(row, 0, sizeof *row);
         snprintf(row->label, sizeof row->label, "%s", acc->picks[i].label);
         row->no_route = true;
+#if !defined(_WIN32)
+        struct pair_active_route active;
+        if (have_pair_dir && pair_active_route_find(pair_dir, row->label, now, &active)) {
+            snprintf(row->route, sizeof row->route, "%s", active.route_file);
+            snprintf(row->slot, sizeof row->slot, "z23");
+            snprintf(row->alias, sizeof row->alias, "%s", row->label);
+            row->no_route = false;
+        }
+#endif
         *count += 1;
     }
 }
@@ -798,7 +810,7 @@ static void vt_remote(struct vt_machine *m)
     }
     const char *const argv[] = {
         m->ssh, "-o", "BatchMode=yes", "-o", kex, "-o", "StrictHostKeyChecking=yes",
-        "-o", "ControlPath=none", "-o", connect, "-o", proxy, "--", m->alias,
+        "-o", "UpdateHostKeys=no", "-o", "ControlPath=none", "-o", connect, "-o", proxy, "--", m->alias,
         m->slot, "fleet", "vitals", "read", "--json", NULL};
     bool timed_out = false;
     int64_t begun = platform_time_monotonic_ms();
@@ -827,7 +839,7 @@ static bool vt_job(void *item)
 /* Local rows are measured now; a remote row is armed and returned true when
  * it needs an ssh run. */
 static bool vt_arm(struct vt_machine *m, const char *ssh, const char *self,
-                   const char *ssh_error, int deadline)
+                   const char *ssh_error, int deadline, struct zcl_command_reply *reply)
 {
     m->cpu_busy_pct = -1;
     if (m->no_route) {
@@ -847,7 +859,7 @@ static bool vt_arm(struct vt_machine *m, const char *ssh, const char *self,
     m->ssh = ssh;
     m->self = self;
     m->deadline_ms = deadline;
-    m->capture = zcl_calloc(1, VT_CAPTURE_MAX + 1, "vitals table capture");
+    m->capture = zcl_reply_alloc(reply, VT_CAPTURE_MAX + 1, "vitals table capture");
     if (!m->capture)
         vt_set_error(m, "SPAWN_FAILED");
     return m->capture != NULL;
@@ -868,7 +880,8 @@ static void vt_run_jobs(void **jobs, size_t njobs)
         vt_remote(jobs[i]);
 }
 
-static void vt_measure_all(struct vt_machine *m, size_t count, int deadline)
+static void vt_measure_all(struct vt_machine *m, size_t count, int deadline,
+                           struct zcl_command_reply *reply)
 {
     char self[1024], ssh[1100];
     const char *ssh_error = NULL;
@@ -879,13 +892,9 @@ static void vt_measure_all(struct vt_machine *m, size_t count, int deadline)
     else if (!zcl_native_device_host_shell_resolve(getenv("PATH"), ssh, sizeof ssh))
         ssh_error = "SSH_UNRESOLVED";
     for (size_t i = 0; i < count; ++i)
-        if (vt_arm(&m[i], ssh, self, ssh_error, deadline))
+        if (vt_arm(&m[i], ssh, self, ssh_error, deadline, reply))
             jobs[njobs++] = &m[i];
     vt_run_jobs(jobs, njobs);
-    for (size_t i = 0; i < count; ++i) {
-        free(m[i].capture);
-        m[i].capture = NULL;
-    }
 }
 
 /* ---- spare capacity ---------------------------------------------------- */
@@ -1165,12 +1174,12 @@ static void vt_advice(const struct vt_machine *m, size_t count, const size_t ord
 }
 
 static void vt_screen(const struct vt_machine *m, size_t count, const size_t order[VT_MACHINES_MAX],
-                      const char *advice, char *out, size_t cap)
+                      const char *advice, char *out, size_t cap, struct zcl_command_reply *reply)
 {
     static const char *const heads[VT_COLS] = {
         "machine", "cpus", "load1", "spare cores", "build queue",
         "memory used/total G", "disk used/total G pct", "age", "rtt ms", "utilization"};
-    struct vt_cells *cells = zcl_calloc(1, sizeof *cells, "vitals table cells");
+    struct vt_cells *cells = zcl_reply_alloc(reply, sizeof *cells, "vitals table cells");
     size_t len = 0, w[VT_COLS];
     out[0] = '\0';
     if (!cells)
@@ -1202,7 +1211,6 @@ static void vt_screen(const struct vt_machine *m, size_t count, const size_t ord
            "live readings were measured during this call (age 0s); stale readings are unranked\n");
     vt_put(out, cap, &len, advice);
     vt_put(out, cap, &len, "\n");
-    free(cells);
 }
 
 /* ---- rows -------------------------------------------------------------- */
@@ -1403,8 +1411,8 @@ void zcl_native_handle_fleet_vitals_table(
     if (!reply)
         return;
     zcl_command_reply_init(reply, "zcl.fleet_vitals_table.v1");
-    struct vt_machine *m = zcl_calloc(VT_MACHINES_MAX, sizeof *m, "vitals table machines");
-    char *screen = zcl_calloc(1, 16384, "vitals table screen");
+    struct vt_machine *m = zcl_reply_alloc(reply, VT_MACHINES_MAX * sizeof *m, "vitals table machines");
+    char *screen = zcl_reply_alloc(reply, 16384, "vitals table screen");
     size_t count = 0;
     int deadline = VT_DEADLINE_DEFAULT;
     bool roster_mode = false, roster_available = false;
@@ -1413,7 +1421,7 @@ void zcl_native_handle_fleet_vitals_table(
                   "Not enough memory to build the machine table. Free some memory, then retry.",
                   "alloc");
     } else if (vt_input(request, m, &count, &deadline, &roster_mode, &roster_available, reply)) {
-        vt_measure_all(m, count, deadline);
+        vt_measure_all(m, count, deadline, reply);
         size_t order[VT_MACHINES_MAX];
         size_t ranked = vt_rank(m, count, order);
         char advice[256];
@@ -1423,7 +1431,7 @@ void zcl_native_handle_fleet_vitals_table(
         bool ok = true;
         for (size_t i = 0; ok && i < count; ++i)
             ok = vt_row_json(&m[i], &rows);
-        vt_screen(m, count, order, advice, screen, 16384);
+        vt_screen(m, count, order, advice, screen, 16384, reply);
         ok = ok && json_push_kv_str(&reply->data, "schema", "zcl.fleet_vitals_table.v1") &&
              json_push_kv(&reply->data, "rows", &rows) &&
              vt_summary_json(&reply->data, m, m[0].implicit, roster_mode, roster_available,
@@ -1439,6 +1447,4 @@ void zcl_native_handle_fleet_vitals_table(
                       "alloc");
         }
     }
-    free(screen);
-    free(m);
 }
