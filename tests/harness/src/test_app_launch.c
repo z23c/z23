@@ -1131,6 +1131,148 @@ _test_next:;
     return failures;
 }
 
+static bool al_copy_mode_layout(const char *datadir, const char *name,
+                                char *dir, size_t cap)
+{
+    char path[PATH_MAX];
+    int n = snprintf(dir, cap, "%s/copies/%s", datadir, name);
+    return n > 0 && (size_t)n < cap && mkdir(dir, 0700) == 0 &&
+        al_path(path, sizeof(path), dir, "include") && mkdir(path, 0700) == 0 &&
+        al_path(path, sizeof(path), dir, "src") && mkdir(path, 0700) == 0 &&
+        al_path(path, sizeof(path), dir, "src/main.c") &&
+        al_write_file(path, "int copy_library(void) { return 0; }\n", 0600);
+}
+
+static bool al_copy_mode_fixture(const char *datadir, const char *name,
+                                 bool recipe, bool makefile)
+{
+    char dir[PATH_MAX], path[PATH_MAX], app[PATH_MAX], meta[512];
+    if (!al_copy_mode_layout(datadir, name, dir, sizeof(dir))) return false;
+    int n = snprintf(meta, sizeof(meta),
+        "{\"schema\":1,\"name\":\"stub/%s\",\"semver\":\"0.1.0\","
+        "\"language\":\"c23\",\"license\":\"Apache-2.0\","
+        "\"include_dir\":\"include\",\"source_dir\":\"src\","
+        "\"dependencies\":[]%s}\n", name, recipe ? ",\"programs\":[\"app/main.c\"]" : "");
+    if (n <= 0 || (size_t)n >= sizeof(meta) ||
+        !al_path(path, sizeof(path), dir, "zcode-package.json") ||
+        !al_write_file(path, meta, 0600)) return false;
+    if (makefile && (!al_path(path, sizeof(path), dir, "Makefile") ||
+        !al_write_file(path, "app:\n\t@:\n", 0600))) return false;
+    if (!recipe) return true;
+    if (!al_path(app, sizeof(app), dir, "app") || mkdir(app, 0700) != 0 ||
+        !al_path(path, sizeof(path), app, "main.c")) return false;
+    return al_write_file(path, "int main(void) { return 0; }\n", 0600);
+}
+
+static bool al_copy_mode_row(const struct json_value *row, const char *name,
+                             const char *mode, bool portable)
+{
+    const char *actual_name = json_get_str(json_get(row, "name"));
+    const char *actual_mode = json_get_str(json_get(row, "build_mode"));
+    const struct json_value *flag = json_get(row, "cross_device_portable");
+    return actual_name && actual_mode && !strcmp(actual_name, name) &&
+        !strcmp(actual_mode, mode) && flag && flag->type == JSON_BOOL &&
+        json_get_bool(flag) == portable;
+}
+
+static int case_copy_build_modes(void)
+{
+    int failures = 0;
+    char root[PATH_MAX] = {0}, copies[PATH_MAX], old[512];
+    struct json_value input;
+    struct zcl_command_reply reply = {0};
+    struct zcl_command_request request = {.input = &input, .view = "normal"};
+    static const char *const names[] = {"bare-copy", "make-copy", "none-copy", "recipe-copy"};
+    static const char *const modes[] = {"none", "makefile", "none", "recipe"};
+    (void)snprintf(old, sizeof(old), "%s", zcl_native_command_datadir());
+    int old_port = zcl_native_command_rpc_port();
+    json_init(&input);
+    TEST("app.list and app.inspect classify local copies without staging") {
+        ASSERT(test_mkdtemp(root, sizeof(root), "app_copy_modes"));
+        ASSERT(al_path(copies, sizeof(copies), root, "copies") && mkdir(copies, 0700) == 0);
+        char path[PATH_MAX], bare[PATH_MAX];
+        ASSERT(al_path(bare, sizeof(bare), copies, names[0]) && mkdir(bare, 0700) == 0 &&
+            al_path(path, sizeof(path), bare, "Makefile") &&
+            al_write_file(path, "app:\n\t@:\n", 0600));
+        ASSERT(al_copy_mode_fixture(root, names[1], false, true));
+        ASSERT(al_copy_mode_fixture(root, names[2], false, false));
+        ASSERT(al_copy_mode_fixture(root, names[3], true, false));
+        zcl_native_bridge_bind_rpc(root, old_port);
+        json_set_object(&input);
+        zcl_command_reply_init(&reply, "zcl.app_list.v1");
+        zcl_native_handle_app_list_launchable(&request, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *rows = json_get(&reply.data, "copies");
+        ASSERT(rows && rows->type == JSON_ARR && json_size(rows) == 4);
+        for (size_t i = 0; i < 4; ++i) {
+            const struct json_value *row = json_at(rows, i);
+            const char *actual_name = json_get_str(json_get(row, "name"));
+            const char *actual_mode = json_get_str(json_get(row, "build_mode"));
+            test_note("copy row %zu name=%s mode=%s", i,
+                      actual_name ? actual_name : "(missing)",
+                      actual_mode ? actual_mode : "(missing)");
+            ASSERT(al_copy_mode_row(row, names[i], modes[i], i == 3));
+        }
+        zcl_command_reply_free(&reply);
+        request.invoked_name = "app.inspect";
+        for (size_t i = 0; i < 4; ++i) {
+            json_set_object(&input);
+            ASSERT(json_push_kv_str(&input, "app_id", names[i]));
+            zcl_command_reply_init(&reply, "zcl.app_inspect.v1");
+            zcl_native_handle_app_inspect(&request, &reply);
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+            ASSERT(al_copy_mode_row(&reply.data, names[i], modes[i], i == 3));
+            ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "authority")), "copy-directory");
+            zcl_command_reply_free(&reply);
+        }
+        PASS();
+    }
+    TEST("app.inspect rejects outside paths and preserves app precedence") {
+        static const char *const shadows[] = {"blog", "skycombat"};
+        static const char *const authorities[] = {"definition-only", "launch-registry"};
+        for (size_t i = 0; i < 2; ++i) {
+            ASSERT(al_copy_mode_fixture(root, shadows[i], false, false));
+            json_set_object(&input);
+            ASSERT(json_push_kv_str(&input, "app_id", shadows[i]));
+            zcl_command_reply_init(&reply, "zcl.app_inspect.v1");
+            zcl_native_handle_app_inspect(&request, &reply);
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+            ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "authority")), authorities[i]);
+            ASSERT(!json_get(&reply.data, "build_mode"));
+            zcl_command_reply_free(&reply);
+        }
+        char outside[PATH_MAX];
+        ASSERT(al_path(outside, sizeof(outside), copies, "make-copy"));
+        const char *bad[] = {"/etc", "../foo", outside};
+        for (size_t i = 0; i < 3; ++i) {
+            json_set_object(&input);
+            ASSERT(json_push_kv_str(&input, "app_id", bad[i]));
+            zcl_command_reply_init(&reply, "zcl.app_inspect.v1");
+            zcl_native_handle_app_inspect(&request, &reply);
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_BLOCKED);
+            ASSERT_STR_EQ(reply.error.code, "UNKNOWN_APP");
+            ASSERT(!json_get(&reply.data, "build_mode"));
+            zcl_command_reply_free(&reply);
+        }
+        zcl_native_bridge_bind_rpc("", old_port);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "app_id", "make-copy"));
+        zcl_command_reply_init(&reply, "zcl.app_inspect.v1");
+        zcl_native_handle_app_inspect(&request, &reply);
+        zcl_native_bridge_bind_rpc(root, old_port);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_BLOCKED);
+        ASSERT_STR_EQ(reply.error.code, "UNKNOWN_APP");
+        zcl_command_reply_free(&reply);
+        PASS();
+    }
+_test_next:
+    zcl_native_bridge_bind_rpc(old, old_port);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    if (root[0] && test_rm_rf_recursive(root) != 0) ++failures;
+    return failures;
+}
+
 /* A child owns native bootstrap globals and captures the actual CLI envelope. */
 static bool al_list_profile_cli(struct al_fx *f, bool explicit_profile,
                                 bool missing, char *out, size_t cap)
@@ -4584,6 +4726,7 @@ _test_next:
     failures += case_handlers(&f);
     failures += case_open_notice();
     failures += case_list_guide(&f);
+    failures += case_copy_build_modes();
     failures += case_list_profiles(&f);
     failures += case_missing_profiles(&f);
 #if !defined(_WIN32)

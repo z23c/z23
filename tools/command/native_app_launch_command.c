@@ -8,6 +8,7 @@
  * stage with a plain message and a hint. */
 
 #include "command/native_app_launch.h"
+#include "command/app_copy_build.h"
 #include "command/app_selection.h"
 #include "command/app_seed.h"
 #include "command/native_app_front_door.h"
@@ -779,6 +780,24 @@ static void app_list_guide(const struct app_launch_env *env,
     app_list_copy_guide(entry, reply);
 }
 
+static void app_list_copy_modes(const char *datadir, struct json_value *data)
+{
+    struct json_value *rows = json_get_mut(data, "copies");
+    for (size_t i = 0; i < json_size(rows); ++i) {
+        struct json_value *row = &rows->children[i];
+        const char *name = json_get_str(json_get(row, "name"));
+        char dir[APP_COPY_BUILD_PATH];
+        struct zcl_command_reply check;
+        zcl_command_reply_init(&check, "zcl.app_list.v1");
+        bool local = datadir && datadir[0] && name &&
+            app_copy_build_dir(datadir, name, dir, sizeof(dir), &check);
+        zcl_command_reply_free(&check);
+        const char *mode = local ? zcl_app_copy_build_classify_dir(dir) : "none";
+        (void)json_push_kv_str(row, "build_mode", mode);
+        (void)json_push_kv_bool(row, "cross_device_portable", !strcmp(mode, "recipe"));
+    }
+}
+
 static void app_list_launchable_body(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
@@ -817,6 +836,7 @@ static void app_list_launchable_body(
     json_free(&list);
     app_list_config(&w->env, &w->reg, &reply->data);
     zcl_app_list_copies(zcl_native_command_datadir(), &reply->data);
+    app_list_copy_modes(zcl_native_command_datadir(), &reply->data);
     free(w);
 }
 

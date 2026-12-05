@@ -19,6 +19,7 @@
 #define _GNU_SOURCE
 #include "command/native_command.h"
 #include "command/native_command_handoff.h"
+#include "command/app_copy_build.h"
 #include "command/native_app_front_door.h"
 #include "command/native_app_launch.h"
 #include "command/native_json_input.h"
@@ -825,6 +826,34 @@ static bool app_inspect_launch_registry(const char *app_id,
     return e != NULL;
 }
 
+static bool app_inspect_copy_name(const char *name)
+{
+    return name && name[0] && strcmp(name, ".") && strcmp(name, "..") &&
+        !strpbrk(name, "/\\:");
+}
+
+static bool app_inspect_copy(const char *app_id, struct zcl_command_reply *reply)
+{
+    const char *datadir = zcl_native_command_datadir();
+    char dir[APP_COPY_BUILD_PATH];
+    struct zcl_command_reply check;
+    zcl_command_reply_init(&check, "zcl.app_inspect.v1");
+    bool local = datadir && datadir[0] && app_inspect_copy_name(app_id) &&
+        app_copy_build_dir(datadir, app_id, dir, sizeof(dir), &check);
+    zcl_command_reply_free(&check);
+    if (!local) return false;
+    const char *mode = zcl_app_copy_build_classify_dir(dir);
+    (void)json_push_kv_str(&reply->data, "app_id", app_id);
+    (void)json_push_kv_str(&reply->data, "name", app_id);
+    (void)json_push_kv_str(&reply->data, "status", "copy");
+    (void)json_push_kv_str(&reply->data, "source", "copy");
+    (void)json_push_kv_str(&reply->data, "authority", "copy-directory");
+    (void)json_push_kv_str(&reply->data, "path", dir);
+    (void)json_push_kv_str(&reply->data, "build_mode", mode);
+    (void)json_push_kv_bool(&reply->data, "cross_device_portable", !strcmp(mode, "recipe"));
+    return true;
+}
+
 void zcl_native_handle_app_inspect(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
 {
@@ -837,7 +866,8 @@ void zcl_native_handle_app_inspect(const struct zcl_command_request *request,
         return;
     }
     if (!zcl_app_definition_builtin_v1(app_id)) {
-        if (app_inspect_launch_registry(app_id, reply))
+        if (app_inspect_launch_registry(app_id, reply) ||
+            app_inspect_copy(app_id, reply))
             return;
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED,
                                ZCL_COMMAND_EXIT_BLOCKED, "UNKNOWN_APP",

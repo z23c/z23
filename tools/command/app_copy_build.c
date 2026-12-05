@@ -119,8 +119,6 @@ bool app_copy_build_recipe_form(const struct vcs_package_recipe *recipe,
     return true;
 }
 
-#if !defined(_WIN32)
-
 /* The build mode of a tree vcs_package_prepare already accepted, read from
  * its own manifest and recipe exactly as zpb_build_mode reads the bundle
  * wires: an exact root "Makefile" manifest entry is the makefile form;
@@ -134,6 +132,38 @@ static const char *acb_prepared_mode(const struct vcs_package_prepared *prepared
                                       prepared->release.name, NULL, NULL)
                ? "recipe" : "none";
 }
+
+static const char *acb_classify_dir(const char *dir,
+    const struct vcs_package_prepare_options *options)
+{
+    static const uint8_t default_pubkey[33] = {
+        0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb,
+        0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
+        0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28,
+        0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+    };
+    struct vcs_package_prepare_options o = options ? *options :
+        (struct vcs_package_prepare_options){.publisher_sequence = 1,
+                                             .reward_address = ""};
+    if (!options) memcpy(o.publisher_pubkey, default_pubkey, sizeof(default_pubkey));
+    o.dir = dir;
+    struct vcs_package_prepared prepared;
+    vcs_package_prepared_init(&prepared);
+    char detail[256];
+    const char *mode = "none";
+    if (vcs_package_prepare(&o, &prepared, detail, sizeof(detail)) ==
+        VCS_PACKAGE_PREPARE_OK)
+        mode = acb_prepared_mode(&prepared);
+    vcs_package_prepared_free(&prepared);
+    return mode;
+}
+
+const char *zcl_app_copy_build_classify_dir(const char *dir)
+{
+    return dir && dir[0] ? acb_classify_dir(dir, NULL) : "none";
+}
+
+#if !defined(_WIN32)
 
 /* Cut the first segment of `rel` at its next '/' into `comp` and hand the
  * remainder back through `rest`: false when the segment is empty or does
@@ -280,8 +310,6 @@ const char *app_copy_build_copy_mode(const char *datadir,
 {
     struct vcs_package_release release;
     uint8_t release_id[32];
-    struct vcs_package_prepared prepared;
-    char detail[256] = "";
     const char *mode = "none";
     struct vcs_package_prepare_options o = {
         .publisher_sequence = 1, .reward_address = "",
@@ -293,7 +321,6 @@ const char *app_copy_build_copy_mode(const char *datadir,
     o.chain_id = release.chain_id;
     memcpy(o.publisher_pubkey, release.publisher_pubkey,
            sizeof(o.publisher_pubkey));
-    vcs_package_prepared_init(&prepared);
     /* Classify the tree the share signs, never the live directory: the
      * signer materializes a clean copy's saved tree, and a save snapshots
      * a dirty copy's tracked set. Windows has no disposable scratch —
@@ -301,19 +328,13 @@ const char *app_copy_build_copy_mode(const char *datadir,
      * copy directory itself instead. */
 #if defined(_WIN32)
     (void)dirty;
-    if (app_copy_build_has_root_makefile(copy_dir))
-        mode = "makefile";
-    else {
-        o.dir = copy_dir;
-        if (vcs_package_prepare(&o, &prepared, detail, sizeof(detail)) ==
-                VCS_PACKAGE_PREPARE_OK &&
-            app_copy_build_recipe_form(&prepared.recipe,
-                                       prepared.release.name, NULL, NULL))
-            mode = "recipe";
-    }
+    mode = acb_classify_dir(copy_dir, &o);
 #else
     {
+        struct vcs_package_prepared prepared;
+        char detail[256] = "";
         char scratch[PLATFORM_TEMP_PATH_MAX];
+        vcs_package_prepared_init(&prepared);
         scratch[0] = '\0';
         if (platform_temp_directory_create("z23-form-", scratch,
                                            sizeof(scratch)) &&
@@ -329,9 +350,9 @@ const char *app_copy_build_copy_mode(const char *datadir,
         }
         if (scratch[0])
             (void)zcl_tree_remove(scratch);
+        vcs_package_prepared_free(&prepared);
     }
 #endif
-    vcs_package_prepared_free(&prepared);
     return mode;
 }
 

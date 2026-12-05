@@ -58,6 +58,10 @@ bool app_copy_build_dir(const char *datadir, const char *copy, char *out,
  * volumes agree with VCS manifests and app.build's exact-case rule). */
 bool app_copy_build_has_root_makefile(const char *dir);
 
+/* Classify the directory as it exists on disk: "makefile", "recipe" or
+ * "none". Pure filesystem reads only; no temporary or persistent writes. */
+const char *zcl_app_copy_build_classify_dir(const char *dir);
+
 bool app_copy_build_recipe_form(const struct vcs_package_recipe *recipe,
                                 const char *release_name,
                                 char program_out[VCS_PACKAGE_PATH_MAX],
