@@ -39,6 +39,16 @@ bool pair_path_ok(const char *text)
     return true;
 }
 
+bool pair_default_state_dir(char out[PAIR_PATH_MAX])
+{
+    if (!out) return false;
+    const char *home = getenv("HOME");
+    int n = home ? snprintf(out, PAIR_PATH_MAX, "%s/.local/state/z23-tunnel", home) : -1;
+    if (n >= 0 && (size_t)n < PAIR_PATH_MAX && pair_path_ok(out)) return true;
+    out[0] = '\0';
+    return false;
+}
+
 uint64_t pair_now(void)
 {
     int64_t wall = clock_now_wall_ms();
@@ -219,6 +229,35 @@ enum pair_state pair_epoch_state(const struct pair_epoch *epoch, uint64_t now)
     return epoch->row.expires_at <= now ? PAIR_EXPIRED : PAIR_ACTIVE;
 }
 
+bool pair_active_route_find(const char *state_dir, const char *peer,
+                            uint64_t now, struct pair_active_route *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!pair_path_ok(state_dir) || !pair_name_ok(peer)) return false;
+
+    uint32_t epochs[PAIR_EPOCH_LIST_MAX];
+    size_t count = pair_epoch_list(state_dir, peer, epochs, PAIR_EPOCH_LIST_MAX);
+    while (count > 0) {
+        struct pair_epoch ep;
+        if (!pair_epoch_load_meta(state_dir, peer, epochs[--count], &ep) ||
+            pair_epoch_state(&ep, now) != PAIR_ACTIVE) continue;
+        char path[PAIR_PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/client.json", ep.dir);
+        if (n < 0 || (size_t)n >= sizeof(path)) continue;
+
+        out->epoch = ep.epoch;
+        memcpy(out->route_file, path, (size_t)n + 1);
+        memcpy(out->route_id, ep.route_id, sizeof(out->route_id));
+        memcpy(out->route_address, ep.route_address, sizeof(out->route_address));
+        out->route_port = ep.route_port;
+        out->target_port = ep.target_port;
+        memcpy(out->peer_key, ep.peer_key, sizeof(out->peer_key));
+        return true;
+    }
+    return false;
+}
+
 const char *pair_state_name(enum pair_state state)
 {
     return state == PAIR_ACTIVE ? "active" : state == PAIR_EXPIRED ? "expired" : "revoked";
@@ -266,12 +305,11 @@ static bool pair_status_inputs(const struct json_value *in, char state[PAIR_PATH
     const char *dir = dir_value ? json_get_str(dir_value) : NULL;
     const char *name = name_value ? json_get_str(name_value) : NULL;
     const struct json_value *before = json_get(in, "renew_before_s");
-    const char *home = getenv("HOME");
-    char fallback[PAIR_PATH_MAX];
-    if (!dir && home && snprintf(fallback, sizeof(fallback), "%s/.local/state/z23-tunnel", home) < (int)sizeof(fallback))
-        dir = fallback;
-    if (!pair_path_ok(dir) || !pair_name_ok(name ? name : "r2")) return false;
-    snprintf(state, PAIR_PATH_MAX, "%s", dir);
+    if (!pair_name_ok(name ? name : "r2")) return false;
+    if (dir) {
+        if (!pair_path_ok(dir)) return false;
+        snprintf(state, PAIR_PATH_MAX, "%s", dir);
+    } else if (!pair_default_state_dir(state)) return false;
     snprintf(peer, PAIR_NAME_MAX, "%s", name ? name : "r2");
     *before_s = PAIR_RENEW_BEFORE_DEFAULT_S;
     if (!before) return true;

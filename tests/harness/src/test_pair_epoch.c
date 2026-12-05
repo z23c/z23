@@ -4,13 +4,13 @@
  * typed refusals (dest exists, sha mismatch, epoch exists), binary round trip. */
 #include "test/test_core.h"
 #include "command/native_command.h"
+#include "command/native_pair_common.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "base/hex.h"
 #include "crypto/sha256.h"
 #include "services/device_identity.h"
 #include "models/device_pairing.h"
-#include "platform/clock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -88,7 +88,7 @@ static bool pe_file_sha256(const char *path, char hex[65])
 /* ── fixture: epoch 3 for peer r2 as 20-pair.sh leaves a client epoch ── */
 
 struct pe_fx {
-    char root[1024], state[1100], dest[1100], dir[1300], profile[1400], route[1500];
+    char root[1024], state[1100], dest[1100], dir[1300], profile[1400];
 };
 
 static const uint8_t pe_blob[] = {0x00, 0xff, 0x01, '\n', 0x7f, 0x80, 0xfe, 'z'};
@@ -126,6 +126,38 @@ static bool pe_grant(struct device_identity *own, struct device_identity *peer, 
         db_device_pairing_inspect(store, row.peer_key, &found, root);
 }
 
+static bool pe_route_fixture(const struct pe_fx *fx, unsigned epoch, uint64_t now,
+                             uint64_t expires, uint8_t peer_key[32])
+{
+    char dir[1300], profile[1400], route[1500], hub_profile[1400];
+    snprintf(dir, sizeof(dir), "%s/r2-e%u", fx->state, epoch);
+    snprintf(profile, sizeof(profile), "%s/profile", dir);
+    snprintf(route, sizeof(route), "%s/client.json", dir);
+    snprintf(hub_profile, sizeof(hub_profile), "%s/hub%u", fx->root, epoch);
+    if (mkdir(dir, 0700)) return false;
+    struct device_identity ci = {0}, hi = {0};
+    struct device_identity_publication_report report;
+    struct device_pairing_store store;
+    uint8_t croot[32];
+    char hk[65], cr[65], text[1200];
+    bool ok = device_identity_open(&ci, profile, true, &report).ok &&
+        device_identity_open(&hi, hub_profile, true, &report).ok &&
+        pe_grant(&ci, &hi, now, expires, &store, croot);
+    memcpy(peer_key, hi.public_key, 32);
+    device_identity_close(&ci);
+    device_identity_close(&hi);
+    if (!ok) return false;
+    zcl_hex_encode(peer_key, 32, hk);
+    zcl_hex_encode(croot, 32, cr);
+    int n = snprintf(text, sizeof(text),
+        "{\"directory\":\"%s\",\"peer_key\":\"%s\",\"expected_root\":\"%s\",\"target_port\":28022,\"route_id\":\"r1-r2-e%u\","
+        "\"route_address\":\"127.0.0.1\",\"route_port\":%u,\"connect_ms\":5000,\"handshake_ms\":10000,"
+        "\"session_ms\":28800000,\"idle_ms\":1800000,\"confirm\":true}",
+        profile, hk, cr, epoch, epoch == 2 ? 29022u : 28022u);
+    if (n < 0 || (size_t)n >= sizeof(text)) return false;
+    return pe_write(route, text, (size_t)n);
+}
+
 static bool pe_fixture(struct pe_fx *fx)
 {
     memset(fx, 0, sizeof(*fx));
@@ -134,39 +166,117 @@ static bool pe_fixture(struct pe_fx *fx)
     snprintf(fx->dest, sizeof(fx->dest), "%s/dest", fx->root);
     snprintf(fx->dir, sizeof(fx->dir), "%s/r2-e3", fx->state);
     snprintf(fx->profile, sizeof(fx->profile), "%s/profile", fx->dir);
-    snprintf(fx->route, sizeof(fx->route), "%s/client.json", fx->dir);
-    char hub_profile[1400], secret_dir[1400], secret[1500], note[1500];
-    snprintf(hub_profile, sizeof(hub_profile), "%s/hub", fx->root);
+    char secret_dir[1400], secret[1500], note[1500];
     snprintf(secret_dir, sizeof(secret_dir), "%s/secret", fx->dir);
     snprintf(secret, sizeof(secret), "%s/psk", secret_dir);
     snprintf(note, sizeof(note), "%s/note", secret_dir);
-    if (mkdir(fx->state, 0700) || mkdir(fx->dest, 0700) || mkdir(fx->dir, 0700) || mkdir(secret_dir, 0700)) return false;
-    struct device_identity ci = {0}, hi = {0};
-    struct device_identity_publication_report report;
-    uint64_t now = (uint64_t)(clock_now_wall_ms() / 1000);
-    struct device_pairing_store store;
-    uint8_t croot[32];
-    char hk[65], cr[65], text[1200];
-    bool ok = device_identity_open(&ci, fx->profile, true, &report).ok &&
-        device_identity_open(&hi, hub_profile, true, &report).ok &&
-        pe_grant(&ci, &hi, now, now + 86400, &store, croot);
-    zcl_hex_encode(hi.public_key, 32, hk);
-    zcl_hex_encode(croot, 32, cr);
-    device_identity_close(&ci);
-    device_identity_close(&hi);
-    if (!ok) return false;
-    int n = snprintf(text, sizeof(text),
-        "{\"directory\":\"%s\",\"peer_key\":\"%s\",\"expected_root\":\"%s\",\"target_port\":28022,\"route_id\":\"r1-r2-e3\","
-        "\"route_address\":\"127.0.0.1\",\"route_port\":28022,\"connect_ms\":5000,\"handshake_ms\":10000,"
-        "\"session_ms\":28800000,\"idle_ms\":1800000,\"confirm\":true}",
-        fx->profile, hk, cr);
-    if (n < 0 || (size_t)n >= sizeof(text)) return false;
-    return pe_write(fx->route, text, (size_t)n) && pe_write(secret, pe_blob, sizeof(pe_blob)) && pe_write(note, "", 0);
+    uint64_t now = pair_now();
+    uint8_t peer_key[32];
+    return mkdir(fx->state, 0700) == 0 && mkdir(fx->dest, 0700) == 0 &&
+        pe_route_fixture(fx, 3, now, now + 86400, peer_key) && mkdir(secret_dir, 0700) == 0 &&
+        pe_write(secret, pe_blob, sizeof(pe_blob)) && pe_write(note, "", 0);
 }
 
 static void pe_fixture_free(struct pe_fx *fx)
 {
     if (fx->root[0]) test_rm_rf(fx->root);
+}
+
+static bool pe_route_absent(const char *state, const char *peer, uint64_t now)
+{
+    struct pair_active_route out;
+    unsigned char zero[sizeof(out)] = {0};
+    memset(&out, 0xa5, sizeof(out));
+    return !pair_active_route_find(state, peer, now, &out) && !memcmp(&out, zero, sizeof(out));
+}
+
+static bool pe_active_route_matches(const struct pe_fx *fx, uint64_t now, const uint8_t peer_key[32])
+{
+    char route[1500];
+    snprintf(route, sizeof(route), "%s/r2-e2/client.json", fx->state);
+    struct pair_active_route out;
+    return pair_active_route_find(fx->state, "r2", now, &out) && out.epoch == 2 &&
+        !strcmp(out.route_file, route) && !strcmp(out.route_id, "r1-r2-e2") &&
+        !strcmp(out.route_address, "127.0.0.1") && out.route_port == 29022 &&
+        out.target_port == 28022 && !memcmp(out.peer_key, peer_key, sizeof(out.peer_key));
+}
+
+static bool pe_active_route_case(void)
+{
+    struct pe_fx fx = {0};
+    if (!test_mkdtemp(fx.root, sizeof(fx.root), "pair-active-route")) return false;
+    snprintf(fx.state, sizeof(fx.state), "%s/state", fx.root);
+    uint64_t now = pair_now();
+    uint8_t peer_key[32], other_key[32];
+    bool ok = mkdir(fx.state, 0700) == 0 &&
+        pe_route_fixture(&fx, 1, now, now + 86400, other_key) &&
+        pe_route_fixture(&fx, 2, now, now + 86400, peer_key) &&
+        pe_route_fixture(&fx, 3, now, now + 60, other_key) &&
+        pe_active_route_matches(&fx, now + 60, peer_key) &&
+        pe_route_absent(fx.state, "r2", now + 86400) &&
+        pe_route_absent(fx.state, "missing", now);
+    pe_fixture_free(&fx);
+    return ok;
+}
+
+static int pe_active_route(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_epoch: active route lookup skips expired epochs and returns exact public facts") {
+        ASSERT(pe_active_route_case());
+        ASSERT(pe_route_absent("/unused", "../etc", 0));
+        ASSERT(pe_route_absent("/unused", "", 0));
+        ASSERT(pe_route_absent("/unused", NULL, 0));
+        ASSERT(pe_route_absent("relative", "r2", 0));
+        ASSERT(pe_route_absent(NULL, "r2", 0));
+        ASSERT(!pair_active_route_find("/unused", "r2", 0, NULL));
+    } TEST_END
+    return failures;
+}
+
+static bool pe_revoke_route(const char *state, uint32_t epoch, uint64_t now)
+{
+    struct pair_epoch ep;
+    if (!pair_epoch_load_meta(state, "r2", epoch, &ep) ||
+        pair_epoch_state(&ep, now) != PAIR_ACTIVE) return false;
+    struct device_identity identity = {0};
+    struct device_identity_publication_report report;
+    struct device_pairing_store store;
+    enum device_pairing_publication publication;
+    bool ok = device_identity_open(&identity, ep.profile, false, &report).ok &&
+        device_identity_pair_store(&identity, ep.peer_key, &store).ok &&
+        db_device_pairing_revoke(&store, ep.peer_key, now, &publication);
+    device_identity_close(&identity);
+    return ok && pair_epoch_load_meta(state, "r2", epoch, &ep) &&
+        pair_epoch_state(&ep, now) == PAIR_REVOKED;
+}
+
+static bool pe_revoked_route_case(void)
+{
+    struct pe_fx fx = {0};
+    if (!test_mkdtemp(fx.root, sizeof(fx.root), "pair-revoked-route")) return false;
+    snprintf(fx.state, sizeof(fx.state), "%s/state", fx.root);
+    uint64_t now = pair_now();
+    uint8_t peer_key[32], newer_key[32];
+    struct pair_active_route out;
+    bool ok = mkdir(fx.state, 0700) == 0 &&
+        pe_route_fixture(&fx, 2, now, now + 60, peer_key) &&
+        pe_route_fixture(&fx, 3, now, now + 86400, newer_key) &&
+        pair_active_route_find(fx.state, "r2", now, &out) && out.epoch == 3 &&
+        pe_revoke_route(fx.state, 3, now) &&
+        pe_active_route_matches(&fx, now, peer_key) &&
+        pe_route_absent(fx.state, "r2", now + 60);
+    pe_fixture_free(&fx);
+    return ok;
+}
+
+static int pe_revoked_route(void)
+{
+    int failures = 0;
+    TEST_CASE("pair_epoch: active route lookup skips a revoked newer epoch and clears output when none remain") {
+        ASSERT(pe_revoked_route_case());
+    } TEST_END
+    return failures;
 }
 
 static bool pe_export_call(const struct pe_fx *fx, const char *destination, struct zcl_command_reply *reply)
@@ -325,6 +435,8 @@ int test_pair_epoch(void)
     failures += pe_export_archive();
     failures += pe_import_rewrite();
     failures += pe_refusals();
+    failures += pe_active_route();
+    failures += pe_revoked_route();
 #endif
     return failures;
 }

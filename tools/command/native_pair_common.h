@@ -31,8 +31,22 @@ struct pair_epoch {
     char credential[65], psk_fp[17];
 };
 
+struct pair_active_route {
+    uint32_t epoch;
+    char route_file[PAIR_PATH_MAX];
+    char route_id[64];
+    char route_address[16];
+    uint16_t route_port;
+    uint16_t target_port;
+    uint8_t peer_key[32];
+};
+
 bool pair_name_ok(const char *text);
 bool pair_path_ok(const char *text);
+bool pair_default_state_dir(char out[PAIR_PATH_MAX]);
+/* Reads public route and grant facts for the newest active listed epoch. */
+bool pair_active_route_find(const char *state_dir, const char *peer,
+                            uint64_t now, struct pair_active_route *out);
 uint64_t pair_now(void);
 /* Highest N among entries named <prefix>-e<N> directly inside dir (0 when none). */
 uint32_t pair_dir_max(const char *dir, const char *prefix);
