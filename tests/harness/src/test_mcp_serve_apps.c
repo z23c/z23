@@ -908,26 +908,16 @@ static bool ma_release_wire(const struct vcs_package_prepared *prepared,
     return true;
 }
 
-static bool ma_recipe_share(const struct ma *m, char output[PATH_MAX])
+/* The source tree one inspect share carries: a recipe tree that also holds
+ * an exact root Makefile when the caller wants the makefile build form. */
+static bool ma_inspect_source(const char *src, bool makefile)
 {
     static const char meta[] =
         "{\"schema\":1,\"name\":\"fixture/inspect\",\"semver\":\"1.0.0\","
         "\"language\":\"c23\",\"license\":\"Apache-2.0\","
         "\"include_dir\":\"include\",\"source_dir\":\"src\","
         "\"dependencies\":[],\"programs\":[\"app/main.c\"]}";
-    char src[PATH_MAX], key[PATH_MAX], path[PATH_MAX];
-    char publisher[PLUGIN_HEX_PUBLIC_KEY + 1], detail[256] = {0};
-    struct plugin_dist_published why;
-    struct vcs_package_prepared prepared;
-    struct vcs_package_prepare_options options = {
-        .dir = src, .publisher_sequence = 1, .reward_address = "",
-        .chain_id = "zclassic-main",
-    };
-    uint8_t tree[32], wire[VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES];
-    size_t wire_len = 0;
-    (void)snprintf(src, sizeof(src), "%s/inspect-source", m->root);
-    (void)snprintf(key, sizeof(key), "%s/inspect.key", m->root);
-    (void)snprintf(output, PATH_MAX, "%s/inspect.z23share", m->root);
+    char path[PATH_MAX];
     bool ok = mkdir(src, 0700) == 0;
     for (size_t i = 0; ok && i < 3; ++i) {
         static const char *const dirs[] = {"include", "src", "app"};
@@ -941,7 +931,33 @@ static bool ma_recipe_share(const struct ma *m, char output[PATH_MAX])
     (void)snprintf(path, sizeof(path), "%s/src/main.c", src);
     ok = ok && ma_write(path, "int fixture_value(void) { return 1; }\n");
     (void)snprintf(path, sizeof(path), "%s/app/main.c", src);
-    ok = ok && ma_write(path, "int main(void) { return 0; }\n") &&
+    ok = ok && ma_write(path, "int main(void) { return 0; }\n");
+    if (makefile) {
+        (void)snprintf(path, sizeof(path), "%s/Makefile", src);
+        ok = ok && ma_write(path, "all:\n\ttrue\n");
+    }
+    return ok;
+}
+
+/* One signed .z23share for apps_inspect, keyed by slug under the temp root:
+ * the recipe fixture, plus the root Makefile when makefile is set. */
+static bool ma_inspect_share(const struct ma *m, const char *slug,
+                             bool makefile, char output[PATH_MAX])
+{
+    char src[PATH_MAX], key[PATH_MAX];
+    char publisher[PLUGIN_HEX_PUBLIC_KEY + 1], detail[256] = {0};
+    struct plugin_dist_published why;
+    struct vcs_package_prepared prepared;
+    struct vcs_package_prepare_options options = {
+        .dir = src, .publisher_sequence = 1, .reward_address = "",
+        .chain_id = "zclassic-main",
+    };
+    uint8_t tree[32], wire[VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES];
+    size_t wire_len = 0;
+    (void)snprintf(src, sizeof(src), "%s/%s-source", m->root, slug);
+    (void)snprintf(key, sizeof(key), "%s/%s.key", m->root, slug);
+    (void)snprintf(output, PATH_MAX, "%s/%s.z23share", m->root, slug);
+    bool ok = ma_inspect_source(src, makefile) &&
          plugin_keygen(key, publisher) == PLUGIN_OK &&
          plugin_dist_release_key_sign(key, NULL, options.publisher_pubkey,
                                       NULL, &why) == PLUGIN_DIST_OK;
@@ -991,6 +1007,31 @@ static bool ma_dir_only(const char *dir, const char *one)
     if (d)
         closedir(d);
     return ok && (one ? seen : !seen);
+}
+
+/* mkdir that tolerates an existing directory: the MCP child may already
+ * have created its datadir for telemetry before the test adds a copy. */
+static bool ma_mkdir_kept(const char *path)
+{
+    return mkdir(path, 0700) == 0 || errno == EEXIST;
+}
+
+/* A local copy directory under the MCP child's own datadir, so apps_list
+ * classifies its build form through the same tree walk as the share. */
+static bool ma_datadir_copy(const struct ma *m, const char *name, bool makefile)
+{
+    char dd[PATH_MAX + 32], base[PATH_MAX + 40], copy[PATH_MAX + 64];
+    int n = snprintf(dd, sizeof(dd), "%s/.zclassic-c23-dev", m->root);
+    if (n <= 0 || (size_t)n >= sizeof(dd))
+        return false;
+    n = snprintf(base, sizeof(base), "%s/copies", dd);
+    if (n <= 0 || (size_t)n >= sizeof(base))
+        return false;
+    n = snprintf(copy, sizeof(copy), "%s/%s", base, name);
+    if (n <= 0 || (size_t)n >= sizeof(copy))
+        return false;
+    return ma_mkdir_kept(dd) && ma_mkdir_kept(base) &&
+           ma_inspect_source(copy, makefile);
 }
 
 static int case_discover_policy(void)
@@ -1111,7 +1152,7 @@ static int case_inspect_metadata(struct ma *m)
     char share[PATH_MAX], args[PATH_MAX + 64];
     uint8_t before[SHA3_256_OUTPUT_SIZE], after[SHA3_256_OUTPUT_SIZE];
     TEST("apps_inspect reports recipe portability without changing the bundle") {
-        ASSERT(ma_recipe_share(m, share));
+        ASSERT(ma_inspect_share(m, "inspect", false, share));
         ASSERT(ma_file_sha3(share, before));
         int n = snprintf(args, sizeof(args), "{\"file\":\"%s\"}", share);
         ASSERT(n > 0 && (size_t)n < sizeof(args));
@@ -1120,6 +1161,83 @@ static int case_inspect_metadata(struct ma *m)
         ASSERT(ma_has(m, "\\\"build_mode\\\":\\\"recipe\\\""));
         ASSERT(ma_has(m, "\\\"cross_device_portable\\\":true"));
         ASSERT(ma_file_sha3(share, after) && memcmp(before, after, sizeof(before)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int case_inspect_makefile_mode(struct ma *m)
+{
+    int failures = 0;
+    char share[PATH_MAX], args[PATH_MAX + 64];
+    uint8_t before[SHA3_256_OUTPUT_SIZE], after[SHA3_256_OUTPUT_SIZE];
+    TEST("apps_inspect reports makefile non-portability without changing the bundle") {
+        ASSERT(ma_inspect_share(m, "inspect-make", true, share));
+        ASSERT(ma_file_sha3(share, before));
+        int n = snprintf(args, sizeof(args), "{\"file\":\"%s\"}", share);
+        ASSERT(n > 0 && (size_t)n < sizeof(args));
+        ASSERT(ma_tool(m, 313, "apps_inspect", args));
+        ASSERT(ma_has(m, "\"isError\":false"));
+        ASSERT(ma_has(m, "\\\"build_mode\\\":\\\"makefile\\\""));
+        ASSERT(ma_has(m, "\\\"cross_device_portable\\\":false"));
+        ASSERT(ma_file_sha3(share, after) && memcmp(before, after, sizeof(before)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* One copies[] row whose name, build_mode and cross_device_portable all
+ * match on that SAME row: independent whole-reply substring searches would
+ * also pass with the two rows' values swapped between them. */
+static bool ma_find_copy_portability(const struct json_value *copies,
+                                     const char *name,
+                                     const char *want_mode, bool want_portable)
+{
+    if (!copies || copies->type != JSON_ARR) return false;
+    for (size_t i = 0; i < json_size(copies); i++) {
+        const struct json_value *row = json_at(copies, i);
+        const struct json_value *port = json_get(row, "cross_device_portable");
+        if (row->type == JSON_OBJ && strcmp(json_get_str(json_get(row, "name")), name) == 0 &&
+            strcmp(json_get_str(json_get(row, "build_mode")), want_mode) == 0 &&
+            port && port->type == JSON_BOOL && json_get_bool(port) == want_portable)
+            return true;
+    }
+    return false;
+}
+
+static int case_apps_list_portability(struct ma *m)
+{
+    int failures = 0;
+    TEST("apps_list carries build_mode and cross_device_portable for local copies") {
+        ASSERT(ma_datadir_copy(m, "inspectmake", true));
+        ASSERT(ma_datadir_copy(m, "inspectrecipe", false));
+        ASSERT(ma_tool(m, 314, "apps_list", "{}"));
+        ASSERT(ma_has(m, "\"isError\":false"));
+        ASSERT(ma_has(m, "launchable"));
+        /* The rows are two JSON layers deep: result.content[0].text is the
+         * zcl.result.v1 reply whose data.copies[] carries each row. Parse
+         * both layers so each row's fields are checked on that row, and
+         * free both roots before any ASSERT so failure leaks nothing. */
+        struct json_value doc, list;
+        json_init(&doc);
+        json_init(&list);
+        bool ok = json_read(&doc, m->line, strlen(m->line));
+        const struct json_value *content =
+            json_get(json_get(&doc, "result"), "content");
+        const struct json_value *text =
+            content && content->type == JSON_ARR && json_size(content)
+                ? json_get(json_at(content, 0), "text") : NULL;
+        const char *payload = text && text->type == JSON_STR ? json_get_str(text) : "";
+        ok = ok && payload[0] != '\0' && json_read(&list, payload, strlen(payload));
+        const struct json_value *copies =
+            json_get(json_get(&list, "data"), "copies");
+        bool make = ma_find_copy_portability(copies, "inspectmake", "makefile", false);
+        bool recipe = ma_find_copy_portability(copies, "inspectrecipe", "recipe", true);
+        json_free(&list);
+        json_free(&doc);
+        ASSERT(ok);
+        ASSERT(make);
+        ASSERT(recipe);
         PASS();
     } _test_next:;
     return failures;
@@ -1245,6 +1363,8 @@ int test_mcp_serve_apps(void)
     failures += case_inspect_refusals(&m);
     failures += case_inspect_verify(&m);
     failures += case_inspect_metadata(&m);
+    failures += case_inspect_makefile_mode(&m);
+    failures += case_apps_list_portability(&m);
     failures += case_catalog_refusals(&m);
     failures += case_catalog_list(&m);
 _test_next:;
