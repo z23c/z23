@@ -555,13 +555,126 @@ static bool proof_step_prepare(struct zcl_dev_proof_step *step, const char *root
     return true;
 }
 
-static void proof_step_child_confine(const struct zcl_dev_proof_rootless_policy *policy)
+/* The worker points ZCC_DIR at its private proof state (<state>/zcc.<pair>),
+ * which confinement denies writes to; unset, zcc falls back to $HOME/.cache/zcc,
+ * also denied. The child's compile cache and the vendor build's $ZCC_DIR/vendor
+ * must live in the writable scratch instead. zcc and build_vendor.sh mkdir -p
+ * their own subdirectories, so an existing, owner-held 0700 directory that is
+ * not a symlink is all the child needs. The parent formats and validates the
+ * path before forking, so an empty or truncated scratch fails closed with an
+ * errno reason and never spawns a child that could touch the filesystem. */
+static bool proof_step_zcc_dir(const struct zcl_dev_proof_rootless_policy *policy,
+                               char *zcc_dir, size_t zcc_cap)
+{
+    if (!policy->scratch_rw_dir || !policy->scratch_rw_dir[0]) {
+        errno = EINVAL;
+        return false;
+    }
+    int n = snprintf(zcc_dir, zcc_cap, "%s/zcc", policy->scratch_rw_dir);
+    if (n < 0 || (size_t)n >= zcc_cap) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return true;
+}
+
+/* The confined child's environment, assembled in the parent. TMPDIR and
+ * ZCC_DIR (and, when Git isolation is on, GIT_CONFIG_GLOBAL) are appended
+ * here, before the fork, so the child installs them with one pointer write:
+ * setenv allocates and is not async-signal-safe, and a forked child can
+ * deadlock if another thread held the allocator or environment lock at
+ * fork(). The two owned strings are formatted once; every other entry is a
+ * borrowed pointer into the parent's environ, which nothing mutates between
+ * this build and the fork. */
+struct proof_child_env {
+    char **entries; /* NULL-terminated: borrowed environ entries, then owned */
+    char *tmpdir;   /* owned: TMPDIR=<scratch_rw_dir> */
+    char *zcc;      /* owned: ZCC_DIR=<zcc_dir> */
+};
+
+extern char **environ;
+
+/* The names the policy overrides are dropped from the copy so the appended
+ * values are the ones the exec'd image resolves: a duplicate leaves the
+ * answer to whichever entry getenv happens to match first. */
+static bool proof_child_env_replaced(const char *entry, bool isolate_git)
+{
+    return strncmp(entry, "TMPDIR=", sizeof("TMPDIR=") - 1) == 0 ||
+           strncmp(entry, "ZCC_DIR=", sizeof("ZCC_DIR=") - 1) == 0 ||
+           (isolate_git &&
+            strncmp(entry, "GIT_CONFIG_GLOBAL=",
+                    sizeof("GIT_CONFIG_GLOBAL=") - 1) == 0);
+}
+
+static char *proof_child_env_entry(const char *name, const char *value)
+{
+    size_t cap = strlen(name) + strlen(value) + 2;
+    char *entry = zcl_calloc(1, cap, "dev_proof_child_env_entry");
+    if (!entry) return NULL;
+    (void)snprintf(entry, cap, "%s=%s", name, value);
+    return entry;
+}
+
+/* Fails closed: a step whose environment cannot be built is refused in the
+ * parent, with a reportable outcome, and never forks a child. */
+static bool proof_step_child_env_build(struct proof_child_env *env,
+                                       const struct zcl_dev_proof_rootless_policy *policy,
+                                       const char *zcc_dir)
+{
+    static char git_isolated[] = "GIT_CONFIG_GLOBAL=/dev/null";
+    const bool isolate = policy->isolate_git_config;
+    size_t keep = 0;
+    for (char **e = environ; *e; e++)
+        if (!proof_child_env_replaced(*e, isolate)) keep++;
+    env->entries = zcl_calloc(keep + 4, sizeof(char *), "dev_proof_child_env");
+    env->tmpdir = proof_child_env_entry("TMPDIR", policy->scratch_rw_dir);
+    env->zcc = proof_child_env_entry("ZCC_DIR", zcc_dir);
+    if (!env->entries || !env->tmpdir || !env->zcc) return false;
+    size_t n = 0;
+    for (char **e = environ; *e; e++)
+        if (!proof_child_env_replaced(*e, isolate)) env->entries[n++] = *e;
+    env->entries[n++] = env->tmpdir;
+    env->entries[n++] = env->zcc;
+    if (isolate) env->entries[n++] = git_isolated;
+    env->entries[n] = NULL;
+    return true;
+}
+
+/* Parent-side only: the fork gave the child its own copy of these pages, so
+ * releasing here cannot reach a child that still needs them. */
+static void proof_step_child_env_release(struct proof_child_env *env)
+{
+    free(env->tmpdir);
+    free(env->zcc);
+    free(env->entries);
+    *env = (struct proof_child_env){0};
+}
+
+/* Post-fork the child adds only syscalls (mkdir/open/fstat/fchmod): the
+ * environment was assembled by the parent before the fork, so there is no
+ * post-fork setenv, no allocation, no free, no printf machinery — even the
+ * failure message is a static write. */
+static void proof_step_child_zcc_dir(const char *zcc_dir)
+{
+    static const char failed[] = "proof step: zcc scratch setup failed\n";
+    if (!platform_private_directory_ensure(zcc_dir)) {
+        (void)write(STDERR_FILENO, failed, sizeof(failed) - 1);
+        _exit(126);
+    }
+}
+
+static void proof_step_child_confine(
+    const struct zcl_dev_proof_rootless_policy *policy, const char *zcc_dir)
 {
     char why[256];
-    if (setenv("TMPDIR", policy->scratch_rw_dir, 1) != 0) _exit(126);
-    if (zcl_dev_proof_rootless_confine_child(policy, why, sizeof(why))) return;
-    (void)dprintf(STDERR_FILENO, "proof step: rootless confinement failed: %s\n", why);
-    _exit(126);
+    /* Confinement precedes the mkdir: Landlock validates the policy and
+     * denies the child first, so a rejected policy can never touch the
+     * filesystem, and the ensure then proves the grant is live before exec. */
+    if (!zcl_dev_proof_rootless_confine_child(policy, why, sizeof(why))) {
+        (void)dprintf(STDERR_FILENO, "proof step: rootless confinement failed: %s\n", why);
+        _exit(126);
+    }
+    proof_step_child_zcc_dir(zcc_dir);
 }
 
 static void proof_step_child_stdio(const char *log_path, int log_flags,
@@ -585,7 +698,9 @@ static void proof_step_child_stdio(const char *log_path, int log_flags,
 static void proof_step_child_exec(const char *root, const char *log_path,
                                    const char *const argv[],
                                    int executable_fd,
-                                   const struct zcl_dev_proof_rootless_policy *policy)
+                                   const struct zcl_dev_proof_rootless_policy *policy,
+                                   const char *zcc_dir,
+                                   char **child_env)
 {
     const int failure_rc = policy ? 126 : 127;
     if (setsid() < 0 || chdir(root) != 0) _exit(failure_rc);
@@ -603,9 +718,15 @@ static void proof_step_child_exec(const char *root, const char *log_path,
                       strerror(errno));
         _exit(failure_rc);
     }
-    if (policy) proof_step_child_confine(policy);
+    /* One pointer write, async-signal-safe where setenv is not: swap in the
+     * environment the parent assembled before the fork. It happens before
+     * confinement so the helper's Git-isolation check finds the prebuilt
+     * /dev/null value already in environ and makes no post-fork setenv,
+     * and the parent's release of the original pages never reaches this
+     * copy. */
+    if (child_env) environ = child_env;
+    if (policy) proof_step_child_confine(policy, zcc_dir);
     if (executable_fd >= 0) {
-        extern char **environ;
         platform_execve_fd(executable_fd, (char *const *)argv, environ);
     } else {
         execvp(argv[0], (char *const *)argv);
@@ -613,14 +734,21 @@ static void proof_step_child_exec(const char *root, const char *log_path,
     _exit(failure_rc);
 }
 
-static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
-                                  const char *root, const char *log_path,
-                                  const char *const argv[],
-                                  const struct zcl_dev_proof_budget *budget,
-                                  int executable_fd,
-                                  const struct zcl_dev_proof_rootless_policy *policy)
+/* Pre-fork refusal setup: formats the child's zcc scratch path and validates
+ * the exact-executable image, so every policy or descriptor refusal happens
+ * in the parent, with a reportable reason, and never reaches a child that
+ * could touch the filesystem. */
+static bool proof_step_preflight(struct zcl_dev_proof_step *step, int executable_fd,
+                                 const struct zcl_dev_proof_rootless_policy *policy,
+                                 char *zcc_dir, size_t zcc_cap)
 {
-    if (!proof_step_prepare(step, root, log_path, argv, budget)) return false;
+    if (policy && !proof_step_zcc_dir(policy, zcc_dir, zcc_cap)) {
+        (void)fprintf(stderr, "proof step: rootless zcc scratch is unusable: %s\n",
+                      strerror(errno));
+        step->report.rc = -1;
+        step->finished = true;
+        return false;
+    }
     if (executable_fd >= 0) {
         struct stat image;
         if (executable_fd <= STDERR_FILENO ||
@@ -631,6 +759,20 @@ static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
             return false;
         }
     }
+    return true;
+}
+
+static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
+                                  const char *root, const char *log_path,
+                                  const char *const argv[],
+                                  const struct zcl_dev_proof_budget *budget,
+                                  int executable_fd,
+                                  const struct zcl_dev_proof_rootless_policy *policy)
+{
+    char zcc_dir[PATH_MAX];
+    if (!proof_step_prepare(step, root, log_path, argv, budget)) return false;
+    if (!proof_step_preflight(step, executable_fd, policy, zcc_dir, sizeof(zcc_dir)))
+        return false;
 #if defined(__APPLE__)
     if (executable_fd >= 0 && !policy) {
         int64_t child = -1;
@@ -653,13 +795,30 @@ static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
         return true;
     }
 #endif
-    pid_t child = fork();
-    if (child < 0) {
+    /* Built before the fork so the child never calls setenv; see
+     * proof_step_child_env_build. Released in the parent on both the fork
+     * error and success paths — the child kept its own copy of the pages. */
+    struct proof_child_env child_env = {0};
+    if (policy && !proof_step_child_env_build(&child_env, policy, zcc_dir)) {
+        proof_step_child_env_release(&child_env);
+        (void)fprintf(stderr,
+                      "proof step: cannot build the confined child's environment\n");
         step->report.rc = -1;
         step->finished = true;
         return false;
     }
-    if (child == 0) proof_step_child_exec(root, log_path, argv, executable_fd, policy);
+    pid_t child = fork();
+    if (child < 0) {
+        proof_step_child_env_release(&child_env);
+        step->report.rc = -1;
+        step->finished = true;
+        return false;
+    }
+    if (child == 0)
+        proof_step_child_exec(root, log_path, argv, executable_fd, policy,
+                              policy ? zcc_dir : NULL,
+                              policy ? child_env.entries : NULL);
+    proof_step_child_env_release(&child_env);
     step->child = (int64_t)child;
     step->started = true;
     step->started_us = platform_time_monotonic_us();

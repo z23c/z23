@@ -434,8 +434,14 @@ bool zcl_dev_proof_rootless_confine_child(
 #if defined(__linux__) || defined(__APPLE__)
     struct zcl_result result = confine(policy);
     /* Local and system configuration remain visible. User configuration
-     * can be outside the sandbox and Git treats EACCES as fatal. */
+     * can be outside the sandbox and Git treats EACCES as fatal. A caller
+     * that pre-installed /dev/null in environ before the fork has already
+     * isolated it: getenv is a lock-free read, so the child skips the
+     * post-fork setenv that could deadlock; standalone callers keep the
+     * fallback setenv. */
+    const char *git_cfg = getenv("GIT_CONFIG_GLOBAL");
     if (result.ok && policy->isolate_git_config &&
+        (!git_cfg || strcmp(git_cfg, "/dev/null") != 0) &&
         setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1) != 0)
         result = ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "cannot isolate proof Git configuration");
 #else

@@ -270,6 +270,77 @@ static bool engine_denials_logged(const char *log, size_t expected)
     return count == expected;
 }
 
+/* Rootless live blocker: the worker's ZCC_DIR names protected proof state
+ * (<state>/zcc.<pair>), so a confined child's vendor build died creating
+ * $ZCC_DIR/vendor there. The confined child must see its compile cache
+ * inside the writable scratch while protected state stays denied as
+ * permission denials, and the parent's variable must survive the child. */
+static int check_child_zcc_dir(void)
+{
+    static const char *const names[] = {"ZCC_DIR"};
+    struct fixture_env saved[1] = {0};
+    if (!engine_save_env(saved, names, 1)) return 1;
+    int failures = 0;
+    char base[PATH_MAX] = "";
+    TEST("confined child ZCC_DIR lands in the scratch and protected state stays denied") {
+        struct engine_fixture fx;
+        struct zcl_dev_rootless_engine_policy policy;
+        char why[256], log[PATH_MAX + 64], expected[PATH_MAX + 64];
+        char denied[PATH_MAX + 64], probe[PATH_MAX + 96];
+        ASSERT(engine_make_tmpdir(base, sizeof(base)));
+        ASSERT(engine_fixture_open(&fx, base));
+        ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
+        ASSERT_EQ(strcmp(policy.policy.scratch_rw_dir, fx.dir[SCRATCH]), 0);
+        int n = snprintf(log, sizeof(log), "%s/zcc.log", fx.dir[LOGS]);
+        ASSERT(n > 0 && (size_t)n < sizeof(log));
+        n = snprintf(expected, sizeof(expected), "%s/zcc", fx.dir[SCRATCH]);
+        ASSERT(n > 0 && (size_t)n < sizeof(expected));
+        n = snprintf(denied, sizeof(denied), "%s/zcc.denied", fx.dir[STATE]);
+        ASSERT(n > 0 && (size_t)n < sizeof(denied));
+        n = snprintf(probe, sizeof(probe), "%s/vendor/probe", expected);
+        ASSERT(n > 0 && (size_t)n < sizeof(probe));
+        ASSERT_EQ(setenv("ZCC_DIR", denied, 1), 0);
+        if (zcl_dev_proof_rootless_available()) {
+            const char *argv[] = {"/bin/sh", "-ec",
+                "LC_ALL=C; export LC_ALL\n"
+                "test \"$ZCC_DIR\" = \"$1\" || exit 20\n"
+                "mkdir -p \"$ZCC_DIR/vendor\" || exit 21\n"
+                "printf hit > \"$ZCC_DIR/vendor/probe\" || exit 22\n"
+                "if mkdir -p \"$2/vendor\"; then exit 23; fi\n"
+                "if (: > \"$2\"); then exit 24; fi\n",
+                "sh", expected, denied, NULL};
+            struct zcl_dev_proof_step step = {0};
+            const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(5000, 1000);
+            ASSERT(zcl_dev_proof_step_start_confined(&step, fx.dir[GENERATION],
+                log, argv, &budget, &policy.policy));
+            ASSERT_EQ(zcl_dev_proof_steps_wait(&step, 1), 1u);
+            ASSERT_EQ(step.report.rc, 0);
+            ASSERT(strcmp(getenv("ZCC_DIR"), denied) == 0);
+            struct stat st;
+            ASSERT(stat(expected, &st) == 0 && S_ISDIR(st.st_mode) &&
+                   (st.st_mode & 0777) == 0700);
+            ASSERT(stat(probe, &st) == 0 && st.st_size == 3);
+            ASSERT(access(denied, F_OK) != 0 && errno == ENOENT);
+            /* The protected-state probes must be refused as permission
+             * denials, the same reason adjacent tests count, not some
+             * other error: EACCES is the confinement speaking. */
+            ASSERT(engine_denials_logged(log, 2u));
+        }
+        PASS();
+    }
+_test_next:;
+    /* Checked, not discarded: a cleanup that silently leaks fixture state
+     * or leaves ZCC_DIR pointed at the fixture must fail the group. The
+     * rm helper already prints its own refusal with the errno. */
+    if (base[0] && test_rm_rf_recursive(base) != 0) failures++;
+    if (!fixture_env_restore(&saved[0])) {
+        printf("FAIL at %s:%d (cleanup): restoring ZCC_DIR failed\n",
+               __FILE__, __LINE__);
+        failures++;
+    }
+    return failures;
+}
+
 static bool landing_makefile(const char *path)
 {
     FILE *f = fopen(path, "w");
@@ -500,6 +571,7 @@ static int engine_checks_with_private_state(void)
             failures = check_armed() + check_policy() + check_exact_child_refusal();
 #if defined(__linux__)
             failures += check_child_temp();
+            failures += check_child_zcc_dir();
             failures += check_exact_child(false);
             failures += check_exact_child(true);
             failures += check_landing_original_plan(false);
