@@ -1283,12 +1283,11 @@ static int test_ledger_epoch(const struct generation *a, const struct generation
     struct generation target;
     struct zcl_compile_observation *observer = NULL;
     struct zcl_action_root_result compiled = {0};
-    char path[PATH_MAX], malformed[PATH_MAX];
+    char path[PATH_MAX], malformed[PATH_MAX], alias[PATH_MAX], through_alias[PATH_MAX];
     snprintf(path, sizeof(path), "%s/observations.jsonl", a->root);
     snprintf(malformed, sizeof(malformed), "%s/malformed.jsonl", a->root);
     TEST("automatic zcc ledger replay skips Make in a fresh checkout and misses a changed header") {
         ASSERT(generation_make(&target, root, "gen-ledger-replay", b->argv[0]));
-        ASSERT(epoch_publisher_dirs(&target));
         ASSERT(ledger_epoch_compile(a, zcc, path, &observer, &compiled));
         const struct zcl_dev_warm_tu_epoch_harvest row = {
             {PUBLISH_EPOCH, "unit.o", "unit.d", "unit.c"}, observer, &compiled,
@@ -1304,6 +1303,22 @@ static int test_ledger_epoch(const struct generation *a, const struct generation
         stats = zcl_dev_warm_tu_seed_epoch_from_ledger_replay(store, build, target.root,
                                                             PUBLISH_EPOCH, target.argv[0], malformed);
         ASSERT(stats.refused == 2 && !stats.hits && !stats.misses);
+        ASSERT(write_text(target.root, "unit.h", header));
+        snprintf(alias, sizeof(alias), "%s/ledger-alias", target.root);
+        ASSERT(symlink(a->root, alias) == 0);
+        snprintf(through_alias, sizeof(through_alias), "%s/ledger-alias/observations.jsonl",
+                 target.root);
+        stats = zcl_dev_warm_tu_seed_epoch_from_ledger_replay(store, build, target.root,
+                                                            PUBLISH_EPOCH, target.argv[0], through_alias);
+        ASSERT(stats.refused == 1 && !stats.hits && !stats.misses);
+        FILE *file = fopen(path, "ab");
+        ASSERT(file);
+        int written = fputs("{broken\n", file);
+        int closed = fclose(file);
+        ASSERT(written >= 0 && closed == 0);
+        stats = zcl_dev_warm_tu_seed_epoch_from_ledger_replay(store, build, target.root,
+                                                            PUBLISH_EPOCH, target.argv[0], path);
+        ASSERT(stats.refused == 1 && !stats.hits && !stats.misses);
         ASSERT_EQ(make_unit(target.root, "EPOCH=" PUBLISH_EPOCH, "-q"), 1);
         PASS();
     }

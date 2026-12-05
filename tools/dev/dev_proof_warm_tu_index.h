@@ -123,9 +123,9 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger(
 /* Replay a trusted prior recipe ledger for the same build profile and epoch
  * spelling in a new worktree. The caller pins the compiler argv[0], owns a
  * stable source snapshot and exclusive output access, and ensures the recorded
- * recipes are still intended by Make. Output parents must already exist.
- * Malformed rows count as refusals. A ledger that cannot be opened or loaded
- * counts as one refusal. Cache contents are independently verified. */
+ * recipes are still intended by Make. Missing output parents are created
+ * without following symlinks. A malformed ledger is refused before any
+ * objects are restored. Cache contents are independently verified. */
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger_replay(
     const char *store, const uint8_t build_system_id[32], const char *worktree,
     const char *epoch, const char *compiler, const char *ledger_path);

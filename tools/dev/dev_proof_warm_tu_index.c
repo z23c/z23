@@ -47,20 +47,26 @@ static bool hint_name(const uint8_t build[32], const char *output,
     return true;
 }
 
+static int walk_directory(int dir, char *path, bool create)
+{
+    char *save;
+    for (char *part = strtok_r(path, "/", &save); dir >= 0 && part;
+         part = strtok_r(NULL, "/", &save)) {
+        int next = -1;
+        if (!create || mkdirat(dir, part, 0700) == 0 || errno == EEXIST)
+            next = openat(dir, part, HINT_DIR_FLAGS);
+        (void)close(dir);
+        dir = next;
+    }
+    return dir;
+}
+
 static int hint_store(const char *store)
 {
     if (!zcl_action_root_builtin_dir_canonical(store) || !store[1]) return -1;
     char path[PATH_MAX];
     memcpy(path, store + 1, strlen(store));
-    int dir = open("/", HINT_DIR_FLAGS);
-    char *save;
-    for (char *part = strtok_r(path, "/", &save); dir >= 0 && part;
-         part = strtok_r(NULL, "/", &save)) {
-        int next = openat(dir, part, HINT_DIR_FLAGS);
-        (void)close(dir);
-        dir = next;
-    }
-    return dir;
+    return walk_directory(open("/", HINT_DIR_FLAGS), path, false);
 }
 
 static int hint_private_dir(int parent, const char *name, bool create)
@@ -822,14 +828,24 @@ static bool ledger_read(FILE *file, off_t remaining, struct zcl_dev_warm_tu_ledg
         }
     }
     if (len) ++ledger->skipped;
+    if (ok) ok = fgetc(file) == EOF && !ferror(file);
     zcl_frame_free(&lookup);
     return ok;
 }
 
 static FILE *ledger_open(const char *path, off_t *size)
 {
-    if (!path) return NULL;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (!zcl_action_root_builtin_dir_canonical(path) || !path[1]) return NULL;
+    const char *leaf = strrchr(path, '/');
+    char parent[PATH_MAX];
+    size_t len = (size_t)(leaf - path);
+    if (!len) len = 1;
+    memcpy(parent, path, len);
+    parent[len] = 0;
+    int dir = len == 1 ? open(parent, HINT_DIR_FLAGS) : hint_store(parent);
+    if (dir < 0) return NULL;
+    int fd = openat(dir, leaf + 1, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    (void)close(dir);
     if (fd < 0) return NULL;
     struct stat st;
     FILE *file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
@@ -944,6 +960,17 @@ static enum zcl_dev_warm_tu_status ledger_seed_prepared(const char *store,
     return status;
 }
 
+static bool ledger_output_parent(const char *root, const char *depfile)
+{
+    char parent[PATH_MAX];
+    size_t len = (size_t)(strrchr(depfile, '/') - depfile);
+    if (len >= sizeof(parent)) return false;
+    memcpy(parent, depfile, len);
+    parent[len] = 0;
+    int dir = walk_directory(hint_store(root), parent, true);
+    return dir >= 0 && close(dir) == 0;
+}
+
 static enum zcl_dev_warm_tu_status ledger_seed_row(const char *store, const uint8_t build[32],
     const char *worktree, const char *epoch,
     const struct zcl_dev_warm_tu_ledger_entry *row, const char *compiler)
@@ -965,7 +992,8 @@ static enum zcl_dev_warm_tu_status ledger_seed_row(const char *store, const uint
     enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_REFUSED;
     if (ledger_replay_argv(&scratch, row, worktree, &action, &paths, argv) &&
         epoch_relocatable_row(worktree, epoch, &unit, &action) &&
-        epoch_paths_match(&action, &unit, &paths))
+        epoch_paths_match(&action, &unit, &paths) &&
+        (row->replay || ledger_output_parent(worktree, paths.dep)))
         status = ledger_seed_prepared(store, build, &unit, &action, row->replay);
     zcl_frame_free(&scratch);
     return status;
@@ -1013,7 +1041,7 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger_replay(
         epoch_relative(epoch) && zcl_action_root_builtin_dir_canonical(worktree) &&
         zcl_dev_warm_tu_ledger_load(ledger_path, &ledger)) {
         struct zcl_dev_warm_tu_stats stats = {.refused = ledger.skipped};
-        for (size_t i = 0; i < ledger.count; ++i)
+        for (size_t i = 0; !ledger.skipped && i < ledger.count; ++i)
             epoch_count(&stats, ledger_seed_row(store, build_system_id, worktree, epoch,
                                               &ledger.entries[i], compiler));
         zcl_dev_warm_tu_ledger_free(&ledger);
