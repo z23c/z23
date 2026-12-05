@@ -297,10 +297,12 @@ static const struct mcp_tool mcp_tools[] = {
      "\"budget_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":131072}},"
      "\"additionalProperties\":false}", true},
     {"z23_fleet_place",
-     "Rank 1 to 16 machine vitals rows and advise which peer is expected to finish soonest. "
+     "Rank machine vitals and advise which peer is expected to finish soonest. "
      "Optional require_gpu is a boolean. Optional min_vram_mb is an integer from 0 to 1048576. "
      "operation is always place.",
-     "{\"type\":\"object\",\"properties\":{\"candidates\":{\"anyOf\":["
+     "{\"type\":\"object\",\"properties\":{\"candidates\":{"
+     "\"description\":\"Pass 1 to 16 machine vitals rows as an array or JSON array string, "
+     "or pass 'roster' to discover live PCN roster vitals.\",\"anyOf\":["
      "{\"type\":\"array\",\"minItems\":1,\"maxItems\":16,\"items\":{\"type\":\"object\"}},"
      "{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}]},"
      "\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64},"

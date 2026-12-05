@@ -89,13 +89,15 @@ static pid_t ms_spawn(const char *const args[], const char *home,
     int in[2], out[2];
     char home_env[PATH_MAX + 8];
     snprintf(home_env, sizeof(home_env), "HOME=%s", home);
+    char xdg_env[PATH_MAX + 32], state_env[PATH_MAX + 32];
+    snprintf(xdg_env, sizeof(xdg_env), "XDG_STATE_HOME=%s/.local/state", home);
+    snprintf(state_env, sizeof(state_env), "ZCL_STATE_ROOT=%s/.local/state", home);
     char src_env[PATH_MAX + 32], bin[PATH_MAX];
-    char *envp[] = {home_env, (char *)"PATH=/usr/bin:/bin:/usr/local/bin",
-                    (char *)"ZCL_CLI_TEST_NO_SERVICE_LOOKUP=1", NULL, NULL};
+    char *envp[] = {home_env, xdg_env, state_env, (char *)"PATH=/usr/bin:/bin:/usr/local/bin",
+                    (char *)"ZCL_CLI_TEST_NO_SERVICE_LOOKUP=1", ms_child_src ? src_env : NULL, NULL};
     if (ms_child_src) {
         snprintf(src_env, sizeof(src_env), "ZCL_DEV_SOURCE_ROOT=%s",
                  ms_child_src);
-        envp[3] = src_env;
     }
     if (!realpath(MS_BIN, bin) || !ms_pipe(in))
         return -1;
@@ -841,6 +843,7 @@ static int case_list(struct ms *m)
         ASSERT_EQ(names, sizeof ordered / sizeof ordered[0]);
         ASSERT(ms_named_readonly(m, "z23_fleet_vitals"));
         ASSERT(ms_named_readonly(m, "z23_fleet_place"));
+        ASSERT(has(m, "pass 'roster' to discover live PCN roster vitals"));
         ASSERT(has(m, "\"require_gpu\":{\"type\":\"boolean\"}"));
         ASSERT(has(m, "\"min_vram_mb\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576}"));
         ASSERT(ms_named_readonly(m, "z23_fleet_link"));
@@ -931,6 +934,7 @@ static int case_fleet_place(struct ms *m, const char *home)
         "{\"no_cache\":true," MS_PLACE_CANDIDATES "}",
         "{\"not_a_place_key\":true," MS_PLACE_CANDIDATES "}",
         "{}", "{\"candidates\":[]}", "{\"candidates\":{}}", "{\"required_arch\":8}",
+        "{\"candidates\":\"\"}", "{\"candidates\":null}",
         "{\"candidates\":[{}],\"candidates\":[{}]}",
         "{\"candidates\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}",
         "{\"candidates\":[{\"peer\":\"gpu\"}],\"require_gpu\":1}",
@@ -1002,6 +1006,31 @@ static int case_fleet_place(struct ms *m, const char *home)
     return failures;
 }
 #undef MS_PLACE_CANDIDATES
+
+static int case_fleet_place_roster(struct ms *m, const char *home)
+{
+    int failures = 0;
+    char jobdir[PATH_MAX + 32];
+    (void)snprintf(jobdir, sizeof jobdir, "%s/.local/state/z23/dev/devjob", home);
+    TEST_CASE("PCN placement reads an empty roster without creating a job") {
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(ms_tool(m, 2, "z23_fleet_place", "{\"candidates\":\"roster\"}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "\\\"candidates_source\\\":\\\"roster\\\""));
+        ASSERT(has(m, "\\\"candidate_count\\\":0") && has(m, "\\\"eligible_count\\\":0"));
+        ASSERT(has(m, "\\\"selected_peer\\\":null"));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(ms_tool(m, 2, "z23_fleet_place",
+                       "{\"candidates\":\"roster\",\"require_gpu\":true,\"min_vram_mb\":16384}"));
+        ASSERT(has(m, "\"isError\":true") && has(m, "NO_ELIGIBLE_PEER"));
+        ASSERT(has(m, "\\\"mutated\\\":false"));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+        ASSERT(ms_tool(m, 2, "z23_fleet_place", "{\"candidates\":\"bogus\"}"));
+        ASSERT(has(m, "\"isError\":true") && has(m, "INVALID_CANDIDATES"));
+        ASSERT(has(m, "\\\"mutated\\\":false"));
+        ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+    } TEST_END
+    return failures;
+}
 
 static int case_fleet_link(struct ms *m)
 {
@@ -2321,6 +2350,7 @@ static int case_session(const char *home, const char *checkout)
     failures += case_list(&m);
     failures += case_fleet_vitals(&m);
     failures += case_fleet_place(&m, home);
+    failures += case_fleet_place_roster(&m, home);
     failures += case_fleet_link(&m);
     failures += case_fleet_link_route(&m);
     failures += case_read_leaf(&m);
