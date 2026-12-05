@@ -972,7 +972,7 @@ struct generation {
     char root[PATH_MAX - 128];
     char map[PATH_MAX];
     char object[PATH_MAX], dep[PATH_MAX];
-    const char *argv[13];
+    const char *argv[16];
 };
 
 static bool write_text(const char *root, const char *leaf, const char *text)
@@ -997,7 +997,8 @@ static bool generation_make(struct generation *g, const char *root, const char *
     snprintf(g->object, sizeof(g->object), "%s/epoch/unit.o", g->root);
     snprintf(g->dep, sizeof(g->dep), "%s/epoch/unit.d", g->root);
     const char *argv[] = {compiler, "-std=c23", "-g", g->map, "-gno-record-gcc-switches",
-        "-MD", "-MP", "-MF", "epoch/unit.d", "-c", "unit.c", "-o", "epoch/unit.o"};
+        "-MD", "-MP", "-MF", "epoch/unit.d", "-c", "unit.c", "-o", "epoch/unit.o",
+        "-frandom-seed=unit.c", "-MT", "epoch/unit.o"};
     memcpy(g->argv, argv, sizeof(argv));
     return mkdir(g->root, 0700) == 0 && mkdir(epoch, 0700) == 0 &&
         write_text(g->root, "unit.c", source) && write_text(g->root, "unit.h", header);
@@ -1008,7 +1009,7 @@ static bool compile(const struct generation *g, const char *zcc,
 {
     struct zcl_action_root_result diagnostic;
     size_t argc = sizeof(g->argv) / sizeof(g->argv[0]);
-    if (!zcl_compile_observation_begin(g->root, g->argv, argc, "epoch/unit.d",
+    if (!zcl_compile_observation_begin(g->root, g->argv, argc, g->argv[8],
                                         observation, &diagnostic)) {
         fprintf(stderr, "warm TU observation: %s %s\n", diagnostic.miss, diagnostic.why);
         return false;
@@ -1016,14 +1017,15 @@ static bool compile(const struct generation *g, const char *zcc,
 
     /* Keep the observer's cache bypass. The wrapper forwards the real driver
      * command and its observed environment to a fresh compile. */
-    const char *command[ZCL_ACTION_ROOT_CHILD_ENV_MAX + 20] = {
+    const char *command[ZCL_ACTION_ROOT_CHILD_ENV_MAX + 22] = {
         "/usr/bin/env", "-i", "ZCC_KEEP_SYSTEM_DEPS=1", "ZCC_VERIFIED=1",
     };
     size_t n = 4;
     const char *const *env = zcl_compile_observation_env(*observation);
     for (size_t i = 0; env[i]; ++i) command[n++] = env[i];
     command[n++] = zcc;
-    for (size_t i = 0; i < argc; ++i) command[n++] = g->argv[i];
+    const char *const *argv = zcl_compile_observation_argv(*observation);
+    for (size_t i = 0; argv[i]; ++i) command[n++] = argv[i];
     command[n] = NULL;
     char log[4096] = {0};
     int rc = zcl_spawn_capture_merged_in_dir_observed(command, g->root, log, sizeof(log),
@@ -1031,6 +1033,82 @@ static bool compile(const struct generation *g, const char *zcc,
     if (zcl_compile_observation_finish(*observation, rc == 0, compiled)) return true;
     fprintf(stderr, "warm TU compile: %s %s\n%s\n", compiled->miss, compiled->why, log);
     return false;
+}
+
+static bool compile_root(const struct generation *g, const char *zcc, uint8_t root[32])
+{
+    struct zcl_compile_observation *observation = NULL;
+    struct zcl_action_root_result result = {0};
+    bool ok = compile(g, zcc, &observation, &result);
+    if (ok) memcpy(root, result.root, 32);
+    zcl_action_root_result_free(&result);
+    zcl_compile_observation_close(observation);
+    return ok;
+}
+
+static bool refuses_target(const struct generation *g, size_t argc)
+{
+    struct zcl_compile_observation *observation = NULL;
+    struct zcl_action_root_result result = {0};
+    bool begun = zcl_compile_observation_begin(g->root, g->argv, argc, g->argv[8],
+                                               &observation, &result);
+    bool refused = !begun && !observation && strcmp(result.miss, "argv_unrecognised") == 0;
+    zcl_action_root_result_free(&result);
+    zcl_compile_observation_close(observation);
+    return refused;
+}
+
+static bool refuses_wrong_dep_target(struct generation g, const char *zcc)
+{
+    struct zcl_compile_observation *observation = NULL;
+    struct zcl_action_root_result result = {0};
+    bool begun = zcl_compile_observation_begin(g.root, g.argv, 16, g.argv[8],
+                                               &observation, &result);
+    uint8_t unused_root[32];
+    g.argv[15] = "epoch/wrong.o";
+    bool refused = begun && compile_root(&g, zcc, unused_root) &&
+        !zcl_compile_observation_finish(observation, true, &result) &&
+        strcmp(result.miss, "depfile_target_mismatch") == 0;
+    if (!refused) fprintf(stderr, "wrong depfile target: %s %s\n", result.miss, result.why);
+    zcl_action_root_result_free(&result);
+    zcl_compile_observation_close(observation);
+    return refused;
+}
+
+static int test_staged_targets(struct generation a, struct generation b, const char *zcc)
+{
+    unsigned failures = 0;
+    uint8_t first[32], relocated[32], changed[32];
+    TEST("Clang-23 staged outputs bind the published -MT target and header closure") {
+        a.argv[8] = "epoch/staged-a.d";
+        a.argv[12] = "epoch/staged-a.o";
+        a.argv[15] = a.object;
+        b.argv[8] = "epoch/staged-b.d";
+        b.argv[12] = "epoch/staged-b.o";
+        b.argv[15] = b.object;
+        ASSERT(compile_root(&a, zcc, first));
+        ASSERT(compile_root(&b, zcc, relocated) && memcmp(first, relocated, 32) == 0);
+        b.argv[15] = "epoch/other.o";
+        ASSERT(compile_root(&b, zcc, changed) && memcmp(relocated, changed, 32) != 0);
+        b.argv[15] = b.object;
+        ASSERT(write_text(b.root, "unit.h", "#define VALUE 3\n"));
+        ASSERT(compile_root(&b, zcc, changed) && memcmp(relocated, changed, 32) != 0);
+        ASSERT(write_text(b.root, "unit.h", header));
+        b.argv[14] = "-MQ";
+        ASSERT(compile_root(&b, zcc, changed) && memcmp(relocated, changed, 32) != 0);
+        ASSERT(refuses_wrong_dep_target(b, zcc));
+        PASS();
+    }
+    TEST("compile observation refuses malformed -MT operands") {
+        ASSERT(refuses_target(&a, 15));
+        a.argv[15] = "";
+        ASSERT(refuses_target(&a, 16));
+        a.argv[15] = "epoch/unit.o: unit.c";
+        ASSERT(refuses_target(&a, 16));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
 }
 
 static bool clang_23(char compiler[PATH_MAX])
@@ -1189,6 +1267,7 @@ static int exercise(const char *root, const char *compiler, const char *zcc)
         ASSERT(epoch_publisher(&a, compiler, zcc));
         PASS();
     }
+    failures += (unsigned)test_staged_targets(a, b, zcc);
 _test_next:
     zcl_action_root_result_free(&compiled_a);
     zcl_action_root_result_free(&compiled_b);

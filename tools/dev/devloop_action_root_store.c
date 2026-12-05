@@ -2724,7 +2724,7 @@ struct zcl_compile_observation {
     char root[PATH_MAX], depfile[PATH_MAX], object[PATH_MAX], source[PATH_MAX];
     char output_root[PATH_MAX];
     const char *outputs[2];
-    const char *tokens[2];
+    const char *virtual_from[2], *tokens[2], *target;
     struct stat previous_dep;
     bool had_dep, finished, accepted;
     uint8_t identity[32];
@@ -2806,7 +2806,7 @@ static bool aco_collision(const char *a, const char *b)
 
 struct aco_arguments {
     bool compile, md, mp;
-    const char *object, *dep, *source;
+    const char *object, *dep, *source, *target;
 };
 
 static bool aco_source_argument(struct aco_arguments *parsed, const char *arg)
@@ -2826,6 +2826,19 @@ static bool aco_output_argument(struct zcl_compile_observation *o,
         return false;
     *slot = o->argv[*index];
     return true;
+}
+
+/* Admit one literal Make target. Escapes, multiple targets and rule
+ * metacharacters would require decoding before comparing the depfile. */
+static bool aco_target_argument(struct zcl_compile_observation *o,
+                               size_t *index, const char **slot)
+{
+    if (!aco_output_argument(o, index, slot))
+        return false;
+    const char *target = *slot;
+    return target[0] && target[0] != '-' &&
+        target[strspn(target, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                               "0123456789_./+-")] == '\0';
 }
 
 static bool aco_semantic_argument(struct zcl_compile_observation *o,
@@ -2860,6 +2873,8 @@ static bool aco_argument(struct zcl_compile_observation *o,
         return aco_output_argument(o, index, &parsed->object);
     if (strcmp(arg, "-MF") == 0)
         return aco_output_argument(o, index, &parsed->dep);
+    if (strcmp(arg, "-MT") == 0 || strcmp(arg, "-MQ") == 0)
+        return aco_target_argument(o, index, &parsed->target);
     return aco_semantic_argument(o, parsed, index);
 }
 
@@ -2880,6 +2895,7 @@ static bool aco_bind_paths(struct zcl_compile_observation *o,
         return false;
     o->outputs[0] = parsed->object;
     o->outputs[1] = parsed->dep;
+    o->target = parsed->target;
     return true;
 }
 
@@ -2934,11 +2950,18 @@ static void aco_request(struct zcl_compile_observation *o)
     r->argv = o->argv;
     r->argc = o->arguments.count;
     r->depfile = o->depfile;
-    o->tokens[0] = "@out/object";
-    o->tokens[1] = "@out/depfile";
-    r->virtual_from = o->outputs;
+    const char *const tokens[] = {"@out/object", "@out/depfile"};
+    r->virtual_from = o->virtual_from;
     r->virtual_to = o->tokens;
-    r->virtual_count = 2;
+    for (size_t i = 0; i < 2; i++) {
+        /* Virtual substitution applies to every argv occurrence. Preserve
+         * a literal target even when it also names an output. */
+        if (o->target && strcmp(o->outputs[i], o->target) == 0)
+            continue;
+        size_t slot = r->virtual_count++;
+        o->virtual_from[slot] = o->outputs[i];
+        o->tokens[slot] = tokens[i];
+    }
     for (size_t i = 0; i < o->hook.driver.count; i++) {
         o->hook.system_dirs[i] = o->hook.driver.dirs[i];
         o->hook.system_dirs_raw[i] = o->hook.driver.raw_dirs[i];
@@ -3080,6 +3103,31 @@ static bool aco_dep_fresh(const struct zcl_compile_observation *o)
 #endif
 }
 
+static bool aco_dep_target_matches(const struct zcl_compile_observation *o)
+{
+    if (!o->target)
+        return true;
+    FILE *file = fopen(o->depfile, "rb");
+    if (!file)
+        return false;
+    const char *target = o->target;
+    while (*target && fgetc(file) == (unsigned char)*target)
+        target++;
+    int separator = !*target && fgetc(file) == ':' ? fgetc(file) : EOF;
+    bool match = separator > 0 && strchr(" \t\r\n", separator) != NULL;
+    return fclose(file) == 0 && match;
+}
+
+static bool aco_dep_verified(const struct zcl_compile_observation *o,
+                             struct zcl_action_root_result *result)
+{
+    if (!aco_outputs_bound(o) || !aco_dep_fresh(o))
+        return aco_miss(result, "depfile_stale", "no fresh regular -MD depfile");
+    if (!aco_dep_target_matches(o))
+        return aco_miss(result, "depfile_target_mismatch", "depfile does not name explicit target");
+    return true;
+}
+
 bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
     bool compile_succeeded, struct zcl_action_root_result *result)
 {
@@ -3090,8 +3138,8 @@ bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
     o->finished = true;
     if (!compile_succeeded)
         return aco_miss(result, "closure_unobserved", "compile did not succeed");
-    if (!aco_outputs_bound(o) || !aco_dep_fresh(o))
-        return aco_miss(result, "depfile_stale", "no fresh regular -MD depfile");
+    if (!aco_dep_verified(o, result))
+        return false;
     struct ars_hook *current = zcl_calloc(1, sizeof(*current), "finish driver facts");
     if (!current)
         return aco_miss(result, "out_of_memory", "finish driver facts allocation failed");
