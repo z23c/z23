@@ -18,10 +18,19 @@
 
 #include "test/test_core.h"
 
+#include "command/native_command.h"
+#include "command/native_zcode_package_bundle.h"
 #include "config/command_catalog.h"
 #include "kernel/command_registry.h"
 #include "mcp/mcp_policy.h"
 #include "platform/time_compat.h"
+#include "plugin/plugin_dist.h"
+#include "plugin/plugin_pack.h"
+#include "sha3/sha3.h"
+#include "vcs/package_prepare.h"
+#include "vcs/package_release.h"
+#include "vcs/source_bundle.h"
+#include "vcs/vcs.h"
 
 #if !defined(_WIN32)
 #include <dirent.h>
@@ -866,6 +875,98 @@ static bool ma_file_is(const char *path, const char *text)
            memcmp(buf, text, n) == 0;
 }
 
+static bool ma_file_sha3(const char *path, uint8_t digest[SHA3_256_OUTPUT_SIZE])
+{
+    uint8_t buf[4096];
+    struct sha3_256_ctx ctx;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    sha3_256_init(&ctx);
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        sha3_256_write(&ctx, buf, n);
+    bool ok = !ferror(f);
+    ok = fclose(f) == 0 && ok;
+    if (ok)
+        sha3_256_finalize(&ctx, digest);
+    return ok;
+}
+
+static bool ma_release_wire(const struct vcs_package_prepared *prepared,
+                            uint8_t wire[VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES],
+                            size_t *wire_len)
+{
+    size_t body_len = prepared->release_body_len;
+    if (body_len > VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES -
+                        sizeof(prepared->release.signature))
+        return false;
+    memcpy(wire, prepared->release_body, body_len);
+    memcpy(wire + body_len, prepared->release.signature,
+           sizeof(prepared->release.signature));
+    *wire_len = body_len + sizeof(prepared->release.signature);
+    return true;
+}
+
+static bool ma_recipe_share(const struct ma *m, char output[PATH_MAX])
+{
+    static const char meta[] =
+        "{\"schema\":1,\"name\":\"fixture/inspect\",\"semver\":\"1.0.0\","
+        "\"language\":\"c23\",\"license\":\"Apache-2.0\","
+        "\"include_dir\":\"include\",\"source_dir\":\"src\","
+        "\"dependencies\":[],\"programs\":[\"app/main.c\"]}";
+    char src[PATH_MAX], key[PATH_MAX], path[PATH_MAX];
+    char publisher[PLUGIN_HEX_PUBLIC_KEY + 1], detail[256] = {0};
+    struct plugin_dist_published why;
+    struct vcs_package_prepared prepared;
+    struct vcs_package_prepare_options options = {
+        .dir = src, .publisher_sequence = 1, .reward_address = "",
+        .chain_id = "zclassic-main",
+    };
+    uint8_t tree[32], wire[VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES];
+    size_t wire_len = 0;
+    (void)snprintf(src, sizeof(src), "%s/inspect-source", m->root);
+    (void)snprintf(key, sizeof(key), "%s/inspect.key", m->root);
+    (void)snprintf(output, PATH_MAX, "%s/inspect.z23share", m->root);
+    bool ok = mkdir(src, 0700) == 0;
+    for (size_t i = 0; ok && i < 3; ++i) {
+        static const char *const dirs[] = {"include", "src", "app"};
+        (void)snprintf(path, sizeof(path), "%s/%s", src, dirs[i]);
+        ok = mkdir(path, 0700) == 0;
+    }
+    (void)snprintf(path, sizeof(path), "%s/LICENSE", src);
+    ok = ok && ma_write(path, "Apache License 2.0\n");
+    (void)snprintf(path, sizeof(path), "%s/zcode-package.json", src);
+    ok = ok && ma_write(path, meta);
+    (void)snprintf(path, sizeof(path), "%s/src/main.c", src);
+    ok = ok && ma_write(path, "int fixture_value(void) { return 1; }\n");
+    (void)snprintf(path, sizeof(path), "%s/app/main.c", src);
+    ok = ok && ma_write(path, "int main(void) { return 0; }\n") &&
+         plugin_keygen(key, publisher) == PLUGIN_OK &&
+         plugin_dist_release_key_sign(key, NULL, options.publisher_pubkey,
+                                      NULL, &why) == PLUGIN_DIST_OK;
+    vcs_package_prepared_init(&prepared);
+    ok = ok && vcs_package_prepare(&options, &prepared, detail, sizeof(detail)) ==
+                   VCS_PACKAGE_PREPARE_OK &&
+         plugin_dist_release_key_sign(key, prepared.signing_digest,
+             options.publisher_pubkey, prepared.release.signature, &why) == PLUGIN_DIST_OK;
+    ok = ok && ma_release_wire(&prepared, wire, &wire_len) &&
+         vcs_tree_capture_path(src, tree) == VCS_OK;
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.mcp_serve_apps.v1");
+    const struct zcl_package_bundle_wires wires = {
+        .release = wire, .release_len = wire_len,
+        .manifest = prepared.manifest_wire, .manifest_len = prepared.manifest_wire_len,
+        .recipe = prepared.recipe_wire, .recipe_len = prepared.recipe_wire_len,
+    };
+    if (ok)
+        ok = zcl_package_bundle_write(output, src, tree, &wires, &reply) &&
+             reply.status == ZCL_COMMAND_STATUS_PASSED;
+    zcl_command_reply_free(&reply);
+    vcs_package_prepared_free(&prepared);
+    return ok;
+}
+
 static bool ma_absent(const char *path)
 {
     struct stat st;
@@ -1004,6 +1105,26 @@ static int case_inspect_verify(struct ma *m)
     return failures;
 }
 
+static int case_inspect_metadata(struct ma *m)
+{
+    int failures = 0;
+    char share[PATH_MAX], args[PATH_MAX + 64];
+    uint8_t before[SHA3_256_OUTPUT_SIZE], after[SHA3_256_OUTPUT_SIZE];
+    TEST("apps_inspect reports recipe portability without changing the bundle") {
+        ASSERT(ma_recipe_share(m, share));
+        ASSERT(ma_file_sha3(share, before));
+        int n = snprintf(args, sizeof(args), "{\"file\":\"%s\"}", share);
+        ASSERT(n > 0 && (size_t)n < sizeof(args));
+        ASSERT(ma_tool(m, 312, "apps_inspect", args));
+        ASSERT(ma_has(m, "\"isError\":false"));
+        ASSERT(ma_has(m, "\\\"build_mode\\\":\\\"recipe\\\""));
+        ASSERT(ma_has(m, "\\\"cross_device_portable\\\":true"));
+        ASSERT(ma_file_sha3(share, after) && memcmp(before, after, sizeof(before)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int case_catalog_refusals(struct ma *m)
 {
     static const char *const bad[] = {
@@ -1123,6 +1244,7 @@ int test_mcp_serve_apps(void)
     failures += case_personalize_generic_refusal(&m);
     failures += case_inspect_refusals(&m);
     failures += case_inspect_verify(&m);
+    failures += case_inspect_metadata(&m);
     failures += case_catalog_refusals(&m);
     failures += case_catalog_list(&m);
 _test_next:;

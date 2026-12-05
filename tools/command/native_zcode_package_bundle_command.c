@@ -332,6 +332,7 @@ static struct zpb_receive *zpb_new(const struct zcl_command_request *request,
 static void zpb_describe(struct zpb_receive *s, const char *stage)
 {
     struct json_value *d = &s->reply->data;
+    const char *mode = zpb_build_mode(s);
     (void)json_push_kv_str(d, "stage", stage);
     (void)json_push_kv_str(d, "name", s->share.release.name);
     (void)json_push_kv_str(d, "semver", s->share.release.semver);
@@ -346,7 +347,8 @@ static void zpb_describe(struct zpb_receive *s, const char *stage)
                                    s->share.release.parent_root);
     (void)json_push_kv_int(d, "files", (int64_t)s->share.report.file_count);
     (void)json_push_kv_int(d, "bytes", (int64_t)s->share.report.total_bytes);
-    (void)json_push_kv_str(d, "build_mode", zpb_build_mode(s));
+    (void)json_push_kv_str(d, "build_mode", mode);
+    (void)json_push_kv_bool(d, "cross_device_portable", strcmp(mode, "recipe") == 0);
     (void)json_push_kv_bool(d, "verified", true);
     (void)json_push_kv_bool(d, "executed", false);
 }

@@ -127,6 +127,14 @@ static const char *zpb_get(const struct zpb_leaf *l, const char *key)
     return s ? s : "";
 }
 
+static bool zpb_build_metadata(const struct zpb_leaf *l, const char *mode)
+{
+    const struct json_value *portable = json_get(&l->out.data, "cross_device_portable");
+    return strcmp(zpb_get(l, "build_mode"), mode) == 0 && portable &&
+           portable->type == JSON_BOOL &&
+           json_get_bool(portable) == (strcmp(mode, "recipe") == 0);
+}
+
 /* Plan, then repeat with the returned plan_id and confirm:true. */
 static bool zpb_plan_confirm(const char *path, struct zpb_leaf *l)
 {
@@ -622,6 +630,7 @@ static int zpb_bob_receives(const struct zpb_world *w)
         zpb_open(&l);
         (void)json_push_kv_str(&l.in, "file", w->share_file);
         ASSERT(zpb_pass("zcode.package.bundle.verify", &l));
+        ASSERT(zpb_build_metadata(&l, "makefile"));
         ASSERT(strcmp(zpb_get(&l, "publisher_fingerprint"), w->fingerprint) ==
                0);
         ASSERT(strcmp(zpb_get(&l, "package_root"), w->shared_package) == 0);
@@ -635,6 +644,7 @@ static int zpb_bob_receives(const struct zpb_world *w)
         char plan[65];
         zpb_receive_input(&l, w->share_file, w->bob_datadir, w->bob_copy);
         ASSERT(zpb_pass("zcode.package.bundle.receive", &l));
+        ASSERT(zpb_build_metadata(&l, "makefile"));
         ASSERT(strcmp(zpb_get(&l, "publisher_fingerprint"), w->fingerprint) ==
                0);
         ASSERT(strstr(zpb_get(&l, "next"), "trust_publisher") != NULL);
@@ -986,6 +996,62 @@ static bool zpb_invalid_write_inputs(void)
     return ok;
 }
 
+static bool zpb_form_source(const struct zpb_world *w, bool makefile)
+{
+    static const char recipe_meta[] =
+        "{\n  \"schema\": 1,\n  \"name\": \"alice/skycombat\",\n"
+        "  \"semver\": \"0.2.0\",\n  \"language\": \"c23\",\n"
+        "  \"license\": \"Apache-2.0\",\n  \"include_dir\": \"include\",\n"
+        "  \"source_dir\": \"src\",\n  \"dependencies\": [],\n"
+        "  \"programs\": [\"app/main.c\"]\n}\n";
+    char path[800];
+    (void)snprintf(path, sizeof(path), "%s/app", w->alice_copy);
+    bool ok = zpb_as(w->alice_home) && (makefile || mkdir(path, 0700) == 0);
+    (void)snprintf(path, sizeof(path), "%s/app/main.c", w->alice_copy);
+    ok = ok && zpb_put_file(path, "int main(void) { return 0; }\n");
+    (void)snprintf(path, sizeof(path), "%s/zcode-package.json", w->alice_copy);
+    ok = ok && zpb_put_file(path, recipe_meta);
+    (void)snprintf(path, sizeof(path), "%s/Makefile", w->alice_copy);
+    return ok && (makefile ? zpb_put_file(path, "all:\n\t@:\n") : remove(path) == 0);
+}
+
+static bool zpb_signed_form(const struct zpb_world *w, const char *name,
+                            bool makefile, int day)
+{
+    char output[800];
+    struct zpb_leaf l;
+    (void)snprintf(output, sizeof(output), "%s/alice/%s.z23share", w->root, name);
+    bool ok = zpb_form_source(w, makefile);
+    zpb_open(&l);
+    ok = ok && json_push_kv_str(&l.in, "dir", w->alice_copy) &&
+         zpb_plan_confirm("zcode.package.version.save", &l);
+    zpb_close(&l);
+    zpb_open(&l);
+    ok = ok && json_push_kv_str(&l.in, "dir", w->alice_copy) &&
+         json_push_kv_str(&l.in, "datadir", w->alice_datadir) &&
+         json_push_kv_str(&l.in, "output", output) &&
+         json_push_kv_int(&l.in, "day", day) &&
+         zpb_plan_confirm("zcode.package.bundle.sign", &l);
+    zpb_close(&l);
+    zpb_open(&l);
+    ok = ok && json_push_kv_str(&l.in, "file", output) &&
+         zpb_pass("zcode.package.bundle.verify", &l) &&
+         zpb_build_metadata(&l, makefile ? "makefile" : "recipe");
+    zpb_close(&l);
+    return ok;
+}
+
+static int zpb_build_form_modes(const struct zpb_world *w)
+{
+    int failures = 0;
+    TEST("bundle verify reports recipe as portable and makefile as not portable") {
+        ASSERT(zpb_signed_form(w, "recipe", false, ZPB_DAY + 14));
+        ASSERT(zpb_signed_form(w, "makefile", true, ZPB_DAY + 21));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_zcode_package_bundle(void)
 {
     int failures = 0;
@@ -1006,6 +1072,7 @@ int test_zcode_package_bundle(void)
         failures += zpb_zip_guidance(&w);
         failures += zpb_flipped_refused(&w);
         failures += zpb_selected_bundle(&w);
+        failures += zpb_build_form_modes(&w);
     }
     if (w.saved_home[0])
         (void)setenv("HOME", w.saved_home, 1);
