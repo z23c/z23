@@ -4507,6 +4507,7 @@ struct epoch_artifacts {
     char object[PATH_MAX];
     char note[PATH_MAX];
     char note_option[PATH_MAX + 32u];
+    bool keep_system_deps;
 };
 
 static int epoch_fail(const char *message)
@@ -5063,9 +5064,31 @@ static int epoch_compiler_start(int argc, char **argv)
            strcmp(self_digest, wrapper_digest) == 0 ? 13 : 12;
 }
 
+static bool epoch_option_has_operand(const char *arg)
+{
+    bool separate = false;
+    (void)dir_opt_len(arg, &separate);
+    return separate || pp_flag_takes_value(arg) || strcmp(arg, "-o") == 0 ||
+           strcmp(arg, "-include") == 0 || strcmp(arg, "-imacros") == 0;
+}
+
+static bool epoch_keep_system_deps(int argc, char **argv, int compiler_start)
+{
+    const char *keep = getenv("ZCC_KEEP_SYSTEM_DEPS");
+    if (keep && strcmp(keep, "1") == 0)
+        return true;
+    for (int i = compiler_start + 1; i < argc; i++) {
+        if (strcmp(argv[i], "-MD") == 0)
+            return true;
+        if (epoch_option_has_operand(argv[i]))
+            i++;
+    }
+    return false;
+}
+
 static char **epoch_compiler_argv(int argc, char **argv, const char *output,
                                   const char *source,
-                                  const struct epoch_artifacts *artifacts,
+                                  struct epoch_artifacts *artifacts,
                                   bool coverage,
                                   int *compiler_argc)
 {
@@ -5076,10 +5099,20 @@ static char **epoch_compiler_argv(int argc, char **argv, const char *output,
     if (!cc)
         return NULL;
     cc[0] = (char *)"zcc:epoch-compiler";
-    for (int i = 0; i < input_argc; i++)
-        cc[i + 1] = argv[i + input_start];
-    int next = input_argc + 1;
-    const char *extra[] = { "-MMD", "-MP", "-MF", artifacts->depfile,
+    artifacts->keep_system_deps = epoch_keep_system_deps(argc, argv, input_start);
+    int next = 1;
+    cc[next++] = argv[input_start];
+    for (int i = input_start + 1; i < argc; i++) {
+        /* Clang prefers -MMD whenever both switches are present. */
+        if (artifacts->keep_system_deps && strcmp(argv[i], "-MMD") == 0)
+            continue;
+        cc[next++] = argv[i];
+        if (epoch_option_has_operand(argv[i]) && i + 1 < argc)
+            cc[next++] = argv[++i];
+    }
+    /* Both cache keys hash this flag. Keep the default argv identical. */
+    const char *extra[] = { artifacts->keep_system_deps ? "-MD" : "-MMD",
+                            "-MP", "-MF", artifacts->depfile,
                             "-MT", output, "-c", "-o", artifacts->object };
     for (size_t i = 0; i < sizeof extra / sizeof extra[0]; i++)
         cc[next++] = (char *)extra[i];
@@ -5500,6 +5533,8 @@ static const char *admitted_serve(int argc, char **argv, const char *mode,
         return "";
     if (strcmp(mode, "dep") != 0)
         return "coverage_mode";
+    if (artifacts->keep_system_deps)
+        return "system_deps_required";
     if (dir_path[0] != '/' || !admitted_target(output))
         return "target_invalid";
     struct admitted_bytes a = { 0 };
