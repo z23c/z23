@@ -533,6 +533,42 @@ static int test_fleet_board_agents_kind(void)
     return failures;
 }
 
+/* A volunteer handoff is posted once by hand: it must outlive a day. */
+static int test_fleet_board_default_ttl(void)
+{
+    int failures = 0;
+    TEST("fleet board: a public contrib need defaults to the 30-day ttl") {
+        struct fleet_board_post post;
+        fb_test_compose(&post, FLEET_BOARD_KIND_NEED, "volunteer",
+                        "card: example", 100, 60);
+        post.scope = FLEET_BOARD_SCOPE_PUBLIC;
+        (void)snprintf(post.room, sizeof(post.room), "%s",
+                       FLEET_BOARD_ROOM_CONTRIB);
+        ASSERT_EQ(fleet_board_default_ttl(&post),
+                  (uint32_t)FLEET_BOARD_TTL_MAX);
+        /* Each of the three conditions is needed. */
+        post.kind = FLEET_BOARD_KIND_NOTE;
+        ASSERT_EQ(fleet_board_default_ttl(&post),
+                  (uint32_t)FLEET_BOARD_TTL_DEFAULT);
+        post.kind = FLEET_BOARD_KIND_NEED;
+        post.scope = FLEET_BOARD_SCOPE_FLEET;
+        ASSERT_EQ(fleet_board_default_ttl(&post),
+                  (uint32_t)FLEET_BOARD_TTL_DEFAULT);
+        post.scope = FLEET_BOARD_SCOPE_PUBLIC;
+        (void)snprintf(post.room, sizeof(post.room), "%s",
+                       FLEET_BOARD_ROOM_DEFAULT);
+        ASSERT_EQ(fleet_board_default_ttl(&post),
+                  (uint32_t)FLEET_BOARD_TTL_DEFAULT);
+        post.room[0] = 0;
+        ASSERT_EQ(fleet_board_default_ttl(&post),
+                  (uint32_t)FLEET_BOARD_TTL_DEFAULT);
+        ASSERT_EQ(fleet_board_default_ttl(NULL),
+                  (uint32_t)FLEET_BOARD_TTL_DEFAULT);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_fleet_board_kind_ceiling_refuses_unknown(void)
 {
     int failures = 0;
@@ -20520,6 +20556,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_store();
     failures += test_fleet_board_chain_interrupted();
     failures += test_fleet_board_agents_kind();
+    failures += test_fleet_board_default_ttl();
     failures += test_fleet_board_kind_ceiling_refuses_unknown();
     failures += test_fleet_board_transaction_busy();
     failures += test_fleet_board_busy_append_names_contention();

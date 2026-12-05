@@ -197,6 +197,15 @@ const char *fleet_board_room_name(const struct fleet_board_post *post)
     return post->room;
 }
 
+uint32_t fleet_board_default_ttl(const struct fleet_board_post *post)
+{
+    if (post && post->kind == FLEET_BOARD_KIND_NEED &&
+        post->scope == FLEET_BOARD_SCOPE_PUBLIC &&
+        strcmp(post->room, FLEET_BOARD_ROOM_CONTRIB) == 0)
+        return (uint32_t)FLEET_BOARD_TTL_MAX;
+    return (uint32_t)FLEET_BOARD_TTL_DEFAULT;
+}
+
 /* Printable-ASCII plus tab and newline. Board text is read by people and by
  * line-oriented scripts, so a control byte or a raw NUL inside the signed
  * bytes is a refusal rather than something a renderer has to survive. */

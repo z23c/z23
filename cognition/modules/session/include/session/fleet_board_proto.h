@@ -60,7 +60,8 @@ enum {
      * rows) is what a publisher walls into: at this default a box may
      * publish as often as every 87 seconds forever and never reach it,
      * where a week-long default walled a five-minute publisher in three and
-     * a half days. A post worth keeping longer says so. */
+     * a half days. A post worth keeping longer says so; the one exception
+     * is fleet_board_default_ttl(). */
     FLEET_BOARD_TTL_DEFAULT = 86400,    /* 1 day */
     /* Clock skew a peer is allowed: a post dated further ahead is refused. */
     FLEET_BOARD_FUTURE_SKEW_MAX = 300,
@@ -105,6 +106,8 @@ enum fleet_board_scope {
 /* The room the per-minute vitals posts live in; a bare board listing leaves it
  * out so it cannot crowd out everything else. Name it to read it. */
 #define FLEET_BOARD_ROOM_VITALS "vitals"
+/* The public room where a volunteer hands a change to maintainers. */
+#define FLEET_BOARD_ROOM_CONTRIB "contrib"
 
 /* One decoded post. Text fields are NUL-terminated; `text_len` is the exact
  * signed byte count and never counts the terminator. */
@@ -198,6 +201,12 @@ bool fleet_board_room_valid(const char *room);
 /* The room a post reads as: its signed room, or FLEET_BOARD_ROOM_DEFAULT for
  * a legacy post that predates rooms. Never NULL. */
 const char *fleet_board_room_name(const struct fleet_board_post *post);
+
+/* The ttl a post gets when its poster names none. A public `need` in room
+ * `contrib` is a volunteer handoff posted once by hand and read when a
+ * maintainer gets to it, so it gets FLEET_BOARD_TTL_MAX; every other post
+ * gets FLEET_BOARD_TTL_DEFAULT. Reads kind, scope and room only. */
+uint32_t fleet_board_default_ttl(const struct fleet_board_post *post);
 
 /* The largest signed text this kind may carry. */
 uint32_t fleet_board_text_max(uint8_t kind);

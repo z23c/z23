@@ -139,7 +139,7 @@ static bool fb_compose_time(const struct json_value *in,
                             struct json_value *result, int64_t now,
                             struct fleet_board_post *post)
 {
-    int64_t ttl = fb_int(in, "ttl", FLEET_BOARD_TTL_DEFAULT);
+    int64_t ttl = fb_int(in, "ttl", (int64_t)fleet_board_default_ttl(post));
     if (ttl <= 0 || ttl > FLEET_BOARD_TTL_MAX) {
         fb_error(result, "BAD_TTL", "ttl must be 1..2592000 seconds");
         return false;
