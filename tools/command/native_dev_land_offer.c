@@ -113,9 +113,9 @@
 #include "command/native_dev_land_precheck.h"
 #include "command/native_dev_land_remote_shared.h"
 #include "command/native_devagent.h"
+#include "command/native_fleet_contrib.h"
 
 #include "base/hex.h"
-#include "base/safe_alloc.h"
 #include "json/json.h"
 #include "platform/path_compat.h"
 #include "platform/os_proc.h"
@@ -357,6 +357,39 @@ static void dlr_offer_ok(const struct dlr_offer *o,
     (void)json_push_kv_str(&reply->data, "verdict", "ok");
 }
 
+static bool dlr_offer_grant_fields(const struct zcl_contrib_grant *grant,
+                                   struct json_value *data)
+{
+    return json_push_kv_str(data, "license_grant", "verified") &&
+           json_push_kv_str(data, "license_grant_sha256", grant->grant_sha256) &&
+           json_push_kv_str(data, "contributor_name", grant->name) &&
+           json_push_kv_str(data, "contributor_email", grant->email) &&
+           json_push_kv_str(data, "contributor_pubkey", grant->pubkey) &&
+           json_push_kv_str(data, "license", "Apache-2.0") &&
+           json_push_kv_str(data, "dco_version", "1.1") &&
+           json_push_kv_bool(data, "irrevocable", true);
+}
+
+static bool dlr_offer_grant(const struct dlr_offer *o, struct zcl_command_reply *reply)
+{
+    char path[DLR_PATH + 16] = "";
+    struct zcl_contrib_grant grant;
+    const char *why = "GRANT_BAD_PATH";
+    if ((size_t)snprintf(path, sizeof(path), "%s.grant.json", o->r.bundle) < sizeof(path))
+        why = zcl_contrib_grant_read(path, &grant, NULL, NULL);
+    if (!why) {
+        if (dlr_offer_grant_fields(&grant, &reply->data))
+            return true;
+        why = "cannot report verified grant";
+    } else if (strcmp(why, "GRANT_NOT_FOUND") == 0) {
+        if (json_push_kv_str(&reply->data, "license_grant", "missing"))
+            return true;
+        why = "cannot report missing grant";
+    }
+    dlr_offer_fail(o->leaf, reply, "OFFER_BAD_LICENSE_GRANT", "grant", why, path);
+    return false;
+}
+
 /* The bundle path, then the bundle checks against the manifest in o. */
 static bool dlr_offer_run(struct dlr_offer *o, const char *bundle,
                           struct zcl_command_reply *reply)
@@ -390,7 +423,11 @@ static struct dlr_offer *dlr_offer_checked(const struct zcl_command_request *req
                        "input.bundle or input.offer missing");
         return NULL;
     }
-    o = zcl_calloc(1, sizeof(*o), "dev_land_remote.offer");
+    o = zcl_reply_alloc(reply, sizeof(*o), "dev_land_remote.offer");
+    if (!o) {
+        dlr_offer_fail(leaf, reply, "OFFER_NO_MEMORY", "input", "cannot allocate offer state", "memory");
+        return NULL;
+    }
     o->leaf = leaf;
     if (structured) {
         ok = json_write(inline_offer, NULL, 0) < DLR_OFFER_MAX &&
@@ -403,10 +440,8 @@ static struct dlr_offer *dlr_offer_checked(const struct zcl_command_request *req
         ok = dlr_offer_read(offer, o, reply);
     }
     ok = ok && dlr_offer_root(req, o, reply);
-    if (!ok || !dlr_offer_run(o, bundle, reply)) {
-        free(o);
+    if (!ok || !dlr_offer_run(o, bundle, reply))
         return NULL;
-    }
     return o;
 }
 
@@ -416,14 +451,18 @@ bool zcl_dlr_check_offer_at(const char *root, const char *bundle,
                             const char *offer, const char *leaf,
                             struct zcl_command_reply *reply)
 {
-    struct dlr_offer *o = zcl_calloc(1, sizeof(*o), "dev_land_remote.offer");
-    bool ok = snprintf(o->r.root, sizeof(o->r.root), "%s", root) <
-              (int)sizeof(o->r.root);
+    struct dlr_offer *o = zcl_reply_alloc(reply, sizeof(*o), "dev_land_remote.offer");
+    if (!o) {
+        dlr_offer_fail(leaf, reply, "OFFER_NO_MEMORY", "input", "cannot allocate offer state", "memory");
+        return false;
+    }
+    if ((size_t)snprintf(o->r.root, sizeof(o->r.root), "%s", root) >= sizeof(o->r.root)) {
+        dlr_offer_fail(leaf, reply, "OFFER_BAD_REPO", "repo", "checkout path exceeds its bound", root);
+        return false;
+    }
     o->leaf = leaf;
-    ok = ok && dlr_offer_read(offer, o, reply) &&
-         dlr_offer_run(o, bundle, reply);
-    free(o);
-    return ok;
+    return dlr_offer_read(offer, o, reply) &&
+           dlr_offer_run(o, bundle, reply) && dlr_offer_grant(o, reply);
 }
 
 /* Read-only: nothing is queued, fetched or written, and no worktree is
@@ -432,9 +471,8 @@ static void dlr_check_offer(const struct zcl_command_request *req,
                             struct zcl_command_reply *reply)
 {
     struct dlr_offer *o = dlr_offer_checked(req, reply, DLR_CHECK_LEAF);
-    if (o)
+    if (o && dlr_offer_grant(o, reply))
         dlr_offer_ok(o, reply);
-    free(o);
 }
 
 /* ── offer receipts ────────────────────────────────────────────────────── */
@@ -665,7 +703,6 @@ static void dlr_attest_offer(const struct zcl_command_request *req,
                         out);
     else
         dlr_attest_write(o, out, DLR_RECEIPT_CHECKS, reply);
-    free(o);
 }
 
 static void dlr_verify_fail(struct zcl_command_reply *reply, const char *code,
@@ -773,13 +810,14 @@ static bool dlr_receipt_matches_path(const struct dlr_receipt *t,
                                      const char *offer,
                                      struct zcl_command_reply *reply)
 {
-    struct dlr_offer *o = zcl_calloc(1, sizeof(*o), "dev_land_remote.offer");
-    bool ok;
+    struct dlr_offer *o = zcl_reply_alloc(reply, sizeof(*o), "dev_land_remote.offer");
+    if (!o) {
+        dlr_verify_fail(reply, "OFFER_NO_MEMORY", "cannot allocate offer state", "memory");
+        return false;
+    }
     o->leaf = DLR_VERIFY_LEAF;
-    ok = dlr_offer_read(offer, o, reply) &&
-         dlr_receipt_matches(t, o, offer, reply);
-    free(o);
-    return ok;
+    return dlr_offer_read(offer, o, reply) &&
+           dlr_receipt_matches(t, o, offer, reply);
 }
 
 /* Read-only: parses, rebuilds the signed message and verifies it. */
@@ -1450,15 +1488,17 @@ static void dlr_reverify_offer(const struct zcl_command_request *req,
                         "receipt_out already exists; it is never replaced",
                         out);
     } else {
-        rv = zcl_calloc(1, sizeof(*rv), "dev_land_remote.reverify");
+        rv = zcl_reply_alloc(reply, sizeof(*rv), "dev_land_remote.reverify");
+        if (!rv) {
+            dlr_attest_fail(DLR_REVERIFY_LEAF, reply, "REVERIFY_SETUP", "cannot allocate reverify state", "memory");
+            return;
+        }
         rv->o = o;
         rv->check = check;
         rv->timeout_s = secs;
         dlr_rv_run(rv, out, reply);
         dlr_rv_cleanup(rv);
-        free(rv);
     }
-    free(o);
 }
 
 bool zcl_dlr_offer_dispatch(const char *path,

@@ -224,23 +224,27 @@ static bool grant_path_valid(const char *path)
     return true;
 }
 
-static const char *grant_read(const char *path, struct zcl_contrib_grant *grant)
+const char *zcl_contrib_grant_read(const char *path, struct zcl_contrib_grant *grant,
+                                  char *raw, size_t *len)
 {
+    char scratch[ZCL_CONTRIB_GRANT_JSON_MAX];
+    if (!raw) raw = scratch;
     struct platform_positioned_file file;
     platform_positioned_file_init(&file);
     if (!platform_positioned_file_open(&file, path))
         return platform_private_path_absent(path) ? "GRANT_NOT_FOUND" : "GRANT_BAD_JSON";
-    char raw[ZCL_CONTRIB_GRANT_JSON_MAX];
     struct platform_positioned_file_snapshot before, after;
     bool complete = platform_positioned_file_snapshot(&file, &before) &&
-                    before.size > 0 && before.size <= sizeof(raw) &&
+                    before.size > 0 && before.size <= ZCL_CONTRIB_GRANT_JSON_MAX &&
                     platform_positioned_file_read(&file, raw, (size_t)before.size, 0)
                         == (int64_t)before.size &&
                     platform_positioned_file_snapshot(&file, &after) &&
                     platform_positioned_file_snapshot_equal(&before, &after);
     platform_positioned_file_close(&file);
-    return complete ? zcl_contrib_grant_verify_json(raw, (size_t)before.size, grant)
-                    : "GRANT_BAD_JSON";
+    if (!complete) return "GRANT_BAD_JSON";
+    const char *why = zcl_contrib_grant_verify_json(raw, (size_t)before.size, grant);
+    if (!why && len) *len = (size_t)before.size;
+    return why;
 }
 
 static bool grant_receipt_fields(struct json_value *data,
@@ -519,7 +523,7 @@ static void grant_read_reply(const struct zcl_command_request *request,
         return;
     }
     struct zcl_contrib_grant grant = {0};
-    const char *why = file ? grant_read(file, &grant) : "GRANT_NOT_FOUND";
+    const char *why = file ? zcl_contrib_grant_read(file, &grant, NULL, NULL) : "GRANT_NOT_FOUND";
     struct json_value *data = &reply->data;
     if (status && why && strcmp(why, "GRANT_NOT_FOUND") == 0) {
         (void)json_push_kv_bool(data, "agreed", false);

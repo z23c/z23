@@ -13,6 +13,7 @@
 #include "command/native_command.h"
 #include "command/native_dev_land_precheck.h"
 #include "command/native_dev_land_remote_shared.h"
+#include "command/native_fleet_contrib.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -1342,18 +1343,60 @@ _test_next:;
     return failures;
 }
 
+static const char *const dlt_grant_state_keys[] = {
+    "XDG_STATE_HOME",
+#ifdef _WIN32
+    "LOCALAPPDATA",
+    "ZCL_STATE_ROOT",
+#endif
+};
+
+struct dlt_grant_state {
+    struct fixture_env saved[sizeof(dlt_grant_state_keys) / sizeof(dlt_grant_state_keys[0])];
+    bool rig_started;
+};
+
+static bool dlt_grant_rig(struct dlt_rig *r, const char *tag, struct dlt_grant_state *state)
+{
+    for (size_t i = 0; i < sizeof(state->saved) / sizeof(state->saved[0]); ++i)
+        if (!fixture_env_save(&state->saved[i], dlt_grant_state_keys[i]))
+            return false;
+    state->rig_started = true;
+    if (!dlt_rig(r, tag))
+        return false;
+    /* Windows resolves the known folder unless ZCL_STATE_ROOT overrides it. */
+    for (size_t i = 0; i < sizeof(state->saved) / sizeof(state->saved[0]); ++i)
+        if (setenv(dlt_grant_state_keys[i], r->state, 1) != 0)
+            return false;
+    return true;
+}
+
+static int dlt_grant_done(const struct dlt_rig *r, struct dlt_grant_state *state)
+{
+    int failures = 0;
+    if (state->rig_started && r->cwd[0])
+        dlt_done(r);
+    for (size_t i = 0; i < sizeof(state->saved) / sizeof(state->saved[0]); ++i)
+        if (!fixture_env_restore(&state->saved[i])) {
+            printf("restoring %s FAILED\n", dlt_grant_state_keys[i]);
+            ++failures;
+        }
+    return failures;
+}
+
 static int dlt_offer_cases(void)
 {
     int failures = 0;
     struct dlt_rig r;
+    struct dlt_grant_state state = {0};
     struct dlt_call c;
     char tip[64], b[900], o[900], bad[900], mo[900], bsha[ZSHA256_HEX_LEN];
     char text[1024];
     struct json_value doc;
-    if (!dlt_rig(&r, "offer") || !dlt_commit(r.sender, "a.txt", "a\n") ||
+    if (!dlt_grant_rig(&r, "offer", &state) || !dlt_commit(r.sender, "a.txt", "a\n") ||
         DLT_GIT(tip, sizeof(tip), r.sender, "rev-parse", "HEAD") != 0) {
         printf("rig setup FAILED\n");
-        return 1;
+        return 1 + dlt_grant_done(&r, &state);
     }
     tip[strcspn(tip, "\n")] = '\0';
     (void)snprintf(b, sizeof(b), "%s/o.bundle", r.base);
@@ -1364,6 +1407,10 @@ static int dlt_offer_cases(void)
          "it as data.offer") {
         dlt_send_x(&c, &r, tip, b, false);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "missing");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_hint")),
+                      "Run z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true "
+                      "to attach an Apache-2.0 + DCO grant");
         ASSERT(strcmp(json_get_str(json_get(&c.reply.data, "offer")), o) == 0);
         (void)snprintf(bsha, sizeof(bsha), "%s",
                        json_get_str(json_get(&c.reply.data, "bundle_sha256")));
@@ -1383,6 +1430,7 @@ static int dlt_offer_cases(void)
     TEST("land.check_offer: a sent bundle and its manifest check ok") {
         dlt_check(&c, r.queue, b, o, NULL);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "missing");
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "verdict")), "ok");
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "commit")), tip);
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "base")),
@@ -1467,8 +1515,178 @@ static int dlt_offer_cases(void)
     }
 
 _test_next:;
-    dlt_done(&r);
+    return failures + dlt_grant_done(&r, &state);
+}
+
+static bool dlt_grant_under_state(const struct dlt_rig *r, const char *path)
+{
+    size_t n = strlen(r->state);
+    return n > 0 && strncmp(path, r->state, n) == 0 && path[n] == '/';
+}
+
+static bool dlt_agree(const struct dlt_rig *r, char path[DLR_PATH], struct zcl_contrib_grant *grant)
+{
+    char root[DLR_PATH];
+    if (!platform_state_root(root, sizeof(root)) ||
+        !dlt_grant_under_state(r, root) ||
+        !zcl_contrib_grant_default_path(path, DLR_PATH) ||
+        !dlt_grant_under_state(r, path)) {
+        printf("grant receipt path outside fixture state or unavailable FAILED\n");
+        return false;
+    }
+    struct dlt_call c;
+    dlt_begin(&c, "fleet.contrib.agree");
+    bool ok = c.request.spec &&
+              json_push_kv_str(&c.input, "name", "Pat Contributor") &&
+              json_push_kv_str(&c.input, "email", "pat@example.test") &&
+              json_push_kv_bool(&c.input, "accept_apache_2_0", true);
+    if (ok) {
+        c.request.spec->handler(&c.request, &c.reply);
+        ok = c.reply.status == ZCL_COMMAND_STATUS_PASSED;
+    }
+    dlt_end(&c);
+    return ok && !zcl_contrib_grant_read(path, grant, NULL, NULL);
+}
+
+static int dlt_grant_send_cases(const struct dlt_rig *r, const char *tip, const char *bundle,
+                               const char *sidecar, const struct zcl_contrib_grant *grant)
+{
+    int failures = 0;
+    struct dlt_call c;
+    struct stat st;
+    char collision[900], collision_sidecar[920], text[16];
+    (void)snprintf(collision, sizeof(collision), "%s/collision.bundle", r->base);
+    (void)snprintf(collision_sidecar, sizeof(collision_sidecar), "%s.grant.json", collision);
+    TEST("land.send attaches a verified private Apache-2.0 grant without clobbering") {
+        dlt_send_x(&c, r, tip, bundle, false);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "verified");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_file")), sidecar);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_sha256")), grant->grant_sha256);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "contributor_name")), grant->name);
+        dlt_end(&c);
+        ASSERT(stat(sidecar, &st) == 0 && (st.st_mode & 0777) == 0600);
+        ASSERT(dlt_write(collision_sidecar, "retain me", 0600));
+        dlt_send_x(&c, r, tip, collision, false);
+        ASSERT(dlt_refused(&c, "SEND_GRANT_EXISTS"));
+        dlt_end(&c);
+        ASSERT(access(collision, F_OK) != 0);
+        ASSERT(dlt_slurp(collision_sidecar, text, sizeof(text)));
+        ASSERT_STR_EQ(text, "retain me");
+        PASS();
+    }
+_test_next:;
     return failures;
+}
+
+static bool dlt_grant_check_at(const struct dlt_rig *r, const char *bundle,
+                               const char *offer, bool verified)
+{
+    struct dlt_call c;
+    dlt_begin(&c, "dev.land.check_offer");
+    bool ok = zcl_dlr_check_offer_at(r->queue, bundle, offer, "dev.land.check_offer", &c.reply);
+    bool matches = verified ?
+        ok && strcmp(json_get_str(json_get(&c.reply.data, "license_grant")), "verified") == 0 :
+        !ok && dlt_refused(&c, "OFFER_BAD_LICENSE_GRANT") &&
+        strcmp(c.reply.error.message, "GRANT_BAD_SIGNATURE") == 0;
+    dlt_end(&c);
+    return matches;
+}
+
+static int dlt_grant_check_cases(const struct dlt_rig *r, const char *bundle, const char *offer,
+                                const char *sidecar, const struct zcl_contrib_grant *grant)
+{
+    int failures = 0;
+    struct dlt_call c;
+    char raw[ZCL_CONTRIB_GRANT_JSON_MAX + 1];
+    TEST("land.check_offer verifies a grant offline and refuses a one-byte signature change") {
+        dlt_check(&c, r->queue, bundle, offer, NULL);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "verified");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_sha256")), grant->grant_sha256);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "contributor_name")), grant->name);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "contributor_email")), grant->email);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "contributor_pubkey")), grant->pubkey);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license")), "Apache-2.0");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "dco_version")), "1.1");
+        ASSERT(json_get_bool(json_get(&c.reply.data, "irrevocable")));
+        dlt_end(&c);
+        ASSERT(dlt_grant_check_at(r, bundle, offer, true));
+        ASSERT(dlt_slurp(sidecar, raw, sizeof(raw)));
+        char *sig = strstr(raw, "\"sig\"");
+        ASSERT(sig && (sig = strchr(sig + sizeof("\"sig\"") - 1, '"')));
+        ++sig;
+        *sig = *sig == '0' ? '1' : '0';
+        ASSERT(dlt_write(sidecar, raw, 0600));
+        dlt_check(&c, r->queue, bundle, offer, NULL);
+        ASSERT(dlt_refused(&c, "OFFER_BAD_LICENSE_GRANT"));
+        ASSERT_STR_EQ(c.reply.error.message, "GRANT_BAD_SIGNATURE");
+        dlt_end(&c);
+        ASSERT(dlt_grant_check_at(r, bundle, offer, false));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlt_corrupt_local_grant(const struct dlt_rig *r, const char *tip, const char *local)
+{
+    int failures = 0;
+    struct dlt_call c;
+    char bundle[900], offer[920], sidecar[920];
+    (void)snprintf(bundle, sizeof(bundle), "%s/corrupt.bundle", r->base);
+    (void)snprintf(offer, sizeof(offer), "%s.offer.json", bundle);
+    (void)snprintf(sidecar, sizeof(sidecar), "%s.grant.json", bundle);
+    TEST("land.send refuses a corrupt local grant before creating any outputs") {
+        ASSERT(dlt_grant_under_state(r, local));
+        ASSERT(dlt_write(local, "{", 0600));
+        dlt_send_x(&c, r, tip, bundle, false);
+        ASSERT(dlt_refused(&c, "SEND_BAD_LICENSE_GRANT"));
+        ASSERT_STR_EQ(c.reply.error.message, "GRANT_BAD_JSON");
+        dlt_end(&c);
+        ASSERT(access(bundle, F_OK) != 0);
+        ASSERT(access(offer, F_OK) != 0);
+        ASSERT(access(sidecar, F_OK) != 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlt_grant_cases(void)
+{
+    struct dlt_rig r;
+    struct dlt_grant_state state = {0};
+    struct zcl_contrib_grant grant;
+    char tip[64], bundle[900], offer[920], sidecar[920], local[DLR_PATH];
+    if (!dlt_grant_rig(&r, "grant", &state)) {
+        printf("grant rig setup FAILED\n");
+        return 1 + dlt_grant_done(&r, &state);
+    }
+    int failures = 1;
+    if (dlt_commit(r.sender, "grant.txt", "grant\n") &&
+        DLT_GIT(tip, sizeof(tip), r.sender, "rev-parse", "HEAD") == 0 &&
+        dlt_agree(&r, local, &grant)) {
+        tip[strcspn(tip, "\n")] = '\0';
+        (void)snprintf(bundle, sizeof(bundle), "%s/with-grant.bundle", r.base);
+        (void)snprintf(offer, sizeof(offer), "%s.offer.json", bundle);
+        (void)snprintf(sidecar, sizeof(sidecar), "%s.grant.json", bundle);
+        failures = dlt_grant_send_cases(&r, tip, bundle, sidecar, &grant);
+        if (!failures) {
+            char original[ZCL_CONTRIB_GRANT_JSON_MAX + 1];
+            char attached[ZCL_CONTRIB_GRANT_JSON_MAX + 1];
+            if (dlt_slurp(local, original, sizeof(original)) &&
+                dlt_slurp(sidecar, attached, sizeof(attached)) &&
+                strcmp(original, attached) == 0 && unlink(local) == 0) {
+                failures = dlt_grant_check_cases(&r, bundle, offer, sidecar, &grant);
+                failures += dlt_corrupt_local_grant(&r, tip, local);
+            } else {
+                printf("grant sidecar copy or offline fixture setup FAILED\n");
+                failures = 1;
+            }
+        }
+    }
+    return failures + dlt_grant_done(&r, &state);
 }
 
 /* A prerequisite whose header line is longer than the reader's 511-byte
@@ -2695,7 +2913,7 @@ int test_dev_land_remote(void);
 int test_dev_land_remote(void)
 {
     int failures = dlt_forecast_unknown_case() + dlt_receive_cases() + dlt_send_cases() + dlt_send_offer_cases() + dlt_relay_cases() + dlt_single_cases() +
-                   dlt_stack_offer_case() + dlt_offer_cases() + dlt_prereq_cases() +
+                   dlt_stack_offer_case() + dlt_offer_cases() + dlt_grant_cases() + dlt_prereq_cases() +
                    dlt_receipt_cases() +
                    dlt_reverify_cases() + dlq_remote_cases();
     if (failures == 0)

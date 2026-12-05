@@ -33,6 +33,12 @@ struct zcl_contrib_grant {
 const char *zcl_contrib_grant_verify_json(const char *raw, size_t len,
                                          struct zcl_contrib_grant *out);
 
+/* Read and verify one file snapshot. On success, optional len receives the
+ * length of the verified bytes in raw (capacity ZCL_CONTRIB_GRANT_JSON_MAX).
+ * raw may be NULL when only the decoded grant is needed. */
+const char *zcl_contrib_grant_read(const char *path, struct zcl_contrib_grant *out,
+                                  char *raw, size_t *len);
+
 /* Resolve the default receipt path without creating any directory. */
 bool zcl_contrib_grant_default_path(char *out, size_t cap);
 

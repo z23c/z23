@@ -5,15 +5,16 @@
 #include "command/native_dev_land_precheck.h"
 #include "command/native_dev_land_remote_shared.h"
 #include "command/native_devagent.h"
+#include "command/native_fleet_contrib.h"
 
 #include "base/hex.h"
 #include "base/log_macros.h"
-#include "base/safe_alloc.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "platform/path_compat.h"
 #include "platform/private_directory.h"
+#include "platform/private_file.h"
 #include "platform/state_root.h"
 #include "platform/temp_directory.h"
 #include "util/spawn.h"
@@ -924,8 +925,6 @@ static bool dlr_output_fields(const struct dlr_send *s, struct json_value *data)
 static void dlr_send_out(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     char ready[256], next[2 * DLR_PATH + 512];
-    if (!dlr_stage_out(s, reply))
-        return;
     struct stat st;
     long long size = stat(s->bundle, &st) == 0 ? (long long)st.st_size : 0;
     if (!DLR_FITS(ready, "READY %s %s bundle_sha256=%s", s->lane, s->sha, s->bsha) ||
@@ -937,6 +936,76 @@ static void dlr_send_out(struct dlr_send *s, struct zcl_command_reply *reply)
         !dlr_output_fields(s, &reply->data) || !json_push_kv_str(&reply->data, "ready", ready) ||
         !json_push_kv_str(&reply->data, "next_action", next))
         dlr_send_fail(reply, "SEND_RELAY_FAILED", "bundle", "cannot report retained bundle", s->out);
+}
+
+struct dlr_send_grant {
+    struct zcl_contrib_grant grant;
+    char path[DLR_PATH + 16];
+    char raw[ZCL_CONTRIB_GRANT_JSON_MAX];
+    size_t len;
+};
+
+static bool dlr_send_grant_read(const char *out, struct dlr_send_grant *sidecar,
+                                struct zcl_command_reply *reply)
+{
+    char local[DLR_PATH];
+    if (!DLR_FITS(sidecar->path, "%s.grant.json", out))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "grant", "grant path exceeds its bound", out);
+    if (zcl_dlr_exists(sidecar->path))
+        return dlr_send_fail(reply, "SEND_GRANT_EXISTS", "grant", "grant sidecar already exists", sidecar->path);
+    if (!zcl_contrib_grant_default_path(local, sizeof(local)))
+        return true;
+    const char *why = zcl_contrib_grant_read(local, &sidecar->grant, sidecar->raw, &sidecar->len);
+    return !why || strcmp(why, "GRANT_NOT_FOUND") == 0 ||
+           dlr_send_fail(reply, "SEND_BAD_LICENSE_GRANT", "grant", why, local);
+}
+
+static bool dlr_send_grant_publish(const struct dlr_send *s, const struct dlr_send_grant *sidecar,
+                                   struct zcl_command_reply *reply)
+{
+    struct platform_private_file file;
+    char staged[PLATFORM_TEMP_PATH_MAX + 16];
+    bool exists = false;
+    platform_private_file_init(&file);
+    if (!DLR_FITS(staged, "%s/grant.json", s->tmpdir) || !platform_private_file_create(staged, &file))
+        return dlr_send_fail(reply, "SEND_GRANT_FAILED", "grant", "cannot stage grant", sidecar->path);
+    bool ok = platform_private_file_write_at(&file, sidecar->raw, sidecar->len, 0) &&
+              platform_private_file_publish_no_clobber(&file, staged, sidecar->path, &exists) && !exists;
+    if (!ok)
+        (void)platform_private_file_retire(&file, staged);
+    platform_private_file_close(&file);
+    return ok || dlr_send_fail(reply, exists ? "SEND_GRANT_EXISTS" : "SEND_GRANT_FAILED",
+                               "grant", "cannot place grant sidecar exclusively", sidecar->path);
+}
+
+static bool dlr_send_grant_fields(const struct dlr_send_grant *sidecar, struct json_value *data)
+{
+    if (!sidecar->len)
+        return json_push_kv_str(data, "license_grant", "missing") &&
+               json_push_kv_str(data, "license_grant_hint",
+                                "Run z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true "
+                                "to attach an Apache-2.0 + DCO grant");
+    return json_push_kv_str(data, "license_grant", "verified") &&
+           json_push_kv_str(data, "license_grant_file", sidecar->path) &&
+           json_push_kv_str(data, "license_grant_sha256", sidecar->grant.grant_sha256) &&
+           json_push_kv_str(data, "contributor_name", sidecar->grant.name);
+}
+
+static void dlr_send_out_with_grant(struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    struct dlr_send_grant sidecar = {0};
+    if (!dlr_send_grant_read(s->out, &sidecar, reply) || !dlr_stage_out(s, reply))
+        return;
+    if (sidecar.len && !dlr_send_grant_publish(s, &sidecar, reply)) {
+        bool removed_offer = remove(s->offer) == 0;
+        bool removed_bundle = remove(s->out) == 0;
+        if (!removed_offer || !removed_bundle)
+            dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot roll back bundle and offer", s->out);
+        return;
+    }
+    dlr_send_out(s, reply);
+    if (!reply->error.code[0] && !dlr_send_grant_fields(&sidecar, &reply->data))
+        dlr_send_fail(reply, "SEND_GRANT_FAILED", "grant", "cannot report grant status", sidecar.path);
 }
 
 bool zcl_dlr_bundle_out_free(const char *out, struct zcl_command_reply *reply)
@@ -958,7 +1027,7 @@ bool zcl_dlr_bundle_pair(const char *root, const char *commit, const char *base,
     const char *out, const char *lane,
                          struct zcl_command_reply *reply)
 {
-    struct dlr_send *s = zcl_calloc(1, sizeof(*s), "dev_land_remote.pair");
+    struct dlr_send *s = zcl_reply_alloc(reply, sizeof(*s), "dev_land_remote.pair");
     bool ok = false;
     if (!s)
         return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot allocate the bundle", "memory");
@@ -973,12 +1042,12 @@ bool zcl_dlr_bundle_pair(const char *root, const char *commit, const char *base,
         s->lane = lane;
         s->out = out;
         if (dlr_send_out_free(s, reply)) {
-            dlr_send_out(s, reply);
+            if (dlr_stage_out(s, reply))
+                dlr_send_out(s, reply);
             dlr_send_cleanup(s, reply);
             ok = reply->error.code[0] == '\0';
         }
     }
-    free(s);
     return ok;
 }
 
@@ -1460,7 +1529,7 @@ static void dlr_send(const struct zcl_command_request *req, struct zcl_command_r
         if (s->offer_mode)
             dlr_send_offer_mode(s, reply);
         else if (s->out)
-            dlr_send_out(s, reply);
+            dlr_send_out_with_grant(s, reply);
         else if (dlr_send_bundle(s, reply) && dlr_send_copy(s, reply))
             dlr_send_receive(s, reply);
     }
