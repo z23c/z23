@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(_WIN32)
 #define DPOI_STATE_ENV "ZCL_STATE_ROOT"
@@ -421,7 +422,23 @@ static int test_dpoi_query(void)
     TEST_CASE("dev_proof_obs_index: box-level query over empty, full and conflicting indexes") {
         ASSERT(dpoi_isolate("query"));
         char why[128] = {0};
-        struct zcl_dev_observation_query_report report = {0};
+        struct zcl_dev_observation_query_report report;
+        struct zcl_dev_observation_query_report blank = {0};
+
+        /* A bad path still clears a caller-supplied report. */
+        memset(&report, 0xa5, sizeof(report));
+        ASSERT(!zcl_dev_observation_index_query(NULL, NULL, &report,
+                                               why, sizeof(why)));
+        ASSERT_STR_EQ(why, ZCL_DEV_OBSERVATION_INDEX_WHY_ARGUMENTS);
+        ASSERT(memcmp(&report, &blank, sizeof(report)) == 0);
+        memset(&report, 0xa5, sizeof(report));
+        why[0] = 0;
+        ASSERT(!zcl_dev_observation_index_query("", NULL, &report,
+                                               why, sizeof(why)));
+        ASSERT_STR_EQ(why, ZCL_DEV_OBSERVATION_INDEX_WHY_ARGUMENTS);
+        ASSERT(memcmp(&report, &blank, sizeof(report)) == 0);
+        ASSERT(!zcl_dev_observation_index_query(index_path, NULL, NULL,
+                                               why, sizeof(why)));
 
         /* An absent index is an honest empty answer. */
         ASSERT(zcl_dev_observation_index_query(index_path, NULL, &report,
@@ -531,6 +548,240 @@ static int test_dpoi_query(void)
     return failures;
 }
 
+static bool dpoi_load_refuses(const char *path, char *why, size_t why_len)
+{
+    struct zcl_dev_observation_leaf *leaves = NULL;
+    size_t count = 0;
+    bool present = false;
+    bool refused = !zcl_dev_observation_index_load(path, &leaves, &count,
+                                                   &present, why, why_len) &&
+                   strcmp(why, ZCL_DEV_OBSERVATION_INDEX_WHY_INVALID) == 0 &&
+                   leaves == NULL && !present && count == 0;
+    zcl_dev_observation_release(leaves);
+    return refused;
+}
+
+static bool dpoi_write_bytes(const char *path, const void *bytes, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fwrite(bytes, 1, n, f) == n;
+    if (f && fclose(f) != 0) ok = false;
+    return ok;
+}
+
+static bool dpoi_prefix_is(const char *path, const char *text, size_t n)
+{
+    char buf[8];
+    FILE *f = NULL;
+    size_t got = 0;
+    bool ok = false;
+    if (n > sizeof(buf)) return false;
+    f = fopen(path, "rb");
+    if (!f) return false;
+    got = fread(buf, 1, n, f);
+    ok = got == n && memcmp(buf, text, n) == 0;
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+static int test_dpoi_unsafe_index(void)
+{
+    int failures = 0;
+    char root[4096], store[4096], index_path[4096];
+    char link_path[4096], dir_path[4096];
+    char short_path[4096], trail_path[4096];
+    test_make_tmpdir(root, sizeof(root), "dev_proof_obs_index", "unsafe");
+    if (!dpoi_isolate("unsafe")) return 1;
+    (void)snprintf(store, sizeof(store), "%s/store", root);
+    (void)snprintf(index_path, sizeof(index_path), "%s/index", root);
+    (void)snprintf(link_path, sizeof(link_path), "%s/index.link", root);
+    (void)snprintf(dir_path, sizeof(dir_path), "%s/index.dir", root);
+    (void)snprintf(short_path, sizeof(short_path), "%s/index.short", root);
+    (void)snprintf(trail_path, sizeof(trail_path), "%s/index.trail", root);
+    uint8_t emitted[3][32];
+    TEST_CASE("dev_proof_obs_index: symlink, non-regular and truncated indexes refuse") {
+        char why[128] = {0};
+        uint8_t header[ZCL_DEV_OBSERVATION_INDEX_WIRE_BYTES + 1] = {0};
+        struct zcl_dev_observation_leaf *leaves = NULL;
+        size_t count = 0;
+        bool present = false;
+        char stale_path[4096];
+        int stale_n = snprintf(stale_path, sizeof(stale_path),
+                               "%s.tmp.%ld.0", index_path, (long)getpid());
+        ASSERT(dpoi_store3(store, emitted));
+        ASSERT(stale_n > 0);
+        ASSERT((size_t)stale_n < sizeof(stale_path));
+        ASSERT(dpoi_write_bytes(stale_path, "stale", 5));
+        ASSERT(zcl_dev_observation_index_merge(index_path, store,
+                                               why, sizeof(why)));
+        ASSERT(why[0] == '\0');
+        /* The crashed attempt-0 name is left in place; a later n wins. */
+        ASSERT(dpoi_prefix_is(stale_path, "stale", 5));
+
+        /* A symlink to a valid index is not a regular file. */
+        ASSERT(symlink(index_path, link_path) == 0);
+        ASSERT(dpoi_load_refuses(link_path, why, sizeof(why)));
+        why[0] = 0;
+        ASSERT(!zcl_dev_observation_index_merge(link_path, store,
+                                                why, sizeof(why)));
+        ASSERT_STR_EQ(why, ZCL_DEV_OBSERVATION_INDEX_WHY_INVALID);
+        ASSERT(zcl_dev_observation_index_load(index_path, &leaves, &count,
+                                              &present, why, sizeof(why)));
+        ASSERT(present && count == 3);
+        zcl_dev_observation_release(leaves);
+        leaves = NULL;
+
+        ASSERT(platform_directory_ensure(dir_path, 0700));
+        ASSERT(dpoi_load_refuses(dir_path, why, sizeof(why)));
+
+        memcpy(header, "Z23OIDX", 7);
+        ASSERT(dpoi_write_bytes(short_path, header, 7));
+        ASSERT(dpoi_load_refuses(short_path, why, sizeof(why)));
+        zcl_write_u32_le(header + 8, 1);
+        zcl_write_u32_le(header + 12, 0);
+        header[ZCL_DEV_OBSERVATION_INDEX_WIRE_BYTES] = 0x5a;
+        ASSERT(dpoi_write_bytes(trail_path, header,
+                                ZCL_DEV_OBSERVATION_INDEX_WIRE_BYTES + 1));
+        ASSERT(dpoi_load_refuses(trail_path, why, sizeof(why)));
+    }
+    TEST_END
+    dpoi_restore();
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
+static bool dpoi_fill_objects(const struct zcl_dev_observation_leaf *leaves,
+    size_t count, struct zcl_dev_observation_object *objects,
+    uint8_t (*wires)[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES], char *why, size_t why_len)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (!zcl_dev_verdict_leaf_serialize(&leaves[i].leaf, wires[i],
+                                            why, why_len))
+            return false;
+        memcpy(objects[i].root, leaves[i].root, ZCL_DEV_PROOF_ROOT_BYTES);
+        objects[i].wire = wires[i];
+        objects[i].wire_len = ZCL_DEV_VERDICT_LEAF_WIRE_BYTES;
+    }
+    return true;
+}
+
+static int test_dpoi_lookup_bitflip(void)
+{
+    int failures = 0;
+    char root[4096], store[4096], index_path[4096];
+    test_make_tmpdir(root, sizeof(root), "dev_proof_obs_index", "bit");
+    if (!dpoi_isolate("bit")) return 1;
+    (void)snprintf(store, sizeof(store), "%s/store", root);
+    (void)snprintf(index_path, sizeof(index_path), "%s/index", root);
+    uint8_t emitted[3][32];
+    TEST_CASE("dev_proof_obs_index: one-bit root, pubkey and key mismatches refuse") {
+        char why[128] = {0};
+        struct zcl_dev_observation_leaf *leaves = NULL;
+        size_t count = 0;
+        bool present = false;
+        size_t beta = 0;
+        bool found_beta = false;
+        uint8_t own[ZCL_DEV_PROOF_PUBKEY_BYTES];
+        bool have_key = false;
+        const char *signer_why = NULL;
+        struct zcl_dev_observation_object objects[3];
+        struct zcl_dev_observation_object one;
+        struct zcl_dev_observation_object dup[2];
+        uint8_t wires[3][ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
+        struct zcl_dev_observation_domain domain = {0};
+        struct zcl_dev_observation_query query = {0};
+        struct zcl_dev_observation_result_detail detail = {0};
+        ASSERT(dpoi_store3(store, emitted));
+        ASSERT(zcl_dev_observation_index_merge(index_path, store,
+                                               why, sizeof(why)));
+        ASSERT(zcl_dev_observation_index_load(index_path, &leaves, &count,
+                                              &present, why, sizeof(why)));
+        ASSERT(present && count == 3);
+        ASSERT(dpoi_fill_objects(leaves, count, objects, wires,
+                                 why, sizeof(why)));
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(leaves[i].leaf.group, "test_obs_index_beta") == 0) {
+                beta = i;
+                found_beta = true;
+            }
+        }
+        ASSERT(found_beta);
+        ASSERT(zcl_dev_proof_signer_public(own, &have_key, &signer_why) &&
+               have_key);
+        memcpy(domain.producer_pubkey, own, sizeof(own));
+        memset(domain.domain_root, 0x5c, sizeof(domain.domain_root));
+        dpoi_key(query.key, 2);
+        query.group = "test_obs_index_beta";
+        query.now_unix = (uint64_t)platform_time_wall_unix();
+        query.max_age_seconds = 3600;
+        query.max_future_seconds = 600;
+        query.required_independent_domains = 1;
+
+        dup[0] = objects[beta];
+        dup[1] = objects[beta];
+        zcl_dev_observation_lookup(&query, dup, 2, true, &domain, 1, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE);
+        ASSERT(detail.pass_count == 1u);
+        ASSERT(detail.duplicate_roots == 1u);
+        ASSERT(detail.pass_root_indices[0] == 0u);
+
+        one = objects[beta];
+        one.root[31] ^= 0x01;
+        memset(&detail, 0, sizeof(detail));
+        zcl_dev_observation_lookup(&query, &one, 1, true, &domain, 1, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_UNAVAILABLE);
+        ASSERT(detail.pass_count == 0u);
+        ASSERT(detail.fail_count == 0u);
+
+        /* A counted leaf followed by a corrupt wire must not leak counts. */
+        uint8_t corrupt_wire[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
+        struct zcl_dev_observation_object seq[3];
+        struct zcl_dev_observation_result_detail zero_detail = {0};
+        seq[0] = objects[0];
+        seq[1] = objects[beta];
+        seq[2] = objects[beta];
+        memcpy(corrupt_wire, wires[beta], sizeof(corrupt_wire));
+        corrupt_wire[sizeof(corrupt_wire) - 1] ^= 0xff;
+        seq[2].wire = corrupt_wire;
+        memset(&detail, 0xa5, sizeof(detail));
+        zcl_dev_observation_lookup(&query, seq, 3, true, &domain, 1, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_UNAVAILABLE);
+        ASSERT(memcmp(&detail, &zero_detail, sizeof(detail)) == 0);
+
+        domain.producer_pubkey[31] ^= 0x01;
+        memset(&detail, 0, sizeof(detail));
+        zcl_dev_observation_lookup(&query, objects, count, true, &domain, 1,
+                                   &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_MISS);
+        ASSERT(detail.invalid_count == 1u);
+        ASSERT(detail.pass_count == 0u);
+        ASSERT(detail.fail_count == 0u);
+        domain.producer_pubkey[31] ^= 0x01;
+
+        query.key[31] ^= 0x01;
+        memset(&detail, 0, sizeof(detail));
+        zcl_dev_observation_lookup(&query, objects, count, true, &domain, 1,
+                                   &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_MISS);
+        ASSERT(detail.pass_count == 0u);
+        ASSERT(detail.fail_count == 0u);
+        ASSERT(detail.invalid_count == 0u);
+        query.key[31] ^= 0x01;
+
+        memset(&detail, 0, sizeof(detail));
+        zcl_dev_observation_lookup(&query, objects, count, true, &domain, 1,
+                                   &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE);
+        ASSERT(detail.pass_count == 1u);
+        ASSERT(detail.duplicate_roots == 0u);
+        zcl_dev_observation_release(leaves);
+    }
+    TEST_END
+    dpoi_restore();
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 int test_dev_proof_observation_index(void)
 {
     int failures = 0;
@@ -539,5 +790,7 @@ int test_dev_proof_observation_index(void)
     failures += test_dpoi_refusals();
     failures += test_dpoi_lookup_parity();
     failures += test_dpoi_query();
+    failures += test_dpoi_unsafe_index();
+    failures += test_dpoi_lookup_bitflip();
     return failures;
 }

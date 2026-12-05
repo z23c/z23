@@ -12,6 +12,22 @@
 
 #define OBS_LOG "dev.proof.observation"
 
+static_assert(ZCL_DEV_PROOF_ROOT_BYTES == 32u, "observation root width");
+static_assert(ZCL_DEV_PROOF_PUBKEY_BYTES == ZCL_DEV_PROOF_ROOT_BYTES,
+              "observation pubkey width");
+static_assert(ZCL_DEV_VERDICT_LEAF_KEY_BYTES == ZCL_DEV_PROOF_ROOT_BYTES,
+              "observation key width");
+static_assert(ZCL_DEV_OBSERVATION_MAX_DOMAINS <= 16u, "domain bitset width");
+
+/* Equality of 32-byte roots, keys, and producer pubkeys. */
+static bool obs_eq32(const uint8_t *a, const uint8_t *b)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < ZCL_DEV_PROOF_ROOT_BYTES; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
+}
+
 static bool nonzero(const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES])
 {
     uint8_t any = 0;
@@ -28,20 +44,27 @@ static bool valid_query(const struct zcl_dev_observation_query *query,
            query->required_independent_domains <= domain_count;
 }
 
+static bool domain_pair_ok(const struct zcl_dev_observation_domain *domains,
+                           size_t i)
+{
+    for (size_t j = 0; j < i; j++) {
+        bool same_pub = obs_eq32(domains[i].producer_pubkey,
+                                 domains[j].producer_pubkey);
+        bool same_root = obs_eq32(domains[i].domain_root,
+                                  domains[j].domain_root);
+        if (same_pub && !same_root) return false;
+    }
+    return true;
+}
+
 static bool valid_domains(const struct zcl_dev_observation_domain *domains,
                           size_t domain_count)
 {
+    if (domain_count > ZCL_DEV_OBSERVATION_MAX_DOMAINS) return false;
     for (size_t i = 0; i < domain_count; i++) {
         if (!nonzero(domains[i].domain_root) ||
             !nonzero(domains[i].producer_pubkey)) return false;
-        for (size_t j = 0; j < i; j++) {
-            if (memcmp(domains[i].producer_pubkey,
-                       domains[j].producer_pubkey,
-                       ZCL_DEV_PROOF_PUBKEY_BYTES) == 0 &&
-                memcmp(domains[i].domain_root, domains[j].domain_root,
-                       ZCL_DEV_PROOF_ROOT_BYTES) != 0)
-                return false;
-        }
+        if (!domain_pair_ok(domains, i)) return false;
     }
     return true;
 }
@@ -71,11 +94,18 @@ static bool fresh(const struct zcl_dev_observation_query *query,
 static int domain_index(const struct zcl_dev_observation_domain *domains,
                         size_t count, const uint8_t pubkey[32])
 {
+    if (count > ZCL_DEV_OBSERVATION_MAX_DOMAINS) return -1;
     for (size_t i = 0; i < count; i++) {
-        if (memcmp(domains[i].producer_pubkey, pubkey, 32) == 0)
+        if (obs_eq32(domains[i].producer_pubkey, pubkey))
             return (int)i;
     }
     return -1;
+}
+
+static uint16_t domain_bit(size_t domain)
+{
+    if (domain >= ZCL_DEV_OBSERVATION_MAX_DOMAINS) return 0;
+    return (uint16_t)(1u << (unsigned)domain);
 }
 
 static uint32_t unique_domains(uint16_t indices,
@@ -83,12 +113,15 @@ static uint32_t unique_domains(uint16_t indices,
                                size_t count)
 {
     uint32_t unique = 0;
-    for (size_t i = 0; i < count; i++) {
-        if ((indices & (uint16_t)(1u << i)) == 0) continue;
+    size_t n = count;
+    if (n > ZCL_DEV_OBSERVATION_MAX_DOMAINS)
+        n = ZCL_DEV_OBSERVATION_MAX_DOMAINS;
+    for (size_t i = 0; i < n; i++) {
+        if ((indices & domain_bit(i)) == 0) continue;
         bool prior = false;
         for (size_t j = 0; j < i; j++) {
-            if ((indices & (uint16_t)(1u << j)) != 0 &&
-                memcmp(domains[i].domain_root, domains[j].domain_root, 32) == 0)
+            if ((indices & domain_bit(j)) != 0 &&
+                obs_eq32(domains[i].domain_root, domains[j].domain_root))
                 prior = true;
         }
         if (!prior) unique++;
@@ -109,7 +142,7 @@ static bool decode_object(const struct zcl_dev_observation_object *object,
     if (!zcl_dev_verdict_leaf_parse(object->wire, object->wire_len,
                                     leaf, why, sizeof(why)) ||
         !zcl_dev_verdict_leaf_root(leaf, derived, why, sizeof(why)) ||
-        memcmp(derived, object->root, 32) != 0) {
+        !obs_eq32(derived, object->root)) {
         LOG_ERROR(OBS_LOG, "local observation object %zu root or wire invalid",
                   index);
         return false;
@@ -117,47 +150,65 @@ static bool decode_object(const struct zcl_dev_observation_object *object,
     return true;
 }
 
-static bool seen_root(uint8_t seen[ZCL_DEV_OBSERVATION_MAX_ROOTS][32],
-                      size_t *seen_count, const uint8_t root[32])
+/* 1 = already seen, 0 = recorded, -1 = the seen table is full. */
+static int seen_root(uint8_t seen[ZCL_DEV_OBSERVATION_MAX_ROOTS][32],
+                     size_t *seen_count, const uint8_t root[32])
 {
-    for (size_t j = 0; j < *seen_count; j++) {
-        if (memcmp(seen[j], root, 32) == 0) return true;
+    size_t n = *seen_count;
+    if (n > ZCL_DEV_OBSERVATION_MAX_ROOTS) return -1;
+    for (size_t j = 0; j < n; j++) {
+        if (obs_eq32(seen[j], root)) return 1;
     }
-    memcpy(seen[(*seen_count)++], root, 32);
-    return false;
+    if (n == ZCL_DEV_OBSERVATION_MAX_ROOTS) return -1;
+    memcpy(seen[n], root, ZCL_DEV_PROOF_ROOT_BYTES);
+    *seen_count = n + 1;
+    return 0;
 }
 
-static void account_object(
+static bool slot_fits(size_t index, int domain, size_t domain_count,
+                      const struct zcl_dev_observation_result_detail *out)
+{
+    return index < ZCL_DEV_OBSERVATION_MAX_ROOTS &&
+           domain >= 0 &&
+           (unsigned)domain < ZCL_DEV_OBSERVATION_MAX_DOMAINS &&
+           (size_t)domain < domain_count &&
+           out->pass_count < ZCL_DEV_OBSERVATION_MAX_ROOTS &&
+           out->fail_count < ZCL_DEV_OBSERVATION_MAX_ROOTS;
+}
+
+static bool account_object(
     const struct zcl_dev_observation_query *query,
     const struct zcl_dev_verdict_leaf_v1 *leaf,
     const struct zcl_dev_observation_domain *domains, size_t domain_count,
     size_t index, uint16_t *pass_domains, uint16_t *fail_domains,
     struct zcl_dev_observation_result_detail *out)
 {
-    if (memcmp(leaf->key, query->key, sizeof(leaf->key)) != 0 ||
-        strcmp(leaf->group, query->group) != 0) return;
+    if (!obs_eq32(leaf->key, query->key) ||
+        strcmp(leaf->group, query->group) != 0) return true;
     char why[96];
     if (!zcl_dev_verdict_leaf_verify(leaf, query->key, query->group,
                                      why, sizeof(why))) {
         out->invalid_count++;
-        return;
+        return true;
     }
     int domain = domain_index(domains, domain_count, leaf->producer_pubkey);
     if (domain < 0) {
         out->invalid_count++;
-        return;
+        return true;
     }
     if (!fresh(query, leaf->observed_unix)) {
         out->stale_count++;
-        return;
+        return true;
     }
+    if (!slot_fits(index, domain, domain_count, out)) return false;
     if (leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS) {
         out->pass_root_indices[out->pass_count++] = (uint16_t)index;
-        *pass_domains |= (uint16_t)(1u << domain);
+        *pass_domains |= domain_bit((size_t)domain);
     } else {
         out->fail_root_indices[out->fail_count++] = (uint16_t)index;
-        *fail_domains |= (uint16_t)(1u << domain);
+        *fail_domains |= domain_bit((size_t)domain);
     }
+    return true;
 }
 
 static void finish_lookup(const struct zcl_dev_observation_query *query,
@@ -184,6 +235,13 @@ static void finish_lookup(const struct zcl_dev_observation_query *query,
                                    ZCL_DEV_OBSERVATION_FAIL_EVIDENCE;
 }
 
+/* Refusal is only the unavailable result. Drop any partial counters. */
+static void obs_refuse(struct zcl_dev_observation_result_detail *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->result = ZCL_DEV_OBSERVATION_UNAVAILABLE;
+}
+
 void zcl_dev_observation_lookup(
     const struct zcl_dev_observation_query *query,
     const struct zcl_dev_observation_object *objects, size_t object_count,
@@ -195,8 +253,7 @@ void zcl_dev_observation_lookup(
         LOG_ERROR(OBS_LOG, "null observation result");
         return;
     }
-    memset(out, 0, sizeof(*out));
-    out->result = ZCL_DEV_OBSERVATION_UNAVAILABLE;
+    obs_refuse(out);
     if (!complete || !valid_inputs(query, objects, object_count,
                                    domains, domain_count)) {
         LOG_ERROR(OBS_LOG, "incomplete or invalid local observation index");
@@ -207,13 +264,29 @@ void zcl_dev_observation_lookup(
     uint16_t pass_domains = 0, fail_domains = 0;
     for (size_t i = 0; i < object_count; i++) {
         struct zcl_dev_verdict_leaf_v1 leaf;
-        if (!decode_object(&objects[i], i, &leaf)) return;
-        if (seen_root(seen, &seen_count, objects[i].root)) {
-            out->duplicate_roots++;
+        int seen_state;
+        if (i >= ZCL_DEV_OBSERVATION_MAX_ROOTS) {
+            obs_refuse(out);
+            return;
+        }
+        if (!decode_object(&objects[i], i, &leaf)) {
+            obs_refuse(out);
+            return;
+        }
+        seen_state = seen_root(seen, &seen_count, objects[i].root);
+        if (seen_state < 0) {
+            obs_refuse(out);
+            return;
+        }
+        if (seen_state > 0) {
+            if (out->duplicate_roots < UINT32_MAX) out->duplicate_roots++;
             continue;
         }
-        account_object(query, &leaf, domains, domain_count, i,
-                       &pass_domains, &fail_domains, out);
+        if (!account_object(query, &leaf, domains, domain_count, i,
+                            &pass_domains, &fail_domains, out)) {
+            obs_refuse(out);
+            return;
+        }
     }
     finish_lookup(query, domains, domain_count, pass_domains,
                   fail_domains, out);
