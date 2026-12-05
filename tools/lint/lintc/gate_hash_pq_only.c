@@ -48,19 +48,20 @@ struct hpq86_input {
 
 struct hpq86_rule {
     const char *pattern;
-    const char *initials;
+    const char *literals;
     const char *kind;
     regex_t regex;
 };
 
-/* Every alternative begins with one of the listed ASCII pairs.
- * The filter is constructed once, independent of locale. */
+/* Every alternative contains at least one of its rule's ASCII trigrams.
+ * For optional separators, use three bytes outside the separator (such as
+ * the operation suffix or the fixed digit sequence). */
 static struct hpq86_rule hpq86_rules[] = {
     {
         "ml[-_]?(kem|dsa)|kyber|dilithium|falcon|fips[-_]?20[34]|"
         "frodo[-_]?kem|ntru|module[-_]?lwe|ring[-_]?lwe|"
         "lattice[-_]?(kem|dsa|sig|crypto|key|pke|verify|encaps|decaps|ntt|poly)",
-        "ml ky di fa fi fr nt mo ri la", "L", {0}
+        "kem dsa kyb dil fal fip ntr lwe lat", "L", {0}
     },
     {
         "ed[-_]?25519|x[-_]?25519|curve[-_]?25519|"
@@ -70,37 +71,38 @@ static struct hpq86_rule hpq86_rules[] = {
         "(^|[_-])(ec_key|ec_keygen|ec_keypair|ec_group|ec_point|evp_pkey_ec|"
         "ecc_(sign|verify|key|keygen|keypair|pubkey|privkey|seckey|"
         "point|curve|scalar_mul|shared_secret))($|[_-])",
-        "ed x2 x- x_ cu se ec x4 pr ni cr ev", "C", {0}
+        "519 448 sec ecd edd pri nis cry ec_ ecc evp", "C", {0}
     }
 };
 
-static unsigned char hpq86_pairs[256][256];
+static unsigned char hpq86_trigrams[1u << 15];
 static struct hpq86_inventory hpq86_live;
 static struct hpq86_inventory hpq86_old;
 static unsigned char hpq86_bytes[HPQ86_FILE + 1];
 static char hpq86_logical[HPQ86_LINE + 1];
 
-static unsigned char hpq86_fold(unsigned char c)
+/* ASCII upper and lower case share their low five bits. Collisions can
+ * admit extra regex checks, and the regex still decides every finding. */
+static unsigned hpq86_trigram(const unsigned char *s)
 {
-    if (c >= 'A' && c <= 'Z')
-        return (unsigned char)(c + ('a' - 'A'));
-    return c;
+    return ((s[0] & 31u) << 10) | ((s[1] & 31u) << 5) | (s[2] & 31u);
 }
 
 static int hpq86_start(void)
 {
     for (unsigned i = 0; i < 2; ++i) {
         struct hpq86_rule *r = &hpq86_rules[i];
-        int err = regcomp(&r->regex, r->pattern, REG_EXTENDED | REG_ICASE);
+        int err = regcomp(&r->regex, r->pattern,
+                          REG_EXTENDED | REG_ICASE | REG_NOSUB);
         if (err) {
             if (i != 0)
                 regfree(&hpq86_rules[0].regex);
             return reg_fail(&r->regex, err);
         }
-        const unsigned char *p = (const unsigned char *)r->initials;
+        const unsigned char *p = (const unsigned char *)r->literals;
         while (*p) {
-            hpq86_pairs[p[0]][p[1]] |= (unsigned char)(1u << i);
-            p += 2;
+            hpq86_trigrams[hpq86_trigram(p)] |= (unsigned char)(1u << i);
+            p += 3;
             if (*p)
                 ++p;
         }
@@ -111,9 +113,8 @@ static int hpq86_start(void)
 static unsigned hpq86_candidates(const char *s, size_t n)
 {
     unsigned mask = 0;
-    for (size_t i = 1; i < n; ++i)
-        mask |= hpq86_pairs[hpq86_fold((unsigned char)s[i - 1])]
-                           [hpq86_fold((unsigned char)s[i])];
+    for (size_t i = 2; i < n; ++i)
+        mask |= hpq86_trigrams[hpq86_trigram((const unsigned char *)s + i - 2)];
     return mask;
 }
 
@@ -161,8 +162,7 @@ static int hpq86_match(struct hpq86_input *in, unsigned rule,
                        const char *token)
 {
     const struct hpq86_rule *r = &hpq86_rules[rule];
-    regmatch_t m;
-    int err = regexec(&r->regex, token, 1, &m, 0);
+    int err = regexec(&r->regex, token, 0, NULL, 0);
     if (err == REG_NOMATCH)
         return 0;
     if (err != 0)

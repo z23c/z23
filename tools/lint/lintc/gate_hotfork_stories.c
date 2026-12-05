@@ -33,6 +33,12 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
+#endif
 #include "lintc.h"
 #include "lint_narrow_hook.h"
 #include "../../dev/hotfork_unity.h"
@@ -58,7 +64,7 @@ enum {
     HFS_PLAN_MAX = 64 * 1024,
     HFS_CMD_MAX = 80 * 1024,
     HFS_LOG_MAX = 64 * 1024,
-    HFS_JOBS_MAX = 32,
+    HFS_JOBS_MAX = 8,
     HFS_ROWS_MAX = 128,
     HFS_LOG_LINES = 12,
 };
@@ -77,7 +83,16 @@ struct hfs_set {
 
 static struct hfs_plan g_hfs_plan;
 static char g_hfs_cmd[HFS_CMD_MAX];
-static char g_hfs_log[HFS_LOG_MAX];
+static const char *g_hfs_log = "";
+
+struct hfs_result {
+    char log[HFS_LOG_MAX];
+    size_t used;
+    int status;
+    bool started;
+};
+
+static struct hfs_result g_hfs_results[HFS_ROWS_MAX];
 
 static int hfs_line_value(const char *line, const char *key, char *out,
                           size_t cap)
@@ -238,32 +253,178 @@ static void hfs_print_log(const char *log)
     }
 }
 
-static int hfs_drain(FILE *pipe, const struct hfs_row *row, int *red)
+static void hfs_report(const struct hfs_row *row,
+                       const struct hfs_result *result, int *red)
 {
-    size_t used = 0;
-    if (pipe) {
-        size_t got;
-        while ((got = fread(g_hfs_log + used, 1, sizeof g_hfs_log - 1 - used,
-                            pipe)) > 0)
-            used += got;
-    }
-    g_hfs_log[used] = '\0';
-    int st = pipe ? pclose(pipe) : -1;
-    if (st == 0)
-        return 0;
+    g_hfs_log = result->log;
+    if (result->status == 0)
+        return;
     fprintf(stderr, "check-hotfork-stories: FAIL — %s (%s) unity is "
             "COMPILE_RED%s\n", row->owner_id, row->adapter_id,
-            pipe ? "; first compiler lines:" : ": unity did not render");
+            result->started ? "; first compiler lines:" : ": unity did not render");
     hfs_print_log(g_hfs_log);
     (*red)++;
-    return 0;
 }
 
 static int hfs_jobs(void)
 {
+#if defined(_WIN32)
+    return 1;
+#else
     int jobs = atoi(env_or("ZCL_CC_JOBS", "8"));
     return jobs < 1 ? 1 : jobs > HFS_JOBS_MAX ? HFS_JOBS_MAX : jobs;
+#endif
 }
+
+#if !defined(_WIN32)
+struct hfs_worker {
+    pid_t pid;
+    size_t row;
+};
+
+static pid_t hfs_spawn(int *read_fd)
+{
+    int ends[2];
+    if (pipe(ends) != 0)
+        return -1;
+    pid_t pid = -1;
+    if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0)
+        pid = fork();
+    if (pid == 0) {
+        close(ends[0]);
+        if (dup2(ends[1], STDOUT_FILENO) < 0 ||
+            dup2(ends[1], STDERR_FILENO) < 0 ||
+            fcntl(STDOUT_FILENO, F_SETFD, 0) < 0 ||
+            fcntl(STDERR_FILENO, F_SETFD, 0) < 0)
+            _exit(127);
+        if (ends[1] > STDERR_FILENO)
+            close(ends[1]);
+        execl("/bin/sh", "sh", "-c", g_hfs_cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(ends[1]);
+    if (pid < 0)
+        close(ends[0]);
+    else
+        *read_fd = ends[0];
+    return pid;
+}
+
+static int hfs_wait(pid_t pid)
+{
+    int status;
+    pid_t done;
+    do {
+        done = waitpid(pid, &status, 0);
+    } while (done < 0 && errno == EINTR);
+    return done == pid ? status : -1;
+}
+
+/* Retain the same log prefix and continue reading after it fills. */
+static bool hfs_read(struct pollfd *fd, const struct hfs_worker *worker)
+{
+    struct hfs_result *result = &g_hfs_results[worker->row];
+    char discard[4096];
+    size_t room = sizeof result->log - 1 - result->used;
+    ssize_t n;
+    do {
+        n = read(fd->fd, room ? result->log + result->used : discard,
+                 room ? room : sizeof discard);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0) {
+        if (room)
+            result->used += (size_t)n;
+        return true;
+    }
+    result->log[result->used] = '\0';
+    close(fd->fd);
+    fd->fd = -1;
+    int status = hfs_wait(worker->pid);
+    result->status = n == 0 ? status : -1;
+    return false;
+}
+
+static int hfs_launch(const struct hfs_set *set, size_t row,
+                      struct pollfd *fd, struct hfs_worker *worker)
+{
+    int rc = hfs_prepare(set, row);
+    if (rc)
+        return rc;
+    struct hfs_result *result = &g_hfs_results[row];
+    result->used = 0;
+    result->log[0] = '\0';
+    result->status = -1;
+    worker->row = row;
+    worker->pid = *g_hfs_cmd ? hfs_spawn(&fd->fd) : -1;
+    result->started = worker->pid > 0;
+    return 0;
+}
+
+static void hfs_drain_workers(struct pollfd *fds,
+                              const struct hfs_worker *workers, size_t jobs)
+{
+    for (size_t j = 0; j < jobs; ++j)
+        while (fds[j].fd >= 0 && hfs_read(&fds[j], &workers[j]))
+            ;
+}
+
+/* Refill any completed slot, even if an earlier row is still compiling. */
+static int hfs_run_unities(const struct hfs_set *set, size_t *ran)
+{
+    struct pollfd fds[HFS_JOBS_MAX];
+    struct hfs_worker workers[HFS_JOBS_MAX];
+    size_t jobs = (size_t)hfs_jobs();
+    int rc = 0;
+    for (size_t j = 0; j < jobs; ++j)
+        fds[j] = (struct pollfd){ .fd = -1, .events = POLLIN };
+    for (;;) {
+        size_t active = 0;
+        for (size_t j = 0; j < jobs; ++j) {
+            while (fds[j].fd < 0 && rc == 0 && *ran < set->count) {
+                rc = hfs_launch(set, *ran, &fds[j], &workers[j]);
+                *ran += rc == 0;
+            }
+            active += fds[j].fd >= 0;
+        }
+        if (active == 0)
+            return rc;
+        int ready = poll(fds, jobs, -1);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0) {
+            hfs_drain_workers(fds, workers, jobs);
+            return 2;
+        }
+        for (size_t j = 0; j < jobs; ++j)
+            if (fds[j].revents)
+                (void)hfs_read(&fds[j], &workers[j]);
+    }
+}
+#else
+static int hfs_run_unities(const struct hfs_set *set, size_t *ran)
+{
+    for (; *ran < set->count; ++*ran) {
+        int rc = hfs_prepare(set, *ran);
+        if (rc)
+            return rc;
+        struct hfs_result *result = &g_hfs_results[*ran];
+        FILE *pipe = *g_hfs_cmd ? popen(g_hfs_cmd, "r") : NULL;
+        size_t used = 0;
+        result->started = pipe != NULL;
+        result->status = -1;
+        if (pipe) {
+            used = fread(result->log, 1, sizeof result->log - 1, pipe);
+            char discard[4096];
+            while (fread(discard, 1, sizeof discard, pipe) > 0)
+                ;
+            result->status = pclose(pipe);
+        }
+        result->log[used] = '\0';
+    }
+    return 0;
+}
+#endif
 
 static int hfs_row_relevant(const struct hfs_row *row,
                             const struct lint_changed *ch)
@@ -298,7 +459,7 @@ static size_t hfs_filter_rows(const struct hfs_set *set,
     return n;
 }
 
-/* Compiles selected unities through a bounded FIFO window of popen() workers. */
+/* Compile concurrently and replay results in manifest order. */
 static int hfs_compile_all(const struct hfs_set *set,
                            const struct lint_changed *ch, size_t *compiled, int *red)
 {
@@ -313,17 +474,10 @@ static int hfs_compile_all(const struct hfs_set *set,
     } else {
         if (compiled) *compiled = chosen.count;
     }
-    FILE *slot[HFS_JOBS_MAX] = {0};
-    size_t jobs = (size_t)hfs_jobs();
-    int rc = 0;
-    for (size_t i = 0; rc == 0 && i < chosen.count + jobs; i++) {
-        if (i >= jobs)
-            rc = hfs_drain(slot[i % jobs], &chosen.rows[i - jobs], red);
-        if (rc == 0 && i < chosen.count) {
-            rc = hfs_prepare(&chosen, i);
-            slot[i % jobs] = g_hfs_cmd[0] ? popen(g_hfs_cmd, "r") : NULL;
-        }
-    }
+    size_t ran = 0;
+    int rc = hfs_run_unities(&chosen, &ran);
+    for (size_t i = 0; i < ran; ++i)
+        hfs_report(&chosen.rows[i], &g_hfs_results[i], red);
     return rc;
 }
 
