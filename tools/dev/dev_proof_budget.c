@@ -658,7 +658,8 @@ static void proof_step_child_zcc_dir(const char *zcc_dir)
 {
     static const char failed[] = "proof step: zcc scratch setup failed\n";
     if (!platform_private_directory_ensure(zcc_dir)) {
-        (void)write(STDERR_FILENO, failed, sizeof(failed) - 1);
+        ssize_t n = write(STDERR_FILENO, failed, sizeof(failed) - 1);
+        (void)n;
         _exit(126);
     }
 }
