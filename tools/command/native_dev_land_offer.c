@@ -569,7 +569,7 @@ static bool dlr_receipt_sync_parent(const char *path)
     slash = strrchr(dir, '/');
     if (!slash)
         return false;
-    *slash = '0';
+    *slash = '\0';
     fd = open(dir[0] ? dir : "/", O_RDONLY | O_CLOEXEC | O_DIRECTORY);
     if (fd < 0)
         return false;
