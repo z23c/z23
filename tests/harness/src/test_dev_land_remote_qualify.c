@@ -58,6 +58,29 @@ static bool dlq_sign(const struct dlq_fixture *f, const char *state,
     return dlt_write(path, body, 0644);
 }
 
+static bool dlq_tweak_bit(const char *src, const char *dst, const char *key)
+{
+    char text[2048], pat[40];
+    char *p;
+    unsigned v;
+    if (!dlt_slurp(src, text, sizeof(text)))
+        return false;
+    (void)snprintf(pat, sizeof(pat), "\"%s\"", key);
+    p = strstr(text, pat);
+    p = p ? strchr(p + strlen(pat), ':') : NULL;
+    p = p ? strchr(p, '"') : NULL;
+    if (!p)
+        return false;
+    if (p[1] >= '0' && p[1] <= '9')
+        v = (unsigned)(p[1] - '0');
+    else if (p[1] >= 'a' && p[1] <= 'f')
+        v = (unsigned)(p[1] - 'a') + 10u;
+    else
+        return false;
+    p[1] = "0123456789abcdef"[v ^ 1u];
+    return dlt_write(dst, text, 0644);
+}
+
 /* Adds a foreign lab's key to this box's signers.allow. */
 static bool dlq_allow(const char *signer)
 {
@@ -142,7 +165,8 @@ static int dlq_qualify_cases(void)
     struct dlq_fixture f;
     struct dlt_call c;
     char sb[900], sc[900], sa[900], rb[900], rc[900], ra[900], rn[900];
-    char bad[900], both[2000], twice[2000], bsign[65], csign[65], asign[65];
+    char bad[900], badsha[900], link[900], trunc[900];
+    char both[2000], twice[2000], bsign[65], csign[65], asign[65];
     char nsign[65], mixed[3000];
     if (!dlq_fixture(&f, "qualify")) {
         printf("rig setup FAILED\n");
@@ -156,6 +180,9 @@ static int dlq_qualify_cases(void)
     (void)snprintf(ra, sizeof(ra), "%s/a.receipt.json", f.r.base);
     (void)snprintf(rn, sizeof(rn), "%s/n.receipt.json", f.r.base);
     (void)snprintf(bad, sizeof(bad), "%s/bad.receipt.json", f.r.base);
+    (void)snprintf(badsha, sizeof(badsha), "%s/badsha.receipt.json", f.r.base);
+    (void)snprintf(link, sizeof(link), "%s/link.receipt.json", f.r.base);
+    (void)snprintf(trunc, sizeof(trunc), "%s/trunc.receipt.json", f.r.base);
     (void)snprintf(both, sizeof(both), "%s,%s", rb, rc);
     (void)snprintf(twice, sizeof(twice), "%s,%s", rb, rb);
     (void)snprintf(mixed, sizeof(mixed), "%s,%s,%s", rb, rn, bad);
@@ -163,7 +190,10 @@ static int dlq_qualify_cases(void)
         !dlq_sign(&f, sc, rc, DLQ_CX, csign) ||
         !dlq_sign(&f, sa, ra, DLQ_CX, asign) ||
         !dlq_sign(&f, sb, rn, DLQ_PLAIN, nsign) || !dlq_allow(bsign) ||
-        !dlq_allow(csign) || !dlt_tweak(rb, bad, "signature")) {
+        !dlq_allow(csign) || !dlt_tweak(rb, bad, "signature") ||
+        !dlq_tweak_bit(rb, badsha, "bundle_sha256") || symlink(rb, link) != 0 ||
+        !dlt_write(trunc, "{\"schema\":\"zcl.dev_land_offer_receipt.v1\"",
+                   0644)) {
         printf("receipt setup FAILED\n");
         dlt_done(&f.r);
         return 1;
@@ -228,6 +258,26 @@ static int dlq_qualify_cases(void)
         ASSERT(dlq_rej_row(&c, 1, 0, bad, "RECEIPT_SIGNATURE_INVALID"));
         ASSERT(strstr(c.reply.error.evidence, "RECEIPT_SIGNATURE_INVALID") !=
                NULL);
+        dlt_end(&c);
+        PASS();
+    }
+
+    TEST("land.qualify_offer: a single-bit bundle hash change is not verified") {
+        dlq_qualify(&c, &f, badsha, 0);
+        ASSERT(dlt_refused(&c, "QUALIFY_SHORT"));
+        ASSERT(dlq_rej_row(&c, 1, 0, badsha, "RECEIPT_SIGNATURE_INVALID"));
+        dlt_end(&c);
+        PASS();
+    }
+
+    TEST("land.qualify_offer: symlinked and truncated receipts are refused") {
+        dlq_qualify(&c, &f, link, 0);
+        ASSERT(dlt_refused(&c, "QUALIFY_SHORT"));
+        ASSERT(dlq_rej_row(&c, 1, 0, link, "OFFER_RECEIPT_BAD"));
+        dlt_end(&c);
+        dlq_qualify(&c, &f, trunc, 0);
+        ASSERT(dlt_refused(&c, "QUALIFY_SHORT"));
+        ASSERT(dlq_rej_row(&c, 1, 0, trunc, "OFFER_RECEIPT_BAD"));
         dlt_end(&c);
         PASS();
     }

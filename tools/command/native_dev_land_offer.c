@@ -125,11 +125,14 @@
 #include "crypto/sha256.h"
 #include "dev_proof_signer.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define DLR_MS (10 * 60 * 1000)
 
@@ -157,20 +160,47 @@ static bool dlr_hex_n(const char *s, size_t want)
     return s && zcl_dlr_sha_ok(s, &n) && n == want && s[n] == '\0';
 }
 
+static bool dlr_ct_equal(const void *a, const void *b, size_t n)
+{
+    const volatile uint8_t *x = a, *y = b;
+    uint8_t different = 0;
+    for (size_t i = 0; i < n; i++)
+        different |= x[i] ^ y[i];
+    return different == 0;
+}
+
+static bool dlr_ct_text(const char *a, const char *b, size_t n)
+{
+    return strlen(a) == n && strlen(b) == n && a[n] == '\0' && b[n] == '\0' &&
+           dlr_ct_equal(a, b, n);
+}
+
+static int dlr_open_regular(const char *path, int flags)
+{
+    struct stat st;
+    int fd = open(path, flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 /* A manifest string field, copied; false when absent, not a string or long. */
 static bool dlr_offer_str(const struct json_value *doc, const char *key,
                           char *dst, size_t cap)
 {
     const struct json_value *v = json_get(doc, key);
-    return v && v->type == JSON_STR && json_get_str(v) &&
-           snprintf(dst, cap, "%s", json_get_str(v)) < (int)cap;
+    const char *s = v && v->type == JSON_STR ? json_get_str(v) : NULL;
+    int n = s ? snprintf(dst, cap, "%s", s) : -1;
+    return n >= 0 && (size_t)n < cap;
 }
 
 static bool dlr_offer_fields(const struct json_value *doc, struct dlr_offer *o)
 {
     char schema[48];
     return dlr_offer_str(doc, "schema", schema, sizeof(schema)) &&
-           strcmp(schema, DLR_OFFER_SCHEMA) == 0 &&
+           dlr_ct_text(schema, DLR_OFFER_SCHEMA, strlen(DLR_OFFER_SCHEMA)) &&
            dlr_offer_str(doc, "commit", o->commit, sizeof(o->commit)) &&
            dlr_offer_str(doc, "base", o->base, sizeof(o->base)) &&
            dlr_offer_str(doc, "bundle_sha256", o->bsha, sizeof(o->bsha)) &&
@@ -184,13 +214,16 @@ static bool dlr_json_read_file(const char *path, struct json_value *doc)
 {
     char raw[DLR_OFFER_MAX];
     size_t n = 0;
-    bool ok = false;
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        n = fread(raw, 1, sizeof(raw), f);
-        ok = !ferror(f) && n > 0 && n < sizeof(raw);
-        (void)fclose(f);
-    }
+    ssize_t got;
+    int fd = dlr_open_regular(path, O_RDONLY);
+    bool ok = fd >= 0;
+    while (ok && n < sizeof(raw) &&
+           (got = read(fd, raw + n, sizeof(raw) - n)) > 0)
+        n += (size_t)got;
+    ok = ok && got == 0 && n > 0 && n < sizeof(raw) &&
+         memchr(raw, '\0', n) == NULL;
+    if (fd >= 0)
+        ok = close(fd) == 0 && ok;
     json_init(doc);
     return ok && json_read(doc, raw, n) && doc->type == JSON_OBJ;
 }
@@ -212,13 +245,22 @@ static bool dlr_offer_read(const char *path, struct dlr_offer *o,
     return ok;
 }
 
+static FILE *dlr_regular_stream(const char *path)
+{
+    int fd = dlr_open_regular(path, O_RDONLY);
+    FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
+    if (fd >= 0 && !f)
+        (void)close(fd);
+    return f;
+}
+
 /* The bundle's prerequisites from its header ("-<sha> <subject>" lines
  * before the blank line that ends it): how many, and the first. A chunk
  * that continues an overlong line is never a header line. */
 bool zcl_dlr_offer_prereq(const char *bundle, char out[48], int *count)
 {
     char line[512];
-    FILE *f = fopen(bundle, "rb");
+    FILE *f = dlr_regular_stream(bundle);
     bool ok = f != NULL;
     bool bol = true;
     *count = 0;
@@ -226,12 +268,16 @@ bool zcl_dlr_offer_prereq(const char *bundle, char out[48], int *count)
     while (ok && fgets(line, sizeof(line), f)) {
         if (bol && line[0] == '\n')
             break;
-        if (bol && line[0] == '-' && ++*count == 1)
-            ok = snprintf(out, 48, "%.40s", line + 1) < 48;
+        if (bol && line[0] == '-' && ++*count == 1) {
+            int n = snprintf(out, 48, "%.40s", line + 1);
+            ok = n >= 0 && n < 48;
+        }
         bol = strchr(line, '\n') != NULL;
     }
-    if (f)
+    if (f) {
+        ok = !ferror(f) && ok;
         ok = fclose(f) == 0 && ok;
+    }
     return ok;
 }
 
@@ -242,7 +288,10 @@ static bool dlr_offer_bundle(struct dlr_offer *o,
 {
     char hex[SHA256_OUTPUT_SIZE * 2 + 1];
     int count = 0;
-    if (!zcl_dlr_file_sha256(o->r.bundle, hex) || strcmp(hex, o->bsha) != 0)
+    int fd = dlr_open_regular(o->r.bundle, O_RDONLY);
+    if (fd < 0 || close(fd) != 0 ||
+        !zcl_dlr_file_sha256(o->r.bundle, hex) ||
+        !dlr_ct_text(hex, o->bsha, 64))
         dlr_offer_fail(o->leaf, reply, "OFFER_SHA_MISMATCH", "sha256",
                        "the bundle's sha256 is not the one the offer names",
                        o->r.bundle);
@@ -251,13 +300,14 @@ static bool dlr_offer_bundle(struct dlr_offer *o,
                        "git bundle verify refused the bundle in this "
                        "checkout",
                        o->r.bundle);
-    else if (!zcl_dlr_head_parse(&o->r) || strcmp(o->r.sha, o->commit) != 0)
+    else if (!zcl_dlr_head_parse(&o->r) ||
+             !dlr_ct_text(o->r.sha, o->commit, 40))
         dlr_offer_fail(o->leaf, reply, "OFFER_HEAD_MISMATCH", "heads",
                        "the bundle must carry exactly one head, and it must "
                        "be the offered commit",
                        o->commit);
     else if (!zcl_dlr_offer_prereq(o->r.bundle, o->prereq, &count) ||
-             count != 1 || strcmp(o->prereq, o->base) != 0)
+             count != 1 || !dlr_ct_text(o->prereq, o->base, 40))
         dlr_offer_fail(o->leaf, reply, "OFFER_BASE_MISMATCH", "base",
                        "the bundle must have exactly one prerequisite, and "
                        "it must be the offered base",
@@ -458,6 +508,81 @@ static void dlr_attest_fail(const char *leaf, struct zcl_command_reply *reply,
     zcl_dlr_fail(reply, leaf, code, "receipt", msg, evidence);
 }
 
+static int dlr_receipt_temp(const char *path, char *tmp, size_t cap)
+{
+    for (unsigned attempt = 0; attempt < 32; attempt++) {
+        struct stat st;
+        int w = snprintf(tmp, cap, "%s.tmp.%ld.%u", path, (long)getpid(),
+                         attempt);
+        int fd;
+        if (w < 0 || (size_t)w >= cap)
+            return -1;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW |
+                         O_NONBLOCK,
+                  0600);
+        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+            (void)close(fd);
+            (void)unlink(tmp);
+            return -1;
+        }
+        if (fd >= 0 || errno != EEXIST)
+            return fd;
+    }
+    return -1;
+}
+
+static bool dlr_receipt_flush(int fd, const char *body, size_t n)
+{
+    size_t off = 0;
+    bool ok;
+    while (off < n) {
+        ssize_t put = write(fd, body + off, n - off);
+        if (put > 0)
+            off += (size_t)put;
+        else if (put == 0 || errno != EINTR)
+            break;
+    }
+    ok = off == n && fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+
+static bool dlr_receipt_sync_parent(const char *path)
+{
+    char dir[DLR_PATH + 1];
+    char *slash;
+    int fd;
+    bool ok;
+    if (snprintf(dir, sizeof(dir), "%s", path) >= (int)sizeof(dir))
+        return false;
+    slash = strrchr(dir, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+    fd = open(dir[0] ? dir : "/", O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    if (fd < 0)
+        return false;
+    ok = fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+
+static bool dlr_receipt_write_new(const struct json_value *doc, const char *path)
+{
+    char body[1024], tmp[DLR_PATH + 64];
+    size_t n = json_write(doc, body, sizeof(body) - 1);
+    bool ok = n > 0 && n < sizeof(body) - 1;
+    int fd;
+    if (!ok)
+        return false;
+    body[n++] = '\n';
+    fd = dlr_receipt_temp(path, tmp, sizeof(tmp));
+    ok = fd >= 0 && dlr_receipt_flush(fd, body, n);
+    ok = ok && link(tmp, path) == 0;
+    ok = ok && dlr_receipt_sync_parent(path);
+    if (fd >= 0)
+        ok = unlink(tmp) == 0 && ok;
+    return ok;
+}
+
 /* The receipt of a bundle that passed every check, signed and written to a
  * path that did not exist. */
 static void dlr_attest_write(const struct dlr_offer *o, const char *path,
@@ -490,7 +615,7 @@ static void dlr_attest_write(const struct dlr_offer *o, const char *path,
          json_push_kv_str(&doc, "verdict", t.verdict) &&
          json_push_kv_str(&doc, "signer", t.signer) &&
          json_push_kv_str(&doc, "signature", t.sig) &&
-         zcl_dlr_json_write_new(&doc, path);
+         dlr_receipt_write_new(&doc, path);
     json_free(&doc);
     if (!ok) {
         dlr_attest_fail(o->leaf, reply, "OFFER_RECEIPT_FAILED",
@@ -568,11 +693,13 @@ static bool dlr_receipt_read(const char *path, struct dlr_receipt *t,
     memset(t, 0, sizeof(*t));
     ok = dlr_json_read_file(path, &doc) && dlr_receipt_fields(&doc, t);
     json_free(&doc);
-    if (!ok)
+    if (!ok) {
+        memset(t, 0, sizeof(*t));
         dlr_verify_fail(reply, "OFFER_RECEIPT_BAD",
                         "not a zcl.dev_land_offer_receipt.v1 object with the "
                         "v1 checks, verdict ok and hex signer and signature",
                         path);
+    }
     return ok;
 }
 
@@ -609,22 +736,31 @@ static bool dlr_receipt_verify(const struct dlr_receipt *t,
 }
 
 /* --offer: the receipt must be about this offer's commit, base and sha. */
-static bool dlr_receipt_matches(const struct dlr_receipt *t, const char *offer,
+static bool dlr_receipt_matches(const struct dlr_receipt *t,
+                                const struct dlr_offer *o, const char *offer,
                                 struct zcl_command_reply *reply)
 {
-    struct dlr_offer *o = zcl_calloc(1, sizeof(*o), "dev_land_remote.offer");
-    bool ok;
-    o->leaf = DLR_VERIFY_LEAF;
-    ok = dlr_offer_read(offer, o, reply);
-    if (ok && (strcmp(o->commit, t->commit) != 0 ||
-               strcmp(o->base, t->base) != 0 ||
-               strcmp(o->bsha, t->bsha) != 0)) {
+    if (!dlr_ct_text(o->commit, t->commit, 40) ||
+        !dlr_ct_text(o->base, t->base, 40) ||
+        !dlr_ct_text(o->bsha, t->bsha, 64)) {
         dlr_verify_fail(reply, "RECEIPT_OFFER_MISMATCH",
                         "the receipt names another commit, base or bundle "
                         "sha256 than the offer",
                         offer);
-        ok = false;
+        return false;
     }
+    return true;
+}
+
+static bool dlr_receipt_matches_path(const struct dlr_receipt *t,
+                                     const char *offer,
+                                     struct zcl_command_reply *reply)
+{
+    struct dlr_offer *o = zcl_calloc(1, sizeof(*o), "dev_land_remote.offer");
+    bool ok;
+    o->leaf = DLR_VERIFY_LEAF;
+    ok = dlr_offer_read(offer, o, reply) &&
+         dlr_receipt_matches(t, o, offer, reply);
     free(o);
     return ok;
 }
@@ -642,8 +778,10 @@ static void dlr_verify_offer_receipt(const struct zcl_command_request *req,
         return;
     }
     if (!dlr_receipt_read(path, &t, reply) || !dlr_receipt_verify(&t, reply) ||
-        (offer && !dlr_receipt_matches(&t, offer, reply)))
+        (offer && !dlr_receipt_matches_path(&t, offer, reply))) {
+        memset(&t, 0, sizeof(t));
         return;
+    }
     (void)json_push_kv_str(&reply->data, "leaf", DLR_VERIFY_LEAF);
     (void)json_push_kv_str(&reply->data, "commit", t.commit);
     (void)json_push_kv_str(&reply->data, "base", t.base);
@@ -660,7 +798,8 @@ static void dlr_verify_offer_receipt(const struct zcl_command_request *req,
 struct dlr_qctx {
     struct dlr_qual *q;
     struct zcl_command_reply *reply;
-    const char *offer;
+    const struct dlr_offer *offer;
+    const char *offer_path;
     const char *want; /* the checks string a counted receipt carries */
     uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
     bool own_present;
@@ -734,9 +873,11 @@ static bool dlr_qual_verified(struct dlr_qctx *x, const char *path,
     bool ok;
     zcl_command_reply_init(&tmp, "zcl.land.v1");
     ok = dlr_receipt_read(path, t, &tmp) && dlr_receipt_verify(t, &tmp) &&
-         dlr_receipt_matches(t, x->offer, &tmp);
-    if (!ok)
+         dlr_receipt_matches(t, x->offer, x->offer_path, &tmp);
+    if (!ok) {
+        memset(t, 0, sizeof(*t));
         dlr_qual_reject(x, path, tmp.error.code);
+    }
     zcl_command_reply_free(&tmp);
     return ok;
 }
@@ -752,12 +893,12 @@ static void dlr_qual_count(struct dlr_qctx *x, const char *path,
         dlr_qual_reject(x, path, "QUALIFY_NOT_REVERIFIED");
         return;
     }
-    if (x->own_present && memcmp(t->pub, x->own, sizeof(x->own)) == 0) {
+    if (x->own_present && dlr_ct_equal(t->pub, x->own, sizeof(x->own))) {
         dlr_qual_reject(x, path, "QUALIFY_SIGNER_NOT_DISTINCT");
         return;
     }
     for (i = 0; i < q->qualified; i++) {
-        if (strcmp(q->signers[i], t->signer) == 0) {
+        if (dlr_ct_text(q->signers[i], t->signer, 64)) {
             q->duplicates++;
             return;
         }
@@ -806,8 +947,9 @@ bool zcl_dlr_qualify_for(const char *offer, const char *receipts, int require,
                          enum zcl_dlr_check check, struct dlr_qual *q,
                          struct zcl_command_reply *reply)
 {
-    struct dlr_qctx x = {.q = q, .reply = reply, .offer = offer,
-                         .want = dlr_qual_want(check)};
+    struct dlr_offer snapshot = {.leaf = DLR_QUALIFY_LEAF};
+    struct dlr_qctx x = {.q = q, .reply = reply, .offer = &snapshot,
+                         .offer_path = offer, .want = dlr_qual_want(check)};
     const char *why = NULL;
     char ev[256], rej[200];
     memset(q, 0, sizeof(*q));
@@ -818,6 +960,8 @@ bool zcl_dlr_qualify_for(const char *offer, const char *receipts, int require,
                                "offer is an absolute path, receipts a "
                                "comma list of absolute paths, require 1..16",
                                "input.offer, input.receipts or input.require");
+    if (!dlr_offer_read(offer, &snapshot, reply))
+        return false;
 #if !defined(ZCL_DEV_BUILD) && !defined(ZCL_TESTING)
     (void)why;
     return dlr_qual_refuse(&x, "DEV_BUILD_REQUIRED",
@@ -945,7 +1089,7 @@ static bool dlr_rv_fetch(struct dlr_rv *rv, struct zcl_command_reply *reply)
     if (dlr_ogit(o->r.root, fetch, sink, sizeof(sink)) == 0 &&
         dlr_ogit(o->r.root, rp, sink, sizeof(sink)) == 0) {
         sink[strcspn(sink, "\r\n")] = '\0';
-        if (strcmp(sink, o->commit) == 0)
+        if (dlr_ct_text(sink, o->commit, 40))
             return true;
     }
     return dlr_rv_fail(reply, "REVERIFY_SETUP", "fetch",
