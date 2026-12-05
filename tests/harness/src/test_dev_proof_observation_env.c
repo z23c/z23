@@ -10,6 +10,8 @@
 
 #include "dev_proof.h"
 #include "dev_proof_observation.h"
+#include "dev_proof_observation_walk.h"
+#include "base/hex.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -240,6 +242,354 @@ static int test_dpoe_scratch_cleanup_and_partial_open(void)
 }
 
 
+#if defined(_WIN32)
+#define DPOE_STATE_ENV "ZCL_STATE_ROOT"
+#else
+#define DPOE_STATE_ENV "XDG_STATE_HOME"
+#endif
+#define DPOE_WALK_GROUP "test_obs_env_walk"
+
+struct dpoe_cas_fixture {
+    char root[4096];
+    char store[4096];
+    char object[4096];
+    char state[4096];
+    char saved_state[4096];
+    uint8_t key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES];
+    uint8_t address[ZCL_DEV_PROOF_ROOT_BYTES];
+    bool had_state;
+    bool state_armed;
+};
+
+static bool dpoe_join(char *out, size_t cap, const char *left,
+                      const char *right)
+{
+    int n = snprintf(out, cap, "%s/%s", left, right);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool dpoe_cas_object_path(const char *store, const uint8_t *address,
+                                 char *out, size_t out_cap)
+{
+    char hex[ZCL_DEV_PROOF_ROOT_BYTES * 2u + 1u];
+    char shard[3] = {0};
+    char objects[4096], shard_path[4096];
+    zcl_hex_encode(address, ZCL_DEV_PROOF_ROOT_BYTES, hex);
+    shard[0] = hex[0];
+    shard[1] = hex[1];
+    return dpoe_join(objects, sizeof(objects), store, ".zvcs/objects") &&
+           dpoe_join(shard_path, sizeof(shard_path), objects, shard) &&
+           dpoe_join(out, out_cap, shard_path, hex + 2);
+}
+
+static bool dpoe_cas_shard_path(const char *store, const uint8_t *address,
+                                char *out, size_t out_cap)
+{
+    char hex[ZCL_DEV_PROOF_ROOT_BYTES * 2u + 1u];
+    char shard[3] = {0};
+    char objects[4096];
+    zcl_hex_encode(address, ZCL_DEV_PROOF_ROOT_BYTES, hex);
+    shard[0] = hex[0];
+    shard[1] = hex[1];
+    return dpoe_join(objects, sizeof(objects), store, ".zvcs/objects") &&
+           dpoe_join(out, out_cap, objects, shard);
+}
+
+static bool dpoe_walk_ok(const struct dpoe_cas_fixture *f)
+{
+    struct zcl_dev_observation_leaf *leaves = NULL;
+    size_t count = 0;
+    bool present = false;
+    char why[128] = {0};
+    bool ok = zcl_dev_observation_enumerate(f->store, &leaves, &count,
+                                            &present, why, sizeof(why)) &&
+              present && count == 1 && leaves != NULL;
+    if (ok)
+        ok = leaves[0].eligible && why[0] == '\0' &&
+             memcmp(leaves[0].root, f->address, sizeof(f->address)) == 0;
+    zcl_dev_observation_release(leaves);
+    return ok;
+}
+
+static bool dpoe_walk_refused(const struct dpoe_cas_fixture *f)
+{
+    struct zcl_dev_observation_leaf *leaves = NULL;
+    size_t count = 0;
+    bool present = false;
+    char why[128] = {0};
+    bool ok = !zcl_dev_observation_enumerate(f->store, &leaves, &count,
+                                             &present, why, sizeof(why)) &&
+              leaves == NULL && count == 0 &&
+              strcmp(why, "observation_store_incomplete") == 0;
+    zcl_dev_observation_release(leaves);
+    return ok;
+}
+
+static bool dpoe_admit_refused(const struct dpoe_cas_fixture *f)
+{
+    uint8_t roots[1][ZCL_DEV_PROOF_ROOT_BYTES];
+    size_t ineligible = 0;
+    char why[128] = {0};
+    (void)memcpy(roots[0], f->address, sizeof(f->address));
+    return zcl_dev_observation_admit(f->store, f->key, DPOE_WALK_GROUP,
+                                     roots, 1, &ineligible, why,
+                                     sizeof(why)) == ZCL_DEV_OBSERVATION_MISSING &&
+           ineligible == 1 && strcmp(why, "proof_observation_missing") == 0;
+}
+
+static bool dpoe_cas_fixture_init(struct dpoe_cas_fixture *f, const char *tag)
+{
+    (void)memset(f, 0, sizeof(*f));
+    test_make_tmpdir(f->root, sizeof(f->root), "proof_obs_env", tag);
+    if (!dpoe_join(f->store, sizeof(f->store), f->root, "store") ||
+        !dpoe_join(f->state, sizeof(f->state), f->root, "state"))
+        return false;
+    const char *prior = getenv(DPOE_STATE_ENV);
+    if (prior) {
+        f->had_state = true;
+        int n = snprintf(f->saved_state, sizeof(f->saved_state), "%s", prior);
+        if (n < 0 || (size_t)n >= sizeof(f->saved_state)) return false;
+    }
+    if (mkdir(f->state, 0700) != 0 || mkdir(f->store, 0700) != 0 ||
+        setenv(DPOE_STATE_ENV, f->state, 1) != 0)
+        return false;
+    f->state_armed = true;
+    for (size_t i = 0; i < sizeof(f->key); i++)
+        f->key[i] = (uint8_t)(0x41u + i);
+    char why[128] = {0};
+    if (!zcl_dev_observation_record(f->store, f->key, DPOE_WALK_GROUP,
+                                    ZCL_DEV_VERDICT_LEAF_PASS, 1, f->address,
+                                    why, sizeof(why)) || why[0] != '\0')
+        return false;
+    return dpoe_cas_object_path(f->store, f->address, f->object,
+                                sizeof(f->object)) && dpoe_walk_ok(f);
+}
+
+static bool dpoe_cas_fixture_cleanup(struct dpoe_cas_fixture *f)
+{
+    bool ok = true;
+    if (f->state_armed) {
+        int rc = f->had_state
+                     ? setenv(DPOE_STATE_ENV, f->saved_state, 1)
+                     : unsetenv(DPOE_STATE_ENV);
+        if (rc != 0) ok = false;
+    }
+    if (f->root[0] && test_rm_rf_recursive(f->root) != 0) ok = false;
+    return ok;
+}
+
+static bool dpoe_wire_tamper(const char *path)
+{
+    FILE *file = fopen(path, "r+b");
+    if (!file) return false;
+    long offset = (long)(ZCL_DEV_VERDICT_LEAF_WIRE_BYTES - 1u);
+    bool ok = fseek(file, offset, SEEK_SET) == 0;
+    int ch = ok ? fgetc(file) : EOF;
+    if (ch == EOF || fseek(file, offset, SEEK_SET) != 0 ||
+        fputc(ch ^ 1, file) == EOF)
+        ok = false;
+    if (fclose(file) != 0) ok = false;
+    return ok;
+}
+
+enum dpoe_cas_mutation {
+    DPOE_CAS_SYMLINK,
+    DPOE_CAS_FIFO,
+    DPOE_CAS_VCS_SYMLINK,
+    DPOE_CAS_OBJECTS_SYMLINK,
+    DPOE_CAS_SHARD_SYMLINK,
+    DPOE_CAS_SHARD_FIFO,
+    DPOE_CAS_OVERSIZED,
+    DPOE_CAS_TRUNCATED,
+    DPOE_CAS_ROOT_TAMPER,
+    DPOE_CAS_WIRE_TAMPER,
+};
+
+static bool dpoe_replace_with_symlink(const char *path,
+                                                 const char *backing)
+{
+    return rename(path, backing) == 0 && symlink(backing, path) == 0;
+}
+
+static bool dpoe_cas_mutate_directory(struct dpoe_cas_fixture *f,
+                                      enum dpoe_cas_mutation mutation)
+{
+    char other[4096], path[4096];
+    if (!dpoe_join(other, sizeof(other), f->root, "backing")) return false;
+    switch (mutation) {
+        case DPOE_CAS_VCS_SYMLINK:
+            return dpoe_join(path, sizeof(path), f->store, ".zvcs") &&
+                   dpoe_replace_with_symlink(path, other);
+        case DPOE_CAS_OBJECTS_SYMLINK:
+            return dpoe_join(path, sizeof(path), f->store, ".zvcs/objects") &&
+                   dpoe_replace_with_symlink(path, other);
+        case DPOE_CAS_SHARD_SYMLINK:
+            return dpoe_cas_shard_path(f->store, f->address, path,
+                                       sizeof(path)) &&
+                   dpoe_replace_with_symlink(path, other);
+        case DPOE_CAS_SHARD_FIFO:
+            return dpoe_cas_shard_path(f->store, f->address, path,
+                                       sizeof(path)) &&
+                   remove(f->object) == 0 && rmdir(path) == 0 &&
+                   mkfifo(path, 0600) == 0;
+        default:
+            return false;
+    }
+}
+
+static bool dpoe_cas_mutate(struct dpoe_cas_fixture *f,
+                            enum dpoe_cas_mutation mutation)
+{
+    char other[4096];
+    switch (mutation) {
+        case DPOE_CAS_SYMLINK:
+            return dpoe_join(other, sizeof(other), f->root, "backing") &&
+                   dpoe_replace_with_symlink(f->object, other);
+        case DPOE_CAS_FIFO:
+            return remove(f->object) == 0 && mkfifo(f->object, 0600) == 0;
+        case DPOE_CAS_VCS_SYMLINK:
+        case DPOE_CAS_OBJECTS_SYMLINK:
+        case DPOE_CAS_SHARD_SYMLINK:
+        case DPOE_CAS_SHARD_FIFO:
+            return dpoe_cas_mutate_directory(f, mutation);
+        case DPOE_CAS_OVERSIZED:
+            return truncate(f->object,
+                            (off_t)(ZCL_DEV_VERDICT_LEAF_WIRE_BYTES + 1u)) == 0;
+        case DPOE_CAS_TRUNCATED:
+            return truncate(f->object,
+                            (off_t)(ZCL_DEV_VERDICT_LEAF_WIRE_BYTES - 1u)) == 0;
+        case DPOE_CAS_ROOT_TAMPER: {
+            uint8_t tampered[ZCL_DEV_PROOF_ROOT_BYTES];
+            (void)memcpy(tampered, f->address, sizeof(tampered));
+            tampered[ZCL_DEV_PROOF_ROOT_BYTES - 1u] ^= 1u;
+            if (!dpoe_cas_object_path(f->store, tampered, other,
+                                      sizeof(other)) ||
+                rename(f->object, other) != 0)
+                return false;
+            (void)memcpy(f->address, tampered, sizeof(f->address));
+            return true;
+        }
+        case DPOE_CAS_WIRE_TAMPER:
+            return dpoe_wire_tamper(f->object);
+    }
+    return false;
+}
+
+static bool dpoe_cas_refusal_case(const char *tag,
+    enum dpoe_cas_mutation mutation, bool check_admission)
+{
+    struct dpoe_cas_fixture f;
+    (void)memset(&f, 0, sizeof(f));
+    bool ok = dpoe_cas_fixture_init(&f, tag);
+    if (ok) ok = dpoe_cas_mutate(&f, mutation);
+    if (ok) ok = dpoe_walk_refused(&f);
+    if (ok && check_admission) ok = dpoe_admit_refused(&f);
+    bool cleaned = dpoe_cas_fixture_cleanup(&f);
+    return ok && cleaned;
+}
+
+static int test_dpoe_walk_refuses_symlink(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: symlinked CAS leaf is refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_symlink", DPOE_CAS_SYMLINK, false));
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_refuses_fifo(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: FIFO CAS leaf is refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_fifo", DPOE_CAS_FIFO, false));
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_refuses_unreal_directories(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: non-real CAS directories are refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_vcs_symlink",
+                                     DPOE_CAS_VCS_SYMLINK, false));
+        ASSERT(dpoe_cas_refusal_case("walk_objects_symlink",
+                                     DPOE_CAS_OBJECTS_SYMLINK, false));
+        ASSERT(dpoe_cas_refusal_case("walk_shard_symlink",
+                                     DPOE_CAS_SHARD_SYMLINK, false));
+        ASSERT(dpoe_cas_refusal_case("walk_shard_fifo",
+                                     DPOE_CAS_SHARD_FIFO, false));
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_invalid_arguments_clear_outputs(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: invalid roots clear all outputs") {
+        struct zcl_dev_observation_leaf *leaves =
+            (struct zcl_dev_observation_leaf *)&failures;
+        size_t count = 7;
+        bool present = true;
+        ASSERT(!zcl_dev_observation_enumerate("", &leaves, &count, &present,
+                                              NULL, 0));
+        ASSERT(leaves == NULL && count == 0 && !present);
+        leaves = (struct zcl_dev_observation_leaf *)&failures;
+        count = 7;
+        present = true;
+        ASSERT(!zcl_dev_observation_enumerate(NULL, &leaves, &count, &present,
+                                              NULL, 0));
+        ASSERT(leaves == NULL && count == 0 && !present);
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_refuses_oversized(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: oversized CAS leaf is refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_oversized",
+                                     DPOE_CAS_OVERSIZED, false));
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_refuses_truncated(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: truncated CAS leaf is refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_truncated",
+                                     DPOE_CAS_TRUNCATED, false));
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_refuses_root_tamper(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: single-bit root tamper is refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_root_tamper",
+                                     DPOE_CAS_ROOT_TAMPER, true));
+    }
+    TEST_END
+    return failures;
+}
+
+static int test_dpoe_walk_refuses_wire_tamper(void)
+{
+    int failures = 0;
+    TEST_CASE("dev_proof_obs_env: single-bit wire tamper is refused") {
+        ASSERT(dpoe_cas_refusal_case("walk_wire_tamper",
+                                     DPOE_CAS_WIRE_TAMPER, true));
+    }
+    TEST_END
+    return failures;
+}
 
 int test_dev_proof_observation_env(void)
 {
@@ -250,5 +600,13 @@ int test_dev_proof_observation_env(void)
     failures += test_dpoe_refusal_leaves_env_untouched();
     failures += test_dpoe_prepare_is_idempotent_across_runs();
     failures += test_dpoe_scratch_cleanup_and_partial_open();
+    failures += test_dpoe_walk_refuses_symlink();
+    failures += test_dpoe_walk_refuses_fifo();
+    failures += test_dpoe_walk_refuses_unreal_directories();
+    failures += test_dpoe_walk_invalid_arguments_clear_outputs();
+    failures += test_dpoe_walk_refuses_oversized();
+    failures += test_dpoe_walk_refuses_truncated();
+    failures += test_dpoe_walk_refuses_root_tamper();
+    failures += test_dpoe_walk_refuses_wire_tamper();
     return failures;
 }

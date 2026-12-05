@@ -17,13 +17,23 @@ static bool obs_fail(char *why, size_t cap, const char *reason)
     return false;
 }
 
+static bool obs_bytes_equal(const uint8_t *left, const uint8_t *right,
+                            size_t len)
+{
+    unsigned difference = 0;
+    if (!left || !right) return false;
+    for (size_t i = 0; i < len; i++)
+        difference |= (unsigned)(left[i] ^ right[i]);
+    return difference == 0;
+}
+
 static bool obs_root_matches(const struct zcl_dev_verdict_leaf_v1 *leaf,
                              const uint8_t expected[ZCL_DEV_PROOF_ROOT_BYTES])
 {
     uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
     char why[80];
     return zcl_dev_verdict_leaf_root(leaf, derived, why, sizeof(why)) &&
-           memcmp(derived, expected, sizeof(derived)) == 0;
+           obs_bytes_equal(derived, expected, sizeof(derived));
 }
 
 static bool obs_store_exact(const char *store_root,
@@ -40,8 +50,10 @@ static bool obs_store_exact(const char *store_root,
     bool exact = vcs_object_load_raw_bounded(store_root, root,
                     ZCL_DEV_VERDICT_LEAF_WIRE_BYTES,
                     &stored, &stored_len) == 0 &&
+                 stored != NULL &&
                  stored_len == ZCL_DEV_VERDICT_LEAF_WIRE_BYTES &&
-                 memcmp(stored, wire, ZCL_DEV_VERDICT_LEAF_WIRE_BYTES) == 0;
+                 obs_bytes_equal(stored, wire,
+                                 ZCL_DEV_VERDICT_LEAF_WIRE_BYTES);
     free(stored);
     if (!exact) return obs_fail(why, why_len, "observation_store_mismatch");
     return true;
@@ -52,16 +64,18 @@ bool zcl_dev_observation_record(const char *store_root,
     enum zcl_dev_verdict_leaf_verdict verdict, uint64_t elapsed_ms,
     uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len)
 {
-    if (!store_root || !store_root[0] || !key || !group || !root ||
-        strlen(group) > ZCL_DEV_VERDICT_LEAF_GROUP_MAX)
+    if (!store_root || !store_root[0] || !key || !group || !root)
+        return obs_fail(why, why_len, "observation_arguments_invalid");
+    size_t group_len = strlen(group);
+    if (group_len > ZCL_DEV_VERDICT_LEAF_GROUP_MAX)
         return obs_fail(why, why_len, "observation_arguments_invalid");
     int64_t now = platform_time_wall_unix();
     if (now <= 0)
         return obs_fail(why, why_len, "observation_clock_unavailable");
     struct zcl_dev_verdict_leaf_v1 leaf = {0};
     memcpy(leaf.key, key, sizeof(leaf.key));
-    leaf.group_len = (uint8_t)strlen(group);
-    memcpy(leaf.group, group, leaf.group_len);
+    leaf.group_len = (uint8_t)group_len;
+    memcpy(leaf.group, group, group_len);
     leaf.verdict = verdict;
     leaf.observed_unix = (uint64_t)now;
     leaf.elapsed_ms = elapsed_ms;
