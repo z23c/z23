@@ -1003,6 +1003,8 @@ ZCL_TEST_GROUP(mesh_game)
 ZCL_TEST_GROUP(gamelink)
 /* Direct-link policy: scope settings, default-off, named refusals. */
 ZCL_TEST_GROUP(directlink_policy)
+/* Directlink route selection, privacy and reconnect scheduling. */
+ZCL_TEST_GROUP(directlink_route)
 /* Observed-address codec and the reflexive-address aggregator. */
 ZCL_TEST_GROUP(directlink_addr)
 /* Punch-coordination message codec and replay cache. */
