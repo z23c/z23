@@ -15,6 +15,7 @@
 
 #include "command/native_command.h"
 #include "config/command_catalog.h"
+#include "gamelink/gamelink.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 
@@ -296,6 +297,175 @@ static bool contract_row_ok(const struct contract_row *r, const char *dir,
     return true;
 }
 
+bool zcl_fleet_link_push_diagnostics(struct json_value *data, bool loopback,
+                                     uint32_t sent, uint64_t received,
+                                     uint64_t below_moderate,
+                                     uint64_t below_degraded);
+
+static bool fleet_link_int_is(const struct json_value *data, const char *key,
+                              int64_t expected)
+{
+    const struct json_value *field = json_get(data, key);
+    return field && field->type == JSON_INT && json_get_int(field) == expected;
+}
+
+static int test_fleet_link_classification(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet.link classifies p95 latency and probe loss with exact backoff") {
+        static const struct {
+            bool loopback;
+            uint32_t sent;
+            uint64_t received, below_50ms, below_250ms;
+            int64_t loss;
+            const char *health;
+            const char *reason;
+            int64_t backoff_ms;
+        } cases[] = {
+            {true, 20, 20, 20, 20, 0, "fast", NULL, 0},
+            /* Nearest-rank p95 excludes one slow pong out of 20. */
+            {false, 20, 20, 19, 19, 0, "fast", NULL, 0},
+            {false, 20, 20, 18, 20, 0, "moderate", "moderate latency (p95 50-249ms)", 0},
+            {false, 21, 20, 20, 20, 476, "moderate", "packet loss detected (<5%)", 0},
+            {false, 20, 19, 19, 19, 500, "degraded", "packet loss detected (>=5%)", 1000},
+            {false, 20, 20, 18, 18, 0, "degraded", "high latency (p95 >= 250ms)", 1000},
+            {false, 21, 20, 18, 18, 476, "degraded", "high latency (p95 >= 250ms)", 1000},
+            {false, 10, 0, 0, 0, 10000, "unreachable", "no replies received", 2000},
+            {false, 0, 0, 0, 0, 10000, "unreachable", "no replies received", 2000},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct json_value data = {0};
+            json_set_object(&data);
+            bool written = zcl_fleet_link_push_diagnostics(
+                &data, cases[i].loopback, cases[i].sent, cases[i].received,
+                cases[i].below_50ms, cases[i].below_250ms);
+            const struct json_value *reason = json_get(&data, "slow_reason");
+            const char *transport = cases[i].loopback ? "udp_loopback" : "udp_direct";
+            bool correct = written &&
+                strcmp(json_get_str_or(&data, "transport", ""), transport) == 0 &&
+                strcmp(json_get_str_or(&data, "link_health", ""), cases[i].health) == 0 &&
+                fleet_link_int_is(&data, "loss_pct_x100", cases[i].loss) &&
+                fleet_link_int_is(&data, "recommended_backoff_ms", cases[i].backoff_ms) &&
+                reason && (cases[i].reason ? reason->type == JSON_STR &&
+                    strcmp(json_get_str(reason), cases[i].reason) == 0 : reason->type == JSON_NULL);
+            json_free(&data);
+            if (!correct)
+                printf("  fleet.link unexpected diagnostics for case %zu (%s)\n", i, cases[i].health);
+            ASSERT(correct);
+        }
+    } TEST_END
+    return failures;
+}
+
+static bool fleet_link_execute(const struct json_value *input,
+                               struct json_value *result,
+                               enum zcl_command_exit *exit_code)
+{
+    const struct zcl_command_registry *registry = zcl_command_catalog();
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(registry, "fleet.link.probe", NULL);
+    const struct zcl_command_context context = {
+        .registry = registry,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+    };
+    char wire[8192];
+    size_t n = spec ? zcl_command_registry_execute_json(
+        registry, spec, &context, input, false, spec->path, "normal",
+        0, 0, NULL, wire, sizeof(wire), exit_code) : 0;
+    return n > 0 && n < sizeof(wire) && json_read(result, wire, n);
+}
+
+static bool fleet_link_loopback_diagnostics(const struct json_value *data)
+{
+    const char *health = json_get_str_or(data, "link_health", "");
+    bool fast = strcmp(health, "fast") == 0;
+    bool degraded = strcmp(health, "degraded") == 0;
+    bool reachable = fast || degraded || strcmp(health, "moderate") == 0;
+    const struct json_value *reason = json_get(data, "slow_reason");
+    int64_t sent = json_get_int(json_get(data, "pings_sent"));
+    int64_t received = json_get_int(json_get(data, "pongs_recv"));
+    return strcmp(json_get_str_or(data, "transport", ""), "udp_loopback") == 0 &&
+           reachable && reason && reason->type == (fast ? JSON_NULL : JSON_STR) &&
+           fleet_link_int_is(data, "recommended_backoff_ms", degraded ? 1000 : 0) &&
+           sent > 0 && received > 0 && received <= sent &&
+           fleet_link_int_is(data, "loss_pct_x100", (sent - received) * 10000 / sent);
+}
+
+static int test_fleet_link_loopback(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet.link loopback reports diagnostics and preserves probe fields") {
+        struct json_value input = {0};
+        json_set_object(&input);
+        ASSERT(json_push_kv_int(&input, "seconds", 1));
+        struct json_value result = {0};
+        enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_FAILED;
+        bool rendered = fleet_link_execute(&input, &result, &exit_code);
+        json_free(&input);
+
+        const struct json_value *data = json_get(&result, "data");
+        static const char *const counters[] = {
+            "local_port", "peer_port", "rtt_us", "jitter_us", "loss_ppm",
+            "sent", "recv", "dropped_old", "dropped_auth", "dropped_malformed",
+            "pings_sent", "pongs_recv",
+        };
+        bool legacy = rendered && exit_code == ZCL_COMMAND_EXIT_OK &&
+                      json_get_bool(json_get(&result, "ok")) &&
+                      strcmp(json_get_str_or(data, "schema", ""),
+                             "zcl.fleet_link_probe.v1") == 0 &&
+                      strcmp(json_get_str_or(data, "mode", ""), "loopback") == 0;
+        for (size_t i = 0; i < sizeof(counters) / sizeof(counters[0]); i++) {
+            const struct json_value *field = json_get(data, counters[i]);
+            legacy &= field && field->type == JSON_INT;
+        }
+        bool diagnostics = fleet_link_loopback_diagnostics(data);
+        json_free(&result);
+        ASSERT(legacy);
+        ASSERT(diagnostics);
+    } TEST_END
+    return failures;
+}
+
+static int test_fleet_link_unreachable(void)
+{
+    int failures = 0;
+    TEST_CASE("fleet.link serializes unreachable backoff with the original error") {
+        const uint8_t material[GAMELINK_MATERIAL_BYTES] = {0};
+        struct gamelink silent = {.socket = -1};
+        ASSERT_EQ(gamelink_open(&silent, material, sizeof(material), false,
+                                "127.0.0.1:0", NULL, NULL), GAMELINK_OK);
+        char peer[32];
+        (void)snprintf(peer, sizeof(peer), "127.0.0.1:%u",
+                       (unsigned)silent.local_port);
+        struct json_value input = {0}, result = {0};
+        json_set_object(&input);
+        enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_OK;
+        bool rendered = json_push_kv_str(&input, "mode", "probe") &&
+                        json_push_kv_str(&input, "peer", peer) &&
+                        json_push_kv_str(&input, "key",
+                            "00000000000000000000000000000000"
+                            "00000000000000000000000000000000") &&
+                        json_push_kv_int(&input, "seconds", 1) &&
+                        fleet_link_execute(&input, &result, &exit_code);
+        gamelink_close(&silent);
+        json_free(&input);
+
+        const struct json_value *error = json_get(&result, "error");
+        const struct json_value *facts = json_get(error, "facts");
+        bool refused = rendered && exit_code == ZCL_COMMAND_EXIT_FAILED &&
+                       strcmp(json_get_str_or(error, "code", ""), "LINK_NO_PONG") == 0;
+        bool diagnostics = strcmp(json_get_str_or(facts, "transport", ""), "udp_direct") == 0 &&
+                           strcmp(json_get_str_or(facts, "link_health", ""), "unreachable") == 0 &&
+                           strcmp(json_get_str_or(facts, "slow_reason", ""), "no replies received") == 0 &&
+                           fleet_link_int_is(facts, "loss_pct_x100", 10000) &&
+                           fleet_link_int_is(facts, "recommended_backoff_ms", 2000);
+        json_free(&result);
+        ASSERT(refused);
+        ASSERT(diagnostics);
+    } TEST_END
+    return failures;
+}
+
 static int test_leaf_contract_rows(char *wire)
 {
     int failures = 0;
@@ -338,6 +508,9 @@ int test_leaf_smoke(void)
         (void)test_rm_rf_recursive(dir);
     } TEST_END
     failures += test_leaf_contract_rows(wire);
+    failures += test_fleet_link_classification();
+    failures += test_fleet_link_loopback();
+    failures += test_fleet_link_unreachable();
     free(wire);
     return failures;
 }

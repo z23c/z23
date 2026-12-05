@@ -44,6 +44,8 @@
 #define LINK_DEFAULT_SECONDS 2
 #define LINK_MAX_SECONDS 60
 #define LINK_KEY_HEX_CHARS 64
+#define LINK_MODERATE_US 50000u
+#define LINK_DEGRADED_US 250000u
 
 static void link_refuse(struct zcl_command_reply *reply, const char *code,
                         const char *message, const char *evidence)
@@ -104,6 +106,106 @@ static void link_push_stats(struct json_value *data,
                            (int64_t)stats->dropped_malformed);
     (void)json_push_kv_int(data, "pings_sent", (int64_t)stats->pings_sent);
     (void)json_push_kv_int(data, "pongs_recv", (int64_t)stats->pongs_recv);
+}
+
+struct link_diagnostics {
+    const char *health;
+    const char *reason;
+    int64_t backoff_ms;
+};
+
+/* Counts below each cutoff determine which band contains the nearest-rank
+ * p95 without storing RTTs. */
+static struct link_diagnostics link_classify(uint64_t received, int64_t loss,
+                                              uint64_t below_moderate,
+                                              uint64_t below_degraded)
+{
+    uint64_t p95_rank = received - received / 20u;
+    if (received == 0)
+        return (struct link_diagnostics){"unreachable", "no replies received", 2000};
+    if (loss >= 500)
+        return (struct link_diagnostics){"degraded", "packet loss detected (>=5%)", 1000};
+    if (below_degraded < p95_rank)
+        return (struct link_diagnostics){"degraded", "high latency (p95 >= 250ms)", 1000};
+    if (loss > 0)
+        return (struct link_diagnostics){"moderate", "packet loss detected (<5%)", 0};
+    if (below_moderate < p95_rank)
+        return (struct link_diagnostics){"moderate", "moderate latency (p95 50-249ms)", 0};
+    return (struct link_diagnostics){"fast", NULL, 0};
+}
+
+bool zcl_fleet_link_push_diagnostics(struct json_value *data, bool loopback,
+                                     uint32_t sent, uint64_t received,
+                                     uint64_t below_moderate,
+                                     uint64_t below_degraded);
+
+bool zcl_fleet_link_push_diagnostics(struct json_value *data, bool loopback,
+                                     uint32_t sent, uint64_t received,
+                                     uint64_t below_moderate,
+                                     uint64_t below_degraded)
+{
+    uint64_t lost = sent > received ? sent - received : 0;
+    int64_t loss = sent ? (int64_t)(lost * 10000u / sent) : 10000;
+    struct link_diagnostics diag = link_classify(received, loss, below_moderate,
+                                                 below_degraded);
+    const char *transport = loopback ? "udp_loopback" : "udp_direct";
+    return json_push_kv_str(data, "transport", transport) &&
+           json_push_kv_int(data, "loss_pct_x100", loss) &&
+           json_push_kv_str(data, "link_health", diag.health) &&
+           json_push_kv_str(data, "slow_reason", diag.reason) &&
+           json_push_kv_int(data, "recommended_backoff_ms", diag.backoff_ms);
+}
+
+struct link_latency {
+    const struct gamelink *probe;
+    uint64_t observed;
+    uint64_t below_moderate;
+    uint64_t below_degraded;
+};
+
+static void link_sample_pong(struct link_latency *latency)
+{
+    const struct gamelink *probe = latency->probe;
+    if (probe->stats.pongs_recv == latency->observed)
+        return;
+    latency->observed = probe->stats.pongs_recv;
+    latency->below_moderate += probe->rtt_us < LINK_MODERATE_US;
+    latency->below_degraded += probe->rtt_us < LINK_DEGRADED_US;
+}
+
+/* The probe reads its clock before replacing the last RTT, even when a
+ * single poll accepts several pongs. Capture each completed sample here. */
+static int64_t link_probe_now_ns(void *self)
+{
+    int64_t now = clock_now_monotonic_ns();
+    link_sample_pong(self);
+    return now;
+}
+
+static bool link_push_measurement(struct zcl_command_reply *reply,
+                                  const struct gamelink_stats *stats,
+                                  bool loopback, struct link_latency *latency)
+{
+    link_sample_pong(latency); /* The final pong may have no subsequent read. */
+    /* At most one ping per LINK_PING_INTERVAL_MS in the bounded window. */
+    uint32_t sent = (uint32_t)stats->pings_sent;
+    bool ok = zcl_fleet_link_push_diagnostics(&reply->data, loopback, sent,
+                                              stats->pongs_recv,
+                                              latency->below_moderate,
+                                              latency->below_degraded);
+    /* Failed commands expose only explicit facts through the result envelope. */
+    if (ok && stats->pongs_recv == 0) {
+        struct json_value facts = {0};
+        json_set_object(&facts);
+        ok = zcl_fleet_link_push_diagnostics(&facts, loopback, sent, 0, 0, 0) &&
+             json_push_kv(&reply->data, "failure_facts", &facts);
+        json_free(&facts);
+    }
+    if (ok)
+        return true;
+    link_refuse(reply, "LINK_DIAGNOSTICS_WRITE_FAILED",
+                "could not write the connection diagnostics", "data");
+    return false;
 }
 
 /* Wait for the socket to become readable, or for the deadline, whichever
@@ -227,8 +329,12 @@ static void link_run_loopback(const struct link_plan *plan,
     char endpoint[64];
     (void)snprintf(endpoint, sizeof endpoint, "127.0.0.1:%u",
                    (unsigned)echo.local_port);
+    struct link_latency latency = {.probe = &probe};
+    const clock_iface_t probe_clock = {
+        .now_monotonic_ns = link_probe_now_ns, .self = &latency,
+    };
     status = gamelink_open(&probe, material, sizeof material, true, plan->bind,
-                           endpoint, NULL);
+                           endpoint, &probe_clock);
     memset(material, 0, sizeof material);
     if (status != GAMELINK_OK) {
         gamelink_close(&echo);
@@ -245,6 +351,7 @@ static void link_run_loopback(const struct link_plan *plan,
                            (int64_t)probe.local_port);
     (void)json_push_kv_int(&reply->data, "peer_port", (int64_t)echo.local_port);
     link_push_stats(&reply->data, &stats);
+    bool measured = link_push_measurement(reply, &stats, true, &latency);
     gamelink_close(&probe);
     gamelink_close(&echo);
     if (stats.pongs_recv == 0) {
@@ -253,6 +360,8 @@ static void link_run_loopback(const struct link_plan *plan,
                     "probe");
         return;
     }
+    if (!measured)
+        return;
     reply->status = ZCL_COMMAND_STATUS_PASSED;
     reply->exit_code = ZCL_COMMAND_EXIT_OK;
 }
@@ -269,9 +378,13 @@ static void link_run_remote(const struct link_plan *plan,
     }
     bool probing = strcmp(plan->mode, "probe") == 0;
     struct gamelink link = {.socket = -1};
+    struct link_latency latency = {.probe = &link};
+    const clock_iface_t probe_clock = {
+        .now_monotonic_ns = link_probe_now_ns, .self = &latency,
+    };
     enum gamelink_status status =
         gamelink_open(&link, material, sizeof material, probing, plan->bind,
-                      probing ? plan->peer : NULL, NULL);
+                      probing ? plan->peer : NULL, probing ? &probe_clock : NULL);
     memset(material, 0, sizeof material);
     if (status != GAMELINK_OK) {
         link_refuse(reply, "LINK_OPEN_FAILED", gamelink_status_label(status),
@@ -288,6 +401,7 @@ static void link_run_remote(const struct link_plan *plan,
     (void)json_push_kv_str(&reply->data, "mode", plan->mode);
     (void)json_push_kv_int(&reply->data, "local_port", (int64_t)link.local_port);
     link_push_stats(&reply->data, &stats);
+    bool measured = !probing || link_push_measurement(reply, &stats, false, &latency);
     gamelink_close(&link);
     /* An echo endpoint has no round trip of its own to report; it passes when
      * it served its window. A probe that heard nothing back FAILS: the point
@@ -299,6 +413,8 @@ static void link_run_remote(const struct link_plan *plan,
                     "peer");
         return;
     }
+    if (!measured)
+        return;
     reply->status = ZCL_COMMAND_STATUS_PASSED;
     reply->exit_code = ZCL_COMMAND_EXIT_OK;
 }
