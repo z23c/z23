@@ -1,0 +1,359 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * purpose: GPU-aware dev.fleet.job placement constraints and telemetry. */
+#include "test/test_core.h"
+
+#include "command/native_command.h"
+#include "command/native_dev_fleet_job.h"
+#include "config/command_catalog.h"
+#include "json/json.h"
+#include "kernel/command_registry.h"
+
+struct fjt_call {
+    struct json_value input;
+    struct zcl_command_request request;
+    struct zcl_command_reply reply;
+};
+
+static unsigned fjt_transport_calls;
+
+static int fjt_transport(const char *const argv[], char *out, size_t cap,
+                         int timeout_ms, bool *timed_out)
+{
+    (void)timeout_ms;
+    ++fjt_transport_calls;
+    *timed_out = false;
+    if (strcmp(argv[6], "gpu24") || strcmp(argv[7], "/opt/z23-dev")) return -1;
+    static const char response[] =
+        "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,"
+        "\"data\":{\"state\":\"started\",\"job_id\":\"job1\","
+        "\"preflight_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}";
+    snprintf(out, cap, "%s", response);
+    return 0;
+}
+
+static bool fjt_begin(struct fjt_call *c, const char *input)
+{
+    json_init(&c->input);
+    memset(&c->request, 0, sizeof c->request);
+    zcl_command_reply_init(&c->reply, "zcl.dev_job.v1");
+    if (!json_read(&c->input, input, strlen(input))) return false;
+    c->request.input = &c->input;
+    return true;
+}
+
+static void fjt_end(struct fjt_call *c)
+{
+    zcl_command_reply_free(&c->reply);
+    json_free(&c->input);
+}
+
+static const struct json_value *fjt_rank(const struct fjt_call *c, size_t i)
+{
+    return json_at(json_get(&c->reply.data, "ranking"), i);
+}
+
+static const char *fjt_rank_str(const struct fjt_call *c, size_t i, const char *key)
+{
+    const char *s = json_get_str(json_get(fjt_rank(c, i), key));
+    return s ? s : "";
+}
+
+static int64_t fjt_int(const struct json_value *obj, const char *key)
+{
+    const struct json_value *v = json_get(obj, key);
+    return v && v->type == JSON_INT ? json_get_int(v) : -1;
+}
+
+static bool fjt_bool(const struct json_value *obj, const char *key)
+{
+    const struct json_value *v = json_get(obj, key);
+    return v && v->type == JSON_BOOL && json_get_bool(v);
+}
+
+static bool fjt_error(const struct fjt_call *c, const char *code)
+{
+    return c->reply.status != ZCL_COMMAND_STATUS_PASSED &&
+           !c->reply.error.mutated && !strcmp(c->reply.error.code, code);
+}
+
+static const char fjt_gpu_rows[] =
+    "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600},"
+    "{\"peer\":\"gpu8\",\"host_alias\":\"gpu8\",\"slot\":\"/opt/z23-dev\","
+    "\"reachable\":true,\"spare_cores_centi\":1200,\"gpu_count\":1,"
+    "\"gpu_available\":true,\"gpu_vram_mb\":8192},"
+    "{\"peer\":\"gpu24\",\"host_alias\":\"gpu24\",\"slot\":\"/opt/z23-dev\","
+    "\"reachable\":true,\"spare_cores_centi\":800,\"gpu_count\":1,"
+    "\"gpu_available\":true,\"gpu_vram_mb\":24576}]";
+
+static const char fjt_no_gpu_rows[] =
+    "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600,"
+    "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null},"
+    "{\"peer\":\"gpu8\",\"reachable\":true,\"spare_cores_centi\":1200,"
+    "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null},"
+    "{\"peer\":\"gpu24\",\"reachable\":true,\"spare_cores_centi\":800,"
+    "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null}]";
+
+static int fjt_require_gpu(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job GPU placement: require_gpu skips faster CPU-only rows") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"require_gpu\":true,\"candidates\":"
+            "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600},"
+            "{\"peer\":\"gpu\",\"reachable\":true,\"spare_cores_centi\":800,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&c.reply.data, "selected"), "peer")), "gpu");
+        ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 1);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "exclude_reason"), "no_gpu");
+        ASSERT(fjt_bool(fjt_rank(&c, 0), "gpu_available"));
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "gpu_count"), 1);
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "gpu_vram_mb"), 24576);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: auto start selects the GPU peer") {
+        struct fjt_call c;
+        fjt_transport_calls = 0;
+        zcl_fleet_job_set_test_transport(fjt_transport);
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"start\",\"peer\":\"auto\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"require_gpu\":true,\"candidates\":"
+            "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600,"
+            "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null},"
+            "{\"peer\":\"gpu24\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,"
+            "\"spare_cores_centi\":800,\"gpu_count\":1,\"gpu_available\":true,"
+            "\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_transport_calls, 1);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "peer")), "gpu24");
+        const struct json_value *placement = json_get(&c.reply.data, "placement");
+        ASSERT_STR_EQ(json_get_str(json_get(placement, "selected_peer")), "gpu24");
+        ASSERT(fjt_bool(placement, "gpu_available"));
+        ASSERT_EQ(fjt_int(placement, "gpu_count"), 1);
+        ASSERT_EQ(fjt_int(placement, "gpu_vram_mb"), 24576);
+        fjt_end(&c);
+        zcl_fleet_job_set_test_transport(NULL);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fjt_vram_and_fail_closed(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job GPU placement: min_vram_mb selects sufficient memory") {
+        struct fjt_call c;
+        char input[2048];
+        ASSERT(snprintf(input, sizeof input,
+            "{\"operation\":\"place\",\"min_vram_mb\":16000,\"candidates\":%s}",
+            fjt_gpu_rows) > 0);
+        ASSERT(fjt_begin(&c, input));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&c.reply.data, "selected"), "peer")), "gpu24");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "peer"), "cpu-fast");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "exclude_reason"), "no_gpu");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 2, "peer"), "gpu8");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 2, "exclude_reason"), "insufficient_vram");
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: no qualifying row fails closed") {
+        static const struct { const char *constraint, *first, *second, *third; } cases[] = {
+            {"\"require_gpu\":true", "no_gpu", "no_gpu", "no_gpu"},
+            {"\"min_vram_mb\":32768", "no_gpu", "insufficient_vram", "insufficient_vram"},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+            struct fjt_call c;
+            char input[2048];
+            ASSERT(snprintf(input, sizeof input,
+                "{\"operation\":\"place\",%s,\"candidates\":%s}",
+                cases[i].constraint, i == 0 ? fjt_no_gpu_rows : fjt_gpu_rows) > 0);
+            ASSERT(fjt_begin(&c, input));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+            ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 0);
+            ASSERT_STR_EQ(fjt_rank_str(&c, 0, "exclude_reason"), cases[i].first);
+            ASSERT_STR_EQ(fjt_rank_str(&c, 1, "exclude_reason"), cases[i].second);
+            ASSERT_STR_EQ(fjt_rank_str(&c, 2, "exclude_reason"), cases[i].third);
+            fjt_end(&c);
+        }
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: unknown VRAM follows the constraint") {
+        static const char row[] =
+            "{\"peer\":\"gpu\",\"reachable\":true,\"spare_cores_centi\":800,"
+            "\"gpu_count\":2,\"gpu_available\":true,\"gpu_vendor\":\"amd\","
+            "\"gpu_vram_mb\":null}";
+        struct fjt_call c;
+        char input[1024];
+        ASSERT(snprintf(input, sizeof input,
+            "{\"operation\":\"place\",\"require_gpu\":true,\"candidates\":[%s]}", row) > 0);
+        ASSERT(fjt_begin(&c, input));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&c.reply.data, "selected"), "peer")), "gpu");
+        ASSERT(fjt_bool(fjt_rank(&c, 0), "gpu_available"));
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "gpu_count"), 2);
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "gpu_vram_mb"), 0);
+        fjt_end(&c);
+        ASSERT(snprintf(input, sizeof input,
+            "{\"operation\":\"place\",\"min_vram_mb\":1,\"candidates\":[%s]}", row) > 0);
+        ASSERT(fjt_begin(&c, input));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "exclude_reason"), "insufficient_vram");
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fjt_malformed(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job GPU placement: malformed candidate telemetry is refused") {
+        static const char *const fields[] = {
+            "\"gpu_count\":-1", "\"gpu_count\":257", "\"gpu_count\":true",
+            "\"gpu_available\":-1", "\"gpu_available\":257", "\"gpu_available\":\"yes\"",
+            "\"gpu_available\":123", "\"gpu_available\":true",
+            "\"gpu_count\":1,\"gpu_available\":false", "\"gpu_count\":0,\"gpu_available\":true",
+            "\"gpu_vram_mb\":-1", "\"gpu_vram_mb\":16777217", "\"gpu_vram_mb\":\"8192\"",
+            "\"gpu_vram_mb\":8192", "\"gpu_count\":0,\"gpu_vram_mb\":8192",
+        };
+        for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
+            struct fjt_call c;
+            char input[1024];
+            ASSERT(snprintf(input, sizeof input,
+                "{\"operation\":\"place\",\"candidates\":[{\"peer\":\"bad\","
+                "\"reachable\":true,\"spare_cores_centi\":800,%s}]}", fields[i]) > 0);
+            ASSERT(fjt_begin(&c, input));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            ASSERT(fjt_error(&c, "INVALID_CANDIDATES"));
+            fjt_end(&c);
+        }
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: invalid constraints are refused") {
+        static const char *const constraints[] = {
+            "\"require_gpu\":1", "\"require_gpu\":\"true\"",
+            "\"min_vram_mb\":true", "\"min_vram_mb\":1.5",
+            "\"min_vram_mb\":-1", "\"min_vram_mb\":1048577",
+        };
+        for (size_t i = 0; i < sizeof constraints / sizeof constraints[0]; ++i) {
+            struct fjt_call c;
+            char input[1024];
+            ASSERT(snprintf(input, sizeof input,
+                "{\"operation\":\"place\",%s,\"candidates\":[]}", constraints[i]) > 0);
+            ASSERT(fjt_begin(&c, input));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            ASSERT(fjt_error(&c, "INVALID_INPUT"));
+            fjt_end(&c);
+        }
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: non-placement operations reject constraints") {
+        static const char *const inputs[] = {
+            "{\"operation\":\"wait\",\"job_id\":\"job1\",\"require_gpu\":false}",
+            "{\"operation\":\"wait\",\"job_id\":\"job1\",\"min_vram_mb\":0}",
+            "{\"operation\":\"start\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"require_gpu\":true}",
+            "{\"operation\":\"start\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"min_vram_mb\":1}",
+        };
+        for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; ++i) {
+            struct fjt_call c;
+            ASSERT(fjt_begin(&c, inputs[i]));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            ASSERT(fjt_error(&c, "INVALID_INPUT"));
+            fjt_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fjt_default_and_ties(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job GPU placement: default CPU order is unchanged") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"candidates\":"
+            "[{\"peer\":\"gpu\",\"reachable\":true,\"spare_cores_centi\":800,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576},"
+            "{\"peer\":\"cpu\",\"reachable\":true,\"spare_cores_centi\":1200}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "peer"), "cpu");
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "score"), 1200);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "peer"), "gpu");
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 1), "score"), 800);
+        ASSERT(!json_get(fjt_rank(&c, 0), "gpu_available"));
+        ASSERT(fjt_bool(fjt_rank(&c, 1), "gpu_available"));
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 1), "gpu_count"), 1);
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: GPU ranking keeps deterministic ties") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"require_gpu\":true,\"candidates\":"
+            "[{\"peer\":\"first\",\"reachable\":true,\"spare_cores_centi\":800,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":8192},"
+            "{\"peer\":\"second\",\"reachable\":true,\"spare_cores_centi\":800,"
+            "\"gpu_count\":2,\"gpu_available\":true,\"gpu_vram_mb\":24576}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "peer"), "first");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "peer"), "second");
+        fjt_end(&c);
+        PASS();
+    }
+
+    TEST("dev.fleet.job GPU placement: registry admits both constraints") {
+        const struct zcl_command_spec *spec = zcl_command_registry_find(
+            zcl_command_catalog(), "dev.fleet.job", NULL);
+        struct fjt_call c;
+        char why[256];
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"require_gpu\":true,\"min_vram_mb\":16000,"
+            "\"candidates\":[{\"peer\":\"gpu\",\"reachable\":true,"
+            "\"spare_cores_centi\":800,\"gpu_count\":1,\"gpu_available\":true,"
+            "\"gpu_vram_mb\":24576}]}"));
+        ASSERT(spec && zcl_command_registry_input_validate(spec, &c.input, why, sizeof why));
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+int test_dev_fleet_job(void);
+int test_dev_fleet_job(void)
+{
+    int failures = 0;
+    failures += fjt_require_gpu();
+    failures += fjt_vram_and_fail_closed();
+    failures += fjt_malformed();
+    failures += fjt_default_and_ties();
+    if (!failures) printf("test_dev_fleet_job: all passed\n");
+    else printf("test_dev_fleet_job: %d FAILED\n", failures);
+    return failures;
+}

@@ -332,11 +332,17 @@ struct fj_row {
     int64_t running;
     int64_t mem_mib; /* INT64_MIN when the row did not report memory */
     int64_t rtt_ms;
+    int64_t gpu_count;
+    int64_t gpu_available;
+    int64_t gpu_vram_mb;
     int64_t score;
     size_t index;
     bool reachable;
     bool no_route;
     bool eligible;
+    bool has_gpu_count;
+    bool has_gpu_available;
+    bool has_gpu_vram;
     const char *exclude;
 };
 
@@ -456,6 +462,27 @@ static bool fj_place_spare(const struct json_value *row, const struct fj_row *m,
     return true;
 }
 
+static bool fj_place_gpu(const struct json_value *row, struct fj_row *m)
+{
+    const struct json_value *count = json_get(row, "gpu_count");
+    const struct json_value *available = json_get(row, "gpu_available");
+    const struct json_value *vram = json_get(row, "gpu_vram_mb");
+    m->has_gpu_count = count && count->type != JSON_NULL;
+    m->has_gpu_available = available && available->type != JSON_NULL;
+    m->has_gpu_vram = vram && vram->type != JSON_NULL;
+    if (available && available->type != JSON_NULL && available->type != JSON_BOOL)
+        return false;
+    bool gpu_available = available && available->type == JSON_BOOL && json_get_bool(available);
+    m->gpu_available = gpu_available ? 1 : 0;
+    if (!fj_place_int(row, "gpu_count", 0, 256, &m->gpu_count) ||
+        !fj_place_int(row, "gpu_vram_mb", 0, 16777216, &m->gpu_vram_mb))
+        return false;
+    if (gpu_available != (m->gpu_count > 0) ||
+        (m->gpu_vram_mb > 0 && m->gpu_count == 0))
+        return false;
+    return true;
+}
+
 /* One candidate row, validated strictly into a fixed shape. Unknown row
  * fields (the rest of a fleet.vitals.table row) are ignored. */
 static bool fj_place_row(const struct json_value *row, struct fj_row *m,
@@ -475,7 +502,7 @@ static bool fj_place_row(const struct json_value *row, struct fj_row *m,
         m->dispatch_error = slot_ok ? fj_dispatch_route(row, m, fallback) : "invalid_dispatch_route";
     else if (!slot_ok)
         return false;
-    if (!fj_place_arch(row, m->arch, sizeof m->arch)) return false;
+    if (!fj_place_arch(row, m->arch, sizeof m->arch) || !fj_place_gpu(row, m)) return false;
     return fj_place_int(row, "jobs_running", 0, FJ_PLACE_JOBS_MAX, &m->running) &&
            fj_place_int(row, "jobs_queued", 0, FJ_PLACE_JOBS_MAX, &m->queued) &&
            fj_place_int(row, "mem_avail_mib", -1, FJ_PLACE_MEM_MAX_MIB, &m->mem_mib) &&
@@ -527,7 +554,8 @@ static void fj_place_score(struct fj_row *m)
  * unreachable: a real fleet.vitals.table no-route row carries both
  * source "no_route" and reachable false, and no_route is the honest
  * reason. */
-static void fj_place_filter(struct fj_row *m, const char *required_arch)
+static void fj_place_filter(struct fj_row *m, const char *required_arch,
+                            bool require_gpu, int64_t min_vram_mb)
 {
     if (m->no_route) m->exclude = "no_route";
     else if (!m->reachable) m->exclude = "unreachable";
@@ -536,6 +564,10 @@ static void fj_place_filter(struct fj_row *m, const char *required_arch)
     else if (m->mem_mib >= 0 && m->mem_mib < FJ_PLACE_MEM_FLOOR_MIB)
         m->exclude = "insufficient_memory";
     else if (m->dispatch_error) m->exclude = m->dispatch_error;
+    else if ((require_gpu || min_vram_mb > 0) &&
+             (m->gpu_available == 0 || m->gpu_count == 0)) m->exclude = "no_gpu";
+    else if (min_vram_mb > 0 && m->gpu_vram_mb < min_vram_mb)
+        m->exclude = "insufficient_vram";
     else m->eligible = true;
 }
 
@@ -572,7 +604,18 @@ static size_t fj_place_order(const struct fj_row *m, size_t count,
     return eligible;
 }
 
-static bool fj_place_rank_row(struct json_value *arr, const struct fj_row *m)
+static bool fj_place_gpu_summary(struct json_value *row, const struct fj_row *m,
+                                 bool constrained)
+{
+    if (!constrained && !m->has_gpu_count && !m->has_gpu_available && !m->has_gpu_vram)
+        return true;
+    return json_push_kv_int(row, "gpu_count", m->gpu_count) &&
+           json_push_kv_bool(row, "gpu_available", m->gpu_available != 0) &&
+           json_push_kv_int(row, "gpu_vram_mb", m->gpu_vram_mb);
+}
+
+static bool fj_place_rank_row(struct json_value *arr, const struct fj_row *m,
+                              bool constrained)
 {
     struct json_value row;
     json_init(&row);
@@ -581,7 +624,8 @@ static bool fj_place_rank_row(struct json_value *arr, const struct fj_row *m)
               json_push_kv_bool(&row, "eligible", m->eligible) &&
               json_push_kv_int(&row, "spare_cores_centi", m->spare) &&
               json_push_kv_int(&row, "jobs_queued", m->queued) &&
-              json_push_kv_int(&row, "rtt_ms", m->rtt_ms);
+              json_push_kv_int(&row, "rtt_ms", m->rtt_ms) &&
+              fj_place_gpu_summary(&row, m, constrained);
     if (ok && m->eligible) ok = json_push_kv_int(&row, "score", m->score);
     if (ok && !m->eligible) ok = json_push_kv_str(&row, "exclude_reason", m->exclude);
     if (ok) ok = json_push_back(arr, &row);
@@ -597,7 +641,8 @@ static void fj_place_reason(char reason[160], const struct fj_row *m)
         (long long)m->rtt_ms);
 }
 
-static bool fj_place_selected(struct zcl_command_reply *reply, const struct fj_row *m)
+static bool fj_place_selected(struct zcl_command_reply *reply, const struct fj_row *m,
+                              bool constrained)
 {
     char reason[160];
     fj_place_reason(reason, m);
@@ -610,6 +655,7 @@ static bool fj_place_selected(struct zcl_command_reply *reply, const struct fj_r
               json_push_kv_int(&sel, "spare_cores_centi", m->spare) &&
               json_push_kv_int(&sel, "jobs_queued", m->queued) &&
               json_push_kv_int(&sel, "rtt_ms", m->rtt_ms) &&
+              fj_place_gpu_summary(&sel, m, constrained) &&
               json_push_kv_str(&sel, "reason", reason);
     if (ok) ok = json_push_kv(&reply->data, "selected", &sel);
     json_free(&sel);
@@ -620,7 +666,7 @@ static bool fj_place_selected(struct zcl_command_reply *reply, const struct fj_r
  * machine, and the no-eligible answer. */
 static bool fj_place_reply(struct zcl_command_reply *reply,
                            const struct fj_row *m, size_t count,
-                           const size_t *order, size_t eligible)
+                           const size_t *order, size_t eligible, bool constrained)
 {
     struct json_value ranking, null;
     json_init(&ranking);
@@ -629,11 +675,11 @@ static bool fj_place_reply(struct zcl_command_reply *reply,
     json_set_null(&null);
     bool ok = true;
     for (size_t i = 0; ok && i < count; i++)
-        ok = fj_place_rank_row(&ranking, &m[order[i]]);
+        ok = fj_place_rank_row(&ranking, &m[order[i]], constrained);
     ok = ok && json_push_kv_int(&reply->data, "candidate_count", (int64_t)count) &&
          json_push_kv_int(&reply->data, "eligible_count", (int64_t)eligible) &&
          json_push_kv(&reply->data, "ranking", &ranking);
-    if (ok && eligible) ok = fj_place_selected(reply, &m[order[0]]);
+    if (ok && eligible) ok = fj_place_selected(reply, &m[order[0]], constrained);
     if (ok && !eligible)
         ok = json_push_kv(&reply->data, "selected", &null) &&
              json_push_kv_str(&reply->data, "advice", "no eligible peer available");
@@ -642,8 +688,7 @@ static bool fj_place_reply(struct zcl_command_reply *reply,
     return ok;
 }
 
-/* place reads only candidates and required_arch; keys that belong to
- * start or wait are refused, not ignored. */
+/* place reads only placement keys; start and wait keys are refused. */
 static bool fj_place_keys_clean(const struct json_value *input,
                                 struct zcl_command_reply *reply)
 {
@@ -654,7 +699,7 @@ static bool fj_place_keys_clean(const struct json_value *input,
     for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; i++) {
         if (json_get(input, rejected[i])) {
             fj_fail(reply, "INVALID_INPUT",
-                    "place takes only candidates and required_arch");
+                    "place takes only placement constraint keys");
             return false;
         }
     }
@@ -665,6 +710,13 @@ struct fj_placement {
     struct fj_row rows[FJ_PLACE_MAX];
     size_t count, eligible, order[FJ_PLACE_MAX];
 };
+
+static bool fj_gpu_constrained(const struct json_value *input)
+{
+    const struct json_value *require = json_get(input, "require_gpu");
+    const struct json_value *vram = json_get(input, "min_vram_mb");
+    return (require && json_get_bool(require)) || (vram && json_get_int(vram) > 0);
+}
 
 static bool fj_evaluate(const struct json_value *input, const struct json_value *candidates,
                         bool roster, const char *fallback, struct fj_placement *p,
@@ -678,10 +730,14 @@ static bool fj_evaluate(const struct json_value *input, const struct json_value 
         return false;
     }
     const char *arch = fj_str(input, "required_arch");
+    const struct json_value *require = json_get(input, "require_gpu");
+    const struct json_value *vram = json_get(input, "min_vram_mb");
+    bool require_gpu = require && json_get_bool(require);
+    int64_t min_vram_mb = vram ? json_get_int(vram) : 0;
     for (size_t i = 0; i < p->count; i++) {
         p->rows[i].index = i;
         fj_place_score(&p->rows[i]);
-        fj_place_filter(&p->rows[i], arch);
+        fj_place_filter(&p->rows[i], arch, require_gpu, min_vram_mb);
     }
     p->eligible = fj_place_order(p->rows, p->count, p->order);
     return true;
@@ -694,8 +750,13 @@ static void fj_place(const struct zcl_command_request *request,
     struct fj_placement p = {0};
     if (!fj_evaluate(request->input, json_get(request->input, "candidates"), false, NULL, &p, reply))
         return;
-    if (!fj_place_reply(reply, p.rows, p.count, p.order, p.eligible)) {
+    bool constrained = fj_gpu_constrained(request->input);
+    if (!fj_place_reply(reply, p.rows, p.count, p.order, p.eligible, constrained)) {
         fj_fail(reply, "PLACE_REPLY_FAILED", "could not build the placement reply");
+        return;
+    }
+    if (constrained && !p.eligible) {
+        fj_fail(reply, "NO_ELIGIBLE_PEER", "no eligible peer available");
         return;
     }
     reply->status = ZCL_COMMAND_STATUS_PASSED;
@@ -734,7 +795,7 @@ static bool fj_auto_evaluate(const struct zcl_command_request *request, const ch
 }
 
 static bool fj_auto_summary(struct json_value *summary, const struct fj_placement *p,
-                            const struct fj_row *m)
+                            const struct fj_row *m, bool constrained)
 {
     char reason[160];
     fj_place_reason(reason, m);
@@ -743,6 +804,7 @@ static bool fj_auto_summary(struct json_value *summary, const struct fj_placemen
            json_push_kv_str(summary, "selected_peer", m->peer) &&
            json_push_kv_int(summary, "score", m->score) &&
            json_push_kv_str(summary, "reason", reason) &&
+           fj_place_gpu_summary(summary, m, constrained) &&
            json_push_kv_int(summary, "eligible_count", (int64_t)p->eligible) &&
            json_push_kv_int(summary, "considered_count", (int64_t)p->count);
 }
@@ -754,15 +816,16 @@ static void fj_auto_start(const struct zcl_command_request *request,
 {
     struct fj_placement p = {0};
     if (!fj_auto_evaluate(request, slot, &p, reply)) return;
+    bool constrained = fj_gpu_constrained(request->input);
     if (!p.eligible) {
-        bool ok = fj_place_reply(reply, p.rows, p.count, p.order, 0);
+        bool ok = fj_place_reply(reply, p.rows, p.count, p.order, 0, constrained);
         fj_fail(reply, ok ? "NO_ELIGIBLE_PEER" : "PLACE_REPLY_FAILED",
                 ok ? "no eligible peer available" : "could not build the placement reply");
         return;
     }
     const struct fj_row *m = &p.rows[p.order[0]];
     struct json_value summary = {0};
-    if (fj_auto_summary(&summary, &p, m))
+    if (fj_auto_summary(&summary, &p, m, constrained))
         fj_remote(reply, m->target, m->slot, "start", cwd, head, task, group, "", 60, no_cache, &summary);
     else
         fj_fail(reply, "PLACE_REPLY_FAILED", "could not build the placement summary");
@@ -788,17 +851,41 @@ static bool fj_input_shape(const struct json_value *input)
     return !json_get(input, "peer_binary") || json_get(input, "peer");
 }
 
+static bool fj_gpu_input_valid(const struct json_value *input)
+{
+    const struct json_value *require = json_get(input, "require_gpu");
+    const struct json_value *vram = json_get(input, "min_vram_mb");
+    if (require && require->type != JSON_BOOL) return false;
+    if (vram && (vram->type != JSON_INT || json_get_int(vram) < 0 ||
+                 json_get_int(vram) > 1048576)) return false;
+    return true;
+}
+
+static bool fj_placement_keys_valid(const struct json_value *input, const char *op,
+                                    bool automatic, struct zcl_command_reply *reply)
+{
+    static const char *const keys[] = {
+        "candidates", "required_arch", "require_gpu", "min_vram_mb"
+    };
+    if (!strcmp(op, "place") || automatic) return true;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+        if (json_get(input, keys[i])) {
+            fj_fail(reply, "INVALID_INPUT", "placement constraints are only valid when placing");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool fj_operation_valid(const struct json_value *input, const char *op,
                                const char *task, bool automatic, struct zcl_command_reply *reply)
 {
+    if (!fj_gpu_input_valid(input)) {
+        fj_fail(reply, "INVALID_INPUT", "invalid GPU placement constraint"); return false;
+    }
+    if (!fj_placement_keys_valid(input, op, automatic, reply)) return false;
     if (json_get(input, "no_cache") && (strcmp(op, "start") || strcmp(task, "test"))) {
         fj_fail(reply, "INVALID_INPUT", "no_cache is only valid when starting a test"); return false;
-    }
-    if (json_get(input, "candidates") && strcmp(op, "place") && !automatic) {
-        fj_fail(reply, "INVALID_INPUT", "candidates is only valid when placing"); return false;
-    }
-    if (json_get(input, "required_arch") && strcmp(op, "place") && !automatic) {
-        fj_fail(reply, "INVALID_INPUT", "required_arch is only valid when placing"); return false;
     }
     if (strcmp(op, "start") && strcmp(op, "wait") && strcmp(op, "place")) {
         fj_fail(reply, "INVALID_INPUT", "operation must be start, wait or place"); return false;
