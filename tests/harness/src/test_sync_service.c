@@ -456,6 +456,9 @@ static int test_sync_service_reject_probe_rate_limit(void)
         ASSERT(syncsvc_should_probe_after_reject(
             1000, 1000 - SYNC_REJECT_PROBE_INTERVAL_SECS));
         ASSERT(syncsvc_should_probe_after_reject(1000, 500));
+        ASSERT(!syncsvc_should_probe_after_reject(999, 1000));
+        ASSERT(!syncsvc_should_probe_after_reject(INT64_MIN, 1));
+        ASSERT(syncsvc_should_probe_after_reject(INT64_MAX, 1));
         PASS();
     } _test_next:;
 
@@ -481,6 +484,12 @@ static int test_sync_service_reject_probe_pending(void)
         /* Interval elapsed → fires. */
         ASSERT(syncsvc_should_fire_reject_probe(
             &node, 1000 + SYNC_REJECT_PROBE_INTERVAL_SECS));
+        ASSERT(!syncsvc_should_fire_reject_probe(&node, 999));
+        ASSERT(atomic_load(&node.last_reject_probe_time) == 999);
+        ASSERT(!syncsvc_should_fire_reject_probe(
+            &node, 999 + SYNC_REJECT_PROBE_INTERVAL_SECS - 1));
+        ASSERT(syncsvc_should_fire_reject_probe(
+            &node, 999 + SYNC_REJECT_PROBE_INTERVAL_SECS));
         /* Never probed (stamp 0) → fires immediately. */
         node.last_reject_probe_time = 0;
         ASSERT(syncsvc_should_fire_reject_probe(&node, 42));
@@ -665,6 +674,93 @@ static int test_sync_service_assigns_peer_blocks(void)
     return failures;
 }
 
+static int test_sync_service_rejects_malformed_block_assignment(void)
+{
+    int failures = 0;
+
+    TEST("sync_service refuses malformed peer ids without consuming queue entries") {
+        struct p2p_node node = {0};
+        struct download_manager dm;
+        struct sync_block_assignment plan;
+        struct sync_block_batch batch;
+        struct uint256 hash = {0};
+        struct uint256 assigned[DL_WINDOW_SIZE];
+        int32_t height = 10;
+        uint64_t requested, received, timed_out, in_flight, queued;
+
+        node.id = -1;
+        node.state = PEER_HANDSHAKE_COMPLETE;
+        node.starting_height = 200;
+        hash.data[0] = 1;
+        dl_init(&dm);
+        ASSERT(dl_queue_blocks(&dm, &hash, &height, 1) == 1);
+
+        syncsvc_plan_block_assignment(&plan, &node, 0, 100);
+        ASSERT(!plan.should_assign);
+        syncsvc_assign_peer_blocks(&batch, &dm, &node, assigned,
+                                   DL_WINDOW_SIZE, 100);
+        ASSERT(!batch.should_assign);
+        ASSERT(batch.assigned == 0);
+        dl_get_stats(&dm, &requested, &received, &timed_out, &in_flight,
+                     &queued);
+        ASSERT(in_flight == 0);
+        ASSERT(queued == 1);
+        ASSERT(dm.num_peers == 0);
+        dl_free(&dm);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
+static int test_sync_service_disconnect_failover_requeues_window(void)
+{
+    int failures = 0;
+
+    TEST("sync_service fails over a disconnected peer window without leaks") {
+        struct p2p_node stalled = {0}, replacement = {0};
+        struct download_manager dm;
+        struct sync_block_batch batch;
+        struct uint256 hashes[3] = {0};
+        struct uint256 assigned[DL_WINDOW_SIZE];
+        int32_t heights[3] = {10, 11, 12};
+        struct dl_diagnostics diagnostics;
+        uint64_t requested, received, timed_out, in_flight, queued;
+
+        stalled.id = 31;
+        stalled.state = PEER_HANDSHAKE_COMPLETE;
+        stalled.starting_height = 200;
+        replacement.id = 32;
+        replacement.state = PEER_HANDSHAKE_COMPLETE;
+        replacement.starting_height = 200;
+        for (size_t i = 0; i < 3; ++i)
+            hashes[i].data[0] = (uint8_t)(i + 1);
+        dl_init(&dm);
+        ASSERT(dl_queue_blocks(&dm, hashes, heights, 3) == 3);
+
+        syncsvc_assign_peer_blocks(&batch, &dm, &stalled, assigned, 2, 100);
+        ASSERT(batch.assigned == 2);
+        ASSERT(dl_peer_in_flight(&dm, (uint32_t)stalled.id) == 2);
+        ASSERT(dl_peer_disconnected(&dm, (uint32_t)stalled.id) == 2);
+        ASSERT(dl_peer_in_flight(&dm, (uint32_t)stalled.id) == 0);
+        dl_get_stats(&dm, &requested, &received, &timed_out, &in_flight,
+                     &queued);
+        ASSERT(in_flight == 0);
+        ASSERT(queued == 3);
+
+        syncsvc_assign_peer_blocks(&batch, &dm, &replacement, assigned, 3, 100);
+        ASSERT(batch.assigned == 3);
+        ASSERT(dl_peer_in_flight(&dm, (uint32_t)replacement.id) == 3);
+        dl_get_diagnostics(&dm, &diagnostics);
+        ASSERT(diagnostics.total_orphaned == 2);
+        ASSERT(diagnostics.accounting_drift == 0);
+        dl_free(&dm);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
 static int test_sync_service_body_stall_disconnect(void)
 {
     int failures = 0;
@@ -786,6 +882,16 @@ static int test_sync_service_body_dark_disconnect(void)
         ASSERT(!syncsvc_should_disconnect_body_dark_peer(
                    NULL, our_height, 5, SYNC_BODY_STALL_MIN_TIMEOUTS,
                    last_body, now));
+
+        ASSERT(syncsvc_should_disconnect_body_dark_peer(
+                   &node, our_height, 5, SYNC_BODY_STALL_MIN_TIMEOUTS,
+                   last_body, last_body + SYNC_BODY_STALL_TIMEOUT_SECS));
+        ASSERT(!syncsvc_should_disconnect_body_dark_peer(
+                   &node, our_height, 5, SYNC_BODY_STALL_MIN_TIMEOUTS,
+                   last_body, last_body - 1));
+        ASSERT(!syncsvc_should_disconnect_body_dark_peer(
+                   &node, our_height, 5, SYNC_BODY_STALL_MIN_TIMEOUTS,
+                   1, INT64_MIN));
 
         PASS();
     } _test_next:;
@@ -2070,6 +2176,9 @@ static int test_sync_service_tip_stale_warning_throttle(void)
         snapshot.tip_stale = false;
         node.inbound = false;
         ASSERT(!syncsvc_should_warn_tip_stale(&snapshot, &node, 2000));
+
+        snapshot.tip_stale = true;
+        ASSERT(!syncsvc_should_warn_tip_stale(&snapshot, &node, INT64_MIN));
         PASS();
     } _test_next:;
 
@@ -2186,6 +2295,30 @@ static int test_sync_service_valid_block_transition(void)
     return failures;
 }
 
+static int test_sync_service_valid_block_height_boundaries(void)
+{
+    int failures = 0;
+
+    TEST("sync_service accepts an INT_MAX tip without signed height overflow") {
+        struct p2p_node node = {0};
+        struct sync_block_acceptance result;
+
+        node.id = 23;
+        node.state = PEER_SYNCING_BLOCKS;
+        node.starting_height = INT_MAX;
+        syncsvc_note_valid_block(&result, &node, SYNC_BLOCKS_DOWNLOAD,
+                                 INT_MAX, INT_MAX - 1, 0, INT_MAX,
+                                 BODY_HISTORY_COMPLETE);
+        ASSERT(result.reached_peer_tip);
+        ASSERT(result.should_set_sync_state);
+        ASSERT(result.next_sync_state == SYNC_AT_TIP);
+        ASSERT(result.should_update_peer_state);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
 static int test_sync_service_valid_block_waits_for_headers(void)
 {
     int failures = 0;
@@ -2259,7 +2392,8 @@ static int test_sync_service_builds_alt_recovery_plan(void)
         struct p2p_node node;
         struct sync_stall_recovery recovery;
         struct uint256 hg = {0}, h1 = {0}, h2 = {0}, h3 = {0}, h4 = {0};
-        struct block_index g, b1, alt2, alt3, fork2;
+        struct uint256 hf = {0};
+        struct block_index g, b1, alt2, alt3, fork2, failed2;
 
         memset(&node, 0, sizeof(node));
         memset(&g, 0, sizeof(g));
@@ -2267,24 +2401,30 @@ static int test_sync_service_builds_alt_recovery_plan(void)
         memset(&alt2, 0, sizeof(alt2));
         memset(&alt3, 0, sizeof(alt3));
         memset(&fork2, 0, sizeof(fork2));
+        memset(&failed2, 0, sizeof(failed2));
         main_state_init(&ms);
         block_index_init(&g);
         block_index_init(&b1);
         block_index_init(&alt2);
         block_index_init(&alt3);
         block_index_init(&fork2);
+        block_index_init(&failed2);
 
         hg.data[0] = 1; h1.data[0] = 2; h2.data[0] = 3; h3.data[0] = 4; h4.data[0] = 5;
+        hf.data[0] = 6;
         g.phashBlock = &hg; g.nHeight = 0;
         b1.phashBlock = &h1; b1.nHeight = 1; b1.pprev = &g;
         alt2.phashBlock = &h2; alt2.nHeight = 2; alt2.pprev = &b1;
         alt3.phashBlock = &h3; alt3.nHeight = 3; alt3.pprev = &alt2;
         fork2.phashBlock = &h4; fork2.nHeight = 2; fork2.pprev = &g;
+        failed2.phashBlock = &hf; failed2.nHeight = 2; failed2.pprev = &b1;
+        failed2.nStatus = BLOCK_HAVE_DATA | BLOCK_FAILED_VALID;
         test_block_map_insert(&ms.map_block_index, &hg, &g);
         test_block_map_insert(&ms.map_block_index, &h1, &b1);
         test_block_map_insert(&ms.map_block_index, &h2, &alt2);
         test_block_map_insert(&ms.map_block_index, &h3, &alt3);
         test_block_map_insert(&ms.map_block_index, &h4, &fork2);
+        test_block_map_insert(&ms.map_block_index, &hf, &failed2);
         ASSERT(active_chain_move_window_tip(&ms.chain_active, &b1));
 
         node.state = PEER_SYNCING_BLOCKS;
@@ -2662,6 +2802,57 @@ static int test_sync_service_applies_alt_recovery(void)
     return failures;
 }
 
+static int test_sync_service_rejects_malformed_recovery(void)
+{
+    int failures = 0;
+
+    TEST("sync_service refuses oversized or inconsistent recovery arrays") {
+        enum { TOO_MANY = 65 };
+        struct main_state ms;
+        struct download_manager dm;
+        struct sync_stall_recovery recovery = {0};
+        struct uint256 hashes[TOO_MANY] = {0};
+        int32_t heights[TOO_MANY];
+        uint64_t requested, received, timed_out, in_flight, queued;
+        int cleared = -1;
+
+        for (size_t i = 0; i < TOO_MANY; ++i) {
+            hashes[i].data[0] = (uint8_t)(i + 1);
+            heights[i] = (int32_t)(i + 1);
+        }
+        recovery.alt_hashes = hashes;
+        recovery.alt_heights = heights;
+        recovery.alt_count = TOO_MANY;
+        main_state_init(&ms);
+        dl_init(&dm);
+
+        syncsvc_apply_stall_recovery(&recovery, &ms, &dm, &cleared);
+        ASSERT(cleared == 0);
+        dl_get_stats(&dm, &requested, &received, &timed_out, &in_flight,
+                     &queued);
+        ASSERT(queued == 0);
+
+        recovery.alt_count = 1;
+        recovery.alt_heights = NULL;
+        syncsvc_apply_stall_recovery(&recovery, &ms, &dm, &cleared);
+        dl_get_stats(&dm, &requested, &received, &timed_out, &in_flight,
+                     &queued);
+        ASSERT(queued == 0);
+
+        recovery.alt_hashes = NULL;
+        recovery.alt_heights = heights;
+        syncsvc_apply_stall_recovery(&recovery, &ms, &dm, &cleared);
+        dl_get_stats(&dm, &requested, &received, &timed_out, &in_flight,
+                     &queued);
+        ASSERT(queued == 0);
+        dl_free(&dm);
+        main_state_free(&ms);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
 static int test_sync_service_applies_reset_recovery(void)
 {
     int failures = 0;
@@ -3019,6 +3210,8 @@ int test_sync_service(void)
     failures += test_sync_service_block_file_scan_trigger();
     failures += test_sync_service_block_assignment_plan();
     failures += test_sync_service_assigns_peer_blocks();
+    failures += test_sync_service_rejects_malformed_block_assignment();
+    failures += test_sync_service_disconnect_failover_requeues_window();
     failures += test_sync_service_body_stall_disconnect();
     failures += test_sync_service_body_dark_disconnect();
     failures += test_sync_service_collects_needed_blocks_oldest_first();
@@ -3047,6 +3240,7 @@ int test_sync_service(void)
     failures += test_sync_service_header_activation_policy();
     failures += test_sync_service_recovery_getheaders_action();
     failures += test_sync_service_valid_block_transition();
+    failures += test_sync_service_valid_block_height_boundaries();
     failures += test_sync_service_valid_block_waits_for_headers();
     failures += test_sync_service_header_chain_policy();
     failures += test_sync_service_builds_alt_recovery_plan();
@@ -3056,6 +3250,7 @@ int test_sync_service(void)
     failures += test_sync_service_recovery_fires_for_real_deficit();
     failures += test_sync_service_at_tip_recovery_fires_under_corroboration_hold();
     failures += test_sync_service_applies_alt_recovery();
+    failures += test_sync_service_rejects_malformed_recovery();
     failures += test_sync_service_applies_reset_recovery();
     failures += test_sync_service_recovery_header_anchor();
     failures += test_sync_service_false_at_tip_peer_far_ahead();

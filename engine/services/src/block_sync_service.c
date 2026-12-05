@@ -27,15 +27,50 @@
 #include "validation/main_state.h"
 #include "validation/process_block.h"
 #include "consensus/params.h"
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
+#define STALL_PROBE_WINDOW 10
+#define STALL_ALT_CANDIDATES 64
+
 static int64_t g_last_stall_log = 0;
 static int64_t g_last_stall_reset = 0;
 static int64_t g_last_stale_warn = 0;
+
+static bool sync_block_hash_equal(const struct uint256 *a,
+                                  const struct uint256 *b)
+{
+    volatile uint8_t different = 0;
+    for (size_t i = 0; i < 32; ++i)
+        different |= a->data[i] ^ b->data[i];
+    return different == 0;
+}
+
+static bool sync_elapsed_at_least(int64_t now_seconds, int64_t then_seconds,
+                                  int64_t interval_seconds)
+{
+    if (interval_seconds < 0 || now_seconds < then_seconds)
+        return false;
+    return (uint64_t)now_seconds - (uint64_t)then_seconds >=
+        (uint64_t)interval_seconds;
+}
+
+static bool sync_throttle_allow(int64_t now_seconds, int64_t *last_seconds,
+                                int64_t interval_seconds)
+{
+    if (now_seconds < *last_seconds) {
+        *last_seconds = now_seconds;
+        return false;
+    }
+    if (!sync_elapsed_at_least(now_seconds, *last_seconds, interval_seconds))
+        return false; // raw-return-ok:throttled-or-backward-time-is-not-an-error
+    *last_seconds = now_seconds;
+    return true;
+}
 
 /* zcl.sync_benchmark.v1 one-shot guards. Each flips exactly once per process
  * (matching sync_benchmark_init's per-boot arming in boot.c): the two
@@ -116,7 +151,7 @@ void syncsvc_plan_block_assignment(struct sync_block_assignment *plan,
      * reaches the peer-agreed tip. */
     sb_begin_tail_download_once();
 
-    if (!node || node->state < PEER_HANDSHAKE_COMPLETE)
+    if (!node || node->id < 0 || node->state < PEER_HANDSHAKE_COMPLETE)
         return;
 
     /* Don't assign block bodies to a peer we KNOW is behind — it cannot
@@ -194,6 +229,8 @@ void syncsvc_assign_peer_blocks(struct sync_block_batch *batch,
     if (!plan.should_assign)
         return;
 
+    if (plan.max_assign > DL_WINDOW_SIZE)
+        plan.max_assign = DL_WINDOW_SIZE;
     if (plan.max_assign > out_cap)
         plan.max_assign = out_cap;
     /* K2: keep the download manager's per-peer state in sync with the
@@ -208,15 +245,15 @@ static void sync_peer_tip_facts(
     int max_peer_height, bool *tip_is_recent, bool *reached_peer)
 {
     *tip_is_recent = (new_tip_time > 0 &&
-        (int64_t)new_tip_time > (int64_t)platform_time_wall_time_t()
-            - POST_BUTTERCUP_POW_TARGET_SPACING * 2);
+        !sync_elapsed_at_least(platform_time_wall_time_t(),
+            (int64_t)new_tip_time, POST_BUTTERCUP_POW_TARGET_SPACING * 2));
     *reached_peer = (node->starting_height > 0 &&
                          new_tip_height >= node->starting_height);
     /* Guard against stale starting_height: if peers have advanced
      * 144+ blocks beyond this node's starting_height, don't use it
      * for at-tip detection — it would trigger false AT_TIP. */
     if (*reached_peer && max_peer_height > 0 &&
-        max_peer_height > node->starting_height + 144)
+        max_peer_height > (int64_t)node->starting_height + 144)
         *reached_peer = false;
 }
 
@@ -258,8 +295,8 @@ void syncsvc_note_valid_block(struct sync_block_acceptance *result,
     if (!reached_peer && !tip_is_recent)
         return;
 
-    headers_caught_up =
-        (best_header_height >= 0 && best_header_height <= new_tip_height + 1);
+    headers_caught_up = (best_header_height >= 0 &&
+        best_header_height <= (int64_t)new_tip_height + 1);
     result->reached_peer_tip = true;
 
     /* This is the at-tip edge that actually fires on a live node:
@@ -458,7 +495,8 @@ static enum stall_recovery_early stall_recovery_early_exit(
     struct sync_stall_recovery *recovery)
 {
     if (queued != 0 || in_flight != 0) return STALL_RECOVERY_SKIP;
-    if (node->starting_height <= our_h + 10) return STALL_RECOVERY_SKIP;
+    if (node->starting_height <= (int64_t)our_h + 10)
+        return STALL_RECOVERY_SKIP;
     if (node->state < PEER_HANDSHAKE_COMPLETE) return STALL_RECOVERY_SKIP;
     const struct block_index *best_header = ms->pindex_best_header;
     if (!best_header || best_header->nHeight > our_h ||
@@ -466,9 +504,8 @@ static enum stall_recovery_early stall_recovery_early_exit(
         /* Deficit or hold: the legacy scan path. It shares the same 10 s
          * budget as the nudge below — consume it here so both paths are
          * bounded by ONE throttle. */
-        if (now_seconds - g_last_stall_log <= 10)
+        if (!sync_throttle_allow(now_seconds, &g_last_stall_log, 11))
             return STALL_RECOVERY_SKIP;
-        g_last_stall_log = now_seconds;
         return STALL_RECOVERY_PROCEED;
     }
     /* At-tip state (2026-10-21, canonical rhett2 evidence): a peer's
@@ -498,19 +535,17 @@ static enum stall_recovery_early stall_recovery_early_exit(
      * and without the STALL log line. No tracking
      * (pindex_best_header == NULL) keeps the legacy scan so recovery is
      * never more conservative than before where tracking is absent. */
-    if (now_seconds - g_last_stall_log <= 10) return STALL_RECOVERY_SKIP;
-    g_last_stall_log = now_seconds;
+    if (!sync_throttle_allow(now_seconds, &g_last_stall_log, 11))
+        return STALL_RECOVERY_SKIP;
     recovery->should_recover = true;
     recovery->should_log = false;
     recovery->chain_height = our_h;
-    recovery->next_height = our_h + 1;
+    recovery->next_height = (int)((int64_t)our_h + 1);
     struct block_index *tip = active_chain_tip(&ms->chain_active);
     recovery->should_request_tip_parent = (tip && tip->pprev != NULL);
     return STALL_RECOVERY_AT_TIP_NUDGE;
 }
 
-#define STALL_PROBE_WINDOW 10
-#define STALL_ALT_CANDIDATES 64
 struct stall_candidates {
     struct block_index *descendants[STALL_ALT_CANDIDATES];
     struct block_index *fallback[STALL_PROBE_WINDOW][STALL_ALT_CANDIDATES];
@@ -527,7 +562,8 @@ static void stall_observe_probe_height(
             if (px->nStatus & BLOCK_FAILED_MASK) recovery->entries_failed++;
             if (px->nStatus & BLOCK_HAVE_DATA) recovery->entries_with_data++;
         }
-        if (px->nStatus & BLOCK_HAVE_DATA)
+        if ((px->nStatus & BLOCK_HAVE_DATA) &&
+            !(px->nStatus & BLOCK_FAILED_MASK))
             have_data_at[dh - 1] = true;
     }
 }
@@ -545,7 +581,7 @@ static void stall_keep_descendant(
         px, our_h, 100000, "block_sync.alt_descent");
     if (walk != tip &&
         !(walk && walk->phashBlock && tip->phashBlock &&
-          uint256_eq(walk->phashBlock, tip->phashBlock)))
+          sync_block_hash_equal(walk->phashBlock, tip->phashBlock)))
         return;
     size_t pos = (*cand_count);
     if (pos == STALL_ALT_CANDIDATES) {
@@ -571,13 +607,12 @@ static void stall_scan_candidates(
         struct block_index *px;
         while (block_map_next(&ms->map_block_index, &pi, NULL, &px)) {
             if (!px) continue;
-            int dh = px->nHeight - our_h;
-            if (dh < 1) continue;
+            int64_t dh_wide = (int64_t)px->nHeight - our_h;
+            if (dh_wide < 1 || dh_wide > 512) continue;
+            int dh = (int)dh_wide;
             stall_observe_probe_height(recovery, px, dh, have_data_at);
-            if (tip && dh <= 512 &&
-                !(px->nStatus & BLOCK_FAILED_MASK) &&
-                !(px->nStatus & BLOCK_HAVE_DATA) &&
-                px->phashBlock) {
+            if (tip && !(px->nStatus & BLOCK_FAILED_MASK) &&
+                !(px->nStatus & BLOCK_HAVE_DATA) && px->phashBlock) {
                 /* Keep each possible first-gap fallback independently;
                  * data later in the map can move that gap forward. */
                 if (dh <= STALL_PROBE_WINDOW &&
@@ -589,7 +624,7 @@ static void stall_scan_candidates(
     }
     for (int probe = 1; probe <= STALL_PROBE_WINDOW; probe++) {
         if (!have_data_at[probe - 1]) {
-            recovery->next_height = our_h + probe;
+            recovery->next_height = (int)((int64_t)our_h + probe);
             break;
         }
     }
@@ -619,7 +654,7 @@ bool syncsvc_build_stall_recovery(struct sync_stall_recovery *recovery,
     recovery->should_recover = true;
     recovery->should_log = true;
     recovery->chain_height = our_h;
-    recovery->next_height = our_h + 1;
+    recovery->next_height = (int)((int64_t)our_h + 1);
 
     /* ONE pass over block_map gathers everything the planning below
      * needs: per-height data presence for the probe window (our_h+1..
@@ -639,8 +674,10 @@ bool syncsvc_build_stall_recovery(struct sync_stall_recovery *recovery,
         return true;
     }
 
-    struct uint256 *alt_hashes = zcl_calloc(64, sizeof(struct uint256), "stall recovery hashes");
-    int32_t *alt_heights = zcl_calloc(64, sizeof(int32_t), "stall recovery heights");
+    struct uint256 *alt_hashes = zcl_calloc(STALL_ALT_CANDIDATES,
+        sizeof(struct uint256), "stall recovery hashes");
+    int32_t *alt_heights = zcl_calloc(STALL_ALT_CANDIDATES,
+        sizeof(int32_t), "stall recovery heights");
     if (!alt_hashes || !alt_heights) {
         free(alt_hashes);
         free(alt_heights);
@@ -659,11 +696,13 @@ bool syncsvc_build_stall_recovery(struct sync_stall_recovery *recovery,
         /* Fallback: entries at the first gap height, descent not
          * required (matches the old iter3 pass). */
         size_t gap = (size_t)(recovery->next_height - our_h - 1);
-        for (size_t ci = 0; ci < cand->fallback_count[gap]; ci++) {
-            struct block_index *alt = cand->fallback[gap][ci];
-            alt_hashes[alt_count] = *alt->phashBlock;
-            alt_heights[alt_count] = alt->nHeight;
-            alt_count++;
+        if (gap < STALL_PROBE_WINDOW) {
+            for (size_t ci = 0; ci < cand->fallback_count[gap]; ci++) {
+                struct block_index *alt = cand->fallback[gap][ci];
+                alt_hashes[alt_count] = *alt->phashBlock;
+                alt_heights[alt_count] = alt->nHeight;
+                alt_count++;
+            }
         }
     }
     free(cand);
@@ -674,16 +713,12 @@ bool syncsvc_build_stall_recovery(struct sync_stall_recovery *recovery,
     recovery->alt_count = alt_count;
     recovery->should_request_tip_parent = (tip->pprev != NULL);
 
-    if (alt_count == 0 && now_seconds - g_last_stall_reset > 30) {
-        g_last_stall_reset = now_seconds;
+    if (alt_count == 0 &&
+        sync_throttle_allow(now_seconds, &g_last_stall_reset, 31))
         recovery->should_reset_tip_next = true;
-    }
 
     return true;
 }
-
-#undef STALL_PROBE_WINDOW
-#undef STALL_ALT_CANDIDATES
 
 enum sync_header_request_anchor syncsvc_recovery_header_anchor(
     const struct sync_stall_recovery *recovery,
@@ -723,8 +758,8 @@ bool syncsvc_should_probe_after_reject(int64_t now_seconds,
 {
     if (last_probe_seconds <= 0)
         return true;  // raw-return-ok:never-probed-is-not-an-error
-    return (now_seconds - last_probe_seconds) >=
-           SYNC_REJECT_PROBE_INTERVAL_SECS;
+    return sync_elapsed_at_least(now_seconds, last_probe_seconds,
+                                 SYNC_REJECT_PROBE_INTERVAL_SECS);
 }
 
 void syncsvc_note_header_batch_outcome(struct p2p_node *node,
@@ -749,9 +784,15 @@ bool syncsvc_should_fire_reject_probe(const struct p2p_node *node,
     if (!atomic_load_explicit(&node->reject_probe_pending,
                               memory_order_relaxed))
         return false;  // raw-return-ok:not-pending-is-not-an-error
-    return syncsvc_should_probe_after_reject(now_seconds,
-        atomic_load_explicit(&node->last_reject_probe_time,
-                             memory_order_relaxed));
+    int64_t last_probe = atomic_load_explicit(&node->last_reject_probe_time,
+                                              memory_order_relaxed);
+    if (now_seconds < last_probe) {
+        atomic_store_explicit(
+            (_Atomic int64_t *)&node->last_reject_probe_time, now_seconds,
+            memory_order_relaxed);
+        return false;  // raw-return-ok:backward-time-restarts-the-probe-window
+    }
+    return syncsvc_should_probe_after_reject(now_seconds, last_probe);
 }
 
 void syncsvc_apply_stall_recovery(const struct sync_stall_recovery *recovery,
@@ -761,6 +802,10 @@ void syncsvc_apply_stall_recovery(const struct sync_stall_recovery *recovery,
 {
     if (cleared_blocks) *cleared_blocks = 0;
     if (!recovery || !ms) return;
+    if (recovery->alt_count > STALL_ALT_CANDIDATES ||
+        (recovery->alt_count > 0 &&
+         (!recovery->alt_hashes || !recovery->alt_heights)))
+        return;
 
     if (recovery->alt_count > 0 && dm) {
         dl_queue_blocks(dm, recovery->alt_hashes,
@@ -778,11 +823,7 @@ bool syncsvc_should_warn_tip_stale(
 {
     if (!snapshot || !node || node->inbound || !snapshot->tip_stale)
         return false;
-    if (now_seconds - g_last_stale_warn <= 300)
-        return false;
-
-    g_last_stale_warn = now_seconds;
-    return true;
+    return sync_throttle_allow(now_seconds, &g_last_stale_warn, 301);
 }
 
 void syncsvc_plan_tip_stale_getheaders(struct sync_getheaders_action *action,
@@ -858,5 +899,6 @@ bool syncsvc_should_disconnect_body_dark_peer(const struct p2p_node *node,
         return false;
 
     /* Genuine staleness: no body for a full stall window. */
-    return (now_seconds - last_body_time) >= SYNC_BODY_STALL_TIMEOUT_SECS;
+    return sync_elapsed_at_least(now_seconds, last_body_time,
+                                 SYNC_BODY_STALL_TIMEOUT_SECS);
 }
