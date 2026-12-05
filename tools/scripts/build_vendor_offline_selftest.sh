@@ -320,6 +320,40 @@ case_failcc_tor_stub()
         { printf 'failed build printed built, hid the step error, or touched archive/stamp\n' >&2; return 1; }
 }
 
+case_read_only_vendor() (
+    cd "$1" || exit 1
+    export ZCL_VENDOR_OFFLINE=1
+    # This case inherited a copy of the initial cache-miss fixture's lock.
+    rm -f vendor/.build.lock || exit 1
+    cp "$ROOT/vendor/tor_stub.c" vendor/ || exit 1
+    VENDOR_LOCK_DIR="$1/bootstrap.lock" VENDOR_FORCE=1 \
+        tools/scripts/build_vendor.sh libtor_stub.a || exit 1
+    rm -rf vendor/.build || exit 1
+    trap 'chmod -R u+w vendor' EXIT
+
+    archive=vendor/lib/libtor_stub.a
+    for state in current tampered missing; do
+        case "$state" in
+            tampered)
+                chmod u+w "$archive" && printf x >>"$archive" || exit 1 ;;
+            missing)
+                chmod u+w vendor/lib && rm "$archive" || exit 1 ;;
+        esac
+        chmod -R a-w vendor || exit 1
+        for mode in build verify; do
+            args=(libtor_stub.a)
+            [[ "$mode" != verify ]] || args=(--check-provenance "${args[@]}")
+            if tools/scripts/build_vendor.sh "${args[@]}"; then
+                [[ "$state" == current ]] || exit 1
+            else
+                [[ "$state" != current ]] || exit 1
+            fi
+            [[ ! -e vendor/.build && ! -e vendor/.build.lock ]] || exit 1
+        done
+    done
+    printf '%s\n' 'read_only_vendor: PASS current_verified=true tampered_refused=true missing_refused=true'
+)
+
 start_bg_case compiler-selftest case_compiler_selftest
 start_bg_case host-selected case_host_selector selected
 start_bg_case host-override case_host_selector override
@@ -327,6 +361,7 @@ start_bg_case cross-selected case_host_selector cross
 start_bg_case failed-parallel case_failed_group parallel 3
 start_bg_case failed-serial case_failed_group serial 1
 start_bg_case failcc-tor-stub case_failcc_tor_stub
+start_bg_case read-only-vendor case_read_only_vendor
 
 # Each row lists machine spellings, then their one key (see vendor_machine_key).
 eval "$(sed -n '/^vendor_machine_key()/,/^}/p' "$ROOT/tools/scripts/build_vendor.sh")"

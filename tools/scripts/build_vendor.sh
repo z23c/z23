@@ -2,28 +2,9 @@
 # Copyright 2026 Rhett Creighton. Licensed under Apache-2.0.
 # tools/scripts/build_vendor.sh — produce every vendor/lib/*.a from source.
 #
-# Goal: `git clone && make vendor && make zclassic23` LINKS in one shot.
-# zclassic23 links against a fixed set of static third-party archives in
-# vendor/lib/. Only libsecp256k1.a is committed to git; the rest are built
-# here, from source, with pinned versions + SHA256-verified downloads.
-#
-# Two source classes:
-#   IN-TREE  — built from a source file already in the repo (no network):
-#                libtor_stub.a  <- vendor/tor_stub.c
-#   FETCHED  — no in-tree source; tarball pulled from a pinned URL, verified
-#              against a pinned SHA256, then built static:
-#                libsqlite3.a                          (SQLite amalgamation)
-#                libcrypto.a, libssl.a                 (OpenSSL)
-#                libevent.a, libevent_openssl.a,
-#                libevent_pthreads.a                   (libevent)
-#                libleveldb.a                          (LevelDB)
-#                libz.a                                (zlib)
-#
-# Idempotent by PROVENANCE, not existence: an archive is skipped only when its
-# deterministic stamp matches the source pin, recipe revision/flags, relevant
-# dependency stamps, toolchain identity, and the archive's current SHA256.
-# Missing/mismatched stamps rebuild. Force a full rebuild with VENDOR_FORCE=1.
-# Downloads are cached under vendor/.cache/ (gitignored).
+# Only libsecp256k1.a is committed. Other archives carry deterministic stamps
+# for their source, recipe, dependency stamps, tools and resulting bytes.
+# Missing or stale archives rebuild from in-tree sources or pinned downloads.
 #
 # Usage:
 #   tools/scripts/build_vendor.sh            # build only what's missing
@@ -43,25 +24,9 @@ WORK="$VENDOR/.build"
 SECP_MANIFEST="$VENDOR/provenance/libsecp256k1.manifest"
 LIBEVENT_PATCH="$VENDOR/patches/libevent-2.1.12-secure-rng-abi.patch"
 
-# --- cross targets ---------------------------------------------------------
-# vendor/lib holds ONE target: a single slot per archive name, no target
-# segment, so a host libz.a and a cross libz.a would occupy the same path (see
-# vendor_require_same_machine below, which exists because that collision is
-# otherwise silent). A release for another platform therefore cannot reuse
-# that tree — it needs its own.
-#
-# VENDOR_TARGET=<triple> gives it one: every output moves under
-# vendor/cross/<triple>/{lib,include}, the build scratch and the build lock
-# move with it, and the compiler defaults to <triple>-gcc / <triple>-ar. The
-# pinned versions, SHA256s, patches and recipes above stay the single copy —
-# a second script restating them is exactly the divergence this repository
-# refuses. Downloads stay in the shared vendor/.cache: a source tarball is
-# target-independent, and its pin is verified on every read.
-#
-# The host build is unchanged when VENDOR_TARGET is unset: same paths, same
-# defaults, and — because nothing below appends cross-only text to a recipe
-# unless VENDOR_TARGET is set — the same provenance descriptors, so no
-# existing stamp is invalidated by this capability existing.
+# Cross builds use separate output and lock paths. The downloads cache is
+# shared because every target verifies the same source pins. With no target,
+# paths and provenance descriptors retain their host defaults.
 VENDOR_TARGET="${VENDOR_TARGET:-}"
 VENDOR_ANDROID_API=""
 VENDOR_CONFIG_HOST="$VENDOR_TARGET"
@@ -108,13 +73,7 @@ fi
 . "$SCRIPT_DIR/vendor_provenance_lib.sh"
 . "$SCRIPT_DIR/source_identity_lib.sh"
 
-# JOBS: an explicit value from the environment always wins (the caller, or a
-# Makefile that exports JOBS=<n> ahead of this script). Otherwise honour the
-# caller's `make -jN`: the Makefile invokes this script with no argument, but
-# GNU Make exports MAKEFLAGS into the environment of every recipe subprocess
-# it spawns, this script included, so `make -j2 vendor` must not spawn one
-# submake per core. Only when neither is given do we fall back to a default
-# that leaves headroom on big boxes.
+# Prefer explicit JOBS, then the parent Make job count, then a CPU default.
 CPU_COUNT="$(nproc 2>/dev/null || echo 4)"
 if [[ -z "${JOBS:-}" ]]; then
     if [[ "${MAKEFLAGS:-}" =~ (^|[[:space:]])-j([0-9]+) ]]; then
@@ -127,10 +86,7 @@ if [[ -z "${JOBS:-}" ]]; then
         JOBS="$CPU_COUNT"
     fi
 fi
-# A parent make's command line (`make CC=/path/clang vendor`) reaches every
-# sub-make through MAKEFLAGS, where it outranks the environment: OpenSSL would
-# record the absolute compiler the audits refuse. Each sub-make starts with
-# that inheritance cleared and takes the job count its builder was given.
+# Clear inherited Make overrides so vendor tools and per-builder jobs win.
 VENDOR_SUBMAKE=(env MAKEFLAGS= MAKEOVERRIDES= make)
 FORCE="${VENDOR_FORCE:-0}"
 OFFLINE="${ZCL_VENDOR_OFFLINE:-0}"
@@ -176,11 +132,8 @@ ARFLAGS_DET="Dcr"   # D = deterministic (zero mtime/uid/gid) when supported
 VENDOR_CC="${VENDOR_CC:-cc}"
 VENDOR_AR="${VENDOR_AR:-ar}"
 
-# A compiler named by a path under the checkout, the build scratch or HOME is
-# used by its plain name, with its own directory first on PATH: configure
-# scripts record the literal compiler command in what they build (OpenSSL
-# writes `compiler: <CC> <flags>` into libcrypto.a) and build_openssl refuses
-# an archive holding any of these roots. Every other spelling is left as is.
+# Use a basename for drivers under mutable roots because OpenSSL records CC
+# in its archive. Resolve that basename through the driver directory on PATH.
 for vendor_root in "$REPO_ROOT" "$WORK" "${HOME:-}"; do
     [[ -n "$vendor_root" && "$VENDOR_CC" == "$vendor_root"/* ]] || continue
     vendor_cc_dir="$(cd "$(dirname -- "$VENDOR_CC")" 2>/dev/null && pwd -P)" || vendor_cc_dir=""
@@ -193,11 +146,8 @@ for vendor_root in "$REPO_ROOT" "$WORK" "${HOME:-}"; do
 done
 unset vendor_root vendor_cc_dir
 
-# Every archive in vendor/lib must be built by ONE toolchain targeting ONE
-# machine. Nothing downstream can tell otherwise: vendor/lib holds a single
-# slot per archive name with no target segment, so a host-built libz.a and a
-# cross-built libz.a occupy the same path and link into the same binary. The
-# checks below refuse the mixed-toolchain cases that are otherwise silent.
+# Derive the target separately so a failed compiler probe cannot silently
+# select paths or mix architectures in vendor/lib.
 vendor_cc_machine()
 {
     # Only a selector input is derived here. vp_compiler_identity_sha folds
@@ -278,11 +228,7 @@ elif [[ -n "$VENDOR_TARGET" ]]; then
             ;;
     esac
 fi
-# C23 has two spellings: GCC 14+ accepts -std=c23, GCC 13 only the earlier
-# -std=c2x for the same language mode. The Debian/Ubuntu mingw-w64 packages
-# are GCC 13, so a cross build must ask the compiler rather than assume. The
-# host compiler answers c23 first, so the host flag string — and therefore the
-# host provenance descriptor — is exactly what it was.
+# Prefer -std=c23 to preserve host stamps. GCC 13 requires -std=c2x.
 vendor_c_std() {
     local std
     for std in c23 c2x; do
@@ -674,10 +620,12 @@ archive_descriptor() {
 }
 
 archive_current() {
-    local archive="$1" descriptor
-    [[ -f "$LIB/$archive" ]] || return 1
+    local archive="$1" descriptor stamp
+    stamp="$(vp_stamp_path "$LIB" "$archive")"
+    [[ -f "$LIB/$archive" && -f "$stamp" ]] || return 1
     descriptor="$(archive_descriptor "$archive")" || return 1
-    vp_verify_stamp "$LIB" "$archive" "$descriptor"
+    # Compare the exact rendered bytes without creating a sibling stamp.
+    vp_render_stamp "$LIB/$archive" "$descriptor" | cmp -s "$stamp" -
 }
 
 have() {
@@ -800,9 +748,7 @@ build_tor_stub() {     # IN-TREE: vendor/tor_stub.c
 build_sqlite() {       # FETCHED: SQLite amalgamation
     local archive_ready=0
     if have libsqlite3.a; then
-        if [[ -f "$VENDOR/sqlite3.c" && -f "$INC/sqlite3.h" &&
-              "$(vp_sha256_file "$VENDOR/sqlite3.c")" == "$SQLITE_C_SHA" &&
-              "$(vp_sha256_file "$INC/sqlite3.h")" == "$SQLITE_H_SHA" ]]; then
+        if sqlite_companions_current; then
             say "skip    libsqlite3.a (provenance current)"
             return
         fi
@@ -1250,7 +1196,6 @@ if [ -n "$VENDOR_CC_MACHINE" ] &&
 '$VENDOR_AR' -- pass the matching ${VENDOR_CC_MACHINE}-ar" ;;
     esac
 fi
-mkdir -p "$LIB" "$INC" "$WORK"
 REQUIRED=(libsecp256k1.a libcrypto.a libssl.a libevent.a libevent_openssl.a
           libevent_pthreads.a libleveldb.a libsqlite3.a libz.a
           libtor_stub.a)
@@ -1259,14 +1204,8 @@ case "$VENDOR_TARGET_OS" in
     windows) REQUIRED+=(libsecp256k1-windows.a) ;;
     android) REQUIRED+=(libsecp256k1-android.a) ;;
 esac
-# Two archives leave the cross set, neither by relaxing anything:
-#   libsecp256k1.a  — the ONE committed archive, an ELF for this host. A cross
-#     tree neither has it nor could link it, and its per-target replacement
-#     (libsecp256k1-windows.a / -darwin.a) is already REQUIRED above.
-#   libleveldb.a    — the one C++ archive, and the node never links it: it is a
-#     differential test oracle (NODE_C23_LIBS in the Makefile names every
-#     archive the shipped binary consumes and does not name this one). A cross
-#     tree exists to link a release, so it needs no cross C++ toolchain.
+# Cross links replace libsecp256k1.a with a target archive such as
+# libsecp256k1-windows.a and omit the test-only LevelDB oracle.
 if [[ -n "$VENDOR_TARGET" ]]; then
     REQUIRED_CROSS=()
     for a in "${REQUIRED[@]}"; do
@@ -1284,18 +1223,14 @@ if [[ "${1:-}" == "--check-provenance" && $# -gt 1 ]]; then
         $in_required || die "archive is not required for this target"
     done
 fi
-acquire_vendor_lock "$@"
-
-# These tools are fixed for the locked invocation. Reuse their exact identity
-# strings in every archive descriptor instead of repeating the same probes.
+# Reuse the exact tool identities in each archive descriptor.
 VENDOR_CC_ID="$(vp_compiler_identity_sha "$VENDOR_CC")"
 VENDOR_AR_ID="$(vp_tool_identity_sha "$VENDOR_AR")"
 
 check_one_provenance() {
-    local archive="$1" descriptor
+    local archive="$1"
     [[ "$archive" != libsecp256k1.a ]] || { verify_committed_secp; return; }
-    descriptor="$(archive_descriptor "$archive")" || return 1
-    vp_verify_stamp "$LIB" "$archive" "$descriptor"
+    archive_current "$archive"
 }
 
 check_provenance_set() {
@@ -1313,29 +1248,21 @@ check_provenance_set() {
     return "$failed"
 }
 
-if [[ "${1:-}" == "--check-provenance" ]]; then
-    shift
-    if [[ $# -gt 0 ]]; then
-        check_provenance_set "$@" ||
-            die "vendor provenance verification failed"
-    else
-        check_provenance_set "${REQUIRED[@]}" ||
-            die "vendor provenance verification failed"
-    fi
-    ok "vendor provenance verification passed"
-    exit 0
-fi
+vendor_lock_absent() {
+    [[ ! -e "$VENDOR_LOCK_DIR" && ! -L "$VENDOR_LOCK_DIR" ]]
+}
+
+sqlite_companions_current() {
+    [[ -f "$VENDOR/sqlite3.c" && -f "$INC/sqlite3.h" &&
+       "$(vp_sha256_file "$VENDOR/sqlite3.c")" == "$SQLITE_C_SHA" &&
+       "$(vp_sha256_file "$INC/sqlite3.h")" == "$SQLITE_H_SHA" ]]
+}
 
 # build_libevent prepares OpenSSL first, including its headers and stamps.
 ALL=(build_tor_stub build_zlib build_sqlite build_libevent build_leveldb)
-# Darwin and Windows both need secp built here; Linux takes the pinned
-# archive. One condition, because both arms appended the same builder.
 case "$VENDOR_TARGET_OS" in
     darwin|windows|android) ALL+=(build_secp_native) ;;
 esac
-# LevelDB leaves the cross build for the reason given at REQUIRED above: the
-# shipped node does not link it, so a cross tree neither builds it nor needs a
-# cross C++ toolchain to exist.
 if [[ -n "$VENDOR_TARGET" ]]; then
     ALL_KEPT=()
     for b in "${ALL[@]}"; do
@@ -1451,20 +1378,59 @@ vendor_run_builders() {
 }
 
 BUILD_LIST=()
-build_submit() {
-    BUILD_LIST+=("$1")
-}
+CHECK_LIST=("${REQUIRED[@]}")
+if [[ "${1:-}" == "--check-provenance" ]]; then
+    if [[ $# -gt 1 ]]; then CHECK_LIST=("${@:2}"); fi
+    # Buffer diagnostics so a failed optimistic read reports under the lock.
+    if [[ -d "$LIB" ]] && vendor_lock_absent &&
+       verification="$(check_provenance_set "${CHECK_LIST[@]}" 2>&1)" &&
+       vendor_lock_absent; then
+        [[ -z "$verification" ]] || printf '%s\n' "$verification" >&2
+    else
+        mkdir -p "$LIB" "$INC" "$WORK"
+        acquire_vendor_lock "$@"
+        check_provenance_set "${CHECK_LIST[@]}" ||
+            die "vendor provenance verification failed"
+    fi
+    ok "vendor provenance verification passed"
+    exit 0
+fi
 
 if [[ $# -gt 0 ]]; then
+    CHECK_LIST=("$@")
     seen=""
     for a in "$@"; do
+        [[ -n "$a" ]] || die "unknown vendor archive: $a"
         b="${BUILDER[$a]:-}"
         [[ -n "$b" ]] || die "unknown vendor archive: $a"
-        case " $seen " in *" $b "*) ;; *) build_submit "$b"; seen="$seen $b";; esac
+        case " $seen " in *" $b "*) ;; *) BUILD_LIST+=("$b"); seen="$seen $b";; esac
     done
 else
-    for b in "${ALL[@]}"; do build_submit "$b"; done
+    BUILD_LIST=("${ALL[@]}")
 fi
+
+report_verified_archives() {
+    ok "all vendor/lib archives provenance-verified:"
+    ( cd "$LIB" && ls -1 *.a | sed 's/^/        /' )
+}
+
+# Writers create a persistent lock file before changing archive bytes. Check
+# again after reading so even a writer that finished during verification
+# sends this invocation through the locked path.
+if [[ "$FORCE" == 0 && -d "$LIB" ]] && vendor_lock_absent &&
+   VENDOR_PROVENANCE_QUIET=1 check_provenance_set "${CHECK_LIST[@]}" &&
+   { [[ " ${CHECK_LIST[*]} " != *" libsqlite3.a "* ]] || sqlite_companions_current; } &&
+   vendor_lock_absent; then
+    if [[ $# -eq 0 ]]; then
+        report_verified_archives
+    else
+        ok "requested vendor/lib archives provenance-verified: ${CHECK_LIST[*]}"
+    fi
+    exit 0
+fi
+
+mkdir -p "$LIB" "$INC" "$WORK"
+acquire_vendor_lock "$@"
 vendor_run_builders "${BUILD_LIST[@]}"
 
 # --- verify the full set ----------------------------------------------------
@@ -1480,6 +1446,5 @@ if [[ ${#stale[@]} -gt 0 ]]; then
     fi
 else
     rm -rf "$WORK"
-    ok "all vendor/lib archives provenance-verified:"
-    ( cd "$LIB" && ls -1 *.a | sed 's/^/        /' )
+    report_verified_archives
 fi
