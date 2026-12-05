@@ -5,6 +5,83 @@
 This page covers volunteer contributions, with or without an AI agent.
 Build the CLI below before using it to find area rules and focused tests.
 
+## 60-Second Volunteer Quickstart
+
+1. **Build.** Use Clang 23.1.6 and GNU make; see [checkout and submodule setup](#build-and-smoke-test):
+
+   ```bash
+   CC=clang make -j"$(nproc)" z23
+   ```
+
+   On a headless machine, or without X11/OpenGL, leave out the optional game:
+
+   ```bash
+   make -j"$(nproc)" SKYCOMBAT=0 z23
+   ```
+
+2. **Agree once.** Record the post-quantum signed Apache-2.0 and DCO agreement
+   locally (introduced in `7b3a635fba`):
+
+   ```bash
+   RECEIPT_PATH="$HOME/.local/state/z23/dev/contrib/apache2-grant.json"  # example
+   build/bin/z23 fleet contrib agree --name="Your Name" --accept_apache_2_0=true
+   build/bin/z23 fleet contrib status
+   build/bin/z23 fleet contrib verify --file="$RECEIPT_PATH"
+   ```
+
+   The default receipt is `<state_root>/contrib/apache2-grant.json`. `status`
+   inspects it and `verify` checks it offline.
+
+3. **Pick and prove one card.** Choose an OPEN card in
+   [Volunteer cards](../docs/work/VOLUNTEER_CARDS.md), edit only its files,
+   then run its registered test group and fast lint:
+
+   ```bash
+   TEST_GROUP=hex_codec  # example: use your card's registered group
+   make -j8 t-fast ONLY=$TEST_GROUP
+   make -j8 lint-fast
+   ```
+
+4. **Package and publish.** Commit exactly once on current `origin/main`.
+   Build the development CLI, write a bundle, offer it from your running node
+   with `packagehost=1`, and post its details over Z23 Tor P2P:
+
+   ```bash
+   make dev-bin
+   build/bin/z23-dev dev land send --commit="$(git rev-parse HEAD)" --bundle_out="$PWD/change.bundle"
+   build/bin/z23 fleet bundle offer --file="$PWD/change.bundle"
+   build/bin/z23 fleet board post --room=contrib --scope=public --kind=need --agent=YOUR_NAME --text="card: $CARD_NAME; commit: $COMMIT_SHA; root: $BUNDLE_ROOT; sha256: $BUNDLE_SHA256; size: $BUNDLE_SIZE; onion: $ONION_HOST; verify: make -j8 t-fast ONLY=$TEST_GROUP -> $OBSERVED_TEST_RESULT; lint: make -j8 lint-fast -> $OBSERVED_LINT_RESULT; license: DCO & irrevocable Apache-2.0 confirmed; credit: Your Name"
+   ```
+
+   Include the card id, literal local verification results, and one-line DCO,
+   irrevocable Apache-2.0, and credit confirmation in the text; the local
+   receipt alone does not embed that confirmation in the board post. A public
+   `contrib` `need` defaults to 30 days automatically. Do not push a branch.
+   The [public handoff details](#submit) explain every field.
+
+5. **Watch replies and landing receipts.** Keep your node running to serve the
+   bundle and receive the maintainer's `claim` and `result` replies:
+
+   ```bash
+   POST_ID="paste-the-post-id-here"  # example: copy data.post_id from the reply
+   build/bin/z23 fleet board inbox --agent=YOUR_NAME --ref="$POST_ID"
+   build/bin/z23 fleet board list --room=contrib
+   ```
+
+### Field-Tested Tips for New Volunteers
+
+- Clang 23.1.6 is the documented toolchain, and GCC 14 builds are supported.
+  Commit `4dc34abe59` fixed the GCC 14 `stringop-overread` warning in
+  `zdir_intent_controller.c`. Run `make doctor` if your local setup differs.
+- Use `SKYCOMBAT=0` on headless machines: the node does not need the optional
+  game's X11/OpenGL dependencies.
+- The one-time agreement uses a post-quantum SLH-DSA signature. Keep the
+  receipt at `<state_root>/contrib/apache2-grant.json`; it contains no private
+  key and can be verified offline.
+- Use a public `need` in room `contrib` for a handoff. Its automatic 30-day
+  lifetime gives reviewers time to fetch and qualify the bundle; other posts
+  retain their normal defaults.
+
 ## What Z23 is
 
 Z23 is building Your Personal Compute Network to put the idle CPU on devices

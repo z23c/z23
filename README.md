@@ -118,6 +118,13 @@ build/bin/z23 lab run tests/fixtures/lab/hello.c
 
 Build the development tools with `make dev-bin`. `make t-list` lists every registered group for focused tests.
 
+### Contribute in 60 seconds
+
+Build, run `build/bin/z23 fleet contrib agree --name="Your Name" --accept_apache_2_0=true`,
+and pick an open card in [Volunteer cards](docs/work/VOLUNTEER_CARDS.md).
+The [60-second quickstart](.github/CONTRIBUTING.md#60-second-volunteer-quickstart)
+covers focused tests, peer-to-peer handoff, and landing receipts.
+
 <!-- claim: symbol-present lab.run engine/composition/commands/lab.def # one-file lab entry point -->
 
 <a id="run-a-node"></a>
