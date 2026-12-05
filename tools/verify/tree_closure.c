@@ -88,6 +88,44 @@ static int same_stat(const struct stat *a, const struct stat *b)
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+/* Constant-time SHA3-256 compare. One volatile accumulator, no early exit. */
+static int tc_sha3_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
+}
+
+/* "." and ".." are traversal. An empty span is a repeated slash, not a hop. */
+static int tc_component_bad(const char *s, size_t n)
+{
+    if (n == 1u && s[0] == '.') return 1;
+    if (n == 2u && s[0] == '.' && s[1] == '.') return 1;
+    return 0;
+}
+
+static int tc_path_bad(const char *path)
+{
+    const char *p;
+    if (!path || path[0] != '/') return 1;
+    p = path;
+    while (*p) {
+        const char *s;
+        if (*p == '/') { p++; continue; }
+        s = p;
+        while (*p && *p != '/') p++;
+        if (tc_component_bad(s, (size_t)(p - s))) return 1;
+    }
+    return 0;
+}
+
+static int bytes_fit(uint64_t used, uint64_t add)
+{
+    if (add > MAX_BYTES || used > MAX_BYTES - add) return 0;
+    return 1;
+}
+
 static int safe_owner(struct walker *w, const struct stat *st, int symlink)
 {
     if (st->st_uid != w->owner) { w->error = "owner_mismatch"; return 0; }
@@ -136,20 +174,36 @@ static void free_names(struct dir_names *names)
     free(names->v);
 }
 
+static int names_grow(struct walker *w, struct dir_names *names)
+{
+    size_t next = 32u;
+    char **grown;
+    if (names->cap != 0u) {
+        if (names->cap > SIZE_MAX / 2u) {
+            w->error = "allocation_failed";
+            return 0;
+        }
+        next = names->cap * 2u;
+    }
+    if (next > SIZE_MAX / sizeof(*names->v)) {
+        w->error = "allocation_failed";
+        return 0;
+    }
+    grown = zcl_realloc(names->v, next * sizeof(*names->v),
+                        "tree_closure_names");
+    if (!grown) { w->error = "allocation_failed"; return 0; }
+    names->v = grown;
+    names->cap = next;
+    return 1;
+}
+
 static int add_name(struct walker *w, struct dir_names *names, const char *name)
 {
     if (names->count == MAX_DIR_ENTRIES) {
         w->error = "directory_limit";
         return 0;
     }
-    if (names->cap == names->count) {
-        size_t next = names->cap ? names->cap * 2 : 32;
-        char **grown = zcl_realloc(names->v, next * sizeof(*names->v),
-                                   "tree_closure_names");
-        if (!grown) { w->error = "allocation_failed"; return 0; }
-        names->v = grown;
-        names->cap = next;
-    }
+    if (names->cap == names->count && !names_grow(w, names)) return 0;
     names->v[names->count] = zcl_strdup(name, "tree_closure_name");
     if (!names->v[names->count]) {
         w->error = "allocation_failed";
@@ -159,18 +213,32 @@ static int add_name(struct walker *w, struct dir_names *names, const char *name)
     return 1;
 }
 
+static void close_set(struct walker *w, int fd, const char *open_err)
+{
+    if (close(fd) != 0) w->error = "directory_close_failed";
+    else if (!w->error) w->error = open_err;
+}
+
 static int read_names(struct walker *w, int fd, struct dir_names *names)
 {
     int dupfd = dup(fd);
     if (dupfd < 0) { w->error = "directory_open_failed"; return 0; }
     DIR *dir = fdopendir(dupfd);
-    if (!dir) { close(dupfd); w->error = "directory_open_failed"; return 0; }
+    if (!dir) {
+        close_set(w, dupfd, "directory_open_failed");
+        return 0;
+    }
     int ok = 1;
     errno = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 ||
             strcmp(ent->d_name, "..") == 0) continue;
+        if (strchr(ent->d_name, '/') != NULL) {
+            w->error = "path_traversal";
+            ok = 0;
+            break;
+        }
         if (!add_name(w, names, ent->d_name)) { ok = 0; break; }
         errno = 0;
     }
@@ -238,7 +306,7 @@ static int visit_link(struct walker *w, int parent, const char *name,
 
 static int visit_file(struct walker *w, int fd, const struct stat *st)
 {
-    if (st->st_size < 0 || (uint64_t)st->st_size > MAX_BYTES - w->bytes) {
+    if (st->st_size < 0 || !bytes_fit(w->bytes, (uint64_t)st->st_size)) {
         w->error = "byte_limit";
         return 0;
     }
@@ -250,6 +318,10 @@ static int visit_file(struct walker *w, int fd, const struct stat *st)
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) { w->error = "entry_read_failed"; return 0; }
         if (n == 0) break;
+        if ((uint64_t)n > UINT64_MAX - got) {
+            w->error = "byte_limit";
+            return 0;
+        }
         both_write(w, buf, (size_t)n);
         got += (uint64_t)n;
         if (got > (uint64_t)st->st_size) {
@@ -265,16 +337,24 @@ static int visit_file(struct walker *w, int fd, const struct stat *st)
     return 1;
 }
 
+static int opened_same(const struct stat *opened, const struct stat *st,
+                       int is_dir)
+{
+    if (!same_stat(st, opened)) return 0;
+    if (is_dir) return S_ISDIR(opened->st_mode) != 0;
+    return S_ISREG(opened->st_mode) != 0;
+}
+
 static int visit_opened(struct walker *w, int parent, const char *name,
                         const char *rel, unsigned depth,
                         const struct stat *st, int is_dir)
 {
-    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     if (is_dir) flags |= O_DIRECTORY;
     int fd = openat(parent, name, flags);
     if (fd < 0) { w->error = "entry_open_failed"; return 0; }
     struct stat opened;
-    int ok = fstat(fd, &opened) == 0 && same_stat(st, &opened);
+    int ok = fstat(fd, &opened) == 0 && opened_same(&opened, st, is_dir);
     if (!ok) w->error = "entry_changed";
     if (ok && is_dir) ok = visit_dir(w, fd, rel, &opened, depth);
     if (ok && !is_dir) ok = visit_file(w, fd, st);
@@ -290,7 +370,7 @@ static int visit_opened(struct walker *w, int parent, const char *name,
 static int visit(struct walker *w, int parent, const char *name,
                  const char *rel, unsigned depth)
 {
-    if (depth > MAX_DEPTH || w->entries == MAX_ENTRIES) {
+    if (depth > MAX_DEPTH || w->entries >= MAX_ENTRIES) {
         w->error = "tree_limit";
         return 0;
     }
@@ -340,14 +420,15 @@ static int safe_parent_chain(const char *root, uid_t owner)
 bool zcl_tree_closure_root_safe(const char *root, uid_t owner)
 {
     char resolved[PATH_MAX];
-    return root && realpath(root, resolved) && strcmp(root, resolved) == 0 &&
-           safe_parent_chain(root, owner);
+    return root && !tc_path_bad(root) && realpath(root, resolved) &&
+           strcmp(root, resolved) == 0 && safe_parent_chain(root, owner);
 }
 
 static int hash_root(struct walker *w, int rootfd)
 {
     struct stat before, after;
     int ok = fstat(rootfd, &before) == 0 &&
+             S_ISDIR(before.st_mode) &&
              safe_owner(w, &before, 0);
     if (ok) {
         unsigned char type = 'D';
@@ -364,11 +445,97 @@ static int hash_root(struct walker *w, int rootfd)
     return ok;
 }
 
+/* O_NOFOLLOW applies only to the last component of one open() path. Each
+ * ancestor is opened on its own. Intermediate ancestors use O_PATH so a
+ * searchable-only mode (0711) still yields a dirfd; the final root stays
+ * O_RDONLY because the walk fdopendir's it. O_DIRECTORY|O_NOFOLLOW on a
+ * symlink is ENOTDIR here, so the parent fd is lstat'd to name
+ * symlink_ancestor. */
+static const char *tc_skip_slashes(const char *p)
+{
+    while (*p == '/') p++;
+    return p;
+}
+
+static int tc_copy_component(char out[NAME_MAX + 1], const char *s, size_t n)
+{
+    if (n == 0u || n > (size_t)NAME_MAX) return 0;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return 1;
+}
+
+static int tc_open_dir(int dirfd, const char *name, int last)
+{
+#ifdef O_PATH
+    const int flags = last
+        ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        : (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#else
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    (void)last;
+#endif
+    return openat(dirfd, name, flags);
+}
+
+/* O_DIRECTORY|O_NOFOLLOW on a symlink returns ENOTDIR here, not ELOOP.
+ * The parent fd still names the link, so lstat is what proves it. */
+static const char *tc_dir_error(int dirfd, const char *name, int last)
+{
+    struct stat st;
+    int link = 0;
+    if (!last && fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        link = S_ISLNK(st.st_mode) != 0;
+    close(dirfd);
+    if (link) return "symlink_ancestor";
+    return "root_open_failed";
+}
+
+static const char *tc_step_dir(int *fd, const char *name, int last)
+{
+    int next = tc_open_dir(*fd, name, last);
+    if (next < 0) return tc_dir_error(*fd, name, last);
+    if (close(*fd) != 0) {
+        close(next);
+        return "root_open_failed";
+    }
+    *fd = next;
+    return NULL;
+}
+
+static const char *tc_open_root(const char *root, int *out_fd)
+{
+    const char *p = tc_skip_slashes(root);
+    /* "/" is the final directory when the path has no further component. */
+    int fd = tc_open_dir(AT_FDCWD, "/", *p == '\0');
+    if (fd < 0) return "root_open_failed";
+    while (*p) {
+        const char *s = p;
+        char name[NAME_MAX + 1];
+        const char *why;
+        size_t n = 0;
+        int last;
+        while (p[n] != '\0' && p[n] != '/') n++;
+        p = tc_skip_slashes(p + n);
+        last = *p == '\0';
+        if (!tc_copy_component(name, s, n)) {
+            close(fd);
+            return "root_open_failed";
+        }
+        why = tc_step_dir(&fd, name, last);
+        if (why) return why;
+    }
+    *out_fd = fd;
+    return NULL;
+}
+
 const char *zcl_tree_closure_hash(const char *root, uid_t owner,
                                   const uid_t *hash_uid,
                                   struct zcl_tree_closure_roots *out)
 {
-    if (!root || root[0] != '/' || !out) return "unsafe_root";
+    if (!out) return "unsafe_root";
+    memset(out, 0, sizeof(*out));
+    if (!root || root[0] != '/' || tc_path_bad(root)) return "unsafe_root";
     struct walker w = { .root = root, .owner = owner, .hash_uid = hash_uid };
     sha3_256_init(&w.hash);
     sha3_256_init(&w.content);
@@ -376,8 +543,12 @@ const char *zcl_tree_closure_hash(const char *root, uid_t owner,
     static const char content_domain[] = "z23.verify.tree.content.v1";
     put_bytes(&w.hash, domain, sizeof(domain) - 1);
     put_bytes(&w.content, content_domain, sizeof(content_domain) - 1);
-    int rootfd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (rootfd < 0) return "root_open_failed";
+    int rootfd = -1;
+    const char *opened = tc_open_root(root, &rootfd);
+    if (opened) {
+        memset(out, 0, sizeof(*out));
+        return opened;
+    }
     int ok = hash_root(&w, rootfd);
     if (close(rootfd) != 0 && ok) { w.error = "root_close_failed"; ok = 0; }
     if (!ok) return w.error ? w.error : "root_changed";
@@ -385,6 +556,27 @@ const char *zcl_tree_closure_hash(const char *root, uid_t owner,
     sha3_256_finalize(&w.content, out->content_sha3);
     out->entries = w.entries;
     out->bytes = w.bytes;
+    return NULL;
+}
+
+/* NULL when the walked tree_sha3 equals expect_tree. Any refusal, including
+ * a one-bit difference, zeroes *out. */
+const char *zcl_tree_closure_confirm(const char *root, uid_t owner,
+                                    const uid_t *hash_uid,
+                                    const uint8_t expect_tree[32],
+                                    struct zcl_tree_closure_roots *out)
+{
+    struct zcl_tree_closure_roots got;
+    const char *why;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!expect_tree) return "tree_hash_mismatch";
+    why = zcl_tree_closure_hash(root, owner, hash_uid, &got);
+    if (why) return why;
+    if (!tc_sha3_eq(got.tree_sha3, expect_tree, 32u)) {
+        if (out) memset(out, 0, sizeof(*out));
+        return "tree_hash_mismatch";
+    }
+    if (out) *out = got;
     return NULL;
 }
 

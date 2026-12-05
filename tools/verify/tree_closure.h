@@ -24,7 +24,9 @@ bool zcl_tree_closure_root_safe(const char *root, uid_t owner);
 
 /* Walk `root` (absolute) and fill both roots. Every entry must be owned by
  * `owner`; special files, writable entries, absolute or escaping links and
- * changes during the walk refuse. When `hash_uid` is non-NULL, that UID is
+ * changes during the walk refuse. A symlink in any ancestor directory
+ * refuses with "symlink_ancestor" and leaves *out zero: O_NOFOLLOW on the
+ * leaf does not cover a parent. When `hash_uid` is non-NULL, that UID is
  * hashed in place of each entry's (still checked) owner: a prediction of the
  * tree root the same bytes will have after `chown -R`, never a measurement.
  * Returns NULL, or the refusal token the CLI prints. The caller checks the

@@ -597,6 +597,129 @@ static int test_vi_check_image(struct vi_world *w)
     return failures;
 }
 
+const char *zcl_tree_closure_confirm(const char *root, uid_t owner,
+                                    const uid_t *hash_uid,
+                                    const uint8_t expect_tree[32],
+                                    struct zcl_tree_closure_roots *out);
+
+static bool vi_zeroed(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        if (b[i] != 0u) return false;
+    return true;
+}
+
+static void vi_poison(struct zcl_tree_closure_roots *r)
+{
+    memset(r, 0xa5, sizeof(*r));
+}
+
+/* RED: symlink, fifo, lexical "..", and a one-bit tree-hash flip all refuse
+ * and leave the caller's roots zero. */
+static int test_vi_closure_hardened(struct vi_world *w)
+{
+    int failures = 0;
+    TEST("verifier images: RED symlink, fifo, traversal and one-bit tree hash refuse zeroed") {
+        char dir[PATH_MAX], file[PATH_MAX], link[PATH_MAX], up[PATH_MAX];
+        char fifo[PATH_MAX], bad[PATH_MAX], linkroot[PATH_MAX];
+        struct zcl_tree_closure_roots good, r;
+        uint8_t expect[32];
+        const char *why;
+        ASSERT(vi_dir(dir, w->base, "closure-ok"));
+        ASSERT(vi_path(file, dir, "plain") && vi_write(file, "wave21\n", 0444));
+        why = zcl_tree_closure_hash(dir, geteuid(), NULL, &good);
+        ASSERT(why == NULL);
+        ASSERT(!vi_zeroed(good.tree_sha3, 32u));
+        memcpy(expect, good.tree_sha3, 32u);
+        expect[0] ^= 0x01u;
+        vi_poison(&r);
+        why = zcl_tree_closure_confirm(dir, geteuid(), NULL, expect, &r);
+        ASSERT(why && strcmp(why, "tree_hash_mismatch") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        vi_poison(&r);
+        why = zcl_tree_closure_confirm(dir, geteuid(), NULL, good.tree_sha3, &r);
+        ASSERT(why == NULL);
+        ASSERT(memcmp(r.tree_sha3, good.tree_sha3, 32u) == 0);
+        ASSERT(vi_path(link, dir, "abs") && symlink("/etc/passwd", link) == 0);
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(dir, geteuid(), NULL, &r);
+        ASSERT(unlink(link) == 0);
+        ASSERT(why && strcmp(why, "symlink_absolute") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        ASSERT(vi_escape_target(up, dir));
+        ASSERT(vi_path(link, dir, "escape") && symlink(up, link) == 0);
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(dir, geteuid(), NULL, &r);
+        ASSERT(unlink(link) == 0);
+        ASSERT(why && strcmp(why, "symlink_escapes_root") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        ASSERT(vi_path(fifo, dir, "fifo") && mkfifo(fifo, 0444) == 0);
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(dir, geteuid(), NULL, &r);
+        ASSERT(unlink(fifo) == 0);
+        ASSERT(why && strcmp(why, "special_entry") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        ASSERT(vi_path(bad, dir, "../closure-ok"));
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(bad, geteuid(), NULL, &r);
+        ASSERT(why && strcmp(why, "unsafe_root") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        vi_poison(&r);
+        why = zcl_tree_closure_hash("closure-ok", geteuid(), NULL, &r);
+        ASSERT(why && strcmp(why, "unsafe_root") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        ASSERT(vi_path(linkroot, w->base, "closure-link") &&
+               symlink(dir, linkroot) == 0);
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(linkroot, geteuid(), NULL, &r);
+        ASSERT(why && strcmp(why, "root_open_failed") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        vi_poison(&r);
+        why = zcl_tree_closure_confirm(dir, geteuid(), NULL, good.tree_sha3, &r);
+        ASSERT(why == NULL);
+        ASSERT(memcmp(r.tree_sha3, good.tree_sha3, 32u) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* open(path, O_NOFOLLOW) follows a symlink in a parent. via/sub/tree names
+ * the same directory as physical/sub/tree, and must still refuse. */
+static int test_vi_symlink_ancestor(struct vi_world *w)
+{
+    int failures = 0;
+    TEST("verifier images: a symlinked ancestor directory refuses and zeroes roots") {
+        char physical[PATH_MAX], sub[PATH_MAX], tree[PATH_MAX], file[PATH_MAX];
+        char linkdir[PATH_MAX], via[PATH_MAX];
+        struct zcl_tree_closure_roots r;
+        uint8_t expect[32] = {0};
+        const char *why;
+        ASSERT(vi_dir(physical, w->base, "ancestor-physical"));
+        ASSERT(vi_dir(sub, physical, "sub"));
+        ASSERT(vi_dir(tree, sub, "tree"));
+        ASSERT(vi_path(file, tree, "plain"));
+        ASSERT(vi_write(file, "ancestor\n", 0444));
+        ASSERT(vi_path(linkdir, w->base, "ancestor-link"));
+        ASSERT(symlink(physical, linkdir) == 0);
+        ASSERT(vi_path(via, linkdir, "sub/tree"));
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(via, geteuid(), NULL, &r);
+        ASSERT(why && strcmp(why, "symlink_ancestor") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        vi_poison(&r);
+        why = zcl_tree_closure_confirm(via, geteuid(), NULL, expect, &r);
+        ASSERT(why && strcmp(why, "symlink_ancestor") == 0);
+        ASSERT(vi_zeroed(&r, sizeof r));
+        vi_poison(&r);
+        why = zcl_tree_closure_hash(tree, geteuid(), NULL, &r);
+        ASSERT(why == NULL);
+        ASSERT(!vi_zeroed(r.tree_sha3, 32u));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── seccomp ───────────────────────────────────────────────────────── */
 
 static uint32_t vi_eval(const uint8_t *prog, size_t len, int nr, uint32_t arch,
@@ -751,6 +874,58 @@ static void vi_sc_child(const char *src, const char *out, const char *profile)
 #endif
 #endif
 
+/* nobody. A root parent must become this uid before install; the child
+ * then refuses to install while geteuid() is still 0. */
+enum { VI_UNPRIVILEGED_UID = 65534 };
+
+static int vi_sc_install_unprivileged(const uint8_t *prog, size_t len)
+{
+    const char *why = NULL;
+    uid_t dropped = (uid_t)VI_UNPRIVILEGED_UID;
+    if (geteuid() == (uid_t)0 && setresuid(dropped, dropped, dropped) != 0)
+        return 5;
+    if (geteuid() == (uid_t)0) return 6;
+    if (!zcl_frs_install(prog, len, &why)) return 2;
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return 3;
+    if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) != 2) return 4;
+    return 0;
+}
+
+static int test_vi_seccomp_unprivileged(void)
+{
+    int failures = 0;
+    TEST("verifier images: one-bit seccomp tamper refuses and install needs no root") {
+        uint8_t prog[ZCL_FRS_MAX_BYTES], flipped[ZCL_FRS_MAX_BYTES];
+        size_t len = 0;
+        const char *why = NULL;
+        int before;
+        ASSERT(zcl_frs_build(prog, &len, &why) && len > 1u);
+        memcpy(flipped, prog, len);
+        flipped[len / 2u] ^= 0x01u;
+        before = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+        ASSERT(!zcl_frs_install(flipped, len, &why));
+        ASSERT(why && strcmp(why, "seccomp_filter_mismatch") == 0);
+        ASSERT_EQ(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), before);
+#if !defined(VI_UNDER_ASAN)
+        fflush(stdout);
+        pid_t pid = fork();
+        ASSERT(pid >= 0);
+        if (pid == 0) _exit(vi_sc_install_unprivileged(prog, len));
+        int status = 0;
+        pid_t done;
+        do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+        ASSERT(done == pid && WIFEXITED(status));
+        if (WEXITSTATUS(status) != 0)
+            printf("[seccomp child %d] ", WEXITSTATUS(status));
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+#else
+        printf("[seccomp install skipped under AddressSanitizer] ");
+#endif
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_vi_seccomp_kernel(struct vi_world *w)
 {
     int failures = 0;
@@ -886,6 +1061,8 @@ int test_verifier_images(void)
         PASS();
     } _test_next:;
     if (failures) return failures;
+    failures += test_vi_closure_hardened(&w);
+    failures += test_vi_symlink_ancestor(&w);
     failures += test_vi_source(&w);
     failures += test_vi_source_header_red(&w);
     failures += test_vi_source_pin_red(&w);
@@ -899,6 +1076,7 @@ int test_verifier_images(void)
     failures += test_vi_red_changed(&w);
     failures += test_vi_check_image(&w);
     failures += test_vi_seccomp_policy();
+    failures += test_vi_seccomp_unprivileged();
     failures += test_vi_seccomp_kernel(&w);
     failures += test_vi_cli(&w);
     (void)nftw(w.base, vi_rm_one, 16, FTW_DEPTH | FTW_PHYS);

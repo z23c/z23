@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -26,6 +27,8 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #define FRS_SUPPORTED 1
+static_assert(sizeof(struct sock_filter) == ZCL_FRS_INSN_BYTES,
+              "sock_filter matches the canonical record");
 #else
 #define FRS_SUPPORTED 0
 #endif
@@ -190,9 +193,11 @@ static void frs_assemble(struct frs_prog *p)
 bool zcl_frs_build(uint8_t out[ZCL_FRS_MAX_BYTES], size_t *len,
                    const char **why)
 {
-    *len = 0;
+    if (len) *len = 0;
+    if (out) memset(out, 0, ZCL_FRS_MAX_BYTES);
+    if (!out || !len || !why) return false;
     if (!FRS_SUPPORTED) { *why = "seccomp_arch_unsupported"; return false; }
-    static struct frs_prog p;
+    struct frs_prog p;
     memset(&p, 0, sizeof(p));
     frs_assemble(&p);
     if (p.overflow) { *why = "seccomp_program_limit"; return false; }
@@ -211,10 +216,73 @@ bool zcl_frs_sha3(uint8_t digest[32], size_t *insns, const char **why)
 {
     uint8_t prog[ZCL_FRS_MAX_BYTES];
     size_t len = 0;
+    if (digest) memset(digest, 0, 32u);
+    if (insns) *insns = 0;
+    if (!digest || !insns || !why) return false;
     if (!zcl_frs_build(prog, &len, why)) return false;
     zcl_sha3_256(prog, len, digest);
     *insns = len / ZCL_FRS_INSN_BYTES;
     return true;
+}
+
+/* Constant-time byte compare. One volatile accumulator, no early exit. */
+static int frs_ct_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
+}
+
+static int frs_arch_ok(void)
+{
+#if FRS_SUPPORTED
+    struct utsname name;
+    if (uname(&name) != 0) return 0;
+    return strcmp(name.machine, "x86_64") == 0;
+#else
+    return 0;
+#endif
+}
+
+static int frs_prog_canonical(const uint8_t *prog, size_t len, const char **why)
+{
+    uint8_t canonical[ZCL_FRS_MAX_BYTES];
+    uint8_t want[32], got[32];
+    size_t clen = 0;
+    int malformed = !prog || len == 0u || len > ZCL_FRS_MAX_BYTES ||
+                    (len % ZCL_FRS_INSN_BYTES) != 0u;
+    if (malformed) {
+        *why = "seccomp_program_malformed";
+        return 0;
+    }
+    if (!zcl_frs_build(canonical, &clen, why)) return 0;
+    if (clen != len || !frs_ct_eq(prog, canonical, len)) {
+        *why = "seccomp_filter_mismatch";
+        return 0;
+    }
+    zcl_sha3_256(prog, len, got);
+    zcl_sha3_256(canonical, clen, want);
+    if (!frs_ct_eq(got, want, 32u)) {
+        *why = "seccomp_hash_mismatch";
+        return 0;
+    }
+    return 1;
+}
+
+/* Unprivileged: PR_SET_NO_NEW_PRIVS does not need root. Refuse unless the
+ * kernel reports the bit is actually set. */
+static int frs_lock_no_new_privs(const char **why)
+{
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        *why = "seccomp_no_new_privs_failed";
+        return 0;
+    }
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+        *why = "seccomp_no_new_privs_unverified";
+        return 0;
+    }
+    return 1;
 }
 
 /* ── reference evaluator ───────────────────────────────────────────── */
@@ -259,21 +327,36 @@ uint32_t zcl_frs_eval(const uint8_t *prog, size_t len,
     return ZCL_FRS_KILL_PROCESS;
 }
 
+/* One stack snapshot. The caller's prog is read here and nowhere else:
+ * validation and the kernel both see these bytes. */
+#if FRS_SUPPORTED
+static int frs_snapshot(struct sock_filter *local, const uint8_t *prog,
+                        size_t len, const char **why)
+{
+    if (!prog || len == 0u || len > ZCL_FRS_MAX_BYTES ||
+        (len % ZCL_FRS_INSN_BYTES) != 0u) {
+        *why = "seccomp_program_malformed";
+        return 0;
+    }
+    memcpy(local, prog, len);
+    return frs_prog_canonical((const uint8_t *)local, len, why);
+}
+#endif
+
 bool zcl_frs_install(const uint8_t *prog, size_t len, const char **why)
 {
 #if FRS_SUPPORTED
-    static struct sock_filter filter[ZCL_FRS_MAX_INSNS];
-    size_t n = len / ZCL_FRS_INSN_BYTES;
-    if (len % ZCL_FRS_INSN_BYTES || n == 0 || n > ZCL_FRS_MAX_INSNS) {
-        *why = "seccomp_program_malformed";
+    struct sock_filter local[ZCL_FRS_MAX_INSNS];
+    size_t n;
+    if (!why) return false;
+    if (!frs_arch_ok()) {
+        *why = "seccomp_arch_unsupported";
         return false;
     }
-    memcpy(filter, prog, len); /* sock_filter is the same LE record */
-    struct sock_fprog fprog = {.len = (unsigned short)n, .filter = filter};
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        *why = "seccomp_no_new_privs_failed";
-        return false;
-    }
+    if (!frs_snapshot(local, prog, len, why)) return false;
+    n = len / ZCL_FRS_INSN_BYTES;
+    struct sock_fprog fprog = {.len = (unsigned short)n, .filter = local};
+    if (!frs_lock_no_new_privs(why)) return false;
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) != 0) {
         *why = "seccomp_install_failed";
         return false;
@@ -282,7 +365,7 @@ bool zcl_frs_install(const uint8_t *prog, size_t len, const char **why)
 #else
     (void)prog;
     (void)len;
-    *why = "seccomp_arch_unsupported";
+    if (why) *why = "seccomp_arch_unsupported";
     return false;
 #endif
 }

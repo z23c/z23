@@ -39,7 +39,9 @@ bool zcl_frs_sha3(uint8_t digest[32], size_t *insns, const char **why);
  * invalid program returns ZCL_FRS_KILL_PROCESS. */
 uint32_t zcl_frs_eval(const uint8_t *prog, size_t len,
                       const struct zcl_frs_data *d);
-/* Sets no_new_privs and installs the filter on the calling thread. */
+/* Sets no_new_privs and installs the filter on the calling thread.
+ * Copies prog once into a private snapshot, checks that snapshot, and
+ * installs those same bytes. */
 bool zcl_frs_install(const uint8_t *prog, size_t len, const char **why);
 
 /* The allowlist, for review. */
