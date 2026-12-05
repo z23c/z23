@@ -5,6 +5,7 @@
 
 #include "test/test_core.h"
 
+#include "command/native_fleet.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -243,6 +244,17 @@ static int vr_read_leaf(void)
         ASSERT(vr_int(d, "load5_centi") >= 0);
         ASSERT(vr_int(d, "load15_centi") >= 0);
         ASSERT(vr_cpu_live_json(d));
+        struct zcl_fleet_vitals_now gpu;
+        zcl_fleet_vitals_gpu_probe(&gpu, NULL);
+        ASSERT_EQ(vr_int(d, "gpu_count"), (int64_t)gpu.gpu_count);
+        ASSERT(json_get(d, "gpu_available") &&
+               json_get(d, "gpu_available")->type == JSON_BOOL &&
+               json_get_bool(json_get(d, "gpu_available")) == gpu.gpu_available);
+        ASSERT_STR_EQ(vr_str(d, "gpu_vendor"), gpu.gpu_vendor);
+        if (gpu.gpu_vram_mb < 0)
+            ASSERT(vr_null(d, "gpu_vram_mb"));
+        else
+            ASSERT_EQ(vr_int(d, "gpu_vram_mb"), gpu.gpu_vram_mb);
         json_free(&root);
         ASSERT(vr_listing(home, after, sizeof after));
         ASSERT_STR_EQ(after, before);
@@ -256,6 +268,169 @@ static int vr_read_leaf(void)
     return failures;
 }
 
+#if defined(__linux__)
+static bool vr_write_text(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    size_t n;
+    bool ok;
+    if (fd < 0)
+        return false;
+    n = strlen(text);
+    ok = write(fd, text, n) == (ssize_t)n;
+    return close(fd) == 0 && ok;
+}
+
+static bool vr_card_dir(const char *root, const char *name, const char *vendor, const char *vram)
+{
+    char dev[768], file[800];
+    snprintf(dev, sizeof dev, "%s/%s", root, name);
+    if (mkdir(dev, 0700) != 0)
+        return false;
+    snprintf(file, sizeof file, "%s/device", dev);
+    if (mkdir(file, 0700) != 0)
+        return false;
+    snprintf(file, sizeof file, "%s/device/vendor", dev);
+    if (!vr_write_text(file, vendor))
+        return false;
+    if (!vram)
+        return true;
+    snprintf(file, sizeof file, "%s/device/mem_info_vram_total", dev);
+    return vr_write_text(file, vram);
+}
+#endif
+
+static bool vr_gpu_is(const struct zcl_fleet_vitals_now *now, int count, const char *vendor,
+                      int64_t vram)
+{
+    return now->gpu_count == count && now->gpu_available == (count > 0) &&
+           strcmp(now->gpu_vendor, vendor) == 0 && now->gpu_vram_mb == vram;
+}
+
+#if defined(__linux__)
+static bool vr_amd_pci(const char *root)
+{
+    char path[768];
+    snprintf(path, sizeof path, "%s/pci", root);
+    if (mkdir(path, 0700) != 0)
+        return false;
+    snprintf(path, sizeof path, "%s/pci/dev0", root);
+    if (mkdir(path, 0700) != 0)
+        return false;
+    snprintf(path, sizeof path, "%s/pci/dev0/vendor", root);
+    if (!vr_write_text(path, "0x1002\n"))
+        return false;
+    snprintf(path, sizeof path, "%s/pci/dev0/mem_info_vram_total", root);
+    return vr_write_text(path, "17179869184\n");
+}
+
+static bool vr_amd_links(const char *root)
+{
+    char path[768], link[768];
+    snprintf(path, sizeof path, "%s/pci/card0", root);
+    if (mkdir(path, 0700) != 0)
+        return false;
+    snprintf(link, sizeof link, "%s/pci/card0/device", root);
+    if (symlink("../dev0", link) != 0)
+        return false;
+    snprintf(link, sizeof link, "%s/card0", root);
+    if (symlink("pci/card0", link) != 0)
+        return false;
+    snprintf(link, sizeof link, "%s/card0-DP-1", root);
+    if (symlink("pci/card0", link) != 0)
+        return false;
+    if (!vr_card_dir(root, "renderD128", "0x10de\n", "17179869184\n"))
+        return false;
+    if (!vr_card_dir(root, "card9", "0x10de\n", NULL))
+        return false;
+    snprintf(path, sizeof path, "%s/card9/device/vendor", root);
+    if (unlink(path) != 0)
+        return false;
+    return symlink("../../pci/dev0/vendor", path) == 0;
+}
+#endif
+
+static int vr_gpu_probe(void)
+{
+    int failures = 0;
+    char base[512] = {0}, path[640];
+    struct zcl_fleet_vitals_now now;
+    TEST_CASE("fleet_vitals_read: synthetic DRM sysfs GPU probe") {
+        ASSERT(test_mkdtemp(base, sizeof base, "vitals_gpu"));
+        snprintf(path, sizeof path, "%s/empty", base);
+        ASSERT(mkdir(path, 0700) == 0);
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 0, "none", -1));
+        snprintf(path, sizeof path, "%s/missing", base);
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 0, "none", -1));
+        zcl_fleet_vitals_gpu_probe(&now, "relative");
+        ASSERT(vr_gpu_is(&now, 0, "none", -1));
+
+#if defined(__linux__)
+        snprintf(path, sizeof path, "%s/amd", base);
+        ASSERT(mkdir(path, 0700) == 0);
+        ASSERT(vr_amd_pci(path));
+        ASSERT(vr_amd_links(path));
+        {
+            char vendor[700], buf[8];
+            int fd;
+            snprintf(vendor, sizeof vendor, "%s/card9/device/vendor", path);
+            fd = open(vendor, O_RDONLY | O_CLOEXEC);
+            ASSERT(fd >= 0);
+            ASSERT(read(fd, buf, 6) == 6);
+            ASSERT(memcmp(buf, "0x1002", 6) == 0);
+            ASSERT(close(fd) == 0);
+        }
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 1, "amd", 16384));
+
+        snprintf(path, sizeof path, "%s/nvidia", base);
+        ASSERT(mkdir(path, 0700) == 0);
+        ASSERT(vr_card_dir(path, "card0", "0x10de\n", NULL));
+        {
+            char link[700];
+            snprintf(link, sizeof link, "%s/card0-DP-1", path);
+            ASSERT(symlink("card0", link) == 0);
+            snprintf(link, sizeof link, "%s/card1", path);
+            ASSERT(mkdir(link, 0700) == 0);
+        }
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 1, "nvidia", -1));
+
+        snprintf(path, sizeof path, "%s/multi", base);
+        ASSERT(mkdir(path, 0700) == 0);
+        ASSERT(vr_card_dir(path, "card0", "0x10de\n", "8589934592\n"));
+        ASSERT(vr_card_dir(path, "card1", "0x10de\n", "8589934592\n"));
+        ASSERT(vr_card_dir(path, "card2-HDMI-A-1", "0x1002\n", "17179869184\n"));
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 2, "nvidia", 16384));
+
+        snprintf(path, sizeof path, "%s/mixed", base);
+        ASSERT(mkdir(path, 0700) == 0);
+        ASSERT(vr_card_dir(path, "card1", "0x8086\n", "1048576\n"));
+        ASSERT(vr_card_dir(path, "card0", "0x10de\n", "1048576\n"));
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 2, "mixed", 2));
+
+        snprintf(path, sizeof path, "%s/other", base);
+        ASSERT(mkdir(path, 0700) == 0);
+        ASSERT(vr_card_dir(path, "card0", "0x1a03\n", NULL));
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(vr_gpu_is(&now, 1, "other", -1));
+#else
+        zcl_fleet_vitals_gpu_probe(&now, path);
+        ASSERT(now.gpu_count == 0);
+        ASSERT(!now.gpu_available);
+        ASSERT_STR_EQ(now.gpu_vendor, "none");
+        ASSERT(now.gpu_vram_mb == -1);
+#endif
+    } TEST_END
+    if (base[0])
+        test_rm_rf(base);
+    return failures;
+}
+
 int test_fleet_vitals_read(void);
 int test_fleet_vitals_read(void)
 {
@@ -263,6 +438,7 @@ int test_fleet_vitals_read(void)
     failures += vr_cpu_json_fixture();
     failures += vr_listing_fixture();
     failures += vr_read_leaf();
+    failures += vr_gpu_probe();
     if (failures == 0)
         printf("test_fleet_vitals_read: all passed\n");
     else

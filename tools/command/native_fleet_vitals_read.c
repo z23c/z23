@@ -15,8 +15,10 @@
  *   uptime_s (whole-machine uptime), jobs_running, jobs_queued,
  *   cpu_busy_pct (whole-host busy percent over a short counter interval),
  *   cpu_idle_pct (the complement of cpu_busy_pct),
- *   sample_age_ms (monotonic milliseconds since the second snapshot).
- *   All three sample fields are null when unavailable. */
+ *   sample_age_ms (monotonic milliseconds since the second snapshot),
+ *   gpu_count, gpu_available, gpu_vendor, gpu_vram_mb (JSON null when the
+ *   probe has no positive VRAM byte count). All three CPU sample fields
+ *   are null when unavailable. */
 
 /* Z23_TOOL_V1
 {
@@ -56,6 +58,7 @@
 #include "platform/time_compat.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,8 +67,318 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 #define MIB UINT64_C(1048576)
+
+static void vitals_gpu_clear(struct zcl_fleet_vitals_now *out)
+{
+    out->gpu_count = 0;
+    out->gpu_available = false;
+    snprintf(out->gpu_vendor, sizeof out->gpu_vendor, "none");
+    out->gpu_vram_mb = -1;
+}
+
+#if defined(__linux__)
+enum { VITALS_GPU_KEEP = 64, VITALS_GPU_SCAN = 4096, VITALS_GPU_INDEX_MAX = 1000000 };
+
+struct vitals_gpu_ids {
+    int id[VITALS_GPU_KEEP];
+    int n;
+};
+
+struct vitals_gpu_acc {
+    int count;
+    bool mixed;
+    bool vram_known;
+    bool vram_saturate;
+    uint64_t vram_mib;
+    char vendor[16];
+};
+
+static bool vitals_gpu_root_sane(const char *root)
+{
+    size_t n;
+    if (!root || root[0] != '/')
+        return false;
+    n = strlen(root);
+    if (n < 1 || n > 400)
+        return false;
+    return strstr(root, "..") == NULL;
+}
+
+static bool vitals_gpu_number(const char *text, int *index)
+{
+    char *end = NULL;
+    unsigned long value;
+    errno = 0;
+    value = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value > (unsigned long)VITALS_GPU_INDEX_MAX)
+        return false;
+    *index = (int)value;
+    return true;
+}
+
+/* card plus digits only. card0 is the sole leading-zero name, so card0-DP-1,
+ * card00 and renderD128 never become a path component. */
+static bool vitals_gpu_card_index(const char *name, int *index)
+{
+    const char *tail;
+    if (!name || strncmp(name, "card", 4) != 0)
+        return false;
+    tail = name + 4;
+    if (tail[0] == '0') {
+        if (tail[1] != '\0')
+            return false;
+        *index = 0;
+        return true;
+    }
+    if (tail[0] < '1' || tail[0] > '9')
+        return false;
+    return vitals_gpu_number(tail, index);
+}
+
+static bool vitals_gpu_has(const struct vitals_gpu_ids *ids, int id)
+{
+    int i;
+    for (i = 0; i < ids->n; ++i)
+        if (ids->id[i] == id)
+            return true;
+    return false;
+}
+
+static int vitals_gpu_max_at(const struct vitals_gpu_ids *ids)
+{
+    int at = 0;
+    int i;
+    for (i = 1; i < ids->n; ++i)
+        if (ids->id[i] > ids->id[at])
+            at = i;
+    return at;
+}
+
+/* Keep the lowest 64 card indexes so a large directory stays deterministic. */
+static void vitals_gpu_insert(struct vitals_gpu_ids *ids, int id)
+{
+    int at;
+    if (vitals_gpu_has(ids, id))
+        return;
+    if (ids->n < VITALS_GPU_KEEP) {
+        ids->id[ids->n++] = id;
+        return;
+    }
+    at = vitals_gpu_max_at(ids);
+    if (id < ids->id[at])
+        ids->id[at] = id;
+}
+
+static void vitals_gpu_sort(struct vitals_gpu_ids *ids)
+{
+    int i;
+    for (i = 1; i < ids->n; ++i) {
+        int value = ids->id[i];
+        int j = i;
+        while (j > 0 && ids->id[j - 1] > value) {
+            ids->id[j] = ids->id[j - 1];
+            --j;
+        }
+        ids->id[j] = value;
+    }
+}
+
+static void vitals_gpu_collect(const char *root, struct vitals_gpu_ids *ids)
+{
+    DIR *dir = opendir(root);
+    int seen = 0;
+    if (!dir)
+        return;
+    while (seen < VITALS_GPU_SCAN) {
+        struct dirent *ent = readdir(dir);
+        int index = 0;
+        if (!ent)
+            break;
+        seen++;
+        if (vitals_gpu_card_index(ent->d_name, &index))
+            vitals_gpu_insert(ids, index);
+    }
+    closedir(dir);
+}
+
+static bool vitals_gpu_file(char *out, size_t cap, const char *root, int index, const char *leaf)
+{
+    int n = snprintf(out, cap, "%s/card%d/%s", root, index, leaf);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* The final component is not followed, so a vendor symlink is not a device.
+ * O_NONBLOCK keeps a FIFO from blocking in open, and the regular-file check
+ * refuses that FIFO before any read. */
+static bool vitals_gpu_read_text(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    size_t used = 0;
+    if (fd < 0)
+        return false;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        return false;
+    }
+    while (used + 1 < cap) {
+        ssize_t n = read(fd, buf + used, cap - 1 - used);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            (void)close(fd);
+            return false;
+        }
+        if (n == 0)
+            break;
+        used += (size_t)n;
+    }
+    if (close(fd) != 0)
+        return false;
+    buf[used] = '\0';
+    return used > 0 && used + 1 < cap;
+}
+
+static bool vitals_gpu_hex_id(const char *text, unsigned long *id)
+{
+    const char *p = text;
+    char *end = NULL;
+    unsigned long value;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    if (*p == '\0')
+        return false;
+    errno = 0;
+    value = strtoul(p, &end, 16);
+    if (errno != 0 || end == p || value > 0xfffful)
+        return false;
+    if (*end != '\n' || end[1] != '\0')
+        return false;
+    *id = value;
+    return true;
+}
+
+static const char *vitals_gpu_vendor_id(unsigned long id)
+{
+    if (id == 0x10deul)
+        return "nvidia";
+    if (id == 0x1002ul)
+        return "amd";
+    if (id == 0x8086ul)
+        return "intel";
+    return "other";
+}
+
+static bool vitals_gpu_parse_bytes(const char *text, uint64_t *bytes)
+{
+    char *end = NULL;
+    unsigned long long value;
+    errno = 0;
+    if (text[0] < '0' || text[0] > '9')
+        return false;
+    value = strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\n' || end[1] != '\0')
+        return false;
+    *bytes = (uint64_t)value;
+    return true;
+}
+
+static void vitals_gpu_note_vendor(struct vitals_gpu_acc *acc, const char *vendor)
+{
+    if (acc->count == 0) {
+        snprintf(acc->vendor, sizeof acc->vendor, "%s", vendor);
+        return;
+    }
+    if (strcmp(acc->vendor, vendor) != 0)
+        acc->mixed = true;
+}
+
+static void vitals_gpu_add_vram(struct vitals_gpu_acc *acc, uint64_t bytes)
+{
+    uint64_t mib;
+    if (bytes == 0)
+        return;
+    mib = bytes / MIB;
+    acc->vram_known = true;
+    if (acc->vram_saturate || mib == 0)
+        return;
+    if (mib > (uint64_t)INT64_MAX - acc->vram_mib) {
+        acc->vram_saturate = true;
+        acc->vram_mib = (uint64_t)INT64_MAX;
+        return;
+    }
+    acc->vram_mib += mib;
+}
+
+static bool vitals_gpu_take(const char *root, int index, struct vitals_gpu_acc *acc)
+{
+    char path[512];
+    char text[48];
+    unsigned long id = 0;
+    uint64_t bytes = 0;
+    if (!vitals_gpu_file(path, sizeof path, root, index, "device/vendor"))
+        return false;
+    if (!vitals_gpu_read_text(path, text, sizeof text))
+        return false;
+    if (!vitals_gpu_hex_id(text, &id))
+        return false;
+    vitals_gpu_note_vendor(acc, vitals_gpu_vendor_id(id));
+    acc->count++;
+    if (!vitals_gpu_file(path, sizeof path, root, index, "device/mem_info_vram_total"))
+        return true;
+    if (!vitals_gpu_read_text(path, text, sizeof text) || !vitals_gpu_parse_bytes(text, &bytes))
+        return true;
+    vitals_gpu_add_vram(acc, bytes);
+    return true;
+}
+
+static void vitals_gpu_finish(struct zcl_fleet_vitals_now *out, const struct vitals_gpu_acc *acc)
+{
+    const char *vendor = "none";
+    out->gpu_count = acc->count;
+    out->gpu_available = acc->count > 0;
+    if (acc->count > 0)
+        vendor = acc->mixed ? "mixed" : acc->vendor;
+    snprintf(out->gpu_vendor, sizeof out->gpu_vendor, "%s", vendor);
+    if (acc->vram_known)
+        out->gpu_vram_mb = acc->vram_saturate ? INT64_MAX : (int64_t)acc->vram_mib;
+}
+
+static void vitals_gpu_apply(struct zcl_fleet_vitals_now *out, const char *root)
+{
+    struct vitals_gpu_ids ids;
+    struct vitals_gpu_acc acc;
+    int i;
+    if (!vitals_gpu_root_sane(root))
+        return;
+    memset(&ids, 0, sizeof ids);
+    memset(&acc, 0, sizeof acc);
+    vitals_gpu_collect(root, &ids);
+    vitals_gpu_sort(&ids);
+    for (i = 0; i < ids.n; ++i)
+        (void)vitals_gpu_take(root, ids.id[i], &acc);
+    vitals_gpu_finish(out, &acc);
+}
+#endif
+
+void zcl_fleet_vitals_gpu_probe(struct zcl_fleet_vitals_now *out, const char *drm_root)
+{
+    if (!out)
+        return;
+    vitals_gpu_clear(out);
+#if defined(__linux__)
+    vitals_gpu_apply(out, drm_root && drm_root[0] ? drm_root : "/sys/class/drm");
+#else
+    (void)drm_root;
+#endif
+}
 
 static void vitals_home(char *out, size_t cap)
 {
@@ -116,6 +429,7 @@ void zcl_fleet_vitals_measure(struct zcl_fleet_vitals_now *out)
         out->host[0] = '\0';
     out->host[sizeof out->host - 1] = '\0';
 #endif
+    zcl_fleet_vitals_gpu_probe(out, NULL);
 }
 
 void zcl_fleet_vitals_measure_queue(struct zcl_fleet_vitals_now *out)
@@ -230,6 +544,14 @@ bool zcl_fleet_vitals_cpu_json(struct json_value *data, int64_t busy_pct, int64_
            vitals_push(data, "sample_age_ms", age_ms);
 }
 
+static bool vitals_gpu_json(struct json_value *data, const struct zcl_fleet_vitals_now *now)
+{
+    bool ok = json_push_kv_int(data, "gpu_count", now->gpu_count) &&
+              json_push_kv_bool(data, "gpu_available", now->gpu_available) &&
+              json_push_kv_str(data, "gpu_vendor", now->gpu_vendor);
+    return ok && vitals_push(data, "gpu_vram_mb", now->gpu_vram_mb);
+}
+
 static bool vitals_status_json(struct json_value *data, const struct zcl_fleet_vitals_now *now)
 {
     int64_t sample_age_ms;
@@ -237,7 +559,8 @@ static bool vitals_status_json(struct json_value *data, const struct zcl_fleet_v
     return vitals_push(data, "uptime_s", now->uptime_s) &&
            vitals_push(data, "jobs_running", now->jobs_running) &&
            vitals_push(data, "jobs_queued", now->jobs_queued) &&
-           zcl_fleet_vitals_cpu_json(data, cpu_busy_pct, sample_age_ms);
+           zcl_fleet_vitals_cpu_json(data, cpu_busy_pct, sample_age_ms) &&
+           vitals_gpu_json(data, now);
 }
 
 void zcl_native_handle_fleet_vitals_read(

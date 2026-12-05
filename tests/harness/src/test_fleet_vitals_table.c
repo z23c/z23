@@ -9,6 +9,7 @@
 
 #include "test/test_core.h"
 
+#include "command/native_fleet.h"
 #include "config/command_catalog.h"
 #include "fleet_enrol.h"
 #include "json/json.h"
@@ -139,6 +140,38 @@ static const char k_fake_ssh[] =
     "\"uptime_s\":3600}}\\n'; exit 0;;\n"
     "  hang) exec sleep 30;;\n"
     "  oldslot) printf '{\"schema\":\"zcl.result.v1\",\"ok\":false,\"error\":{\"code\":\"UNKNOWN_COMMAND\"}}\\n'; exit 2;;\n"
+    "  oldread) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"oldpeer\",\"cpus\":2,"
+    "\"load1_centi\":10}}\\n'; exit 0;;\n"
+    "  gpu) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"gpu\",\"cpus\":8,"
+    "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
+    "\"gpu_vram_mb\":8192}}\\n'; exit 0;;\n"
+    "  gpuok0) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"gpuok0\","
+    "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\"}}\\n'; exit 0;;\n"
+    "  gpupart) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"gpupart\",\"cpus\":4,"
+    "\"gpu_count\":2,\"gpu_available\":true,\"gpu_vendor\":\"amd\"}}\\n'; exit 0;;\n"
+    "  badavail) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badavail\","
+    "\"gpu_available\":true}}\\n'; exit 0;;\n"
+    "  badvendor) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badvendor\","
+    "\"gpu_vendor\":\"nvidia\"}}\\n'; exit 0;;\n"
+    "  badvram) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badvram\","
+    "\"gpu_vram_mb\":0}}\\n'; exit 0;;\n"
+    "  badcount) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badcount\","
+    "\"gpu_count\":4,\"gpu_available\":false,\"gpu_vendor\":\"intel\"}}\\n'; exit 0;;\n"
+    "  badnone) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badnone\","
+    "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vendor\":\"none\","
+    "\"gpu_vram_mb\":512}}\\n'; exit 0;;\n"
+    "  badlone) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"badlone\","
+    "\"gpu_count\":1}}\\n'; exit 0;;\n"
     "esac\n"
     "exit 3\n";
 
@@ -174,6 +207,154 @@ static void vt_fixture_close(struct vt_fixture *f)
     (void)unsetenv("FAKE_DIR");
     if (f->dir[0])
         test_rm_rf(f->dir);
+}
+
+static bool vt_is_null(const struct json_value *obj, const char *key)
+{
+    const struct json_value *v = obj ? json_get(obj, key) : NULL;
+    return v && v->type == JSON_NULL;
+}
+
+static bool vt_is_bool(const struct json_value *obj, const char *key, bool want)
+{
+    const struct json_value *v = obj ? json_get(obj, key) : NULL;
+    return v && v->type == JSON_BOOL && json_get_bool(v) == want;
+}
+
+static int vt_gpu_rows(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    struct zcl_fleet_vitals_now live;
+    bool open = vt_fixture_open(&f, "fleet_vitals_gpu");
+    zcl_fleet_vitals_gpu_probe(&live, NULL);
+    TEST_CASE("fleet_vitals_table: local GPU fields and an older remote reading") {
+        struct json_value input = {0}, list = {0}, m;
+        struct vt_reply r;
+        const struct json_value *rows, *local, *old, *gpu;
+        ASSERT(open);
+        vt_input(&input, &list);
+        m = vt_local("here");
+        vt_add(&list, &m);
+        m = vt_remote("old-box", f.route, "/opt/z23/bin/z23", "oldread");
+        vt_add(&list, &m);
+        m = vt_remote("gpu-box", f.route, "/opt/z23/bin/z23", "gpu");
+        vt_add(&list, &m);
+        (void)json_push_kv(&input, "machines", &list);
+        (void)json_push_kv_int(&input, "deadline_ms", 1000);
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        json_free(&list);
+        ASSERT(vt_ok(&r));
+        rows = json_get(vt_data(&r), "rows");
+        ASSERT(rows && rows->type == JSON_ARR && json_size(rows) == 3);
+        local = json_at(rows, 0);
+        old = json_at(rows, 1);
+        gpu = json_at(rows, 2);
+        ASSERT(json_get_bool(json_get(local, "reachable")));
+        ASSERT_EQ(vt_int(local, "gpu_count"), (int64_t)live.gpu_count);
+        ASSERT(vt_is_bool(local, "gpu_available", live.gpu_available));
+        ASSERT_STR_EQ(vt_str(local, "gpu_vendor"), live.gpu_vendor);
+        if (live.gpu_vram_mb < 0)
+            ASSERT(vt_is_null(local, "gpu_vram_mb"));
+        else
+            ASSERT_EQ(vt_int(local, "gpu_vram_mb"), live.gpu_vram_mb);
+        ASSERT(json_get_bool(json_get(old, "reachable")));
+        ASSERT_EQ(vt_int(old, "cpus"), 2);
+        ASSERT_EQ(vt_int(old, "gpu_count"), 0);
+        ASSERT(vt_is_bool(old, "gpu_available", false));
+        ASSERT_STR_EQ(vt_str(old, "gpu_vendor"), "none");
+        ASSERT(vt_is_null(old, "gpu_vram_mb"));
+        ASSERT(json_get_bool(json_get(gpu, "reachable")));
+        ASSERT_EQ(vt_int(gpu, "gpu_count"), 1);
+        ASSERT(vt_is_bool(gpu, "gpu_available", true));
+        ASSERT_STR_EQ(vt_str(gpu, "gpu_vendor"), "nvidia");
+        ASSERT_EQ(vt_int(gpu, "gpu_vram_mb"), 8192);
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+/* Older peers omit every GPU key. A present key must agree with the rest:
+ * count 0 is unavailable, vendor none and unknown VRAM; a positive count is
+ * available and names a vendor other than none. */
+static int vt_gpu_contradict(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_badgpu");
+    TEST_CASE("fleet_vitals_table: contradictory remote GPU fields are refused") {
+        struct json_value input = {0}, list = {0}, m;
+        struct vt_reply r;
+        const struct json_value *rows, *row;
+        static const char *const bad[] = {
+            "bad-avail", "bad-vendor", "bad-vram", "bad-count", "bad-none", "bad-lone",
+        };
+        static const char *const bad_alias[] = {
+            "badavail", "badvendor", "badvram", "badcount", "badnone", "badlone",
+        };
+        size_t i;
+        ASSERT(open);
+        vt_input(&input, &list);
+        m = vt_remote("old-peer", f.route, "/opt/z23/bin/z23", "oldread");
+        vt_add(&list, &m);
+        m = vt_remote("ok-zero", f.route, "/opt/z23/bin/z23", "gpuok0");
+        vt_add(&list, &m);
+        m = vt_remote("ok-part", f.route, "/opt/z23/bin/z23", "gpupart");
+        vt_add(&list, &m);
+        for (i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+            m = vt_remote(bad[i], f.route, "/opt/z23/bin/z23", bad_alias[i]);
+            vt_add(&list, &m);
+        }
+        (void)json_push_kv(&input, "machines", &list);
+        (void)json_push_kv_int(&input, "deadline_ms", 1000);
+        ASSERT(vt_call("fleet.vitals.table", &input, &r));
+        json_free(&input);
+        json_free(&list);
+        ASSERT(vt_ok(&r));
+        rows = json_get(vt_data(&r), "rows");
+        ASSERT(rows && rows->type == JSON_ARR && json_size(rows) == 9);
+
+        row = json_at(rows, 0);
+        ASSERT_STR_EQ(vt_str(row, "label"), "old-peer");
+        ASSERT(json_get_bool(json_get(row, "reachable")));
+        ASSERT_EQ(vt_int(row, "cpus"), 2);
+        ASSERT_EQ(vt_int(row, "gpu_count"), 0);
+        ASSERT(vt_is_bool(row, "gpu_available", false));
+        ASSERT_STR_EQ(vt_str(row, "gpu_vendor"), "none");
+        ASSERT(vt_is_null(row, "gpu_vram_mb"));
+
+        row = json_at(rows, 1);
+        ASSERT_STR_EQ(vt_str(row, "label"), "ok-zero");
+        ASSERT(json_get_bool(json_get(row, "reachable")));
+        ASSERT_EQ(vt_int(row, "gpu_count"), 0);
+        ASSERT(vt_is_bool(row, "gpu_available", false));
+        ASSERT_STR_EQ(vt_str(row, "gpu_vendor"), "none");
+        ASSERT(vt_is_null(row, "gpu_vram_mb"));
+
+        row = json_at(rows, 2);
+        ASSERT_STR_EQ(vt_str(row, "label"), "ok-part");
+        ASSERT(json_get_bool(json_get(row, "reachable")));
+        ASSERT_EQ(vt_int(row, "gpu_count"), 2);
+        ASSERT(vt_is_bool(row, "gpu_available", true));
+        ASSERT_STR_EQ(vt_str(row, "gpu_vendor"), "amd");
+        ASSERT(vt_is_null(row, "gpu_vram_mb"));
+
+        for (i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+            row = json_at(rows, i + 3);
+            ASSERT_STR_EQ(vt_str(row, "label"), bad[i]);
+            ASSERT(!json_get_bool(json_get(row, "reachable")));
+            ASSERT_STR_EQ(vt_str(row, "error"), "BAD_REPLY");
+            ASSERT_EQ(vt_int(row, "gpu_count"), 0);
+            ASSERT(vt_is_bool(row, "gpu_available", false));
+            ASSERT_STR_EQ(vt_str(row, "gpu_vendor"), "none");
+            ASSERT(vt_is_null(row, "gpu_vram_mb"));
+        }
+        json_free(&r.root);
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
 }
 
 static int vt_table_mixed(void)
@@ -1063,6 +1244,8 @@ int test_fleet_vitals_table(void);
 int test_fleet_vitals_table(void)
 {
     int failures = 0;
+    failures += vt_gpu_rows();
+    failures += vt_gpu_contradict();
     failures += vt_table_mixed();
     failures += vt_refusals();
     failures += vt_no_route();

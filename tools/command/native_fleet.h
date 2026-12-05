@@ -298,7 +298,11 @@ void fleet_roster_head_render_dropped(struct zcl_command_reply *reply,
 void zcl_fleet_host_snapshot(const char *path, int64_t v[ZCL_FLEET_HOST_N],
                              bool p[ZCL_FLEET_HOST_N]);
 
-/* What fleet.vitals.read reports; -1 is a fact this platform cannot give. */
+/* What fleet.vitals.read reports; -1 is a fact this platform cannot give.
+ * GPU: gpu_count is how many DRM cardN nodes had a readable PCI vendor.
+ * gpu_available is that count above zero. gpu_vendor is none, nvidia, amd,
+ * intel, apple, other, or mixed. gpu_vram_mb sums detected VRAM in MiB, or
+ * -1 when no card reported a positive byte count. */
 struct zcl_fleet_vitals_now {
     char host[65];
     int64_t cpus, load1_centi, load5_centi, load15_centi;
@@ -306,8 +310,20 @@ struct zcl_fleet_vitals_now {
     int64_t disk_total_mib, disk_used_mib, disk_free_mib;
     int64_t uptime_s;
     int64_t jobs_running, jobs_queued; /* build queue; -1 when not observed */
+    int gpu_count;
+    bool gpu_available;
+    char gpu_vendor[16];
+    int64_t gpu_vram_mb;
 };
 void zcl_fleet_vitals_measure(struct zcl_fleet_vitals_now *out);
+/* Linux reads drm_root (NULL selects /sys/class/drm). Names other than
+ * card plus digits are ignored. A card counts only when device/vendor is a
+ * regular file: 0x10de nvidia, 0x1002 amd, 0x8086 intel, else other. The
+ * lowest card index names the vendor when every counted card agrees;
+ * disagreement is "mixed", independent of directory order. VRAM sums
+ * positive device/mem_info_vram_total bytes / 1 MiB and saturates at
+ * INT64_MAX. Non-Linux fills count 0, vendor "none", vram -1. */
+void zcl_fleet_vitals_gpu_probe(struct zcl_fleet_vitals_now *out, const char *drm_root);
 /* Fills jobs_running and jobs_queued from the host build queue (ops host
  * jobs); both stay -1 when the queue cannot be observed. */
 void zcl_fleet_vitals_measure_queue(struct zcl_fleet_vitals_now *out);

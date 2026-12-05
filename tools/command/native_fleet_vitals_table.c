@@ -31,6 +31,12 @@
  * OUTPUT zcl.fleet_vitals_table.v1: rows[] (input order; reachable rows carry
  *        age_s, spare_cores_centi, load1_per_core_centi, jobs_running, jobs_queued
  *        and spare_rank), best, advice, age_note and screen (rank order).
+ *        Every row carries gpu_count, gpu_available, gpu_vendor and
+ *        gpu_vram_mb (null when unknown). A remote zcl.fleet_vitals_read.v1
+ *        that omits those fields stays reachable and uses 0, false, "none"
+ *        and null. A present field that contradicts the others (a zero count
+ *        with availability, a vendor other than none, or a VRAM total; a
+ *        positive count with availability false or vendor none) is BAD_REPLY.
  *        Every row also carries transport, link_health and slow_reason.
  *        A machine that fails is {label, reachable:false, error}; it never
  *        fails the call. Error codes: DEADLINE, SPAWN_FAILED, REMOTE_EXIT,
@@ -606,7 +612,120 @@ static void vt_read_utilization(struct vt_machine *m, const struct json_value *d
         m->cpu_busy_pct = busy > 100.0 ? 100 : (int64_t)busy;
 }
 
-/* The remote reply: zcl.result.v1 with data zcl.fleet_vitals_read.v1. */
+static bool vt_gpu_token(const char *text)
+{
+    static const char *const names[] = {
+        "nvidia", "amd", "intel", "apple", "other", "none", "mixed", NULL,
+    };
+    size_t i = 0;
+    if (!text)
+        return false;
+    while (names[i] && strcmp(text, names[i]) != 0)
+        ++i;
+    return names[i] != NULL;
+}
+
+/* Absent or null is the older-peer default. A present value of the wrong
+ * type or outside the token set refuses the row as a bad reply. */
+static bool vt_gpu_key_set(const struct json_value *v)
+{
+    return v && v->type != JSON_NULL;
+}
+
+/* Zero devices are unavailable, vendor "none", VRAM unknown. A positive
+ * count is available and names a vendor other than "none". Unknown VRAM
+ * stays legal on a positive count. */
+static bool vt_gpu_fields_agree(const struct zcl_fleet_vitals_now *now)
+{
+    if (now->gpu_count == 0)
+        return !now->gpu_available && strcmp(now->gpu_vendor, "none") == 0 &&
+               now->gpu_vram_mb < 0;
+    return now->gpu_available && strcmp(now->gpu_vendor, "none") != 0;
+}
+
+static bool vt_gpu_count(const struct json_value *v, int *count)
+{
+    int64_t n;
+    if (!v || v->type == JSON_NULL)
+        return true;
+    if (v->type != JSON_INT)
+        return false;
+    n = json_get_int(v);
+    if (n < 0 || n > 256)
+        return false;
+    *count = (int)n;
+    return true;
+}
+
+static bool vt_gpu_flag(const struct json_value *v, bool *out)
+{
+    if (!v || v->type == JSON_NULL) {
+        *out = false;
+        return true;
+    }
+    if (v->type != JSON_BOOL)
+        return false;
+    *out = json_get_bool(v);
+    return true;
+}
+
+static bool vt_gpu_vendor_field(const struct json_value *v, char *out, size_t cap)
+{
+    const char *text;
+    if (!v || v->type == JSON_NULL) {
+        snprintf(out, cap, "none");
+        return true;
+    }
+    if (v->type != JSON_STR)
+        return false;
+    text = json_get_str(v);
+    if (!vt_gpu_token(text))
+        return false;
+    snprintf(out, cap, "%s", text);
+    return true;
+}
+
+static bool vt_gpu_vram(const struct json_value *v, int64_t *out)
+{
+    int64_t n;
+    if (!v || v->type == JSON_NULL) {
+        *out = -1;
+        return true;
+    }
+    if (v->type != JSON_INT)
+        return false;
+    n = json_get_int(v);
+    if (n < 0)
+        return false;
+    *out = n;
+    return true;
+}
+
+static bool vt_read_gpu(struct zcl_fleet_vitals_now *now, const struct json_value *data)
+{
+    const struct json_value *count = json_get(data, "gpu_count");
+    const struct json_value *available = json_get(data, "gpu_available");
+    const struct json_value *vendor = json_get(data, "gpu_vendor");
+    const struct json_value *vram = json_get(data, "gpu_vram_mb");
+    bool any = vt_gpu_key_set(count) || vt_gpu_key_set(available) ||
+               vt_gpu_key_set(vendor) || vt_gpu_key_set(vram);
+    now->gpu_count = 0;
+    now->gpu_available = false;
+    snprintf(now->gpu_vendor, sizeof now->gpu_vendor, "none");
+    now->gpu_vram_mb = -1;
+    if (!vt_gpu_count(count, &now->gpu_count) ||
+        !vt_gpu_flag(available, &now->gpu_available) ||
+        !vt_gpu_vendor_field(vendor, now->gpu_vendor, sizeof now->gpu_vendor) ||
+        !vt_gpu_vram(vram, &now->gpu_vram_mb))
+        return false;
+    /* An older slot omits every GPU key. Anything it does send must agree. */
+    if (!any)
+        return true;
+    return vt_gpu_fields_agree(now);
+}
+
+/* The remote reply: zcl.result.v1 with data zcl.fleet_vitals_read.v1.
+ * GPU fields are optional so a slot older than this reading still parses. */
 static bool vt_parse_reply(struct vt_machine *m)
 {
     const char *start = strchr(m->capture, '{');
@@ -637,6 +756,8 @@ static bool vt_parse_reply(struct vt_machine *m)
         const char *host = vt_str(data, "host");
         snprintf(now->host, sizeof now->host, "%s", host ? host : "");
         vt_read_utilization(m, data);
+        if (ok)
+            ok = vt_read_gpu(now, data);
     }
     json_free(&root);
     return ok;
@@ -1212,6 +1333,26 @@ static bool vt_push_link(struct json_value *row, const struct vt_machine *m)
     return vt_push_null(row, "slow_reason");
 }
 
+/* Unreached rows report the same absent reading an older peer omits. */
+static bool vt_push_gpu(struct json_value *row, const struct vt_machine *m)
+{
+    const struct zcl_fleet_vitals_now *n = &m->now;
+    int count = 0;
+    bool available = false;
+    const char *vendor = "none";
+    int64_t vram = -1;
+    if (m->reachable) {
+        count = n->gpu_count;
+        available = n->gpu_available;
+        vendor = n->gpu_vendor[0] ? n->gpu_vendor : "none";
+        vram = n->gpu_vram_mb;
+    }
+    return json_push_kv_int(row, "gpu_count", count) &&
+           json_push_kv_bool(row, "gpu_available", available) &&
+           json_push_kv_str(row, "gpu_vendor", vendor) &&
+           vt_push(row, "gpu_vram_mb", vram);
+}
+
 static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
 {
     struct json_value row = {0};
@@ -1224,7 +1365,7 @@ static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
     else if (ok)
         ok = json_push_kv_int(&row, "age_s", m->age_s) && vt_push_load_cpu(&row, m) &&
              vt_push_mem_disk(&row, &m->now);
-    ok = ok && vt_push_link(&row, m) && json_push_back(rows, &row);
+    ok = ok && vt_push_gpu(&row, m) && vt_push_link(&row, m) && json_push_back(rows, &row);
     json_free(&row);
     return ok;
 }
