@@ -12,18 +12,24 @@ struct zcl_dev_warm_tree_stats {
     size_t missed;
 };
 
+struct zcl_dev_warm_tree_epoch {
+    const char *dir;
+    /* Make's repo-relative spelling, or NULL when Make uses dir verbatim. */
+    const char *make_dir;
+};
+
 bool zcl_dev_warm_tree_compute_key(const char *epoch_id, const char *rel_obj_path,
                                   const uint8_t source_tree_sha3[32],
                                   struct zcl_dev_warm_key *out);
 
 bool zcl_dev_warm_tree_harvest(const char *store_dir, const uint8_t sk[96],
-                              const char *epoch_dir, const char *epoch_id,
+                              struct zcl_dev_warm_tree_epoch epoch, const char *epoch_id,
                               const uint8_t source_tree_sha3[32],
                               struct zcl_dev_warm_tree_stats *stats,
                               char *why, size_t why_cap);
 
 bool zcl_dev_warm_tree_seed(const char *store_dir, const uint8_t expected_pk[48],
-                           const char *dest_epoch_dir, const char *epoch_id,
+                           struct zcl_dev_warm_tree_epoch epoch, const char *epoch_id,
                            const uint8_t source_tree_sha3[32],
                            const char *const *rel_obj_paths, size_t count,
                            struct zcl_dev_warm_tree_stats *stats,

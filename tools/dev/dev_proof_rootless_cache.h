@@ -8,7 +8,7 @@
 #include "dev_proof_warm_tree.h"
 
 struct zcl_dev_rootless_warm_epoch {
-    const char *dir;
+    struct zcl_dev_warm_tree_epoch tree;
     const char *id;
     const char *source_id;
     const char *source_tree;

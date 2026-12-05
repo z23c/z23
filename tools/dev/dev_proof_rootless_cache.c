@@ -132,7 +132,7 @@ bool zcl_dev_rootless_warm_seed(const struct zcl_dev_rootless_warm_epoch *epoch,
     if (!zcl_dev_proof_pq_public(pub, &present, NULL))
         return result(why, cap, "warm_signer_unreadable");
     if (!present) return result(why, cap, NULL);
-    return zcl_dev_warm_tree_seed(store, pub, epoch->dir, epoch->id, closure,
+    return zcl_dev_warm_tree_seed(store, pub, epoch->tree, epoch->id, closure,
                                   objects, count, stats, why, cap);
 #else
     (void)epoch; (void)objects; (void)count; (void)stats;
@@ -150,7 +150,7 @@ bool zcl_dev_rootless_warm_harvest(const struct zcl_dev_rootless_warm_epoch *epo
     int fd = open_directory(store, true);
     if (fd < 0) return result(why, cap, "warm_store_unavailable");
     (void)close(fd);
-    bool ok = warm_secret(sk) ? zcl_dev_warm_tree_harvest(store, sk, epoch->dir,
+    bool ok = warm_secret(sk) ? zcl_dev_warm_tree_harvest(store, sk, epoch->tree,
         epoch->id, closure, stats, why, cap) : result(why, cap, "warm_signer_unreadable");
     memory_cleanse(sk, sizeof(sk));
     return ok;
@@ -216,7 +216,7 @@ static bool warm_epoch_apply(const char *original, const char *generation,
     if (fd < 0) return result(why, cap, "warm_epoch_unavailable");
     (void)close(fd);
     const struct zcl_dev_rootless_warm_epoch epoch = {
-        path, cache->epochs[i], source->source_id, source->cas_root_sha3, &cache->build,
+        {path, relative}, cache->epochs[i], source->source_id, source->cas_root_sha3, &cache->build,
     };
     return harvest ? zcl_dev_rootless_warm_harvest(&epoch, true, stats, why, cap) :
         warm_seed_rsp(original, relative, &epoch, stats, why, cap);

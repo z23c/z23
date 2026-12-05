@@ -49,6 +49,8 @@ static const char warm_prefix[] = ".z23-warm-";
 struct warm_stage {
     int fd;
     char leaf[sizeof(warm_prefix) + 32];
+    uint8_t digest[WARM_DIGEST];
+    uint64_t len;
 };
 
 static bool warm_equal(const uint8_t *a, const uint8_t *b, size_t len)
@@ -217,36 +219,68 @@ static bool warm_stage_publish(int dir, struct warm_stage *stage, const char *le
     return true;
 }
 
-static const char *warm_store(int dir, const uint8_t sk[96],
-                              const struct zcl_dev_warm_key *key, int src, uint64_t len,
-                              struct warm_stage *obj, struct warm_stage *record)
+static bool warm_capture_dep(struct warm_stage *stage, const struct zcl_dev_warm_companion *dep)
+{
+    struct stat st;
+    if (!dep->edit(stage->fd, dep->context) || fstat(stage->fd, &st) != 0 ||
+        st.st_size <= 0 || (uint64_t)st.st_size > dep->limit)
+        return false;
+    stage->len = (uint64_t)st.st_size;
+    return lseek(stage->fd, 0, SEEK_SET) == 0 &&
+           warm_hash_copy(stage->fd, -1, stage->len, stage->digest);
+}
+
+static bool warm_capture(int dir, int src_dir, const char *leaf, struct warm_stage *stage,
+                         const struct zcl_dev_warm_companion *dep)
+{
+    struct stat st;
+    int src = warm_open_regular(src_dir, leaf, &st);
+    if (src < 0)
+        return false;
+    stage->len = (uint64_t)st.st_size;
+    bool ok = (!dep || (st.st_nlink == 1 && stage->len && stage->len <= dep->limit)) &&
+              warm_stage_open(dir, stage) && warm_transfer(src, stage->fd, stage->len, stage->digest);
+    (void)close(src);
+    return ok && (!dep || warm_capture_dep(stage, dep));
+}
+
+static const char *warm_sign_stage(int dir, const uint8_t sk[96],
+                                   const struct zcl_dev_warm_key *key,
+                                   const struct warm_stage *obj, struct warm_stage *record)
 {
     uint8_t seal[WARM_SEAL];
-    uint8_t *digest = seal + WARM_DIGEST;
-    if (!warm_stage_open(dir, obj) || !warm_transfer(src, obj->fd, len, digest))
-        return "cannot stage source object bytes";
-
     memcpy(seal, key->closure_sha3, WARM_DIGEST);
-    zcl_write_u64_le(seal + WARM_LENGTH, len);
+    memcpy(seal + WARM_DIGEST, obj->digest, WARM_DIGEST);
+    zcl_write_u64_le(seal + WARM_LENGTH, obj->len);
     if (zcl_slhdsa_sign(ZCL_SLHDSA_SHAKE_192S, sk, ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
                        seal, WARM_MESSAGE, warm_domain, sizeof(warm_domain) - 1,
                        warm_random, NULL, seal + WARM_MESSAGE, WARM_SIGNATURE) != ZCL_SLHDSA_OK)
         return "cannot sign warm object seal";
     if (!warm_stage_open(dir, record) || !zcl_write_all(record->fd, seal, sizeof(seal)))
         return "cannot stage warm object seal";
+    return NULL;
+}
 
+static const char *warm_store(int dir, const uint8_t sk[96],
+                              const struct zcl_dev_warm_key *key, struct warm_stage *obj)
+{
+    struct warm_stage record = {.fd = -1};
+    const char *failure = warm_sign_stage(dir, sk, key, obj, &record);
     char object_name[WARM_NAME], seal_name[WARM_NAME];
-    warm_name(object_name, digest, ".o");
+    warm_name(object_name, obj->digest, ".o");
     warm_name(seal_name, key->closure_sha3, ".seal");
     /* The durable object goes first. Until the seal rename, readers see the
      * previous seal or a miss. Concurrent writers can only replace a digest
      * entry with the same bytes. A failed publication can leave an unused
      * complete object, which another seal may already reference. */
-    if (!warm_stage_publish(dir, obj, object_name) || fsync(dir) != 0)
-        return "cannot publish durable warm object";
-    if (!warm_stage_publish(dir, record, seal_name))
-        return "cannot publish warm object seal";
-    return fsync(dir) == 0 ? NULL : "warm seal published but directory sync failed";
+    if (!failure && (!warm_stage_publish(dir, obj, object_name) || fsync(dir) != 0))
+        failure = "cannot publish durable warm object";
+    if (!failure && !warm_stage_publish(dir, &record, seal_name))
+        failure = "cannot publish warm object seal";
+    if (!failure && fsync(dir) != 0)
+        failure = "warm seal published but directory sync failed";
+    warm_stage_discard(dir, &record);
+    return failure;
 }
 
 static const char *warm_load_seal(int dir, const uint8_t pk[48],
@@ -305,25 +339,10 @@ static int warm_dest_dir(const char *path, const char **leaf, int cache_dir)
     return -1;
 }
 
-static const char *warm_restore_object(int src, uint64_t len, const uint8_t *digest,
-                                       int dir, const char *leaf)
-{
-    struct warm_stage stage = {.fd = -1};
-    uint8_t actual[WARM_DIGEST];
-    const char *failure = NULL;
-    if (!warm_stage_open(dir, &stage) || !warm_transfer(src, stage.fd, len, actual))
-        failure = "cannot stage verified warm object bytes";
-    else if (!warm_equal(actual, digest, sizeof(actual)))
-        failure = "warm object digest mismatch";
-    else if (!warm_stage_publish(dir, &stage, leaf))
-        failure = "cannot publish verified destination object";
-    warm_stage_discard(dir, &stage);
-    return failure;
-}
-
-static const char *warm_restore(int cache_dir, const uint8_t *pk,
-                                const struct zcl_dev_warm_key *key,
-                                int dest_dir, const char *dest_leaf)
+static const char *warm_restore_stage(int cache_dir, const uint8_t *pk,
+                                     const struct zcl_dev_warm_key *key,
+                                     int dest_dir, struct warm_stage *stage,
+                                     const struct zcl_dev_warm_companion *dep)
 {
     uint8_t seal[WARM_SEAL];
     const char *failure = warm_load_seal(cache_dir, pk, key, seal);
@@ -337,14 +356,30 @@ static const char *warm_restore(int cache_dir, const uint8_t *pk,
     int src = warm_open_regular(cache_dir, name, &st);
     if (src < 0)
         return "cannot open regular warm object";
-    if ((uint64_t)st.st_size != len) {
-        (void)close(src);
-        return "wrong warm object size";
-    }
-    failure = warm_can_publish(dest_dir)
-                  ? warm_restore_object(src, len, digest, dest_dir, dest_leaf)
-                  : "unsafe destination directory or reserved destination name";
+    if ((uint64_t)st.st_size != len || (dep && (st.st_nlink != 1 || len > dep->limit)))
+        failure = "wrong warm object size or link count";
+    else if (!warm_stage_open(dest_dir, stage) ||
+             !warm_transfer(src, stage->fd, len, stage->digest))
+        failure = "cannot stage verified warm object bytes";
+    else if (!warm_equal(stage->digest, digest, WARM_DIGEST))
+        failure = "warm object digest mismatch";
+    else if (dep && !dep->edit(stage->fd, dep->context))
+        failure = "unsafe restored depfile";
     (void)close(src);
+    return failure;
+}
+
+static const char *warm_restore(int cache_dir, const uint8_t *pk,
+                                const struct zcl_dev_warm_key *key,
+                                int dest_dir, const char *dest_leaf)
+{
+    if (!warm_can_publish(dest_dir))
+        return "unsafe destination directory or reserved destination name";
+    struct warm_stage stage = {.fd = -1};
+    const char *failure = warm_restore_stage(cache_dir, pk, key, dest_dir, &stage, NULL);
+    if (!failure && !warm_stage_publish(dest_dir, &stage, dest_leaf))
+        failure = "cannot publish verified destination object";
+    warm_stage_discard(dest_dir, &stage);
     return failure;
 }
 
@@ -361,7 +396,113 @@ static bool warm_leaf_valid(const char *leaf)
     return leaf && *leaf && !strchr(leaf, '/') && strcmp(leaf, ".") != 0 &&
            strcmp(leaf, "..") != 0;
 }
+
+static bool warm_dep_valid(const struct zcl_dev_warm_companion *dep)
+{
+    return dep && warm_key_valid(&dep->key) && warm_leaf_valid(dep->leaf) &&
+           dep->limit && dep->edit;
+}
+
+static bool warm_absent(int dir, const char *leaf)
+{
+    struct stat st;
+    return fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+}
+
+/* Make the companion specific to the exact authenticated object bytes, so
+ * an interrupted or concurrent harvest cannot assemble a different pair. */
+static void warm_paired_key(const struct zcl_dev_warm_companion *dep,
+                            const struct warm_stage *obj, struct zcl_dev_warm_key *key)
+{
+    uint8_t input[2 * WARM_DIGEST];
+    memcpy(input, dep->key.closure_sha3, WARM_DIGEST);
+    memcpy(input + WARM_DIGEST, obj->digest, WARM_DIGEST);
+    sha3_256(input, sizeof(input), key->closure_sha3);
+}
 #endif
+
+enum zcl_dev_warm_pair_result zcl_dev_warm_seal_store_pair_at(
+    int store, const uint8_t sk[96], int source, const char *object,
+    const struct zcl_dev_warm_key *key, const struct zcl_dev_warm_companion *dep)
+{
+#if !defined(_WIN32)
+    if (!sk || !warm_dep_valid(dep) || !warm_key_valid(key) ||
+        !warm_leaf_valid(object) || !warm_can_publish(store))
+        return ZCL_DEV_WARM_PAIR_REFUSED;
+    struct warm_stage obj = {.fd = -1}, deps = {.fd = -1};
+    enum zcl_dev_warm_pair_result result = ZCL_DEV_WARM_PAIR_MISSED;
+    if (warm_capture(store, source, dep->leaf, &deps, dep)) {
+        result = ZCL_DEV_WARM_PAIR_REFUSED;
+        if (warm_capture(store, source, object, &obj, NULL)) {
+            struct zcl_dev_warm_key paired;
+            warm_paired_key(dep, &obj, &paired);
+            if (!warm_store(store, sk, &paired, &deps) && !warm_store(store, sk, key, &obj))
+                result = ZCL_DEV_WARM_PAIR_READY;
+        }
+    }
+    warm_stage_discard(store, &deps);
+    warm_stage_discard(store, &obj);
+    return result;
+#else
+    (void)store; (void)sk; (void)source; (void)object; (void)key; (void)dep;
+    return ZCL_DEV_WARM_PAIR_REFUSED;
+#endif
+}
+
+#if !defined(_WIN32)
+static enum zcl_dev_warm_pair_result warm_restore_companion(
+    int store, const uint8_t pk[48], int dest, struct warm_stage *obj, struct warm_stage *deps,
+    const struct zcl_dev_warm_companion *dep)
+{
+    struct zcl_dev_warm_key paired;
+    char name[WARM_NAME];
+    warm_paired_key(dep, obj, &paired);
+    warm_name(name, paired.closure_sha3, ".seal");
+    if (warm_absent(store, name))
+        return ZCL_DEV_WARM_PAIR_MISSED;
+    return warm_restore_stage(store, pk, &paired, dest, deps, dep) ?
+        ZCL_DEV_WARM_PAIR_REFUSED : ZCL_DEV_WARM_PAIR_READY;
+}
+
+static bool warm_publish_pair(int dest, const char *object, const char *dep,
+                              struct warm_stage *obj, struct warm_stage *deps)
+{
+    /* The proof parent exclusively owns the fresh epoch until Make starts.
+     * Publish the object last so interruption leaves a cold compile. */
+    if (!warm_absent(dest, dep) || !warm_absent(dest, object) ||
+        !warm_stage_publish(dest, deps, dep))
+        return false;
+    if (warm_stage_publish(dest, obj, object))
+        return true;
+    if (unlinkat(dest, dep, 0) != 0 && errno != ENOENT)
+        fprintf(stderr, "dev-proof-warm: rollback unlinkat failed for %s: %s\n",
+                dep, strerror(errno));
+    return false;
+}
+#endif
+
+enum zcl_dev_warm_pair_result zcl_dev_warm_seal_restore_pair_at(
+    int store, const uint8_t expected_pk[48], int dest, const char *object,
+    const struct zcl_dev_warm_key *key, const struct zcl_dev_warm_companion *dep)
+{
+#if !defined(_WIN32)
+    if (!expected_pk || !warm_key_valid(key) || !warm_dep_valid(dep) ||
+        !warm_leaf_valid(object) || !warm_can_publish(dest))
+        return ZCL_DEV_WARM_PAIR_REFUSED;
+    struct warm_stage obj = {.fd = -1}, deps = {.fd = -1};
+    enum zcl_dev_warm_pair_result result = ZCL_DEV_WARM_PAIR_REFUSED;
+    if (!warm_restore_stage(store, expected_pk, key, dest, &obj, NULL))
+        result = warm_restore_companion(store, expected_pk, dest, &obj, &deps, dep);
+    if (result == ZCL_DEV_WARM_PAIR_READY && !warm_publish_pair(dest, object, dep->leaf, &obj, &deps))
+        result = ZCL_DEV_WARM_PAIR_REFUSED;
+    warm_stage_discard(dest, &obj);
+    warm_stage_discard(dest, &deps);
+    return result;
+#else
+    (void)store; (void)expected_pk; (void)dest; (void)object; (void)key; (void)dep;
+    return ZCL_DEV_WARM_PAIR_REFUSED;
+#endif
+}
 
 bool zcl_dev_warm_seal_store_at(int store_dir_fd, const uint8_t sk[96],
                                int src_dir_fd, const char *src_leaf,
@@ -375,15 +516,9 @@ bool zcl_dev_warm_seal_store_at(int store_dir_fd, const uint8_t sk[96],
         return warm_result(why, why_cap, "missing warm store, secret key or source");
     if (!warm_can_publish(store_dir_fd))
         return warm_result(why, why_cap, "unsafe warm store directory for publication");
-    struct warm_stage obj = {.fd = -1}, seal = {.fd = -1};
-    struct stat st;
-    int src = warm_open_regular(src_dir_fd, src_leaf, &st);
-    const char *failure = "cannot open regular source object";
-    if (src >= 0) {
-        failure = warm_store(store_dir_fd, sk, key, src, (uint64_t)st.st_size, &obj, &seal);
-        (void)close(src);
-    }
-    warm_stage_discard(store_dir_fd, &seal);
+    struct warm_stage obj = {.fd = -1};
+    const char *failure = warm_capture(store_dir_fd, src_dir_fd, src_leaf, &obj, NULL) ?
+        warm_store(store_dir_fd, sk, key, &obj) : "cannot stage source object bytes";
     warm_stage_discard(store_dir_fd, &obj);
     return warm_result(why, why_cap, failure);
 #else

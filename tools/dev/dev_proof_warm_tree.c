@@ -67,6 +67,7 @@ bool zcl_dev_warm_tree_compute_key(const char *epoch_id, const char *rel_obj_pat
 
 #if !defined(_WIN32)
 #include "base/hex.h"
+#include "util/write_all.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -74,6 +75,255 @@ bool zcl_dev_warm_tree_compute_key(const char *epoch_id, const char *rel_obj_pat
 #include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+enum { DEPFILE_LIMIT = 64 * 1024 };
+static const char dep_path_chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./+-";
+
+struct dep_edit {
+    struct zcl_dev_warm_tree_epoch epoch;
+    const char *object;
+    bool restore;
+};
+
+struct dep_output {
+    char bytes[DEPFILE_LIMIT];
+    size_t used;
+};
+
+static int tree_open_dir(const char *path);
+
+static bool dep_append(struct dep_output *out, const char *text, size_t n)
+{
+    if (n > sizeof(out->bytes) - out->used)
+        return false;
+    memcpy(out->bytes + out->used, text, n);
+    out->used += n;
+    return true;
+}
+
+static const char *dep_suffix(const char *path, const char *prefix, size_t n)
+{
+    return strncmp(path, prefix, n) == 0 && path[n] == '/' ? path + n + 1 : NULL;
+}
+
+static const char *dep_epoch_path(const struct dep_edit *edit, const char *path)
+{
+    if (edit->restore)
+        return dep_suffix(path, "@", 1);
+    const char *suffix = dep_suffix(path, edit->epoch.dir, strlen(edit->epoch.dir));
+    const char *make = edit->epoch.make_dir;
+    return !suffix && make ? dep_suffix(path, make, strlen(make)) : suffix;
+}
+
+static size_t dep_repo_length(const struct dep_edit *edit)
+{
+    const char *dir = edit->epoch.dir, *make = edit->epoch.make_dir;
+    if (!make || dir[0] != '/')
+        return 0;
+    size_t len = strlen(dir), relative = strlen(make);
+    if (len <= relative || strcmp(dir + len - relative, make) ||
+        dir[len - relative - 1] != '/')
+        return 0;
+    return len - relative - 1;
+}
+
+static bool dep_system_path(const char *path)
+{
+    return dep_suffix(path, "/usr/include", sizeof("/usr/include") - 1) ||
+           dep_suffix(path, "/usr/local/include", sizeof("/usr/local/include") - 1) ||
+           dep_suffix(path, "/usr/lib/gcc", sizeof("/usr/lib/gcc") - 1) ||
+           dep_suffix(path, "/usr/lib/clang", sizeof("/usr/lib/clang") - 1);
+}
+
+static bool dep_clean_path(const char *path)
+{
+    return path[0] != '.' && strspn(path, dep_path_chars) == strlen(path) &&
+           tree_valid_rel(path);
+}
+
+static bool dep_pop_dir(const struct dep_edit *edit, char *path, size_t *used)
+{
+    size_t root = dep_repo_length(edit);
+    if (!root || !*used)
+        return false;
+    char dir[PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%.*s/%s", (int)root, edit->epoch.dir, path);
+    if (n < 0 || (size_t)n >= sizeof(dir))
+        return false;
+    /* Removing ".." changes meaning after a symlink. Check every component
+     * of the prefix through the same no-follow walk used for epoch roots. */
+    int fd = tree_open_dir(dir);
+    if (fd < 0)
+        return false;
+    (void)close(fd);
+    char *slash = strrchr(path, '/');
+    *used = slash ? (size_t)(slash - path) : 0;
+    path[*used] = 0;
+    return true;
+}
+
+static bool dep_normalize_repo(const struct dep_edit *edit, const char *path,
+                               char clean[PATH_MAX])
+{
+    size_t used = 0;
+    for (;;) {
+        size_t n = strcspn(path, "/");
+        if (!n)
+            return false;
+        if (n == 2 && path[0] == '.' && path[1] == '.') {
+            if (!dep_pop_dir(edit, clean, &used))
+                return false;
+        } else if (n != 1 || *path != '.') {
+            if (used)
+                clean[used++] = '/';
+            memcpy(clean + used, path, n);
+            used += n;
+            clean[used] = 0;
+        }
+        if (!path[n])
+            return used && dep_clean_path(clean);
+        path += n + 1;
+    }
+}
+
+static bool dep_prereq_emit(struct dep_output *out, const struct dep_edit *edit,
+                            const char *path)
+{
+    if (path[0] == '/') {
+        size_t root = edit->restore ? 0 : dep_repo_length(edit);
+        const char *repo = root ? dep_suffix(path, edit->epoch.dir, root) : NULL;
+        if (repo)
+            path = repo;
+        else
+            return dep_system_path(path) && dep_clean_path(path + 1) &&
+                   dep_append(out, path, strlen(path));
+    }
+    if (dep_clean_path(path))
+        return dep_append(out, path, strlen(path));
+    char clean[PATH_MAX];
+    /* Keep the traversed directories in the dependency spelling so both
+     * generations must resolve the path. Epoch paths need a direct prefix
+     * for relocation, so refuse paths that only enter it after folding. */
+    return dep_normalize_repo(edit, path, clean) && !dep_epoch_path(edit, clean) &&
+           dep_append(out, path, strlen(path));
+}
+
+static bool dep_epoch_emit(struct dep_output *out, const struct dep_edit *edit,
+                           const char *suffix)
+{
+    const char *prefix = !edit->restore ? "@" :
+        (edit->epoch.make_dir ? edit->epoch.make_dir : edit->epoch.dir);
+    return dep_clean_path(suffix) && strlen(prefix) + strlen(suffix) + 1 < PATH_MAX &&
+           dep_append(out, prefix, strlen(prefix)) && dep_append(out, "/", 1) &&
+           dep_append(out, suffix, strlen(suffix));
+}
+
+static bool dep_token(struct dep_output *out, const struct dep_edit *edit,
+                      const char **cursor, bool object)
+{
+    const char *start = *cursor;
+    size_t n = strspn(start, dep_path_chars);
+    if (edit->restore && start[0] == '@')
+        n = 1 + strspn(start + 1, dep_path_chars);
+    char token[PATH_MAX];
+    if (!n || n >= sizeof(token))
+        return false;
+    memcpy(token, start, n);
+    token[n] = 0;
+    *cursor += n;
+    const char *path = strncmp(token, "./", 2) == 0 ? token + 2 : token;
+    const char *epoch = dep_epoch_path(edit, path);
+    if (object && (!epoch || strcmp(epoch, edit->object)))
+        return false;
+    if (epoch)
+        return dep_epoch_emit(out, edit, epoch);
+    return dep_prereq_emit(out, edit, path);
+}
+
+/* Only the compiler's single dependency rule and empty -MP rules are
+ * accepted. Emit a canonical rule so Make never sees input punctuation. */
+static bool dep_main_rule(const char **cursor, struct dep_output *out,
+                          const struct dep_edit *edit)
+{
+    const char *p = *cursor;
+    if (!dep_token(out, edit, &p, true) || *p++ != ':' || !dep_append(out, ":", 1))
+        return false;
+    size_t count = 0;
+    for (;;) {
+        p += strspn(p, " \t");
+        if (p[0] == '\\' && p[1] == '\n') {
+            p += 2;
+            continue;
+        }
+        if (*p == '\n')
+            break;
+        if (!dep_append(out, " ", 1) || !dep_token(out, edit, &p, false))
+            return false;
+        if (*p != ' ' && *p != '\t' && *p != '\n')
+            return false;
+        ++count;
+    }
+    *cursor = p + 1;
+    return count && dep_append(out, "\n", 1);
+}
+
+static bool dep_empty_rules(const char *p, struct dep_output *out,
+                            const struct dep_edit *edit)
+{
+    while (*p) {
+        if (*p == '\n') {
+            ++p;
+            continue;
+        }
+        if (!dep_token(out, edit, &p, false) || *p++ != ':')
+            return false;
+        p += strspn(p, " \t");
+        if (*p++ != '\n' || !dep_append(out, ":\n", 2))
+            return false;
+    }
+    return true;
+}
+
+static bool dep_read(int fd, char *input, size_t n)
+{
+    while (n) {
+        ssize_t got = read(fd, input, n);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            return false;
+        input += (size_t)got;
+        n -= (size_t)got;
+    }
+    return true;
+}
+
+static bool dep_edit_stage(int fd, const void *context)
+{
+    struct stat st;
+    char input[DEPFILE_LIMIT + 1];
+    struct dep_output out = {0};
+    if (fstat(fd, &st) || st.st_size <= 0 || (uint64_t)st.st_size > DEPFILE_LIMIT ||
+        lseek(fd, 0, SEEK_SET) != 0)
+        return false;
+    size_t n = (size_t)st.st_size;
+    if (!dep_read(fd, input, n) || memchr(input, 0, n))
+        return false;
+    input[n] = 0;
+    const char *p = input;
+    return dep_main_rule(&p, &out, context) && dep_empty_rules(p, &out, context) &&
+           lseek(fd, 0, SEEK_SET) == 0 && zcl_write_all(fd, out.bytes, out.used) &&
+           ftruncate(fd, (off_t)out.used) == 0;
+}
+
+static bool tree_epoch_valid(struct zcl_dev_warm_tree_epoch epoch)
+{
+    if (!epoch.dir || !*epoch.dir || strlen(epoch.dir) >= PATH_MAX ||
+        !dep_clean_path(epoch.dir + (epoch.dir[0] == '/')))
+        return false;
+    return !epoch.make_dir || (strlen(epoch.make_dir) < PATH_MAX && dep_clean_path(epoch.make_dir));
+}
 
 static int tree_open_flags(void)
 {
@@ -115,12 +365,52 @@ static bool tree_object_name(const char *name)
     return len > 2 && strcmp(name + len - 2, ".o") == 0;
 }
 
+static bool tree_dep(const char *epoch_id, const uint8_t closure[32], const char *rel,
+                     char path[PATH_MAX], struct zcl_dev_warm_companion *dep)
+{
+    size_t n = strlen(rel);
+    if (n >= PATH_MAX || !tree_object_name(rel))
+        return false;
+    memcpy(path, rel, n + 1);
+    path[n - 1] = 'd';
+    const char *slash = strrchr(path, '/');
+    dep->leaf = slash ? slash + 1 : path;
+    dep->limit = DEPFILE_LIMIT;
+    dep->edit = dep_edit_stage;
+    return zcl_dev_warm_tree_compute_key(epoch_id, path, closure, &dep->key);
+}
+
 static bool tree_walk(int dir, int store, const uint8_t sk[96], char rel[PATH_MAX],
+                      struct zcl_dev_warm_tree_epoch epoch,
                       const char *epoch_id, const uint8_t source_tree_sha3[32],
                       struct zcl_dev_warm_tree_stats *stats, char *why, size_t why_cap);
 
+static const char *tree_store_pair(int store, const uint8_t sk[96], int dir,
+                                  const char *name, const struct dep_edit *edit,
+                                  const char *epoch_id, const uint8_t closure[32],
+                                  struct zcl_dev_warm_tree_stats *stats)
+{
+    struct zcl_dev_warm_key key;
+    char dep_path[PATH_MAX];
+    struct zcl_dev_warm_companion dep = {.context = edit};
+    if (!dep_clean_path(edit->object) ||
+        !zcl_dev_warm_tree_compute_key(epoch_id, edit->object, closure, &key) ||
+        !tree_dep(epoch_id, closure, edit->object, dep_path, &dep))
+        return "warm_tree_invalid_object_path";
+    enum zcl_dev_warm_pair_result result = zcl_dev_warm_seal_store_pair_at(store, sk, dir, name,
+                                                                        &key, &dep);
+    if (result == ZCL_DEV_WARM_PAIR_REFUSED)
+        return "warm_tree_store_failed";
+    if (result == ZCL_DEV_WARM_PAIR_MISSED)
+        ++stats->skipped;
+    else
+        ++stats->harvested;
+    return NULL;
+}
+
 static const char *tree_visit(int dir, int store, const char *name,
                               const uint8_t sk[96], char rel[PATH_MAX],
+                              struct zcl_dev_warm_tree_epoch epoch,
                               const char *epoch_id, const uint8_t source_tree_sha3[32],
                               struct zcl_dev_warm_tree_stats *stats,
                               char *why, size_t why_cap)
@@ -132,7 +422,7 @@ static const char *tree_visit(int dir, int store, const char *name,
         int child = openat(dir, name, tree_open_flags());
         if (child < 0)
             return "warm_tree_directory_open_failed";
-        bool ok = tree_walk(child, store, sk, rel, epoch_id, source_tree_sha3,
+        bool ok = tree_walk(child, store, sk, rel, epoch, epoch_id, source_tree_sha3,
                             stats, why, why_cap);
         (void)close(child);
         return ok ? NULL : "warm_tree_recursive_walk_failed";
@@ -142,19 +432,18 @@ static const char *tree_visit(int dir, int store, const char *name,
         return tree_object_name(name) ? "warm_tree_nonregular_object_refused" : NULL;
     }
     if (!tree_object_name(name)) {
+        size_t len = strlen(name);
+        if (len > 2 && !strcmp(name + len - 2, ".d"))
+            return NULL;
         ++stats->skipped;
         return NULL;
     }
-    struct zcl_dev_warm_key key;
-    if (!zcl_dev_warm_tree_compute_key(epoch_id, rel, source_tree_sha3, &key))
-        return "warm_tree_invalid_object_path";
-    if (!zcl_dev_warm_seal_store_at(store, sk, dir, name, &key, why, why_cap))
-        return "warm_tree_store_failed";
-    ++stats->harvested;
-    return NULL;
+    const struct dep_edit edit = {epoch, rel, false};
+    return tree_store_pair(store, sk, dir, name, &edit, epoch_id, source_tree_sha3, stats);
 }
 
 static bool tree_walk(int dir, int store, const uint8_t sk[96], char rel[PATH_MAX],
+                      struct zcl_dev_warm_tree_epoch epoch,
                       const char *epoch_id, const uint8_t source_tree_sha3[32],
                       struct zcl_dev_warm_tree_stats *stats, char *why, size_t why_cap)
 {
@@ -176,7 +465,7 @@ static bool tree_walk(int dir, int store, const uint8_t sk[96], char rel[PATH_MA
         if (n < 0 || (size_t)n >= PATH_MAX - base)
             failure = "warm_tree_path_too_long";
         else
-            failure = tree_visit(dir, store, entry->d_name, sk, rel, epoch_id,
+            failure = tree_visit(dir, store, entry->d_name, sk, rel, epoch, epoch_id,
                                  source_tree_sha3, stats, why, why_cap);
         rel[base] = '\0';
         errno = 0;
@@ -237,12 +526,17 @@ static bool tree_harvest_valid(const char *store_dir, const uint8_t sk[96],
 }
 
 static const char *tree_seed_one(int store, int dest, const uint8_t expected_pk[48],
+                                 struct zcl_dev_warm_tree_epoch epoch,
                                  const char *epoch_id, const uint8_t source_tree_sha3[32],
-                                 const char *rel, struct zcl_dev_warm_tree_stats *stats,
-                                 char *why, size_t why_cap)
+                                 const char *rel, struct zcl_dev_warm_tree_stats *stats)
 {
     struct zcl_dev_warm_key key;
-    if (!zcl_dev_warm_tree_compute_key(epoch_id, rel, source_tree_sha3, &key))
+    char dep_path[PATH_MAX];
+    const struct dep_edit edit = {epoch, rel, true};
+    struct zcl_dev_warm_companion dep = {.context = &edit};
+    if (!rel || !dep_clean_path(rel) ||
+        !zcl_dev_warm_tree_compute_key(epoch_id, rel, source_tree_sha3, &key) ||
+        !tree_dep(epoch_id, source_tree_sha3, rel, dep_path, &dep))
         return "warm_tree_unsafe_relative_path";
     int missing = tree_cache_missing(store, &key);
     if (missing < 0)
@@ -256,12 +550,15 @@ static const char *tree_seed_one(int store, int dest, const uint8_t expected_pk[
         return "warm_tree_destination_parent_failed";
     const char *leaf = strrchr(rel, '/');
     leaf = leaf ? leaf + 1 : rel;
-    bool ok = zcl_dev_warm_seal_restore_at(store, expected_pk, parent, leaf,
-                                           &key, why, why_cap);
+    enum zcl_dev_warm_pair_result result =
+        zcl_dev_warm_seal_restore_pair_at(store, expected_pk, parent, leaf, &key, &dep);
     (void)close(parent);
-    if (!ok)
+    if (result == ZCL_DEV_WARM_PAIR_REFUSED)
         return "warm_tree_restore_refused";
-    ++stats->restored;
+    if (result == ZCL_DEV_WARM_PAIR_READY)
+        ++stats->restored;
+    else
+        ++stats->missed;
     return NULL;
 }
 
@@ -276,7 +573,7 @@ static bool tree_seed_valid(const char *store_dir, const uint8_t expected_pk[48]
 #endif
 
 bool zcl_dev_warm_tree_harvest(const char *store_dir, const uint8_t sk[96],
-                              const char *epoch_dir, const char *epoch_id,
+                              struct zcl_dev_warm_tree_epoch epoch, const char *epoch_id,
                               const uint8_t source_tree_sha3[32],
                               struct zcl_dev_warm_tree_stats *stats,
                               char *why, size_t why_cap)
@@ -287,14 +584,14 @@ bool zcl_dev_warm_tree_harvest(const char *store_dir, const uint8_t sk[96],
     if (!tree_harvest_valid(store_dir, sk, epoch_id, source_tree_sha3, stats))
         return tree_result(why, why_cap, "warm_tree_missing_argument");
     int store = tree_open_dir(store_dir);
-    int dir = tree_open_dir(epoch_dir);
+    int dir = tree_epoch_valid(epoch) ? tree_open_dir(epoch.dir) : -1;
     if (store < 0 || dir < 0) {
         if (store >= 0) (void)close(store);
         if (dir >= 0) (void)close(dir);
         return tree_result(why, why_cap, "warm_tree_epoch_open_failed");
     }
     char rel[PATH_MAX] = "";
-    bool ok = tree_walk(dir, store, sk, rel, epoch_id, source_tree_sha3,
+    bool ok = tree_walk(dir, store, sk, rel, epoch, epoch_id, source_tree_sha3,
                         stats, why, why_cap);
     if (close(store) != 0 && ok)
         ok = tree_result(why, why_cap, "warm_tree_store_close_failed");
@@ -302,14 +599,14 @@ bool zcl_dev_warm_tree_harvest(const char *store_dir, const uint8_t sk[96],
         return tree_result(why, why_cap, "warm_tree_epoch_close_failed");
     return ok;
 #else
-    (void)store_dir; (void)sk; (void)epoch_dir; (void)epoch_id;
+    (void)store_dir; (void)sk; (void)epoch; (void)epoch_id;
     (void)source_tree_sha3; (void)stats;
     return tree_result(why, why_cap, "warm_tree_unsupported_win32");
 #endif
 }
 
 bool zcl_dev_warm_tree_seed(const char *store_dir, const uint8_t expected_pk[48],
-                           const char *dest_epoch_dir, const char *epoch_id,
+                           struct zcl_dev_warm_tree_epoch epoch, const char *epoch_id,
                            const uint8_t source_tree_sha3[32],
                            const char *const *rel_obj_paths, size_t count,
                            struct zcl_dev_warm_tree_stats *stats,
@@ -322,7 +619,7 @@ bool zcl_dev_warm_tree_seed(const char *store_dir, const uint8_t expected_pk[48]
                          rel_obj_paths, count, stats))
         return tree_result(why, why_cap, "warm_tree_missing_argument");
     int store = tree_open_dir(store_dir);
-    int dest = tree_open_dir(dest_epoch_dir);
+    int dest = tree_epoch_valid(epoch) ? tree_open_dir(epoch.dir) : -1;
     if (store < 0 || dest < 0) {
         if (store >= 0) (void)close(store);
         if (dest >= 0) (void)close(dest);
@@ -330,15 +627,15 @@ bool zcl_dev_warm_tree_seed(const char *store_dir, const uint8_t expected_pk[48]
     }
     const char *failure = NULL;
     for (size_t i = 0; i < count && !failure; ++i)
-        failure = tree_seed_one(store, dest, expected_pk, epoch_id, source_tree_sha3,
-                                rel_obj_paths[i], stats, why, why_cap);
+        failure = tree_seed_one(store, dest, expected_pk, epoch, epoch_id,
+                                source_tree_sha3, rel_obj_paths[i], stats);
     if (close(store) != 0 && !failure)
         failure = "warm_tree_store_close_failed";
     if (close(dest) != 0 && !failure)
         failure = "warm_tree_destination_close_failed";
     return tree_result(why, why_cap, failure);
 #else
-    (void)store_dir; (void)expected_pk; (void)dest_epoch_dir; (void)epoch_id;
+    (void)store_dir; (void)expected_pk; (void)epoch; (void)epoch_id;
     (void)source_tree_sha3; (void)rel_obj_paths; (void)count; (void)stats;
     return tree_result(why, why_cap, "warm_tree_unsupported_win32");
 #endif

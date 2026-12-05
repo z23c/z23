@@ -7,6 +7,7 @@
 #include "dev_proof_rootless_cache.h"
 #include "dev_proof_signer.h"
 #include "sha3/sha3.h"
+#include "util/spawn.h"
 #include "vcs/vcs_object.h"
 
 #if !defined(_WIN32)
@@ -74,10 +75,10 @@ static bool warm_corrupt(const char *root)
 static int test_warm(const char *root)
 {
     char from[PATH_MAX], to[PATH_MAX], store[PATH_MAX], why[128];
-    char a[PATH_MAX], b[PATH_MAX];
+    char a[PATH_MAX], b[PATH_MAX], dep[PATH_MAX], restored_dep[PATH_MAX];
     struct zcl_dev_proof_build_identity_v1 build = {
         .compiler = {3}, .flags = {4}, .environment = {5}, .build_graph = {6}};
-    struct zcl_dev_rootless_warm_epoch epoch = {from, "epoch-a", source_id, tree_id, &build};
+    struct zcl_dev_rootless_warm_epoch epoch = {{from, "from"}, "epoch-a", source_id, tree_id, &build};
     struct zcl_dev_warm_tree_stats stats;
     const char *objects[] = {"sample.o"};
     unsigned failures = 0;
@@ -86,16 +87,21 @@ static int test_warm(const char *root)
     snprintf(store, sizeof(store), "%s/store", root);
     snprintf(a, sizeof(a), "%s/from/sample.o", root);
     snprintf(b, sizeof(b), "%s/to/sample.o", root);
+    snprintf(dep, sizeof(dep), "%s/from/sample.d", root);
+    snprintf(restored_dep, sizeof(restored_dep), "%s/to/sample.d", root);
     TEST("rootless warm cache verifies independent copies and rejects altered objects") {
         ASSERT(mkdir(from, 0700) == 0 && mkdir(to, 0700) == 0 && mkdir(store, 0700) == 0);
         ASSERT(setenv("ZCL_DEV_PROOF_WARM_STORE", store, 1) == 0);
         ASSERT(write_fixture(a, "obj", 3));
+        static const char dependencies[] = "from/sample.o: sample.c\n";
+        ASSERT(write_fixture(dep, dependencies, sizeof(dependencies) - 1));
         ASSERT(!zcl_dev_rootless_warm_harvest(&epoch, false, &stats, why, sizeof(why)));
         ASSERT(zcl_dev_rootless_warm_harvest(&epoch, true, &stats, why, sizeof(why)));
         ASSERT(stats.harvested == 1);
-        epoch.dir = to;
+        epoch.tree = (struct zcl_dev_warm_tree_epoch){to, "to"};
         ASSERT(zcl_dev_rootless_warm_seed(&epoch, objects, 1, &stats, why, sizeof(why)));
         ASSERT(stats.restored == 1 && same_object(a, b) && unlink(b) == 0);
+        ASSERT(unlink(restored_dep) == 0);
         ASSERT(warm_mismatches(epoch, b) && warm_corrupt(root));
         ASSERT(!zcl_dev_rootless_warm_seed(&epoch, objects, 1, &stats, why, sizeof(why)));
         ASSERT(why[0] && access(b, F_OK) != 0);
@@ -103,6 +109,125 @@ static int test_warm(const char *root)
     }
 _test_next:;
     return (int)failures;
+}
+
+static int make_unit(const char *root, const char *epoch, const char *mode)
+{
+    const char *argv[] = {"env", "-u", "MAKEFLAGS", "-u", "MFLAGS", "-u", "MAKEOVERRIDES",
+        "make", "--no-print-directory", mode, epoch, "all", NULL};
+    char output[4096] = {0};
+    int rc = zcl_spawn_capture_merged_in_dir_observed(argv, root, output, sizeof(output),
+                                                      10000, NULL);
+    if (rc < 0 || rc > 1) fprintf(stderr, "%s\n", output);
+    return rc;
+}
+
+static bool fixture_stamp(const char *path, time_t sec)
+{
+    const struct timespec times[2] = {{sec, 0}, {sec, 0}};
+    return utimensat(AT_FDCWD, path, times, 0) == 0;
+}
+
+static bool write_make_fixture(const char *root, const char *source, const char *header)
+{
+    static const char makefile[] =
+        "all: $(EPOCH)/unit.o\n"
+        ".PHONY: all FORCE\n"
+        ".SECONDEXPANSION:\n"
+        "-include $(EPOCH)/unit.d\n"
+        "missing_dep = $$(if $$(wildcard $$(basename $$@).d),,FORCE)\n"
+        "$(EPOCH)/%.o: %.c $(missing_dep) | publisher\n"
+        "\t$(CC) -I$(CURDIR)/sub/.. -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@\n"
+        "publisher:\n"
+        "\t@touch $@\n";
+    static const char unit[] = "#include <unit.h>\nint unit(void) { return VALUE; }\n";
+    static const char value[] = "#define VALUE 1\n";
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/Makefile", root);
+    return write_fixture(path, makefile, sizeof(makefile) - 1) &&
+           write_fixture(source, unit, sizeof(unit) - 1) &&
+           write_fixture(header, value, sizeof(value) - 1) &&
+           fixture_stamp(source, 1000) && fixture_stamp(header, 1000);
+}
+
+static bool make_rebuild(const char *root, const char *obj, const char *changed,
+                         const char *bytes)
+{
+    return fixture_stamp(obj, 2000) && write_fixture(changed, bytes, strlen(bytes)) &&
+           fixture_stamp(changed, 3000) && make_unit(root, "EPOCH=next", "-q") == 1 &&
+           make_unit(root, "EPOCH=next", "-s") == 0 &&
+           make_unit(root, "EPOCH=next", "-q") == 0 && fixture_stamp(changed, 1000);
+}
+
+static bool make_fixture(const char *project, const char *epoch)
+{
+    char objects[PATH_MAX], source[PATH_MAX], header[PATH_MAX], fixture_dir[PATH_MAX];
+    snprintf(objects, sizeof(objects), "%s/%s", project, epoch);
+    snprintf(source, sizeof(source), "%s/unit.c", project);
+    snprintf(header, sizeof(header), "%s/unit.h", project);
+    snprintf(fixture_dir, sizeof(fixture_dir), "%s/sub", project);
+    return mkdir(project, 0700) == 0 && mkdir(objects, 0700) == 0 &&
+           mkdir(fixture_dir, 0700) == 0 &&
+           write_make_fixture(project, source, header);
+}
+
+static bool refuse_missing_prefix(const char *project,
+                                  const struct zcl_dev_rootless_warm_epoch *epoch,
+                                  const char *obj, const char *dep)
+{
+    char prefix[PATH_MAX], saved[PATH_MAX];
+    snprintf(prefix, sizeof(prefix), "%s/sub", project);
+    snprintf(saved, sizeof(saved), "%s/saved-sub", project);
+    if (rename(prefix, saved) != 0)
+        return false;
+    struct zcl_dev_warm_tree_stats stats;
+    const char *objects[] = {"unit.o"};
+    bool refused = !zcl_dev_rootless_warm_seed(epoch, objects, 1, &stats, NULL, 0) &&
+                   access(obj, F_OK) != 0 && access(dep, F_OK) != 0;
+    return rename(saved, prefix) == 0 && refused;
+}
+
+static int test_warm_make(const char *root)
+{
+    int failures = 0;
+    char prior[PATH_MAX], next[PATH_MAX], donor[PATH_MAX], dest[PATH_MAX];
+    char obj[PATH_MAX], dep[PATH_MAX], source[PATH_MAX], header[PATH_MAX], publisher[PATH_MAX];
+    snprintf(prior, sizeof(prior), "%s/make-prior", root);
+    snprintf(next, sizeof(next), "%s/make-next", root);
+    snprintf(donor, sizeof(donor), "%s/make-prior/prior", root);
+    snprintf(dest, sizeof(dest), "%s/make-next/next", root);
+    snprintf(obj, sizeof(obj), "%s/make-next/next/unit.o", root);
+    snprintf(dep, sizeof(dep), "%s/make-next/next/unit.d", root);
+    snprintf(source, sizeof(source), "%s/make-next/unit.c", root);
+    snprintf(header, sizeof(header), "%s/make-next/unit.h", root);
+    snprintf(publisher, sizeof(publisher), "%s/make-next/publisher", root);
+    struct zcl_dev_proof_build_identity_v1 build = {.compiler = {1}, .flags = {2}};
+    struct zcl_dev_rootless_warm_epoch epoch = {{donor, "prior"}, "make", source_id, tree_id, &build};
+    struct zcl_dev_warm_tree_stats stats;
+    const char *objects[] = {"unit.o"};
+    TEST("Make reuses a warm-seeded unit and rebuilds on source or header edits") {
+        ASSERT(make_fixture(prior, "prior") && make_fixture(next, "next"));
+        ASSERT(make_unit(prior, "EPOCH=prior", "-s") == 0);
+        ASSERT(zcl_dev_rootless_warm_harvest(&epoch, true, &stats, NULL, 0));
+        ASSERT_EQ(stats.harvested, 1u);
+        epoch.tree = (struct zcl_dev_warm_tree_epoch){dest, "next"};
+        ASSERT(refuse_missing_prefix(next, &epoch, obj, dep));
+        ASSERT(zcl_dev_rootless_warm_seed(&epoch, objects, 1, &stats, NULL, 0));
+        ASSERT_EQ(stats.restored, 1u);
+        ASSERT(write_fixture(publisher, "", 0));
+        ASSERT_EQ(make_unit(next, "EPOCH=next", "-q"), 0);
+        ASSERT(fixture_stamp(obj, 2000) && fixture_stamp(publisher, 2500));
+        ASSERT_EQ(make_unit(next, "EPOCH=next", "-q"), 0);
+        ASSERT(make_rebuild(next, obj, source,
+                            "#include <unit.h>\nint unit(void) { return VALUE + 1; }\n"));
+        ASSERT(make_rebuild(next, obj, header, "#define VALUE 2\n"));
+        ASSERT(unlink(dep) == 0);
+        ASSERT_EQ(make_unit(next, "EPOCH=next", "-q"), 1);
+        ASSERT_EQ(make_unit(next, "EPOCH=next", "-s"), 0);
+        PASS();
+    }
+_test_next:
+    return failures;
 }
 
 #endif
@@ -200,6 +325,7 @@ int test_dev_proof_rootless_cache(void)
     int failures = 0;
 #if defined(__linux__)
     failures += test_warm(root);
+    failures += test_warm_make(root);
 #endif
     failures += cache_test_mmr(root);
     (void)unsetenv("ZCL_DEV_PROOF_WARM_STORE");

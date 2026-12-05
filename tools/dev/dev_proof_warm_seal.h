@@ -12,6 +12,15 @@ struct zcl_dev_warm_key {
     uint8_t closure_sha3[32];
 };
 
+/* The editor sees a private stage. On restore it runs after authentication. */
+struct zcl_dev_warm_companion {
+    struct zcl_dev_warm_key key;
+    const char *leaf;
+    size_t limit;
+    bool (*edit)(int fd, const void *context);
+    const void *context;
+};
+
 /* POSIX API. The caller supplies a trusted key and an existing store.
  * Writes require a directory owned by the effective uid or root, with
  * group/other writes disabled or sticky-file protection enabled.
@@ -42,5 +51,20 @@ bool zcl_dev_warm_seal_restore_at(int store_dir_fd, const uint8_t expected_pk[48
                                  int dest_dir_fd, const char *dest_leaf,
                                  const struct zcl_dev_warm_key *key,
                                  char *why, size_t why_cap);
+
+enum zcl_dev_warm_pair_result {
+    ZCL_DEV_WARM_PAIR_REFUSED,
+    ZCL_DEV_WARM_PAIR_MISSED,
+    ZCL_DEV_WARM_PAIR_READY,
+};
+
+enum zcl_dev_warm_pair_result zcl_dev_warm_seal_store_pair_at(
+    int store, const uint8_t sk[96], int source, const char *object,
+    const struct zcl_dev_warm_key *key, const struct zcl_dev_warm_companion *dep);
+
+/* Both files are authenticated before publication into a fresh destination. */
+enum zcl_dev_warm_pair_result zcl_dev_warm_seal_restore_pair_at(
+    int store, const uint8_t expected_pk[48], int dest, const char *object,
+    const struct zcl_dev_warm_key *key, const struct zcl_dev_warm_companion *dep);
 
 #endif
