@@ -24,7 +24,7 @@ struct gw_leaf_refusal {
     char key[GW_LEAF_KEY_CAP]; /* the offending key, when one is named */
 };
 
-extern const char *const gw_place_keys[4];
+extern const char *const gw_place_keys[5];
 extern const char *const gw_route_keys[6];
 extern const char *const gw_land_keys[3];
 

@@ -8,7 +8,9 @@
 enum { GW_LEAF_TEXT_MAX = 4096, GW_PLACE_VRAM_MAX_MB = 1048576 };
 
 /* Each leaf's argument keys, stated once for scan, build and dispatch. */
-const char *const gw_place_keys[4] = {"candidates", "required_arch", "require_gpu", "min_vram_mb"};
+const char *const gw_place_keys[5] = {
+    "candidates", "required_arch", "require_gpu", "min_vram_mb", "include_local"
+};
 const char *const gw_route_keys[6] = {
     "policy", "scope", "paired", "join_in_progress", "now_ms", "samples"
 };
@@ -86,13 +88,30 @@ static bool gw_leaf_keys_clean(const struct json_value *args,
     return true;
 }
 
-/* fleet_place, all before any fork: candidates is required — an array, JSON text parsing to one, or the
- * exact string "roster"; required_arch, when present, one nonempty string; require_gpu one boolean; min_vram_mb 0..GW_PLACE_VRAM_MAX_MB. */
+/* Optional place booleans. A present value must already be JSON true or
+ * false; a number or string is refused before any fork. */
+static bool gw_place_bools_clean(const struct json_value *args,
+                                 struct gw_leaf_refusal *r)
+{
+    static const char *const keys[] = {"require_gpu", "include_local"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const struct json_value *v = json_get(args, keys[i]);
+        if (v && v->type != JSON_BOOL)
+            return gw_leaf_type_refusal(r);
+    }
+    return true;
+}
+
+/* fleet_place, all before any fork: candidates is required (an array, JSON
+ * text parsing to one, or the exact string "roster"); required_arch, when
+ * present, one nonempty string; require_gpu and include_local booleans;
+ * min_vram_mb 0..GW_PLACE_VRAM_MAX_MB. */
 bool gw_place_args_clean(const struct json_value *args,
                                 struct gw_leaf_refusal *r)
 {
     const struct json_value *candidates, *arch, *v;
-    if (!gw_leaf_keys_clean(args, gw_place_keys, 4, r))
+    if (!gw_leaf_keys_clean(args, gw_place_keys,
+                            sizeof(gw_place_keys) / sizeof(gw_place_keys[0]), r))
         return false;
     candidates = json_get(args, "candidates");
     if (!candidates) {
@@ -105,9 +124,8 @@ bool gw_place_args_clean(const struct json_value *args,
     arch = json_get(args, "required_arch");
     if (arch && (arch->type != JSON_STR || !json_get_str(arch)[0]))
         return gw_leaf_type_refusal(r);
-    v = json_get(args, "require_gpu");
-    if (v && v->type != JSON_BOOL)
-        return gw_leaf_type_refusal(r);
+    if (!gw_place_bools_clean(args, r))
+        return false;
     v = json_get(args, "min_vram_mb");
     if (v && (v->type != JSON_INT || v->val.i < 0 || v->val.i > GW_PLACE_VRAM_MAX_MB))
         return gw_leaf_type_refusal(r);

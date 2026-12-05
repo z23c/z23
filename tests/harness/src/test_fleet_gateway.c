@@ -1191,6 +1191,16 @@ static int gw_t_handshake(void)
         ASSERT(place_roster == 0);
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "required_arch"), "type")), "string");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "require_gpu"), "type")), "boolean");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "include_local"), "type")), "boolean");
+        {
+            const struct json_value *include_default =
+                json_get(json_get(place_properties, "include_local"), "default");
+            ASSERT(include_default != NULL);
+            ASSERT(include_default->type == JSON_BOOL);
+            ASSERT(!include_default->val.b);
+        }
+        ASSERT(strstr(json_get_str(json_get(place_tool, "description")), "include_local") != NULL);
+        ASSERT(strstr(json_get_str(json_get(place_tool, "description")), "--include-local") != NULL);
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "min_vram_mb"), "type")), "integer");
         ASSERT_EQ(json_get_int(json_get(json_get(place_properties, "min_vram_mb"), "minimum")), 0);
         ASSERT_EQ(json_get_int(json_get(json_get(place_properties, "min_vram_mb"), "maximum")), 1048576);
@@ -4285,6 +4295,81 @@ static int gw_t_readonly_place_gpu(void)
         ASSERT(strstr(leaf, "\"min_vram_mb\":32768") != NULL);
         ASSERT(strstr(leaf, "grant") == NULL);
         free(rec);
+        PASS();
+    }
+    TEST("gateway: fleet_place include_local is an optional boolean argv flag") {
+        const char *bin = gw_bin("Z23_TEST_GATEWAY_BIN", GW_TEST_BIN_DEFAULT);
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char dir[512], fake[600], log[600], gid[64], args[640];
+        char *body, *rec;
+        const char *leaf;
+        int st = 0;
+        ASSERT(gw_mint(node, "brief", gid));
+        test_make_tmpdir(dir, sizeof(dir), "fleet_gateway", "place_local");
+        ASSERT(snprintf(fake, sizeof(fake), "%s/node", dir) > 0);
+        ASSERT(snprintf(log, sizeof(log), "%s/calls.log", dir) > 0);
+        ASSERT(gw_fake_node_record(fake, log,
+                 "{\"ok\":true,\"data\":{\"fake\":\"leaf-replied\"}}"));
+        snprintf(args, sizeof(args),
+                 "{\"include_local\":true,\"candidates\":[" GW_PLACE_ROW("box-l")
+                 "]}");
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 360, gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        ASSERT(gw_body_has(body, "leaf-replied"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        ASSERT(strstr(rec, "dev fleet job --input=- --include-local\n") != NULL);
+        ASSERT(strstr(rec, "fleet steer vitals --input=- --include-local") == NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        ASSERT(strstr(leaf, "\"candidates\"") != NULL);
+        ASSERT(strstr(leaf, "include_local") == NULL);
+        ASSERT(strstr(leaf, "grant") == NULL);
+        free(rec);
+        ASSERT(unlink(log) == 0);
+        snprintf(args, sizeof(args),
+                 "{\"include_local\":false,\"require_gpu\":true,\"candidates\":["
+                 GW_PLACE_ROW("box-l") "]}");
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 361, gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        ASSERT(strstr(rec, "dev fleet job --input=-\n") != NULL);
+        ASSERT(strstr(rec, "--include-local") == NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "\"require_gpu\":true") != NULL);
+        ASSERT(strstr(leaf, "include_local") == NULL);
+        ASSERT(strstr(leaf, "\"operation\":\"place\"") != NULL);
+        free(rec);
+        ASSERT(unlink(log) == 0);
+        snprintf(args, sizeof(args),
+                 "{\"candidates\":[" GW_PLACE_ROW("box-l") "]}");
+        body = gw_call_via_tool(bin, fake, "fleet_place", args, 362, gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"isError\":false"));
+        free(body);
+        rec = gw_fake_log(log);
+        ASSERT(rec != NULL);
+        ASSERT(strstr(rec, "dev fleet job --input=-\n") != NULL);
+        ASSERT(strstr(rec, "--include-local") == NULL);
+        leaf = gw_fake_log_last(rec);
+        ASSERT(strstr(leaf, "include_local") == NULL);
+        free(rec);
+        ASSERT(unlink(log) == 0);
+        body = gw_call_via_tool(bin, fake, "fleet_place",
+            "{\"include_local\":\"yes\",\"candidates\":[" GW_PLACE_ROW("box-l") "]}",
+            363, gid, &st);
+        ASSERT(body != NULL && st == 200);
+        ASSERT(gw_body_has(body, "\"code\":-32602"));
+        ASSERT(gw_body_has(body, "PLACE_ARGUMENT_INVALID"));
+        ASSERT(!gw_body_has(body, "leaf-replied"));
+        ASSERT(!gw_body_has(body, "\"isError\":false"));
+        free(body);
+        ASSERT(gw_fake_log(log) == NULL);
         PASS();
     }
 _test_next:;
