@@ -286,23 +286,22 @@ size_t zcl_dev_rootless_vmmr_select_skips(
 }
 
 #if !defined(_WIN32)
-/* These groups exercise deterministic encoders on in-memory vectors. The
- * proof receipt binds the tracked source and helpers, but it does not bind
- * live databases, host fixtures or services used by other groups. */
-static bool closed_group(const char *name)
+/* Only these in-memory codecs are eligible for full-snapshot reuse. The
+ * common runner and its depfiles do not prove per-group runtime closure. */
+static bool snapshot_reuse_group(const char *name)
 {
     return !strcmp(name, "test_hex_codec") || !strcmp(name, "test_varint_codec") ||
            !strcmp(name, "test_bech32m");
 }
 
-static void closure_key(const struct zcl_dev_acceptance_receipt_v1 *receipt,
+static void snapshot_key_prefix(const struct zcl_dev_acceptance_receipt_v1 *receipt,
     const uint8_t helper_root[32], const char *source_id, struct sha3_256_ctx *sha)
 {
-    static const uint8_t domain[] = "zcl.dev_proof.rootless_parent_group.v1";
+    static const uint8_t domain[] = "zcl.dev_proof.rootless_parent_snapshot_group.v2";
     const uint8_t *const inputs[] = {
         receipt->source_cas_root,
         receipt->compiler_root, receipt->flags_root, receipt->environment_root,
-        receipt->build_graph_root, helper_root,
+        receipt->build_graph_root, receipt->impact_policy_root, helper_root,
     };
     sha3_256_init(sha);
     sha3_256_write(sha, domain, sizeof(domain));
@@ -312,18 +311,19 @@ static void closure_key(const struct zcl_dev_acceptance_receipt_v1 *receipt,
 }
 
 static bool group_keys(struct zcl_dev_rootless_vmmr_group *groups, size_t count,
-    const char *names, const struct sha3_256_ctx *closure)
+    const char *names, const struct sha3_256_ctx *snapshot)
 {
     for (size_t i = 0; i < count; ++i) {
         size_t len = strcspn(names, ",");
         if (!len || len >= sizeof(groups[i].name) || (names[len] != (i + 1 < count ? ',' : 0)))
             return false;
         memcpy(groups[i].name, names, len);
-        groups[i].cold_only = !closed_group(groups[i].name);
-        struct sha3_256_ctx key = *closure;
+        names += len + 1;
+        groups[i].cold_only = !snapshot_reuse_group(groups[i].name);
+        if (groups[i].cold_only) continue;
+        struct sha3_256_ctx key = *snapshot;
         sha3_256_write(&key, (const uint8_t *)groups[i].name, len + 1);
         sha3_256_finalize(&key, groups[i].key);
-        names += len + 1;
     }
     return true;
 }
@@ -381,9 +381,9 @@ void zcl_dev_rootless_vmmr_prepare(struct zcl_dev_rootless_vmmr_run *run,
     if (!zcl_dev_vmmr_dir() || !test->selected || strncmp(selector, "--exact=", 8)) return;
     run->groups = zcl_calloc(test->selected, sizeof(*run->groups), "parent verdict groups");
     if (!run->groups) return;
-    struct sha3_256_ctx closure;
-    closure_key(receipt, helper_root, source_id, &closure);
-    if (!group_keys(run->groups, test->selected, selector + 8, &closure)) return;
+    struct sha3_256_ctx snapshot;
+    snapshot_key_prefix(receipt, helper_root, source_id, &snapshot);
+    if (!group_keys(run->groups, test->selected, selector + 8, &snapshot)) return;
     run->count = test->selected;
     char why[96] = {0}, note[192];
     run->reused = zcl_dev_rootless_vmmr_select_skips(source_id, run->groups,

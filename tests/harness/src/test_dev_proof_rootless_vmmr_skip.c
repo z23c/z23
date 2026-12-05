@@ -116,6 +116,86 @@ _test_next:;
     return (int)failures;
 }
 
+static void prepare_fixture(struct zcl_dev_rootless_vmmr_run *run, const char *source,
+    const struct zcl_dev_acceptance_receipt_v1 *receipt, const uint8_t helpers[32])
+{
+    char selector[] = "--exact=test_hex_codec,test_varint_codec,test_bech32m,test_make_lint_gates_realroot";
+    struct zcl_dev_proof_dimension dim = {.selected = 4};
+    zcl_dev_rootless_vmmr_prepare(run, source, receipt, helpers, selector, &dim, NULL);
+}
+
+static bool fixture_runs_cold(const char *source,
+    const struct zcl_dev_acceptance_receipt_v1 *receipt, const uint8_t helpers[32])
+{
+    struct zcl_dev_rootless_vmmr_run run = {0};
+    prepare_fixture(&run, source, receipt, helpers);
+    bool cold = run.count == 4 && run.reused == 0 && run.groups[3].cold_only;
+    zcl_dev_rootless_vmmr_finish(&run, false, NULL);
+    return cold;
+}
+
+static int parent_vmmr_invalidation(const char *root)
+{
+    char store[PATH_MAX];
+    struct zcl_dev_rootless_vmmr_run run = {0};
+    struct zcl_dev_acceptance_receipt_v1 receipt = {.source_cas_root = {4}};
+    const uint8_t helpers[32] = {9}, changed_runner[32] = {8};
+    unsigned failures = 0;
+    snprintf(store, sizeof(store), "%s/invalidation", root);
+    TEST("monolithic runner keeps snapshot, runner, build and policy changes cold") {
+        ASSERT(setenv(ZCL_DEV_VMMR_ENV, store, 1) == 0);
+        ASSERT(setenv(ZCL_DEV_VMMR_SKIP_ENV, "1", 1) == 0);
+        prepare_fixture(&run, "source", &receipt, helpers);
+        ASSERT(run.count == 4 && run.groups[3].cold_only);
+        ASSERT(!memcmp(run.groups[3].key, (const uint8_t[32]){0}, 32));
+        ASSERT(zcl_dev_rootless_vmmr_issue_parent_leaves(run.groups, run.count,
+            true, true, &run.head, NULL, 0));
+        ASSERT(run.head.leaf_count == 3);
+        ASSERT(fixture_runs_cold("sourcd", &receipt, helpers));
+        ASSERT(fixture_runs_cold("source", &receipt, changed_runner));
+        uint8_t *const roots[] = {receipt.source_cas_root, receipt.compiler_root,
+            receipt.flags_root, receipt.environment_root, receipt.build_graph_root,
+            receipt.impact_policy_root};
+        for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
+            roots[i][0] ^= 1u;
+            ASSERT(fixture_runs_cold("source", &receipt, helpers));
+            roots[i][0] ^= 1u;
+        }
+        PASS();
+    }
+_test_next:;
+    zcl_dev_rootless_vmmr_finish(&run, false, NULL);
+    return (int)failures;
+}
+
+static int parent_vmmr_audit_stride(const char *root)
+{
+    enum { count = 33 };
+    struct zcl_dev_rootless_vmmr_group groups[count] = {0};
+    struct zcl_dev_rootless_vmmr_pin head;
+    bool skipped[count];
+    char store[PATH_MAX];
+    unsigned failures = 0;
+    snprintf(store, sizeof(store), "%s/audit", root);
+    for (unsigned i = 0; i < count; ++i) {
+        snprintf(groups[i].name, sizeof(groups[i].name), "test_audit_%u", i);
+        groups[i].key[0] = (uint8_t)(i + 1u);
+    }
+    TEST("cold audit samples once per 32 matches and from the final partial block") {
+        ASSERT(setenv(ZCL_DEV_VMMR_ENV, store, 1) == 0);
+        ASSERT(setenv(ZCL_DEV_VMMR_SKIP_ENV, "1", 1) == 0);
+        ASSERT(zcl_dev_rootless_vmmr_issue_parent_leaves(groups, count, true, true, &head, NULL, 0));
+        ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, count, &head, NULL, 0) == count - 2);
+        ASSERT(!groups[count - 1].skipped);
+        for (size_t i = 0; i < count; ++i) skipped[i] = groups[i].skipped;
+        ASSERT(zcl_dev_rootless_vmmr_select_skips("source", groups, count, &head, NULL, 0) == count - 2);
+        for (size_t i = 0; i < count; ++i) ASSERT(groups[i].skipped == skipped[i]);
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
 static int parent_vmmr_roundtrip(const char *root)
 {
     char why[128] = {0};
@@ -171,6 +251,8 @@ int test_dev_proof_rootless_vmmr_skip(void)
     int result = realpath(root, canonical) ? parent_vmmr_roundtrip(canonical) : 1;
     if (!result) result = parent_vmmr_tamper(canonical);
     if (!result) result = parent_vmmr_selector(canonical);
+    if (!result) result = parent_vmmr_invalidation(canonical);
+    if (!result) result = parent_vmmr_audit_stride(canonical);
     (void)unsetenv("XDG_STATE_HOME");
     (void)unsetenv("ZCL_DEV_PROOF_ROOTLESS");
     (void)unsetenv(ZCL_DEV_VMMR_ENV);
