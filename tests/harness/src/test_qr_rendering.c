@@ -543,7 +543,7 @@ void qr_case_shared_qr_model_rejects(void)
     QR_CHECK("shared QR model rejects an empty payload",
              !zcl_present_model_qr_from_payload_v1(
                  "", "Empty", &rejected_qr, why, sizeof(why)));
-    char oversized_qr[ZCL_QR_MAX_PAYLOAD + 2u];
+    char oversized_qr[ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX + 2u];
     memset(oversized_qr, 'x', sizeof(oversized_qr) - 1u);
     oversized_qr[sizeof(oversized_qr) - 1u] = '\0';
     QR_CHECK("shared QR model rejects oversized bytes",
@@ -556,7 +556,7 @@ void qr_case_maximum_qr_chunks(void)
 {
     char why[128];
     struct zcl_present_model_v1 rejected_qr;
-    char max_qr[ZCL_QR_MAX_PAYLOAD + 1u];
+    char max_qr[ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX + 1u];
     memset(max_qr, 'q', sizeof(max_qr) - 1u);
     max_qr[sizeof(max_qr) - 1u] = '\0';
     char recovered_qr[ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX + 1u];
@@ -572,7 +572,7 @@ void qr_case_maximum_qr_chunks(void)
 void qr_case_qr_text_companion_pages(void)
 {
     char why[128];
-    char max_qr[ZCL_QR_MAX_PAYLOAD + 1u];
+    char max_qr[ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX + 1u];
     memset(max_qr, 'q', sizeof(max_qr) - 1u);
     max_qr[sizeof(max_qr) - 1u] = '\0';
     struct zcl_present_model_v1 rejected_qr;
@@ -604,7 +604,7 @@ void qr_case_qr_text_companion_pages(void)
 void qr_case_qr_text_export_and_backend(void)
 {
     char why[128];
-    char max_qr[ZCL_QR_MAX_PAYLOAD + 1u];
+    char max_qr[ZCL_PRESENT_MODEL_QR_PAYLOAD_MAX + 1u];
     memset(max_qr, 'q', sizeof(max_qr) - 1u);
     max_qr[sizeof(max_qr) - 1u] = '\0';
     struct zcl_present_model_v1 rejected_qr;

@@ -8,7 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZCL_QR_MAX_PAYLOAD 2048u
+/* Version 40, byte mode, error correction level M. */
+#define ZCL_QR_MAX_PAYLOAD 2331u
 #define ZCL_QR_QUIET_MODULES 4u
 
 struct qr_matrix {

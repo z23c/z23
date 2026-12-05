@@ -24,6 +24,7 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "command/native_fleet.h"
+#include "encoding/qr.h"
 #include "fleet_enrol.h"
 #include "fleet_roles.h"
 #include "json/json.h"
@@ -41,6 +42,12 @@
 
 /* One pasted token or receipt, plus the command word around it. */
 #define FE_LINE_MAX (FLEET_ENROL_MACHINE_TEXT_MAX + 64)
+#define FE_JOIN_URI "z23://fleet/join?token="
+#define FE_ADMIT_URI "z23://fleet/admit?receipt="
+
+static_assert(sizeof(FE_ADMIT_URI) - 1u +
+              (FLEET_ENROL_RECEIPT_WIRE_MAX * 4u + 2u) / 3u <=
+              ZCL_QR_MAX_PAYLOAD, "fleet receipt URI fits QR byte mode");
 
 static void fe_fail_mut(struct zcl_command_reply *reply, const char *code,
                         const char *stage, const char *message,
@@ -59,6 +66,91 @@ static void fe_fail(struct zcl_command_reply *reply, const char *code,
 }
 
 static int64_t fe_now(void) { return clock_now_wall_ms() / 1000; }
+
+static const char *fe_qr_record(const char *text, const char *prefix)
+{
+    size_t prefix_len = strlen(prefix);
+    if (!text || strncmp(text, prefix, prefix_len) != 0)
+        return text;
+    const char *record = text + prefix_len;
+    /* These records use unpadded base64url. Reject URI delimiters,
+     * escapes and whitespace before the signed-record parser. */
+    size_t len = strspn(record,
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+    return len && !record[len] ? record : NULL;
+}
+
+static unsigned fe_qr_dark(const struct qr_matrix *matrix, size_t x, size_t y)
+{
+    if (x < ZCL_QR_QUIET_MODULES || y < ZCL_QR_QUIET_MODULES)
+        return 0;
+    x -= ZCL_QR_QUIET_MODULES;
+    y -= ZCL_QR_QUIET_MODULES;
+    return x < matrix->width && y < matrix->width &&
+           (matrix->modules[y * matrix->width + x] & 1u);
+}
+
+static char *fe_qr_terminal(struct zcl_command_reply *reply,
+                            const struct qr_matrix *matrix)
+{
+    /* Pair rows with half-blocks for square modules in a monospace
+     * terminal. The four-module quiet zone uses the light background. */
+    static const char *const blocks[] = { " ", "▀", "▄", "█" };
+    size_t side = matrix->width + 2u * ZCL_QR_QUIET_MODULES;
+    size_t rows = (side + 1u) / 2u;
+    char *text = zcl_reply_alloc(reply, rows * (side * 3u + 1u) + 1u,
+                                 "fleet.qr_terminal");
+    if (!text)
+        return NULL;
+    char *out = text;
+    for (size_t y = 0; y < side; y += 2u) {
+        for (size_t x = 0; x < side; x++) {
+            unsigned top = fe_qr_dark(matrix, x, y);
+            unsigned bottom = fe_qr_dark(matrix, x, y + 1u);
+            const char *block = blocks[top + 2u * bottom];
+            size_t len = strlen(block);
+            memcpy(out, block, len);
+            out += len;
+        }
+        *out++ = '\n';
+    }
+    *out = '\0';
+    return text;
+}
+
+static void fe_qr_reply(const struct json_value *input,
+                         struct zcl_command_reply *reply,
+                         const char *prefix, const char *record)
+{
+    if (!json_get_bool(json_get(input, "qr")))
+        return;
+    char payload[ZCL_QR_MAX_PAYLOAD + 1u];
+    char error[128];
+    int n = snprintf(payload, sizeof(payload), "%s%s", prefix, record);
+    if (n < 0 || (size_t)n >= sizeof(payload)) {
+        fe_fail_mut(reply, "FLEET_QR_UNAVAILABLE", "render",
+                    "The signed record does not fit a QR code. Retry without --qr.",
+                    "qr_payload_out_of_bounds", true);
+        return;
+    }
+    struct qr_matrix matrix;
+    if (!qr_matrix_encode(payload, &matrix, error, sizeof(error))) {
+        fe_fail_mut(reply, "FLEET_QR_UNAVAILABLE", "render",
+                    "Could not encode the signed record as QR. Retry without --qr.",
+                    error, true);
+        return;
+    }
+    const char *ascii = fe_qr_terminal(reply, &matrix);
+    bool ok = ascii &&
+        json_push_kv_str(&reply->data, "qr_payload", payload) &&
+        json_push_kv_int(&reply->data, "qr_modules", matrix.width) &&
+        json_push_kv_str(&reply->data, "qr_ascii", ascii);
+    qr_matrix_free(&matrix);
+    if (!ok)
+        fe_fail_mut(reply, "FLEET_QR_UNAVAILABLE", "render",
+                    "Could not return the QR code. Retry without --qr.",
+                    "qr_reply_allocation_failed", true);
+}
 
 /* Load this box's key, failing the reply by name when it cannot. */
 static bool fe_key(struct zcl_command_reply *reply, bool create,
@@ -264,6 +356,7 @@ static void fe_invite(const struct zcl_command_request *request,
     (void)json_push_kv_str(&reply->data, "paste_to",
                            "the AI agent on the computer being added, after "
                            "it has cloned and built this repository");
+    fe_qr_reply(in, reply, FE_JOIN_URI, token);
 }
 
 /* ── fleet join ─────────────────────────────────────────────────────────── */
@@ -354,14 +447,14 @@ static void fe_join(const struct zcl_command_request *request,
     struct fleet_signing_key signing;
     const struct fleet_signing_key *signer = NULL;
     size_t invite_len = 0;
-    const char *token = json_get_str(json_get(request ? request->input : NULL,
-                                              "token"));
+    const struct json_value *in = request ? request->input : NULL;
+    const char *token = fe_qr_record(json_get_str(json_get(in, "token")),
+                                     FE_JOIN_URI);
     /* Optional. An explicit --onion is what the owner says this machine will
      * answer on. Without one, the persistent onion this box's node already
      * keeps in its datadir (-onion-persist) is recorded; with neither the
      * column stays empty, because inventing an address would be worse. */
-    const char *onion = json_get_str(json_get(request ? request->input : NULL,
-                                              "onion"));
+    const char *onion = json_get_str(json_get(in, "onion"));
     char persisted[FLEET_ENROL_ONION_MAX + 1];
     const char *why = NULL;
     bool present = false;
@@ -449,6 +542,7 @@ static void fe_join(const struct zcl_command_request *request,
                                   : "no ~/.ssh/z23_fleet.pub on this box, so "
                                     "the admit will record the machine "
                                     "without an ssh bridge");
+    fe_qr_reply(in, reply, FE_ADMIT_URI, receipt);
 }
 
 /* ── fleet admit ────────────────────────────────────────────────────────── */
@@ -654,7 +748,8 @@ static void fe_admit(const struct zcl_command_request *request,
     struct fleet_receipt receipt = {0};
     struct fleet_roster_scan scan = {0};
     const struct json_value *in = request ? request->input : NULL;
-    const char *text = json_get_str(json_get(in, "receipt"));
+    const char *text = fe_qr_record(json_get_str(json_get(in, "receipt")),
+                                    FE_ADMIT_URI);
     const char *bridge = json_get_str(json_get(in, "bridge"));
     size_t receipt_len = 0;
     int64_t now = fe_now();

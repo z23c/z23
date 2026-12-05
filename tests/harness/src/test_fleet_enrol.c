@@ -2289,6 +2289,164 @@ static bool fe_leaf_call(const char *path, const char *schema,
     return true;
 }
 
+static const char *fe_test_qr(const struct json_value *data, const char *prefix,
+                             const char *key)
+{
+    const char *payload = json_get_str(json_get(data, "qr_payload"));
+    const char *record = json_get_str(json_get(data, key));
+    const char *ascii = json_get_str(json_get(data, "qr_ascii"));
+    const struct json_value *modules = json_get(data, "qr_modules");
+    size_t prefix_len = strlen(prefix);
+    if (!payload || !record || !ascii || !strchr(ascii, '\n') ||
+        !modules || modules->type != JSON_INT ||
+        json_get_int(modules) < 21 || json_get_int(modules) > 177 ||
+        strncmp(payload, prefix, prefix_len) ||
+        strcmp(payload + prefix_len, record))
+        return NULL;
+    return payload;
+}
+
+static bool fe_test_qr_admit(const char *uri, struct zcl_command_reply *reply)
+{
+    char body[FLEET_ENROL_MACHINE_TEXT_MAX + 128];
+    (void)snprintf(body, sizeof(body),
+                   "{\"receipt\":\"%s\",\"bridge\":\"no\"}", uri);
+    return fe_leaf_call("fleet.admit", "zcl.fleet.admit.v1", body, reply);
+}
+
+static bool fe_test_qr_wire(const char *path, struct zcl_command_reply *reply)
+{
+    char wire[ZCL_COMMAND_LARGE_LIST_BUDGET + 1u];
+    const struct zcl_command_registry *registry = zcl_command_catalog();
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(registry, path, NULL);
+    const struct zcl_command_budget_fixture fixture = {0};
+    return spec && zcl_command_registry_test_reply_wire_fixture(
+        registry, spec, reply, &fixture, wire, sizeof(wire)) > 0;
+}
+
+static int test_fe_qr_pairing(void)
+{
+    int failures = 0;
+    TEST("fleet enrol: scanned invite and receipt require explicit manager admission") {
+        struct zcl_command_reply invite, join, admit;
+        char body[FLEET_ENROL_MACHINE_TEXT_MAX + 128];
+        char manager_state[PATH_MAX], manager_home[PATH_MAX];
+        fe_isolate("qr-manager");
+        memcpy(manager_state, g_fe_state, sizeof(manager_state));
+        memcpy(manager_home, g_fe_home, sizeof(manager_home));
+        ASSERT(fe_leaf_call("fleet.invite", "zcl.fleet.invite.v1",
+                           "{\"name\":\"studio\",\"qr\":true}", &invite));
+        ASSERT(invite.status == ZCL_COMMAND_STATUS_PASSED);
+        const char *uri = fe_test_qr(&invite.data, "z23://fleet/join?token=", "token");
+        ASSERT(uri);
+        ASSERT(invite.data.num_children == 11u);
+        ASSERT(json_get(&invite.data, "operator_anchor"));
+        ASSERT(json_get(&invite.data, "expires_at"));
+        ASSERT(json_get(&invite.data, "operator_pubkey"));
+        ASSERT(json_get(&invite.data, "paste_to"));
+        (void)snprintf(body, sizeof(body), "z23 fleet join %s",
+                       json_get_str(json_get(&invite.data, "token")));
+        ASSERT_STR_EQ(json_get_str(json_get(&invite.data, "join_command")), body);
+        ASSERT(fe_test_qr_wire("fleet.invite", &invite));
+        fe_isolate("qr-device");
+        (void)snprintf(body, sizeof(body), "{\"token\":\"%s\",\"qr\":true}", uri);
+        ASSERT(fe_leaf_call("fleet.join", "zcl.fleet.join.v1", body, &join));
+        ASSERT(join.status == ZCL_COMMAND_STATUS_PASSED);
+        const char *receipt = fe_test_qr(&join.data, "z23://fleet/admit?receipt=", "receipt");
+        ASSERT(receipt);
+        ASSERT(fe_test_qr_wire("fleet.join", &join));
+        ASSERT(fe_test_qr_admit(receipt, &admit));
+        ASSERT(admit.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(admit.error.code, "FLEET_INVITE_NOT_OURS");
+        zcl_command_reply_free(&admit);
+        ASSERT(setenv("XDG_STATE_HOME", manager_state, 1) == 0);
+        ASSERT(setenv("HOME", manager_home, 1) == 0);
+        ASSERT(fe_test_qr_admit(receipt, &admit));
+        ASSERT(admit.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&admit.data, "name")), "studio");
+        ASSERT(json_get(&admit.data, "machine_line"));
+        zcl_command_reply_free(&admit);
+        zcl_command_reply_free(&join);
+        zcl_command_reply_free(&invite);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fe_qr_bad_invite(void)
+{
+    int failures = 0;
+    TEST("fleet enrol: malformed scanned invites are refused") {
+        const char *const formats[] = {
+            "z23://fleet/join?token=%s&extra=1",
+            "z23://fleet/join?token=%s#fragment",
+            "z23://fleet/join?token=%.0s",
+            "z23://fleet/admit?receipt=%s",
+        };
+        struct zcl_command_reply invite;
+        fe_isolate("qr-invalid-manager");
+        ASSERT(fe_leaf_call("fleet.invite", "zcl.fleet.invite.v1",
+                           "{\"name\":\"studio\"}", &invite));
+        ASSERT(invite.status == ZCL_COMMAND_STATUS_PASSED);
+        const char *token = json_get_str(json_get(&invite.data, "token"));
+        ASSERT(token);
+        fe_isolate("qr-invalid-device");
+        for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+            struct zcl_command_reply join;
+            char body[512], uri[384];
+            (void)snprintf(uri, sizeof(uri), formats[i], token);
+            (void)snprintf(body, sizeof(body), "{\"token\":\"%s\"}", uri);
+            ASSERT(fe_leaf_call("fleet.join", "zcl.fleet.join.v1", body, &join));
+            ASSERT(join.status == ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(join.error.code, "FLEET_INVITE_INVALID");
+            zcl_command_reply_free(&join);
+        }
+        zcl_command_reply_free(&invite);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool fe_test_no_qr(const struct json_value *data, size_t fields)
+{
+    return data->num_children == fields && !json_get(data, "qr_payload") &&
+           !json_get(data, "qr_modules") && !json_get(data, "qr_ascii");
+}
+
+static int test_fe_qr_default(void)
+{
+    int failures = 0;
+    TEST("fleet enrol: default and false QR preserve raw invite and receipt") {
+        const char *const inputs[] = {
+            "{\"name\":\"studio\"}", "{\"name\":\"studio\",\"qr\":false}",
+        };
+        struct zcl_command_reply invite, join;
+        char token[FLEET_ENROL_MACHINE_TEXT_MAX];
+        char body[FLEET_ENROL_MACHINE_TEXT_MAX + 128];
+        fe_isolate("qr-default-manager");
+        for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+            ASSERT(fe_leaf_call("fleet.invite", "zcl.fleet.invite.v1", inputs[i], &invite));
+            ASSERT(invite.status == ZCL_COMMAND_STATUS_PASSED && fe_test_no_qr(&invite.data, 8u));
+            const char *raw = json_get_str(json_get(&invite.data, "token"));
+            ASSERT(raw);
+            (void)snprintf(token, sizeof(token), "%s", raw);
+            zcl_command_reply_free(&invite);
+        }
+        fe_isolate("qr-default-device");
+        for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+            (void)snprintf(body, sizeof(body), "{\"token\":\"%s\"%s}", token,
+                           i ? ",\"qr\":false" : "");
+            ASSERT(fe_leaf_call("fleet.join", "zcl.fleet.join.v1", body, &join));
+            ASSERT(join.status == ZCL_COMMAND_STATUS_PASSED && fe_test_no_qr(&join.data, 12u));
+            ASSERT(json_get(&join.data, "receipt"));
+            zcl_command_reply_free(&join);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static const char *fe_anchor_state(const struct zcl_command_reply *reply)
 {
     return json_get_str(json_get(json_get(&reply->data, "operator_anchor"),
@@ -5340,6 +5498,9 @@ int test_fleet_enrol(void)
     failures += test_fe_invite_tampered();
     failures += test_fe_invite_bounds();
     failures += test_fe_invite_ttl_flag();
+    failures += test_fe_qr_pairing();
+    failures += test_fe_qr_bad_invite();
+    failures += test_fe_qr_default();
     failures += test_fe_receipt();
     failures += test_fe_roster_seal();
     failures += test_fe_roster_admission();

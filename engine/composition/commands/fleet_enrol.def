@@ -45,6 +45,7 @@ ZCL_COMMAND_READY_COMMAND(
     "across this fleet. A box's onion address, Noise fingerprint and ZID "
     "are observed facts that may rotate; none of them is ever its name. "
     "--ttl_hours is a whole number of hours from 1 to 168, default 24. "
+    "--qr=true adds a QR code for the signed invite. "
     "The token names the box, an expiry, a one-time nonce, an optional relay "
     "endpoint and this box's operator public key, all signed by this box's "
     "fleet key (created on first use). Nothing private is in it — a leaked "
@@ -57,10 +58,11 @@ ZCL_COMMAND_READY_COMMAND(
     "box_key_unwritable. With `datadir` (or the CLI --datadir) the reply "
     "reports `operator_anchor`: whether the "
     "operator_pubkey printed here is yet an active ZID anchor (anchor it "
-    "with `z23 core identity anchor`; nothing here requires it).", 0,
+    "with `z23 core identity anchor`; nothing here requires it).",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET,
     "fleet,invite,enrol,join,token,machine,paste",
     "zcl.fleet_invite_input.v1", "zcl.fleet.invite.v1",
-    "name,ttl_hours,relay,datadir", "name",
+    "name,ttl_hours,relay,datadir,qr", "name",
     "z23 fleet invite --name=studio --ttl_hours=24",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
@@ -102,10 +104,12 @@ ZCL_COMMAND_READY_COMMAND(
     "join_onion_invalid, box_key_unwritable. Optional --onion records the "
     "persistent onion hostname this box will answer on, beside its name and "
     "signed with the rest of the receipt; it is self-reported until a peer "
-    "dials it.", 0,
+    "dials it. Accepts a scanned invite URI as the token. --qr=true adds "
+    "a receipt QR code for the manager to scan and admit.",
+    ZCL_COMMAND_LARGE_LIST_BUDGET,
     "fleet,join,enrol,invite,receipt,machine,onboarding,onion",
     "zcl.fleet_join_input.v1", "zcl.fleet.join.v1",
-    "token,onion", "token",
+    "token,onion,qr", "token",
     "z23 fleet join <token> [--onion=<v3>.onion]",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
@@ -118,6 +122,7 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_READY_COMMAND(
     "fleet.admit", "fleet", "",
     "Admit a joined computer",
+    "Accepts a signed receipt or its scanned URI on the manager. "
     "Re-checks that the invite inside the receipt was minted by THIS box's "
     "key, that its nonce has never been spent, that the name is free, and "
     "that the box signed its own facts; then appends one operator-sealed row "

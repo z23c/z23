@@ -45,7 +45,8 @@ static bool qr_payload_size(const char *payload, size_t *len,
     while (payload_len <= ZCL_QR_MAX_PAYLOAD && payload[payload_len] != '\0')
         ++payload_len;
     if (payload_len > ZCL_QR_MAX_PAYLOAD) {
-        qr_error(error, error_cap, "QR payload exceeds 2048 bytes");
+        qr_error(error, error_cap, "QR payload exceeds %u bytes",
+                 ZCL_QR_MAX_PAYLOAD);
         return false;
     }
     *len = payload_len;
