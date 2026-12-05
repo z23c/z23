@@ -13,7 +13,9 @@
 #include "test/test_core.h"
 #include "services/disk_monitor.h"
 #include "event/event.h"
+#include "platform/time_compat.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +58,153 @@ static void dm_reset_observer(void)
     if ((expr)) printf("OK\n");  \
     else { printf("FAIL\n"); failures++; } \
 } while (0)
+
+static int dm_test_config_validation(void)
+{
+    int failures = 0;
+    struct disk_monitor_config cfg;
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = NULL;
+    DM_CHECK("dm: start rejects NULL datadir", !disk_monitor_start(&cfg).ok);
+
+    cfg.datadir = "";
+    DM_CHECK("dm: start rejects empty datadir", !disk_monitor_start(&cfg).ok);
+
+    char overlong[4097];
+    memset(overlong, 'x', 4096);
+    overlong[4096] = '\0';
+    cfg.datadir = overlong;
+    DM_CHECK("dm: start rejects overlong datadir", !disk_monitor_start(&cfg).ok);
+
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.warn_free_bytes = -1;
+    DM_CHECK("dm: start rejects negative warn threshold",
+             !disk_monitor_start(&cfg).ok);
+
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.refuse_free_bytes = -1;
+    DM_CHECK("dm: start rejects negative refuse threshold",
+             !disk_monitor_start(&cfg).ok);
+
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.warn_free_bytes = 1;
+    cfg.refuse_free_bytes = 2;
+    DM_CHECK("dm: start rejects warn below refuse",
+             !disk_monitor_start(&cfg).ok);
+
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.poll_seconds = -1;
+    DM_CHECK("dm: start rejects negative poll interval",
+             !disk_monitor_start(&cfg).ok);
+    return failures;
+}
+
+static int dm_test_extremes_and_lifecycle(void)
+{
+    int failures = 0;
+    struct disk_monitor_config cfg;
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.warn_free_bytes = INT64_MAX;
+    cfg.refuse_free_bytes = INT64_MAX;
+    cfg.poll_seconds = 3600;
+    disk_monitor_set_free_bytes_for_test(INT64_MAX);
+    bool started = disk_monitor_start(&cfg).ok;
+    disk_monitor_poll_now();
+    struct disk_monitor_status st;
+    disk_monitor_status_snapshot(&st);
+    DM_CHECK("dm: INT64_MAX free space and thresholds stay consistent",
+             started && st.last_free_bytes == INT64_MAX &&
+             st.level == DISK_MONITOR_OK);
+    disk_monitor_stop();
+    disk_monitor_set_free_bytes_for_test(-1);
+
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.poll_seconds = 3600;
+    bool clean = true;
+    for (int i = 0; i < 4; i++) {
+        clean = clean && disk_monitor_start(&cfg).ok;
+        clean = clean && !disk_monitor_start(&cfg).ok;
+        disk_monitor_stop();
+        disk_monitor_stop();
+        disk_monitor_status_snapshot(&st);
+        clean = clean && !st.running;
+    }
+    DM_CHECK("dm: double-start/stop and restart are clean", clean);
+    return failures;
+}
+
+struct dm_stop_thread_args {
+    _Atomic bool *go;
+    _Atomic bool running_after_stop;
+};
+
+static void *dm_stop_thread(void *opaque)
+{
+    struct dm_stop_thread_args *args = opaque;
+    while (!atomic_load(args->go)) { }
+    disk_monitor_stop();
+    struct disk_monitor_status st;
+    disk_monitor_status_snapshot(&st);
+    atomic_store(&args->running_after_stop, st.running);
+    return NULL;
+}
+
+static _Atomic bool g_observer_reentered;
+
+static void dm_reentrant_observer(enum event_type type, uint32_t peer_id,
+                                  const void *payload, uint32_t payload_len,
+                                  void *ctx)
+{
+    (void)peer_id; (void)payload; (void)payload_len; (void)ctx;
+    if (type != EV_DISK_LOW) return;
+    struct disk_monitor_status st;
+    disk_monitor_status_snapshot(&st);
+    atomic_store(&g_observer_reentered, st.warn_free_bytes == INT64_MAX);
+}
+
+static int dm_test_concurrency_and_reentrancy(void)
+{
+    int failures = 0;
+    struct disk_monitor_config cfg;
+    disk_monitor_config_defaults(&cfg);
+    cfg.datadir = DM_SCRATCH_DIR;
+    cfg.poll_seconds = 3600;
+
+    bool clean = true;
+    for (int i = 0; i < 8; i++) {
+        clean = clean && disk_monitor_start(&cfg).ok;
+        _Atomic bool go = false;
+        struct dm_stop_thread_args args[2] = {{&go, true}, {&go, true}};
+        pthread_t threads[2];
+        int rc0 = pthread_create(&threads[0], NULL, dm_stop_thread, &args[0]);
+        int rc1 = pthread_create(&threads[1], NULL, dm_stop_thread, &args[1]);
+        platform_sleep_ms(10); /* real-clock: let both stop callers overlap */
+        atomic_store(&go, true);
+        clean = clean && rc0 == 0 && rc1 == 0;
+        if (rc0 == 0) clean = clean && pthread_join(threads[0], NULL) == 0;
+        if (rc1 == 0) clean = clean && pthread_join(threads[1], NULL) == 0;
+        clean = clean && !atomic_load(&args[0].running_after_stop) &&
+                !atomic_load(&args[1].running_after_stop);
+        if (rc0 != 0 || rc1 != 0) disk_monitor_stop();
+    }
+    DM_CHECK("dm: concurrent stops wait for worker exit", clean);
+
+    dm_reset_observer();
+    atomic_store(&g_observer_reentered, false);
+    event_observe(EV_DISK_LOW, dm_reentrant_observer, NULL);
+    cfg.warn_free_bytes = INT64_MAX;
+    cfg.refuse_free_bytes = 1;
+    bool started = disk_monitor_start(&cfg).ok;
+    DM_CHECK("dm: disk event observer can take a status snapshot",
+             started && atomic_load(&g_observer_reentered));
+    disk_monitor_stop();
+    return failures;
+}
 
 int test_disk_monitor(void)
 {
@@ -223,6 +372,15 @@ int test_disk_monitor(void)
                  strcmp(st.datadir, DM_SCRATCH_DIR) == 0);
         disk_monitor_stop();
     }
+
+    /* ── 11. configuration validation ────────────────────── */
+    failures += dm_test_config_validation();
+
+    /* ── 12/13. extreme thresholds and lifecycle ─────────── */
+    failures += dm_test_extremes_and_lifecycle();
+
+    /* ── 14/15. concurrent stop and observer re-entrancy ── */
+    failures += dm_test_concurrency_and_reentrancy();
 
     event_clear_observers(EV_DISK_LOW);
     event_clear_observers(EV_DISK_CRITICAL);

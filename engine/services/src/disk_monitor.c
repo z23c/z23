@@ -45,13 +45,20 @@
 
 /* ── Module state ───────────────────────────────────────────── */
 
+#define DISK_MONITOR_DATADIR_CAP 4096
+
 struct disk_monitor_state {
     pthread_mutex_t lock;
+    pthread_cond_t  lifecycle_cond;
     pthread_t       thread;
     bool            thread_running;
+    bool            thread_joinable;
     bool            stop_requested;
+    bool            starting;
+    bool            stopping;
 
     struct disk_monitor_config cfg;
+    char datadir[DISK_MONITOR_DATADIR_CAP];
 
     /* Resolved thresholds (after filling in defaults). */
     int64_t warn_free_bytes;
@@ -75,6 +82,7 @@ struct disk_monitor_state {
 
 static struct disk_monitor_state g_dm = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
+    .lifecycle_cond = PTHREAD_COND_INITIALIZER,
     .last_free_bytes = -1,
     .atomic_level = DISK_MONITOR_OK,
     .supervisor_id = SUPERVISOR_INVALID_ID,
@@ -211,28 +219,29 @@ static void dm_run_one_locked(void)
 
     if (new_level == prev) return; /* edge-triggered only */
 
+    char path[DISK_MONITOR_DATADIR_CAP];
+    int64_t warn = g_dm.warn_free_bytes;
+    int64_t refuse = g_dm.refuse_free_bytes;
+    snprintf(path, sizeof(path), "%s", g_dm.cfg.datadir);
+    pthread_mutex_unlock(&g_dm.lock);
     switch (new_level) {
         case DISK_MONITOR_OK:
             event_emitf(EV_DISK_OK, 0,
                         "path=%s free=%" PRId64 " prev=%s",
-                        g_dm.cfg.datadir ? g_dm.cfg.datadir : "",
-                        free_b, dm_level_name(prev));
+                        path, free_b, dm_level_name(prev));
             break;
         case DISK_MONITOR_LOW:
             event_emitf(EV_DISK_LOW, 0,
                         "path=%s free=%" PRId64 " warn=%" PRId64 " prev=%s",
-                        g_dm.cfg.datadir ? g_dm.cfg.datadir : "",
-                        free_b, g_dm.warn_free_bytes,
-                        dm_level_name(prev));
+                        path, free_b, warn, dm_level_name(prev));
             break;
         case DISK_MONITOR_CRITICAL:
             event_emitf(EV_DISK_CRITICAL, 0,
                         "path=%s free=%" PRId64 " refuse=%" PRId64 " prev=%s",
-                        g_dm.cfg.datadir ? g_dm.cfg.datadir : "",
-                        free_b, g_dm.refuse_free_bytes,
-                        dm_level_name(prev));
+                        path, free_b, refuse, dm_level_name(prev));
             break;
     }
+    pthread_mutex_lock(&g_dm.lock);
 }
 
 void disk_monitor_poll_now(void)
@@ -244,20 +253,43 @@ void disk_monitor_poll_now(void)
 
 /* ── Thread loop ────────────────────────────────────────────── */
 
+static size_t dm_datadir_length(const char *path)
+{
+    if (!path) return SIZE_MAX;
+    size_t len = 0;
+    while (len < DISK_MONITOR_DATADIR_CAP && path[len]) len++;
+    return len;
+}
+
+static bool dm_monotonic_ms(int64_t *out)
+{
+    struct timespec now;
+    platform_time_monotonic_timespec(&now);
+    if (now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L ||
+        (uint64_t)now.tv_sec > (uint64_t)((INT64_MAX - 999) / 1000))
+        return false;
+    *out = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    return true;
+}
+
+static int64_t dm_next_poll_ms(int64_t now_ms, int poll_seconds)
+{
+    int64_t delay_ms = (int64_t)poll_seconds * 1000;
+    return now_ms > INT64_MAX - delay_ms ? INT64_MAX : now_ms + delay_ms;
+}
+
 static void *dm_thread_fn(void *arg)
 {
     (void)arg;
-    int64_t next_at_ms;
-    int poll_seconds;
-
-    pthread_mutex_lock(&g_dm.lock);
-    poll_seconds = g_dm.poll_seconds;
-    pthread_mutex_unlock(&g_dm.lock);
-
-    struct timespec now;
-    platform_time_monotonic_timespec(&now);
-    int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-    next_at_ms = now_ms + (int64_t)poll_seconds * 1000;
+    int64_t now_ms = 0;
+    int64_t last_at_ms = -1;
+    int64_t next_at_ms = 0;
+    if (dm_monotonic_ms(&now_ms)) {
+        pthread_mutex_lock(&g_dm.lock);
+        next_at_ms = dm_next_poll_ms(now_ms, g_dm.poll_seconds);
+        pthread_mutex_unlock(&g_dm.lock);
+        last_at_ms = now_ms;
+    }
 
     while (true) {
         pthread_mutex_lock(&g_dm.lock);
@@ -268,25 +300,47 @@ static void *dm_thread_fn(void *arg)
         atomic_fetch_add(&g_dm.loop_ticks, 1);
         dm_supervisor_heartbeat();
 
-        platform_time_monotonic_timespec(&now);
-        now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-        if (now_ms >= next_at_ms) {
-            pthread_mutex_lock(&g_dm.lock);
-            dm_run_one_locked();
-            poll_seconds = g_dm.poll_seconds;
-            pthread_mutex_unlock(&g_dm.lock);
-            next_at_ms = now_ms + (int64_t)poll_seconds * 1000;
+        if (dm_monotonic_ms(&now_ms)) {
+            if ((last_at_ms >= 0 && now_ms < last_at_ms) ||
+                now_ms >= next_at_ms) {
+                pthread_mutex_lock(&g_dm.lock);
+                dm_run_one_locked();
+                next_at_ms = dm_next_poll_ms(now_ms, g_dm.poll_seconds);
+                pthread_mutex_unlock(&g_dm.lock);
+            }
+            last_at_ms = now_ms;
         }
         platform_sleep_ms(100);
     }
-
-    pthread_mutex_lock(&g_dm.lock);
-    g_dm.thread_running = false;
-    pthread_mutex_unlock(&g_dm.lock);
     return NULL;
 }
 
 /* ── Lifecycle ──────────────────────────────────────────────── */
+
+static struct zcl_result dm_validate_config(
+    const struct disk_monitor_config *cfg, size_t *datadir_len)
+{
+    if (!cfg || !cfg->datadir)
+        return ZCL_ERR(-1, "start called with null config or datadir");
+    *datadir_len = dm_datadir_length(cfg->datadir);
+    if (*datadir_len == 0)
+        return ZCL_ERR(-1, "start called with empty datadir");
+    if (*datadir_len >= DISK_MONITOR_DATADIR_CAP)
+        return ZCL_ERR(-7, "datadir exceeds %u bytes",
+                       (unsigned)(DISK_MONITOR_DATADIR_CAP - 1));
+    if (cfg->warn_free_bytes < 0 || cfg->refuse_free_bytes < 0)
+        return ZCL_ERR(-8, "free-space thresholds cannot be negative");
+    if (cfg->poll_seconds < 0)
+        return ZCL_ERR(-9, "poll interval cannot be negative");
+
+    int64_t warn = cfg->warn_free_bytes > 0
+        ? cfg->warn_free_bytes : DISK_MONITOR_DEFAULT_WARN_BYTES;
+    int64_t refuse = cfg->refuse_free_bytes > 0
+        ? cfg->refuse_free_bytes : DISK_MONITOR_DEFAULT_REFUSE_BYTES;
+    if (warn < refuse)
+        return ZCL_ERR(-10, "warn threshold is below refuse threshold");
+    return ZCL_OK;
+}
 
 struct zcl_result disk_monitor_start(const struct disk_monitor_config *cfg)
 {
@@ -297,87 +351,130 @@ struct zcl_result disk_monitor_start(const struct disk_monitor_config *cfg)
      * any of the validation below. db_txn_begin's probe call is a no-op
      * until this registration runs, matching the pre-seam behavior of a
      * direct disk_monitor_is_critical() call. */
-    db_txn_set_disk_critical_probe(disk_monitor_is_critical);
-
-    if (!cfg || !cfg->datadir)
-        return ZCL_ERR(-1, "start called with null config or datadir");
-
     pthread_mutex_lock(&g_dm.lock);
-    if (g_dm.thread_running) {
-        pthread_mutex_unlock(&g_dm.lock);
-        return ZCL_ERR(-2, "start called but monitor thread already running");
-    }
+    db_txn_set_disk_critical_probe(disk_monitor_is_critical);
+    pthread_mutex_unlock(&g_dm.lock);
 
-    g_dm.cfg = *cfg;
-    g_dm.warn_free_bytes =
-        cfg->warn_free_bytes   > 0 ? cfg->warn_free_bytes
-                                   : DISK_MONITOR_DEFAULT_WARN_BYTES;
-    g_dm.refuse_free_bytes =
-        cfg->refuse_free_bytes > 0 ? cfg->refuse_free_bytes
-                                   : DISK_MONITOR_DEFAULT_REFUSE_BYTES;
-    g_dm.poll_seconds =
-        cfg->poll_seconds      > 0 ? cfg->poll_seconds
-                                   : DISK_MONITOR_DEFAULT_POLL_SECONDS;
+    size_t datadir_len = 0;
+    struct zcl_result valid = dm_validate_config(cfg, &datadir_len);
+    if (!valid.ok) return valid;
+
+    int64_t warn = cfg->warn_free_bytes > 0
+        ? cfg->warn_free_bytes : DISK_MONITOR_DEFAULT_WARN_BYTES;
+    int64_t refuse = cfg->refuse_free_bytes > 0
+        ? cfg->refuse_free_bytes : DISK_MONITOR_DEFAULT_REFUSE_BYTES;
+    int poll_seconds = cfg->poll_seconds > 0
+        ? cfg->poll_seconds : DISK_MONITOR_DEFAULT_POLL_SECONDS;
 
     /* Reject datadir we can't even stat — no point starting a
      * thread that will just emit -1 forever. */
-    if (disk_monitor_free_bytes(cfg->datadir) < 0) {
-        pthread_mutex_unlock(&g_dm.lock);
+    if (disk_monitor_free_bytes(cfg->datadir) < 0)
         return ZCL_ERR(-3, "cannot stat datadir %s", cfg->datadir);
+
+    pthread_mutex_lock(&g_dm.lock);
+    if (g_dm.thread_joinable || g_dm.starting || g_dm.stopping) {
+        pthread_mutex_unlock(&g_dm.lock);
+        return ZCL_ERR(-2, "start called but monitor thread already running");
     }
+    g_dm.starting = true;
+
+    g_dm.cfg = *cfg;
+    memcpy(g_dm.datadir, cfg->datadir, datadir_len + 1);
+    g_dm.cfg.datadir = g_dm.datadir;
+    g_dm.warn_free_bytes = warn;
+    g_dm.refuse_free_bytes = refuse;
+    g_dm.poll_seconds = poll_seconds;
 
     /* Synchronous first poll so callers know the level before
      * this function returns (and so tests don't race the thread). */
     dm_run_one_locked();
 
     g_dm.stop_requested = false;
-    g_dm.thread_running = true;
     int rc = thread_registry_spawn("zcl_disk_monitor", dm_thread_fn, NULL,
-                                       &g_dm.thread);
+                                   &g_dm.thread);
     if (rc != 0) {
-        g_dm.thread_running = false;
+        g_dm.starting = false;
+        pthread_cond_broadcast(&g_dm.lifecycle_cond);
         pthread_mutex_unlock(&g_dm.lock);
         return ZCL_ERR(-4, "thread_registry_spawn failed (%d)", rc);
     }
-    pthread_mutex_unlock(&g_dm.lock);
+    g_dm.thread_joinable = true;
 
     struct zcl_result sup_r = dm_register_supervisor();
     if (!sup_r.ok) {
-        disk_monitor_stop();
+        g_dm.stop_requested = true;
+        g_dm.stopping = true;
+        pthread_t th = g_dm.thread;
+        pthread_mutex_unlock(&g_dm.lock);
+        int join_rc = pthread_join(th, NULL);
+        pthread_mutex_lock(&g_dm.lock);
+        if (join_rc == 0) {
+            g_dm.thread_joinable = false;
+            g_dm.stop_requested = false;
+        } else {
+            LOG_ERROR("disk_monitor", "pthread_join failed (%d)", join_rc);
+        }
+        g_dm.stopping = false;
+        g_dm.starting = false;
+        pthread_cond_broadcast(&g_dm.lifecycle_cond);
+        pthread_mutex_unlock(&g_dm.lock);
         return sup_r;
     }
+    g_dm.thread_running = true;
+    g_dm.starting = false;
+    pthread_cond_broadcast(&g_dm.lifecycle_cond);
+    pthread_mutex_unlock(&g_dm.lock);
     return ZCL_OK;
 }
 
 void disk_monitor_stop(void)
 {
-    pthread_t th;
-    bool joinable = false;
+    pthread_mutex_lock(&g_dm.lock);
+    while (g_dm.starting)
+        pthread_cond_wait(&g_dm.lifecycle_cond, &g_dm.lock);
+    if (g_dm.stopping) {
+        while (g_dm.stopping)
+            pthread_cond_wait(&g_dm.lifecycle_cond, &g_dm.lock);
+        pthread_mutex_unlock(&g_dm.lock);
+        return;
+    }
+    if (!g_dm.thread_joinable) {
+        pthread_mutex_unlock(&g_dm.lock);
+        return;
+    }
 
+    g_dm.stop_requested = true;
+    g_dm.stopping = true;
+    pthread_t th = g_dm.thread;
     supervisor_child_id id = atomic_load(&g_dm.supervisor_id);
     if (id != SUPERVISOR_INVALID_ID)
         supervisor_set_deadline(id, 0);
-
-    pthread_mutex_lock(&g_dm.lock);
-    if (g_dm.thread_running) {
-        g_dm.stop_requested = true;
-        th = g_dm.thread;
-        joinable = true;
-    }
     pthread_mutex_unlock(&g_dm.lock);
 
-    if (joinable) {
-        pthread_join(th, NULL);
-        pthread_mutex_lock(&g_dm.lock);
+    int join_rc = pthread_join(th, NULL);
+    if (join_rc != 0)
+        LOG_ERROR("disk_monitor", "pthread_join failed (%d)", join_rc);
+
+    pthread_mutex_lock(&g_dm.lock);
+    if (join_rc == 0) {
         g_dm.thread_running = false;
+        g_dm.thread_joinable = false;
         g_dm.stop_requested = false;
-        pthread_mutex_unlock(&g_dm.lock);
     }
 #ifdef ZCL_TESTING
-    id = atomic_exchange(&g_dm.supervisor_id, SUPERVISOR_INVALID_ID);
+    if (join_rc == 0)
+        id = atomic_exchange(&g_dm.supervisor_id, SUPERVISOR_INVALID_ID);
+    else
+        id = SUPERVISOR_INVALID_ID;
+#else
+    id = SUPERVISOR_INVALID_ID;
+#endif
+    g_dm.stopping = false;
+    pthread_cond_broadcast(&g_dm.lifecycle_cond);
+    pthread_mutex_unlock(&g_dm.lock);
+
     if (id != SUPERVISOR_INVALID_ID)
         supervisor_unregister(id);
-#endif
 }
 
 /* ── Status / queries ───────────────────────────────────────── */
@@ -393,8 +490,10 @@ void disk_monitor_status_snapshot(struct disk_monitor_status *out)
     out->last_poll_unix   = g_dm.last_poll_unix;
     out->warn_free_bytes  = g_dm.warn_free_bytes;
     out->refuse_free_bytes = g_dm.refuse_free_bytes;
-    snprintf(out->datadir, sizeof(out->datadir), "%s",
-             g_dm.cfg.datadir ? g_dm.cfg.datadir : "");
+    int written = snprintf(out->datadir, sizeof(out->datadir), "%s",
+                           g_dm.cfg.datadir ? g_dm.cfg.datadir : "");
+    if (written < 0 || (size_t)written >= sizeof(out->datadir))
+        out->datadir[0] = '\0';
     pthread_mutex_unlock(&g_dm.lock);
 }
 
@@ -437,13 +536,20 @@ bool disk_monitor_dump_state_json(struct json_value *out, const char *key)
     {
         bool ok = st.level == DISK_MONITOR_OK;
         char reason_buf[192] = "";
-        if (!ok)
-            snprintf(reason_buf, sizeof(reason_buf),
-                     "level=%s last_free_bytes=%lld warn_free_bytes=%lld "
-                     "refuse_free_bytes=%lld",
-                     dm_level_name(st.level), (long long)st.last_free_bytes,
-                     (long long)st.warn_free_bytes,
-                     (long long)st.refuse_free_bytes);
+        if (!ok) {
+            int written = snprintf(
+                reason_buf, sizeof(reason_buf),
+                "level=%s last_free_bytes=%lld warn_free_bytes=%lld "
+                "refuse_free_bytes=%lld",
+                dm_level_name(st.level), (long long)st.last_free_bytes,
+                (long long)st.warn_free_bytes,
+                (long long)st.refuse_free_bytes);
+            if (written < 0 || (size_t)written >= sizeof(reason_buf)) {
+                static const char fallback[] =
+                    "disk monitor status formatting failed";
+                memcpy(reason_buf, fallback, sizeof(fallback));
+            }
+        }
         diag_push_health(out, ok, reason_buf);
     }
     return true;
