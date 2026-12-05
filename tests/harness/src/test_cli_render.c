@@ -2358,6 +2358,102 @@ static int test_app_share_receive_render(void)
     return failures;
 }
 
+static int test_zcode_bundle_render(void)
+{
+    int failures = 0;
+    static const struct {
+        const char *leaf, *data, *mode, *portable, *detail, *extra;
+    } cases[] = {
+        {"sign", "{\"stage\":\"plan\",\"name\":\"orbit\","
+         "\"plan_id\":\"abc123\","
+         "\"output\":\"/out/orbit.z23share\",\"publisher_fingerprint\":\"abc123\","
+         "\"build_mode\":\"recipe\",\"cross_device_portable\":true}",
+         "recipe", "yes", "plan          share file not written", "plan ID       abc123"},
+        {"sign", "{\"stage\":\"commit\",\"name\":\"orbit\","
+         "\"share_file\":\"/out/orbit.z23share\",\"bytes\":1024,"
+         "\"package_root\":\"" CR_PLAN_ID "\",\"publisher_fingerprint\":\"abc123\","
+         "\"build_mode\":\"makefile\",\"cross_device_portable\":false}",
+         "makefile", "no", "source bytes  1024", "/out/orbit.z23share"},
+        {"sign", "{\"stage\":\"commit\",\"name\":\"orbit\","
+         "\"share_file\":\"/out/orbit.z23share\",\"bytes\":0,"
+         "\"publisher_fingerprint\":\"abc123\","
+         "\"build_mode\":\"none\",\"cross_device_portable\":false}",
+         "none", "no", "source bytes  0", "/out/orbit.z23share"},
+        {"verify", "{\"stage\":\"verify\",\"name\":\"orbit\",\"verified\":true,"
+         "\"publisher_fingerprint\":\"abc123\",\"package_root\":\"" CR_PLAN_ID "\","
+         "\"release_id\":\"release123\",\"parent_release_root\":\"parent123\","
+         "\"files\":17,\"build_mode\":\"recipe\",\"cross_device_portable\":true}",
+         "recipe", "yes", "signature     verified", "parent root   parent123"},
+        {"verify", "{\"stage\":\"verify\",\"name\":\"orbit\",\"verified\":true,"
+         "\"publisher_fingerprint\":\"abc123\",\"package_root\":\"" CR_PLAN_ID "\","
+         "\"files\":0,\"build_mode\":\"none\",\"cross_device_portable\":false}",
+         "none", "no", "signature     verified", "files         0"},
+        {"receive", "{\"stage\":\"plan\",\"name\":\"orbit\","
+         "\"publisher_fingerprint\":\"abc123\","
+         "\"plan_id\":\"abc123\",\"next\":\"check publisher abc123 and root root123 "
+         "with the sender, then: z23 zcode package bundle receive "
+         "--input='{\\\"file\\\":\\\"/in/orbit.z23share\\\","
+         "\\\"destination\\\":\\\"/out/orbit\\\",\\\"plan_id\\\":\\\"abc123\\\","
+         "\\\"trust_publisher\\\":\\\"abc123\\\",\\\"trust_root\\\":\\\"root123\\\","
+         "\\\"confirm\\\":true}'\","
+         "\"build_mode\":\"recipe\",\"cross_device_portable\":true}",
+         "recipe", "yes", "plan          nothing written yet", "/out/orbit"},
+        {"receive", "{\"stage\":\"commit\",\"name\":\"orbit\","
+         "\"publisher_fingerprint\":\"abc123\",\"destination\":\"/out/orbit\","
+         "\"trust_record\":\"/trust/abc123\","
+         "\"build_mode\":\"makefile\",\"cross_device_portable\":false}",
+         "makefile", "no", "trust record  /trust/abc123", "destination   /out/orbit"},
+    };
+    TEST("bundle replies render plan, commit and verification at 80 and 40 columns") {
+        char command[64], expected[64], out[4096];
+        const int widths[] = {80, 40};
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            for (size_t w = 0; w < sizeof(widths) / sizeof(widths[0]); w++) {
+                (void)snprintf(command, sizeof(command), "zcode.package.bundle.%s",
+                               cases[i].leaf);
+                size_t n = cr_app_render_w(widths[w], command, cases[i].data,
+                                           out, sizeof(out));
+                ASSERT(n > 0u && n == strlen(out));
+                (void)snprintf(expected, sizeof(expected), "zcode bundle %s\n",
+                               cases[i].leaf);
+                ASSERT(strncmp(out, expected, strlen(expected)) == 0);
+                ASSERT(strstr(out, "name          orbit\n") != NULL);
+                ASSERT(strstr(out, "signer        abc123\n") != NULL);
+                (void)snprintf(expected, sizeof(expected), "build mode    %s\n",
+                               cases[i].mode);
+                ASSERT(strstr(out, expected) != NULL);
+                (void)snprintf(expected, sizeof(expected), "portable      %s\n",
+                               cases[i].portable);
+                ASSERT(strstr(out, expected) != NULL);
+                ASSERT(strstr(out, cases[i].detail) != NULL);
+                ASSERT(strstr(out, cases[i].extra) != NULL);
+                ASSERT(cr_ascii_lines_within(out, (size_t)widths[w]));
+            }
+        }
+        PASS();
+    }
+    TEST("bundle rows wrap long values and replace non-printable bytes") {
+        char out[4096];
+        const char *data = "{\"stage\":\"commit\",\"name\":\"orbit\","
+                           "\"destination\":\"abcdefghijklmnopqrstuvwx"
+                           "\\u00e9\\n/end\","
+                           "\"publisher_fingerprint\":\"" CR_PLAN_ID "\"}";
+        size_t n = cr_app_render_w(40, "zcode.package.bundle.receive", data,
+                                   out, sizeof(out));
+        ASSERT(n > 0u && cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "destination   abcdefghijklmnopqrstuvwx\n"
+                           "                ??" "?/end\n") != NULL);
+        ASSERT(strstr(out, &CR_PLAN_ID[48]) != NULL);
+        n = cr_app_render_w(80, "zcode.package.bundle.receive", data,
+                            out, sizeof(out));
+        ASSERT(n > 0u && cr_ascii_lines_within(out, 80));
+        ASSERT(strstr(out, "abcdefghijklmnopqrstuvwx??" "?/end\n") != NULL);
+        ASSERT(strstr(out, CR_PLAN_ID) != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* Collapse one rendered table line to single-spaced cells, starting at
  * first_cell inside the line and stopping at its newline, so a header
  * or a row can be compared to its cells in exact column order. */
@@ -3194,6 +3290,7 @@ int test_cli_render(void)
     failures += test_lab_run_render();
     failures += test_app_menu_render();
     failures += test_app_share_receive_render();
+    failures += test_zcode_bundle_render();
 
     const char *stale = NULL;
     if (!cr_bin_fresh(&stale)) {

@@ -2262,18 +2262,145 @@ static const char *app_yes_no(const struct json_value *v)
     return json_get_bool(v) ? "yes" : "no";
 }
 
-/* Build form, whether another device can build it, and the note.
+/* Wrap identifiers and paths without dropping bytes at column boundaries.
+ * Replace non-printable bytes before they reach the terminal. */
+static void emit_ascii_row(struct buf *b, const struct zcl_cli_render_env *e,
+                           size_t kw, const char *key, const char *value)
+{
+    char line[512];
+    size_t width = (size_t)e->width;
+    size_t room = width > kw + 4 ? width - kw - 4 : 1;
+    if (room >= sizeof(line))
+        room = sizeof(line) - 1;
+    for (size_t len = strlen(value); len > 0; key = "") {
+        size_t take = len > room ? room : len;
+        for (size_t i = 0; i < take; i++) {
+            unsigned char c = (unsigned char)value[i];
+            line[i] = c >= 0x20 && c <= 0x7e ? (char)c : '?';
+        }
+        line[take] = '\0';
+        emit_kv(b, e, kw, key, line);
+        value += take;
+        len -= take;
+    }
+}
+
+/* Build form and whether another device can build it.
  * A missing or empty field leaves its line out. */
+static void build_portability_rows(struct buf *b,
+                                   const struct zcl_cli_render_env *e,
+                                   size_t kw, const struct json_value *data)
+{
+    const struct json_value *portable =
+        json_get(data, "cross_device_portable");
+    emit_ascii_row(b, e, kw, "build mode",
+                   lab_str(json_get(data, "build_mode")));
+    if (portable && portable->type == JSON_BOOL)
+        emit_kv(b, e, kw, "portable", app_yes_no(portable));
+}
+
+static void bundle_field(struct buf *b, const struct zcl_cli_render_env *e,
+                         const struct json_value *data, const char *label,
+                         const char *field)
+{
+    emit_ascii_row(b, e, 12, label, lab_str(json_get(data, field)));
+}
+
+static void bundle_count(struct buf *b, const struct zcl_cli_render_env *e,
+                         const struct json_value *data, const char *label,
+                         const char *field)
+{
+    const struct json_value *n = json_get(data, field);
+    if (!n || n->type != JSON_INT)
+        return;
+    char value[32];
+    (void)snprintf(value, sizeof(value), "%lld", (long long)json_get_int(n));
+    emit_ascii_row(b, e, 12, label, value);
+}
+
+static void bundle_header(struct buf *b, const struct zcl_cli_render_env *e,
+                          const struct json_value *data, const char *title)
+{
+    buf_puts(b, title);
+    buf_puts(b, "\n\n");
+    bundle_field(b, e, data, "name", "name");
+    bundle_field(b, e, data, "signer", "publisher_fingerprint");
+}
+
+static bool bundle_is_plan(const struct json_value *data)
+{
+    return strcmp(lab_str(json_get(data, "stage")), "plan") == 0;
+}
+
+static void bundle_plan(struct buf *b, const struct zcl_cli_render_env *e,
+                        const struct json_value *data, const char *status)
+{
+    emit_kv(b, e, 12, "plan", status);
+    bundle_field(b, e, data, "plan ID", "plan_id");
+}
+
+static void render_bundle_sign(struct buf *b, const struct zcl_cli_render_env *e,
+                               const struct json_value *root)
+{
+    struct zcl_cli_render_env plain = *e;
+    plain.ansi = false;
+    const struct json_value *data = json_get(root, "data");
+    bool plan = bundle_is_plan(data);
+    bundle_header(b, &plain, data, "zcode bundle sign");
+    if (plan)
+        bundle_plan(b, &plain, data, "share file not written");
+    bundle_field(b, &plain, data, "file", plan ? "output" : "share_file");
+    bundle_field(b, &plain, data, "package root", "package_root");
+    bundle_count(b, &plain, data, "source bytes", "bytes");
+    build_portability_rows(b, &plain, 12, data);
+    bundle_field(b, &plain, data, "next", "next");
+}
+
+static void render_bundle_verify(struct buf *b, const struct zcl_cli_render_env *e,
+                                 const struct json_value *root)
+{
+    struct zcl_cli_render_env plain = *e;
+    plain.ansi = false;
+    const struct json_value *data = json_get(root, "data");
+    const struct json_value *verified = json_get(data, "verified");
+    bundle_header(b, &plain, data, "zcode bundle verify");
+    if (verified && verified->type == JSON_BOOL)
+        emit_kv(b, &plain, 12, "signature",
+                json_get_bool(verified) ? "verified" : "invalid");
+    bundle_field(b, &plain, data, "package root", "package_root");
+    bundle_field(b, &plain, data, "release ID", "release_id");
+    bundle_field(b, &plain, data, "parent root", "parent_release_root");
+    bundle_count(b, &plain, data, "files", "files");
+    build_portability_rows(b, &plain, 12, data);
+    bundle_field(b, &plain, data, "next", "next");
+}
+
+static void render_bundle_receive(struct buf *b, const struct zcl_cli_render_env *e,
+                                  const struct json_value *root)
+{
+    struct zcl_cli_render_env plain = *e;
+    plain.ansi = false;
+    const struct json_value *data = json_get(root, "data");
+    bool plan = bundle_is_plan(data);
+    bundle_header(b, &plain, data, "zcode bundle receive");
+    if (plan) {
+        bundle_plan(b, &plain, data, "nothing written yet");
+        emit_kv_wrap(b, &plain, 12, "trust", "check signer and package root");
+    }
+    /* The preview includes its destination in the confirmation text. */
+    bundle_field(b, &plain, data, "destination", "destination");
+    bundle_field(b, &plain, data, "package root", "package_root");
+    bundle_field(b, &plain, data, "trust record", "trust_record");
+    build_portability_rows(b, &plain, 12, data);
+    bundle_field(b, &plain, data, "next", "next");
+}
+
 static void app_portability_rows(struct buf *b,
                                  const struct zcl_cli_render_env *e,
                                  size_t kw, const struct json_value *data)
 {
-    const struct json_value *portable =
-        json_get(data, "cross_device_portable");
+    build_portability_rows(b, e, kw, data);
     const char *note = lab_str(json_get(data, "cross_device_note"));
-    app_kv_field(b, e, kw, "build mode", data, "build_mode");
-    if (portable && portable->type == JSON_BOOL)
-        emit_kv(b, e, kw, "portable", app_yes_no(portable));
     if (note[0])
         emit_kv_wrap(b, e, kw, "note", note);
 }
@@ -2586,6 +2713,9 @@ static const struct {
     { "zcode.node.join", render_zcode_join },
     { "join", render_zcode_join },
     { "zcode.package.offered", render_zcode_offered },
+    { "zcode.package.bundle.sign", render_bundle_sign },
+    { "zcode.package.bundle.verify", render_bundle_verify },
+    { "zcode.package.bundle.receive", render_bundle_receive },
     { "zcode.guide", render_zcode_guide },
     { "yardsale.guide", render_yardsale_guide },
     { "core.network.peers.list", render_peer_list },
