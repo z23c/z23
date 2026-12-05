@@ -3040,45 +3040,49 @@ static int test_pcn_vitals_read_cpu(void)
 static int test_pcn_doctor_ok(void)
 {
     int failures = 0;
-    TEST("PCN doctor renders an ok verdict and a GPU pcn_compute row") {
+    TEST("PCN doctor renders live nested and legacy flat compute at 80 and 40") {
         const char *doc =
             "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
             "\"ok\":true,\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":{"
             "\"schema\":\"zcl.fleet_doctor.v1\",\"state\":\"ok\",\"next\":\"\","
-            "\"checks\":["
+            "\"connected_peers\":4,\"hybrid_peers\":3,\"machines_total\":2,"
+            "\"pairings_total\":1,\"wiki_pages\":7,\"pcn_compute\":{"
+            "\"arch\":\"x86_64\",\"gpu_available\":true,\"gpu_count\":2,"
+            "\"gpu_vram_mb\":24576},\"checks\":["
             "{\"name\":\"node\",\"state\":\"ok\","
             "\"detail\":\"A node is running and answered.\",\"next\":\"\"},"
-            "{\"name\":\"pcn_compute\",\"state\":\"ok\","
-            "\"detail\":\"gpu=nvidia (1x, 24576 MiB); route_policy_default=onion_only\","
-            "\"next\":\"z23 fleet vitals read\",\"informational\":true}],"
-            "\"pcn_compute\":{\"arch\":\"x86_64\",\"gpu_available\":true,"
-            "\"gpu_count\":1,\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576,"
-            "\"route_policy_default\":\"onion_only\"}}}";
-        struct zcl_cli_render_env e = cr_env(100, false);
-        char out[4096];
-        char cells[256];
-        size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
-                                      out, sizeof(out));
-        ASSERT(n > 0);
-        ASSERT(n == strlen(out));
-        ASSERT(strstr(out, "Z23 Personal Compute Network doctor") != NULL);
-        ASSERT(strstr(out, "verdict: ok\n") != NULL);
-        ASSERT(strstr(out, "compute: x86_64  nvidia 24576M  route onion_only\n") != NULL);
-        cr_collapse_cells(cells, sizeof(cells), strstr(out, "CHECK"));
-        ASSERT(strcmp(cells, "CHECK STATE DETAIL") == 0);
-        cr_collapse_cells(cells, sizeof(cells), strstr(out, "pcn_compute"));
-        ASSERT(strcmp(cells,
-                      "pcn_compute ok gpu=nvidia (1x, 24576 MiB); "
-                      "route_policy_default=onion_only") == 0);
-        ASSERT(strstr(out, "next:\n") != NULL);
-        ASSERT(strstr(out, "  pcn_compute: z23 fleet vitals read\n") != NULL);
-        ASSERT(cr_pure_ascii(out));
-        ASSERT(cr_ascii_lines_within(out, 100));
-        e = cr_env(40, false);
-        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
-                                  out, sizeof(out)) > 0);
-        ASSERT(cr_pure_ascii(out));
-        ASSERT(cr_ascii_lines_within(out, 40));
+            "{\"name\":\"mail\",\"state\":\"unknown\","
+            "\"detail\":\"Agent mail is optional and informational.\","
+            "\"next\":\"\",\"informational\":true}]}}";
+        const char *flat =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":{"
+            "\"state\":\"ok\",\"next\":\"\",\"local_arch\":\"aarch64\","
+            "\"local_gpu_available\":false,\"checks\":[]}}";
+        const int widths[] = {80, 40};
+        char out[8192];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            struct zcl_cli_render_env e = cr_env(widths[i], false);
+            size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                          out, sizeof(out));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT(strstr(out, "fleet doctor\nstate: ok\n") != NULL);
+            ASSERT(strstr(out, "peers: 4 (3 hybrid)") != NULL);
+            ASSERT(strstr(out, "machines: 2") != NULL);
+            ASSERT(strstr(out, "pairings: 1") != NULL);
+            ASSERT(strstr(out, "wiki: 7") != NULL);
+            ASSERT(strstr(out, "compute: x86_64  gpu 2x 24576 MiB\n") != NULL);
+            ASSERT(strstr(out, "  node  ok\n") != NULL);
+            ASSERT(strstr(out, "A node is running and answered.") != NULL);
+            ASSERT(strstr(out, "  mail  unknown [info]\n") != NULL);
+            ASSERT(strstr(out, "Agent mail is optional and") != NULL);
+            ASSERT(strstr(out, "next:\n") == NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
+            ASSERT(zcl_cli_render_doc(flat, strlen(flat), "fleet.doctor", &e,
+                                      out, sizeof(out)) > 0);
+            ASSERT(strstr(out, "compute: aarch64  gpu unavailable\n") != NULL);
+        }
         PASS();
     } _test_next:;
     return failures;
@@ -3087,43 +3091,70 @@ static int test_pcn_doctor_ok(void)
 static int test_pcn_doctor_warn(void)
 {
     int failures = 0;
-    TEST("PCN doctor renders warn and fail rows with next hints in pure ASCII") {
+    TEST("PCN doctor wraps blocked details and warnings in pure ASCII") {
         const char *doc =
             "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
             "\"ok\":true,\"data_schema\":\"zcl.fleet_doctor.v1\",\"data\":{"
-            "\"schema\":\"zcl.fleet_doctor.v1\",\"state\":\"fail\","
-            "\"next\":\"z23 core status\",\"checks\":["
-            "{\"name\":\"node\",\"state\":\"fail\","
-            "\"detail\":\"No node \\u20ac\\u001b answered.\","
-            "\"next\":\"z23 core status\"},"
-            "{\"name\":\"pcn_compute\",\"state\":\"warn\","
-            "\"detail\":\"gpu=unknown; route_policy_default=onion_only\","
-            "\"next\":\"z23 fleet vitals read\"}],"
-            "\"pcn_compute\":{\"arch\":null,\"gpu_available\":false,\"gpu_count\":0,"
-            "\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null,"
-            "\"route_policy_default\":\"onion_only\"}}}";
-        struct zcl_cli_render_env e = cr_env(100, false);
+            "\"schema\":\"zcl.fleet_doctor.v1\",\"state\":\"blocked\","
+            "\"next\":\"z23 core status\",\"connected_peers\":0,"
+            "\"hybrid_peers\":0,\"machines_total\":0,\"pairings_total\":0,"
+            "\"wiki_pages\":0,\"checks\":[{\"name\":\"node\","
+            "\"state\":\"blocked\",\"detail\":\"No node \\u20ac\\u001b answered; "
+            "retry after checking the RPC endpoint and waiting for the local "
+            "service to become ready ENDDETAIL.\",\"next\":\"z23 core status\","
+            "\"warning\":\"The selected endpoint did not respond before the "
+            "deadline; inspect its status before retrying ENDWARN.\"},"
+            "{\"name\":\"rpc\",\"state\":\"fail\",\"detail\":\"RPC failed.\","
+            "\"next\":\"z23 core status\"}]}}";
+        const int widths[] = {80, 40};
+        char out[8192];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            struct zcl_cli_render_env e = cr_env(widths[i], false);
+            size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                          out, sizeof(out));
+            ASSERT(n > 0 && n == strlen(out));
+            ASSERT(strstr(out, "state: blocked\n") != NULL);
+            ASSERT(strstr(out, "next: z23 core status\n") != NULL);
+            ASSERT(strstr(out, "  node  blocked\n") != NULL);
+            ASSERT(strstr(out, "  rpc  fail\n") != NULL);
+            ASSERT(strstr(out, "No node ???? answered;") != NULL);
+            ASSERT(strstr(out, "ENDDETAIL.") != NULL);
+            ASSERT(strstr(out, "warning: The selected endpoint") != NULL);
+            ASSERT(strstr(out, "ENDWARN.") != NULL);
+            ASSERT(strstr(out, "  node: z23 core status\n") == NULL);
+            ASSERT(strstr(out, "\nnext:\n") == NULL);
+            ASSERT(cr_pure_ascii(out));
+            ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_doctor_legacy(void)
+{
+    int failures = 0;
+    TEST("PCN doctor legacy payload omits local compute at 80 and 40") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.doctor\","
+            "\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_doctor.v1\","
+            "\"state\":\"degraded\",\"next\":\"\",\"connected_peers\":1,"
+            "\"hybrid_peers\":0,\"machines_total\":1,\"pairings_total\":0,"
+            "\"wiki_pages\":0,\"checks\":[{\"name\":\"pairing\","
+            "\"state\":\"missing\",\"detail\":\"No machine is paired.\","
+            "\"next\":\"\"}]}}";
+        const int widths[] = {80, 40};
         char out[4096];
-        size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
-                                      out, sizeof(out));
-        ASSERT(n > 0);
-        ASSERT(n == strlen(out));
-        ASSERT(strstr(out, "verdict: fail\n") != NULL);
-        ASSERT(strstr(out, "compute: -  route onion_only\n") != NULL);
-        ASSERT(strstr(out, "No node ???? answered.") != NULL);
-        ASSERT(strstr(out, "pcn_compute") != NULL);
-        ASSERT(strstr(out, "warn") != NULL);
-        ASSERT(strstr(out, "next:\n") != NULL);
-        ASSERT(strstr(out, "  z23 core status\n") != NULL);
-        ASSERT(strstr(out, "  node: z23 core status\n") != NULL);
-        ASSERT(strstr(out, "  pcn_compute: z23 fleet vitals read\n") != NULL);
-        ASSERT(cr_pure_ascii(out));
-        ASSERT(cr_ascii_lines_within(out, 100));
-        e = cr_env(40, false);
-        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
-                                  out, sizeof(out)) > 0);
-        ASSERT(cr_pure_ascii(out));
-        ASSERT(cr_ascii_lines_within(out, 40));
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            struct zcl_cli_render_env e = cr_env(widths[i], false);
+            ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.doctor", &e,
+                                      out, sizeof(out)) > 0);
+            ASSERT(strstr(out, "state: degraded\n") != NULL);
+            ASSERT(strstr(out, "No machine is paired.") != NULL);
+            ASSERT(strstr(out, "compute:") == NULL);
+            ASSERT(strstr(out, "next:\n") == NULL);
+            ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
+        }
         PASS();
     } _test_next:;
     return failures;
@@ -3191,10 +3222,11 @@ static int test_pcn_doctor_delegate_wrap(void)
             ASSERT(n == strlen(out));
             ASSERT(cr_pure_ascii(out));
             ASSERT(cr_ascii_lines_within(out, (size_t)widths[i]));
-            ASSERT(strstr(out, "z23 zcode network delegate") != NULL);
             ASSERT(strstr(out, "seed_file") != NULL);
             cr_collapse_ws(flat, sizeof(flat), out);
-            ASSERT(cr_count_substr(flat, hint) == 2);
+            ASSERT(strstr(flat, "z23 zcode network delegate") != NULL);
+            ASSERT(cr_count_substr(flat, hint) == 1);
+            ASSERT(strstr(out, "\nnext:\n") == NULL);
         }
         PASS();
     } _test_next:;
@@ -3228,7 +3260,7 @@ static int test_pcn_read_doctor_refuse(void)
                                   "fleet.vitals.read", &e, out, sizeof(out)) == 0);
         ASSERT(zcl_cli_render_doc(by_verdict, strlen(by_verdict), "fleet.doctor",
                                   &e, out, sizeof(out)) > 0);
-        ASSERT(strstr(out, "verdict: degraded\n") != NULL);
+        ASSERT(strstr(out, "state: degraded\n") != NULL);
         ASSERT(cr_pure_ascii(out));
         e.human = false;
         ASSERT(zcl_cli_render_doc(by_verdict, strlen(by_verdict), "fleet.doctor",
@@ -3255,6 +3287,7 @@ int test_cli_render(void)
     failures += test_pcn_vitals_read_cpu();
     failures += test_pcn_doctor_ok();
     failures += test_pcn_doctor_warn();
+    failures += test_pcn_doctor_legacy();
     failures += test_pcn_doctor_delegate_wrap();
     failures += test_pcn_read_doctor_refuse();
     failures += test_next_input_cleanup(

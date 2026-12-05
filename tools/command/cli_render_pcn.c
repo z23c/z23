@@ -627,46 +627,52 @@ static const char *pcn_first_text(const struct json_value *obj, const char *a,
     return (v && v[0]) ? v : NULL;
 }
 
-static void pcn_doctor_row(char cells[][PCN_CELL_CAP],
-                           const struct json_value *row)
+static bool pcn_doctor_gpu_fields(char *out, size_t cap,
+                                  const struct json_value *data,
+                                  const char *available_key,
+                                  const char *count_key, const char *vram_key)
 {
-    pcn_text_cell(cells[0], PCN_CELL_CAP, pcn_str(row, "name"));
-    pcn_text_cell(cells[1], PCN_CELL_CAP, pcn_str(row, "state"));
-    pcn_text_cell(cells[2], PCN_CELL_CAP, pcn_str(row, "detail"));
-}
-
-static size_t pcn_doctor_fill(
-    char cells[PCN_ROWS_MAX][PCN_VITALS_COLS][PCN_CELL_CAP],
-    const struct json_value *checks, size_t shown)
-{
-    size_t n = 0;
-    for (size_t r = 0; r < shown; ++r) {
-        const struct json_value *row = json_at(checks, r);
-        if (!row || row->type != JSON_OBJ)
-            continue;
-        pcn_doctor_row(cells[n], row);
-        ++n;
-    }
-    return n;
+    const struct json_value *available = json_get(data, available_key);
+    int64_t enabled = 0, count = 0, vram = 0;
+    if (!available || (available->type != JSON_BOOL &&
+                       !pcn_int(data, available_key, &enabled)))
+        return false;
+    bool present = available->type == JSON_BOOL
+                       ? json_get_bool(available) : enabled > 0;
+    (void)pcn_int(data, count_key, &count);
+    (void)pcn_int(data, vram_key, &vram);
+    if (!present)
+        (void)snprintf(out, cap, "gpu unavailable");
+    else if (count > 0 && vram > 0)
+        (void)snprintf(out, cap, "gpu %lldx %lld MiB", (long long)count,
+                       (long long)vram);
+    else if (count > 0)
+        (void)snprintf(out, cap, "gpu %lldx", (long long)count);
+    else
+        (void)snprintf(out, cap, "gpu available");
+    return true;
 }
 
 static void pcn_doctor_compute(struct pcn_buf *b, size_t width,
                                const struct json_value *data)
 {
-    const struct json_value *pcn = json_get(data, "pcn_compute");
-    char arch[PCN_CELL_CAP], gpu[PCN_CELL_CAP], policy[PCN_CELL_CAP];
-    if (!pcn || pcn->type != JSON_OBJ)
-        return;
-    pcn_clean(arch, sizeof(arch), pcn_str(pcn, "arch"));
-    pcn_gpu(gpu, sizeof(gpu), pcn);
-    pcn_clean(policy, sizeof(policy), pcn_str(pcn, "route_policy_default"));
-    if (arch[0] && policy[0])
-        pcn_linef(b, width, "compute: %s  %s  route %s", arch, gpu, policy);
-    else if (arch[0])
+    const struct json_value *nested = json_get(data, "pcn_compute");
+    char arch[PCN_CELL_CAP], gpu[PCN_CELL_CAP] = "";
+    if (nested && nested->type == JSON_OBJ) {
+        pcn_clean(arch, sizeof(arch), pcn_str(nested, "arch"));
+        (void)pcn_doctor_gpu_fields(gpu, sizeof(gpu), nested, "gpu_available",
+                                    "gpu_count", "gpu_vram_mb");
+    } else {
+        pcn_clean(arch, sizeof(arch), pcn_str(data, "local_arch"));
+        (void)pcn_doctor_gpu_fields(gpu, sizeof(gpu), data,
+                                    "local_gpu_available", "local_gpu_count",
+                                    "local_gpu_vram_mb");
+    }
+    if (arch[0] && gpu[0])
         pcn_linef(b, width, "compute: %s  %s", arch, gpu);
-    else if (policy[0])
-        pcn_linef(b, width, "compute: %s  route %s", gpu, policy);
-    else
+    else if (arch[0])
+        pcn_linef(b, width, "compute: %s", arch);
+    else if (gpu[0])
         pcn_linef(b, width, "compute: %s", gpu);
 }
 
@@ -679,33 +685,35 @@ static void pcn_doctor_open_next(struct pcn_buf *b, size_t width, bool *open)
     *open = true;
 }
 
-/* fleet.doctor next hints are full sentences. pcn_linef would keep
- * width-1 columns and a '~', which drops the command. Wrap on spaces
- * so every word survives inside the terminal width. */
-static void pcn_doctor_summary_next(struct pcn_buf *b, size_t width,
-                                    const struct json_value *data, bool *open)
+static bool pcn_doctor_hint_seen(const struct json_value *data,
+                                 const struct json_value *checks, size_t row,
+                                 const char *hint)
 {
-    const char *next = pcn_str(data, "next");
-    char clean[256];
-    if (!next || !next[0])
-        return;
-    pcn_clean(clean, sizeof(clean), next);
-    if (!clean[0])
-        return;
-    pcn_doctor_open_next(b, width, open);
-    pcn_wrapped(b, "  ", clean, width);
+    char previous[512];
+    pcn_clean(previous, sizeof(previous), pcn_str(data, "next"));
+    if (previous[0] && strcmp(previous, hint) == 0)
+        return true;
+    for (size_t r = 0; r < row; ++r) {
+        pcn_clean(previous, sizeof(previous), pcn_str(json_at(checks, r), "next"));
+        if (previous[0] && strcmp(previous, hint) == 0)
+            return true;
+    }
+    return false;
 }
 
 static void pcn_doctor_one_hint(struct pcn_buf *b, size_t width,
-                                const struct json_value *row, bool *open)
+                                const struct json_value *data,
+                                const struct json_value *checks, size_t row,
+                                bool *open)
 {
-    const char *next = pcn_str(row, "next");
-    char name[PCN_CELL_CAP], hint[256], labeled[512];
+    const struct json_value *check = json_at(checks, row);
+    const char *next = pcn_str(check, "next");
+    char name[PCN_CELL_CAP], hint[512], labeled[1024];
     if (!next || !next[0])
         return;
-    pcn_clean(name, sizeof(name), pcn_str(row, "name"));
+    pcn_clean(name, sizeof(name), pcn_str(check, "name"));
     pcn_clean(hint, sizeof(hint), next);
-    if (!hint[0])
+    if (!hint[0] || pcn_doctor_hint_seen(data, checks, row, hint))
         return;
     pcn_doctor_open_next(b, width, open);
     (void)snprintf(labeled, sizeof(labeled), "%s: %s",
@@ -714,13 +722,14 @@ static void pcn_doctor_one_hint(struct pcn_buf *b, size_t width,
 }
 
 static void pcn_doctor_hints(struct pcn_buf *b, size_t width,
+                             const struct json_value *data,
                              const struct json_value *checks, size_t shown,
                              bool *open)
 {
     if (!checks || checks->type != JSON_ARR)
         return;
     for (size_t r = 0; r < shown; ++r)
-        pcn_doctor_one_hint(b, width, json_at(checks, r), open);
+        pcn_doctor_one_hint(b, width, data, checks, r, open);
 }
 
 static size_t pcn_arr_len(const struct json_value *arr)
@@ -738,33 +747,106 @@ static size_t pcn_cap_rows(size_t total, size_t max_rows)
     return shown;
 }
 
+static void pcn_doctor_wrap(struct pcn_buf *b, const char *prefix,
+                            const char *continuation, const char *text,
+                            size_t width)
+{
+    char clean[512];
+    pcn_clean(clean, sizeof(clean), text && text[0] ? text : "-");
+    const char *p = clean;
+    do {
+        size_t room = width > strlen(prefix) ? width - strlen(prefix) : 1;
+        if (room >= sizeof(clean))
+            room = sizeof(clean) - 1;
+        size_t take = strlen(p);
+        if (take > room) {
+            take = room;
+            while (take > 0 && p[take] != ' ')
+                --take;
+            if (take == 0)
+                take = room;
+        }
+        pcn_printf(b, "%s%.*s\n", prefix, (int)take, p);
+        prefix = continuation;
+        for (p += take; *p == ' '; ++p)
+            ;
+    } while (*p);
+}
+
+static void pcn_doctor_counts(struct pcn_buf *b, size_t width,
+                              const struct json_value *data)
+{
+    int64_t peers = 0, hybrid = 0, machines = 0, pairings = 0, wiki = 0;
+    char counts[256];
+    (void)pcn_int(data, "connected_peers", &peers);
+    (void)pcn_int(data, "hybrid_peers", &hybrid);
+    (void)pcn_int(data, "machines_total", &machines);
+    (void)pcn_int(data, "pairings_total", &pairings);
+    (void)pcn_int(data, "wiki_pages", &wiki);
+    (void)snprintf(counts, sizeof(counts),
+                   "peers: %lld (%lld hybrid)  machines: %lld  "
+                   "pairings: %lld  wiki: %lld",
+                   (long long)peers, (long long)hybrid, (long long)machines,
+                   (long long)pairings, (long long)wiki);
+    pcn_wrapped(b, "", counts, width);
+}
+
+static void pcn_doctor_summary_next(struct pcn_buf *b, size_t width,
+                                    const struct json_value *data)
+{
+    const char *next = pcn_str(data, "next");
+    if (next && next[0])
+        pcn_doctor_wrap(b, "next: ", "      ", next, width);
+}
+
+static void pcn_doctor_check(struct pcn_buf *b, size_t width,
+                             const struct json_value *row)
+{
+    char name[PCN_CELL_CAP], state[PCN_CELL_CAP];
+    const char *warning = pcn_str(row, "warning");
+    pcn_text_cell(name, sizeof(name), pcn_str(row, "name"));
+    pcn_text_cell(state, sizeof(state), pcn_str(row, "state"));
+    pcn_linef(b, width, "  %s  %s%s", name, state,
+              json_get_bool(json_get(row, "informational")) ? " [info]" : "");
+    pcn_doctor_wrap(b, "    ", "    ", pcn_str(row, "detail"), width);
+    if (warning && warning[0])
+        pcn_doctor_wrap(b, "    warning: ", "      ", warning, width);
+}
+
+static void pcn_doctor_checks(struct pcn_buf *b, size_t width,
+                              const struct json_value *checks, size_t shown)
+{
+    for (size_t r = 0; r < shown; ++r) {
+        const struct json_value *row = json_at(checks, r);
+        if (row && row->type == JSON_OBJ)
+            pcn_doctor_check(b, width, row);
+    }
+}
+
 /* zcl.fleet_doctor.v1. The producer stores the overall status in state.
  * overall and verdict are accepted when state is absent. */
 static void pcn_doctor(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                        const struct json_value *data)
 {
-    static const char *const headers[3] = {"CHECK", "STATE", "DETAIL"};
     const struct json_value *checks = json_get(data, "checks");
-    char cells[PCN_ROWS_MAX][PCN_VITALS_COLS][PCN_CELL_CAP] = {{{0}}};
-    char verdict[PCN_CELL_CAP];
+    char state[PCN_CELL_CAP];
     size_t width = (size_t)env->width;
     size_t total = pcn_arr_len(checks);
     size_t shown = pcn_cap_rows(total, env->max_rows);
-    size_t rows = pcn_doctor_fill(cells, checks, shown);
     bool open = false;
-    pcn_text_cell(verdict, sizeof(verdict),
+    pcn_text_cell(state, sizeof(state),
                   pcn_first_text(data, "state", "overall", "verdict"));
-    pcn_linef(b, width, "Z23 Personal Compute Network doctor");
-    pcn_puts(b, "\n");
-    pcn_linef(b, width, "verdict: %s", verdict);
+    pcn_linef(b, width, "fleet doctor");
+    pcn_linef(b, width, "state: %s", state);
+    pcn_doctor_summary_next(b, width, data);
+    pcn_doctor_counts(b, width, data);
     pcn_doctor_compute(b, width, data);
-    pcn_puts(b, "\n");
-    pcn_table(b, env, 3, headers, cells, rows);
+    pcn_puts(b, "\nchecks:\n");
+    pcn_doctor_checks(b, width, checks, shown);
     if (total > shown)
         pcn_linef(b, width, "... (%zu more, use --json for all)",
                   total - shown);
-    pcn_doctor_summary_next(b, width, data, &open);
-    pcn_doctor_hints(b, width, checks, shown, &open);
+    pcn_doctor_hints(b, width, data, checks, shown, &open);
 }
 
 static bool pcn_vitals_table(struct pcn_buf *b,
