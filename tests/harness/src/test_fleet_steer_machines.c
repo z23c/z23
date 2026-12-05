@@ -833,6 +833,124 @@ static int fm_retired_marker_case(void)
 }
 #endif
 
+static int fm_platform_roster(size_t count, struct json_value *roster)
+{
+    static const char *const systems[] = {"Linux", "Darwin", "Windows", "Linux"};
+    static const char *const architectures[] = {"x86_64", "arm64", "x86_64", "aarch64"};
+    struct json_value rows = {0};
+    json_set_object(roster);
+    json_set_array(&rows);
+    for (size_t i = 0; i < count; i++) {
+        char box[65], name[24], hostname[32];
+        (void)snprintf(box, sizeof(box), "%064llx", (unsigned long long)i + 1u);
+        (void)snprintf(name, sizeof(name), "box-%zu", i);
+        (void)snprintf(hostname, sizeof(hostname), "host-%zu", i);
+        struct json_value row = {0}, verified = {0}, reported = {0};
+        json_set_object(&row); json_set_object(&verified); json_set_object(&reported);
+        FM_CHECK(json_push_kv_str(&verified, "name", name));
+        FM_CHECK(json_push_kv_str(&verified, "box_pubkey", box));
+        FM_CHECK(json_push_kv_int(&verified, "enrolled_at", 1000 + (int64_t)i));
+        FM_CHECK(json_push_kv_int(&verified, "relay_port", 22200 + (int64_t)i));
+        FM_CHECK(json_push_kv_bool(&verified, "signing_key_present", true));
+        FM_CHECK(json_push_kv_str(&reported, "hostname", hostname));
+        FM_CHECK(json_push_kv_str(&reported, "os", systems[i % 4]));
+        FM_CHECK(json_push_kv_str(&reported, "arch", architectures[i % 4]));
+        FM_CHECK(json_push_kv_int(&reported, "cores", 4 + (int64_t)i));
+        FM_CHECK(json_push_kv_int(&reported, "ram_mb", 8192 + (int64_t)i));
+        FM_CHECK(json_push_kv_int(&reported, "disk_free_mb", 65536 + (int64_t)i));
+        FM_CHECK(json_push_kv(&row, "verified", &verified));
+        FM_CHECK(json_push_kv(&row, "self_reported", &reported));
+        FM_CHECK(json_push_kv_int(&row, "rows", 1));
+        FM_CHECK(json_push_back(&rows, &row));
+        json_free(&reported); json_free(&verified); json_free(&row);
+    }
+    FM_CHECK(json_push_kv(roster, "machines", &rows));
+    FM_CHECK(json_push_kv_int(roster, "total", (int64_t)count));
+    FM_CHECK(json_push_kv_int(roster, "returned", (int64_t)count));
+    FM_CHECK(json_push_kv_int(roster, "offset", 0));
+    FM_CHECK(json_push_kv_int(roster, "next_offset", -1));
+    FM_CHECK(json_push_kv_int(roster, "unverifiable", 0));
+    FM_CHECK(json_push_kv_bool(roster, "truncated", false));
+    json_free(&rows);
+    return 0;
+}
+
+static int fm_platform_compact_case(size_t count)
+{
+    struct json_value roster = {0};
+    FM_CHECK(fm_platform_roster(count, &roster) == 0);
+    struct json_value ledger = fm_parse(
+        "{\"vitals\":[],\"vitals_returned\":0,\"vitals_total\":0,"
+        "\"vitals_truncated\":false,\"vitals_complete\":true,"
+        "\"vitals_source\":\"verified_ledger_latest\","
+        "\"vitals_verification\":\"signature_chain_only\"}");
+    struct json_value workers = fm_parse("[]"), posts = fm_parse("[]");
+    struct zcl_fmc_machines view;
+    zcl_fmc_machines_init(&view);
+    FM_CHECK(zcl_fmc_machines_project_latest(&view, &roster, &ledger, &workers,
+        true, &posts, true, NULL, 1000, 900));
+    struct json_value compact = {0}; json_set_object(&compact);
+    FM_CHECK(zcl_fmc_machines_emit_compact(&view, &compact, 8192));
+    const struct json_value *summary = json_get(&compact, "machine_summary");
+    const struct json_value *machines = json_get(summary, "machines");
+    FM_CHECK(json_size(machines) == count);
+    FM_CHECK(!json_get_bool(json_get(summary, "machines_partial")));
+    FM_CHECK(json_get_bool(json_get(summary, "agents_complete")));
+    FM_CHECK(fm_number(summary, "agents_unbound_total", 0));
+    static const char *const systems[] = {"Linux", "Darwin", "Windows", "Linux"};
+    static const char *const architectures[] = {"x86_64", "arm64", "x86_64", "aarch64"};
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *row = json_at(machines, i);
+        const struct json_value *reported = json_get(row, "self_reported");
+        FM_CHECK(reported && reported->type == JSON_OBJ);
+        FM_CHECK(fm_is(reported, "os", systems[i % 4]));
+        FM_CHECK(fm_is(reported, "arch", architectures[i % 4]));
+        FM_CHECK(fm_number(reported, "cores", 4 + (int64_t)i));
+        FM_CHECK(json_get(row, "verified") == NULL);
+        FM_CHECK(json_get(reported, "box_pubkey") == NULL);
+        FM_CHECK(!json_get_bool(json_get(row, "observations_omitted")));
+    }
+    json_free(&compact); zcl_fmc_machines_free(&view);
+    json_free(&posts); json_free(&workers); json_free(&ledger); json_free(&roster);
+    return 0;
+}
+
+static int fm_latest_workers_compact_case(void)
+{
+    struct json_value roster = fm_roster(false, false);
+    struct json_value workers = fm_workers(true);
+    struct json_value ledger = fm_parse(
+        "{\"vitals\":[],\"vitals_returned\":0,\"vitals_total\":0,"
+        "\"vitals_truncated\":false,\"vitals_complete\":true,"
+        "\"vitals_source\":\"verified_ledger_latest\","
+        "\"vitals_verification\":\"signature_chain_only\"}");
+    struct json_value posts = fm_parse("[]");
+    struct zcl_fmc_machines view;
+    zcl_fmc_machines_init(&view);
+    FM_CHECK(zcl_fmc_machines_project_latest(&view, &roster, &ledger, &workers,
+        true, &posts, true, NULL, 1000, 900));
+    FM_CHECK(view.unbound_workers == 1);
+    struct json_value compact = {0}; json_set_object(&compact);
+    FM_CHECK(zcl_fmc_machines_emit_compact(&view, &compact, 8192));
+    const struct json_value *row = json_at(json_get(json_get(&compact, "machine_summary"),
+        "machines"), 0);
+    const struct json_value *agents = json_get(row, "agents");
+    FM_CHECK(json_size(agents) == 1);
+    FM_CHECK(fm_is(json_at(agents, 0), "name", "agent-a"));
+    FM_CHECK(fm_is(json_at(agents, 0), "state", "working"));
+    FM_CHECK(fm_is(json_at(agents, 0), "stage", "running"));
+    FM_CHECK(fm_is(json_at(agents, 0), "current_ref", "task-a"));
+    FM_CHECK(fm_is(json_at(agents, 0), "last_seen_ts", "2026-11-19T20:00:00Z"));
+    FM_CHECK(fm_is(row, "agents_state", "PARTIAL"));
+    const struct json_value *summary = json_get(&compact, "machine_summary");
+    FM_CHECK(fm_number(summary, "agents_unbound_total", 1));
+    FM_CHECK(!json_get_bool(json_get(summary, "agents_complete")));
+    FM_CHECK(json_get_bool(json_get(summary, "machines_partial")));
+    json_free(&compact); zcl_fmc_machines_free(&view);
+    json_free(&posts); json_free(&ledger); json_free(&workers); json_free(&roster);
+    return 0;
+}
+
 static bool fm_test_resolve(const char *signer, char *name, size_t cap)
 {
     if (strcmp(signer, FM_BOX_B) || cap < 3)
@@ -844,6 +962,12 @@ static bool fm_test_resolve(const char *signer, char *name, size_t cap)
 static int fm_latest_case(void)
 {
     struct json_value roster = fm_roster(false, false);
+    /* A worker signed by raw box_pubkey FM_BOX_A (not in fm_test_resolve) must
+     * stay unbound when resolve != NULL; only FM_BOX_B resolves to r1. */
+    struct json_value raw_box_workers = fm_parse(
+        "[{\"name\":\"spoof-box\",\"state\":\"working\",\"stage\":\"running\","
+        "\"current_ref\":\"task-s\",\"last_seen_ts\":\"2026-11-19T20:00:00Z\","
+        "\"board_post\":\"" FM_POST_A "\",\"board_signer\":\"" FM_BOX_A "\"}]");
     struct json_value workers = fm_parse("[]");
     struct json_value ledger = fm_parse(
         "{\"vitals\":[{\"box\":\"" FM_BOX_B "\",\"metric\":\"box.load1\","
@@ -854,6 +978,14 @@ static int fm_latest_case(void)
     struct json_value posts = fm_parse(
         "[{\"id\":\"" FM_POST_A "\",\"host\":\"" FM_BOX_B "\","
         "\"kind\":\"claim\",\"created_at\":980,\"ref\":\"x\"}]");
+    struct zcl_fmc_machines spoof_view;
+    zcl_fmc_machines_init(&spoof_view);
+    FM_CHECK(zcl_fmc_machines_project_latest(&spoof_view, &roster, &ledger,
+        &raw_box_workers, true, &posts, true, fm_test_resolve, 1000, 900));
+    FM_CHECK(spoof_view.unbound_workers == 1);
+    FM_CHECK(json_size(json_get(json_at(&spoof_view.rows, 0), "agents")) == 0);
+    zcl_fmc_machines_free(&spoof_view);
+    json_free(&raw_box_workers);
     struct zcl_fmc_machines view;
     zcl_fmc_machines_init(&view);
     FM_CHECK(zcl_fmc_machines_project_latest(&view, &roster, &ledger, &workers,
@@ -917,6 +1049,9 @@ int test_fleet_steer_machines(void)
 #endif
 #endif
     failures += fm_latest_case();
+    failures += fm_latest_workers_compact_case();
+    failures += fm_platform_compact_case(4);
+    failures += fm_platform_compact_case(8);
     failures += fm_signed_post_case();
     failures += fm_complete_case();
     failures += fm_multiple_machines_case();

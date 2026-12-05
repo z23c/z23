@@ -41,7 +41,10 @@
 struct fm_roster_entry {
     uint8_t box[FLEET_ENROL_PUBKEY_BYTES];
     char name[FLEET_ENROL_NAME_MAX + 1];
+    struct fleet_box_facts facts;
     int64_t enrolled_at;
+    uint16_t relay_port;
+    bool signing_key_present;
     size_t rows;
 };
 struct fm_roster_collect {
@@ -66,7 +69,12 @@ static void fm_roster_visit(const struct fleet_machine *machine, void *user)
     struct fm_roster_entry *entry = &c->entries[i];
     entry->rows++;
     if (machine->enrolled_at > entry->enrolled_at) {
+        static const uint8_t no_signer[FLEET_ENROL_PUBKEY_BYTES] = {0};
         entry->enrolled_at = machine->enrolled_at;
+        entry->relay_port = machine->relay_port;
+        entry->facts = machine->receipt.facts;
+        entry->signing_key_present = memcmp(machine->receipt.signer_pubkey,
+            no_signer, FLEET_ENROL_PUBKEY_BYTES) != 0;
         (void)snprintf(entry->name, sizeof(entry->name), "%s", machine->receipt.invite.name);
     }
 }
@@ -83,6 +91,23 @@ static bool fm_roster_operator(uint8_t out[FLEET_ENROL_PUBKEY_BYTES])
     return ok;
 }
 
+static bool fm_roster_render_facts(const struct fleet_box_facts *facts,
+                                   struct json_value *row)
+{
+    bool ok = true;
+    struct json_value reported = {0};
+    json_set_object(&reported);
+    ok = json_push_kv_str(&reported, "hostname", facts->hostname) && ok;
+    ok = json_push_kv_str(&reported, "os", facts->os) && ok;
+    ok = json_push_kv_str(&reported, "arch", facts->arch) && ok;
+    ok = json_push_kv_int(&reported, "cores", (int64_t)facts->cores) && ok;
+    ok = json_push_kv_int(&reported, "ram_mb", (int64_t)facts->ram_mb) && ok;
+    ok = json_push_kv_int(&reported, "disk_free_mb", (int64_t)facts->disk_free_mb) && ok;
+    ok = json_push_kv(row, "self_reported", &reported) && ok;
+    json_free(&reported);
+    return ok;
+}
+
 static bool fm_roster_render_row(const struct fm_roster_entry *e, struct json_value *rows)
 {
     bool ok = true;
@@ -91,7 +116,11 @@ static bool fm_roster_render_row(const struct fm_roster_entry *e, struct json_va
     json_set_object(&row); json_set_object(&verified);
     ok = json_push_kv_str(&verified, "name", e->name) && ok;
     ok = json_push_kv_str(&verified, "box_pubkey", hex) && ok;
+    ok = json_push_kv_int(&verified, "enrolled_at", e->enrolled_at) && ok;
+    ok = json_push_kv_int(&verified, "relay_port", e->relay_port) && ok;
+    ok = json_push_kv_bool(&verified, "signing_key_present", e->signing_key_present) && ok;
     ok = json_push_kv(&row, "verified", &verified) && ok;
+    ok = fm_roster_render_facts(&e->facts, &row) && ok;
     ok = json_push_kv_int(&row, "rows", (int64_t)e->rows) && ok;
     ok = json_push_back(rows, &row) && ok;
     json_free(&verified); json_free(&row);
@@ -548,6 +577,9 @@ static bool fm_emit_roster(struct json_value *machine,
     bool ok = true;
     FM_PUT_TEXT(machine, "name", name);
     FM_PUT_TEXT(machine, "box_pubkey", box);
+    const struct json_value *reported = fm_field(source, "self_reported", JSON_OBJ);
+    if (reported)
+        ok = json_push_kv(machine, "self_reported", reported) && ok;
     FM_PUT_INT(machine, "roster_rows", fm_number(source, "rows", -1));
     ok = json_push_kv_bool(machine, "duplicate_box", duplicate_box) && ok;
     ok = json_push_kv_bool(machine, "name_discrepancy", duplicate_name) && ok;
@@ -752,6 +784,12 @@ static bool fm_unique_machine_boxes(const struct zcl_fmc_machines *view)
     return true;
 }
 
+static bool fm_agents_complete(const struct zcl_fmc_machines *view)
+{
+    return view->roster_ok && !view->truncated && fm_unique_machine_boxes(view) &&
+           view->workers_complete && view->unbound_workers == 0;
+}
+
 static bool fm_emit_sources(const struct zcl_fmc_machines *view, struct json_value *data)
 {
     bool ok = json_push_kv(data, "machines", &view->rows);
@@ -774,9 +812,7 @@ bool zcl_fmc_machines_emit(const struct zcl_fmc_machines *view,
     ok = json_push_kv_bool(data, "machines_truncated", view->truncated) && ok;
     ok = json_push_kv_bool(data, "machines_complete", view->complete) && ok;
     ok = json_push_kv_bool(data, "machine_agents_complete",
-                           view->roster_ok && !view->truncated &&
-                               fm_unique_machine_boxes(view) && view->workers_complete &&
-                               view->unbound_workers == 0) && ok;
+                           fm_agents_complete(view)) && ok;
     ok = json_push_kv_int(data, "machine_agents_unbound_total",
                           (int64_t)view->unbound_workers) && ok;
     ok = json_push_kv_str(data, "machines_reason",
@@ -976,16 +1012,61 @@ static bool fm_machine_refs(struct zcl_fmc_machines *view)
     return ok;
 }
 
+static const char *fm_roster_name_box(const struct json_value *roster,
+                                      const char *name)
+{
+    const struct json_value *rows = fm_field(roster, "machines", JSON_ARR);
+    const char *box = NULL;
+    for (size_t i = 0; rows && i < json_size(rows); i++) {
+        const struct json_value *verified = fm_field(json_at(rows, i), "verified", JSON_OBJ);
+        if (!name || !fm_text(verified, "name") || strcmp(fm_text(verified, "name"), name))
+            continue;
+        if (box)
+            return NULL;
+        box = fm_text(verified, "box_pubkey");
+    }
+    return box;
+}
+
+static bool fm_workers_resolve(struct json_value *bound,
+                               const struct json_value *roster,
+                               const struct json_value *workers,
+                               zcl_fmc_peer_resolver resolve)
+{
+    json_init(bound);
+    if (!workers)
+        return true;
+    if (!json_copy_checked(bound, workers))
+        return false;
+    if (bound->type != JSON_ARR || !resolve)
+        return true;
+    for (size_t i = 0; i < json_size(bound); i++) {
+        struct json_value *worker = &bound->children[i];
+        const char *signer = fm_worker_signer(worker);
+        if (!signer)
+            continue;
+        char name[128];
+        const char *box = resolve(signer, name, sizeof(name))
+                              ? fm_roster_name_box(roster, name)
+                              : NULL;
+        json_set_str((struct json_value *)json_get(worker, "board_signer"),
+                     box ? box : "");
+    }
+    return true;
+}
+
 bool zcl_fmc_machines_project_latest(struct zcl_fmc_machines *view,
     const struct json_value *roster, const struct json_value *ledger,
     const struct json_value *workers, bool workers_complete,
     const struct json_value *board_items, bool board_complete,
     zcl_fmc_peer_resolver resolve, long long now, long long heartbeat_window_s)
 {
-    (void)workers;
-    (void)workers_complete;
-    if (!zcl_fmc_machines_project(view, roster, NULL, NULL, false,
-                                  now, heartbeat_window_s)) return false;
+    struct json_value bound = {0};
+    bool resolved = fm_workers_resolve(&bound, roster, workers, resolve);
+    bool ok = resolved && zcl_fmc_machines_project(view, roster, NULL, &bound,
+                                  workers_complete, now, heartbeat_window_s);
+    json_free(&bound);
+    if (!ok) return false;
     json_set_array(&view->latest_unbound); json_set_array(&view->board_unbound);
     json_set_array(&view->observations); json_set_array(&view->vitals_bound);
     view->board_complete = view->roster_ok && board_complete && board_items &&
@@ -1014,14 +1095,42 @@ static bool fm_compact_refs(struct json_value *dest, const char *key,
     return ok;
 }
 
+static bool fm_compact_agents(const struct json_value *source, struct json_value *out)
+{
+    static const char *const fields[] = {
+        "name", "state", "stage", "current_ref", "last_seen_ts"
+    };
+    const struct json_value *source_agents = fm_field(source, "agents", JSON_ARR);
+    struct json_value agents = {0};
+    bool ok = source_agents != NULL;
+    json_set_array(&agents);
+    for (size_t i = 0; ok && i < json_size(source_agents); i++) {
+        const struct json_value *source_agent = json_at(source_agents, i);
+        struct json_value agent = {0};
+        json_set_object(&agent);
+        for (size_t k = 0; k < sizeof(fields) / sizeof(fields[0]); k++)
+            FM_PUT_TEXT(&agent, fields[k], fm_text(source_agent, fields[k]));
+        ok = json_push_back(&agents, &agent) && ok;
+        json_free(&agent);
+    }
+    ok = json_push_kv(out, "agents", &agents) && ok;
+    FM_PUT_TEXT(out, "agents_state", fm_text(source, "agents_state"));
+    json_free(&agents);
+    return ok;
+}
+
 static bool fm_compact_row(const struct zcl_fmc_machines *view, size_t index,
                            struct json_value *out)
 {
     const struct json_value *source = json_at(&view->rows, index);
+    const struct json_value *reported = fm_field(source, "self_reported", JSON_OBJ);
     bool ok = true;
     json_set_object(out);
     FM_PUT_TEXT(out, "name", fm_text(source, "name"));
     FM_PUT_TEXT(out, "box_pubkey", fm_text(source, "box_pubkey"));
+    if (reported)
+        ok = json_push_kv(out, "self_reported", reported) && ok;
+    ok = fm_compact_agents(source, out) && ok;
     ok = fm_compact_refs(out, "vitals", json_get(source, "latest_vital_refs"),
                          &view->vitals_bound) && ok;
     ok = fm_compact_refs(out, "board", json_get(source, "board_observation_refs"),
@@ -1034,10 +1143,12 @@ static bool fm_compact_metadata(const struct zcl_fmc_machines *view,
 {
     return json_push_kv_bool(out, "vitals_source_complete", view->latest_complete) &&
            json_push_kv_bool(out, "board_source_complete", view->board_complete) &&
+           json_push_kv_bool(out, "agents_complete", fm_agents_complete(view)) &&
+           json_push_kv_int(out, "agents_unbound_total", (int64_t)view->unbound_workers) &&
            json_push_kv(out, "unbound_vitals", unbound) &&
            json_push_kv_int(out, "unbound_vitals_total", (int64_t)json_size(&view->latest_unbound)) &&
            json_push_kv_int(out, "unbound_board", (int64_t)json_size(&view->board_unbound)) &&
-           json_push_kv_str(out, "source_locator", "z23 fleet ledger status --vitals; z23 fleet board list --scope=fleet");
+           json_push_kv_str(out, "source_locator", "z23 fleet ledger status;z23 fleet board list");
 }
 
 static bool fm_compact_envelope(const struct zcl_fmc_machines *view,
@@ -1047,6 +1158,7 @@ static bool fm_compact_envelope(const struct zcl_fmc_machines *view,
     json_set_object(out);
     size_t count = json_size(rows);
     bool partial = !view->roster_ok || view->truncated || count < view->total ||
+                   !fm_agents_complete(view) ||
                    !view->latest_complete || !view->board_complete ||
                    json_size(&view->latest_unbound) || json_size(&view->board_unbound);
     for (size_t i = 0; i < count; i++)

@@ -3844,6 +3844,55 @@ static int fmx_t_worker_answers(void)
         PASS();
     }
 
+    TEST("steer: board-signed workers bind to enrolled boxes; unsigned workers stay unbound") {
+        struct fmx_call b;
+        const struct json_value *w, *summary, *machine;
+        char signer[65], now[32], row[2048];
+        fmx_isolate("worker_board_binding");
+        fmx_prime_mail();
+        ASSERT(fmx_plant_roster(signer));
+        fmx_now_ts(now, sizeof(now));
+        int n = snprintf(row, sizeof(row),
+            "{\"seq\":1,\"ts\":\"%s\",\"from\":\"node-b\",\"to\":\"%s\","
+            "\"kind\":\"claim\",\"body\":\"receiver=node-b\\nstate=accepted\\nstage=running\\n\","
+            "\"ref\":\"signed-job\",\"board_post\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\","
+            "\"board_signer\":\"%s\"}\n", now, FMX_SENDER, signer);
+        ASSERT(n > 0 && (size_t)n < sizeof(row));
+        fmx_state_file("mail", "inbox.node-b.jsonl", row, false);
+        fmx_brief_all(&b, NULL, 0);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief) && fmx_ok(&b));
+        w = fmx_worker(&b, "node-b");
+        ASSERT(w != NULL);
+        ASSERT_STR_EQ(fmx_wstr(w, "board_signer"), signer);
+        ASSERT(strlen(fmx_wstr(w, "board_post")) == 64);
+        summary = fmx_get(&b, "machine_summary");
+        ASSERT(summary != NULL);
+        ASSERT(json_get_bool(json_get(summary, "agents_complete")));
+        ASSERT(fmx_wint(summary, "agents_unbound_total") == 0);
+        machine = json_at(json_get(summary, "machines"), 1);
+        ASSERT_STR_EQ(fmx_wstr(machine, "name"), "node-b");
+        ASSERT(json_size(json_get(machine, "agents")) == 1);
+        ASSERT_STR_EQ(fmx_wstr(machine, "agents_state"), "BOUND");
+        fmx_end(&b);
+        n = snprintf(row, sizeof(row),
+            "{\"seq\":2,\"ts\":\"%s\",\"from\":\"local-user\",\"to\":\"%s\","
+            "\"kind\":\"claim\",\"body\":\"receiver=local-worker\\nstate=accepted\\n\","
+            "\"ref\":\"unsigned-job\"}\n", now, FMX_SENDER);
+        ASSERT(n > 0 && (size_t)n < sizeof(row));
+        fmx_state_file("mail", "inbox.node-b.jsonl", row, true);
+        fmx_brief_all(&b, NULL, 0);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief) && fmx_ok(&b));
+        w = fmx_worker(&b, "local-worker");
+        ASSERT(w != NULL && json_get(w, "board_post") == NULL && json_get(w, "board_signer") == NULL);
+        summary = fmx_get(&b, "machine_summary");
+        ASSERT(!json_get_bool(json_get(summary, "agents_complete")));
+        ASSERT(fmx_wint(summary, "agents_unbound_total") == 1);
+        ASSERT(json_get_bool(json_get(summary, "machines_partial")));
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+
 _test_next:;
     fmx_restore();
     return failures;

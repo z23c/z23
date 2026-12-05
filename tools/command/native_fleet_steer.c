@@ -2045,7 +2045,7 @@ struct fmc_row {
     const char *body;
     const char *ref;
     const char *observed_disposition, *observed_stream, *observed_sha3, *sender_binding;
-    const char *board_signer;
+    const char *board_post, *board_signer;
     long long observed_offset, observed_seq;
 };
 
@@ -2091,6 +2091,7 @@ static bool fmc_row_parse(const struct json_value *r, struct fmc_row *v)
     v->observed_stream = fmc_row_field(r, "observed_stream");
     v->observed_sha3 = fmc_row_field(r, "observed_sha3");
     v->sender_binding = fmc_row_field(r, "sender_binding");
+    v->board_post = fmc_row_field(r, "board_post");
     v->board_signer = fmc_row_field(r, "board_signer");
     const struct json_value *oo = json_get(r, "observed_offset");
     const struct json_value *os = json_get(r, "observed_seq");
@@ -2712,6 +2713,7 @@ static long long fmc_body_stamp(const char *body, const char *key)
 struct fmc_worker {
     char name[FMC_NAME_MAX + 1];
     char host[FMC_NAME_MAX + 1];
+    char board_post[65], board_signer[65];
     char ts[40];
     char newest_stream[129];
     long long newest_offset;
@@ -2935,6 +2937,8 @@ static void fmc_worker_tokens(struct fmc_worker *e, const struct fmc_row *v)
 /* The newest row this worker authored decides its current fields. */
 static void fmc_worker_newest(struct fmc_worker *e, const struct fmc_row *v)
 {
+    (void)snprintf(e->board_post, sizeof(e->board_post), "%.64s", v->board_post);
+    (void)snprintf(e->board_signer, sizeof(e->board_signer), "%.64s", v->board_signer);
     (void)snprintf(e->ts, sizeof(e->ts), "%.39s", v->ts);
     (void)snprintf(e->newest_stream, sizeof(e->newest_stream), "%.128s", v->stream);
     e->newest_offset = v->row_offset;
@@ -3456,6 +3460,8 @@ static void fmc_worker_emit(struct json_value *arr, struct fmc_worker *e,
     json_set_object(&o);
     (void)json_push_kv_str(&o, "name", e->name);
     fmc_put_str(&o, "host", e->host);
+    if (e->board_post[0]) (void)json_push_kv_str(&o, "board_post", e->board_post);
+    if (e->board_signer[0]) (void)json_push_kv_str(&o, "board_signer", e->board_signer);
     (void)json_push_kv_str(&o, "source", e->local ? "local" : "mail");
     (void)json_push_kv_bool(&o, "self_reported", !e->local);
     fmc_put_str(&o, "workspace_selector", e->ws_selector);
@@ -8079,7 +8085,7 @@ static bool fmc_brief_machines(struct zcl_command_reply *reply,
         roster_ok ? &roster : NULL, &ec->ledger->latest,
         workers, worker_complete, &lists->private_posts, lists->private_complete,
         zcl_devagent_boardmail_peer_name, ec->now, ZCL_FMC_MACHINE_FRESH_S) &&
-        zcl_fmc_machines_emit_compact(&view, &reply->data, 2500);
+        zcl_fmc_machines_emit_compact(&view, &reply->data, 8192);
     json_free(&roster);
     zcl_fmc_machines_free(&view);
     return ok;
