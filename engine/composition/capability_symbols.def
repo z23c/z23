@@ -1203,6 +1203,7 @@ ZCL_CAPABILITY_SYMBOL("qsort", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("raise", CAP_HARMLESS,
     "Signals this process only.")
 ZCL_CAPABILITY_SYMBOL("realloc", CAP_HARMLESS, "")
+ZCL_CAPABILITY_SYMBOL("round", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("sched_getaffinity", CAP_HARMLESS,
     "Reads which processors this may run on. Static system description in "
     "the same sense as sysconf, and the writing half, "
