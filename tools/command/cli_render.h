@@ -79,4 +79,10 @@ size_t zcl_cli_render_wiki(const struct json_value *root,
                            const struct zcl_cli_render_env *env, char *out,
                            size_t cap);
 
+/* Render PCN machine vitals, connection diagnostics and placement results.
+ * Returns 0 for non-human output, other shapes or insufficient capacity. */
+size_t zcl_cli_render_pcn(const struct json_value *root,
+                          const struct zcl_cli_render_env *env, char *out,
+                          size_t cap);
+
 #endif /* ZCL_CLI_RENDER_H */

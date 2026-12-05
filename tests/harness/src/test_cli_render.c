@@ -1941,12 +1941,208 @@ static int test_app_menu_render(void)
     return failures;
 }
 
+/* ── unit: PCN dashboard, diagnostics and placement ────────────────── */
+
+static bool cr_ascii_lines_within(const char *out, size_t width)
+{
+    const char *p = out;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > width)
+            return false;
+        for (size_t i = 0; i < len; ++i)
+            if ((unsigned char)p[i] < 0x20 || (unsigned char)p[i] > 0x7e)
+                return false;
+        p = nl ? nl + 1 : p + len;
+    }
+    return true;
+}
+
+static int test_pcn_vitals_render(void)
+{
+    int failures = 0;
+    TEST("PCN vitals renders local, GPU, degraded and no-route machines") {
+        const char *doc =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":["
+            "{\"label\":\"local\",\"source\":\"local\",\"reachable\":true,"
+            "\"transport\":\"local\",\"link_health\":\"local\",\"spare_cores_centi\":800,"
+            "\"mem_avail_mib\":4096,\"jobs_running\":1,\"jobs_queued\":2,\"rtt_ms\":0},"
+            "{\"label\":\"gpu-box\",\"source\":\"live\",\"reachable\":true,"
+            "\"transport\":\"ssh_tunnel\",\"link_health\":\"fast\",\"spare_cores_centi\":1200,"
+            "\"mem_free_mib\":8192,\"gpu_count\":1,\"gpu_available\":1,\"gpu_vendor\":\"amd\","
+            "\"gpu_vram_mb\":16384,\"jobs_running\":0,\"jobs_queued\":0,\"rtt_ms\":12},"
+            "{\"label\":\"slow-box\",\"source\":\"live\",\"reachable\":true,"
+            "\"transport\":\"udp_direct\",\"link_health\":\"slow\",\"spare_cores_centi\":200,"
+            "\"mem_avail_mib\":1024,\"gpu_count\":2,\"gpu_available\":1,\"gpu_vendor\":\"nvidia\","
+            "\"jobs_running\":3,\"jobs_queued\":4,\"rtt_ms\":350,"
+            "\"slow_reason\":\"high round-trip latency (>=250ms)\"},"
+            "{\"label\":\"isolated\",\"source\":\"no_route\",\"reachable\":false,"
+            "\"error\":\"NO_ROUTE\",\"transport\":\"unrouted\",\"link_health\":\"unrouted\","
+            "\"slow_reason\":\"no tunnel route configured\"}],"
+            "\"note\":\"Live PCN measurements.\"}}";
+        const char *adversarial =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[{\"label\":\"hostile\",\"source\":\"live\",\"reachable\":true,"
+            "\"transport\":\"udp_\\u001b[31m\\u20ac\",\"link_health\":\"fast\","
+            "\"gpu_count\":1,\"gpu_vendor\":\"am\\u001bd\\u20ac\",\"gpu_vram_mb\":16384}],"
+            "\"note\":\"A long PCN note that wraps cleanly at forty columns without raw bytes.\"}}";
+        struct zcl_cli_render_env e = cr_env(160, false);
+        char out[8192];
+        size_t n = zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
+                                      out, sizeof(out));
+        ASSERT(n > 0 && n == strlen(out));
+        ASSERT(strstr(out, "Z23 Personal Compute Network machines") != NULL);
+        ASSERT(strstr(out, "local") && strstr(out, "ok local"));
+        ASSERT(strstr(out, "8.00") && strstr(out, "12.00") && strstr(out, "2.00"));
+        ASSERT(strstr(out, "amd 16384M") && strstr(out, "nvidia x1"));
+        ASSERT(strstr(out, "1/2") && strstr(out, "3/4"));
+        ASSERT(strstr(out, "degraded udp_direct") != NULL);
+        ASSERT(strstr(out, "high round-trip latency (>=250ms)") != NULL);
+        ASSERT(strstr(out, "no_route unrouted") && strstr(out, "NO_ROUTE"));
+        ASSERT(strstr(out, "machines: 3 reachable / 4 total") != NULL);
+        ASSERT(strstr(out, "note: Live PCN measurements.") != NULL);
+        ASSERT(cr_max_line_width(out) <= 160);
+        for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
+            ASSERT(*p == '\n' || (*p >= 0x20 && *p <= 0x7e));
+        ASSERT(zcl_cli_render_doc(adversarial, strlen(adversarial),
+                                  "fleet.vitals.table", &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "ok udp_?[31m???") != NULL);
+        ASSERT(strstr(out, "am?d??? 16384M") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 160));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(adversarial, strlen(adversarial),
+                                  "fleet.vitals.table", &e, out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
+                                  out, 16) == 0);
+        e.human = false;
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
+                                  out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_link_render(void)
+{
+    int failures = 0;
+    TEST("PCN link diagnostics render healthy and degraded measurements") {
+        const char *healthy =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.probe\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_link_probe.v1\",\"data\":{"
+            "\"mode\":\"loopback\",\"transport\":\"udp_loopback\","
+            "\"link_health\":\"fast\",\"rtt_us\":1800,\"loss_pct_x100\":0,"
+            "\"slow_reason\":null,\"recommended_backoff_ms\":0}}";
+        const char *degraded =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.link.probe\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_link_probe.v1\",\"data\":{"
+            "\"mode\":\"probe\",\"transport\":\"udp_direct\",\"rtt_us\":275000,"
+            "\"loss_pct_x100\":625,\"link_health\":\"degraded\","
+            "\"slow_reason\":\"packet loss detected (>=5%) on the long haul path\","
+            "\"recommended_backoff_ms\":1000}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(healthy, strlen(healthy), "fleet.link.probe", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "mode: loopback") != NULL);
+        ASSERT(strstr(out, "peer:") == NULL);
+        ASSERT(strstr(out, "transport: udp_loopback") != NULL);
+        ASSERT(strstr(out, "link health: fast") && strstr(out, "rtt: 1.80 ms"));
+        ASSERT(strstr(out, "packet loss: 0.00%") != NULL);
+        ASSERT(strstr(out, "recommended backoff") == NULL);
+        ASSERT(zcl_cli_render_doc(degraded, strlen(degraded), "fleet.link.probe", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "mode: probe") && strstr(out, "peer:") == NULL);
+        ASSERT(strstr(out, "rtt: 275.00 ms") != NULL);
+        ASSERT(strstr(out, "link health: degraded") != NULL);
+        ASSERT(strstr(out, "packet loss: 6.25%") != NULL);
+        ASSERT(strstr(out, "slow reason: packet loss detected (>=5%) on the long haul path") != NULL);
+        ASSERT(strstr(out, "recommended backoff: 1000 ms") != NULL);
+        ASSERT(cr_max_line_width(out) <= 80);
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(healthy, strlen(healthy), "fleet.link.probe", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(degraded, strlen(degraded), "fleet.link.probe", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "slow reason: packet loss detected (>=5%~") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_place_render(void)
+{
+    int failures = 0;
+    TEST("PCN placement renders rankings, exclusions and no selection only") {
+        const char *placed =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
+            "\"candidate_count\":3,\"eligible_count\":1,"
+            "\"selected\":{\"peer\":\"fast-box-with-a-very-long-machine-name\",\"score\":795},"
+            "\"ranking\":["
+            "{\"peer\":\"fast-box-with-a-very-long-machine-name\",\"eligible\":true,\"score\":795},"
+            "{\"peer\":\"small-box\",\"eligible\":false,\"exclude_reason\":\"insufficient_memory\"},"
+            "{\"peer\":\"isolated\",\"eligible\":false,\"exclude_reason\":\"no_route\"}]}}";
+        const char *none =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
+            "\"selected\":null,\"ranking\":["
+            "{\"peer\":\"small-box\",\"eligible\":false,\"exclude_reason\":\"insufficient_memory\"},"
+            "{\"peer\":\"off-box\",\"eligible\":false,\"exclude_reason\":\"unreachable\"}]}}";
+        const char *started =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
+            "\"operation\":\"start\",\"job_id\":\"job-1\",\"state\":\"started\"}}";
+        const char *waiting =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
+            "\"operation\":\"wait\",\"job_id\":\"job-1\",\"state\":\"running\"}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(placed, strlen(placed), "dev.fleet.job", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "selected: fast-box-with-a-very-long-machine-name (score=795)") != NULL);
+        ASSERT(strstr(out, "eligible") && strstr(out, "insufficient_memory"));
+        ASSERT(strstr(out, "no_route") != NULL);
+        ASSERT(zcl_cli_render_doc(none, strlen(none), "dev.fleet.job", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "selected: none") != NULL);
+        ASSERT(strstr(out, "unreachable") && strstr(out, "insufficient_memory"));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(placed, strlen(placed), "dev.fleet.job", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(strstr(out, "selected: fast-box-with-a-very-long-mac~") != NULL);
+        ASSERT(zcl_cli_render_doc(none, strlen(none), "dev.fleet.job", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(started, strlen(started), "dev.fleet.job", &e,
+                                  out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_doc(waiting, strlen(waiting), "dev.fleet.job", &e,
+                                  out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── group entry ───────────────────────────────────────────────────── */
 
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
+    failures += test_pcn_vitals_render();
+    failures += test_pcn_link_render();
+    failures += test_pcn_place_render();
     failures += test_next_input_cleanup(
         "next action: absent input initializes storage before cleanup", NULL);
     failures += test_next_input_cleanup(

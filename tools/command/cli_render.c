@@ -2492,8 +2492,8 @@ static recipe_fn recipe_for(const char *command_path)
 
 /* ── entry points ──────────────────────────────────────────────────── */
 
-/* code.guide has its own layout; the wiki shapes are recognized by their
- * data_schema. False means "not mine" so the caller falls through. */
+/* code.guide has its own layout; wiki and PCN shapes use their data_schema.
+ * False means "not mine" so the caller falls through. */
 static bool render_guide_or_wiki(struct buf *b,
                                  const struct zcl_cli_render_env *e,
                                  const struct json_value *root,
@@ -2506,6 +2506,8 @@ static bool render_guide_or_wiki(struct buf *b,
     if (b->overflow || b->len > 0)
         return false;
     b->len = zcl_cli_render_wiki(root, e, b->p, b->cap);
+    if (b->len == 0)
+        b->len = zcl_cli_render_pcn(root, e, b->p, b->cap);
     return b->len > 0;
 }
 
