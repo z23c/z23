@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
- * Purpose: Publish and resolve untrusted warm translation-unit hints. */
+ * Purpose: Capture trusted compile recipes and resolve warm translation-unit hints. */
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include "base/hex.h"
 #include "json/json.h"
+#include "dev_proof_rootless_confinement.h"
+#include "util/log_json.h"
+#include "util/spawn.h"
 #include "sha3/sha3.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -960,14 +963,19 @@ static enum zcl_dev_warm_tu_status ledger_seed_prepared(const char *store,
     return status;
 }
 
-static bool ledger_output_parent(const char *root, const char *depfile)
+static int ledger_open_output_parent(const char *root, const char *depfile)
 {
     char parent[PATH_MAX];
     size_t len = (size_t)(strrchr(depfile, '/') - depfile);
-    if (len >= sizeof(parent)) return false;
+    if (len >= sizeof(parent)) return -1;
     memcpy(parent, depfile, len);
     parent[len] = 0;
-    int dir = walk_directory(hint_store(root), parent, true);
+    return walk_directory(hint_store(root), parent, true);
+}
+
+static bool ledger_output_parent(const char *root, const char *depfile)
+{
+    int dir = ledger_open_output_parent(root, depfile);
     return dir >= 0 && close(dir) == 0;
 }
 
@@ -1052,4 +1060,260 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger_replay(
     (void)compiler; (void)ledger_path;
 #endif
     return (struct zcl_dev_warm_tu_stats){.refused = 1};
+}
+
+#if defined(__linux__)
+#define RECIPE_NAME_SIZE (64 + sizeof(".jsonl"))
+
+static bool recipe_name(const struct zcl_dev_warm_tu_producer *p,
+    char name[RECIPE_NAME_SIZE])
+{
+    if (!hint_name(p->build_system_id, p->epoch, name)) return false;
+    memcpy(name + 64, ".jsonl", sizeof(".jsonl"));
+    return true;
+}
+
+static bool recipe_contains(const char *parent, const char *path)
+{
+    size_t n = strlen(parent);
+    return !strcmp(parent, "/") || (!strncmp(parent, path, n) &&
+        (path[n] == '/' || path[n] == 0));
+}
+
+static bool recipe_grant_safe(const char *grant, const char *store, const char *compiler)
+{
+    char path[PATH_MAX];
+    return realpath(grant, path) && !recipe_contains(path, store) &&
+        !recipe_contains(store, path) && !recipe_contains(path, compiler);
+}
+
+static bool recipe_policy_safe(const struct zcl_dev_warm_tu_producer *p)
+{
+    const struct zcl_dev_proof_rootless_policy *policy = p->candidate_policy;
+    if (!policy || !policy->scratch_rw_dir ||
+        (policy->additional_rw_count && !policy->additional_rw_dirs) ||
+        !recipe_grant_safe(p->worktree, p->store, p->compiler) ||
+        !recipe_grant_safe(policy->scratch_rw_dir, p->store, p->compiler))
+        return false;
+    if (policy->extra_rw_dir &&
+        !recipe_grant_safe(policy->extra_rw_dir, p->store, p->compiler))
+        return false;
+    for (size_t i = 0; i < policy->additional_rw_count; ++i) {
+        const char *grant = policy->additional_rw_dirs[i];
+        if (!grant || !recipe_grant_safe(grant, p->store, p->compiler)) return false;
+    }
+    return true;
+}
+
+static int recipe_dir(const char *store, bool create)
+{
+    int fd = hint_store(store);
+    if (fd < 0) return -1;
+    struct stat st;
+    int dir = fstat(fd, &st) == 0 && st.st_uid == geteuid() &&
+        (st.st_mode & 07777) == 0700 ? hint_private_dir(fd, "tu-recipes", create) : -1;
+    (void)close(fd);
+    return dir;
+}
+
+static bool recipe_string(FILE *file, const char *prefix, const char *value)
+{
+    char escaped[LEDGER_LINE_CAP];
+    /* Reserve room for the worst case before calling the truncating escaper. */
+    if (strlen(value) >= sizeof(escaped) / 6) return false;
+    (void)log_json_escape(escaped, sizeof(escaped), value);
+    return fprintf(file, "%s\"%s\"", prefix, escaped) >= 0;
+}
+
+static bool recipe_write(FILE *file, const struct zcl_action_root_request *action,
+    const struct zcl_dev_warm_tu_epoch_unit *unit, const struct epoch_paths *paths)
+{
+    const struct { const char *prefix, *value; } fields[] = {
+        {"{\"schema\":\"zcl.zcc_compile_obs.v1\",\"cwd\":", action->root},
+        {",\"compiler\":", action->argv[0]}, {",\"source\":", unit->source},
+        {",\"object\":", paths->object}, {",\"depfile\":", paths->dep},
+        {",\"published_object\":", paths->object}, {",\"published_depfile\":", paths->dep},
+    };
+    off_t start = ftello(file);
+    if (start < 0) return false;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+        if (!recipe_string(file, fields[i].prefix, fields[i].value)) return false;
+    if (fputs(",\"keep_system_deps\":true,\"argv\":[", file) < 0) return false;
+    for (size_t i = 0; i < action->argc; ++i)
+        if (!ledger_argument(action->argv[i]) ||
+            !recipe_string(file, i ? "," : "", action->argv[i])) return false;
+    if (fputs("]}\n", file) < 0) return false;
+    off_t end = ftello(file);
+    return end > start && end - start <= LEDGER_LINE_CAP && end <= LEDGER_FILE_CAP;
+}
+
+static const char *recipe_leaf(const char *relative)
+{
+    return strrchr(relative, '/') + 1;
+}
+
+static bool recipe_output_missing(int dir, const char *relative)
+{
+    struct stat st;
+    return fstatat(dir, recipe_leaf(relative), &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+}
+
+static bool recipe_ready(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_recipe *recipe, struct epoch_paths *paths)
+{
+    const struct zcl_action_root_request action = {
+        .root = p->worktree, .argv = recipe->argv, .argc = recipe->argc,
+    };
+    return epoch_request(&action, &recipe->unit, paths) &&
+        epoch_relocatable_row(p->worktree, p->epoch, &recipe->unit, &action) &&
+        !strcmp(recipe->argv[0], p->compiler);
+}
+
+static bool recipe_compile(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_recipe *recipe, const struct epoch_paths *paths,
+    struct zcl_compile_observation *observation, struct zcl_action_root_result *result)
+{
+    const char *command[2 + ZCL_ACTION_ROOT_CHILD_ENV_MAX + 256 + 1] = {
+        "/usr/bin/env", "-i",
+    };
+    size_t n = 2;
+    const char *const *env = zcl_compile_observation_env(observation);
+    for (size_t i = 0; env[i]; ++i) command[n++] = env[i];
+    const char *const *argv = zcl_compile_observation_argv(observation);
+    for (size_t i = 0; i < recipe->argc; ++i) command[n++] = argv[i];
+    char log[4096] = {0};
+    int rc = zcl_spawn_capture_merged_in_dir_observed(command, p->worktree, log,
+        sizeof(log), 10000, NULL);
+    if (zcl_compile_observation_finish(observation, rc == 0, result)) return true;
+    fprintf(stderr, "warm TU compile %s: %s %s\n%s\n", paths->object,
+        result->miss, result->why, log);
+    return false;
+}
+
+static bool recipe_capture(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_recipe *recipe, FILE *file)
+{
+    struct epoch_paths paths;
+    if (!recipe_ready(p, recipe, &paths)) return false;
+    int dir = ledger_open_output_parent(p->worktree, paths.dep);
+    if (dir < 0) return false;
+    if (!recipe_output_missing(dir, paths.dep) || !recipe_output_missing(dir, paths.object)) {
+        (void)close(dir);
+        return false;
+    }
+    struct zcl_compile_observation *observation = NULL;
+    struct zcl_action_root_result result = {0};
+    bool ok = zcl_compile_observation_begin(p->worktree, recipe->argv, recipe->argc,
+        paths.dep, &observation, &result);
+    if (ok) ok = recipe_compile(p, recipe, &paths, observation, &result);
+    if (ok) {
+        const struct zcl_dev_warm_tu_epoch_harvest row = {recipe->unit, observation, &result};
+        struct zcl_dev_warm_tu_stats stats = zcl_dev_warm_tu_harvest_epoch_dir(
+            p->store, p->build_system_id, p->worktree, p->epoch, &row, 1);
+        ok = stats.hits == 1 && recipe_write(file,
+            zcl_compile_observation_request(observation), &recipe->unit, &paths);
+    }
+    if (!ok) {
+        (void)unlinkat(dir, recipe_leaf(paths.object), 0);
+        (void)unlinkat(dir, recipe_leaf(paths.dep), 0);
+    }
+    (void)close(dir);
+    zcl_action_root_result_free(&result);
+    zcl_compile_observation_close(observation);
+    return ok;
+}
+
+static bool recipe_publish(int dir, const char *name,
+    const struct zcl_dev_warm_tu_producer *p, const struct zcl_dev_warm_tu_recipe *recipes,
+    size_t count)
+{
+    static atomic_uint sequence;
+    unsigned serial = atomic_fetch_add_explicit(&sequence, 1, memory_order_relaxed);
+    char staging[64];
+    (void)snprintf(staging, sizeof(staging), ".pending-%ld-%u", (long)getpid(), serial);
+    int fd = openat(dir, staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    FILE *file = hint_private_file(fd, 0) ? fdopen(fd, "w") : NULL;
+    bool ok = file != NULL;
+    if (file) {
+        for (size_t i = 0; ok && i < count; ++i) ok = recipe_capture(p, &recipes[i], file);
+        ok = ok && fflush(file) == 0 && fsync(fd) == 0;
+        ok = fclose(file) == 0 && ok;
+    } else {
+        (void)close(fd);
+    }
+    if (ok && renameat(dir, staging, dir, name) == 0) return fsync(dir) == 0;
+    (void)unlinkat(dir, staging, 0);
+    return false;
+}
+
+static bool recipe_producer_valid(const struct zcl_dev_warm_tu_producer *p)
+{
+    char compiler[PATH_MAX];
+    return p && p->compiler && p->compiler[0] == '/' &&
+        realpath(p->compiler, compiler) && !strcmp(compiler, p->compiler) &&
+        zcl_action_root_builtin_dir_canonical(p->store) &&
+        zcl_action_root_builtin_dir_canonical(p->worktree) && recipe_policy_safe(p);
+}
+#endif
+
+bool zcl_dev_warm_tu_produce(const struct zcl_dev_warm_tu_producer *p,
+    const struct zcl_dev_warm_tu_recipe *recipes, size_t count)
+{
+#if defined(__linux__)
+    char name[RECIPE_NAME_SIZE];
+    if (!recipes || !count || count > LEDGER_FILE_CAP / LEDGER_LINE_CAP ||
+        !recipe_producer_valid(p) || !recipe_name(p, name))
+        return false;
+    int dir = recipe_dir(p->store, true);
+    if (dir < 0) return false;
+    bool ok = recipe_publish(dir, name, p, recipes, count);
+    (void)close(dir);
+    return ok;
+#else
+    (void)p; (void)recipes; (void)count;
+    return false;
+#endif
+}
+
+#if defined(__linux__)
+static bool recipe_load(int dir, const char *name, struct zcl_dev_warm_tu_ledger *ledger)
+{
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    FILE *file = fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= LEDGER_FILE_CAP &&
+        hint_private_file(fd, st.st_size) ? fdopen(fd, "rb") : NULL;
+    if (!file) {
+        (void)close(fd);
+        return false;
+    }
+    bool ok = ledger_read(file, st.st_size, ledger);
+    return fclose(file) == 0 && ok;
+}
+#endif
+
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_produced(
+    const struct zcl_dev_warm_tu_producer *p)
+{
+    struct zcl_dev_warm_tu_stats stats = {.refused = 1};
+#if defined(__linux__)
+    char name[RECIPE_NAME_SIZE];
+    if (!recipe_producer_valid(p) || !recipe_name(p, name))
+        return stats;
+    int dir = recipe_dir(p->store, false);
+    if (dir < 0) return stats;
+    struct zcl_dev_warm_tu_ledger ledger = {0};
+    if (recipe_load(dir, name, &ledger) && !ledger.skipped && ledger.count) {
+        stats.refused = 0;
+        for (size_t i = 0; i < ledger.count; ++i)
+            epoch_count(&stats, ledger_seed_row(p->store, p->build_system_id, p->worktree,
+                p->epoch, &ledger.entries[i], p->compiler));
+    }
+    zcl_dev_warm_tu_ledger_free(&ledger);
+    (void)close(dir);
+#else
+    (void)p;
+#endif
+    return stats;
 }

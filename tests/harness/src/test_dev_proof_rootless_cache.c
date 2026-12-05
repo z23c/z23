@@ -9,12 +9,15 @@
 #include "dev_proof.h"
 #include "dev_proof_observation.h"
 #include "dev_proof_rootless_cache.h"
+#include "dev_proof_rootless_confinement.h"
 #include "dev_proof_signer.h"
 #include "dev_proof_warm_tu_index.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
 #include "vcs/vcs_object.h"
 #if defined(__linux__)
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #endif
 
@@ -1434,6 +1437,129 @@ _test_next:
     return (int)failures;
 }
 
+static bool trusted_ledger_path(const char *store, char path[PATH_MAX])
+{
+    char parent[PATH_MAX];
+    int n = snprintf(parent, sizeof(parent), "%s/tu-recipes", store);
+    if (n < 0 || (size_t)n >= sizeof(parent)) return false;
+    DIR *dir = opendir(parent);
+    if (!dir) return false;
+    unsigned files = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.') continue;
+        ++files;
+        n = snprintf(path, PATH_MAX, "%s/%s", parent, entry->d_name);
+    }
+    return closedir(dir) == 0 && files == 1 && n > 0 && n < PATH_MAX;
+}
+
+static bool candidate_write_denied(const char *worktree, const char *ledger, const char *alias)
+{
+    if (!write_text(worktree, "observations.jsonl", "{}\n") || symlink(ledger, alias) ||
+        truncate(alias, 0) == 0 || (errno != EACCES && errno != EPERM) ||
+        unlink(ledger) == 0 || (errno != EACCES && errno != EPERM)) return false;
+    int fd = open(alias, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return errno == EACCES || errno == EPERM;
+    (void)close(fd);
+    return false;
+}
+
+static bool candidate_ledger_tamper(const struct zcl_dev_proof_rootless_policy *policy,
+    const char *worktree, const char *ledger)
+{
+    char alias[PATH_MAX];
+    int n = snprintf(alias, sizeof(alias), "%s/ledger-alias", worktree);
+    if (n < 0 || (size_t)n >= sizeof(alias)) return false;
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        char why[256];
+        if (!zcl_dev_proof_rootless_confine_child(policy, why, sizeof(why))) {
+            fprintf(stderr, "trusted warm TU candidate confinement: %s\n", why);
+            _exit(1);
+        }
+        _exit(candidate_write_denied(worktree, ledger, alias) ? 0 : 1);
+    }
+    int status;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool trusted_seed_hit(const struct zcl_dev_warm_tu_producer *p,
+    const struct generation *a, const struct generation *b)
+{
+    if (access(b->object, F_OK) == 0 || access(b->dep, F_OK) == 0 ||
+        !write_text(b->root, "Makefile", "all: epoch/unit.o\n-include epoch/unit.d\n"
+            "epoch/unit.o: unit.c\n\t@false\n") ||
+        make_unit(b->root, "EPOCH=epoch", "-q") != 1) return false;
+    struct zcl_dev_warm_tu_stats stats = zcl_dev_warm_tu_seed_produced(p);
+    return stats.hits == 1 && !stats.misses && !stats.refused &&
+        files_match(a->object, b->object) && files_match(a->dep, b->dep) &&
+        make_unit(b->root, "EPOCH=epoch", "-q") == 0;
+}
+
+static bool trusted_seed_header_miss(const struct zcl_dev_warm_tu_producer *p,
+    const struct generation *b)
+{
+    if (unlink(b->object) || unlink(b->dep) ||
+        !write_text(b->root, "unit.h", "#define VALUE 2\n")) return false;
+    struct zcl_dev_warm_tu_stats stats = zcl_dev_warm_tu_seed_produced(p);
+    return !stats.hits && stats.misses == 1 && !stats.refused &&
+        access(b->object, F_OK) != 0 && access(b->dep, F_OK) != 0 &&
+        make_unit(b->root, "EPOCH=epoch", "-q") == 1;
+}
+
+static bool trusted_failed_batch(const struct zcl_dev_warm_tu_producer *p,
+    const struct generation *g, const char *ledger)
+{
+    char before[16384], after[16384];
+    size_t n = read_fixture(ledger, before, sizeof(before));
+    const struct zcl_dev_warm_tu_recipe recipe = {unit, g->argv, 16};
+    const struct zcl_dev_warm_tu_recipe duplicate[] = {recipe, recipe};
+    return n && !zcl_dev_warm_tu_produce(p, duplicate, 2) &&
+        access(g->object, F_OK) == 0 && access(g->dep, F_OK) == 0 &&
+        n == read_fixture(ledger, after, sizeof(after)) && !memcmp(before, after, n);
+}
+
+static int test_trusted_producer(const char *root, const char *compiler)
+{
+    unsigned failures = 0;
+    struct generation a, b;
+    char store[PATH_MAX], ledger[PATH_MAX];
+    snprintf(store, sizeof(store), "%s/trusted-store", root);
+    struct zcl_dev_proof_rootless_policy policy = {.scratch_rw_dir = a.root};
+    struct zcl_dev_warm_tu_producer producer = {store, a.root, unit.epoch, compiler, build, &policy};
+    const struct zcl_dev_warm_tu_recipe recipe = {unit, a.argv, 16};
+    TEST("trusted warm TU producer publishes private recipes and replays only verified outputs") {
+        ASSERT(mkdir(store, 0700) == 0);
+        ASSERT(generation_make(&a, root, "trusted-A", compiler));
+        ASSERT(generation_make(&b, root, "trusted-B", compiler));
+        policy.extra_rw_dir = store;
+        ASSERT(!zcl_dev_warm_tu_produce(&producer, &recipe, 1));
+        policy.extra_rw_dir = NULL;
+        ASSERT(zcl_dev_warm_tu_produce(&producer, &recipe, 1));
+        ASSERT(dep_lists_system_header(a.dep));
+        ASSERT(trusted_ledger_path(store, ledger));
+        struct stat st;
+        ASSERT(lstat(ledger, &st) == 0 && S_ISREG(st.st_mode) &&
+            (st.st_mode & 07777) == 0600 && st.st_uid == geteuid());
+        if (zcl_dev_proof_rootless_available()) {
+            ASSERT(candidate_ledger_tamper(&policy, a.root, ledger));
+            fprintf(stderr, "trusted warm TU: Landlock denied candidate ledger writes\n");
+        } else {
+            fprintf(stderr, "SKIP trusted warm TU Landlock tamper case: confinement unavailable\n");
+        }
+        policy.scratch_rw_dir = b.root;
+        producer.worktree = b.root;
+        ASSERT(trusted_seed_hit(&producer, &a, &b));
+        ASSERT(trusted_seed_header_miss(&producer, &b));
+        ASSERT(trusted_failed_batch(&producer, &b, ledger));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
 static int test_warm_tu_zcc(void)
 {
     char compiler[PATH_MAX], zcc[PATH_MAX], root[PATH_MAX - 150];
@@ -1454,6 +1580,7 @@ static int test_warm_tu_zcc(void)
     int failures = 1;
     if (setenv("XDG_STATE_HOME", root, 1) == 0) {
         failures = exercise(root, compiler, zcc);
+        failures += test_trusted_producer(root, compiler);
         int rc = had_state ? setenv("XDG_STATE_HOME", saved, 1) : unsetenv("XDG_STATE_HOME");
         failures += rc != 0;
     }

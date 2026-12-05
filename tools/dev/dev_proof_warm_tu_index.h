@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
- * Purpose: Index untrusted warm translation-unit lookup hints. */
+ * Purpose: Capture trusted compile recipes and index warm translation-unit hints. */
 #ifndef ZCL_DEV_PROOF_WARM_TU_INDEX_H
 #define ZCL_DEV_PROOF_WARM_TU_INDEX_H
 
@@ -129,5 +129,34 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger(
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger_replay(
     const char *store, const uint8_t build_system_id[32], const char *worktree,
     const char *epoch, const char *compiler, const char *ledger_path);
+
+struct zcl_dev_proof_rootless_policy;
+
+struct zcl_dev_warm_tu_producer {
+    const char *store, *worktree, *epoch, *compiler;
+    const uint8_t *build_system_id;
+    const struct zcl_dev_proof_rootless_policy *candidate_policy;
+};
+
+struct zcl_dev_warm_tu_recipe {
+    struct zcl_dev_warm_tu_epoch_unit unit;
+    const char *const *argv;
+    size_t argc;
+};
+
+/* Driver-only phase for intended recipes, before candidate code runs. The
+ * driver pins the canonical compiler, owns stable snapshots and exclusively
+ * owns the initially absent outputs. The subsequent candidate runs under the
+ * supplied policy with stable, disjoint grants and no inherited store handles.
+ * Publish one private recipe ledger per build identity and epoch only when all
+ * rows harvest. A failure may leave earlier verified outputs/store objects.
+ * A directory sync failure after rename reports uncertain durability. */
+bool zcl_dev_warm_tu_produce(const struct zcl_dev_warm_tu_producer *producer,
+    const struct zcl_dev_warm_tu_recipe *recipes, size_t count);
+
+/* Same driver ownership and recipe-identity requirements as ledger replay.
+ * Reads only the private producer ledger for this build identity and epoch. */
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_produced(
+    const struct zcl_dev_warm_tu_producer *producer);
 
 #endif
