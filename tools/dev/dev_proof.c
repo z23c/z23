@@ -21,9 +21,9 @@
 #include "dev_proof_budget.h"
 #include "dev_proof_rootless_cache.h"
 #include "dev_proof_rootless_engine.h"
+#include "dev_proof_rootless_vmmr_skip.h"
 #include "dev_proof_retry_evidence.h"
 #include "dev_proof_observation.h"
-#include "dev_proof_verdict_mmr.h"
 #include "proof_dependencies.h"
 #include "devloop.h"
 #include "test_group_catalog.h"
@@ -8968,6 +8968,7 @@ static bool proof_zcc_private_close(const char *state, const char *key)
            unsetenv("ZCC_DIR") == 0 && removed;
 }
 
+#if defined(ZCL_TESTING)
 /* Fixture-only lifecycle for explicit observation runs. Automatic worker
  * collection is deferred until all required input closures qualify. */
 /* Explicit-run fixtures keep unsigned verdict scratch separate from durable
@@ -9023,7 +9024,7 @@ static bool proof_observation_env_close(const char *state, const char *key)
     bool observation_unset = unsetenv(ZCL_DEV_OBSERVATION_STORE_ENV) == 0;
     return verdict_unset && observation_unset && removed;
 }
-
+#endif
 
 /* Fill the pre-fork make argv: everything EITHER dimension can build, built
  * once, before either starts.
@@ -10420,6 +10421,7 @@ static bool dimension_start(const struct proof_paths *paths,
 
 static bool dimension_finish(const struct proof_paths *paths,
                              struct proof_dimension_run *run,
+                             struct zcl_dev_rootless_vmmr_run *vmmr,
                              char *why, size_t why_len)
 {
     const struct zcl_dev_proof_step_report *report = &run->step.report;
@@ -10445,6 +10447,7 @@ static bool dimension_finish(const struct proof_paths *paths,
         (void)zcl_dev_proof_timing_ingest_test_log(paths->state, run->log);
         if (!test_log_account(run->log, run->dim, why, why_len))
             return false;
+        return zcl_dev_rootless_vmmr_account(vmmr, run->dim, run->log, why, why_len);
     } else {
         run->dim->ran = run->dim->selected;
     }
@@ -10479,7 +10482,7 @@ static bool run_dimension(const struct proof_paths *paths,
                          budget, why, why_len))
         return false;
     (void)zcl_dev_proof_steps_wait(&run.step, 1);
-    return dimension_finish(paths, &run, why, why_len);
+    return dimension_finish(paths, &run, NULL, why, why_len);
 }
 
 static void unused_dimension(enum zcl_dev_proof_dimension_id id,
@@ -11790,9 +11793,7 @@ struct dp_worker {
      * the post-run audit, or proved the store empty and skipped that probe. */
     bool shadow_probed;
     bool shadow_empty;
-    /* ZCL_DEV_PROOF_VERDICT_MMR armed this proof: the per-pair observation
-     * environment is open and the test child runs the cold audit. */
-    bool vmmr_armed;
+    struct zcl_dev_rootless_vmmr_run vmmr;
     /* Wall time of the bundle make the include-graph refresh ran, kept for
      * the warm-start sidecar when that make is the proof's only one. */
     uint64_t refresh_bundle_ms;
@@ -13255,7 +13256,7 @@ static bool dp_dimensions_launch(const struct dp_dimension_plan *p,
                          why_len)) {
         if (with_test) {
             dimension_runs_wait(test, 1);
-            (void)dimension_finish(p->paths, test, NULL, 0);
+            (void)dimension_finish(p->paths, test, NULL, NULL, 0);
         }
         return false;
     }
@@ -13949,10 +13950,8 @@ static void dp_worker_failure_priority(struct dp_worker *w)
 static bool dp_worker_test_argv(const struct dp_worker *w, const char **argv,
                                 size_t cap)
 {
-    size_t n = w->vmmr_armed
-        ? zcl_dev_vmmr_test_argv(w->generation_binary, w->only, argv, cap)
-        : dp_test_dimension_argv(w->generation_binary, w->only, argv, cap);
-    if (n != (w->vmmr_armed ? ZCL_DEV_VMMR_TEST_ARGC : DP_TEST_DIMENSION_ARGC)) return false;
+    size_t n = dp_test_dimension_argv(w->generation_binary, w->only, argv, cap);
+    if (n != DP_TEST_DIMENSION_ARGC) return false;
     if (w->failure_priority[0]) {
         if (n + 1 >= cap) return false;
         argv[n++] = w->failure_priority;
@@ -14093,13 +14092,14 @@ static bool dp_worker_dimensions_run_clean(struct dp_worker *w,
     struct proof_dimension_run runs[2];
     size_t run_count = 0;
     struct dp_check_hold admitted = {0};
-    /* The preflight probe is not consumed. Admission below is the only
-     * path that can hold this test child back. */
-    const char *test_argv[ZCL_DEV_VMMR_TEST_ARGC + 2] = {0};
+    /* Only the parent may narrow the cold test selector. */
+    const char *test_argv[DP_TEST_DIMENSION_ARGC + 2] = {0};
     bool launched;
     bool dimensions_ok = true;
     if (!dp_check_prepare(w, test, &admitted, why, why_len)) return false;
     if (test->selected) dp_worker_failure_priority(w);
+    zcl_dev_rootless_vmmr_prepare(&w->vmmr, w->sealed_source_id, &w->receipt,
+        w->helper_root, w->only, test, w->paths->phases);
     if (test->selected &&
         !dp_worker_test_argv(w, test_argv,
                              sizeof(test_argv) / sizeof(test_argv[0]))) {
@@ -14132,7 +14132,7 @@ static bool dp_worker_dimensions_run_clean(struct dp_worker *w,
          * one's log, receipt root and phases row survive the failure. */
         for (size_t i = 0; i < run_count; i++) {
             char step_why[160] = {0};
-            if (dimension_finish(&w->execution, &runs[i], step_why,
+            if (dimension_finish(&w->execution, &runs[i], &w->vmmr, step_why,
                                  sizeof(step_why)))
                 continue;
             if (dimensions_ok) proof_why(why, why_len, step_why);
@@ -14998,72 +14998,6 @@ static void dp_worker_test_preflight(struct dp_worker *w)
     (void)zcl_dev_proof_phase_note(w->paths->phases, "test_preflight", note);
 }
 
-/* ── The verdict MMR lane ─────────────────────────────────────────────────
- *
- * ZCL_DEV_PROOF_VERDICT_MMR (an absolute directory, default unset = off).
- * Armed, the test child runs the runner's cold audit with partial
- * observation collection, so it still executes every selected group and
- * also writes one signed PASS leaf per qualifying group into the pair's own
- * observation CAS. Only when the proof ENDS ACCEPTED does the worker re-read
- * each leaf named by the cold log, re-verify it for its exact key and
- * group, copy it into the persistent store and extend the signed MMR
- * (dev_proof_verdict_mmr.h). Nothing here skips a group or touches the
- * receipt: the MMR root and leaf count go to the phase log only. A failure
- * logs a note and never fails the proof. */
-static void dp_worker_vmmr_open(struct dp_worker *w, bool test_selected)
-{
-    w->vmmr_armed = test_selected && zcl_dev_vmmr_dir() != NULL &&
-                    proof_observation_env_open(w->paths->state,
-                                               w->execution.key);
-    if (w->vmmr_armed)
-        (void)zcl_dev_proof_phase_note(w->paths->phases, "verdict_mmr",
-                                       "armed");
-}
-
-static void dp_worker_vmmr_close(const struct dp_worker *w)
-{
-    if (w->vmmr_armed)
-        (void)proof_observation_env_close(w->paths->state, w->execution.key);
-}
-
-static void dp_worker_vmmr_record(struct dp_worker *w, bool accepted)
-{
-    const char *dir = zcl_dev_vmmr_dir();
-    char cold_log[PATH_MAX], store[PATH_MAX], note[256], why[96] = {0};
-    char hex[65], *cold = NULL;
-    size_t clen = 0;
-    unsigned admissible;
-    struct dp_shadow_audit a;
-    struct zcl_dev_vmmr_adopt r;
-    bool ok;
-    if (!w->vmmr_armed || !dir) return;
-    w->vmmr_armed = false;
-    if (!accepted) return;
-    ok = snprintf(cold_log, sizeof(cold_log), "%s/%s.%s.log",
-                  w->execution.logs, w->execution.key,
-                  zcl_dev_proof_dimension_name(ZCL_DEV_PROOF_TEST)) <
-             (int)sizeof(cold_log) &&
-         proof_observation_store_path(w->paths->state, w->execution.key,
-                                      store) &&
-         dp_shadow_tail_read(cold_log, &cold, &clen) &&
-         dp_shadow_cold_verdict(cold, clen, &a) && a.cold_failed == 0 &&
-         a.cold_ran > 0 &&
-         zcl_dev_rootless_vmmr_record(dir, store, cold, clen, &r, &admissible, why, sizeof(why));
-    free(cold);
-    if (!ok) {
-        (void)snprintf(note, sizeof(note), "unavailable admissible=0 why=%s",
-                       why[0] ? why : "cold_log");
-        (void)zcl_dev_proof_phase_note(w->paths->phases, "verdict_mmr", note);
-        return;
-    }
-    zcl_hex_encode(r.head_root, 32, hex);
-    (void)snprintf(note, sizeof(note),
-                   "seen=%u adopted=%u refused=%u mmr_leaf_count=%u "
-                   "admissible=%u mmr_root=%s", r.seen, r.adopted, r.refused, r.leaf_count,
-                   admissible, hex);
-    (void)zcl_dev_proof_phase_note(w->paths->phases, "verdict_mmr", note);
-}
-
 /* Every dimension this proof actually runs, in order. */
 static bool dp_worker_dimensions(struct dp_worker *w, char *why,
                                  size_t why_len)
@@ -15084,18 +15018,14 @@ static bool dp_worker_dimensions(struct dp_worker *w, char *why,
     if (!dp_worker_prefork(w, test->selected != 0, why, why_len)) return false;
     if (test->selected) dp_worker_test_preflight(w);
     if (test->selected) dp_worker_shadow_probe(w);
-    dp_worker_vmmr_open(w, test->selected != 0);
     bool passed = dp_worker_dimensions_run(w, lint, test, why, why_len);
     if (test->selected)
         zcl_dev_proof_retry_evidence_report(w->generation, w->execution.logs,
                                             w->execution.key, w->groups, w->paths->phases);
     if (!passed) {
-        dp_worker_vmmr_close(w);
-        dp_worker_vmmr_record(w, false);
         dp_worker_shadow_audit(w, false);
         return false;
     }
-    dp_worker_vmmr_close(w);
     proof_phase_mark(w->phases, "dimension_lint_and_test");
     return true;
 }
@@ -15201,9 +15131,9 @@ static bool proof_worker_body(const struct proof_paths *paths,
         goto done;
     published = dp_worker_publish(w, started_us, why, why_len);
     dp_worker_shadow_audit(w, published);
-    dp_worker_vmmr_record(w, published);
     if (published && w->bundle_built_prefork) zcl_dev_rootless_warm_bundle(&w->rootless_warm, paths->root, generation, &w->source_before, paths->phases, true);
 done:
+    zcl_dev_rootless_vmmr_finish(&w->vmmr, published, w->paths->phases);
     free(w);
     return published;
 }
