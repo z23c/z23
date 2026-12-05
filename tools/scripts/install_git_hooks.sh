@@ -79,29 +79,9 @@ else
     done
 fi
 
-# ---------------------------------------------------------------------------
-# Config scope: this worktree, and only this worktree.
-#
-# core.hooksPath is per-WORKTREE state. Every worktree builds its own
-# build/githooks out of its own source, so one value shared by the whole
-# repository arms every worktree with SOME OTHER checkout's hook binaries.
-# Two rules follow, and this script used to break both:
-#
-#   1. Only this worktree's scope is written. The previous version ran an
-#      UNSCOPED `git config --unset-all core.hooksPath`, which git resolves
-#      to the SHARED .git/config: running the documented `make setup` in a
-#      second worktree silently cleared the value every worktree without its
-#      own config.worktree was relying on. Every write and unset below
-#      carries --worktree.
-#   2. The value is RELATIVE. Git runs a hook with its working directory at
-#      the top of the invoking worktree and resolves a relative
-#      core.hooksPath against that directory (githooks(5)), so the single
-#      spelling `build/githooks` is correct in every worktree at once —
-#      including a worktree `git worktree add` cloned this config into, which
-#      otherwise inherits the spawning checkout's absolute path verbatim.
-#      Windows keeps an absolute, content-addressed generation path: the
-#      whole point there is that the directory changes identity whenever the
-#      binary does, so it cannot be a fixed relative name.
+# Each worktree owns its hooks. Git resolves a relative hooksPath from the
+# invoking worktree, so copied POSIX config still selects checkout-local files.
+# Windows uses an absolute path to its content-addressed hook generation.
 #
 # --worktree writes require the repository extension to be on. Enabling it is
 # a shared-config write, so it is announced rather than done silently.
@@ -127,9 +107,14 @@ else
     esac
 fi
 
-git -C "$ROOT" config --worktree --unset-all core.hooksPath 2>/dev/null || true
-git -C "$ROOT" config --worktree core.hooksPath "$configured_hook_dir" ||
-    fail "cannot write --worktree core.hooksPath (git >= 2.20 required)"
+# Preserve trailing newlines so an extra empty value also triggers repair.
+current_worktree_hooks="$(git -C "$ROOT" config --worktree --get-all core.hooksPath \
+    2>/dev/null || true; printf '.')"
+if [[ "$current_worktree_hooks" != "$configured_hook_dir"$'\n.' ]]; then
+    git -C "$ROOT" config --worktree --unset-all core.hooksPath 2>/dev/null || true
+    git -C "$ROOT" config --worktree core.hooksPath "$configured_hook_dir" ||
+        fail "cannot write --worktree core.hooksPath (git >= 2.20 required)"
+fi
 
 # Report what is actually in effect, read back from Git rather than assumed:
 # the old message named a path and a scope this script had not written.

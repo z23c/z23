@@ -7462,7 +7462,7 @@ static bool generation_hooks_configure(const char *generation, char *why,
         proof_why(why, why_len, "proof_generation_hooks_path_too_long");
         return false;
     }
-    const char *hooks_argv[] = {"git", "config", "--worktree",
+    const char *hooks_argv[] = {"git", "config", "--worktree", "--replace-all",
                                 "core.hooksPath", "build/githooks", NULL};
     char hooks_output[ZCL_DEVLOOP_OUTPUT_MAX];
     if (!git_capture(generation, hooks_argv, hooks_output,
@@ -7659,9 +7659,9 @@ static bool dp_generation_gitlink_command(const struct proof_paths *paths,
 }
 
 /* Check the generation out when it is not already there. */
-static bool dp_generation_checkout(const struct proof_paths *paths,
-                                   const char *generation, const char *local,
-                                   char *why, size_t why_len)
+static bool dp_generation_checkout_tree(const struct proof_paths *paths,
+                                        const char *generation, const char *local,
+                                        char *why, size_t why_len)
 {
     struct stat st;
     if (!dp_generation_clear_pruned(paths, generation)) {
@@ -7688,6 +7688,45 @@ static bool dp_generation_checkout(const struct proof_paths *paths,
     if (dp_generation_checkout_command(paths, argv, 30000, why, why_len)) return true;
     (void)platform_private_directory_remove_empty(generation);
     return false;
+}
+
+#if defined(__linux__)
+static bool dp_generation_arm_rootless_hooks(const char *generation,
+                                             char *why, size_t why_len)
+{
+    const char *top[] = {"git", "rev-parse", "--show-toplevel", NULL};
+    const char *read_ext[] = {"git", "config", "--local", "--get",
+                              "extensions.worktreeConfig", NULL};
+    const char *enable_ext[] = {"git", "config", "--local", "--replace-all",
+                                "extensions.worktreeConfig", "true", NULL};
+    char output[ZCL_DEVLOOP_OUTPUT_MAX];
+    if (!git_capture(generation, top, output, sizeof(output)) ||
+        strcmp(output, generation) != 0) {
+        proof_why(why, why_len, "proof_generation_hooks_unsafe_root");
+        return false;
+    }
+    if ((!git_capture(generation, read_ext, output, sizeof(output)) ||
+         strcmp(output, "true") != 0) &&
+        !git_capture(generation, enable_ext, output, sizeof(output))) {
+        proof_why(why, why_len, "proof_generation_worktree_config_enable_failed");
+        return false;
+    }
+    return generation_hooks_configure(generation, why, why_len);
+}
+#endif
+
+static bool dp_generation_checkout(const struct proof_paths *paths,
+                                   const char *generation, const char *local,
+                                   char *why, size_t why_len)
+{
+    if (!dp_generation_checkout_tree(paths, generation, local, why, why_len))
+        return false;
+#if defined(__linux__)
+    /* The confined build can install hook files, but cannot write Git config. */
+    if (zcl_dev_rootless_confinement_armed())
+        return dp_generation_arm_rootless_hooks(generation, why, why_len);
+#endif
+    return true;
 }
 
 /* A retried exact pair reuses its private generation. Fuzz depfiles are not
@@ -8624,7 +8663,12 @@ static bool generation_prepare(const struct proof_paths *paths,
         return false;
     if (!dp_generation_dependencies(paths->root, generation, why, why_len))
         return false;
+#if defined(__linux__)
+    if (!zcl_dev_rootless_confinement_armed() &&
+        !generation_hooks_configure(generation, why, why_len))
+#else
     if (!generation_hooks_configure(generation, why, why_len))
+#endif
         return false;
     dp_generation_stage_note(paths, "generation_dependencies_us",
                              stage_started_us);

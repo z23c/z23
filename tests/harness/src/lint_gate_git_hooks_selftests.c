@@ -13,6 +13,7 @@
 
 #if defined(ZCL_TESTING) && !defined(_WIN32)
 
+#include "dev_proof.h"
 #include "lint_gate_selftests.h"
 #include "refresh_git_hooks.h"
 
@@ -390,6 +391,67 @@ static int hooks_idempotent_checks(struct hooks_fx *fx)
     return bad;
 }
 
+#if defined(__linux__)
+static int hooks_rootless_checkout(const struct hooks_fx *fx)
+{
+    pid_t pid = fork_with_retry();
+    if (pid < 0)
+        return 1;
+    if (pid == 0) {
+        char why[256];
+        environ = (char **)fx->genv.vp;
+        if (setenv("ZCL_DEV_PROOF_ROOTLESS", "1", 1) != 0 ||
+            setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) != 0)
+            _exit(1);
+        if (!zcl_dev_proof_test_generation_checkout(fx->repo, fx->wt_a,
+                                                    "HEAD", why, sizeof why)) {
+            fprintf(stderr, "rootless generation checkout: %s\n", why);
+            _exit(1);
+        }
+        _exit(0);
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+static int hooks_install_readonly(struct hooks_fx *fx)
+{
+    const char *const gdir_args[] = {"rev-parse", "--absolute-git-dir", NULL};
+    const char *const scoped[] = {"config", "--worktree", "--get-all",
+                                  "core.hooksPath", NULL};
+    char gdir[PATH_MAX];
+    if (hooks_expect(fx, fx->wt_a, scoped, HOOKS_ARMED, "pre-armed generation") ||
+        hooks_value(fx, fx->wt_a, gdir_args, gdir, sizeof gdir) != 0 ||
+        !gdir[0] || chmod(gdir, 0500) != 0)
+        return 1;
+    int bad = hooks_install_check(fx, fx->wt_a);
+    return (chmod(gdir, 0700) != 0) | bad;
+}
+
+int t_git_hooks_rootless_checkout(void)
+{
+    int failures = 0;
+    struct hooks_fx *fx = hooks_fx_new();
+    TEST("[lint-gate] rootless checkout pre-arms hooks for a read-only Git directory") {
+        ASSERT(fx != NULL);
+        ASSERT(hooks_fx_base(fx, HOOKS_BASE_PREFIX "_rootless") == 0);
+        ASSERT(dip_join(fx->repo, sizeof fx->repo, fx->base, "repo") == 0);
+        ASSERT(dip_join(fx->wt_a, sizeof fx->wt_a, fx->base, "proof") == 0);
+        ASSERT(hooks_repo_seed(fx, fx->repo) == 0);
+        ASSERT(hooks_rootless_checkout(fx) == 0);
+        ASSERT(hooks_hook_armed(fx->wt_a) != 0);
+        ASSERT(hooks_install_readonly(fx) == 0);
+        PASS();
+    } _test_next:;
+    hooks_fx_free(fx);
+    return failures;
+}
+#endif
+
 /* Writes a marker pre-commit hook into wt, then makes one commit there so
  * Git runs whatever hooksPath resolves to in that worktree. */
 static int hooks_mark_hook(const struct hooks_fx *fx, const char *wt,
@@ -488,6 +550,12 @@ int t_git_hooks_installer_idempotent(void)
         ASSERT(fx != NULL);
         ASSERT(setup == 0);
         ASSERT(hooks_idempotent_checks(fx) == 0);
+#if defined(__linux__)
+        char pre[PATH_MAX];
+        ASSERT(dip_join(pre, sizeof pre, fx->wt_a, HOOKS_ARMED "/pre-push") == 0);
+        ASSERT(unlink(pre) == 0);
+        ASSERT(hooks_install_readonly(fx) == 0);
+#endif
         PASS();
     } _test_next:;
     hooks_fx_free(fx);

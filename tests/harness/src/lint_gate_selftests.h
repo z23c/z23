@@ -407,6 +407,9 @@ int t_git_hooks_gate_rejects_noop_pre_commit(void);
 int t_git_hooks_installer_scope(void);
 int t_git_hooks_installer_relative_hooks_path(void);
 int t_git_hooks_installer_idempotent(void);
+#if defined(__linux__)
+int t_git_hooks_rootless_checkout(void);
+#endif
 int t_git_hooks_refresh_updates_armed_only(void);
 int t_git_hooks_quiet_stale_residue(void);
 int t_git_hooks_quiet_env_suppresses(void);

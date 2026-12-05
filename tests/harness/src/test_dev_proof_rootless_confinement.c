@@ -11,6 +11,9 @@
 
 #include "dev_proof_budget.h"
 #include "dev_proof_rootless_confinement.h"
+#if defined(__linux__)
+#include "lint_gate_selftests.h"
+#endif
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
@@ -417,6 +420,7 @@ int test_dev_proof_rootless_confinement(void)
     failures += check_child("same-UID proof child has only its scoped file access",
                             enforcement_child, 0);
 #if defined(__linux__)
+    failures += t_git_hooks_rootless_checkout();
     failures += check_child("Landlock PTYs and staged publication preserve scoped denials",
                             pty_child, 0);
 #endif
