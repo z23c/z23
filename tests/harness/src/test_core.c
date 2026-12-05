@@ -437,6 +437,112 @@ static int test_core_stream_grow_and_varint(void)
     return failures;
 }
 
+#if !defined(_WIN32)
+static bool test_core_tmpfile_roundtrip(FILE *f)
+{
+    const char payload[] = "tmpfile";
+    char observed[sizeof(payload)] = {0};
+    return fwrite(payload, 1, sizeof(payload), f) == sizeof(payload) &&
+           fflush(f) == 0 && fseek(f, 0, SEEK_SET) == 0 &&
+           fread(observed, 1, sizeof(observed), f) == sizeof(observed) &&
+           memcmp(observed, payload, sizeof(payload)) == 0;
+}
+
+static bool test_core_tmpfile_at(const char *dir)
+{
+    FILE *f = tmpfile();
+    if (!f) return false;
+    struct stat st;
+    bool ok = fstat(fileno(f), &st) == 0 && st.st_nlink == 0;
+#if defined(__linux__)
+    char fdpath[64], target[PATH_MAX];
+    int npath = snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fileno(f));
+    ssize_t n = npath > 0 ? readlink(fdpath, target, sizeof(target) - 1) : -1;
+    if (n >= 0) target[n] = '\0';
+    char prefix[PATH_MAX];
+    int nprefix = snprintf(prefix, sizeof(prefix), "%s/z23-test.", dir);
+    ok = nprefix > 0 && n > nprefix &&
+         strncmp(target, prefix, (size_t)nprefix) == 0 &&
+         n >= 10 && strcmp(target + n - 10, " (deleted)") == 0 && ok;
+#else
+    (void)dir;
+#endif
+    ok = test_core_tmpfile_roundtrip(f) && ok;
+    return fclose(f) == 0 && ok;
+}
+
+static bool test_core_tmpfile_slashed(const char *dir)
+{
+    char slashed[PATH_MAX];
+    int n = snprintf(slashed, sizeof(slashed), "%s/", dir);
+    return n > 0 && (size_t)n < sizeof(slashed) &&
+           setenv("TMPDIR", slashed, 1) == 0 && test_core_tmpfile_at(dir);
+}
+
+static bool test_core_tmpfile_nonexistent(const char *dir)
+{
+    char missing[PATH_MAX];
+    int n = snprintf(missing, sizeof(missing), "%s/nonexistent", dir);
+    bool env_set = n > 0 && (size_t)n < sizeof(missing) &&
+                   setenv("TMPDIR", missing, 1) == 0;
+    FILE *f = env_set ? tmpfile() : NULL;
+    if (f) fclose(f);
+    return !f && env_set;
+}
+
+static bool test_core_tmpdir_empty(const char *dir)
+{
+    DIR *entries = opendir(dir);
+    if (!entries) return false;
+    bool empty = true;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) { empty = errno == 0; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        empty = false;
+        break;
+    }
+    return closedir(entries) == 0 && empty;
+}
+
+static bool test_core_tmpfile_cleanup(const char *dir, const char *old,
+                                      const char *saved, bool saved_ok, bool created)
+{
+    bool restored = old ? saved_ok && setenv("TMPDIR", saved, 1) == 0
+                        : unsetenv("TMPDIR") == 0;
+    bool empty = true, removed = true;
+    if (created) {
+        empty = test_core_tmpdir_empty(dir);
+        removed = rmdir(dir) == 0;
+    }
+    return restored && empty && removed;
+}
+
+static int test_core_tmpfile_tmpdir(void)
+{
+    int failures = 0;
+    printf("tmpfile honors private TMPDIR and unlinks its stream... ");
+    char dir[PATH_MAX] = {0}, saved[PATH_MAX];
+    const char *old = getenv("TMPDIR");
+    int saved_n = old ? snprintf(saved, sizeof(saved), "%s", old) : 0;
+    bool saved_ok = !old || (saved_n >= 0 && (size_t)saved_n < sizeof(saved));
+    bool created = saved_ok && test_mkdtemp(dir, sizeof(dir), "tmpfile") != NULL;
+    bool ready = created;
+    if (ready) ready = setenv("TMPDIR", dir, 1) == 0;
+    bool ok = ready && test_core_tmpfile_at(dir);
+    if (ready) {
+        bool slashed = test_core_tmpfile_slashed(dir);
+        bool nonexistent = test_core_tmpfile_nonexistent(dir);
+        ok = slashed && nonexistent && ok;
+    }
+    bool clean = test_core_tmpfile_cleanup(dir, old, saved, saved_ok, created);
+    if (ok && clean) printf("OK\n");
+    else { printf("FAIL\n"); failures++; }
+    return failures;
+}
+#endif
+
 int test_core(void)
 {
 #if defined(_WIN32)
@@ -457,6 +563,9 @@ int test_core(void)
     failures += test_core_rand_recover_and_compact_size();
     failures += test_core_compact_edge_values();
     failures += test_core_stream_grow_and_varint();
+#if !defined(_WIN32)
+    failures += test_core_tmpfile_tmpdir();
+#endif
     return failures;
 }
 

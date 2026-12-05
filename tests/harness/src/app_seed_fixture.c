@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "test/test_core.h"
 #include "test/app_seed_fixture.h"
 #include "test/host_tool_capture.h"
 

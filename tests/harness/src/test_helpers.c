@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Shared test helper functions. */
 
+#define ZCL_TEST_TMPFILE_IMPL
 #include "test/test_core.h"
 #include "consensus/params.h"
 #include "services/chain_evidence_authority_service.h"
@@ -14,6 +15,44 @@
 #include <signal.h>
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#endif
+
+#if !defined(_WIN32)
+FILE *zcl_test_tmpfile(void)
+{
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) {
+#ifdef P_tmpdir
+        dir = P_tmpdir;
+#else
+        dir = "/" "tmp";
+#endif
+    }
+    size_t len = strlen(dir);
+    if (len >= PATH_MAX) { errno = ENAMETOOLONG; return NULL; }
+    while (len > 1 && dir[len - 1] == '/') len--;
+    char path[PATH_MAX];
+    int n = len == 1 && dir[0] == '/'
+                ? snprintf(path, sizeof(path), "/z23-test.XXXXXX")
+                : snprintf(path, sizeof(path), "%.*s/z23-test.XXXXXX", (int)len, dir);
+    if (n < 0 || (size_t)n >= sizeof(path)) { errno = ENAMETOOLONG; return NULL; }
+    int fd = mkstemp(path);
+    if (fd < 0) return NULL;
+    while (unlink(path) != 0) {
+        if (errno == EINTR) continue;
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+        return NULL;
+    }
+    FILE *stream = fdopen(fd, "w+b");
+    if (!stream) {
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+    }
+    return stream;
+}
 #endif
 
 /* Reset the process-global singletons that leak across groups in the

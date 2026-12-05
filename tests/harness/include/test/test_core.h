@@ -395,6 +395,12 @@ static inline char *test_mksockdir(char *buf, size_t n, const char *prefix,
 }
 
 /* Shared helper functions */
+FILE *zcl_test_tmpfile(void);
+#if !defined(_WIN32) && !defined(ZCL_TEST_TMPFILE_IMPL)
+#if defined(ZCL_TESTING)
+#define tmpfile() zcl_test_tmpfile()
+#endif
+#endif
 int test_soak_runner(void);
 int check_hex(const unsigned char *data, size_t len, const char *expected);
 void test_hex_to_bytes(const char *hex, uint8_t *out, int len);
