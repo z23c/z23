@@ -1451,6 +1451,7 @@ DEVLOOP_SRCS = $(filter-out $(DEV_ONLY_SRCS),$(DEVLOOP_ALL_SRCS))
 # Native command adapter (registry-backed CLI). Release-visible: core/ops/
 # discover leaves ship in the release binary, so this is part of ALL_SRCS
 # rather than the dev-only lane. Header path -Itools is provided by TOOLS_INCLUDES.
+# The command wildcard registers cli_render_bundle_handoff.c for native builds.
 COMMAND_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(sort $(wildcard tools/command/*.c tools/mcp/*.c)))
 COMMAND_SRCS += contexts/commons/packages/zutf8/src/zutf8.c

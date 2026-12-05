@@ -92,4 +92,12 @@ size_t zcl_cli_render_contrib(const struct json_value *root,
                               const struct zcl_cli_render_env *env,
                               char *out, size_t cap);
 
+bool zcl_cli_is_bundle_handoff(const char *command_path);
+
+/* Render volunteer bundle handoff results for a human terminal. */
+size_t zcl_cli_render_bundle_handoff(const struct json_value *root,
+                                     const char *command_path,
+                                     const struct zcl_cli_render_env *env,
+                                     char *out, size_t cap);
+
 #endif /* ZCL_CLI_RENDER_H */

@@ -3894,6 +3894,97 @@ static int test_contrib_human(void)
     return failures;
 }
 
+#define HANDOFF_DOC(data) "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":" data "}"
+#define HANDOFF_SHA "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define HANDOFF_PATH "test-tmp/a path that must remain whole at forty columns/" HANDOFF_SHA ".bundle"
+
+static int test_bundle_handoff(void)
+{
+    static const struct {
+        const char *command, *doc, *title, *fields[7];
+    } cases[] = {
+        {"dev.land.send", HANDOFF_DOC("{\"lane\":\"volunteer\",\"commit\":\"" HANDOFF_SHA
+            "\",\"bundle\":\"" HANDOFF_PATH "\",\"bundle_sha256\":\"" HANDOFF_SHA
+            "\",\"offer\":\"patch.offer\",\"license_grant\":\"verified\","
+            "\"license_grant_auto_created\":true,\"ready\":\"READY volunteer\","
+            "\"next_action\":\"Offer the bundle\"}"), "Z23 Patch Bundle Ready",
+            {"Lane:     volunteer", "Commit:   " HANDOFF_SHA, "Bundle:   " HANDOFF_PATH,
+             "Offer:    patch.offer", "License:  VERIFIED (auto-created)",
+             "READY:    READY volunteer", "Next:     Offer the bundle"}},
+        {"dev.land.send", HANDOFF_DOC("{\"bundle\":\"patch\",\"bundle_sha256\":\"" HANDOFF_SHA
+            "\",\"license_grant\":\"verified\",\"license_grant_sha256\":\"" HANDOFF_SHA "\"}"),
+            "Z23 Patch Bundle Ready", {"License:  VERIFIED (" HANDOFF_SHA ")"}},
+        {"dev.land.send", HANDOFF_DOC("{\"bundle\":\"patch\",\"bundle_sha256\":\"" HANDOFF_SHA
+            "\",\"license_grant\":\"missing\",\"license_grant_hint\":\"Attach a grant\"}"),
+            "Z23 Patch Bundle Ready", {"License:  MISSING", "Hint:     Attach a grant"}},
+        {"fleet.bundle.offer", HANDOFF_DOC("{\"root\":\"" HANDOFF_SHA "\",\"sha256\":\"" HANDOFF_SHA
+            "\",\"size\":42,\"announced\":2}"), "Z23 Bundle Offered",
+            {"Root:     " HANDOFF_SHA, "Size:     42 bytes", "SHA256:   " HANDOFF_SHA,
+             "Announced: 2 (peers notified)", "Next:     z23 zcode package peers --root=" HANDOFF_SHA}},
+        {"fleet.bundle.offer", HANDOFF_DOC("{\"root\":\"" HANDOFF_SHA "\",\"size\":42,\"announced\":0}"),
+            "Z23 Bundle Offered", {"Announced: 0 (local only -- retry if needed)"}},
+        {"fleet.bundle.fetch", HANDOFF_DOC("{\"out\":\"" HANDOFF_PATH "\",\"sha256\":\"" HANDOFF_SHA
+            "\",\"size\":42,\"source\":\"board_post\",\"post_id\":\"" HANDOFF_SHA "\"}"),
+            "Z23 Bundle Fetched", {"File:     " HANDOFF_PATH, "Size:     42 bytes",
+                                  "SHA256:   " HANDOFF_SHA, "Source:   board_post (" HANDOFF_SHA ")"}},
+        {"fleet.bundle.fetch", HANDOFF_DOC("{\"path\":\"" HANDOFF_PATH "\",\"sha256\":\"" HANDOFF_SHA
+            "\",\"size\":42,\"source\":\"swarm\"}"),
+            "Z23 Bundle Fetched", {"File:     " HANDOFF_PATH, "Source:   swarm"}},
+        {"zcode.package.peers", HANDOFF_DOC("{\"served_count\":2,\"last_served_peer\":\"peer-1\","
+            "\"last_served_at\":\"2026-12-05T12:00:00Z\",\"last_served_bytes\":42}"),
+            "Z23 Bundle Pickup Status", {"Status:   SERVED (2x, full bundle serialized)\n",
+                "Last by:  peer-1 at 2026-12-05T12:00:00Z (42 bytes)"}},
+        {"zcode.package.peers", HANDOFF_DOC("{\"served_count\":0}"), "Z23 Bundle Pickup Status",
+            {"Status:   WAITING FOR PICKUP (served_count=0)\n"}},
+    };
+    int failures = 0;
+    TEST("bundle handoff renders complete ASCII fields at 40 and 80 columns") {
+        char out[4096];
+        for (int width = 40; width <= 80; width += 40) {
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                size_t n = contrib_at(cases[i].command, cases[i].doc, width, true, out, sizeof(out));
+                ASSERT(n > 0 && n == strlen(out) && cr_pure_ascii(out));
+                ASSERT(strncmp(out, cases[i].title, strlen(cases[i].title)) == 0);
+                for (size_t j = 0; j < 7u && cases[i].fields[j]; ++j)
+                    ASSERT(strstr(out, cases[i].fields[j]) != NULL);
+                ASSERT(contrib_at(cases[i].command, cases[i].doc, width, false, out, n) == 0);
+                struct zcl_cli_render_env env = cr_env(width, false);
+                env.human = false;
+                ASSERT(zcl_cli_render_doc(cases[i].doc, strlen(cases[i].doc),
+                                          cases[i].command, &env, out, sizeof(out)) == 0);
+            }
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bundle_handoff_fallback(void)
+{
+    int failures = 0;
+    TEST("bundle handoff declines unrecognized shapes") {
+        static const struct { const char *command, *doc; } unknown[] = {
+            {"dev.land.send", HANDOFF_DOC("{\"commit\":\"" HANDOFF_SHA "\"}")},
+            {"fleet.bundle.offer", HANDOFF_DOC("{\"root\":false}")},
+            {"fleet.bundle.offer", HANDOFF_DOC("{\"root\":\"a\"}")},
+            {"fleet.bundle.fetch", HANDOFF_DOC("{\"state\":\"pending\",\"path\":\"patch\"}")},
+            {"zcode.package.peers", HANDOFF_DOC("{\"peers\":[]}")},
+            {"zcode.package.peers", HANDOFF_DOC("{\"served_count\":\"0\"}")},
+            {"zcode.package.peers", HANDOFF_DOC("{\"served_count\":1}")},
+            {"fleet.bundle.fetch", "{\"schema\":\"zcl.result.v1\",\"ok\":false}"},
+        };
+        char out[4096];
+        for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); ++i)
+            ASSERT(contrib_at(unknown[i].command, unknown[i].doc, 40, false, out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#undef HANDOFF_PATH
+#undef HANDOFF_SHA
+#undef HANDOFF_DOC
+
 /* ── group entry ───────────────────────────────────────────────────── */
 
 int test_cli_render(void)
@@ -3901,6 +3992,8 @@ int test_cli_render(void)
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
     failures += test_contrib_human();
+    failures += test_bundle_handoff();
+    failures += test_bundle_handoff_fallback();
     failures += test_pcn_vitals_render();
     failures += test_pcn_vitals_spare_header();
     failures += test_pcn_vitals_roster_hint();
