@@ -1,0 +1,240 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
+ * Purpose: Validate and install the proof child's rootless filesystem grants. */
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
+#include "dev_proof_rootless_confinement.h"
+
+#include "platform/os_sandbox.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+enum zcl_dev_proof_rootless_backend zcl_dev_proof_rootless_backend(void)
+{
+#if defined(__linux__)
+    /* ABI 3 is the first that blocks truncate(2) on read-only paths. */
+    if (os_sandbox_landlock_abi() >= 3)
+        return ZCL_DEV_PROOF_ROOTLESS_LANDLOCK;
+#elif defined(__APPLE__)
+    if (os_sandbox_package_confinement() == OS_SANDBOX_PACKAGE_CONFINEMENT_SEATBELT)
+        return ZCL_DEV_PROOF_ROOTLESS_SEATBELT;
+#endif
+    return ZCL_DEV_PROOF_ROOTLESS_NONE;
+}
+
+const char *zcl_dev_proof_rootless_backend_name(enum zcl_dev_proof_rootless_backend b)
+{
+    switch (b) {
+    case ZCL_DEV_PROOF_ROOTLESS_LANDLOCK: return "landlock";
+    case ZCL_DEV_PROOF_ROOTLESS_SEATBELT: return "seatbelt";
+    default: return "none";
+    }
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+/* Match the existing Seatbelt package profile's limit on both backends. */
+enum { MAX_PROOF_GRANTS = 128 };
+
+static bool valid_path(const char *path)
+{
+    if (!path || path[0] != '/') return false;
+    if (path[1] == '\0') return true;
+    for (const char *part = path + 1;;) {
+        size_t len = strcspn(part, "/");
+        if (len == 0 || (len == 1 && part[0] == '.') ||
+            (len == 2 && part[0] == '.' && part[1] == '.'))
+            return false;
+        if (part[len] == '\0') return true;
+        part += len + 1;
+    }
+}
+
+static bool contains_path(const char *root, const char *path)
+{
+    if (strcmp(root, "/") == 0) return true;
+    size_t len = strlen(root);
+    return strncmp(root, path, len) == 0 && (path[len] == '/' || path[len] == '\0');
+}
+
+static struct zcl_result validate_policy(
+    const struct zcl_dev_proof_rootless_policy *policy, size_t rw_count)
+{
+    if (!valid_path(policy->scratch_rw_dir) || strcmp(policy->scratch_rw_dir, "/") == 0)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "invalid proof scratch directory");
+    const char *extra = policy->extra_rw_dir;
+    if (extra && (!valid_path(extra) || strcmp(extra, "/") == 0))
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "invalid extra proof scratch directory");
+    if (policy->ro_count > MAX_PROOF_GRANTS - rw_count)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "too many proof directory grants");
+    if (policy->ro_count && !policy->ro_dirs)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "read-only directory list is NULL");
+    return ZCL_OK;
+}
+
+static bool paths_overlap(const char *a, const char *b)
+{
+    return contains_path(a, b) || contains_path(b, a);
+}
+
+static struct zcl_result add_read_grants(
+    struct os_sandbox_path_rule *rules, size_t rw_count,
+    const struct zcl_dev_proof_rootless_policy *policy)
+{
+    for (size_t i = 0; i < policy->ro_count; ++i) {
+        const char *path = policy->ro_dirs[i];
+        if (!valid_path(path))
+            return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
+                           "invalid read-only proof directory at index %zu", i);
+        for (size_t j = 0; j < rw_count; ++j) {
+            if (paths_overlap(path, rules[j].path))
+                return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
+                               "read-only proof directory %zu overlaps scratch", i);
+        }
+        rules[rw_count + i] = (struct os_sandbox_path_rule){
+            .path = path, .allow_read = true, .allow_execute = policy->allow_exec,
+        };
+    }
+    return ZCL_OK;
+}
+
+static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t index)
+{
+    struct stat st;
+#if defined(__linux__)
+    int fd = os_sandbox_open_grant(rule->path);
+    if (fd < 0)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "open proof grant %zu: %s",
+                       index, strerror(errno));
+    rule->has_fd = true;
+    rule->fd = fd;
+    int rc = fstat(fd, &st);
+#else
+    /* Seatbelt matches paths. Require the caller's canonical spelling and
+     * trusted ancestors that stay stable for the lifetime of the sandbox. */
+    char resolved[PATH_MAX];
+    if (!realpath(rule->path, resolved))
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "resolve proof grant %zu: %s",
+                       index, strerror(errno));
+    if (strcmp(rule->path, resolved) != 0)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
+                       "proof grant %zu must be a canonical, symlink-free path", index);
+    int rc = stat(resolved, &st);
+#endif
+    if (rc != 0)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "stat proof grant %zu: %s",
+                       index, strerror(errno));
+    if (!S_ISDIR(st.st_mode))
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
+                       "proof grant %zu must be a directory", index);
+    return ZCL_OK;
+}
+
+static struct zcl_result restrict_child(const struct os_sandbox_path_rule *rules,
+                                        size_t count, bool allow_exec)
+{
+#if defined(__linux__)
+    if (!os_sandbox_no_new_privs())
+        return ZCL_ERR(OS_SANDBOX_ERR_NO_NEW_PRIVS,
+                       "cannot set no_new_privs and disable dumpability");
+    struct zcl_result result = os_sandbox_landlock_restrict(rules, count);
+    if (!result.ok) return result;
+    /* The Landlock facade implies EXECUTE from READ when every rule's
+     * execute bit is clear. Deny both exec entry points in that mode. */
+    if (!allow_exec) {
+        static const int denied[] = { SYS_execve, SYS_execveat };
+        return os_sandbox_seccomp_deny(denied, sizeof(denied) / sizeof(denied[0]), false);
+    }
+    return ZCL_OK;
+#else
+    (void)allow_exec;
+    return os_sandbox_package_restrict(rules, count);
+#endif
+}
+
+static struct zcl_result apply_grants(struct os_sandbox_path_rule *rules,
+                                      size_t count, bool allow_exec)
+{
+    struct zcl_result result = ZCL_OK;
+    for (size_t i = 0; i < count; ++i) {
+        result = prepare_grant(&rules[i], i);
+        if (!result.ok) break;
+    }
+    if (result.ok) result = restrict_child(rules, count, allow_exec);
+    for (size_t i = 0; i < count; ++i)
+        if (rules[i].has_fd) (void)close(rules[i].fd);
+    return result;
+}
+
+static struct zcl_result confine(const struct zcl_dev_proof_rootless_policy *policy)
+{
+    if (!policy)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "proof confinement policy is NULL");
+    size_t rw_count = policy->extra_rw_dir ? 2u : 1u;
+    struct zcl_result result = validate_policy(policy, rw_count);
+    if (!result.ok) return result;
+    struct os_sandbox_path_rule rules[MAX_PROOF_GRANTS] = {0};
+    for (size_t i = 0; i < rw_count; ++i) {
+        rules[i] = (struct os_sandbox_path_rule){
+            .path = i == 0 ? policy->scratch_rw_dir : policy->extra_rw_dir,
+            .allow_read = true, .allow_write = true, .allow_create = true,
+            .allow_execute = policy->allow_exec,
+        };
+    }
+    result = add_read_grants(rules, rw_count, policy);
+    if (!result.ok) return result;
+    if (zcl_dev_proof_rootless_backend() == ZCL_DEV_PROOF_ROOTLESS_NONE)
+        return ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
+                       "proof confinement requires Landlock ABI >= 3 or Seatbelt");
+    return apply_grants(rules, rw_count + policy->ro_count, policy->allow_exec);
+}
+#endif
+
+bool zcl_dev_proof_rootless_available(void)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    if (zcl_dev_proof_rootless_backend() == ZCL_DEV_PROOF_ROOTLESS_NONE) return false;
+    pid_t child = fork();
+    if (child < 0) return false;
+    if (child == 0) {
+        struct os_sandbox_path_rule probe = { .path = "/", .allow_read = true };
+        _exit(apply_grants(&probe, 1, false).ok ? 0 : 1);
+    }
+    int status;
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    return reaped == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#else
+    return false;
+#endif
+}
+
+bool zcl_dev_proof_rootless_confine_child(
+    const struct zcl_dev_proof_rootless_policy *policy, char *why, size_t why_cap)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    struct zcl_result result = confine(policy);
+#else
+    (void)policy;
+    struct zcl_result result = ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
+                                       "proof confinement is unavailable on this OS");
+#endif
+    if (why && why_cap)
+        (void)snprintf(why, why_cap, "%s", result.ok ? "" : result.message);
+    return result.ok;
+}
