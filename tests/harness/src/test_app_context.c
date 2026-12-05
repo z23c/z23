@@ -4,6 +4,8 @@
 
 #include "config/boot.h"
 #include "config/args.h"
+#include "config/command_catalog.h"
+#include "command/cli_render.h"
 #include "controllers/observation_site_controller.h"
 #include "net/addrman.h"
 #include "net/connman.h"
@@ -978,10 +980,10 @@ static int app_context_check_profile_surfaces(void)
 /* Parse the node flags `z23 <flag>` with stdout redirected to an unnamed
  * temp file; *rc_out is the parser's exit code. Returns the captured text
  * (malloc'd, NUL-terminated), or NULL when capture or the restore failed. */
-static char *appctx_capture_help(const char *flag, size_t *len_out,
-                                 int *rc_out)
+static char *appctx_capture_help(const char *argv0, const char *flag,
+                                 size_t *len_out, int *rc_out)
 {
-    char *argv[] = { "z23", (char *)flag };
+    char *argv[] = { (char *)argv0, (char *)flag };
     struct app_context ctx;
     bool show_metrics = false;
     FILE *tmp = tmpfile();
@@ -1032,13 +1034,35 @@ static size_t appctx_count_lines(const char *s)
     return n;
 }
 
+/* Start-here text is pure single-width ASCII and stays on an 80-column
+ * terminal with room for the cursor. */
+static bool appctx_help_ascii_cols(const char *s, size_t max_cols)
+{
+    size_t col = 0;
+    if (!s)
+        return false;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '\n') {
+            if (col > max_cols)
+                return false;
+            col = 0;
+            continue;
+        }
+        if (c < 0x20 || c > 0x7e)
+            return false;
+        col++;
+    }
+    return col <= max_cols;
+}
+
 static int test_help_start_here_block(void)
 {
     int failures = 0;
     size_t short_len = 0, all_len = 0;
     int short_rc = -1, all_rc = -1;
-    char *shortb = appctx_capture_help("--help", &short_len, &short_rc);
-    char *allb = appctx_capture_help("--help-all", &all_len, &all_rc);
+    char *shortb = appctx_capture_help("z23", "--help", &short_len, &short_rc);
+    char *allb = appctx_capture_help("z23", "--help-all", &all_len, &all_rc);
     APPCTX_CHECK("help captured", shortb && allb);
     APPCTX_CHECK("--help and --help-all exit 0 from the flag parser",
                  short_rc == 0 && all_rc == 0);
@@ -1049,15 +1073,22 @@ static int test_help_start_here_block(void)
     }
     APPCTX_CHECK("--help starts with the Start here block",
                  strncmp(shortb, "Start here:\n", 12) == 0);
-    APPCTX_CHECK("--help block is at most 8 lines",
-                 appctx_count_lines(shortb) <= 8);
+    APPCTX_CHECK("--help block is 10 lines",
+                 appctx_count_lines(shortb) == 10);
     APPCTX_CHECK("--help names status, wiki, card, discover help, --help-all",
                  strstr(shortb, "z23 status") && strstr(shortb, "z23 wiki") &&
                  strstr(shortb, "z23 card") &&
                  strstr(shortb, "z23 discover help") &&
                  strstr(shortb, "--help-all"));
+    APPCTX_CHECK("--help names lab run and fleet doctor",
+                 strstr(shortb, "z23 lab run <file.c>   "
+                        "Compile and run one C23 file in a sandbox") &&
+                 strstr(shortb, "z23 fleet doctor       "
+                        "Check your Personal Compute Network health"));
     APPCTX_CHECK("--help names the app front door",
                  strstr(shortb, "z23 app ") != NULL);
+    APPCTX_CHECK("--help stays within 78 ASCII columns",
+                 appctx_help_ascii_cols(shortb, 78));
     APPCTX_CHECK("--help-all keeps the full command list and node options",
                  strstr(allb, "Agent/operator API commands") &&
                  strstr(allb, "-datadir=<dir>") &&
@@ -1067,6 +1098,127 @@ static int test_help_start_here_block(void)
                  strstr(allb, "z23 zclassic23") == NULL);
     free(shortb);
     free(allb);
+    return failures;
+}
+
+/* A full argv[0] path must not wrap the Start-here block. */
+static int test_help_prog_basename_slash(void)
+{
+    int failures = 0;
+    size_t len = 0;
+    int rc_slash = -1, rc_mixed = -1;
+    char *slash = appctx_capture_help(
+        "/opt/z23/lanes/grok-ux-start-here-and-app-menu-1205/build/bin/z23-dev",
+        "--help", &len, &rc_slash);
+    char *mixed = appctx_capture_help("/opt/z23/build/bin\\z23-dev",
+                                      "--help", &len, &rc_mixed);
+    APPCTX_CHECK("slash and mixed help captured",
+                 slash && mixed && rc_slash == 0 && rc_mixed == 0);
+    if (!slash || !mixed) {
+        free(slash);
+        free(mixed);
+        return failures;
+    }
+    APPCTX_CHECK("slash argv0 prints z23-dev",
+                 strstr(slash, "z23-dev lab run <file.c>") &&
+                 strstr(slash, "z23-dev fleet doctor") &&
+                 strstr(slash, "/opt/") == NULL);
+    APPCTX_CHECK("later separator wins",
+                 strstr(mixed, "\n  z23-dev fleet doctor") &&
+                 strstr(mixed, "/opt/") == NULL);
+    APPCTX_CHECK("slash basename help fits 78 ASCII columns",
+                 appctx_help_ascii_cols(slash, 78) &&
+                 appctx_help_ascii_cols(mixed, 78));
+    free(slash);
+    free(mixed);
+    return failures;
+}
+
+/* A Windows argv[0] uses backslash. A trailing separator falls back to z23. */
+static int test_help_prog_basename_bslash(void)
+{
+    int failures = 0;
+    size_t len = 0;
+    int rc_bslash = -1, rc_empty = -1;
+    char *bslash = appctx_capture_help(
+        "D:\\very\\long\\windows\\checkout\\path\\that\\wraps\\an\\eighty"
+        "\\column\\terminal\\bin\\z23",
+        "--help", &len, &rc_bslash);
+    char *empty = appctx_capture_help("D:\\bin\\", "--help", &len, &rc_empty);
+    APPCTX_CHECK("backslash help captured",
+                 bslash && empty && rc_bslash == 0 && rc_empty == 0);
+    if (!bslash || !empty) {
+        free(bslash);
+        free(empty);
+        return failures;
+    }
+    APPCTX_CHECK("backslash argv0 prints z23",
+                 strstr(bslash, "\n  z23 lab run <file.c>") &&
+                 strstr(bslash, "D:") == NULL &&
+                 strstr(bslash, "windows") == NULL);
+    APPCTX_CHECK("trailing separator falls back to z23",
+                 strstr(empty, "\n  z23 lab run <file.c>") &&
+                 strstr(empty, "D:") == NULL);
+    APPCTX_CHECK("backslash basename help fits 78 ASCII columns",
+                 appctx_help_ascii_cols(bslash, 78) &&
+                 appctx_help_ascii_cols(empty, 78));
+    free(bslash);
+    free(empty);
+    return failures;
+}
+
+/* The seven person-journey verbs on `z23 app`, in plain English, and
+ * whole on an 80-column menu. A cut cell is marked with U+2026. */
+static int test_app_menu_plain_summaries(void)
+{
+    static const struct {
+        const char *path;
+        const char *summary;
+    } rows[] = {
+        { "app.list", "See apps you can open, copy, and share" },
+        { "app.open", "Launch an installed app locally" },
+        { "app.copy", "Make your own editable copy of an app" },
+        { "app.save", "Save edits to your app copy" },
+        { "app.build", "Build your app copy from source" },
+        { "app.share", "Sign and export your copy as a .z23share file" },
+        { "app.receive", "Verify and install a friend's .z23share file" },
+    };
+    int failures = 0;
+    char doc[ZCL_COMMAND_BRANCH_BUDGET + 1];
+    char rendered[16384];
+    struct zcl_cli_render_env env;
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    size_t n;
+    size_t out_n;
+    bool summaries_ok = true;
+    memset(&env, 0, sizeof(env));
+    env.human = true;
+    env.ansi = false;
+    env.width = 80;
+    env.max_rows = 64;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const struct zcl_command_spec *spec =
+            zcl_command_registry_find(reg, rows[i].path, NULL);
+        if (!spec || !spec->summary ||
+            strcmp(spec->summary, rows[i].summary) != 0)
+            summaries_ok = false;
+    }
+    APPCTX_CHECK("app journey summaries are plain English", summaries_ok);
+    n = zcl_command_registry_menu_json(reg, "app", doc, sizeof(doc));
+    APPCTX_CHECK("app menu fits the branch budget", n > 0 && n < sizeof(doc));
+    if (n == 0)
+        return failures;
+    out_n = zcl_cli_render_doc(doc, n, "app", &env, rendered, sizeof(rendered));
+    APPCTX_CHECK("app menu renders at 80 columns", out_n > 0);
+    if (out_n == 0)
+        return failures;
+    summaries_ok = strstr(rendered, "\xE2\x80\xA6") == NULL;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        if (!strstr(rendered, rows[i].summary))
+            summaries_ok = false;
+    }
+    APPCTX_CHECK("app menu shows each summary whole at 80 columns",
+                 summaries_ok);
     return failures;
 }
 
@@ -1459,6 +1611,9 @@ int test_app_context(void)
     failures += test_nonmainnet_legacy_import_default();
     failures += test_network_selectors();
     failures += test_help_start_here_block();
+    failures += test_help_prog_basename_slash();
+    failures += test_help_prog_basename_bslash();
+    failures += test_app_menu_plain_summaries();
     failures += test_onlynet_onion_args();
     failures += test_onlynet_onion_dial_and_seed_walk();
     failures += test_phone_node_arguments();

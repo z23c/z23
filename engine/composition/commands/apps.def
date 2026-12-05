@@ -68,7 +68,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_host_local)
 
 ZCL_COMMAND_READY_READ(
-    "app.list", "app", "", "List",
+    "app.list", "app", "", "See apps you can open, copy, and share",
     "Every installed App manifest from the local App registry (apps, count), "
     "plus `launchable`: each desktop app or game `app open` can start, "
     "built-in or from the operator's apps.tsv, with aliases, installed "
@@ -99,7 +99,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_app_library)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.open", "app", "", "Open",
+    "app.open", "app", "", "Launch an installed app locally",
     "Opens a desktop app or game by name or alias (see app list). Requires a "
     "desktop session, then either reports the verified running copy "
     "(already_open; raise is delivered by SIGUSR1 only to an app that "
@@ -388,7 +388,7 @@ ZCL_COMMAND_READY_COMMAND(
  * confirm it (AUTH_OPERATOR, plan first), on an adopted copy or a received
  * copy the owner confirmed once at bundle receive. */
 ZCL_COMMAND_READY_COMMAND(
-    "app.build", "app", "", "Build",
+    "app.build", "app", "", "Build your app copy from source",
     "copy names <datadir>/copies/<name> or an absolute copy directory. Requires "
     "adoption or owner-confirmed publisher/root at bundle receive; else NOT_ADOPTED. "
     "Optional version is an exact lowercase root in verified copy history. Its "
@@ -577,8 +577,14 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
     ZCL_COMMAND_CAP_APP_MANIFEST_READ, 0, zcl_native_handle_app_edit)
 
+/* app.tools holds agent leaves so the seven person-facing verbs can
+ * keep plain-English summaries inside the app branch menu budget. */
+ZCL_COMMAND_BRANCH("app.tools", "app",
+                   "More tools",
+                   ZCL_COMMAND_LAYER_APP)
+
 ZCL_COMMAND_READY_COMMAND(
-    "app.personalize", "app", "", "Tailor",
+    "app.personalize", "app.tools", "", "Tailor",
     "Use name and expected_revision alone for native owner confirmation of a "
     "kept version. Alternatively use copy, datadir, version and expected_head "
     "for the owner plan/confirm protocol. Saves a personal metadata successor; "
@@ -595,7 +601,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_APP_MANIFEST_READ, 0, zcl_native_handle_app_personalize)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.receive", "app", "", "Inbox",
+    "app.receive", "app", "", "Verify and install a friend's .z23share file",
     "Receive a verified share after owner confirmation; default to the bound "
     "datadir and a free name. preview defaults false; true offers Build and "
     "Preview, then separate Keep. A committed receipt stays successful; inspect "
@@ -614,7 +620,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_app_receive)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.share", "app", "", "Share",
+    "app.share", "app", "", "Sign and export your copy as a .z23share file",
     "Locally display the exact kept source version, package, publisher and "
     "output path. Only the native owner decision signs and publishes the "
     "saved source and creates one .z23share file. No build or execution. "
@@ -633,7 +639,7 @@ ZCL_COMMAND_READY_COMMAND(
 /* Terminal copy workflows keep their plan/confirm contracts separate from
  * native kept-app owner windows. The CLI front door retains its short verbs. */
 ZCL_COMMAND_READY_COMMAND(
-    "app.copy", "app", "", "Copy",
+    "app.copy", "app", "", "Make your own editable copy of an app",
     "Owner only. app is a name such as skycombat. Uses the release of that "
     "app already in the datadir (the parentless one, newest sequence), or "
     "seeds one first through the app.seed leaf; without app.seed it refuses "
@@ -654,7 +660,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_copy)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.save", "app", "", "Save",
+    "app.save", "app", "", "Save edits to your app copy",
     "copy is a name under <datadir>/copies (or its absolute directory). "
     "Runs zcode.package.version.save on it: without confirm, lists the "
     "changed paths and returns a plan_id; with that plan_id and "
@@ -672,7 +678,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_save)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.share-copy", "app", "", "Share",
+    "app.share-copy", "app.tools", "", "Share",
     "Owner only. Saves the copy if it has unsaved edits, then signs it with "
     "the owner's key (zcode.package.bundle.sign) and writes NAME.z23share "
     "(output, default in the current directory) with one share line and a "
@@ -720,7 +726,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_get)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.discover", "app", "", "Discover",
+    "app.discover", "app.tools", "", "Discover",
     "Fetch one stranger's public app offers by onion or link; with "
     "offer_id, ingest that signed offer. Nothing runs.",
     16384,
@@ -736,7 +742,7 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_discover)
 
 ZCL_COMMAND_READY_COMMAND(
-    "app.receive-copy", "app", "", "Import",
+    "app.receive-copy", "app.tools", "", "Import",
     "Owner only; `z23 app open FILE.z23share` runs it. Verifies the file "
     "(zcode.package.bundle.verify) and, without confirm, returns its name, "
     "version, parent and short publisher fingerprint and a plan_id; it "
