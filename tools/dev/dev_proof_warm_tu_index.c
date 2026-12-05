@@ -3,10 +3,14 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__linux__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 #include "dev_proof_warm_tu_index.h"
 #include <string.h>
 
 #if defined(__linux__)
+#include <stdlib.h>
 #include "base/hex.h"
 #include "sha3/sha3.h"
 #include <errno.h>
@@ -360,6 +364,100 @@ bool zcl_dev_warm_tu_parse_depfile(FILE *file, const char *worktree,
 }
 
 #if defined(__linux__)
+static const char tu_map_option[] = "-ffile-prefix-map=";
+static const char tu_map_canonical[] = "-ffile-prefix-map=<WORKTREE>=/zclassic23";
+
+static bool tu_exact_map(const char *arg, const char *root)
+{
+    const char *value = arg + sizeof(tu_map_option) - 1;
+    size_t len = strlen(root);
+    return strncmp(value, root, len) == 0 && strcmp(value + len, "=/zclassic23") == 0;
+}
+
+static bool tu_relocation_arg(const char *arg, const char *root)
+{
+    return arg && !strstr(arg, root) && arg[0] != '@' && arg[0] != '/' &&
+        strncmp(arg, "-I/", 3) != 0 && strcmp(arg, "-grecord-gcc-switches") != 0 &&
+        strncmp(arg, "-ffile-prefix-map", 17) != 0 &&
+        strncmp(arg, "-fdebug-prefix-map", 18) != 0 &&
+        strncmp(arg, "-fmacro-prefix-map", 18) != 0;
+}
+
+static bool tu_split_arg(const char *arg)
+{
+    return strcmp(arg, "-I") == 0 || strcmp(arg, "-D") == 0 ||
+        strcmp(arg, "-U") == 0 || strcmp(arg, "-o") == 0 || strcmp(arg, "-MF") == 0;
+}
+
+static bool tu_relocation_flags(const struct zcl_action_root_request *action)
+{
+    bool mapped = false, no_switches = false;
+    for (size_t i = 1; i < action->argc; ++i) {
+        const char *arg = action->argv[i];
+        if (arg && strncmp(arg, tu_map_option, sizeof(tu_map_option) - 1) == 0) {
+            if (mapped || !tu_exact_map(arg, action->root)) return false;
+            mapped = true;
+            continue;
+        }
+        if (!tu_relocation_arg(arg, action->root)) return false;
+        if (strcmp(arg, "-gno-record-gcc-switches") == 0) no_switches = true;
+        if (tu_split_arg(arg) && (++i == action->argc ||
+            !tu_relocation_arg(action->argv[i], action->root))) return false;
+    }
+    return mapped && no_switches;
+}
+
+const char *zcl_dev_warm_tu_cwd_identity(const struct zcl_action_root_request *action)
+{
+    char resolved[PATH_MAX];
+    const char *root = action->root;
+    if (!action->argc || !action->argv[0] || action->argv[0][0] != '/' ||
+        strchr(root, '=') || strstr(action->argv[0], root) || !tu_relocation_flags(action))
+        return root;
+    return realpath(root, resolved) && strcmp(resolved, root) == 0 ?
+        tu_map_canonical : root;
+}
+
+bool zcl_dev_warm_tu_depfile_relocatable(FILE *file,
+    const char *physical_root)
+{
+    struct dep_reader reader = {.file = file};
+    char word[EPOCH_PATH_CAP];
+    size_t len = strlen(physical_root);
+    dep_next(&reader);
+    for (;;) {
+        enum dep_token token = dep_token(&reader, word);
+        if (token == DEP_END) return fseek(file, 0, SEEK_SET) == 0;
+        if (token == DEP_INVALID) return false;
+        if (token == DEP_WORD && word[0] == '/' &&
+            (strncmp(word, physical_root, len) == 0 ||
+             !zcl_action_root_builtin_dir_canonical(word)))
+            return false;
+    }
+}
+
+/* Synthetic filenames can make the map affect the same source differently
+ * at each cwd. Refuse #line, numeric markers and comments after '#' in the
+ * relocatable subset. The existing lexical policy refuses splices/digraphs. */
+bool zcl_dev_warm_tu_source_relocatable(const char *bytes, size_t count,
+    unsigned *directive)
+{
+    const char line[] = "line";
+    unsigned state = *directive;
+    for (size_t i = 0; i < count; ++i) {
+        char ch = bytes[i];
+        if (state == 1 && strchr(" \t\v\f", ch)) continue;
+        if (state == 1 && strchr("/0123456789", ch)) return false;
+        if (state && ch == line[state - 1]) {
+            if (++state == sizeof(line)) return false;
+        } else {
+            state = ch == '#' ? 1u : 0u;
+        }
+    }
+    *directive = state;
+    return true;
+}
+
 struct epoch_paths {
     char object[EPOCH_PATH_CAP], dep[EPOCH_PATH_CAP];
 };
@@ -437,12 +535,11 @@ static bool epoch_depfile(const struct zcl_action_root_request *action,
     return fclose(file) == 0 && ok;
 }
 
-/* Bind the literal invocation and driver bytes alongside the current native
- * toolchain facts. The v2 codec can virtualize argv entries. */
+/* Keep the hint's cwd and map spelling in step with the signed manifest. */
 static bool epoch_identity(const uint8_t build[32], const char *source,
     const struct zcl_action_root_request *action, uint8_t out[32])
 {
-    static const uint8_t domain[] = "z23.warm-tu.epoch.v1";
+    static const uint8_t domain[] = "z23.warm-tu.epoch.v2";
     uint8_t driver[32];
     if (!zcl_action_root_file_sha3(action->argv[0], driver)) return false;
     struct sha3_256_ctx hash;
@@ -451,8 +548,12 @@ static bool epoch_identity(const uint8_t build[32], const char *source,
     sha3_256_write(&hash, build, 32);
     sha3_256_write(&hash, driver, sizeof(driver));
     sha3_256_write(&hash, (const uint8_t *)source, strlen(source) + 1);
+    const char *cwd = zcl_dev_warm_tu_cwd_identity(action);
+    sha3_256_write(&hash, (const uint8_t *)cwd, strlen(cwd) + 1);
     for (size_t i = 0; i < action->argc; ++i) {
         const char *arg = action->argv[i];
+        if (cwd == tu_map_canonical && strncmp(arg, tu_map_option, sizeof(tu_map_option) - 1) == 0)
+            arg = tu_map_canonical;
         sha3_256_write(&hash, (const uint8_t *)arg, strlen(arg) + 1);
     }
     sha3_256_finalize(&hash, out);

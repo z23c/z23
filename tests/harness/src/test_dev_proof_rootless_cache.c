@@ -155,10 +155,10 @@ struct tu_fixture {
     uint8_t digest[2][32];
 };
 
-static bool tu_fixture_compile(const char *cwd, const char *source, const char *stem,
-                               struct tu_fixture *f)
+static bool tu_fixture_compile_flags(const char *cwd, const char *source, const char *stem,
+    const char *const *flags, size_t flag_count, struct tu_fixture *f)
 {
-    char compiler[PATH_MAX], object[128], dep[128], output[4096] = {0};
+    char compiler[PATH_MAX], object[128], dep[128];
     const char *cc = getenv("CC");
     /* The test Makefile exports "zcc /path/to/clang". Observe the real
      * driver, as a compile-cache wrapper cannot provide driver facts. */
@@ -170,16 +170,19 @@ static bool tu_fixture_compile(const char *cwd, const char *source, const char *
     snprintf(dep, sizeof(dep), "%s.d", stem);
     snprintf(f->object, sizeof(f->object), "%s/%s", cwd, object);
     snprintf(f->dep, sizeof(f->dep), "%s/%s", cwd, dep);
-    const char *argv[] = {
+    const char *argv[16] = {
         compiler, "-std=c23", "-I", "early", "-I", "late",
-        "-MD", "-c", source, "-o", object, "-MF", dep, NULL,
+        "-MD", "-c", source, "-o", object, "-MF", dep,
     };
+    size_t argc = 13;
+    if (flag_count > sizeof(argv) / sizeof(argv[0]) - argc) return false;
+    for (size_t i = 0; i < flag_count; ++i) argv[argc++] = flags[i];
     struct zcl_action_root_result diagnostic;
-    if (!zcl_compile_observation_begin(cwd, argv, sizeof(argv) / sizeof(argv[0]) - 1,
-                                        dep, &f->observation, &diagnostic)) {
+    if (!zcl_compile_observation_begin(cwd, argv, argc, dep, &f->observation, &diagnostic)) {
         fprintf(stderr, "warm TU begin %s: %s %s\n", source, diagnostic.miss, diagnostic.why);
         return false;
     }
+    char output[4096] = {0};
     const char *command[ZCL_ACTION_ROOT_CHILD_ENV_MAX + 32] = {"/usr/bin/env", "-i"};
     size_t n = 2;
     const char *const *env = zcl_compile_observation_env(f->observation);
@@ -191,13 +194,19 @@ static bool tu_fixture_compile(const char *cwd, const char *source, const char *
                                                        sizeof(output), 10000, NULL);
     if (!zcl_compile_observation_finish(f->observation, rc == 0, &f->compiled)) {
         fprintf(stderr, "warm TU compile %s: %s %s\n%s\n",
-                source, f->compiled.miss, f->compiled.why, output);
+                f->object, f->compiled.miss, f->compiled.why, output);
         return false;
     }
     f->replay = *zcl_compile_observation_request(f->observation);
     f->replay.compile_t0 = (struct zcl_action_root_t0){0};
     return zcl_action_root_file_sha3(f->object, f->digest[0]) &&
         zcl_action_root_file_sha3(f->dep, f->digest[1]);
+}
+
+static bool tu_fixture_compile(const char *cwd, const char *source, const char *stem,
+                               struct tu_fixture *f)
+{
+    return tu_fixture_compile_flags(cwd, source, stem, NULL, 0, f);
 }
 
 static bool tu_write_fixture(const char *cwd, const char *name, const char *contents)
@@ -573,6 +582,117 @@ _test_next:
     return (int)failures;
 }
 
+static size_t tu_fixture_read(const char *path, char *bytes, size_t cap)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    size_t n = fread(bytes, 1, cap, file);
+    bool complete = feof(file) && !ferror(file);
+    return fclose(file) == 0 && complete ? n : 0;
+}
+
+static bool tu_fixture_bytes_equal(const char *a, const char *b)
+{
+    char left[16384], right[16384];
+    size_t n = tu_fixture_read(a, left, sizeof(left));
+    return n && n == tu_fixture_read(b, right, sizeof(right)) && memcmp(left, right, n) == 0;
+}
+
+static bool tu_relocation_compile(const char *cwd, bool map, bool no_switches,
+    struct tu_fixture *f)
+{
+    char prefix[PATH_MAX + 32];
+    snprintf(prefix, sizeof(prefix), "-ffile-prefix-map=%s=/zclassic23", cwd);
+    const char *flags[3] = {"-g"};
+    size_t n = 1;
+    if (map) flags[n++] = prefix;
+    if (no_switches) flags[n++] = "-gno-record-gcc-switches";
+    return tu_fixture_compile_flags(cwd, "a.c", "build/dev-obj/epochs/profile/a", flags, n, f);
+}
+
+static bool tu_relocation_restore(const char *store, const uint8_t build[32],
+    const struct zcl_dev_warm_tu_epoch_unit *unit, struct tu_fixture *b,
+    enum zcl_dev_warm_tu_status expected)
+{
+    char cold_object[PATH_MAX], cold_dep[PATH_MAX], bytes[1024] = {0};
+    snprintf(cold_object, sizeof(cold_object), "%s/cold.o", b->replay.root);
+    snprintf(cold_dep, sizeof(cold_dep), "%s/cold.d", b->replay.root);
+    /* The observer exposes verified replay facts after the cold compile. */
+    if (rename(b->object, cold_object) != 0 || rename(b->dep, cold_dep) != 0 ||
+        zcl_dev_warm_tu_seed_epoch(store, build, unit, &b->replay) != expected)
+        return false;
+    if (expected == ZCL_DEV_WARM_TU_MISS) return tu_no_outputs(b);
+    return tu_fixture_bytes_equal(cold_object, b->object) &&
+        tu_fixture_bytes_equal(cold_dep, b->dep) && tu_fixture_read(b->dep, bytes, sizeof(bytes) - 1) &&
+        strcmp(bytes, "build/dev-obj/epochs/profile/a.o: a.c late/shared.h\n") == 0;
+}
+
+static int test_warm_tu_relocation_policy(const char *root)
+{
+    unsigned failures = 0;
+    char map[PATH_MAX + 32], other[PATH_MAX + 32], include[PATH_MAX + 8];
+    snprintf(map, sizeof(map), "-ffile-prefix-map=%s=/zclassic23", root);
+    snprintf(other, sizeof(other), "-fdebug-prefix-map=%s=/other", root);
+    snprintf(include, sizeof(include), "-I%s/include", root);
+    const char *argv[] = {"/usr/bin/cc", "-g", "-gno-record-gcc-switches", map, NULL};
+    struct zcl_action_root_request action = {.root = root, .argv = argv, .argc = 4};
+    TEST("relocatable TU policy refuses duplicate maps, conflicting maps, physical argv and line markers") {
+        ASSERT(strcmp(zcl_dev_warm_tu_cwd_identity(&action),
+                      "-ffile-prefix-map=<WORKTREE>=/zclassic23") == 0);
+        ++action.argc;
+        const char *refused[] = {map, other, include, "-grecord-gcc-switches"};
+        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+            argv[4] = refused[i];
+            ASSERT(zcl_dev_warm_tu_cwd_identity(&action) == root);
+        }
+        unsigned directive = 0;
+        ASSERT(zcl_dev_warm_tu_source_relocatable("#  li", 5, &directive));
+        ASSERT(!zcl_dev_warm_tu_source_relocatable("ne", 2, &directive));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
+static int test_warm_tu_relocation(const char *root, const char *name, bool map, bool no_switches)
+{
+    unsigned failures = 0;
+    char a_root[PATH_MAX], b_root[PATH_MAX], store[PATH_MAX];
+    snprintf(a_root, sizeof(a_root), "%s/%s-gen-A", root, name);
+    snprintf(b_root, sizeof(b_root), "%s/%s-gen-B-longer", root, name);
+    snprintf(store, sizeof(store), "%s/%s-store", root, name);
+    const struct zcl_dev_warm_tu_epoch_unit unit = {
+        "build/dev-obj/epochs/profile", "a.o", "a.d", "a.c",
+    };
+    const uint8_t build[32] = {11};
+    struct tu_fixture a = {0}, b = {0};
+    const char *verdict = !map ? "gen-A to gen-B -g TU misses without the file prefix map" :
+        !no_switches ? "gen-A to gen-B -g TU misses without switch recording suppression" :
+        "gen-A to gen-B -g TU hits, object matches cold compile byte-for-byte, depfile stays relative";
+    TEST(verdict) {
+        ASSERT(indexed_snapshot(a_root, "") && indexed_snapshot(b_root, ""));
+        ASSERT(epoch_test_directory(a_root, unit.epoch) && epoch_test_directory(b_root, unit.epoch));
+        ASSERT(mkdir(store, 0700) == 0);
+        ASSERT(tu_relocation_compile(a_root, map, no_switches, &a));
+        ASSERT_EQ(zcl_dev_warm_tu_harvest_epoch(store, build, &unit, a.observation, &a.compiled),
+                  ZCL_DEV_WARM_TU_HIT);
+        ASSERT(tu_relocation_compile(b_root, map, no_switches, &b));
+        enum zcl_dev_warm_tu_status expected = map && no_switches ? ZCL_DEV_WARM_TU_HIT : ZCL_DEV_WARM_TU_MISS;
+        ASSERT(tu_relocation_restore(store, build, &unit, &b, expected));
+        if (expected == ZCL_DEV_WARM_TU_HIT) {
+            ASSERT(!memcmp(a.compiled.root, b.compiled.root, 32));
+            ASSERT(tu_fixture_bytes_equal(a.object, b.object));
+        }
+        PASS();
+    }
+_test_next:
+    zcl_action_root_result_free(&a.compiled);
+    zcl_action_root_result_free(&b.compiled);
+    zcl_compile_observation_close(a.observation);
+    zcl_compile_observation_close(b.observation);
+    return (int)failures;
+}
+
 static int test_indexed_duplicate_seal(const char *root)
 {
     unsigned failures = 0;
@@ -847,6 +967,10 @@ int test_dev_proof_rootless_cache(void)
     failures += test_warm_tu(root);
     failures += test_indexed_warm_tu(root);
     failures += test_warm_tu_epoch(root);
+    failures += test_warm_tu_relocation_policy(root);
+    failures += test_warm_tu_relocation(root, "mapped", true, true);
+    failures += test_warm_tu_relocation(root, "unmapped", false, true);
+    failures += test_warm_tu_relocation(root, "recording", true, false);
     failures += test_indexed_duplicate_seal(root);
     failures += test_warm_make(root);
 #endif

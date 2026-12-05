@@ -5,7 +5,7 @@
 #elif !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
-#include "dev_proof_rootless_cache.h"
+#include "dev_proof_warm_tu_index.h"
 #include "dev_proof_budget.h"
 #include "devloop.h"
 #include "dev_proof_rootless_engine.h"
@@ -133,7 +133,7 @@ static bool warm_secret(uint8_t sk[96])
 
 struct warm_tu_paths {
     char dir[PATH_MAX], object[PATH_MAX], dep[PATH_MAX];
-    const char *root, *object_arg, *dep_arg;
+    const char *cwd_identity, *object_arg, *dep_arg;
 };
 
 struct warm_tu_manifest {
@@ -173,7 +173,7 @@ static bool tu_paths_match(const struct warm_tu_paths *p, const char *closure)
 static bool tu_paths(const struct zcl_action_root_request *r, struct warm_tu_paths *p)
 {
     if (!r || !r->root || !r->argv || !r->depfile) return false;
-    p->root = r->root;
+    p->cwd_identity = zcl_dev_warm_tu_cwd_identity(r);
     p->object_arg = tu_arg(r, "-o");
     p->dep_arg = tu_arg(r, "-MF");
     char closure[PATH_MAX];
@@ -226,8 +226,9 @@ static bool tu_text_safe(const char *s)
     return true;
 }
 
-static bool tu_input_bytes(int fd, const uint8_t expected[32])
+static bool tu_input_bytes(int fd, const uint8_t expected[32], bool relocate)
 {
+    unsigned directive = 0;
     char buf[16384 + 16 + 1];
     size_t carry = 0;
     struct sha3_256_ctx hash;
@@ -240,7 +241,8 @@ static bool tu_input_bytes(int fd, const uint8_t expected[32])
         size_t len = carry + (size_t)n;
         if (memchr(buf + carry, 0, (size_t)n)) return false;
         buf[len] = 0;
-        if (!tu_text_safe(buf)) return false;
+        if (!tu_text_safe(buf) ||
+            (relocate && !zcl_dev_warm_tu_source_relocatable(buf + carry, (size_t)n, &directive))) return false;
         sha3_256_write(&hash, (const uint8_t *)buf + carry, (size_t)n);
         carry = len < 16 ? len : 16;
         memmove(buf, buf + len - carry, carry);
@@ -250,7 +252,7 @@ static bool tu_input_bytes(int fd, const uint8_t expected[32])
     return zcl_dev_proof_ct_equal(digest, expected, 32);
 }
 
-static bool tu_input(const char *root, const char *token, const uint8_t expected[32])
+static bool tu_input(const char *root, const char *token, const uint8_t expected[32], bool relocate)
 {
     char path[PATH_MAX];
     const char *name = strncmp(token, "@sys/", 5) == 0 ? token + 4 : token;
@@ -262,7 +264,7 @@ static bool tu_input(const char *root, const char *token, const uint8_t expected
     int fd = tu_regular(dir, leaf);
     (void)close(dir);
     if (fd < 0) return false;
-    bool ok = tu_input_bytes(fd, expected);
+    bool ok = tu_input_bytes(fd, expected, relocate);
     (void)close(fd);
     return ok;
 }
@@ -301,7 +303,7 @@ static bool tu_no_implicit_pch(const char *root, const struct vcs_action_preimag
 }
 
 static bool tu_inputs(const struct zcl_action_root_request *r,
-    const struct zcl_action_root_result *observed)
+    const struct zcl_action_root_result *observed, bool relocate)
 {
     for (size_t i = 1; i < r->argc; ++i)
         if (!tu_text_safe(r->argv[i])) return false;
@@ -309,24 +311,24 @@ static bool tu_inputs(const struct zcl_action_root_request *r,
     if (!vcs_action_preimage_v2_decode(observed->preimage, observed->preimage_len,
                                         &decoded, NULL, 0)) return false;
     const struct vcs_action_preimage_v2 *v = &decoded.view;
-    /* Generated source hashes may have normalized path bytes. Require the
-     * exact raw digest here as well before applying the lexical policy. */
+    /* Check raw bytes even for generated inputs normalized by the codec. */
     bool ok = tu_no_implicit_pch(r->root, v);
     for (size_t i = 0; ok && i < v->source_count; ++i)
-        ok = tu_input(r->root, v->sources[i].path, v->sources[i].sha3);
+        ok = tu_input(r->root, v->sources[i].path, v->sources[i].sha3, relocate);
     for (size_t i = 0; ok && i < v->generated_count; ++i)
         ok = v->generated[i].producer_known &&
-             tu_input(r->root, v->generated[i].path, v->generated[i].sha3);
+             tu_input(r->root, v->generated[i].path, v->generated[i].sha3, relocate);
     vcs_action_preimage_v2_decoded_free(&decoded);
     return ok;
 }
 
-static int tu_store(const char *store, bool create)
+static int tu_store(const char *store, bool create, bool relocate)
 {
     int root = open_directory(store, create);
     if (root < 0) return -1;
-    if (create) (void)mkdirat(root, "tu", 0700);
-    int dir = openat(root, "tu", DIR_FLAGS);
+    const char *name = relocate ? "tu-relocatable-v1" : "tu"; /* Preserve legacy action-root entries. */
+    if (create) (void)mkdirat(root, name, 0700);
+    int dir = openat(root, name, DIR_FLAGS);
     (void)close(root);
     return dir;
 }
@@ -414,9 +416,8 @@ static void tu_manifest_digest(const struct warm_tu_manifest *m,
     sha3_256_write(&hash, action, 32);
     sha3_256_write(&hash, m->digest[0], sizeof(m->digest[0]));
     sha3_256_write(&hash, m->digest[1], sizeof(m->digest[1]));
-    /* The action root normalizes physical paths. Object debug strings and
-     * depfile targets can retain the original cwd and output spellings. */
-    sha3_256_write(&hash, (const uint8_t *)p->root, strlen(p->root) + 1);
+    /* Bind the verified compile cwd identity and the literal output spellings. */
+    sha3_256_write(&hash, (const uint8_t *)p->cwd_identity, strlen(p->cwd_identity) + 1);
     sha3_256_write(&hash, (const uint8_t *)p->object_arg, strlen(p->object_arg) + 1);
     sha3_256_write(&hash, (const uint8_t *)p->dep_arg, strlen(p->dep_arg) + 1);
     sha3_256_finalize(&hash, digest);
@@ -468,7 +469,7 @@ static bool tu_depfile_rule(FILE *file)
     return false;
 }
 
-static bool tu_depfile_supported(int fd)
+static bool tu_depfile_supported(int fd, const char *physical_root)
 {
     /* Inspect the first rule without extending the native parser's grammar
      * or admitting the hotload-only temporary wrapper exclusion. */
@@ -479,17 +480,17 @@ static bool tu_depfile_supported(int fd)
         (void)close(copy);
         return false;
     }
-    bool ok = tu_depfile_rule(file);
+    bool ok = (!physical_root || zcl_dev_warm_tu_depfile_relocatable(file, physical_root)) && tu_depfile_rule(file);
     return fclose(file) == 0 && ok;
 }
 
 static enum zcl_dev_warm_tu_status tu_rederive(int stage,
-    const struct zcl_action_root_request *action, const uint8_t root[32])
+    const struct zcl_action_root_request *action, const uint8_t root[32], bool relocate)
 {
     int fd = tu_regular(stage, tu_members[1]);
     if (fd < 0) return ZCL_DEV_WARM_TU_MISS;
     char dep[64];
-    if (!platform_fd_path(dep, sizeof(dep), fd, NULL) || !tu_depfile_supported(fd)) {
+    if (!platform_fd_path(dep, sizeof(dep), fd, NULL) || !tu_depfile_supported(fd, relocate ? action->root : NULL)) {
         (void)close(fd);
         return ZCL_DEV_WARM_TU_REFUSED;
     }
@@ -500,7 +501,7 @@ static enum zcl_dev_warm_tu_status tu_rederive(int stage,
     if (zcl_action_root_derive(&replay, &current)) {
         if (!zcl_dev_proof_ct_equal(current.root, root, 32))
             status = ZCL_DEV_WARM_TU_MISS;
-        else if (tu_inputs(action, &current))
+        else if (tu_inputs(action, &current, relocate))
             status = ZCL_DEV_WARM_TU_HIT;
     }
     zcl_action_root_result_free(&current);
@@ -533,7 +534,7 @@ static enum zcl_dev_warm_tu_status tu_restore_at(int entry, int to,
     uint8_t digest[32];
     if (tu_copy(entry, tu_members[1], stage, 1, digest, NULL) &&
         zcl_dev_proof_ct_equal(digest, m.digest[1], 32))
-        status = tu_rederive(stage, tu->action, tu->prior_root);
+        status = tu_rederive(stage, tu->action, tu->prior_root, p->cwd_identity != tu->action->root);
     if (status == ZCL_DEV_WARM_TU_HIT &&
         (!tu_copy(entry, tu_members[0], stage, 0, digest, NULL) ||
          !zcl_dev_proof_ct_equal(digest, m.digest[0], 32) ||
@@ -554,7 +555,7 @@ static enum zcl_dev_warm_tu_status tu_seal_at(int store, int from,
     enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_REFUSED;
     if (tu_copy(from, tu_leaf(p->object), stage, 0, m.digest[0], &action->compile_t0) &&
         tu_copy(from, tu_leaf(p->dep), stage, 1, m.digest[1], &action->compile_t0))
-        status = tu_rederive(stage, action, root);
+        status = tu_rederive(stage, action, root, p->cwd_identity != action->root);
     zcl_hex_encode(root, 32, hex);
     if (status == ZCL_DEV_WARM_TU_HIT && tu_manifest_seal(stage, &m, build, root, p) &&
         fsync(stage) == 0) {
@@ -595,7 +596,7 @@ enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seal(const char *store,
                                        root, NULL, 0) ||
         !zcl_dev_proof_ct_equal(root, compiled->root, 32))
         return ZCL_DEV_WARM_TU_REFUSED;
-    int dir = tu_store(store, true);
+    int dir = tu_store(store, true, p.cwd_identity != action->root);
     if (dir < 0) return ZCL_DEV_WARM_TU_REFUSED;
     int from = open_directory(p.dir, false);
     enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_REFUSED;
@@ -619,7 +620,7 @@ enum zcl_dev_warm_tu_status zcl_dev_warm_tu_restore(const char *store,
     if (!tu || !tu->prior_root || !build_system_id || !tu_observed_action(tu->action) ||
         !tu_paths(tu->action, &p))
         return ZCL_DEV_WARM_TU_REFUSED;
-    int dir = tu_store(store, false);
+    int dir = tu_store(store, false, p.cwd_identity != tu->action->root);
     if (dir < 0) return ZCL_DEV_WARM_TU_MISS;
     char hex[65];
     zcl_hex_encode(tu->prior_root, 32, hex);

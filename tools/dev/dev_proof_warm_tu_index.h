@@ -6,6 +6,16 @@
 #include "dev_proof_rootless_cache.h"
 #include <stdio.h>
 
+#if defined(__linux__)
+/* Return the physical cwd or the canonical map spelling for a relocatable
+ * invocation. The spelling also domain-separates the signed cwd field. */
+const char *zcl_dev_warm_tu_cwd_identity(const struct zcl_action_root_request *action);
+bool zcl_dev_warm_tu_depfile_relocatable(FILE *file,
+    const char *physical_root);
+bool zcl_dev_warm_tu_source_relocatable(const char *bytes, size_t count,
+    unsigned *directive);
+#endif
+
 /* The Linux index uses an existing absolute store and clean relative output
  * paths. A successful read supplies only a candidate for verified restore. */
 bool zcl_dev_warm_tu_hint_write(const char *store, const uint8_t build_system_id[32],
@@ -44,7 +54,8 @@ struct zcl_dev_warm_tu_epoch_unit {
 
 /* Harvest only a successful native -MD observation. Seed needs fresh
  * compile-only facts for the intended argv and environment. The signed
- * verifier binds the cwd and output spellings across snapshots. */
+ * verifier binds literal output spellings and the physical cwd, or the
+ * canonical map under the verified relocation policy. */
 enum zcl_dev_warm_tu_status zcl_dev_warm_tu_harvest_epoch(const char *store,
     const uint8_t build_system_id[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
     const struct zcl_compile_observation *observation,
