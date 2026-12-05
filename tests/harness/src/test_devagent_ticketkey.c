@@ -6,7 +6,8 @@
  * The owning file->group map comes from the real tree, so no fixture
  * repository can stand in for it: this group runs against the real checkout
  * (cwd default) for group devagent_situation and checks this heuristic key's
- * closure membership, shape, determinism, tip sensitivity and refusal codes.
+ * closure membership, shape, determinism, tip sensitivity and refusal codes,
+ * plus the storage of the ownership memo that makes repeated calls fast.
  *
  * It calls the bound handler DIRECTLY: dev.agent.ticketkey is a dev-lane
  * leaf and an in-process call is exactly what the CLI does after input
@@ -24,10 +25,15 @@
 #include "kernel/command_registry.h"
 #include "util/spawn.h"
 #include "test_group_catalog.h"
+#include "platform/os_proc.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+#endif
 
 #define DVT_PATH "dev.agent.ticketkey"
 #define DVT_GROUP "devagent_situation"
@@ -666,10 +672,423 @@ static int dvt_referrer_mutation_test(void)
     return failures;
 }
 
+/* ── memo storage ────────────────────────────────────────────────────────
+ * The memo was a 128 KiB thread-local array: static TLS that every thread
+ * of the image paid for at creation, ticket or no ticket, and more than a
+ * 512 KiB handler thread can hold once the rest of the image joins it. The
+ * leaf now keeps one thread-local pointer to a table that each thread opens
+ * lazily and releases at exit. The cases below pin that. */
+
+#define DVT_MEMO_LABEL "ticketkey_memo"
+#define DVT_MEMO_TABLE_BYTES (128u * 1024u)
+#define DVT_IMPL_SRC "tools/command/native_devagent_ticketkey.c"
+#define DVT_IMPL_OBJ "tools/command/native_devagent_ticketkey.o"
+/* A pointer is 8 bytes. The bound leaves room for a few scalars, never for
+ * a table. */
+#define DVT_TLS_MAX_BYTES 64u
+
+/* Bytes the allocator holds for live allocations: arena chunks plus mmapped
+ * chunks, since a 128 KiB table can land in either. 0 where this build
+ * cannot say (a sanitizer replaces the allocator). */
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+static size_t dvt_heap_in_use(void)
+{
+    struct mallinfo2 info = mallinfo2();
+    return info.uordblks + info.hblkhd;
+}
+#else
+static size_t dvt_heap_in_use(void)
+{
+    return 0;
+}
+#endif
+
+/* A reply reduced to what the memo may never change — the key and the
+ * closure — kept after the reply itself is gone. */
+struct dvt_receipt {
+    char key[65];
+    char files[4096];
+    size_t files_len;
+};
+
+static bool dvt_call_receipt(const char *group, struct dvt_receipt *out)
+{
+    struct dvt_call c;
+    const struct json_value *files;
+    bool ok;
+    memset(out, 0, sizeof(*out));
+    dvt_begin(&c);
+    (void)json_push_kv_str(&c.input, "group", group);
+    ok = dvt_run(&c) && dvt_ok(&c);
+    files = json_get(&c.reply.data, "files");
+    if (files)
+        out->files_len = json_write(files, out->files, sizeof(out->files));
+    (void)snprintf(out->key, sizeof(out->key), "%s", dvt_str(&c, "key"));
+    dvt_end(&c);
+    return ok && dvt_hex64(out->key) && out->files_len > 0 &&
+           out->files_len < sizeof(out->files);
+}
+
+static bool dvt_receipt_eq(const struct dvt_receipt *a, const struct dvt_receipt *b)
+{
+    return a->files_len == b->files_len && strcmp(a->key, b->key) == 0 &&
+           memcmp(a->files, b->files, a->files_len) == 0;
+}
+
+/* Whether the closure names path. */
+static bool dvt_receipt_has(const struct dvt_receipt *r, const char *path)
+{
+    char quoted[512];
+    (void)snprintf(quoted, sizeof(quoted), "\"%s\"", path);
+    return strstr(r->files, quoted) != NULL;
+}
+
+/* One call with the Nth (1-based) memo allocation refused. The refusal must
+ * land: the reply then comes from live routing alone and still repeats. */
+static bool dvt_refused_receipt(unsigned nth, struct dvt_receipt *out)
+{
+    uint64_t before = zcl_alloc_failure_count();
+    bool ok;
+    zcl_alloc_fault_fail_nth(DVT_MEMO_LABEL, nth);
+    ok = dvt_call_receipt(DVT_GROUP, out);
+    zcl_alloc_fault_clear();
+    return ok && zcl_alloc_failure_count() == before + 1;
+}
+
+struct dvt_thread_run {
+    struct dvt_receipt receipt;
+    size_t heap_before, heap_after;
+    bool ok;
+};
+
+static void *dvt_thread_call(void *opaque)
+{
+    struct dvt_thread_run *run = opaque;
+    run->heap_before = dvt_heap_in_use();
+    run->ok = dvt_call_receipt(DVT_GROUP, &run->receipt);
+    run->heap_after = dvt_heap_in_use();
+    return NULL;
+}
+
+/* One call on a thread of its own, joined before returning, so that
+ * thread's memo is both opened and released inside the call. */
+static bool dvt_thread_receipt(struct dvt_thread_run *run)
+{
+    pthread_t thread;
+    memset(run, 0, sizeof(*run));
+    if (pthread_create(&thread, NULL, dvt_thread_call, run) != 0)
+        return false;
+    return pthread_join(thread, NULL) == 0 && run->ok;
+}
+
+/* With the table refused nothing can be cached, so ref is the unmemoized
+ * answer. It must repeat while the table opens but one entry is refused (the
+ * call that fills it), and once every path is a memo hit. */
+static bool dvt_memo_refusals(struct dvt_receipt *ref)
+{
+    struct dvt_receipt refused, memoized;
+    bool table = dvt_refused_receipt(1, ref);
+    bool entry = table && dvt_refused_receipt(2, &refused) &&
+                 dvt_receipt_eq(ref, &refused);
+    bool hit = entry && dvt_call_receipt(DVT_GROUP, &memoized) &&
+               dvt_receipt_eq(ref, &memoized);
+    printf("[memo refused table=%d entry=%d, memo hit=%d] ", table, entry, hit);
+    return hit;
+}
+
+/* A fresh thread keys the same ticket from a memo of its own. Its table is
+ * opened inside the thread, so the heap grows by at least the table, and it
+ * is gone once the thread has exited, so nothing of it is kept. A build
+ * whose allocator cannot report (0) skips the two heap checks. */
+static bool dvt_memo_thread_lifetime(const struct dvt_receipt *ref)
+{
+    struct dvt_thread_run warm, probe;
+    size_t heap_before, heap_after;
+    long long opened, kept;
+    bool ok = dvt_thread_receipt(&warm) && dvt_receipt_eq(ref, &warm.receipt);
+    heap_before = dvt_heap_in_use();
+    ok = ok && dvt_thread_receipt(&probe) && dvt_receipt_eq(ref, &probe.receipt);
+    heap_after = dvt_heap_in_use();
+    opened = (long long)probe.heap_after - (long long)probe.heap_before;
+    kept = (long long)heap_after - (long long)heap_before;
+    printf("[memo fresh thread=%d, table opened %+lld, kept after exit %+lld] ",
+           ok, opened, kept);
+    return ok && (!probe.heap_before ||
+        (opened >= (long long)DVT_MEMO_TABLE_BYTES &&
+         kept < (long long)(DVT_MEMO_TABLE_BYTES / 2)));
+}
+
+/* A referrer edit moves the capture. The thread that held the stale memo
+ * drops and rebinds it, and answers like a thread that never held it. */
+static bool dvt_memo_rebind(const struct dvt_receipt *before)
+{
+    struct dvt_thread_run fresh;
+    struct dvt_receipt rebound;
+    static const char probe[] = "tools/ticket_snapshot_probe.c";
+    bool ok = dvt_fixture_write(DVT_TEST_FILE, "const char *probe = \"different_name\";\n") &&
+        dvt_thread_receipt(&fresh) && dvt_call_receipt(DVT_GROUP, &rebound) &&
+        dvt_receipt_eq(&fresh.receipt, &rebound) && dvt_receipt_has(before, probe) &&
+        !dvt_receipt_has(&rebound, probe);
+    printf("[memo rebind=%d] ", ok);
+    return ok;
+}
+
+static bool dvt_memo_storage_fixture(void)
+{
+    char saved[PATH_MAX], root[PATH_MAX];
+    struct dvt_receipt ref;
+    bool ok = getcwd(saved, sizeof(saved)) != NULL;
+    test_make_tmpdir(root, sizeof(root), "ticket_snapshot", "memo_storage");
+    ok = ok && chdir(root) == 0 && dvt_snapshot_fixture();
+    ok = ok && dvt_memo_refusals(&ref);
+    ok = ok && dvt_memo_thread_lifetime(&ref);
+    ok = ok && dvt_memo_rebind(&ref);
+    ok = chdir(saved) == 0 && test_rm_rf_recursive(root) == 0 && ok;
+    return ok;
+}
+
+static int dvt_memo_storage_test(void)
+{
+    int failures = 0;
+    TEST("ticketkey: the memo is lazy per thread, exact when refused and released at exit") {
+        ASSERT(dvt_memo_storage_fixture());
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* ── static TLS of the leaf ────────────────────────────────────────────── */
+
+static bool dvt_idchar(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Index just past the comment or literal that opens at text[i], else 0. */
+static size_t dvt_skip_enclosed(const char *text, size_t i)
+{
+    const char *p = text + i, *end, *q = p + 1;
+    if (p[0] == '/' && p[1] == '*') {
+        end = strstr(p + 2, "*/");
+        return end ? (size_t)(end - text) + 2 : strlen(text);
+    }
+    if (p[0] == '/' && p[1] == '/') {
+        end = strchr(p + 2, '\n');
+        return end ? (size_t)(end - text) : strlen(text);
+    }
+    if (p[0] != '"' && p[0] != '\'')
+        return 0;
+    while (*q && *q != p[0]) {
+        if (*q == '\\' && q[1])
+            q++;
+        q++;
+    }
+    return *q ? (size_t)(q - text) + 1 : strlen(text);
+}
+
+/* Occurrences of token in text outside comments and literals, each a whole
+ * word. */
+static size_t dvt_count_token(const char *text, const char *token)
+{
+    size_t n = strlen(text), tlen = strlen(token), i = 0, count = 0;
+    while (i < n) {
+        size_t skip = dvt_skip_enclosed(text, i);
+        if (skip) {
+            i = skip;
+            continue;
+        }
+        if (i + tlen <= n && memcmp(text + i, token, tlen) == 0 &&
+            !dvt_idchar(text[i + tlen]) && (i == 0 || !dvt_idchar(text[i - 1]))) {
+            count++;
+            i += tlen;
+            continue;
+        }
+        i++;
+    }
+    return count;
+}
+
+/* The whole file in one buffer, NUL-terminated past *len, or NULL. */
+static char *dvt_read_file(const char *path, size_t cap, size_t *len)
+{
+    FILE *file = fopen(path, "rb");
+    char *buf = NULL;
+    long size;
+    *len = 0;
+    if (!file)
+        return NULL;
+    size = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1L;
+    if (size > 0 && (size_t)size < cap && fseek(file, 0, SEEK_SET) == 0) {
+        buf = zcl_malloc((size_t)size + 1, "ticketkey_file");
+        if (buf && fread(buf, 1, (size_t)size, file) == (size_t)size) {
+            buf[size] = '\0';
+            *len = (size_t)size;
+        } else if (buf) {
+            free(buf);
+            buf = NULL;
+        }
+    }
+    (void)fclose(file);
+    return buf;
+}
+
+/* An unsigned field of an ELF file, read in the file's byte order. */
+static uint64_t dvt_elf_int(const unsigned char *b, size_t n, bool big)
+{
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++)
+        v = (v << 8) | (big ? b[i] : b[n - 1 - i]);
+    return v;
+}
+
+/* e_shoff, e_shentsize and e_shnum of an ELF32 or ELF64 file, false unless
+ * the section table lies inside it. */
+static bool dvt_elf_sections(const unsigned char *b, size_t n, bool is64,
+                             bool big, uint64_t f[3])
+{
+    static const unsigned char offset[2][3] = {{0x20, 0x2e, 0x30}, {0x28, 0x3a, 0x3c}};
+    for (int i = 0; i < 3; i++)
+        f[i] = dvt_elf_int(b + offset[is64][i], i == 0 ? (is64 ? 8u : 4u) : 2u, big);
+    return f[0] <= n && f[1] >= (is64 ? 64u : 40u) && f[2] > 0 &&
+           f[2] <= (n - f[0]) / f[1];
+}
+
+/* Bytes of static thread-local storage (every SHF_TLS section) in an ELF
+ * object, or SIZE_MAX when the file is not ELF or its header cannot be
+ * trusted. */
+static size_t dvt_elf_tls_bytes(const unsigned char *b, size_t n)
+{
+    bool is64, big;
+    size_t total = 0;
+    uint64_t f[3];
+    if (n < 64 || memcmp(b, "\x7f" "ELF", 4) != 0)
+        return SIZE_MAX;
+    is64 = b[4] == 2;
+    big = b[5] == 2;
+    if ((!is64 && b[4] != 1) || (!big && b[5] != 1) ||
+        !dvt_elf_sections(b, n, is64, big, f))
+        return SIZE_MAX;
+    for (uint64_t i = 0; i < f[2]; i++) {
+        const unsigned char *section = b + f[0] + (size_t)i * (size_t)f[1];
+        if (dvt_elf_int(section + 8, is64 ? 8u : 4u, big) & UINT64_C(0x400))
+            total += dvt_elf_int(section + (is64 ? 0x20 : 0x14), is64 ? 8u : 4u, big);
+    }
+    return total;
+}
+
+static bool dvt_epoch_name_ok(const char *epoch, size_t len)
+{
+    return len > 0 && len <= 64 && strspn(epoch, "0123456789abcdef") == len;
+}
+
+/* The test binary sits at <checkout>/build/bin/<candidate>/epochs/<epoch>/
+ * and keeps its objects at <checkout>/build/<objects>/epochs/<epoch>/. */
+static const char *const dvt_epoch_roots[][2] = {
+    {"test-fast", "test-obj"}, {"test-strict", "test-rel-obj"},
+    {"test-asan", "test-asan-obj"}, {"test-tsan", "test-tsan-obj"},
+};
+
+static bool dvt_object_beside_exe(char *out, size_t cap)
+{
+    char exe[PATH_MAX];
+    if (!os_proc_exe_path(exe, sizeof(exe)))
+        return false;
+    for (size_t i = 0; i < sizeof(dvt_epoch_roots) / sizeof(dvt_epoch_roots[0]); i++) {
+        char marker[64];
+        const char *at, *epoch, *slash;
+        int n;
+        (void)snprintf(marker, sizeof(marker), "/build/bin/%s/epochs/", dvt_epoch_roots[i][0]);
+        at = strstr(exe, marker);
+        epoch = at ? at + strlen(marker) : NULL;
+        slash = epoch ? strchr(epoch, '/') : NULL;
+        if (!slash || !dvt_epoch_name_ok(epoch, (size_t)(slash - epoch)))
+            continue;
+        n = snprintf(out, cap, "%.*s/build/%s/epochs/%.*s/" DVT_IMPL_OBJ,
+                     (int)(at - exe), exe, dvt_epoch_roots[i][1],
+                     (int)(slash - epoch), epoch);
+        if (n > 0 && (size_t)n < cap)
+            return true;
+    }
+    return false;
+}
+
+/* A runner copied out of that shape still runs in its checkout, where the
+ * build names the current fast epoch. */
+static bool dvt_object_current_epoch(char *out, size_t cap)
+{
+    char epoch[80];
+    FILE *file = fopen("build/test-obj/.current-epoch", "rb");
+    size_t len = 0;
+    bool ok = file && fgets(epoch, sizeof(epoch), file) != NULL;
+    if (file)
+        (void)fclose(file);
+    if (ok)
+        len = strcspn(epoch, "\r\n");
+    epoch[len] = '\0';
+    return dvt_epoch_name_ok(epoch, len) &&
+        snprintf(out, cap, "build/test-obj/epochs/%s/" DVT_IMPL_OBJ, epoch) < (int)cap;
+}
+
+/* Static TLS bytes of the compiled leaf object, SIZE_MAX when no object of
+ * this build can be found or it is not an ELF file; found names the object. */
+static size_t dvt_object_tls_bytes(char *found, size_t cap)
+{
+    char path[PATH_MAX];
+    size_t len = 0, tls = SIZE_MAX;
+    char *buf;
+    found[0] = '\0';
+    if (!dvt_object_beside_exe(path, sizeof(path)) &&
+        !dvt_object_current_epoch(path, sizeof(path)))
+        return SIZE_MAX;
+    buf = dvt_read_file(path, 64u * 1024u * 1024u, &len);
+    if (!buf)
+        return SIZE_MAX;
+    tls = dvt_elf_tls_bytes((const unsigned char *)buf, len);
+    if (tls != SIZE_MAX)
+        (void)snprintf(found, cap, "%s", path);
+    free(buf);
+    return tls;
+}
+
+static int dvt_static_tls_test(void)
+{
+    int failures = 0;
+    TEST("ticketkey: the leaf keeps its static thread-local storage to one pointer") {
+        char found[PATH_MAX];
+        size_t len, tls, declared;
+        char *source = dvt_read_file(DVT_IMPL_SRC, 1024u * 1024u, &len);
+        ASSERT(source != NULL);
+        declared = dvt_count_token(source, "_Thread_local");
+        free(source);
+        printf("[thread-local objects declared=%zu] ", declared);
+        /* Every host: the source declares exactly one thread-local object. */
+        ASSERT_EQ(declared, (size_t)1);
+        /* ELF hosts: the compiled object holds at most a few scalars. */
+        tls = dvt_object_tls_bytes(found, sizeof(found));
+        if (tls == SIZE_MAX) {
+            printf("[note: %s not found or not ELF; static TLS not measured] ",
+                   DVT_IMPL_OBJ);
+            PASS();
+        } else {
+            printf("[%s static TLS=%zu] ", found, tls);
+            ASSERT(tls <= DVT_TLS_MAX_BYTES);
+            PASS();
+        }
+    } _test_next:;
+    return failures;
+}
+
 int test_devagent_ticketkey(void);
 int test_devagent_ticketkey(void)
 {
-    int failures = dvt_loss_test();
+    /* Storage first: its refusal case needs a process that has not keyed a
+     * ticket yet, so no memo table exists before it. */
+    int failures = dvt_static_tls_test();
+    if (failures) return failures;
+    failures = dvt_memo_storage_test();
+    if (failures) return failures;
+    failures = dvt_loss_test();
     if (failures) return failures;
     failures = dvt_large_groups_test();
     if (failures) return failures;

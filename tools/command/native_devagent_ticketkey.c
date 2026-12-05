@@ -81,6 +81,7 @@
 #include "util/log_macros.h"
 #include "util/spawn.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -384,41 +385,122 @@ static const struct dvt_blob *dvt_tree_find(const struct dvt_blob *blobs,
  * making repeated calls in one process — the test suite, a proof worker
  * keying many groups — pay one pass. Thread-local, so concurrent dispatches
  * never share mutable state; capped, so a long-lived process stops caching
- * instead of growing without bound. */
+ * instead of growing without bound.
+ *
+ * STORAGE. Only this thread's pointer is _Thread_local. The bucket table is
+ * heap memory that the first bound invocation in a thread allocates. As a
+ * _Thread_local array it put 128 KiB in .tbss, and an image's static TLS is
+ * laid into every thread at creation, ticket or no ticket; once it exceeds a
+ * requested stack that thread cannot be created at all. A pthread key
+ * releases the table when its thread exits, so the lazy lifetime leaks
+ * nothing. Where that release cannot be registered, or memory is short,
+ * nothing is cached: paths are routed live, exact and only slower. The memo
+ * never decides a reply. */
 #define DVT_MEMO_BUCKETS 16384u
 #define DVT_MEMO_MAX_ENTRIES 30000u
 
 struct dvt_memo_entry {
+    struct dvt_memo_entry *next;
     char *path;
     /* Space-joined matched groups (routed verdict first); group names
      * never contain spaces, so splitting is exact. */
     char *groups;
-    struct dvt_memo_entry *next;
+    /* path, then groups: one allocation per entry. */
+    char text[];
 };
 
-static _Thread_local struct dvt_memo_entry *dvt_memo[DVT_MEMO_BUCKETS];
-static _Thread_local size_t dvt_memo_count;
-static _Thread_local unsigned char dvt_memo_digest[32];
-static _Thread_local bool dvt_memo_valid;
+struct dvt_memo {
+    struct dvt_memo_entry *bucket[DVT_MEMO_BUCKETS];
+    size_t count;
+    unsigned char digest[32];
+    bool valid;
+};
 
+static _Thread_local struct dvt_memo *dvt_memo;
+/* One process-wide key schedules each thread's release. */
+static pthread_once_t dvt_memo_once = PTHREAD_ONCE_INIT;
+static pthread_key_t dvt_memo_key;
+static bool dvt_memo_key_ready;
+
+/* Drop every entry; an allocated table stays for the next bind. */
+static void dvt_memo_clear(struct dvt_memo *m)
+{
+    if (!m)
+        return;
+    for (size_t i = 0; i < DVT_MEMO_BUCKETS; i++) {
+        struct dvt_memo_entry *entry = m->bucket[i];
+        while (entry) {
+            struct dvt_memo_entry *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+        m->bucket[i] = NULL;
+    }
+    m->count = 0;
+    m->valid = false;
+}
+
+/* Release a thread's whole memo: entries, then the table. */
+static void dvt_memo_free(struct dvt_memo *m)
+{
+    dvt_memo_clear(m);
+    free(m);
+}
+
+/* Key destructor: it runs on the exiting thread, so it clears that
+ * thread's handle before releasing the table. */
+static void dvt_memo_destroy(void *opaque)
+{
+    dvt_memo = NULL;
+    dvt_memo_free(opaque);
+}
+
+static void dvt_memo_key_init(void)
+{
+    dvt_memo_key_ready =
+        pthread_key_create(&dvt_memo_key, dvt_memo_destroy) == 0;
+}
+
+/* This thread's empty table, registered for release at thread exit; NULL
+ * when it cannot be allocated or registered. */
+static struct dvt_memo *dvt_memo_open(void)
+{
+    struct dvt_memo *m;
+    /* A table no destructor would release could outlive its thread. */
+    if (pthread_once(&dvt_memo_once, dvt_memo_key_init) != 0 ||
+        !dvt_memo_key_ready)
+        return NULL;
+    m = zcl_calloc(1, sizeof(*m), "ticketkey_memo");
+    if (!m)
+        return NULL;
+    if (pthread_setspecific(dvt_memo_key, m) != 0) {
+        dvt_memo_free(m);
+        return NULL;
+    }
+    dvt_memo = m;
+    return m;
+}
+
+/* Bind this thread's memo to the invocation capture: keep it while the
+ * digest holds, drop every entry once it moves, open the table when this
+ * thread has none. False leaves nothing cached. */
 static bool dvt_memo_bind(const struct agent_impact_snapshot *snapshot)
 {
     const unsigned char *digest = agent_impact_snapshot_digest(snapshot);
-    if (digest && dvt_memo_valid && memcmp(digest, dvt_memo_digest, 32) == 0)
-        return true;
-    for (size_t i = 0; i < DVT_MEMO_BUCKETS; i++) {
-        struct dvt_memo_entry *entry = dvt_memo[i];
-        while (entry) {
-            struct dvt_memo_entry *next = entry->next;
-            free(entry->path); free(entry->groups); free(entry);
-            entry = next;
-        }
-        dvt_memo[i] = NULL;
+    struct dvt_memo *m = dvt_memo;
+    if (!digest) {
+        dvt_memo_clear(m);
+        return false;
     }
-    dvt_memo_count = 0;
-    dvt_memo_valid = digest != NULL;
-    if (digest) memcpy(dvt_memo_digest, digest, 32);
-    return dvt_memo_valid;
+    if (m && m->valid && memcmp(digest, m->digest, 32) == 0)
+        return true;
+    if (m)
+        dvt_memo_clear(m);
+    else if (!(m = dvt_memo_open()))
+        return false;
+    m->valid = true;
+    (void)memcpy(m->digest, digest, 32);
+    return true;
 }
 
 static unsigned long dvt_hash_path(const char *s)
@@ -431,8 +513,10 @@ static unsigned long dvt_hash_path(const char *s)
 
 static const char *dvt_memo_get(const char *path)
 {
-    struct dvt_memo_entry *e =
-        dvt_memo[dvt_hash_path(path) % DVT_MEMO_BUCKETS];
+    struct dvt_memo_entry *e;
+    if (!dvt_memo)
+        return NULL;
+    e = dvt_memo->bucket[dvt_hash_path(path) % DVT_MEMO_BUCKETS];
     while (e) {
         if (strcmp(e->path, path) == 0)
             return e->groups;
@@ -441,31 +525,28 @@ static const char *dvt_memo_get(const char *path)
     return NULL;
 }
 
-/* Record the matched groups for `path`. Never fails the caller: when out
- * of memory or past the cap, the path is simply routed again next time. */
+/* Record the matched groups for path. Never fails the caller: with no
+ * table, out of memory or past the cap, the path is simply routed again
+ * next time. */
 static void dvt_memo_put(const char *path, const char *groups)
 {
+    struct dvt_memo *m = dvt_memo;
     struct dvt_memo_entry *e;
+    size_t plen = strlen(path), glen = strlen(groups);
     unsigned long h;
-    if (dvt_memo_count >= DVT_MEMO_MAX_ENTRIES)
+    if (!m || m->count >= DVT_MEMO_MAX_ENTRIES)
         return;
-    e = zcl_malloc(sizeof(*e), "ticketkey_memo");
+    e = zcl_malloc(sizeof(*e) + plen + glen + 2, "ticketkey_memo");
     if (!e)
         return;
-    e->path = zcl_malloc(strlen(path) + 1, "ticketkey_memo");
-    e->groups = zcl_malloc(strlen(groups) + 1, "ticketkey_memo");
-    if (!e->path || !e->groups) {
-        free(e->path);
-        free(e->groups);
-        free(e);
-        return;
-    }
-    (void)memcpy(e->path, path, strlen(path) + 1);
-    (void)memcpy(e->groups, groups, strlen(groups) + 1);
+    e->path = e->text;
+    e->groups = e->text + plen + 1;
+    (void)memcpy(e->path, path, plen + 1);
+    (void)memcpy(e->groups, groups, glen + 1);
     h = dvt_hash_path(path) % DVT_MEMO_BUCKETS;
-    e->next = dvt_memo[h];
-    dvt_memo[h] = e;
-    dvt_memo_count++;
+    e->next = m->bucket[h];
+    m->bucket[h] = e;
+    m->count++;
 }
 
 /* One candidate name against the group, comparing with and without the
