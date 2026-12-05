@@ -376,7 +376,7 @@ static int archive_carries_source_patch(const char *tor_dir)
 {
     char path[PATH_BUF_MAX];
     if (join_path(path, tor_dir, ARCHIVE_RELPATHS[0]) != 0) return 0;
-    FILE *output = tmpfile();
+    FILE *output = platform_tmpfile();
     if (!output) return 0;
     char *argv[] = {"nm", "-g", "-P", path, NULL};
     int ok = archive_tool(argv, output) == 0;
@@ -1020,7 +1020,7 @@ static int selftest_patch_archive(const char *base, const char *source)
         join_path(object, base, "patch-fixture.o") ||
         join_path(archive, base, ARCHIVE_RELPATHS[0]) ||
         write_fixture_archive(c, source)) return 1;
-    FILE *output = tmpfile();
+    FILE *output = platform_tmpfile();
     if (!output) { unlink(c); return 1; }
     char *compile[] = {"cc", "-c", c, "-o", object, NULL};
     char *pack[] = {"ar", "rcs", archive, object, NULL};

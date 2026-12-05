@@ -9,6 +9,7 @@
 #include "codeindex/codeindex_inventory_render.h"
 
 #include "base/log_macros.h"
+#include "platform/memory_stream.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -342,7 +343,7 @@ bool codeindex_inventory_artifact_identical(
     *identical = false;
     FILE *committed = fopen(artifact_path, "rb");
     if (!committed) return true; /* absent is stale, not an error */
-    FILE *rendered = tmpfile();
+    FILE *rendered = platform_tmpfile();
     if (!rendered) {
         fclose(committed);
         LOG_FAIL("codeindex.inventory_render", "Cannot create a temporary file for the inventory comparison. Check temporary-folder space and permissions, then retry.");

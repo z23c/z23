@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include "platform/file_sync.h"
 #include "platform/path_replace.h"
+#include "platform/memory_stream.h"
 
 #define TOR_BUILD_PATH_POLICY "root-map-v1"
 #define TOR_BUILD_LOGICAL_ROOT "/zclassic23"
@@ -260,7 +261,7 @@ static int tor_build_path_cflags_fixture(void)
         {custom, sizeof(custom) - 1u, 0}
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        FILE *in = tmpfile();
+        FILE *in = platform_tmpfile();
         if (!in) return 1;
         int ok = fwrite(cases[i].data, 1, cases[i].size, in) == cases[i].size;
         rewind(in);

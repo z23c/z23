@@ -1,4 +1,7 @@
 /* Purpose: refuse raw NUL before retrieval output enters Bash strings. */
+#define _POSIX_C_SOURCE 200809L
+#include "../platform/modules/platform/include/platform/memory_stream.h"
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,7 +25,7 @@ static bool transport_valid(FILE *stream)
 
 static bool fixture(const unsigned char *bytes, size_t length, bool valid)
 {
-    FILE *stream = tmpfile();
+    FILE *stream = platform_tmpfile();
     if (!stream) return false;
     bool ok = fwrite(bytes, 1, length, stream) == length &&
         fseek(stream, 0, SEEK_SET) == 0 && transport_valid(stream) == valid;

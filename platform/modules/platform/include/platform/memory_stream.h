@@ -12,6 +12,11 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#if !defined(_WIN32)
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#endif
 
 /* Open `len` bytes of `data` for reading. An empty buffer is EINVAL on both
  * arms (fmemopen refuses it too). POSIX streams read the buffer in place, so
@@ -38,6 +43,47 @@ static inline FILE *platform_memory_stream_open_read(const void *data, size_t le
 #else
     /* fmemopen takes a non-const buffer but a "r" stream never writes it. */
     return fmemopen((void *)(uintptr_t)data, len, "r");
+#endif
+}
+
+/* Close with fclose(). On POSIX a nonempty TMPDIR is used as supplied,
+ * and the file is unlinked before the stream is returned. */
+static inline FILE *platform_tmpfile(void)
+{
+#if defined(_WIN32)
+    return tmpfile();
+#else
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+
+    size_t len = strlen(dir);
+    while (len > 0 && dir[len - 1] == '/') --len;
+
+    static const char suffix[] = "/z23-stream.XXXXXX";
+    char path[4096];
+    if (len > sizeof(path) - sizeof(suffix)) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    memcpy(path, dir, len);
+    memcpy(path + len, suffix, sizeof(suffix));
+
+    int fd = mkstemp(path);
+    if (fd < 0) return NULL;
+
+    int removed;
+    do {
+        removed = unlink(path);
+    } while (removed < 0 && errno == EINTR);
+
+    FILE *stream = NULL;
+    if (removed == 0) stream = fdopen(fd, "w+b");
+    if (!stream) {
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+    }
+    return stream;
 #endif
 }
 

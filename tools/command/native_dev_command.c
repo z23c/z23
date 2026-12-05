@@ -42,6 +42,7 @@
 #include "platform/positioned_file.h"
 #include "platform/os_proc.h"
 #include "platform/state_root.h"
+#include "platform/memory_stream.h"
 #include "platform/watcher_lease.h"
 #include "platform/watcher_record.h"
 #include "platform/watcher_store.h"
@@ -2611,7 +2612,7 @@ static bool dev_capture_stdout(dev_captured_fn fn, void *arg, char *out,
 {
     if (!fn || !out || out_size < 2 || !call_rc)
         return false;
-    FILE *tmp = tmpfile();
+    FILE *tmp = platform_tmpfile();
     if (!tmp)
         return false;
     int saved = dev_fd_dup(STDOUT_FILENO);
