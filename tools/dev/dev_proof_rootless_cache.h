@@ -6,6 +6,37 @@
 #include "dev_proof.h"
 #include "dev_proof_verdict_mmr.h"
 #include "dev_proof_warm_tree.h"
+#include "devloop_action_root.h"
+
+enum zcl_dev_warm_tu_status {
+    ZCL_DEV_WARM_TU_MISS,
+    ZCL_DEV_WARM_TU_HIT,
+    ZCL_DEV_WARM_TU_REFUSED,
+};
+
+/* The caller owns a stable source snapshot and is the sole output writer.
+ * Seal takes a successful native compile observation. Restore needs current
+ * compile-only facts and a prior root as a lookup hint. Both require the
+ * same cwd and split -o/-MF spellings. The -MD depfile supplies the action
+ * closure even when it is omitted from restore. Restore never replaces
+ * outputs. The Linux implementation uses a private local store. */
+struct zcl_dev_warm_tu {
+    const struct zcl_action_root_request *action;
+    const uint8_t *prior_root; /* 32 bytes, restore only */
+    bool install_depfile;
+};
+
+struct zcl_dev_warm_tu_stats {
+    size_t hits, misses, refused;
+};
+
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seal(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_compile_observation *observation,
+    const struct zcl_action_root_result *compiled);
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_restore(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_dev_warm_tu *tu);
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_restore_dir(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_dev_warm_tu *units, size_t count);
 
 struct zcl_dev_rootless_warm_epoch {
     struct zcl_dev_warm_tree_epoch tree;

@@ -1,5 +1,8 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: Verify signed warm-object reuse and verdict checkpoint admission. */
+#if defined(__linux__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 #include "test/test_core.h"
 #include "test/verify_contract_fixture.h"
 #include "base/hex.h"
@@ -108,6 +111,200 @@ static int test_warm(const char *root)
         PASS();
     }
 _test_next:;
+    return (int)failures;
+}
+
+struct tu_fixture {
+    struct zcl_compile_observation *observation;
+    struct zcl_action_root_result compiled;
+    struct zcl_action_root_request replay;
+    char object[PATH_MAX], dep[PATH_MAX];
+    uint8_t digest[2][32];
+};
+
+static bool tu_fixture_compile(const char *cwd, const char *source, const char *stem,
+                               struct tu_fixture *f)
+{
+    char compiler[PATH_MAX], object[64], dep[64], output[4096] = {0};
+    const char *cc = getenv("CC");
+    /* The test Makefile exports "zcc /path/to/clang". Observe the real
+     * driver, as a compile-cache wrapper cannot provide driver facts. */
+    const char *driver = cc ? strrchr(cc, ' ') : NULL;
+    if (driver) cc = driver + 1;
+    if (!cc || cc[0] != '/') cc = "/usr/bin/cc";
+    if (!realpath(cc, compiler)) return false;
+    snprintf(object, sizeof(object), "%s.o", stem);
+    snprintf(dep, sizeof(dep), "%s.d", stem);
+    snprintf(f->object, sizeof(f->object), "%s/%s", cwd, object);
+    snprintf(f->dep, sizeof(f->dep), "%s/%s", cwd, dep);
+    const char *argv[] = {
+        compiler, "-std=c23", "-I", "early", "-I", "late",
+        "-MD", "-c", source, "-o", object, "-MF", dep, NULL,
+    };
+    struct zcl_action_root_result diagnostic;
+    if (!zcl_compile_observation_begin(cwd, argv, sizeof(argv) / sizeof(argv[0]) - 1,
+                                        dep, &f->observation, &diagnostic)) {
+        fprintf(stderr, "warm TU begin %s: %s %s\n", source, diagnostic.miss, diagnostic.why);
+        return false;
+    }
+    const char *command[ZCL_ACTION_ROOT_CHILD_ENV_MAX + 32] = {"/usr/bin/env", "-i"};
+    size_t n = 2;
+    const char *const *env = zcl_compile_observation_env(f->observation);
+    for (size_t i = 0; env[i]; ++i) command[n++] = env[i];
+    const char *const *args = zcl_compile_observation_argv(f->observation);
+    for (size_t i = 0; args[i]; ++i) command[n++] = args[i];
+    command[n] = NULL;
+    int rc = zcl_spawn_capture_merged_in_dir_observed(command, cwd, output,
+                                                       sizeof(output), 10000, NULL);
+    if (!zcl_compile_observation_finish(f->observation, rc == 0, &f->compiled)) {
+        fprintf(stderr, "warm TU compile %s: %s %s\n%s\n",
+                source, f->compiled.miss, f->compiled.why, output);
+        return false;
+    }
+    f->replay = *zcl_compile_observation_request(f->observation);
+    f->replay.compile_t0 = (struct zcl_action_root_t0){0};
+    return zcl_action_root_file_sha3(f->object, f->digest[0]) &&
+        zcl_action_root_file_sha3(f->dep, f->digest[1]);
+}
+
+static bool tu_write_fixture(const char *cwd, const char *name, const char *contents)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", cwd, name);
+    return write_fixture(path, contents, strlen(contents));
+}
+
+static bool tu_remove_outputs(const struct tu_fixture *f)
+{
+    return unlink(f->object) == 0 && unlink(f->dep) == 0;
+}
+
+static bool tu_no_outputs(const struct tu_fixture *f)
+{
+    struct stat st;
+    return lstat(f->object, &st) != 0 && errno == ENOENT &&
+           lstat(f->dep, &st) != 0 && errno == ENOENT;
+}
+
+static bool tu_outputs_match(const struct tu_fixture *f, const char *sealed)
+{
+    uint8_t digest[32];
+    struct stat restored, stored;
+    return stat(f->object, &restored) == 0 && stat(sealed, &stored) == 0 &&
+        restored.st_nlink == 1 &&
+        (restored.st_ino != stored.st_ino || restored.st_dev != stored.st_dev) &&
+        zcl_action_root_file_sha3(f->object, digest) &&
+        memcmp(digest, f->digest[0], sizeof(digest)) == 0 &&
+        zcl_action_root_file_sha3(f->dep, digest) &&
+        memcmp(digest, f->digest[1], sizeof(digest)) == 0;
+}
+
+static enum zcl_dev_warm_tu_status tu_fixture_seal(const char *store,
+    const uint8_t build[32], const struct tu_fixture *f)
+{
+    return zcl_dev_warm_tu_seal(store, build, f->observation, &f->compiled);
+}
+
+static bool tu_refuses_destination_link(const char *store, const uint8_t build[32],
+    const struct zcl_dev_warm_tu *unit, const struct tu_fixture *f)
+{
+    if (symlink("unrelated", f->object) != 0) return false;
+    struct stat st;
+    return zcl_dev_warm_tu_restore(store, build, unit) == ZCL_DEV_WARM_TU_MISS &&
+        lstat(f->object, &st) == 0 && S_ISLNK(st.st_mode) &&
+        unlink(f->object) == 0 && tu_no_outputs(f);
+}
+
+static bool tu_refuses_store_links(const char *store, const uint8_t build[32],
+    const struct zcl_dev_warm_tu *unit, const struct tu_fixture *f, const char *entry)
+{
+    char parked[PATH_MAX], dep[PATH_MAX];
+    snprintf(parked, sizeof(parked), "%s/tu/parked", store);
+    snprintf(dep, sizeof(dep), "%s/unit.d", entry);
+    if (rename(entry, parked) != 0 || symlink("parked", entry) != 0 ||
+        zcl_dev_warm_tu_restore(store, build, unit) != ZCL_DEV_WARM_TU_MISS ||
+        !tu_no_outputs(f) || unlink(entry) != 0 || rename(parked, entry) != 0)
+        return false;
+    return rename(dep, parked) == 0 && symlink("../parked", dep) == 0 &&
+        zcl_dev_warm_tu_restore(store, build, unit) == ZCL_DEV_WARM_TU_MISS &&
+        tu_no_outputs(f) && unlink(dep) == 0 && rename(parked, dep) == 0;
+}
+
+static bool tu_refuses_pch(const char *store, const uint8_t build[32],
+    const struct zcl_dev_warm_tu *unit, const struct tu_fixture *f, const char *early)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/value.gch", early);
+    return mkdir(path, 0700) == 0 &&
+        zcl_dev_warm_tu_restore(store, build, unit) == ZCL_DEV_WARM_TU_REFUSED &&
+        tu_no_outputs(f) && rmdir(path) == 0;
+}
+
+static int test_warm_tu(const char *root)
+{
+    unsigned failures = 0;
+    char cwd[PATH_MAX - 128], store[PATH_MAX - 128], early[PATH_MAX], late[PATH_MAX];
+    char hex[65], sealed[PATH_MAX], entry[PATH_MAX];
+    struct tu_fixture a = {0}, b = {0}, clock = {0};
+    const uint8_t build[32] = {1}, other_build[32] = {2};
+    snprintf(cwd, sizeof(cwd), "%s/tu-work", root);
+    snprintf(store, sizeof(store), "%s/tu-store", root);
+    snprintf(early, sizeof(early), "%s/early", cwd);
+    snprintf(late, sizeof(late), "%s/late", cwd);
+    TEST("warm TUs reuse unchanged objects across revisions and fail closed") {
+        ASSERT(mkdir(cwd, 0700) == 0 && mkdir(early, 0700) == 0 && mkdir(late, 0700) == 0);
+        ASSERT(tu_write_fixture(cwd, "a.c", "int a(void) { return 11; }\n"));
+        ASSERT(tu_write_fixture(cwd, "b.c", "#include <value>\nint b(void) { return VALUE; }\n"));
+        ASSERT(tu_write_fixture(cwd, "late/value", "#define VALUE 21\n"));
+        ASSERT(tu_write_fixture(cwd, "clock.c", "const char stamp[] = __TIMESTAMP__;\n"));
+        ASSERT(tu_fixture_compile(cwd, "a.c", "a", &a));
+        ASSERT(tu_fixture_compile(cwd, "b.c", "b", &b));
+        ASSERT(tu_fixture_compile(cwd, "clock.c", "clock", &clock));
+        ASSERT_EQ(tu_fixture_seal(store, build, &a), ZCL_DEV_WARM_TU_HIT);
+        ASSERT_EQ(tu_fixture_seal(store, build, &b), ZCL_DEV_WARM_TU_HIT);
+        ASSERT_EQ(tu_fixture_seal(store, build, &clock), ZCL_DEV_WARM_TU_REFUSED);
+        ASSERT(tu_remove_outputs(&a) && tu_remove_outputs(&b) && tu_remove_outputs(&clock));
+
+        const struct zcl_dev_warm_tu units[] = {
+            {&a.replay, a.compiled.root, true}, {&b.replay, b.compiled.root, true},
+            {&clock.replay, clock.compiled.root, true}, {0},
+        };
+        zcl_hex_encode(b.compiled.root, 32, hex);
+        snprintf(entry, sizeof(entry), "%s/tu/%s", store, hex);
+        snprintf(sealed, sizeof(sealed), "%s/tu/%s/unit.o", store, hex);
+        ASSERT(tu_write_fixture(cwd, "a.c", "int a(void) { return 12; }\n"));
+        struct zcl_dev_warm_tu_stats stats = zcl_dev_warm_tu_restore_dir(store, build, units, 4);
+        ASSERT(stats.hits == 1 && stats.misses == 2 && stats.refused == 1);
+        ASSERT(tu_no_outputs(&a) && tu_no_outputs(&clock) && tu_outputs_match(&b, sealed));
+        ASSERT(tu_remove_outputs(&b));
+
+        ASSERT_EQ(zcl_dev_warm_tu_restore(store, other_build, &units[1]), ZCL_DEV_WARM_TU_MISS);
+        ASSERT(tu_no_outputs(&b));
+        ASSERT(tu_write_fixture(cwd, "early/value", "#define VALUE 22\n"));
+        ASSERT_EQ(zcl_dev_warm_tu_restore(store, build, &units[1]), ZCL_DEV_WARM_TU_MISS);
+        char shadow[PATH_MAX];
+        snprintf(shadow, sizeof(shadow), "%s/early/value", cwd);
+        ASSERT(tu_no_outputs(&b) && unlink(shadow) == 0);
+
+        ASSERT(tu_refuses_pch(store, build, &units[1], &b, early));
+        ASSERT(tu_refuses_destination_link(store, build, &units[1], &b));
+        ASSERT(tu_refuses_store_links(store, build, &units[1], &b, entry));
+        struct zcl_dev_warm_tu object_only = units[1];
+        object_only.install_depfile = false;
+        ASSERT_EQ(zcl_dev_warm_tu_restore(store, build, &object_only), ZCL_DEV_WARM_TU_HIT);
+        ASSERT(unlink(b.object) == 0 && tu_no_outputs(&b));
+        ASSERT(write_fixture(sealed, "tampered", 8));
+        ASSERT_EQ(zcl_dev_warm_tu_restore(store, build, &units[1]), ZCL_DEV_WARM_TU_MISS);
+        ASSERT(tu_no_outputs(&b));
+        PASS();
+    }
+_test_next:
+    zcl_action_root_result_free(&a.compiled);
+    zcl_action_root_result_free(&b.compiled);
+    zcl_action_root_result_free(&clock.compiled);
+    zcl_compile_observation_close(a.observation);
+    zcl_compile_observation_close(b.observation);
+    zcl_compile_observation_close(clock.observation);
     return (int)failures;
 }
 
@@ -325,6 +522,7 @@ int test_dev_proof_rootless_cache(void)
     int failures = 0;
 #if defined(__linux__)
     failures += test_warm(root);
+    failures += test_warm_tu(root);
     failures += test_warm_make(root);
 #endif
     failures += cache_test_mmr(root);

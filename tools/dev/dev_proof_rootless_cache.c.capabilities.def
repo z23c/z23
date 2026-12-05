@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("tools/dev/dev_proof_rootless_cache.c", CAP_FS_READ|CAP_FS_WRITE, "Verifies and restores signed epoch objects and durably pins verdict history.")
+ZCL_MODULE_CAPABILITY("tools/dev/dev_proof_rootless_cache.c", CAP_FS_READ|CAP_FS_WRITE, "Verifies and restores signed epoch and translation-unit objects and durably pins verdict history.")
