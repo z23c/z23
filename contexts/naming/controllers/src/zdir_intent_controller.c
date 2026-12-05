@@ -428,8 +428,9 @@ static bool rpc_zdir_intent(const struct json_value *params, bool help,
         }
         struct overlay_intent_request request; memset(&request, 0, sizeof(request));
         request.semantics[0] = 0;
+        size_t hostname_len = strnlen(hostname, ZDIR_HOSTNAME_LEN);
         memcpy(request.semantics + ZDIR_INTENT_HOST_OFFSET, hostname,
-               ZDIR_HOSTNAME_LEN);
+               hostname_len);
         request.semantics_len = ZDIR_INTENT_KEY_OFFSET;
         int semantics_status = zdic_plan_semantics_fill(operation, pubkey,
                                                         &request);

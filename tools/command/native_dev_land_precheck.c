@@ -142,8 +142,11 @@ static bool pc_copy(char *buf, size_t cap, const char *text) {
   return true;
 }
 static bool pc_gate_name(const char *name, size_t len) {
-  if (len <= 6 || len >= ZCL_LAND_PRECHECK_GATE_MAX || memcmp(name, "check-", 6) != 0 || name[len - 1] == '-')
-    return false;
+  static const char *const unprefixed[] = {"riscv64-universal", "capability-closure-data"};
+  if (len == 0 || len >= ZCL_LAND_PRECHECK_GATE_MAX) return false;
+  for (size_t i = 0; i < sizeof(unprefixed) / sizeof(unprefixed[0]); i++)
+    if (len == strlen(unprefixed[i]) && memcmp(name, unprefixed[i], len) == 0) return true;
+  if (len <= 6 || memcmp(name, "check-", 6) != 0 || name[len - 1] == '-') return false;
   for (size_t i = 6; i < len; i++)
     if (!pc_gate_char(name[i])) return false;
   return true;

@@ -1546,6 +1546,22 @@ static const char *const DLX_PC_ALL_GATES =
     "check-file-size-ceiling\ncheck-cyclomatic-complexity\n"
     "check-core-seal\ncheck-arm-symbol-single\n";
 
+static bool dlx_pc_registered_gate_names_accepted(void)
+{
+    struct dlx_rig rig;
+    struct dlx_call c;
+    if (!dlx_pc_rig(&rig, "precheck_registered_names", true,
+                    "check-file-size-ceiling\ncheck-cyclomatic-complexity\n"
+                    "check-core-seal\ncheck-arm-symbol-single\n"
+                    "riscv64-universal\ncapability-closure-data\n"))
+        return false;
+    dlx_pc_submit(&c, &rig, NULL, NULL);
+    bool ok = dlx_run(&c) && dlx_ok(&c) && dlx_queue_has_one();
+    dlx_end(&c);
+    dlx_restore();
+    return ok;
+}
+
 static bool dlx_pc_list_capture_refused(int mode)
 {
     static const char *const body[] = {
@@ -1553,7 +1569,12 @@ static bool dlx_pc_list_capture_refused(int mode)
         "printf 'not-a-gate\\n'\n",
         "cat build/precheck-known; printf 'warning\\n' >&2\n",
         "printf 'check-core-seal\\n\\000hidden\\n'\n",
-        ":\n"
+        ":\n",
+        "printf 'check-core-seal;id\\n'\n",
+        "printf 'check-core seal\\n'\n",
+        "printf '../check-core-seal\\n'\n",
+        "printf 'Check-core-seal\\n'\n",
+        "printf -- '-check-core-seal\\n'\n"
     };
     struct dlx_rig rig;
     struct dlx_call c;
@@ -1906,8 +1927,12 @@ static int dlx_pc_mode_cases(void)
         ASSERT(dlx_pc_clock_fault_latched());
         PASS();
     }
+    TEST("land: lint discovery accepts the registered unprefixed gate names") {
+        ASSERT(dlx_pc_registered_gate_names_accepted());
+        PASS();
+    }
     TEST("land: malformed or truncated lint discovery refuses before gates") {
-        for (int mode = 0; mode < 5; ++mode) ASSERT(dlx_pc_list_capture_refused(mode));
+        for (int mode = 0; mode < 10; ++mode) ASSERT(dlx_pc_list_capture_refused(mode));
         PASS();
     }
     TEST("land: the precheck budget scales with host oversubscription, floored and capped") {
