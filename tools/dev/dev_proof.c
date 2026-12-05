@@ -19,6 +19,7 @@
 #include "dev_git_tree.h"
 #include "dependency_links.h"
 #include "dev_proof_budget.h"
+#include "dev_proof_rootless_cache.h"
 #include "dev_proof_rootless_engine.h"
 #include "dev_proof_retry_evidence.h"
 #include "dev_proof_observation.h"
@@ -7860,7 +7861,7 @@ static void dp_generation_warm(const struct proof_paths *paths,
                                const char *local, struct proof_warmstart *warm)
 {
     if (!warm) return;
-    if (warm_start_disabled()) {
+    if (warm_start_disabled() || zcl_dev_rootless_confinement_armed()) {
         char gen_build[PATH_MAX];
         if (snprintf(gen_build, sizeof(gen_build), "%s/build", generation) >=
                 (int)sizeof(gen_build) ||
@@ -11757,6 +11758,7 @@ struct dp_worker {
     char plan_json[ZCL_DEVLOOP_PLAN_WIRE_MAX];
     size_t plan_len;
     struct dev_source_record source_before;
+    struct zcl_dev_rootless_warm_proof rootless_warm;
     char sealed_source_id[65];
     char sealed_mutation_id[65];
     struct zcl_dev_proof_build_identity_v1 identity;
@@ -15030,6 +15032,7 @@ static void dp_worker_vmmr_record(struct dp_worker *w, bool accepted)
     char cold_log[PATH_MAX], store[PATH_MAX], note[256], why[96] = {0};
     char hex[65], *cold = NULL;
     size_t clen = 0;
+    unsigned admissible;
     struct dp_shadow_audit a;
     struct zcl_dev_vmmr_adopt r;
     bool ok;
@@ -15045,10 +15048,10 @@ static void dp_worker_vmmr_record(struct dp_worker *w, bool accepted)
          dp_shadow_tail_read(cold_log, &cold, &clen) &&
          dp_shadow_cold_verdict(cold, clen, &a) && a.cold_failed == 0 &&
          a.cold_ran > 0 &&
-         zcl_dev_vmmr_adopt_log(dir, store, cold, clen, &r, why, sizeof(why));
+         zcl_dev_rootless_vmmr_record(dir, store, cold, clen, &r, &admissible, why, sizeof(why));
     free(cold);
     if (!ok) {
-        (void)snprintf(note, sizeof(note), "unavailable why=%s",
+        (void)snprintf(note, sizeof(note), "unavailable admissible=0 why=%s",
                        why[0] ? why : "cold_log");
         (void)zcl_dev_proof_phase_note(w->paths->phases, "verdict_mmr", note);
         return;
@@ -15056,8 +15059,8 @@ static void dp_worker_vmmr_record(struct dp_worker *w, bool accepted)
     zcl_hex_encode(r.head_root, 32, hex);
     (void)snprintf(note, sizeof(note),
                    "seen=%u adopted=%u refused=%u mmr_leaf_count=%u "
-                   "admissible=0 mmr_root=%s", r.seen, r.adopted, r.refused, r.leaf_count,
-                   hex);
+                   "admissible=%u mmr_root=%s", r.seen, r.adopted, r.refused, r.leaf_count,
+                   admissible, hex);
     (void)zcl_dev_proof_phase_note(w->paths->phases, "verdict_mmr", note);
 }
 
@@ -15177,6 +15180,7 @@ static bool proof_worker_body(const struct proof_paths *paths,
     w->docs = docs;
     w->warm_compile_mode = "skipped";
     if (!dp_worker_seal_source(w, why, why_len)) goto done;
+    zcl_dev_rootless_warm_bundle(&w->rootless_warm, paths->root, generation, &w->source_before, paths->phases, false);
     /* The loaded producer owns selection and impact policy. Admitting a
      * candidate test runner alone cannot qualify that compiled metadata. */
     if (!zcl_dev_proof_generation_source_qualified(paths->root, w->source_before.source_id,
@@ -15198,6 +15202,7 @@ static bool proof_worker_body(const struct proof_paths *paths,
     published = dp_worker_publish(w, started_us, why, why_len);
     dp_worker_shadow_audit(w, published);
     dp_worker_vmmr_record(w, published);
+    if (published && w->bundle_built_prefork) zcl_dev_rootless_warm_bundle(&w->rootless_warm, paths->root, generation, &w->source_before, paths->phases, true);
 done:
     free(w);
     return published;

@@ -1386,6 +1386,7 @@ DEV_ONLY_SRCS = tools/dev/devloop_cli.c tools/dev/devloop_cycle.c \
 	tools/dev/dev_proof_verdict_mmr.c \
 	tools/dev/dev_proof_warm_seal.c tools/dev/dev_proof_warm_tree.c \
 	tools/dev/dev_proof_rootless_confinement.c tools/dev/dev_proof_rootless_engine.c \
+	tools/dev/dev_proof_rootless_cache.c \
 	tools/dev/dev_proof_observation_lookup.c tools/dev/verify_store.c $(SHADOW_SELECT_SRCS) \
 	tools/dev/verify_receiver.c tools/dev/verify_receiver_input.c \
 	tools/verify/fixed_result_source.c \
@@ -4095,6 +4096,7 @@ TEST_DEV_EXECUTOR_SRCS = tools/contrib_inbox_process.c tools/dev/devloop_cycle.c
 	tools/dev/dev_proof_verdict_mmr.c \
 	tools/dev/dev_proof_warm_seal.c tools/dev/dev_proof_warm_tree.c \
 	tools/dev/dev_proof_rootless_confinement.c tools/dev/dev_proof_rootless_engine.c \
+	tools/dev/dev_proof_rootless_cache.c \
 	tools/dev/dev_proof_observation_lookup.c tools/dev/verify_store.c $(SHADOW_SELECT_SRCS) \
 	tools/dev/verify_receiver.c tools/dev/verify_receiver_input.c \
 	tools/verify/fixed_result_source.c \
@@ -13167,7 +13169,9 @@ DEV_COMPILE_CFLAGS = $(DEV_RESTART_CFLAGS)
 $(foreach d,$(DEV_HOT_SRC_DIRS),$(DEV_OBJ_DIR)/$(d)/%.o $(CLANG_FACTS_OUT_DIR)/$(d)/%.zsm $(CLANG_FACTS_OUT_DIR)/$(d)/%.argv): DEV_COMPILE_CFLAGS = $(DEV_HOT_CFLAGS)
 
 $(DEV_OBJ_DIR)/platform/modules/util/src/clientversion.o: DEV_COMPILE_CFLAGS += $(BUILD_IDENTITY_CPPFLAGS) $(DEV_SOURCE_RECEIPT_CPPFLAGS)
-$(DEV_OBJ_DIR)/%.o: %.c $$(ZCL_UNTRACKED_VIEW_HEADERS) $(BUILD_FAST_EPOCH_OBJECT_PREREQ) $(BUILD_EPOCH_OBJECT_FORCE) | $(OBJECT_GEN_HEADERS) $(DEV_LEASE)
+# A seeded object without its native dependency record must compile normally.
+ZCL_ROOTLESS_MISSING_DEPFILE = $(if $(ZCL_DEV_PROOF_WARM_STORE),$$(if $$(wildcard $$(@:.o=.d)),,FORCE))
+$(DEV_OBJ_DIR)/%.o: %.c $$(ZCL_UNTRACKED_VIEW_HEADERS) $(BUILD_FAST_EPOCH_OBJECT_PREREQ) $(BUILD_EPOCH_OBJECT_FORCE) $(ZCL_ROOTLESS_MISSING_DEPFILE) | $(OBJECT_GEN_HEADERS) $(DEV_LEASE)
 	@$(BUILD_FAST_EPOCH_OBJECT_COMMAND) dep "$@" "$<" \
 	  "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" \
 	  "$(DEV_COMPILE_EPOCH)" "$(BUILD_COMPILER_ID)" "$(DEV_SESSION)" -- \
@@ -13251,7 +13255,7 @@ $(TEST_FAST_OBJ_DIR)/tests/harness/src/testcache.o: TEST_FAST_OBJECT_CFLAGS += \
   $(call TESTCACHE_TOOLKEY_CPPFLAGS,$(TEST_FAST_PROFILE),TEST_FAST_CACHE_FLAGS)
 $(TEST_FAST_OBJ_DIR)/tests/harness/src/test_arena_view.o: private override TEST_FAST_OBJECT_CFLAGS += \
   $(ARENA_VIEW_INCLUDES)
-$(TEST_FAST_OBJ_DIR)/%.o: %.c $$(ZCL_UNTRACKED_VIEW_HEADERS) $(BUILD_FAST_EPOCH_OBJECT_PREREQ) | $(OBJECT_GEN_HEADERS) $(TEST_FAST_LEASE)
+$(TEST_FAST_OBJ_DIR)/%.o: %.c $$(ZCL_UNTRACKED_VIEW_HEADERS) $(BUILD_FAST_EPOCH_OBJECT_PREREQ) $(ZCL_ROOTLESS_MISSING_DEPFILE) | $(OBJECT_GEN_HEADERS) $(TEST_FAST_LEASE)
 	@$(BUILD_FAST_EPOCH_OBJECT_COMMAND) dep "$@" "$<" \
 	  "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" \
 	  "$(TEST_FAST_COMPILE_EPOCH)" "$(BUILD_COMPILER_ID)" "$(TEST_FAST_SESSION)" -- \
