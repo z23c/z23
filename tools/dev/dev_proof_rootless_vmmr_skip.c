@@ -170,17 +170,25 @@ static bool closure_hash_file(struct sha3_256_ctx *sha, int root, const char *pa
     return close(fd) == 0 && ok;
 }
 
+/* An object line also hashes its sibling depfile. Any other relative regular
+ * file is one runtime input. A listed depfile stays refused so it is not hashed
+ * both as an entry and as an object's sibling. */
 static const char *closure_manifest_entry(struct sha3_256_ctx *sha, int root,
     char path[PATH_MAX], size_t len, char previous[PATH_MAX], size_t *inputs_hashed)
 {
     path[len] = 0;
-    if (len <= 2 || strcmp(path + len - 2, ".o") || !closure_path(path))
+    bool object = len > 2 && !strcmp(path + len - 2, ".o");
+    if (!closure_path(path) || (len > 2 && !strcmp(path + len - 2, ".d")))
         return "subsystem_manifest_path";
     int order = strcmp(previous, path);
     if (!order) return "subsystem_manifest_duplicate";
     if (order > 0) return "subsystem_manifest_unsorted";
     if (!closure_hash_file(sha, root, path)) return "subsystem_object_file";
     memcpy(previous, path, len + 1);
+    if (!object) {
+        *inputs_hashed += 1;
+        return NULL;
+    }
     path[len - 1] = 'd';
     if (!closure_hash_file(sha, root, path)) return "subsystem_depfile";
     *inputs_hashed += 2;

@@ -249,6 +249,44 @@ static bool subsystem_write(const char *path, const char *bytes)
     return fclose(file) == 0 && ok;
 }
 
+static int subsystem_runtime_input(const char *root)
+{
+    static const char manifest_path[] = "test_sub_fixture.inputs.txt";
+    static const char plain[] = "sub/a.o\nsub/b.o\n";
+    static const char bound[] = "fix.bin\nsub/a.o\nsub/b.o\n";
+    char inputs[PATH_MAX], bin[PATH_MAX], why[128];
+    uint8_t build[32] = {1, 2}, policy[32] = {3, 4};
+    uint8_t objects_only[32], with_bin[32], flipped[32];
+    unsigned failures = 0;
+    snprintf(inputs, sizeof(inputs), "%s/%s", root, manifest_path);
+    snprintf(bin, sizeof(bin), "%s/fix.bin", root);
+    TEST("subsystem closure hashes a non-object runtime input") {
+        ASSERT(subsystem_write(inputs, plain));
+        ASSERT(zcl_dev_vmmr_subsystem_closure(root, "test_sub_fixture", manifest_path,
+            build, policy, objects_only, why, sizeof(why)));
+        ASSERT(!why[0]);
+        ASSERT(subsystem_write(bin, "image-v1"));
+        ASSERT(subsystem_write(inputs, bound));
+        ASSERT(zcl_dev_vmmr_subsystem_closure(root, "test_sub_fixture", manifest_path,
+            build, policy, with_bin, why, sizeof(why)));
+        ASSERT(!why[0]);
+        ASSERT(memcmp(objects_only, with_bin, 32));
+        ASSERT(flip_byte(bin, 0));
+        ASSERT(zcl_dev_vmmr_subsystem_closure(root, "test_sub_fixture", manifest_path,
+            build, policy, flipped, why, sizeof(why)));
+        ASSERT(!why[0]);
+        ASSERT(memcmp(with_bin, flipped, 32));
+        ASSERT(unlink(bin) == 0);
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, "test_sub_fixture", manifest_path,
+            build, policy, flipped, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_object_file");
+        ASSERT(subsystem_write(inputs, plain));
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
 static int subsystem_vmmr(const char *root)
 {
     static const char *const paths[] = {"test_sub_fixture", "sub/a.o", "sub/a.d", "sub/b.o", "sub/b.d"};
@@ -360,6 +398,7 @@ static int subsystem_vmmr(const char *root)
         ASSERT_STR_EQ(why, "subsystem_impact_policy_root");
         PASS();
     }
+    failures += (unsigned)subsystem_runtime_input(root);
 _test_next:;
     return (int)failures;
 }

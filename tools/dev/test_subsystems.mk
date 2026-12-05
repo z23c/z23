@@ -1,6 +1,6 @@
 # Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
 
-ZCL_SUBSYSTEMS := gamelink encoding base json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro
+ZCL_SUBSYSTEMS := gamelink encoding base json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro codec support rvemu rvplat
 ZCL_SUB_GROUPS_gamelink := test_directlink_addr test_directlink_policy \
 	test_directlink_offer test_directlink_punch test_directlink_channel \
 	test_directlink_channel_wire test_directlink_net test_directlink_route
@@ -13,6 +13,10 @@ ZCL_SUB_GROUPS_slhdsa := test_slhdsa
 ZCL_SUB_GROUPS_factoryproof := test_factoryproof
 ZCL_SUB_GROUPS_fdt := test_test_fdt
 ZCL_SUB_GROUPS_astro := test_astro
+ZCL_SUB_GROUPS_codec := test_codec_cursor
+ZCL_SUB_GROUPS_support := test_log_throttle
+ZCL_SUB_GROUPS_rvemu := test_rvemu
+ZCL_SUB_GROUPS_rvplat := test_rvplat
 
 ZCL_SUB_SRCS_gamelink := $(wildcard engine/modules/gamelink/src/*.c) \
 	$(addprefix core/modules/crypto/src/,chacha20poly1305.c hkdf_sha3.c hmac_sha3.c simd_dispatch.c) \
@@ -38,6 +42,17 @@ ZCL_SUB_SRCS_factoryproof := platform/modules/factoryproof/src/factoryproof.c \
 ZCL_SUB_SRCS_fdt := platform/modules/fdt/src/fdt.c
 ZCL_SUB_TEST_SRCS_fdt := tests/harness/src/test_fdt.c
 ZCL_SUB_SRCS_astro := $(wildcard platform/modules/astro/src/*.c)
+ZCL_SUB_SRCS_codec := platform/modules/codec/src/cursor.c
+ZCL_SUB_SRCS_support := $(filter-out platform/modules/support/src/pagelocker.c,$(wildcard platform/modules/support/src/*.c))
+ZCL_SUB_SRCS_rvemu := $(wildcard platform/modules/rvemu/src/*.c) \
+	core/modules/crypto/src/sha256.c
+ZCL_SUB_TEST_SRCS_rvemu := tests/harness/src/test_rvemu.c \
+	tests/harness/src/test_rvemu_translate.c tests/harness/src/test_rvemu_sys.c \
+	tests/harness/src/test_rvemu_vm.c
+ZCL_SUB_SRCS_rvplat := $(wildcard platform/modules/rvplat/src/*.c)
+# Runtime files the subsystem opens. Sorted, deduped, relative. The verdict
+# closure hashes every inputs.txt line, so a fixture edit cannot warm-skip.
+ZCL_SUB_EXTRA_INPUTS_rvemu := $(sort $(wildcard tests/fixtures/riscv-tests/MANIFEST tests/fixtures/riscv-tests/*.bin))
 
 # test_core.h uses the tracked SQLite declarations. These binaries do not link SQLite.
 ZCL_SUB_INCLUDES := -Itests/harness/include -Ivendor/include \
@@ -53,6 +68,10 @@ ZCL_SUB_INCLUDES_slhdsa := $(addprefix -Iplatform/modules/,$(addsuffix /include,
 ZCL_SUB_INCLUDES_factoryproof := $(addprefix -Iplatform/modules/,$(addsuffix /include,factoryproof slhdsa codec sha3))
 ZCL_SUB_INCLUDES_fdt := -Iplatform/modules/fdt/include
 ZCL_SUB_INCLUDES_astro := -Iplatform/modules/astro/include
+ZCL_SUB_INCLUDES_codec := -Iplatform/modules/codec/include
+ZCL_SUB_INCLUDES_support := -Iplatform/modules/support/include
+ZCL_SUB_INCLUDES_rvemu := -Iplatform/modules/rvemu/include -Icore/modules/crypto/include
+ZCL_SUB_INCLUDES_rvplat := -Iplatform/modules/rvplat/include
 ZCL_SUB_CFLAGS = -std=c23 -O2 -Wall -Wextra -Werror -Werror=sign-compare \
 	-D_POSIX_C_SOURCE=200809L -DZCL_TESTING $(ZCL_PLATFORM_CPPFLAGS)
 ZCL_SUB_LIBS_gamelink = $(if $(ZCL_HOST_WINDOWS),-lws2_32 -l:libwinpthread.a,-pthread)
@@ -61,6 +80,10 @@ ZCL_SUB_LIBS_slhdsa = $(if $(ZCL_HOST_WINDOWS),-l:libwinpthread.a)
 ZCL_SUB_LIBS_factoryproof =
 ZCL_SUB_LIBS_fdt =
 ZCL_SUB_LIBS_astro =
+ZCL_SUB_LIBS_codec =
+ZCL_SUB_LIBS_support = $(if $(ZCL_HOST_WINDOWS),-l:libwinpthread.a)
+ZCL_SUB_LIBS_rvemu = $(if $(ZCL_HOST_WINDOWS),-l:libwinpthread.a)
+ZCL_SUB_LIBS_rvplat =
 ZCL_SUB_COMMA := ,
 ZCL_SUB_LDFLAGS = $(if $(filter Darwin,$(ZCL_HOST_OS)),-Wl$(ZCL_SUB_COMMA)-dead_strip,-Wl$(ZCL_SUB_COMMA)--gc-sections)
 ZCL_SUB_EXEEXT = $(if $(ZCL_HOST_WINDOWS),.exe)
@@ -129,9 +152,12 @@ $(BIN_DIR)/test_sub_$(1)$(ZCL_SUB_EXEEXT): $$(ZCL_SUB_OBJS_$(1))
 	@mkdir -p "$$(@D)"
 	$$(CC) $$(ZCL_PLATFORM_CPPFLAGS) $$(ZCL_SUB_LDFLAGS) -o "$$@" $$^ $$(ZCL_SUB_LIBS_$(1))
 
-$(BIN_DIR)/test_sub_$(1).inputs.txt: $$(ZCL_SUB_OBJS_$(1))
+# Objects plus optional ZCL_SUB_EXTRA_INPUTS_$(1), one sorted deduped list.
+# The extra files and their directory are prerequisites, so adding or removing
+# a fixture rewrites the manifest before the next verdict.
+$(BIN_DIR)/test_sub_$(1).inputs.txt: $$(ZCL_SUB_OBJS_$(1)) $$(ZCL_SUB_EXTRA_INPUTS_$(1)) $$(sort $$(dir $$(ZCL_SUB_EXTRA_INPUTS_$(1))))
 	@mkdir -p "$$(@D)"
-	@printf '%s\n' $$^ > "$$@"
+	@printf '%s\n' $$(foreach p,$$(sort $$(ZCL_SUB_OBJS_$(1)) $$(ZCL_SUB_EXTRA_INPUTS_$(1))),$$(call zcl_sub_quote,$$(p))) > "$$@"
 endef
 
 # The signer is created on the first recorded pass under XDG_STATE_HOME.
