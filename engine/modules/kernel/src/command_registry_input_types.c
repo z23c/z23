@@ -1174,14 +1174,14 @@ static bool cr_soak_descriptor(const struct zcl_command_spec *spec, const char *
     return false;
 }
 
-/* Boolean modes belong to their declaring leaf. Execution consent uses its
- * existing per-path validation rules. */
+/* Leaf-specific boolean modes. Execution consent uses per-path rules. */
 static bool cr_leaf_boolean_descriptor(const struct zcl_command_spec *spec,
     const char *key, struct zcl_command_input_descriptor *out)
 {
     static const struct { const char *path; const char *key; } modes[] = {
         { "app.receive", "preview" }, { "app.discover", "yes" },
-        { "dev.index.ingest", "mail-history" }, { "dev.land.send", "offer" },
+        { "dev.index.ingest", "mail-history" },
+        { "dev.land.send", "offer" }, { "fleet.contrib.agree", "accept_apache_2_0" },
     };
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         if (!strcmp(spec->path, modes[i].path) && !strcmp(key, modes[i].key)) {

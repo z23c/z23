@@ -1718,6 +1718,13 @@ void zcl_native_fleet_board_menu_test_reset(void);
  * signed mesh-status receipts and fails closed with no local node. Bound by
  * engine/composition/commands/mind.def. */
 
+void zcl_native_handle_fleet_contrib_agree(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply);
+void zcl_native_handle_fleet_contrib_status(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply);
+void zcl_native_handle_fleet_contrib_verify(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply);
+
 /* ── one-paste fleet enrolment
  * (tools/command/native_fleet_enrol_command.c). `fleet invite`, `fleet
  * join`, `fleet admit` and `fleet machines` share one dispatcher because

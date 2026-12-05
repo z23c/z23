@@ -10,7 +10,7 @@
  * nothing prints a row's contents anywhere a row could leave this machine.
  * See docs/agent/FLEET_LEDGER.md. */
 
-ZCL_COMMAND_BRANCH("fleet.ledger", "fleet", "Write and inspect the ledger",
+ZCL_COMMAND_BRANCH("fleet.ledger", "fleet", "Fleet ledger",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_COMMAND( /* a writer */
@@ -91,7 +91,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_usage)
 
-ZCL_COMMAND_BRANCH("fleet.vitals", "fleet", "Sample this box into the ledger",
+ZCL_COMMAND_BRANCH("fleet.vitals", "fleet", "Record machine vitals",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_COMMAND(
@@ -164,7 +164,7 @@ ZCL_COMMAND_READY_READ(
 /* The lab-loop leaves hang under their own branch: the `fleet` menu is at
  * ZCL_COMMAND_BRANCH_BUDGET. Paths stay fleet.objectives.*. */
 ZCL_COMMAND_BRANCH("fleet.loop", "fleet",
-                   "Lab-loop reads: work cards and landing verdicts",
+                   "Work cards and landing verdicts",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(
@@ -397,7 +397,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_fleet_parity_sample)
 
 ZCL_COMMAND_BRANCH("fleet.experiment", "fleet",
-                   "Record and query delegation experiments",
+                   "Delegation experiments",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_COMMAND(
@@ -453,7 +453,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_fleet_experiment_result)
 
 ZCL_COMMAND_BRANCH("fleet.triggers", "fleet",
-                   "The closed registry of local-event reactions",
+                   "Local event triggers",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(
@@ -579,7 +579,7 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_experiment_export)
 
 ZCL_COMMAND_BRANCH("fleet.roles", "fleet",
-                   "Which key may call which fleet leaf",
+                   "Fleet key roles",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(
@@ -674,7 +674,7 @@ ZCL_COMMAND_READY_READ(
  * never calls it, it touches no datadir, and it shares no code and no socket
  * with block relay. See docs/node/GAMELINK.md. */
 
-ZCL_COMMAND_BRANCH("fleet.link", "fleet", "Measure the datagram link to a peer",
+ZCL_COMMAND_BRANCH("fleet.link", "fleet", "Measure peer links",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_COMMAND(
@@ -743,7 +743,7 @@ ZCL_COMMAND_READY_READ(
  * without one the call is the local operator's own. */
 
 ZCL_COMMAND_BRANCH("fleet.steer", "fleet",
-                   "Brief, send and evidence for remote steering",
+                   "Remote agent steering",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(
@@ -1136,7 +1136,7 @@ ZCL_COMMAND_READY_COMMAND(
     zcl_native_handle_fleet_steer_grant)
 
 ZCL_COMMAND_BRANCH("fleet.mission", "fleet",
-                   "A kanban projection of the fleet's durable work state",
+                   "Fleet work board",
                    ZCL_COMMAND_LAYER_OPS)
 
 ZCL_COMMAND_READY_READ(
@@ -1311,3 +1311,48 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_vitals_table)
 /* z23-toolgen:end commands */
+
+ZCL_COMMAND_BRANCH("fleet.contrib", "fleet", "Contributor grants",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.agree", "fleet.contrib", "",
+    "Sign a contributor license grant",
+    "Shows the pinned pledge until accepted, then saves a local signed receipt.", 4096,
+    "fleet,contrib,apache,dco,agree",
+    "zcl.fleet_contrib_agree.input.v1", "zcl.fleet_contrib_agree.v1",
+    "name,email,accept_apache_2_0,out", "",
+    "z23 fleet contrib agree",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_agree)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.status", "fleet.contrib", "",
+    "Check your contributor grant",
+    "Reports whether the selected local receipt exists and verifies offline.", 4096,
+    "fleet,contrib,apache,dco,status",
+    "zcl.fleet_contrib_status.input.v1", "zcl.fleet_contrib_status.v1",
+    "file", "", "z23 fleet contrib status",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_status)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.verify", "fleet.contrib", "",
+    "Verify a contributor grant file",
+    "Checks the pinned pledge and the signature against the key in the file.", 0,
+    "fleet,contrib,apache,dco,verify",
+    "zcl.fleet_contrib_verify.input.v1", "zcl.fleet_contrib_verify.v1",
+    "file", "file", "z23 fleet contrib verify --file=apache2-grant.json",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_verify)

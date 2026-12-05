@@ -23,6 +23,8 @@
 
 const char *command_registry_required_discovery_key(const char *path)
 {
+    if (strcmp(path, "fleet.contrib.verify") == 0)
+        return "file";
     if (strcmp(path, "discover.search") == 0)
         return "query";
     if (strcmp(path, "discover.describe") == 0 ||
@@ -103,6 +105,9 @@ bool zcl_command_registry_input_validate(const struct zcl_command_spec *spec,
         const char *key = input->keys[i];
         if (!command_registry_input_key_declared(spec, input, i, why, why_size))
             return false;
+        /* The pledge leaf orders consent before its typed field refusals. */
+        if (!strcmp(spec->path, "fleet.contrib.agree"))
+            continue;
         bool type_ok = false;
         if (!command_registry_input_value_type_ok(spec, key,
                                                   &input->children[i],

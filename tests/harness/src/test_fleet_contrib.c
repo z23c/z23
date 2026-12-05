@@ -1,0 +1,360 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: Exercise the contributor receipt commands and fail-closed verifier. */
+#include "test/test_core.h"
+
+#include "command/native_fleet_contrib.h"
+#include "config/command_catalog.h"
+#include "kernel/command_registry.h"
+#include "platform/positioned_file.h"
+#include "platform/private_file.h"
+
+#define AGREE "fleet.contrib.agree"
+#define STATUS "fleet.contrib.status"
+#define VERIFY "fleet.contrib.verify"
+#define PLEDGE_HASH "9ce3f0580fccf3e7c1704793ffed0582e05a81bb330dc68cb4d0b8e0226a8ca0"
+#define NEXT "z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true"
+
+struct contrib_fixture {
+    char root[4096];
+    char receipt[4096];
+    char key[4096];
+    char exported[4096];
+    char raw[ZCL_CONTRIB_GRANT_JSON_MAX];
+    size_t len;
+};
+
+static bool contrib_execute(const char *command, const struct json_value *input,
+                             struct json_value *answer)
+{
+    const struct zcl_command_registry *catalog = zcl_command_catalog();
+    const struct zcl_command_spec *spec = zcl_command_registry_find(catalog, command, NULL);
+    if (!spec) return false;
+    struct zcl_command_context context = {
+        .registry = catalog,
+        .granted_capabilities = ~(uint64_t)0,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+    };
+    char raw[16384];
+    enum zcl_command_exit exit_code;
+    size_t len = zcl_command_registry_execute_json(
+        catalog, spec, &context, input, false, command, "normal",
+        0, 0, NULL, raw, sizeof(raw), &exit_code);
+    json_set_null(answer);
+    return len > 0 && len < 4096 && json_read(answer, raw, len);
+}
+
+static bool contrib_ok(const struct json_value *answer)
+{
+    return json_get_bool(json_get(answer, "ok"));
+}
+
+static bool contrib_error(const struct json_value *answer, const char *code)
+{
+    const char *actual = json_get_str(json_get(json_get(answer, "error"), "code"));
+    if (!contrib_ok(answer) && strcmp(actual, code) == 0) return true;
+    printf("Expected %s, got %s\n", code, actual);
+    return false;
+}
+
+static bool contrib_read_private(const char *path, char *raw, size_t cap,
+                                  size_t *len)
+{
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    if (!platform_positioned_file_open(&file, path)) return false;
+    int64_t count = platform_positioned_file_read(&file, raw, cap - 1, 0);
+    bool ok = count > 0 && platform_positioned_file_is_private(&file);
+    platform_positioned_file_close(&file);
+    if (!ok) return false;
+    *len = (size_t)count;
+    raw[*len] = '\0';
+    return true;
+}
+
+static int contrib_refusals(const struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("fleet contrib pledge, missing status and typed input refusals") {
+        json_set_object(&input);
+        ASSERT(contrib_execute(AGREE, &input, &answer));
+        ASSERT(contrib_error(&answer, "AGREE_REQUIRED"));
+        const struct json_value *facts = json_get(json_get(&answer, "error"), "facts");
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "pledge")), ZCL_CONTRIB_APACHE2_PLEDGE);
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "grant_text_sha256")), PLEDGE_HASH);
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "next_command")), NEXT);
+
+        ASSERT(contrib_execute(STATUS, &input, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT(!json_get_bool(json_get(data, "agreed")));
+        ASSERT(!json_get(data, "receipt_path"));
+
+        static const struct { const char *input; const char *error; } invalid[] = {
+            {"{\"accept_apache_2_0\":\"true\"}", "AGREE_REQUIRED"},
+            {"{\"name\":\"Jane\",\"accept_apache_2_0\":false}", "AGREE_REQUIRED"},
+            {"{\"accept_apache_2_0\":true}", "BAD_NAME"},
+            {"{\"name\":\"A\\nB\",\"accept_apache_2_0\":true}", "BAD_NAME"},
+            {"{\"name\":\"Jane\",\"email\":\"a b@c\",\"accept_apache_2_0\":true}", "BAD_EMAIL"},
+            {"{\"name\":\"Jane\",\"email\":null,\"accept_apache_2_0\":true}", "BAD_EMAIL"},
+            {"{\"name\":\"Jane\",\"out\":\"../grant.json\",\"accept_apache_2_0\":true}", "BAD_OUT"},
+            {"{\"name\":\"Jane\",\"out\":\"\",\"accept_apache_2_0\":true}", "BAD_OUT"},
+        };
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+            json_set_null(&input);
+            ASSERT(json_read(&input, invalid[i].input, strlen(invalid[i].input)));
+            ASSERT(contrib_execute(AGREE, &input, &answer));
+            ASSERT(contrib_error(&answer, invalid[i].error));
+        }
+        ASSERT(platform_private_path_absent(fixture->receipt));
+        ASSERT(platform_private_path_absent(fixture->key));
+        char unused[4096];
+        int n = snprintf(unused, sizeof(unused), "%s/z23", fixture->root);
+        ASSERT(n > 0 && (size_t)n < sizeof(unused) && platform_private_path_absent(unused));
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static int contrib_round_trip(struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("fleet contrib writes a private receipt and verifies it offline") {
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "name", "  Jane \"JJ\" Doe  "));
+        ASSERT(json_push_kv_str(&input, "email", "jane@example.org"));
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", true));
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "receipt_path")), fixture->receipt);
+        ASSERT_STR_EQ(json_get_str(json_get(data, "signed_off_by")),
+                      "Signed-off-by: Jane \"JJ\" Doe <jane@example.org>");
+        ASSERT(strchr(json_get_str(json_get(data, "board_post_line")), '\n') == NULL);
+        ASSERT(contrib_read_private(fixture->receipt, fixture->raw,
+                                    sizeof(fixture->raw), &fixture->len));
+        ASSERT(strstr(fixture->raw, "\"seed\"") == NULL);
+        struct zcl_contrib_grant grant;
+        ASSERT(zcl_contrib_grant_verify_json(fixture->raw, fixture->len, &grant) == NULL);
+        ASSERT_STR_EQ(grant.grant_text_sha256, PLEDGE_HASH);
+        ASSERT_STR_EQ(json_get_str(json_get(data, "sig_alg")), "slh-dsa-shake-128s");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "sig_sha256")), grant.sig_sha256);
+        ASSERT(json_get(data, "sig") == NULL);
+        struct platform_private_file key;
+        ASSERT(platform_private_file_open_observation(fixture->key, &key));
+        uint64_t key_size;
+        bool key_ok = platform_private_file_validate_owner_private(&key) &&
+                      platform_private_file_size(&key, &key_size) && key_size == 64;
+        platform_private_file_close(&key);
+        ASSERT(key_ok);
+
+        json_set_object(&input);
+        ASSERT(contrib_execute(STATUS, &input, &answer) && contrib_ok(&answer));
+        data = json_get(&answer, "data");
+        ASSERT(json_get_bool(json_get(data, "agreed")));
+        ASSERT(json_get_bool(json_get(data, "verified")));
+        ASSERT(json_push_kv_str(&input, "file", fixture->receipt));
+        ASSERT(contrib_execute(VERIFY, &input, &answer) && contrib_ok(&answer));
+        data = json_get(&answer, "data");
+        ASSERT(json_get_bool(json_get(data, "verified")));
+        ASSERT_STR_EQ(json_get_str(json_get(data, "grant_sha256")), grant.grant_sha256);
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static bool contrib_write(const char *path, const char *raw, size_t len)
+{
+    FILE *file = fopen(path, "wb");
+    if (!file) return false;
+    bool ok = fwrite(raw, 1, len, file) == len;
+    return fclose(file) == 0 && ok;
+}
+
+static bool contrib_mutate(struct json_value *receipt, const char *field)
+{
+    struct json_value *value = json_get_mut(receipt, field);
+    if (!value) return false;
+    switch (value->type) {
+    case JSON_BOOL:
+        value->val.b = false;
+        return true;
+    case JSON_INT:
+        value->val.i++;
+        return true;
+    case JSON_STR:
+        if (!value->val.s || !value->val.s[0]) return false;
+        value->val.s[0] = value->val.s[0] == 'a' ? 'b' : 'a';
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool contrib_tamper(const struct contrib_fixture *fixture,
+                           const char *field, const char *code)
+{
+    struct json_value receipt = {0}, input = {0}, answer = {0};
+    char raw[ZCL_CONTRIB_GRANT_JSON_MAX];
+    bool ok = json_read(&receipt, fixture->raw, fixture->len) &&
+              contrib_mutate(&receipt, field);
+    size_t len = ok ? json_write(&receipt, raw, sizeof(raw)) : sizeof(raw);
+    json_set_object(&input);
+    ok = len < sizeof(raw) && contrib_write(fixture->exported, raw, len) &&
+         json_push_kv_str(&input, "file", fixture->exported) &&
+         contrib_execute(VERIFY, &input, &answer) && contrib_error(&answer, code) &&
+         contrib_execute(STATUS, &input, &answer) && contrib_error(&answer, code);
+    if (!ok) printf("Tamper field: %s\n", field);
+    json_free(&answer);
+    json_free(&input);
+    json_free(&receipt);
+    return ok;
+}
+
+static int contrib_tamper_matrix(const struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    TEST_CASE("fleet contrib rejects every mutated grant field") {
+        static const struct { const char *field; const char *error; } cases[] = {
+            {"schema", "GRANT_BAD_SCHEMA"},
+            {"name", "GRANT_BAD_HASH"},
+            {"email", "GRANT_BAD_HASH"},
+            {"license", "GRANT_BAD_LICENSE"},
+            {"dco_version", "GRANT_BAD_DCO"},
+            {"irrevocable", "GRANT_NOT_IRREVOCABLE"},
+            {"agreed_at_unix", "GRANT_BAD_HASH"},
+            {"grant_text_sha256", "GRANT_BAD_TEXT_HASH"},
+            {"grant_sha256", "GRANT_BAD_HASH"},
+            {"pubkey", "GRANT_BAD_HASH"},
+            {"sig_alg", "GRANT_BAD_SIG_ALG"},
+            {"sig", "GRANT_BAD_SIGNATURE"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+            ASSERT(contrib_tamper(fixture, cases[i].field, cases[i].error));
+    } TEST_END
+    return failures;
+}
+
+static bool contrib_empty_email(const char *raw, size_t len)
+{
+    struct json_value receipt = {0};
+    if (!json_read(&receipt, raw, len)) return false;
+    struct json_value *email = json_get_mut(&receipt, "email");
+    bool ok = email && email->type == JSON_STR && !email->val.s[0];
+    if (ok) {
+        char modified[ZCL_CONTRIB_GRANT_JSON_MAX];
+        json_set_null(email);
+        size_t count = json_write(&receipt, modified, sizeof(modified));
+        const char *why = zcl_contrib_grant_verify_json(modified, count, NULL);
+        ok = why && strcmp(why, "GRANT_BAD_FIELDS") == 0;
+    }
+    json_free(&receipt);
+    return ok;
+}
+
+static int contrib_export(struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("fleet contrib handles explicit paths, missing files and truncated JSON") {
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "file", fixture->exported));
+        ASSERT(contrib_execute(VERIFY, &input, &answer));
+        ASSERT(contrib_error(&answer, "GRANT_NOT_FOUND"));
+
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "name", "Jane Doe"));
+        ASSERT(json_push_kv_str(&input, "email", ""));
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", true));
+        ASSERT(json_push_kv_str(&input, "out", fixture->exported));
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        ASSERT(contrib_execute(AGREE, &input, &answer));
+        ASSERT(contrib_error(&answer, "GRANT_WRITE_FAILED"));
+
+        char raw[ZCL_CONTRIB_GRANT_JSON_MAX];
+        size_t len;
+        ASSERT(contrib_read_private(fixture->exported, raw, sizeof(raw), &len));
+        struct zcl_contrib_grant original, exported;
+        ASSERT(zcl_contrib_grant_verify_json(fixture->raw, fixture->len, &original) == NULL);
+        ASSERT(zcl_contrib_grant_verify_json(raw, len, &exported) == NULL);
+        ASSERT_STR_EQ(exported.pubkey, original.pubkey);
+        ASSERT(contrib_empty_email(raw, len));
+        ASSERT(contrib_write(fixture->exported, raw, len - 1));
+
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "file", fixture->exported));
+        ASSERT(contrib_execute(VERIFY, &input, &answer));
+        ASSERT(contrib_error(&answer, "GRANT_BAD_JSON"));
+
+        char name[97], email[129];
+        memset(name, '"', sizeof(name) - 1);
+        name[sizeof(name) - 1] = '\0';
+        memset(email, '\\', sizeof(email) - 1);
+        email[1] = '@';
+        email[sizeof(email) - 1] = '\0';
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "name", name));
+        ASSERT(json_push_kv_str(&input, "email", email));
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", true));
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        ASSERT(contrib_read_private(fixture->receipt, raw, sizeof(raw), &len));
+        ASSERT(zcl_contrib_grant_verify_json(raw, len, &exported) == NULL);
+        ASSERT_STR_EQ(exported.name, name);
+        ASSERT_STR_EQ(exported.email, email);
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static bool contrib_fixture_paths(struct contrib_fixture *fixture)
+{
+    int n = snprintf(fixture->exported, sizeof(fixture->exported),
+                     "%s/export.json", fixture->root);
+    return n > 0 && (size_t)n < sizeof(fixture->exported) &&
+           (n = snprintf(fixture->receipt, sizeof(fixture->receipt),
+                         "%s/z23/dev/contrib/apache2-grant.json", fixture->root)) > 0 &&
+           (size_t)n < sizeof(fixture->receipt) &&
+           (n = snprintf(fixture->key, sizeof(fixture->key),
+                         "%s/z23/dev/contrib/contributor.slhdsa", fixture->root)) > 0 &&
+           (size_t)n < sizeof(fixture->key);
+}
+
+int test_fleet_contrib(void)
+{
+#if defined(_WIN32)
+    const char *key_root = "ZCL_STATE_ROOT";
+#else
+    const char *key_root = "XDG_STATE_HOME";
+#endif
+    const char *keys[] = {key_root};
+    struct json_value saved = {0};
+    size_t count = 0;
+    int failures = 1;
+    struct contrib_fixture fixture = {0};
+    if (!test_mkdtemp(fixture.root, sizeof(fixture.root), "fleet_contrib"))
+        return failures;
+    json_set_object(&saved);
+    for (; count < sizeof(keys) / sizeof(keys[0]); ++count) {
+        const char *value = getenv(keys[count]);
+        if (value && !json_push_kv_str(&saved, keys[count], value)) break;
+        if (setenv(keys[count], fixture.root, 1) != 0) break;
+    }
+    if (count == sizeof(keys) / sizeof(keys[0]) && contrib_fixture_paths(&fixture)) {
+        failures = contrib_refusals(&fixture);
+        failures += contrib_round_trip(&fixture);
+        failures += contrib_export(&fixture);
+        if (fixture.len) failures += contrib_tamper_matrix(&fixture);
+    }
+    while (count > 0) {
+        --count;
+        const struct json_value *value = json_get(&saved, keys[count]);
+        int restored = value ? setenv(keys[count], json_get_str(value), 1)
+                             : unsetenv(keys[count]);
+        if (restored != 0) ++failures;
+    }
+    json_free(&saved);
+    test_rm_rf(fixture.root);
+    return failures;
+}
