@@ -69,7 +69,7 @@ ZCL_SUB_EXEEXT = $(if $(ZCL_HOST_WINDOWS),.exe)
 t-sub-list:
 	@$(foreach sub,$(ZCL_SUBSYSTEMS),printf '%s\n' '$(sub): $(ZCL_SUB_GROUPS_$(sub))';)
 
-ifneq ($(filter t-sub,$(MAKECMDGOALS)),)
+ifneq ($(filter t-sub t-sub-vmmr,$(MAKECMDGOALS)),)
 ZCL_SUB_SELECTED := $(strip $(SUB))
 ifeq ($(ZCL_SUB_SELECTED),)
 $(error t-sub requires SUB=<name>; use make t-sub-list)
@@ -85,6 +85,24 @@ t-sub: $(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT) $(BIN_DIR)/test_
 	@"$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT)" "$$ZCL_SUB_TEST_ONLY"
 endif
 
+ZCL_SUB_OBJ_FLAGS := -ffunction-sections -fdata-sections -MMD -MP
+
+define zcl_sub_write_build_id
+set -eu; \
+  compiler=$$(command -v $(call zcl_sub_quote,$(ZCL_CC_PROGRAM))); \
+  version=$$($(CC) --version); \
+  digest=$$(printf '%s\0' "$$compiler" "$$version" \
+    $(call zcl_sub_quote,$(CC) $(ZCL_SUB_OBJ_FLAGS) $(ZCL_SUB_LDFLAGS) $(1)) | $(ZCL_SUB_HASH)); \
+  digest=$${digest%% *}; \
+  if [ ! -f "$@" ] || [ "$$(cat "$@")" != "$$digest" ]; then \
+    mkdir -p "$(@D)"; \
+    tmp=$$(mktemp "$@.XXXXXX"); \
+    trap 'rm -f "$$tmp"' EXIT; \
+    printf '%s\n' "$$digest" > "$$tmp"; \
+    mv -f "$$tmp" "$@"; \
+  fi
+endef
+
 define zcl_sub_rules
 ZCL_SUB_OBJS_$(1) := $$(sort $$(patsubst %.c,$(BUILD_DIR)/sub-obj/$(1)/%.o, \
 	$$(ZCL_SUB_SRCS_$(1)) tests/harness/src/test_sub_main.c \
@@ -93,13 +111,19 @@ ZCL_SUB_OBJS_$(1) := $$(sort $$(patsubst %.c,$(BUILD_DIR)/sub-obj/$(1)/%.o, \
 
 -include $$(ZCL_SUB_OBJS_$(1):.o=.d)
 
-$(BUILD_DIR)/sub-obj/$(1)/tests/harness/src/test_sub_main.o: private ZCL_SUB_MAIN_FLAGS := \
+ZCL_SUB_MAIN_FLAGS_$(1) := \
 	'-DZCL_SUB_NAME="$(1)"' '-DZCL_SUB_TESTS=$(foreach group,$(ZCL_SUB_GROUPS_$(1)),ZCL_SUB_GROUP($(group)))'
 
-$(BUILD_DIR)/sub-obj/$(1)/%.o: %.c tools/dev/test_subsystems.mk Makefile
+$(BUILD_DIR)/sub-obj/$(1)/build-id: zcl-sub-check-build-id
+	@$$(call zcl_sub_write_build_id,$$(ZCL_SUB_CFLAGS) $$(ZCL_SUB_INCLUDES) \
+		$$(ZCL_SUB_INCLUDES_$(1)) $$(ZCL_SUB_MAIN_FLAGS_$(1)) $$(ZCL_SUB_LIBS_$(1)))
+
+$(BUILD_DIR)/sub-obj/$(1)/tests/harness/src/test_sub_main.o: private ZCL_SUB_MAIN_FLAGS := $$(ZCL_SUB_MAIN_FLAGS_$(1))
+
+$(BUILD_DIR)/sub-obj/$(1)/%.o: %.c tools/dev/test_subsystems.mk Makefile $(BUILD_DIR)/sub-obj/$(1)/build-id
 	@mkdir -p "$$(@D)"
 	$$(CC) $$(ZCL_SUB_CFLAGS) $$(ZCL_SUB_INCLUDES) $$(ZCL_SUB_INCLUDES_$(1)) $$(ZCL_SUB_MAIN_FLAGS) \
-		-ffunction-sections -fdata-sections -MMD -MP -c "$$<" -o "$$@"
+		$$(ZCL_SUB_OBJ_FLAGS) -c "$$<" -o "$$@"
 
 $(BIN_DIR)/test_sub_$(1)$(ZCL_SUB_EXEEXT): $$(ZCL_SUB_OBJS_$(1))
 	@mkdir -p "$$(@D)"
@@ -109,4 +133,72 @@ $(BIN_DIR)/test_sub_$(1).inputs.txt: $$(ZCL_SUB_OBJS_$(1))
 	@mkdir -p "$$(@D)"
 	@printf '%s\n' $$^ > "$$@"
 endef
+
+# The signer is created on the first recorded pass under XDG_STATE_HOME.
+# Keep it with the local history by default. Reuse the same signer on warm runs.
+# The default nonce is fixed for reproducible single runs. Supply successive
+# AUDIT_NONCE values for periodic auditing (one hit in every 32 per closure).
+VMMR_STORE ?= $(BUILD_DIR)/vmmr-sub
+VMMR_SIGNER_HOME ?= $(abspath $(VMMR_STORE))/state
+AUDIT_NONCE ?= 1
+FORCE_COLD ?= 0
+ZCL_SUB_VMMR_BIN = $(BIN_DIR)/sub-vmmr-run$(ZCL_SUB_EXEEXT)
+ZCL_SUB_HASH = sha256sum
+ifeq ($(ZCL_HOST_OS),Darwin)
+ZCL_SUB_HASH = shasum -a 256
+endif
+zcl_sub_quote = '$(subst ','"'"',$(1))'
+
+.PHONY: t-sub-vmmr zcl-sub-check-build-id
+t-sub-vmmr: $(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT) \
+	$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED).inputs.txt $(ZCL_SUB_VMMR_BIN)
+	@set -eu; \
+	  case $(call zcl_sub_quote,$(FORCE_COLD)) in \
+	    0) set -- ;; 1) set -- --force-cold ;; \
+	    *) printf '%s\n' 'FORCE_COLD must be 0 or 1' >&2; exit 2 ;; \
+	  esac; \
+	  policy=$$($(ZCL_SUB_HASH) tools/dev/test_subsystems.mk); \
+	  read -r build_id < "$(BUILD_DIR)/sub-obj/$(ZCL_SUB_SELECTED)/build-id"; \
+	  XDG_STATE_HOME=$(call zcl_sub_quote,$(abspath $(VMMR_SIGNER_HOME))) \
+	    "$(ZCL_SUB_VMMR_BIN)" --root "$(CURDIR)" \
+	    --store $(call zcl_sub_quote,$(abspath $(VMMR_STORE))) --sub "$(ZCL_SUB_SELECTED)" \
+	    --bin "$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED)$(ZCL_SUB_EXEEXT)" \
+	    --manifest "$(BIN_DIR)/test_sub_$(ZCL_SUB_SELECTED).inputs.txt" \
+	    --build-id "$$build_id" --policy-id "$${policy%% *}" \
+	    --nonce $(call zcl_sub_quote,$(AUDIT_NONCE)) "$$@"
+
+# Section GC retains the subsystem runner and its signing/CAS path while
+# discarding the other proof, admission and node-facing entry points.
+ZCL_SUB_VMMR_SRCS := tools/dev/sub_vmmr_run.c tools/dev/dev_proof_rootless_vmmr_skip.c
+ifeq ($(ZCL_HOST_WINDOWS),)
+ifneq ($(ZCL_HOST_OS),Darwin)
+ZCL_SUB_VMMR_SRCS += $(addprefix tools/dev/,dev_proof_rootless_cache.c dev_proof_verdict_mmr.c \
+	dev_proof_observation.c dev_proof_receipt.c dev_proof_signer.c) \
+	$(addprefix contexts/commons/modules/vcs/src/,vcs_object.c zcode_observation_mmr.c signed_evidence.c) \
+	$(ZCL_BOX_SIGNER_CRYPTO_SRCS) \
+	$(addprefix platform/modules/platform/src/,clock.c directory_compat.c file_metadata.c os_proc.c positioned_file.c \
+	private_directory.c private_file.c process_lock.c rng.c state_root.c) \
+	$(addprefix platform/modules/base/src/,cleanse.c log_level.c safe_alloc.c) \
+	platform/modules/sha3/src/sha3.c
+endif
+endif
+ZCL_SUB_VMMR_INCLUDES := -Icontexts/commons/modules/vcs/include -Icore/modules/crypto/include \
+	$(addprefix -Iplatform/modules/,$(addsuffix /include,sha3 support codec slhdsa))
+ZCL_SUB_VMMR_OBJS := $(patsubst %.c,$(BUILD_DIR)/sub-vmmr-obj/%.o,$(ZCL_SUB_VMMR_SRCS))
+ZCL_SUB_VMMR_CFLAGS = $(filter-out -O2 -DZCL_TESTING,$(ZCL_SUB_CFLAGS)) -O1 -D_DEFAULT_SOURCE \
+	-DZCL_SUB_VMMR_STANDALONE $(ZCL_SUB_INCLUDES) $(ZCL_SUB_VMMR_INCLUDES)
+
+-include $(ZCL_SUB_VMMR_OBJS:.o=.d)
+
+$(BUILD_DIR)/sub-vmmr-obj/build-id: zcl-sub-check-build-id
+	@$(call zcl_sub_write_build_id,$(ZCL_SUB_VMMR_CFLAGS) $(ZCL_PLATFORM_CPPFLAGS))
+
+$(BUILD_DIR)/sub-vmmr-obj/%.o: %.c tools/dev/test_subsystems.mk Makefile $(BUILD_DIR)/sub-vmmr-obj/build-id
+	@mkdir -p "$(@D)"
+	$(CC) $(ZCL_SUB_VMMR_CFLAGS) $(ZCL_SUB_OBJ_FLAGS) -c "$<" -o "$@"
+
+$(ZCL_SUB_VMMR_BIN): $(ZCL_SUB_VMMR_OBJS)
+	@mkdir -p "$(@D)"
+	$(CC) $(ZCL_PLATFORM_CPPFLAGS) $(ZCL_SUB_LDFLAGS) -o "$@" $^
+
 $(foreach sub,$(ZCL_SUBSYSTEMS),$(eval $(call zcl_sub_rules,$(sub))))

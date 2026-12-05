@@ -361,7 +361,8 @@ endif
 endif
 
 # Isolated subsystem goals do not use the node source record or build epochs.
-ZCL_SUB_GOALS := $(filter t-sub t-sub-list $(BIN_DIR)/test_sub_%,$(MAKECMDGOALS))
+ZCL_BOX_SIGNER_CRYPTO_SRCS := core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c
+ZCL_SUB_GOALS := $(filter t-sub t-sub-vmmr t-sub-list $(BIN_DIR)/test_sub_% $(BIN_DIR)/sub-vmmr-run $(BIN_DIR)/sub-vmmr-run.exe,$(MAKECMDGOALS))
 ZCL_SUB_ONLY := $(if $(ZCL_SUB_GOALS),$(if $(filter-out $(ZCL_SUB_GOALS),$(MAKECMDGOALS)),,1),)
 ifneq ($(ZCL_SUB_GOALS),)
 include tools/dev/test_subsystems.mk
@@ -14522,7 +14523,7 @@ GIT_HOOK_SRCS = tools/dev/z23_git_hook.c tools/dev/dev_proof_coverage.c \
 	tools/dev/dev_proof_receipt.c \
 	tools/dev/dev_proof_signer.c tools/dev/dev_proof_signer_pq.c \
 	$(wildcard platform/modules/slhdsa/src/*.c) \
-	core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
+	$(ZCL_BOX_SIGNER_CRYPTO_SRCS) \
 	platform/modules/sha3/src/sha3.c \
 	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
 	platform/modules/base/src/safe_alloc.c \

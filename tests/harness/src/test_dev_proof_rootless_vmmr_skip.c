@@ -364,6 +364,78 @@ _test_next:;
     return (int)failures;
 }
 #if !defined(__APPLE__)
+/* Exercise the standalone entry point with real argv and captured stdout. */
+int zcl_sub_vmmr_cli_run(int argc, char **argv);
+
+static bool subsystem_cli_call(char *argv[], int argc, int expected, char line[256])
+{
+    FILE *output = tmpfile();
+    if (!output) return false;
+    (void)fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        if (dup2(fileno(output), STDOUT_FILENO) < 0) _exit(127);
+        _exit(zcl_sub_vmmr_cli_run(argc, argv));
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = child < 0 ? -1 : waitpid(child, &status, 0);
+    } while (child >= 0 && waited < 0 && errno == EINTR);
+    rewind(output);
+    size_t len = fread(line, 1, 255, output);
+    line[len] = 0;
+    bool ok = !ferror(output) && feof(output) && child > 0 && waited == child &&
+              WIFEXITED(status) && WEXITSTATUS(status) == expected;
+    return fclose(output) == 0 && ok;
+}
+
+static bool subsystem_cli_verdict(const char *line, const char *outcome, int exit_code,
+                                  const char *closure)
+{
+    char expected[112];
+    snprintf(expected, sizeof(expected), "SUBSYSTEM VMMR VERDICT sub=fixture outcome=%s child_exit=%d elapsed_us=",
+             outcome, exit_code);
+    if (strncmp(line, expected, strlen(expected))) return false;
+    const char *elapsed = line + strlen(expected);
+    size_t digits = strspn(elapsed, "0123456789");
+    snprintf(expected, sizeof(expected), " inputs_hashed=3 closure=%s\n", closure);
+    return digits && !strcmp(elapsed + digits, expected);
+}
+
+static int subsystem_cli(const char *root, const uint8_t build[32], const uint8_t policy[32],
+                          const uint8_t closure[32], uint64_t warm, uint64_t audit)
+{
+    char store[PATH_MAX], line[256], build_hex[65], policy_hex[65], closure_hex[65], nonce[21];
+    snprintf(store, sizeof(store), "%s/cli-store", root);
+    zcl_hex_encode(build, 32, build_hex);
+    zcl_hex_encode(policy, 32, policy_hex);
+    zcl_hex_encode(closure, 32, closure_hex);
+    snprintf(nonce, sizeof(nonce), "%" PRIu64, warm);
+    char *argv[] = {"sub-vmmr-run", "--store", store, "--root", (char *)root,
+        "--sub", "fixture", "--bin", "test_sub_fixture",
+        "--manifest", "test_sub_fixture.inputs.txt", "--build-id", build_hex,
+        "--policy-id", policy_hex, "--nonce", nonce, "--force-cold", NULL};
+    const int argc = (int)(sizeof(argv) / sizeof(argv[0])) - 2;
+    unsigned failures = 0;
+    TEST("subsystem CLI emits exactly one verdict for cold, warm, audit and forced runs") {
+        ASSERT(subsystem_cli_call(argv, argc, 0, line));
+        ASSERT(subsystem_cli_verdict(line, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc, 0, line));
+        ASSERT(subsystem_cli_verdict(line, "SUB_SKIPPED_VERIFIED", -1, closure_hex));
+        snprintf(nonce, sizeof(nonce), "%" PRIu64, audit);
+        ASSERT(subsystem_cli_call(argv, argc, 0, line));
+        ASSERT(subsystem_cli_verdict(line, "SUB_RAN_PASSED_AUDIT", 0, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc + 1, 0, line));
+        ASSERT(subsystem_cli_verdict(line, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
+        argv[argc - 1] = "18446744073709551616";
+        ASSERT(subsystem_cli_call(argv, argc, 2, line) && !line[0]);
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
 static bool subsystem_compile(const char *root, char *const argv[])
 {
     const char *cc = getenv("CC");
@@ -467,6 +539,7 @@ static int subsystem_runner(void)
         ASSERT(subsystem_write(src,
             "#include <stdio.h>\n"
             "int main(void) {\n"
+            "    puts(\"fixture output\");\n"
             "    FILE *marker = fopen(\"marker\", \"ab\");\n"
             "    if (!marker || fputc('x', marker) == EOF || fclose(marker)) return 2;\n"
             "    FILE *control = fopen(\"control\", \"rb\");\n"
@@ -499,6 +572,7 @@ static int subsystem_runner(void)
         ASSERT(stat(marker, &st) == 0 && st.st_size == 2);
         ASSERT(RUN(audit, true) == SUB_RAN_PASSED_RECORDED);
         ASSERT(stat(marker, &st) == 0 && st.st_size == 3);
+        failures += (unsigned)subsystem_cli(root, build, policy, result.closure_root, warm, audit);
         PASS();
     }
     TEST("subsystem runner invalidates every bound input") {
