@@ -718,7 +718,7 @@ static int gp_extract_fp(FILE *f, const char *name, char out[][GP_NAME], int max
 static int gp_extract_mem(const char *text, const char *name,
                           char out[][GP_NAME], int max, int *n)
 {
-    FILE *t = tmpfile();
+    FILE *t = lintc_tmpfile();
     if (!t)
         return die("z23-lint: tmpfile failed\n", "");
     if (fputs(text, t) < 0 || fseek(t, 0, SEEK_SET) != 0) {

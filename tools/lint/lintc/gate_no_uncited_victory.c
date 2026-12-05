@@ -45,7 +45,7 @@ static const char *ni_base(const char *p)
 { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
 static int ni_quiet(int (*fn)(void), int *code)
 {
-    FILE *t = tmpfile();
+    FILE *t = lintc_tmpfile();
     if (!t) return die("z23-lint: tmpfile failed\n", "");
     fflush(stdout); fflush(stderr);
     int fd = fileno(t);

@@ -188,7 +188,7 @@ static int srs_st_run_case(const struct srs_st *st, const struct srs_st_case *c)
         return 2;
     if (csr_write(st->file, text))
         return 2;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

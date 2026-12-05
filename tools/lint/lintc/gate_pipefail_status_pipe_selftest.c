@@ -223,7 +223,7 @@ static int psps_run(const char *root, const char *body, const char *base,
         return rc;
     if (psps_set_env(root, base, ceil, "1"))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     rc = psp_main(sink, sink);

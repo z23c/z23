@@ -39,7 +39,7 @@ static int far_st_case(struct far_st *st, const char *label, int want_pass,
             sizeof path))
         return 2;
     int bad = csr_write(path, text);
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err)
         bad = 1;
     if (bad || setenv("ZCL_AIRSHIP_ROOT", st->tmp, 1) != 0
@@ -69,7 +69,7 @@ static int far_st_case(struct far_st *st, const char *label, int want_pass,
 
 static int far_st_missing(struct far_st *st)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err
         || setenv("ZCL_AIRSHIP_ROOT", st->tmp, 1) != 0
         || setenv("ZCL_AIRSHIP_DEF", "missing.def", 1) != 0

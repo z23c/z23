@@ -261,7 +261,7 @@ int check_hotswap_package_receipt_is_not_authority_selftest(void)
     int rc = hprst_setup(&s);
     if (rc)
         return rc;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         (void)rap_rm_rf(s.sandbox);
         return die("z23-lint: tmpfile failed\n", "");

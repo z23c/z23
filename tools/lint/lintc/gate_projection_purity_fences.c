@@ -188,7 +188,7 @@ static int pp_eval(const char *scan_dir, FILE *out)
     int rc = pp_comp(&inc, &ar, &ov);
     if (rc)
         return rc;
-    FILE *viol = tmpfile();
+    FILE *viol = lintc_tmpfile();
     if (!viol) {
         drop3(&inc, &ar, &ov);
         return die("z23-lint: tmpfile failed\n", "");
@@ -227,7 +227,7 @@ int check_projections_pure_run(int argc, char **argv)
 
 static int pp_st_run(const char *dir, int want_rc, const char *need)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = pp_eval(dir, out);

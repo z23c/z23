@@ -1295,7 +1295,7 @@ int cyc_check_with_changed(const char *root, const char *base_path,
         return 2;
     if (changed && !report)
         cyc_base_narrow(changed, repo);
-    FILE *hits = tmpfile();
+    FILE *hits = lintc_tmpfile();
     if (!hits)
         return die("z23-lint: tmpfile failed\n", "");
     struct cyc_eval e = {

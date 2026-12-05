@@ -164,10 +164,10 @@ static int bhx_run_case(const char *root, int i)
     if (bhx_fixture(root, k_bhx_cases[i].kind))
         return 2;
     bhx_set_env(k_bhx_cases[i].kind, k_bhx_cases[i].file_floor);
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
-    FILE *errk = tmpfile();
+    FILE *errk = lintc_tmpfile();
     if (!errk) {
         fclose(sink);
         return die("z23-lint: tmpfile failed\n", "");

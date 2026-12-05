@@ -450,7 +450,7 @@ int check_zclassicd_reach_allowlist_run(int argc, char **argv)
 
 static int zra_st_case(const char *root, int want_ok, const char *needle)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

@@ -125,7 +125,7 @@ static int das_run_case(const char *root, const struct das_case *c)
         rc = das_write_claim(root, c->claim);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = da_check_root(root, sink);

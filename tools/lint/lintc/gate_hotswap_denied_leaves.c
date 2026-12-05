@@ -717,7 +717,7 @@ static int hdl_emit_violations(FILE *viol, const char *denylist, FILE *err)
 
 /* Whole gate body, streams passed explicitly: the real entry point below
  * calls this with stdout/stderr, the in-process selftest calls it with a
- * per-case tmpfile() pair — no file-scope mutable state either way. */
+ * per-case lintc_tmpfile() pair — no file-scope mutable state either way. */
 int check_hotswap_denied_leaves_run_io(FILE *out, FILE *err)
 {
     const char *denylist = hdl_denylist();
@@ -728,7 +728,7 @@ int check_hotswap_denied_leaves_run_io(FILE *out, FILE *err)
     int rc = hdl_preflight(denylist, scan_dir, catalog, out, err);
     if (rc) return rc;
 
-    FILE *viol = tmpfile();
+    FILE *viol = lintc_tmpfile();
     if (!viol) return die("z23-lint: tmpfile failed\n", "");
     int nv = 0;
     static char leaves[HDL_ENTRIES][HDL_LEAF];

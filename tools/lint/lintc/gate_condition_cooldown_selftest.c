@@ -90,7 +90,7 @@ static void cdst_gate(const char *dir, int *rc, char *buf, size_t cap)
 {
     unsetenv(k_cdst_selftest);
     setenv(k_cdst_scan, dir, 1);
-    FILE *o = tmpfile(), *e = tmpfile();
+    FILE *o = lintc_tmpfile(), *e = lintc_tmpfile();
     if (!o || !e)
         die("z23-lint: tmpfile failed\n", "");
     /* gate_require_scanned writes to fd 2 directly; capture it like the
@@ -150,7 +150,7 @@ static int cdst_case_recursion(void)
     static char buf[CCDST_OUT];
     int rc = 0;
     setenv(k_cdst_selftest, "1", 1);
-    FILE *o = tmpfile(), *e = tmpfile();
+    FILE *o = lintc_tmpfile(), *e = lintc_tmpfile();
     if (!o || !e)
         die("z23-lint: tmpfile failed\n", "");
     rc = ccd_run(o, e);

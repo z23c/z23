@@ -98,7 +98,7 @@ static int hrls_run_case(const char *root, const struct hrls_case *c)
     int rc = csr_write(path, c->src);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int found = 0;
@@ -119,7 +119,7 @@ static int hrls_missing_case(const char *root)
     char path[HRLS_PATH];
     if (ovf(snprintf(path, sizeof path, "%s/absent.c", root), sizeof path))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int found = 0;
@@ -143,7 +143,7 @@ static int hrls_narrow_case(const char *root, const char *path, const char *src,
         return 1;
     char *paths[] = { (char *)path };
     struct lint_changed one = { paths, 1, 1 };
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = hrl_check_changed(root, &one, sink);

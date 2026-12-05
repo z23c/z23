@@ -421,7 +421,7 @@ int check_hotswap_eligible_scope_run(int argc, char **argv)
     int rc = hes_load_manifest(manifest, &r, paths, &np, pairs, &nq);
     if (rc)
         return rc;
-    FILE *viol = tmpfile();
+    FILE *viol = lintc_tmpfile();
     if (!viol) {
         hes_free(&r, 4);
         return die("z23-lint: tmpfile failed\n", "");

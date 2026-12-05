@@ -310,7 +310,7 @@ static int fsc_st_case(const char *root, char auth[][RS_PATH], int n_auth,
     char bp[4096];
     if (fsc_st_files(root, plant, base_body, bp, sizeof bp))
         return 1;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

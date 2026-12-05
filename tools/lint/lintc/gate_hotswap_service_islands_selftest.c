@@ -124,7 +124,7 @@ static int hs_run_case(const char *root, int dirty, int want)
         ovf(snprintf(shadow, sizeof shadow, "%s/shadow_owners.def", root),
             sizeof shadow))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     char cwd[HS_PATH];

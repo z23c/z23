@@ -104,7 +104,7 @@ static int hdls_run_case(const char *scan, const char *deny, const char *turoot,
     setenv("ZCL_HOTSWAP_DENY_SCAN_DIR", scan, 1);
     setenv("ZCL_HOTSWAP_DENYLIST", deny, 1);
     setenv("ZCL_HOTSWAP_DENY_TU_ROOT", turoot ? turoot : ".", 1);
-    FILE *out_f = tmpfile(), *err_f = tmpfile();
+    FILE *out_f = lintc_tmpfile(), *err_f = lintc_tmpfile();
     if (!out_f || !err_f) {
         if (out_f) fclose(out_f);
         if (err_f) fclose(err_f);

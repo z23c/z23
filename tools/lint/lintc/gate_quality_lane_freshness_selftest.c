@@ -111,7 +111,7 @@ static int qfs_err_case(const char *root, int refresh, int want,
                         const char *needle, const char *why)
 {
     char buf[4096];
-    FILE *cap = tmpfile(), *sink = tmpfile();
+    FILE *cap = lintc_tmpfile(), *sink = lintc_tmpfile();
     int bad = 0;
     if (!cap || !sink) {
         if (cap)
@@ -232,7 +232,7 @@ static int qfs_case_refresh_ok(void)
 {
     char line[QF_LINE];
     int bad = 0;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return 2;
     int rrc = qf_do_refresh(k_cl, "main", sink, k_quiet);
@@ -278,7 +278,7 @@ int check_quality_lane_freshness_selftest(void)
     if (ovf(snprintf(k_up, sizeof k_up, "%s/upstream", k_work), sizeof k_up)
         || ovf(snprintf(k_cl, sizeof k_cl, "%s/clone", k_work), sizeof k_cl))
         return 2;
-    k_quiet = tmpfile();
+    k_quiet = lintc_tmpfile();
     int bad = 2;
     if (k_quiet && csr_mkdirs(k_up) == 0 && qfs_setup() == 0)
         bad = qfs_cases();

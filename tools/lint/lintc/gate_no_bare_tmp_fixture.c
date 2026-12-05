@@ -613,7 +613,7 @@ static int ntf_st_capture(const char *root, const char *base_path,
                           char *obuf, size_t ocap, char *ebuf, size_t ecap,
                           int *rc_out)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);
@@ -660,7 +660,7 @@ static int ntf_st_case_changed(const char *root, const char *case_body,
     char *paths[] = { (char *)path };
     struct lint_changed one = { paths, 1, 1 };
     const char *roots[] = { root };
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);
@@ -760,7 +760,7 @@ static int ntf_case_unreadable(const char *root)
     (void)snprintf(base_path, sizeof base_path, "%s/baseline.txt", root);
     (void)csr_write(base_path, "");
     const char *roots[1] = { root };
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     int rc = (out && err)
                  ? ntf_run_cfg(roots, 1, base_path, "", 0, 0, out, err)
                  : 1;

@@ -551,7 +551,7 @@ int check_stable_publish_containment_run(int argc, char **argv)
  * never needs to read, and hands back only the exit code. */
 static int pgc_run_check(const char *root, int *code)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

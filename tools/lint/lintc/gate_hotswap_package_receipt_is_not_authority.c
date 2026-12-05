@@ -272,7 +272,7 @@ static int hpr_manifest_legs(struct hpr_ctx *c, regex_t *re_suffix,
         *bad = 1;
         return hpr_bad(c->err, msg, NULL);
     }
-    FILE *acc = tmpfile();
+    FILE *acc = lintc_tmpfile();
     if (!acc)
         return die("z23-lint: tmpfile failed\n", "");
     int any;
@@ -305,7 +305,7 @@ static int hpr_one_leg(FILE *err, char all[][RS_PATH], int n, const regex_t *re,
                        int lead, int want_manifest, const char *header,
                        int *bad)
 {
-    FILE *acc = tmpfile();
+    FILE *acc = lintc_tmpfile();
     if (!acc)
         return die("z23-lint: tmpfile failed\n", "");
     int any = 0;
@@ -422,7 +422,7 @@ static int hpr_name_walk(const char *dir, struct hpr_walk_name *w)
 static int hpr_stray_copy(FILE *err, const char *tool, int *bad)
 {
     const char *base = hpr_basename(tool);
-    FILE *hits = tmpfile();
+    FILE *hits = lintc_tmpfile();
     if (!hits)
         return die("z23-lint: tmpfile failed\n", "");
     struct hpr_walk_name w = { .base = base, .hits = hits, .any = 0 };
@@ -495,7 +495,7 @@ static int hpr_exec_reach(FILE *err, const char *tool, const regex_t *re_exec,
                           int *bad)
 {
     const char *base = hpr_basename(tool);
-    FILE *hits = tmpfile();
+    FILE *hits = lintc_tmpfile();
     if (!hits)
         return die("z23-lint: tmpfile failed\n", "");
     struct hpr_exec_ctx ctx = { .base = base, .re = re_exec, .hits = hits,

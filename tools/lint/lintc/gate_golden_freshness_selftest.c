@@ -101,7 +101,7 @@ static int gfs_run_case(const char *root, const struct gfs_case *c)
     int rc = gfs_write_fixture(root, c->fixture);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = gf_check_root(root, sink);

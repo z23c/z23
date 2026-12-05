@@ -38,7 +38,7 @@ static int nrc_st_run(const struct nrc_st_env *e, const char *mode, int *rc_out,
 {
     if (nrc_st_setenv(e, e->glob, "1") || setenv("ZCL_LINT_MODE", mode, 1))
         return die("z23-lint: setenv failed\n", "");
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

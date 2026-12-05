@@ -238,7 +238,7 @@ int check_no_new_coin_backfill_caller_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *cap = tmpfile();
+    FILE *cap = lintc_tmpfile();
     if (!cap) {
         (void)rap_rm_rf(root);
         return die("z23-lint: tmpfile failed\n", "");

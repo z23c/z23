@@ -24,7 +24,7 @@ static int si_st_captured_run(void)
     if (fflush(stdout) != 0 || fflush(stderr) != 0)
         return -1;
     int out = dup(1), err = dup(2);
-    FILE *tf = tmpfile();
+    FILE *tf = lintc_tmpfile();
     if (out < 0 || err < 0 || !tf) {
         if (out >= 0)
             close(out);

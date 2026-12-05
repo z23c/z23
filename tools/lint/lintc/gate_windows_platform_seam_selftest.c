@@ -192,7 +192,7 @@ static int ws2_run_case(const char *root, const struct ws2_case *c)
         (void)setenv("ZCL_REQUIRE_MINGW", "1", 1);
     else
         unsetenv("ZCL_REQUIRE_MINGW");
-    sink = tmpfile();
+    sink = lintc_tmpfile();
     if (!sink)
         return 2;
     got = wps_check_root(root, NULL, sink, sink, WS2_SCAN);
@@ -333,7 +333,7 @@ static int ws2_no_baseline_note(FILE *sink)
 static int ws2_narrow_call(const char *root, const struct lint_changed *ch,
                            const char *trace, int want, const char *label)
 {
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return 2;
     int rc = wps_check_root(root, ch, sink, sink, WS2_SCAN);
@@ -427,7 +427,7 @@ static int ws2_run_overlap(const char *base, const char *cc_name,
     char root[WS2_PATH], text[4096];
     if (ws2_overlap_setup(base, cc_name, script, root))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return 2;
     int rc = wps_check_root(root, NULL, sink, sink, WS2_SITES);
@@ -501,7 +501,7 @@ static int ws2_failure_order_suite(const char *base)
         "    *) exec cat \"$@\" ;;\nesac\n";
     if (ws2_overlap_setup(base, "order-err-cc", script, root))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     int saved_err = sink ? dup(STDERR_FILENO) : -1;
     if (!sink || saved_err < 0) {
         if (sink) fclose(sink);
@@ -543,14 +543,14 @@ static int ws2_boundary_suite(const char *base)
         "    *) exec cat \"$@\" ;;\nesac\n";
     if (ws2_overlap_setup(base, "bnd-ok-cc", ok_script, root))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return 2;
     int rc_ok = wps_check_root(root, NULL, sink, sink, WS2_SCAN);
     fclose(sink);
     if (ws2_overlap_setup(base, "bnd-ovf-cc", ovf_script, root))
         return 2;
-    sink = tmpfile();
+    sink = lintc_tmpfile();
     if (!sink)
         return 2;
     int rc_ovf = wps_check_root(root, NULL, sink, sink, WS2_SCAN);
@@ -581,7 +581,7 @@ static int ws2_overflow_suite(const char *base)
         csr_write(cc, script) != 0 || chmod(cc, 0700) != 0 ||
         setenv("ZCL_MINGW_CC", cc, 1) != 0)
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return 2;
     alarm(5);

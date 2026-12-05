@@ -309,7 +309,7 @@ static int pc_start_next(const struct lint_gate *tab, const struct pc_opts *o,
     const struct lint_gate *g = &tab[o->sel[*next / 2]];
     const char *dir = (*next % 2 == 0) ? "." : o->base;
     const char *changed = pc_here_changed(o, *next, g->name);
-    FILE *cap = (*next % 2 == 0) ? tmpfile() : NULL;
+    FILE *cap = (*next % 2 == 0) ? lintc_tmpfile() : NULL;
     if (pc_spawn(g, dir, cap, changed, &slots[*live].pid) != 0) {
         if (cap)
             fclose(cap);

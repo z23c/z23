@@ -798,7 +798,7 @@ int check_command_contract_run(int argc, char **argv)
 static int cc_fatal(int count, int floor, const char *hint, const char *need)
 {
     int save = dup(STDERR_FILENO);
-    FILE *tf = tmpfile();
+    FILE *tf = lintc_tmpfile();
     char buf[2048] = {0};
     if (save < 0 || !tf) return 1;
     if (dup2(fileno(tf), STDERR_FILENO) < 0) { close(save); fclose(tf); return 1; }

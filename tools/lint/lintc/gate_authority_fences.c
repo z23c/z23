@@ -190,7 +190,7 @@ static int vng_st_case(const char *root, const char *body, int want_rc,
 {
     if (vng_st_write(root, body))
         return 1;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int hits = 0;
@@ -206,7 +206,7 @@ static int vng_st_missing(void)
     if (ovf(snprintf(path, sizeof path, "%s/z23-lint-vng-absent", td),
             sizeof path))
         return 1;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int hits = 0;
@@ -464,7 +464,7 @@ static int ram_eval(const char *const *roots, size_t nroots,
     int rc = ram_comp(&re, &ok);
     if (rc)
         return rc;
-    FILE *hits = tmpfile();
+    FILE *hits = lintc_tmpfile();
     if (!hits) {
         drop2(&re, &ok);
         return die("z23-lint: tmpfile failed\n", "");
@@ -496,7 +496,7 @@ static int ram_st_eval(const char *root, const char *base_path, int want_rc)
     int rc = lint_base_load_set(&g_ram_base, base_path);
     if (rc)
         return 1;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     const char *roots[] = { root };

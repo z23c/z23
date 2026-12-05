@@ -438,7 +438,7 @@ int check_core_seal_root_mirror_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);
@@ -949,7 +949,7 @@ int check_peer_floor_single_source_selftest(void)
     fclose(tf);
     fclose(cf);
 
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);
@@ -1165,7 +1165,7 @@ int check_proof_server_pin_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
         return die("z23-lint: tmpfile failed\n", "");
@@ -1429,7 +1429,7 @@ int check_stopwatch_skip_detector_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
         return die("z23-lint: tmpfile failed\n", "");

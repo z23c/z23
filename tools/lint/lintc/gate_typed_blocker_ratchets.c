@@ -316,7 +316,7 @@ static int tb_eval(const char *const *roots, size_t nroots, const char *base,
     rc = tb_comp(&ch, &lms, &last, &typed, &ok);
     if (rc)
         return rc;
-    FILE *viol = tmpfile();
+    FILE *viol = lintc_tmpfile();
     if (!viol) {
         tb_drop(&ch, &lms, &last, &typed, &ok);
         return die("z23-lint: tmpfile failed\n", "");
@@ -344,7 +344,7 @@ int check_typed_blocker_run(int argc, char **argv)
 static int tb_st_run(const char *root, const char *base, int want_rc,
                      const char *need)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     const char *roots[1] = { root };

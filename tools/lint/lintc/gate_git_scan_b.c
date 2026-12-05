@@ -197,7 +197,7 @@ static int nws_scan(const char *root, FILE *out, FILE *err)
     int cr = nws_comp(&flag, &pragma, &marker);
     if (cr)
         return cr;
-    FILE *hits = tmpfile();
+    FILE *hits = lintc_tmpfile();
     if (!hits) {
         nws_drop(&flag, &pragma, &marker);
         return die("z23-lint: tmpfile failed\n", "");
@@ -478,7 +478,7 @@ static int nws_fixtures(void)
     char *tmp = mkdtemp(tmpl);
     if (!tmp)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *cap = tmpfile();
+    FILE *cap = lintc_tmpfile();
     if (!cap) {
         (void)rap_rm_rf(tmp);
         return die("z23-lint: tmpfile failed\n", "");
@@ -697,7 +697,7 @@ int check_mind_owns_rebuild_run(int argc, char **argv)
     int cr = mor_compile(&call, &allow);
     if (cr)
         return cr;
-    FILE *hits = tmpfile(), *viol = tmpfile();
+    FILE *hits = lintc_tmpfile(), *viol = lintc_tmpfile();
     if (!hits || !viol) {
         if (hits) fclose(hits);
         if (viol) fclose(viol);

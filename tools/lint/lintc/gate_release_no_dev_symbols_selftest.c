@@ -284,7 +284,7 @@ static int rnfs_run_case(const char *root, const struct rnfs_case *c)
     int rc = rnfs_write_fixture(root, c);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = rnd_check_root(root, c->bin ? c->bin : "build/bin/z23", sink,

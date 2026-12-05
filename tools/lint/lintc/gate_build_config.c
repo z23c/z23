@@ -615,8 +615,8 @@ static int ptr_prepare_scan(regex_t *vre, FILE **violf, FILE **lostf)
                     REG_EXTENDED);
     if (e)
         return reg_fail(vre, e);
-    *violf = tmpfile();
-    *lostf = tmpfile();
+    *violf = lintc_tmpfile();
+    *lostf = lintc_tmpfile();
     if (!*violf || !*lostf) {
         if (*violf) fclose(*violf);
         if (*lostf) fclose(*lostf);

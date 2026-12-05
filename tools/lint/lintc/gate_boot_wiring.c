@@ -352,7 +352,7 @@ static int sw_bridge_selftest(void)
         "static struct zcl_result sr_sandbox_enter(void *ctx)\n{\n    return ZCL_OK;\n}\nreturn boot_sandbox_enter(ctx, g_datadir);\n"
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        FILE *f = tmpfile();
+        FILE *f = lintc_tmpfile();
         if (!f) return 1;
         if (fputs(cases[i], f) == EOF || fseek(f, 0, SEEK_SET) != 0) {
             fclose(f);

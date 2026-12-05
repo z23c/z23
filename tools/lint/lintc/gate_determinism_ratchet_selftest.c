@@ -236,7 +236,7 @@ static int dts_case(const char *root, const struct dts_case *c)
                 return rc;
         }
     }
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = dtr_check_root(d, sink);

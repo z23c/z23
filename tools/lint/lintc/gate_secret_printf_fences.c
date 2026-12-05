@@ -406,7 +406,7 @@ int check_no_secret_printf_run(int argc, char **argv)
                               "no *.c/*.h under the scan dirs");
     if (rc)
         return rc;
-    hits = tmpfile();
+    hits = lintc_tmpfile();
     if (!hits)
         return die("z23-lint: tmpfile failed\n", "");
     for (i = 0; rc == 0 && i < set.n; i++)

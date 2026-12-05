@@ -163,7 +163,7 @@ static int waf_make_fixture(const char *d)
 
 static int waf_reconcile(const char *root, char *out, size_t cap)
 {
-    FILE *f = tmpfile();
+    FILE *f = lintc_tmpfile();
     if (!f)
         return -1;
     int rc = wa_reconcile_root(root, f);
@@ -489,7 +489,7 @@ static int waf_case_11(const char *fx)
     unlink(avp);
     waf_env_save(&e);
     waf_env_apply(stub, NULL, NULL, "true", NULL);
-    FILE *so = tmpfile(), *se = tmpfile();
+    FILE *so = lintc_tmpfile(), *se = lintc_tmpfile();
     if (!so || !se)
         return 0;
     int rc = wa_rows_main_io(1, a1, so, se);
@@ -521,7 +521,7 @@ static int waf_case_12(const char *fx)
     unlink(avp);
     waf_env_save(&e);
     waf_env_apply(stub, "-j28", "28", "true", NULL);
-    FILE *so = tmpfile(), *se = tmpfile();
+    FILE *so = lintc_tmpfile(), *se = lintc_tmpfile();
     if (!so || !se)
         return 0;
     int rc = wa_rows_main_io(1, a2, so, se);
@@ -551,7 +551,7 @@ static int waf_case_13(const char *fx)
     unlink(avp);
     waf_env_save(&e);
     waf_env_apply(stub, NULL, NULL, NULL, "2");
-    FILE *so = tmpfile();
+    FILE *so = lintc_tmpfile();
     if (!so)
         return 0;
     int rc = wa_global_main_io(so);

@@ -91,7 +91,7 @@ static int si_spawn(const char *path, char *const argv[],
                     const char *prod, const char *scanvar, char *out, size_t cap,
                     int *code)
 {
-    FILE *tf = tmpfile();
+    FILE *tf = lintc_tmpfile();
     if (!tf)
         return die("z23-lint: tmpfile failed\n", "");
     pid_t pid = fork();

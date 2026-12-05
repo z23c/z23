@@ -659,7 +659,7 @@ static int rcp_st_base(const char *root, const char *body)
 static int rcp_st_case2(const char *root, int want_rc, const char *needle,
                         const char *err_needle)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

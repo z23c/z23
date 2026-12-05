@@ -507,7 +507,7 @@ static int fp_st_case(const char *root, const char *mode,
     } else {
         (void)unlink(bp);
     }
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);
@@ -590,7 +590,7 @@ static int fp_st_gone_root(const char *root)
     char gone[4096];
     if (ovf(snprintf(gone, sizeof gone, "%s/gone", root), sizeof gone))
         return 1;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

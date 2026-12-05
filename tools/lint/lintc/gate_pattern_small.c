@@ -112,7 +112,7 @@ int check_no_python_run(int argc, char **argv)
     regex_t re;
     int cr = compile_ref(&re);
     if (cr) return cr;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         regfree(&re);
         return die("z23-lint: tmpfile failed\n", "");

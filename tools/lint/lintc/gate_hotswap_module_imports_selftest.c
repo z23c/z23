@@ -75,7 +75,7 @@ static int hms_run(const char *def, const char *capf, const char *cls,
         setenv("ZCL_HOTSWAP_IMPORTS_SANDBOX_DIR", sodir, 1);
     if (marker)
         setenv("ZCL_HOTSWAP_IMPORTS_SELFTEST", k_gate, 1);
-    FILE *tf = tmpfile();
+    FILE *tf = lintc_tmpfile();
     if (!tf) {
         hms_clear_env();
         return -1;

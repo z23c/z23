@@ -1219,7 +1219,7 @@ static int brf_st_full_fixture(void)
  * rc and (non-NULL) needles. */
 static int brf_st_run(int want, const char *out_needle, const char *err_needle)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

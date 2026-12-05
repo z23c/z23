@@ -124,7 +124,7 @@ static int nlls_run_case(const char *root, const struct nlls_case *c)
     paths[1] = nllh_micro_baseline;
     if (c->extra)
         paths[n++] = c->extra;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = nllh_check_paths(root, paths, n, sink);

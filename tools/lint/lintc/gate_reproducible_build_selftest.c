@@ -123,7 +123,7 @@ static int rps_run_case(const char *root, const char *cmd,
     setenv("ZCL_REPRO_DIFFER", c->differ, 1);
     setenv("ZCL_REPRO_FAIL", c->fail, 1);
     setenv("ZCL_REPRO_NOOUT", c->noout, 1);
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);
@@ -164,7 +164,7 @@ static int rps_unresolved_case(void)
     setenv("ZCL_REPRO_DIFFER", "0", 1);
     setenv("ZCL_REPRO_FAIL", "0", 1);
     setenv("ZCL_REPRO_NOOUT", "0", 1);
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err)
         goto done;
     int got = rps_gate_quiet(root, out, err, cmd);

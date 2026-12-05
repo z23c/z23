@@ -664,7 +664,7 @@ static int nllh_batch_finish(pid_t pid, int rc, int premature_eof, FILE *err)
 
 static int nllh_check_index_batch(const char *const *paths, size_t n, FILE *err)
 {
-    FILE *in = tmpfile();
+    FILE *in = lintc_tmpfile();
     if (!in)
         return nllh_io_fail("tmpfile failed");
     int rc = nllh_batch_write_specs(paths, n, in);

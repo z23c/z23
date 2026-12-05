@@ -129,7 +129,7 @@ static int snos_run_case(const char *root, const struct snos_case *c)
     int rc = snos_plant(root, c);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = snos_scan_captured(root, sink);
@@ -156,7 +156,7 @@ static int snos_excluded_case(const char *root)
     int rc = csr_write(path, k_snos_ordinal_text);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = snos_scan_captured(root, sink);
@@ -180,7 +180,7 @@ static int snos_failed_scan_case(const char *root)
     if (ovf(snprintf(missing, sizeof missing, "%s/no-such-dir", root),
              sizeof missing))
         return 2;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = snos_scan_captured(missing, sink);

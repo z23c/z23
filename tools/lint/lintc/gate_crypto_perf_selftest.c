@@ -81,7 +81,7 @@ static int ccps_gate_case(const char *root, const struct ccps_gate *c,
         return 2;
     if (csr_write(base_p, c->baseline) || csr_write(bench_p, c->bench))
         return 2;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err)
         return die("z23-lint: tmpfile failed\n", "");
     struct ccp_opts o = { "", base_p, "0.20", bench_p,

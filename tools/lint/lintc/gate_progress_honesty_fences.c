@@ -73,7 +73,7 @@ static char *ph_mkdtemp(char *tmpl, size_t cap)
 static int ph_cap(int (*eval)(void), char *ob, size_t oc, char *eb, size_t ec,
                   int *rc)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);

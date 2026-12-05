@@ -479,7 +479,7 @@ int check_installed_acceptance_tools_run(int argc, char **argv)
 static int atl_cap(int (*eval)(void), char *ob, size_t oc, char *eb, size_t ec,
                    int *rc)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);

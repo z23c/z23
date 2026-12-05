@@ -561,7 +561,7 @@ static int nb_detect_selftest(const char *dir)
 static int nb_expect(const char *tag, const struct bln_set *list,
                      const struct bln_set *found, int want_bad)
 {
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return 1;
     int bad = nb_compare(sink, list, found);
@@ -655,7 +655,7 @@ static int nb_text_expect(const char *tag, int ok)
  * with the slack note. */
 static int nb_verdict_selftest(void)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             (void)fclose(out);
@@ -693,7 +693,7 @@ static int nb_tighten_lower_case(const char *dir, const char *budget,
         || csr_write(budget, "100\n")
         || csr_write(list, "# header\nkeep.sh\ngone.sh\n"))
         return 1;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             (void)fclose(out);
@@ -727,7 +727,7 @@ static int nb_tighten_raise_case(const char *dir, const char *budget,
     if (csr_write(budget, "40\n")
         || csr_write(list, "keep.sh\ngone.sh\n"))
         return 1;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             (void)fclose(out);
@@ -768,7 +768,7 @@ static int nb_read_selftest(const char *dir)
         "", "12x\n", "abc\n", "-5\n", "1\n2\n", "# only a comment\n"
     };
     char path[4096];
-    FILE *err = tmpfile();
+    FILE *err = lintc_tmpfile();
     if (!err || nb_join(path, sizeof path, dir, "read.txt"))
         return 1;
     int bad = 0;

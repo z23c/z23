@@ -76,7 +76,7 @@ static int sia_st_invoke(struct sia_st *st, const char *scan_root)
     int rc = sia_st_env(st, scan_root);
     if (rc)
         return rc;
-    FILE *out = tmpfile(), *errf = tmpfile();
+    FILE *out = lintc_tmpfile(), *errf = lintc_tmpfile();
     if (!out || !errf) {
         if (out)
             fclose(out);

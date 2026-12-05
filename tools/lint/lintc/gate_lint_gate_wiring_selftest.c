@@ -416,7 +416,7 @@ static int lgws_bad_row(const char *base, int *fails, const char *suffix,
     if (!f) return 2;
     int wrote = fputs(row, f);
     if (fclose(f) != 0 || wrote < 0) return 2;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) return 2;
     int rc = lgw_check_root(d, out);
     fclose(out);

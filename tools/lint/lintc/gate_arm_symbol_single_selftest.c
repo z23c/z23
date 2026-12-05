@@ -57,7 +57,7 @@ static int asy_capture_open(FILE *t, int *ou, int *eu)
 
 static int asy_quiet(int (*fn)(void), int want, int *code)
 {
-    FILE *t = tmpfile();
+    FILE *t = lintc_tmpfile();
     if (!t)
         return die("z23-lint: tmpfile failed\n", "");
     int ou, eu;

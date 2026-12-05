@@ -124,7 +124,7 @@ static int ars_verify_fails(const char *root, const char *home, const char *need
 {
     char text[ARS_LOG], entries[24];
     struct arg_defs d;
-    FILE *log = tmpfile();
+    FILE *log = lintc_tmpfile();
     if (!log)
         return die("z23-lint: cannot create a temporary file\n", "");
     struct arg_io io = { log, log };
@@ -160,7 +160,7 @@ static int ars_tampers(const char *root, const char *home)
 /* The gate's exit code with its captured output in text; 2 when the capture fails. */
 static int ars_gate_text(const char *root, const char *home, char *text, size_t cap)
 {
-    FILE *log = tmpfile();
+    FILE *log = lintc_tmpfile();
     if (!log)
         return die("z23-lint: cannot create a temporary file\n", "");
     int rc = ars_run(root, home, log);

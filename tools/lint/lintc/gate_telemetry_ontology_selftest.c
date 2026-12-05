@@ -67,7 +67,7 @@ static int tos_run(const char *label, int want, const char *sub,
         name[n] = '\0';
         setenv(name, eq + 1, 1);
     }
-    FILE *f = tmpfile();
+    FILE *f = lintc_tmpfile();
     if (!f)
         return die("z23-lint: tmpfile failed\n", "");
     int got = to_check(f, f);

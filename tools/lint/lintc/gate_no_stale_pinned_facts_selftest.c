@@ -75,7 +75,7 @@ static int snfs_run_case(const char *dir, const struct snfs_case *c)
                    sizeof base)) {
         return 2;
     }
-    sink = tmpfile();
+    sink = lintc_tmpfile();
     if (!sink)
         return 2;
     files[0] = doc;
@@ -104,7 +104,7 @@ static int snfs_missing_fails_closed(const char *dir)
             sizeof missing)
         || ovf(snprintf(base, sizeof base, "%s/none.txt", dir), sizeof base))
         return 2;
-    sink = tmpfile();
+    sink = lintc_tmpfile();
     if (!sink)
         return 2;
     files[0] = missing;
@@ -141,7 +141,7 @@ static int snfs_high_lines(const char *dir, int *ran)
     int bad = 0;
     for (int height = 0; height < 2; height++) {
         if (snfs_write_high_line(doc, height)) return 2;
-        FILE *sink = tmpfile();
+        FILE *sink = lintc_tmpfile();
         if (!sink) return 2;
         int rc = snf_check(files, 1, base, sink, sink, 0);
         if (fclose(sink) != 0 || rc == 2) return 2;

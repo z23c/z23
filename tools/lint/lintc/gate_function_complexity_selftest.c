@@ -474,7 +474,7 @@ static int cyc_st_exec_changed(const char *root, const char *base_body,
     if (cyc_st_base_path(root, bpath, sizeof bpath)
         || csr_write(bpath, base_body))
         return 1;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);
@@ -620,7 +620,7 @@ static int cyc_st_writeback(const char *root)
               "content wrong\n", stderr);
         return 1;
     }
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     int bad = !out || !err
         || cyc_check(root, wb, "RATCHET", 0, 0, out, err);
     if (bad)
@@ -701,7 +701,7 @@ static int cyc_st_env_restore(struct cyc_st_env *env)
 static int cyc_st_scope_git_check(void)
 {
     char errors[8192];
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     int bad = !out || !err;
     if (!bad && (cyc_check(NULL, "baseline.txt", "RATCHET", 0, 0, out, err) != 1 ||
                  csr_slurp(err, errors, sizeof errors) || cyc_st_scope_contents(errors))) bad = 1;
@@ -715,7 +715,7 @@ static int cyc_st_scope_git_narrow(void)
     char *paths[] = { "one.c" };
     struct lint_changed one = { paths, 1, 1 };
     char errors[8192] = {0};
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     int bad = !out || !err;
     if (!bad) {
         int rc = cyc_check_with_changed(NULL, "baseline.txt", "RATCHET", 0, 0,
@@ -789,7 +789,7 @@ static int cyc_st_scope_git(const char *root)
 
 static int cyc_st_scope_report(const char *root, const char *baseline)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);
@@ -797,7 +797,7 @@ static int cyc_st_scope_report(const char *root, const char *baseline)
     }
     int bad = cyc_check(root, baseline, "RATCHET", 0, 0, out, err);
     fclose(out); fclose(err);
-    out = tmpfile(); err = tmpfile();
+    out = lintc_tmpfile(); err = lintc_tmpfile();
     if (!out || !err) bad = 1;
     char report[8192];
     if (!bad && (cyc_check(root, baseline, "RATCHET", 1, 0, out, err) ||
@@ -907,7 +907,7 @@ static const char k_cyc_st_hist_want[] =
 
 static int cyc_st_hist_run(const char *root, struct cyc_st_run *r)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

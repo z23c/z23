@@ -638,8 +638,8 @@ static int hl_st_run(const char *header, const char *env_name,
     struct hl_st_env sv;
     if (hl_st_env_set(&sv, env_name, env_val))
         return 2;
-    FILE *out = tmpfile();
-    FILE *errf = tmpfile();
+    FILE *out = lintc_tmpfile();
+    FILE *errf = lintc_tmpfile();
     int rc = (out && errf) ? hl_run_impl(out, errf) : 2;
     char text[8192] = {0};
     int read_failed = !out || !errf || csr_slurp(out, text, sizeof text);

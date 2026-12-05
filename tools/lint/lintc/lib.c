@@ -1384,13 +1384,57 @@ const char *env_or(const char *name, const char *fallback)
     return (e && e[0]) ? e : fallback;
 }
 
-/* The one place a gate's scratch directory is named: $TMPDIR (else /tmp)
+#define LINT_DEFAULT_TMPDIR "/tmp"
+
+/* The caller owns the stream. POSIX scratch files have no directory entry
+ * by the time the stream is returned. */
+FILE *lintc_tmpfile(void)
+{
+#ifdef _WIN32
+    return tmpfile();
+#else
+#ifdef P_tmpdir
+    const char *fallback = P_tmpdir;
+#else
+    const char *fallback = LINT_DEFAULT_TMPDIR;
+#endif
+    char path[4096];
+    const char suffix[] = "/z23-lint.XXXXXX";
+    const char *dir = env_or("TMPDIR", fallback);
+    size_t len = strlen(dir);
+    while (len > 0 && dir[len - 1] == '/')
+        --len;
+    if (len > sizeof path - sizeof suffix) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    memcpy(path, dir, len);
+    memcpy(path + len, suffix, sizeof suffix);
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return NULL;
+
+    int rc;
+    do {
+        rc = unlink(path);
+    } while (rc < 0 && errno == EINTR);
+    FILE *stream = rc == 0 ? fdopen(fd, "w+b") : NULL;
+    if (!stream) {
+        int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+    }
+    return stream;
+#endif
+}
+
+/* A gate's scratch directory is named under $TMPDIR (else /tmp)
  * plus z23-lint-<tag>.XXXXXX, created by mkdtemp. Gates call this instead
  * of repeating the literal, so check-no-bare-tmp-fixture pins it once. */
 int lint_mkdtemp(char *out, size_t cap, const char *tag)
 {
     int n = snprintf(out, cap, "%s/z23-lint-%s.XXXXXX",
-                     env_or("TMPDIR", "/tmp"), tag);
+                     env_or("TMPDIR", LINT_DEFAULT_TMPDIR), tag);
     if (n < 0 || (size_t)n >= cap)
         return die("z23-lint: scratch path too long for %s\n", tag);
     if (!mkdtemp(out))

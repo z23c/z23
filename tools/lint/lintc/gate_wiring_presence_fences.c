@@ -264,7 +264,7 @@ int check_operator_needed_sink_run(int argc, char **argv)
 static int ons_st_case(const char *root, const char *alerts,
                        int want_rc, const char *needle)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     const char *roots[] = { root };
@@ -576,7 +576,7 @@ int check_shape_includes_header_run(int argc, char **argv)
 static int sih_st_case(const char *c, const char *m, const char *s,
                        int want_rc, const char *needle)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     return wpf_cap(sih_eval(c, m, s, out), out, want_rc, needle);

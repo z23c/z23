@@ -196,7 +196,7 @@ static int rpc_st_note(const char *text, int want_hits)
         (void)unlink(path);
         return 1;
     }
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         regfree(&re);
         (void)unlink(path);
@@ -217,7 +217,7 @@ static int rpc_st_skip_scan(void)
     int cr = rpc_comp(&re);
     if (cr)
         return 1;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         regfree(&re);
         return die("z23-lint: tmpfile failed\n", "");
@@ -236,7 +236,7 @@ static int rpc_st_skip_scan(void)
 
 static int rpc_st_eval(int want_rc)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return 1;
     int rc = rpc_eval(out);
@@ -302,7 +302,7 @@ int check_rpc_registrar_selftest(void)
         || !rpc_keep("contexts/wallet/x.c")
         || !rpc_keep("cognition/x.c") || !rpc_keep("platform/x.h");
     bad |= rpc_st_scan_errors();
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = rpc_eval(out);
@@ -391,7 +391,7 @@ static int cln_eval(const char *scan_dir, FILE *out)
                        "", "", "");
     if (rc)
         return rc;
-    FILE *miss = tmpfile();
+    FILE *miss = lintc_tmpfile();
     if (!miss) {
         drop2(&lookup, &guard);
         return die("z23-lint: tmpfile failed\n", "");
@@ -435,7 +435,7 @@ static int cln_st_case(const char *root, const char *body, int want_rc)
     (void)unlink(path);
     if (body && csr_write(path, body))
         return 1;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = cln_eval(root, out);

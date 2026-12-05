@@ -278,7 +278,7 @@ static int mv_st_text(struct mv_re re, const char *text, int want_kind)
 static int mv_st_capture(const char *dir, int want_rc,
                          const char *need1, const char *need2)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = mv_eval(dir, out);
@@ -480,7 +480,7 @@ static int lso_st_paths(const char *root, char *lms, size_t lms_cap,
 static int lso_st_run(const char *lms, const char *pol, int want_rc,
                       const char *need)
 {
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = lso_eval(lms, pol, out);

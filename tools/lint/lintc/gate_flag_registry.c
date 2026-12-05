@@ -1430,7 +1430,7 @@ int check_flag_registry_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
         return die("z23-lint: tmpfile failed\n", "");

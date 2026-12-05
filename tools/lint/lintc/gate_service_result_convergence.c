@@ -562,7 +562,7 @@ static int svc_run_fixture(const char *tag, char *ob, size_t obcap,
         || setenv("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE", baseline, 1)
             != 0)
         return die("z23-lint: setenv failed\n", "");
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err)
         return die("z23-lint: tmpfile failed\n", "");
     *code = svc_run_body(out, err);

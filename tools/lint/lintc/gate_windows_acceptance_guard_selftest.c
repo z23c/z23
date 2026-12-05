@@ -142,7 +142,7 @@ static int wags_capture(const char *root, char *buf, size_t cap, int *rc)
 {
     fflush(stdout);
     fflush(stderr);
-    FILE *tf = tmpfile();
+    FILE *tf = lintc_tmpfile();
     if (!tf) return die("z23-lint: tmpfile failed\n", "");
     int tfd = fileno(tf);
     int saved_out = dup(STDOUT_FILENO);

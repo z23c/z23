@@ -83,7 +83,7 @@ int check_tu_random_seed_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
         return die("z23-lint: tmpfile failed\n", "");
@@ -270,7 +270,7 @@ int check_privileged_transition_receipt_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdir failed: %s\n", "/tmp");
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);

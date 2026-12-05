@@ -470,7 +470,7 @@ static int worker_list_stream(FILE *f, char (**rows)[WCS_PATH], int *count)
 
 int wcs_worker_list_selftest(void)
 {
-    FILE *f = tmpfile();
+    FILE *f = lintc_tmpfile();
     if (!f) return 2;
     for (int i = 0; i < WCS_PATH - 1; i++)
         if (fputc('x', f) == EOF) { fclose(f); return 2; }

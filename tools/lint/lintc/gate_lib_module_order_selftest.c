@@ -182,7 +182,7 @@ static int lmos_run_case_in(const char *root, const struct lmos_case *c)
         rc = lmos_arm(root, c);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = lmo_check_root(root, sink);

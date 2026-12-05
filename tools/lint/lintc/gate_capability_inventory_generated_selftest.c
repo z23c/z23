@@ -82,7 +82,7 @@ static void cigs_dump(FILE *f, FILE *to)
  * as the script's >/dev/null 2>&1 verify calls. */
 static int cigs_expect_fail(const char *path, const char *name)
 {
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = cig_verify_file(path, sink, sink);
@@ -140,7 +140,7 @@ int cig_selftest_with(const char *gen)
     } else if (cig_default_gen(genbuf, sizeof genbuf)) {
         return 2;
     }
-    FILE *perr = tmpfile();
+    FILE *perr = lintc_tmpfile();
     if (!perr)
         return die("z23-lint: tmpfile failed\n", "");
     rc = cig_pipeline(genbuf, scratch, sizeof scratch, doc, sizeof doc, perr);
@@ -148,7 +148,7 @@ int cig_selftest_with(const char *gen)
         cigs_dump(perr, stderr);
         goto out;
     }
-    clean = tmpfile();
+    clean = lintc_tmpfile();
     if (!clean) {
         rc = die("z23-lint: tmpfile failed\n", "");
         goto out;

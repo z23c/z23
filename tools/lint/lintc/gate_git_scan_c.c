@@ -178,7 +178,7 @@ int check_error_doc_refs_selftest(void)
     char mark[] = "const char *p = \"lintc11-no-such.md\"; // error-doc-ref-ok:runtime";
     char docs[] = "const char *p = \"GETTING_STARTED.md\";";
     int v = 0, bad = 0;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out) return die("z23-lint: tmpfile failed\n", "");
     bad |= edr_line("tools/t.c", 1, real, out, &v) != 0 || v != 0;
     v = 0;

@@ -162,6 +162,7 @@ int lint_dumper_include_re(regex_t *re);
 int lint_dumper_owners_command(const char *cmd, char *out, size_t cap);
 
 const char *env_or(const char *name, const char *fallback);
+FILE *lintc_tmpfile(void);
 /* $TMPDIR (else /tmp)/z23-lint-<tag>.XXXXXX via mkdtemp; 0, or 2 after a
  * message. */
 int lint_mkdtemp(char *out, size_t cap, const char *tag);

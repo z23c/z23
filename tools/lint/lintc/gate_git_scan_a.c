@@ -761,7 +761,7 @@ int check_no_api_keys_run(int argc, char **argv)
         lint_changed_free(&ch);
         return cr;
     }
-    hits = tmpfile();
+    hits = lintc_tmpfile();
     if (!hits) {
         regfree(&re);
         lint_changed_free(&ch);

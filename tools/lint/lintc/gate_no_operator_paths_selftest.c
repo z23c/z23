@@ -93,7 +93,7 @@ static int nopst_run(const char *tmp, const struct nopst_case *c)
         return rc;
     FILE *sink = fopen("/dev/null", "w");
     if (!sink)
-        sink = tmpfile();
+        sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: cannot open output sink\n", "");
     const char *files[1] = { path };

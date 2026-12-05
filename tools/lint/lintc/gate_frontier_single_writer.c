@@ -510,7 +510,7 @@ static int fsw_st_manifest(int broken)
     static struct fsw_files all;
     static struct fsw_keys fronts, allowed, seen;
     static char viol[FSW_HIT][FSW_KEY];
-    FILE *f = tmpfile();
+    FILE *f = lintc_tmpfile();
     if (!f) return 1;
     all.n = allowed.n = 0;
     if (fsw_add(&all, "owner.c") || setvbuf(f, NULL, _IONBF, 0) != 0) {

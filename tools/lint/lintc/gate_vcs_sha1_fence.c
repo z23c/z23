@@ -936,7 +936,7 @@ static int vcs_st_case(const char *root, const char *rel, const char *text,
 {
     if (rel && vcs_fx_write(root, rel, text))
         return 1;
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

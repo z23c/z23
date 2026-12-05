@@ -475,7 +475,7 @@ static int ncs_st_setup(const char *root, const char *name,
 static int ncs_st_capture(const char *base, const char *list, char *obuf,
                           size_t ocap, char *ebuf, size_t ecap, int *rc)
 {
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
         if (err) fclose(err);
@@ -563,7 +563,7 @@ static int ncs_st_cmp(const char *root, const char *name,
     for (int i = 0; i < nfound; i++)
         if (ncs_add(&fnd, found[i]))
             return 1;
-    FILE *err = tmpfile();
+    FILE *err = lintc_tmpfile();
     if (!err)
         return 1;
     int rc = ncs_compare(&fnd, &lst, base, err);

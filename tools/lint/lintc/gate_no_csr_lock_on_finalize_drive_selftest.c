@@ -127,7 +127,7 @@ static int cnfs_run_case(const char *root, const struct cnfs_case *c)
     int rc = cnfs_write_fixture(root, c);
     if (rc)
         return rc;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = cnf_check_root(root, sink);

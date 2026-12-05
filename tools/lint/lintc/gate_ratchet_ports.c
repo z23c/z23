@@ -666,7 +666,7 @@ int check_silent_errors_bool_run(int argc, char **argv)
 static int sbe_boundary_scan(regex_t *re, const char *path, const char *call,
                              int overflow, size_t key_len)
 {
-    FILE *f = tmpfile();
+    FILE *f = lintc_tmpfile();
     if (!f)
         return 1;
     if (fprintf(f, "if (!%s())\n    return false;\n", call) < 0

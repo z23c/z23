@@ -117,7 +117,7 @@ static int bo_st_run(const char *root, const char *baseline, int floor,
     opts.coverage = 0;
     opts.coverage_allowance = 0;
     opts.changed = changed;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     *rc_out = bo_eval(&opts, out, out);
@@ -183,7 +183,7 @@ static int bo_st_cov_case(int want_rc, char roots[][RS_PATH], int nroots,
     opts.floor = floor;
     opts.coverage = 1;
     opts.coverage_allowance = allowance;
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = bo_eval(&opts, out, out);

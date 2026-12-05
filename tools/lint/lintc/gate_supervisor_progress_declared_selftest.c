@@ -63,7 +63,7 @@ static int spd_st_expect(const char *root, const char *baseline, int decl_ix,
         return 1;
     if (spd_st_setenv(root, baseline))
         return die("z23-lint: setenv failed\n", "");
-    FILE *out = tmpfile();
+    FILE *out = lintc_tmpfile();
     if (!out)
         return die("z23-lint: tmpfile failed\n", "");
     int rc = spd_run_for_selftest(out, 1, 1);

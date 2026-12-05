@@ -407,7 +407,7 @@ static int dsr_st_exec(const char *root, const struct dsr_cfg *proto,
         return die("z23-lint: getcwd failed\n", "");
     if (chdir(root) != 0)
         return die("z23-lint: cannot scan %s\n", root);
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
             fclose(out);

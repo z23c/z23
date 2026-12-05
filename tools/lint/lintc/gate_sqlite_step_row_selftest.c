@@ -95,7 +95,7 @@ static int ssr_st_verdict(const char *root, const char *baseline,
         rc = ssr_base_narrow(&base, changed);
     if (rc)
         return rc + 100;
-    FILE *sink = tmpfile();
+    FILE *sink = lintc_tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     rc = ssr_report(&live, &base, bpath, files, sink);

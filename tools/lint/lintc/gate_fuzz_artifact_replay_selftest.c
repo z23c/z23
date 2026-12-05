@@ -81,8 +81,8 @@ int check_fuzz_artifact_replay_selftest(void)
     unsetenv("ZCL_FUZZ_REPLAY_SELFTEST");
     unsetenv("ZCL_FUZZ_REPLAY_LEDGER_ONLY");
     unlink(k_fars_fixture);
-    o = tmpfile();
-    e = tmpfile();
+    o = lintc_tmpfile();
+    e = lintc_tmpfile();
     if (!o || !e)
         return die("z23-lint: tmpfile failed\n", "");
     rc = fars_run(o, e);

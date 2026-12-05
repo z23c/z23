@@ -367,7 +367,7 @@ static int kfg_case_better(const char *path)
 {
     struct kpi_frame cur;
     kfg_pair(&cur, 710, 396);
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err || csr_write(path, k_kfg_fixture)) {
         kfg_close(out);
         kfg_close(err);
@@ -392,7 +392,7 @@ static int kfg_case_worse(const char *path)
     struct kpi_frame cur;
     kfg_pair(&cur, 710, 500);
     char tmp[4352];
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err || csr_write(path, k_kfg_fixture)
         || ovf(snprintf(tmp, sizeof tmp, "%s.tmp", path), sizeof tmp)) {
         kfg_close(out);
@@ -417,7 +417,7 @@ static int kfg_case_order(const char *path)
 {
     struct kpi_frame cur;
     kfg_pair(&cur, 710, 396);
-    FILE *out = tmpfile(), *err = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err || csr_write(path, k_kfg_reordered)) {
         kfg_close(out);
         kfg_close(err);
@@ -437,7 +437,7 @@ static int kfg_case_twice(const char *path)
 {
     struct kpi_frame cur;
     kfg_pair(&cur, 710, 396);
-    FILE *out = tmpfile(), *err = tmpfile(), *again = tmpfile();
+    FILE *out = lintc_tmpfile(), *err = lintc_tmpfile(), *again = lintc_tmpfile();
     if (!out || !err || !again || csr_write(path, k_kfg_fixture)) {
         kfg_close(out);
         kfg_close(err);

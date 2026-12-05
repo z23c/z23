@@ -165,7 +165,7 @@ static int st_probe(const struct st_paths *pp, int want_fail,
                     const char *what, char *errbuf, size_t cap)
 {
     FILE *eo = fmemopen(errbuf, cap, "w");
-    FILE *oo = tmpfile();
+    FILE *oo = lintc_tmpfile();
     if (!eo || !oo) {
         if (eo)
             fclose(eo);
