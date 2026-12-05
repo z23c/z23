@@ -520,31 +520,9 @@ static bool tu_publish(int stage, int dir, const struct warm_tu_paths *p, bool d
     return false;
 }
 
-static enum zcl_dev_warm_tu_status tu_seal_at(int store, int from,
-    const struct warm_tu_paths *p, const uint8_t build[32],
-    const struct zcl_action_root_request *action, const uint8_t root[32])
-{
-    char pending[64], hex[65];
-    int stage = tu_stage(store, pending);
-    if (stage < 0) return ZCL_DEV_WARM_TU_REFUSED;
-    struct warm_tu_manifest m;
-    enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_REFUSED;
-    if (tu_copy(from, tu_leaf(p->object), stage, 0, m.digest[0], &action->compile_t0) &&
-        tu_copy(from, tu_leaf(p->dep), stage, 1, m.digest[1], &action->compile_t0))
-        status = tu_rederive(stage, action, root);
-    zcl_hex_encode(root, 32, hex);
-    if (status == ZCL_DEV_WARM_TU_HIT && tu_manifest_seal(stage, &m, build, root, p) &&
-        fsync(stage) == 0 && renameat2(store, pending, store, hex, RENAME_NOREPLACE) == 0) {
-        (void)fsync(store);
-        (void)close(stage);
-        return status;
-    }
-    tu_discard(store, stage, pending);
-    return ZCL_DEV_WARM_TU_REFUSED;
-}
-
 static enum zcl_dev_warm_tu_status tu_restore_at(int entry, int to,
-    const struct warm_tu_paths *p, const uint8_t build[32], const struct zcl_dev_warm_tu *tu)
+    const struct warm_tu_paths *p, const uint8_t build[32], const struct zcl_dev_warm_tu *tu,
+    bool publish)
 {
     struct warm_tu_manifest m;
     if (!tu_manifest_load(entry, &m, build, tu->prior_root, p)) return ZCL_DEV_WARM_TU_MISS;
@@ -559,10 +537,47 @@ static enum zcl_dev_warm_tu_status tu_restore_at(int entry, int to,
     if (status == ZCL_DEV_WARM_TU_HIT &&
         (!tu_copy(entry, tu_members[0], stage, 0, digest, NULL) ||
          !zcl_dev_proof_ct_equal(digest, m.digest[0], 32) ||
-         !tu_publish(stage, to, p, tu->install_depfile)))
+         (publish && !tu_publish(stage, to, p, tu->install_depfile))))
         status = ZCL_DEV_WARM_TU_MISS;
     tu_discard(to, stage, pending);
     return status;
+}
+
+static enum zcl_dev_warm_tu_status tu_seal_at(int store, int from,
+    const struct warm_tu_paths *p, const uint8_t build[32],
+    const struct zcl_action_root_request *action, const uint8_t root[32])
+{
+    char pending[64], hex[65];
+    int stage = tu_stage(store, pending);
+    if (stage < 0) return ZCL_DEV_WARM_TU_REFUSED;
+    struct warm_tu_manifest m;
+    enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_REFUSED;
+    if (tu_copy(from, tu_leaf(p->object), stage, 0, m.digest[0], &action->compile_t0) &&
+        tu_copy(from, tu_leaf(p->dep), stage, 1, m.digest[1], &action->compile_t0))
+        status = tu_rederive(stage, action, root);
+    zcl_hex_encode(root, 32, hex);
+    if (status == ZCL_DEV_WARM_TU_HIT && tu_manifest_seal(stage, &m, build, root, p) &&
+        fsync(stage) == 0) {
+        if (renameat2(store, pending, store, hex, RENAME_NOREPLACE) == 0) {
+            (void)fsync(store);
+            (void)close(stage);
+            return ZCL_DEV_WARM_TU_HIT;
+        }
+        if (errno == EEXIST) {
+            /* The current compile is verified. Verify the existing seal in
+             * private staging before allowing the caller to republish a hint. */
+            int entry = openat(store, hex, DIR_FLAGS);
+            if (entry >= 0) {
+                const struct zcl_dev_warm_tu tu = {action, root, false};
+                status = tu_restore_at(entry, store, p, build, &tu, false);
+                (void)close(entry);
+                tu_discard(store, stage, pending);
+                return status == ZCL_DEV_WARM_TU_HIT ? status : ZCL_DEV_WARM_TU_REFUSED;
+            }
+        }
+    }
+    tu_discard(store, stage, pending);
+    return ZCL_DEV_WARM_TU_REFUSED;
 }
 #endif
 
@@ -614,7 +629,7 @@ enum zcl_dev_warm_tu_status zcl_dev_warm_tu_restore(const char *store,
     int to = open_directory(p.dir, false);
     enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_MISS;
     if (to >= 0) {
-        status = tu_restore_at(entry, to, &p, build_system_id, tu);
+        status = tu_restore_at(entry, to, &p, build_system_id, tu, true);
         (void)close(to);
     }
     (void)close(entry);

@@ -9,6 +9,7 @@
 #include "dev_proof_observation.h"
 #include "dev_proof_rootless_cache.h"
 #include "dev_proof_signer.h"
+#include "dev_proof_warm_tu_index.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
 #include "vcs/vcs_object.h"
@@ -308,6 +309,220 @@ _test_next:
     return (int)failures;
 }
 
+static bool indexed_snapshot(const char *path, const char *b_source)
+{
+    char early[PATH_MAX], late[PATH_MAX];
+    snprintf(early, sizeof(early), "%s/early", path);
+    snprintf(late, sizeof(late), "%s/late", path);
+    return mkdir(path, 0700) == 0 && mkdir(early, 0700) == 0 &&
+        mkdir(late, 0700) == 0 &&
+        tu_write_fixture(path, "a.c", "#include <shared.h>\nint a(void) { return VALUE; }\n") &&
+        tu_write_fixture(path, "b.c", b_source) &&
+        tu_write_fixture(path, "late/shared.h", "#define VALUE 31\n");
+}
+
+static bool indexed_restore_matches(const char *store, const struct tu_fixture *f)
+{
+    char hex[65], sealed[PATH_MAX];
+    zcl_hex_encode(f->compiled.root, 32, hex);
+    snprintf(sealed, sizeof(sealed), "%s/tu/%s/unit.o", store, hex);
+    return tu_outputs_match(f, sealed);
+}
+
+static void indexed_hint_path(const char *store, const uint8_t build[32],
+    const char *output, char path[PATH_MAX])
+{
+    uint8_t digest[32];
+    char key[65], build_hex[65];
+    struct sha3_256_ctx hash;
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, build, 32);
+    sha3_256_write(&hash, (const uint8_t *)output, strlen(output));
+    sha3_256_finalize(&hash, digest);
+    zcl_hex_encode(digest, sizeof(digest), key);
+    zcl_hex_encode(build, 32, build_hex);
+    snprintf(path, PATH_MAX, "%s/tu-hints/%s/%s.hint", store, build_hex, key);
+}
+
+static bool indexed_miss(const char *store, const uint8_t build[32],
+    const struct tu_fixture *f)
+{
+    return zcl_dev_warm_tu_restore_indexed(store, build, &f->replay, true) ==
+        ZCL_DEV_WARM_TU_MISS && tu_no_outputs(f);
+}
+
+static int test_indexed_hint_tamper(const char *root, const char *store,
+    const uint8_t build[32], const struct tu_fixture *a, const struct tu_fixture *b)
+{
+    unsigned failures = 0;
+    char hint[PATH_MAX], outside[PATH_MAX], hints[PATH_MAX], parked[PATH_MAX];
+    const uint8_t garbage[33] = {0xff};
+    uint8_t got[32];
+    indexed_hint_path(store, build, "a.o", hint);
+    snprintf(outside, sizeof(outside), "%s/outside.hint", root);
+    snprintf(hints, sizeof(hints), "%s/tu-hints", store);
+    snprintf(parked, sizeof(parked), "%s/parked-hints", root);
+    TEST("TU hints fail closed on malformed records, wrong roots, links and unsafe modes") {
+        ASSERT(zcl_dev_warm_tu_hint_write(store, build, "a.o", b->compiled.root));
+        ASSERT(indexed_miss(store, build, a));
+        ASSERT(write_fixture(hint, garbage, 32) && indexed_miss(store, build, a));
+        ASSERT(write_fixture(hint, garbage, 31) && indexed_miss(store, build, a));
+        ASSERT(write_fixture(hint, garbage, 33) && indexed_miss(store, build, a));
+        ASSERT(unlink(hint) == 0 && mkfifo(hint, 0600) == 0 && indexed_miss(store, build, a));
+        ASSERT(unlink(hint) == 0 && write_fixture(outside, a->compiled.root, 32));
+        ASSERT(chmod(outside, 0600) == 0 && symlink(outside, hint) == 0);
+        ASSERT(indexed_miss(store, build, a));
+        ASSERT(zcl_dev_warm_tu_hint_write(store, build, "a.o", a->compiled.root));
+        uint8_t actual[32], expected[32];
+        sha3_256(a->compiled.root, 32, expected);
+        ASSERT(zcl_action_root_file_sha3(outside, actual) && !memcmp(actual, expected, 32));
+        ASSERT(chmod(hint, 0644) == 0 && indexed_miss(store, build, a));
+        ASSERT(chmod(hint, 0600) == 0);
+        ASSERT(rename(hints, parked) == 0 && symlink(parked, hints) == 0);
+        ASSERT(indexed_miss(store, build, a));
+        ASSERT(!zcl_dev_warm_tu_hint_write(store, build, "a.o", b->compiled.root));
+        ASSERT(unlink(hints) == 0 && rename(parked, hints) == 0);
+        ASSERT(zcl_dev_warm_tu_hint_read(store, build, "a.o", got) &&
+               !memcmp(got, a->compiled.root, sizeof(got)));
+        static const char *const invalid[] = {"", "/a.o", "../a.o", "out/../a.o",
+                                              "./a.o", "out//a.o", "a.o/"};
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+            ASSERT(!zcl_dev_warm_tu_hint_read(store, build, invalid[i], got));
+            ASSERT(!zcl_dev_warm_tu_hint_write(store, build, invalid[i], a->compiled.root));
+        }
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
+static int test_indexed_warm_tu(const char *root)
+{
+    unsigned failures = 0;
+    char rev_a[PATH_MAX], rev_b[PATH_MAX], rev_c[PATH_MAX], live[PATH_MAX], store[PATH_MAX];
+    snprintf(rev_a, sizeof(rev_a), "%s/rev_a", root);
+    snprintf(rev_b, sizeof(rev_b), "%s/rev_b", root);
+    snprintf(rev_c, sizeof(rev_c), "%s/rev_c", root);
+    snprintf(live, sizeof(live), "%s/index-work", root);
+    snprintf(store, sizeof(store), "%s/index-store", root);
+    const char old_b[] = "#include <shared.h>\nint b(void) { return VALUE; }\n";
+    const char new_b[] = "#include <shared.h>\nint b(void) { return VALUE + 1; }\n";
+    const uint8_t build[32] = {7}, other_build[32] = {8};
+    struct tu_fixture a = {0}, b = {0}, updated = {0};
+    TEST("indexed warm TUs restore across snapshots and compile only the changed TU") {
+        ASSERT(indexed_snapshot(rev_a, old_b) && indexed_snapshot(rev_b, new_b) &&
+               indexed_snapshot(rev_c, new_b));
+        /* The signed TU manifest binds the compile cwd. Mount each snapshot
+         * at the same spelling by moving its directory into the live slot. */
+        ASSERT(rename(rev_a, live) == 0);
+        ASSERT(tu_fixture_compile(live, "a.c", "a", &a));
+        ASSERT(tu_fixture_compile(live, "b.c", "b", &b));
+        ASSERT_EQ(zcl_dev_warm_tu_seal_indexed(store, build, a.observation, &a.compiled),
+                  ZCL_DEV_WARM_TU_HIT);
+        ASSERT_EQ(zcl_dev_warm_tu_seal_indexed(store, build, b.observation, &b.compiled),
+                  ZCL_DEV_WARM_TU_HIT);
+        ASSERT(rename(live, rev_a) == 0 && rename(rev_b, live) == 0);
+        struct zcl_action_root_request actions[] = {a.replay, b.replay};
+        struct zcl_dev_warm_tu_stats stats =
+            zcl_dev_warm_tu_restore_indexed_dir(store, build, actions, 2, true);
+        ASSERT_EQ(stats.hits, 1u);
+        ASSERT_EQ(stats.misses, 1u);
+        ASSERT_EQ(stats.refused, 0u);
+        ASSERT(indexed_restore_matches(store, &a) && tu_no_outputs(&b));
+
+        ASSERT(tu_fixture_compile(live, "b.c", "b", &updated));
+        ASSERT_EQ(zcl_dev_warm_tu_seal_indexed(store, build, updated.observation, &updated.compiled),
+                  ZCL_DEV_WARM_TU_HIT);
+        ASSERT(rename(live, rev_b) == 0 && rename(rev_c, live) == 0);
+        stats = zcl_dev_warm_tu_restore_indexed_dir(store, build, actions, 2, true);
+        ASSERT_EQ(stats.hits, 2u);
+        ASSERT_EQ(stats.misses, 0u);
+        ASSERT_EQ(stats.refused, 0u);
+        ASSERT(indexed_restore_matches(store, &a) && indexed_restore_matches(store, &updated));
+        ASSERT(tu_remove_outputs(&a) && tu_remove_outputs(&updated));
+
+        stats = zcl_dev_warm_tu_restore_indexed_dir(store, other_build, actions, 2, true);
+        ASSERT_EQ(stats.hits, 0u);
+        ASSERT_EQ(stats.misses, 2u);
+        ASSERT_EQ(stats.refused, 0u);
+        ASSERT(tu_no_outputs(&a) && tu_no_outputs(&updated));
+        ASSERT(tu_write_fixture(live, "late/shared.h", "#define VALUE 47\n"));
+        stats = zcl_dev_warm_tu_restore_indexed_dir(store, build, actions, 2, true);
+        ASSERT_EQ(stats.hits, 0u);
+        ASSERT_EQ(stats.misses, 2u);
+        ASSERT_EQ(stats.refused, 0u);
+        ASSERT(tu_no_outputs(&a) && tu_no_outputs(&updated));
+        ASSERT(tu_write_fixture(live, "late/shared.h", "#define VALUE 31\n"));
+        PASS();
+        failures += (unsigned)test_indexed_hint_tamper(root, store, build, &a, &updated);
+    }
+_test_next:
+    zcl_action_root_result_free(&a.compiled);
+    zcl_action_root_result_free(&b.compiled);
+    zcl_action_root_result_free(&updated.compiled);
+    zcl_compile_observation_close(a.observation);
+    zcl_compile_observation_close(b.observation);
+    zcl_compile_observation_close(updated.observation);
+    return (int)failures;
+}
+
+static int test_indexed_duplicate_seal(const char *root)
+{
+    unsigned failures = 0;
+    char live[PATH_MAX], first[PATH_MAX], rebuilt[PATH_MAX], next[PATH_MAX];
+    char store[PATH_MAX], hint[PATH_MAX], hex[65];
+    const uint8_t build[32] = {9};
+    const char b_source[] = "int b(void) { return 0; }\n";
+    struct tu_fixture original = {0}, duplicate = {0};
+    snprintf(live, sizeof(live), "%s/duplicate-live", root);
+    snprintf(first, sizeof(first), "%s/duplicate-first", root);
+    snprintf(rebuilt, sizeof(rebuilt), "%s/duplicate-rebuilt", root);
+    snprintf(next, sizeof(next), "%s/duplicate-next", root);
+    snprintf(store, sizeof(store), "%s/duplicate-store", root);
+    indexed_hint_path(store, build, "a.o", hint);
+    TEST("duplicate TU seal recovers lost hints and refuses tampered sealed members") {
+        ASSERT(indexed_snapshot(live, b_source) && indexed_snapshot(rebuilt, b_source) &&
+               indexed_snapshot(next, b_source));
+        ASSERT(tu_fixture_compile(live, "a.c", "a", &original));
+        ASSERT_EQ(zcl_dev_warm_tu_seal_indexed(store, build, original.observation,
+                                               &original.compiled), ZCL_DEV_WARM_TU_HIT);
+        ASSERT(unlink(hint) == 0);
+        ASSERT(rename(live, first) == 0 && rename(rebuilt, live) == 0);
+        ASSERT(indexed_miss(store, build, &original));
+        ASSERT(tu_fixture_compile(live, "a.c", "a", &duplicate));
+        ASSERT(memcmp(original.compiled.root, duplicate.compiled.root, 32) == 0);
+        ASSERT_EQ(zcl_dev_warm_tu_seal_indexed(store, build, duplicate.observation,
+                                               &duplicate.compiled), ZCL_DEV_WARM_TU_HIT);
+        ASSERT(rename(live, rebuilt) == 0 && rename(next, live) == 0);
+        ASSERT_EQ(zcl_dev_warm_tu_restore_indexed(store, build, &duplicate.replay, true),
+                  ZCL_DEV_WARM_TU_HIT);
+        ASSERT(indexed_restore_matches(store, &original));
+        ASSERT(rename(live, next) == 0 && rename(rebuilt, live) == 0);
+        ASSERT(unlink(hint) == 0);
+
+        zcl_hex_encode(original.compiled.root, 32, hex);
+        const char *const members[] = {"unit.o", "unit.d", "manifest"};
+        for (size_t i = 0; i < sizeof(members) / sizeof(members[0]); ++i) {
+            char member[PATH_MAX], saved[PATH_MAX];
+            uint8_t got[32];
+            snprintf(member, sizeof(member), "%s/tu/%s/%s", store, hex, members[i]);
+            snprintf(saved, sizeof(saved), "%s/saved-member", root);
+            ASSERT(rename(member, saved) == 0 && write_fixture(member, "tampered", 8));
+            ASSERT_EQ(zcl_dev_warm_tu_seal_indexed(store, build, duplicate.observation,
+                                                   &duplicate.compiled), ZCL_DEV_WARM_TU_REFUSED);
+            ASSERT(!zcl_dev_warm_tu_hint_read(store, build, "a.o", got));
+            ASSERT(rename(saved, member) == 0);
+        }
+        PASS();
+    }
+_test_next:
+    zcl_action_root_result_free(&original.compiled);
+    zcl_action_root_result_free(&duplicate.compiled);
+    zcl_compile_observation_close(original.observation);
+    zcl_compile_observation_close(duplicate.observation);
+    return (int)failures;
+}
+
 static int make_unit(const char *root, const char *epoch, const char *mode)
 {
     const char *argv[] = {"env", "-u", "MAKEFLAGS", "-u", "MFLAGS", "-u", "MAKEOVERRIDES",
@@ -523,6 +738,8 @@ int test_dev_proof_rootless_cache(void)
 #if defined(__linux__)
     failures += test_warm(root);
     failures += test_warm_tu(root);
+    failures += test_indexed_warm_tu(root);
+    failures += test_indexed_duplicate_seal(root);
     failures += test_warm_make(root);
 #endif
     failures += cache_test_mmr(root);

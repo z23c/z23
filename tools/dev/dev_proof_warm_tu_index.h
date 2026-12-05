@@ -1,0 +1,29 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
+ * Purpose: Index untrusted warm translation-unit lookup hints. */
+#ifndef ZCL_DEV_PROOF_WARM_TU_INDEX_H
+#define ZCL_DEV_PROOF_WARM_TU_INDEX_H
+
+#include "dev_proof_rootless_cache.h"
+
+/* The Linux index uses an existing absolute store and clean relative output
+ * paths. A successful read supplies only a candidate for verified restore. */
+bool zcl_dev_warm_tu_hint_write(const char *store, const uint8_t build_system_id[32],
+    const char *output_rel, const uint8_t action_root[32]);
+bool zcl_dev_warm_tu_hint_read(const char *store, const uint8_t build_system_id[32],
+    const char *output_rel, uint8_t action_root_out[32]);
+
+/* A successful seal keeps its status even if hint publication fails. */
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seal_indexed(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_compile_observation *observation,
+    const struct zcl_action_root_result *compiled);
+
+/* Restore before compiling; on a miss or refusal the caller owns the compile
+ * fallback. Indexed actions use the observed split -o with a relative path. */
+enum zcl_dev_warm_tu_status zcl_dev_warm_tu_restore_indexed(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_action_root_request *action,
+    bool install_depfile);
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_restore_indexed_dir(const char *store,
+    const uint8_t build_system_id[32], const struct zcl_action_root_request *actions,
+    size_t count, bool install_depfile);
+
+#endif
