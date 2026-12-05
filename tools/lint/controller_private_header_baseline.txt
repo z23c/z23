@@ -32,7 +32,6 @@ contexts/explorer/views/src/explorer_tx_view.c:#include "controllers/explorer_in
 contexts/wallet/views/src/wallet_view_history_view.c:#include "controllers/explorer_internal.h"
 contexts/wallet/views/src/wallet_view_shield_view.c:#include "controllers/explorer_internal.h"
 engine/composition/src/boot.c:#include "controllers/explorer_internal.h"
-engine/composition/src/boot_services.c:#include "controllers/explorer_internal.h"
 engine/entry/main_cli_modes.c:#include "controllers/explorer_internal.h"
 tools/bot.c:#include "controllers/wallet_view_internal.h"
 tools/command/native_code_emitter_command.c:#include "controllers/diagnostics_internal.h"

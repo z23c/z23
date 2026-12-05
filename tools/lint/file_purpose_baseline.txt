@@ -185,7 +185,6 @@ engine/composition/src/boot_flyclient.c
 engine/composition/src/boot_legacy_blocks.c
 engine/composition/src/boot_memory_guard.c
 engine/composition/src/boot_postmortem.c
-engine/composition/src/boot_services.c
 engine/composition/src/boot_shutdown_marker.c
 engine/composition/src/boot_snapshot_failure_memory.c
 engine/composition/src/boot_stale_locks.c

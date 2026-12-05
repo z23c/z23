@@ -11,6 +11,6 @@ engine/composition/src/boot_blkidx_ladder.c
 engine/composition/src/boot.c
 engine/composition/src/boot_header_seed_import.c
 engine/composition/src/boot_legacy_import.c
-engine/composition/src/boot_services.c
+engine/composition/src/boot_services_bootstrap.c
 engine/composition/src/boot_services_shutdown.c
 engine/modules/storage/src/block_index_db.c

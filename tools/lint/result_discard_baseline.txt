@@ -35,7 +35,7 @@ contexts/wallet/services/src/wallet_backup_service.c::wallet_backup_now
 engine/services/src/zclassicd_oracle_service.c::zclassicd_oracle_probe
 engine/composition/src/boot.c::service_state_persist_to_progress_store
 engine/composition/src/boot.c::service_state_restore_from_progress_store
-engine/composition/src/boot_services.c::load_block_index_flat
+engine/composition/src/boot_services_bootstrap.c::load_block_index_flat
 engine/composition/src/boot_tip_hooks.c::chain_set_active_tip
 engine/composition/src/boot_utxo_parity.c::utxo_parity_init
 engine/composition/src/file_ops.c::zcl_tree_remove

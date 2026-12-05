@@ -29,7 +29,7 @@ int t_boot_chain_advance_diagnostics_contract(void)
     char *buf = NULL;
     TEST("boot wiring initializes chain advance before diagnostics") {
         char path[PATH_MAX];
-        ASSERT(repo_path(path, sizeof(path), "engine/composition/src/boot_services.c") == 0);
+        ASSERT(repo_path(path, sizeof(path), "engine/composition/src/boot_services_bootstrap.c") == 0);
         ASSERT(read_entire_file(path, &buf) == 0);
         char *init = strstr(buf, "block_source_policy_init(");
         char *diag_state = strstr(buf, "diagnostics_controller_set_state(");
@@ -915,13 +915,20 @@ int t_net_sync_planners_are_lib_owned(void)
         ASSERT(strstr(buf, "boot_repair_header_post_activation_anchor") != NULL);
         ASSERT(strstr(buf, "msg_processor_set_activation_hooks") != NULL);
         ASSERT(strstr(buf, "boot_scan_header_block_files") != NULL);
-        ASSERT(strstr(buf, "scan_block_files_mark_data") != NULL);
         ASSERT(strstr(buf, "boot_header_block_index_heights_repaired") != NULL);
         ASSERT(strstr(buf, "block_index_heights_repaired") != NULL);
         ASSERT(strstr(buf, "msg_processor_set_header_index_hooks") != NULL);
         ASSERT(strstr(buf, "boot_commit_header_tip") != NULL);
         ASSERT(strstr(buf, "boot_recommit_snapshot_anchor") != NULL);
         ASSERT(strstr(buf, "msg_processor_set_header_chainstate_hooks") != NULL);
+        free(buf);
+        buf = NULL;
+        /* File-sync bootstrap lives in boot_services_bootstrap.c; its
+         * scan_block_files_mark_data call site stays boot-owned. */
+        ASSERT(repo_path(path, sizeof(path),
+                         "engine/composition/src/boot_services_bootstrap.c") == 0);
+        ASSERT(read_entire_file(path, &buf) == 0);
+        ASSERT(strstr(buf, "scan_block_files_mark_data") != NULL);
         free(buf);
         buf = NULL;
         /* The background_utxo_replay worker lives in boot_utxo_replay.c; its

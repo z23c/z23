@@ -2,7 +2,7 @@
  *
  * The hardcoded clearnet file-service seed set — ONE shared list so
  * engine/composition/src/boot_bundle_fetch.c (bbf_assemble_seeds, the instant-on bundle
- * discovery/fetch path) and engine/composition/src/boot_services.c (the legacy
+ * discovery/fetch path) and engine/composition/src/boot_services_bootstrap.c (the legacy
  * -allow-clearnet-snapshot-fetch probe loop) can never drift apart. Both
  * ports default to FS_PORT (net/file_service.h).
  *

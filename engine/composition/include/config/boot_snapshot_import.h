@@ -15,7 +15,7 @@
  *   - boot.c (pre-restore probe, Wave 11): observes the snapshot before
  *     any chain-tip promotion so downstream CSR promotion and
  *     chain_restore_finalize see the imported anchor as ground truth.
- *   - boot_services.c (legacy late call site, retained as a safety net
+ *   - boot_services_bootstrap.c (legacy late call site, retained as a safety net
  *     for the file-service P2P receive path where the snapshot only
  *     becomes available after services have started).
  *

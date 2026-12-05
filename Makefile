@@ -1107,6 +1107,7 @@ REDUCER_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(foreach d,$(REDUCER_DIRS),$(sort $(wildcard engine/reducer/$(d)/src/*.c))))
 
 # Engine composition owns boot wiring and the declarative command registry.
+# Discover each boot service translation unit through the composition wildcard.
 CONFIG_INCLUDES = -Iengine/composition/include
 CONFIG_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(sort $(wildcard engine/composition/src/*.c)))
