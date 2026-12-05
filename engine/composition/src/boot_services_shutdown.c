@@ -276,8 +276,14 @@ static bool shutdown_stop_runtime_and_drain_workers(struct boot_svc_ctx *svc)
      * while the stops below run. Its join is with the other runtime
      * workers below — an in-flight probe cannot be cancelled (nat.c has no
      * cancel seam) but is bounded by its per-socket timeouts (~25 s worst
-     * case), which the join waits out rather than detaching. */
-    peer_strategy_worker_stop(&svc->nat_probe_worker);
+     * case), which the join waits out rather than detaching. Skipped when
+     * boot never initialized the worker (-private-listeners or
+     * -no-portmap): its mutex and condvar were never made; the join below
+     * self-guards on the worker's `started` flag. */
+    if (svc->nat_worker_ready) {
+        peer_strategy_worker_stop(&svc->nat_probe_worker);
+        svc->nat_worker_ready = false;
+    }
     /* The heartbeat sweeper owns periodic callbacks into runtime services,
      * including node-health collection. It does not poll the registry's
      * global shutdown flag because health_stop() is its explicit lifecycle

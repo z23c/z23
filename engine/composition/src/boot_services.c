@@ -1187,11 +1187,9 @@ static void boot_register_overlay_rpcs(struct boot_svc_ctx *svc)
 static bool boot_register_wallet_rpcs(struct boot_svc_ctx *svc,
     const struct app_context *ctx, const char *body_datadir)
 {
-    /* blk_sync.dat from file service is on disk. P2P will re-request
-     * blocks it needs — the OS disk cache serves them fast since the
-     * data is already in memory from the recent file sync download.
-     * The deferred scanner was causing crashes (SIGABRT from concurrent
-     * block_index access) and isn't worth the complexity. */
+    /* blk_sync.dat from file service is on disk; P2P re-requests are
+     * served fast from the OS cache the file-sync download warmed. The
+     * deferred scanner SIGABRTed on concurrent block_index access. */
     rpc_wallet_set_state(svc->wallet, svc->state, body_datadir,
                          svc->wallet_sqlite, svc->mempool, svc->connman);
     rpc_wallet_set_coins_tip(svc->coins_tip);
@@ -1224,17 +1222,20 @@ static void boot_start_offer_if_ready(struct boot_svc_ctx *svc)
 
 static void boot_start_nat_probe(struct boot_svc_ctx *svc, const struct app_context *ctx)
 {
-    /* Reachability is discovered asynchronously: the NAT-PMP/UPnP probe can
-     * block for tens of seconds. The tracked worker
-     * (core/modules/net/src/peer_strategy_worker.c) publishes the profile and
-     * the onion-directory self row when it completes (`nat_probe_complete`)
-     * and re-arms the 7200 s mapping lease at half-life. Under
-     * -private-listeners the probe is not started. */
+    /* The NAT-PMP/UPnP probe can block for tens of seconds, so the tracked
+     * worker (peer_strategy_worker.c) publishes the profile and onion self
+     * row on completion, re-arming the 7200 s lease at half-life.
+     * -private-listeners disables public port mapping and clearnet exposure
+     * (Tor and loopback RPC/P2P remain); -no-portmap skips only the probe. */
     if (ctx->private_listeners) {
         printf("Reachability: probe off (-private-listeners)\n");
         return;
+    } else if (ctx->no_portmap) {
+        printf("Reachability: NAT-PMP/UPnP probe off (-no-portmap)\n");
+        return;
     }
     peer_strategy_worker_init(&svc->nat_probe_worker, (uint16_t)ctx->p2p_port);
+    svc->nat_worker_ready = true;
     if (peer_strategy_worker_start(&svc->nat_probe_worker)) {
         printf("Reachability: probing in background (NAT-PMP/UPnP + Tor)\n");
     } else {
@@ -1255,10 +1256,9 @@ static void boot_start_background_workers(struct boot_svc_ctx *svc)
             fprintf(stderr, "WARNING: failed to start tracked address backfill thread\n");
         }
     }
-    /* HODL history filler — populates per-day "% held > 1y" snapshots
-     * for the /explorer/hodl time-series chart. Idempotent; safe to
-     * start on every boot even though the table mostly stays current
-     * after first fill. */
+    /* HODL history filler — per-day "% held > 1y" snapshots for the
+     * /explorer/hodl chart. Idempotent; the table mostly stays current
+     * after first fill, so every boot may start it. */
     if (boot_profile_has_explorer(svc->app_ctx)) {
         if (boot_start_hodl_history_service(svc)) {
             printf("HODL history: filler started in tracked background thread\n");

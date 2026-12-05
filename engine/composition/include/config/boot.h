@@ -250,6 +250,12 @@ struct app_context {
                                   * not start, and /observation.json is off. Tor and
                                   * the loopback RPC are unchanged. Default OFF.
                                   * See app_private_listeners_refusal(). */
+    bool no_portmap;             /* -no-portmap or ZCL_NO_PORTMAP=1 : disable
+                                  * only the background NAT-PMP/UPnP gateway
+                                  * probe (peer_strategy_worker); P2P, Tor and
+                                  * every listener still start. Narrower than
+                                  * -private-listeners, which also forces
+                                  * loopback-only binding. Default OFF. */
     int wallet_broadcast;        /* -walletbroadcast=public|private: 0 public
                                   * (default), 1 private. */
     bool wallet_backup_off;      /* -walletbackup=0 : the scheduled wallet backup

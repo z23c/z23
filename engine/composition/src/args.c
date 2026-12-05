@@ -119,6 +119,8 @@ void print_usage_all(const char *prog)
     printf("                      probe, beta6 side listener and RPC TLS listener do not\n");
     printf("                      start, and /observation.json answers 404. Tor and the\n");
     printf("                      loopback RPC are unchanged. Default off.\n");
+    printf("  -no-portmap         Turn off only the NAT-PMP/UPnP gateway probe; P2P, Tor\n");
+    printf("                      and every listener still start. ZCL_NO_PORTMAP=1 too.\n");
     printf("  -walletbroadcast=M  How this wallet's own sends reach the network.\n");
     printf("                      public (default): announced to all peers.\n");
     printf("                      private: validated in a private pool and pushed once\n");
@@ -310,10 +312,8 @@ void apply_argv_loglevel(void)
  * than the node-mode strncmp chain below — kept as an explicit list so the
  * unrecognized-flag WARNING added there does not false-positive on them.
  * Includes each flag's "-no<flag>" negation form where ParseParameters'
- * auto-negation (-noX -> -X=0) is meaningful for that specific flag (i.e.
- * the positive form is looked up via GetBoolArg somewhere). Regenerate by
- * grepping `Get(Bool)?Arg\("-[a-zA-Z0-9_-]+"` across the tree and excluding
- * test-only fixture keys (test_encoding.c's "-foo"/"-noexist"/"-debug"). */
+ * auto-negation (-noX -> -X=0) is meaningful. Regenerate by grepping
+ * `Get(Bool)?Arg\("-[a-zA-Z0-9_-]+"` tree-wide, excluding test fixtures. */
 static const char *const k_extra_getarg_flags[] = {
     "-testballotcatalog", "--testballotcatalog",
     "-beta6-bootstrap-source", "-beta6-bootstrap-listen",
@@ -433,13 +433,10 @@ int cli_refuse_overlong_datadir(const char *arg)
     return ZCL_COMMAND_EXIT_INVALID;
 }
 
-/* Bare boolean flags whose entire effect is "set this one env var to '1'".
- * Routed through one table lookup (one branch in the args_parse_node_options
- * ladder) instead of a dedicated strcmp/setenv else-if per flag, so a new
- * bare-boolean flag never grows that already-pinned function's cyclomatic
- * complexity. A flag whose handling does more than setenv (validates a
- * value, mutates ctx directly, etc.) does NOT belong in this table — keep
- * those as their own else-if arm. */
+/* Bare boolean flags whose entire effect is "set this one env var to '1'",
+ * routed through one table lookup so adding one never grows the pinned
+ * args_parse_node_options ladder's cyclomatic complexity. A flag that
+ * validates a value or mutates ctx is its own else-if arm, not a row. */
 struct cli_bare_bool_flag {
     const char *flag;
     const char *env_var;
@@ -821,21 +818,16 @@ static int args_arm_fold(const char *arg,
         ctx->full_fold = true;
         ctx->mint_anchor = true;
         /* Defect A: skip ONLY the legacy LevelDB UTXO seed import (the fold
-         * builds the set from genesis), while KEEPING the ~/.zclassic body
-         * link so a fresh datadir gets its bodies. Narrower than
-         * -nolegacyimport, which would also drop the body link. */
+         * builds the set from genesis) but KEEP the ~/.zclassic body link;
+         * -nolegacyimport would drop that link too. */
         ctx->no_legacy_utxo_import = true;
     }
     else if (strncmp(arg, "-full-fold-target=", 18) == 0) {
-        /* Pin the -full-fold ceiling at H instead of the local header
-         * tip (config/boot.h's ctx->full_fold_target doc). Validated the
-         * same way other numeric flags in this ladder reject garbage:
-         * a non-numeric value, trailing junk, or H <= 0 is refused here
-         * rather than silently coerced by atoi() to 0. Whether H exceeds
-         * the local header tip is not knowable yet (no datadir is open
-         * during argv parsing), so that check — and the "-full-fold-
-         * target requires -full-fold" cross-flag check — happen later,
-         * once the header tip is readable (boot_full_fold.c). */
+        /* Pin the -full-fold ceiling at H instead of the local header tip
+         * (config/boot.h's ctx->full_fold_target doc). Garbage — non-numeric,
+         * trailing junk, H <= 0 — is refused, not atoi()-coerced to 0. The
+         * "-full-fold-target requires -full-fold" cross-check and the
+         * H-over-tip ceiling wait for a readable tip (boot_full_fold.c). */
         const char *v = arg + 18;
         char *end = NULL;
         long h = strtol(v, &end, 10);
@@ -881,6 +873,18 @@ static int args_arm_private_listeners(const char *arg, struct app_context *ctx)
     return ARGS_ARM_NOMATCH;
 }
 
+static int args_arm_no_portmap(const char *arg, struct app_context *ctx)
+{
+    if (strncmp(arg, "--no-portmap", 12) == 0 ||
+        strncmp(arg, "-no-portmap=", 12) == 0) {
+        fprintf(stderr, "Invalid option: %s (use -no-portmap with no value)\n", arg);
+        return 1;
+    }
+    if (strcmp(arg, "-no-portmap") != 0) return ARGS_ARM_NOMATCH;
+    ctx->no_portmap = true;
+    return ARGS_ARM_TAKEN;
+}
+
 static int args_arm_tor(const char *arg,
                         struct args_arm_state *st)
 {
@@ -888,6 +892,8 @@ static int args_arm_tor(const char *arg,
     int private_rc = args_arm_private_listeners(arg, ctx);
     if (private_rc != ARGS_ARM_NOMATCH)
         return private_rc;
+    int portmap_rc = args_arm_no_portmap(arg, ctx);
+    if (portmap_rc != ARGS_ARM_NOMATCH) return portmap_rc;
     if (strcmp(arg, "-tor") == 0) ctx->tor = true;
     else if (strcmp(arg, "-no-tor") == 0) ctx->no_tor = true;
     else if (strcmp(arg, "-onlynet=onion") == 0) ctx->onlynet_onion = true;
@@ -1431,10 +1437,9 @@ static int args_admit_options(struct app_context *ctx)
         }
     }
     /* Fail-closed Tor admission, LAST in the ladder so every flag it reads
-     * has been parsed, and still at parse time so a refused argv never
-     * reaches a datadir. The link-time fact is read HERE and injected, which
-     * is what lets the policy itself stay pure and testable on both build
-     * identities from one test binary. */
+     * is parsed, still at parse time so a refused argv never reaches a
+     * datadir. The link-time fact is read HERE and injected, keeping the
+     * policy pure and testable from one binary on both build identities. */
     {
         const bool real_tor_linked = app_tor_real_build_linked();
         const char *tor_refusal =
@@ -1460,26 +1465,23 @@ int args_parse_node_options(int argc, char **argv, struct app_context *ctx,
         int rc = args_parse_word(argv[i], &st, positional_seen);
         if (rc >= 0) return rc;
     }
+    const char *env_no_portmap = getenv("ZCL_NO_PORTMAP");
+    if (env_no_portmap && strcmp(env_no_portmap, "1") == 0) ctx->no_portmap = true;
     if (args_network_finish(ctx)) return 1;
     /* Automatic legacy sources under ~/.zclassic belong to mainnet. */
     if (ctx->regtest || ctx->testnet)
         ctx->no_legacy_auto_import = true;
-    /* The -v2transport spelling is a deprecated alias for
-     * -noisetransport (kept so existing Noise operators keep booting;
-     * connman_init() honors it and repeats this notice where the flag
-     * takes effect). Say so HERE, at parse time, instead of ~30 s deep
-     * in P2P init: an operator typo or stale runbook deserves its
-     * answer in milliseconds, and waiting for connman couples the
-     * diagnostic to full boot latency. GetArg-based: every spelling
-     * (-v2transport, -v2transport=0/1) is one check, printed once. */
+    /* -v2transport is a deprecated alias for -noisetransport (kept so Noise
+     * operators keep booting; connman_init() honors and repeats this notice).
+     * Answer a typo or stale runbook HERE in milliseconds, not ~30 s into
+     * P2P init. GetArg-based: one check, every spelling, printed once. */
     if (GetArg("-v2transport", NULL) != NULL) {
         const bool noise_new_set = GetArg("-noisetransport", NULL) != NULL;
         fprintf(stderr,
                 "-v2transport is deprecated; use -noisetransport%s\n",
                 noise_new_set ? " (new spelling takes precedence)" : "");
     }
-    /* z23.conf reaches here through GetArg: a setting that argv did not set
-     * must still be honored, never silently dropped. */
+    /* z23.conf reaches here through GetArg: argv-unset settings are still honored. */
     if (args_wallet_broadcast_policy(ctx))
         return 1;
     if (args_admit_options(ctx) != 0)

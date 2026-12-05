@@ -350,8 +350,11 @@ struct boot_svc_ctx {
     /* Background NAT-PMP/UPnP probe + mapping lease renewal
      * (core/modules/net/src/peer_strategy_worker.c). Spawned where the synchronous
      * probe used to run; stop is signaled at the top of the worker drain,
-     * join happens with the other runtime workers. */
+     * join happens with the other runtime workers. nat_worker_ready is set
+     * only after init ran: -private-listeners and -no-portmap return before
+     * it, so shutdown must not touch the never-made mutex/condvar. */
     struct peer_strategy_worker nat_probe_worker;
+    bool nat_worker_ready;
     struct snapshot_tx_index_job tx_index_job;
     bool want_address_backfill;
     bool want_snapshot_tx_index;

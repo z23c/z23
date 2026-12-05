@@ -11,6 +11,10 @@
  * NAT probe off, and re-read them after boot settles. A node
  * started without the option must still hold its public listeners.
  *
+ * The argv cases also pin -no-portmap, the narrower switch that disables
+ * only the NAT-PMP/UPnP gateway probe (ZCL_NO_PORTMAP=1 arms it too)
+ * without touching any listener or bind.
+ *
  * The process cases need build/bin/zclassic23 and fail when it is missing.
  * They boot with -no-tor, so the Tor SOCKS port and the onion forward target
  * are covered by source reading and the device test, not by this test.
@@ -20,6 +24,7 @@
 #include "test/test_core.h"
 #include "config/args.h"
 #include "config/boot.h"
+#include "platform/environment_compat.h"
 
 #if defined(__linux__)
 #include <dirent.h>
@@ -49,6 +54,16 @@ static int pl_parse(char **argv, int argc, struct app_context *ctx)
 /* One case per function: the TEST macro's failure label is function-scoped. */
 #define PL_CASE(fn, name) static int fn(void) { int failures = 0; struct app_context ctx; (void)ctx; TEST(name) {
 #define PL_END PASS(); } _test_next:; return failures; }
+
+/* Windows has no unsetenv(); dropping the CRT variable is _putenv_s(name, ""). */
+static int pl_environment_unset(const char *name)
+{
+#if defined(_WIN32)
+    return platform_environment_set(name, "", 1);
+#else
+    return unsetenv(name);
+#endif
+}
 
 PL_CASE(pl_args_default_bind, "private_listeners: the option binds P2P to 127.0.0.1 by default")
     char *plain[] = {"z23", "-private-listeners"};
@@ -118,11 +133,58 @@ PL_CASE(pl_args_observation, "private_listeners: the option turns /observation.j
     ASSERT(pl_parse(explicit_on, 3, &ctx) == -1 && ctx.observation_off);
 PL_END
 
+PL_CASE(pl_args_no_portmap, "no_portmap: the flag arms the switch and leaves binding alone")
+    char *plain[] = {"z23", "-no-portmap"};
+    ASSERT(pl_parse(plain, 2, &ctx) == -1);
+    ASSERT(ctx.no_portmap);
+    ASSERT(!ctx.private_listeners);
+    ASSERT(ctx.p2p_bind_address == NULL);
+PL_END
+
+PL_CASE(pl_args_no_portmap_spellings, "no_portmap: --no-portmap and -no-portmap=1 are refused")
+    char *dashes[] = {"z23", "--no-portmap"};
+    char *value[] = {"z23", "-no-portmap=1"};
+    ASSERT(pl_parse(dashes, 2, &ctx) == 1);
+    ASSERT(pl_parse(value, 2, &ctx) == 1);
+    ASSERT(!ctx.no_portmap);
+PL_END
+
+PL_CASE(pl_args_no_portmap_env, "no_portmap: ZCL_NO_PORTMAP=1 arms the switch, 0 and unset do not")
+    const char *prior = getenv("ZCL_NO_PORTMAP");
+    char *keep = prior ? strdup(prior) : NULL;
+    ASSERT(keep != NULL || prior == NULL);
+    char *on[] = {"z23"};
+    char *zero[] = {"z23"};
+    char *plain[] = {"z23"};
+    bool set_one = platform_environment_set("ZCL_NO_PORTMAP", "1", 1) == 0;
+    bool armed = pl_parse(on, 1, &ctx) == -1 && ctx.no_portmap &&
+                 !ctx.private_listeners && ctx.p2p_bind_address == NULL;
+    bool set_zero = platform_environment_set("ZCL_NO_PORTMAP", "0", 1) == 0;
+    bool zero_off = pl_parse(zero, 1, &ctx) == -1 && !ctx.no_portmap;
+    bool unset_ok = pl_environment_unset("ZCL_NO_PORTMAP") == 0;
+    bool unset_off = pl_parse(plain, 1, &ctx) == -1 && !ctx.no_portmap;
+    /* Restore the whole prior value before any ASSERT: ASSERT jumps to the
+     * failure label past this cleanup, and strdup keeps the full string
+     * instead of clipping it at 31 bytes. */
+    bool restored = keep ?
+        platform_environment_set("ZCL_NO_PORTMAP", keep, 1) == 0 :
+        pl_environment_unset("ZCL_NO_PORTMAP") == 0;
+    free(keep);
+    ASSERT(set_one);
+    ASSERT(armed);
+    ASSERT(set_zero);
+    ASSERT(zero_off);
+    ASSERT(unset_ok);
+    ASSERT(unset_off);
+    ASSERT(restored);
+PL_END
+
 static int test_private_listeners_args(void)
 {
     return pl_args_default_bind() + pl_args_loopback_bind() + pl_args_public_bind() +
            pl_args_off() + pl_args_refusal() + pl_args_ipv6_tor() + pl_args_spellings() +
-           pl_args_observation();
+           pl_args_observation() + pl_args_no_portmap() + pl_args_no_portmap_spellings() +
+           pl_args_no_portmap_env();
 }
 
 #if defined(__linux__)
