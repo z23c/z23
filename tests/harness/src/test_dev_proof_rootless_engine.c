@@ -9,26 +9,32 @@
 #include "devloop.h"
 
 #if defined(__linux__) || defined(__APPLE__)
+#include "test/fixture_environment.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+static bool engine_save_env(struct fixture_env saved[], const char *const names[],
+                            size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (fixture_env_save(&saved[i], names[i])) continue;
+        for (size_t j = 0; j < i; ++j) (void)fixture_env_restore(&saved[j]);
+        return false;
+    }
+    return true;
+}
+
 static int check_armed(void)
 {
     static const char *const names[] = {
         "ZCL_DEV_PROOF_ROOTLESS", "ZCL_DEV_PROOF_WARM_STORE", "ZCL_DEV_PROOF_VERDICT_MMR"
     };
-    char *saved[3] = {0};
+    struct fixture_env saved[3] = {0};
     int failures = 0;
-    for (size_t i = 0; i < 3; ++i) {
-        const char *value = getenv(names[i]);
-        if (value && !(saved[i] = strdup(value))) {
-            for (size_t j = 0; j < i; ++j) free(saved[j]);
-            return 1;
-        }
-    }
+    if (!engine_save_env(saved, names, 3)) return 1;
     TEST("each rootless engine opt-in independently arms confinement") {
         for (size_t i = 0; i < 3; ++i) ASSERT_EQ(unsetenv(names[i]), 0);
         ASSERT(!zcl_dev_rootless_confinement_armed());
@@ -53,10 +59,7 @@ static int check_armed(void)
         PASS();
     }
 _test_next:;
-    for (size_t i = 0; i < 3; ++i) {
-        if (saved[i]) { (void)setenv(names[i], saved[i], 1); free(saved[i]); }
-        else (void)unsetenv(names[i]);
-    }
+    for (size_t i = 0; i < 3; ++i) (void)fixture_env_restore(&saved[i]);
     return failures;
 }
 
@@ -205,12 +208,6 @@ _test_next:;
     return failures;
 }
 
-static void engine_restore_env(const char *name, char *saved)
-{
-    if (saved) { (void)setenv(name, saved, 1); free(saved); }
-    else (void)unsetenv(name);
-}
-
 #if defined(__linux__)
 static bool engine_denials_logged(const char *log, size_t expected)
 {
@@ -233,6 +230,9 @@ static bool landing_makefile(const char *path)
     if (!f) return false;
     int written = fputs("dev-proof-producer:\n"
                         "\tgit rev-parse --show-toplevel >/dev/null\n"
+                        "\tgit ls-files --error-unmatch tracked >/dev/null\n"
+                        "\ttest \"$$(git -C vendor/tor rev-parse --show-toplevel)\" = \"$$PWD/vendor/tor\"\n"
+                        "\tgit -C vendor/tor ls-files --error-unmatch tracked >/dev/null\n"
                         "\tmkdir -p build/bin\n"
                         "\tprintf producer > build/bin/z23-dev\n", f);
     return fclose(f) == 0 && written >= 0;
@@ -261,16 +261,11 @@ static int check_landing_original_plan(bool production_state)
     static const char *const names[] = {
         "ZCL_DEV_PROOF_ROOTLESS", "ZCL_DEV_PROOF_WARM_STORE", "ZCL_DEV_PROOF_VERDICT_MMR",
         "XDG_STATE_HOME",
-        "ZCL_DEVLOOP_TEST_PROCESS",
+        "ZCL_DEVLOOP_TEST_PROCESS", "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
+        "ZCL_TEST_FREEBSD_RELEASE_DISK",
     };
-    char *saved[sizeof(names) / sizeof(names[0])] = {0};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        const char *value = getenv(names[i]);
-        if (value && !(saved[i] = strdup(value))) {
-            for (size_t j = 0; j < i; ++j) free(saved[j]);
-            return 1;
-        }
-    }
+    struct fixture_env saved[sizeof(names) / sizeof(names[0])] = {0};
+    if (!engine_save_env(saved, names, sizeof(names) / sizeof(names[0]))) return 1;
     int failures = 0;
     char base[PATH_MAX] = "";
     TEST(production_state ? "landing original-plan resolves platform state with checkout-local proof state" :
@@ -288,52 +283,80 @@ static int check_landing_original_plan(bool production_state)
             const char *parent = parents[i] < 0 ? base : dirs[parents[i]];
             int n = snprintf(dirs[i], sizeof(dirs[i]), "%s/%s", parent, leaves[i]);
             ASSERT(n > 0 && (size_t)n < sizeof(dirs[i]));
-            ASSERT_EQ(mkdir(dirs[i], 0700), 0);
+            if (i < WT || i > LOGS_DIR) ASSERT_EQ(mkdir(dirs[i], 0700), 0);
         }
         char queue[PATH_MAX + 100], lock[PATH_MAX + 100], source[PATH_MAX + 100];
         char warm[PATH_MAX + 100], vmmr[PATH_MAX + 100], gitdir[PATH_MAX + 16];
+        char home[PATH_MAX + 16], config[PATH_MAX + 40], disk[PATH_MAX + 40];
+        char index[PATH_MAX + 80];
         snprintf(queue, sizeof(queue), "%s/queue.tsv", dirs[LAND]);
         snprintf(lock, sizeof(lock), "%s/step.lock", dirs[LAND]);
         snprintf(source, sizeof(source), "%s/Makefile", dirs[WT]);
         snprintf(warm, sizeof(warm), "%s/probe", dirs[WARM]);
         snprintf(vmmr, sizeof(vmmr), "%s/probe", dirs[VMMR]);
         snprintf(gitdir, sizeof(gitdir), "%s/metadata", base);
-        const char *git[] = {"git", "init", "-q", "--separate-git-dir", gitdir, NULL};
+        const char *git[] = {"/bin/sh", "-ec",
+            "mkdir \"$2\"; git -C \"$2\" init -q\n"
+            "touch \"$2/tracked\"; git -C \"$2\" add tracked\n"
+            "git -C \"$2\" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture\n"
+            "git -C \"$2\" worktree add -q --detach \"$1\"\n"
+            "cd \"$1\"; mkdir -p .cache/zcl-dev-proof/logs\n"
+            "mkdir -p vendor/tor \"$2/.git/worktrees/wt/modules/vendor\"\n"
+            "git -C vendor/tor init -q --separate-git-dir \"$2/.git/worktrees/wt/modules/vendor/tor\"\n"
+            "relative=$(realpath --relative-to=vendor/tor \"$2/.git/worktrees/wt/modules/vendor/tor\")\n"
+            "printf 'gitdir: %s\\n' \"$relative\" > vendor/tor/.git\n"
+            "touch vendor/tor/tracked; git -C vendor/tor add tracked\n"
+            "mkdir -p \"$3/.config/git\"\n"
+            "printf '[safe]\\n directory = %s\\n' \"$1\" > \"$3/.gitconfig\"\n"
+            "cp \"$3/.gitconfig\" \"$3/.config/git/config\"\n",
+            "sh", dirs[WT], gitdir, home, NULL};
         struct zcl_devloop_process_result init = {0};
+        snprintf(home, sizeof(home), "%s/home", base);
+        snprintf(config, sizeof(config), "%s/.config", home);
+        snprintf(disk, sizeof(disk), "%s/disk.raw", home);
+        snprintf(index, sizeof(index), "%s/.git/worktrees/wt/index", gitdir);
         ASSERT_EQ(setenv(names[4], "1", 1), 0);
-        ASSERT(zcl_devloop_process_run(dirs[WT], git, 5000, &init));
+        ASSERT(zcl_devloop_process_run(dirs[LAND], git, 5000, &init));
+        if (init.exit_code) fprintf(stderr, "%s", init.output);
         ASSERT_EQ(init.exit_code, 0);
-        const char *const files[] = {queue, lock, warm, vmmr};
+        ASSERT_EQ(setenv("HOME", home, 1), 0);
+        ASSERT_EQ(setenv("XDG_CONFIG_HOME", config, 1), 0);
+        ASSERT_EQ(unsetenv("GIT_CONFIG_GLOBAL"), 0);
+        const char *const files[] = {queue, lock, warm, vmmr, disk};
         ASSERT(landing_protected_files(files, sizeof(files) / sizeof(files[0])));
         ASSERT(landing_makefile(source));
         ASSERT_EQ(setenv(names[0], "1", 1), 0);
         ASSERT_EQ(setenv(names[2], dirs[VMMR], 1), 0);
         if (production_state) ASSERT_EQ(setenv(names[3], base, 1), 0);
+        ASSERT_EQ(setenv("ZCL_TEST_FREEBSD_RELEASE_DISK", disk, 1), 0);
         const char *state = dirs[production_state ? PROOF : STATE_DIR];
         ASSERT(landing_rejects_warm_log(gitdir, dirs[LOGS_DIR], state));
         ASSERT_EQ(setenv(names[1], dirs[WARM], 1), 0);
         const char *argv[] = {"/bin/sh", "-c",
             "LC_ALL=C; export LC_ALL\n"
             "make --no-print-directory dev-proof-producer || exit 20\n"
+            "cat \"$1\" >/dev/null || exit 22\n"
+            "if (: < \"$HOME/.gitconfig\") || (: < \"$XDG_CONFIG_HOME/git/config\"); then exit 23; fi\n"
             "for protected do\n"
             "if (printf bad > \"$protected\"); then exit 21; fi\n"
             "done\n",
-            "sh", queue, lock, "../drive.lock", "../../signer",
-            warm, vmmr, "Makefile",
+            "sh", disk, queue, lock, "../drive.lock", "../slots", "../../signer",
+            "../../proof-signer", warm, vmmr, "Makefile", ".git", index,
             ".cache/zcl-dev-proof/logs/other.log", NULL};
         snprintf(log, sizeof(log), "%s/original-plan.log", dirs[LOGS_DIR]);
         const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(5000, 1000);
         struct zcl_dev_proof_step_report report;
         int rc = zcl_dev_rootless_run_watched(dirs[WT], log, argv, &budget, &report,
             dirs[LOGS_DIR], dirs[WT], state);
-        ASSERT(engine_denials_logged(log, 8));
+        ASSERT(engine_denials_logged(log, 15));
         ASSERT_EQ(rc, 0);
         ASSERT_EQ(report.rc, 0);
+        ASSERT(getenv("GIT_CONFIG_GLOBAL") == NULL);
         PASS();
     }
 _test_next:;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
-        engine_restore_env(names[i], saved[i]);
+        (void)fixture_env_restore(&saved[i]);
     if (base[0]) (void)test_rm_rf_recursive(base);
     return failures;
 }
@@ -343,13 +366,9 @@ static int check_exact_child(bool wrapper)
     int failures = 0;
     char base[PATH_MAX] = "";
     int executable = -1;
-    const char *warm_value = getenv("ZCL_DEV_PROOF_WARM_STORE");
-    const char *mmr_value = getenv("ZCL_DEV_PROOF_VERDICT_MMR");
-    char *saved_warm = warm_value ? strdup(warm_value) : NULL;
-    char *saved_mmr = mmr_value ? strdup(mmr_value) : NULL;
-    if ((warm_value && !saved_warm) || (mmr_value && !saved_mmr)) {
-        free(saved_warm); free(saved_mmr); return 1;
-    }
+    static const char *const names[] = {"ZCL_DEV_PROOF_WARM_STORE", "ZCL_DEV_PROOF_VERDICT_MMR"};
+    struct fixture_env saved[2] = {0};
+    if (!engine_save_env(saved, names, 2)) return 1;
     TEST(wrapper ? "engine wrapper dispatch installs exact child confinement" :
                    "exact engine child writes private roots and kernel denies verifier state") {
         struct engine_fixture fx;
@@ -401,8 +420,7 @@ static int check_exact_child(bool wrapper)
     }
 _test_next:;
     if (executable >= 0) close(executable);
-    engine_restore_env("ZCL_DEV_PROOF_WARM_STORE", saved_warm);
-    engine_restore_env("ZCL_DEV_PROOF_VERDICT_MMR", saved_mmr);
+    for (size_t i = 0; i < 2; ++i) (void)fixture_env_restore(&saved[i]);
     if (base[0]) (void)test_rm_rf_recursive(base);
     return failures;
 }
@@ -410,15 +428,17 @@ _test_next:;
 
 static int engine_checks_with_private_state(void)
 {
-    const char *previous = getenv("XDG_STATE_HOME");
-    char *saved = previous ? strdup(previous) : NULL;
-    if (previous && !saved) return 1;
-    char base[PATH_MAX] = "", z23[PATH_MAX + 16], dev[PATH_MAX + 32];
+    static const char *const names[] = {"XDG_STATE_HOME", "HOME"};
+    struct fixture_env saved[2] = {0};
+    if (!engine_save_env(saved, names, 2)) return 1;
+    char base[PATH_MAX] = "", z23[PATH_MAX + 16], dev[PATH_MAX + 32], home[PATH_MAX + 16];
     int failures = 1;
     if (engine_make_tmpdir(base, sizeof(base))) {
         snprintf(z23, sizeof(z23), "%s/z23", base);
         snprintf(dev, sizeof(dev), "%s/dev", z23);
+        snprintf(home, sizeof(home), "%s/home", base);
         if (mkdir(z23, 0700) == 0 && mkdir(dev, 0700) == 0 &&
+            mkdir(home, 0700) == 0 && setenv("HOME", home, 1) == 0 &&
             setenv("XDG_STATE_HOME", base, 1) == 0) {
             failures = check_armed() + check_policy() + check_exact_child_refusal();
 #if defined(__linux__)
@@ -429,7 +449,7 @@ static int engine_checks_with_private_state(void)
 #endif
         }
     }
-    engine_restore_env("XDG_STATE_HOME", saved);
+    for (size_t i = 0; i < 2; ++i) (void)fixture_env_restore(&saved[i]);
     if (base[0]) (void)test_rm_rf_recursive(base);
     return failures;
 }

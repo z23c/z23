@@ -10,8 +10,8 @@ struct zcl_dev_rootless_engine_policy {
     char paths[4][4096];
     char worktree[4096];
     bool logs_fd_only;
-    char read_paths[12][4096];
-    const char *ro_dirs[12];
+    char read_paths[32][4096];
+    const char *ro_dirs[32];
     const char *additional_rw_dirs[2];
 };
 bool zcl_dev_rootless_confinement_armed(void);

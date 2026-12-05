@@ -22,6 +22,10 @@ struct zcl_dev_proof_rootless_policy {
     size_t additional_rw_count;
     /* Read/execute source tree with separately granted writable descendants. */
     const char *worktree_ro_dir;
+    /* The last ro_data_count entries in ro_dirs may be regular files and
+     * carry read access only. */
+    size_t ro_data_count;
+    bool isolate_git_config;
 };
 
 enum zcl_dev_proof_rootless_backend zcl_dev_proof_rootless_backend(void);

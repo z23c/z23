@@ -182,6 +182,14 @@ static bool add_read_root(struct zcl_dev_rootless_engine_policy *out,
     return true;
 }
 
+static bool overlaps_writable(const struct zcl_dev_rootless_engine_policy *out,
+                              const char *resolved)
+{
+    for (size_t i = 0; i < 4; ++i)
+        if (out->paths[i][0] && overlap(out->paths[i], resolved)) return true;
+    return false;
+}
+
 static bool git_read_grant(struct zcl_dev_rootless_engine_policy *out,
                             const char *root, const char *option)
 {
@@ -194,7 +202,8 @@ static bool git_read_grant(struct zcl_dev_rootless_engine_policy *out,
         return false;
     result.output[result.output_len - 1] = 0;
     char resolved[4096];
-    return canonical(result.output, resolved, true) && add_read_root(out, resolved);
+    return canonical(result.output, resolved, true) &&
+        !overlaps_writable(out, resolved) && add_read_root(out, resolved);
 }
 
 static bool git_read_grants(struct zcl_dev_rootless_engine_policy *out,
@@ -213,24 +222,78 @@ static bool git_read_grants(struct zcl_dev_rootless_engine_policy *out,
            git_read_grant(out, root, "--git-dir");
 }
 
-static bool compiler_read_grants(struct zcl_dev_rootless_engine_policy *out)
+static bool compiler_sibling_grants(struct zcl_dev_rootless_engine_policy *out,
+                                     const char *prefix)
 {
-    const char *cc = getenv("CC");
+    static const char *const siblings[] = {"lib", "lib64", "include"};
+    char path[4096], resolved[4096];
+    for (size_t i = 0; i < sizeof(siblings) / sizeof(siblings[0]); ++i) {
+        if (snprintf(path, sizeof(path), "%s/%s", prefix, siblings[i]) >= (int)sizeof(path))
+            return false;
+        if (realpath(path, resolved)) {
+            if (overlaps_writable(out, resolved) || !add_read_root(out, resolved)) return false;
+        } else if (errno != ENOENT) return false;
+    }
+    return true;
+}
+
+static bool compiler_read_grant(struct zcl_dev_rootless_engine_policy *out, const char *cc)
+{
     /* Make may export a wrapper command line to harnesses. Only the
      * supported single absolute compiler path supplies extra read grants. */
     if (!cc || cc[0] != '/' || strpbrk(cc, " \t\r\n")) return true;
-    char bin[4096], lib[4096], resolved[4096];
+    char bin[4096];
     if (!canonical(cc, bin, true)) return false;
     char *slash = strrchr(bin, '/');
     if (!slash || slash == bin) return false;
     *slash = 0;
-    if (!add_read_root(out, bin)) return false;
+    if (overlaps_writable(out, bin) || !add_read_root(out, bin)) return false;
     slash = strrchr(bin, '/');
     if (!slash || strcmp(slash, "/bin")) return true;
     *slash = 0;
-    if (snprintf(lib, sizeof(lib), "%s/lib", bin) >= (int)sizeof(lib)) return false;
-    if (!realpath(lib, resolved)) return errno == ENOENT;
-    return add_read_root(out, resolved);
+    return compiler_sibling_grants(out, bin);
+}
+
+static bool compiler_read_grants(struct zcl_dev_rootless_engine_policy *out)
+{
+    /* The scheduler can supply a host compiler and LLVM tools alongside CC. */
+    static const char *const names[] = {
+        "CC", "HOST_CC", "CXX", "AR", "RANLIB", "VENDOR_CC", "VENDOR_AR", "VENDOR_RANLIB",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        if (!compiler_read_grant(out, getenv(names[i]))) return false;
+    return true;
+}
+
+static bool fixture_read_grants(struct zcl_dev_rootless_engine_policy *out)
+{
+    static const char *const names[] = {
+        "ZCL_TEST_BG_UNDO_HISTORY", "ZCL_TEST_BG_UNDO_VIEW", "ZCL_TEST_GELI_FIXTURE_PACKET",
+        "ZCL_TEST_FREEBSD_PORT_FIXTURE_KERNEL", "ZCL_TEST_PUBLIC_GUEST_IMAGE_KERNEL",
+        "ZCL_TEST_FREEBSD_RELEASE_KERNEL", "ZCL_TEST_FREEBSD_RELEASE_DISK",
+    };
+    size_t start = out->policy.ro_count;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        const char *path = getenv(names[i]);
+        if (!path || !*path) continue;
+        char resolved[4096];
+        if (!canonical(path, resolved, true) || overlaps_writable(out, resolved) ||
+            !add_read_root(out, resolved))
+            return false;
+    }
+    out->policy.ro_data_count = out->policy.ro_count - start;
+    return true;
+}
+
+static bool excludes_home(const struct zcl_dev_rootless_engine_policy *out)
+{
+    char home[4096];
+    if (!canonical(getenv("HOME"), home, true)) return true;
+    for (size_t i = 0; i < 4; ++i)
+        if (out->paths[i][0] && contains(out->paths[i], home)) return false;
+    for (size_t i = 0; i < out->policy.ro_count; ++i)
+        if (contains(out->ro_dirs[i], home)) return false;
+    return !out->worktree[0] || !contains(out->worktree, home);
 }
 
 static bool read_grants(struct zcl_dev_rootless_engine_policy *out,
@@ -244,11 +307,9 @@ static bool read_grants(struct zcl_dev_rootless_engine_policy *out,
             if (errno == ENOENT) continue;
             return false;
         }
-        for (size_t j = 0; j < 4; ++j)
-            if (out->paths[j][0] && overlap(resolved, out->paths[j])) return false;
-        if (!add_read_root(out, resolved)) return false;
+        if (overlaps_writable(out, resolved) || !add_read_root(out, resolved)) return false;
     }
-    return git_read_grants(out, root) && compiler_read_grants(out);
+    return git_read_grants(out, root) && compiler_read_grants(out) && fixture_read_grants(out);
 }
 
 static bool writable_paths(const char *generation, const char *logs,
@@ -311,8 +372,11 @@ static bool finish_policy(struct zcl_dev_rootless_engine_policy *out,
     out->policy.additional_rw_dirs = out->additional_rw_dirs;
     out->policy.ro_dirs = out->ro_dirs;
     out->policy.allow_exec = true;
+#if defined(__linux__)
+    out->policy.isolate_git_config = true;
+#endif
     if (!read_grants(out, out->worktree[0] ? out->worktree : out->paths[0]) ||
-        !protected_state(out, state) || !protected_overrides(out))
+        !excludes_home(out) || !protected_state(out, state) || !protected_overrides(out))
         return fail(why, cap, "rootless read grants are invalid or overlap protected state");
     if (!ensure_worktree_build(out))
         return fail(why, cap, "rootless landing build directory is invalid");

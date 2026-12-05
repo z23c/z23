@@ -104,6 +104,8 @@ static struct zcl_result add_read_grants(
     struct os_sandbox_path_rule *rules, size_t rw_count,
     const struct zcl_dev_proof_rootless_policy *policy)
 {
+    if (policy->ro_data_count > policy->ro_count)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "invalid proof data grant count");
     for (size_t i = 0; i < policy->ro_count; ++i) {
         const char *path = policy->ro_dirs[i];
         if (!valid_path(path))
@@ -115,13 +117,15 @@ static struct zcl_result add_read_grants(
                                "read-only proof directory %zu overlaps scratch", i);
         }
         rules[rw_count + i] = (struct os_sandbox_path_rule){
-            .path = path, .allow_read = true, .allow_execute = policy->allow_exec,
+            .path = path, .allow_read = true,
+            .allow_execute = policy->allow_exec && i < policy->ro_count - policy->ro_data_count,
         };
     }
     return ZCL_OK;
 }
 
-static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t index)
+static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t index,
+                                       bool data)
 {
     struct stat st;
 #if defined(__linux__)
@@ -147,7 +151,7 @@ static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t
     if (rc != 0)
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "stat proof grant %zu: %s",
                        index, strerror(errno));
-    if (!S_ISDIR(st.st_mode)
+    if (!S_ISDIR(st.st_mode) && !(data && S_ISREG(st.st_mode))
 #if defined(__linux__)
         && !(rule->allow_write && !rule->allow_create &&
              strcmp(rule->path, "/dev/null") == 0 && S_ISCHR(st.st_mode) &&
@@ -155,7 +159,7 @@ static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t
 #endif
         )
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
-                       "proof grant %zu must be a directory", index);
+                       "proof grant %zu has an unsupported file type", index);
     return ZCL_OK;
 }
 
@@ -182,11 +186,12 @@ static struct zcl_result restrict_child(const struct os_sandbox_path_rule *rules
 }
 
 static struct zcl_result apply_grants(struct os_sandbox_path_rule *rules,
-                                      size_t count, bool allow_exec)
+                                      size_t count, bool allow_exec,
+                                      size_t data_start, size_t data_end)
 {
     struct zcl_result result = ZCL_OK;
     for (size_t i = 0; i < count; ++i) {
-        result = prepare_grant(&rules[i], i);
+        result = prepare_grant(&rules[i], i, i >= data_start && i < data_end);
         if (!result.ok) break;
     }
     if (result.ok) result = restrict_child(rules, count, allow_exec);
@@ -250,7 +255,9 @@ static struct zcl_result confine(const struct zcl_dev_proof_rootless_policy *pol
     if (zcl_dev_proof_rootless_backend() == ZCL_DEV_PROOF_ROOTLESS_NONE)
         return ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
                        "proof confinement requires Landlock ABI >= 3 or Seatbelt");
-    return apply_grants(rules, count, policy->allow_exec);
+    size_t data_end = rw_count + policy->ro_count;
+    return apply_grants(rules, count, policy->allow_exec,
+                        data_end - policy->ro_data_count, data_end);
 }
 #endif
 
@@ -262,7 +269,7 @@ bool zcl_dev_proof_rootless_available(void)
     if (child < 0) return false;
     if (child == 0) {
         struct os_sandbox_path_rule probe = { .path = "/", .allow_read = true };
-        _exit(apply_grants(&probe, 1, false).ok ? 0 : 1);
+        _exit(apply_grants(&probe, 1, false, 0, 0).ok ? 0 : 1);
     }
     int status;
     pid_t reaped;
@@ -280,6 +287,11 @@ bool zcl_dev_proof_rootless_confine_child(
 {
 #if defined(__linux__) || defined(__APPLE__)
     struct zcl_result result = confine(policy);
+    /* Local and system configuration remain visible. User configuration
+     * can be outside the sandbox and Git treats EACCES as fatal. */
+    if (result.ok && policy->isolate_git_config &&
+        setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1) != 0)
+        result = ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "cannot isolate proof Git configuration");
 #else
     (void)policy;
     struct zcl_result result = ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
