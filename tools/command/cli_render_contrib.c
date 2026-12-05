@@ -251,6 +251,28 @@ static const char *contrib_next_text(const struct json_value *src)
     return next[0] ? next : contrib_accept;
 }
 
+static const char contrib_auto_name[] = "ZCL_CONTRIB_ACCEPT_APACHE_2_0";
+static const char contrib_auto_export[] = "export ZCL_CONTRIB_ACCEPT_APACHE_2_0=1";
+
+static void contrib_auto_hint(struct contrib_buf *b, size_t width)
+{
+    if (width >= 48u) {
+        contrib_field(b, width, "auto:", contrib_auto_export);
+        return;
+    }
+    contrib_printf(b, "auto:     export\n%s=1\n", contrib_auto_name);
+}
+
+static void contrib_auto_mode(struct contrib_buf *b, size_t width)
+{
+    if (width >= 56u) {
+        contrib_field(b, width, "Mode:", "auto-created via ZCL_CONTRIB_ACCEPT_APACHE_2_0");
+        return;
+    }
+    contrib_field(b, width, "Mode:", "auto-created via");
+    contrib_printf(b, "%s\n", contrib_auto_name);
+}
+
 static void contrib_consent(struct contrib_buf *b, size_t width,
                             const struct json_value *facts)
 {
@@ -259,6 +281,7 @@ static void contrib_consent(struct contrib_buf *b, size_t width,
     contrib_wrap(b, width, NULL, NULL, contrib_str(facts, "pledge"));
     contrib_printf(b, "\n");
     contrib_wrap(b, width, NULL, NULL, contrib_next_text(facts));
+    contrib_auto_hint(b, width);
     contrib_printf(b, "\n");
     contrib_wrap(b, width, NULL, NULL, "Nothing was written yet.");
 }
@@ -269,6 +292,7 @@ static void contrib_pending(struct contrib_buf *b, size_t width,
     contrib_title_line(b, width, "NOT YET AGREED");
     contrib_wrap(b, width, NULL, NULL, contrib_str(data, "pledge"));
     contrib_wrap(b, width, "next: ", "      ", contrib_next_text(data));
+    contrib_auto_hint(b, width);
 }
 
 static void contrib_success(struct contrib_buf *b, size_t width,
@@ -279,6 +303,8 @@ static void contrib_success(struct contrib_buf *b, size_t width,
     contrib_title_line(b, width, state);
     contrib_printf(b, "\n");
     contrib_field(b, width, "License:", contrib_license);
+    if (json_get_bool(json_get(data, "auto_created")))
+        contrib_auto_mode(b, width);
     contrib_credit(credit, sizeof(credit), data);
     contrib_field(b, width, "Credit:", credit);
     contrib_grant_id(grant, sizeof(grant), contrib_str(data, "grant_sha256"));

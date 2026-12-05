@@ -3660,6 +3660,40 @@ static int test_contrib_human(void)
 {
     int failures = 0;
     const int widths[] = {40, 80};
+    TEST("fleet.contrib auto-set hint and auto-created mode at 40 and 80") {
+        const char *auto_agreed =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{"
+            "\"agreed\":true,\"auto_created\":true,\"name\":\"Jane Doe\","
+            "\"grant_sha256\":\"0123456789abcdef\"}}";
+        char out[8192];
+        char flat[8192];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+            size_t n = contrib_at("fleet.contrib.agree", contrib_required,
+                                  widths[i], false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "auto: export ZCL_CONTRIB_ACCEPT_APACHE_2_0=1") != NULL);
+            ASSERT(strstr(out, "Nothing was written yet.\n") != NULL);
+            n = contrib_at("fleet.contrib.status", contrib_pending_doc,
+                           widths[i], false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "auto: export ZCL_CONTRIB_ACCEPT_APACHE_2_0=1") != NULL);
+            ASSERT(strstr(flat, contrib_accept) != NULL);
+            n = contrib_at("fleet.contrib.agree", auto_agreed, widths[i],
+                           false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Mode: auto-created via ZCL_CONTRIB_ACCEPT_APACHE_2_0") != NULL);
+            if (widths[i] == 80)
+                ASSERT(strstr(out, "Mode:     auto-created via ZCL_CONTRIB_ACCEPT_APACHE_2_0\n") != NULL);
+            n = contrib_at("fleet.contrib.agree", contrib_agreed, widths[i],
+                           false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            ASSERT(strstr(out, "Mode:") == NULL);
+        }
+        PASS();
+    }
     TEST("fleet.contrib.agree consent and agreed screens at 40 and 80") {
         char out[8192];
         char flat[8192];
