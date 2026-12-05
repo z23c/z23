@@ -10,7 +10,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +35,8 @@ static const char *const k_fmd_candidates[] = {
 
 enum { FMD_CC_MAX = 32, FMD_CC_BUF = 1024, FMD_MAX_MASKED = 64,
        FMD_NAME = 32, FMD_PATH = 1024, FMD_HITS = 512,
-       FMD_OFF_CAP = 64, FMD_LINE_MAX = 1 << 20 };
+       FMD_OFF_CAP = 64, FMD_LINE_MAX = 1 << 20, FMD_WORKERS = 8,
+       FMD_PROBE_WORKERS = 12 };
 
 /* $CC in this tree is routinely a COMMAND LINE ("<path>/zcc cc"); it is
  * word-split on whitespace, exactly like the script's `read -r -a`. */
@@ -54,8 +54,6 @@ struct fmd_meas {
     struct fmd_cc cc;
     char masked[FMD_MAX_MASKED][FMD_NAME];
     int nmasked;
-    regex_t re_inc, re_def;
-    int re_ok;
 };
 
 /* One tracked file under scan. */
@@ -65,25 +63,39 @@ struct fmd_scan1 {
     struct cstrip st;
     int hit[FMD_MAX_MASKED];
     char hits[FMD_HITS];
-    int any, inc_seen, guarded;
+    int any, inc_seen, guarded, overlong, kind, error;
 };
 
 struct fmd_off { char path[FMD_PATH]; char hits[FMD_HITS]; };
+struct fmd_scan_error { size_t index; int kind, error; };
+enum { FMD_ERR_OPEN, FMD_ERR_READ, FMD_ERR_HANDLER, FMD_ERR_OVERLONG };
 
 struct fmd_run_ctx {
     const struct fmd_meas *m;
     const char *root;
     struct fmd_off offs[FMD_OFF_CAP];
+    struct fmd_scan_error *errors;
+    size_t nerrors, errors_cap;
     size_t n;
     int err;
     int examined;
+    int off_overflow;
     int narrow;
 };
 
-/* No heap anywhere in this gate: the measurement lives in one static
- * instance (the tool is single-threaded and measures once per process). */
 static struct fmd_meas g_fmd_meas;
 static struct fmd_meas g_fmd_synthetic;
+static char (*g_fmd_paths)[FMD_PATH];
+static size_t g_fmd_npaths, g_fmd_paths_cap;
+
+struct fmd_summary {
+    struct fmd_off offs[FMD_OFF_CAP];
+    size_t n, nerrors;
+    int err;
+    int examined;
+    int off_overflow;
+};
+
 int fmd_selftest_measured(const char *root, struct fmd_meas *m);
 
 /* ---------------------------------------------------------------- helpers */
@@ -144,12 +156,38 @@ static int fmd_write_file(const char *path, const char *text)
     return fclose(f) == 0 ? 0 : -1;
 }
 
-/* Runs the compiler (fork + execvp, no shell) with all output discarded.
- * Returns 0 compiled, 1 compile failed, -1 internal (fork/exec) error. */
-static int fmd_compile(const char *src, const char *obj, const char *opt,
-                       const struct fmd_cc *cc)
+/* Runs the compiler (fork + execvp, no shell), optionally capturing output. */
+static int fmd_exec(char *const av[], const char *capture)
 {
-    char *av[FMD_CC_MAX + 10];
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        int dn = open(capture ? capture : "/dev/null",
+                      O_WRONLY | (capture ? O_CREAT | O_TRUNC : 0), 0600);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            close(dn);
+        }
+        int zi = open("/dev/null", O_RDONLY);
+        if (zi >= 0)
+            dup2(zi, STDIN_FILENO);
+        (void)setenv("LC_ALL", "C", 1);
+        execvp(av[0], av);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == 126 || WEXITSTATUS(st) == 127)
+        return -1;
+    return WEXITSTATUS(st) == 0 ? 0 : 1;
+}
+
+static int fmd_cc_argv(const struct fmd_cc *cc, char *av[], const char *opt)
+{
     int n = 0;
     for (int i = 0; i < cc->argc; i++)
         av[n++] = cc->argv[i];
@@ -157,33 +195,20 @@ static int fmd_compile(const char *src, const char *obj, const char *opt,
     av[n++] = (char *)"-D_POSIX_C_SOURCE=200809L";
     av[n++] = (char *)"-D_FORTIFY_SOURCE=2";
     av[n++] = (char *)opt;
+    return n;
+}
+
+static int fmd_compile(const char *src, const char *obj, const char *opt,
+                       const struct fmd_cc *cc, const char *capture)
+{
+    char *av[FMD_CC_MAX + 10];
+    int n = fmd_cc_argv(cc, av, opt);
     av[n++] = (char *)"-c";
     av[n++] = (char *)src;
     av[n++] = (char *)"-o";
     av[n++] = (char *)obj;
     av[n] = NULL;
-    pid_t pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) {
-            dup2(dn, STDOUT_FILENO);
-            dup2(dn, STDERR_FILENO);
-        }
-        int zi = open("/dev/null", O_RDONLY);
-        if (zi >= 0)
-            dup2(zi, STDIN_FILENO);
-        execvp(av[0], av);
-        _exit(127);
-    }
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0)
-        if (errno != EINTR)
-            return -1; /* unobserved: an error, never a clean compile */
-    if (!WIFEXITED(st) || WEXITSTATUS(st) == 126 || WEXITSTATUS(st) == 127)
-        return -1;
-    return WEXITSTATUS(st) == 0 ? 0 : 1;
+    return fmd_exec(av, capture);
 }
 
 /* True when code contains `name` as a whole word followed by optional
@@ -209,8 +234,8 @@ static int fmd_name_called(const char *code, const char *name)
 
 /* ------------------------------------------------------------ measurement */
 
-/* Compiles the control probe; on failure prints the script's refuse message
- * and returns nonzero. */
+#define FMD_NCAND (sizeof k_fmd_candidates / sizeof k_fmd_candidates[0])
+
 static int fmd_ctl_probe(const char *work, struct fmd_meas *m)
 {
     char ctl[FMD_PATH], obj[FMD_PATH];
@@ -220,7 +245,7 @@ static int fmd_ctl_probe(const char *work, struct fmd_meas *m)
     if (fmd_write_file(ctl,
             "#include <stdlib.h>\nint main(void){return 0;}\n") != 0)
         return 2;
-    if (fmd_compile(ctl, obj, "-O0", &m->cc) != 0) {
+    if (fmd_compile(ctl, obj, "-O0", &m->cc, NULL) != 0) {
         fprintf(stderr,
                 "%s: FAIL — the control probe does not compile with\n"
                 "  CC=\"%s\" -std=c23 -D_POSIX_C_SOURCE=200809L "
@@ -232,60 +257,209 @@ static int fmd_ctl_probe(const char *work, struct fmd_meas *m)
     return 0;
 }
 
-/* Measures one candidate. Returns 0 measured (masked flag in *masked),
- * 2 internal error. */
-static int fmd_probe_one(const char *work, const char *fn,
-                         const struct fmd_cc *cc, int *masked)
+static int fmd_probe_opt(const char *work, const char *fn, const char *opt,
+                         const char *leaf, const struct fmd_cc *cc)
 {
-    *masked = 0;
-    char src[FMD_PATH], pobj[FMD_PATH], text[640];
-    if (ovf(snprintf(src, sizeof src, "%s/probe.c", work), sizeof src) ||
-        ovf(snprintf(pobj, sizeof pobj, "%s/probe.o", work), sizeof pobj) ||
+    char src[FMD_PATH], obj[FMD_PATH], text[640];
+    if (ovf(snprintf(src, sizeof src, "%s/%s", work, leaf), sizeof src) ||
+        ovf(snprintf(obj, sizeof obj, "%s/probe.o", work), sizeof obj) ||
         ovf(snprintf(text, sizeof text,
                      "#include <stdlib.h>\n#include <stdio.h>\n"
                      "#include <string.h>\n#include <unistd.h>\n"
                      "#include <wchar.h>\n"
                      "void *zcl_probe_sink;\n"
                      "void zcl_probe(void) { zcl_probe_sink = "
-                     "(void *)&%s; }\n", fn),
-            sizeof text))
-        return 2;
-    if (fmd_write_file(src, text) != 0)
-        return 2;
-    int rc0 = fmd_compile(src, pobj, "-O0", cc);
-    int rc2 = fmd_compile(src, pobj, "-O2", cc);
+                     "(void *)&%s; }\n", fn), sizeof text) ||
+        fmd_write_file(src, text) != 0)
+        return -1;
+    return fmd_compile(src, obj, opt, cc, NULL);
+}
+
+static int fmd_probe_one(const char *work, const char *fn,
+                         const struct fmd_cc *cc, int *masked)
+{
+    *masked = 0;
+    int rc0 = fmd_probe_opt(work, fn, "-O0", "probe.c", cc);
+    int rc2 = fmd_probe_opt(work, fn, "-O2", "probe.c", cc);
     if (rc0 < 0 || rc2 < 0) {
-        fprintf(stderr, "%s: compiler invocation failed while probing %s (O0=%d O2=%d)\n",
-                k_fmd_gate, fn, rc0, rc2);
+        fprintf(stderr, "%s: compiler invocation failed while probing %s "
+                "(O0=%d O2=%d)\n", k_fmd_gate, fn, rc0, rc2);
         return 2;
     }
     *masked = (rc0 != 0 && rc2 == 0);
     return 0;
 }
 
-static int fmd_meas_regexes(struct fmd_meas *m)
+static int fmd_add_masked(struct fmd_meas *m, size_t i)
 {
-    int e1 = regcomp(&m->re_inc,
-                     "^[[:space:]]*#[[:space:]]*include", REG_EXTENDED);
-    int e2 = regcomp(&m->re_def,
-                     "^[[:space:]]*#[[:space:]]*define[[:space:]]+"
-                     "(_DEFAULT_SOURCE|_GNU_SOURCE|_XOPEN_SOURCE|_BSD_SOURCE)",
-                     REG_EXTENDED);
-    if (e1 || e2) {
-        if (e1 == 0)
-            regfree(&m->re_inc);
-        if (e2 == 0)
-            regfree(&m->re_def);
+    if (m->nmasked >= FMD_MAX_MASKED)
         return 2;
-    }
-    m->re_ok = 1;
+    snprintf(m->masked[m->nmasked++], FMD_NAME, "%s", k_fmd_candidates[i]);
     return 0;
 }
 
-struct fmd_meas *fmd_meas_static(void)
+#if !defined(_WIN32)
+struct fmd_probe_result {
+    size_t index;
+    int masked, rc;
+};
+
+struct fmd_probe_outcome {
+    int masked, rc;
+};
+
+static int fmd_probe_write(int fd, const struct fmd_probe_result *out)
 {
-    return &g_fmd_meas;
+    const unsigned char *p = (const unsigned char *)out;
+    size_t left = sizeof *out;
+    while (left) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 1;
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
 }
+
+static int fmd_probe_read(int fd, struct fmd_probe_result *out)
+{
+    unsigned char *p = (unsigned char *)out;
+    size_t left = sizeof *out;
+    while (left) {
+        ssize_t n = read(fd, p, left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 1;
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+static void fmd_probe_worker(const char *dir, int worker, int workers, int fd,
+                             const struct fmd_meas *m)
+{
+    int failed = 0;
+    for (size_t i = (size_t)worker + 1; i < FMD_NCAND; i += (size_t)workers) {
+        struct fmd_probe_result out = { .index = i };
+        out.rc = fmd_probe_one(dir, k_fmd_candidates[i], &m->cc, &out.masked);
+        failed |= fmd_probe_write(fd, &out);
+    }
+    close(fd);
+    _exit(failed);
+}
+
+static int fmd_probe_pipe(int pfd[2])
+{
+    if (pipe(pfd) != 0)
+        return 1;
+    if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 1;
+    }
+    return 0;
+}
+
+static int fmd_probe_spawn(const char *work, const struct fmd_meas *m,
+                           int worker, int workers,
+                           int pipes[FMD_PROBE_WORKERS][2], pid_t *pids)
+{
+    char dir[FMD_PATH];
+    if (ovf(snprintf(dir, sizeof dir, "%s/p%d", work, worker), sizeof dir) ||
+        mkdir(dir, 0700) != 0 || fmd_probe_pipe(pipes[worker]))
+        return 1;
+    pids[worker] = fork();
+    if (pids[worker] < 0) {
+        close(pipes[worker][0]);
+        close(pipes[worker][1]);
+        return 1;
+    }
+    if (pids[worker] == 0) {
+        for (int j = 0; j < worker; j++) {
+            close(pipes[j][0]);
+            close(pipes[j][1]);
+        }
+        close(pipes[worker][0]);
+        fmd_probe_worker(dir, worker, workers, pipes[worker][1], m);
+    }
+    close(pipes[worker][1]);
+    pipes[worker][1] = -1;
+    return 0;
+}
+
+static int fmd_probe_reap(int fd, pid_t pid, int worker, int workers,
+                          struct fmd_probe_outcome outcomes[FMD_NCAND])
+{
+    int failed = 0;
+    for (size_t i = (size_t)worker + 1; i < FMD_NCAND; i += (size_t)workers) {
+        struct fmd_probe_result out;
+        if (fmd_probe_read(fd, &out) || out.index != i)
+            failed = 1;
+        else
+            outcomes[i] = (struct fmd_probe_outcome){out.masked, out.rc};
+    }
+    close(fd);
+    int st = 0;
+    pid_t got;
+    do { got = waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+    if (got < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        failed = 1;
+    return failed;
+}
+
+static int fmd_measure_parallel(const char *work, struct fmd_meas *m)
+{
+    int workers = FMD_PROBE_WORKERS;
+    int pipes[FMD_PROBE_WORKERS][2] = { { -1, -1 } };
+    pid_t pids[FMD_PROBE_WORKERS] = { 0 };
+    struct fmd_probe_outcome outcomes[FMD_NCAND] = { { 0, 2 } };
+    int spawned = 0, failed = 0;
+    for (int i = 0; i < workers; i++) {
+        if (fmd_probe_spawn(work, m, i, workers, pipes, pids)) {
+            failed = 1;
+            break;
+        }
+        spawned++;
+    }
+    for (int i = 0; i < spawned; i++)
+        failed |= fmd_probe_reap(pipes[i][0], pids[i], i, workers, outcomes);
+    for (size_t i = 1; i < FMD_NCAND && !failed; i++) {
+        if (outcomes[i].rc)
+            return 2;
+        if (outcomes[i].masked && fmd_add_masked(m, i))
+            return 2;
+    }
+    return failed ? 2 : 0;
+}
+#else
+static int fmd_measure_sequential(const char *work, struct fmd_meas *m)
+{
+    for (size_t i = 1; i < FMD_NCAND; i++) {
+        int masked = 0;
+        if (fmd_probe_one(work, k_fmd_candidates[i], &m->cc, &masked) ||
+            (masked && fmd_add_masked(m, i)))
+            return 2;
+    }
+    return 0;
+}
+#endif
+
+static int fmd_measure_rest(const char *work, struct fmd_meas *m)
+{
+#if !defined(_WIN32)
+    return fmd_measure_parallel(work, m);
+#else
+    return fmd_measure_sequential(work, m);
+#endif
+}
+
+struct fmd_meas *fmd_meas_static(void) { return &g_fmd_meas; }
 
 int fmd_meas_create(const char *work, struct fmd_meas *m)
 {
@@ -293,30 +467,14 @@ int fmd_meas_create(const char *work, struct fmd_meas *m)
     fmd_cc_init(&m->cc);
     if (fmd_ctl_probe(work, m))
         return 2;
-    for (size_t i = 0; i < sizeof k_fmd_candidates /
-                            sizeof k_fmd_candidates[0]; i++) {
-        int masked = 0;
-        if (fmd_probe_one(work, k_fmd_candidates[i], &m->cc, &masked))
-            return 2;
-        if (masked) {
-            if (m->nmasked >= FMD_MAX_MASKED) {
-                fprintf(stderr, "%s: masked set exceeds %d\n", k_fmd_gate,
-                        FMD_MAX_MASKED);
-                return 2;
-            }
-            snprintf(m->masked[m->nmasked], FMD_NAME, "%s",
-                     k_fmd_candidates[i]);
-            m->nmasked++;
-        }
-    }
-    if (fmd_ctl_probe(work, m)) return 2;
-    return fmd_meas_regexes(m);
+    int masked = 0;
+    if (fmd_probe_one(work, k_fmd_candidates[0], &m->cc, &masked) ||
+        (masked && fmd_add_masked(m, 0)) || fmd_measure_rest(work, m))
+        return 2;
+    return fmd_ctl_probe(work, m);
 }
 
-void fmd_meas_release(struct fmd_meas *m)
-{
-    if (m->re_ok) { regfree(&m->re_inc); regfree(&m->re_def); m->re_ok = 0; }
-}
+void fmd_meas_release(struct fmd_meas *m) { (void)m; }
 
 /* Darwin and other non-glibc hosts can truthfully measure an empty set; the
  * lexical scanner still needs a discriminating name to test against. */
@@ -326,7 +484,7 @@ struct fmd_meas *fmd_meas_synthetic(void)
     memset(m, 0, sizeof *m);
     m->nmasked = 1;
     snprintf(m->masked[0], FMD_NAME, "%s", "zcl_synthetic_masked_decl");
-    return fmd_meas_regexes(m) == 0 ? m : NULL;
+    return m;
 }
 
 int fmd_meas_nmasked(const struct fmd_meas *m) { return m->nmasked; }
@@ -354,6 +512,38 @@ void fmd_meas_masked_str(const struct fmd_meas *m, char *out, size_t cap)
 
 /* -------------------------------------------------------------- scanning */
 
+static const char *fmd_skip_space(const char *p)
+{
+    while (isspace((unsigned char)*p))
+        p++;
+    return p;
+}
+
+static const char *fmd_directive(const char *raw, const char *keyword)
+{
+    const char *p = fmd_skip_space(raw);
+    if (*p++ != '#')
+        return NULL;
+    p = fmd_skip_space(p);
+    size_t n = strlen(keyword);
+    return strncmp(p, keyword, n) == 0 ? p + n : NULL;
+}
+
+static int fmd_guarded_define(const char *raw)
+{
+    static const char *const names[] = {
+        "_DEFAULT_SOURCE", "_GNU_SOURCE", "_XOPEN_SOURCE", "_BSD_SOURCE"
+    };
+    const char *p = fmd_directive(raw, "define");
+    if (!p || !isspace((unsigned char)*p))
+        return 0;
+    p = fmd_skip_space(p);
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strncmp(p, names[i], strlen(names[i])) == 0)
+            return 1;
+    return 0;
+}
+
 static int fmd_scan_cb(void *vp, const char *line, size_t len)
 {
     struct fmd_scan1 *s = vp;
@@ -365,8 +555,7 @@ static int fmd_scan_cb(void *vp, const char *line, size_t len)
      * (the longest tracked line is far shorter) and still fails closed. */
     static char raw[FMD_LINE_MAX], code[FMD_LINE_MAX];
     if (n >= sizeof raw) {
-        fprintf(stderr, "%s: %s has a line over %zu bytes\n", k_fmd_gate,
-                s->path, sizeof raw);
+        s->overlong = 1;
         return 2;
     }
     memcpy(raw, line, n);
@@ -386,35 +575,70 @@ static int fmd_scan_cb(void *vp, const char *line, size_t len)
             }
         }
     }
-    if (!s->inc_seen && !s->guarded &&
-        regexec(&m->re_def, raw, 0, NULL, 0) == 0)
+    if (!s->inc_seen && !s->guarded && fmd_guarded_define(raw))
         s->guarded = 1;
-    if (regexec(&m->re_inc, raw, 0, NULL, 0) == 0)
+    if (fmd_directive(raw, "include"))
         s->inc_seen = 1;
     return 0;
 }
 
-/* Scans one file. Returns 0 clean, 1 offender (hits filled), 2 error. */
-int fmd_scan_file(const char *path, const struct fmd_meas *m, char *hits,
-                  size_t cap)
+static int fmd_each_line(const char *path, struct fmd_scan1 *s)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        s->kind = FMD_ERR_OPEN;
+        s->error = errno;
+        return 2;
+    }
+    char *buf = NULL;
+    size_t cap = 0;
+    int rc = 0;
+    ssize_t n;
+    while (rc == 0 && (n = getline(&buf, &cap, f)) >= 0) {
+        int cb = fmd_scan_cb(s, buf, (size_t)n);
+        if (cb == 1)
+            break;
+        if (cb != 0) {
+            s->kind = s->overlong ? FMD_ERR_OVERLONG : FMD_ERR_HANDLER;
+            s->error = errno;
+            rc = 2;
+        }
+    }
+    if (rc == 0 && ferror(f)) {
+        s->kind = FMD_ERR_READ;
+        s->error = errno;
+        rc = 2;
+    }
+    free(buf);
+    fclose(f);
+    return rc;
+}
+
+/* Scans one file. Returns 0 clean, 1 offender, or 2 + error kind. */
+static int fmd_scan_file_detail(const char *path, const struct fmd_meas *m,
+                                char *hits, size_t cap, int *error)
 {
     static struct fmd_scan1 s;
     memset(&s, 0, sizeof s);
     s.m = m;
     s.path = path;
-    int rc = lc_each_line(path, fmd_scan_cb, &s, 1);
-    int out = 2;
-    if (rc != 0) {
-        fprintf(stderr, "%s: cannot read %s — refusing to report it clean\n",
-                k_fmd_gate, path);
-    } else if (s.any && !s.guarded) {
+    if (fmd_each_line(path, &s) != 0) {
+        if (error)
+            *error = s.error;
+        return 2 + s.kind;
+    }
+    if (s.any && !s.guarded) {
         if (hits)
             snprintf(hits, cap, "%s", s.hits);
-        out = 1;
-    } else {
-        out = 0;
+        return 1;
     }
-    return out;
+    return 0;
+}
+
+int fmd_scan_file(const char *path, const struct fmd_meas *m, char *hits,
+                  size_t cap)
+{
+    return fmd_scan_file_detail(path, m, hits, cap, NULL);
 }
 
 /* -------------------------------------------------------------- the gate */
@@ -423,8 +647,7 @@ static int fmd_off_add(struct fmd_run_ctx *c, const char *path,
                        const char *hits)
 {
     if (c->n >= FMD_OFF_CAP) {
-        fprintf(stderr, "%s: offenders exceed %d\n", k_fmd_gate,
-                FMD_OFF_CAP);
+        c->off_overflow = 1;
         return -1;
     }
     snprintf(c->offs[c->n].path, FMD_PATH, "%s", path);
@@ -433,15 +656,32 @@ static int fmd_off_add(struct fmd_run_ctx *c, const char *path,
     return 0;
 }
 
-static int fmd_scan_one(struct fmd_run_ctx *c, const char *path)
+static int fmd_error_add(struct fmd_run_ctx *c, size_t index, int kind, int error)
 {
-    size_t l = strlen(path);
-    char full[FMD_PATH];
+    if (c->nerrors == c->errors_cap) {
+        size_t nc = c->errors_cap ? c->errors_cap * 2 : 16;
+        if (nc < c->errors_cap || nc > (size_t)-1 / sizeof *c->errors) {
+            c->err = 1;
+            return 1;
+        }
+        struct fmd_scan_error *p = realloc(c->errors, nc * sizeof *p); // raw-alloc-ok:lint-runtime
+        if (!p) {
+            c->err = 1;
+            return 1;
+        }
+        c->errors = p;
+        c->errors_cap = nc;
+    }
+    c->errors[c->nerrors++] = (struct fmd_scan_error){index, kind, error};
+    return 0;
+}
+
+static int fmd_scan_one(struct fmd_run_ctx *c, size_t index)
+{
+    const char *path = g_fmd_paths[index];
+    char full[FMD_PATH], hits[FMD_HITS];
     struct stat sb;
-    char hits[FMD_HITS];
     int rc;
-    if (l < 3 || strcmp(path + l - 2, ".c") != 0)
-        return 0;
     if (strcmp(c->root, ".") == 0)
         rc = snprintf(full, sizeof full, "%s", path);
     else
@@ -451,12 +691,13 @@ static int fmd_scan_one(struct fmd_run_ctx *c, const char *path)
         return 1;
     }
     if (stat(full, &sb) != 0 || !S_ISREG(sb.st_mode))
-        return 0; /* the script's `[ -f "$f" ] || continue` */
+        return 0;
     c->examined++;
-    rc = fmd_scan_file(full, c->m, hits, sizeof hits);
-    if (rc == 2) {
+    int error = 0;
+    rc = fmd_scan_file_detail(full, c->m, hits, sizeof hits, &error);
+    if (rc >= 2) {
         c->err = 1;
-        return 1;
+        return fmd_error_add(c, index, rc - 2, error);
     }
     if (rc == 1 && fmd_off_add(c, path, hits) != 0) {
         c->err = 1;
@@ -465,21 +706,269 @@ static int fmd_scan_one(struct fmd_run_ctx *c, const char *path)
     return 0;
 }
 
+static int fmd_paths_grow(void)
+{
+    size_t nc = g_fmd_paths_cap ? g_fmd_paths_cap * 2 : 1024;
+    if (nc < g_fmd_paths_cap || nc > (size_t)-1 / sizeof *g_fmd_paths)
+        return 1;
+    char (*p)[FMD_PATH] = realloc(g_fmd_paths, nc * sizeof *p); // raw-alloc-ok:lint-runtime
+    if (!p)
+        return 1;
+    g_fmd_paths = p;
+    g_fmd_paths_cap = nc;
+    return 0;
+}
+
+static int fmd_collect_path(struct fmd_run_ctx *c, const char *path)
+{
+    size_t n = strlen(path);
+    if (n < 3 || strcmp(path + n - 2, ".c") != 0)
+        return 0;
+    if (n >= FMD_PATH ||
+        (g_fmd_npaths == g_fmd_paths_cap && fmd_paths_grow())) {
+        c->err = 1;
+        return 1;
+    }
+    memcpy(g_fmd_paths[g_fmd_npaths++], path, n + 1);
+    return 0;
+}
+
+static void fmd_paths_free(void)
+{
+    free(g_fmd_paths);
+    g_fmd_paths = NULL;
+    g_fmd_npaths = g_fmd_paths_cap = 0;
+}
+
 static int fmd_index_cb(const char *path, int stage, void *vp)
 {
     (void)stage;
-    return fmd_scan_one(vp, path);
+    return fmd_collect_path(vp, path);
 }
+
+static int fmd_print_error(const struct fmd_run_ctx *c,
+                           const struct fmd_scan_error *e)
+{
+    const char *path = g_fmd_paths[e->index];
+    char full[FMD_PATH];
+    int n = strcmp(c->root, ".") == 0 ?
+        snprintf(full, sizeof full, "%s", path) :
+        snprintf(full, sizeof full, "%s/%s", c->root, path);
+    if (ovf(n, sizeof full))
+        return 1;
+    if (e->kind == FMD_ERR_OPEN)
+        fprintf(stderr, "z23-lint: cannot open %s: %s\n", full,
+                strerror(e->error));
+    else if (e->kind == FMD_ERR_READ)
+        fprintf(stderr, "z23-lint: read failed: %s: %s\n", full,
+                strerror(e->error));
+    else {
+        if (e->kind == FMD_ERR_OVERLONG)
+            fprintf(stderr, "%s: %s has a line over %d bytes\n", k_fmd_gate,
+                    full, FMD_LINE_MAX);
+        fprintf(stderr, "z23-lint: line handler failed reading %s\n", full);
+    }
+    fprintf(stderr, "%s: cannot read %s — refusing to report it clean\n",
+            k_fmd_gate, full);
+    return 0;
+}
+
+#if !defined(_WIN32)
+static int fmd_write_all(int fd, const void *vp, size_t left)
+{
+    const unsigned char *p = vp;
+    while (left) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 1;
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+static int fmd_read_all(int fd, void *vp, size_t left)
+{
+    unsigned char *p = vp;
+    while (left) {
+        ssize_t n = read(fd, p, left);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 1;
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+static int fmd_summary_write(int fd, const struct fmd_run_ctx *c)
+{
+    struct fmd_summary out = { .n = c->n, .nerrors = c->nerrors,
+                               .err = c->err, .examined = c->examined,
+                               .off_overflow = c->off_overflow };
+    memcpy(out.offs, c->offs, sizeof out.offs);
+    if (fmd_write_all(fd, &out, sizeof out))
+        return 1;
+    return fmd_write_all(fd, c->errors, c->nerrors * sizeof *c->errors);
+}
+
+static int fmd_summary_read(int fd, struct fmd_summary *out)
+{
+    if (fmd_read_all(fd, out, sizeof *out))
+        return 1;
+    return out->n > FMD_OFF_CAP || out->nerrors > g_fmd_npaths;
+}
+
+static void fmd_scan_worker(struct fmd_run_ctx *c, size_t begin, size_t end,
+                            int fd)
+{
+    c->n = 0;
+    c->err = 0;
+    c->examined = 0;
+    c->off_overflow = 0;
+    c->errors = NULL;
+    c->nerrors = c->errors_cap = 0;
+    for (size_t i = begin; i < end; i++)
+        (void)fmd_scan_one(c, i);
+    _exit(fmd_summary_write(fd, c));
+}
+
+static int fmd_merge_summary(struct fmd_run_ctx *c, const struct fmd_summary *s)
+{
+    c->examined += s->examined;
+    c->err |= s->err;
+    c->off_overflow |= s->off_overflow;
+    for (size_t i = 0; i < s->n; i++)
+        if (fmd_off_add(c, s->offs[i].path, s->offs[i].hits) != 0)
+            c->err = 1;
+    return 0;
+}
+
+static int fmd_spawn(struct fmd_run_ctx *c, int i, int workers,
+                     int pipes[FMD_WORKERS][2], pid_t *pids)
+{
+    if (pipe(pipes[i]) != 0)
+        return 1;
+    pids[i] = fork();
+    if (pids[i] < 0) {
+        close(pipes[i][0]); close(pipes[i][1]);
+        return 1;
+    }
+    if (pids[i] == 0) {
+        for (int j = 0; j < i; j++) {
+            close(pipes[j][0]); close(pipes[j][1]);
+        }
+        close(pipes[i][0]);
+        fmd_scan_worker(c, g_fmd_npaths * (size_t)i / (size_t)workers,
+                        g_fmd_npaths * (size_t)(i + 1) / (size_t)workers,
+                        pipes[i][1]);
+    }
+    close(pipes[i][1]);
+    pipes[i][1] = -1;
+    return 0;
+}
+
+static int fmd_emit_errors(const struct fmd_run_ctx *c, int fd,
+                           const struct fmd_summary *s, size_t begin, size_t end)
+{
+    size_t previous = (size_t)-1;
+    for (size_t i = 0; i < s->nerrors; i++) {
+        struct fmd_scan_error e;
+        if (fmd_read_all(fd, &e, sizeof e))
+            return 1;
+        if (e.index < begin || e.index >= end ||
+            (previous != (size_t)-1 && e.index <= previous))
+            return 1;
+        previous = e.index;
+        if (fmd_print_error(c, &e))
+            return 1;
+    }
+    return 0;
+}
+
+static int fmd_reap(struct fmd_run_ctx *c, int fd, pid_t pid,
+                    size_t begin, size_t end)
+{
+    struct fmd_summary s;
+    int failed = fmd_summary_read(fd, &s);
+    if (!failed)
+        failed = fmd_emit_errors(c, fd, &s, begin, end);
+    if (!failed)
+        fmd_merge_summary(c, &s);
+    close(fd);
+    int st = 0;
+    pid_t got;
+    do { got = waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+    if (got < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        failed = 1;
+    return failed;
+}
+
+static int fmd_scan_parallel(struct fmd_run_ctx *c)
+{
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    int workers = cpus > 1 ? (int)cpus : 1;
+    if (workers > FMD_WORKERS)
+        workers = FMD_WORKERS;
+    if ((size_t)workers > g_fmd_npaths)
+        workers = (int)g_fmd_npaths;
+    int pipes[FMD_WORKERS][2] = { { -1, -1 } };
+    pid_t pids[FMD_WORKERS] = { 0 };
+    int spawned = 0, failed = 0;
+    for (int i = 0; i < workers; i++) {
+        if (fmd_spawn(c, i, workers, pipes, pids)) {
+            failed = 1;
+            break;
+        }
+        spawned++;
+    }
+    for (int i = 0; i < spawned; i++)
+        failed |= fmd_reap(c, pipes[i][0], pids[i],
+                           g_fmd_npaths * (size_t)i / (size_t)workers,
+                           g_fmd_npaths * (size_t)(i + 1) / (size_t)workers);
+    if (c->off_overflow)
+        fprintf(stderr, "%s: offenders exceed %d\n", k_fmd_gate, FMD_OFF_CAP);
+    return failed || c->err ? 2 : 0;
+}
+#else
+static int fmd_scan_parallel(struct fmd_run_ctx *c)
+{
+    int rc = 0;
+    size_t emitted = 0;
+    for (size_t i = 0; i < g_fmd_npaths && !rc; i++) {
+        (void)fmd_scan_one(c, i);
+        while (emitted < c->nerrors) {
+            if (fmd_print_error(c, &c->errors[emitted])) {
+                rc = 2;
+                break;
+            }
+            emitted++;
+        }
+    }
+    if (c->off_overflow)
+        fprintf(stderr, "%s: offenders exceed %d\n", k_fmd_gate, FMD_OFF_CAP);
+    free(c->errors);
+    c->errors = NULL;
+    c->nerrors = c->errors_cap = 0;
+    return rc || c->err ? 2 : 0;
+}
+#endif
 
 static int fmd_scan_set(struct fmd_run_ctx *c, const struct lint_changed *ch)
 {
-    for (int i = 0; i < ch->n; i++) {
-        if (fmd_scan_one(c, ch->path[i]) != 0) {
-            fprintf(stderr, "%s: index scan failed\n", k_fmd_gate);
-            return 2;
+    int rc = 0;
+    for (int i = 0; i < ch->n; i++)
+        if (fmd_collect_path(c, ch->path[i]) != 0) {
+            rc = 2;
+            break;
         }
-    }
-    return 0;
+    if (!rc)
+        rc = fmd_scan_parallel(c);
+    fmd_paths_free();
+    return rc;
 }
 
 static int fmd_report_count(const struct fmd_run_ctx *c)
@@ -522,7 +1011,9 @@ static int fmd_scan_index(struct fmd_run_ctx *c)
 {
     char bad[8] = {0};
     int grc = lint_git_index_foreach(fmd_index_cb, c, bad);
-    if (c->err || grc) {
+    int rc = c->err || grc ? 2 : fmd_scan_parallel(c);
+    fmd_paths_free();
+    if (rc) {
         fprintf(stderr, "%s: index scan failed\n", k_fmd_gate);
         return 2;
     }
@@ -558,9 +1049,11 @@ static int fmd_scan_measured(const char *root, struct fmd_meas *m,
         rc = fmd_scan_set(&c, ch);
     else
         rc = fmd_scan_index(&c);
-    if (rc)
-        return rc;
-    return fmd_scan_body(&c, mset, m->cc.shown);
+    if (!rc)
+        rc = fmd_scan_body(&c, mset, m->cc.shown);
+    free(c.errors);
+    c.errors = NULL;
+    return rc;
 }
 
 int check_fortify_masked_decls_run(int argc, char **argv)
