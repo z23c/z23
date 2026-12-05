@@ -656,6 +656,28 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_restore_dir(const char *store,
     return stats;
 }
 
+/* Domain-separated digest of the four canonical build-identity roots. The
+ * struct is exactly those four fixed-width fields, so its bytes are the
+ * canonical field serialization. */
+bool zcl_dev_rootless_warm_build_system_id(
+    const struct zcl_dev_proof_build_identity_v1 *build, uint8_t out[32])
+{
+#if !defined(_WIN32)
+    static const uint8_t domain[] = "zcl.warm_tu_build_system_id.v1";
+    if (!build || !out) return false;
+    static_assert(sizeof(*build) == 128);
+    struct sha3_256_ctx hash;
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, domain, sizeof(domain));
+    sha3_256_write(&hash, (const uint8_t *)build, sizeof(*build));
+    sha3_256_finalize(&hash, out);
+    return true;
+#else
+    (void)build; (void)out;
+    return false;
+#endif
+}
+
 bool zcl_dev_rootless_warm_seed(const struct zcl_dev_rootless_warm_epoch *epoch,
     const char *const *objects, size_t count, struct zcl_dev_warm_tree_stats *stats,
     char *why, size_t cap)
@@ -696,6 +718,26 @@ bool zcl_dev_rootless_warm_harvest(const struct zcl_dev_rootless_warm_epoch *epo
     (void)epoch; (void)accepted; (void)stats;
     return result(why, cap, "rootless_cache_unsupported_win32");
 #endif
+}
+
+struct zcl_dev_warm_tu_stats zcl_dev_rootless_warm_seed_tu(const char *store,
+    const char *worktree, const char *epoch_rel, const char *compiler,
+    const struct zcl_dev_proof_build_identity_v1 *build,
+    const struct zcl_dev_proof_rootless_policy *candidate_policy)
+{
+    struct zcl_dev_warm_tu_stats stats = {0};
+    uint8_t build_system_id[32];
+    if (!zcl_dev_rootless_warm_build_system_id(build, build_system_id))
+        return stats;
+    const struct zcl_dev_warm_tu_producer producer = {
+        store, worktree, epoch_rel, compiler, build_system_id, candidate_policy,
+    };
+    const struct zcl_dev_warm_tu_stats produced =
+        zcl_dev_warm_tu_seed_produced(&producer);
+    /* A missing, malformed or unsafe producer ledger is a no-op, never an
+     * error: only verified restore or miss outcomes are reported. */
+    if (produced.hits || produced.misses) stats = produced;
+    return stats;
 }
 #if !defined(_WIN32)
 static const char *const epoch_prefix[] = {
@@ -759,6 +801,64 @@ static bool warm_epoch_apply(const char *original, const char *generation,
     return harvest ? zcl_dev_rootless_warm_harvest(&epoch, true, stats, why, cap) :
         warm_seed_rsp(original, relative, &epoch, stats, why, cap);
 }
+
+/* The proof plan exports CC as an optional wrapper command followed by the
+ * real driver path. The producer ledger is keyed by the canonical absolute
+ * driver spelling, so that is the pin this bridge uses. */
+static bool warm_pinned_compiler(char compiler[PATH_MAX])
+{
+    const char *cc = getenv("CC");
+    if (cc) {
+        const char *driver = strrchr(cc, ' ');
+        if (driver) cc = driver + 1;
+    }
+    return cc && cc[0] == '/' && realpath(cc, compiler) != NULL;
+}
+
+/* Per-TU warm seed for one bundle pass, attempted only when the tree-level
+ * seed left misses or was unavailable after the build identity was
+ * captured. Every failure mode inside is a no-op that leaves Make in
+ * charge of the compile; a TU miss never fails the build. */
+static struct zcl_dev_warm_tu_stats warm_bundle_seed_tu(
+    const struct zcl_dev_rootless_warm_proof *cache, const char *generation,
+    bool identity, bool ok, bool found, const struct zcl_dev_warm_tree_stats *stats)
+{
+    struct zcl_dev_warm_tu_stats tu = {0};
+    char compiler[PATH_MAX];
+    const char *store = warm_store();
+    if (!identity || (ok && found && !stats->missed)) return tu;
+    if (!warm_pinned_compiler(compiler)) return tu;
+    const struct zcl_dev_proof_rootless_policy policy = {
+        .scratch_rw_dir = generation,
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        if (!cache->epochs[i][0]) continue;
+        char relative[128];
+        (void)snprintf(relative, sizeof(relative), "%s/%s", epoch_prefix[i],
+                       cache->epochs[i]);
+        const struct zcl_dev_warm_tu_stats one = zcl_dev_rootless_warm_seed_tu(
+            store, generation, relative, compiler, &cache->build, &policy);
+        tu.hits += one.hits;
+        tu.misses += one.misses;
+    }
+    return tu;
+}
+
+static void warm_bundle_note(const char *phases, bool harvest, bool ok, bool found,
+    const struct zcl_dev_warm_tree_stats *stats, const char *why,
+    const struct zcl_dev_warm_tu_stats *tu)
+{
+    char note[180];
+    if (ok && found)
+        (void)snprintf(note, sizeof(note), harvest ? "harvested=%zu skipped=%zu" : "restored=%zu missed=%zu",
+                       harvest ? stats->harvested : stats->restored, harvest ? stats->skipped : stats->missed);
+    else (void)snprintf(note, sizeof(note), "%s=%s", harvest ? "unavailable" : "tamper_refused",
+                        why[0] ? why : "warm_epoch_unavailable");
+    if (tu->hits)
+        (void)snprintf(note + strlen(note), sizeof(note) - strlen(note),
+                       " tu_restored=%zu tu_missed=%zu", tu->hits, tu->misses);
+    (void)zcl_dev_proof_phase_note(phases, harvest ? "rootless_warm_harvest" : "rootless_warm_seed", note);
+}
 #endif
 void zcl_dev_rootless_warm_bundle(struct zcl_dev_rootless_warm_proof *cache,
     const char *original, const char *generation, const struct dev_source_record *source,
@@ -766,11 +866,13 @@ void zcl_dev_rootless_warm_bundle(struct zcl_dev_rootless_warm_proof *cache,
 {
 #if !defined(_WIN32)
     if (!warm_store()) return;
-    char why[128] = {0}, note[180];
-    bool ok = true;
+    char why[128] = {0};
+    bool ok = true, identity = true;
     if (!harvest) {
         warm_plan(cache, original);
-        ok = zcl_dev_proof_build_identity_v1_capture(original, &cache->build, why, sizeof(why));
+        identity = zcl_dev_proof_build_identity_v1_capture(original, &cache->build,
+                                                           why, sizeof(why));
+        ok = identity;
     }
     struct zcl_dev_warm_tree_stats stats = {0};
     bool found = false;
@@ -785,12 +887,10 @@ void zcl_dev_rootless_warm_bundle(struct zcl_dev_rootless_warm_proof *cache,
         stats.restored += one.restored;
         stats.missed += one.missed;
     }
-    if (ok && found)
-        (void)snprintf(note, sizeof(note), harvest ? "harvested=%zu skipped=%zu" : "restored=%zu missed=%zu",
-                       harvest ? stats.harvested : stats.restored, harvest ? stats.skipped : stats.missed);
-    else (void)snprintf(note, sizeof(note), "%s=%s", harvest ? "unavailable" : "tamper_refused",
-                        why[0] ? why : "warm_epoch_unavailable");
-    (void)zcl_dev_proof_phase_note(phases, harvest ? "rootless_warm_harvest" : "rootless_warm_seed", note);
+    struct zcl_dev_warm_tu_stats tu = {0};
+    if (!harvest)
+        tu = warm_bundle_seed_tu(cache, generation, identity, ok, found, &stats);
+    warm_bundle_note(phases, harvest, ok, found, &stats, why, &tu);
 #else
     (void)cache; (void)original; (void)generation; (void)source; (void)phases; (void)harvest;
 #endif

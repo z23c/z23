@@ -154,6 +154,31 @@ _test_next:;
     return (int)failures;
 }
 
+static int test_warm_tu_build_system_id(void)
+{
+    unsigned failures = 0;
+    struct zcl_dev_proof_build_identity_v1 build = {
+        .compiler = {3}, .flags = {4}, .environment = {5}, .build_graph = {6}};
+    struct zcl_dev_proof_build_identity_v1 copy = build;
+    uint8_t first[32], again[32], changed[32];
+    TEST("per-TU warm build-system id is deterministic and binds compiler and flags") {
+        ASSERT(zcl_dev_rootless_warm_build_system_id(&build, first));
+        ASSERT(zcl_dev_rootless_warm_build_system_id(&copy, again));
+        ASSERT(memcmp(first, again, sizeof(first)) == 0);
+        copy.compiler[0] ^= 1u;
+        ASSERT(zcl_dev_rootless_warm_build_system_id(&copy, changed));
+        ASSERT(memcmp(first, changed, sizeof(first)) != 0);
+        copy = build;
+        copy.flags[0] ^= 1u;
+        ASSERT(zcl_dev_rootless_warm_build_system_id(&copy, changed));
+        ASSERT(memcmp(first, changed, sizeof(first)) != 0);
+        ASSERT(!zcl_dev_rootless_warm_build_system_id(NULL, changed));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
 struct tu_fixture {
     struct zcl_compile_observation *observation;
     struct zcl_action_root_result compiled;
@@ -1560,6 +1585,96 @@ _test_next:
     return (int)failures;
 }
 
+static int test_warm_tu_seed_bridge(const char *root, const char *compiler)
+{
+    unsigned failures = 0;
+    static const struct zcl_dev_warm_tu_epoch_unit second = {
+        "epoch", "second.o", "second.d", "second.c",
+    };
+    static const char second_source[] =
+        "#include <stdcountof.h>\n#include \"unit.h\"\n"
+        "int second(void) { return (int)countof((int[2]){0}) - VALUE; }\n";
+    char store[PATH_MAX], empty[PATH_MAX], ledger[PATH_MAX];
+    char b_second_object[PATH_MAX], b_second_dep[PATH_MAX];
+    struct generation a, b, second_recipe;
+    struct zcl_dev_proof_build_identity_v1 identity = {
+        .compiler = {3}, .flags = {4}, .environment = {5}, .build_graph = {6}};
+    struct zcl_dev_proof_build_identity_v1 other = identity;
+    uint8_t system_id[32];
+    struct zcl_dev_proof_rootless_policy policy = {0};
+    snprintf(store, sizeof(store), "%s/bridge-store", root);
+    snprintf(empty, sizeof(empty), "%s/bridge-empty", root);
+    TEST("rootless warm TU seed bridge replays a produced ledger and is a no-op without one") {
+        ASSERT(zcl_dev_rootless_warm_build_system_id(&identity, system_id));
+        ASSERT(mkdir(store, 0700) == 0 && mkdir(empty, 0700) == 0);
+        ASSERT(generation_make(&a, root, "bridge-A", compiler));
+        ASSERT(generation_make(&b, root, "bridge-B", compiler));
+        ASSERT(write_text(a.root, "second.c", second_source));
+        ASSERT(write_text(b.root, "second.c", second_source));
+        snprintf(b_second_object, sizeof(b_second_object), "%s/epoch/second.o", b.root);
+        snprintf(b_second_dep, sizeof(b_second_dep), "%s/epoch/second.d", b.root);
+        second_recipe = a;
+        snprintf(second_recipe.object, sizeof(second_recipe.object), "%s/epoch/second.o", a.root);
+        snprintf(second_recipe.dep, sizeof(second_recipe.dep), "%s/epoch/second.d", a.root);
+        const char *argv[16] = {compiler, "-std=c23", "-g", a.map,
+            "-gno-record-gcc-switches", "-MD", "-MP", "-MF", "epoch/second.d",
+            "-c", "second.c", "-o", "epoch/second.o", "-frandom-seed=second.c",
+            "-MT", "epoch/second.o"};
+        memcpy(second_recipe.argv, argv, sizeof(argv));
+
+        policy.scratch_rw_dir = a.root;
+        const struct zcl_dev_warm_tu_producer producer = {
+            store, a.root, "epoch", compiler, system_id, &policy,
+        };
+        const struct zcl_dev_warm_tu_recipe recipes[2] = {
+            {unit, a.argv, 16}, {second, second_recipe.argv, 16},
+        };
+        ASSERT(zcl_dev_warm_tu_produce(&producer, recipes, 2));
+        ASSERT(trusted_ledger_path(store, ledger));
+
+        policy.scratch_rw_dir = b.root;
+        struct zcl_dev_warm_tu_stats stats = zcl_dev_rootless_warm_seed_tu(
+            store, b.root, "epoch", compiler, &identity, &policy);
+        ASSERT_EQ(stats.hits, 2u);
+        ASSERT_EQ(stats.misses, 0u);
+        ASSERT_EQ(stats.refused, 0u);
+        ASSERT(files_match(a.object, b.object) && files_match(a.dep, b.dep));
+        ASSERT(files_match(second_recipe.object, b_second_object));
+        ASSERT(files_match(second_recipe.dep, b_second_dep));
+
+        /* One modified source: that TU misses, the unchanged TU restores. */
+        ASSERT(unlink(b.object) == 0 && unlink(b.dep) == 0);
+        ASSERT(unlink(b_second_object) == 0 && unlink(b_second_dep) == 0);
+        ASSERT(write_text(b.root, "second.c", "int second(void) { return 7; }\n"));
+        stats = zcl_dev_rootless_warm_seed_tu(store, b.root, "epoch", compiler,
+                                              &identity, &policy);
+        ASSERT_EQ(stats.hits, 1u);
+        ASSERT_EQ(stats.misses, 1u);
+        ASSERT_EQ(stats.refused, 0u);
+        ASSERT(files_match(a.object, b.object));
+        ASSERT(access(b_second_object, F_OK) != 0 && access(b_second_dep, F_OK) != 0);
+
+        /* No ledger, a different build identity, or a tampered ledger: a
+         * zeroed no-op that never restores anything. */
+        ASSERT(unlink(b.object) == 0 && unlink(b.dep) == 0);
+        stats = zcl_dev_rootless_warm_seed_tu(empty, b.root, "epoch", compiler,
+                                              &identity, &policy);
+        ASSERT(!stats.hits && !stats.misses && !stats.refused);
+        other.flags[0] ^= 1u;
+        stats = zcl_dev_rootless_warm_seed_tu(store, b.root, "epoch", compiler,
+                                              &other, &policy);
+        ASSERT(!stats.hits && !stats.misses && !stats.refused);
+        ASSERT(chmod(ledger, 0644) == 0);
+        stats = zcl_dev_rootless_warm_seed_tu(store, b.root, "epoch", compiler,
+                                              &identity, &policy);
+        ASSERT(!stats.hits && !stats.misses && !stats.refused);
+        ASSERT(access(b.object, F_OK) != 0 && access(b.dep, F_OK) != 0);
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
 static int test_warm_tu_zcc(void)
 {
     char compiler[PATH_MAX], zcc[PATH_MAX], root[PATH_MAX - 150];
@@ -1581,6 +1696,7 @@ static int test_warm_tu_zcc(void)
     if (setenv("XDG_STATE_HOME", root, 1) == 0) {
         failures = exercise(root, compiler, zcc);
         failures += test_trusted_producer(root, compiler);
+        failures += test_warm_tu_seed_bridge(root, compiler);
         int rc = had_state ? setenv("XDG_STATE_HOME", saved, 1) : unsetenv("XDG_STATE_HOME");
         failures += rc != 0;
     }
@@ -1629,6 +1745,7 @@ int test_dev_proof_rootless_cache(void)
     }
 #if defined(__linux__)
     failures += test_warm(root);
+    failures += test_warm_tu_build_system_id();
     failures += test_warm_tu(root);
     failures += test_indexed_warm_tu(root);
     failures += test_warm_tu_epoch(root);

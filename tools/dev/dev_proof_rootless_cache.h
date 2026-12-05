@@ -52,6 +52,26 @@ bool zcl_dev_rootless_warm_seed(const struct zcl_dev_rootless_warm_epoch *epoch,
 bool zcl_dev_rootless_warm_harvest(const struct zcl_dev_rootless_warm_epoch *epoch,
     bool accepted, struct zcl_dev_warm_tree_stats *stats, char *why, size_t cap);
 
+struct zcl_dev_proof_rootless_policy;
+
+/* Deterministic 32-byte per-TU warm identifier over the canonical roots of
+ * a captured build identity (compiler, flags, environment, build graph).
+ * The same identity yields the same value at any checkout path; a NULL
+ * argument or an unsupported platform leaves the caller's buffer alone. */
+bool zcl_dev_rootless_warm_build_system_id(
+    const struct zcl_dev_proof_build_identity_v1 *build, uint8_t out[32]);
+
+/* Driver-side per-TU warm seed bridge for one epoch. Derives the identifier
+ * above and replays the private producer ledger recorded for `epoch_rel` in
+ * `worktree` under the pinned canonical `compiler`. Fail-closed: a missing,
+ * malformed or unsafe producer ledger returns zeroed stats without touching
+ * any output, and a trusted ledger restores every unchanged object and
+ * depfile. A TU miss is never an error: Make owns the compile fallback. */
+struct zcl_dev_warm_tu_stats zcl_dev_rootless_warm_seed_tu(const char *store,
+    const char *worktree, const char *epoch_rel, const char *compiler,
+    const struct zcl_dev_proof_build_identity_v1 *build,
+    const struct zcl_dev_proof_rootless_policy *candidate_policy);
+
 struct dev_source_record;
 struct zcl_dev_rootless_warm_proof {
     struct zcl_dev_proof_build_identity_v1 build;
