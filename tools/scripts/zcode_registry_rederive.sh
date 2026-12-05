@@ -454,19 +454,18 @@ MAX_ROUNDS=$(((PKG_COUNT + ${#PACKAGE_MANIFESTS[@]}) * 2 + 2))
 
 rebuild() {
     local args=("$BIN")
+    local output
     if [ "$CHECK_ONLY" = 1 ]; then
         # Make still refreshes the checker and its compiled-in .def rows.
         # This direct-source helper uses no source record, node epochs or Tor.
         args=('BUILD_SOURCE_RECORD=$(ZCL_ZERO_SHA256) 1 $(ZCL_ZERO_SHA256)'
             ZCL_USE_CCACHE=0 ZCL_TOR_LINK_REQUESTED= "$BIN")
     fi
-    if ! make -j"$(nproc 2>/dev/null || echo 4)" "${args[@]}" >/tmp/zcode_rederive_build.$$ 2>&1; then
+    if ! output=$(make -j"$(nproc 2>/dev/null || echo 4)" "${args[@]}" 2>&1); then
         echo "FAIL: could not rebuild $BIN -- registry state NOT verified." >&2
-        tail -20 /tmp/zcode_rederive_build.$$ >&2
-        rm -f /tmp/zcode_rederive_build.$$
+        tail -20 <<< "$output" >&2
         exit 2
     fi
-    rm -f /tmp/zcode_rederive_build.$$
 }
 
 # Field N (1-based) of a package's stored row: content release recipe lock

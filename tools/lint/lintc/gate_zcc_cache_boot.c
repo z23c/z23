@@ -125,10 +125,11 @@ static int boot_probe(const char *a, const char *b, int want_ok, const char *msg
 static int boot_edit_mutate(const char *root)
 {
     const char *zc_c = zcf("%s/tools/zcc.c", root);
+    const char *edited = zcf("%s/tools/zcc.c.fixture", root);
     return zc_copy(zc_c, zcw("bootstrap-source-original"), 1) ||
-           zc_sed_first(zc_c, zcw("bootstrap-source"), "usage: zcc <compiler>",
+           zc_sed_first(zc_c, edited, "usage: zcc <compiler>",
                         "usage: zcc-fixture <compiler>") ||
-           rename(zcw("bootstrap-source"), zc_c) != 0;
+           rename(edited, zc_c) != 0;
 }
 
 static int boot_edit_check_mutated(const char *edit_bin, const char *hash)

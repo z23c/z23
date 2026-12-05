@@ -143,7 +143,7 @@ static int object_integrity(void)
         truncate(art, 1) != 0 || object_repair("truncated", env, clean, "bin-integrity"))
         return 1;
     /* A cache leaf replaced by a link is invalid even if the target matches. */
-    const char *saved = zcw("integrity-original.bin");
+    const char *saved = zcf("%s.original", art);
     if (rename(art, saved) != 0 || symlink(saved, art) != 0 ||
         object_repair("symlinked", env, clean, "bin-unavailable"))
         return 1;

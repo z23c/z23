@@ -1426,10 +1426,10 @@ int check_flag_registry_selftest(void)
     char cwd[4096];
     if (!getcwd(cwd, sizeof cwd))
         return die("z23-lint: getcwd failed\n", "");
-    char tmpl[] = "/tmp/z23-lint-flagreg-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char root[4096];
+    int rc = lint_mkdtemp(root, sizeof root, "flagreg");
+    if (rc != 0)
+        return rc;
     FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
@@ -1457,7 +1457,7 @@ int check_flag_registry_selftest(void)
     if (chdir(cwd) != 0)
         return die("z23-lint: cannot scan %s\n", cwd);
     /* The scratch dir must actually go away: a leftover means cleanup
-     * missed a fixture and /tmp accumulates z23-lint-flagreg-* dirs. */
+     * missed a fixture. */
     if (rmdir(root) != 0) {
         fprintf(stderr, "z23-lint: flagreg selftest left %s behind: %s\n",
                 root, strerror(errno));

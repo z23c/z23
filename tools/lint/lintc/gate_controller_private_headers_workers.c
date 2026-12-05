@@ -355,12 +355,10 @@ static int cphw_ext_probe(const char *sig, char *sink, size_t cap,
 {
     unsigned char buf[CPHW_IDXCAP];
     size_t n = cphw_idx_build(buf, sig);
-    char path[64];
-    /* A freshly synced tree has no test-tmp/ until a test run makes it. */
-    int mrc = csr_mkdirs("test-tmp");
-    if (mrc != 0)
-        return mrc;
-    memcpy(path, "test-tmp/cph_idxext_XXXXXX", 27);
+    char path[4096];
+    int path_rc = cphw_path(path, sizeof path, "cph_idxext_XXXXXX");
+    if (path_rc != 0)
+        return path_rc;
     int fd = mkstemp(path);
     if (fd < 0)
         return die("z23-lint: mktemp failed\n", "");
@@ -455,10 +453,10 @@ int check_controller_private_headers_selftest(void)
         rc = cphw_phase3();
     if (rc == 0)
         rc = cphw_narrowed();
-    if (g_cphw_tmp[0])
-        (void)rap_rm_rf(g_cphw_tmp);
     if (rc == 0)
         rc = cphw_phase4();
+    if (g_cphw_tmp[0])
+        (void)rap_rm_rf(g_cphw_tmp);
     if (rc == 0)
         rc = cphs_collect_selftest();
     if (rc == 0)
