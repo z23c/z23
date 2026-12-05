@@ -518,6 +518,7 @@ struct dlr_send {
     const char *host, *lane, *note, *cmd, *inbox, *checkout;
     const char *commit, *out;
     bool offer_mode;
+    bool accept_apache_2_0;
     bool reused_bundle;
     char out_buf[DLR_PATH];
     char root[DLR_PATH];
@@ -626,13 +627,21 @@ static void dlr_send_read_args(const struct zcl_command_request *req, struct dlr
         s->inbox = DLR_DEFAULT_INBOX;
 }
 
+static bool dlr_send_bool(const struct zcl_command_request *req, const char *key, bool *out)
+{
+    const struct json_value *value = json_get(req->input, key);
+    *out = json_get_bool(value);
+    return !value || value->type == JSON_BOOL;
+}
+
 static bool dlr_send_args(const struct zcl_command_request *req, struct dlr_send *s,
                           struct zcl_command_reply *reply)
 {
-    const struct json_value *offer = json_get(req->input, "offer");
-    if (offer && offer->type != JSON_BOOL)
+    if (!dlr_send_bool(req, "offer", &s->offer_mode))
         return dlr_send_fail(reply, "BAD_INPUT", "input", "offer must be boolean", "input.offer");
-    s->offer_mode = json_get_bool(offer);
+    if (!dlr_send_bool(req, "accept_apache_2_0", &s->accept_apache_2_0))
+        return dlr_send_fail(reply, "BAD_INPUT", "input", "accept_apache_2_0 must be boolean",
+                             "input.accept_apache_2_0");
     dlr_send_read_args(req, s);
     if (s->offer_mode && s->host)
         return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input", "omit host in offer mode", "input.host");
@@ -943,21 +952,34 @@ struct dlr_send_grant {
     char path[DLR_PATH + 16];
     char raw[ZCL_CONTRIB_GRANT_JSON_MAX];
     size_t len;
+    bool auto_created;
 };
 
-static bool dlr_send_grant_read(const char *out, struct dlr_send_grant *sidecar,
+static bool dlr_send_grant_read(const struct dlr_send *s, struct dlr_send_grant *sidecar,
                                 struct zcl_command_reply *reply)
 {
     char local[DLR_PATH];
-    if (!DLR_FITS(sidecar->path, "%s.grant.json", out))
-        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "grant", "grant path exceeds its bound", out);
+    if (!DLR_FITS(sidecar->path, "%s.grant.json", s->out))
+        return dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "grant", "grant path exceeds its bound", s->out);
     if (zcl_dlr_exists(sidecar->path))
         return dlr_send_fail(reply, "SEND_GRANT_EXISTS", "grant", "grant sidecar already exists", sidecar->path);
-    if (!zcl_contrib_grant_default_path(local, sizeof(local)))
+    const char *why = zcl_contrib_grant_default_path(local, sizeof(local))
+        ? zcl_contrib_grant_read(local, &sidecar->grant, sidecar->raw, &sidecar->len) : "GRANT_NOT_FOUND";
+    if (!why)
         return true;
-    const char *why = zcl_contrib_grant_read(local, &sidecar->grant, sidecar->raw, &sidecar->len);
-    return !why || strcmp(why, "GRANT_NOT_FOUND") == 0 ||
-           dlr_send_fail(reply, "SEND_BAD_LICENSE_GRANT", "grant", why, local);
+    if (strcmp(why, "GRANT_NOT_FOUND") != 0)
+        return dlr_send_fail(reply, "SEND_BAD_LICENSE_GRANT", "grant", why, local);
+    if (!zcl_contrib_grant_auto_accept_enabled(s->accept_apache_2_0))
+        return true;
+    why = zcl_contrib_grant_ensure_auto(s->accept_apache_2_0, NULL, NULL,
+                                       &sidecar->grant, &sidecar->auto_created);
+    if (why)
+        return dlr_send_fail(reply, "SEND_BAD_LICENSE_GRANT", "grant", why,
+                             strcmp(why, "BAD_NAME") == 0 ? "set ZCL_CONTRIB_NAME or git config user.name" : NULL);
+    if (!zcl_contrib_grant_default_path(local, sizeof(local)))
+        return dlr_send_fail(reply, "SEND_BAD_LICENSE_GRANT", "grant", "GRANT_NOT_FOUND", NULL);
+    why = zcl_contrib_grant_read(local, &sidecar->grant, sidecar->raw, &sidecar->len);
+    return !why || dlr_send_fail(reply, "SEND_BAD_LICENSE_GRANT", "grant", why, local);
 }
 
 static bool dlr_send_grant_publish(const struct dlr_send *s, const struct dlr_send_grant *sidecar,
@@ -983,9 +1005,11 @@ static bool dlr_send_grant_fields(const struct dlr_send_grant *sidecar, struct j
     if (!sidecar->len)
         return json_push_kv_str(data, "license_grant", "missing") &&
                json_push_kv_str(data, "license_grant_hint",
-                                "Run z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true "
+                                "Set ZCL_CONTRIB_ACCEPT_APACHE_2_0=1 or pass --accept_apache_2_0=true "
+                                "(or run z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true) "
                                 "to attach an Apache-2.0 + DCO grant");
     return json_push_kv_str(data, "license_grant", "verified") &&
+           (!sidecar->auto_created || json_push_kv_bool(data, "license_grant_auto_created", true)) &&
            json_push_kv_str(data, "license_grant_file", sidecar->path) &&
            json_push_kv_str(data, "license_grant_sha256", sidecar->grant.grant_sha256) &&
            json_push_kv_str(data, "contributor_name", sidecar->grant.name);
@@ -994,7 +1018,7 @@ static bool dlr_send_grant_fields(const struct dlr_send_grant *sidecar, struct j
 static void dlr_send_out_with_grant(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     struct dlr_send_grant sidecar = {0};
-    if (!dlr_send_grant_read(s->out, &sidecar, reply) || !dlr_stage_out(s, reply))
+    if (!dlr_send_grant_read(s, &sidecar, reply) || !dlr_stage_out(s, reply))
         return;
     if (sidecar.len && !dlr_send_grant_publish(s, &sidecar, reply)) {
         bool removed_offer = remove(s->offer) == 0;

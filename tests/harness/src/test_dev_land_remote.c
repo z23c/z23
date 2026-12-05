@@ -1351,8 +1351,13 @@ static const char *const dlt_grant_state_keys[] = {
 #endif
 };
 
+static const char *const dlt_grant_env_keys[] = {
+    "ZCL_CONTRIB_ACCEPT_APACHE_2_0", "ZCL_CONTRIB_NAME", "ZCL_CONTRIB_EMAIL",
+};
+
 struct dlt_grant_state {
     struct fixture_env saved[sizeof(dlt_grant_state_keys) / sizeof(dlt_grant_state_keys[0])];
+    struct fixture_env grant_env[sizeof(dlt_grant_env_keys) / sizeof(dlt_grant_env_keys[0])];
     bool rig_started;
 };
 
@@ -1360,6 +1365,9 @@ static bool dlt_grant_rig(struct dlt_rig *r, const char *tag, struct dlt_grant_s
 {
     for (size_t i = 0; i < sizeof(state->saved) / sizeof(state->saved[0]); ++i)
         if (!fixture_env_save(&state->saved[i], dlt_grant_state_keys[i]))
+            return false;
+    for (size_t i = 0; i < sizeof(state->grant_env) / sizeof(state->grant_env[0]); ++i)
+        if (!fixture_env_save(&state->grant_env[i], dlt_grant_env_keys[i]) || unsetenv(dlt_grant_env_keys[i]) != 0)
             return false;
     state->rig_started = true;
     if (!dlt_rig(r, tag))
@@ -1379,6 +1387,11 @@ static int dlt_grant_done(const struct dlt_rig *r, struct dlt_grant_state *state
     for (size_t i = 0; i < sizeof(state->saved) / sizeof(state->saved[0]); ++i)
         if (!fixture_env_restore(&state->saved[i])) {
             printf("restoring %s FAILED\n", dlt_grant_state_keys[i]);
+            ++failures;
+        }
+    for (size_t i = 0; i < sizeof(state->grant_env) / sizeof(state->grant_env[0]); ++i)
+        if (!fixture_env_restore(&state->grant_env[i])) {
+            printf("restoring %s FAILED\n", dlt_grant_env_keys[i]);
             ++failures;
         }
     return failures;
@@ -1409,7 +1422,8 @@ static int dlt_offer_cases(void)
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "missing");
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_hint")),
-                      "Run z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true "
+                      "Set ZCL_CONTRIB_ACCEPT_APACHE_2_0=1 or pass --accept_apache_2_0=true "
+                      "(or run z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true) "
                       "to attach an Apache-2.0 + DCO grant");
         ASSERT(strcmp(json_get_str(json_get(&c.reply.data, "offer")), o) == 0);
         (void)snprintf(bsha, sizeof(bsha), "%s",
@@ -1591,6 +1605,63 @@ static bool dlt_grant_check_at(const struct dlt_rig *r, const char *bundle,
         strcmp(c.reply.error.message, "GRANT_BAD_SIGNATURE") == 0;
     dlt_end(&c);
     return matches;
+}
+
+static void dlt_send_auto_grant(struct dlt_call *c, const struct dlt_rig *r,
+                                const char *bundle, bool explicit_flag)
+{
+    dlt_begin(c, "dev.land.send");
+    (void)json_push_kv_str(&c->input, "lane", "mac");
+    (void)json_push_kv_str(&c->input, "bundle_out", bundle);
+    if (explicit_flag)
+        (void)json_push_kv_bool(&c->input, "accept_apache_2_0", true);
+    dlt_cd(r->sender);
+    zcl_native_handle_dev_land_remote(&c->request, &c->reply);
+}
+
+static int dlt_auto_grant_case(bool explicit_flag)
+{
+    struct dlt_rig r;
+    struct dlt_grant_state state = {0};
+    struct dlt_call c = {0};
+    struct zcl_contrib_grant grant;
+    char bundle[900], retry[900], offer[920], sidecar[920], local[DLR_PATH];
+    int failures = 0;
+    TEST(explicit_flag ? "land.send auto-creates a grant with explicit acceptance and verifies offline" :
+                         "land.send auto-creates a grant with environment acceptance and verifies offline") {
+        ASSERT(dlt_grant_rig(&r, "auto-grant", &state));
+        ASSERT(dlt_commit(r.sender, "grant.txt", "grant\n"));
+        ASSERT(setenv("ZCL_CONTRIB_NAME", "Grant Fixture", 1) == 0);
+        if (!explicit_flag)
+            ASSERT(setenv("ZCL_CONTRIB_ACCEPT_APACHE_2_0", "1", 1) == 0);
+        (void)snprintf(bundle, sizeof(bundle), "%s/auto.bundle", r.base);
+        (void)snprintf(retry, sizeof(retry), "%s/reuse.bundle", r.base);
+        (void)snprintf(offer, sizeof(offer), "%s.offer.json", bundle);
+        (void)snprintf(sidecar, sizeof(sidecar), "%s.grant.json", bundle);
+        dlt_send_auto_grant(&c, &r, bundle, explicit_flag);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "verified");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_file")), sidecar);
+        ASSERT(json_get_bool(json_get(&c.reply.data, "license_grant_auto_created")));
+        ASSERT(zcl_contrib_grant_default_path(local, sizeof(local)) && dlt_grant_under_state(&r, local));
+        ASSERT(!zcl_contrib_grant_read(local, &grant, NULL, NULL));
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_sha256")), grant.grant_sha256);
+        ASSERT_STR_EQ(grant.name, "Grant Fixture");
+        dlt_end(&c);
+
+        ASSERT(unsetenv("ZCL_CONTRIB_ACCEPT_APACHE_2_0") == 0);
+        dlt_send_auto_grant(&c, &r, retry, false);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant")), "verified");
+        ASSERT(!json_get_bool(json_get(&c.reply.data, "license_grant_auto_created")));
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "license_grant_sha256")), grant.grant_sha256);
+        ASSERT(unlink(local) == 0);
+        ASSERT(dlt_grant_check_at(&r, bundle, offer, true));
+        PASS();
+    }
+_test_next:
+    dlt_end(&c);
+    return failures + dlt_grant_done(&r, &state);
 }
 
 static int dlt_grant_check_cases(const struct dlt_rig *r, const char *bundle, const char *offer,
@@ -2913,7 +2984,8 @@ int test_dev_land_remote(void);
 int test_dev_land_remote(void)
 {
     int failures = dlt_forecast_unknown_case() + dlt_receive_cases() + dlt_send_cases() + dlt_send_offer_cases() + dlt_relay_cases() + dlt_single_cases() +
-                   dlt_stack_offer_case() + dlt_offer_cases() + dlt_grant_cases() + dlt_prereq_cases() +
+                   dlt_stack_offer_case() + dlt_offer_cases() + dlt_grant_cases() +
+                   dlt_auto_grant_case(false) + dlt_auto_grant_case(true) + dlt_prereq_cases() +
                    dlt_receipt_cases() +
                    dlt_reverify_cases() + dlq_remote_cases();
     if (failures == 0)

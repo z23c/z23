@@ -1181,7 +1181,7 @@ static bool cr_leaf_boolean_descriptor(const struct zcl_command_spec *spec,
     static const struct { const char *path; const char *key; } modes[] = {
         { "app.receive", "preview" }, { "app.discover", "yes" },
         { "dev.index.ingest", "mail-history" },
-        { "dev.land.send", "offer" }, { "fleet.contrib.agree", "accept_apache_2_0" },
+        { "dev.land.send", "offer" }, { "dev.land.send", "accept_apache_2_0" }, { "fleet.contrib.agree", "accept_apache_2_0" },
     };
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         if (!strcmp(spec->path, modes[i].path) && !strcmp(key, modes[i].key)) {

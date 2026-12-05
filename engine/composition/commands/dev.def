@@ -2861,37 +2861,29 @@ ZCL_COMMAND_DEV_COMMAND(
 ZCL_COMMAND_DEV_COMMAND(
     "dev.land.send", "dev.land", "",
     "Send unlanded commits to the queue host",
-    "Refuses dirty tracked files (SEND_DIRTY_TREE), fetches origin main, and "
-    "requires HEAD ahead (SEND_NOTHING_AHEAD). Bundles HEAD ^origin/main, "
-    "scps to <host>:<inbox>/<lane>-<sha12>.bundle, then runs <remote_cmd> dev "
-    "land receive via ssh. Defaults: remote_cmd z23-dev; inbox "
-    "~/.cache/development-scratch/z23/land-inbox; lane branch "
-    "name without lane/ (invalid: SEND_BAD_ARGUMENT). Returns "
-    "data.remote; nonzero receive stays SEND_REMOTE_REFUSED with "
-    "error.facts.remote (JSON) or remote_output (raw). Oversize diagnostics "
-    "are omitted with captured-byte/encoded-size facts; captured counts can "
-    "be partial. commit=<ref> sends one object-store commit even on dirty trees; "
-    "origin/main..commit "
-    "must be single (SEND_NOT_SINGLE gives the cherry-pick command); landed "
-    "commits refuse SEND_NOTHING_AHEAD. bundle_out=<absolute> writes without "
-    "ssh/scp/host: data.bundle, bundle_sha256, commit, lane, offer "
-    "(<bundle_out>.offer.json) and READY; existing paths refuse "
-    "SEND_BUNDLE_EXISTS or SEND_OFFER_EXISTS. offer=true runs without ssh/scp "
-    "(refuses host), composes fleet.bundle.offer into a signed kind=offer "
-    "scope=fleet READY post (root/sha256/size/peer), and reuses an identical "
-    "existing bundle+offer on retry after a board-post failure. Fleet "
-    "scope limits READY readers. Eligible package "
-    "swarm peers can fetch a publicly serveable bundle by root. SSH also "
-    "returns data.commit and data.bundle_sha256. host/lane/note/remote_cmd/"
-    "inbox/remote_checkout use [A-Za-z0-9 ._,:/()+=-]; each remote argument "
-    "is single-quoted (SEND_BAD_ARGUMENT). Absolute remote_checkout forwards "
-    "--checkout for installed receivers outside a checkout. precheck=run "
-    "(default) lints before bundle/ssh (PRECHECK_FAILED); precheck=skip adds "
-    "[precheck skipped] to the note; otherwise BAD_INPUT.",
+    "Fetches origin/main and bundles HEAD ^origin/main. Refuses dirty tracked "
+    "files (SEND_DIRTY_TREE) or landed tips (SEND_NOTHING_AHEAD). commit=<ref> "
+    "allows dirty trees but origin/main..commit must be single (SEND_NOT_SINGLE "
+    "suggests cherry-pick). SCPs to <host>:<inbox>/<lane>-<sha12>.bundle and "
+    "runs <remote_cmd> dev land receive via SSH. Defaults: remote_cmd z23-dev, "
+    "inbox ~/.cache/development-scratch/z23/land-inbox, lane branch without lane/. "
+    "Returns data.remote, commit and bundle_sha256. SEND_REMOTE_REFUSED carries "
+    "error.facts.remote (JSON) or remote_output (raw); oversize output is omitted "
+    "with captured-byte/encoded-size facts (counts may be partial). "
+    "bundle_out=<absolute> writes locally and reports bundle, bundle_sha256, "
+    "commit, lane, offer (<bundle_out>.offer.json) and READY. Existing paths "
+    "refuse SEND_BUNDLE_EXISTS or SEND_OFFER_EXISTS. offer=true forbids host and "
+    "posts signed fleet READY (root/sha256/size/peer) via fleet.bundle.offer. "
+    "Retries reuse matching files after board-post failure. Eligible swarm peers "
+    "fetch publicly serveable bundles by root. SSH arguments are single-quoted "
+    "and limited to [A-Za-z0-9 ._,:/()+=-] (SEND_BAD_ARGUMENT). Absolute "
+    "remote_checkout forwards --checkout. precheck=run (default) lints first "
+    "(PRECHECK_FAILED); skip adds [precheck skipped]; other values are BAD_INPUT. "
+    "accept_apache_2_0=true auto-creates a missing grant for bundle_out.",
     65536,
     "land,send,bundle,remote,ssh,offer,swarm",
     "zcl.land_send_input.v1", "zcl.land_send.v1",
-    "host,lane,note,remote_cmd,inbox,remote_checkout,precheck,commit,bundle_out,offer", "",
+    "host,lane,note,remote_cmd,inbox,remote_checkout,precheck,commit,bundle_out,offer,accept_apache_2_0", "",
     "z23-dev dev land send --host=queue-host [--lane=NAME]",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
