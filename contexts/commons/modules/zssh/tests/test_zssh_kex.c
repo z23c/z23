@@ -517,6 +517,11 @@ static void group_h_keys_kat(void)
     /* compute_h refuses incomplete transcript */
     k.q_s_len = 31;
     CHECK(zssh_kex_compute_h(&k) == ZSSH_E_INTERNAL, "short Q_S -> INTERNAL");
+    CHECK(is_zero(k.k, sizeof k.k) && is_zero(k.h, sizeof k.h)
+          && is_zero(k.session_id, sizeof k.session_id)
+          && is_zero(k.host_blob, sizeof k.host_blob)
+          && !k.have_h && !k.have_session_id,
+          "compute_h failure clears K, H, session id and host blob");
     group_end("H and key-derivation known answers");
 }
 
@@ -791,6 +796,47 @@ static void negotiation_parse_errors(void)
           && zssh_kex_alg_name(ZSSH_KEXALG_NONE)[0] == '\0', "alg names");
 }
 
+static void negotiation_malformed_namelists(void)
+{
+    static const char *const bad[] = {
+        ",mlkem768x25519-sha256,kex-strict-c-v00@openssh.com",
+        "mlkem768x25519-sha256,,kex-strict-c-v00@openssh.com",
+        "mlkem768x25519-sha256,kex-strict-c-v00@openssh.com,",
+        "mlkem768x25519-sha256, kex-strict-c-v00@openssh.com",
+        ""
+    };
+    uint8_t ki[ZSSH_KEXINIT_MAX];
+    struct zssh_kexinit_view v;
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        size_t n = craft_ki(ki, sizeof ki, bad[i], "ssh-ed25519",
+                            "chacha20-poly1305@openssh.com", "none", false);
+        memset(&v, 0xAA, sizeof v);
+        CHECK(zssh_kex_parse_kexinit(ki, n, &v) == ZSSH_E_PROTOCOL,
+              "malformed kex name-list %zu -> PROTOCOL", i);
+        CHECK(is_zero(&v, sizeof v), "malformed kex name-list %zu clears view", i);
+    }
+    size_t n = craft_ki(ki, sizeof ki,
+                        "mlkem768x25519-sha256,kex-strict-c-v00@openssh.com",
+                        "ssh-ed25519,", "chacha20-poly1305@openssh.com", "none", false);
+    CHECK(zssh_kex_parse_kexinit(ki, n, &v) == ZSSH_E_PROTOCOL,
+          "trailing comma in host-key list -> PROTOCOL");
+    {
+        char name[66];
+        memset(name, 'a', 65);
+        name[65] = '\0';
+        n = craft_ki(ki, sizeof ki, name, "ssh-ed25519",
+                     "chacha20-poly1305@openssh.com", "none", false);
+        CHECK(zssh_kex_parse_kexinit(ki, n, &v) == ZSSH_E_PROTOCOL,
+              "65-byte algorithm token -> PROTOCOL");
+        name[64] = '\0';
+        n = craft_ki(ki, sizeof ki, name, "ssh-ed25519",
+                     "chacha20-poly1305@openssh.com", "none", false);
+        CHECK(zssh_kex_parse_kexinit(ki, n, &v) == ZSSH_E_NONE,
+              "64-byte algorithm token accepted");
+    }
+}
+
 static void negotiation_msg_wait_states(void)
 {
     /* message order predicate */
@@ -841,6 +887,7 @@ static void group_negotiation(void)
     negotiation_happy_paths(&neg);
     negotiation_refusals(&neg);
     negotiation_parse_errors();
+    negotiation_malformed_namelists();
     negotiation_msg_wait_states();
     negotiation_msg_done();
     negotiation_msg_done_exact();
@@ -942,6 +989,19 @@ static void tamper_wrong_host_key(void)
     }
 }
 
+static void tamper_host_blob_bit(void)
+{
+    (void)tamper_fresh_reply();
+    g_reply[5 + 19 + 7] ^= 0x01;
+    CHECK(do_finish() == ZSSH_E_HOST_KEY_MISMATCH,
+          "single-bit received host-key tamper -> HOST_KEY_MISMATCH");
+    CHECK(is_zero(g_c.k, sizeof g_c.k) && is_zero(g_c.h, sizeof g_c.h)
+          && is_zero(g_c.session_id, sizeof g_c.session_id)
+          && is_zero(g_c.host_blob, sizeof g_c.host_blob)
+          && !g_c.have_h && !g_c.have_session_id && g_c.q_s_len == 0,
+          "host-key rejection clears all exchange secrets and state");
+}
+
 static void tamper_reply_truncation(size_t gl)
 {
     /* truncated REPLY at every length, and trailing byte */
@@ -989,6 +1049,18 @@ static void tamper_q_s_size(void)
     }
 }
 
+static void tamper_server_init_trailing(const uint8_t *keep, size_t kl)
+{
+    struct rng sr;
+    memcpy(g_init, keep, kl); g_init[kl] = 0; g_init_len = kl + 1;
+    rng_init(&sr, 44);
+    CHECK(do_reply(&sr) == ZSSH_E_PROTOCOL && g_reply_len == 0
+          && is_zero(g_s.k, sizeof g_s.k) && is_zero(g_s.h, sizeof g_s.h)
+          && is_zero(g_s.session_id, sizeof g_s.session_id)
+          && !g_s.have_h && !g_s.have_session_id,
+          "trailing INIT byte -> PROTOCOL with exchange state cleared");
+}
+
 static void tamper_server_init(void)
 {
     /* server side: malformed INIT */
@@ -1022,6 +1094,7 @@ static void tamper_server_init(void)
         memcpy(g_init, keep, kl); g_init[0] = 31;
         rng_init(&sr2, 44);
         CHECK(do_reply(&sr2) == ZSSH_E_PROTOCOL, "INIT type 31 -> PROTOCOL");
+        tamper_server_init_trailing(keep, kl);
     }
 }
 
@@ -1059,6 +1132,7 @@ static void group_tamper(void)
     tamper_ciphertext_flip(good_h, gl);
     tamper_other_flips();
     tamper_wrong_host_key();
+    tamper_host_blob_bit();
     tamper_reply_truncation(gl);
     tamper_reply_trailing_byte();
     tamper_q_s_size();
@@ -1071,6 +1145,18 @@ static void group_tamper(void)
 static void group_rng_failure(void)
 {
     group_begin();
+    {
+        struct zssh_kex want;
+        memset(&g_c, 0x5a, sizeof g_c);
+        memset(g_c.k, 0, sizeof g_c.k);
+        g_c.k_len = 0;
+        g_c.role = ZSSH_ROLE_SERVER;
+        want = g_c;
+        zssh_kex_wipe(&want);
+        CHECK(zssh_kex_client_finish(&g_c, g_reply, g_reply_len, HOST_PK) == ZSSH_E_INTERNAL
+              && memcmp(&g_c, &want, sizeof want) == 0,
+              "client_finish early argument error wipes both ephemeral secrets");
+    }
     for (unsigned at = 1; at <= 2; at++) {
         struct rng cr;
         struct zssh_wr w;
@@ -1125,6 +1211,7 @@ static void group_builder_overflow(void)
         e = zssh_kex_client_init(&g_c, rng_fn, &cr, &w);
         CHECK(e == ZSSH_E_TOO_LARGE, "client INIT does not fit -> TOO_LARGE");
         CHECK(w.off == start && !zssh_wr_ok(&w), "client INIT overflow: offset rolled back, writer stays bad");
+        CHECK(g_c.q_c_len == 0, "client INIT overflow retains no public INIT state");
     }
     {
         struct rng cr, sr;

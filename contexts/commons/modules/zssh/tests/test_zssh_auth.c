@@ -312,9 +312,9 @@ static void test_server_controls(void)
     /* fail closed: no configured user means nobody authenticates */
     CHECK_E(run_check(&ok, sid, NULL, PK1), ZSSH_E_AUTH_REFUSED);
     CHECK_E(run_check(&ok, sid, "", PK1), ZSSH_E_AUTH_REFUSED);
-    s = ok; s.user = ""; s.sign_user = "";                            /* empty == empty still refused */
-    CHECK_E(run_check(&s, sid, "", PK1), ZSSH_E_AUTH_REFUSED);
-    CHECK_E(run_check(&s, sid, NULL, PK1), ZSSH_E_AUTH_REFUSED);
+    s = ok; s.user = ""; s.sign_user = "";                            /* empty user is malformed */
+    CHECK_E(run_check(&s, sid, "", PK1), ZSSH_E_PROTOCOL);
+    CHECK_E(run_check(&s, sid, NULL, PK1), ZSSH_E_PROTOCOL);
     s = ok; s.user = "alic"; s.sign_user = "alic";                    /* strict prefix of expected */
     CHECK_E(run_check(&s, sid, "alice", PK1), ZSSH_E_AUTH_REFUSED);
     s = ok; s.user = "alicex"; s.sign_user = "alicex";                /* expected is a prefix of user */
@@ -641,15 +641,15 @@ static void test_sequence(void)
     succ = true;
     CHECK_E(zssh_auth_client_result(okb, w.off, &succ), ZSSH_E_PROTOCOL);
     CHECK(!succ);
-    /* _ex: well-formed PK_OK sets pk_ok only (CONN maps pk_ok to PROTOCOL);
-     * success is never set, whatever alg/blob it names */
+    /* _ex: a well-formed Ed25519 PK_OK sets pk_ok only (CONN maps pk_ok to
+     * PROTOCOL); a mismatched algorithm is malformed, never success. */
     {
         static const uint8_t other_alg[] = { 60, 0,0,0,7,'s','s','h','-','r','s','a',
                                              0,0,0,2,'x','y' };
         succ = true; pkok = false;
         CHECK_E(zssh_auth_client_result_ex(other_alg, sizeof other_alg, &succ, &pkok),
-                ZSSH_E_NONE);
-        CHECK(pkok && !succ);
+                ZSSH_E_PROTOCOL);
+        CHECK(!pkok && !succ);
         succ = true;
         CHECK_E(zssh_auth_client_result(other_alg, sizeof other_alg, &succ), ZSSH_E_PROTOCOL);
         CHECK(!succ);
@@ -673,8 +673,128 @@ static void test_sequence(void)
     puts("auth sequence: probe->PK_OK->signed->SUCCESS, single faults refused, client PK_OK handling");
 }
 
+static bool auth_all_zero(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++)
+        if (b[i] != 0) return false;
+    return true;
+}
+
+static void check_request_parse_error(const uint8_t *buf, size_t n)
+{
+    struct zssh_auth_request rq;
+    memset(&rq, 0xAA, sizeof rq);
+    CHECK_E(zssh_auth_parse_request(buf, n, &rq), ZSSH_E_PROTOCOL);
+    CHECK(auth_all_zero(&rq, sizeof rq));
+}
+
+static void test_malformed_request_fields(void)
+{
+    uint8_t sid[32], buf[512];
+    struct reqspec ok = { "alice", "ssh-connection", "publickey", "ssh-ed25519",
+                          true, PK1, SEED1, PK1, sid, "alice" };
+    struct reqspec s;
+    iota(sid, sizeof sid, 0);
+
+    s = ok; s.user = "";
+    check_request_parse_error(buf, mk_req(buf, sizeof buf, &s));
+    s = ok; s.service = "";
+    check_request_parse_error(buf, mk_req(buf, sizeof buf, &s));
+    s = ok; s.method = "";
+    check_request_parse_error(buf, mk_req(buf, sizeof buf, &s));
+    s = ok; s.alg = "";
+    check_request_parse_error(buf, mk_req(buf, sizeof buf, &s));
+    puts("auth malformed fields: empty user/service/method/algorithm refused");
+}
+
+static void test_malformed_key_and_signature_lengths(void)
+{
+    const size_t key_len_off = 1 + 9 + 18 + 13 + 1 + 15;
+    const size_t sig_len_off = key_len_off + 4 + 51u;
+    uint8_t sid[32], buf[512];
+    struct reqspec ok = { "alice", "ssh-connection", "publickey", "ssh-ed25519",
+                          true, PK1, SEED1, PK1, sid, "alice" };
+    struct zssh_auth_request rq;
+    size_t n;
+
+    iota(sid, sizeof sid, 0);
+    n = mk_req(buf, sizeof buf, &ok);
+    CHECK_E(zssh_auth_parse_request(buf, n, &rq), ZSSH_E_NONE);
+
+    zssh_put_u32(buf + key_len_off, 0);
+    memmove(buf + key_len_off + 4, buf + sig_len_off, n - sig_len_off);
+    check_request_parse_error(buf, n - 51u);
+
+    n = mk_req(buf, sizeof buf, &ok);
+    zssh_put_u32(buf + key_len_off, 50u);
+    memmove(buf + key_len_off + 4 + 50u,
+            buf + sig_len_off, n - sig_len_off);
+    check_request_parse_error(buf, n - 1);
+
+    n = mk_req(buf, sizeof buf, &ok);
+    zssh_put_u32(buf + sig_len_off, 0);
+    check_request_parse_error(buf, sig_len_off + 4);
+
+    n = mk_req(buf, sizeof buf, &ok);
+    zssh_put_u32(buf + sig_len_off, 82u);
+    check_request_parse_error(buf, n - 1);
+
+    n = mk_req(buf, sizeof buf, &ok);
+    buf[sig_len_off + 4 + 10] = 'x';
+    check_request_parse_error(buf, n);
+
+    n = mk_req(buf, sizeof buf, &ok);
+    zssh_put_u32(buf + sig_len_off + 4 + 15, 63u);
+    check_request_parse_error(buf, n);
+    puts("auth malformed fields: zero/short key and signature blobs refused");
+}
+
+static void test_zero_length_service_and_pk_ok(void)
+{
+    static const uint8_t empty_service[] = { 5, 0, 0, 0, 0 };
+    static const uint8_t empty_alg[] = { 60, 0, 0, 0, 0, 0, 0, 0, 2, 'x', 'y' };
+    static const uint8_t empty_key[] = {
+        60, 0, 0, 0, 11, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9',
+        0, 0, 0, 0
+    };
+    struct zssh_namelist svc;
+    bool succ, pk_ok;
+
+    CHECK_E(zssh_auth_parse_service(empty_service, sizeof empty_service,
+                                    ZSSH_MSG_SERVICE_REQUEST, &svc), ZSSH_E_PROTOCOL);
+    CHECK(svc.p == NULL && svc.len == 0);
+
+    succ = true; pk_ok = true;
+    CHECK_E(zssh_auth_client_result_ex(empty_alg, sizeof empty_alg, &succ, &pk_ok),
+            ZSSH_E_PROTOCOL);
+    CHECK(!succ && !pk_ok);
+    succ = true; pk_ok = true;
+    CHECK_E(zssh_auth_client_result_ex(empty_key, sizeof empty_key, &succ, &pk_ok),
+            ZSSH_E_PROTOCOL);
+    CHECK(!succ && !pk_ok);
+    {
+        uint8_t msg[70], blob[51];
+        struct zssh_wr w;
+        zssh_auth_blob_encode(PK1, blob);
+        zssh_wr_init(&w, msg, sizeof msg);
+        zssh_wr_u8(&w, ZSSH_MSG_USERAUTH_PK_OK);
+        zssh_wr_cstr(&w, ZSSH_HOSTKEY_ALG);
+        zssh_wr_string(&w, blob, sizeof blob);
+        msg[1 + 15 + 4 + 10] = 'x';
+        succ = true; pk_ok = true;
+        CHECK_E(zssh_auth_client_result_ex(msg, sizeof msg, &succ, &pk_ok),
+                ZSSH_E_PROTOCOL);
+        CHECK(!succ && !pk_ok);
+    }
+    puts("auth malformed fields: empty service and PK_OK components refused");
+}
+
 int main(void)
 {
+    test_malformed_request_fields();
+    test_malformed_key_and_signature_lengths();
+    test_zero_length_service_and_pk_ok();
     test_sequence();
     test_probe();
     test_rfc8032();

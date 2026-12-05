@@ -89,6 +89,7 @@ void zssh_auth_fingerprint(const uint8_t blob[ZSSH_ED25519_BLOB_LEN],
     sha256_init(&c);
     sha256_write(&c, blob, ZSSH_ED25519_BLOB_LEN);
     sha256_finalize(&c, out);
+    memory_cleanse(&c, sizeof c);
 }
 
 /* ---- sign / verify ------------------------------------------------------ */
@@ -197,8 +198,8 @@ enum zssh_error zssh_auth_parse_service(const uint8_t *payload, size_t len,
     zssh_rd_init(&r, payload, len);
     t = zssh_rd_u8(&r);
     zssh_rd_string(&r, &s.p, &s.len);
-    if (!zssh_rd_done(&r))
-        ZSSH_FAIL(ZSSH_E_PROTOCOL, "service message malformed");
+    if (!zssh_rd_done(&r) || s.len == 0)
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "service message malformed or has an empty service");
     if (t != expect_msg)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "service message type %u, expected %u",
                   (unsigned)t, (unsigned)expect_msg);
@@ -215,12 +216,15 @@ static enum zssh_error signed_data_n(const uint8_t sid[ZSSH_SESSION_ID_LEN],
                                      uint8_t *out, size_t cap, size_t *n)
 {
     struct zssh_wr w;
-    uint8_t blob[ZSSH_ED25519_BLOB_LEN];
+    uint8_t blob[ZSSH_ED25519_BLOB_LEN] = { 0 };
+    enum zssh_error e = ZSSH_E_NONE;
 
     *n = 0;
-    if (user_len > ZSSH_MAX_USER)
-        ZSSH_FAIL(ZSSH_E_TOO_LARGE, "user name %zu > %u", user_len,
-                  (unsigned)ZSSH_MAX_USER);
+    if (user_len > ZSSH_MAX_USER) {
+        ZSSH_LOG("user name %zu > %u", user_len, (unsigned)ZSSH_MAX_USER);
+        e = ZSSH_E_TOO_LARGE;
+        goto out;
+    }
     zssh_auth_blob_encode(pk, blob);
     zssh_wr_init(&w, out, cap);
     zssh_wr_string(&w, sid, ZSSH_SESSION_ID_LEN);
@@ -231,10 +235,15 @@ static enum zssh_error signed_data_n(const uint8_t sid[ZSSH_SESSION_ID_LEN],
     zssh_wr_bool(&w, true);
     zssh_wr_cstr(&w, ZSSH_HOSTKEY_ALG);
     zssh_wr_string(&w, blob, sizeof blob);
-    if (!zssh_wr_ok(&w))
-        ZSSH_FAIL(ZSSH_E_TOO_LARGE, "signed-data buffer too small");
+    if (!zssh_wr_ok(&w)) {
+        ZSSH_LOG("signed-data buffer too small");
+        e = ZSSH_E_TOO_LARGE;
+        goto out;
+    }
     *n = w.off;
-    return ZSSH_E_NONE;
+out:
+    memory_cleanse(blob, sizeof blob);
+    return e;
 }
 
 enum zssh_error zssh_auth_signed_data(const uint8_t session_id[ZSSH_SESSION_ID_LEN],
@@ -255,35 +264,38 @@ enum zssh_error zssh_auth_build_request(struct zssh_wr *w, const char *user,
         const uint8_t user_seed[ZSSH_ED25519_SEED_LEN],
         const uint8_t user_pk[ZSSH_ED25519_PK_LEN])
 {
-    uint8_t sd[ZSSH_AUTH_SIGDATA_MAX];
-    uint8_t sig[ZSSH_ED25519_SIGBLOB_LEN];
-    uint8_t blob[ZSSH_ED25519_BLOB_LEN];
+    uint8_t sd[ZSSH_AUTH_SIGDATA_MAX] = { 0 };
+    uint8_t sig[ZSSH_ED25519_SIGBLOB_LEN] = { 0 };
+    uint8_t blob[ZSSH_ED25519_BLOB_LEN] = { 0 };
     size_t sdn = 0, start;
     enum zssh_error e;
 
     if (!w || !user || !session_id || !user_seed || !user_pk)
         ZSSH_FAIL(ZSSH_E_INTERNAL, "NULL argument");
-    e = zssh_auth_signed_data(session_id, user, user_pk, sd, sizeof sd, &sdn);
-    if (e != ZSSH_E_NONE)
-        return e;
-    e = zssh_auth_sign(user_seed, user_pk, sd, sdn, sig);
-    if (e != ZSSH_E_NONE)
-        return e;
-    zssh_auth_blob_encode(user_pk, blob);
     start = w->off;
-    zssh_wr_u8(w, ZSSH_MSG_USERAUTH_REQUEST);
-    zssh_wr_cstr(w, user);
-    zssh_wr_cstr(w, ZSSH_SERVICE_CONNECTION);
-    zssh_wr_cstr(w, "publickey");
-    zssh_wr_bool(w, true);
-    zssh_wr_cstr(w, ZSSH_HOSTKEY_ALG);
-    zssh_wr_string(w, blob, sizeof blob);
-    zssh_wr_string(w, sig, sizeof sig);
-    if (!zssh_wr_ok(w)) {
-        wr_rollback_if_bad(w, start);
-        ZSSH_FAIL(ZSSH_E_TOO_LARGE, "request does not fit the writer");
+    e = zssh_auth_signed_data(session_id, user, user_pk, sd, sizeof sd, &sdn);
+    if (e == ZSSH_E_NONE)
+        e = zssh_auth_sign(user_seed, user_pk, sd, sdn, sig);
+    if (e == ZSSH_E_NONE) {
+        zssh_auth_blob_encode(user_pk, blob);
+        zssh_wr_u8(w, ZSSH_MSG_USERAUTH_REQUEST);
+        zssh_wr_cstr(w, user);
+        zssh_wr_cstr(w, ZSSH_SERVICE_CONNECTION);
+        zssh_wr_cstr(w, "publickey");
+        zssh_wr_bool(w, true);
+        zssh_wr_cstr(w, ZSSH_HOSTKEY_ALG);
+        zssh_wr_string(w, blob, sizeof blob);
+        zssh_wr_string(w, sig, sizeof sig);
     }
-    return ZSSH_E_NONE;
+    if (e == ZSSH_E_NONE && !zssh_wr_ok(w)) {
+        wr_rollback_if_bad(w, start);
+        ZSSH_LOG("request does not fit the writer");
+        e = ZSSH_E_TOO_LARGE;
+    }
+    memory_cleanse(sd, sizeof sd);
+    memory_cleanse(sig, sizeof sig);
+    memory_cleanse(blob, sizeof blob);
+    return e;
 }
 
 /* ---- server request ----------------------------------------------------- */
@@ -295,6 +307,33 @@ static void parse_publickey_tail(struct zssh_rd *r, struct zssh_auth_request *o)
     zssh_rd_string(r, &o->key_blob.p, &o->key_blob.len);
     if (o->has_signature)
         zssh_rd_string(r, &o->sig.p, &o->sig.len);
+}
+
+static bool signature_shape_ok(struct zssh_namelist blob)
+{
+    struct zssh_rd r;
+    struct zssh_namelist alg = { NULL, 0 };
+    const uint8_t *sig = NULL;
+    size_t sig_len = 0;
+
+    zssh_rd_init(&r, blob.p, blob.len);
+    zssh_rd_string(&r, &alg.p, &alg.len);
+    zssh_rd_string(&r, &sig, &sig_len);
+    return zssh_rd_done(&r) && nl_is(alg, ZSSH_HOSTKEY_ALG)
+        && sig_len == 64u;
+}
+
+static bool publickey_shape_ok(const struct zssh_auth_request *o)
+{
+    uint8_t pk[32];
+    bool key_ok;
+    if (o->alg.len == 0 || o->key_blob.len == 0
+        || (o->has_signature && o->sig.len == 0))
+        return false;
+    if (!nl_is(o->alg, ZSSH_HOSTKEY_ALG)) return true;
+    key_ok = zssh_auth_blob_parse(o->key_blob.p, o->key_blob.len, pk) == ZSSH_E_NONE;
+    memory_cleanse(pk, sizeof pk);
+    return key_ok && (!o->has_signature || signature_shape_ok(o->sig));
 }
 
 enum zssh_error zssh_auth_parse_request(const uint8_t *payload, size_t len,
@@ -315,8 +354,9 @@ enum zssh_error zssh_auth_parse_request(const uint8_t *payload, size_t len,
     zssh_rd_string(&r, &o.user.p, &o.user.len);
     zssh_rd_string(&r, &o.service.p, &o.service.len);
     zssh_rd_string(&r, &o.method.p, &o.method.len);
-    if (!zssh_rd_ok(&r) || t != ZSSH_MSG_USERAUTH_REQUEST)
-        ZSSH_FAIL(ZSSH_E_PROTOCOL, "userauth request header malformed");
+    if (!zssh_rd_ok(&r) || t != ZSSH_MSG_USERAUTH_REQUEST
+        || o.user.len == 0 || o.service.len == 0 || o.method.len == 0)
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "userauth request header malformed or has an empty field");
     if (nl_is(o.method, "publickey")) {
         o.kind = ZSSH_AUTH_PUBLICKEY;
         parse_publickey_tail(&r, &o);
@@ -330,6 +370,8 @@ enum zssh_error zssh_auth_parse_request(const uint8_t *payload, size_t len,
     }
     if (!zssh_rd_done(&r))
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "userauth request truncated or trailing bytes");
+    if (o.kind == ZSSH_AUTH_PUBLICKEY && !publickey_shape_ok(&o))
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "publickey request has an invalid field length");
     *out = o;
     return ZSSH_E_NONE;
 }
@@ -340,12 +382,22 @@ enum zssh_error zssh_auth_parse_request(const uint8_t *payload, size_t len,
  * prefix in either direction does not match. */
 static bool user_matches(struct zssh_namelist user, const char *expected_user)
 {
-    size_t n;
+    uint8_t expected[ZSSH_MAX_USER + 1] = { 0 };
+    uint8_t offered[ZSSH_MAX_USER + 1] = { 0 };
+    size_t n = 0;
+    bool same;
 
     if (!expected_user || expected_user[0] == '\0')
         return false;
-    n = strlen(expected_user);
-    return n == user.len && user.p && memcmp(expected_user, user.p, n) == 0;
+    while (n <= ZSSH_MAX_USER && expected_user[n] != '\0')
+        n++;
+    if (n > ZSSH_MAX_USER)
+        return false;
+    memcpy(expected, expected_user, n);
+    if (user.p && user.len <= ZSSH_MAX_USER)
+        memcpy(offered, user.p, user.len);
+    same = zssh_ct_eq(expected, offered, sizeof expected);
+    return same && n == user.len;
 }
 
 /* Checks shared by the probe and the signed request: service, user, method
@@ -378,8 +430,8 @@ enum zssh_error zssh_auth_check_request(const struct zssh_auth_request *req,
         const uint8_t session_id[ZSSH_SESSION_ID_LEN], const char *expected_user,
         const uint8_t authorized_pk[ZSSH_ED25519_PK_LEN])
 {
-    uint8_t pk[ZSSH_ED25519_PK_LEN];
-    uint8_t sd[ZSSH_AUTH_SIGDATA_MAX];
+    uint8_t pk[ZSSH_ED25519_PK_LEN] = { 0 };
+    uint8_t sd[ZSSH_AUTH_SIGDATA_MAX] = { 0 };
     size_t sdn = 0;
     bool ok;
 
@@ -393,6 +445,7 @@ enum zssh_error zssh_auth_check_request(const struct zssh_auth_request *req,
     ok = (zssh_auth_verify(pk, sd, sdn, req->sig.p, req->sig.len, false)
           == ZSSH_E_NONE) && ok;
     memory_cleanse(pk, sizeof pk);
+    memory_cleanse(sd, sizeof sd);
     if (!ok)
         ZSSH_FAIL(ZSSH_E_AUTH_REFUSED, "userauth request refused");
     return ZSSH_E_NONE;
@@ -524,8 +577,10 @@ enum zssh_error zssh_auth_client_result_ex(const uint8_t *payload, size_t len,
                                            bool *success, bool *pk_ok)
 {
     struct zssh_rd r;
-    const uint8_t *s;
-    size_t n;
+    const uint8_t *alg, *key;
+    size_t alg_len, key_len;
+    uint8_t pk[32];
+    bool valid;
 
     if (!success || !pk_ok)
         ZSSH_FAIL(ZSSH_E_INTERNAL, "NULL output");
@@ -534,10 +589,14 @@ enum zssh_error zssh_auth_client_result_ex(const uint8_t *payload, size_t len,
         *success = false;
         zssh_rd_init(&r, payload, len);
         (void)zssh_rd_u8(&r);
-        zssh_rd_string(&r, &s, &n);
-        zssh_rd_string(&r, &s, &n);
-        if (!zssh_rd_done(&r))
-            ZSSH_FAIL(ZSSH_E_PROTOCOL, "USERAUTH_PK_OK malformed");
+        zssh_rd_string(&r, &alg, &alg_len);
+        zssh_rd_string(&r, &key, &key_len);
+        valid = zssh_rd_done(&r) && alg_len == strlen(ZSSH_HOSTKEY_ALG)
+            && memcmp(alg, ZSSH_HOSTKEY_ALG, alg_len) == 0;
+        valid = (zssh_auth_blob_parse(key, key_len, pk) == ZSSH_E_NONE) && valid;
+        memory_cleanse(pk, sizeof pk);
+        if (!valid)
+            ZSSH_FAIL(ZSSH_E_PROTOCOL, "USERAUTH_PK_OK is not a valid ssh-ed25519 echo");
         *pk_ok = true;
         return ZSSH_E_NONE;
     }

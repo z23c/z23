@@ -96,6 +96,33 @@ enum zssh_error zssh_kex_build_kexinit(const struct zssh_kex_policy *pol,
     return ZSSH_E_NONE;
 }
 
+static bool kex_namelist_valid(struct zssh_namelist list, bool allow_empty)
+{
+    size_t entry_len = 0;
+    if (list.len == 0) return allow_empty;
+    if (!list.p) return false;
+    for (size_t i = 0; i <= list.len; i++) {
+        if (i < list.len && list.p[i] != ',') {
+            if (list.p[i] < 0x21 || list.p[i] > 0x7e) return false;
+            entry_len++;
+            if (entry_len > 64u) return false;
+            continue;
+        }
+        if (entry_len == 0) return false;
+        entry_len = 0;
+    }
+    return true;
+}
+
+static bool kex_lists_valid(const struct zssh_kexinit_view *view)
+{
+    for (int i = 0; i < ZSSH_KI_COUNT; i++) {
+        bool allow_empty = i == ZSSH_KI_LANG_C2S || i == ZSSH_KI_LANG_S2C;
+        if (!kex_namelist_valid(view->list[i], allow_empty)) return false;
+    }
+    return true;
+}
+
 enum zssh_error zssh_kex_parse_kexinit(const uint8_t *payload, size_t len,
                                        struct zssh_kexinit_view *view)
 {
@@ -119,6 +146,10 @@ enum zssh_error zssh_kex_parse_kexinit(const uint8_t *payload, size_t len,
     if (!zssh_rd_done(&r)) {
         memset(view, 0, sizeof *view);
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "KEXINIT truncated or has trailing bytes");
+    }
+    if (!kex_lists_valid(view)) {
+        memset(view, 0, sizeof *view);
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "KEXINIT contains a malformed algorithm name-list");
     }
     return ZSSH_E_NONE;
 }
@@ -301,6 +332,7 @@ enum zssh_error zssh_kex_client_init(struct zssh_kex *k, zssh_rand_fn rand,
         e = ZSSH_E_TOO_LARGE;
         goto fail;
     }
+    memory_cleanse(pk, sizeof pk);
     return ZSSH_E_NONE;
 fail:
     memory_cleanse(k->x25519_sk, sizeof k->x25519_sk);
@@ -345,14 +377,21 @@ static bool h_inputs_ok(const struct zssh_kex *k)
 
 enum zssh_error zssh_kex_compute_h(struct zssh_kex *k)
 {
-    struct sha256_ctx c;
-    uint8_t kenc[KEX_K_ENC_CAP];
-    size_t kl;
-    if (!k || !h_inputs_ok(k)) ZSSH_FAIL(ZSSH_E_INTERNAL, "H transcript incomplete");
+    struct sha256_ctx c = { 0 };
+    uint8_t kenc[KEX_K_ENC_CAP] = { 0 };
+    size_t kl = 0;
+    enum zssh_error e = ZSSH_E_NONE;
+    bool had_sid = k && k->have_session_id;
+    if (!k || !h_inputs_ok(k)) {
+        ZSSH_LOG("H transcript incomplete");
+        e = ZSSH_E_INTERNAL;
+        goto out;
+    }
     kl = k_encode(k, kenc);
     if (kl == 0) {
-        memory_cleanse(kenc, sizeof kenc);
-        ZSSH_FAIL(ZSSH_E_TOO_LARGE, "K encoding overflow");
+        ZSSH_LOG("K encoding overflow");
+        e = ZSSH_E_TOO_LARGE;
+        goto out;
     }
     sha256_init(&c);
     h_string(&c, k->v_c, k->v_c_len);
@@ -369,9 +408,11 @@ enum zssh_error zssh_kex_compute_h(struct zssh_kex *k)
         memcpy(k->session_id, k->h, ZSSH_SESSION_ID_LEN);
         k->have_session_id = true;
     }
+out:
+    if (e != ZSSH_E_NONE && k) clear_result(k, had_sid);
     memory_cleanse(&c, sizeof c);
     memory_cleanse(kenc, sizeof kenc);
-    return ZSSH_E_NONE;
+    return e;
 }
 
 /* ---- server reply --------------------------------------------------------- */
@@ -424,6 +465,7 @@ static enum zssh_error srv_agree(struct zssh_kex *k, const uint8_t *qc,
     set_shared(k, x, hybrid ? ss : nullptr);
 out:
     memory_cleanse(sk, sizeof sk);
+    memory_cleanse(pk, sizeof pk);
     memory_cleanse(x, sizeof x);
     memory_cleanse(ss, sizeof ss);
     if (e != ZSSH_E_NONE) { k->q_s_len = 0; k->q_c_len = 0; }
@@ -433,23 +475,26 @@ out:
 static enum zssh_error srv_emit(struct zssh_kex *k, const uint8_t *host_pk,
                                 const uint8_t *host_sk, struct zssh_wr *w)
 {
-    uint8_t sig[ZSSH_ED25519_SIGBLOB_LEN];
+    uint8_t sig[ZSSH_ED25519_SIGBLOB_LEN] = { 0 };
     size_t saved = w->off;
     enum zssh_error e;
     zssh_auth_blob_encode(host_pk, k->host_blob);
     e = zssh_kex_compute_h(k);
-    if (e != ZSSH_E_NONE) return e;
-    e = zssh_auth_sign(host_sk, host_pk, k->h, ZSSH_HASH_LEN, sig);
-    if (e != ZSSH_E_NONE) return e;
-    zssh_wr_u8(w, ZSSH_MSG_KEX_REPLY_31);
-    zssh_wr_string(w, k->host_blob, sizeof k->host_blob);
-    zssh_wr_string(w, k->q_s, k->q_s_len);
-    zssh_wr_string(w, sig, sizeof sig);
-    if (!zssh_wr_ok(w)) {
-        w->off = saved;
-        ZSSH_FAIL(ZSSH_E_TOO_LARGE, "REPLY does not fit");
+    if (e == ZSSH_E_NONE)
+        e = zssh_auth_sign(host_sk, host_pk, k->h, ZSSH_HASH_LEN, sig);
+    if (e == ZSSH_E_NONE) {
+        zssh_wr_u8(w, ZSSH_MSG_KEX_REPLY_31);
+        zssh_wr_string(w, k->host_blob, sizeof k->host_blob);
+        zssh_wr_string(w, k->q_s, k->q_s_len);
+        zssh_wr_string(w, sig, sizeof sig);
     }
-    return ZSSH_E_NONE;
+    if (e == ZSSH_E_NONE && !zssh_wr_ok(w)) {
+        w->off = saved;
+        ZSSH_LOG("REPLY does not fit");
+        e = ZSSH_E_TOO_LARGE;
+    }
+    memory_cleanse(sig, sizeof sig);
+    return e;
 }
 
 enum zssh_error zssh_kex_server_reply(struct zssh_kex *k,
@@ -499,12 +544,18 @@ static enum zssh_error cli_check_hostkey(struct zssh_kex *k, const struct reply_
 {
     uint8_t pk[ZSSH_ED25519_PK_LEN], pinned[ZSSH_ED25519_BLOB_LEN];
     enum zssh_error e = zssh_auth_blob_parse(v->ks, v->ks_len, pk);
-    if (e != ZSSH_E_NONE) return e;
-    zssh_auth_blob_encode(pinned_pk, pinned);
-    if (v->ks_len != sizeof pinned || !zssh_ct_eq(v->ks, pinned, sizeof pinned))
-        ZSSH_FAIL(ZSSH_E_HOST_KEY_MISMATCH, "server host key is not the pinned key");
-    memcpy(k->host_blob, v->ks, sizeof k->host_blob);
-    return ZSSH_E_NONE;
+    if (e == ZSSH_E_NONE) {
+        zssh_auth_blob_encode(pinned_pk, pinned);
+        if (v->ks_len != sizeof pinned || !zssh_ct_eq(v->ks, pinned, sizeof pinned)) {
+            ZSSH_LOG("server host key is not the pinned key");
+            e = ZSSH_E_HOST_KEY_MISMATCH;
+        } else {
+            memcpy(k->host_blob, v->ks, sizeof k->host_blob);
+        }
+    }
+    memory_cleanse(pk, sizeof pk);
+    memory_cleanse(pinned, sizeof pinned);
+    return e;
 }
 
 /* Step (3): the client half of the agreement. */
@@ -555,14 +606,22 @@ static enum zssh_error cli_run(struct zssh_kex *k, const uint8_t *reply, size_t 
     return zssh_auth_verify(pinned_pk, k->h, ZSSH_HASH_LEN, v.sig, v.sig_len, true);
 }
 
+static void wipe_ephemerals(struct zssh_kex *k)
+{
+    memory_cleanse(k->x25519_sk, sizeof k->x25519_sk);
+    memory_cleanse(k->mlkem_dk, sizeof k->mlkem_dk);
+}
+
 enum zssh_error zssh_kex_client_finish(struct zssh_kex *k,
         const uint8_t *reply_payload, size_t reply_len,
         const uint8_t pinned_host_pk[ZSSH_ED25519_PK_LEN])
 {
     bool had_sid;
     enum zssh_error e;
-    if (!k || !pinned_host_pk || k->role != ZSSH_ROLE_CLIENT || !alg_valid(k->neg.alg))
+    if (!k || !pinned_host_pk || k->role != ZSSH_ROLE_CLIENT || !alg_valid(k->neg.alg)) {
+        if (k) wipe_ephemerals(k);
         ZSSH_FAIL(ZSSH_E_INTERNAL, "bad client_finish arguments");
+    }
     had_sid = k->have_session_id;
     e = cli_run(k, reply_payload, reply_len, pinned_host_pk);
     /* The ephemeral secrets are single-use: once the agreement ran (or failed)
@@ -571,8 +630,7 @@ enum zssh_error zssh_kex_client_finish(struct zssh_kex *k,
      * keys from them and remains responsible for calling zssh_kex_wipe
      * (K, and any ephemerals) afterwards. The server side keeps its
      * ephemerals only in locals of srv_agree, wiped there on every exit. */
-    memory_cleanse(k->x25519_sk, sizeof k->x25519_sk);
-    memory_cleanse(k->mlkem_dk, sizeof k->mlkem_dk);
+    wipe_ephemerals(k);
     if (e != ZSSH_E_NONE) {
         clear_result(k, had_sid);
         k->q_s_len = 0;
@@ -602,22 +660,28 @@ static void derive_one(const struct zssh_kex *k, const uint8_t *kenc, size_t kl,
 
 enum zssh_error zssh_kex_derive_keys(const struct zssh_kex *k, struct zssh_keys *out)
 {
-    uint8_t kenc[KEX_K_ENC_CAP];
-    size_t kl;
+    uint8_t kenc[KEX_K_ENC_CAP] = { 0 };
+    size_t kl = 0;
+    enum zssh_error e = ZSSH_E_NONE;
     if (!out) ZSSH_FAIL(ZSSH_E_INTERNAL, "NULL out");
     memory_cleanse(out, sizeof *out);
     if (!k || !alg_valid(k->neg.alg) || !k->have_h || !k->have_session_id
-        || k->k_len != ZSSH_HASH_LEN)
-        ZSSH_FAIL(ZSSH_E_INTERNAL, "no exchange result to derive from");
+        || k->k_len != ZSSH_HASH_LEN) {
+        ZSSH_LOG("no exchange result to derive from");
+        e = ZSSH_E_INTERNAL;
+        goto out;
+    }
     kl = k_encode(k, kenc);
     if (kl == 0) {
-        memory_cleanse(kenc, sizeof kenc);
-        ZSSH_FAIL(ZSSH_E_TOO_LARGE, "K encoding overflow");
+        ZSSH_LOG("K encoding overflow");
+        e = ZSSH_E_TOO_LARGE;
+        goto out;
     }
     derive_one(k, kenc, kl, 'C', out->c2s);
     derive_one(k, kenc, kl, 'D', out->s2c);
+out:
     memory_cleanse(kenc, sizeof kenc);
-    return ZSSH_E_NONE;
+    return e;
 }
 
 /* ---- message order and wipe ------------------------------------------------ */
