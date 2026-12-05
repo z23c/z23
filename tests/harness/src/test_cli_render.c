@@ -3547,12 +3547,326 @@ static int test_pcn_read_doctor_refuse(void)
     return failures;
 }
 
+/* ── unit: fleet.contrib agree, status and verify ─────────────────── */
+
+static const char contrib_pledge[] =
+    "I certify (DCO 1.1) that I authored my contributions to Z23 or have "
+    "the legal right to submit them under Apache License 2.0 with no "
+    "proprietary or incompatible copyleft code. I grant a perpetual, "
+    "worldwide, non-exclusive, no-charge, royalty-free, irrevocable "
+    "copyright and patent license under Apache License 2.0 (LICENSE "
+    "Sections 2, 3, and 5) so Z23 stays open source and free with "
+    "attribution to me.";
+
+static const char contrib_accept[] =
+    "z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true";
+
+static const char contrib_required[] =
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.contrib.agree\","
+    "\"ok\":false,\"status\":\"failed\",\"error\":{\"code\":\"AGREE_REQUIRED\","
+    "\"message\":\"Read and explicitly accept the pledge.\",\"phase\":\"execute\","
+    "\"facts\":{\"pledge\":\""
+    "I certify (DCO 1.1) that I authored my contributions to Z23 or have "
+    "the legal right to submit them under Apache License 2.0 with no "
+    "proprietary or incompatible copyleft code. I grant a perpetual, "
+    "worldwide, non-exclusive, no-charge, royalty-free, irrevocable "
+    "copyright and patent license under Apache License 2.0 (LICENSE "
+    "Sections 2, 3, and 5) so Z23 stays open source and free with "
+    "attribution to me.\",\"next_command\":"
+    "\"z23 fleet contrib agree --name=\\\"Your Name\\\" --accept_apache_2_0=true\","
+    "\"license\":\"Apache-2.0\",\"dco_version\":\"1.1\"}}}";
+
+static const char contrib_agreed[] =
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.contrib.agree\","
+    "\"ok\":true,\"data\":{\"agreed\":true,\"name\":\"Jane Doe\","
+    "\"email\":\"jane@example.org\","
+    "\"grant_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+    "\"receipt_path\":\"contrib/apache2-grant.json\","
+    "\"signed_off_by\":\"Signed-off-by: Jane Doe <jane@example.org>\","
+    "\"license_grant_trailer\":\"License-Grant: Apache-2.0 zcl.contrib_license_grant.v1:0123456789abcdef\","
+    "\"board_post_line\":\"Jane Doe signed the Apache-2.0 + DCO 1.1 pledge (grant 0123456789abcdef).\"}}";
+
+static const char contrib_named[] =
+    "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{\"agreed\":true,"
+    "\"verified\":true,\"name\":\"Jane Doe\",\"email\":\"\","
+    "\"grant_sha256\":\"abcdefabcdefabcd\","
+    "\"receipt_path\":\"contrib/apache2-grant.json\","
+    "\"signed_off_by\":\"Signed-off-by: Jane Doe\"}}";
+
+static const char contrib_pending_doc[] =
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.contrib.status\","
+    "\"ok\":true,\"data\":{\"agreed\":false,\"pledge\":\""
+    "I certify (DCO 1.1) that I authored my contributions to Z23 or have "
+    "the legal right to submit them under Apache License 2.0 with no "
+    "proprietary or incompatible copyleft code. I grant a perpetual, "
+    "worldwide, non-exclusive, no-charge, royalty-free, irrevocable "
+    "copyright and patent license under Apache License 2.0 (LICENSE "
+    "Sections 2, 3, and 5) so Z23 stays open source and free with "
+    "attribution to me.\",\"next_command\":"
+    "\"z23 fleet contrib agree --name=\\\"Your Name\\\" --accept_apache_2_0=true\"}}";
+
+static const char contrib_verified[] =
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.contrib.verify\","
+    "\"ok\":true,\"data\":{\"verified\":true,\"name\":\"Jane Doe\","
+    "\"email\":\"jane@example.org\","
+    "\"grant_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+    "\"receipt_path\":\"contrib/apache2-grant.json\","
+    "\"signed_off_by\":\"Signed-off-by: Jane Doe <jane@example.org>\","
+    "\"license_grant_trailer\":\"License-Grant: Apache-2.0 zcl.contrib_license_grant.v1:0123456789abcdef\"}}";
+
+static const char contrib_tampered[] =
+    "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.contrib.verify\","
+    "\"ok\":false,\"error\":{\"code\":\"GRANT_BAD_TEXT_HASH\","
+    "\"message\":\"Cannot verify the contributor license receipt.\","
+    "\"phase\":\"execute\"}}";
+
+static const char contrib_hostile[] =
+    "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{\"agreed\":true,"
+    "\"name\":\"Ann\\u001b[31m\\u00e9\\u0007\","
+    "\"email\":\"a@b.c\","
+    "\"grant_sha256\":\"0123456789abcdefXXXX\","
+    "\"receipt_path\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\","
+    "\"pledge\":\"line1\\nline2\\u001b[2J\"}}";
+
+static size_t contrib_at(const char *path, const char *doc, int width, bool ansi,
+                         char *out, size_t cap)
+{
+    struct zcl_cli_render_env e = cr_env(width, ansi);
+    return zcl_cli_render_doc(doc, strlen(doc), path, &e, out, cap);
+}
+
+static bool contrib_screen_ok(const char *out, size_t n, int width)
+{
+    return n != 0u && n == strlen(out) && cr_pure_ascii(out) &&
+           cr_ascii_lines_within(out, (size_t)width) && strchr(out, '\033') == NULL;
+}
+
+/* License-Grant stays one token. At 40 columns the schema:hash breaks after
+ * the colon so the copy-paste id is not sliced (v1:0 / 1234...). */
+static bool contrib_grant_lines_ok(const char *out, int width)
+{
+    if (!strstr(out, "License-Grant: Apache-2.0\n"))
+        return false;
+    if (strstr(out, "License-\n") != NULL)
+        return false;
+    if (width > 40)
+        return true;
+    return strstr(out, "zcl.contrib_license_grant.v1:\n") != NULL &&
+           strstr(out, "\n          0123456789abcdef\n") != NULL &&
+           strstr(out, "v1:0") == NULL;
+}
+
+static int test_contrib_human(void)
+{
+    int failures = 0;
+    const int widths[] = {40, 80};
+    TEST("fleet.contrib.agree consent and agreed screens at 40 and 80") {
+        char out[8192];
+        char flat[8192];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+            size_t n = contrib_at("fleet.contrib.agree", contrib_required,
+                                  widths[i], false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Z23 Contributor Apache-2.0 & DCO Agreement") != NULL);
+            ASSERT(strstr(flat, "AGREED") == NULL);
+            ASSERT(strstr(flat, contrib_pledge) != NULL);
+            ASSERT(strstr(flat, contrib_accept) != NULL);
+            ASSERT(strstr(out, "Nothing was written yet.\n") != NULL);
+            n = contrib_at("fleet.contrib.agree", contrib_agreed, widths[i],
+                           true, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Z23 Contributor Apache-2.0 & DCO Agreement: AGREED") != NULL);
+            ASSERT(strstr(flat, "License: Apache-2.0 (DCO 1.1, irrevocable; SLH-DSA-SHAKE-128s)") != NULL);
+            ASSERT(strstr(out, "Credit:   Jane Doe <jane@example.org>") != NULL);
+            ASSERT(strstr(out, "Grant ID: 0123456789abcdef\n") != NULL);
+            ASSERT(strstr(out, "0123456789abcdef0123") == NULL);
+            ASSERT(strstr(out, "Receipt:  contrib/apache2-grant.json") != NULL);
+            ASSERT(strstr(flat, "Signed-off-by: Jane Doe <jane@example.org>") != NULL);
+            ASSERT(strstr(flat, "License-Grant: Apache-2.0") != NULL);
+            ASSERT(contrib_grant_lines_ok(out, widths[i]));
+            if (widths[i] >= 80) {
+                ASSERT(strstr(out, "Trailers: Signed-off-by: Jane Doe <jane@example.org>\n"
+                                   "          License-Grant: Apache-2.0\n") != NULL);
+                ASSERT(strstr(flat, "zcl.contrib_license_grant.v1:0123456789abcdef") != NULL);
+            }
+            ASSERT(strstr(flat, "Jane Doe signed the Apache-2.0 + DCO 1.1 pledge "
+                                "(grant 0123456789abcdef).") != NULL);
+            ASSERT(strstr(out, "Nothing was written yet.") == NULL);
+        }
+        ASSERT(strstr(out, "License:  Apache-2.0 (DCO 1.1, irrevocable; SLH-DSA-SHAKE-128s)\n") != NULL);
+        PASS();
+    }
+    TEST("fleet.contrib.status agreed and not yet agreed at 40 and 80") {
+        char out[8192];
+        char flat[8192];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+            size_t n = contrib_at("fleet.contrib.status", contrib_named,
+                                  widths[i], false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Z23 Contributor Apache-2.0 & DCO Agreement: AGREED") != NULL);
+            ASSERT(strstr(out, "Credit:   Jane Doe\n") != NULL);
+            ASSERT(strstr(out, "Credit:   Jane Doe <") == NULL);
+            ASSERT(strstr(out, "Grant ID: abcdefabcdefabcd\n") != NULL);
+            ASSERT(strstr(out, "Board:") == NULL);
+            ASSERT(strstr(flat, "Signed-off-by: Jane Doe") != NULL);
+            n = contrib_at("fleet.contrib.status", contrib_pending_doc,
+                           widths[i], false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Z23 Contributor Apache-2.0 & DCO Agreement: NOT YET AGREED") != NULL);
+            ASSERT(strstr(flat, contrib_pledge) != NULL);
+            ASSERT(strstr(flat, "next: ") != NULL);
+            ASSERT(strstr(flat, contrib_accept) != NULL);
+            ASSERT(strstr(out, "Grant ID:") == NULL);
+            ASSERT(strstr(out, "License:") == NULL);
+            ASSERT(strstr(out, "Nothing was written yet.") == NULL);
+        }
+        ASSERT(strstr(out, "next: z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true\n") != NULL);
+        PASS();
+    }
+    TEST("fleet.contrib.verify verified and tampered failure at 40 and 80") {
+        char out[8192];
+        char flat[8192];
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+            size_t n = contrib_at("fleet.contrib.verify", contrib_verified,
+                                  widths[i], false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Z23 Contributor Apache-2.0 & DCO Agreement: VERIFIED") != NULL);
+            ASSERT(strstr(flat, "AGREED") == NULL);
+            ASSERT(strstr(out, "Credit:   Jane Doe <jane@example.org>") != NULL);
+            ASSERT(strstr(out, "Grant ID: 0123456789abcdef\n") != NULL);
+            ASSERT(strstr(out, "Board:") == NULL);
+            ASSERT(strstr(flat, "Signed-off-by: Jane Doe <jane@example.org>") != NULL);
+            ASSERT(strstr(flat, "License-Grant: Apache-2.0") != NULL);
+            ASSERT(contrib_grant_lines_ok(out, widths[i]));
+            if (widths[i] >= 80) {
+                ASSERT(strstr(out, "Trailers: Signed-off-by: Jane Doe <jane@example.org>\n"
+                                   "          License-Grant: Apache-2.0\n") != NULL);
+                ASSERT(strstr(flat, "zcl.contrib_license_grant.v1:0123456789abcdef") != NULL);
+            }
+            n = contrib_at("fleet.contrib.verify", contrib_tampered, widths[i],
+                           false, out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, n, widths[i]));
+            cr_collapse_ws(flat, sizeof(flat), out);
+            ASSERT(strstr(flat, "Z23 Contributor Apache-2.0 & DCO Agreement: FAILED (GRANT_BAD_TEXT_HASH)") != NULL);
+            ASSERT(strstr(flat, "Cannot verify the contributor license receipt.") != NULL);
+            ASSERT(strstr(out, "Nothing was written yet.") == NULL);
+        }
+        ASSERT(strstr(out, "Z23 Contributor Apache-2.0 & DCO Agreement: FAILED (GRANT_BAD_TEXT_HASH)\n") != NULL);
+        PASS();
+    }
+    TEST("contrib renderer sanitizes untrusted text and leaves other errors") {
+        char out[8192];
+        char flat[8192];
+        const char *bad_name =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.contrib.agree\","
+            "\"ok\":false,\"error\":{\"code\":\"BAD_NAME\","
+            "\"message\":\"Supply a name of 1 to 96 printable ASCII characters.\","
+            "\"phase\":\"execute\"}}";
+        const char *messy =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":false,\"error\":{"
+            "\"code\":\"AGREE_REQUIRED\",\"message\":\"Read and explicitly accept the pledge.\","
+            "\"facts\":{\"pledge\":\"line1\\nline2\\u001b[2Jkeep\","
+            "\"next_command\":\"z23 fleet contrib agree --name=\\\"A\\u0001\\\" --accept_apache_2_0=true\"}}}";
+        size_t n = contrib_at("fleet.contrib.agree", contrib_hostile, 40, true,
+                              out, sizeof(out));
+        ASSERT(contrib_screen_ok(out, n, 40));
+        cr_collapse_ws(flat, sizeof(flat), out);
+        ASSERT(strstr(flat, "Ann?[31m??? <a@b.c>") != NULL);
+        ASSERT(strstr(out, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") != NULL);
+        n = contrib_at("fleet.contrib.agree", messy, 40, false, out, sizeof(out));
+        ASSERT(contrib_screen_ok(out, n, 40));
+        cr_collapse_ws(flat, sizeof(flat), out);
+        ASSERT(strstr(flat, "line1?line2?[2Jkeep") != NULL);
+        ASSERT(strstr(flat, "z23 fleet contrib agree --name=\"A?\" --accept_apache_2_0=true") != NULL);
+        struct zcl_cli_render_env quiet = cr_env(80, false);
+        quiet.human = false;
+        ASSERT(zcl_cli_render_doc(contrib_agreed, strlen(contrib_agreed),
+                                  "fleet.contrib.agree", &quiet, out,
+                                  sizeof(out)) == 0);
+        {
+            struct json_value root = {0};
+            struct zcl_cli_render_env human = cr_env(80, false);
+            bool parsed = json_read(&root, contrib_agreed, strlen(contrib_agreed));
+            size_t declined = zcl_cli_render_contrib(&root, "ops.state", &human,
+                                                    out, sizeof(out));
+            json_free(&root);
+            ASSERT(parsed);
+            ASSERT(declined == 0u);
+        }
+        n = contrib_at("ops.state", contrib_agreed, 80, false, out, sizeof(out));
+        ASSERT(n != 0u);
+        ASSERT(strstr(out, "Z23 Contributor Apache-2.0") == NULL);
+        n = contrib_at("fleet.contrib.agree", bad_name, 80, false, out,
+                       sizeof(out));
+        ASSERT(n != 0u);
+        ASSERT(strstr(out, "error:") != NULL);
+        ASSERT(strstr(out, "BAD_NAME") != NULL);
+        ASSERT(strstr(out, "Nothing was written yet.") == NULL);
+        PASS();
+    }
+    TEST("contrib receipt path longer than 767 bytes is kept") {
+        const size_t qn = 800;
+        char path[808];
+        char doc[1200];
+        char out[8192];
+        size_t i;
+        size_t qs = 0;
+        int wrote;
+        for (i = 0; i < qn; ++i)
+            path[i] = 'q';
+        memcpy(path + qn, "TAIL99", 7);
+        wrote = snprintf(doc, sizeof(doc),
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{"
+            "\"agreed\":true,\"name\":\"Ada\",\"email\":\"ada@ex.org\","
+            "\"grant_sha256\":\"0123456789abcdef\","
+            "\"receipt_path\":\"%s\"}}", path);
+        ASSERT(wrote > 0 && (size_t)wrote < sizeof(doc));
+        {
+            size_t got = contrib_at("fleet.contrib.agree", doc, 40, false,
+                                    out, sizeof(out));
+            ASSERT(contrib_screen_ok(out, got, 40));
+            ASSERT(strstr(out, "TAIL99") != NULL);
+            for (const char *s = out; *s; ++s)
+                if (*s == 'q')
+                    ++qs;
+            ASSERT(qs == qn);
+        }
+        PASS();
+    }
+    TEST("contrib License-Grant stays whole for a 15-character name at width 40") {
+        const char *edge =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":{\"agreed\":true,"
+            "\"name\":\"abcdefghijklmno\",\"email\":\"a@b.c\","
+            "\"grant_sha256\":\"0123456789abcdef\","
+            "\"signed_off_by\":\"Signed-off-by: abcdefghijklmno <a@b.c>\","
+            "\"license_grant_trailer\":\"License-Grant: Apache-2.0 "
+            "zcl.contrib_license_grant.v1:0123456789abcdef\"}}";
+        char out[8192];
+        size_t n = contrib_at("fleet.contrib.agree", edge, 40, false,
+                              out, sizeof(out));
+        ASSERT(contrib_screen_ok(out, n, 40));
+        ASSERT(strstr(out, "Credit:   abcdefghijklmno <a@b.c>\n") != NULL);
+        ASSERT(strstr(out, "\n          License-Grant: Apache-2.0\n") != NULL);
+        ASSERT(strstr(out, "License-Grant:\n") == NULL);
+        ASSERT(strstr(out, "\n          Apache-2.0") == NULL);
+        ASSERT(contrib_grant_lines_ok(out, 40));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── group entry ───────────────────────────────────────────────────── */
 
 int test_cli_render(void)
 {
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
+    failures += test_contrib_human();
     failures += test_pcn_vitals_render();
     failures += test_pcn_vitals_spare_header();
     failures += test_pcn_vitals_roster_hint();

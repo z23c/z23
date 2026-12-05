@@ -2892,10 +2892,25 @@ static bool render_guide_or_wiki(struct buf *b,
     return b->len > 0;
 }
 
+static bool render_contrib(struct buf *b, const struct zcl_cli_render_env *env,
+                           const struct json_value *root, const char *command_path)
+{
+    size_t n;
+    if (b->overflow || b->len > 0)
+        return false;
+    n = zcl_cli_render_contrib(root, command_path, env, b->p, b->cap);
+    if (n == 0)
+        return false;
+    b->len = n;
+    return true;
+}
+
 static bool render_result(struct buf *b, const struct zcl_cli_render_env *env,
                           const struct json_value *root, const char *command_path)
 {
     const struct json_value *okv = json_get(root, "ok");
+    if (render_contrib(b, env, root, command_path))
+        return true;
     if (okv && okv->type == JSON_BOOL && !json_get_bool(okv)) {
         render_error(b, env, root);
         return true;

@@ -143,6 +143,7 @@ ZCL_WINDOWS_ACCEPTANCE_cli_render_env_SOURCES := \
 	tools/command/cli_render.c \
 	tools/command/cli_render_wiki.c \
 	tools/command/cli_render_pcn.c \
+	tools/command/cli_render_contrib.c \
 	platform/modules/json/src/json.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c

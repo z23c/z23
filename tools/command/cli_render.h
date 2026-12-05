@@ -85,4 +85,11 @@ size_t zcl_cli_render_pcn(const struct json_value *root,
                           const struct zcl_cli_render_env *env, char *out,
                           size_t cap);
 
+/* Render fleet.contrib agree, status and verify for a human terminal.
+ * Returns 0 when the command or shape is not rendered, or the buffer is short. */
+size_t zcl_cli_render_contrib(const struct json_value *root,
+                              const char *command_path,
+                              const struct zcl_cli_render_env *env,
+                              char *out, size_t cap);
+
 #endif /* ZCL_CLI_RENDER_H */

@@ -1,0 +1,403 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * purpose: Human ASCII rendering for fleet contrib agree, status and verify.
+ * Canonical JSON is unchanged. Unrecognized shapes and short buffers return 0.
+ */
+
+#include "command/cli_render.h"
+#include "json/json.h"
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char contrib_title[] =
+    "Z23 Contributor Apache-2.0 & DCO Agreement";
+static const char contrib_license[] =
+    "Apache-2.0 (DCO 1.1, irrevocable; SLH-DSA-SHAKE-128s)";
+static const char contrib_accept[] =
+    "z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true";
+
+struct contrib_buf {
+    char *p;
+    size_t cap;
+    size_t len;
+    bool overflow;
+};
+
+static void contrib_printf(struct contrib_buf *b, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (!b || !fmt || b->overflow)
+        return;
+    if (b->len >= b->cap) {
+        b->overflow = true;
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= b->cap - b->len) {
+        b->overflow = true;
+        if (b->len < b->cap)
+            b->p[b->len] = '\0';
+        return;
+    }
+    b->len += (size_t)n;
+}
+
+static void contrib_clean(char *out, size_t cap, const char *s)
+{
+    size_t n = 0;
+    if (cap == 0u)
+        return;
+    for (; s && *s && n + 1 < cap; ++s) {
+        unsigned char c = (unsigned char)*s;
+        out[n++] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+    }
+    out[n] = '\0';
+}
+
+static const char *contrib_str(const struct json_value *obj, const char *key)
+{
+    return json_get_str(json_get(obj, key));
+}
+
+static const struct json_value *contrib_obj(const struct json_value *obj,
+                                            const char *key)
+{
+    const struct json_value *v = json_get(obj, key);
+    return (v && v->type == JSON_OBJ) ? v : NULL;
+}
+
+static char contrib_vis(unsigned char c)
+{
+    return (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+}
+
+/* A copy-paste grant id is ':' plus hex. Keep that hex whole when it fits. */
+static bool contrib_hex_run(const char *p, size_t room)
+{
+    size_t n = 0;
+    while (p[n] && p[n] != ' ') {
+        char c = p[n];
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                   (c >= 'A' && c <= 'F');
+        if (!hex)
+            return false;
+        ++n;
+    }
+    return n >= 8u && n <= room;
+}
+
+static size_t contrib_colon_hex(const char *p, size_t room)
+{
+    size_t i;
+    size_t colon = 0;
+    for (i = 0; i < room; ++i)
+        if (p[i] == ':')
+            colon = i + 1u;
+    if (colon != 0u && contrib_hex_run(p + colon, room))
+        return colon;
+    return room;
+}
+
+/* Space wins. A spaceless License-Grant schema:hash breaks after ':' so the
+ * id is not sliced mid-token. Anything else splits at room. */
+static size_t contrib_break(const char *p, size_t room)
+{
+    size_t n = strlen(p);
+    size_t i;
+    size_t space = 0;
+    bool saw = false;
+    if (n <= room)
+        return n;
+    if (p[room] == ' ')
+        return room;
+    for (i = 0; i < room; ++i) {
+        if (p[i] == ' ') {
+            space = i;
+            saw = true;
+        }
+    }
+    if (saw && space > 0u)
+        return space;
+    return contrib_colon_hex(p, room);
+}
+
+static void contrib_emit_line(struct contrib_buf *b, const char *lead,
+                              const char *p, size_t take)
+{
+    char vis[96];
+    size_t off = 0;
+    contrib_printf(b, "%s", lead);
+    while (off < take) {
+        size_t n = 0;
+        while (off < take && n + 1u < sizeof(vis))
+            vis[n++] = contrib_vis((unsigned char)p[off++]);
+        vis[n] = '\0';
+        contrib_printf(b, "%s", vis);
+    }
+    contrib_printf(b, "\n");
+}
+
+/* Sanitize each byte as it is emitted. No intermediate buffer, so a receipt
+ * path is never clipped before the caller-supplied output cap. */
+static void contrib_wrap(struct contrib_buf *b, size_t width,
+                         const char *prefix, const char *cont,
+                         const char *text)
+{
+    const char *p;
+    bool first = true;
+    if (!text || !text[0])
+        return;
+    p = text;
+    do {
+        const char *lead = first ? prefix : cont;
+        size_t lead_len;
+        size_t room;
+        size_t take;
+        if (!lead)
+            lead = "";
+        lead_len = strlen(lead);
+        room = width > lead_len ? width - lead_len : 1u;
+        take = contrib_break(p, room);
+        if (take == 0u)
+            break;
+        contrib_emit_line(b, lead, p, take);
+        first = false;
+        p += take;
+        while (*p == ' ')
+            ++p;
+    } while (*p);
+}
+
+static void contrib_field(struct contrib_buf *b, size_t width,
+                          const char *label, const char *value)
+{
+    char lead[16];
+    if (!value || !value[0])
+        return;
+    snprintf(lead, sizeof(lead), "%-9s ", label);
+    contrib_wrap(b, width, lead, "          ", value);
+}
+
+static void contrib_title_line(struct contrib_buf *b, size_t width,
+                               const char *suffix)
+{
+    char head[192];
+    if (suffix && suffix[0])
+        snprintf(head, sizeof(head), "%s: %s", contrib_title, suffix);
+    else
+        snprintf(head, sizeof(head), "%s", contrib_title);
+    contrib_wrap(b, width, NULL, NULL, head);
+}
+
+static void contrib_credit(char *out, size_t cap, const struct json_value *data)
+{
+    char name[160];
+    char email[180];
+    if (cap == 0u)
+        return;
+    contrib_clean(name, sizeof(name), contrib_str(data, "name"));
+    contrib_clean(email, sizeof(email), contrib_str(data, "email"));
+    if (name[0] && email[0])
+        snprintf(out, cap, "%s <%s>", name, email);
+    else if (email[0])
+        snprintf(out, cap, "<%s>", email);
+    else
+        snprintf(out, cap, "%s", name);
+}
+
+static void contrib_grant_id(char *out, size_t cap, const char *hex)
+{
+    char clean[80];
+    size_t n;
+    if (cap == 0u)
+        return;
+    contrib_clean(clean, sizeof(clean), hex);
+    n = strlen(clean);
+    if (n > 16u)
+        n = 16;
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, clean, n);
+    out[n] = '\0';
+}
+
+/* Separate rows. A joined " / " lets a short email end a 40-column line on
+ * "License-Grant:" and wrap "Apache-2.0". The grant phrase then always
+ * starts at column 10, on its own line. */
+static void contrib_trailers(struct contrib_buf *b, size_t width,
+                             const struct json_value *data)
+{
+    char sign[300];
+    char lic[220];
+    contrib_clean(sign, sizeof(sign), contrib_str(data, "signed_off_by"));
+    contrib_clean(lic, sizeof(lic), contrib_str(data, "license_grant_trailer"));
+    if (sign[0])
+        contrib_field(b, width, "Trailers:", sign);
+    if (lic[0])
+        contrib_wrap(b, width, sign[0] ? "          " : "Trailers: ",
+                     "          ", lic);
+}
+
+static const char *contrib_next_text(const struct json_value *src)
+{
+    const char *next = contrib_str(src, "next_command");
+    return next[0] ? next : contrib_accept;
+}
+
+static void contrib_consent(struct contrib_buf *b, size_t width,
+                            const struct json_value *facts)
+{
+    contrib_title_line(b, width, NULL);
+    contrib_printf(b, "\n");
+    contrib_wrap(b, width, NULL, NULL, contrib_str(facts, "pledge"));
+    contrib_printf(b, "\n");
+    contrib_wrap(b, width, NULL, NULL, contrib_next_text(facts));
+    contrib_printf(b, "\n");
+    contrib_wrap(b, width, NULL, NULL, "Nothing was written yet.");
+}
+
+static void contrib_pending(struct contrib_buf *b, size_t width,
+                            const struct json_value *data)
+{
+    contrib_title_line(b, width, "NOT YET AGREED");
+    contrib_wrap(b, width, NULL, NULL, contrib_str(data, "pledge"));
+    contrib_wrap(b, width, "next: ", "      ", contrib_next_text(data));
+}
+
+static void contrib_success(struct contrib_buf *b, size_t width,
+                            const struct json_value *data, const char *state)
+{
+    char credit[320];
+    char grant[24];
+    contrib_title_line(b, width, state);
+    contrib_printf(b, "\n");
+    contrib_field(b, width, "License:", contrib_license);
+    contrib_credit(credit, sizeof(credit), data);
+    contrib_field(b, width, "Credit:", credit);
+    contrib_grant_id(grant, sizeof(grant), contrib_str(data, "grant_sha256"));
+    contrib_field(b, width, "Grant ID:", grant);
+    contrib_field(b, width, "Receipt:", contrib_str(data, "receipt_path"));
+    contrib_trailers(b, width, data);
+    contrib_field(b, width, "Board:", contrib_str(data, "board_post_line"));
+}
+
+static void contrib_fail(struct contrib_buf *b, size_t width,
+                         const struct json_value *root)
+{
+    const struct json_value *err = json_get(root, "error");
+    char code[64];
+    char suffix[80];
+    char reason[256];
+    contrib_clean(code, sizeof(code), contrib_str(err, "code"));
+    contrib_clean(reason, sizeof(reason), contrib_str(err, "message"));
+    if (!code[0])
+        snprintf(code, sizeof(code), "UNKNOWN");
+    snprintf(suffix, sizeof(suffix), "FAILED (%s)", code);
+    contrib_title_line(b, width, suffix);
+    if (reason[0])
+        contrib_wrap(b, width, NULL, NULL, reason);
+}
+
+static bool contrib_passed(const struct json_value *root)
+{
+    const struct json_value *ok = json_get(root, "ok");
+    return !ok || ok->type != JSON_BOOL || json_get_bool(ok);
+}
+
+static bool contrib_agree_required(const struct json_value *root)
+{
+    return strcmp(contrib_str(json_get(root, "error"), "code"),
+                  "AGREE_REQUIRED") == 0;
+}
+
+static const struct json_value *contrib_facts(const struct json_value *root)
+{
+    const struct json_value *facts = contrib_obj(json_get(root, "error"), "facts");
+    if (facts)
+        return facts;
+    facts = contrib_obj(json_get(root, "data"), "failure_facts");
+    return facts ? facts : contrib_obj(root, "data");
+}
+
+static int contrib_which(const char *path)
+{
+    if (!path)
+        return 0;
+    if (strcmp(path, "fleet.contrib.agree") == 0)
+        return 1;
+    if (strcmp(path, "fleet.contrib.status") == 0)
+        return 2;
+    if (strcmp(path, "fleet.contrib.verify") == 0)
+        return 3;
+    return 0;
+}
+
+static void contrib_error_body(struct contrib_buf *b, size_t width, int which,
+                               const struct json_value *root)
+{
+    if (which == 1 && contrib_agree_required(root))
+        contrib_consent(b, width, contrib_facts(root));
+    else if (which == 3)
+        contrib_fail(b, width, root);
+}
+
+static void contrib_ok_body(struct contrib_buf *b, size_t width, int which,
+                            const struct json_value *data)
+{
+    if (which == 2 && !json_get_bool(json_get(data, "agreed"))) {
+        contrib_pending(b, width, data);
+        return;
+    }
+    if (which == 3) {
+        if (json_get_bool(json_get(data, "verified")))
+            contrib_success(b, width, data, "VERIFIED");
+        return;
+    }
+    if (json_get_bool(json_get(data, "agreed")))
+        contrib_success(b, width, data, "AGREED");
+}
+
+static void contrib_body(struct contrib_buf *b, size_t width, int which,
+                         const struct json_value *root)
+{
+    const struct json_value *data;
+    if (!contrib_passed(root)) {
+        contrib_error_body(b, width, which, root);
+        return;
+    }
+    data = contrib_obj(root, "data");
+    if (data)
+        contrib_ok_body(b, width, which, data);
+}
+
+static size_t contrib_cols(const struct zcl_cli_render_env *env)
+{
+    return env->width > 0 ? (size_t)env->width : 40;
+}
+
+size_t zcl_cli_render_contrib(const struct json_value *root,
+                              const char *command_path,
+                              const struct zcl_cli_render_env *env,
+                              char *out, size_t cap)
+{
+    struct contrib_buf b;
+    int which = contrib_which(command_path);
+    if (!which || !root || !env || !env->human || !out || cap < 2)
+        return 0;
+    b.p = out;
+    b.cap = cap;
+    b.len = 0;
+    b.overflow = false;
+    out[0] = '\0';
+    contrib_body(&b, contrib_cols(env), which, root);
+    if (b.overflow || b.len == 0)
+        return 0;
+    return b.len;
+}
