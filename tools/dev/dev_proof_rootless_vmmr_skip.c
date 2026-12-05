@@ -28,6 +28,7 @@ static size_t clear_skips(struct zcl_dev_rootless_vmmr_group *groups, size_t cou
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "platform/directory_compat.h"
+#include "platform/process_compat.h"
 #include "platform/time_compat.h"
 #include "sha3/sha3.h"
 #include "vcs/vcs_object.h"
@@ -37,10 +38,13 @@ static size_t clear_skips(struct zcl_dev_rootless_vmmr_group *groups, size_t cou
 #include <limits.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define PRIVATE_DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 #define AUDIT_STRIDE 32u
+#define SUBSYSTEM_MANIFEST_MAX_BYTES (1024u * 1024u)
+#define SUBSYSTEM_RUN_GROUP "subsystem_runner_v1"
 
 static bool nonzero_digest(const uint8_t digest[32])
 {
@@ -135,12 +139,9 @@ static void closure_length(struct sha3_256_ctx *sha, uint64_t length)
     sha3_256_write(sha, encoded, sizeof(encoded));
 }
 
-static bool closure_hash_file(struct sha3_256_ctx *closure, int root, const char *path,
-    bool nonempty)
+static bool closure_hash_fd(struct sha3_256_ctx *closure, int fd, const char *path,
+    const struct stat *st)
 {
-    struct stat st;
-    int fd = closure_file(root, path, &st, nonempty);
-    if (fd < 0) return false;
     struct sha3_256_ctx file;
     sha3_256_init(&file);
     uint8_t bytes[8192], digest[32];
@@ -148,11 +149,10 @@ static bool closure_hash_file(struct sha3_256_ctx *closure, int root, const char
     ssize_t got;
     while ((got = read(fd, bytes, sizeof(bytes))) > 0) {
         length += (uint64_t)got;
-        if (length > (uint64_t)st.st_size) break;
+        if (length > (uint64_t)st->st_size) break;
         sha3_256_write(&file, bytes, (size_t)got);
     }
-    bool ok = got == 0 && closure_unchanged(fd, &st, length);
-    if (close(fd) != 0 || !ok) return false;
+    if (got != 0 || !closure_unchanged(fd, st, length)) return false;
     sha3_256_finalize(&file, digest);
     closure_length(closure, strlen(path));
     sha3_256_write(closure, (const uint8_t *)path, strlen(path));
@@ -161,8 +161,17 @@ static bool closure_hash_file(struct sha3_256_ctx *closure, int root, const char
     return true;
 }
 
+static bool closure_hash_file(struct sha3_256_ctx *sha, int root, const char *path)
+{
+    struct stat st;
+    int fd = closure_file(root, path, &st, false);
+    if (fd < 0) return false;
+    bool ok = closure_hash_fd(sha, fd, path, &st);
+    return close(fd) == 0 && ok;
+}
+
 static const char *closure_manifest_entry(struct sha3_256_ctx *sha, int root,
-    char path[PATH_MAX], size_t len, char previous[PATH_MAX])
+    char path[PATH_MAX], size_t len, char previous[PATH_MAX], size_t *inputs_hashed)
 {
     path[len] = 0;
     if (len <= 2 || strcmp(path + len - 2, ".o") || !closure_path(path))
@@ -170,15 +179,16 @@ static const char *closure_manifest_entry(struct sha3_256_ctx *sha, int root,
     int order = strcmp(previous, path);
     if (!order) return "subsystem_manifest_duplicate";
     if (order > 0) return "subsystem_manifest_unsorted";
-    if (!closure_hash_file(sha, root, path, false)) return "subsystem_object_file";
+    if (!closure_hash_file(sha, root, path)) return "subsystem_object_file";
     memcpy(previous, path, len + 1);
     path[len - 1] = 'd';
-    if (!closure_hash_file(sha, root, path, false)) return "subsystem_depfile";
+    if (!closure_hash_file(sha, root, path)) return "subsystem_depfile";
+    *inputs_hashed += 2;
     return NULL;
 }
 
 static const char *closure_manifest_read(struct sha3_256_ctx *sha, int root,
-    FILE *file, const struct stat *st)
+    FILE *file, const struct stat *st, size_t *inputs_hashed)
 {
     char entry[PATH_MAX], previous[PATH_MAX] = {0};
     size_t len = 0;
@@ -189,7 +199,7 @@ static const char *closure_manifest_read(struct sha3_256_ctx *sha, int root,
         if (++length > (uint64_t)st->st_size) {
             reason = "subsystem_manifest_file";
         } else if (c == '\n') {
-            reason = closure_manifest_entry(sha, root, entry, len, previous);
+            reason = closure_manifest_entry(sha, root, entry, len, previous, inputs_hashed);
             len = 0;
         } else if (!c || len == sizeof(entry) - 1) {
             reason = "subsystem_manifest_path";
@@ -201,21 +211,43 @@ static const char *closure_manifest_read(struct sha3_256_ctx *sha, int root,
         reason = "subsystem_manifest_file";
     if (reason) return reason;
     if (!length) return "subsystem_manifest_empty";
-    return len ? closure_manifest_entry(sha, root, entry, len, previous) : NULL;
+    return len ? closure_manifest_entry(sha, root, entry, len, previous, inputs_hashed) : NULL;
 }
 
-static const char *closure_manifest(struct sha3_256_ctx *sha, int root, const char *path)
+static const char *closure_manifest(struct sha3_256_ctx *sha, int root, const char *path,
+    size_t *inputs_hashed)
 {
     struct stat st;
     int fd = closure_file(root, path, &st, false);
     if (fd < 0) return "subsystem_manifest_file";
+    if ((uint64_t)st.st_size > SUBSYSTEM_MANIFEST_MAX_BYTES) {
+        (void)close(fd);
+        return "subsystem_manifest_file";
+    }
     FILE *file = fdopen(fd, "r");
     if (!file) {
         (void)close(fd);
         return "subsystem_manifest_file";
     }
-    const char *reason = closure_manifest_read(sha, root, file, &st);
+    const char *reason = closure_manifest_read(sha, root, file, &st, inputs_hashed);
     if (fclose(file) != 0 && !reason) reason = "subsystem_manifest_file";
+    return reason;
+}
+
+static const char *subsystem_closure_at(int root, int binary, const struct stat *st,
+    const char *binary_path, const char *manifest_path, const uint8_t build[32],
+    const uint8_t policy[32], uint8_t digest[32], size_t *inputs_hashed)
+{
+    static const uint8_t domain[] = "z23.vmmr.subsystem_closure.v1";
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, domain, sizeof(domain));
+    sha3_256_write(&sha, build, 32);
+    sha3_256_write(&sha, policy, 32);
+    if (!closure_hash_fd(&sha, binary, binary_path, st)) return "subsystem_binary_file";
+    *inputs_hashed = 1;
+    const char *reason = closure_manifest(&sha, root, manifest_path, inputs_hashed);
+    if (!reason) sha3_256_finalize(&sha, digest);
     return reason;
 }
 
@@ -256,9 +288,9 @@ static bool store_layout(struct parent_store *store, bool writing)
     return ok;
 }
 
-static bool store_open(struct parent_store *store, bool writing, char *why, size_t cap)
+static bool store_open(struct parent_store *store, const char *base, bool writing,
+    char *why, size_t cap)
 {
-    const char *base = zcl_dev_vmmr_dir();
     char canonical[PATH_MAX];
     if (!base || (writing && !platform_directory_ensure(base, 0700)) ||
         !realpath(base, canonical) || strcmp(base, canonical) ||
@@ -306,7 +338,8 @@ static bool parent_leaf(const char *objects, const uint8_t root[32],
               zcl_dev_proof_ct_equal(root, derived, 32) &&
               zcl_dev_proof_ct_equal(issuer, leaf->producer_pubkey, 32) &&
               zcl_dev_verdict_leaf_verify(leaf, leaf->key, leaf->group, NULL, 0) &&
-              leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS;
+              (leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS ||
+               !strcmp(leaf->group, SUBSYSTEM_RUN_GROUP));
     free(wire);
     return ok;
 }
@@ -316,7 +349,7 @@ static void mark_matches(struct zcl_dev_rootless_vmmr_group *groups, size_t coun
 {
     for (size_t i = 0; i < count; ++i)
         if (!groups[i].cold_only && !memcmp(groups[i].key, leaf->key, 32) && !strcmp(groups[i].name, leaf->group))
-            groups[i].skipped = true;
+            groups[i].skipped = leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS;
 }
 
 static bool verify_history(const struct parent_store *store,
@@ -370,9 +403,10 @@ static bool sync_chain(const char *dir)
     return close(fd) == 0 && ok;
 }
 
-static bool append_passes(const struct parent_store *store,
+static bool append_verdicts(const struct parent_store *store,
     const struct zcl_dev_rootless_vmmr_group *groups, size_t count,
-    struct zcl_dev_rootless_vmmr_pin *head, char *why, size_t cap)
+    struct zcl_dev_rootless_vmmr_pin *head, enum zcl_dev_verdict_leaf_verdict verdict,
+    char *why, size_t cap)
 {
     uint8_t (*roots)[32] = zcl_calloc(count, sizeof(*roots), "parent verdict roots");
     if (!roots) return refuse(why, cap, "verdict_parent_alloc");
@@ -382,7 +416,7 @@ static bool append_passes(const struct parent_store *store,
         if (groups[i].skipped || groups[i].cold_only) continue;
         /* The observation signer owns and cleanses the seed. */
         ok = zcl_dev_observation_record(store->objects, groups[i].key, groups[i].name,
-                ZCL_DEV_VERDICT_LEAF_PASS, 0, roots[written++], why, cap);
+                verdict, 0, roots[written++], why, cap);
     }
     struct zcl_dev_vmmr_chain after = {0};
     if (ok && written)
@@ -413,13 +447,13 @@ bool zcl_dev_rootless_vmmr_issue_parent_leaves(
     if (!groups || !head || !count || count > ZCL_DEV_VMMR_MAX_LEAVES)
         return refuse(why, cap, "verdict_parent_arguments");
     struct parent_store store;
-    if (!store_open(&store, true, why, cap)) return false;
+    if (!store_open(&store, zcl_dev_vmmr_dir(), true, why, cap)) return false;
     struct zcl_dev_vmmr_chain chain = {0};
     struct zcl_dev_rootless_vmmr_pin pin = {0};
     bool ok = zcl_dev_vmmr_load(store.dir, &chain, why, cap) &&
               pin_current(&store, &chain, true, &pin, why, cap) &&
               verify_history(&store, &chain, NULL, 0, why, cap) &&
-              append_passes(&store, groups, count, &pin, why, cap);
+              append_verdicts(&store, groups, count, &pin, ZCL_DEV_VERDICT_LEAF_PASS, why, cap);
     if (ok) *head = pin;
     zcl_dev_vmmr_release(&chain);
     (void)close(store.lock);
@@ -443,7 +477,7 @@ size_t zcl_dev_rootless_vmmr_select_skips(
     }
     if (!source_id || !groups || !count || !head) return 0;
     struct parent_store store;
-    if (!store_open(&store, false, why, cap)) return 0;
+    if (!store_open(&store, zcl_dev_vmmr_dir(), false, why, cap)) return 0;
     struct zcl_dev_vmmr_chain chain = {0};
     struct zcl_dev_rootless_vmmr_pin pin = {0};
     bool ok = zcl_dev_vmmr_load(store.dir, &chain, why, cap) &&
@@ -475,17 +509,15 @@ bool zcl_dev_vmmr_subsystem_closure(const char *root_dir, const char *binary_rel
     if (!closure_path(inputs_manifest_rel_path)) return refuse(why, why_cap, "subsystem_manifest_path");
     int root = closure_root(root_dir);
     if (root < 0) return refuse(why, why_cap, "subsystem_root_directory");
-    static const uint8_t domain[] = "z23.vmmr.subsystem_closure.v1";
-    struct sha3_256_ctx sha;
-    sha3_256_init(&sha);
-    sha3_256_write(&sha, domain, sizeof(domain));
-    sha3_256_write(&sha, build_system_id, 32);
-    sha3_256_write(&sha, impact_policy_root, 32);
-    const char *reason = closure_hash_file(&sha, root, binary_rel_path, true) ?
-        closure_manifest(&sha, root, inputs_manifest_rel_path) : "subsystem_binary_file";
+    struct stat st;
+    int binary = closure_file(root, binary_rel_path, &st, true);
+    size_t inputs_hashed;
+    const char *reason = binary < 0 ? "subsystem_binary_file" :
+        subsystem_closure_at(root, binary, &st, binary_rel_path, inputs_manifest_rel_path,
+            build_system_id, impact_policy_root, out_closure_sha3, &inputs_hashed);
+    if (binary >= 0) (void)close(binary);
     (void)close(root);
     if (reason) return refuse(why, why_cap, reason);
-    sha3_256_finalize(&sha, out_closure_sha3);
     if (why && why_cap) why[0] = 0;
     return true;
 #else
@@ -545,6 +577,152 @@ size_t zcl_dev_vmmr_subsystem_can_skip(const char *source_id, const char *subsys
     }
     for (size_t i = 0; i < count; ++i) groups[i].cold_only = false;
     return zcl_dev_rootless_vmmr_select_skips(source_id, groups, count, head, why, cap);
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+static int subsystem_execute(int root, int binary, const char *path)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        char *const argv[] = {(char *)path, NULL};
+        char *const envp[] = {NULL};
+        if (fchdir(root) == 0) (void)platform_execve_fd(binary, argv, envp);
+        _exit(127);
+    }
+    if (child < 0) return -1;
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) :
+           WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
+/* Suspend reuse before rerunning an admitted PASS. If the run or the
+ * subsequent append is interrupted, the unpinned history refuses reuse. */
+static bool subsystem_suspend_pin(const struct parent_store *store)
+{
+    int dir = openat(store->lock, ZCL_DEV_VMMR_PARENT_DIR, PRIVATE_DIR_FLAGS);
+    if (dir < 0) return false;
+    bool ok = flock(dir, LOCK_EX) == 0 &&
+        unlinkat(dir, ZCL_DEV_ROOTLESS_VMMR_PIN, 0) == 0 && fsync(dir) == 0;
+    return close(dir) == 0 && ok;
+}
+
+static bool subsystem_recheck(int root, int binary, const struct stat *before,
+    const char *binary_path, const char *manifest_path, const uint8_t build[32],
+    const uint8_t policy[32], const uint8_t expected[32])
+{
+    uint8_t after[32];
+    size_t count;
+    struct stat current;
+    int fd = closure_file(root, binary_path, &current, true);
+    if (fd < 0) return false;
+    bool unchanged = current.st_dev == before->st_dev && current.st_ino == before->st_ino &&
+        closure_unchanged(binary, before, (uint64_t)before->st_size) &&
+        !subsystem_closure_at(root, fd, &current, binary_path, manifest_path,
+                              build, policy, after, &count) &&
+        !memcmp(expected, after, sizeof(after));
+    return close(fd) == 0 && unchanged;
+}
+
+static void subsystem_run_cold(const struct parent_store *store, int root, int binary,
+    const struct stat *binary_stat, const char *binary_path, const char *manifest_path,
+    const uint8_t build[32], const uint8_t policy[32], bool verified, bool hit, bool audit,
+    struct zcl_dev_rootless_vmmr_pin pin,
+    struct zcl_dev_rootless_vmmr_group *group, struct zcl_dev_vmmr_sub_run_result *out)
+{
+    if (hit && !subsystem_suspend_pin(store)) return;
+    out->child_exit_code = subsystem_execute(root, binary, binary_path);
+    group->skipped = false;
+    if (out->child_exit_code != 0) {
+        out->outcome = SUB_RAN_FAILED;
+        if (hit) (void)append_verdicts(store, group, 1, &pin, ZCL_DEV_VERDICT_LEAF_FAIL, NULL, 0);
+        return;
+    }
+
+    bool unchanged = subsystem_recheck(root, binary, binary_stat, binary_path, manifest_path,
+                                       build, policy, out->closure_root);
+    if (hit && !unchanged)
+        (void)append_verdicts(store, group, 1, &pin, ZCL_DEV_VERDICT_LEAF_FAIL, NULL, 0);
+    if (verified && unchanged &&
+        append_verdicts(store, group, 1, &pin, ZCL_DEV_VERDICT_LEAF_PASS, NULL, 0))
+        out->outcome = audit ? SUB_RAN_PASSED_AUDIT : SUB_RAN_PASSED_RECORDED;
+}
+static void subsystem_run_locked(const struct parent_store *store, int root, int binary,
+    const struct stat *binary_stat, const char *binary_path, const char *manifest_path,
+    const uint8_t build[32], const uint8_t policy[32], uint64_t nonce, bool force_cold,
+    struct zcl_dev_rootless_vmmr_group *group, struct zcl_dev_vmmr_sub_run_result *out)
+{
+    struct zcl_dev_vmmr_chain chain = {0};
+    struct zcl_dev_rootless_vmmr_pin pin = {0};
+    bool verified = zcl_dev_vmmr_load(store->dir, &chain, NULL, 0) &&
+        pin_current(store, &chain, true, &pin, NULL, 0) &&
+        verify_history(store, &chain, group, 1, NULL, 0);
+    zcl_dev_vmmr_release(&chain);
+
+    bool hit = verified && group->skipped;
+    bool audit = hit && !force_cold && nonce % AUDIT_STRIDE == group->key[0] % AUDIT_STRIDE;
+    if (hit && !force_cold && !audit) {
+        out->outcome = SUB_SKIPPED_VERIFIED;
+        return;
+    }
+
+    subsystem_run_cold(store, root, binary, binary_stat, binary_path, manifest_path,
+                       build, policy, verified, hit, audit, pin, group, out);
+}
+
+static void subsystem_run(const char *store_dir, const char *root_dir,
+    const char *name, const char *binary_path, const char *manifest_path,
+    const uint8_t build[32], const uint8_t policy[32], uint64_t nonce, bool force_cold,
+    struct zcl_dev_vmmr_sub_run_result *out)
+{
+    if (!nonzero_digest(build) || !nonzero_digest(policy) ||
+        !closure_path(binary_path) || !closure_path(manifest_path)) return;
+    int root = closure_root(root_dir);
+    if (root < 0) return;
+
+    struct stat st;
+    int binary = closure_file(root, binary_path, &st, true);
+    struct parent_store store;
+    struct zcl_dev_rootless_vmmr_group group = {.name = SUBSYSTEM_RUN_GROUP};
+    if (binary >= 0 &&
+        !subsystem_closure_at(root, binary, &st, binary_path, manifest_path,
+                              build, policy, out->closure_root, &out->inputs_hashed) &&
+        zcl_dev_vmmr_subsystem_key(name, group.name, out->closure_root, policy, group.key) &&
+        store_open(&store, store_dir, true, NULL, 0)) {
+        memcpy(out->key, group.key, sizeof(out->key));
+        subsystem_run_locked(&store, root, binary, &st, binary_path, manifest_path,
+                             build, policy, nonce, force_cold, &group, out);
+        (void)close(store.lock);
+    }
+    if (binary >= 0) (void)close(binary);
+    (void)close(root);
+}
+#endif
+
+enum zcl_dev_vmmr_sub_outcome zcl_dev_vmmr_run_subsystem(const char *store_dir,
+    const char *root_dir, const char *name, const char *binary_path, const char *manifest_path,
+    const uint8_t build[32], const uint8_t policy[32], uint64_t nonce, bool force_cold,
+    struct zcl_dev_vmmr_sub_run_result *out)
+{
+    if (!out) return SUB_REFUSED_INVALID;
+    *out = (struct zcl_dev_vmmr_sub_run_result){
+        .outcome = SUB_REFUSED_INVALID, .child_exit_code = -1,
+    };
+#if !defined(_WIN32) && !defined(__APPLE__)
+    int64_t start = platform_time_monotonic_us();
+    subsystem_run(store_dir, root_dir, name, binary_path, manifest_path, build, policy,
+                  nonce, force_cold, out);
+    int64_t elapsed = platform_time_monotonic_us() - start;
+    if (elapsed > 0) out->elapsed_us = (uint64_t)elapsed;
+#else
+    (void)store_dir; (void)root_dir; (void)name; (void)binary_path; (void)manifest_path;
+    (void)build; (void)policy; (void)nonce; (void)force_cold;
+#endif
+    return out->outcome;
 }
 
 #if !defined(_WIN32)

@@ -42,6 +42,35 @@ size_t zcl_dev_vmmr_subsystem_can_skip(const char *source_id, const char *subsys
     struct zcl_dev_rootless_vmmr_group *groups, size_t count,
     struct zcl_dev_rootless_vmmr_pin *head, char *why, size_t cap);
 
+enum zcl_dev_vmmr_sub_outcome {
+    SUB_SKIPPED_VERIFIED,
+    SUB_RAN_PASSED_RECORDED,
+    SUB_RAN_PASSED_AUDIT,
+    SUB_RAN_FAILED,
+    SUB_REFUSED_INVALID,
+};
+
+struct zcl_dev_vmmr_sub_run_result {
+    enum zcl_dev_vmmr_sub_outcome outcome;
+    int child_exit_code;
+    uint64_t elapsed_us;
+    uint8_t closure_root[32];
+    uint8_t key[32];
+    size_t inputs_hashed;
+};
+
+/* Run a trusted standalone subsystem in a stable, caller-owned build tree.
+ * Both paths are relative to root_dir. The child runs there with an empty
+ * environment. Use sequential nonces for one audit per 32 eligible calls
+ * with the same key. The caller binds external runtime dependencies in
+ * build_system_id. Platforms without descriptor execution refuse the run.
+ * inputs_hashed counts the binary, objects and depfiles in the initial hash. */
+enum zcl_dev_vmmr_sub_outcome zcl_dev_vmmr_run_subsystem(const char *store_dir,
+    const char *root_dir, const char *subsystem_name, const char *binary_path,
+    const char *inputs_manifest_path, const uint8_t build_system_id[32],
+    const uint8_t impact_policy_root[32], uint64_t audit_nonce, bool force_cold,
+    struct zcl_dev_vmmr_sub_run_result *out);
+
 /* Only groups with independently bound inputs are eligible for issuance and reuse. */
 /* Parent-owned state, populated before the test launch and accounted only
  * after the watched, confined child exits successfully. */

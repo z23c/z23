@@ -8,7 +8,9 @@
 #include <stdlib.h>
 
 #if !defined(_WIN32)
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/wait.h>
 
 static bool flip_byte(const char *path, off_t offset)
 {
@@ -361,6 +363,169 @@ static int subsystem_vmmr(const char *root)
 _test_next:;
     return (int)failures;
 }
+#if !defined(__APPLE__)
+static bool subsystem_compile(const char *root, char *const argv[])
+{
+    const char *cc = getenv("CC");
+    if (!cc || !*cc) cc = "cc";
+    char command[PATH_MAX];
+    if (strlen(cc) >= sizeof(command)) return false;
+    memcpy(command, cc, strlen(cc) + 1);
+    char *args[24], *save = NULL;
+    size_t count = 0;
+    for (char *word = strtok_r(command, " \t", &save); word;
+         word = strtok_r(NULL, " \t", &save)) {
+        if (count == 16) return false;
+        args[count++] = word;
+    }
+    if (!count) return false;
+    for (size_t i = 1; argv[i]; ++i)
+        args[count++] = argv[i];
+    args[count] = NULL;
+    pid_t child = fork();
+    if (child == 0) {
+        if (chdir(root) == 0) execvp(args[0], args);
+        perror("subsystem fixture compiler");
+        _exit(127);
+    }
+    if (child < 0) return false;
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+#define RUN(nonce, force) zcl_dev_vmmr_run_subsystem(store, root, "fixture", "test_sub_fixture", \
+    "test_sub_fixture.inputs.txt", build, policy, nonce, force, &result)
+static int subsystem_runner_invalid(const char *store, const char *root, const char *chain_dir,
+    const char *control, const char *dep, const char *manifest,
+    uint8_t build[32], uint8_t policy[32], uint64_t warm, uint64_t audit)
+{
+    unsigned failures = 0;
+    struct zcl_dev_vmmr_sub_run_result result;
+    TEST("subsystem runner revokes a disagreeing audit and refuses changed or unsafe inputs") {
+        ASSERT(subsystem_write(control, "f"));
+        ASSERT(RUN(audit, false) == SUB_RAN_FAILED && result.child_exit_code == 1);
+        struct zcl_dev_vmmr_chain chain = {0};
+        ASSERT(zcl_dev_vmmr_load(chain_dir, &chain, NULL, 0));
+        size_t leaves = chain.leaf_count;
+        zcl_dev_vmmr_release(&chain);
+        ASSERT(RUN(warm, false) == SUB_RAN_FAILED && result.child_exit_code == 1);
+        ASSERT(zcl_dev_vmmr_load(chain_dir, &chain, NULL, 0));
+        size_t after = chain.leaf_count;
+        zcl_dev_vmmr_release(&chain);
+        ASSERT(after == leaves);
+        ASSERT(subsystem_write(control, "m") && subsystem_write(dep, "fresh"));
+        ASSERT(RUN(warm, false) == SUB_REFUSED_INVALID);
+        ASSERT(result.child_exit_code == 0);
+        ASSERT(unlink(control) == 0 && subsystem_write(dep, "fresh"));
+        ASSERT(RUN(warm, false) == SUB_RAN_PASSED_RECORDED);
+        ASSERT(subsystem_write(manifest, "../escape.o\n"));
+        ASSERT(RUN(warm, false) == SUB_REFUSED_INVALID && result.child_exit_code == -1);
+        ASSERT(subsystem_write(manifest, "unit.o\n\n"));
+        ASSERT(RUN(warm, false) == SUB_REFUSED_INVALID);
+        ASSERT(subsystem_write(manifest, "alias.o\n"));
+        char alias[PATH_MAX];
+        snprintf(alias, sizeof(alias), "%s/alias.o", root);
+        ASSERT(symlink("unit.o", alias) == 0);
+        ASSERT(RUN(warm, false) == SUB_REFUSED_INVALID);
+        ASSERT(unlink(manifest) == 0 && symlink("unit.o", manifest) == 0);
+        ASSERT(RUN(warm, false) == SUB_REFUSED_INVALID);
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
+static int subsystem_runner(void)
+{
+    char temp[] = P_tmpdir "/z23_sub_runner_XXXXXX";
+    char root[PATH_MAX - 128];
+    if (!mkdtemp(temp)) return 1;
+    if (!realpath(temp, root)) {
+        (void)rmdir(temp);
+        return 1;
+    }
+    char store[PATH_MAX], src[PATH_MAX], binary[PATH_MAX], manifest[PATH_MAX],
+        obj[PATH_MAX], dep[PATH_MAX], marker[PATH_MAX], control[PATH_MAX], chain_dir[PATH_MAX];
+    snprintf(store, sizeof(store), "%s/store", root);
+    snprintf(chain_dir, sizeof(chain_dir), "%s/store/%s", root, ZCL_DEV_VMMR_PARENT_DIR);
+    snprintf(src, sizeof(src), "%s/fixture.c", root);
+    snprintf(binary, sizeof(binary), "%s/test_sub_fixture", root);
+    snprintf(manifest, sizeof(manifest), "%s/test_sub_fixture.inputs.txt", root);
+    snprintf(obj, sizeof(obj), "%s/unit.o", root);
+    snprintf(dep, sizeof(dep), "%s/unit.d", root);
+    snprintf(marker, sizeof(marker), "%s/marker", root);
+    snprintf(control, sizeof(control), "%s/control", root);
+    uint8_t build[32] = {1, 2}, policy[32] = {3}, initial_key[32];
+    uint64_t warm, audit;
+    unsigned failures = 0;
+    struct zcl_dev_vmmr_sub_run_result result;
+    TEST("subsystem runner records cold PASS, skips warm, and audits exactly one nonce in 32") {
+        ASSERT(subsystem_write(src,
+            "#include <stdio.h>\n"
+            "int main(void) {\n"
+            "    FILE *marker = fopen(\"marker\", \"ab\");\n"
+            "    if (!marker || fputc('x', marker) == EOF || fclose(marker)) return 2;\n"
+            "    FILE *control = fopen(\"control\", \"rb\");\n"
+            "    if (!control) return 0;\n"
+            "    int action = fgetc(control);\n"
+            "    if (fclose(control)) return 2;\n"
+            "    if (action == 'f') return 1;\n"
+            "    FILE *dep = fopen(\"unit.d\", \"ab\");\n"
+            "    return (!dep || fputc('x', dep) == EOF || fclose(dep)) ? 2 : 0;\n"
+            "}\n"));
+        ASSERT(subsystem_compile(root, (char *const[]){
+            "cc", "-std=c23", "-MMD", "-MP", "-c", "fixture.c", "-o", "unit.o", NULL,
+        }));
+        ASSERT(subsystem_compile(root, (char *const[]){
+            "cc", "unit.o", "-o", "test_sub_fixture", NULL,
+        }));
+        ASSERT(subsystem_write(manifest, "unit.o\n"));
+        ASSERT(RUN(0, false) == SUB_RAN_PASSED_RECORDED);
+        ASSERT(result.child_exit_code == 0 && result.inputs_hashed == 3);
+        memcpy(initial_key, result.key, sizeof(initial_key));
+        audit = result.key[0] % 32u;
+        warm = (audit + 1) % 32u;
+        struct stat st;
+        ASSERT(stat(marker, &st) == 0 && st.st_size == 1);
+        ASSERT(RUN(warm, false) == SUB_SKIPPED_VERIFIED);
+        ASSERT(result.child_exit_code == -1 && !memcmp(result.key, initial_key, 32));
+        ASSERT(stat(marker, &st) == 0 && st.st_size == 1);
+        for (uint64_t nonce = 0; nonce < 32; ++nonce)
+            ASSERT(RUN(nonce, false) == (nonce == audit ? SUB_RAN_PASSED_AUDIT : SUB_SKIPPED_VERIFIED));
+        ASSERT(stat(marker, &st) == 0 && st.st_size == 2);
+        ASSERT(RUN(audit, true) == SUB_RAN_PASSED_RECORDED);
+        ASSERT(stat(marker, &st) == 0 && st.st_size == 3);
+        PASS();
+    }
+    TEST("subsystem runner invalidates every bound input") {
+        const char *const files[] = {dep, obj, binary};
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+            struct stat st;
+            ASSERT(stat(files[i], &st) == 0 && flip_byte(files[i], st.st_size - 1));
+            ASSERT(RUN(warm, false) == SUB_RAN_PASSED_RECORDED);
+            ASSERT(memcmp(initial_key, result.key, 32));
+            ASSERT(flip_byte(files[i], st.st_size - 1));
+        }
+        build[0] ^= 1u;
+        ASSERT(RUN(warm, false) == SUB_RAN_PASSED_RECORDED);
+        build[0] ^= 1u;
+        policy[0] ^= 1u;
+        ASSERT(RUN(warm, false) == SUB_RAN_PASSED_RECORDED);
+        policy[0] ^= 1u;
+        PASS();
+    }
+    failures += (unsigned)subsystem_runner_invalid(store, root, chain_dir, control, dep, manifest,
+                                                    build, policy, warm, audit);
+_test_next:;
+#undef RUN
+    (void)test_rm_rf_recursive(temp);
+    return (int)failures;
+}
+#endif
 #endif
 
 int test_dev_proof_rootless_vmmr_skip(void);
@@ -377,6 +542,9 @@ int test_dev_proof_rootless_vmmr_skip(void)
     if (!result) result = parent_vmmr_invalidation(canonical);
     if (!result) result = parent_vmmr_audit_stride(canonical);
     if (!result) result = subsystem_vmmr(canonical);
+#if !defined(__APPLE__)
+    if (!result) result = subsystem_runner();
+#endif
     (void)unsetenv("XDG_STATE_HOME");
     (void)unsetenv("ZCL_DEV_PROOF_ROOTLESS");
     (void)unsetenv(ZCL_DEV_VMMR_ENV);
