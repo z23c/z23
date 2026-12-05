@@ -182,11 +182,6 @@ static bool fdc_number(const char *s, int64_t *out, bool *known)
     *out = n; *known = true; return true;
 }
 
-static bool fdc_add(int64_t a, int64_t b, int64_t *out)
-{
-    if (a < 0 || b < 0 || a > INT64_MAX - b) return false;
-    *out = a + b; return true;
-}
 
 static unsigned fdc_profile(const char *output)
 {
@@ -243,7 +238,20 @@ static bool fdc_fields(char *prefix, struct fdc_row *row)
 static bool fdc_pair(bool known, int64_t first, int64_t second,
                      int64_t previous, int64_t *value, int64_t *sum)
 {
-    return !known || (fdc_add(first, second, value) && fdc_add(previous, *value, sum));
+    if (!known) return true;
+    if (first < 0 || second < 0 || first > INT64_MAX - second) return false;
+    *value = first + second;
+    if (previous < 0 || previous > INT64_MAX - *value) return false;
+    *sum = previous + *value;
+    return true;
+}
+
+static bool fdc_total_us(bool ck, bool sk, int64_t child, int64_t self, int64_t *total)
+{
+    if (!ck || !sk) return true;
+    if (child < 0 || self < 0 || child > INT64_MAX - self) return false;
+    *total = child + self;
+    return true;
 }
 
 static bool fdc_record(struct fdc_report *r, struct fdc_profile *p,
@@ -254,7 +262,7 @@ static bool fdc_record(struct fdc_report *r, struct fdc_profile *p,
     int64_t child = 0, self = 0, total = 0, child_sum = p->child_us, self_sum = p->self_us;
     if (!fdc_pair(ck, row->value[0], row->value[1], p->child_us, &child, &child_sum) ||
         !fdc_pair(sk, row->value[2], row->value[3], p->self_us, &self, &self_sum) ||
-        (ck && sk && !fdc_add(child, self, &total))) return false;
+        !fdc_total_us(ck, sk, child, self, &total)) return false;
     p->rows++; r->rows++; p->child_us = child_sum; p->self_us = self_sum;
     if (ck) p->child_rows++;
     if (sk) p->self_rows++;

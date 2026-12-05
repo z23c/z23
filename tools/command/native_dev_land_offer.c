@@ -160,19 +160,11 @@ static bool dlr_hex_n(const char *s, size_t want)
     return s && zcl_dlr_sha_ok(s, &n) && n == want && s[n] == '\0';
 }
 
-static bool dlr_ct_equal(const void *a, const void *b, size_t n)
-{
-    const volatile uint8_t *x = a, *y = b;
-    uint8_t different = 0;
-    for (size_t i = 0; i < n; i++)
-        different |= x[i] ^ y[i];
-    return different == 0;
-}
 
 static bool dlr_ct_text(const char *a, const char *b, size_t n)
 {
     return strlen(a) == n && strlen(b) == n && a[n] == '\0' && b[n] == '\0' &&
-           dlr_ct_equal(a, b, n);
+           zcl_dev_proof_ct_equal((const uint8_t *)a, (const uint8_t *)b, n);
 }
 
 #ifndef O_NOFOLLOW
@@ -918,7 +910,7 @@ static void dlr_qual_count(struct dlr_qctx *x, const char *path,
         dlr_qual_reject(x, path, "QUALIFY_NOT_REVERIFIED");
         return;
     }
-    if (x->own_present && dlr_ct_equal(t->pub, x->own, sizeof(x->own))) {
+    if (x->own_present && zcl_dev_proof_ct_equal(t->pub, x->own, sizeof(x->own))) {
         dlr_qual_reject(x, path, "QUALIFY_SIGNER_NOT_DISTINCT");
         return;
     }

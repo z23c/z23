@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * purpose: Persist and verify signed per-group runner observations. */
+#include "dev_proof_signer.h"
 #include "dev_proof_observation_admission.h"
 
 #include "platform/time_compat.h"
@@ -17,15 +18,6 @@ static bool obs_fail(char *why, size_t cap, const char *reason)
     return false;
 }
 
-static bool obs_bytes_equal(const uint8_t *left, const uint8_t *right,
-                            size_t len)
-{
-    unsigned difference = 0;
-    if (!left || !right) return false;
-    for (size_t i = 0; i < len; i++)
-        difference |= (unsigned)(left[i] ^ right[i]);
-    return difference == 0;
-}
 
 static bool obs_root_matches(const struct zcl_dev_verdict_leaf_v1 *leaf,
                              const uint8_t expected[ZCL_DEV_PROOF_ROOT_BYTES])
@@ -33,7 +25,7 @@ static bool obs_root_matches(const struct zcl_dev_verdict_leaf_v1 *leaf,
     uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
     char why[80];
     return zcl_dev_verdict_leaf_root(leaf, derived, why, sizeof(why)) &&
-           obs_bytes_equal(derived, expected, sizeof(derived));
+           zcl_dev_proof_ct_equal(derived, expected, sizeof(derived));
 }
 
 static bool obs_store_exact(const char *store_root,
@@ -52,7 +44,7 @@ static bool obs_store_exact(const char *store_root,
                     &stored, &stored_len) == 0 &&
                  stored != NULL &&
                  stored_len == ZCL_DEV_VERDICT_LEAF_WIRE_BYTES &&
-                 obs_bytes_equal(stored, wire,
+                 zcl_dev_proof_ct_equal(stored, wire,
                                  ZCL_DEV_VERDICT_LEAF_WIRE_BYTES);
     free(stored);
     if (!exact) return obs_fail(why, why_len, "observation_store_mismatch");

@@ -61,15 +61,6 @@ static void signer_why(const char **why, const char *token)
  * values first differ. The volatile accumulator keeps the optimizer from
  * rewriting the fold into an early-exit compare. dev_proof_receipt.c
  * carries the same fold for its digests and commit hashes. */
-static bool signer_bytes_equal(const uint8_t *left, const uint8_t *right,
-                               size_t len)
-{
-    volatile uint8_t difference = 0;
-    for (size_t i = 0; i < len; i++)
-        difference = (uint8_t)(difference |
-                               (uint8_t)(left[i] ^ right[i]));
-    return difference == 0;
-}
 
 static _Atomic int crypto_policy = ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED;
 
@@ -548,9 +539,9 @@ static void signer_allow_line(const char *line, size_t end,
         return;
     }
     scan->trusted++;
-    if (target && signer_bytes_equal(key, target, sizeof(key)))
+    if (target && zcl_dev_proof_ct_equal(key, target, sizeof(key)))
         scan->found_target = true;
-    if (own_present && own && signer_bytes_equal(key, own, sizeof(key)))
+    if (own_present && own && zcl_dev_proof_ct_equal(key, own, sizeof(key)))
         scan->self_listed = true;
 }
 
@@ -682,7 +673,7 @@ bool zcl_dev_proof_signer_verify(
     if (!zcl_dev_proof_signer_public(own, &own_present, why))
         return false; /* a key file this box cannot read is not a shrug */
     bool trusted = own_present &&
-                   signer_bytes_equal(own, pubkey, sizeof(own));
+                   zcl_dev_proof_ct_equal(own, pubkey, sizeof(own));
     if (!trusted) {
         if (!signer_allow_scan(pubkey, own, own_present, &scan)) {
             signer_why(why, WHY_UNREADABLE);

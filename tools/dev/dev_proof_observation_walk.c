@@ -6,6 +6,7 @@
  * free of vcs_object calls so the pre-push hook can link it: the hook
  * verifies coverage manifests against a pair store on every push and must
  * not drag the writable-object machinery into its no-build binary. */
+#include "dev_proof_signer.h"
 #include "dev_proof_observation_walk.h"
 
 #include "base/hex.h"
@@ -42,15 +43,6 @@ static bool obs_fail(char *why, size_t cap, const char *reason)
 #define OBS_SHARD_HEX 2u
 #define OBS_NAME_HEX (OBS_LEAF_HEX - OBS_SHARD_HEX)
 
-static bool obs_bytes_equal(const uint8_t *left, const uint8_t *right,
-                            size_t len)
-{
-    unsigned difference = 0;
-    if (!left || !right) return false;
-    for (size_t i = 0; i < len; i++)
-        difference |= (unsigned)(left[i] ^ right[i]);
-    return difference == 0;
-}
 
 static bool obs_read_exact(int fd, uint8_t *out, size_t len)
 {
@@ -102,7 +94,7 @@ static bool obs_leaf_load(const char *path,
     if (!zcl_dev_verdict_leaf_parse(wire, sizeof(wire), leaf,
                                     why, sizeof(why)) ||
         !zcl_dev_verdict_leaf_root(leaf, derived, why, sizeof(why)) ||
-        !obs_bytes_equal(derived, root, sizeof(derived)))
+        !zcl_dev_proof_ct_equal(derived, root, sizeof(derived)))
         return false;
     if (leaf->group_len > ZCL_DEV_VERDICT_LEAF_GROUP_MAX) return false;
     char group[ZCL_DEV_VERDICT_LEAF_GROUP_BYTES];

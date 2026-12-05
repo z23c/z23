@@ -107,4 +107,13 @@ struct zcl_dev_proof_allowlist_state {
 bool zcl_dev_proof_signer_allowlist_state(
     struct zcl_dev_proof_allowlist_state *out, const char **why);
 
+/* Constant-time byte-slice equality using volatile XOR accumulation. */
+static inline bool zcl_dev_proof_ct_equal(const uint8_t *left, const uint8_t *right, size_t len)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < len; i++)
+        diff = (uint8_t)(diff | (uint8_t)(left[i] ^ right[i]));
+    return diff == 0;
+}
+
 #endif

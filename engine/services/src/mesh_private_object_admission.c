@@ -198,23 +198,18 @@ static enum mesh_private_object_admission_reason admission_window_refusal(
     return MESH_PRIVATE_OBJECT_ADMISSION_BAD_ARGUMENT;
 }
 
-static bool admission_request_id_equal(const uint8_t a[32], const uint8_t b[32])
-{
-    volatile uint8_t diff = 0;
-    for (size_t i = 0; i < 32; ++i)
-        diff |= a[i] ^ b[i];
-    return diff == 0;
-}
 
 static bool admission_request_id_mismatch(
     const struct mesh_private_object_offer_v1 *offer,
     const struct db_mesh_capability_grant *grant)
 {
     uint8_t expected_request[32];
-    return mesh_private_object_offer_request_id_v1_derive(
+    if (mesh_private_object_offer_request_id_v1_derive(
                offer, grant->nonce, expected_request) !=
-               MESH_PRIVATE_OBJECT_PROTO_OK ||
-           !admission_request_id_equal(expected_request, offer->request_id);
+               MESH_PRIVATE_OBJECT_PROTO_OK) return true;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < 32; ++i) diff |= expected_request[i] ^ offer->request_id[i];
+    return diff != 0;
 }
 
 static enum mesh_private_object_admission_reason admission_claim_reason(
