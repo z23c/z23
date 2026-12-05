@@ -18,6 +18,8 @@ struct zcl_dev_proof_rootless_policy {
     size_t ro_count;
     bool allow_exec;
     const char *extra_rw_dir; /* Optional second private scratch directory. */
+    const char *const *additional_rw_dirs;
+    size_t additional_rw_count;
 };
 
 enum zcl_dev_proof_rootless_backend zcl_dev_proof_rootless_backend(void);

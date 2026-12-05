@@ -78,6 +78,15 @@ static struct zcl_result validate_policy(
     const char *extra = policy->extra_rw_dir;
     if (extra && (!valid_path(extra) || strcmp(extra, "/") == 0))
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "invalid extra proof scratch directory");
+    if (policy->additional_rw_count && !policy->additional_rw_dirs)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "missing additional proof scratch directories");
+    if (rw_count > MAX_PROOF_GRANTS)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "too many proof write grants");
+    for (size_t i = 0; i < policy->additional_rw_count; ++i) {
+        const char *path = policy->additional_rw_dirs[i];
+        if (!valid_path(path) || strcmp(path, "/") == 0)
+            return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "invalid additional proof scratch directory");
+    }
     if (policy->ro_count > MAX_PROOF_GRANTS - rw_count)
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "too many proof directory grants");
     if (policy->ro_count && !policy->ro_dirs)
@@ -183,13 +192,18 @@ static struct zcl_result confine(const struct zcl_dev_proof_rootless_policy *pol
 {
     if (!policy)
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "proof confinement policy is NULL");
-    size_t rw_count = policy->extra_rw_dir ? 2u : 1u;
+    if (policy->additional_rw_count > MAX_PROOF_GRANTS - 2u)
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "too many proof write grants");
+    size_t base_count = policy->extra_rw_dir ? 2u : 1u;
+    size_t rw_count = base_count + policy->additional_rw_count;
     struct zcl_result result = validate_policy(policy, rw_count);
     if (!result.ok) return result;
     struct os_sandbox_path_rule rules[MAX_PROOF_GRANTS] = {0};
     for (size_t i = 0; i < rw_count; ++i) {
         rules[i] = (struct os_sandbox_path_rule){
-            .path = i == 0 ? policy->scratch_rw_dir : policy->extra_rw_dir,
+            .path = i == 0 ? policy->scratch_rw_dir :
+                (i == 1 && base_count == 2 ? policy->extra_rw_dir :
+                 policy->additional_rw_dirs[i - base_count]),
             .allow_read = true, .allow_write = true, .allow_create = true,
             .allow_execute = policy->allow_exec,
         };

@@ -105,6 +105,13 @@ bool zcl_dev_proof_phase_note(const char *phases_path, const char *field,
 bool zcl_dev_proof_phase_record(const char *phases_path, const char *step,
                                 const struct zcl_dev_proof_step_report *report);
 
+struct zcl_dev_proof_rootless_policy;
+struct zcl_dev_proof_step;
+bool zcl_dev_proof_step_start_exact_confined(
+    struct zcl_dev_proof_step *step, const char *root, const char *log_path,
+    const char *const argv[], const struct zcl_dev_proof_budget *budget,
+    int executable_fd, const struct zcl_dev_proof_rootless_policy *policy);
+
 #if !defined(_WIN32)
 
 #ifndef PROOF_LOG_PATH_MAX
@@ -131,7 +138,6 @@ struct zcl_dev_proof_step {
 bool zcl_dev_proof_step_start(struct zcl_dev_proof_step *step, const char *root,
                               const char *log_path, const char *const argv[],
                               const struct zcl_dev_proof_budget *budget);
-struct zcl_dev_proof_rootless_policy;
 /* Require the caller's scoped policy before exec. log_path must be fresh in
  * a trusted directory. A policy refusal exits 126 through the watched child,
  * so exit zero implies the policy was installed. */

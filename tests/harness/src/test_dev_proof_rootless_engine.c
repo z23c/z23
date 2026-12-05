@@ -1,0 +1,330 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
+ * Purpose: Prove engine policies reach the exact-executable proof child. */
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#include "test/test_core.h"
+#include "dev_proof_budget.h"
+#include "dev_proof_rootless_engine.h"
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int check_armed(void)
+{
+    static const char *const names[] = {
+        "ZCL_DEV_PROOF_ROOTLESS", "ZCL_DEV_PROOF_WARM_STORE", "ZCL_DEV_PROOF_VERDICT_MMR"
+    };
+    char *saved[3] = {0};
+    int failures = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        const char *value = getenv(names[i]);
+        if (value && !(saved[i] = strdup(value))) {
+            for (size_t j = 0; j < i; ++j) free(saved[j]);
+            return 1;
+        }
+    }
+    TEST("each rootless engine opt-in independently arms confinement") {
+        for (size_t i = 0; i < 3; ++i) ASSERT_EQ(unsetenv(names[i]), 0);
+        ASSERT(!zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(setenv(names[0], "1", 1), 0);
+        ASSERT(zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(unsetenv(names[0]), 0);
+        ASSERT_EQ(setenv(names[1], "/fixture/warm", 1), 0);
+        ASSERT(zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(unsetenv(names[1]), 0);
+        ASSERT_EQ(setenv(names[2], "/fixture/mmr", 1), 0);
+        ASSERT(zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(unsetenv(names[2]), 0);
+        ASSERT_EQ(setenv(names[0], "0", 1), 0);
+        ASSERT(!zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(setenv(names[0], "true", 1), 0);
+        ASSERT(!zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(unsetenv(names[0]), 0);
+        ASSERT_EQ(setenv(names[1], "", 1), 0);
+        ASSERT(!zcl_dev_rootless_confinement_armed());
+        ASSERT_EQ(setenv(names[2], "", 1), 0);
+        ASSERT(!zcl_dev_rootless_confinement_armed());
+        PASS();
+    }
+_test_next:;
+    for (size_t i = 0; i < 3; ++i) {
+        if (saved[i]) { (void)setenv(names[i], saved[i], 1); free(saved[i]); }
+        else (void)unsetenv(names[i]);
+    }
+    return failures;
+}
+
+enum engine_dir { GENERATION, LOGS, SCRATCH, STATE, ENGINE_DIR_COUNT };
+static bool path_under_shm(const char *path)
+{
+    return strncmp(path, "/dev/shm", 8) == 0 && (path[8] == '\0' || path[8] == '/');
+}
+
+static bool engine_non_shm_dir(const char *candidate, char out[PATH_MAX])
+{
+    return candidate && candidate[0] && realpath(candidate, out) && !path_under_shm(out);
+}
+
+/* /dev/shm is intentionally writable in engine policies, and dev_proof's
+ * test runner can stage cwd under /dev/shm/z23p. Keep protected fixture
+ * state outside /dev/shm even when cwd is on /dev/shm. */
+static bool engine_make_tmpdir(char *base, size_t cap)
+{
+    char cwd[PATH_MAX], root[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) && engine_non_shm_dir(cwd, root) &&
+        (mkdir("test-tmp", 0700) == 0 || errno == EEXIST)) {
+        int n = snprintf(base, cap, "%s/test-tmp/dev_proof_rootless_engine_XXXXXX", root);
+        if (n >= 0 && (size_t)n < cap && mkdtemp(base) != NULL) return true;
+    }
+    if (!engine_non_shm_dir(getenv("TMPDIR"), root) && !engine_non_shm_dir(P_tmpdir, root))
+        return false;
+    int n = snprintf(base, cap, "%s/z23_dev_proof_rootless_engine_XXXXXX", root);
+    if (n < 0 || (size_t)n >= cap) { base[0] = 0; return false; }
+    return mkdtemp(base) != NULL;
+}
+
+struct engine_fixture {
+    char base[PATH_MAX];
+    char dir[ENGINE_DIR_COUNT][PATH_MAX + 32];
+    char file[ENGINE_DIR_COUNT][PATH_MAX + 64];
+    char protected_dir[3][PATH_MAX + 64];
+    char protected_file[3][PATH_MAX + 80];
+};
+
+static bool engine_fixture_open(struct engine_fixture *fx, const char *base)
+{
+    static const char *const names[] = { "generation", "logs", "scratch", "state" };
+    if (!realpath(base, fx->base)) return false;
+    for (size_t i = 0; i < ENGINE_DIR_COUNT; ++i) {
+        snprintf(fx->dir[i], sizeof(fx->dir[i]), "%s/%s", fx->base, names[i]);
+        snprintf(fx->file[i], sizeof(fx->file[i]), "%s/probe", fx->dir[i]);
+        if (mkdir(fx->dir[i], 0700) != 0) return false;
+    }
+    static const char *const protected_names[] = { "signer", "warm", "vmmr" };
+    for (size_t i = 0; i < 3; ++i) {
+        snprintf(fx->protected_dir[i], sizeof(fx->protected_dir[i]), "%s/%s",
+                 fx->dir[STATE], protected_names[i]);
+        snprintf(fx->protected_file[i], sizeof(fx->protected_file[i]), "%s/probe",
+                 fx->protected_dir[i]);
+        if (mkdir(fx->protected_dir[i], 0700) != 0) return false;
+        int fd = open(fx->protected_file[i], O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0) return false;
+        ssize_t n = write(fd, "secret", 6);
+        if (close(fd) != 0 || n != 6) return false;
+    }
+    return true;
+}
+
+static bool engine_policy(const struct engine_fixture *fx,
+                          struct zcl_dev_rootless_engine_policy *out,
+                          char *why, size_t cap)
+{
+    return zcl_dev_rootless_build_policy(fx->dir[GENERATION], fx->dir[LOGS],
+                                         fx->dir[SCRATCH], fx->dir[STATE],
+                                         out, why, cap);
+}
+
+static int check_policy(void)
+{
+    int failures = 0;
+    char base[PATH_MAX] = "";
+    TEST("engine policy rejects protected-state overlap and invalid roots") {
+        struct engine_fixture fx;
+        struct zcl_dev_rootless_engine_policy policy;
+        char why[256];
+        ASSERT(engine_make_tmpdir(base, sizeof(base)));
+        ASSERT(engine_fixture_open(&fx, base));
+        ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
+        ASSERT(policy.policy.allow_exec);
+        ASSERT(!zcl_dev_rootless_build_policy("", fx.dir[LOGS],
+                    fx.dir[SCRATCH], fx.dir[STATE], &policy, why, sizeof(why)));
+        ASSERT(why[0]);
+        ASSERT(!zcl_dev_rootless_build_policy(fx.dir[GENERATION], fx.dir[LOGS],
+                    fx.dir[STATE], fx.dir[STATE], &policy, why, sizeof(why)));
+        ASSERT(why[0]);
+        ASSERT(!zcl_dev_rootless_build_policy(fx.base, fx.dir[LOGS],
+                    fx.dir[SCRATCH], fx.dir[STATE], &policy, why, sizeof(why)));
+        ASSERT(why[0]);
+        ASSERT(!zcl_dev_rootless_build_policy("missing-relative-generation", fx.dir[LOGS],
+                    fx.dir[SCRATCH], fx.dir[STATE], &policy, why, sizeof(why)));
+        ASSERT(why[0]);
+        PASS();
+    }
+_test_next:;
+    if (base[0]) (void)test_rm_rf_recursive(base);
+    return failures;
+}
+
+static int check_exact_child_refusal(void)
+{
+    int failures = 0;
+    char base[PATH_MAX] = "";
+    int executable = -1;
+    TEST("exact confined launch fails closed when setup is unavailable") {
+        struct engine_fixture fx;
+        struct zcl_dev_rootless_engine_policy policy;
+        struct zcl_dev_proof_step step = {0};
+        const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(5000, 1000);
+        const char *argv[] = {"/bin/sh", "-c", "printf ran > \"$1\"", "sh",
+                              fx.file[GENERATION], NULL};
+        char why[256], log[PATH_MAX + 64];
+        ASSERT(engine_make_tmpdir(base, sizeof(base)));
+        ASSERT(engine_fixture_open(&fx, base));
+        ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
+        snprintf(log, sizeof(log), "%s/child.log", fx.dir[LOGS]);
+        executable = open("/bin/sh", O_RDONLY);
+        ASSERT(executable > STDERR_FILENO);
+#if defined(__linux__)
+        policy.policy.scratch_rw_dir = fx.file[SCRATCH];
+#endif
+        bool started = zcl_dev_proof_step_start_exact_confined(&step,
+            fx.dir[GENERATION], log, argv, &budget, executable, &policy.policy);
+#if defined(__APPLE__)
+        int launch_errno = errno;
+        if (started) (void)zcl_dev_proof_steps_wait(&step, 1);
+        ASSERT(!started);
+        ASSERT_EQ(launch_errno, ENOTSUP);
+        ASSERT(access(log, F_OK) != 0 && errno == ENOENT);
+#else
+        ASSERT(started);
+        ASSERT_EQ(zcl_dev_proof_steps_wait(&step, 1), 0u);
+        ASSERT_EQ(step.report.rc, 126);
+#endif
+        ASSERT(access(fx.file[GENERATION], F_OK) != 0 && errno == ENOENT);
+        PASS();
+    }
+_test_next:;
+    if (executable >= 0) close(executable);
+    if (base[0]) (void)test_rm_rf_recursive(base);
+    return failures;
+}
+
+static void engine_restore_env(const char *name, char *saved)
+{
+    if (saved) { (void)setenv(name, saved, 1); free(saved); }
+    else (void)unsetenv(name);
+}
+
+#if defined(__linux__)
+static bool engine_denials_logged(const char *log)
+{
+    char output[16384];
+    int fd = open(log, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, output, sizeof(output) - 1);
+    int closed = close(fd);
+    if (n < 0 || closed != 0) return false;
+    output[n] = 0;
+    size_t count = 0;
+    for (const char *p = output; (p = strstr(p, "Permission denied")); ++p) ++count;
+    return count == 9;
+}
+
+static int check_exact_child(bool wrapper)
+{
+    int failures = 0;
+    char base[PATH_MAX] = "";
+    int executable = -1;
+    const char *warm_value = getenv("ZCL_DEV_PROOF_WARM_STORE");
+    const char *mmr_value = getenv("ZCL_DEV_PROOF_VERDICT_MMR");
+    char *saved_warm = warm_value ? strdup(warm_value) : NULL;
+    char *saved_mmr = mmr_value ? strdup(mmr_value) : NULL;
+    if ((warm_value && !saved_warm) || (mmr_value && !saved_mmr)) {
+        free(saved_warm); free(saved_mmr); return 1;
+    }
+    TEST(wrapper ? "engine wrapper dispatch installs exact child confinement" :
+                   "exact engine child writes private roots and kernel denies verifier state") {
+        struct engine_fixture fx;
+        struct zcl_dev_rootless_engine_policy policy;
+        struct zcl_dev_proof_step step = {0};
+        const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(5000, 1000);
+        char why[256], log[PATH_MAX + 64];
+        ASSERT(engine_make_tmpdir(base, sizeof(base)));
+        ASSERT(engine_fixture_open(&fx, base));
+        ASSERT_EQ(setenv("ZCL_DEV_PROOF_WARM_STORE", fx.protected_dir[1], 1), 0);
+        ASSERT_EQ(setenv("ZCL_DEV_PROOF_VERDICT_MMR", fx.protected_dir[2], 1), 0);
+        ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
+        snprintf(log, sizeof(log), "%s/child.log", fx.dir[LOGS]);
+        executable = open("/bin/sh", O_RDONLY);
+        ASSERT(executable >= 0);
+        const char *argv[] = {"/bin/sh", "-c",
+            "LC_ALL=C; export LC_ALL\n"
+            "printf generation > \"$1\" && printf log > \"$2\" && "
+            "printf scratch > \"$3\" || exit 20\n"
+            "shift 3\n"
+            "for protected do\n"
+            "if (: < \"$protected\"); then exit 21; fi\n"
+            "if (: > \"$protected\"); then exit 22; fi\n"
+            "if (: > \"$protected.new\"); then exit 23; fi\n"
+            "done\n",
+            "sh", fx.file[GENERATION], fx.file[LOGS], fx.file[SCRATCH],
+            fx.protected_file[0], fx.protected_file[1], fx.protected_file[2], NULL};
+        bool started;
+        if (wrapper)
+            started = zcl_dev_rootless_step_start_exact(&step, fx.dir[GENERATION],
+                log, argv, &budget, executable, fx.dir[LOGS], fx.dir[SCRATCH], fx.dir[STATE]);
+        else
+            started = zcl_dev_proof_step_start_exact_confined(&step, fx.dir[GENERATION],
+                log, argv, &budget, executable, &policy.policy);
+        ASSERT(started);
+        ASSERT_EQ(zcl_dev_proof_steps_wait(&step, 1), 1u);
+        ASSERT(step.finished);
+        ASSERT_EQ(step.report.rc, 0);
+        struct stat st;
+        for (size_t i = 0; i < 3; ++i) {
+            char fresh[PATH_MAX + 96];
+            ASSERT(stat(fx.protected_file[i], &st) == 0 && st.st_size == 6);
+            snprintf(fresh, sizeof(fresh), "%s.new", fx.protected_file[i]);
+            ASSERT(access(fresh, F_OK) != 0);
+        }
+        ASSERT(engine_denials_logged(log));
+        for (size_t i = 0; i < STATE; ++i) ASSERT(access(fx.file[i], F_OK) == 0);
+        PASS();
+    }
+_test_next:;
+    if (executable >= 0) close(executable);
+    engine_restore_env("ZCL_DEV_PROOF_WARM_STORE", saved_warm);
+    engine_restore_env("ZCL_DEV_PROOF_VERDICT_MMR", saved_mmr);
+    if (base[0]) (void)test_rm_rf_recursive(base);
+    return failures;
+}
+#endif
+
+static int engine_checks_with_private_state(void)
+{
+    const char *previous = getenv("XDG_STATE_HOME");
+    char *saved = previous ? strdup(previous) : NULL;
+    if (previous && !saved) return 1;
+    char base[PATH_MAX] = "", z23[PATH_MAX + 16], dev[PATH_MAX + 32];
+    int failures = 1;
+    if (engine_make_tmpdir(base, sizeof(base))) {
+        snprintf(z23, sizeof(z23), "%s/z23", base);
+        snprintf(dev, sizeof(dev), "%s/dev", z23);
+        if (mkdir(z23, 0700) == 0 && mkdir(dev, 0700) == 0 &&
+            setenv("XDG_STATE_HOME", base, 1) == 0) {
+            failures = check_armed() + check_policy() + check_exact_child_refusal();
+#if defined(__linux__)
+            failures += check_exact_child(false);
+            failures += check_exact_child(true);
+#endif
+        }
+    }
+    engine_restore_env("XDG_STATE_HOME", saved);
+    if (base[0]) (void)test_rm_rf_recursive(base);
+    return failures;
+}
+#endif
+
+int test_dev_proof_rootless_engine(void)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    return engine_checks_with_private_state();
+#else
+    return 0;
+#endif
+}

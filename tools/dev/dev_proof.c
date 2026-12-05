@@ -19,6 +19,7 @@
 #include "dev_git_tree.h"
 #include "dependency_links.h"
 #include "dev_proof_budget.h"
+#include "dev_proof_rootless_engine.h"
 #include "dev_proof_retry_evidence.h"
 #include "dev_proof_observation.h"
 #include "dev_proof_verdict_mmr.h"
@@ -7403,7 +7404,7 @@ bool zcl_dev_proof_test_warm_start(const char *root, const char *parent,
  * script's own contract ("never fails a build"): a failure here is not a
  * generation-prepare failure, it just falls back to the previous lazy,
  * single-caller bootstrap the first make invocation still performs. */
-static void generation_zcc_bootstrap(const char *generation)
+static void generation_zcc_bootstrap(const struct proof_paths *paths, const char *generation)
 {
     char bin_dir[PATH_MAX];
     if (!generation ||
@@ -7412,8 +7413,16 @@ static void generation_zcc_bootstrap(const char *generation)
         return;
     if (setenv("ZCL_BIN_DIR", bin_dir, 1) != 0) return;
     const char *argv[] = {"tools/dev/zcc_bootstrap.sh", NULL};
-    struct zcl_devloop_process_result result = {0};
-    (void)zcl_devloop_process_run(generation, argv, 60000, &result);
+    if (zcl_dev_rootless_confinement_armed()) {
+        char log[PATH_MAX];
+        const struct zcl_dev_proof_budget budget = { .budget_ms = 60000, .ceiling_ms = 60000 };
+        if (snprintf(log, sizeof(log), "%s/zcc-bootstrap.log", paths->logs) < (int)sizeof(log) &&
+            (unlink(log) == 0 || errno == ENOENT))
+            (void)zcl_dev_rootless_run_watched(generation, log, argv, &budget, NULL, paths->logs, generation, paths->state);
+    } else {
+        struct zcl_devloop_process_result result = {0};
+        (void)zcl_devloop_process_run(generation, argv, 60000, &result);
+    }
     (void)unsetenv("ZCL_BIN_DIR");
 }
 
@@ -8008,26 +8017,8 @@ static bool dp_docs_tools_present(const char *generation,
     return true;
 }
 
-/* The checkers read only the sealed generation and write only their own
- * temporaries, so they need not hold the proof's serial path. They start
- * together as proof steps at the very end of generation_prepare(), after
- * the last write it makes into the generation, and are joined before the
- * first step that builds in it (the closure refresh build, or the
- * dimensions). Between those points the proof writes into the generation
- * only untracked files no checker reads: the native source snapshot under
- * .codeindex/ (a directory the inventory scanner prunes) and the
- * source-identity batch tool under build/bin/; every other checker reads
- * tracked files or named docs. Nothing about the verdict moves:
- *   - a watcher thread polls the steps from the moment they start, so a
- *     checker still running at its deadline is killed then and refused as
- *     a timeout, exactly as the serial capture's own deadline did, even
- *     when the join comes later; if no watcher can be started the checkers
- *     are waited for at once, which is the serial order;
- *   - the join judges the checkers in list order, so the first checker
- *     that is not clean names the refusal;
- *   - a checker whose script is absent refuses at its own position, and
- *     none after it is started, because no later result could change that
- *     answer. */
+/* Checkers start after generation preparation, are watched to their deadline,
+ * and are joined in list order before building in the generation. */
 enum dp_docs_fresh_slot {
     DP_DOCS_FRESH_UNSTARTED = 0,
     DP_DOCS_FRESH_PATH_INVALID,
@@ -8037,6 +8028,7 @@ enum dp_docs_fresh_slot {
 };
 
 struct dp_docs_fresh_run {
+    const char *state;
     struct zcl_dev_proof_step steps[DP_DOCS_FRESH_N];
     enum dp_docs_fresh_slot slots[DP_DOCS_FRESH_N];
     char log_dir[PATH_MAX];
@@ -8103,8 +8095,8 @@ static enum dp_docs_fresh_slot dp_docs_fresh_start_one(
         .ceiling_ms = 0,
         .no_progress_ms = 0,
     };
-    return zcl_dev_proof_step_start(&run->steps[index], generation, log_path,
-                                    argv, &budget)
+    return zcl_dev_rootless_step_start(&run->steps[index], generation, log_path,
+                                    argv, &budget, run->log_dir, generation, run->state)
                ? DP_DOCS_FRESH_STARTED
                : DP_DOCS_FRESH_START_FAILED;
 }
@@ -8121,9 +8113,11 @@ static void *dp_docs_fresh_watch(void *opaque)
 
 static bool dp_docs_fresh_start(struct dp_docs_fresh_run *run,
                                 const char *generation, const char *log_dir,
+                                const char *state,
                                 int64_t timeout_ms, char *why, size_t why_len)
 {
     memset(run, 0, sizeof(*run));
+    run->state = state;
     if (!dp_docs_tools_present(generation, why, why_len)) return false;
     if (!log_dir || !log_dir[0] || timeout_ms <= 0 ||
         snprintf(run->log_dir, sizeof(run->log_dir), "%s", log_dir) >=
@@ -8273,7 +8267,7 @@ bool zcl_dev_proof_test_generation_docs_fresh(const char *generation,
                                               char *why, size_t why_len)
 {
     struct dp_docs_fresh_run run;
-    return dp_docs_fresh_start(&run, generation, generation,
+    return dp_docs_fresh_start(&run, generation, generation, generation,
                                DP_DOCS_FRESH_TIMEOUT_MS, why, why_len) &&
            dp_docs_fresh_join(&run, why, why_len);
 }
@@ -8378,7 +8372,7 @@ bool zcl_dev_proof_test_docs_fresh_overlapped(const char *generation,
     struct proof_paths paths;
     memset(&paths, 0, sizeof(paths));
     struct dp_docs_fresh_run run;
-    if (!dp_docs_fresh_start(&run, generation, generation, timeout_ms, why,
+    if (!dp_docs_fresh_start(&run, generation, generation, generation, timeout_ms, why,
                              why_len))
         return false;
     /* The proof's own steps between the start and the join. */
@@ -8662,7 +8656,7 @@ static bool generation_prepare(const struct proof_paths *paths,
     /* Close the lazy-bootstrap race before any dimension's `make` process
      * exists for this generation (see generation_zcc_bootstrap). */
     stage_started_us = platform_time_monotonic_us();
-    generation_zcc_bootstrap(generation);
+    generation_zcc_bootstrap(paths, generation);
     /* Stamp the generation as taken before the slow preparation below.
      * The .z23p pool is shared by every checkout under this parent, so a
      * sibling lane's reaper may look at this directory at any moment;
@@ -8689,7 +8683,7 @@ static bool generation_prepare(const struct proof_paths *paths,
     /* Only now, after the last write this function makes into the
      * generation (the zcc bootstrap, the taken stamp, any warm seed), do
      * the docs-fresh checkers start; dp_docs_fresh_settle() joins them. */
-    return dp_docs_fresh_start(docs, generation, paths->logs,
+    return dp_docs_fresh_start(docs, generation, paths->logs, paths->state,
                                DP_DOCS_FRESH_TIMEOUT_MS, why, why_len);
 }
 
@@ -8705,7 +8699,7 @@ static int run_step(const struct proof_paths *paths, const char *root,
 {
     struct zcl_dev_proof_step_report local = {0};
     if (!report) report = &local;
-    int rc = zcl_dev_proof_run_watched(root, log_path, argv, budget, report);
+    int rc = zcl_dev_rootless_run_watched(root, log_path, argv, budget, report, paths ? paths->logs : root, root, paths ? paths->state : NULL);
     if (paths && paths->phases[0])
         (void)zcl_dev_proof_phase_record(paths->phases, step, report);
     char key[PROOF_TIMING_KEY_MAX];
@@ -10416,7 +10410,7 @@ static bool dimension_start(const struct proof_paths *paths,
         proof_why(why, why_len, "child_log_stale_unremovable");
         return false;
     }
-    if (!zcl_dev_proof_step_start(&run->step, root, run->log, argv, budget)) {
+    if (!zcl_dev_rootless_step_start(&run->step, root, run->log, argv, budget, paths->logs, root, paths->state)) {
         proof_whyf(why, why_len, "child_proof_%s_could_not_start", run->name);
         return false;
     }
@@ -12014,7 +12008,7 @@ bool zcl_dev_proof_test_worker_plan(const char *submit, const char *generation,
     w->paths = &paths;
     w->generation = generation;
     w->docs = &docs;
-    bool ok = !check_docs || dp_docs_fresh_start(&docs, generation, generation,
+    bool ok = !check_docs || dp_docs_fresh_start(&docs, generation, generation, generation,
         DP_DOCS_FRESH_TIMEOUT_MS, why, why_len);
     if (ok) ok = dp_worker_plan(w, files, count, true, why, why_len);
     ok = dp_worker_docs_verdict(&docs, &paths, ok, why, why_len);
@@ -14043,7 +14037,7 @@ static bool dp_worker_failure_screen(struct dp_worker *w,
     for (unsigned i = 0; i < 2; ++i) {
         if (snprintf(screen[i], sizeof screen[i], "%s/%s.test-screen-%u.log",
                      w->execution.logs, w->execution.key, i + 1) >= (int)sizeof screen[i]) return false;
-        int rc = zcl_dev_proof_run_watched(w->execution.root, screen[i], argv, &screen_budget, &report);
+        int rc = zcl_dev_rootless_run_watched(w->execution.root, screen[i], argv, &screen_budget, &report, w->execution.logs, w->execution.root, w->paths->state);
         w->test_children_started++;
         if (!dp_screen_group_failed(screen[i], group, rc, report.cause)) return false;
     }
@@ -15637,6 +15631,7 @@ static bool proof_worker(struct proof_paths *paths,
                          char *why, size_t why_len)
 {
     paths->identity = proof_worker_reset_phases(paths);
+    (void)zcl_dev_proof_phase_note(paths->phases, "rootless_confinement", zcl_dev_rootless_confinement_armed() ? "enforced" : "off");
     if (paths->identity == PROOF_IDENTITY_REFUSED) {
         proof_why(why, why_len, "proof_phases_reset_failed");
         return false;

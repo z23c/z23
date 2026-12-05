@@ -558,9 +558,28 @@ static bool proof_step_prepare(struct zcl_dev_proof_step *step, const char *root
 static void proof_step_child_confine(const struct zcl_dev_proof_rootless_policy *policy)
 {
     char why[256];
+    if (setenv("TMPDIR", policy->scratch_rw_dir, 1) != 0) _exit(126);
     if (zcl_dev_proof_rootless_confine_child(policy, why, sizeof(why))) return;
     (void)dprintf(STDERR_FILENO, "proof step: rootless confinement failed: %s\n", why);
     _exit(126);
+}
+
+static void proof_step_child_stdio(const char *log_path, int log_flags,
+                                   int failure_rc)
+{
+    int fd = open(log_path, O_WRONLY | O_CREAT | O_CLOEXEC | log_flags, 0600);
+    if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
+        dup2(fd, STDERR_FILENO) < 0)
+        _exit(failure_rc);
+    if (fd > STDERR_FILENO) close(fd);
+    int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
+        (void)dprintf(STDERR_FILENO,
+                      "proof step: inert stdin setup failed: %s\n",
+                      strerror(errno));
+        _exit(failure_rc);
+    }
+    if (input > STDERR_FILENO) close(input);
 }
 
 static void proof_step_child_exec(const char *root, const char *log_path,
@@ -568,33 +587,21 @@ static void proof_step_child_exec(const char *root, const char *log_path,
                                    int executable_fd,
                                    const struct zcl_dev_proof_rootless_policy *policy)
 {
-    if (setsid() < 0 || chdir(root) != 0) _exit(127);
+    const int failure_rc = policy ? 126 : 127;
+    if (setsid() < 0 || chdir(root) != 0) _exit(failure_rc);
     struct rlimit stack = {.rlim_cur = RLIM_INFINITY,
                            .rlim_max = RLIM_INFINITY};
     (void)setrlimit(RLIMIT_STACK, &stack);
-    int log_flags = policy ? O_EXCL : O_TRUNC;
-    int fd = open(log_path, O_WRONLY | O_CREAT | O_CLOEXEC | log_flags, 0600);
-    if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
-        dup2(fd, STDERR_FILENO) < 0)
-        _exit(127);
-    if (fd > STDERR_FILENO) close(fd);
+    proof_step_child_stdio(log_path, policy ? O_EXCL : O_TRUNC, failure_rc);
     /* A sandbox does not revoke inherited descriptors. Keep only the log,
      * inert stdin, and the exact executable until exec. */
-    int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
-        (void)dprintf(STDERR_FILENO,
-                      "proof step: inert stdin setup failed: %s\n",
-                      strerror(errno));
-        _exit(127);
-    }
-    if (input > STDERR_FILENO) close(input);
     if (!(executable_fd >= 0
               ? os_proc_close_inherited_fds_except(executable_fd)
               : os_proc_close_inherited_fds())) {
         (void)dprintf(STDERR_FILENO,
                       "proof step: descriptor confinement failed: %s\n",
                       strerror(errno));
-        _exit(127);
+        _exit(failure_rc);
     }
     if (policy) proof_step_child_confine(policy);
     if (executable_fd >= 0) {
@@ -603,7 +610,7 @@ static void proof_step_child_exec(const char *root, const char *log_path,
     } else {
         execvp(argv[0], (char *const *)argv);
     }
-    _exit(127);
+    _exit(failure_rc);
 }
 
 static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
@@ -625,7 +632,7 @@ static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
         }
     }
 #if defined(__APPLE__)
-    if (executable_fd >= 0) {
+    if (executable_fd >= 0 && !policy) {
         int64_t child = -1;
         if (!zcl_devloop_process_spawn_fd_attested(root, executable_fd, argv,
                                                     log_path, &child)) {
@@ -883,3 +890,25 @@ int zcl_dev_proof_run_watched(const char *root, const char *log_path,
 }
 
 #endif /* !_WIN32 */
+
+bool zcl_dev_proof_step_start_exact_confined(
+    struct zcl_dev_proof_step *step, const char *root, const char *log_path,
+    const char *const argv[], const struct zcl_dev_proof_budget *budget,
+    int executable_fd, const struct zcl_dev_proof_rootless_policy *policy)
+{
+#if defined(_WIN32)
+    (void)step; (void)root; (void)log_path; (void)argv;
+    (void)budget; (void)executable_fd; (void)policy;
+    return false;
+#elif defined(__APPLE__)
+    /* macOS has no exact-FD exec after applying Seatbelt in the child. */
+    (void)step; (void)root; (void)log_path; (void)argv;
+    (void)budget; (void)executable_fd; (void)policy;
+    errno = ENOTSUP;
+    return false;
+#else
+    if (executable_fd < 0 || !policy) { errno = EINVAL; return false; }
+    return proof_step_start_impl(step, root, log_path, argv, budget,
+                                 executable_fd, policy);
+#endif
+}
