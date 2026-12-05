@@ -1851,6 +1851,75 @@ static int test_app_menu_render(void)
         ASSERT(cr_max_line_width(out) <= 80);
         PASS();
     }
+    TEST("app.list shows copy build modes and preserves minimal copy rows") {
+        size_t n = cr_app_render("app.list",
+            "{\"launchable\":[],\"copies\":["
+            "{\"name\":\"my-app\",\"build_mode\":\"recipe\","
+            "\"cross_device_portable\":true},"
+            "{\"name\":\"my-make\",\"build_mode\":\"makefile\","
+            "\"cross_device_portable\":false},"
+            "{\"name\":\"my-none\",\"build_mode\":\"none\","
+            "\"cross_device_portable\":false},"
+            "{\"name\":\"legacy\"}]}", out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "my-app (recipe, portable)") != NULL);
+        ASSERT(strstr(out, "my-make (makefile, host-only)") != NULL);
+        ASSERT(strstr(out, "my-none (none)") != NULL);
+        ASSERT(strstr(out, "my-none (none, host-only)") == NULL);
+        ASSERT(strstr(out, "legacy") != NULL);
+        ASSERT(strstr(out, "legacy (") == NULL);
+        for (const unsigned char *p = (const unsigned char *)out; *p; p++)
+            ASSERT(*p < 128);
+        ASSERT(cr_max_line_width(out) <= 80);
+        PASS();
+    }
+    TEST("app.list keeps two long copy names and build tags whole at 80 columns") {
+        size_t n = cr_app_render("app.list",
+            "{\"launchable\":[],\"copies\":["
+            "{\"name\":\"recipe-copy-abcdefghijklmnopqrst\","
+            "\"build_mode\":\"recipe\",\"cross_device_portable\":true},"
+            "{\"name\":\"makefile-copy-abcdefghijklmnopqr\","
+            "\"build_mode\":\"makefile\",\"cross_device_portable\":false}]}",
+            out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "recipe-copy-abcdefghijklmnopqrst (recipe, portable)") != NULL);
+        ASSERT(strstr(out, "makefile-copy-abcdefghijklmnopqr (makefile, host-only)") != NULL);
+        ASSERT(cr_max_line_width(out) <= 80);
+        PASS();
+    }
+    TEST("app.inspect shows a portable recipe copy") {
+        size_t n = cr_app_render("app.inspect",
+            "{\"app_id\":\"my-app\",\"build_mode\":\"recipe\","
+            "\"cross_device_portable\":true}", out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "build mode") != NULL);
+        ASSERT(strstr(out, "recipe") != NULL);
+        ASSERT(strstr(out, "cross-device") != NULL);
+        ASSERT(strstr(out, "yes") != NULL);
+        PASS();
+    }
+    TEST("app.inspect shows a host-local makefile copy") {
+        size_t n = cr_app_render("app.inspect",
+            "{\"app_id\":\"my-make\",\"build_mode\":\"makefile\","
+            "\"cross_device_portable\":false}", out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "build mode") != NULL);
+        ASSERT(strstr(out, "makefile") != NULL);
+        ASSERT(strstr(out, "cross-device") != NULL);
+        ASSERT(strstr(out, "no") != NULL);
+        PASS();
+    }
+    TEST("app.inspect shows a copy with no build mode") {
+        size_t n = cr_app_render("app.inspect",
+            "{\"app_id\":\"my-none\",\"build_mode\":\"none\","
+            "\"cross_device_portable\":false}", out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "build mode") != NULL);
+        ASSERT(strstr(out, "none") != NULL);
+        ASSERT(strstr(out, "cross-device") != NULL);
+        ASSERT(strstr(out, "no") != NULL);
+        PASS();
+    }
     TEST("app.seed plan says what happens and the exact confirming command") {
         /* wide, so the pasteable command is on one line */
         size_t n = cr_app_render_w(240, "app.seed",

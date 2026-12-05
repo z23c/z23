@@ -2160,6 +2160,37 @@ static void app_list_names(char *out, size_t cap,
     }
 }
 
+static bool app_list_copy_rows(struct buf *b,
+                               const struct zcl_cli_render_env *e,
+                               const struct json_value *copies)
+{
+    bool labeled = false;
+    for (size_t i = 0; copies && copies->type == JSON_ARR &&
+                       i < copies->num_children; i++) {
+        if (json_get(json_at(copies, i), "build_mode")) {
+            labeled = true;
+            break;
+        }
+    }
+    for (size_t i = 0; labeled && i < copies->num_children; i++) {
+        const struct json_value *copy = json_at(copies, i);
+        const char *name = lab_str(json_get(copy, "name"));
+        const char *mode = json_get_str(json_get(copy, "build_mode"));
+        char label[512];
+        if (mode && strcmp(mode, "none") == 0)
+            (void)snprintf(label, sizeof(label), "%s (none)", name);
+        else if (mode && (strcmp(mode, "recipe") == 0 ||
+                          strcmp(mode, "makefile") == 0))
+            (void)snprintf(label, sizeof(label), "%s (%s, %s)", name, mode,
+                           json_get_bool(json_get(copy, "cross_device_portable"))
+                               ? "portable" : "host-only");
+        else
+            (void)snprintf(label, sizeof(label), "%s", name);
+        emit_kv_wrap(b, e, 10, i ? "" : "your copies", label);
+    }
+    return labeled;
+}
+
 static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
                             const struct json_value *root)
 {
@@ -2190,9 +2221,12 @@ static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
                 "https://127.0.0.1:8443/<name> (-httpsport sets the port); "
                 "app open and app copy are for desktop apps");
     }
-    app_list_names(names, sizeof(names), json_get(data, "copies"), "name");
-    if (names[0])
-        emit_kv(b, e, 10, "your copies", names);
+    const struct json_value *copies = json_get(data, "copies");
+    if (!app_list_copy_rows(b, e, copies)) {
+        app_list_names(names, sizeof(names), copies, "name");
+        if (names[0])
+            emit_kv(b, e, 10, "your copies", names);
+    }
     const char *next = json_get_str(json_get(data, "next"));
     if (next && next[0]) {
         buf_putc(b, '\n');
@@ -2243,6 +2277,11 @@ static void render_app_inspect(struct buf *b,
     app_kv_field(b, e, 9, "authority", data, "authority");
     app_kv_field(b, e, 9, "manifest", data, "manifest");
     app_kv_field(b, e, 9, "program", data, "path");
+    if (json_get(data, "build_mode")) {
+        app_kv_field(b, e, 12, "build mode", data, "build_mode");
+        emit_kv(b, e, 12, "cross-device",
+                app_yes_no(json_get(data, "cross_device_portable")));
+    }
     const char *hint = lab_str(json_get(data, "build_hint"));
     if (hint[0]) {
         buf_putc(b, '\n');
