@@ -796,7 +796,7 @@ static void catch_up_flush_trailing(struct catch_up_ctx *c)
         (void)bip_replay_commit(c);   /* sets c.error on failure */
 }
 
-/* Always persist last_catch_up_ms (one tiny standalone txn). */
+/* Persist the duration of the last catch-up that processed events. */
 static void catch_up_persist_elapsed(block_index_projection_t *p,
                                      int64_t elapsed)
 {
@@ -934,8 +934,8 @@ static uint64_t bip_catch_up(block_index_projection_t *p, bool (*stop)(void *),
                 "event(s) had no prior row (durable-log ordering defect; "
                 "skipped, cursor still advanced)\n", c.status_orphans);
 
-    int64_t elapsed = mono_now_ms() - t0;
-    catch_up_persist_elapsed(p, elapsed);
+    if (c.events_seen > 0)
+        catch_up_persist_elapsed(p, mono_now_ms() - t0);
 
     catch_up_checkpoint_wal(&c, rc);
 

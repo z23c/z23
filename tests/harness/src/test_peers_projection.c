@@ -439,10 +439,25 @@ static int t_add_drop_replay(void)
     PP_CHECK("get observed",
              peers_projection_get(p, ip, 8033, &services, &seen, &height) &&
              services == 9 && seen == 1700000001LL && height == 321);
-    PP_CHECK("idempotent catch up", peers_projection_catch_up(p) != UINT64_MAX);
+    char wal_path[sizeof(proj_path) + sizeof("-wal")];
+    snprintf(wal_path, sizeof(wal_path), "%s-wal", proj_path);
+    struct stat before, after;
+    bool have_wal = stat(wal_path, &before) == 0;
+    uint64_t end = event_log_size(log);
+    bool idle_ok = true;
+    for (int tick = 0; tick < 16; tick++) {
+        if (peers_projection_catch_up(p) != end)
+            idle_ok = false;
+    }
+    PP_CHECK("16 idle catch-ups leave WAL size unchanged",
+             idle_ok && have_wal && before.st_size > 0 &&
+             stat(wal_path, &after) == 0 && after.st_size == before.st_size);
     PP_CHECK("count still one", peers_projection_count(p) == 1);
     PP_CHECK("append dropped", append_dropped(log, ip, 8033));
     PP_CHECK("catch up dropped", peers_projection_catch_up(p) != UINT64_MAX);
+    PP_CHECK("changed peer set immediately grows WAL",
+             have_wal && stat(wal_path, &after) == 0 &&
+             after.st_size > before.st_size);
     PP_CHECK("count after dropped", peers_projection_count(p) == 0);
     PP_CHECK("get absent", !peers_projection_get(p, ip, 8033, NULL, NULL, NULL));
     peers_projection_close(p);

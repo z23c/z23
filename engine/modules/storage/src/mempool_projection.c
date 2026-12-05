@@ -300,6 +300,9 @@ static bool catchup_cb(uint64_t offset, enum event_log_type type,
 uint64_t mempool_projection_catch_up(mempool_projection_t *p)
 {
     if (!p || !p->db || !p->log) return UINT64_MAX;
+    if (p->last_consumed_offset == event_log_size(p->log) &&
+        sqlite3_get_autocommit(p->db))
+        return p->last_consumed_offset;
     int64_t start_ms = now_ms();
     struct catchup_ctx ctx = {
         .p = p,

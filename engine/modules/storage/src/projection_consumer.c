@@ -181,6 +181,11 @@ static bool catchup_cb(uint64_t offset, enum event_log_type type,
 uint64_t projection_consumer_catch_up(projection_consumer_t *pc)
 {
     if (!pc || !pc->db || !pc->log) return UINT64_MAX;
+    /* The log end is sampled under its append lock. A subsequent append
+     * will be visible on the next catch-up. */
+    if (pc->last_consumed_offset == event_log_size(pc->log) &&
+        sqlite3_get_autocommit(pc->db))
+        return pc->last_consumed_offset;
     int64_t start_ms = now_ms();
     struct catchup_ctx ctx = {
         .pc = pc,
