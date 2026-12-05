@@ -1197,6 +1197,12 @@ static bool lw_self_parse(char *line, struct lw_self_state *s)
            lw_sha_ok(s->base, strlen(s->base));
 }
 
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 static int lw_self_read(const char *path, struct lw_self_state *s)
 {
     char line[512];

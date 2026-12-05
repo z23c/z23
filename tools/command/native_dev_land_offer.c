@@ -175,6 +175,18 @@ static bool dlr_ct_text(const char *a, const char *b, size_t n)
            dlr_ct_equal(a, b, n);
 }
 
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
 static int dlr_open_regular(const char *path, int flags)
 {
     struct stat st;
@@ -542,12 +554,20 @@ static bool dlr_receipt_flush(int fd, const char *body, size_t n)
         else if (put == 0 || errno != EINTR)
             break;
     }
+    #if defined(_WIN32)
+    ok = off == n;
+#else
     ok = off == n && fsync(fd) == 0;
+#endif
     return close(fd) == 0 && ok;
 }
 
 static bool dlr_receipt_sync_parent(const char *path)
 {
+#if defined(_WIN32)
+    (void)path;
+    return true;
+#else
     char dir[DLR_PATH + 1];
     char *slash;
     int fd;
@@ -557,12 +577,13 @@ static bool dlr_receipt_sync_parent(const char *path)
     slash = strrchr(dir, '/');
     if (!slash)
         return false;
-    *slash = '\0';
+    *slash = '0';
     fd = open(dir[0] ? dir : "/", O_RDONLY | O_CLOEXEC | O_DIRECTORY);
     if (fd < 0)
         return false;
     ok = fsync(fd) == 0;
     return close(fd) == 0 && ok;
+#endif
 }
 
 static bool dlr_receipt_write_new(const struct json_value *doc, const char *path)
@@ -576,7 +597,11 @@ static bool dlr_receipt_write_new(const struct json_value *doc, const char *path
     body[n++] = '\n';
     fd = dlr_receipt_temp(path, tmp, sizeof(tmp));
     ok = fd >= 0 && dlr_receipt_flush(fd, body, n);
+    #if defined(_WIN32)
+    ok = ok && rename(tmp, path) == 0;
+#else
     ok = ok && link(tmp, path) == 0;
+#endif
     ok = ok && dlr_receipt_sync_parent(path);
     if (fd >= 0)
         ok = unlink(tmp) == 0 && ok;

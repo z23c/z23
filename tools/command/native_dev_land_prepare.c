@@ -217,7 +217,7 @@ static void dlp_report_ok(zcl_land_prepare_sink sink, void *context,
     if (wrote > 0 && (size_t)wrote < sizeof(line)) sink(context, line);
 }
 
-static unsigned long long dlp_ticks_sum(unsigned long long a,
+[[maybe_unused]] static unsigned long long dlp_ticks_sum(unsigned long long a,
                                         unsigned long long b)
 {
     return ULLONG_MAX - a < b ? ULLONG_MAX : a + b;

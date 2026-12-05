@@ -328,6 +328,15 @@ static bool dlrv_verdict_finish(int fd, char *out, size_t total)
     return true;
 }
 
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 static bool dlrv_verdict(const char *wt, char *out, size_t cap)
 {
     char path[1100];
