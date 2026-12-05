@@ -277,6 +277,8 @@ static size_t cr_menu_doc(int nchildren, char *out, size_t cap)
     return len;
 }
 
+static bool cr_ascii_lines_within(const char *out, size_t width);
+
 static int test_menu_render(void)
 {
     int failures = 0;
@@ -299,6 +301,8 @@ static int test_menu_render(void)
         ASSERT(strstr(out, "more, pipe to JSON") == NULL);
         /* A branch menu needs no "open a branch" hint. */
         ASSERT(strstr(out, "branch: ") == NULL);
+        ASSERT(strstr(out, "Everyday use:") == NULL);
+        ASSERT(strstr(out, "Builders and internals:") == NULL);
         PASS();
     }
     TEST("root menu shows how to open core, only when it lists core") {
@@ -322,10 +326,44 @@ static int test_menu_render(void)
         ASSERT(zcl_cli_render_doc(root, strlen(root), "discover.help", &e,
                                   out, sizeof(out)) > 0);
         ASSERT(strstr(out, "branch: z23 discover help core\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
         ASSERT(cr_max_line_width(out) <= 40);
         ASSERT(zcl_cli_render_doc(no_core, strlen(no_core), "discover.help",
                                   &e, out, sizeof(out)) > 0);
         ASSERT(strstr(out, "branch: ") == NULL);
+        ASSERT(strstr(out, "Everyday use:") != NULL);
+        ASSERT(strstr(out, "Builders and internals:") == NULL);
+        PASS();
+    }
+    TEST("empty path groups every root even with a low row limit") {
+        static const char doc[] =
+            "{\"schema\":\"zcl.command_menu.v1\",\"path\":\"\",\"children\":["
+            "{\"path\":\"new-root\",\"summary\":\"An unknown command\"},"
+            "{\"path\":\"fleet\"},{\"path\":\"code\"},{\"path\":\"status\"}]}";
+        static const char builders[] =
+            "{\"schema\":\"zcl.command_menu.v1\",\"path\":\"\",\"children\":["
+            "{\"path\":\"new-root\"}]}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        e.max_rows = 1;
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "discover.help", &e,
+                                  out, sizeof(out)) > 0);
+        const char *everyday = strstr(out, "Everyday use:\n");
+        const char *fleet = strstr(out, "fleet");
+        const char *status = strstr(out, "status");
+        const char *internals = strstr(out, "Builders and internals:\n");
+        const char *unknown = strstr(out, "new-root - An unknown command");
+        const char *code = strstr(out, "code");
+        ASSERT(everyday && fleet && status && internals && unknown && code);
+        ASSERT(everyday < fleet && fleet < status && status < internals);
+        ASSERT(internals < unknown && unknown < code);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(zcl_cli_render_doc(builders, strlen(builders), "discover.help",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "Everyday use:") == NULL);
+        ASSERT(strstr(out, "Builders and internals:\n") != NULL);
+        ASSERT(strstr(out, "new-root") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
         PASS();
     } _test_next:;
     return failures;
@@ -826,7 +864,7 @@ static int test_guide_tree_render(void)
             "\"ok\":true,\"status\":\"passed\",\"data\":{"
             "\"apps\":[\"blog\",\"social\",\"yardsale\"],\"count\":3,"
             "\"launchable\":[{\"id\":\"skycombat\",\"installed\":true,"
-            "\"open\":\"z23 -datadir=/d/z app open skycombat\"}],"
+            "\"open\":\"/long/launch/directory/z23 -datadir=/d/z app open skycombat\"}],"
             "\"copies\":[],"
             "\"next\":\"z23 -datadir=/d/z app open skycombat\"}}";
         struct zcl_cli_render_env e = cr_env(80, false);
@@ -838,6 +876,8 @@ static int test_guide_tree_render(void)
         const char *blog = strstr(out, "blog");
         ASSERT(sky != NULL && blog != NULL && sky < blog);
         ASSERT(strstr(out, "z23 -datadir=/d/z app open skycombat") != NULL);
+        ASSERT(strstr(out, "next: z23 -datadir=/d/z app open skycombat") != NULL);
+        ASSERT(strstr(out, "/long/launch/directory/") == NULL);
         ASSERT(strstr(out, "social") != NULL);
         ASSERT(strstr(out, "\"schema\"") == NULL);
         ASSERT(cr_max_line_width(out) <= 80);
@@ -849,8 +889,11 @@ static int test_guide_tree_render(void)
             "\"ok\":true,\"status\":\"passed\",\"data\":{"
             "\"apps\":[\"blog\"],\"count\":1,"
             "\"launchable\":[{\"id\":\"skycombat\",\"installed\":true,"
-            "\"open\":\"z23 -datadir=/d/z app open skycombat\"}],"
-            "\"copies\":[]}}";
+            "\"open\":\"/long/launch\\\\ directory/deeply/nested/inside/a/checkout/build/bin/z23 "
+            "-datadir=/default/profile app open skycombat\"},"
+            "{\"id\":\"tasks\",\"open\":\"z23 app open tasks\"}],"
+            "\"copies\":[],"
+            "\"next\":\"/long/launch\\\\ directory/build/bin/z23 app tasks list\"}}";
         struct zcl_cli_render_env e = cr_env(80, false);
         char out[4096];
         size_t n = zcl_cli_render_doc(doc, strlen(doc), "app.list", &e, out,
@@ -858,9 +901,12 @@ static int test_guide_tree_render(void)
         ASSERT(n > 0);
         ASSERT(strstr(out, "web app") != NULL);
         ASSERT(strstr(out, "your node serves") != NULL);
-        ASSERT(strstr(out, "https://127.0.0.1:8443/") != NULL);
+        ASSERT(strstr(out, "https://127.0.0.1:8443/blog\n") != NULL);
+        ASSERT(strstr(out, "next: z23 app open skycombat\n") != NULL);
+        ASSERT(strstr(out, "app tasks list") == NULL);
+        ASSERT(strstr(out, "/long/launch") == NULL);
         ASSERT(strstr(out, "other apps") == NULL);
-        ASSERT(cr_max_line_width(out) <= 80);
+        ASSERT(cr_ascii_lines_within(out, 80));
         PASS();
     }
     TEST("app.list shows kept versions with an open command and deferred validation") {
@@ -1871,6 +1917,24 @@ static int test_app_menu_render(void)
         for (const unsigned char *p = (const unsigned char *)out; *p; p++)
             ASSERT(*p < 128);
         ASSERT(cr_max_line_width(out) <= 80);
+        PASS();
+    }
+    TEST("app.list keeps a copy action and scopes a synthesized open") {
+        size_t n = cr_app_render("app.list",
+            "{\"launchable\":[{\"id\":\"skycombat\"}],"
+            "\"next\":\"/checkout/z23 app copy skycombat\"}", out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "next: z23 app copy skycombat\n") != NULL);
+        ASSERT(strstr(out, "/checkout/") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        n = cr_app_render("app.list",
+            "{\"launchable\":[{\"id\":\"skycombat\"}],"
+            "\"next\":\"z23 -datadir=/custom\\\\ profile app tasks list\"}",
+            out, sizeof(out));
+        ASSERT(n > 0);
+        ASSERT(strstr(out, "next: z23 -datadir=/custom\\ profile app open skycombat\n")
+               != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
         PASS();
     }
     TEST("app.list keeps two long copy names and build tags whole at 80 columns") {

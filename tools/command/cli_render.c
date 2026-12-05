@@ -921,28 +921,55 @@ static void render_menu_hints(struct buf *b,
     }
 }
 
-static void render_menu(struct buf *b, const struct zcl_cli_render_env *e,
-                        const struct json_value *root)
+static void menu_ascii(char *text)
 {
-    const char *path = json_get_str(json_get(root, "path"));
-    const char *summary = json_get_str(json_get(root, "summary"));
-    bool is_root = !path || strcmp(path, "root") == 0;
-
-    char head[256];
-    snprintf(head, sizeof(head), "%s — %s", is_root ? "z23" : path,
-             summary ? summary : "");
-    emit_header(b, e, head);
-    buf_putc(b, '\n');
-
-    const struct json_value *children = json_get(root, "children");
-    size_t total = children && children->type == JSON_ARR
-                       ? children->num_children
-                       : 0;
-    if (path && strcmp(path, "app") == 0) {
-        render_app_menu(b, e, children, total);
-        render_menu_hints(b, e, root);
-        return;
+    for (; *text; text++) {
+        unsigned char ch = (unsigned char)*text;
+        if (ch < 0x20 || ch > 0x7e)
+            *text = '?';
     }
+}
+
+static bool menu_everyday(const char *path)
+{
+    static const char *const everyday[] = {
+        "status", "explain", "app", "lab", "wallet", "fleet", "work", "watch"
+    };
+    for (size_t i = 0; path && i < sizeof(everyday) / sizeof(everyday[0]); i++)
+        if (strcmp(path, everyday[i]) == 0)
+            return true;
+    return false;
+}
+
+static void render_root_menu_group(struct buf *b,
+                                   const struct zcl_cli_render_env *e,
+                                   const struct json_value *children,
+                                   size_t total, bool everyday)
+{
+    const char *heading = everyday ? "Everyday use:" : "Builders and internals:";
+    for (size_t i = 0; i < total; i++) {
+        const struct json_value *child = json_at(children, i);
+        const char *path = json_get_str(json_get(child, "path"));
+        if (menu_everyday(path) != everyday)
+            continue;
+        if (heading) {
+            emit_header(b, e, heading);
+            heading = NULL;
+        }
+        const char *summary = json_get_str(json_get(child, "summary"));
+        char row[512];
+        snprintf(row, sizeof(row), "%s%s%s", path ? path : "?",
+                 summary && *summary ? " - " : "", summary ? summary : "");
+        menu_ascii(row);
+        emit_kv_wrap(b, e, 0, "", row);
+    }
+    if (!heading)
+        buf_putc(b, '\n');
+}
+
+static void render_branch_menu(struct buf *b, const struct zcl_cli_render_env *e,
+                                const struct json_value *children, size_t total)
+{
     size_t rows = total > e->max_rows ? e->max_rows : total;
     if (rows > 24)
         rows = 24;
@@ -960,10 +987,43 @@ static void render_menu(struct buf *b, const struct zcl_cli_render_env *e,
     }
     if (total > rows)
         emit_more_footer(b, total - rows);
+}
 
-    render_menu_hints(b, e, root);
-    if (is_root)
+static void render_menu(struct buf *b, const struct zcl_cli_render_env *e,
+                        const struct json_value *root)
+{
+    const char *path = json_get_str(json_get(root, "path"));
+    const char *summary = json_get_str(json_get(root, "summary"));
+    bool is_root = !path || !*path || strcmp(path, "root") == 0;
+
+    char head[256];
+    snprintf(head, sizeof(head), "%s%s%s", is_root ? "z23" : path,
+             is_root ? " - " : " — ",
+             summary ? summary : "");
+    if (is_root) {
+        menu_ascii(head);
+        if ((size_t)e->width < sizeof(head))
+            head[e->width] = '\0';
+    }
+    emit_header(b, e, head);
+    buf_putc(b, '\n');
+
+    const struct json_value *children = json_get(root, "children");
+    size_t total = children && children->type == JSON_ARR
+                       ? children->num_children
+                       : 0;
+    if (is_root) {
+        render_root_menu_group(b, e, children, total, true);
+        render_root_menu_group(b, e, children, total, false);
+        render_menu_hints(b, e, root);
         emit_branch_hint(b, e, children, total);
+        return;
+    }
+    if (strcmp(path, "app") == 0)
+        render_app_menu(b, e, children, total);
+    else
+        render_branch_menu(b, e, children, total);
+    render_menu_hints(b, e, root);
 }
 
 static void render_search(struct buf *b, const struct zcl_cli_render_env *e,
@@ -2142,16 +2202,15 @@ static void render_lab_run(struct buf *b, const struct zcl_cli_render_env *e,
 /* z23 app list for a human: the apps `app open` can start come first, each
  * with the command that opens it; then the manifest-only apps and the
  * copies. The canonical JSON keeps every field. */
-static void app_list_names(char *out, size_t cap,
-                           const struct json_value *arr, const char *field)
+static void app_list_copy_names(char *out, size_t cap,
+                                const struct json_value *arr)
 {
     size_t len = 0;
     out[0] = '\0';
     for (size_t i = 0; arr && arr->type == JSON_ARR && i < arr->num_children;
          i++) {
         const struct json_value *it = json_at(arr, i);
-        const char *s = field ? json_get_str(json_get(it, field))
-                              : json_get_str(it);
+        const char *s = json_get_str(json_get(it, "name"));
         int n = snprintf(out + len, cap - len, "%s%s", len ? ", " : "",
                          s ? s : "");
         if (n < 0 || (size_t)n >= cap - len)
@@ -2191,11 +2250,91 @@ static bool app_list_copy_rows(struct buf *b,
     return labeled;
 }
 
+/* App hints escape spaces in shell words with backslashes. Keep the
+ * arguments, including an explicit datadir, when shortening the program. */
+static const char *app_list_word_end(const char *word)
+{
+    while (*word && *word != ' ') {
+        if (*word == '\\' && word[1])
+            word++;
+        word++;
+    }
+    return word;
+}
+
+enum { APP_LIST_COMMAND_CAP = 4224 };
+
+static void app_list_command(struct buf *b, const struct zcl_cli_render_env *e,
+                             const char *key, const char *command)
+{
+    char short_command[APP_LIST_COMMAND_CAP];
+    const char *tail = app_list_word_end(command);
+    if (*tail) {
+        int n = snprintf(short_command, sizeof(short_command), "z23%s", tail);
+        if (n > 0 && (size_t)n < sizeof(short_command))
+            command = short_command;
+    }
+    if (strcmp(key, "next") == 0 && strlen(command) + 6 <= (size_t)e->width)
+        emit_hint_line(b, e, "next: ", command);
+    else
+        emit_kv_command(b, e, 5, key, command);
+}
+
+static void app_list_next(struct buf *b, const struct zcl_cli_render_env *e,
+                          const struct json_value *data,
+                          const struct json_value *first)
+{
+    const char *next = lab_str(json_get(data, "next"));
+    if (!*next)
+        return;
+    const char *args = app_list_word_end(next);
+    const char *verb = args;
+    if (strncmp(verb, " -datadir=", 10) == 0)
+        verb = app_list_word_end(verb + 1);
+    char open[APP_LIST_COMMAND_CAP];
+    if (first && (strncmp(verb, " app tasks ", 11) == 0 ||
+                  strncmp(verb, " app open ", 10) == 0)) {
+        const char *id = lab_str(json_get(first, "id"));
+        const char *command = lab_str(json_get(first, "open"));
+        if (*id && id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                 "0123456789_.:@+-")] == '\0') {
+            int n = snprintf(open, sizeof(open), "z23%.*s app open %s",
+                             (int)(verb - args), args, id);
+            if (n > 0 && (size_t)n < sizeof(open))
+                next = open;
+        } else if (*command) {
+            next = command;
+        }
+    }
+    buf_putc(b, '\n');
+    app_list_command(b, e, "next", next);
+}
+
+static void app_list_web_rows(struct buf *b, const struct zcl_cli_render_env *e,
+                              const struct json_value *apps)
+{
+    if (json_size(apps) == 0)
+        return;
+    buf_putc(b, '\n');
+    emit_header(b, e, "web apps");
+    emit_kv_wrap(b, e, 0, "", "your node serves these while it runs "
+                              "(-httpsport sets the port)");
+    for (size_t i = 0; i < json_size(apps); i++) {
+        const char *id = json_get_str(json_at(apps, i));
+        if (!id || !*id)
+            continue;
+        char url[512];
+        (void)snprintf(url, sizeof(url), "https://127.0.0.1:8443/%s", id);
+        emit_kv_wrap(b, e, 0, "", url);
+    }
+}
+
 static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
                             const struct json_value *root)
 {
     const struct json_value *data = json_get(root, "data");
     const struct json_value *launch = json_get(data, "launchable");
+    const struct json_value *first = NULL;
     char names[256];
     emit_header(b, e, "apps you can open");
     buf_putc(b, '\n');
@@ -2204,34 +2343,26 @@ static void render_app_list(struct buf *b, const struct zcl_cli_render_env *e,
         const struct json_value *it = json_at(launch, i);
         const char *id = json_get_str(json_get(it, "id"));
         const char *cmd = json_get_str(json_get(it, "open"));
+        if (!first && id && *id)
+            first = it;
         const char *source = json_get_str(json_get(it, "source"));
         const char *state = source && strcmp(source, "kept") == 0
             ? "kept version; checked when opened"
             : (json_get_bool(json_get(it, "installed")) ? "installed" : "not installed yet");
-        const char *label = id ? id : "?";
-        emit_kv(b, e, strlen(label), label, state);
+        char row[512];
+        (void)snprintf(row, sizeof(row), "%s - %s", id ? id : "?", state);
+        emit_kv_wrap(b, e, 0, "", row);
         if (cmd && cmd[0])
-            emit_kv_command(b, e, 10, "open", cmd);
+            app_list_command(b, e, "open", cmd);
     }
-    app_list_names(names, sizeof(names), json_get(data, "apps"), NULL);
-    if (names[0]) {
-        buf_putc(b, '\n');
-        emit_kv(b, e, 10, "web apps", names);
-        emit_kv(b, e, 10, "", "your node serves these while it runs, at "
-                "https://127.0.0.1:8443/<name> (-httpsport sets the port); "
-                "app open and app copy are for desktop apps");
-    }
+    app_list_web_rows(b, e, json_get(data, "apps"));
     const struct json_value *copies = json_get(data, "copies");
     if (!app_list_copy_rows(b, e, copies)) {
-        app_list_names(names, sizeof(names), copies, "name");
+        app_list_copy_names(names, sizeof(names), copies);
         if (names[0])
             emit_kv(b, e, 10, "your copies", names);
     }
-    const char *next = json_get_str(json_get(data, "next"));
-    if (next && next[0]) {
-        buf_putc(b, '\n');
-        emit_kv_command(b, e, 10, "next", next);
-    }
+    app_list_next(b, e, data, first);
 }
 
 /* z23 app open for a human: the envelope's own sentence, one line. */
