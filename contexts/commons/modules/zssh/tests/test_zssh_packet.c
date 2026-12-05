@@ -347,6 +347,11 @@ static void test_tamper(void)
         dir_chacha(&rx, 5, seq);
         expect_refused(&rx, total, ZSSH_E_MAC);
     }
+    /* Flip one bit in the last ciphertext byte, immediately before the tag. */
+    total = make_sealed(5, seq, n);
+    g_buf[total - ZSSH_TAG_LEN - 1] ^= 0x01;
+    dir_chacha(&rx, 5, seq);
+    expect_refused(&rx, total, ZSSH_E_MAC);
     /* flipped encrypted length bit: size changes -> refused before the tag */
     total = make_sealed(5, seq, n);
     g_buf[3] ^= 0x01;                         /* length % 8 != 0 */
@@ -432,14 +437,14 @@ static void test_tamper(void)
 static void test_bad_padding(void)
 {
     group_begin();
-    uint8_t key[64], pay[40], out[400];
+    uint8_t key[64], out[400];
     fill_key(key, 0x55);
-    /* build with kat_build then patch: easier to build by hand w/ chosen padlen */
-    for (int variant = 0; variant < 3; variant++) {
+    static const uint8_t bad_pad[] = { 0, 3, 15, 16, UINT8_MAX };
+    for (size_t variant = 0; variant < sizeof bad_pad; variant++) {
         const size_t plen = 16;               /* padlen + payload + padding */
         uint8_t body[16], nonce[12] = {0}, ks[64], pk[32];
         memset(body, 0xee, sizeof body);
-        body[0] = variant == 0 ? 3 : variant == 1 ? 15 : 16;   /* <4, no payload, overruns */
+        body[0] = bad_pad[variant];
         zssh_put_u32(nonce + 8, 12);
         chacha20_block(key, 1, nonce, ks);
         for (size_t i = 0; i < plen; i++) out[4 + i] = body[i] ^ ks[i];
@@ -457,14 +462,13 @@ static void test_bad_padding(void)
         memcpy(g_buf, out, 4 + plen + 16);
         const uint8_t *p = (const uint8_t *)1; size_t pn = 9;
         CHECK(zssh_pkt_open(&rx, g_buf, 4 + plen + 16, &p, &pn) == ZSSH_E_PROTOCOL);
-        CHECK(p == nullptr && pn == 0 && rx.seq == 12);
+        CHECK(p == nullptr && pn == 0 && rx.seq == 12 && rx.packets == 0 && rx.bytes == 0);
         /* the decrypted (authentic) plaintext must not be left in the buffer:
          * the whole packet region is wiped after the padding refusal */
         bool wiped = true;
         for (size_t i = 0; i < 4 + plen + 16; i++) wiped = wiped && g_buf[i] == 0;
         CHECK(wiped);
     }
-    (void)pay;
     group_end("authentic packet with bad padding refused");
 }
 
@@ -635,6 +639,33 @@ static void test_incremental(void)
 
 /* ---- limits, set_cipher, strict ---------------------------------------- */
 static void limits_set_cipher(void);
+
+static void test_counter_bounds(void)
+{
+    group_begin();
+    struct zssh_pkt_dir d;
+    size_t total = make_sealed(9, 0, 10);
+    dir_chacha(&d, 9, 0);
+    d.bytes = UINT64_MAX;
+    expect_refused(&d, total, ZSSH_E_REKEY_LIMIT);
+    total = make_sealed(9, 0, 10);
+    dir_chacha(&d, 9, 0);
+    d.packets = UINT64_MAX;
+    expect_refused(&d, total, ZSSH_E_REKEY_LIMIT);
+    d.packets = 0;
+    d.seq = UINT32_MAX;
+    expect_refused(&d, total, ZSSH_E_REKEY_LIMIT);
+    CHECK(zssh_pkt_peek_total(&d, g_buf, &total) == ZSSH_E_REKEY_LIMIT && total == 0);
+
+    dir_chacha(&d, 9, 0);
+    d.bytes = UINT64_MAX;
+    CHECK(seal_payload(&d, 10, &total) == ZSSH_E_REKEY_LIMIT && total == 0);
+    d.bytes = 0;
+    d.packets = ZSSH_MAX_SESSION_PACKETS - 1;
+    CHECK(seal_payload(&d, 10, &total) == ZSSH_E_NONE && d.packets == ZSSH_MAX_SESSION_PACKETS);
+    CHECK(seal_payload(&d, 10, &total) == ZSSH_E_REKEY_LIMIT && total == 0);
+    group_end("counter overflow and exhausted epoch refused");
+}
 
 static void test_limits_and_keys(void)
 {
@@ -994,6 +1025,7 @@ int main(void)
     test_oversize();
     test_incremental();
     test_limits_and_keys();
+    test_counter_bounds();
     test_wire();
     test_txq();
     printf("zssh_packet: %s (%d failed checks)\n", g_fail ? "FAIL" : "PASS", g_fail);

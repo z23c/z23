@@ -197,6 +197,8 @@ static enum zssh_error open_validate(const struct zssh_chan *c, const uint8_t *p
     q->maxpkt = zssh_rd_u32(&r);
     if (!zssh_rd_ok(&r) || msg != ZSSH_MSG_CHANNEL_OPEN || q->maxpkt == 0)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed CHANNEL_OPEN");
+    if (c->state == ZSSH_CH_OPEN && q->sender == c->remote_id)
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "duplicate live sender channel %u", (unsigned)q->sender);
     q->echo_id = q->sender;
     if (!str_is(type, tn, CHAN_TYPE)) {
         q->reason = ZSSH_OPEN_UNKNOWN_CHANNEL_TYPE;
@@ -281,7 +283,9 @@ enum zssh_error zssh_chan_client_open_failure(struct zssh_chan *c,
 
 /* ---- peer messages in state OPEN ---------------------------------------- */
 
-/* Common prefix: message byte and recipient == 0 (our only channel id). */
+/* Common prefix: message byte and recipient == 0 (our only channel id).
+ * Our own CLOSE can cross in-flight messages from the peer. The peer's
+ * CLOSE ends its stream of channel messages. */
 static enum zssh_error peer_hdr(const struct zssh_chan *c, struct zssh_rd *r,
                                 const uint8_t *payload, size_t len, uint8_t want)
 {
@@ -294,7 +298,14 @@ static enum zssh_error peer_hdr(const struct zssh_chan *c, struct zssh_rd *r,
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "unknown recipient channel %u", (unsigned)recipient);
     if (c->state != ZSSH_CH_OPEN)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "channel message %u in state %d", (unsigned)want, (int)c->state);
+    if (c->recv_close)
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "channel message %u after peer CLOSE", (unsigned)want);
     return ZSSH_E_NONE;
+}
+
+static bool ring_bounds_ok(const struct zssh_chan *c)
+{
+    return c->ring_head < ZSSH_CHAN_WINDOW && c->ring_len <= ZSSH_CHAN_WINDOW;
 }
 
 enum zssh_error zssh_chan_on_data(struct zssh_chan *c, const uint8_t *payload, size_t len)
@@ -308,12 +319,12 @@ enum zssh_error zssh_chan_on_data(struct zssh_chan *c, const uint8_t *payload, s
     zssh_rd_string(&r, &data, &n);
     if (!zssh_rd_done(&r))
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed CHANNEL_DATA");
-    if (c->recv_eof || c->recv_close)
-        ZSSH_FAIL(ZSSH_E_PROTOCOL, "CHANNEL_DATA after EOF/CLOSE");
+    if (c->recv_eof)
+        ZSSH_FAIL(ZSSH_E_PROTOCOL, "CHANNEL_DATA after peer EOF");
     if (n > ZSSH_CHAN_MAX_PACKET || n > c->recv_window)
         ZSSH_FAIL(ZSSH_E_WINDOW, "CHANNEL_DATA %zu exceeds window %u / max packet",
                   n, (unsigned)c->recv_window);
-    if (n > ZSSH_CHAN_WINDOW - c->ring_len)
+    if (!ring_bounds_ok(c) || n > ZSSH_CHAN_WINDOW - c->ring_len)
         ZSSH_FAIL(ZSSH_E_INTERNAL, "rx ring invariant broken");
     uint32_t tail = (c->ring_head + c->ring_len) % ZSSH_CHAN_WINDOW;
     size_t first = n < ZSSH_CHAN_WINDOW - tail ? n : ZSSH_CHAN_WINDOW - tail;
@@ -335,8 +346,6 @@ enum zssh_error zssh_chan_on_window_adjust(struct zssh_chan *c, const uint8_t *p
     uint32_t add = zssh_rd_u32(&r);
     if (!zssh_rd_done(&r))
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed WINDOW_ADJUST");
-    if (c->recv_close)
-        ZSSH_FAIL(ZSSH_E_PROTOCOL, "WINDOW_ADJUST after CLOSE");
     if (add > UINT32_MAX - c->send_window)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "WINDOW_ADJUST overflows 2^32-1 (%u + %u)",
                   (unsigned)c->send_window, (unsigned)add);
@@ -352,7 +361,7 @@ enum zssh_error zssh_chan_on_eof(struct zssh_chan *c, const uint8_t *payload, si
         return e;
     if (!zssh_rd_done(&r))
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed CHANNEL_EOF");
-    if (c->recv_eof || c->recv_close)
+    if (c->recv_eof)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "duplicate CHANNEL_EOF");
     c->recv_eof = true;
     return ZSSH_E_NONE;
@@ -366,8 +375,6 @@ enum zssh_error zssh_chan_on_close(struct zssh_chan *c, const uint8_t *payload, 
         return e;
     if (!zssh_rd_done(&r))
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "malformed CHANNEL_CLOSE");
-    if (c->recv_close)
-        ZSSH_FAIL(ZSSH_E_PROTOCOL, "duplicate CHANNEL_CLOSE");
     c->recv_close = true;
     if (c->sent_close)
         c->state = ZSSH_CH_CLOSED;
@@ -379,11 +386,13 @@ enum zssh_error zssh_chan_on_close(struct zssh_chan *c, const uint8_t *payload, 
 size_t zssh_chan_recv(struct zssh_chan *c, uint8_t *buf, size_t cap)
 {
     size_t n = cap < c->ring_len ? cap : c->ring_len;
-    if (n == 0 || buf == nullptr)
+    if (n == 0 || buf == nullptr || !ring_bounds_ok(c))
         return 0;
     size_t first = n < ZSSH_CHAN_WINDOW - c->ring_head ? n : ZSSH_CHAN_WINDOW - c->ring_head;
     memcpy(buf, c->ring + c->ring_head, first);
     memcpy(buf + first, c->ring, n - first);
+    memory_cleanse(c->ring + c->ring_head, first);
+    memory_cleanse(c->ring, n - first);
     c->ring_head = (uint32_t)((c->ring_head + n) % ZSSH_CHAN_WINDOW);
     c->ring_len -= (uint32_t)n;
     c->freed_unreported += (uint32_t)n;
@@ -444,6 +453,11 @@ void zssh_chan_window_adjust_sent(struct zssh_chan *c, uint32_t add)
 {
     if (add > c->freed_unreported)
         add = c->freed_unreported;           /* never credit more than was freed */
+    if (c->recv_window > ZSSH_CHAN_WINDOW || add > ZSSH_CHAN_WINDOW - c->recv_window) {
+        ZSSH_LOG("receive window credit %u exceeds capacity (window %u)",
+                 (unsigned)add, (unsigned)c->recv_window);
+        return;
+    }
     c->freed_unreported -= add;
     c->recv_window += add;
 }

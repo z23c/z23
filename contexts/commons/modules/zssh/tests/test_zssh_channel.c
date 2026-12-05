@@ -419,8 +419,12 @@ static void transfer_eof_exchange(struct zssh_chan *cl, struct zssh_chan *sv, ui
     CHECK(push_data(sv, cl, (const uint8_t *)"tail-data", 9) == ZSSH_E_NONE, "send after recv-EOF");
     CHECK(zssh_chan_recv(cl, rb, 100) == 9 && memcmp(rb, "tail-data", 9) == 0, "client gets tail");
     /* data from client after its EOF reaching the server is refused. */
+    uint32_t recv_window = sv->recv_window;
     size_t ml = m_data(m, 0, (const uint8_t *)"late", 4);
     CHECK(zssh_chan_on_data(sv, m, ml) == ZSSH_E_PROTOCOL, "no data after EOF accepted");
+    ml = m_data(m, 0, (const uint8_t *)"", 0);
+    CHECK(zssh_chan_on_data(sv, m, ml) == ZSSH_E_PROTOCOL && sv->ring_len == 0 &&
+          sv->recv_window == recv_window, "empty DATA after EOF leaves receive state intact");
     ml = m_hdr(m, ZSSH_MSG_CHANNEL_EOF, 0);
     CHECK(zssh_chan_on_eof(sv, m, ml) == ZSSH_E_PROTOCOL, "second EOF refused");
     /* server EOF. */
@@ -498,6 +502,23 @@ static void test_big_transfer(void)
 /* ---- 3. controls -------------------------------------------------------- */
 
 static void open_malformed_and_valid(uint8_t *m);
+
+static void test_duplicate_sender(void)
+{
+    int before = g_fail;
+    struct zssh_chan c;
+    uint8_t m[128];
+    uint32_t id, reason;
+    zssh_chan_init(&c);
+    size_t n = m_open(m, "direct-tcpip", 7, 1000, 500, ZSSH_FWD_HOST, ZSSH_FWD_PORT);
+    CHECK(zssh_chan_server_open(&c, m, n, &id, &reason) == ZSSH_E_NONE, "first sender opens");
+    n = m_open(m, "direct-tcpip", 7, 10, 5, ZSSH_FWD_HOST, ZSSH_FWD_PORT);
+    CHECK(zssh_chan_server_open(&c, m, n, &id, &reason) == ZSSH_E_PROTOCOL,
+          "duplicate live sender ID refused as protocol error");
+    CHECK(c.state == ZSSH_CH_OPEN && c.remote_id == 7 && c.send_window == 1000 &&
+          c.send_maxpkt == 500 && c.recv_window == ZSSH_CHAN_WINDOW, "duplicate leaves live channel intact");
+    group("duplicate sender ID", before);
+}
 
 static void test_open_controls(void)
 {
@@ -644,6 +665,8 @@ static void data_window_limits(struct zssh_chan *sv, uint8_t *m, const uint8_t *
     zssh_chan_window_adjust_sent(sv, 10);
     n = m_data(m, 0, big, 11);
     CHECK(zssh_chan_on_data(sv, m, n) == ZSSH_E_WINDOW, "11 > window 10 refused");
+    CHECK(sv->recv_window == 10 && sv->ring_len == ZSSH_CHAN_WINDOW - 10 && sv->ring_head == 10,
+          "over-window frame preserves receive accounting");
     n = m_data(m, 0, big, 10);
     CHECK(zssh_chan_on_data(sv, m, n) == ZSSH_E_NONE, "exactly the window accepted");
     CHECK(sv->recv_window == 0 && sv->ring_len == ZSSH_CHAN_WINDOW, "window 0, ring full");
@@ -701,6 +724,7 @@ static void data_adjust_limits(struct zssh_chan *cl, struct zssh_chan *sv, uint8
           "adjust to exactly 2^32-1 allowed");
     n = m_u32msg(m, ZSSH_MSG_CHANNEL_WINDOW_ADJUST, 0, 1);
     CHECK(zssh_chan_on_window_adjust(cl, m, n) == ZSSH_E_PROTOCOL, "one more refused");
+    CHECK(cl->send_window == UINT32_MAX, "refused adjust cannot wrap send credit");
     CHECK(zssh_chan_on_window_adjust(cl, m, n - 1) == ZSSH_E_PROTOCOL, "adjust truncated");
 }
 
@@ -724,6 +748,8 @@ static void data_after_peer_close(struct zssh_chan *cl, struct zssh_chan *sv, ui
     open_pair(cl, sv, 0);
     size_t n = m_hdr(m, ZSSH_MSG_CHANNEL_CLOSE, 0);
     CHECK(zssh_chan_on_close(sv, m, n) == ZSSH_E_NONE, "close recorded");
+    CHECK(zssh_chan_on_close(sv, m, n) == ZSSH_E_PROTOCOL && sv->recv_close && !sv->sent_close,
+          "duplicate CLOSE cannot finish the handshake");
     n = m_data(m, 0, one, 1);
     CHECK(zssh_chan_on_data(sv, m, n) == ZSSH_E_PROTOCOL, "data after CLOSE");
     n = m_u32msg(m, ZSSH_MSG_CHANNEL_WINDOW_ADJUST, 0, 10);
@@ -806,6 +832,7 @@ static void data_queued_before_close(struct zssh_chan *cl, struct zssh_chan *sv,
     CHECK(sv->ring_len == 6 && zssh_chan_recv(sv, rb, sizeof rb) == 6 &&
           memcmp(rb, "queued", 6) == 0, "ring readable after CLOSE");
     CHECK(sv->ring_len == 0 && zssh_chan_recv(sv, rb, sizeof rb) == 0, "drained");
+    CHECK(memcmp(sv->ring, (const uint8_t[6]){0}, 6) == 0, "drained plaintext erased");
 }
 
 /* send misuse and bounds. */
@@ -896,6 +923,7 @@ int main(void)
     test_blocked_consumer();
     test_big_transfer();
     test_open_controls();
+    test_duplicate_sender();
     test_client_controls();
     test_data_controls();
     if (g_fail) { printf("zssh_channel: %d FAILED checks\n", g_fail); return 1; }

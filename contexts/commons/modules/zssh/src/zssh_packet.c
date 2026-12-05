@@ -323,6 +323,24 @@ enum zssh_error zssh_pkt_set_cipher(struct zssh_pkt_dir *d,
 
 size_t zssh_pkt_need_len(void) { return ZSSH_LEN_FIELD; }
 
+static enum zssh_error packet_state_ok(const struct zssh_pkt_dir *d)
+{
+    if (d->kind != ZSSH_CIPHER_NONE && d->kind != ZSSH_CIPHER_CHACHA20_POLY1305)
+        ZSSH_FAIL(ZSSH_E_INTERNAL, "unknown cipher kind %d", (int)d->kind);
+    /* seq can span key epochs in non-strict mode. Bound it separately from
+     * the per-key packet count, before deriving any nonce. */
+    if (d->seq >= ZSSH_MAX_SESSION_PACKETS || d->packets >= ZSSH_MAX_SESSION_PACKETS)
+        ZSSH_FAIL(ZSSH_E_REKEY_LIMIT, "packet limit reached (seq %u)", d->seq);
+    return ZSSH_E_NONE;
+}
+
+static enum zssh_error packet_bytes_ok(const struct zssh_pkt_dir *d, size_t total)
+{
+    if (d->bytes > ZSSH_MAX_SESSION_BYTES || total > ZSSH_MAX_SESSION_BYTES - d->bytes)
+        ZSSH_FAIL(ZSSH_E_REKEY_LIMIT, "byte limit reached");
+    return ZSSH_E_NONE;
+}
+
 /* Validate a (decrypted) packet_length for the given cipher kind. */
 static enum zssh_error check_packet_length(enum zssh_cipher_kind kind, uint32_t pl)
 {
@@ -343,8 +361,9 @@ static uint32_t chacha_length(const uint8_t key[ZSSH_CIPHER_KEY_LEN], uint32_t s
     uint8_t nonce[12], ks[64], clear[4];
     zssh_chacha_nonce(nonce, seq);
     chacha20_block(key + 32, 0, nonce, ks);
-    for (int i = 0; i < 4; i++) clear[i] = (uint8_t)(first4[i] ^ ks[i]);
+    for (size_t i = 0; i < sizeof clear; i++) clear[i] = (uint8_t)(first4[i] ^ ks[i]);
     uint32_t v = zssh_get_u32(clear);
+    memory_cleanse(nonce, sizeof nonce);
     memory_cleanse(ks, sizeof ks);
     memory_cleanse(clear, sizeof clear);
     return v;
@@ -356,22 +375,13 @@ enum zssh_error zssh_pkt_peek_total(const struct zssh_pkt_dir *d,
     if (total) *total = 0;
     if (d == nullptr || first4 == nullptr || total == nullptr)
         ZSSH_FAIL(ZSSH_E_INTERNAL, "NULL argument");
-    uint32_t pl = (d->kind == ZSSH_CIPHER_CHACHA20_POLY1305)
-                      ? chacha_length(d->key, d->seq, first4)
-                      : zssh_get_u32(first4);
-    enum zssh_error e = check_packet_length(d->kind, pl);
+    enum zssh_error e = packet_state_ok(d);
     if (e != ZSSH_E_NONE) return e;
-    *total = ZSSH_LEN_FIELD + (size_t)pl +
-             (d->kind == ZSSH_CIPHER_CHACHA20_POLY1305 ? ZSSH_TAG_LEN : 0u);
-    return ZSSH_E_NONE;
-}
-
-static enum zssh_error limits_ok(const struct zssh_pkt_dir *d, size_t total)
-{
-    if (d->seq >= ZSSH_MAX_SESSION_PACKETS)
-        ZSSH_FAIL(ZSSH_E_REKEY_LIMIT, "packet limit reached (seq %u)", d->seq);
-    if (d->bytes + total > ZSSH_MAX_SESSION_BYTES)
-        ZSSH_FAIL(ZSSH_E_REKEY_LIMIT, "byte limit reached");
+    bool aead = d->kind == ZSSH_CIPHER_CHACHA20_POLY1305;
+    uint32_t pl = aead ? chacha_length(d->key, d->seq, first4) : zssh_get_u32(first4);
+    e = check_packet_length(d->kind, pl);
+    if (e != ZSSH_E_NONE) return e;
+    *total = ZSSH_LEN_FIELD + (size_t)pl + (aead ? ZSSH_TAG_LEN : 0u);
     return ZSSH_E_NONE;
 }
 
@@ -384,6 +394,7 @@ static enum zssh_error chacha_verify(const struct zssh_pkt_dir *d, const uint8_t
     chacha20_block(d->key, 0, nonce, blk);
     poly1305_mac(buf, ZSSH_LEN_FIELD + pl, blk, tag);
     bool ok = zssh_ct_eq(tag, buf + ZSSH_LEN_FIELD + pl, ZSSH_TAG_LEN);
+    memory_cleanse(nonce, sizeof nonce);
     memory_cleanse(blk, sizeof blk);
     memory_cleanse(tag, sizeof tag);
     if (!ok) ZSSH_FAIL(ZSSH_E_MAC, "tag mismatch at seq %u", d->seq);
@@ -395,7 +406,8 @@ static enum zssh_error finish_open(uint8_t *buf, size_t pl, const uint8_t **payl
                                    size_t *payload_len)
 {
     size_t padlen = buf[ZSSH_LEN_FIELD];
-    if (padlen < ZSSH_MIN_PAD || padlen + 1u >= pl)
+    /* Room for the padding-length byte and at least the message byte. */
+    if (padlen < ZSSH_MIN_PAD || pl <= 1u + padlen)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "bad padding_length %zu for packet_length %zu",
                   padlen, pl);
     *payload = buf + ZSSH_PKT_HDR;
@@ -412,10 +424,12 @@ static enum zssh_error chacha_open(const struct zssh_pkt_dir *d, uint8_t *buf,
     uint8_t nonce[12], ks[64];
     zssh_chacha_nonce(nonce, d->seq);
     chacha20_block(d->key + 32, 0, nonce, ks);
-    for (int i = 0; i < 4; i++) buf[i] ^= ks[i];
+    for (size_t i = 0; i < ZSSH_LEN_FIELD; i++) buf[i] ^= ks[i];
+    bool ok = chacha20_encrypt(d->key, 1, nonce, buf + ZSSH_LEN_FIELD, pl,
+                               buf + ZSSH_LEN_FIELD);
+    memory_cleanse(nonce, sizeof nonce);
     memory_cleanse(ks, sizeof ks);
-    if (!chacha20_encrypt(d->key, 1, nonce, buf + ZSSH_LEN_FIELD, pl,
-                          buf + ZSSH_LEN_FIELD)) {
+    if (!ok) {
         memory_cleanse(buf, total);
         ZSSH_FAIL(ZSSH_E_INTERNAL, "keystream exhausted");
     }
@@ -431,14 +445,14 @@ enum zssh_error zssh_pkt_open(struct zssh_pkt_dir *d, uint8_t *buf, size_t total
         ZSSH_FAIL(ZSSH_E_INTERNAL, "NULL argument");
     if (total < ZSSH_LEN_FIELD)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "short packet %zu", total);
-    if (d->seq >= ZSSH_MAX_SESSION_PACKETS)
-        ZSSH_FAIL(ZSSH_E_REKEY_LIMIT, "packet limit reached (seq %u)", d->seq);
     size_t want = 0;
     enum zssh_error e = zssh_pkt_peek_total(d, buf, &want);
     if (e != ZSSH_E_NONE) return e;
     if (want != total)
         ZSSH_FAIL(ZSSH_E_PROTOCOL, "buffer %zu != declared packet %zu", total, want);
-    if ((e = limits_ok(d, total)) != ZSSH_E_NONE) return e;
+    /* Charge the byte budget only after the assembler has the whole frame. */
+    e = packet_bytes_ok(d, total);
+    if (e != ZSSH_E_NONE) return e;
 
     size_t pl = total - ZSSH_LEN_FIELD;
     if (d->kind == ZSSH_CIPHER_CHACHA20_POLY1305) {
@@ -447,7 +461,6 @@ enum zssh_error zssh_pkt_open(struct zssh_pkt_dir *d, uint8_t *buf, size_t total
     }
     if ((e = finish_open(buf, pl, payload, payload_len)) != ZSSH_E_NONE) {
         memory_cleanse(buf, total);
-        *payload = nullptr; *payload_len = 0;
         return e;
     }
     d->seq++; d->packets++; d->bytes += total;
@@ -464,9 +477,10 @@ static enum zssh_error chacha_seal(const struct zssh_pkt_dir *d, uint8_t *buf, s
                                buf + ZSSH_LEN_FIELD);
     if (ok) {
         chacha20_block(d->key + 32, 0, nonce, ks);
-        for (int i = 0; i < 4; i++) buf[i] ^= ks[i];
+        for (size_t i = 0; i < ZSSH_LEN_FIELD; i++) buf[i] ^= ks[i];
         poly1305_mac(buf, ZSSH_LEN_FIELD + pl, blk, buf + ZSSH_LEN_FIELD + pl);
     }
+    memory_cleanse(nonce, sizeof nonce);
     memory_cleanse(blk, sizeof blk);
     memory_cleanse(ks, sizeof ks);
     if (!ok) ZSSH_FAIL(ZSSH_E_INTERNAL, "keystream exhausted");
@@ -490,6 +504,8 @@ enum zssh_error zssh_pkt_seal(struct zssh_pkt_dir *d, uint8_t *buf, size_t buf_c
     if (total) *total = 0;
     if (d == nullptr || buf == nullptr || pad == nullptr || total == nullptr)
         ZSSH_FAIL(ZSSH_E_INTERNAL, "NULL argument");
+    enum zssh_error e = packet_state_ok(d);
+    if (e != ZSSH_E_NONE) return e;
     bool aead = (d->kind == ZSSH_CIPHER_CHACHA20_POLY1305);
     if (payload_len == 0 || payload_len > ZSSH_MAX_PACKET)
         ZSSH_FAIL(ZSSH_E_TOO_LARGE, "payload length %zu", payload_len);
@@ -498,7 +514,7 @@ enum zssh_error zssh_pkt_seal(struct zssh_pkt_dir *d, uint8_t *buf, size_t buf_c
     if (pl > ZSSH_MAX_PACKET)
         ZSSH_FAIL(ZSSH_E_TOO_LARGE, "packet_length %zu above %u", pl, ZSSH_MAX_PACKET);
     size_t wire = ZSSH_LEN_FIELD + pl + (aead ? ZSSH_TAG_LEN : 0u);
-    enum zssh_error e = limits_ok(d, wire);
+    e = packet_bytes_ok(d, wire);
     if (e != ZSSH_E_NONE) return e;
     if (buf_cap < ZSSH_PKT_HDR + payload_len + ZSSH_PAD_RANDOM_MAX + ZSSH_TAG_LEN)
         ZSSH_FAIL(ZSSH_E_INTERNAL, "buffer cap %zu too small", buf_cap);
@@ -506,7 +522,13 @@ enum zssh_error zssh_pkt_seal(struct zssh_pkt_dir *d, uint8_t *buf, size_t buf_c
     zssh_put_u32(buf, (uint32_t)pl);
     buf[ZSSH_LEN_FIELD] = (uint8_t)padlen;
     memcpy(buf + ZSSH_PKT_HDR + payload_len, pad, padlen);
-    if (aead && (e = chacha_seal(d, buf, pl)) != ZSSH_E_NONE) return e;
+    if (aead) {
+        e = chacha_seal(d, buf, pl);
+        if (e != ZSSH_E_NONE) {
+            memory_cleanse(buf, wire);
+            return e;
+        }
+    }
     d->seq++; d->packets++; d->bytes += wire;
     *total = wire;
     return ZSSH_E_NONE;
