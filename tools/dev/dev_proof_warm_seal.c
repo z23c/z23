@@ -322,7 +322,8 @@ static const char *warm_restore_object(int src, uint64_t len, const uint8_t *dig
 }
 
 static const char *warm_restore(int cache_dir, const uint8_t *pk,
-                                const struct zcl_dev_warm_key *key, const char *dest)
+                                const struct zcl_dev_warm_key *key,
+                                int dest_dir, const char *dest_leaf)
 {
     uint8_t seal[WARM_SEAL];
     const char *failure = warm_load_seal(cache_dir, pk, key, seal);
@@ -340,52 +341,107 @@ static const char *warm_restore(int cache_dir, const uint8_t *pk,
         (void)close(src);
         return "wrong warm object size";
     }
-    const char *leaf;
-    int dir = warm_dest_dir(dest, &leaf, cache_dir);
-    failure = "unsafe destination directory or reserved destination name";
-    if (dir >= 0) {
-        if (warm_can_publish(dir))
-            failure = warm_restore_object(src, len, digest, dir, leaf);
-        (void)close(dir);
-    }
+    failure = warm_can_publish(dest_dir)
+                  ? warm_restore_object(src, len, digest, dest_dir, dest_leaf)
+                  : "unsafe destination directory or reserved destination name";
     (void)close(src);
     return failure;
 }
+
+static int warm_parent_dir(const char *path, const char **leaf)
+{
+    const char *slash = strrchr(path, '/');
+    *leaf = slash ? slash + 1 : path;
+    return slash ? warm_open_dir(path, (size_t)(slash - path) + 1)
+                 : warm_open_dir(".", 1);
+}
+
+static bool warm_leaf_valid(const char *leaf)
+{
+    return leaf && *leaf && !strchr(leaf, '/') && strcmp(leaf, ".") != 0 &&
+           strcmp(leaf, "..") != 0;
+}
 #endif
+
+bool zcl_dev_warm_seal_store_at(int store_dir_fd, const uint8_t sk[96],
+                               int src_dir_fd, const char *src_leaf,
+                               const struct zcl_dev_warm_key *key,
+                               char *why, size_t why_cap)
+{
+#if !defined(_WIN32)
+    if (!warm_key_valid(key))
+        return warm_result(why, why_cap, "warm seal requires a nonzero closure");
+    if (store_dir_fd < 0 || src_dir_fd < 0 || !sk || !warm_leaf_valid(src_leaf))
+        return warm_result(why, why_cap, "missing warm store, secret key or source");
+    if (!warm_can_publish(store_dir_fd))
+        return warm_result(why, why_cap, "unsafe warm store directory for publication");
+    struct warm_stage obj = {.fd = -1}, seal = {.fd = -1};
+    struct stat st;
+    int src = warm_open_regular(src_dir_fd, src_leaf, &st);
+    const char *failure = "cannot open regular source object";
+    if (src >= 0) {
+        failure = warm_store(store_dir_fd, sk, key, src, (uint64_t)st.st_size, &obj, &seal);
+        (void)close(src);
+    }
+    warm_stage_discard(store_dir_fd, &seal);
+    warm_stage_discard(store_dir_fd, &obj);
+    return warm_result(why, why_cap, failure);
+#else
+    (void)store_dir_fd; (void)sk; (void)src_dir_fd; (void)src_leaf; (void)key;
+    return warm_result(why, why_cap, "warm seal requires POSIX file operations");
+#endif
+}
+
+bool zcl_dev_warm_seal_restore_at(int store_dir_fd, const uint8_t expected_pk[48],
+                                 int dest_dir_fd, const char *dest_leaf,
+                                 const struct zcl_dev_warm_key *key,
+                                 char *why, size_t why_cap)
+{
+#if !defined(_WIN32)
+    static const uint8_t zero[48] = {0};
+    if (!expected_pk || warm_equal(expected_pk, zero, sizeof(zero)))
+        return warm_result(why, why_cap, "warm seal requires a nonzero public key");
+    if (!warm_key_valid(key))
+        return warm_result(why, why_cap, "warm seal requires a nonzero closure");
+    if (store_dir_fd < 0 || dest_dir_fd < 0 || !warm_leaf_valid(dest_leaf) ||
+        strncasecmp(dest_leaf, warm_prefix, sizeof(warm_prefix) - 1) == 0)
+        return warm_result(why, why_cap, "missing warm store or destination");
+    if (warm_cache_leaf(dest_leaf)) {
+        struct stat a, b;
+        if (fstat(store_dir_fd, &a) != 0 || fstat(dest_dir_fd, &b) != 0 ||
+            (a.st_dev == b.st_dev && a.st_ino == b.st_ino))
+            return warm_result(why, why_cap, "reserved destination name");
+    }
+    const char *failure = warm_restore(store_dir_fd, expected_pk, key,
+                                       dest_dir_fd, dest_leaf);
+    return warm_result(why, why_cap, failure);
+#else
+    (void)store_dir_fd; (void)expected_pk; (void)dest_dir_fd; (void)dest_leaf; (void)key;
+    return warm_result(why, why_cap, "warm seal requires POSIX file operations");
+#endif
+}
 
 bool zcl_dev_warm_seal_store(const char *store_dir, const uint8_t sk[96],
                             const struct zcl_dev_warm_key *key,
                             const char *src_obj_path, char *why, size_t why_cap)
 {
 #if !defined(_WIN32)
-    if (!warm_key_valid(key))
-        return warm_result(why, why_cap, "warm seal requires a nonzero closure");
-    if (!store_dir || !sk || !src_obj_path)
+    if (!store_dir || !src_obj_path)
         return warm_result(why, why_cap, "missing warm store, secret key or source");
-    int dir = warm_open_dir(store_dir, strlen(store_dir));
-    if (dir < 0)
-        return warm_result(why, why_cap, "cannot open warm store directory");
-    if (!warm_can_publish(dir)) {
-        (void)close(dir);
-        return warm_result(why, why_cap, "unsafe warm store directory for publication");
+    int store = warm_open_dir(store_dir, strlen(store_dir));
+    const char *leaf;
+    int source = warm_parent_dir(src_obj_path, &leaf);
+    if (store < 0 || source < 0) {
+        if (store >= 0) (void)close(store);
+        if (source >= 0) (void)close(source);
+        return warm_result(why, why_cap, "cannot open warm store or source directory");
     }
-    struct warm_stage obj = {.fd = -1}, seal = {.fd = -1};
-    struct stat st;
-    int src = warm_open_regular(AT_FDCWD, src_obj_path, &st);
-    const char *failure = "cannot open regular source object";
-    if (src >= 0) {
-        failure = warm_store(dir, sk, key, src, (uint64_t)st.st_size, &obj, &seal);
-        (void)close(src);
-    }
-    warm_stage_discard(dir, &seal);
-    warm_stage_discard(dir, &obj);
-    (void)close(dir);
-    return warm_result(why, why_cap, failure);
+    bool ok = zcl_dev_warm_seal_store_at(store, sk, source, leaf, key, why, why_cap);
+    (void)close(source);
+    (void)close(store);
+    return ok;
 #else
-    (void)store_dir;
-    (void)sk;
-    (void)key;
-    (void)src_obj_path;
+    (void)store_dir; (void)sk; (void)key; (void)src_obj_path;
     return warm_result(why, why_cap, "warm seal requires POSIX file operations");
 #endif
 }
@@ -395,24 +451,23 @@ bool zcl_dev_warm_seal_restore(const char *store_dir, const uint8_t expected_pk[
                               const char *dest_obj_path, char *why, size_t why_cap)
 {
 #if !defined(_WIN32)
-    static const uint8_t zero[48] = {0};
-    if (!expected_pk || warm_equal(expected_pk, zero, sizeof(zero)))
-        return warm_result(why, why_cap, "warm seal requires a nonzero public key");
-    if (!warm_key_valid(key))
-        return warm_result(why, why_cap, "warm seal requires a nonzero closure");
     if (!store_dir || !dest_obj_path)
         return warm_result(why, why_cap, "missing warm store or destination");
-    int dir = warm_open_dir(store_dir, strlen(store_dir));
-    if (dir < 0)
+    int store = warm_open_dir(store_dir, strlen(store_dir));
+    const char *leaf;
+    if (store < 0)
         return warm_result(why, why_cap, "cannot open warm store directory");
-    const char *failure = warm_restore(dir, expected_pk, key, dest_obj_path);
-    (void)close(dir);
-    return warm_result(why, why_cap, failure);
+    int dest = warm_dest_dir(dest_obj_path, &leaf, store);
+    if (dest < 0) {
+        (void)close(store);
+        return warm_result(why, why_cap, "unsafe destination directory or reserved destination name");
+    }
+    bool ok = zcl_dev_warm_seal_restore_at(store, expected_pk, dest, leaf, key, why, why_cap);
+    (void)close(dest);
+    (void)close(store);
+    return ok;
 #else
-    (void)store_dir;
-    (void)expected_pk;
-    (void)key;
-    (void)dest_obj_path;
+    (void)store_dir; (void)expected_pk; (void)key; (void)dest_obj_path;
     return warm_result(why, why_cap, "warm seal requires POSIX file operations");
 #endif
 }

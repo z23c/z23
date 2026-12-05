@@ -1384,7 +1384,7 @@ DEV_ONLY_SRCS = tools/dev/devloop_cli.c tools/dev/devloop_cycle.c \
 	tools/dev/dev_proof_observation.c tools/dev/dev_proof_observation_walk.c \
 	tools/dev/dev_proof_observation_index.c \
 	tools/dev/dev_proof_verdict_mmr.c \
-	tools/dev/dev_proof_warm_seal.c \
+	tools/dev/dev_proof_warm_seal.c tools/dev/dev_proof_warm_tree.c \
 	tools/dev/dev_proof_rootless_confinement.c \
 	tools/dev/dev_proof_observation_lookup.c tools/dev/verify_store.c $(SHADOW_SELECT_SRCS) \
 	tools/dev/verify_receiver.c tools/dev/verify_receiver_input.c \
@@ -4093,7 +4093,7 @@ TEST_DEV_EXECUTOR_SRCS = tools/contrib_inbox_process.c tools/dev/devloop_cycle.c
 	tools/dev/dev_proof_observation.c tools/dev/dev_proof_observation_walk.c \
 	tools/dev/dev_proof_observation_index.c \
 	tools/dev/dev_proof_verdict_mmr.c \
-	tools/dev/dev_proof_warm_seal.c \
+	tools/dev/dev_proof_warm_seal.c tools/dev/dev_proof_warm_tree.c \
 	tools/dev/dev_proof_rootless_confinement.c \
 	tools/dev/dev_proof_observation_lookup.c tools/dev/verify_store.c $(SHADOW_SELECT_SRCS) \
 	tools/dev/verify_receiver.c tools/dev/verify_receiver_input.c \

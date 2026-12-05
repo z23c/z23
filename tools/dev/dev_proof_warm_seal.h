@@ -33,4 +33,14 @@ bool zcl_dev_warm_seal_restore(const char *store_dir,
                               const struct zcl_dev_warm_key *key,
                               const char *dest_obj_path, char *why, size_t why_cap);
 
+bool zcl_dev_warm_seal_store_at(int store_dir_fd, const uint8_t sk[96],
+                               int src_dir_fd, const char *src_leaf,
+                               const struct zcl_dev_warm_key *key,
+                               char *why, size_t why_cap);
+
+bool zcl_dev_warm_seal_restore_at(int store_dir_fd, const uint8_t expected_pk[48],
+                                 int dest_dir_fd, const char *dest_leaf,
+                                 const struct zcl_dev_warm_key *key,
+                                 char *why, size_t why_cap);
+
 #endif
