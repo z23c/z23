@@ -105,4 +105,38 @@ struct directlink_route_decision directlink_route_select(
     struct directlink_route_tracker *tr, const struct directlink_policy *policy,
     const struct directlink_peer *peer, uint64_t now_ms);
 
+/* Measured counters become one observation. Both gamelink and route types are
+ * complete here, so a caller that includes this header gets the bridge with
+ * no second include and no macro. `baseline` NULL reads `stats` as a fresh
+ * window: reachable means pongs_recv is nonzero, and loss is pings against
+ * pongs when a probe was sent, otherwise loss_ppm / 100. A non-NULL baseline
+ * is the previous snapshot of the same counters. The window is the exact
+ * difference. A counter that moves backward is refused and `*out` is zeroed.
+ * A window with no new pong is unreachable, with rtt_us 0 and loss 10000 when
+ * any ping was sent, otherwise 0. `rtt_us` is already microseconds. Loss is
+ * an integer percentage times 100, in 0..10000. `transport` must name a real
+ * transport. `now_ms` must be at least 1. A NULL `out` fails; every other
+ * failure zeroes `*out`. */
+bool gamelink_stats_to_route_sample(const struct gamelink_stats *stats,
+                                    const struct gamelink_stats *baseline,
+                                    enum directlink_transport transport,
+                                    uint64_t now_ms,
+                                    struct directlink_route_sample *out);
+
+/* Read `link`, record the sample for `transport`, count a failure when that
+ * sample is unreachable, and return directlink_route_select(). `baseline`
+ * NULL treats the link counters as a fresh window. A non-NULL baseline is the
+ * previous snapshot, so a live link that later returns no new pong is
+ * unreachable and fails over without reopening. The landed observation entry
+ * is directlink_route_record_sample(). Policy is enforced there: the default
+ * onion-only setting never selects a direct transport. A NULL tracker or
+ * link, an unknown transport, now_ms of 0, or a counter regression returns an
+ * invalid decision and leaves the tracker unchanged. */
+struct directlink_route_decision gamelink_probe_update_route(
+    struct directlink_route_tracker *tracker, const struct gamelink *link,
+    enum directlink_transport transport,
+    const struct gamelink_stats *baseline,
+    const struct directlink_policy *policy, const struct directlink_peer *peer,
+    uint64_t now_ms);
+
 #endif /* ZCL_GAMELINK_DIRECTLINK_ROUTE_H */
