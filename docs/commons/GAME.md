@@ -19,6 +19,12 @@ make game-check    # compiles the game and raylib to objects only, no window
 # Request 120 fps rendering with 60 Hz simulation; actual rate depends on the display.
 # Interactive only: incompatible with --qa-frames, --agent-stdio and resident agent mode.
 ./build/bin/z23-skycombat --render-fps=120
+
+# SKYCOMBAT is the one switch for the game: 1 when apps/skycombat is in the
+# tree, 0 when it is not. With 0 the node builds without reading a game file,
+# the game's test groups are unregistered (never passed), and game goals
+# refuse with skycombat_absent.
+make SKYCOMBAT=0 z23
 ```
 
 For a bounded launch health check on Linux, macOS or Windows, run the same

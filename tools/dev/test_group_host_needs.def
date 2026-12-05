@@ -212,6 +212,8 @@ ZCL_TEST_GROUP_BUILD_NEED("test_stopwatch_peer_gate",
 #endif
 #endif
 
+/* Rows for groups that SKYCOMBAT=0 leaves unregistered (test_group_catalog.def). */
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 /* Exercise the game's actual aircraft object without window-system headers. */
 ZCL_TEST_GROUP_BUILD_NEED("test_skycombat_fp_contract",
                           "build/bin/skycombat-fp-contract", "skycombat-fp-contract")
@@ -223,6 +225,7 @@ ZCL_TEST_GROUP_BUILD_NEED("test_skycombat_qa_frames",
 #else
 ZCL_TEST_GROUP_BUILD_NEED("test_skycombat_qa_frames",
                           "build/bin/skycombat-qa-entrypoint", "skycombat-qa-entrypoint")
+#endif
 #endif
 
 /* The operator-contract acceptance runs the public claim command against
@@ -605,6 +608,7 @@ ZCL_TEST_GROUP_BUILD_NEED("test_zcode_package_artifact", "build/bin/z23", "z23")
  * selection takes this group only where the operator sets
  * ZCL_TEST_DISPLAY_APPS. An exact selection still runs it: the seed and the
  * build run anywhere, and the run without Xvfb prints SKIP. */
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 ZCL_TEST_GROUP_NEED("test_app_seed_skycombat", ZCL_HOST_NEED_ENV,
     "ZCL_TEST_DISPLAY_APPS")
 /* app_journey_skycombat runs the whole journey on the real game (two builds,
@@ -616,6 +620,7 @@ ZCL_TEST_GROUP_NEED("test_app_journey_skycombat", ZCL_HOST_NEED_ENV,
 #if defined(__linux__)
 ZCL_TEST_GROUP_BUILD_NEED("test_app_journey_skycombat", "build/bin/z23-dev", "dev-bin")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_journey_skycombat", "build/bin/native_ui_driver", "native-ui-driver")
+#endif
 #endif
 
 /* mcp_serve drives `z23 mcp serve` over pipes against the dev binary; so does
@@ -668,12 +673,14 @@ ZCL_TEST_GROUP_BUILD_NEED("test_mcp_serve_apps",
  * only where the operator sets ZCL_TEST_DISPLAY_APPS. An exact selection
  * still runs it and builds both binaries; its build checks run on every
  * Linux host, and without Xvfb the display cases print SKIP. */
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 ZCL_TEST_GROUP_NEED("test_app_launch_skycombat", ZCL_HOST_NEED_ENV,
     "ZCL_TEST_DISPLAY_APPS")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_launch_skycombat", "build/bin/z23-dev",
     "dev-bin")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_launch_skycombat",
     "build/bin/z23-skycombat", "game")
+#endif
 
 #if defined(__linux__)
 /* The terminal high-FD regression executes this existing trusted C fixture. */

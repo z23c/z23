@@ -1247,8 +1247,32 @@ ARENA_VIEW_INCLUDES = -Itools \
 # one basename in vendor/raylib/src generic enough to shadow something later is
 # config.h; nothing in this tree includes a bare "config.h" today, and a new one
 # should not start.
+#
+# SKYCOMBAT is the one switch for the game. 1 builds the game targets and
+# compiles and registers its test groups; 0 does neither, and the node, the
+# harness and every other group build without reading a file under
+# apps/skycombat. It defaults to 1 when the game is in the tree and 0 when it
+# is not, so a checkout without apps/skycombat needs no flag. With 0 every
+# harness flag set carries SKYCOMBAT_TEST_DEFS (ZCL_SKYCOMBAT_ABSENT), which
+# removes the game's rows from both test group tables: an absent group is
+# unregistered, never a pass.
+SKYCOMBAT_PRESENT := $(if $(wildcard apps/skycombat/skycombat.mk),1,0)
+SKYCOMBAT ?= $(SKYCOMBAT_PRESENT)
+ifeq ($(filter 0 1,$(SKYCOMBAT)),)
+$(error SKYCOMBAT must be 0 or 1, got '$(SKYCOMBAT)')
+endif
+ifeq ($(SKYCOMBAT)$(SKYCOMBAT_PRESENT),10)
+$(error SKYCOMBAT=1 needs apps/skycombat/skycombat.mk, which is absent; use SKYCOMBAT=0 or restore the game)
+endif
+ifeq ($(SKYCOMBAT),1)
 SKYCOMBAT_TEST_INCLUDES = -Iapps/skycombat/include -Iapps/skycombat/specifications \
 	-Ivendor/raylib/src -Icontexts/commons/packages/zsha256/include
+SKYCOMBAT_TEST_DEFS =
+else
+# -I records only: `make print-includes` is parsed as a pure include set.
+SKYCOMBAT_TEST_INCLUDES = -Ivendor/raylib/src -Icontexts/commons/packages/zsha256/include
+SKYCOMBAT_TEST_DEFS = -DZCL_SKYCOMBAT_ABSENT=1
+endif
 
 # ZCL_ALL_INCLUDES — the one place the header roots are named as a set, so an
 # ad-hoc compile (a cross-compiler syntax sweep, a one-off -fsyntax-only check,
@@ -3571,10 +3595,13 @@ new-app-selftest:
 # and RAYLIB_LIBS further down for the raylib it finds through pkg-config. That
 # viewer still wants a system raylib; pointing it at this vendored copy is a
 # separate change and a separate owner (docs/commons/GAME.md notes it).
+ifeq ($(SKYCOMBAT),1)
 include apps/skycombat/skycombat.mk
+endif
 include platform/modules/gui/gui.mk
 include apps/z23wallet/z23wallet.mk
 
+ifeq ($(SKYCOMBAT),1)
 SKYCOMBAT_FP_CONTRACT_BIN := $(BIN_DIR)/skycombat-fp-contract
 $(SKYCOMBAT_FP_CONTRACT_BIN): tools/dev/fixtures/skycombat/fp_contract_rounding.c \
 	$(SKYCOMBAT_OBJ_DIR)/src/models/aircraft.o $(SKYCOMBAT_MAKE_INPUTS)
@@ -3683,6 +3710,16 @@ skycombat-agent-client: $(BIN_DIR)/skycombat-agent-client
 else
 skycombat-agent-client:
 	@echo "skycombat_agent_client_requires_linux" >&2; exit 2
+endif
+else
+# SKYCOMBAT=0: every game goal is a typed refusal, never a missing rule and
+# never a pass. The node, the harness and lint do not reach these.
+SKYCOMBAT_ABSENT_GOALS := game game-check game-platform-probe print-game-closure \
+	plugin-skycombat plugin-skycombat-key skycombat-fp-contract \
+	skycombat-model-replay skycombat-qa-entrypoint skycombat-agent-client
+.PHONY: $(SKYCOMBAT_ABSENT_GOALS)
+$(SKYCOMBAT_ABSENT_GOALS):
+	@echo "$@: skycombat_absent: SKYCOMBAT=0 or apps/skycombat is not in this tree; the game and its test groups are not built" >&2; exit 2
 endif
 
 ZCL_RETRIEVAL_HISTORICAL_COMMITS := fff77e30c30157113c7dced2f0179c92980f6481 25fe3e353288d2f52e7f5fc07b7b722b27e71f1a
@@ -4088,8 +4125,11 @@ plugin-builtin-pack: $(PLUGIN_BUILTIN_BINS) | $(Z23_BIN)
 	done
 
 # Health memory_pressure and test_memory_pressure use the module/test source globs.
+# The game's groups include apps/skycombat sources; they leave with the switch.
+SKYCOMBAT_ABSENT_TEST_SRCS := $(if $(filter 1,$(SKYCOMBAT)),,tests/harness/src/test_skycombat_%.c \
+	tests/harness/src/test_app_%_skycombat.c)
 TEST_SRCS = $(call zcl_filter_ephemeral_sources,\
-	$(wildcard tests/harness/src/*.c))
+	$(filter-out $(SKYCOMBAT_ABSENT_TEST_SRCS),$(wildcard tests/harness/src/*.c)))
 TEST_SRCS += contexts/commons/packages/zmap/src/zmap.c
 TEST_SRCS += $(GUI_TEST_SRCS) $(Z23WALLET_TEST_SRCS)
 # test_skycombat_macho_loader.c already includes the actual zsha256 source.
@@ -4207,6 +4247,7 @@ ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS = -Wl,-U,_dynhost_stream_init \
 endif
 endif
 TEST_FAST_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(C3_TIP_LINK) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
+TEST_FAST_CFLAGS += $(SKYCOMBAT_TEST_DEFS)
 TEST_FAST_EPOCH_COMPILE_FLAGS := $(strip $(TEST_FAST_CFLAGS) $(ZCL_EPOCH_DEPFILE_ID))
 TEST_FAST_EPOCH_LINK_FLAGS := $(strip $(TEST_FAST_LDFLAGS) $(TOR_LIBS) $(LIBS) $(GTK_LIBS) $(WEBKIT_LIBS) cxx=$(CXX))
 ifneq ($(filter test-fast,$(ZCL_EPOCH_PROFILES)),)
@@ -4271,6 +4312,7 @@ TEST_REL_CFLAGS += -Wno-stringop-truncation -Wno-stringop-overread \
 	-Wno-restrict
 endif
 TEST_REL_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
+TEST_REL_CFLAGS += $(SKYCOMBAT_TEST_DEFS)
 INTEGRATION_CFLAGS := $(TEST_REL_CFLAGS)
 INTEGRATION_LDFLAGS := $(TEST_REL_LDFLAGS)
 TEST_REL_EPOCH_COMPILE_FLAGS := $(strip $(TEST_REL_CFLAGS) $(ZCL_EPOCH_DEPFILE_ID))
@@ -4339,6 +4381,7 @@ TEST_ASAN_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $
 # or an incremental build keeps the object compiled without it.
 HOTSWAP_TEST_LOADER_REL = engine/modules/hotswap/src/hotswap_activate.o
 HOTSWAP_TEST_LOADER_FLAGS = -DZCL_DEV_BUILD
+TEST_ASAN_CFLAGS += $(SKYCOMBAT_TEST_DEFS)
 TEST_ASAN_EPOCH_COMPILE_FLAGS := $(strip $(TEST_ASAN_CFLAGS) \
 	adx-exception=$(ASAN_ADX_FRAME_POINTER_EXCEPTION_SRCS):$(ASAN_ADX_FRAME_POINTER_EXCEPTION_FLAGS) \
 	dev-loader=$(HOTSWAP_TEST_LOADER_REL):$(HOTSWAP_TEST_LOADER_FLAGS) \
@@ -4394,6 +4437,7 @@ TEST_TSAN_CFLAGS = $(filter-out -O3 $(ZCL_LTO_FLAG) -Werror,$(CACHED_CFLAGS)) -O
 	$(TSAN_COMMON_SAN_FLAGS) \
 	-Wno-deprecated-declarations -Wno-format-truncation $(ZCL_WARN_MAYBE_UNINITIALIZED) $(ZCL_TEST_RETURN_TYPE_GATE)
 TEST_TSAN_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(TSAN_COMMON_SAN_FLAGS) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
+TEST_TSAN_CFLAGS += $(SKYCOMBAT_TEST_DEFS)
 TEST_TSAN_EPOCH_COMPILE_FLAGS := $(strip $(TEST_TSAN_CFLAGS) \
 	dev-loader=$(HOTSWAP_TEST_LOADER_REL):$(HOTSWAP_TEST_LOADER_FLAGS) \
 	$(ZCL_EPOCH_DEPFILE_ID))
@@ -5516,6 +5560,15 @@ ifneq ($(ONLY_ACTIVE_GOALS),)
       $(error make $(ONLY_GOAL): ONLY=$(ONLY) is a list; use make t-fast-exact ONLY=$(ONLY) or one substring)
     endif
     ONLY_MATCHED := $(shell $(T_LIST_TOOL) --match '$(ONLY)' 2>/dev/null)
+    # SKYCOMBAT=0: a request that names only game groups is refused by name.
+    # The text list above still carries them; the harness does not.
+    ifeq ($(SKYCOMBAT),0)
+      ifneq ($(strip $(ONLY_MATCHED)),)
+        ifeq ($(strip $(foreach g,$(ONLY_MATCHED),$(if $(findstring skycombat,$(g)),,$(g)))),)
+          $(error make $(ONLY_GOAL): ONLY=$(ONLY): skycombat_absent: SKYCOMBAT=0 or apps/skycombat is not in this tree; the game test groups are not built or registered)
+        endif
+      endif
+    endif
     ifeq ($(strip $(ONLY_MATCHED)),)
       ONLY_NEAR := $(shell $(T_LIST_TOOL) --suggest '$(ONLY)' 2>/dev/null | tr '\n' ' ')
       ifeq ($(strip $(ONLY_NEAR)),)
@@ -14783,6 +14836,7 @@ COV_CFLAGS = $(filter-out -flto -flto=% -O3 -march=native -Werror,$(CACHED_CFLAG
              --coverage -O1 -g -DCOVERAGE_BUILD -DZCL_TESTING
 COV_LDFLAGS = $(filter-out -flto -flto=%,$(LDFLAGS)) $(ZCL_DEV_LINKER) --coverage $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
 COV_TEST_BIN = $(BIN_DIR)/test_zcl_cov
+COV_CFLAGS += $(SKYCOMBAT_TEST_DEFS)
 COV_EPOCH_COMPILE_FLAGS := $(strip $(COV_CFLAGS) -Wno-deprecated-declarations $(ZCL_EPOCH_DEPFILE_ID) coverage-staging=v1)
 COV_EPOCH_LINK_FLAGS := $(strip $(COV_LDFLAGS) $(TOR_LIBS) $(LIBS) $(GTK_LIBS) $(WEBKIT_LIBS) cxx=$(CXX))
 ifneq ($(filter coverage,$(ZCL_EPOCH_PROFILES)),)

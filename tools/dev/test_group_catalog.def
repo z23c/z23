@@ -70,6 +70,9 @@ ZCL_TEST_GROUP(keys)
 ZCL_TEST_GROUP(test_key_io_codec)
 ZCL_TEST_GROUP(test_png_writer)
 ZCL_TEST_GROUP(arena_view)
+/* The game's groups include apps/skycombat sources. SKYCOMBAT=0 compiles the
+ * harness with ZCL_SKYCOMBAT_ABSENT: they are then unregistered, not passed. */
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 ZCL_TEST_GROUP(skycombat_models)
 ZCL_TEST_GROUP(skycombat_expr)
 ZCL_TEST_GROUP(skycombat_input)
@@ -77,6 +80,7 @@ ZCL_TEST_GROUP(skycombat_qa_frames)
 ZCL_TEST_GROUP(skycombat_fp_contract)
 ZCL_TEST_GROUP(skycombat_parts)
 ZCL_TEST_GROUP(skycombat_macho_parts)
+#endif
 ZCL_TEST_GROUP(gui)
 ZCL_TEST_GROUP(gui_backend_contract)
 ZCL_TEST_GROUP(z23wallet)
@@ -1968,13 +1972,17 @@ ZCL_TEST_GROUP(app_front_door_qr)
  * owner-only. The real game seeded, adopted, built and run 120 QA frames on
  * a private Xvfb (host-gated on ZCL_TEST_DISPLAY_APPS). */
 ZCL_TEST_GROUP(app_seed)
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 ZCL_TEST_GROUP(app_seed_skycombat)
+#endif
 /* The whole journey with ONE owner key in ONE ISO week, every step a front
  * door verb: A copies (seeding), edits, saves, builds, opens and shares; B
  * opens the share file; equal image hashes. The stub app runs everywhere;
  * the real game is host-gated on ZCL_TEST_DISPLAY_APPS. */
 ZCL_TEST_GROUP(app_journey)
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 ZCL_TEST_GROUP(app_journey_skycombat)
+#endif
 /* The stranger's path with the transport stubbed: A publishes a copy (one
  * signed zcl.app_offer.v1 post in room apps), B lists the catalog, gets by
  * name, is refused before any prompt on a wrong sha256, root or publisher,
@@ -2164,7 +2172,9 @@ ZCL_TEST_GROUP(mcp_serve)
 ZCL_TEST_GROUP(mcp_serve_apps)
 ZCL_TEST_GROUP(mcp_telemetry)
 ZCL_TEST_GROUP(app_launch)
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
 ZCL_TEST_GROUP(app_launch_skycombat)
+#endif
 ZCL_TEST_GROUP(mcp_plugin_call)
 ZCL_TEST_GROUP(zcode_release_artifact)
 ZCL_TEST_GROUP(work_card)

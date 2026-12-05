@@ -1219,8 +1219,10 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_test_png_writer(void);
       *failures += test_test_png_writer(); }
     { extern int test_arena_view(void); *failures += test_arena_view(); }
+#if !defined(ZCL_SKYCOMBAT_ABSENT)
     { extern int test_skycombat_models(void); *failures += test_skycombat_models(); }
     { extern int test_skycombat_expr(void); *failures += test_skycombat_expr(); }
+#endif
     { extern int test_gui(void); *failures += test_gui(); }
     { extern int test_gui_backend_contract(void); *failures += test_gui_backend_contract(); }
     { extern int test_z23wallet(void); *failures += test_z23wallet(); }
