@@ -8,9 +8,16 @@
 #include "platform/positioned_file.h"
 #include "platform/private_file.h"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #define AGREE "fleet.contrib.agree"
 #define STATUS "fleet.contrib.status"
 #define VERIFY "fleet.contrib.verify"
+#define ACCEPT_ENV "ZCL_CONTRIB_ACCEPT_APACHE_2_0"
+#define NAME_ENV "ZCL_CONTRIB_NAME"
+#define EMAIL_ENV "ZCL_CONTRIB_EMAIL"
 #define PLEDGE_HASH "9ce3f0580fccf3e7c1704793ffed0582e05a81bb330dc68cb4d0b8e0226a8ca0"
 #define NEXT "z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true"
 
@@ -51,7 +58,7 @@ static bool contrib_ok(const struct json_value *answer)
 static bool contrib_error(const struct json_value *answer, const char *code)
 {
     const char *actual = json_get_str(json_get(json_get(answer, "error"), "code"));
-    if (!contrib_ok(answer) && strcmp(actual, code) == 0) return true;
+    if (!contrib_ok(answer) && actual && strcmp(actual, code) == 0) return true;
     printf("Expected %s, got %s\n", code, actual);
     return false;
 }
@@ -105,6 +112,10 @@ static int contrib_refusals(const struct contrib_fixture *fixture)
             ASSERT(contrib_execute(AGREE, &input, &answer));
             ASSERT(contrib_error(&answer, invalid[i].error));
         }
+        bool created = true;
+        ASSERT_STR_EQ(zcl_contrib_grant_ensure_auto(false, "Jane", "", NULL, &created),
+                      "AGREE_REQUIRED");
+        ASSERT(!created);
         ASSERT(platform_private_path_absent(fixture->receipt));
         ASSERT(platform_private_path_absent(fixture->key));
         char unused[4096];
@@ -308,6 +319,114 @@ static int contrib_export(struct contrib_fixture *fixture)
     return failures;
 }
 
+static bool contrib_receipt_mode(const char *path)
+{
+#ifdef _WIN32
+    struct platform_private_file file;
+    if (!platform_private_file_open_observation(path, &file)) return false;
+    bool ok = platform_private_file_validate_owner_private(&file);
+    platform_private_file_close(&file);
+    return ok;
+#else
+    struct stat state;
+    return stat(path, &state) == 0 && (state.st_mode & 07777) == 0600;
+#endif
+}
+
+static int contrib_auto_agree(struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("fleet contrib auto-accepts only the exact opt-in and saves mode 0600") {
+        json_set_object(&input);
+        ASSERT(setenv(ACCEPT_ENV, "0", 1) == 0);
+        ASSERT(contrib_execute(AGREE, &input, &answer));
+        ASSERT(contrib_error(&answer, "AGREE_REQUIRED"));
+
+        ASSERT(setenv(ACCEPT_ENV, "1", 1) == 0);
+        ASSERT(setenv(NAME_ENV, "Auto User", 1) == 0);
+        ASSERT(setenv(EMAIL_ENV, "auto@example.test", 1) == 0);
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", false));
+        ASSERT(contrib_execute(AGREE, &input, &answer));
+        ASSERT(contrib_error(&answer, "AGREE_REQUIRED"));
+        ASSERT(platform_private_path_absent(fixture->receipt));
+        ASSERT(platform_private_path_absent(fixture->key));
+
+        json_set_object(&input);
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        ASSERT(contrib_receipt_mode(fixture->receipt));
+        ASSERT(contrib_read_private(fixture->receipt, fixture->raw,
+                                    sizeof(fixture->raw), &fixture->len));
+        struct zcl_contrib_grant grant;
+        ASSERT(zcl_contrib_grant_verify_json(fixture->raw, fixture->len, &grant) == NULL);
+        ASSERT_STR_EQ(grant.name, "Auto User");
+        ASSERT_STR_EQ(grant.email, "auto@example.test");
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static int contrib_auto_reuse(struct contrib_fixture *fixture)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("fleet contrib ensure creates once, reuses, and refuses tampering") {
+        ASSERT(remove(fixture->receipt) == 0);
+        struct zcl_contrib_grant first, second;
+        bool created;
+        ASSERT(zcl_contrib_grant_ensure_auto(false, "Explicit Auto", "", &first, &created) == NULL);
+        ASSERT(created);
+        ASSERT_STR_EQ(first.name, "Explicit Auto");
+        ASSERT_STR_EQ(first.email, "");
+        ASSERT(setenv(ACCEPT_ENV, "0", 1) == 0);
+        ASSERT(zcl_contrib_grant_ensure_auto(false, "Different", NULL, &second, &created) == NULL);
+        ASSERT(!created);
+        ASSERT_STR_EQ(second.grant_sha256, first.grant_sha256);
+        ASSERT_STR_EQ(second.sig_sha256, first.sig_sha256);
+        json_set_object(&input);
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&answer, "data"), "grant_sha256")),
+                      first.grant_sha256);
+
+        const char damaged[] = "{";
+        ASSERT(contrib_write(fixture->receipt, damaged, sizeof(damaged) - 1));
+        ASSERT_STR_EQ(zcl_contrib_grant_ensure_auto(true, NULL, NULL, NULL, &created),
+                      "GRANT_BAD_JSON");
+        ASSERT(!created);
+        ASSERT(contrib_read_private(fixture->receipt, fixture->raw,
+                                    sizeof(fixture->raw), &fixture->len));
+        ASSERT_STR_EQ(fixture->raw, damaged);
+        ASSERT(remove(fixture->receipt) == 0);
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
+static int contrib_git_default(const struct contrib_fixture *fixture, const char *config)
+{
+    int failures = 0;
+    struct json_value input = {0}, answer = {0};
+    TEST_CASE("fleet contrib uses Git attribution when flags and defaults are omitted") {
+        static const char git[] = "[user]\nname = \"  Git Volunteer  \"\n";
+        ASSERT(contrib_write(config, git, sizeof(git) - 1));
+        ASSERT(unsetenv(NAME_ENV) == 0);
+        ASSERT(unsetenv(EMAIL_ENV) == 0);
+        json_set_object(&input);
+        ASSERT(json_push_kv_bool(&input, "accept_apache_2_0", true));
+        ASSERT(contrib_execute(AGREE, &input, &answer) && contrib_ok(&answer));
+        const struct json_value *data = json_get(&answer, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "name")), "Git Volunteer");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "email")), "");
+        ASSERT(remove(fixture->receipt) == 0);
+        ASSERT(remove(config) == 0);
+    } TEST_END
+    json_free(&answer);
+    json_free(&input);
+    return failures;
+}
+
 static bool contrib_fixture_paths(struct contrib_fixture *fixture)
 {
     int n = snprintf(fixture->exported, sizeof(fixture->exported),
@@ -328,21 +447,34 @@ int test_fleet_contrib(void)
 #else
     const char *key_root = "XDG_STATE_HOME";
 #endif
-    const char *keys[] = {key_root};
+    char config[4096];
+    const char *keys[] = {key_root, ACCEPT_ENV, NAME_ENV, EMAIL_ENV, "GIT_CONFIG",
+                          "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"};
     struct json_value saved = {0};
     size_t count = 0;
     int failures = 1;
     struct contrib_fixture fixture = {0};
     if (!test_mkdtemp(fixture.root, sizeof(fixture.root), "fleet_contrib"))
         return failures;
+    int n = snprintf(config, sizeof(config), "%s/gitconfig", fixture.root);
+    if (n <= 0 || (size_t)n >= sizeof(config)) {
+        test_rm_rf(fixture.root);
+        return failures;
+    }
+    const char *values[] = {fixture.root, NULL, NULL, NULL, config, "0", NULL};
     json_set_object(&saved);
     for (; count < sizeof(keys) / sizeof(keys[0]); ++count) {
         const char *value = getenv(keys[count]);
         if (value && !json_push_kv_str(&saved, keys[count], value)) break;
-        if (setenv(keys[count], fixture.root, 1) != 0) break;
+        int changed = values[count] ? setenv(keys[count], values[count], 1)
+                                    : unsetenv(keys[count]);
+        if (changed != 0) break;
     }
     if (count == sizeof(keys) / sizeof(keys[0]) && contrib_fixture_paths(&fixture)) {
         failures = contrib_refusals(&fixture);
+        failures += contrib_auto_agree(&fixture);
+        failures += contrib_auto_reuse(&fixture);
+        failures += contrib_git_default(&fixture, config);
         failures += contrib_round_trip(&fixture);
         failures += contrib_export(&fixture);
         if (fixture.len) failures += contrib_tamper_matrix(&fixture);

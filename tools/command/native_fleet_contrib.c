@@ -13,10 +13,17 @@
 #include "platform/rng.h"
 #include "platform/state_root.h"
 #include "slhdsa/slhdsa.h"
+#include "util/spawn.h"
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include "native_dev_fleet_internal.h"
+#include <direct.h>
+#endif
 
 #define GRANT_SCHEMA "zcl.contrib_license_grant.v1"
 #define GRANT_LICENSE "Apache-2.0"
@@ -91,6 +98,64 @@ static bool grant_name_input(const char *name, char out[97])
     memcpy(out, name, len);
     out[len] = '\0';
     return grant_name_valid(out);
+}
+
+bool zcl_contrib_grant_auto_accept_enabled(bool explicit_flag)
+{
+    const char *accept = getenv("ZCL_CONTRIB_ACCEPT_APACHE_2_0");
+    return explicit_flag || (accept && strcmp(accept, "1") == 0);
+}
+
+static bool grant_git_read(const char *key, char raw[512])
+{
+#ifdef _WIN32
+    const char *const args[] = {"config", "--get", key, NULL};
+    char cwd[GRANT_PATH_CAP];
+    bool truncated;
+    if (!_getcwd(cwd, sizeof(cwd)) ||
+        zcl_dev_fleet_git_capture(cwd, args, raw, 512, &truncated) != 0 || truncated)
+        return false;
+    size_t len = strlen(raw);
+    return len && raw[len - 1] == '\n';
+#else
+    const char *const argv[] = {"git", "config", "--null", "--get", key, NULL};
+    struct zcl_spawn_binary_observation capture;
+    return zcl_spawn_capture_binary(argv, raw, 512, 2000, &capture).ok &&
+           capture.output_len != 0 &&
+           memchr(raw, '\0', capture.output_len) == raw + capture.output_len - 1;
+#endif
+}
+
+static const char *grant_git_default(const char *key, char raw[512])
+{
+    if (!grant_git_read(key, raw)) return "";
+    const char *space = " \t\r\n\v\f";
+    char *start = raw + strspn(raw, space);
+    size_t len = strlen(start);
+    while (len && strchr(space, start[len - 1])) --len;
+    start[len] = '\0';
+    return start;
+}
+
+static const char *grant_attribution(const char *explicit_value,
+                                     const char *env_value, const char *key,
+                                     char raw[512])
+{
+    if (explicit_value) return explicit_value;
+    return env_value ? env_value : grant_git_default(key, raw);
+}
+
+static const char *grant_resolve_fields(const char *name, const char *email,
+                                        struct zcl_contrib_grant *grant)
+{
+    char raw[512];
+    name = grant_attribution(name, getenv("ZCL_CONTRIB_NAME"), "user.name", raw);
+    if (!grant_name_input(name, grant->name)) return "BAD_NAME";
+
+    email = grant_attribution(email, getenv("ZCL_CONTRIB_EMAIL"), "user.email", raw);
+    if (!grant_email_valid(email)) return "BAD_EMAIL";
+    memcpy(grant->email, email, strlen(email) + 1);
+    return NULL;
 }
 
 static bool grant_matches(const struct json_value *receipt, const char *key,
@@ -279,7 +344,8 @@ static bool grant_trailers(struct json_value *data,
            json_push_kv_str(data, "license_grant_trailer", license);
 }
 
-static bool grant_stage(const char *path, const void *raw, size_t len, bool replace)
+static bool grant_stage(const char *path, const void *raw, size_t len, bool replace,
+                        bool *occupied)
 {
     char resolved[GRANT_PATH_CAP], parent[GRANT_PATH_CAP], temporary[48];
     uint8_t nonce[12];
@@ -298,13 +364,13 @@ static bool grant_stage(const char *path, const void *raw, size_t len, bool repl
     else if (ok) {
         char staged_path[GRANT_PATH_CAP];
         bool already_exists = false;
-        /* Exports are new files so an arbitrary output path cannot clobber
-         * an unrelated file, including the local signing key. */
+        /* Initial receipts, keys and exports must never clobber a file. */
         ok = grant_join(staged_path, sizeof(staged_path), parent, temporary) &&
              platform_private_file_publish_no_clobber(&staging.file, staged_path,
                                                        resolved, &already_exists) &&
              !already_exists &&
              platform_private_parent_flush(parent);
+        if (occupied) *occupied = already_exists;
     }
     if (!ok) (void)platform_private_staging_retire(&staging);
     platform_private_staging_close(&staging);
@@ -330,7 +396,7 @@ static bool grant_key_load(uint8_t secret[ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE]
         if (zcl_slhdsa_keygen(GRANT_PARAM, grant_key_random, NULL, pubkey, sizeof(pubkey),
                               secret, ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE) != ZCL_SLHDSA_OK)
             return false;
-        if (grant_stage(path, secret, ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE, false))
+        if (grant_stage(path, secret, ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE, false, NULL))
             return true;
         /* Another process may have published its key first. Use the retained key. */
     }
@@ -391,54 +457,136 @@ static void grant_show_pledge(struct json_value *data)
     (void)json_push_kv_str(data, "next_command", GRANT_NEXT);
 }
 
-static bool grant_agree_path(const struct json_value *input, char *path, size_t cap,
-                             bool *replace, struct zcl_command_reply *reply)
+static bool grant_prepare_default(char path[GRANT_PATH_CAP])
 {
-    const struct json_value *value = json_get(input, "out");
-    *replace = value == NULL;
-    if (value) {
-        const char *out = json_get_str(value);
-        if (grant_path_valid(out) && strlen(out) < cap) {
-            memcpy(path, out, strlen(out) + 1);
-            return true;
-        }
-        grant_fail(reply, "BAD_OUT", "Supply a non-empty output path without traversal.", NULL);
-        return false;
-    }
     char dir[GRANT_PATH_CAP];
-    if (grant_directory(dir, sizeof(dir), true) &&
-        platform_private_directory_ensure(dir) &&
-        grant_join(path, cap, dir, GRANT_LEAF)) return true;
-    grant_fail(reply, "GRANT_WRITE_FAILED", "Cannot prepare the private contributor directory.", NULL);
-    return false;
+    return grant_directory(dir, sizeof(dir), true) &&
+           platform_private_directory_ensure(dir) &&
+           grant_join(path, GRANT_PATH_CAP, dir, GRANT_LEAF);
 }
 
-static bool grant_agree_fields(const struct json_value *input,
-                               struct zcl_contrib_grant *grant,
-                               struct zcl_command_reply *reply)
+static const char *grant_lookup_default(char path[GRANT_PATH_CAP],
+                                         struct zcl_contrib_grant *grant)
 {
-    const struct json_value *accept = json_get(input, "accept_apache_2_0");
-    if (!accept || accept->type != JSON_BOOL || !accept->val.b) {
-        struct json_value facts = {0};
-        json_set_object(&facts);
-        grant_show_pledge(&facts);
-        (void)json_push_kv(&reply->data, "failure_facts", &facts);
-        json_free(&facts);
-        grant_fail(reply, "AGREE_REQUIRED", "Read and explicitly accept the pledge.", NULL);
-        return false;
+    return zcl_contrib_grant_default_path(path, GRANT_PATH_CAP)
+        ? zcl_contrib_grant_read(path, grant, NULL, NULL) : "GRANT_NOT_FOUND";
+}
+
+static const char *grant_create(const char *path, struct zcl_contrib_grant *grant,
+                                 bool replace, bool *occupied)
+{
+    grant->agreed_at_unix = clock_now_wall_ms() / 1000;
+    grant_text_hash(grant->grant_text_sha256);
+    uint8_t sig[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
+    if (grant->agreed_at_unix <= 0 || !grant_sign(grant, sig))
+        return "GRANT_SIGN_FAILED";
+
+    char raw[ZCL_CONTRIB_GRANT_JSON_MAX], hex[2 * sizeof(sig) + 1];
+    zcl_hex_encode(sig, sizeof(sig), hex);
+    struct json_value receipt = {0};
+    json_set_object(&receipt);
+    bool ready = grant_receipt_fields(&receipt, grant) && json_push_kv_str(&receipt, "sig", hex);
+    size_t len = ready ? json_write(&receipt, raw, sizeof(raw)) : sizeof(raw);
+    json_free(&receipt);
+    if (!len || len >= sizeof(raw) || !grant_stage(path, raw, len, replace, occupied))
+        return "GRANT_WRITE_FAILED";
+    return NULL;
+}
+
+const char *zcl_contrib_grant_ensure_auto(bool explicit_flag, const char *name,
+                                          const char *email, struct zcl_contrib_grant *out,
+                                          bool *auto_created)
+{
+    if (auto_created) *auto_created = false;
+    char path[GRANT_PATH_CAP];
+    struct zcl_contrib_grant grant = {0};
+    const char *why = grant_lookup_default(path, &grant);
+    if (why && strcmp(why, "GRANT_NOT_FOUND") == 0) {
+        if (!zcl_contrib_grant_auto_accept_enabled(explicit_flag)) return "AGREE_REQUIRED";
+        why = grant_resolve_fields(name, email, &grant);
+        if (why) return why;
+        if (!grant_prepare_default(path)) return "GRANT_WRITE_FAILED";
+        bool occupied = false;
+        why = grant_create(path, &grant, false, &occupied);
+        if (occupied) why = zcl_contrib_grant_read(path, &grant, NULL, NULL);
+        if (!why && !occupied && auto_created) *auto_created = true;
     }
-    if (!grant_name_input(json_get_str(json_get(input, "name")), grant->name)) {
-        grant_fail(reply, "BAD_NAME", "Supply a name of 1 to 96 printable ASCII characters.", NULL);
-        return false;
+    if (!why && out) *out = grant;
+    return why;
+}
+
+static const char *grant_input_attribution(const struct json_value *input, const char *key,
+                                            const char *invalid)
+{
+    const struct json_value *value = json_get(input, key);
+    if (!value) return NULL;
+    return value->type == JSON_STR ? json_get_str(value) : invalid;
+}
+
+static const char *grant_agree_default(char path[GRANT_PATH_CAP],
+                                       struct zcl_contrib_grant *grant)
+{
+    struct zcl_contrib_grant previous;
+    const char *why = grant_lookup_default(path, &previous);
+    if (why && strcmp(why, "GRANT_NOT_FOUND") != 0) return why;
+    if (!why && strcmp(grant->name, previous.name) == 0 &&
+        strcmp(grant->email, previous.email) == 0) {
+        *grant = previous;
+        return NULL;
     }
-    const struct json_value *value = json_get(input, "email");
-    const char *email = value ? json_get_str(value) : "";
-    if ((value && value->type != JSON_STR) || !grant_email_valid(email)) {
-        grant_fail(reply, "BAD_EMAIL", "Supply an empty email or 3 to 128 printable ASCII characters with @ and no spaces.", NULL);
-        return false;
+    if (!grant_prepare_default(path)) return "GRANT_WRITE_FAILED";
+    return grant_create(path, grant, why == NULL, NULL);
+}
+
+static const char *grant_agree_save(const struct json_value *input, bool explicit_flag,
+                                    char path[GRANT_PATH_CAP],
+                                    struct zcl_contrib_grant *grant)
+{
+    const char *name = grant_input_attribution(input, "name", "");
+    const char *email = grant_input_attribution(input, "email", " ");
+    const struct json_value *output = json_get(input, "out");
+    if (!output && (!explicit_flag || zcl_contrib_grant_auto_accept_enabled(false))) {
+        const char *why = zcl_contrib_grant_ensure_auto(explicit_flag, name, email, grant, NULL);
+        if (!why && !zcl_contrib_grant_default_path(path, GRANT_PATH_CAP))
+            return "GRANT_WRITE_FAILED";
+        return why;
     }
-    memcpy(grant->email, email, strlen(email) + 1);
-    return true;
+    if (!zcl_contrib_grant_auto_accept_enabled(explicit_flag)) return "AGREE_REQUIRED";
+    const char *why = grant_resolve_fields(name, email, grant);
+    if (why) return why;
+    if (output) {
+        const char *out = json_get_str(output);
+        if (!grant_path_valid(out)) return "BAD_OUT";
+        memcpy(path, out, strlen(out) + 1);
+        return grant_create(path, grant, false, NULL);
+    }
+
+    return grant_agree_default(path, grant);
+}
+
+static void grant_agree_refuse(struct zcl_command_reply *reply)
+{
+    struct json_value facts = {0};
+    json_set_object(&facts);
+    grant_show_pledge(&facts);
+    (void)json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+    grant_fail(reply, "AGREE_REQUIRED", "Read and explicitly accept the pledge.", NULL);
+}
+
+static const char *grant_agree_error(const char *code)
+{
+    if (strcmp(code, "BAD_NAME") == 0)
+        return "Pass --name=\"Your Name\", set ZCL_CONTRIB_NAME, or configure git config user.name. Use 1 to 96 printable ASCII characters.";
+    if (strcmp(code, "BAD_EMAIL") == 0)
+        return "Supply an empty email or 3 to 128 printable ASCII characters with @ and no spaces.";
+    if (strcmp(code, "BAD_OUT") == 0)
+        return "Supply a non-empty output path without traversal.";
+    if (strcmp(code, "GRANT_SIGN_FAILED") == 0)
+        return "Cannot sign the pledge with the local contributor key.";
+    if (strcmp(code, "GRANT_WRITE_FAILED") == 0)
+        return "Cannot save the private receipt. Use a new path for an export.";
+    return "Cannot verify the existing contributor license receipt.";
 }
 
 static bool grant_agree_reply(struct json_value *data, const char *path,
@@ -458,34 +606,29 @@ static bool grant_agree_reply(struct json_value *data, const char *path,
 void zcl_native_handle_fleet_contrib_agree(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
-    struct zcl_contrib_grant grant = {0};
     const struct json_value *input = request ? request->input : NULL;
-    if (!grant_agree_fields(input, &grant, reply)) return;
-    char path[GRANT_PATH_CAP];
-    bool replace;
-    if (!grant_agree_path(input, path, sizeof(path), &replace, reply)) return;
-
-    grant.agreed_at_unix = clock_now_wall_ms() / 1000;
-    grant_text_hash(grant.grant_text_sha256);
-    uint8_t sig[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
-    if (grant.agreed_at_unix <= 0 || !grant_sign(&grant, sig)) {
-        grant_fail(reply, "GRANT_SIGN_FAILED", "Cannot sign the pledge with the local contributor key.", NULL);
+    const struct json_value *accept = json_get(input, "accept_apache_2_0");
+    if (accept && (accept->type != JSON_BOOL || !accept->val.b)) {
+        grant_agree_refuse(reply);
         return;
     }
-    char raw[ZCL_CONTRIB_GRANT_JSON_MAX], hex[2 * sizeof(sig) + 1];
-    zcl_hex_encode(sig, sizeof(sig), hex);
-    struct json_value receipt = {0};
-    json_set_object(&receipt);
-    bool ready = grant_receipt_fields(&receipt, &grant) && json_push_kv_str(&receipt, "sig", hex);
-    size_t len = ready ? json_write(&receipt, raw, sizeof(raw)) : sizeof(raw);
-    json_free(&receipt);
+    char path[GRANT_PATH_CAP];
+    struct zcl_contrib_grant grant = {0};
+    const char *why = grant_agree_save(input, accept != NULL, path, &grant);
+    if (why && strcmp(why, "AGREE_REQUIRED") == 0) {
+        grant_agree_refuse(reply);
+        return;
+    }
+    if (why) {
+        grant_fail(reply, why, grant_agree_error(why), NULL);
+        return;
+    }
     struct json_value *data = &reply->data;
-    ready = grant_receipt_fields(data, &grant) &&
-            json_push_kv_str(data, "sig_sha256", grant.sig_sha256);
-    if (!ready || !grant_agree_reply(data, path, &grant) || len >= sizeof(raw) ||
-        !grant_stage(path, raw, len, replace)) {
+    if (!grant_receipt_fields(data, &grant) ||
+        !json_push_kv_str(data, "sig_sha256", grant.sig_sha256) ||
+        !grant_agree_reply(data, path, &grant)) {
         json_set_object(data);
-        grant_fail(reply, "GRANT_WRITE_FAILED", "Cannot save the private receipt. Use a new path for an export.", NULL);
+        grant_fail(reply, "GRANT_BAD_FIELDS", "Cannot render the contributor receipt.", NULL);
     }
 }
 

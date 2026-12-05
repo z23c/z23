@@ -1318,7 +1318,7 @@ ZCL_COMMAND_BRANCH("fleet.contrib", "fleet", "Contributor grants",
 ZCL_COMMAND_READY_COMMAND(
     "fleet.contrib.agree", "fleet.contrib", "",
     "Sign a contributor license grant",
-    "Shows the pinned pledge until accepted, then saves a local signed receipt.", 4096,
+    "Accept with ZCL_CONTRIB_ACCEPT_APACHE_2_0=1 or the explicit flag. Attribution defaults to Git config.", 4096,
     "fleet,contrib,apache,dco,agree",
     "zcl.fleet_contrib_agree.input.v1", "zcl.fleet_contrib_agree.v1",
     "name,email,accept_apache_2_0,out", "",

@@ -42,4 +42,13 @@ const char *zcl_contrib_grant_read(const char *path, struct zcl_contrib_grant *o
 /* Resolve the default receipt path without creating any directory. */
 bool zcl_contrib_grant_default_path(char *out, size_t cap);
 
+bool zcl_contrib_grant_auto_accept_enabled(bool explicit_flag);
+
+/* Reuse the verified default receipt or create it after opt-in. NULL
+ * attribution arguments use environment and Git defaults. Returns NULL on
+ * success or a static error code. Both output arguments are optional. */
+const char *zcl_contrib_grant_ensure_auto(bool explicit_flag, const char *name,
+                                          const char *email, struct zcl_contrib_grant *out,
+                                          bool *auto_created);
+
 #endif

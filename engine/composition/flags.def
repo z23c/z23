@@ -439,6 +439,12 @@ Z23_FLAG("ZCL_CONSENSUS_RULE_SWEEP_BIN", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_consensus_rule_sweep.c:auto")
 Z23_FLAG("ZCL_CONTAINMENT_GREP", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_publish_containment.c:auto")
+Z23_FLAG("ZCL_CONTRIB_ACCEPT_APACHE_2_0", "env_runtime", "0", "-",
+          "Set to 1 to opt into creating an Apache-2.0 and DCO 1.1 contributor receipt when none exists.")
+Z23_FLAG("ZCL_CONTRIB_EMAIL", "env_runtime", "-", "-",
+          "Default contributor attribution email when --email is omitted.")
+Z23_FLAG("ZCL_CONTRIB_NAME", "env_runtime", "-", "-",
+          "Default contributor attribution name when --name is omitted.")
 Z23_FLAG("ZCL_CONTROLLER_PRIVATE_BASELINE", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_controller_private_headers.c:auto")
 Z23_FLAG("ZCL_CONTROLLER_PRIVATE_HEADER_ROOT", "env_build", "-", "-",
