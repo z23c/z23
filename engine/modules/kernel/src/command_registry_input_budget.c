@@ -61,10 +61,43 @@ static bool command_registry_preview_descriptor(
     return true;
 }
 
+/* fleet.link.route admits bools, a clock and an observation array. Those
+ * shapes are not in the global tables. `samples` is also an ops.def key, so
+ * this arm stays path-scoped and does not raise that key's string budget. */
+static bool command_registry_link_route_descriptor(
+    const struct zcl_command_spec *spec, const char *key,
+    struct zcl_command_input_descriptor *out)
+{
+    if (strcmp(spec->path, "fleet.link.route") != 0)
+        return false;
+    if (!strcmp(key, "paired") || !strcmp(key, "join_in_progress")) {
+        out->type = JSON_BOOL;
+        return true;
+    }
+    if (!strcmp(key, "now_ms")) {
+        out->type = JSON_INT;
+        out->minimum = 1;
+        out->maximum = INT64_MAX;
+        return true;
+    }
+    if (!strcmp(key, "samples")) {
+        out->type = JSON_ARR;
+        out->object_items = true;
+        out->allows_string = true;
+        out->min_items = 0;
+        out->max_items = 32;
+        out->max_bytes = ZCL_COMMAND_INPUT_STR_MAX;
+        return true;
+    }
+    return false;
+}
+
 /* Leaf-scoped descriptor specials that predate the general type tables. */
 bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
     const char *key, struct zcl_command_input_descriptor *out)
 {
+    if (command_registry_link_route_descriptor(spec, key, out))
+        return true;
     if (!strcmp(spec->path, "dev.land.check_offer") && !strcmp(key, "offer")) {
         out->type = JSON_OBJ;
         out->allows_string = true;

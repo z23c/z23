@@ -50,6 +50,9 @@ void zcl_native_handle_fleet_roles_revoke(
 void zcl_native_handle_fleet_link_probe(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply);
+void zcl_native_handle_fleet_link_route(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply);
 void zcl_native_handle_fleet_roles_check(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply);

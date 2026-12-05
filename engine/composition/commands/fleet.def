@@ -705,6 +705,33 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
     zcl_native_handle_fleet_link_probe)
 
+ZCL_COMMAND_READY_READ(
+    "fleet.link.route", "fleet.link", "",
+    "Evaluate automatic transport selection for one peer",
+    "Reads candidate transport observations and returns the route "
+    "directlink_route_select would choose. Omitted policy is onion_only, so "
+    "selection stays on onion even when direct_udp or direct_tcp is faster, "
+    "and onion_only_enforced is true. direct_allowed ranks direct_udp, then "
+    "direct_tcp, then relay, then onion, and fails over when a higher "
+    "transport is lossy or backing off. scope is intra_fleet or inter_fleet "
+    "(intra_fleet when omitted). paired defaults true; join_in_progress "
+    "defaults false. now_ms defaults to 10000 and must be at least 1. samples "
+    "is an array, or a JSON string of that array, of at most 32 observations "
+    "with transport, reachable, rtt_us and loss_pct_x100. Unknown keys, bad "
+    "types and out-of-range numbers are INVALID_INPUT with mutated false. "
+    "The leaf writes nothing and contacts no peer.",
+    0,
+    "fleet,link,route,transport,onion,direct",
+    "zcl.fleet_link_route.input.v1", "zcl.fleet_link_route.v1",
+    "policy,scope,paired,join_in_progress,now_ms,samples", "",
+    "z23 fleet link route",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DETERMINISTIC,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_link_route)
+
 /* ── the thin remote-steering adapter ────────────────────────────────────
  *
  * One briefing call and one batch of instructions per steering cycle, over
