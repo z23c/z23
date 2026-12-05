@@ -1,10 +1,14 @@
 # Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
 
-ZCL_SUBSYSTEMS := gamelink encoding
+ZCL_SUBSYSTEMS := gamelink encoding base json_pointer sha3 blobmerkle
 ZCL_SUB_GROUPS_gamelink := test_directlink_addr test_directlink_policy \
 	test_directlink_offer test_directlink_punch test_directlink_channel \
 	test_directlink_channel_wire test_directlink_net test_directlink_route
 ZCL_SUB_GROUPS_encoding := test_hex_codec test_bech32m test_test_str_money_codecs
+ZCL_SUB_GROUPS_base := test_base_foundation
+ZCL_SUB_GROUPS_json_pointer := test_json_pointer
+ZCL_SUB_GROUPS_sha3 := test_sha3_stream
+ZCL_SUB_GROUPS_blobmerkle := test_blobmerkle
 
 ZCL_SUB_SRCS_gamelink := $(wildcard engine/modules/gamelink/src/*.c) \
 	$(addprefix core/modules/crypto/src/,chacha20poly1305.c hkdf_sha3.c hmac_sha3.c simd_dispatch.c) \
@@ -14,17 +18,29 @@ ZCL_SUB_SRCS_gamelink := $(wildcard engine/modules/gamelink/src/*.c) \
 	platform/modules/support/src/log_throttle.c platform/modules/base/src/log_level.c
 ZCL_SUB_SRCS_encoding := platform/modules/encoding/src/utilstrencodings.c \
 	platform/modules/encoding/src/utilmoneystr.c platform/modules/util/src/bech32m.c
+ZCL_SUB_SRCS_base := platform/modules/base/src/cleanse.c \
+	tests/harness/src/base_foundation_cleanse_probe.c
+ZCL_SUB_SRCS_json_pointer := platform/modules/util/src/json_pointer.c \
+	platform/modules/json/src/json.c platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/cleanse.c
+ZCL_SUB_SRCS_sha3 := platform/modules/sha3/src/sha3.c
+ZCL_SUB_SRCS_blobmerkle := platform/modules/blobmerkle/src/blobmerkle.c \
+	platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c
 
-# test_core.h uses the tracked SQLite declarations. Neither binary links SQLite.
+# test_core.h uses the tracked SQLite declarations. These binaries do not link SQLite.
 ZCL_SUB_INCLUDES := -Itests/harness/include -Ivendor/include \
 	$(addprefix -Iplatform/modules/,$(addsuffix /include,base platform util))
 ZCL_SUB_INCLUDES_gamelink := -Iengine/modules/gamelink/include \
 	-Iengine/modules/fleetledger/include -Icore/modules/crypto/include \
 	$(addprefix -Iplatform/modules/,$(addsuffix /include,codec sha3 support))
 ZCL_SUB_INCLUDES_encoding := -Iplatform/modules/encoding/include -Icore/modules/core/include
+ZCL_SUB_INCLUDES_json_pointer := -Iplatform/modules/json/include
+ZCL_SUB_INCLUDES_sha3 := -Icore/modules/crypto/include -Iplatform/modules/sha3/include
+ZCL_SUB_INCLUDES_blobmerkle := $(addprefix -Iplatform/modules/,$(addsuffix /include,blobmerkle codec sha3))
 ZCL_SUB_CFLAGS = -std=c23 -O2 -Wall -Wextra -Werror -Werror=sign-compare \
 	-D_POSIX_C_SOURCE=200809L -DZCL_TESTING $(ZCL_PLATFORM_CPPFLAGS)
 ZCL_SUB_LIBS_gamelink = $(if $(ZCL_HOST_WINDOWS),-lws2_32 -l:libwinpthread.a,-pthread)
+ZCL_SUB_LIBS_sha3 = $(if $(ZCL_HOST_WINDOWS),-l:libwinpthread.a)
 ZCL_SUB_COMMA := ,
 ZCL_SUB_LDFLAGS = $(if $(filter Darwin,$(ZCL_HOST_OS)),-Wl$(ZCL_SUB_COMMA)-dead_strip,-Wl$(ZCL_SUB_COMMA)--gc-sections)
 ZCL_SUB_EXEEXT = $(if $(ZCL_HOST_WINDOWS),.exe)
