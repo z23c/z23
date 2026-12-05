@@ -153,11 +153,11 @@ export VENDOR_LOCK_KEY_TRACE="$SANDBOX/vendor-key.trace"
 cat > "$SANDBOX/tools/dev/build-epoch-key.sh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\${1:-}" >> "\$VENDOR_LOCK_KEY_TRACE"
+if [ "\${1:-}" = compiler-id ]; then cid_key="\$(printf '%s\0' "\$@" "\${PATH:-}" "\${HOSTCC:-}" "\${HOST_CC:-}" "\${CC:-}" "\${CXX:-}" "\${CFLAGS:-}" "\${VENDOR_CC:-}" "\${ZCL_BOOTSTRAP_CC:-}" | sha256sum | cut -d' ' -f1)" || exit 1; cid_cache="$SANDBOX/compiler-id.\${cid_key}.cache"; if [ -s "\$cid_cache" ]; then cat "\$cid_cache" || exit 1; exit 0; fi; temporary="\$cid_cache.\$\$"; "$SANDBOX/tools/dev/build-epoch-key-real.sh" "\$@" > "\$temporary" || { rc=\$?; rm -f "\$temporary"; exit "\$rc"; }; mv -f "\$temporary" "\$cid_cache" || { rc=\$?; rm -f "\$temporary"; exit "\$rc"; }; cat "\$cid_cache" || exit 1; exit 0; fi
 exec "$SANDBOX/tools/dev/build-epoch-key-real.sh" "\$@"
 EOF
 chmod +x "$SANDBOX/tools/dev/build-epoch-key.sh"
 : > "$VENDOR_LOCK_KEY_TRACE"
-
 for tool in curl wget; do
     printf '%s\n' '#!/usr/bin/env bash' \
         'printf "%s\\n" "$0 $*" >>"$DOWNLOADER_CONTACT_LOG"' \
