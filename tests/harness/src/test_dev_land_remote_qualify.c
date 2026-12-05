@@ -12,6 +12,7 @@
 #include "test/test_dev_land_remote_rig.h"
 
 #include "base/hex.h"
+#include "command/native_dev_land_remote_shared.h"
 #include "dev_proof_signer.h"
 #include "zsha256/zsha256.h"
 
@@ -532,8 +533,176 @@ _test_next:;
     return failures;
 }
 
+enum dlq_verify_mode {
+    DLQ_VERIFY_PASS,
+    DLQ_VERIFY_STALE,
+    DLQ_VERIFY_SYMLINK,
+    DLQ_VERIFY_BAD_BASE,
+    DLQ_VERIFY_NUL
+};
+static enum dlq_verify_mode g_dlq_verify_mode;
+static char g_dlq_verify_base[64];
+static int g_dlq_verify_calls;
+
+static bool dlq_verdict_path(const char *wt, char *path, size_t cap)
+{
+    char dir[1200];
+    int n = snprintf(dir, sizeof(dir), "%s/build", wt);
+    if (n < 0 || (size_t)n >= sizeof(dir))
+        return false;
+    (void)mkdir(dir, 0755);
+    n = snprintf(dir, sizeof(dir), "%s/build/scratch", wt);
+    if (n < 0 || (size_t)n >= sizeof(dir))
+        return false;
+    (void)mkdir(dir, 0755);
+    n = snprintf(path, cap, "%s/agent-verify.rc", dir);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool dlq_write_nul_verdict(const char *path, const char *base)
+{
+    static const char prefix[] =
+        "agent-verify: selection targeted groups=1 base=";
+    static const char tail[] = "\nagent-verify: OK\n\0junk";
+    FILE *fp = fopen(path, "wb");
+    bool ok = fp && fwrite(prefix, 1, sizeof(prefix) - 1, fp) ==
+                              sizeof(prefix) - 1 &&
+                  fwrite(base, 1, strlen(base), fp) == strlen(base) &&
+                  fwrite(tail, 1, sizeof(tail) - 1, fp) == sizeof(tail) - 1;
+    if (fp)
+        ok = fclose(fp) == 0 && ok;
+    return ok;
+}
+
+static int dlq_verify_spawn(const char *const argv[], const char *cwd, char *buf,
+                            size_t cap, int timeout_ms, bool *timed_out)
+{
+    char path[1200], target[1200], text[512];
+    const char *base = g_dlq_verify_mode == DLQ_VERIFY_BAD_BASE
+                           ? "not-a-commit-hash"
+                           : g_dlq_verify_base;
+    (void)argv;
+    (void)timeout_ms;
+    g_dlq_verify_calls++;
+    *timed_out = false;
+    (void)snprintf(buf, cap, "child output\n");
+    if (g_dlq_verify_mode == DLQ_VERIFY_STALE)
+        return 0;
+    if (!dlq_verdict_path(cwd, path, sizeof(path)))
+        return -1;
+    if (g_dlq_verify_mode == DLQ_VERIFY_NUL)
+        return dlq_write_nul_verdict(path, base) ? 0 : -1;
+    (void)snprintf(text, sizeof(text),
+                   "agent-verify: selection targeted groups=1 base=%s\n"
+                   "agent-verify: OK\n",
+                   base);
+    if (g_dlq_verify_mode == DLQ_VERIFY_SYMLINK) {
+        int n = snprintf(target, sizeof(target), "%s.target", path);
+        if (n < 0 || (size_t)n >= sizeof(target) ||
+            !dlt_write(target, text, 0644) || symlink(target, path) != 0)
+            return -1;
+    } else if (!dlt_write(path, text, 0644)) {
+        return -1;
+    }
+    return 0;
+}
+
+static bool dlq_verify_refused(const struct dlt_rig *r, const char *wt,
+                               const char *tip, const char *code, int calls)
+{
+    struct dlt_call c;
+    bool ok;
+    g_dlq_verify_calls = 0;
+    if (DLT_GIT(NULL, 0, wt, "reset", "--quiet", "--hard", r->base_sha) != 0)
+        return false;
+    dlt_begin(&c, "dev.land.reverify_offer");
+    ok = !zcl_dlr_verify_run(wt, tip, 5, ZCL_DLR_CHECK_VERIFY,
+                             "dev.land.reverify_offer", &c.reply) &&
+         dlt_refused(&c, code) && g_dlq_verify_calls == calls;
+    dlt_end(&c);
+    return ok;
+}
+
+static int dlq_verify_security_cases(void)
+{
+    int failures = 0;
+    struct dlt_rig r;
+    char tip[64], long_tip[65], wt[900], rail[900], path[1200], stale[1200];
+    const struct zcl_dlr_verify_seam seam = {rail, dlq_verify_spawn};
+    if (!dlt_rig(&r, "verifysec"))
+        return 1;
+    if (!dlt_commit(r.sender, "security.c", "int x;\n") ||
+        DLT_GIT(tip, sizeof(tip), r.sender, "rev-parse", "HEAD") != 0) {
+        dlt_done(&r);
+        return 1;
+    }
+    tip[strcspn(tip, "\n")] = '\0';
+    (void)snprintf(wt, sizeof(wt), "%s/verify-wt", r.base);
+    (void)snprintf(rail, sizeof(rail), "%s/verify-rail", r.base);
+    (void)snprintf(g_dlq_verify_base, sizeof(g_dlq_verify_base), "%s", r.base_sha);
+    if (!dlt_write(rail, "stub\n", 0755) ||
+        DLT_GIT(NULL, 0, r.sender, "worktree", "add", "--quiet", "--detach", wt,
+                r.base_sha) != 0) {
+        dlt_done(&r);
+        return 1;
+    }
+    zcl_dlr_verify_seam_set(&seam);
+
+    TEST("land.reverify_offer: a stale verdict without a fresh child verdict "
+         "refuses REVERIFY_VERIFY_FAILED") {
+        g_dlq_verify_mode = DLQ_VERIFY_STALE;
+        ASSERT(dlq_verdict_path(wt, path, sizeof(path)));
+        (void)snprintf(stale, sizeof(stale),
+                       "agent-verify: selection targeted groups=1 base=%s\n"
+                       "agent-verify: OK\n",
+                       r.base_sha);
+        ASSERT(dlt_write(path, stale, 0644));
+        ASSERT(dlq_verify_refused(&r, wt, tip, "REVERIFY_VERIFY_FAILED", 1));
+        PASS();
+    }
+
+    TEST("land.reverify_offer: an undeletable verdict path refuses setup before "
+         "the child runs") {
+        g_dlq_verify_mode = DLQ_VERIFY_PASS;
+        ASSERT(dlq_verdict_path(wt, path, sizeof(path)));
+        ASSERT(mkdir(path, 0755) == 0);
+        ASSERT(dlq_verify_refused(&r, wt, tip, "REVERIFY_SETUP", 0));
+        ASSERT(rmdir(path) == 0);
+        PASS();
+    }
+
+    TEST("land.reverify_offer: a symlinked verdict is never followed") {
+        g_dlq_verify_mode = DLQ_VERIFY_SYMLINK;
+        ASSERT(dlq_verify_refused(&r, wt, tip, "REVERIFY_VERIFY_FAILED", 1));
+        PASS();
+    }
+
+    TEST("land.reverify_offer: malformed offered commits and non-hex selected "
+         "bases fail closed") {
+        ASSERT(dlq_verify_refused(&r, wt, "not-a-commit", "REVERIFY_NOT_SINGLE", 0));
+        ASSERT(snprintf(long_tip, sizeof(long_tip), "%s0", tip) == 41);
+        ASSERT(dlq_verify_refused(&r, wt, long_tip, "REVERIFY_NOT_SINGLE", 0));
+        g_dlq_verify_mode = DLQ_VERIFY_BAD_BASE;
+        ASSERT(dlq_verify_refused(&r, wt, tip, "REVERIFY_SELECTION_BASE", 1));
+        PASS();
+    }
+
+    TEST("land.reverify_offer: an embedded-NUL verdict fails closed") {
+        g_dlq_verify_mode = DLQ_VERIFY_NUL;
+        ASSERT(dlq_verify_refused(&r, wt, tip, "REVERIFY_VERIFY_FAILED", 1));
+        PASS();
+    }
+
+_test_next:;
+    zcl_dlr_verify_seam_set(NULL);
+    (void)DLT_GIT(NULL, 0, r.sender, "worktree", "remove", "--force", wt);
+    dlt_done(&r);
+    return failures;
+}
+
 int dlq_remote_cases(void);
 int dlq_remote_cases(void)
 {
-    return dlq_qualify_cases() + dlq_check_cases() + dlq_receive_cases();
+    return dlq_qualify_cases() + dlq_check_cases() + dlq_receive_cases() +
+           dlq_verify_security_cases();
 }
