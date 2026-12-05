@@ -2426,6 +2426,7 @@ static int test_pcn_vitals_render(void)
         ASSERT(strstr(out, "high round-trip latency (>=250ms)") != NULL);
         ASSERT(strstr(out, "no_route unrouted") && strstr(out, "NO_ROUTE"));
         ASSERT(strstr(out, "machines: 3 reachable / 4 total") != NULL);
+        ASSERT(strstr(out, "gpus:") == NULL);
         ASSERT(strstr(out, "note: Live PCN measurements.") != NULL);
         ASSERT(cr_max_line_width(out) <= 160);
         for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
@@ -2447,6 +2448,54 @@ static int test_pcn_vitals_render(void)
         e.human = false;
         ASSERT(zcl_cli_render_doc(doc, strlen(doc), "fleet.vitals.table", &e,
                                   out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_vitals_gpu_summary(void)
+{
+    int failures = 0;
+    TEST("PCN vitals renders optional cluster GPU readiness") {
+        const char *summary =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[],\"gpu_machines_available\":2,\"gpu_total_count\":3,"
+            "\"gpu_max_vram_mb\":24576}}";
+        const char *single =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[],\"gpu_machines_available\":1,\"gpu_total_count\":2,"
+            "\"gpu_max_vram_mb\":null}}";
+        const char *zero =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"fleet.vitals.table\","
+            "\"ok\":true,\"data_schema\":\"zcl.fleet_vitals_table.v1\",\"data\":{"
+            "\"rows\":[],\"gpu_machines_available\":0,\"gpu_total_count\":0}}";
+        struct zcl_cli_render_env e = cr_env(80, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(summary, strlen(summary), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "gpus: 3 across 2 machines (max 24576M)\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(zcl_cli_render_doc(single, strlen(single), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "gpus: 2 across 1 machine\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        ASSERT(zcl_cli_render_doc(zero, strlen(zero), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "gpus: none available\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(summary, strlen(summary), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "gpus: 3 across 2 machines (max 24576M)\n") != NULL);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(single, strlen(single), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        ASSERT(zcl_cli_render_doc(zero, strlen(zero), "fleet.vitals.table",
+                                  &e, out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
         PASS();
     } _test_next:;
     return failures;
@@ -2650,6 +2699,9 @@ static int test_pcn_place_render(void)
         ASSERT(zcl_cli_render_doc(placed, strlen(placed), "dev.fleet.job", &e,
                                   out, sizeof(out)) > 0);
         ASSERT(strstr(out, "selected: fast-box-with-a-very-long-machine-name (score=795)") != NULL);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "MACHINE"));
+        ASSERT(strcmp(cells, "MACHINE ELIGIBILITY GPU SCORE") == 0);
+        ASSERT(strstr(out, "ARCH") == NULL);
         ASSERT(strstr(out, "eligible") && strstr(out, "insufficient_memory"));
         ASSERT(strstr(out, "no_route") != NULL);
         ASSERT(zcl_cli_render_doc(none, strlen(none), "dev.fleet.job", &e,
@@ -2684,12 +2736,13 @@ static int test_pcn_place_gpu_render(void)
             "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
             "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
             "\"candidate_count\":4,\"eligible_count\":1,"
-            "\"selected\":{\"peer\":\"gpu24\",\"peer_binary\":\"gpu24\",\"score\":795,"
+            "\"selected\":{\"peer\":\"gpu24\",\"peer_binary\":\"gpu24\","
+            "\"arch\":\"x86_64\",\"score\":795,"
             "\"spare_cores_centi\":1200,\"jobs_queued\":0,\"rtt_ms\":12,"
             "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576,"
             "\"reason\":\"score 795: 1200 spare centi-cores, 0 queued, 12 ms rtt\"},"
             "\"ranking\":["
-            "{\"peer\":\"gpu24\",\"eligible\":true,\"score\":795,"
+            "{\"peer\":\"gpu24\",\"arch\":\"x86_64\",\"eligible\":true,\"score\":795,"
             "\"spare_cores_centi\":1200,\"jobs_queued\":0,\"rtt_ms\":12,"
             "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576},"
             "{\"peer\":\"gpu-unk\",\"eligible\":false,\"exclude_reason\":\"insufficient_vram\","
@@ -2717,22 +2770,33 @@ static int test_pcn_place_gpu_render(void)
             "\"next\":[{\"command\":\"discover.describe\","
             "\"input\":{\"path\":\"dev.fleet.job\"},"
             "\"reason\":\"inspect this command's contract and availability\"}]}";
-        struct zcl_cli_render_env e = cr_env(100, false);
+        struct zcl_cli_render_env e = cr_env(80, false);
         char out[4096];
         char cells[256];
         ASSERT(zcl_cli_render_doc(constrained, strlen(constrained),
                                   "dev.fleet.job", &e, out, sizeof(out)) > 0);
-        ASSERT(strstr(out, "selected: gpu24 (score=795)") != NULL);
+        ASSERT(strstr(out, "selected: gpu24 (x86_64, score=795)") != NULL);
         cr_collapse_cells(cells, sizeof(cells), strstr(out, "MACHINE"));
-        ASSERT(strcmp(cells, "MACHINE ELIGIBILITY GPU SCORE") == 0);
-        ASSERT(strstr(out, "1x 24576M") != NULL);
+        ASSERT(strcmp(cells, "MACHINE ELIGIBILITY GPU ARCH SCORE") == 0);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "\n  gpu24") + 1);
+        ASSERT(strcmp(cells, "gpu24 eligible 1x 24576M x86_64 795") == 0);
         ASSERT(strstr(out, "2x gpu") != NULL);
         ASSERT(strstr(out, "1x 8192M") != NULL);
         ASSERT(strstr(out, "no_gpu") && strstr(out, "insufficient_vram"));
         ASSERT(strstr(out, "advice:") == NULL);
-        cr_collapse_cells(cells, sizeof(cells), strstr(out, "cpu-fast"));
-        ASSERT(strcmp(cells, "cpu-fast no_gpu - -") == 0);
-        ASSERT(cr_ascii_lines_within(out, 100));
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "\n  cpu-fast") + 1);
+        ASSERT(strcmp(cells, "cpu-fast no_gpu - - -") == 0);
+        ASSERT(cr_ascii_lines_within(out, 80));
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(constrained, strlen(constrained),
+                                  "dev.fleet.job", &e, out, sizeof(out)) > 0);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "MACH"));
+        ASSERT(strstr(cells, "ARCH") != NULL && strstr(cells, "SCORE") != NULL);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "\n  gpu24") + 1);
+        ASSERT(strstr(cells, "gpu24") != NULL && strstr(cells, "x86_64 795") != NULL);
+        ASSERT(cr_pure_ascii(out));
+        ASSERT(cr_ascii_lines_within(out, 40));
+        e = cr_env(100, false);
         ASSERT(zcl_cli_render_doc(all_excluded, strlen(all_excluded),
                                   "dev.fleet.job", &e, out, sizeof(out)) > 0);
         ASSERT(strstr(out, "error: NO_ELIGIBLE_PEER (validate)\n") != NULL);
@@ -2891,8 +2955,8 @@ static int test_pcn_doctor_ok(void)
             "{\"name\":\"pcn_compute\",\"state\":\"ok\","
             "\"detail\":\"gpu=nvidia (1x, 24576 MiB); route_policy_default=onion_only\","
             "\"next\":\"z23 fleet vitals read\",\"informational\":true}],"
-            "\"pcn_compute\":{\"gpu_available\":true,\"gpu_count\":1,"
-            "\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576,"
+            "\"pcn_compute\":{\"arch\":\"x86_64\",\"gpu_available\":true,"
+            "\"gpu_count\":1,\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576,"
             "\"route_policy_default\":\"onion_only\"}}}";
         struct zcl_cli_render_env e = cr_env(100, false);
         char out[4096];
@@ -2903,7 +2967,7 @@ static int test_pcn_doctor_ok(void)
         ASSERT(n == strlen(out));
         ASSERT(strstr(out, "Z23 Personal Compute Network doctor") != NULL);
         ASSERT(strstr(out, "verdict: ok\n") != NULL);
-        ASSERT(strstr(out, "compute: nvidia 24576M  route onion_only\n") != NULL);
+        ASSERT(strstr(out, "compute: x86_64  nvidia 24576M  route onion_only\n") != NULL);
         cr_collapse_cells(cells, sizeof(cells), strstr(out, "CHECK"));
         ASSERT(strcmp(cells, "CHECK STATE DETAIL") == 0);
         cr_collapse_cells(cells, sizeof(cells), strstr(out, "pcn_compute"));
@@ -2939,7 +3003,7 @@ static int test_pcn_doctor_warn(void)
             "{\"name\":\"pcn_compute\",\"state\":\"warn\","
             "\"detail\":\"gpu=unknown; route_policy_default=onion_only\","
             "\"next\":\"z23 fleet vitals read\"}],"
-            "\"pcn_compute\":{\"gpu_available\":false,\"gpu_count\":0,"
+            "\"pcn_compute\":{\"arch\":null,\"gpu_available\":false,\"gpu_count\":0,"
             "\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null,"
             "\"route_policy_default\":\"onion_only\"}}}";
         struct zcl_cli_render_env e = cr_env(100, false);
@@ -3085,6 +3149,7 @@ int test_cli_render(void)
     int failures = cli_render_bounds_cases();
     failures += cli_render_wiki_cases();
     failures += test_pcn_vitals_render();
+    failures += test_pcn_vitals_gpu_summary();
     failures += test_pcn_gpu_unavailable();
     failures += test_pcn_link_render();
     failures += test_pcn_route_render();

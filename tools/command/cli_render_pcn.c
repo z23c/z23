@@ -294,6 +294,25 @@ static void pcn_wrapped(struct pcn_buf *b, const char *prefix, const char *text,
     } while (*p);
 }
 
+static void pcn_vitals_gpu_summary(struct pcn_buf *b, size_t width,
+                                   const struct json_value *data)
+{
+    int64_t machines = 0, total = 0, vram = 0;
+    if (!pcn_int(data, "gpu_machines_available", &machines) || machines < 0 ||
+        !pcn_int(data, "gpu_total_count", &total) || total < 0)
+        return;
+    (void)pcn_int(data, "gpu_max_vram_mb", &vram);
+    if (machines > 0 && total > 0 && vram > 0)
+        pcn_linef(b, width, "gpus: %lld across %lld machine%s (max %lldM)",
+                  (long long)total, (long long)machines, machines != 1 ? "s" : "",
+                  (long long)vram);
+    else if (machines > 0 && total > 0)
+        pcn_linef(b, width, "gpus: %lld across %lld machine%s",
+                  (long long)total, (long long)machines, machines != 1 ? "s" : "");
+    else
+        pcn_linef(b, width, "gpus: none available");
+}
+
 static void pcn_vitals(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                        const struct json_value *data)
 {
@@ -322,6 +341,7 @@ static void pcn_vitals(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                   total - shown);
     pcn_linef(b, (size_t)env->width, "machines: %zu reachable / %zu total",
               reachable, total);
+    pcn_vitals_gpu_summary(b, (size_t)env->width, data);
     const char *note = pcn_str(data, "note");
     if (note && note[0])
         pcn_wrapped(b, "note: ", note, (size_t)env->width);
@@ -405,38 +425,51 @@ static void pcn_route(struct pcn_buf *b, const struct zcl_cli_render_env *env,
         pcn_linef(b, width, "next_probe_at_ms: %lld", (long long)next);
 }
 
-static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
-                      const struct json_value *data)
+static bool pcn_place_has_arch(const struct json_value *ranking, size_t shown)
 {
-    static const char *const headers[4] = {"MACHINE", "ELIGIBILITY", "GPU", "SCORE"};
-    const struct json_value *ranking = json_get(data, "ranking");
-    const struct json_value *selected = json_get(data, "selected");
-    size_t total = ranking->num_children;
-    size_t shown = total < env->max_rows ? total : env->max_rows;
-    if (shown > PCN_ROWS_MAX)
-        shown = PCN_ROWS_MAX;
-    char cells[PCN_ROWS_MAX][PCN_VITALS_COLS][PCN_CELL_CAP] = {{{0}}};
-    pcn_linef(b, (size_t)env->width, "Z23 Personal Compute Network job placement");
-    pcn_puts(b, "\n");
-    if (selected && selected->type == JSON_OBJ) {
-        char peer[PCN_CELL_CAP], score[PCN_CELL_CAP];
-        pcn_clean(peer, sizeof(peer), pcn_str(selected, "peer"));
-        pcn_int_text(score, sizeof(score), selected, "score");
-        pcn_linef(b, (size_t)env->width, "selected: %s (score=%s)",
+    for (size_t r = 0; r < shown; ++r) {
+        const char *arch = pcn_str(json_at(ranking, r), "arch");
+        if (arch && arch[0])
+            return true;
+    }
+    return false;
+}
+
+static void pcn_place_selected(struct pcn_buf *b, size_t width,
+                               const struct json_value *selected)
+{
+    char peer[PCN_CELL_CAP], arch[PCN_CELL_CAP], score[PCN_CELL_CAP];
+    if (!selected || selected->type != JSON_OBJ) {
+        pcn_linef(b, width, "selected: none");
+        return;
+    }
+    pcn_clean(peer, sizeof(peer), pcn_str(selected, "peer"));
+    pcn_clean(arch, sizeof(arch), pcn_str(selected, "arch"));
+    pcn_int_text(score, sizeof(score), selected, "score");
+    if (arch[0])
+        pcn_linef(b, width, "selected: %s (%s, score=%s)",
+                  peer[0] ? peer : "?", arch, score);
+    else
+        pcn_linef(b, width, "selected: %s (score=%s)",
                   peer[0] ? peer : "?", score);
-    } else {
-        pcn_linef(b, (size_t)env->width, "selected: none");
-    }
-    /* The live producer answers an empty-eligible place with selected:
-     * null plus one advice line; require_gpu and min_vram_mb are request
-     * keys that never appear on a place reply. */
+}
+
+static void pcn_place_advice(struct pcn_buf *b, size_t width,
+                             const struct json_value *data)
+{
     const char *advice = pcn_str(data, "advice");
-    if (advice && advice[0]) {
-        char clean[256];
-        pcn_clean(clean, sizeof(clean), advice);
-        pcn_linef(b, (size_t)env->width, "advice: %s", clean);
-    }
-    pcn_puts(b, "\n");
+    char clean[256];
+    if (!advice || !advice[0])
+        return;
+    pcn_clean(clean, sizeof(clean), advice);
+    pcn_linef(b, width, "advice: %s", clean);
+}
+
+static void pcn_place_fill(
+    char cells[PCN_ROWS_MAX][PCN_VITALS_COLS][PCN_CELL_CAP],
+    const struct json_value *ranking, size_t shown, bool has_arch)
+{
+    size_t score_col = has_arch ? 4 : 3;
     for (size_t r = 0; r < shown; ++r) {
         const struct json_value *row = json_at(ranking, r);
         pcn_clean(cells[r][0], PCN_CELL_CAP, pcn_str(row, "peer"));
@@ -444,9 +477,39 @@ static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                                  ? "eligible" : pcn_str(row, "exclude_reason");
         pcn_clean(cells[r][1], PCN_CELL_CAP, reason ? reason : "excluded");
         pcn_place_gpu(cells[r][2], PCN_CELL_CAP, row);
-        pcn_int_text(cells[r][3], PCN_CELL_CAP, row, "score");
+        if (has_arch) {
+            pcn_clean(cells[r][3], PCN_CELL_CAP, pcn_str(row, "arch"));
+            if (!cells[r][3][0])
+                (void)snprintf(cells[r][3], PCN_CELL_CAP, "-");
+        }
+        pcn_int_text(cells[r][score_col], PCN_CELL_CAP, row, "score");
     }
-    pcn_table(b, env, 4, headers, cells, shown);
+}
+
+static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
+                      const struct json_value *data)
+{
+    static const char *const headers4[4] = {
+        "MACHINE", "ELIGIBILITY", "GPU", "SCORE"
+    };
+    static const char *const headers5[5] = {
+        "MACHINE", "ELIGIBILITY", "GPU", "ARCH", "SCORE"
+    };
+    const struct json_value *ranking = json_get(data, "ranking");
+    size_t total = ranking->num_children;
+    size_t shown = total < env->max_rows ? total : env->max_rows;
+    if (shown > PCN_ROWS_MAX)
+        shown = PCN_ROWS_MAX;
+    bool has_arch = pcn_place_has_arch(ranking, shown);
+    char cells[PCN_ROWS_MAX][PCN_VITALS_COLS][PCN_CELL_CAP] = {{{0}}};
+    pcn_linef(b, (size_t)env->width, "Z23 Personal Compute Network job placement");
+    pcn_puts(b, "\n");
+    pcn_place_selected(b, (size_t)env->width, json_get(data, "selected"));
+    pcn_place_advice(b, (size_t)env->width, data);
+    pcn_puts(b, "\n");
+    pcn_place_fill(cells, ranking, shown, has_arch);
+    pcn_table(b, env, has_arch ? 5 : 4, has_arch ? headers5 : headers4,
+              cells, shown);
     if (total > shown)
         pcn_linef(b, (size_t)env->width, "... (%zu more, use --json for all)",
                   total - shown);
@@ -591,12 +654,17 @@ static void pcn_doctor_compute(struct pcn_buf *b, size_t width,
                                const struct json_value *data)
 {
     const struct json_value *pcn = json_get(data, "pcn_compute");
-    char gpu[PCN_CELL_CAP], policy[PCN_CELL_CAP];
+    char arch[PCN_CELL_CAP], gpu[PCN_CELL_CAP], policy[PCN_CELL_CAP];
     if (!pcn || pcn->type != JSON_OBJ)
         return;
+    pcn_clean(arch, sizeof(arch), pcn_str(pcn, "arch"));
     pcn_gpu(gpu, sizeof(gpu), pcn);
     pcn_clean(policy, sizeof(policy), pcn_str(pcn, "route_policy_default"));
-    if (policy[0])
+    if (arch[0] && policy[0])
+        pcn_linef(b, width, "compute: %s  %s  route %s", arch, gpu, policy);
+    else if (arch[0])
+        pcn_linef(b, width, "compute: %s  %s", arch, gpu);
+    else if (policy[0])
         pcn_linef(b, width, "compute: %s  route %s", gpu, policy);
     else
         pcn_linef(b, width, "compute: %s", gpu);
