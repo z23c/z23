@@ -44,6 +44,7 @@
 #include "platform/private_directory.h"
 #include "platform/private_file.h"
 #include "platform/ram_scratch.h"
+#include "platform/state_root.h"
 #include "platform/time_compat.h"
 #include "util/spawn.h"
 #include "util/clientversion.h"
@@ -7169,6 +7170,33 @@ static void dp_generation_pool_relieve(const struct proof_paths *paths,
  * were unusable to compute, never for "found nothing to remove" (that is
  * success, not a refusal). */
 #define PROOF_POOL_SWEEP_MAX 512
+static bool dp_landing_worktree(const char *root, char state[PATH_MAX])
+{
+    char wt[PATH_MAX], resolved[PATH_MAX];
+    return platform_state_root_existing(state, PATH_MAX) &&
+        snprintf(wt, sizeof(wt), "%s/land/wt", state) < (int)sizeof(wt) &&
+        platform_directory_canonical_real(wt, resolved, sizeof(resolved)) &&
+        !strcmp(root, resolved);
+}
+
+static bool dp_generation_parent_dir(const char *root,
+                                     char root_parent[PATH_MAX], char *why,
+                                     size_t why_len)
+{
+    /* Disk fallback for the landing worktree belongs beside land/, where
+     * a generation grant cannot include the queue or its sibling files. */
+    if (dp_landing_worktree(root, root_parent)) return true;
+    if (snprintf(root_parent, PATH_MAX, "%s", root) < PATH_MAX) {
+        char *slash = strrchr(root_parent, '/');
+        if (slash && slash != root_parent) {
+            *slash = 0;
+            return true;
+        }
+    }
+    proof_why(why, why_len, "proof_generation_path_invalid");
+    return false;
+}
+
 bool zcl_dev_proof_generation_pool_sweep(const char *repo_root,
                                          size_t *removed_out,
                                          uint64_t *bytes_out, char *why,
@@ -7182,17 +7210,8 @@ bool zcl_dev_proof_generation_pool_sweep(const char *repo_root,
         return false;
     }
     char root_parent[PATH_MAX];
-    if (snprintf(root_parent, sizeof(root_parent), "%s", repo_root) >=
-            (int)sizeof(root_parent)) {
-        proof_why(why, why_len, "proof_generation_pool_sweep_root_invalid");
+    if (!dp_generation_parent_dir(repo_root, root_parent, why, why_len))
         return false;
-    }
-    char *slash = strrchr(root_parent, '/');
-    if (!slash || slash == root_parent) {
-        proof_why(why, why_len, "proof_generation_pool_sweep_root_invalid");
-        return false;
-    }
-    *slash = 0;
     char disk_parent[PATH_MAX];
     if (snprintf(disk_parent, sizeof(disk_parent), "%s/.z23p", root_parent) >=
             (int)sizeof(disk_parent)) {
@@ -7456,23 +7475,6 @@ static bool generation_hooks_configure(const char *generation, char *why,
 
 /* The directory the generation pool sits beside: the checkout's own
  * parent, with the checkout name trimmed off. */
-static bool dp_generation_parent_dir(const char *root,
-                                     char root_parent[PATH_MAX], char *why,
-                                     size_t why_len)
-{
-    if (snprintf(root_parent, PATH_MAX, "%s", root) >= PATH_MAX) {
-        proof_why(why, why_len, "proof_generation_path_invalid");
-        return false;
-    }
-    char *slash = strrchr(root_parent, '/');
-    if (!slash || slash == root_parent) {
-        proof_why(why, why_len, "proof_generation_path_invalid");
-        return false;
-    }
-    *slash = 0;
-    return true;
-}
-
 /* One generation per (checkout, local commit) pair, named by a digest over
  * both so two checkouts never collide in a shared pool. */
 static void dp_generation_tag(const char *root, const char *local,
@@ -12262,7 +12264,11 @@ static bool dp_worker_lint_plan(struct dp_worker *w,
 {
     int64_t lint_fallback_ms = PROOF_LINT_LANDING_MS;
     w->lint_targets = "lint";
-    if (!proof_lint_prepare(w->paths->logs, w->make_jobs, w->lint_timing_env,
+    char state[PATH_MAX];
+    const char *timing_root =
+        zcl_dev_rootless_confinement_armed() && dp_landing_worktree(w->paths->root, state)
+        ? w->generation : w->paths->logs;
+    if (!proof_lint_prepare(timing_root, w->make_jobs, w->lint_timing_env,
                             sizeof(w->lint_timing_env), w->lint_argv,
                             PROOF_LINT_ARGV_CAP, &lint_fallback_ms,
                             &w->lint_targets)) {

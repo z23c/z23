@@ -21,6 +21,7 @@
 #endif
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #endif
 
 enum zcl_dev_proof_rootless_backend zcl_dev_proof_rootless_backend(void)
@@ -146,7 +147,13 @@ static struct zcl_result prepare_grant(struct os_sandbox_path_rule *rule, size_t
     if (rc != 0)
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "stat proof grant %zu: %s",
                        index, strerror(errno));
-    if (!S_ISDIR(st.st_mode))
+    if (!S_ISDIR(st.st_mode)
+#if defined(__linux__)
+        && !(rule->allow_write && !rule->allow_create &&
+             strcmp(rule->path, "/dev/null") == 0 && S_ISCHR(st.st_mode) &&
+             major(st.st_rdev) == 1 && minor(st.st_rdev) == 3)
+#endif
+        )
         return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG,
                        "proof grant %zu must be a directory", index);
     return ZCL_OK;
@@ -188,6 +195,23 @@ static struct zcl_result apply_grants(struct os_sandbox_path_rule *rules,
     return result;
 }
 
+static struct zcl_result add_worktree_grant(struct os_sandbox_path_rule *rules,
+                                           size_t rw_count, size_t *count,
+                                           const struct zcl_dev_proof_rootless_policy *policy)
+{
+    const char *tree = policy->worktree_ro_dir;
+    if (!tree) return ZCL_OK;
+    if (*count == MAX_PROOF_GRANTS || !valid_path(tree) || !strcmp(tree, "/"))
+        return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "invalid proof worktree read grant");
+    for (size_t i = 0; i < rw_count; ++i)
+        if (contains_path(rules[i].path, tree))
+            return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "proof worktree is writable");
+    rules[(*count)++] = (struct os_sandbox_path_rule){
+        .path = tree, .allow_read = true, .allow_execute = policy->allow_exec,
+    };
+    return ZCL_OK;
+}
+
 static struct zcl_result confine(const struct zcl_dev_proof_rootless_policy *policy)
 {
     if (!policy)
@@ -210,10 +234,23 @@ static struct zcl_result confine(const struct zcl_dev_proof_rootless_policy *pol
     }
     result = add_read_grants(rules, rw_count, policy);
     if (!result.ok) return result;
+    size_t count = rw_count + policy->ro_count;
+    result = add_worktree_grant(rules, rw_count, &count, policy);
+    if (!result.ok) return result;
+#if defined(__linux__)
+    if (policy->allow_exec) {
+        if (count == MAX_PROOF_GRANTS)
+            return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "no room for proof null device");
+        /* Build scripts reopen the null device for shell redirections. */
+        rules[count++] = (struct os_sandbox_path_rule){
+            .path = "/dev/null", .allow_read = true, .allow_write = true,
+        };
+    }
+#endif
     if (zcl_dev_proof_rootless_backend() == ZCL_DEV_PROOF_ROOTLESS_NONE)
         return ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
                        "proof confinement requires Landlock ABI >= 3 or Seatbelt");
-    return apply_grants(rules, rw_count + policy->ro_count, policy->allow_exec);
+    return apply_grants(rules, count, policy->allow_exec);
 }
 #endif
 

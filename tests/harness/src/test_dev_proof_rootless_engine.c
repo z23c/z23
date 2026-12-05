@@ -6,6 +6,7 @@
 #include "test/test_core.h"
 #include "dev_proof_budget.h"
 #include "dev_proof_rootless_engine.h"
+#include "devloop.h"
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
@@ -211,7 +212,7 @@ static void engine_restore_env(const char *name, char *saved)
 }
 
 #if defined(__linux__)
-static bool engine_denials_logged(const char *log)
+static bool engine_denials_logged(const char *log, size_t expected)
 {
     char output[16384];
     int fd = open(log, O_RDONLY);
@@ -222,7 +223,119 @@ static bool engine_denials_logged(const char *log)
     output[n] = 0;
     size_t count = 0;
     for (const char *p = output; (p = strstr(p, "Permission denied")); ++p) ++count;
-    return count == 9;
+    if (count != expected) fprintf(stderr, "%s", output);
+    return count == expected;
+}
+
+static bool landing_makefile(const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    int written = fputs("dev-proof-producer:\n"
+                        "\tgit rev-parse --show-toplevel >/dev/null\n"
+                        "\tmkdir -p build/bin\n"
+                        "\tprintf producer > build/bin/z23-dev\n", f);
+    return fclose(f) == 0 && written >= 0;
+}
+
+static bool landing_protected_files(const char *const files[], size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        int fd = open(files[i], O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0 || close(fd) != 0) return false;
+    }
+    return true;
+}
+
+static bool landing_rejects_warm_log(const char *root, const char *logs,
+                                    const char *state)
+{
+    struct zcl_dev_rootless_engine_policy policy;
+    char why[256];
+    return setenv("ZCL_DEV_PROOF_WARM_STORE", logs, 1) == 0 &&
+        !zcl_dev_rootless_build_policy(root, logs, root, state, &policy, why, sizeof(why));
+}
+
+static int check_landing_original_plan(bool production_state)
+{
+    static const char *const names[] = {
+        "ZCL_DEV_PROOF_ROOTLESS", "ZCL_DEV_PROOF_WARM_STORE", "ZCL_DEV_PROOF_VERDICT_MMR",
+        "XDG_STATE_HOME",
+        "ZCL_DEVLOOP_TEST_PROCESS",
+    };
+    char *saved[sizeof(names) / sizeof(names[0])] = {0};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        const char *value = getenv(names[i]);
+        if (value && !(saved[i] = strdup(value))) {
+            for (size_t j = 0; j < i; ++j) free(saved[j]);
+            return 1;
+        }
+    }
+    int failures = 0;
+    char base[PATH_MAX] = "";
+    TEST(production_state ? "landing original-plan resolves platform state with checkout-local proof state" :
+         "landing original-plan builds in land/wt and Landlock denies protected writes") {
+        ASSERT(engine_make_tmpdir(base, sizeof(base)));
+        enum { Z23, STATE_DIR, LAND, WT, CACHE, PROOF, LOGS_DIR, WARM, VMMR, DIR_COUNT };
+        const char *const leaves[] = {
+            "z23", production_state ? "dev" : "state",
+            "land", "wt", ".cache", "zcl-dev-proof", "logs", "warm", "vmmr",
+        };
+        const int parents[] = {-1, production_state ? Z23 : -1, STATE_DIR,
+                               LAND, WT, CACHE, PROOF, -1, -1};
+        char dirs[DIR_COUNT][PATH_MAX + 80], log[PATH_MAX + 100];
+        for (size_t i = 0; i < DIR_COUNT; ++i) {
+            const char *parent = parents[i] < 0 ? base : dirs[parents[i]];
+            int n = snprintf(dirs[i], sizeof(dirs[i]), "%s/%s", parent, leaves[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(dirs[i]));
+            ASSERT_EQ(mkdir(dirs[i], 0700), 0);
+        }
+        char queue[PATH_MAX + 100], lock[PATH_MAX + 100], source[PATH_MAX + 100];
+        char warm[PATH_MAX + 100], vmmr[PATH_MAX + 100], gitdir[PATH_MAX + 16];
+        snprintf(queue, sizeof(queue), "%s/queue.tsv", dirs[LAND]);
+        snprintf(lock, sizeof(lock), "%s/step.lock", dirs[LAND]);
+        snprintf(source, sizeof(source), "%s/Makefile", dirs[WT]);
+        snprintf(warm, sizeof(warm), "%s/probe", dirs[WARM]);
+        snprintf(vmmr, sizeof(vmmr), "%s/probe", dirs[VMMR]);
+        snprintf(gitdir, sizeof(gitdir), "%s/metadata", base);
+        const char *git[] = {"git", "init", "-q", "--separate-git-dir", gitdir, NULL};
+        struct zcl_devloop_process_result init = {0};
+        ASSERT_EQ(setenv(names[4], "1", 1), 0);
+        ASSERT(zcl_devloop_process_run(dirs[WT], git, 5000, &init));
+        ASSERT_EQ(init.exit_code, 0);
+        const char *const files[] = {queue, lock, warm, vmmr};
+        ASSERT(landing_protected_files(files, sizeof(files) / sizeof(files[0])));
+        ASSERT(landing_makefile(source));
+        ASSERT_EQ(setenv(names[0], "1", 1), 0);
+        ASSERT_EQ(setenv(names[2], dirs[VMMR], 1), 0);
+        if (production_state) ASSERT_EQ(setenv(names[3], base, 1), 0);
+        const char *state = dirs[production_state ? PROOF : STATE_DIR];
+        ASSERT(landing_rejects_warm_log(gitdir, dirs[LOGS_DIR], state));
+        ASSERT_EQ(setenv(names[1], dirs[WARM], 1), 0);
+        const char *argv[] = {"/bin/sh", "-c",
+            "LC_ALL=C; export LC_ALL\n"
+            "make --no-print-directory dev-proof-producer || exit 20\n"
+            "for protected do\n"
+            "if (printf bad > \"$protected\"); then exit 21; fi\n"
+            "done\n",
+            "sh", queue, lock, "../drive.lock", "../../signer",
+            warm, vmmr, "Makefile",
+            ".cache/zcl-dev-proof/logs/other.log", NULL};
+        snprintf(log, sizeof(log), "%s/original-plan.log", dirs[LOGS_DIR]);
+        const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(5000, 1000);
+        struct zcl_dev_proof_step_report report;
+        int rc = zcl_dev_rootless_run_watched(dirs[WT], log, argv, &budget, &report,
+            dirs[LOGS_DIR], dirs[WT], state);
+        ASSERT(engine_denials_logged(log, 8));
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(report.rc, 0);
+        PASS();
+    }
+_test_next:;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        engine_restore_env(names[i], saved[i]);
+    if (base[0]) (void)test_rm_rf_recursive(base);
+    return failures;
 }
 
 static int check_exact_child(bool wrapper)
@@ -282,7 +395,7 @@ static int check_exact_child(bool wrapper)
             snprintf(fresh, sizeof(fresh), "%s.new", fx.protected_file[i]);
             ASSERT(access(fresh, F_OK) != 0);
         }
-        ASSERT(engine_denials_logged(log));
+        ASSERT(engine_denials_logged(log, 9));
         for (size_t i = 0; i < STATE; ++i) ASSERT(access(fx.file[i], F_OK) == 0);
         PASS();
     }
@@ -311,6 +424,8 @@ static int engine_checks_with_private_state(void)
 #if defined(__linux__)
             failures += check_exact_child(false);
             failures += check_exact_child(true);
+            failures += check_landing_original_plan(false);
+            failures += check_landing_original_plan(true);
 #endif
         }
     }

@@ -20,6 +20,8 @@ struct zcl_dev_proof_rootless_policy {
     const char *extra_rw_dir; /* Optional second private scratch directory. */
     const char *const *additional_rw_dirs;
     size_t additional_rw_count;
+    /* Read/execute source tree with separately granted writable descendants. */
+    const char *worktree_ro_dir;
 };
 
 enum zcl_dev_proof_rootless_backend zcl_dev_proof_rootless_backend(void);
