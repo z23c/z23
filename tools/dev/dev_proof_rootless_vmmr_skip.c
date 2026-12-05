@@ -42,6 +42,183 @@ static size_t clear_skips(struct zcl_dev_rootless_vmmr_group *groups, size_t cou
 #define PRIVATE_DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 #define AUDIT_STRIDE 32u
 
+static bool nonzero_digest(const uint8_t digest[32])
+{
+    return digest && memcmp(digest, (const uint8_t[32]){0}, 32) != 0;
+}
+
+static bool closure_path(const char *path)
+{
+    if (!path || strlen(path) >= PATH_MAX) return false;
+    for (const char *part = path; ; ) {
+        size_t len = strcspn(part, "/");
+        if (!len || (len == 1 && part[0] == '.') ||
+            (len == 2 && !memcmp(part, "..", 2))) return false;
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char c = (unsigned char)part[i];
+            if (c < 32 || c == 127 || c == '\\' || c == ':') return false;
+        }
+        if (!part[len]) return true;
+        part += len + 1;
+    }
+}
+
+/* Relative paths have already passed closure_path. Own only intermediate fds. */
+static int closure_open(int root, const char *path, int flags)
+{
+    char component[PATH_MAX];
+    int dir = root;
+    const char *slash;
+    while ((slash = strchr(path, '/')) != NULL) {
+        size_t len = (size_t)(slash - path);
+        memcpy(component, path, len);
+        component[len] = 0;
+        int next = openat(dir, component, PRIVATE_DIR_FLAGS);
+        if (dir != root) (void)close(dir);
+        if (next < 0) return -1;
+        dir = next;
+        path = slash + 1;
+    }
+    int fd = openat(dir, path, flags);
+    if (dir != root) (void)close(dir);
+    return fd;
+}
+
+static int closure_root(const char *path)
+{
+    if (!path || !*path) return -1;
+    bool absolute = path[0] == '/';
+    int fd = open(absolute ? "/" : ".", PRIVATE_DIR_FLAGS);
+    if (fd < 0 || !strcmp(path, "/") || !strcmp(path, ".")) return fd;
+    const char *relative = path + absolute;
+    int pinned = closure_path(relative) ? closure_open(fd, relative, PRIVATE_DIR_FLAGS) : -1;
+    (void)close(fd);
+    return pinned;
+}
+
+static int closure_file(int root, const char *path, struct stat *st, bool nonempty)
+{
+    int fd = closure_open(root, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_size >= (nonempty ? 1 : 0))
+        return fd;
+    (void)close(fd);
+    return -1;
+}
+
+static bool closure_unchanged(int fd, const struct stat *before, uint64_t length)
+{
+    struct stat after;
+    if (length != (uint64_t)before->st_size || fstat(fd, &after) != 0) return false;
+#if defined(__APPLE__)
+    return after.st_size == before->st_size &&
+           after.st_mtimespec.tv_sec == before->st_mtimespec.tv_sec &&
+           after.st_mtimespec.tv_nsec == before->st_mtimespec.tv_nsec &&
+           after.st_ctimespec.tv_sec == before->st_ctimespec.tv_sec &&
+           after.st_ctimespec.tv_nsec == before->st_ctimespec.tv_nsec;
+#else
+    return after.st_size == before->st_size &&
+           after.st_mtim.tv_sec == before->st_mtim.tv_sec &&
+           after.st_mtim.tv_nsec == before->st_mtim.tv_nsec &&
+           after.st_ctim.tv_sec == before->st_ctim.tv_sec &&
+           after.st_ctim.tv_nsec == before->st_ctim.tv_nsec;
+#endif
+}
+
+static void closure_length(struct sha3_256_ctx *sha, uint64_t length)
+{
+    uint8_t encoded[8];
+    for (size_t i = 0; i < sizeof(encoded); ++i) {
+        encoded[i] = (uint8_t)length;
+        length >>= 8;
+    }
+    sha3_256_write(sha, encoded, sizeof(encoded));
+}
+
+static bool closure_hash_file(struct sha3_256_ctx *closure, int root, const char *path,
+    bool nonempty)
+{
+    struct stat st;
+    int fd = closure_file(root, path, &st, nonempty);
+    if (fd < 0) return false;
+    struct sha3_256_ctx file;
+    sha3_256_init(&file);
+    uint8_t bytes[8192], digest[32];
+    uint64_t length = 0;
+    ssize_t got;
+    while ((got = read(fd, bytes, sizeof(bytes))) > 0) {
+        length += (uint64_t)got;
+        if (length > (uint64_t)st.st_size) break;
+        sha3_256_write(&file, bytes, (size_t)got);
+    }
+    bool ok = got == 0 && closure_unchanged(fd, &st, length);
+    if (close(fd) != 0 || !ok) return false;
+    sha3_256_finalize(&file, digest);
+    closure_length(closure, strlen(path));
+    sha3_256_write(closure, (const uint8_t *)path, strlen(path));
+    closure_length(closure, length);
+    sha3_256_write(closure, digest, sizeof(digest));
+    return true;
+}
+
+static const char *closure_manifest_entry(struct sha3_256_ctx *sha, int root,
+    char path[PATH_MAX], size_t len, char previous[PATH_MAX])
+{
+    path[len] = 0;
+    if (len <= 2 || strcmp(path + len - 2, ".o") || !closure_path(path))
+        return "subsystem_manifest_path";
+    int order = strcmp(previous, path);
+    if (!order) return "subsystem_manifest_duplicate";
+    if (order > 0) return "subsystem_manifest_unsorted";
+    if (!closure_hash_file(sha, root, path, false)) return "subsystem_object_file";
+    memcpy(previous, path, len + 1);
+    path[len - 1] = 'd';
+    if (!closure_hash_file(sha, root, path, false)) return "subsystem_depfile";
+    return NULL;
+}
+
+static const char *closure_manifest_read(struct sha3_256_ctx *sha, int root,
+    FILE *file, const struct stat *st)
+{
+    char entry[PATH_MAX], previous[PATH_MAX] = {0};
+    size_t len = 0;
+    uint64_t length = 0;
+    const char *reason = NULL;
+    int c;
+    while (!reason && (c = fgetc(file)) != EOF) {
+        if (++length > (uint64_t)st->st_size) {
+            reason = "subsystem_manifest_file";
+        } else if (c == '\n') {
+            reason = closure_manifest_entry(sha, root, entry, len, previous);
+            len = 0;
+        } else if (!c || len == sizeof(entry) - 1) {
+            reason = "subsystem_manifest_path";
+        } else {
+            entry[len++] = (char)c;
+        }
+    }
+    if (!reason && (ferror(file) || !closure_unchanged(fileno(file), st, length)))
+        reason = "subsystem_manifest_file";
+    if (reason) return reason;
+    if (!length) return "subsystem_manifest_empty";
+    return len ? closure_manifest_entry(sha, root, entry, len, previous) : NULL;
+}
+
+static const char *closure_manifest(struct sha3_256_ctx *sha, int root, const char *path)
+{
+    struct stat st;
+    int fd = closure_file(root, path, &st, false);
+    if (fd < 0) return "subsystem_manifest_file";
+    FILE *file = fdopen(fd, "r");
+    if (!file) {
+        (void)close(fd);
+        return "subsystem_manifest_file";
+    }
+    const char *reason = closure_manifest_read(sha, root, file, &st);
+    if (fclose(file) != 0 && !reason) reason = "subsystem_manifest_file";
+    return reason;
+}
+
 struct parent_store {
     char dir[PATH_MAX];
     char objects[PATH_MAX];
@@ -283,6 +460,91 @@ size_t zcl_dev_rootless_vmmr_select_skips(
     (void)refuse(why, cap, "verdict_parent_unsupported_win32");
     return 0;
 #endif
+}
+
+bool zcl_dev_vmmr_subsystem_closure(const char *root_dir, const char *binary_rel_path,
+    const char *inputs_manifest_rel_path, const uint8_t build_system_id[32],
+    const uint8_t impact_policy_root[32], uint8_t out_closure_sha3[32],
+    char *why, size_t why_cap)
+{
+#if !defined(_WIN32)
+    if (!out_closure_sha3) return refuse(why, why_cap, "subsystem_closure_output");
+    if (!nonzero_digest(build_system_id)) return refuse(why, why_cap, "subsystem_build_system_id");
+    if (!nonzero_digest(impact_policy_root)) return refuse(why, why_cap, "subsystem_impact_policy_root");
+    if (!closure_path(binary_rel_path)) return refuse(why, why_cap, "subsystem_binary_path");
+    if (!closure_path(inputs_manifest_rel_path)) return refuse(why, why_cap, "subsystem_manifest_path");
+    int root = closure_root(root_dir);
+    if (root < 0) return refuse(why, why_cap, "subsystem_root_directory");
+    static const uint8_t domain[] = "z23.vmmr.subsystem_closure.v1";
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, domain, sizeof(domain));
+    sha3_256_write(&sha, build_system_id, 32);
+    sha3_256_write(&sha, impact_policy_root, 32);
+    const char *reason = closure_hash_file(&sha, root, binary_rel_path, true) ?
+        closure_manifest(&sha, root, inputs_manifest_rel_path) : "subsystem_binary_file";
+    (void)close(root);
+    if (reason) return refuse(why, why_cap, reason);
+    sha3_256_finalize(&sha, out_closure_sha3);
+    if (why && why_cap) why[0] = 0;
+    return true;
+#else
+    (void)root_dir; (void)binary_rel_path; (void)inputs_manifest_rel_path;
+    (void)build_system_id; (void)impact_policy_root; (void)out_closure_sha3;
+    return refuse(why, why_cap, "subsystem_closure_unsupported_win32");
+#endif
+}
+
+bool zcl_dev_vmmr_subsystem_key(const char *subsystem_name, const char *group_name,
+    const uint8_t subsystem_closure_sha3[32], const uint8_t impact_policy_root[32],
+    uint8_t out_key[32])
+{
+#if !defined(_WIN32)
+    if (!subsystem_name || !*subsystem_name || !group_name || !*group_name || !out_key ||
+        !nonzero_digest(subsystem_closure_sha3) || !nonzero_digest(impact_policy_root))
+        return false;
+    size_t group_len = strnlen(group_name, ZCL_DEV_VERDICT_LEAF_GROUP_BYTES);
+    if (group_len == ZCL_DEV_VERDICT_LEAF_GROUP_BYTES) return false;
+    static const uint8_t domain[] = "z23.vmmr.subsystem_leaf.v1";
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, domain, sizeof(domain));
+    sha3_256_write(&sha, (const uint8_t *)subsystem_name, strlen(subsystem_name) + 1);
+    sha3_256_write(&sha, (const uint8_t *)group_name, group_len + 1);
+    sha3_256_write(&sha, subsystem_closure_sha3, 32);
+    sha3_256_write(&sha, impact_policy_root, 32);
+    sha3_256_finalize(&sha, out_key);
+    return true;
+#else
+    (void)subsystem_name; (void)group_name; (void)subsystem_closure_sha3;
+    (void)impact_policy_root; (void)out_key;
+    return false;
+#endif
+}
+
+size_t zcl_dev_vmmr_subsystem_can_skip(const char *source_id, const char *subsystem_name,
+    const uint8_t subsystem_closure_sha3[32], const uint8_t impact_policy_root[32],
+    struct zcl_dev_rootless_vmmr_group *groups, size_t count,
+    struct zcl_dev_rootless_vmmr_pin *head, char *why, size_t cap)
+{
+    if (head) *head = (struct zcl_dev_rootless_vmmr_pin){0};
+    for (size_t i = 0; groups && i < count; ++i) {
+        groups[i].skipped = false;
+        groups[i].cold_only = true;
+    }
+    if (!source_id || !groups || !count || count > ZCL_DEV_VMMR_MAX_LEAVES || !head) {
+        (void)refuse(why, cap, "subsystem_skip_arguments");
+        return 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!zcl_dev_vmmr_subsystem_key(subsystem_name, groups[i].name,
+                                      subsystem_closure_sha3, impact_policy_root, groups[i].key)) {
+            (void)refuse(why, cap, "subsystem_leaf_key");
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) groups[i].cold_only = false;
+    return zcl_dev_rootless_vmmr_select_skips(source_id, groups, count, head, why, cap);
 }
 
 #if !defined(_WIN32)

@@ -238,6 +238,129 @@ static int parent_vmmr_roundtrip(const char *root)
 _test_next:;
     return (int)failures;
 }
+
+static bool subsystem_write(const char *path, const char *bytes)
+{
+    FILE *file = fopen(path, "wb");
+    if (!file) return false;
+    bool ok = fputs(bytes, file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+
+static int subsystem_vmmr(const char *root)
+{
+    static const char *const paths[] = {"test_sub_fixture", "sub/a.o", "sub/a.d", "sub/b.o", "sub/b.d"};
+    static const char manifest[] = "sub/a.o\nsub/b.o\n";
+    static const char manifest_path[] = "test_sub_fixture.inputs.txt";
+    char files[sizeof(paths) / sizeof(paths[0])][PATH_MAX];
+    char inputs[PATH_MAX], store[PATH_MAX], directory[PATH_MAX], link[PATH_MAX], why[128];
+    uint8_t build[32] = {1, 2}, policy[32] = {3, 4}, closure[32], changed[32];
+    struct zcl_dev_rootless_vmmr_group groups[32] = {0};
+    struct zcl_dev_rootless_vmmr_pin head, verified;
+    unsigned failures = 0;
+    snprintf(inputs, sizeof(inputs), "%s/%s", root, manifest_path);
+    snprintf(store, sizeof(store), "%s/subsystem-verdicts", root);
+    snprintf(directory, sizeof(directory), "%s/sub", root);
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
+        snprintf(files[i], sizeof(files[i]), "%s/%s", root, paths[i]);
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i)
+        snprintf(groups[i].name, sizeof(groups[i].name), "test_sub_%zu", i);
+    TEST("subsystem closure admits signed PASS with one in 32 cold and misses on changed inputs") {
+        ASSERT(mkdir(directory, 0700) == 0);
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
+            ASSERT(subsystem_write(files[i], paths[i]));
+        ASSERT(subsystem_write(inputs, manifest));
+        ASSERT(zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, policy, closure, why, sizeof(why)));
+        ASSERT(zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, policy, changed, why, sizeof(why)));
+        ASSERT(!memcmp(closure, changed, 32) && !why[0]);
+        ASSERT(setenv(ZCL_DEV_VMMR_ENV, store, 1) == 0);
+        ASSERT(setenv(ZCL_DEV_VMMR_SKIP_ENV, "1", 1) == 0);
+        ASSERT(zcl_dev_vmmr_subsystem_can_skip("source", "fixture", closure, policy,
+            groups, 32, &head, why, sizeof(why)) == 0);
+        ASSERT(zcl_dev_rootless_vmmr_issue_parent_leaves(groups, 32, true, true,
+            &head, why, sizeof(why)));
+        ASSERT(head.leaf_count == 32);
+        ASSERT(zcl_dev_vmmr_subsystem_can_skip("source", "fixture", closure, policy,
+            groups, 32, &verified, why, sizeof(why)) == 31);
+        ASSERT(verified.leaf_count == head.leaf_count && !memcmp(head.root, verified.root, 32));
+        size_t skipped = 0;
+        for (size_t i = 0; i < 32; ++i) skipped += groups[i].skipped;
+        ASSERT(skipped == 31);
+        ASSERT(zcl_dev_vmmr_subsystem_can_skip("source", "other", closure, policy,
+            groups, 32, &verified, why, sizeof(why)) == 0);
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+            ASSERT(flip_byte(files[i], 0));
+            ASSERT(zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+                build, policy, changed, why, sizeof(why)));
+            ASSERT(memcmp(closure, changed, 32));
+            ASSERT(zcl_dev_vmmr_subsystem_can_skip("source", "fixture", changed, policy,
+                groups, 32, &verified, why, sizeof(why)) == 0);
+            ASSERT(flip_byte(files[i], 0));
+        }
+        uint8_t *const ids[] = {build, policy};
+        for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+            ids[i][0] ^= 1u;
+            ASSERT(zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+                build, policy, changed, why, sizeof(why)));
+            ASSERT(memcmp(closure, changed, 32));
+            ASSERT(zcl_dev_vmmr_subsystem_can_skip("source", "fixture", changed, policy,
+                groups, 32, &verified, why, sizeof(why)) == 0);
+            ids[i][0] ^= 1u;
+        }
+        PASS();
+    }
+    TEST("subsystem closure refuses invalid manifests, unsafe paths and unpinned inputs") {
+        static const struct { const char *bytes; const char *reason; } bad[] = {
+            {"sub/b.o\nsub/a.o\n", "subsystem_manifest_unsorted"},
+            {"sub/a.o\nsub/a.o\n", "subsystem_manifest_duplicate"},
+            {"sub/../sub/a.o\n", "subsystem_manifest_path"},
+            {"/sub/a.o\n", "subsystem_manifest_path"},
+            {"sub/a.d\n", "subsystem_manifest_path"},
+            {"", "subsystem_manifest_empty"},
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+            ASSERT(subsystem_write(inputs, bad[i].bytes));
+            ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+                build, policy, changed, why, sizeof(why)));
+            ASSERT_STR_EQ(why, bad[i].reason);
+        }
+        ASSERT(subsystem_write(inputs, manifest));
+        ASSERT(unlink(files[2]) == 0);
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, policy, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_depfile");
+        ASSERT(subsystem_write(files[2], paths[2]));
+        ASSERT(unlink(files[1]) == 0 && symlink("b.o", files[1]) == 0);
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, policy, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_object_file");
+        ASSERT(unlink(files[1]) == 0 && subsystem_write(files[1], paths[1]));
+        ASSERT(unlink(files[0]) == 0 && symlink("sub/a.o", files[0]) == 0);
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, policy, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_binary_file");
+        ASSERT(unlink(files[0]) == 0 && subsystem_write(files[0], paths[0]));
+        snprintf(link, sizeof(link), "%s/link", root);
+        ASSERT(symlink("sub", link) == 0 && subsystem_write(inputs, "link/a.o\n"));
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, policy, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_object_file");
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(link, paths[0], manifest_path,
+            build, policy, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_root_directory");
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            (const uint8_t[32]){0}, policy, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_build_system_id");
+        ASSERT(!zcl_dev_vmmr_subsystem_closure(root, paths[0], manifest_path,
+            build, (const uint8_t[32]){0}, changed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "subsystem_impact_policy_root");
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
 #endif
 
 int test_dev_proof_rootless_vmmr_skip(void);
@@ -253,6 +376,7 @@ int test_dev_proof_rootless_vmmr_skip(void)
     if (!result) result = parent_vmmr_selector(canonical);
     if (!result) result = parent_vmmr_invalidation(canonical);
     if (!result) result = parent_vmmr_audit_stride(canonical);
+    if (!result) result = subsystem_vmmr(canonical);
     (void)unsetenv("XDG_STATE_HOME");
     (void)unsetenv("ZCL_DEV_PROOF_ROOTLESS");
     (void)unsetenv(ZCL_DEV_VMMR_ENV);
