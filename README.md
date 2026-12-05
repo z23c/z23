@@ -68,7 +68,7 @@ custody, and public-node health come first. See the
 [build and cache guide](docs/dev/BUILD.md), and
 [public-node MVP criteria](docs/quality/MVP.md).
 
-## Start here
+## Run a node
 
 ### Connect your devices
 

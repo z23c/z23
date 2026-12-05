@@ -857,7 +857,7 @@ bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
     return ok;
 }
 
-static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
+[[maybe_unused]] static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     char prerequisite[48];
     int count = 0;
