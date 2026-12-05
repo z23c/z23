@@ -1162,7 +1162,92 @@ static int test_configured_inbound_refusals(void)
         memset(&onion, 0, sizeof(onion));
         onion.addr.has_torv3 = true;
         onion.addr.torv3[0] = 0x5a;
+        onion.port = 18233;
         ASSERT(!configured_sync_peer_note(&onion));
+
+        struct net_service invalid = {.port = 18233};
+        ASSERT(!configured_sync_peer_note(&invalid)); /* :: */
+        invalid.addr.ip[15] = 1;
+        ASSERT(!configured_sync_peer_note(&invalid)); /* ::1 */
+        invalid.addr.ip[0] = 0xff;
+        invalid.addr.ip[1] = 0x02;
+        ASSERT(!configured_sync_peer_note(&invalid)); /* ff02::1 */
+        net_addr_set_ipv4(&invalid.addr, (const unsigned char[4]){224, 0, 0, 1});
+        ASSERT(!configured_sync_peer_note(&invalid));
+        net_addr_set_ipv4(&invalid.addr, (const unsigned char[4]){
+            255, 255, 255, 255,
+        });
+        ASSERT(!configured_sync_peer_note(&invalid));
+        PASS();
+    } _test_next:;
+    model_reset();
+    return failures;
+}
+
+static int test_configured_inbound_invalid_target_port(void)
+{
+    int failures = 0;
+    TEST("configured inbound: a zero-port target cannot pin an inbound peer") {
+        static struct model_node a, b;
+        model_reset();
+        ASSERT(model_node_init(&a, "A", 7, 18233, 1));
+        ASSERT(model_node_init(&b, "B", 8, 18234, 2));
+        struct model_conn c;
+        ASSERT(model_connect(&c, &a, &b, a.priv, true, 40001));
+        c.in->state = PEER_ACTIVE;
+
+        struct net_service target = {0};
+        net_addr_set_ipv4(&target.addr, a.ip);
+        bool accepted = configured_sync_peer_note(&target);
+        configured_sync_peer_record_identity(&target, a.pub);
+        ASSERT(!syncsvc_peer_may_serve_headers(c.in));
+        ASSERT(!accepted);
+        ASSERT(configured_sync_peer_request_probe(c.in) == 0);
+
+        target.port = UINT16_MAX;
+        ASSERT(configured_sync_peer_note(&target));
+        configured_sync_peer_record_identity(&target, a.pub);
+        ASSERT(configured_sync_peer_note(&target));
+        ASSERT(syncsvc_peer_may_serve_headers(c.in));
+        c.in->addr.svc.port = 0;
+        ASSERT(!syncsvc_peer_may_serve_headers(c.in));
+        ASSERT(configured_sync_peer_request_probe(c.in) == 0);
+        c.in->addr.svc.port = 40001;
+        ASSERT(configured_sync_peer_forget(&target));
+        ASSERT(!syncsvc_peer_may_serve_headers(c.in));
+        PASS();
+    } _test_next:;
+    model_reset();
+    return failures;
+}
+
+static bool reprovision_during_probe(const struct net_service *target,
+                                     uint8_t out[32])
+{
+    return model_prober(target, out) && configured_sync_peer_forget(target) &&
+           configured_sync_peer_note(target);
+}
+
+static int test_configured_inbound_probe_revoked(void)
+{
+    int failures = 0;
+    TEST("configured inbound: an in-flight probe cannot pin a re-added target") {
+        static struct model_node a, b;
+        model_reset();
+        ASSERT(model_node_init(&a, "A", 7, 18233, 1));
+        ASSERT(model_node_init(&b, "B", 8, 18234, 2));
+        ASSERT(model_configure(&b, &a));
+        struct model_conn c;
+        ASSERT(model_connect(&c, &a, &b, a.priv, true, 40001));
+        c.in->state = PEER_ACTIVE;
+
+        configured_sync_peers_set_prober_for_testing(reprovision_during_probe);
+        ASSERT(configured_sync_peer_request_probe(c.in) == 1);
+        ASSERT(!syncsvc_peer_may_serve_headers(c.in));
+
+        configured_sync_peers_set_prober_for_testing(model_prober);
+        ASSERT(configured_sync_peer_request_probe(c.in) == 1);
+        ASSERT(syncsvc_peer_may_serve_headers(c.in));
         PASS();
     } _test_next:;
     model_reset();
@@ -2440,6 +2525,8 @@ int check_sync_service_configured_inbound(void)
     failures += test_configured_inbound_reconnect_reproves();
     failures += test_configured_inbound_publisher_loss();
     failures += test_configured_inbound_refusals();
+    failures += test_configured_inbound_invalid_target_port();
+    failures += test_configured_inbound_probe_revoked();
     failures += test_configured_inbound_same_limits_as_outbound();
     failures += test_configured_inbound_refetches_missing_bodies();
     failures += test_configured_inbound_hollow_window_still_measures();

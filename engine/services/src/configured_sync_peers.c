@@ -32,8 +32,13 @@
 #define PROBE_WAIT_SLICE_MS      100
 #define PROBE_MAX_BYTES          2048
 
-struct configured_target {
+struct configured_endpoint {
     struct net_service svc;
+    uint64_t generation;
+};
+
+struct configured_target {
+    struct configured_endpoint endpoint;
     bool have_identity;
     uint8_t identity[32];
     bool probe_running;
@@ -44,6 +49,9 @@ struct configured_target {
 static pthread_mutex_t g_configured_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct configured_target g_configured[CONFIGURED_SYNC_PEERS_MAX];
 static size_t g_configured_count;
+/* Protected by g_configured_lock. Keep advancing across removal and reset
+ * so that work started for a removed target cannot update its replacement. */
+static uint64_t g_configured_generation;
 /* Lock-free hint for the per-tick outbound observation fast path. */
 static _Atomic size_t g_configured_count_hint;
 static const struct net_manager *g_network;
@@ -63,30 +71,44 @@ static int64_t configured_now_s(void)
  * nothing real. */
 static bool configured_address_usable(const struct net_addr *ip)
 {
-    return ip && net_addr_is_valid(ip) && !net_addr_is_tor(ip) &&
-           !net_addr_is_local(ip);
+    if (!ip || !net_addr_is_valid(ip) || net_addr_is_tor(ip) ||
+        net_addr_is_local(ip))
+        return false;
+    if (net_addr_is_ipv4(ip)) {
+        unsigned char first = ip->ip[12];
+        return first < 224; /* No IPv4 multicast or reserved/broadcast range. */
+    }
+    return ip->ip[0] != 0xff; /* No IPv6 multicast. */
 }
 
 static struct configured_target *find_target_locked(
     const struct net_service *svc)
 {
     for (size_t i = 0; i < g_configured_count; i++)
-        if (net_service_eq(&g_configured[i].svc, svc))
+        if (net_service_eq(&g_configured[i].endpoint.svc, svc))
             return &g_configured[i];
     return NULL;
 }
 
+static struct configured_target *find_endpoint_locked(
+    const struct configured_endpoint *endpoint)
+{
+    struct configured_target *t = find_target_locked(&endpoint->svc);
+    return t && t->endpoint.generation == endpoint->generation ? t : NULL;
+}
+
 bool configured_sync_peer_note(const struct net_service *target)
 {
-    if (!target || !configured_address_usable(&target->addr))
-        return false;  // raw-return-ok:unusable-address-is-refused-by-the-bool
+    if (!target || target->port == 0 || !configured_address_usable(&target->addr))
+        return false;  // raw-return-ok:unusable-endpoint-is-refused-by-the-bool
     bool recorded = false;
     pthread_mutex_lock(&g_configured_lock);
     recorded = find_target_locked(target) != NULL;
     if (!recorded && g_configured_count < CONFIGURED_SYNC_PEERS_MAX) {
         struct configured_target *t = &g_configured[g_configured_count++];
         memset(t, 0, sizeof(*t));
-        t->svc = *target;
+        t->endpoint.svc = *target;
+        t->endpoint.generation = ++g_configured_generation;
         recorded = true;
     }
     atomic_store(&g_configured_count_hint, g_configured_count);
@@ -113,30 +135,47 @@ bool configured_sync_peer_forget(const struct net_service *target)
     return removed;
 }
 
+static bool update_identity_locked(struct configured_target *t,
+                                   const uint8_t remote_static[32])
+{
+    if (!t)
+        return false;
+    bool changed = !t->have_identity ||
+                   memcmp(t->identity, remote_static, 32) != 0;
+    memcpy(t->identity, remote_static, 32);
+    t->have_identity = true;
+    return changed;
+}
+
+static const char *configured_target_label(const struct net_service *target,
+                                           char *buf, size_t cap)
+{
+    int n = net_service_to_string(target, buf, cap);
+    return n >= 0 && (size_t)n < cap ? buf : "(unavailable)";
+}
+
+static void log_authenticated_identity(const struct net_service *target,
+                                       const uint8_t remote_static[32])
+{
+    char buf[NET_SERVICE_STR_MAX + 1];
+    const char *addr = configured_target_label(target, buf, sizeof(buf));
+    LOG_INFO("header_sync",
+             "configured sync peer identity authenticated on our own "
+             "outbound Noise session: target=%s static=%02x%02x%02x%02x…",
+             addr, remote_static[0], remote_static[1], remote_static[2],
+             remote_static[3]);
+}
+
 void configured_sync_peer_record_identity(const struct net_service *target,
                                           const uint8_t remote_static[32])
 {
     if (!target || !remote_static)
         return;
-    bool changed = false;
     pthread_mutex_lock(&g_configured_lock);
-    struct configured_target *t = find_target_locked(target);
-    if (t) {
-        changed = !t->have_identity ||
-                  memcmp(t->identity, remote_static, 32) != 0;
-        memcpy(t->identity, remote_static, 32);
-        t->have_identity = true;
-    }
+    bool changed = update_identity_locked(find_target_locked(target), remote_static);
     pthread_mutex_unlock(&g_configured_lock);
-    if (changed) {
-        char addr[NET_SERVICE_STR_MAX + 1];
-        net_service_to_string(target, addr, sizeof(addr));
-        LOG_INFO("header_sync",
-                 "configured sync peer identity authenticated on our own "
-                 "outbound Noise session: target=%s static=%02x%02x%02x%02x…",
-                 addr, remote_static[0], remote_static[1], remote_static[2],
-                 remote_static[3]);
-    }
+    if (changed)
+        log_authenticated_identity(target, remote_static);
 }
 
 bool configured_sync_peer_identity(const struct net_service *target,
@@ -171,20 +210,26 @@ void configured_sync_peer_observe_outbound(const struct p2p_node *node)
     if (!node || node->inbound || node->is_feeler ||
         atomic_load(&g_configured_count_hint) == 0)
         return;
-    uint8_t remote[32];
-    if (!session_remote_static(node, remote))
-        return;
-    bool is_target = false;
+    struct configured_endpoint endpoint;
     pthread_mutex_lock(&g_configured_lock);
-    is_target = find_target_locked(&node->addr.svc) != NULL;
-    pthread_mutex_unlock(&g_configured_lock);
+    const struct configured_target *t = find_target_locked(&node->addr.svc);
+    bool is_target = t != NULL;
     if (is_target)
-        configured_sync_peer_record_identity(&node->addr.svc, remote);
+        endpoint = t->endpoint;
+    pthread_mutex_unlock(&g_configured_lock);
+    uint8_t remote[32];
+    if (!is_target || !session_remote_static(node, remote))
+        return;
+    pthread_mutex_lock(&g_configured_lock);
+    bool changed = update_identity_locked(find_endpoint_locked(&endpoint), remote);
+    pthread_mutex_unlock(&g_configured_lock);
+    if (changed)
+        log_authenticated_identity(&endpoint.svc, remote);
 }
 
 bool syncsvc_peer_is_configured_inbound(const struct p2p_node *node)
 {
-    if (!node || !node->inbound ||
+    if (!node || !node->inbound || node->addr.svc.port == 0 ||
         atomic_load(&g_configured_count_hint) == 0 ||
         !configured_address_usable(&node->addr.svc.addr))
         return false;  // raw-return-ok:not-a-candidate-is-an-answer
@@ -196,7 +241,7 @@ bool syncsvc_peer_is_configured_inbound(const struct p2p_node *node)
     for (size_t i = 0; i < g_configured_count && !bound; i++) {
         const struct configured_target *t = &g_configured[i];
         bound = t->have_identity &&
-                net_addr_eq(&t->svc.addr, &node->addr.svc.addr) &&
+                net_addr_eq(&t->endpoint.svc.addr, &node->addr.svc.addr) &&
                 memcmp(t->identity, remote, 32) == 0;
     }
     pthread_mutex_unlock(&g_configured_lock);
@@ -237,21 +282,25 @@ void configured_sync_peers_attach_network(const struct net_manager *nm)
     pthread_mutex_unlock(&g_configured_lock);
 }
 
-static void probe_finished(const struct net_service *target, bool ok,
+static void probe_finished(const struct configured_endpoint *endpoint, bool ok,
                            const uint8_t remote_static[32])
 {
     pthread_mutex_lock(&g_configured_lock);
-    struct configured_target *t = find_target_locked(target);
-    if (t) {
-        t->probe_running = false;
-        t->probe_finished_once = true;
-        t->probe_finished_s = configured_now_s();
+    struct configured_target *t = find_endpoint_locked(endpoint);
+    if (!t) {
+        pthread_mutex_unlock(&g_configured_lock);
+        return;
     }
+    t->probe_running = false;
+    t->probe_finished_once = true;
+    t->probe_finished_s = configured_now_s();
+    bool changed = ok && update_identity_locked(t, remote_static);
     pthread_mutex_unlock(&g_configured_lock);
-    char addr[NET_SERVICE_STR_MAX + 1];
-    net_service_to_string(target, addr, sizeof(addr));
+    char buf[NET_SERVICE_STR_MAX + 1];
+    const char *addr = configured_target_label(&endpoint->svc, buf, sizeof(buf));
     if (ok) {
-        configured_sync_peer_record_identity(target, remote_static);
+        if (changed)
+            log_authenticated_identity(&endpoint->svc, remote_static);
         LOG_INFO("header_sync", "configured sync peer identity probe "
                  "completed Noise XX with target=%s", addr);
     } else {
@@ -266,7 +315,7 @@ static void probe_finished(const struct net_service *target, bool ok,
  * may free while a probe is still waiting on a socket. */
 struct probe_job {
     size_t count;
-    struct net_service targets[CONFIGURED_SYNC_PEERS_MAX];
+    struct configured_endpoint targets[CONFIGURED_SYNC_PEERS_MAX];
     uint8_t identity_priv[32];
     unsigned char magic[MESSAGE_START_SIZE];
     configured_sync_peer_prober_fn prober;  /* NULL: the network prober */
@@ -442,14 +491,15 @@ static void *probe_thread(void *arg)
 {
     struct probe_job *job = arg;
     for (size_t i = 0; i < job->count; i++) {
+        const struct configured_endpoint *endpoint = &job->targets[i];
         uint8_t remote[32];
         bool ok = !configured_sync_peers_probe_should_stop() &&
                   (job->prober
-                       ? job->prober(&job->targets[i], remote)
-                       : probe_noise_identity(&job->targets[i],
+                       ? job->prober(&endpoint->svc, remote)
+                       : probe_noise_identity(&endpoint->svc,
                                               job->identity_priv, job->magic,
                                               remote));
-        probe_finished(&job->targets[i], ok, ok ? remote : NULL);
+        probe_finished(endpoint, ok, ok ? remote : NULL);
     }
     memory_cleanse(job->identity_priv, sizeof(job->identity_priv));
     free(job);
@@ -468,16 +518,16 @@ static bool probe_due_locked(const struct configured_target *t, int64_t now)
 /* Mark every due target at `ip` running and copy it into `out` (or only
  * count them when `out` is NULL). */
 static size_t collect_due_locked(const struct net_addr *ip,
-                                 struct net_service *out, int64_t now)
+                                 struct configured_endpoint *out, int64_t now)
 {
     size_t n = 0;
     for (size_t i = 0; i < g_configured_count; i++) {
         struct configured_target *t = &g_configured[i];
-        if (!net_addr_eq(&t->svc.addr, ip) || !probe_due_locked(t, now))
+        if (!net_addr_eq(&t->endpoint.svc.addr, ip) || !probe_due_locked(t, now))
             continue;
         if (out) {
             t->probe_running = true;
-            out[n] = t->svc;
+            out[n] = t->endpoint;
         }
         n++;
     }
@@ -488,13 +538,13 @@ static size_t collect_due_locked(const struct net_addr *ip,
 static size_t request_probe_with_test_prober(const struct net_addr *ip,
                                              configured_sync_peer_prober_fn fn)
 {
-    struct net_service due[CONFIGURED_SYNC_PEERS_MAX];
+    struct configured_endpoint due[CONFIGURED_SYNC_PEERS_MAX];
     pthread_mutex_lock(&g_configured_lock);
     size_t n = collect_due_locked(ip, due, configured_now_s());
     pthread_mutex_unlock(&g_configured_lock);
     for (size_t i = 0; i < n; i++) {
         uint8_t remote[32];
-        bool ok = fn(&due[i], remote);
+        bool ok = fn(&due[i].svc, remote);
         probe_finished(&due[i], ok, ok ? remote : NULL);
     }
     return n;
@@ -573,7 +623,7 @@ static size_t request_probe_on_thread(const struct net_addr *ip)
 
 size_t configured_sync_peer_request_probe(const struct p2p_node *inbound)
 {
-    if (!inbound || !inbound->inbound ||
+    if (!inbound || !inbound->inbound || inbound->addr.svc.port == 0 ||
         atomic_load(&g_configured_count_hint) == 0 ||
         !configured_address_usable(&inbound->addr.svc.addr))
         return 0;
