@@ -245,11 +245,16 @@ static const char dlx_qualify_makefile[] =
     "\t@for g in `echo \"$(ONLY)\" | tr , ' '`; do \\\n"
     "\t  [ \"$$g\" = \"test_$(QCRASH)\" ] && continue; \\\n"
     "\t  v=PASS; [ \"$$g\" = \"test_$(QFAIL)\" ] && v=FAIL; \\\n"
-    "\t  echo \"==================== $$g ($$v, 1s) "
-    "====================\"; \\\n"
+    "\t  if [ \"$(QHDR)\" = malformed ]; then "
+    "echo \"==================== $$g BROKEN\"; elif [ \"$(QHDR)\" = truncated ]; then "
+    "echo \"==================== $$g (PASS,\"; else "
+    "echo \"==================== $$g ($$v, 1s) "
+    "====================\"; fi; \\\n"
     "\t  [ \"$(QFX)\" = parse ] && echo \"PARSE FAIL at x.c:1 expected\"; \\\n"
     "\t  [ \"$(QFX)\" = linestart ] && echo \"FAIL at y.c:3 (bad)\"; \\\n"
     "\t  [ \"$$g\" = \"test_$(QFAIL)\" ] && echo \"FAIL at x.c:2 (bad)\"; \\\n"
+    "\t  [ \"$(QHDR)\" = duplicate ] && echo \"==================== $$g (PASS, 1s) "
+    "====================\"; \\\n"
     "\t  true; done\n"
     "\t@[ -n \"$(QFAIL)\" ] && { echo \"SOME TESTS FAILED\"; exit 2; }; "
     "echo \"ALL TESTS PASSED - fixture\"\n";
@@ -289,6 +294,7 @@ static bool dlx_qualify_rig(struct dlx_rig *rig, const char *tag,
     setenv("QFX", mode, 1);
     setenv("QFAIL", fail_group, 1);
     setenv("QCRASH", "", 1);
+    setenv("QHDR", "", 1);
     setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
     setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
     return true;
@@ -301,6 +307,7 @@ static void dlx_qualify_restore(void)
     unsetenv("QFX");
     unsetenv("QFAIL");
     unsetenv("QCRASH");
+    unsetenv("QHDR");
     unsetenv("GIT_AUTHOR_NAME");
     unsetenv("GIT_AUTHOR_EMAIL");
     unsetenv("GIT_COMMITTER_NAME");
@@ -930,6 +937,16 @@ static void dlx_route_lost(const char *path, struct agent_impact_acc *acc)
     acc->groups_lost = true;
 }
 
+static void dlx_route_overlong_group(const char *path,
+                                     struct agent_impact_acc *acc)
+{
+    char name[ZCL_AGENT_IMPACT_GROUP_MAX + 1];
+    (void)path;
+    memset(name, 'g', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    agent_impact_add_group(acc, name);
+}
+
 #define DLX_WIDE_GROUPS 100u
 
 /* One path routed to more groups than a 64-entry accumulator could hold. */
@@ -1153,18 +1170,98 @@ _test_next:;
     return failures;
 }
 
+static int dlx_qualify_log_and_path_guards(void)
+{
+    int failures = 0;
+    struct dlx_call c;
+    bool called = false;
+    TEST("land: qualify rejects traversal, overlong worktrees and symlinked logs") {
+        struct zcl_land_qualify out;
+        char overlong[5000];
+        memset(overlong, 'x', sizeof(overlong) - 1);
+        overlong[sizeof(overlong) - 1] = '\0';
+        ASSERT(!zcl_dev_land_qualify("", true, &out));
+        ASSERT(out.code == ZCL_LAND_QUALIFY_STEP_FAILED);
+        ASSERT_STR_EQ(out.name, "worktree");
+        ASSERT(!zcl_dev_land_qualify("../wt", true, &out));
+        ASSERT_STR_EQ(out.name, "worktree");
+        ASSERT(!zcl_dev_land_qualify(overlong, true, &out));
+        ASSERT_STR_EQ(out.name, "worktree");
+#if !defined(_WIN32)
+        struct dlx_rig rig;
+        char scratch[1400], log[1500], target[1400], body[32] = {0};
+        dlx_isolate("qualify_symlink_log");
+        ASSERT(dlx_qualify_rig(&rig, "qualify_symlink_log", "", "",
+                               DLX_Q_LEAF_SMOKE));
+        ASSERT((size_t)snprintf(scratch, sizeof(scratch), "%s/build/scratch",
+                                rig.clone) < sizeof(scratch));
+        ASSERT(dlx_mkdir_p(scratch));
+        ASSERT(snprintf(log, sizeof(log), "%s/qualify-docs-capability-inventory.log",
+                        scratch) > 0);
+        ASSERT(snprintf(target, sizeof(target), "%s/symlink-target.txt", rig.clone)
+               > 0);
+        ASSERT(dlx_write(target, "keep\n"));
+        ASSERT(symlink(target, log) == 0);
+        called = true;
+        ASSERT(dlx_qualify_submit(&c, &rig));
+        ASSERT(dlx_qualify_refused(&c, "QUALIFY_STEP_FAILED"));
+        ASSERT_STR_EQ(dlx_str(&c, "step"), "docs-capability-inventory");
+        ASSERT(dlx_slurp(target, body, sizeof(body) - 1, NULL));
+        ASSERT_STR_EQ(body, "keep\n");
+#endif
+        PASS();
+    }
+_test_next:;
+    if (called) dlx_end(&c);
+    dlx_qualify_restore();
+    return failures;
+}
+
+static int dlx_qualify_bad_section(const char *tag, const char *header,
+                                   const char *fail, const char *detail)
+{
+    int failures = 0;
+    struct dlx_call c;
+    bool called = false;
+    TEST("land: malformed or contradictory sections have no passing verdict") {
+        struct dlx_rig rig;
+        dlx_isolate(tag);
+        ASSERT(dlx_qualify_rig(&rig, tag, "", fail, DLX_Q_LEAF_SMOKE));
+        setenv("QHDR", header, 1);
+        called = true;
+        ASSERT(dlx_qualify_submit(&c, &rig));
+        ASSERT(dlx_qualify_refused(&c, "QUALIFY_GROUP_FAILED"));
+        ASSERT_STR_EQ(dlx_str(&c, "group"), "test_leaf_smoke");
+        ASSERT(!detail[0] || strstr(dlx_str(&c, "detail"), detail) != NULL);
+        PASS();
+    }
+_test_next:;
+    if (called) dlx_end(&c);
+    dlx_qualify_restore();
+    return failures;
+}
+
 int test_dev_land_qualify_selection_refusals(void)
 {
     return dlx_fast_isolated_case() +
            dlx_fast_gate_refuses() +
            dlx_deferred_case("qualify_lost", DLX_Q_LEAF_SMOKE, dlx_route_lost,
                              0, "groups_lost") +
+           dlx_deferred_case("qualify_overlong_group", DLX_Q_LEAF_SMOKE,
+                             dlx_route_overlong_group, 0, "groups_lost") +
            dlx_deferred_case("qualify_over_cap",
                              DLX_Q_LEAF_SMOKE | DLX_Q_LAND_WINDOW,
                              dlx_route_over_cap, 0, "over_cap") +
            dlx_deferred_case("qualify_path_list", DLX_Q_LEAF_SMOKE, NULL, 16,
                              "path_list_truncated") +
-           dlx_log_overflow_case();
+           dlx_log_overflow_case() +
+           dlx_qualify_log_and_path_guards() +
+           dlx_qualify_bad_section("qualify_malformed_header", "malformed", "",
+                                   "no verdict") +
+           dlx_qualify_bad_section("qualify_truncated_header", "truncated", "",
+                                   "no verdict") +
+           dlx_qualify_bad_section("qualify_duplicate_header", "duplicate",
+                                   "leaf_smoke", "");
 }
 
 int test_dev_land_qualify_origin_moves(void)

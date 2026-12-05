@@ -37,9 +37,17 @@
 #include "test_group_catalog.h"
 
 #include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define DLQ_LOG_CAP (32u * 1024u * 1024u)
 #define DLQ_GIT_CAP (1024u * 1024u)
@@ -83,14 +91,66 @@ const char *zcl_dev_land_qualify_refusal(enum zcl_land_qualify_code code)
                                                               : "step_failed";
 }
 
+static bool dlq_format(char *out, size_t cap, const char *format, ...)
+{
+    va_list args;
+    int n;
+    if (!out || cap == 0)
+        return false;
+    va_start(args, format);
+    n = vsnprintf(out, cap, format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool dlq_size_product(size_t a, size_t b, size_t *result)
+{
+    if (a != 0 && b > SIZE_MAX / a)
+        return false;
+    *result = a * b;
+    return true;
+}
+
+static bool dlq_worktree_ok(const char *wt)
+{
+    const char *component = wt;
+    if (!wt || !wt[0])
+        return false;
+    for (const char *p = wt;; p++) {
+        if (*p == '/' || *p == '\\' || *p == '\0') {
+            if ((size_t)(p - component) == 2 && component[0] == '.' &&
+                component[1] == '.')
+                return false;
+            if (!*p)
+                return true;
+            component = p + 1;
+        }
+    }
+}
+
+static bool dlq_log_name_ok(const char *name)
+{
+    if (!name || !name[0] || strstr(name, ".."))
+        return false;
+    for (const char *p = name; *p; p++) {
+        if (*p == '/' || *p == '\\')
+            return false;
+    }
+    return true;
+}
+
 static bool dlq_refuse(struct dlq *q, enum zcl_land_qualify_code code,
                        const char *name, const char *paths)
 {
     q->out->code = code;
-    if (name)
-        (void)snprintf(q->out->name, sizeof(q->out->name), "%s", name);
-    if (paths)
-        (void)snprintf(q->out->paths, sizeof(q->out->paths), "%s", paths);
+    if (name && !dlq_format(q->out->name, sizeof(q->out->name), "%s", name))
+        (void)dlq_format(q->out->name, sizeof(q->out->name), "name_overflow");
+    if (paths && !dlq_format(q->out->paths, sizeof(q->out->paths), "%s", paths))
+        (void)dlq_format(q->out->paths, sizeof(q->out->paths), "paths_overflow");
     return false;
 }
 
@@ -117,24 +177,92 @@ static int dlq_git(const struct dlq *q, const char *const *args, char *out,
                              DLQ_GIT_TIMEOUT_MS);
 }
 
-static void dlq_write_log(struct dlq *q, const char *name, const char *text)
+#if !defined(_WIN32)
+static FILE *dlq_log_open(int dirfd, const char *name)
+{
+    int fd = openat(dirfd, name,
+                    O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW,
+                    0600);
+    struct stat st;
+    FILE *f;
+    int flags;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        ftruncate(fd, 0) != 0 || (flags = fcntl(fd, F_GETFL)) < 0 ||
+        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
+        if (fd >= 0)
+            (void)close(fd);
+        return NULL;
+    }
+    f = fdopen(fd, "wb");
+    if (!f)
+        (void)close(fd);
+    return f;
+}
+static int dlq_scratch_open(const char *wt, char *dir, size_t cap)
+{
+    int build_fd;
+    int scratch_fd;
+    if (!dlq_format(dir, cap, "%s/build", wt) ||
+        !platform_private_directory_ensure(dir))
+        return -1;
+    build_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (build_fd < 0 ||
+        !dlq_format(dir, cap, "%s/build/scratch", wt) ||
+        !platform_private_directory_ensure(dir)) {
+        if (build_fd >= 0)
+            (void)close(build_fd);
+        return -1;
+    }
+    scratch_fd = openat(build_fd, "scratch",
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    (void)close(build_fd);
+    return scratch_fd;
+}
+#endif
+
+static bool dlq_write_log(struct dlq *q, const char *name, const char *text)
 {
     char dir[4096 + 16];
-    FILE *f;
-    (void)snprintf(dir, sizeof(dir), "%s/build", q->wt);
-    (void)platform_private_directory_ensure(dir);
-    (void)snprintf(dir, sizeof(dir), "%s/build/scratch", q->wt);
-    (void)platform_private_directory_ensure(dir);
-    if (snprintf(q->out->log, sizeof(q->out->log), "%s/qualify-%s.log", dir,
-                 name) >= (int)sizeof(q->out->log)) {
-        q->out->log[0] = '\0';
-        return;
-    }
+    char file[ZCL_AGENT_IMPACT_GROUP_MAX + 16];
+    FILE *f = NULL;
+    size_t length;
+    bool ok = false;
+#if !defined(_WIN32)
+    int scratch_fd;
+#endif
+    q->out->log[0] = '\0';
+    if (!dlq_log_name_ok(name) || !text ||
+        !dlq_format(file, sizeof(file), "qualify-%s.log", name))
+        return false;
+#if !defined(_WIN32)
+    scratch_fd = dlq_scratch_open(q->wt, dir, sizeof(dir));
+    if (scratch_fd < 0)
+        return false;
+#else
+    if (!dlq_format(dir, sizeof(dir), "%s/build/scratch", q->wt) ||
+        !platform_private_directory_ensure(dir))
+        return false;
+#endif
+    if (!dlq_format(q->out->log, sizeof(q->out->log), "%s/%s", dir, file))
+        goto done;
+#if !defined(_WIN32)
+    f = dlq_log_open(scratch_fd, file);
+#else
     f = fopen(q->out->log, "wb");
+#endif
     if (!f)
-        return;
-    (void)fwrite(text, 1, strlen(text), f);
-    (void)fclose(f);
+        goto done;
+    length = strlen(text);
+    ok = fwrite(text, 1, length, f) == length && !ferror(f);
+    if (fclose(f) != 0)
+        ok = false;
+done:
+#if !defined(_WIN32)
+    (void)close(scratch_fd);
+#endif
+    if (!ok)
+        q->out->log[0] = '\0';
+    return ok;
 }
 
 #if defined(ZCL_TESTING)
@@ -157,19 +285,25 @@ static int dlq_run(struct dlq *q, const char *name, const char *const argv[],
                    char **text)
 {
     bool timed_out = false;
-    char *buf = (char *)zcl_malloc(dlq_log_cap(q), "dev.land.qualify.log");
+    size_t cap = dlq_log_cap(q);
+    char *buf;
     int rc;
+    *text = NULL;
+    if (cap < 2 || q->make_timeout_ms <= 0)
+        return -1;
+    buf = (char *)zcl_malloc(cap, "dev.land.qualify.log");
     *text = buf;
     if (!buf)
         return -1;
-    rc = zcl_spawn_capture_merged_observed(argv, buf, dlq_log_cap(q),
+    rc = zcl_spawn_capture_merged_observed(argv, buf, cap,
                                            q->make_timeout_ms, &timed_out);
     if (timed_out)
         rc = -1;
     /* The capture keeps cap-1 bytes and reports nothing more; a full buffer
      * is treated as cut off. */
-    q->log_overflow = strlen(buf) + 1 >= dlq_log_cap(q);
-    dlq_write_log(q, name, buf);
+    q->log_overflow = strlen(buf) + 1 >= cap;
+    if (!dlq_write_log(q, name, buf))
+        return -1;
     return rc;
 }
 
@@ -202,10 +336,13 @@ static void dlq_porcelain_paths(const char *text, char *paths, size_t cap)
     for (const char *line = text; line && *line;) {
         const char *end = strchr(line, '\n');
         size_t len = end ? (size_t)(end - line) : strlen(line);
-        if (len > 3 && used + len - 3 + 2 < cap)
-            used += (size_t)snprintf(paths + used, cap - used, "%s%.*s",
-                                     used ? " " : "", (int)(len - 3),
-                                     line + 3);
+        size_t need = len > 3 ? len - 3 + (used ? 1u : 0u) : 0;
+        if (len > 3 && used < cap && need < cap - used) {
+            if (!dlq_format(paths + used, cap - used, "%s%.*s",
+                            used ? " " : "", (int)(len - 3), line + 3))
+                break;
+            used += need;
+        }
         line = end ? end + 1 : NULL;
     }
 }
@@ -323,7 +460,7 @@ static bool dlq_settled(struct dlq *q)
         return true;
     dlq_porcelain_paths(status, paths, sizeof(paths));
     if (dlq_only_generated(status))
-        (void)snprintf(q->out->detail, sizeof(q->out->detail), "%s",
+        (void)dlq_format(q->out->detail, sizeof(q->out->detail), "%s",
                        "stale generated document: run `make fix-doc-counts` "
                        "(the doc-counts table) or `make "
                        "docs-executor-routing` (the executor-routing "
@@ -334,12 +471,15 @@ static bool dlq_settled(struct dlq *q)
 /* The first line of a failing log that names a failure, for the reply. */
 static void dlq_first_fail(const char *text, char *out, size_t cap)
 {
+    if (!out || cap == 0)
+        return;
     out[0] = '\0';
     for (const char *line = text; line && *line;) {
         const char *end = strchr(line, '\n');
         size_t len = end ? (size_t)(end - line) : strlen(line);
         if (strncmp(line, "FAIL", 4) == 0) {
-            (void)snprintf(out, cap, "%.*s", (int)len, line);
+            size_t keep = len < cap - 1 ? len : cap - 1;
+            (void)dlq_format(out, cap, "%.*s", (int)keep, line);
             return;
         }
         line = end ? end + 1 : NULL;
@@ -456,7 +596,9 @@ static enum dlq_add dlq_group_add(struct dlq_groups *g, const char *name)
     }
     if (g->count >= g->cap || g->count >= DLQ_GROUPS_MAX)
         return DLQ_ADD_FULL;
-    (void)snprintf(g->name[g->count++], sizeof(g->name[0]), "%s", full);
+    if (!dlq_format(g->name[g->count], sizeof(g->name[0]), "%s", full))
+        return DLQ_ADD_UNRESOLVED;
+    g->count++;
     return DLQ_ADD_OK;
 }
 
@@ -512,6 +654,10 @@ static enum dlq_pick dlq_select_path(struct dlq_groups *g, const char *path,
 {
     struct agent_impact_acc acc = {0};
     dlq_route(path, &acc);
+    if (acc.groups_len > ZCL_AGENT_IMPACT_MAX_GROUPS) {
+        *cause = "groups_lost";
+        return DLQ_PICK_LOST;
+    }
     if (acc.groups_lost) {
         *cause = "groups_lost";
         return DLQ_PICK_LOST;
@@ -533,8 +679,8 @@ static enum dlq_pick dlq_select_path(struct dlq_groups *g, const char *path,
 static bool dlq_defer(struct dlq *q, struct dlq_groups *g, const char *cause)
 {
     g->count = 0;
-    (void)snprintf(q->out->selection, sizeof(q->out->selection), "deferred");
-    (void)snprintf(q->out->selection_cause, sizeof(q->out->selection_cause),
+    (void)dlq_format(q->out->selection, sizeof(q->out->selection), "deferred");
+    (void)dlq_format(q->out->selection_cause, sizeof(q->out->selection_cause),
                    "%s", cause);
     return true;
 }
@@ -552,9 +698,13 @@ static bool dlq_select(struct dlq *q, struct dlq_groups *g)
 {
     const char *args[] = { "diff", "--name-only", "origin/main...HEAD", NULL };
     size_t cap = dlq_capture_cap();
-    char *paths = (char *)zcl_malloc(cap, "dev.land.qualify.paths");
+    char *paths;
     const char *cause = NULL;
     bool ok = true;
+    if (cap < 2)
+        return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "group_selection",
+                          NULL);
+    paths = (char *)zcl_malloc(cap, "dev.land.qualify.paths");
     if (!paths || dlq_git(q, args, paths, cap) != 0) {
         free(paths);
         return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "group_selection",
@@ -608,6 +758,7 @@ static bool dlq_header(const char *line, size_t len, char *name, size_t cap,
     static const char bar[] = "==================== ";
     const size_t n = sizeof(bar) - 1;
     const char *space;
+    const char *close;
     size_t width;
     if (len <= n || strncmp(line, bar, n) != 0)
         return false;
@@ -615,8 +766,12 @@ static bool dlq_header(const char *line, size_t len, char *name, size_t cap,
     if (!space)
         return false;
     width = (size_t)(space - line) - n;
-    if (width >= cap || (strncmp(space, " (PASS", 6) != 0 &&
-                         strncmp(space, " (FAIL", 6) != 0))
+    if (width == 0 || width >= cap || len - (size_t)(space - line) < 7 ||
+        (strncmp(space, " (PASS,", 7) != 0 &&
+         strncmp(space, " (FAIL,", 7) != 0))
+        return false;
+    close = memchr(space + 7, ')', len - (size_t)(space + 7 - line));
+    if (!close || close == space + 7)
         return false;
     *passed = space[2] == 'P';
     memcpy(name, line + n, width);
@@ -651,8 +806,8 @@ static void dlq_sections(const char *text, struct dlq_section *sections,
                 current->length = (size_t)(line - current->begin);
             current = dlq_section_for(sections, count, header);
             if (current) {
+                current->passed = current->seen ? current->passed && passed : passed;
                 current->seen = true;
-                current->passed = passed;
                 current->begin = line;
             }
         } else if (current && strncmp(line, "FAIL at", 7) == 0) {
@@ -664,18 +819,23 @@ static void dlq_sections(const char *text, struct dlq_section *sections,
         current->length = strlen(current->begin);
 }
 
-static void dlq_section_log(struct dlq *q, const struct dlq_section *s)
+static bool dlq_section_log(struct dlq *q, const struct dlq_section *s)
 {
-    char *copy = (char *)zcl_malloc(s->length + 1, "dev.land.qualify.section");
+    char *copy;
     char log[ZCL_AGENT_IMPACT_GROUP_MAX + 8];
+    bool ok;
+    if (!s->begin || s->length == SIZE_MAX)
+        return false;
+    copy = (char *)zcl_malloc(s->length + 1, "dev.land.qualify.section");
     if (!copy)
-        return;
+        return false;
     memcpy(copy, s->begin, s->length);
     copy[s->length] = '\0';
-    (void)snprintf(log, sizeof(log), "group-%s", s->name);
-    dlq_write_log(q, log, copy);
+    ok = dlq_format(log, sizeof(log), "group-%s", s->name) &&
+         dlq_write_log(q, log, copy);
     dlq_first_fail(copy, q->out->detail, sizeof(q->out->detail));
     free(copy);
+    return ok;
 }
 
 /* The first group without a passing verdict, in selection order. */
@@ -687,18 +847,24 @@ static bool dlq_judge_groups(struct dlq *q, const struct dlq_groups *g,
         if (sections[i].seen && sections[i].passed)
             continue;
         if (all) {
-            if (sections[i].seen)
-                dlq_section_log(q, &sections[i]);
-            else
-                (void)snprintf(q->out->detail, sizeof(q->out->detail), "%s",
-                               "no verdict reported for this group");
+            if (sections[i].seen) {
+                if (!dlq_section_log(q, &sections[i]))
+                    return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED,
+                                      sections[i].name, "section log failed");
+            } else {
+                (void)dlq_format(q->out->detail, sizeof(q->out->detail), "%s",
+                                 "no verdict reported for this group");
+            }
             dlq_refuse(q, ZCL_LAND_QUALIFY_GROUP_FAILED, sections[i].name,
                        NULL);
         }
         all = false;
-        (void)snprintf(q->out->paths + strlen(q->out->paths),
-                       sizeof(q->out->paths) - strlen(q->out->paths), "%s%s",
-                       q->out->paths[0] ? " " : "", sections[i].name);
+        size_t used = strlen(q->out->paths);
+        size_t need = strlen(sections[i].name) + (used ? 1u : 0u);
+        if (used < sizeof(q->out->paths) &&
+            need < sizeof(q->out->paths) - used)
+            (void)dlq_format(q->out->paths + used, sizeof(q->out->paths) - used,
+                             "%s%s", used ? " " : "", sections[i].name);
     }
     return all;
 }
@@ -709,9 +875,8 @@ static bool dlq_test_args(struct dlq *q, char *out, size_t cap)
     const char *inherited = getenv("T_FAST_EXACT_ARGS");
     if (!inherited)
         inherited = "";
-    int n = snprintf(out, cap, "T_FAST_EXACT_ARGS=%s%s--jobs=%s",
-                     inherited, inherited[0] ? " " : "", jobs + 2);
-    if (n < 0 || (size_t)n >= cap)
+    if (!dlq_format(out, cap, "T_FAST_EXACT_ARGS=%s%s--jobs=%s",
+                    inherited, inherited[0] ? " " : "", jobs + 2))
         return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED,
                           "T_FAST_EXACT_ARGS", "test arguments exceed limit");
     return true;
@@ -720,16 +885,29 @@ static bool dlq_test_args(struct dlq *q, char *out, size_t cap)
 /* "ONLY=<group>,<group>..." into `only`. False when it would not fit. */
 static bool dlq_only_arg(char *only, size_t cap, const struct dlq_groups *g)
 {
-    int n = snprintf(only, cap, "ONLY=");
-    if (n < 0 || (size_t)n >= cap)
+    size_t used = 5;
+    if (!dlq_format(only, cap, "ONLY="))
         return false;
-    size_t used = (size_t)n;
     for (size_t i = 0; i < g->count; i++) {
-        n = snprintf(only + used, cap - used, "%s%s", i ? "," : "", g->name[i]);
-        if (n < 0 || (size_t)n >= cap - used)
+        size_t need = strlen(g->name[i]) + (i ? 1u : 0u);
+        if (used >= cap || need >= cap - used ||
+            !dlq_format(only + used, cap - used, "%s%s", i ? "," : "",
+                        g->name[i]))
             return false;
-        used += (size_t)n;
+        used += need;
     }
+    return true;
+}
+
+static bool dlq_run_caps(const struct dlq_groups *g, size_t *section_bytes,
+                         size_t *only_cap)
+{
+    if (g->count == 0 || g->count > DLQ_GROUPS_MAX ||
+        !dlq_size_product(g->count, sizeof(struct dlq_section), section_bytes) ||
+        !dlq_size_product(g->count, ZCL_AGENT_IMPACT_GROUP_MAX + 1, only_cap) ||
+        *only_cap > SIZE_MAX - 8)
+        return false;
+    *only_cap += 8;
     return true;
 }
 
@@ -741,9 +919,12 @@ static bool dlq_run_groups(struct dlq *q, const struct dlq_groups *g)
     bool capped = q->make_jobs[0] != 0;
     if (capped && !dlq_test_args(q, test_args, sizeof(test_args)))
         return false;
+    size_t section_bytes;
+    size_t only_cap;
+    if (!dlq_run_caps(g, &section_bytes, &only_cap))
+        return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "groups", NULL);
     struct dlq_section *sections = (struct dlq_section *)zcl_malloc(
-        g->count * sizeof(*sections), "dev.land.qualify.sections");
-    size_t only_cap = g->count * (ZCL_AGENT_IMPACT_GROUP_MAX + 1) + 8;
+        section_bytes, "dev.land.qualify.sections");
     char *only = (char *)zcl_malloc(only_cap, "dev.land.qualify.only");
     const char *goals[] = { "t-fast-exact", only,
                              capped ? test_args : NULL, NULL };
@@ -757,12 +938,12 @@ static bool dlq_run_groups(struct dlq *q, const struct dlq_groups *g)
     }
     for (size_t i = 0; i < g->count; i++) {
         memset(&sections[i], 0, sizeof(sections[i]));
-        (void)snprintf(sections[i].name, sizeof(sections[i].name), "%s",
+        (void)dlq_format(sections[i].name, sizeof(sections[i].name), "%s",
                        g->name[i]);
     }
     rc = dlq_make(q, "groups", goals, false, &text);
     if (text && q->log_overflow) {
-        (void)snprintf(q->out->detail, sizeof(q->out->detail),
+        (void)dlq_format(q->out->detail, sizeof(q->out->detail),
                        "test output reached the %zu byte capture cap; "
                        "later group sections are cut off", dlq_log_cap(q));
         ok = dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "log_overflow", NULL);
@@ -772,6 +953,10 @@ static bool dlq_run_groups(struct dlq *q, const struct dlq_groups *g)
         if (ok && !(rc == 0 && dlq_line_starts(text, "ALL TESTS PASSED")))
             ok = dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "t-fast-exact",
                             NULL);
+    } else {
+        (void)dlq_format(q->out->detail, sizeof(q->out->detail), "%s",
+                         "test output capture allocation failed");
+        ok = dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "groups", NULL);
     }
     free(text);
     free(sections);
@@ -790,13 +975,14 @@ static void dlq_record_groups(struct dlq *q, const struct dlq_groups *g)
     q->out->groups_truncated = false;
     for (size_t i = 0; i < g->count; i++) {
         size_t need = strlen(g->name[i]) + (i ? 1 : 0);
-        if (used + need >= sizeof(q->out->groups)) {
+        if (used >= sizeof(q->out->groups) ||
+            need >= sizeof(q->out->groups) - used ||
+            !dlq_format(q->out->groups + used, sizeof(q->out->groups) - used,
+                        "%s%s", i ? " " : "", g->name[i])) {
             q->out->groups_truncated = true;
             break;
         }
-        used += (size_t)snprintf(q->out->groups + used,
-                                 sizeof(q->out->groups) - used, "%s%s",
-                                 i ? " " : "", g->name[i]);
+        used += need;
     }
 }
 
@@ -805,19 +991,23 @@ static bool dlq_groups_run(struct dlq *q)
     struct dlq_groups *g =
         (struct dlq_groups *)zcl_malloc(sizeof(*g), "dev.land.qualify.groups");
     size_t cap = zcl_test_group_catalog_count();
+    size_t name_bytes = 0;
     bool ok = g != NULL;
     if (ok) {
         g->count = 0;
         g->cap = cap > DLQ_GROUPS_MAX ? cap : DLQ_GROUPS_MAX;
+        ok = dlq_size_product(g->cap, sizeof(g->name[0]), &name_bytes);
+    }
+    if (ok) {
         g->name = (char (*)[ZCL_AGENT_IMPACT_GROUP_MAX])zcl_malloc(
-            g->cap * sizeof(g->name[0]), "dev.land.qualify.group_names");
+            name_bytes, "dev.land.qualify.group_names");
         ok = g->name != NULL;
     }
     if (!ok) {
         free(g);
         return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "groups", NULL);
     }
-    (void)snprintf(q->out->selection, sizeof(q->out->selection), "routed");
+    (void)dlq_format(q->out->selection, sizeof(q->out->selection), "routed");
     ok = dlq_select(q, g);
     for (size_t i = 0; ok && i < g->count; i++) {
         if (!dlq_group_name_ok(g->name[i]))
@@ -842,7 +1032,7 @@ static bool dlq_finish(struct dlq *q)
         return dlq_refuse(q, ZCL_LAND_QUALIFY_STEP_FAILED, "rev_parse", NULL);
     if (!q->exempt && (dlq_git(q, sig, mark, sizeof(mark)) != 0 || mark[0] != 'G'))
         return dlq_refuse(q, ZCL_LAND_QUALIFY_UNSIGNED_TIP, "HEAD", NULL);
-    (void)snprintf(q->out->tip, sizeof(q->out->tip), "%.40s", tip);
+    (void)dlq_format(q->out->tip, sizeof(q->out->tip), "%.40s", tip);
     return true;
 }
 
@@ -852,7 +1042,11 @@ bool zcl_dev_land_qualify(const char *wt, bool signing_exempt,
     struct dlq q = { .wt = wt, .exempt = signing_exempt, .out = out,
                      .log_cap = DLQ_LOG_CAP,
                      .make_timeout_ms = DLQ_MAKE_TIMEOUT_MS };
+    if (!out)
+        return false;
     memset(out, 0, sizeof(*out));
+    if (!dlq_worktree_ok(wt) || strlen(wt) > sizeof(out->log) - 128)
+        return dlq_refuse(&q, ZCL_LAND_QUALIFY_STEP_FAILED, "worktree", NULL);
     /* An explicit admitted cap controls every Make phase, not only dev-bin. */
     if (getenv("ZCL_BUILD_MAX_JOBS") &&
         !platform_build_jobs_arg(q.make_jobs))
