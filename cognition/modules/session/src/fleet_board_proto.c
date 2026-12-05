@@ -112,7 +112,7 @@ const char *fleet_board_result_string(enum fleet_board_result r)
 
 static const char *const k_kind_names[FLEET_BOARD_KIND__COUNT] = {
     "none", "problem", "need", "offer", "claim", "result", "note", "wiki",
-    "agents",
+    "agents", "bundle",
 };
 
 const char *fleet_board_kind_name(uint8_t kind)
@@ -137,8 +137,9 @@ bool fleet_board_kind_from_name(const char *name, uint8_t *out)
 
 uint32_t fleet_board_text_max(uint8_t kind)
 {
-    return kind == FLEET_BOARD_KIND_WIKI ? (uint32_t)FLEET_BOARD_WIKI_TEXT_MAX
-                                         : (uint32_t)FLEET_BOARD_TEXT_MAX;
+    return kind == FLEET_BOARD_KIND_WIKI || kind == FLEET_BOARD_KIND_BUNDLE
+               ? (uint32_t)FLEET_BOARD_WIKI_TEXT_MAX
+               : (uint32_t)FLEET_BOARD_TEXT_MAX;
 }
 
 static const char *const k_scope_names[FLEET_BOARD_SCOPE__COUNT] = {
@@ -246,6 +247,10 @@ static enum fleet_board_result fb_post_validate_header(
         return FLEET_BOARD_ERR_KIND;
     if (post->scope >= FLEET_BOARD_SCOPE__COUNT)
         return FLEET_BOARD_ERR_SCOPE;
+    /* The legacy scope has no per-key quota, so it carries no bundles. */
+    if (post->kind == FLEET_BOARD_KIND_BUNDLE &&
+        post->scope == FLEET_BOARD_SCOPE_LEGACY_PUBLIC)
+        return FLEET_BOARD_ERR_SCOPE;
     /* The room is signed addressing, so its presence rule is exact: a public
      * post must name its room, and any other scope must carry an empty one —
      * a fleet post with a room name would leak the room's existence into the
@@ -308,6 +313,75 @@ static enum fleet_board_result fb_post_validate_plain_fields(
     return FLEET_BOARD_OK;
 }
 
+/* One base64 symbol's six bits, or -1. The standard alphabet only. */
+static int fb_b64_value(unsigned char c)
+{
+    static const char alpha[65] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (c == 0) return -1;
+    const char *hit = strchr(alpha, (int)c);
+    return hit ? (int)(hit - alpha) : -1;
+}
+
+/* One quartet with `symbols` data symbols (4, or 3 or 2 before padding) into
+ * symbols-1 bytes. False on a byte outside the alphabet, or when the bits
+ * the padding discards are not zero: 2 symbols carry 12 bits for 1 byte and
+ * 3 carry 18 for 2, and two texts must never decode to the same bytes. */
+static bool fb_b64_quartet(const char *q, size_t symbols, uint8_t out[3])
+{
+    uint32_t acc = 0;
+    for (size_t k = 0; k < 4; k++) {
+        int v = k < symbols ? fb_b64_value((unsigned char)q[k]) : 0;
+        if (v < 0)
+            return false;
+        acc = (acc << 6) | (uint32_t)v;
+    }
+    uint32_t spare = symbols == 2u ? 0xffffu : symbols == 3u ? 0xffu : 0u;
+    if ((acc & spare) != 0)
+        return false;
+    out[0] = (uint8_t)(acc >> 16);
+    out[1] = (uint8_t)(acc >> 8);
+    out[2] = (uint8_t)acc;
+    return true;
+}
+
+/* Canonical base64 only: whole quartets, '=' in the last one or two places
+ * of the last quartet and nowhere else. `out` NULL validates and reports the
+ * length without writing. */
+static bool fb_b64_decode(const char *text, size_t len, uint8_t *out,
+                          size_t cap, size_t *out_len)
+{
+    if (len == 0 || len % 4u != 0)
+        return false;
+    size_t pad = text[len - 1] == '=' ? (text[len - 2] == '=' ? 2u : 1u) : 0u;
+    size_t raw = len / 4u * 3u - pad;
+    if (out && cap < raw)
+        return false;
+    size_t w = 0;
+    for (size_t i = 0; i < len; i += 4) {
+        size_t symbols = i + 4 == len ? 4u - pad : 4u;
+        uint8_t b[3];
+        if (!fb_b64_quartet(text + i, symbols, b))
+            return false;
+        if (out)
+            memcpy(out + w, b, symbols - 1u);
+        w += symbols - 1u;
+    }
+    *out_len = raw;
+    return true;
+}
+
+bool fleet_board_bundle_decode(const char *text, size_t len, uint8_t *out,
+                               size_t out_capacity, size_t *out_len)
+{
+    size_t raw = 0;
+    if (!text || !out_len || len > (size_t)FLEET_BOARD_WIKI_TEXT_MAX ||
+        !fb_b64_decode(text, len, out, out_capacity, &raw))
+        return false;
+    *out_len = raw;
+    return true;
+}
+
 /* Text: non-empty, within the kind's ceiling, no embedded NUL, printable. */
 static enum fleet_board_result fb_post_validate_text(
     const struct fleet_board_post *post)
@@ -317,6 +391,16 @@ static enum fleet_board_result fb_post_validate_text(
     if (post->text_len != fb_strnlen(post->text, sizeof(post->text)))
         return FLEET_BOARD_ERR_TEXT;
     if (!fb_text_ok(post->text, post->text_len, true))
+        return FLEET_BOARD_ERR_TEXT;
+    /* A bundle is nothing without the post it belongs to, and every node
+     * must agree on that, so the rule lives here and not in one RPC. */
+    static const uint8_t no_ref[FLEET_BOARD_ID_BYTES] = {0};
+    if (post->kind == FLEET_BOARD_KIND_BUNDLE &&
+        memcmp(post->ref, no_ref, sizeof(no_ref)) == 0)
+        return FLEET_BOARD_ERR_TEXT;
+    size_t raw = 0;
+    if (post->kind == FLEET_BOARD_KIND_BUNDLE &&
+        !fleet_board_bundle_decode(post->text, post->text_len, NULL, 0, &raw))
         return FLEET_BOARD_ERR_TEXT;
     return FLEET_BOARD_OK;
 }

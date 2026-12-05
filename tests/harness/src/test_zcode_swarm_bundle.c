@@ -267,7 +267,7 @@ static int bundle_case_delayed_provider(void)
     free(orig); bundle_pair_close(&p); return failures;
 }
 
-static unsigned g_bundle_poll_calls;
+static unsigned g_bundle_poll_calls, g_bundle_board_calls;
 static bool g_bundle_poll_valid;
 static struct bundle_pair *g_bundle_poll_pair;
 
@@ -288,8 +288,22 @@ static bool bundle_poll_request_valid(const char *method, const struct json_valu
         continuation && continuation->type == JSON_BOOL && json_get_bool(continuation);
 }
 
+static bool bundle_poll_board_probe(const char *params)
+{
+    struct json_value v = {0};
+    bool ok = json_read(&v, params, strlen(params)) && v.type == JSON_ARR && json_size(&v) == 1;
+    const char *op = ok ? json_get_str(json_get(json_at(&v, 0), "op")) : NULL;
+    ok = ok && g_bundle_poll_calls == 0 && g_bundle_board_calls++ == 0 && op && !strcmp(op, "bundle_find");
+    json_free(&v);
+    return ok;
+}
+
 static char *bundle_poll_rpc(const char *method, const char *params)
 {
+    if (!strcmp(method, "fleet_board")) {
+        g_bundle_poll_valid = g_bundle_poll_valid && bundle_poll_board_probe(params);
+        return NULL;
+    }
     struct json_value v = {0};
     bool parsed = json_read(&v, params, strlen(params));
     g_bundle_poll_valid = g_bundle_poll_valid && parsed && bundle_poll_request_valid(method, &v);
@@ -327,7 +341,7 @@ static int bundle_case_command_poll(void)
     json_push_kv_str(&input, "root", root); json_push_kv_str(&input, "sha256", sha);
     json_push_kv_int(&input, "size", offered.size); json_push_kv_str(&input, "out", path);
     struct zcl_command_request request = {.input = &input}; struct zcl_command_reply reply;
-    g_bundle_poll_calls = 0; g_bundle_poll_valid = true; g_bundle_poll_pair = &p;
+    g_bundle_poll_calls = 0; g_bundle_board_calls = 0; g_bundle_poll_valid = true; g_bundle_poll_pair = &p;
     zcl_command_reply_init(&reply, "zcl.fleet_bundle_fetch.v1");
     node_rpc_client_set_test_hook(bundle_poll_rpc);
     zcl_native_handle_fleet_bundle_fetch(&request, &reply);

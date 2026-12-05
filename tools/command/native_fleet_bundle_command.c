@@ -33,6 +33,7 @@
 #include "platform/socket_compat.h" /* supplies inet_pton via arpa/inet.h (POSIX) / ws2tcpip.h (Win32) */
 #include "platform/time_compat.h"
 #include "rpc/protocol.h"
+#include "session/fleet_board_proto.h"
 #include "util/log_macros.h"
 #include "platform/path_compat.h"
 #include "vcs/bundle_carry.h"
@@ -849,6 +850,96 @@ static void fbc_fetch_poll(struct fbc_fetch_in *in,
     json_free(&fwd);
 }
 
+/* Ask the local node's board for a held bundle post with this sha256 and
+ * size. A miss, an old node and no node at all are the same answer here, so
+ * the refusal goes to a scratch reply and the caller's reply stays clean. */
+static bool fbc_board_inline_ask(const struct fbc_fetch_in *in,
+                                 struct json_value *body)
+{
+    struct json_value q;
+    json_init(&q); json_set_object(&q);
+    char hex[65];
+    zcl_hex_encode(in->args.sha256, 32, hex);
+    struct zcl_command_reply scratch;
+    zcl_command_reply_init(&scratch, "zcl.fleet_bundle_fetch.v1");
+    bool ok = json_push_kv_str(&q, "op", "bundle_find") &&
+              json_push_kv_str(&q, "sha256", hex) &&
+              json_push_kv_int(&q, "size", (int64_t)in->args.size) &&
+              zcl_native_fleet_board_call(&q, body, &scratch);
+    zcl_command_reply_free(&scratch);
+    json_free(&q);
+    return ok;
+}
+
+/* Check the decoded bytes and write `out`. True when the reply is final. */
+static bool fbc_board_inline_write(const struct fbc_fetch_in *in,
+                                   const uint8_t *bytes, size_t len,
+                                   const char *id,
+                                   struct zcl_command_reply *reply)
+{
+    struct zcl_fleet_bundle_outcome o;
+    if (zcl_fleet_bundle_write_inline(&in->args, bytes, len, &o) ==
+        ZCL_FLEET_BUNDLE_DONE) {
+        fbc_render_step(reply, &in->args, &o);
+        (void)json_push_kv_str(&reply->data, "source", "board_post");
+        (void)json_push_kv_str(&reply->data, "post_id", id);
+        return true;
+    }
+    if (!strcmp(o.code, "SIZE_MISMATCH") || !strcmp(o.code, "SHA256_MISMATCH"))
+        return false;
+    fbc_fail_outcome(reply, &o, FBC_FETCH_CMD);
+    return true;
+}
+
+/* A bundle of at most FLEET_BOARD_BUNDLE_RAW_MAX bytes may be held on this
+ * node's board inside a signed bundle post. Ask the node for one with this
+ * sha256 and size; on a hit, check both again here and write `out`. True
+ * means the reply is final (written, or a write refusal). False means no
+ * usable inline copy: an old node, a miss or a mismatch all fall through to
+ * the swarm fetch, which makes its own checks. */
+static bool fbc_board_inline(const struct fbc_fetch_in *in,
+                             struct zcl_command_reply *reply)
+{
+    if (in->args.size > (uint64_t)FLEET_BOARD_BUNDLE_RAW_MAX)
+        return false;
+    uint8_t *bytes =
+        zcl_reply_alloc(reply, FLEET_BOARD_BUNDLE_RAW_MAX, "bundle-inline");
+    struct json_value body;
+    json_init(&body);
+    size_t len = 0;
+    const char *text = NULL, *id = NULL;
+    bool hit = bytes && fbc_board_inline_ask(in, &body) &&
+               body.type == JSON_OBJ && json_get_bool_or(&body, "ok", false) &&
+               (text = fbc_str(&body, "text")) != NULL &&
+               (id = fbc_str(&body, "id")) != NULL &&
+               fleet_board_bundle_decode(text, strlen(text), bytes,
+                                         FLEET_BOARD_BUNDLE_RAW_MAX, &len);
+    bool final = hit && fbc_board_inline_write(in, bytes, len, id, reply);
+    json_free(&body);
+    return final;
+}
+
+static void fbc_fetch_remote(struct fbc_fetch_in *in,
+                             struct zcl_command_reply *reply,
+                             bool continuation)
+{
+    if (!platform_private_path_absent(in->args.out_path)) {
+        fbc_fail(reply, "OUT_EXISTS",
+                 "out already exists (or cannot be checked); pick a path that does not exist",
+                 false, false, FBC_FETCH_CMD);
+        return;
+    }
+    if (in->peer && fbc_check_local(in, reply) != FBC_LOCAL_MISS)
+        return;
+    if (!continuation && !in->endpoint && fbc_board_inline(in, reply))
+        return;
+    if (in->peer) {
+        const char *route = in->peer_is_noise ? in->endpoint : in->peer;
+        if (route && !fbc_add_peer(route, reply)) return;
+    }
+    fbc_fetch_poll(in, reply);
+}
+
 static void fbc_fetch(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply, bool continuation, bool local_only)
@@ -869,19 +960,7 @@ static void fbc_fetch(
         fbc_fail(reply, "HOSTING_DISABLED", "package hosting is disabled on this node", false, false, FBC_FETCH_CMD);
         return;
     }
-    if (!platform_private_path_absent(in.args.out_path)) {
-        fbc_fail(reply, "OUT_EXISTS",
-                 "out already exists (or cannot be checked); pick a path that does not exist",
-                 false, false, FBC_FETCH_CMD);
-        return;
-    }
-    if (in.peer) {
-        enum fbc_local_result local = fbc_check_local(&in, reply);
-        if (local != FBC_LOCAL_MISS) return;
-        const char *route = in.peer_is_noise ? in.endpoint : in.peer;
-        if (route && !fbc_add_peer(route, reply)) return;
-    }
-    fbc_fetch_poll(&in, reply);
+    fbc_fetch_remote(&in, reply, continuation);
 }
 
 void zcl_native_handle_fleet_bundle_fetch(

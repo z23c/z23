@@ -746,6 +746,10 @@ static void fleet_board_handle_post(struct msg_processor *mp,
     struct fleet_board_post post;
     enum fleet_board_result r =
         fleet_board_frame_decode_post(payload, payload_len, &post);
+    /* A kind this build does not know is a newer peer speaking, not a
+     * broken one: drop the post without scoring whoever relayed it. */
+    if (r == FLEET_BOARD_ERR_KIND)
+        return;
     if (r != FLEET_BOARD_OK) {
         fleet_board_offend(mp, node, r);
         return;

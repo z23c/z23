@@ -4862,8 +4862,8 @@ static bool api_schema_board_kind_values(const struct json_value *handler)
     if (!json_write(json_get(kind, "accepted_values"), accepted, sizeof(accepted)) ||
         !json_write(json_get(kind, "recognized_values"), recognized, sizeof(recognized))) return false;
     const char *wiki = json_get_str(json_get(json_get(kind, "specialized_routes"), "wiki"));
-    return !strcmp(accepted, "[\"problem\",\"need\",\"offer\",\"claim\",\"result\",\"note\",\"agents\"]") &&
-        !strcmp(recognized, "[\"problem\",\"need\",\"offer\",\"claim\",\"result\",\"note\",\"wiki\",\"agents\"]") &&
+    return !strcmp(accepted, "[\"problem\",\"need\",\"offer\",\"claim\",\"result\",\"note\",\"agents\",\"bundle\"]") &&
+        !strcmp(recognized, "[\"problem\",\"need\",\"offer\",\"claim\",\"result\",\"note\",\"wiki\",\"agents\",\"bundle\"]") &&
         wiki && !strcmp(wiki, "fleet.wiki.write");
 }
 

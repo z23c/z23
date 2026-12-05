@@ -18,7 +18,7 @@
 static const char *const k_ops[] = {
     "post",       "list",        "inbox",       "inbox_wait",
     "delivery",   "retry_result", "show",       "thread",
-    "fleet_page", "status",
+    "fleet_page", "status",      "bundle_find",
     "wiki_write", "wiki_read",   "wiki_list",   "wiki_find",
     "wiki_history",
     "app_host_status", "app_host_list", "app_host_stop",

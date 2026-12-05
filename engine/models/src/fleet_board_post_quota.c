@@ -37,6 +37,22 @@ bool fleet_board_key_count(struct node_db *ndb,
     return fleet_board_aggregate_checked(ndb, &q, out);
 }
 
+/* This key's stored bundle rows in one scope, expired or not. */
+static bool fleet_board_key_bundle_count(struct node_db *ndb,
+                                         const uint8_t host_pubkey[32],
+                                         uint16_t scope, int64_t *out)
+{
+    struct qb q;
+    qb_select(&q, QB_T_fleet_board_posts);
+    qb_select_count_star(&q);
+    qb_where_blob(&q, QB_C_fleet_board_posts_host_pubkey, QB_EQ, host_pubkey,
+                 32);
+    qb_where_int(&q, QB_C_fleet_board_posts_scope, QB_EQ, scope);
+    qb_where_int(&q, QB_C_fleet_board_posts_kind, QB_EQ,
+                 FLEET_BOARD_KIND_BUNDLE);
+    return fleet_board_aggregate_checked(ndb, &q, out);
+}
+
 /* Two independent per-key ceilings, a rolling-window rate and a resident
  * stored-row count, counted over the key's rows in the post's own scope.
  * For a PUBLIC post, which carries no role grant at all, this is the only
@@ -63,6 +79,22 @@ bool fleet_board_key_count(struct node_db *ndb,
  * decided here: it is decided under the board write lock by
  * fleet_board_wiki_room, because a key at its ceiling may still replace its
  * own superseded revisions. */
+enum board_quota fleet_board_bundle_quota(struct node_db *ndb,
+                                          const struct fleet_board_post *post)
+{
+    if (post->kind != FLEET_BOARD_KIND_BUNDLE)
+        return BOARD_QUOTA_OK;
+    int64_t bundles = 0;
+    if (!fleet_board_key_bundle_count(ndb, post->host_pubkey, post->scope,
+                                      &bundles)) {
+        LOG_WARN("fleet.board", "Cannot check how many bundle posts are "
+                 "stored for this author. Please try posting again shortly.");
+        return BOARD_QUOTA_ERROR;
+    }
+    return bundles >= FLEET_BOARD_BUNDLE_QUOTA_STORED_MAX ? BOARD_QUOTA_STORED
+                                                          : BOARD_QUOTA_OK;
+}
+
 enum board_quota fleet_board_key_quota(struct node_db *ndb,
                                         const struct fleet_board_post *post,
                                         int64_t now)
@@ -89,7 +121,7 @@ enum board_quota fleet_board_key_quota(struct node_db *ndb,
                  "for this author. Please try posting again shortly.");
         return BOARD_QUOTA_ERROR;
     }
-    return resident >= FLEET_BOARD_PUBLIC_QUOTA_STORED_MAX
-               ? BOARD_QUOTA_STORED
-               : BOARD_QUOTA_OK;
+    if (resident >= FLEET_BOARD_PUBLIC_QUOTA_STORED_MAX)
+        return BOARD_QUOTA_STORED;
+    return fleet_board_bundle_quota(ndb, post);
 }

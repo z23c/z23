@@ -3,6 +3,7 @@
 #include "boot_fleet_board_rpc_internal.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "crypto/sha256.h"
 #include "json/json.h"
 #include "models/fleet_board_post.h"
 #include <stdio.h>
@@ -407,4 +408,98 @@ void fb_op_list(struct node_db *ndb, const struct json_value *in,
     else if (!fb_list_render(result, &filter, rows, n, has_more, asked, limit, head))
         fb_error(result, "BOARD_ALLOC_FAILED", "the board page continuation could not be allocated");
     free(rows);
+}
+
+/* ── bundle_find: a held bundle post whose bytes hash to a named sha256 ──
+ *
+ * `fleet bundle fetch` asks this before it goes to the network. The newest
+ * FB_BUNDLE_SCAN_MAX live bundle posts are decoded; one whose raw size and
+ * SHA-256 both match is returned whole, and the caller checks the hash
+ * again before writing a byte. A miss is NOT_FOUND, never a claim that no
+ * peer holds it. Nothing here parses or runs the bytes. */
+enum { FB_BUNDLE_SCAN_MAX = 64 };
+
+static bool fb_bundle_row_matches(const struct db_fleet_board_post *row,
+                                  uint8_t *raw, const uint8_t want[32],
+                                  int64_t size)
+{
+    size_t len = 0;
+    if (!fleet_board_bundle_decode(row->post.text, row->post.text_len, raw,
+                                   FLEET_BOARD_BUNDLE_RAW_MAX, &len) ||
+        (int64_t)len != size)
+        return false;
+    uint8_t digest[32];
+    struct sha256_ctx ctx;
+    sha256_init(&ctx);
+    sha256_write(&ctx, raw, len);
+    sha256_finalize(&ctx, digest);
+    return memcmp(digest, want, 32) == 0;
+}
+
+bool fb_bundle_ref_ok(const struct fleet_board_post *post,
+                      struct json_value *result)
+{
+    static const uint8_t no_ref[FLEET_BOARD_ID_BYTES] = {0};
+    if (post->kind != FLEET_BOARD_KIND_BUNDLE ||
+        memcmp(post->ref, no_ref, sizeof(no_ref)) != 0)
+        return true;
+    fb_error(result, "BUNDLE_NEEDS_REF",
+             "a bundle post must name the post it belongs to: pass ref");
+    return false;
+}
+
+static bool fb_bundle_query(const struct json_value *in, uint8_t want[32],
+                            int64_t *size)
+{
+    const char *hex = fb_str(in, "sha256", NULL);
+    *size = fb_int(in, "size", 0);
+    return hex && strlen(hex) == 64 && zcl_hex_decode(hex, want, 32) &&
+           *size >= 1 && *size <= FLEET_BOARD_BUNDLE_RAW_MAX;
+}
+
+void fb_op_bundle_find(struct node_db *ndb, const struct json_value *in,
+                       struct json_value *result, int64_t now)
+{
+    uint8_t want[32];
+    int64_t size = 0;
+    if (!fb_bundle_query(in, want, &size)) {
+        fb_error(result, "BAD_BUNDLE_QUERY",
+                 "sha256 must be 64 hex characters and size 1..12288 bytes");
+        return;
+    }
+    struct db_fleet_board_post *rows =
+        zcl_calloc(FB_BUNDLE_SCAN_MAX, sizeof(*rows), "fleet_board.rpc.bundle");
+    uint8_t *raw = zcl_malloc(FLEET_BOARD_BUNDLE_RAW_MAX, "fleet_board.rpc.bundle");
+    if (!rows || !raw) {
+        free(rows);
+        free(raw);
+        fb_error(result, "BOARD_ALLOC_FAILED",
+                 "The bundle lookup could not be prepared. Try again.");
+        return;
+    }
+    struct fleet_board_filter filter;
+    memset(&filter, 0, sizeof(filter));
+    filter.kind = FLEET_BOARD_KIND_BUNDLE;
+    bool complete = false;
+    int n = db_fleet_board_list_checked(ndb, &filter, now, rows,
+                                        FB_BUNDLE_SCAN_MAX, &complete);
+    int hit = -1;
+    for (int i = 0; i < n && hit < 0; i++)
+        if (fb_bundle_row_matches(&rows[i], raw, want, size))
+            hit = i;
+    if (hit < 0 && !complete)
+        fb_error(result, "BOARD_READ_FAILED",
+                 "the local board could not be read in full; this is not a miss");
+    else if (hit < 0)
+        fb_error(result, "NOT_FOUND",
+                 "no held bundle post has that sha256 and size");
+    else {
+        json_set_object(result);
+        if (!json_push_kv_bool(result, "ok", true) ||
+            !fb_render_post_fields(result, &rows[hit], true))
+            fb_error(result, "READ_PROJECTION_FAILED",
+                     "The bundle post could not be prepared. Try again.");
+    }
+    free(rows);
+    free(raw);
 }

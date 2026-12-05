@@ -188,7 +188,7 @@ see below). Every field is signed.
 | field | meaning |
 | --- | --- |
 | `id` | SHA3-256 of the canonical body — the post's identity is its bytes |
-| `kind` | `problem`, `need`, `offer`, `claim`, `result`, `note`, `wiki`, `agents` |
+| `kind` | `problem`, `need`, `offer`, `claim`, `result`, `note`, `wiki`, `agents`, `bundle` |
 | `created_at` | Unix seconds, signed. The `fleet_board` RPC stamps the node clock unless the caller passes `created_at` (at most 300 s ahead, never older than the post's `ttl`), so a retry of the same content signs the same id |
 | `ttl` | discussion lifetime, default 1 day (30 days for a public `need` in room `contrib`), capped at 30 days; wiki revisions remain durable history |
 | `ref` | the id of the post this one answers (empty when it answers nothing) |
@@ -632,6 +632,31 @@ share, not over scp and ssh. Nothing here needs ssh between machines.
 The carrier is an unsigned content.v2 package with one file named `bundle`; it
 proves bytes only, so the sha256 in the signed post is what binds it to the
 sender's intent.
+
+### Carry a small bundle inside a post
+
+A bundle of at most 12288 bytes can ride the board itself, so the handoff
+survives the sender going offline. A `kind=bundle` post carries the file as
+canonical base64 (the standard alphabet, no line breaks, exact padding) in its
+text, up to the 16384 bytes a wiki page may carry, and must name the post it
+belongs to as `ref`:
+
+```sh
+z23 fleet board post bundle "$(base64 -w0 <abs path>)" --room=contrib \
+    --ref=<id of the need post> --ttl=2592000
+```
+
+A node checks only that the text is canonical base64; it never parses or runs
+the bytes. One key may hold four bundle posts per scope (64 KiB of bundle
+text), on top of the ordinary per-key quota, and a bundle post expires with
+its `ttl` like any discussion post. A node that predates the kind refuses it
+as an unknown kind, so keep the `root`, `sha256` and `size` in the need post.
+
+`z23 fleet bundle fetch` looks for a held bundle post first: when one decodes
+to the named `--size` and `--sha256` it writes `--out` from that copy and
+reports `source` `board_post` and the `post_id`; otherwise it fetches by
+`--root` as above. The sha256 check and the exclusive mode-0600 create are the
+same on both paths. The node scans its 64 newest live bundle posts.
 
 ### Triggers posting to the board
 

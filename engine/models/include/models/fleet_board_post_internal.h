@@ -59,6 +59,13 @@ enum board_quota fleet_board_key_quota(struct node_db *ndb,
                                        const struct fleet_board_post *post,
                                        int64_t now);
 
+/* The bundle leg alone: a key holds at most FLEET_BOARD_BUNDLE_QUOTA_STORED_MAX
+ * bundle posts in a scope. Asked once before the board write lock and again
+ * under it, so two writers cannot both take the last slot. OK for any other
+ * kind. */
+enum board_quota fleet_board_bundle_quota(struct node_db *ndb,
+                                          const struct fleet_board_post *post);
+
 /* One capped count of a key's rows in one scope, wiki rows only or every
  * other kind; `since < 0` drops the time floor. A query error returns false
  * rather than an empty count. Caller holds the board write lock. */

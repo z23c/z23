@@ -47,6 +47,9 @@ enum {
     FLEET_BOARD_TEXT_MAX = 2048,
     FLEET_BOARD_INBOX_ROWS_MAX = 64,
     FLEET_BOARD_WIKI_TEXT_MAX = 16384,
+    /* A bundle post shares the wiki text ceiling; base64 of that many text
+     * bytes is three raw bytes for every four. */
+    FLEET_BOARD_BUNDLE_RAW_MAX = 12288,
 
     /* Ceiling for one canonical body; the wiki text dominates it. */
     FLEET_BOARD_BODY_MAX = 17408,
@@ -82,7 +85,13 @@ enum fleet_board_kind {
      * `note`; it is its own kind only so a reader can filter for it without
      * parsing every post's text. */
     FLEET_BOARD_KIND_AGENTS = 8,
-    FLEET_BOARD_KIND__COUNT = 9,
+    /* One small git bundle carried inside the post, so a volunteer handoff
+     * outlives its author going offline. The text is canonical base64 of the
+     * bundle bytes (FLEET_BOARD_BUNDLE_RAW_MAX at most) and nothing parses or
+     * runs them: they stay inert until a maintainer fetches, checks the
+     * sha256 and builds under local policy. */
+    FLEET_BOARD_KIND_BUNDLE = 9,
+    FLEET_BOARD_KIND__COUNT = 10,
 };
 
 /* Who may read a post, signed into the post itself. LEGACY_PUBLIC is the
@@ -207,6 +216,15 @@ const char *fleet_board_room_name(const struct fleet_board_post *post);
  * maintainer gets to it, so it gets FLEET_BOARD_TTL_MAX; every other post
  * gets FLEET_BOARD_TTL_DEFAULT. Reads kind, scope and room only. */
 uint32_t fleet_board_default_ttl(const struct fleet_board_post *post);
+
+/* Decode a bundle post's text (`len` bytes, no terminator needed) into `out`;
+ * FLEET_BOARD_BUNDLE_RAW_MAX bytes always suffice. True only for canonical
+ * base64 of at most FLEET_BOARD_WIKI_TEXT_MAX characters: the standard
+ * alphabet, no line breaks, exact padding and zero trailing bits, so one
+ * byte string has exactly one text. `out` NULL checks and reports the
+ * length without writing. */
+bool fleet_board_bundle_decode(const char *text, size_t len, uint8_t *out,
+                               size_t out_capacity, size_t *out_len);
 
 /* The largest signed text this kind may carry. */
 uint32_t fleet_board_text_max(uint8_t kind);

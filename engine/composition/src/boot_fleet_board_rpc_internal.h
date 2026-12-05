@@ -15,6 +15,12 @@ void fb_test_retry_result_at(struct node_db *ndb, const struct json_value *in,
 void fb_op_retry_result(struct node_db *ndb, const struct json_value *in,
                         struct json_value *result, int64_t now);
 void fb_error(struct json_value *result, const char *code, const char *message);
+/* A bundle post must name the post it belongs to; false sets the refusal. */
+struct fleet_board_post;
+bool fb_bundle_ref_ok(const struct fleet_board_post *post,
+                      struct json_value *result);
+void fb_op_bundle_find(struct node_db *ndb, const struct json_value *in,
+                       struct json_value *result, int64_t now);
 void fb_op_show(struct node_db *ndb, const struct json_value *in,
                 struct json_value *result);
 void fb_unknown_op(struct json_value *result, const char *op);

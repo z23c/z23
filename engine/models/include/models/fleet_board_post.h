@@ -62,6 +62,12 @@ enum {
     FLEET_BOARD_PUBLIC_QUOTA_WINDOW_SECONDS = 600,   /* 10 minutes */
     FLEET_BOARD_PUBLIC_QUOTA_WINDOW_MAX = 60,        /* posts / key / window */
     FLEET_BOARD_PUBLIC_QUOTA_STORED_MAX = 1000,      /* stored posts / key */
+    /* BUNDLE budget: a bundle post carries up to FLEET_BOARD_WIKI_TEXT_MAX
+     * text bytes where an ordinary post carries FLEET_BOARD_TEXT_MAX, so on
+     * top of the two ceilings above a key may hold this many bundle rows in
+     * one scope: 4 x 16384 = 64 KiB of bundle text per key. Counted like the
+     * stored leg above, expired rows included until reclaim hands them back. */
+    FLEET_BOARD_BUNDLE_QUOTA_STORED_MAX = 4,         /* stored bundles / key */
 
     /* WIKI budget: wiki revisions are counted against their own per-key
      * ceilings and ordinary posts against the two above, which count every

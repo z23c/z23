@@ -289,6 +289,7 @@ static size_t input_special_budget(
      * existing bounded fields, with slack for the credential and syntax.
      * Other leaves retain their existing input bounds. */
     if (spec && spec->path && (!strcmp(spec->path, "fleet.steer.wiki-write") ||
+                              !strcmp(spec->path, "fleet.board.post") ||
                               !strcmp(spec->path, "fleet.wiki.write")))
         return 6u * (FLEET_BOARD_WIKI_TEXT_MAX + FLEET_BOARD_TITLE_MAX +
             FLEET_BOARD_SLUG_MAX + FLEET_BOARD_AGENT_MAX + FLEET_BOARD_RECEIPT_MAX) + 1024u;

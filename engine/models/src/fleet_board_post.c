@@ -663,6 +663,8 @@ static enum fleet_board_result board_append_locked(
 {
     bool evict = false;
     uint8_t victim[32];
+    if (fleet_board_bundle_quota(ndb, post) != BOARD_QUOTA_OK) /* again, locked */
+        return FLEET_BOARD_ERR_QUOTA;
     enum fleet_board_result r = fleet_board_wiki_room(ndb, post, now, &evict, victim);
     if (r != FLEET_BOARD_OK)
         return r;

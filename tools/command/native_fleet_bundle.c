@@ -255,6 +255,35 @@ static enum zcl_fleet_bundle_status zfb_finish(
     return ZCL_FLEET_BUNDLE_DONE;
 }
 
+enum zcl_fleet_bundle_status zcl_fleet_bundle_write_inline(
+    const struct zcl_fleet_bundle_fetch_args *args, const uint8_t *bytes,
+    size_t len, struct zcl_fleet_bundle_outcome *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!args || !bytes || !platform_path_is_absolute(args->out_path))
+        return zfb_refuse(out, "BAD_OUT", "out must be an absolute path",
+                          false, false);
+    if ((uint64_t)len != args->size)
+        return zfb_refuse(out, "SIZE_MISMATCH",
+                          "the bundle size differs from the size named",
+                          false, false);
+    uint8_t digest[32];
+    zfb_sha256(bytes, len, digest);
+    if (memcmp(digest, args->sha256, 32) != 0)
+        return zfb_refuse(out, "SHA256_MISMATCH",
+                          "the bundle sha256 differs from the one named; "
+                          "nothing was written", false, false);
+    enum zcl_fleet_bundle_status st =
+        zfb_write_out(args->out_path, bytes, len, out);
+    if (st != ZCL_FLEET_BUNDLE_DONE)
+        return st;
+    memcpy(out->root, args->root, 32);
+    memcpy(out->sha256, digest, 32);
+    out->size = len;
+    out->status = ZCL_FLEET_BUNDLE_DONE;
+    return ZCL_FLEET_BUNDLE_DONE;
+}
+
 static bool zfb_store_complete(struct vcs_package_store *store,
                                const uint8_t root[32])
 {

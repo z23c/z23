@@ -244,6 +244,11 @@ these separate steps:
    reply.
 4. Include the required licensing confirmation below in the handoff text, a
    commit trailer, or both.
+5. If the bundle is 12288 bytes or less, also carry it on the board so the
+   handoff does not depend on your node staying up:
+   `build/bin/z23 fleet board post bundle "$(base64 -w0 <absolute path>)"
+   --room=contrib --ref=<id of your need post> --ttl=2592000`. Details:
+   [`docs/agent/FLEET_BOARD.md`](../docs/agent/FLEET_BOARD.md#carry-a-small-bundle-inside-a-post).
 
 For this public handoff, maintainers fetch the bundle with `z23 fleet bundle fetch`, which checks the
 sha256 and never executes the bytes. They review it, run their own gates, and

@@ -78,6 +78,14 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_fetch_step(
     const struct zcl_fleet_bundle_fetch_args *args,
     struct zcl_fleet_bundle_outcome *out);
 
+/* Write bytes that arrived inside a board bundle post, not from the swarm.
+ * The same size and sha256 checks as a fetched bundle, and the same
+ * exclusive mode-0600 create; a mismatch writes nothing. The root is the
+ * one the caller named: an inline copy is identified by its sha256. */
+enum zcl_fleet_bundle_status zcl_fleet_bundle_write_inline(
+    const struct zcl_fleet_bundle_fetch_args *args, const uint8_t *bytes,
+    size_t len, struct zcl_fleet_bundle_outcome *out);
+
 /* A v3 onion endpoint only: 56 base32 characters + ".onion" with an
  * optional ":port". An IP literal or a clearnet name is false. */
 bool zcl_fleet_bundle_peer_is_onion(const char *peer);

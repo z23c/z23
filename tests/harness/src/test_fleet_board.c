@@ -44,6 +44,7 @@
 #include "models/query_builder.h"
 #include "command/native_command.h"
 #include "command/native_fleet.h"
+#include "command/native_fleet_bundle.h"
 #include "controllers/rpc_client.h"
 #include "session/fleet_board_proto.h"
 #include "session/fleet_wiki_entry.h"
@@ -565,6 +566,228 @@ static int test_fleet_board_default_ttl(void)
                   (uint32_t)FLEET_BOARD_TTL_DEFAULT);
         ASSERT_EQ(fleet_board_default_ttl(NULL),
                   (uint32_t)FLEET_BOARD_TTL_DEFAULT);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* "hello" as a bundle post: its canonical text and its SHA-256. */
+#define FB_BUNDLE_HELLO_TEXT "aGVsbG8="
+#define FB_BUNDLE_HELLO_SHA256 \
+    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+static void fb_test_bundle(struct fleet_board_post *post, const char *text,
+                           uint64_t created_at)
+{
+    fb_test_compose(post, FLEET_BOARD_KIND_BUNDLE, "volunteer", text,
+                    created_at, 3600);
+    fb_test_scope(post, FLEET_BOARD_SCOPE_PUBLIC, "contrib");
+    post->ref[0] = 1;
+}
+
+static int test_fleet_board_bundle_kind(void)
+{
+    int failures = 0;
+    TEST("fleet board: a bundle post is canonical base64 and decodes to its bytes") {
+        struct fleet_board_post post;
+        fb_test_bundle(&post, FB_BUNDLE_HELLO_TEXT, 100);
+        ASSERT_EQ(fleet_board_post_validate(&post), FLEET_BOARD_OK);
+        ASSERT_STR_EQ(fleet_board_kind_name(FLEET_BOARD_KIND_BUNDLE), "bundle");
+        ASSERT_EQ(fleet_board_text_max(FLEET_BOARD_KIND_BUNDLE),
+                  (uint32_t)FLEET_BOARD_WIKI_TEXT_MAX);
+        uint8_t raw[16];
+        size_t n = 0;
+        ASSERT(fleet_board_bundle_decode(post.text, post.text_len, raw,
+                                         sizeof(raw), &n));
+        ASSERT_EQ(n, (size_t)5);
+        ASSERT(memcmp(raw, "hello", 5) == 0);
+        /* A length query writes nothing; a short buffer is refused. */
+        n = 0;
+        ASSERT(fleet_board_bundle_decode(post.text, post.text_len, NULL, 0, &n));
+        ASSERT_EQ(n, (size_t)5);
+        ASSERT(!fleet_board_bundle_decode(post.text, post.text_len, raw, 4, &n));
+        /* Every node refuses a bundle that names no post, not one RPC. */
+        memset(post.ref, 0, sizeof(post.ref));
+        ASSERT_EQ(fleet_board_post_validate(&post), FLEET_BOARD_ERR_TEXT);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_board_bundle_noncanonical(void)
+{
+    int failures = 0;
+    TEST("fleet board: a bundle post with non-canonical text is refused") {
+        /* Trailing bits set, a line break, a missing pad, a pad inside, a
+         * space, a leading pad, a byte outside the alphabet. */
+        static const char *const bad[] = {
+            "aGVsbG9=", "aGVs\nbG8=", "aGVsbG8", "aGVsbG8=====", "aGVs bG8",
+            "=GVsbG8=", "aGV$bG8=",
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            struct fleet_board_post post;
+            fb_test_bundle(&post, bad[i], 100);
+            ASSERT_EQ(fleet_board_post_validate(&post), FLEET_BOARD_ERR_TEXT);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_board_bundle_quota(void)
+{
+    int failures = 0;
+    TEST("fleet board: one key holds at most four bundle posts in a scope") {
+        struct node_db db;
+        memset(&db, 0, sizeof(db));
+        ASSERT(node_db_open(&db, ":memory:"));
+        uint8_t seed[32], pk[32], seed2[32], pk2[32];
+        fb_test_identity(6, seed, pk);
+        fb_test_identity(7, seed2, pk2);
+        const int64_t now = 200000;
+        static const char *const text[] = {"AAAA", "AAAB", "AAAC", "AAAD",
+                                           "AAAE"};
+        struct fleet_board_post post;
+        bool stored = false;
+        for (int i = 0; i < FLEET_BOARD_BUNDLE_QUOTA_STORED_MAX; i++) {
+            fb_test_bundle(&post, text[i], (uint64_t)now);
+            ASSERT_EQ(fleet_board_post_sign(&post, seed, pk), FLEET_BOARD_OK);
+            ASSERT_EQ(db_fleet_board_post_ingest(&db, &post, now, &stored),
+                      FLEET_BOARD_OK);
+            ASSERT(stored);
+        }
+        fb_test_bundle(&post, text[4], (uint64_t)now);
+        ASSERT_EQ(fleet_board_post_sign(&post, seed, pk), FLEET_BOARD_OK);
+        stored = true;
+        ASSERT_EQ(db_fleet_board_post_ingest(&db, &post, now, &stored),
+                  FLEET_BOARD_ERR_QUOTA);
+        ASSERT(!stored);
+        /* The legacy scope has no per-key quota, so it takes no bundle. */
+        fb_test_bundle(&post, text[4], (uint64_t)now);
+        post.scope = FLEET_BOARD_SCOPE_LEGACY_PUBLIC;
+        post.room[0] = 0;
+        ASSERT_EQ(fleet_board_post_validate(&post), FLEET_BOARD_ERR_SCOPE);
+        ASSERT_EQ(fleet_board_post_sign(&post, seed, pk), FLEET_BOARD_ERR_SCOPE);
+        fb_test_bundle(&post, text[4], (uint64_t)now);
+        /* The cap is per key and per kind: another key's bundle and this
+         * key's ordinary post are both still admitted. */
+        ASSERT_EQ(fleet_board_post_sign(&post, seed2, pk2), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&db, &post, now, &stored),
+                  FLEET_BOARD_OK);
+        fb_test_compose(&post, FLEET_BOARD_KIND_NOTE, "volunteer", "a note",
+                        (uint64_t)now, 3600);
+        fb_test_scope(&post, FLEET_BOARD_SCOPE_PUBLIC, "contrib");
+        ASSERT_EQ(fleet_board_post_sign(&post, seed, pk), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&db, &post, now, &stored),
+                  FLEET_BOARD_OK);
+        node_db_close(&db);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool fb_test_bundle_find(struct node_db *db, const char *sha256,
+                                int64_t size, int64_t now,
+                                struct json_value *result)
+{
+    struct json_value in;
+    json_init(&in);
+    json_set_object(&in);
+    json_free(result);
+    json_init(result);
+    bool ok = json_push_kv_str(&in, "sha256", sha256) &&
+              json_push_kv_int(&in, "size", size);
+    if (ok)
+        fb_op_bundle_find(db, &in, result, now);
+    json_free(&in);
+    return ok && json_get_bool(json_get(result, "ok"));
+}
+
+static int test_fleet_board_bundle_find(void)
+{
+    int failures = 0;
+    TEST("fleet board: bundle_find returns the held post whose bytes match") {
+        struct node_db db;
+        memset(&db, 0, sizeof(db));
+        ASSERT(node_db_open(&db, ":memory:"));
+        uint8_t seed[32], pk[32];
+        fb_test_identity(8, seed, pk);
+        const int64_t now = 200000;
+        struct fleet_board_post other, hello;
+        fb_test_bundle(&other, "AAAA", (uint64_t)now);
+        ASSERT_EQ(fleet_board_post_sign(&other, seed, pk), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&db, &other, now, NULL),
+                  FLEET_BOARD_OK);
+        fb_test_bundle(&hello, FB_BUNDLE_HELLO_TEXT, (uint64_t)now);
+        ASSERT_EQ(fleet_board_post_sign(&hello, seed, pk), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&db, &hello, now, NULL),
+                  FLEET_BOARD_OK);
+
+        struct json_value result;
+        json_init(&result);
+        char id[65];
+        fleet_board_id_to_hex(hello.id, id);
+        ASSERT(fb_test_bundle_find(&db, FB_BUNDLE_HELLO_SHA256, 5, now, &result));
+        ASSERT_STR_EQ(json_get_str(json_get(&result, "text")),
+                      FB_BUNDLE_HELLO_TEXT);
+        ASSERT_STR_EQ(json_get_str(json_get(&result, "id")), id);
+        ASSERT_STR_EQ(json_get_str(json_get(&result, "kind")), "bundle");
+        /* Right hash with the wrong size, a hash nothing holds, and a
+         * malformed query are each a refusal, never another post. */
+        ASSERT(!fb_test_bundle_find(&db, FB_BUNDLE_HELLO_SHA256, 4, now, &result));
+        ASSERT(!fb_test_bundle_find(&db,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            5, now, &result));
+        ASSERT(!fb_test_bundle_find(&db, FB_BUNDLE_HELLO_SHA256, 0, now, &result));
+        ASSERT(!fb_test_bundle_find(&db, "2cf2", 5, now, &result));
+        json_free(&result);
+        node_db_close(&db);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_bundle_write_inline(void)
+{
+    int failures = 0;
+    TEST("fleet bundle: an inline copy is written only when size and sha256 match") {
+        char dir[256], path[320], path2[320];
+        test_make_tmpdir(dir, sizeof(dir), "fleetboard", "inline");
+        (void)snprintf(path, sizeof(path), "%s/hello.bundle", dir);
+        (void)snprintf(path2, sizeof(path2), "%s/other.bundle", dir);
+        struct zcl_fleet_bundle_fetch_args args;
+        memset(&args, 0, sizeof(args));
+        ASSERT(zcl_hex_decode(FB_BUNDLE_HELLO_SHA256, args.sha256, 32));
+        args.size = 5;
+        args.out_path = path2;
+        struct zcl_fleet_bundle_outcome out;
+        ASSERT_EQ(zcl_fleet_bundle_write_inline(
+                      &args, (const uint8_t *)"hellO", 5, &out),
+                  ZCL_FLEET_BUNDLE_REFUSED);
+        ASSERT_STR_EQ(out.code, "SHA256_MISMATCH");
+        ASSERT_EQ(zcl_fleet_bundle_write_inline(
+                      &args, (const uint8_t *)"hell", 4, &out),
+                  ZCL_FLEET_BUNDLE_REFUSED);
+        ASSERT_STR_EQ(out.code, "SIZE_MISMATCH");
+        ASSERT(access(path2, F_OK) != 0);
+
+        args.out_path = path;
+        ASSERT_EQ(zcl_fleet_bundle_write_inline(
+                      &args, (const uint8_t *)"hello", 5, &out),
+                  ZCL_FLEET_BUNDLE_DONE);
+        ASSERT_EQ(out.size, (uint64_t)5);
+        char got[8] = {0};
+        FILE *f = fopen(path, "rb");
+        ASSERT(f != NULL);
+        size_t n = fread(got, 1, sizeof(got), f);
+        fclose(f);
+        ASSERT_EQ(n, (size_t)5);
+        ASSERT(memcmp(got, "hello", 5) == 0);
+        /* Never replaces a file that is already there. */
+        ASSERT_EQ(zcl_fleet_bundle_write_inline(
+                      &args, (const uint8_t *)"hello", 5, &out),
+                  ZCL_FLEET_BUNDLE_REFUSED);
+        ASSERT_STR_EQ(out.code, "OUT_EXISTS");
         PASS();
     } _test_next:;
     return failures;
@@ -20886,6 +21109,11 @@ int test_fleet_board(void)
     failures += test_fleet_board_chain_interrupted();
     failures += test_fleet_board_agents_kind();
     failures += test_fleet_board_default_ttl();
+    failures += test_fleet_board_bundle_kind();
+    failures += test_fleet_board_bundle_noncanonical();
+    failures += test_fleet_board_bundle_quota();
+    failures += test_fleet_board_bundle_find();
+    failures += test_fleet_bundle_write_inline();
     failures += test_fleet_board_kind_ceiling_refuses_unknown();
     failures += test_fleet_board_transaction_busy();
     failures += test_fleet_board_busy_append_names_contention();

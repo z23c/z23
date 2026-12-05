@@ -1031,7 +1031,7 @@ void zcl_native_handle_fleet_board_post(
         fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                 "MISSING_ARGS", "normalize", false,
                 "usage: fleet board post <kind> <text> — kind is one of "
-                "problem, need, offer, claim, result, note", "kind,text");
+                "problem, need, offer, claim, result, note, bundle", "kind,text");
         return;
     }
     const struct json_value *scope = json_get(in, "scope");

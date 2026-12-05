@@ -274,7 +274,7 @@ static bool fb_compose(const struct json_value *in, struct json_value *result,
     if (!fleet_board_kind_from_name(kind_name, &post->kind)) {
         fb_error(result, "BAD_KIND",
                  "kind must be one of problem, need, offer, claim, result, "
-                 "note, wiki, agents");
+                 "note, wiki, agents, bundle");
         return false;
     }
     const char *text = fb_str(in, "text", NULL);
@@ -303,7 +303,8 @@ static bool fb_compose(const struct json_value *in, struct json_value *result,
         fb_error(result, "BAD_REF", "ref must be a 64-character post id");
         return false;
     }
-    if (!fb_compose_kind_fields(in, result, post))
+    if (!fb_bundle_ref_ok(post, result) ||
+        !fb_compose_kind_fields(in, result, post))
         return false;
     if (!fb_compose_time(in, result, now, post))
         return false;
@@ -1439,6 +1440,8 @@ static void fb_dispatch_node(
         fb_op_list(ndb, in, result, now);
     else if (strcmp(op, "show") == 0)
         fb_op_show(ndb, in, result);
+    else if (strcmp(op, "bundle_find") == 0)
+        fb_op_bundle_find(ndb, in, result, now);
     else if (strcmp(op, "fleet_page") == 0)
         fb_op_fleet_page(ndb, in, result, now);
     else if (strcmp(op, "status") == 0)
