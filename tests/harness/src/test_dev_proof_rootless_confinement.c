@@ -1,5 +1,8 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: Verify the rootless proof child's kernel-enforced access. */
+#if defined(__linux__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 600
+#endif
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -18,7 +21,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <poll.h>
 #include <sys/prctl.h>
+#include <termios.h>
 #endif
 
 enum proof_root {
@@ -156,6 +161,48 @@ static int enforcement_child(const struct proof_fixture *fx)
     if (exec_probe(fx->file[CACHE]) != ENOEXEC) return 41;
     return denied(exec_probe(fx->file[SIGNER])) ? 0 : 42;
 }
+
+#if defined(__linux__)
+static bool pty_transfer(int from, int to)
+{
+    char byte = 0;
+    struct pollfd ready = { .fd = to, .events = POLLIN };
+    return write(from, "z", 1) == 1 && poll(&ready, 1, 1000) == 1 &&
+           (ready.revents & POLLIN) && read(to, &byte, 1) == 1 && byte == 'z';
+}
+
+static int pty_denials(const struct proof_fixture *fx)
+{
+    if (!denied_open("/dev/tty", O_RDONLY | O_NOCTTY)) return 78;
+    if (!denied_open("/dev/pts", O_RDONLY | O_DIRECTORY)) return 79;
+    if (!denied_open(P_tmpdir, O_RDONLY | O_DIRECTORY)) return 80;
+    if (!denied_open(fx->file[SIGNER], O_RDONLY)) return 81;
+    if (!denied_open("/etc/shadow", O_RDONLY)) return 82;
+    const char *home = getenv("HOME");
+    if (home && *home && !denied_open(home, O_RDONLY | O_DIRECTORY)) return 83;
+    return 0;
+}
+
+static int pty_child(const struct proof_fixture *fx)
+{
+    int rc = enter_policy(fx, true, false);
+    if (rc != 0) return rc;
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return 70;
+    if (grantpt(master) != 0) return 71;
+    if (unlockpt(master) != 0) return 72;
+    const char *name = ptsname(master);
+    if (!name || strncmp(name, "/dev/pts/", sizeof("/dev/pts/") - 1) != 0) return 73;
+    int slave = open(name, O_RDWR | O_NOCTTY);
+    if (slave < 0) return 74;
+    struct termios term;
+    if (tcgetattr(slave, &term) != 0) return 75;
+    cfmakeraw(&term);
+    if (tcsetattr(slave, TCSANOW, &term) != 0) return 76;
+    if (!pty_transfer(master, slave) || !pty_transfer(slave, master)) return 77;
+    return pty_denials(fx);
+}
+#endif
 
 static int open_fd_count(void)
 {
@@ -347,6 +394,10 @@ int test_dev_proof_rootless_confinement(void)
     int failures = check_backend();
     failures += check_child("same-UID proof child has only its scoped file access",
                             enforcement_child, 0);
+#if defined(__linux__)
+    failures += check_child("Landlock PTY round-trip preserves scoped access denials",
+                            pty_child, 0);
+#endif
     failures += check_child("allow_exec=false leaves reads and scratch writes usable",
                             noexec_child, 0);
     failures += check_child("invalid paths fail closed without leaking grants",
