@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE
 #include "dev_proof_budget.h"
+#include "dev_proof_rootless_confinement.h"
 #include "devloop.h"
 
 #include "base/safe_alloc.h"
@@ -554,15 +555,25 @@ static bool proof_step_prepare(struct zcl_dev_proof_step *step, const char *root
     return true;
 }
 
+static void proof_step_child_confine(const struct zcl_dev_proof_rootless_policy *policy)
+{
+    char why[256];
+    if (zcl_dev_proof_rootless_confine_child(policy, why, sizeof(why))) return;
+    (void)dprintf(STDERR_FILENO, "proof step: rootless confinement failed: %s\n", why);
+    _exit(126);
+}
+
 static void proof_step_child_exec(const char *root, const char *log_path,
                                    const char *const argv[],
-                                   int executable_fd)
+                                   int executable_fd,
+                                   const struct zcl_dev_proof_rootless_policy *policy)
 {
     if (setsid() < 0 || chdir(root) != 0) _exit(127);
     struct rlimit stack = {.rlim_cur = RLIM_INFINITY,
                            .rlim_max = RLIM_INFINITY};
     (void)setrlimit(RLIMIT_STACK, &stack);
-    int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int log_flags = policy ? O_EXCL : O_TRUNC;
+    int fd = open(log_path, O_WRONLY | O_CREAT | O_CLOEXEC | log_flags, 0600);
     if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
         dup2(fd, STDERR_FILENO) < 0)
         _exit(127);
@@ -585,6 +596,7 @@ static void proof_step_child_exec(const char *root, const char *log_path,
                       strerror(errno));
         _exit(127);
     }
+    if (policy) proof_step_child_confine(policy);
     if (executable_fd >= 0) {
         extern char **environ;
         platform_execve_fd(executable_fd, (char *const *)argv, environ);
@@ -598,7 +610,8 @@ static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
                                   const char *root, const char *log_path,
                                   const char *const argv[],
                                   const struct zcl_dev_proof_budget *budget,
-                                  int executable_fd)
+                                  int executable_fd,
+                                  const struct zcl_dev_proof_rootless_policy *policy)
 {
     if (!proof_step_prepare(step, root, log_path, argv, budget)) return false;
     if (executable_fd >= 0) {
@@ -639,7 +652,7 @@ static bool proof_step_start_impl(struct zcl_dev_proof_step *step,
         step->finished = true;
         return false;
     }
-    if (child == 0) proof_step_child_exec(root, log_path, argv, executable_fd);
+    if (child == 0) proof_step_child_exec(root, log_path, argv, executable_fd, policy);
     step->child = (int64_t)child;
     step->started = true;
     step->started_us = platform_time_monotonic_us();
@@ -652,7 +665,16 @@ bool zcl_dev_proof_step_start(struct zcl_dev_proof_step *step,
                               const char *const argv[],
                               const struct zcl_dev_proof_budget *budget)
 {
-    return proof_step_start_impl(step, root, log_path, argv, budget, -1);
+    return proof_step_start_impl(step, root, log_path, argv, budget, -1, NULL);
+}
+
+bool zcl_dev_proof_step_start_confined(
+    struct zcl_dev_proof_step *step, const char *root, const char *log_path,
+    const char *const argv[], const struct zcl_dev_proof_budget *budget,
+    const struct zcl_dev_proof_rootless_policy *policy)
+{
+    return policy && proof_step_start_impl(step, root, log_path, argv, budget,
+                                           -1, policy);
 }
 
 bool zcl_dev_proof_step_start_fd(struct zcl_dev_proof_step *step,
@@ -666,7 +688,7 @@ bool zcl_dev_proof_step_start_fd(struct zcl_dev_proof_step *step,
         return false;
     }
     return proof_step_start_impl(step, root, log_path, argv, budget,
-                                  executable_fd);
+                                  executable_fd, NULL);
 }
 
 static int proof_step_wait_owned(pid_t child, siginfo_t *info)

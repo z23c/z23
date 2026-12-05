@@ -6,6 +6,7 @@
 
 #include "test/test_core.h"
 
+#include "dev_proof_budget.h"
 #include "dev_proof_rootless_confinement.h"
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -21,7 +22,7 @@
 #endif
 
 enum proof_root {
-    SCRATCH, EXTRA, CACHE, SIGNER, MMR, ROOT_COUNT
+    SCRATCH, EXTRA, CACHE, SIGNER, MMR, LAND, ROOT_COUNT
 };
 
 struct proof_fixture {
@@ -46,7 +47,7 @@ static bool write_fixture_file(const char *path)
 static bool setup_fixture(struct proof_fixture *fx, const char *base)
 {
     static const char *const dirs[] = {
-        "scratch", "extra", "verified_cache", "signer_keys", "mmr_store"
+        "scratch", "extra", "verified_cache", "signer_keys", "mmr_store", "land"
     };
     if (!realpath(base, fx->base)) return false;
     for (size_t i = 0; i < ROOT_COUNT; ++i) {
@@ -284,6 +285,60 @@ _test_next:;
     if (base[0]) (void)test_rm_rf_recursive(base);
     return failures;
 }
+
+static int watched_exec(const struct proof_fixture *fx, const char *const argv[],
+                        const struct zcl_dev_proof_rootless_policy *policy)
+{
+    const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(3000, 1000);
+    struct zcl_dev_proof_step step = {0};
+    char log[PATH_MAX + 16];
+    snprintf(log, sizeof(log), "%s/step.log", fx->base);
+    if (!zcl_dev_proof_step_start_confined(&step, fx->dir[SCRATCH], log, argv,
+                                          &budget, policy))
+        return 60;
+    size_t first_failed = zcl_dev_proof_steps_wait(&step, 1);
+    /* A completed nonzero exit is reported at index zero. */
+    if (!step.finished || first_failed != (step.report.rc == 0 ? 1u : 0u))
+        return 61;
+    return step.report.rc;
+}
+
+static int watched_exec_child(const struct proof_fixture *fx)
+{
+    static const char *const toolchains[] = {
+        "/bin", "/lib", "/lib64", "/usr", "/etc",
+#if defined(__APPLE__)
+        "/System",
+#endif
+    };
+    char canonical[sizeof(toolchains) / sizeof(toolchains[0])][PATH_MAX];
+    const char *ro[sizeof(toolchains) / sizeof(toolchains[0])];
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(toolchains) / sizeof(toolchains[0]); ++i)
+        if (realpath(toolchains[i], canonical[i])) ro[count++] = canonical[i];
+    const struct zcl_dev_proof_rootless_policy policy = {
+        .scratch_rw_dir = fx->dir[SCRATCH], .extra_rw_dir = fx->dir[EXTRA],
+        .ro_dirs = ro, .ro_count = count, .allow_exec = true,
+    };
+    const char *argv[] = {"/bin/sh", "-c",
+        "printf work > \"$1\" && printf scratch > \"$2\" || exit 1\n"
+        "shift 2\n"
+        "for protected do\n"
+        "    if (: < \"$protected\") || (: > \"$protected\"); then exit 1; fi\n"
+        "done",
+        "sh", fx->fresh[SCRATCH], fx->fresh[EXTRA], fx->file[SIGNER],
+        fx->file[MMR], fx->file[LAND], NULL};
+    return watched_exec(fx, argv, &policy);
+}
+
+static int watched_exec_bad_policy(const struct proof_fixture *fx)
+{
+    const struct zcl_dev_proof_rootless_policy policy = {
+        .scratch_rw_dir = fx->link, .allow_exec = true,
+    };
+    const char *argv[] = {"/bin/sh", "-c", "exit 0", NULL};
+    return watched_exec(fx, argv, &policy);
+}
 #endif
 
 int test_dev_proof_rootless_confinement(void)
@@ -296,6 +351,10 @@ int test_dev_proof_rootless_confinement(void)
                             noexec_child, 0);
     failures += check_child("invalid paths fail closed without leaking grants",
                             invalid_child, 0);
+    failures += check_child("watched exec keeps verifier state outside grants",
+                            watched_exec_child, 0);
+    failures += check_child("watched exec refuses a failed confinement setup",
+                            watched_exec_bad_policy, 126);
     return failures;
 #else
     return zcl_dev_proof_rootless_backend() == ZCL_DEV_PROOF_ROOTLESS_NONE &&

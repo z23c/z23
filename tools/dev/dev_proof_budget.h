@@ -131,6 +131,14 @@ struct zcl_dev_proof_step {
 bool zcl_dev_proof_step_start(struct zcl_dev_proof_step *step, const char *root,
                               const char *log_path, const char *const argv[],
                               const struct zcl_dev_proof_budget *budget);
+struct zcl_dev_proof_rootless_policy;
+/* Require the caller's scoped policy before exec. log_path must be fresh in
+ * a trusted directory. A policy refusal exits 126 through the watched child,
+ * so exit zero implies the policy was installed. */
+bool zcl_dev_proof_step_start_confined(
+    struct zcl_dev_proof_step *step, const char *root, const char *log_path,
+    const char *const argv[], const struct zcl_dev_proof_budget *budget,
+    const struct zcl_dev_proof_rootless_policy *policy);
 /* Start the exact already-open executable. The caller retains ownership of
  * executable_fd through the child lifetime and may hash that same fd. */
 bool zcl_dev_proof_step_start_fd(struct zcl_dev_proof_step *step,
