@@ -3715,6 +3715,102 @@ static void dl_submit_claim_diagnostic(struct zcl_command_reply *reply,
     }
 }
 
+struct dl_queue_admission {
+    unsigned cap;
+    bool p0;
+};
+
+static bool dl_submit_admission_env(struct dl_queue_admission *admission,
+                                    struct zcl_command_reply *reply)
+{
+    const char *cap = getenv("ZCL_LAND_QUEUE_CAP");
+    if (cap && *cap) {
+        unsigned long value = strtoul(cap, NULL, 10);
+        if (cap[strspn(cap, "0123456789")] || value < 1 || value > 64) {
+            dl_fail(reply, "BAD_LAND_QUEUE_CAP", "admit",
+                    "ZCL_LAND_QUEUE_CAP must be empty or a decimal integer from 1 to 64",
+                    "ZCL_LAND_QUEUE_CAP");
+            return false;
+        }
+        admission->cap = (unsigned)value;
+    }
+    const char *priority = getenv("ZCL_LAND_PRIORITY");
+    if (priority && *priority) {
+        if (strcmp(priority, "p0") != 0) {
+            dl_fail(reply, "BAD_LAND_PRIORITY", "admit",
+                    "ZCL_LAND_PRIORITY must be empty or p0", "ZCL_LAND_PRIORITY");
+            return false;
+        }
+        admission->p0 = true;
+    }
+    return true;
+}
+
+struct dl_queue_live {
+    const struct dl_row *rows;
+    size_t nrows, live;
+    bool *settled;
+};
+
+static int dl_queue_seq_compare(const void *key, const void *item)
+{
+    long long seq = *(const long long *)key;
+    const struct dl_row *row = item;
+    return (seq > row->seq) - (seq < row->seq);
+}
+
+static bool dl_queue_count_outcome(const struct dl_row *outcome, void *context)
+{
+    struct dl_queue_live *queue = context;
+    const struct dl_row *row = bsearch(&outcome->seq, queue->rows, queue->nrows,
+                                       sizeof(*row), dl_queue_seq_compare);
+    if (!row || !dl_outcome_request_matches(outcome, row)) return true;
+    size_t index = (size_t)(row - queue->rows);
+    if (queue->settled[index] || !dl_outcome_inputs_match(outcome, row)) return false;
+    queue->settled[index] = true;
+    queue->live--;
+    return true;
+}
+
+/* queue.jsonl holds only queued/inflight rows. An outcome can already be
+ * durable while its active row is still awaiting replay. */
+static bool dl_submit_queue_admit(const struct dl_dirs *d, const struct dl_row *rows,
+                                   size_t nrows, struct dl_queue_admission admission,
+                                   struct zcl_command_reply *reply)
+{
+    unsigned effective = admission.cap + (unsigned)admission.p0;
+    if (!admission.cap || nrows < effective) return true;
+    char path[4096 + 32];
+    struct dl_queue_live queue = {rows, nrows, nrows,
+        zcl_reply_alloc(reply, nrows * sizeof(bool), "dev.land.admit.settled")};
+    if (!queue.settled ||
+        snprintf(path, sizeof(path), "%s/outcomes.jsonl", d->land) >= (int)sizeof(path) ||
+        !dl_history_read(path, dl_queue_count_outcome, &queue, NULL, 0)) {
+        dl_fail(reply, "QUEUE_READ_FAILED", "admit", "cannot count live queued requests",
+                "terminal history or admission scratch unavailable");
+        return false;
+    }
+    if (queue.live < effective) return true;
+    char message[192];
+    (void)snprintf(message, sizeof(message),
+                   "land queue is full (live_queued=%zu cap=%u effective_cap=%u)",
+                   queue.live, admission.cap, effective);
+    dl_fail(reply, "QUEUE_FULL", "admit", message, "queue.jsonl");
+    reply->error.retryable = true;
+    (void)snprintf(reply->error.next_action, sizeof(reply->error.next_action),
+                   "Drain the queue or wait and retry. Use ZCL_LAND_PRIORITY=p0 only for P0/infra work.");
+    return false;
+}
+
+/* Leave space for the bounded reader to observe EOF and terminate its buffer. */
+static bool dl_submit_append_fits(const char *qpath, size_t len)
+{
+    struct stat st;
+    if (stat(qpath, &st) != 0) return errno == ENOENT && len < DL_FILE_CAP - 1;
+    return st.st_size >= 0 && (uintmax_t)st.st_size < DL_FILE_CAP - 1 &&
+        len < DL_FILE_CAP - 1 - (size_t)st.st_size;
+}
+
 /* Finish admission under the same lock that loaded rows. Owns rows and lock
  * on every path so duplicate retries cannot race sequence assignment. */
 static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
@@ -3722,13 +3818,15 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
                              const char *qpath, const char *tip,
                              const char *worktree,
                              struct zcl_submit_claim_guard *claim,
+                             struct dl_queue_admission admission,
                              struct zcl_command_reply *reply)
 {
     char line[DL_LINE_CAP];
     size_t len = 0;
     long long seq = 1;
     const char *seq_why = NULL;
-    if (dl_submit_live_duplicate(d, rows, nrows, tip, worktree, reply)) {
+    if (dl_submit_live_duplicate(d, rows, nrows, tip, worktree, reply) ||
+        !dl_submit_queue_admit(d, rows, nrows, admission, reply)) {
         free(rows);
         dl_unlock(lock);
         zcl_submit_claim_free(claim);
@@ -3754,11 +3852,12 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
     r->seq = seq;
     r->priority_seq = seq;
     if (!dl_encode_row(r, line, sizeof(line), &len) ||
+        !dl_submit_append_fits(qpath, len) ||
         !dl_append_row(qpath, line, len)) {
         dl_unlock(lock);
         zcl_submit_claim_free(claim);
         dl_fail(reply, "QUEUE_WRITE_FAILED", "submit",
-                "cannot append the request row", qpath);
+                "cannot append the request row within the queue file budget", qpath);
         return;
     }
     dl_unlock(lock);
@@ -4355,6 +4454,7 @@ static bool dl_submit_identity(const char *root, const char *tip, bool qualify,
 }
 
 struct dl_submission {
+    struct dl_queue_admission admission;
     struct dl_dirs dirs;
     struct zcl_land_qualify qualify;
     char qpath[4096 + 32];
@@ -4480,7 +4580,7 @@ static void dl_submit_enqueue(struct dl_submission *s,
         return;
     }
     dl_submit_loaded(&s->dirs, &row, rows, nrows, lock, s->qpath,
-                     s->full, s->root, claim, reply);
+                     s->full, s->root, claim, s->admission, reply);
     dl_submit_report_groups(reply, &s->qualify);
 }
 
@@ -4489,6 +4589,7 @@ static void dl_submit(const struct zcl_command_request *req,
                       struct zcl_command_reply *reply)
 {
     struct dl_submission s = {0};
+    if (!dl_submit_admission_env(&s.admission, reply)) return;
     if (refs) (void)snprintf(s.engine_refs, sizeof(s.engine_refs), "%s", refs);
     const struct json_value *flag = json_get(req->input, "qualify");
     bool qualify = flag && flag->type == JSON_BOOL && flag->val.b;

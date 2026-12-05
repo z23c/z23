@@ -112,7 +112,7 @@ Escalate only for consensus or custody risk, a destructive production action (da
 ## Z23 helpers and review
 
 The lead is the reviewer: it reads every unit it lands against its base,
-with the gates as evidence, and decides. No helper model is preferred; do
+with the gates as evidence, and decides. Use `gpt-6.2-sol` for bounded delegation. Do
 not infer one from older notes. Delegate only work that shortens elapsed
 time when a helper is already available, with disjoint files and a concise
 acceptance bar. Keep one writer per component. If a requested model is

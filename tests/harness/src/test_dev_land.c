@@ -288,6 +288,92 @@ static bool dlx_scope_submit(const struct dlx_rig *rig, const char *tip)
     return ok;
 }
 
+static bool dlx_cap_refused(const struct dlx_rig *rig, const char *tip,
+                           const char *code, const char *counts)
+{
+    char before[8192], after[8192];
+    size_t before_len, after_len;
+    if (!dlx_queue_bytes(before, sizeof(before), &before_len)) return false;
+    struct dlx_call c;
+    dlx_submit(&c, rig, tip);
+    bool ok = dlx_run(&c) && !dlx_ok(&c) && !strcmp(dlx_err_code(&c), code) &&
+        !strcmp(c.reply.error.phase, "admit") && !c.reply.error.mutated;
+    if (counts)
+        ok = ok && strstr(c.reply.error.message, counts) &&
+            strstr(c.reply.error.next_action, "ZCL_LAND_PRIORITY=p0");
+    dlx_end(&c);
+    return ok && dlx_queue_bytes(after, sizeof(after), &after_len) &&
+        before_len == after_len && memcmp(before, after, before_len) == 0;
+}
+
+static bool dlx_cap_cancel_checkpoint(void)
+{
+    char before[8192], land[1200], path[1400];
+    size_t before_len;
+    if (!dlx_queue_bytes(before, sizeof(before), &before_len)) return false;
+    struct dlx_call c;
+    dlx_begin(&c, "cancel");
+    (void)json_push_kv_int(&c.input, "seq", 1);
+    bool ok = dlx_run(&c) && dlx_ok(&c);
+    dlx_end(&c);
+    dlx_landdir(land, sizeof(land));
+    (void)snprintf(path, sizeof(path), "%s/queue.jsonl", land);
+    /* Recreate the checkpoint between durable outcome and queue rewrite. */
+    return ok && dlx_write(path, before);
+}
+
+static int dlx_queue_cap_case(bool capped)
+{
+    int failures = 0;
+    struct dlx_rig rig;
+    char tips[4][64];
+    TEST(capped ? "land: queue cap and P0 reserve fail closed" :
+                  "land: unset queue cap permits all submissions") {
+        dlx_isolate(capped ? "submit_cap" : "submit_unlimited");
+        ASSERT(dlx_rig_make(&rig, "submit_cap_rig"));
+        ASSERT(setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1) == 0);
+        ASSERT(unsetenv("ZCL_LAND_QUEUE_CAP") == 0);
+        ASSERT(unsetenv("ZCL_LAND_PRIORITY") == 0);
+        if (capped) ASSERT(setenv("ZCL_LAND_QUEUE_CAP", "2", 1) == 0);
+        ASSERT(dlx_scope_submit(&rig, rig.tip));
+        for (size_t i = 0; i < 4; i++) {
+            char path[32];
+            (void)snprintf(path, sizeof(path), "cap-%zu.txt", i);
+            ASSERT(dlx_commit(rig.clone, path, "queue cap\n", tips[i]));
+            if (!capped || i == 0) ASSERT(dlx_scope_submit(&rig, tips[i]));
+        }
+        PASS();
+    }
+    TEST("land: reserve, validation, and durable cancelled outcome") {
+        if (capped) {
+            ASSERT(dlx_cap_refused(&rig, tips[1], "QUEUE_FULL", "live_queued=2 cap=2"));
+            ASSERT(setenv("ZCL_LAND_PRIORITY", "p0", 1) == 0);
+            ASSERT(dlx_scope_submit(&rig, tips[1]));
+            ASSERT(dlx_cap_refused(&rig, tips[2], "QUEUE_FULL", "live_queued=3 cap=2"));
+            ASSERT(dlx_cap_cancel_checkpoint());
+            ASSERT(dlx_scope_submit(&rig, tips[2]));
+            ASSERT(setenv("ZCL_LAND_PRIORITY", "urgent", 1) == 0);
+            ASSERT(dlx_cap_refused(&rig, tips[3], "BAD_LAND_PRIORITY", NULL));
+            ASSERT(unsetenv("ZCL_LAND_PRIORITY") == 0);
+            ASSERT(setenv("ZCL_LAND_QUEUE_CAP", "abc", 1) == 0);
+            ASSERT(dlx_cap_refused(&rig, tips[3], "BAD_LAND_QUEUE_CAP", NULL));
+            ASSERT(setenv("ZCL_LAND_QUEUE_CAP", "999", 1) == 0);
+            ASSERT(dlx_cap_refused(&rig, tips[3], "BAD_LAND_QUEUE_CAP", NULL));
+        }
+        PASS();
+    }
+_test_next:;
+    (void)unsetenv("ZCL_LAND_QUEUE_CAP");
+    (void)unsetenv("ZCL_LAND_PRIORITY");
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_queue_cap_cases(void)
+{
+    return dlx_queue_cap_case(false) + dlx_queue_cap_case(true);
+}
+
 static bool dlx_scope_number(const char *old, const char *replacement,
                               const char *old_priority, const char *priority)
 {
@@ -1922,6 +2008,9 @@ struct dlx_shard_case {
 };
 
 static const struct dlx_shard_case g_dlx_shard_cases[] = {
+#if !defined(_WIN32)
+    {"dlx_queue_cap_cases()", dlx_queue_cap_cases, 1u},
+#endif
     {"dlx_selfupgrade_cleanup_case()", dlx_selfupgrade_cleanup_case, 0u},
     {"dlx_selfupgrade_real_child_case()", dlx_selfupgrade_real_child_case, 0u},
     {"dlx_selfupgrade_postland_case()", dlx_selfupgrade_postland_case, 0u},
@@ -2317,6 +2406,9 @@ static const struct dlx_shard_case g_dlx_shard_cases[] = {
  * arguments and platform guards: dropping, duplicating or reordering a row
  * in the ownership table must fail before any scenario runs. */
 static const char *const g_dlx_original_calls[] = {
+#if !defined(_WIN32)
+    "dlx_queue_cap_cases()",
+#endif
     "dlx_selfupgrade_cleanup_case()",
     "dlx_selfupgrade_real_child_case()",
     "dlx_selfupgrade_postland_case()",
