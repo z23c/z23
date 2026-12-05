@@ -1003,24 +1003,27 @@ static bool dlx_pc_success_capture_case(bool large, bool unavailable)
     }
     bool ran;
     if (unavailable) {
-        /* A blocked logs pathname prevents submit's directory initialization.
-         * Exercise the same precheck directly to isolate retention failure. */
         char note[32] = "";
         dlx_begin(&c, NULL);
         ran = zcl_dev_land_precheck("dev.land.send", rig.clone, NULL, NULL,
                                     rig.tip, false, note, sizeof(note), &c.reply);
     } else {
         dlx_pc_submit(&c, &rig, NULL, NULL);
-        ran = dlx_run(&c) && dlx_ok(&c);
+        ran = dlx_run(&c);
     }
-    const struct json_value *facts = dlx_pc_success_capture(&c);
+    const struct json_value *facts = large ? json_get(&c.reply.data, "failure_facts") :
+        dlx_pc_success_capture(&c);
+    bool verdict = ran && (large ? !dlx_ok(&c) && dlx_queue_empty() &&
+        !strcmp(dlx_err_code(&c), "PRECHECK_UNAVAILABLE") &&
+        !dlx_pc_has(dlx_arr(&c, "precheck_ran"), "check-windows-cross-syntax") :
+        dlx_ok(&c));
     bool facts_ok = dlx_pc_success_facts_ok(facts, large, unavailable);
-    if (!ran || !facts_ok)
-        fprintf(stderr, "success capture: ran=%d facts_ok=%d present=%d large=%d unavailable=%d\n",
-                ran, facts_ok, facts != NULL, large, unavailable);
+    if (!verdict || !facts_ok)
+        fprintf(stderr, "success capture: verdict=%d facts_ok=%d present=%d large=%d unavailable=%d\n",
+                verdict, facts_ok, facts != NULL, large, unavailable);
     dlx_end(&c);
     dlx_restore();
-    return ran && facts_ok;
+    return verdict && facts_ok;
 }
 
 static bool dlx_pc_success_not_recorded(bool fail)
@@ -1378,6 +1381,28 @@ static bool dlx_pc_unproven_after_info(void)
     return ok;
 }
 
+static bool dlx_pc_unproven_truncated_refused(void)
+{
+    struct dlx_rig rig;
+    struct dlx_call c;
+    const char *gate = "check-capability-closure";
+    const char *script = "#!/bin/sh\n"
+        "if [ \"$1\" = --list ]; then cat build/precheck-known; exit 0; fi\n"
+        "if [ \"$1\" = check-capability-closure ]; then printf '%0132000d' 0; exit 2; fi\n"
+        "exit 0\n";
+    if (!dlx_pc_rig(&rig, "precheck_unproven_truncated", true,
+                    "check-capability-closure\n")) return false;
+    bool setup = dlx_pc_file(&rig, "bin/z23-lint", script);
+    dlx_pc_submit(&c, &rig, NULL, NULL);
+    bool ok = setup && dlx_run(&c) && !dlx_ok(&c) && dlx_queue_empty() &&
+        !strcmp(dlx_err_code(&c), "PRECHECK_UNAVAILABLE") &&
+        !strcmp(dlx_str(&c, "gate"), gate) &&
+        json_get_bool(json_get(json_get(&c.reply.data, "failure_facts"), "truncated")) &&
+        !dlx_pc_has(dlx_arr(&c, "precheck_skipped"), gate);
+    dlx_end(&c);
+    dlx_restore();
+    return ok;
+}
 
 static bool dlx_pc_inventory_order_log(const struct dlx_rig *rig, bool selected)
 {
@@ -1517,6 +1542,113 @@ static bool dlx_pc_missing_lint_refused(bool bad_list)
     return ok;
 }
 
+static const char *const DLX_PC_ALL_GATES =
+    "check-file-size-ceiling\ncheck-cyclomatic-complexity\n"
+    "check-core-seal\ncheck-arm-symbol-single\n";
+
+static bool dlx_pc_list_capture_refused(int mode)
+{
+    static const char *const body[] = {
+        "printf '%040000d' 0\n",
+        "printf 'not-a-gate\\n'\n",
+        "cat build/precheck-known; printf 'warning\\n' >&2\n",
+        "printf 'check-core-seal\\n\\000hidden\\n'\n",
+        ":\n"
+    };
+    struct dlx_rig rig;
+    struct dlx_call c;
+    char path[1400], script[1024];
+    if (!dlx_pc_rig(&rig, "precheck_list_capture", true, DLX_PC_ALL_GATES))
+        return false;
+    (void)snprintf(path, sizeof(path), "%s/build/bin/z23-lint", rig.clone);
+    (void)snprintf(script, sizeof(script), "#!/bin/sh\nif [ \"$1\" = --list ]; then %s exit 0; fi\nexit 0\n", body[mode]);
+    bool setup = dlx_write(path, script) && chmod(path, 0755) == 0;
+    dlx_pc_submit(&c, &rig, NULL, NULL);
+    bool ok = setup && dlx_run(&c) && !dlx_ok(&c) && dlx_queue_empty() &&
+        !strcmp(dlx_err_code(&c), "PRECHECK_UNAVAILABLE") &&
+        !strcmp(dlx_str(&c, "gate"), "--list") &&
+        json_get(&c.reply.data, "failure_facts") != NULL;
+    dlx_end(&c);
+    dlx_restore();
+    return ok;
+}
+
+static void dlx_pc_input_mode(struct dlx_call *c, int mode)
+{
+    if (mode == 0) (void)json_push_kv_int(&c->input, "precheck", 1);
+    if (mode == 1) {
+        struct json_value null_value;
+        json_init(&null_value);
+        (void)json_push_kv(&c->input, "precheck", &null_value);
+    }
+    if (mode == 2) (void)json_push_kv_bool(&c->input, "precheck", true);
+    if (mode == 3 || mode == 8)
+        (void)json_push_kv_str(&c->input, "precheck", mode == 3 ? "run" : "bogus");
+    if ((mode >= 4 && mode <= 7) || mode == 11)
+        (void)json_push_kv_str(&c->input, "precheck", mode == 11 ? "skip" : "run");
+    if (mode == 9) (void)json_push_kv_str(&c->input, "precheck", "run");
+    if (mode == 10) (void)json_push_kv_str(&c->input, "precheck", "skip");
+}
+
+static void dlx_pc_input_budget(struct dlx_call *c, int mode)
+{
+    if (mode == 3) (void)json_push_kv_int(&c->input, "precheck_budget_ms", INT64_MIN);
+    if (mode == 4) (void)json_push_kv_int(&c->input, "precheck_budget_ms", 180000);
+    if (mode == 5 || mode == 11) (void)json_push_kv_int(&c->input, "precheck_budget_ms", 720000);
+    if (mode == 6) (void)json_push_kv_int(&c->input, "precheck_budget_ms", 179999);
+    if (mode == 7) (void)json_push_kv_int(&c->input, "precheck_budget_ms", 720001);
+}
+
+static bool dlx_pc_input_shape(int mode)
+{
+    struct dlx_call c;
+    dlx_begin(&c, NULL);
+    dlx_pc_input_mode(&c, mode);
+    dlx_pc_input_budget(&c, mode);
+    bool expect = mode == 4 || mode == 5 || mode == 9 || mode == 10;
+    bool valid = zcl_dev_land_precheck_input_valid(&c.input, false, &c.reply);
+    bool ok = valid == expect && (expect || !strcmp(dlx_err_code(&c), "BAD_INPUT"));
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlx_pc_clock_refused(int64_t step, int64_t budget)
+{
+    struct dlx_rig rig;
+    struct dlx_call c;
+    if (!dlx_pc_rig(&rig, "precheck_invalid_clock", true, DLX_PC_ALL_GATES))
+        return false;
+    dlx_pc_submit(&c, &rig, NULL, NULL);
+    zcl_dev_land_precheck_test_budget(budget);
+    zcl_dev_land_precheck_test_clock(step);
+    bool ran = dlx_run(&c);
+    zcl_dev_land_precheck_test_clock(0);
+    zcl_dev_land_precheck_test_budget(0);
+    bool ok = ran && !dlx_ok(&c) && dlx_queue_empty() &&
+        !strcmp(dlx_err_code(&c), "PRECHECK_TIMEOUT");
+    dlx_end(&c);
+    dlx_restore();
+    return ok;
+}
+
+static bool dlx_pc_clock_fault_latched(void)
+{
+    struct dlx_rig rig;
+    struct dlx_call c;
+    if (!dlx_pc_heavy_setup(&rig, "z23-lint-heavy-v1\ncheck-windows-cross-syntax\n", false))
+        return false;
+    dlx_pc_submit(&c, &rig, NULL, NULL);
+    zcl_dev_land_precheck_test_clock(INT64_MIN);
+    bool ran = dlx_run(&c);
+    zcl_dev_land_precheck_test_clock(0);
+    bool ok = ran && !dlx_ok(&c) && dlx_queue_empty() &&
+        !strcmp(dlx_err_code(&c), "PRECHECK_TIMEOUT") &&
+        !dlx_pc_ran(&rig, "check-core-seal");
+    dlx_end(&c);
+    dlx_restore();
+    return ok;
+}
+
 /* The gates lint the worktree, so a tip that is not its HEAD is refused. */
 static bool dlx_pc_tip_not_head_refused(void)
 {
@@ -1543,9 +1675,7 @@ static bool dlx_pc_tip_not_head_refused(void)
 
 void zcl_native_dev_land_test_qualify_head(bool on);
 
-static const char *const DLX_PC_ALL_GATES =
-    "check-file-size-ceiling\ncheck-cyclomatic-complexity\n"
-    "check-core-seal\ncheck-arm-symbol-single\n";
+static bool dlx_pc_no_queue(void);
 
 /* --qualify (stood in for by the test seam, which qualifies HEAD) does not
  * re-run the gates, yet still validates the mode and marks a skip. */
@@ -1568,7 +1698,7 @@ static bool dlx_pc_qualify_modes(void)
         if (pass == 0) {
             ok = dlx_run(&c) && strcmp(dlx_err_code(&c), "BAD_INPUT") == 0;
             dlx_end(&c);
-            ok = ok && dlx_queue_empty();
+            ok = ok && dlx_pc_no_queue();
         } else {
             ok = ok && dlx_run(&c) && dlx_ok(&c);
             dlx_end(&c);
@@ -1763,6 +1893,21 @@ static int dlx_pc_mode_cases(void)
         ASSERT(dlx_pc_deadline_one(true));
         ASSERT(dlx_pc_deadline_one(false));
         ASSERT(dlx_pc_deadline_between_phases());
+        PASS();
+    }
+    TEST("land: malformed precheck options and exact budget bounds validate early") {
+        for (int mode = 0; mode <= 11; ++mode) ASSERT(dlx_pc_input_shape(mode));
+        PASS();
+    }
+    TEST("land: backward or overflowing deadline clocks fail closed") {
+        ASSERT(dlx_pc_clock_refused(-60000, 180000));
+        ASSERT(dlx_pc_clock_refused(INT64_MAX, 180000));
+        ASSERT(dlx_pc_clock_refused(1, INT64_MAX));
+        ASSERT(dlx_pc_clock_fault_latched());
+        PASS();
+    }
+    TEST("land: malformed or truncated lint discovery refuses before gates") {
+        for (int mode = 0; mode < 5; ++mode) ASSERT(dlx_pc_list_capture_refused(mode));
         PASS();
     }
     TEST("land: the precheck budget scales with host oversubscription, floored and capped") {
@@ -2156,6 +2301,10 @@ int dlx_case_precheck(void)
     TEST("land: precheck skips a gate that cannot decide (exit 2) and queues") {
         ASSERT(dlx_pc_unproven_gate_skipped());
         ASSERT(dlx_pc_unproven_after_info());
+        PASS();
+    }
+    TEST("land: truncated exit-2 output refuses instead of becoming unproven") {
+        ASSERT(dlx_pc_unproven_truncated_refused());
         PASS();
     }
     TEST("land: submit queues a lane whose precheck gates are clean") {

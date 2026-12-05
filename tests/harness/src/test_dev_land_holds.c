@@ -2414,7 +2414,8 @@ static bool dlx_pc_model_sql_route(int mode)
     struct dlx_call c;
     const char *gate = "check-model-sql-literals";
     const char *tags[] = {"model_clean", "model_red", "model_history", "model_unproven", "model_missing"};
-    if (!dlx_pc_rig(&rig, tags[mode], true, mode == 4 ? "" : "check-model-sql-literals\n")) return false;
+    if (!dlx_pc_rig(&rig, tags[mode], true,
+                    mode == 4 ? "check-core-seal\n" : "check-model-sql-literals\n")) return false;
     bool ok = dlx_pc_model_sql_setup(&rig, mode);
     dlx_pc_submit(&c, &rig, NULL, "model-route");
     bool called = dlx_run(&c);
