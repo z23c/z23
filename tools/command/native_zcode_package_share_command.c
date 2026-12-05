@@ -20,8 +20,9 @@
  * never reaches this file. Either confirm can also write one .z23share file
  * (native_zcode_package_bundle.h) that a friend receives with no node. Both
  * the plan and the confirm reply carry the prepared tree's build form
- * (build_mode: makefile, recipe or none) classified exactly as
- * zcode.package.bundle.verify classifies the same wires, so a caller
+ * (build_mode: makefile, recipe or none) and cross_device_portable (true
+ * exactly for recipe), classified exactly as zcode.package.bundle.verify
+ * classifies the same wires, so a caller
  * (app.share-copy) reports the form of the exact tree that was signed. */
 
 #include "command/native_command.h"
@@ -550,7 +551,10 @@ static void zps_describe(struct zps_share *s, const char *stage)
     (void)json_push_kv_str(data, "semver", s->prepared.release.semver);
     (void)json_push_kv_int(data, "publisher_sequence",
                            (int64_t)s->prepared.release.publisher_sequence);
-    (void)json_push_kv_str(data, "build_mode", zps_build_mode(s));
+    const char *mode = zps_build_mode(s);
+    (void)json_push_kv_str(data, "build_mode", mode);
+    (void)json_push_kv_bool(data, "cross_device_portable",
+                            strcmp(mode, "recipe") == 0);
 }
 
 /* The one command the owner runs next: sign confirms its own plan; a share
@@ -709,8 +713,10 @@ static void zps_commit(struct zps_share *s)
         zcl_package_copy_push_root(&s->reply->data, "version",
                                    s->copy.selected_version);
         zps_push_fingerprint(s);
-        (void)json_push_kv_str(&s->reply->data, "build_mode",
-                               zps_build_mode(s));
+        const char *mode = zps_build_mode(s);
+        (void)json_push_kv_str(&s->reply->data, "build_mode", mode);
+        (void)json_push_kv_bool(&s->reply->data, "cross_device_portable",
+                                strcmp(mode, "recipe") == 0);
         if (s->output)
             zps_share_file(s, wire, wire_len);
     }

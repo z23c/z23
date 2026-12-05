@@ -1015,10 +1015,45 @@ static bool zpb_form_source(const struct zpb_world *w, bool makefile)
     return ok && (makefile ? zpb_put_file(path, "all:\n\t@:\n") : remove(path) == 0);
 }
 
+static bool zpb_sign_form_plan(const struct zpb_world *w, const char *output,
+                               int day, const char *mode, char plan[65])
+{
+    struct zpb_leaf l;
+    zpb_open(&l);
+    bool ok = json_push_kv_str(&l.in, "dir", w->alice_copy) &&
+              json_push_kv_str(&l.in, "datadir", w->alice_datadir) &&
+              json_push_kv_str(&l.in, "output", output) &&
+              json_push_kv_int(&l.in, "day", day) &&
+              zpb_pass("zcode.package.bundle.sign", &l) &&
+              zpb_build_metadata(&l, mode) && strlen(zpb_get(&l, "plan_id")) == 64;
+    if (ok)
+        (void)snprintf(plan, 65, "%s", zpb_get(&l, "plan_id"));
+    zpb_close(&l);
+    return ok;
+}
+
+static bool zpb_sign_form_commit(const struct zpb_world *w, const char *output,
+                                 int day, const char *mode, const char *plan)
+{
+    struct zpb_leaf l;
+    zpb_open(&l);
+    bool ok = json_push_kv_str(&l.in, "dir", w->alice_copy) &&
+              json_push_kv_str(&l.in, "datadir", w->alice_datadir) &&
+              json_push_kv_str(&l.in, "output", output) &&
+              json_push_kv_int(&l.in, "day", day) &&
+              json_push_kv_str(&l.in, "plan_id", plan) &&
+              json_push_kv_bool(&l.in, "confirm", true) &&
+              zpb_pass("zcode.package.bundle.sign", &l) &&
+              zpb_build_metadata(&l, mode);
+    zpb_close(&l);
+    return ok;
+}
+
 static bool zpb_signed_form(const struct zpb_world *w, const char *name,
                             bool makefile, int day)
 {
-    char output[800];
+    char output[800], plan[65];
+    const char *mode = makefile ? "makefile" : "recipe";
     struct zpb_leaf l;
     (void)snprintf(output, sizeof(output), "%s/alice/%s.z23share", w->root, name);
     bool ok = zpb_form_source(w, makefile);
@@ -1026,17 +1061,12 @@ static bool zpb_signed_form(const struct zpb_world *w, const char *name,
     ok = ok && json_push_kv_str(&l.in, "dir", w->alice_copy) &&
          zpb_plan_confirm("zcode.package.version.save", &l);
     zpb_close(&l);
-    zpb_open(&l);
-    ok = ok && json_push_kv_str(&l.in, "dir", w->alice_copy) &&
-         json_push_kv_str(&l.in, "datadir", w->alice_datadir) &&
-         json_push_kv_str(&l.in, "output", output) &&
-         json_push_kv_int(&l.in, "day", day) &&
-         zpb_plan_confirm("zcode.package.bundle.sign", &l);
-    zpb_close(&l);
+    ok = ok && zpb_sign_form_plan(w, output, day, mode, plan) &&
+         zpb_sign_form_commit(w, output, day, mode, plan);
     zpb_open(&l);
     ok = ok && json_push_kv_str(&l.in, "file", output) &&
          zpb_pass("zcode.package.bundle.verify", &l) &&
-         zpb_build_metadata(&l, makefile ? "makefile" : "recipe");
+         zpb_build_metadata(&l, mode);
     zpb_close(&l);
     return ok;
 }
