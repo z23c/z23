@@ -6,6 +6,7 @@
 #include "test/test_core.h"
 #include "test/verify_contract_fixture.h"
 #include "base/hex.h"
+#include "dev_proof.h"
 #include "dev_proof_observation.h"
 #include "dev_proof_rootless_cache.h"
 #include "dev_proof_signer.h"
@@ -13,6 +14,9 @@
 #include "sha3/sha3.h"
 #include "util/spawn.h"
 #include "vcs/vcs_object.h"
+#if defined(__linux__)
+#include <sys/wait.h>
+#endif
 
 static bool epoch_parse_fixture(const char *text, bool expected)
 {
@@ -955,13 +959,306 @@ _test_next:;
 }
 #endif
 
+#if defined(__linux__)
+/* Exercise the relocatable warm TU directory pass through zcc. */
+static const char source[] =
+    "#include <stdcountof.h>\n#include \"unit.h\"\n"
+    "int unit(void) { return (int)countof((int[2]){0}) + VALUE; }\n";
+static const char header[] = "#define VALUE 1\n";
+static const struct zcl_dev_warm_tu_epoch_unit unit = {"epoch", "unit.o", "unit.d", "unit.c"};
+static const uint8_t build[32] = {1};
+
+struct generation {
+    char root[PATH_MAX - 128];
+    char map[PATH_MAX];
+    char object[PATH_MAX], dep[PATH_MAX];
+    const char *argv[13];
+};
+
+static bool write_text(const char *root, const char *leaf, const char *text)
+{
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", root, leaf);
+    FILE *file = n > 0 && (size_t)n < sizeof(path) ? fopen(path, "wb") : NULL;
+    if (!file) return false;
+    size_t len = strlen(text);
+    bool ok = fwrite(text, 1, len, file) == len;
+    return fclose(file) == 0 && ok;
+}
+
+static bool generation_make(struct generation *g, const char *root, const char *name,
+    const char *compiler)
+{
+    int n = snprintf(g->root, sizeof(g->root), "%s/%s", root, name);
+    if (n <= 0 || (size_t)n >= sizeof(g->root)) return false;
+    char epoch[PATH_MAX];
+    snprintf(epoch, sizeof(epoch), "%s/epoch", g->root);
+    snprintf(g->map, sizeof(g->map), "-ffile-prefix-map=%s=/zclassic23", g->root);
+    snprintf(g->object, sizeof(g->object), "%s/epoch/unit.o", g->root);
+    snprintf(g->dep, sizeof(g->dep), "%s/epoch/unit.d", g->root);
+    const char *argv[] = {compiler, "-std=c23", "-g", g->map, "-gno-record-gcc-switches",
+        "-MD", "-MP", "-MF", "epoch/unit.d", "-c", "unit.c", "-o", "epoch/unit.o"};
+    memcpy(g->argv, argv, sizeof(argv));
+    return mkdir(g->root, 0700) == 0 && mkdir(epoch, 0700) == 0 &&
+        write_text(g->root, "unit.c", source) && write_text(g->root, "unit.h", header);
+}
+
+static bool compile(const struct generation *g, const char *zcc,
+    struct zcl_compile_observation **observation, struct zcl_action_root_result *compiled)
+{
+    struct zcl_action_root_result diagnostic;
+    size_t argc = sizeof(g->argv) / sizeof(g->argv[0]);
+    if (!zcl_compile_observation_begin(g->root, g->argv, argc, "epoch/unit.d",
+                                        observation, &diagnostic)) {
+        fprintf(stderr, "warm TU observation: %s %s\n", diagnostic.miss, diagnostic.why);
+        return false;
+    }
+
+    /* Keep the observer's cache bypass. The wrapper forwards the real driver
+     * command and its observed environment to a fresh compile. */
+    const char *command[ZCL_ACTION_ROOT_CHILD_ENV_MAX + 20] = {
+        "/usr/bin/env", "-i", "ZCC_KEEP_SYSTEM_DEPS=1", "ZCC_VERIFIED=1",
+    };
+    size_t n = 4;
+    const char *const *env = zcl_compile_observation_env(*observation);
+    for (size_t i = 0; env[i]; ++i) command[n++] = env[i];
+    command[n++] = zcc;
+    for (size_t i = 0; i < argc; ++i) command[n++] = g->argv[i];
+    command[n] = NULL;
+    char log[4096] = {0};
+    int rc = zcl_spawn_capture_merged_in_dir_observed(command, g->root, log, sizeof(log),
+                                                      10000, NULL);
+    if (zcl_compile_observation_finish(*observation, rc == 0, compiled)) return true;
+    fprintf(stderr, "warm TU compile: %s %s\n%s\n", compiled->miss, compiled->why, log);
+    return false;
+}
+
+static bool clang_23(char compiler[PATH_MAX])
+{
+    const char *cc = getenv("CC");
+    const char *driver = cc ? strrchr(cc, ' ') : NULL;
+    if (driver) cc = driver + 1;
+    if (!cc || !realpath(cc, compiler)) return false;
+    const char *argv[] = {compiler, "--version", NULL};
+    char version[2048] = {0};
+    return zcl_spawn_capture_merged_in_dir_observed(argv, NULL, version, sizeof(version),
+                                                    10000, NULL) == 0 &&
+        strncmp(version, "clang version 23.", sizeof("clang version 23.") - 1) == 0;
+}
+
+static bool dep_lists_system_header(const char *path)
+{
+    FILE *file = fopen(path, "r");
+    if (!file) return false;
+    char line[PATH_MAX];
+    bool found = false;
+    while (fgets(line, sizeof(line), file))
+        if (strstr(line, "/include/stdcountof.h")) found = true;
+    return fclose(file) == 0 && found;
+}
+
+static size_t read_fixture(const char *path, char *bytes, size_t cap)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    size_t n = fread(bytes, 1, cap, file);
+    bool complete = feof(file) && !ferror(file);
+    return fclose(file) == 0 && complete ? n : 0;
+}
+
+static bool files_match(const char *a, const char *b)
+{
+    char left[16384], right[16384];
+    size_t n = read_fixture(a, left, sizeof(left));
+    return n && n == read_fixture(b, right, sizeof(right)) && memcmp(left, right, n) == 0;
+}
+
+static bool seed(const char *store, const uint8_t build_id[32], const struct generation *g,
+    const struct zcl_action_root_request *action, size_t hits, size_t misses, size_t refused)
+{
+    const struct zcl_dev_warm_tu_epoch_seed row = {unit, action};
+    struct zcl_dev_warm_tu_stats stats =
+        zcl_dev_warm_tu_seed_epoch_dir(store, build_id, g->root, unit.epoch, &row, 1);
+    if (stats.hits != hits || stats.misses != misses || stats.refused != refused) return false;
+    if (hits) return true;
+    struct stat st;
+    return lstat(g->object, &st) != 0 && errno == ENOENT &&
+        lstat(g->dep, &st) != 0 && errno == ENOENT;
+}
+
+static bool tamper_misses(const char *store, const struct generation *g,
+    const struct zcl_action_root_request *action, const uint8_t digest[32], const char *leaf)
+{
+    char hex[65], entry[PATH_MAX], member[PATH_MAX], saved[PATH_MAX];
+    zcl_hex_encode(digest, 32, hex);
+    int n = snprintf(entry, sizeof(entry), "%s/tu-relocatable-v1/%s", store, hex);
+    if (n <= 0 || (size_t)n >= sizeof(entry)) return false;
+    int m = snprintf(member, sizeof(member), "%s/%s", entry, leaf);
+    int s = snprintf(saved, sizeof(saved), "%s/saved", entry);
+    if (m <= 0 || (size_t)m >= sizeof(member) || s <= 0 || (size_t)s >= sizeof(saved) ||
+        rename(member, saved) != 0) return false;
+    bool missed = write_text(entry, leaf, "tampered\n") &&
+        chmod(member, 0600) == 0 && seed(store, build, g, action, 0, 1, 0);
+    return rename(saved, member) == 0 && missed;
+}
+
+/* Exercise the actual epoch publisher's environment-controlled -MD switch
+ * with a Make-style -MMD request. Keep this output separate from the signed
+ * fixture, whose observer binds the direct driver's exact argv. */
+#define PUBLISH_ID "1111111111111111111111111111111111111111111111111111111111111111"
+#define PUBLISH_EPOCH "obj/epochs/" PUBLISH_ID
+static bool epoch_publisher(const struct generation *g, const char *compiler, const char *zcc)
+{
+    static const char session[] =
+        "schema=zcl.build_epoch_session.v1\nsource_id=" PUBLISH_ID "\n"
+        "complete=1\nmutation=" PUBLISH_ID "\ncompiler_id=" PUBLISH_ID "\n"
+        "epoch=" PUBLISH_ID "\nprofile=test-fast-v2\nflags_sha256=" PUBLISH_ID "\n";
+    static const char *const dirs[] = {"obj", "obj/epochs", PUBLISH_EPOCH};
+    char path[PATH_MAX];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", g->root, dirs[i]);
+        if (mkdir(path, 0700) != 0) return false;
+    }
+    if (!write_text(g->root, PUBLISH_EPOCH "/.build-session", session)) return false;
+    const char *argv[] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "ZCC_VERIFIED=1",
+        "ZCC_KEEP_SYSTEM_DEPS=0", zcc, "--epoch-object", "dep", PUBLISH_EPOCH "/unit.o",
+        "unit.c", PUBLISH_ID, "1", PUBLISH_ID, PUBLISH_ID, PUBLISH_ID,
+        PUBLISH_EPOCH "/.build-session", "--", compiler, "-std=c23", "-MMD", NULL};
+    snprintf(path, sizeof(path), "%s/%s/unit.d", g->root, PUBLISH_EPOCH);
+    char log[4096] = {0};
+    if (zcl_spawn_capture_merged_in_dir_observed(argv, g->root, log, sizeof(log), 10000, NULL) != 0) {
+        fprintf(stderr, "warm TU epoch publisher: %s\n", log);
+        return false;
+    }
+    char bytes[4096];
+    if (!read_fixture(path, bytes, sizeof(bytes)) || dep_lists_system_header(path)) return false;
+    argv[4] = "ZCC_KEEP_SYSTEM_DEPS=1";
+    argv[8] = PUBLISH_EPOCH "/system.o";
+    snprintf(path, sizeof(path), "%s/%s/system.d", g->root, PUBLISH_EPOCH);
+    int rc = zcl_spawn_capture_merged_in_dir_observed(argv, g->root, log, sizeof(log), 10000, NULL);
+    if (rc != 0) fprintf(stderr, "warm TU epoch publisher: %s\n", log);
+    return rc == 0 && dep_lists_system_header(path);
+}
+
+static int exercise(const char *root, const char *compiler, const char *zcc)
+{
+    unsigned failures = 0;
+    struct generation a, b;
+    char store[PATH_MAX], restored[PATH_MAX], restored_dep[PATH_MAX];
+    struct zcl_compile_observation *observed_a = NULL, *observed_b = NULL;
+    struct zcl_action_root_result compiled_a = {0}, compiled_b = {0};
+    snprintf(store, sizeof(store), "%s/store", root);
+    snprintf(restored, sizeof(restored), "%s/restored.o", root);
+    snprintf(restored_dep, sizeof(restored_dep), "%s/restored.d", root);
+
+    TEST("zcc Clang-23 epoch harvest and precompile gen-B seed verify objects and -MD dependencies") {
+        ASSERT(mkdir(store, 0700) == 0);
+        ASSERT(generation_make(&a, root, "gen-A", compiler));
+        ASSERT(generation_make(&b, root, "gen-B-longer", compiler));
+        ASSERT(compile(&a, zcc, &observed_a, &compiled_a) && dep_lists_system_header(a.dep));
+        const struct zcl_dev_warm_tu_epoch_harvest row = {unit, observed_a, &compiled_a};
+        struct zcl_dev_warm_tu_stats stats =
+            zcl_dev_warm_tu_harvest_epoch_dir(store, build, a.root, unit.epoch, &row, 1);
+        ASSERT_EQ(stats.hits, 1u);
+
+        /* Both generations use the same pinned driver and child environment.
+         * Only the actual intended argv and physical cwd differ. */
+        struct zcl_action_root_request action = *zcl_compile_observation_request(observed_a);
+        action.root = b.root;
+        action.argv = b.argv;
+        ASSERT(seed(store, build, &b, &action, 1, 0, 0));
+        ASSERT(rename(b.object, restored) == 0 && rename(b.dep, restored_dep) == 0);
+        ASSERT(compile(&b, zcc, &observed_b, &compiled_b));
+        ASSERT(files_match(b.object, restored) && files_match(b.dep, restored_dep));
+        ASSERT(memcmp(compiled_a.root, compiled_b.root, 32) == 0);
+        ASSERT(unlink(b.object) == 0 && unlink(b.dep) == 0);
+        const uint8_t other_build[32] = {2};
+        ASSERT(seed(store, other_build, &b, &action, 0, 1, 0));
+        ASSERT(write_text(b.root, "unit.c", "int unit(void) { return 9; }\n"));
+        ASSERT(seed(store, build, &b, &action, 0, 1, 0));
+        ASSERT(write_text(b.root, "unit.c", source));
+        ASSERT(write_text(b.root, "unit.h", "#define VALUE 2\n"));
+        ASSERT(seed(store, build, &b, &action, 0, 1, 0));
+        ASSERT(write_text(b.root, "unit.h", header));
+        ASSERT(tamper_misses(store, &b, &action, compiled_a.root, "unit.o"));
+        ASSERT(tamper_misses(store, &b, &action, compiled_a.root, "unit.d"));
+        ASSERT(seed(store, build, &b, &action, 1, 0, 0));
+        PASS();
+    }
+    TEST("zcc epoch publisher retains system headers only with ZCC_KEEP_SYSTEM_DEPS enabled") {
+        ASSERT(epoch_publisher(&a, compiler, zcc));
+        PASS();
+    }
+_test_next:
+    zcl_action_root_result_free(&compiled_a);
+    zcl_action_root_result_free(&compiled_b);
+    zcl_compile_observation_close(observed_a);
+    zcl_compile_observation_close(observed_b);
+    return (int)failures;
+}
+
+static int test_warm_tu_zcc(void)
+{
+    char compiler[PATH_MAX], zcc[PATH_MAX], root[PATH_MAX - 150];
+    if (!clang_23(compiler)) {
+        fprintf(stderr, "SKIP warm TU zcc cases: CC must resolve to Clang 23\n");
+        return 0;
+    }
+    if (!realpath("build/bin/zcc", zcc)) {
+        fprintf(stderr, "warm TU epoch test requires build/bin/zcc\n");
+        return 1;
+    }
+    const char *state = getenv("XDG_STATE_HOME");
+    char saved[PATH_MAX];
+    if (state && strlen(state) >= sizeof(saved)) return 1;
+    if (state) memcpy(saved, state, strlen(state) + 1);
+    bool had_state = state != NULL;
+    test_make_tmpdir(root, sizeof(root), "warm_tu_index", "epoch");
+    int failures = 1;
+    if (setenv("XDG_STATE_HOME", root, 1) == 0) {
+        failures = exercise(root, compiler, zcc);
+        int rc = had_state ? setenv("XDG_STATE_HOME", saved, 1) : unsetenv("XDG_STATE_HOME");
+        failures += rc != 0;
+    }
+    return failures + (test_rm_rf_recursive(root) != 0);
+}
+
+static int test_warm_proof_environment(void)
+{
+    unsigned failures = 0;
+    TEST("proof worker enables system dependencies only for an armed warm store") {
+        pid_t child = fork();
+        ASSERT(child >= 0);
+        if (child == 0) {
+            bool ok = unsetenv("ZCL_DEV_PROOF_WARM_STORE") == 0 &&
+                setenv("ZCC_KEEP_SYSTEM_DEPS", "1", 1) == 0 &&
+                zcl_dev_proof_test_prepare_environment() &&
+                getenv("ZCC_KEEP_SYSTEM_DEPS") == NULL &&
+                setenv("ZCL_DEV_PROOF_WARM_STORE", "armed", 1) == 0 &&
+                zcl_dev_proof_test_prepare_environment();
+            const char *keep = getenv("ZCC_KEEP_SYSTEM_DEPS");
+            _exit(ok && keep && strcmp(keep, "1") == 0 ? 0 : 1);
+        }
+        int status;
+        ASSERT(waitpid(child, &status, 0) == child);
+        ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+#endif
+
 int test_dev_proof_rootless_cache(void)
 {
     int failures = test_epoch_depfile();
 #if !defined(_WIN32)
     char root[PATH_MAX - 150];
     test_make_tmpdir(root, sizeof(root), "rootless_cache", "roundtrip");
-    if (!root[0] || setenv("XDG_STATE_HOME", root, 1) != 0) return 1;
+    if (setenv("XDG_STATE_HOME", root, 1) != 0) {
+        failures++;
+        goto cleanup;
+    }
 #if defined(__linux__)
     failures += test_warm(root);
     failures += test_warm_tu(root);
@@ -973,11 +1270,14 @@ int test_dev_proof_rootless_cache(void)
     failures += test_warm_tu_relocation(root, "recording", true, false);
     failures += test_indexed_duplicate_seal(root);
     failures += test_warm_make(root);
+    failures += test_warm_tu_zcc();
+    failures += test_warm_proof_environment();
 #endif
     failures += cache_test_mmr(root);
     (void)unsetenv("ZCL_DEV_PROOF_WARM_STORE");
     (void)unsetenv("XDG_STATE_HOME");
-    (void)test_rm_rf_recursive(root);
+cleanup:
+    failures += test_rm_rf_recursive(root) != 0;
 #endif
     return failures;
 }

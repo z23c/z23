@@ -600,3 +600,59 @@ enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seed_epoch(const char *store,
     return ZCL_DEV_WARM_TU_REFUSED;
 #endif
 }
+
+static bool epoch_relocatable_row(const char *root, const char *epoch,
+    const struct zcl_dev_warm_tu_epoch_unit *unit, const struct zcl_action_root_request *action)
+{
+#if defined(__linux__)
+    return root && epoch && unit->epoch && epoch_action(action) &&
+        strcmp(root, action->root) == 0 && strcmp(epoch, unit->epoch) == 0 &&
+        zcl_dev_warm_tu_cwd_identity(action) == tu_map_canonical;
+#else
+    (void)root; (void)epoch; (void)unit; (void)action;
+    return false;
+#endif
+}
+
+static void epoch_count(struct zcl_dev_warm_tu_stats *stats, enum zcl_dev_warm_tu_status status)
+{
+    switch (status) {
+    case ZCL_DEV_WARM_TU_HIT: ++stats->hits; break;
+    case ZCL_DEV_WARM_TU_MISS: ++stats->misses; break;
+    case ZCL_DEV_WARM_TU_REFUSED: ++stats->refused; break;
+    }
+}
+
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_dir(const char *store,
+    const uint8_t build_system_id[32], const char *worktree, const char *epoch,
+    const struct zcl_dev_warm_tu_epoch_seed *units, size_t count)
+{
+    struct zcl_dev_warm_tu_stats stats = {0};
+    if (!units || count > ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS)
+        return (struct zcl_dev_warm_tu_stats){.refused = count};
+    for (size_t i = 0; i < count; ++i) {
+        const struct zcl_dev_warm_tu_epoch_seed *row = &units[i];
+        epoch_count(&stats, epoch_relocatable_row(worktree, epoch, &row->unit, row->action) ?
+            zcl_dev_warm_tu_seed_epoch(store, build_system_id, &row->unit, row->action) :
+            ZCL_DEV_WARM_TU_REFUSED);
+    }
+    return stats;
+}
+
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_harvest_epoch_dir(const char *store,
+    const uint8_t build_system_id[32], const char *worktree, const char *epoch,
+    const struct zcl_dev_warm_tu_epoch_harvest *units, size_t count)
+{
+    struct zcl_dev_warm_tu_stats stats = {0};
+    if (!units || count > ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS)
+        return (struct zcl_dev_warm_tu_stats){.refused = count};
+    for (size_t i = 0; i < count; ++i) {
+        const struct zcl_dev_warm_tu_epoch_harvest *row = &units[i];
+        const struct zcl_action_root_request *action = zcl_compile_observation_request(row->observation);
+        epoch_count(&stats, epoch_relocatable_row(worktree, epoch, &row->unit, action) ?
+            zcl_dev_warm_tu_harvest_epoch(store, build_system_id, &row->unit,
+                                         row->observation, row->compiled) :
+            ZCL_DEV_WARM_TU_REFUSED);
+    }
+    return stats;
+}

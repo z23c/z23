@@ -8877,10 +8877,13 @@ static bool proof_prepare_environment(void)
         "ZCL_LINT_TU_CACHE_GENERATIONS", "ZCL_TEST_CACHE",
         "ZCL_TEST_CACHE_DUMP", "ZCL_TESTCACHE_STORE_ROOT",
         ZCL_DEV_OBSERVATION_STORE_ENV,
-        ZCL_VERIFY_RECEIVER_ENV, "ZCC_LOG", "ZCC_DISPATCH_TIMING",
+        ZCL_VERIFY_RECEIVER_ENV, "ZCC_LOG", "ZCC_DISPATCH_TIMING", "ZCC_KEEP_SYSTEM_DEPS",
     };
     for (size_t i = 0; i < sizeof(unset_names) / sizeof(unset_names[0]); i++)
         if (unsetenv(unset_names[i]) != 0) return false;
+    const char *warm_store = getenv("ZCL_DEV_PROOF_WARM_STORE");
+    if (warm_store && *warm_store && setenv("ZCC_KEEP_SYSTEM_DEPS", "1", 1) != 0)
+        return false;
     return proof_scrub_credentials();
 }
 

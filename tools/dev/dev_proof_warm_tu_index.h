@@ -64,4 +64,29 @@ enum zcl_dev_warm_tu_status zcl_dev_warm_tu_seed_epoch(const char *store,
     const uint8_t build_system_id[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
     const struct zcl_action_root_request *action);
 
+/* One epoch's exact compile ledger. The caller supplies the intended actions
+ * before Make and completed observations only after a successful build.
+ * Replay facts must describe the current compiler, flags and child environment.
+ * The canonical worktree and relative epoch spelling must match every row.
+ * Call before any concurrent output writer starts. On any miss or refusal,
+ * including unavailable platforms, the normal Make recipe owns the fallback.
+ */
+#define ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS 32768u
+struct zcl_dev_warm_tu_epoch_seed {
+    struct zcl_dev_warm_tu_epoch_unit unit;
+    const struct zcl_action_root_request *action;
+};
+struct zcl_dev_warm_tu_epoch_harvest {
+    struct zcl_dev_warm_tu_epoch_unit unit;
+    const struct zcl_compile_observation *observation;
+    const struct zcl_action_root_result *compiled;
+};
+
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_dir(const char *store,
+    const uint8_t build_system_id[32], const char *worktree, const char *epoch,
+    const struct zcl_dev_warm_tu_epoch_seed *units, size_t count);
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_harvest_epoch_dir(const char *store,
+    const uint8_t build_system_id[32], const char *worktree, const char *epoch,
+    const struct zcl_dev_warm_tu_epoch_harvest *units, size_t count);
+
 #endif
