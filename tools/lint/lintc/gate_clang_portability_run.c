@@ -755,7 +755,7 @@ static int cpr_version_skew(const struct cp_ctx *c)
     if (ic && !strcmp(ic, "1"))
         return 0;
     int bmaj = cpr_baseline_major("tools/lint/portability_baseline.clang.txt");
-    cps_snp(cap, ".zcl-ccver.tmp");
+    cps_snp(cap, "%s/ccver.tmp", c->work);
     ver[0] = '\0';
     cp_version_line(c, cap, ver, sizeof ver);
     unlink(cap);
@@ -784,12 +784,13 @@ int check_clang_portability_run(int argc, char **argv)
     if (argc > 0 && !strcmp(argv[0], "--self-test"))
         return check_clang_portability_selftest();
     int rc = cp_ctx_open(&c, &skip);
-    if (rc || skip || cpr_version_skew(&c))
+    if (rc || skip)
         return rc;
     rc = cp_mkscratch(c.work, sizeof c.work, "z23-lint-clang-port");
     if (rc)
         return rc;
-    rc = cp_gate_body(&c, argc, argv);
+    if (!cpr_version_skew(&c))
+        rc = cp_gate_body(&c, argc, argv);
     rap_rm_rf(c.work);
     return rc;
 }
