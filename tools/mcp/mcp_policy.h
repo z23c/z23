@@ -111,6 +111,15 @@ bool mcp_policy_app_catalog(const struct zcl_command_spec *spec,
 bool mcp_policy_fleet_vitals(const struct zcl_command_spec *spec);
 bool mcp_policy_fleet_place(const struct zcl_command_spec *spec);
 
+/* The strictly read-only wrapper appended after the PCN adapters:
+ * z23_fleet_link exposes only fleet.link.probe's local loopback floor
+ * measurement (mode is hard-coded to loopback; peer, bind, key and action
+ * never leave the adapter, and the one caller key is a bounded seconds
+ * window). The leaf is catalogued as a mutation because its other
+ * suboperations write, so the check pins the exact catalog row the adapter
+ * re-tags as a read. */
+bool mcp_policy_fleet_link(const struct zcl_command_spec *spec);
+
 /* True when the leaf can return wallet-private data: it declares the wallet
  * request capability, or it is one of the named amount-bearing leaves that do
  * not (metaverse custody reports, agent grant and spend telemetry, store purchases).

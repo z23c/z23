@@ -820,12 +820,13 @@ static bool ms_named_readonly(struct ms *m, const char *want)
 static int case_list(struct ms *m)
 {
     int failures = 0;
-    TEST_CASE("tools/list holds the seventeen tools in registration order") {
+    TEST_CASE("tools/list holds the eighteen tools in registration order") {
         static const char *const ordered[] = {
             "z23_search", "z23_describe", "z23_run", "z23_code",
             "apps_list", "apps_open", "apps_keep", "apps_adopt", "apps_receive",
             "apps_share", "apps_personalize", "apps_inspect", "apps_catalog",
-            "z23_board_poll", "z23_fleet_offer", "z23_fleet_vitals", "z23_fleet_place"
+            "z23_board_poll", "z23_fleet_offer", "z23_fleet_vitals", "z23_fleet_place",
+            "z23_fleet_link"
         };
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
@@ -840,6 +841,7 @@ static int case_list(struct ms *m)
         ASSERT_EQ(names, sizeof ordered / sizeof ordered[0]);
         ASSERT(ms_named_readonly(m, "z23_fleet_vitals"));
         ASSERT(ms_named_readonly(m, "z23_fleet_place"));
+        ASSERT(ms_named_readonly(m, "z23_fleet_link"));
         ASSERT(has(m, "\"name\":\"apps_list\"") && has(m, "\"name\":\"apps_open\""));
         ASSERT(has(m, "\"name\":\"apps_keep\""));
         ASSERT(has(m, "\"name\":\"apps_adopt\""));
@@ -940,6 +942,41 @@ static int case_fleet_place(struct ms *m, const char *home)
         ASSERT(ms_tool(m, 2, "z23_fleet_place", "{\"candidates\":[{}]}"));
         ASSERT(has(m, "\"isError\":true") && has(m, "INVALID_CANDIDATES"));
         ASSERT(access(jobdir, F_OK) == -1 && errno == ENOENT);
+    } TEST_END
+    return failures;
+}
+
+static int case_fleet_link(struct ms *m)
+{
+    static const char *const rejected[] = {
+        "{\"mode\":\"probe\"}", "{\"mode\":\"loopback\"}", "{\"mode\":1}",
+        "{\"peer\":\"127.0.0.1:9\"}", "{\"peer\":\"127.0.0.1\"}",
+        "{\"bind\":\"0.0.0.0:0\"}", "{\"bind\":\"127.0.0.1:0\"}",
+        "{\"key\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+        "{\"action\":\"status\"}", "{\"action\":\"probe\"}", "{\"action\":\"echo\"}",
+        "{\"action\":1}", "{\"action\":null}",
+        "{\"query\":\"rtt\"}", "{\"seconds\":\"2\"}", "{\"seconds\":null}",
+        "{\"seconds\":0}", "{\"seconds\":61}", "{\"seconds\":1.5}", "{\"seconds\":[]}",
+        "{\"seconds\":1,\"seconds\":2}"
+    };
+    int failures = 0;
+    TEST_CASE("PCN link reads the local loopback floor and refuses remote keys") {
+        /* The default: no arguments, the leaf's own two-second loopback
+         * window, both ends inside this process. */
+        ASSERT(ms_tool(m, 2, "z23_fleet_link", "{}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "zcl.fleet_link_probe.v1"));
+        ASSERT(has(m, "\\\"mode\\\":\\\"loopback\\\""));
+        ASSERT(has(m, "\\\"transport\\\":\\\"udp_loopback\\\""));
+        ASSERT(has(m, "\\\"pings_sent\\\":") && has(m, "\\\"pongs_recv\\\":"));
+        /* A bounded window is forwarded as the one caller key. */
+        ASSERT(ms_tool(m, 2, "z23_fleet_link", "{\"seconds\":1}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "\\\"mode\\\":\\\"loopback\\\""));
+        for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i)
+            ASSERT(ms_fleet_read_refused(m, "z23_fleet_link", rejected[i]));
+        /* Non-object arguments are refused before the authority runs. */
+        ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                          "\"params\":{\"name\":\"z23_fleet_link\",\"arguments\":7}}"));
+        ASSERT(has(m, "arguments must be an object") && has(m, "-32602"));
     } TEST_END
     return failures;
 }
@@ -2062,6 +2099,7 @@ static int case_session(const char *home, const char *checkout)
     failures += case_list(&m);
     failures += case_fleet_vitals(&m);
     failures += case_fleet_place(&m, home);
+    failures += case_fleet_link(&m);
     failures += case_read_leaf(&m);
     failures += case_docs_search(&m);
     failures += case_cli_spelling(&m);

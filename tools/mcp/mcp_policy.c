@@ -505,3 +505,15 @@ bool mcp_policy_fleet_place(const struct zcl_command_spec *spec)
     return false;
 #endif
 }
+
+bool mcp_policy_fleet_link(const struct zcl_command_spec *spec)
+{
+    if (!spec || !spec->path || strcmp(spec->path, "fleet.link.probe"))
+        return false;
+    return spec->handler == zcl_native_handle_fleet_link_probe &&
+           spec->effect == ZCL_COMMAND_EFFECT_MUTATE &&
+           spec->risk == ZCL_COMMAND_RISK_DEV_MUTATION &&
+           spec->layer == ZCL_COMMAND_LAYER_OPS &&
+           spec->scope == ZCL_COMMAND_SCOPE_LOCAL &&
+           spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
+}

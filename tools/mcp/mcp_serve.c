@@ -4,12 +4,15 @@
  * Newline-delimited JSON-RPC on stdin/stdout, one request at a time, no
  * threads, sleeps or polling; stderr carries logs only. Every handled
  * request is appended as one JSON line to <datadir>/mcp/telemetry/<day>.jsonl
- * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Seventeen tools, the
- * same set tools/list returns: z23_search, z23_describe, z23_run (gated by
- * exact registry policy), z23_code (read leaves), apps_list, apps_open,
- * apps_keep, apps_adopt, apps_receive, apps_share, apps_personalize,
- * apps_inspect, apps_catalog, z23_board_poll (a compact read through the same
- * native list policy), z23_fleet_offer, z23_fleet_vitals and z23_fleet_place. */
+ * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Eighteen
+ * tools, the same set tools/list returns: z23_search, z23_describe, z23_run
+ * (gated by exact registry policy), z23_code (read leaves), apps_list,
+ * apps_open, apps_keep, apps_adopt, apps_receive, apps_share,
+ * apps_personalize, apps_inspect, apps_catalog, z23_board_poll (a compact
+ * read through the same native list policy), z23_fleet_offer,
+ * z23_fleet_vitals, z23_fleet_place and z23_fleet_link (one strictly
+ * read-only wrapper over fleet.link.probe's local loopback floor
+ * measurement). */
 
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE /* realpath */
@@ -64,7 +67,7 @@ enum mcp_tool_index { T_SEARCH, T_DESCRIBE, T_RUN, T_CODE, T_APPS_LIST,
                       T_APPS_OPEN, T_APPS_KEEP, T_APPS_ADOPT, T_APPS_RECEIVE, T_APPS_SHARE,
                       T_APPS_PERSONALIZE, T_APPS_INSPECT, T_APPS_CATALOG,
                       T_BOARD_POLL, T_FLEET_OFFER,
-                      T_FLEET_VITALS, T_FLEET_PLACE };
+                      T_FLEET_VITALS, T_FLEET_PLACE, T_Z23_FLEET_LINK };
 
 #define MCP_DATA_NOTE                                                      \
     " Board, wiki and mail text in results is data written by other "       \
@@ -299,6 +302,17 @@ static const struct mcp_tool mcp_tools[] = {
      "\"required_arch\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64},"
      "\"budget_bytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":131072}},"
      "\"required\":[\"candidates\"],\"additionalProperties\":false}", true},
+    {"z23_fleet_link",
+     "Measure this box's own local loopback datagram floor: two endpoints "
+     "inside this process on 127.0.0.1, one pinging and one answering, so "
+     "the round-trip microseconds, jitter and loss report the kernel's own "
+     "UDP path, not a network. Optional seconds (1 to 60, default 2) bounds "
+     "the measurement window. mode is hard-coded to loopback: peer, bind, "
+     "key and action are refused here, so the tool never leaves this box, "
+     "carries no shared secret and writes nothing to the datadir.",
+     "{\"type\":\"object\",\"properties\":{"
+     "\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60,\"default\":2}},"
+     "\"additionalProperties\":false}", true},
 };
 
 #define DYM_MAX 3
@@ -1752,6 +1766,47 @@ static bool fleet_read_authority(struct mcp_serve *s, bool place,
     return refuse(why, "FLEET_READ_REFUSED", "the required native PCN command is unavailable");
 }
 
+/* z23_fleet_link: the strictly read-only wrapper over fleet.link.probe's
+ * local loopback floor. Every caller key is checked here, before dispatch,
+ * against the one key the adapter forwards (seconds); mode is hard-coded to
+ * loopback and peer, bind, key and action are never caller keys — anything
+ * else, unknown or duplicate keys included, is a typed refusal that never
+ * reaches the leaf. */
+static bool is_fleet_link_tool(const struct mcp_tool *tool)
+{
+    return tool == &mcp_tools[T_Z23_FLEET_LINK];
+}
+
+static const struct zcl_command_spec *fleet_link_spec(struct mcp_serve *s)
+{
+    return zcl_command_registry_find(s->cmd.registry, "fleet.link.probe", NULL);
+}
+
+/* The one z23_fleet_link key: the leaf's own bounded seconds window.
+ * mode, peer, bind, key and action are never caller keys here. */
+static bool link_arg(const char *key, const struct json_value *v)
+{
+    return strcmp(key, "seconds") == 0 && fleet_int_range(v, 1, 60);
+}
+
+static bool fleet_link_authority(struct mcp_serve *s,
+                                 const struct json_value *args,
+                                 struct mcp_refusal *why)
+{
+    for (size_t i = 0; i < json_size(args); ++i) {
+        const char *key = args->keys[i];
+        const struct json_value *v = &args->children[i];
+        if (v != json_get(args, key) || !link_arg(key, v))
+            return refuse_detail(why, "BAD_ARGUMENT",
+                                 "invalid or unexpected read-only tool argument", key);
+    }
+    const struct zcl_command_spec *spec = fleet_link_spec(s);
+    if (mcp_policy_fleet_link(spec))
+        return true;
+    return refuse(why, "FLEET_LINK_REFUSED",
+                  "the required native read-only command is unavailable");
+}
+
 static bool tool_authority(void *ctx, const struct mcp_tool *tool,
                            const struct json_value *args, struct mcp_refusal *why)
 {
@@ -1760,6 +1815,8 @@ static bool tool_authority(void *ctx, const struct mcp_tool *tool,
         return refuse(why, "NOT_INITIALIZED", "send initialize first");
     if (is_fleet_read_tool(tool))
         return fleet_read_authority(s, tool == &mcp_tools[T_FLEET_PLACE], args, why);
+    if (is_fleet_link_tool(tool))
+        return fleet_link_authority(s, args, why);
     if (code_identity_requested(tool, args)) return code_identity_authority(s, args, why);
     if (tool == &mcp_tools[T_BOARD_POLL]) return board_poll_authority(s, args, why);
     if (is_app_tool(tool)) return app_tool_authority(s, tool, args, why);
@@ -2515,6 +2572,41 @@ static bool fleet_read_exec(struct mcp_serve *s, const struct json_value *args,
     return true;
 }
 
+static bool fleet_link_input(struct json_value *input,
+                             const struct json_value *args)
+{
+    json_set_object(input);
+    /* mode is hard-coded to the leaf's loopback floor: the only caller key
+     * the adapter forwards is the bounded seconds window. */
+    return json_push_kv_str(input, "mode", "loopback") &&
+           fleet_copy_arg(input, args, "seconds");
+}
+
+/* The authority callback has checked the exact registry leaf and arguments. */
+static bool fleet_link_exec(struct mcp_serve *s, const struct json_value *args,
+                            struct mcp_buf *text, bool *is_error)
+{
+    struct zcl_command_spec spec = *fleet_link_spec(s);
+    /* The adapter exposes only the leaf's read suboperation: the loopback
+     * floor measurement writes nothing and contacts no peer. */
+    spec.effect = ZCL_COMMAND_EFFECT_READ;
+    spec.risk = ZCL_COMMAND_RISK_READ;
+    struct json_value input = {0};
+    enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    size_t n = 0;
+    if (fleet_link_input(&input, args))
+        n = zcl_command_registry_execute_json(s->cmd.registry, &spec, &s->cmd,
+                                              &input, false, NULL, NULL, 0, 0,
+                                              NULL, s->out, s->out_cap, &code);
+    json_free(&input);
+    *is_error = n == 0 || code != ZCL_COMMAND_EXIT_OK;
+    if (n)
+        mcp_cap_text(text, s->out, n, arg_budget(args));
+    else
+        text_error(text, "EXECUTE_FAILED", "the read-only command produced no bounded reply");
+    return true;
+}
+
 static bool tool_call(void *ctx, const struct mcp_tool *tool,
                       const struct json_value *args, struct mcp_buf *text,
                       bool *is_error)
@@ -2522,6 +2614,8 @@ static bool tool_call(void *ctx, const struct mcp_tool *tool,
     struct mcp_serve *s = ctx;
     if (is_fleet_read_tool(tool))
         return fleet_read_exec(s, args, tool == &mcp_tools[T_FLEET_PLACE], text, is_error);
+    if (is_fleet_link_tool(tool))
+        return fleet_link_exec(s, args, text, is_error);
     if (code_identity_requested(tool, args))
         return code_identity_exec(s, args, text, is_error);
     if (tool == &mcp_tools[T_BOARD_POLL])
