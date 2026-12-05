@@ -252,7 +252,18 @@ static bool csv_ev_is(const struct csv_ev *e, int n, const char *text)
 enum { CSV_LEG_NULL = 0, CSV_LEG_H, CSV_LEG_UNKNOWN };
 enum { CSV_SEED_NONE = 0, CSV_SEED_DERIVED, CSV_SEED_DERIVED_NOANCHOR,
        CSV_SEED_FINALIZED };
-enum { CSV_DIR_NONE = 0, CSV_DIR_CHAINSTATE, CSV_DIR_CHAINSTATE_FILE };
+enum { CSV_DIR_NONE = 0, CSV_DIR_CHAINSTATE, CSV_DIR_CHAINSTATE_FILE,
+       CSV_DIR_NULL, CSV_DIR_EMPTY, CSV_DIR_TRUNCATED_PREFIX,
+       CSV_DIR_EXACT_CHAINSTATE, CSV_DIR_OVER_BY_ONE };
+enum { CSV_META_OK = 0, CSV_META_SHORT_APPLIED, CSV_META_NO_MIGRATION,
+       CSV_META_ONE_APPLIED };
+enum { CSV_ROW_OK = 0, CSV_ROW_SHORT_HASH, CSV_ROW_LONG_HASH,
+       CSV_ROW_TEXT_HASH, CSV_ROW_NOT_OK, CSV_ROW_BAD_STATUS };
+
+/* Mirrors the validator's private "<datadir>/chainstate" path buffer
+ * (chain_state_validator.c cs_path): 1024 bytes hold a 1023-char path. */
+#define CSV_CS_PATH_CAP 1024
+#define CSV_CS_SUFFIX_LEN 11   /* strlen("/chainstate") */
 
 struct csv_case {
     int chain_n;       /* csv_build_chain(n); 0 = no chain, tip NULL */
@@ -262,6 +273,10 @@ struct csv_case {
     int seed_h;        /* height of the seeded derived / finalized tip */
     int hash_h;        /* seeded hash is pattern hash_h; 0 = seed_h */
     int flip;          /* 1 + index of a seeded hash byte to corrupt */
+    uint8_t flip_mask; /* XOR mask for flip/flip2; 0 = 0x5A */
+    int flip2;         /* optional second corrupted byte (same mask) */
+    int meta;          /* CSV_META_*: corrupt coins_kv authority metadata */
+    int row;           /* CSV_ROW_*: corrupt the seeded anchor row */
     bool add;          /* extra indexed block with pattern hash add_h */
     int add_h;
     int add_nheight;
@@ -269,6 +284,7 @@ struct csv_case {
     bool add_parent;   /* extra block gets a pprev parent */
     int add_parent_nheight; /* the parent's stored nHeight */
     bool null_phash;   /* NULL the active tip's phashBlock during the call */
+    bool tip_neg;      /* active tip's nHeight := -1 during the call */
     int dir;           /* CSV_DIR_* */
 };
 
@@ -313,12 +329,81 @@ static bool csv_seed_coins_kv(sqlite3 *db, const struct csv_case *c,
             tip_finalize_stage_seed_anchor(c->seed_h, hash, false));
 }
 
+static bool csv_seed_witness(const struct csv_case *c,
+                             const uint8_t hash[32]);
+static bool csv_corrupt_anchor_row(const struct csv_case *c);
+static bool csv_corrupt_meta(const struct csv_case *c);
+
+/* Seed the witness the case names, then damage its row when asked. */
 static bool csv_seed_store(const struct csv_case *c)
 {
     uint8_t hash[32] = {0};
     hash[0] = (uint8_t)(c->hash_h ? c->hash_h : c->seed_h);
     hash[3] = 0xBB;
-    if (c->flip) hash[c->flip - 1] ^= 0x5A;
+    uint8_t mask = c->flip_mask ? c->flip_mask : 0x5A;
+    if (c->flip) hash[c->flip - 1] ^= mask;
+    if (c->flip2) hash[c->flip2 - 1] ^= mask;
+    return csv_seed_witness(c, hash) && csv_corrupt_anchor_row(c) &&
+           csv_corrupt_meta(c);
+}
+
+/* Damage the coins_kv authority metadata AFTER the faithful seed (the
+ * seeder itself refuses a malformed frontier). */
+static bool csv_corrupt_meta(const struct csv_case *c)
+{
+    static const uint8_t four[4] = {50, 0, 0, 0};    /* h=49 in 4 bytes */
+    static const uint8_t one[8] = {1, 0, 0, 0, 0, 0, 0, 0};
+    sqlite3 *db = progress_store_db();
+    switch (c->meta) {
+    case CSV_META_OK:
+        return true;
+    case CSV_META_SHORT_APPLIED:
+        return progress_meta_set(db, COINS_APPLIED_HEIGHT_KEY, four,
+                                 sizeof(four));
+    case CSV_META_NO_MIGRATION:
+        return progress_meta_delete(db, COINS_KV_MIGRATION_COMPLETE_KEY);
+    case CSV_META_ONE_APPLIED:
+        return progress_meta_set(db, COINS_APPLIED_HEIGHT_KEY, one,
+                                 sizeof(one));
+    default:
+        return false;
+    }
+}
+
+/* Damage the seeded anchor row AFTER it is written faithfully: a short,
+ * long or TEXT hash blob, ok=0, or an unknown status. */
+static bool csv_corrupt_anchor_row(const struct csv_case *c)
+{
+    static const char *const sql[] = {
+        NULL,
+        "UPDATE tip_finalize_log SET tip_hash = ? WHERE height = ?",
+        "UPDATE tip_finalize_log SET tip_hash = ? WHERE height = ?",
+        "UPDATE tip_finalize_log SET tip_hash = 'text' WHERE height = ?",
+        "UPDATE tip_finalize_log SET ok = 0 WHERE height = ?",
+        "UPDATE tip_finalize_log SET status = 'bogus' WHERE height = ?",
+    };
+    if (c->row == CSV_ROW_OK) return true;
+    sqlite3 *db = progress_store_db();
+    sqlite3_stmt *st = NULL;
+    if (!db || c->row <= 0 || c->row >= (int)(sizeof(sql) / sizeof(sql[0])))
+        return false;
+    if (sqlite3_prepare_v2(db, sql[c->row], -1, &st, NULL) != SQLITE_OK)
+        return false;
+    uint8_t blob[33] = {0};
+    bool has_blob = c->row == CSV_ROW_SHORT_HASH ||
+                    c->row == CSV_ROW_LONG_HASH;
+    if (has_blob)
+        sqlite3_bind_blob(st, 1, blob,
+                          c->row == CSV_ROW_SHORT_HASH ? 31 : 33,
+                          SQLITE_STATIC);
+    sqlite3_bind_int(st, has_blob ? 2 : 1, c->seed_h);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+static bool csv_seed_witness(const struct csv_case *c,
+                             const uint8_t hash[32])
+{
     if (c->seed != CSV_SEED_FINALIZED)
         return csv_seed_coins_kv(progress_store_db(), c, hash);
     char sql[160];
@@ -330,6 +415,52 @@ static bool csv_seed_store(const struct csv_case *c)
                == SQLITE_OK;
 }
 
+/* Extend base (an existing directory) with nested directories until buf
+ * holds exactly want_len characters. False when a level cannot be created
+ * or the length is unreachable. */
+static bool csv_mkdir_to_length(const char *base, char *buf, size_t n,
+                                size_t want_len)
+{
+    size_t w = strlen(base);
+    if (w == 0 || w + 1 >= n || w + 1 >= want_len) return false;
+    memcpy(buf, base, w + 1);
+    while (w < want_len) {
+        size_t rem = want_len - w;      /* characters still to append */
+        /* A level costs "/" + comp chars; 202 would strand one char. */
+        size_t comp = rem == 202 ? 199 : rem <= 201 ? rem - 1 : 200;
+        int k = snprintf(buf + w, n - w, "/%0*d", (int)comp, 0);
+        if (k < 0 || (size_t)k != comp + 1 || mkdir(buf, 0700) != 0)
+            return false;
+        w += (size_t)k;
+    }
+    return true;
+}
+
+/* A datadir of an exact length, so the validator's "<datadir>/chainstate"
+ * boundary is exercised from both sides:
+ *   TRUNCATED_PREFIX: D is 1023 chars and the datadir is "<D>/nope", so a
+ *     silently truncated join names D (a real directory).
+ *   EXACT_CHAINSTATE: "<D>/chainstate" is a real directory of 1023 chars
+ *     and still fits the path buffer whole.
+ *   OVER_BY_ONE: "<D>/chainstate" is a real directory that needs 1024
+ *     chars: it exists, but the path cannot be built. */
+static bool csv_long_datadir(int dir, const char *pdir, char *out, size_t n)
+{
+    bool trunc = dir == CSV_DIR_TRUNCATED_PREFIX;
+    size_t want = trunc ? CSV_CS_PATH_CAP - 1
+                        : CSV_CS_PATH_CAP - 1 - CSV_CS_SUFFIX_LEN +
+                          (dir == CSV_DIR_OVER_BY_ONE ? 1 : 0);
+    if (!csv_mkdir_to_length(pdir, out, n, want)) return false;
+    size_t w = strlen(out);
+    if (trunc) {
+        int k = snprintf(out + w, n - w, "/nope");
+        return k > 0 && (size_t)k < n - w;
+    }
+    char joined[CSV_CS_PATH_CAP + 1];
+    int k = snprintf(joined, sizeof(joined), "%s/chainstate", out);
+    return k > 0 && (size_t)k < sizeof(joined) && mkdir(joined, 0700) == 0;
+}
+
 static bool csv_make_datadir(const struct csv_case *c, const char *pdir,
                              char *out, size_t n)
 {
@@ -337,6 +468,14 @@ static bool csv_make_datadir(const struct csv_case *c, const char *pdir,
     char cs[400];
     snprintf(cs, sizeof(cs), "%s/chainstate", pdir);
     if (c->dir == CSV_DIR_CHAINSTATE) return mkdir(cs, 0700) == 0;
+    if (c->dir == CSV_DIR_EMPTY) {
+        out[0] = '\0';
+        return true;
+    }
+    if (c->dir == CSV_DIR_TRUNCATED_PREFIX ||
+        c->dir == CSV_DIR_EXACT_CHAINSTATE ||
+        c->dir == CSV_DIR_OVER_BY_ONE)
+        return csv_long_datadir(c->dir, pdir, out, n);
     if (c->dir == CSV_DIR_CHAINSTATE_FILE) {
         FILE *f = fopen(cs, "w");
         if (!f) return false;
@@ -394,7 +533,7 @@ static bool csv_run_case(const struct csv_case *c,
                          struct boot_validation_result *out)
 {
     char pdir[256] = {0};
-    char datadir[320] = {0};
+    char datadir[CSV_CS_PATH_CAP + 64] = {0};
     memset(out, 0, sizeof(*out));
     if (!test_mkdtemp(pdir, sizeof(pdir), "csv_case")) return false;
 
@@ -408,9 +547,11 @@ static bool csv_run_case(const struct csv_case *c,
         struct block_index *tip = active_chain_tip(&ms.chain_active);
         const struct uint256 *saved = tip ? tip->phashBlock : NULL;
         if (c->null_phash && tip) tip->phashBlock = NULL;
+        if (c->tip_neg && tip) tip->nHeight = -1;
         memset(&g_csv_fail, 0, sizeof(g_csv_fail));
         memset(&g_csv_rec, 0, sizeof(g_csv_rec));
-        *out = validate_coins_chain_agreement(&ms, &cache, datadir);
+        *out = validate_coins_chain_agreement(
+            &ms, &cache, c->dir == CSV_DIR_NULL ? NULL : datadir);
         if (c->null_phash && tip) tip->phashBlock = saved;
     }
     coins_view_cache_free(&cache);
@@ -701,6 +842,18 @@ static int csv_empty_chain_cases(void)
     CSV_CHECK("csv: reset_coins_to_genesis event reports chain height 0",
               csv_ev_is(&g_csv_rec, 1, "action=reset_coins_to_genesis "
                         "reason=coins_not_in_index chain_h=0"));
+
+    /* A present tip at a negative height is corrupt, never genesis: with
+     * null coins it must be refused, never pass as BOOT_OK. */
+    ok = csv_run_case(&(struct csv_case){ .chain_n = 1,
+              .tip_neg = true }, &r);
+    CSV_CHECK("csv: corrupt tip h=-1 + null coins -> WIPE_WAIT, never BOOT_OK",
+              csv_v(ok, &r, BOOT_RECOVER_WIPE_WAIT, -1, -1) &&
+              uint256_is_null(&r.coins_hash) && g_csv_rec.n == 0);
+    CSV_CHECK("csv: corrupt tip h=-1 emits one refusal event",
+              csv_ev_is(&g_csv_fail, 1,
+                        "invalid_tip_height chain_h=-1 action=wipe_wait "
+                        "reason=negative_height"));
     return failures;
 }
 
@@ -780,6 +933,225 @@ static int csv_genesis_derived_cases(void)
     return failures;
 }
 
+/* ── Startup-integrity cases ─────────────────────────────────────────── */
+
+#define CSV_REFUSED_EVENT \
+    "coins_empty chain_h=49 action=wipe_wait reason=datadir_path_refused"
+
+/* The datadir probe must never manufacture REIMPORT from an unusable
+ * datadir: the fallback is the conservative wipe-and-resync verdict. */
+static int csv_datadir_cases(void)
+{
+    int failures = 0;
+    struct boot_validation_result r;
+
+    /* Boundary, fitting side: "<datadir>/chainstate" is 1023 chars. */
+    bool ok = csv_run_case(&(struct csv_case){ .chain_n = 50,
+                  .dir = CSV_DIR_EXACT_CHAINSTATE }, &r);
+    CSV_CHECK("csv: 1023-char chainstate path that fits whole -> REIMPORT",
+              csv_v(ok, &r, BOOT_RECOVER_REIMPORT, 49, -1));
+
+    /* Boundary, refusing side: the directory exists but needs 1024 chars. */
+    ok = csv_run_case(&(struct csv_case){ .chain_n = 50,
+             .dir = CSV_DIR_OVER_BY_ONE }, &r);
+    CSV_CHECK("csv: 1024-char chainstate path -> WIPE_WAIT + refused event",
+              csv_v(ok, &r, BOOT_RECOVER_WIPE_WAIT, 49, -1) &&
+              csv_ev_is(&g_csv_fail, 1, CSV_REFUSED_EVENT));
+
+    /* Overlong datadir whose truncated 1023-char join IS a directory. */
+    ok = csv_run_case(&(struct csv_case){ .chain_n = 50,
+             .dir = CSV_DIR_TRUNCATED_PREFIX }, &r);
+    CSV_CHECK("csv: overlong datadir -> WIPE_WAIT, not the truncated path",
+              csv_v(ok, &r, BOOT_RECOVER_WIPE_WAIT, 49, -1));
+    CSV_CHECK("csv: overlong datadir -> datadir_path_refused event",
+              csv_ev_is(&g_csv_fail, 1, CSV_REFUSED_EVENT));
+
+    ok = csv_run_case(&(struct csv_case){ .chain_n = 50,
+             .dir = CSV_DIR_NULL }, &r);
+    CSV_CHECK("csv: NULL datadir -> WIPE_WAIT + datadir_path_refused event",
+              csv_v(ok, &r, BOOT_RECOVER_WIPE_WAIT, 49, -1) &&
+              csv_ev_is(&g_csv_fail, 1, CSV_REFUSED_EVENT));
+
+    ok = csv_run_case(&(struct csv_case){ .chain_n = 50,
+             .dir = CSV_DIR_EMPTY }, &r);
+    CSV_CHECK("csv: empty datadir -> WIPE_WAIT (never probes /chainstate)",
+              csv_v(ok, &r, BOOT_RECOVER_WIPE_WAIT, 49, -1) &&
+              csv_ev_is(&g_csv_fail, 1, CSV_REFUSED_EVENT));
+    return failures;
+}
+
+/* Flip exactly one bit of the seeded witness hash; count the runs that do
+ * not yield `want`. */
+static int csv_single_bit_refusals(struct csv_case base,
+                                   enum boot_recovery_action want)
+{
+    int bad = 0;
+    for (int bit = 0; bit < 256; bit++) {
+        struct csv_case c = base;
+        c.flip = (bit >> 3) + 1;
+        c.flip_mask = (uint8_t)(1u << (bit & 7));
+        struct boot_validation_result r;
+        if (!csv_run_case(&c, &r) || r.action != want) bad++;
+    }
+    return bad;
+}
+
+/* One flipped bit anywhere in a witness hash must refuse the AGREE. */
+static int csv_single_bit_cases(void)
+{
+    int failures = 0;
+    struct boot_validation_result r;
+    struct csv_case derived = { .chain_n = 50, .legacy = CSV_LEG_H,
+                                .legacy_h = 20, .seed = CSV_SEED_DERIVED,
+                                .seed_h = 49 };
+    struct csv_case finalized = { .chain_n = 100, .legacy = CSV_LEG_H,
+                                  .legacy_h = 50,
+                                  .seed = CSV_SEED_FINALIZED,
+                                  .seed_h = 99 };
+    struct csv_case commit = { .chain_n = 50, .seed = CSV_SEED_DERIVED,
+                               .seed_h = 49 };
+
+    CSV_CHECK("csv: derived witness: all 256 single-bit hash mismatches refused",
+              csv_single_bit_refusals(derived,
+                                      BOOT_RECOVER_RESET_CHAIN) == 0);
+    CSV_CHECK("csv: finalized witness: all 256 single-bit hash mismatches refused",
+              csv_single_bit_refusals(finalized,
+                                      BOOT_RECOVER_RESET_CHAIN) == 0);
+    CSV_CHECK("csv: commit-derived: all 256 single-bit hash mismatches refused",
+              csv_single_bit_refusals(commit, BOOT_RECOVER_WIPE_WAIT) == 0);
+
+    /* Two differing bytes cancel in an XOR-folded accumulator; the compare
+     * must still see the mismatch (OR-folds the per-byte XORs). */
+    struct csv_case c = derived;
+    c.flip = 1;
+    c.flip2 = 32;
+    bool ok = csv_run_case(&c, &r);
+    CSV_CHECK("csv: derived hash differs in bytes 0 and 31 -> RESET_CHAIN",
+              csv_v(ok, &r, BOOT_RECOVER_RESET_CHAIN, CSV_ANY, 20));
+    c = finalized;
+    c.flip = 4;
+    c.flip2 = 29;
+    c.flip_mask = 0x80;
+    ok = csv_run_case(&c, &r);
+    CSV_CHECK("csv: finalized hash differs in bytes 3 and 28 -> RESET_CHAIN",
+              csv_v(ok, &r, BOOT_RECOVER_RESET_CHAIN, CSV_ANY, 50));
+    return failures;
+}
+
+/* Corrupt or partial durable state and invalid index metadata must never
+ * reach an AGREE verdict; each refusal names its cause. */
+static int csv_corrupt_metadata_cases(void)
+{
+    int failures = 0;
+    struct boot_validation_result r;
+    struct csv_case derived = { .chain_n = 50, .legacy = CSV_LEG_H,
+                                .legacy_h = 20,
+                                .seed = CSV_SEED_DERIVED_NOANCHOR,
+                                .seed_h = 49 };
+    static const struct { int meta; const char *name; } metas[] = {
+        { CSV_META_SHORT_APPLIED, "csv: 4-byte applied-height blob -> RESET_CHAIN" },
+        { CSV_META_NO_MIGRATION, "csv: missing migration stamp -> RESET_CHAIN" },
+        { CSV_META_ONE_APPLIED, "csv: applied height names genesis -> RESET_CHAIN" },
+    };
+    for (size_t i = 0; i < sizeof(metas) / sizeof(metas[0]); i++) {
+        struct csv_case c = derived;
+        c.meta = metas[i].meta;
+        bool ok = csv_run_case(&c, &r);
+        CSV_CHECK(metas[i].name,
+                  csv_v(ok, &r, BOOT_RECOVER_RESET_CHAIN, CSV_ANY, 20));
+    }
+
+    struct csv_case fin = { .chain_n = 100, .legacy = CSV_LEG_H,
+                            .legacy_h = 50, .seed = CSV_SEED_FINALIZED,
+                            .seed_h = 99 };
+    static const char *const rows[] = {
+        NULL,
+        "csv: 31-byte finalized hash blob -> RESET_CHAIN",
+        "csv: 33-byte finalized hash blob -> RESET_CHAIN",
+        "csv: TEXT finalized hash -> RESET_CHAIN",
+        "csv: finalized row ok=0 -> RESET_CHAIN",
+        "csv: finalized row unknown status -> RESET_CHAIN",
+    };
+    for (int row = CSV_ROW_SHORT_HASH; row <= CSV_ROW_BAD_STATUS; row++) {
+        struct csv_case c = fin;
+        c.row = row;
+        bool ok = csv_run_case(&c, &r);
+        CSV_CHECK(rows[row],
+                  csv_v(ok, &r, BOOT_RECOVER_RESET_CHAIN, CSV_ANY, 50));
+    }
+
+    /* Coins best indexed at a negative height: corrupt index metadata. */
+    bool ok = csv_run_case(&(struct csv_case){ .chain_n = 100,
+              .legacy = CSV_LEG_H, .legacy_h = 170, .add = true,
+              .add_h = 170, .add_nheight = -7 }, &r);
+    CSV_CHECK("csv: coins block indexed at a negative height -> WIPE_WAIT",
+              csv_v(ok, &r, BOOT_RECOVER_WIPE_WAIT, 99, -7));
+    CSV_CHECK("csv: negative coins height -> coins_height_invalid event",
+              csv_ev_is(&g_csv_fail, 1, "coins_chain_mismatch chain_h=99 "
+                                        "coins_h=-7 action=wipe_wait "
+                                        "reason=coins_height_invalid"));
+
+    ok = csv_run_case(&(struct csv_case){ .legacy = CSV_LEG_H,
+              .legacy_h = 7, .add = true, .add_h = 7,
+              .add_nheight = -7 }, &r);
+    CSV_CHECK("csv: empty chain + coins at a negative height -> cursor to genesis",
+              csv_v(ok, &r, BOOT_RECOVER_RESET_COINS_TO_GENESIS, 0, 0) &&
+              csv_hash_is(&r, 7, 0xBB));
+    CSV_CHECK("csv: empty chain negative coins height -> names the cause",
+              csv_ev_is(&g_csv_rec, 1,
+                        "action=reset_coins_to_genesis "
+                        "reason=coins_height_invalid chain_h=0 coins_h=-7"));
+    return failures;
+}
+
+/* NULL state is refused before anything is read. Runs LAST: before the
+ * guard this was a NULL dereference, which ends the whole binary. */
+static int csv_invalid_args_cases(void)
+{
+    int failures = 0;
+    struct main_state ms;
+    main_state_init(&ms);
+    csv_build_chain(&ms, 50);
+    struct coins_view_cache cache;
+    struct coins_view nv;
+    memset(&nv, 0, sizeof(nv));
+    coins_view_cache_init(&cache, &nv);
+    memset(&g_csv_fail, 0, sizeof(g_csv_fail));
+    memset(&g_csv_rec, 0, sizeof(g_csv_rec));
+
+    struct boot_validation_result r =
+        validate_coins_chain_agreement(NULL, &cache, "/nonexistent");
+    CSV_CHECK("csv: NULL main_state -> fail-closed WIPE_WAIT, null hash",
+              csv_v(true, &r, BOOT_RECOVER_WIPE_WAIT, 0, -1) &&
+              uint256_is_null(&r.coins_hash));
+    CSV_CHECK("csv: NULL main_state -> names the cause",
+              csv_ev_is(&g_csv_fail, 1,
+                        "invalid_args action=wipe_wait reason=null_main_state"));
+
+    memset(&g_csv_fail, 0, sizeof(g_csv_fail));
+    r = validate_coins_chain_agreement(&ms, NULL, "/nonexistent");
+    CSV_CHECK("csv: NULL coins view -> fail-closed WIPE_WAIT, null hash",
+              csv_v(true, &r, BOOT_RECOVER_WIPE_WAIT, 0, -1) &&
+              uint256_is_null(&r.coins_hash));
+    CSV_CHECK("csv: NULL coins view -> names the cause",
+              csv_ev_is(&g_csv_fail, 1,
+                        "invalid_args action=wipe_wait reason=null_coins_view"));
+
+    /* The refusals read nothing: the same state still validates. */
+    struct block_index *tip = active_chain_tip(&ms.chain_active);
+    if (tip && tip->phashBlock)
+        coins_view_cache_set_best_block(&cache, tip->phashBlock);
+    memset(&g_csv_fail, 0, sizeof(g_csv_fail));
+    memset(&g_csv_rec, 0, sizeof(g_csv_rec));
+    r = validate_coins_chain_agreement(&ms, &cache, "/nonexistent");
+    CSV_CHECK("csv: state still agrees after the refusals",
+              csv_v(true, &r, BOOT_OK, 49, 49) && csv_quiet());
+
+    coins_view_cache_free(&cache);
+    main_state_free(&ms);
+    return failures;
+}
+
 static int csv_mutant_cases(void)
 {
     int failures = 0;
@@ -801,6 +1173,10 @@ static int csv_mutant_cases(void)
     failures += csv_empty_chain_cases();
     failures += csv_empty_chain_indexed_cases();
     failures += csv_genesis_derived_cases();
+    failures += csv_datadir_cases();
+    failures += csv_single_bit_cases();
+    failures += csv_corrupt_metadata_cases();
+    failures += csv_invalid_args_cases();
     event_clear_observers(EV_BOOT_VALIDATION_FAILED);
     event_clear_observers(EV_RECOVERY_ACTION);
     return failures;

@@ -33,6 +33,77 @@
  * returns the appropriate recovery action.
  * Emits EV_BOOT_VALIDATION_FAILED on mismatch. */
 
+/* Constant-time 32-byte equality. Every byte is read and folded into one
+ * volatile accumulator, so the running time does not depend on where two
+ * block hashes first differ (memcmp stops at the first mismatch). The
+ * per-byte XORs are OR-folded: XOR-folding would cancel two differences.
+ * A NULL operand is "not equal", never a dereference. */
+static bool hash32_equal(const void *a, const void *b)
+{
+    if (!a || !b)
+        return false;
+    const volatile uint8_t *x = a;
+    const volatile uint8_t *y = b;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < 32; i++)
+        diff = (uint8_t)(diff | (uint8_t)(x[i] ^ y[i]));
+    return diff == 0;
+}
+
+/* Stable action token for the failure events. */
+static const char *boot_action_token(enum boot_recovery_action action)
+{
+    switch (action) {
+    case BOOT_RECOVER_RESET_CHAIN: return "reset_chain";
+    case BOOT_RECOVER_RESET_COINS_TO_CHAIN_TIP:
+        return "reset_coins_to_chain_tip";
+    case BOOT_RECOVER_RESET_COINS_TO_GENESIS:
+        return "reset_coins_to_genesis";
+    case BOOT_RECOVER_REIMPORT: return "reimport";
+    case BOOT_RECOVER_WIPE_WAIT: return "wipe_wait";
+    default: return "none";
+    }
+}
+
+/* ── Legacy LevelDB chainstate probe ─────────────────────────────────── */
+
+#define CS_PATH_CAP 1024
+
+enum chainstate_probe {
+    CHAINSTATE_ABSENT,   /* nothing to reimport there */
+    CHAINSTATE_DIR,      /* a directory: a reimport source exists */
+    CHAINSTATE_REFUSED,  /* unusable datadir: no path was probed */
+};
+
+/* Format "<datadir>/chainstate" and ask whether it is a directory. An
+ * overlong datadir is REFUSED, never truncated: a truncated path can name
+ * an unrelated directory and would manufacture a false REIMPORT. NULL and
+ * empty datadirs are refused for the same reason ("" would probe
+ * /chainstate). Each refusal says why. */
+static enum chainstate_probe probe_legacy_chainstate(const char *datadir)
+{
+    if (!datadir || datadir[0] == '\0') {
+        LOG_WARN("boot",
+                 "[boot] legacy chainstate probe refused: datadir is %s",
+                 datadir ? "empty" : "NULL");
+        return CHAINSTATE_REFUSED;
+    }
+    char cs_path[CS_PATH_CAP];
+    int n = snprintf(cs_path, sizeof(cs_path), "%s/chainstate", datadir);
+    if (n < 0 || (size_t)n >= sizeof(cs_path)) {
+        LOG_WARN("boot",
+                 "[boot] legacy chainstate probe refused: <datadir>/chainstate "
+                 "does not fit the %d-byte path buffer (snprintf returned "
+                 "%d) — a truncated path is never probed",
+                 (int)sizeof(cs_path), n);
+        return CHAINSTATE_REFUSED;
+    }
+    struct stat st;
+    if (stat(cs_path, &st) != 0)
+        return CHAINSTATE_ABSENT;
+    return S_ISDIR(st.st_mode) ? CHAINSTATE_DIR : CHAINSTATE_ABSENT;
+}
+
 /* Case 2 guard: the legacy coins.db view read null, but the DERIVED
  * coins-best (coins_kv authority, hash-verified) names the active tip.
  * Then the coins are not empty: the legacy key is a lagging projection.
@@ -43,7 +114,7 @@ static bool derived_best_is_active_tip(struct main_state *ms,
                                        const struct block_index *chain_tip)
 {
     int32_t d_h = -1;
-    uint8_t d_hash[32];
+    uint8_t d_hash[32] = {0};
     bool d_have = false;
     if (!chain_tip || !chain_tip->phashBlock)
         return false;
@@ -54,7 +125,7 @@ static bool derived_best_is_active_tip(struct main_state *ms,
     memcpy(dh.data, d_hash, sizeof(dh.data));
     struct block_index *db = block_map_find(&ms->map_block_index, &dh);
     return db && db->nHeight == d_h && chain_tip->nHeight == d_h &&
-           uint256_cmp(chain_tip->phashBlock, &dh) == 0;
+           hash32_equal(chain_tip->phashBlock, dh.data);
 }
 
 /* Case 2: legacy coins best read null while the chain has blocks. */
@@ -74,19 +145,22 @@ static struct boot_validation_result case_legacy_coins_empty(
         memcpy(&r.coins_hash, chain_tip->phashBlock, sizeof(r.coins_hash));
         return r;
     }
-    /* Check if LevelDB chainstate exists for reimport */
-    char cs_path[1024];
-    snprintf(cs_path, sizeof(cs_path), "%s/chainstate", datadir);
-    struct stat st;
-    if (stat(cs_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        r.action = BOOT_RECOVER_REIMPORT;
+    /* Is there a LevelDB chainstate to reimport from? An unusable datadir
+     * falls back to the conservative verdict instead of guessing. */
+    enum chainstate_probe probe = probe_legacy_chainstate(datadir);
+    r.action = probe == CHAINSTATE_DIR ? BOOT_RECOVER_REIMPORT
+                                       : BOOT_RECOVER_WIPE_WAIT;
+    if (probe == CHAINSTATE_REFUSED) {
+        /* The probe logs the operator-facing reason; the event carries a
+         * machine-readable token. */
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+            "coins_empty chain_h=%d action=%s reason=datadir_path_refused",
+            r.chain_height, boot_action_token(r.action));
     } else {
-        r.action = BOOT_RECOVER_WIPE_WAIT;
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+            "coins_empty chain_h=%d action=%s",
+            r.chain_height, boot_action_token(r.action));
     }
-    event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
-        "coins_empty chain_h=%d action=%s",
-        r.chain_height,
-        r.action == BOOT_RECOVER_REIMPORT ? "reimport" : "wipe_wait");
     return r;
 }
 
@@ -99,7 +173,8 @@ static int32_t tip_height_or_zero(const struct block_index *chain_tip)
 }
 
 /* True when the active chain is empty or its tip height is at or below
- * genesis (zero or negative). */
+ * genesis (zero or negative). A negative height is corrupt and is refused
+ * by the case handler before any genesis path. */
 static bool chain_at_or_below_genesis(const struct block_index *chain_tip)
 {
     return !chain_tip || chain_tip->nHeight <= 0;
@@ -111,7 +186,7 @@ static bool derived_best_indexed_at_height(struct main_state *ms,
                                            int32_t *d_h,
                                            struct uint256 *d_hash)
 {
-    uint8_t d_bytes[32];
+    uint8_t d_bytes[32] = {0};
     bool d_have = false;
     *d_h = -1;
     if (!reducer_frontier_derive_coins_best_now(d_h, d_bytes, &d_have) ||
@@ -179,6 +254,20 @@ static struct boot_validation_result case_chain_at_genesis(
             printf("Post-import: coins_best_block at h=0, no pprev "
                    "chain — will sync via P2P\n");
             r.action = BOOT_OK;
+        } else if (coins_block) {
+            /* Indexed, but its recorded height is negative: corrupt or
+             * unresolved metadata, so no height can be trusted from it.
+             * The coins set is no more placeable than an unknown best
+             * block: same cursor reset, but the event names the cause. */
+            printf("Chain at genesis, coins_best_block indexed at an "
+                   "invalid height h=%d — requesting genesis cursor reset\n",
+                   coins_block->nHeight);
+            event_emitf(EV_RECOVERY_ACTION, 0,
+                "action=reset_coins_to_genesis reason=coins_height_invalid "
+                "chain_h=%d coins_h=%d",
+                tip_height_or_zero(chain_tip), coins_block->nHeight);
+            r.action = BOOT_RECOVER_RESET_COINS_TO_GENESIS;
+            r.coins_height = 0;
         } else {
             /* coins_best_block not in block map. Ask the recovery
              * executor to move the cursor through CSR instead of
@@ -197,12 +286,40 @@ static struct boot_validation_result case_chain_at_genesis(
     return r;
 }
 
+/* Fail-closed verdict for a present tip whose recorded height is
+ * negative: corrupt index metadata, never an empty chain or genesis.
+ * Nothing else is read; the event names the cause. */
+static struct boot_validation_result refuse_corrupt_tip_height(
+    struct boot_validation_result r)
+{
+    r.action = BOOT_RECOVER_WIPE_WAIT;
+    r.coins_height = -1;
+    event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                "invalid_tip_height chain_h=%d action=wipe_wait "
+                "reason=negative_height",
+                r.chain_height);
+    return r;
+}
+
+/* Case 0, then Case 1. A present tip with a negative height is corrupt
+ * and is refused BEFORE the genesis case, whose null-coins path would
+ * otherwise pass it as BOOT_OK. An empty chain (NULL tip) or a tip at
+ * height 0 takes the genesis case unchanged. */
+static struct boot_validation_result case_chain_at_or_below_genesis(
+    struct main_state *ms, const struct block_index *chain_tip,
+    struct uint256 coins_best, struct boot_validation_result r)
+{
+    if (chain_tip && chain_tip->nHeight < 0)
+        return refuse_corrupt_tip_height(r);
+    return case_chain_at_genesis(ms, chain_tip, coins_best, r);
+}
+
 /* True when the active tip's hash equals coins_best_block. */
 static bool active_tip_hash_matches(const struct block_index *chain_tip,
                                     const struct uint256 *coins_best)
 {
     return chain_tip->phashBlock &&
-           uint256_cmp(chain_tip->phashBlock, coins_best) == 0;
+           hash32_equal(chain_tip->phashBlock, coins_best);
 }
 
 /* True when the active tip's height (and hash, when the derivation has a
@@ -211,7 +328,7 @@ static bool active_tip_hash_matches(const struct block_index *chain_tip,
 static bool tip_matches_derived_best(const struct block_index *chain_tip,
                                      int32_t *d_h, bool *d_have)
 {
-    uint8_t d_hash[32];
+    uint8_t d_hash[32] = {0};
     *d_h = -1;
     *d_have = false;
     if (!chain_tip->phashBlock)
@@ -220,7 +337,7 @@ static bool tip_matches_derived_best(const struct block_index *chain_tip,
         chain_tip->nHeight != *d_h)
         return false;
     return !*d_have ||
-           memcmp(d_hash, chain_tip->phashBlock->data, 32) == 0;
+           hash32_equal(d_hash, chain_tip->phashBlock->data);
 }
 
 /* True when the durable reducer-finalized tip matches the active tip's
@@ -229,9 +346,13 @@ static bool durable_tip_matches_active_tip(int fin_height,
                                            const uint8_t fin_hash[32],
                                            const struct block_index *chain_tip)
 {
+    /* A finalized tip is a real block: a negative height or a tip without
+     * a hash is corrupt metadata, never a match. */
+    if (!chain_tip || !chain_tip->phashBlock || fin_height < 0)
+        return false;
     if (fin_height != chain_tip->nHeight)
         return false;
-    return memcmp(fin_hash, chain_tip->phashBlock->data, 32) == 0;
+    return hash32_equal(fin_hash, chain_tip->phashBlock->data);
 }
 
 /* True when the coins_best block is indexed at or behind the active tip. */
@@ -250,8 +371,18 @@ static struct boot_validation_result case_coins_chain_mismatch(
     /* Case 4: Coins and chain disagree — find coins block in index */
     struct block_index *coins_block = block_map_find(
         &ms->map_block_index, &coins_best);
+    const char *detail = "";
 
-    if (coins_block) {
+    if (coins_block && coins_block->nHeight < 0) {
+        /* Indexed, but its recorded height is invalid (corrupt or
+         * unresolved metadata): "behind" or "ahead of" the tip cannot be
+         * read from it, and a chain reset to it is refused downstream (CSR
+         * rejects a negative height), which would leave the node running
+         * on an unresolved coins/chain disagreement. Fail closed. */
+        r.coins_height = coins_block->nHeight;
+        r.action = BOOT_RECOVER_WIPE_WAIT;
+        detail = " reason=coins_height_invalid";
+    } else if (coins_block) {
         r.coins_height = coins_block->nHeight;
         if (coins_block->nHeight <= chain_tip->nHeight) {
             /* Coins behind chain — reset chain to coins tip */
@@ -287,13 +418,23 @@ static struct boot_validation_result case_coins_chain_mismatch(
     }
 
     event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
-        "coins_chain_mismatch chain_h=%d coins_h=%d action=%s",
-        r.chain_height, r.coins_height,
-        r.action == BOOT_RECOVER_RESET_CHAIN ? "reset_chain" :
-        r.action == BOOT_RECOVER_RESET_COINS_TO_CHAIN_TIP ? "reset_coins_to_chain_tip" :
-        r.action == BOOT_RECOVER_RESET_COINS_TO_GENESIS ? "reset_coins_to_genesis" :
-        r.action == BOOT_RECOVER_REIMPORT ? "reimport" : "wipe_wait");
+        "coins_chain_mismatch chain_h=%d coins_h=%d action=%s%s",
+        r.chain_height, r.coins_height, boot_action_token(r.action), detail);
 
+    return r;
+}
+
+/* Fail-closed verdict for a NULL main_state or coins view: nothing is
+ * read, the result carries the conservative action and an unset hash, and
+ * the event names the missing argument. */
+static struct boot_validation_result refuse_missing_args(
+    bool missing_state, struct boot_validation_result r)
+{
+    r.action = BOOT_RECOVER_WIPE_WAIT;
+    r.coins_height = -1;
+    event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                "invalid_args action=wipe_wait reason=%s",
+                missing_state ? "null_main_state" : "null_coins_view");
     return r;
 }
 
@@ -304,6 +445,9 @@ struct boot_validation_result validate_coins_chain_agreement(
 {
     struct boot_validation_result r = {0};
 
+    if (!ms || !cvtip)
+        return refuse_missing_args(!ms, r);
+
     struct block_index *chain_tip = active_chain_tip(&ms->chain_active);
     struct uint256 coins_best;
     coins_view_cache_get_best_block(cvtip, &coins_best);
@@ -312,9 +456,10 @@ struct boot_validation_result validate_coins_chain_agreement(
     memcpy(&r.coins_hash, &coins_best, sizeof(r.coins_hash));
     r.coins_height = -1;
 
-    /* Case 1: Chain at genesis or empty */
+    /* Case 0/1: a corrupt tip below genesis is refused first; an empty
+     * chain or a tip at genesis takes Case 1. */
     if (chain_at_or_below_genesis(chain_tip)) {
-        return case_chain_at_genesis(ms, chain_tip, coins_best, r);
+        return case_chain_at_or_below_genesis(ms, chain_tip, coins_best, r);
     }
 
     /* Case 2: Coins DB empty but chain has blocks */
@@ -376,7 +521,7 @@ struct boot_validation_result validate_coins_chain_agreement(
     if (chain_tip->phashBlock) {
         sqlite3 *pdb = progress_store_db();
         int fin_height = -1;
-        uint8_t fin_hash[32];
+        uint8_t fin_hash[32] = {0};
         if (pdb) {
             if (tip_finalize_stage_resolve_durable_tip(pdb, &fin_height,
                                                        fin_hash)) {
