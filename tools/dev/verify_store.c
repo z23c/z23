@@ -94,10 +94,38 @@ static void vs_set(struct zcl_verify_store_result *out,
     out->reason = reason;
 }
 
+/* Digest, key and record-name equality never branch on the bytes compared:
+ * one XOR fold over volatile reads, with no early exit. */
+static bool vs_bytes_equal(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    const volatile uint8_t *x = a;
+    const volatile uint8_t *y = b;
+    uint8_t differ = 0;
+    for (size_t i = 0; i < n; ++i)
+        differ = (uint8_t)(differ | (uint8_t)(x[i] ^ y[i]));
+    return differ == 0;
+}
+
 static bool vs_mode(const struct stat *st, uid_t owner, mode_t type)
 {
     return st->st_uid == owner && (st->st_mode & S_IFMT) == type &&
            (st->st_mode & 0022) == 0;
+}
+
+/* A store file is exactly one regular file (never a FIFO, device,
+ * directory or socket), owned by `owner` and linked once. */
+static bool vs_regular(const struct stat *st, uid_t owner)
+{
+    return S_ISREG(st->st_mode) && st->st_uid == owner && st->st_nlink == 1;
+}
+
+/* Every store file is opened the same way: read-only, never through a
+ * symlink, never waiting on a FIFO or socket, closed on exec. The
+ * caller fstats the descriptor and applies vs_regular before reading. */
+static int vs_open_readonly(int parent, const char *name)
+{
+    return openat(parent, name,
+                  O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
 }
 
 static int vs_child_dir(int parent, const char *name, uid_t owner)
@@ -154,14 +182,13 @@ static const char *vs_read_file(int parent, const char *name, uid_t owner,
                                 size_t limit, size_t *total,
                                 struct vs_bytes *out)
 {
-    int fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW |
-                                     O_CLOEXEC);
+    int fd = vs_open_readonly(parent, name);
     if (fd < 0) return errno == ENOENT ? "store_artifact_missing"
-                                      : "store_file_unreadable";
+                                       : "store_file_unreadable";
     struct stat before;
     const char *why = NULL;
-    if (fstat(fd, &before) != 0 || !vs_mode(&before, owner, S_IFREG) ||
-        before.st_nlink != 1)
+    if (fstat(fd, &before) != 0 || !vs_regular(&before, owner) ||
+        (before.st_mode & 0022) != 0)
         why = "store_file_unsafe";
     else if (before.st_size < 0 || (uint64_t)before.st_size > limit ||
              (size_t)before.st_size > VS_MAX_TOTAL - *total)
@@ -199,7 +226,9 @@ static const char *vs_record_name_check(const struct vs_member *m,
     if (!m->record.p) return "store_record_missing";
     zcl_sha3_256(m->record.p, m->record.n, hash);
     zcl_hex_encode(hash, sizeof(hash), hex);
-    return strcmp(hex, name) == 0 ? NULL : "store_record_name_mismatch";
+    /* The caller has already required exactly VS_KEY_HEX hex digits. */
+    return vs_bytes_equal((const uint8_t *)hex, (const uint8_t *)name,
+                          VS_KEY_HEX) ? NULL : "store_record_name_mismatch";
 }
 
 static bool vs_dot_name(const char *name)
@@ -435,7 +464,7 @@ static bool vs_expected_ready(const struct zcl_verify_attest_expected *e)
            e->argv_norm.len <= ZCL_VERIFY_ATTEST_ARGV_MAX &&
            e->recorded_cwd.bytes && e->recorded_cwd.len > 0 &&
            e->recorded_cwd.len <= ZCL_VERIFY_ATTEST_CWD_MAX &&
-           memcmp(e->closure_sha3, zero, sizeof(zero)) != 0;
+           !vs_bytes_equal(e->closure_sha3, zero, sizeof(zero));
 }
 
 static int vs_open_store_lock(int base_fd, uid_t anchor_owner,
@@ -449,12 +478,11 @@ static int vs_open_store_lock(int base_fd, uid_t anchor_owner,
         if (locks_fd >= 0) (void)close(locks_fd);
         return -1;
     }
-    int fd = openat(locks_fd, "fixed_result.lock",
-                    O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int fd = vs_open_readonly(locks_fd, "fixed_result.lock");
     (void)close(locks_fd);
     struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || !vs_mode(&st, publisher, S_IFREG) ||
-        (st.st_mode & 0777) != 0644 || st.st_nlink != 1) {
+    if (fd < 0 || fstat(fd, &st) != 0 || !vs_regular(&st, publisher) ||
+        (st.st_mode & 0777) != 0644) {
         if (fd >= 0) (void)close(fd);
         vs_set(out, ZCL_VERIFY_STORE_COLD, "store_lock_unsafe");
         return -1;
@@ -538,8 +566,8 @@ static bool vs_read_policy_file(int fd, uid_t owner, uid_t *signer,
                                 uid_t *publisher, const char **why)
 {
     struct stat before, after;
-    if (fstat(fd, &before) != 0 || !vs_mode(&before, owner, S_IFREG) ||
-        (before.st_mode & 0777) != 0444 || before.st_nlink != 1 ||
+    if (fstat(fd, &before) != 0 || !vs_regular(&before, owner) ||
+        (before.st_mode & 0777) != 0444 ||
         before.st_size < 0 || before.st_size > 96) {
         *why = "store_policy_unsafe";
         return false;
@@ -567,8 +595,7 @@ static bool vs_site_policy(const struct vs_site *site, uid_t *signer,
 {
     int dir = vs_site_dir(site, vs_etc_path);
     if (dir < 0) { *why = "store_policy_path_unsafe"; return false; }
-    int fd = openat(dir, "store.policy", O_RDONLY | O_NONBLOCK | O_NOFOLLOW |
-                                           O_CLOEXEC);
+    int fd = vs_open_readonly(dir, "store.policy");
     bool ok = false;
     *why = "store_policy_missing";
     if (fd >= 0) ok = vs_read_policy_file(fd, site->owner, signer, publisher,
@@ -585,7 +612,7 @@ static bool vs_pins_equal(const struct zcl_fixed_result_v2_roots *a,
                           const struct zcl_fixed_result_v2_roots *b)
 {
     for (size_t i = 0; i < ZCL_FR_ROOT_COUNT; ++i) {
-        if (memcmp(zcl_fr_root_at(a, i), zcl_fr_root_at(b, i), 32u) != 0)
+        if (!vs_bytes_equal(zcl_fr_root_at(a, i), zcl_fr_root_at(b, i), 32u))
             return false;
     }
     return true;
@@ -611,8 +638,8 @@ static void vs_refresh_hit(const struct vs_site *site, uid_t signer,
     if (site && !pins_current) pins_why = "store_pins_changed";
     bool key_current = zcl_verify_attest_trust_root_load(NULL, box, &current,
                                                           &why) &&
-        memcmp(root->verifier_pubkey, current.verifier_pubkey,
-               ZCL_VERIFY_ATTEST_PUBKEY_BYTES) == 0;
+        vs_bytes_equal(root->verifier_pubkey, current.verifier_pubkey,
+                       ZCL_VERIFY_ATTEST_PUBKEY_BYTES);
     if (policy_current && pins_current && key_current)
         return;
     free(out->object); free(out->depfile); free(out->stderr_bytes);
@@ -666,6 +693,10 @@ static void vs_lookup_at(int base_fd, uid_t anchor_owner, uid_t signer,
                                     &expected->recorded_cwd,
                                     expected->pp_sha3,
                                     expected->closure_sha3, key);
+    /* Only openat's own ENOENT means the key is absent. Without the reset
+     * an earlier lookup's ENOENT could label an unsafe key directory,
+     * which this walk refuses after opening it, as an absent key. */
+    errno = 0;
     key_fd = vs_child_dir(store_fd, key, req->publisher);
     if (key_fd < 0) {
         vs_set(out, ZCL_VERIFY_STORE_COLD,
@@ -696,9 +727,8 @@ done:
  * read by descriptor. Every framing or value fault keeps its contract token. */
 static bool vs_pins_qualified(const struct stat *st, uid_t owner)
 {
-    return vs_mode(st, owner, S_IFREG) && (st->st_mode & 0777) == 0444 &&
-           st->st_nlink == 1 && st->st_size > 0 &&
-           st->st_size <= (off_t)VS_MAX_PINS;
+    return vs_regular(st, owner) && (st->st_mode & 0777) == 0444 &&
+           st->st_size > 0 && st->st_size <= (off_t)VS_MAX_PINS;
 }
 
 static bool vs_pins_bytes(int fd, uint8_t *bytes, size_t len)
@@ -716,10 +746,9 @@ static bool vs_pins_bytes(int fd, uint8_t *bytes, size_t len)
 static const char *vs_pins_read(int dir, uid_t owner,
                                 struct zcl_fixed_result_v2_roots *out)
 {
-    int fd = openat(dir, VS_PINS_FILE, O_RDONLY | O_NONBLOCK | O_NOFOLLOW |
-                                         O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? "store_pins_missing"
-                                      : "store_pins_unsafe";
+    int fd = vs_open_readonly(dir, VS_PINS_FILE);
+    if (fd < 0)
+        return errno == ENOENT ? "store_pins_missing" : "store_pins_unsafe";
     struct stat before, after;
     uint8_t bytes[VS_MAX_PINS];
     const char *why = NULL;

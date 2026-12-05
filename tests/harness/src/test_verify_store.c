@@ -8,6 +8,7 @@
 int test_verify_store(void) { return 0; }
 #else
 #include "base/hex.h"
+#include "base/safe_alloc.h"
 #include "crypto/ed25519.h"
 #include "sha3/sha3.h"
 #include "verify_attest.h"
@@ -169,6 +170,83 @@ static bool vs_remove_observation(const struct vs_fixture *f,
     return rmdir(dir) == 0;
 }
 
+/* One stored child of an observation, saved whole so a test can replace
+ * it and later put the exact bytes back. */
+struct vs_saved {
+    uint8_t *bytes;
+    size_t len;
+};
+
+static bool vs_child_path(const struct vs_fixture *f, const char *name,
+                          const char *child, char path[PATH_MAX])
+{
+    char dir[PATH_MAX];
+    return vs_path(dir, f->key_dir, name) && vs_path(path, dir, child);
+}
+
+static bool vs_save(const struct vs_fixture *f, const char *name,
+                    const char *child, struct vs_saved *s)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    s->bytes = NULL;
+    s->len = 0;
+    if (!vs_child_path(f, name, child, path) || stat(path, &st) != 0)
+        return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    /* One spare byte keeps an empty child a present buffer. */
+    s->len = st.st_size > 0 ? (size_t)st.st_size : 0u;
+    s->bytes = zcl_malloc(s->len + 1u, "verify store saved child");
+    size_t at = 0;
+    while (s->bytes && at < s->len) {
+        ssize_t n = read(fd, s->bytes + at, s->len - at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        at += (size_t)n;
+    }
+    bool ok = close(fd) == 0;
+    if (!s->bytes || at != s->len) ok = false;
+    if (!ok) {
+        free(s->bytes);
+        s->bytes = NULL;
+    }
+    return ok;
+}
+
+/* Remove whatever sits at path: a directory, link, FIFO or file. An
+ * absent path is already gone. */
+static bool vs_remove_any(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    return S_ISDIR(st.st_mode) ? rmdir(path) == 0 : unlink(path) == 0;
+}
+
+/* The saved bytes again, as a fresh file linked once. */
+static bool vs_put_back(const struct vs_fixture *f, const char *name,
+                        const char *child, const struct vs_saved *s)
+{
+    char path[PATH_MAX];
+    return vs_child_path(f, name, child, path) && vs_remove_any(path) &&
+           vs_write(path, s->bytes, s->len, 0644);
+}
+
+enum vs_swap { VS_SWAP_DIR, VS_SWAP_FIFO, VS_SWAP_LINK };
+
+/* Replace one stored child by something that is not a publisher-owned
+ * regular file. */
+static bool vs_swap(const struct vs_fixture *f, const char *name,
+                    const char *child, enum vs_swap kind)
+{
+    char path[PATH_MAX];
+    if (!vs_child_path(f, name, child, path) || !vs_remove_any(path))
+        return false;
+    if (kind == VS_SWAP_DIR) return mkdir(path, 0755) == 0;
+    if (kind == VS_SWAP_FIFO) return mkfifo(path, 0644) == 0;
+    return symlink(f->pubfile, path) == 0;
+}
+
 static int vs_remove_fixture_entry(const char *path, const struct stat *st,
                                    int type, struct FTW *walk)
 {
@@ -202,6 +280,20 @@ static bool vs_expect(const struct vs_fixture *f, bool same_uid,
 {
     struct zcl_verify_store_result r = vs_lookup(f, same_uid);
     bool ok = vs_reason(&r, verdict, reason);
+    zcl_verify_store_result_release(&r);
+    return ok;
+}
+
+/* A lookup that must HIT: the exact object bytes, under the lock. */
+static bool vs_hit(const struct vs_fixture *f)
+{
+    struct zcl_verify_store_result r = vs_lookup(f, true);
+    bool ok = r.verdict == ZCL_VERIFY_STORE_HIT && r.reason == NULL &&
+              r.lock_fd >= 0 && r.object_len == sizeof(VS_OBJ) - 1u &&
+              r.object && memcmp(r.object, VS_OBJ, r.object_len) == 0;
+    if (!ok)
+        fprintf(stderr, "expected a HIT, got %d %s\n", (int)r.verdict,
+                r.reason ? r.reason : "(none)");
     zcl_verify_store_result_release(&r);
     return ok;
 }
@@ -642,6 +734,288 @@ static int vs_test_signers(struct vs_fixture *f)
     return failures;
 }
 
+/* Every child, each way it can stop being a publisher-owned regular file.
+ * O_NONBLOCK makes the FIFO open return at once (it would otherwise wait
+ * for a writer forever) and fstat refuses every kind before a byte is
+ * read; the lost record alone leaves the scan incomplete. */
+static int vs_test_entry_kinds(struct vs_fixture *f)
+{
+    static const char *const k_children[] = {"attest.bin", "object.o",
+        "deps.d", "stderr.bin", "launch.bin"};
+    static const enum zcl_verify_store_verdict k_verdict[] = {
+        ZCL_VERIFY_STORE_BLOCK, ZCL_VERIFY_STORE_COLD,
+        ZCL_VERIFY_STORE_COLD, ZCL_VERIFY_STORE_COLD,
+        ZCL_VERIFY_STORE_COLD};
+    static const char *const k_not_file[] = {"store_scan_incomplete",
+        "store_file_unsafe", "store_file_unsafe", "store_file_unsafe",
+        "store_file_unsafe"};
+    static const char *const k_link[] = {"store_scan_incomplete",
+        "store_file_unreadable", "store_file_unreadable",
+        "store_file_unreadable", "store_file_unreadable"};
+    int failures = 0;
+    TEST("verify store: a directory, FIFO or symlink in place of any "
+         "stored entry refuses without blocking") {
+        for (size_t i = 0; i < sizeof(k_children) / sizeof(k_children[0]); ++i) {
+            struct vs_saved saved;
+            ASSERT(vs_save(f, f->pass_name, k_children[i], &saved));
+            for (enum vs_swap kind = VS_SWAP_DIR; kind <= VS_SWAP_LINK; ++kind) {
+                const char *why = kind == VS_SWAP_LINK ? k_link[i]
+                                                       : k_not_file[i];
+                ASSERT(vs_swap(f, f->pass_name, k_children[i], kind));
+                ASSERT(vs_expect(f, true, k_verdict[i], why));
+            }
+            ASSERT(vs_put_back(f, f->pass_name, k_children[i], &saved));
+            free(saved.bytes);
+            ASSERT(vs_hit(f));
+        }
+        /* The observation directory refuses as a symlink, and the
+         * publication lock as a FIFO. */
+        char dir[PATH_MAX], aside[PATH_MAX];
+        ASSERT(vs_path(dir, f->key_dir, f->pass_name));
+        ASSERT(vs_path(aside, f->store, "saved-observation"));
+        ASSERT(rename(dir, aside) == 0);
+        ASSERT(symlink(aside, dir) == 0);
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_BLOCK,
+                         "store_scan_incomplete"));
+        ASSERT(unlink(dir) == 0);
+        ASSERT(rename(aside, dir) == 0);
+        ASSERT(unlink(f->lock) == 0);
+        ASSERT(mkfifo(f->lock, 0644) == 0);
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         "store_lock_unsafe"));
+        ASSERT(unlink(f->lock) == 0);
+        ASSERT(vs_write(f->lock, "", 0, 0644));
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Content addressing and the signature are independent refusals. The
+ * record's last byte is a signature byte, so one flipped bit keeps the
+ * frame intact: under the old name the digest refuses it, and under its
+ * true digest the signature still does. */
+static int vs_test_tamper(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: one flipped bit or one cut byte in any stored "
+         "entry refuses by content") {
+        struct vs_saved saved;
+        uint8_t hash[SHA3_256_OUTPUT_SIZE];
+        char digest[65], dir[PATH_MAX], moved[PATH_MAX];
+        const char *receipt_bound = ZCL_FR_WHY_RECEIPT_ARTIFACT;
+        ASSERT(vs_save(f, f->pass_name, "attest.bin", &saved));
+        saved.bytes[saved.len - 1u] ^= 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "attest.bin", &saved));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         "store_record_name_mismatch"));
+        zcl_sha3_256(saved.bytes, saved.len, hash);
+        zcl_hex_encode(hash, sizeof(hash), digest);
+        ASSERT(vs_path(dir, f->key_dir, f->pass_name));
+        ASSERT(vs_path(moved, f->key_dir, digest));
+        ASSERT(rename(dir, moved) == 0);
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         ZCL_VERIFY_ATTEST_WHY_SIGNATURE_INVALID));
+        ASSERT(rename(moved, dir) == 0);
+        saved.bytes[saved.len - 1u] ^= 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "attest.bin", &saved));
+        free(saved.bytes);
+        ASSERT(vs_hit(f));
+
+        /* The launch receipt binds the object digest before admission. */
+        size_t whole;
+        ASSERT(vs_save(f, f->pass_name, "object.o", &saved));
+        whole = saved.len;
+        saved.bytes[saved.len / 2u] ^= 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "object.o", &saved));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD, receipt_bound));
+        saved.bytes[whole / 2u] ^= 1u;
+        saved.len -= 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "object.o", &saved));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD, receipt_bound));
+        saved.len = whole;
+        ASSERT(vs_put_back(f, f->pass_name, "object.o", &saved));
+        free(saved.bytes);
+        ASSERT(vs_hit(f));
+
+        ASSERT(vs_save(f, f->pass_name, "deps.d", &saved));
+        whole = saved.len;
+        saved.bytes[saved.len / 2u] ^= 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "deps.d", &saved));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD, receipt_bound));
+        saved.bytes[whole / 2u] ^= 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "deps.d", &saved));
+        free(saved.bytes);
+        ASSERT(vs_hit(f));
+
+        /* stderr.bin is empty: one appended byte is its smallest change. */
+        ASSERT(vs_save(f, f->pass_name, "stderr.bin", &saved));
+        ASSERT(saved.len == 0);
+        saved.bytes[0] = 'x';
+        saved.len = 1u;
+        ASSERT(vs_put_back(f, f->pass_name, "stderr.bin", &saved));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD, receipt_bound));
+        saved.len = 0u;
+        ASSERT(vs_put_back(f, f->pass_name, "stderr.bin", &saved));
+        free(saved.bytes);
+        ASSERT(vs_hit(f));
+
+        /* launch.bin cut in half is a truncated frame. */
+        ASSERT(vs_save(f, f->pass_name, "launch.bin", &saved));
+        whole = saved.len;
+        saved.len /= 2u;
+        ASSERT(vs_put_back(f, f->pass_name, "launch.bin", &saved));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         ZCL_FR_WHY_TRUNCATED));
+        saved.len = whole;
+        ASSERT(vs_put_back(f, f->pass_name, "launch.bin", &saved));
+        free(saved.bytes);
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Descriptors this process holds above stderr. A refusal must not change
+ * the count; a HIT holds exactly one more until release. */
+static long vs_open_fds(void)
+{
+    long count = 0;
+    for (int fd = 3; fd < 1024; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0) ++count;
+    return count;
+}
+
+static bool vs_zeroed(const uint8_t *bytes, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+        if (bytes[i] != 0) return false;
+    return true;
+}
+
+/* A refusal hands back nothing: no bytes, no lock, no key, and a reason. */
+static bool vs_refused_clean(const struct zcl_verify_store_result *r)
+{
+    return r->verdict != ZCL_VERIFY_STORE_HIT && r->reason &&
+           r->lock_fd == -1 && r->object == NULL && r->object_len == 0 &&
+           r->depfile == NULL && r->depfile_len == 0 &&
+           r->stderr_bytes == NULL && r->stderr_len == 0 &&
+           vs_zeroed((const uint8_t *)r->store_key, sizeof(r->store_key)) &&
+           vs_zeroed((const uint8_t *)r->record_sha3, sizeof(r->record_sha3)) &&
+           vs_zeroed(r->verifier_pubkey, sizeof(r->verifier_pubkey));
+}
+
+/* One refused lookup: the named verdict, nothing handed back, and the
+ * same descriptor count as before (`fds`). */
+static bool vs_refusal_clean(const struct vs_fixture *f,
+                             enum zcl_verify_store_verdict verdict,
+                             const char *reason, long fds)
+{
+    struct zcl_verify_store_result r = vs_lookup(f, true);
+    bool ok = vs_reason(&r, verdict, reason) && vs_refused_clean(&r);
+    if (!ok)
+        fprintf(stderr, "refusal: %d %s\n", (int)r.verdict,
+                r.reason ? r.reason : "(none)");
+    zcl_verify_store_result_release(&r);
+    return ok && vs_open_fds() == fds && r.object == NULL && r.lock_fd == -1;
+}
+
+static long vs_tree_entries;
+
+static int vs_count_entry(const char *path, const struct stat *st, int type,
+                          struct FTW *walk)
+{
+    (void)path; (void)st; (void)type; (void)walk;
+    ++vs_tree_entries;
+    return 0;
+}
+
+/* Every file, directory and link under root, links not followed. */
+static long vs_tree_count(const char *root)
+{
+    vs_tree_entries = 0;
+    return nftw(root, vs_count_entry, 8, FTW_PHYS) == 0 ? vs_tree_entries
+                                                        : -1;
+}
+
+/* A refusal must hand back nothing and hold nothing: the caller receives
+ * a cleared result, the descriptor count is unchanged, and the reader
+ * leaves the store exactly as it found it. */
+static int vs_test_teardown(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: every refusal returns nothing held and leaves the "
+         "store untouched") {
+        char aside[PATH_MAX];
+        struct zcl_verify_store_result r;
+        long fds = vs_open_fds(), entries = vs_tree_count(f->root);
+        ASSERT(entries > 0);
+        /* A HIT holds exactly the publication lock, until release. */
+        r = vs_lookup(f, true);
+        ASSERT(r.verdict == ZCL_VERIFY_STORE_HIT);
+        ASSERT(r.lock_fd >= 0);
+        ASSERT_EQ(vs_open_fds(), fds + 1);
+        zcl_verify_store_result_release(&r);
+        ASSERT(r.lock_fd == -1);
+        ASSERT(r.object == NULL && r.object_len == 0 && r.reason != NULL);
+        ASSERT_EQ(vs_open_fds(), fds);
+        /* Unqualified arguments refuse before anything is opened, and a
+         * NULL result pointer is refused without being touched. */
+        zcl_verify_store_lookup_fixture(f->root, (unsigned)geteuid(),
+                                         (unsigned)geteuid(), true, NULL,
+                                         &f->vc.pins, &f->box, &r);
+        ASSERT(vs_reason(&r, ZCL_VERIFY_STORE_COLD,
+                         "store_expected_unqualified"));
+        ASSERT(vs_refused_clean(&r));
+        zcl_verify_store_result_release(&r);
+        zcl_verify_store_lookup_fixture(f->root, (unsigned)geteuid(),
+                                         (unsigned)geteuid(), true,
+                                         &f->expected, &f->vc.pins,
+                                         &f->box, NULL);
+        zcl_verify_store_lookup(&f->expected, &f->box, NULL);
+        zcl_verify_store_result_release(NULL);
+        ASSERT_EQ(vs_open_fds(), fds);
+        /* An absent key leaves ENOENT in errno. The next lookup opens a
+         * key it must refuse for its mode, and must not read that stale
+         * ENOENT as an absent key. */
+        ASSERT(vs_path(aside, f->store, "saved-key"));
+        ASSERT(rename(f->key_dir, aside) == 0);
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         "attest_no_observation"));
+        ASSERT(errno == ENOENT);
+        ASSERT(rename(aside, f->key_dir) == 0);
+        ASSERT(chmod(f->key_dir, 0775) == 0);
+        errno = ENOENT; /* what the lookup above left behind */
+        ASSERT(vs_refusal_clean(f, ZCL_VERIFY_STORE_COLD,
+                                "store_key_unsafe", fds));
+        ASSERT(chmod(f->key_dir, 0755) == 0);
+        /* Refused entries hand back nothing either. */
+        struct vs_saved saved;
+        ASSERT(vs_save(f, f->pass_name, "object.o", &saved));
+        ASSERT(vs_swap(f, f->pass_name, "object.o", VS_SWAP_FIFO));
+        ASSERT(vs_refusal_clean(f, ZCL_VERIFY_STORE_COLD,
+                                "store_file_unsafe", fds));
+        ASSERT(vs_swap(f, f->pass_name, "object.o", VS_SWAP_LINK));
+        ASSERT(vs_refusal_clean(f, ZCL_VERIFY_STORE_COLD,
+                                "store_file_unreadable", fds));
+        ASSERT(vs_put_back(f, f->pass_name, "object.o", &saved));
+        free(saved.bytes);
+        /* A lock held elsewhere: a BLOCK that holds nothing. */
+        int lock_fd = open(f->lock, O_RDONLY | O_CLOEXEC);
+        ASSERT(lock_fd >= 0);
+        ASSERT(flock(lock_fd, LOCK_EX | LOCK_NB) == 0);
+        ASSERT(vs_refusal_clean(f, ZCL_VERIFY_STORE_BLOCK,
+                                "store_lock_unavailable", fds + 1));
+        ASSERT(close(lock_fd) == 0);
+        /* Nothing was created, removed or left behind. */
+        ASSERT_EQ(vs_tree_count(f->root), entries);
+        ASSERT_EQ(vs_open_fds(), fds);
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static bool vs_restore_pass_record(const struct vs_fixture *f,
                                    const char *path)
 {
@@ -712,6 +1086,9 @@ int test_verify_store(void)
     if (!failures) failures += vs_test_production(&f);
     if (!failures) failures += vs_test_bounds(&f);
     if (!failures) failures += vs_test_signers(&f);
+    if (!failures) failures += vs_test_entry_kinds(&f);
+    if (!failures) failures += vs_test_tamper(&f);
+    if (!failures) failures += vs_test_teardown(&f);
     if (!failures) failures += vs_test_conflicts(&f);
     (void)unsetenv(VS_KEY_ENV);
     if (f.root[0])
