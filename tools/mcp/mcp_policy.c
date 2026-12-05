@@ -517,3 +517,20 @@ bool mcp_policy_fleet_link(const struct zcl_command_spec *spec)
            spec->scope == ZCL_COMMAND_SCOPE_LOCAL &&
            spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
 }
+
+bool mcp_policy_fleet_link_route(const struct zcl_command_spec *spec)
+{
+    if (!spec || !spec->path)
+        return false;
+    if (strcmp(spec->path, "fleet.link.route") != 0)
+        return false;
+    if (spec->handler != zcl_native_handle_fleet_link_route)
+        return false;
+    if (spec->effect != ZCL_COMMAND_EFFECT_READ ||
+        spec->risk != ZCL_COMMAND_RISK_READ)
+        return false;
+    if (spec->scope != ZCL_COMMAND_SCOPE_LOCAL)
+        return false;
+    return spec->layer == ZCL_COMMAND_LAYER_OPS &&
+           spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
+}

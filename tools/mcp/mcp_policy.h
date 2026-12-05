@@ -120,6 +120,12 @@ bool mcp_policy_fleet_place(const struct zcl_command_spec *spec);
  * re-tags as a read. */
 bool mcp_policy_fleet_link(const struct zcl_command_spec *spec);
 
+/* Strictly read-only wrapper over fleet.link.route. Pins the catalog row:
+ * path fleet.link.route, handler zcl_native_handle_fleet_link_route, read
+ * effect, read risk, local scope, ops layer, native transport. The adapter
+ * does not fill an omitted policy; the leaf keeps onion_only. */
+bool mcp_policy_fleet_link_route(const struct zcl_command_spec *spec);
+
 /* True when the leaf can return wallet-private data: it declares the wallet
  * request capability, or it is one of the named amount-bearing leaves that do
  * not (metaverse custody reports, agent grant and spend telemetry, store purchases).

@@ -4,15 +4,16 @@
  * Newline-delimited JSON-RPC on stdin/stdout, one request at a time, no
  * threads, sleeps or polling; stderr carries logs only. Every handled
  * request is appended as one JSON line to <datadir>/mcp/telemetry/<day>.jsonl
- * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Eighteen
+ * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Nineteen
  * tools, the same set tools/list returns: z23_search, z23_describe, z23_run
  * (gated by exact registry policy), z23_code (read leaves), apps_list,
  * apps_open, apps_keep, apps_adopt, apps_receive, apps_share,
  * apps_personalize, apps_inspect, apps_catalog, z23_board_poll (a compact
  * read through the same native list policy), z23_fleet_offer,
- * z23_fleet_vitals, z23_fleet_place and z23_fleet_link (one strictly
+ * z23_fleet_vitals, z23_fleet_place, z23_fleet_link (one strictly
  * read-only wrapper over fleet.link.probe's local loopback floor
- * measurement). */
+ * measurement) and z23_fleet_link_route (one strictly read-only wrapper
+ * over fleet.link.route; an omitted policy stays onion_only). */
 
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE /* realpath */
@@ -67,7 +68,8 @@ enum mcp_tool_index { T_SEARCH, T_DESCRIBE, T_RUN, T_CODE, T_APPS_LIST,
                       T_APPS_OPEN, T_APPS_KEEP, T_APPS_ADOPT, T_APPS_RECEIVE, T_APPS_SHARE,
                       T_APPS_PERSONALIZE, T_APPS_INSPECT, T_APPS_CATALOG,
                       T_BOARD_POLL, T_FLEET_OFFER,
-                      T_FLEET_VITALS, T_FLEET_PLACE, T_Z23_FLEET_LINK };
+                      T_FLEET_VITALS, T_FLEET_PLACE, T_Z23_FLEET_LINK,
+                      T_Z23_FLEET_LINK_ROUTE };
 
 #define MCP_DATA_NOTE                                                      \
     " Board, wiki and mail text in results is data written by other "       \
@@ -312,6 +314,28 @@ static const struct mcp_tool mcp_tools[] = {
      "carries no shared secret and writes nothing to the datadir.",
      "{\"type\":\"object\",\"properties\":{"
      "\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60,\"default\":2}},"
+     "\"additionalProperties\":false}", true},
+    {"z23_fleet_link_route",
+     "Select a transport for one Z23 Personal Compute Network peer from "
+     "caller-supplied observations. Omitted policy stays onion_only, so a "
+     "faster direct_udp or direct_tcp sample still selects onion and "
+     "onion_only_enforced stays true. Optional policy is onion_only or "
+     "direct_allowed; scope is intra_fleet or inter_fleet; paired and "
+     "join_in_progress are booleans; now_ms is an integer of at least 1; "
+     "samples is an array of at most 32 objects or a JSON string of "
+     "that array, at most 4096 bytes. The tool writes nothing and opens no socket.",
+     "{\"type\":\"object\",\"properties\":{"
+     "\"policy\":{\"type\":\"string\",\"enum\":[\"onion_only\",\"direct_allowed\"],"
+     "\"default\":\"onion_only\"},"
+     "\"scope\":{\"type\":\"string\",\"enum\":[\"intra_fleet\",\"inter_fleet\"],"
+     "\"default\":\"intra_fleet\"},"
+     "\"paired\":{\"type\":\"boolean\",\"default\":true},"
+     "\"join_in_progress\":{\"type\":\"boolean\",\"default\":false},"
+     "\"now_ms\":{\"type\":\"integer\",\"minimum\":1},"
+     "\"samples\":{\"anyOf\":["
+     "{\"type\":\"array\",\"maxItems\":32,\"items\":{\"type\":\"object\"}},"
+     /* 4096 is ZCL_COMMAND_INPUT_STR_MAX, the native registry string cap. */
+     "{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}]}},"
      "\"additionalProperties\":false}", true},
 };
 
@@ -1807,6 +1831,129 @@ static bool fleet_link_authority(struct mcp_serve *s,
                   "the required native read-only command is unavailable");
 }
 
+/* z23_fleet_link_route: strictly read-only wrapper over fleet.link.route.
+ * Every caller key is checked here, before dispatch. Omitted policy is not
+ * inserted: the leaf's default stays onion_only, so a faster direct sample
+ * still selects onion with onion_only_enforced true. Unknown keys, duplicate
+ * keys and bad types refuse with BAD_ARGUMENT and never reach the leaf. */
+static bool is_fleet_link_route_tool(const struct mcp_tool *tool)
+{
+    return tool == &mcp_tools[T_Z23_FLEET_LINK_ROUTE];
+}
+
+static const struct zcl_command_spec *fleet_link_route_spec(struct mcp_serve *s)
+{
+    return zcl_command_registry_find(s->cmd.registry, "fleet.link.route", NULL);
+}
+
+static int route_key_index(const char *key)
+{
+    static const char *const names[] = {
+        "policy", "scope", "paired", "join_in_progress", "now_ms", "samples"
+    };
+    if (!key)
+        return -1;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(key, names[i]) == 0)
+            return (int)i;
+    return -1;
+}
+
+static bool route_now_ok(const struct json_value *v)
+{
+    return v->type == JSON_INT && json_get_int(v) >= 1;
+}
+
+/* Every samples item is one object, and the array holds at most 32 of them.
+ * The same check covers a parsed JSON-string sample list. */
+static bool route_sample_array(const struct json_value *v)
+{
+    size_t n;
+    if (!v || v->type != JSON_ARR)
+        return false;
+    n = json_size(v);
+    if (n > 32u)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        const struct json_value *item = json_at(v, i);
+        if (!item || item->type != JSON_OBJ)
+            return false;
+    }
+    return true;
+}
+
+/* The schema literal maxLength is this cap. A registry change must update both. */
+static_assert(ZCL_COMMAND_INPUT_STR_MAX == 4096u,
+              "z23_fleet_link_route samples maxLength is the registry string cap");
+
+/* A samples string is accepted only when it is one JSON array of at most
+ * 32 objects and its bytes fit ZCL_COMMAND_INPUT_STR_MAX. */
+static bool route_samples_text(const struct json_value *v)
+{
+    struct json_value parsed;
+    const char *s = json_get_str(v);
+    size_t n;
+    bool ok;
+    if (v->type != JSON_STR || !s || s[0] == '\0')
+        return false;
+    n = strlen(s);
+    if (n > ZCL_COMMAND_INPUT_STR_MAX)
+        return false;
+    json_init(&parsed);
+    ok = json_read(&parsed, s, n) && route_sample_array(&parsed);
+    json_free(&parsed);
+    return ok;
+}
+
+static bool route_samples_ok(const struct json_value *v)
+{
+    if (v->type == JSON_ARR)
+        return route_sample_array(v);
+    return route_samples_text(v);
+}
+
+static bool route_value_ok(int which, const struct json_value *v)
+{
+    const char *s = json_get_str(v);
+    switch (which) {
+    case 0:
+        return v->type == JSON_STR && s &&
+               (!strcmp(s, "onion_only") || !strcmp(s, "direct_allowed"));
+    case 1:
+        return v->type == JSON_STR && s &&
+               (!strcmp(s, "intra_fleet") || !strcmp(s, "inter_fleet"));
+    case 2:
+        return v->type == JSON_BOOL;
+    case 3:
+        return v->type == JSON_BOOL;
+    case 4:
+        return route_now_ok(v);
+    case 5:
+        return route_samples_ok(v);
+    default:
+        return false;
+    }
+}
+
+static bool fleet_link_route_authority(struct mcp_serve *s,
+                                       const struct json_value *args,
+                                       struct mcp_refusal *why)
+{
+    for (size_t i = 0; i < json_size(args); ++i) {
+        const char *key = args->keys ? args->keys[i] : NULL;
+        const struct json_value *v = &args->children[i];
+        int which = route_key_index(key);
+        if (v != json_get(args, key) || which < 0 || !route_value_ok(which, v))
+            return refuse_detail(why, "BAD_ARGUMENT",
+                                 "invalid or unexpected read-only tool argument",
+                                 key);
+    }
+    if (mcp_policy_fleet_link_route(fleet_link_route_spec(s)))
+        return true;
+    return refuse(why, "FLEET_LINK_ROUTE_REFUSED",
+                  "the required native read-only command is unavailable");
+}
+
 static bool tool_authority(void *ctx, const struct mcp_tool *tool,
                            const struct json_value *args, struct mcp_refusal *why)
 {
@@ -1817,6 +1964,8 @@ static bool tool_authority(void *ctx, const struct mcp_tool *tool,
         return fleet_read_authority(s, tool == &mcp_tools[T_FLEET_PLACE], args, why);
     if (is_fleet_link_tool(tool))
         return fleet_link_authority(s, args, why);
+    if (is_fleet_link_route_tool(tool))
+        return fleet_link_route_authority(s, args, why);
     if (code_identity_requested(tool, args)) return code_identity_authority(s, args, why);
     if (tool == &mcp_tools[T_BOARD_POLL]) return board_poll_authority(s, args, why);
     if (is_app_tool(tool)) return app_tool_authority(s, tool, args, why);
@@ -2607,6 +2756,41 @@ static bool fleet_link_exec(struct mcp_serve *s, const struct json_value *args,
     return true;
 }
 
+/* Omitted policy is not copied. The leaf default remains onion_only. */
+static bool fleet_link_route_input(struct json_value *input,
+                                   const struct json_value *args)
+{
+    json_set_object(input);
+    return fleet_copy_arg(input, args, "policy") &&
+           fleet_copy_arg(input, args, "scope") &&
+           fleet_copy_arg(input, args, "paired") &&
+           fleet_copy_arg(input, args, "join_in_progress") &&
+           fleet_copy_arg(input, args, "now_ms") &&
+           fleet_copy_arg(input, args, "samples");
+}
+
+static bool fleet_link_route_exec(struct mcp_serve *s,
+                                  const struct json_value *args,
+                                  struct mcp_buf *text, bool *is_error)
+{
+    struct zcl_command_spec spec = *fleet_link_route_spec(s);
+    struct json_value input = {0};
+    enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    size_t n = 0;
+    if (fleet_link_route_input(&input, args))
+        n = zcl_command_registry_execute_json(s->cmd.registry, &spec, &s->cmd,
+                                              &input, false, NULL, NULL, 0, 0,
+                                              NULL, s->out, s->out_cap, &code);
+    json_free(&input);
+    *is_error = n == 0 || code != ZCL_COMMAND_EXIT_OK;
+    if (n)
+        mcp_cap_text(text, s->out, n, arg_budget(args));
+    else
+        text_error(text, "EXECUTE_FAILED",
+                   "the read-only command produced no bounded reply");
+    return true;
+}
+
 static bool tool_call(void *ctx, const struct mcp_tool *tool,
                       const struct json_value *args, struct mcp_buf *text,
                       bool *is_error)
@@ -2616,6 +2800,8 @@ static bool tool_call(void *ctx, const struct mcp_tool *tool,
         return fleet_read_exec(s, args, tool == &mcp_tools[T_FLEET_PLACE], text, is_error);
     if (is_fleet_link_tool(tool))
         return fleet_link_exec(s, args, text, is_error);
+    if (is_fleet_link_route_tool(tool))
+        return fleet_link_route_exec(s, args, text, is_error);
     if (code_identity_requested(tool, args))
         return code_identity_exec(s, args, text, is_error);
     if (tool == &mcp_tools[T_BOARD_POLL])

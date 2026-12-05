@@ -820,13 +820,13 @@ static bool ms_named_readonly(struct ms *m, const char *want)
 static int case_list(struct ms *m)
 {
     int failures = 0;
-    TEST_CASE("tools/list holds the eighteen tools in registration order") {
+    TEST_CASE("tools/list holds the nineteen tools in registration order") {
         static const char *const ordered[] = {
             "z23_search", "z23_describe", "z23_run", "z23_code",
             "apps_list", "apps_open", "apps_keep", "apps_adopt", "apps_receive",
             "apps_share", "apps_personalize", "apps_inspect", "apps_catalog",
             "z23_board_poll", "z23_fleet_offer", "z23_fleet_vitals", "z23_fleet_place",
-            "z23_fleet_link"
+            "z23_fleet_link", "z23_fleet_link_route"
         };
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
@@ -842,6 +842,9 @@ static int case_list(struct ms *m)
         ASSERT(ms_named_readonly(m, "z23_fleet_vitals"));
         ASSERT(ms_named_readonly(m, "z23_fleet_place"));
         ASSERT(ms_named_readonly(m, "z23_fleet_link"));
+        ASSERT(ms_named_readonly(m, "z23_fleet_link_route"));
+        /* samples string cap is the native registry bound, not 65536. */
+        ASSERT(has(m, "\"maxLength\":4096"));
         ASSERT(has(m, "\"name\":\"apps_list\"") && has(m, "\"name\":\"apps_open\""));
         ASSERT(has(m, "\"name\":\"apps_keep\""));
         ASSERT(has(m, "\"name\":\"apps_adopt\""));
@@ -976,6 +979,171 @@ static int case_fleet_link(struct ms *m)
         /* Non-object arguments are refused before the authority runs. */
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
                           "\"params\":{\"name\":\"z23_fleet_link\",\"arguments\":7}}"));
+        ASSERT(has(m, "arguments must be an object") && has(m, "-32602"));
+    } TEST_END
+    return failures;
+}
+
+/* One legal onion observation, padded with JSON whitespace so the parsed
+ * samples string is exactly body_len bytes. Quotes in the object are
+ * escaped in the outer document; the cap applies to the parsed string.
+ * body_len == ZCL_COMMAND_INPUT_STR_MAX still dispatches; one byte over
+ * is refused before the leaf runs. */
+static bool ms_route_padded_samples(char *buf, size_t cap, size_t body_len)
+{
+    static const char object[] =
+        "{\"transport\":\"onion\",\"reachable\":true,\"rtt_us\":90000,\"loss_pct_x100\":0}";
+    static const char prefix[] = "{\"samples\":\"";
+    size_t object_n = sizeof object - 1u;
+    size_t pre = sizeof prefix - 1u;
+    size_t quotes = 0;
+    size_t pad;
+    size_t o;
+    if (body_len < object_n + 2u)
+        return false;
+    for (o = 0; o < object_n; o++)
+        if (object[o] == '"')
+            quotes++;
+    pad = body_len - object_n - 2u;
+    /* prefix + '[' + escaped object + spaces + ']' + '"' + '}' + NUL */
+    if (pre + object_n + quotes + pad + 4u >= cap)
+        return false;
+    memcpy(buf, prefix, pre);
+    o = pre;
+    buf[o++] = '[';
+    for (size_t i = 0; i < object_n; i++) {
+        if (object[i] == '"')
+            buf[o++] = '\\';
+        buf[o++] = object[i];
+    }
+    memset(buf + o, ' ', pad);
+    o += pad;
+    buf[o++] = ']';
+    buf[o++] = '"';
+    buf[o++] = '}';
+    buf[o] = '\0';
+    return true;
+}
+
+static bool ms_route_samples_len(const char *args, size_t want)
+{
+    struct json_value doc;
+    const char *text;
+    const struct json_value *samples;
+    bool ok;
+    json_init(&doc);
+    ok = json_read(&doc, args, strlen(args));
+    samples = json_get(&doc, "samples");
+    text = json_get_str(samples);
+    ok = ok && samples && samples->type == JSON_STR && text &&
+         strlen(text) == want && text[0] == '[' && text[want - 1u] == ']';
+    json_free(&doc);
+    return ok;
+}
+
+/* ms_tool's frame is 4096 bytes, smaller than a max-length samples string. */
+static bool ms_route_call(struct ms *m, const char *args)
+{
+    char req[ZCL_COMMAND_INPUT_STR_MAX + 512u];
+    int n = snprintf(req, sizeof req,
+                     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                     "\"params\":{\"name\":\"z23_fleet_link_route\","
+                     "\"arguments\":%s}}",
+                     args);
+    return n > 0 && (size_t)n < sizeof req && ms_call(m, req);
+}
+
+static bool ms_route_refused(struct ms *m, const char *args)
+{
+    return ms_route_call(m, args) && has(m, "\"isError\":true") &&
+           has(m, "BAD_ARGUMENT") && !has(m, "zcl.result.v1");
+}
+
+static bool ms_route_too_many(char *buf, size_t cap)
+{
+    size_t n = 0;
+    int wr = snprintf(buf, cap, "{\"samples\":[");
+    if (wr < 0 || (size_t)wr >= cap)
+        return false;
+    n = (size_t)wr;
+    for (int i = 0; i < 33; i++) {
+        wr = snprintf(buf + n, cap - n, "%s{}", i ? "," : "");
+        if (wr < 0 || (size_t)wr >= cap - n)
+            return false;
+        n += (size_t)wr;
+    }
+    wr = snprintf(buf + n, cap - n, "]}");
+    return wr > 0 && (size_t)wr < cap - n;
+}
+
+static int case_fleet_link_route(struct ms *m)
+{
+    static const char *const fast =
+        "{\"samples\":["
+        "{\"transport\":\"direct_udp\",\"reachable\":true,\"rtt_us\":1000,\"loss_pct_x100\":0},"
+        "{\"transport\":\"direct_tcp\",\"reachable\":true,\"rtt_us\":1000,\"loss_pct_x100\":0},"
+        "{\"transport\":\"onion\",\"reachable\":true,\"rtt_us\":90000,\"loss_pct_x100\":0}]}";
+    static const char *const direct =
+        "{\"policy\":\"direct_allowed\",\"samples\":["
+        "{\"transport\":\"direct_udp\",\"reachable\":true,\"rtt_us\":1000,\"loss_pct_x100\":0},"
+        "{\"transport\":\"direct_tcp\",\"reachable\":true,\"rtt_us\":1000,\"loss_pct_x100\":0},"
+        "{\"transport\":\"onion\",\"reachable\":true,\"rtt_us\":90000,\"loss_pct_x100\":0}]}";
+    static const char *const direct_text =
+        "{\"policy\":\"direct_allowed\",\"samples\":"
+        "\"[{\\\"transport\\\":\\\"direct_udp\\\",\\\"reachable\\\":true,"
+        "\\\"rtt_us\\\":1000,\\\"loss_pct_x100\\\":0}]\"}";
+    static const char *const rejected[] = {
+        "{\"policy\":\"wide\"}", "{\"policy\":1}", "{\"policy\":null}",
+        "{\"policy\":true}", "{\"scope\":\"global\"}", "{\"scope\":false}",
+        "{\"paired\":\"yes\"}", "{\"paired\":1}", "{\"join_in_progress\":\"no\"}",
+        "{\"join_in_progress\":0}", "{\"now_ms\":0}", "{\"now_ms\":-1}",
+        "{\"now_ms\":\"10000\"}", "{\"now_ms\":1.5}", "{\"samples\":{}}",
+        "{\"samples\":null}", "{\"samples\":7}", "{\"samples\":\"\"}",
+        "{\"samples\":\"not-json\"}", "{\"samples\":\"{}\"}",
+        "{\"samples\":[1]}", "{\"samples\":\"[1]\"}",
+        "{\"peer\":\"abc\"}", "{\"mode\":\"loopback\"}", "{\"action\":\"probe\"}",
+        "{\"policy\":\"onion_only\",\"policy\":\"direct_allowed\"}",
+        "{\"now_ms\":1,\"now_ms\":2}", "{\"samples\":[],\"samples\":[]}"
+    };
+    char many[256];
+    char bound[ZCL_COMMAND_INPUT_STR_MAX + 64u];
+    int failures = 0;
+    TEST_CASE("PCN link route keeps onion_only and refuses bad arguments") {
+        ASSERT(ms_tool(m, 2, "z23_fleet_link_route", fast));
+        ASSERT(has(m, "\"isError\":false") && has(m, "zcl.fleet_link_route.v1"));
+        ASSERT(has(m, "\\\"selected\\\":\\\"onion\\\""));
+        ASSERT(has(m, "\\\"onion_only_enforced\\\":true"));
+        ASSERT(has(m, "\\\"reason\\\":\\\"policy_onion_only\\\""));
+        ASSERT(ms_tool(m, 2, "z23_fleet_link_route",
+                       "{\"policy\":\"onion_only\",\"samples\":["
+                       "{\"transport\":\"direct_udp\",\"reachable\":true,\"rtt_us\":1000,"
+                       "\"loss_pct_x100\":0},"
+                       "{\"transport\":\"onion\",\"reachable\":true,\"rtt_us\":90000,"
+                       "\"loss_pct_x100\":0}]}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "\\\"selected\\\":\\\"onion\\\""));
+        ASSERT(has(m, "\\\"onion_only_enforced\\\":true"));
+        ASSERT(ms_tool(m, 2, "z23_fleet_link_route", direct));
+        ASSERT(has(m, "\"isError\":false") && has(m, "\\\"selected\\\":\\\"direct_udp\\\""));
+        ASSERT(has(m, "\\\"onion_only_enforced\\\":false"));
+        ASSERT(has(m, "\\\"reason\\\":\\\"selected_direct_udp\\\""));
+        ASSERT(ms_tool(m, 2, "z23_fleet_link_route", direct_text));
+        ASSERT(has(m, "\"isError\":false") && has(m, "\\\"selected\\\":\\\"direct_udp\\\""));
+        ASSERT(ms_route_too_many(many, sizeof many));
+        ASSERT(ms_fleet_read_refused(m, "z23_fleet_link_route", many));
+        ASSERT(ms_route_padded_samples(bound, sizeof bound, ZCL_COMMAND_INPUT_STR_MAX));
+        ASSERT(ms_route_samples_len(bound, ZCL_COMMAND_INPUT_STR_MAX));
+        ASSERT(ms_route_call(m, bound));
+        ASSERT(has(m, "\"isError\":false"));
+        ASSERT(has(m, "zcl.fleet_link_route.v1"));
+        ASSERT(has(m, "\\\"selected\\\":\\\"onion\\\""));
+        ASSERT(ms_route_padded_samples(bound, sizeof bound,
+                                      ZCL_COMMAND_INPUT_STR_MAX + 1u));
+        ASSERT(ms_route_samples_len(bound, ZCL_COMMAND_INPUT_STR_MAX + 1u));
+        ASSERT(ms_route_refused(m, bound));
+        for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i)
+            ASSERT(ms_fleet_read_refused(m, "z23_fleet_link_route", rejected[i]));
+        ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                          "\"params\":{\"name\":\"z23_fleet_link_route\",\"arguments\":7}}"));
         ASSERT(has(m, "arguments must be an object") && has(m, "-32602"));
     } TEST_END
     return failures;
@@ -2100,6 +2268,7 @@ static int case_session(const char *home, const char *checkout)
     failures += case_fleet_vitals(&m);
     failures += case_fleet_place(&m, home);
     failures += case_fleet_link(&m);
+    failures += case_fleet_link_route(&m);
     failures += case_read_leaf(&m);
     failures += case_docs_search(&m);
     failures += case_cli_spelling(&m);
