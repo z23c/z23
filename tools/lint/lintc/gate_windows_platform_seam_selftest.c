@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check-windows-platform-seam
  * (gate_windows_platform_seam.c). Builds a fixture tree under
- * $HOME/.local/state/zclassic23/scratch (never a bare /tmp path): a fixture
+ * the shared lint scratch base: a fixture
  * Makefile with the Windows API floor, the platform defines and the
  * host-OS guard around LIB_SRCS; a seam directory with one exempt and
  * eight in-scope files; fifteen module include roots; and a baseline.
@@ -17,11 +17,17 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
+#include "lint_narrow_hook.h"
 
 /* Modes mirrored from gate_windows_platform_seam.c. */
 #define WS2_SCAN 0
@@ -220,15 +226,7 @@ static int ws2_case_root(const char *base, char *out, size_t cap)
 static int ws2_scratch_base(char *out, size_t cap)
 {
     char base[WS2_PATH];
-    const char *home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr,
-                "z23-lint: HOME unset; cannot place selftest scratch\n");
-        return 2;
-    }
-    if (ovf(snprintf(base, sizeof base,
-                     "%s/.local/state/zclassic23/scratch", home),
-            sizeof base))
+    if (lct_scratch_base(base, sizeof base))
         return 2;
     if (csr_mkdirs(base))
         return 2;
@@ -241,41 +239,21 @@ static int ws2_scratch_base(char *out, size_t cap)
     return 0;
 }
 
-/* The variables the cases overwrite, saved and restored so the real
- * compiler probe that follows sees the caller's environment. */
-static char ws2_saved_req[64], ws2_saved_cc[WS2_PATH], ws2_saved_trace[WS2_PATH];
-static int ws2_has_req, ws2_has_cc, ws2_has_trace;
+static const char *const ws2_env_names[] = {
+    "ZCL_REQUIRE_MINGW", "ZCL_MINGW_CC", "WS2_TRACE", "WS2_OVERLAP_DIR", "PATH",
+    NULL,
+};
+enum { WS2_ENV_COUNT = sizeof ws2_env_names / sizeof ws2_env_names[0] - 1 };
 
-static void ws2_save_env(void)
+/* Keep fixture compiler names within the gate's command-name limit. */
+static int ws2_fixture_path(const char *base)
 {
-    const char *r = getenv("ZCL_REQUIRE_MINGW");
-    const char *c = getenv("ZCL_MINGW_CC");
-    const char *t = getenv("WS2_TRACE");
-    ws2_has_req = r && strlen(r) < sizeof ws2_saved_req;
-    ws2_has_cc = c && strlen(c) < sizeof ws2_saved_cc;
-    ws2_has_trace = t && strlen(t) < sizeof ws2_saved_trace;
-    if (ws2_has_req)
-        strcpy(ws2_saved_req, r);
-    if (ws2_has_cc)
-        strcpy(ws2_saved_cc, c);
-    if (ws2_has_trace)
-        strcpy(ws2_saved_trace, t);
-}
-
-static void ws2_restore_env(void)
-{
-    if (ws2_has_req)
-        (void)setenv("ZCL_REQUIRE_MINGW", ws2_saved_req, 1);
-    else
-        unsetenv("ZCL_REQUIRE_MINGW");
-    if (ws2_has_cc)
-        (void)setenv("ZCL_MINGW_CC", ws2_saved_cc, 1);
-    else
-        unsetenv("ZCL_MINGW_CC");
-    if (ws2_has_trace)
-        (void)setenv("WS2_TRACE", ws2_saved_trace, 1);
-    else
-        unsetenv("WS2_TRACE");
+    char resolved[PATH_MAX], path[PATH_MAX + 8192];
+    if (!realpath(base, resolved) ||
+        ovf(snprintf(path, sizeof path, "%s/case:%s", resolved,
+                     env_or("PATH", "/usr/bin:/bin")), sizeof path))
+        return 2;
+    return setenv("PATH", path, 1) == 0 ? 0 : 2;
 }
 
 static int ws2_run_cases(const char *base)
@@ -314,7 +292,7 @@ static int ws2_narrow_compiler(const char *root)
         return 2;
     if (csr_write(cc, script) != 0 || chmod(cc, 0700) != 0 ||
         setenv("WS2_TRACE", trace, 1) != 0 ||
-        setenv("ZCL_MINGW_CC", cc, 1) != 0)
+        setenv("ZCL_MINGW_CC", "trace-cc", 1) != 0)
         return 2;
     return 0;
 }
@@ -416,7 +394,7 @@ static int ws2_overlap_setup(const char *base, const char *cc_name,
         ws2_write_incs(root) || ws2_write_baseline(root, 0) ||
         csr_write(cc, script) != 0 || chmod(cc, 0700) != 0 ||
         setenv("WS2_OVERLAP_DIR", root, 1) != 0 ||
-        setenv("ZCL_MINGW_CC", cc, 1) != 0)
+        setenv("ZCL_MINGW_CC", cc_name, 1) != 0)
         return 2;
     return 0;
 }
@@ -579,7 +557,7 @@ static int ws2_overflow_suite(const char *base)
         ws2_write_makefile(root, 0) || ws2_write_srcs(root) ||
         ws2_write_incs(root) || ws2_write_baseline(root, 0) ||
         csr_write(cc, script) != 0 || chmod(cc, 0700) != 0 ||
-        setenv("ZCL_MINGW_CC", cc, 1) != 0)
+        setenv("ZCL_MINGW_CC", "overflow-cc", 1) != 0)
         return 2;
     FILE *sink = lintc_tmpfile();
     if (!sink)
@@ -603,8 +581,14 @@ int check_windows_platform_seam_selftest(void)
     int bad, rc = ws2_scratch_base(base, sizeof base);
     if (rc)
         return rc;
-    ws2_save_env();
+    char *saved[WS2_ENV_COUNT];
+    if (lint_narrow_env_save(ws2_env_names, saved, WS2_ENV_COUNT)) {
+        rap_rm_rf(base);
+        return 2;
+    }
     bad = ws2_run_cases(base);
+    if (!bad)
+        bad = ws2_fixture_path(base);
     if (!bad)
         bad = ws2_narrow_suite(base);
     if (!bad)
@@ -617,7 +601,7 @@ int check_windows_platform_seam_selftest(void)
         bad = ws2_boundary_suite(base);
     if (!bad)
         bad = ws2_overflow_suite(base);
-    ws2_restore_env();
+    bad |= lint_narrow_env_restore(ws2_env_names, saved, WS2_ENV_COUNT);
     rap_rm_rf(base);
     if (bad) {
         fputs("FAIL: check-windows-platform-seam selftest\n", stderr);

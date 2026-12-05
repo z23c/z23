@@ -32,6 +32,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 extern char **environ;
 
@@ -114,15 +115,11 @@ static void cig_dump_indented(FILE *err, const char *path)
 
 /* ---------------------------------------------------------------- scratch */
 
-/* mkdtemp scratch under $HOME/.local/state/zclassic23/scratch (never /tmp). */
+/* Create a private fixture under the lint scratch base. */
 static int cig_scratch_mk(char *out, size_t cap, const char *tag)
 {
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        return die("z23-lint: HOME unset; cannot place gate scratch\n", "");
     char base[CIG_PATH];
-    if (ovf(snprintf(base, sizeof base, "%s/.local/state/zclassic23/scratch",
-                     home), sizeof base))
+    if (lct_scratch_base(base, sizeof base))
         return 2;
     int rc = csr_mkdirs(base);
     if (rc)

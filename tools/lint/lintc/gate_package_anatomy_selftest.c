@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_package_anatomy_priv.h"
 
 /* Defined in gate_package_anatomy.c. */
@@ -384,12 +385,7 @@ static int pks_verify(const char *tmp)
 int check_package_anatomy_selftest(void)
 {
     static char base[PKS_PATH], tmp[PKS_PATH];
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        return die("z23-lint: HOME unset; cannot place selftest scratch\n",
-                   "");
-    if (ovf(snprintf(base, sizeof base, "%s/.local/state/zclassic23/scratch",
-                     home), sizeof base))
+    if (lct_scratch_base(base, sizeof base))
         return 2;
     int rc = csr_mkdirs(base);
     if (rc)

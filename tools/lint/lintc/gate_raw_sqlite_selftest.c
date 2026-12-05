@@ -2,8 +2,7 @@
  *
  * purpose: --selftest for check-raw-sqlite (gate_raw_sqlite.c). The shell
  * script had no self-test mode, so this exercises the three scanners on
- * fixtures under $HOME/.local/state/zclassic23/scratch (never a bare /tmp
- * path): clean files pass, raw step calls trip, per-line raw-sql-ok tags
+ * fixtures under the shared lint scratch base: clean files pass, raw step calls trip, per-line raw-sql-ok tags
  * and quoted occurrences pass, multi-line node.db DML trips, a PRAGMA
  * passes, a controller destructive model call trips, direct wallet-table
  * DML in a service trips, and a clean service file passes. Fixture text

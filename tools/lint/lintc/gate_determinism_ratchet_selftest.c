@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check-determinism-ratchet
  * (gate_determinism_ratchet.c). Each case plants ONE defect in a throwaway
- * REAL git fixture under $HOME/.local/state/zclassic23/scratch (never /tmp)
+ * REAL git fixture under the shared lint scratch base
  * and asserts the gate rejects it AND names the offender; the last positive
  * controls assert a clean and a shrunk fixture pass, so an unconditionally
  * failing gate could not sneak through. Prong A needs a real git history,
@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_determinism_ratchet_priv.h"
 
 enum { DTS_PATH = 1024, DTS_TEXT = 4096, DTS_OUT = 8192 };
@@ -250,13 +251,8 @@ static int dts_case(const char *root, const struct dts_case *c)
 
 static int dts_scratch(char *out, size_t cap)
 {
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        return die("z23-lint: HOME unset; cannot place selftest scratch\n",
-                   "");
     char base[DTS_PATH];
-    if (ovf(snprintf(base, sizeof base, "%s/.local/state/zclassic23/scratch",
-                     home), sizeof base))
+    if (lct_scratch_base(base, sizeof base))
         return 2;
     int rc = csr_mkdirs(base);
     if (rc)

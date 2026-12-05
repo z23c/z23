@@ -29,6 +29,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_byte_order_codec_single_priv.h"
 
 /* Every fixture below is a byte-for-byte copy of the shell original's
@@ -345,19 +346,6 @@ static int bo_st_narrowed(const char *tmp)
 
 /* Scratch base: TMPDIR if the environment sets one (the runtime's
  * existing seam), else a scratch dir under HOME — never /tmp by default. */
-static int bo_st_scratch_base(char *buf, size_t cap)
-{
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        home = ".";
-    char def[4096];
-    if (ovf(snprintf(def, sizeof def, "%s/.local/state/zclassic23/scratch",
-                     home),
-            sizeof def))
-        return 2;
-    return ovf(snprintf(buf, cap, "%s", env_or("TMPDIR", def)), cap);
-}
-
 static int bo_st_close_err(void)
 {
     struct bo_regexes r;
@@ -440,7 +428,7 @@ int check_byte_order_codec_single_selftest(void)
     if (bo_st_bounds())
         return 1;
     char td[4096];
-    if (bo_st_scratch_base(td, sizeof td))
+    if (lct_scratch_base(td, sizeof td))
         return 2;
     if (csr_mkdirs(td))
         return 2;

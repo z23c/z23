@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check-no-stale-pinned-facts
  * (gate_no_stale_pinned_facts.c). Writes one fixture doc per case under
- * $HOME/.local/state/zclassic23/scratch (never /tmp) and proves each rule:
+ * the shared lint scratch base and proves each rule:
  * a clean doc passes; a binary size before or after the word binary fails;
  * a size beside an unrelated binary mention passes; a height pin fails; a
  * baselined pin passes; a stale-ok marker exempts a line; a file that cannot
@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_no_stale_pinned_facts_priv.h"
 
 enum { SNFS_PATH = 1024, SNFS_TEXT = 1024 };
@@ -181,12 +182,8 @@ static int snfs_run_all(const char *dir, int *ran)
 int check_no_stale_pinned_facts_selftest(void)
 {
     char base[SNFS_PATH], tmpl[SNFS_PATH];
-    const char *home = getenv("HOME");
     int ran = 0, bad;
-    if (!home || !home[0])
-        return die("z23-lint: HOME is unset\n", "");
-    if (ovf(snprintf(base, sizeof base, "%s/.local/state/zclassic23/scratch",
-                     home), sizeof base)
+    if (lct_scratch_base(base, sizeof base)
         || csr_mkdirs(base))
         return 2;
     if (ovf(snprintf(tmpl, sizeof tmpl, "%s/snf-XXXXXX", base), sizeof tmpl))

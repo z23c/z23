@@ -23,6 +23,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_hotswap_module_imports_priv.h"
 
 static const char k_gate[] = "check_hotswap_module_imports";
@@ -173,12 +174,9 @@ static int hms_compile(const char *cc, const char *src, const char *so,
 
 static int hms_scratch(char *scratch, size_t cap, char *sandbox, size_t scap)
 {
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        return -1;
-    if (ovf(snprintf(scratch, cap,
-                     "%s/.local/state/zclassic23/scratch/lane-imports", home),
-            cap))
+    char base[HMI_PATH];
+    if (lct_scratch_base(base, sizeof base) ||
+        ovf(snprintf(scratch, cap, "%s/lane-imports", base), cap))
         return -1;
     if (csr_mkdirs(scratch))
         return -1;

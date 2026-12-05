@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check-no-csr-lock-on-finalize-drive
  * (gate_no_csr_lock_on_finalize_drive.c). Builds a two-file fixture tree
- * under $HOME/.local/state/zclassic23/scratch (never /tmp) whose note body
+ * under the shared lint scratch base whose note body
  * and drive body are clean, and proves each case: the clean tree passes; a
  * csr->lock token in the note body trips; a forbidden token only inside
  * comments does not; a csr_snapshot call in the drive trips; a renamed note

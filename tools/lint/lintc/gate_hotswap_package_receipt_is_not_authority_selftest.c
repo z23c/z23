@@ -25,6 +25,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_hotswap_package_receipt_is_not_authority_priv.h"
 
 static const char k_hprst_fixture[] =
@@ -41,19 +42,6 @@ static const char k_hprst_fixture[] =
 
 /* Scratch base: TMPDIR if the environment sets one (the runtime's existing
  * seam), else a scratch dir under HOME — never /tmp by default. */
-static int hprst_scratch_base(char *buf, size_t cap)
-{
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        home = ".";
-    char def[4096];
-    if (ovf(snprintf(def, sizeof def, "%s/.local/state/zclassic23/scratch",
-                     home),
-            sizeof def))
-        return 2;
-    return ovf(snprintf(buf, cap, "%s", env_or("TMPDIR", def)), cap);
-}
-
 static int hprst_copy_file(const char *src, const char *dst)
 {
     FILE *in = fopen(src, "rb");
@@ -159,7 +147,7 @@ struct hprst_state {
 static int hprst_setup(struct hprst_state *s)
 {
     char base[4096];
-    if (hprst_scratch_base(base, sizeof base))
+    if (lct_scratch_base(base, sizeof base))
         return 2;
     if (csr_mkdirs(base))
         return 2;

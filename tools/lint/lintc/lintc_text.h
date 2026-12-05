@@ -37,10 +37,12 @@ bool lct_ends_with_paren(const char *line);
  * buffer is then empty, never a truncated line). */
 int lct_read_line_fd(int rfd, char *buf, size_t cap);
 
-/* mkdtemp a fresh directory "<leaf>.XXXXXX" under
- * $HOME/.local/state/zclassic23/scratch (never /tmp) into out. Returns 0, or
- * 2 after the message on stderr (HOME unset, path too long, mkdir or mkdtemp
- * failed). */
+/* Resolve the scratch base without creating it. TMPDIR takes precedence
+ * over the legacy HOME state directory. Returns 0 on success or 2 on error. */
+int lct_scratch_base(char *out, size_t cap);
+
+/* Create a fresh "<leaf>.XXXXXX" directory under the scratch base.
+ * Returns 0 on success or 2 on error. */
 int lct_scratch_dir(char *out, size_t cap, const char *leaf);
 
 

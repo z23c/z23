@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check-doc-no-false-deleted
  * (gate_doc_no_false_deleted.c). Builds one fixture tree per case under
- * $HOME/.local/state/zclassic23/scratch (never /tmp), enters it, runs the
+ * the shared lint scratch base, enters it, runs the
  * same check the gate runs, and proves each rule: a clean tree passes; a
  * wrapped "legacy block-connect engine ... deleted" claim fails while the
  * code is live; a "connect_block ... was deleted" claim fails the same way;
@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_doc_no_false_deleted_priv.h"
 
 enum { DFNS_PATH = 1024, DFNS_MB = 1048576 };
@@ -132,15 +133,11 @@ static int dfns_run_case(const char *base, int idx,
 int check_doc_no_false_deleted_selftest(void)
 {
     char base[DFNS_PATH], tmpl[DFNS_PATH], saved[DFNS_PATH];
-    const char *home = getenv("HOME");
     size_t n = sizeof k_dfns_cases / sizeof k_dfns_cases[0];
     int bad = 0, rc = 0;
-    if (!home || !home[0])
-        return die("z23-lint: HOME is unset\n", "");
     if (!getcwd(saved, sizeof saved))
         return die("z23-lint: cannot read the working directory\n", "");
-    if (ovf(snprintf(base, sizeof base, "%s/.local/state/zclassic23/scratch",
-                     home), sizeof base)
+    if (lct_scratch_base(base, sizeof base)
         || csr_mkdirs(base)
         || ovf(snprintf(tmpl, sizeof tmpl, "%s/dfn-XXXXXX", base),
                sizeof tmpl))

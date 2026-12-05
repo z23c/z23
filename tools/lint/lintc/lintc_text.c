@@ -64,14 +64,31 @@ bool lct_ends_with_paren(const char *line)
     return n > 0 && line[n - 1] == ')';
 }
 
+int lct_scratch_base(char *out, size_t cap)
+{
+    const char *tmp = env_or("TMPDIR", "");
+    if (!tmp[0]) {
+        const char *home = env_or("HOME", "");
+        if (!home[0])
+            return die("z23-lint: TMPDIR and HOME unset; cannot place scratch\n", "");
+        return ovf(snprintf(out, cap, "%s/.local/state/zclassic23/scratch",
+                            home), cap);
+    }
+    const char suffix[] = "/zclassic23-lint-scratch";
+    size_t len = strlen(tmp);
+    while (len > 0 && tmp[len - 1] == '/')
+        --len;
+    if (cap < sizeof suffix || len > cap - sizeof suffix)
+        return die("z23-lint: scratch path too long\n", "");
+    memcpy(out, tmp, len);
+    memcpy(out + len, suffix, sizeof suffix);
+    return 0;
+}
+
 int lct_scratch_dir(char *out, size_t cap, const char *leaf)
 {
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
-        return die("z23-lint: HOME unset; cannot place selftest scratch\n", "");
-    char base[1024];
-    if (ovf(snprintf(base, sizeof base, "%s/.local/state/zclassic23/scratch",
-                     home), sizeof base))
+    char base[4096];
+    if (lct_scratch_base(base, sizeof base))
         return 2;
     int rc = csr_mkdirs(base);
     if (rc)

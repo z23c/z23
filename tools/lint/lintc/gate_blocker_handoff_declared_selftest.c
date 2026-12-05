@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check_blocker_handoff_declared
  * (gate_blocker_handoff_declared.c). Builds a fixture tree under
- * $HOME/.local/state/zclassic23/scratch (never a bare temp path) with its
+ * the shared lint scratch base with its
  * own scan root, remedy and decision tables and baseline, drives it through
  * env overrides, and proves each case: clean pass, a new unbaselined
  * violation fails, a stale baseline entry fails, an escape-armed raise is

@@ -6,8 +6,7 @@
  * is the parse that runs in production), then mutates one file at a time
  * to prove each red case is caught and named, and that the floor refuses a
  * scan set below it. Fixtures live under
- * $HOME/.local/state/zclassic23/scratch (never /tmp — shared with gates
- * that fixture there), matching the shell original's own scratch contract.
+ * the shared lint scratch base.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -18,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_windows_acceptance_guard_priv.h"
 
 enum { WAGS_OUT = 65536 };
@@ -326,19 +326,13 @@ static int wags_case_floor(const char *d, int *fails)
                            "floor", d, fails);
 }
 
-/* Fixtures live under $HOME/.local/state/zclassic23/scratch (never /tmp —
- * shared with gates that fixture there), matching the shell original's own
- * scratch contract; ZCL_WINDOWS_ACCEPTANCE_GUARD_SCRATCH overrides it. */
+/* The gate-specific override takes precedence over the lint scratch base. */
 static int wags_resolve_scratch(char *out, size_t cap)
 {
     const char *scratch = env_or("ZCL_WINDOWS_ACCEPTANCE_GUARD_SCRATCH", "");
     if (scratch[0])
         return ovf(snprintf(out, cap, "%s", scratch), cap);
-    const char *home = env_or("HOME", "");
-    if (!home[0])
-        return die("z23-lint: HOME is not set\n", "");
-    return ovf(snprintf(out, cap, "%s/.local/state/zclassic23/scratch",
-                        home), cap);
+    return lct_scratch_base(out, cap);
 }
 
 static int wags_mkdtemp_fixture(char **out)

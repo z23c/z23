@@ -85,6 +85,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #if defined(_WIN32)
+#include <io.h>
 #include <windows.h>
 #else
 #include <sys/wait.h>
@@ -386,7 +387,7 @@ typedef pid_t zcl_child_t;
 struct child_slot {
     zcl_child_t pid;     /* ZCL_CHILD_NONE if slot is free */
     size_t group_idx;    /* index into g_groups for the running group */
-    char out_path[128];  /* tempfile path for this child's stdout+stderr */
+    char out_path[PATH_MAX];  /* tempfile path for this child's stdout+stderr */
     int64_t start_us;    /* monotonic start, for the memory admission ramp */
 };
 
@@ -404,13 +405,15 @@ struct child_slot {
 #define WTERMSIG(s)    9
 #endif
 
+#define TEST_FIRST_LOG_CAP (PATH_MAX + sizeof ".first" - 1)
+
 struct group_result {
     int status;          /* -1 if not yet run, else wait-status from waitpid */
     int signaled;        /* 1 if killed by a signal */
     int exit_code;       /* only valid if signaled == 0 */
     struct runner_timing timing; /* precise child duration; validity is explicit */
     time_t start;
-    char out_path[128];  /* owned by the slot; copied here on reap */
+    char out_path[PATH_MAX];  /* owned by the slot; copied here on reap */
     int skipped;         /* 1 if selector/params gate excluded it (not run) */
     int skip_markers;    /* "SKIP (" sentinel lines in captured output */
     int env_unobserved;  /* "UNOBSERVED (" lines: the group RAN and its
@@ -433,7 +436,7 @@ struct group_result {
      * human can see what the shared pool actually did. */
     int load_flaky;             /* 1 if FAIL/WEDGED under the pool, PASS alone */
     int flaky_first_wedged;     /* 1 if the first attempt was a watchdog kill */
-    char flaky_first_log[128];  /* preserved first-attempt capture, "" if n/a */
+    char flaky_first_log[TEST_FIRST_LOG_CAP];  /* preserved first-attempt capture, "" if n/a */
     /* 1 if the first attempt PASSED but printed "UNOBSERVED (" and the alone
      * rerun PASSED with zero UNOBSERVED lines. Reuses load_flaky/
      * flaky_first_log for reporting (never a silent re-run), but — unlike an
@@ -1317,7 +1320,7 @@ static int retry_probe_exit(size_t failed, int diverged, int refused)
 
 static bool retry_probe_block_rename(const char *out_path)
 {
-    char blocked[PATH_MAX];
+    char blocked[TEST_FIRST_LOG_CAP];
     int n = snprintf(blocked, sizeof(blocked), "%s.first", out_path);
     return n >= 0 && (size_t)n < sizeof(blocked) &&
            platform_directory_create(blocked, 0700) == 0;
@@ -1589,6 +1592,75 @@ static bool child_state_env_parent(const char *root, char *parent)
 }
 #endif
 
+static char test_tmp_root[PATH_MAX] = "./test-tmp";
+
+static bool prepare_tmp_dir(const char *root)
+{
+    struct stat st;
+    if (stat(root, &st) != 0 &&
+        (errno != ENOENT ||
+         (platform_directory_create(root, 0755) != 0 && errno != EEXIST)))
+        return false;
+
+    /* Landlock can deny file creation even when access(W_OK) succeeds. */
+    uint8_t nonce[8];
+    char hex[17];
+    char probe[PATH_MAX];
+    if (!rng_fill(nonce, sizeof nonce)) { errno = EIO; return false; }
+    zcl_hex_encode(nonce, sizeof nonce, hex);
+    int n = snprintf(probe, sizeof probe, "%s/.write-probe-%s", root, hex);
+    if (n < 0 || (size_t)n >= sizeof probe) { errno = ENAMETOOLONG; return false; }
+#if defined(_WIN32)
+    int fd = _open(probe, _O_WRONLY | _O_CREAT | _O_EXCL, _S_IREAD | _S_IWRITE);
+    if (fd < 0) return false;
+    int closed = _close(fd);
+#else
+    int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    int closed = close(fd);
+#endif
+    int close_error = errno;
+    if (remove(probe) != 0) return false;
+    if (closed != 0) errno = close_error;
+    return closed == 0;
+}
+
+static bool ensure_tmp_dir(void)
+{
+    if (prepare_tmp_dir(test_tmp_root)) return true;
+
+    int local_error = errno;
+    const char *tmp = getenv("TMPDIR");
+    if ((local_error == EACCES || local_error == EROFS) && tmp && tmp[0]) {
+        const char suffix[] = "/z23-test-tmp";
+        size_t len = strlen(tmp);
+        while (len > 0 && tmp[len - 1] == '/')
+            --len;
+        if (len > sizeof test_tmp_root - sizeof suffix) {
+            errno = ENAMETOOLONG;
+        } else {
+            memcpy(test_tmp_root, tmp, len);
+            memcpy(test_tmp_root + len, suffix, sizeof suffix);
+            if (prepare_tmp_dir(test_tmp_root)) return true;
+        }
+    } else {
+        errno = local_error;
+    }
+    perror("test_parallel: private state setup failed (log directory)");
+    return false;
+}
+
+static bool make_tempfile_path(char *buf, size_t sz, size_t idx, pid_t parent)
+{
+    int n = snprintf(buf, sz, "%s/test_parallel_%lld_%zu.log",
+                     test_tmp_root, (long long)parent, idx);
+    if (n >= 0 && (size_t)n < sz)
+        return true;
+    errno = ENAMETOOLONG;
+    perror("test_parallel: log path");
+    return false;
+}
+
 /* Attempt roots are retained fixtures, like failed logs in test-tmp. The
  * parent creates them before dispatch; retries never reuse a prior root. */
 static bool child_state_create(char *out, size_t cap)
@@ -1603,12 +1675,10 @@ static bool child_state_create(char *out, size_t cap)
     } else
 #endif
     {
-        if (platform_directory_create("test-tmp", 0755) != 0 && errno != EEXIST)
-            return false;
 #if defined(_WIN32)
-        if (!_fullpath(parent, "test-tmp", sizeof(parent))) return false;
+        if (!_fullpath(parent, test_tmp_root, sizeof(parent))) return false;
 #else
-        if (!realpath("test-tmp", parent)) return false;
+        if (!realpath(test_tmp_root, parent)) return false;
 #endif
     }
     for (unsigned attempt = 0; attempt < 64; ++attempt) {
@@ -1626,9 +1696,10 @@ static bool child_state_create(char *out, size_t cap)
     return false;
 }
 
-static int child_spawn(size_t idx, const char *out_path,
+static int child_spawn(size_t idx, pid_t parent, char out_path[static PATH_MAX],
                        bool activate_proof_contracts, zcl_child_t *out)
 {
+    if (!make_tempfile_path(out_path, PATH_MAX, idx, parent)) return -1;
 #if defined(__linux__)
     test_tmpfs_guard();
 #endif
@@ -1840,20 +1911,6 @@ static int find_free_slot(struct child_slot *slots, int jobs)
     for (int i = 0; i < jobs; i++)
         if (slots[i].pid == ZCL_CHILD_NONE) return i;
     return -1;
-}
-
-static void make_tempfile_path(char *buf, size_t sz, size_t idx, pid_t parent)
-{
-    snprintf(buf, sz, "./test-tmp/test_parallel_%lld_%zu.log",
-             (long long)parent, idx);
-}
-
-static void ensure_tmp_dir(void)
-{
-    struct stat st;
-    if (stat("./test-tmp", &st) == 0) return;
-    if (platform_directory_create("./test-tmp", 0755) != 0 && errno != EEXIST)
-        perror("test_parallel: mkdir ./test-tmp");
 }
 
 static void print_captured(const char *path)
@@ -2078,15 +2135,15 @@ static void run_group_exclusive(size_t idx, pid_t parent_pid,
                                 int timeout_secs, bool verbose,
                                 bool activate_proof_contracts, bool retry)
 {
-    char out_path[128];
-    make_tempfile_path(out_path, sizeof(out_path), idx, parent_pid);
+    char out_path[PATH_MAX];
     results[idx].start = platform_time_wall_time_t();
     results[idx].timing = (struct runner_timing){
         .start_us = platform_time_monotonic_us()
     };
 
     zcl_child_t child = ZCL_CHILD_NONE;
-    if (child_spawn(idx, out_path, activate_proof_contracts, &child) != 0) {
+    if (child_spawn(idx, parent_pid, out_path,
+                    activate_proof_contracts, &child) != 0) {
         results[idx].status = 1;
         results[idx].signaled = 0;
         results[idx].exit_code = 2;
@@ -2197,14 +2254,11 @@ static bool phase_dispatch_ready(const struct phase_run *pr, size_t *next_pos)
         int slot = find_free_slot(pr->slots, pr->jobs);
         if (slot < 0) break;
         if (!phase_memory_admits(pr->slots, pr->jobs, next_idx)) break;
-        make_tempfile_path(pr->slots[slot].out_path,
-                           sizeof(pr->slots[slot].out_path),
-                           next_idx, pr->parent_pid);
         pr->results[next_idx].start = platform_time_wall_time_t();
         pr->results[next_idx].timing = (struct runner_timing){
             .start_us = platform_time_monotonic_us()
         };
-        if (child_spawn(next_idx, pr->slots[slot].out_path,
+        if (child_spawn(next_idx, pr->parent_pid, pr->slots[slot].out_path,
                         pr->activate_proof_contracts,
                         &pr->slots[slot].pid) != 0)
             return false;
@@ -2432,14 +2486,14 @@ static void print_load_flaky_first_excerpt(const char *name,
 }
 
 static void preserve_retry_first(const char *name, const char *first,
-                                  char preserved[144])
+                                  char preserved[static TEST_FIRST_LOG_CAP])
 {
     if (!first[0]) return;
 #if defined(__linux__)
     g_tmpfs_retained = true;
 #endif
     print_load_flaky_first_excerpt(name, first);
-    snprintf(preserved, 144, "%s.first", first);
+    snprintf(preserved, TEST_FIRST_LOG_CAP, "%s.first", first);
     if (rename(first, preserved) != 0) {
         printf("RETRY-FIRST-PRESERVE-FAILED %s path=%s error=%s; "
                "first attempt excerpt retained above\n", name, first, strerror(errno));
@@ -2509,9 +2563,8 @@ static void rerun_load_flaky_groups(struct group_result *results,
         }
 
         bool first_wedged = results[i].wedged != 0;
-        char first_log[128];
-        snprintf(first_log, sizeof(first_log), "%s", results[i].out_path);
-        char preserved_log[144] = "";
+        const char *first_log = results[i].out_path;
+        char preserved_log[TEST_FIRST_LOG_CAP] = "";
         preserve_retry_first(g_groups[i].name, first_log, preserved_log);
 
         rerun_announce(i, g_groups[i].name, first_unobserved, first_wedged);
@@ -4270,12 +4323,11 @@ static int run_select(struct run_ctx *c)
         return 2;
     }
     c->pre_skipped += fold_umbrellas_into_shards(c->results, o->only_exact);
-    if (o->selection_only) {
-        print_selected_groups(c->results);
+    if (o->selection_only || !ensure_tmp_dir()) {
+        if (o->selection_only) print_selected_groups(c->results);
         free(c->results);
-        return 0;
+        return o->selection_only ? 0 : 2;
     }
-    ensure_tmp_dir();
 
     /* Params-heavy opt-in gate: exclude the Groth16-proving groups from a
      * default full run. They still run when ZCL_PARAMS_TESTS is set, or when

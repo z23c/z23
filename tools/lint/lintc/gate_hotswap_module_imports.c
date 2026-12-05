@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_hotswap_module_imports_priv.h"
 
 static const char k_gate[] = "check_hotswap_module_imports";
@@ -38,8 +39,6 @@ static const char k_forbidden_caps[] =
     " CAP_NETWORK CAP_PROCESS CAP_DYNLOAD CAP_PRIVILEGE CAP_WALLET ";
 static const char k_permitted_caps[] =
     " CAP_HARMLESS CAP_FS_READ CAP_FS_WRITE CAP_CLOCK CAP_RANDOM ";
-static const char k_scratch_tail[] =
-    "/.local/state/zclassic23/scratch/lane-imports";
 
 struct hmi_pair {
     char sym[HMI_SYM];
@@ -139,10 +138,10 @@ static int hmi_marker_ok(void)
 
 static int hmi_scratch_path(char *out, size_t cap)
 {
-    const char *home = getenv("HOME");
-    if (!home || !home[0])
+    char base[HMI_PATH];
+    if (lct_scratch_base(base, sizeof base))
         return -1;
-    return ovf(snprintf(out, cap, "%s%s", home, k_scratch_tail), cap) ? -1 : 0;
+    return ovf(snprintf(out, cap, "%s/lane-imports", base), cap) ? -1 : 0;
 }
 
 /* Reads one text file line by line into lines[][HMI_LINE]. 0 ok, 2 fatal. */
@@ -876,7 +875,7 @@ static int hmi_resolve_env(struct hmi_ctx *c)
 {
     char scratch[HMI_PATH], msg[HMI_PATH + 160];
     if (hmi_scratch_path(scratch, sizeof scratch)) {
-        fprintf(c->err, "%s: FATAL — HOME unset; cannot resolve scratch\n",
+        fprintf(c->err, "%s: FATAL — cannot resolve scratch\n",
                 k_gate);
         return 2;
     }

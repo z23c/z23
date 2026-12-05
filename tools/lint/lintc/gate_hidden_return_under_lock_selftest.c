@@ -2,7 +2,7 @@
  *
  * purpose: --selftest for check-hidden-return-under-lock
  * (gate_hidden_return_under_lock.c). Writes one fixture file per case under
- * $HOME/.local/state/zclassic23/scratch (never /tmp) and checks how many
+ * the shared lint scratch base and checks how many
  * findings the scanner reports: a LOG_FAIL inside a locked span is found;
  * the same macro after the unlock, in the failure branch of the acquire,
  * after a trylock, or in a function that took no lock is not.
