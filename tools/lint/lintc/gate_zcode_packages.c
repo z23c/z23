@@ -255,9 +255,10 @@ static int zpr_run_pkg_sources(char pkg_src[][RS_PATH], int *ns)
 static int zpr_run_monolith_sources(char *cap, size_t capn, char mono[][RS_PATH], int *nm)
 {
     int code = 0;
-    /* This target prints fresh LIB_SRCS and builds no objects. Keep unrelated
-     * compile-profile depfiles out of this read-only query. */
-    if (capture_cmd("make -s --no-print-directory ZCL_DEPFILE_PROFILES= "
+    /* LIB_SRCS has no source-identity input. Run the real Make projection
+     * without an identity capture, object depfiles or a cached toolchain probe. */
+    if (capture_cmd("make -s --no-print-directory ZCL_DEPFILE_PROFILES= ZCL_USE_CCACHE=0 "
+                    "'BUILD_SOURCE_RECORD=$(ZCL_ZERO_SHA256) 1 $(ZCL_ZERO_SHA256)' "
                     "print-zcode-monolith-lib-sources", cap, capn, &code))
         return 2;
     if (code != 0) return 1;

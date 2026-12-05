@@ -17,14 +17,7 @@
 # dependents. The drift therefore cascades along the dependency DAG and cannot
 # be fixed in one pass; it has to be iterated to a fixpoint.
 #
-# There was no tool for this. zcode-package-registry-check reports exactly one
-# mismatch and its --derive prints values without writing anything, so the only
-# available procedure was: read a hash, hand-edit a row, rebuild the checker
-# (the .def is compiled in through an X-macro, so a stale binary keeps
-# reporting the drift you just fixed), run again, repeat -- once per package,
-# in dependency order. That is why a `zclassic23/base` drift reached origin/main
-# unfixed and took three test groups down with it.
-#
+# The native checker embeds the registry rows and reports its first mismatch.
 # CONTRACT
 # --------
 #  * Discovers every contexts/commons/packages/*/zcode-package.json, whether
@@ -460,7 +453,14 @@ PKG_COUNT=$(LC_ALL=C grep -ch '^ZCODE_PACKAGE(' "${DEFS[@]}" | awk '{s += $1} EN
 MAX_ROUNDS=$(((PKG_COUNT + ${#PACKAGE_MANIFESTS[@]}) * 2 + 2))
 
 rebuild() {
-    if ! make -j"$(nproc 2>/dev/null || echo 4)" "$BIN" >/tmp/zcode_rederive_build.$$ 2>&1; then
+    local args=("$BIN")
+    if [ "$CHECK_ONLY" = 1 ]; then
+        # Make still refreshes the checker and its compiled-in .def rows.
+        # This direct-source helper uses no source record, node epochs or Tor.
+        args=('BUILD_SOURCE_RECORD=$(ZCL_ZERO_SHA256) 1 $(ZCL_ZERO_SHA256)'
+            ZCL_USE_CCACHE=0 ZCL_TOR_LINK_REQUESTED= "$BIN")
+    fi
+    if ! make -j"$(nproc 2>/dev/null || echo 4)" "${args[@]}" >/tmp/zcode_rederive_build.$$ 2>&1; then
         echo "FAIL: could not rebuild $BIN -- registry state NOT verified." >&2
         tail -20 /tmp/zcode_rederive_build.$$ >&2
         rm -f /tmp/zcode_rederive_build.$$
