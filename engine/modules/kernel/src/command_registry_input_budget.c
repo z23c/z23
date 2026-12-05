@@ -67,7 +67,7 @@ static bool command_registry_fleet_descriptor(
     struct zcl_command_input_descriptor *out)
 {
     if (!strcmp(spec->path, "dev.fleet.job")) {
-        if (!strcmp(key, "require_gpu")) {
+        if (!strcmp(key, "require_gpu") || !strcmp(key, "include_local")) {
             out->type = JSON_BOOL;
             return true;
         }

@@ -3459,12 +3459,13 @@ ZCL_COMMAND_DEV_COMMAND(
     "best-first with its score or exact exclude_reason and selects the "
     "machine expected to finish soonest; without GPU constraints, no "
     "eligible row answers ok with selected null and advice. "
-    "Start with peer=auto ranks candidates or roster vitals. Dispatch needs routed "
-    "candidates today."
+    "Start with peer=auto ranks candidates or roster vitals. For place and "
+    "automatic start, include_local:true admits the live local roster row. "
+    "An automatic start runs locally when that row wins."
     " NO_ELIGIBLE_PEER starts nothing. "
     "Results are observations, not source-identity proof receipts.", 8192,
     "fleet,job,build,test,lint,place", "zcl.dev_fleet_job.input.v1", "zcl.dev_job.v1",
-    "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch,require_gpu,min_vram_mb", "",
+    "operation,peer,peer_binary,cwd,expected_head,task,group,job_id,timeout_s,no_cache,candidates,required_arch,require_gpu,min_vram_mb,include_local", "",
     "z23-dev dev fleet job --operation=start --task=lint --cwd=/worktree --expected_head=<sha>",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,

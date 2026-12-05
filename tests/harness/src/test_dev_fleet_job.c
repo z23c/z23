@@ -4,10 +4,12 @@
 
 #include "command/native_command.h"
 #include "command/native_dev_fleet_job.h"
+#include "command/native_dev_job.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "test/fixture_environment.h"
+#include "util/spawn.h"
 
 struct fjt_call {
     struct json_value input;
@@ -123,10 +125,10 @@ static int fjt_require_gpu(void)
         ASSERT(fjt_begin(&c,
             "{\"operation\":\"start\",\"peer\":\"auto\",\"peer_binary\":\"/opt/z23-dev\","
             "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
-            "\"task\":\"build\",\"require_gpu\":true,\"candidates\":"
+            "\"task\":\"build\",\"require_gpu\":true,\"include_local\":true,\"candidates\":"
             "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600,"
             "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null},"
-            "{\"peer\":\"gpu24\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,"
+            "{\"peer\":\"gpu24\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,\"source\":\"local\","
             "\"arch\":\"x86_64\",\"spare_cores_centi\":800,\"gpu_count\":1,"
             "\"gpu_available\":true,\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576}]}"));
         zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
@@ -267,6 +269,7 @@ static int fjt_malformed(void)
             "\"require_gpu\":1", "\"require_gpu\":\"true\"",
             "\"min_vram_mb\":true", "\"min_vram_mb\":1.5",
             "\"min_vram_mb\":-1", "\"min_vram_mb\":1048577",
+            "\"include_local\":1", "\"include_local\":\"true\"", "\"include_local\":null",
         };
         for (size_t i = 0; i < sizeof constraints / sizeof constraints[0]; ++i) {
             struct fjt_call c;
@@ -285,6 +288,13 @@ static int fjt_malformed(void)
         static const char *const inputs[] = {
             "{\"operation\":\"wait\",\"job_id\":\"job1\",\"require_gpu\":false}",
             "{\"operation\":\"wait\",\"job_id\":\"job1\",\"min_vram_mb\":0}",
+            "{\"operation\":\"wait\",\"peer\":\"auto\",\"job_id\":\"job1\",\"include_local\":false}",
+            "{\"operation\":\"start\",\"cwd\":\"/work/tree\","
+            "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"include_local\":true}",
+            "{\"operation\":\"start\",\"peer\":\"gpu24\",\"peer_binary\":\"/opt/z23-dev\","
+            "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"task\":\"build\",\"include_local\":true}",
             "{\"operation\":\"start\",\"cwd\":\"/work/tree\","
             "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
             "\"task\":\"build\",\"require_gpu\":true}",
@@ -302,6 +312,158 @@ static int fjt_malformed(void)
         PASS();
     }
 _test_next:;
+    return failures;
+}
+
+static int fjt_roster_local_place(void)
+{
+    int failures = 0;
+    struct fjt_call c, live;
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "fleet.vitals.table", NULL);
+    TEST("dev.fleet.job placement: opt-in ranks live local arch and GPU telemetry") {
+        ASSERT(spec && spec->handler);
+        ASSERT(fjt_begin(&live, "{\"machines\":\"roster\"}"));
+        live.request.spec = spec;
+        live.request.invoked_name = spec->path;
+        spec->handler(&live.request, &live.reply);
+        ASSERT(live.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *row = json_at(json_get(&live.reply.data, "rows"), 0);
+        const char *arch = json_get_str(json_get(row, "arch"));
+        ASSERT(arch && *arch);
+        ASSERT_STR_EQ(json_get_str(json_get(row, "source")), "local");
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"candidates\":\"roster\",\"include_local\":true}"));
+        ASSERT(json_push_kv_str(&c.input, "required_arch", arch));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_int(&c.reply.data, "candidate_count"), 1);
+        ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 1);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "peer"), json_get_str(json_get(row, "label")));
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "arch"), arch);
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "gpu_count"), fjt_int(row, "gpu_count"));
+        ASSERT_EQ(fjt_bool(fjt_rank(&c, 0), "gpu_available"), fjt_bool(row, "gpu_available"));
+        int64_t vram = fjt_int(row, "gpu_vram_mb");
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "gpu_vram_mb"), vram < 0 ? 0 : vram);
+        fjt_end(&c);
+        fjt_end(&live);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fjt_roster_local_constraints(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job placement: the local row obeys GPU, VRAM and arch constraints") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"candidates\":\"roster\",\"include_local\":true,"
+            "\"require_gpu\":true}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT_EQ(fjt_int(&c.reply.data, "candidate_count"), 1);
+        bool gpu = fjt_bool(fjt_rank(&c, 0), "gpu_available");
+        int64_t vram = fjt_int(fjt_rank(&c, 0), "gpu_vram_mb");
+        ASSERT(gpu ? c.reply.status == ZCL_COMMAND_STATUS_PASSED : fjt_error(&c, "NO_ELIGIBLE_PEER"));
+        if (!gpu) ASSERT_STR_EQ(fjt_rank_str(&c, 0, "exclude_reason"), "no_gpu");
+        fjt_end(&c);
+
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"candidates\":\"roster\",\"include_local\":true}"));
+        int64_t min_vram = vram < 1048576 ? vram + 1 : 1048576;
+        ASSERT(json_push_kv_int(&c.input, "min_vram_mb", min_vram));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        if (gpu && vram >= min_vram) {
+            ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        } else {
+            ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+            ASSERT_STR_EQ(fjt_rank_str(&c, 0, "exclude_reason"), gpu ? "insufficient_vram" : "no_gpu");
+        }
+        fjt_end(&c);
+
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"candidates\":\"roster\",\"include_local\":true,"
+            "\"require_gpu\":true,\"required_arch\":\"fixture-arch-mismatch\"}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "exclude_reason"), "arch_mismatch");
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static unsigned fjt_launch_calls;
+
+static bool fjt_launch(const char *id)
+{
+    ++fjt_launch_calls;
+    return zcl_dev_job_id_valid(id);
+}
+
+static bool fjt_fixture_head(const char *root, char head[128])
+{
+    const char *init[] = {"git", "init", "-q", NULL};
+    const char *commit[] = {"git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty",
+                            "-m", "fixture", NULL};
+    const char *rev[] = {"git", "rev-parse", "HEAD", NULL};
+    if (zcl_spawn_capture_in_dir_observed(init, root, head, 128, 15000, NULL) ||
+        zcl_spawn_capture_in_dir_observed(commit, root, head, 128, 15000, NULL) ||
+        zcl_spawn_capture_in_dir_observed(rev, root, head, 128, 15000, NULL)) return false;
+    head[strcspn(head, "\r\n")] = '\0';
+    return true;
+}
+
+static int fjt_roster_local_start(const char *root)
+{
+    int failures = 0;
+    TEST("dev.fleet.job auto start: live local winner checks HEAD and launches locally") {
+        char head[128];
+        ASSERT(fjt_fixture_head(root, head));
+        struct zcl_dev_job_hooks hooks = { .launch = fjt_launch, .primary_checkout = root };
+        zcl_dev_job_set_hooks(&hooks);
+        zcl_fleet_job_set_test_transport(fjt_transport);
+        fjt_transport_calls = 0;
+        fjt_launch_calls = 0;
+        const char *input = "{\"operation\":\"start\",\"peer\":\"auto\",\"include_local\":true,"
+                            "\"task\":\"lint\"}";
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c, input));
+        ASSERT(json_push_kv_str(&c.input, "cwd", root));
+        ASSERT(json_push_kv_str(&c.input, "expected_head", "0000000000000000000000000000000000000000"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "SOURCE_MISMATCH"));
+        ASSERT(!json_get(&c.reply.data, "placement"));
+        ASSERT_EQ(fjt_launch_calls, 0);
+        ASSERT_EQ(fjt_transport_calls, 0);
+        fjt_end(&c);
+
+        ASSERT(fjt_begin(&c, input));
+        ASSERT(json_push_kv_str(&c.input, "cwd", root));
+        ASSERT(json_push_kv_str(&c.input, "expected_head", head));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_launch_calls, 1);
+        ASSERT_EQ(fjt_transport_calls, 0);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "preflight_head")), head);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "state")), "started");
+        const struct json_value *placement = json_get(&c.reply.data, "placement");
+        ASSERT(fjt_bool(placement, "auto_selected"));
+        ASSERT_EQ(fjt_int(placement, "eligible_count"), 1);
+        ASSERT_EQ(fjt_int(placement, "considered_count"), 1);
+        ASSERT(json_get_str(json_get(placement, "selected_peer")));
+        ASSERT(json_get_str(json_get(placement, "arch")));
+        ASSERT(json_get_str(json_get(placement, "reason")));
+        ASSERT(json_get(placement, "score"));
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    zcl_fleet_job_set_test_transport(NULL);
+    zcl_dev_job_set_hooks(NULL);
     return failures;
 }
 
@@ -340,17 +502,23 @@ static int fjt_roster_place(void)
         fjt_transport_calls = 0;
         ASSERT(fjt_begin(&c,
             "{\"operation\":\"place\",\"candidates\":\"roster\","
-            "\"require_gpu\":true,\"min_vram_mb\":16384}"));
+            "\"require_gpu\":true,\"min_vram_mb\":16384,\"include_local\":false}"));
         zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
         ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
         ASSERT(!c.reply.error.mutated);
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "candidates_source")), "roster");
+        ASSERT_EQ(fjt_int(&c.reply.data, "candidate_count"), 0);
         ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 0);
         ASSERT_EQ(fjt_transport_calls, 0);
         fjt_end(&c);
         PASS();
     }
 _test_next:;
+    if (!failures) {
+        failures += fjt_roster_local_place();
+        failures += fjt_roster_local_constraints();
+        failures += fjt_roster_local_start(root);
+    }
     bool restored = fixture_env_restore(&home);
     restored = fixture_env_restore(&xdg) && restored;
     restored = fixture_env_restore(&state) && restored;
@@ -404,7 +572,7 @@ static int fjt_default_and_ties(void)
         struct fjt_call c;
         char why[256];
         ASSERT(fjt_begin(&c,
-            "{\"operation\":\"place\",\"require_gpu\":true,\"min_vram_mb\":16000,"
+            "{\"operation\":\"place\",\"require_gpu\":true,\"min_vram_mb\":16000,\"include_local\":true,"
             "\"candidates\":[{\"peer\":\"gpu\",\"reachable\":true,"
             "\"spare_cores_centi\":800,\"gpu_count\":1,\"gpu_available\":true,"
             "\"gpu_vram_mb\":24576}]}"));

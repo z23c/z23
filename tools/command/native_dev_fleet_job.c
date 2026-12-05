@@ -337,6 +337,7 @@ struct fj_row {
     int64_t score;
     size_t index;
     bool reachable;
+    bool is_local;
     bool no_route;
     bool eligible;
     bool has_gpu_count;
@@ -482,25 +483,32 @@ static bool fj_place_gpu(const struct json_value *row, struct fj_row *m)
     return true;
 }
 
+static bool fj_place_route(const struct json_value *row, struct fj_row *m,
+                           const char *fallback)
+{
+    if (m->is_local) return true;
+    bool slot_ok = fj_place_slot(row, m->slot, sizeof m->slot);
+    if (!fallback) return slot_ok;
+    m->dispatch_error = slot_ok ? fj_dispatch_route(row, m, fallback) : "invalid_dispatch_route";
+    return true;
+}
+
 /* One candidate row, validated strictly into a fixed shape. Unknown row
  * fields (the rest of a fleet.vitals.table row) are ignored. */
 static bool fj_place_row(const struct json_value *row, struct fj_row *m,
-                         const char *fallback)
+                         bool is_local, const char *fallback)
 {
     const struct json_value *reach = json_get(row, "reachable");
     if (row->type != JSON_OBJ || !reach || reach->type != JSON_BOOL) return false;
     memset(m, 0, sizeof *m);
+    m->is_local = is_local;
     m->spare = INT64_MIN;
     m->mem_mib = INT64_MIN;
     if (!fj_place_no_route(row, &m->no_route)) return false;
     m->reachable = json_get_bool(reach);
     if (!fj_place_spare(row, m, &m->spare)) return false;
     if (!fj_place_name(row, m->peer, sizeof m->peer)) return false;
-    bool slot_ok = fj_place_slot(row, m->slot, sizeof m->slot);
-    if (fallback)
-        m->dispatch_error = slot_ok ? fj_dispatch_route(row, m, fallback) : "invalid_dispatch_route";
-    else if (!slot_ok)
-        return false;
+    if (!fj_place_route(row, m, fallback)) return false;
     if (!fj_place_arch(row, m->arch, sizeof m->arch) || !fj_place_gpu(row, m)) return false;
     return fj_place_int(row, "jobs_running", 0, FJ_PLACE_JOBS_MAX, &m->running) &&
            fj_place_int(row, "jobs_queued", 0, FJ_PLACE_JOBS_MAX, &m->queued) &&
@@ -510,7 +518,7 @@ static bool fj_place_row(const struct json_value *row, struct fj_row *m,
 
 /* The candidates input: a JSON array, or JSON text holding one. */
 static bool fj_place_parse(const struct json_value *cand, struct fj_row *m,
-                           size_t *count, bool roster, const char *fallback)
+                           size_t *count, bool roster, bool include_local, const char *fallback)
 {
     struct json_value text;
     json_init(&text);
@@ -529,8 +537,9 @@ static bool fj_place_parse(const struct json_value *cand, struct fj_row *m,
     size_t n = 0;
     for (size_t i = 0; ok && i < arr->num_children; i++) {
         const struct json_value *row = json_at(arr, i);
-        if (roster && !strcmp(fj_str(row, "source"), "local")) continue;
-        ok = fj_place_row(row, &m[n++], fallback);
+        bool is_local = roster && !strcmp(fj_str(row, "source"), "local");
+        if (is_local && !include_local) continue;
+        ok = fj_place_row(row, &m[n++], is_local, fallback);
     }
     json_free(&text);
     if (ok) *count = n;
@@ -723,7 +732,8 @@ static bool fj_evaluate(const struct json_value *input, const struct json_value 
                         bool roster, const char *fallback, struct fj_placement *p,
                         struct zcl_command_reply *reply)
 {
-    if (!fj_place_parse(candidates, p->rows, &p->count, roster, fallback)) {
+    bool include_local = json_get_bool(json_get(input, "include_local"));
+    if (!fj_place_parse(candidates, p->rows, &p->count, roster, include_local, fallback)) {
         fj_fail(reply, roster ? "VITALS_UNAVAILABLE" : "INVALID_CANDIDATES",
                 roster ? "roster vitals did not return valid machine rows" :
                 "candidates must be a JSON array (or JSON text of one) of 1..16 machine rows "
@@ -842,10 +852,18 @@ static void fj_auto_start(const struct zcl_command_request *request,
     }
     const struct fj_row *m = &p.rows[p.order[0]];
     struct json_value summary = {0};
-    if (fj_auto_summary(&summary, &p, m, constrained))
-        fj_remote(reply, m->target, m->slot, "start", cwd, head, task, group, "", 60, no_cache, &summary);
-    else
+    if (!fj_auto_summary(&summary, &p, m, constrained)) {
         fj_fail(reply, "PLACE_REPLY_FAILED", "could not build the placement summary");
+    } else if (m->is_local) {
+        fj_local_start(request, reply, cwd, head, task, group, no_cache);
+        if (reply->status == ZCL_COMMAND_STATUS_PASSED &&
+            !json_push_kv(&reply->data, "placement", &summary))
+            zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                                   "PLACE_REPLY_FAILED", "start", true, false,
+                                   "job started but placement summary could not be attached", "dev.fleet.job");
+    } else {
+        fj_remote(reply, m->target, m->slot, "start", cwd, head, task, group, "", 60, no_cache, &summary);
+    }
     json_free(&summary);
 }
 
@@ -863,6 +881,8 @@ static bool fj_input_shape(const struct json_value *input)
     }
     const struct json_value *cache = json_get(input, "no_cache");
     if (cache && cache->type != JSON_BOOL) return false;
+    const struct json_value *include_local = json_get(input, "include_local");
+    if (include_local && include_local->type != JSON_BOOL) return false;
     const struct json_value *timeout = json_get(input, "timeout_s");
     if (timeout && timeout->type != JSON_INT) return false;
     return !json_get(input, "peer_binary") || json_get(input, "peer");
@@ -882,7 +902,7 @@ static bool fj_placement_keys_valid(const struct json_value *input, const char *
                                     bool automatic, struct zcl_command_reply *reply)
 {
     static const char *const keys[] = {
-        "candidates", "required_arch", "require_gpu", "min_vram_mb"
+        "candidates", "required_arch", "require_gpu", "min_vram_mb", "include_local"
     };
     if (!strcmp(op, "place") || automatic) return true;
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
