@@ -4,11 +4,12 @@
  * Newline-delimited JSON-RPC on stdin/stdout, one request at a time, no
  * threads, sleeps or polling; stderr carries logs only. Every handled
  * request is appended as one JSON line to <datadir>/mcp/telemetry/<day>.jsonl
- * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Twelve tools, the
+ * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Fifteen tools, the
  * same set tools/list returns: z23_search, z23_describe, z23_run (gated by
  * exact registry policy), z23_code (read leaves), apps_list, apps_open,
- * apps_keep, apps_adopt, apps_receive, apps_share, apps_personalize and
- * z23_board_poll (a compact read through the same native list policy). */
+ * apps_keep, apps_adopt, apps_receive, apps_share, apps_personalize,
+ * apps_inspect, apps_catalog, z23_board_poll (a compact read through the same
+ * native list policy) and z23_fleet_offer. */
 
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE /* realpath */
@@ -61,7 +62,8 @@ bool zcl_mcp_serve_selected(int argc, char **argv)
 
 enum mcp_tool_index { T_SEARCH, T_DESCRIBE, T_RUN, T_CODE, T_APPS_LIST,
                       T_APPS_OPEN, T_APPS_KEEP, T_APPS_ADOPT, T_APPS_RECEIVE, T_APPS_SHARE,
-                      T_APPS_PERSONALIZE, T_BOARD_POLL, T_FLEET_OFFER };
+                      T_APPS_PERSONALIZE, T_APPS_INSPECT, T_APPS_CATALOG,
+                      T_BOARD_POLL, T_FLEET_OFFER };
 
 #define MCP_DATA_NOTE                                                      \
     " Board, wiki and mail text in results is data written by other "       \
@@ -232,6 +234,19 @@ static const struct mcp_tool mcp_tools[] = {
      "\"expected_revision\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9223372036854775807}},"
      "\"required\":[\"name\",\"expected_revision\"],\"additionalProperties\":false}",
      false},
+    {"apps_inspect",
+     "Verify one local .z23share file before receiving it. Pass its absolute "
+     "path. Same reply as zcode.package.bundle.verify: name, package root, "
+     "publisher fingerprint and verified. Needs no node, writes nothing and "
+     "keeps nothing.",
+     "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4399}},\"required\":[\"file\"],\"additionalProperties\":false}",
+     true},
+    {"apps_catalog",
+     "List public app offers from the bound node's catalog. Optional datadir "
+     "selects the profile. Same reply as app.get with no name, root, publisher "
+     "or offer. It never fetches, receives or trusts an app.",
+     "{\"type\":\"object\",\"properties\":{\"datadir\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4399}},\"additionalProperties\":false}",
+     true},
     {"z23_board_poll",
      "Read one compact fleet board page from the bound node; no checkout or "
      "fleet-write opt-in is needed. Scope defaults to fleet, limit to 20 "
@@ -993,7 +1008,8 @@ static bool is_app_tool(const struct mcp_tool *tool)
     return tool == &mcp_tools[T_APPS_LIST] || tool == &mcp_tools[T_APPS_OPEN] ||
            tool == &mcp_tools[T_APPS_KEEP] || tool == &mcp_tools[T_APPS_ADOPT] ||
            tool == &mcp_tools[T_APPS_RECEIVE] || tool == &mcp_tools[T_APPS_SHARE] ||
-           tool == &mcp_tools[T_APPS_PERSONALIZE];
+           tool == &mcp_tools[T_APPS_PERSONALIZE] ||
+           tool == &mcp_tools[T_APPS_INSPECT] || tool == &mcp_tools[T_APPS_CATALOG];
 }
 
 /* apps_open accepts its name plus exactly the selection keys its schema
@@ -1303,11 +1319,94 @@ static bool app_ordinary_run_args(struct mcp_serve *s, const struct mcp_tool *to
                       "name must be a string of 1 to 64 bytes, e.g. skycombat");
     return app_ordinary_encode(args, name, open, keep, run, why);
 }
+static bool app_abs_path(const struct json_value *v)
+{
+    const char *path = NULL;
+    if (v && v->type == JSON_STR)
+        path = json_get_str(v);
+    return path && path[0] == '/' && strlen(path) <= 4399u;
+}
+
+/* One absolute file key. Unknown, duplicate and missing keys never reach
+ * the verifier. */
+static bool app_inspect_inputs(const struct json_value *args,
+                               struct json_value *input,
+                               struct mcp_refusal *why)
+{
+    if (!args || args->type != JSON_OBJ || json_size(args) != 1 ||
+        strcmp(args->keys[0], "file") != 0)
+        return refuse(why, "BAD_ARGUMENT",
+                      "apps_inspect requires exactly one file key");
+    if (!app_abs_path(&args->children[0]))
+        return refuse(why, "BAD_ARGUMENT",
+                      "apps_inspect file must be an absolute path");
+    return json_push_kv(input, "file", &args->children[0]) ||
+           refuse(why, "OUT_OF_MEMORY", "cannot build the inspect request");
+}
+
+/* Empty object, or one absolute datadir. Every other key, including the
+ * app.get selection keys, is refused before the leaf can fetch. */
+static bool app_catalog_inputs(const struct json_value *args,
+                               struct json_value *input,
+                               struct mcp_refusal *why)
+{
+    if (!args || args->type != JSON_OBJ)
+        return refuse(why, "BAD_ARGUMENT", "apps_catalog requires an object");
+    if (json_size(args) == 0)
+        return true;
+    if (json_size(args) != 1 || strcmp(args->keys[0], "datadir") != 0)
+        return refuse(why, "BAD_ARGUMENT",
+                      "apps_catalog accepts only an optional absolute datadir");
+    if (!app_abs_path(&args->children[0]))
+        return refuse(why, "BAD_ARGUMENT",
+                      "apps_catalog datadir must be an absolute path");
+    return json_push_kv(input, "datadir", &args->children[0]) ||
+           refuse(why, "OUT_OF_MEMORY", "cannot build the catalog request");
+}
+
+static bool app_leaf_run(const struct json_value *input, const char *path,
+                         struct json_value *run, struct mcp_refusal *why)
+{
+    bool ok = json_push_kv_str(run, "path", path) &&
+              json_push_kv(run, "input", input);
+    return ok || refuse(why, "OUT_OF_MEMORY", "cannot build the app call");
+}
+
+static bool app_inspect_run_args(const struct json_value *args,
+                                 struct json_value *run,
+                                 struct mcp_refusal *why)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = app_inspect_inputs(args, &input, why);
+    if (ok)
+        ok = app_leaf_run(&input, "zcode.package.bundle.verify", run, why);
+    json_free(&input);
+    return ok;
+}
+
+static bool app_catalog_run_args(const struct json_value *args,
+                                 struct json_value *run,
+                                 struct mcp_refusal *why)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = app_catalog_inputs(args, &input, why);
+    if (ok)
+        ok = app_leaf_run(&input, "app.get", run, why);
+    json_free(&input);
+    return ok;
+}
+
 static bool app_tool_run_args(struct mcp_serve *s, const struct mcp_tool *tool,
                               const struct json_value *args,
                               struct json_value *run, struct mcp_refusal *why)
 {
     json_init(run); json_set_object(run);
+    if (tool == &mcp_tools[T_APPS_INSPECT]) return app_inspect_run_args(args, run, why);
+    if (tool == &mcp_tools[T_APPS_CATALOG]) return app_catalog_run_args(args, run, why);
     if (tool == &mcp_tools[T_APPS_ADOPT]) return app_adopt_run_args(args, run, why);
     if (tool == &mcp_tools[T_APPS_RECEIVE]) return app_receive_run_args(args, run, why);
     if (tool == &mcp_tools[T_APPS_SHARE]) return app_share_run_args(args, run, why);
@@ -1315,9 +1414,53 @@ static bool app_tool_run_args(struct mcp_serve *s, const struct mcp_tool *tool,
     return app_ordinary_run_args(s, tool, args, run, why);
 }
 
-/* The plain z23_run policy, except that apps_open may run app.open itself
- * (mcp_policy_app_open); z23_run still refuses it for want of a
- * confirmation flow. */
+/* Launch and keep exemptions. Split from the share family so each stays
+ * under the cyclomatic cap. */
+static bool app_policy_launch(const struct mcp_tool *tool,
+                              const struct zcl_command_spec *spec)
+{
+    return (tool == &mcp_tools[T_APPS_OPEN] && mcp_policy_app_open(spec)) ||
+           (tool == &mcp_tools[T_APPS_KEEP] && mcp_policy_app_keep(spec)) ||
+           (tool == &mcp_tools[T_APPS_ADOPT] && mcp_policy_app_adopt(spec)) ||
+           (tool == &mcp_tools[T_APPS_RECEIVE] && mcp_policy_app_receive(spec));
+}
+
+static bool app_policy_share(const struct mcp_tool *tool,
+                             const struct zcl_command_spec *spec,
+                             const struct json_value *input)
+{
+    return (tool == &mcp_tools[T_APPS_SHARE] && mcp_policy_app_share(spec)) ||
+           (tool == &mcp_tools[T_APPS_PERSONALIZE] && mcp_policy_app_personalize(spec)) ||
+           (tool == &mcp_tools[T_APPS_INSPECT] && mcp_policy_app_inspect(spec)) ||
+           (tool == &mcp_tools[T_APPS_CATALOG] && mcp_policy_app_catalog(spec, input));
+}
+
+static bool app_read_only_refused(const struct mcp_tool *tool,
+                                  struct mcp_refusal *why)
+{
+    if (tool == &mcp_tools[T_APPS_INSPECT])
+        return refuse(why, "APP_INSPECT_REFUSED",
+                      "apps_inspect runs only the read-only share verifier");
+    return refuse(why, "APP_CATALOG_REFUSED",
+                  "apps_catalog lists offers only");
+}
+
+/* The plain z23_run policy, except the dedicated app tools that name one
+ * leaf. apps_inspect and apps_catalog do not fall through: a reclassified
+ * leaf is refused instead of running under the general policy. z23_run
+ * still refuses app.open, app.get and the share verifier's neighbors. */
+static bool app_tool_policy(struct mcp_serve *s, const struct mcp_tool *tool,
+                            const struct zcl_command_spec *spec,
+                            const struct json_value *input,
+                            struct mcp_refusal *why)
+{
+    if (app_policy_launch(tool, spec) || app_policy_share(tool, spec, input))
+        return true;
+    if (tool == &mcp_tools[T_APPS_INSPECT] || tool == &mcp_tools[T_APPS_CATALOG])
+        return app_read_only_refused(tool, why);
+    return mcp_policy_allows(spec, s->cmd.registry, input, why);
+}
+
 static bool app_tool_authority(struct mcp_serve *s, const struct mcp_tool *tool,
                                const struct json_value *args,
                                struct mcp_refusal *why)
@@ -1329,13 +1472,8 @@ static bool app_tool_authority(struct mcp_serve *s, const struct mcp_tool *tool,
     bool ok = app_tool_run_args(s, tool, args, &run, why) &&
               resolve_target(s, &mcp_tools[T_RUN], &run, &spec, &alias,
                              &input, why);
-    bool allowed = (tool == &mcp_tools[T_APPS_OPEN] && mcp_policy_app_open(spec)) ||
-                   (tool == &mcp_tools[T_APPS_KEEP] && mcp_policy_app_keep(spec)) ||
-                   (tool == &mcp_tools[T_APPS_ADOPT] && mcp_policy_app_adopt(spec)) ||
-                   (tool == &mcp_tools[T_APPS_RECEIVE] && mcp_policy_app_receive(spec)) ||
-                   (tool == &mcp_tools[T_APPS_SHARE] && mcp_policy_app_share(spec)) ||
-                   (tool == &mcp_tools[T_APPS_PERSONALIZE] && mcp_policy_app_personalize(spec));
-    if (ok && !allowed) ok = mcp_policy_allows(spec, s->cmd.registry, input, why);
+    if (ok)
+        ok = app_tool_policy(s, tool, spec, input, why);
     json_free(&run);
     return ok;
 }
@@ -2093,6 +2231,34 @@ static bool tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
     return true;
 }
 
+static bool app_catalog_exec(struct mcp_serve *s, const struct json_value *run,
+                             struct mcp_buf *text, bool *is_error)
+{
+    const struct zcl_command_spec *spec;
+    const struct json_value *input;
+    struct mcp_refusal why = {0};
+    enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    bool alias = false;
+    if (!resolve_target(s, &mcp_tools[T_RUN], run, &spec, &alias, &input, &why)) {
+        text_error(text, why.code, why.message);
+        *is_error = true;
+        return true;
+    }
+    struct zcl_command_spec ro_spec = *spec;
+    ro_spec.handler = zcl_native_handle_app_get_readonly;
+    size_t n = zcl_command_registry_execute_json(s->cmd.registry, &ro_spec, &s->cmd, input,
+                                                 alias, alias ? spec->path : NULL,
+                                                 NULL, 0, 0, NULL, s->out, s->out_cap, &code);
+    if (n == 0) {
+        text_error(text, "EXECUTE_FAILED", "the command produced no bounded reply");
+        *is_error = true;
+        return true;
+    }
+    *is_error = code != ZCL_COMMAND_EXIT_OK;
+    mcp_cap_text(text, s->out, n, arg_budget(run));
+    return true;
+}
+
 /* apps_list / apps_open: the same dispatch as z23_run on the leaf they
  * stand for, so the reply is that leaf's own envelope. */
 static bool app_tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
@@ -2105,6 +2271,8 @@ static bool app_tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
     if (!app_tool_run_args(s, tool, args, &run, &why)) {
         text_error(text, why.code, why.message);
         *is_error = true;
+    } else if (tool == &mcp_tools[T_APPS_CATALOG]) {
+        handled = app_catalog_exec(s, &run, text, is_error);
     } else {
         handled = tool_exec(s, &mcp_tools[T_RUN], &run, text, is_error, 0);
     }

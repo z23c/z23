@@ -329,6 +329,37 @@ bool mcp_policy_app_personalize(const struct zcl_command_spec *spec)
            spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
 }
 
+bool mcp_policy_app_inspect(const struct zcl_command_spec *spec)
+{
+    return spec && spec->path &&
+           strcmp(spec->path, "zcode.package.bundle.verify") == 0 &&
+           spec->effect == ZCL_COMMAND_EFFECT_READ &&
+           spec->layer == ZCL_COMMAND_LAYER_APP &&
+           spec->scope == ZCL_COMMAND_SCOPE_LOCAL &&
+           spec->transports == ZCL_COMMAND_TRANSPORT_NATIVE;
+}
+
+/* Selection keys that make app.get fetch, receive or trust. Absent means
+ * the catalog list. NULL input has none of them. */
+static bool app_catalog_selection_empty(const struct json_value *input)
+{
+    static const char *const keys[] = {
+        "name", "root", "publisher", "offer_id", "token", "plan_id", "confirm"};
+    if (input && input->type != JSON_OBJ)
+        return false;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (input && json_get(input, keys[i]))
+            return false;
+    return true;
+}
+
+bool mcp_policy_app_catalog(const struct zcl_command_spec *spec,
+                            const struct json_value *input)
+{
+    return spec && spec->path && strcmp(spec->path, "app.get") == 0 &&
+           app_catalog_selection_empty(input);
+}
+
 /* Read leaves that return wallet amounts without declaring the wallet
  * request capability: the metaverse custody reports and the agent grant and
  * spend telemetry and the store purchase history. A leaf that reports no

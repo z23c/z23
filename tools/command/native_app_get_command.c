@@ -1339,17 +1339,30 @@ static bool ag_load_rows(struct ag_request *r)
     return found;
 }
 
-void zcl_native_handle_app_get(const struct zcl_command_request *request,
-                               struct zcl_command_reply *reply)
+static bool ag_prepare(struct ag_request *r, const struct zcl_command_request *request,
+                       struct zcl_command_reply *reply, bool allow_sweep)
 {
-    struct ag_request r = {.input = request ? request->input : NULL, .reply = reply};
-    r.name = zcl_package_copy_str(r.input, "name");
-    r.root = zcl_package_copy_str(r.input, "root");
-    r.publisher = zcl_package_copy_str(r.input, "publisher");
-    r.offer = zcl_package_copy_str(r.input, "offer_id");
-    r.datadir = zcl_package_copy_datadir(r.input, reply, AG_COMMAND);
-    if (!r.datadir || !ag_validate(&r)) return;
-    ag_orphan_sweep(r.datadir);
+    r->input = request ? request->input : NULL;
+    r->reply = reply;
+    r->name = zcl_package_copy_str(r->input, "name");
+    r->root = zcl_package_copy_str(r->input, "root");
+    r->publisher = zcl_package_copy_str(r->input, "publisher");
+    r->offer = zcl_package_copy_str(r->input, "offer_id");
+    if (!allow_sweep && (r->name || r->root || r->publisher || r->offer)) {
+        zcl_package_copy_fail(reply, "BAD_INPUT", false,
+                              "read-only catalog listing refuses selection keys", AG_COMMAND);
+        return false;
+    }
+    r->datadir = zcl_package_copy_datadir(r->input, reply, AG_COMMAND);
+    return r->datadir && ag_validate(r);
+}
+
+static void ag_run(const struct zcl_command_request *request,
+                   struct zcl_command_reply *reply, bool allow_sweep)
+{
+    struct ag_request r = {0};
+    if (!ag_prepare(&r, request, reply, allow_sweep)) return;
+    if (allow_sweep) ag_orphan_sweep(r.datadir);
     if (!ag_load_rows(&r)) { free(r.rows); return; }
     if (!r.name) {
         if (!ag_list(reply, r.rows, r.count)) zcl_package_copy_fail(reply, "ALLOC", false, "catalog output", AG_COMMAND);
@@ -1358,7 +1371,19 @@ void zcl_native_handle_app_get(const struct zcl_command_request *request,
         if (identity) ag_attempts(&r, identity);
     }
     free(r.rows);
-    if (zcl_package_copy_confirmed(request->input) &&
+    if (allow_sweep && zcl_package_copy_confirmed(request->input) &&
         (reply->status == ZCL_COMMAND_STATUS_PASSED || reply->error.mutated))
         zcl_app_bound_committed_result(request, reply, AG_COMMAND);
+}
+
+void zcl_native_handle_app_get(const struct zcl_command_request *request,
+                               struct zcl_command_reply *reply)
+{
+    ag_run(request, reply, true);
+}
+
+void zcl_native_handle_app_get_readonly(const struct zcl_command_request *request,
+                                        struct zcl_command_reply *reply)
+{
+    ag_run(request, reply, false);
 }

@@ -800,23 +800,44 @@ static bool ms_board_schema(struct ms *m)
     return ok && found;
 }
 
+static bool ms_named_readonly(struct ms *m, const char *want)
+{
+    struct json_value doc;
+    json_init(&doc);
+    bool ok = json_read(&doc, m->line, strlen(m->line)), found = false;
+    const struct json_value *tools = json_get(json_get(&doc, "result"), "tools");
+    for (size_t i = 0; ok && i < json_size(tools); i++) {
+        const struct json_value *tool = json_at(tools, i);
+        const char *name = json_get_str(json_get(tool, "name"));
+        if (!name || strcmp(name, want)) continue;
+        found = json_get_bool(json_get(json_get(tool, "annotations"), "readOnlyHint"));
+        break;
+    }
+    json_free(&doc);
+    return ok && found;
+}
+
 static int case_list(struct ms *m)
 {
     int failures = 0;
-    TEST_CASE("tools/list holds exactly the thirteen tools") {
+    TEST_CASE("tools/list holds exactly the fifteen tools") {
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
                           "\"tools/list\"}"));
         /* "name":" is a tool name; apps_open's schema key is "name":{. */
         for (const char *p = m->line; (p = strstr(p, "\"name\":\"")); p++)
             names++;
-        ASSERT_EQ(names, 13u);
+        ASSERT_EQ(names, 15u);
         ASSERT(has(m, "\"name\":\"apps_list\"") && has(m, "\"name\":\"apps_open\""));
         ASSERT(has(m, "\"name\":\"apps_keep\""));
         ASSERT(has(m, "\"name\":\"apps_adopt\""));
         ASSERT(has(m, "\"name\":\"apps_receive\""));
         ASSERT(has(m, "\"name\":\"apps_share\""));
         ASSERT(has(m, "\"name\":\"apps_personalize\""));
+        ASSERT(has(m, "\"name\":\"apps_inspect\""));
+        ASSERT(has(m, "\"name\":\"apps_catalog\""));
+        ASSERT(ms_named_readonly(m, "apps_inspect"));
+        ASSERT(ms_named_readonly(m, "apps_catalog"));
         ASSERT(has(m, "\"name\":\"z23_search\""));
         ASSERT(has(m, "\"name\":\"z23_describe\""));
         ASSERT(has(m, "\"name\":\"z23_run\""));

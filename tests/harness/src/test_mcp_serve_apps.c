@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * test_mcp_serve_apps - the apps_list and apps_open tools of `z23 mcp serve`
+ * test_mcp_serve_apps - the apps_* tools of `z23 mcp serve`
  * (tools/mcp/mcp_serve.c), driven over real pipes against the built dev
  * binary with a temporary HOME. A stand-in app (build/bin/
  * z23-app-launch-fixture) is registered through a temporary apps.tsv, so no
@@ -24,6 +24,7 @@
 #include "platform/time_compat.h"
 
 #if !defined(_WIN32)
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -224,6 +225,39 @@ static void ma_stop_app(long pid)
         (void)kill((pid_t)pid, SIGKILL);
 }
 
+static bool ma_schema_field(const struct json_value *tool, const char *prop)
+{
+    const struct json_value *schema = json_get(tool, "inputSchema");
+    const struct json_value *field = json_get(json_get(schema, "properties"), prop);
+    const struct json_value *extra = json_get(schema, "additionalProperties");
+    bool ro = json_get_bool(json_get(json_get(tool, "annotations"), "readOnlyHint"));
+    return json_size(json_get(schema, "properties")) == 1 && field &&
+           json_get_int(json_get(field, "maxLength")) == 4399 &&
+           extra && extra->type == JSON_BOOL && !json_get_bool(extra) && ro;
+}
+
+static bool ma_named_schema(struct ma *m, const char *want, const char *prop,
+                            bool required)
+{
+    struct json_value doc;
+    json_init(&doc);
+    bool ok = json_read(&doc, m->line, strlen(m->line));
+    const struct json_value *tools = json_get(json_get(&doc, "result"), "tools");
+    bool found = false;
+    for (size_t i = 0; ok && i < json_size(tools); i++) {
+        const struct json_value *tool = json_at(tools, i);
+        const char *name = json_get_str(json_get(tool, "name"));
+        if (!name || strcmp(name, want) || !ma_schema_field(tool, prop))
+            continue;
+        const struct json_value *req = json_get(json_get(tool, "inputSchema"), "required");
+        const char *first = json_get_str(json_at(req, 0));
+        found = required ? json_size(req) == 1 && first && !strcmp(first, prop) : !req;
+        break;
+    }
+    json_free(&doc);
+    return ok && found;
+}
+
 static int case_apps_tools(struct ma *m, long *app_pid)
 {
     int failures = 0;
@@ -236,6 +270,10 @@ static int case_apps_tools(struct ma *m, long *app_pid)
         ASSERT(ma_has(m, "\"name\":\"apps_receive\""));
         ASSERT(ma_has(m, "\"name\":\"apps_share\""));
         ASSERT(ma_has(m, "\"name\":\"apps_personalize\""));
+        ASSERT(ma_has(m, "\"name\":\"apps_inspect\""));
+        ASSERT(ma_has(m, "\"name\":\"apps_catalog\""));
+        ASSERT(ma_named_schema(m, "apps_inspect", "file", true));
+        ASSERT(ma_named_schema(m, "apps_catalog", "datadir", false));
         ASSERT(ma_has(m, "\"required\":[\"name\"]"));
         ASSERT(ma_has(m, "\"required\":[\"name\"],\"additionalProperties\":false}"));
     PASS(); }
@@ -809,6 +847,231 @@ static int case_personalize_rpc_shape(struct ma *m)
     } _test_next:;
     return failures;
 }
+static bool ma_write(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fputs(text, f) >= 0;
+    return f && fclose(f) == 0 && ok;
+}
+
+static bool ma_file_is(const char *path, const char *text)
+{
+    char buf[64];
+    FILE *f = fopen(path, "rb");
+    size_t n = 0;
+    if (!f)
+        return false;
+    n = fread(buf, 1, sizeof(buf), f);
+    return fclose(f) == 0 && n == strlen(text) && n < sizeof(buf) &&
+           memcmp(buf, text, n) == 0;
+}
+
+static bool ma_absent(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == ENOENT;
+}
+
+/* one is the only non-dot directory entry, or the directory is empty when
+ * one is NULL. */
+static bool ma_dir_only(const char *dir, const char *one)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    bool ok = d != NULL;
+    bool seen = false;
+    while (ok && (e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        if (seen || !one || strcmp(e->d_name, one))
+            ok = false;
+        seen = true;
+    }
+    if (d)
+        closedir(d);
+    return ok && (one ? seen : !seen);
+}
+
+static int case_discover_policy(void)
+{
+    int failures = 0;
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    TEST("inspect and catalog policies name one leaf and empty selection keys") {
+        const struct zcl_command_spec *verify =
+            zcl_command_registry_find(reg, "zcode.package.bundle.verify", NULL);
+        const struct zcl_command_spec *get = zcl_command_registry_find(reg, "app.get", NULL);
+        struct zcl_command_spec altered;
+        struct json_value in;
+        static const char *const banned[] = {
+            "name", "root", "publisher", "offer_id", "token", "plan_id", "confirm"};
+        ASSERT(verify && get);
+        ASSERT(mcp_policy_app_inspect(verify));
+        ASSERT(!mcp_policy_app_inspect(get));
+        ASSERT(!mcp_policy_app_inspect(NULL));
+        altered = *verify;
+        altered.effect = ZCL_COMMAND_EFFECT_MUTATE;
+        ASSERT(!mcp_policy_app_inspect(&altered));
+        altered = *verify;
+        altered.layer = ZCL_COMMAND_LAYER_DEV;
+        ASSERT(!mcp_policy_app_inspect(&altered));
+        altered = *verify;
+        altered.scope = ZCL_COMMAND_SCOPE_NODE;
+        ASSERT(!mcp_policy_app_inspect(&altered));
+        altered = *verify;
+        altered.transports = 0;
+        ASSERT(!mcp_policy_app_inspect(&altered));
+        altered = *verify;
+        altered.transports |= ZCL_COMMAND_TRANSPORT_RPC;
+        ASSERT(!mcp_policy_app_inspect(&altered));
+        json_init(&in);
+        json_set_object(&in);
+        ASSERT(mcp_policy_app_catalog(get, NULL));
+        ASSERT(mcp_policy_app_catalog(get, &in));
+        ASSERT(json_push_kv_str(&in, "datadir", "/var/z23/profile"));
+        ASSERT(mcp_policy_app_catalog(get, &in));
+        json_free(&in);
+        ASSERT(!mcp_policy_app_catalog(verify, NULL));
+        ASSERT(!mcp_policy_app_catalog(NULL, NULL));
+        for (size_t i = 0; i < sizeof(banned) / sizeof(banned[0]); i++) {
+            json_init(&in);
+            json_set_object(&in);
+            ASSERT(json_push_kv_str(&in, banned[i], "x"));
+            ASSERT(!mcp_policy_app_catalog(get, &in));
+            json_free(&in);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int case_inspect_refusals(struct ma *m)
+{
+    int failures = 0;
+    TEST("apps_inspect refuses a relative path, a missing file and unknown keys") {
+        ASSERT(ma_tool(m, 300, "apps_inspect", "{\"file\":\"rel.z23share\"}"));
+        ASSERT(ma_has(m, "\"isError\":true") && ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(ma_has(m, "absolute"));
+        ASSERT(ma_tool(m, 301, "apps_inspect", "{}"));
+        ASSERT(ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(ma_has(m, "exactly one file"));
+        ASSERT(ma_tool(m, 302, "apps_inspect", "{\"path\":\"/var/z23/x.z23share\"}"));
+        ASSERT(ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(ma_tool(m, 303, "apps_inspect",
+                       "{\"file\":\"/var/z23/x.z23share\",\"confirm\":true}"));
+        ASSERT(ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(ma_tool(m, 304, "apps_inspect",
+                       "{\"file\":\"/var/z23/a.z23share\",\"file\":\"/var/z23/b.z23share\"}"));
+        ASSERT(ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(!ma_has(m, "zcode.package.bundle.verify"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int case_inspect_verify(struct ma *m)
+{
+    int failures = 0;
+    char bad[PATH_MAX], gone[PATH_MAX], sentinel[PATH_MAX], args[PATH_MAX + 64];
+    const char *bytes = "not-a-share\n";
+    TEST("apps_inspect verifies an absolute .z23share path and an absent one without mutating") {
+        int n = snprintf(bad, sizeof(bad), "%s/bad.z23share", m->root);
+        ASSERT(n > 0 && (size_t)n < sizeof(bad));
+        n = snprintf(gone, sizeof(gone), "%s/missing.z23share", m->root);
+        ASSERT(n > 0 && (size_t)n < sizeof(gone));
+        n = snprintf(sentinel, sizeof(sentinel), "%s/sentinel.txt", m->root);
+        ASSERT(n > 0 && (size_t)n < sizeof(sentinel));
+        ASSERT(ma_write(bad, bytes));
+        ASSERT(ma_write(sentinel, "keep\n"));
+        n = snprintf(args, sizeof(args), "{\"file\":\"%s\"}", bad);
+        ASSERT(n > 0 && (size_t)n < sizeof(args));
+        ASSERT(ma_tool(m, 310, "apps_inspect", args));
+        ASSERT(ma_has(m, "\"isError\":true"));
+        ASSERT(ma_has(m, "BUNDLE_REFUSED"));
+        ASSERT(ma_has(m, "zcode.package.bundle.verify"));
+        ASSERT(!ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(ma_file_is(bad, bytes));
+        ASSERT(ma_file_is(sentinel, "keep\n"));
+        n = snprintf(args, sizeof(args), "{\"file\":\"%s\"}", gone);
+        ASSERT(n > 0 && (size_t)n < sizeof(args));
+        ASSERT(ma_tool(m, 311, "apps_inspect", args));
+        ASSERT(ma_has(m, "BUNDLE_UNREADABLE"));
+        ASSERT(ma_has(m, "zcode.package.bundle.verify"));
+        ASSERT(ma_absent(gone));
+        ASSERT(ma_file_is(bad, bytes));
+        ASSERT(ma_file_is(sentinel, "keep\n"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int case_catalog_refusals(struct ma *m)
+{
+    static const char *const bad[] = {
+        "{\"confirm\":true}", "{\"confirm\":false}", "{\"plan_id\":\"aa\"}",
+        "{\"name\":\"game\"}", "{\"root\":\"aa\"}", "{\"publisher\":\"aa\"}",
+        "{\"offer_id\":\"aa\"}", "{\"token\":\"aa\"}", "{\"unknown\":true}",
+        "{\"datadir\":\"relative\"}", "{\"datadir\":\"\"}", "{\"datadir\":true}",
+        "{\"datadir\":\"/var/z23/p\",\"name\":\"game\"}",
+        "{\"datadir\":\"/var/z23/p\",\"datadir\":\"/var/z23/q\"}"};
+    int failures = 0;
+    TEST("apps_catalog refuses selection, confirmation and unknown keys") {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ASSERT(ma_tool(m, 320 + (int)i, "apps_catalog", bad[i]));
+            ASSERT(ma_has(m, "\"isError\":true") && ma_has(m, "BAD_ARGUMENT"));
+            ASSERT(!ma_has(m, "app.get"));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool ma_make_stale_orphan(const char *dir, char *orphan_dir, size_t dcap,
+                                 char *carrier, size_t ccap)
+{
+    int n = snprintf(orphan_dir, dcap, "%s/.app-get-0123456789abcdef0123456789abcdef", dir);
+    if (n <= 0 || (size_t)n >= dcap || mkdir(orphan_dir, 0700) != 0) return false;
+    n = snprintf(carrier, ccap, "%s/offer.z23share", orphan_dir);
+    if (n <= 0 || (size_t)n >= ccap || !ma_write(carrier, "stale carrier\n")) return false;
+    time_t old = time(NULL) - 26 * 3600;
+    struct timespec ts[2] = {{.tv_sec = old, .tv_nsec = 0}, {.tv_sec = old, .tv_nsec = 0}};
+    return utimensat(AT_FDCWD, carrier, ts, 0) == 0 &&
+           utimensat(AT_FDCWD, orphan_dir, ts, 0) == 0;
+}
+
+static int case_catalog_list(struct ma *m)
+{
+    int failures = 0;
+    char dir[PATH_MAX], args[PATH_MAX + 64], marker[PATH_MAX];
+    char orphan_dir[PATH_MAX], carrier[PATH_MAX];
+    TEST("apps_catalog routes an empty object and a datadir through read-only listing") {
+        int n = snprintf(dir, sizeof(dir), "%s/catalog-profile", m->root);
+        ASSERT(n > 0 && (size_t)n < sizeof(dir));
+        ASSERT(mkdir(dir, 0700) == 0);
+        n = snprintf(marker, sizeof(marker), "%s/marker", dir);
+        ASSERT(n > 0 && (size_t)n < sizeof(marker));
+        ASSERT(ma_write(marker, "stay\n"));
+        ASSERT(ma_make_stale_orphan(dir, orphan_dir, sizeof(orphan_dir),
+                                    carrier, sizeof(carrier)));
+        ASSERT(ma_tool(m, 340, "apps_catalog", "{}"));
+        ASSERT(ma_has(m, "app.get"));
+        ASSERT(!ma_has(m, "BAD_ARGUMENT"));
+        ASSERT(!ma_has(m, "MUTATION_REFUSED_OWNER_AUTHORITY"));
+        n = snprintf(args, sizeof(args), "{\"datadir\":\"%s\"}", dir);
+        ASSERT(n > 0 && (size_t)n < sizeof(args));
+        ASSERT(ma_tool(m, 341, "apps_catalog", args));
+        ASSERT(ma_has(m, "app.get"));
+        ASSERT(!ma_has(m, "MUTATION_REFUSED_OWNER_AUTHORITY"));
+        ASSERT(ma_file_is(marker, "stay\n"));
+        ASSERT(ma_file_is(carrier, "stale carrier\n"));
+        ASSERT(ma_dir_only(orphan_dir, "offer.z23share"));
+        ASSERT(ma_tool(m, 342, "z23_run", "{\"path\":\"app.get\",\"input\":{}}"));
+        ASSERT(ma_has(m, "MUTATION_REFUSED_OWNER_AUTHORITY"));
+        ASSERT(!ma_has(m, "BOARD_UNREADABLE"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int case_personalize_generic_refusal(struct ma *m)
 {
     int failures = 0;
@@ -835,6 +1098,7 @@ int test_mcp_serve_apps(void)
     failures += case_keep_policy_stable();
     failures += case_receive_policy();
     failures += case_share_policy();
+    failures += case_discover_policy();
     TEST("fixture: a temporary HOME, apps.tsv and a running server") {
         ASSERT(ma_fixture(&m));
         ASSERT(ma_spawn(&m));
@@ -857,6 +1121,10 @@ int test_mcp_serve_apps(void)
     failures += case_personalize_refusals(&m);
     failures += case_personalize_rpc_shape(&m);
     failures += case_personalize_generic_refusal(&m);
+    failures += case_inspect_refusals(&m);
+    failures += case_inspect_verify(&m);
+    failures += case_catalog_refusals(&m);
+    failures += case_catalog_list(&m);
 _test_next:;
     ma_stop_app(app_pid);
     if (started)

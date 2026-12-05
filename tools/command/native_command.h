@@ -1772,6 +1772,8 @@ void zcl_native_handle_app_publish(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply);
 void zcl_native_handle_app_get(const struct zcl_command_request *request,
                                struct zcl_command_reply *reply);
+void zcl_native_handle_app_get_readonly(const struct zcl_command_request *request,
+                                        struct zcl_command_reply *reply);
 void zcl_native_handle_app_preview(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply);
 void zcl_native_handle_app_discover(const struct zcl_command_request *request,

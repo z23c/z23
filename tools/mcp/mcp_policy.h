@@ -95,6 +95,16 @@ bool mcp_policy_app_receive(const struct zcl_command_spec *spec);
 bool mcp_policy_app_share(const struct zcl_command_spec *spec);
 /* Dedicated kept-name adapter only; generic owner mutations remain refused. */
 bool mcp_policy_app_personalize(const struct zcl_command_spec *spec);
+/* Dedicated apps_inspect only: zcode.package.bundle.verify while it stays a
+ * native local app-layer read. The leaf keeps nothing. */
+bool mcp_policy_app_inspect(const struct zcl_command_spec *spec);
+/* Dedicated apps_catalog only: path is exactly app.get and input has none of
+ * the selection keys name, root, publisher, offer_id, token, plan_id and
+ * confirm (a missing input counts as none). datadir is not a selection key.
+ * That is the catalog list. The leaf's list path can still unlink a day-old
+ * private .app-get staging directory; it does not fetch, receive or trust. */
+bool mcp_policy_app_catalog(const struct zcl_command_spec *spec,
+                            const struct json_value *input);
 
 /* True when the leaf can return wallet-private data: it declares the wallet
  * request capability, or it is one of the named amount-bearing leaves that do
