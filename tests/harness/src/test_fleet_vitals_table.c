@@ -1116,7 +1116,9 @@ static int vt_one_machine(void)
         const struct json_value *d = vt_data(&r);
         ASSERT(vt_best_is_null(d));
         ASSERT(strstr(vt_str(d, "advice"), "only idle was measured") != NULL);
-        ASSERT(strstr(vt_str(d, "advice"), "fleet vitals table --machines=") != NULL);
+        ASSERT(strstr(vt_str(d, "advice"),
+                      "z23 fleet vitals table --machines=roster") != NULL);
+        ASSERT(strstr(vt_str(d, "advice"), "custom JSON machines[] entries") != NULL);
         ASSERT(strstr(vt_str(d, "advice"), "most spare capacity") == NULL);
         ASSERT(strstr(vt_str(d, "screen"), "most spare capacity") == NULL);
         json_free(&r.root);
@@ -1191,11 +1193,16 @@ static int vt_no_input(void)
         ASSERT(vt_int(row, "cpus") > 0);
         ASSERT(json_get(row, "jobs_running") != NULL && json_get(row, "jobs_queued") != NULL);
         ASSERT(strstr(vt_str(d, "note"), "never reads recorded fleet vitals ledger rows") != NULL);
+        ASSERT(strstr(vt_str(d, "note"),
+                      "z23 fleet vitals table --machines=roster") != NULL);
+        ASSERT(strstr(vt_str(d, "note"), "Custom JSON machines[] entries") != NULL);
         ASSERT(strstr(vt_str(d, "note"), "replicate") == NULL);
         /* one machine, nothing compared: no recommendation */
         ASSERT(vt_best_is_null(d));
         ASSERT(strstr(vt_str(d, "advice"), "most spare capacity") == NULL);
         ASSERT(strstr(vt_str(d, "advice"), "nothing was compared") != NULL);
+        ASSERT(strstr(vt_str(d, "advice"),
+                      "z23 fleet vitals table --machines=roster") != NULL);
         ASSERT(strstr(vt_str(d, "screen"), "build queue") != NULL);
         json_free(&r.root);
     } TEST_END

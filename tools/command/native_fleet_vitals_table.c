@@ -1199,8 +1199,8 @@ static void vt_advice(const struct vt_machine *m, size_t count, const size_t ord
     if (ranked == 1) {
         snprintf(out, cap,
                  "only %s was measured, so nothing was compared and no machine is recommended; "
-                 "to compare, pass two or more machines: z23 fleet vitals table "
-                 "--machines=<json array of {label, route_file, slot, host_alias}>",
+                 "to compare, run z23 fleet vitals table --machines=roster "
+                 "(custom JSON machines[] entries are also accepted)",
                  m[order[0]].label);
         return;
     }
@@ -1438,11 +1438,12 @@ static bool vt_row_json(const struct vt_machine *m, struct json_value *rows)
 }
 
 static const char k_vt_implicit_note[] =
-    "No machines were given, so only this box is shown. A remote machine needs one "
-    "machines[] entry {label, route_file, slot, host_alias} (zcl.fleet_vitals_table_input.v1) "
-    "and is then measured live over its host tunnel. This command reads only numbers measured "
-    "during this call and never reads recorded fleet vitals ledger rows; with fewer than two "
-    "measured machines nothing is compared and no machine is recommended.";
+    "No machines were given, so only this box is shown. To compare your fleet, run "
+    "z23 fleet vitals table --machines=roster. Custom JSON machines[] entries "
+    "{label, route_file, slot, host_alias} (zcl.fleet_vitals_table_input.v1) are also accepted; "
+    "each remote machine is then measured live over its host tunnel. This command reads only "
+    "numbers measured during this call and never reads recorded fleet vitals ledger rows; with "
+    "fewer than two measured machines nothing is compared and no machine is recommended.";
 
 /* Cluster-wide GPU readiness over the measured rows: how many reachable
  * machines have a GPU, how many devices they hold in total, and the largest

@@ -1213,13 +1213,15 @@ static int test_status_cli_no_node_headline(void)
         ASSERT(strncmp(line2, "node=blocked synced=no ", 23) == 0);
         ASSERT(strncmp(line2, piped, 80) == 0);
         ASSERT(strstr(line2, "blocker=STATUS_SOURCE_UNAVAILABLE") != NULL);
-        ASSERT(strstr(line2, "\nnext: ") != NULL);
+        ASSERT(strstr(line2, "\nnext: z23\n") != NULL);
+        ASSERT(strstr(line2, "next: z23 core status brief") == NULL);
         PASS();
     }
     TEST("status CLI on a terminal says nothing when the RPC port listens") {
         ASSERT(ux_status_cli_capture("1", listen_port, NULL, 0, out, sizeof(out)));
         ASSERT(strncmp(out, "node=blocked synced=no ", 23) == 0);
         ASSERT(strstr(out, "No node") == NULL);
+        ASSERT(strstr(out, "\nnext: z23 core status brief\n") != NULL);
         PASS();
     }
     TEST("status CLI --format=json on a terminal stays the JSON document") {

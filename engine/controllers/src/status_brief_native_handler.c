@@ -996,11 +996,14 @@ char *zcl_native_status_brief_body_within(long deadline_ms,
         valid = status_validate_gap_arithmetic(&v, &r);
 
     if (!valid) {
+        bool transport_absent = (raw == NULL);
         status_brief_fill_invalid_error(err, &agent, &v, parsed);
         /* err->message now owns a copy of any rpc_err text, so the source
-         * document is safe to release before LOG_NULL returns NULL. */
+         * document is safe to release before returning NULL. */
         json_free(&agent);
         free(raw);
+        if (transport_absent && err->status == ZCL_NATIVE_BODY_UNAVAILABLE)
+            return NULL;
         LOG_NULL("native.status", "%s", err->message);
     }
 

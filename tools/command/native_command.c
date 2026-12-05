@@ -4106,19 +4106,32 @@ void zcl_native_render_reset_for_test(void)
 /* On a human terminal only (pipes keep the frozen one-line contract), print
  * the no-node plain-language line ahead of the machine line. Whether a node
  * runs is asked of the RPC port itself, not inferred from a cookie file. */
-static void nc_print_status_headline(const char *path,
+static bool nc_print_status_headline(const char *path,
                                      const struct json_value *data)
 {
     /* Room for the sentence plus the client's whole datadir (512 bytes). */
     char headline[640];
     if (strcmp(path, "status") != 0 || !nc_human())
-        return;
+        return false;
     int port = node_rpc_client_port();
     bool listening = node_rpc_port_listening(port, 250);
-    if (zcl_native_status_journey_headline(data, node_rpc_client_datadir(),
-                                           port, listening, headline,
-                                           sizeof(headline)))
-        printf("%s\n", headline);
+    if (!zcl_native_status_journey_headline(data, node_rpc_client_datadir(),
+                                            port, listening, headline,
+                                            sizeof(headline)))
+        return false;
+    printf("%s\n", headline);
+    return true;
+}
+
+static const char *nc_status_next_command(const char *path,
+                                          const struct json_value *data,
+                                          bool no_node)
+{
+    if (no_node)
+        return "z23";
+    if (strcmp(path, "status") == 0)
+        return json_get_str_or(data, "next_action", "z23 core status brief");
+    return zcl_native_status_brief_next_command(data);
 }
 
 /* Render the prose text for a prose leaf into `buf`. Returns true if a text
@@ -5602,7 +5615,7 @@ static bool nc_main_render_prose(const struct zcl_command_spec *spec,
                 zcl_cli_render_brief(text, nc_render_env(), colored,
                                      sizeof(colored)) > 0)
                 emit = colored;
-            nc_print_status_headline(spec->path, data);
+            bool no_node = nc_print_status_headline(spec->path, data);
             printf("%s\n", emit);
             /* The next: line prints by default on a human terminal
              * (nc_human); pipes keep the frozen one-line contract
@@ -5611,10 +5624,7 @@ static bool nc_main_render_prose(const struct zcl_command_spec *spec,
                 (strcmp(spec->path, "status") == 0 ||
                  strcmp(spec->path, "core.status.brief") == 0))
                 printf("next: %s\n",
-                       strcmp(spec->path, "status") == 0
-                           ? json_get_str_or(data, "next_action",
-                                             "z23 core status brief")
-                           : zcl_native_status_brief_next_command(data));
+                       nc_status_next_command(spec->path, data, no_node));
             json_free(&env);
             *rc = (int)exit_code;
             return true;
