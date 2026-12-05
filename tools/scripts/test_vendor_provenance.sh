@@ -229,6 +229,7 @@ VENDOR_NO_CACHE=1 vp_cache_enabled && die "vendor cache ignored VENDOR_NO_CACHE=
 unset VENDOR_ARCHIVE_CACHE
 
 presentation_src="$repo_root/contexts/explorer/modules/presentation/src/presentation.c"
+presentation_pages_src="$repo_root/contexts/explorer/modules/presentation/src/presentation_pages.c"
 presentation_bitmap_src="$repo_root/contexts/explorer/modules/presentation/src/presentation_bitmap.c"
 presentation_include="$repo_root/contexts/explorer/modules/presentation/include"
 presentation_base_include="$repo_root/platform/modules/base/include"
@@ -240,7 +241,7 @@ presentation_pp="$tmp/presentation.i"
 cc -std=c23 -I"$presentation_include" -I"$presentation_base_include" \
     -I"$presentation_util_include" -I"$presentation_platform_include" \
     -I"$presentation_x11_include" \
-    -MM "$presentation_src" "$presentation_bitmap_src" \
+    -MM "$presentation_src" "$presentation_pages_src" "$presentation_bitmap_src" \
     >"$presentation_deps" || die "could not derive presentation dependencies"
 if grep -Eq 'X11/extensions/(Xrandr|XInput2)\.h' "$presentation_deps"; then
     die "optional X11 extension header entered the presentation compile closure"
@@ -248,7 +249,7 @@ fi
 cc -std=c23 -I"$presentation_include" -I"$presentation_base_include" \
     -I"$presentation_util_include" -I"$presentation_platform_include" \
     -I"$presentation_x11_include" \
-    -E "$presentation_src" \
+    -E "$presentation_src" "$presentation_pages_src" \
     >"$presentation_pp" || die "could not preprocess presentation source"
 if grep -Eq 'libXrandr|libXi\.so' "$presentation_pp"; then
     die "optional X11 extension loader entered the presentation object source"

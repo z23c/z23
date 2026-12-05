@@ -2835,6 +2835,7 @@ PRESENTATION_PACKAGE_CFLAGS := -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	-Iplatform/modules/platform/include -Iplatform/modules/util/include -Ivendor/x11/include
 PRESENTATION_PACKAGE_SRCS := \
 	contexts/explorer/modules/presentation/src/presentation.c \
+	contexts/explorer/modules/presentation/src/presentation_pages.c \
 	contexts/explorer/modules/presentation/src/presentation_bitmap.c \
 	contexts/explorer/modules/presentation/src/presentation_live_input.c \
 	contexts/explorer/modules/presentation/src/presentation_canvas_model.c \
@@ -2854,6 +2855,7 @@ PRESENTATION_PACKAGE_SRCS := \
 	platform/modules/base/src/safe_alloc.c
 PRESENTATION_PACKAGE_OBJS := \
 	$(PRESENTATION_BUILD_DIR)/presentation.o \
+	$(PRESENTATION_BUILD_DIR)/presentation_pages.o \
 	$(PRESENTATION_BUILD_DIR)/presentation_bitmap.o \
 	$(PRESENTATION_BUILD_DIR)/presentation_live_input.o \
 	$(PRESENTATION_BUILD_DIR)/presentation_canvas_model.o \
@@ -2927,6 +2929,7 @@ $(PRESENTATION_BUILD_DIR)/presentation.o: \
 	contexts/explorer/modules/presentation/src/presentation_live_test_internal.h \
 	contexts/explorer/modules/presentation/src/presentation_validate_internal.h \
 	contexts/explorer/modules/presentation/src/presentation_form_internal.h \
+	contexts/explorer/modules/presentation/src/presentation_pages_internal.h \
 	contexts/explorer/modules/presentation/include/presentation/presentation.h \
 	contexts/explorer/modules/presentation/include/presentation/model_render.h \
 	platform/modules/util/include/util/png_writer.h \
@@ -2938,6 +2941,22 @@ $(PRESENTATION_BUILD_DIR)/presentation.o: \
 	$(CC) $(PRESENTATION_PACKAGE_CFLAGS) -c \
 	contexts/explorer/modules/presentation/src/presentation.c \
 		-o $(PRESENTATION_BUILD_DIR)/presentation.o
+
+$(PRESENTATION_BUILD_DIR)/presentation_pages.o: \
+	contexts/explorer/modules/presentation/src/presentation_pages.c \
+	contexts/explorer/modules/presentation/src/presentation_pages_internal.h \
+	contexts/explorer/modules/presentation/src/presentation_pages_native.h \
+	contexts/explorer/modules/presentation/src/presentation_form_internal.h \
+	contexts/explorer/modules/presentation/src/presentation_live_input_internal.h \
+	contexts/explorer/modules/presentation/src/presentation_validate_internal.h \
+	contexts/explorer/modules/presentation/include/presentation/presentation.h \
+	platform/modules/platform/include/platform/time_compat.h \
+	vendor/rgfw/RGFW.h vendor/rgfw/XDL.h \
+	$(PRESENTATION_PROVENANCE_STAMP)
+	@mkdir -p $(PRESENTATION_BUILD_DIR)
+	$(CC) $(PRESENTATION_PACKAGE_CFLAGS) -c \
+		contexts/explorer/modules/presentation/src/presentation_pages.c \
+		-o $(PRESENTATION_BUILD_DIR)/presentation_pages.o
 
 $(PRESENTATION_BUILD_DIR)/presentation_bitmap.o: \
 	contexts/explorer/modules/presentation/src/presentation_bitmap.c \
@@ -3118,7 +3137,8 @@ presentation-live-smoke: $(PRESENTATION_BUILD_DIR)/live-redraw-test
 $(PRESENTATION_BUILD_DIR)/presentation-live-test.o: \
 	$(PRESENTATION_BUILD_DIR)/presentation.o \
 	contexts/explorer/modules/presentation/src/presentation_bitmap_internal.h \
-	contexts/explorer/modules/presentation/src/presentation_live_test_internal.h
+	contexts/explorer/modules/presentation/src/presentation_live_test_internal.h \
+	contexts/explorer/modules/presentation/src/presentation_pages_internal.h
 	@mkdir -p $(PRESENTATION_BUILD_DIR)
 	$(CC) $(PRESENTATION_PACKAGE_CFLAGS) -DZCL_TESTING -c \
 		contexts/explorer/modules/presentation/src/presentation.c -o $@
@@ -3209,6 +3229,7 @@ presentation-portability: presentation-demo
 			-pedantic -Icontexts/explorer/modules/presentation/include \
 			-Iplatform/modules/base/include -Iplatform/modules/util/include \
 			contexts/explorer/modules/presentation/src/presentation.c \
+			contexts/explorer/modules/presentation/src/presentation_pages.c \
 			contexts/explorer/modules/presentation/src/presentation_bitmap.c \
 			contexts/explorer/modules/presentation/src/presentation_canvas_model.c \
 			contexts/explorer/modules/presentation/src/presentation_canvas_select.c \
