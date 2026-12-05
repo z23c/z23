@@ -64,9 +64,13 @@ bool boot_fleet_board_frame(struct msg_processor *mp, struct p2p_node *node,
                             const uint8_t *payload, size_t payload_len,
                             void *ctx);
 
-/* Per-peer message-cycle hook: announce this node's inventory to `node` at
- * most once per announce period. Cheap and allocation-free on the common
- * path (the period has not elapsed). */
+/* Per-peer hook: announce one page of this node's public inventory to
+ * `node` at most once per announce period. Inbound and outbound peers are
+ * the same. The connman send cycle calls it for a quiet link, so a node
+ * that only dials out still catches public posts (including contrib
+ * replies written while it was down). Fleet-scope ids never ride this
+ * announce. Cheap and allocation-free when the period has not elapsed.
+ * Returns without sending until the handshake is complete. */
 void boot_fleet_board_tick(struct msg_processor *mp, struct p2p_node *node,
                            void *ctx);
 

@@ -1371,6 +1371,16 @@ static void boot_zcode_network_tick(struct msg_processor *mp,
     boot_zcode_callback_leave();
 }
 
+bool boot_zcode_swarm_send_board_catchup(struct msg_processor *mp, struct p2p_node *node)
+{
+    bool go = atomic_load_explicit(&s_frontend_ready, memory_order_acquire) && mp && node && boot_zcode_swarm_eligible(node);
+    if (go) boot_fleet_board_tick(mp, node, NULL);
+    return go;
+}
+#ifdef ZCL_TESTING
+void boot_zcode_swarm_test_set_frontend_ready(bool ready)
+{ atomic_store_explicit(&s_frontend_ready, ready, memory_order_release); }
+#endif
 bool boot_zcode_swarm_send_messages(void *ctx, struct p2p_node *node, bool trickle)
 {
     bool ok = msg_send_messages(ctx, node, trickle);
@@ -1380,6 +1390,7 @@ bool boot_zcode_swarm_send_messages(void *ctx, struct p2p_node *node, bool trick
         flysync_island_tick();
         state_offer_peer_tick(ctx, node);
     }
+    (void)boot_zcode_swarm_send_board_catchup((struct msg_processor *)ctx, node);
     boot_zcode_callback_leave();
     return ok;
 }
@@ -1391,7 +1402,7 @@ void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc)
         zcl_mutex_init(&zcode_swarm_lock_state);
         s_lock_init = true;
     }
-    atomic_store(&s_frontend_ready, false);
+    atomic_store_explicit(&s_frontend_ready, false, memory_order_release);
     pthread_mutex_lock(&s_callback_lock);
     s_callbacks_active = true;
     pthread_mutex_unlock(&s_callback_lock);
@@ -1419,7 +1430,7 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
     boot_mesh_game_wire(svc);
     boot_fleet_ledger_wire(svc);
     boot_fleet_board_fleet_wire(svc);
-    atomic_store(&s_frontend_ready, true);
+    atomic_store_explicit(&s_frontend_ready, true, memory_order_release);
     liveness_contract_init(&s_timer_contract, "net.zcode_swarm");
     s_timer_contract.on_tick = boot_zcode_swarm_timer_tick;
     supervisor_domains_init();
@@ -1442,7 +1453,7 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
 void boot_zcode_swarm_shutdown(void)
 {
     boot_zcode_callbacks_stop();
-    atomic_store(&s_frontend_ready, false);
+    atomic_store_explicit(&s_frontend_ready, false, memory_order_release);
     boot_zcode_swarm_lock();
     zcode_swarm_svc = NULL;
     zcl_mutex_unlock(&zcode_swarm_lock_state);

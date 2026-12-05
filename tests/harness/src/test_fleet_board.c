@@ -11,6 +11,7 @@
 #include "test/test_core.h"
 
 #include "config/boot_fleet_board.h"
+#include "config/boot_zcode_swarm.h"
 #include "config/args.h"
 #include "config/cli_lane_defaults.h"
 #include "config/boot.h"
@@ -1593,6 +1594,334 @@ static int test_fleet_board_waits_for_peer_handshake(void)
     if (node)
         p2p_node_free(node);
     net_manager_free(&nm);
+    return failures;
+}
+
+/* Plaintext zpkgswm payload off a sentinel queue. 0 when none is waiting. */
+struct fb_nat_leg {
+    struct msg_processor *mp;
+    struct p2p_node *node;
+    struct send_segment *q;
+    struct boot_svc_ctx *svc;
+};
+
+static size_t fb_nat_take(struct p2p_node *from, struct send_segment *sentinel,
+                          uint8_t *out, size_t cap)
+{
+    struct send_segment *seg = NULL;
+    if (from && sentinel)
+        seg = sentinel->next;
+    if (!seg)
+        return 0;
+    sentinel->next = seg->next;
+    if (from->send_tail == seg)
+        from->send_tail = sentinel;
+    if (from->send_size >= seg->size)
+        from->send_size -= seg->size;
+    else
+        from->send_size = 0;
+    from->send_offset = 0;
+    size_t moved = 0;
+    size_t payload = 0;
+    if (seg->size > (size_t)MSG_HEADER_SIZE)
+        payload = seg->size - (size_t)MSG_HEADER_SIZE;
+    if (payload > 0 && payload <= cap &&
+        memcmp(seg->data + MESSAGE_START_SIZE, "zpkgswm", 7) == 0) {
+        memcpy(out, seg->data + MSG_HEADER_SIZE, payload);
+        moved = payload;
+    }
+    send_segment_free(seg);
+    return moved;
+}
+
+static bool fb_nat_store(struct node_db *db, struct fleet_board_post *post,
+                         uint8_t who, int64_t now)
+{
+    uint8_t seed[32];
+    uint8_t pk[32];
+    fb_test_identity(who, seed, pk);
+    if (fleet_board_post_sign(post, seed, pk) != FLEET_BOARD_OK)
+        return false;
+    if (db_fleet_board_post_ingest(db, post, now, NULL) != FLEET_BOARD_OK)
+        return false;
+    return true;
+}
+
+static bool fb_nat_inv_has(const uint8_t *frame, size_t len, const uint8_t id[32])
+{
+    uint8_t ids[FLEET_BOARD_FRAME_IDS_MAX][32];
+    uint8_t type = 0;
+    size_t n = 0;
+    if (fleet_board_frame_decode_ids(frame, len, &type, ids,
+                                     FLEET_BOARD_FRAME_IDS_MAX, &n) != FLEET_BOARD_OK)
+        return false;
+    if (type != FLEET_BOARD_FRAME_INV)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        if (memcmp(ids[i], id, 32) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool fb_nat_inv_ok(const uint8_t *frame, size_t len,
+                          const uint8_t reply_id[32], const uint8_t fleet_id[32])
+{
+    if (!fb_nat_inv_has(frame, len, reply_id))
+        return false;
+    if (fb_nat_inv_has(frame, len, fleet_id))
+        return false;
+    return true;
+}
+
+static void fb_nat_wire(struct boot_svc_ctx *svc)
+{
+    boot_fleet_board_shutdown();
+    boot_fleet_board_wire(svc);
+}
+
+static bool fb_nat_handshake(struct p2p_node *node)
+{
+    node->services = NODE_NETWORK | NODE_ZCL23;
+    if (!peer_set_state_checked((uint32_t)node->id, &node->state,
+                                PEER_VERSION_SENT, "nat version"))
+        return false;
+    return peer_set_state_checked((uint32_t)node->id, &node->state,
+                                  PEER_HANDSHAKE_COMPLETE, "nat verack");
+}
+
+static bool fb_nat_deliver(struct fb_nat_leg *to, const uint8_t *frame, size_t len)
+{
+    fb_nat_wire(to->svc);
+    return boot_fleet_board_frame(to->mp, to->node, frame, len, NULL);
+}
+
+/* Production send helper, twice, on the slot wire() just published.
+ * The first page moves the inventory cursor; put that cursor back so a
+ * second due announce would queue the same public id. last_announce stays,
+ * so the immediate second call queues nothing only while the 30s period
+ * holds. False when the helper refuses or a second board frame appears. */
+static bool fb_nat_catchup_one(struct fb_nat_leg *leg, uint8_t *frame,
+                              size_t cap, size_t *n)
+{
+    int64_t cursor = 0;
+    if (!leg || !leg->q || !leg->node || !frame || !n)
+        return false;
+    if (!boot_zcode_swarm_send_board_catchup(leg->mp, leg->node))
+        return false;
+    cursor = boot_fleet_board_inventory_cursor_for_testing(leg->node->id);
+    if (cursor < 0)
+        return false;
+    if (!boot_fleet_board_inventory_cursor_commit_for_testing(
+            leg->node->id, cursor, 0, true))
+        return false;
+    if (!boot_zcode_swarm_send_board_catchup(leg->mp, leg->node))
+        return false;
+    *n = fb_nat_take(leg->node, leg->q, frame, cap);
+    return leg->q->next == NULL;
+}
+
+/* Holder announces. Volunteer GETs. Holder serves the public post only. */
+
+static bool fb_nat_pull_reply(struct fb_nat_leg *holder, struct fb_nat_leg *vol,
+                              const uint8_t reply_id[32],
+                              const uint8_t fleet_id[32])
+{
+    uint8_t frame[FLEET_BOARD_FRAME_MAGIC_BYTES + 1 +
+                  FLEET_BOARD_BODY_MAX + FLEET_BOARD_SIG_BYTES];
+    size_t n = 0;
+    fb_nat_wire(holder->svc);
+    if (!fb_nat_catchup_one(holder, frame, sizeof frame, &n))
+        return false;
+    if (n == 0)
+        return false;
+    if (!fb_nat_inv_ok(frame, n, reply_id, fleet_id))
+        return false;
+    if (!fb_nat_deliver(vol, frame, n))
+        return false;
+    n = fb_nat_take(vol->node, vol->q, frame, sizeof frame);
+    if (n == 0)
+        return false;
+    if (fleet_board_frame_type(frame, n) != FLEET_BOARD_FRAME_GET)
+        return false;
+    if (!fb_nat_deliver(holder, frame, n))
+        return false;
+    n = fb_nat_take(holder->node, holder->q, frame, sizeof frame);
+    if (n == 0)
+        return false;
+    if (fleet_board_frame_type(frame, n) != FLEET_BOARD_FRAME_POST)
+        return false;
+    if (holder->q->next != NULL)
+        return false;
+    return fb_nat_deliver(vol, frame, n);
+}
+
+static bool fb_nat_fleet_silent(struct fb_nat_leg *holder, const uint8_t fleet_id[32])
+{
+    uint8_t ids[1][32];
+    uint8_t frame[FLEET_BOARD_FRAME_MAX];
+    size_t len = 0;
+    if (!holder || !holder->q)
+        return false;
+    memcpy(ids[0], fleet_id, 32);
+    if (fleet_board_frame_encode_ids(FLEET_BOARD_FRAME_GET, ids, 1, frame,
+                                     sizeof frame, &len) != FLEET_BOARD_OK)
+        return false;
+    if (!fb_nat_deliver(holder, frame, len))
+        return false;
+    return holder->q->next == NULL;
+}
+
+static bool fb_nat_quiet(struct fb_nat_leg *holder)
+{
+    if (!holder || !holder->q)
+        return false;
+    fb_nat_wire(holder->svc);
+    (void)boot_zcode_swarm_send_board_catchup(holder->mp, holder->node);
+    return holder->q->next == NULL;
+}
+
+static bool fb_nat_outbound_hears(struct fb_nat_leg *holder,
+                                  const uint8_t reply_id[32],
+                                  const uint8_t fleet_id[32])
+{
+    uint8_t frame[FLEET_BOARD_FRAME_MAX];
+    size_t n = 0;
+    fb_nat_wire(holder->svc);
+    if (!fb_nat_catchup_one(holder, frame, sizeof frame, &n))
+        return false;
+    if (n == 0)
+        return false;
+    if (!fb_nat_inv_ok(frame, n, reply_id, fleet_id))
+        return false;
+    return true;
+}
+
+/* Node A dials node B while offline from B's public contrib reply. B's peer
+ * object is inbound. The production send helper offers the public page, and
+ * the same peer slot refuses a second page inside the 30s period. */
+static int test_fleet_board_nat_contrib_catchup(void)
+{
+    int failures = 0;
+    bool hold_open = false;
+    bool vol_open = false;
+    boot_zcode_swarm_test_set_frontend_ready(true);
+    struct node_db hold_db;
+    struct node_db vol_db;
+    struct net_manager hold_nm;
+    struct net_manager vol_nm;
+    struct p2p_node *hold = NULL;
+    struct p2p_node *vol = NULL;
+    struct p2p_node *out = NULL;
+    memset(&hold_db, 0, sizeof hold_db);
+    memset(&vol_db, 0, sizeof vol_db);
+    net_manager_init(&hold_nm);
+    net_manager_init(&vol_nm);
+    TEST("fleet board: outbound peer catches a public contrib reply posted before connect") {
+        const struct chain_params *params = chain_params_get();
+        const int64_t now = (int64_t)platform_time_wall_time_t();
+        struct msg_processor hold_mp = {.params = params, .net_mgr = &hold_nm};
+        struct msg_processor vol_mp = {.params = params, .net_mgr = &vol_nm};
+        struct boot_svc_ctx hold_svc = {.node_db = &hold_db,
+                                        .msg_processor = &hold_mp,
+                                        .params = params};
+        struct boot_svc_ctx vol_svc = {.node_db = &vol_db,
+                                       .msg_processor = &vol_mp,
+                                       .params = params};
+        struct net_address addr;
+        struct fleet_board_post parent;
+        struct fleet_board_post reply;
+        struct fleet_board_post hidden;
+        struct db_fleet_board_post got;
+        uint8_t seed[32];
+        uint8_t pk[32];
+        uint8_t ip4[4] = {192, 0, 2, 50};
+
+        ASSERT(params != NULL);
+        net_address_init(&addr);
+        net_addr_set_ipv4(&addr.svc.addr, ip4);
+        addr.svc.port = 8233;
+        hold = p2p_node_create(&hold_nm, ZCL_INVALID_SOCKET, &addr,
+                               "nat-holder", true);
+        vol = p2p_node_create(&vol_nm, ZCL_INVALID_SOCKET, &addr,
+                              "nat-volunteer", false);
+        out = p2p_node_create(&hold_nm, ZCL_INVALID_SOCKET, &addr,
+                              "nat-outbound", false);
+        ASSERT(hold != NULL);
+        ASSERT(vol != NULL);
+        ASSERT(out != NULL);
+        ASSERT(hold->inbound);
+        ASSERT(!vol->inbound);
+        ASSERT(!out->inbound);
+        ASSERT(node_db_open(&hold_db, ":memory:"));
+        hold_open = true;
+        ASSERT(node_db_open(&vol_db, ":memory:"));
+        vol_open = true;
+
+        fb_test_identity(21, seed, pk);
+        fb_test_compose(&parent, FLEET_BOARD_KIND_NOTE, "volunteer",
+                        "handoff: one peer behind nat", (uint64_t)now, 3600);
+        fb_test_scope(&parent, FLEET_BOARD_SCOPE_PUBLIC, FLEET_BOARD_ROOM_CONTRIB);
+        ASSERT_EQ(fleet_board_post_sign(&parent, seed, pk), FLEET_BOARD_OK);
+
+        fb_test_compose(&reply, FLEET_BOARD_KIND_RESULT, "maintainer",
+                        "claim accepted; the contrib result is on this node",
+                        (uint64_t)now, 3600);
+        fb_test_scope(&reply, FLEET_BOARD_SCOPE_PUBLIC, FLEET_BOARD_ROOM_CONTRIB);
+        memcpy(reply.ref, parent.id, 32);
+        (void)snprintf(reply.receipt, sizeof reply.receipt, "%s", "claim-ok");
+        ASSERT(fb_nat_store(&hold_db, &reply, 22, now));
+
+        fb_test_compose(&hidden, FLEET_BOARD_KIND_NOTE, "maintainer",
+                        "fleet private note must stay on this node",
+                        (uint64_t)now, 3600);
+        fb_test_scope(&hidden, FLEET_BOARD_SCOPE_FLEET, "");
+        ASSERT(fb_nat_store(&hold_db, &hidden, 22, now));
+        ASSERT(!db_fleet_board_have(&vol_db, reply.id));
+        ASSERT(!db_fleet_board_have(&vol_db, hidden.id));
+
+        struct send_segment *hold_q = mesh_loop_sentinel(hold);
+        struct send_segment *vol_q = mesh_loop_sentinel(vol);
+        struct send_segment *out_q = mesh_loop_sentinel(out);
+        ASSERT(hold_q != NULL);
+        ASSERT(vol_q != NULL);
+        ASSERT(out_q != NULL);
+        struct fb_nat_leg hold_leg = {&hold_mp, hold, hold_q, &hold_svc};
+        struct fb_nat_leg vol_leg = {&vol_mp, vol, vol_q, &vol_svc};
+        struct fb_nat_leg out_leg = {&hold_mp, out, out_q, &hold_svc};
+
+        ASSERT(fb_nat_quiet(&hold_leg));
+        ASSERT(fb_nat_handshake(hold));
+        ASSERT(fb_nat_handshake(vol));
+        ASSERT(fb_nat_handshake(out));
+        ASSERT(fb_nat_pull_reply(&hold_leg, &vol_leg, reply.id, hidden.id));
+        ASSERT(db_fleet_board_have(&vol_db, reply.id));
+        ASSERT(!db_fleet_board_have(&vol_db, hidden.id));
+        ASSERT(db_fleet_board_post_find(&vol_db, reply.id, &got));
+        ASSERT(got.post.scope == FLEET_BOARD_SCOPE_PUBLIC);
+        ASSERT(strcmp(got.post.room, FLEET_BOARD_ROOM_CONTRIB) == 0);
+        ASSERT(memcmp(got.post.ref, parent.id, 32) == 0);
+        ASSERT(got.post.kind == FLEET_BOARD_KIND_RESULT);
+        ASSERT(strcmp(got.post.receipt, "claim-ok") == 0);
+        ASSERT(fb_nat_fleet_silent(&hold_leg, hidden.id));
+        ASSERT(db_fleet_board_have(&hold_db, hidden.id));
+        ASSERT(fb_nat_outbound_hears(&out_leg, reply.id, hidden.id));
+        PASS();
+    } _test_next:;
+    boot_zcode_swarm_test_set_frontend_ready(false);
+    boot_fleet_board_shutdown();
+    if (hold_open)
+        node_db_close(&hold_db);
+    if (vol_open)
+        node_db_close(&vol_db);
+    if (hold)
+        p2p_node_free(hold);
+    if (vol)
+        p2p_node_free(vol);
+    if (out)
+        p2p_node_free(out);
+    net_manager_free(&hold_nm);
+    net_manager_free(&vol_nm);
     return failures;
 }
 
@@ -20572,6 +20901,7 @@ int test_fleet_board(void)
     failures += test_fleet_wiki_review_post_ingress_convergence();
     failures += test_fleet_wiki_review_budget();
     failures += test_fleet_board_waits_for_peer_handshake();
+    failures += test_fleet_board_nat_contrib_catchup();
     failures += test_fleet_board_peer_churn_limits();
     failures += test_fleet_board_identity_consent();
     failures += test_fleet_board_rpc_verification();

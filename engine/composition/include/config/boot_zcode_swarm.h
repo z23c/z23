@@ -86,8 +86,20 @@ bool boot_zcode_swarm_local_noise_fingerprint(uint8_t out[32]);
  * starts. This does not open the optional frontend services. */
 void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc);
 /* Compose ordinary sends with bounded peer-link progress on every connman
- * cycle, including quiet connections with no inbound messages. */
+ * cycle, including quiet connections with no inbound messages. The same
+ * cycle offers one page of public board inventory to that peer. */
 bool boot_zcode_swarm_send_messages(void *ctx, struct p2p_node *node, bool trickle);
+
+/* The board half of that send cycle. False until the frontend is published
+ * and the peer is swarm-eligible, so a cycle that starts before wire()
+ * cannot touch the board lock. boot_zcode_swarm_send_messages calls this. */
+bool boot_zcode_swarm_send_board_catchup(struct msg_processor *mp,
+                                        struct p2p_node *node);
+#ifdef ZCL_TESTING
+/* Publish the same frontend-ready flag wire() publishes, without the
+ * supervisor. Tests that call the send helper directly use this. */
+void boot_zcode_swarm_test_set_frontend_ready(bool ready);
+#endif
 
 /* Initialize optional frontend services asynchronously, publish their readiness
  * to the existing callbacks, and arm the supervisor clock. */

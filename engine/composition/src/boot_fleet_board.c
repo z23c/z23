@@ -25,7 +25,7 @@
 #include <string.h>
 
 static zcl_mutex_t s_lock;
-static bool s_lock_init;
+static zcl_once_t s_lock_once = ZCL_ONCE_INIT;
 /* Posts refused because the host key that signed them holds no role on this
  * node. Counted since this process started and reported by `fleet board
  * status`: a number that climbs is the operator's cue to grant a role, and
@@ -68,12 +68,16 @@ static uint8_t s_pubkey[32];
 static bool s_identity_ready;
 static uint64_t s_identity_epoch;
 
+static void fleet_board_lock_init(void)
+{
+    zcl_mutex_init(&s_lock);
+}
+
 static void fleet_board_lock(void)
 {
-    if (!s_lock_init) {
-        zcl_mutex_init(&s_lock);
-        s_lock_init = true;
-    }
+    /* Connman can enter the send cycle while wire() runs. A plain flag
+     * around zcl_mutex_init races and double-inits s_lock. */
+    (void)zcl_once_call(&s_lock_once, fleet_board_lock_init);
     zcl_mutex_lock(&s_lock);
 }
 
@@ -604,8 +608,10 @@ void boot_fleet_board_tick(struct msg_processor *mp, struct p2p_node *node,
     (void)ctx;
     if (!mp || !node)
         return;
-    /* This tick runs before inbound version processing. Do not send board
-     * traffic or consume its announce window until negotiation is complete. */
+    /* The process-path caller runs before inbound version handling. Do not
+     * send board traffic or consume the announce window until negotiation
+     * is complete. The send-cycle caller reaches this only once the peer
+     * is already eligible, inbound or outbound. */
     enum peer_state state = atomic_load(&node->state);
     if (state < PEER_HANDSHAKE_COMPLETE || state > PEER_SNAPSHOT_RECEIVING ||
         atomic_load(&node->disconnect) ||
