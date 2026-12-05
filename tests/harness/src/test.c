@@ -1707,7 +1707,8 @@ static void run_full_suite_defensive_gaps(int *failures)
     *failures += test_coins_amount_codec_regression_seal();
     *failures += test_hkdf_sha256_rfc5869();
     *failures += test_hkdf_sha3_256();
-    *failures += test_sponge_aead();
+    { extern int test_sponge_aead(void);
+      *failures += test_sponge_aead(); }
     *failures += test_x25519_safe();
     *failures += test_noise_nk_handshake();
     *failures += test_noise_xx_handshake();
@@ -2024,6 +2025,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
       *failures += test_app_selection(); }
     { extern int test_app_front_door(void);
       *failures += test_app_front_door(); }
+    { extern int test_app_front_door_qr(void);
+      *failures += test_app_front_door_qr(); }
     { extern int test_app_seed(void);
       *failures += test_app_seed(); }
     { extern int test_app_journey(void);

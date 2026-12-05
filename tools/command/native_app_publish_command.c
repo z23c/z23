@@ -24,8 +24,6 @@
 
 #define AP_COMMAND "app.publish"
 #define AP_PATH 4400
-static_assert(ZCL_APP_OFFER_TEXT_MAX <= ZCL_QR_MAX_PAYLOAD,
-              "published offer text fits one QR symbol");
 struct ap_state {
     const struct zcl_command_request *request;
     const struct json_value *input;
@@ -314,18 +312,20 @@ static void ap_qr_attach(struct ap_state *s, const char *text)
     if (s->reply->status != ZCL_COMMAND_STATUS_PASSED ||
         !json_get_bool(json_get(s->input, "qr")))
         return;
-    if (!text || strlen(text) > ZCL_QR_MAX_PAYLOAD) {
+    char uri[ZCL_APP_OFFER_URI_MAX];
+    if (!zcl_app_offer_uri_format(text, uri, sizeof(uri)) ||
+        strlen(uri) > ZCL_QR_MAX_PAYLOAD) {
         ap_qr_note(s->request, s->reply, "qr_payload_out_of_bounds");
         return;
     }
     struct qr_matrix matrix;
     char error[128];
     error[0] = '\0';
-    if (!qr_matrix_encode(text, &matrix, error, sizeof(error))) {
+    if (!qr_matrix_encode(uri, &matrix, error, sizeof(error))) {
         ap_qr_note(s->request, s->reply, error[0] ? error : "qr_encode_failed");
         return;
     }
-    const char *why = ap_qr_stage_attach(s, text, &matrix);
+    const char *why = ap_qr_stage_attach(s, uri, &matrix);
     qr_matrix_free(&matrix);
     if (why)
         ap_qr_note(s->request, s->reply, why);

@@ -1954,6 +1954,13 @@ ZCL_TEST_GROUP(app_selection)
  * resident_launch, share by file, a friend's open of the file; owner
  * authority at MCP, plan-only without a terminal, tamper refusal. */
 ZCL_TEST_GROUP(app_front_door)
+/* The front door's one-scan conveniences over its inner-call seam: get by
+ * a scanned z23://app/offer?offer=... URI sends `uri` (never `name`),
+ * publish --qr adds qr:true to the confirm half only and renders
+ * qr_ascii / qr_payload / qr_note after the done summary, --qr on any
+ * other verb is a clean usage refusal, and no --qr leaves the request
+ * JSON and the output byte-identical. */
+ZCL_TEST_GROUP(app_front_door_qr)
 /* app.seed: an in-repo app staged with the repo files its zcode-seed.def
  * maps, its own Makefile the package entrypoint whose print-app-closure the
  * staged tree must hold; deterministic root, escape refusals,

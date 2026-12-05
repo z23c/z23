@@ -1175,7 +1175,7 @@ static bool ag_validate(struct ag_request *r)
         return false;
     }
     bool confirmed = zcl_package_copy_confirmed(r->input);
-    if ((confirmed && !ag_hex(r->offer, 32)) ||
+    if ((confirmed && !r->uri_text[0] && !ag_hex(r->offer, 32)) ||
         (r->offer && (!ag_hex(r->offer, 32) || (!r->root && !confirmed))) ||
         !!r->root != !!r->publisher ||
         (r->root && (!ag_hex(r->root, 32) || !ag_hex(r->publisher, 33)))) {

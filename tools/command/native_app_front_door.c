@@ -2,11 +2,15 @@
  * Purpose: the `z23 app` front door (see native_app_front_door.h): one
  * plain command per journey step. It runs a leaf's plan half, prints it,
  * asks one y/N (or takes --yes), and runs the confirm half with the plan's
- * own plan_id. With no terminal and no --yes it plans only. */
+ * own plan_id. With no terminal and no --yes it plans only. Two one-scan
+ * conveniences live here: `app get z23://app/offer?offer=...` passes the
+ * scanned URI to the leaf by `uri`, and `app publish COPY --qr` asks the
+ * confirm half for a QR of the offer and prints what it returns. */
 
 #include "command/native_app_front_door.h"
 #include "command/app_selection.h"
 #include "command/native_app_launch.h"
+#include "command/native_app_offer.h"
 
 #include "command/native_app_compose.h"
 #include "command/native_command.h"
@@ -229,6 +233,18 @@ static bool fd_target(struct fd_run *r)
     return ok;
 }
 
+/* app.get: a scanned z23://app/offer?offer=... URI is one whole identity,
+ * so the plan and the confirm both ask for it by `uri`; every other target
+ * keeps its verb's own input key. */
+static const char *fd_input_key(const struct fd_run *r)
+{
+    if (strcmp(r->verb->verb, "get") == 0 &&
+        strncmp(r->target, ZCL_APP_OFFER_URI_PREFIX,
+                sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u) == 0)
+        return "uri";
+    return r->verb->key;
+}
+
 static void fd_print_host_generation(struct fd_run *r, const char *prefix)
 {
     const struct json_value *generation = json_get(&r->reply.data, "hosting_generation");
@@ -366,7 +382,7 @@ static bool fd_confirm_binding(struct fd_run *r)
     if (!published && !getting) return true;
     const char *token = fd_binding(r, "token", 32);
     if (!token || !json_push_kv_str(&r->in, "token", token)) return false;
-    if (!getting) return true;
+    if (!getting || json_get(&r->in, "uri")) return true;
     const char *offer = fd_binding(r, "offer_id", 64);
     return offer && fd_confirm_offer(r, offer);
 }
@@ -380,6 +396,49 @@ static bool fd_confirm_input(struct fd_run *r)
            json_push_kv_bool(&r->in, "confirm", true) && fd_confirm_binding(r) &&
            (!r->verb->opens || (json_push_kv_bool(&r->in, "accept_execution", true) &&
                                 json_push_kv_str(&r->in, "image_sha3", image)));
+}
+
+#if defined(ZCL_TESTING)
+/* The door's inner-leaf seam, injected only by a registered test: the test
+ * stands in for the composed leaf (echoing its request, scripting its
+ * reply), so the door's own wiring — `uri` for a scanned offer URI, `qr`
+ * on the confirm half — is proven without the leaf's own URI and QR
+ * halves. NULL restores the registry path. */
+typedef bool (*zcl_app_front_door_inner_fn)(const char *path,
+                                            const struct json_value *input,
+                                            struct zcl_command_reply *out);
+static zcl_app_front_door_inner_fn fd_inner_test;
+void zcl_test_app_front_door_inner(zcl_app_front_door_inner_fn fn)
+{
+    fd_inner_test = fn;
+}
+#endif
+
+/* One inner call of a verb's plan or confirm half: the registry path, or
+ * the test seam above. */
+static bool fd_inner_call(const char *path, struct json_value *in,
+                          struct zcl_command_reply *out)
+{
+#if defined(ZCL_TESTING)
+    if (fd_inner_test)
+        return fd_inner_test(path, in, out);
+#endif
+    return zcl_app_inner_call(path, in, out, NULL);
+}
+
+/* publish's --qr from the argv hook. The door struct is a shared header
+ * contract with no per-flag field, so the hook records the flag next to
+ * the one run it starts and clears it when that run returns; a direct
+ * zcl_app_front_door_run caller never sees it set. */
+static bool fd_qr_requested;
+
+/* publish --qr: the confirm half (never the plan) asks the leaf to render
+ * the offer as one scannable code. */
+static bool fd_confirm_qr(struct fd_run *r)
+{
+    if (!fd_qr_requested || strcmp(r->verb->verb, "publish") != 0)
+        return true;
+    return json_push_kv_bool(&r->in, "qr", true);
 }
 
 static void fd_print_result_line(struct fd_run *r)
@@ -454,6 +513,9 @@ static int fd_plan_only(struct fd_run *r)
                              "%s %s --root=%s --publisher=%s --yes",
                              r->door->verb, r->door->target, r->door->root,
                              r->door->publisher);
+    else if (fd_qr_requested)
+        built = zcl_app_hint(hint, sizeof(hint), r->door->datadir,
+                             "%s %s --qr --yes", r->door->verb, r->door->target);
     else
         built = zcl_app_hint(hint, sizeof(hint), r->door->datadir,
                              "%s %s --yes", r->door->verb, r->door->target);
@@ -465,6 +527,32 @@ static int fd_plan_only(struct fd_run *r)
     return 0;
 }
 
+
+/* publish --qr: the scannable convenience the confirmed publish returned,
+ * after the done summary. A qr_error is a note, never a failure. */
+static void fd_print_qr(struct fd_run *r)
+{
+    if (!fd_qr_requested || strcmp(r->verb->verb, "publish") != 0)
+        return;
+    const char *note = fd_str(r, "qr_error");
+    if (note)
+        (void)fprintf(r->out, "  qr_note: %s\n", note);
+    const char *payload = fd_str(r, "qr_payload");
+    if (payload)
+        (void)fprintf(r->out, "  qr_payload: %s\n", payload);
+    const char *ascii = fd_str(r, "qr_ascii");
+    if (!ascii)
+        return;
+    (void)fprintf(r->out, "  qr_ascii: scan with z23 app get on the other "
+                  "device\n");
+    const char *at = ascii;
+    while (*at) {
+        const char *nl = strchr(at, '\n');
+        size_t n = nl ? (size_t)(nl - at) : strlen(at);
+        (void)fprintf(r->out, "  %.*s\n", (int)n, at);
+        at = nl ? nl + 1 : at + n;
+    }
+}
 
 /* Plan printed; now plan-only, a no, or the confirm. */
 static int fd_decide(struct fd_run *r)
@@ -482,8 +570,13 @@ static int fd_decide(struct fd_run *r)
                       r->door->verb);
         return (int)ZCL_COMMAND_EXIT_INTERNAL;
     }
+    if (!fd_confirm_qr(r)) {
+        (void)fprintf(r->out, "z23 app %s: could not carry the --qr request\n",
+                      r->door->verb);
+        return (int)ZCL_COMMAND_EXIT_INTERNAL;
+    }
     zcl_command_reply_free(&r->reply);
-    if (!zcl_app_inner_call(r->verb->path, &r->in, &r->reply, NULL))
+    if (!fd_inner_call(r->verb->path, &r->in, &r->reply))
         return fd_refused(r);
     /* Closing the download window cancels a confirmed get before Receive:
      * the leaf still answers PASSED, but its data carries status "canceled"
@@ -504,6 +597,7 @@ static int fd_decide(struct fd_run *r)
     }
     fd_key_note(r);
     fd_print_done(r);
+    fd_print_qr(r);
     return 0;
 }
 
@@ -512,7 +606,7 @@ static int fd_run_verb(struct fd_run *r)
     json_init(&r->in);
     json_set_object(&r->in);
     if (!fd_target(r) ||
-        !json_push_kv_str(&r->in, r->verb->key, r->target) ||
+        !json_push_kv_str(&r->in, fd_input_key(r), r->target) ||
         !json_push_kv_str(&r->in, "datadir", r->datadir) ||
         (r->door->root && !json_push_kv_str(&r->in, "root", r->door->root)) ||
         (r->door->publisher && !json_push_kv_str(&r->in, "publisher", r->door->publisher)) ||
@@ -520,7 +614,7 @@ static int fd_run_verb(struct fd_run *r)
         json_free(&r->in);
         return (int)ZCL_COMMAND_EXIT_INVALID;
     }
-    bool planned = zcl_app_inner_call(r->verb->path, &r->in, &r->reply, NULL);
+    bool planned = fd_inner_call(r->verb->path, &r->in, &r->reply);
     const char *plan = planned ? fd_str(r, "plan_id") : NULL;
     int rc;
     if (!planned) rc = fd_refused(r);
@@ -620,24 +714,46 @@ static bool fd_plan_word(const char *verb, const char *word, const char **plan)
     return true;
 }
 
-/* One target, optional file plan pin, and at most one --yes / -y. */
+/* One flag word for the front door: --yes/-y once, and --qr once on the
+ * publish verb only. 1 consumed, 0 not a flag, -1 an invalid use (a
+ * second flag, or --qr anywhere but publish). */
+static int fd_flag_word(const char *verb, const char *w, bool *yes, bool *qr)
+{
+    if (strcmp(w, "--yes") == 0 || strcmp(w, "-y") == 0) {
+        if (*yes)
+            return -1;
+        *yes = true;
+        return 1;
+    }
+    if (strcmp(w, "--qr") != 0)
+        return 0;
+    if (*qr || strcmp(verb, "publish") != 0)
+        return -1;
+    *qr = true;
+    return 1;
+}
+
+/* One target, optional file plan pin, at most one --yes / -y, and (publish
+ * only) at most one --qr. */
 static bool fd_words(const char *const *words, size_t count, size_t consumed,
-                     const char *verb, const char **target, bool *yes,
+                     const char *verb, const char **target, bool *yes, bool *qr,
                      const char **root, const char **publisher, const char **offer, const char **plan)
 {
     *target = NULL;
     *yes = false;
+    *qr = false;
     *root = NULL;
     *publisher = NULL;
     *offer = NULL;
     *plan = NULL;
     for (size_t i = consumed; i < count; i++) {
         const char *w = words[i];
-        if (strcmp(w, "--yes") == 0 || strcmp(w, "-y") == 0) {
-            if (*yes)
-                return false;
-            *yes = true;
-        } else if (fd_plan_word(verb, w, plan)) {
+        int flag = fd_flag_word(verb, w, yes, qr);
+        if (flag < 0)
+            return false;
+        if (flag > 0)
+            continue;
+        if (fd_plan_word(verb, w, plan)) {
             continue;
         } else {
             int selector = strcmp(verb, "get") == 0
@@ -751,24 +867,48 @@ static bool fd_route_guidance(const char *plan, const char *verb, const char *ta
     return fd_zip_guidance(verb, target, protected);
 }
 
+/* --qr is publish-only: on any other front-door verb it is a clear usage
+ * refusal, not a fallthrough to the leaf's generic flag error. */
+static bool fd_qr_misuse(const char *verb, const char *const *words,
+                         size_t count, size_t consumed, int *rc)
+{
+    if (!verb || strcmp(verb, "publish") == 0)
+        return false;
+    for (size_t i = consumed; i < count; i++)
+        if (strcmp(words[i], "--qr") == 0) {
+            (void)fprintf(stdout, "z23 app %s: --qr is for publish; try: "
+                          "z23 app publish <copy> --qr\n", verb);
+            *rc = (int)ZCL_COMMAND_EXIT_INVALID;
+            return true;
+        }
+    return false;
+}
+
 bool zcl_app_front_door_try(const struct zcl_command_spec *spec,
                             const char *const *words, size_t count,
                             size_t consumed, const char *datadir, int *rc)
 {
+    /* One target resolving for every path below: the passed datadir, or
+     * the process's. */
+    const char *dd = datadir && datadir[0] ? datadir
+                                           : zcl_native_command_datadir();
     if (spec && rc && strcmp(spec->path, "app.get") == 0 && count == consumed) {
-        const char *dd = datadir && datadir[0] ? datadir : zcl_native_command_datadir();
         *rc = fd_catalog(dd);
         return true;
     }
     const char *verb = spec ? fd_verb_of(spec->path) : NULL;
     const char *target = NULL;
     const char *root = NULL, *publisher = NULL, *offer = NULL, *plan = NULL;
-    bool yes = false;
-    if (!verb || !rc || !fd_words(words, count, consumed, verb, &target, &yes,
-                                  &root, &publisher, &offer, &plan))
+    bool yes = false, qr = false;
+    if (!verb || !rc)
         return false;
-    const char *dd = datadir && datadir[0] ? datadir
-                                           : zcl_native_command_datadir();
+    /* --qr on any front-door verb but publish is a clear usage refusal,
+     * not a fallthrough to the leaf's generic flag error. */
+    if (fd_qr_misuse(verb, words, count, consumed, rc))
+        return true;
+    if (!fd_words(words, count, consumed, verb, &target, &yes, &qr,
+                  &root, &publisher, &offer, &plan))
+        return false;
     bool protected = false;
     if (!fd_open_routes(spec, verb, target, dd, &protected)) {
         if (fd_route_guidance(plan, verb, target, protected)) { *rc = (int)ZCL_COMMAND_EXIT_INVALID; return true; }
@@ -780,7 +920,9 @@ bool zcl_app_front_door_try(const struct zcl_command_spec *spec,
         .offer_id = offer, .plan_id = plan,
         .confirm = zcl_cli_confirm_resolve(yes), .out = stdout,
     };
+    fd_qr_requested = qr;
     *rc = zcl_app_front_door_run(&door);
+    fd_qr_requested = false;
     return true;
 }
 

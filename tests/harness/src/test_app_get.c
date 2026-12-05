@@ -2419,6 +2419,8 @@ static int tag_publish_qr_plain(struct tag_world *w)
     return failures;
 }
 
+extern int test_app_front_door_qr_receive(const char *payload, const char *datadir);
+
 static int tag_publish_qr_code(struct tag_world *w)
 {
     struct tag_qr_hold hold;
@@ -2426,7 +2428,7 @@ static int tag_publish_qr_code(struct tag_world *w)
     bool saved = false;
     memset(&coded, 0, sizeof(coded));
     int failures = 0;
-    TEST("app publish: qr=true renders the published offer") {
+    TEST("app publish: qr=true renders the canonical offer URI") {
         saved = tag_qr_hold_save(&hold);
         ASSERT(saved);
         ASSERT(tag_publish_plan(&coded, w, -1));
@@ -2435,7 +2437,11 @@ static int tag_publish_qr_code(struct tag_world *w)
         const char *payload = json_get_str(json_get(&coded.out.data, "qr_payload"));
         const char *ascii = json_get_str(json_get(&coded.out.data, "qr_ascii"));
         const struct json_value *modules = json_get(&coded.out.data, "qr_modules");
-        ASSERT(payload && g_tag.text[0] && strcmp(payload, g_tag.text) == 0);
+        char uri[ZCL_APP_OFFER_URI_MAX], text[ZCL_APP_OFFER_TEXT_MAX + 1u];
+        ASSERT(zcl_app_offer_uri_format(g_tag.text, uri, sizeof(uri)));
+        ASSERT(payload && strcmp(payload, uri) == 0);
+        ASSERT(zcl_app_offer_uri_unwrap(payload, text, sizeof(text)));
+        ASSERT_STR_EQ(text, g_tag.text);
         ASSERT(modules && modules->type == JSON_INT && json_get_int(modules) >= 21);
         ASSERT(ascii && ascii[0] && tag_qr_geometry(ascii, json_get_int(modules)));
         ASSERT(!json_get(&coded.out.data, "qr_error"));
@@ -2444,6 +2450,14 @@ static int tag_publish_qr_code(struct tag_world *w)
         ASSERT(strlen(asf_get(&coded, "name")) > 0);
         ASSERT(strlen(asf_get(&coded, "package_root")) == 64);
         ASSERT(strlen(asf_get(&coded, "publisher_fingerprint")) == 66);
+        char home[TAG_PATH], datadir[TAG_PATH];
+        ASSERT(snprintf(home, sizeof(home), "%s/qr-home", w->root) > 0);
+        ASSERT(snprintf(datadir, sizeof(datadir), "%s/datadir", home) > 0);
+        ASSERT(mkdir(home, 0700) == 0 && mkdir(datadir, 0700) == 0);
+        ASSERT(chdir(home) == 0 && setenv("HOME", home, 1) == 0);
+        int received = test_app_front_door_qr_receive(payload, datadir);
+        ASSERT(chdir(w->j.a_home) == 0 && setenv("HOME", w->j.a_home, 1) == 0);
+        ASSERT_EQ(received, 0);
         PASS();
     } _test_next:;
     asf_close(&coded);
