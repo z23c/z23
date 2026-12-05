@@ -18,6 +18,15 @@ static bool remote_refuse(char *why, size_t size, const char *reason)
     return false;
 }
 
+static bool remote_bytes_equal(const void *left, const void *right, size_t len)
+{
+    const uint8_t *a = left, *b = right;
+    if (!a || !b) return false;
+    volatile uint8_t different = 0;
+    for (size_t i = 0; i < len; i++) different |= a[i] ^ b[i];
+    return different == 0;
+}
+
 static bool remote_expectation_valid(
     const struct zcl_dev_proof_remote_expectation *expected)
 {
@@ -30,6 +39,42 @@ static bool remote_expectation_valid(
         zcl_bytes_any_set(expected->source_cas_root, 32) &&
         zcl_bytes_any_set(expected->changed_set_root, 32) &&
         zcl_bytes_any_set(expected->impact_policy_root, 32);
+}
+
+static bool remote_hex(const char *value, size_t bytes)
+{
+    uint8_t decoded[32];
+    return value && bytes <= sizeof(decoded) && strlen(value) == bytes * 2u &&
+        zcl_hex_decode_lower(value, decoded, bytes);
+}
+
+static bool remote_hex_equal(const char *left, const char *right, size_t bytes)
+{
+    return remote_hex(left, bytes) && remote_hex(right, bytes) &&
+        remote_bytes_equal(left, right, bytes * 2u);
+}
+
+static bool remote_oid_equal(const char *left, const char *right)
+{
+    if (!left || !right) return false;
+    size_t len = strlen(left);
+    return (len == 40u || len == 64u) && strlen(right) == len &&
+        remote_hex_equal(left, right, len / 2u);
+}
+
+static bool remote_receipt_pair_match(
+    const struct zcl_dev_acceptance_receipt_v1 *receipt,
+    const struct zcl_dev_proof_remote_expectation *expected)
+{
+    char local[ZCL_DEV_PROOF_OID_MAX * 2u + 1u];
+    char base[ZCL_DEV_PROOF_OID_MAX * 2u + 1u];
+    if ((receipt->local_commit_len != 20u && receipt->local_commit_len != 32u) ||
+        (receipt->remote_base_len != 20u && receipt->remote_base_len != 32u))
+        return false;
+    zcl_hex_encode(receipt->local_commit, receipt->local_commit_len, local);
+    zcl_hex_encode(receipt->remote_base, receipt->remote_base_len, base);
+    return remote_oid_equal(local, expected->local_commit) &&
+        remote_oid_equal(base, expected->remote_base);
 }
 
 static bool remote_bindings_match(
@@ -45,7 +90,7 @@ static bool remote_bindings_match(
         {receipt->impact_policy_root, expected->impact_policy_root, "remote_impact_policy_root_mismatch"},
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
-        if (memcmp(fields[i].actual, fields[i].pinned, 32) != 0)
+        if (!remote_bytes_equal(fields[i].actual, fields[i].pinned, 32))
             return remote_refuse(why, size, fields[i].reason);
     return true;
 }
@@ -54,8 +99,9 @@ static bool remote_bindings_match(
 #include "command/native_command.h"
 #include "command/native_dev_land_remote_shared.h"
 #include "platform/positioned_file.h"
+#include "platform/private_file.h"
 #include "platform/temp_directory.h"
-#include "util/file_io.h"
+#include "util/spawn.h"
 #include "util/write_all.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -92,27 +138,42 @@ static bool remote_git_environment(char *why, size_t size)
 }
 
 /* No shell, external filters, hooks, fsmonitor or recursive submodule work.
- * The underlying native runner has room for exactly 20 argument operands.
- * A full capture is ambiguous (possibly truncated), so refuse it. */
+ * Exact evidence capture distinguishes expected nonzero exits from truncation,
+ * timeout, transport failure and output that cannot be valid Git text. */
+static bool remote_git_capture_complete(int rc,
+    const struct zcl_spawn_evidence *observed, size_t size)
+{
+    return (rc == 0 || rc == 1) && observed->exit_observed &&
+        observed->exit_code == rc && observed->stdout_complete &&
+        observed->stderr_complete && !observed->stdout_truncated &&
+        !observed->timed_out && observed->stdout_observed < (uint64_t)size;
+}
+
 static int remote_git(const char *root, const char *const *args,
                        char *out, size_t size)
 {
-    const char *argv[21] = {
-        "--no-replace-objects", "--no-pager",
+    const char *argv[24] = {
+        "git", "-C", root, "--no-replace-objects", "--no-pager",
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
         "-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null",
         "-c", "submodule.recurse=false", "-c", "gc.auto=0",
     };
-    size_t used = 14;
+    size_t used = 17;
     if (!out || size < 2u) return -1;
     out[0] = '\0';
     for (size_t i = 0; args[i]; i++) {
-        if (used == 20u) return -1;
+        if (used == 23u) return -1;
         argv[used++] = args[i];
     }
     argv[used] = NULL;
-    int rc = zcl_native_dev_land_git(root, argv, out, size, REMOTE_GIT_MS);
-    if (strlen(out) >= size - 1u) return -1;
+    struct zcl_spawn_evidence observed = {0};
+    int rc = zcl_spawn_capture_evidence(argv, out, size, REMOTE_GIT_MS, &observed);
+    if (!remote_git_capture_complete(rc, &observed, size) ||
+        memchr(out, '\0', (size_t)observed.stdout_observed)) {
+        out[0] = '\0';
+        return -1;
+    }
+    out[observed.stdout_observed] = '\0';
     return rc;
 }
 
@@ -134,13 +195,6 @@ static bool remote_git_text(const char *root, const char *const *args,
     if (!len || len >= size || strchr(captured, '\n') || strchr(captured, '\r')) return false;
     memcpy(out, captured, len + 1u);
     return true;
-}
-
-static bool remote_hex(const char *value, size_t bytes)
-{
-    uint8_t decoded[32];
-    return value && bytes <= sizeof(decoded) && strlen(value) == bytes * 2u &&
-        zcl_hex_decode_lower(value, decoded, bytes);
 }
 
 static bool remote_assignment_valid(
@@ -210,49 +264,116 @@ static bool remote_workspace(const struct zcl_dev_proof_remote_assignment *a,
     return true;
 }
 
-/* Pin transport bytes before any Git import. Stable handle snapshots close
- * pathname replacement/truncation races. Keep the private copies as evidence,
- * including on failure; no recursive cleanup of caller paths is attempted. */
-static bool remote_copy_input(const char *input, const char *output, uint64_t limit)
+static bool remote_copy_bytes(struct platform_positioned_file *file, int fd,
+    uint64_t size)
+{
+    uint64_t offset = 0;
+    uint8_t buffer[16384];
+    while (offset < size) {
+        uint64_t left = size - offset;
+        size_t count = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
+        int64_t n = platform_positioned_file_read(file, buffer, count, offset);
+        if (n != (int64_t)count || !zcl_write_all(fd, buffer, count))
+            return false;
+        offset += (uint64_t)count;
+    }
+    return true;
+}
+
+static bool remote_input_stable(struct platform_positioned_file *file,
+    const struct platform_positioned_file_snapshot *before)
+{
+    struct platform_positioned_file_snapshot after;
+    return platform_positioned_file_snapshot(file, &after) &&
+        platform_positioned_file_snapshot_equal(before, &after);
+}
+
+static bool remote_input_close(struct platform_positioned_file *file)
+{
+    int fd = (int)platform_positioned_file_native_fd(file);
+    platform_positioned_file_init(file);
+    return fd >= 0 && close(fd) == 0;
+}
+
+static bool remote_copy_cleanup(struct platform_positioned_file *file, int fd,
+    const char *output, bool ok, char *why, size_t size)
+{
+    if (close(fd) != 0) ok = false;
+    if (!remote_input_close(file)) ok = false;
+    if (ok) return true;
+    if (!platform_private_file_unlink_missing_ok(output))
+        return remote_refuse(why, size, "remote_transport_cleanup_failed");
+    return remote_refuse(why, size, "remote_transport_io_failed");
+}
+
+/* Pin transport bytes before any Git import. Successful private copies remain
+ * as diagnostic evidence; a failed copy retires only its own partial output. */
+static bool remote_copy_input(const char *input, const char *output, uint64_t limit,
+    char *why, size_t size)
+{
+    struct platform_positioned_file file;
+    struct platform_positioned_file_snapshot before;
+    platform_positioned_file_init(&file);
+    if (!input || !platform_positioned_file_open(&file, input))
+        return remote_refuse(why, size, "remote_transport_path_unsafe");
+    if (!platform_positioned_file_snapshot(&file, &before)) {
+        (void)remote_input_close(&file);
+        return remote_refuse(why, size, "remote_transport_io_failed");
+    }
+    if (before.size > limit) {
+        (void)remote_input_close(&file);
+        return remote_refuse(why, size, "remote_transport_bytes_mismatch");
+    }
+    int fd = open(output, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0400);
+    if (fd < 0) {
+        (void)remote_input_close(&file);
+        return remote_refuse(why, size, "remote_transport_io_failed");
+    }
+    bool ok = remote_copy_bytes(&file, fd, before.size);
+    if (ok) ok = remote_input_stable(&file, &before);
+    return remote_copy_cleanup(&file, fd, output, ok, why, size);
+}
+
+static bool remote_offer_read(const char *path, uint8_t *wire, size_t cap,
+    size_t *len)
 {
     struct platform_positioned_file file;
     struct platform_positioned_file_snapshot before, after;
     platform_positioned_file_init(&file);
-    if (!input || !platform_positioned_file_open(&file, input)) return false;
-    bool ok = platform_positioned_file_snapshot(&file, &before) && before.size <= limit;
-    int fd = ok ? open(output, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0400) : -1;
-    ok = fd >= 0;
+    if (!platform_positioned_file_open(&file, path)) return false;
+    bool ok = platform_positioned_file_snapshot(&file, &before) && before.size <= cap;
     uint64_t offset = 0;
-    uint8_t buffer[16384];
     while (ok && offset < before.size) {
         uint64_t left = before.size - offset;
-        size_t count = left < sizeof(buffer) ? (size_t)left : sizeof(buffer);
-        int64_t n = platform_positioned_file_read(&file, buffer, count, offset);
-        ok = n > 0 && (uint64_t)n <= count && zcl_write_all(fd, buffer, (size_t)n);
-        if (ok) offset += (uint64_t)n;
+        size_t count = left < cap ? (size_t)left : cap;
+        int64_t n = platform_positioned_file_read(&file, wire + offset, count, offset);
+        if (n != (int64_t)count) ok = false;
+        else offset += (uint64_t)count;
     }
-    ok = ok && platform_positioned_file_snapshot(&file, &after) &&
-        platform_positioned_file_snapshot_equal(&before, &after);
-    if (fd >= 0 && close(fd) != 0) ok = false;
-    platform_positioned_file_close(&file);
+    if (ok && (!platform_positioned_file_snapshot(&file, &after) ||
+        !platform_positioned_file_snapshot_equal(&before, &after))) ok = false;
+    if (!remote_input_close(&file)) ok = false;
+    if (ok) *len = (size_t)offset;
     return ok;
 }
 
 static bool remote_offer_pin(const char *path, const char *key, const char *pin)
 {
-    uint8_t *wire = NULL;
+    size_t pin_len = pin ? strlen(pin) : 0;
+    if ((pin_len != 40u && pin_len != 64u) || !remote_hex(pin, pin_len / 2u))
+        return false;
+    uint8_t wire[ZCL_DEV_PROOF_REMOTE_OFFER_MAX_BYTES];
     size_t len = 0, matches = 0;
     struct json_value doc = {0};
-    bool ok = zcl_read_whole_file(path, ZCL_DEV_PROOF_REMOTE_OFFER_MAX_BYTES,
-        &wire, &len, "remote-proof-offer") &&
+    bool ok = remote_offer_read(path, wire, sizeof(wire), &len) &&
         json_read(&doc, (const char *)wire, len) && doc.type == JSON_OBJ;
     for (size_t i = 0; ok && i < json_size(&doc); i++) {
         if (strcmp(doc.keys[i], key) != 0) continue;
         matches++;
         const struct json_value *v = json_at(&doc, i);
-        ok = v && v->type == JSON_STR && strcmp(json_get_str(v), pin) == 0;
+        ok = v && v->type == JSON_STR &&
+            remote_hex_equal(json_get_str(v), pin, pin_len / 2u);
     }
-    free(wire);
     json_free(&doc);
     return ok && matches == 1u;
 }
@@ -271,12 +392,24 @@ static bool remote_transport_snapshot(const struct zcl_dev_proof_remote_assignme
         return remote_refuse(why, size, "remote_transport_snapshot_unavailable");
     int bn = snprintf(bundle, 4096, "%s/source.bundle", out->evidence_dir);
     int on = snprintf(offer, 4096, "%s/source.offer.json", out->evidence_dir);
-    if (bn < 0 || bn >= 4096 || on < 0 || on >= 4096 ||
-        !remote_copy_input(a->offer, offer, ZCL_DEV_PROOF_REMOTE_OFFER_MAX_BYTES) ||
-        !remote_copy_input(a->bundle, bundle, ZCL_DEV_PROOF_REMOTE_BUNDLE_MAX_BYTES) ||
-        !zcl_dlr_file_sha256(bundle, sha) || strcmp(sha, a->bundle_sha256) != 0)
+    if (bn < 0 || bn >= 4096 || on < 0 || on >= 4096)
+        return remote_refuse(why, size, "remote_transport_bytes_mismatch");
+    if (!remote_copy_input(a->offer, offer, ZCL_DEV_PROOF_REMOTE_OFFER_MAX_BYTES,
+        why, size)) return false;
+    if (!remote_copy_input(a->bundle, bundle, ZCL_DEV_PROOF_REMOTE_BUNDLE_MAX_BYTES,
+        why, size)) return false;
+    if (!zcl_dlr_file_sha256(bundle, sha) ||
+        !remote_hex_equal(sha, a->bundle_sha256, 32))
         return remote_refuse(why, size, "remote_transport_bytes_mismatch");
     return true;
+}
+
+static bool remote_offer_assignment(const struct zcl_dev_proof_remote_assignment *a,
+    const char *offer)
+{
+    return remote_offer_pin(offer, "commit", a->expected.local_commit) &&
+        remote_offer_pin(offer, "base", a->expected.remote_base) &&
+        remote_offer_pin(offer, "bundle_sha256", a->bundle_sha256);
 }
 
 static bool remote_transport(const struct zcl_dev_proof_remote_assignment *a,
@@ -285,6 +418,8 @@ static bool remote_transport(const struct zcl_dev_proof_remote_assignment *a,
 {
     char offer[4096];
     if (!remote_transport_snapshot(a, out, bundle, offer, why, size)) return false;
+    if (!remote_offer_assignment(a, offer))
+        return remote_refuse(why, size, "remote_offer_assignment_mismatch");
     struct zcl_command_reply reply;
     zcl_command_reply_init(&reply, "remote-proof-prepare");
     bool ok = zcl_dlr_check_offer_at(out->canonical_root, bundle, offer,
@@ -293,9 +428,7 @@ static bool remote_transport(const struct zcl_dev_proof_remote_assignment *a,
         ? reply.error.code : "remote_bundle_offer_refused");
     zcl_command_reply_free(&reply);
     if (!ok) return false;
-    if (!remote_offer_pin(offer, "commit", a->expected.local_commit) ||
-        !remote_offer_pin(offer, "base", a->expected.remote_base) ||
-        !remote_offer_pin(offer, "bundle_sha256", a->bundle_sha256))
+    if (!remote_offer_assignment(a, offer))
         return remote_refuse(why, size, "remote_offer_assignment_mismatch");
     return true;
 }
@@ -315,7 +448,7 @@ static bool remote_pair_tree(const struct zcl_dev_proof_remote_assignment *a,
     int n = snprintf(expression, sizeof(expression), "%s^{tree}", a->expected.local_commit);
     const char *args[] = {"rev-parse", "--verify", expression, NULL};
     if (n < 0 || (size_t)n >= sizeof(expression) ||
-        !remote_git_text(root, args, tree, 65) || strcmp(tree, a->git_tree) != 0)
+        !remote_git_text(root, args, tree, 65) || !remote_oid_equal(tree, a->git_tree))
         return remote_refuse(why, size, "remote_git_tree_mismatch");
     return true;
 }
@@ -329,7 +462,7 @@ static bool remote_native_cas(const struct zcl_dev_proof_remote_assignment *a,
     uint8_t cas[32];
     if (!zcl_dev_source_cas_capture(root, source) || !source->cas_present ||
         !zcl_hex_decode_lower(source->cas_root_sha3, cas, 32) ||
-        memcmp(cas, a->expected.source_cas_root, 32) != 0)
+        !remote_bytes_equal(cas, a->expected.source_cas_root, 32))
         return remote_refuse(why, size, "remote_native_source_cas_mismatch");
     return true;
 }
@@ -342,8 +475,8 @@ static bool remote_source(const struct zcl_dev_proof_remote_assignment *a,
         !zcl_dev_source_identity_capture(root, source, why, size)) return false;
     memset(&native, 0, sizeof(native));
     if (!remote_native_cas(a, root, &native, why, size)) return false;
-    if (!source->cas_present || strcmp(source->source_id, a->source_id) != 0 ||
-        strcmp(native.cas_root_sha3, source->cas_root_sha3) != 0)
+    if (!source->cas_present || !remote_hex_equal(source->source_id, a->source_id, 32) ||
+        !remote_hex_equal(native.cas_root_sha3, source->cas_root_sha3, 32))
         return remote_refuse(why, size, "remote_placed_source_identity_mismatch");
     return true;
 }
@@ -372,14 +505,14 @@ static bool remote_prepare_finish(const struct zcl_dev_proof_remote_assignment *
 {
     struct zcl_dev_proof_remote_placement recheck = {0};
     if (!remote_workspace(a, owner, ctx, &recheck, why, size) ||
-        strcmp(recheck.previous_head, out->previous_head) != 0 ||
+        !remote_oid_equal(recheck.previous_head, out->previous_head) ||
         strcmp(recheck.common_git_dir, out->common_git_dir) != 0)
         return remote_refuse(why, size, "remote_destination_changed_before_import");
     if (!remote_import_checkout(a, bundle, out, why, size) ||
         !remote_clean(out->canonical_root, why, size) ||
         !remote_source(a, out->canonical_root, &out->source, why, size)) return false;
     if (!remote_workspace(a, owner, ctx, &recheck, why, size) ||
-        strcmp(recheck.previous_head, a->expected.local_commit) != 0 ||
+        !remote_oid_equal(recheck.previous_head, a->expected.local_commit) ||
         strcmp(recheck.common_git_dir, out->common_git_dir) != 0)
         return remote_refuse(why, size, "remote_destination_changed_after_placement");
     memcpy(out->local_commit, a->expected.local_commit, strlen(a->expected.local_commit) + 1u);
@@ -428,14 +561,14 @@ static bool remote_execution_recheck(
 {
     if (strcmp(current->canonical_root, observed->canonical_root) != 0 ||
         strcmp(current->common_git_dir, observed->common_git_dir) != 0 ||
-        strcmp(current->previous_head, a->expected.local_commit) != 0 ||
-        strcmp(observed->local_commit, a->expected.local_commit) != 0 ||
-        strcmp(observed->remote_base, a->expected.remote_base) != 0 ||
-        strcmp(observed->git_tree, a->git_tree) != 0)
+        !remote_oid_equal(current->previous_head, a->expected.local_commit) ||
+        !remote_oid_equal(observed->local_commit, a->expected.local_commit) ||
+        !remote_oid_equal(observed->remote_base, a->expected.remote_base) ||
+        !remote_oid_equal(observed->git_tree, a->git_tree))
         return remote_refuse(why, size, "remote_placement_assignment_mismatch");
     if (!remote_pair_tree(a, current->canonical_root, current->git_tree, why, size) ||
         !remote_source(a, current->canonical_root, &current->source, why, size)) return false;
-    if (strcmp(current->source.mutation_id, observed->source.mutation_id) != 0)
+    if (!remote_hex_equal(current->source.mutation_id, observed->source.mutation_id, 32))
         return remote_refuse(why, size, "remote_local_mutation_changed");
     return true;
 }
@@ -542,7 +675,7 @@ static bool remote_local_identity(
         {receipt->build_graph_root, "build_graph_root"},
     };
     for (size_t i = 0; i < 4u; i++) {
-        if (memcmp(fields[i].root, roots[i], 32) == 0) continue;
+        if (remote_bytes_equal(fields[i].root, roots[i], 32)) continue;
         if (why && size) (void)snprintf(why, size,
             "remote_toolchain_mismatch:%s", fields[i].name);
         return false;
@@ -560,11 +693,15 @@ bool zcl_dev_proof_remote_verify(
     if (!wire || !out || !capture || !remote_expectation_valid(expected))
         return remote_refuse(why, why_len, "remote_arguments_invalid");
     struct zcl_dev_acceptance_receipt_v1 receipt;
-    if (!zcl_dev_proof_receipt_parse(wire, wire_len, &receipt))
+    if (wire_len != ZCL_DEV_PROOF_WIRE_BYTES ||
+        !zcl_dev_proof_receipt_parse(wire, wire_len, &receipt))
         return remote_refuse(why, why_len, "remote_receipt_parse_failed");
     if (!zcl_dev_proof_receipt_admit(&receipt, expected->local_commit,
-            expected->remote_base, capture, capture_ctx, why, why_len) ||
-        !remote_local_identity(&receipt, capture, capture_ctx, why, why_len) ||
+            expected->remote_base, capture, capture_ctx, why, why_len))
+        return false;
+    if (!remote_receipt_pair_match(&receipt, expected))
+        return remote_refuse(why, why_len, "receipt_commit_or_base_mismatch");
+    if (!remote_local_identity(&receipt, capture, capture_ctx, why, why_len) ||
         !remote_bindings_match(&receipt, expected, why, why_len))
         return false;
     *out = receipt;

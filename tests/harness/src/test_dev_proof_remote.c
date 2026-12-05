@@ -1,8 +1,11 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Purpose: verify returned foreign proof receipts against independent pins.
  * Synthetic proof claims are signed by real isolated native signer keys.
- * This proves receipt verification/refusal, not placement, ancestry, proof
- * execution, operator authority, or permission to dispatch a queued task. */
+ * Path cases stop before import and prove no proof execution or placement. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#endif
 #include "test/test_core.h"
 #include "base/hex.h"
 #include "dev_proof_remote.h"
@@ -16,10 +19,14 @@
 #include <sys/stat.h>
 
 #if !defined(_WIN32)
+#include "test/dev_proof_remote_fixture.h"
+#include <dirent.h>
+#include <unistd.h>
+
+extern char **environ;
 
 #define DPR_LOCAL "1111111111111111111111111111111111111111"
 #define DPR_BASE "2222222222222222222222222222222222222222"
-#define DPR_OTHER "3333333333333333333333333333333333333333"
 
 struct dpr_fixture {
     char root[4096], requester[4096], workers[3][4096];
@@ -239,11 +246,11 @@ static int dpr_pairs_and_signers(struct dpr_fixture *f)
     int failures = 0;
     for (unsigned which = 0; which < 2u; which++) {
         struct zcl_dev_acceptance_receipt_v1 r = dpr_claim(f);
-        if (which == 0) (void)zcl_dev_proof_oid_decode(DPR_OTHER, r.local_commit, &r.local_commit_len);
-        else (void)zcl_dev_proof_oid_decode(DPR_OTHER, r.remote_base, &r.remote_base_len);
+        if (which == 0) r.local_commit[0] ^= 1u;
+        else r.remote_base[19] ^= 0x80u;
         uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
         bool made = dpr_signed(f, &r, 0, wire);
-        DPR_CHECK("correctly signed wrong candidate/base refused",
+        DPR_CHECK("single-bit signed candidate/base tamper refused",
             made && dpr_refused(f, wire, sizeof(wire), &f->expected, "receipt_commit_or_base_mismatch"));
     }
     struct zcl_dev_acceptance_receipt_v1 r = dpr_claim(f);
@@ -258,6 +265,12 @@ static int dpr_pairs_and_signers(struct dpr_fixture *f)
     made = dpr_signed(f, &r, 2, wire);
     DPR_CHECK("untrusted signer refused by real native allowlist",
         made && dpr_refused(f, wire, sizeof(wire), &f->expected, "signer_unknown"));
+    r = dpr_claim(f);
+    made = dpr_signed(f, &r, 0, wire);
+    struct zcl_dev_proof_remote_expectation expected = f->expected;
+    expected.signer_pubkey[31] ^= 1u;
+    DPR_CHECK("single-bit pinned signer hash tamper refused",
+        made && dpr_refused(f, wire, sizeof(wire), &expected, "remote_signer_mismatch"));
     return failures;
 }
 
@@ -325,32 +338,54 @@ static int dpr_local_signer(struct dpr_fixture *f)
     return failures;
 }
 
-static int dpr_incomplete_and_frames(struct dpr_fixture *f)
+static int dpr_incomplete(struct dpr_fixture *f)
 {
     int failures = 0;
     struct zcl_dev_acceptance_receipt_v1 r = dpr_claim(f);
-    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES + 1u];
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
     r.complete = 0;
     bool made = dpr_signed(f, &r, 0, wire);
     DPR_CHECK("signed incomplete proof refused", made && dpr_refused(f, wire,
-        ZCL_DEV_PROOF_WIRE_BYTES, &f->expected, "receipt_policy_incomplete"));
+        sizeof(wire), &f->expected, "receipt_policy_incomplete"));
     r = dpr_claim(f);
     r.dimensions[ZCL_DEV_PROOF_TEST].selected = 2;
     made = dpr_signed(f, &r, 0, wire);
     DPR_CHECK("signed partially executed proof refused", made && dpr_refused(f, wire,
-        ZCL_DEV_PROOF_WIRE_BYTES, &f->expected, "receipt_dimension_incomplete"));
+        sizeof(wire), &f->expected, "receipt_dimension_incomplete"));
     r = dpr_claim(f);
     r.policy_version--;
     made = dpr_signed(f, &r, 0, wire);
     DPR_CHECK("signed stale policy refused", made && dpr_refused(f, wire,
-        ZCL_DEV_PROOF_WIRE_BYTES, &f->expected, "receipt_schema_old"));
-    r = dpr_claim(f);
-    made = dpr_signed(f, &r, 0, wire);
+        sizeof(wire), &f->expected, "receipt_schema_old"));
+    return failures;
+}
+
+static int dpr_frames(struct dpr_fixture *f)
+{
+    int failures = 0;
+    struct zcl_dev_acceptance_receipt_v1 r = dpr_claim(f);
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES + 1u];
+    bool made = dpr_signed(f, &r, 0, wire);
     const size_t lengths[] = {0, 1, ZCL_DEV_PROOF_WIRE_BYTES - 1u, sizeof(wire)};
     wire[ZCL_DEV_PROOF_WIRE_BYTES] = 0;
     for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
         DPR_CHECK("truncated or extended physical receipt refused", made && dpr_refused(
             f, wire, lengths[i], &f->expected, "remote_receipt_parse_failed"));
+    uint8_t legacy[ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES];
+    memcpy(legacy, wire, sizeof(legacy));
+    memset(legacy + ZCL_DEV_PROOF_WIRE_VERSION_OFFSET, 0, 4);
+    legacy[ZCL_DEV_PROOF_WIRE_VERSION_OFFSET] = 1;
+    DPR_CHECK("valid unsigned remote frame refused at the signed-size boundary",
+        made && dpr_refused(f, legacy, sizeof(legacy), &f->expected,
+            "remote_receipt_parse_failed"));
+    wire[14] ^= 1u;
+    DPR_CHECK("malformed reserved receipt bits refused", made && dpr_refused(
+        f, wire, ZCL_DEV_PROOF_WIRE_BYTES, &f->expected, "remote_receipt_parse_failed"));
+    wire[14] ^= 1u;
+    wire[ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES - 1u] ^= 1u;
+    DPR_CHECK("single-bit sealed digest tamper refused", made && dpr_refused(f, wire,
+        ZCL_DEV_PROOF_WIRE_BYTES, &f->expected, "signature_invalid"));
+    wire[ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES - 1u] ^= 1u;
     wire[ZCL_DEV_PROOF_WIRE_BYTES - 1u] ^= 1u;
     DPR_CHECK("corrupted signature refused", made && dpr_refused(f, wire,
         ZCL_DEV_PROOF_WIRE_BYTES, &f->expected, "signature_invalid"));
@@ -399,12 +434,221 @@ static int dpr_cases(void)
         failures += dpr_pairs_and_signers(f);
         failures += dpr_toolchains(f, &f->expected, f->workers[0]);
         failures += dpr_local_signer(f);
-        failures += dpr_incomplete_and_frames(f);
+        failures += dpr_incomplete(f);
+        failures += dpr_frames(f);
         failures += dpr_missing_pins(f);
     }
     DPR_CHECK("restore environment and retire only isolated test state", dpr_cleanup(f));
     free(f);
     return failures;
+}
+
+static bool dpr_path_redirected(const char *entry)
+{
+    static const char *const prefixes[] = {
+        "GIT_", "LD_", "DYLD_", "BASH_ENV=", "ENV=", "ZCL_BIN_DIR=",
+        "ZCL_SOURCE_IDENTITY_", "ZCL_SOVEREIGN_SOURCE_ROOT=",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
+        if (strncmp(entry, prefixes[i], strlen(prefixes[i])) == 0) return true;
+    return false;
+}
+
+static bool dpr_path_environment(const char *home)
+{
+    for (size_t i = 0; environ[i];) {
+        const char *entry = environ[i];
+        if (!dpr_path_redirected(entry)) {
+            i++;
+            continue;
+        }
+        char name[256];
+        const char *eq = strchr(entry, '=');
+        if (!eq || (size_t)(eq - entry) >= sizeof(name)) return false;
+        memcpy(name, entry, (size_t)(eq - entry));
+        name[eq - entry] = '\0';
+        if (unsetenv(name) != 0) return false;
+    }
+    return setenv("PATH", "/usr/bin:/bin", 1) == 0 &&
+        setenv("HOME", home, 1) == 0 && setenv("XDG_CONFIG_HOME", home, 1) == 0 &&
+        setenv("XDG_STATE_HOME", home, 1) == 0 && setenv("XDG_CACHE_HOME", home, 1) == 0;
+}
+
+static bool dpr_path_assignment(struct rpp_fixture *f)
+{
+    struct zcl_dev_proof_remote_assignment *a = &f->assignment;
+    a->repository = f->receiver;
+    a->destination = f->receiver;
+    a->bundle = f->bundle;
+    a->offer = f->offer;
+    a->expected.local_commit = f->tip;
+    a->expected.remote_base = f->base;
+    memset(a->expected.signer_pubkey, 0x11, 32);
+    memset(a->expected.source_root, 0x22, 32);
+    memset(a->expected.source_cas_root, 0x33, 32);
+    memset(a->expected.changed_set_root, 0x44, 32);
+    memset(a->expected.impact_policy_root, 0x55, 32);
+    memset(a->source_id, '0', sizeof(a->source_id) - 1u);
+    a->source_id[sizeof(a->source_id) - 1u] = '\0';
+    return zcl_dlr_file_sha256(f->bundle, a->bundle_sha256);
+}
+
+static bool dpr_path_setup(struct rpp_fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    test_make_tmpdir(f->root, sizeof(f->root), "dev_proof_remote", "paths");
+    bool paths = rpp_path(f->receiver, sizeof(f->receiver), f->root, "repository") &&
+        rpp_path(f->bundle, sizeof(f->bundle), f->root, "source.bundle") &&
+        rpp_path(f->offer, sizeof(f->offer), f->root, "source.offer.json");
+    if (!paths || mkdir(f->receiver, 0700) != 0) return false;
+    if (!RPP_GIT(f->receiver, NULL, 0, "init", "--quiet", "-b", "main") ||
+        !rpp_text(f->receiver, ".gitignore", "/.cache/\n") ||
+        !rpp_text(f->receiver, "tracked.txt", "remote path fixture\n") ||
+        !RPP_GIT(f->receiver, NULL, 0, "add", ".") ||
+        !RPP_GIT(f->receiver, NULL, 0, "commit", "--quiet", "-m", "base") ||
+        !RPP_GIT(f->receiver, f->base, sizeof(f->base), "rev-parse", "HEAD") ||
+        !RPP_GIT(f->receiver, f->assignment.git_tree, sizeof(f->assignment.git_tree),
+            "rev-parse", "HEAD^{tree}") ||
+        !rpp_text(f->root, "source.bundle", "never imported path fixture\n") ||
+        !rpp_text(f->root, "source.offer.json", "{}\n")) return false;
+    memcpy(f->tip, f->base, sizeof(f->tip));
+    return dpr_path_assignment(f);
+}
+
+static bool dpr_evidence_files(const char *path, unsigned expected)
+{
+    DIR *dir = opendir(path);
+    if (!dir) return false;
+    bool ok = true;
+    unsigned count = 0;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) ok = false;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        char child[1200];
+        struct stat st;
+        if (!rpp_path(child, sizeof(child), path, name) || lstat(child, &st) != 0 ||
+            !S_ISREG(st.st_mode)) ok = false;
+        else count++;
+    }
+    return closedir(dir) == 0 && ok && count == expected;
+}
+
+static bool dpr_path_guard_available(const struct rpp_fixture *f)
+{
+    int guard = -1;
+    char why[256] = {0};
+    int acquired = zcl_dev_proof_execution_acquire(f->receiver, &guard, why, sizeof(why));
+    zcl_dev_proof_execution_release(guard);
+    return acquired == 1;
+}
+
+static bool dpr_path_refusal(struct rpp_fixture *f,
+    const struct zcl_dev_proof_remote_assignment *assignment,
+    const char *reason, unsigned evidence_files)
+{
+    struct zcl_dev_proof_remote_placement observed = {0};
+    char why[256] = {0};
+    bool accepted = zcl_dev_proof_remote_prepare(assignment, rpp_owner, f->receiver,
+        &observed, why, sizeof(why));
+    bool ok = !accepted && !strcmp(why, reason) && !observed.objects_imported &&
+        !observed.placed && dpr_evidence_files(observed.evidence_dir, evidence_files);
+    if (!ok) printf("    path refusal: accepted=%d why=%s expected=%s evidence=%s\n",
+        accepted, why, reason, observed.evidence_dir);
+    bool released = dpr_path_guard_available(f);
+    bool retired = observed.evidence_dir[0] && test_rm_rf_recursive(observed.evidence_dir) == 0;
+    return ok && released && retired;
+}
+
+static bool dpr_path_bad_input(struct rpp_fixture *f, const char *leaf,
+    bool offer, unsigned kind)
+{
+    char path[1024];
+    if (!rpp_path(path, sizeof(path), f->root, leaf)) return false;
+    const char *target = offer ? f->offer : f->bundle;
+    if (kind == 1u && symlink(target, path) != 0) return false;
+    if (kind == 2u && mkdir(path, 0700) != 0) return false;
+    struct zcl_dev_proof_remote_assignment changed = f->assignment;
+    if (offer) changed.offer = path;
+    else changed.bundle = path;
+    bool ok = dpr_path_refusal(f, &changed, "remote_transport_path_unsafe",
+        offer ? 0u : 1u);
+    if (kind == 1u && unlink(path) != 0) ok = false;
+    return ok;
+}
+
+static bool dpr_hex_bit_flip(char *hex)
+{
+    if (!hex || !hex[0]) return false;
+    for (unsigned char bit = 1; bit <= 8u; bit = (unsigned char)(bit << 1u)) {
+        unsigned char c = (unsigned char)hex[0] ^ bit;
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            hex[0] = (char)c;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int dpr_path_refusals(struct rpp_fixture *f)
+{
+    int failures = 0;
+    DPR_CHECK("symlinked bundle refused with exact evidence and clean guard",
+        dpr_path_bad_input(f, "bundle-link", false, 1));
+    DPR_CHECK("symlinked offer refused with empty evidence and clean guard",
+        dpr_path_bad_input(f, "offer-link", true, 1));
+    DPR_CHECK("missing bundle path refused with clean teardown",
+        dpr_path_bad_input(f, "missing.bundle", false, 0));
+    DPR_CHECK("non-regular bundle path refused with clean teardown",
+        dpr_path_bad_input(f, "bundle-directory", false, 2));
+    struct zcl_dev_proof_remote_assignment changed = f->assignment;
+    bool flipped = dpr_hex_bit_flip(changed.bundle_sha256);
+    DPR_CHECK("single-bit transferred bundle digest tamper refused",
+        flipped && dpr_path_refusal(f, &changed, "remote_transport_bytes_mismatch", 2));
+    return failures;
+}
+
+static int dpr_path_child(void)
+{
+    int failures = 0;
+    char home[512];
+    test_make_tmpdir(home, sizeof(home), "dev_proof_remote", "path-home");
+    struct rpp_fixture fixture = {0};
+    bool ready = dpr_path_environment(home) && dpr_path_setup(&fixture);
+    DPR_CHECK("isolated remote path fixture", ready);
+    if (ready) failures += dpr_path_refusals(&fixture);
+    bool cleaned = test_rm_rf_recursive(fixture.root) == 0 &&
+        test_rm_rf_recursive(home) == 0;
+    DPR_CHECK("remote path fixture teardown", cleaned);
+    return failures;
+}
+
+static int dpr_path_cases(void)
+{
+    const char *admitted = getenv("DEVBUILD_ACTIVE");
+    if (!admitted || strcmp(admitted, "z23") != 0) {
+        printf("dev_proof_remote: path refusal cases require admitted registered runner\n");
+        return 1;
+    }
+    fflush(NULL);
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (child == 0) {
+        int rc = dpr_path_child();
+        fflush(NULL);
+        _exit(rc);
+    }
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    bool ok = waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    printf("dev_proof_remote: path and artifact transfer controls %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }
 
 #endif
@@ -418,6 +662,6 @@ int test_dev_proof_remote(void)
            "POSIX XDG_STATE_HOME isolation\n");
     return 0;
 #else
-    return dpr_cases();
+    return dpr_cases() + dpr_path_cases();
 #endif
 }
