@@ -21,6 +21,7 @@
 #include "test/test_core.h"
 
 #include "command/native_command.h"
+#include "command/native_fleet.h"
 #include "chain/chainparams.h"
 #include "dev/fleet_roles.h"
 #include "config/boot_fleet_roster.h"
@@ -1850,11 +1851,275 @@ static bool fd_next_resolves(const char *next)
     return zcl_command_registry_find(zcl_command_catalog(), path, NULL) != NULL;
 }
 
+static bool fd_ascii_line(const char *s)
+{
+    size_t i;
+    if (!s || s[0] == '\0')
+        return false;
+    for (i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c > 0x7e)
+            return false;
+    }
+    return true;
+}
+
+static bool fd_same_json(const struct json_value *a, const struct json_value *b)
+{
+    if (!a || !b || a->type != b->type)
+        return false;
+    if (a->type == JSON_NULL)
+        return true;
+    if (a->type == JSON_BOOL)
+        return json_get_bool(a) == json_get_bool(b);
+    if (a->type == JSON_INT)
+        return json_get_int(a) == json_get_int(b);
+    if (a->type == JSON_STR)
+        return strcmp(json_get_str(a), json_get_str(b)) == 0;
+    return false;
+}
+
+/* The ASCII line fleet.doctor must print for a successful vitals read.
+ * Written here, not taken from the doctor, so a fixed failure sentence
+ * cannot satisfy a live GPU reading. */
+static void fd_pcn_expect_detail(const struct json_value *v, char *out,
+                                 size_t cap)
+{
+    bool on = json_get_bool(json_get(v, "gpu_available"));
+    int64_t n = json_get_int(json_get(v, "gpu_count"));
+    const struct json_value *vram = json_get(v, "gpu_vram_mb");
+    const char *vendor = json_get_str(json_get(v, "gpu_vendor"));
+    if (!on || n == 0) {
+        (void)snprintf(out, cap, "gpu=none; route_policy_default=onion_only");
+        return;
+    }
+    if (!vram || vram->type != JSON_INT || json_get_int(vram) <= 0)
+        (void)snprintf(out, cap,
+                       "gpu=%s (%lldx, vram unknown); "
+                       "route_policy_default=onion_only",
+                       vendor, (long long)n);
+    else
+        (void)snprintf(out, cap,
+                       "gpu=%s (%lldx, %lld MiB); route_policy_default=onion_only",
+                       vendor, (long long)n, (long long)json_get_int(vram));
+}
+
+static bool fd_vitals_read(struct zcl_command_reply *reply)
+{
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "fleet.vitals.read", NULL);
+    struct zcl_command_request request = {0};
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    request.spec = spec;
+    request.input = &input;
+    if (spec && spec->handler)
+        spec->handler(&request, reply);
+    json_free(&input);
+    return spec && spec->handler &&
+           reply->status == ZCL_COMMAND_STATUS_PASSED;
+}
+
+static bool fd_pcn_row_live(const struct json_value *row, const char *detail)
+{
+    const struct json_value *info;
+    if (!row || !detail)
+        return false;
+    info = json_get(row, "informational");
+    if (!info || info->type != JSON_BOOL || !json_get_bool(info))
+        return false;
+    if (strcmp(fd_cstr(row, "state"), "ok") != 0)
+        return false;
+    if (strcmp(fd_cstr(row, "next"), "z23 fleet vitals read") != 0)
+        return false;
+    return strcmp(fd_cstr(row, "detail"), detail) == 0 && fd_ascii_line(detail);
+}
+
+static bool fd_pcn_fields_match(const struct json_value *vitals,
+                                const struct json_value *obj)
+{
+    const struct json_value *policy;
+    if (!vitals || !obj || obj->type != JSON_OBJ)
+        return false;
+    if (!fd_same_json(json_get(vitals, "gpu_available"),
+                      json_get(obj, "gpu_available")))
+        return false;
+    if (!fd_same_json(json_get(vitals, "gpu_count"), json_get(obj, "gpu_count")))
+        return false;
+    if (!fd_same_json(json_get(vitals, "gpu_vendor"), json_get(obj, "gpu_vendor")))
+        return false;
+    if (!fd_same_json(json_get(vitals, "gpu_vram_mb"), json_get(obj, "gpu_vram_mb")))
+        return false;
+    policy = json_get(obj, "route_policy_default");
+    return policy && policy->type == JSON_STR &&
+           strcmp(json_get_str(policy), "onion_only") == 0;
+}
+
+static bool fd_pcn_compute_holds(const struct zcl_command_reply *reply)
+{
+    struct zcl_command_reply vitals;
+    char expect[192];
+    bool ok = false;
+    if (!reply)
+        return false;
+    zcl_command_reply_init(&vitals, "zcl.fleet_vitals_read.v1");
+    if (fd_vitals_read(&vitals)) {
+        fd_pcn_expect_detail(&vitals.data, expect, sizeof(expect));
+        ok = fd_pcn_row_live(fd_check_row(reply, "pcn_compute"), expect) &&
+             fd_pcn_fields_match(&vitals.data,
+                                 json_get(&reply->data, "pcn_compute"));
+    }
+    zcl_command_reply_free(&vitals);
+    return ok;
+}
+
+static void fd_pcn_null_key(struct json_value *obj, const char *key)
+{
+    struct json_value null;
+    json_init(&null);
+    json_set_null(&null);
+    (void)json_push_kv(obj, key, &null);
+    json_free(&null);
+}
+
+static void fd_pcn_synth(struct json_value *obj, bool available, int64_t count,
+                         const char *vendor, bool vram_null, int64_t vram)
+{
+    json_init(obj);
+    json_set_object(obj);
+    (void)json_push_kv_bool(obj, "gpu_available", available);
+    (void)json_push_kv_int(obj, "gpu_count", count);
+    (void)json_push_kv_str(obj, "gpu_vendor", vendor);
+    if (vram_null)
+        fd_pcn_null_key(obj, "gpu_vram_mb");
+    else
+        (void)json_push_kv_int(obj, "gpu_vram_mb", vram);
+}
+
+static bool fd_bool_is(const struct json_value *obj, const char *key, bool want)
+{
+    const struct json_value *v = json_get(obj, key);
+    return v && v->type == JSON_BOOL && json_get_bool(v) == want;
+}
+
+static bool fd_int_is(const struct json_value *obj, const char *key, int64_t want)
+{
+    const struct json_value *v = json_get(obj, key);
+    return v && v->type == JSON_INT && json_get_int(v) == want;
+}
+
+static bool fd_pcn_obj_is(const struct json_value *obj, bool available,
+                          int64_t count, const char *vendor, bool vram_null,
+                          int64_t vram)
+{
+    const struct json_value *got;
+    if (!obj || obj->type != JSON_OBJ)
+        return false;
+    if (!fd_bool_is(obj, "gpu_available", available))
+        return false;
+    if (!fd_int_is(obj, "gpu_count", count))
+        return false;
+    if (strcmp(json_get_str(json_get(obj, "gpu_vendor")), vendor) != 0)
+        return false;
+    if (strcmp(json_get_str(json_get(obj, "route_policy_default")),
+               "onion_only") != 0)
+        return false;
+    got = json_get(obj, "gpu_vram_mb");
+    if (!got)
+        return false;
+    if (vram_null)
+        return got->type == JSON_NULL;
+    return got->type == JSON_INT && json_get_int(got) == vram;
+}
+
+struct fd_pcn_fix {
+    bool passed;
+    bool available;
+    int64_t count;
+    const char *vendor;
+    bool vram_null;
+    int64_t vram;
+    bool out_available;
+    int64_t out_count;
+    const char *out_vendor;
+    bool out_null;
+    int64_t out_vram;
+    const char *detail;
+};
+
+static bool fd_pcn_project(const struct fd_pcn_fix *fix, char *detail,
+                           size_t cap, bool *shape)
+{
+    struct json_value data;
+    struct json_value obj;
+    bool read_ok;
+    fd_pcn_synth(&data, fix->available, fix->count, fix->vendor, fix->vram_null,
+                 fix->vram);
+    read_ok = zcl_fleet_doctor_test_pcn(fix->passed, &data, detail, cap, &obj);
+    *shape = fd_pcn_obj_is(&obj, fix->out_available, fix->out_count,
+                           fix->out_vendor, fix->out_null, fix->out_vram);
+    json_free(&data);
+    json_free(&obj);
+    return read_ok;
+}
+
+static int test_fd_pcn_format(void)
+{
+    int failures = 0;
+    TEST("fleet doctor: pcn_compute names a failed read, no GPU, and unknown "
+         "VRAM without inventing a number") {
+        char got[160];
+        bool shape = false;
+        bool read_ok;
+        static const struct fd_pcn_fix failed = {
+            false, true, 4, "nvidia", false, 8192,
+            false, 0, "none", true, 0,
+            "gpu=unknown; route_policy_default=onion_only" };
+        static const struct fd_pcn_fix none = {
+            true, false, 0, "none", true, 0,
+            false, 0, "none", true, 0,
+            "gpu=none; route_policy_default=onion_only" };
+        static const struct fd_pcn_fix count0 = {
+            true, true, 0, "nvidia", false, 8192,
+            true, 0, "nvidia", false, 8192,
+            "gpu=none; route_policy_default=onion_only" };
+        static const struct fd_pcn_fix null_vram = {
+            true, true, 1, "nvidia", true, 0,
+            true, 1, "nvidia", true, 0,
+            "gpu=nvidia (1x, vram unknown); route_policy_default=onion_only" };
+        static const struct fd_pcn_fix zero_vram = {
+            true, true, 2, "amd", false, 0,
+            true, 2, "amd", false, 0,
+            "gpu=amd (2x, vram unknown); route_policy_default=onion_only" };
+        static const struct fd_pcn_fix neg_vram = {
+            true, true, 1, "intel", false, -1,
+            true, 1, "intel", false, -1,
+            "gpu=intel (1x, vram unknown); route_policy_default=onion_only" };
+        static const struct fd_pcn_fix mib = {
+            true, true, 2, "amd", false, 16384,
+            true, 2, "amd", false, 16384,
+            "gpu=amd (2x, 16384 MiB); route_policy_default=onion_only" };
+        static const struct fd_pcn_fix *const cases[] = {
+            &failed, &none, &count0, &null_vram, &zero_vram, &neg_vram, &mib };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            read_ok = fd_pcn_project(cases[i], got, sizeof(got), &shape);
+            ASSERT(read_ok == cases[i]->passed);
+            ASSERT(shape);
+            ASSERT_STR_EQ(got, cases[i]->detail);
+            ASSERT(fd_ascii_line(got));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_fd_empty_datadir(void)
 {
     int failures = 0;
     static const char *const order[] = { "node", "identity", "membership",
-        "roster_gate", "delegation", "transport", "pairing", "mail", "wiki" };
+        "roster_gate", "delegation", "transport", "pairing", "mail", "wiki",
+        "pcn_compute" };
     TEST("fleet doctor: an empty datadir and no node is blocked at the node "
          "and names an existing command for every gap") {
         char dir[PATH_MAX];
@@ -1869,8 +2134,8 @@ static int test_fd_empty_datadir(void)
         ASSERT_STR_EQ(fd_cstr(&reply.data, "state"), "blocked");
         ASSERT_STR_EQ(fd_cstr(&reply.data, "next"), "z23 core status");
         checks = json_get(&reply.data, "checks");
-        ASSERT(checks && checks->num_children == 9);
-        for (size_t i = 0; i < 9; i++)
+        ASSERT(checks && checks->num_children == 10);
+        for (size_t i = 0; i < 10; i++)
             ASSERT_STR_EQ(fd_cstr(&checks->children[i], "name"), order[i]);
         ASSERT_STR_EQ(fd_cstr(fd_check_row(&reply, "node"), "state"),
                       "blocked");
@@ -1892,8 +2157,9 @@ static int test_fd_empty_datadir(void)
                       "z23-dev dev agent mail");
         ASSERT_STR_EQ(fd_cstr(fd_check_row(&reply, "wiki"), "state"),
                       "blocked");
+        ASSERT(fd_pcn_compute_holds(&reply));
         /* Every named command is a real catalog path (mail is z23-dev). */
-        for (size_t i = 0; i < 9; i++) {
+        for (size_t i = 0; i < 10; i++) {
             const char *next = fd_cstr(&checks->children[i], "next");
             ASSERT(next[0] == '\0' || i == 7 || fd_next_resolves(next));
         }
@@ -1980,6 +2246,7 @@ static int test_fd_transport_and_warning(void)
         ASSERT_STR_EQ(fd_cstr(&reply.data, "next"), "");
         ASSERT(json_get_bool(json_get(fd_check_row(&reply, "mail"),
                                       "informational")));
+        ASSERT(fd_pcn_compute_holds(&reply));
         zcl_command_reply_free(&reply);
 
         g_fd_carriage = "{\"ok\":true,\"carriage\":{\"totals\":{},\"wake\":{\"no_target\":3},"
@@ -5522,6 +5789,7 @@ int test_fleet_enrol(void)
     failures += test_fe_roles_machine();
     failures += test_fe_machines_page();
     failures += test_fe_render();
+    failures += test_fd_pcn_format();
     failures += test_fd_empty_datadir();
     failures += test_fd_transport_and_warning();
     failures += test_fd_expired_delegation();

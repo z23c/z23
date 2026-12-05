@@ -16,12 +16,18 @@
  *   checks[] {name, state, detail, next, warning?, informational?}, connected_peers,
  *   hybrid_peers, machines_total, machines_truncated, machines[] (names),
  *   pairings_total, pairings[] {peer_master_fingerprint, state, expires_at},
- *   wiki_pages, noise_fingerprint_sha3.
+ *   wiki_pages, noise_fingerprint_sha3,
+ *   pcn_compute {gpu_available, gpu_count, gpu_vendor, gpu_vram_mb,
+ *   route_policy_default}.
  *
  * state is ok | missing | blocked | unknown. A check that needs the running
  * node is "blocked" while no node answers, never guessed. The mail,
  * roster_gate and board_carriage rows (the board pull lane's totals and why
- * each paired peer was last not pulled, from `fleet board status`) only inform: neither moves the top-level state or next. */
+ * each paired peer was last not pulled, from `fleet board status`) only
+ * inform, as does pcn_compute (local GPU readiness composed from
+ * fleet.vitals.read, with route_policy_default onion_only; that row's own
+ * next is the leaf `z23 fleet vitals read`). None of them moves the
+ * top-level state or next. */
 
 #include "command/native_command.h"
 #include "command/native_fleet.h"
@@ -53,6 +59,8 @@
 #define FD_NEXT_ROSTER "z23 ops mesh roster"
 #define FD_NEXT_MAIL "z23-dev dev agent mail"
 #define FD_NEXT_WIKI "z23 fleet wiki write"
+#define FD_NEXT_COMPUTE "z23 fleet vitals read"
+#define FD_ROUTE_DEFAULT "onion_only"
 
 struct fd_sub {
     struct json_value args;
@@ -79,6 +87,7 @@ struct fd_ctx {
     bool gate_enforcing;
     struct fd_sub machines;
     struct fd_sub pairs;
+    struct fd_sub compute;
     int64_t wiki_pages;
     bool wiki_ok;
     bool carriage_ok;
@@ -319,10 +328,11 @@ static void fd_check(struct fd_ctx *ctx, struct json_value *checks,
                      const char *name, const char *state, const char *detail,
                      const char *next, const char *warning)
 {
-    /* Mail is a developer tool and the roster gate only ever warns: shown,
-     * never rolled into state or next. */
+    /* Mail, the roster gate, board carriage and local PCN compute are shown
+     * and never rolled into state or next. */
     bool info = strcmp(name, "mail") == 0 || strcmp(name, "roster_gate") == 0 ||
-                strcmp(name, "board_carriage") == 0;
+                strcmp(name, "board_carriage") == 0 ||
+                strcmp(name, "pcn_compute") == 0;
     struct json_value row;
     json_init(&row);
     json_set_object(&row);
@@ -690,6 +700,149 @@ static void fd_push_pairings(const struct fd_ctx *ctx, struct json_value *out)
     json_free(&list);
 }
 
+/* GPU facts copied from a fleet.vitals.read reply. vram_int is false when
+ * that leaf sent JSON null (it has no positive VRAM byte count). */
+struct fd_pcn {
+    bool ok;
+    bool available;
+    bool vram_int;
+    int64_t count;
+    int64_t vram;
+    char vendor[16];
+};
+
+static void fd_pcn_vendor(char *out, size_t cap, const char *raw)
+{
+    size_t i = 0;
+    if (!raw || raw[0] == '\0') {
+        (void)snprintf(out, cap, "none");
+        return;
+    }
+    while (raw[i] != '\0' && i + 1 < cap) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c <= 32 || c > 126) {
+            (void)snprintf(out, cap, "other");
+            return;
+        }
+        out[i] = (char)c;
+        i++;
+    }
+    if (raw[i] != '\0') {
+        (void)snprintf(out, cap, "other");
+        return;
+    }
+    out[i] = '\0';
+}
+
+static void fd_pcn_load(const struct fd_sub *s, struct fd_pcn *out)
+{
+    const struct json_value *data;
+    const struct json_value *vram;
+    memset(out, 0, sizeof(*out));
+    (void)snprintf(out->vendor, sizeof(out->vendor), "none");
+    if (!fd_sub_ok(s))
+        return;
+    out->ok = true;
+    data = &s->reply.data;
+    out->available = fd_bool(data, "gpu_available");
+    out->count = fd_int(data, "gpu_count", 0);
+    if (out->count < 0)
+        out->count = 0;
+    fd_pcn_vendor(out->vendor, sizeof(out->vendor), fd_str(data, "gpu_vendor"));
+    vram = json_get(data, "gpu_vram_mb");
+    if (vram && vram->type == JSON_INT) {
+        out->vram_int = true;
+        out->vram = json_get_int(vram);
+    }
+}
+
+static void fd_pcn_detail(const struct fd_pcn *p, char *out, size_t cap)
+{
+    if (!p->ok) {
+        (void)snprintf(out, cap, "gpu=unknown; route_policy_default=%s",
+                       FD_ROUTE_DEFAULT);
+        return;
+    }
+    if (!p->available || p->count == 0) {
+        (void)snprintf(out, cap, "gpu=none; route_policy_default=%s",
+                       FD_ROUTE_DEFAULT);
+        return;
+    }
+    if (!p->vram_int || p->vram <= 0)
+        (void)snprintf(out, cap,
+                       "gpu=%s (%lldx, vram unknown); route_policy_default=%s",
+                       p->vendor, (long long)p->count, FD_ROUTE_DEFAULT);
+    else
+        (void)snprintf(out, cap,
+                       "gpu=%s (%lldx, %lld MiB); route_policy_default=%s",
+                       p->vendor, (long long)p->count, (long long)p->vram,
+                       FD_ROUTE_DEFAULT);
+}
+
+static void fd_check_pcn_compute(struct fd_ctx *ctx, struct json_value *checks)
+{
+    struct fd_pcn facts;
+    char detail[FD_TEXT];
+    fd_pcn_load(&ctx->compute, &facts);
+    fd_pcn_detail(&facts, detail, sizeof(detail));
+    fd_check(ctx, checks, "pcn_compute", facts.ok ? "ok" : "unknown", detail,
+             FD_NEXT_COMPUTE, NULL);
+}
+
+static void fd_push_pcn_null(struct json_value *obj, const char *key)
+{
+    struct json_value null = {0};
+    json_set_null(&null);
+    (void)json_push_kv(obj, key, &null);
+    json_free(&null);
+}
+
+static void fd_pcn_fill(struct json_value *obj, const struct fd_pcn *facts)
+{
+    json_init(obj);
+    json_set_object(obj);
+    (void)json_push_kv_bool(obj, "gpu_available", facts->available);
+    (void)json_push_kv_int(obj, "gpu_count", facts->count);
+    (void)json_push_kv_str(obj, "gpu_vendor", facts->vendor);
+    if (facts->vram_int)
+        (void)json_push_kv_int(obj, "gpu_vram_mb", facts->vram);
+    else
+        fd_push_pcn_null(obj, "gpu_vram_mb");
+    (void)json_push_kv_str(obj, "route_policy_default", FD_ROUTE_DEFAULT);
+}
+
+static void fd_push_pcn_compute(const struct fd_ctx *ctx, struct json_value *out)
+{
+    struct fd_pcn facts;
+    struct json_value obj;
+    fd_pcn_load(&ctx->compute, &facts);
+    fd_pcn_fill(&obj, &facts);
+    (void)json_push_kv(out, "pcn_compute", &obj);
+    json_free(&obj);
+}
+
+#ifdef ZCL_TESTING
+bool zcl_fleet_doctor_test_pcn(bool passed, const struct json_value *data,
+                               char *detail, size_t detail_cap,
+                               struct json_value *object)
+{
+    struct fd_sub sub;
+    struct fd_pcn facts;
+    if (!detail || !object)
+        return false;
+    memset(&sub, 0, sizeof(sub));
+    sub.ran = passed;
+    sub.reply.status = passed ? ZCL_COMMAND_STATUS_PASSED
+                              : ZCL_COMMAND_STATUS_FAILED;
+    if (data)
+        sub.reply.data = *data;
+    fd_pcn_load(&sub, &facts);
+    fd_pcn_detail(&facts, detail, detail_cap);
+    fd_pcn_fill(object, &facts);
+    return facts.ok;
+}
+#endif
+
 static void fd_emit(struct fd_ctx *ctx, struct json_value *checks,
                     struct json_value *out)
 {
@@ -720,6 +873,7 @@ static void fd_emit(struct fd_ctx *ctx, struct json_value *checks,
     fd_push_pairings(ctx, out);
     (void)json_push_kv_int(out, "wiki_pages", ctx->wiki_ok ? ctx->wiki_pages : 0);
     (void)json_push_kv_str(out, "noise_fingerprint_sha3", ctx->fingerprint);
+    fd_push_pcn_compute(ctx, out);
 }
 
 void zcl_native_handle_fleet_doctor(const struct zcl_command_request *request,
@@ -755,6 +909,8 @@ void zcl_native_handle_fleet_doctor(const struct zcl_command_request *request,
         fd_sub_free(&ctx.pairs);
         return;
     }
+    fd_sub_run(&ctx.compute, request, "fleet.vitals.read",
+               "zcl.fleet_vitals_read.v1", 0);
     json_init(&checks);
     json_set_array(&checks);
     fd_check_node(&ctx, &checks);
@@ -767,8 +923,10 @@ void zcl_native_handle_fleet_doctor(const struct zcl_command_request *request,
     fd_check_mail(&ctx, &checks);
     fd_check_wiki(&ctx, &checks);
     fd_check_board_carriage(&ctx, &checks);
+    fd_check_pcn_compute(&ctx, &checks);
     fd_emit(&ctx, &checks, &reply->data);
     json_free(&checks);
     fd_sub_free(&ctx.machines);
     fd_sub_free(&ctx.pairs);
+    fd_sub_free(&ctx.compute);
 }

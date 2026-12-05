@@ -257,6 +257,16 @@ void zcl_fmc_cand_emit(const struct zcl_fmc_cand_reg *reg,
  * checklist. */
 void zcl_native_handle_fleet_doctor(const struct zcl_command_request *request,
                                     struct zcl_command_reply *reply);
+#ifdef ZCL_TESTING
+/* The pcn_compute detail line and object fleet.doctor emits for one
+ * fleet.vitals.read outcome. passed false is a failed read and ignores
+ * data. detail receives the ASCII line; object is initialized as the
+ * pcn_compute object (the caller frees it). Returns whether that read
+ * counts as state "ok". */
+bool zcl_fleet_doctor_test_pcn(bool passed, const struct json_value *data,
+                               char *detail, size_t detail_cap,
+                               struct json_value *object);
+#endif
 
 /* fleet.roster.revoke (tools/command/native_fleet_roster_revoke.c): revoke
  * one machine on this box by sealing and storing the next roster head. */
