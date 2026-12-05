@@ -4558,15 +4558,18 @@ $(NATIVE_HANDLERS_COMPILER): FORCE
 # rows and requires every active handler to have the exact shared signature.
 # A cross compiler can preprocess here without executing target code.
 $(NATIVE_HANDLERS_STAMP): $(NATIVE_HANDLERS_INPUT) $(NATIVE_HANDLERS_DEFS) Makefile $(NATIVE_HANDLERS_COMPILER)
-	@mkdir -p $(dir $@) $(dir $(NATIVE_HANDLERS))
-	@set -eu; tmp=$$(mktemp '$(dir $(NATIVE_HANDLERS))_native-handlers.XXXXXX'); raw=$$tmp.raw; \
-	trap 'rm -f "$$tmp" "$$raw"' EXIT HUP INT TERM; \
+	@mkdir -p $(dir $@)
+	@set -eu; tmp=$$(mktemp '$(dir $@)_native-handlers.XXXXXX'); raw=$$tmp.raw; stage=; \
+	trap 'rm -f "$$tmp" "$$raw" "$$stage"' EXIT HUP INT TERM; \
 	$(CC) $(NATIVE_HANDLERS_FLAGS) '$(NATIVE_HANDLERS_INPUT)' > "$$raw"; \
 	sed '/^[[:space:]]*$$/d' "$$raw" > "$$tmp"; test -s "$$tmp"; \
 	printf '%s\n' '/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0' \
 	  ' * purpose: generated native handler declarations; the command catalog is authoritative. */' > "$$raw"; \
 	cat "$$tmp" >> "$$raw"; mv -f "$$raw" "$$tmp"; \
-	if cmp -s "$$tmp" '$(NATIVE_HANDLERS)'; then rm -f "$$tmp"; else mv -f "$$tmp" '$(NATIVE_HANDLERS)'; fi; \
+	if cmp -s "$$tmp" '$(NATIVE_HANDLERS)'; then rm -f "$$tmp"; else \
+	  mkdir -p '$(dir $(NATIVE_HANDLERS))'; stage=$$(mktemp '$(dir $(NATIVE_HANDLERS))_native-handlers.XXXXXX'); \
+	  cp "$$tmp" "$$stage"; mv -f "$$stage" '$(NATIVE_HANDLERS)'; rm -f "$$tmp"; \
+	fi; \
 	touch '$@'; trap - EXIT HUP INT TERM
 
 $(NATIVE_HANDLERS): $(NATIVE_HANDLERS_STAMP)
