@@ -1226,18 +1226,22 @@ static int test_warm_tu_zcc(void)
 static int test_warm_proof_environment(void)
 {
     unsigned failures = 0;
-    TEST("proof worker enables system dependencies only for an armed warm store") {
+    TEST("proof worker scrubs caller ledger and enables system deps only for an armed warm store") {
         pid_t child = fork();
         ASSERT(child >= 0);
         if (child == 0) {
             bool ok = unsetenv("ZCL_DEV_PROOF_WARM_STORE") == 0 &&
                 setenv("ZCC_KEEP_SYSTEM_DEPS", "1", 1) == 0 &&
+                setenv("ZCC_OBSERVE_LEDGER", "/caller-ledger.jsonl", 1) == 0 &&
                 zcl_dev_proof_test_prepare_environment() &&
                 getenv("ZCC_KEEP_SYSTEM_DEPS") == NULL &&
+                getenv("ZCC_OBSERVE_LEDGER") == NULL &&
                 setenv("ZCL_DEV_PROOF_WARM_STORE", "armed", 1) == 0 &&
+                setenv("ZCC_OBSERVE_LEDGER", "/caller-ledger.jsonl", 1) == 0 &&
                 zcl_dev_proof_test_prepare_environment();
             const char *keep = getenv("ZCC_KEEP_SYSTEM_DEPS");
-            _exit(ok && keep && strcmp(keep, "1") == 0 ? 0 : 1);
+            _exit(ok && keep && strcmp(keep, "1") == 0 &&
+                  getenv("ZCC_OBSERVE_LEDGER") == NULL ? 0 : 1);
         }
         int status;
         ASSERT(waitpid(child, &status, 0) == child);

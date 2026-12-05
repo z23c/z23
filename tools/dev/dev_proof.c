@@ -8878,6 +8878,7 @@ static bool proof_prepare_environment(void)
         "ZCL_TEST_CACHE_DUMP", "ZCL_TESTCACHE_STORE_ROOT",
         ZCL_DEV_OBSERVATION_STORE_ENV,
         ZCL_VERIFY_RECEIVER_ENV, "ZCC_LOG", "ZCC_DISPATCH_TIMING", "ZCC_KEEP_SYSTEM_DEPS",
+        "ZCC_OBSERVE_LEDGER",
     };
     for (size_t i = 0; i < sizeof(unset_names) / sizeof(unset_names[0]); i++)
         if (unsetenv(unset_names[i]) != 0) return false;
