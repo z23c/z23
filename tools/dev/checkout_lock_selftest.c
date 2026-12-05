@@ -68,6 +68,7 @@ struct cls_job {
     char make_path[PATH_MAX];
     pid_t kids[4];
     int nkids;
+    pid_t side;
 };
 
 static int cls_fail(const char *msg)
@@ -157,22 +158,22 @@ static void cls_load(const char *path, char *buf, size_t cap)
     close(fd);
 }
 
-static int cls_exec(struct cls_job *job, char *const argv[], char *out, size_t oc,
-                    char *err, size_t ec, const char *held)
+static pid_t cls_exec_bg(struct cls_job *job, char *const argv[],
+                         const char *out_name, const char *err_name,
+                         const char *held)
 {
     char outp[PATH_MAX];
     char errp[PATH_MAX];
     pid_t child;
-    int rc;
-    if (cls_path(outp, sizeof outp, job->work, "child.out") != 0)
-        return 127;
-    if (cls_path(errp, sizeof errp, job->work, "child.err") != 0)
-        return 127;
+    if (cls_path(outp, sizeof outp, job->work, out_name) != 0)
+        return -1;
+    if (cls_path(errp, sizeof errp, job->work, err_name) != 0)
+        return -1;
     unlink(outp);
     unlink(errp);
     child = fork();
     if (child < 0)
-        return 127;
+        return -1;
     if (child == 0) {
         int fo = open(outp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
         int fe = open(errp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
@@ -187,7 +188,24 @@ static int cls_exec(struct cls_job *job, char *const argv[], char *out, size_t o
         execvp(argv[0], argv);
         _exit(127);
     }
+    return child;
+}
+
+static int cls_exec(struct cls_job *job, char *const argv[], char *out, size_t oc,
+                    char *err, size_t ec, const char *held)
+{
+    char outp[PATH_MAX];
+    char errp[PATH_MAX];
+    pid_t child;
+    int rc;
+    child = cls_exec_bg(job, argv, "child.out", "child.err", held);
+    if (child < 0)
+        return 127;
     rc = cls_reap(child);
+    if (cls_path(outp, sizeof outp, job->work, "child.out") != 0)
+        return 127;
+    if (cls_path(errp, sizeof errp, job->work, "child.err") != 0)
+        return 127;
     cls_load(outp, out, oc);
     cls_load(errp, err, ec);
     cls_chomp(out);
@@ -268,9 +286,15 @@ static void cls_scrub(struct cls_job *job)
     char path[PATH_MAX];
     static const char *names[] = {
         "child.out", "child.err", "fg-holding", "fg-release", "watcher-ran",
-        "fg2-start", "fg2-done", "checkout.lock", NULL};
+        "fg2-start", "fg2-done", "checkout.lock", "inner.out", "inner.err",
+        NULL};
     int i;
     cls_stop(job);
+    if (job->side > 1) {
+        kill(job->side, SIGTERM);
+        cls_reap(job->side);
+        job->side = -1;
+    }
     for (i = 0; names[i] != NULL; i++) {
         if (cls_path(path, sizeof path, job->work, names[i]) == 0)
             unlink(path);
@@ -587,18 +611,31 @@ static int cls_selected(FILE *fp, const char *target, const char *build,
     return 0;
 }
 
-static int cls_inner_make(struct cls_job *job)
+static int cls_inner_make_start(struct cls_job *job)
 {
-    char err[CLS_OUT];
-    char out[64];
     char *argv[] = {
         "make", "-s", "-C", job->root, "-n", "t-fast-locked", "ONLY=build_fabric", NULL};
-    int rc = cls_exec(job, argv, out, sizeof out, err, sizeof err, "0");
-    if (rc == 0)
-        return cls_fail("direct inner target unexpectedly ran unlocked");
-    if (strstr(err, k_inner_phrase) == NULL)
-        return cls_fail2("direct inner target did not report the lock invariant: ", err);
+    pid_t child = cls_exec_bg(job, argv, "inner.out", "inner.err", "0");
+    if (child < 0)
+        return -1;
+    job->side = child;
     return 0;
+}
+
+static int cls_inner_make_reap(struct cls_job *job, char *err, size_t ec)
+{
+    char errp[PATH_MAX];
+    pid_t pid = job->side;
+    int rc;
+    job->side = -1;
+    if (pid < 1)
+        return 125;
+    rc = cls_reap(pid);
+    if (cls_path(errp, sizeof errp, job->work, "inner.err") != 0)
+        return 125;
+    cls_load(errp, err, ec);
+    cls_chomp(err);
+    return rc;
 }
 
 static int cls_prepare(struct cls_job *job, const char *repo)
@@ -606,6 +643,7 @@ static int cls_prepare(struct cls_job *job, const char *repo)
     const char *tmp = getenv("TMPDIR");
     int n;
     memset(job, 0, sizeof *job);
+    job->side = -1;
     if (repo == NULL || repo[0] == '\0')
         return cls_fail("repo is required");
     if (snprintf(job->root, sizeof job->root, "%s", repo) >= (int)sizeof job->root)
@@ -628,20 +666,10 @@ static int cls_prepare(struct cls_job *job, const char *repo)
     return 0;
 }
 
-static int cls_body(struct cls_job *job)
+static int cls_makefile_checks(struct cls_job *job)
 {
     FILE *fp;
-    int rc = cls_uncontended(job);
-    if (rc == 0)
-        rc = cls_defer(job);
-    if (rc == 0)
-        rc = cls_second(job);
-    if (rc == 0)
-        rc = cls_nested(job);
-    if (rc == 0)
-        rc = cls_release(job);
-    if (rc != 0)
-        return rc;
+    int rc;
     fp = fopen(job->make_path, "r");
     if (fp == NULL)
         return cls_fail("fast-ci source-wide proof is outside the checkout lock");
@@ -655,9 +683,35 @@ static int cls_body(struct cls_job *job)
             "$(call ZCL_TEST_BUILD_NEEDS,$(TEST_PARALLEL_FAST_ACTIVE),--only=$(ONLY))",
             "$(LINKED_TEST_ENV) $(TEST_PARALLEL_FAST_ACTIVE) --only=$(ONLY)");
     fclose(fp);
+    return rc;
+}
+
+static int cls_body(struct cls_job *job)
+{
+    char err[CLS_OUT];
+    int rc;
+    int src;
+    if (cls_inner_make_start(job) != 0)
+        return cls_fail("direct inner target unexpectedly ran unlocked");
+    rc = cls_uncontended(job);
+    if (rc == 0)
+        rc = cls_defer(job);
+    if (rc == 0)
+        rc = cls_second(job);
+    if (rc == 0)
+        rc = cls_nested(job);
+    if (rc == 0)
+        rc = cls_release(job);
+    if (rc == 0)
+        rc = cls_makefile_checks(job);
     if (rc != 0)
         return rc;
-    return cls_inner_make(job);
+    src = cls_inner_make_reap(job, err, sizeof err);
+    if (src == 0)
+        return cls_fail("direct inner target unexpectedly ran unlocked");
+    if (strstr(err, k_inner_phrase) == NULL)
+        return cls_fail2("direct inner target did not report the lock invariant: ", err);
+    return 0;
 }
 
 static int cls_go(const char *repo)

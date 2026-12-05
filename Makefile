@@ -23,6 +23,23 @@ $(error mixed fast-test and dev/node build goals cannot share one Make; run devb
 endif
 endif
 
+# The locked test goals are internal: only their public wrappers may invoke
+# them, because the wrapper takes the checkout lock first. Refuse a direct
+# unlocked invocation before any bootstrap or toolchain probe runs, for the
+# same reason as the guards above: a refused caller must not spawn hundreds
+# of probe processes and leave half-initialized build state behind in a
+# Make that never enters a recipe. The guard depends only on MAKECMDGOALS
+# and ZCL_CHECKOUT_LOCK_HELD, both fixed before the first line is parsed.
+CHECKOUT_LOCKED_TEST_GOALS := test-parallel-active-locked \
+	test-parallel-fast-active-locked test-parallel-locked t-locked \
+	t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked test-locked test-full-locked \
+	secure-release-regressions-locked proof-compile-changed-locked
+ifneq ($(filter $(CHECKOUT_LOCKED_TEST_GOALS),$(MAKECMDGOALS)),)
+ifneq ($(ZCL_CHECKOUT_LOCK_HELD),1)
+$(error internal locked test goal requires the checkout lock; invoke its public target)
+endif
+endif
+
 # ── No built-in rules ─────────────────────────────────────────────────────
 
 # GNU Make ships ~90 suffix rules for languages this repository does not use
@@ -2250,15 +2267,6 @@ $(BUILD_EPOCH_PUBLISH_BIN): tools/dev/publish_build_alias.c \
 $(TEST_PARALLEL_BIN) $(TEST_PARALLEL_FAST_BIN) $(TEST_ASAN_BIN) $(TEST_TSAN_BIN) \
 	$(Z23_DEV_UNSHIPPABLE_BIN) $(DEV_ASAN_BIN) $(DEV_TSAN_BIN) \
 	$(RETRIEVAL_PAIR_BIN) $(COV_TEST_BIN): $(BUILD_EPOCH_PUBLISH_BIN)
-CHECKOUT_LOCKED_TEST_GOALS := test-parallel-active-locked \
-	test-parallel-fast-active-locked test-parallel-locked t-locked \
-	t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked test-locked test-full-locked \
-	secure-release-regressions-locked proof-compile-changed-locked
-ifneq ($(filter $(CHECKOUT_LOCKED_TEST_GOALS),$(MAKECMDGOALS)),)
-ifneq ($(ZCL_CHECKOUT_LOCK_HELD),1)
-$(error internal locked test goal requires the checkout lock; invoke its public target)
-endif
-endif
 BUILD_EPOCH_OBJECT_FORCE = $(if $(ZCL_COMPDB_FORCE),FORCE,)
 ifeq ($(strip $(ZCL_EPOCH_PROFILES)),)
 BUILD_COMPILER_ID := $(ZCL_ZERO_SHA256)
