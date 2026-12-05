@@ -1179,36 +1179,35 @@ static bool tamper_misses(const char *store, const struct generation *g,
         chmod(member, 0600) == 0 && seed(store, build, g, action, 0, 1, 0);
     return rename(saved, member) == 0 && missed;
 }
-
-/* Exercise the actual epoch publisher's environment-controlled -MD switch
- * with a Make-style -MMD request. Keep this output separate from the signed
- * fixture, whose observer binds the direct driver's exact argv. */
 #define PUBLISH_ID "1111111111111111111111111111111111111111111111111111111111111111"
 #define PUBLISH_EPOCH "obj/epochs/" PUBLISH_ID
-static bool epoch_publisher(const struct generation *g, const char *compiler, const char *zcc)
+static bool epoch_publisher_dirs(const struct generation *g)
 {
     static const char session[] =
         "schema=zcl.build_epoch_session.v1\nsource_id=" PUBLISH_ID "\n"
         "complete=1\nmutation=" PUBLISH_ID "\ncompiler_id=" PUBLISH_ID "\n"
         "epoch=" PUBLISH_ID "\nprofile=test-fast-v2\nflags_sha256=" PUBLISH_ID "\n";
     static const char *const dirs[] = {"obj", "obj/epochs", PUBLISH_EPOCH};
-    char path[PATH_MAX];
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        char path[PATH_MAX];
         snprintf(path, sizeof(path), "%s/%s", g->root, dirs[i]);
         if (mkdir(path, 0700) != 0) return false;
     }
-    if (!write_text(g->root, PUBLISH_EPOCH "/.build-session", session)) return false;
+    return write_text(g->root, PUBLISH_EPOCH "/.build-session", session);
+}
+static bool epoch_publisher(const struct generation *g, const char *compiler, const char *zcc)
+{
+    char path[PATH_MAX], log[4096] = {0}, bytes[4096];
+    if (!epoch_publisher_dirs(g)) return false;
     const char *argv[] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "ZCC_VERIFIED=1",
         "ZCC_KEEP_SYSTEM_DEPS=0", zcc, "--epoch-object", "dep", PUBLISH_EPOCH "/unit.o",
         "unit.c", PUBLISH_ID, "1", PUBLISH_ID, PUBLISH_ID, PUBLISH_ID,
         PUBLISH_EPOCH "/.build-session", "--", compiler, "-std=c23", "-MMD", NULL};
     snprintf(path, sizeof(path), "%s/%s/unit.d", g->root, PUBLISH_EPOCH);
-    char log[4096] = {0};
     if (zcl_spawn_capture_merged_in_dir_observed(argv, g->root, log, sizeof(log), 10000, NULL) != 0) {
         fprintf(stderr, "warm TU epoch publisher: %s\n", log);
         return false;
     }
-    char bytes[4096];
     if (!read_fixture(path, bytes, sizeof(bytes)) || dep_lists_system_header(path)) return false;
     argv[4] = "ZCC_KEEP_SYSTEM_DEPS=1";
     argv[8] = PUBLISH_EPOCH "/system.o";
@@ -1217,7 +1216,140 @@ static bool epoch_publisher(const struct generation *g, const char *compiler, co
     if (rc != 0) fprintf(stderr, "warm TU epoch publisher: %s\n", log);
     return rc == 0 && dep_lists_system_header(path);
 }
-
+static bool ledger_epoch_compile(const struct generation *g, const char *zcc, const char *ledger,
+    struct zcl_compile_observation **observer, struct zcl_action_root_result *compiled)
+{
+    const char *args[] = {g->argv[0], "-std=c23", "-g", g->map, "-gno-record-gcc-switches",
+        "-MD", "-MP", "-MF", PUBLISH_EPOCH "/unit.d", "-MT", PUBLISH_EPOCH "/unit.o",
+        "-c", "-o", PUBLISH_EPOCH "/unit.o", "unit.c"};
+    if (!zcl_compile_observation_begin(g->root, args, sizeof(args) / sizeof(args[0]), args[8],
+                                       observer, compiled)) return false;
+    char observe_env[PATH_MAX + sizeof("ZCC_OBSERVE_LEDGER=")];
+    snprintf(observe_env, sizeof(observe_env), "ZCC_OBSERVE_LEDGER=%s", ledger);
+    const char *command[ZCL_ACTION_ROOT_CHILD_ENV_MAX + 30] = {
+        "/usr/bin/env", "-i", observe_env, "ZCC_VERIFIED=1", "ZCC_KEEP_SYSTEM_DEPS=1",
+    };
+    size_t n = 5;
+    const char *const *env = zcl_compile_observation_env(*observer);
+    for (size_t i = 0; env[i]; ++i) command[n++] = env[i];
+    const char *tail[] = {zcc, "--epoch-object", "dep", PUBLISH_EPOCH "/unit.o", "unit.c",
+        PUBLISH_ID, "1", PUBLISH_ID, PUBLISH_ID, PUBLISH_ID, PUBLISH_EPOCH "/.build-session",
+        "--", g->argv[0], "-std=c23", "-g", g->map, "-gno-record-gcc-switches", "-MMD", NULL};
+    memcpy(command + n, tail, sizeof(tail));
+    char log[4096] = {0};
+    int rc = zcl_spawn_capture_merged_in_dir_observed(command, g->root, log, sizeof(log), 10000, NULL);
+    if (zcl_compile_observation_finish(*observer, rc == 0, compiled)) return true;
+    fprintf(stderr, "ledger epoch compile: %s %s\n%s\n", compiled->miss, compiled->why, log);
+    return false;
+}
+static bool ledger_epoch_restore(const char *store, const struct generation *a,
+    const struct generation *b, const char *const *env, struct zcl_dev_warm_tu_ledger *ledger)
+{
+    char object_a[PATH_MAX], dep_a[PATH_MAX], object_b[PATH_MAX], dep_b[PATH_MAX];
+    snprintf(object_a, sizeof(object_a), "%s/%s/unit.o", a->root, PUBLISH_EPOCH);
+    snprintf(dep_a, sizeof(dep_a), "%s/%s/unit.d", a->root, PUBLISH_EPOCH);
+    snprintf(object_b, sizeof(object_b), "%s/%s/unit.o", b->root, PUBLISH_EPOCH);
+    snprintf(dep_b, sizeof(dep_b), "%s/%s/unit.d", b->root, PUBLISH_EPOCH);
+    struct zcl_dev_warm_tu_stats stats =
+        zcl_dev_warm_tu_seed_epoch_from_ledger(store, build, b->root, PUBLISH_EPOCH, env, ledger);
+    if (stats.hits != 1 || stats.misses || stats.refused ||
+        !files_match(object_a, object_b) || !files_match(dep_a, dep_b) ||
+        !dep_lists_system_header(dep_b)) {
+        fprintf(stderr, "ledger epoch seed: hits=%zu misses=%zu refused=%zu\n",
+                stats.hits, stats.misses, stats.refused);
+        return false;
+    }
+    if (unlink(object_b) != 0 || unlink(dep_b) != 0 ||
+        !write_text(b->root, "unit.h", "#define VALUE 2\n")) return false;
+    stats = zcl_dev_warm_tu_seed_epoch_from_ledger(store, build, b->root, PUBLISH_EPOCH, env, ledger);
+    return !stats.hits && stats.misses == 1 && !stats.refused &&
+        access(object_b, F_OK) != 0 && access(dep_b, F_OK) != 0;
+}
+static int test_ledger_epoch(const struct generation *a, const struct generation *b,
+    const char *zcc, const char *store)
+{
+    unsigned failures = 0;
+    struct zcl_dev_warm_tu_ledger ledger = {0};
+    struct zcl_compile_observation *observer = NULL;
+    struct zcl_action_root_result compiled = {0};
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/observations.jsonl", a->root);
+    TEST("real zcc epoch ledger restores verified object and depfile across checkouts and misses changed header") {
+        ASSERT(epoch_publisher_dirs(b));
+        ASSERT(ledger_epoch_compile(a, zcc, path, &observer, &compiled));
+        const struct zcl_dev_warm_tu_epoch_harvest row = {
+            {PUBLISH_EPOCH, "unit.o", "unit.d", "unit.c"}, observer, &compiled,
+        };
+        struct zcl_dev_warm_tu_stats stats =
+            zcl_dev_warm_tu_harvest_epoch_dir(store, build, a->root, PUBLISH_EPOCH, &row, 1);
+        ASSERT_EQ(stats.hits, 1u);
+        ASSERT(zcl_dev_warm_tu_ledger_load(path, &ledger));
+        ASSERT(ledger.count == 1 && ledger.skipped == 0);
+        struct zcl_action_root_request replay = *zcl_compile_observation_request(observer);
+        const char *argv[15];
+        ASSERT_EQ(replay.argc, sizeof(argv) / sizeof(argv[0]));
+        memcpy(argv, replay.argv, sizeof(argv));
+        argv[3] = b->map;
+        replay.root = b->root;
+        replay.argv = argv;
+        ledger.entries[0].replay = &replay;
+        ASSERT(ledger_epoch_restore(store, a, b, replay.child_env, &ledger));
+        PASS();
+    }
+_test_next:
+    zcl_dev_warm_tu_ledger_free(&ledger);
+    zcl_action_root_result_free(&compiled);
+    zcl_compile_observation_close(observer);
+    return (int)failures;
+}
+static bool ledger_fixture(const char *path)
+{
+    static const char format[] =
+        "{\"schema\":\"%s\",\"cwd\":\"/work\",\"compiler\":\"/bin/cc\","
+        "\"object\":\"%s\",\"depfile\":\"stage/unit.d\",\"source\":\"%s\","
+        "\"published_object\":\"epoch/unit.o\",\"published_depfile\":\"epoch/unit.d\","
+        "\"keep_system_deps\":%s,\"argv\":[\"cc\",\"-c\",%s]}\n";
+    const char *schema = "zcl.zcc_compile_obs.v1";
+    FILE *file = fopen(path, "wb");
+    if (!file) return false;
+    bool ok = fprintf(file, format, schema, "stage/unit.o", "first.c", "false", "\"first.c\"") > 0;
+    ok &= fputs("{broken}\n", file) >= 0;
+    ok &= fprintf(file, format, "other", "stage/unit.o", "wrong.c", "true", "\"wrong.c\"") > 0;
+    ok &= fprintf(file, format, schema, "stage/unit.o", "../escape.c", "true", "\"unit.c\"") > 0;
+    ok &= fprintf(file, format, schema, "stage/unit.o", "unit.c", "true", "\"../escape.c\"") > 0;
+    ok &= fprintf(file, "%*s\n", 16 * 1024 + 1, "") > 0;
+    ok &= fprintf(file, format, schema, "next/unit.o", "last.c", "true", "\"last.c\"") > 0;
+    ok &= fprintf(file, format, schema, "wrong/unit.o", "unit.c", "false", "42") > 0;
+    ok &= fputs("{", file) >= 0;
+    return fclose(file) == 0 && ok;
+}
+static int test_ledger_reader(const char *root)
+{
+    unsigned failures = 0;
+    char path[PATH_MAX], link[PATH_MAX], fifo[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/ledger.jsonl", root);
+    snprintf(link, sizeof(link), "%s/ledger-link", root);
+    snprintf(fifo, sizeof(fifo), "%s/ledger-fifo", root);
+    struct zcl_dev_warm_tu_ledger ledger = {0};
+    TEST("compile ledger skips corrupt rows, replaces duplicates, and refuses nonregular files") {
+        ASSERT(ledger_fixture(path));
+        ASSERT(symlink(path, link) == 0);
+        ASSERT(mkfifo(fifo, 0600) == 0);
+        ASSERT(!zcl_dev_warm_tu_ledger_load(link, &ledger));
+        ASSERT(!zcl_dev_warm_tu_ledger_load(fifo, &ledger));
+        ASSERT(!zcl_dev_warm_tu_ledger_load(root, &ledger));
+        ASSERT(zcl_dev_warm_tu_ledger_load(path, &ledger));
+        ASSERT_EQ(ledger.count, 1u);
+        ASSERT_EQ(ledger.skipped, 7u);
+        ASSERT(ledger.entries[0].keep_system_deps);
+        ASSERT_STR_EQ(ledger.entries[0].object, "next/unit.o");
+        ASSERT_STR_EQ(ledger.entries[0].argv[2], "last.c");
+        PASS();
+    }
+_test_next:
+    zcl_dev_warm_tu_ledger_free(&ledger);
+    return (int)failures;
+}
 static int exercise(const char *root, const char *compiler, const char *zcc)
 {
     unsigned failures = 0;
@@ -1268,6 +1400,7 @@ static int exercise(const char *root, const char *compiler, const char *zcc)
         PASS();
     }
     failures += (unsigned)test_staged_targets(a, b, zcc);
+    failures += (unsigned)test_ledger_epoch(&a, &b, zcc, store);
 _test_next:
     zcl_action_root_result_free(&compiled_a);
     zcl_action_root_result_free(&compiled_b);
@@ -1354,6 +1487,7 @@ int test_dev_proof_rootless_cache(void)
     failures += test_indexed_duplicate_seal(root);
     failures += test_warm_make(root);
     failures += test_warm_tu_zcc();
+    failures += test_ledger_reader(root);
     failures += test_warm_proof_environment();
 #endif
     failures += cache_test_mmr(root);

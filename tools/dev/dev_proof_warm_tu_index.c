@@ -12,6 +12,7 @@
 #if defined(__linux__)
 #include <stdlib.h>
 #include "base/hex.h"
+#include "json/json.h"
 #include "sha3/sha3.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -654,5 +655,319 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_harvest_epoch_dir(const char *store
                                          row->observation, row->compiled) :
             ZCL_DEV_WARM_TU_REFUSED);
     }
+    return stats;
+}
+
+void zcl_dev_warm_tu_ledger_free(struct zcl_dev_warm_tu_ledger *ledger)
+{
+    if (!ledger) return;
+    for (size_t i = 0; i < ledger->count; ++i)
+        zcl_frame_free(&ledger->entries[i].storage);
+    zcl_frame_free(&ledger->storage);
+    *ledger = (struct zcl_dev_warm_tu_ledger){0};
+}
+
+#if defined(__linux__)
+#define LEDGER_LINE_CAP (16u * 1024u)
+#define LEDGER_SLOTS (2u * ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS)
+
+static bool ledger_path(const char *path)
+{
+    return path && (path[0] == '/' ? zcl_action_root_builtin_dir_canonical(path) && path[1]
+                                   : epoch_relative(path));
+}
+
+static bool ledger_paths(const struct json_value *json, struct zcl_dev_warm_tu_ledger_entry *row)
+{
+    const char **paths[] = {&row->cwd, &row->compiler, &row->object, &row->depfile,
+        &row->source, &row->published_object, &row->published_depfile};
+    static const char *const names[] = {"cwd", "compiler", "object", "depfile", "source",
+        "published_object", "published_depfile"};
+    const struct json_value *published = json_get(json, names[5]);
+    if (!!published != !!json_get(json, names[6])) return false;
+    size_t count = published ? 7u : 5u;
+    for (size_t i = 0; i < count; ++i) {
+        const char *path = json_get_str(json_get(json, names[i]));
+        if (!ledger_path(path) || (i < 2 && path[0] != '/')) return false;
+        *paths[i] = path;
+    }
+    return true;
+}
+
+static bool ledger_argument(const char *arg)
+{
+    if (!arg) return false;
+    size_t len = strlen(arg);
+    return strcmp(arg, "..") && strncmp(arg, "../", 3) && !strstr(arg, "/../") &&
+        (len < 3 || strcmp(arg + len - 3, "/.."));
+}
+
+static bool ledger_fields(const struct json_value *json, struct zcl_dev_warm_tu_ledger_entry *row,
+    const struct json_value **argv)
+{
+    const char *schema = json_get_str(json_get(json, "schema"));
+    const struct json_value *keep = json_get(json, "keep_system_deps");
+    *argv = json_get(json, "argv");
+    if (!schema || strcmp(schema, "zcl.zcc_compile_obs.v1") || !keep ||
+        keep->type != JSON_BOOL || !*argv || (*argv)->type != JSON_ARR ||
+        !(*argv)->num_children || !ledger_paths(json, row))
+        return false;
+    const char *first = json_get_str(json_at(*argv, 0));
+    if (!first || !*first) return false;
+    row->keep_system_deps = keep->val.b;
+    row->argc = (*argv)->num_children;
+    for (size_t i = 1; i < row->argc; ++i) {
+        const struct json_value *arg = json_at(*argv, i);
+        if (arg->type != JSON_STR || !ledger_argument(arg->val.s)) return false;
+    }
+    return true;
+}
+
+static bool ledger_copy(struct zcl_dev_warm_tu_ledger_entry *row, const struct json_value *argv)
+{
+    const char **paths[] = {&row->cwd, &row->compiler, &row->object, &row->depfile,
+        &row->source, &row->published_object, &row->published_depfile};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        if (!*paths[i]) continue;
+        *paths[i] = zcl_frame_strndup(&row->storage, *paths[i], LEDGER_LINE_CAP, "ledger path");
+        if (!*paths[i]) return false;
+    }
+    row->argv = zcl_frame_calloc(&row->storage, row->argc + 1, sizeof(*row->argv), "ledger argv");
+    if (!row->argv) return false;
+    for (size_t i = 0; i < row->argc; ++i) {
+        row->argv[i] = zcl_frame_strndup(&row->storage, json_get_str(json_at(argv, i)),
+                                        LEDGER_LINE_CAP, "ledger argument");
+        if (!row->argv[i]) return false;
+    }
+    return true;
+}
+
+static const char *ledger_key(const struct zcl_dev_warm_tu_ledger_entry *row)
+{
+    return row->published_object ? row->published_object : row->object;
+}
+
+static size_t ledger_slot(const struct zcl_dev_warm_tu_ledger *ledger, const size_t *slots,
+    const char *key)
+{
+    uint8_t hash[32];
+    zcl_sha3_256((const uint8_t *)key, strlen(key), hash);
+    size_t slot = (((size_t)hash[0] << 8) | hash[1]) % LEDGER_SLOTS;
+    while (slots[slot] && strcmp(ledger_key(&ledger->entries[slots[slot] - 1]), key))
+        slot = (slot + 1) % LEDGER_SLOTS;
+    return slot;
+}
+
+static bool ledger_record(struct zcl_dev_warm_tu_ledger *ledger, size_t *slots,
+    const char *line, size_t len)
+{
+    struct json_value json = {0};
+    if (!json_read(&json, line, len)) {
+        if (json_valid(line, len)) return false;
+        ++ledger->skipped;
+        return true;
+    }
+    struct zcl_dev_warm_tu_ledger_entry row = {0};
+    const struct json_value *argv = NULL;
+    bool ok = true;
+    if (ledger_fields(&json, &row, &argv)) {
+        size_t slot = ledger_slot(ledger, slots, ledger_key(&row));
+        if (slots[slot] || ledger->count < ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS) {
+            ok = ledger_copy(&row, argv);
+            if (ok) {
+                if (!slots[slot]) slots[slot] = ++ledger->count;
+                struct zcl_dev_warm_tu_ledger_entry *dest = &ledger->entries[slots[slot] - 1];
+                zcl_frame_free(&dest->storage);
+                *dest = row;
+            } else {
+                zcl_frame_free(&row.storage);
+            }
+            json_free(&json);
+            return ok;
+        }
+    }
+    ++ledger->skipped;
+    json_free(&json);
+    return true;
+}
+
+static bool ledger_read(FILE *file, off_t remaining, struct zcl_dev_warm_tu_ledger *ledger)
+{
+    struct zcl_frame lookup = {0};
+    size_t *slots = zcl_frame_calloc(&lookup, LEDGER_SLOTS, sizeof(*slots), "ledger output index");
+    ledger->entries = zcl_frame_calloc(&ledger->storage, ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS,
+                                      sizeof(*ledger->entries), "ledger entries");
+    bool ok = slots && ledger->entries;
+    char line[LEDGER_LINE_CAP];
+    size_t len = 0;
+    while (ok && remaining-- > 0) {
+        int byte = fgetc(file);
+        if (byte == EOF) {
+            ok = false;
+            break;
+        }
+        if (byte == '\n') {
+            if (len < sizeof(line)) ok = ledger_record(ledger, slots, line, len);
+            else ++ledger->skipped;
+            len = 0;
+        } else if (len < sizeof(line)) {
+            line[len++] = (char)byte;
+        }
+    }
+    if (len) ++ledger->skipped;
+    zcl_frame_free(&lookup);
+    return ok;
+}
+
+static FILE *ledger_open(const char *path, off_t *size)
+{
+    if (!path) return NULL;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    FILE *file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (file) *size = st.st_size;
+    else (void)close(fd);
+    return file;
+}
+#endif
+
+bool zcl_dev_warm_tu_ledger_load(const char *path, struct zcl_dev_warm_tu_ledger *out)
+{
+    if (!out) return false;
+    *out = (struct zcl_dev_warm_tu_ledger){0};
+#if defined(__linux__)
+    off_t size;
+    FILE *file = ledger_open(path, &size);
+    if (!file) return false;
+    bool ok = ledger_read(file, size, out);
+    if (fclose(file) != 0) ok = false;
+    if (!ok) zcl_dev_warm_tu_ledger_free(out);
+    return ok;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+#if defined(__linux__)
+static const char *ledger_under(const char *path, const char *prefix)
+{
+    size_t len = strlen(prefix);
+    if (strncmp(path, prefix, len) || path[len] != '/') return NULL;
+    return epoch_relative(path + len + 1) ? path + len + 1 : NULL;
+}
+
+static const char *ledger_output(const char *path, const char *worktree, const char *epoch)
+{
+    if (!path) return NULL;
+    if (path[0] == '/') path = ledger_under(path, worktree);
+    return path ? ledger_under(path, epoch) : NULL;
+}
+
+static const char *ledger_relocate(struct zcl_frame *scratch, const char *arg,
+    const char *old_root, const char *worktree)
+{
+    size_t map_len = sizeof(tu_map_option) - 1;
+    bool map = strncmp(arg, tu_map_option, map_len) == 0 && tu_exact_map(arg, old_root);
+    const char *relative = ledger_under(arg, old_root);
+    if (!map && !relative && strcmp(arg, old_root)) return arg;
+    size_t cap = strlen(worktree) + strlen(arg) + 2;
+    char *out = zcl_frame_alloc(scratch, cap, "relocated ledger argument");
+    if (!out) return NULL;
+    if (map) snprintf(out, cap, "%s%s=/zclassic23", tu_map_option, worktree);
+    else if (relative) snprintf(out, cap, "%s/%s", worktree, relative);
+    else memcpy(out, worktree, strlen(worktree) + 1);
+    return out;
+}
+
+static bool ledger_replay_argv(struct zcl_frame *scratch,
+    const struct zcl_dev_warm_tu_ledger_entry *row, const char *worktree,
+    struct zcl_action_root_request *action, const struct epoch_paths *paths,
+    const char **argv)
+{
+    const struct zcl_action_root_request recorded = {.argc = row->argc, .argv = row->argv};
+    if (!epoch_arg_is(&recorded, "-o", row->object) ||
+        !epoch_arg_is(&recorded, "-MF", row->depfile)) return false;
+    for (size_t i = 1; i < row->argc; ++i) {
+        const char *previous = row->argv[i - 1];
+        if (!strcmp(previous, "-o")) argv[i] = paths->object;
+        else if (!strcmp(previous, "-MF")) argv[i] = paths->dep;
+        else if (!strcmp(previous, "-MT") || !strcmp(previous, "-MQ")) argv[i] = row->argv[i];
+        else argv[i] = ledger_relocate(scratch, row->argv[i], row->cwd, worktree);
+        if (!argv[i]) return false;
+    }
+    *action = (struct zcl_action_root_request){.root = worktree, .argv = argv,
+        .argc = row->argc, .depfile = paths->dep};
+    return true;
+}
+
+static bool ledger_env_matches(const char *const *current, const char *const *expected)
+{
+    for (size_t i = 0; i <= ZCL_ACTION_ROOT_CHILD_ENV_MAX; ++i) {
+        if (!current[i] || !expected[i]) return current[i] == expected[i];
+        if (strcmp(current[i], expected[i])) return false;
+    }
+    return false;
+}
+
+static bool ledger_matches_replay(const struct zcl_action_root_request *action,
+    const struct zcl_action_root_request *replay)
+{
+    if (action->argc != replay->argc || strcmp(action->root, replay->root)) return false;
+    for (size_t i = 0; i < action->argc; ++i)
+        if (strcmp(action->argv[i], replay->argv[i])) return false;
+    return true;
+}
+
+static enum zcl_dev_warm_tu_status ledger_seed_row(const char *store, const uint8_t build[32],
+    const char *worktree, const char *epoch, const char *const *envp,
+    const struct zcl_dev_warm_tu_ledger_entry *row)
+{
+    const struct zcl_action_root_request *replay = row->replay;
+    if (!row->keep_system_deps || row->argc < 2 || row->argc > 256 || !epoch_action(replay) ||
+        strcmp(row->compiler, replay->argv[0]) || strcmp(row->argv[0], replay->argv[0]))
+        return ZCL_DEV_WARM_TU_REFUSED;
+    if (!replay->child_env || !ledger_env_matches(replay->child_env, envp))
+        return ZCL_DEV_WARM_TU_MISS;
+    struct zcl_dev_warm_tu_epoch_unit unit = {
+        .epoch = epoch, .object = ledger_output(row->published_object, worktree, epoch),
+        .depfile = ledger_output(row->published_depfile, worktree, epoch),
+        .source = dep_path(row->cwd, row->source, false),
+    };
+    if (!unit.object || !unit.depfile || !unit.source) return ZCL_DEV_WARM_TU_REFUSED;
+    struct epoch_paths paths;
+    snprintf(paths.object, sizeof(paths.object), "%s/%s", epoch, unit.object);
+    snprintf(paths.dep, sizeof(paths.dep), "%s/%s", epoch, unit.depfile);
+    const char *argv[257] = {replay->argv[0]};
+    struct zcl_frame scratch = {0};
+    struct zcl_action_root_request action;
+    bool ready = ledger_replay_argv(&scratch, row, worktree, &action, &paths, argv) &&
+        ledger_matches_replay(&action, replay) &&
+        epoch_relocatable_row(worktree, epoch, &unit, replay);
+    enum zcl_dev_warm_tu_status status = ready ?
+        zcl_dev_warm_tu_seed_epoch(store, build, &unit, replay) : ZCL_DEV_WARM_TU_REFUSED;
+    zcl_frame_free(&scratch);
+    return status;
+}
+
+#endif
+
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger(
+    const char *store, const uint8_t build_system_id[32], const char *worktree,
+    const char *epoch, const char *const *envp, const struct zcl_dev_warm_tu_ledger *ledger)
+{
+    struct zcl_dev_warm_tu_stats stats = {.refused = ledger ? ledger->count : 0};
+#if defined(__linux__)
+    if (!ledger || !ledger->entries || ledger->count > ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS ||
+        !build_system_id || !envp || !epoch_relative(epoch) ||
+        !zcl_action_root_builtin_dir_canonical(worktree)) return stats;
+    stats.refused = 0;
+    for (size_t i = 0; i < ledger->count; ++i)
+        epoch_count(&stats, ledger_seed_row(store, build_system_id, worktree, epoch, envp,
+                                          &ledger->entries[i]));
+#else
+    (void)store; (void)build_system_id; (void)worktree; (void)epoch; (void)envp;
+#endif
     return stats;
 }

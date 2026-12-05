@@ -4,6 +4,7 @@
 #define ZCL_DEV_PROOF_WARM_TU_INDEX_H
 
 #include "dev_proof_rootless_cache.h"
+#include "base/frame.h"
 #include <stdio.h>
 
 #if defined(__linux__)
@@ -88,5 +89,35 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_dir(const char *store,
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_harvest_epoch_dir(const char *store,
     const uint8_t build_system_id[32], const char *worktree, const char *epoch,
     const struct zcl_dev_warm_tu_epoch_harvest *units, size_t count);
+
+struct zcl_dev_warm_tu_ledger_entry {
+    const char *cwd, *compiler, *object, *depfile, *source;
+    const char *published_object, *published_depfile;
+    bool keep_system_deps;
+    const char **argv;
+    size_t argc;
+    /* Borrowed current compile-only facts supplied by the caller after load. */
+    const struct zcl_action_root_request *replay;
+    struct zcl_frame storage;
+};
+
+struct zcl_dev_warm_tu_ledger {
+    struct zcl_dev_warm_tu_ledger_entry *entries;
+    size_t count, skipped;
+    struct zcl_frame storage;
+};
+
+/* Linux reader for a fresh output. A false return leaves it empty.
+ * Skips incomplete, malformed, oversize and excess unique lines. The latest
+ * valid record for each retained output wins. Free the result before reuse. */
+bool zcl_dev_warm_tu_ledger_load(const char *path, struct zcl_dev_warm_tu_ledger *out);
+void zcl_dev_warm_tu_ledger_free(struct zcl_dev_warm_tu_ledger *ledger);
+
+/* The caller supplies current replay facts for each eligible entry, the
+ * intended child environment, a stable source snapshot and exclusive output
+ * ownership. Entries without matching current facts are refused. */
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger(
+    const char *store, const uint8_t build_system_id[32], const char *worktree,
+    const char *epoch, const char *const *envp, const struct zcl_dev_warm_tu_ledger *ledger);
 
 #endif
