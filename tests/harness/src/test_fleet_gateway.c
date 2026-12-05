@@ -777,9 +777,147 @@ _test_next:;
     return failures;
 }
 
+/* tools/list prose for fleet_vitals names the row fields, the null arch
+ * case, and the cluster GPU summary. The description is the only place a
+ * schema-blind client learns those keys; the input schema stays machines
+ * and deadline_ms. */
+static int gw_vitals_advertised(const struct json_value *tool)
+{
+    int failures = 0;
+    const char *desc = json_get_str(json_get(tool, "description"));
+    const char *const keys[] = {
+        "gpu_machines_available", "gpu_total_count", "gpu_max_vram_mb", "arch",
+        "gpu_available", "gpu_count", "gpu_vendor", "gpu_vram_mb"
+    };
+    ASSERT(strcmp(json_get_str(json_get(tool, "name")), "fleet_vitals") == 0);
+    ASSERT(desc != NULL && desc[0] != '\0');
+    ASSERT(strstr(desc, "null for unreachable hosts or older slots") != NULL);
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        ASSERT(strstr(desc, keys[i]) != NULL);
+_test_next:;
+    return failures;
+}
+
+/* Tool text is the node's data object, JSON-encoded inside content[0].text. */
+static bool gw_vitals_text(const char *body, struct json_value *data)
+{
+    struct json_value root = {0};
+    bool ok = body && json_read(&root, body, strlen(body));
+    if (ok) {
+        const struct json_value *item =
+            json_at(json_get(json_get(&root, "result"), "content"), 0);
+        const char *text = json_get_str(json_get(item, "text"));
+        ok = text && text[0] != '\0' && json_read(data, text, strlen(text));
+    }
+    json_free(&root);
+    return ok;
+}
+
+static bool gw_vitals_arch_ok(const struct json_value *row)
+{
+    const struct json_value *arch = json_get(row, "arch");
+    const char *s = json_get_str(arch);
+    return arch && arch->type == JSON_STR && s && s[0] != '\0';
+}
+
+/* gpu_available agrees with a nonnegative gpu_count. gpu_vram_mb is a
+ * nonnegative integer, or null when the host could not measure it. */
+static bool gw_vitals_gpu_fields(const struct json_value *row, int64_t *count,
+                                 int64_t *vram, bool *available)
+{
+    const struct json_value *avail = json_get(row, "gpu_available");
+    const struct json_value *gc = json_get(row, "gpu_count");
+    const struct json_value *gv = json_get(row, "gpu_vram_mb");
+    if (!avail || avail->type != JSON_BOOL)
+        return false;
+    if (!gc || gc->type != JSON_INT || gc->val.i < 0)
+        return false;
+    if (!gv || (gv->type != JSON_INT && gv->type != JSON_NULL))
+        return false;
+    if (gv->type == JSON_INT && gv->val.i < 0)
+        return false;
+    if (avail->val.b != (gc->val.i > 0))
+        return false;
+    *available = avail->val.b;
+    *count = gc->val.i;
+    *vram = gv->type == JSON_INT ? gv->val.i : 0;
+    return true;
+}
+
+/* One reachable local row is the whole cluster: it counts only when it
+ * bears a GPU, and unknown VRAM (stored here as 0) does not raise the max. */
+static void gw_vitals_want(bool available, int64_t count, int64_t vram,
+                           int64_t *machines, int64_t *total, int64_t *max_vram)
+{
+    *machines = 0;
+    *total = 0;
+    *max_vram = 0;
+    if (!available || count <= 0)
+        return;
+    *machines = 1;
+    *total = count;
+    if (vram > 0)
+        *max_vram = vram;
+}
+
+static bool gw_vitals_nonneg(const struct json_value *v, int64_t *out)
+{
+    if (!v || v->type != JSON_INT || v->val.i < 0)
+        return false;
+    *out = v->val.i;
+    return true;
+}
+
+static bool gw_vitals_summary(const struct json_value *data, int64_t *machines,
+                              int64_t *total, int64_t *vram)
+{
+    return gw_vitals_nonneg(json_get(data, "gpu_machines_available"), machines) &&
+           gw_vitals_nonneg(json_get(data, "gpu_total_count"), total) &&
+           gw_vitals_nonneg(json_get(data, "gpu_max_vram_mb"), vram);
+}
+
+/* Parse the live local reply, copy the row and summary facts, then release
+ * the tree before any assertion so a failure cannot leak it. */
+static int gw_vitals_live_checked(const char *body)
+{
+    int failures = 0;
+    struct json_value data = {0};
+    bool parsed = gw_vitals_text(body, &data);
+    const struct json_value *rows = json_get(&data, "rows");
+    const struct json_value *row = json_at(rows, 0);
+    bool rows_ok = parsed && rows && rows->type == JSON_ARR &&
+                   json_size(rows) == (size_t)1;
+    bool arch_ok = rows_ok && gw_vitals_arch_ok(row);
+    bool available = false;
+    int64_t count = 0, vram = 0;
+    bool gpu_ok = rows_ok && gw_vitals_gpu_fields(row, &count, &vram, &available);
+    int64_t want_m = 0, want_g = 0, want_v = 0;
+    int64_t got_m = -1, got_g = -1, got_v = -1;
+    if (gpu_ok)
+        gw_vitals_want(available, count, vram, &want_m, &want_g, &want_v);
+    bool sum_ok = parsed && gw_vitals_summary(&data, &got_m, &got_g, &got_v);
+    bool honest = sum_ok && gpu_ok && got_m == want_m && got_g == want_g &&
+                  got_v == want_v;
+    json_free(&data);
+    ASSERT(parsed);
+    ASSERT(rows_ok);
+    ASSERT(arch_ok);
+    ASSERT(gpu_ok);
+    ASSERT(sum_ok);
+    ASSERT(honest);
+_test_next:;
+    return failures;
+}
+
 static int gw_t_handshake(void)
 {
     int failures = 0;
+    /* ASSERT jumps to _test_next, so this tree is released on failure
+     * and on the success fall-through. */
+    struct json_value catalog = {0};
+    int adv = 0;
+    int evidence_contract = 0;
+    int place_roster = 0;
     TEST("gateway: initialize negotiates, tools list the verbs") {
         int st = 0;
         char *b = gw_post("/steer",
@@ -827,7 +965,6 @@ static int gw_t_handshake(void)
         ASSERT(!gw_body_has(b, "steer_inbox"));
         ASSERT(!gw_body_has(b, "fleet.steer.inbox"));
         ASSERT(!gw_body_has(b, "steer_drop"));
-        struct json_value catalog = {0};
         ASSERT(json_read(&catalog, b, strlen(b)));
         const struct json_value *tools = json_get(json_get(&catalog, "result"), "tools");
         ASSERT(tools && json_size(tools) == 12);
@@ -942,7 +1079,8 @@ static int gw_t_handshake(void)
         ASSERT_STR_EQ(json_get_str(json_at(required, 0)), "type");
         ASSERT_STR_EQ(json_get_str(json_at(required, 1)), "ref");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(properties, "ref"), "type")), "string");
-        ASSERT(gw_evidence_description_contract(properties) == 0);
+        evidence_contract = gw_evidence_description_contract(properties);
+        ASSERT(evidence_contract == 0);
         const struct json_value *read = json_get(json_at(tools, 5), "inputSchema");
         const struct json_value *read_properties = json_get(read, "properties");
         ASSERT_STR_EQ(json_get_str(json_at(json_get(read, "required"), 0)), "id");
@@ -969,6 +1107,8 @@ static int gw_t_handshake(void)
         ASSERT(json_get(machine_selector, "anyOf") == NULL);
         ASSERT_EQ(json_get_int(json_get(json_get(vitals_properties, "deadline_ms"), "minimum")), 1000);
         ASSERT_EQ(json_get_int(json_get(json_get(vitals_properties, "deadline_ms"), "maximum")), 20000);
+        adv = gw_vitals_advertised(json_at(tools, 8));
+        ASSERT(adv == 0);
         const struct json_value *catalog_properties = json_get(
             json_get(json_at(tools, 9), "inputSchema"), "properties");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(catalog_properties, "datadir"), "type")), "string");
@@ -998,7 +1138,8 @@ static int gw_t_handshake(void)
         ASSERT_EQ(json_get_int(json_get(json_at(json_get(place_candidates, "anyOf"), 1), "maxLength")), 16384);
         /* The exact roster discovery string is advertised beside the array
          * forms: schema property text and tool prose both name it. */
-        ASSERT(gw_place_roster_advertised(place_tool) == 0);
+        place_roster = gw_place_roster_advertised(place_tool);
+        ASSERT(place_roster == 0);
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "required_arch"), "type")), "string");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "require_gpu"), "type")), "boolean");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(place_properties, "min_vram_mb"), "type")), "integer");
@@ -1033,6 +1174,7 @@ static int gw_t_handshake(void)
         ASSERT(json_get(route_properties, "peer") == NULL);
         ASSERT(json_get(route_properties, "operation") == NULL);
         json_free(&catalog);
+        json_init(&catalog);
         /* A schema-driven client only sends what the schema names: a
          * remote agent answering its directive needs `kind` advertised,
          * as the same closed set the steer leaf enforces. */
@@ -1052,6 +1194,7 @@ static int gw_t_handshake(void)
         PASS();
     }
 _test_next:;
+    json_free(&catalog);
     return failures;
 }
 
@@ -1296,12 +1439,16 @@ static int gw_t_readonly_catalogs(void)
         ASSERT(gw_body_has(body, "\"isError\":false"));
         ASSERT(gw_body_has(body, "zcl.fleet_vitals_table.v1"));
         ASSERT(gw_body_has(body, "rows"));
+        int checked = gw_vitals_live_checked(body);
         free(body);
+        ASSERT(checked == 0);
         body = gw_read_tool("fleet_vitals", "{\"machines\":\"local\"}",
                             123, grant, &status);
         ASSERT(body != NULL && gw_body_has(body, "\"isError\":false"));
         ASSERT(gw_body_has(body, "zcl.fleet_vitals_table.v1"));
+        checked = gw_vitals_live_checked(body);
         free(body);
+        ASSERT(checked == 0);
         body = gw_read_tool("fleet_vitals", "{\"machines\":\"roster\"}",
                             124, grant, &status);
         ASSERT(body != NULL && gw_body_has(body, "\"isError\":false"));
