@@ -706,12 +706,94 @@ static int dlx_fence_missing_old_head(void)
     return failures;
 }
 
+/* Arming refuses a target, tip or source that is not exactly a canonical
+ * digest: NULL, empty, cut off, too long, non-hex or uppercase. */
+static int dlx_fence_observation_arm(void)
+{
+    int failures = 0;
+    TEST("land: an observation arms only for a canonical target, tip and source") {
+        struct dl_row row = {0};
+        const char oid[] = "0123456789abcdef0123456789abcdef01234567";
+        const char *bad[] = { NULL, "", "0123456789abcdef0123456789abcdef0123456",
+            "0123456789abcdef0123456789abcdef012345678", "0123456789abcdef0123456789abcdef0123456z",
+            "0123456789ABCDEF0123456789ABCDEF01234567" };
+        const size_t at[] = { 10, 10, 63 }; const char to[] = { 'z', 'A', '\0' };
+        memset(row.publication_target, 'a', 64); row.publication_target[64] = '\0';
+        dl_observation_test_clear();
+        unsigned armed = dl_observation_test_count();
+        dl_observation_remember(&row, oid, oid);
+        ASSERT_EQ(dl_observation_test_count(), armed + 1);
+        dl_observation_remember(NULL, oid, oid); ASSERT_EQ(dl_observation_test_count(), armed + 1);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            dl_observation_remember(&row, bad[i], oid); ASSERT_EQ(dl_observation_test_count(), armed + 1);
+            dl_observation_remember(&row, oid, bad[i]); ASSERT_EQ(dl_observation_test_count(), armed + 1);
+        }
+        for (size_t i = 0; i < 3; i++) {   /* the signed-intent digest likewise */
+            row.publication_target[at[i]] = to[i]; dl_observation_remember(&row, oid, oid);
+            ASSERT_EQ(dl_observation_test_count(), armed + 1); row.publication_target[at[i]] = 'a';
+        }
+        PASS();
+    } _test_next:;
+    dl_observation_test_clear();
+    return failures;
+}
+
+/* A reused observation is exported only when it is exact, canonical and
+ * armed for this row; every refusal leaves the caller no tip or source. */
+static int dlx_fence_observation_take(void)
+{
+    int failures = 0;
+    TEST("land: a reused observation exports only an exact matching canonical answer") {
+        struct dlx_rig rig; struct dl_dirs d = {0}; struct dl_row row = {0};
+        char base[64], tree[65], tip[65], source[65], other[65];
+        const char *lookup[] = { "rev-parse", "--verify", "HEAD^{tree}", NULL };
+        dlx_isolate("fence_observation");
+        ASSERT(dlx_rig_make(&rig, "fence_observation_rig") && dlx_origin_main(&rig, base));
+        ASSERT(dlx_git_out(rig.clone, lookup, tree, sizeof(tree)) == 0 && strlen(tree) == 40);
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", rig.clone); memset(row.publication_target, 'a', 64);
+        (void)snprintf(row.base, sizeof(row.base), "%s", base); (void)snprintf(row.local, sizeof(row.local), "%s", rig.tip);
+        dl_observation_test_clear(); dl_observation_remember(&row, rig.tip, tree);
+        ASSERT(dl_observation_take(&d, &row, tip, source));   /* positive control */
+        ASSERT_STR_EQ(tip, rig.tip); ASSERT_STR_EQ(source, tree);
+        /* Uppercase names the same git object, but is no canonical id: not armed, not exported. */
+        (void)snprintf(other, sizeof(other), "%s", rig.tip);
+        for (size_t i = 0; i < 40; i++)
+            if (other[i] >= 'a' && other[i] <= 'f') other[i] = (char)(other[i] - 'a' + 'A');
+        dl_observation_test_clear(); dl_observation_remember(&row, other, tree);
+        memset(tip, 'x', 64); tip[64] = '\0'; memset(source, 'x', 64); source[64] = '\0';
+        ASSERT(!dl_observation_take(&d, &row, tip, source));
+        ASSERT_EQ(tip[0], '\0'); ASSERT_EQ(source[0], '\0');
+        /* One flipped bit in the remembered tree is a tampered observation. */
+        (void)snprintf(other, sizeof(other), "%s", tree);
+        size_t i = 0;
+        while (i < 40 && !(other[i] >= '0' && other[i] <= '9') && !(other[i] >= 'b' && other[i] <= 'e')) i++;
+        ASSERT(i < 40);
+        other[i] = (char)(other[i] ^ 1);
+        dl_observation_remember(&row, rig.tip, other);
+        memset(tip, 'x', 64); tip[64] = '\0'; memset(source, 'x', 64); source[64] = '\0';
+        ASSERT(!dl_observation_take(&d, &row, tip, source));
+        ASSERT_EQ(tip[0], '\0'); ASSERT_EQ(source[0], '\0');
+        /* A refusal poisons nothing: the exact observation is still taken, only for its own row. */
+        dl_observation_remember(&row, rig.tip, tree);
+        ASSERT(dl_observation_take(&d, &row, tip, source));
+        ASSERT_STR_EQ(tip, rig.tip);
+        row.publication_target[0] = 'b';
+        memset(tip, 'x', 64); tip[64] = '\0'; memset(source, 'x', 64); source[64] = '\0';
+        ASSERT(!dl_observation_take(&d, &row, tip, source));
+        ASSERT_EQ(tip[0], '\0'); ASSERT_EQ(source[0], '\0');
+        PASS();
+    } _test_next:;
+    dl_observation_test_clear(); dlx_restore();
+    return failures;
+}
+
 int dlx_fence_negative_cases(void)
 {
     int failures = dlx_fence_negative_admission(0) + dlx_fence_negative_admission(1) + dlx_fence_negative_admission(2) +
         dlx_fence_negative_replay() + dlx_fence_observer_rewrite() + dlx_fence_dispatch_receiver_race() +
         dlx_fence_checkout_drift(false) + dlx_fence_checkout_drift(true) +
-        dlx_fence_missing_old_head() + dlx_fence_outside_land();
+        dlx_fence_missing_old_head() + dlx_fence_outside_land() +
+        dlx_fence_observation_arm() + dlx_fence_observation_take();
     for (unsigned kind = 1; kind <= 6; ++kind) {
         failures += dlx_fence_negative_receiver(kind, false);
         failures += dlx_fence_negative_receiver(kind, true);
