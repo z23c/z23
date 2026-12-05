@@ -347,6 +347,7 @@ static const char *ci_purpose_modules_g(const char *group)
     if (module_group_is(group, "clips_rating")) return "Clips content-rating decision over plain evidence structs; no I/O and no codec dependency";
     if (module_group_is(group, "factoryproof")) return "canonical hash-PQ factory evidence and deterministic pinned-policy quorum admission";
     if (module_group_is(group, "gui")) return "software window and widget layer: CPU framebuffer windows (Win32, headless), drawing, text and the widget tree; used by apps/z23wallet and never linked into the node";
+    if (module_group_is(group, "mmb")) return "generic libc-only lazy-merge Merkle Mountain Belt proofs";
     return "";
 }
 

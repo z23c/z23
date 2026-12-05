@@ -103,6 +103,7 @@ LIB_MODULE("rvuser")
  * on the C standard library, so it sits beside codec at the leaf rank. */
 LIB_MODULE("fdt")
 LIB_MODULE("blobmerkle")
+LIB_MODULE("mmb")
 /* Verdict vectors, their digest, the four-bucket classifier and the
  * determinism receipt. Depends only on base, sha3 and codec — all strictly
  * lower ranks — and deliberately on nothing that knows what a test IS: it

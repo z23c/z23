@@ -5834,6 +5834,7 @@ $(BIN_DIR)/gate_receipt: $(GATE_RECEIPT_SRCS) tools/agent/gate_receipt.h
 # their declared direct dependencies.  They never open a node datadir.
 ZCODE_PACKAGE_BASE_TEST_BIN := $(BIN_DIR)/zcode-package-base-test
 ZCODE_PACKAGE_SHA3_TEST_BIN := $(BIN_DIR)/zcode-package-sha3-test
+ZCODE_PACKAGE_MMB_TEST_BIN := $(BIN_DIR)/zcode-package-mmb-test
 ZCODE_PACKAGE_MLKEM_TEST_BIN := $(BIN_DIR)/zcode-package-mlkem-test
 ZCODE_PACKAGE_SLHDSA_TEST_BIN := $(BIN_DIR)/zcode-package-slhdsa-test
 ZCODE_PACKAGE_CODEC_TEST_BIN := $(BIN_DIR)/zcode-package-codec-test
@@ -5862,6 +5863,16 @@ $(ZCODE_PACKAGE_SHA3_TEST_BIN): platform/modules/sha3/tests/test_sha3.c \
 	@mkdir -p $(dir $@)
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -Iplatform/modules/sha3/include -Iplatform/modules/base/include -o $@ $^
+
+.PHONY: test-mmb
+test-mmb: $(ZCODE_PACKAGE_MMB_TEST_BIN)
+	@$(ZCODE_PACKAGE_MMB_TEST_BIN)
+$(ZCODE_PACKAGE_MMB_TEST_BIN): platform/modules/mmb/tests/test_mmb_generic.c \
+		platform/modules/mmb/src/mmb_generic.c platform/modules/sha3/src/sha3.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
+	    -Iplatform/modules/mmb/include -Iplatform/modules/sha3/include \
+	    -Iplatform/modules/base/include -o $@ $^
 
 zcode-package-mlkem-test: $(ZCODE_PACKAGE_MLKEM_TEST_BIN)
 	@$(ZCODE_PACKAGE_MLKEM_TEST_BIN)

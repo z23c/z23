@@ -41,7 +41,7 @@ static const struct ci_module_context k_modules[] = {
     {"install", "platform"}, {"json", "platform"},
     {"kernel", "engine"}, {"keys", "wallet"}, {"kpi", "cognition"},
     {"metaverse", "commons"}, {"metrics", "engine"}, {"mlkem", "platform"},
-    {"mining", "core"}, {"net", "core"}, {"noise", "core"},
+    {"mmb", "platform"}, {"mining", "core"}, {"net", "core"}, {"noise", "core"},
     {"ontology", "cognition"}, {"overlay", "engine"},
     {"platform", "platform"}, {"policy", "core"},
     {"presentation", "explorer"}, {"primitives", "core"},
