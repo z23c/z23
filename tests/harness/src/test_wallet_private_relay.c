@@ -73,6 +73,7 @@
 #include "storage/coins_kv.h"
 #include "storage/progress_store.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
@@ -853,9 +854,6 @@ static int wprt_case_delay(void)
     ok = ok && wprt_build(&f, 0x53, NULL, 0, &wtx);
     struct wpr *r = wpr_global();
     int64_t lo = INT64_MAX, hi = 0;
-    struct wpr_env quiet_env = r->env;
-    quiet_env.datadir = NULL;  /* 800 durable writes would only time the disk */
-    wpr_configure(r, WPR_MODE_PRIVATE, &quiet_env);
     bool in_range = ok;
     for (int i = 0; ok && i < 400; i++) {
         wprt_fill = -1;
@@ -2017,6 +2015,8 @@ static int wprt_case_expiry_disk_full(void)
     ok = ok && wprt_add_peer(&f, WPRT_ONION_OUT) &&
          wprt_rpc_send(&f, false, 10.0, &id);
     int e = (int)wprt_expiry_of(&f, &id, &spent);
+    struct wpr *relay = wpr_global();
+    relay->env.node_db = &f.ndb;
     f.ndb.open = false;
     wprt_tick_at_height(&f, e + WPR_EXPIRY_MARGIN_BLOCKS + 1);
     bool found = false;
@@ -2024,6 +2024,13 @@ static int wprt_case_expiry_disk_full(void)
                 ok && wprt_state(&id, &found) != WPR_EXPIRED && found,
                 &failures);
     atomic_fetch_add(&wprt_now, (WPR_RETRY_S + 1) * 1000);
+    relay->env.node_db = NULL;
+    struct wpr_tick_result tick;
+    wpr_tick(relay, e + WPR_EXPIRY_MARGIN_BLOCKS + 2, &tick);
+    relay->env.node_db = &f.ndb;
+    wprt_report("an expiry delete retry waits when the relay has no database",
+                ok && wpr_disk_retry(relay, &id) && tick.num_expired == 0,
+                &failures);
     wprt_tick_at_height(&f, e + WPR_EXPIRY_MARGIN_BLOCKS + 2);
     wprt_report("a second tick with the database still refusing does not "
                 "either, and the status says it is retried",
@@ -3062,6 +3069,11 @@ static int wprt_case_resume_reserves_notes(void)
     wallet_rpc_context_set_base(NULL, NULL, NULL, NULL, NULL, NULL);
     wallet_rpc_context_set_node_db(NULL);
     wprt_restart_relay(&f);
+    f.ndb.open = false;
+    bool refused = ok && !wpr_resume(wpr_global()).ok;
+    f.ndb.open = true;
+    wprt_report("a failed note reservation leaves the recorded send pending",
+                refused && wprt_pending_mark(&f, &wtx.tx.hash) == ' ', &failures);
     bool resumed = ok && wpr_resume(wpr_global()).ok;
     bool free_after = ok && wprt_note_free(&f);
     wprt_report("before the resume the crash left the note free",
@@ -3168,6 +3180,11 @@ static int wprt_case_handed_saved_first(void)
     wprt_report("with the pending record unwritable nothing is pushed",
                 ok && wprt_count(onion, "tx") == 0 &&
                     wprt_attempts(&id) == 0, &failures);
+    wpr_global()->datadir[0] = '\0';
+    wprt_run((int64_t)WPR_RETRY_S * 1000 + WPR_DELAY_MAX_MS, -1);
+    wprt_report("without a datadir no handed intent is recorded or pushed",
+                ok && wprt_count(onion, "tx") == 0 && wprt_attempts(&id) == 0,
+                &failures);
     snprintf(wpr_global()->datadir, sizeof(wpr_global()->datadir), "%s",
              f.dir);
     wprt_run((int64_t)WPR_RETRY_S * 1000 + 2 * WPR_DELAY_MAX_MS, -1);
@@ -3772,7 +3789,7 @@ static int wprt_u_case_null_arguments(void)
 {
     int failures = 0;
     struct wprt_u u;
-    if (!wprt_u_open(&u, false))
+    if (!wprt_u_open(&u, true))
         return wprt_u_open_failed(&u, failures);
     struct uint256 id = wprt_u_id(0x31, 0);
     struct uint256 other = wprt_u_id(0x32, 0);
@@ -3873,7 +3890,7 @@ static int wprt_u_case_delay_and_fields(void)
 {
     int failures = 0;
     struct wprt_u u;
-    if (!wprt_u_open(&u, false))
+    if (!wprt_u_open(&u, true))
         return wprt_u_open_failed(&u, failures);
     static const uint8_t mixed[8] = { 0x12, 0x34, 0x56, 0x78,
                                       0x9A, 0xBC, 0xDE, 0xF0 };
@@ -4124,7 +4141,7 @@ static int wprt_u_case_slot_reuse(void)
 {
     int failures = 0;
     struct wprt_u u;
-    if (!wprt_u_open(&u, false))
+    if (!wprt_u_open(&u, true))
         return wprt_u_open_failed(&u, failures);
     wprt_u_fill_table(u.r);
     /* Scan order: expired 50 (seen 100), seen 100 (500), expired 150 (50),
@@ -4159,7 +4176,7 @@ static int wprt_u_case_dirty_free_slot(void)
 {
     int failures = 0;
     struct wprt_u u;
-    if (!wprt_u_open(&u, false))
+    if (!wprt_u_open(&u, true))
         return wprt_u_open_failed(&u, failures);
     u.r->entries[0].disk_retry = true;
     u.r->entries[0].held = true;
@@ -4207,9 +4224,7 @@ static struct uint256 wprt_u_hex_id(char fill)
     return id;
 }
 
-/* Only the three good lines may come back. Every bad one has a character
- * outside 0-9a-f at an edge of its range, or a wrong length or prefix. The
- * last good line has no trailing newline. */
+/* Malformed digit, length and prefix fixtures mixed with three valid rows. */
 static const struct wprt_hand wprt_hand_lines[] = {
     { "x", '1', 64, 99, 0, true },
     { "x", '2', 64, 0, 'g', false },
@@ -4278,16 +4293,22 @@ static int wprt_u_case_hand_written(void)
     static char file[4096];
     size_t len = wprt_u_hand_file(file);
     bool put = wprt_u_put(&u, file, len);
-    bool resumed = prepared && put && wpr_resume(u.r).ok;
-    wprt_report("reading a record back restores exactly the well-formed "
-                "expired lines, however the bad ones are malformed, with a "
-                "clean entry each, including a last line with no newline",
-                resumed && wprt_u_hand_restored(&u), &failures);
-    wprt_report("the restored record is rewritten as three expired lines, "
-                "and the lock is released",
-                resumed && wprt_u_slurp(&u) ==
-                    (long)(WPRT_U_HDR_LEN + 3 * 66) && wprt_lock_free(u.r),
+    bool refused = prepared && put && !wpr_resume(u.r).ok;
+    wprt_report("malformed pending rows leave the entire file and queue intact",
+                refused && wprt_u_used(u.r) == 1 && ed->state == WPR_PREPARED &&
+                wprt_u_slurp(&u) == (long)len &&
+                memcmp(wprt_u_buf, file, len) == 0 && wprt_lock_free(u.r),
                 &failures);
+    len = WPRT_U_HDR_LEN;
+    for (size_t i = 0; i < sizeof(wprt_hand_lines) / sizeof(wprt_hand_lines[0]); ++i) {
+        if (!wprt_hand_lines[i].want)
+            continue;
+        len += wprt_u_hand_line(file + len, &wprt_hand_lines[i]);
+        file[len++] = '\n';
+    }
+    bool resumed = wprt_u_put(&u, file, len) && wpr_resume(u.r).ok;
+    wprt_report("valid expired rows restore with fresh state",
+                resumed && wprt_u_hand_restored(&u), &failures);
     wprt_u_close(&u);
     return failures;
 }
@@ -4341,11 +4362,14 @@ static int wprt_u_case_overlong_record(void)
         return wprt_u_open_failed(&u, failures);
     static char file[20000];
     size_t len = wprt_u_full_file(file, 0);
-    bool resumed = wprt_u_put(&u, file, len) && wpr_resume(u.r).ok;
-    wprt_report("a record with more lines than the table holds is read "
-                "without overrunning it; the wallet holds none of them, so "
-                "none is kept",
-                resumed && wprt_u_used(u.r) == 0 && wprt_lock_free(u.r),
+    bool refused = wprt_u_put(&u, file, len) && !wpr_resume(u.r).ok;
+    struct uint256 id = wprt_u_id(0x95, 0);
+    bool prepare_refused = !wpr_prepare(u.r, &id).ok;
+    wprt_report("an overflowing record blocks resume and new writes "
+                "and preserves every byte",
+                refused && prepare_refused && wprt_u_used(u.r) == 0 &&
+                wprt_u_slurp(&u) == (long)len &&
+                memcmp(wprt_u_buf, file, len) == 0 && wprt_lock_free(u.r),
                 &failures);
     wprt_u_close(&u);
     return failures;
@@ -4368,13 +4392,31 @@ static bool wprt_u_resume_finds_nothing(struct wprt_u *u)
     return ok && wprt_u_used(u->r) == 0 && wprt_lock_free(u->r);
 }
 
-static bool wprt_u_resume_forgets(struct wprt_u *u)
+static bool wprt_u_resume_requires_wallet(struct wprt_u *u)
 {
     struct uint256 id = wprt_u_id(0x91, 0);
     bool prepared = wpr_prepare(u->r, &id).ok;
-    bool ok = prepared && wprt_u_entry(u->r, &id) && wpr_resume(u->r).ok;
-    return ok && !wprt_u_entry(u->r, &id) && wprt_u_file_is(u, NULL, 0) &&
-           wprt_lock_free(u->r);
+    bool refused = prepared && !wpr_resume(u->r).ok;
+    struct wprt_line row = { 0, &id };
+    bool kept = refused && wprt_u_entry(u->r, &id) && wprt_u_file_is(u, &row, 1);
+    struct wallet *wallet = zcl_calloc(1, sizeof(*wallet), "wprt_empty_wallet");
+    if (!wallet)
+        return false;
+    wallet_init(wallet);
+    struct wpr_env env = { .wallet = wallet, .datadir = u->dir };
+    wpr_configure(u->r, WPR_MODE_PRIVATE, &env);
+    bool db_required = !wpr_resume(u->r).ok && wprt_u_file_is(u, &row, 1);
+    struct node_db db;
+    bool opened = node_db_open(&db, ":memory:");
+    env.node_db = opened ? &db : NULL;
+    wpr_configure(u->r, WPR_MODE_PRIVATE, &env);
+    bool resumed = opened && wpr_resume(u->r).ok;
+    if (opened)
+        node_db_close(&db);
+    wallet_free(wallet);
+    free(wallet);
+    return kept && db_required && resumed && !wprt_u_entry(u->r, &id) &&
+           wprt_u_file_is(u, NULL, 0) && wprt_lock_free(u->r);
 }
 
 static int wprt_u_case_resume_nothing(void)
@@ -4385,16 +4427,218 @@ static int wprt_u_case_resume_nothing(void)
     bool b = wprt_u_open(&dir, true);
     wprt_report("a relay without a data directory resumes nothing",
                 a && wprt_u_resume_finds_nothing(&none), &failures);
+    struct uint256 id = wprt_u_id(0x98, 0);
+    struct zcl_result prep = a ? wpr_prepare(none.r, &id) : ZCL_OK;
+    wprt_report("prepare without a data directory refuses durability and leaves no entry",
+                !prep.ok && prep.code == -4 && wprt_u_used(none.r) == 0 &&
+                    wprt_lock_free(none.r), &failures);
     wprt_report("a data directory without a record resumes nothing",
                 b && wprt_u_resume_finds_nothing(&dir), &failures);
-    wprt_report("a recorded send the wallet does not hold is dropped from "
-                "the table and the record",
-                b && wprt_u_resume_forgets(&dir), &failures);
+    wprt_report("resume keeps the send until wallet memory and the database confirm absence",
+                b && wprt_u_resume_requires_wallet(&dir), &failures);
     wprt_u_close(&none);
     wprt_u_close(&dir);
     return failures;
 }
 
+static int wprt_u_case_relay_bounds(void)
+{
+    int failures = 0;
+    struct wprt_u u;
+    if (!wprt_u_open(&u, true))
+        return wprt_u_open_failed(&u, failures);
+    struct transaction tx;
+    transaction_init(&tx);
+    tx.hash = wprt_u_id(0x92, 0);
+    atomic_store(&wprt_now, INT64_MAX - WPR_DELAY_MIN_MS + 1);
+    bool overflow = !wpr_enqueue(u.r, &tx).ok;
+    wprt_report("an overflowing delay leaves the queue untouched",
+                overflow && !wprt_u_entry(u.r, &tx.hash) && wprt_lock_free(u.r),
+                &failures);
+
+    atomic_store(&wprt_now, -1);
+    tx.hash = wprt_u_id(0x93, 0);
+    struct zcl_result prep = wpr_prepare(u.r, &tx.hash);
+    wprt_report("a negative clock refuses prepare before recording anything",
+                !prep.ok && prep.code == -3 && !wprt_u_entry(u.r, &tx.hash) &&
+                    wprt_u_slurp(&u) < 0 && wprt_lock_free(u.r), &failures);
+    bool negative = !wpr_enqueue(u.r, &tx).ok;
+    wprt_report("a negative clock cannot schedule a relay",
+                negative && !wprt_u_entry(u.r, &tx.hash), &failures);
+
+    atomic_store(&wprt_now, 10000);
+    tx.hash = wprt_u_id(0x94, 0);
+    bool enqueued = wpr_enqueue(u.r, &tx).ok;
+    struct wpr_entry *e = wprt_u_entry(u.r, &tx.hash);
+    if (e)
+        e->last_attempt_ms = 20000;
+    struct wpr_status status;
+    wpr_status_snapshot(u.r, &status);
+    bool clock_clamped = false;
+    for (size_t i = 0; i < status.num_entries; ++i) {
+        if (uint256_eq(&status.entries[i].txid, &tx.hash))
+            clock_clamped = status.entries[i].seconds_since_attempt == 0;
+    }
+    wprt_report("status clamps elapsed time after a backward clock",
+                enqueued && clock_clamped, &failures);
+    transaction_free(&tx);
+    wprt_u_close(&u);
+    return failures;
+}
+
+static int wprt_u_case_truncated_datadir(void)
+{
+    int failures = 0;
+    struct wprt_u u;
+    if (!wprt_u_open(&u, true))
+        return wprt_u_open_failed(&u, failures);
+    /* Truncation would leave the existing fixture directory as the target. */
+    char datadir[sizeof(u.r->datadir) + 1];
+    size_t prefix = strlen(u.dir);
+    memcpy(datadir, u.dir, prefix);
+    memset(datadir + prefix, '/', sizeof(datadir) - prefix - 2);
+    datadir[sizeof(datadir) - 2] = 'z';
+    datadir[sizeof(datadir) - 1] = '\0';
+    wprt_u_reconfigure(&u, datadir);
+    struct uint256 id = wprt_u_id(0x96, 0);
+    bool resume_refused = !wpr_resume(u.r).ok;
+    bool prepare_refused = !wpr_prepare(u.r, &id).ok;
+    wprt_report("an overlong datadir keeps private mode and cannot write to its truncated path",
+                resume_refused && prepare_refused && wprt_u_slurp(&u) < 0 &&
+                wpr_get_mode(u.r) == WPR_MODE_PRIVATE && wprt_lock_free(u.r),
+                &failures);
+    wprt_u_close(&u);
+    return failures;
+}
+
+
+static int wprt_case_retry_bounds(void)
+{
+    int failures = 0;
+    struct wprt_fx f;
+    bool ready = wprt_wallet_ready(&f, WPR_MODE_PRIVATE, 1, false);
+    struct p2p_node *peer = ready ? wprt_add_peer(&f, WPRT_ONION_OUT) : NULL;
+    struct uint256 id;
+    bool sent = peer && wprt_rpc_send(&f, false, 10.0, &id);
+    struct wpr_entry *e = sent ? wprt_u_entry(wpr_global(), &id) : NULL;
+    if (!e) {
+        wprt_report("retry bounds fixture", false, &failures);
+        wprt_close(&f);
+        return failures;
+    }
+
+    int64_t due = e->due_ms;
+    e->last_attempt_ms = due + 1;
+    e->attempts = UINT32_MAX;
+    atomic_store(&wprt_now, due);
+    struct wpr_tick_result out;
+    wpr_tick(wpr_global(), -1, &out);
+    wprt_report("a backward clock cannot trigger a retry",
+                out.pushed == 0 && wprt_count(peer, "tx") == 0, &failures);
+
+    atomic_store(&wprt_now, INT64_MAX - 1);
+    wpr_tick(wpr_global(), -1, &out);
+    wprt_report("a successful handoff saturates attempts and parks an overflowing resend",
+                out.pushed == 1 && e->attempts == UINT32_MAX &&
+                e->state == WPR_SENT && e->due_ms < 0, &failures);
+    atomic_store(&wprt_now, INT64_MAX);
+    wpr_tick(wpr_global(), -1, &out);
+    wprt_report("the next tick at the clock limit leaves the send pending",
+                out.pushed == 0 && e->state == WPR_SENT &&
+                wprt_count(peer, "tx") == 1, &failures);
+    wprt_close(&f);
+    return failures;
+}
+
+static int wprt_case_relay_copy_oom(void)
+{
+    int failures = 0;
+    struct wprt_fx f;
+    bool ready = wprt_wallet_ready(&f, WPR_MODE_PRIVATE, 1, false);
+    struct p2p_node *peer = ready ? wprt_add_peer(&f, WPRT_ONION_OUT) : NULL;
+    struct uint256 id;
+    bool queued = peer && wprt_rpc_send(&f, false, 10.0, &id);
+    struct wpr_entry *e = queued ? wprt_u_entry(wpr_global(), &id) : NULL;
+    if (!e) {
+        wprt_report("relay copy allocation fixture", false, &failures);
+        wprt_close(&f);
+        return failures;
+    }
+
+    struct wpr_tick_result out;
+    atomic_store(&wprt_now, e->due_ms);
+    zcl_alloc_fault_fail_next("tx_vout");
+    wpr_tick(wpr_global(), -1, &out);
+    zcl_alloc_fault_clear();
+    wprt_report("a failed pool copy cannot hand off bytes or count an attempt",
+                out.pushed == 0 && e->attempts == 0 &&
+                !e->handed && wprt_count(peer, "tx") == 0, &failures);
+
+    wprt_restart_relay(&f);
+    zcl_alloc_fault_fail_next("tx_vout");
+    bool refused = !wpr_resume(wpr_global()).ok;
+    zcl_alloc_fault_clear();
+    wprt_report("an unreadable wallet copy preserves the disk record for a retry",
+                refused && wprt_pending_mark(&f, &id) == ' ' &&
+                wprt_lock_free(wpr_global()), &failures);
+    bool resumed = wpr_resume(wpr_global()).ok;
+    wprt_report("resume recovers after the copy failure clears",
+                resumed && wprt_u_entry(wpr_global(), &id) &&
+                wprt_pending_mark(&f, &id) == ' ', &failures);
+    wprt_close(&f);
+    return failures;
+}
+
+static int wprt_case_expiry_retry_bounds(void)
+{
+    int failures = 0;
+    struct wprt_fx f;
+    bool ready = wprt_wallet_ready(&f, WPR_MODE_PRIVATE, 1, false);
+    wprt_overwinter_on(&f);
+    struct uint256 id;
+    bool queued = ready && wprt_rpc_send(&f, false, 10.0, &id);
+    struct wpr_entry *e = queued ? wprt_u_entry(wpr_global(), &id) : NULL;
+    if (!e) {
+        wprt_report("expiry retry bounds fixture", false, &failures);
+        wprt_close(&f);
+        return failures;
+    }
+    atomic_store(&wprt_now, INT64_MAX - 1);
+    struct wpr_tick_result out;
+    wpr_tick(wpr_global(), INT_MAX, &out);
+    wprt_report("maximal wallet height expires safely and parks an overflowing retry",
+                out.num_expired == 1 && e->expired && e->retry_ms < 0, &failures);
+    atomic_store(&wprt_now, INT64_MAX);
+    wpr_tick(wpr_global(), INT_MAX, &out);
+    wprt_report("an unrepresentable expiry backoff cannot cause repeated rollback",
+                out.num_expired == 0 && e->expired &&
+                wprt_pending_mark(&f, &id) == ' ', &failures);
+    wprt_close(&f);
+    return failures;
+}
+
+static int wprt_u_case_forget_retry(void)
+{
+    int failures = 0;
+    struct wprt_u u;
+    if (!wprt_u_open(&u, true))
+        return wprt_u_open_failed(&u, failures);
+    struct uint256 id = wprt_u_id(0x97, 0);
+    struct wprt_line row = { 0, &id };
+    bool prepared = wpr_prepare(u.r, &id).ok;
+    wprt_u_reconfigure(&u, "/nonexistent/wprt-forget-refused");
+    wpr_forget(u.r, &id);
+    wprt_report("an unwritable forget retires the in-memory send and keeps the disk retry",
+                prepared && !wprt_u_entry(u.r, &id) && u.r->persist_dirty &&
+                wprt_u_file_is(&u, &row, 1) && wprt_lock_free(u.r), &failures);
+    wprt_u_reconfigure(&u, u.dir);
+    struct wpr_tick_result out;
+    wpr_tick(u.r, -1, &out);
+    wprt_report("a later tick durably completes the forget",
+                !u.r->persist_dirty && wprt_u_file_is(&u, NULL, 0), &failures);
+    wprt_u_close(&u);
+    return failures;
+}
 
 static int wprt_units_run(void)
 {
@@ -4410,6 +4654,9 @@ static int wprt_units_run(void)
     failures += wprt_u_case_full_record();
     failures += wprt_u_case_overlong_record();
     failures += wprt_u_case_resume_nothing();
+    failures += wprt_u_case_relay_bounds();
+    failures += wprt_u_case_truncated_datadir();
+    failures += wprt_u_case_forget_retry();
     return failures;
 }
 
@@ -4504,6 +4751,9 @@ int test_wallet_private_relay(void)
     failures += wprt_units_run();
     failures += wprt_case_resume_refused_by_pool();
     failures += wprt_case_resume_confirmed_once();
+    failures += wprt_case_retry_bounds();
+    failures += wprt_case_relay_copy_oom();
+    failures += wprt_case_expiry_retry_bounds();
     failures += wprt_case_public_witness();
     failures += wprt_case_private_send();
     failures += wprt_case_delay();
