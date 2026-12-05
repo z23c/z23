@@ -1,0 +1,418 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
+ * Purpose: rootless publication and verified restore of sealed warm objects. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+#include "dev_proof_warm_seal.h"
+
+#include <stdio.h>
+
+static bool warm_result(char *why, size_t cap, const char *failure)
+{
+    if (why && cap)
+        (void)snprintf(why, cap, "%s", failure ? failure : "");
+    return failure == NULL;
+}
+
+#if !defined(_WIN32)
+#include "base/hex.h"
+#include "base/serialize_le.h"
+#include "platform/file_clone.h"
+#include "platform/rng.h"
+#include "sha3/sha3.h"
+#include "slhdsa/slhdsa.h"
+#include "util/write_all.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum {
+    WARM_DIGEST = SHA3_256_OUTPUT_SIZE,
+    WARM_LENGTH = 2 * WARM_DIGEST,
+    WARM_MESSAGE = WARM_LENGTH + 8,
+    WARM_SIGNATURE = ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE,
+    WARM_SEAL = WARM_MESSAGE + WARM_SIGNATURE,
+    WARM_NAME = 2 * WARM_DIGEST + sizeof(".seal")
+};
+
+static const uint8_t warm_domain[] = "z23.warm_obj.pq.v1";
+static const char warm_prefix[] = ".z23-warm-";
+
+struct warm_stage {
+    int fd;
+    char leaf[sizeof(warm_prefix) + 32];
+};
+
+static bool warm_equal(const uint8_t *a, const uint8_t *b, size_t len)
+{
+    volatile uint8_t difference = 0;
+    for (size_t i = 0; i < len; ++i)
+        difference = (uint8_t)(difference | (a[i] ^ b[i]));
+    return difference == 0;
+}
+
+static bool warm_key_valid(const struct zcl_dev_warm_key *key)
+{
+    static const uint8_t zero[WARM_DIGEST] = {0};
+    return key && !warm_equal(key->closure_sha3, zero, sizeof(zero));
+}
+
+static void warm_name(char name[WARM_NAME], const uint8_t digest[WARM_DIGEST],
+                      const char *suffix)
+{
+    zcl_hex_encode(digest, WARM_DIGEST, name);
+    (void)snprintf(name + 2 * WARM_DIGEST, sizeof(".seal"), "%s", suffix);
+}
+
+static int warm_open_dir(const char *path, size_t len)
+{
+    char dir[PATH_MAX];
+    while (len > 1 && path[len - 1] == '/')
+        --len;
+    if (len == 0 || len >= sizeof(dir))
+        return -1;
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    return open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int warm_open_regular(int dir, const char *leaf, struct stat *st)
+{
+    int fd = openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_size >= 0)
+        return fd;
+    (void)close(fd);
+    return -1;
+}
+
+/* An unrelated uid must be unable to replace our staged directory entry.
+ * A sticky directory owned by root or this uid also protects our files. */
+static bool warm_can_publish(int dir)
+{
+    struct stat st;
+    return fstat(dir, &st) == 0 &&
+           (st.st_uid == geteuid() || st.st_uid == 0) &&
+           ((st.st_mode & 0022) == 0 || (st.st_mode & S_ISVTX) != 0);
+}
+
+static ssize_t warm_read(int fd, void *buf, size_t count)
+{
+    ssize_t n;
+    do {
+        n = read(fd, buf, count);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static bool warm_read_exact(int fd, uint8_t *buf, size_t len)
+{
+    while (len) {
+        ssize_t n = warm_read(fd, buf, len);
+        if (n <= 0)
+            return false; // raw-return-ok:read-failure-reported-by-api
+        buf += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool warm_eof(int fd)
+{
+    uint8_t extra;
+    return warm_read(fd, &extra, 1) == 0;
+}
+
+static bool warm_hash_copy(int src, int dst, uint64_t len, uint8_t digest[WARM_DIGEST])
+{
+    uint8_t buf[64 * 1024];
+    struct sha3_256_ctx hash;
+    sha3_256_init(&hash);
+    while (len) {
+        size_t count = len < sizeof(buf) ? (size_t)len : sizeof(buf);
+        if (!warm_read_exact(src, buf, count))
+            return false; // raw-return-ok:object-read-failure-reported-by-api
+        if (dst >= 0 && !zcl_write_all(dst, buf, count))
+            return false; // raw-return-ok:object-write-failure-reported-by-api
+        sha3_256_write(&hash, buf, count);
+        len -= count;
+    }
+    sha3_256_finalize(&hash, digest);
+    return warm_eof(src);
+}
+
+static bool warm_transfer(int src, int dst, uint64_t len, uint8_t digest[WARM_DIGEST])
+{
+#if defined(__linux__)
+    /* Hash the cloned inode. Reading src again could authenticate different
+     * bytes if its writer changed it after FICLONE. */
+    enum platform_file_clone_result cloned = platform_file_clone_fd(src, dst);
+    if (cloned == PLATFORM_FILE_CLONE_CLONED)
+        return warm_hash_copy(dst, -1, len, digest);
+    if (cloned != PLATFORM_FILE_CLONE_UNAVAILABLE)
+        return false; // raw-return-ok:clone-failure-reported-by-api
+#endif
+    /* The copy loop hashes exactly the buffers it writes. */
+    return warm_hash_copy(src, dst, len, digest);
+}
+
+static bool warm_random(void *ctx, uint8_t *out, size_t len)
+{
+    (void)ctx;
+    return rng_host_fill(out, len);
+}
+
+static bool warm_stage_open(int dir, struct warm_stage *stage)
+{
+    char leaf[sizeof(stage->leaf)];
+    memcpy(leaf, warm_prefix, sizeof(warm_prefix) - 1);
+    for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+        uint8_t nonce[16];
+        if (!rng_host_fill(nonce, sizeof(nonce)))
+            break;
+        zcl_hex_encode(nonce, sizeof(nonce), leaf + sizeof(warm_prefix) - 1);
+        int fd = openat(dir, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+        if (fd >= 0) {
+            stage->fd = fd;
+            memcpy(stage->leaf, leaf, sizeof(leaf));
+            return true;
+        }
+        if (errno != EEXIST)
+            break;
+    }
+    return false; // raw-return-ok:stage-open-failure-reported-by-api
+}
+
+static void warm_stage_discard(int dir, struct warm_stage *stage)
+{
+    if (stage->fd >= 0)
+        (void)close(stage->fd);
+    if (stage->leaf[0])
+        (void)unlinkat(dir, stage->leaf, 0);
+}
+
+static bool warm_stage_publish(int dir, struct warm_stage *stage, const char *leaf)
+{
+    struct stat opened, named;
+    if (fsync(stage->fd) != 0 || fstat(stage->fd, &opened) != 0 ||
+        fstatat(dir, stage->leaf, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+        opened.st_nlink != 1 || opened.st_dev != named.st_dev ||
+        opened.st_ino != named.st_ino)
+        return false; // raw-return-ok:stage-sync-or-identity-failure-reported-by-api
+    int rc = close(stage->fd);
+    stage->fd = -1;
+    if (rc != 0 || renameat(dir, stage->leaf, dir, leaf) != 0)
+        return false; // raw-return-ok:publish-failure-reported-by-api
+    stage->leaf[0] = '\0';
+    return true;
+}
+
+static const char *warm_store(int dir, const uint8_t sk[96],
+                              const struct zcl_dev_warm_key *key, int src, uint64_t len,
+                              struct warm_stage *obj, struct warm_stage *record)
+{
+    uint8_t seal[WARM_SEAL];
+    uint8_t *digest = seal + WARM_DIGEST;
+    if (!warm_stage_open(dir, obj) || !warm_transfer(src, obj->fd, len, digest))
+        return "cannot stage source object bytes";
+
+    memcpy(seal, key->closure_sha3, WARM_DIGEST);
+    zcl_write_u64_le(seal + WARM_LENGTH, len);
+    if (zcl_slhdsa_sign(ZCL_SLHDSA_SHAKE_192S, sk, ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE,
+                       seal, WARM_MESSAGE, warm_domain, sizeof(warm_domain) - 1,
+                       warm_random, NULL, seal + WARM_MESSAGE, WARM_SIGNATURE) != ZCL_SLHDSA_OK)
+        return "cannot sign warm object seal";
+    if (!warm_stage_open(dir, record) || !zcl_write_all(record->fd, seal, sizeof(seal)))
+        return "cannot stage warm object seal";
+
+    char object_name[WARM_NAME], seal_name[WARM_NAME];
+    warm_name(object_name, digest, ".o");
+    warm_name(seal_name, key->closure_sha3, ".seal");
+    /* The durable object goes first. Until the seal rename, readers see the
+     * previous seal or a miss. Concurrent writers can only replace a digest
+     * entry with the same bytes. A failed publication can leave an unused
+     * complete object, which another seal may already reference. */
+    if (!warm_stage_publish(dir, obj, object_name) || fsync(dir) != 0)
+        return "cannot publish durable warm object";
+    if (!warm_stage_publish(dir, record, seal_name))
+        return "cannot publish warm object seal";
+    return fsync(dir) == 0 ? NULL : "warm seal published but directory sync failed";
+}
+
+static const char *warm_load_seal(int dir, const uint8_t pk[48],
+                                  const struct zcl_dev_warm_key *key,
+                                  uint8_t seal[WARM_SEAL])
+{
+    char name[WARM_NAME];
+    warm_name(name, key->closure_sha3, ".seal");
+    struct stat st;
+    int fd = warm_open_regular(dir, name, &st);
+    if (fd < 0)
+        return "cannot open regular warm seal";
+    bool ok = (uint64_t)st.st_size == WARM_SEAL &&
+              warm_read_exact(fd, seal, WARM_SEAL) && warm_eof(fd);
+    (void)close(fd);
+    if (!ok)
+        return "wrong warm seal size or incomplete read";
+    if (!warm_equal(seal, key->closure_sha3, WARM_DIGEST))
+        return "warm seal closure mismatch";
+    if (zcl_slhdsa_verify(ZCL_SLHDSA_SHAKE_192S, pk, ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE,
+                         seal, WARM_MESSAGE, warm_domain, sizeof(warm_domain) - 1,
+                         seal + WARM_MESSAGE, WARM_SIGNATURE) != ZCL_SLHDSA_OK)
+        return "warm seal signature refused";
+    return NULL;
+}
+
+static bool warm_cache_leaf(const char *leaf)
+{
+    size_t hex_len = 2 * WARM_DIGEST;
+    if (strlen(leaf) < hex_len)
+        return false; // raw-return-ok:short-leaf-outside-cache-namespace
+    for (size_t i = 0; i < hex_len; ++i) {
+        if (zcl_hex_nibble(leaf[i], true) < 0)
+            return false; // raw-return-ok:nonhex-leaf-outside-cache-namespace
+    }
+    return strcasecmp(leaf + hex_len, ".o") == 0 ||
+           strcasecmp(leaf + hex_len, ".seal") == 0;
+}
+
+static int warm_dest_dir(const char *path, const char **leaf, int cache_dir)
+{
+    const char *slash = strrchr(path, '/');
+    *leaf = slash ? slash + 1 : path;
+    if (!**leaf || strcmp(*leaf, ".") == 0 || strcmp(*leaf, "..") == 0 ||
+        strncasecmp(*leaf, warm_prefix, sizeof(warm_prefix) - 1) == 0)
+        return -1;
+    int dir = slash ? warm_open_dir(path, (size_t)(slash - path) + 1)
+                    : warm_open_dir(".", 1);
+    if (dir < 0 || !warm_cache_leaf(*leaf))
+        return dir;
+    struct stat a, b;
+    if (fstat(cache_dir, &a) == 0 && fstat(dir, &b) == 0 &&
+        (a.st_dev != b.st_dev || a.st_ino != b.st_ino))
+        return dir;
+    (void)close(dir);
+    return -1;
+}
+
+static const char *warm_restore_object(int src, uint64_t len, const uint8_t *digest,
+                                       int dir, const char *leaf)
+{
+    struct warm_stage stage = {.fd = -1};
+    uint8_t actual[WARM_DIGEST];
+    const char *failure = NULL;
+    if (!warm_stage_open(dir, &stage) || !warm_transfer(src, stage.fd, len, actual))
+        failure = "cannot stage verified warm object bytes";
+    else if (!warm_equal(actual, digest, sizeof(actual)))
+        failure = "warm object digest mismatch";
+    else if (!warm_stage_publish(dir, &stage, leaf))
+        failure = "cannot publish verified destination object";
+    warm_stage_discard(dir, &stage);
+    return failure;
+}
+
+static const char *warm_restore(int cache_dir, const uint8_t *pk,
+                                const struct zcl_dev_warm_key *key, const char *dest)
+{
+    uint8_t seal[WARM_SEAL];
+    const char *failure = warm_load_seal(cache_dir, pk, key, seal);
+    if (failure)
+        return failure;
+    char name[WARM_NAME];
+    const uint8_t *digest = seal + WARM_DIGEST;
+    uint64_t len = zcl_read_u64_le(seal + WARM_LENGTH);
+    warm_name(name, digest, ".o");
+    struct stat st;
+    int src = warm_open_regular(cache_dir, name, &st);
+    if (src < 0)
+        return "cannot open regular warm object";
+    if ((uint64_t)st.st_size != len) {
+        (void)close(src);
+        return "wrong warm object size";
+    }
+    const char *leaf;
+    int dir = warm_dest_dir(dest, &leaf, cache_dir);
+    failure = "unsafe destination directory or reserved destination name";
+    if (dir >= 0) {
+        if (warm_can_publish(dir))
+            failure = warm_restore_object(src, len, digest, dir, leaf);
+        (void)close(dir);
+    }
+    (void)close(src);
+    return failure;
+}
+#endif
+
+bool zcl_dev_warm_seal_store(const char *store_dir, const uint8_t sk[96],
+                            const struct zcl_dev_warm_key *key,
+                            const char *src_obj_path, char *why, size_t why_cap)
+{
+#if !defined(_WIN32)
+    if (!warm_key_valid(key))
+        return warm_result(why, why_cap, "warm seal requires a nonzero closure");
+    if (!store_dir || !sk || !src_obj_path)
+        return warm_result(why, why_cap, "missing warm store, secret key or source");
+    int dir = warm_open_dir(store_dir, strlen(store_dir));
+    if (dir < 0)
+        return warm_result(why, why_cap, "cannot open warm store directory");
+    if (!warm_can_publish(dir)) {
+        (void)close(dir);
+        return warm_result(why, why_cap, "unsafe warm store directory for publication");
+    }
+    struct warm_stage obj = {.fd = -1}, seal = {.fd = -1};
+    struct stat st;
+    int src = warm_open_regular(AT_FDCWD, src_obj_path, &st);
+    const char *failure = "cannot open regular source object";
+    if (src >= 0) {
+        failure = warm_store(dir, sk, key, src, (uint64_t)st.st_size, &obj, &seal);
+        (void)close(src);
+    }
+    warm_stage_discard(dir, &seal);
+    warm_stage_discard(dir, &obj);
+    (void)close(dir);
+    return warm_result(why, why_cap, failure);
+#else
+    (void)store_dir;
+    (void)sk;
+    (void)key;
+    (void)src_obj_path;
+    return warm_result(why, why_cap, "warm seal requires POSIX file operations");
+#endif
+}
+
+bool zcl_dev_warm_seal_restore(const char *store_dir, const uint8_t expected_pk[48],
+                              const struct zcl_dev_warm_key *key,
+                              const char *dest_obj_path, char *why, size_t why_cap)
+{
+#if !defined(_WIN32)
+    static const uint8_t zero[48] = {0};
+    if (!expected_pk || warm_equal(expected_pk, zero, sizeof(zero)))
+        return warm_result(why, why_cap, "warm seal requires a nonzero public key");
+    if (!warm_key_valid(key))
+        return warm_result(why, why_cap, "warm seal requires a nonzero closure");
+    if (!store_dir || !dest_obj_path)
+        return warm_result(why, why_cap, "missing warm store or destination");
+    int dir = warm_open_dir(store_dir, strlen(store_dir));
+    if (dir < 0)
+        return warm_result(why, why_cap, "cannot open warm store directory");
+    const char *failure = warm_restore(dir, expected_pk, key, dest_obj_path);
+    (void)close(dir);
+    return warm_result(why, why_cap, failure);
+#else
+    (void)store_dir;
+    (void)expected_pk;
+    (void)key;
+    (void)dest_obj_path;
+    return warm_result(why, why_cap, "warm seal requires POSIX file operations");
+#endif
+}
