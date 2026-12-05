@@ -1959,6 +1959,27 @@ static bool cr_ascii_lines_within(const char *out, size_t width)
     return true;
 }
 
+/* Collapse one rendered table line to single-spaced cells, starting at
+ * first_cell inside the line and stopping at its newline, so a header
+ * or a row can be compared to its cells in exact column order. */
+static void cr_collapse_cells(char *out, size_t cap, const char *first_cell)
+{
+    size_t n = 0;
+    bool gap = false;
+    for (; first_cell && *first_cell && *first_cell != '\n' && n + 1 < cap;
+         ++first_cell) {
+        if (*first_cell == ' ') {
+            gap = true;
+        } else {
+            if (gap && n > 0)
+                out[n++] = ' ';
+            gap = false;
+            out[n++] = *first_cell;
+        }
+    }
+    out[n] = '\0';
+}
+
 static int test_pcn_vitals_render(void)
 {
     int failures = 0;
@@ -2209,9 +2230,13 @@ static int test_pcn_place_render(void)
         const char *none =
             "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
             "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
-            "\"selected\":null,\"ranking\":["
-            "{\"peer\":\"small-box\",\"eligible\":false,\"exclude_reason\":\"insufficient_memory\"},"
-            "{\"peer\":\"off-box\",\"eligible\":false,\"exclude_reason\":\"unreachable\"}]}}";
+            "\"candidate_count\":2,\"eligible_count\":0,"
+            "\"selected\":null,\"advice\":\"no eligible peer available\","
+            "\"ranking\":["
+            "{\"peer\":\"small-box\",\"eligible\":false,\"exclude_reason\":\"insufficient_memory\","
+            "\"spare_cores_centi\":100,\"jobs_queued\":0,\"rtt_ms\":5},"
+            "{\"peer\":\"off-box\",\"eligible\":false,\"exclude_reason\":\"unreachable\","
+            "\"spare_cores_centi\":100,\"jobs_queued\":0,\"rtt_ms\":0}]}}";
         const char *started =
             "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
             "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
@@ -2222,6 +2247,7 @@ static int test_pcn_place_render(void)
             "\"operation\":\"wait\",\"job_id\":\"job-1\",\"state\":\"running\"}}";
         struct zcl_cli_render_env e = cr_env(100, false);
         char out[4096];
+        char cells[256];
         ASSERT(zcl_cli_render_doc(placed, strlen(placed), "dev.fleet.job", &e,
                                   out, sizeof(out)) > 0);
         ASSERT(strstr(out, "selected: fast-box-with-a-very-long-machine-name (score=795)") != NULL);
@@ -2229,8 +2255,11 @@ static int test_pcn_place_render(void)
         ASSERT(strstr(out, "no_route") != NULL);
         ASSERT(zcl_cli_render_doc(none, strlen(none), "dev.fleet.job", &e,
                                   out, sizeof(out)) > 0);
-        ASSERT(strstr(out, "selected: none") != NULL);
+        ASSERT(strstr(out, "selected: none\n") != NULL);
+        ASSERT(strstr(out, "advice: no eligible peer available\n") != NULL);
         ASSERT(strstr(out, "unreachable") && strstr(out, "insufficient_memory"));
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "off-box"));
+        ASSERT(strcmp(cells, "off-box unreachable - -") == 0);
         e = cr_env(40, false);
         ASSERT(zcl_cli_render_doc(placed, strlen(placed), "dev.fleet.job", &e,
                                   out, sizeof(out)) > 0);
@@ -2248,6 +2277,119 @@ static int test_pcn_place_render(void)
     return failures;
 }
 
+static int test_pcn_place_gpu_render(void)
+{
+    int failures = 0;
+    TEST("PCN placement renders the live GPU ranking and NO_ELIGIBLE_PEER error") {
+        const char *constrained =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
+            "\"candidate_count\":4,\"eligible_count\":1,"
+            "\"selected\":{\"peer\":\"gpu24\",\"peer_binary\":\"gpu24\",\"score\":795,"
+            "\"spare_cores_centi\":1200,\"jobs_queued\":0,\"rtt_ms\":12,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576,"
+            "\"reason\":\"score 795: 1200 spare centi-cores, 0 queued, 12 ms rtt\"},"
+            "\"ranking\":["
+            "{\"peer\":\"gpu24\",\"eligible\":true,\"score\":795,"
+            "\"spare_cores_centi\":1200,\"jobs_queued\":0,\"rtt_ms\":12,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576},"
+            "{\"peer\":\"gpu-unk\",\"eligible\":false,\"exclude_reason\":\"insufficient_vram\","
+            "\"spare_cores_centi\":800,\"jobs_queued\":0,\"rtt_ms\":20,"
+            "\"gpu_count\":2,\"gpu_available\":true,\"gpu_vram_mb\":0},"
+            "{\"peer\":\"cpu-fast\",\"eligible\":false,\"exclude_reason\":\"no_gpu\","
+            "\"spare_cores_centi\":900,\"jobs_queued\":0,\"rtt_ms\":8,"
+            "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vram_mb\":0},"
+            "{\"peer\":\"gpu8\",\"eligible\":false,\"exclude_reason\":\"insufficient_vram\","
+            "\"spare_cores_centi\":400,\"jobs_queued\":0,\"rtt_ms\":15,"
+            "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":8192}]}}";
+        /* A constrained all-excluded placement never answers ok:true with
+         * GPU exclusions: the producer fails with NO_ELIGIBLE_PEER, and
+         * render_result takes the error path before pcn_place() runs. */
+        const char *all_excluded =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":false,\"status\":\"failed\",\"error\":{"
+            "\"code\":\"NO_ELIGIBLE_PEER\",\"error_code\":\"NO_ELIGIBLE_PEER\","
+            "\"message\":\"no eligible peer available\",\"phase\":\"validate\","
+            "\"current_state\":\"REQUEST_FAILED\",\"retryable\":false,"
+            "\"human_action_required\":false,"
+            "\"next_action\":\"follow the first next command\","
+            "\"mutated\":false,\"evidence\":\"dev.fleet.job\","
+            "\"blockers\":[]},"
+            "\"next\":[{\"command\":\"discover.describe\","
+            "\"input\":{\"path\":\"dev.fleet.job\"},"
+            "\"reason\":\"inspect this command's contract and availability\"}]}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        char cells[256];
+        ASSERT(zcl_cli_render_doc(constrained, strlen(constrained),
+                                  "dev.fleet.job", &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "selected: gpu24 (score=795)") != NULL);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "MACHINE"));
+        ASSERT(strcmp(cells, "MACHINE ELIGIBILITY GPU SCORE") == 0);
+        ASSERT(strstr(out, "1x 24576M") != NULL);
+        ASSERT(strstr(out, "2x gpu") != NULL);
+        ASSERT(strstr(out, "1x 8192M") != NULL);
+        ASSERT(strstr(out, "no_gpu") && strstr(out, "insufficient_vram"));
+        ASSERT(strstr(out, "advice:") == NULL);
+        cr_collapse_cells(cells, sizeof(cells), strstr(out, "cpu-fast"));
+        ASSERT(strcmp(cells, "cpu-fast no_gpu - -") == 0);
+        ASSERT(cr_ascii_lines_within(out, 100));
+        ASSERT(zcl_cli_render_doc(all_excluded, strlen(all_excluded),
+                                  "dev.fleet.job", &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "error: NO_ELIGIBLE_PEER (validate)\n") != NULL);
+        ASSERT(strstr(out, "  no eligible peer available\n") != NULL);
+        ASSERT(strstr(out, "run: z23 discover describe dev.fleet.job\n") != NULL);
+        /* The error block wins: no placement table leaks through. */
+        ASSERT(strstr(out, "selected:") == NULL);
+        ASSERT(strstr(out, "advice:") == NULL);
+        ASSERT(strstr(out, "MACHINE") == NULL);
+        ASSERT(cr_ascii_lines_within(out, 100));
+        PASS();
+    }
+
+    TEST("PCN placement clamps advice at 40 columns and sanitizes hostile bytes") {
+        const char *hostile =
+            "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
+            "\"ok\":true,\"data_schema\":\"zcl.dev_job.v1\",\"data\":{"
+            "\"candidate_count\":2,\"eligible_count\":0,\"selected\":null,"
+            "\"advice\":\"no eligible peer \\u20ac\\u001b[2Javailable: widen the "
+            "constraints and retry\","
+            "\"ranking\":["
+            "{\"peer\":\"gpu\\u20acbox\\u001b[31m\",\"eligible\":false,"
+            "\"exclude_reason\":\"insufficient_vram\",\"spare_cores_centi\":800,"
+            "\"jobs_queued\":0,\"rtt_ms\":20,\"gpu_count\":1,"
+            "\"gpu_available\":true,\"gpu_vram_mb\":24576},"
+            "{\"peer\":\"cpu\\u20acflat\",\"eligible\":false,"
+            "\"exclude_reason\":\"no\\u001b[32m_gpu\",\"spare_cores_centi\":900,"
+            "\"jobs_queued\":0,\"rtt_ms\":8,\"gpu_count\":0,"
+            "\"gpu_available\":false,\"gpu_vram_mb\":0}]}}";
+        struct zcl_cli_render_env e = cr_env(100, false);
+        char out[4096];
+        ASSERT(zcl_cli_render_doc(hostile, strlen(hostile),
+                                  "dev.fleet.job", &e, out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 100));
+        for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
+            ASSERT(*p == '\n' || (*p >= 0x20 && *p <= 0x7e));
+        ASSERT(strstr(out, "selected: none\n") != NULL);
+        ASSERT(strstr(out, "gpu???box?[31m") != NULL);
+        ASSERT(strstr(out, "cpu???flat") != NULL);
+        ASSERT(strstr(out, "no?[32m_gpu") != NULL);
+        ASSERT(strstr(out, "1x 24576M") != NULL);
+        ASSERT(strstr(out, "advice: no eligible peer ????[2Javailable: widen "
+                      "the constraints and retry\n") != NULL);
+        e = cr_env(40, false);
+        ASSERT(zcl_cli_render_doc(hostile, strlen(hostile),
+                                  "dev.fleet.job", &e, out, sizeof(out)) > 0);
+        ASSERT(cr_ascii_lines_within(out, 40));
+        for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
+            ASSERT(*p == '\n' || (*p >= 0x20 && *p <= 0x7e));
+        ASSERT(strstr(out, "selected: none\n") != NULL);
+        ASSERT(strstr(out, "advice: no eligible peer ????[2Javailab~\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── group entry ───────────────────────────────────────────────────── */
 
 int test_cli_render(void)
@@ -2259,6 +2401,7 @@ int test_cli_render(void)
     failures += test_pcn_link_render();
     failures += test_pcn_route_render();
     failures += test_pcn_place_render();
+    failures += test_pcn_place_gpu_render();
     failures += test_next_input_cleanup(
         "next action: absent input initializes storage before cleanup", NULL);
     failures += test_next_input_cleanup(

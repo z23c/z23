@@ -149,6 +149,30 @@ static void pcn_gpu(char *out, size_t cap, const struct json_value *row)
         (void)snprintf(out, cap, "%lldx %s", (long long)count, vendor);
 }
 
+/* dev.fleet.job place summaries carry gpu_count, the boolean gpu_available
+ * and gpu_vram_mb, but never gpu_vendor: describe the GPU without one.
+ * A false gpu_available, a missing or zero gpu_count, or an absent,
+ * null or zero gpu_vram_mb each degrade to the shortest honest text. */
+static void pcn_place_gpu(char *out, size_t cap, const struct json_value *row)
+{
+    int64_t count = 0, avail_i = 0, vram = 0;
+    const struct json_value *available_value = json_get(row, "gpu_available");
+    bool available = available_value && available_value->type == JSON_BOOL
+                         ? json_get_bool(available_value)
+                         : pcn_int(row, "gpu_available", &avail_i) && avail_i > 0;
+    (void)pcn_int(row, "gpu_count", &count);
+    (void)pcn_int(row, "gpu_vram_mb", &vram);
+    if (!available || count <= 0) {
+        (void)snprintf(out, cap, "-");
+        return;
+    }
+    if (vram > 0)
+        (void)snprintf(out, cap, "%lldx %lldM", (long long)count,
+                       (long long)vram);
+    else
+        (void)snprintf(out, cap, "%lldx gpu", (long long)count);
+}
+
 static void pcn_vitals_row(char cells[PCN_VITALS_COLS][PCN_CELL_CAP],
                            const struct json_value *row)
 {
@@ -383,7 +407,7 @@ static void pcn_route(struct pcn_buf *b, const struct zcl_cli_render_env *env,
 static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                       const struct json_value *data)
 {
-    static const char *const headers[3] = {"MACHINE", "ELIGIBILITY", "SCORE"};
+    static const char *const headers[4] = {"MACHINE", "ELIGIBILITY", "GPU", "SCORE"};
     const struct json_value *ranking = json_get(data, "ranking");
     const struct json_value *selected = json_get(data, "selected");
     size_t total = ranking->num_children;
@@ -402,6 +426,15 @@ static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
     } else {
         pcn_linef(b, (size_t)env->width, "selected: none");
     }
+    /* The live producer answers an empty-eligible place with selected:
+     * null plus one advice line; require_gpu and min_vram_mb are request
+     * keys that never appear on a place reply. */
+    const char *advice = pcn_str(data, "advice");
+    if (advice && advice[0]) {
+        char clean[256];
+        pcn_clean(clean, sizeof(clean), advice);
+        pcn_linef(b, (size_t)env->width, "advice: %s", clean);
+    }
     pcn_puts(b, "\n");
     for (size_t r = 0; r < shown; ++r) {
         const struct json_value *row = json_at(ranking, r);
@@ -409,9 +442,10 @@ static void pcn_place(struct pcn_buf *b, const struct zcl_cli_render_env *env,
         const char *reason = json_get_bool(json_get(row, "eligible"))
                                  ? "eligible" : pcn_str(row, "exclude_reason");
         pcn_clean(cells[r][1], PCN_CELL_CAP, reason ? reason : "excluded");
-        pcn_int_text(cells[r][2], PCN_CELL_CAP, row, "score");
+        pcn_place_gpu(cells[r][2], PCN_CELL_CAP, row);
+        pcn_int_text(cells[r][3], PCN_CELL_CAP, row, "score");
     }
-    pcn_table(b, env, 3, headers, cells, shown);
+    pcn_table(b, env, 4, headers, cells, shown);
     if (total > shown)
         pcn_linef(b, (size_t)env->width, "... (%zu more, use --json for all)",
                   total - shown);
