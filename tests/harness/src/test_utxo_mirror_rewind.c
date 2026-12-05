@@ -82,6 +82,20 @@ static void umr_expire_window(struct utxo_mirror_sync_service *svc)
                  platform_time_monotonic_ms() - INT64_C(60000));
 }
 
+static bool umr_idle_no_writes(struct ums_fx *fx)
+{
+    int before = -1, after = -1, unused;
+    uint64_t generation = atomic_load(&fx->svc.update_generation);
+    if (sqlite3_db_status(fx->ndb.db, SQLITE_DBSTATUS_CACHE_WRITE,
+                          &before, &unused, 0) != SQLITE_OK)
+        return false;
+    for (int i = 0; i < 16; i++)
+        umr_loop(&fx->svc);
+    return sqlite3_db_status(fx->ndb.db, SQLITE_DBSTATUS_CACHE_WRITE,
+                             &after, &unused, 0) == SQLITE_OK &&
+           after == before && atomic_load(&fx->svc.update_generation) == generation;
+}
+
 static int umr_test_height(void)
 {
     int failures = 0;
@@ -129,6 +143,8 @@ static int umr_test_branch(void)
     UMS_CHECK("T2 second iteration verified branch recovery",
               umr_job_is(&fx.svc, 1, UTXO_MIRROR_JOB_DONE) &&
               umr_healthy(&fx, 102) && ums_branch_hash_is(&fx.ndb, 0x53));
+    UMS_CHECK("T2 unchanged certified tip performs zero SQLite writes",
+              umr_idle_no_writes(&fx));
     ums_fx_close(&fx);
     return failures;
 }
@@ -237,6 +253,51 @@ static int umr_test_restart(void)
     return failures;
 }
 
+static int umr_test_failed_rebuild_cooldown(void)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    UMS_CHECK("fixture and rewind", umr_start(&fx, "rewind_cooldown") && umr_lower(&fx));
+    static uint8_t oversized[10001];
+    uint8_t txid[32];
+    ums_txid(txid, 0x60);
+    UMS_CHECK("source row forces rollback after staging",
+              coins_kv_add(fx.pdb, txid, 0, 5, 99, false,
+                           oversized, sizeof(oversized)));
+
+    struct umr_clock clock = {.monotonic_ms = INT64_C(1000000), .wall_ms = clock_now_wall_ms()};
+    clock_iface_t fake = {.now_monotonic_ns = umr_clock_monotonic,
+                          .now_wall_ms = umr_clock_wall, .self = &clock};
+    const clock_iface_t *previous = clock_default();
+    clock_set_default(&fake);
+    umr_loop(&fx.svc);
+    atomic_fetch_add(&clock.monotonic_ms, INT64_C(120000));
+    umr_jobs(&fx.svc);
+    struct utxo_mirror_rebuild_job job;
+    utxo_mirror_rebuild_job_snapshot(&fx.svc, &job);
+    UMS_CHECK("failed rebuild rolls back and keeps the mirror quarantined",
+              job.result == UTXO_MIRROR_REBUILD_VERIFY_MISMATCH &&
+              job.quarantined && umr_height(&fx.ndb, 102));
+
+    uint64_t generation = atomic_load(&fx.svc.update_generation);
+    for (int i = 0; i < 180; i++) {
+        umr_loop(&fx.svc);
+        atomic_fetch_add(&clock.monotonic_ms, INT64_C(5000));
+    }
+    UMS_CHECK("180 unchanged idle ticks leave the rebuild writer untouched",
+              umr_job_is(&fx.svc, 1, UTXO_MIRROR_JOB_DONE) &&
+              atomic_load(&fx.svc.update_generation) == generation);
+    UMS_CHECK("repair source before cooldown expires", coins_kv_spend(fx.pdb, txid, 0));
+    umr_loop(&fx.svc);
+    UMS_CHECK("expired cooldown queues another verified attempt",
+              umr_job_is(&fx.svc, 2, UTXO_MIRROR_JOB_PENDING));
+    umr_loop(&fx.svc);
+    UMS_CHECK("retry recovers the mirror", umr_healthy(&fx, 101));
+    clock_set_default(previous);
+    ums_fx_close(&fx);
+    return failures;
+}
+
 static int umr_test_missing_delta(void)
 {
     int failures = 0;
@@ -263,6 +324,7 @@ int test_utxo_mirror_rewind(void)
     failures += umr_test_branch();
     failures += umr_test_window();
     failures += umr_test_refusal();
+    failures += umr_test_failed_rebuild_cooldown();
     failures += umr_test_restart();
     failures += umr_test_missing_delta();
     return failures;

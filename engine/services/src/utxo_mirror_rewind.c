@@ -8,6 +8,12 @@
 #include <string.h>
 
 #define MIRROR_REWIND_WINDOW_MS INT64_C(60000)
+#define MIRROR_FAILED_REBUILD_WINDOW_MS INT64_C(900000)
+
+static bool mirror_retry_waiting(int64_t now, int64_t since, int64_t window)
+{
+    return since > 0 && (now < since || now - since < window);
+}
 
 struct zcl_result utxo_mirror_rewind_request_if_due(
     struct utxo_mirror_sync_service *svc)
@@ -19,7 +25,9 @@ struct zcl_result utxo_mirror_rewind_request_if_due(
         return ZCL_ERR(-1, "rewind rebuild refused: monotonic clock unavailable");
     int64_t last = atomic_load(&svc->auto_rewind_last_ms);
     for (;;) {
-        if (last && (now < last || now - last < MIRROR_REWIND_WINDOW_MS)) {
+        int64_t failed = atomic_load(&svc->rebuild_failed_ms);
+        if (mirror_retry_waiting(now, last, MIRROR_REWIND_WINDOW_MS) ||
+            mirror_retry_waiting(now, failed, MIRROR_FAILED_REBUILD_WINDOW_MS)) {
             /* Assumes one service instance: utxo_mirror_sync_thread is the only production caller. */
             static struct log_throttle throttle = LOG_THROTTLE_INIT;
             uint64_t reps = 0;
@@ -85,6 +93,16 @@ int utxo_mirror_rebuild_job_service(struct utxo_mirror_sync_service *svc)
 
     char reason[sizeof(svc->job.reason)] = "";
     int64_t rows = utxo_mirror_rebuild_now_reason(svc, reason, sizeof(reason));
+
+    /* A failed transaction can spill dirty pages before rolling back. Pace
+     * retries from completion so a slow scan cannot consume its own cooldown.
+     * Authority and overlay refusals happen before opening the writer. */
+    if (rows >= 0)
+        atomic_store(&svc->rebuild_failed_ms, 0);
+    else if (rows == UTXO_MIRROR_REBUILD_ERROR ||
+             rows == UTXO_MIRROR_REBUILD_VERIFY_MISMATCH ||
+             rows == UTXO_MIRROR_REBUILD_UNSETTLED)
+        atomic_store(&svc->rebuild_failed_ms, platform_time_monotonic_ms());
 
     pthread_mutex_lock(&svc->job_mutex);
     svc->job.result = rows;

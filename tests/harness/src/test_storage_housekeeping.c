@@ -748,6 +748,30 @@ static int shk_case_sweep_under_bound_noop(const struct storage_pacing *pacing)
     return failures;
 }
 
+static int shk_case_rendezvous_log(const struct storage_pacing *pacing)
+{
+    int failures = 0;
+    char dir[256], path[512], previous[520];
+    test_make_tmpdir(dir, sizeof(dir), "storage_housekeeping", "rend");
+    snprintf(path, sizeof(path), "%s/tor-rend.log", dir);
+    snprintf(previous, sizeof(previous), "%s.1", path);
+    int64_t bytes = pacing->log_rotate_bytes + 1;
+    SHK_CHECK("oversized rendezvous log written", shk_write_file(path, bytes));
+    storage_housekeeping_sweep(dir);
+    SHK_CHECK("rendezvous log rotated",
+              shk_file_size(path) == 0 && shk_file_size(previous) == bytes);
+    struct storage_housekeeping_stats before, after;
+    storage_housekeeping_stats(&before);
+    for (int i = 0; i < 3; i++)
+        storage_housekeeping_sweep(dir);
+    storage_housekeeping_stats(&after);
+    SHK_CHECK("idle sweeps leave both rendezvous log generations alone",
+              after.log_rotations == before.log_rotations &&
+              shk_file_size(path) == 0 && shk_file_size(previous) == bytes);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 /* ── 6. stop while a tick's work is due does not deadlock ── */
 static int shk_case_stop_with_tick_due(const struct storage_pacing *pacing)
 {
@@ -822,6 +846,7 @@ int test_storage_housekeeping(void)
     failures += shk_case_service_registration();
     failures += shk_case_sweep_performs_each_bound(pacing);
     failures += shk_case_sweep_under_bound_noop(pacing);
+    failures += shk_case_rendezvous_log(pacing);
     failures += shk_case_stop_with_tick_due(pacing);
     failures += shk_case_boot_start_not_blocked_by_held_lock();
     failures += shk_case_stop_ends_sweep_blocked_on_token();

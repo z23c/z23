@@ -161,6 +161,7 @@ struct utxo_mirror_sync_service {
     pthread_mutex_t job_mutex;
     struct utxo_mirror_rebuild_job job;
     _Atomic int64_t auto_rewind_last_ms; /* monotonic; zero means never */
+    _Atomic int64_t rebuild_failed_ms;   /* completion of a failed rebuild that could have written */
 };
 
 /* Global pointer for RPC/native/diagnostics access. Set by boot, NULL before. */
