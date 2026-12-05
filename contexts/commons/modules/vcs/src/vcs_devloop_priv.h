@@ -1,12 +1,15 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * vcs_devloop_priv — the publication state machine's shared shape and
+ * vcs_devloop_priv: the publication state machine's shared shape and
  * internal seams, between vcs_devloop.c (job queue, receipt codec, and
- * artifact-chain reconstruction) and vcs_devloop_publication.c (the
- * advance_* entry points that walk the chain forward one phase at a
- * time). NOT a public header: nothing outside contexts/commons/modules/vcs/src/
- * includes this, and the concrete struct publication_artifact_chain shape
- * stays invisible to every caller of vcs/vcs_devloop.h. */
+ * artifact-chain reconstruction) and the publication advance TUs
+ * (vcs_devloop_publication.c: the artifact phases, waiting-acceptance
+ * through workspace-published; vcs_devloop_publication_acks.c: the
+ * provider, storage-ack, and source-reproduction phases) that walk the
+ * chain forward one phase at a time. NOT a public header: nothing
+ * outside contexts/commons/modules/vcs/src/ includes this, and the
+ * concrete struct publication_artifact_chain shape stays invisible to
+ * every caller of vcs/vcs_devloop.h. */
 
 #ifndef ZCL_VCS_VCS_DEVLOOP_PRIV_H
 #define ZCL_VCS_VCS_DEVLOOP_PRIV_H
@@ -23,13 +26,13 @@
 
 /* Fixed wire sizes and the ack-set magic shared by the receipt codec
  * (vcs_devloop.c) and the ack-set assembly it stores for
- * (vcs_devloop_publication.c). */
+ * (vcs_devloop_publication_acks.c). */
 #define VCS_DEV_PUBLICATION_RECEIPT_WIRE_BYTES 132u
 #define VCS_DEV_PUBLICATION_ACK_SET_HEADER_BYTES 16u
 extern const uint8_t publication_ack_set_magic[8];
 
 /* One receipt chain, resolved back from the latest receipt to the
- * mapping-ready root. vcs_devloop.c builds it; vcs_devloop_publication.c's
+ * mapping-ready root. vcs_devloop.c builds it; the publication TUs'
  * advance_* steps read it to decide what phase comes next. */
 struct publication_artifact_chain {
     bool mapping_ready;
@@ -48,7 +51,7 @@ struct publication_artifact_chain {
     struct vcs_devloop_publication_receipt source_reproduction;
 };
 
-/* ── defined in vcs_devloop.c, called from vcs_devloop_publication.c ─── */
+/* -- defined in vcs_devloop.c, called from both publication TUs ------ */
 
 bool publication_artifact_chain_load(
     const char *repo_root,
@@ -93,7 +96,7 @@ bool publication_queue_path(const char *repo_root, const char *name,
 bool publication_queue_lock_acquire(struct platform_process_lock *lock,
                                     const char *lock_path);
 
-/* ── defined in vcs_devloop_publication.c, called from vcs_devloop.c ─── */
+/* -- defined in the publication TUs, called from vcs_devloop.c ------- */
 
 bool publication_receipt_phase_known(
     enum vcs_devloop_publication_phase phase);
