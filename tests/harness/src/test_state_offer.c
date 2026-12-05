@@ -5,12 +5,17 @@
  * failed" would pass just as happily if the parser collapsed the freshness rule
  * and the digest rule into one vague error — exactly the collapse a peer-facing
  * parser must never be allowed to make, because a caller scores a stale offerer
- * and a forging offerer differently. */
+ * and a forging offerer differently.
+ *
+ * The last section pins the THIRD gate: engine/composition/src/state_offer_service.c,
+ * the step that turns a stored row into a download. */
 
 #include "test/test_core.h"
 
 #include "base/bytes.h"
+#include "base/log_level.h"
 #include "chain/checkpoints.h"
+#include "config/consensus_state_install_runtime.h"
 #include "config/state_offer_service.h"
 #include "config/state_offer_store.h"
 #include "crypto/ed25519.h"
@@ -18,6 +23,14 @@
 #include "net/rom_fetch.h"
 #include "net/rom_seed.h"
 #include "net/state_offer.h"
+#include "platform/clock.h"
+#include "services/wallet_history_receive.h"
+
+#if !defined(_WIN32)
+/* The tree locator the lint-gate family owns (test_make_lint_gates.c). The
+ * same extern the other source-reading tests declare. */
+extern int repo_path(char *out, size_t outsz, const char *rel);
+#endif
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -692,20 +705,32 @@ static bool write_bundle_file(const char *path, const uint8_t *bytes, size_t n)
     return close(fd) == 0;
 }
 
+/* A codec-valid, SIGNED offer for one chunk of real bytes — the row a store
+ * can retain and the fetch worker accepts. The digests bind the offer to
+ * `bytes`, so a file holding them is reused and any other is not. */
 static void fill_reuse_offer(struct state_offer_v1 *offer, const uint8_t *bytes,
                              size_t n)
 {
-    uint8_t chunk[32];
+    uint8_t chunk[32], seed[32];
     const char *name = "reuse-bundle.sqlite";
     memset(offer, 0, sizeof(*offer));
+    offer->version = STATE_OFFER_VERSION;
+    offer->bundle_height = offer->offerer_tip_height = 1000000;
     offer->chunk_size = ROM_SEED_CHUNK_SIZE;
     offer->num_chunks = 1;
     offer->content_bytes = n;
+    offer->kind = (uint16_t)ROM_ARTIFACT_CONSENSUS_BUNDLE;
     offer->filename_len = (uint16_t)strlen(name);
     memcpy(offer->filename, name, offer->filename_len);
     sha3_256(bytes, n, chunk);
     sha3_256(chunk, 32, offer->chunk_tree_root);
     sha3_256(bytes, n, offer->content_digest);
+    fill_bytes(offer->header_hash, 0x11);
+    fill_bytes(offer->mmb_peaks_digest, 0x71);
+    fill_bytes(offer->producer_receipt_id, 0x91);
+    offer->issued_unix = UINT64_C(1800000000);
+    seed_bytes(seed, 0x0d);
+    (void)state_offer_v1_sign(offer, seed);
 }
 
 static int bundle_reuse_skips_verified_file(void)
@@ -733,6 +758,10 @@ static int bundle_reuse_skips_verified_file(void)
         ASSERT(write_bundle_file(path, bytes, sizeof(bytes)));
         memset(&target, 0, sizeof(target));
         target.peer_id = -1;
+        /* The endpoint the store would have kept this row under. */
+        target.file_service_port = 18034;
+        target.peer_ip[12] = 127;
+        target.peer_ip[15] = 1;
         fill_reuse_offer(&target.offer, bytes, sizeof(bytes));
         g_bundle_transfers = 0;
         ASSERT_EQ(state_offer_service_test_fetch_bundle(&target, landed, sizeof(landed)),
@@ -826,6 +855,601 @@ static int reuse_landed_bundle(void)
     return failures;
 }
 
+/* ── The third gate: the service's own download step ───────────────────
+ *
+ * The codec above and the store (test_state_offer_store) each refuse a bad
+ * row by name. These pin the gate AFTER them, the one that stands when either
+ * is bypassed or regresses: engine/composition/src/state_offer_service.c
+ * turning a stored row into a download. state_offer_service_test_fetch_bundle
+ * IS that step with the transfer replaced by a hook, so a refusal is
+ * observable as "the peer was never dialled" — the hook count — and a
+ * refusal that dials first is not a refusal. */
+
+/* The store's view of a heard offer: a SIGNED row plus the endpoint it keeps.
+ * Loopback is never really dialled; the transfer hook stands in and counts. */
+static void fetchable_target(struct state_offer_record *target, int32_t height,
+                             int32_t tip)
+{
+    memset(target, 0, sizeof(*target));
+    make_offer(&target->offer, height, tip);
+    target->peer_id = -1;
+    target->file_service_port = 18034;
+    target->peer_ip[10] = target->peer_ip[11] = 0xff; /* ::ffff:127.0.0.1 */
+    target->peer_ip[12] = 127;
+    target->peer_ip[15] = 1;
+}
+
+/* True when the service refused this row — BAD_DATA, and no dial — AND the
+ * codec refuses it too, so the case really is malformed. Prints and returns
+ * false otherwise, naming what a peer would have got. */
+static bool refused_without_dial(const struct state_offer_record *target,
+                                 const char *label)
+{
+    char landed[1200];
+    if (state_offer_v1_verify(&target->offer) == STATE_OFFER_OK) {
+        printf("\n   CASE ERROR: '%s' is a codec-valid row; it cannot stand "
+               "for a malformed one\n", label);
+        return false;
+    }
+    g_bundle_transfers = 0;
+    enum sol_receive_result seen =
+        state_offer_service_test_fetch_bundle(target, landed, sizeof(landed));
+    if (seen != SOL_RECEIVE_BAD_DATA || g_bundle_transfers != 0) {
+        printf("\n   NOT REFUSED: '%s' — the worker returned %d after %d dial(s)\n",
+               label, (int)seen, g_bundle_transfers);
+        return false;
+    }
+    return true;
+}
+
+/* True when the service gave up on this row — UNAVAILABLE — without a dial. */
+static bool unavailable_without_dial(const struct state_offer_record *target)
+{
+    char landed[1200];
+    g_bundle_transfers = 0;
+    return state_offer_service_test_fetch_bundle(target, landed, sizeof(landed)) ==
+               SOL_RECEIVE_UNAVAILABLE && g_bundle_transfers == 0;
+}
+
+/* ── Malformed rows ────────────────────────────────────────────────────
+ *
+ * One malformed-row mutation, applied to an already SIGNED offer, so what
+ * refuses it is the codec's rule and never merely "nobody signed this". */
+
+#define OF(f) offsetof(struct state_offer_v1, f)
+
+struct offer_patch {
+    const char *name;
+    size_t off;     /* offsetof into struct state_offer_v1 */
+    unsigned width; /* 1, 2, 4, 8: `value` is stored natively at `off` */
+    uint64_t value; /* width 32 or 64: the field is zeroed (a commitment, the signature) */
+};
+
+static void patch_offer(struct state_offer_v1 *o, const struct offer_patch *p)
+{
+    uint8_t *field = (uint8_t *)o + p->off;
+    union { uint8_t *u8; uint16_t *u16; uint32_t *u32; uint64_t *u64; } to = {
+        .u8 = field};
+    if (p->width == 32u || p->width == 64u) {
+        memset(field, 0, p->width);
+    } else if (p->width == 1u) {
+        *to.u8 = (uint8_t)p->value;
+    } else if (p->width == 2u) {
+        *to.u16 = (uint16_t)p->value;
+    } else if (p->width == 4u) {
+        /* A negative int32_t is written as its two's-complement pattern. */
+        *to.u32 = (uint32_t)p->value;
+    } else {
+        *to.u64 = p->value;
+    }
+}
+
+/* Heights are relative to the 1,000,000 tip the codec cases use. A signed
+ * field is patched through its unsigned pattern: 0xffffffff is -1. */
+static const struct offer_patch malformed_patches[] = {
+    {"version 0", OF(version), 2, 0},
+    {"version 2", OF(version), 2, STATE_OFFER_VERSION + 1u},
+    {"flags 1", OF(flags), 2, 1},
+    {"flags 0xffff", OF(flags), 2, 0xffffu},
+    {"bundle height 0", OF(bundle_height), 4, 0},
+    {"bundle height -1", OF(bundle_height), 4, 0xffffffffu},
+    {"bundle height INT32_MIN", OF(bundle_height), 4, 0x80000000u},
+    {"bundle height INT32_MAX", OF(bundle_height), 4, 0x7fffffffu},
+    {"bundle height one above the offerer's own tip", OF(bundle_height), 4, 1000001},
+    {"bundle height one block too stale", OF(bundle_height), 4, 1000000 - 577},
+    {"offerer tip 0", OF(offerer_tip_height), 4, 0},
+    {"offerer tip -1", OF(offerer_tip_height), 4, 0xffffffffu},
+    {"chunk size 0", OF(chunk_size), 4, 0},
+    {"chunk size UINT32_MAX", OF(chunk_size), 4, 0xffffffffu},
+    {"chunk size half the RMF chunk", OF(chunk_size), 4, ROM_SEED_CHUNK_SIZE / 2u},
+    {"chunks 0", OF(num_chunks), 4, 0},
+    {"chunks UINT32_MAX", OF(num_chunks), 4, 0xffffffffu},
+    {"chunks one fewer than the length needs", OF(num_chunks), 4, 64},
+    {"chunks one more than the length needs", OF(num_chunks), 4, 66},
+    {"bytes 0", OF(content_bytes), 8, 0},
+    {"bytes one under the minimum", OF(content_bytes), 8, ROM_SEED_MIN_ARTIFACT_BYTES - 1u},
+    {"bytes one over the maximum", OF(content_bytes), 8, ROM_SEED_MAX_ARTIFACT_BYTES + 1u},
+    {"bytes UINT64_MAX", OF(content_bytes), 8, UINT64_MAX},
+    {"kind the codec itself refuses (source bundle)", OF(kind), 2,
+     (uint16_t)ROM_ARTIFACT_SOURCE_BUNDLE},
+    {"issued 0", OF(issued_unix), 8, 0},
+    {"issued one second before the offer epoch", OF(issued_unix), 8, 1699999999},
+    {"filename length 0", OF(filename_len), 2, 0},
+    {"filename length at the cap", OF(filename_len), 2, STATE_OFFER_NAME_MAX},
+    {"filename length UINT16_MAX", OF(filename_len), 2, 0xffffu},
+    {"zero header hash", OF(header_hash), 32, 0},
+    {"zero content digest", OF(content_digest), 32, 0},
+    {"zero chunk root", OF(chunk_tree_root), 32, 0},
+    {"zero MMB peaks digest", OF(mmb_peaks_digest), 32, 0},
+    {"zero producer receipt", OF(producer_receipt_id), 32, 0},
+    {"zero offerer key", OF(offerer_online_pubkey), 32, 0},
+    {"unsigned", OF(signature), 64, 0},
+};
+
+/* Names the codec's own rule refuses: a separator, a traversal, a dotfile, a
+ * control byte. */
+static const char *const malformed_names[] = {
+    "../escape.sqlite", "sub/dir.sqlite", "sub\\dir.sqlite", ".hidden", "sub\x7f",
+};
+
+static int fetch_refuses_malformed_offers(void)
+{
+    int failures = 0;
+    char dir[256];
+    bool started = false;
+    dir[0] = '\0';
+    state_offer_service_test_set_transfer_hooks(bundle_transfer_hook,
+                                                bundle_transfer_hook);
+    TEST_CASE("the fetch refuses a malformed, cut-short, unsigned or "
+              "overflowing offer before any dial") {
+        struct state_offer_record target;
+        char landed[1200];
+        uint8_t seed[32];
+        enum sol_receive_result seen;
+        unsigned leaks = 0;
+        seed_bytes(seed, 0x0d);
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_refuse") != NULL);
+        state_offer_service_start(dir, NULL);
+        started = true;
+
+        /* Control: the untouched row reaches the transfer exactly once, so
+         * "no dial" below is a refusal and not a hook that never fires. */
+        fetchable_target(&target, 1000000, 1000000);
+        g_bundle_transfers = 0;
+        ASSERT_EQ(state_offer_service_test_fetch_bundle(&target, landed,
+                                                        sizeof(landed)),
+                  SOL_RECEIVE_UNAVAILABLE);
+        ASSERT_EQ(g_bundle_transfers, 1);
+
+        for (size_t i = 0; i < sizeof(malformed_patches) / sizeof(malformed_patches[0]); i++) {
+            fetchable_target(&target, 1000000, 1000000);
+            patch_offer(&target.offer, &malformed_patches[i]);
+            leaks += !refused_without_dial(&target, malformed_patches[i].name);
+        }
+        for (size_t i = 0; i < sizeof(malformed_names) / sizeof(malformed_names[0]); i++) {
+            fetchable_target(&target, 1000000, 1000000);
+            set_name(&target.offer, malformed_names[i]);
+            leaks += !refused_without_dial(&target, malformed_names[i]);
+        }
+        /* The one other kind the codec ACCEPTS. Signed properly, a header seed
+         * is codec-valid, so the codec cannot be what refuses it here — only
+         * this service's rule that it installs consensus state and nothing
+         * else. (A kind merely patched in would be refused by the signature,
+         * and would prove nothing about that rule.) */
+        fetchable_target(&target, 1000000, 1000000);
+        target.offer.kind = (uint16_t)ROM_ARTIFACT_HEADER_SEED;
+        ASSERT_EQ(state_offer_v1_sign(&target.offer, seed), STATE_OFFER_OK);
+        ASSERT_EQ(state_offer_v1_verify(&target.offer), STATE_OFFER_OK);
+        g_bundle_transfers = 0;
+        seen = state_offer_service_test_fetch_bundle(&target, landed, sizeof(landed));
+        if (seen != SOL_RECEIVE_BAD_DATA || g_bundle_transfers != 0) {
+            leaks++;
+            printf("\n   NOT REFUSED: a properly signed header-seed row — the worker "
+                   "returned %d after %d dial(s)\n", (int)seen, g_bundle_transfers);
+        }
+        /* A row cut short — every field zero, as a short buffer zero-padded to
+         * full length would leave it — and a sane-looking rename, which only
+         * the signature can catch. */
+        fetchable_target(&target, 1000000, 1000000);
+        memset(&target.offer, 0, sizeof(target.offer));
+        leaks += !refused_without_dial(&target, "all-zero row");
+        fetchable_target(&target, 1000000, 1000000);
+        set_name(&target.offer, "consensus-state-bundle-999999.sqlite");
+        leaks += !refused_without_dial(&target, "renamed under the same signature");
+        if (leaks)
+            printf("\n");
+        ASSERT_EQ(leaks, 0u);
+    } TEST_END
+    state_offer_service_test_set_transfer_hooks(NULL, NULL);
+    if (started)
+        state_offer_service_shutdown();
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static void flip_bit(uint8_t *bytes, unsigned bit)
+{
+    bytes[bit >> 3] ^= (uint8_t)(1u << (bit & 7u));
+}
+
+static int fetch_refuses_one_rewritten_bit(void)
+{
+    int failures = 0;
+    char dir[256];
+    bool started = false;
+    const enum zcl_log_level log_level = zcl_log_level_get();
+    /* Every 32-byte commitment the row carries, in wire order. */
+    static const size_t commitments[] = {
+        OF(header_hash),     OF(content_digest),    OF(chunk_tree_root),
+        OF(mmb_peaks_digest), OF(producer_receipt_id), OF(offerer_online_pubkey)};
+    dir[0] = '\0';
+    state_offer_service_test_set_transfer_hooks(bundle_transfer_hook,
+                                                bundle_transfer_hook);
+    TEST_CASE("one rewritten bit, anywhere in any 32-byte commitment, refuses "
+              "the row before any dial") {
+        struct state_offer_record target;
+        char landed[1200];
+        unsigned refused = 0;
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_rewrite") != NULL);
+        state_offer_service_start(dir, NULL);
+        started = true;
+        /* Each rewrite still has a well-formed SHAPE: only the signature can
+         * tell. The codec logs one ERROR per rejected signature, so the 1,536
+         * this sweep expects are kept out of this run's output — and nothing
+         * else is: the level is restored below however the case ends. */
+        zcl_log_level_set(ZCL_LOG_FATAL);
+        for (size_t f = 0; f < sizeof(commitments) / sizeof(commitments[0]); f++)
+            for (unsigned bit = 0; bit < 256; bit++) {
+                fetchable_target(&target, 1000000, 1000000);
+                flip_bit((uint8_t *)&target.offer + commitments[f], bit);
+                g_bundle_transfers = 0;
+                enum sol_receive_result seen = state_offer_service_test_fetch_bundle(
+                    &target, landed, sizeof(landed));
+                refused += seen == SOL_RECEIVE_BAD_DATA && g_bundle_transfers == 0;
+            }
+        zcl_log_level_set(log_level);
+        ASSERT_EQ(refused, 6u * 256u);
+        /* And a rewrite is refused for the right reason — the signature — not
+         * because the sweep never produced a well-formed row. */
+        fetchable_target(&target, 1000000, 1000000);
+        flip_bit(target.offer.content_digest, 0);
+        ASSERT_EQ(state_offer_v1_validate(&target.offer), STATE_OFFER_OK);
+        ASSERT_EQ(state_offer_v1_verify(&target.offer), STATE_OFFER_SIGNATURE);
+    } TEST_END
+    zcl_log_level_set(log_level);
+    state_offer_service_test_set_transfer_hooks(NULL, NULL);
+    if (started)
+        state_offer_service_shutdown();
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int fetch_refuses_undialable_endpoint(void)
+{
+    int failures = 0;
+    char dir[256];
+    bool started = false;
+    dir[0] = '\0';
+    state_offer_service_test_set_transfer_hooks(bundle_transfer_hook,
+                                                bundle_transfer_hook);
+    TEST_CASE("a row with no dialable endpoint is refused at the dial, for "
+              "clearnet and link alike") {
+        struct state_offer_record target;
+        char landed[1200];
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_endpoint") != NULL);
+        state_offer_service_start(dir, NULL);
+        started = true;
+
+        /* Control: the row with an address AND a port reaches the transfer. */
+        fetchable_target(&target, 1000000, 1000000);
+        g_bundle_transfers = 0;
+        ASSERT_EQ(state_offer_service_test_fetch_bundle(&target, landed,
+                                                        sizeof(landed)),
+                  SOL_RECEIVE_UNAVAILABLE);
+        ASSERT_EQ(g_bundle_transfers, 1);
+
+        /* Clearnet: the store drops each of these when it hears the offer. The
+         * dial step must not be the place a zero port or a zero address
+         * finally reaches a socket. */
+        fetchable_target(&target, 1000000, 1000000);
+        target.file_service_port = 0;
+        ASSERT(unavailable_without_dial(&target));
+        fetchable_target(&target, 1000000, 1000000);
+        memset(target.peer_ip, 0, sizeof(target.peer_ip));
+        ASSERT(unavailable_without_dial(&target));
+        fetchable_target(&target, 1000000, 1000000);
+        target.file_service_port = 0;
+        memset(target.peer_ip, 0, sizeof(target.peer_ip));
+        ASSERT(unavailable_without_dial(&target));
+
+        /* Link: a peer id below zero, and one that would wrap when mapped. */
+        fetchable_target(&target, 1000000, 1000000);
+        target.peer_link = true;
+        target.peer_id = -1;
+        ASSERT(unavailable_without_dial(&target));
+        fetchable_target(&target, 1000000, 1000000);
+        target.peer_link = true;
+        target.peer_id = INT64_MAX;
+        ASSERT(unavailable_without_dial(&target));
+    } TEST_END
+    state_offer_service_test_set_transfer_hooks(NULL, NULL);
+    if (started)
+        state_offer_service_shutdown();
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+/* The other side of every bound above: the last value inside it is fetched. */
+static int fetch_takes_the_last_value_inside_each_bound(void)
+{
+    int failures = 0;
+    char dir[256];
+    bool started = false;
+    uint8_t seed[32];
+    dir[0] = '\0';
+    seed_bytes(seed, 0x0d);
+    state_offer_service_test_set_transfer_hooks(bundle_transfer_hook,
+                                                bundle_transfer_hook);
+    TEST_CASE("the last fresh height and the exact size bounds are still "
+              "fetched — the refusals above do not over-refuse") {
+        struct state_offer_record target;
+        char landed[1200];
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_bounds") != NULL);
+        state_offer_service_start(dir, NULL);
+        started = true;
+
+        /* Exactly 576 behind the offerer's tip is the last fresh height. */
+        fetchable_target(&target, 1000000 - 576, 1000000);
+        ASSERT_EQ(state_offer_v1_verify(&target.offer), STATE_OFFER_OK);
+        g_bundle_transfers = 0;
+        ASSERT_EQ(state_offer_service_test_fetch_bundle(&target, landed,
+                                                        sizeof(landed)),
+                  SOL_RECEIVE_UNAVAILABLE);
+        ASSERT_EQ(g_bundle_transfers, 1);
+
+        /* Exactly the smallest artifact the RMF path carries, and exactly the
+         * largest (every chunk slot used). */
+        fetchable_target(&target, 1000000, 1000000);
+        target.offer.content_bytes = ROM_SEED_MIN_ARTIFACT_BYTES;
+        target.offer.num_chunks = 1;
+        ASSERT_EQ(state_offer_v1_sign(&target.offer, seed), STATE_OFFER_OK);
+        g_bundle_transfers = 0;
+        ASSERT_EQ(state_offer_service_test_fetch_bundle(&target, landed,
+                                                        sizeof(landed)),
+                  SOL_RECEIVE_UNAVAILABLE);
+        ASSERT_EQ(g_bundle_transfers, 1);
+
+        fetchable_target(&target, 1000000, 1000000);
+        target.offer.content_bytes = ROM_SEED_MAX_ARTIFACT_BYTES;
+        target.offer.num_chunks = ROM_SEED_MAX_CHUNKS;
+        ASSERT_EQ(state_offer_v1_sign(&target.offer, seed), STATE_OFFER_OK);
+        g_bundle_transfers = 0;
+        ASSERT_EQ(state_offer_service_test_fetch_bundle(&target, landed,
+                                                        sizeof(landed)),
+                  SOL_RECEIVE_UNAVAILABLE);
+        ASSERT_EQ(g_bundle_transfers, 1);
+    } TEST_END
+    state_offer_service_test_set_transfer_hooks(NULL, NULL);
+    if (started)
+        state_offer_service_shutdown();
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+/* The 32-byte binding the installer request carries: the history must be FOR
+ * the snapshot the offer named, and its root must be the one the receiver's
+ * own manifest holds. This pins the RESULT of that comparison for every
+ * single-bit rewrite; that it is also constant-time is pinned by the source
+ * check at the end of this file. */
+static int bound_install_refuses_one_rewritten_bit(void)
+{
+    int failures = 0;
+    char dir[256];
+    struct wallet_history_receive_result history;
+    struct state_offer_v1 offer;
+    wallet_history_receive_result_init(&history);
+    dir[0] = '\0';
+    TEST_CASE("one rewritten bit anywhere in either 32-byte binding refuses "
+              "to arm the install") {
+        char parent[320], landed[320];
+        unsigned refused = 0;
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_bind") != NULL);
+        state_offer_service_start(dir, NULL);
+        ASSERT(snprintf(parent, sizeof(parent), "%s/inbox", dir) < (int)sizeof(parent));
+        ASSERT(snprintf(landed, sizeof(landed), "%s/snapshot.sqlite", dir) <
+               (int)sizeof(landed));
+        ASSERT(mkdir(parent, 0700) == 0);
+        make_offer(&offer, 900000, 900000);
+        snprintf(history.root_leaf, sizeof(history.root_leaf), "history");
+        memcpy(history.snapshot_digest, offer.content_digest, 32);
+        fill_bytes(history.history_root, 0xc3);
+        memcpy(history.manifest.root_hash, history.history_root, 32);
+        /* Control: the untouched binding arms a request. Without it the 512
+         * refusals below would pass just as well for a check that always fails. */
+        ASSERT(state_offer_service_test_arm_bound(landed, &offer, parent, &history));
+        for (unsigned bit = 0; bit < 256; bit++) {
+            flip_bit(history.snapshot_digest, bit);
+            refused += !state_offer_service_test_arm_bound(landed, &offer, parent,
+                                                           &history);
+            flip_bit(history.snapshot_digest, bit);
+        }
+        for (unsigned bit = 0; bit < 256; bit++) {
+            flip_bit(history.history_root, bit);
+            refused += !state_offer_service_test_arm_bound(landed, &offer, parent,
+                                                           &history);
+            flip_bit(history.history_root, bit);
+        }
+        ASSERT_EQ(refused, 512u);
+        boot_install_bundle_clear(dir);
+    } TEST_END
+    state_offer_service_test_clear_restart_hint();
+    state_offer_service_shutdown();
+    wallet_history_receive_result_close(&history);
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int oversize_datadir_is_refused(void)
+{
+    int failures = 0;
+    static char oversized[1200];
+    memset(oversized, 'a', sizeof(oversized) - 1u);
+    oversized[0] = '/';
+    TEST_CASE("a datadir too long to hold is refused, never truncated") {
+        char path[2048];
+        state_offer_service_start(oversized, NULL);
+        /* Truncating would compose bundle paths BESIDE the directory the
+         * operator named. The link server already refuses the same input; the
+         * service must not be the half that keeps a prefix of it. */
+        ASSERT(!state_offer_service_test_compose_path("bundles/x.sqlite", path,
+                                                      sizeof(path)));
+    } TEST_END
+    state_offer_service_shutdown();
+    return failures;
+}
+
+/* Stands in for opening a registered bundle's SQLite manifest: one fixture
+ * height for whatever file the snapshot refresh resolved. */
+static bool fixture_manifest_reader(const char *path, int32_t *out_height,
+                                    uint8_t out_block_hash[32],
+                                    uint8_t out_receipt_id[32])
+{
+    if (access(path, R_OK) != 0)
+        return false;
+    *out_height = 1000000;
+    fill_bytes(out_block_hash, 0x21);
+    fill_bytes(out_receipt_id, 0x37);
+    return true;
+}
+
+/* A wall clock stuck before the offer epoch, with monotonic time still real:
+ * only what an offer stamps as its issue time is skewed. */
+static const clock_iface_t *g_real_clock;
+static int64_t real_monotonic_ns(void *user)
+{
+    const clock_iface_t *real = user;
+    return real->now_monotonic_ns(real->self);
+}
+static int64_t prehistory_wall_ms(void *user)
+{
+    (void)user;
+    return 1000; /* 1970-01-01T00:00:01Z */
+}
+
+static int behind_clock_signs_nothing(void)
+{
+    int failures = 0;
+    char dir[256];
+    bool started = false;
+    static uint8_t content[64 * 1024];
+    const clock_iface_t skewed = {
+        .now_monotonic_ns = real_monotonic_ns, .now_wall_ms = prehistory_wall_ms};
+    dir[0] = '\0';
+    g_real_clock = clock_default();
+    rom_seed_reset();
+    TEST_CASE("a node whose clock predates the offer epoch signs nothing — "
+              "never an offer no peer would take") {
+        struct rom_artifact artifact;
+        struct state_offer_batch_v1 batch;
+        char path[600];
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "state_offer_clock") != NULL);
+        ASSERT(snprintf(path, sizeof(path), "%s/bundles", dir) < (int)sizeof(path));
+        ASSERT(mkdir(path, 0700) == 0);
+        ASSERT(snprintf(path, sizeof(path),
+                        "%s/bundles/consensus-state-bundle-1000000.sqlite", dir) <
+               (int)sizeof(path));
+        /* The registry's structural check wants a SQLite header at the head. */
+        static const uint8_t magic[16] = "SQLite format 3";
+        for (size_t i = 0; i < sizeof(content); i++)
+            content[i] = (uint8_t)(i * 17u);
+        memcpy(content, magic, sizeof(magic));
+        ASSERT(write_bundle_file(path, content, sizeof(content)));
+        /* A REAL registered bundle: the codec will not sign the shapeless row
+         * test_hold_artifact keeps, so it cannot stand in for an offerable one. */
+        ASSERT_EQ(rom_seed_register(dir, "bundles/consensus-state-bundle-1000000.sqlite",
+                                    NULL, &artifact), ROM_REG_OK);
+        state_offer_service_test_set_manifest_reader(fixture_manifest_reader);
+        state_offer_service_start(dir, NULL);
+        started = true;
+        state_offer_service_test_ensure_identity(1000000);
+        ASSERT(state_offer_service_test_have_identity());
+        memset(&batch, 0, sizeof(batch));
+        ASSERT_EQ(state_offer_service_test_provide(&batch, 1000000), 1u);
+        ASSERT_EQ(state_offer_v1_verify(&batch.offers[0]), STATE_OFFER_OK);
+
+        clock_set_default(&skewed);
+        memset(&batch, 0, sizeof(batch));
+        /* Not an unsigned row, not a batch cut shorter: simply no offer. */
+        ASSERT_EQ(state_offer_service_test_provide(&batch, 1000000), 0u);
+        clock_set_default(g_real_clock);
+        memset(&batch, 0, sizeof(batch));
+        ASSERT_EQ(state_offer_service_test_provide(&batch, 1000000), 1u);
+    } TEST_END
+    clock_set_default(g_real_clock);
+    state_offer_service_test_set_manifest_reader(NULL);
+    if (started)
+        state_offer_service_shutdown();
+    rom_seed_reset();
+    if (dir[0])
+        (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+#if !defined(_WIN32)
+/* Reads the whole file or fails: a file too large for the buffer must not be
+ * scanned as if its missing tail did not exist. */
+static bool read_whole_file(const char *path, char *out, size_t cap)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return false;
+    size_t n = fread(out, 1, cap - 1u, fp);
+    bool whole = ferror(fp) == 0 && feof(fp);
+    fclose(fp);
+    out[n] = '\0';
+    return whole;
+}
+
+static size_t text_count(const char *text, const char *needle)
+{
+    size_t n = 0;
+    for (const char *p = strstr(text, needle); p; p = strstr(p + 1, needle))
+        n++;
+    return n;
+}
+
+/* HOW LONG a digest comparison takes must not depend on where two digests
+ * first differ: that elapsed time is a statement about the digest this node
+ * holds, made to whoever supplied the other one. A result test cannot see
+ * that, so this reads the service's own source. */
+static int service_never_compares_digests_early(void)
+{
+    int failures = 0;
+    static char text[262144];
+    char path[PATH_MAX];
+    TEST_CASE("the service compares 32-byte digests only through its "
+              "constant-time helper") {
+        ASSERT(repo_path(path, sizeof(path),
+                         "engine/composition/src/state_offer_service.c") == 0);
+        ASSERT(read_whole_file(path, text, sizeof(text)));
+        /* memcmp( returns at the first byte that differs. (This comment spells
+         * the token out only because the production file may not carry it.) */
+        ASSERT_EQ(text_count(text, "memcmp("), 0u);
+        /* The helper reduces through the tree's one branchless all-zero test,
+         * and each of the four digest comparisons it replaced still calls it:
+         * two in the manifest cache key, two in the bound install request. */
+        ASSERT_EQ(text_count(text, "zcl_bytes_all_zero(diff, sizeof(diff))"), 1u);
+        ASSERT_EQ(text_count(text, "sosvc_digest_eq("), 5u);
+    } TEST_END
+    return failures;
+}
+#endif /* !_WIN32 */
+
 int test_state_offer(void)
 {
     int failures = 0;
@@ -842,5 +1466,16 @@ int test_state_offer(void)
     failures += fetch_completion_handoff();
     failures += reuse_landed_bundle();
     failures += bundle_reuse_skips_verified_file();
+    /* The third gate: the service's own download step. */
+    failures += fetch_refuses_malformed_offers();
+    failures += fetch_refuses_one_rewritten_bit();
+    failures += fetch_refuses_undialable_endpoint();
+    failures += fetch_takes_the_last_value_inside_each_bound();
+    failures += bound_install_refuses_one_rewritten_bit();
+    failures += oversize_datadir_is_refused();
+    failures += behind_clock_signs_nothing();
+#if !defined(_WIN32)
+    failures += service_never_compares_digests_early();
+#endif
     return failures;
 }

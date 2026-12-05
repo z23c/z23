@@ -5,7 +5,10 @@
  * file exists to keep: it adds no verification and removes none. Every byte it
  * lands goes through the ROM path's per-chunk and whole-file digest checks, and
  * every bundle it installs goes through the installer's checkpoint and
- * Sapling-root re-derivation, exactly as an operator-seeded bundle does. */
+ * Sapling-root re-derivation, exactly as an operator-seeded bundle does.
+ * Holding a row to state_offer_v1_verify() again at the download step keeps that
+ * rule rather than adding one; every 32-byte digest compared here goes through
+ * sosvc_digest_eq. */
 
 // supervisor-ok:bounded-offer-fetch — the one thread here is a single joined
 // download, not a resident service: it is started only when the store has
@@ -35,6 +38,7 @@
 
 #include "platform/time_compat.h"
 
+#include "base/bytes.h"
 #include "base/cleanse.h"
 #include "chain/mmb.h"
 #include "jobs/reducer_frontier.h"
@@ -92,6 +96,8 @@ static uint8_t g_online_seed[32];
 static uint32_t g_identity_gap_warn_count;
 #endif
 static bool g_identity_gap_logged;
+/* Bit N set: a sign refusal with error N is already reported this process. */
+static _Atomic unsigned g_sign_refusal_seen;
 
 static struct sosvc_artifact g_artifacts[STATE_OFFER_MAX_PER_PEER];
 static uint32_t g_artifact_count;
@@ -125,6 +131,16 @@ static int64_t sosvc_now_unix(void)
 static int64_t sosvc_now_ms(void)
 {
     return platform_time_monotonic_ms();
+}
+
+/* Equality of two 32-byte digests in time independent of WHERE they differ: a
+ * compare that stops at the first differing byte tells the peer that supplied
+ * the other digest how far ours matched. Every such compare here uses this. */
+static bool sosvc_digest_eq(const uint8_t a[32], const uint8_t b[32])
+{
+    uint8_t diff[32];
+    for (size_t i = 0; i < 32; i++) diff[i] = (uint8_t)(a[i] ^ b[i]);
+    return zcl_bytes_all_zero(diff, sizeof(diff));
 }
 
 /* This node's MMB peaks digest at its own tip — the accumulator a phase-2
@@ -202,6 +218,7 @@ static bool sosvc_read_manifest(const char *path, int32_t *out_height,
  * so the two paths cannot re-drift. */
 static bool sosvc_artifact_path(char *out, size_t out_sz, const char *filename)
 {
+    if (!g_datadir[0]) return false; /* never started, or a datadir start() refused */
     int n = snprintf(out, out_sz, "%s/%s", g_datadir, filename);
     return n > 0 && (size_t)n < out_sz;
 }
@@ -230,7 +247,6 @@ static bool sosvc_file_id_read(const char *path, struct sosvc_file_id *id)
 #endif
     return true;
 }
-
 
 /* One artifact whose bundle manifest this file already opened and validated.
  * The key is everything that can change while the answer stays the same:
@@ -262,8 +278,8 @@ static bool sosvc_cache_key_matches(const struct sosvc_manifest_cache *c,
                                     const struct sosvc_file_id *id)
 {
     return c->used && strcmp(c->filename, a->filename) == 0 &&
-           memcmp(c->whole_sha3, a->whole_sha3, 32) == 0 &&
-           memcmp(c->chunk_root, a->chunk_root, 32) == 0 &&
+           sosvc_digest_eq(c->whole_sha3, a->whole_sha3) &&
+           sosvc_digest_eq(c->chunk_root, a->chunk_root) &&
            c->size_bytes == a->size_bytes && c->id.dev == id->dev &&
            c->id.ino == id->ino && c->id.size == id->size &&
            c->id.mtime_sec == id->mtime_sec &&
@@ -280,7 +296,6 @@ sosvc_cache_find(const struct rom_artifact *a, const struct sosvc_file_id *id)
 }
 
 /* Is this registered artifact something the offer path could ever describe? */
-
 static bool sosvc_artifact_eligible(const struct rom_artifact *a)
 {
     return a->used && a->kind == ROM_ARTIFACT_CONSENSUS_BUNDLE &&
@@ -614,7 +629,14 @@ static uint32_t sosvc_provide_from_snapshot(struct state_offer_batch_v1 *out,
         /* Signed with the tip of the moment: the freshness claim is part of
          * what we sign, so we cannot be quoted later as having vouched for a
          * staleness we did not. */
-        if (state_offer_v1_sign(o, signing_seed) != STATE_OFFER_OK) {
+        enum state_offer_error error = state_offer_v1_sign(o, signing_seed);
+        if (error != STATE_OFFER_OK) {
+            /* Not offered, and not silent: said once per rule for the life of
+             * the process (a clock behind the offer epoch reads "time"). */
+            if (!(atomic_fetch_or(&g_sign_refusal_seen, 1u << error) & (1u << error)))
+                LOG_WARN(SOSVC_SUBSYS, "not offering bundle '%s' at height %d: an offer for "
+                         "it cannot be signed (%s)", (const char *)s->filename,
+                         s->bundle_height, state_offer_error_string(error));
             memset(o, 0, sizeof(*o));
             continue;
         }
@@ -765,6 +787,13 @@ static bool sosvc_progress(uint32_t chunks_done, uint32_t num_chunks,
 static bool sosvc_manifest(const struct state_offer_v1 *o, struct rom_fetch_manifest *m)
 {
     memset(m, 0, sizeof(*m));
+    /* The store verified this row when it heard it; verify it AGAIN at the
+     * step that downloads it. The codec's verify IS the shape rule plus the
+     * signature, so an unsigned row, a rewritten bit, or a codec-valid header
+     * seed (this service installs consensus state only) never reaches a dial. */
+    if (!o || o->kind != (uint16_t)ROM_ARTIFACT_CONSENSUS_BUNDLE ||
+        state_offer_v1_verify(o) != STATE_OFFER_OK)
+        return false;
     if (!state_offer_v1_filename(o, m->filename, sizeof(m->filename))) return false;
     m->used = true; m->size_bytes = o->content_bytes; m->chunk_size = o->chunk_size;
     m->num_chunks = o->num_chunks; m->kind = ROM_ARTIFACT_CONSENSUS_BUNDLE;
@@ -775,7 +804,9 @@ static bool sosvc_manifest(const struct state_offer_v1 *o, struct rom_fetch_mani
 }
 static bool sosvc_bundles(char *out, size_t cap)
 {
-    if (snprintf(out, cap, "%s/bundles", g_datadir) >= (int)cap) return false;
+    /* No datadir, no staging dir ("/bundles" is not ours); a negative snprintf refuses too. */
+    if (!g_datadir[0] || (unsigned)snprintf(out, cap, "%s/bundles", g_datadir) >= cap)
+        return false;
 #if defined(_WIN32)
     return true; /* Preserve the existing pathname-based IP fetch on Windows. */
 #else
@@ -800,6 +831,9 @@ void state_offer_service_test_set_transfer_hooks(
 static enum sol_receive_result sosvc_fetch_ip(const struct state_offer_record *target,
     const struct rom_fetch_manifest *m, const char *out_dir, char *landed, size_t cap)
 {
+    /* The store drops a portless or address-less offer on hearing it; so does the dial. */
+    if (!target->file_service_port || !zcl_bytes_any_set(target->peer_ip, sizeof(target->peer_ip)))
+        return SOL_RECEIVE_UNAVAILABLE;
 #ifdef ZCL_TESTING
     if (g_sosvc_ip_hook)
         return g_sosvc_ip_hook();
@@ -814,16 +848,19 @@ static enum sol_receive_result sosvc_fetch_ip(const struct state_offer_record *t
     if (!rom_fetch_download_verified(host, target->file_service_port, m, hashes, count,
                                       out_dir, sosvc_progress, (void *)&target->offer))
         return atomic_load(&g_fetch_stopping) ? SOL_RECEIVE_CANCELLED : SOL_RECEIVE_UNAVAILABLE;
-    return snprintf(landed, cap, "%s/%s", out_dir, m->filename) < (int)cap ? SOL_RECEIVE_OK : SOL_RECEIVE_LOCAL_IO;
+    /* A negative snprintf is an output error, not a path that fits. */
+    int fit = snprintf(landed, cap, "%s/%s", out_dir, m->filename);
+    return fit > 0 && (size_t)fit < cap ? SOL_RECEIVE_OK : SOL_RECEIVE_LOCAL_IO;
 }
 static enum sol_receive_result sosvc_fetch_link(const struct state_offer_record *target,
     const struct rom_fetch_manifest *m, const char *out_dir, char *landed, size_t cap)
 {
+    /* No peer to ask: refused before the transfer, and before the seam standing in for one. */
+    if (target->peer_id < 0 || target->peer_id == INT64_MAX) return SOL_RECEIVE_UNAVAILABLE;
 #ifdef ZCL_TESTING
     if (g_sosvc_link_hook)
         return g_sosvc_link_hook();
 #endif
-    if (target->peer_id < 0 || target->peer_id == INT64_MAX) return SOL_RECEIVE_UNAVAILABLE;
     uint64_t peer = (uint64_t)target->peer_id + 1;
     pthread_mutex_lock(&g_lock);
     bool started = !atomic_load(&g_fetch_stopping) && state_offer_peer_begin(peer);
@@ -908,7 +945,7 @@ static void sosvc_history_cancel(void)
 
 static bool sosvc_history_parent(char *out, size_t cap)
 {
-    if (snprintf(out, cap, "%s/history-inbox", g_datadir) >= (int)cap) return false;
+    if (!g_datadir[0] || (unsigned)snprintf(out, cap, "%s/history-inbox", g_datadir) >= cap) return false;
 #if defined(_WIN32)
     return false;
 #else
@@ -937,13 +974,16 @@ static bool sosvc_history_endpoint(const struct state_offer_record *target,
     char host[NET_ADDR_STR_MAX + 1], uint16_t *port)
 {
     if (target->onion_port) {
-        size_t length = strlen(target->onion_host);
-        if (!length || length > NET_ADDR_STR_MAX) return false;
-        memcpy(host, target->onion_host, length + 1);
+        struct net_addr onion;
+        /* Bounded, then canonical: an unterminated or non-onion host is never dialled. */
+        if (!memchr(target->onion_host, 0, sizeof(target->onion_host)) ||
+            !net_addr_from_onion(target->onion_host, &onion))
+            return false;
+        memcpy(host, target->onion_host, sizeof(target->onion_host));
         *port = target->onion_port;
         return true;
     }
-    if (target->peer_link) return false;
+    if (target->peer_link || !zcl_bytes_any_set(target->peer_ip, sizeof(target->peer_ip))) return false;
     struct net_addr addr;
     net_addr_init(&addr);
     memcpy(addr.ip, target->peer_ip, sizeof(addr.ip));
@@ -983,14 +1023,18 @@ static enum sol_receive_result sosvc_history_transfer(const struct state_offer_r
     memcpy(request.history_root, manifest->root_hash, 32);
     struct wallet_history_receiver *receiver = NULL;
     struct zcl_result created = wallet_history_receiver_create(&request, &receiver);
-    if (!created.ok) return SOL_RECEIVE_LOCAL_IO;
+    if (!created.ok) {
+        LOG_WARN(SOSVC_SUBSYS, "history receiver could not be created: %s", created.message);
+        return SOL_RECEIVE_LOCAL_IO;
+    }
     sosvc_history_receiver_publish(receiver);
     struct zcl_result received = wallet_history_receiver_run(receiver, out);
     sosvc_history_receiver_clear(receiver);
     wallet_history_receiver_destroy(&receiver);
     if (received.ok && out->outcome == WALLET_HISTORY_RECEIVE_COMPLETE) return SOL_RECEIVE_OK;
-    if (!received.ok)
-        LOG_WARN(SOSVC_SUBSYS, "history receive failed: %s", received.message);
+    /* A run that ended short of a complete snapshot, cleanly or not, says so. */
+    LOG_WARN(SOSVC_SUBSYS, "history receive ended without a complete snapshot (%s, outcome %d)",
+             received.ok ? "stopped" : received.message, (int)out->outcome);
     return atomic_load(&g_fetch_stopping) ? SOL_RECEIVE_CANCELLED : SOL_RECEIVE_UNAVAILABLE;
 }
 #endif
@@ -1020,9 +1064,10 @@ static bool sosvc_arm_bound(const char *landed, const struct state_offer_v1 *off
 {
     char path[BOOT_BOUND_PATH_CAP];
     int length = snprintf(path, sizeof(path), "%s/%s", parent, history->root_leaf);
+    /* The history must be FOR the offered snapshot, its root the one its manifest holds. */
     if (length <= 0 || (size_t)length >= sizeof(path) ||
-        memcmp(history->snapshot_digest, offer->content_digest, 32) != 0 ||
-        memcmp(history->history_root, history->manifest.root_hash, 32) != 0) return false;
+        !sosvc_digest_eq(history->snapshot_digest, offer->content_digest) ||
+        !sosvc_digest_eq(history->history_root, history->manifest.root_hash)) return false;
     struct boot_bound_bundle_request request = {
         .bundle_path = landed, .endpoint_height = offer->bundle_height,
         .private_history_path = path,
@@ -1078,7 +1123,7 @@ static bool sosvc_reuse_landed(const char *out_dir, const struct rom_fetch_manif
     return false;
 #else
     struct stat st;
-    if (snprintf(landed, cap, "%s/%s", out_dir, m->filename) >= (int)cap) return false;
+    if ((unsigned)snprintf(landed, cap, "%s/%s", out_dir, m->filename) >= cap) return false;
     if (lstat(landed, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != m->size_bytes ||
         st.st_uid != geteuid() || !rom_fetch_verify_file(landed, m)) return false;
     LOG_INFO(SOSVC_SUBSYS, "verified bundle %s is already on disk; not downloading it again",
@@ -1181,7 +1226,14 @@ void state_offer_service_start(const char *datadir, struct node_db *ndb)
     if (!datadir)
         return;
     sosvc_restart_clear();
-    snprintf(g_datadir, sizeof(g_datadir), "%s", datadir);
+    int fit = snprintf(g_datadir, sizeof(g_datadir), "%s", datadir);
+    if (fit < 0 || (size_t)fit >= sizeof(g_datadir)) {
+        /* Refused, never truncated: a shortened datadir would stage bundles
+         * BESIDE the directory the operator named. Nothing is staged or offered. */
+        LOG_WARN(SOSVC_SUBSYS, "datadir is too long for the state offer service — "
+                 "it will neither stage nor offer state");
+        g_datadir[0] = '\0';
+    }
     g_ndb = ndb;
     g_snapshot_valid = false;
     memset(g_mcache, 0, sizeof(g_mcache));
@@ -1279,6 +1331,8 @@ static void sosvc_local_need(struct state_offer_need *need)
 
 void state_offer_service_tick(void)
 {
+    /* Never started, or its datadir refused: nowhere to stage, so nothing is chosen. */
+    if (!g_datadir[0]) return;
     int64_t now_ms = sosvc_now_ms();
     sosvc_drain_progress();
     state_offer_store_note_first_peer(now_ms);
