@@ -1618,9 +1618,9 @@ REPRO_GATE_CROSS_FLAGS = -nostdlibinc
 # the cross linker with its argv. A linker that is not installed skips the case
 # by name (it is in --allow-missing).
 REPRO_GATE_XCC_FLAGS = -ffreestanding -fno-stack-protector
-# The default linker is the pinned LLVM ld.lld from z23-clang when it exists,
+# The default linker is ld.lld from the checked LLVM directory when it exists,
 # else the literal ld.lld (missing-tool skip). An explicit REPRO_GATE_XLD wins.
-REPRO_GATE_XLD ?= $(shell d="$$(~/.local/bin/z23-clang check 2>/dev/null)"; if test -x "$$d/bin/ld.lld"; then echo "$$d/bin/ld.lld"; else echo ld.lld; fi)
+REPRO_GATE_XLD ?= $(shell d="$(ZCL_CHECKED_LLVM_DIR)"; if [ -n "$$d" ] && [ -x "$$d/bin/ld.lld" ]; then printf '%s\n' "$$d/bin/ld.lld"; else echo ld.lld; fi)
 REPRO_GATE_XLD_FLAGS = -m elf64lriscv -static --build-id=none -e _start
 REPRO_GATE_LINK_LIBS = -lm
 REPRO_GATE_STRIP_FLAG = -ffile-prefix-map=
@@ -1629,10 +1629,11 @@ REPRO_GATE_STRIP_FLAG = -ffile-prefix-map=
 # above plus REPRO_CFLAGS. The cross compiler driver is REPRO_GATE_XCC and the
 # linker REPRO_GATE_XLD; the unit list is read from the check-object-reproducible
 # gate's own table by the z23-lint sub-command, so there is one list.
-# REPRO_GATE_CLANG is the first clang on PATH among the names below (a host that
-# has only a versioned clang); the literal clang when none is found, so the
-# missing-tool refusal is unchanged. An explicit REPRO_GATE_XCC still wins.
-REPRO_GATE_CLANG ?= $(shell for c in clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do command -v $$c >/dev/null 2>&1 && { echo $$c; exit 0; }; done; echo clang)
+# Prefer the checked LLVM clang, then the first clang on PATH among the names
+# below, then literal clang for the missing-tool refusal.
+REPRO_GATE_CLANG ?= $(shell d="$(ZCL_CHECKED_LLVM_DIR)"; \
+	if [ -n "$$d" ] && [ -x "$$d/bin/clang" ]; then printf '%s\n' "$$d/bin/clang"; exit 0; fi; \
+	for c in clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do command -v "$$c" >/dev/null 2>&1 && { echo "$$c"; exit 0; }; done; echo clang)
 REPRO_GATE_XCC ?= $(REPRO_GATE_CLANG)
 # The rv64im variant of the universal fixture program: the base integer and
 # multiply instructions only. Passed to the sub-command as --xcc-rv64im-flags.
@@ -9489,7 +9490,15 @@ $(BIN_DIR)/arena_view: tools/arena_view.c \
 # explicit LLVM prefix wins.
 .PHONY: clang-manifest
 # Discover only when a tool recipe needs the default, once per Make process.
-ZCL_CHECKED_LLVM_DIR = $(eval ZCL_CHECKED_LLVM_DIR := $(shell ~/.local/bin/z23-clang check 2>/dev/null))$(ZCL_CHECKED_LLVM_DIR)
+# The compiler's siblings are available even when the helper is confined out.
+ZCL_CHECKED_LLVM_DIR = $(eval ZCL_CHECKED_LLVM_DIR := $(shell \
+	if d="$$(~/.local/bin/z23-clang check 2>/dev/null)" && [ -n "$$d" ] && \
+	   [ -x "$$d/bin/clang" ] && [ -x "$$d/bin/ld.lld" ]; then printf '%s\n' "$$d"; exit 0; fi; \
+	cc="$$(command -v '$(subst ','"'"',$(ZCL_CC_PROGRAM))')" || exit 0; \
+	for c in "$$cc" "$$(realpath "$$cc" 2>/dev/null)"; do \
+	    case "$$c" in (*/bin/clang*) d="$${c%/bin/*}";; (*) continue;; esac; \
+	    if [ -x "$$d/bin/clang" ] && [ -x "$$d/bin/ld.lld" ]; then printf '%s\n' "$$d"; exit 0; fi; \
+	done))$(ZCL_CHECKED_LLVM_DIR)
 ifeq ($(ZCL_HOST_OS),Darwin)
 CLANG_MANIFEST_LLVM_DIR ?= $(if $(and $(wildcard $(ZCL_CHECKED_LLVM_DIR)/include/clang-c/Index.h),$(wildcard $(ZCL_CHECKED_LLVM_DIR)/lib/libclang.dylib)),$(ZCL_CHECKED_LLVM_DIR))
 else
@@ -19198,9 +19207,9 @@ ff-test-lint: lint-fast
 # Optional freestanding C23 kernel; no node or default-build dependency.
 Z23KERNEL_CC ?= $(if $(ZCL_CHECKED_LLVM_DIR),$(ZCL_CHECKED_LLVM_DIR)/bin/clang,clang)
 Z23KERNEL_LD ?= $(REPRO_GATE_XLD)
-Z23KERNEL_OBJCOPY ?= $(if $(ZCL_CHECKED_LLVM_DIR),$(ZCL_CHECKED_LLVM_DIR)/bin/llvm-objcopy,$(shell command -v llvm-objcopy 2>/dev/null || command -v llvm-objcopy-18 2>/dev/null))
-Z23KERNEL_READELF ?= $(if $(ZCL_CHECKED_LLVM_DIR),$(ZCL_CHECKED_LLVM_DIR)/bin/llvm-readelf,readelf)
-Z23KERNEL_NM ?= $(if $(ZCL_CHECKED_LLVM_DIR),$(ZCL_CHECKED_LLVM_DIR)/bin/llvm-nm,nm)
+Z23KERNEL_OBJCOPY ?= $(shell d="$(ZCL_CHECKED_LLVM_DIR)"; if [ -n "$$d" ] && [ -x "$$d/bin/llvm-objcopy" ]; then printf '%s\n' "$$d/bin/llvm-objcopy"; else command -v llvm-objcopy 2>/dev/null || command -v llvm-objcopy-18 2>/dev/null; fi)
+Z23KERNEL_READELF ?= $(shell d="$(ZCL_CHECKED_LLVM_DIR)"; if [ -n "$$d" ] && [ -x "$$d/bin/llvm-readelf" ]; then printf '%s\n' "$$d/bin/llvm-readelf"; else echo readelf; fi)
+Z23KERNEL_NM ?= $(shell d="$(ZCL_CHECKED_LLVM_DIR)"; if [ -n "$$d" ] && [ -x "$$d/bin/llvm-nm" ]; then printf '%s\n' "$$d/bin/llvm-nm"; else echo nm; fi)
 Z23KERNEL_DIR := $(BUILD_DIR)/z23kernel
 $(BIN_DIR)/z23kernel-build: tools/dev/z23kernel_build.c \
 		tools/dev/z23kernel_build_main.c tools/dev/z23kernel_build.h \
