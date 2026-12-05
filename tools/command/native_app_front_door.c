@@ -312,6 +312,17 @@ static int fd_refused(struct fd_run *r)
                               : (int)ZCL_COMMAND_EXIT_FAILED;
 }
 
+static void fd_print_build(struct fd_run *r)
+{
+    if (strcmp(r->door->verb, "publish") && strcmp(r->door->verb, "get"))
+        return;
+    const char *mode = fd_str(r, "build_mode");
+    if (!mode) return;
+    const char *note = json_get_bool_or(&r->reply.data, "cross_device_portable", false)
+        ? "cross-device portable" : !strcmp(mode, "none") ? "source-only" : "host-dependent";
+    (void)fprintf(r->out, "  build: %s (%s)\n", mode, note);
+}
+
 /* The plan's human lines: whatever of these keys the leaf returned. */
 static void fd_print_plan(struct fd_run *r)
 {
@@ -322,6 +333,7 @@ static void fd_print_plan(struct fd_run *r)
         "makes_key", "seed", "room", "offer_schema", "source",
         "source_projection", "installed_image", "key_path", "key_will_create"};
     (void)fprintf(r->out, "z23 app %s %s\n", r->door->verb, r->door->target);
+    fd_print_build(r);
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const struct json_value *v = json_get(&r->reply.data, keys[i]);
         if (v && v->type == JSON_STR)
@@ -464,6 +476,7 @@ static void fd_print_done(struct fd_run *r)
         "rebuild_report", "rebuild_count_status", "rebuild_retry", "hosting_status", "hosting_host",
         "hosting_carrier", "hosting_status_command", "hosting_stop_command", "hosting_retry", "hosting_retry_note"};
     fd_print_result_line(r);
+    fd_print_build(r);
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         if (fd_str(r, keys[i]))
             (void)fprintf(r->out, "  %s: %s\n", keys[i], fd_str(r, keys[i]));

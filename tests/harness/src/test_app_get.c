@@ -54,6 +54,7 @@
 #include "config/db_service.h"
 #include "config/runtime.h"
 #include "command/native_zcode_package_copy.h"
+#include "command/native_zcode_package_bundle.h"
 #include "command/native_app_library_command.h"
 #include "test_app_network_link.h"
 
@@ -76,10 +77,13 @@ int test_app_get(void)
 #include "controllers/rpc_client.h"
 #include "json/json.h"
 #include "net/tor_integration.h"
+#include "plugin/plugin_dist.h"
+#include "plugin/plugin_pack.h"
 #include "platform/time_compat.h"
 #include "session/fleet_board_proto.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_manifest.h"
+#include "vcs/package_prepare.h"
 #include "util/file_io.h"
 #include "util/spawn.h"
 #include <dirent.h>
@@ -2171,7 +2175,22 @@ static const char k_tag_main[] =
 
 /* A checkout app.seed accepts from its working directory, holding the one
  * stub app apps/tinyapp: directories first (in order), then files. */
-static bool tag_checkout(struct tag_world *w, const char *license)
+static bool tag_recipe_checkout(const char *repo)
+{
+    char app[TAG_PATH], path[TAG_PATH];
+    const char meta[] =
+        "{\"schema\":1,\"name\":\"stub/tinyapp\",\"semver\":\"0.1.0\","
+        "\"language\":\"c23\",\"license\":\"Apache-2.0\",\"include_dir\":\"include\","
+        "\"source_dir\":\"src\",\"dependencies\":[],\"programs\":[\"app/main.c\"]}\n";
+    (void)snprintf(app, sizeof(app), "%s/apps/tinyapp", repo);
+    (void)snprintf(path, sizeof(path), "%s/apps/tinyapp/app", repo);
+    return mkdir(path, 0700) == 0 &&
+        asf_put(app, "src/main.c", "int tiny_value(void) { return 0; }\n") &&
+        asf_put(app, "app/main.c", k_tag_main) &&
+        asf_put(app, "zcode-package.json", meta);
+}
+
+static bool tag_checkout(struct tag_world *w, const char *license, bool recipe)
 {
     static const char *const tree[][2] = {
         {"", NULL}, {"engine", NULL}, {"engine/composition", NULL},
@@ -2197,10 +2216,10 @@ static bool tag_checkout(struct tag_world *w, const char *license)
         ok = ok && (text ? asf_put(w->repo, tree[i][0], text)
                          : mkdir(path, 0700) == 0);
     }
-    return ok;
+    return ok && (!recipe || tag_recipe_checkout(w->repo));
 }
 
-static bool tag_world_init(struct tag_world *w)
+static bool tag_world_init(struct tag_world *w, bool recipe)
 {
     static char license[4096];
     memset(w, 0, sizeof(*w));
@@ -2216,7 +2235,7 @@ static bool tag_world_init(struct tag_world *w)
         !test_mkdtemp(w->root, sizeof(w->root), "app_get"))
         return false;
     (void)snprintf(w->repo, sizeof(w->repo), "%s/repo", w->root);
-    return tag_checkout(w, license) &&
+    return tag_checkout(w, license, recipe) &&
            asf_journey_init(&w->j, "tinyapp", w->repo, w->root);
 }
 
@@ -2419,21 +2438,74 @@ static int tag_publish_qr_plain(struct tag_world *w)
     return failures;
 }
 
-extern int test_app_front_door_qr_receive(const char *payload, const char *datadir);
+extern int test_app_front_door_qr_receive(const char *payload, const char *datadir, bool recipe);
 
-static int tag_publish_qr_code(struct tag_world *w)
+static bool tag_build_metadata(const struct asf_leaf *l, const char *mode)
+{
+    const struct json_value *portable = json_get(&l->out.data, "cross_device_portable");
+    return !strcmp(asf_get(l, "build_mode"), mode) &&
+        portable && portable->type == JSON_BOOL &&
+        json_get_bool(portable) == (strcmp(mode, "recipe") == 0);
+}
+
+static bool tag_qr_opened(const struct asf_leaf *get, bool recipe)
+{
+    const struct json_value *pid = json_get(&get->out.data, "pid");
+    if (!pid || pid->type != JSON_INT) return false;
+    long child = (long)json_get_int(pid);
+    if (child > 0) return asf_alive_then_stop(child) && !recipe;
+    return recipe && child == 0 && asf_flag(get, "executed");
+}
+
+static bool tag_qr_confirmed(struct asf_leaf *get, const char *mode)
+{
+    if (strcmp(mode, "none") == 0)
+        return asf_exec("app.get", get) && asf_refusal(get, "NO_BUILD_FORM") &&
+            asf_flag(get, "received") && !asf_flag(get, "open_attempted");
+    return asf_pass("app.get", get) && tag_qr_opened(get, strcmp(mode, "recipe") == 0);
+}
+
+static int tag_qr_get(const char *payload, const char *datadir, const char *mode)
+{
+    int failures = 0;
+    struct asf_leaf get;
+    asf_open(&get);
+    TEST("app get: QR URI carries verified build metadata through plan and confirm") {
+        ASSERT(json_push_kv_str(&get.in, "uri", payload));
+        ASSERT(json_push_kv_str(&get.in, "datadir", datadir));
+        ASSERT(asf_pass("app.get", &get));
+        ASSERT(tag_build_metadata(&get, mode));
+        ASSERT(json_push_kv_str(&get.in, "plan_id", asf_get(&get, "plan_id")));
+        ASSERT(json_push_kv_str(&get.in, "token", asf_get(&get, "token")));
+        ASSERT(json_push_kv_bool(&get.in, "confirm", true));
+        zcl_command_reply_free(&get.out);
+        zcl_command_reply_init(&get.out, "zcl.test.app_get.v1");
+        ASSERT(tag_qr_confirmed(&get, mode));
+        ASSERT(tag_build_metadata(&get, mode));
+        PASS();
+    } _test_next:;
+    asf_close(&get);
+    return failures;
+}
+
+static int tag_publish_qr_code(struct tag_world *w, const char *mode)
 {
     struct tag_qr_hold hold;
     struct asf_leaf coded;
     bool saved = false;
     memset(&coded, 0, sizeof(coded));
     int failures = 0;
-    TEST("app publish: qr=true renders the canonical offer URI") {
+    bool recipe = strcmp(mode, "recipe") == 0;
+    char label[96];
+    (void)snprintf(label, sizeof(label), "app publish: %s metadata and canonical QR URI", mode);
+    TEST(label) {
         saved = tag_qr_hold_save(&hold);
         ASSERT(saved);
-        ASSERT(tag_publish_plan(&coded, w, -1));
+        ASSERT(tag_publish_plan(&coded, w, 1));
+        ASSERT(tag_build_metadata(&coded, mode));
         ASSERT(tag_publish_no_qr(&coded.out.data));
         ASSERT(tag_publish_confirm(&coded, w, 1));
+        ASSERT(tag_build_metadata(&coded, mode));
         const char *payload = json_get_str(json_get(&coded.out.data, "qr_payload"));
         const char *ascii = json_get_str(json_get(&coded.out.data, "qr_ascii"));
         const struct json_value *modules = json_get(&coded.out.data, "qr_modules");
@@ -2454,8 +2526,10 @@ static int tag_publish_qr_code(struct tag_world *w)
         ASSERT(snprintf(home, sizeof(home), "%s/qr-home", w->root) > 0);
         ASSERT(snprintf(datadir, sizeof(datadir), "%s/datadir", home) > 0);
         ASSERT(mkdir(home, 0700) == 0 && mkdir(datadir, 0700) == 0);
-        ASSERT(chdir(home) == 0 && setenv("HOME", home, 1) == 0);
-        int received = test_app_front_door_qr_receive(payload, datadir);
+        ASSERT(chdir(recipe ? w->saved_cwd : home) == 0 && setenv("HOME", home, 1) == 0);
+        int received = tag_qr_get(payload, datadir, mode);
+        if (!received && strcmp(mode, "none") != 0)
+            received = test_app_front_door_qr_receive(payload, datadir, recipe);
         ASSERT(chdir(w->j.a_home) == 0 && setenv("HOME", w->j.a_home, 1) == 0);
         ASSERT_EQ(received, 0);
         PASS();
@@ -2466,11 +2540,90 @@ static int tag_publish_qr_code(struct tag_world *w)
     return failures;
 }
 
+/* Seed fixtures without a Makefile through local publication and fork. The checkout
+ * seeder requires a Makefile entry point. */
+static bool tag_local_publish(const struct tag_world *w, char release[65])
+{
+    char key[TAG_PATH], src[TAG_PATH], pubhex[PLUGIN_HEX_PUBLIC_KEY + 1], detail[256];
+    (void)snprintf(key, sizeof(key), "%s/fixture.key", w->root);
+    (void)snprintf(src, sizeof(src), "%s/apps/tinyapp", w->repo);
+    struct plugin_dist_published why;
+    struct vcs_package_prepare_options opts = {
+        .dir = src, .publisher_sequence = 1, .reward_address = "", .chain_id = "zclassic-main",
+    };
+    struct vcs_package_prepared p;
+    vcs_package_prepared_init(&p);
+    uint8_t wire[VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES];
+    bool ok = plugin_keygen(key, pubhex) == PLUGIN_OK &&
+        plugin_dist_release_key_sign(key, NULL, opts.publisher_pubkey, NULL, &why) == PLUGIN_DIST_OK &&
+        vcs_package_prepare(&opts, &p, detail, sizeof(detail)) == VCS_PACKAGE_PREPARE_OK &&
+        plugin_dist_release_key_sign(key, p.signing_digest, opts.publisher_pubkey,
+                                     p.release.signature, &why) == PLUGIN_DIST_OK &&
+        p.release_body_len <= sizeof(wire) - sizeof(p.release.signature);
+    if (ok) {
+        memcpy(wire, p.release_body, p.release_body_len);
+        memcpy(wire + p.release_body_len, p.release.signature, sizeof(p.release.signature));
+        const struct zcl_native_local_publication pub = {
+            .datadir = w->j.a_datadir, .source_directory = src,
+            .release_wire = wire, .release_wire_len = p.release_body_len + sizeof(p.release.signature),
+            .manifest_wire = p.manifest_wire, .manifest_wire_len = p.manifest_wire_len,
+            .recipe_wire = p.recipe_wire, .recipe_wire_len = p.recipe_wire_len,
+        };
+        struct zcl_command_reply reply;
+        zcl_command_reply_init(&reply, "zcl.test.app_get.v1");
+        zcl_native_zcode_local_publication_commit(&pub, &reply);
+        ok = reply.status == ZCL_COMMAND_STATUS_PASSED;
+        if (!ok) printf("  [local fixture publication: %s %s]\n", reply.error.code, reply.error.message);
+        zcl_command_reply_free(&reply);
+        zcl_hex_encode(p.signing_digest, 32, release);
+    }
+    vcs_package_prepared_free(&p);
+    return ok;
+}
+
+static bool tag_local_copy(const struct tag_world *w)
+{
+    char release[65], copies[TAG_PATH];
+    (void)snprintf(copies, sizeof(copies), "%s/copies", w->j.a_datadir);
+    struct asf_leaf fork;
+    asf_open(&fork);
+    bool ok = mkdir(copies, 0700) == 0 && tag_local_publish(w, release) &&
+        json_push_kv_str(&fork.in, "root", release) &&
+        json_push_kv_str(&fork.in, "destination", w->j.a_copy) &&
+        json_push_kv_str(&fork.in, "datadir", w->j.a_datadir) &&
+        asf_plan_confirm("zcode.package.fork", &fork);
+    asf_close(&fork);
+    return ok;
+}
+
+static bool tag_remove_fixture_makefile(const struct tag_world *w)
+{
+    char path[TAG_PATH];
+    (void)snprintf(path, sizeof(path), "%s/apps/tinyapp/Makefile", w->repo);
+    return unlink(path) == 0;
+}
+
+static int tag_publish_qr_local(const struct tag_world *w, const char *mode)
+{
+    static struct tag_world local;
+    bool ready = chdir(w->saved_cwd) == 0 && tag_world_init(&local, strcmp(mode, "recipe") == 0) &&
+        tag_remove_fixture_makefile(&local) && setenv("HOME", local.j.a_home, 1) == 0 &&
+        tag_local_copy(&local) && chdir(local.j.a_home) == 0;
+    if (!ready) printf("  FAIL: %s QR fixture setup\n", mode);
+    int failures = ready ? tag_publish_qr_code(&local, mode) : 1;
+    if (chdir(w->j.a_home) != 0 || setenv("HOME", w->j.a_home, 1) != 0)
+        failures++;
+    if (local.root[0] && test_rm_rf_recursive(local.root) != 0)
+        failures++;
+    return failures;
+}
+
 static int tag_publish_qr(struct tag_world *w)
 {
     int failures = tag_publish_qr_plain(w);
-    if (failures == 0)
-        failures += tag_publish_qr_code(w);
+    if (!failures) failures += tag_publish_qr_code(w, "makefile");
+    if (!failures) failures += tag_publish_qr_local(w, "recipe");
+    if (!failures) failures += tag_publish_qr_local(w, "none");
     return failures;
 }
 
@@ -3126,6 +3279,7 @@ static int tag_exact_offer(struct tag_world *w)
         asf_open(&l);
         ASSERT(tag_exact_input(&l, w, id, w->offer.root, w->offer.publisher));
         ASSERT(asf_pass("app.get", &l));
+        ASSERT(tag_build_metadata(&l, "makefile"));
         ASSERT(!strcmp(asf_get(&l, "offer_id"), id));
         ASSERT(g_tag.catalog_lists == lists && g_tag.shows == shows + 1 && g_tag.fetches == fetches + 1);
         (void)snprintf(token, sizeof(token), "%s", asf_get(&l, "token"));
@@ -3142,6 +3296,7 @@ static int tag_exact_offer(struct tag_world *w)
                    received, stopped, pid, g_tag.catalog_lists, lists, g_tag.shows, shows + 2,
                    l.out.error.code, l.out.error.message);
         ASSERT(received && stopped && g_tag.catalog_lists == lists && g_tag.shows == shows + 2);
+        ASSERT(tag_build_metadata(&l, "makefile"));
         asf_close(&l);
         PASS();
     } _test_next:;
@@ -3208,6 +3363,7 @@ static int tag_b_plan(struct tag_world *w)
                json_push_kv_str(&l.in, "name", w->name));
         ASSERT(asf_pass("app.get", &l));
         ASSERT_EQ(g_tag.fetches, fetches + 1);
+        ASSERT(tag_build_metadata(&l, "makefile"));
         ASSERT_EQ(g_tag.offers, offers);
         ASSERT(strcmp(g_tag.fetch_root, TAG_CARRIER) == 0);
         ASSERT(strcmp(g_tag.fetch_peer, TAG_ENDPOINT) == 0);
@@ -6523,6 +6679,7 @@ static int tag_get_observations(struct tag_world *w, const char *datadir, bool c
             json_push_kv_str(&leaf.in, "name", w->name));
         ASSERT(asf_pass("app.get", &leaf));
         ASSERT(tag_get_plan_ids(&leaf, token, plan, offer));
+        ASSERT(tag_build_metadata(&leaf, "makefile"));
         zcl_command_reply_free(&leaf.out); zcl_command_reply_init(&leaf.out, "zcl.app_get.v1");
         ASSERT(json_push_kv_str(&leaf.in, "token", token) && json_push_kv_str(&leaf.in, "offer_id", offer) &&
             json_push_kv_str(&leaf.in, "plan_id", plan) && json_push_kv_bool(&leaf.in, "confirm", true));
@@ -6536,6 +6693,7 @@ static int tag_get_observations(struct tag_world *w, const char *datadir, bool c
             memcpy(child.image, image, sizeof(child.image));
         }
         ASSERT(passed && child.pid > 1 && child.start);
+        ASSERT(tag_build_metadata(&leaf, "makefile"));
         ASSERT(tag_check_observations(&leaf.out, datadir, cached));
         ASSERT(tag_library_wire(&leaf.out, false));
         PASS();
@@ -7436,7 +7594,7 @@ int test_app_get(void)
     failures += tag_catalog_independent();
     zcl_app_offer_set_call(NULL);
     failures += tag_mcp();
-    if (!tag_world_init(&w)) {
+    if (!tag_world_init(&w, false)) {
         printf("  FAIL: app get world setup\n");
         return failures + 1;
     }

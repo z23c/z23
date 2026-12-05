@@ -73,6 +73,7 @@ struct fq_mock {
     size_t wire_len[2];
     /* what the confirm half returns for publish's --qr request */
     const char *qr_ascii, *qr_payload, *qr_error;
+    const char *build_mode;
 };
 
 static struct fq_mock g_fq;
@@ -143,6 +144,10 @@ static bool fq_inner(const char *path, const struct json_value *input,
     g_fq.wire_len[at] = json_write(input, g_fq.wire[at], FQ_WIRE);
     bool get = strcmp(path, "app.get") == 0;
     bool ok = at == 0 ? fq_plan(out, get) : fq_confirm(out, get);
+    if (ok && g_fq.build_mode)
+        ok = json_push_kv_str(&out->data, "build_mode", g_fq.build_mode) &&
+             json_push_kv_bool(&out->data, "cross_device_portable",
+                               strcmp(g_fq.build_mode, "recipe") == 0);
     if (!ok)
         out->status = ZCL_COMMAND_STATUS_FAILED;
     return out->status == ZCL_COMMAND_STATUS_PASSED;
@@ -153,6 +158,17 @@ struct fq_run {
     int rc;
     char text[FQ_OUT];
 };
+
+static bool fq_build_lines(const char *text, const char *line, const char *result)
+{
+    const char *plan = strstr(text, "\n  build: ");
+    const char *done = strstr(text, result);
+    const char *commit = done ? strstr(done, "\n  build: ") : NULL;
+    size_t len = strlen(line);
+    return plan && commit && plan < done && !strncmp(plan, line, len) &&
+        strstr(plan + 1, "\n  build: ") == commit && !strncmp(commit, line, len) &&
+        !strstr(commit + 1, "\n  build: ");
+}
 
 /* One `z23 app VERB TARGET [flags]` as the CLI dispatches it, with the
  * door's human lines captured off stdout. `consumed` is 3: "z23 app VERB". */
@@ -185,20 +201,24 @@ static bool fq_try(const struct zcl_command_spec *spec, const char *const *words
 }
 
 /* Called with the signed board and carrier fixture in test_app_get.c. */
-int test_app_front_door_qr_receive(const char *payload, const char *datadir);
-int test_app_front_door_qr_receive(const char *payload, const char *datadir)
+int test_app_front_door_qr_receive(const char *payload, const char *datadir, bool recipe);
+int test_app_front_door_qr_receive(const char *payload, const char *datadir, bool recipe)
 {
     int failures = 0;
     const char *words[] = {"z23", "app", "get", payload, "--yes"};
     struct fq_run run;
     TEST("app publish QR payload drives app get through real plan, confirm and open") {
         ASSERT(fq_try(fq_spec("app.get"), words, 5, datadir, &run));
-        bool opened = asf_alive_then_stop(asf_door_pid(run.text));
+        long pid = asf_door_pid(run.text);
+        bool opened = pid > 0 ? asf_alive_then_stop(pid) : recipe;
         if (run.rc != 0)
             printf("%s", run.text);
         ASSERT(run.handled);
         ASSERT_EQ(run.rc, 0);
-        ASSERT(opened);
+        ASSERT(opened && (pid > 0) != recipe);
+        ASSERT(fq_build_lines(run.text, recipe ? "\n  build: recipe (cross-device portable)\n" :
+                              "\n  build: makefile (host-dependent)\n",
+                              recipe ? "\ndone: z23 app get " : "\nopened "));
         PASS();
     } _test_next:;
     return failures;
@@ -258,6 +278,7 @@ static int fq_get_uri(void)
         ASSERT(fq_spec("app.get") != NULL);
         ASSERT(test_mkdtemp(datadir, sizeof(datadir), "app_front_door_qr") != NULL);
         fq_reset();
+        g_fq.build_mode = "makefile";
         ASSERT(fq_try(fq_spec("app.get"), words, 5, datadir, &run));
         ASSERT(run.handled);
         ASSERT_EQ(run.rc, 0);
@@ -282,6 +303,7 @@ static int fq_get_uri(void)
         ASSERT(fq_wire_true(1, "confirm"));
         ASSERT(strstr(run.text, "done: z23 app get ") != NULL);
         ASSERT(strstr(run.text, FQ_URI) != NULL);
+        ASSERT(fq_build_lines(run.text, "\n  build: makefile (host-dependent)\n", "\ndone: "));
         PASS();
     } _test_next:;
     zcl_test_app_front_door_inner(NULL);
@@ -345,6 +367,7 @@ static int fq_publish_qr(void)
         fq_reset();
         g_fq.qr_payload = ZCL_APP_OFFER_URI_PREFIX "pub0";
         g_fq.qr_ascii = "###\n# #\n###";
+        g_fq.build_mode = "recipe";
         ASSERT(fq_try(fq_spec("app.publish"), words, 6, datadir, &run));
         ASSERT(run.handled);
         ASSERT_EQ(run.rc, 0);
@@ -367,6 +390,7 @@ static int fq_publish_qr(void)
         ASSERT(fq_wire_true(1, "qr"));
         ASSERT(strstr(run.text, "done: z23 app publish mycopy") != NULL);
         ASSERT(strstr(run.text, "  copy: mycopy\n") != NULL);
+        ASSERT(fq_build_lines(run.text, "\n  build: recipe (cross-device portable)\n", "\ndone: "));
         ASSERT(strstr(run.text,
                       "  qr_payload: " ZCL_APP_OFFER_URI_PREFIX "pub0\n") != NULL);
         ASSERT(strstr(run.text,
@@ -393,6 +417,7 @@ static int fq_publish_qr_error(void)
         ASSERT(test_mkdtemp(datadir, sizeof(datadir), "app_front_door_qr") != NULL);
         fq_reset();
         g_fq.qr_error = "the offer does not fit one code";
+        g_fq.build_mode = "none";
         ASSERT(fq_try(fq_spec("app.publish"), words, 6, datadir, &run));
         ASSERT(run.handled);
         ASSERT_EQ(run.rc, 0);
@@ -403,6 +428,7 @@ static int fq_publish_qr_error(void)
                       "  qr_note: the offer does not fit one code\n") != NULL);
         ASSERT(strstr(run.text, "qr_payload") == NULL);
         ASSERT(strstr(run.text, "qr_ascii") == NULL);
+        ASSERT(fq_build_lines(run.text, "\n  build: none (source-only)\n", "\ndone: "));
         PASS();
     } _test_next:;
     zcl_test_app_front_door_inner(NULL);

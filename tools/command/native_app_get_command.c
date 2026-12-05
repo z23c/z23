@@ -824,6 +824,13 @@ static bool ag_plan_one(const struct zcl_app_offer_row *row, const char *datadir
         return false;
     }
     bool ok = ag_receive_plan(&s);
+    /* Confirm fetches and verifies the carrier again. Use that read for
+     * the build metadata as well as for the receive plan binding. */
+    if (ok && !(ag_copy_data(&reply->data, &s.inner.data, "build_mode") &&
+                ag_copy_data(&reply->data, &s.inner.data, "cross_device_portable"))) {
+        zcl_package_copy_fail(reply, "ALLOC", false, "cannot describe verified build metadata", AG_COMMAND);
+        ok = false;
+    }
     if (ok) ok = zcl_package_copy_confirmed(input) ? ag_commit(&s) : ag_plan_reply(&s);
     zcl_command_reply_free(&s.inner);
     return ag_cleanup(s.dir, s.path, reply, zcl_package_copy_confirmed(input) && (ok || reply->error.mutated)) && ok;

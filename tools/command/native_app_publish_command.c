@@ -99,6 +99,14 @@ static bool ap_share_input(struct ap_state *s, struct json_value *in, bool confi
     return ok;
 }
 
+/* share-copy and bundle.verify classify the exact tree via app_copy_build. */
+static bool ap_build_metadata(struct ap_state *s, const struct zcl_command_reply *inner)
+{
+    const char *mode = zcl_app_inner_str(inner, "build_mode");
+    return !mode || (json_push_kv_str(&s->reply->data, "build_mode", mode) &&
+        json_push_kv_bool(&s->reply->data, "cross_device_portable", !strcmp(mode, "recipe")));
+}
+
 static bool ap_plan(struct ap_state *s)
 {
     struct json_value in;
@@ -118,7 +126,12 @@ static bool ap_plan(struct ap_state *s)
     const char *planned_publisher = zcl_app_inner_str(&inner, "publisher_fingerprint");
     if (planned_name) (void)snprintf(s->planned_name, sizeof(s->planned_name), "%s", planned_name);
     if (planned_publisher) (void)snprintf(s->planned_publisher, sizeof(s->planned_publisher), "%s", planned_publisher);
+    ok = zcl_package_copy_confirmed(s->input) || ap_build_metadata(s, &inner);
     zcl_command_reply_free(&inner);
+    if (!ok) {
+        zcl_package_copy_fail(s->reply, "ALLOC", false, "cannot describe publish build metadata", AP_COMMAND);
+        return false;
+    }
     const char *parts[] = {s->name, s->datadir, s->path, s->share_plan, s->onion};
     zcl_app_plan_id("zcl.app_publish.plan.v1", parts, 5, s->plan);
     return true;
@@ -171,6 +184,9 @@ static bool ap_verify(struct ap_state *s)
     if (!root || !pub || strcmp(s->root, root) || strcmp(s->publisher, pub)) {
         if (ok) zcl_package_copy_fail(s->reply, "IDENTITY_MISMATCH", true, "signed share identity differs from the share result", AP_COMMAND);
         else zcl_app_inner_fail(s->reply, &inner, true);
+        ok = false;
+    } else if (!ap_build_metadata(s, &inner)) {
+        zcl_package_copy_fail(s->reply, "ALLOC", true, "cannot describe verified build metadata", AP_COMMAND);
         ok = false;
     }
     zcl_command_reply_free(&inner); return ok;
