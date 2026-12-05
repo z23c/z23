@@ -12,6 +12,7 @@
 
 #include "test/test_core.h"
 
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "crypto/ed25519.h"
 #include "dev_proof.h"
@@ -28,6 +29,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #if !defined(_WIN32)
+#include <dirent.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -42,6 +46,28 @@
     (DPS_SIGN_DOMAIN_BYTES + ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES)
 /* Offset of the u32 format version inside the record: 8 magic bytes. */
 #define DPS_VERSION_OFFSET 8u
+/* Wire offsets of the v2 record, spelled out from the codec's documented
+ * layout (magic, version, two lengths, two reserved bytes, two 32-byte
+ * commits, ten roots, four dimensions, timestamps, policy, seal) so that a
+ * layout change has to edit this file to keep passing. */
+#define DPS_SEAL_DOMAIN "zcl.dev_acceptance_receipt.v1"
+#define DPS_SEAL_OFFSET \
+    (ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES - ZCL_DEV_PROOF_ROOT_BYTES)
+/* Fixed roots begin after magic(8) version(4) lens(4) commit(32) base(32);
+ * child_set_root is the tenth and last of them. */
+#define DPS_CHILD_SET_OFFSET (80u + 9u * ZCL_DEV_PROOF_ROOT_BYTES)
+#define DPS_PUBKEY_OFFSET ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES
+#define DPS_SIGNATURE_OFFSET \
+    (ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES + ZCL_DEV_PROOF_PUBKEY_BYTES)
+/* Processes that sign at once on a virgin box in the create-race case. */
+#define DPS_RACE_CHILDREN 6u
+/* Virgin boxes the create race is staged on: the race is likely to be lost
+ * on some of them, and must leave the same single key on every one. */
+#define DPS_RACE_ROUNDS 12u
+/* The signer's private staging leaf for a key that is not in place yet. */
+#define DPS_STAGING_LEAF ".seed-"
+/* Test messages are text; the signer's message parameter is bytes. */
+#define DPS_BYTES(text) ((const uint8_t *)(text))
 
 static char g_dps_state[PATH_MAX];
 static char g_dps_saved_xdg[PATH_MAX];
@@ -499,6 +525,641 @@ static int test_dps_key_unreadable(void)
         dps_restore();
         PASS();
     } _test_next:;
+    return failures;
+}
+
+/* ── 6a. what a key file may be ─────────────────────────────────────────── */
+
+static bool dps_all_zero(const uint8_t *bytes, size_t len)
+{
+    uint8_t any = 0;
+    for (size_t i = 0; i < len; i++) any |= bytes[i];
+    return any == 0;
+}
+
+/* A refused parse leaves nothing behind: 0xA5 in every byte of the caller's
+ * record first, whatever field the refusal reached, all zero afterwards. */
+static bool dps_parse_refused(const uint8_t *wire, size_t len)
+{
+    struct zcl_dev_acceptance_receipt_v1 parsed;
+    memset(&parsed, 0xA5, sizeof(parsed));
+    return !zcl_dev_proof_receipt_parse(wire, len, &parsed) &&
+           dps_all_zero((const uint8_t *)&parsed, sizeof(parsed));
+}
+
+/* The one verdict an unusable key file must produce from all three doors,
+ * with nothing left behind in the outputs. */
+static bool dps_key_refused(const char *message)
+{
+    const uint8_t *bytes = (const uint8_t *)message;
+    size_t len = strlen(message);
+    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES];
+    bool present = true;
+    const char *why = NULL;
+    memset(pubkey, 0xA5, sizeof(pubkey));
+    memset(signature, 0xA5, sizeof(signature));
+    bool refused =
+        !zcl_dev_proof_signer_sign(bytes, len, pubkey, signature, &why) &&
+        why && strcmp(why, "signer_key_unreadable") == 0;
+    refused = refused &&
+              !zcl_dev_proof_signer_public(pubkey, &present, &why) &&
+              !present && why && strcmp(why, "signer_key_unreadable") == 0;
+    refused = refused &&
+              !zcl_dev_proof_signer_verify(bytes, len, pubkey, signature,
+                                           &why) &&
+              why && strcmp(why, "signer_key_unreadable") == 0;
+    return refused && dps_all_zero(pubkey, sizeof(pubkey)) &&
+           dps_all_zero(signature, sizeof(signature));
+}
+
+struct dps_seed_copy {
+    uint8_t seed[32];
+    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    bool seen;
+};
+
+static bool dps_keep_seed(const uint8_t seed[32], const uint8_t pubkey[32],
+                          void *ctx)
+{
+    struct dps_seed_copy *copy = ctx;
+    memcpy(copy->seed, seed, sizeof(copy->seed));
+    memcpy(copy->pubkey, pubkey, sizeof(copy->pubkey));
+    copy->seen = true;
+    return true;
+}
+
+/* This box's exact seed and public key, through the lending API. The copy
+ * belongs to the test, which cleanses it when done. */
+static bool dps_own_seed(struct dps_seed_copy *copy)
+{
+    const char *why = NULL;
+    copy->seen = false;
+    return zcl_dev_proof_signer_lend_seed(dps_keep_seed, copy, &why) &&
+           copy->seen;
+}
+
+/* Exactly `size` bytes, and not one more. */
+static bool dps_file_equals(const char *path, const void *bytes, size_t size)
+{
+    uint8_t seen[192];
+    if (size + 1u > sizeof(seen)) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    size_t got = fread(seen, 1, size + 1u, file);
+    bool same = got == size && memcmp(seen, bytes, size) == 0;
+    if (fclose(file) != 0) same = false;
+    return same;
+}
+
+#if !defined(_WIN32)
+/* Entries in `dir` other than "." and ".."; -1 when it cannot be listed. */
+static int dps_dir_entries(const char *dir)
+{
+    DIR *handle = opendir(dir);
+    if (!handle) return -1;
+    int count = 0;
+    for (struct dirent *entry; (entry = readdir(handle)) != NULL;)
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
+            count++;
+    (void)closedir(handle);
+    return count;
+}
+
+/* The private signer directory that holds the key. */
+static bool dps_key_dir(char *dir, size_t cap)
+{
+    char key[PATH_MAX];
+    if (!dps_key_path(key, sizeof(key))) return false;
+    char *slash = strrchr(key, '/');
+    size_t n = slash ? (size_t)(slash - key) : 0;
+    if (!slash || n >= cap) return false;
+    memcpy(dir, key, n);
+    dir[n] = 0;
+    return true;
+}
+
+/* A regular file of exactly `size` bytes with exactly `mode` permission bits. */
+static bool dps_file_is(const char *path, size_t size, unsigned mode)
+{
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) &&
+           (size_t)info.st_size == size && (info.st_mode & 07777u) == mode;
+}
+
+/* The create race starts for every child at one instant: shared memory each
+ * child reports in on and then spins at until all of them have. */
+struct dps_gate {
+    atomic_uint arrived;
+    atomic_bool release;
+};
+
+/* `count` children sign `message` at once and hand back their public key. */
+static bool dps_race_spawn(const char *message, int fd, struct dps_gate *gate,
+                           unsigned count)
+{
+    const uint8_t *bytes = (const uint8_t *)message;
+    size_t len = strlen(message);
+    for (unsigned i = 0; i < count; i++) {
+        pid_t child = fork();
+        if (child < 0) return false;
+        if (child > 0) continue;
+        uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+        uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES];
+        const char *why = NULL;
+        atomic_fetch_add_explicit(&gate->arrived, 1u, memory_order_release);
+        while (!atomic_load_explicit(&gate->release, memory_order_acquire)) {
+        }
+        bool ok = zcl_dev_proof_signer_sign(bytes, len, own, signature, &why);
+        if (write(fd, own, sizeof(own)) != (ssize_t)sizeof(own)) ok = false;
+        _exit(ok ? 0 : 1);
+    }
+    return true;
+}
+
+/* True when every child exited 0 and all reported one and the same key.
+ * `pubkey` names ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES of caller storage. */
+static bool dps_race_collect(int fd, unsigned count, uint8_t *pubkey)
+{
+    bool ok = true, reaped = true;
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t seen[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES] = {0};
+        int status = 0;
+        bool got = read(fd, seen, sizeof(seen)) == (ssize_t)sizeof(seen);
+        if (i == 0) memcpy(pubkey, seen, sizeof(seen));
+        ok = ok && got && memcmp(seen, pubkey, sizeof(seen)) == 0;
+        reaped = wait(&status) >= 0 && WIFEXITED(status) &&
+                 WEXITSTATUS(status) == 0 && reaped;
+    }
+    return ok && reaped;
+}
+
+static bool dps_race_first_sign(const char *message, uint8_t *pubkey,
+                                unsigned count)
+{
+    int channel[2];
+    struct dps_gate *gate =
+        mmap(NULL, sizeof(*gate), PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (gate == MAP_FAILED) return false;
+    if (pipe(channel) != 0) {
+        (void)munmap(gate, sizeof(*gate));
+        return false;
+    }
+    bool spawned = dps_race_spawn(message, channel[1], gate, count);
+    /* Nothing moves until every child is waiting. */
+    while (spawned && atomic_load(&gate->arrived) < count) {
+    }
+    atomic_store(&gate->release, true);
+    (void)munmap(gate, sizeof(*gate));
+    (void)close(channel[1]);
+    bool ok = spawned && dps_race_collect(channel[0], count, pubkey);
+    (void)close(channel[0]);
+    return ok;
+}
+
+/* Staging files left in `dir`, by their leaf: a create race that was lost
+ * must remove its own, holding a seed no key will ever use. */
+static int dps_staging_entries(const char *dir)
+{
+    DIR *handle = opendir(dir);
+    if (!handle) return -1;
+    int count = 0;
+    for (struct dirent *entry; (entry = readdir(handle)) != NULL;)
+        count += strncmp(entry->d_name, DPS_STAGING_LEAF,
+                         sizeof(DPS_STAGING_LEAF) - 1u) == 0;
+    (void)closedir(handle);
+    return count;
+}
+
+static int test_dps_key_symlink(void)
+{
+    int failures = 0;
+    char key[PATH_MAX], target[PATH_MAX], dir[PATH_MAX];
+    uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t fresh[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES];
+    struct stat info;
+    const char *why = NULL;
+    TEST("dev proof signer: a symlink where the signing key belongs is "
+         "refused by name from every door, never followed and never replaced") {
+        dps_isolate("key_symlink");
+        /* A real key first, so the link has a genuine seed to tempt a reader
+         * that follows it. */
+        ASSERT(zcl_dev_proof_signer_sign(DPS_BYTES("link"), 4u,own, signature, &why));
+        ASSERT(dps_key_path(key, sizeof(key)));
+        ASSERT(dps_key_dir(dir, sizeof(dir)));
+        int n = snprintf(target, sizeof(target), "%s.real", key);
+        ASSERT(n > 0 && (size_t)n < sizeof(target));
+        ASSERT(rename(key, target) == 0);
+        ASSERT(symlink(target, key) == 0);
+        ASSERT(dps_key_refused("link"));
+        ASSERT(lstat(key, &info) == 0);
+        ASSERT(S_ISLNK(info.st_mode));
+        /* The real key behind the link is untouched. */
+        ASSERT(dps_file_is(target, 32u, 0600u));
+        ASSERT(dps_dir_entries(dir) == 2);
+        /* A dangling link is the same refusal, and is not replaced. */
+        ASSERT(unlink(target) == 0);
+        ASSERT(dps_key_refused("link"));
+        ASSERT(lstat(key, &info) == 0);
+        ASSERT(S_ISLNK(info.st_mode));
+        ASSERT(dps_dir_entries(dir) == 1);
+        /* Removing the link restores a virgin box: the next sign creates a
+         * fresh key that verifies. */
+        ASSERT(unlink(key) == 0);
+        ASSERT(zcl_dev_proof_signer_sign(DPS_BYTES("link"), 4u,fresh, signature, &why));
+        ASSERT(memcmp(fresh, own, sizeof(fresh)) != 0);
+        ASSERT(dps_file_is(key, 32u, 0600u));
+        ASSERT(dps_dir_entries(dir) == 1);
+        ASSERT(zcl_dev_proof_signer_verify(DPS_BYTES("link"), 4u, fresh, signature, &why));
+        dps_restore();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_dps_key_shape(void)
+{
+    int failures = 0;
+    char key[PATH_MAX], dir[PATH_MAX];
+    uint8_t seed[32], junk[4096];
+    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES];
+    const char *why = NULL;
+    /* Every length but the exact seed, then a well-formed seed carrying
+     * the wrong permission bits: readable or writable by anyone else, or
+     * executable at all. */
+    static const size_t sizes[] = {0u, 1u, 16u, 31u, 33u, 64u, 4096u};
+    static const unsigned modes[] = {0644u, 0660u, 0666u, 0160u, 0500u, 0700u};
+    TEST("dev proof signer: an empty, truncated, oversized, wrong-mode or "
+         "non-file key is refused by name and left exactly as planted") {
+        dps_isolate("key_shape");
+        memset(junk, 0x6D, sizeof(junk));
+        memset(seed, 0x6D, sizeof(seed));
+        ASSERT(dps_key_path(key, sizeof(key)));
+        ASSERT(dps_key_dir(dir, sizeof(dir)));
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            ASSERT(dps_write(key, junk, sizes[i], 0600));
+            ASSERT(dps_key_refused("shape"));
+            ASSERT(dps_file_is(key, sizes[i], 0600u));
+            ASSERT(dps_dir_entries(dir) == 1);
+        }
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            ASSERT(dps_write(key, seed, sizeof(seed), modes[i]));
+            ASSERT(dps_key_refused("shape"));
+            ASSERT(dps_file_is(key, sizeof(seed), modes[i]));
+            ASSERT(dps_dir_entries(dir) == 1);
+            /* Writable again, so the next fixture can replace it. */
+            ASSERT(chmod(key, 0600) == 0);
+        }
+        /* A directory, then a FIFO, standing where the key belongs. */
+        ASSERT(unlink(key) == 0);
+        ASSERT(mkdir(key, 0700) == 0);
+        ASSERT(dps_key_refused("shape"));
+        ASSERT(dps_dir_entries(dir) == 1);
+        ASSERT(rmdir(key) == 0);
+        ASSERT(mkfifo(key, 0600) == 0);
+        ASSERT(dps_key_refused("shape"));
+        ASSERT(unlink(key) == 0);
+        /* What the module itself writes is exactly what it accepts. */
+        ASSERT(zcl_dev_proof_signer_sign(DPS_BYTES("shape"), 5u, pubkey, signature, &why));
+        ASSERT(dps_file_is(key, 32u, 0600u));
+        ASSERT(dps_dir_entries(dir) == 1);
+        ASSERT(zcl_dev_proof_signer_verify(DPS_BYTES("shape"), 5u, pubkey, signature, &why));
+        dps_restore();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_dps_key_create(void)
+{
+    int failures = 0;
+    char key[PATH_MAX], dir[PATH_MAX];
+    struct dps_seed_copy copy;
+    uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t public[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES];
+    bool present = false, signed_ok = false;
+    mode_t previous = 0;
+    const char *why = NULL;
+    memset(&copy, 0, sizeof(copy));
+    TEST("dev proof signer: a key that already exists is used and never "
+         "replaced, a restrictive umask still yields a usable mode-0600 key, "
+         "and concurrent first signs converge on one identity") {
+        dps_isolate("key_create_source");
+        ASSERT(dps_own_seed(&copy));
+        /* A second box that starts from a planted copy of that key. */
+        dps_isolate("key_create_planted");
+        ASSERT(dps_key_path(key, sizeof(key)));
+        ASSERT(dps_key_dir(dir, sizeof(dir)));
+        ASSERT(dps_write(key, copy.seed, sizeof(copy.seed), 0600));
+        ASSERT(zcl_dev_proof_signer_sign(DPS_BYTES("planted"), 7u, own, signature, &why));
+        ASSERT(memcmp(own, copy.pubkey, sizeof(own)) == 0);
+        ASSERT(zcl_dev_proof_signer_verify(DPS_BYTES("planted"), 7u, own, signature,
+                                                  &why));
+        /* Not rewritten, and no second file left beside it. */
+        ASSERT(dps_file_equals(key, copy.seed, sizeof(copy.seed)));
+        ASSERT(dps_file_is(key, 32u, 0600u));
+        ASSERT(dps_dir_entries(dir) == 1);
+        /* umask 0777 on a virgin box: the key is still exactly 0600 and the
+         * next reader, in this process or any other, can use it. */
+        dps_isolate("key_create_umask");
+        ASSERT(dps_key_path(key, sizeof(key)));
+        ASSERT(dps_key_dir(dir, sizeof(dir)));
+        previous = umask(0777);
+        signed_ok = zcl_dev_proof_signer_sign(DPS_BYTES("umask"), 5u, own,
+                                            signature, &why);
+        (void)umask(previous);
+        ASSERT(signed_ok);
+        ASSERT(dps_file_is(key, 32u, 0600u));
+        ASSERT(dps_dir_entries(dir) == 1);
+        ASSERT(zcl_dev_proof_signer_public(public, &present, &why));
+        ASSERT(present);
+        ASSERT(memcmp(public, own, sizeof(public)) == 0);
+        ASSERT(zcl_dev_proof_signer_verify(DPS_BYTES("umask"), 5u, own, signature, &why));
+        /* Six processes sign at once on a virgin box, released together and
+         * across several boxes. On each: the key in place is the only file
+         * (no staging file survives a lost race), and it is the key that
+         * every child spoke for. */
+        for (unsigned round = 0; round < DPS_RACE_ROUNDS; round++) {
+            dps_isolate("key_create_race");
+            ASSERT(dps_key_path(key, sizeof(key)));
+            ASSERT(dps_key_dir(dir, sizeof(dir)));
+            ASSERT(dps_race_first_sign("race", own, DPS_RACE_CHILDREN));
+            present = false;
+            ASSERT(zcl_dev_proof_signer_public(public, &present, &why));
+            ASSERT(present);
+            ASSERT(memcmp(public, own, sizeof(public)) == 0);
+            ASSERT(dps_file_is(key, 32u, 0600u));
+            ASSERT(dps_dir_entries(dir) == 1);
+            ASSERT(dps_staging_entries(dir) == 0);
+        }
+        dps_restore();
+        PASS();
+    } _test_next:;
+    memory_cleanse(&copy, sizeof(copy));
+    return failures;
+}
+
+static int test_dps_allowlist_shape(void)
+{
+    int failures = 0;
+    struct zcl_dev_acceptance_receipt_v1 receipt, foreign;
+    struct dps_seed_copy foreign_key;
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    char allow[PATH_MAX], real[PATH_MAX], line[160];
+    char hex[ZCL_DEV_PROOF_SIGNER_PUBKEY_HEX];
+    char why[128];
+    struct stat info;
+    /* One byte past the module's private 64 KiB cap on the trust list. */
+    static char oversized[65536u + 16u];
+    memset(&foreign_key, 0, sizeof(foreign_key));
+    TEST("dev proof signer: a linked, non-file or oversized signers.allow "
+         "grants no trust, and is never followed or replaced") {
+        dps_isolate("allowlist_source");
+        ASSERT(dps_own_seed(&foreign_key));
+        dps_isolate("allowlist_shape");
+        ASSERT(dps_sealed(&receipt));
+        ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+        dps_resign(wire, foreign_key.seed);
+        ASSERT(zcl_dev_proof_receipt_parse(wire, sizeof(wire), &foreign));
+        zcl_hex_encode(foreign_key.pubkey, sizeof(foreign_key.pubkey), hex);
+        size_t line_len = (size_t)snprintf(line, sizeof(line), "%s\n", hex);
+        ASSERT(line_len > 0);
+        ASSERT(line_len < sizeof(line));
+        ASSERT(dps_allow_path(allow, sizeof(allow)));
+        /* The trust line as an ordinary private file: trusted. */
+        ASSERT(dps_write(allow, line, line_len, 0600));
+        ASSERT(dps_validate(&foreign, why, sizeof(why)));
+        /* The same bytes reached through a symlink: no trust, and the link
+         * is left exactly where it was. */
+        int n = snprintf(real, sizeof(real), "%s.real", allow);
+        ASSERT(n > 0);
+        ASSERT((size_t)n < sizeof(real));
+        ASSERT(rename(allow, real) == 0);
+        ASSERT(symlink(real, allow) == 0);
+        ASSERT(!dps_validate(&foreign, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        ASSERT(lstat(allow, &info) == 0);
+        ASSERT(S_ISLNK(info.st_mode));
+        ASSERT(dps_file_equals(real, line, line_len));
+        /* A directory where the list belongs: ignored, never replaced. */
+        ASSERT(unlink(allow) == 0);
+        ASSERT(mkdir(allow, 0700) == 0);
+        ASSERT(!dps_validate(&foreign, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        ASSERT(rmdir(allow) == 0);
+        /* Too large: ignored as a whole, although the trusted key is its
+         * very first line. */
+        memset(oversized, '#', sizeof(oversized));
+        memcpy(oversized, line, line_len);
+        ASSERT(dps_write(allow, oversized, sizeof(oversized), 0600));
+        ASSERT(!dps_validate(&foreign, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        /* None of that touches this box's own key, which needs no list. */
+        ASSERT(dps_validate(&receipt, why, sizeof(why)));
+        ASSERT(unlink(allow) == 0);
+        ASSERT(unlink(real) == 0);
+        dps_restore();
+        PASS();
+    } _test_next:;
+    memory_cleanse(&foreign_key, sizeof(foreign_key));
+    return failures;
+}
+#endif
+
+/* ── 6b. receipt bytes under a microscope ───────────────────────────────── */
+
+/* The digest the codec seals a body with, recomputed here from the wire
+ * layout and the domain string, never asked from the codec. */
+static void dps_seal_digest(
+    const uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES],
+    uint8_t out[ZCL_DEV_PROOF_ROOT_BYTES])
+{
+    struct sha3_256_ctx hash;
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, (const uint8_t *)DPS_SEAL_DOMAIN,
+                   sizeof(DPS_SEAL_DOMAIN) - 1u);
+    sha3_256_write(&hash, wire, DPS_SEAL_OFFSET);
+    sha3_256_finalize(&hash, out);
+}
+
+/* Serialize `from`, flip one bit of the record, parse the result back. */
+static bool dps_flip(const struct zcl_dev_acceptance_receipt_v1 *from,
+                     size_t offset, unsigned bit,
+                     uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES],
+                     struct zcl_dev_acceptance_receipt_v1 *parsed)
+{
+    if (!zcl_dev_proof_receipt_serialize(from, wire)) return false;
+    wire[offset] ^= (uint8_t)(1u << bit);
+    return zcl_dev_proof_receipt_parse(wire, ZCL_DEV_PROOF_WIRE_BYTES, parsed);
+}
+
+static int test_dps_receipt_tamper(void)
+{
+    int failures = 0;
+    struct zcl_dev_acceptance_receipt_v1 receipt, parsed;
+    struct zcl_dev_proof_dimension *test_dimension;
+    struct dps_seed_copy own;
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    uint8_t child[ZCL_DEV_PROOF_CHILD_WIRE_BYTES];
+    uint8_t digest[ZCL_DEV_PROOF_ROOT_BYTES];
+    char why[128];
+    memset(&own, 0, sizeof(own));
+    TEST("dev proof signer: every single-bit flip of a stored digest, signer "
+         "key or signature is refused, and a tampered digest or root that "
+         "this box's own trusted key re-signed is still refused") {
+        dps_isolate("receipt_tamper");
+        ASSERT(dps_sealed(&receipt));
+        /* Behind a VALID signature from this box's own trusted key, only the
+         * digest comparison itself stands between an edited seal and
+         * admission. */
+        ASSERT(dps_own_seed(&own));
+        /* The stored SHA3-256 seal: all 256 bits. */
+        for (size_t byte = 0; byte < ZCL_DEV_PROOF_ROOT_BYTES; byte++)
+            for (unsigned bit = 0; bit < 8; bit++) {
+                ASSERT(dps_flip(&receipt, DPS_SEAL_OFFSET + byte, bit, wire,
+                                &parsed));
+                ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+                ASSERT_STR_EQ(why, "signature_invalid");
+            }
+        /* The signer key in the trailer: a key one bit from this box's own
+         * is a stranger's. */
+        for (size_t byte = 0; byte < ZCL_DEV_PROOF_PUBKEY_BYTES; byte++)
+            for (unsigned bit = 0; bit < 8; bit++) {
+                ASSERT(dps_flip(&receipt, DPS_PUBKEY_OFFSET + byte, bit, wire,
+                                &parsed));
+                ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+                ASSERT_STR_EQ(why, "signer_unknown");
+            }
+        /* The signature: all 512 bits. */
+        for (size_t byte = 0; byte < ZCL_DEV_PROOF_SIGNATURE_BYTES; byte++)
+            for (unsigned bit = 0; bit < 8; bit++) {
+                ASSERT(dps_flip(&receipt, DPS_SIGNATURE_OFFSET + byte, bit,
+                                wire, &parsed));
+                ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+                ASSERT_STR_EQ(why, "signature_invalid");
+            }
+        ASSERT(dps_flip(&receipt, DPS_SEAL_OFFSET + 3u, 5u, wire, &parsed));
+        dps_resign(wire, own.seed);
+        ASSERT(zcl_dev_proof_receipt_parse(wire, sizeof(wire), &parsed));
+        ASSERT(zcl_dev_proof_receipt_signer_is_local(&parsed));
+        ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "receipt_seal_mismatch");
+        /* The same for a root edited with the seal recomputed over it. */
+        ASSERT(dps_flip(&receipt, DPS_CHILD_SET_OFFSET, 0u, wire, &parsed));
+        dps_seal_digest(wire, digest);
+        memcpy(wire + DPS_SEAL_OFFSET, digest, sizeof(digest));
+        dps_resign(wire, own.seed);
+        ASSERT(zcl_dev_proof_receipt_parse(wire, sizeof(wire), &parsed));
+        ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "receipt_child_set_mismatch");
+        /* The keyless child receipt seals only with a digest, so every one
+         * of its 800 bits must matter. */
+        test_dimension = &receipt.dimensions[ZCL_DEV_PROOF_TEST];
+        memset(test_dimension->receipt_root, 0x52, ZCL_DEV_PROOF_ROOT_BYTES);
+        test_dimension->selected = 1;
+        test_dimension->ran = 1;
+        ASSERT(zcl_dev_proof_child_receipt_create(ZCL_DEV_PROOF_TEST,
+                                                 test_dimension, child));
+        ASSERT(zcl_dev_proof_child_receipt_validate(
+            child, sizeof(child), ZCL_DEV_PROOF_TEST, test_dimension));
+        for (size_t byte = 0; byte < ZCL_DEV_PROOF_CHILD_WIRE_BYTES; byte++)
+            for (unsigned bit = 0; bit < 8; bit++) {
+                child[byte] ^= (uint8_t)(1u << bit);
+                ASSERT(!zcl_dev_proof_child_receipt_validate(
+                    child, sizeof(child), ZCL_DEV_PROOF_TEST, test_dimension));
+                child[byte] ^= (uint8_t)(1u << bit);
+            }
+        ASSERT(zcl_dev_proof_child_receipt_validate(
+            child, sizeof(child), ZCL_DEV_PROOF_TEST, test_dimension));
+        dps_restore();
+        PASS();
+    } _test_next:;
+    memory_cleanse(&own, sizeof(own));
+    return failures;
+}
+
+static int test_dps_receipt_malformed(void)
+{
+    int failures = 0;
+    struct zcl_dev_acceptance_receipt_v1 receipt, parsed;
+    struct dps_seed_copy own;
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    char why[128];
+    memset(&own, 0, sizeof(own));
+    TEST("dev proof signer: a truncated, mis-framed or non-canonical record "
+         "is refused, and a non-canonical record is never sealed, written "
+         "or admitted") {
+        dps_isolate("receipt_malformed");
+        ASSERT(dps_sealed(&receipt));
+        ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+        /* Any length but the two exact ones, including both truncated and
+         * over-long; a refused parse leaves nothing behind in the caller's
+         * record. */
+        static const size_t lengths[] = {0u,  1u,  8u,  12u, 16u, 80u,
+                                         663u, 665u, 700u, 759u, 761u};
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
+            ASSERT(dps_parse_refused(wire, lengths[i]));
+        memset(&parsed, 0, sizeof(parsed));
+        ASSERT(!zcl_dev_proof_receipt_parse(NULL, ZCL_DEV_PROOF_WIRE_BYTES,
+                                            &parsed));
+        ASSERT(!zcl_dev_proof_receipt_parse(wire, ZCL_DEV_PROOF_WIRE_BYTES,
+                                            NULL));
+        /* Magic, version, reserved bytes and both commit lengths (bytes 12
+         * and 13; the commits themselves begin at 16 and 48). A reserved
+         * byte or a commit length is refused only after the record has
+         * started to fill, and still comes back all zero. */
+        static const size_t offsets[] = {0u, 7u, 8u, 11u, 14u, 15u, 12u, 13u};
+        static const uint8_t values[] = {0u, 1u, 0u, 3u, 1u, 0x80u, 19u, 33u};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+            wire[offsets[i]] = values[i];
+            ASSERT(dps_parse_refused(wire, sizeof(wire)));
+        }
+        static const uint8_t bad_lengths[] = {0u, 21u, 255u};
+        for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]);
+             i++) {
+            ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+            wire[12] = bad_lengths[i];
+            ASSERT(dps_parse_refused(wire, sizeof(wire)));
+        }
+        /* The same byte set back to a legal length is a record again. */
+        wire[12] = 20u;
+        ASSERT(zcl_dev_proof_receipt_parse(wire, sizeof(wire), &parsed));
+        /* One junk byte behind a 20-byte commit or base. The framing is
+         * otherwise exact, so only a canonical-encoding rule can see it, a
+         * rule that refuses after both identities are already in hand. */
+        for (size_t byte = 36u; byte < 48u; byte++) {
+            ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+            wire[byte] = 0xEE;
+            ASSERT(dps_parse_refused(wire, sizeof(wire)));
+        }
+        for (size_t byte = 68u; byte < 80u; byte++) {
+            ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+            wire[byte] = 0xEE;
+            ASSERT(dps_parse_refused(wire, sizeof(wire)));
+        }
+        /* Signed by this box's own trusted key, the junk still makes it no
+         * record at all; and the producer side never makes one. */
+        ASSERT(dps_own_seed(&own));
+        ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+        wire[16u + 31u] = 0xEE;
+        dps_resign(wire, own.seed);
+        ASSERT(dps_parse_refused(wire, sizeof(wire)));
+        parsed = receipt;
+        parsed.local_commit[31] = 0xEE;
+        ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "receipt_identity_invalid");
+        ASSERT(!zcl_dev_proof_receipt_serialize(&parsed, wire));
+        ASSERT(!zcl_dev_proof_receipt_seal(&parsed));
+        ASSERT(!parsed.has_signature);
+        dps_restore();
+        PASS();
+    } _test_next:;
+    memory_cleanse(&own, sizeof(own));
     return failures;
 }
 
@@ -1350,6 +2011,14 @@ int test_dev_proof_signer(void)
     failures += test_dps_remote_toolchain_wiring();
 #endif
     failures += test_dps_key_unreadable();
+#if !defined(_WIN32)
+    failures += test_dps_key_symlink();
+    failures += test_dps_key_shape();
+    failures += test_dps_key_create();
+    failures += test_dps_allowlist_shape();
+#endif
+    failures += test_dps_receipt_tamper();
+    failures += test_dps_receipt_malformed();
     failures += test_dps_leaf_round_trip();
     failures += test_dps_leaf_tamper();
     failures += test_dps_leaf_bounds();

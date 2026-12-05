@@ -20,6 +20,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 #define SIGNER_DOMAIN "dev-proof-signer"
 #define SIGNER_SEED_BYTES 32u
@@ -30,6 +33,10 @@
  * them. The cap bounds the one allocation this module makes and refuses an
  * accidental multi-megabyte paste instead of swallowing it. */
 #define SIGNER_ALLOW_MAX_BYTES 65536u
+/* A new key is written beside the name it will take first, under this
+ * prefix and a random nonce, and moved into place only once complete. */
+#define SIGNER_STAGE_LEAF ".seed-"
+#define SIGNER_STAGE_NONCE_BYTES 16u
 
 #define WHY_UNREADABLE ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE
 #define WHY_UNKNOWN ZCL_DEV_PROOF_SIGNER_WHY_SIGNER_UNKNOWN
@@ -45,6 +52,23 @@ enum signer_seed_state {
 static void signer_why(const char **why, const char *token)
 {
     if (why) *why = token;
+}
+
+/* Constant-time byte equality, for every value a comparison must not leak:
+ * here the public keys that decide whether a signer is this box or one it
+ * trusts. All `len` bytes are read and folded into one accumulator before
+ * the answer is taken, so the time spent does not depend on where two
+ * values first differ. The volatile accumulator keeps the optimizer from
+ * rewriting the fold into an early-exit compare. dev_proof_receipt.c
+ * carries the same fold for its digests and commit hashes. */
+static bool signer_bytes_equal(const uint8_t *left, const uint8_t *right,
+                               size_t len)
+{
+    volatile uint8_t difference = 0;
+    for (size_t i = 0; i < len; i++)
+        difference = (uint8_t)(difference |
+                               (uint8_t)(left[i] ^ right[i]));
+    return difference == 0;
 }
 
 static _Atomic int crypto_policy = ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED;
@@ -164,24 +188,51 @@ bool zcl_dev_proof_signer_paths(char *key_path, size_t key_cap,
     return signer_paths(key_path, key_cap, allow_path, allow_cap, true);
 }
 
-/* Read the 32-byte seed. A path that cannot be opened at all reports ABSENT:
- * the caller that wants a key then creates one (and an O_EXCL create is what
- * turns a real permission problem into UNREADABLE on the retry), while the
- * caller that only verifies correctly concludes this box has no key yet. A
- * file that opens but is not a private 32-byte regular file is UNREADABLE —
- * that is the wrong-mode, wrong-size and truncated-write case. */
+/* The file behind the handle is this user's own private data file of
+ * exactly one seed: owned by the effective user, with no permission bit
+ * for group or other and no execute bit for anyone. A read-only key (0400)
+ * is as private as 0600 and stays usable; a key anyone else can read or
+ * write, or one marked executable, is a misconfiguration this module
+ * refuses rather than repairs. */
+static bool signer_seed_shape_ok(const struct platform_positioned_file *file)
+{
+    uint64_t size = 0;
+    return platform_positioned_file_is_current_user_only(file) &&
+           !platform_positioned_file_is_executable(file) &&
+           platform_positioned_file_size(file, &size) &&
+           size == SIGNER_SEED_BYTES;
+}
+
+/* Read the 32-byte seed and judge it on the one handle it is read from.
+ * The open does not follow a symlink and refuses anything but a regular
+ * file, so a link planted at the key path is never dereferenced.
+ *
+ * A path that does not exist is ABSENT: the caller that wants a key then
+ * creates one, while the caller that only verifies correctly concludes this
+ * box has no key yet. Everything else that is not a usable key -- a wrong
+ * size, a wrong mode, another user's file, a link, a directory, a FIFO --
+ * is UNREADABLE. That is deliberately not "absent": a box whose key path
+ * holds something it cannot trust has a problem to name, not a virgin
+ * state to initialize over.
+ *
+ * A name that is taken between the failed open and the look at it is a
+ * sibling's key arriving, not an unreadable one: it is opened once more and
+ * judged like any other, so a lost create race is never named as a broken
+ * key. Whatever refuses the second open, or is not a key there, is
+ * UNREADABLE as before. */
 static enum signer_seed_state signer_seed_read(const char *path,
                                                uint8_t seed[SIGNER_SEED_BYTES])
 {
     struct platform_positioned_file file;
-    uint64_t size = 0;
     platform_positioned_file_init(&file);
     memset(seed, 0, SIGNER_SEED_BYTES);
-    if (!platform_positioned_file_open(&file, path))
-        return SIGNER_SEED_ABSENT;
-    bool ok = platform_positioned_file_is_current_user_only(&file) &&
-              platform_positioned_file_size(&file, &size) &&
-              size == SIGNER_SEED_BYTES &&
+    if (!platform_positioned_file_open(&file, path)) {
+        if (platform_private_path_absent(path))
+            return SIGNER_SEED_ABSENT;
+        if (!platform_positioned_file_open(&file, path))
+            return SIGNER_SEED_UNREADABLE;
+    }
+    bool ok = signer_seed_shape_ok(&file) &&
               platform_positioned_file_read(&file, seed, SIGNER_SEED_BYTES,
                                             0) == (int64_t)SIGNER_SEED_BYTES;
     platform_positioned_file_close(&file);
@@ -191,42 +242,136 @@ static enum signer_seed_state signer_seed_read(const char *path,
     return SIGNER_SEED_UNREADABLE;
 }
 
+/* Where a new key is prepared: a staging file beside the name it will
+ * take, in the resolved real parent, so the move into place is one rename
+ * within one directory. */
+struct signer_stage {
+    char parent[ZCL_DEV_PROOF_SIGNER_PATH_MAX];
+    char destination[ZCL_DEV_PROOF_SIGNER_PATH_MAX];
+    char path[ZCL_DEV_PROOF_SIGNER_PATH_MAX];
+    struct platform_private_file file;
+};
+
+/* Create the staging file exclusively under a random nonce, so two
+ * processes racing to create one key never share a staging name. */
+static bool signer_stage_open(struct signer_stage *stage, const char *path)
+{
+    char suffix[SIGNER_STAGE_NONCE_BYTES * 2u + 1u];
+    uint8_t nonce[SIGNER_STAGE_NONCE_BYTES];
+    platform_private_file_init(&stage->file);
+    bool located = platform_private_path_resolve(
+                       path, stage->destination, sizeof(stage->destination),
+                       stage->parent, sizeof(stage->parent)) &&
+                   rng_fill(nonce, sizeof(nonce));
+    if (!located) {
+        memory_cleanse(nonce, sizeof(nonce));
+        return false;
+    }
+    zcl_hex_encode(nonce, sizeof(nonce), suffix);
+    memory_cleanse(nonce, sizeof(nonce));
+    int n = snprintf(stage->path, sizeof(stage->path), "%s/%s%s",
+                     stage->parent, SIGNER_STAGE_LEAF, suffix);
+    return n > 0 && (size_t)n < sizeof(stage->path) &&
+           platform_private_file_create(stage->path, &stage->file);
+}
+
+/* A new key is exactly mode 0600 whatever the umask was, and is held to
+ * that while the handle is still open, before any secret reaches it. */
+static bool signer_stage_private(struct signer_stage *stage)
+{
+#if !defined(_WIN32)
+    if (fchmod((int)stage->file.native, 0600) != 0)
+        return false;
+#endif
+    return platform_private_file_validate_owner_private(&stage->file);
+}
+
+/* Remove the staging file and release its handle: the one exit for every
+ * path that would otherwise leave a staging file behind. */
+static void signer_stage_discard(struct signer_stage *stage)
+{
+    if (!platform_private_file_retire(&stage->file, stage->path))
+        LOG_WARN(SIGNER_DOMAIN,
+                 "cannot remove the staging signing key: path=%s",
+                 stage->path);
+    platform_private_file_close(&stage->file);
+}
+
+/* Write the seed, make it durable, then move it into place without
+ * replacing anything that is already there. A publish that finds the key
+ * taken reports true with `exists` set: that is a lost create race, never
+ * a key of this process's own. The loser's staging file holds a seed no
+ * key will ever use, so it is removed like any other failure, and this
+ * returns false for the caller to cleanse its seed and read the winner's. */
+static bool signer_stage_fill(struct signer_stage *stage,
+                              const uint8_t seed[SIGNER_SEED_BYTES],
+                              bool *exists)
+{
+    *exists = false;
+    bool ok = signer_stage_private(stage) &&
+              platform_private_file_write_at(&stage->file, seed,
+                                             SIGNER_SEED_BYTES, 0) &&
+              platform_private_file_authority_flush(&stage->file) &&
+              platform_private_file_publish_no_clobber(
+                  &stage->file, stage->path, stage->destination, exists);
+    if (!ok || *exists)
+        signer_stage_discard(stage);
+    return ok && !*exists;
+}
+
+/* Create this box's key so that the named path is never partial: the seed
+ * lands in the staging file, is flushed, and only then takes the key's
+ * name. A crash can leave a complete key, no key, or an unreferenced
+ * staging file -- never a truncated file that later reads as a broken key.
+ * Every failure removes the staging file and cleanses the seed it was
+ * given. True only when this call created the key and the key in place
+ * is the one it holds; a lost create race is false like any other. */
 static bool signer_seed_create(const char *path,
                                uint8_t seed[SIGNER_SEED_BYTES])
 {
-    struct platform_private_file file;
-    platform_private_file_init(&file);
+    struct signer_stage stage;
+    bool exists = false;
     if (!rng_fill(seed, SIGNER_SEED_BYTES)) {
         memory_cleanse(seed, SIGNER_SEED_BYTES);
         LOG_FAIL(SIGNER_DOMAIN,
                  "host CSPRNG refused a %u-byte signing seed; refusing to "
                  "invent one", SIGNER_SEED_BYTES);
     }
-    if (!platform_private_file_create(path, &file))
-        return false; /* already there, or unwritable; the caller re-reads */
-    bool ok = platform_private_file_write_at(&file, seed, SIGNER_SEED_BYTES,
-                                             0) &&
-              platform_private_file_authority_flush(&file);
+    bool ok = signer_stage_open(&stage, path) &&
+              signer_stage_fill(&stage, seed, &exists);
     if (!ok) {
-        (void)platform_private_file_retire(&file, path);
-        platform_private_file_close(&file);
+        /* The seed on disk, if any, is a sibling's: never this one's. */
         memory_cleanse(seed, SIGNER_SEED_BYTES);
-        LOG_FAIL(SIGNER_DOMAIN,
-                 "durable write of the signing key failed: path=%s", path);
+        if (!exists)
+            LOG_WARN(SIGNER_DOMAIN, "cannot write a durable signing key: path=%s",
+                     path);
+        return false; /* unwritable, or a sibling won: the caller re-reads */
     }
-    platform_private_file_close(&file);
+    /* The key is complete and in place. Only its directory entry may still
+     * be in flight, which costs a later proof its reuse, never admission. */
+    if (!platform_private_parent_flush(stage.parent))
+        LOG_WARN(SIGNER_DOMAIN,
+                 "the signing key is written but its directory entry is not "
+                 "proven durable: path=%s", path);
     return true;
 }
 
 /* Load this box's seed, creating it on first use when `create` is set. Key
  * creation is announced with a typed line so a new identity never appears
  * silently. Losing the create race to a sibling process is normal and is
- * resolved by reading the winner's key. */
+ * resolved by reading the winner's key, which its own creator announced.
+ *
+ * On every return the seed is either zero or this box's key: a caller that
+ * sees false must still cleanse it, and none of them keeps it. */
 static bool signer_seed_load(uint8_t seed[SIGNER_SEED_BYTES], bool create,
                              bool *present, const char **why)
 {
     char path[ZCL_DEV_PROOF_SIGNER_PATH_MAX];
+    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    uint8_t secret[SIGNER_SEED_BYTES];
+    char hex[ZCL_DEV_PROOF_SIGNER_PUBKEY_HEX];
     if (present) *present = false;
+    memset(seed, 0, SIGNER_SEED_BYTES);
     if (!signer_paths(path, sizeof(path), NULL, 0, create)) {
         signer_why(why, WHY_UNREADABLE);
         LOG_FAIL(SIGNER_DOMAIN,
@@ -237,8 +382,8 @@ static bool signer_seed_load(uint8_t seed[SIGNER_SEED_BYTES], bool create,
     if (state == SIGNER_SEED_UNREADABLE) {
         signer_why(why, WHY_UNREADABLE);
         LOG_FAIL(SIGNER_DOMAIN,
-                 "signing key must be a private %u-byte regular file: "
-                 "path=%s", SIGNER_SEED_BYTES, path);
+                 "signing key must be this user's private, non-executable "
+                 "%u-byte regular file: path=%s", SIGNER_SEED_BYTES, path);
     }
     if (state == SIGNER_SEED_OK) {
         if (present) *present = true;
@@ -255,11 +400,8 @@ static bool signer_seed_load(uint8_t seed[SIGNER_SEED_BYTES], bool create,
                      path);
         }
         if (present) *present = true;
-        return true;
+        return true; /* a sibling created it, and said so */
     }
-    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
-    uint8_t secret[SIGNER_SEED_BYTES];
-    char hex[ZCL_DEV_PROOF_SIGNER_PUBKEY_HEX];
     ed25519_keypair(pubkey, secret, seed);
     memory_cleanse(secret, sizeof(secret));
     zcl_hex_encode(pubkey, sizeof(pubkey), hex);
@@ -280,12 +422,14 @@ static void signer_pubkey_from_seed(
     memory_cleanse(secret, sizeof(secret));
 }
 
+/* The seed lives in one frame, is zeroed where it is declared, is cleansed
+ * on the single exit whatever happened, and reaches no output. */
 bool zcl_dev_proof_signer_public(
     uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES], bool *present,
     const char **why)
 {
-    uint8_t seed[SIGNER_SEED_BYTES];
-    bool have = false;
+    uint8_t seed[SIGNER_SEED_BYTES] = {0};
+    bool have = false, ok;
     signer_why(why, NULL);
     if (!pubkey || !present) {
         signer_why(why, WHY_ARGUMENTS);
@@ -293,13 +437,12 @@ bool zcl_dev_proof_signer_public(
     }
     memset(pubkey, 0, ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES);
     *present = false;
-    if (!signer_seed_load(seed, false, &have, why))
-        return false;
-    if (have)
+    ok = signer_seed_load(seed, false, &have, why);
+    if (ok && have)
         signer_pubkey_from_seed(seed, pubkey);
     memory_cleanse(seed, sizeof(seed));
-    *present = have;
-    return true;
+    *present = ok && have;
+    return ok;
 }
 
 bool zcl_dev_proof_signer_sign(
@@ -308,46 +451,51 @@ bool zcl_dev_proof_signer_sign(
     uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES],
     const char **why)
 {
-    uint8_t seed[SIGNER_SEED_BYTES];
-    bool have = false;
+    uint8_t seed[SIGNER_SEED_BYTES] = {0};
+    bool have = false, ok = false;
     if (!signer_prepare_outputs(message, message_len, pubkey, signature, why))
         return false;
     if (!legacy_enabled(why)) return false;
-    if (!signer_seed_load(seed, true, &have, why))
-        return false;
-    if (!have) {
+    if (!signer_seed_load(seed, true, &have, why)) {
         memory_cleanse(seed, sizeof(seed));
-        signer_why(why, WHY_UNREADABLE);
-        LOG_FAIL(SIGNER_DOMAIN,
-                 "no signing key after create; refusing to seal an "
-                 "unsigned receipt");
+        return false;
     }
-    signer_pubkey_from_seed(seed, pubkey);
-    ed25519_sign(signature, message, message_len, seed, pubkey);
+    if (have) {
+        signer_pubkey_from_seed(seed, pubkey);
+        ed25519_sign(signature, message, message_len, seed, pubkey);
+        ok = true;
+    } else {
+        signer_why(why, WHY_UNREADABLE);
+        LOG_ERROR(SIGNER_DOMAIN,
+                  "no signing key after create; refusing to seal an "
+                  "unsigned receipt");
+    }
     memory_cleanse(seed, sizeof(seed));
-    return true;
+    return ok; /* the outputs stay zero unless a real key signed */
 }
 
 bool zcl_dev_proof_signer_lend_seed(
     zcl_dev_proof_signer_seed_user use, void *ctx, const char **why)
 {
-    uint8_t seed[SIGNER_SEED_BYTES];
-    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
-    bool have = false, ok;
+    uint8_t seed[SIGNER_SEED_BYTES] = {0};
+    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES] = {0};
+    bool have = false, ok = false;
     signer_why(why, NULL);
     if (!use) {
         signer_why(why, WHY_ARGUMENTS);
         return false;
     }
     if (!legacy_enabled(why)) return false;
-    if (!signer_seed_load(seed, true, &have, why)) return false;
-    if (!have) {
+    if (!signer_seed_load(seed, true, &have, why)) {
         memory_cleanse(seed, sizeof(seed));
-        signer_why(why, WHY_UNREADABLE);
         return false;
     }
-    signer_pubkey_from_seed(seed, pubkey);
-    ok = use(seed, pubkey, ctx);
+    if (have) {
+        signer_pubkey_from_seed(seed, pubkey);
+        ok = use(seed, pubkey, ctx);
+    } else {
+        signer_why(why, WHY_UNREADABLE);
+    }
     memory_cleanse(seed, sizeof(seed));
     return ok;
 }
@@ -372,9 +520,9 @@ static size_t signer_allow_end(const char *line, size_t start, size_t end)
 }
 
 static void signer_allow_line(const char *line, size_t end,
-                              const uint8_t *target,
-                              const uint8_t *own, bool own_present,
-                              struct signer_allow_scan *scan)
+                               const uint8_t *target,
+                               const uint8_t *own, bool own_present,
+                               struct signer_allow_scan *scan)
 {
     uint8_t key[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
     size_t start = 0;
@@ -400,55 +548,87 @@ static void signer_allow_line(const char *line, size_t end,
         return;
     }
     scan->trusted++;
-    if (target && memcmp(key, target, sizeof(key)) == 0)
+    if (target && signer_bytes_equal(key, target, sizeof(key)))
         scan->found_target = true;
-    if (own_present && own && memcmp(key, own, sizeof(key)) == 0)
+    if (own_present && own && signer_bytes_equal(key, own, sizeof(key)))
         scan->self_listed = true;
 }
 
-static bool signer_allow_scan(const uint8_t *target, const uint8_t *own,
-                              bool own_present,
-                              struct signer_allow_scan *scan)
+/* Fill one allocation with the whole file and name on the log why it is
+ * being ignored when that cannot be done. */
+static bool signer_allow_slurp(struct platform_positioned_file *file,
+                                const char *path, size_t size, char **text)
+{
+    char *buffer = zcl_malloc(size + 1u, "dev-proof-signers-allow");
+    if (!buffer) {
+        LOG_WARN(SIGNER_DOMAIN, "ignoring %s: out of memory", path);
+        return false;
+    }
+    int64_t got = size ? platform_positioned_file_read(file, buffer, size, 0)
+                       : 0;
+    if (got < 0 || (uint64_t)got != size) {
+        free(buffer);
+        LOG_WARN(SIGNER_DOMAIN, "ignoring %s: short read", path);
+        return false;
+    }
+    buffer[size] = 0;
+    *text = buffer;
+    return true;
+}
+
+/* Read the whole allowlist into one NUL-terminated allocation. False means
+ * the state directory itself could not be resolved; an ignored or absent
+ * list is true with no text, and is never silent when something is there. */
+static bool signer_allow_read(char **text, size_t *size)
 {
     char path[ZCL_DEV_PROOF_SIGNER_PATH_MAX];
     struct platform_positioned_file file;
-    uint64_t size = 0;
-    memset(scan, 0, sizeof(*scan));
+    uint64_t bytes = 0;
+    *text = NULL;
+    *size = 0;
     if (!signer_paths(NULL, 0, path, sizeof(path), false))
         return false;
     platform_positioned_file_init(&file);
-    if (!platform_positioned_file_open(&file, path))
+    if (!platform_positioned_file_open(&file, path)) {
+        /* Present but not a regular file this user can read -- a link, a
+         * directory -- grants nothing, and saying so beats a silent shrug. */
+        if (!platform_private_path_absent(path))
+            LOG_WARN(SIGNER_DOMAIN,
+                     "ignoring %s: it must be a readable regular file; a "
+                     "link or a directory there grants no trust", path);
         return true; /* no allowlist is a state, not a failure */
-    bool sized = platform_positioned_file_size(&file, &size);
-    if (!sized || size > SIGNER_ALLOW_MAX_BYTES) {
-        platform_positioned_file_close(&file);
+    }
+    bool sized = platform_positioned_file_size(&file, &bytes) &&
+                 bytes <= SIGNER_ALLOW_MAX_BYTES;
+    bool loaded = sized && signer_allow_slurp(&file, path, (size_t)bytes,
+                                              text);
+    platform_positioned_file_close(&file);
+    if (loaded)
+        *size = (size_t)bytes;
+    if (!sized)
         LOG_WARN(SIGNER_DOMAIN,
                  "ignoring %s: it must be readable and at most %u bytes",
                  path, SIGNER_ALLOW_MAX_BYTES);
+    return true;
+}
+
+static bool signer_allow_scan(const uint8_t *target, const uint8_t *own,
+                               bool own_present,
+                               struct signer_allow_scan *scan)
+{
+    char *text = NULL;
+    size_t size = 0, begin = 0;
+    memset(scan, 0, sizeof(*scan));
+    if (!signer_allow_read(&text, &size))
+        return false;
+    if (!text)
         return true;
-    }
-    char *text = zcl_malloc((size_t)size + 1u, "dev-proof-signers-allow");
-    if (!text) {
-        platform_positioned_file_close(&file);
-        LOG_WARN(SIGNER_DOMAIN, "ignoring %s: out of memory", path);
-        return true;
-    }
-    int64_t got = size ? platform_positioned_file_read(&file, text,
-                                                       (size_t)size, 0) : 0;
-    platform_positioned_file_close(&file);
-    if (got < 0 || (uint64_t)got != size) {
-        free(text);
-        LOG_WARN(SIGNER_DOMAIN, "ignoring %s: short read", path);
-        return true;
-    }
-    text[size] = 0;
     scan->present = true;
     /* Walk to the terminator, not to the last newline: a file whose final
      * line has no newline still has a key on it, and dropping that line
      * would silently un-trust the last box an operator added. */
-    size_t begin = 0;
-    for (size_t i = 0; i <= (size_t)size; i++) {
-        if (i != (size_t)size && text[i] != '\n')
+    for (size_t i = 0; i <= size; i++) {
+        if (i != size && text[i] != '\n')
             continue;
         signer_allow_line(text + begin, i - begin, target, own, own_present,
                           scan);
@@ -493,7 +673,8 @@ bool zcl_dev_proof_signer_verify(
     bool own_present = false;
     struct signer_allow_scan scan;
     signer_why(why, NULL);
-    if ((!message && message_len) || !pubkey || !signature) {
+    if ((!message && message_len) || !pubkey || !signature ||
+        !signer_range_valid(message, message_len)) {
         signer_why(why, WHY_ARGUMENTS);
         LOG_FAIL(SIGNER_DOMAIN, "verify needs a message, a key and a signature");
     }
@@ -501,7 +682,7 @@ bool zcl_dev_proof_signer_verify(
     if (!zcl_dev_proof_signer_public(own, &own_present, why))
         return false; /* a key file this box cannot read is not a shrug */
     bool trusted = own_present &&
-                   memcmp(own, pubkey, sizeof(own)) == 0;
+                   signer_bytes_equal(own, pubkey, sizeof(own));
     if (!trusted) {
         if (!signer_allow_scan(pubkey, own, own_present, &scan)) {
             signer_why(why, WHY_UNREADABLE);

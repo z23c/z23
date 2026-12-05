@@ -59,6 +59,41 @@ static bool root_nonzero(const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES])
     return any != 0;
 }
 
+/* Constant-time byte equality for the values a comparison must not leak:
+ * SHA3-256 roots, seals and cache keys, commit hashes, signer keys. Every
+ * byte is folded into one accumulator before the answer is taken, so the
+ * time spent does not depend on where two values first differ; the volatile
+ * accumulator keeps the optimizer from turning the fold back into an
+ * early-exit compare. dev_proof_signer.c carries the same fold for the
+ * keys it compares. Public framing constants (magic, version) and group
+ * names are not cryptographic values and stay plain memcmp. */
+static bool bytes_equal(const uint8_t *left, const uint8_t *right,
+                        size_t len)
+{
+    volatile uint8_t difference = 0;
+    for (size_t i = 0; i < len; i++)
+        difference = (uint8_t)(difference |
+                               (uint8_t)(left[i] ^ right[i]));
+    return difference == 0;
+}
+
+/* Both commit lengths are SHA-1 or SHA-256, and the unused tail of each
+ * fixed-width field is zero. One logical receipt has exactly one wire
+ * encoding: a record carrying junk behind a 20-byte commit is not another
+ * spelling of the clean one, it is not a record. */
+static bool identity_canonical(
+    const struct zcl_dev_acceptance_receipt_v1 *receipt)
+{
+    static const uint8_t zero[ZCL_DEV_PROOF_OID_MAX] = {0};
+    size_t local = receipt->local_commit_len, base = receipt->remote_base_len;
+    if ((local != 20 && local != 32) || (base != 20 && base != 32))
+        return false;
+    return bytes_equal(receipt->local_commit + local, zero,
+                       ZCL_DEV_PROOF_OID_MAX - local) &&
+           bytes_equal(receipt->remote_base + base, zero,
+                       ZCL_DEV_PROOF_OID_MAX - base);
+}
+
 static bool dimension_complete(const struct zcl_dev_proof_dimension *dim)
 {
     if (!dim || dim->failed != 0 || dim->skipped != 0 ||
@@ -188,8 +223,10 @@ bool zcl_dev_proof_receipt_serialize(
     const struct zcl_dev_acceptance_receipt_v1 *receipt,
     uint8_t out[ZCL_DEV_PROOF_WIRE_BYTES])
 {
+    /* A record the parser would refuse is never written in the first
+     * place: unsigned, or spelled in a way nothing reads back. */
     if (!receipt || !out || !receipt->has_signature ||
-        !serialize_body(receipt, out))
+        !identity_canonical(receipt) || !serialize_body(receipt, out))
         return false;
     uint8_t *p = out + ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES;
     put_bytes(&p, receipt->signer_pubkey, ZCL_DEV_PROOF_PUBKEY_BYTES);
@@ -197,15 +234,10 @@ bool zcl_dev_proof_receipt_serialize(
     return (size_t)(p - out) == ZCL_DEV_PROOF_WIRE_BYTES;
 }
 
-/* Reserved bytes must be zero and both commit lengths SHA-1 or SHA-256. */
-static bool parse_reserved_and_lens(
-    const uint8_t **p, const struct zcl_dev_acceptance_receipt_v1 *out)
+/* The two reserved bytes between the commit lengths and the commits. */
+static bool parse_reserved(const uint8_t **p)
 {
-    if (*(*p)++ != 0 || *(*p)++ != 0 ||
-        (out->local_commit_len != 20 && out->local_commit_len != 32) ||
-        (out->remote_base_len != 20 && out->remote_base_len != 32))
-        return false;
-    return true;
+    return *(*p)++ == 0 && *(*p)++ == 0;
 }
 
 static void parse_dimensions(const uint8_t **p,
@@ -226,7 +258,14 @@ bool zcl_dev_proof_receipt_parse(
     const uint8_t *wire, size_t wire_len,
     struct zcl_dev_acceptance_receipt_v1 *out)
 {
+    struct zcl_dev_acceptance_receipt_v1 parsed;
     bool signed_record;
+    /* A refused parse leaves the caller an all-zero record: never whatever
+     * was there before, and never half of this buffer. The record is filled
+     * in private and handed over only once every check has passed, so a
+     * refusal after the lengths or the identities are in hand counts too. */
+    if (out)
+        memset(out, 0, sizeof(*out));
     if (wire_len == ZCL_DEV_PROOF_WIRE_BYTES)
         signed_record = true;
     else if (wire_len == ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES)
@@ -235,37 +274,42 @@ bool zcl_dev_proof_receipt_parse(
         return false;
     if (!wire || !out || memcmp(wire, PROOF_MAGIC, PROOF_MAGIC_BYTES) != 0)
         return false;
+    memset(&parsed, 0, sizeof(parsed));
     const uint8_t *p = wire + PROOF_MAGIC_BYTES;
     if (get_u32(&p) !=
         (signed_record ? PROOF_VERSION : PROOF_VERSION_UNSIGNED))
         return false;
-    memset(out, 0, sizeof(*out));
-    out->local_commit_len = *p++;
-    out->remote_base_len = *p++;
-    if (!parse_reserved_and_lens(&p, out))
+    parsed.local_commit_len = *p++;
+    parsed.remote_base_len = *p++;
+    if (!parse_reserved(&p))
         return false;
-    get_bytes(&p, out->local_commit, ZCL_DEV_PROOF_OID_MAX);
-    get_bytes(&p, out->remote_base, ZCL_DEV_PROOF_OID_MAX);
+    get_bytes(&p, parsed.local_commit, ZCL_DEV_PROOF_OID_MAX);
+    get_bytes(&p, parsed.remote_base, ZCL_DEV_PROOF_OID_MAX);
+    if (!identity_canonical(&parsed))
+        return false;
     uint8_t *roots[PROOF_FIXED_ROOTS] = {
-        out->source_root, out->source_cas_root, out->mutation_root,
-        out->changed_set_root, out->impact_policy_root, out->compiler_root,
-        out->flags_root, out->environment_root, out->build_graph_root,
-        out->child_set_root,
+        parsed.source_root, parsed.source_cas_root, parsed.mutation_root,
+        parsed.changed_set_root, parsed.impact_policy_root,
+        parsed.compiler_root, parsed.flags_root, parsed.environment_root,
+        parsed.build_graph_root, parsed.child_set_root,
     };
     for (size_t i = 0; i < PROOF_FIXED_ROOTS; i++)
         get_bytes(&p, roots[i], ZCL_DEV_PROOF_ROOT_BYTES);
-    parse_dimensions(&p, out);
-    out->created_unix = get_u64(&p);
-    out->elapsed_ms = get_u64(&p);
-    out->policy_version = get_u32(&p);
-    out->complete = get_u32(&p);
-    get_bytes(&p, out->seal, ZCL_DEV_PROOF_ROOT_BYTES);
+    parse_dimensions(&p, &parsed);
+    parsed.created_unix = get_u64(&p);
+    parsed.elapsed_ms = get_u64(&p);
+    parsed.policy_version = get_u32(&p);
+    parsed.complete = get_u32(&p);
+    get_bytes(&p, parsed.seal, ZCL_DEV_PROOF_ROOT_BYTES);
     if (signed_record) {
-        get_bytes(&p, out->signer_pubkey, ZCL_DEV_PROOF_PUBKEY_BYTES);
-        get_bytes(&p, out->signature, ZCL_DEV_PROOF_SIGNATURE_BYTES);
-        out->has_signature = true;
+        get_bytes(&p, parsed.signer_pubkey, ZCL_DEV_PROOF_PUBKEY_BYTES);
+        get_bytes(&p, parsed.signature, ZCL_DEV_PROOF_SIGNATURE_BYTES);
+        parsed.has_signature = true;
     }
-    return (size_t)(p - wire) == wire_len;
+    if ((size_t)(p - wire) != wire_len)
+        return false;
+    *out = parsed;
+    return true;
 }
 
 static bool receipt_digest(const struct zcl_dev_acceptance_receipt_v1 *receipt,
@@ -310,7 +354,9 @@ bool zcl_dev_proof_receipt_seal(struct zcl_dev_acceptance_receipt_v1 *receipt)
     receipt->has_signature = false;
     memset(receipt->signer_pubkey, 0, sizeof(receipt->signer_pubkey));
     memset(receipt->signature, 0, sizeof(receipt->signature));
-    if (!receipt_digest(receipt, receipt->seal) ||
+    /* A record that cannot be spelled canonically is never signed. */
+    if (!identity_canonical(receipt) ||
+        !receipt_digest(receipt, receipt->seal) ||
         !receipt_sign_message(receipt, message))
         return false;
     if (!zcl_dev_proof_signer_sign(message, sizeof(message),
@@ -389,10 +435,10 @@ static bool receipt_validate_coverage(
             return fail(why, why_len, "receipt_dimension_incomplete");
     uint8_t child_set[ZCL_DEV_PROOF_ROOT_BYTES];
     if (!zcl_dev_proof_receipt_child_set_root(receipt, child_set) ||
-        memcmp(child_set, receipt->child_set_root, sizeof(child_set)) != 0)
+        !bytes_equal(child_set, receipt->child_set_root, sizeof(child_set)))
         return fail(why, why_len, "receipt_child_set_mismatch");
     if (!receipt_digest(receipt, seal) ||
-        memcmp(seal, receipt->seal, sizeof(seal)) != 0)
+        !bytes_equal(seal, receipt->seal, sizeof(seal)))
         return fail(why, why_len, "receipt_seal_mismatch");
     if (why && why_len) why[0] = 0;
     return true;
@@ -405,13 +451,14 @@ bool zcl_dev_proof_receipt_validate(
 {
     uint8_t local[ZCL_DEV_PROOF_OID_MAX], base[ZCL_DEV_PROOF_OID_MAX];
     uint8_t local_len = 0, base_len = 0;
-    if (!receipt || !zcl_dev_proof_oid_decode(local_commit, local, &local_len) ||
+    if (!receipt || !identity_canonical(receipt) ||
+        !zcl_dev_proof_oid_decode(local_commit, local, &local_len) ||
         !zcl_dev_proof_oid_decode(remote_base, base, &base_len))
         return fail(why, why_len, "receipt_identity_invalid");
     if (receipt->local_commit_len != local_len ||
         receipt->remote_base_len != base_len ||
-        memcmp(receipt->local_commit, local, local_len) != 0 ||
-        memcmp(receipt->remote_base, base, base_len) != 0)
+        !bytes_equal(receipt->local_commit, local, local_len) ||
+        !bytes_equal(receipt->remote_base, base, base_len))
         return fail(why, why_len, "receipt_commit_or_base_mismatch");
     /* Identity of the signer is decided before anything the record claims
      * about itself, so a forged or edited record is named as forged rather
@@ -440,7 +487,7 @@ bool zcl_dev_proof_receipt_signer_is_local(
     bool present = false;
     const char *why = NULL;
     return receipt && zcl_dev_proof_signer_public(own, &present, &why) &&
-           present && memcmp(own, receipt->signer_pubkey, sizeof(own)) == 0;
+           present && bytes_equal(own, receipt->signer_pubkey, sizeof(own));
 }
 
 bool zcl_dev_proof_receipt_toolchain_check(
@@ -465,7 +512,8 @@ bool zcl_dev_proof_receipt_toolchain_check(
         {"build_graph_root", receipt->build_graph_root, host_build_graph},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
-        if (memcmp(rows[i].theirs, rows[i].ours, ZCL_DEV_PROOF_ROOT_BYTES)) {
+        if (!bytes_equal(rows[i].theirs, rows[i].ours,
+                         ZCL_DEV_PROOF_ROOT_BYTES)) {
             if (why && why_len)
                 (void)snprintf(why, why_len, "%s:%s",
                                ZCL_DEV_PROOF_WHY_REMOTE_TOOLCHAIN_MISMATCH,
@@ -549,7 +597,7 @@ bool zcl_dev_proof_child_receipt_validate(
         selected != dimension->selected || ran != dimension->ran ||
         reused != dimension->reused || failed != dimension->failed ||
         skipped != dimension->skipped ||
-        memcmp(seal, dimension->receipt_root, sizeof(seal)) != 0)
+        !bytes_equal(seal, dimension->receipt_root, sizeof(seal)))
         return false;
     struct sha3_256_ctx sha;
     uint8_t expected[ZCL_DEV_PROOF_ROOT_BYTES];
@@ -558,7 +606,7 @@ bool zcl_dev_proof_child_receipt_validate(
     sha3_256_write(&sha, domain, sizeof(domain) - 1);
     sha3_256_write(&sha, wire, CHILD_SEAL_OFFSET);
     sha3_256_finalize(&sha, expected);
-    return memcmp(expected, seal, sizeof(seal)) == 0;
+    return bytes_equal(expected, seal, sizeof(seal));
 }
 
 static bool verdict_fail(char *why, size_t why_len, const char *message)
@@ -746,7 +794,7 @@ static const char *verdict_binding_why(
     const uint8_t expected_key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES],
     const char *expected_group, size_t expected_len)
 {
-    if (memcmp(leaf->key, expected_key, sizeof(leaf->key)) != 0)
+    if (!bytes_equal(leaf->key, expected_key, sizeof(leaf->key)))
         return ZCL_DEV_VERDICT_WHY_KEY;
     if (leaf->group_len != expected_len ||
         memcmp(leaf->group, expected_group, expected_len) != 0)
