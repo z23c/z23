@@ -210,6 +210,15 @@ static bool dlw_put(const char *path, const char *text)
     return fclose(f) == 0 && ok;
 }
 
+static bool dlw_get(const char *path, char *out, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    bool ok = fgets(out, (int)cap, f) && fgetc(f) == EOF;
+    return fclose(f) == 0 && ok;
+}
+
 /* One proof attempt dir: request with its start epoch, phases.txt last
  * written at start + wall, a step=test row only for a real proof, and the
  * test-selection note when `shape` is given. */
@@ -675,6 +684,204 @@ _test_next:;
     return failures;
 }
 
+static int dlw_input_refusals(void)
+{
+    int failures = 0;
+    struct dlw_call c;
+    size_t lines;
+
+    TEST("land.window: announce refuses invalid HH:MM boundaries") {
+        static const char *const bad[] = {"24:00Z", "23:60Z", "10:30"};
+        lines = dlw_outbox_lines();
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            dlw_announce(&c, "fedcba9876", bad[i]);
+            ASSERT(!dlw_ok(&c));
+            ASSERT_STR_EQ(c.reply.error.code, "INVALID_INPUT");
+            dlw_end(&c);
+        }
+        ASSERT_EQ((int)dlw_outbox_lines(), (int)lines);
+        PASS();
+    }
+
+    TEST("land.window: candidate and base filters require hex") {
+        dlw_announce_pair(&c, "zzzzzzzzzz", DLW_B, "10:30Z");
+        ASSERT(!dlw_ok(&c));
+        dlw_end(&c);
+        dlw_announce_pair(&c, DLW_C, "bbbbbbbbbg", "10:30Z");
+        ASSERT(!dlw_ok(&c));
+        dlw_end(&c);
+        dlw_begin(&c);
+        (void)json_push_kv_str(&c.input, "action", "open");
+        (void)json_push_kv_str(&c.input, "host", "hosta");
+        (void)json_push_kv_str(&c.input, "base", "bbbbbbbbbg");
+        zcl_native_handle_dev_land_window(&c.request, &c.reply);
+        ASSERT(!dlw_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "INVALID_INPUT");
+        dlw_end(&c);
+        ASSERT(!zcl_land_window_foreign("hosta", "bbbbbbbbbg", DLW_T1000,
+                                        0, &(struct zcl_land_window_hit){0}));
+        PASS();
+    }
+
+    TEST("land.window: epoch and grace arithmetic refuses extremes") {
+        struct zcl_land_window_hit hit;
+        dlw_begin(&c);
+        (void)json_push_kv_str(&c.input, "action", "open");
+        (void)json_push_kv_str(&c.input, "host", "hosta");
+        (void)json_push_kv_str(&c.input, "now", "9223372036854775808");
+        zcl_native_handle_dev_land_window(&c.request, &c.reply);
+        ASSERT(!dlw_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "INVALID_INPUT");
+        dlw_end(&c);
+        ASSERT(!zcl_land_window_foreign("hosta", DLW_B, -1, 0, &hit));
+        ASSERT(!zcl_land_window_foreign("hosta", DLW_B, DLW_T1000, -1, &hit));
+        ASSERT(!zcl_land_window_foreign("hosta", DLW_B, DLW_T1000,
+                                        INT64_MAX, &hit));
+        PASS();
+    }
+
+_test_next:;
+    return failures;
+}
+
+static int dlw_mail_bounds(void)
+{
+    int failures = 0;
+    struct dlw_call c;
+
+    TEST("land.window: impossible timestamps are skipped") {
+        const char *rows[] = {
+            WROW(1, "2026-02-30T09:50:00Z", "agent-b", 0, "hostb", "10:30Z"),
+            WROW(2, "2026-10-09T09:50:00ZX", "agent-b", 0, "hostb", "10:30Z"),
+        };
+        dlw_rows(rows, 2);
+        dlw_open(&c, "hosta", DLW_T1000);
+        ASSERT(dlw_ok(&c));
+        ASSERT_EQ((int)dlw_windows(&c), 0);
+        ASSERT(dlw_int(&c, "skipped") >= 2);
+        dlw_end(&c);
+        PASS();
+    }
+
+    TEST("land.window: oversized JSONL rows never open a window") {
+        char huge[17000];
+        const char *row = WROW(1, "2026-10-09T09:50:00Z", "agent-b", 0,
+                               "hostb", "10:30Z");
+        const char *rows[] = {huge};
+        size_t n = strlen(row);
+        ASSERT(n + 100 < sizeof(huge));
+        memcpy(huge, row, n);
+        memset(huge + n, ' ', sizeof(huge) - n - 1);
+        huge[sizeof(huge) - 1] = '\0';
+        dlw_rows(rows, 1);
+        dlw_open(&c, "hosta", DLW_T1000);
+        ASSERT(dlw_ok(&c));
+        ASSERT_EQ((int)dlw_windows(&c), 0);
+        ASSERT(dlw_int(&c, "skipped") >= 1);
+        dlw_end(&c);
+        PASS();
+    }
+
+    TEST("land.window: truncated JSONL rows never open a window") {
+        char truncated[512];
+        const char *row = WROW(1, "2026-10-09T09:50:00Z", "agent-b", 0,
+                               "hostb", "10:30Z");
+        const char *rows[] = {truncated};
+        size_t n = strlen(row);
+        ASSERT(n > 1 && n < sizeof(truncated));
+        memcpy(truncated, row, n - 1);
+        truncated[n - 1] = '\0';
+        dlw_rows(rows, 1);
+        dlw_open(&c, "hosta", DLW_T1000);
+        ASSERT(dlw_ok(&c));
+        ASSERT_EQ((int)dlw_windows(&c), 0);
+        ASSERT(dlw_int(&c, "skipped") >= 1);
+        dlw_end(&c);
+        PASS();
+    }
+
+_test_next:;
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int dlw_sidecar_refusals(void)
+{
+    int failures = 0;
+    char root[512], side[600], target[640], text[512], note[256];
+    struct zcl_land_window_self self = {side, "hosta", "dev.land"};
+    struct zcl_land_window_estimate est = {.seconds = 1200};
+    int64_t now = platform_time_wall_unix();
+    size_t lines;
+
+    test_make_tmpdir(root, sizeof(root), "dev_land_window", "sidecar_refusal");
+    (void)snprintf(side, sizeof(side), "%s/window.state", root);
+    (void)snprintf(target, sizeof(target), "%s/target.state", root);
+    (void)snprintf(text, sizeof(text),
+                   "zcl.land_window_self.v1 %s %s %lld %lld %lld\n",
+                   DLW_C40, DLW_B40, (long long)now, (long long)(now + 1200),
+                   (long long)now);
+
+    TEST("land.window: corrupt sidecar fails closed without posting") {
+        char corrupt[600];
+        (void)snprintf(corrupt, sizeof(corrupt), "%s trailing", text);
+        ASSERT(dlw_put(side, corrupt));
+        lines = dlw_outbox_lines();
+        ASSERT_EQ((int)zcl_land_window_begin(&self, DLW_C40, DLW_B40, now,
+                                             &est, note, sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)zcl_land_window_tick(&self, root, now + 1800, note,
+                                            sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)zcl_land_window_close(&self, NULL, NULL, DLW_C40,
+                                             note, sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)dlw_outbox_lines(), (int)lines);
+        PASS();
+    }
+
+    TEST("land.window: truncated sidecar fails closed without posting") {
+        ASSERT(dlw_put(side, "zcl.land_window_self.v1 1234567890\n"));
+        lines = dlw_outbox_lines();
+        ASSERT_EQ((int)zcl_land_window_begin(&self, DLW_C40, DLW_B40, now,
+                                             &est, note, sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)zcl_land_window_tick(&self, root, now + 1800, note,
+                                            sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)zcl_land_window_close(&self, NULL, NULL, NULL,
+                                             note, sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)dlw_outbox_lines(), (int)lines);
+        PASS();
+    }
+
+    TEST("land.window: symlinked sidecar is refused and target survives") {
+        ASSERT(remove(side) == 0);
+        ASSERT(dlw_put(target, text));
+        ASSERT(symlink(target, side) == 0);
+        lines = dlw_outbox_lines();
+        ASSERT_EQ((int)zcl_land_window_begin(&self, DLW_C40, DLW_B40, now,
+                                             &est, note, sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)zcl_land_window_tick(&self, root, now + 1800, note,
+                                            sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)zcl_land_window_close(&self, NULL, NULL, DLW_C40,
+                                             note, sizeof(note)),
+                  (int)ZCL_LAND_WINDOW_FAILED);
+        ASSERT_EQ((int)dlw_outbox_lines(), (int)lines);
+        char actual[512];
+        ASSERT(dlw_get(target, actual, sizeof(actual)));
+        ASSERT_STR_EQ(actual, text);
+        PASS();
+    }
+
+_test_next:;
+    return failures;
+}
+#endif
+
 int test_dev_land_window(void);
 int test_dev_land_window(void)
 {
@@ -864,7 +1071,12 @@ _test_next:;
 #endif
     failures += dlw_foreign_cases();
     failures += dlw_long_history();
+    failures += dlw_input_refusals();
+    failures += dlw_mail_bounds();
     failures += dlw_lifecycle_cases();
+#if !defined(_WIN32)
+    failures += dlw_sidecar_refusals();
+#endif
     dlw_restore();
     if (failures == 0)
         printf("test_dev_land_window: all passed\n");
