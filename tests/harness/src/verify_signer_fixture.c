@@ -28,6 +28,30 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* The real launcher (tools/verify/fixed_result_launcher.c) linked into
+ * this fixture, only `main` renamed, as verify_signer_worker.c does for
+ * the worker: the verify_signer group drives its descriptor walk, pin
+ * compare and tree-line parser directly. Its path macros stop here. */
+#undef _GNU_SOURCE
+int vsg_launcher_main(int argc, char **argv);
+#define main vsg_launcher_main
+#include "verify/fixed_result_launcher.c"
+#undef main
+#undef POLICY
+#undef PINS
+#undef ARGS
+#undef FILTER
+#undef WORKER
+#undef BWRAP
+#undef TREE
+#undef SOURCE_IMAGE
+#undef TOOL_IMAGE
+#undef CHECK_IMAGE
+#undef FILE_LIMIT
+#undef DIR_OPEN
+#undef FILE_OPEN
+#undef UNSAFE_BITS
+
 #define VSG_PROFILE "tools/verify/fixed_result_fast.args"
 #define VSG_TARGET "build/test-obj/epochs/" \
     "0033ccae6a292700d2b299aec57e346aa7f719bac2798a620d2ba9e155ebca5e" \
@@ -534,6 +558,38 @@ void vsg_seal(const struct zcl_frs_fixture *fx, const char *launch_dir,
     }
     zcl_frs_seal_fixture(fx, fds, out);
     zcl_frs_inputs_close(fds);
+}
+
+/* ── the launcher's checks ────────────────────────────────────────────── */
+
+/* The launcher's own static checks below a directory the test vouches
+ * for, with the test's UID where production names root. Each returns the
+ * launcher's verdict unchanged. */
+int vsg_launcher_open(int anchor, const char *rel, bool directory)
+{
+    return open_below(anchor, rel, geteuid(), directory);
+}
+
+bool vsg_launcher_pin(int fd, const uint8_t expected[32])
+{
+    return pin_fd(fd, geteuid(), expected);
+}
+
+bool vsg_launcher_read(int fd, uint8_t *out, size_t cap, size_t *length)
+{
+    return read_exact_fd(fd, geteuid(), out, cap, length);
+}
+
+bool vsg_launcher_tree_line(const char *output, size_t used,
+                            const uint8_t tree[32])
+{
+    return tree_line_matches(output, used, tree);
+}
+
+const char *vsg_launcher_fixed_roots(
+    const struct zcl_fixed_result_v2_roots *pins)
+{
+    return fixed_roots_match(pins);
 }
 
 /* ── the receiver ─────────────────────────────────────────────────────── */

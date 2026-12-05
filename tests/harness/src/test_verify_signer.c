@@ -15,8 +15,10 @@ int test_verify_signer(void) { return 0; }
 #include "base/hex.h"
 #include "sha3/sha3.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -300,6 +302,689 @@ static int vsig_test_trust_drift(struct vsg_world *w)
         ASSERT_STR_EQ(vsig_seal(s, true, &out), VSIG_SEALED);
         PASS();
     } _test_next:;
+    free(s);
+    return failures;
+}
+
+/* ── trust and launcher: custody, tamper and clean refusal ─────────────── */
+
+#define VSIG_LOADED "loaded"
+
+/* Prototypes of the wrappers verify_signer_fixture.c defines next to its
+ * copy of the real launcher. */
+int vsg_launcher_open(int anchor, const char *rel, bool directory);
+bool vsg_launcher_pin(int fd, const uint8_t expected[32]);
+bool vsg_launcher_read(int fd, uint8_t *out, size_t cap, size_t *length);
+bool vsg_launcher_tree_line(const char *output, size_t used,
+                            const uint8_t tree[32]);
+const char *vsg_launcher_fixed_roots(
+    const struct zcl_fixed_result_v2_roots *pins);
+static uint8_t *vsig_find(uint8_t *hay, size_t n, const uint8_t *needle,
+                          size_t m);
+
+/* Every byte of `p` is zero. */
+static bool vsig_all_zero(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint8_t bits = 0;
+    for (size_t i = 0; i < n; i++) bits |= b[i];
+    return bits == 0;
+}
+
+/* Descriptors this process has open. */
+static int vsig_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    int n = d ? 0 : -1;
+    const struct dirent *e;
+    while (d && (e = readdir(d)) != NULL)
+        if (e->d_name[0] != '.') n++;
+    if (d) (void)closedir(d);
+    return n;
+}
+
+/* Close `*fd` once and leave it -1, wherever a test leaves off. */
+static void vsig_close(int *fd)
+{
+    if (*fd >= 0) (void)close(*fd);
+    *fd = -1;
+}
+
+/* True when a call meant to be refused returned no descriptor. One it
+ * should never have returned is closed before the caller's assertion
+ * fails. */
+static bool vsig_refused_fd(int fd)
+{
+    bool refused = fd < 0;
+    vsig_close(&fd);
+    return refused;
+}
+
+/* The trust reader's directory calls below `root`: the plain path opens,
+ * and a parent-relative, ".", empty or absolute path, or a directory name
+ * that is not one plain component, refuses by its token. NULL, or the
+ * step that failed; an unexpected descriptor is closed. */
+static const char *vsig_dirs_confined(int root, uint32_t me)
+{
+    static const char *const off_path[] = {"etc/../etc", "etc/./z23verify",
+                                           "/etc", ""};
+    static const char *const off_why[] = {
+        ZCL_FRT_WHY_PATH_UNSAFE, ZCL_FRT_WHY_PATH_UNSAFE,
+        ZCL_FRT_WHY_ARGUMENTS, ZCL_FRT_WHY_ARGUMENTS};
+    static const char *const not_names[] = {"",  ".",    "..",
+                                            "etc/z23verify", "/etc"};
+    const char *why = NULL;
+    int good = zcl_frt_open_path(root, "etc/z23verify", me, &why);
+    bool ok = good >= 0 && why == NULL;
+    vsig_close(&good);
+    if (!ok) return "open_path";
+    for (size_t i = 0; i < sizeof(off_path) / sizeof(off_path[0]); i++) {
+        why = NULL;
+        if (!vsig_refused_fd(zcl_frt_open_path(root, off_path[i], me, &why)))
+            return "off_path";
+        if (!why || strcmp(why, off_why[i]) != 0) return "off_path_token";
+    }
+    for (size_t i = 0; i < sizeof(not_names) / sizeof(not_names[0]); i++) {
+        why = NULL;
+        if (!vsig_refused_fd(zcl_frt_open_dir(root, not_names[i], me, false,
+                                              &why)))
+            return "open_dir_name";
+        if (!why || strcmp(why, ZCL_FRT_WHY_ARGUMENTS) != 0)
+            return "open_dir_name_token";
+    }
+    why = NULL;
+    int site = zcl_frt_open_dir(root, "etc", me, false, &why);
+    ok = site >= 0 && why == NULL;
+    vsig_close(&site);
+    return ok ? NULL : "open_dir";
+}
+
+/* A step's result for one assertion: "" when it passed. */
+static const char *vsig_step(const char *step)
+{
+    return step ? step : "";
+}
+
+/* The site's trust as the signer's fixture loads it: VSIG_LOADED or the
+ * refusal token. `out` starts as garbage, so a refusal that leaves anything
+ * behind is visible. */
+static const char *vsig_trust_load(const struct vsg_state *s,
+                                   struct zcl_frt_trust *out)
+{
+    struct zcl_frt_fixture fx = vsg_signer(s).trust;
+    const char *why = NULL;
+    memset(out, 0xa5, sizeof(*out));
+    if (zcl_frt_load_fixture(&fx, out, &why)) return VSIG_LOADED;
+    return why ? why : "no_token";
+}
+
+static int vsig_test_trust_custody(struct vsg_world *w)
+{
+    int failures = 0;
+    struct vsg_state *s = vsig_state(w);
+    char path[PATH_MAX], extra[PATH_MAX];
+    struct zcl_frt_trust t;
+    int before = vsig_open_fds();
+    TEST("verify signer: a trust file or directory that is symlinked, a "
+         "FIFO, writable, privileged or hardlinked refuses") {
+        static const mode_t privileged[] = {04444u, 02444u, 01444u};
+        ASSERT(s && before >= 0);
+        ASSERT(vsg_path(path, s->etc, ZCL_FRT_VERIFIER_PUB) &&
+               vsg_path(extra, s->etc, "extra.pub"));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), VSIG_LOADED);
+        ASSERT(t.profile_len == w->profile.n);
+        zcl_frt_release(&t);
+
+        /* verifier.pub -> box_signer.pub */
+        ASSERT(unlink(path) == 0 && symlink(ZCL_FRT_BOX_PUB, path) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+
+        /* a FIFO in its place must not block the reader */
+        ASSERT(unlink(path) == 0 && mkfifo(path, 0600) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(unlink(path) == 0);
+        ASSERT(vsg_etc_pubkey(s, ZCL_FRT_VERIFIER_PUB, w->pub));
+
+        /* writable by the group, then by the world */
+        ASSERT(chmod(path, 0660) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(chmod(path, 0602) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+
+        /* setuid, setgid and sticky are no public key's custody */
+        for (size_t i = 0; i < sizeof(privileged) / sizeof(privileged[0]);
+             i++) {
+            ASSERT(chmod(path, privileged[i]) == 0);
+            ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+            ASSERT(vsig_all_zero(&t, sizeof(t)));
+        }
+        ASSERT(chmod(path, 0644) == 0);
+
+        /* a second link to the same inode */
+        ASSERT(link(path, extra) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(unlink(extra) == 0);
+
+        /* the trust directory itself: group-writable, then setgid */
+        ASSERT(chmod(s->etc, 0775) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_PATH_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(chmod(s->etc, 02755) == 0);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_PATH_UNSAFE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(chmod(s->etc, 0755) == 0);
+
+        /* the pins file: a special bit, or any mode but 0444, is not its
+         * custody, whoever else would go on to parse it */
+        static const mode_t pin_modes[] = {04444u, 02444u, 01444u, 0400u,
+                                           0644u};
+        ASSERT(vsg_path(path, s->etc, ZCL_FRT_PINS));
+        for (size_t i = 0; i < sizeof(pin_modes) / sizeof(pin_modes[0]);
+             i++) {
+            ASSERT(chmod(path, pin_modes[i]) == 0);
+            ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_FILE_UNSAFE);
+            ASSERT(vsig_all_zero(&t, sizeof(t)));
+        }
+        ASSERT(chmod(path, 0444) == 0);
+
+        /* nothing above leaked a descriptor, and the site loads again */
+        ASSERT_EQ(vsig_open_fds(), before);
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), VSIG_LOADED);
+        zcl_frt_release(&t);
+        PASS();
+    } _test_next:;
+    free(s);
+    return failures;
+}
+
+static int vsig_test_trust_tamper(struct vsg_world *w)
+{
+    int failures = 0;
+    struct vsg_state *s = vsig_state(w);
+    struct zcl_frt_trust t;
+    struct vsg_bytes profile = {0};
+    TEST("verify signer: one flipped bit in the profile, its pinned root "
+         "or a public key refuses") {
+        uint8_t forged[2048], digest[32];
+        size_t forged_len = 0;
+        ASSERT(s);
+        profile.p = malloc(w->profile.n);
+        ASSERT(profile.p);
+        memcpy(profile.p, w->profile.p, w->profile.n);
+
+        /* the pins file, forged so its profile root differs by one bit: no
+         * honest encoder writes that, and the loader refuses it */
+        ASSERT(zcl_fr_pins_encode(&w->pins, forged, sizeof(forged),
+                                  &forged_len, NULL));
+        memcpy(digest, w->pins.profile_args, 32u);
+        uint8_t *root = vsig_find(forged, forged_len, digest, 32u);
+        ASSERT(root);
+        root[31] ^= 0x80u;
+        ASSERT(vsg_etc_write(s, ZCL_FRT_PINS, forged, forged_len));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FR_WHY_PROFILE);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(vsg_etc_pins(s, &w->pins));
+
+        /* the profile: one bit changed, then truncated by one byte */
+        profile.p[0] ^= 0x01u;
+        ASSERT(vsg_etc_write(s, ZCL_FRT_PROFILE, profile.p, profile.n));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_PROFILE_MISMATCH);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(vsg_etc_write(s, ZCL_FRT_PROFILE, w->profile.p,
+                             w->profile.n - 1u));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), ZCL_FRT_WHY_PROFILE_MISMATCH);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(vsg_etc_write(s, ZCL_FRT_PROFILE, w->profile.p,
+                             w->profile.n));
+
+        /* the box key one bit from the verifier key is still its own key;
+         * equal to it, it is refused */
+        uint8_t near[32];
+        memcpy(near, w->pub, 32u);
+        near[31] ^= 0x01u;
+        ASSERT(vsg_etc_pubkey(s, ZCL_FRT_BOX_PUB, near));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), VSIG_LOADED);
+        zcl_frt_release(&t);
+        ASSERT(vsg_etc_pubkey(s, ZCL_FRT_BOX_PUB, w->pub));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t),
+                      ZCL_FRT_WHY_VERIFIER_IS_BOX);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+
+        /* a truncated key file */
+        ASSERT(vsg_etc_write(s, ZCL_FRT_BOX_PUB, "ab\n", 3u));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t),
+                      ZCL_FRT_WHY_PUBKEY_MALFORMED);
+        ASSERT(vsig_all_zero(&t, sizeof(t)));
+        ASSERT(vsg_etc_pubkey(s, ZCL_FRT_BOX_PUB, w->box_pub));
+        ASSERT_STR_EQ(vsig_trust_load(s, &t), VSIG_LOADED);
+        zcl_frt_release(&t);
+        PASS();
+    } _test_next:;
+    vsg_bytes_free(&profile);
+    free(s);
+    return failures;
+}
+
+static int vsig_test_trust_reader(struct vsg_world *w)
+{
+    int failures = 0;
+    struct vsg_state *s = vsig_state(w);
+    int dir = -1, root = -1;
+    TEST("verify signer: the trust reader refuses a name that leaves its "
+         "directory and zeroes its outputs on every refusal") {
+        uint32_t me = (uint32_t)geteuid();
+        struct zcl_frt_custody any_mode = {me, 0u, 4096u};
+        struct zcl_frt_custody exact = {me, 0444u, 4096u};
+        struct zcl_verify_attest_box_key key;
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        const char *why = NULL;
+        ASSERT(s);
+        dir = open(s->etc, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        root = open(s->anchor, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int before = vsig_open_fds();
+        ASSERT(dir >= 0 && root >= 0 && before >= 0);
+
+        /* the installed public key */
+        ASSERT(zcl_frt_read_file(dir, ZCL_FRT_VERIFIER_PUB, &any_mode,
+                                 &bytes, &len, &why));
+        ASSERT(bytes && len == 65u && why == NULL);
+        free(bytes);
+
+        /* missing: no buffer, no length, a token */
+        bytes = (uint8_t *)&dir;
+        len = 4096u;
+        ASSERT(!zcl_frt_read_file(dir, "absent.pub", &any_mode, &bytes,
+                                  &len, &why));
+        ASSERT_STR_EQ(why, ZCL_FRT_WHY_FILE_MISSING);
+        ASSERT(bytes == NULL && len == 0u);
+
+        /* through a parent directory, an absolute path, "." or "": the
+         * name itself refuses, before any open */
+        static const char *const leaving[] = {
+            "../z23verify/verifier.pub", "/etc/passwd", ".", ""};
+        for (size_t i = 0; i < sizeof(leaving) / sizeof(leaving[0]); i++) {
+            bytes = (uint8_t *)&dir;
+            len = 4096u;
+            why = NULL;
+            ASSERT(!zcl_frt_read_file(dir, leaving[i], &any_mode, &bytes,
+                                      &len, &why));
+            ASSERT_STR_EQ(why, ZCL_FRT_WHY_ARGUMENTS);
+            ASSERT(bytes == NULL && len == 0u);
+        }
+
+        /* the right bytes under the wrong exact mode */
+        bytes = (uint8_t *)&dir;
+        len = 4096u;
+        ASSERT(!zcl_frt_read_file(dir, ZCL_FRT_VERIFIER_PUB, &exact,
+                                  &bytes, &len, &why));
+        ASSERT_STR_EQ(why, ZCL_FRT_WHY_FILE_UNSAFE);
+        ASSERT(bytes == NULL && len == 0u);
+
+        /* bad arguments */
+        bytes = (uint8_t *)&dir;
+        len = 4096u;
+        ASSERT(!zcl_frt_read_file(dir, ZCL_FRT_VERIFIER_PUB, NULL, &bytes,
+                                  &len, &why));
+        ASSERT_STR_EQ(why, ZCL_FRT_WHY_ARGUMENTS);
+        ASSERT(bytes == NULL && len == 0u);
+        /* an invalid descriptor: refused as an argument, with the outputs
+         * zeroed although nothing was ever read */
+        bytes = (uint8_t *)&dir;
+        len = 4096u;
+        ASSERT(!zcl_frt_read_fd(-1, &any_mode, &bytes, &len, &why));
+        ASSERT_STR_EQ(why, ZCL_FRT_WHY_ARGUMENTS);
+        ASSERT(bytes == NULL && len == 0u);
+
+        /* the box key parser leaves a refused output zeroed */
+        memset(&key, 0xff, sizeof(key));
+        ASSERT(!zcl_frt_box_parse((const uint8_t *)"ab\n", 3u, &key));
+        ASSERT(vsig_all_zero(&key, sizeof(key)));
+        ASSERT(zcl_frt_box_parse((const uint8_t *)"none\n", 5u, &key));
+        ASSERT(key.known && !key.present);
+
+        /* the directory calls stay below their start and take one plain
+         * component; the helper closes any descriptor a refusal returns */
+        ASSERT_STR_EQ(vsig_step(vsig_dirs_confined(root, me)), "");
+
+        /* nothing above leaked a descriptor */
+        ASSERT_EQ(vsig_open_fds(), before);
+        vsig_close(&root);
+        vsig_close(&dir);
+        ASSERT_EQ(vsig_open_fds(), before - 2);
+        PASS();
+    } _test_next:;
+    vsig_close(&root);
+    vsig_close(&dir);
+    free(s);
+    return failures;
+}
+
+/* The launcher-walk steps below return NULL, or the step that failed. The
+ * site's profile file is `file`, its trust directory `etc`, and `site` the
+ * site directory's name below the anchor. */
+
+/* True when the walk refuses `rel`. A descriptor it should never have
+ * returned is closed before the caller hears of it. */
+static bool vsig_walk_refused(int anchor, const char *rel, bool directory)
+{
+    int fd = vsg_launcher_open(anchor, rel, directory);
+    bool refused = fd < 0;
+    vsig_close(&fd);
+    return refused;
+}
+
+/* A symlinked file, then a symlink as a directory component. */
+static const char *vsig_walk_symlinks(int anchor, const char *root,
+                                      const char *site, const char *etc)
+{
+    char item[PATH_MAX], rel[PATH_MAX];
+    int n = snprintf(item, sizeof(item), "%s/link.args", etc);
+    if (n <= 0 || (size_t)n >= sizeof(item) ||
+        symlink(ZCL_FRT_PROFILE, item) != 0)
+        return "symlink_file_setup";
+    n = snprintf(rel, sizeof(rel), "%s/etc/z23verify/link.args", site);
+    if (n <= 0 || (size_t)n >= sizeof(rel) ||
+        !vsig_walk_refused(anchor, rel, false))
+        return "symlinked_file";
+    n = snprintf(item, sizeof(item), "%s/site-link", root);
+    if (n <= 0 || (size_t)n >= sizeof(item) || symlink("etc", item) != 0)
+        return "symlink_directory_setup";
+    return vsig_walk_refused(anchor, "site-link/z23verify", true)
+               ? NULL : "symlinked_directory";
+}
+
+/* A FIFO where a file is expected must not block the walk. */
+static const char *vsig_walk_fifo(int anchor, const char *site,
+                                  const char *etc)
+{
+    char item[PATH_MAX], rel[PATH_MAX];
+    if (!vsg_path(item, etc, "fifo.args") || mkfifo(item, 0600) != 0)
+        return "fifo_setup";
+    int n = snprintf(rel, sizeof(rel), "%s/etc/z23verify/fifo.args", site);
+    return n > 0 && (size_t)n < sizeof(rel) &&
+                   vsig_walk_refused(anchor, rel, false)
+               ? NULL : "fifo";
+}
+
+/* The profile file writable by group or world, then 0444 carrying a
+ * setuid, setgid or sticky bit: each refuses, and 0444 passes again. */
+static const char *vsig_walk_modes(int anchor, const char *rel,
+                                   const char *file)
+{
+    static const mode_t refused[] = {0666u, 0602u, 04444u, 02444u, 01444u};
+    const char *step = NULL;
+    for (size_t i = 0; !step && i < sizeof(refused) / sizeof(refused[0]);
+         i++) {
+        if (chmod(file, refused[i]) != 0) step = "mode_setup";
+        else if (!vsig_walk_refused(anchor, rel, false))
+            step = "unsafe_mode";
+    }
+    (void)chmod(file, 0444);
+    return step ? step
+                : vsig_walk_refused(anchor, rel, false) ? "clean_file"
+                                                        : NULL;
+}
+
+/* A second link to the profile file's inode, then a group-writable or
+ * setgid trust directory on the way down. */
+static const char *vsig_walk_links(int anchor, const char *rel,
+                                   const char *file, const char *etc)
+{
+    static const mode_t dirs[] = {0775u, 02755u};
+    char item[PATH_MAX];
+    int n = snprintf(item, sizeof(item), "%s/hard.args", etc);
+    if (n <= 0 || (size_t)n >= sizeof(item) || link(file, item) != 0)
+        return "hardlink_setup";
+    bool refused = vsig_walk_refused(anchor, rel, false);
+    (void)unlink(item);
+    if (!refused) return "hardlinked_file";
+    const char *step = NULL;
+    for (size_t i = 0; !step && i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        if (chmod(etc, dirs[i]) != 0) step = "directory_setup";
+        else if (!vsig_walk_refused(anchor, rel, false))
+            step = "unsafe_directory";
+        (void)chmod(etc, 0755);
+    }
+    return step;
+}
+
+/* A parent-relative, "." or empty component on the way down. */
+static const char *vsig_walk_off_path(int anchor, const char *site)
+{
+    static const char *const off[] = {"%s/etc/../etc/z23verify/%s",
+                                      "%s/etc/./z23verify/%s",
+                                      "%s/etc//z23verify/%s"};
+    char rel[PATH_MAX];
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        int n = snprintf(rel, sizeof(rel), off[i], site, ZCL_FRT_PROFILE);
+        if (n <= 0 || (size_t)n >= sizeof(rel)) return "format";
+        if (!vsig_walk_refused(anchor, rel, false)) return "off_path";
+    }
+    return NULL;
+}
+
+static int vsig_test_launcher_walk(struct vsg_world *w)
+{
+    int failures = 0;
+    struct vsg_state *s = vsig_state(w);
+    char site[64], file[PATH_MAX], rel[PATH_MAX];
+    int anchor = -1, fd = -1;
+    TEST("verify signer: the launcher's walk refuses a symlinked, FIFO, "
+         "writable, privileged, hardlinked or parent-relative component") {
+        const char *step = NULL;
+        ASSERT(s);
+        anchor = open(w->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int before = vsig_open_fds();
+        size_t cut = strlen(w->root) + 1u;
+        /* s->etc is w->root/<site>/etc/z23verify */
+        int n = snprintf(site, sizeof(site), "%s", s->anchor + cut);
+        ASSERT(anchor >= 0 && before >= 0 && n > 0 &&
+               (size_t)n < sizeof(site));
+        n = snprintf(rel, sizeof(rel), "%s/etc/z23verify/%s", site,
+                     ZCL_FRT_PROFILE);
+        ASSERT(n > 0 && (size_t)n < sizeof(rel) && vsg_path(file, s->etc,
+                                                             ZCL_FRT_PROFILE));
+
+        /* the site directory and its profile file pass */
+        fd = vsg_launcher_open(anchor, s->etc + cut, true);
+        ASSERT(fd >= 0);
+        vsig_close(&fd);
+        fd = vsg_launcher_open(anchor, rel, false);
+        ASSERT(fd >= 0);
+        vsig_close(&fd);
+        /* the wrong kind at the leaf, a leading slash, an empty path */
+        ASSERT(vsig_walk_refused(anchor, rel, true));
+        ASSERT(vsig_walk_refused(anchor, s->etc + cut, false));
+        ASSERT(vsig_walk_refused(anchor, s->etc, true));
+        ASSERT(vsig_walk_refused(anchor, "", true));
+
+        step = vsig_walk_symlinks(anchor, w->root, site, s->etc);
+        ASSERT_STR_EQ(vsig_step(step), "");
+        step = vsig_walk_fifo(anchor, site, s->etc);
+        ASSERT_STR_EQ(vsig_step(step), "");
+        step = vsig_walk_modes(anchor, rel, file);
+        ASSERT_STR_EQ(vsig_step(step), "");
+        step = vsig_walk_links(anchor, rel, file, s->etc);
+        ASSERT_STR_EQ(vsig_step(step), "");
+        step = vsig_walk_off_path(anchor, site);
+        ASSERT_STR_EQ(vsig_step(step), "");
+
+        /* nothing above leaked a descriptor */
+        ASSERT_EQ(vsig_open_fds(), before);
+        vsig_close(&anchor);
+        ASSERT_EQ(vsig_open_fds(), before - 1);
+        PASS();
+    } _test_next:;
+    vsig_close(&fd);
+    vsig_close(&anchor);
+    free(s);
+    return failures;
+}
+
+/* Format `out` from `fmt`; false when it did not fit. */
+static bool vsig_fmt(char *out, size_t cap, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, cap, fmt, ap);
+    va_end(ap);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* True when read_exact refuses a fresh descriptor of `rel` and leaves
+ * `buf` (cap bytes) and its length cleared. */
+static bool vsig_read_refused(int anchor, const char *rel, uint8_t *buf,
+                              size_t cap)
+{
+    size_t len = 7u;
+    memset(buf, 0xa5, cap);
+    int fd = vsg_launcher_open(anchor, rel, false);
+    bool refused = fd >= 0 && !vsg_launcher_read(fd, buf, cap, &len);
+    vsig_close(&fd);
+    return refused && len == 0u && vsig_all_zero(buf, cap);
+}
+
+static int vsig_test_launcher_pins(struct vsg_world *w)
+{
+    int failures = 0;
+    struct vsg_state *s = vsig_state(w);
+    char rel[PATH_MAX];
+    uint8_t *buf = malloc(65536u);
+    int anchor = -1, fd = -1;
+    TEST("verify signer: the launcher's pin compare refuses one flipped "
+         "bit, and its readers zero their outputs on refusal") {
+        uint8_t want[32], flip[32];
+        size_t len = 0;
+        ASSERT(s && buf);
+        zcl_sha3_256(w->profile.p, w->profile.n, want);
+        memcpy(flip, want, 32u);
+        flip[31] ^= 0x01u;
+        anchor = open(w->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int before = vsig_open_fds();
+        /* s->etc is w->root/<site>/etc/z23verify */
+        const char *etc = s->etc + strlen(w->root) + 1u;
+        ASSERT(anchor >= 0 && before >= 0);
+        ASSERT(vsig_fmt(rel, sizeof(rel), "%s/%s", etc, ZCL_FRT_PROFILE));
+
+        /* the pinned file passes; the same descriptor, now read to its
+         * end, refuses even the right pin, so the flipped bit gets a
+         * descriptor of its own */
+        fd = vsg_launcher_open(anchor, rel, false);
+        ASSERT(fd >= 0);
+        ASSERT(vsg_launcher_pin(fd, want));
+        ASSERT(!vsg_launcher_pin(fd, want));
+        vsig_close(&fd);
+        fd = vsg_launcher_open(anchor, rel, false);
+        ASSERT(fd >= 0 && !vsg_launcher_pin(fd, flip));
+        vsig_close(&fd);
+        fd = vsg_launcher_open(anchor, rel, false);
+        ASSERT(fd >= 0 && vsg_launcher_pin(fd, want));
+        vsig_close(&fd);
+
+        /* a copy truncated by one byte is not the pin */
+        ASSERT(vsg_file_replace(s->etc, "trunc.args", w->profile.p,
+                                w->profile.n - 1u, 0444u));
+        ASSERT(vsig_fmt(rel, sizeof(rel), "%s/trunc.args", etc));
+        fd = vsg_launcher_open(anchor, rel, false);
+        ASSERT(fd >= 0 && !vsg_launcher_pin(fd, want));
+        vsig_close(&fd);
+
+        /* read_exact: the profile file's bytes */
+        ASSERT(vsig_fmt(rel, sizeof(rel), "%s/%s", etc, ZCL_FRT_PROFILE));
+        memset(buf, 0xa5, 65536u);
+        fd = vsg_launcher_open(anchor, rel, false);
+        ASSERT(fd >= 0);
+        ASSERT(vsg_launcher_read(fd, buf, 65536u, &len));
+        ASSERT(len == w->profile.n &&
+               memcmp(buf, w->profile.p, len) == 0);
+
+        /* invalid arguments: no descriptor, no buffer, no room or no
+         * length: the refusal clears whatever outputs it was given */
+        memset(buf, 0xa5, 4096u);
+        len = 9u;
+        ASSERT(!vsg_launcher_read(-1, buf, 4096u, &len));
+        ASSERT(len == 0u && vsig_all_zero(buf, 4096u));
+        len = 9u;
+        ASSERT(!vsg_launcher_read(fd, buf, 0u, &len));
+        ASSERT(len == 0u);
+        len = 9u;
+        ASSERT(!vsg_launcher_read(fd, NULL, 4096u, &len));
+        ASSERT(len == 0u);
+        memset(buf, 0xa5, 4096u);
+        ASSERT(!vsg_launcher_read(fd, buf, 4096u, NULL));
+        ASSERT(vsig_all_zero(buf, 4096u));
+        vsig_close(&fd);
+
+        /* an empty and an oversized file: a refusal leaves neither stale
+         * bytes nor a length */
+        ASSERT(vsg_file_replace(s->etc, "empty.args", "", 0u, 0444u));
+        ASSERT(vsg_file_replace(s->etc, "big.args", buf, 4096u, 0444u));
+        static const char *const names[] = {"empty.args", "big.args"};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            ASSERT(vsig_fmt(rel, sizeof(rel), "%s/%s", etc, names[i]));
+            ASSERT(vsig_read_refused(anchor, rel, buf, 4096u));
+        }
+
+        /* a directory descriptor is not a file to read or pin */
+        memset(buf, 0xa5, 4096u);
+        len = 7u;
+        fd = vsg_launcher_open(anchor, etc, true);
+        ASSERT(fd >= 0);
+        ASSERT(!vsg_launcher_read(fd, buf, 4096u, &len));
+        ASSERT(len == 0u && vsig_all_zero(buf, 4096u));
+        ASSERT(!vsg_launcher_pin(fd, want));
+        vsig_close(&fd);
+
+        /* the tree checker's line: the matching root, then one bit of it */
+        char hex[65], other[65], line[512];
+        zcl_hex_encode(want, 32u, hex);
+        zcl_hex_encode(flip, 32u, other);
+        ASSERT(vsig_fmt(line, sizeof(line),
+                        "tree_sha3=%s content_sha3=%s namespaces=7\n", hex,
+                        hex));
+        size_t used = strlen(line);
+        ASSERT(vsg_launcher_tree_line(line, used, want));
+        ASSERT(!vsg_launcher_tree_line(line, used, flip));
+        ASSERT(vsig_fmt(line, sizeof(line),
+                        "tree_sha3=%s content_sha3=%s namespaces=7\n", other,
+                        hex));
+        ASSERT(!vsg_launcher_tree_line(line, used, want));
+
+        /* the matching root one byte short of its frame ("tree_sha3=" +
+         * 64 + " content_sha3=" + 64 + " " is 153 bytes): only the short
+         * frame refuses it, and the whole frame admits it */
+        ASSERT(vsig_fmt(line, sizeof(line),
+                        "tree_sha3=%s content_sha3=%s namespaces=7\n", hex,
+                        hex));
+        ASSERT(!vsg_launcher_tree_line(line, 152u, want));
+        ASSERT(vsg_launcher_tree_line(line, 153u, want));
+        ASSERT(!vsg_launcher_tree_line(line + 1, used - 1u, want));
+
+        /* the two roots the pins fix by contract, compared by the launcher
+         * itself: one flipped bit in either refuses by its token */
+        ASSERT_STR_EQ(vsig_step(vsg_launcher_fixed_roots(&w->pins)), "");
+        struct zcl_fixed_result_v2_roots drift = w->pins;
+        drift.profile_args[31] ^= 0x80u;
+        ASSERT_STR_EQ(vsg_launcher_fixed_roots(&drift), ZCL_FR_WHY_PROFILE);
+        drift = w->pins;
+        drift.environment[31] ^= 0x80u;
+        ASSERT_STR_EQ(vsg_launcher_fixed_roots(&drift), ZCL_FR_WHY_ENV);
+
+        /* nothing above leaked a descriptor */
+        ASSERT_EQ(vsig_open_fds(), before);
+        vsig_close(&anchor);
+        ASSERT_EQ(vsig_open_fds(), before - 1);
+        PASS();
+    } _test_next:;
+    vsig_close(&fd);
+    vsig_close(&anchor);
+    free(buf);
     free(s);
     return failures;
 }
@@ -821,6 +1506,9 @@ int test_verify_signer(void)
         vsig_test_rehearsal,      vsig_test_developer_uid,
         vsig_test_receipt_custody,
         vsig_test_artifact_swap,  vsig_test_trust_drift,
+        vsig_test_trust_custody,  vsig_test_trust_tamper,
+        vsig_test_trust_reader,   vsig_test_launcher_walk,
+        vsig_test_launcher_pins,
         vsig_test_key,            vsig_test_box_pin,
         vsig_test_identity,       vsig_test_staging_owner,
         vsig_test_staging_links,  vsig_test_staging_shape,

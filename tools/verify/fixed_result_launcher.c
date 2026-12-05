@@ -34,6 +34,15 @@
 #define SOURCE_IMAGE "/var/lib/z23verify/images/fixed_result/source"
 #define TOOL_IMAGE "/var/lib/z23verify/images/fixed_result/tool"
 #define CHECK_IMAGE "/var/lib/z23verify/images/fixed_result/check"
+#define FILE_LIMIT (128 * 1024 * 1024)
+/* Every trust path is opened without following a symlink and without
+ * waiting on a FIFO or device, then judged through the descriptor. */
+#define DIR_OPEN \
+    (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+#define FILE_OPEN (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+/* Mode bits no trust component carries: setuid, setgid, sticky, and write
+ * permission for group or world. */
+#define UNSAFE_BITS (07000 | 0022)
 
 static const char *const policy_text =
     "z23verify.fixed_result.policy.v1\n"
@@ -62,39 +71,23 @@ static int refuse(const char *reason)
     return 2;
 }
 
-/* Walk every ancestor; a safe leaf under a writable/symlinked directory is
- * not a root pin. This also refuses a fixture under the shared checkout. */
-static bool owned_component(const char *path, uid_t owner, bool directory)
+/* Byte equality in time independent of where the bytes differ, for SHA3-256
+ * digests, image roots and pins. */
+static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t n)
 {
-    struct stat st;
-    if (lstat(path, &st) != 0 || st.st_uid != owner ||
-        (st.st_mode & 0022) != 0) return false;
-    if (directory) return S_ISDIR(st.st_mode);
-    return S_ISREG(st.st_mode) && st.st_nlink == 1;
+    if (!a || !b) return false;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
 }
 
-static bool trusted_path(const char *path, uid_t owner, bool directory)
+/* A regular file's custody: owned by `owner`, one link, no group or world
+ * write, no setuid, setgid or sticky bit, and at most `limit` bytes. */
+static bool safe_file(const struct stat *st, uid_t owner, off_t limit)
 {
-    char part[PATH_MAX];
-    size_t len = strlen(path);
-    if (len < 2 || len >= sizeof(part) || path[0] != '/') return false;
-    memcpy(part, path, len + 1);
-    if (!owned_component("/", owner, true)) return false;
-    for (size_t i = 1; i <= len; i++) {
-        if (part[i] != '/' && part[i] != '\0') continue;
-        char saved = part[i];
-        part[i] = '\0';
-        if (!owned_component(part, owner, saved != '\0' || directory))
-            return false;
-        part[i] = saved;
-    }
-    return true;
-}
-
-static bool safe_root_file(const struct stat *st, off_t limit)
-{
-    return S_ISREG(st->st_mode) && st->st_uid == 0 && st->st_nlink == 1 &&
-           (st->st_mode & 0022) == 0 &&
+    return S_ISREG(st->st_mode) && st->st_uid == owner && st->st_nlink == 1 &&
+           (st->st_mode & UNSAFE_BITS) == 0 &&
            st->st_size >= 0 && st->st_size <= limit;
 }
 
@@ -106,6 +99,74 @@ static bool stable_file(const struct stat *a, const struct stat *b)
            a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
            a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+/* One opened component, judged through the descriptor itself: owned by
+ * `owner`, no group or world write and no setuid, setgid or sticky bit;
+ * a directory or a single-link regular file. */
+static bool owned_component(int fd, uid_t owner, bool directory)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_uid != owner ||
+        (st.st_mode & UNSAFE_BITS) != 0)
+        return false;
+    return directory ? S_ISDIR(st.st_mode)
+                     : safe_file(&st, owner, FILE_LIMIT);
+}
+
+/* A component that is neither empty nor "." or "..": the walk never names
+ * its own directory or leaves it. */
+static bool plain_name(const char *name)
+{
+    if (name[0] == '\0') return false;
+    if (name[0] != '.') return true;
+    return name[1] != '\0' && !(name[1] == '.' && name[2] == '\0');
+}
+
+/* Walk `rel` (below "/", no leading slash) from the directory `start`, one
+ * openat per component. A symlink, a FIFO or device, a foreign owner, a
+ * second link, the wrong kind or a "." or ".." component refuses; no
+ * lstat-to-open gap remains, and this also refuses a fixture under the
+ * shared checkout. The leaf's descriptor, or -1. */
+static int open_below(int start, const char *rel, uid_t owner, bool directory)
+{
+    char part[PATH_MAX];
+    size_t len = rel ? strlen(rel) : 0u;
+    if (start < 0 || len == 0 || len >= sizeof(part) || rel[0] == '/')
+        return -1;
+    memcpy(part, rel, len + 1u);
+    int fd = dup(start);
+    for (char *name = part, *next; fd >= 0 && name; name = next) {
+        next = strchr(name, '/');
+        if (next) *next++ = '\0';
+        bool file = next == NULL && !directory;
+        int flags = file ? FILE_OPEN : DIR_OPEN;
+        int child = plain_name(name) ? openat(fd, name, flags) : -1;
+        (void)close(fd);
+        fd = child;
+        if (fd >= 0 && !owned_component(fd, owner, !file)) {
+            (void)close(fd);
+            fd = -1;
+        }
+    }
+    return fd;
+}
+
+/* `path`, absolute: every component from "/" down is owned by `owner` and
+ * not group- or world-writable; the leaf is a directory or a single-link
+ * regular file. The leaf's descriptor, or -1. */
+static int open_trusted(const char *path, uid_t owner, bool directory)
+{
+    if (!path || path[0] != '/' || path[1] == '\0') return -1;
+    int anchor = open("/", DIR_OPEN);
+    if (anchor < 0) return -1;
+    int fd = owned_component(anchor, owner, true)
+                 ? open_below(anchor, path + 1, owner, directory) : -1;
+    if (close(anchor) != 0 && fd >= 0) {
+        (void)close(fd);
+        fd = -1;
+    }
+    return fd;
 }
 
 static bool hash_stream(int fd, off_t limit, struct sha3_256_ctx *h)
@@ -123,29 +184,50 @@ static bool hash_stream(int fd, off_t limit, struct sha3_256_ctx *h)
     }
 }
 
-static bool hash_fd(int fd, char out[65])
+/* SHA3-256 of the whole file at `fd` into `digest`, which a refusal leaves
+ * zeroed: the same single-link inode, size and timestamps before and after
+ * the read. */
+static bool hash_fd(int fd, uid_t owner, off_t limit, uint8_t digest[32])
 {
+    if (!digest) return false;
+    memset(digest, 0, 32u);
     struct stat before, after;
-    if (fstat(fd, &before) != 0 ||
-        !safe_root_file(&before, 128 * 1024 * 1024)) return false;
+    if (fstat(fd, &before) != 0 || !safe_file(&before, owner, limit))
+        return false;
     struct sha3_256_ctx h;
     sha3_256_init(&h);
     bool ok = hash_stream(fd, before.st_size, &h);
     bool after_ok = fstat(fd, &after) == 0;
     if (!ok || !after_ok || !stable_file(&before, &after)) return false;
-    uint8_t digest[32];
     sha3_256_finalize(&h, digest);
-    zcl_hex_encode(digest, sizeof(digest), out);
     return true;
 }
 
-static bool hash_file(const char *path, char out[65])
+/* The file at `fd` hashes to `expected`. */
+static bool pin_fd(int fd, uid_t owner, const uint8_t expected[32])
 {
-    if (!trusted_path(path, 0, false)) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    uint8_t actual[32];
+    if (!expected) return false;
+    return hash_fd(fd, owner, FILE_LIMIT, actual) &&
+           bytes_equal(actual, expected, 32u);
+}
+
+static bool pin_file(const char *path, const uint8_t expected[32])
+{
+    int fd = open_trusted(path, 0, false);
     if (fd < 0) return false;
-    bool ok = hash_fd(fd, out);
+    bool ok = pin_fd(fd, 0, expected);
     return close(fd) == 0 && ok;
+}
+
+static bool pin_self(const uint8_t expected[32])
+{
+    if (os_proc_self_exe_identity() != OS_PROC_IMAGE_IDENTITY_RUNNING_IMAGE)
+        return false;
+    FILE *image = os_proc_open_self_exe();
+    if (!image) return false;
+    bool ok = pin_fd(fileno(image), 0, expected);
+    return fclose(image) == 0 && ok;
 }
 
 static bool read_fixed_bytes(int fd, char *out, size_t length)
@@ -160,43 +242,48 @@ static bool read_fixed_bytes(int fd, char *out, size_t length)
     return true;
 }
 
-static bool read_exact_root_file(const char *path, uint8_t *out, size_t cap,
-                                 size_t *length)
+/* A refused read leaves the caller nothing: `*length` 0 and `out` zeroed,
+ * whatever pointers were given. */
+static void clear_out(uint8_t *out, size_t cap, size_t *length)
 {
-    if (!trusted_path(path, 0, false)) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
+    if (length) *length = 0;
+    if (out && cap) memset(out, 0, cap);
+}
+
+/* The whole file at `fd`, at most cap - 1 bytes, into `out`. Every refusal,
+ * an invalid argument or a file that shrank or grew while it was read,
+ * leaves `out` all zero and `*length` 0. */
+static bool read_exact_fd(int fd, uid_t owner, uint8_t *out, size_t cap,
+                          size_t *length)
+{
+    clear_out(out, cap, length);
+    if (!out || !length || cap == 0) return false;
     struct stat before, after;
     bool ok = fstat(fd, &before) == 0 &&
-              safe_root_file(&before, (off_t)cap - 1) && before.st_size > 0;
+              safe_file(&before, owner, (off_t)cap - 1) && before.st_size > 0;
     if (ok) ok = read_fixed_bytes(fd, (char *)out, (size_t)before.st_size);
     bool after_ok = fstat(fd, &after) == 0;
-    int close_result = close(fd);
-    if (!ok || !after_ok || close_result != 0 ||
-        !stable_file(&before, &after) || !safe_root_file(&after, (off_t)cap - 1))
+    if (!ok || !after_ok || !stable_file(&before, &after) ||
+        !safe_file(&after, owner, (off_t)cap - 1)) {
+        clear_out(out, cap, length);
         return false;
+    }
     *length = (size_t)before.st_size;
     return true;
 }
 
-static bool pin_file(const char *path, const uint8_t expected[32])
+static bool read_exact_root_file(const char *path, uint8_t *out, size_t cap,
+                                 size_t *length)
 {
-    char actual[65], want[65];
-    zcl_hex_encode(expected, 32u, want);
-    return hash_file(path, actual) && strcmp(actual, want) == 0;
-}
-
-static bool pin_self(const uint8_t expected[32])
-{
-    if (os_proc_self_exe_identity() != OS_PROC_IMAGE_IDENTITY_RUNNING_IMAGE)
+    int fd = open_trusted(path, 0, false);
+    if (fd < 0) {
+        clear_out(out, cap, length);
         return false;
-    FILE *image = os_proc_open_self_exe();
-    if (!image) return false;
-    char actual[65], want[65];
-    bool ok = hash_fd(fileno(image), actual);
-    if (fclose(image) != 0) return false;
-    zcl_hex_encode(expected, 32u, want);
-    return ok && strcmp(actual, want) == 0;
+    }
+    bool ok = read_exact_fd(fd, 0, out, cap, length);
+    if (close(fd) != 0) ok = false;
+    if (!ok) clear_out(out, cap, length);
+    return ok;
 }
 
 static void exec_tree_child(int write_fd, const char *path)
@@ -240,7 +327,7 @@ static bool wait_tree(pid_t pid, bool captured)
  * it is the source content root v2 over the fixed chain, measured below by
  * the same reader and definition the proof receiver uses. */
 static bool tree_line_matches(const char *output, size_t used,
-                              const uint8_t tree[32])
+                               const uint8_t tree[32])
 {
     static const char t[] = "tree_sha3=", c[] = " content_sha3=";
     const size_t t_len = sizeof(t) - 1u, c_len = sizeof(c) - 1u;
@@ -251,12 +338,15 @@ static bool tree_line_matches(const char *output, size_t used,
         output[t_len + 64u + c_len + 64u] != ' ')
         return false;
     zcl_hex_encode(tree, 32u, want);
-    return memcmp(output + t_len, want, 64u) == 0;
+    return bytes_equal((const uint8_t *)output + t_len,
+                       (const uint8_t *)want, 64u);
 }
 
 static bool tree_root_matches(const char *path, const uint8_t tree[32])
 {
-    if (!trusted_path(path, 0, true)) return false;
+    int dir = open_trusted(path, 0, true);
+    if (dir < 0) return false;
+    (void)close(dir);
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) != 0) return false;
     pid_t pid = fork();
@@ -272,36 +362,87 @@ static bool tree_root_matches(const char *path, const uint8_t tree[32])
     return tree_line_matches(output, used, tree);
 }
 
-/* The source content root v2 of the fixed chain beneath `dir`. */
-static const char *source_content_of(const char *dir, uint8_t out[32])
+/* The source content root v2 of the fixed chain beneath the directory at
+ * `fd`; a refusal leaves `out` zeroed. */
+static const char *source_root_fd(int fd, uint8_t out[32])
 {
-    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return "source_content_unreadable";
+    memset(out, 0, 32u);
     const char *why = zcl_fr_source_chain_root(fd, out);
-    close(fd);
+    if (why) memset(out, 0, 32u);
     return why;
 }
 
+static const char *source_content_of(const char *dir, uint8_t out[32])
+{
+    memset(out, 0, 32u);
+    int fd = open(dir, DIR_OPEN);
+    if (fd < 0) return "source_content_unreadable";
+    const char *why = source_root_fd(fd, out);
+    if (close(fd) != 0 && !why) why = "source_content_unreadable";
+    if (why) memset(out, 0, 32u);
+    return why;
+}
+
+/* The source image directory's content root equals its pin, read through
+ * the verified descriptor of that directory. */
+static bool source_content_matches(const char *dir,
+                                   const uint8_t expected[32])
+{
+    uint8_t content[32];
+    int fd = open_trusted(dir, 0, true);
+    if (fd < 0) return false;
+    bool ok = source_root_fd(fd, content) == NULL;
+    if (close(fd) != 0) ok = false;
+    return ok && bytes_equal(content, expected, 32u);
+}
+
+/* The two roots pins v2 fixes by contract, the fast profile's digest and
+ * the fixed environment root, compared here with the launcher's own
+ * constant-time check: its decision does not rest on how the codec
+ * compared them. NULL, or the contract's token. */
+static const char *fixed_roots_match(
+    const struct zcl_fixed_result_v2_roots *pins)
+{
+    uint8_t fast[32], env[32];
+    if (!zcl_hex_decode_lower(ZCL_FR_PROFILE_SHA3, fast, 32u))
+        return ZCL_FR_WHY_PROFILE;
+    zcl_fr_env_fixed_root(env);
+    if (!bytes_equal(pins->profile_args, fast, 32u))
+        return ZCL_FR_WHY_PROFILE;
+    return bytes_equal(pins->environment, env, 32u) ? NULL : ZCL_FR_WHY_ENV;
+}
+
 /* Pins v2 (fixed_result_contract.h): a v1 text pins file, a strict
- * profile digest or any framing fault refuses by its contract token. */
+ * profile digest or any framing fault refuses by its contract token, and
+ * a refusal leaves `*pins` zeroed. */
 static const char *check_policy_and_pins(struct zcl_fixed_result_v2_roots *pins)
 {
     uint8_t pins_bytes[2048], policy_bytes[2048];
     size_t pins_length = 0, policy_length = 0;
     const char *why = NULL;
+    memset(pins, 0, sizeof(*pins));
     if (!read_exact_root_file(PINS, pins_bytes, sizeof(pins_bytes),
                               &pins_length)) return "pins_unsafe";
     if (!zcl_fr_pins_parse(pins_bytes, pins_length, pins, &why)) return why;
+    why = fixed_roots_match(pins);
+    if (why) {
+        memset(pins, 0, sizeof(*pins));
+        return why;
+    }
     if (!read_exact_root_file(POLICY, policy_bytes, sizeof(policy_bytes),
                               &policy_length) ||
         policy_length != strlen(policy_text) ||
         memcmp(policy_bytes, policy_text, policy_length) != 0 ||
-        !pin_file(POLICY, pins->policy)) return "policy_mismatch";
+        !pin_file(POLICY, pins->policy)) {
+        memset(pins, 0, sizeof(*pins));
+        return "policy_mismatch";
+    }
     return NULL;
 }
 
-/* zcl_fr_pins_parse already refused any environment root but the fixed
- * v2 environment and any profile digest but the fast profile. */
+/* zcl_fr_pins_parse refused any environment root but the fixed v2
+ * environment and any profile digest but the fast profile, and the
+ * launcher compared both again itself (fixed_roots_match). */
 static const char *check_files(const struct zcl_fixed_result_v2_roots *pins)
 {
     if (!pin_file(ARGS, pins->profile_args)) return "fast_args_mismatch";
@@ -315,11 +456,9 @@ static const char *check_files(const struct zcl_fixed_result_v2_roots *pins)
 
 static const char *check_images(const struct zcl_fixed_result_v2_roots *pins)
 {
-    uint8_t content[32];
     if (!tree_root_matches(SOURCE_IMAGE, pins->source_image))
         return "source_image_mismatch";
-    if (source_content_of(SOURCE_IMAGE, content) != NULL ||
-        memcmp(content, pins->source_content, 32u) != 0)
+    if (!source_content_matches(SOURCE_IMAGE, pins->source_content))
         return "source_content_mismatch";
     if (!tree_root_matches(TOOL_IMAGE, pins->tool_image))
         return "tool_image_mismatch";
@@ -375,6 +514,7 @@ int main(int argc, char **argv)
         return refuse("request_shape_unsupported");
     if (getuid() != 0 || geteuid() != 0) return refuse("root_required");
     struct zcl_fixed_result_v2_roots pins;
+    memset(&pins, 0, sizeof(pins));
     const char *reason = check_policy_and_pins(&pins);
     if (reason == NULL) reason = check_files(&pins);
     if (reason == NULL) reason = check_images(&pins);

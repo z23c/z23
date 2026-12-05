@@ -25,21 +25,54 @@
 #define FRT_PROFILE_MAX 65536u
 #define FRT_POLICY_HEAD "z23verify.store.v1\nsigner_uid="
 #define FRT_POLICY_TAIL "\npublisher_uid=0\n"
+/* Nothing below a trust root is opened through a symlink, and no open
+ * waits on a FIFO or device. */
+#define FRT_DIR_FLAGS \
+    (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+#define FRT_FILE_FLAGS (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+/* Mode bits no trust file or directory carries: setuid, setgid, sticky,
+ * and write permission for group or world; a private directory has no
+ * group or world bits at all. */
+#define FRT_UNSAFE_BITS (07000u | 0022u)
+#define FRT_PRIVATE_BITS (07000u | 0077u)
 
 static void frt_why(const char **why, const char *token)
 {
     if (why) *why = token;
 }
 
+/* Byte equality in time independent of where the bytes differ, for the
+ * profile digest and the public keys. */
+static bool frt_bytes_equal(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    return diff == 0;
+}
+
+/* A file name that neither leaves its directory, nor names the directory
+ * again, nor holds a path of its own. */
+static bool frt_plain_name(const char *name)
+{
+    if (!name || name[0] == '\0' || strchr(name, '/') != NULL) return false;
+    return !(name[0] == '.' &&
+             (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')));
+}
+
+/* A directory below a trust root: owned by `owner` or root, never group-
+ * or world-writable and never setuid, setgid or sticky; with `private_dir`
+ * it has no group or world bits at all. */
 static bool frt_dir_ok(const struct stat *st, uint32_t owner, bool private_dir)
 {
+    uint32_t perm = (uint32_t)st->st_mode & 07777u;
     return S_ISDIR(st->st_mode) && (st->st_uid == owner || st->st_uid == 0) &&
-           (st->st_mode & (private_dir ? 0077u : 0022u)) == 0;
+           (perm & (private_dir ? FRT_PRIVATE_BITS : FRT_UNSAFE_BITS)) == 0;
 }
 
 int zcl_frt_open_root(const char **why)
 {
-    int fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open("/", FRT_DIR_FLAGS);
     struct stat st;
     if (fd >= 0 && fstat(fd, &st) == 0 && frt_dir_ok(&st, 0u, false))
         return fd;
@@ -51,8 +84,11 @@ int zcl_frt_open_root(const char **why)
 int zcl_frt_open_dir(int parent, const char *name, uint32_t owner,
                      bool private_dir, const char **why)
 {
-    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                      O_CLOEXEC);
+    if (!frt_plain_name(name)) {
+        frt_why(why, ZCL_FRT_WHY_ARGUMENTS);
+        return -1;
+    }
+    int fd = openat(parent, name, FRT_DIR_FLAGS);
     struct stat st;
     if (fd < 0) {
         frt_why(why, errno == ENOENT ? ZCL_FRT_WHY_FILE_MISSING
@@ -85,11 +121,12 @@ int zcl_frt_open_path(int start, const char *path, uint32_t owner,
         next = strchr(name, '/');
         if (next) *next++ = '\0';
         struct stat st;
-        int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                         O_CLOEXEC);
+        int child = frt_plain_name(name) ? openat(fd, name, FRT_DIR_FLAGS)
+                                         : -1;
         (void)close(fd);
         fd = child;
-        if (fd >= 0 && (fstat(fd, &st) != 0 || !frt_dir_ok(&st, owner, false))) {
+        if (fd >= 0 &&
+            (fstat(fd, &st) != 0 || !frt_dir_ok(&st, owner, false))) {
             (void)close(fd);
             fd = -1;
         }
@@ -114,7 +151,7 @@ static const char *frt_custody_check(const struct stat *st,
 {
     uint32_t perm = (uint32_t)st->st_mode & 07777u;
     if (!S_ISREG(st->st_mode) || st->st_uid != c->owner ||
-        st->st_nlink != 1 || (perm & 0022u) != 0 ||
+        st->st_nlink != 1 || (perm & FRT_UNSAFE_BITS) != 0 ||
         (c->mode != 0 && perm != c->mode))
         return ZCL_FRT_WHY_FILE_UNSAFE;
     if (st->st_size < 0 || (uint64_t)st->st_size > c->max)
@@ -157,12 +194,12 @@ static const char *frt_read_checked(int fd,
 bool zcl_frt_read_fd(int fd, const struct zcl_frt_custody *custody,
                      uint8_t **out, size_t *len, const char **why)
 {
+    if (out) *out = NULL;
+    if (len) *len = 0;
     if (!out || !len || !custody || fd < 0) {
         frt_why(why, ZCL_FRT_WHY_ARGUMENTS);
         return false;
     }
-    *out = NULL;
-    *len = 0;
     uint8_t *buf = NULL;
     size_t size = 0;
     const char *reason = frt_read_checked(fd, custody, &buf, &size);
@@ -180,20 +217,33 @@ bool zcl_frt_read_file(int dir, const char *name,
                        const struct zcl_frt_custody *custody,
                        uint8_t **out, size_t *len, const char **why)
 {
-    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    if (!out || !len || !custody || dir < 0 || !frt_plain_name(name)) {
+        frt_why(why, ZCL_FRT_WHY_ARGUMENTS);
+        return false;
+    }
+    int fd = openat(dir, name, FRT_FILE_FLAGS);
     if (fd < 0) {
         frt_why(why, errno == ENOENT ? ZCL_FRT_WHY_FILE_MISSING
                                      : ZCL_FRT_WHY_FILE_UNSAFE);
         return false;
     }
     bool ok = zcl_frt_read_fd(fd, custody, out, len, why);
-    (void)close(fd);
+    if (close(fd) != 0 && ok) {
+        free(*out);
+        *out = NULL;
+        *len = 0;
+        frt_why(why, ZCL_FRT_WHY_FILE_UNSAFE);
+        return false;
+    }
     return ok;
 }
 
 bool zcl_frt_box_parse(const uint8_t *bytes, size_t len,
                        struct zcl_verify_attest_box_key *out)
 {
+    if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (len == 5u && memcmp(bytes, "none\n", 5u) == 0) {
         out->known = true;
@@ -241,7 +291,7 @@ static const char *frt_profile_check(const struct zcl_frt_trust *t)
 {
     uint8_t hash[32];
     zcl_sha3_256(t->profile, t->profile_len, hash);
-    return memcmp(hash, t->pins.profile_args, 32u) == 0
+    return frt_bytes_equal(hash, t->pins.profile_args, 32u)
                ? NULL : ZCL_FRT_WHY_PROFILE_MISMATCH;
 }
 
@@ -283,7 +333,7 @@ static const char *frt_load_keys(int dir, uint32_t owner,
         why = ZCL_FRT_WHY_PUBKEY_MALFORMED;
     free(bytes);
     if (!why && t->box.present &&
-        memcmp(t->box.pubkey, t->verifier_pubkey, 32u) == 0)
+        frt_bytes_equal(t->box.pubkey, t->verifier_pubkey, 32u))
         why = ZCL_FRT_WHY_VERIFIER_IS_BOX;
     return why;
 }
@@ -306,6 +356,50 @@ static bool frt_finish(struct zcl_frt_trust *t, const char *reason,
     return reason == NULL;
 }
 
+/* The pins file read here first, under its own custody: one single-link
+ * regular file in exactly mode 0444, so no setuid, setgid or sticky bit
+ * rides on the trust root's pins whatever the store reader would accept. */
+static const char *frt_pins_hold(int dir, uint32_t owner,
+                                 struct zcl_fixed_result_v2_roots *held)
+{
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    const char *why = frt_read_small(dir, ZCL_FRT_PINS, owner, 0444u,
+                                     &bytes, &len);
+    if (!why && !zcl_fr_pins_parse(bytes, len, held, &why))
+        why = why ? why : ZCL_FRT_WHY_FILE_UNSAFE;
+    free(bytes);
+    return why;
+}
+
+/* The store reader's pins are the held file's: twelve roots compared in
+ * constant time. */
+static bool frt_pins_same(const struct zcl_fixed_result_v2_roots *held,
+                          const struct zcl_fixed_result_v2_roots *pins)
+{
+    return frt_bytes_equal((const uint8_t *)held, (const uint8_t *)pins,
+                           sizeof(*held));
+}
+
+/* Everything below the production trust directory: the policy, the pins
+ * and the profile with both keys. */
+static const char *frt_load_etc(int dir, struct zcl_frt_trust *out)
+{
+    struct zcl_fixed_result_v2_roots held;
+    uint8_t *policy = NULL;
+    size_t policy_len = 0;
+    const char *reason = frt_read_small(dir, ZCL_FRT_POLICY, 0u, 0444u,
+                                        &policy, &policy_len);
+    if (!reason) reason = frt_policy_parse(policy, policy_len, out);
+    free(policy);
+    if (!reason) reason = frt_pins_hold(dir, 0u, &held);
+    if (!reason && !zcl_verify_store_pins_load(&out->pins, &reason) && !reason)
+        reason = ZCL_FRT_WHY_FILE_UNSAFE;
+    if (!reason && !frt_pins_same(&held, &out->pins))
+        reason = ZCL_FRT_WHY_FILE_CHANGED;
+    return reason ? reason : frt_load_dir(dir, 0u, out);
+}
+
 bool zcl_frt_load_production(struct zcl_frt_trust *out, const char **why)
 {
     if (!out) return frt_finish(NULL, ZCL_FRT_WHY_ARGUMENTS, why);
@@ -314,18 +408,7 @@ bool zcl_frt_load_production(struct zcl_frt_trust *out, const char **why)
     int root = zcl_frt_open_root(&reason);
     int dir = root >= 0 ? zcl_frt_open_path(root, ZCL_FRT_ETC_DIR, 0u,
                                             &reason) : -1;
-    uint8_t *policy = NULL;
-    size_t policy_len = 0;
-    if (dir >= 0)
-        reason = frt_read_small(dir, ZCL_FRT_POLICY, 0u, 0444u, &policy,
-                                &policy_len);
-    if (dir >= 0 && !reason)
-        reason = frt_policy_parse(policy, policy_len, out);
-    free(policy);
-    if (dir >= 0 && !reason &&
-        !zcl_verify_store_pins_load(&out->pins, &reason) && !reason)
-        reason = ZCL_FRT_WHY_FILE_UNSAFE;
-    if (dir >= 0 && !reason) reason = frt_load_dir(dir, 0u, out);
+    if (dir >= 0) reason = frt_load_etc(dir, out);
     if (dir >= 0) (void)close(dir);
     if (root >= 0) (void)close(root);
     return frt_finish(out, reason, why);
@@ -339,33 +422,41 @@ void zcl_frt_release(struct zcl_frt_trust *trust)
 }
 
 #ifdef ZCL_TESTING
+/* A fixture the loader can act on: a trust directory by absolute path. */
+static bool frt_fixture_valid(const struct zcl_frt_fixture *f)
+{
+    return f && f->etc_dir && f->etc_dir[0] == '/';
+}
+
 bool zcl_frt_load_fixture(const struct zcl_frt_fixture *fixture,
                           struct zcl_frt_trust *out, const char **why)
 {
     /* Zero first: the refusal path releases `out`, which must not free the
      * caller's uninitialised profile pointer. */
     if (out) memset(out, 0, sizeof(*out));
-    if (!out || !fixture || !fixture->etc_dir || fixture->etc_dir[0] != '/')
+    if (!out || !frt_fixture_valid(fixture))
         return frt_finish(out, ZCL_FRT_WHY_ARGUMENTS, why);
     out->signer_uid = fixture->signer_uid;
     out->publisher_uid = fixture->publisher_uid;
     out->launcher_uid = fixture->launcher_uid;
     const char *reason = NULL;
-    int dir = open(fixture->etc_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                         O_CLOEXEC);
+    struct zcl_fixed_result_v2_roots held;
+    int dir = open(fixture->etc_dir, FRT_DIR_FLAGS);
     struct stat st;
     if (dir < 0 || fstat(dir, &st) != 0 ||
         !frt_dir_ok(&st, fixture->owner, false))
         reason = ZCL_FRT_WHY_PATH_UNSAFE;
+    if (!reason) reason = frt_pins_hold(dir, fixture->owner, &held);
     if (!reason)
         reason = zcl_verify_store_pins_load_fixture(
             fixture->etc_dir, fixture->owner, fixture->owner, &out->pins);
+    if (!reason && !frt_pins_same(&held, &out->pins))
+        reason = ZCL_FRT_WHY_FILE_CHANGED;
     if (!reason) reason = frt_load_dir(dir, fixture->owner, out);
     if (dir >= 0) (void)close(dir);
     return frt_finish(out, reason, why);
 }
 #endif
-
 #else
 /* The verifier scope is one Linux x86-64 translation unit. */
 typedef int zcl_fixed_result_trust_linux_only;
