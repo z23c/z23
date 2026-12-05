@@ -22,6 +22,7 @@ struct arguments {
     uint8_t build[32], policy[32];
     uint64_t nonce;
     bool force_cold;
+    bool json;
 };
 
 static bool parse_options(int argc, char **argv, struct arguments *args)
@@ -34,6 +35,11 @@ static bool parse_options(int argc, char **argv, struct arguments *args)
         if (!strcmp(argv[i], "--force-cold")) {
             if (args->force_cold) return false;
             args->force_cold = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--json")) {
+            if (args->json) return false;
+            args->json = true;
             continue;
         }
         size_t opt = 0;
@@ -100,7 +106,7 @@ int zcl_sub_vmmr_cli_run(int argc, char **argv)
     if (!parse_options(argc, argv, &args) || !validate(&args)) {
         fputs("usage: sub_vmmr_run --store <dir> --root <dir> --sub <name> "
               "--bin <rel_path> --manifest <rel_path> --build-id <64-hex> "
-              "--policy-id <64-hex> [--nonce <u64>] [--force-cold]\n", stderr);
+              "--policy-id <64-hex> [--nonce <u64>] [--force-cold] [--json]\n", stderr);
         return 2;
     }
 
@@ -118,10 +124,21 @@ int zcl_sub_vmmr_cli_run(int argc, char **argv)
     };
     char closure[65];
     zcl_hex_encode(result.closure_root, sizeof(result.closure_root), closure);
-    if (printf("SUBSYSTEM VMMR VERDICT sub=%s outcome=%s child_exit=%d "
-               "elapsed_us=%" PRIu64 " inputs_hashed=%zu closure=%s\n",
-               args.value[SUB], outcomes[result.outcome], result.child_exit_code,
-               result.elapsed_us, result.inputs_hashed, closure) < 0 || fflush(stdout) == EOF)
+    /* --sub is validated to [A-Za-z0-9_-] ASCII and every other field is a
+     * fixed identifier, hex or integer, so no JSON string needs escaping. */
+    int written;
+    if (args.json)
+        written = printf("{\"schema\":\"zcl.sub_vmmr_verdict.v1\",\"sub\":\"%s\","
+                         "\"outcome\":\"%s\",\"child_exit\":%d,\"elapsed_us\":%" PRIu64 ","
+                         "\"inputs_hashed\":%zu,\"closure\":\"%s\"}\n",
+                         args.value[SUB], outcomes[result.outcome], result.child_exit_code,
+                         result.elapsed_us, result.inputs_hashed, closure);
+    else
+        written = printf("SUBSYSTEM VMMR VERDICT sub=%s outcome=%s child_exit=%d "
+                         "elapsed_us=%" PRIu64 " inputs_hashed=%zu closure=%s\n",
+                         args.value[SUB], outcomes[result.outcome], result.child_exit_code,
+                         result.elapsed_us, result.inputs_hashed, closure);
+    if (written < 0 || fflush(stdout) == EOF)
         return 2;
     if (result.outcome == SUB_REFUSED_INVALID) return 2;
     return result.outcome == SUB_RAN_FAILED;

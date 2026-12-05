@@ -5,6 +5,7 @@
 #include "test/test_core.h"
 #include "dev_proof_rootless_vmmr_skip.h"
 #include "base/hex.h"
+#include "json/json.h"
 #include <stdlib.h>
 
 #if !defined(_WIN32)
@@ -406,7 +407,20 @@ _test_next:;
 /* Exercise the standalone entry point with real argv and captured stdout. */
 int zcl_sub_vmmr_cli_run(int argc, char **argv);
 
-static bool subsystem_cli_call(char *argv[], int argc, int expected, char line[256])
+/* The forked CLI child must have been reaped and exited with `expected`. */
+static bool subsystem_child_exited(pid_t child, pid_t waited, int status, int expected)
+{
+    return child > 0 && waited == child && WIFEXITED(status) &&
+           WEXITSTATUS(status) == expected;
+}
+
+/* Capture one CLI invocation's stdout. True only when the child exits with
+ * `expected` and the whole capture is one NUL-free byte range; `*captured`
+ * reports its exact length, so callers must assert got == 0 for empty stdout
+ * and got == strlen(line) when parsing a verdict, keeping an embedded NUL
+ * from posing as empty or shortened output. */
+static bool subsystem_cli_call(char *argv[], int argc, int expected, char line[256],
+                               size_t *captured)
 {
     FILE *output = tmpfile();
     if (!output) return false;
@@ -416,23 +430,25 @@ static bool subsystem_cli_call(char *argv[], int argc, int expected, char line[2
         if (dup2(fileno(output), STDOUT_FILENO) < 0) _exit(127);
         _exit(zcl_sub_vmmr_cli_run(argc, argv));
     }
-    int status;
+    int status = 0;
     pid_t waited;
     do {
         waited = child < 0 ? -1 : waitpid(child, &status, 0);
     } while (child >= 0 && waited < 0 && errno == EINTR);
     rewind(output);
-    size_t len = fread(line, 1, 255, output);
-    line[len] = 0;
-    bool ok = !ferror(output) && feof(output) && child > 0 && waited == child &&
-              WIFEXITED(status) && WEXITSTATUS(status) == expected;
+    size_t got = fread(line, 1, 255, output);
+    line[got] = 0;
+    bool ok = !ferror(output) && feof(output) && !memchr(line, '\0', got) &&
+              subsystem_child_exited(child, waited, status, expected);
+    if (captured) *captured = got;
     return fclose(output) == 0 && ok;
 }
 
-static bool subsystem_cli_verdict(const char *line, const char *outcome, int exit_code,
-                                  const char *closure)
+static bool subsystem_cli_verdict(const char *line, size_t got, const char *outcome,
+                                  int exit_code, const char *closure)
 {
     char expected[112];
+    if (got != strlen(line)) return false;
     snprintf(expected, sizeof(expected), "SUBSYSTEM VMMR VERDICT sub=fixture outcome=%s child_exit=%d elapsed_us=",
              outcome, exit_code);
     if (strncmp(line, expected, strlen(expected))) return false;
@@ -442,10 +458,166 @@ static bool subsystem_cli_verdict(const char *line, const char *outcome, int exi
     return digits && !strcmp(elapsed + digits, expected);
 }
 
+/* The --json line must parse as exactly one zcl.sub_vmmr_verdict.v1 object
+ * with typed fields and the observed values. */
+static bool json_field_str(const struct json_value *doc, const char *key, const char *want)
+{
+    const struct json_value *field = json_get(doc, key);
+    return field && field->type == JSON_STR && !strcmp(field->val.s, want);
+}
+
+static bool json_field_int(const struct json_value *doc, const char *key, int64_t want)
+{
+    const struct json_value *field = json_get(doc, key);
+    return field && field->type == JSON_INT && field->val.i == want;
+}
+
+static bool json_field_int_min(const struct json_value *doc, const char *key, int64_t floor)
+{
+    const struct json_value *field = json_get(doc, key);
+    return field && field->type == JSON_INT && field->val.i >= floor;
+}
+
+static bool subsystem_cli_json_verdict(const char *line, size_t got, const char *outcome,
+                                       int child_exit, const char *closure)
+{
+    struct json_value doc = {0};
+    size_t len = strlen(line);
+    bool one_line = len > 1 && line[len - 1] == '\n' && !memchr(line, '\n', len - 1);
+    bool ok = got == len && one_line && json_read(&doc, line, len) && doc.type == JSON_OBJ &&
+        doc.num_children == 7 &&
+        json_field_str(&doc, "schema", "zcl.sub_vmmr_verdict.v1") &&
+        json_field_str(&doc, "sub", "fixture") &&
+        json_field_str(&doc, "outcome", outcome) &&
+        json_field_str(&doc, "closure", closure) &&
+        json_field_int(&doc, "child_exit", child_exit) &&
+        json_field_int(&doc, "inputs_hashed", 3) &&
+        json_field_int_min(&doc, "elapsed_us", 0);
+    json_free(&doc);
+    return ok;
+}
+
+static int subsystem_cli_json(const char *root, const char *build_hex, const char *policy_hex,
+                              const char *closure_hex, const char *nonce)
+{
+    char store[PATH_MAX], line[256];
+    size_t got = 0;
+    unsigned failures = 0;
+    snprintf(store, sizeof(store), "%s/cli-json-store", root);
+    char *argv[] = {"sub-vmmr-run", "--store", store, "--root", (char *)root,
+        "--sub", "fixture", "--bin", "test_sub_fixture",
+        "--manifest", "test_sub_fixture.inputs.txt", "--build-id", (char *)build_hex,
+        "--policy-id", (char *)policy_hex, "--nonce", (char *)nonce, "--json", NULL};
+    const int argc = (int)(sizeof(argv) / sizeof(argv[0])) - 1;
+    TEST("subsystem CLI --json emits one typed verdict object for cold and warm runs") {
+        ASSERT(subsystem_cli_call(argv, argc, 0, line, &got));
+        ASSERT(subsystem_cli_json_verdict(line, got, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc, 0, line, &got));
+        ASSERT(subsystem_cli_json_verdict(line, got, "SUB_SKIPPED_VERIFIED", -1, closure_hex));
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
+/* Every malformed invocation must fail closed: exit 2, nothing on stdout. */
+static int subsystem_cli_fail_closed(const char *root, const char *build_hex,
+                                     const char *policy_hex)
+{
+    char store[PATH_MAX], line[256], hex63[65], non_hex[65];
+    size_t got = 0;
+    unsigned failures = 0;
+    snprintf(store, sizeof(store), "%s/cli-refuse-store", root);
+    snprintf(hex63, sizeof(hex63), "%.63s", build_hex);
+    snprintf(non_hex, sizeof(non_hex), "zz%.62s", build_hex);
+    char *base[] = {"sub-vmmr-run", "--store", store, "--root", (char *)root,
+        "--sub", "fixture", "--bin", "test_sub_fixture",
+        "--manifest", "test_sub_fixture.inputs.txt", "--build-id", (char *)build_hex,
+        "--policy-id", (char *)policy_hex, NULL};
+    const int argc = (int)(sizeof(base) / sizeof(base[0])) - 1;
+    char *argv[24];
+    TEST("subsystem CLI refuses bad invocations with exit 2 and an empty stdout") {
+        memcpy(argv, base, sizeof(base));
+        argv[11] = "--policy-id";            /* drop --build-id and its value */
+        argv[12] = (char *)policy_hex;
+        ASSERT(subsystem_cli_call(argv, argc - 2, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[argc] = "--sub";                /* duplicate --sub */
+        argv[argc + 1] = "fixture";
+        ASSERT(subsystem_cli_call(argv, argc + 2, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[argc] = "--json";               /* duplicate --json */
+        argv[argc + 1] = "--json";
+        ASSERT(subsystem_cli_call(argv, argc + 2, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[argc] = "--force-cold";         /* duplicate --force-cold */
+        argv[argc + 1] = "--force-cold";
+        ASSERT(subsystem_cli_call(argv, argc + 2, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[argc] = "--bogus";              /* unknown flag */
+        ASSERT(subsystem_cli_call(argv, argc + 1, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[12] = hex63;                    /* 63-hex --build-id */
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[12] = non_hex;                  /* non-hex --build-id */
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[14] = hex63;                    /* 63-hex --policy-id */
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[14] = non_hex;                  /* non-hex --policy-id */
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[6] = "fix/ture";                /* --sub containing '/' */
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
+        memcpy(argv, base, sizeof(base));
+        argv[6] = "fix\"ture";               /* --sub containing a quote */
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
+/* A failing child exits 1 in both formats and records no warm-skip receipt:
+ * every follow-up invocation, JSON included, re-runs the child instead of
+ * skipping. */
+static int subsystem_cli_failure(const char *root, const char *build_hex, const char *policy_hex,
+                                 const char *closure_hex, const char *nonce)
+{
+    char store[PATH_MAX], control[PATH_MAX], line[256];
+    size_t got = 0;
+    unsigned failures = 0;
+    snprintf(store, sizeof(store), "%s/cli-fail-store", root);
+    snprintf(control, sizeof(control), "%s/control", root);
+    char *argv[] = {"sub-vmmr-run", "--store", store, "--root", (char *)root,
+        "--sub", "fixture", "--bin", "test_sub_fixture",
+        "--manifest", "test_sub_fixture.inputs.txt", "--build-id", (char *)build_hex,
+        "--policy-id", (char *)policy_hex, "--nonce", (char *)nonce, "--json", NULL};
+    const int argc = (int)(sizeof(argv) / sizeof(argv[0])) - 2;
+    TEST("subsystem CLI reports a failing child as exit 1 in both formats") {
+        ASSERT(subsystem_write(control, "f"));
+        ASSERT(subsystem_cli_call(argv, argc, 1, line, &got));
+        ASSERT(subsystem_cli_verdict(line, got, "SUB_RAN_FAILED", 1, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc, 1, line, &got));
+        ASSERT(subsystem_cli_verdict(line, got, "SUB_RAN_FAILED", 1, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc + 1, 1, line, &got));
+        ASSERT(subsystem_cli_json_verdict(line, got, "SUB_RAN_FAILED", 1, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc + 1, 1, line, &got));
+        ASSERT(subsystem_cli_json_verdict(line, got, "SUB_RAN_FAILED", 1, closure_hex));
+        ASSERT(unlink(control) == 0);
+        PASS();
+    }
+_test_next:;
+    return (int)failures;
+}
+
 static int subsystem_cli(const char *root, const uint8_t build[32], const uint8_t policy[32],
                           const uint8_t closure[32], uint64_t warm, uint64_t audit)
 {
     char store[PATH_MAX], line[256], build_hex[65], policy_hex[65], closure_hex[65], nonce[21];
+    size_t got = 0;
     snprintf(store, sizeof(store), "%s/cli-store", root);
     zcl_hex_encode(build, 32, build_hex);
     zcl_hex_encode(policy, 32, policy_hex);
@@ -458,20 +630,24 @@ static int subsystem_cli(const char *root, const uint8_t build[32], const uint8_
     const int argc = (int)(sizeof(argv) / sizeof(argv[0])) - 2;
     unsigned failures = 0;
     TEST("subsystem CLI emits exactly one verdict for cold, warm, audit and forced runs") {
-        ASSERT(subsystem_cli_call(argv, argc, 0, line));
-        ASSERT(subsystem_cli_verdict(line, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
-        ASSERT(subsystem_cli_call(argv, argc, 0, line));
-        ASSERT(subsystem_cli_verdict(line, "SUB_SKIPPED_VERIFIED", -1, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc, 0, line, &got));
+        ASSERT(subsystem_cli_verdict(line, got, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc, 0, line, &got));
+        ASSERT(subsystem_cli_verdict(line, got, "SUB_SKIPPED_VERIFIED", -1, closure_hex));
         snprintf(nonce, sizeof(nonce), "%" PRIu64, audit);
-        ASSERT(subsystem_cli_call(argv, argc, 0, line));
-        ASSERT(subsystem_cli_verdict(line, "SUB_RAN_PASSED_AUDIT", 0, closure_hex));
-        ASSERT(subsystem_cli_call(argv, argc + 1, 0, line));
-        ASSERT(subsystem_cli_verdict(line, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc, 0, line, &got));
+        ASSERT(subsystem_cli_verdict(line, got, "SUB_RAN_PASSED_AUDIT", 0, closure_hex));
+        ASSERT(subsystem_cli_call(argv, argc + 1, 0, line, &got));
+        ASSERT(subsystem_cli_verdict(line, got, "SUB_RAN_PASSED_RECORDED", 0, closure_hex));
         argv[argc - 1] = "18446744073709551616";
-        ASSERT(subsystem_cli_call(argv, argc, 2, line) && !line[0]);
+        ASSERT(subsystem_cli_call(argv, argc, 2, line, &got) && got == 0);
         PASS();
     }
 _test_next:;
+    snprintf(nonce, sizeof(nonce), "%" PRIu64, warm);
+    failures += (unsigned)subsystem_cli_json(root, build_hex, policy_hex, closure_hex, nonce);
+    failures += (unsigned)subsystem_cli_fail_closed(root, build_hex, policy_hex);
+    failures += (unsigned)subsystem_cli_failure(root, build_hex, policy_hex, closure_hex, nonce);
     return (int)failures;
 }
 
