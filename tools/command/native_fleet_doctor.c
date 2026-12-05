@@ -17,6 +17,7 @@
  *   hybrid_peers, machines_total, machines_truncated, machines[] (names),
  *   pairings_total, pairings[] {peer_master_fingerprint, state, expires_at},
  *   wiki_pages, noise_fingerprint_sha3,
+ *   local_arch, local_gpu_available, local_gpu_count, local_gpu_vram_mb,
  *   pcn_compute {gpu_available, gpu_count, gpu_vendor, gpu_vram_mb,
  *   route_policy_default, arch?}.
  *
@@ -24,10 +25,10 @@
  * node is "blocked" while no node answers, never guessed. The mail,
  * roster_gate and board_carriage rows (the board pull lane's totals and why
  * each paired peer was last not pulled, from `fleet board status`) only
- * inform, as does pcn_compute (local GPU readiness composed from
- * fleet.vitals.read, with route_policy_default onion_only; that row's own
- * next is the leaf `z23 fleet vitals read`). None of them moves the
- * top-level state or next. */
+ * inform, as do compute (canonical architecture and local GPU readiness from
+ * the local fleet.vitals.table row) and pcn_compute (composed from
+ * fleet.vitals.read, with route_policy_default onion_only). None of them moves
+ * the top-level state or next. */
 
 #include "command/native_command.h"
 #include "command/native_fleet.h"
@@ -88,6 +89,7 @@ struct fd_ctx {
     struct fd_sub machines;
     struct fd_sub pairs;
     struct fd_sub compute;
+    struct fd_sub local_vitals;
     int64_t wiki_pages;
     bool wiki_ok;
     bool carriage_ok;
@@ -275,6 +277,22 @@ static void fd_gather_carriage(struct fd_ctx *ctx)
     json_free(&body);
 }
 
+static void fd_sub_local_vitals(struct json_value *args)
+{
+    struct json_value machines;
+    struct json_value local;
+    json_init(&machines);
+    json_init(&local);
+    json_set_array(&machines);
+    json_set_object(&local);
+    (void)json_push_kv_str(&local, "label", "local");
+    (void)json_push_kv_bool(&local, "local", true);
+    (void)json_push_back(&machines, &local);
+    (void)json_push_kv(args, "machines", &machines);
+    json_free(&local);
+    json_free(&machines);
+}
+
 /* Runs one sibling leaf in-process with its own spec, exactly as dispatch
  * would, and keeps the reply for the check that reads it. */
 static void fd_sub_run(struct fd_sub *s, const struct zcl_command_request *parent,
@@ -289,6 +307,8 @@ static void fd_sub_run(struct fd_sub *s, const struct zcl_command_request *paren
         (void)json_push_kv_int(&s->args, "limit", limit);
     if (datadir[0] && strcmp(path, "fleet.nodes.table") == 0)
         (void)json_push_kv_str(&s->args, "datadir", datadir);
+    if (strcmp(path, "fleet.vitals.table") == 0)
+        fd_sub_local_vitals(&s->args);
     s->request.input = &s->args;
     s->request.context = parent ? parent->context : NULL;
     s->request.view = "normal";
@@ -328,10 +348,10 @@ static void fd_check(struct fd_ctx *ctx, struct json_value *checks,
                      const char *name, const char *state, const char *detail,
                      const char *next, const char *warning)
 {
-    /* Mail, the roster gate, board carriage and local PCN compute are shown
-     * and never rolled into state or next. */
+    /* Informational rows are shown and never rolled into state or next. */
     bool info = strcmp(name, "mail") == 0 || strcmp(name, "roster_gate") == 0 ||
                 strcmp(name, "board_carriage") == 0 ||
+                strcmp(name, "compute") == 0 ||
                 strcmp(name, "pcn_compute") == 0;
     struct json_value row;
     json_init(&row);
@@ -841,6 +861,87 @@ static void fd_push_pcn_compute(const struct fd_ctx *ctx, struct json_value *out
     json_free(&obj);
 }
 
+static const struct json_value *fd_local_vitals_row(const struct fd_sub *s)
+{
+    const struct json_value *rows;
+    const struct json_value *row;
+    if (!fd_sub_ok(s))
+        return NULL;
+    rows = json_get(&s->reply.data, "rows");
+    if (!rows || rows->type != JSON_ARR || rows->num_children != 1)
+        return NULL;
+    row = &rows->children[0];
+    if (strcmp(fd_str(row, "source"), "local") != 0 ||
+        !fd_bool(row, "reachable"))
+        return NULL;
+    return row;
+}
+
+static void fd_local_compute_load(const struct fd_sub *s, struct fd_pcn *facts)
+{
+    const struct json_value *row = fd_local_vitals_row(s);
+    struct fd_sub local;
+    memset(&local, 0, sizeof(local));
+    if (!row) {
+        fd_pcn_load(&local, facts);
+        return;
+    }
+    local.ran = true;
+    local.reply.status = ZCL_COMMAND_STATUS_PASSED;
+    local.reply.data = *row;
+    fd_pcn_load(&local, facts);
+}
+
+static void fd_local_compute_detail(const struct fd_sub *s,
+                                    const struct fd_pcn *facts,
+                                    char *out, size_t cap)
+{
+    const char *arch = facts->arch[0] ? facts->arch : "unknown";
+    const char *vendor = facts->vendor[0] ? facts->vendor : "other";
+    if (!facts->ok) {
+        const char *why = s->reply.error.code;
+        (void)snprintf(out, cap, "local vitals unavailable: %s",
+                       why && why[0] ? why : "no reachable local row");
+    } else if (!facts->available || facts->count == 0) {
+        (void)snprintf(out, cap, "arch=%s gpu=none", arch);
+    } else if (!facts->vram_int || facts->vram < 0) {
+        (void)snprintf(out, cap, "arch=%s gpu=%lldx %s (VRAM unknown)", arch,
+                       (long long)facts->count, vendor);
+    } else {
+        (void)snprintf(out, cap, "arch=%s gpu=%lldx %s (%lld MB)", arch,
+                       (long long)facts->count, vendor,
+                       (long long)facts->vram);
+    }
+}
+
+static void fd_check_local_compute(struct fd_ctx *ctx,
+                                   struct json_value *checks)
+{
+    struct fd_pcn facts;
+    char detail[FD_TEXT];
+    fd_local_compute_load(&ctx->local_vitals, &facts);
+    fd_local_compute_detail(&ctx->local_vitals, &facts, detail, sizeof(detail));
+    fd_check(ctx, checks, "compute", facts.ok ? "ok" : "unknown", detail,
+             "", NULL);
+}
+
+static void fd_push_local_compute(const struct fd_ctx *ctx,
+                                  struct json_value *out)
+{
+    struct fd_pcn facts;
+    bool vram_known;
+    fd_local_compute_load(&ctx->local_vitals, &facts);
+    (void)json_push_kv_str(out, "local_arch", facts.arch);
+    (void)json_push_kv_bool(out, "local_gpu_available", facts.available);
+    (void)json_push_kv_int(out, "local_gpu_count", facts.count);
+    vram_known = facts.ok && facts.available && facts.count > 0 &&
+                 facts.vram_int && facts.vram >= 0;
+    if (vram_known)
+        (void)json_push_kv_int(out, "local_gpu_vram_mb", facts.vram);
+    else
+        fd_push_pcn_null(out, "local_gpu_vram_mb");
+}
+
 #ifdef ZCL_TESTING
 bool zcl_fleet_doctor_test_pcn(bool passed, const struct json_value *data,
                                char *detail, size_t detail_cap,
@@ -893,6 +994,7 @@ static void fd_emit(struct fd_ctx *ctx, struct json_value *checks,
     fd_push_pairings(ctx, out);
     (void)json_push_kv_int(out, "wiki_pages", ctx->wiki_ok ? ctx->wiki_pages : 0);
     (void)json_push_kv_str(out, "noise_fingerprint_sha3", ctx->fingerprint);
+    fd_push_local_compute(ctx, out);
     fd_push_pcn_compute(ctx, out);
 }
 
@@ -931,6 +1033,8 @@ void zcl_native_handle_fleet_doctor(const struct zcl_command_request *request,
     }
     fd_sub_run(&ctx.compute, request, "fleet.vitals.read",
                "zcl.fleet_vitals_read.v1", 0);
+    fd_sub_run(&ctx.local_vitals, request, "fleet.vitals.table",
+               "zcl.fleet_vitals_table.v1", 0);
     json_init(&checks);
     json_set_array(&checks);
     fd_check_node(&ctx, &checks);
@@ -944,9 +1048,11 @@ void zcl_native_handle_fleet_doctor(const struct zcl_command_request *request,
     fd_check_wiki(&ctx, &checks);
     fd_check_board_carriage(&ctx, &checks);
     fd_check_pcn_compute(&ctx, &checks);
+    fd_check_local_compute(&ctx, &checks);
     fd_emit(&ctx, &checks, &reply->data);
     json_free(&checks);
     fd_sub_free(&ctx.machines);
     fd_sub_free(&ctx.pairs);
     fd_sub_free(&ctx.compute);
+    fd_sub_free(&ctx.local_vitals);
 }

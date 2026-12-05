@@ -1989,6 +1989,104 @@ static bool fd_pcn_compute_holds(const struct zcl_command_reply *reply)
     return ok;
 }
 
+static bool fd_vitals_table_local(struct zcl_command_reply *reply)
+{
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "fleet.vitals.table", NULL);
+    struct zcl_command_request request = {0};
+    struct json_value input;
+    const char *body = "{\"machines\":[{\"label\":\"local\",\"local\":true}]}";
+    bool ok = spec && spec->handler &&
+              json_read(&input, body, strlen(body));
+    request.spec = spec;
+    request.input = &input;
+    if (ok)
+        spec->handler(&request, reply);
+    if (ok)
+        json_free(&input);
+    return ok && reply->status == ZCL_COMMAND_STATUS_PASSED;
+}
+
+static void fd_compute_expect_detail(const struct json_value *row, char *out,
+                                     size_t cap)
+{
+    const char *arch = json_get_str(json_get(row, "arch"));
+    const char *vendor = json_get_str(json_get(row, "gpu_vendor"));
+    bool available = json_get_bool(json_get(row, "gpu_available"));
+    int64_t count = json_get_int(json_get(row, "gpu_count"));
+    const struct json_value *vram = json_get(row, "gpu_vram_mb");
+    if (!available || count == 0)
+        (void)snprintf(out, cap, "arch=%s gpu=none", arch);
+    else if (!vram || vram->type != JSON_INT || json_get_int(vram) < 0)
+        (void)snprintf(out, cap, "arch=%s gpu=%lldx %s (VRAM unknown)", arch,
+                       (long long)count, vendor);
+    else
+        (void)snprintf(out, cap, "arch=%s gpu=%lldx %s (%lld MB)", arch,
+                       (long long)count, vendor, (long long)json_get_int(vram));
+}
+
+static bool fd_compute_fields_hold(const struct json_value *local,
+                                   const struct zcl_command_reply *reply,
+                                   const struct json_value *check)
+{
+    const struct json_value *info = json_get(check, "informational");
+    const struct json_value *available = json_get(&reply->data,
+                                                  "local_gpu_available");
+    const struct json_value *count = json_get(&reply->data, "local_gpu_count");
+    const struct json_value *next = json_get(check, "next");
+    return info && info->type == JSON_BOOL && json_get_bool(info) &&
+           available && available->type == JSON_BOOL &&
+           json_get_bool(available) ==
+               json_get_bool(json_get(local, "gpu_available")) &&
+           count && count->type == JSON_INT && json_get_int(count) >= 0 &&
+           fd_same_json(json_get(local, "gpu_count"), count) &&
+           fd_same_json(json_get(local, "arch"),
+                        json_get(&reply->data, "local_arch")) &&
+           next && next->type == JSON_STR && json_get_str(next)[0] == '\0';
+}
+
+static bool fd_compute_vram_holds(const struct json_value *local,
+                                  const struct zcl_command_reply *reply)
+{
+    const struct json_value *vram = json_get(local, "gpu_vram_mb");
+    const struct json_value *out = json_get(&reply->data, "local_gpu_vram_mb");
+    bool known = vram && vram->type == JSON_INT &&
+                 json_get_bool(json_get(local, "gpu_available")) &&
+                 json_get_int(json_get(local, "gpu_count")) > 0;
+    if (!out)
+        return false;
+    if (known)
+        return fd_same_json(vram, out) && json_get_int(out) >= 0;
+    return out->type == JSON_NULL;
+}
+
+static bool fd_compute_holds(const struct zcl_command_reply *reply)
+{
+    struct zcl_command_reply vitals;
+    const struct json_value *rows;
+    const struct json_value *local;
+    const struct json_value *check;
+    char expect[192];
+    bool ok = false;
+    zcl_command_reply_init(&vitals, "zcl.fleet_vitals_table.v1");
+    if (!fd_vitals_table_local(&vitals))
+        goto done;
+    rows = json_get(&vitals.data, "rows");
+    if (!rows || rows->type != JSON_ARR || rows->num_children != 1)
+        goto done;
+    local = &rows->children[0];
+    check = fd_check_row(reply, "compute");
+    if (!check || !fd_compute_fields_hold(local, reply, check))
+        goto done;
+    fd_compute_expect_detail(local, expect, sizeof(expect));
+    ok = strcmp(fd_cstr(check, "state"), "ok") == 0 &&
+         strcmp(fd_cstr(check, "detail"), expect) == 0 &&
+         fd_ascii_line(expect) && fd_compute_vram_holds(local, reply);
+done:
+    zcl_command_reply_free(&vitals);
+    return ok;
+}
+
 static void fd_pcn_null_key(struct json_value *obj, const char *key)
 {
     struct json_value null;
@@ -2163,7 +2261,7 @@ static int test_fd_empty_datadir(void)
     int failures = 0;
     static const char *const order[] = { "node", "identity", "membership",
         "roster_gate", "delegation", "transport", "pairing", "mail", "wiki",
-        "pcn_compute" };
+        "pcn_compute", "compute" };
     TEST("fleet doctor: an empty datadir and no node is blocked at the node "
          "and names an existing command for every gap") {
         char dir[PATH_MAX];
@@ -2178,8 +2276,8 @@ static int test_fd_empty_datadir(void)
         ASSERT_STR_EQ(fd_cstr(&reply.data, "state"), "blocked");
         ASSERT_STR_EQ(fd_cstr(&reply.data, "next"), "z23 core status");
         checks = json_get(&reply.data, "checks");
-        ASSERT(checks && checks->num_children == 10);
-        for (size_t i = 0; i < 10; i++)
+        ASSERT(checks && checks->num_children == 11);
+        for (size_t i = 0; i < 11; i++)
             ASSERT_STR_EQ(fd_cstr(&checks->children[i], "name"), order[i]);
         ASSERT_STR_EQ(fd_cstr(fd_check_row(&reply, "node"), "state"),
                       "blocked");
@@ -2202,12 +2300,14 @@ static int test_fd_empty_datadir(void)
         ASSERT_STR_EQ(fd_cstr(fd_check_row(&reply, "wiki"), "state"),
                       "blocked");
         ASSERT(fd_pcn_compute_holds(&reply));
+        bool compute_ok = fd_compute_holds(&reply);
         /* Every named command is a real catalog path (mail is z23-dev). */
-        for (size_t i = 0; i < 10; i++) {
+        for (size_t i = 0; i < 11; i++) {
             const char *next = fd_cstr(&checks->children[i], "next");
             ASSERT(next[0] == '\0' || i == 7 || fd_next_resolves(next));
         }
         zcl_command_reply_free(&reply);
+        ASSERT(compute_ok);
         PASS();
     } _test_next:;
     node_rpc_client_set_test_hook(NULL);
@@ -2291,7 +2391,9 @@ static int test_fd_transport_and_warning(void)
         ASSERT(json_get_bool(json_get(fd_check_row(&reply, "mail"),
                                       "informational")));
         ASSERT(fd_pcn_compute_holds(&reply));
+        bool compute_ok = fd_compute_holds(&reply);
         zcl_command_reply_free(&reply);
+        ASSERT(compute_ok);
 
         g_fd_carriage = "{\"ok\":true,\"carriage\":{\"totals\":{},\"wake\":{\"no_target\":3},"
                         "\"push_out\":{\"queued\":9,\"opened\":2,\"receipt\":{\"committed\":0}}}}";
