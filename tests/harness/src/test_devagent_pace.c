@@ -324,6 +324,16 @@ int test_devagent_pace(void)
         PASS();
     }
 
+    TEST("pace: a missing log returns a typed refusal on a small stack") {
+        struct dvx_call c;
+        dvx_call_on(&c, root, "absent.out");
+        ASSERT(dvx_run_small_stack(&c));
+        ASSERT(!dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "LOG_UNREADABLE");
+        dvx_end(&c);
+        PASS();
+    }
+
 _test_next:;
     (void)test_rm_rf_recursive(root);
     if (failures == 0) printf("test_devagent_pace: all passed\n");

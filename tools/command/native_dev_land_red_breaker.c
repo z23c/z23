@@ -479,11 +479,11 @@ static bool dlrb_fixture_read(const char *wt, const char *main_sha,
 static bool dlrb_fixture_pinned(const char *wt, const char *main_sha,
                                  const char *name, struct dlrb_files *f)
 {
+    enum { DLRB_SOURCE_CAP = 262144 };
     static struct {
-        char main[41], name[DLRB_GROUP_MAX + 6], source[262144];
+        char main[41], name[DLRB_GROUP_MAX + 6], source[DLRB_SOURCE_CAP];
     } cache[8];
     static unsigned next;
-    static thread_local char source[262144];
     size_t slot;
     dlrb_cache_enter();
     for (slot = 0; slot < 8; slot++)
@@ -492,7 +492,13 @@ static bool dlrb_fixture_pinned(const char *wt, const char *main_sha,
             break;
     if (slot == 8) {
         dlrb_cache_leave();
-        if (!dlrb_fixture_read(wt, main_sha, name, source, sizeof(source))) {
+        char *source = zcl_malloc(DLRB_SOURCE_CAP, "dlrb.fixture_source");
+        if (!source) {
+            f->known = false;
+            return false;
+        }
+        if (!dlrb_fixture_read(wt, main_sha, name, source, DLRB_SOURCE_CAP)) {
+            free(source); // hardening-ok: temporary 256 KiB scratch replaces static thread_local TLS bloat
             f->known = false;
             return false;
         }
@@ -501,6 +507,7 @@ static bool dlrb_fixture_pinned(const char *wt, const char *main_sha,
         memcpy(cache[slot].source, source, strlen(source) + 1);
         (void)snprintf(cache[slot].main, sizeof(cache[slot].main), "%s", main_sha);
         (void)snprintf(cache[slot].name, sizeof(cache[slot].name), "%s", name);
+        free(source); // hardening-ok: temporary 256 KiB scratch replaces static thread_local TLS bloat
     }
     bool found = dlrb_fixture_line(f, cache[slot].source);
     dlrb_cache_leave();
