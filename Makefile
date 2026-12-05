@@ -492,7 +492,7 @@ ZCL_WORKTREE_PRIME_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-o
 # C23, so it cannot trip the parse-time -std=c23 toolchain gate below.
 ZCL_PORTABLE_FRONTDOOR_GOALS := portable c23-portable-toolchain \
 	c23-portable-release c23-portable-install c23-commons-installed-acceptance \
-	native-agent-ui-alpha doctor-env
+	native-agent-ui-alpha doctor-env doctor-env-selftest
 ZCL_PORTABLE_FRONTDOOR_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip \
 	$(filter-out $(ZCL_PORTABLE_FRONTDOOR_GOALS),$(MAKECMDGOALS))),,1),)
 
@@ -18763,7 +18763,7 @@ postmortem-to-scenario: tools/postmortem_to_scenario
 # actually takes. `make help` prints the live target count; do not restate it
 # here. Help is the C23 host tool; the other entry points still live in
 # tools/scripts/.
-.PHONY: help setup doctor doctor-env timings pr-check help-selftest doctor-selftest timings-selftest first-build-timing first-build-timing-selftest
+.PHONY: help setup doctor doctor-env doctor-env-selftest timings pr-check help-selftest doctor-selftest timings-selftest first-build-timing first-build-timing-selftest
 
 $(BIN_DIR)/make-help: \
 		tools/dev/make_help.c \
@@ -19052,10 +19052,13 @@ agent-verify:
 help-selftest: $(BIN_DIR)/make-help
 	@$(BIN_DIR)/make-help --self-test
 
-doctor-selftest:
+doctor-selftest: doctor-env-selftest
 	@tools/scripts/doctor.sh --self-test
+
+doctor-env-selftest:
 	@d="$$(mktemp -d "$${TMPDIR:-/tmp}/zcl-doctor-env.XXXXXX")" && trap "rm -rf $$d" EXIT HUP INT TERM; \
-	mkdir -p "$$d/tools/scripts" && cp tools/scripts/doctor.sh tools/scripts/vendor_prereqs.tsv tools/scripts/build_vendor.sh tools/scripts/tor_provenance_lib.sh "$$d/tools/scripts/" || { echo "doctor-env selftest: FAIL - fixture copy failed" >&2; exit 1; }; \
+	mkdir -p "$$d/tools/scripts" "$$d/empty-state" && cp tools/scripts/doctor.sh tools/scripts/vendor_prereqs.tsv tools/scripts/build_vendor.sh tools/scripts/tor_provenance_lib.sh "$$d/tools/scripts/" || { echo "doctor-env selftest: FAIL - fixture setup failed" >&2; exit 1; }; \
+	unset ZCL_CONTRIB_ACCEPT_APACHE_2_0; export XDG_STATE_HOME="$$d/empty-state"; \
 	env_out="$$(GIT_CEILING_DIRECTORIES="$$d" $(MAKE) --no-print-directory -s doctor-env ARGS="--root=$$d" 2>&1)" && env_rc=0 || env_rc=$$?; \
 	doc_out="$$(GIT_CEILING_DIRECTORIES="$$d" bash "$$d/tools/scripts/doctor.sh" 2>&1)" && doc_rc=0 || doc_rc=$$?; \
 	[ "$$env_rc" = "$$doc_rc" ] || { echo "doctor-env selftest: FAIL - doctor-env exits $$env_rc but make doctor exits $$doc_rc on the same empty vendor/tor" >&2; exit 1; }; \
@@ -19065,6 +19068,13 @@ doctor-selftest:
 	[ -n "$$doc_act" ] && [ "$$env_act" = "$$doc_act" ] || { echo "doctor-env selftest: FAIL - the two doctors print different vendor/tor lines: [$$env_act] vs [$$doc_act]" >&2; exit 1; }; \
 	cc_out="$$(CC=/nonexistent/zcl-no-such-cc build/bin/z23_doctor --root="$$d" 2>&1)" && cc_rc=0 || cc_rc=$$?; \
 	[ "$$cc_rc" = 1 ] && echo "$$cc_out" | grep -Eq "^MISSING[[:space:]]+compiler" || { echo "doctor-env selftest: FAIL - a missing compiler must still fail doctor-env: $$cc_out" >&2; exit 1; }; \
+	printf '%s\n' "$$env_out" | grep -Eq '^optional[[:space:]]+contrib[[:space:]]' || { echo "doctor-env selftest: FAIL - expected optional contrib"; exit 1; }; \
+	json="$$(build/bin/z23_doctor --root="$$d" --input=json)" && \
+	  printf '%s\n' "$$json" | grep -Fq '"git_identity_status":' || { echo "doctor-env selftest: FAIL - expected git_identity_status in JSON"; exit 1; }; \
+	auto_out="$$(ZCL_CONTRIB_ACCEPT_APACHE_2_0=1 build/bin/z23_doctor --root="$$d")" && \
+	  printf '%s\n' "$$auto_out" | grep -Eq '^ok[[:space:]]+contrib[[:space:]]' || { echo "doctor-env selftest: FAIL - expected ok contrib with auto-grant"; exit 1; }; \
+	auto_json="$$(ZCL_CONTRIB_ACCEPT_APACHE_2_0=1 build/bin/z23_doctor --root="$$d" --input=json)" && \
+	  printf '%s\n' "$$auto_json" | grep -Fq '"contrib_grant_status": "ok"' || { echo "doctor-env selftest: FAIL - expected ok contrib_grant_status in JSON"; exit 1; }; \
 	echo "doctor-env selftest: PASS"
 
 timings-selftest: $(BIN_DIR)/z23-timings

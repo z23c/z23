@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * z23_doctor — one command that tells any machine what its C23 build
+ * z23_doctor - one command that tells any machine what its C23 build
  * environment is missing, and the exact command that fixes each gap.
  *
  * WHY THIS FILE CANNOT USE THE BUILD. The boxes that need this program are
@@ -39,19 +39,20 @@
 #  endif
 #endif
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(_WIN32)
 #  include <windows.h>
 #else
 #  include <dirent.h>
 #  include <sys/resource.h>
-#  include <sys/stat.h>
 #  include <sys/statvfs.h>
 #  include <sys/types.h>
 #  include <sys/wait.h>
@@ -882,6 +883,89 @@ static void check_git(struct z23_check *c)
     set_check(c, "git", "git", true, Z23_ST_OK, detail, "");
 }
 
+static void sanitize_git_name(const char *name, char out[65])
+{
+    size_t len = name ? strlen(name) : 0;
+    while (len > 0 && isspace((unsigned char)name[len - 1]))
+        len--;
+    if (len > 64)
+        len = 64;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        out[i] = ch >= 0x20 && ch <= 0x7e ? (char)ch : '?';
+    }
+    out[len] = 0;
+}
+
+static void check_git_identity(struct z23_check *c)
+{
+    char name[65];
+    sanitize_git_name(getenv("GIT_AUTHOR_NAME"), name);
+    if (!name[0]) {
+        char output[Z23_DOCTOR_TEXT_MAX];
+        char *argv[] = {"git", "-C", g_root_buf, "config", "--get", "user.name", NULL};
+        int rc;
+#if defined(_WIN32)
+        /* The Windows child helper passes arguments through cmd.exe. */
+        if (strpbrk(g_root, "\"%!?^&|<>()\r\n") == NULL)
+#endif
+        if (run_cmd(argv, output, sizeof output, &rc) == 0 && rc == 0)
+            sanitize_git_name(output, name);
+    }
+    if (name[0]) {
+        char detail[Z23_DOCTOR_TEXT_MAX];
+        snprintf(detail, sizeof detail, "git user.name set (%s)", name);
+        set_check(c, "git-id", "git_identity", false, Z23_ST_OK, detail, "");
+    } else {
+        set_check(c, "git-id", "git_identity", false, Z23_ST_OPTIONAL,
+                  "git user.name not set (needed to commit patches)",
+                  "git config --global user.name \"Your Name\"");
+    }
+}
+
+static bool contrib_grant_recorded(void)
+{
+#if defined(_WIN32)
+    const char *base = getenv("ZCL_STATE_ROOT");
+    if (!base || !base[0])
+        base = getenv("LOCALAPPDATA");
+    const char *suffix = "\\z23\\" "dev\\" "contrib\\" "apache2-grant.json";
+#else
+    const char *base = getenv("XDG_STATE_HOME");
+    const char *suffix = "/z23/dev/contrib/apache2-grant.json";
+    if (!base || !base[0]) {
+        base = getenv("HOME");
+        suffix = "/.local/state/z23/dev/contrib/apache2-grant.json";
+    }
+#endif
+    if (!base || !base[0])
+        return false;
+    char path[Z23_DOCTOR_PATH_MAX];
+    int len = snprintf(path, sizeof path, "%s%s", base, suffix);
+    struct stat st;
+    return len > 0 && (size_t)len < sizeof path && stat(path, &st) == 0
+           && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static void check_contrib_grant(struct z23_check *c)
+{
+    if (contrib_grant_recorded()) {
+        set_check(c, "contrib", "contrib_grant", false, Z23_ST_OK,
+                  "Apache-2.0 grant recorded", "");
+    } else {
+        const char *accept = getenv("ZCL_CONTRIB_ACCEPT_APACHE_2_0");
+        if (accept && (strcmp(accept, "1") == 0 || strcmp(accept, "true") == 0
+                       || strcmp(accept, "yes") == 0)) {
+            set_check(c, "contrib", "contrib_grant", false, Z23_ST_OK,
+                      "auto-grant enabled via ZCL_CONTRIB_ACCEPT_APACHE_2_0", "");
+        } else {
+            set_check(c, "contrib", "contrib_grant", false, Z23_ST_OPTIONAL,
+                      "no Apache-2.0 grant yet (optional until contributing)",
+                      "export ZCL_CONTRIB_ACCEPT_APACHE_2_0=1  # or: z23 fleet contrib agree --name=\"Your Name\" --accept_apache_2_0=true");
+        }
+    }
+}
+
 static void check_vendor_tor(struct z23_check *c)
 {
     char path[Z23_DOCTOR_PATH_MAX];
@@ -1187,7 +1271,7 @@ static void usage(FILE *f)
 
 int main(int argc, char **argv)
 {
-    struct z23_check checks[10];
+    struct z23_check checks[12];
     const char *root_arg = NULL;
     bool json = false;
     bool ok;
@@ -1223,7 +1307,9 @@ int main(int argc, char **argv)
     check_stack(&checks[7]);
     check_cpus(&checks[8]);
     check_disk(&checks[9]);
-    n = 10;
+    check_git_identity(&checks[10]);
+    check_contrib_grant(&checks[11]);
+    n = 12;
 
     ok = required_ok(checks, n);
     if (json)
