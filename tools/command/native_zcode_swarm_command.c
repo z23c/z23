@@ -839,6 +839,19 @@ static bool zw_announce_intent_valid(const struct json_value *data)
         ? pending && pending->type == JSON_BOOL : pending == NULL;
 }
 
+static bool zw_served_valid(const struct json_value *data)
+{
+    const struct json_value *count = json_get(data, "served_count");
+    if (!count) return true; /* Older resident: no completion observation. */
+    const char *peer = json_get_str(json_get(data, "last_served_peer"));
+    int64_t n = count->type == JSON_INT ? json_get_int(count) : -1;
+    int64_t at = json_get_int(json_get(data, "last_served_at"));
+    return n >= 0 && peer && at >= 0 &&
+        zw_root_transfer_nonnegative(data, "last_served_bytes") &&
+        zw_root_transfer_nonnegative(data, "served_receipts_evicted") &&
+        (n ? strlen(peer) == 16 && at > 0 : !*peer && at == 0);
+}
+
 static bool zw_peers_data_valid(const struct json_value *data, const char *root)
 {
     const char *actual = data ? json_get_str(json_get(data, "package_root")) : NULL;
@@ -848,7 +861,7 @@ static bool zw_peers_data_valid(const struct json_value *data, const char *root)
         zw_peers_field(data, "peers_truncated", JSON_BOOL) && zw_peers_rows_valid(rows) &&
         json_get_int(json_get(data, "peer_count")) == (int64_t)json_size(rows) &&
         zw_peers_possession_valid(json_get(data, "possession")) && zw_root_transfers_valid(data) &&
-        zw_announce_intent_valid(data);
+        zw_announce_intent_valid(data) && zw_served_valid(data);
 }
 static void zw_peers_refusal(struct zcl_command_reply *reply, const struct json_value *body, bool parsed)
 {
@@ -894,6 +907,21 @@ static bool zw_push_announce_intent(struct zcl_command_reply *reply,
     return ok;
 }
 
+static bool zw_push_served(struct zcl_command_reply *reply,
+    struct vcs_swarm_engine *engine, const uint8_t root[32])
+{
+    struct vcs_swarm_served_status served;
+    memset(&served, 0, sizeof(served));
+    if (engine) (void)vcs_swarm_engine_served_status(engine, root, &served);
+    char peer[17] = {0};
+    if (served.served_count) zcl_hex_encode(served.last_served_peer, 8, peer);
+    return json_push_kv_int(&reply->data, "served_count", (int64_t)served.served_count) &&
+        json_push_kv_str(&reply->data, "last_served_peer", peer) &&
+        json_push_kv_int(&reply->data, "last_served_at", (int64_t)served.last_served_at) &&
+        json_push_kv_int(&reply->data, "last_served_bytes", (int64_t)served.last_served_bytes) &&
+        json_push_kv_int(&reply->data, "served_receipts_evicted", (int64_t)served.evicted);
+}
+
 static bool zw_peers_observe(const struct zcl_command_request *request,
     struct zcl_command_reply *reply, struct vcs_swarm_engine *engine,
     const uint8_t root[32])
@@ -903,11 +931,12 @@ static bool zw_peers_observe(const struct zcl_command_request *request,
     struct vcs_package_store_status snapshot = {0};
     zw_push_possession(&reply->data, store, root, &snapshot);
     bool intent_ok = zw_push_announce_intent(reply, &snapshot);
+    bool served_ok = zw_push_served(reply, engine, root);
     if (own_store) vcs_package_store_close(store);
-    if (!intent_ok) {
+    if (!intent_ok || !served_ok) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
-            "ANNOUNCE_INTENT_ALLOC_FAILED", "serialize", true, false,
-            "cannot serialize local announcement intent", "zcode.package.peers");
+            "OBSERVATION_ALLOC_FAILED", "serialize", true, false,
+            "cannot serialize local package observations", "zcode.package.peers");
         return false;
     }
     if (zw_push_root_transfers(reply, engine, root)) return true;

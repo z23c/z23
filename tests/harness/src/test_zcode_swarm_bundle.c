@@ -27,6 +27,7 @@
 #include "vcs/blob_store.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_public_shape.h"
+#include "../../../contexts/commons/modules/vcs/src/package_swarm_priv.h"
 #include "vcs/package_store.h"
 #include "vcs/package_swarm.h"
 #include "vcs/package_swarm_node.h"
@@ -124,17 +125,13 @@ static void bundle_make_path(char *out, size_t cap, const struct sw_node *n,
     (void)snprintf(out, cap, "%s/%s", n->datadir, leaf);
 }
 
-/* Offer `len` pattern bytes from the seeder and drain its ANNOUNCE. */
-static bool bundle_offer(struct bundle_pair *p, size_t len,
-                         struct zcl_fleet_bundle_outcome *o, uint8_t **orig)
+static bool bundle_offer_buf(struct bundle_pair *p, uint8_t *orig, size_t len,
+                             struct zcl_fleet_bundle_outcome *o)
 {
-    *orig = malloc(len);
-    if (!*orig)
-        return false;
-    bundle_fill(*orig, len);
+    bundle_fill(orig, len);
     char path[1200];
     bundle_make_path(path, sizeof(path), &p->seed, "offered.bundle");
-    if (!bundle_write_file(path, *orig, len))
+    if (!bundle_write_file(path, orig, len))
         return false;
     if (zcl_fleet_bundle_offer(p->seed.store, p->seed.engine, path, o) !=
         ZCL_FLEET_BUNDLE_DONE)
@@ -142,6 +139,14 @@ static bool bundle_offer(struct bundle_pair *p, size_t len,
     bundle_deliver(&p->seed, BUNDLE_SEEDER_HANDLE, &p->leech,
                    BUNDLE_LEECH_HANDLE, 1);
     return true;
+}
+
+/* Offer `len` pattern bytes from the seeder and drain its ANNOUNCE. */
+static bool bundle_offer(struct bundle_pair *p, size_t len,
+                         struct zcl_fleet_bundle_outcome *o, uint8_t **orig)
+{
+    *orig = malloc(len);
+    return *orig && bundle_offer_buf(p, *orig, len, o);
 }
 
 /* Drive the leecher's fetch step against the seeder until it ends. */
@@ -463,6 +468,101 @@ static int bundle_case_local_bridge(void)
     failures += bundle_local_bridge_noise(root, sha, path);
     node_rpc_client_set_test_hook(NULL); json_free(&input);
     bundle_pair_close(&pair);
+    return failures;
+}
+
+static bool bundle_status_observed(const uint8_t root[32], uint64_t count,
+                                   uint64_t bytes)
+{
+    char hex[65];
+    zcl_hex_encode(root, 32, hex);
+    struct json_value input = {0};
+    json_set_object(&input);
+    json_push_kv_str(&input, "root", hex);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.zcode_package_peers.v1");
+    zcl_native_handle_zcode_package_peers(&request, &reply);
+    const char *peer = json_get_str(json_get(&reply.data, "last_served_peer"));
+    const struct json_value *possession = json_get(&reply.data, "possession");
+    int64_t at = json_get_int(json_get(&reply.data, "last_served_at"));
+    bool ok = reply.status == ZCL_COMMAND_STATUS_PASSED && peer && at >= 0 &&
+        json_get_int(json_get(&reply.data, "served_count")) == (int64_t)count &&
+        json_get_bool(json_get(possession, "pinned")) &&
+        json_get_bool(json_get(possession, "complete")) &&
+        json_get_int(json_get(&reply.data, "last_served_bytes")) == (int64_t)bytes &&
+        (count ? strlen(peer) == 16 && at > 0 : !*peer && at == 0);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int bundle_case_served_receipt(void)
+{
+    int failures = 0;
+    struct bundle_pair p;
+    struct zcl_fleet_bundle_outcome offered, got;
+    uint8_t orig[VCS_PACKAGE_CHUNK_BYTES + 1u];
+    if (!bundle_pair_open(&p, "bserved") ||
+        !bundle_offer_buf(&p, orig, sizeof(orig), &offered)) {
+        bundle_pair_close(&p);
+        return 1;
+    }
+    const char *argv[] = {"z23-test", "-packagehost=1"};
+    ParseParameters(2, argv);
+    SetDataDir(p.seed.datadir);
+    bool opened = vcs_package_store_open_global();
+    vcs_swarm_engine_set_global(p.seed.engine);
+    SW_CHECK("bundle served: an unfetched offer reports zero receipts",
+             opened && bundle_status_observed(offered.root, 0, 0));
+    struct swarm_peer *peer = &p.seed.engine->peers[0];
+    struct vcs_package_swarm_object want = {.file_index = 0};
+    memcpy(want.package_root, offered.root, 32);
+    vcs_swarm_serve_note_object(p.seed.engine, peer, &want, false, 2);
+    vcs_swarm_serve_note_object(p.seed.engine, peer, &want, false, 3);
+    vcs_swarm_serve_note_object(p.seed.engine, peer, &want, true, 4);
+    SW_CHECK("bundle served: duplicate partial chunks and manifest stay incomplete",
+             bundle_status_observed(offered.root, 0, 0));
+    want.chunk_index = 1;
+    vcs_swarm_serve_note_object(p.seed.engine, peer, &want, false, 5);
+    SW_CHECK("bundle served: all unique chunks complete one receipt",
+             bundle_status_observed(offered.root, 1, sizeof(orig)));
+    char path[1200];
+    bundle_make_path(path, sizeof(path), &p.leech, "served.bundle");
+    struct zcl_fleet_bundle_fetch_args args;
+    bundle_args(&args, &offered, path);
+    SW_CHECK("bundle served: the pinned bundle transfers",
+             bundle_fetch_loop(&p, &args, &got) == ZCL_FLEET_BUNDLE_DONE);
+    SW_CHECK("bundle served: a repeated full transfer does not duplicate its receipt",
+             bundle_status_observed(offered.root, 1, sizeof(orig)));
+    for (uint64_t i = 0; i < VCS_SWARM_SERVED_RECEIPT_CAP; ++i) {
+        peer->id = 1000 + i;
+        want.chunk_index = 0;
+        vcs_swarm_serve_note_object(p.seed.engine, peer, &want, true, 10 + i);
+        vcs_swarm_serve_note_object(p.seed.engine, peer, &want, false, 10 + i);
+        want.chunk_index = 1;
+        vcs_swarm_serve_note_object(p.seed.engine, peer, &want, false, 10 + i);
+    }
+    peer->id = BUNDLE_SEEDER_HANDLE;
+    struct vcs_swarm_served_status before, after;
+    bool have_before = vcs_swarm_engine_served_status(
+        p.seed.engine, offered.root, &before);
+    SW_CHECK("bundle served: 64 newer receipts evict the original",
+             have_before && p.seed.engine->served_evicted > 0 &&
+             before.served_count == VCS_SWARM_SERVED_RECEIPT_CAP &&
+             before.last_served_at == 73);
+    want.chunk_index = 0;
+    vcs_swarm_serve_note_object(p.seed.engine, peer, &want, false, 1000);
+    SW_CHECK("bundle served: a stray chunk cannot recreate an evicted receipt",
+             vcs_swarm_engine_served_status(p.seed.engine, offered.root, &after) &&
+             after.served_count == before.served_count &&
+             after.last_served_at == before.last_served_at);
+    vcs_swarm_engine_set_global(NULL);
+    vcs_package_store_close_global();
+    const char *reset[] = {"z23-test"};
+    ParseParameters(1, reset);
+    SetDataDir("");
+    bundle_pair_close(&p);
     return failures;
 }
 
@@ -2457,6 +2557,7 @@ int t_swarm_bundle_transfer(void)
     failures += bundle_case_local_rpc();
     failures += bundle_case_inbound_tor_peers();
     failures += bundle_case_direct_noise_peers();
+    failures += bundle_case_served_receipt();
     failures += bundle_case_roundtrip("1 B", "b1", 1u);
     failures += bundle_case_roundtrip("1 MiB + 1 B", "b2",
                                       (size_t)VCS_PACKAGE_CHUNK_BYTES + 1u);

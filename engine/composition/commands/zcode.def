@@ -3806,7 +3806,10 @@ ZCL_COMMAND_READY_READ(
     "list — honestly, never replayed from disk. Store-side `possession` "
     "always names whether THIS node holds the root complete, whether it "
     "is operator-pinned, and whether it is public-serveable "
-    "(`would_serve`). Missing store facts fail closed; replica counts "
+    "(`would_serve`). For bundles, served_count and last_served_peer/at/bytes "
+    "report completed manifest-plus-chunk serialization from the bounded "
+    "64-receipt in-memory ring, not remote acknowledgement; restart or ring "
+    "eviction loses receipts. Missing store facts fail closed; replica counts "
     "are never invented.",
     ZCL_COMMAND_LIST_BUDGET,
     "zcode,package,peers,swarm,advertisers,tier,session",

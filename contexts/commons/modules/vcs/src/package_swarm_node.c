@@ -744,52 +744,9 @@ static void handle_announce(struct vcs_swarm_engine *engine,
     }
 }
 
-static void serve_manifest_want(struct vcs_swarm_engine *engine,
-                                struct swarm_peer *peer,
-                                const struct vcs_package_swarm_object *want,
-                                int64_t day, struct vcs_swarm_frame_result *res)
-{
-    uint8_t *wire = NULL;
-    size_t wire_len = 0;
-    if (vcs_package_store_get_manifest_wire(engine->store,
-                                            want->package_root, &wire,
-                                            &wire_len) !=
-        VCS_PACKAGE_STORE_OK) {
-        free(wire);
-        SWARM_DROP(VCS_SWARM_DROP_MANIFEST_UNTRACKED, "manifest want: not tracked here");
-        return; /* no offence */
-    }
-    struct vcs_package_swarm_message msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = VCS_PACKAGE_SWARM_DATA;
-    msg.body.data.object = *want;
-    msg.body.data.bytes = wire;
-    msg.body.data.bytes_len = (uint32_t)wire_len;
-    size_t need = vcs_package_swarm_wire_size(&msg);
-    uint8_t *reply = zcl_malloc(need, "vcs_swarm_manifest_reply");
-    if (!reply) {
-        free(wire);
-        LOG_WARN(SWARM_LOG, "manifest reply allocation failed");
-        return;
-    }
-    size_t reply_len = 0;
-    bool ok = vcs_package_swarm_serialize(&msg, reply, need, &reply_len);
-    free(wire);
-    if (!ok) {
-        free(reply);
-        LOG_WARN(SWARM_LOG, "manifest reply serialization failed");
-        return;
-    }
-    book_credit_upload(engine, peer, want->request_id, want->package_root,
-                       wire_len, day);
-    peer->verified_served += wire_len;
-    res->reply = reply;
-    res->reply_len = reply_len;
-}
-
 /* Load the serve-cache manifest for a root. False when untracked. */
-static bool serve_cache_load(struct vcs_swarm_engine *engine,
-                             const uint8_t root[32])
+bool vcs_swarm_serve_cache_load(struct vcs_swarm_engine *engine,
+                                const uint8_t root[32])
 {
     if (engine->serve_loaded &&
         memcmp(engine->serve_root, root, 32) == 0)
@@ -816,12 +773,55 @@ static bool serve_cache_load(struct vcs_swarm_engine *engine,
     return true;
 }
 
+static void serve_manifest_want(struct vcs_swarm_engine *engine,
+                                struct swarm_peer *peer,
+                                const struct vcs_package_swarm_object *want,
+                                int64_t day, uint64_t now, struct vcs_swarm_frame_result *res)
+{
+    uint8_t *wire = NULL;
+    size_t wire_len = 0;
+    if (vcs_package_store_get_manifest_wire(engine->store,
+                                            want->package_root, &wire,
+                                            &wire_len) !=
+        VCS_PACKAGE_STORE_OK) {
+        free(wire);
+        SWARM_DROP(VCS_SWARM_DROP_MANIFEST_UNTRACKED, "manifest want: not tracked here");
+        return; /* no offence */
+    }
+    struct vcs_package_swarm_message msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = VCS_PACKAGE_SWARM_DATA;
+    msg.body.data.object = *want;
+    msg.body.data.bytes = wire;
+    msg.body.data.bytes_len = (uint32_t)wire_len;
+    size_t need = vcs_package_swarm_wire_size(&msg);
+    uint8_t *reply = zcl_malloc(need, "vcs_swarm_manifest_reply");
+    if (!reply) {
+        free(wire);
+        LOG_WARN(SWARM_LOG, "manifest reply allocation failed");
+        return;
+    }
+    size_t reply_len = 0; bool ok = vcs_package_swarm_serialize(&msg, reply, need, &reply_len);
+    free(wire);
+    if (!ok) {
+        free(reply);
+        LOG_WARN(SWARM_LOG, "manifest reply serialization failed");
+        return;
+    }
+    book_credit_upload(engine, peer, want->request_id, want->package_root,
+                       wire_len, day);
+    peer->verified_served += wire_len;
+    vcs_swarm_serve_note_object(engine, peer, want, true, now);
+    res->reply = reply;
+    res->reply_len = reply_len;
+}
+
 static void serve_chunk_want(struct vcs_swarm_engine *engine,
                              struct swarm_peer *peer,
                              const struct vcs_package_swarm_object *want,
-                             int64_t day, struct vcs_swarm_frame_result *res)
+                             int64_t day, uint64_t now, struct vcs_swarm_frame_result *res)
 {
-    if (!serve_cache_load(engine, want->package_root)) {
+    if (!vcs_swarm_serve_cache_load(engine, want->package_root)) {
         SWARM_DROP(VCS_SWARM_DROP_CHUNK_UNTRACKED, "chunk want: not tracked here");
         return;
     }
@@ -862,8 +862,7 @@ static void serve_chunk_want(struct vcs_swarm_engine *engine,
         LOG_WARN(SWARM_LOG, "chunk reply allocation failed");
         return;
     }
-    size_t reply_len = 0;
-    bool ok = vcs_package_swarm_serialize(&msg, reply, need, &reply_len);
+    size_t reply_len = 0; bool ok = vcs_package_swarm_serialize(&msg, reply, need, &reply_len);
     free(chunk);
     if (!ok) {
         free(reply);
@@ -873,6 +872,7 @@ static void serve_chunk_want(struct vcs_swarm_engine *engine,
     book_credit_upload(engine, peer, want->request_id, want->package_root,
                        chunk_len, day);
     peer->verified_served += chunk_len;
+    vcs_swarm_serve_note_object(engine, peer, want, false, now);
     res->reply = reply;
     res->reply_len = reply_len;
 }
@@ -941,9 +941,9 @@ static void handle_want(struct vcs_swarm_engine *engine,
         return;
     }
     if (want->object_kind == VCS_PACKAGE_SWARM_OBJECT_MANIFEST)
-        serve_manifest_want(engine, peer, want, day, res);
+        serve_manifest_want(engine, peer, want, day, now, res);
     else
-        serve_chunk_want(engine, peer, want, day, res);
+        serve_chunk_want(engine, peer, want, day, now, res);
 }
 
 

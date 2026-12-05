@@ -86,6 +86,13 @@ void vcs_swarm_log_failure(const struct swarm_download *dl, const char *rule);
 void vcs_swarm_invalid_chunk(struct swarm_download *dl, uint32_t chunk);
 void vcs_swarm_exhaustion_status(const struct swarm_download *dl, struct vcs_swarm_download_status *out);
 
+struct swarm_bundle_progress {
+    uint8_t root[32];
+    uint64_t chunks;
+    bool manifest;
+    bool used;
+};
+
 struct swarm_peer {
     bool used;
     uint64_t id;
@@ -132,6 +139,8 @@ struct swarm_peer {
     struct vcs_swarm_transfer root_xfers[VCS_SWARM_TRANSFER_ROOTS_PER_PEER];
     uint8_t root_xfer_count, root_xfer_next;
     uint32_t root_xfer_evictions;
+    struct swarm_bundle_progress bundle_progress[VCS_SWARM_TRANSFER_ROOTS_PER_PEER];
+    uint8_t bundle_progress_count, bundle_progress_next;
 };
 
 struct swarm_outbound {
@@ -153,6 +162,16 @@ struct swarm_public_entry {
     const char *rule;
     bool dep_scoped;
     bool used;
+};
+
+struct swarm_served_receipt {
+    bool used;
+    uint64_t peer;
+    uint64_t serial;
+    uint8_t root[32];
+    uint8_t peer_prefix[8];
+    uint64_t bytes;
+    uint64_t at;
 };
 
 struct vcs_swarm_engine {
@@ -186,6 +205,10 @@ struct vcs_swarm_engine {
     struct vcs_package_manifest serve_manifest;
     bool serve_loaded;
     struct swarm_public_entry public_cache[VCS_SWARM_PUBLIC_CACHE_SLOTS];
+    struct swarm_served_receipt served[VCS_SWARM_SERVED_RECEIPT_CAP];
+    size_t served_pos;
+    uint64_t served_serial;
+    uint64_t served_evicted;
 };
 
 /* Reasons a node stays silent toward a peer. Each is logged at most once
@@ -246,6 +269,12 @@ bool vcs_swarm_queue_frame(struct vcs_swarm_engine *engine, uint64_t peer,
                            const struct vcs_package_swarm_message *message);
 bool vcs_swarm_public_serveable(struct vcs_swarm_engine *engine,
                                 const uint8_t root[32], const char **rule_out);
+bool vcs_swarm_serve_cache_load(struct vcs_swarm_engine *engine,
+                                const uint8_t root[32]);
+void vcs_swarm_serve_note_object(struct vcs_swarm_engine *engine,
+                                 struct swarm_peer *peer,
+                                 const struct vcs_package_swarm_object *want,
+                                 bool manifest, uint64_t now);
 void vcs_swarm_cancel_outstanding(struct vcs_swarm_engine *engine,
                                   struct swarm_download *dl);
 void vcs_swarm_record_delete_dl(struct vcs_swarm_engine *engine,

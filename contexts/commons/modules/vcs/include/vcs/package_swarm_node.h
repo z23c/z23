@@ -259,6 +259,23 @@ size_t vcs_swarm_engine_root_transfers(
     struct vcs_swarm_root_transfer *out, size_t cap,
     struct vcs_swarm_transfer_coverage *coverage);
 
+/* Completed bundle serves retained by this engine run. One entry means the
+ * manifest and every content byte were serialized for one peer, not that the
+ * peer acknowledged or verified them. The peer is an 8-byte local session-key
+ * prefix. served_count covers only the retained ring; evicted is the global
+ * count of overwritten entries. */
+#define VCS_SWARM_SERVED_RECEIPT_CAP 64u
+struct vcs_swarm_served_status {
+    uint64_t served_count;
+    uint8_t last_served_peer[8];
+    uint64_t last_served_at;
+    uint64_t last_served_bytes;
+    uint64_t evicted;
+};
+bool vcs_swarm_engine_served_status(
+    struct vcs_swarm_engine *engine, const uint8_t root[32],
+    struct vcs_swarm_served_status *out);
+
 bool vcs_swarm_receipt_draft(
     const struct vcs_swarm_transfer *xfer,
     const uint8_t local_pub[33], const uint8_t remote_pub[33],
