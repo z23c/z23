@@ -5,6 +5,7 @@
 #endif
 #include "dev_proof_rootless_engine.h"
 #include "devloop.h"
+#include "platform/private_directory.h"
 #include "platform/state_root.h"
 #include <errno.h>
 #include <stdio.h>
@@ -376,15 +377,36 @@ static bool ensure_worktree_build(const struct zcl_dev_rootless_engine_policy *o
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static bool finish_policy(struct zcl_dev_rootless_engine_policy *out,
-                          const char *state, char *why, size_t cap)
+/* Landing worktree logs can be inside the checkout and open by fd only.
+ * Use the private development state root in that layout. */
+static bool select_child_temp(struct zcl_dev_rootless_engine_policy *out,
+                              const char *dev_state, bool *create)
 {
-    out->policy.scratch_rw_dir = out->paths[0];
+    const char *root = out->worktree[0] ? out->worktree : out->paths[0];
+    char *temp = out->paths[2];
+    *create = !temp[0] || contains(root, temp);
+    if (!*create) return true;
+
+    bool use_logs = !out->logs_fd_only && !contains(root, out->paths[1]);
+    char parent[4096];
+    if (!canonical(use_logs ? out->paths[1] : dev_state, parent, true)) return false;
+    int n = snprintf(temp, sizeof(out->paths[2]), "%s/%s", parent,
+                     use_logs ? "tmp" : "proof-tmp");
+    return n > 0 && (size_t)n < sizeof(out->paths[2]) && !contains(root, temp);
+}
+
+static bool finish_policy(struct zcl_dev_rootless_engine_policy *out,
+                          const char *state, const char *dev_state, char *why, size_t cap)
+{
+    bool create_temp;
+    if (!select_child_temp(out, dev_state, &create_temp))
+        return fail(why, cap, "rootless child temp directory must be outside the checkout");
+    out->policy.scratch_rw_dir = out->paths[2];
     out->policy.extra_rw_dir = out->logs_fd_only ? NULL : out->paths[1];
     out->policy.worktree_ro_dir = out->worktree[0] ? out->worktree : NULL;
-    for (size_t i = 2; i < 4; ++i)
-        if (out->paths[i][0])
-            out->additional_rw_dirs[out->policy.additional_rw_count++] = out->paths[i];
+    out->additional_rw_dirs[out->policy.additional_rw_count++] = out->paths[0];
+    if (out->paths[3][0])
+        out->additional_rw_dirs[out->policy.additional_rw_count++] = out->paths[3];
     out->policy.additional_rw_dirs = out->additional_rw_dirs;
     out->policy.ro_dirs = out->ro_dirs;
     out->policy.allow_exec = true;
@@ -396,6 +418,8 @@ static bool finish_policy(struct zcl_dev_rootless_engine_policy *out,
         return fail(why, cap, "rootless read grants are invalid or overlap protected state");
     if (!ensure_worktree_build(out))
         return fail(why, cap, "rootless landing build directory is invalid");
+    if (create_temp && !platform_private_directory_ensure(out->policy.scratch_rw_dir))
+        return fail(why, cap, "rootless private child temp directory is invalid");
     return true;
 }
 #endif
@@ -420,7 +444,7 @@ bool zcl_dev_rootless_build_policy(const char *generation, const char *logs,
         return fail(why, cap, "rootless landing worktree layout is invalid");
     if (!protected_state(out, state) || !protected_overrides(out))
         return fail(why, cap, "rootless writable grants overlap protected state or cannot resolve it");
-    return finish_policy(out, state, why, cap);
+    return finish_policy(out, state, dev_state, why, cap);
 #endif
 }
 

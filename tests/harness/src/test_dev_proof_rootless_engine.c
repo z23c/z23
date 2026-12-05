@@ -145,6 +145,7 @@ static int check_policy(void)
         ASSERT(engine_fixture_open(&fx, base));
         ASSERT(engine_policy(&fx, &policy, why, sizeof(why)));
         ASSERT(policy.policy.allow_exec);
+        ASSERT_EQ(strcmp(policy.policy.scratch_rw_dir, fx.dir[SCRATCH]), 0);
         ASSERT(!zcl_dev_rootless_build_policy("", fx.dir[LOGS],
                     fx.dir[SCRATCH], fx.dir[STATE], &policy, why, sizeof(why)));
         ASSERT(why[0]);
@@ -209,6 +210,51 @@ _test_next:;
 }
 
 #if defined(__linux__)
+static int check_child_temp(void)
+{
+    int failures = 0;
+    char base[PATH_MAX] = "";
+    TEST("confined source identity temp files stay outside the generation") {
+        struct engine_fixture fx;
+        struct zcl_dev_rootless_engine_policy policy;
+        char why[256], temp[PATH_MAX + 64], log[PATH_MAX + 64], nested[PATH_MAX + 64];
+        ASSERT(engine_make_tmpdir(base, sizeof(base)));
+        ASSERT(engine_fixture_open(&fx, base));
+        snprintf(temp, sizeof(temp), "%s/tmp", fx.dir[LOGS]);
+        snprintf(log, sizeof(log), "%s/child.log", fx.dir[LOGS]);
+        ASSERT(zcl_dev_rootless_build_policy(fx.dir[GENERATION], fx.dir[LOGS],
+            fx.dir[GENERATION], fx.dir[STATE], &policy, why, sizeof(why)));
+        ASSERT_EQ(strcmp(policy.policy.scratch_rw_dir, temp), 0);
+        struct stat st;
+        ASSERT(lstat(temp, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+        if (zcl_dev_proof_rootless_available()) {
+            const char *argv[] = {"/bin/sh", "-ec",
+                "test \"$TMPDIR\" = \"$1\"\n"
+                "work=$(mktemp -d \"$TMPDIR/zcl-source-identity.XXXXXX\")\n"
+                "printf tags > \"$work/index-tags\"\n"
+                "test -z \"$(ls -A)\"\n"
+                "printf build > \"$2\"\n",
+                "sh", temp, fx.file[GENERATION], NULL};
+            struct zcl_dev_proof_step step = {0};
+            const struct zcl_dev_proof_budget budget = zcl_dev_proof_budget_make(5000, 1000);
+            ASSERT(zcl_dev_proof_step_start_confined(&step, fx.dir[GENERATION],
+                log, argv, &budget, &policy.policy));
+            ASSERT_EQ(zcl_dev_proof_steps_wait(&step, 1), 1u);
+            ASSERT_EQ(step.report.rc, 0);
+            ASSERT(access(fx.file[GENERATION], F_OK) == 0);
+        }
+        snprintf(nested, sizeof(nested), "%s/nested", fx.dir[GENERATION]);
+        ASSERT_EQ(mkdir(nested, 0700), 0);
+        ASSERT(zcl_dev_rootless_build_policy(fx.dir[GENERATION], fx.dir[LOGS],
+            nested, fx.dir[STATE], &policy, why, sizeof(why)));
+        ASSERT_EQ(strcmp(policy.policy.scratch_rw_dir, temp), 0);
+        PASS();
+    }
+_test_next:;
+    if (base[0]) (void)test_rm_rf_recursive(base);
+    return failures;
+}
+
 static bool engine_denials_logged(const char *log, size_t expected)
 {
     char output[16384];
@@ -334,6 +380,8 @@ static int check_landing_original_plan(bool production_state)
         ASSERT_EQ(setenv(names[1], dirs[WARM], 1), 0);
         const char *argv[] = {"/bin/sh", "-c",
             "LC_ALL=C; export LC_ALL\n"
+            "case $TMPDIR in \"$PWD\"|\"$PWD\"/*) exit 29;; esac\n"
+            "temp=$(mktemp \"$TMPDIR/original-plan.XXXXXX\") && rm \"$temp\" || exit 29\n"
             "make --no-print-directory dev-proof-producer || exit 20\n"
             "cat \"$1\" >/dev/null || exit 22\n"
             "cat /proc/self/stat /proc/stat /proc/meminfo >/dev/null || exit 24\n"
@@ -451,6 +499,7 @@ static int engine_checks_with_private_state(void)
             setenv("XDG_STATE_HOME", base, 1) == 0) {
             failures = check_armed() + check_policy() + check_exact_child_refusal();
 #if defined(__linux__)
+            failures += check_child_temp();
             failures += check_exact_child(false);
             failures += check_exact_child(true);
             failures += check_landing_original_plan(false);
