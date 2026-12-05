@@ -12,6 +12,7 @@
 #include "base/safe_alloc.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
+#include "net/acme_b64url.h"
 #include "platform/time_compat.h"
 #include "session/fleet_board_proto.h"
 
@@ -137,6 +138,107 @@ bool zcl_app_offer_from_post(const struct json_value *post,
     }
     free(p);
     return ok;
+}
+
+/* ── the z23://app/offer?offer=... URI codec ────────────────────────── */
+
+static const char zao_b64url[65] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/* The payload of one URI: non-empty, only the strict unpadded base64url
+ * alphabet (which already excludes '=', '&', '#', whitespace and every
+ * other URI delimiter), not longer than any encodable offer, and not a
+ * length that encodes no whole byte. */
+static bool zao_uri_payload(const char *b64, size_t *len)
+{
+    size_t n = strspn(b64, zao_b64url);
+    *len = n;
+    return n > 0 && b64[n] == '\0' &&
+           n <= (ZCL_APP_OFFER_TEXT_MAX * 4u + 2u) / 3u && n % 4u != 1u;
+}
+
+static bool zao_canonical_offer(const char *text, size_t len,
+                                char canonical[ZCL_APP_OFFER_TEXT_MAX + 1u])
+{
+    struct zcl_app_offer offer;
+    return len > 0 && len <= ZCL_APP_OFFER_TEXT_MAX &&
+           zcl_app_offer_parse(text, len, &offer) &&
+           zcl_app_offer_format(&offer, canonical, ZCL_APP_OFFER_TEXT_MAX + 1u) &&
+           strlen(canonical) == len && memcmp(canonical, text, len) == 0;
+}
+
+bool zcl_app_offer_uri_format(const char *offer_text, char *out,
+                              size_t out_cap)
+{
+    if (!offer_text || !out || out_cap == 0) {
+        if (out && out_cap) out[0] = '\0';
+        return false;
+    }
+    /* Read and validate into stack scratch before writing out, so overlapping
+     * buffers (including out == offer_text) work safely. */
+    char canonical[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    size_t text_len = strlen(offer_text);
+    size_t prefix_len = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    if (!zao_canonical_offer(offer_text, text_len, canonical) ||
+        out_cap < prefix_len + (text_len * 4u + 2u) / 3u + 1u) {
+        out[0] = '\0';
+        return false;
+    }
+    memcpy(out, ZCL_APP_OFFER_URI_PREFIX, prefix_len);
+    if (acme_b64url_encode(canonical, text_len, out + prefix_len,
+                           out_cap - prefix_len) == 0) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool zcl_app_offer_uri_unwrap(const char *input, char *out, size_t out_cap)
+{
+    if (!input || !out || out_cap == 0) {
+        if (out && out_cap) out[0] = '\0';
+        return false;
+    }
+    size_t prefix_len = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    size_t b64_len = 0;
+    uint8_t wire[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    char canonical[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    size_t decoded = 0;
+    if (strncmp(input, ZCL_APP_OFFER_URI_PREFIX, prefix_len) != 0 ||
+        !zao_uri_payload(input + prefix_len, &b64_len) ||
+        !acme_b64url_decode(input + prefix_len, wire, sizeof(wire), &decoded) ||
+        decoded == 0 || memchr(wire, 0, decoded) || decoded + 1u > out_cap ||
+        !zao_canonical_offer((const char *)wire, decoded, canonical)) {
+        out[0] = '\0';
+        return false;
+    }
+    memcpy(out, canonical, decoded + 1u);
+    return true;
+}
+
+bool zcl_app_offer_parse_text_or_uri(const char *text, size_t len,
+                                     struct zcl_app_offer *o)
+{
+    if (!o)
+        return false;
+    memset(o, 0, sizeof(*o));
+    if (!text || len == 0 || memchr(text, '\0', len))
+        return false;
+    size_t prefix_len = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    if (len <= prefix_len ||
+        strncmp(text, ZCL_APP_OFFER_URI_PREFIX, prefix_len) != 0)
+        return zcl_app_offer_parse(text, len, o);
+    if (len >= ZCL_APP_OFFER_URI_MAX)
+        return false;
+    /* The URI branch needs a NUL-terminated string; copy before unwrapping
+     * so a caller's fixed-length span needs no terminator of its own. */
+    char uri[ZCL_APP_OFFER_URI_MAX];
+    memcpy(uri, text, len);
+    uri[len] = '\0';
+    char offer_text[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    if (!zcl_app_offer_uri_unwrap(uri, offer_text, sizeof(offer_text)))
+        return false;
+    return zcl_app_offer_parse(offer_text, strlen(offer_text), o);
 }
 
 /* ── the catalog ─────────────────────────────────────────────────────── */

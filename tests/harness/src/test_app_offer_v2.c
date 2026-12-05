@@ -1,5 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: Pin legacy offer bytes, canonical v2 routes and consent hashes. */
+ * Purpose: Pin legacy offer bytes, canonical v2 routes, the z23://app/offer
+ * QR URI codec and consent hashes. */
+#include "command/native_app_offer.h"
+#include "net/acme_b64url.h"
 #include "vcs/app_offer.h"
 #include <stdio.h>
 #include <string.h>
@@ -227,11 +230,170 @@ static int aoff2_legacy_bounds_tests(void)
     return 0;
 }
 
+static int aoff2_uri_tests(void)
+{
+    /* AOFF2_OLD is 436 bytes: 436 % 3 == 1, so its base64url payload is
+     * 582 chars ending in one two-character group (582 % 4 == 2) whose
+     * second character carries two data bits and four pad bits. */
+    static const char *const bad[] = {
+        "z23://app/offer?offer",
+        "z23://app/offer?offers=ew",
+        "z23://App/offer?offer=ew",
+        "z23://app/offers?offer=ew",
+        "z23://apps/offer?offer=ew",
+        "https://app/offer?offer=ew",
+        " z23://app/offer?offer=ew",
+        "z23://app/offer?offer=ew ",
+        "z23://app/offer?offer=ew\t",
+        "z23://app/offer?offer=ew\n",
+        "z23://app/offer?offer=ew&foo=bar",
+        "z23://app/offer?offer=ew&",
+        "z23://app/offer?offer=ew#x",
+        "z23://app/offer?offer=ew%",
+        "z23://app/offer?offer=ew+",
+        "z23://app/offer?offer=ew/",
+        "z23://app/offer?offer=",      /* empty payload */
+        "z23://app/offer?offer=A",     /* 1 mod 4: no whole byte */
+        "z23://app/offer?offer=ewA",   /* "{\0": NUL inside the payload */
+        "z23://app/offer?offer=AAAA",  /* three NUL bytes */
+        "z23://app/offer?offer=ew",    /* "{": not a valid offer */
+        "z23://app/offer?offer=e30",   /* "{}": not a valid offer */
+        AOFF2_OLD                      /* a raw offer is not a URI */
+    };
+    static const char reordered[] =
+        "{\"schema\":\"zcl.app_offer.v1\",\"root\":\"" AOFF2_HASH
+        "\",\"name\":\"org/pkg\",\"publisher\":\"" AOFF2_PUB
+        "\",\"carrier\":\"" AOFF2_HASH "\",\"sha256\":\"" AOFF2_HASH
+        "\",\"size\":1,\"onion\":\"" AOFF2_ONION "\"}";
+    static const char nul_input[] = "z23://app/offer?offer=ew\0junk";
+    const size_t prefix_len = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    const size_t old_len = sizeof(AOFF2_OLD) - 1u;
+    const size_t payload_len = (old_len * 4u + 2u) / 3u;
+    char uri[ZCL_APP_OFFER_URI_MAX];
+    char scratch[ZCL_APP_OFFER_URI_MAX + 1u];
+    char text[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    struct zcl_app_offer direct, via;
+    unsigned char zero[sizeof(via)] = {0};
+
+    /* Round trip: format -> unwrap -> the exact original offer text. */
+    AOFF2_CHECK(zcl_app_offer_uri_format(AOFF2_OLD, uri, sizeof(uri)));
+    AOFF2_CHECK(strlen(uri) == prefix_len + payload_len);
+    AOFF2_CHECK(strncmp(uri, ZCL_APP_OFFER_URI_PREFIX, prefix_len) == 0);
+    AOFF2_CHECK(strpbrk(uri + prefix_len, "=&# \t\n") == NULL);
+    AOFF2_CHECK(zcl_app_offer_uri_unwrap(uri, text, sizeof(text)));
+    AOFF2_CHECK(strcmp(text, AOFF2_OLD) == 0);
+
+    /* The same struct, parsed from raw text or from the wrapped URI. */
+    AOFF2_CHECK(zcl_app_offer_parse(AOFF2_OLD, old_len, &direct));
+    AOFF2_CHECK(zcl_app_offer_parse_text_or_uri(AOFF2_OLD, old_len, &via));
+    AOFF2_CHECK(memcmp(&direct, &via, sizeof(direct)) == 0);
+    AOFF2_CHECK(zcl_app_offer_parse_text_or_uri(uri, strlen(uri), &via));
+    AOFF2_CHECK(memcmp(&direct, &via, sizeof(direct)) == 0);
+    AOFF2_CHECK(via.size == 1);
+    AOFF2_CHECK(strcmp(via.name, "org/pkg") == 0);
+
+    /* Strict refusals, each leaving out[0] cleared. */
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        text[0] = 'X';
+        AOFF2_CHECK(!zcl_app_offer_uri_unwrap(bad[i], text, sizeof(text)));
+        AOFF2_CHECK(text[0] == 0);
+    }
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(NULL, text, sizeof(text)));
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(uri, NULL, sizeof(text)));
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(uri, text, 0));
+
+    /* '=' padding is refused, even in the standard padded spelling. */
+    AOFF2_CHECK(snprintf(scratch, sizeof(scratch), "%s==", uri) > 0);
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(scratch, text, sizeof(text)));
+    AOFF2_CHECK(text[0] == 0);
+
+    /* Non-canonical trailing bits: flip only the pad bits of the final
+     * two-character group, so a lenient decoder would still read the exact
+     * same valid offer and only the strict rule can refuse it. */
+    AOFF2_CHECK(payload_len % 4u == 2u);
+    memcpy(scratch, uri, strlen(uri) + 1u);
+    AOFF2_CHECK(scratch[strlen(scratch) - 1u] == 'Q');
+    scratch[strlen(scratch) - 1u] = 'R';
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(scratch, text, sizeof(text)));
+    AOFF2_CHECK(text[0] == 0);
+
+    /* A payload longer than any encodable offer is refused. */
+    memcpy(scratch, ZCL_APP_OFFER_URI_PREFIX, prefix_len);
+    memset(scratch + prefix_len, 'A',
+           (ZCL_APP_OFFER_TEXT_MAX * 4u + 2u) / 3u + 1u);
+    scratch[prefix_len + (ZCL_APP_OFFER_TEXT_MAX * 4u + 2u) / 3u + 1u] = '\0';
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(scratch, text, sizeof(text)));
+
+    /* Buffer bounds: one byte short is a refusal, exact fit is not. */
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(uri, text, old_len));
+    AOFF2_CHECK(zcl_app_offer_uri_unwrap(uri, text, old_len + 1u));
+    AOFF2_CHECK(strcmp(text, AOFF2_OLD) == 0);
+    AOFF2_CHECK(!zcl_app_offer_uri_format(AOFF2_OLD, scratch, strlen(uri)));
+    AOFF2_CHECK(zcl_app_offer_uri_format(AOFF2_OLD, scratch,
+                                         strlen(uri) + 1u));
+    AOFF2_CHECK(strcmp(scratch, uri) == 0);
+
+    /* format refuses NULL, empty, invalid and non-canonical offers. */
+    AOFF2_CHECK(!zcl_app_offer_uri_format(NULL, scratch, sizeof(scratch)));
+    AOFF2_CHECK(!zcl_app_offer_uri_format("", scratch, sizeof(scratch)));
+    AOFF2_CHECK(!zcl_app_offer_uri_format("{}", scratch, sizeof(scratch)));
+    AOFF2_CHECK(!zcl_app_offer_uri_format(AOFF2_WIRE, scratch, sizeof(scratch)));
+    AOFF2_CHECK(!zcl_app_offer_uri_format(AOFF2_OLD, NULL, sizeof(scratch)));
+    AOFF2_CHECK(!zcl_app_offer_uri_format(AOFF2_OLD, scratch, 0));
+    AOFF2_CHECK(scratch[0] == 0);
+    /* A reordered offer parses but is not the canonical spelling. */
+    AOFF2_CHECK(zcl_app_offer_parse(reordered, sizeof(reordered) - 1u, &via));
+    AOFF2_CHECK(!zcl_app_offer_uri_format(reordered, scratch, sizeof(scratch)));
+    AOFF2_CHECK(scratch[0] == 0);
+
+    /* text_or_uri: raw text, valid URIs, and refusals with a zeroed offer. */
+    AOFF2_CHECK(!zcl_app_offer_parse_text_or_uri(nul_input,
+                  sizeof(nul_input) - 1u, &via));
+    AOFF2_CHECK(memcmp(&via, zero, sizeof(via)) == 0);
+    AOFF2_CHECK(!zcl_app_offer_parse_text_or_uri(NULL, 0, &via));
+    AOFF2_CHECK(!zcl_app_offer_parse_text_or_uri(AOFF2_OLD, 0, &via));
+    AOFF2_CHECK(!zcl_app_offer_parse_text_or_uri("z23://app/offer?offer=ew",
+                  strlen("z23://app/offer?offer=ew"), &via));
+    AOFF2_CHECK(!zcl_app_offer_parse_text_or_uri(AOFF2_WIRE,
+                  sizeof(AOFF2_WIRE) - 1u, &via));
+    AOFF2_CHECK(snprintf(scratch, sizeof(scratch), "%s=", uri) > 0);
+    AOFF2_CHECK(!zcl_app_offer_parse_text_or_uri(scratch, strlen(scratch), &via));
+    AOFF2_CHECK(memcmp(&via, zero, sizeof(via)) == 0);
+    return 0;
+}
+
+static int aoff2_uri_canon_and_overlap_tests(void)
+{
+    static const char reordered[] =
+        "{\"schema\":\"zcl.app_offer.v1\",\"root\":\"" AOFF2_HASH
+        "\",\"name\":\"org/pkg\",\"publisher\":\"" AOFF2_PUB
+        "\",\"carrier\":\"" AOFF2_HASH "\",\"sha256\":\"" AOFF2_HASH
+        "\",\"size\":1,\"onion\":\"" AOFF2_ONION "\"}";
+    char buf[ZCL_APP_OFFER_URI_MAX + 64u];
+    char out[ZCL_APP_OFFER_TEXT_MAX + 1u];
+    size_t prefix_len = sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u;
+    /* Non-canonical (reordered) offer wrapped as base64url must be refused. */
+    memcpy(buf, ZCL_APP_OFFER_URI_PREFIX, prefix_len);
+    AOFF2_CHECK(acme_b64url_encode(reordered, sizeof(reordered) - 1u,
+                                   buf + prefix_len,
+                                   sizeof(buf) - prefix_len) > 0);
+    AOFF2_CHECK(!zcl_app_offer_uri_unwrap(buf, out, sizeof(out)));
+    AOFF2_CHECK(out[0] == 0);
+    /* In-place overlapping format and unwrap (out == in) round-trip cleanly. */
+    AOFF2_CHECK(snprintf(buf, sizeof(buf), "%s", AOFF2_OLD) > 0);
+    AOFF2_CHECK(zcl_app_offer_uri_format(buf, buf, sizeof(buf)));
+    AOFF2_CHECK(strncmp(buf, ZCL_APP_OFFER_URI_PREFIX, prefix_len) == 0);
+    AOFF2_CHECK(zcl_app_offer_uri_unwrap(buf, buf, sizeof(buf)));
+    AOFF2_CHECK(strcmp(buf, AOFF2_OLD) == 0);
+    return 0;
+}
+
 int test_app_offer_v2(void);
 int test_app_offer_v2(void)
 {
     return aoff2_legacy_tests() + aoff2_round_trip_tests()
          + aoff2_bad_wire_tests() + aoff2_endpoint_tests()
-         + aoff2_mutation_tests() + aoff2_bounds_tests()
-         + aoff2_legacy_bounds_tests();
+         + aoff2_uri_tests() + aoff2_uri_canon_and_overlap_tests()
+         + aoff2_mutation_tests()
+         + aoff2_bounds_tests() + aoff2_legacy_bounds_tests();
 }

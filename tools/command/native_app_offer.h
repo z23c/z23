@@ -79,6 +79,37 @@ bool zcl_app_offer_format(const struct zcl_app_offer *o, char *out,
 bool zcl_app_offer_parse(const char *text, size_t len,
                          struct zcl_app_offer *o);
 
+/* ── the z23://app/offer?offer=... QR URI codec ─────────────────────────── */
+
+/* One app offer as one scannable URI: the exact prefix, then the canonical
+ * offer text as strict unpadded RFC 4648 §5 base64url. No query parameters,
+ * fragments, '=' padding or whitespace ever appear. */
+#define ZCL_APP_OFFER_URI_PREFIX "z23://app/offer?offer="
+/* Prefix + base64url of ZCL_APP_OFFER_TEXT_MAX bytes + the NUL. */
+#define ZCL_APP_OFFER_URI_MAX \
+    ((sizeof(ZCL_APP_OFFER_URI_PREFIX) - 1u) + \
+     ((ZCL_APP_OFFER_TEXT_MAX * 4u + 2u) / 3u) + 1u)
+
+/* Wrap one canonical offer text (it parses strictly and zcl_app_offer_format
+ * reproduces it byte for byte) as one URI; `out` may overlap `offer_text`.
+ * False (and out[0]='\0' when writable) for NULL, an empty, invalid or
+ * non-canonical offer, or an insufficient out_cap. */
+bool zcl_app_offer_uri_format(const char *offer_text, char *out,
+                              size_t out_cap);
+
+/* Strict unwrap: `input` must be exactly the prefix plus strict unpadded
+ * base64url (canonical trailing bits; no '=', '&', '#', whitespace or any
+ * other delimiter) whose bytes are one NUL-free valid offer text, written
+ * to `out` with its NUL. False (and out[0]='\0' when writable) otherwise. */
+bool zcl_app_offer_uri_unwrap(const char *input, char *out, size_t out_cap);
+
+/* Parse either raw canonical offer text or one exact
+ * z23://app/offer?offer=... URI into the same struct zcl_app_offer_parse
+ * fills, so a scanned QR code needs no extra plumbing at any caller.
+ * False (and `o` zeroed) for anything else, including an embedded NUL. */
+bool zcl_app_offer_parse_text_or_uri(const char *text, size_t len,
+                                     struct zcl_app_offer *o);
+
 /* One post object as fleet.board.list renders it: true only when its
  * signature verifies here, it is a public kind=offer post in room `apps`
  * and its text is a well-formed entry. */
