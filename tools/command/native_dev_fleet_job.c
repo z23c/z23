@@ -625,6 +625,7 @@ static bool fj_place_rank_row(struct json_value *arr, const struct fj_row *m,
               json_push_kv_int(&row, "jobs_queued", m->queued) &&
               json_push_kv_int(&row, "rtt_ms", m->rtt_ms) &&
               fj_place_gpu_summary(&row, m, constrained);
+    if (ok && m->arch[0]) ok = json_push_kv_str(&row, "arch", m->arch);
     if (ok && m->eligible) ok = json_push_kv_int(&row, "score", m->score);
     if (ok && !m->eligible) ok = json_push_kv_str(&row, "exclude_reason", m->exclude);
     if (ok) ok = json_push_back(arr, &row);
@@ -656,6 +657,7 @@ static bool fj_place_selected(struct zcl_command_reply *reply, const struct fj_r
               json_push_kv_int(&sel, "rtt_ms", m->rtt_ms) &&
               fj_place_gpu_summary(&sel, m, constrained) &&
               json_push_kv_str(&sel, "reason", reason);
+    if (ok && m->arch[0]) ok = json_push_kv_str(&sel, "arch", m->arch);
     if (ok) ok = json_push_kv(&reply->data, "selected", &sel);
     json_free(&sel);
     return ok;
@@ -813,13 +815,15 @@ static bool fj_auto_summary(struct json_value *summary, const struct fj_placemen
     char reason[160];
     fj_place_reason(reason, m);
     json_set_object(summary);
-    return json_push_kv_bool(summary, "auto_selected", true) &&
-           json_push_kv_str(summary, "selected_peer", m->peer) &&
-           json_push_kv_int(summary, "score", m->score) &&
-           json_push_kv_str(summary, "reason", reason) &&
-           fj_place_gpu_summary(summary, m, constrained) &&
-           json_push_kv_int(summary, "eligible_count", (int64_t)p->eligible) &&
-           json_push_kv_int(summary, "considered_count", (int64_t)p->count);
+    bool ok = json_push_kv_bool(summary, "auto_selected", true) &&
+              json_push_kv_str(summary, "selected_peer", m->peer) &&
+              json_push_kv_int(summary, "score", m->score) &&
+              json_push_kv_str(summary, "reason", reason) &&
+              fj_place_gpu_summary(summary, m, constrained) &&
+              json_push_kv_int(summary, "eligible_count", (int64_t)p->eligible) &&
+              json_push_kv_int(summary, "considered_count", (int64_t)p->count);
+    if (ok && m->arch[0]) ok = json_push_kv_str(summary, "arch", m->arch);
+    return ok;
 }
 
 static void fj_auto_start(const struct zcl_command_request *request,

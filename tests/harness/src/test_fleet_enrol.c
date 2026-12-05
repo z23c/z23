@@ -1936,6 +1936,19 @@ static bool fd_pcn_row_live(const struct json_value *row, const char *detail)
     return strcmp(fd_cstr(row, "detail"), detail) == 0 && fd_ascii_line(detail);
 }
 
+static bool fd_pcn_arch_matches(const struct json_value *vitals,
+                                const struct json_value *obj)
+{
+    const struct json_value *arch = json_get(vitals, "arch");
+    const char *arch_str = arch && arch->type == JSON_STR ? json_get_str(arch) : "";
+    size_t arch_len = strlen(arch_str);
+    bool arch_valid = arch_len > 0 && arch_len < 32 &&
+                      strspn(arch_str, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                       "abcdefghijklmnopqrstuvwxyz0123456789._-") == arch_len;
+    return arch_valid ? fd_same_json(arch, json_get(obj, "arch"))
+                      : json_get(obj, "arch") == NULL;
+}
+
 static bool fd_pcn_fields_match(const struct json_value *vitals,
                                 const struct json_value *obj)
 {
@@ -1950,6 +1963,8 @@ static bool fd_pcn_fields_match(const struct json_value *vitals,
     if (!fd_same_json(json_get(vitals, "gpu_vendor"), json_get(obj, "gpu_vendor")))
         return false;
     if (!fd_same_json(json_get(vitals, "gpu_vram_mb"), json_get(obj, "gpu_vram_mb")))
+        return false;
+    if (!fd_pcn_arch_matches(vitals, obj))
         return false;
     policy = json_get(obj, "route_policy_default");
     return policy && policy->type == JSON_STR &&
@@ -2108,6 +2123,35 @@ static int test_fd_pcn_format(void)
             ASSERT(shape);
             ASSERT_STR_EQ(got, cases[i]->detail);
             ASSERT(fd_ascii_line(got));
+        }
+        PASS();
+    }
+
+    TEST("fleet doctor: pcn_compute emits only a valid canonical arch") {
+        static const char *const arches[] = {
+            "x86_64", "aarch64", NULL, "", "x86 64", "x86/64",
+            "01234567890123456789012345678901"
+        };
+        char detail[160];
+        for (size_t i = 0; i < sizeof(arches) / sizeof(arches[0]); i++) {
+            struct json_value data;
+            struct json_value obj;
+            const struct json_value *arch;
+            fd_pcn_synth(&data, false, 0, "none", true, 0);
+            if (arches[i])
+                ASSERT(json_push_kv_str(&data, "arch", arches[i]));
+            ASSERT(zcl_fleet_doctor_test_pcn(true, &data, detail, sizeof(detail), &obj));
+            arch = json_get(&obj, "arch");
+            if (i < 2) {
+                ASSERT(arch && arch->type == JSON_STR);
+                ASSERT_STR_EQ(json_get_str(arch), arches[i]);
+                ASSERT_EQ(obj.num_children, 6);
+            } else {
+                ASSERT(!arch);
+                ASSERT_EQ(obj.num_children, 5);
+            }
+            json_free(&data);
+            json_free(&obj);
         }
         PASS();
     } _test_next:;

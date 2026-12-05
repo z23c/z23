@@ -127,14 +127,15 @@ static int fjt_require_gpu(void)
             "[{\"peer\":\"cpu-fast\",\"reachable\":true,\"spare_cores_centi\":1600,"
             "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null},"
             "{\"peer\":\"gpu24\",\"slot\":\"/opt/z23-dev\",\"reachable\":true,"
-            "\"spare_cores_centi\":800,\"gpu_count\":1,\"gpu_available\":true,"
-            "\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576}]}"));
+            "\"arch\":\"x86_64\",\"spare_cores_centi\":800,\"gpu_count\":1,"
+            "\"gpu_available\":true,\"gpu_vendor\":\"nvidia\",\"gpu_vram_mb\":24576}]}"));
         zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT_EQ(fjt_transport_calls, 1);
         ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "peer")), "gpu24");
         const struct json_value *placement = json_get(&c.reply.data, "placement");
         ASSERT_STR_EQ(json_get_str(json_get(placement, "selected_peer")), "gpu24");
+        ASSERT_STR_EQ(json_get_str(json_get(placement, "arch")), "x86_64");
         ASSERT(fjt_bool(placement, "gpu_available"));
         ASSERT_EQ(fjt_int(placement, "gpu_count"), 1);
         ASSERT_EQ(fjt_int(placement, "gpu_vram_mb"), 24576);
@@ -415,6 +416,36 @@ _test_next:;
     return failures;
 }
 
+static int fjt_arch_visibility(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job placement: ranking and selected expose candidate arch") {
+        struct fjt_call c;
+        const struct json_value *selected;
+        ASSERT(fjt_begin(&c,
+            "{\"operation\":\"place\",\"required_arch\":\"x86_64\",\"candidates\":["
+            "{\"peer\":\"match\",\"arch\":\"x86_64\",\"reachable\":true,"
+            "\"spare_cores_centi\":800},"
+            "{\"peer\":\"mismatch\",\"arch\":\"aarch64\",\"reachable\":true,"
+            "\"spare_cores_centi\":1600},"
+            "{\"peer\":\"legacy\",\"reachable\":true,\"spare_cores_centi\":1200}]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        selected = json_get(&c.reply.data, "selected");
+        ASSERT_STR_EQ(json_get_str(json_get(selected, "arch")), "x86_64");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "arch"), "x86_64");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "peer"), "mismatch");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "arch"), "aarch64");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "exclude_reason"), "arch_mismatch");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 2, "peer"), "legacy");
+        ASSERT(!json_get(fjt_rank(&c, 2), "arch"));
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_dev_fleet_job(void);
 int test_dev_fleet_job(void)
 {
@@ -424,6 +455,7 @@ int test_dev_fleet_job(void)
     failures += fjt_malformed();
     failures += fjt_roster_place();
     failures += fjt_default_and_ties();
+    failures += fjt_arch_visibility();
     if (!failures) printf("test_dev_fleet_job: all passed\n");
     else printf("test_dev_fleet_job: %d FAILED\n", failures);
     return failures;

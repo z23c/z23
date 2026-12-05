@@ -18,7 +18,7 @@
  *   pairings_total, pairings[] {peer_master_fingerprint, state, expires_at},
  *   wiki_pages, noise_fingerprint_sha3,
  *   pcn_compute {gpu_available, gpu_count, gpu_vendor, gpu_vram_mb,
- *   route_policy_default}.
+ *   route_policy_default, arch?}.
  *
  * state is ok | missing | blocked | unknown. A check that needs the running
  * node is "blocked" while no node answers, never guessed. The mail,
@@ -709,7 +709,22 @@ struct fd_pcn {
     int64_t count;
     int64_t vram;
     char vendor[16];
+    char arch[32];
 };
+
+static bool fd_pcn_arch_clean(const char *raw)
+{
+    size_t n = strlen(raw);
+    if (n == 0 || n > 31)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
 
 static void fd_pcn_vendor(char *out, size_t cap, const char *raw)
 {
@@ -749,6 +764,9 @@ static void fd_pcn_load(const struct fd_sub *s, struct fd_pcn *out)
     if (out->count < 0)
         out->count = 0;
     fd_pcn_vendor(out->vendor, sizeof(out->vendor), fd_str(data, "gpu_vendor"));
+    const char *arch = fd_str(data, "arch");
+    if (fd_pcn_arch_clean(arch))
+        (void)snprintf(out->arch, sizeof(out->arch), "%s", arch);
     vram = json_get(data, "gpu_vram_mb");
     if (vram && vram->type == JSON_INT) {
         out->vram_int = true;
@@ -809,6 +827,8 @@ static void fd_pcn_fill(struct json_value *obj, const struct fd_pcn *facts)
     else
         fd_push_pcn_null(obj, "gpu_vram_mb");
     (void)json_push_kv_str(obj, "route_policy_default", FD_ROUTE_DEFAULT);
+    if (facts->arch[0])
+        (void)json_push_kv_str(obj, "arch", facts->arch);
 }
 
 static void fd_push_pcn_compute(const struct fd_ctx *ctx, struct json_value *out)
