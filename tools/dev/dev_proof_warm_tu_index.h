@@ -107,7 +107,7 @@ struct zcl_dev_warm_tu_ledger {
     struct zcl_frame storage;
 };
 
-/* Linux reader for a fresh output. A false return leaves it empty.
+/* Linux reader for a fresh output, capped at 64 MiB. A false return leaves it empty.
  * Skips incomplete, malformed, oversize and excess unique lines. The latest
  * valid record for each retained output wins. Free the result before reuse. */
 bool zcl_dev_warm_tu_ledger_load(const char *path, struct zcl_dev_warm_tu_ledger *out);
@@ -119,5 +119,15 @@ void zcl_dev_warm_tu_ledger_free(struct zcl_dev_warm_tu_ledger *ledger);
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger(
     const char *store, const uint8_t build_system_id[32], const char *worktree,
     const char *epoch, const char *const *envp, const struct zcl_dev_warm_tu_ledger *ledger);
+
+/* Replay a trusted prior recipe ledger for the same build profile and epoch
+ * spelling in a new worktree. The caller pins the compiler argv[0], owns a
+ * stable source snapshot and exclusive output access, and ensures the recorded
+ * recipes are still intended by Make. Output parents must already exist.
+ * Malformed rows count as refusals. A ledger that cannot be opened or loaded
+ * counts as one refusal. Cache contents are independently verified. */
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger_replay(
+    const char *store, const uint8_t build_system_id[32], const char *worktree,
+    const char *epoch, const char *compiler, const char *ledger_path);
 
 #endif

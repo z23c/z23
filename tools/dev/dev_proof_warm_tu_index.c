@@ -475,16 +475,22 @@ static bool epoch_arg_is(const struct zcl_action_root_request *action,
     return value && strcmp(value, expected) == 0;
 }
 
-static bool epoch_paths_match(const struct zcl_action_root_request *action,
-    const struct zcl_dev_warm_tu_epoch_unit *unit, struct epoch_paths *paths)
+static bool epoch_paths_format(const struct zcl_dev_warm_tu_epoch_unit *unit,
+    struct epoch_paths *paths)
 {
-    size_t len = strlen(unit->object);
     int obj = snprintf(paths->object, sizeof(paths->object), "%s/%s",
                        unit->epoch, unit->object);
     int dep = snprintf(paths->dep, sizeof(paths->dep), "%s/%s",
                        unit->epoch, unit->depfile);
     return obj > 0 && (size_t)obj < sizeof(paths->object) &&
-        dep == obj && len > 2 && strlen(unit->depfile) == len &&
+        dep > 0 && (size_t)dep < sizeof(paths->dep);
+}
+
+static bool epoch_paths_match(const struct zcl_action_root_request *action,
+    const struct zcl_dev_warm_tu_epoch_unit *unit, struct epoch_paths *paths)
+{
+    size_t len = strlen(unit->object);
+    return epoch_paths_format(unit, paths) && len > 2 && strlen(unit->depfile) == len &&
         strcmp(unit->object + len - 2, ".o") == 0 &&
         strcmp(unit->depfile + len - 2, ".d") == 0 &&
         memcmp(unit->object, unit->depfile, len - 2) == 0 &&
@@ -669,6 +675,7 @@ void zcl_dev_warm_tu_ledger_free(struct zcl_dev_warm_tu_ledger *ledger)
 
 #if defined(__linux__)
 #define LEDGER_LINE_CAP (16u * 1024u)
+#define LEDGER_FILE_CAP (64 * 1024 * 1024)
 #define LEDGER_SLOTS (2u * ZCL_DEV_WARM_TU_EPOCH_MAX_UNITS)
 
 static bool ledger_path(const char *path)
@@ -825,7 +832,8 @@ static FILE *ledger_open(const char *path, off_t *size)
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
-    FILE *file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    FILE *file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size >= 0 && st.st_size <= LEDGER_FILE_CAP ? fdopen(fd, "rb") : NULL;
     if (file) *size = st.st_size;
     else (void)close(fd);
     return file;
@@ -920,35 +928,58 @@ static bool ledger_matches_replay(const struct zcl_action_root_request *action,
     return true;
 }
 
-static enum zcl_dev_warm_tu_status ledger_seed_row(const char *store, const uint8_t build[32],
-    const char *worktree, const char *epoch, const char *const *envp,
-    const struct zcl_dev_warm_tu_ledger_entry *row)
+static enum zcl_dev_warm_tu_status ledger_seed_prepared(const char *store,
+    const uint8_t build[32], const struct zcl_dev_warm_tu_epoch_unit *unit,
+    const struct zcl_action_root_request *action, const struct zcl_action_root_request *replay)
 {
-    const struct zcl_action_root_request *replay = row->replay;
-    if (!row->keep_system_deps || row->argc < 2 || row->argc > 256 || !epoch_action(replay) ||
-        strcmp(row->compiler, replay->argv[0]) || strcmp(row->argv[0], replay->argv[0]))
+    struct zcl_compile_observation *observation = NULL;
+    struct zcl_action_root_result diagnostic = {0};
+    if (!replay && zcl_compile_observation_prepare_replay(action->root, action->argv,
+            action->argc, action->depfile, &observation, &diagnostic))
+        replay = zcl_compile_observation_request(observation);
+    enum zcl_dev_warm_tu_status status = replay && ledger_matches_replay(action, replay) ?
+        zcl_dev_warm_tu_seed_epoch(store, build, unit, replay) : ZCL_DEV_WARM_TU_REFUSED;
+    zcl_compile_observation_close(observation);
+    zcl_action_root_result_free(&diagnostic);
+    return status;
+}
+
+static enum zcl_dev_warm_tu_status ledger_seed_row(const char *store, const uint8_t build[32],
+    const char *worktree, const char *epoch,
+    const struct zcl_dev_warm_tu_ledger_entry *row, const char *compiler)
+{
+    if (!row->keep_system_deps || row->argc < 2 || row->argc > 256 ||
+        strcmp(row->compiler, compiler) || strcmp(row->argv[0], compiler))
         return ZCL_DEV_WARM_TU_REFUSED;
-    if (!replay->child_env || !ledger_env_matches(replay->child_env, envp))
-        return ZCL_DEV_WARM_TU_MISS;
     struct zcl_dev_warm_tu_epoch_unit unit = {
-        .epoch = epoch, .object = ledger_output(row->published_object, worktree, epoch),
-        .depfile = ledger_output(row->published_depfile, worktree, epoch),
+        .epoch = epoch, .object = ledger_output(row->published_object, row->cwd, epoch),
+        .depfile = ledger_output(row->published_depfile, row->cwd, epoch),
         .source = dep_path(row->cwd, row->source, false),
     };
     if (!unit.object || !unit.depfile || !unit.source) return ZCL_DEV_WARM_TU_REFUSED;
     struct epoch_paths paths;
-    snprintf(paths.object, sizeof(paths.object), "%s/%s", epoch, unit.object);
-    snprintf(paths.dep, sizeof(paths.dep), "%s/%s", epoch, unit.depfile);
-    const char *argv[257] = {replay->argv[0]};
+    if (!epoch_paths_format(&unit, &paths)) return ZCL_DEV_WARM_TU_REFUSED;
+    const char *argv[257] = {compiler};
     struct zcl_frame scratch = {0};
     struct zcl_action_root_request action;
-    bool ready = ledger_replay_argv(&scratch, row, worktree, &action, &paths, argv) &&
-        ledger_matches_replay(&action, replay) &&
-        epoch_relocatable_row(worktree, epoch, &unit, replay);
-    enum zcl_dev_warm_tu_status status = ready ?
-        zcl_dev_warm_tu_seed_epoch(store, build, &unit, replay) : ZCL_DEV_WARM_TU_REFUSED;
+    enum zcl_dev_warm_tu_status status = ZCL_DEV_WARM_TU_REFUSED;
+    if (ledger_replay_argv(&scratch, row, worktree, &action, &paths, argv) &&
+        epoch_relocatable_row(worktree, epoch, &unit, &action) &&
+        epoch_paths_match(&action, &unit, &paths))
+        status = ledger_seed_prepared(store, build, &unit, &action, row->replay);
     zcl_frame_free(&scratch);
     return status;
+}
+
+static enum zcl_dev_warm_tu_status ledger_seed_legacy_row(const char *store,
+    const uint8_t build[32], const char *worktree, const char *epoch, const char *const *envp,
+    const struct zcl_dev_warm_tu_ledger_entry *row)
+{
+    const struct zcl_action_root_request *replay = row->replay;
+    if (!epoch_action(replay)) return ZCL_DEV_WARM_TU_REFUSED;
+    if (!replay->child_env || !ledger_env_matches(replay->child_env, envp))
+        return ZCL_DEV_WARM_TU_MISS;
+    return ledger_seed_row(store, build, worktree, epoch, row, replay->argv[0]);
 }
 
 #endif
@@ -964,10 +995,33 @@ struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger(
         !zcl_action_root_builtin_dir_canonical(worktree)) return stats;
     stats.refused = 0;
     for (size_t i = 0; i < ledger->count; ++i)
-        epoch_count(&stats, ledger_seed_row(store, build_system_id, worktree, epoch, envp,
-                                          &ledger->entries[i]));
+        epoch_count(&stats, ledger_seed_legacy_row(store, build_system_id, worktree, epoch,
+                                                 envp, &ledger->entries[i]));
 #else
     (void)store; (void)build_system_id; (void)worktree; (void)epoch; (void)envp;
 #endif
     return stats;
+}
+
+struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_epoch_from_ledger_replay(
+    const char *store, const uint8_t build_system_id[32], const char *worktree,
+    const char *epoch, const char *compiler, const char *ledger_path)
+{
+#if defined(__linux__)
+    struct zcl_dev_warm_tu_ledger ledger;
+    if (store && build_system_id && compiler && compiler[0] == '/' &&
+        epoch_relative(epoch) && zcl_action_root_builtin_dir_canonical(worktree) &&
+        zcl_dev_warm_tu_ledger_load(ledger_path, &ledger)) {
+        struct zcl_dev_warm_tu_stats stats = {.refused = ledger.skipped};
+        for (size_t i = 0; i < ledger.count; ++i)
+            epoch_count(&stats, ledger_seed_row(store, build_system_id, worktree, epoch,
+                                              &ledger.entries[i], compiler));
+        zcl_dev_warm_tu_ledger_free(&ledger);
+        return stats;
+    }
+#else
+    (void)store; (void)build_system_id; (void)worktree; (void)epoch;
+    (void)compiler; (void)ledger_path;
+#endif
+    return (struct zcl_dev_warm_tu_stats){.refused = 1};
 }
