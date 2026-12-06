@@ -6,6 +6,7 @@
 
 bool chain_snapshot_validate(struct chain_snapshot *snap)
 {
+    if (!snap) return false;
     snap->src_valid = false;
     memset(&snap->blocks, 0, sizeof(snap->blocks));
     memset(&snap->index, 0, sizeof(snap->index));
@@ -19,6 +20,12 @@ bool chain_snapshot_validate(struct chain_snapshot *snap)
         char msg[512];
         ar_errors_full_messages(&errors, msg, sizeof(msg));
         printf("chain_snapshot: Cannot check the snapshot: %s. Choose source and destination folders.\n", msg);
+        return false;
+    }
+
+    if (strlen(snap->src_dir) > sizeof(snap->index_src) - sizeof("/blocks/index") ||
+        strlen(snap->dst_dir) > sizeof(snap->index_dst) - sizeof("/blocks/index")) {
+        printf("chain_snapshot: source or destination path is too long.\n");
         return false;
     }
 
@@ -63,6 +70,11 @@ bool chain_snapshot_validate(struct chain_snapshot *snap)
         return false;
     }
 
+    if (snap->blocks.rev_bytes > INT64_MAX - snap->blocks.blk_bytes) {
+        printf("chain_snapshot: combined block and undo size exceeds INT64_MAX.\n");
+        return false;
+    }
+
     /* Populate legacy accessors */
     snap->src_block_files = snap->blocks.num_blk_files;
     snap->src_blocks_bytes = snap->blocks.blk_bytes + snap->blocks.rev_bytes;
@@ -80,7 +92,7 @@ bool chain_snapshot_validate(struct chain_snapshot *snap)
 
 bool chain_snapshot_save(struct chain_snapshot *snap)
 {
-    if (!snap->src_valid)
+    if (!snap || !snap->src_valid)
         return false;
 
     snap->copy_blocks_ok = block_data_save(&snap->blocks);
@@ -98,5 +110,6 @@ bool chain_snapshot_save(struct chain_snapshot *snap)
            snap->copy_blocks_ok ? "ok" : "FAIL",
            snap->copy_index_ok ? "ok" : "FAIL",
            snap->copy_chainstate_ok ? "ok" : "FAIL");
-    return snap->copy_blocks_ok && snap->copy_chainstate_ok;
+    return snap->copy_blocks_ok && snap->copy_chainstate_ok &&
+           (!snap->src_has_index || snap->copy_index_ok);
 }

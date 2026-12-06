@@ -72,7 +72,6 @@ static bool mmb_leaf_store_sync(struct mmb_leaf_store *store)
     if (!store->dirty) return true;
     if (platform_data_sync(store->fd) != 0) {
         LOG_FAIL("mmb_leaf_store", "data sync failed for %s", store->path);
-        return false;
     }
     store->dirty = false;
     return true;
@@ -83,6 +82,9 @@ bool mmb_leaf_store_validate(struct mmb_leaf_store *store,
 {
     if (!store || !errors) return false;
     ar_errors_clear(errors);
+    validates_custom(errors,
+        memchr(store->path, 0, sizeof(store->path)) != NULL,
+        "path", "must be NUL-terminated");
     validates_string_present(errors, store->path, "path");
     if (ar_errors_any(errors))
         return false;
@@ -207,6 +209,8 @@ bool mmb_leaf_store_append(struct mmb_leaf_store *store,
 {
     if (!store || !store->open || store->fd < 0 || !hash) return false;
 
+    uint8_t leaf[32];
+    memcpy(leaf, hash, sizeof(leaf));
     mmb_leaf_store_unmap(store);
 
     off_t original_size = mmb_leaf_store_end(store);
@@ -214,7 +218,7 @@ bool mmb_leaf_store_append(struct mmb_leaf_store *store,
 
     size_t written = 0;
     while (written < 32u) {
-        ssize_t w = write(store->fd, hash + written, 32u - written);
+        ssize_t w = write(store->fd, leaf + written, sizeof(leaf) - written);
         if (w <= 0) {
             LOG_ERROR("mmb_leaf_store", "append wrote %zu of 32 bytes to %s",
                       written, store->path);
@@ -282,14 +286,15 @@ bool mmb_leaf_store_remap(struct mmb_leaf_store *store)
     struct stat st;
     if (fstat(store->fd, &st) != 0 || st.st_size <= 0)
         return false;
-    if ((st.st_size % 32) != 0)
+    if ((st.st_size % 32) != 0) {
+        mmb_leaf_store_invalidate(store);
         return false;
+    }
     if (!mmb_leaf_store_sync(store))
         LOG_FAIL("mmb_leaf_store", "sync before remap failed for %s",
                 store->path);
 
     store->num_leaves = (uint64_t)st.st_size / 32;
-    store->capacity = store->num_leaves;
     if ((uintmax_t)st.st_size > SIZE_MAX) return false;
     return mmb_leaf_store_map(store, (size_t)st.st_size);
 }

@@ -26,9 +26,12 @@
 #include "platform/time_compat.h"
 #include "primitives/block.h"
 #include "util/ar_step_readonly.h"
+#include "util/sync.h"
 #include "support/log_throttle.h"
 #include <string.h>
 #include <stdio.h>
+#include <limits.h>
+#include <stdatomic.h>
 
 #define DB_BLOCK_SAVE_MAX_ATTEMPTS 1200
 #define DB_BLOCK_SAVE_RETRY_MS 25
@@ -41,8 +44,6 @@
 static struct log_throttle g_header_mismatch_log = LOG_THROTTLE_INIT;
 
 /* ── Callbacks ─────────────────────────────────────────────────── */
-
-DEFINE_MODEL_CALLBACKS(block)
 
 /* before_save: validate height and hash presence */
 static bool block_before_save(void *record, void *ctx)
@@ -70,37 +71,50 @@ static void block_after_save(void *record, void *ctx)
                 b->height, b->num_tx);
 }
 
-static void block_init_hooks(void)
+static struct ar_callbacks block_callbacks;
+
+static void block_register_hooks(void)
 {
-    static bool done = false;
-    if (done) return;
-    struct ar_callbacks *cbs = db_block_callbacks();
-    ar_register_before_save(cbs, block_before_save);
-    ar_register_after_save(cbs, block_after_save);
-    done = true;
+    ar_register_before_save(&block_callbacks, block_before_save);
+    ar_register_after_save(&block_callbacks, block_after_save);
 }
 
-static void db_block_bind_insert(sqlite3_stmt *s, const struct db_block *b)
+struct ar_callbacks *db_block_callbacks(void)
 {
-    AR_BIND_BLOB(s, 1, b->hash, 32);
-    AR_BIND_INT(s, 2, b->height);
-    AR_BIND_BLOB(s, 3, b->prev_hash, 32);
-    AR_BIND_INT(s, 4, b->version);
-    AR_BIND_BLOB(s, 5, b->merkle_root, 32);
-    AR_BIND_INT(s, 6, b->time);
-    AR_BIND_INT(s, 7, b->bits);
-    AR_BIND_BLOB(s, 8, b->nonce, 32);
-    AR_BIND_BLOB(s, 9, b->solution, (int)b->solution_len);
-    AR_BIND_BLOB(s, 10, b->chain_work, 32);
-    AR_BIND_INT(s, 11, b->status);
-    AR_BIND_INT(s, 12, b->file_num);
-    AR_BIND_INT(s, 13, b->data_pos);
-    AR_BIND_INT(s, 14, b->undo_pos);
-    AR_BIND_INT(s, 15, b->num_tx);
-    AR_BIND_BLOB(s, 16, b->sapling_root, 32);
-    AR_BIND_BLOB(s, 17, b->sprout_root, 32);
-    AR_BIND_INT(s, 18, b->sapling_value);
-    AR_BIND_INT(s, 19, b->sprout_value);
+    static zcl_once_t once = ZCL_ONCE_INIT;
+    if (!zcl_once_call(&once, block_register_hooks))
+        LOG_RETURN(NULL, "block", "cannot initialize block callbacks");
+    return &block_callbacks;
+}
+
+static int db_block_bind_insert(sqlite3_stmt *s, const struct db_block *b)
+{
+    const int results[] = {
+        AR_BIND_BLOB(s, 1, b->hash, 32),
+        AR_BIND_INT(s, 2, b->height),
+        AR_BIND_BLOB(s, 3, b->prev_hash, 32),
+        AR_BIND_INT(s, 4, b->version),
+        AR_BIND_BLOB(s, 5, b->merkle_root, 32),
+        AR_BIND_INT(s, 6, b->time),
+        AR_BIND_INT(s, 7, b->bits),
+        AR_BIND_BLOB(s, 8, b->nonce, 32),
+        AR_BIND_BLOB(s, 9, b->solution, (int)b->solution_len),
+        AR_BIND_BLOB(s, 10, b->chain_work, 32),
+        AR_BIND_INT(s, 11, b->status),
+        AR_BIND_INT(s, 12, b->file_num),
+        AR_BIND_INT(s, 13, b->data_pos),
+        AR_BIND_INT(s, 14, b->undo_pos),
+        AR_BIND_INT(s, 15, b->num_tx),
+        AR_BIND_BLOB(s, 16, b->sapling_root, 32),
+        AR_BIND_BLOB(s, 17, b->sprout_root, 32),
+        AR_BIND_INT(s, 18, b->sapling_value),
+        AR_BIND_INT(s, 19, b->sprout_value),
+    };
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
+        if (results[i] != SQLITE_OK)
+            return results[i];
+    }
+    return SQLITE_OK;
 }
 
 static bool db_block_step_is_retryable(int rc)
@@ -252,8 +266,8 @@ static bool db_block_save_with(struct node_db *ndb, const struct db_block *b,
         !ndb->stmt_block_upsert_keep)
         return false;
 
-    block_init_hooks();
     struct ar_callbacks *cbs = db_block_callbacks();
+    if (!cbs) return false;
     AR_BEGIN_SAVE(cbs, "block", b, db_block_validate);
 
     sqlite3_stmt *s = keep ? ndb->stmt_block_upsert_keep
@@ -265,7 +279,9 @@ static bool db_block_save_with(struct node_db *ndb, const struct db_block *b,
     for (; attempts < DB_BLOCK_SAVE_MAX_ATTEMPTS; attempts++) {
         sqlite3_reset(s);
         sqlite3_clear_bindings(s);
-        db_block_bind_insert(s, b);
+        rc = db_block_bind_insert(s, b);
+        if (rc != SQLITE_OK)
+            break;
         rc = AR_STEP_ROW_READONLY(s);
         if (rc == SQLITE_DONE)
             break;
@@ -276,19 +292,21 @@ static bool db_block_save_with(struct node_db *ndb, const struct db_block *b,
     }
 
     sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
     ndb->last_sqlite_rc = rc;
     snprintf(ndb->last_op, sizeof(ndb->last_op), "%s", "db_block_save");
     node_db_unlock_state_and_connection(ndb, locked_stmt);
 
     bool ok = rc == SQLITE_DONE;
     if (!ok) {
-        static int lock_err_count = 0;
+        static _Atomic unsigned lock_errors = 0;
         char hash_hex[65];
         HexStr(b->hash, 32, false, hash_hex, sizeof(hash_hex));
         if (db_block_step_is_retryable(rc)) {
-            lock_err_count++;
+            unsigned lock_err_count = atomic_fetch_add_explicit(
+                &lock_errors, 1u, memory_order_relaxed) + 1u;
             if (lock_err_count <= 3 || (lock_err_count % 1000 == 0)) {
-                LOG_WARN("db_block_save", "db_block_save: locked stmt=block_insert " "height=%d hash=%s attempts=%d total=%d " "step_rc=%d step_msg=%s db_rc=%d db_msg=%s", b->height, hash_hex, attempts, lock_err_count, rc, sqlite3_errstr(rc), sqlite3_errcode(ndb->db), sqlite3_errmsg(ndb->db));
+                LOG_WARN("db_block_save", "db_block_save: locked stmt=block_insert " "height=%d hash=%s attempts=%d total=%u " "step_rc=%d step_msg=%s db_rc=%d db_msg=%s", b->height, hash_hex, attempts, lock_err_count, rc, sqlite3_errstr(rc), sqlite3_errcode(ndb->db), sqlite3_errmsg(ndb->db));
             }
         } else {
             LOG_WARN("db_block_save", "db_block_save: failed stmt=block_insert " "height=%d hash=%s step_rc=%d step_msg=%s " "db_rc=%d db_msg=%s attempts=%d", b->height, hash_hex, rc, sqlite3_errstr(rc), sqlite3_errcode(ndb->db), sqlite3_errmsg(ndb->db), attempts);
@@ -410,30 +428,37 @@ bool db_block_find_by_hash(struct node_db *ndb,
                            const uint8_t hash[32],
                            struct db_block *out)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !hash || !out) return false;
     sqlite3_stmt *s = ndb->stmt_block_by_hash;
     sqlite3_reset(s);
-    AR_BIND_BLOB(s, 1, hash, 32);
-    if (!AR_STEP_ROW(s)) {
+    if (AR_BIND_BLOB(s, 1, hash, 32) != SQLITE_OK || !AR_STEP_ROW(s)) {
         sqlite3_reset(s);
+        sqlite3_clear_bindings(s);
+        return false;
+    }
+    int64_t height = AR_COL_INT(s, 0);
+    if (sqlite3_column_type(s, 0) != SQLITE_INTEGER || height < 0 ||
+        height > INT_MAX) {
+        sqlite3_reset(s);
+        sqlite3_clear_bindings(s);
         return false;
     }
     memset(out, 0, sizeof(*out));
     memcpy(out->hash, hash, 32);
-    out->height = (int)AR_COL_INT(s, 0);
+    out->height = (int)height;
     read_block_cols(s, 1, out);
     sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
     return true;
 }
 
 bool db_block_find_by_height(struct node_db *ndb, int height,
                              struct db_block *out)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !out) return false;
     sqlite3_stmt *s = ndb->stmt_block_by_height;
     sqlite3_reset(s);
-    AR_BIND_INT(s, 1, height);
-    if (!AR_STEP_ROW(s)) {
+    if (AR_BIND_INT(s, 1, height) != SQLITE_OK || !AR_STEP_ROW(s)) {
         sqlite3_reset(s);
         return false;
     }
@@ -760,6 +785,7 @@ bool db_block_delete(struct node_db *ndb, const uint8_t hash[32])
     if (!ndb->open) return false;
 
     struct ar_callbacks *cbs = db_block_callbacks();
+    if (!cbs) return false;
     struct db_block blk;
     memset(&blk, 0, sizeof(blk));
     memcpy(blk.hash, hash, 32);
@@ -798,6 +824,7 @@ bool db_block_delete_by_height(struct node_db *ndb, int height)
     }
 
     struct ar_callbacks *cbs = db_block_callbacks();
+    if (!cbs) return false;
     struct db_block blk;
     memset(&blk, 0, sizeof(blk));
     blk.height = height;
@@ -848,7 +875,8 @@ bool db_block_update_sapling_tree_data(struct node_db *ndb,
                                        const uint8_t *tree_data,
                                        size_t tree_data_len)
 {
-    if (!ndb || !ndb->open || !hash || (!tree_data && tree_data_len > 0))
+    if (!ndb || !ndb->open || !hash || (!tree_data && tree_data_len > 0) ||
+        tree_data_len > INT_MAX)
         LOG_FAIL("block", "update_sapling_tree_data: invalid args");
     sqlite3_stmt *s = NULL;
     AR_PREPARE_BOOL(ndb, s,
@@ -905,6 +933,7 @@ bool db_block_prev(struct node_db *ndb, const struct db_block *b,
 bool db_block_next(struct node_db *ndb, const struct db_block *b,
                    struct db_block *out)
 {
+    if (!ndb || !b || !out || b->height == INT_MAX) return false;
     return db_block_find_by_height(ndb, b->height + 1, out);
 }
 

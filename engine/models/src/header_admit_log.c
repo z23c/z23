@@ -15,8 +15,6 @@
 
 /* ── Callbacks ─────────────────────────────────────────────────── */
 
-DEFINE_MODEL_CALLBACKS(header_admit_log)
-
 /* before_save: reject rows the validator can't catch structurally. A
  * genesis row (height 0) legitimately has no parent; every other height
  * must carry one. */
@@ -43,14 +41,15 @@ static void header_admit_log_after_save(void *record, void *ctx)
                 (long long)r->height);
 }
 
-static void header_admit_log_init_hooks(void)
+struct ar_callbacks *db_header_admit_log_callbacks(void)
 {
-    static bool done = false;
-    if (done) return;
-    struct ar_callbacks *cbs = db_header_admit_log_callbacks();
-    ar_register_before_save(cbs, header_admit_log_before_save);
-    ar_register_after_save(cbs, header_admit_log_after_save);
-    done = true;
+    static struct ar_callbacks callbacks = {
+        .before_save = { header_admit_log_before_save },
+        .n_before_save = 1,
+        .after_save = { header_admit_log_after_save },
+        .n_after_save = 1,
+    };
+    return &callbacks;
 }
 
 /* ── Validation ────────────────────────────────────────────────── */
@@ -93,20 +92,20 @@ bool db_header_admit_log_save(sqlite3 *db,
 {
     if (!db || !r) return false;
 
-    header_admit_log_init_hooks();
     struct ar_callbacks *cbs = db_header_admit_log_callbacks();
     struct header_admit_log_db ndb = { .db = db };
     sqlite3_stmt *s = NULL;
 
-    AR_ADHOC_SAVE(&ndb, s,
+    AR_BEGIN_SAVE(cbs, "header_admit_log", r, db_header_admit_log_validate);
+    AR_PREPARE_BOOL(&ndb, s,
         "INSERT OR REPLACE INTO header_admit_log "
-        "(height, hash, parent_hash, admitted_at) VALUES (?,?,?,?)",
-        cbs, "header_admit_log", r, db_header_admit_log_validate,
-        AR_BIND_INT(s, 1, r->height);
-        AR_BIND_BLOB(s, 2, r->hash, 32);
-        if (r->has_parent)
-            AR_BIND_BLOB(s, 3, r->parent_hash, 32);
-        else
-            AR_BIND_NULL(s, 3);
-        AR_BIND_INT(s, 4, r->admitted_at));
+        "(height, hash, parent_hash, admitted_at) VALUES (?,?,?,?)");
+    bool ok = AR_BIND_INT(s, 1, r->height) == SQLITE_OK &&
+              AR_BIND_BLOB(s, 2, r->hash, 32) == SQLITE_OK &&
+              (r->has_parent ? AR_BIND_BLOB(s, 3, r->parent_hash, 32)
+                             : AR_BIND_NULL(s, 3)) == SQLITE_OK &&
+              AR_BIND_INT(s, 4, r->admitted_at) == SQLITE_OK &&
+              AR_STEP_DONE(s);
+    ok = sqlite3_finalize(s) == SQLITE_OK && ok;
+    AR_FINISH_SAVE(cbs, r, ok);
 }

@@ -9,17 +9,17 @@
  * validates :height_added, numericality: { >= 0 } */
 
 #include "platform/time_compat.h"
+#include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 #include "models/mempool_entry.h"
 #include "storage/mempool_projection.h"
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
 #include "util/safe_alloc.h"
 
 /* ── Callbacks ─────────────────────────────────────────────────── */
-
-DEFINE_MODEL_CALLBACKS(mempool)
 
 /* before_save: validate txid present and fee non-negative */
 static bool mempool_before_save(void *record, void *ctx)
@@ -37,13 +37,13 @@ static bool mempool_before_save(void *record, void *ctx)
     return true;
 }
 
-static void mempool_init_hooks(void)
+struct ar_callbacks *db_mempool_callbacks(void)
 {
-    static bool done = false;
-    if (done) return;
-    struct ar_callbacks *cbs = db_mempool_callbacks();
-    ar_register_before_save(cbs, mempool_before_save);
-    done = true;
+    static struct ar_callbacks callbacks = {
+        .before_save = { mempool_before_save },
+        .n_before_save = 1,
+    };
+    return &callbacks;
 }
 
 /* ── Validation ────────────────────────────────────────────────── */
@@ -69,32 +69,37 @@ bool db_mempool_validate(const struct db_mempool_entry *e,
 
 /* ── Save ─────────────────────────────────────────────────────── */
 
-bool db_mempool_save(struct node_db *ndb, const struct db_mempool_entry *e)
+static bool mempool_save_row(struct node_db *ndb, const struct db_mempool_entry *e)
 {
-    if (!ndb->open) return false;
-    if (e->time_added == 0)
-        ((struct db_mempool_entry *)e)->time_added = (int64_t)platform_time_wall_time_t();
-
-    mempool_init_hooks();
-    struct ar_callbacks *cbs = db_mempool_callbacks();
-    AR_BEGIN_SAVE(cbs, "mempool_entry", e, db_mempool_validate);
-
     sqlite3_stmt *s = NULL;
-    sqlite3_prepare_v2(ndb->db,
+    AR_PREPARE_BOOL(ndb, s,
         "INSERT OR REPLACE INTO mempool"
         "(txid,raw_tx,fee,size,time_added,height_added,spends_coinbase)"
-        " VALUES(?,?,?,?,?,?,?)",
-        -1, &s, NULL);
-    if (!s) LOG_FAIL("mempool", "prepare failed: %s", sqlite3_errmsg(ndb->db));
-    AR_BIND_BLOB(s, 1, e->txid, 32);
-    AR_BIND_BLOB(s, 2, e->raw_tx, (int)e->raw_tx_len);
-    AR_BIND_INT(s, 3, e->fee);
-    AR_BIND_INT(s, 4, e->size);
-    AR_BIND_INT(s, 5, e->time_added);
-    AR_BIND_INT(s, 6, e->height_added);
-    AR_BIND_INT(s, 7, e->spends_coinbase ? 1 : 0);
-    bool ok = AR_STEP_DONE(s);
-    AR_FINALIZE(s);
+        " VALUES(?,?,?,?,?,?,?)");
+    bool ok = AR_BIND_BLOB(s, 1, e->txid, 32) == SQLITE_OK &&
+              AR_BIND_BLOB(s, 2, e->raw_tx, (int)e->raw_tx_len) == SQLITE_OK &&
+              AR_BIND_INT(s, 3, e->fee) == SQLITE_OK &&
+              AR_BIND_INT(s, 4, e->size) == SQLITE_OK &&
+              AR_BIND_INT(s, 5, e->time_added) == SQLITE_OK &&
+              AR_BIND_INT(s, 6, e->height_added) == SQLITE_OK &&
+              AR_BIND_INT(s, 7, e->spends_coinbase ? 1 : 0) == SQLITE_OK &&
+              AR_STEP_DONE(s);
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
+}
+
+bool db_mempool_save(struct node_db *ndb, const struct db_mempool_entry *e)
+{
+    if (!ndb || !ndb->open || !e) return false;
+    struct db_mempool_entry normalized;
+    if (e->time_added == 0) {
+        normalized = *e;
+        normalized.time_added = (int64_t)platform_time_wall_time_t();
+        e = &normalized;
+    }
+
+    struct ar_callbacks *cbs = db_mempool_callbacks();
+    AR_BEGIN_SAVE(cbs, "mempool_entry", e, db_mempool_validate);
+    bool ok = mempool_save_row(ndb, e);
     if (ok && mempool_projection_event_log() &&
         !mempool_projection_emit_admit(e->txid, e->fee, (uint32_t)e->size,
                                        (uint32_t)e->size, e->time_added,
@@ -171,14 +176,26 @@ static void emit_clear_removes(uint8_t *txids, int count)
     }
 }
 
+static int mempool_clear_count(struct node_db *ndb)
+{
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_RET(ndb, s, "SELECT COUNT(*) FROM mempool", -1);
+    int64_t count = AR_STEP_ROW(s) ? AR_COL_INT(s, 0) : -1;
+    if (sqlite3_finalize(s) != SQLITE_OK || count < 0 || count > INT_MAX)
+        return -1;
+    return (int)count;
+}
+
 bool db_mempool_clear(struct node_db *ndb)
 {
     if (!ndb->open) return false;
     bool projection_wired = mempool_projection_event_log() != NULL;
-    int count = projection_wired ? db_mempool_count(ndb) : 0;
+    int count = projection_wired ? mempool_clear_count(ndb) : 0;
+    if (count < 0) return false;
     uint8_t *txids = NULL;
     struct clear_txid_buf buf = {0};
     if (count > 0) {
+        if ((size_t)count > SIZE_MAX / 32u) return false;
         txids = zcl_malloc((size_t)count * 32u, "mempool clear txids");
         if (!txids) return false;
         buf.txids = txids;
@@ -199,39 +216,42 @@ bool db_mempool_clear(struct node_db *ndb)
 
 /* ── Spend Tracking ───────────────────────────────────────────── */
 
+/* Preserve the signed 32-bit encoding of existing spend keys. */
+static int64_t mempool_spend_key(uint32_t vout)
+{
+    return vout > INT32_MAX ? (int64_t)vout - (INT64_C(1) << 32) : vout;
+}
+
 bool db_mempool_is_spent(struct node_db *ndb,
                          const uint8_t txid[32], uint32_t vout)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !txid) return false;
     sqlite3_stmt *s = NULL;
     sqlite3_prepare_v2(ndb->db,
         "SELECT 1 FROM mempool_spends WHERE spent_txid=? AND spent_vout=?",
         -1, &s, NULL);
     if (!s) LOG_FAIL("mempool", "prepare failed: %s", sqlite3_errmsg(ndb->db));
-    AR_BIND_BLOB(s, 1, txid, 32);
-    AR_BIND_INT(s, 2, (int)vout);
-    bool found = AR_STEP_ROW(s);
-    AR_FINALIZE(s);
-    return found;
+    bool found = AR_BIND_BLOB(s, 1, txid, 32) == SQLITE_OK &&
+                 AR_BIND_INT(s, 2, mempool_spend_key(vout)) == SQLITE_OK &&
+                 AR_STEP_ROW(s);
+    return sqlite3_finalize(s) == SQLITE_OK && found;
 }
 
 bool db_mempool_add_spend(struct node_db *ndb,
                           const uint8_t spending_txid[32],
                           const uint8_t spent_txid[32], uint32_t spent_vout)
 {
-    if (!ndb->open) return false;
+    if (!ndb || !ndb->open || !spending_txid || !spent_txid) return false;
     sqlite3_stmt *s = NULL;
     sqlite3_prepare_v2(ndb->db,
         "INSERT OR REPLACE INTO mempool_spends(txid,spent_txid,spent_vout)"
         " VALUES(?,?,?)",
         -1, &s, NULL);
     if (!s) LOG_FAIL("mempool", "prepare failed: %s", sqlite3_errmsg(ndb->db));
-    AR_BIND_BLOB(s, 1, spending_txid, 32);
-    AR_BIND_BLOB(s, 2, spent_txid, 32);
-    AR_BIND_INT(s, 3, (int)spent_vout);
-    bool ok = AR_STEP_DONE(s);
-    AR_FINALIZE(s);
-    return ok;
+    bool ok = AR_BIND_BLOB(s, 1, spending_txid, 32) == SQLITE_OK &&
+              AR_BIND_BLOB(s, 2, spent_txid, 32) == SQLITE_OK &&
+              AR_BIND_INT(s, 3, mempool_spend_key(spent_vout)) == SQLITE_OK && AR_STEP_DONE(s);
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
 }
 
 bool db_mempool_remove_spends(struct node_db *ndb, const uint8_t txid[32])
@@ -249,36 +269,55 @@ bool db_mempool_remove_spends(struct node_db *ndb, const uint8_t txid[32])
 
 /* ── Each (iteration) ─────────────────────────────────────────── */
 
+static bool mempool_read_each_row(sqlite3_stmt *s, struct db_mempool_entry *e)
+{
+    if (sqlite3_column_type(s, 3) != SQLITE_INTEGER ||
+        sqlite3_column_type(s, 5) != SQLITE_INTEGER)
+        return false;
+    int64_t size = AR_COL_INT(s, 3);
+    int64_t height = AR_COL_INT(s, 5);
+    if (size <= 0 || size > INT_MAX || height < 0 || height > INT_MAX)
+        return false;
+
+    AR_READ_BLOB(s, 0, e->txid, 32);
+    const void *raw = sqlite3_column_blob(s, 1);
+    e->raw_tx_len = (size_t)AR_COL_BYTES(s, 1);
+    if (e->raw_tx_len != 0) {
+        if (!raw) return false;
+        e->raw_tx = zcl_malloc(e->raw_tx_len, "mempool_entry raw_tx each");
+        if (!e->raw_tx) return false;
+        memcpy(e->raw_tx, raw, e->raw_tx_len);
+    }
+    e->fee = AR_COL_INT(s, 2);
+    e->size = (int)size;
+    e->time_added = AR_COL_INT(s, 4);
+    e->height_added = (int)height;
+    e->spends_coinbase = AR_COL_INT(s, 6) != 0;
+    return true;
+}
+
 int db_mempool_each(struct node_db *ndb, mempool_entry_cb cb, void *ctx)
 {
-    if (!ndb->open) return 0;
+    if (!ndb || !ndb->open || !cb) return 0;
     sqlite3_stmt *s = NULL;
     sqlite3_prepare_v2(ndb->db,
         "SELECT txid,raw_tx,fee,size,time_added,height_added,spends_coinbase"
         " FROM mempool ORDER BY fee DESC",
         -1, &s, NULL);
-    if (!s) LOG_RETURN(0, "mempool", "prepare failed: %s", sqlite3_errmsg(ndb->db));
+    if (!s) LOG_RETURN(-1, "mempool", "prepare failed: %s", sqlite3_errmsg(ndb->db));
     int count = 0;
-    while (AR_STEP_ROW(s)) {
-        struct db_mempool_entry e;
-        memset(&e, 0, sizeof(e));
-        AR_READ_BLOB(s, 0, e.txid, 32);
-        e.raw_tx_len = (size_t)AR_COL_BYTES(s, 1);
-        const void *rt = sqlite3_column_blob(s, 1);
-        if (rt && e.raw_tx_len > 0) {
-            e.raw_tx = zcl_malloc(e.raw_tx_len, "mempool_entry raw_tx each");
-            if (e.raw_tx)
-                memcpy(e.raw_tx, rt, e.raw_tx_len);
+    enum zcl_step step;
+    while ((step = ar_step_checked(s, "mempool entry iteration", NULL)) == ZCL_STEP_ROW) {
+        struct db_mempool_entry e = {0};
+        if (count == INT_MAX || !mempool_read_each_row(s, &e)) {
+            step = ZCL_STEP_ERROR;
+            break;
         }
-        e.fee = AR_COL_INT(s, 2);
-        e.size = (int)AR_COL_INT(s, 3);
-        e.time_added = AR_COL_INT(s, 4);
-        e.height_added = (int)AR_COL_INT(s, 5);
-        e.spends_coinbase = AR_COL_INT(s, 6) != 0;
         cb(&e, ctx);
         free(e.raw_tx);
         count++;
     }
-    AR_FINALIZE(s);
+    if (sqlite3_finalize(s) != SQLITE_OK || step != ZCL_STEP_DONE)
+        LOG_RETURN(-1, "mempool", "could not read all persisted mempool entries");
     return count;
 }

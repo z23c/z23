@@ -253,6 +253,10 @@ static int test_mmb_leaf_store_append_extends_mapped_file(void)
         ASSERT(store.num_leaves == 2);
         ASSERT(memcmp(mmb_leaf_store_get(&store, 0), first, 32) == 0);
         ASSERT(memcmp(mmb_leaf_store_get(&store, 1), second, 32) == 0);
+        ASSERT(mmb_leaf_store_append(&store, mmb_leaf_store_get(&store, 0)));
+        ASSERT(mmb_leaf_store_remap(&store));
+        ASSERT(store.num_leaves == 3);
+        ASSERT(memcmp(mmb_leaf_store_get(&store, 2), first, 32) == 0);
 
         mmb_leaf_store_close(&store);
         unlink(path);
@@ -442,6 +446,19 @@ static bool mmb_stores_equal_prefix(const struct mmb_leaf_store *a,
                   (size_t)count * 32u) == 0;
 }
 
+static int test_mmb_leaf_store_path_termination(void)
+{
+    int failures = 0;
+    TEST("mmb leaf store rejects a path buffer without a terminator") {
+        struct mmb_leaf_store store = {0};
+        struct ar_errors errors;
+        memset(store.path, 'x', sizeof(store.path));
+        ASSERT(!mmb_leaf_store_validate(&store, &errors));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_mmb_leaf_store_bounds(void)
 {
     int failures = 0;
@@ -595,7 +612,7 @@ static int test_mmb_leaf_store_torn_tail(void)
         char dir[PATH_MAX], path[512];
         test_make_tmpdir(dir, sizeof(dir), "mmb_torn", "dir");
         struct mmb_chain_fixture fx;
-        struct mmb_leaf_store single, batch;
+        struct mmb_leaf_store single, batch, remap;
         uint8_t hash[32];
         memset(hash, 0x11, sizeof(hash));
         ASSERT(mmb_chain_fixture_init(&fx, 60));
@@ -603,6 +620,12 @@ static int test_mmb_leaf_store_torn_tail(void)
         ASSERT(mmb_append_fixture_leaves(&single, &fx, 2));
         ASSERT(mmb_open_fresh_store(&batch, dir, "batch.bin"));
         ASSERT(mmb_append_fixture_leaves(&batch, &fx, 2));
+        ASSERT(mmb_open_fresh_store(&remap, dir, "remap.bin"));
+        ASSERT(mmb_append_fixture_leaves(&remap, &fx, 2));
+        ASSERT(truncate(remap.path, 71) == 0);
+        ASSERT(!mmb_leaf_store_remap(&remap));
+        ASSERT(!remap.open && remap.fd < 0);
+        mmb_leaf_store_close(&remap);
 
         /* Something outside the store cuts both files to 2 leaves and
          * 7 bytes. */
@@ -1427,6 +1450,7 @@ int test_mmb(void)
     failures += test_mmb_leaf_short_write();
 #endif
     failures += test_mmb_leaf_store_bounds();
+    failures += test_mmb_leaf_store_path_termination();
     failures += test_mmb_leaf_store_null_record();
 #if !defined(_WIN32)
     failures += test_mmb_leaf_store_open_refuses_malformed_file();
