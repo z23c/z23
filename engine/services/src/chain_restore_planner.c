@@ -35,7 +35,7 @@ void chain_restore_plan(struct chain_restore_plan *out,
     }
 
     /* Path A: hash found in block_map with valid height */
-    if (in->hash_found_in_map && in->found_height > 0) {
+    if (in->hash_found_in_map && in->found_height >= 0) {
         out->next_state = CHAIN_RESTORE_FOUND_IN_INDEX;
         out->should_set_chain_tip = true;
         out->should_set_best_header = true;

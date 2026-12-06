@@ -21,11 +21,13 @@
 #include "core/serialize.h"
 #include "primitives/block.h"
 #include "util/boot_scan.h"
+#include "util/log_macros.h"
 #include "util/safe_alloc.h"
 #include "util/thread_registry.h"
 #include "platform/positioned_io.h"
 
 #include <limits.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -75,6 +77,15 @@ static void chain_restore_close_block_file(FILE *file)
         fclose(file);
 }
 
+static bool chain_restore_block_path(char *path, size_t cap,
+                                     const char *datadir, int file)
+{
+    int len = snprintf(path, cap, "%s/blocks/blk%05d.dat", datadir, file);
+    if (len < 0 || (size_t)len >= cap)
+        LOG_FAIL("chain_restore", "cannot format block-file path (file=%d)", file);
+    return true;
+}
+
 /* A walk retains its read-only stream until the block file changes. Block
  * files are expected to remain the same files for the duration of the walk. */
 static bool chain_restore_read_header_bytes(
@@ -84,10 +95,10 @@ static bool chain_restore_read_header_bytes(
     if (!datadir || !datadir[0] || file < 0 || pos == 0)
         return false;
     if (!*cached || *cached_file != file) {
-        chain_restore_close_block_file(*cached);
         char path[576];
-        snprintf(path, sizeof(path), "%s/blocks/blk%05d.dat",
-                 datadir, file);
+        if (!chain_restore_block_path(path, sizeof(path), datadir, file))
+            return false; // raw-return-ok:path-formatter-already-logged
+        chain_restore_close_block_file(*cached);
         *cached = fopen(path, "rb");
         if (!*cached)
             return false;
@@ -141,7 +152,8 @@ static bool chain_restore_disk_walk_args_ok(const struct main_state *ms,
                                             const struct block_index *tip,
                                             const char *datadir)
 {
-    return ms && tip && datadir && datadir[0];
+    return ms && tip && datadir && datadir[0] && tip->nHeight >= 0 &&
+           tip->nHeight < ms->chain_active.capacity; // ram-state-ok:allocated-slot-bound-grows-only
 }
 
 static bool chain_restore_repair_disk_hash(
@@ -567,16 +579,57 @@ static bool chain_restore_scan_args_ok(const char *datadir,
     return datadir && datadir[0] && map;
 }
 
+static long chain_restore_block_file_size(FILE *f)
+{
+    if (fseek(f, 0, SEEK_END) != 0)
+        return -1; // raw-return-ok:logged-by-file-scanner
+    long size = ftell(f);
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return -1; // raw-return-ok:logged-by-file-scanner
+    return size;
+}
+
+static bool chain_restore_index_block_frame(
+    FILE *f, int file_num, long data_pos, uint32_t block_size,
+    struct chain_restore_disk_pos_map *map, int *blocks)
+{
+    unsigned char buf[4 + 32 + 32 + 32 + 4 + 4 + 32 + 9 + MAX_SOLUTION_SIZE];
+    size_t want = block_size < sizeof(buf) ? (size_t)block_size : sizeof(buf);
+    if (fread(buf, 1, want, f) != want)
+        LOG_FAIL("chain_restore", "short header read in block file %d", file_num);
+    if (want < block_size && fseek(f, data_pos + (long)block_size, SEEK_SET) != 0)
+        LOG_FAIL("chain_restore", "cannot advance in block file %d", file_num);
+
+    struct byte_stream stream;
+    stream_init_from_data(&stream, buf, want);
+    struct block_header header;
+    block_header_init(&header);
+    bool decoded = block_header_deserialize(&header, &stream);
+    stream_free(&stream);
+    if (decoded) {
+        struct uint256 hash;
+        block_header_get_hash(&header, &hash);
+        if (!chain_restore_disk_pos_map_put(map, &hash, file_num,
+                                            (unsigned int)data_pos))
+            LOG_FAIL("chain_restore", "cannot index header in block file %d", file_num);
+        (*blocks)++;
+    }
+    return true;
+}
+
 static bool chain_restore_index_block_file(
     FILE *f, const unsigned char *magic, int file_num,
     struct chain_restore_disk_pos_map *map, int *blocks)
 {
+        long file_size = chain_restore_block_file_size(f);
+        if (file_size < 0)
+            LOG_FAIL("chain_restore", "cannot measure block file %d", file_num);
         unsigned char prefix[8];
         while (fread(prefix, 1, sizeof(prefix), f) == sizeof(prefix)) {
             if (memcmp(prefix, magic, 4) != 0) {
                 const unsigned char *next = memchr(prefix + 1, magic[0], sizeof(prefix) - 1);
                 if (next && fseek(f, (long)(next - (prefix + sizeof(prefix))), SEEK_CUR) != 0)
-                    break;
+                    LOG_FAIL("chain_restore", "cannot rescan block file %d", file_num);
                 continue;
             }
             uint32_t block_size;
@@ -584,38 +637,20 @@ static bool chain_restore_index_block_file(
             if (block_size < 4 + 32 + 32 + 32 + 4 + 4 + 32 + 1 ||
                 block_size > 4000000) {
                 if (fseek(f, -7L, SEEK_CUR) != 0)
-                    break;
+                    LOG_FAIL("chain_restore", "cannot rescan block file %d", file_num);
                 continue;
             }
             long data_pos = ftell(f);
-            if (data_pos < 0)
+            if (data_pos < 0 || (uint64_t)data_pos > UINT_MAX)
+                LOG_FAIL("chain_restore", "invalid block file %d offset", file_num);
+            if (file_size - data_pos < (long)block_size)
                 break;
-            unsigned char hdr_buf[4 + 32 + 32 + 32 + 4 + 4 + 32 + 9 +
-                                  MAX_SOLUTION_SIZE];
-            size_t want = block_size < sizeof(hdr_buf)
-                ? (size_t)block_size : sizeof(hdr_buf);
-            size_t nread = fread(hdr_buf, 1, want, f);
-            if (nread < 4 + 32 + 32 + 32 + 4 + 4 + 32 + 1)
-                break;
-            struct byte_stream s;
-            stream_init_from_data(&s, hdr_buf, nread);
-            struct block_header hdr;
-            block_header_init(&hdr);
-            bool ok = block_header_deserialize(&hdr, &s);
-            stream_free(&s);
-            if (ok) {
-                struct uint256 hash;
-                block_header_get_hash(&hdr, &hash);
-                if (!chain_restore_disk_pos_map_put(map, &hash, file_num,
-                                                    (unsigned int)data_pos)) {
-                    return false;
-                }
-                (*blocks)++;
-            }
-            long next_pos = data_pos + (long)block_size;
-            if (nread < block_size && fseek(f, next_pos, SEEK_SET) != 0)
-                break;
+            if (!chain_restore_index_block_frame(f, file_num, data_pos,
+                                                  block_size, map, blocks))
+                return false; // raw-return-ok:frame-reader-already-logged
         }
+    if (ferror(f))
+        LOG_FAIL("chain_restore", "cannot read block file %d", file_num);
     return true;
 }
 
@@ -636,11 +671,15 @@ static bool chain_restore_scan_block_files(
          file_num < 9999 && !thread_registry_shutdown_requested();
          file_num++) {
         char path[576];
-        snprintf(path, sizeof(path), "%s/blocks/blk%05d.dat",
-                 datadir, file_num);
+        if (!chain_restore_block_path(path, sizeof(path), datadir, file_num))
+            return false; // raw-return-ok:path-formatter-already-logged
         FILE *f = fopen(path, "rb");
-        if (!f)
+        if (!f) {
+            if (errno != ENOENT)
+                LOG_FAIL("chain_restore", "cannot open block file %d: %s",
+                         file_num, strerror(errno));
             break;
+        }
         files++;
         if (!chain_restore_index_block_file(f, magic, file_num, map, &blocks)) {
             fclose(f);
@@ -750,6 +789,8 @@ int chain_restore_rebuild_active_chain_from_block_files(
         if (!cur)
             break;
 
+        if (!block_index_set_merkle_nonce(cur, &hdr.hashMerkleRoot, &hdr.nNonce))
+            break;
         cur->nHeight = h;
         cur->nFile = file;
         cur->nDataPos = pos->pos;
@@ -758,8 +799,6 @@ int chain_restore_rebuild_active_chain_from_block_files(
         cur->hashFinalSaplingRoot = hdr.hashFinalSaplingRoot;
         cur->nTime = hdr.nTime;
         cur->nBits = hdr.nBits;
-        if (!block_index_set_merkle_nonce(cur, &hdr.hashMerkleRoot, &hdr.nNonce))
-            break;
         cur->pskip = NULL;
         cur->pprev = NULL;
         if (child) {

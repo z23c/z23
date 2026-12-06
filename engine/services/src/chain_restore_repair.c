@@ -23,6 +23,7 @@
 #include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
 #include "net/snapshot_sync_contract.h"
+#include <limits.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,6 +236,11 @@ static bool chain_restore_rebuild_ensure_tip(struct main_state *ms,
     if (installed)
         return true;
     if (tip_h > 1000000) {
+        /* The slot grow adds 1024 to the requested height. */
+        if (tip_h >= c->capacity && tip_h > INT_MAX - 1024)
+            LOG_RETURN(false, "chain_restore",
+                       "live tip height exceeds slot grow limit (tip_h=%d)",
+                       tip_h);
         /* The grow must go through the chainstate retire-not-free
          * helper — an in-place realloc here would free an array that
          * lock-free readers (RPC is already serving) may still hold. */
@@ -480,7 +486,8 @@ int chain_restore_rebuild_active_chain(struct main_state *ms,
                                        struct block_index *tip,
                                        const char *datadir)
 {
-    if (!ms || !tip || tip->nHeight < 0)
+    /* The walk and its return value must represent tip height plus one. */
+    if (!ms || !tip || tip->nHeight < 0 || tip->nHeight == INT_MAX)
         return 0;
 
     datadir = chain_restore_rebuild_effective_datadir(datadir);
@@ -556,17 +563,6 @@ int chain_restore_rebuild_active_chain(struct main_state *ms,
 
     return populated;
 }
-/* Store the repaired merkle root and nonce. An allocation failure leaves the
- * entry's old values in place; nBits and the rest of the repair still apply. */
-static void chain_restore_repair_store_hdr(struct block_index *p,
-                                           const struct block_header *h)
-{
-    if (!block_index_set_merkle_nonce(p, &h->hashMerkleRoot, &h->nNonce))
-        LOG_WARN("chain", "[nbits-backfill] header extension alloc failed h=%d",
-                 p->nHeight);
-}
-
-
 static bool chain_restore_backfill_args_ok(const struct main_state *ms,
                                            const char *datadir)
 {
@@ -614,14 +610,18 @@ static void chain_restore_backfill_record_read_miss(
     }
 }
 
-static void chain_restore_backfill_store_header(struct block_index *p,
+static bool chain_restore_backfill_store_header(struct block_index *p,
                                                const struct block *blk)
 {
+    if (!block_index_set_merkle_nonce(p, &blk->header.hashMerkleRoot,
+                                     &blk->header.nNonce))
+        LOG_FAIL("chain", "[nbits-backfill] header extension alloc failed h=%d",
+                 p->nHeight);
     p->nVersion = blk->header.nVersion;
     p->hashFinalSaplingRoot = blk->header.hashFinalSaplingRoot;
     p->nTime = blk->header.nTime;
     p->nBits = blk->header.nBits;
-    chain_restore_repair_store_hdr(p, &blk->header);
+    return true;
 }
 
 int chain_restore_backfill_nbits_from_disk(struct main_state *ms,
@@ -671,8 +671,12 @@ int chain_restore_backfill_nbits_from_disk(struct main_state *ms,
                 block_free(&blk);
                 continue;
             }
-            chain_restore_backfill_store_header(p, &blk);
-            fixed++;
+            if (chain_restore_backfill_store_header(p, &blk)) {
+                fixed++;
+            } else {
+                fixed_count--;
+                read_errors++;
+            }
         }
         block_free(&blk);
     }
@@ -751,7 +755,7 @@ int chain_restore_clear_failed_above_tip(struct main_state *ms)
     return cleared;
 }
 
-static bool chain_restore_served_floor(int *out)
+static bool chain_restore_served_floor(int64_t *out)
 {
     *out = -1;
     sqlite3 *db = progress_store_db();
@@ -778,7 +782,7 @@ static bool chain_restore_served_floor(int *out)
 
     int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
     if (rc == SQLITE_ROW) {
-        *out = sqlite3_column_int(st, 0);
+        *out = sqlite3_column_int64(st, 0);
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("chain",
                  "[chain-restore] served floor step failed: %s",
@@ -822,15 +826,15 @@ static void chain_restore_quarantine_synthetic_tip(struct main_state *ms,
     if (!replacement || replacement == tip)
         return;
 
-    int served_floor = -1;
+    int64_t served_floor = -1;
     if (!chain_restore_served_floor(&served_floor))
         return;
     if (served_floor >= 0 && replacement->nHeight < served_floor) {
         LOG_WARN("chain",
                  "[chain-restore] refusing synthetic-tip quarantine below "
-                 "durable finalized floor: replacement_h=%d served_floor=%d "
+                 "durable finalized floor: replacement_h=%d served_floor=%lld "
                  "tip_h=%d; public tip remains floored at served finality",
-                 replacement->nHeight, served_floor, tip->nHeight);
+                 replacement->nHeight, (long long)served_floor, tip->nHeight);
         return;
     }
 

@@ -38,13 +38,15 @@ void chain_restore_validate(struct chain_restore_validation *out,
     struct block_index *tip = active_chain_tip(&ms->chain_active);
     out->chain_tip_set = (tip != NULL);
 
-    if (tip && expected_height > 0)
+    if (tip && expected_height >= 0)
         out->tip_matches_expected = (tip->nHeight == expected_height);
 
     out->all_ok = out->coins_hash_valid
                && out->anchor_in_map
                && out->chain_tip_set
-               && out->tip_matches_expected;
+               && out->tip_matches_expected
+               && tip->phashBlock
+               && uint256_eq(tip->phashBlock, expected_hash);
 }
 
 static void scan_block_map_zero_nbits(struct chain_integrity_result *out,

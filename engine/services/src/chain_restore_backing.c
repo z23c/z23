@@ -259,9 +259,21 @@ bool chain_restore_block_is_consensus_backed_on_disk(
 struct block_index *chain_restore_nearest_consensus_backed_ancestor(
     struct block_index *tip)
 {
-    for (struct block_index *walk = tip; walk; walk = walk->pprev) {
+    struct block_index *checkpoint = tip;
+    size_t span = 1;
+    size_t steps = 0;
+    for (struct block_index *walk = tip; walk; ) {
         if (chain_restore_block_is_consensus_backed(walk))
             return walk;
+        /* Check exponentially spaced checkpoints without skipping candidates. */
+        walk = walk->pprev;
+        if (walk == checkpoint)
+            break;
+        if (++steps == span) {
+            checkpoint = walk;
+            span *= 2;
+            steps = 0;
+        }
     }
     return NULL;
 }
