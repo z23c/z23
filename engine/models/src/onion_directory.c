@@ -19,7 +19,11 @@
 #define ONION_DIRECTORY_COLS \
     "hostname,txid,height,owner_address,master_pubkey,status,updated_height"
 
-DEFINE_MODEL_CALLBACKS(onion_directory)
+struct ar_callbacks *db_onion_directory_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 /* ── Validation ────────────────────────────────────────────────────── */
 
@@ -41,6 +45,13 @@ bool db_onion_directory_validate(const struct db_onion_directory *r,
     ar_errors_clear(errors);
     if (!r) {
         ar_errors_add(errors, "row", "is NULL");
+        return false;
+    }
+
+    if (!memchr(r->hostname, '\0', sizeof(r->hostname)) ||
+        !memchr(r->status, '\0', sizeof(r->status)) ||
+        !memchr(r->owner_address, '\0', sizeof(r->owner_address))) {
+        ar_errors_add(errors, "text fields", "must be NUL-terminated");
         return false;
     }
 
@@ -82,44 +93,77 @@ bool db_onion_directory_save(struct node_db *ndb,
         "INSERT OR REPLACE INTO onion_directory(" ONION_DIRECTORY_COLS ")"
         " VALUES(?,?,?,?,?,?,?)",
         cbs, "onion_directory", row, db_onion_directory_validate,
-        AR_BIND_TEXT(s, 1, row->hostname);
-        AR_BIND_BLOB(s, 2, row->txid, 32);
-        AR_BIND_INT(s, 3, row->height);
+        int rc = SQLITE_OK;
+        rc |= AR_BIND_TEXT(s, 1, row->hostname);
+        rc |= AR_BIND_BLOB(s, 2, row->txid, 32);
+        rc |= AR_BIND_INT(s, 3, row->height);
         if (row->owner_address[0])
-            AR_BIND_TEXT(s, 4, row->owner_address);
+            rc |= AR_BIND_TEXT(s, 4, row->owner_address);
         else
-            AR_BIND_NULL(s, 4);
+            rc |= AR_BIND_NULL(s, 4);
         if (row->has_pubkey)
-            AR_BIND_BLOB(s, 5, row->master_pubkey, 32);
+            rc |= AR_BIND_BLOB(s, 5, row->master_pubkey, 32);
         else
-            AR_BIND_NULL(s, 5);
-        AR_BIND_TEXT(s, 6, row->status);
-        AR_BIND_INT(s, 7, row->updated_height));
+            rc |= AR_BIND_NULL(s, 5);
+        rc |= AR_BIND_TEXT(s, 6, row->status);
+        rc |= AR_BIND_INT(s, 7, row->updated_height);
+        if (rc != SQLITE_OK) {
+            AR_FINALIZE(s);
+            LOG_FAIL("onion_directory", "Could not bind save values (SQLite %d).", rc);
+        });
 }
 
 /* ── Read API ──────────────────────────────────────────────────────── */
 
-static void od_row_from_stmt(sqlite3_stmt *s, struct db_onion_directory *out)
+static bool od_read_text(sqlite3_stmt *s, int col, char *out, size_t cap, bool nullable)
+{
+    int type = sqlite3_column_type(s, col);
+    if (nullable && type == SQLITE_NULL) {
+        out[0] = '\0';
+        return true;
+    }
+    if (type != SQLITE_TEXT)
+        return false;
+    const char *text = AR_COL_TEXT(s, col);
+    int bytes = AR_COL_BYTES(s, col);
+    if (!text || (size_t)bytes >= cap || memchr(text, '\0', (size_t)bytes))
+        return false;
+    memcpy(out, text, (size_t)bytes + 1);
+    return true;
+}
+
+static bool od_read_blob(sqlite3_stmt *s, int col, uint8_t out[32])
+{
+    if (sqlite3_column_type(s, col) != SQLITE_BLOB)
+        return false;
+    const void *blob = sqlite3_column_blob(s, col);
+    if (!blob || AR_COL_BYTES(s, col) != 32)
+        return false;
+    memcpy(out, blob, 32);
+    return true;
+}
+
+static bool od_row_from_stmt(sqlite3_stmt *s, struct db_onion_directory *out)
 {
     memset(out, 0, sizeof(*out));
-
-    AR_READ_STR(s, 0, out->hostname, sizeof(out->hostname));
-
-    const void *tx = sqlite3_column_blob(s, 1);
-    if (tx && sqlite3_column_bytes(s, 1) == 32)
-        memcpy(out->txid, tx, 32);
-
-    out->height = (int32_t)sqlite3_column_int(s, 2);
-    AR_READ_STR(s, 3, out->owner_address, sizeof(out->owner_address));
-
-    const void *pk = sqlite3_column_blob(s, 4);
-    if (pk && sqlite3_column_bytes(s, 4) == 32) {
-        memcpy(out->master_pubkey, pk, 32);
-        out->has_pubkey = true;
-    }
-
-    AR_READ_STR(s, 5, out->status, sizeof(out->status));
-    out->updated_height = (int32_t)sqlite3_column_int(s, 6);
+    if (sqlite3_column_type(s, 2) != SQLITE_INTEGER ||
+        sqlite3_column_type(s, 6) != SQLITE_INTEGER)
+        LOG_FAIL("onion_directory", "Invalid stored height type.");
+    int64_t height = AR_COL_INT(s, 2);
+    int64_t updated_height = AR_COL_INT(s, 6);
+    if (!od_read_text(s, 0, out->hostname, sizeof(out->hostname), false) ||
+        !od_read_text(s, 3, out->owner_address, sizeof(out->owner_address), true) ||
+        !od_read_text(s, 5, out->status, sizeof(out->status), false) ||
+        height < 0 || height > INT32_MAX ||
+        updated_height < 0 || updated_height > INT32_MAX ||
+        !od_read_blob(s, 1, out->txid))
+        LOG_FAIL("onion_directory", "Invalid stored onion directory row.");
+    out->has_pubkey = sqlite3_column_type(s, 4) != SQLITE_NULL;
+    if (out->has_pubkey && !od_read_blob(s, 4, out->master_pubkey))
+        LOG_FAIL("onion_directory", "Invalid stored onion directory row.");
+    out->height = (int32_t)height;
+    out->updated_height = (int32_t)updated_height;
+    return true;
 }
 
 bool db_onion_directory_find(struct node_db *ndb, const char *hostname,
@@ -137,7 +181,7 @@ bool db_onion_directory_find(struct node_db *ndb, const char *hostname,
         "SELECT " ONION_DIRECTORY_COLS " FROM onion_directory"
         " WHERE hostname=?",
         AR_BIND_TEXT(s, 1, hostname),
-        od_row_from_stmt(s, out));
+        if (!od_row_from_stmt(s, out)) { AR_FINALIZE(s); return false; });
 }
 
 int db_onion_directory_list_active(struct node_db *ndb,
@@ -172,7 +216,7 @@ int db_onion_directory_list_active(struct node_db *ndb,
         AR_BIND_TEXT(s, 1, ONION_DIRECTORY_STATUS_ACTIVE);
         AR_BIND_INT(s, 2, max);
         AR_BIND_INT(s, 3, offset),
-        od_row_from_stmt(s, &out[count]));
+        if (!od_row_from_stmt(s, &out[count])) continue);
 }
 
 int64_t db_onion_directory_count(struct node_db *ndb)

@@ -22,7 +22,11 @@
     "master_pubkey,anchor_txid,anchor_height,status,successor_pubkey," \
     "source,name,owner_address,updated_height"
 
-DEFINE_MODEL_CALLBACKS(zid_identity)
+struct ar_callbacks *db_zid_identity_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 /* ── Validation ────────────────────────────────────────────────────── */
 
@@ -44,6 +48,14 @@ bool db_zid_identity_validate(const struct zid_identity *r,
     ar_errors_clear(errors);
     if (!r) {
         ar_errors_add(errors, "row", "is NULL");
+        return false;
+    }
+
+    if (!memchr(r->status, '\0', sizeof(r->status)) ||
+        !memchr(r->source, '\0', sizeof(r->source)) ||
+        !memchr(r->name, '\0', sizeof(r->name)) ||
+        !memchr(r->owner_address, '\0', sizeof(r->owner_address))) {
+        ar_errors_add(errors, "text fields", "must be NUL-terminated");
         return false;
     }
 
@@ -89,53 +101,84 @@ bool db_zid_identity_save(struct node_db *ndb, const struct zid_identity *row)
         "INSERT OR REPLACE INTO zid_identities(" ZID_IDENTITY_COLS ")"
         " VALUES(?,?,?,?,?,?,?,?,?)",
         cbs, "zid_identity", row, db_zid_identity_validate,
-        AR_BIND_BLOB(s, 1, row->master_pubkey, 32);
-        AR_BIND_BLOB(s, 2, row->anchor_txid, 32);
-        AR_BIND_INT(s, 3, row->anchor_height);
-        AR_BIND_TEXT(s, 4, row->status);
+        int rc = SQLITE_OK;
+        rc |= AR_BIND_BLOB(s, 1, row->master_pubkey, 32);
+        rc |= AR_BIND_BLOB(s, 2, row->anchor_txid, 32);
+        rc |= AR_BIND_INT(s, 3, row->anchor_height);
+        rc |= AR_BIND_TEXT(s, 4, row->status);
         if (row->has_successor)
-            AR_BIND_BLOB(s, 5, row->successor_pubkey, 32);
+            rc |= AR_BIND_BLOB(s, 5, row->successor_pubkey, 32);
         else
-            AR_BIND_NULL(s, 5);
-        AR_BIND_TEXT(s, 6, row->source);
+            rc |= AR_BIND_NULL(s, 5);
+        rc |= AR_BIND_TEXT(s, 6, row->source);
         if (row->name[0])
-            AR_BIND_TEXT(s, 7, row->name);
+            rc |= AR_BIND_TEXT(s, 7, row->name);
         else
-            AR_BIND_NULL(s, 7);
+            rc |= AR_BIND_NULL(s, 7);
         if (row->owner_address[0])
-            AR_BIND_TEXT(s, 8, row->owner_address);
+            rc |= AR_BIND_TEXT(s, 8, row->owner_address);
         else
-            AR_BIND_NULL(s, 8);
-        AR_BIND_INT(s, 9, row->updated_height));
+            rc |= AR_BIND_NULL(s, 8);
+        rc |= AR_BIND_INT(s, 9, row->updated_height);
+        if (rc != SQLITE_OK) {
+            AR_FINALIZE(s);
+            LOG_FAIL("zid_identity", "Could not bind save values (SQLite %d).", rc);
+        });
 }
 
 /* ── Read API ──────────────────────────────────────────────────────── */
 
-static void zid_row_from_stmt(sqlite3_stmt *s, struct zid_identity *out)
+static bool zid_read_text(sqlite3_stmt *s, int col, char *out, size_t cap, bool nullable)
+{
+    int type = sqlite3_column_type(s, col);
+    if (nullable && type == SQLITE_NULL) {
+        out[0] = '\0';
+        return true;
+    }
+    if (type != SQLITE_TEXT)
+        return false;
+    const char *text = AR_COL_TEXT(s, col);
+    int bytes = AR_COL_BYTES(s, col);
+    if (!text || (size_t)bytes >= cap || memchr(text, '\0', (size_t)bytes))
+        return false;
+    memcpy(out, text, (size_t)bytes + 1);
+    return true;
+}
+
+static bool zid_read_blob(sqlite3_stmt *s, int col, uint8_t out[32])
+{
+    if (sqlite3_column_type(s, col) != SQLITE_BLOB)
+        return false;
+    const void *blob = sqlite3_column_blob(s, col);
+    if (!blob || AR_COL_BYTES(s, col) != 32)
+        return false;
+    memcpy(out, blob, 32);
+    return true;
+}
+
+static bool zid_row_from_stmt(sqlite3_stmt *s, struct zid_identity *out)
 {
     memset(out, 0, sizeof(*out));
-
-    const void *pk = sqlite3_column_blob(s, 0);
-    if (pk && sqlite3_column_bytes(s, 0) == 32)
-        memcpy(out->master_pubkey, pk, 32);
-
-    const void *tx = sqlite3_column_blob(s, 1);
-    if (tx && sqlite3_column_bytes(s, 1) == 32)
-        memcpy(out->anchor_txid, tx, 32);
-
-    out->anchor_height = (int32_t)sqlite3_column_int(s, 2);
-    AR_READ_STR(s, 3, out->status, sizeof(out->status));
-
-    const void *sp = sqlite3_column_blob(s, 4);
-    if (sp && sqlite3_column_bytes(s, 4) == 32) {
-        memcpy(out->successor_pubkey, sp, 32);
-        out->has_successor = true;
-    }
-
-    AR_READ_STR(s, 5, out->source, sizeof(out->source));
-    AR_READ_STR(s, 6, out->name, sizeof(out->name));
-    AR_READ_STR(s, 7, out->owner_address, sizeof(out->owner_address));
-    out->updated_height = (int32_t)sqlite3_column_int(s, 8);
+    if (sqlite3_column_type(s, 2) != SQLITE_INTEGER ||
+        sqlite3_column_type(s, 8) != SQLITE_INTEGER)
+        LOG_FAIL("zid_identity", "Invalid stored height type.");
+    int64_t anchor_height = AR_COL_INT(s, 2);
+    int64_t updated_height = AR_COL_INT(s, 8);
+    if (!zid_read_text(s, 3, out->status, sizeof(out->status), false) ||
+        !zid_read_text(s, 5, out->source, sizeof(out->source), false) ||
+        !zid_read_text(s, 6, out->name, sizeof(out->name), true) ||
+        !zid_read_text(s, 7, out->owner_address, sizeof(out->owner_address), true) ||
+        anchor_height < 0 || anchor_height > INT32_MAX ||
+        updated_height < 0 || updated_height > INT32_MAX ||
+        !zid_read_blob(s, 0, out->master_pubkey) ||
+        !zid_read_blob(s, 1, out->anchor_txid))
+        LOG_FAIL("zid_identity", "Invalid stored zid identity row.");
+    out->has_successor = sqlite3_column_type(s, 4) != SQLITE_NULL;
+    if (out->has_successor && !zid_read_blob(s, 4, out->successor_pubkey))
+        LOG_FAIL("zid_identity", "Invalid stored zid identity row.");
+    out->anchor_height = (int32_t)anchor_height;
+    out->updated_height = (int32_t)updated_height;
+    return true;
 }
 
 bool db_zid_identity_find(struct node_db *ndb, const uint8_t pubkey[32],
@@ -153,7 +196,7 @@ bool db_zid_identity_find(struct node_db *ndb, const uint8_t pubkey[32],
         "SELECT " ZID_IDENTITY_COLS " FROM zid_identities"
         " WHERE master_pubkey=?",
         AR_BIND_BLOB(s, 1, pubkey, 32),
-        zid_row_from_stmt(s, out));
+        if (!zid_row_from_stmt(s, out)) { AR_FINALIZE(s); return false; });
 }
 
 bool db_zid_identity_find_by_name(struct node_db *ndb, const char *name,
@@ -172,7 +215,7 @@ bool db_zid_identity_find_by_name(struct node_db *ndb, const char *name,
         " WHERE name=? ORDER BY anchor_height DESC, master_pubkey ASC"
         " LIMIT 1",
         AR_BIND_TEXT(s, 1, name),
-        zid_row_from_stmt(s, out));
+        if (!zid_row_from_stmt(s, out)) { AR_FINALIZE(s); return false; });
 }
 
 int db_zid_identity_list(struct node_db *ndb, struct zid_identity *out,
@@ -195,7 +238,7 @@ int db_zid_identity_list(struct node_db *ndb, struct zid_identity *out,
         out, (size_t)max,
         AR_BIND_INT(s, 1, max);
         AR_BIND_INT(s, 2, offset),
-        zid_row_from_stmt(s, &out[count]));
+        if (!zid_row_from_stmt(s, &out[count])) continue);
 }
 
 int64_t db_zid_identity_count(struct node_db *ndb)

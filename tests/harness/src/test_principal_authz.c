@@ -104,9 +104,47 @@ static int test_overprivileged_mask_rejected(void)
     return failures;
 }
 
+static int test_principal_storage_boundaries(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST("principal checks fixed text, callback startup and SQLite storage") {
+        struct db_principal p, got;
+        struct ar_errors errors;
+        mk_valid(&p, PRINCIPAL_ROLE_GUEST);
+        ASSERT(db_principal_callbacks()->n_before_validate == 1);
+        ASSERT(!db_principal_validate(NULL, &errors));
+        memset(p.pubkey_hex, 'a', sizeof(p.pubkey_hex));
+        ASSERT(!db_principal_validate(&p, &errors));
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(!db_principal_save(&ndb, &p));
+
+        mk_valid(&p, PRINCIPAL_ROLE_GUEST);
+        p.granted_capabilities = UINT64_MAX;
+        const struct db_principal input = p;
+        ASSERT(db_principal_save(&ndb, &input));
+        ASSERT(input.granted_capabilities == UINT64_MAX);
+        ASSERT(db_principal_find(&ndb, p.address, &got));
+        ASSERT(got.granted_capabilities == authz_caps_for_role(p.role));
+
+        ASSERT(node_db_exec(&ndb, "UPDATE principals SET key_kind=4294967296"));
+        ASSERT(!db_principal_find(&ndb, p.address, &got));
+        ASSERT(node_db_exec(&ndb, "UPDATE principals SET key_kind=0,"
+                                "znam_name=char(0)||'hidden'"));
+        ASSERT(!db_principal_find(&ndb, p.address, &got));
+        ASSERT(db_principal_list(&ndb, &got, 1) == 0);
+        ASSERT(db_principal_list(&ndb, &got, SIZE_MAX) == 0);
+        PASS();
+    } _test_next:;
+    if (ndb.open)
+        node_db_close(&ndb);
+    return failures;
+}
+
 int test_principal_authz(void)
 {
     int failures = 0;
+    failures += test_principal_storage_boundaries();
     failures += test_recompute_invariant();
     failures += test_validation_rejects_malformed();
     failures += test_overprivileged_mask_rejected();

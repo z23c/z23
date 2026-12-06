@@ -151,6 +151,76 @@ static int signed_refund_rejected_failures(const uint8_t *contract,
     return 1;
 }
 
+static int swap_storage_boundaries(struct node_db *ndb,
+                                   const struct swap_contract *fixture)
+{
+    int failures = 0;
+    TEST("swap rejects malformed storage and preserves uint32 fields") {
+        struct swap_contract sw = *fixture, got;
+        struct ar_errors errors;
+        memset(sw.swap_id, 'a', sizeof(sw.swap_id));
+        ASSERT(!db_swap_contract_validate(&sw, &errors));
+        sw = *fixture;
+        sw.locktime = UINT32_MAX;
+        sw.funding_vout = UINT32_MAX;
+        ASSERT(db_swap_save(ndb, &sw));
+        ASSERT(db_swap_find(ndb, sw.swap_id, &got));
+        ASSERT(got.locktime == UINT32_MAX && got.funding_vout == UINT32_MAX);
+        ASSERT(node_db_exec(ndb, "UPDATE zswp_contracts SET locktime=-1,funding_vout=-1"));
+        ASSERT(db_swap_find(ndb, sw.swap_id, &got));
+        ASSERT(got.locktime == UINT32_MAX && got.funding_vout == UINT32_MAX);
+        ASSERT(!db_swap_update_state(ndb, sw.swap_id, (enum swap_state)99, NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int swap_failed_state_bind(struct node_db *ndb, const struct swap_contract *sw)
+{
+    int failures = 0;
+    TEST("oversized swap key fails its update bind") {
+        char key[1025];
+        memset(key, 'a', sizeof(key) - 1);
+        key[sizeof(key) - 1] = '\0';
+        int before = sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, 512);
+        bool updated = db_swap_update_state(ndb, key, SWAP_FUNDED, NULL);
+        sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, before);
+        struct swap_contract got;
+        ASSERT(!updated);
+        ASSERT(sqlite3_next_stmt(ndb->db, NULL) == NULL);
+        ASSERT(db_swap_find(ndb, sw->swap_id, &got) && got.state == SWAP_PENDING);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int swap_malformed_rows(struct node_db *ndb, const struct swap_contract *sw)
+{
+    static const char *const corruptions[] = {
+        "UPDATE zswp_contracts SET locktime=4294967297",
+        "UPDATE zswp_contracts SET funding_vout=-2147483649",
+        "UPDATE zswp_contracts SET role=4294967296",
+        "UPDATE zswp_contracts SET amount=1.5",
+        "UPDATE zswp_contracts SET redeem_script_len=4294967296+redeem_script_len",
+        "UPDATE zswp_contracts SET secret_hash=printf('%032d',0)",
+        "UPDATE zswp_contracts SET my_address=char(0)||'hidden'",
+        "UPDATE zswp_contracts SET p2sh_address=printf('%064d',0)",
+    };
+    int failures = 0;
+    TEST("malformed swap rows are refused by find and list") {
+        struct swap_contract out;
+        for (size_t i = 0; i < sizeof(corruptions) / sizeof(corruptions[0]); i++) {
+            ASSERT(db_swap_save(ndb, sw));
+            ASSERT(node_db_exec(ndb, corruptions[i]));
+            ASSERT(!db_swap_find(ndb, sw->swap_id, &out));
+            ASSERT(db_swap_list(ndb, &out, 1, -1) == 0);
+        }
+        ASSERT(db_swap_list(ndb, &out, SIZE_MAX, -1) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* Case 8 (state transitions): save a PENDING contract, advance it to FUNDED
  * and REDEEMED through the AR database, and require both transitions plus
  * the revealed secret to persist. Prints the case verdict and returns the
@@ -208,8 +278,12 @@ static int swap_state_transitions_failures(uint8_t *secret,
                      memcmp(after_redeem.secret, secret, 32) == 0;
     if (persisted) printf("OK\n");
     else printf("FAIL\n");
+    int failures = !persisted;
+    failures += swap_storage_boundaries(&ndb, &sw);
+    failures += swap_failed_state_bind(&ndb, &sw);
+    failures += swap_malformed_rows(&ndb, &sw);
     sqlite3_close(db);
-    return !persisted;
+    return failures;
 }
 
 int test_swap_settlement(void)

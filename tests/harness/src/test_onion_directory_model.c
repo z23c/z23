@@ -32,6 +32,9 @@
 #include "json/json.h"
 #include "models/database.h"
 #include "models/onion_directory.h"
+#include "models/onion_announcement.h"
+#include "models/zid_domain.h"
+#include "models/zid_identity.h"
 
 #include <sqlite3.h>
 #include <stdbool.h>
@@ -585,6 +588,161 @@ static int om_dump_state(void)
     return failures;
 }
 
+static int om_malformed_directory_rows(struct node_db *ndb)
+{
+    static const char *const corruptions[] = {
+        "UPDATE onion_directory SET height=4294967296",
+        "UPDATE onion_directory SET updated_height=1.5",
+        "UPDATE onion_directory SET owner_address=char(0)||'hidden'",
+        "UPDATE onion_directory SET owner_address=printf('%096d',0)",
+        "UPDATE onion_directory SET txid=printf('%032d',0)",
+    };
+    int failures = 0;
+    struct db_onion_directory row, got;
+    om_row(&row, 'a', 2, ONION_DIRECTORY_STATUS_ACTIVE);
+    for (size_t i = 0; i < sizeof(corruptions) / sizeof(corruptions[0]); i++) {
+        OM_CHECK(corruptions[i], db_onion_directory_save(ndb, &row) &&
+                 node_db_exec(ndb, corruptions[i]) &&
+                 !db_onion_directory_find(ndb, row.hostname, &got) &&
+                 db_onion_directory_list_active(ndb, &got, 1, 0) == 0);
+    }
+    memset(row.owner_address, 'a', sizeof(row.owner_address));
+    OM_CHECK("refuse unterminated directory owner address",
+             !db_onion_directory_save(ndb, &row));
+    return failures;
+}
+
+static int om_announcement_storage(struct node_db *ndb)
+{
+    int failures = 0;
+    struct db_onion_announcement got, bad = {0};
+    struct db_onion_announcement input = {
+        .onion_address = " EXAMPLE.ONION ", .script_hex = " AABB ",
+    };
+    OM_CHECK("announcement hooks are installed before the first save",
+             db_onion_announcement_callbacks()->n_before_validate == 1 &&
+             db_onion_announcement_callbacks()->n_after_save == 1 &&
+             db_onion_directory_callbacks()->n_before_validate == 0);
+    OM_CHECK("announcement normalization and timestamp match stored values",
+             db_onion_announcement_save(ndb, &input) &&
+             db_onion_announcement_recent(ndb, &got, 1) == 1 &&
+             strcmp(got.onion_address, "example.onion") == 0 &&
+             strcmp(got.script_hex, "aabb") == 0 && got.announced_at > 0 &&
+             input.announced_at == got.announced_at &&
+             strcmp(input.onion_address, got.onion_address) == 0);
+    struct ar_errors errors;
+    memset(bad.onion_address, 'a', sizeof(bad.onion_address));
+    OM_CHECK("announcement refuses NULL and unterminated text",
+             !db_onion_announcement_validate(NULL, &errors) &&
+             !db_onion_announcement_validate(&bad, &errors) &&
+             !db_onion_announcement_save(ndb, &bad));
+    OM_CHECK("announcement rejects embedded NUL from SQLite",
+             node_db_exec(ndb, "UPDATE onion_announcements "
+                               "SET script_hex=char(0)||'hidden'") &&
+             db_onion_announcement_recent(ndb, &got, 1) == 0 &&
+             db_onion_announcement_recent(ndb, &got, SIZE_MAX) == 0);
+    return failures;
+}
+
+static int om_identity_storage(struct node_db *ndb)
+{
+    static const char *const corruptions[] = {
+        "UPDATE zid_identities SET anchor_height=4294967296",
+        "UPDATE zid_identities SET updated_height=1.5",
+        "UPDATE zid_identities SET owner_address=char(0)||'hidden'",
+        "UPDATE zid_identities SET name=printf('%080d',0)",
+        "UPDATE zid_identities SET anchor_txid=printf('%032d',0)",
+    };
+    int failures = 0;
+    struct zid_identity row = {
+        .master_pubkey = {1}, .anchor_txid = {2}, .name = "test",
+        .status = ZID_IDENTITY_STATUS_ACTIVE,
+        .source = ZID_IDENTITY_SOURCE_ZNAM_TEXT,
+    };
+    struct zid_identity got;
+    for (size_t i = 0; i < sizeof(corruptions) / sizeof(corruptions[0]); i++) {
+        OM_CHECK(corruptions[i], db_zid_identity_save(ndb, &row) &&
+                 node_db_exec(ndb, corruptions[i]) &&
+                 !db_zid_identity_find(ndb, row.master_pubkey, &got) &&
+                 db_zid_identity_list(ndb, &got, 1, 0) == 0);
+    }
+    memset(row.name, 'a', sizeof(row.name));
+    OM_CHECK("identity refuses unterminated name",
+             !db_zid_identity_save(ndb, &row));
+    return failures;
+}
+
+static int om_refuse_commit(void *ctx, int action, const char *operation,
+                            const char *arg, const char *db, const char *source)
+{
+    (void)ctx;
+    (void)arg;
+    (void)db;
+    (void)source;
+    return action == SQLITE_TRANSACTION && strcmp(operation, "COMMIT") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int om_domain_replacement(struct node_db *ndb)
+{
+    int failures = 0;
+    char overlong[ZID_DOMAIN_NAME_MAX + 2];
+    memset(overlong, 'a', sizeof(overlong) - 1);
+    overlong[sizeof(overlong) - 1] = '\0';
+    char exact[ZID_DOMAIN_NAME_MAX + 1];
+    memcpy(exact, overlong, sizeof(exact) - 1);
+    exact[sizeof(exact) - 1] = '\0';
+    const uint8_t root[32] = {1}, next[32] = {2};
+    struct zid_domain got;
+    OM_CHECK("overlong domain cannot replace its valid prefix",
+             zid_domain_replace_leaves(ndb, exact, NULL, 0, root, NULL, 1) &&
+             !zid_domain_replace_leaves(ndb, overlong, NULL, 0, next, NULL, 2) &&
+             zid_domain_get(ndb, exact, &got) && got.root[0] == 1);
+
+    OM_CHECK("install failing COMMIT fixture",
+             sqlite3_set_authorizer(ndb->db, om_refuse_commit, NULL) == SQLITE_OK);
+    bool replaced = zid_domain_replace_leaves(ndb, exact, NULL, 0, next, NULL, 3);
+    sqlite3_set_authorizer(ndb->db, NULL, NULL);
+    OM_CHECK("failed COMMIT rolls back and releases the transaction",
+             !replaced && sqlite3_get_autocommit(ndb->db) &&
+             zid_domain_get(ndb, exact, &got) && got.root[0] == 1);
+    return failures;
+}
+
+static int om_domain_storage(struct node_db *ndb)
+{
+    int failures = 0;
+    const uint8_t root[32] = {1};
+    struct zid_domain got;
+    struct zid_domain_leaf leaf = { .record_digest = {3} }, found;
+    memset(leaf.label, 'a', sizeof(leaf.label));
+    OM_CHECK("domain refuses unterminated leaf label",
+             !zid_domain_replace_leaves(ndb, "bounds", &leaf, 1, root, NULL, 1));
+    memset(leaf.label, 0, sizeof(leaf.label));
+    OM_CHECK("valid leaf can be saved after rejection",
+             zid_domain_replace_leaves(ndb, "bounds", &leaf, 1, root, NULL, 1));
+    memcpy(leaf.domain_name, "bounds", sizeof("bounds"));
+    memset(leaf.label, 'a', sizeof(leaf.label) - 1);
+    int prior_limit = sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, 100);
+    bool bound_save = db_zid_domain_leaf_save(ndb, &leaf);
+    sqlite3_limit(ndb->db, SQLITE_LIMIT_LENGTH, prior_limit);
+    OM_CHECK("failed optional label bind preserves the existing row",
+             !bound_save && zid_domain_leaves(ndb, "bounds", &found, 1) == 1 &&
+             found.label[0] == '\0');
+    int64_t index = -1;
+    OM_CHECK("domain rejects invalid stored leaf index",
+             node_db_exec(ndb, "UPDATE zid_domain_leaves SET leaf_index=4294967296") &&
+             zid_domain_leaves(ndb, "bounds", &found, 1) == 0 &&
+             !zid_domain_leaf_index_by_digest(ndb, "bounds", leaf.record_digest, &index) &&
+             index == -1);
+    OM_CHECK("domain refuses text in its stored root and preserves the row",
+             node_db_exec(ndb, "UPDATE zid_domains SET root=printf('%032d',0)") &&
+             !zid_domain_get(ndb, "bounds", &got) &&
+             !zid_domain_replace_leaves(ndb, "bounds", NULL, 0, root, NULL, 1) &&
+             zid_domain_leaf_count(ndb, "bounds") == 1);
+    return failures;
+}
+
 /* ── Sub-test entry point ─────────────────────────────────────────
  * Named for its subject, not its file: a filename-matching name would be a
  * test-registration entry point. Dispatched from the `onion_directory`
@@ -612,6 +770,11 @@ int od_model_contract(void)
              db_onion_directory_truncate(&ndb) &&
              db_onion_directory_count(&ndb) == 0 &&
              db_onion_directory_count_by_status(&ndb, "active") == 0);
+    failures += om_malformed_directory_rows(&ndb);
+    failures += om_announcement_storage(&ndb);
+    failures += om_identity_storage(&ndb);
+    failures += om_domain_replacement(&ndb);
+    failures += om_domain_storage(&ndb);
     node_db_close(&ndb);
 
     failures += om_missing_table();
