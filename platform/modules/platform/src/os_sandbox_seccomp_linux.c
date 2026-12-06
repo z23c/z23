@@ -157,6 +157,18 @@ static const int g_session_denied[] = {
 #endif
     __NR_socketpair, __NR_connect, __NR_bind, __NR_listen,
     __NR_accept, __NR_accept4, __NR_setsockopt, __NR_getsockopt,
+    /* io_uring: IORING_OP_SOCKET/CONNECT open sockets with no socket(2)
+     * call for the deny rules above to see (same rationale as the plugin
+     * and terminal-worker sets). */
+#ifdef __NR_io_uring_setup
+    __NR_io_uring_setup,
+#endif
+#ifdef __NR_io_uring_enter
+    __NR_io_uring_enter,
+#endif
+#ifdef __NR_io_uring_register
+    __NR_io_uring_register,
+#endif
     /* debugging / cross-process memory */
     __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
     /* mount / namespace escape */

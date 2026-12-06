@@ -20,6 +20,11 @@
  *   daemon <file>  fork a setsid child that records its pid in <file> and
  *                  sleeps 30 s; the parent exits 0 once the pid is recorded
  *                  (a detached descendant)
+ *   selfsig        kill(getpid(), 0) and a caught raise(): the legitimate
+ *                  self-exit / abort() paths; exit 0 when both work
+ *   crosssig       kill(-1, 0) and kill(getppid(), 0) probes: exit 0 when
+ *                  both answer EPERM (confined), the first code that
+ *                  succeeded when they do not (unconfined red twin)
  */
 #include <signal.h>
 #include <errno.h>
@@ -162,10 +167,41 @@ static int rcc_signal_state(void)
     return 0;
 }
 
+/* The self-signalling the confinement must keep: kill at the caller's own
+ * pid (what exit paths probe) and raise() (what abort() takes). */
+static volatile sig_atomic_t rcc_caught;
+static void rcc_catch(int sig) { rcc_caught = sig; }
+static int rcc_self_signal(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rcc_catch;
+    if (sigaction(SIGUSR2, &sa, NULL) != 0) return 90;
+    if (kill(getpid(), 0) != 0) return 91;
+    if (raise(SIGUSR2) != 0 || rcc_caught != SIGUSR2) return 92;
+    return 0;
+}
+
+/* Cross-process probes (signal 0 sends nothing, it only asks permission):
+ * pid -1 (every process the uid may signal) and the supervisor. */
+static int rcc_cross_signal(void)
+{
+    if (kill(getpid(), 0) != 0) return 93;
+    errno = 0;
+    if (kill(-1, 0) == 0) return 94;
+    if (errno != EPERM) return 95;
+    errno = 0;
+    if (kill(getppid(), 0) == 0) return 96;
+    if (errno != EPERM) return 97;
+    return 0;
+}
+
 static int rcc_misc(const char *verb, const char *arg, int *handled)
 {
     *handled = 1;
     if (strcmp(verb, "signal-state") == 0) return rcc_signal_state();
+    if (strcmp(verb, "selfsig") == 0) return rcc_self_signal();
+    if (strcmp(verb, "crosssig") == 0) return rcc_cross_signal();
     if (strcmp(verb, "fdwrite") == 0)
         return write(atoi(arg), "x", 1) == 1 ? 0 : errno;
     if (strcmp(verb, "fork") == 0) return rcc_fork();

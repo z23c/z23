@@ -92,6 +92,7 @@ enum {
 static bool g_force_unconfined;
 static bool g_no_pidns;
 static bool g_no_fd_owner;
+static bool g_no_sandbox;
 
 /* ── child side ─────────────────────────────────────────────────────── */
 
@@ -661,6 +662,15 @@ void lab_test_force_confinement_failure(bool on)
 #endif
 }
 
+void lab_test_force_sandbox_unavailable(bool on)
+{
+#if defined(__linux__)
+    g_no_sandbox = on;
+#else
+    (void)on;
+#endif
+}
+
 int lab_landlock_abi(void)
 {
 #if defined(__linux__)
@@ -673,6 +683,8 @@ int lab_landlock_abi(void)
 bool lab_sandbox_available(void)
 {
 #if defined(__linux__) && defined(__x86_64__)
+    if (g_no_sandbox)
+        return false;
     return os_sandbox_landlock_abi() >= 1 && os_sandbox_seccomp_supported();
 #else
     return false;

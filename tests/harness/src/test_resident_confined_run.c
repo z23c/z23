@@ -540,6 +540,37 @@ static int rcr_limit_checks(const char *image)
 }
 
 /* Grants and syscall policy of the default profile. */
+/* kill (62), tkill (200) and tgkill (234) must NOT be plain deny entries:
+ * the stacked self-signals filter keeps them reachable at the child's own
+ * pid (the raise()/abort() path) while every other target answers EPERM.
+ * x86-64 and the generic syscall table agree on these numbers, as they do
+ * on clone (56) and io_uring (425..427) above. */
+static bool rcr_kill_denied_listed(const int *denied, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+        if (denied[i] == 62 || denied[i] == 200 || denied[i] == 234)
+            return true;
+    return false;
+}
+
+/* Signal containment is the stacked self-signals-only filter, not a
+ * deny entry: kill/tgkill must stay reachable at the child's own pid
+ * (the raise()/abort() path) while every other target answers EPERM. */
+static int rcr_self_signals_profile_check(
+    const struct package_resident_confinement *conf)
+{
+    int failures = 0;
+    if (rcr_profile_host())
+        RCR_CHECK("the profile stacks the self-signals-only filter (kill/tgkill only at own pid)",
+            conf->profile.seccomp_self_signals &&
+            !rcr_kill_denied_listed(conf->profile.denied_syscalls,
+                                    conf->profile.n_denied));
+    else
+        printf("resident_confined_run: SKIP: the self-signals profile field "
+               "needs a built profile (grant pinning: Linux)\n");
+    return failures;
+}
+
 static int rcr_policy_checks(const char *image)
 {
     int failures = 0;
@@ -572,6 +603,7 @@ static int rcr_policy_checks(const char *image)
     else
         printf("resident_confined_run: SKIP: io_uring/clone/clone3 denial "
                "needs a built profile (grant pinning: Linux)\n");
+    failures += rcr_self_signals_profile_check(&conf);
     RCR_RELEASE(conf);
     return failures;
 }
@@ -1124,6 +1156,29 @@ static int rcr_behaviour_checks(const char *image, const char *dir)
     return failures;
 }
 
+/* Signal isolation under the manifest profile: self-signalling (the
+ * raise/abort path) survives the stacked filter; kill(-1) and the
+ * supervisor answer EPERM. */
+static int rcr_signal_isolation_checks(const char *image,
+                                       const struct package_resident_manifest *m)
+{
+    int failures = 0;
+    struct rcr_outcome selfsig = rcr_run(image, m, "selfsig", "");
+    RCR_CHECK("confined: kill(self, 0) and a caught raise() still work",
+        selfsig.spawned && selfsig.exited && selfsig.code == 0);
+    struct rcr_outcome selfsig_free = rcr_run(image, NULL, "selfsig", "");
+    RCR_CHECK("red twin: UNCONFINED self-signalling also works",
+        selfsig_free.spawned && selfsig_free.exited && selfsig_free.code == 0);
+    struct rcr_outcome crosssig = rcr_run(image, m, "crosssig", "");
+    RCR_CHECK("confined: kill(-1, 0) and kill(getppid(), 0) answer EPERM",
+        crosssig.spawned && crosssig.exited && crosssig.code == 0);
+    struct rcr_outcome crosssig_free = rcr_run(image, NULL, "crosssig", "");
+    RCR_CHECK("red twin: UNCONFINED cross-process kill probe succeeds (94 or 96)",
+        crosssig_free.spawned && crosssig_free.exited &&
+        (crosssig_free.code == 94 || crosssig_free.code == 96));
+    return failures;
+}
+
 static int rcr_status_checks(const char *image, const struct rcr_paths *p,
                              const struct package_resident_manifest *mp)
 {
@@ -1148,7 +1203,7 @@ static int rcr_status_checks(const char *image, const struct rcr_paths *p,
     struct rcr_outcome sock_free = rcr_run(image, NULL, "socket", "");
     RCR_CHECK("red twin: UNCONFINED socket() is not killed",
         sock_free.spawned && sock_free.exited);
-    return failures;
+    return failures + rcr_signal_isolation_checks(image, &m);
 }
 
 /* The budget is on the CPU the confined loop burns (child user+sys), not on

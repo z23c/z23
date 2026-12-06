@@ -265,6 +265,12 @@ struct os_sandbox_profile {
     size_t n_enosys;
     bool seccomp_clone_threads_only;            /* clone only with CLONE_THREAD */
     bool seccomp_guard_signals;                 /* stacked kill(2) guard: EPERM for pid 0, -1 and the supervisor */
+    /* Stacked self-signals-only filter (see os_sandbox_seccomp_self_signals_only):
+     * kill and tgkill stay reachable only at the child's own pid, so raise(),
+     * abort() and pthread_kill keep working while no other process of the
+     * user can be signalled. Install after the last fork; the profile's
+     * children must not need cross-process signalling. */
+    bool seccomp_self_signals;
 
     /* seccomp ALLOW-list mode (the -confine profile). When true, the seccomp
      * step installs an ALLOW-list instead of a deny-list: default action is
@@ -361,10 +367,11 @@ struct zcl_result os_sandbox_landlock_restrict_policy(
     const struct os_sandbox_landlock_policy *policy);
 
 /* The session child's denied-syscall set (execve/execveat, the clone/fork
- * family, the socket family, ptrace/process_vm_*, mount family, bpf, kexec,
- * key management, setns/unshare, module ops, open_by_handle_at,
- * perf_event_open, …). Returns a pointer to a static const array; *count_out
- * receives its length. This is the named SESSION deny-set constant. */
+ * family, the socket family, the io_uring entry points, ptrace/process_vm_*,
+ * mount family, bpf, kexec, key management, setns/unshare, module ops,
+ * open_by_handle_at, perf_event_open and more). Returns a pointer to a
+ * static const array; *count_out receives its length. This is the named
+ * SESSION deny-set constant. */
 const int *os_sandbox_session_denied_syscalls(size_t *count_out);
 
 /* The RESIDENT NODE's deny-set: execution + namespace/mount/kernel escape only

@@ -52,7 +52,18 @@ struct zcl_result os_sandbox_package_restrict(
         return ZCL_ERR(OS_SANDBOX_ERR_CONFINEMENT_UNAVAILABLE,
                        "Package safety protections are unavailable on this system. "
                        "Use a Linux system with Landlock support to run this package safely.");
-    return os_sandbox_landlock_restrict(rules, n_rules);
+    /* Package scopes (build, verify, confined run, plugin) disallow network
+     * egress, so on a kernel that can enforce it (ABI >= 4) every TCP
+     * bind/connect is denied outright: no port grant exists to widen it.
+     * Below ABI 4 the net half is unavailable; the domain stays
+     * filesystem-only and the seccomp deny-list keeps covering socket(2)
+     * and the io_uring entry points. */
+    struct os_sandbox_landlock_policy policy = {
+        .fs_rules = rules,
+        .n_fs_rules = n_rules,
+        .restrict_tcp = os_sandbox_landlock_abi() >= 4,
+    };
+    return os_sandbox_landlock_restrict_policy(&policy);
 }
 
 struct zcl_result os_sandbox_package_leaf_restrict(

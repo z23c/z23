@@ -95,4 +95,9 @@ int lab_landlock_abi(void);
  * Landlock would, so callers can observe the LAB_UNCONFINED refusal. */
 void lab_test_force_confinement_failure(bool on);
 
+/* Test seam: while set, lab_sandbox_available()/lab_confinement_available()
+ * answer false, as on a host with neither Landlock nor seccomp, so callers
+ * can observe the fail-closed refusal before any compile is spawned. */
+void lab_test_force_sandbox_unavailable(bool on);
+
 #endif

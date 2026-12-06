@@ -263,11 +263,13 @@ void lab_ctx_close(struct lab_ctx *ctx)
 void lab_unconfined(struct zcl_command_reply *reply)
 {
     lab_fail(reply, "LAB_UNCONFINED", "confine",
-             "Landlock and seccomp cannot be applied on this host, so the "
-             "program was not run; compile_only still works");
+             "Landlock and seccomp cannot be applied on this host, so neither "
+             "the program nor its compile ran; untrusted source is never "
+             "compiled or run without confinement");
     snprintf(reply->error.next_action, sizeof(reply->error.next_action),
-             "Use --compile_only=true to check C without running it, or use a "
-             "Linux host with Landlock and seccomp; the run profile cannot be relaxed.");
+             "Use a Linux host with Landlock and seccomp for lab work; the "
+             "confinement requirement cannot be relaxed, not even for a "
+             "compile-only check.");
 }
 
 /* ── cache ──────────────────────────────────────────────────────────── */
@@ -485,7 +487,10 @@ static void lab_run_execute(struct lab_ctx *ctx, const struct lab_req *r,
     free(comp);
 }
 
-/* Cache first, then the confinement check, then compile and run. */
+/* Cache first, then the confinement check, then compile and run. The check
+ * covers compile_only too: an unconfined `cc -std=c23` on untrusted source
+ * can read any file the compiler user can reach and echo it back through
+ * diagnostics (#include, #embed), so a compile is only ever run confined. */
 static void lab_run_dispatch(struct lab_ctx *ctx, const struct lab_req *req,
                              struct zcl_command_reply *reply)
 {
@@ -495,7 +500,7 @@ static void lab_run_dispatch(struct lab_ctx *ctx, const struct lab_req *req,
         return;
     else if (!lab_ctx_prepare(ctx, reply))
         return;
-    else if (!req->compile_only && !lab_confinement_available())
+    else if (!lab_confinement_available())
         lab_unconfined(reply);
     else
         lab_run_execute(ctx, req, reply);

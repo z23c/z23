@@ -742,6 +742,67 @@ static int t_package_group_custody(void)
     }
     return failures;
 }
+
+#ifdef __NR_io_uring_setup
+/* The verifier's own deny set must reach io_uring: IORING_OP_SOCKET/CONNECT
+ * open sockets with no socket(2) call the socket deny rules can see. */
+static int pvm_uring_action(bool confined)
+{
+    if (confined && (!os_sandbox_no_new_privs() ||
+        !os_sandbox_seccomp_deny(g_pv_child_denied, PV_CHILD_DENIED_COUNT, false).ok))
+        return 70;
+    long fd = os_sandbox_raw_syscall_for_testing(__NR_io_uring_setup, 0L, 0L, 0L);
+    if (fd >= 0) close((int)fd);
+    return 0; /* the confined twin is SIGSYS-killed before reaching here */
+}
+#endif
+
+/* The verifier child's filter stack (deny set + the stacked self-signals
+ * filter pv_run_child_exec installs): kill at the child's own pid keeps
+ * working, pid -1, the supervisor and every other target answer EPERM. */
+static int pvm_signal_action(bool confined)
+{
+    if (confined) {
+        if (!os_sandbox_no_new_privs() ||
+            !os_sandbox_seccomp_deny(g_pv_child_denied, PV_CHILD_DENIED_COUNT, false).ok)
+            return 70;
+        if (!os_sandbox_seccomp_self_signals_only().ok) return 71;
+    }
+    if (kill(getpid(), 0) != 0) return 80;
+    errno = 0;
+    if (kill(-1, 0) == 0) return 81;
+    if (errno != EPERM) return 82;
+    errno = 0;
+    if (kill(getppid(), 0) == 0) return 83;
+    if (errno != EPERM) return 84;
+    return 0;
+}
+
+static int pvm_surface_run(int (*action)(bool), bool confined)
+{
+    pid_t child = fork();
+    if (child < 0) return -100;
+    if (child == 0) { if (!pvm_arm_alarm()) _exit(78); _exit(action(confined)); }
+    return pvm_group_wait(child);
+}
+
+static int t_verifier_kernel_surface(void)
+{
+    int failures = 0;
+#ifdef __NR_io_uring_setup
+    int uring_control = pvm_surface_run(pvm_uring_action, false);
+    int uring_confined = pvm_surface_run(pvm_uring_action, true);
+    printf("  package uring control=%d confined=%d\n", uring_control, uring_confined);
+    PVM_CHECK("io_uring_setup is killed with SIGSYS under the verifier deny set",
+        uring_control == 0 && uring_confined == -SIGSYS);
+#endif
+    int signal_control = pvm_surface_run(pvm_signal_action, false);
+    int signal_confined = pvm_surface_run(pvm_signal_action, true);
+    printf("  package signals control=%d confined=%d\n", signal_control, signal_confined);
+    PVM_CHECK("verifier child: kill(self) works, kill(-1) and kill(parent) answer EPERM",
+        (signal_control == 81 || signal_control == 83) && signal_confined == 0);
+    return failures;
+}
 #endif
 
 
@@ -817,6 +878,7 @@ int test_package_verify_materialize(void)
     failures += t_size_disagrees_with_tail();
 #if defined(__linux__)
     failures += t_package_group_custody();
+    failures += t_verifier_kernel_surface();
 #endif
 #if defined(__linux__) || defined(__APPLE__)
     failures += t_group_establish_fail_closed();

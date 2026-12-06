@@ -813,6 +813,10 @@ struct zcl_result os_sandbox_enter(const struct os_sandbox_profile *p)
             ZCL_CHECK(os_sandbox_seccomp_deny_ext(p->denied_syscalls, p->n_denied, p->seccomp_deny_exec_mmap,
                 p->enosys_syscalls, p->n_enosys, p->seccomp_clone_threads_only));
         if (p->seccomp_guard_signals) ZCL_CHECK(os_sandbox_seccomp_guard_signals());
+        /* After the last fork (the filter captures the caller's pid): keeps
+         * raise/abort alive, answers EPERM for every other signalling path. */
+        if (p->seccomp_self_signals)
+            ZCL_CHECK(os_sandbox_seccomp_self_signals_only());
     }
 
     g_sandbox_active = true;

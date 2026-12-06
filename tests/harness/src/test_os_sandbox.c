@@ -70,6 +70,7 @@ int test_exec_tier_pure_cases(void);
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #if !defined(_WIN32)
 #include <sched.h>
 #endif
@@ -865,6 +866,45 @@ static int c_seccomp_socket(void)
     int s = socket(AF_INET, SOCK_STREAM, 0);
     (void)s;
     return 6; /* reached only if socket() was not blocked */
+}
+
+#ifdef __NR_io_uring_setup
+/* io_uring_setup is denied like the socket family: an io_uring can issue
+ * IORING_OP_SOCKET/CONNECT with no socket(2) call the filter ever sees. */
+static int c_seccomp_uring(void)
+{
+    size_t n = 0;
+    const int *d = os_sandbox_session_denied_syscalls(&n);
+    if (!os_sandbox_no_new_privs()) return 70;
+    if (!os_sandbox_seccomp_deny(d, n, true).ok) return 71;
+    (void)os_sandbox_raw_syscall_for_testing(__NR_io_uring_setup, 0L, 0L, 0L);
+    return 6; /* reached only when io_uring_setup was not blocked */
+}
+#endif
+
+/* The stacked self-signals-only filter: raise()/abort() (kill or tgkill at
+ * the caller's own pid) keep working while kill(-1), the supervisor and
+ * every other target answer EPERM. */
+static volatile sig_atomic_t sb_self_caught;
+static void sb_self_catch(int sig) { sb_self_caught = sig; }
+static int c_seccomp_self_signals(void)
+{
+    size_t n = 0;
+    const int *d = os_sandbox_session_denied_syscalls(&n);
+    if (!os_sandbox_no_new_privs()) return 70;
+    if (!os_sandbox_seccomp_deny(d, n, true).ok) return 71;
+    if (!os_sandbox_seccomp_self_signals_only().ok) return 72;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sb_self_catch;
+    if (sigaction(SIGUSR2, &sa, NULL) != 0) return 73;
+    if (kill(getpid(), 0) != 0) return 74;
+    if (raise(SIGUSR2) != 0 || sb_self_caught != SIGUSR2) return 75;
+    errno = 0;
+    if (kill(-1, 0) == 0 || errno != EPERM) return 76;
+    errno = 0;
+    if (kill(getppid(), 0) == 0 || errno != EPERM) return 77;
+    return 0;
 }
 
 #if defined(__x86_64__) && defined(__linux__)
@@ -1696,6 +1736,12 @@ int test_os_sandbox(void)
     /* seccomp: normal code runs, denied syscalls SIGSYS-kill the process */
     SB_CHECK("seccomp deny: execve -> SIGSYS", sb_run_child(c_seccomp_exec) == -SIGSYS);
     SB_CHECK("seccomp deny: socket -> SIGSYS", sb_run_child(c_seccomp_socket) == -SIGSYS);
+#ifdef __NR_io_uring_setup
+    SB_CHECK("seccomp deny: io_uring_setup -> SIGSYS (no socket call to see)",
+             sb_run_child(c_seccomp_uring) == -SIGSYS);
+#endif
+    SB_CHECK("self-signals filter: kill(self)/raise work, kill(-1)/kill(parent) EPERM",
+             sb_run_child(c_seccomp_self_signals) == 0);
     SB_CHECK("seccomp native audit arch: signal guard and W^X allow getpid and exit",
              sb_run_child(c_seccomp_native_audit_arch) == 0);
     SB_CHECK("seccomp W^X strict: file-backed PROT_EXEC mmap -> SIGSYS",

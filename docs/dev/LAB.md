@@ -14,9 +14,10 @@ makes the second shape available without a pinned test: the program is its own
 test, and `lab test` adds expected output.
 
 Linux only. Where Landlock or seccomp cannot be applied, `lab run` and
-`lab test` refuse with `LAB_UNCONFINED` and never run the program;
-`--compile_only=true` still compiles. Other platforms refuse with
-`LAB_UNSUPPORTED`.
+`lab test` refuse with `LAB_UNCONFINED` and never run the program; a
+`--compile_only=true` request refuses the same way, because an unconfined
+compiler can read any reachable file and leak it through diagnostics
+(`#include`, `#embed`). Other platforms refuse with `LAB_UNSUPPORTED`.
 
 ## Commands
 

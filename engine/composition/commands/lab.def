@@ -34,7 +34,7 @@ ZCL_COMMAND_READY_COMMAND(
     "receipt (cache.hit true) without compiling or running, so a program that "
     "reads the clock or a random source is replayed, not re-measured: pass "
     "fresh to bypass. Where Landlock or seccomp cannot be applied it refuses "
-    "with LAB_UNCONFINED and never runs the program; compile_only still works. "
+    "with LAB_UNCONFINED and never runs or compiles (compile_only included). "
     "Compile failures include data.next_action guidance to fix the diagnostics "
     "and repeat the original command; they never suggest an automatic retry. "
     "This isolated feedback grants no acceptance or publication authority.",

@@ -44,11 +44,27 @@ static const int prm_denied[] = {
     __NR_accept4, __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
     __NR_mount, __NR_umount2, __NR_pivot_root, __NR_setns, __NR_unshare,
     __NR_bpf, __NR_kexec_load, __NR_kexec_file_load,
+    /* Keyrings and the pidfd family (the plugin profile denies the same):
+     * a pidfd hands the child a second, unguarded signalling and
+     * descriptor-stealing path. */
+    __NR_add_key, __NR_request_key, __NR_keyctl,
+#ifdef __NR_pidfd_open
+    __NR_pidfd_open,
+#endif
+#ifdef __NR_pidfd_send_signal
+    __NR_pidfd_send_signal,
+#endif
+#ifdef __NR_pidfd_getfd
+    __NR_pidfd_getfd,
+#endif
     /* Descendants and detaching: no fork or vfork, no new session or process
      * group. clone is NOT listed here: the profile admits it only with
      * CLONE_THREAD (threads die with the group kill) and clone3 answers ENOSYS
      * so libc falls back to clone. io_uring can issue socket and connect
-     * operations with no syscall seccomp can see, so it is denied outright. */
+     * operations with no syscall seccomp can see, so it is denied outright.
+     * kill/tkill/tgkill are NOT listed: the stacked self-signals-only filter
+     * (seccomp_self_signals) keeps raise()/abort() alive while every other
+     * target answers EPERM. */
 #ifdef __NR_fork
     __NR_fork,
 #endif
@@ -272,6 +288,10 @@ struct zcl_result package_resident_manifest_profile(
         .enosys_syscalls = prm_enosys,
         .n_enosys = PRM_ENOSYS_COUNT,
         .seccomp_clone_threads_only = true,
+        /* One process, run to exit: kill/tgkill stay reachable only at the
+         * child's own pid (raise/abort keep working) while kill(-1), the
+         * supervisor and every other same-uid process answer EPERM. */
+        .seccomp_self_signals = true,
     };
     if (out->profile.rlimits.core_bytes == OS_SANDBOX_RLIMIT_KEEP)
         out->profile.rlimits.core_bytes = 0;

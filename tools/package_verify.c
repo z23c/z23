@@ -528,11 +528,15 @@ static bool pv_atomic_write(const char *path, const uint8_t *data,
 /* ── the sandboxed child runner ─────────────────────────────────────── */
 
 /* The verifier child deny-set: the whole socket family (network denial),
- * cross-process memory, mount/namespace escape, kernel modules, keyrings,
- * bpf, perf, and handle-based opens. execve/fork/clone stay ALLOWED —
- * gcc must exec cc1/as/ld and pthread tests need clone; every exec'd
- * image inherits the full confinement. Guarded __NR_* like the
- * os_sandbox session set. */
+ * the io_uring entry points (IORING_OP_SOCKET/CONNECT pass the socket deny
+ * with no syscall seccomp can see), cross-process memory, mount/namespace
+ * escape, kernel modules, keyrings, bpf, perf, and handle-based opens.
+ * execve/fork/clone stay ALLOWED (gcc must exec cc1/as/ld and pthread tests
+ * need clone; every exec'd image inherits the full confinement). The stacked
+ * os_sandbox_seccomp_self_signals_only() filter below this list keeps
+ * kill/tgkill usable only at the child's own pid, so raise()/abort() and
+ * clean self-exit still work while no host process can be signalled.
+ * Guarded __NR_* like the os_sandbox session set. */
 #if defined(__linux__)
 static const int g_pv_child_denied[] = {
     __NR_socket,
@@ -544,6 +548,15 @@ static const int g_pv_child_denied[] = {
     __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg,
     __NR_shutdown, __NR_setsockopt, __NR_getsockopt,
     __NR_getsockname, __NR_getpeername,
+#ifdef __NR_io_uring_setup
+    __NR_io_uring_setup,
+#endif
+#ifdef __NR_io_uring_enter
+    __NR_io_uring_enter,
+#endif
+#ifdef __NR_io_uring_register
+    __NR_io_uring_register,
+#endif
     __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
     __NR_mount, __NR_umount2, __NR_pivot_root, __NR_setns, __NR_unshare,
     __NR_setsid, __NR_setpgid,
@@ -1088,6 +1101,25 @@ static void pv_run_child_establish_group(void)
     }
 }
 
+/* Install the verifier child's seccomp stack: the deny-list, then the
+ * stacked self-signals-only filter. kill and tgkill answer EPERM for any
+ * target but the child's own pid, while tkill, pidfd signalling and
+ * descriptor ownership (F_SETOWN, F_SETSIG) fail EPERM; raise()/abort()
+ * and clean self-exit keep working, and gcc's cc1/as/ld subprocess tree
+ * needs no cross-process signalling. A no-op on hosts without seccomp.
+ * Exits with PV_CHILD_SECCOMP_FAIL on refusal: a child whose filters
+ * cannot arm never runs. */
+static void pv_run_child_seccomp_arm(void)
+{
+    struct zcl_result sr =
+        os_sandbox_seccomp_deny(g_pv_child_denied, PV_CHILD_DENIED_COUNT, false);
+    if (!zcl_result_is_ok(sr))
+        _exit(PV_CHILD_SECCOMP_FAIL);
+    struct zcl_result sgr = os_sandbox_seccomp_self_signals_only();
+    if (!zcl_result_is_ok(sgr))
+        _exit(PV_CHILD_SECCOMP_FAIL);
+}
+
 /* The forked child's whole body: never returns (always _exit or execvp). */
 static _Noreturn void pv_run_child_exec(const char *const argv[],
                                         const char *cwd,
@@ -1143,10 +1175,7 @@ static _Noreturn void pv_run_child_exec(const char *const argv[],
             _exit(PV_CHILD_SANDBOX_FAIL);
         }
     }
-    struct zcl_result sr =
-        os_sandbox_seccomp_deny(g_pv_child_denied, PV_CHILD_DENIED_COUNT, false);
-    if (!zcl_result_is_ok(sr))
-        _exit(PV_CHILD_SECCOMP_FAIL);
+    pv_run_child_seccomp_arm();
 #if defined(__linux__)
     if (g_pv_fix_admit) {
         struct zcl_result fr = os_sandbox_seccomp_deny(g_pv_fix_admit_denied,

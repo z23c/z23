@@ -1418,12 +1418,39 @@ static int test_lab_unconfined_seam(void)
         if (lab_confinement_available())
             ASSERT(lt_failed_with(&r, "LAB_UNCONFINED"));
         ASSERT_EQ(lab_run_count(), runs);
+        /* compile_only on a host that CAN confine still compiles; on a host
+         * that cannot, it refuses the same way: an unconfined compile of
+         * untrusted source could exfiltrate files via diagnostics. */
         ASSERT(lt_run("hello.c", "\"fresh\":true,\"compile_only\":true", &again));
-        ASSERT_EQ(again.status, ZCL_COMMAND_STATUS_PASSED);
-        ASSERT(lt_flag(&again.data, "compile", "ok"));
-        ASSERT(!lt_flag(&again.data, "run", "ran"));
+        if (lab_confinement_available()) {
+            ASSERT_EQ(again.status, ZCL_COMMAND_STATUS_PASSED);
+            ASSERT(lt_flag(&again.data, "compile", "ok"));
+            ASSERT(!lt_flag(&again.data, "run", "ran"));
+        } else {
+            ASSERT(lt_failed_with(&again, "LAB_UNCONFINED"));
+        }
         zcl_command_reply_free(&r);
         zcl_command_reply_free(&again);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_lab_compile_only_fail_closed(void)
+{
+    int failures = 0;
+    TEST("lab run: compile_only refuses when the host cannot confine") {
+        struct zcl_command_reply r;
+        size_t compiles = lab_compile_count();
+        lab_test_force_sandbox_unavailable(true);
+        bool called = lt_run("hello.c", "\"fresh\":true,\"compile_only\":true", &r);
+        lab_test_force_sandbox_unavailable(false);
+        ASSERT(called);
+        /* No compile may be spawned: untrusted #include/#embed would run
+         * through the compiler with the user's whole readable tree. */
+        ASSERT(lt_failed_with(&r, "LAB_UNCONFINED"));
+        ASSERT_EQ(lab_compile_count(), compiles);
+        zcl_command_reply_free(&r);
         PASS();
     } _test_next:;
     return failures;
@@ -2029,6 +2056,7 @@ int test_lab(void)
     failures += test_lab_inline_registry_gate();
     failures += test_lab_show_readonly();
     failures += test_lab_unconfined_seam();
+    failures += test_lab_compile_only_fail_closed();
     failures += test_lab_case_capture_allocation();
     failures += test_lab_workload();
     lt_close();
