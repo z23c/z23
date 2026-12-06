@@ -628,13 +628,16 @@ static int wps_note_mod(const char *rel, struct wps_env *e)
     return 0;
 }
 
+static int wps_walk(const char *rel, int depth, struct wps_env *e);
+
 static int wps_walk_entry(const char *rel, int depth, struct wps_env *e)
 {
     struct stat st;
-    int rc;
     if (lstat(rel, &st) != 0 || !S_ISDIR(st.st_mode))
         return 0;
-    rc = wps_is_module(rel, depth) ? wps_note_mod(rel, e) : 0;
+    int rc = wps_is_module(rel, depth) ? wps_note_mod(rel, e) : 0;
+    if (rc == 0 && depth < WPS_DEPTH)
+        rc = wps_walk(rel, depth + 1, e);
     return rc;
 }
 
@@ -647,7 +650,6 @@ static int wps_walk(const char *rel, int depth, struct wps_env *e)
         return 0;
     while (rc == 0 && (de = readdir(d)) != NULL) {
         char sub[WPS_PATH];
-        struct stat st;
         if (wps_skippable(de->d_name))
             continue;
         if (ovf(snprintf(sub, sizeof sub, "%s/%s", rel, de->d_name),
@@ -656,9 +658,6 @@ static int wps_walk(const char *rel, int depth, struct wps_env *e)
             break;
         }
         rc = wps_walk_entry(sub, depth, e);
-        if (rc == 0 && depth < WPS_DEPTH && lstat(sub, &st) == 0 &&
-            S_ISDIR(st.st_mode))
-            rc = wps_walk(sub, depth + 1, e);
     }
     closedir(d);
     return rc;
@@ -819,7 +818,8 @@ static int wps_compile_start(const char *root, struct wps_env *e, int i,
     return wps_spawn_start(argv, 0, process);
 }
 
-enum { WPS_JOBS_MAX = 16, WPS_RC_READ = 3, WPS_RC_OVF = 4 };
+/* Keep enough compiler jobs in flight to hide the tail of the syntax scan. */
+enum { WPS_JOBS_MAX = 20, WPS_RC_READ = 3, WPS_RC_OVF = 4 };
 struct wps_slot { struct wps_process process; int source, active; size_t len; };
 
 static int wps_job_limit(int nsrcs)
@@ -1209,7 +1209,7 @@ static int wps_sites_mode(const struct wps_env *e, FILE *out)
 
 static int wps_tmpdir(char *out, size_t cap, const char *tag)
 {
-    const char *td = env_or("TMPDIR", "/tmp");
+    const char *td = env_or("TMPDIR", P_tmpdir);
     if (ovf(snprintf(out, cap, "%s/z23-lint-%s.XXXXXX", td, tag), cap))
         return wps_pathov();
     if (!mkdtemp(out)) {

@@ -185,6 +185,11 @@ int crs_ctx_file(const char *path, struct crs_viol *v)
             break;
         }
         crs_chomp(line);
+        if (!strpbrk(line, "/\"'")) {
+            if (!inblk)
+                rc = crs_ctx_append(line, &len);
+            continue;
+        }
         crs_ctx_norm_line(line, out, &inblk);
         rc = crs_ctx_append(out, &len);
     }

@@ -232,8 +232,6 @@ static int crs_raw_hit(const char *path, long ln, const char *text,
                        const char *clean, struct crs_raw_ctx *c)
 {
     char full[CRS_ROW];
-    if (strstr(path, "vendor/") || strstr(path, "/test/"))
-        return 0;
     int fl = crs_line_flagged(clean);
     if (fl <= 0)
         return fl < 0 ? CRS_FATAL : 0;
@@ -253,6 +251,23 @@ static int crs_raw_hit(const char *path, long ln, const char *text,
     return 0;
 }
 
+static int crs_raw_line(const char *path, long ln, char *line,
+                        struct cstrip *st, struct crs_raw_ctx *c)
+{
+    size_t n = strlen(line);
+    if (n > 0 && line[n - 1] == '\n')
+        line[--n] = '\0';
+    /* Stripping only blanks bytes. With no literal candidate, strip
+     * only lines that could change the block-comment state. */
+    int candidate = strstr(line, "sqlite3_step") != NULL;
+    if (!candidate && !strstr(line, st->in_block ? "*/" : "/*"))
+        return 0;
+    char clean[CRS_LINE];
+    if (!cstrip_line(st, line, n, clean, sizeof clean))
+        return CRS_FATAL;
+    return candidate ? crs_raw_hit(path, ln, line, clean, c) : 0;
+}
+
 int crs_raw_file(const char *path, void *ctx)
 {
     struct crs_raw_ctx *c = ctx;
@@ -264,8 +279,9 @@ int crs_raw_file(const char *path, void *ctx)
     FILE *f = fopen(path, "r");
     if (!f)
         return CRS_FATAL;
-    char line[CRS_LINE], clean[CRS_LINE];
+    char line[CRS_LINE];
     struct cstrip st = { 0 };
+    int exempt = strstr(path, "vendor/") || strstr(path, "/test/");
     long ln = 0;
     int rc = 0;
     while (rc == 0 && fgets(line, sizeof line, f)) {
@@ -274,11 +290,8 @@ int crs_raw_file(const char *path, void *ctx)
             rc = CRS_FATAL;
             break;
         }
-        crs_chomp(line);
-        if (!cstrip_line(&st, line, strlen(line), clean, sizeof clean))
-            rc = CRS_FATAL;
-        else
-            rc = crs_raw_hit(path, ln, line, clean, c);
+        if (!exempt)
+            rc = crs_raw_line(path, ln, line, &st, c);
     }
     if (ferror(f))
         rc = CRS_FATAL;
