@@ -1,18 +1,15 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: supervise one installed plugin. The plugin's current executable
- * runs as a confined child (Landlock, seccomp, resource limits) that holds
- * only the descriptors its manifest grants. The supervisor pings it with a
- * fresh nonce, restarts it with exponential backoff after an exit or missed
- * pings, and restores the last-good generation once after a crash loop.
- * Linux with Landlock ABI 3 (file truncation handled) and seccomp only;
- * elsewhere plugin_run_open refuses with PLUGIN_RUN_ERR_PLATFORM or
- * PLUGIN_RUN_ERR_SANDBOX.
- * docs/dev/PLUGINS.md describes the descriptors and the ping protocol. */
+ * Purpose: supervise a resident plugin or run a deterministic RV64 one-shot.
+ * Resident execution uses a confined Linux child with nonce-bound health
+ * pings, backoff and one last-good restore. Interface-3 execution uses rvuser
+ * with deterministic budgets on every host OS.
+ * docs/dev/PLUGINS.md describes both execution contracts. */
 #ifndef ZCL_PLUGIN_RUN_H
 #define ZCL_PLUGIN_RUN_H
 
 #include "plugin/plugin_hostcall.h"
 #include "plugin/plugin_store.h"
+#include "rvuser/rvuser.h"
 
 #include <signal.h>
 #include <stdbool.h>
@@ -130,5 +127,59 @@ enum plugin_run_status plugin_run_loop(struct plugin_run *run,
 
 /* Stop the child (stop frame, then SIGKILL) and release the supervisor. */
 void plugin_run_close(struct plugin_run *run);
+
+#define PLUGIN_RVUSER_ARCH PLUGIN_ARCH_RV64
+#define PLUGIN_RVUSER_HOSTCALL_PATH "/.z23/hostcall"
+
+enum {
+    PLUGIN_RVUSER_ARGS_MAX = 32,
+    PLUGIN_RVUSER_STDIN_MAX = 65536,
+    PLUGIN_RVUSER_CAPTURE_MAX = 65536,
+    PLUGIN_RVUSER_IMAGE_MAX = 8 * 1024 * 1024,
+    PLUGIN_RVUSER_MEMORY_BYTES = 16 * 1024 * 1024,
+    PLUGIN_RVUSER_HOSTCALL_MAX = 64
+};
+
+enum plugin_rvuser_status {
+    PLUGIN_RVUSER_OK = 0,
+    PLUGIN_RVUSER_ARGUMENT,
+    PLUGIN_RVUSER_IO,
+    PLUGIN_RVUSER_EXE_HASH,
+    PLUGIN_RVUSER_NOMEM
+};
+
+struct plugin_rvuser_options {
+    const char *name;
+    const char *const *args;
+    size_t arg_count;
+    const uint8_t *stdin_data;
+    size_t stdin_len;
+    unsigned capabilities;
+    const struct plugin_hostcall_handlers *hostcall;
+    uint32_t timeout_ms;
+    uint64_t max_work;   /* 0 derives a deterministic bound from timeout_ms */
+    size_t mem_bytes;    /* 0 selects PLUGIN_RVUSER_MEMORY_BYTES */
+};
+
+struct plugin_rvuser_result {
+    struct rvuser_result vm;
+    struct rvuser_limits limits;
+    char *out;
+    char *err;
+    size_t out_len;
+    size_t err_len;
+    bool out_cut;
+    bool err_cut;
+    unsigned hostcalls;
+};
+
+/* Read, hash and execute exactly one image. No host environment or filesystem
+ * is inherited. The only guest file is a bounded hostcall pseudo-file. */
+enum plugin_rvuser_status plugin_rvuser_run_file(
+    const char *path, const char *expected_sha3,
+    const struct plugin_rvuser_options *options,
+    struct plugin_rvuser_result *result);
+void plugin_rvuser_result_free(struct plugin_rvuser_result *result);
+const char *plugin_rvuser_status_code(enum plugin_rvuser_status status);
 
 #endif

@@ -1,0 +1,2 @@
+/* The runner reads only the verified image; guest file access is synthetic. */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/plugin/src/plugin_rvuser.c", CAP_FS_READ|CAP_FS_WRITE, "reads one image before emulation; allocation diagnostics may reach stderr, while guests receive no host filesystem handle")

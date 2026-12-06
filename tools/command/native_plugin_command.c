@@ -1,15 +1,14 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: plugin.pack, plugin.keygen, plugin.publisher, plugin.install, plugin.list, plugin.status, plugin.switch, plugin.rollback,
- *          plugin.uninstall, plugin.run, plugin.stop and plugin.call — the signed plugin store under ~/.z23/plugins and the
- *          confined supervisor (run) and one-shot runner (call) for one installed plugin. Every refusal
- *          carries a stable PLUGIN_* code and the command that resolves it.
- *          The daemon is not contacted. */
+ * Purpose: signed plugin store commands, confined resident plugins and
+ * one-shot native or deterministic RV64 plugins. Chain host calls use only
+ * the configured node's canonical read-only RPC authority. */
 
 #include "base/safe_alloc.h"
 #include "command/lab.h"
 #include "command/lab_priv.h"
 #include "command/native_command.h"
 #include "native_plugin_common.h"
+#include "native_plugin_host.h"
 
 #include "json/json.h"
 #include "platform/os_proc.h"
@@ -154,7 +153,7 @@ static void plg_next_install(struct zcl_command_reply *reply, const char *manife
 }
 
 /* The interface version from a JSON integer or its decimal string; absent
- * means 1. false = not 1 or 2. */
+ * means 1. false = not 1, 2 or 3. */
 bool plg_interface(const struct zcl_command_request *request, int *out)
 {
     const struct json_value *v = request->input ? json_get(request->input, "interface") : NULL;
@@ -162,11 +161,13 @@ bool plg_interface(const struct zcl_command_request *request, int *out)
     if (v && v->type == JSON_INT)
         n = json_get_int(v);
     else if (v && v->type == JSON_STR)
-        n = strcmp(json_get_str(v), "1") == 0 ? 1 : strcmp(json_get_str(v), "2") == 0 ? 2 : 0;
+        n = strcmp(json_get_str(v), "1") == 0 ? 1 :
+            strcmp(json_get_str(v), "2") == 0 ? 2 :
+            strcmp(json_get_str(v), "3") == 0 ? 3 : 0;
     else if (v && !json_is_null(v))
         n = 0;
     *out = (int)n;
-    return n == 1 || n == 2;
+    return n >= 1 && n <= 3;
 }
 
 static bool plg_pack_data(struct json_value *data, const struct plugin_pack_request *pack,
@@ -177,6 +178,8 @@ static bool plg_pack_data(struct json_value *data, const struct plugin_pack_requ
            json_push_kv_str(data, "name", pack->name) &&
            json_push_kv_str(data, "version", pack->version) &&
            json_push_kv_int(data, "interface_version", pack->interface_version) &&
+           (pack->interface_version != 3 ||
+            json_push_kv_str(data, "arch", PLUGIN_ARCH_RV64)) &&
            json_push_kv_str(data, "generation", result->generation) &&
            json_push_kv_str(data, "public_key", result->public_key) &&
            json_push_kv_str(data, "manifest", result->manifest_path) &&
@@ -198,7 +201,7 @@ void zcl_native_handle_plugin_pack(const struct zcl_command_request *request,
     pack.key_path = plg_str(request, "key");
     pack.out_dir = plg_str(request, "dir");
     if (!plg_interface(request, &pack.interface_version)) {
-        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, "pack", "interface must be 1 or 2");
+        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, "pack", "interface must be 1, 2 or 3");
         return;
     }
     if (!plg_capabilities(request, &pack.capabilities)) {
@@ -285,6 +288,8 @@ void zcl_native_handle_plugin_install(const struct zcl_command_request *request,
     (void)json_push_kv_str(&reply->data, "name", m.name);
     (void)json_push_kv_str(&reply->data, "version", m.version);
     (void)json_push_kv_int(&reply->data, "interface_version", m.interface_version);
+    if (m.interface_version == 3)
+        (void)json_push_kv_str(&reply->data, "arch", m.arch);
     (void)json_push_kv_str(&reply->data, "generation", m.generation);
     (void)json_push_kv_bool(&reply->data, "already_present", present != 0);
     plg_push_capabilities(&reply->data, m.capabilities);
@@ -747,11 +752,15 @@ void zcl_native_handle_plugin_run(const struct zcl_command_request *request,
         plg_refuse(reply, PLUGIN_ERR_ARGUMENT, "run", "seconds must be 0 to 86400");
         return;
     }
+    struct plg_live_host live;
+    bool live_open = plg_live_host_open(&live, zcl_native_command_datadir(), name);
+    options.hostcall = live_open ? &live.handlers : NULL;
     enum plugin_run_status st = plugin_run_open(&options, &run, &store);
     if (st != PLUGIN_RUN_OK) {
         plg_run_refuse(reply, st, store, name);
         if (st == PLUGIN_RUN_ERR_CAPABILITY)
             plg_run_game_hint(reply, root, name);
+        plg_live_host_close(&live);
         return;
     }
     uint64_t self = os_proc_current_pid();
@@ -766,6 +775,7 @@ void zcl_native_handle_plugin_run(const struct zcl_command_request *request,
         plg_refuse(reply, rst, "run",
                    token_ok ? name : "cannot establish this process start token");
         plugin_run_close(run);
+        plg_live_host_close(&live);
         return;
     }
     struct plg_handlers saved;
@@ -775,6 +785,7 @@ void zcl_native_handle_plugin_run(const struct zcl_command_request *request,
     struct plugin_run_info info;
     plugin_run_info_get(run, &info);
     plugin_run_close(run);
+    plg_live_host_close(&live);
     (void)plugin_store_run_unregister(root, name, self);
     if (st != PLUGIN_RUN_OK) {
         bool named = st == PLUGIN_RUN_ERR_SPAWN || st == PLUGIN_RUN_ERR_CAPABILITY;
@@ -849,7 +860,7 @@ void zcl_native_handle_plugin_stop(const struct zcl_command_request *request,
     reply->error.mutated = registered || stopped;
 }
 
-/* ── plugin.call: one-shot interface 2 ─────────────────────────────── */
+/* plugin.call: native interface 2 and portable RV64 interface 3. */
 
 struct plg_call_in {
     const char *name, *stdin_data;
@@ -876,7 +887,6 @@ static bool plg_call_input(const struct zcl_command_request *request, struct plg
            (!in->stdin_data || strlen(in->stdin_data) <= LAB_STDIN_MAX);
 }
 
-#if defined(__linux__)
 static void plg_call_report(struct zcl_command_reply *reply, const struct plugin_manifest *m,
                             const struct lab_proc *proc)
 {
@@ -894,8 +904,8 @@ static void plg_call_report(struct zcl_command_reply *reply, const struct plugin
     json_free(&run);
 }
 
-/* Run the verified executable once through the lab's confined runner: private
- * workdir, no network, no fork. Declared capabilities grant nothing more. */
+#if defined(__linux__)
+/* Run the verified native executable under the existing confined lab runner. */
 static void plg_call_run(struct zcl_command_reply *reply, const struct plg_call_in *in,
                          const struct plugin_manifest *m, const char *exe)
 {
@@ -924,6 +934,95 @@ static void plg_call_run(struct zcl_command_reply *reply, const struct plg_call_
         lab_proc_free(&proc);
     }
 }
+#endif
+
+static void plg_rvuser_refuse(struct zcl_command_reply *reply,
+                              enum plugin_rvuser_status st, const char *name)
+{
+    switch (st) {
+    case PLUGIN_RVUSER_EXE_HASH:
+        plg_refuse(reply, PLUGIN_ERR_EXE_HASH, "call", name);
+        return;
+    case PLUGIN_RVUSER_IO:
+        plg_refuse(reply, PLUGIN_ERR_IO, "call", name);
+        return;
+    case PLUGIN_RVUSER_ARGUMENT:
+        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, "call", name);
+        return;
+    default:
+        plg_run_refuse_as(reply, PLUGIN_RUN_ERR_FAILED, PLUGIN_OK, "call",
+                          plugin_rvuser_status_code(st));
+    }
+}
+
+static struct lab_proc plg_rvuser_proc(const struct plugin_rvuser_result *result)
+{
+    const struct rvuser_result *vm = &result->vm;
+    return (struct lab_proc){
+        .launch = LAB_LAUNCHED,
+        .exit_code = vm->stop == RVUSER_STOP_EXIT ? vm->exit_status : -1,
+        .timed_out = vm->stop == RVUSER_STOP_WORK_BUDGET,
+        .max_rss_kb = (int64_t)(result->limits.mem_bytes / 1024u),
+        .out = result->out, .err = result->err,
+        .out_len = result->out_len, .err_len = result->err_len,
+        .out_cut = result->out_cut, .err_cut = result->err_cut,
+    };
+}
+
+static bool plg_rvuser_metadata(struct zcl_command_reply *reply,
+                                const struct plugin_rvuser_result *result)
+{
+    const struct rvuser_result *vm = &result->vm;
+    return json_push_kv_str(&reply->data, "arch", PLUGIN_RVUSER_ARCH) &&
+           json_push_kv_int(&reply->data, "interface_version", 3) &&
+           json_push_kv_str(&reply->data, "stop", rvuser_stop_name(vm->stop)) &&
+           json_push_kv_str(&reply->data, "stop_error", rvuser_error_name(vm->error)) &&
+           json_push_kv_int(&reply->data, "instret", (int64_t)vm->instret) &&
+           json_push_kv_int(&reply->data, "work", (int64_t)vm->work) &&
+           json_push_kv_int(&reply->data, "syscalls", (int64_t)vm->syscalls) &&
+           json_push_kv_int(&reply->data, "memory_bytes",
+                            (int64_t)result->limits.mem_bytes) &&
+           json_push_kv_int(&reply->data, "hostcalls", result->hostcalls);
+}
+
+static void plg_call_rvuser(struct zcl_command_reply *reply, const struct plg_call_in *in,
+                            const struct plugin_manifest *m, const char *exe)
+{
+    struct plg_live_host live;
+    (void)plg_live_host_open(&live, zcl_native_command_datadir(), m->name);
+    struct plugin_rvuser_options options = {
+        .name = m->name, .args = in->args, .arg_count = in->n_args,
+        .stdin_data = (const uint8_t *)in->stdin_data,
+        .stdin_len = in->stdin_data ? strlen(in->stdin_data) : 0,
+        .capabilities = m->capabilities,
+        .hostcall = plg_live_host_handlers(&live), .timeout_ms = in->timeout_ms,
+    };
+    struct plugin_rvuser_result result;
+    enum plugin_rvuser_status st = plugin_rvuser_run_file(
+        exe, m->exe_sha3, &options, &result);
+    plg_live_host_close(&live);
+    if (st != PLUGIN_RVUSER_OK) {
+        plg_rvuser_refuse(reply, st, m->name);
+    } else {
+        struct lab_proc proc = plg_rvuser_proc(&result);
+        plg_call_report(reply, m, &proc);
+        if (reply->status == ZCL_COMMAND_STATUS_PASSED && !plg_rvuser_metadata(reply, &result))
+            plg_response_failed(reply, "call");
+    }
+    plugin_rvuser_result_free(&result);
+}
+
+static void plg_call_native(struct zcl_command_reply *reply, const struct plg_call_in *in,
+                            const struct plugin_manifest *m, const char *exe)
+{
+#if defined(__linux__)
+    plg_call_run(reply, in, m, exe);
+#else
+    (void)in;
+    (void)exe;
+    plg_run_refuse_as(reply, PLUGIN_RUN_ERR_PLATFORM, PLUGIN_OK, "call", m->name);
+#endif
+}
 
 static void plg_call_current(const char *root, const struct plg_call_in *in,
                              struct zcl_command_reply *reply)
@@ -931,15 +1030,17 @@ static void plg_call_current(const char *root, const struct plg_call_in *in,
     char exe[PATH_MAX];
     struct plugin_manifest m;
     enum plugin_status st = plugin_store_current(root, in->name, &m, exe, sizeof(exe));
-    if (st == PLUGIN_OK && m.interface_version != 2)
+    if (st == PLUGIN_OK && m.interface_version != 2 && m.interface_version != 3)
         st = PLUGIN_ERR_INTERFACE;
-    if (st != PLUGIN_OK)
+    if (st != PLUGIN_OK) {
         plg_refuse(reply, st, "call", in->name);
+        return;
+    }
+    if (m.interface_version == 3)
+        plg_call_rvuser(reply, in, &m, exe);
     else
-        plg_call_run(reply, in, &m, exe);
+        plg_call_native(reply, in, &m, exe);
 }
-#endif
-
 
 void zcl_native_handle_plugin_call(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
@@ -952,11 +1053,6 @@ void zcl_native_handle_plugin_call(const struct zcl_command_request *request,
         plg_refuse(reply, PLUGIN_ERR_ARGUMENT, "call",
                    "name is required; timeout_ms is 1..60000, args at most 32 strings, "
                    "stdin at most 65536 bytes");
-#if !defined(__linux__)
-    else
-        plg_run_refuse_as(reply, PLUGIN_RUN_ERR_PLATFORM, PLUGIN_OK, "call", in.name);
-#else
     else
         plg_call_current(root, &in, reply);
-#endif
 }

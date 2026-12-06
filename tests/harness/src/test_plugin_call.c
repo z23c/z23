@@ -9,6 +9,7 @@
  * generated key under a temporary HOME; the real ~/.z23 is never read. */
 
 #include "test/test_core.h"
+#include "test/plugin_rv64_fixture.h"
 
 #include "command/native_command.h"
 #include "command/lab.h"
@@ -119,13 +120,21 @@ static void pct_env_close(struct pct_env *e)
 static bool pct_publish(struct pct_env *e, const char *name, int interface)
 {
     char in[4 * PATH_MAX], key[PATH_MAX], manifest[PATH_MAX], iface[32] = "";
+    char rv_path[PATH_MAX];
     struct zcl_command_reply r;
+    const char *image = PCT_FIXTURE;
+    if (interface == 3) {
+        if (!pct_join(rv_path, sizeof(rv_path), e->base, "rv64.elf") ||
+            !phc_write_file(rv_path))
+            return false;
+        image = rv_path;
+    }
     if (interface)
         snprintf(iface, sizeof(iface), ",\"interface\":%d", interface);
     if (!pct_join(key, sizeof(key), e->base, "publisher.key"))
         return false;
     snprintf(in, sizeof(in), "{\"exe\":\"%s\",\"name\":\"%s\",\"version\":\"1.2.3\",\"key\":\"%s\","
-             "\"dir\":\"%s\"%s}", PCT_FIXTURE, name, key, e->dist, iface);
+             "\"dir\":\"%s\"%s}", image, name, key, e->dist, iface);
     if (!pct_call(zcl_native_handle_plugin_pack, in, &r) || r.exit_code != ZCL_COMMAND_EXIT_OK)
         return false;
     snprintf(manifest, sizeof(manifest), "%s", json_get_str(json_get(&r.data, "manifest")));
@@ -260,24 +269,62 @@ static int pct_case_versions(void)
     int failures = 0;
     struct pct_env e;
     bool ready = pct_env_open(&e);
-    TEST_CASE("pack and manifest parsing accept interface 1 and 2 and refuse any other") {
+    TEST_CASE("pack and manifests accept interfaces 1 to 3 and enforce the RV64 architecture") {
         static const char fmt[] = "{\"schema\":\"z23.plugin.v1\",\"name\":\"x\",\"version\":\"1.0.0\","
-            "\"interface_version\":%d,\"sha3_512\":\"%0128d\",\"capabilities\":[]}";
+            "\"interface_version\":%d,\"sha3_512\":\"%0128d\",\"capabilities\":[]%s}";
         struct zcl_command_reply r;
         struct plugin_manifest m;
         char in[4 * PATH_MAX], key[PATH_MAX], text[512];
         ASSERT(ready);
         ASSERT(pct_join(key, sizeof(key), e.base, "publisher.key"));
         snprintf(in, sizeof(in), "{\"exe\":\"%s\",\"name\":\"x\",\"version\":\"1.0.0\",\"key\":\"%s\","
-                 "\"dir\":\"%s\",\"interface\":3}", PCT_FIXTURE, key, e.dist);
+                 "\"dir\":\"%s\",\"interface\":4}", PCT_FIXTURE, key, e.dist);
         ASSERT(pct_call(zcl_native_handle_plugin_pack, in, &r));
         ASSERT_STR_EQ(r.error.code, "PLUGIN_ARGUMENT");
         zcl_command_reply_free(&r);
-        for (int v = 0; v <= 3; v++) {
-            int n = snprintf(text, sizeof(text), fmt, v, 0);
+        for (int v = 0; v <= 4; v++) {
+            const char *arch = v == 3 ? ",\"arch\":\"riscv64-z23-user\"" : "";
+            int n = snprintf(text, sizeof(text), fmt, v, 0, arch);
             ASSERT_EQ(plugin_manifest_parse(text, (size_t)n, &m),
-                      (v == 1 || v == 2) ? PLUGIN_OK : PLUGIN_ERR_MANIFEST_INVALID);
+                      (v >= 1 && v <= 3) ? PLUGIN_OK : PLUGIN_ERR_MANIFEST_INVALID);
+            if (v == 3)
+                ASSERT_STR_EQ(m.arch, "riscv64-z23-user");
         }
+        int n = snprintf(text, sizeof(text), fmt, 3, 0, "");
+        ASSERT_EQ(plugin_manifest_parse(text, (size_t)n, &m), PLUGIN_ERR_MANIFEST_INVALID);
+        n = snprintf(text, sizeof(text), fmt, 3, 0, ",\"arch\":\"x\"");
+        ASSERT_EQ(plugin_manifest_parse(text, (size_t)n, &m), PLUGIN_ERR_MANIFEST_INVALID);
+        n = snprintf(text, sizeof(text), fmt, 2, 0, ",\"arch\":\"riscv64-z23-user\"");
+        ASSERT_EQ(plugin_manifest_parse(text, (size_t)n, &m), PLUGIN_ERR_MANIFEST_INVALID);
+    } TEST_END
+    pct_env_close(&e);
+    return failures;
+}
+
+static int pct_case_rvuser(void)
+{
+    int failures = 0;
+    struct pct_env e;
+    bool ready = pct_env_open(&e);
+    TEST_CASE("plugin.call executes signed interface 3 RV64 and denies undeclared host calls") {
+        struct zcl_command_reply r;
+        ASSERT(ready);
+        ASSERT(pct_publish(&e, "rv64", 3));
+        ASSERT(pct_call(zcl_native_handle_plugin_call, "{\"name\":\"rv64\"}", &r));
+        ASSERT_EQ(r.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *run = json_get(&r.data, "run");
+        ASSERT_STR_EQ(json_get_str(json_get(run, "stdout")),
+                      "tip=9\nheight=0\nheader=9\nheader_bytes=0\nwallet=10\nbadptr=14\n");
+        ASSERT_STR_EQ(json_get_str(json_get(&r.data, "arch")), "riscv64-z23-user");
+        ASSERT_STR_EQ(json_get_str(json_get(&r.data, "stop")), "exit");
+        ASSERT_EQ(json_get_int(json_get(&r.data, "interface_version")), 3);
+        ASSERT_EQ(json_get_int(json_get(&r.data, "hostcalls")), 3);
+        ASSERT(json_get_int(json_get(&r.data, "work")) > 0);
+        ASSERT_EQ(json_get_int(json_get(&r.data, "memory_bytes")), 16 * 1024 * 1024);
+        zcl_command_reply_free(&r);
+        ASSERT(pct_call(zcl_native_handle_plugin_run, "{\"name\":\"rv64\",\"seconds\":1}", &r));
+        ASSERT_STR_EQ(r.error.code, "PLUGIN_INTERFACE");
+        zcl_command_reply_free(&r);
     } TEST_END
     pct_env_close(&e);
     return failures;
@@ -667,6 +714,7 @@ int test_plugin_call(void)
     failures += pct_case_tamper();
     failures += pct_case_interface();
     failures += pct_case_versions();
+    failures += pct_case_rvuser();
     failures += pct_case_keys();
     failures += pct_case_keys_refusals();
     failures += pct_case_keys_empty();

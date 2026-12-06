@@ -84,7 +84,7 @@
                    "number of next-step units to return") }, \
     /* plugin.pack: package interface selector. */ \
     { "plugin.pack", \
-      ZCL_DESC_ROW(ZCL_DESC_INT(interface, 1, 2), \
+      ZCL_DESC_ROW(ZCL_DESC_INT(interface, 1, 3), \
                    "package interface selector") }, \
     /* Any lab.* spec (lab.show and lab.brief too): confined run caps. */ \
     { "lab.*", \

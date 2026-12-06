@@ -8882,7 +8882,7 @@ static const struct schema_parity_row k_schema_parity[] = {
     { "dev.loop.job.wait", "tail_lines", 1, 1000000, true },
     { "dev.android.status", "timeout_s", 1, 1000000, true },
     { "dev.cx.next", "count", 1, 1000000, true },
-    { "plugin.pack", "interface", 1, 2, true },
+    { "plugin.pack", "interface", 1, 3, true },
     { "lab.run", "timeout_ms", 1, 60000, true },
     { "lab.run", "mem_mb", 1, 2048, true },
     { "plugin.call", "timeout_ms", 1, 60000, true },

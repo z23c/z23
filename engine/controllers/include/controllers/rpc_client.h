@@ -34,11 +34,13 @@ int node_rpc_client_port(void);
  * params_json may be NULL (sends []) or a JSON array string.
  * Returns a malloc'd JSON string (either the "result" field or an
  * error stub).  Never returns NULL in practice — on connection
- * failure, returns a minimal error object instead.  Caller frees.
+ * failure, returns a minimal error object instead.  Release with
+ * node_rpc_call_free.
  *
  * The client uses the out-of-process HTTP path and returns the bare JSON-RPC
  * result value, or the error object on failure. */
 char *node_rpc_call(const char *method, const char *params_json);
+void node_rpc_call_free(char *result);
 
 /* Same as node_rpc_call, but with an explicit connect/total deadline (in
  * milliseconds) instead of the generic env-configurable defaults

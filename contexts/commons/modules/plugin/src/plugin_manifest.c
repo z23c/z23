@@ -31,7 +31,7 @@ enum { PM_CAPABILITY_COUNT = sizeof(pm_capabilities) / sizeof(pm_capabilities[0]
 
 static const char *const pm_manifest_keys[] = {
     "schema", "name", "version", "interface_version", "sha3_512",
-    "capabilities"
+    "capabilities", "arch"
 };
 static const char *const pm_sig_keys[] = { "sig_alg", "public_key", "signature" };
 
@@ -92,7 +92,7 @@ static const struct {
     [PLUGIN_ERR_KEY_EXISTS] = { "PLUGIN_KEY_EXISTS",
         "keygen never overwrites; choose a new key file path" },
     [PLUGIN_ERR_INTERFACE] = { "PLUGIN_INTERFACE",
-        "use plugin run for interface 1 and plugin call for interface 2" },
+        "use plugin run for interface 1 and plugin call for interface 2 or 3" },
     [PLUGIN_ERR_BUSY] = { "PLUGIN_BUSY",
         "another plugin install, switch or rollback is running for this plugin; wait for it to finish and retry" },
     [PLUGIN_ERR_ATTEST_POLICY_INVALID] = { "PLUGIN_ATTEST_POLICY_INVALID",
@@ -292,6 +292,13 @@ static bool pm_capabilities_read(const struct json_value *arr, unsigned *mask)
     return true;
 }
 
+static bool pm_arch_valid(int64_t interface_version, const char *arch)
+{
+    if (interface_version == 3)
+        return arch && strcmp(arch, PLUGIN_ARCH_RV64) == 0;
+    return arch == NULL;
+}
+
 static bool pm_fields_read(const struct json_value *root,
                            struct plugin_manifest *out)
 {
@@ -299,19 +306,25 @@ static bool pm_fields_read(const struct json_value *root,
     const char *name = pm_string(root, "name");
     const char *version = pm_string(root, "version");
     const char *sha = pm_string(root, "sha3_512");
+    const char *arch = pm_string(root, "arch");
     const struct json_value *iv = json_get(root, "interface_version");
     if (!schema || strcmp(schema, PM_SCHEMA) != 0 || !plugin_name_valid(name) ||
         !plugin_version_valid(version) ||
         !plugin_hex_valid(sha, PLUGIN_HEX_SHA3_512) ||
         !iv || iv->type != JSON_INT || json_get_int(iv) < 1 ||
-        json_get_int(iv) > 2)
+        json_get_int(iv) > 3)
+        return false;
+    int64_t interface_version = json_get_int(iv);
+    if (!pm_arch_valid(interface_version, arch))
         return false;
     if (!pm_capabilities_read(json_get(root, "capabilities"), &out->capabilities))
         return false;
     snprintf(out->name, sizeof(out->name), "%s", name);
     snprintf(out->version, sizeof(out->version), "%s", version);
     snprintf(out->exe_sha3, sizeof(out->exe_sha3), "%s", sha);
-    out->interface_version = json_get_int(iv);
+    if (arch)
+        snprintf(out->arch, sizeof(out->arch), "%s", arch);
+    out->interface_version = interface_version;
     return true;
 }
 

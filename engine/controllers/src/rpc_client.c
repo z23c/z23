@@ -402,7 +402,8 @@ static bool read_cookie_at(const char *datadir, char *cookie,
 }
 
 /* Build a self-describing error body for the "no usable auth cookie" case.
- * Heap-allocated like every other node_rpc_call return value; caller frees.
+ * Heap-allocated like every other node_rpc_call return value; release with
+ * node_rpc_call_free.
  * Do not disclose the wallet/datadir path through a command response or log.
  * The operator action remains explicit without naming the credential location.
  * Kept short so it survives the native-handler message budget. */
@@ -963,6 +964,11 @@ char *node_rpc_call(const char *method, const char *params_json)
         return g_test_rpc_hook(method, params_json);
 #endif
     return node_rpc_call_http(method, params_json);
+}
+
+void node_rpc_call_free(char *result)
+{
+    free(result);
 }
 
 /* Same as node_rpc_call (including the ZCL_TESTING hook, so tests can stub

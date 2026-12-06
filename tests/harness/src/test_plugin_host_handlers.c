@@ -7,14 +7,20 @@
  * log.write strips control bytes, enforces its text bound and rate limit. */
 
 #include "test/test_core.h"
+#include "test/plugin_rv64_fixture.h"
 
 #include "base/serialize_le.h"
 #include "core/serialize.h"
+#include "core/uint256.h"
 #include "models/block.h"
 #include "models/database.h"
 #include "plugin/plugin_hostcall.h"
+#include "plugin/plugin_pack.h"
+#include "plugin/plugin_run.h"
 #include "chain/chain.h"
 #include "command/native_command.h"
+#include "command/native_plugin_host.h"
+#include "controllers/rpc_client.h"
 #include "primitives/block.h"
 #include "validation/chainstate.h"
 #include "services/plugin_host_handlers.h"
@@ -22,6 +28,7 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <sqlite3.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -695,6 +702,183 @@ static int phh_case_c1(void)
     return failures;
 }
 
+struct phh_rpc_state {
+    struct phh_fixture *fixture;
+    unsigned calls;
+};
+
+static struct phh_rpc_state phh_rpc_state;
+
+static char *phh_rpc_dup(const char *text)
+{
+    size_t len = strlen(text);
+    char *out = malloc(len + 1);
+    if (out)
+        memcpy(out, text, len + 1);
+    return out;
+}
+
+static char *phh_rpc_hash(const uint8_t hash[32], int height, bool tip)
+{
+    struct uint256 id;
+    char hex[65], text[256];
+    memcpy(id.data, hash, 32);
+    uint256_get_hex(&id, hex);
+    if (tip)
+        snprintf(text, sizeof text, "{\"height\":%d,\"hash\":\"%s\"}", height, hex);
+    else
+        snprintf(text, sizeof text, "\"%s\"", hex);
+    return phh_rpc_dup(text);
+}
+
+static char *phh_rpc_hook(const char *method, const char *params)
+{
+    struct phh_fixture *f = phh_rpc_state.fixture;
+    if (f && strcmp(method, "getchaintip") == 0) {
+        phh_rpc_state.calls++;
+        return phh_rpc_hash(f->hash[PHH_TIP], PHH_TIP, true);
+    }
+    unsigned height = 0;
+    if (f && strcmp(method, "getblockhash") == 0 && params &&
+        sscanf(params, "[%u]", &height) == 1 && height <= PHH_TIP) {
+        phh_rpc_state.calls++;
+        return phh_rpc_hash(f->hash[height], (int)height, false);
+    }
+    return NULL;
+}
+
+static bool phh_rv_live_open(struct phh_fixture *f, struct plg_live_host *live,
+                             char *saved, size_t saved_cap, int *saved_port)
+{
+    snprintf(saved, saved_cap, "%s", zcl_native_command_datadir());
+    *saved_port = zcl_native_command_rpc_port();
+    memset(&phh_rpc_state, 0, sizeof phh_rpc_state);
+    phh_rpc_state.fixture = f;
+    zcl_native_bridge_bind_rpc(f->dir, 0);
+    node_rpc_client_set_test_hook(phh_rpc_hook);
+    return plg_live_host_open(live, f->dir, "rv64");
+}
+
+static void phh_rv_live_close(struct plg_live_host *live, const char *saved,
+                              int saved_port)
+{
+    plg_live_host_close(live);
+    node_rpc_client_set_test_hook(NULL);
+    zcl_native_bridge_bind_rpc(saved, saved_port);
+    memset(&phh_rpc_state, 0, sizeof phh_rpc_state);
+}
+
+static bool phh_rv_run(struct plg_live_host *live, unsigned capabilities,
+                       uint64_t max_work, struct plugin_rvuser_result *result)
+{
+    struct phh_fixture *f = phh_rpc_state.fixture;
+    char path[320], hash[PLUGIN_HEX_SHA3_512 + 1];
+    int n = f ? snprintf(path, sizeof path, "%s/rv64.elf", f->dir) : -1;
+    if (n <= 0 || (size_t)n >= sizeof path || !phc_write_file(path))
+        return false;
+    bool hashed = plugin_hash_file(path, hash) == PLUGIN_OK;
+    struct plugin_rvuser_options options = {
+        .name = "rv64", .capabilities = capabilities,
+        .hostcall = plg_live_host_handlers(live),
+        .timeout_ms = 5000, .max_work = max_work,
+    };
+    enum plugin_rvuser_status st = hashed
+        ? plugin_rvuser_run_file(path, hash, &options, result)
+        : PLUGIN_RVUSER_IO;
+    (void)unlink(path);
+    return st == PLUGIN_RVUSER_OK;
+}
+
+static size_t phh_rv_header_len(const struct block_header *header)
+{
+    struct byte_stream stream;
+    stream_init(&stream, 256);
+    size_t len = block_header_serialize(header, &stream) ? stream.size : 0;
+    stream_free(&stream);
+    return len;
+}
+
+static int phh_case_rvuser_live(void)
+{
+    int failures = 0;
+    struct phh_fixture f;
+    struct plg_live_host live;
+    struct plugin_rvuser_result result;
+    char saved[512];
+    int saved_port = 0;
+    TEST_CASE("interface 3 queries the live node only with chain.read") {
+        ASSERT(phh_open(&f));
+        ASSERT(phh_rv_live_open(&f, &live, saved, sizeof saved, &saved_port));
+        unsigned capabilities = 0;
+        ASSERT(plugin_capability_add("chain.read", strlen("chain.read"), &capabilities));
+        ASSERT(plugin_capability_add("wallet.request", strlen("wallet.request"), &capabilities));
+        ASSERT(phh_rv_run(&live, capabilities, 0, &result));
+        char want[256];
+        snprintf(want, sizeof want,
+                 "tip=0\nheight=%d\nheader=0\nheader_bytes=%zu\nwallet=10\nbadptr=14\n",
+                 PHH_TIP, phh_rv_header_len(&f.hdr[2]));
+        ASSERT_STR_EQ(result.out, want);
+        ASSERT_EQ(result.vm.stop, RVUSER_STOP_EXIT);
+        ASSERT_EQ(result.vm.exit_status, 0);
+        ASSERT_EQ(result.hostcalls, 3u);
+        ASSERT_EQ(phh_rpc_state.calls, 5u);
+        ASSERT(result.vm.work > 0 && result.vm.work <= result.limits.max_work);
+        plugin_rvuser_result_free(&result);
+        phh_rv_live_close(&live, saved, saved_port);
+        phh_close(&f);
+    } TEST_END
+    return failures;
+}
+
+static int phh_case_rvuser_denied(void)
+{
+    int failures = 0;
+    struct phh_fixture f;
+    struct plg_live_host live;
+    struct plugin_rvuser_result result;
+    char saved[512];
+    int saved_port = 0;
+    TEST_CASE("interface 3 denies withheld capabilities before any node read") {
+        ASSERT(phh_open(&f));
+        ASSERT(phh_rv_live_open(&f, &live, saved, sizeof saved, &saved_port));
+        ASSERT(phh_rv_run(&live, 0, 0, &result));
+        ASSERT_STR_EQ(result.out,
+                      "tip=9\nheight=0\nheader=9\nheader_bytes=0\nwallet=10\nbadptr=14\n");
+        ASSERT_EQ(result.vm.stop, RVUSER_STOP_EXIT);
+        ASSERT_EQ(result.hostcalls, 3u);
+        ASSERT_EQ(phh_rpc_state.calls, 0u);
+        plugin_rvuser_result_free(&result);
+        phh_rv_live_close(&live, saved, saved_port);
+        phh_close(&f);
+    } TEST_END
+    return failures;
+}
+
+static int phh_case_rvuser_budget(void)
+{
+    int failures = 0;
+    struct phh_fixture f;
+    struct plg_live_host live;
+    struct plugin_rvuser_result result;
+    char saved[512];
+    int saved_port = 0;
+    TEST_CASE("interface 3 exhausts its work budget before a hostcall") {
+        ASSERT(phh_open(&f));
+        ASSERT(phh_rv_live_open(&f, &live, saved, sizeof saved, &saved_port));
+        unsigned capabilities = 0;
+        ASSERT(plugin_capability_add("chain.read", strlen("chain.read"), &capabilities));
+        ASSERT(phh_rv_run(&live, capabilities, 1, &result));
+        ASSERT_EQ(result.vm.stop, RVUSER_STOP_WORK_BUDGET);
+        ASSERT_EQ(result.hostcalls, 0u);
+        ASSERT_EQ(result.out_len, 0u);
+        ASSERT_EQ(phh_rpc_state.calls, 0u);
+        plugin_rvuser_result_free(&result);
+        phh_rv_live_close(&live, saved, saved_port);
+        phh_close(&f);
+    } TEST_END
+    return failures;
+}
+
 int test_plugin_host_handlers(void)
 {
     int failures = 0;
@@ -716,5 +900,8 @@ int test_plugin_host_handlers(void)
     failures += phh_case_thread();
     failures += phh_case_two_plugins();
     failures += phh_case_c1();
+    failures += phh_case_rvuser_live();
+    failures += phh_case_rvuser_denied();
+    failures += phh_case_rvuser_budget();
     return failures;
 }

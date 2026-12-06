@@ -59,6 +59,9 @@ static int canonical_hash_at(const struct plugin_host_node *n, int height,
                              int64_t tip_height, const uint8_t tip_hash[32],
                              uint8_t out[32])
 {
+    if (n->canonical_hash != nullptr)
+        return n->canonical_hash(n->canonical_context, height, tip_height,
+                                 tip_hash, out) ? 0 : -1; // raw-return-ok:external source refused
     const struct block_index *tip = chain_slot(n, (int)tip_height);
     if (tip == nullptr || tip->phashBlock == nullptr || height < 0 ||
         height > tip_height || memcmp(tip->phashBlock->data, tip_hash, 32) != 0)
@@ -224,12 +227,13 @@ static int host_log_write(void *context, const uint8_t *payload, size_t payload_
     return 0;
 }
 
-struct zcl_result plugin_host_node_init(struct plugin_host_node *node, struct node_db *ro_ndb,
-                                        const struct active_chain *chain,
-                                        const char *plugin_name)
+static struct zcl_result node_init(struct plugin_host_node *node,
+                                   struct node_db *ro_ndb,
+                                   const struct active_chain *chain,
+                                   const char *plugin_name)
 {
-    if (node == nullptr || ro_ndb == nullptr || chain == nullptr || plugin_name == nullptr)
-        return ZCL_ERR(-1, "Cannot set up plugin access: provide a node, database, chain and plugin name.");
+    if (node == nullptr || ro_ndb == nullptr || plugin_name == nullptr)
+        return ZCL_ERR(-1, "Cannot set up plugin access: provide a node, database and plugin name.");
     if (!ro_ndb->open || ro_ndb->db == nullptr ||
         sqlite3_db_readonly(ro_ndb->db, "main") != 1)
         return ZCL_ERR(-1, "plugin host node: ndb must be an open read-only connection "
@@ -243,6 +247,33 @@ struct zcl_result plugin_host_node_init(struct plugin_host_node *node, struct no
         memset(node, 0, sizeof *node);
         return ZCL_ERR(-1, "Cannot set up plugin access: provide a plugin name with visible characters.");
     }
+    return ZCL_OK;
+}
+
+struct zcl_result plugin_host_node_init(struct plugin_host_node *node, struct node_db *ro_ndb,
+                                        const struct active_chain *chain,
+                                        const char *plugin_name)
+{
+    if (chain == nullptr)
+        return ZCL_ERR(-1, "Cannot set up plugin access: provide a node, database, chain and plugin name.");
+    return node_init(node, ro_ndb, chain, plugin_name);
+}
+
+struct zcl_result plugin_host_node_init_external(
+    struct plugin_host_node *node, struct node_db *ro_ndb,
+    const char *plugin_name, plugin_host_authority_fn authority,
+    void *authority_context, plugin_host_canonical_hash_fn canonical_hash,
+    void *canonical_context)
+{
+    if (authority == nullptr || canonical_hash == nullptr)
+        return ZCL_ERR(-1, "plugin host node: external authority and canonical source are required");
+    struct zcl_result r = node_init(node, ro_ndb, nullptr, plugin_name);
+    if (!r.ok)
+        return r;
+    node->authority = authority;
+    node->authority_context = authority_context;
+    node->canonical_hash = canonical_hash;
+    node->canonical_context = canonical_context;
     return ZCL_OK;
 }
 

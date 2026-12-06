@@ -10,7 +10,7 @@
  *
  * Entry file, canonical and byte-exact (one line, LF-terminated):
  *   {"schema":"z23.plugin.index.v1","name":..,"version":..,
- *    "interface_version":1|2,"capabilities":[..vocabulary order..],
+ *    "interface_version":1|2|3,"capabilities":[..vocabulary order..],
  *    "root":"<64 hex>","publisher":"<64 hex>","timestamp":N,
  *    "signature":"<128 hex>"}
  * The signature is Ed25519 over SHA3-512("z23.plugin.index.v1" NUL body) where
@@ -52,7 +52,7 @@ const char *plugin_index_status_code(enum plugin_index_status status);
 struct plugin_index_entry {
     char name[PLUGIN_NAME_MAX + 1];
     char version[PLUGIN_VERSION_MAX + 1];
-    int64_t interface_version;       /* 1 or 2 */
+    int64_t interface_version;       /* 1, 2 or 3 */
     unsigned capabilities;           /* bit i is plugin_capability_name(i) */
     char root[PLUGIN_INDEX_HEX_KEY + 1];      /* package root, 32 bytes hex */
     char publisher[PLUGIN_INDEX_HEX_KEY + 1]; /* Ed25519 public key hex */

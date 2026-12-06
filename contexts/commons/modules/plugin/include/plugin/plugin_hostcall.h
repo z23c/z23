@@ -4,8 +4,8 @@
  * requests; the host answers each with one framed reply. This library is
  * only the codec, the method table and the capability-gated dispatcher. It
  * touches no node, socket, file or clock: a caller supplies the handler
- * vtable, so every effect stays in code the caller owns. It is not wired into
- * plugin_run yet; docs/dev/PLUGINS.md describes the control socket today.
+ * vtable, so every effect stays in code the caller owns. Resident plugins use
+ * the control socket; interface-3 RV64 plugins use a bounded pseudo-file.
  *
  * Wire frame (all integers big-endian):
  *   u32 length   bytes that follow, 8 + payload size

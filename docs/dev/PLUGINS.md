@@ -64,8 +64,8 @@ with `PLUGIN_RUN_PLATFORM`.
 
 ## Manifest
 
-`NAME.plugin.json` must contain exactly these keys. An unknown or repeated key
-is refused.
+`NAME.plugin.json` contains only the keys below. An unknown or repeated key is
+refused. `arch` is required for interface 3 and forbidden otherwise.
 
 ```json
 {
@@ -81,8 +81,9 @@ is refused.
 - `name`: 1 to 32 characters from `a-z`, `0-9`, `-`; it must match the file
   name `NAME.plugin.json`.
 - `version`: 1 to 64 characters from `A-Za-z0-9.+-`.
-- `interface_version`: 1 (resident daemon, run by `plugin run`) or 2 (one-shot
-  program, run by `plugin call`); any other value is refused.
+- `interface_version`: 1 (resident daemon), 2 (native one-shot), or 3
+  (deterministic RV64 one-shot). Interfaces 2 and 3 run through `plugin call`.
+- `arch`: exactly `riscv64-z23-user` for interface 3.
 - `capabilities`: distinct entries from `fs.read`, `fs.write`, `net.client`,
   `net.server`, `process.spawn`, `clock`, `ui.panel`, `chain.read`, `state`,
   `events.append`, and `wallet.request`. The last is accepted in a manifest
@@ -139,8 +140,9 @@ z23 plugin install ./dist/hello.plugin.json
 - **Arguments.** `--name` and `--version` follow the manifest rules above.
   `--cap` is a comma-separated list of distinct capabilities, or a JSON array
   through `--input`; it is optional. `--dir` is the output directory, created
-  when missing (default: the current directory). `--interface` is 1 or 2
-  (default 1).
+  when missing (default: the current directory). `--interface` is 1, 2 or 3
+  (default 1). Interface 3 writes `arch: "riscv64-z23-user"` into the signed
+  manifest.
 - **Reproducible output.** The manifest lists capabilities in vocabulary order
   and Ed25519 signing is deterministic, so equal inputs give byte-identical
   files. The executable is hashed while it is copied, so the signed digest is
@@ -305,8 +307,10 @@ select it; the owner must switch before a call can use it.
 `z23 plugin run NAME` verifies the `current` generation again and starts its
 executable as a confined child. It runs until interrupted, or for the given
 number of seconds (1 to 86400); `SIGHUP` restarts only this plugin on the
-current generation (`plugin_run_reload`). The daemon is not contacted. Linux
-only: other hosts refuse with `PLUGIN_RUN_PLATFORM`.
+current generation (`plugin_run_reload`). Local supervision does not require a
+daemon. A granted chain host call uses the configured node's canonical
+read-only RPC authority. Linux only: other hosts refuse with
+`PLUGIN_RUN_PLATFORM`.
 
 **Requirements.** Linux with seccomp and Landlock ABI 3 or newer (kernel 6.2),
 because ABI 3 is the first to handle file truncation; below that
@@ -390,14 +394,19 @@ a store refusal (for example `PLUGIN_EXE_HASH`) is reported under its own code.
 ## Host calls
 
 A resident plugin may send host calls to its supervisor over the control
-socket. An otherwise admitted call without a supplied handler receives
-`UNAVAILABLE`. The local `plugin run` command does not attach node
-handlers. A host-call frame is told apart from a ping by its leading byte, which is `0x00`; the
-frame carries a protocol version, a kind (request or reply), a method id and a
-bounded payload (`plugin_hostcall.h`). The supervisor replies on the
-same socket, and a broken frame ends the stream, so the child is restarted.
-Calls are rate bounded per child; a call past the bound is deferred to the
-next one-second window.
+socket. The local `plugin run` command attaches `chain.tip`,
+`chain.header_by_height`, and `log.write` through a dedicated read-only
+`node.db` connection and canonical `getchaintip`/`getblockhash` RPC reads.
+State and event handlers are not attached, so those methods receive
+`UNAVAILABLE` and cannot write. An admitted call without a live handler also
+receives `UNAVAILABLE`; an RPC or database failure is a typed `HANDLER` error.
+
+A host-call frame is told apart from a ping by its leading byte, which is
+`0x00`; the frame carries a protocol version, a kind, a method id and a bounded
+payload (`plugin_hostcall.h`). The supervisor replies on the same socket, and
+a broken frame ends the stream, so the child is restarted. Calls are rate
+bounded per child; a call past the bound is deferred to the next one-second
+window.
 <!-- claim: symbol-present zcl_native_handle_plugin_run tools/command/native_plugin_command.c # local runner options -->
 <!-- claim: symbol-present prs_take_hostcall contexts/commons/modules/plugin/src/plugin_run_control.c # supervisor dispatch -->
 
@@ -424,6 +433,7 @@ the manifest declares: the method is listed but not built, so it is refused.
 
 Proof: `make t-fast-exact ONLY=plugin_run_hostcall` runs a signed fixture
 plugin under `plugin run` against a small fixture chain.
+<!-- claim: file-present tools/command/native_plugin_host.c -->
 
 ## One-shot plugins (interface 2)
 
@@ -431,8 +441,8 @@ A plugin whose manifest has `interface_version` 2 is a plain program, not a
 resident daemon: `z23 plugin call NAME` runs its `current` generation once with
 `stdin` in, and returns the exit code or signal, `stdout`, `stderr` (bounded
 like `lab.run`), `elapsed_ms`, and the plugin's `name`, `version`, `sha3_512` and
-`generation`. `pack` takes `--interface=1|2` (default 1); `install` and `switch`
-accept both versions and refuse any other.
+`generation`. `pack` takes `--interface=1|2|3` (default 1); `install` and
+`switch` accept all three versions and refuse any other.
 
 ```sh
 cc -std=c23 -O1 -static -o upper upper.c
@@ -452,10 +462,41 @@ z23 plugin call upper --stdin=abc          # run.stdout is "ABC"
   capabilities are recorded and verified but grant nothing beyond that.
 - `call` takes `stdin` (at most 65536 bytes), `args` (at most 32 strings) and
   `timeout_ms` (1 to 60000, default 5000).
-- `plugin run` refuses an interface 2 plugin and `plugin call` refuses an
-  interface 1 plugin, both with `PLUGIN_INTERFACE`.
-- Linux only: other hosts refuse with `PLUGIN_RUN_PLATFORM`; a host without
-  Landlock and seccomp refuses with `PLUGIN_RUN_SANDBOX`.
+- `plugin run` refuses interfaces 2 and 3, and `plugin call` refuses interface
+  1, with `PLUGIN_INTERFACE`.
+- Interface 2 is Linux-only: other hosts refuse with `PLUGIN_RUN_PLATFORM`; a
+  host without Landlock and seccomp refuses with `PLUGIN_RUN_SANDBOX`.
+
+## Portable RV64 plugins (interface 3)
+
+An interface-3 plugin is a static little-endian riscv64 ELF whose signed
+manifest says `arch: "riscv64-z23-user"`. `plugin call` hashes the exact bytes
+it passes to `rvuser`, then emulates them with the same instruction, syscall,
+and memory budgets on Linux, macOS, and Windows. The image is at most 8 MiB;
+guest memory is 16 MiB. `timeout_ms` selects 10,000 work units and four
+syscalls per millisecond. Standard input, arguments, and both output captures
+are bounded at 64 KiB. No host environment, clock, process, network, or
+filesystem access is inherited. A declared `clock` capability returns a fixed
+zero timestamp; other clock requests fail.
+
+The only guest file is `/.z23/hostcall`, opened read-write without creation or
+truncation. One complete hostcall request is written with `pwrite` at offset
+zero, then its framed reply is read with `pread` at offset zero (later chunks
+may use their reply offset). Each run allows 64 calls. The existing dispatcher
+checks the verified manifest grants before any node handler runs. Bad guest
+pointers fail with FreeBSD `EFAULT` (14) before a callback; malformed frames
+fail without a hostcall. `chain.read` uses the same live read-only node table
+as resident plugins, including a second tip check after a historical read.
+State/event writes and wallet authority are never supplied.
+
+The reply adds `arch`, `interface_version`, `stop`, `stop_error`, `instret`,
+`work`, `syscalls`, `memory_bytes`, and `hostcalls`. A budget stop is reported
+as a typed run result, never as a host crash or an unconfined fallback.
+<!-- claim: file-present contexts/commons/modules/plugin/src/plugin_rvuser.c -->
+
+Proof: `make t-fast-exact ONLY=plugin_host_handlers,plugin_call,rvuser` covers
+live granted reads, denied capabilities, bad pointers, signed execution, and
+RV64 loader and budget behavior.
 
 ## Distributing a plugin over the package swarm
 
@@ -705,9 +746,9 @@ Every refusal carries `error.code` and `error.next_action`.
 | `PLUGIN_KEY_MALFORMED` | The key file is not exactly 32 bytes. |
 | `PLUGIN_KEY_EXISTS` | `keygen` never overwrites an existing path. |
 | `PLUGIN_IO` | A file operation failed; check permissions and free space. |
-| `PLUGIN_INTERFACE` | `plugin run` was given an interface 2 plugin, or `plugin call` an interface 1 plugin. |
+| `PLUGIN_INTERFACE` | `plugin run` was given interface 2 or 3, or `plugin call` interface 1. |
 | `PLUGIN_RUN_ARGUMENT` | `run` was given no valid plugin name. |
-| `PLUGIN_RUN_PLATFORM` | Confined plugin processes are available on Linux only. |
+| `PLUGIN_RUN_PLATFORM` | Resident or native one-shot execution was requested off Linux. |
 | `PLUGIN_RUN_CAPABILITY` | The manifest grants a capability that has no descriptor yet. |
 | `PLUGIN_RUN_SPAWN` | The kernel refused the confined start (Landlock or seccomp unavailable). |
 | `PLUGIN_RUN_SANDBOX` | The kernel lacks Landlock ABI 3 or seccomp; plugins are not started unconfined. |

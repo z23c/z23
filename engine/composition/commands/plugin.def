@@ -57,7 +57,7 @@ ZCL_COMMAND_READY_COMMAND(
     "Pack and sign",
     "Copies the executable to dir (default the current directory) as NAME "
     "and writes NAME.plugin.json (strict schema z23.plugin.v1, interface "
-    "version 1 or 2 (interface, default 1), the executable SHA3-512 and the capabilities in "
+    "version 1, 2 or 3 (interface, default 1), the executable SHA3-512 and the capabilities in "
     "vocabulary order) and NAME.plugin.sig (ed25519 over SHA3-512 of the "
     "domain tag, a NUL and the manifest bytes) signed with the key file. "
     "The key file must be a regular file you own with mode 0600 and exactly "
@@ -287,8 +287,9 @@ ZCL_COMMAND_READY_COMMAND(
     "exponential backoff, and three crashes of one generation restore the "
     "last-good generation once. Runs until interrupted, or for the given "
     "seconds; SIGHUP restarts the child on the current generation. Linux "
-    "only; other hosts refuse with PLUGIN_RUN_PLATFORM. The daemon is not "
-    "contacted.",
+    "only; other hosts refuse with PLUGIN_RUN_PLATFORM. Capability-gated "
+    "chain host calls use the configured node's canonical read-only RPC "
+    "authority and a dedicated read-only database connection.",
     ZCL_COMMAND_RESULT_BUDGET,
     "plugin,run,supervise,confined,restart,backoff,ping,landlock,seccomp",
     "zcl.plugin_run.input.v1", "zcl.plugin_run.v1",
@@ -305,17 +306,15 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_READY_COMMAND(
     "plugin.call", "plugin", "",
     "Run an installed one-shot plugin once and return its output",
-    "Runs the current generation of an interface 2 plugin as a plain program "
-    "once: stdin in, exit status, stdout and stderr out, bounded like lab.run. "
-    "The signature, publisher key and executable SHA3-512 are verified again "
-    "immediately before the start. The program runs through the lab's confined "
-    "runner (Landlock, seccomp, no network, no fork, private workdir, resource "
-    "limits); declared capabilities grant nothing beyond that. An interface 1 "
-    "plugin is refused with PLUGIN_INTERFACE, as plugin.run refuses an "
-    "interface 2 plugin. Linux only; other hosts refuse with "
-    "PLUGIN_RUN_PLATFORM. It changes no plugin generation and keeps nothing "
-    "after the run, so it is a read for the MCP adapter; install, switch and "
-    "rollback stay owner-only.",
+    "Runs an interface 2 plugin through the existing confined Linux runner, "
+    "or an interface 3 riscv64-z23-user image in the deterministic RV64 "
+    "runner on Linux, macOS and Windows. stdin, args, stdout and stderr are "
+    "bounded. The signed SHA3-512 is checked over the exact executed bytes. "
+    "RV64 work, memory and syscall budgets are deterministic; no host "
+    "environment or filesystem is inherited. Capability-gated chain host "
+    "calls use only the configured node's canonical read-only RPC authority. "
+    "Interface 1 is refused with PLUGIN_INTERFACE. The command changes no "
+    "plugin generation and remains a read for the MCP adapter.",
     ZCL_COMMAND_RESULT_BUDGET,
     "plugin,call,one-shot,interface,stdin,stdout,confined,landlock,seccomp",
     "zcl.plugin_call.input.v1", "zcl.plugin_call.v1",

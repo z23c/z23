@@ -53,7 +53,9 @@ static bool pp_manifest_build(const struct plugin_pack_request *r,
         n += w;
         first = false;
     }
-    int w = snprintf(out + n, cap - (size_t)n, "]}\n");
+    const char *tail = r->interface_version == 3
+        ? "],\"arch\":\"" PLUGIN_ARCH_RV64 "\"}\n" : "]}\n";
+    int w = snprintf(out + n, cap - (size_t)n, "%s", tail);
     return w >= 0 && (size_t)w < cap - (size_t)n;
 }
 
@@ -130,7 +132,7 @@ static bool pp_args_valid(const struct plugin_pack_request *r)
 {
     return r && r->exe_path && r->key_path && plugin_name_valid(r->name) &&
            plugin_version_valid(r->version) &&
-           r->interface_version >= 0 && r->interface_version <= 2;
+           r->interface_version >= 0 && r->interface_version <= 3;
 }
 
 static enum plugin_status pp_out_dir(const char *dir)

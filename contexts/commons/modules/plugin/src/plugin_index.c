@@ -151,7 +151,7 @@ static bool pi_fields_valid(const struct plugin_index_entry *e)
     for (unsigned i = 0; plugin_capability_name(i); i++)
         all |= 1u << i;
     return plugin_name_valid(e->name) && plugin_version_valid(e->version) &&
-           (e->interface_version == 1 || e->interface_version == 2) &&
+           (e->interface_version >= 1 && e->interface_version <= 3) &&
            (e->capabilities & ~all) == 0 &&
            strlen(e->root) == PLUGIN_INDEX_HEX_KEY &&
            plugin_hex_valid(e->root, PLUGIN_INDEX_HEX_KEY) &&

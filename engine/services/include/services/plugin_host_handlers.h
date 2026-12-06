@@ -1,13 +1,12 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: node-backed READ-ONLY handlers for the plugin host-call protocol
  * (plugin/plugin_hostcall.h). Fills the handler vtable for chain.tip,
- * chain.header_by_height and log.write. state.get, state.put, event.append
- * and wallet.request stay NULL, so the dispatcher answers them UNAVAILABLE.
+ * chain.header_by_height and log.write. state.get, state.put and event.append
+ * stay NULL and answer UNAVAILABLE; wallet.request stays PLANNED.
  *
- * Reads reuse existing paths only: the served authority pair
- * (tip_finalize_stage_authority_snapshot) and the block model
- * (db_block_find_by_height, db_block_load_header_by_hash_height). Nothing here
- * writes chain or wallet state, takes cs_main or holds a lock across a reply.
+ * Reads reuse existing paths only: the served authority pair or canonical RPC,
+ * plus the block model's hash-and-height header read. Nothing here writes
+ * chain or wallet state, takes cs_main or holds a lock across a reply.
  *
  * Reply layouts (big-endian, as the frame):
  *   chain.tip              height u32, block hash 32, block time u32 (40 bytes)
@@ -69,6 +68,11 @@ typedef const struct block_index *(*plugin_host_slot_fn)(void *context,
 /* Receives one sanitized log line; NULL means the node log. */
 typedef void (*plugin_host_log_sink_fn)(void *context, unsigned level,
                                         const char *line);
+/* Resolve height on the chain ending at the supplied authority tip. */
+typedef bool (*plugin_host_canonical_hash_fn)(void *context, int height,
+                                              int64_t tip_height,
+                                              const uint8_t tip_hash[32],
+                                              uint8_t out[32]);
 
 struct plugin_host_node {
     struct node_db *ndb;               /* read-only, owned by the serving thread */
@@ -86,6 +90,8 @@ struct plugin_host_node {
     int64_t window_start_ms; /* rate window, owned by log.write */
     unsigned window_lines;
     uint64_t log_dropped;    /* lines refused by the rate limit */
+    plugin_host_canonical_hash_fn canonical_hash;
+    void *canonical_context;
 };
 
 /* Prepare a node for one plugin on the CALLING thread, which becomes the only
@@ -100,6 +106,14 @@ struct zcl_result plugin_host_node_init(struct plugin_host_node *node,
                                         struct node_db *ro_ndb,
                                         const struct active_chain *chain,
                                         const char *plugin_name);
+
+/* External canonical source variant. The same read-only database and owner
+ * thread rules apply. Both callbacks are required; chain remains NULL. */
+struct zcl_result plugin_host_node_init_external(
+    struct plugin_host_node *node, struct node_db *ro_ndb,
+    const char *plugin_name, plugin_host_authority_fn authority,
+    void *authority_context, plugin_host_canonical_hash_fn canonical_hash,
+    void *canonical_context);
 
 /* Fill out with the node-backed handlers (context = node) and leave every
  * other method NULL. Refuses a null argument without writing. */

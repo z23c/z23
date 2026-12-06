@@ -18,8 +18,11 @@
 enum {
     PLUGIN_NAME_MAX = 32,
     PLUGIN_VERSION_MAX = 64,
-    PLUGIN_HEX_SHA3_512 = 128
+    PLUGIN_HEX_SHA3_512 = 128,
+    PLUGIN_ARCH_MAX = 31
 };
+
+#define PLUGIN_ARCH_RV64 "riscv64-z23-user"
 
 enum plugin_status {
     PLUGIN_OK = 0,
@@ -88,6 +91,7 @@ struct plugin_manifest {
     char name[PLUGIN_NAME_MAX + 1];
     char version[PLUGIN_VERSION_MAX + 1];
     int64_t interface_version;
+    char arch[PLUGIN_ARCH_MAX + 1]; /* required only for interface 3 */
     char exe_sha3[PLUGIN_HEX_SHA3_512 + 1];
     char generation[PLUGIN_HEX_SHA3_512 + 1]; /* signed manifest digest, set by plugin_verify_manifest */
     unsigned capabilities; /* bit i is the i-th entry of plugin_capability_name */
