@@ -1328,28 +1328,121 @@ int check_rpc_http_tls_inactive(void)
     return failures;
 }
 
+/* Conditions one TLS serve check runs under. */
+struct tls_probe {
+    const char *bind;        /* TLS bind text; NULL keeps the default */
+    bool ipv6;               /* the client connects over IPv6 (::1) */
+    bool stalled_peer_first; /* connect a never-handshaking peer first */
+    int64_t budget_ms;       /* round-trip budget; 0 = untimed */
+};
+
+/* One TCP connection to the TLS listener: IPv4 loopback, or IPv6 ::1
+ * when the probe asks for it. INVALID on failure. */
+static platform_socket_t tls_probe_connect(uint16_t tls_port, bool ipv6)
+{
+    int family = ipv6 ? AF_INET6 : AF_INET;
+    platform_socket_t sock = platform_socket_open(
+        family, SOCK_STREAM, 0, true, false);
+    struct sockaddr_storage sa;
+    memset(&sa, 0, sizeof(sa));
+    if (ipv6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&sa;
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(tls_port);
+        a->sin6_addr = in6addr_loopback;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&sa;
+        a->sin_family = AF_INET;
+        a->sin_port = htons(tls_port);
+        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (platform_socket_connect(sock, (struct sockaddr *)&sa,
+                                sizeof(sa)) == 0)
+        return sock;
+    platform_socket_close(sock);
+    return PLATFORM_SOCKET_INVALID;
+}
+
+/* One full TLS client round trip against the TLS listener: handshake, a
+ * minimal JSON-RPC POST, and an HTTP response line back. */
+static bool tls_probe_roundtrip(uint16_t tls_port, bool ipv6)
+{
+    SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+    if (!cctx)
+        return false;
+    bool ok = false;
+    platform_socket_t sock = tls_probe_connect(tls_port, ipv6);
+    if (sock != PLATFORM_SOCKET_INVALID) {
+        SSL *ssl = SSL_new(cctx);
+        SSL_set_fd(ssl, (int)(intptr_t)sock);
+        if (SSL_connect(ssl) == 1) {
+            /* Send a minimal JSON-RPC request */
+            const char *req =
+                "POST / HTTP/1.1\r\n"
+                "Content-Length: 44\r\n"
+                "\r\n"
+                "{\"method\":\"getblockcount\","
+                "\"params\":[],\"id\":1}";
+            SSL_write(ssl, req, (int)strlen(req));
+
+            char rbuf[4096];
+            int n = SSL_read(ssl, rbuf, (int)sizeof(rbuf) - 1);
+            if (n > 0) {
+                rbuf[n] = '\0';
+                /* Should get HTTP 200 back */
+                ok = strstr(rbuf, "HTTP/1.1 200") != NULL ||
+                     strstr(rbuf, "HTTP/1.1 401") != NULL;
+            }
+        }
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+    }
+    platform_socket_close(sock);
+    SSL_CTX_free(cctx);
+    return ok;
+}
+
+/* One throwaway RSA key and a self-signed localhost certificate. The
+ * caller frees the key; the serve check below frees the certificate. */
+static void tls_self_signed_pair(EVP_PKEY **pkey_out, X509 **x509_out)
+{
+    EVP_PKEY *pkey = EVP_PKEY_new();
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (kctx && EVP_PKEY_keygen_init(kctx) > 0) {
+        EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048);
+        EVP_PKEY_keygen(kctx, &pkey);
+    }
+    if (kctx) EVP_PKEY_CTX_free(kctx);
+
+    X509 *x509 = X509_new();
+    if (x509 && pkey) {
+        X509_set_version(x509, 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+        X509_gmtime_adj(X509_getm_notBefore(x509), 0);
+        X509_gmtime_adj(X509_getm_notAfter(x509), 3600);
+        X509_set_pubkey(x509, pkey);
+        X509_NAME *name = X509_get_subject_name(x509);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+            (const unsigned char *)"localhost", -1, -1, 0);
+        X509_set_issuer_name(x509, name);
+        X509_sign(x509, pkey, EVP_sha256());
+    }
+    *pkey_out = pkey;
+    *x509_out = x509;
+}
+
 static bool check_rpc_tls_serve_with_cert(X509 *x509, EVP_PKEY *pkey,
                                          int *cfd_inout, int *kfd_inout,
                                          const char *cert_path,
                                          const char *key_path,
                                          uint16_t tls_port,
                                          uint16_t http_port,
-                                         const char *rpcdir)
+                                         const char *rpcdir,
+                                         const struct tls_probe *probe)
 {
     bool ok = false;
     int cfd = *cfd_inout;
     int kfd = *kfd_inout;
-                X509_set_version(x509, 2);
-                ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
-                X509_gmtime_adj(X509_getm_notBefore(x509), 0);
-                X509_gmtime_adj(X509_getm_notAfter(x509), 3600);
-                X509_set_pubkey(x509, pkey);
-                X509_NAME *name = X509_get_subject_name(x509);
-                X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                    (const unsigned char *)"localhost", -1, -1, 0);
-                X509_set_issuer_name(x509, name);
-                X509_sign(x509, pkey, EVP_sha256());
-
                 /* Write cert */
                 FILE *cf = fdopen(cfd, "w");
                 if (cf) {
@@ -1377,60 +1470,30 @@ static bool check_rpc_tls_serve_with_cert(X509 *x509, EVP_PKEY *pkey,
                 struct rpc_table tbl;
                 rpc_table_init(&tbl);
 
-                bool started = tls_port && http_port &&
+                bool bind_ok = probe->bind == NULL ||
+                               rpc_http_set_tls_bind(probe->bind);
+                bool started = bind_ok && tls_port && http_port &&
                     rpc_http_start(&tbl, http_port, NULL, NULL, rpcdir);
                 if (started) {
                     ok = rpc_http_tls_active();
 
-                    /* Try connecting with TLS */
-                    if (ok) {
-                        SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
-                        if (cctx) {
-                            platform_socket_t sock = platform_socket_open(
-                                AF_INET, SOCK_STREAM, 0, true, false);
-                            struct sockaddr_in sa;
-                            memset(&sa, 0, sizeof(sa));
-                            sa.sin_family = AF_INET;
-                            sa.sin_port = htons(tls_port);
-                            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                            if (platform_socket_connect(
-                                    sock, (struct sockaddr *)&sa,
-                                    sizeof(sa)) == 0) {
-                                SSL *ssl = SSL_new(cctx);
-                                SSL_set_fd(ssl, (int)(intptr_t)sock);
-                                if (SSL_connect(ssl) == 1) {
-                                    /* Send a minimal JSON-RPC request */
-                                    const char *req =
-                                        "POST / HTTP/1.1\r\n"
-                                        "Content-Length: 44\r\n"
-                                        "\r\n"
-                                        "{\"method\":\"getblockcount\","
-                                        "\"params\":[],\"id\":1}";
-                                    SSL_write(ssl, req, (int)strlen(req));
+                    /* A peer that connects but never handshakes, opened
+                     * before the good client: the handshake runs on a
+                     * worker, so it must not delay the good client. */
+                    platform_socket_t stalled = PLATFORM_SOCKET_INVALID;
+                    if (probe->stalled_peer_first)
+                        stalled = tls_probe_connect(tls_port, probe->ipv6);
 
-                                    char rbuf[4096];
-                                    int n = SSL_read(ssl, rbuf,
-                                                     (int)sizeof(rbuf) - 1);
-                                    if (n > 0) {
-                                        rbuf[n] = '\0';
-                                        /* Should get HTTP 200 back */
-                                        ok = ok && (strstr(rbuf,
-                                                    "HTTP/1.1 200") != NULL ||
-                                                    strstr(rbuf,
-                                                    "HTTP/1.1 401") != NULL);
-                                    } else {
-                                        ok = false;
-                                    }
-                                } else {
-                                    ok = false;
-                                }
-                                SSL_shutdown(ssl);
-                                SSL_free(ssl);
-                            }
-                            platform_socket_close(sock);
-                            SSL_CTX_free(cctx);
-                        }
-                    }
+                    int64_t started_ms = platform_time_monotonic_ms();
+                    if (ok)
+                        ok = tls_probe_roundtrip(tls_port, probe->ipv6);
+                    if (probe->budget_ms > 0 &&
+                        platform_time_monotonic_ms() - started_ms >=
+                            probe->budget_ms)
+                        ok = false;  /* the round trip outlived its budget */
+
+                    if (stalled != PLATFORM_SOCKET_INVALID)
+                        platform_socket_close(stalled);
 
                     rpc_http_stop();
                     (void)tbl;
@@ -1438,6 +1501,8 @@ static bool check_rpc_tls_serve_with_cert(X509 *x509, EVP_PKEY *pkey,
                     ok = false;
                     (void)tbl;
                 }
+                /* Restore the default TLS bind for later tests. */
+                rpc_http_set_tls_bind(NULL);
 
                 X509_free(x509);
     *cfd_inout = cfd;
@@ -1465,19 +1530,17 @@ int check_rpc_tls_start_self_signed(void)
         const uint16_t http_port = rpc_test_free_port();
 
         if (cfd >= 0 && kfd >= 0) {
-            /* Generate RSA key + self-signed cert via OpenSSL */
-            EVP_PKEY *pkey = EVP_PKEY_new();
-            EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
-            if (kctx && EVP_PKEY_keygen_init(kctx) > 0) {
-                EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048);
-                EVP_PKEY_keygen(kctx, &pkey);
-            }
-            if (kctx) EVP_PKEY_CTX_free(kctx);
-
-            X509 *x509 = X509_new();
+            EVP_PKEY *pkey = NULL;
+            X509 *x509 = NULL;
+            tls_self_signed_pair(&pkey, &x509);
             if (x509 && pkey) {
+                const struct tls_probe probe = { .bind = NULL,
+                                                 .ipv6 = false,
+                                                 .stalled_peer_first = false,
+                                                 .budget_ms = 0 };
                 ok = check_rpc_tls_serve_with_cert(x509, pkey, &cfd, &kfd,
-                    cert_path, key_path, tls_port, http_port, rpcdir);
+                    cert_path, key_path, tls_port, http_port, rpcdir,
+                    &probe);
             }
             if (pkey) EVP_PKEY_free(pkey);
         }
@@ -1489,6 +1552,65 @@ int check_rpc_tls_start_self_signed(void)
         unsetenv("ZCL_RPC_TLS_KEY");
         unsetenv("ZCL_RPC_TLS_PORT");
         /* Clean up cookie file (ours, not a shared /tmp/.cookie) */
+        test_rm_rf(rpcdir);
+
+        if (ok)
+            printf("OK\n");
+        else {
+            printf("FAIL\n");
+            failures++;
+        }
+    }
+
+    return failures;
+}
+
+/* The TLS handshake runs on a worker thread after the accept loop's
+ * bounded peer admission, so a client that connects and never
+ * handshakes (slowloris) cannot stall the listener: a good client
+ * connecting behind it still completes its whole round trip well
+ * inside the stalled peer's 5 s handshake budget. This check binds the
+ * TLS listener to ::1 and connects the clients over IPv6, proving the
+ * IPv6 accept path and peer tracking end to end. */
+int check_rpc_tls_worker_handshake(void)
+{
+    int failures = 0;
+
+    printf("rpc TLS handshake on a worker serves an IPv6 client behind a "
+           "stalled peer... ");
+    {
+        char cert_path[PATH_MAX];
+        char key_path[PATH_MAX];
+        int cfd = test_mkstemp(cert_path, sizeof(cert_path), "zcl_test_c6");
+        int kfd = test_mkstemp(key_path, sizeof(key_path), "zcl_test_k6");
+        bool ok = false;
+        char rpcdir[512];
+        rpc_test_tmpdir(rpcdir, sizeof(rpcdir), "tls6");
+        const uint16_t tls_port = rpc_test_free_port();
+        const uint16_t http_port = rpc_test_free_port();
+
+        if (cfd >= 0 && kfd >= 0) {
+            EVP_PKEY *pkey = NULL;
+            X509 *x509 = NULL;
+            tls_self_signed_pair(&pkey, &x509);
+            if (x509 && pkey) {
+                const struct tls_probe probe = { .bind = "::1",
+                                                 .ipv6 = true,
+                                                 .stalled_peer_first = true,
+                                                 .budget_ms = 4000 };
+                ok = check_rpc_tls_serve_with_cert(x509, pkey, &cfd, &kfd,
+                    cert_path, key_path, tls_port, http_port, rpcdir,
+                    &probe);
+            }
+            if (pkey) EVP_PKEY_free(pkey);
+        }
+        if (cfd >= 0) close(cfd);
+        if (kfd >= 0) close(kfd);
+        unlink(cert_path);
+        unlink(key_path);
+        unsetenv("ZCL_RPC_TLS_CERT");
+        unsetenv("ZCL_RPC_TLS_KEY");
+        unsetenv("ZCL_RPC_TLS_PORT");
         test_rm_rf(rpcdir);
 
         if (ok)

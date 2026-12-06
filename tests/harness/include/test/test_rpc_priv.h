@@ -59,6 +59,7 @@ int check_rpc_async_op_status_json(void);
 int check_rpc_async_queue(void);
 int check_rpc_http_tls_inactive(void);
 int check_rpc_tls_start_self_signed(void);
+int check_rpc_tls_worker_handshake(void);
 int check_rpc_tls_without_env_and_port_oracle(void);
 
 /* test_rpc_request_size.c — parameter allocation ownership and the

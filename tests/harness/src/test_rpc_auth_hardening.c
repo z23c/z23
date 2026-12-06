@@ -31,10 +31,18 @@
 
 /* ── Helpers ──────────────────────────────────────────────────── */
 
-static uint32_t ip_be(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+static struct rpc_http_peer_key ip_key(uint8_t a, uint8_t b, uint8_t c,
+                                       uint8_t d)
 {
-    return ((uint32_t)a) | ((uint32_t)b << 8) |
-           ((uint32_t)c << 16) | ((uint32_t)d << 24);
+    struct rpc_http_peer_key key;
+    memset(&key, 0, sizeof(key));
+    key.bytes[10] = 0xFF;
+    key.bytes[11] = 0xFF;
+    key.bytes[12] = a;
+    key.bytes[13] = b;
+    key.bytes[14] = c;
+    key.bytes[15] = d;
+    return key;
 }
 
 static struct rpc_http_middleware mw;
@@ -52,7 +60,7 @@ static int test_brute_force_lockout(void)
     int failures = 0;
     TEST("auth_hardening: 1000 bad passwords from same IP → banned") {
         fresh();
-        uint32_t attacker = ip_be(192, 168, 1, 100);
+        struct rpc_http_peer_key attacker = ip_key(192, 168, 1, 100);
 
         /* Default threshold is 5, so the IP should be banned after 5
          * failures. We send 1000 to prove no overflow/UB. */
@@ -80,7 +88,7 @@ static int test_lockout_threshold_exact(void)
     int failures = 0;
     TEST("auth_hardening: exactly threshold-1 fails → no ban, threshold → ban") {
         fresh();
-        uint32_t client = ip_be(10, 0, 0, 1);
+        struct rpc_http_peer_key client = ip_key(10, 0, 0, 1);
 
         /* 4 failures: not yet banned */
         for (int i = 0; i < 4; i++)
@@ -105,7 +113,7 @@ static int test_success_resets_counter(void)
     int failures = 0;
     TEST("auth_hardening: successful auth resets failure counter") {
         fresh();
-        uint32_t client = ip_be(10, 0, 0, 2);
+        struct rpc_http_peer_key client = ip_key(10, 0, 0, 2);
 
         /* 4 failures (one below threshold) */
         for (int i = 0; i < 4; i++)
@@ -134,7 +142,7 @@ static int test_localhost_never_banned(void)
     int failures = 0;
     TEST("auth_hardening: localhost never banned even after 100 failures") {
         fresh();
-        uint32_t lo = ip_be(127, 0, 0, 1);
+        struct rpc_http_peer_key lo = ip_key(127, 0, 0, 1);
 
         for (int i = 0; i < 100; i++)
             rpc_http_middleware_record_auth_fail(&mw, lo);
@@ -159,9 +167,9 @@ static int test_multiple_attacker_ips(void)
     TEST("auth_hardening: 10 attacker IPs all get banned independently") {
         fresh();
 
-        uint32_t attackers[10];
+        struct rpc_http_peer_key attackers[10];
         for (int a = 0; a < 10; a++)
-            attackers[a] = ip_be(10, 1, (uint8_t)(a / 256),
+            attackers[a] = ip_key(10, 1, (uint8_t)(a / 256),
                                  (uint8_t)(a % 256 + 1));
 
         /* Each attacker sends 5 bad passwords (threshold) */
@@ -177,7 +185,7 @@ static int test_multiple_attacker_ips(void)
         ASSERT(rpc_http_middleware_active_bans(&mw) == 10);
 
         /* A legitimate IP should still be allowed */
-        uint32_t legit = ip_be(172, 16, 0, 1);
+        struct rpc_http_peer_key legit = ip_key(172, 16, 0, 1);
         ASSERT(!rpc_http_middleware_is_banned(&mw, legit));
 
         PASS();
@@ -282,7 +290,7 @@ static int test_auth_failure_counter_overflow(void)
     int failures = 0;
     TEST("auth_hardening: auth_fails counter stable after 10000 failures") {
         fresh();
-        uint32_t client = ip_be(192, 0, 2, 1);
+        struct rpc_http_peer_key client = ip_key(192, 0, 2, 1);
 
         for (int i = 0; i < 10000; i++)
             rpc_http_middleware_record_auth_fail(&mw, client);
@@ -309,7 +317,7 @@ static int test_banned_ip_rejected_consistently(void)
     int failures = 0;
     TEST("auth_hardening: banned IP rejected on every check") {
         fresh();
-        uint32_t attacker = ip_be(203, 0, 113, 1);
+        struct rpc_http_peer_key attacker = ip_key(203, 0, 113, 1);
 
         /* Ban the IP */
         for (int i = 0; i < 5; i++)
@@ -336,11 +344,11 @@ static int test_loopback_subnet_exemption(void)
     int failures = 0;
     TEST("auth_hardening: entire 127.0.0.0/8 range is exempt from ban") {
         fresh();
-        uint32_t addrs[] = {
-            ip_be(127, 0, 0, 1),
-            ip_be(127, 0, 0, 2),
-            ip_be(127, 0, 1, 1),
-            ip_be(127, 255, 255, 255),
+        struct rpc_http_peer_key addrs[] = {
+            ip_key(127, 0, 0, 1),
+            ip_key(127, 0, 0, 2),
+            ip_key(127, 0, 1, 1),
+            ip_key(127, 255, 255, 255),
         };
         size_t n = sizeof(addrs) / sizeof(addrs[0]);
 

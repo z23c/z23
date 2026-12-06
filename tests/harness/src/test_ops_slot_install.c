@@ -22,8 +22,10 @@
  *   k. ZRS1 v2 hybrid releases and pair pins (docs/work/PQ_HYBRID_RELEASE_
  *      SIGNATURE.md 6.1): a pair pin plus a v2 doc installs; a different pinned
  *      SLH-DSA key is PQ_KEY_MISMATCH; an Ed25519-only pin is
- *      RELEASE_PQ_UNPINNED; a v1 doc passes a pair pin until require_pq
- *      (RELEASE_PQ_REQUIRED); malformed pair lines name their line number
+ *      RELEASE_PQ_UNPINNED; a v1 doc signed by the pair's own Ed25519 key is
+ *      REFUSED by that hybrid pin, fail-closed (RELEASE_PQ_REQUIRED), as it
+ *      is by the require_pq input and the require-pq directive; malformed
+ *      pair lines name their line number
  *   h. `zcode release verify` without pin is unchanged; with pin/pin_file/
  *      package_root it gains the same typed refusals
  *
@@ -739,16 +741,27 @@ static int test_osi_hy_v1(const struct osi_fx *fx, const struct osi_pkg *p,
 {
     struct osi_cmd c;
     int failures = 0;
+    int before = osi_count(fx->slots);
+    /* Adversarial, fail-closed: a v1 doc signed by the very Ed25519 key
+     * the hybrid `zrs1` pin names must NOT install. Accepting it would let
+     * anyone holding only the Ed25519 key silently bypass the pinned
+     * SLH-DSA half of the pair. */
     struct osi_req r = osi_hy_req(fx, p, p->doc, hy->pins_pair, "v1-pair");
     osi_run(fx, &r, &c);
-    failures += osi_check(oc_ok(&c) &&
-                              json_get_int(json_get(&c.reply.data,
-                                                    "doc_version")) == 1 &&
-                              oc_bool(&c, "pq_verified") == 0,
-                          "a v1 doc under a pair pin is accepted (phase 2), "
-                          "pq_verified false");
+    failures += osi_check(oc_code(&c, "RELEASE_PQ_REQUIRED") &&
+                              osi_count(fx->slots) == before,
+                          "a v1 doc signed by the pair's Ed25519 key is "
+                          "REFUSED under the hybrid zrs1 pin "
+                          "(RELEASE_PQ_REQUIRED), nothing written");
     oc_free(&c);
-    r.name = "v1-pair-rq";
+    r = osi_hy_req(fx, p, p->doc, NULL, "v1-pair-inline");
+    r.pin = hy->pair_line;
+    osi_run(fx, &r, &c);
+    failures += osi_check(oc_code(&c, "RELEASE_PQ_REQUIRED") &&
+                              osi_count(fx->slots) == before,
+                          "an inline zrs1 pair pin refuses that v1 doc too");
+    oc_free(&c);
+    r = osi_hy_req(fx, p, p->doc, hy->pins_pair, "v1-pair-rq");
     r.require_pq = true;
     osi_run(fx, &r, &c);
     failures += osi_check(oc_code(&c, "RELEASE_PQ_REQUIRED"),

@@ -7,21 +7,22 @@
  * misbehaving operator script) can otherwise pound the server as fast as the
  * worker pool can handle.
  *
- * This module adds three guard layers keyed on IP address:
+ * This module adds three guard layers keyed on the peer's address
+ * (IPv4 or IPv6, normalized to one 16-byte key):
  *
  *   1. Global token bucket — caps total RPC requests per second
  *      across the whole server.  Defaults to 50 rps / 100 burst.
  *
- *   2. Per-IP token bucket — bounded LRU table of IP→bucket so a
+ *   2. Per-peer token bucket: bounded LRU table of key->bucket so a
  *      single misbehaving client can't starve everyone else.  Defaults
- *      to 5 rps / 10 burst per IP.
+ *      to 5 rps / 10 burst per peer.
  *
- *   3. IP ban — counts auth failures per source IP and auto-bans
- *      after the threshold (default 5 failures → 1h ban).  A
- *      successful request resets the failure counter so a single
- *      mistyped password doesn't trip the trap.  Localhost
- *      (127.0.0.0/8) is NEVER banned — operators routinely run
- *      `zcl-rpc` against the cookie auth from the same machine.
+ *   3. Peer ban: counts auth failures per key and auto-bans after
+ *      the threshold (default 5 failures -> 1h ban).  A successful
+ *      request resets the failure counter so a single mistyped
+ *      password doesn't trip the trap.  Localhost (127.0.0.0/8 and
+ *      ::1) is NEVER banned: operators routinely run `zcl-rpc`
+ *      against the cookie auth from the same machine.
  *
  * Config is read from environment via rpc_http_middleware_load_from_env():
  *
@@ -43,6 +44,7 @@
 #ifndef ZCL_RPC_HTTP_MIDDLEWARE_H
 #define ZCL_RPC_HTTP_MIDDLEWARE_H
 
+#include "platform/socket_compat.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,8 +59,37 @@ extern "C" {
 #define RPC_HTTP_MW_MAX_IPS    256
 #define RPC_HTTP_MW_MAX_BANS   1024
 
+/* The peer identity every abuse layer keys on: one 16-byte IPv6-shaped
+ * address. An IPv4 peer is stored in IPv4-mapped IPv6 form
+ * (::ffff:a.b.c.d), so one key shape serves both families, an IPv4 peer
+ * can never collide with an IPv6 peer, and a v4-mapped IPv6 peer and
+ * its IPv4 twin are one identity. The all-zero key is the unnamed-peer
+ * bucket: not loopback, so it is rate-limited and bannable (fail
+ * closed; the old IPv4-only lookup fell back to 127.0.0.1, exempting
+ * every IPv6 peer from the per-IP buckets and bans). */
+#define RPC_HTTP_PEER_KEY_BYTES 16u
+
+struct rpc_http_peer_key {
+    uint8_t bytes[RPC_HTTP_PEER_KEY_BYTES];
+};
+
+/* Normalize a socket address (AF_INET or AF_INET6; a v4-mapped IPv6
+ * address lands in the same key as its IPv4 twin) into a peer key.
+ * Returns false (leaving *out all-zero) for any other family or an
+ * address shorter than its family's struct. */
+bool rpc_http_middleware_peer_key(const struct sockaddr *addr,
+                                  size_t addr_len,
+                                  struct rpc_http_peer_key *out);
+
+/* True when the key holds an IPv4 peer in IPv4-mapped form. */
+bool rpc_http_middleware_peer_is_ipv4(const struct rpc_http_peer_key *peer);
+
+/* The IPv4 address of a mapped key in network byte order (the value
+ * getpeername reported for an AF_INET peer); 0 for any other key. */
+uint32_t rpc_http_middleware_peer_ipv4_be(const struct rpc_http_peer_key *peer);
+
 struct rpc_http_mw_ip_entry {
-    uint32_t  ip_be;            /* IPv4 in network byte order; 0 = empty slot */
+    struct rpc_http_peer_key peer;  /* the tracked peer (v4 stored mapped) */
     double    bucket;
     int64_t   last_refill_us;
     int       auth_fails;
@@ -66,7 +97,7 @@ struct rpc_http_mw_ip_entry {
 };
 
 struct rpc_http_mw_ban_entry {
-    uint32_t  ip_be;
+    struct rpc_http_peer_key peer;
     int64_t   expires_unix;
 };
 
@@ -90,7 +121,7 @@ struct rpc_http_middleware {
     double  global_bucket;
     int64_t global_last_refill_us;
 
-    /* Per-IP token bucket table (linear scan with LRU eviction) */
+    /* Per-peer token bucket table (linear scan with LRU eviction) */
     struct rpc_http_mw_ip_entry ips[RPC_HTTP_MW_MAX_IPS];
     size_t                       num_ips;
 
@@ -120,37 +151,38 @@ void rpc_http_middleware_load_from_env(struct rpc_http_middleware *mw);
 
 /* Pre-flight check called before authenticating an incoming request.
  *
- *   - Returns RPC_HTTP_BANNED if the IP is in the ban table.
+ *   - Returns RPC_HTTP_BANNED if the peer key is in the ban table.
  *   - Returns RPC_HTTP_RATE_LIMITED_GLOBAL or _PER_IP if the
  *     corresponding bucket is empty.
  *   - Otherwise consumes one token from each bucket and returns
  *     RPC_HTTP_ALLOW.
  *
- * Localhost (127.0.0.0/8) bypasses ban + per-IP buckets but still
- * counts against the global bucket — operators get a freebie on the
- * abuse-prevention layers but can't accidentally DoS the server. */
+ * Localhost (IPv4 127.0.0.0/8 in mapped form, and the IPv6 loopback
+ * ::1) bypasses ban + per-IP buckets but still counts against the
+ * global bucket: operators get a freebie on the abuse-prevention
+ * layers but can't accidentally DoS the server. */
 enum rpc_http_decision rpc_http_middleware_check(
-    struct rpc_http_middleware *mw, uint32_t client_ip_be);
+    struct rpc_http_middleware *mw, struct rpc_http_peer_key peer);
 
 /* Record an authentication failure (HTTP 401).  Increments the
- * per-IP failure counter and adds the IP to the ban table once it
+ * per-key failure counter and adds the peer to the ban table once it
  * reaches `auth_fail_threshold`.  Localhost is never banned. */
 void rpc_http_middleware_record_auth_fail(
-    struct rpc_http_middleware *mw, uint32_t client_ip_be);
+    struct rpc_http_middleware *mw, struct rpc_http_peer_key peer);
 
-/* Record a successful request — resets the per-IP failure counter
+/* Record a successful request: resets the per-key failure counter
  * so a legitimate user who mistyped their password earlier isn't
  * permanently one strike away from a ban. */
 void rpc_http_middleware_record_success(
-    struct rpc_http_middleware *mw, uint32_t client_ip_be);
+    struct rpc_http_middleware *mw, struct rpc_http_peer_key peer);
 
 /* Inspection helpers for tests and native RPC diagnostics. */
 bool   rpc_http_middleware_is_banned(struct rpc_http_middleware *mw,
-                                      uint32_t client_ip_be);
+                                      struct rpc_http_peer_key peer);
 size_t rpc_http_middleware_active_bans(struct rpc_http_middleware *mw);
 size_t rpc_http_middleware_tracked_ips(struct rpc_http_middleware *mw);
 int    rpc_http_middleware_ip_auth_fails(struct rpc_http_middleware *mw,
-                                          uint32_t client_ip_be);
+                                          struct rpc_http_peer_key peer);
 
 /* Reset all state (config preserved).  Tests use this between cases. */
 void rpc_http_middleware_reset_state(struct rpc_http_middleware *mw);

@@ -24,16 +24,43 @@
 
 #define HTTP_MAX_REQUEST_HEADERS 512
 
+/* The peer key for an admitted connection: the accept path resolved it
+ * into the conn when it could; a conn that reached the worker without
+ * one (the test hooks drive the handler directly) resolves it here from
+ * the socket. A peer that still cannot be named keeps the all-zero key,
+ * which is NOT loopback: the abuse layers bucket and can ban it (fail
+ * closed; the old IPv4-only lookup fell back to 127.0.0.1, which
+ * exempted every IPv6 peer from the per-peer buckets and the ban). */
+static struct rpc_http_peer_key http_request_peer(const struct rpc_conn *conn)
+{
+    struct rpc_http_peer_key key;
+    memset(&key, 0, sizeof(key));
+    if (conn->peer_resolved)
+        return conn->peer;
+    struct sockaddr_storage peer;
+#if defined(_WIN32)
+    int peer_len = sizeof(peer);
+#else
+    socklen_t peer_len = sizeof(peer);
+#endif
+    if (getpeername(conn->fd, (struct sockaddr *)&peer, &peer_len) == 0)
+        (void)rpc_http_middleware_peer_key((struct sockaddr *)&peer,
+                                           (size_t)peer_len, &key);
+    return key;
+}
+
 /* Pre-flight for one admitted connection, in the original order: drop a
- * peer that already hung up, resolve the source IP, register the timeout
- * slot, then run the ban + rate-limit middleware. Returns false when the
- * caller must head straight for its single exit; *tmo_slot is written
- * before any false return so that exit always sees a valid slot id. */
+ * peer that already hung up, resolve the source address, register the
+ * timeout slot, then run the ban + rate-limit middleware. Returns false
+ * when the caller must head straight for its single exit; *tmo_slot is
+ * written before any false return so that exit always sees a valid slot
+ * id. A TLS connection the accept loop's bounded gate already admitted
+ * (conn->mw_admitted) is not charged twice. */
 static bool http_request_preflight(
     struct rpc_conn *conn,
     const struct rpc_http_request_context *context,
     platform_socket_t client_fd,
-    uint32_t *client_ip_be,
+    struct rpc_http_peer_key *peer,
     int *tmo_slot)
 {
     /* Cheapest possible drop for a client that already hung up. It
@@ -43,37 +70,27 @@ static bool http_request_preflight(
     if (rpc_conn_peer_gone(conn))
         return false;
 
-    /* Look up the source IP via getpeername() so we can drive the
-     * middleware (rate limit + ban check) without changing the queue
-     * shape. */
-    {
-        struct sockaddr_in peer;
-#if defined(_WIN32)
-        int peer_len = sizeof(peer);
-#else
-        socklen_t peer_len = sizeof(peer);
-#endif
-        if (getpeername(client_fd, (struct sockaddr *)&peer, &peer_len) == 0
-            && peer.sin_family == AF_INET) {
-            *client_ip_be = peer.sin_addr.s_addr;
-        }
-    }
+    /* Resolve the source address so we can drive the middleware (rate
+     * limit + ban check) without changing the queue shape. */
+    *peer = http_request_peer(conn);
 
     /* Register this request with the timeout watchdog. The watchdog
      * will shutdown() our fd if the dispatch phase runs past
      * ZCL_RPC_TIMEOUT_MS — our in-flight read/write then fails and
-     * we unwind cleanly. */
+     * we unwind cleanly. The slot label carries the peer's IPv4 when
+     * it has one; an IPv6 peer reports 0 (unknown) rather than
+     * impersonating loopback. */
     if (context->timeout != NULL) {
         *tmo_slot = rpc_timeout_register(context->timeout, client_fd,
-                                         *client_ip_be);
+            rpc_http_middleware_peer_ipv4_be(peer));
     }
 
     /* Pre-flight: ban + rate limit BEFORE we touch the request.
-     * The middleware is loopback-aware and will exempt 127.0.0.0/8
-     * from ban + per-IP buckets. */
-    if (context->middleware != NULL) {
+     * The middleware is loopback-aware and will exempt 127.0.0.0/8 and
+     * ::1 from ban + per-peer buckets. */
+    if (context->middleware != NULL && !conn->mw_admitted) {
         enum rpc_http_decision d =
-            rpc_http_middleware_check(context->middleware, *client_ip_be);
+            rpc_http_middleware_check(context->middleware, *peer);
         if (d == RPC_HTTP_BANNED) {
             char errbuf[256];
             size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
@@ -100,7 +117,7 @@ static bool http_request_preflight(
 static void http_handle_metrics_route(
     struct rpc_conn *conn,
     const struct rpc_http_request_context *context,
-    uint32_t client_ip_be,
+    struct rpc_http_peer_key peer,
     char *line,
     size_t line_sz)
 {
@@ -132,7 +149,7 @@ static void http_handle_metrics_route(
     if (!rpc_http_auth_check(metrics_auth[0] ? metrics_auth : NULL)) {
         if (context->middleware != NULL)
             rpc_http_middleware_record_auth_fail(context->middleware,
-                                                 client_ip_be);
+                                                 peer);
         const char *msg = "authentication required";
         rpc_conn_send_response_with_type(conn, 401, "Unauthorized",
                                 "text/plain; charset=utf-8",
@@ -141,7 +158,7 @@ static void http_handle_metrics_route(
     }
     if (context->middleware != NULL)
         rpc_http_middleware_record_success(context->middleware,
-                                           client_ip_be);
+                                           peer);
 
     size_t cap = 131072;
     char *buf = zcl_malloc(cap, "http_read_buf");
@@ -215,7 +232,7 @@ static bool http_handle_events_route(
     const struct rpc_http_request_context *context,
     const char *path,
     platform_socket_t client_fd,
-    uint32_t client_ip_be,
+    struct rpc_http_peer_key peer,
     char *line,
     size_t line_sz,
     bool *fd_transferred)
@@ -234,7 +251,7 @@ static bool http_handle_events_route(
         if (!rpc_http_auth_check(ws_auth[0] ? ws_auth : NULL)) {
             if (context->middleware != NULL)
                 rpc_http_middleware_record_auth_fail(context->middleware,
-                                                     client_ip_be);
+                                                     peer);
             char errbuf[256];
             size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
                 HTTP_UNAUTHORIZED, "Unauthorized", NULL, NULL);
@@ -244,7 +261,7 @@ static bool http_handle_events_route(
         }
         if (context->middleware != NULL)
             rpc_http_middleware_record_success(context->middleware,
-                                               client_ip_be);
+                                               peer);
         /* ws_events owns a raw fd only — handing it a TLS socket
          * would write the 101 handshake plaintext beneath the TLS
          * stream and orphan the SSL object on the early return.
@@ -377,7 +394,7 @@ static bool http_parse_and_authenticate_post(
     const char *method,
     char *line,
     size_t line_sz,
-    uint32_t client_ip_be,
+    struct rpc_http_peer_key peer,
     size_t *content_length)
 {
     /* No blog over clearnet. Blog is Tor-only via dynhost.
@@ -400,7 +417,7 @@ static bool http_parse_and_authenticate_post(
     if (!rpc_http_auth_check(auth_value[0] ? auth_value : NULL)) {
         if (context->middleware != NULL)
             rpc_http_middleware_record_auth_fail(context->middleware,
-                                                 client_ip_be);
+                                                 peer);
         char errbuf[256];
         size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
             HTTP_UNAUTHORIZED, "Unauthorized", NULL, NULL);
@@ -409,7 +426,7 @@ static bool http_parse_and_authenticate_post(
     }
     if (context->middleware != NULL)
         rpc_http_middleware_record_success(context->middleware,
-                                           client_ip_be);
+                                           peer);
 
     if (!http_post_framing_valid(conn, &framing)) return false;
     return *content_length != 0;
@@ -539,13 +556,16 @@ void rpc_http_request_handle(
      * indeterminate slot id. -1 means table full or module disabled;
      * either way we proceed without tracking. */
     int tmo_slot = -1;
-    uint32_t client_ip_be = 0x0100007Fu; /* fall back to 127.0.0.1 */
+    /* All-zero until preflight resolves it: the unnamed-peer bucket,
+     * which is not loopback (fail closed). */
+    struct rpc_http_peer_key peer;
+    memset(&peer, 0, sizeof(peer));
 
     /* Bound both directions before touching the wire: slowloris on the
      * read side, a client that stops reading on the write side. */
     rpc_conn_set_deadlines(client_fd);
 
-    if (!http_request_preflight(&conn, context, client_fd, &client_ip_be,
+    if (!http_request_preflight(&conn, context, client_fd, &peer,
                                 &tmo_slot))
         goto done;
 
@@ -566,7 +586,7 @@ void rpc_http_request_handle(
      * `zclassic-cli` does. Rate-limit + ban middleware has already
      * run for this connection above. */
     if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
-        http_handle_metrics_route(&conn, context, client_ip_be,
+        http_handle_metrics_route(&conn, context, peer,
                                   line, sizeof(line));
         goto done;
     }
@@ -576,14 +596,14 @@ void rpc_http_request_handle(
      * The path may include a query string: /events?domain=chain,peer */
     if (strcmp(method, "GET") == 0 && http_path_is_events(path)) {
         if (http_handle_events_route(&conn, context, path, client_fd,
-                                     client_ip_be, line, sizeof(line),
+                                     peer, line, sizeof(line),
                                      &fd_transferred))
             goto done;
     }
 
     size_t content_length = 0;
     if (!http_parse_and_authenticate_post(&conn, context, method, line,
-                                          sizeof(line), client_ip_be,
+                                          sizeof(line), peer,
                                           &content_length))
         goto done;
 

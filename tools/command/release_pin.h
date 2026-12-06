@@ -16,9 +16,13 @@
  * the network or a subprocess.
  *
  * Acceptance (docs/work/PQ_HYBRID_RELEASE_SIGNATURE.md section 6.1):
- *   v1 doc  - signer must match an Ed25519-only pin or the Ed25519 half of a
- *             pair (phase 2); with `require_pq` (input bool, or the
- *             `require-pq` pin-file directive) it is RELEASE_PQ_REQUIRED.
+ *   v1 doc  - accepted only by a pin set of Ed25519-only pins. Loading any
+ *             hybrid pair implies require_pq (fail-closed): a pin set that
+ *             holds a pair refuses every v1 (Ed25519-only) doc with
+ *             RELEASE_PQ_REQUIRED, so the SLH-DSA half of a pinned pair can
+ *             never be silently bypassed. The explicit require_pq (input
+ *             bool or `require-pq` pin-file directive) refuses v1 docs in a
+ *             pair-free set too.
  *   v2 doc  - needs a PAIR pin matching BOTH its master key and its
  *             container SLH-DSA key, and both signatures must verify. A
  *             master key pinned only Ed25519-only is RELEASE_PQ_UNPINNED:
@@ -58,7 +62,7 @@ struct release_pin_set {
     struct release_pin_pair pairs[RELEASE_PIN_MAX];
     size_t pair_count;
     bool given;      /* pin or pin_file was supplied (even if it listed nothing) */
-    bool require_pq; /* refuse v1 docs (phase 3) */
+    bool require_pq; /* refuse v1 docs: explicit directive, or any pair pin */
     size_t threshold;     /* `threshold K` directive; 0 = none (single signer) */
     bool threshold_seen;  /* a threshold line was read (K=0 is refused at once) */
 };
@@ -81,7 +85,8 @@ void release_pin_fingerprint(const uint8_t pubkey[32],
  * Returns false after failing `reply` with a typed code (BAD_PIN,
  * PIN_FILE_UNREADABLE, PIN_FILE_INVALID with the line number,
  * PIN_FILE_EMPTY, TOO_MANY_PINS). No pin keys given is success with
- * set->given == false. */
+ * set->given == false. A set that loads any `zrs1` hybrid pair leaves
+ * require_pq true: no v1 (Ed25519-only) doc passes it. */
 bool release_pin_collect(const struct json_value *in,
                          struct release_pin_set *set,
                          struct zcl_command_reply *reply, const char *command);

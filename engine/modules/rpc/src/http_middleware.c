@@ -34,11 +34,68 @@ static int64_t now_unix(void)
     return platform_time_wall_unix();
 }
 
-/* Loopback check: 127.0.0.0/8 in network byte order.  ip_be is in
- * network byte order so the high byte is the first octet. */
-static bool is_loopback_be(uint32_t ip_be)
+/* Loopback check: IPv4-mapped 127.0.0.0/8 and the IPv6 loopback ::1. */
+static bool is_loopback_be(struct rpc_http_peer_key peer)
 {
-    return (ip_be & 0x000000FFu) == 0x0000007Fu;  /* first octet == 127 */
+    static const unsigned char v6_loopback[RPC_HTTP_PEER_KEY_BYTES] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    if (memcmp(peer.bytes, v6_loopback, sizeof(v6_loopback)) == 0)
+        return true;
+    return rpc_http_middleware_peer_is_ipv4(&peer) &&
+           peer.bytes[12] == 127;
+}
+
+bool rpc_http_middleware_peer_key(const struct sockaddr *addr,
+                                  size_t addr_len,
+                                  struct rpc_http_peer_key *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (addr == NULL)
+        return false;
+    if (addr->sa_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
+        if (addr_len < sizeof(*in))
+            return false;
+        out->bytes[10] = 0xFF;
+        out->bytes[11] = 0xFF;
+        memcpy(out->bytes + 12, &in->sin_addr, 4);
+        return true;
+    }
+    if (addr->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
+        if (addr_len < sizeof(*in6))
+            return false;
+        memcpy(out->bytes, &in6->sin6_addr, 16);
+        return true;
+    }
+    return false;
+}
+
+bool rpc_http_middleware_peer_is_ipv4(const struct rpc_http_peer_key *peer)
+{
+    static const unsigned char mapped[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    return peer != NULL &&
+           memcmp(peer->bytes, mapped, sizeof(mapped)) == 0;
+}
+
+uint32_t rpc_http_middleware_peer_ipv4_be(
+    const struct rpc_http_peer_key *peer)
+{
+    uint32_t ipv4_be = 0;
+    if (!rpc_http_middleware_peer_is_ipv4(peer))
+        return 0;
+    memcpy(&ipv4_be, peer->bytes + 12, sizeof(ipv4_be));
+    return ipv4_be;
+}
+
+/* Key equality for the per-peer and ban tables. */
+static bool mw_key_equal(const struct rpc_http_peer_key *a,
+                         const struct rpc_http_peer_key *b)
+{
+    return memcmp(a->bytes, b->bytes, sizeof(a->bytes)) == 0;
 }
 
 void rpc_http_middleware_init(struct rpc_http_middleware *mw)
@@ -132,21 +189,23 @@ static void refill(double *bucket, int64_t *last_us, int rps, int burst)
 /* ── Per-IP table ───────────────────────────────────────────── */
 
 static struct rpc_http_mw_ip_entry *
-find_ip_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
+find_ip_locked(struct rpc_http_middleware *mw,
+               const struct rpc_http_peer_key *peer)
 {
     for (size_t i = 0; i < mw->num_ips; i++)
-        if (mw->ips[i].ip_be == ip_be)
+        if (mw_key_equal(&mw->ips[i].peer, peer))
             return &mw->ips[i];
     return NULL;
 }
 
-/* Get-or-create the per-IP entry, evicting the least-recently-seen
+/* Get-or-create the per-peer entry, evicting the least-recently-seen
  * slot when the table is full.  Returns NULL only on a logic bug
  * (the table has at least one slot). */
 static struct rpc_http_mw_ip_entry *
-get_or_create_ip_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
+get_or_create_ip_locked(struct rpc_http_middleware *mw,
+                        const struct rpc_http_peer_key *peer)
 {
-    struct rpc_http_mw_ip_entry *e = find_ip_locked(mw, ip_be);
+    struct rpc_http_mw_ip_entry *e = find_ip_locked(mw, peer);
     if (e) return e;
 
     if (mw->num_ips < RPC_HTTP_MW_MAX_IPS) {
@@ -161,7 +220,7 @@ get_or_create_ip_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
         e = &mw->ips[lru];
     }
     memset(e, 0, sizeof(*e));
-    e->ip_be          = ip_be;
+    e->peer          = *peer;
     e->bucket         = (double)mw->per_ip_burst;
     e->last_refill_us = mono_us();
     return e;
@@ -181,23 +240,25 @@ static void prune_expired_bans_locked(struct rpc_http_middleware *mw, int64_t no
     mw->num_bans = w;
 }
 
-static bool is_banned_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
+static bool is_banned_locked(struct rpc_http_middleware *mw,
+                             const struct rpc_http_peer_key *peer)
 {
     int64_t now = now_unix();
     prune_expired_bans_locked(mw, now);
     for (size_t i = 0; i < mw->num_bans; i++)
-        if (mw->bans[i].ip_be == ip_be) return true;
+        if (mw_key_equal(&mw->bans[i].peer, peer)) return true;
     return false;
 }
 
-static void issue_ban_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
+static void issue_ban_locked(struct rpc_http_middleware *mw,
+                             const struct rpc_http_peer_key *peer)
 {
     int64_t now = now_unix();
     prune_expired_bans_locked(mw, now);
     int64_t expires = now > INT64_MAX - mw->ban_seconds
         ? INT64_MAX : now + mw->ban_seconds;
     for (size_t i = 0; i < mw->num_bans; i++) {
-        if (mw->bans[i].ip_be == ip_be) {
+        if (mw_key_equal(&mw->bans[i].peer, peer)) {
             mw->bans[i].expires_unix = expires;
             /* Refreshes do not issue a new ban or increment bans_issued. */
             return;
@@ -210,10 +271,10 @@ static void issue_ban_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
             if (mw->bans[i].expires_unix < mw->bans[soonest].expires_unix)
                 soonest = i;
         }
-        mw->bans[soonest].ip_be        = ip_be;
+        mw->bans[soonest].peer        = *peer;
         mw->bans[soonest].expires_unix = expires;
     } else {
-        mw->bans[mw->num_bans].ip_be        = ip_be;
+        mw->bans[mw->num_bans].peer        = *peer;
         mw->bans[mw->num_bans].expires_unix = expires;
         mw->num_bans++;
     }
@@ -232,16 +293,16 @@ static void refund_global_locked(struct rpc_http_middleware *mw)
 }
 
 enum rpc_http_decision rpc_http_middleware_check(
-    struct rpc_http_middleware *mw, uint32_t client_ip_be)
+    struct rpc_http_middleware *mw, struct rpc_http_peer_key peer)
 {
     if (!mw || !mw->initialized) return RPC_HTTP_ALLOW;
 
     pthread_mutex_lock(&mw->lock);
 
-    bool loopback = is_loopback_be(client_ip_be);
+    bool loopback = is_loopback_be(peer);
 
-    /* 1. Banned IP */
-    if (!loopback && is_banned_locked(mw, client_ip_be)) {
+    /* 1. Banned peer */
+    if (!loopback && is_banned_locked(mw, &peer)) {
         mw->stat_banned_rejected++;
         pthread_mutex_unlock(&mw->lock);
         return RPC_HTTP_BANNED;
@@ -259,10 +320,10 @@ enum rpc_http_decision rpc_http_middleware_check(
         mw->global_bucket -= 1.0;
     }
 
-    /* 3. Per-IP bucket (loopback exempt) */
+    /* 3. Per-peer bucket (loopback exempt) */
     if (!loopback && mw->per_ip_rps > 0 && mw->per_ip_burst > 0) {
         struct rpc_http_mw_ip_entry *e =
-            get_or_create_ip_locked(mw, client_ip_be);
+            get_or_create_ip_locked(mw, &peer);
         refill(&e->bucket, &e->last_refill_us,
                mw->per_ip_rps, mw->per_ip_burst);
         e->last_seen_us = mono_us();
@@ -284,28 +345,28 @@ enum rpc_http_decision rpc_http_middleware_check(
 }
 
 void rpc_http_middleware_record_auth_fail(
-    struct rpc_http_middleware *mw, uint32_t client_ip_be)
+    struct rpc_http_middleware *mw, struct rpc_http_peer_key peer)
 {
     if (!mw || !mw->initialized) return;
-    if (is_loopback_be(client_ip_be)) return;
+    if (is_loopback_be(peer)) return;
 
     pthread_mutex_lock(&mw->lock);
     mw->stat_auth_failures++;
     struct rpc_http_mw_ip_entry *e =
-        get_or_create_ip_locked(mw, client_ip_be);
+        get_or_create_ip_locked(mw, &peer);
     if (e->auth_fails < INT_MAX) e->auth_fails++;
     e->last_seen_us = mono_us();
     if (e->auth_fails >= mw->auth_fail_threshold)
-        issue_ban_locked(mw, client_ip_be);
+        issue_ban_locked(mw, &peer);
     pthread_mutex_unlock(&mw->lock);
 }
 
 void rpc_http_middleware_record_success(
-    struct rpc_http_middleware *mw, uint32_t client_ip_be)
+    struct rpc_http_middleware *mw, struct rpc_http_peer_key peer)
 {
     if (!mw || !mw->initialized) return;
     pthread_mutex_lock(&mw->lock);
-    struct rpc_http_mw_ip_entry *e = find_ip_locked(mw, client_ip_be);
+    struct rpc_http_mw_ip_entry *e = find_ip_locked(mw, &peer);
     if (e) {
         e->auth_fails  = 0;
         e->last_seen_us = mono_us();
@@ -314,12 +375,12 @@ void rpc_http_middleware_record_success(
 }
 
 bool rpc_http_middleware_is_banned(struct rpc_http_middleware *mw,
-                                    uint32_t client_ip_be)
+                                    struct rpc_http_peer_key peer)
 {
     if (!mw || !mw->initialized) return false;
-    if (is_loopback_be(client_ip_be)) return false;
+    if (is_loopback_be(peer)) return false;
     pthread_mutex_lock(&mw->lock);
-    bool b = is_banned_locked(mw, client_ip_be);
+    bool b = is_banned_locked(mw, &peer);
     pthread_mutex_unlock(&mw->lock);
     return b;
 }
@@ -344,11 +405,11 @@ size_t rpc_http_middleware_tracked_ips(struct rpc_http_middleware *mw)
 }
 
 int rpc_http_middleware_ip_auth_fails(struct rpc_http_middleware *mw,
-                                       uint32_t client_ip_be)
+                                       struct rpc_http_peer_key peer)
 {
     if (!mw || !mw->initialized) return 0;
     pthread_mutex_lock(&mw->lock);
-    struct rpc_http_mw_ip_entry *e = find_ip_locked(mw, client_ip_be);
+    struct rpc_http_mw_ip_entry *e = find_ip_locked(mw, &peer);
     int n = e ? e->auth_fails : 0;
     pthread_mutex_unlock(&mw->lock);
     return n;

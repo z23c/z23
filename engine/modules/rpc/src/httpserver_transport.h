@@ -4,6 +4,7 @@
 #define ZCL_RPC_HTTPSERVER_TRANSPORT_H
 
 #include "platform/socket_compat.h"
+#include "rpc/http_middleware.h"
 #include <openssl/ssl.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -13,6 +14,16 @@ struct rpc_conn {
     platform_socket_t fd;
     SSL *ssl;
     int64_t admitted_us;
+    /* A TLS connection accepted but not yet handshaken: a worker runs
+     * SSL_accept (never the accept loop) before request handling. */
+    bool tls_pending;
+    /* peer holds the source address resolved at accept time. */
+    bool peer_resolved;
+    /* The middleware already admitted this peer (the TLS accept loop's
+     * bounded pre-handshake gate), so the request preflight must not
+     * charge it a second time. */
+    bool mw_admitted;
+    struct rpc_http_peer_key peer;
 };
 
 bool conn_write_all(const struct rpc_conn *conn, const void *data, size_t size);

@@ -171,7 +171,12 @@ bool rpc_http_fastlane_conn_matches(const struct rpc_conn *conn)
     (void)conn;
     return false;
 #else
-    if (conn->ssl != NULL || conn->fd == PLATFORM_SOCKET_INVALID)
+    /* A TLS connection queued before its handshake must never ride the
+     * reserved lane: its first bytes are a ClientHello (or nothing),
+     * not classifiable HTTP, and the fast worker never runs the
+     * handshake. */
+    if (conn->tls_pending || conn->ssl != NULL ||
+        conn->fd == PLATFORM_SOCKET_INVALID)
         return false;
     char buf[FASTLANE_PEEK_CAP + 1];
     ssize_t got = recv(conn->fd, buf, FASTLANE_PEEK_CAP,

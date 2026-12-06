@@ -150,6 +150,45 @@ static struct thread_liveness_child g_rpc_worker_liveness = { .id = SUPERVISOR_I
 static struct thread_liveness_child g_rpc_listen_liveness = { .id = SUPERVISOR_INVALID_ID };
 static struct thread_liveness_child g_rpc_tls_liveness    = { .id = SUPERVISOR_INVALID_ID };
 
+/* The TLS handshake for a connection the accept loop queued pre-handshake.
+ * Runs on a worker: the accept loop never blocks in SSL_accept, so one
+ * slowloris TLS client cannot stall every other TLS RPC connection.
+ * Blocking-socket timeouts bound its internal reads/writes (5 s), and the
+ * queue's residency deadline already bounded the wait before this worker
+ * took it. False means the connection is closed. */
+static bool rpc_tls_handshake(struct rpc_conn *conn)
+{
+    rpc_conn_set_deadlines(conn->fd);
+    SSL *ssl = SSL_new(g_tls_ctx);
+    if (!ssl) {
+        fprintf(stderr, "RPC TLS: SSL_new failed\n");  // obs-ok:helper-context-logged
+        rpc_conn_close(conn);
+        return false;
+    }
+    /* Computed into a variable rather than split across the #if arms of a
+     * single `if (`: the split form opens a brace in each arm and closes
+     * it in neither, so any tool counting braces without evaluating the
+     * preprocessor loses track of the enclosing function from here on. */
+#if defined(_WIN32)
+    /* Winsock's SOCKET is handle-sized; SSL_set_fd takes an int, so
+     * refuse a descriptor that cannot round-trip rather than truncate. */
+    const bool fd_bound = conn->fd <= INT_MAX &&
+                          SSL_set_fd(ssl, (int)conn->fd) == 1;
+#else
+    const bool fd_bound = SSL_set_fd(ssl, conn->fd) == 1;
+#endif
+    if (!fd_bound || SSL_accept(ssl) <= 0) {
+        /* TLS handshake failure: drop silently (common with port
+         * scanners and misconfigured clients). */
+        SSL_free(ssl);
+        rpc_conn_close(conn);
+        return false;
+    }
+    conn->ssl = ssl;
+    conn->tls_pending = false;
+    return true;
+}
+
 static void *rpc_worker_thread_fn(void *arg)
 {
     (void)arg;
@@ -158,6 +197,8 @@ static void *rpc_worker_thread_fn(void *arg)
         struct rpc_conn conn = rpc_http_queue_take_wait(&g_running);
         thread_liveness_beat(&g_rpc_worker_liveness, -1);
         if (conn.fd == PLATFORM_SOCKET_INVALID)
+            continue;
+        if (conn.tls_pending && !rpc_tls_handshake(&conn))
             continue;
         rpc_http_request_handle(conn, &g_request_context);
     }
@@ -178,6 +219,13 @@ static void *rpc_fast_worker_thread_fn(void *arg)
         thread_liveness_beat(&g_rpc_worker_liveness, -1);
         if (conn.fd == PLATFORM_SOCKET_INVALID)
             continue;
+        if (conn.tls_pending) {
+            /* The matcher refuses these; this guard keeps the reserved
+             * lane from ever speaking plaintext on a TLS connection even
+             * if that filter is later relaxed. */
+            rpc_conn_close(&conn);
+            continue;
+        }
         struct rpc_http_request_context lane = g_request_context;
         lane.fast_lane = true;
         rpc_http_request_handle(conn, &lane);
@@ -223,10 +271,10 @@ static void *listen_thread_fn(void *arg)
             continue;
         if (!g_running)
             break;
-        struct sockaddr_in client_addr;
-        size_t addr_len = sizeof(client_addr);
+        struct sockaddr_storage peer_addr;
+        size_t addr_len = sizeof(peer_addr);
         platform_socket_t client_fd = platform_socket_accept(
-            listener, (struct sockaddr *)&client_addr, &addr_len);
+            listener, (struct sockaddr *)&peer_addr, &addr_len);
         thread_liveness_beat(&g_rpc_listen_liveness, -1);
         if (client_fd == PLATFORM_SOCKET_INVALID) {
             if (g_running)
@@ -235,6 +283,8 @@ static void *listen_thread_fn(void *arg)
         }
         struct rpc_conn conn = { .fd = client_fd, .ssl = NULL,
                                  .admitted_us = 0 };
+        conn.peer_resolved = rpc_http_middleware_peer_key(
+            (struct sockaddr *)&peer_addr, addr_len, &conn.peer);
         if (!rpc_http_queue_admit(conn)) {
             /* Bound the 503 write: this runs ON THE ACCEPT LOOP, so a
              * client that never reads its rejection would otherwise
@@ -253,6 +303,37 @@ static void *listen_thread_fn(void *arg)
 
 /* ── TLS listener thread ──────────────────────────────────────────── */
 
+/* Bounded admission for one accepted TLS client: resolve the peer key
+ * (the listener may be bound to an IPv6 literal, so the peer can be
+ * either family), run the ban + rate-limit middleware (one mutex and
+ * token math, never I/O), and queue the fd for a worker to run the
+ * handshake. A refused or queue-full client is closed silently: a TLS
+ * port never answers in plaintext. True when the conn is queued. */
+static bool rpc_tls_admit_client(platform_socket_t fd,
+                                 const struct sockaddr *addr,
+                                 size_t addr_len)
+{
+    struct rpc_conn conn = { .fd = fd, .ssl = NULL, .admitted_us = 0 };
+    conn.tls_pending = true;
+    conn.peer_resolved = rpc_http_middleware_peer_key(addr, addr_len,
+                                                      &conn.peer);
+    if (g_request_context.middleware != NULL) {
+        enum rpc_http_decision d =
+            rpc_http_middleware_check(g_request_context.middleware,
+                                      conn.peer);
+        if (d != RPC_HTTP_ALLOW) {
+            rpc_conn_close(&conn);
+            return false;
+        }
+        conn.mw_admitted = true;
+    }
+    if (!rpc_http_queue_admit(conn)) {
+        rpc_conn_close(&conn);
+        return false;
+    }
+    return true;
+}
+
 static void *tls_listen_thread_fn(void *arg)
 {
     (void)arg;
@@ -264,10 +345,10 @@ static void *tls_listen_thread_fn(void *arg)
             continue;
         if (!g_running)
             break;
-        struct sockaddr_in client_addr;
-        size_t addr_len = sizeof(client_addr);
+        struct sockaddr_storage peer_addr;
+        size_t addr_len = sizeof(peer_addr);
         platform_socket_t client_fd = platform_socket_accept(
-            listener, (struct sockaddr *)&client_addr, &addr_len);
+            listener, (struct sockaddr *)&peer_addr, &addr_len);
         thread_liveness_beat(&g_rpc_tls_liveness, -1);
         if (client_fd == PLATFORM_SOCKET_INVALID) {
             if (g_running)
@@ -275,56 +356,15 @@ static void *tls_listen_thread_fn(void *arg)
             continue;
         }
 
-        /* Bound the inline handshake: SSL_accept runs on the accept
-         * loop, so a slowloris client that never finishes the handshake
-         * would stall ALL new TLS RPC connections. Blocking-socket
-         * timeouts make its internal reads/writes fail after 5 s and
-         * fall into the existing drop path below. */
-        (void)platform_socket_set_receive_timeout(client_fd, 5000);
-        (void)platform_socket_set_send_timeout(client_fd, 5000);
-
-        /* Perform TLS handshake */
-        SSL *ssl = SSL_new(g_tls_ctx);
-        if (!ssl) {
-            fprintf(stderr, "RPC TLS: SSL_new failed\n");  // obs-ok:helper-context-logged
-            platform_socket_close(client_fd);
-            continue;
-        }
-        /* Computed into a variable rather than split across the #if arms of a
-         * single `if (`: the split form opens a brace in each arm and closes
-         * it in neither, so any tool counting braces without evaluating the
-         * preprocessor loses track of the enclosing function from here on. */
-#if defined(_WIN32)
-        /* Winsock's SOCKET is handle-sized; SSL_set_fd takes an int, so
-         * refuse a descriptor that cannot round-trip rather than truncate. */
-        const bool fd_bound = client_fd <= INT_MAX &&
-                              SSL_set_fd(ssl, (int)client_fd) == 1;
-#else
-        const bool fd_bound = SSL_set_fd(ssl, client_fd) == 1;
-#endif
-        if (!fd_bound) {
-            SSL_free(ssl);
-            platform_socket_close(client_fd);
-            continue;
-        }
-        if (SSL_accept(ssl) <= 0) {
-            /* TLS handshake failure — drop silently (common with
-             * port scanners and misconfigured clients) */
-            SSL_free(ssl);
-            platform_socket_close(client_fd);
-            continue;
-        }
-
-        struct rpc_conn conn = { .fd = client_fd, .ssl = ssl,
-                                 .admitted_us = 0 };
-        if (!rpc_http_queue_admit(conn)) {
-            char errbuf[256];
-            size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
-                RPC_INTERNAL_ERROR, "RPC server busy", NULL, NULL);
-            rpc_conn_send_response(&conn, 503, "Service Unavailable",
-                                   errbuf, elen);
-            rpc_conn_close(&conn);
-        }
+        /* Bounded work only: a peer is charged by the middleware here,
+         * and the handshake itself runs on a worker. A slowloris client
+         * that never completes its handshake can cost this loop one
+         * accept plus one middleware check, and can hold a queue slot
+         * no longer than the queue's residency deadline, never the
+         * loop itself (which would stall every other TLS RPC
+         * connection). */
+        (void)rpc_tls_admit_client(client_fd, (struct sockaddr *)&peer_addr,
+                                   addr_len);
     }
     return NULL;
 }

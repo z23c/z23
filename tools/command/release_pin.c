@@ -113,6 +113,11 @@ static bool rp_add_pair(struct release_pin_set *set, const char *text,
                 "SLH-DSA-SHAKE-128s public key>`", command);
         return false;
     }
+    /* Fail closed: pinning a hybrid pair is a decision that this owner
+     * releases under SLH-DSA too, so a v1 (Ed25519-only) doc against
+     * this pin set is refused (RELEASE_PQ_REQUIRED) instead of silently
+     * bypassing the post-quantum half of the pin. */
+    set->require_pq = true;
     for (size_t i = 0; i < set->pair_count; i++)
         if (memcmp(&set->pairs[i], &pair, sizeof(pair)) == 0)
             return true;

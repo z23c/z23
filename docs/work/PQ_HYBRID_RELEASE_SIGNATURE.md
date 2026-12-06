@@ -230,9 +230,12 @@ Acceptance in `ops slot install` (`release_pin_doc_gate`):
   differing container key is `PQ_KEY_MISMATCH`. A master key pinned only
   Ed25519-only is `RELEASE_PQ_UNPINNED` (the AND property is kept); a master
   key in no pin at all stays `RELEASE_UNPINNED`.
-- v1 doc: accepted by an Ed25519-only pin exactly as before, and by the
-  Ed25519 half of a pair pin (phase 2).
-- Phase 3: `require_pq` (input bool) or a `require-pq` pin-file line refuses
+- v1 doc: accepted by an Ed25519-only pin exactly as before. Loading any
+  hybrid pair pin implies `require_pq` (fail-closed, 2026-12-06: a v1 doc
+  signed by the pair's own Ed25519 key used to pass and silently bypass the
+  pinned SLH-DSA key): a pin set holding a pair refuses every v1 doc with
+  `RELEASE_PQ_REQUIRED`, inline `zrs1` pins included.
+- `require_pq` (input bool) or a `require-pq` pin-file line also refuses
   every v1 doc with `RELEASE_PQ_REQUIRED`.
 - The reply reports `doc_version` and `pq_verified`.
 
