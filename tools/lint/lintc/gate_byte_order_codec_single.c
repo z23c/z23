@@ -308,6 +308,8 @@ int bo_detect_file(const char *path, const struct bo_regexes *r, int *hit)
     size_t got = 0;
     while (got < BO_BULK) {
         ssize_t n = read(fd, fbuf + got, BO_BULK - got);
+        if (n > 0 && got + (size_t)n == (size_t)st.st_size)
+            got += (size_t)n, n = 0;
         if (n == 0) {
             int cerr = close(fd);
             return bo_finish_fd_buf(cerr, path, fbuf, got, r, hit);

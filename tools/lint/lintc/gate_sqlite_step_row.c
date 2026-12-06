@@ -242,6 +242,32 @@ static int ssr_is_source(const char *nm)
     return n > 2 && nm[n - 2] == '.' && (nm[n - 1] == 'c' || nm[n - 1] == 'h');
 }
 
+/* Every counted shape contains the raw token SQLITE_ROW or AR_STEP_ROW
+ * (blanking only removes bytes), so a buffer with neither counts 0 and
+ * the lexer and matcher can be skipped. A false positive just runs the
+ * full path, so the result is identical. */
+static int ssr_has_lit(const char *b, size_t n, const char *lit, size_t l)
+{
+    const char *p = b;
+    const char *end = b + n;
+    while ((size_t)(end - p) >= l) {
+        const char *hit = memchr(p, (unsigned char)lit[0],
+                                 (size_t)(end - p) - (l - 1));
+        if (!hit)
+            return 0;
+        if (memcmp(hit + 1, lit + 1, l - 1) == 0)
+            return 1;
+        p = hit + 1;
+    }
+    return 0;
+}
+
+static int ssr_cand(const char *b, size_t n)
+{
+    return ssr_has_lit(b, n, "AR_STEP_ROW", 11) ||
+           ssr_has_lit(b, n, "SQLITE_ROW", 10);
+}
+
 static int ssr_count_file(const char *path, int *out)
 {
     FILE *f = fopen(path, "rb");
@@ -257,6 +283,8 @@ static int ssr_count_file(const char *path, int *out)
         return die("z23-lint: check-sqlite-step-row: read failed or file "
                    "too large: %s; check read permissions and the 8 MiB scan limit, then rerun the check\n", path);
     buf[n] = '\0';
+    if (!ssr_cand(buf, n))
+        return 0;
     ssr_blank(buf, n);
     *out = ssr_count(buf);
     return 0;
@@ -266,18 +294,27 @@ struct ssr_walk { const char *root; struct ssr_set *live; int files; };
 
 static int ssr_walk_dir(struct ssr_walk *w, const char *rel);
 
-static int ssr_walk_entry(struct ssr_walk *w, const char *rel, const char *nm)
+static int ssr_lkind(const char *full, unsigned char *dt)
+{
+    struct stat st;
+    if (lstat(full, &st) != 0)
+        return -1;
+    *dt = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
+    return 0;
+}
+
+static int ssr_walk_entry(struct ssr_walk *w, const char *rel, const char *nm,
+                          unsigned char dt)
 {
     char relp[RS_PATH], full[4096];
-    struct stat st;
     if (ovf(snprintf(relp, sizeof relp, "%s/%s", rel, nm), sizeof relp) ||
         ovf(snprintf(full, sizeof full, "%s/%s", w->root, relp), sizeof full))
         return die("z23-lint: check-sqlite-step-row: path too long: %s\n", nm);
-    if (lstat(full, &st) != 0)
+    if (dt != DT_DIR && dt != DT_REG && ssr_lkind(full, &dt) != 0)
         return die("z23-lint: check-sqlite-step-row: cannot stat %s\n", full);
-    if (S_ISDIR(st.st_mode))
+    if (dt == DT_DIR)
         return ssr_skipped_dir(relp, nm) ? 0 : ssr_walk_dir(w, relp);
-    if (!S_ISREG(st.st_mode) || !ssr_is_source(nm))
+    if (dt != DT_REG || !ssr_is_source(nm))
         return 0;
     int count = 0;
     int rc = ssr_count_file(full, &count);
@@ -299,7 +336,7 @@ static int ssr_walk_dir(struct ssr_walk *w, const char *rel)
     for (int i = 0; i < cnt; i++) {
         const char *nm = names[i]->d_name;
         if (rc == 0 && strcmp(nm, ".") != 0 && strcmp(nm, "..") != 0)
-            rc = ssr_walk_entry(w, rel, nm);
+            rc = ssr_walk_entry(w, rel, nm, names[i]->d_type);
         free(names[i]);
     }
     free(names);

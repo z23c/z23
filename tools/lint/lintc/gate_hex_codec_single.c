@@ -117,10 +117,24 @@ struct hcs_walk_ctx { char (*out)[HCS_PATH]; int max; int *n; };
 
 static int hcs_walk(const char *dir, struct hcs_walk_ctx *c);
 
-static int hcs_walk_entry(const char *dir, const char *nm, struct hcs_walk_ctx *c)
+/* Entry kind from d_type, falling back to lstat: 1 dir, 0 regular, -1 other,
+ * -2 stat failure. */
+static int hcs_kind(const char *path, unsigned char dt)
+{
+    struct stat st;
+    if (dt == DT_DIR)
+        return 1;
+    if (dt == DT_REG)
+        return 0;
+    if (lstat(path, &st) != 0)
+        return -2;
+    return S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : -1;
+}
+
+static int hcs_walk_entry(const char *dir, const char *nm, unsigned char dt,
+                          struct hcs_walk_ctx *c)
 {
     char path[4096];
-    struct stat st;
     int k;
     size_t nl;
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0)
@@ -128,11 +142,12 @@ static int hcs_walk_entry(const char *dir, const char *nm, struct hcs_walk_ctx *
     k = snprintf(path, sizeof path, "%s/%s", dir, nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    k = hcs_kind(path, dt);
+    if (k == -2)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode))
+    if (k == 1)
         return hcs_walk(path, c);
-    if (!S_ISREG(st.st_mode))
+    if (k != 0)
         return 0;
     nl = strlen(path);
     if (nl < 2 || path[nl - 2] != '.' || (path[nl - 1] != 'c' && path[nl - 1] != 'h'))
@@ -157,7 +172,7 @@ static int hcs_walk(const char *dir, struct hcs_walk_ctx *c)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     for (i = 0; i < cnt; i++) {
         if (rc == 0)
-            rc = hcs_walk_entry(dir, names[i]->d_name, c);
+            rc = hcs_walk_entry(dir, names[i]->d_name, names[i]->d_type, c);
         free(names[i]);
     }
     free(names);
@@ -579,6 +594,8 @@ static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found
     size_t got = 0;
     while (got < HCS_BULK) {
         ssize_t r = read(fd, fbuf + got, HCS_BULK - got);
+        if (r > 0 && got + (size_t)r == (size_t)st.st_size)
+            got += (size_t)r, r = 0;
         if (r == 0) {
             int cerr = close(fd) != 0;
             return hcs_finish_buf(path, fbuf, got, cerr, re, found);
