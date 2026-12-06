@@ -134,20 +134,20 @@ static bool wpr_rescan(struct wallet_rpc_context *ctx, int height)
     return wallet_flush_from_context(ctx).ok && report.coverage_ok;
 }
 
-static bool wpr_push_addresses(struct json_value *result, const char *field,
-    size_t count, size_t width, const char addresses[count][width])
+static bool wpr_push_str(struct json_value *array, const char *str)
 {
-    struct json_value array = {0};
-    json_set_array(&array);
-    bool ok = true;
-    for (size_t i = 0; ok && i < count; i++) {
-        struct json_value address = {0};
-        json_set_str(&address, addresses[i]);
-        ok = address.type == JSON_STR && json_push_back(&array, &address);
-        json_free(&address);
-    }
-    ok = ok && json_push_kv(result, field, &array);
-    json_free(&array);
+    struct json_value address = {0};
+    json_set_str(&address, str);
+    bool ok = address.type == JSON_STR && json_push_back(array, &address);
+    json_free(&address);
+    return ok;
+}
+
+static bool wpr_push_field(struct json_value *result, const char *field,
+                           struct json_value *array, bool ok)
+{
+    ok = ok && json_push_kv(result, field, array);
+    json_free(array);
     return ok;
 }
 
@@ -155,12 +155,18 @@ static bool wpr_restore_reply(struct json_value *result, const char *fingerprint
                               const struct wallet_phrase_addresses *addresses)
 {
     json_set_object(result);
-    return (json_push_kv_str(result, "fingerprint", fingerprint) &&
-        wpr_push_addresses(result, "transparent", 2 * WALLET_PHRASE_GAP,
-                            sizeof(addresses->transparent[0]), addresses->transparent) &&
-        wpr_push_addresses(result, "sapling", WALLET_PHRASE_SAPLING_BATCH,
-                            sizeof(addresses->sapling[0]), addresses->sapling)) ||
-        wpr_rpc_error(result, "Wallet seed restored but reply allocation failed");
+    bool ok = json_push_kv_str(result, "fingerprint", fingerprint);
+    struct json_value transparent = {0};
+    json_set_array(&transparent);
+    for (size_t i = 0; ok && i < 2 * WALLET_PHRASE_GAP; i++)
+        ok = wpr_push_str(&transparent, addresses->transparent[i]);
+    ok = wpr_push_field(result, "transparent", &transparent, ok);
+    struct json_value sapling = {0};
+    json_set_array(&sapling);
+    for (size_t i = 0; ok && i < WALLET_PHRASE_SAPLING_BATCH; i++)
+        ok = wpr_push_str(&sapling, addresses->sapling[i]);
+    ok = wpr_push_field(result, "sapling", &sapling, ok);
+    return ok || wpr_rpc_error(result, "Wallet seed restored but reply allocation failed");
 }
 
 static bool wpr_restore_args(const struct json_value *params, const char **phrase, int *height)
