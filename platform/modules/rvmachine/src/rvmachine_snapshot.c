@@ -514,11 +514,20 @@ static snap_status bind_machine(const struct snap_header *h, const struct rvmach
     return RVMACHINE_SNAPSHOT_OK;
 }
 
+/* The disks save refuses (snap_machine_check): a write-through backend or a
+ * data disk. No snapshot holds one, and restoring onto one would hand the
+ * saved RAM image a persistent disk it never saw. */
+static bool config_disk_retained(const struct rvmachine_config *c)
+{
+    return c->data_disk != NULL || (c->disk != NULL && c->disk->write != NULL);
+}
+
 static snap_status bind_images(const struct snap_header *h, const struct rvmachine_config *c,
                                const struct rvmachine_snapshot_params *p)
 {
     if (memcmp(h->kernel_sha, p->kernel_sha256, SNAP_DIGEST) != 0)
         return RVMACHINE_SNAPSHOT_ERR_KERNEL_HASH;
+    if (config_disk_retained(c)) return RVMACHINE_SNAPSHOT_ERR_DISK_RETAINED;
     if (h->disk_present != (c->disk != NULL)) return RVMACHINE_SNAPSHOT_ERR_DISK_BINDING;
     if (c->disk == NULL) return RVMACHINE_SNAPSHOT_OK;
     if (h->disk_size != rvmachine_disk_size(c->disk) ||
@@ -677,7 +686,8 @@ static snap_status build_machine(struct rvmachine **out, const struct rvmachine_
     if (st != RVMACHINE_OK)
         return st == RVMACHINE_ERR_NOMEM ? RVMACHINE_SNAPSHOT_ERR_NOMEM : RVMACHINE_SNAPSHOT_ERR_CONFIG;
     if ((*out)->dtb_addr != h->dtb_addr || (*out)->dtb_len != h->dtb_len) {
-        (*out)->disk = NULL;
+        (*out)->disk = NULL; /* both disks are still the caller's */
+        (*out)->data_disk = NULL;
         rvmachine_destroy(*out);
         *out = NULL;
         return RVMACHINE_SNAPSHOT_ERR_CONFIG;
@@ -787,7 +797,8 @@ static snap_status restore_buffered(struct rvmachine **out, const struct rvmachi
     if (st == RVMACHINE_SNAPSHOT_OK) {
         st = fill_machine(m, source, &h, &rd, &l);
         if (st != RVMACHINE_SNAPSHOT_OK) {
-            m->disk = NULL; /* still the caller's */
+            m->disk = NULL; /* both disks are still the caller's */
+            m->data_disk = NULL;
             rvmachine_destroy(m);
             m = NULL;
         }

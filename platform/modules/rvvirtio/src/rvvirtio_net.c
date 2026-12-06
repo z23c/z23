@@ -32,10 +32,16 @@ static void net_tx_one(struct rvvirtio_net *n)
     bool sane = total >= RVVIRTIO_NET_HDR_LEN + RVVIRTIO_NET_FRAME_MIN &&
                 total <= RVVIRTIO_NET_HDR_LEN + RVVIRTIO_NET_FRAME_MAX;
     if (sane) {
+        uint32_t head = d->chain.head;
         if (!rvvirtio_chain_read(d, 0, n->buf, (size_t)total))
             return;
         n->tx(n->tx_ctx, n->buf + RVVIRTIO_NET_HDR_LEN,
               (size_t)total - RVVIRTIO_NET_HDR_LEN);
+        /* tx may loop the frame back through rvvirtio_net_receive, which pops
+         * the receive queue into dev->chain: complete our own head. */
+        d->chain.head = head;
+        if (!rvvirtio_dev_running(d))
+            return;
     }
     (void)rvvirtio_queue_push(d, RVVIRTIO_NET_TXQ, 0);
 }
@@ -70,7 +76,8 @@ bool rvvirtio_net_receive(struct rvvirtio_net *net, const uint8_t *frame,
     }
     memset(net->buf, 0, RVVIRTIO_NET_HDR_LEN);
     net->buf[10] = 1; /* num_buffers = 1 without MRG_RXBUF (5.1.6.4) */
-    memcpy(net->buf + RVVIRTIO_NET_HDR_LEN, frame, len);
+    /* frame may be the transmit frame inside net->buf (a loopback tx). */
+    memmove(net->buf + RVVIRTIO_NET_HDR_LEN, frame, len);
     if (!rvvirtio_chain_write(d, 0, net->buf, RVVIRTIO_NET_HDR_LEN + len))
         return false;
     return rvvirtio_queue_push(d, RVVIRTIO_NET_RXQ,

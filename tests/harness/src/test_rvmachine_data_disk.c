@@ -8,11 +8,13 @@
 #include "test/test_core.h"
 
 #include "base/serialize_le.h"
+#include "crypto/sha256.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "rvmachine/rvmachine.h"
+#include "rvmachine/rvmachine_snapshot.h"
 #include "../../../tools/command/native_dev_machine_data.h"
 
 #include <stdio.h>
@@ -873,10 +875,232 @@ static int t_machine_loader_bounds(void)
 }
 /* S502 bounds cases end. */
 
+/* ---- snapshot restore never adopts a disk save would refuse ---- */
+static void sn_begin(void *ctx) { sha256_init(ctx); }
+static void sn_write(void *ctx, const uint8_t *d, size_t n) { sha256_write(ctx, d, n); }
+static void sn_finish(void *ctx, uint8_t out[32]) { sha256_finalize(ctx, out); }
+
+struct sn_file {
+    uint8_t *p;
+    size_t len, cap;
+};
+
+static bool sn_sink(void *ctx, const void *buf, size_t n)
+{
+    struct sn_file *f = ctx;
+    if (n > f->cap - f->len) return false;
+    memcpy(f->p + f->len, buf, n);
+    f->len += n;
+    return true;
+}
+
+static bool sn_source(void *ctx, uint64_t off, void *buf, size_t n)
+{
+    const struct sn_file *f = ctx;
+    if (off > f->len || n > f->len - off) return false;
+    memcpy(buf, f->p + off, n);
+    return true;
+}
+
+/* Saves a spinning machine, with an overlay disk at slot 0 when first_disk. */
+static bool sn_save(struct sn_file *f, struct sha256_ctx *sha, struct rvmachine_snapshot_params *p,
+                    bool first_disk)
+{
+    static const uint8_t spin[4] = {0x6f, 0x00, 0x00, 0x00};
+    static struct mem_disk image;
+    struct rvmachine_config c = {.ram_bytes = RAM, .console = quiet};
+    struct rvmachine_snapshot_sink sink = {f, sn_sink};
+    struct rvmachine *m = NULL;
+    bool ok;
+    memset(p, 0, sizeof *p);
+    p->hash = (struct rvmachine_snapshot_hash){sha, sn_begin, sn_write, sn_finish};
+    p->entropy = RVMACHINE_SNAPSHOT_ENTROPY_NONE;
+    memset(p->kernel_sha256, 0x5a, sizeof p->kernel_sha256);
+    if (first_disk && rvmachine_disk_open(&c.disk, MIB, mem_read, &image) != RVMACHINE_OK)
+        return false;
+    if (rvmachine_create(&m, &c) != RVMACHINE_OK) {
+        rvmachine_disk_close(c.disk);
+        return false;
+    }
+    ok = rvmachine_load_kernel(m, spin, sizeof spin) == RVMACHINE_OK &&
+         rvmachine_snapshot_save(m, p, &sink, NULL) == RVMACHINE_SNAPSHOT_OK;
+    rvmachine_destroy(m);
+    return ok;
+}
+
+static enum rvmachine_snapshot_status sn_restore(struct sn_file *f,
+                                                 struct rvmachine_snapshot_params *p,
+                                                 const struct rvmachine_config *c,
+                                                 struct rvmachine **out)
+{
+    struct rvmachine_snapshot_source src = {f, f->len, sn_source};
+    return rvmachine_snapshot_restore(out, c, p, RVMACHINE_SNAPSHOT_REPLAY, &src, NULL);
+}
+
+static uint8_t sn_bytes[256u * 1024u];
+
+static int t_snapshot_data_disk(void)
+{
+    int failures = 0;
+    static struct mem_disk data;
+    struct sn_file f = {sn_bytes, 0, sizeof sn_bytes};
+    struct sha256_ctx sha;
+    struct rvmachine_snapshot_params p;
+    struct rvmachine_config c = {.ram_bytes = RAM, .console = quiet};
+    struct rvmachine *m = NULL;
+    TEST("rvmachine_data_disk: snapshot restore refuses a data disk and keeps it the caller's") {
+        ASSERT(sn_save(&f, &sha, &p, false));
+        ASSERT_EQ(sn_restore(&f, &p, &c, &m), RVMACHINE_SNAPSHOT_OK); /* the file is good */
+        rvmachine_destroy(m);
+        m = NULL;
+        ASSERT_EQ(rvmachine_disk_open_backend(&c.data_disk, MIB, mem_read, mem_write, mem_flush,
+                                              &data), RVMACHINE_OK);
+        ASSERT_EQ(sn_restore(&f, &p, &c, &m), RVMACHINE_SNAPSHOT_ERR_DISK_RETAINED);
+        ASSERT(m == NULL);
+        PASS();
+    } _test_next:;
+    rvmachine_destroy(m); /* a machine that adopted the data disk closes it */
+    if (m == NULL) rvmachine_disk_close(c.data_disk); /* still ours: close it once */
+    return failures;
+}
+
+static int t_snapshot_writethrough(void)
+{
+    int failures = 0;
+    static struct mem_disk first;
+    struct sn_file f = {sn_bytes, 0, sizeof sn_bytes};
+    struct sha256_ctx sha;
+    struct rvmachine_snapshot_params p;
+    struct rvmachine_config c = {.ram_bytes = RAM, .console = quiet};
+    struct rvmachine *m = NULL;
+    TEST("rvmachine_data_disk: snapshot restore refuses a write-through disk for an overlay disk") {
+        ASSERT(sn_save(&f, &sha, &p, true));
+        ASSERT_EQ(rvmachine_disk_open(&c.disk, MIB, mem_read, &first), RVMACHINE_OK);
+        ASSERT_EQ(sn_restore(&f, &p, &c, &m), RVMACHINE_SNAPSHOT_OK); /* overlay disk binds */
+        rvmachine_destroy(m); /* owns and closes c.disk */
+        m = NULL;
+        c.disk = NULL;
+        ASSERT_EQ(rvmachine_disk_open_backend(&c.disk, MIB, mem_read, mem_write, mem_flush,
+                                              &first), RVMACHINE_OK);
+        ASSERT_EQ(sn_restore(&f, &p, &c, &m), RVMACHINE_SNAPSHOT_ERR_DISK_RETAINED);
+        ASSERT(m == NULL);
+        PASS();
+    } _test_next:;
+    rvmachine_destroy(m);
+    if (m == NULL) rvmachine_disk_close(c.disk);
+    return failures;
+}
+
+/* ---- virtio-net: a host tx callback that loops the frame back ---- */
+#define NL_BASE UINT64_C(0x10000)
+#define NL_RX 0x0000u /* desc; avail +0x400, used +0x800 */
+#define NL_TX 0x1000u
+#define NL_RXBUF 0x4000u
+#define NL_TXBUF 0x6000u
+#define NL_FRAME 60u
+
+struct nl_guest {
+    uint8_t ram[0x8000];
+    struct rvvirtio_net net;
+    unsigned sent;
+};
+
+static bool nl_read(void *ctx, uint64_t gpa, void *buf, size_t n)
+{
+    struct nl_guest *g = ctx;
+    if (gpa < NL_BASE || gpa - NL_BASE > sizeof g->ram || n > sizeof g->ram - (gpa - NL_BASE))
+        return false;
+    memcpy(buf, g->ram + (gpa - NL_BASE), n);
+    return true;
+}
+
+static bool nl_write(void *ctx, uint64_t gpa, const void *buf, size_t n)
+{
+    struct nl_guest *g = ctx;
+    if (gpa < NL_BASE || gpa - NL_BASE > sizeof g->ram || n > sizeof g->ram - (gpa - NL_BASE))
+        return false;
+    memcpy(g->ram + (gpa - NL_BASE), buf, n);
+    return true;
+}
+
+static void nl_loopback(void *ctx, const uint8_t *frame, size_t len)
+{
+    struct nl_guest *g = ctx;
+    if (rvvirtio_net_receive(&g->net, frame, len)) g->sent++;
+}
+
+static void nl_desc(struct nl_guest *g, unsigned q, unsigned i, uint32_t off, uint32_t len,
+                    uint16_t flags)
+{
+    uint8_t *d = g->ram + q + 16u * i;
+    zcl_write_u64_le(d, NL_BASE + off);
+    zcl_write_u32_le(d + 8, len);
+    zcl_write_u16_le(d + 12, flags);
+    zcl_write_u16_le(d + 14, 0);
+}
+
+/* Offers head as the next (first) available entry of queue q. */
+static void nl_offer(struct nl_guest *g, unsigned q, uint16_t head)
+{
+    zcl_write_u16_le(g->ram + q + 0x400u + 4u, head);
+    zcl_write_u16_le(g->ram + q + 0x400u + 2u, 1);
+}
+
+static void nl_queue(struct rvvirtio_dev *d, uint32_t qi, uint32_t q)
+{
+    rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_SEL, qi);
+    rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_NUM, VQ_NUM);
+    rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_DESC_LOW, (uint32_t)(NL_BASE + q));
+    rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_DRIVER_LOW, (uint32_t)(NL_BASE + q + 0x400u));
+    rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_DEVICE_LOW, (uint32_t)(NL_BASE + q + 0x800u));
+    rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_READY, 1);
+}
+
+static int t_net_loopback(void)
+{
+    int failures = 0;
+    static struct nl_guest g;
+    static const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    TEST("rvvirtio_net: a tx callback that loops the frame back completes the tx head, not the rx head") {
+        struct rvvirtio_mem mem = {&g, nl_read, nl_write, NULL};
+        struct rvvirtio_dev *d = &g.net.dev;
+        const uint32_t ok_status = RVVIRTIO_STATUS_ACKNOWLEDGE | RVVIRTIO_STATUS_DRIVER |
+                                   RVVIRTIO_STATUS_FEATURES_OK;
+        memset(g.ram, 0, sizeof g.ram);
+        ASSERT(rvvirtio_net_init(&g.net, &mem, mac, nl_loopback, &g));
+        rvvirtio_mmio_write(d, RVVIRTIO_REG_STATUS, RVVIRTIO_STATUS_ACKNOWLEDGE | RVVIRTIO_STATUS_DRIVER);
+        rvvirtio_mmio_write(d, RVVIRTIO_REG_DRIVER_FEATURES_SEL, 1);
+        rvvirtio_mmio_write(d, RVVIRTIO_REG_DRIVER_FEATURES, 1);
+        rvvirtio_mmio_write(d, RVVIRTIO_REG_STATUS, ok_status);
+        nl_queue(d, RVVIRTIO_NET_RXQ, NL_RX);
+        nl_queue(d, RVVIRTIO_NET_TXQ, NL_TX);
+        rvvirtio_mmio_write(d, RVVIRTIO_REG_STATUS, ok_status | RVVIRTIO_STATUS_DRIVER_OK);
+        nl_desc(&g, NL_RX, 5, NL_RXBUF, 2048, 2); /* rx head 5, device-writable */
+        nl_offer(&g, NL_RX, 5);
+        nl_desc(&g, NL_TX, 0, NL_TXBUF, RVVIRTIO_NET_HDR_LEN + NL_FRAME, 0); /* tx head 0 */
+        for (unsigned i = 0; i < NL_FRAME; i++)
+            g.ram[NL_TXBUF + RVVIRTIO_NET_HDR_LEN + i] = (uint8_t)(0x40u + i);
+        nl_offer(&g, NL_TX, 0);
+        rvvirtio_mmio_write(d, RVVIRTIO_REG_QUEUE_NOTIFY, RVVIRTIO_NET_TXQ);
+        ASSERT_EQ(g.sent, 1u);
+        ASSERT_EQ(d->status & RVVIRTIO_STATUS_NEEDS_RESET, 0u);
+        ASSERT_EQ(zcl_read_u16_le(g.ram + NL_TX + 0x800u + 2u), 1u);
+        ASSERT_EQ(zcl_read_u32_le(g.ram + NL_TX + 0x800u + 4u), 0u); /* the tx head */
+        ASSERT_EQ(zcl_read_u32_le(g.ram + NL_TX + 0x800u + 8u), 0u);
+        ASSERT_EQ(zcl_read_u16_le(g.ram + NL_RX + 0x800u + 2u), 1u);
+        ASSERT_EQ(zcl_read_u32_le(g.ram + NL_RX + 0x800u + 4u), 5u); /* the rx head */
+        ASSERT_EQ(zcl_read_u32_le(g.ram + NL_RX + 0x800u + 8u), RVVIRTIO_NET_HDR_LEN + NL_FRAME);
+        ASSERT(memcmp(g.ram + NL_RXBUF + RVVIRTIO_NET_HDR_LEN,
+                      g.ram + NL_TXBUF + RVVIRTIO_NET_HDR_LEN, NL_FRAME) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_rvmachine_data_disk(void);
 int test_rvmachine_data_disk(void)
 {
     return t_machine_bus_bounds() + t_machine_loader_bounds() + t_names() + t_commands() + t_bad_names() + t_lock() + t_slot_absent() +
            t_routing() + t_persistence() + t_errors() + t_boot() + t_levels() + t_z23_mode() + t_files() +
-           t_status_state() + t_public_owner();
+           t_status_state() + t_public_owner() + t_snapshot_data_disk() + t_snapshot_writethrough() + t_net_loopback();
 }
