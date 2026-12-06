@@ -86,6 +86,8 @@ void load_css(void);
 
 /* explorer_controller_block.c */
 size_t serve_block(const char *param, uint8_t *r, size_t max);
+struct explorer_block_rpc_tx_row;
+size_t parse_rpc_tx_rows(const char *txarr, struct explorer_block_rpc_tx_row *rows);
 
 /* explorer_controller_tx.c */
 size_t serve_tx(const char *param, uint8_t *r, size_t max);

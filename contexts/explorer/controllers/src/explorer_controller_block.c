@@ -34,13 +34,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static size_t parse_rpc_tx_rows(const char *txarr, struct explorer_block_rpc_tx_row *rows)
+size_t parse_rpc_tx_rows(const char *txarr, struct explorer_block_rpc_tx_row *rows)
 {
     size_t nrows = 0;
     if (txarr) {
         const char *p = txarr + 6; /* skip "tx":[ */
         int idx = 0;
-        while (p && idx < 100) {
+        /* Stop at NUL: an unterminated array must not walk past the buffer. */
+        while (p && *p && idx < 100) {
             if (*p == '"') {
                 p++;
                 const char *end = strchr(p, '"');
@@ -87,6 +88,9 @@ static size_t serve_block_rpc(const char *param, uint8_t *r, size_t max)
     char hash[65] = "";
     if (zcl_is_all_digits(param)) {
         char params[64];
+        /* A truncated height would send malformed JSON to the node. */
+        if (strlen(param) > 18)
+            return explorer_view_block_not_found_rpc(r, max);
         snprintf(params, sizeof(params), "[%s]", param);
         if (rpc_call("getblockhash", params, buf, sizeof(buf)) <= 0)
             return explorer_view_block_not_found_rpc(r, max);

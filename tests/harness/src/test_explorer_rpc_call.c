@@ -9,6 +9,7 @@
 #include "jobs/reducer_frontier.h"
 #include "validation/main_state.h"
 #include "../../../contexts/explorer/controllers/src/explorer_controller_internal.h"
+#include "views/explorer_block_view.h"
 #include "views/explorer_tx_view.h"
 #include "views/format_helpers.h"
 #include "zutf8/zutf8.h"
@@ -241,6 +242,20 @@ static int ex_css_response_bounds(void)
     return failures;
 }
 
+/* An unterminated "tx":[ array must stop at the NUL; the bytes beyond it
+ * are a decoy that a runaway scan would parse as extra rows. */
+static int ex_rpc_tx_rows_unterminated(void)
+{
+    static const char txt[] = "\"tx\":[\"aa\",\"bb\"\0\"cc\",\"dd\"]";
+    struct explorer_block_rpc_tx_row rows[100];
+    memset(rows, 0, sizeof(rows));
+    size_t n = parse_rpc_tx_rows(txt, rows);
+    bool ok = n == 2 && strcmp(rows[0].txid, "aa") == 0 &&
+              strcmp(rows[1].txid, "bb") == 0;
+    printf("explorer: unterminated RPC tx array... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_explorer_rpc_call(void)
 {
     printf("\n=== explorer RPC call guards ===\n");
@@ -250,6 +265,7 @@ int test_explorer_rpc_call(void)
     failures += ex_rpc_utf8_checks();
     failures += ex_rpc_external_link_checks();
     failures += ex_numeric_routes();
+    failures += ex_rpc_tx_rows_unterminated();
 
     explorer_set_state(NULL, NULL, NULL, NULL, NULL);
     explorer_set_rpc("user", "pass", 1);
