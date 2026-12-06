@@ -219,6 +219,58 @@ static int hfs_row_shape(const struct hfs_set *set, size_t i, int *red)
     return 0;
 }
 
+#if !defined(_WIN32)
+static char g_hfs_exec_cmd[HFS_CMD_MAX];
+static char *g_hfs_exec_argv[512];
+
+static int hfs_exec_split(char *cmd)
+{
+    size_t n = 0;
+    char *save = NULL;
+    for (char *word = strtok_r(cmd, " \t\r\n", &save); word;
+         word = strtok_r(NULL, " \t\r\n", &save)) {
+        if (n + 1 >= sizeof g_hfs_exec_argv / sizeof g_hfs_exec_argv[0]
+            || strspn(word, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                            "abcdefghijklmnopqrstuvwxyz0123456789_./:+,=%-")
+               != strlen(word))
+            return 1;
+        g_hfs_exec_argv[n++] = word;
+    }
+    g_hfs_exec_argv[n] = NULL;
+    return n ? 0 : 1;
+}
+
+/* zcc directly execs -fsyntax-only compiles. Keep its log and observation
+ * modes intact; otherwise skip only this checkout's wrapper. */
+static void hfs_exec_unwrap(const struct hfs_set *set)
+{
+    char wrapper[4096];
+    const char *log = getenv("ZCC_LOG"), *ledger = getenv("ZCC_OBSERVE_LEDGER");
+    if ((log && log[0]) || (ledger && ledger[0] == '/')
+        || !g_hfs_exec_argv[0] || !g_hfs_exec_argv[1]
+        || ovf(snprintf(wrapper, sizeof wrapper, "%sbuild/bin/zcc", set->root),
+               sizeof wrapper)
+        || strcmp(g_hfs_exec_argv[0], wrapper) != 0)
+        return;
+    size_t n = 0;
+    while (g_hfs_exec_argv[n])
+        n++;
+    memmove(g_hfs_exec_argv, g_hfs_exec_argv + 1, n * sizeof *g_hfs_exec_argv);
+}
+
+static void hfs_exec_prepare(const struct hfs_set *set, const char *path)
+{
+    g_hfs_exec_argv[0] = NULL;
+    int n = snprintf(g_hfs_exec_cmd, sizeof g_hfs_exec_cmd,
+                     "%s %s -fPIC -fvisibility=hidden -fsyntax-only %s",
+                     g_hfs_plan.cc, g_hfs_plan.cflags, path);
+    if (!ovf(n, sizeof g_hfs_exec_cmd)
+        && hfs_exec_split(g_hfs_exec_cmd))
+        g_hfs_exec_argv[0] = NULL;
+    hfs_exec_unwrap(set);
+}
+#endif
+
 /* Renders row `i`'s unity to <work>/<i>.c and returns its compile command
  * in g_hfs_cmd, or leaves g_hfs_cmd empty when the unity does not render. */
 static int hfs_prepare(const struct hfs_set *set, size_t i)
@@ -240,6 +292,9 @@ static int hfs_prepare(const struct hfs_set *set, size_t i)
                      g_hfs_plan.cc, g_hfs_plan.cflags, qpath),
             sizeof g_hfs_cmd))
         return 2;
+#if !defined(_WIN32)
+    hfs_exec_prepare(set, path);
+#endif
     return 0;
 }
 
@@ -300,6 +355,8 @@ static pid_t hfs_spawn(int *read_fd)
             _exit(127);
         if (ends[1] > STDERR_FILENO)
             close(ends[1]);
+        if (g_hfs_exec_argv[0])
+            execvp(g_hfs_exec_argv[0], g_hfs_exec_argv);
         execl("/bin/sh", "sh", "-c", g_hfs_cmd, (char *)NULL);
         _exit(127);
     }

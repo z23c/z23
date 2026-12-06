@@ -116,13 +116,30 @@ static void nrc_strip_nl(char *line)
         line[--n] = '\0';
 }
 
-static int nrc_count_char(const char *s, char c)
+static void nrc_brace_counts(const char *s, int *opens, int *closes)
 {
-    int n = 0;
-    for (; *s; s++)
-        if (*s == c)
-            n++;
-    return n;
+    *opens = *closes = 0;
+    for (; *s; s++) {
+        *opens += *s == '{';
+        *closes += *s == '}';
+    }
+}
+
+static int nrc_loop_candidate(const char *s)
+{
+    return (strstr(s, "for") || strstr(s, "while"))
+        && strchr(s, '<') && strchr(s, '{');
+}
+
+static int nrc_assert_candidate(const char *s)
+{
+    return strstr(s, "ASSERT") || strstr(s, "EXPECT")
+        || strstr(s, "REQUIRE") || strstr(s, "CHECK");
+}
+
+static int nrc_reader_candidate(const char *s)
+{
+    return strstr(s, "time") || strstr(s, "now_");
 }
 
 /* Balance-count parens starting at buf[0] == '(' and return the length of
@@ -168,16 +185,18 @@ static int nrc_loop_track(struct nrc_acc *a, struct nrc_walk_state *st,
                           const char *path, int lineno, const char *stripped,
                           int marker)
 {
-    int opens = nrc_count_char(stripped, '{');
-    int closes = nrc_count_char(stripped, '}');
-    if (regexec(&a->p->loopopen, stripped, 0, NULL, 0) == 0) {
+    int opens, closes;
+    nrc_brace_counts(stripped, &opens, &closes);
+    if (nrc_loop_candidate(stripped)
+        && regexec(&a->p->loopopen, stripped, 0, NULL, 0) == 0) {
         if (st->loopdepth >= NRC_LOOP_MAX)
             return die("z23-lint: loop-stack overflow\n", "");
         st->loopstack[st->loopdepth++] = st->depth + opens;
     }
     int rc = 0;
-    if (regexec(&a->p->sleep, stripped, 0, NULL, 0) == 0 && st->loopdepth > 0
-        && !marker)
+    if (strstr(stripped, "sleep")
+        && regexec(&a->p->sleep, stripped, 0, NULL, 0) == 0
+        && st->loopdepth > 0 && !marker)
         rc = nrc_note(a, path, lineno,
                       "sleep toward a fixed-iteration deadline", stripped);
     st->depth += opens - closes;
@@ -197,6 +216,8 @@ static int nrc_assert_scan(struct nrc_acc *a, const char *path, int lineno,
     size_t pos = 0, len = strlen(stripped);
     int rc = 0;
     while (rc == 0 && pos < len) {
+        if (!nrc_assert_candidate(stripped + pos))
+            break;
         regmatch_t rm;
         if (regexec(&a->p->assertopen, stripped + pos, 1, &rm, 0) != 0)
             break;
@@ -209,7 +230,8 @@ static int nrc_assert_scan(struct nrc_acc *a, const char *path, int lineno,
         memcpy(joined, buf, blen);
         joined[blen] = '\0';
         if (!marker) {
-            if (regexec(&a->p->reader, joined, 0, NULL, 0) == 0
+            if (nrc_reader_candidate(joined)
+                && regexec(&a->p->reader, joined, 0, NULL, 0) == 0
                 && strchr(joined, '-') != NULL)
                 rc = nrc_note(a, path, lineno,
                               "ASSERT/CHECK reads a real clock", joined);
@@ -243,11 +265,12 @@ static int nrc_scan_stream(struct nrc_acc *a, const char *path, FILE *f)
             rc = die("z23-lint: line too long: %s\n", path);
             break;
         }
-        int marker = regexec(&a->p->marker, line, 0, NULL, 0) == 0;
+        int marker = strstr(line, "real-clock:")
+            && regexec(&a->p->marker, line, 0, NULL, 0) == 0;
         if (marker)
             a->markers++;
         rc = nrc_loop_track(a, &st, path, lineno, stripped, marker);
-        if (rc == 0)
+        if (rc == 0 && nrc_assert_candidate(stripped))
             rc = nrc_assert_scan(a, path, lineno, stripped, marker);
     }
     return fin(f, line, path, rc);
