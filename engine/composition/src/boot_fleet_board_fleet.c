@@ -491,7 +491,7 @@ static void board_service_tick(struct mesh_stream *st, int64_t now, void *ctx)
         mesh_stream_close(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
         return;
     }
-    if (mesh_stream_send(st, s->rows + s->sent, remaining))
+    if (board_delivery_send_pull(st, s->rows + s->sent, remaining, s->roster))
         s->sent += remaining;
 }
 

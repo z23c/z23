@@ -47,6 +47,7 @@
 #include "util/fleet_role_check.h"
 #include "util/thread_registry.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -713,7 +714,33 @@ static bool fb_delivery_role_check(struct json_value *result,
     return ok;
 }
 
+static bool fb_delivery_pull_fields(struct json_value *result,
+                                    const uint8_t id[32], bool pull_only)
+{
+    struct board_pull_delivery pull = board_delivery_pull(id);
+    const char *note = pull_only
+        ? "no paired push peers for this post; public posts travel by pull "
+          "(public pulls are not observed here)"
+        : "no mesh pull observed in the current in-memory history";
+    char summary[192];
+    if (pull.pulls_served) {
+        (void)snprintf(summary, sizeof summary,
+                       "pulled by %s%" PRIu64 " peer(s), last at %" PRId64
+                       " (queueing observed; bounded in-memory history)",
+                       pull.pulled_by_peers == BOARD_PULL_DELIVERY_PEER_CAP
+                           ? "at least " : "",
+                       pull.pulled_by_peers, pull.last_pulled_at);
+        note = summary;
+    }
+    return json_push_kv_bool(result, "pull_only", pull_only) &&
+           json_push_kv_int(result, "pulls_served", (int64_t)pull.pulls_served) &&
+           json_push_kv_int(result, "pulled_by_peers", (int64_t)pull.pulled_by_peers) &&
+           json_push_kv_int(result, "last_pulled_at", pull.last_pulled_at) &&
+           json_push_kv_str(result, "pull_note", note);
+}
+
 static bool fb_delivery_render(struct json_value *result, const char *id,
+                               const uint8_t post_id[32],
                                const struct db_fleet_board_post *post, bool held,
                                const struct db_fleet_board_delivery *rows, int n)
 {
@@ -738,7 +765,8 @@ static bool fb_delivery_render(struct json_value *result, const char *id,
          json_push_kv_str(result, "note",
                           fb_delivery_note(held, post->post.scope, n, dropped));
     json_free(&peers);
-    return ok;
+    return ok && fb_delivery_pull_fields(result, post_id,
+                          held && post->post.scope != FLEET_BOARD_SCOPE_FLEET);
 }
 
 void fb_op_delivery(struct node_db *ndb, const struct json_value *in,
@@ -763,7 +791,7 @@ void fb_op_delivery(struct node_db *ndb, const struct json_value *in,
                  "the post or its delivery record could not be read; try again");
         return;
     }
-    if (!fb_delivery_render(result, id, &post, found == FLEET_BOARD_LOOKUP_FOUND,
+    if (!fb_delivery_render(result, id, post_id, &post, found == FLEET_BOARD_LOOKUP_FOUND,
                             rows, n))
         fb_error(result, "BOARD_ALLOC_FAILED", "The delivery details could not be prepared. Try again; if this continues, check the node log.");
 }

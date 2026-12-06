@@ -11,6 +11,7 @@
  * a condition of delivery, and the pull carries the post either way. */
 
 #include "boot_fleet_board_frame_internal.h"
+#include "boot_fleet_board_authority_internal.h"
 #include "boot_fleet_board_push_internal.h"
 #include "config/boot_fleet_board.h"
 
@@ -70,6 +71,15 @@ static size_t g_ring_len;
 static _Atomic size_t g_ring_count;
 static _Atomic uint64_t g_ring_dropped;
 
+/* Volatile observations. Each post counts up to 32 distinct peer keys.
+ * New posts replace entries in ring order. */
+static struct pull_delivery_entry {
+    uint8_t id[32];
+    uint8_t peers[BOARD_PULL_DELIVERY_PEER_CAP][32];
+    struct board_pull_delivery counts;
+} g_pulls[128];
+static size_t g_pull_next;
+
 static void delivery_lock_init(void)
 {
     zcl_mutex_init(&g_delivery_lock);
@@ -79,6 +89,81 @@ static void delivery_lock(void)
 {
     (void)zcl_once_call(&g_delivery_once, delivery_lock_init);
     zcl_mutex_lock(&g_delivery_lock);
+}
+
+static struct pull_delivery_entry *delivery_pull_slot(const uint8_t id[32])
+{
+    for (size_t i = 0; i < sizeof g_pulls / sizeof g_pulls[0]; i++) {
+        struct pull_delivery_entry *entry = &g_pulls[i];
+        if (entry->counts.pulls_served && memcmp(entry->id, id, 32) == 0)
+            return entry;
+    }
+    return NULL;
+}
+
+static void delivery_pull_count_peer(struct pull_delivery_entry *entry,
+                                     const uint8_t peer[32])
+{
+    uint64_t n = entry->counts.pulled_by_peers;
+    if (n == sizeof entry->peers / sizeof entry->peers[0])
+        return;
+    for (uint64_t i = 0; i < n; i++)
+        if (memcmp(entry->peers[i], peer, 32) == 0)
+            return;
+    memcpy(entry->peers[n], peer, 32);
+    entry->counts.pulled_by_peers++;
+}
+
+static void delivery_note_pull(const uint8_t id[32], const uint8_t peer[32],
+                               int64_t at)
+{
+    if (at <= 0)
+        return;
+    delivery_lock();
+    struct pull_delivery_entry *entry = delivery_pull_slot(id);
+    if (!entry) {
+        entry = &g_pulls[g_pull_next];
+        g_pull_next = (g_pull_next + 1) % (sizeof g_pulls / sizeof g_pulls[0]);
+        entry->counts = (struct board_pull_delivery){0};
+        memcpy(entry->id, id, 32);
+    }
+    if (entry->counts.pulls_served < INT64_MAX)
+        entry->counts.pulls_served++;
+    entry->counts.last_pulled_at = at;
+    delivery_pull_count_peer(entry, peer);
+    zcl_mutex_unlock(&g_delivery_lock);
+}
+
+bool board_delivery_send_pull(struct mesh_stream *st, const uint8_t *answer,
+                              size_t len, bool roster)
+{
+    if (!mesh_stream_send(st, answer, len))
+        return false;
+    size_t offset = FLEET_BOARD_FLEET_ANSWER_HEAD;
+    if (roster)
+        offset += FLEET_BOARD_ROSTER_PROOF_BYTES;
+    int64_t at = board_now();
+    uint8_t pinned[32] = {0};
+    struct board_record record;
+    while (board_record_next(answer, len, &offset, &record)) {
+        if (record.arrival == FLEET_BOARD_ROSTER_PINNED_ARRIVAL)
+            memcpy(pinned, record.id, sizeof pinned);
+        else if (memcmp(pinned, record.id, sizeof pinned) == 0)
+            continue;
+        delivery_note_pull(record.id, st->peer_static, at);
+    }
+    return true;
+}
+
+struct board_pull_delivery board_delivery_pull(const uint8_t id[32])
+{
+    delivery_lock();
+    const struct pull_delivery_entry *entry = delivery_pull_slot(id);
+    struct board_pull_delivery counts = {0};
+    if (entry)
+        counts = entry->counts;
+    zcl_mutex_unlock(&g_delivery_lock);
+    return counts;
 }
 
 static const char *delivery_result_name(uint8_t result)
@@ -272,6 +357,8 @@ uint64_t board_delivery_dropped(void)
 void board_delivery_forget(void)
 {
     delivery_lock();
+    memset(g_pulls, 0, sizeof g_pulls);
+    g_pull_next = 0;
     g_ring_head = 0;
     g_ring_len = 0;
     atomic_store_explicit(&g_ring_count, 0, memory_order_relaxed);

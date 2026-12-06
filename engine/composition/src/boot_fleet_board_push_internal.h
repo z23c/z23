@@ -115,6 +115,16 @@ bool board_delivery_note_local(const uint8_t peer[32], const uint8_t id[32],
 size_t board_delivery_flush(struct node_db *store);
 /* Notes given up because the ring was full or a save failed. */
 uint64_t board_delivery_dropped(void);
+#define BOARD_PULL_DELIVERY_PEER_CAP 32u
+struct board_pull_delivery {
+    uint64_t pulls_served;
+    uint64_t pulled_by_peers;
+    int64_t last_pulled_at;
+};
+/* Queue a complete mesh pull answer and observe its records on success. */
+bool board_delivery_send_pull(struct mesh_stream *st, const uint8_t *answer,
+                              size_t len, bool roster);
+struct board_pull_delivery board_delivery_pull(const uint8_t id[32]);
 bool board_delivery_pending_for(const uint8_t id[32], const uint8_t peer[32]);
 /* Drop every pending note. */
 void board_delivery_forget(void);

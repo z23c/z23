@@ -3398,6 +3398,38 @@ static bool fb_delivery_check_status(struct fb_rpc_fixture *f, const char *id,
     return ok;
 }
 
+static bool fb_delivery_int_is(const struct json_value *out, const char *key,
+                               int64_t expected)
+{
+    const struct json_value *value = json_get(out, key);
+    return value && value->type == JSON_INT && json_get_int(value) == expected;
+}
+
+static bool fb_delivery_pull_matches(struct node_db *db, const uint8_t id[32],
+                                     bool pull_only, int64_t pulls,
+                                     int64_t peers, int64_t at,
+                                     const char *expected_note)
+{
+    char hex[65];
+    fleet_board_id_to_hex(id, hex);
+    struct json_value in, out;
+    json_init(&in);
+    json_init(&out);
+    json_set_object(&in);
+    bool ok = json_push_kv_str(&in, "id", hex);
+    if (ok) fb_op_delivery(db, &in, &out);
+    const struct json_value *mode = json_get(&out, "pull_only");
+    const char *note = json_get_str(json_get(&out, "pull_note"));
+    ok = ok && mode && mode->type == JSON_BOOL && json_get_bool(mode) == pull_only &&
+         fb_delivery_int_is(&out, "pulls_served", pulls) &&
+         fb_delivery_int_is(&out, "pulled_by_peers", peers) &&
+         fb_delivery_int_is(&out, "last_pulled_at", at) &&
+         note && strstr(note, expected_note);
+    json_free(&in);
+    json_free(&out);
+    return ok;
+}
+
 static bool fb_delivery_fixture_deny(const uint8_t key[32], const char *leaf,
                                       const char *kind, char *why,
                                       size_t why_cap, void *ctx)
@@ -10288,6 +10320,27 @@ static int test_fleet_board_reclaim_expired(void)
  * loopback wire; only the socket, DHT delegation lookup and clock are stood
  * in for. The asker accepted the link; the answerer dialled it. */
 
+static bool fbw_repeat_delivery_pull(struct fbw *w,
+                                     const struct fleet_board_post *post)
+{
+    uint8_t pull[FLEET_BOARD_FLEET_PULL_BYTES] = {
+        FLEET_BOARD_FLEET_MSG_PULL, FLEET_BOARD_FLEET_VERSION
+    };
+    uint8_t frame[MESH_LOOP_WIRE_MAX];
+    size_t len = mesh_stream_test_open_frame(
+        3, 4096, FLEET_BOARD_FLEET_SERVICE_NAME, pull, sizeof pull,
+        frame, sizeof frame);
+    boot_fleet_board_fleet_test_bind_authority(&w->f.term_peer.delegation,
+                                               w->f.genesis, FBW_NOW + 1);
+    if (!fbw_deliver(w, frame, len))
+        return false;
+    boot_fleet_board_fleet_test_serve();
+    boot_fleet_board_fleet_test_serve();
+    mesh_loop_discard(w->answerer, w->answer_q, w->f.term_peer.ini);
+    return fb_delivery_pull_matches(&w->a, post->id, false, 2, 1,
+                                     FBW_NOW + 1, "pulled by 1 peer(s)");
+}
+
 /* Each authority change gets a fresh independently paired Noise fixture. */
 static int test_fleet_board_delayed_authority(unsigned change)
 {
@@ -10329,6 +10382,8 @@ static int test_fleet_board_delayed_authority(unsigned change)
         ASSERT_EQ(mesh_loop_take(w.answerer, w.answer_q, w.f.term_peer.ini,
                                  answer, sizeof(answer), &more), (size_t)0);
         ASSERT(!more); /* The actual credit window held the cached page. */
+        ASSERT(fb_delivery_pull_matches(&w.a, post.id, false, 0, 0, 0,
+                                        "no mesh pull observed"));
         if (change == 1)
             ASSERT(db_mesh_pairing_revoke(&w.f.ndb,
                                           w.f.term_peer.pairing.pairing_id,
@@ -10352,14 +10407,20 @@ static int test_fleet_board_delayed_authority(unsigned change)
                       MESH_STREAM_REFUSED_PEER_UNPAIRED);
         } else
             ASSERT(fbw_exact_answer(answer, len, &post));
+        ASSERT(fb_delivery_pull_matches(&w.a, post.id, false, !change, !change,
+                                        change ? 0 : FBW_NOW,
+                                        change ? "no mesh pull observed"
+                                               : "pulled by 1 peer(s), last at "));
         boot_fleet_board_fleet_test_serve();
         if (change) {
             ASSERT_EQ(mesh_loop_take(w.answerer, w.answer_q,
                                      w.f.term_peer.ini, answer, sizeof(answer),
                                      &more), (size_t)0);
             ASSERT(!more);
-        } else
+        } else {
             mesh_loop_discard(w.answerer, w.answer_q, w.f.term_peer.ini);
+            ASSERT(fbw_repeat_delivery_pull(&w, &post));
+        }
         PASS();
     }
     _test_next:
@@ -12937,6 +12998,8 @@ static int test_fleet_board_fleet_carriage(void)
                         1000, 60, 1000, &expired));
         ASSERT(fbw_post(&w.a, 7, FLEET_BOARD_SCOPE_PUBLIC, "for everyone",
                         2000, 3600, 2000, &public_post));
+        ASSERT(fb_delivery_pull_matches(&w.a, public_post.id, true, 0, 0, 0,
+                                        "no paired push peers for this post"));
         for (int i = 0; i < FBW_POSTS; i++) {
             char text[48];
             (void)snprintf(text, sizeof(text), "fleet note %d", i);
