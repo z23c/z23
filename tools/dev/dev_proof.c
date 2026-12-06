@@ -7767,6 +7767,13 @@ static bool dp_generation_checkout(const struct proof_paths *paths,
                                    const char *generation, const char *local,
                                    char *why, size_t why_len)
 {
+    /* Claim a reused generation before any checkout work. Its directory
+     * mtime is the shared pool's idle stamp. A new directory starts fresh. */
+    const struct timespec taken[2] = {
+        {.tv_nsec = UTIME_OMIT},
+        {.tv_nsec = UTIME_NOW},
+    };
+    (void)utimensat(AT_FDCWD, generation, taken, AT_SYMLINK_NOFOLLOW);
     if (!dp_generation_checkout_tree(paths, generation, local, why, why_len))
         return false;
 #if defined(__linux__)
@@ -8755,20 +8762,6 @@ static bool generation_prepare(const struct proof_paths *paths,
      * exists for this generation (see generation_zcc_bootstrap). */
     stage_started_us = platform_time_monotonic_us();
     generation_zcc_bootstrap(paths, generation);
-    /* Stamp the generation as taken before the slow preparation below.
-     * The .z23p pool is shared by every checkout under this parent, so a
-     * sibling lane's reaper may look at this directory at any moment;
-     * this stamp, not a lock, is what tells it the generation is a
-     * working set rather than abandoned scratch. Reusing a generation
-     * touches only files deep inside it, so without this the directory's
-     * own mtime would keep aging as if idle. Failure is ignored: a missed
-     * stamp costs at worst one premature reap and one recheckout, and
-     * nothing in the reaping path may fail a proof. */
-    const struct timespec taken[2] = {
-        {.tv_nsec = UTIME_OMIT},
-        {.tv_nsec = UTIME_NOW},
-    };
-    (void)utimensat(AT_FDCWD, generation, taken, AT_SYMLINK_NOFOLLOW);
     if (!paths->doc_fastpath)
         dp_generation_warm(paths, parent, generation, local, warm);
     /* Last, so it can only ever run against a generation that is stamped
@@ -8780,7 +8773,7 @@ static bool generation_prepare(const struct proof_paths *paths,
     dp_generation_stage_note(paths, "generation_warm_and_reap_us",
                              stage_started_us);
     /* Only now, after the last write this function makes into the
-     * generation (the zcc bootstrap, the taken stamp, any warm seed), do
+     * generation (the zcc bootstrap and any warm seed), do
      * the docs-fresh checkers start; dp_docs_fresh_settle() joins them. */
     return dp_docs_fresh_start(docs, generation, paths->logs, paths->state,
                                DP_DOCS_FRESH_TIMEOUT_MS, why, why_len);
@@ -10755,8 +10748,8 @@ static bool dp_generation_docs_tools(const struct proof_paths *paths,
     return true;
 }
 
-/* Repair and audit copied vendor inputs before any source seal or docs
- * checker. A separate watched Make finishes before docs tools can start. */
+/* vendor-ready verifies copied stamps and skips rebuilding current inputs.
+ * Keep its independent audit before any source seal or docs checker. */
 static bool dp_generation_precheck(const struct proof_paths *paths,
                                    const char *generation, char *why, size_t why_len)
 {

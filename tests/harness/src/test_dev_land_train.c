@@ -17,17 +17,10 @@
 
 
 
-/* ── land trains (ZCL_LAND_TRAIN_WIDTH) ───────────────────────────────────
- *
- * One exact proof costs about 5,400 CPU-seconds on the shared lander, and
- * rows queued behind it each pay their own. With ZCL_LAND_TRAIN_WIDTH=N the
- * head row's prepared tip carries up to N-1 queued rows stacked onto it, so
- * one proof covers all of them; every row still lands under its own signed
- * intent and its own independent remote receipt. Off by default. */
+/* ZCL_LAND_TRAIN_WIDTH=N shares an exact proof across N stacked rows.
+ * Each row keeps its signed intent and independent remote receipt. */
 
-/* Every tip origin main takes must be a stacked or solo pair that began an
- * exact proof: the watcher records each in_flight.local it sees and checks
- * every main it observes after a beat against that set. */
+/* The watcher checks every published main against an exact proof pair. */
 struct dlx_tr_watch {
     const struct dlx_rig *rig;
     char proven[16][64];
@@ -70,9 +63,7 @@ static bool dlx_tr_watch_start(struct dlx_tr_watch *w,
     return dlx_origin_main(rig, w->main_tip);
 }
 
-/* Step until the queue is empty (at most `cap` beats): `started` counts the
- * exact proofs requested, `landed` the rows landed, `states` the beats. The
- * optional watcher sees every beat. */
+/* Drain at most cap beats, counting requested proofs and landed rows. */
 static bool dlx_tr_drain(int cap, struct dlx_tr_watch *w, int *started,
                          int *landed, char *states, size_t states_cap)
 {
@@ -742,26 +733,33 @@ _test_next:;
 static int test_dev_land_train_split_eight(void)
 {
     int failures = 0;
-    TEST("land: eight red rows split into four then two") {
+    TEST("land: one bad row in eight needs four red proofs; green siblings land") {
         struct dlx_rig rig;
-        char path[32], branch[32], tip[64];
+        struct dlx_tr_watch w;
+        char states[256], outcome[32];
+        int red = 0, green = 0, landed = 0;
         dlx_isolate("train_split_eight");
-        ASSERT(dlx_rig_make(&rig, "train_split_eight_rig"));
-        setenv("ZCL_LAND_PROOF_STUB", "fail", 1);
-        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
-        ASSERT(dlx_qp_submit(&rig, rig.tip, 1));
-        for (int i = 2; i <= 8; i++) {
-            (void)snprintf(path, sizeof(path), "row%d.txt", i);
-            (void)snprintf(branch, sizeof(branch), "split-%d", i);
-            ASSERT(dlx_qp_branch(&rig, branch, path, "row\n", NULL, NULL, tip));
-            ASSERT(dlx_qp_submit(&rig, tip, i));
-        }
+        ASSERT(dlx_tr_many_rows(&rig, "train_split_eight_rig", "fail", 8));
         setenv("ZCL_LAND_TRAIN_WIDTH", "8", 1);
         ASSERT(dlx_tr_beat("started", 7, 1));
-        ASSERT(dlx_tr_beat("rebased", 0, 1));
+        ASSERT(dlx_tr_beat("rebased", 0, 1)); red++;
         ASSERT(dlx_tr_beat("started", 3, 1));
-        ASSERT(dlx_tr_beat("rebased", 0, 1));
+        ASSERT(dlx_tr_beat("rebased", 0, 1)); red++;
         ASSERT(dlx_tr_beat("started", 1, 1));
+        ASSERT(dlx_tr_beat("rebased", 0, 1)); red++;
+        ASSERT(dlx_tr_beat("started", 0, 1));
+        ASSERT(dlx_tr_beat("failed", 0, 1)); red++;
+        ASSERT_EQ(red, 4);
+        ASSERT(dlx_tr_outcome_field(dlx_wide_seq_base + 1, "state", outcome, sizeof(outcome)));
+        ASSERT_STR_EQ(outcome, "failed");
+        ASSERT(dlx_tr_watch_start(&w, &rig));
+        setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+        ASSERT(dlx_tr_drain(32, &w, &green, &landed, states, sizeof(states)));
+        ASSERT_EQ(green, 3);
+        ASSERT_EQ(landed, 7);
+        ASSERT_EQ(w.unproven, 0);
+        ASSERT(!dlx_tr_main_has(&rig, "change.txt"));
+        ASSERT(dlx_tr_main_has(&rig, "row8.txt"));
         PASS();
     }
 _test_next:;

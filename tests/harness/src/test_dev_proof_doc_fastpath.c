@@ -11,6 +11,7 @@
 
 #if !defined(_WIN32)
 #include <errno.h>
+#include <fcntl.h>
 
 #define DDF_FIXTURE_PATH (PATH_MAX - 128)
 
@@ -475,6 +476,34 @@ static int ddf_test_entry_limit(void)
 _test_next:;
     return failures;
 }
+
+static int ddf_test_generation_checkout_lease(void)
+{
+    int failures = 0;
+    struct ddf_fixture fixture;
+    TEST("proof checkout renews an idle generation before precheck") {
+        char generation[PATH_MAX];
+        struct stat before, after;
+        const struct timespec idle[2] = {{.tv_sec = 1}, {.tv_sec = 1}};
+        ASSERT(ddf_open(&fixture, "checkout_lease", NULL, NULL, 0, NULL, NULL));
+        ASSERT(ddf_full_path(generation, sizeof(generation), fixture.root,
+                             ".z23p/0123456789abcdef0123456789abcdef"));
+        ASSERT(ddf_git(fixture.root, NULL, 0, (const char *const[]){
+            "worktree", "add", "--detach", generation, fixture.base, NULL,
+        }));
+        ASSERT(utimensat(AT_FDCWD, generation, idle, AT_SYMLINK_NOFOLLOW) == 0);
+        ASSERT(stat(generation, &before) == 0 && before.st_mtime == 1);
+        ASSERT(zcl_dev_proof_test_generation_checkout(
+            fixture.root, generation, fixture.base, fixture.reason,
+            sizeof(fixture.reason)));
+        ASSERT(stat(generation, &after) == 0);
+        ASSERT(after.st_ino == before.st_ino && after.st_mtime > before.st_mtime);
+        ASSERT(test_rm_rf_recursive(fixture.root) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
 #endif
 
 int test_dev_proof_doc_fastpath(void);
@@ -494,6 +523,7 @@ int test_dev_proof_doc_fastpath(void)
     failures += ddf_test_mode_refusals();
     failures += ddf_test_reference_refusals();
     failures += ddf_test_entry_limit();
+    failures += ddf_test_generation_checkout_lease();
     return failures;
 #endif
 }
