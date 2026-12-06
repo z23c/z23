@@ -544,24 +544,9 @@ static int fmd_guarded_define(const char *raw)
     return 0;
 }
 
-static int fmd_scan_cb(void *vp, const char *line, size_t len)
+static void fmd_scan_calls(struct fmd_scan1 *s, const char *code)
 {
-    struct fmd_scan1 *s = vp;
     const struct fmd_meas *m = s->m;
-    size_t n = len;
-    if (n > 0 && line[n - 1] == '\n')
-        n--;
-    /* The script read lines of any length; 1 MiB covers generated tables
-     * (the longest tracked line is far shorter) and still fails closed. */
-    static char raw[FMD_LINE_MAX], code[FMD_LINE_MAX];
-    if (n >= sizeof raw) {
-        s->overlong = 1;
-        return 2;
-    }
-    memcpy(raw, line, n);
-    raw[n] = '\0';
-    if (!cstrip_line(&s->st, raw, n, code, sizeof code))
-        return 2;
     for (int i = 0; i < m->nmasked; i++) {
         if (s->hit[i])
             continue;
@@ -575,10 +560,40 @@ static int fmd_scan_cb(void *vp, const char *line, size_t len)
             }
         }
     }
-    if (!s->inc_seen && !s->guarded && fmd_guarded_define(raw))
-        s->guarded = 1;
-    if (fmd_directive(raw, "include"))
-        s->inc_seen = 1;
+}
+
+static int fmd_scan_cb(void *vp, const char *line, size_t len)
+{
+    struct fmd_scan1 *s = vp;
+    size_t n = len;
+    if (n > 0 && line[n - 1] == '\n')
+        n--;
+    /* Check the full line before taking any lexical shortcut. */
+    static char raw[FMD_LINE_MAX], code[FMD_LINE_MAX];
+    if (n >= sizeof raw) {
+        s->overlong = 1;
+        return 2;
+    }
+    memcpy(raw, line, n);
+    raw[n] = '\0';
+    const char *calls = raw;
+    bool has_paren = memchr(raw, '(', n) != NULL;
+    /* Only a slash can open a block comment. Search all bytes because
+     * the stripper tracks comments even past an embedded NUL. */
+    if (s->st.in_block || memchr(raw, '/', n) ||
+        (has_paren && strpbrk(raw, "\"'"))) {
+        if (!cstrip_line(&s->st, raw, n, code, sizeof code))
+            return 2;
+        calls = code;
+    }
+    if (has_paren)
+        fmd_scan_calls(s, calls);
+    if (!s->inc_seen) {
+        if (!s->guarded && fmd_guarded_define(raw))
+            s->guarded = 1;
+        if (fmd_directive(raw, "include"))
+            s->inc_seen = 1;
+    }
     return 0;
 }
 
