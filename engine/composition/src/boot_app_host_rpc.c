@@ -3,6 +3,7 @@
 #include "config/boot_app_host.h"
 #include "config/boot_fleet_board.h"
 #include "boot_fleet_board_rpc_internal.h"
+#include "boot_rpc_json_helpers.h"
 #include "base/hex.h"
 #include "json/json.h"
 #include "models/app_host_intent.h"
@@ -12,12 +13,11 @@
 #include <stdio.h>
 #include <string.h>
 
+/* The one refusal shape shared with every resident RPC verb, kept under the
+ * fleet board's family name its callers already know. */
 void fb_error(struct json_value *result, const char *code, const char *message)
 {
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
+    boot_rpc_error(result, code, message);
 }
 /* A client built after this node offers operations the node does not have.
  * Say which op and which build, and what to do, rather than a bare refusal. */

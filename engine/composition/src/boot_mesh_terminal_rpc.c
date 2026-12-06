@@ -7,6 +7,7 @@
  * session. */
 
 #include "config/boot_mesh_terminal.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -17,19 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const struct json_value *rpc_input(const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static const char *input_str(const struct json_value *in, const char *key)
-{
-    const struct json_value *value = in ? json_get(in, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
-
 static bool input_u64(const struct json_value *in, const char *key,
                       uint64_t *out)
 {
@@ -38,23 +26,6 @@ static bool input_u64(const struct json_value *in, const char *key,
         return false;
     *out = (uint64_t)json_get_int(value);
     return true;
-}
-
-static void rpc_error(struct json_value *result, const char *code,
-                      const char *message)
-{
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
-}
-
-static bool input_hex32(const struct json_value *in, const char *key,
-                        uint8_t out[32])
-{
-    const char *hex = input_str(in, key);
-    memset(out, 0, 32);
-    return hex && strlen(hex) == 64 && zcl_hex_decode_lower(hex, out, 32);
 }
 
 /* Named refusal text for each failed open result, so the client's error
@@ -97,10 +68,10 @@ static bool rpc_mesh_terminal_open(const struct json_value *params, bool help,
                      "hex>\",\"cols\":80,\"rows\":24}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
-    const char *pairing_id = input_str(in, "pairing_id");
+    const struct json_value *in = boot_rpc_input_obj(params);
+    const char *pairing_id = boot_rpc_input_str(in, "pairing_id");
     if (!pairing_id || strlen(pairing_id) != 64) {
-        rpc_error(result, "INVALID_PAIRING_ID",
+        boot_rpc_error(result, "INVALID_PAIRING_ID",
                   "pairing_id must be 64 canonical lowercase hex chars");
         return true;
     }
@@ -108,7 +79,7 @@ static bool rpc_mesh_terminal_open(const struct json_value *params, bool help,
     (void)input_u64(in, "cols", &cols);
     (void)input_u64(in, "rows", &rows);
     if (cols > MESH_TERMINAL_MAX_COLS || rows > MESH_TERMINAL_MAX_ROWS) {
-        rpc_error(result, "INVALID_GEOMETRY",
+        boot_rpc_error(result, "INVALID_GEOMETRY",
                   "cols/rows exceed the protocol geometry ceiling");
         return true;
     }
@@ -117,7 +88,7 @@ static bool rpc_mesh_terminal_open(const struct json_value *params, bool help,
         boot_mesh_terminal_client_open(pairing_id, (uint16_t)cols,
                                        (uint16_t)rows, terminal_id);
     if (opened != MESH_TERMINAL_OPEN_OK) {
-        rpc_error(result, boot_mesh_terminal_open_result_string(opened),
+        boot_rpc_error(result, boot_mesh_terminal_open_result_string(opened),
                   mesh_terminal_open_refusal_message(opened));
         return true;
     }
@@ -195,10 +166,10 @@ static bool rpc_mesh_terminal_poll(const struct json_value *params, bool help,
                      "hex>\"}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint8_t terminal_id[32];
-    if (!input_hex32(in, "terminal_id", terminal_id)) {
-        rpc_error(result, "INVALID_TERMINAL_ID",
+    if (!boot_rpc_input_hex32(in, "terminal_id", terminal_id)) {
+        boot_rpc_error(result, "INVALID_TERMINAL_ID",
                   "terminal_id must be 64 canonical lowercase hex chars");
         return true;
     }
@@ -207,7 +178,7 @@ static bool rpc_mesh_terminal_poll(const struct json_value *params, bool help,
         boot_mesh_terminal_client_poll(terminal_id, &view);
     switch (state) {
     case MESH_TERMINAL_CLIENT_UNKNOWN:
-        rpc_error(result, "TERMINAL_UNKNOWN",
+        boot_rpc_error(result, "TERMINAL_UNKNOWN",
                   "terminal_id is unknown or from a previous run");
         return true;
     default:
@@ -225,10 +196,10 @@ static bool rpc_mesh_terminal_read(const struct json_value *params, bool help,
                      "hex>\",\"max_bytes\":8192}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint8_t terminal_id[32];
-    if (!input_hex32(in, "terminal_id", terminal_id)) {
-        rpc_error(result, "INVALID_TERMINAL_ID",
+    if (!boot_rpc_input_hex32(in, "terminal_id", terminal_id)) {
+        boot_rpc_error(result, "INVALID_TERMINAL_ID",
                   "terminal_id must be 64 canonical lowercase hex chars");
         return true;
     }
@@ -242,13 +213,13 @@ static bool rpc_mesh_terminal_read(const struct json_value *params, bool help,
     enum boot_mesh_terminal_client_state state =
         boot_mesh_terminal_client_poll(terminal_id, &view);
     if (state == MESH_TERMINAL_CLIENT_UNKNOWN) {
-        rpc_error(result, "TERMINAL_UNKNOWN",
+        boot_rpc_error(result, "TERMINAL_UNKNOWN",
                   "terminal_id is unknown or from a previous run");
         return true;
     }
     uint8_t *buffer = zcl_malloc(max_bytes, "mesh_terminal_rpc.read");
     if (!buffer) {
-        rpc_error(result, "READ_ALLOC_FAILED",
+        boot_rpc_error(result, "READ_ALLOC_FAILED",
                   "the output drain buffer could not be allocated");
         return true;
     }
@@ -263,7 +234,7 @@ static bool rpc_mesh_terminal_read(const struct json_value *params, bool help,
     }
     free(buffer);
     if (moved && !hex) {
-        rpc_error(result, "READ_ALLOC_FAILED",
+        boot_rpc_error(result, "READ_ALLOC_FAILED",
                   "the output hex buffer could not be allocated");
         return true;
     }
@@ -289,38 +260,38 @@ static bool rpc_mesh_terminal_write(const struct json_value *params,
                      "hex>\",\"input_hex\":\"<hex bytes>\"}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint8_t terminal_id[32];
-    if (!input_hex32(in, "terminal_id", terminal_id)) {
-        rpc_error(result, "INVALID_TERMINAL_ID",
+    if (!boot_rpc_input_hex32(in, "terminal_id", terminal_id)) {
+        boot_rpc_error(result, "INVALID_TERMINAL_ID",
                   "terminal_id must be 64 canonical lowercase hex chars");
         return true;
     }
-    const char *input_hex = input_str(in, "input_hex");
+    const char *input_hex = boot_rpc_input_str(in, "input_hex");
     size_t hex_len = input_hex ? strlen(input_hex) : 0;
     if (hex_len % 2u != 0 ||
         hex_len / 2u > MESH_TERMINAL_SERVICE_MAX_BYTES_IN) {
-        rpc_error(result, "INVALID_INPUT",
+        boot_rpc_error(result, "INVALID_INPUT",
                   "input_hex must be even-length hex within the session "
                   "keyboard budget");
         return true;
     }
     if (hex_len == 0) {
-        rpc_error(result, "INVALID_INPUT", "input_hex is empty");
+        boot_rpc_error(result, "INVALID_INPUT", "input_hex is empty");
         return true;
     }
     size_t len = hex_len / 2u;
     uint8_t *bytes = zcl_malloc(len, "mesh_terminal_rpc.write");
     if (!bytes || !zcl_hex_decode_lower(input_hex, bytes, len)) {
         free(bytes);
-        rpc_error(result, "INVALID_INPUT",
+        boot_rpc_error(result, "INVALID_INPUT",
                   "input_hex is not valid lowercase hex");
         return true;
     }
     bool sent = boot_mesh_terminal_client_write(terminal_id, bytes, len);
     free(bytes);
     if (!sent) {
-        rpc_error(result, "WRITE_REFUSED",
+        boot_rpc_error(result, "WRITE_REFUSED",
                   "the session is not live, the peer session is gone, or "
                   "the keyboard budget is exhausted");
         return true;
@@ -340,10 +311,10 @@ static bool rpc_mesh_terminal_resize(const struct json_value *params,
                      "hex>\",\"cols\":80,\"rows\":24}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint8_t terminal_id[32];
-    if (!input_hex32(in, "terminal_id", terminal_id)) {
-        rpc_error(result, "INVALID_TERMINAL_ID",
+    if (!boot_rpc_input_hex32(in, "terminal_id", terminal_id)) {
+        boot_rpc_error(result, "INVALID_TERMINAL_ID",
                   "terminal_id must be 64 canonical lowercase hex chars");
         return true;
     }
@@ -351,13 +322,13 @@ static bool rpc_mesh_terminal_resize(const struct json_value *params,
     if (!input_u64(in, "cols", &cols) || !input_u64(in, "rows", &rows) ||
         cols == 0 || cols > MESH_TERMINAL_MAX_COLS || rows == 0 ||
         rows > MESH_TERMINAL_MAX_ROWS) {
-        rpc_error(result, "INVALID_GEOMETRY",
+        boot_rpc_error(result, "INVALID_GEOMETRY",
                   "cols/rows must be within the protocol geometry ceiling");
         return true;
     }
     if (!boot_mesh_terminal_client_resize(terminal_id, (uint16_t)cols,
                                           (uint16_t)rows)) {
-        rpc_error(result, "RESIZE_REFUSED",
+        boot_rpc_error(result, "RESIZE_REFUSED",
                   "the session is not live or the peer session is gone");
         return true;
     }
@@ -375,15 +346,15 @@ static bool rpc_mesh_terminal_close(const struct json_value *params, bool help,
                      "hex>\"}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint8_t terminal_id[32];
-    if (!input_hex32(in, "terminal_id", terminal_id)) {
-        rpc_error(result, "INVALID_TERMINAL_ID",
+    if (!boot_rpc_input_hex32(in, "terminal_id", terminal_id)) {
+        boot_rpc_error(result, "INVALID_TERMINAL_ID",
                   "terminal_id must be 64 canonical lowercase hex chars");
         return true;
     }
     if (!boot_mesh_terminal_client_close(terminal_id)) {
-        rpc_error(result, "TERMINAL_UNKNOWN",
+        boot_rpc_error(result, "TERMINAL_UNKNOWN",
                   "terminal_id is unknown or from a previous run");
         return true;
     }

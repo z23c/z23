@@ -3,6 +3,7 @@
  * through the resident store owner, and read its swarm state. */
 
 #include "config/boot_zcode_dht.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "command/native_command.h"
 #include "command/native_package_artifact.h"
@@ -24,14 +25,6 @@
 
 /* Same ceiling the package store gives its own root path. */
 #define PACKAGE_RPC_DATADIR_MAX 4400u
-
-static const struct json_value *package_rpc_input(
-    const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
 
 /* This node's own datadir, derived from the store root the resident handle
  * was opened with ("<datadir>/zcode"). Derived rather than re-read from the
@@ -66,7 +59,7 @@ static bool package_pin_rpc(const struct json_value *params, bool help,
                             : "zcode_package_unpin {root,mode,plan_token?}");
         return true;
     }
-    const struct json_value *input = package_rpc_input(params);
+    const struct json_value *input = boot_rpc_input_obj(params);
     if (!input || json_get(input, "datadir")) {
         json_set_object(result);
         json_push_kv_bool(result, "ok", false);
@@ -133,7 +126,7 @@ static bool package_fastobj_export(const struct json_value *params,
                      "zcode_package_fastobj_export {cache_dir}");
         return true;
     }
-    const struct json_value *input = package_rpc_input(params);
+    const struct json_value *input = boot_rpc_input_obj(params);
     if (!input || json_get(input, "datadir")) {
         json_set_object(result);
         json_push_kv_bool(result, "ok", false);
@@ -190,7 +183,7 @@ static bool package_publish_commit(const struct json_value *params, bool help,
                      "{release_hex,manifest_hex|manifest_file+manifest_sha3,recipe_hex|recipe_file+recipe_sha3,dir,day?}; file paths must be canonical absolute");
         return true;
     }
-    const struct json_value *input = package_rpc_input(params);
+    const struct json_value *input = boot_rpc_input_obj(params);
     if (!input || json_get(input, "datadir") || !zcl_native_package_artifact_paths_absolute(input)) {
         json_set_object(result);
         json_push_kv_bool(result, "ok", false);
@@ -269,7 +262,7 @@ static bool package_peers(const struct json_value *params, bool help,
                           struct json_value *result)
 {
     if (help) { json_set_str(result, "zcode_package_peers {root}"); return true; }
-    const struct json_value *input = package_rpc_input(params);
+    const struct json_value *input = boot_rpc_input_obj(params);
     char datadir[PACKAGE_RPC_DATADIR_MAX];
     if (!input || json_get(input, "datadir") || !package_resident_datadir(datadir, sizeof(datadir))) {
         json_set_object(result); json_push_kv_bool(result, "ok", false);
@@ -299,7 +292,7 @@ static bool package_status(const struct json_value *params, bool help,
                      "zcode_package_status {package_root,transport_root}");
         return true;
     }
-    const struct json_value *input = package_rpc_input(params);
+    const struct json_value *input = boot_rpc_input_obj(params);
     const char *package_hex = input
         ? json_get_str(json_get(input, "package_root")) : NULL;
     const char *transport_hex = input

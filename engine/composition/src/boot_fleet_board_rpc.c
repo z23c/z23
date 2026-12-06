@@ -20,6 +20,7 @@
 #include "boot_fleet_board_wiki_scope_internal.h"
 #include "boot_fleet_board_rpc_internal.h"
 #include "boot_fleet_board_authority_internal.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "config/runtime.h"
 #include "base/hex.h"
@@ -40,9 +41,7 @@
 
 const struct json_value *fb_input(const struct json_value *params)
 {
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
+    return boot_rpc_input_obj(params);
 }
 
 static void fb_chain_failure(struct json_value *result,

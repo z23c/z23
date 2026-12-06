@@ -9,6 +9,7 @@
 #include "config/boot_zcode_dht_render.h"
 #include "config/boot_zcode_dht_replication.h"
 #include "config/boot_zcode_swarm.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
 #include "crypto/random_secret.h"
@@ -108,33 +109,22 @@ void boot_zcode_dht_public_reset(void) {
   boot_zcode_dht_replication_public_reset();
 }
 
-static const struct json_value *rpc_input(const struct json_value *params) {
-  const struct json_value *first =
-      params && json_size(params) ? json_at(params, 0) : NULL;
-  return first && first->type == JSON_OBJ ? first : NULL;
-}
-
 static int64_t input_int(const struct json_value *in, const char *key,
                          int64_t fallback) {
   const struct json_value *value = in ? json_get(in, key) : NULL;
   return value && value->type == JSON_INT ? json_get_int(value) : fallback;
 }
 
-static const char *input_str(const struct json_value *in, const char *key) {
-  const struct json_value *value = in ? json_get(in, key) : NULL;
-  return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
-
 static bool input_root(const struct json_value *in, const char *key,
                        uint8_t out[32], bool optional) {
-  const char *hex = input_str(in, key);
+  const char *hex = boot_rpc_input_str(in, key);
   memset(out, 0, 32);
   return (!hex && optional) ||
          (hex && strlen(hex) == 64 && zcl_hex_decode_lower(hex, out, 32));
 }
 
 static bool input_namespace(const struct json_value *in, char out[32]) {
-  const char *name = input_str(in, "namespace");
+  const char *name = boot_rpc_input_str(in, "namespace");
   size_t n = name ? strlen(name) : 0;
   memset(out, 0, 32);
   if (!n || n > VCS_ZCODE_DHT_RECORD_NAMESPACE_MAX)
@@ -150,22 +140,14 @@ static bool input_namespace(const struct json_value *in, char out[32]) {
 
 static enum vcs_zcode_dht_record_kind input_record_kind(
     const struct json_value *in) {
-  return boot_zcode_dht_record_kind_from_name(input_str(in, "kind"));
-}
-
-static void rpc_error(struct json_value *result, const char *code,
-                      const char *message) {
-  json_set_object(result);
-  json_push_kv_bool(result, "ok", false);
-  json_push_kv_str(result, "code", code);
-  json_push_kv_str(result, "message", message);
+  return boot_zcode_dht_record_kind_from_name(boot_rpc_input_str(in, "kind"));
 }
 
 static bool parse_capability(const struct json_value *in,
                              uint8_t lookup_token[DHT_PUBLIC_TOKEN_BYTES],
                              uint8_t owner_token[DHT_PUBLIC_TOKEN_BYTES]) {
-  const char *lookup = input_str(in, "lookup_id");
-  const char *owner = input_str(in, "owner_token");
+  const char *lookup = boot_rpc_input_str(in, "lookup_id");
+  const char *owner = boot_rpc_input_str(in, "owner_token");
   return lookup && owner && strlen(lookup) == DHT_PUBLIC_TOKEN_BYTES * 2 &&
          strlen(owner) == DHT_PUBLIC_TOKEN_BYTES * 2 &&
          zcl_hex_decode_lower(lookup, lookup_token, DHT_PUBLIC_TOKEN_BYTES) &&
@@ -184,8 +166,8 @@ static bool rpc_status(const struct json_value *params, bool help,
     json_set_str(result, "zcode_dht_status\nBounded authenticated DHT state");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
-  const char *operation = input_str(in, "operation");
+  const struct json_value *in = boot_rpc_input_obj(params);
+  const char *operation = boot_rpc_input_str(in, "operation");
   if (operation && strcmp(operation, "records") == 0)
     return rpc_records(params, false, result);
   if (operation && strcmp(operation, "publication_snapshot") == 0)
@@ -197,7 +179,7 @@ static bool rpc_status(const struct json_value *params, bool help,
   if (operation && strcmp(operation, "source_reproduction_ack") == 0)
     return rpc_source_reproduction_ack(params, false, result);
   if (operation) {
-    rpc_error(result, "INVALID_OPERATION", "unknown bounded DHT operation");
+    boot_rpc_error(result, "INVALID_OPERATION", "unknown bounded DHT operation");
     return true;
   }
   (void)boot_zcode_dht_dump_state_json(result, NULL);
@@ -211,12 +193,12 @@ static bool rpc_peers(const struct json_value *params, bool help,
     json_set_str(result, "zcode_dht_peers {\"limit\":64,\"offset\":0}");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
+  const struct json_value *in = boot_rpc_input_obj(params);
   int64_t limit = input_int(in, "limit", 64);
   int64_t offset = input_int(in, "offset", 0);
   if (limit < 1 || limit > VCS_ZCODE_DHT_SERVICE_MAX_PEERS || offset < 0 ||
       offset > VCS_ZCODE_DHT_MAX_CONTACTS) {
-    rpc_error(result, "INVALID_PAGE",
+    boot_rpc_error(result, "INVALID_PAGE",
               "limit must be 1..64 and offset must be 0..1024");
     return true;
   }
@@ -224,7 +206,7 @@ static bool rpc_peers(const struct json_value *params, bool help,
   size_t count = 0;
   if (!boot_zcode_dht_peers((uint64_t)platform_time_wall_time_t(), peers,
                             (size_t)limit, (size_t)offset, &count)) {
-    rpc_error(result, "DHT_DISABLED",
+    boot_rpc_error(result, "DHT_DISABLED",
               "the authenticated DHT service is disabled");
     return true;
   }
@@ -268,17 +250,17 @@ static bool rpc_find_begin(const struct json_value *params, bool help,
                  "zcode_dht_find_begin {\"node_id\":\"<64 lowercase hex>\"}");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
-  const char *hex = input_str(in, "node_id");
+  const struct json_value *in = boot_rpc_input_obj(params);
+  const char *hex = boot_rpc_input_str(in, "node_id");
   uint8_t target[32], tokens[DHT_PUBLIC_TOKEN_BYTES * 2];
   if (!hex || strlen(hex) != 64 || !zcl_hex_decode_lower(hex, target, 32)) {
-    rpc_error(result, "INVALID_NODE_ID",
+    boot_rpc_error(result, "INVALID_NODE_ID",
               "node_id must be 64 canonical lowercase hex chars");
     return true;
   }
   if (!zcl_random_secret_bytes(tokens, sizeof(tokens),
                                "zcode_dht_public_lookup")) {
-    rpc_error(result, "LOOKUP_ID_UNAVAILABLE",
+    boot_rpc_error(result, "LOOKUP_ID_UNAVAILABLE",
               "secure lookup capability generation failed");
     return true;
   }
@@ -300,7 +282,7 @@ static bool rpc_find_begin(const struct json_value *params, bool help,
                                                 &generation);
   if (!began) {
     zcl_mutex_unlock(&g_public_lock);
-    rpc_error(result, "LOOKUP_UNAVAILABLE",
+    boot_rpc_error(result, "LOOKUP_UNAVAILABLE",
               "DHT is disabled or its bounded lookup queue is full");
     return true;
   }
@@ -337,11 +319,11 @@ static bool rpc_find_poll(const struct json_value *params, bool help,
                  "\"owner_token\":\"<32hex>\"}");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
+  const struct json_value *in = boot_rpc_input_obj(params);
   uint8_t lookup_token[DHT_PUBLIC_TOKEN_BYTES];
   uint8_t owner_token[DHT_PUBLIC_TOKEN_BYTES];
   if (!parse_capability(in, lookup_token, owner_token)) {
-    rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
+    boot_rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
               "lookup_id and owner_token must be canonical 32-hex values");
     return true;
   }
@@ -352,7 +334,7 @@ static bool rpc_find_poll(const struct json_value *params, bool help,
       public_find_locked(lookup_token, owner_token);
   if (!entry) {
     zcl_mutex_unlock(&g_public_lock);
-    rpc_error(result, "LOOKUP_UNKNOWN",
+    boot_rpc_error(result, "LOOKUP_UNKNOWN",
               "lookup capability is unknown, expired, or not owned");
     return true;
   }
@@ -361,7 +343,7 @@ static bool rpc_find_poll(const struct json_value *params, bool help,
                             entry->service_generation, now, &entry->result)) {
     memset(entry, 0, sizeof(*entry));
     zcl_mutex_unlock(&g_public_lock);
-    rpc_error(result, "LOOKUP_INTERRUPTED",
+    boot_rpc_error(result, "LOOKUP_INTERRUPTED",
               "DHT service restarted during the lookup");
     return true;
   }
@@ -383,11 +365,11 @@ static bool rpc_find_cancel(const struct json_value *params, bool help,
                  "\"owner_token\":\"<32hex>\"}");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
+  const struct json_value *in = boot_rpc_input_obj(params);
   uint8_t lookup_token[DHT_PUBLIC_TOKEN_BYTES];
   uint8_t owner_token[DHT_PUBLIC_TOKEN_BYTES];
   if (!parse_capability(in, lookup_token, owner_token)) {
-    rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
+    boot_rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
               "Use the lookup_id and owner_token returned when the lookup began; each must contain 32 lowercase hexadecimal characters.");
     return true;
   }
@@ -398,7 +380,7 @@ static bool rpc_find_cancel(const struct json_value *params, bool help,
       public_find_locked(lookup_token, owner_token);
   if (!entry) {
     zcl_mutex_unlock(&g_public_lock);
-    rpc_error(result, "LOOKUP_UNKNOWN",
+    boot_rpc_error(result, "LOOKUP_UNKNOWN",
               "This lookup was not found, has expired, or belongs to a different owner_token. Check the values returned when it began.");
     return true;
   }
@@ -429,10 +411,10 @@ static bool rpc_records(const struct json_value *params, bool help,
     json_set_str(result, "zcode_dht_records {kind,namespace,root}");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
+  const struct json_value *in = boot_rpc_input_obj(params);
   struct vcs_zcode_dht_record_selector selector;
   if (!parse_selector(in, &selector)) {
-    rpc_error(result, "INVALID_SELECTOR",
+    boot_rpc_error(result, "INVALID_SELECTOR",
               "kind, canonical namespace and matching 64-hex root required");
     return true;
   }
@@ -441,7 +423,7 @@ static bool rpc_records(const struct json_value *params, bool help,
   if (!boot_zcode_dht_record_query((uint64_t)platform_time_wall_time_t(),
                                    &selector, records,
                                    VCS_ZCODE_DHT_RECORDS_PER_FRAME, &count)) {
-    rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
+    boot_rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
     return true;
   }
   json_set_object(result);
@@ -498,17 +480,17 @@ static bool parse_publish_spec(const struct json_value *in,
 static void publish_build_refusal(struct json_value *result,
                                   enum vcs_zcode_dht_record_error reason) {
   if (reason == VCS_ZCODE_DHT_RECORD_OK) {
-    rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
+    boot_rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
     return;
   }
   if (reason == VCS_ZCODE_DHT_RECORD_DELEGATION_WINDOW) {
-    rpc_error(result, "DELEGATION_WINDOW",
+    boot_rpc_error(result, "DELEGATION_WINDOW",
               "the loaded delegation's window does not cover the record "
               "window; delegate with a longer expiry or publish a shorter "
               "window");
     return;
   }
-  rpc_error(result, "RECORD_REFUSED",
+  boot_rpc_error(result, "RECORD_REFUSED",
             vcs_zcode_dht_record_error_string(reason));
 }
 
@@ -569,7 +551,7 @@ static bool publish_plan_step(struct vcs_zcode_dht_publish_spec *spec,
     if (!evidence_kind)
       publish_build_refusal(result, *reason);
     else
-      rpc_error(
+      boot_rpc_error(
           result,
           evidence_kind == VCS_ZCODE_DHT_RECORD_STORAGE_ACK
               ? "POSSESSION_REQUIRED" : "SOURCE_RECONSTRUCTION_REQUIRED",
@@ -590,9 +572,9 @@ static bool publish_commit_step(const struct json_value *in,
                                 enum vcs_zcode_dht_record_error *reason,
                                 struct json_value *result,
                                 enum vcs_zcode_dht_record_kind evidence_kind) {
-  const char *hex = input_str(in, "plan_token");
+  const char *hex = boot_rpc_input_str(in, "plan_token");
   if (!hex || strlen(hex) != 64 || !zcl_hex_decode_lower(hex, token, 32)) {
-    rpc_error(result, "INVALID_PLAN_TOKEN",
+    boot_rpc_error(result, "INVALID_PLAN_TOKEN",
               "commit requires the exact canonical plan_token");
     return false;
   }
@@ -612,7 +594,7 @@ static bool publish_commit_step(const struct json_value *in,
         stored == VCS_ZCODE_DHT_RECORD_STORE_INVALID)
       publish_build_refusal(result, *reason);
     else
-      rpc_error(result,
+      boot_rpc_error(result,
                 stored == VCS_ZCODE_DHT_RECORD_STORE_STALE
                     ? "STALE_PLAN" : "PUBLISH_REFUSED",
                 vcs_zcode_dht_record_store_result_string(stored));
@@ -645,12 +627,12 @@ static bool rpc_publish_impl(
     json_set_str(result, "zcode_dht_publish {mode,kind,namespace,roots,sequence?,not_before,expiry,plan_token?} — omit sequence (or 0) to derive max+1 server-side");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
-  const char *mode = input_str(in, "mode");
+  const struct json_value *in = boot_rpc_input_obj(params);
+  const char *mode = boot_rpc_input_str(in, "mode");
   struct vcs_zcode_dht_publish_spec spec;
   if (!mode || (strcmp(mode, "plan") != 0 && strcmp(mode, "commit") != 0) ||
       !parse_publish_spec(in, &spec, evidence_kind)) {
-    rpc_error(result, "INVALID_PUBLISH",
+    boot_rpc_error(result, "INVALID_PUBLISH",
               "exact mode, kind, namespace, roots and window required; "
               "sequence is optional (omitted/0 = derived server-side)");
     return true;
@@ -659,7 +641,7 @@ static bool rpc_publish_impl(
                  spec.kind == VCS_ZCODE_DHT_RECORD_SOURCE_REPRODUCTION_ACK;
   if ((!evidence_kind && special) ||
       (evidence_kind && spec.kind != evidence_kind)) {
-    rpc_error(result, "DEDICATED_PROOF_REQUIRED",
+    boot_rpc_error(result, "DEDICATED_PROOF_REQUIRED",
               "ACK evidence uses its dedicated byte-proof path");
     return true;
   }
@@ -701,13 +683,13 @@ static bool rpc_provider_route(const struct json_value *params, bool help,
                  "maximum_bytes?}");
     return true;
   }
-  const struct json_value *in = rpc_input(params);
+  const struct json_value *in = boot_rpc_input_obj(params);
   struct vcs_zcode_dht_record_selector selector;
   memset(&selector, 0, sizeof(selector));
   selector.kind = VCS_ZCODE_DHT_RECORD_PROVIDER;
   if (!input_namespace(in, selector.namespace_name) ||
       !input_root(in, "transport_root", selector.root, false)) {
-    rpc_error(result, "INVALID_SELECTOR",
+    boot_rpc_error(result, "INVALID_SELECTOR",
               "canonical namespace and transport_root required");
     return true;
   }
@@ -716,14 +698,14 @@ static bool rpc_provider_route(const struct json_value *params, bool help,
                               ? json_get_int(maximum_value) : 0;
   if ((maximum_value && maximum_value->type != JSON_INT) ||
       maximum_bytes < 0) {
-    rpc_error(result, "INVALID_SELECTOR",
+    boot_rpc_error(result, "INVALID_SELECTOR",
               "maximum_bytes must be a nonnegative integer");
     return true;
   }
   uint64_t now = (uint64_t)platform_time_wall_time_t();
   struct vcs_zcode_dht_provider_route route;
   if (!boot_zcode_dht_provider_route(now, &selector, &route)) {
-    rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
+    boot_rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
     return true;
   }
   struct vcs_swarm_engine *engine = vcs_swarm_engine_global();

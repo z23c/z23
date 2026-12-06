@@ -2,6 +2,7 @@
  * purpose: Compose iterative PROVIDER and ACK discovery into replication. */
 
 #include "config/boot_zcode_dht_replication.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
 #include "config/boot_zcode_dht.h"
@@ -191,22 +192,9 @@ void boot_zcode_dht_replication_test_set_backend(
 }
 #endif
 
-static const struct json_value *rpc_input(const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static const char *input_str(const struct json_value *in, const char *key)
-{
-    const struct json_value *value = in ? json_get(in, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
-
 static bool input_namespace(const struct json_value *in, char out[32])
 {
-    const char *name = input_str(in, "namespace");
+    const char *name = boot_rpc_input_str(in, "namespace");
     size_t length = name ? strlen(name) : 0;
     memset(out, 0, 32);
     if (!length || length > VCS_ZCODE_DHT_RECORD_NAMESPACE_MAX)
@@ -222,7 +210,7 @@ static bool input_namespace(const struct json_value *in, char out[32])
 
 static bool input_root(const struct json_value *in, uint8_t out[32])
 {
-    const char *hex = input_str(in, "transport_root");
+    const char *hex = boot_rpc_input_str(in, "transport_root");
     return hex && strlen(hex) == 64 && zcl_hex_decode_lower(hex, out, 32);
 }
 
@@ -230,22 +218,13 @@ static bool input_capability(
     const struct json_value *in, uint8_t lookup[REPLICATION_TOKEN_BYTES],
     uint8_t owner[REPLICATION_TOKEN_BYTES])
 {
-    const char *lookup_hex = input_str(in, "lookup_id");
-    const char *owner_hex = input_str(in, "owner_token");
+    const char *lookup_hex = boot_rpc_input_str(in, "lookup_id");
+    const char *owner_hex = boot_rpc_input_str(in, "owner_token");
     return lookup_hex && owner_hex &&
            strlen(lookup_hex) == 2u * REPLICATION_TOKEN_BYTES &&
            strlen(owner_hex) == 2u * REPLICATION_TOKEN_BYTES &&
            zcl_hex_decode_lower(lookup_hex, lookup, REPLICATION_TOKEN_BYTES) &&
            zcl_hex_decode_lower(owner_hex, owner, REPLICATION_TOKEN_BYTES);
-}
-
-static void rpc_error(struct json_value *result, const char *code,
-                      const char *message)
-{
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
 }
 
 static struct replication_public_entry *entry_scan_free_and_collision(
@@ -285,18 +264,18 @@ static bool rpc_begin(const struct json_value *params, bool help,
                      "zcode_dht_replication_begin {namespace,transport_root}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     char namespace_name[32];
     uint8_t root[32];
     if (!input_namespace(in, namespace_name) || !input_root(in, root)) {
-        rpc_error(result, "INVALID_SELECTOR",
+        boot_rpc_error(result, "INVALID_SELECTOR",
                   "canonical namespace and transport_root required");
         return true;
     }
     uint8_t tokens[2u * REPLICATION_TOKEN_BYTES];
     if (!zcl_random_secret_bytes(tokens, sizeof(tokens),
                                  "zcode_replication_lookup")) {
-        rpc_error(result, "LOOKUP_ID_UNAVAILABLE",
+        boot_rpc_error(result, "LOOKUP_ID_UNAVAILABLE",
                   "secure replication capability generation failed");
         return true;
     }
@@ -321,7 +300,7 @@ static bool rpc_begin(const struct json_value *params, bool help,
         if (ack_id)
             (void)child_cancel(ack_id, ack_generation);
         zcl_mutex_unlock(&g_replication_lock);
-        rpc_error(result, "LOOKUP_UNAVAILABLE",
+        boot_rpc_error(result, "LOOKUP_UNAVAILABLE",
                   "DHT is disabled or its bounded discovery queue is full");
         return true;
     }
@@ -510,8 +489,8 @@ static bool rpc_poll(const struct json_value *params, bool help,
         return true;
     }
     uint8_t lookup[REPLICATION_TOKEN_BYTES], owner[REPLICATION_TOKEN_BYTES];
-    if (!input_capability(rpc_input(params), lookup, owner)) {
-        rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
+    if (!input_capability(boot_rpc_input_obj(params), lookup, owner)) {
+        boot_rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
                   "lookup_id and owner_token must be canonical 32-hex values");
         return true;
     }
@@ -521,7 +500,7 @@ static bool rpc_poll(const struct json_value *params, bool help,
     struct replication_public_entry *entry = entry_find(lookup, owner);
     if (!entry) {
         zcl_mutex_unlock(&g_replication_lock);
-        rpc_error(result, "LOOKUP_UNKNOWN",
+        boot_rpc_error(result, "LOOKUP_UNKNOWN",
                   "replication capability is unknown, expired, or not owned");
         return true;
     }
@@ -543,7 +522,7 @@ static bool rpc_poll(const struct json_value *params, bool help,
         entry_cancel(entry);
         memset(entry, 0, sizeof(*entry));
         zcl_mutex_unlock(&g_replication_lock);
-        rpc_error(result, "LOOKUP_INTERRUPTED",
+        boot_rpc_error(result, "LOOKUP_INTERRUPTED",
                   "DHT service restarted during replication discovery");
         return true;
     }
@@ -564,8 +543,8 @@ static bool rpc_cancel(const struct json_value *params, bool help,
         return true;
     }
     uint8_t lookup[REPLICATION_TOKEN_BYTES], owner[REPLICATION_TOKEN_BYTES];
-    if (!input_capability(rpc_input(params), lookup, owner)) {
-        rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
+    if (!input_capability(boot_rpc_input_obj(params), lookup, owner)) {
+        boot_rpc_error(result, "INVALID_LOOKUP_CAPABILITY",
                   "Use the lookup_id and owner_token returned when the replication lookup began; each must contain 32 lowercase hexadecimal characters.");
         return true;
     }
@@ -575,7 +554,7 @@ static bool rpc_cancel(const struct json_value *params, bool help,
     struct replication_public_entry *entry = entry_find(lookup, owner);
     if (!entry) {
         zcl_mutex_unlock(&g_replication_lock);
-        rpc_error(result, "LOOKUP_UNKNOWN",
+        boot_rpc_error(result, "LOOKUP_UNKNOWN",
                   "This replication lookup was not found, has expired, or belongs to a different owner_token. Check the values returned when it began.");
         return true;
     }

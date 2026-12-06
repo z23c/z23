@@ -7,6 +7,7 @@
 #include "config/boot_mesh_machines.h"
 #include "config/boot_mesh_status.h"
 #include "config/db_service.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -21,36 +22,6 @@
 #include <string.h>
 
 static struct db_service *g_mesh_status_dbsvc;
-
-static const struct json_value *rpc_input(const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static const char *input_str(const struct json_value *in, const char *key)
-{
-    const struct json_value *value = in ? json_get(in, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
-
-static void rpc_error(struct json_value *result, const char *code,
-                      const char *message)
-{
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
-}
-
-static bool input_hex32(const struct json_value *in, const char *key,
-                        uint8_t out[32])
-{
-    const char *hex = input_str(in, key);
-    memset(out, 0, 32);
-    return hex && strlen(hex) == 64 && zcl_hex_decode_lower(hex, out, 32);
-}
 
 static const char *mesh_status_begin_failure_message(
     enum boot_mesh_status_begin_result result)
@@ -97,10 +68,10 @@ static bool rpc_mesh_status_request(const struct json_value *params, bool help,
                      "mesh_status_request {\"pairing_id\":\"<64 lowercase hex>\"}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
-    const char *pairing_id = input_str(in, "pairing_id");
+    const struct json_value *in = boot_rpc_input_obj(params);
+    const char *pairing_id = boot_rpc_input_str(in, "pairing_id");
     if (!pairing_id || strlen(pairing_id) != 64) {
-        rpc_error(result, "INVALID_PAIRING_ID",
+        boot_rpc_error(result, "INVALID_PAIRING_ID",
                   "pairing_id must be 64 canonical lowercase hex chars");
         return true;
     }
@@ -109,7 +80,7 @@ static bool rpc_mesh_status_request(const struct json_value *params, bool help,
         boot_mesh_status_begin(pairing_id, request_id);
     if (began != MESH_STATUS_BEGIN_OK) {
         const char *message = mesh_status_begin_failure_message(began);
-        rpc_error(result, boot_mesh_status_begin_result_string(began),
+        boot_rpc_error(result, boot_mesh_status_begin_result_string(began),
                   message);
         return true;
     }
@@ -206,17 +177,17 @@ static bool rpc_mesh_status_poll(const struct json_value *params, bool help,
                      "mesh_status_poll {\"request_id\":\"<64 lowercase hex>\"}");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint8_t request_id[32];
-    if (!input_hex32(in, "request_id", request_id)) {
-        rpc_error(result, "INVALID_REQUEST_ID",
+    if (!boot_rpc_input_hex32(in, "request_id", request_id)) {
+        boot_rpc_error(result, "INVALID_REQUEST_ID",
                   "request_id must be 64 canonical lowercase hex chars");
         return true;
     }
     struct mesh_status_receipt_v1 receipt;
     switch (boot_mesh_status_poll(request_id, &receipt)) {
     case MESH_STATUS_POLL_UNKNOWN:
-        rpc_error(result, "REQUEST_UNKNOWN",
+        boot_rpc_error(result, "REQUEST_UNKNOWN",
                   "request_id is unknown, expired, or from a previous run");
         return true;
     case MESH_STATUS_POLL_PENDING:
@@ -232,14 +203,14 @@ static bool rpc_mesh_status_poll(const struct json_value *params, bool help,
     case MESH_STATUS_POLL_OK:
     case MESH_STATUS_POLL_REFUSED:
         if (!boot_mesh_status_receipt_persist(g_mesh_status_dbsvc, &receipt)) {
-            rpc_error(result, "OBSERVATION_PERSIST_FAILED",
+            boot_rpc_error(result, "OBSERVATION_PERSIST_FAILED",
                       "the verified receipt could not be stored durably");
             return true;
         }
         receipt_view_json(result, &receipt);
         return true;
     }
-    rpc_error(result, "REQUEST_UNKNOWN", "unreachable poll state");
+    boot_rpc_error(result, "REQUEST_UNKNOWN", "unreachable poll state");
     return true;
 }
 

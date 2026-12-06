@@ -2,6 +2,7 @@
  * purpose: Local evidence gates for package and attestation POINTER publishes. */
 
 #include "config/boot_zcode_dht_publish_gate.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
 #include "base/log_macros.h"
@@ -22,16 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Same ok/code/message refusal shape as rpc_error in boot_zcode_dht_rpc.c so
- * the wire-visible refusal is byte-identical to every other RPC refusal. */
-static void gate_error(struct json_value *result, const char *code,
-                       const char *message) {
-  json_set_object(result);
-  json_push_kv_bool(result, "ok", false);
-  json_push_kv_str(result, "code", code);
-  json_push_kv_str(result, "message", message);
-}
 
 /* Bounded whole-file read for the persisted release envelope (allocates
  * *out; caller frees). False when missing, unreadable, empty, or over cap
@@ -64,7 +55,7 @@ static struct vcs_package_store *gate_fresh_package_store(
     struct json_value *result) {
   struct vcs_package_store *store = vcs_package_store_global();
   if (!store) {
-    gate_error(result, "NO_PACKAGE_STORE",
+    boot_rpc_error(result, "NO_PACKAGE_STORE",
                "package hosting is disabled on this node; run z23 join"
                " and install the package with zcode use before publishing its"
                " pointer");
@@ -75,7 +66,7 @@ static struct vcs_package_store *gate_fresh_package_store(
    * authoritative disk objects before publication judges the carrier. */
   if (!vcs_package_store_refresh(store)) {
     LOG_ERROR("net.zcode_dht", "Cannot publish the package listing: the local package catalog could not be refreshed. Check the package storage errors before trying again.");
-    gate_error(result, "TRANSPORT_IMPORT_REFUSED",
+    boot_rpc_error(result, "TRANSPORT_IMPORT_REFUSED",
                "The locally stored packages changed, but their full list"
                " could not be rebuilt. Check the package storage errors"
                " and resolve them before publishing this package listing.");
@@ -103,7 +94,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
   if (!index) {
     LOG_ERROR("net.zcode_dht", "publish gate: package index build failed for %s",
               zcode_dir);
-    gate_error(result, "PACKAGE_INDEX_UNAVAILABLE",
+    boot_rpc_error(result, "PACKAGE_INDEX_UNAVAILABLE",
                "the local package index could not be rebuilt from the store");
     return false;
   }
@@ -111,7 +102,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
       vcs_package_index_find_root(index, spec->semantic_root);
   if (!entry) {
     vcs_package_index_free(index);
-    gate_error(result, "UNKNOWN_PACKAGE",
+    boot_rpc_error(result, "UNKNOWN_PACKAGE",
                "no locally committed release names this package root");
     return false;
   }
@@ -130,7 +121,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
   free(wire);
   vcs_package_index_free(index);
   if (!read_ok) {
-    gate_error(result, "RELEASE_UNREADABLE",
+    boot_rpc_error(result, "RELEASE_UNREADABLE",
                "the persisted release envelope for this package root is missing"
                " or unparseable");
     return false;
@@ -142,7 +133,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
                  vcs_package_reproduce_scan(receipts_dir, spec->semantic_root,
                                             release.recipe_root, &report);
   if (!scanned || !report.reproduced) {
-    gate_error(result, "REPRODUCTION_NOT_EVIDENCED",
+    boot_rpc_error(result, "REPRODUCTION_NOT_EVIDENCED",
                "pointer publication requires reproduction evidence in the local"
                " store: at least 2 distinct byte-identical installable build"
                " receipts for this exact package and recipe root; install the"
@@ -173,7 +164,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
                    " transport build produced, not the inner package or a"
                    " derived object root",
                    vcs_package_public_shape_string(shape), verdict.rule);
-    gate_error(result, "TRANSPORT_ROOT_NOT_CARRIER", message);
+    boot_rpc_error(result, "TRANSPORT_ROOT_NOT_CARRIER", message);
     return false;
   }
   /* Shape is right; prove the binding. import is the consumer's own
@@ -198,7 +189,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
                    " local package transport log and repair the store before"
                    " publishing",
                    detail);
-    gate_error(result, "TRANSPORT_IMPORT_REFUSED", message);
+    boot_rpc_error(result, "TRANSPORT_IMPORT_REFUSED", message);
     return false;
   }
   if (memcmp(import.package_root, spec->semantic_root, 32) != 0) {
@@ -206,7 +197,7 @@ bool boot_zcode_dht_package_pointer_publish_gate(
               "publish gate: transport root %s does not reconstruct to the"
               " named package root",
               root_hex);
-    gate_error(result, "TRANSPORT_ROOT_NOT_BOUND",
+    boot_rpc_error(result, "TRANSPORT_ROOT_NOT_BOUND",
                "the transport carrier reconstructs to a different package"
                " root than this pointer names; publish the carrier built"
                " from exactly this package");
@@ -271,7 +262,7 @@ bool boot_zcode_dht_attestation_pointer_publish_gate(
     struct json_value *result) {
   struct vcs_package_store *store = vcs_package_store_global();
   if (!store) {
-    gate_error(result, "NO_PACKAGE_STORE",
+    boot_rpc_error(result, "NO_PACKAGE_STORE",
                "package hosting is disabled on this node; run z23 join"
                " and run zcode package attest offer to admit the attestation"
                " bytes before publishing its pointer");
@@ -341,7 +332,7 @@ bool boot_zcode_dht_attestation_pointer_publish_gate(
                  vcs_package_attest_transport_result_string(admitted),
                  vcs_blob_result_string(outcome.blob_error),
                  vcs_package_attest_error_string(outcome.attest_error));
-  gate_error(result, code, message);
+  boot_rpc_error(result, code, message);
   return false;
 }
 
@@ -367,7 +358,7 @@ bool boot_zcode_dht_work_pointer_publish_gate(
     struct json_value *result) {
   struct vcs_package_store *store = vcs_package_store_global();
   if (!store) {
-    gate_error(result, "NO_PACKAGE_STORE",
+    boot_rpc_error(result, "NO_PACKAGE_STORE",
                "package hosting is disabled on this node; enable -packagehost=1"
                " and hold the accepted source package before publishing its"
                " work pointer");
@@ -386,7 +377,7 @@ bool boot_zcode_dht_work_pointer_publish_gate(
               "publish gate: package %s solves a different task than the"
               " pointer names",
               root_hex);
-    gate_error(result, "TASK_ROOT_NOT_BOUND",
+    boot_rpc_error(result, "TASK_ROOT_NOT_BOUND",
                "the package at transport_root reconstructs to a proven"
                " accepted work for a DIFFERENT task than this pointer's"
                " semantic_root; publish the package built from exactly this"
@@ -401,7 +392,7 @@ bool boot_zcode_dht_work_pointer_publish_gate(
             "publish gate: package %s does not reconstruct to a proven"
             " accepted work",
             root_hex);
-  gate_error(result, "WORK_NOT_RECONSTRUCTIBLE",
+  boot_rpc_error(result, "WORK_NOT_RECONSTRUCTIBLE",
              "the package at transport_root is not held complete, or does"
              " not reconstruct to a verified accepted-work chain; accept the"
              " work on this node (zcode work accept) and publish the"
@@ -433,7 +424,7 @@ bool boot_zcode_dht_task_pointer_publish_gate(
     struct json_value *result) {
   struct vcs_package_store *store = vcs_package_store_global();
   if (!store) {
-    gate_error(result, "NO_PACKAGE_STORE",
+    boot_rpc_error(result, "NO_PACKAGE_STORE",
                "package hosting is disabled on this node; enable -packagehost=1"
                " and export the task context (zcode task offer) before"
                " publishing its task pointer");
@@ -454,7 +445,7 @@ bool boot_zcode_dht_task_pointer_publish_gate(
     LOG_ERROR("net.zcode_dht",
               "publish gate: context %s task expires before pointer",
               root_hex);
-    gate_error(result, "TASK_POINTER_OUTLIVES_TASK",
+    boot_rpc_error(result, "TASK_POINTER_OUTLIVES_TASK",
                "pointer expiry exceeds the task's own expiry; shorten the"
                " pointer window or export a fresh live task");
     return false;
@@ -464,7 +455,7 @@ bool boot_zcode_dht_task_pointer_publish_gate(
               "publish gate: context %s posts a different task than the"
               " pointer names",
               root_hex);
-    gate_error(result, "TASK_ROOT_NOT_BOUND",
+    boot_rpc_error(result, "TASK_ROOT_NOT_BOUND",
                "the context at transport_root re-verifies to a DIFFERENT task"
                " than this pointer's semantic_root; export the context for"
                " exactly this task (zcode task offer <task_root>)");
@@ -482,6 +473,6 @@ bool boot_zcode_dht_task_pointer_publish_gate(
   LOG_ERROR("net.zcode_dht", "publish gate: context %s failed task-context"
                              " admit (%s)",
             root_hex, vcs_zcode_task_context_error_string(admitted));
-  gate_error(result, "TASK_CONTEXT_NOT_VERIFIABLE", message);
+  boot_rpc_error(result, "TASK_CONTEXT_NOT_VERIFIABLE", message);
   return false;
 }

@@ -5,25 +5,13 @@
  * them. Every refusal is the tunnel's own named token. */
 
 #include "config/mesh_tunnel.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "json/json.h"
 #include "rpc/server.h"
 #include "util/log_macros.h"
 
 #include <string.h>
-
-static const struct json_value *tun_input(const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static const char *tun_str(const struct json_value *in, const char *key)
-{
-    const struct json_value *value = in ? json_get(in, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static int64_t tun_int(const struct json_value *in, const char *key)
 {
@@ -64,7 +52,7 @@ static bool rpc_tunnel_open(const struct json_value *params, bool help,
                              "hex>\",\"remote_port\":22,\"local_port\":0}");
         return true;
     }
-    const struct json_value *in = tun_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint16_t remote = 0, local = 0;
     if (!tun_port(in, "remote_port", true, &remote) ||
         !tun_port(in, "local_port", false, &local)) {
@@ -74,7 +62,7 @@ static bool rpc_tunnel_open(const struct json_value *params, bool help,
     uint64_t tunnel_id = 0;
     uint16_t bound = 0;
     enum mesh_tunnel_refusal r = mesh_tunnel_listen(
-        tun_str(in, "peer"), remote, local, &tunnel_id, &bound);
+        boot_rpc_input_str(in, "peer"), remote, local, &tunnel_id, &bound);
     if (r != MESH_TUNNEL_OK) {
         tun_refuse(result, r);
         return true;
@@ -95,7 +83,7 @@ static bool rpc_tunnel_close(const struct json_value *params, bool help,
         json_set_str(result, "mesh_tunnel_close {\"tunnel_id\":<id>}");
         return true;
     }
-    int64_t id = tun_int(tun_input(params), "tunnel_id");
+    int64_t id = tun_int(boot_rpc_input_obj(params), "tunnel_id");
     if (id <= 0) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
@@ -190,21 +178,22 @@ static bool rpc_tunnel_allow(const struct json_value *params, bool help,
                              "hex>\",\"port\":22,\"why\":\"ssh\"}");
         return true;
     }
-    const struct json_value *in = tun_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint16_t port = 0;
     if (!tun_port(in, "port", true, &port)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
     }
     enum mesh_tunnel_refusal r =
-        mesh_tunnel_allow(tun_str(in, "peer"), port, tun_str(in, "why"));
+        mesh_tunnel_allow(boot_rpc_input_str(in, "peer"), port,
+                          boot_rpc_input_str(in, "why"));
     if (r != MESH_TUNNEL_OK) {
         tun_refuse(result, r);
         return true;
     }
     json_set_object(result);
     json_push_kv_bool(result, "ok", true);
-    json_push_kv_str(result, "peer", tun_str(in, "peer"));
+    json_push_kv_str(result, "peer", boot_rpc_input_str(in, "peer"));
     json_push_kv_int(result, "port", (int64_t)port);
     return true;
 }
@@ -217,7 +206,7 @@ static bool rpc_tunnel_deny(const struct json_value *params, bool help,
                              "hex>\",\"port\":22}");
         return true;
     }
-    const struct json_value *in = tun_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     uint16_t port = 0;
     if (!tun_port(in, "port", true, &port)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
@@ -225,13 +214,13 @@ static bool rpc_tunnel_deny(const struct json_value *params, bool help,
     }
     /* Nothing to take back is not a removal: the caller learns that this
      * node was already admitting nothing for that peer and that port. */
-    if (!mesh_tunnel_deny(tun_str(in, "peer"), port)) {
+    if (!mesh_tunnel_deny(boot_rpc_input_str(in, "peer"), port)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_TARGET_NOT_ALLOWED);
         return true;
     }
     json_set_object(result);
     json_push_kv_bool(result, "ok", true);
-    json_push_kv_str(result, "peer", tun_str(in, "peer"));
+    json_push_kv_str(result, "peer", boot_rpc_input_str(in, "peer"));
     json_push_kv_int(result, "port", (int64_t)port);
     return true;
 }

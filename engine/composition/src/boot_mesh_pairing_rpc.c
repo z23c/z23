@@ -7,6 +7,7 @@
 
 #include "config/boot_mesh_pairing.h"
 #include "boot_mesh_invite_private.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "config/boot_mesh_status.h"
 #include "config/runtime.h"
@@ -18,19 +19,6 @@
 
 #include <stdio.h>
 #include <string.h>
-
-static const struct json_value *rpc_input(const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static const char *input_str(const struct json_value *in, const char *key)
-{
-    const struct json_value *value = in ? json_get(in, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
 
 static bool input_days(const struct json_value *in, int64_t *days_out,
                        bool *given_out)
@@ -61,15 +49,6 @@ static bool input_terminal(const struct json_value *in, bool *terminal_out)
         return true;
     }
     return false;
-}
-
-static void rpc_error(struct json_value *result, const char *code,
-                      const char *message)
-{
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
 }
 
 /* Redacted owner view of a durable record, identical in shape to the
@@ -167,7 +146,7 @@ static void plan_refusal(struct json_value *result,
                          enum boot_mesh_pairing_plan_result planned)
 {
     if (planned != MESH_PAIR_PLAN_AMBIGUOUS_PEER) {
-        rpc_error(result, plan_result_code(planned),
+        boot_rpc_error(result, plan_result_code(planned),
                   plan_result_message(planned));
         return;
     }
@@ -177,7 +156,7 @@ static void plan_refusal(struct json_value *result,
     snprintf(message, sizeof(message),
              "%s; distinct Noise fingerprints (first %d hex): %s",
              plan_result_message(planned), BOOT_MESH_PAIRING_SHORT_FP, shown);
-    rpc_error(result, plan_result_code(planned), message);
+    boot_rpc_error(result, plan_result_code(planned), message);
 }
 
 /* `fleet roles grant --fp=` wants the fingerprint the role checker itself
@@ -210,8 +189,8 @@ static bool rpc_mesh_pairing_plan(const struct json_value *params, bool help,
                      "one session peer is connected");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
-    const char *selector = input_str(in, "peer");
+    const struct json_value *in = boot_rpc_input_obj(params);
+    const char *selector = boot_rpc_input_str(in, "peer");
     struct boot_mesh_pairing_plan plan;
     enum boot_mesh_pairing_plan_result planned =
         boot_mesh_pairing_plan(selector, &plan);
@@ -264,11 +243,11 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
                      "(default status-read only, never widened after commit)");
         return true;
     }
-    const struct json_value *in = rpc_input(params);
-    const char *selector = input_str(in, "peer");
-    const char *fingerprint_hex = input_str(in, "fingerprint");
+    const struct json_value *in = boot_rpc_input_obj(params);
+    const char *selector = boot_rpc_input_str(in, "peer");
+    const char *fingerprint_hex = boot_rpc_input_str(in, "fingerprint");
     if (!fingerprint_hex) {
-        rpc_error(result, "MISSING_FINGERPRINT",
+        boot_rpc_error(result, "MISSING_FINGERPRINT",
                   "fingerprint is mandatory: compare the peer's Noise "
                   "fingerprint out of band (ops mesh identity on the other "
                   "machine) and pass it here; nothing was written");
@@ -276,24 +255,24 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
     }
     uint8_t fingerprint[32];
     if (!boot_mesh_pairing_decode_fingerprint(fingerprint_hex, fingerprint)) {
-        rpc_error(result, "INVALID_FINGERPRINT",
+        boot_rpc_error(result, "INVALID_FINGERPRINT",
                   "fingerprint must be 64 canonical lowercase hex chars");
         return true;
     }
     int64_t days = 0;
     bool days_given = false;
     if (!input_days(in, &days, &days_given)) {
-        rpc_error(result, "INVALID_DAYS", "days must be an integer");
+        boot_rpc_error(result, "INVALID_DAYS", "days must be an integer");
         return true;
     }
     if (days_given && !boot_mesh_pairing_days_valid(days)) {
-        rpc_error(result, "DAYS_OUT_OF_RANGE",
+        boot_rpc_error(result, "DAYS_OUT_OF_RANGE",
                   "days must be in [1, 30]; nothing was written");
         return true;
     }
     bool terminal = false;
     if (!input_terminal(in, &terminal)) {
-        rpc_error(result, "INVALID_TERMINAL",
+        boot_rpc_error(result, "INVALID_TERMINAL",
                   "terminal must be a boolean; nothing was written");
         return true;
     }
@@ -304,7 +283,7 @@ static bool rpc_mesh_pairing_commit(const struct json_value *params, bool help,
         &service_reason);
     if (committed != MESH_PAIR_COMMIT_OK) {
         if (committed == MESH_PAIR_COMMIT_SERVICE_REFUSED) {
-            rpc_error(result, boot_mesh_pairing_reason_code(service_reason),
+            boot_rpc_error(result, boot_mesh_pairing_reason_code(service_reason),
                       "the pairing authority refused the commit; nothing was "
                       "written (see mesh_pairing_reason for the code)");
             return true;

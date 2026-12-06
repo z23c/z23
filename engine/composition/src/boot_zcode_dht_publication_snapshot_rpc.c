@@ -2,6 +2,7 @@
  * purpose: One coherent local DHT publication projection for exact status. */
 
 #include "config/boot_zcode_dht.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
 #include "json/json.h"
@@ -9,23 +10,9 @@
 
 #include <string.h>
 
-static const struct json_value *snapshot_input(
-    const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static const char *snapshot_str(const struct json_value *in, const char *key)
-{
-    const struct json_value *value = in ? json_get(in, key) : NULL;
-    return value && value->type == JSON_STR ? json_get_str(value) : NULL;
-}
-
 static bool snapshot_namespace(const struct json_value *in, char out[32])
 {
-    const char *name = snapshot_str(in, "namespace");
+    const char *name = boot_rpc_input_str(in, "namespace");
     size_t n = name ? strlen(name) : 0;
     memset(out, 0, 32);
     if (!n || n > VCS_ZCODE_DHT_RECORD_NAMESPACE_MAX) return false;
@@ -41,7 +28,7 @@ static bool snapshot_namespace(const struct json_value *in, char out[32])
 static bool snapshot_root(
     const struct json_value *in, const char *key, uint8_t out[32])
 {
-    const char *hex = snapshot_str(in, key);
+    const char *hex = boot_rpc_input_str(in, key);
     memset(out, 0, 32);
     return hex && strlen(hex) == 64u &&
            zcl_hex_decode_lower(hex, out, 32);
@@ -92,15 +79,6 @@ static void snapshot_projection_json(
     json_free(&rows);
 }
 
-static void snapshot_error(
-    struct json_value *result, const char *code, const char *message)
-{
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
-}
-
 bool boot_zcode_dht_publication_snapshot_rpc(
     const struct json_value *params, bool help, struct json_value *result)
 {
@@ -110,7 +88,7 @@ bool boot_zcode_dht_publication_snapshot_rpc(
                      "{namespace,semantic_root,transport_root}");
         return true;
     }
-    const struct json_value *in = snapshot_input(params);
+    const struct json_value *in = boot_rpc_input_obj(params);
     struct vcs_zcode_dht_record_selector pointer = {
         .kind = VCS_ZCODE_DHT_RECORD_POINTER};
     struct vcs_zcode_dht_record_selector provider = {
@@ -119,7 +97,7 @@ bool boot_zcode_dht_publication_snapshot_rpc(
         !snapshot_namespace(in, provider.namespace_name) ||
         !snapshot_root(in, "semantic_root", pointer.root) ||
         !snapshot_root(in, "transport_root", provider.root)) {
-        snapshot_error(result, "INVALID_PUBLICATION_SNAPSHOT",
+        boot_rpc_error(result, "INVALID_PUBLICATION_SNAPSHOT",
                        "Enter a namespace of 1-31 characters using lowercase letters, digits, '.', '-' or '_', "
                        "and provide semantic_root and transport_root as 64 lowercase hexadecimal characters each.");
         return true;
@@ -134,7 +112,7 @@ bool boot_zcode_dht_publication_snapshot_rpc(
             local_node_id, &generation,
             pointers, VCS_ZCODE_DHT_RECORDS_PER_FRAME, &pointer_count,
             providers, VCS_ZCODE_DHT_RECORDS_PER_FRAME, &provider_count)) {
-        snapshot_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
+        boot_rpc_error(result, "DHT_DISABLED", "authenticated DHT is disabled");
         return true;
     }
     char node_id[65];

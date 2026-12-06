@@ -15,6 +15,7 @@
  * Fingerprints only — no raw public key crosses the surface. */
 
 #include "config/boot_mesh_machines.h"
+#include "boot_rpc_json_helpers.h"
 
 #include "config/runtime.h"
 #include "base/hex.h"
@@ -30,22 +31,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static const struct json_value *rpc_input(const struct json_value *params)
-{
-    const struct json_value *first =
-        params && json_size(params) ? json_at(params, 0) : NULL;
-    return first && first->type == JSON_OBJ ? first : NULL;
-}
-
-static void rpc_error(struct json_value *result, const char *code,
-                      const char *message)
-{
-    json_set_object(result);
-    json_push_kv_bool(result, "ok", false);
-    json_push_kv_str(result, "code", code);
-    json_push_kv_str(result, "message", message);
-}
 
 static const char *mesh_pairing_state(const struct db_mesh_pairing *pairing,
                                       int64_t now)
@@ -261,7 +246,7 @@ void boot_mesh_machines_render(struct node_db *ndb, int64_t now,
         capacity, sizeof(*views), "mesh_machines.views");
     if (!views || !ndb || now <= 0) {
         free(views);
-        rpc_error(result, "OBSERVATION_UNAVAILABLE",
+        boot_rpc_error(result, "OBSERVATION_UNAVAILABLE",
                   "the durable machine projection is unavailable");
         return;
     }
@@ -270,7 +255,7 @@ void boot_mesh_machines_render(struct node_db *ndb, int64_t now,
     if (count < 0 ||
         !db_mesh_pairing_count_states(ndb, now, &pairing_counts)) {
         free(views);
-        rpc_error(result, "OBSERVATION_UNAVAILABLE",
+        boot_rpc_error(result, "OBSERVATION_UNAVAILABLE",
                   "the durable pairing count is unavailable");
         return;
     }
@@ -341,8 +326,8 @@ static bool rpc_mesh_machines(const struct json_value *params, bool help,
                      "require matching Noise and delegation identity");
         return true;
     }
-    if (rpc_input(params)) {
-        rpc_error(result, "INVALID_ARGUMENT",
+    if (boot_rpc_input_obj(params)) {
+        boot_rpc_error(result, "INVALID_ARGUMENT",
                   "mesh_machines accepts no input");
         return true;
     }
@@ -351,14 +336,14 @@ static bool rpc_mesh_machines(const struct json_value *params, bool help,
     if (!ndb || !app_runtime_node_db_handle_open(ndb) || !dbsvc) {
         LOG_ERROR("net.mesh_machines",
                   "mesh_machines: the node database is not ready. Try listing your paired computers again shortly.");
-        rpc_error(result, "OBSERVATION_UNAVAILABLE",
+        boot_rpc_error(result, "OBSERVATION_UNAVAILABLE",
                   "Your saved computer list is not available right now. Try again shortly.");
         return true;
     }
     struct mesh_machines_report *live =
         zcl_malloc(sizeof(*live), "mesh_machines.live");
     if (!live) {
-        rpc_error(result, "UNAVAILABLE",
+        boot_rpc_error(result, "UNAVAILABLE",
                   "could not allocate the fleet report");
         return true;
     }
