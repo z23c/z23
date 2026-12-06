@@ -616,6 +616,8 @@ static int contrib_watch_fixture(void)
          "\"text\":\"LANDED RECEIPT commit=" LAND_SHA "\"}", "landed"},
         {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"result\","
          "\"text\":\"LANDED RECEIPT without commit\"}", "reviewed"},
+        {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"result\","
+         "\"text\":\"intake REFUSE(author_not_allowed)\"}", "refused"},
         {"{\"id\":\"" REPLY_ID "\",\"ref\":\"" POST_REF "\",\"kind\":\"note\","
          "\"text\":\"LANDED RECEIPT commit=" LAND_SHA "\"}", "submitted"},
     };
@@ -654,6 +656,8 @@ static char *contrib_submit_rpc(const char *method, const char *params)
         return strdup("null");
     const char *text = strstr(params, "\"text\":\"");
     if (!text || strcspn(text + 8, "\"") != 16384) return strdup("null");
+    if (!strstr(params, " sha256=d32ce53620493d63a4cfc23c0701bbdeffe7e0a590b3e63d7e850513473de3aa"
+                        " size=12288\"")) return strdup("null");
     return strdup("{\"ok\":true,\"id\":\"" REPLY_ID "\"}");
 }
 

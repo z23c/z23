@@ -902,8 +902,9 @@ static void contrib_inline(struct zcl_command_reply *reply, const struct contrib
         grant_fail(reply, "BUNDLE_ENCODING_FAILED", "Could not encode the inline bundle.", NULL);
         return;
     }
-    char receipt[128];
-    snprintf(receipt, sizeof(receipt), "Apache-2.0 grant=%s", sub->grant);
+    char receipt[FLEET_BOARD_RECEIPT_MAX + 1];
+    snprintf(receipt, sizeof(receipt), "Apache-2.0 grant=%s sha256=%s size=%zu",
+             sub->grant, sub->sha, sub->size);
     (void)contrib_post(reply, sub, "bundle", text, receipt);
 }
 
@@ -986,7 +987,7 @@ void zcl_native_handle_fleet_contrib_submit(
 }
 
 enum contrib_state {
-    CONTRIB_NOT_FOUND, CONTRIB_SUBMITTED, CONTRIB_REVIEWED, CONTRIB_LANDED
+    CONTRIB_NOT_FOUND, CONTRIB_SUBMITTED, CONTRIB_REVIEWED, CONTRIB_REFUSED, CONTRIB_LANDED
 };
 
 static bool contrib_commit_token(const char *text)
@@ -1016,14 +1017,23 @@ static bool contrib_landed_marker(const char *text)
            contrib_commit_token(text + marker);
 }
 
+static bool contrib_refused_marker(const char *text)
+{
+    if (!text) return false;
+    if (strncmp(text, "intake ", 7) == 0) text += 7;
+    return strncmp(text, "REFUSE(", 7) == 0;
+}
+
 static enum contrib_state contrib_post_state(const struct json_value *post)
 {
     const char *kind = contrib_arg(post, "kind");
     if (!kind) return CONTRIB_SUBMITTED;
     if (!strcmp(kind, "claim")) return CONTRIB_REVIEWED;
     if (strcmp(kind, "result")) return CONTRIB_SUBMITTED;
-    if (contrib_landed_marker(contrib_arg(post, "receipt")) ||
-        contrib_landed_marker(contrib_arg(post, "text"))) return CONTRIB_LANDED;
+    const char *receipt = contrib_arg(post, "receipt");
+    const char *text = contrib_arg(post, "text");
+    if (contrib_refused_marker(receipt) || contrib_refused_marker(text)) return CONTRIB_REFUSED;
+    if (contrib_landed_marker(receipt) || contrib_landed_marker(text)) return CONTRIB_LANDED;
     return CONTRIB_REVIEWED;
 }
 
@@ -1126,7 +1136,7 @@ static bool contrib_watch_scan(struct contrib_watch *watch, struct zcl_command_r
 
 static bool contrib_watch_data(struct zcl_command_reply *reply, const struct contrib_watch *watch)
 {
-    static const char *const states[] = {"not_found", "submitted", "reviewed", "landed"};
+    static const char *const states[] = {"not_found", "submitted", "reviewed", "refused", "landed"};
     struct json_value *data = &reply->data;
     return json_push_kv_str(data, "ref", watch->ref) &&
            json_push_kv_str(data, "room", watch->room) &&
