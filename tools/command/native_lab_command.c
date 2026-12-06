@@ -101,6 +101,22 @@ bool lab_in_program(const struct zcl_command_request *rq, const char **file,
     return true;
 }
 
+static bool lab_run_program(const struct zcl_command_request *rq,
+                            struct lab_req *r, struct zcl_command_reply *reply)
+{
+    if (!lab_in_bool(rq, "demo", false))
+        return lab_in_program(rq, &r->file, &r->source, reply,
+                              "usage: lab run <file.c>, --source=TEXT or --demo");
+    if (json_get(rq->input, "file") || json_get(rq->input, "source")) {
+        lab_fail(reply, "LAB_BAD_INPUT", "normalize",
+                 "use --demo on its own or provide a file or source");
+        return false;
+    }
+    r->source = "#include <stdio.h>\n"
+                "int main(void) { return puts(\"Hello, world!\") < 0; }\n";
+    return true;
+}
+
 static bool lab_req_parse(const struct zcl_command_request *rq,
                           struct lab_req *r, struct zcl_command_reply *reply)
 {
@@ -109,11 +125,8 @@ static bool lab_req_parse(const struct zcl_command_request *rq,
     r->sanitize = lab_in_bool(rq, "sanitize", true);
     r->fresh = lab_in_bool(rq, "fresh", false);
     r->compile_only = lab_in_bool(rq, "compile_only", false);
-    if (!lab_in_program(rq, &r->file, &r->source, reply,
-                        "usage: lab run <file.c>, or source as input text "
-                        "instead of file: exactly one of the two")) {
+    if (!lab_run_program(rq, r, reply))
         return false;
-    }
     if (!lab_in_uint(rq, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
                      LAB_TIMEOUT_MAX_MS, &r->timeout_ms) ||
         !lab_in_uint(rq, "mem_mb", LAB_MEM_DEFAULT_MB, LAB_MEM_MAX_MB,
@@ -135,7 +148,7 @@ static void lab_err_reply(struct zcl_command_reply *reply, enum lab_err err)
     switch (err) {
     case LAB_E_NOT_FOUND:
         lab_fail(reply, "LAB_FILE_NOT_FOUND", "load", "the source file does not exist; check the path or try "
-                 "z23 lab run tests/fixtures/lab/hello.c");
+                 "z23 lab run --demo");
         break;
     case LAB_E_TOO_LARGE:
         lab_fail(reply, "LAB_TOO_LARGE", "load", "the source exceeds 262144 bytes");

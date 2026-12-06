@@ -3788,7 +3788,7 @@ bool zcl_native_status_journey_headline(const struct json_value *d,
         return false;
     int n = snprintf(buf, cap,
                      "No node answered on 127.0.0.1:%d (datadir %s). "
-                     "Start one with: z23",
+                     "Start one with: z23 start",
                      port, datadir && datadir[0] ? datadir : "unknown");
     return n > 0 && (size_t)n < cap;
 }
@@ -4128,7 +4128,7 @@ static const char *nc_status_next_command(const char *path,
                                           bool no_node)
 {
     if (no_node)
-        return "z23";
+        return "z23 start";
     if (strcmp(path, "status") == 0)
         return json_get_str_or(data, "next_action", "z23 core status brief");
     return zcl_native_status_brief_next_command(data);

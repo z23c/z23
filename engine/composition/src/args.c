@@ -1,7 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Node-mode flag/argv parsing (split out of engine/entry/main.c, pure code motion).
- *
  * Three surfaces, all called from engine/entry/main.c's main():
  *   - print_usage()              — the -help / --help text
  *   - apply_argv_loglevel()      — the -loglevel= floor (Phase E3)
@@ -67,10 +65,10 @@ void print_usage(const char *prog)
 {
     const char *name = usage_prog_base(prog);
     printf("Start here:\n");
-    printf("  %s                    Run the node (then Ctrl-C to stop it)\n", name);
+    printf("  %s start    Run in foreground. Bare %s opens the menu.\n", name, name);
     printf("  %s status             How the node is doing, and what to do next\n", name);
     printf("  %s wiki               Read the built-in guides\n", name);
-    printf("  %s card               Starter tasks you can pick\n", name);
+    printf("  %s card     Pick a task. Try %s lab run --demo (Linux).\n", name, name);
     printf("  %s lab run <file.c>   Compile and run one C23 file in a sandbox\n", name);
     printf("  %s app list           Apps you can open, copy, build and share\n", name);
     printf("  %s fleet doctor       Check your Personal Compute Network health\n", name);
@@ -81,7 +79,7 @@ void print_usage(const char *prog)
 void print_usage_all(const char *prog)
 {
     printf("Usage:\n");
-    printf("  %s [node options]          Run full node\n", prog);
+    printf("  %s start [node options]    Run the node in the foreground\n", prog);
     printf("\nAgent/operator API commands (from agent_contracts.def):\n");
     agent_print_native_usage(stdout, prog);
     printf("  %s --agent                 Same compact status\n", prog);

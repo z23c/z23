@@ -510,19 +510,13 @@ brief is `z23 core status brief`; the large diagnostic document is explicit as
 `ZCL_BRIEF=1` remains only as a compatibility formatting option for raw
 `dumpstate` output.
 
-**No-arg entry point.** Bare `z23` (zero arguments — the real node
-service never invokes the binary this way; `platform/deploy/z23-node.service`
-always passes `-datadir=`/`-rpcport=`/etc.) prints the brief line plus one
-suggested next command, never a wall of text:
-
-```
-$ z23
-node=healthy synced=yes wallet=ready receive=yes send=no spendable_zat=0 pending_zat=0 reserved_zat=0 blocker=NO_SPENDABLE_BALANCE
-next: z23 core wallet address new
-```
-
-The suggested action comes from the current status journey; inspect the
-actual response rather than relying on a copied decision tree.
+<!-- claim: symbol-present main_bare_cli engine/entry/main.c # terminal and piped entry points -->
+**No-arg entry point.** Bare `z23` in a terminal or with `ZCL_HUMAN=1`
+prints the welcome card and exits successfully. Use `z23 start` to boot
+the node in the foreground. Bare piped `z23` keeps the output and exit
+status of `z23 status --next`, including `zcl.cli_local_instances.v1`
+when the default target has no RPC cookie. `ZCL_HUMAN=0` forces this
+machine behavior.
 
 **Unknown-command diagnostic.** An unrecognized top-level command (confirmed
 by the RPC layer, not a version-skew symptom) prints one typed error line

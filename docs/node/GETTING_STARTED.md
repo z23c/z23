@@ -39,12 +39,19 @@ commands with `devbuild --wait`.
 
 ## Run a node
 
+<!-- claim: symbol-present main_bare_cli engine/entry/main.c # welcome menu -->
+<!-- claim: symbol-present lab_run_program tools/command/native_lab_command.c # built-in C23 demo -->
+
+Run `build/bin/z23` in a terminal for the welcome menu. On Linux, try
+`build/bin/z23 lab run --demo` to run a small C23 program in the sandbox.
+
 1. Start the node:
 
    ```sh
-   build/bin/z23
+   build/bin/z23 start
    ```
 
+   <!-- claim: symbol-present main_run_start engine/entry/main.c # foreground node entrypoint -->
    The node runs in the foreground and connects to mainnet.
 
 2. In another terminal, enter the same checkout and check its status:

@@ -1594,6 +1594,17 @@ static bool cli_probe_port_alive(int port, int timeout_ms)
     return alive;
 }
 
+bool cli_default_node_running(void)
+{
+    char datadir[512];
+    int port = ZCL_CLI_RELEASE_RPC_PORT;
+    if (!zcl_cli_release_default_datadir(datadir, sizeof(datadir), getenv("HOME")) ||
+        !cli_cookie_exists(datadir))
+        return false;
+    cli_read_stored_rpcport(datadir, &port);
+    return cli_probe_port_alive(port, 200);
+}
+
 static size_t cli_port_matches(const int *ports, size_t n, int port, size_t *first)
 {
     size_t count = 0;
@@ -1696,17 +1707,7 @@ static int cli_print_local_instances_status_fallback(const char *default_datadir
     return ZCL_COMMAND_EXIT_TRANSIENT;
 }
 
-/* `-rpcport=<N>` given with no `-datadir=` and cli_autodiscover_datadir_for_port
- * came back NONE or AMBIGUOUS: refuse rather than guess (guessing is
- * exactly the footgun this replaces — see the enum's doc comment). Prints
- * an `error=PORT_NOT_FOUND` / `error=PORT_AMBIGUOUS` taxonomy line (same
- * `error=/detail=/try=` shape as the CONNECT_REFUSED/AUTH_REJECTED lines
- * further down this file) plus a `zcl.cli_rpcport_autodiscovery_refused.v1`
- * JSON document listing every sibling instance this scan found, each
- * tagged `port_match` so the operator can see exactly which datadir(s)
- * (zero, or two-or-more) claim the requested port and pass -datadir=DIR
- * explicitly. Exit ZCL_COMMAND_EXIT_INVALID — the command as given cannot
- * be resolved without more operator input, not a connectivity failure. */
+/* Refuse an absent or ambiguous port mapping with the existing JSON listing. */
 static int cli_refuse_rpcport_autodiscovery(int port,
                                             enum cli_autodiscover_outcome outcome)
 {

@@ -23,9 +23,14 @@
  * make t-fast ONLY=cli_render
  */
 
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "test/test_core.h"
 
 #include "command/cli_render.h"
+#include "command/lab_exec.h"
 #include "command/native_command.h"
 #include "command/native_app_compose.h"
 #include "json/json.h"
@@ -1620,6 +1625,9 @@ static bool cr_bin_fresh(const char **stale_out)
         "tools/command/native_command.c",
         "engine/entry/main.c",
         "engine/entry/main_cli_modes.c",
+        "engine/composition/commands/lab.def",
+        "engine/composition/src/args.c",
+        "tools/command/native_lab_command.c",
         NULL,
     };
     struct stat st;
@@ -1640,10 +1648,12 @@ static bool cr_bin_fresh(const char **stale_out)
 
 /* Fork/exec CR_BIN with a full custom envp, capture stdout+stderr.
  * Same shape as test_cli_auth_robust.c's car_run. */
-static int cr_run(char *const argv[], char *const envp[], char *out,
-                  size_t cap)
+static int cr_run_at(char *const argv[], char *const envp[], char *out,
+                     size_t cap, const char *directory)
 {
 #if defined(_WIN32)
+    if (directory)
+        return -1;
     /* No fork/execve: CreateProcess with a custom environment block and a
      * captured pipe. CreateProcess resolves the extension-less CR_BIN to
      * zclassic23.exe. */
@@ -1664,7 +1674,9 @@ static int cr_run(char *const argv[], char *const envp[], char *out,
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
-        execve(CR_BIN, argv, envp);
+        if (directory && chdir(directory) != 0)
+            _exit(126);
+        execve(argv[0], argv, envp);
         _exit(127);
     }
     close(pipefd[1]);
@@ -1690,6 +1702,11 @@ static int cr_run(char *const argv[], char *const envp[], char *out,
         return WEXITSTATUS(status);
     return -100;
 #endif
+}
+
+static int cr_run(char *const argv[], char *const envp[], char *out, size_t cap)
+{
+    return cr_run_at(argv, envp, out, cap, NULL);
 }
 
 /* envp: HOME, PATH, the service-lookup suppressor, plus up to two extra
@@ -1794,23 +1811,93 @@ static int test_e2e_forced_human(const char *home)
     return failures;
 }
 
-static int test_e2e_bare_start_line(const char *home)
+static int test_e2e_welcome(const char *home)
 {
     int failures = 0;
-    TEST("e2e: bare binary prints the start line for a human, not for a pipe") {
+    TEST("e2e: bare binary shows the welcome card and preserves piped status") {
         char *argv[] = { (char *)CR_BIN, NULL };
         char out[8192];
-        (void)cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=1", "NO_COLOR=1"),
-                     out, sizeof(out));
-        ASSERT(strstr(out, "\nstart: z23 wiki \xC2\xB7 z23 lab run hello.c "
-                           "\xC2\xB7 z23 app \xC2\xB7 z23 card\n") != NULL);
-        (void)cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=0", NULL), out,
-                     sizeof(out));
+        ASSERT_EQ(cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=1", NULL),
+                         out, sizeof(out)), 0);
+        ASSERT(strncmp(out, "Welcome to Z23!", 15) == 0);
+        ASSERT(out[0] != '{');
+        ASSERT(strstr(out, "\"schema\":") == NULL);
+        ASSERT(strstr(out, "\"mutated\":false") == NULL);
+        ASSERT(strstr(out, "mutated:false") == NULL);
+        ASSERT(strstr(out, "Stopped") != NULL);
+        ASSERT(strstr(out, "z23 start") != NULL);
+        ASSERT(strstr(out, "z23 lab run --demo") != NULL);
+        ASSERT(strstr(out, "z23 app list") != NULL);
+        ASSERT(strstr(out, "z23 card") != NULL);
+        ASSERT(strstr(out, "z23 --help") != NULL);
+        ASSERT(cr_max_line_width(out) <= 80);
+        for (const unsigned char *p = (const unsigned char *)out; *p; ++p)
+            ASSERT(*p == '\n' || *p == '\r' || (*p >= ' ' && *p <= '~'));
+        ASSERT_EQ(cr_run(argv, cr_build_envp(home, "ZCL_HUMAN=0", NULL),
+                         out, sizeof(out)), ZCL_COMMAND_EXIT_TRANSIENT);
+        ASSERT(strstr(out, "\"schema\":\"zcl.cli_local_instances.v1\"") != NULL);
         ASSERT(strstr(out, "start:") == NULL);
+        char explicit_status[8192];
+        char *status_argv[] = { (char *)CR_BIN, (char *)"status",
+                                (char *)"--next", NULL };
+        ASSERT_EQ(cr_run(status_argv, cr_build_envp(home, "ZCL_HUMAN=0", NULL),
+                         explicit_status, sizeof(explicit_status)), ZCL_COMMAND_EXIT_TRANSIENT);
+        ASSERT_STR_EQ(out, explicit_status);
         PASS();
     } _test_next:;
     return failures;
 }
+
+static int test_e2e_start(const char *home)
+{
+    int failures = 0;
+    TEST("e2e: start reaches the foreground node option parser") {
+        char out[8192], datadir[PATH_MAX + 12];
+        snprintf(datadir, sizeof(datadir), "--datadir=%s", home);
+        char *argv[] = { (char *)CR_BIN, (char *)"start", datadir,
+                         (char *)"--help", NULL };
+        ASSERT_EQ(cr_run(argv, cr_build_envp(home, NULL, NULL), out,
+                         sizeof(out)), 0);
+        ASSERT(strstr(out, "start") && strstr(out, "foreground"));
+        argv[3] = (char *)"--rpcport=70000";
+        ASSERT_EQ(cr_run(argv, cr_build_envp(home, NULL, NULL), out,
+                         sizeof(out)), 1);
+        ASSERT(strstr(out, "Invalid port option: -rpcport=70000") != NULL);
+        ASSERT(strstr(out, "UNKNOWN_COMMAND") == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#if defined(__linux__)
+static int test_e2e_lab_demo(const char *home)
+{
+    int failures = 0;
+    char cwd[PATH_MAX] = {0};
+    TEST("e2e: lab run --demo runs confined from an empty working directory") {
+        char binary[PATH_MAX], out[16384];
+        ASSERT(realpath(CR_BIN, binary) != NULL);
+        ASSERT(test_mkdtemp(cwd, sizeof(cwd), "cli_render_lab_demo"));
+        char *argv[] = { binary, (char *)"lab", (char *)"run",
+                         (char *)"--demo", NULL };
+        int rc = cr_run_at(argv, cr_build_envp(home, "ZCL_HUMAN=0", NULL),
+                           out, sizeof(out), cwd);
+        ASSERT(strstr(out, "LAB_FILE_NOT_FOUND") == NULL);
+        if (lab_confinement_available()) {
+            ASSERT_EQ(rc, 0);
+            ASSERT(strstr(out, "\"stdout\":\"Hello, world!\\n\"") != NULL);
+            ASSERT(strstr(out, "\"exit_code\":0") != NULL);
+        } else {
+            ASSERT(rc != 0);
+            ASSERT(strstr(out, "LAB_UNCONFINED") != NULL);
+        }
+        PASS();
+    } _test_next:;
+    if (cwd[0])
+        test_cleanup_tmpdir(cwd);
+    return failures;
+}
+#endif
 
 static int test_e2e_width_and_row_cap(const char *home)
 {
@@ -4227,7 +4314,11 @@ int test_cli_render(void)
         if (test_mkdtemp(home, sizeof(home), "cli_render_home")) {
             failures += test_e2e_pipe_byte_identity(home);
             failures += test_e2e_forced_human(home);
-            failures += test_e2e_bare_start_line(home);
+            failures += test_e2e_welcome(home);
+            failures += test_e2e_start(home);
+#if defined(__linux__)
+            failures += test_e2e_lab_demo(home);
+#endif
             failures += test_e2e_width_and_row_cap(home);
             test_cleanup_tmpdir(home);
         } else {

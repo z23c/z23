@@ -111,7 +111,7 @@ for the job commands and receiver requirements.
 On Linux, run the example C23 program from the checkout:
 
 ```sh
-build/bin/z23 lab run tests/fixtures/lab/hello.c
+build/bin/z23 lab run --demo
 ```
 
 [Write and test your own program](docs/dev/LAB.md). [Package and share it](docs/commons/C23_COMMONS_QUICKSTART.md). To change the node itself, [follow the contributor guide](.github/CONTRIBUTING.md).
@@ -135,8 +135,11 @@ Verify the chain yourself. [Build Z23 from source](docs/node/GETTING_STARTED.md)
 and start the node from the checkout.
 
 ```sh
-build/bin/z23
+build/bin/z23 start
 ```
+
+Run `build/bin/z23` in a terminal for the welcome menu. On Linux, try
+`build/bin/z23 lab run --demo` to run a small C23 program in the sandbox.
 
 In a second terminal, run `build/bin/z23 status`. Run `build/bin/z23 stop` when you finish.
 

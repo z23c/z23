@@ -38,12 +38,13 @@
 #include "config/boot_error.h"          /* pre-registry typed failure surface */
 #include "config/boot_fleet_roster.h"
 #include "config/runtime.h"
+#include "config/flysync_island.h"
 #include "config/args.h"                /* flag ladder, -loglevel, usage text */
 #include "main_cli_modes.h"             /* bench/cli/import/gen run-and-exit modes */
 #include "main_research.h"
 #include "multicall.h"                  /* z23 jsonq: in-process query tool */
 #include "command/native_command.h"
-#include "command/cli_render.h"        /* bare-z23 first-steps line */
+#include "command/cli_render.h"
 #include "mcp/mcp_serve.h"              /* z23 mcp serve (local stdio MCP) */
 #include "net/netbase.h"
 #include "net/file_service.h"           /* -filesync fast path (fs_client_sync) */
@@ -238,6 +239,24 @@ static bool main_dispatch_source_record(int argc, char **argv, int *rc)
     return true;
 }
 
+static int main_bare_cli(char *program)
+{
+    if (zcl_cli_render_resolve(fileno(stdout)).human) {
+        printf("Welcome to Z23!\n"
+               "Local node (default data directory): %s\n\n"
+               "  z23 start           Start the node in this terminal\n"
+               "  z23 lab run --demo  Run Hello, world! in the sandbox (Linux)\n"
+               "  z23 app list        Explore apps\n"
+               "  z23 card            Pick a starter task\n"
+               "  z23 --help          See more commands\n",
+               cli_default_node_running() ? "Running" : "Stopped");
+        return 0;
+    }
+    static char *status_argv[] = {NULL, (char *)"status", (char *)"--next", NULL};
+    status_argv[0] = program;
+    return cli_main(3, status_argv);
+}
+
 static bool main_dispatch_dev_ui_modes(int argc, char **argv, int *rc)
 {
     if (main_dispatch_source_record(argc, argv, rc)) return true;
@@ -336,32 +355,6 @@ static bool main_dispatch_priority_modes(int argc, char **argv, int *rc)
         }
     }
 
-    /* CLI UX contract: bare `z23`, zero arguments. The real node
-     * service NEVER invokes the binary this way (platform/deploy/z23-node.service's
-     * ExecStart always passes -datadir=/-rpcport=/etc — see
-     * docs/dev/NATIVE_COMMAND_INTERFACE.md "CLI UX contract"), so this is a
-     * human at a shell prompt, not a boot attempt. Print the ONE-LINE status
-     * brief + one suggested next command instead of silently booting a
-     * default-config node underfoot. Delegates to cli_main with a synthetic
-     * argv so datadir/rpcport resolution (cookie lookup, service exec-arg
-     * fallback) is the exact same code path `z23 status --next`
-     * already uses — no duplicated logic. */
-    if (argc == 1) {
-        /* Static storage, not a helper-frame local: this array must outlive
-         * the call it is passed into for the whole of the process, not just
-         * this stack frame, so it cannot be a local. */
-        static char *synthetic[4];
-        synthetic[0] = argv[0];
-        synthetic[1] = (char *)"status";
-        synthetic[2] = (char *)"--next";
-        synthetic[3] = NULL;
-        *rc = cli_main(3, synthetic);
-        char start[96];
-        struct zcl_cli_render_env env = zcl_cli_render_resolve(fileno(stdout));
-        if (zcl_cli_render_start_hint(&env, start, sizeof(start)) > 0)
-            fputs(start, stdout);
-        return true;
-    }
     return false;
 }
 
@@ -520,10 +513,14 @@ static bool main_dispatch_mcp_mode(int argc, char **argv, int *rc)
 /* The run-and-exit mode ladder, in its historical order. `||` short-circuits
  * exactly as the original if-chain fell through, so the first mode that
  * matches is the one that runs. */
-static bool main_dispatch_standalone_mode(int argc, char **argv, int *rc)
+static bool main_dispatch_standalone_mode(int argc, char **argv, int *rc, bool start)
 {
     if (g_research_selector_client) {
         *rc = cli_main(argc, argv);
+        return true;
+    }
+    if (argc == 1 && !start) {
+        *rc = main_bare_cli(argv[0]);
         return true;
     }
     return main_dispatch_priority_modes(argc, argv, rc) ||
@@ -532,10 +529,8 @@ static bool main_dispatch_standalone_mode(int argc, char **argv, int *rc)
            main_dispatch_recovery_modes(argc, argv, rc);
 }
 
-/* Default boot is the headless node (north star: AI-as-interface, no GUI).
- * The WebKit wallet GUI is opt-in via -gui; a plain `z23`
- * and -datadir both run the node, never wallet_gui_main.
- *   build/bin/z23          → headless node
+/* The explicit start verb boots the headless node. The wallet GUI is opt-in.
+ *   build/bin/z23 start    -> headless node
  *   build/bin/z23 -gui     → wallet GUI (needs a display)
  * --self-test is the GUI bot harness (runs the GUI under xvfb), so it
  * is itself an explicit GUI launch; --gui is kept as a back-compat
@@ -954,6 +949,16 @@ static void main_auto_addnode_local_zclassicd(int argc, char **argv,
     }
 }
 
+static void main_wire_boot_peers(int argc, char **argv, struct app_context *ctx)
+{
+    main_wire_explicit_addnodes(argc, argv);
+    if (ctx->testnet_profile)
+        return;
+    (void)boot_fleet_roster_dial(app_runtime_node_db(), (int64_t)time(NULL),
+                                app_add_configured_node);
+    main_auto_addnode_local_zclassicd(argc, argv, ctx);
+}
+
 static void main_run_service_loop(const struct app_context *ctx,
                                   bool show_metrics)
 {
@@ -1194,14 +1199,41 @@ static void main_read_node_config(int argc, char **argv, const struct main_resea
     (void)ReadConfigFile(path);
 }
 
-static int main_run(int argc, char **argv, struct main_research_selection *research)
+static bool main_is_start(int argc, char **argv)
 {
-    char **original_argv = argv;
+    return argc > 1 && strcmp(argv[1], "start") == 0;
+}
+
+static int main_start_args(int argc, char **argv, char **node_argv)
+{
+    node_argv[0] = argv[0];
+    for (int i = 2; i < argc; i++) {
+        char *arg = cli_flag_normalize_target(argv[i]);
+        if (is_cli_mode(2, argv + i - 1) ||
+            cli_flag_classify(arg, NULL, 0) != CLI_FLAG_OK ||
+            strcmp(arg, "-datadir=") == 0) {
+            fputs("Usage: z23 start [node options]. Run z23 start --help.\n", stderr);
+            return 2;
+        }
+        node_argv[i - 1] = arg;
+    }
+    return 0;
+}
+
+static void main_start_sync(const struct app_context *ctx, bool start)
+{
+    if (start && !ctx->testnet && !ctx->regtest && !ctx->testnet_profile)
+        flysync_island_set_auto(true);
+}
+
+static int main_run(int argc, char **argv, struct main_research_selection *research,
+                    char **original_argv, bool start)
+{
+    int rc = 0;
     char research_arg[4106];
     if (!main_research_prepare(argc, &argv, research, research_arg, sizeof(research_arg)))
         return 1;
     /* Reserved workers never fall through to device, node or config startup. */
-    int rc = 0;
     if (main_dispatch_reserved(argc, argv, &rc)) return rc;
     /* Before any thread exists: glibc arenas are created per contending thread. */
     const int malloc_arena_cap = platform_allocator_cap_arenas();
@@ -1228,7 +1260,7 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
 
     apply_argv_loglevel();
 
-    if (main_dispatch_standalone_mode(argc, argv, &rc))
+    if (main_dispatch_standalone_mode(argc, argv, &rc, start))
         return rc;
 
     if (main_dispatch_gui_mode(argc, argv, &rc))
@@ -1251,6 +1283,7 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
     if (argrc >= 0)
         return argrc;
 
+    main_start_sync(&ctx, start);
     int flagrc = main_check_mint_and_fold_flags(&ctx);
     if (flagrc >= 0)
         return flagrc;
@@ -1312,7 +1345,7 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
      * This must receive the REAL process argv — never a synthetic array. */
     boot_self_respawn_set_argv(original_argv);
 #if defined(_WIN32)
-    boot_self_respawn_use_native_command_line(ctx.testnet_profile != NULL);
+    boot_self_respawn_use_native_command_line(start || ctx.testnet_profile != NULL);
 #endif
 
     int bootrc = main_check_boot_guards(&ctx);
@@ -1322,12 +1355,7 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
     if (main_app_init_and_one_shots(&ctx, &rc))
         return rc;
 
-    main_wire_explicit_addnodes(argc, argv);
-    if (!ctx.testnet_profile) {
-        (void)boot_fleet_roster_dial(app_runtime_node_db(), (int64_t)time(NULL),
-                                     app_add_configured_node);
-        main_auto_addnode_local_zclassicd(argc, argv, &ctx);
-    }
+    main_wire_boot_peers(argc, argv, &ctx);
     main_run_service_loop(&ctx, show_metrics);
 
     /* #8 — S7 / Pillar 7: if the chain-tip watchdog OR the supervisor backstop
@@ -1349,19 +1377,40 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
     return 0;
 }
 
+static int main_run_start(int argc, char **argv, struct main_research_selection *research)
+{
+    char **node_argv = zcl_calloc((size_t)argc, sizeof(*node_argv), "start argv");
+    if (!node_argv) {
+        fputs("z23 start: could not allocate node arguments.\n", stderr);
+        return 1;
+    }
+    int rc = main_start_args(argc, argv, node_argv);
+    if (rc == 0)
+        rc = main_run(argc - 1, node_argv, research, argv, true);
+    free(node_argv);
+    return rc;
+}
+
+static int main_run_cli_or_node(int argc, char **argv, struct main_research_selection *research)
+{
+    if (main_is_start(argc, argv))
+        return main_run_start(argc, argv, research);
+    return main_run(argc, argv, research, argv, false);
+}
+
 int main(int argc, char **argv)
 {
     struct main_research_selection research = {0};
 #if defined(_WIN32)
     char *cli_paths = NULL;
     int result = 0;
-    if (is_cli_mode(argc, argv) && !main_research_direct_mode(argc, argv) &&
-        !main_research_client_forbidden(argc, argv))
+    if (!main_is_start(argc, argv) && is_cli_mode(argc, argv) &&
+        !main_research_direct_mode(argc, argv) && !main_research_client_forbidden(argc, argv))
         result = cli_windows_datadir_args(argc, argv, &cli_paths);
-    if (!result) result = main_run(argc, argv, &research);
+    if (!result) result = main_run_cli_or_node(argc, argv, &research);
     free(cli_paths);
 #else
-    int result = main_run(argc, argv, &research);
+    int result = main_run_cli_or_node(argc, argv, &research);
 #endif
 #if defined(_WIN32)
     platform_directory_path_pin_close(&research.pin);

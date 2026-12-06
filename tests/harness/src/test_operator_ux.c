@@ -1084,8 +1084,8 @@ static int test_status_no_node_headline(void)
     TEST("no-node status gets a plain first line naming the datadir") {
         ASSERT(had);
         ASSERT_STR_EQ(buf, "No node answered on 127.0.0.1:8232 "
-                       "(datadir /srv/z23-data). Start one with: z23");
-        ASSERT(strstr(buf, "Start one with: z23") != NULL);
+                       "(datadir /srv/z23-data). Start one with: z23 start");
+        ASSERT(strstr(buf, "Start one with: z23 start") != NULL);
         ASSERT(strchr(buf, '\n') == NULL);
         PASS();
     }
@@ -1192,7 +1192,7 @@ static int test_status_cli_no_node_headline(void)
     char want[256];
     (void)snprintf(want, sizeof(want),
                    "No node answered on 127.0.0.1:%d (datadir /srv/z23-data). "
-                   "Start one with: z23\n", closed_port);
+                   "Start one with: z23 start\n", closed_port);
     TEST("status CLI piped prints exactly the one machine line") {
         ASSERT(closed_port > 0 && listen_port > 0);
         ASSERT(ux_status_cli_capture("0", closed_port, NULL, 0, piped,
@@ -1213,7 +1213,7 @@ static int test_status_cli_no_node_headline(void)
         ASSERT(strncmp(line2, "node=blocked synced=no ", 23) == 0);
         ASSERT(strncmp(line2, piped, 80) == 0);
         ASSERT(strstr(line2, "blocker=STATUS_SOURCE_UNAVAILABLE") != NULL);
-        ASSERT(strstr(line2, "\nnext: z23\n") != NULL);
+        ASSERT(strstr(line2, "\nnext: z23 start\n") != NULL);
         ASSERT(strstr(line2, "next: z23 core status brief") == NULL);
         PASS();
     }

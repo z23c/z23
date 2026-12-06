@@ -15,6 +15,7 @@ int bench_mode_main(int argc, char **argv);
 /* Native-command + RPC client / status client. is_cli_mode() decides whether
  * argv should be routed here rather than to a node boot. */
 int cli_main(int argc, char **argv);
+bool cli_default_node_running(void);
 bool is_cli_mode(int argc, char **argv);
 
 /* --gen-utxo-snapshot: build a UTXO sidecar from a legacy chainstate. */

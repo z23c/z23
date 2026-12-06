@@ -12,9 +12,9 @@ ZCL_COMMAND_READY_COMMAND(
     "lab.run", "lab", "",
     "Linux only: compile one C file and run it confined, returning exit, output and sanitizer findings",
     "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
-    "Compiles `file` (one .c translation unit, at most 256 KiB, a regular file "
-    "you own) or `source` (the same text inline, so an assistant needs no file, "
-    "checkout or worktree; exactly one of the two) with -std=c23 -O1 -g -Wall "
+    "Choose one input: `file` (a regular .c file you own, at most 256 KiB), "
+    "`source` (the same text inline), or `demo` (built-in Hello, world!). "
+    "Compiles with -std=c23 -O1 -g -Wall "
     "-Wextra -Werror -pedantic and libc, libm and the `deps` packages, with "
     "AddressSanitizer and UndefinedBehaviorSanitizer when the "
     "toolchain has them, then runs it in a fresh private workdir under "
@@ -41,8 +41,8 @@ ZCL_COMMAND_READY_COMMAND(
     65536U,
     "lab,c23,compile,run,sandbox,sanitizer,ubsan,asan,test,exit,stdout,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
     "zcl.lab_run_input.v1", "zcl.lab_run.v1",
-    "file,source,stdin,args,deps,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
-    "z23 lab run hello.c --stdin=hi",
+    "file,source,demo,stdin,args,deps,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
+    "z23 lab run --demo",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
