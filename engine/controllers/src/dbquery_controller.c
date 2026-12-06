@@ -437,9 +437,16 @@ bool diag_rpc_dbquery(const struct json_value *params, bool help,
         "  - 100-row hard cap regardless of LIMIT\n"
         "\nResult: { columns, rows, elapsed_ms, truncated, sql_executed }");
 
-    const char *sql_in = json_get_str(json_at(params, 0));
-    int64_t limit = json_at(params, 1) ?
-        json_get_int(json_at(params, 1)) : DBQUERY_DEFAULT_LIMIT;
+    /* Strong params, not raw json_get_int: a JSON real outside int64_t
+     * range (1e308) reached json_get_int's (int64_t)double cast, which is
+     * undefined behavior with platform-dependent results, and a string
+     * limit ("20") coerced to 0, silently clamped down to 1 row. Both
+     * are now clean rejections before any cast happens. */
+    struct rpc_params p;
+    rpc_params_init(&p, params);
+    const char *sql_in = rpc_require_str(&p, 0, "sql");
+    int64_t limit = rpc_permit_int(&p, 1, "limit", DBQUERY_DEFAULT_LIMIT);
+    if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
 
     struct node_db *ndb = app_runtime_node_db();
     return dbquery_execute(ndb ? ndb->db : NULL, sql_in, limit, result);

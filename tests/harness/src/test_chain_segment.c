@@ -11,8 +11,22 @@
 
 #include "test/test_core.h"
 
-#include "storage/chain_segment.h"
+#include "controllers/blockchain_controller.h"
+#include "controllers/chain_inspect_controller.h"
+#include "controllers/chain_segment_controller.h"
+#include "coins/coins.h"
+#include "coins/coins_view.h"
+#include "core/serialize.h"
+#include "core/uint256.h"
 #include "crypto/sha3.h"
+#include "json/json.h"
+#include "primitives/transaction.h"
+#include "rpc/server.h"
+#include "storage/chain_segment.h"
+#include "storage/coins_db.h"
+#include "storage/dbwrapper.h"
+#include "validation/main_state.h"
+#include "../../storage/src/coins_record_codec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -561,6 +575,508 @@ static int cs_store_directory_bounds(void)
     return failures;
 }
 
+/* -- Controller input-contract hardening -------------------------------
+ *
+ * Regressions for the hardened RPC surfaces of this controller family:
+ * rpc_sealsegments (chain_segment_controller.c) and the chain_inspect
+ * RPCs (chainview/chainstats/gettxdetail). They live in this file, the
+ * chain-family test home, because the only other existing coverage of
+ * the chain_inspect controller (test_rpc_safety.c) already exceeds the
+ * modified-file line budget. */
+
+static void cch_warmup_finish_once(void)
+{
+    char status[32];
+    if (rpc_is_in_warmup(status, sizeof(status)))
+        set_rpc_warmup_finished();
+}
+
+/* Push one integer element onto a JSON params array. */
+static void cch_push_int_param(struct json_value *params, int64_t n)
+{
+    struct json_value v;
+    json_init(&v);
+    json_set_int(&v, n);
+    json_push_back(params, &v);
+    json_free(&v);
+}
+
+/* Push one string element onto a JSON params array. */
+static void cch_push_str_param(struct json_value *params, const char *s)
+{
+    struct json_value v;
+    json_init(&v);
+    json_set_str(&v, s);
+    json_push_back(params, &v);
+    json_free(&v);
+}
+
+/* An rpc_table with the chain_inspect commands registered. Caller frees
+ * the returned pointer with free(). */
+static struct rpc_table *cch_inspect_table(void)
+{
+    struct rpc_table *tbl = calloc(1, sizeof(*tbl));
+    if (tbl) {
+        rpc_table_init(tbl);
+        register_chain_inspect_rpc_commands(tbl);
+    }
+    return tbl;
+}
+
+/* Restore the shared controller globals this section touches. */
+static void cch_reset_controller_state(void)
+{
+    rpc_chain_inspect_set_state(NULL, NULL, NULL, NULL, NULL);
+    rpc_blockchain_set_state(NULL, NULL, NULL);
+}
+
+/* 1) sealsegments: a first_height/count beyond uint32 wraps modulo 2^32
+ *    in the (uint32_t) casts and seals a range the caller never asked
+ *    for. The RPC must reject the range instead. */
+static int cs_controller_seal_range_wrap(void)
+{
+    int failures = 0;
+    struct json_value params, result;
+
+    /* Deterministic uninitialized node: the node-not-initialized error
+     * only fires AFTER the range gates, so which error comes back tells
+     * us whether the wrap slipped through. */
+    rpc_blockchain_set_state(NULL, NULL, NULL);
+
+    /* first_height = 2^32: without the gate it wraps to 0. */
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 4294967296);
+    cch_push_int_param(&params, 10);
+    json_init(&result);
+    bool rc = rpc_sealsegments(&params, false, &result);
+    CS_CHECK("sealsegments: first_height 2^32 rejected, not wrapped to 0",
+             !rc && result.type == JSON_OBJ &&
+             strcmp(json_get_str(json_get(&result, "error")),
+                    "first_height and count must fit a uint32 block range") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    /* count = 2^32: without the gate it wraps to 0 (empty range). */
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 10);
+    cch_push_int_param(&params, 4294967296);
+    json_init(&result);
+    rc = rpc_sealsegments(&params, false, &result);
+    CS_CHECK("sealsegments: count 2^32 rejected, not wrapped to 0",
+             !rc && result.type == JSON_OBJ &&
+             strcmp(json_get_str(json_get(&result, "error")),
+                    "first_height and count must fit a uint32 block range") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    /* first + count - 1 past uint32 is a wrap even when both fit. */
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 4294967295);
+    cch_push_int_param(&params, 2);
+    json_init(&result);
+    rc = rpc_sealsegments(&params, false, &result);
+    CS_CHECK("sealsegments: first+count-1 past uint32 rejected",
+             !rc && result.type == JSON_OBJ &&
+             strcmp(json_get_str(json_get(&result, "error")),
+                    "first_height and count must fit a uint32 block range") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    /* The full uint32 range itself must still pass the gate: this pair
+     * fails later, on node state, proving the gate is not over-narrow. */
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 4294967295);
+    cch_push_int_param(&params, 1);
+    json_init(&result);
+    rc = rpc_sealsegments(&params, false, &result);
+    CS_CHECK("sealsegments: first_height=uint32 max with count=1 passes the gate",
+             !rc && result.type == JSON_OBJ &&
+             strcmp(json_get_str(json_get(&result, "error")),
+                    "node not initialized") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    cch_reset_controller_state();
+    return failures;
+}
+
+/* 2) chainview: an int64 height beyond INT_MAX used to wrap through the
+ *    bare (int) cast to 0, silently serving block 0. The clamp keeps the
+ *    value out of range so the existing range check rejects it. */
+static int cch_chainview_height_wrap(void)
+{
+    int failures = 0;
+
+    struct main_state ms;
+    main_state_init(&ms);
+    ms.chain_active.height = 3;
+    ms.chain_active.capacity = 4;
+    ms.chain_active.chain = calloc(4, sizeof(*ms.chain_active.chain));
+    rpc_chain_inspect_set_state(&ms, NULL, NULL, NULL, NULL);
+
+    struct rpc_table *tbl = cch_inspect_table();
+    cch_warmup_finish_once();
+
+    if (!tbl || !ms.chain_active.chain) {
+        CS_CHECK("chainview wrap: fixture", false);
+        free(tbl);
+        main_state_free(&ms);
+        cch_reset_controller_state();
+        return failures + 1;
+    }
+
+    /* height = 2^32 wrapped to 0 and returned block 0's view. */
+    struct json_value params, result;
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 4294967296);
+    cch_push_int_param(&params, 1);
+    json_init(&result);
+    bool rc = rpc_table_execute(tbl, "chainview", &params, &result);
+    CS_CHECK("chainview: height 2^32 rejected as out of range",
+             !rc && result.type == JSON_STR &&
+             strcmp(json_get_str(&result), "Height out of range") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    /* In-range height still answers (empty index slots, valid call). */
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 2);
+    cch_push_int_param(&params, 1);
+    json_init(&result);
+    rc = rpc_table_execute(tbl, "chainview", &params, &result);
+    CS_CHECK("chainview: in-range height 2 still answers",
+             rc && result.type == JSON_ARR && json_size(&result) == 0);
+    json_free(&result);
+    json_free(&params);
+
+    free(tbl);
+    main_state_free(&ms);
+    cch_reset_controller_state();
+    return failures;
+}
+
+/* 3) chainstats: an int64 start beyond INT_MAX wrapped to 0 and summed
+ *    the whole chain instead of rejecting the empty range. */
+static int cch_chainstats_start_wrap(void)
+{
+    int failures = 0;
+
+    struct main_state ms;
+    main_state_init(&ms);
+    ms.chain_active.height = 3;
+    ms.chain_active.capacity = 4;
+    ms.chain_active.chain = calloc(4, sizeof(*ms.chain_active.chain));
+    rpc_chain_inspect_set_state(&ms, NULL, NULL, NULL, NULL);
+
+    struct rpc_table *tbl = cch_inspect_table();
+    cch_warmup_finish_once();
+
+    if (!tbl || !ms.chain_active.chain) {
+        CS_CHECK("chainstats wrap: fixture", false);
+        free(tbl);
+        main_state_free(&ms);
+        cch_reset_controller_state();
+        return failures + 1;
+    }
+
+    struct json_value params, result;
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_int_param(&params, 4294967296);
+    json_init(&result);
+    bool rc = rpc_table_execute(tbl, "chainstats", &params, &result);
+    CS_CHECK("chainstats: start 2^32 rejected as an empty range",
+             !rc && result.type == JSON_STR &&
+             strstr(json_get_str(&result), "block range is empty") != NULL);
+    json_free(&result);
+    json_free(&params);
+
+    free(tbl);
+    main_state_free(&ms);
+    cch_reset_controller_state();
+    return failures;
+}
+
+/* 4) gettxdetail: uint256_set_hex silently zero-fills or truncates a
+ *    malformed txid, so a typo looked up the null txid. The controller
+ *    must demand exactly 64 hex characters. */
+static int cch_gettxdetail_txid_shape(void)
+{
+    int failures = 0;
+
+    /* No chainstate wired: valid hex reaches the availability error,
+     * malformed hex is rejected before it. */
+    rpc_chain_inspect_set_state(NULL, NULL, NULL, NULL, NULL);
+    struct rpc_table *tbl = cch_inspect_table();
+    cch_warmup_finish_once();
+    if (!tbl) {
+        CS_CHECK("gettxdetail txid shape: fixture", false);
+        return failures + 1;
+    }
+
+    struct json_value params, result;
+
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_str_param(&params, "abcd");
+    json_init(&result);
+    bool rc = rpc_table_execute(tbl, "gettxdetail", &params, &result);
+    CS_CHECK("gettxdetail: short txid rejected",
+             !rc && result.type == JSON_STR &&
+             strcmp(json_get_str(&result),
+                    "txid must be exactly 64 hex characters") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_str_param(&params,
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+    json_init(&result);
+    rc = rpc_table_execute(tbl, "gettxdetail", &params, &result);
+    CS_CHECK("gettxdetail: non-hex 64-char txid rejected",
+             !rc && result.type == JSON_STR &&
+             strcmp(json_get_str(&result),
+                    "txid must be exactly 64 hex characters") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_str_param(&params,
+        "0000000000000000000000000000000000000000000000000000000000000001");
+    json_init(&result);
+    rc = rpc_table_execute(tbl, "gettxdetail", &params, &result);
+    CS_CHECK("gettxdetail: well-formed txid reaches the chainstate check",
+             !rc && result.type == JSON_STR &&
+             strcmp(json_get_str(&result), "Chainstate not available") == 0);
+    json_free(&result);
+    json_free(&params);
+
+    free(tbl);
+    cch_reset_controller_state();
+    return failures;
+}
+
+/* 5) gettxdetail: a UTXO record with corrupt out-of-range values must
+ *    saturate total_unspent instead of wrapping it negative. */
+static int cch_gettxdetail_value_saturation(void)
+{
+    int failures = 0;
+    static const uint8_t p2pkh[25] = {
+        0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 0x88, 0xac
+    };
+
+    struct uint256 txid;
+    for (size_t i = 0; i < sizeof(txid.data); i++)
+        txid.data[i] = (uint8_t)(i + 1);
+    char hex[65];
+    /* Same round-trip the controller uses: uint256_get_hex emits the
+     * display (reversed) order that uint256_set_hex parses back. */
+    uint256_get_hex(&txid, hex);
+
+    struct coins_view backing = {0};
+    struct coins_view_cache cvc;
+    coins_view_cache_init(&cvc, &backing);
+    struct coins_cache_entry *e = coins_map_insert(&cvc.cache_coins, &txid);
+    if (!e) {
+        CS_CHECK("gettxdetail saturation: fixture entry", false);
+        coins_view_cache_free(&cvc);
+        return failures + 1;
+    }
+    if (!coins_alloc(&e->coins, 2)) {
+        CS_CHECK("gettxdetail saturation: fixture outputs", false);
+        coins_view_cache_free(&cvc);
+        return failures + 1;
+    }
+    e->coins.height = 3;
+    e->coins.version = 1;
+    e->coins.vout[0].value = INT64_MAX - 2;
+    e->coins.vout[0].script_pub_key.size = sizeof(p2pkh);
+    memcpy(e->coins.vout[0].script_pub_key.data, p2pkh, sizeof(p2pkh));
+    e->coins.vout[1].value = 5;
+    e->coins.vout[1].script_pub_key.size = sizeof(p2pkh);
+    memcpy(e->coins.vout[1].script_pub_key.data, p2pkh, sizeof(p2pkh));
+
+    rpc_chain_inspect_set_state(NULL, NULL, NULL, &cvc, NULL);
+    struct rpc_table *tbl = cch_inspect_table();
+    cch_warmup_finish_once();
+    if (!tbl) {
+        CS_CHECK("gettxdetail saturation: fixture table", false);
+        coins_view_cache_free(&cvc);
+        cch_reset_controller_state();
+        return failures + 1;
+    }
+
+    struct json_value params, result;
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_str_param(&params, hex);
+    json_init(&result);
+    bool rc = rpc_table_execute(tbl, "gettxdetail", &params, &result);
+    CS_CHECK("gettxdetail: corrupt values saturate total_unspent",
+             rc && result.type == JSON_OBJ &&
+             strcmp(json_get_str(json_get(&result, "total_unspent")),
+                    "92233720368.54775807") == 0 &&
+             json_get_int(json_get(&result, "unspent_outputs")) == 2);
+    json_free(&result);
+    json_free(&params);
+
+    free(tbl);
+    coins_view_cache_free(&cvc);
+    cch_reset_controller_state();
+    return failures;
+}
+
+/* 6) gettxdetail: a coins record that decodes halfway (header and output
+ *    read, trailing height varint missing) makes coins_view_db_get_coins
+ *    fail AFTER coins_db_decode_begin already allocated the vout array.
+ *    The not-found path must release that array: the glibc live-heap
+ *    witness below fails while it leaks. */
+enum { CCH_CORRUPT_CALLS = 50 };
+
+static bool cch_corrupt_record_fixture(struct coins_view_db *cvdb,
+                                        char *dir, size_t dir_len,
+                                        struct uint256 *txid, char *hex)
+{
+    if (!test_mkdtemp(dir, dir_len, "cch_corrupt_coins"))
+        return false;
+    memset(cvdb, 0, sizeof(*cvdb));
+    if (!coins_view_db_open(cvdb, dir, 1u << 20, false, true))
+        return false;
+
+    for (size_t i = 0; i < sizeof(txid->data); i++)
+        txid->data[i] = (uint8_t)(0x40 + i);
+    uint256_get_hex(txid, hex);
+
+    struct coins cc;
+    coins_init(&cc);
+    if (!coins_alloc(&cc, 1)) {
+        coins_view_db_close(cvdb);
+        return false;
+    }
+    static const uint8_t p2pkh[25] = {
+        0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        15, 16, 17, 18, 19, 20, 0x88, 0xac
+    };
+    cc.height = 7;
+    cc.version = 1;
+    cc.vout[0].value = 1000;
+    cc.vout[0].script_pub_key.size = sizeof(p2pkh);
+    memcpy(cc.vout[0].script_pub_key.data, p2pkh, sizeof(p2pkh));
+
+    struct byte_stream s;
+    stream_init(&s, 512);
+    bool ok = coins_record_encode(&cc, &s) && s.size > 1;
+    if (ok) {
+        /* Drop the trailing height varint: begin succeeds (vout array
+         * allocated), the output decodes, then the height read fails. */
+        char key[33];
+        key[0] = 'c';
+        memcpy(key + 1, txid->data, 32);
+        ok = db_write(&cvdb->db, key, sizeof(key),
+                      (const char *)s.data, s.size - 1, true);
+    }
+    stream_free(&s);
+    coins_free(&cc);
+    if (!ok)
+        coins_view_db_close(cvdb);
+    return ok;
+}
+
+static bool cch_gettxdetail_call(struct rpc_table *tbl, const char *hex)
+{
+    struct json_value params, result;
+    json_init(&params);
+    json_set_array(&params);
+    cch_push_str_param(&params, hex);
+    json_init(&result);
+    bool rc = rpc_table_execute(tbl, "gettxdetail", &params, &result);
+    bool ok = !rc && result.type == JSON_STR &&
+              strcmp(json_get_str(&result),
+                     "Transaction not found in UTXO set "
+                     "(fully spent or unknown)") == 0;
+    json_free(&result);
+    json_free(&params);
+    return ok;
+}
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#include <malloc.h>
+#endif
+
+static int cch_gettxdetail_corrupt_record(void)
+{
+    int failures = 0;
+    struct coins_view_db cvdb;
+    char dir[256];
+    struct uint256 txid;
+    char hex[65];
+
+    if (!cch_corrupt_record_fixture(&cvdb, dir, sizeof(dir), &txid, hex)) {
+        CS_CHECK("gettxdetail corrupt record: fixture", false);
+        return failures + 1;
+    }
+
+    rpc_chain_inspect_set_state(NULL, NULL, &cvdb, NULL, NULL);
+    struct rpc_table *tbl = cch_inspect_table();
+    cch_warmup_finish_once();
+    if (!tbl) {
+        CS_CHECK("gettxdetail corrupt record: fixture table", false);
+        coins_view_db_close(&cvdb);
+        cch_reset_controller_state();
+        return failures + 1;
+    }
+
+    /* The error contract: a partially decoded record is not-found. */
+    CS_CHECK("gettxdetail: corrupt record reports not-found",
+             cch_gettxdetail_call(tbl, hex));
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+    /* Leak witness (glibc live-heap bytes, warm-up first): each call that
+     * fails after coins_db_decode_begin allocated ~10 KB per output must
+     * hand that array back. */
+    size_t before = 0;
+    bool ok = true;
+    for (int c = 0; ok && c < CCH_CORRUPT_CALLS + 1; c++) {
+        ok = cch_gettxdetail_call(tbl, hex);
+        if (c == 0)
+            before = mallinfo2().uordblks;
+    }
+    size_t after = mallinfo2().uordblks;
+    size_t leaked = after > before ? after - before : 0;
+    CS_CHECK("gettxdetail: not-found path releases the decoded vout array",
+             ok && leaked < 16 * 1024);
+#endif
+
+    free(tbl);
+    coins_view_db_close(&cvdb);
+    test_rm_rf_recursive(dir);
+    cch_reset_controller_state();
+    return failures;
+}
+
+static int cs_controller_hardening(void)
+{
+    int failures = 0;
+    test_reset_shared_globals();
+    failures += cs_controller_seal_range_wrap();
+    failures += cch_chainview_height_wrap();
+    failures += cch_chainstats_start_wrap();
+    failures += cch_gettxdetail_txid_shape();
+    failures += cch_gettxdetail_value_saturation();
+    failures += cch_gettxdetail_corrupt_record();
+    test_reset_shared_globals();
+    return failures;
+}
+
 int test_chain_segment(void);
 int test_chain_segment(void)
 {
@@ -579,6 +1095,7 @@ int test_chain_segment(void)
     failures += cs_empty_store_stat();
     failures += cs_store_reader_roundtrip();
     failures += cs_absent_dir_store_empty();
+    failures += cs_controller_hardening();
     printf("chain_segment: %d failures\n", failures);
     return failures;
 }

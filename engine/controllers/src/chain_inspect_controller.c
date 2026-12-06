@@ -31,6 +31,7 @@
 #include "sapling/incremental_merkle_tree.h"
 #include "sapling/fast_scan.h"
 #include "models/database.h"
+#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -77,6 +78,16 @@ void rpc_chain_inspect_set_state(struct main_state *ms, const char *datadir,
     ctx->node_db = ndb;
 }
 
+/* Saturating int64 -> int. A bare (int) cast wraps modulo 2^32, so a height of
+ * 4294967296 would silently read as 0; clamping keeps the value out of range
+ * so the callers' existing range checks reject it. */
+static int ci_clamp_int(int64_t v)
+{
+    if (v > INT_MAX) return INT_MAX;
+    if (v < INT_MIN) return INT_MIN;
+    return (int)v;
+}
+
 /* chainview height [count]
  * Returns detailed block index data for a range of blocks. */
 static bool rpc_chainview(const struct json_value *params, bool help,
@@ -99,8 +110,8 @@ static bool rpc_chainview(const struct json_value *params, bool help,
 
     struct rpc_params p;
     rpc_params_init(&p, params);
-    int height = (int)rpc_require_int(&p, 0, "height");
-    int count = (int)rpc_permit_int(&p, 1, "count", 1);
+    int height = ci_clamp_int(rpc_require_int(&p, 0, "height"));
+    int count = ci_clamp_int(rpc_permit_int(&p, 1, "count", 1));
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
 
     int chain_tip = active_chain_height(&ctx->main_state->chain_active);
@@ -252,8 +263,8 @@ static bool rpc_chainstats(const struct json_value *params, bool help,
 
     struct rpc_params p;
     rpc_params_init(&p, params);
-    int start = (int)rpc_permit_int(&p, 0, "start", 0);
-    int end = (int)rpc_permit_int(&p, 1, "end", chain_tip);
+    int start = ci_clamp_int(rpc_permit_int(&p, 0, "start", 0));
+    int end = ci_clamp_int(rpc_permit_int(&p, 1, "end", chain_tip));
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
 
     if (start < 0) start = 0;
@@ -300,6 +311,44 @@ static void push_script_sha256(struct json_value *out,
     json_push_kv_str(out, "script_sha256", hex);
 }
 
+/* Per-output entries for gettxdetail: spent flags, amounts, script
+ * hashes, and the saturating unspent total. */
+static void push_txdetail_outputs(const struct coins *c,
+                                  struct json_value *outputs,
+                                  int64_t *total_unspent,
+                                  int *unspent_count)
+{
+    for (size_t i = 0; i < c->num_vout; i++) {
+        struct json_value out = {0};
+        json_set_object(&out);
+        json_push_kv_int(&out, "n", (int64_t)i);
+
+        if (tx_out_is_null(&c->vout[i])) {
+            json_push_kv_bool(&out, "spent", true);
+        } else {
+            json_push_kv_bool(&out, "spent", false);
+            char amt[32];
+            snprintf(amt, sizeof(amt), "%lld.%08lld",
+                     (long long)(c->vout[i].value / ZATOSHI_PER_ZCL),
+                     (long long)(c->vout[i].value % ZATOSHI_PER_ZCL));
+            json_push_kv_str(&out, "amount", amt);
+            json_push_kv_int(&out, "script_size",
+                             (int64_t)c->vout[i].script_pub_key.size);
+            push_script_sha256(&out, &c->vout[i].script_pub_key);
+            /* Saturate: a corrupt out-of-range value must not wrap the sum. */
+            if (c->vout[i].value > 0) {
+                if (*total_unspent <= INT64_MAX - c->vout[i].value)
+                    *total_unspent += c->vout[i].value;
+                else
+                    *total_unspent = INT64_MAX;
+            }
+            (*unspent_count)++;
+        }
+        json_push_back(outputs, &out);
+        json_free(&out);
+    }
+}
+
 static bool rpc_gettxdetail(const struct json_value *params, bool help,
                               struct json_value *result)
 {
@@ -311,15 +360,23 @@ static bool rpc_gettxdetail(const struct json_value *params, bool help,
         "\nArguments:\n"
         "1. txid  (hex, required) Transaction ID\n");
 
-    if (!ctx->coins_tip && !ctx->coins_db) {
-        json_set_str(result, "Chainstate not available");
-        return false;
-    }
-
     struct rpc_params p;
     rpc_params_init(&p, params);
     const char *txid_hex = rpc_require_str(&p, 0, "txid");
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
+
+    /* uint256_set_hex silently truncates or zero-fills malformed text, so
+     * a typo would look up a different (or the null) txid. Demand exactly
+     * 64 hex digits. */
+    if (strlen(txid_hex) != 64 || !IsHex(txid_hex)) {
+        json_set_str(result, "txid must be exactly 64 hex characters");
+        return false;
+    }
+
+    if (!ctx->coins_tip && !ctx->coins_db) {
+        json_set_str(result, "Chainstate not available");
+        return false;
+    }
 
     struct uint256 txid;
     uint256_set_hex(&txid, txid_hex);
@@ -337,6 +394,7 @@ static bool rpc_gettxdetail(const struct json_value *params, bool help,
         found = coins_view_db_get_coins(ctx->coins_db, &txid, &c);
 
     if (!found) {
+        coins_free(&c);
         json_set_str(result, "Transaction not found in UTXO set (fully spent or unknown)");
         return false;
     }
@@ -352,30 +410,7 @@ static bool rpc_gettxdetail(const struct json_value *params, bool help,
     json_set_array(&outputs);
     int64_t total_unspent = 0;
     int unspent_count = 0;
-
-    for (size_t i = 0; i < c.num_vout; i++) {
-        struct json_value out = {0};
-        json_set_object(&out);
-        json_push_kv_int(&out, "n", (int64_t)i);
-
-        if (tx_out_is_null(&c.vout[i])) {
-            json_push_kv_bool(&out, "spent", true);
-        } else {
-            json_push_kv_bool(&out, "spent", false);
-            char amt[32];
-            snprintf(amt, sizeof(amt), "%lld.%08lld",
-                     (long long)(c.vout[i].value / ZATOSHI_PER_ZCL),
-                     (long long)(c.vout[i].value % ZATOSHI_PER_ZCL));
-            json_push_kv_str(&out, "amount", amt);
-            json_push_kv_int(&out, "script_size",
-                             (int64_t)c.vout[i].script_pub_key.size);
-            push_script_sha256(&out, &c.vout[i].script_pub_key);
-            total_unspent += c.vout[i].value;
-            unspent_count++;
-        }
-        json_push_back(&outputs, &out);
-        json_free(&out);
-    }
+    push_txdetail_outputs(&c, &outputs, &total_unspent, &unspent_count);
 
     json_push_kv(result, "outputs", &outputs);
     json_free(&outputs);
@@ -435,7 +470,8 @@ static bool rpc_saplingtreeinfo(const struct json_value *params, bool help,
         if (node_db_state_get(ctx->node_db, "sapling_tree_rescan_height",
                 hbuf, sizeof(hbuf), &hlen) && hlen > 0 && hlen < sizeof(hbuf)) {
             hbuf[hlen] = 0;
-            int rescan_h = (int)strtol((char *)hbuf, NULL, 10);
+            long rescan_l = strtol((char *)hbuf, NULL, 10);
+            int rescan_h = ci_clamp_int((int64_t)rescan_l);
             json_push_kv_int(result, "rescan_height", rescan_h);
 
             /* Compare tree root with block header */
@@ -604,13 +640,17 @@ static bool rpc_scancommitments(const struct json_value *params, bool help,
 
     struct rpc_params p;
     rpc_params_init(&p, params);
-    int start = (int)rpc_require_int(&p, 0, "start");
-    int end = (int)rpc_require_int(&p, 1, "end");
+    int start = ci_clamp_int(rpc_require_int(&p, 0, "start"));
+    int end = ci_clamp_int(rpc_require_int(&p, 1, "end"));
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
 
     int chain_tip = active_chain_height(&ctx->main_state->chain_active);
     if (start < 0) start = 0;
     if (end > chain_tip) end = chain_tip;
+    if (start > end) {
+        json_set_str(result, "The block range is empty. Choose a start height no greater than the end height and within the current chain.");
+        return false;
+    }
     if (end - start > 100000) {
         json_set_str(result, "Range too large (max 100000 blocks)");
         return false;
@@ -731,8 +771,8 @@ static bool rpc_verifychainroots(const struct json_value *params, bool help,
 
     struct rpc_params p;
     rpc_params_init(&p, params);
-    int start = (int)rpc_require_int(&p, 0, "start");
-    int end = (int)rpc_require_int(&p, 1, "end");
+    int start = ci_clamp_int(rpc_require_int(&p, 0, "start"));
+    int end = ci_clamp_int(rpc_require_int(&p, 1, "end"));
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
 
     int chain_tip = active_chain_height(&ctx->main_state->chain_active);

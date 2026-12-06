@@ -113,6 +113,19 @@ bool rpc_sealsegments(const struct json_value *params, bool help,
         LOG_FAIL("chain_segment", "sealsegments: first=%lld count=%lld",
                  (long long)first, (long long)count);
     }
+    /* The seal range is uint32 in the store organ: an int64 beyond that
+     * wraps modulo 2^32, so "sealsegments 4294967296 10" would silently
+     * seal height 0..9, a range the caller never asked for, written into
+     * the immutable store. Reject instead of wrapping. */
+    if (first > (int64_t)UINT32_MAX || count > (int64_t)UINT32_MAX ||
+        first > (int64_t)UINT32_MAX - count + 1) {
+        json_set_object(result);
+        json_push_kv_str(result, "error",
+                         "first_height and count must fit a uint32 block range");
+        LOG_FAIL("chain_segment",
+                 "sealsegments: uint32 range overflow first=%lld count=%lld",
+                 (long long)first, (long long)count);
+    }
 
     struct blockchain_context *ctx = blockchain_ctx();
     if (!ctx || !ctx->main_state || !ctx->datadir) {

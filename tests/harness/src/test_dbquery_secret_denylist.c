@@ -276,6 +276,97 @@ static int t_step_failure_releases_rows(void)
     return failures;
 }
 
+/* 7. Parameter coercion: sql and limit go through the strong-params
+ *    layer. A decimal-text limit is parsed (CLI argv shape), a
+ *    non-numeric, fractional, or out-of-integer-range limit is a clean
+ *    rejection, and a non-string sql is refused. Previously the raw
+ *    json_get_int coercion turned "3" into 0 (clamped to one row) and
+ *    fed 1e308 to a (int64_t)double cast with undefined behavior. */
+static bool ddt_query_limit(const char *sql, struct json_value *limit,
+                            struct json_value *result)
+{
+    struct json_value params;
+    struct json_value sql_v;
+    json_init(&params);
+    json_init(&sql_v);
+    json_set_array(&params);
+    json_set_str(&sql_v, sql);
+    json_push_back(&params, &sql_v);
+    json_free(&sql_v);
+    json_push_back(&params, limit);
+    json_free(limit);
+
+    json_init(result);
+    bool rc = diag_rpc_dbquery(&params, /*help=*/false, result);
+    json_free(&params);
+    return rc;
+}
+
+static int t_param_coercion(void)
+{
+    int failures = 0;
+    static const char *four_rows =
+        "SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 "
+        "UNION ALL SELECT 4)";
+
+    /* Decimal text is the CLI argv shape and must be honored as 3. */
+    struct json_value result;
+    struct json_value lv;
+    json_init(&lv);
+    json_set_str(&lv, "3");
+    bool rc = ddt_query_limit(four_rows, &lv, &result);
+    DDT_RUN("dbquery: string limit \"3\" honored as 3 rows",
+            rc && result.type == JSON_OBJ &&
+            json_get_int(json_get(&result, "row_count")) == 3);
+    json_free(&result);
+
+    /* Non-numeric text is rejected instead of silently clamping to 1. */
+    json_init(&lv);
+    json_set_str(&lv, "many");
+    rc = ddt_query_limit(four_rows, &lv, &result);
+    DDT_RUN("dbquery: non-numeric limit rejected",
+            !rc && result.type == JSON_STR &&
+            strstr(json_get_str(&result), "limit") != NULL);
+    json_free(&result);
+
+    /* A real beyond int64_t must never reach a double->int64 cast. */
+    json_init(&lv);
+    json_set_real(&lv, 1e308);
+    rc = ddt_query_limit(four_rows, &lv, &result);
+    DDT_RUN("dbquery: 1e308 limit rejected as out of integer range",
+            !rc && result.type == JSON_STR &&
+            strstr(json_get_str(&result), "limit") != NULL);
+    json_free(&result);
+
+    /* Fractional reals must be whole numbers, not truncated. */
+    json_init(&lv);
+    json_set_real(&lv, 2.5);
+    rc = ddt_query_limit(four_rows, &lv, &result);
+    DDT_RUN("dbquery: fractional limit rejected",
+            !rc && result.type == JSON_STR &&
+            strstr(json_get_str(&result), "whole number") != NULL);
+    json_free(&result);
+
+    /* The sql argument itself must be a string. */
+    struct json_value params;
+    struct json_value bad_sql;
+    json_init(&params);
+    json_init(&bad_sql);
+    json_set_array(&params);
+    json_set_int(&bad_sql, 5);
+    json_push_back(&params, &bad_sql);
+    json_free(&bad_sql);
+    json_init(&result);
+    rc = diag_rpc_dbquery(&params, /*help=*/false, &result);
+    DDT_RUN("dbquery: non-string sql rejected",
+            !rc && result.type == JSON_STR &&
+            strstr(json_get_str(&result), "sql") != NULL);
+    json_free(&result);
+    json_free(&params);
+
+    return failures;
+}
+
 int test_dbquery_secret_denylist(void)
 {
     printf("\n=== dbquery secret denylist tests ===\n");
@@ -293,6 +384,7 @@ int test_dbquery_secret_denylist(void)
     failures += t_obfuscation_denied();
     failures += t_authorizing_material_denied(&f);
     failures += t_step_failure_releases_rows();
+    failures += t_param_coercion();
 
     ddt_fixture_tear_down(&f);
     return failures;
