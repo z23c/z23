@@ -480,9 +480,6 @@ static int ai_check_fold_throughput(sqlite3 *db)
 static int ai_check_backfill_safety(sqlite3 *db, const char *dir)
 {
     int failures = 0;
-    /* ── backfill safety rails (index_fold_guard) ────────────────
-     * These are the always-on hardening: never fill the disk, never spin below
-     * a snapshot-seed floor — both surface a NAMED typed blocker. */
     {
         blocker_reset_for_testing();
 
@@ -510,8 +507,6 @@ static int ai_check_backfill_safety(sqlite3 *db, const char *dir)
                  !blocker_exists("address_index.disk_low"));
         index_fold_set_min_free_for_test(-1);   /* restore default */
 
-        /* Seed floor: with NO trusted-base-height key, an absent body is a
-         * transient gap, not a below-seed floor — no seed blocker. */
         index_fold_note_absent_body("address_index", "address_index", db, 0);
         AI_CHECK("no seed blocker without a snapshot seed",
                  !blocker_exists("address_index.below_snapshot_seed"));
@@ -543,21 +538,11 @@ static int ai_check_backfill_safety(sqlite3 *db, const char *dir)
         index_fold_note_absent_body("address_index", "address_index", db, 1500);
         AI_CHECK("above-seed absent body clears below_snapshot_seed",
                  !blocker_exists("address_index.below_snapshot_seed"));
-        /* Explicit clear is idempotent. */
         index_fold_note_absent_body("address_index", "address_index", db, 500);
         index_fold_clear_seed_blocker("address_index");
         AI_CHECK("clear_seed_blocker removes it",
                  !blocker_exists("address_index.below_snapshot_seed"));
 
-        /* ── LOCK-ORDER LAW: the seed-floor read must YIELD, never block ──
-         *
-         * This read runs on the supervisor tick-runner thread, which stamps
-         * its heartbeat only between rounds; a BLOCKING progress-store lock
-         * would park it behind the reducer drive's fold commit and starve the
-         * keepalive.
-         *
-         * Completing at all proves non-blocking. The yield counter proves the
-         * trylock path is the reason, with no timing assertion. */
         {
             struct ai_seed_lock_helper h = {
                 PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0
@@ -883,8 +868,6 @@ static int ai_check_reset_refold(sqlite3 *db)
     return failures;
 }
 
-/* Fails block 2's spend of block 1's output, after block 2's outputs are
- * written, with RAISE(`action`). TEMP: the trigger never reaches the file. */
 static bool ai_fault_spend(sqlite3 *db, const char *action)
 {
     char sql[256];
@@ -896,7 +879,6 @@ static bool ai_fault_spend(sqlite3 *db, const char *action)
     return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
 }
 
-/* Fails block 2's second output insert, after its first is written. */
 static bool ai_fault_insert(sqlite3 *db)
 {
     return sqlite3_exec(db,
@@ -918,7 +900,6 @@ static int64_t ai_cursor(sqlite3 *db)
     return address_index_get_cursor(db, &c) ? c : -2;
 }
 
-/* Full-scan oracle: rows at or below `height`. */
 static int64_t ai_rows_at_or_below(sqlite3 *db, int64_t height)
 {
     sqlite3_stmt *st = NULL;
@@ -934,8 +915,6 @@ static int64_t ai_rows_at_or_below(sqlite3 *db, int64_t height)
     return n;
 }
 
-/* The persisted cursor and count describe rows that exist: every fixture
- * block at or below the cursor has its rows, and the count is theirs. */
 static bool ai_state_matches_rows(sqlite3 *db)
 {
     int64_t cursor = ai_cursor(db);
@@ -944,11 +923,6 @@ static bool ai_state_matches_rows(sqlite3 *db)
            ai_rows_at_or_below(db, cursor) == want;
 }
 
-/* An error SQLite answers by rolling back the whole batch (RAISE(ROLLBACK)
- * stands in for FULL or IOERR): the tick persists no cursor or count for
- * the rows it lost. Blocks 1 and 2 share one batch unless its wall budget
- * ends after block 1; then block 1 commits alone and block 2 fails first in
- * the next batch. Either way the fold stops at block 2. */
 static int ai_check_rolled_back_batch(sqlite3 *db)
 {
     int failures = 0;
@@ -965,10 +939,6 @@ static int ai_check_rolled_back_batch(sqlite3 *db)
     return failures;
 }
 
-/* Block 2 fails midway twice, once in each pass, and leaves its outputs
- * above the cursor: what a failed batch commits beside the blocks before it,
- * and what a store written before the count was persisted may hold. Folding
- * block 2 then counts those rows exactly once. */
 static int ai_check_part_written_block(sqlite3 *db, struct ai_tick_fixture *f)
 {
     int failures = 0;
@@ -1055,9 +1025,6 @@ static int ai_idle_ticks(void)
     return folded;
 }
 
-/* Idle at tip, and the unknown frontier of boot (no tip_finalize stage bound
- * yet), each write nothing to progress.kv: zero changes on the handle, the
- * file and its WAL keep their size, no deep-rewind reset, no cursor move. */
 static int ai_check_idle_ticks_write_nothing(sqlite3 *db, const char *dir)
 {
     int failures = 0;
@@ -1083,6 +1050,7 @@ static int ai_check_idle_ticks_write_nothing(sqlite3 *db, const char *dir)
     AI_CHECK("unknown H*: repeated ticks fold nothing", folded == 0);
     AI_CHECK("unknown H*: no deep-rewind reset, zero progress.kv writes",
              ai_store_mark_same(&before, &after));
+
     return failures;
 }
 
@@ -1310,6 +1278,40 @@ static bool ai_reorg_upgrade(sqlite3 *db, int common)
                "(SELECT count(*) FROM txindex_checkpoints)!=1");
 }
 
+static int ai_reorg_prepare_rollback(sqlite3 *db, int common, int depth,
+                                     bool legacy)
+{
+    int failures = 0;
+    if (depth == 1 && !legacy)
+        AI_CHECK("rewind fixture has an underflowing persisted count",
+                 address_index_set_rows(db, 0));
+    if (legacy) {
+        index_fold_set_min_free_for_test(INT64_MAX);
+        AI_CHECK("first populated rewind refuses index creation on low disk",
+                 ai_reorg_exec(db, "DROP INDEX IF EXISTS address_index_height; "
+                                   "DROP INDEX IF EXISTS address_index_spent_height") &&
+                 address_index_service_tick_once() == 0 &&
+                 blocker_exists("address_index.disk_low") &&
+                 ai_reorg_empty(db, "SELECT 1 FROM sqlite_schema WHERE name IN "
+                     "('address_index_height','address_index_spent_height')"));
+        index_fold_set_min_free_for_test(0);
+    }
+    failures += ai_reorg_rollback_fault(db, common);
+    return failures;
+}
+
+static int ai_reorg_verify_clamp(sqlite3 *db, int common, int depth, bool legacy)
+{
+    int failures = 0;
+    if (depth != 1 || legacy)
+        return failures;
+    AI_CHECK("rewind clamps a negative persisted row count at zero",
+             ai_persisted_rows_are(db, 0));
+    AI_CHECK("restore the exact common-prefix count for the fresh comparison",
+             address_index_set_rows(db, common + 1));
+    return failures;
+}
+
 static int ai_check_reorg(sqlite3 *db, const char *dir, int depth, bool legacy)
 {
     int failures = 0;
@@ -1334,15 +1336,15 @@ static int ai_check_reorg(sqlite3 *db, const char *dir, int depth, bool legacy)
     AI_CHECK("install same-height replacement branch",
              ai_reorg_install(&fork, &f.ms, netdir, &old.indexes[common],
                               common, true));
-    if (depth == 1) {
+    if (depth == 1)
         ai_reorg_hstar(common);
-    }
-    failures += ai_reorg_rollback_fault(db, common);
+    failures += ai_reorg_prepare_rollback(db, common, depth, legacy);
     (void)address_index_service_tick_once();
     (void)txindex_projection_service_tick_once();
     AI_CHECK("only disconnected rows and their spend markers are removed",
              ai_reorg_at(db, common) && ai_reorg_tip_removed(db, common) &&
              ai_dump_int("resets") == resets && ai_tx_resets() == tx_resets);
+    failures += ai_reorg_verify_clamp(db, common, depth, legacy);
     AI_CHECK("remove prefix protection after rollback",
              ai_reorg_exec(db, "DROP TRIGGER ai_keep_prefix;"
                                "DROP TRIGGER tx_keep_prefix;"));

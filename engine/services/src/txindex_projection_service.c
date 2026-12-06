@@ -83,7 +83,7 @@ enum txindex_read_status txindex_projection_classify(bool found, int64_t cursor,
 /* ── one bounded fold batch (tx lock held by caller) ────────────────── */
 
 /* One batch's fold progress: how far it got, what stopped it, and the
- * monotonic clock the wall-time budget is measured against. */
+ * monotonic clock used for its elapsed-time observation. */
 struct tx_fold_state {
     int64_t start_us;
     int64_t last_good;
@@ -160,8 +160,8 @@ static int tx_load_fold_digest(sqlite3 *db, uint8_t digest[32])
 }
 
 /* Fold up to TXINDEX_BATCH_BLOCKS verified bodies above the cursor,
- * chaining each into the running digest. Stops at the first absent body
- * (coverage floor), the first DB error, or a spent wall-time budget. */
+ * chaining each into the running digest. The block cap, not the wall clock,
+ * is the commit boundary; elapsed time remains an observation. */
 static struct tx_fold_state tx_fold_batch(struct block_index *tip, sqlite3 *db,
                                           const char *datadir, int64_t cursor,
                                           int64_t hstar, uint8_t digest[32])
@@ -186,6 +186,9 @@ static struct tx_fold_state tx_fold_batch(struct block_index *tip, sqlite3 *db,
             /* Name the floor: below the snapshot seed this is a structural
              * DEPENDENCY (bodies never downloaded), above it a transient gap. */
             index_fold_note_absent_body("txindex", "txindex", db, h);
+            if (bi && bi->phashBlock)
+                index_fold_note_absent_body_hash("txindex", h,
+                                                 bi->phashBlock->data);
             break;                          /* body absent — coverage floor */
         }
         /* The indexed hash, not the body header: genesis folds an empty
@@ -204,8 +207,6 @@ static struct tx_fold_state tx_fold_batch(struct block_index *tip, sqlite3 *db,
         fs.total_added += added;
         fs.last_good = h;
         fs.folded++;
-        if (platform_time_monotonic_us() - fs.start_us >= TXINDEX_BATCH_US)
-            break;                          /* wall-time budget spent */
     }
     return fs;
 }
@@ -250,6 +251,14 @@ static int tx_publish_batch_outcome(bool commit, const struct tx_fold_state *fs,
     return commit ? fs->folded : 0;
 }
 
+static const uint8_t *tx_active_block_hash(struct active_chain *chain, int64_t h)
+{
+    if (!chain || h < 0 || h > INT32_MAX)
+        return NULL;
+    const struct block_index *bi = active_chain_at(chain, (int)h);
+    return (bi && bi->phashBlock) ? bi->phashBlock->data : NULL;
+}
+
 static int tx_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
 {
     if (tx_init_schema_once(db) != 0)
@@ -274,6 +283,9 @@ static int tx_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
     struct block_index *tip = index_fold_tip(
         &ms->chain_active, cursor, hstar, TXINDEX_BATCH_BLOCKS);
     if (!tip || tx_reconcile(db, tip, cursor))
+        return 0;
+    if (index_fold_body_retry_blocked("txindex", cursor + 1,
+                                      tx_active_block_hash(&ms->chain_active, cursor + 1)))
         return 0;
     if (cursor >= hstar) {                  /* caught up to the finalized tip */
         atomic_store(&g_tx_blocked, false);
@@ -310,6 +322,12 @@ int txindex_projection_service_tick_once(void)
     if (!txindex_projection_enabled())
         return 0;
     struct main_state *ms = app_runtime_main_state();
+    if (ms && atomic_load(&g_tx_blocked)) {
+        int64_t bh = atomic_load(&g_tx_blocked_height);
+        if (index_fold_body_retry_blocked("txindex", bh,
+                                          tx_active_block_hash(&ms->chain_active, bh)))
+            return 0;
+    }
     /* Fold on the projection handle + projection tx lock, so
      * this batch never serialises on the reducer drive's kernel tx lock. */
     sqlite3 *db = projection_store_db();
@@ -330,6 +348,16 @@ int txindex_projection_service_tick_once(void)
     return folded;
 }
 
+static bool tx_location_is_active(int64_t height, const uint8_t block_hash[32])
+{
+    struct main_state *ms = app_runtime_main_state();
+    if (!ms || height < 0 || height > INT32_MAX)
+        return false;
+    struct block_index *bi = active_chain_at(&ms->chain_active, (int)height);
+    return bi && bi->nHeight == height && bi->phashBlock &&
+           memcmp(bi->phashBlock->data, block_hash, 32) == 0;
+}
+
 enum txindex_read_status txindex_projection_read_locate(
     const uint8_t txid[32], int64_t *height_out, uint8_t block_hash_out[32],
     int64_t *tx_n_out, int64_t *cursor_out)
@@ -342,14 +370,21 @@ enum txindex_read_status txindex_projection_read_locate(
         return TXINDEX_READ_DISABLED;
     if (!projection_store_tx_trylock())
         return TXINDEX_READ_BUSY;
-    int64_t cursor = -1;
+    int64_t cursor = -1, height = -1, tx_n = -1;
+    uint8_t block_hash[32];
     (void)txindex_projection_get_cursor(db, &cursor);
-    int r = txindex_projection_lookup(db, txid, height_out, block_hash_out,
-                                      tx_n_out);
+    int r = txindex_projection_lookup(db, txid, &height, block_hash, &tx_n);
     projection_store_tx_unlock();
     if (cursor_out) *cursor_out = cursor;
     if (r < 0)
         return TXINDEX_READ_BUSY;           /* transient error — fail soft */
+    if (r == 1 && !tx_location_is_active(height, block_hash))
+        return TXINDEX_READ_BEHIND;
+    if (r == 1) {
+        if (height_out) *height_out = height;
+        if (block_hash_out) memcpy(block_hash_out, block_hash, 32);
+        if (tx_n_out) *tx_n_out = tx_n;
+    }
     int64_t hstar = (int64_t)tip_finalize_stage_cursor();
     return txindex_projection_classify(r == 1, cursor, hstar);
 }

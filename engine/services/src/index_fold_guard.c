@@ -12,6 +12,7 @@
 #include "jobs/reducer_frontier.h"          /* REDUCER_TRUSTED_BASE_HEIGHT_KEY */
 #include "services/disk_monitor.h"
 #include "primitives/block.h"
+#include "storage/body_history.h"
 #include "validation/chainstate.h"
 #include <sqlite3.h>
 #include <limits.h>
@@ -22,6 +23,7 @@
 #include "support/log_throttle.h"
 #include "platform/time_compat.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -76,6 +78,101 @@ static uint64_t fnv1a(const char *s)
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+#define INDEX_FOLD_ABSENT_RETRY_US (60LL * 1000 * 1000)
+#define INDEX_FOLD_ABSENT_SLOTS    16
+
+struct absent_retry_slot {
+    uint64_t id;
+    int64_t height;
+    int64_t retry_us;
+    bool has_hash;
+    uint8_t block_hash[32];
+};
+
+static pthread_mutex_t g_absent_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct absent_retry_slot g_absent_retry[INDEX_FOLD_ABSENT_SLOTS];
+
+static struct absent_retry_slot *absent_retry_find_locked(uint64_t id,
+                                                          bool create)
+{
+    struct absent_retry_slot *free_slot = NULL;
+    for (size_t i = 0; i < INDEX_FOLD_ABSENT_SLOTS; i++) {
+        if (g_absent_retry[i].id == id)
+            return &g_absent_retry[i];
+        if (!free_slot && g_absent_retry[i].id == 0)
+            free_slot = &g_absent_retry[i];
+    }
+    return create ? free_slot : NULL;
+}
+
+static void absent_retry_clear(const char *index_id)
+{
+    uint64_t id = fnv1a(index_id);
+    pthread_mutex_lock(&g_absent_mu);
+    struct absent_retry_slot *s = absent_retry_find_locked(id, false);
+    if (s)
+        memset(s, 0, sizeof(*s));
+    pthread_mutex_unlock(&g_absent_mu);
+}
+
+static void absent_retry_note(const char *index_id, int64_t height)
+{
+    if (strcmp(body_history_backfill_policy(), "off") != 0) {
+        absent_retry_clear(index_id);
+        return;
+    }
+    uint64_t id = fnv1a(index_id);
+    int64_t until = platform_time_monotonic_us() + INDEX_FOLD_ABSENT_RETRY_US;
+    pthread_mutex_lock(&g_absent_mu);
+    struct absent_retry_slot *s = absent_retry_find_locked(id, true);
+    if (s) {
+        s->id = id;
+        s->height = height;
+        s->retry_us = until;
+        s->has_hash = false;
+        memset(s->block_hash, 0, sizeof(s->block_hash));
+    }
+    pthread_mutex_unlock(&g_absent_mu);
+}
+
+void index_fold_note_absent_body_hash(const char *index_id, int64_t height,
+                                      const uint8_t block_hash[32])
+{
+    if (!index_id || !block_hash ||
+        strcmp(body_history_backfill_policy(), "off") != 0)
+        return;
+    uint64_t id = fnv1a(index_id);
+    pthread_mutex_lock(&g_absent_mu);
+    struct absent_retry_slot *s = absent_retry_find_locked(id, false);
+    if (s && s->height == height) {
+        memcpy(s->block_hash, block_hash, 32);
+        s->has_hash = true;
+    }
+    pthread_mutex_unlock(&g_absent_mu);
+}
+
+bool index_fold_body_retry_blocked(const char *index_id, int64_t height,
+                                   const uint8_t block_hash[32])
+{
+    if (!index_id || strcmp(body_history_backfill_policy(), "off") != 0)
+        return false;
+    uint64_t id = fnv1a(index_id);
+    int64_t now = platform_time_monotonic_us();
+    bool blocked = false;
+    pthread_mutex_lock(&g_absent_mu);
+    struct absent_retry_slot *s = absent_retry_find_locked(id, false);
+    if (s) {
+        bool hash_ok = !s->has_hash ||
+            (block_hash && memcmp(s->block_hash, block_hash, 32) == 0);
+        if (s->height == height && hash_ok && now < s->retry_us)
+            blocked = true;
+        else
+            memset(s, 0, sizeof(*s));
+    }
+    pthread_mutex_unlock(&g_absent_mu);
+    return blocked;
 }
 
 bool index_fold_disk_ok(const char *index_id, const char *subsys,
@@ -193,6 +290,7 @@ void index_fold_note_absent_body(const char *index_id, const char *subsys,
 {
     if (!index_id || !subsys)
         return;
+    absent_retry_note(index_id, absent_height);
 
     char id[BLOCKER_ID_MAX];
     /* blocker-id: *.below_snapshot_seed */
@@ -258,9 +356,27 @@ void index_fold_note_absent_body(const char *index_id, const char *subsys,
     }
 }
 
+#ifdef ZCL_TESTING
+static _Atomic uint64_t g_body_read_probes;
+uint64_t index_fold_body_read_probes_for_test(void)
+{
+    return atomic_load(&g_body_read_probes);
+}
+void index_fold_absent_retry_reset_for_test(void)
+{
+    pthread_mutex_lock(&g_absent_mu);
+    memset(g_absent_retry, 0, sizeof(g_absent_retry));
+    pthread_mutex_unlock(&g_absent_mu);
+    atomic_store(&g_body_read_probes, 0);
+}
+#endif
+
 bool index_fold_read_body(struct block *blk, const struct block_index *bi,
                           int64_t h, const char *datadir)
 {
+#ifdef ZCL_TESTING
+    atomic_fetch_add(&g_body_read_probes, 1);
+#endif
     block_init(blk);                  /* callers pass an empty block */
     if (bi && read_block_from_disk_index_pread(blk, bi, datadir))
         return true;
@@ -366,6 +482,7 @@ void index_fold_clear_seed_blocker(const char *index_id)
 {
     if (!index_id)
         return;
+    absent_retry_clear(index_id);
     char id[BLOCKER_ID_MAX];
     mk_blocker_id(id, sizeof(id), index_id, "below_snapshot_seed");
     blocker_clear(id);

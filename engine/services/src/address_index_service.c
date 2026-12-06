@@ -83,9 +83,8 @@ static struct {
     struct address_index_census scan;
 } g_ai_census;
 
-/* One census step, bounded like a fold batch (ADDRESS_INDEX_CENSUS_ROWS rows
- * AND the ADDRESS_INDEX_BATCH_US wall budget). Folding continues meanwhile;
- * *rows becomes the exact count, now persisted, once the scan completes. */
+/* Census is bounded by rows and wall time. Fold commits instead use the full
+ * block cap, keeping shared B-tree pages in one transaction. */
 static void ai_census_advance(sqlite3 *db, int64_t cursor, int64_t *rows)
 {
     if (!g_ai_census.active) {
@@ -120,23 +119,27 @@ static bool ai_rows_refresh(sqlite3 *db, int64_t cursor, int64_t *rows)
     return ok;
 }
 
-static bool ai_begin_reconcile(sqlite3 *db, enum index_fold_reorg action)
+static bool ai_begin_reconcile(sqlite3 *db, const char *datadir,
+                               enum index_fold_reorg action)
 {
     if (action == INDEX_FOLD_RETRY)
         return false;
-    if (action == INDEX_FOLD_REWIND && !address_index_ensure_rewind_indexes(db))
+    if (action == INDEX_FOLD_REWIND &&
+        (!index_fold_disk_ok("address_index", "address_index", datadir) ||
+         !address_index_ensure_rewind_indexes(db)))
         return false;
     return sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
 }
 
-static bool ai_reconcile(sqlite3 *db, struct block_index *tip, int64_t cursor)
+static bool ai_reconcile(sqlite3 *db, const char *datadir,
+                         struct block_index *tip, int64_t cursor)
 {
     struct index_fold_anchor anchor = { .height = -1 };
     enum index_fold_reorg action = index_fold_check(db, true, tip, cursor,
                                                    &anchor);
     if (action == INDEX_FOLD_CURRENT)
         return false;
-    if (!ai_begin_reconcile(db, action))
+    if (!ai_begin_reconcile(db, datadir, action))
         return true;
 
     int64_t rows = 0;
@@ -149,7 +152,7 @@ static bool ai_reconcile(sqlite3 *db, struct block_index *tip, int64_t cursor)
         ok = index_fold_delete_tail(db, true, cursor, anchor.height, &removed) &&
              address_index_get_rows(db, &rows, &found) &&
              address_index_set_cursor(db, anchor.height, anchor.digest);
-        rows = found ? rows - removed : -1;
+        rows = found ? (rows > removed ? rows - removed : 0) : -1;
         if (ok && found)
             ok = address_index_set_rows(db, rows);
     }
@@ -175,10 +178,9 @@ static bool ai_reconcile(sqlite3 *db, struct block_index *tip, int64_t cursor)
 
 static bool ai_fold_pending_blocks(struct block_index *tip, const char *datadir,
                                    sqlite3 *db, int64_t cursor, int64_t hstar,
-                                   uint8_t digest[32], int64_t start_us,
-                                   int *folded, int *total_added,
-                                   bool *blocked, int64_t *blocked_h,
-                                   int64_t *last_good)
+                                   uint8_t digest[32], int *folded,
+                                   int *total_added, bool *blocked,
+                                   int64_t *blocked_h, int64_t *last_good)
 {
     for (int64_t h = cursor + 1;
          h <= hstar && *folded < ADDRESS_INDEX_BATCH_BLOCKS; h++) {
@@ -193,6 +195,9 @@ static bool ai_fold_pending_blocks(struct block_index *tip, const char *datadir,
              * DEPENDENCY (bodies never downloaded), above it a transient gap. */
             index_fold_note_absent_body("address_index", "address_index",
                                             db, h);
+            if (bi && bi->phashBlock)
+                index_fold_note_absent_body_hash("address_index", h,
+                                                 bi->phashBlock->data);
             break;                          /* body absent — coverage floor */
         }
         int added = 0;
@@ -207,8 +212,6 @@ static bool ai_fold_pending_blocks(struct block_index *tip, const char *datadir,
         *total_added += added;
         *last_good = h;
         (*folded)++;
-        if (platform_time_monotonic_us() - start_us >= ADDRESS_INDEX_BATCH_US)
-            break;                          /* wall-time budget spent */
     }
     return true;
 }
@@ -292,9 +295,9 @@ static int ai_fold_from(sqlite3 *db, const char *datadir, struct block_index *ti
     int64_t blocked_h = -1, last_good = cursor;
 
     bool clean = ai_fold_pending_blocks(tip, datadir, db, cursor,
-                                        tip->nHeight, digest, start_us,
-                           &folded, &total_added, &blocked, &blocked_h,
-                           &last_good);
+                                        tip->nHeight, digest, &folded,
+                                        &total_added, &blocked, &blocked_h,
+                                        &last_good);
 
     bool commit = ai_try_commit_fold(db, clean ? folded : 0, last_good,
                                      digest, rows,
@@ -331,7 +334,15 @@ static int ai_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
 
     struct block_index *tip = index_fold_tip(
         &ms->chain_active, cursor, hstar, ADDRESS_INDEX_BATCH_BLOCKS);
-    if (!tip || ai_reconcile(db, tip, cursor))
+    if (!tip || ai_reconcile(db, datadir, tip, cursor))
+        return 0;
+    const struct block_index *next_bi =
+        (cursor + 1 >= 0 && cursor + 1 <= INT32_MAX)
+            ? active_chain_at(&ms->chain_active, (int)(cursor + 1))
+            : NULL;
+    const uint8_t *next_hash =
+        (next_bi && next_bi->phashBlock) ? next_bi->phashBlock->data : NULL;
+    if (index_fold_body_retry_blocked("address_index", cursor + 1, next_hash))
         return 0;
     int64_t rows = -1;
     bool rows_ok = ai_rows_refresh(db, cursor, &rows);
@@ -353,6 +364,16 @@ int address_index_service_tick_once(void)
     if (!address_index_enabled())
         return 0;
     struct main_state *ms = app_runtime_main_state();
+    if (ms && atomic_load(&g_ai_blocked)) {
+        int64_t bh = atomic_load(&g_ai_blocked_height);
+        const struct block_index *bi =
+            (bh >= 0 && bh <= INT32_MAX)
+                ? active_chain_at(&ms->chain_active, (int)bh)
+                : NULL;
+        const uint8_t *hdata = (bi && bi->phashBlock) ? bi->phashBlock->data : NULL;
+        if (index_fold_body_retry_blocked("address_index", bh, hdata))
+            return 0;
+    }
     /* Fold on the projection handle + projection tx lock, so
      * this batch never serialises on the reducer drive's kernel tx lock. */
     sqlite3 *db = projection_store_db();

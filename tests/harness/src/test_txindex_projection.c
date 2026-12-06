@@ -8,14 +8,18 @@
 #include "core/uint256.h"
 #include "config/runtime.h"
 #include "encoding/utilstrencodings.h"
+#include "jobs/address_index.h"
 #include "jobs/reducer_frontier.h"
 #include "jobs/tip_finalize_stage.h"
 #include "jobs/txindex_projection.h"
 #include "json/json.h"
+#include "platform/time_compat.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
+#include "services/address_index_service.h"
 #include "services/index_fold_guard.h"
 #include "services/txindex_projection_service.h"
+#include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
 #include "storage/projection_store.h"
 #include "util/blocker.h"
@@ -159,6 +163,364 @@ static int ti_check_unknown_hstar_inert(sqlite3 *db, const char *dir)
     app_runtime_set_current(NULL);
     (void)SetDataDir(NULL);
     main_state_free(&ms);
+    return failures;
+}
+
+static int64_t ti_status_int(bool addresses, const char *key)
+{
+    struct json_value out;
+    json_init(&out);
+    bool ok = addresses ? address_index_dump_state_json(&out, NULL)
+                        : txindex_dump_state_json(&out, NULL);
+    int64_t value = ok ? json_get_int(json_get(&out, key)) : INT64_MIN;
+    json_free(&out);
+    return value;
+}
+
+static bool ti_sql_int(sqlite3 *db, const char *sql, int64_t *out)
+{
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK;
+    if (ok && sqlite3_step(st) == SQLITE_ROW)
+        *out = sqlite3_column_int64(st, 0);
+    else
+        ok = false;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static long ti_file_bytes(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    long n = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+    fclose(fp);
+    return n;
+}
+
+static int ti_check_write_amp(sqlite3 *db, const char *dir)
+{
+    int failures = 0;
+    long wal[2] = {0};
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/progress.kv-wal", dir);
+    for (int mode = 0; mode < 2; mode++) {
+        int batch = mode == 0 ? 1 : 128;
+        TI_CHECK("write-amp schema", txindex_projection_drop(db) &&
+                 txindex_projection_ensure_schema(db));
+        sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+        for (int h = 0; h < 256; h++) {
+            if (h % batch == 0)
+                sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+            struct block b;
+            block_init(&b);
+            b.num_vtx = 1;
+            b.vtx = zcl_calloc(1, sizeof(struct transaction), "amp_tx");
+            transaction_init(&b.vtx[0]);
+            ti_set_txid(&b.vtx[0], (uint8_t)h);
+            b.vtx[0].hash.data[1] = (uint8_t)(h >> 8);
+            uint8_t bh[32] = {0}, digest[32] = {0};
+            bh[0] = (uint8_t)h;
+            int added = 0;
+            txindex_projection_put_block(db, &b, h, bh, digest, &added);
+            block_free(&b);
+            if (h % batch == batch - 1)
+                sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        }
+        TI_CHECK("write-amp rows", txindex_projection_row_count(db) == 256);
+        wal[mode] = ti_file_bytes(path);
+    }
+    printf("  txindex: WRITE_AMP per_block_wal=%ld batch_128_wal=%ld\n",
+           wal[0], wal[1]);
+    TI_CHECK("128-block commits cut WAL page amplification by over 4x",
+             wal[1] > 0 && wal[0] > wal[1] * 4);
+    return failures;
+}
+
+static int ti_check_stale_read(sqlite3 *db, const struct block *blk,
+                               const uint8_t block_hash[32],
+                               const uint8_t digest[32])
+{
+    int failures = 0;
+    struct main_state ms;
+    struct app_runtime_context runtime = {0};
+    struct block_index chain[101];
+    struct uint256 hashes[101];
+    main_state_init(&ms);
+    runtime.main_state = &ms;
+    bool installed = true;
+    for (int h = 0; h <= 100; h++) {
+        memset(&hashes[h], 0, sizeof(hashes[h]));
+        hashes[h].data[0] = (uint8_t)(h + 1);
+        block_index_init(&chain[h]);
+        chain[h].nHeight = h;
+        chain[h].phashBlock = &hashes[h];
+        chain[h].pprev = h ? &chain[h - 1] : NULL;
+        if (!active_chain_install_tip_slot(&ms.chain_active, &chain[h]))
+            installed = false;
+    }
+    memcpy(hashes[100].data, block_hash, 32);
+    app_runtime_set_current(&runtime);
+    uint8_t fold_digest[32] = {0};
+    int added = 0;
+    TI_CHECK("stale read fixture", installed && txindex_projection_drop(db) &&
+             txindex_projection_ensure_schema(db) &&
+             txindex_projection_put_block(db, blk, 100, block_hash,
+                                          fold_digest, &added) &&
+             txindex_projection_set_cursor(db, 101, digest));
+    int64_t height = -1, tx_n = -1, cursor = -1;
+    uint8_t located[32];
+    TI_CHECK("active read_locate returns FOUND",
+             txindex_projection_read_locate(blk->vtx[0].hash.data, &height,
+                 located, &tx_n, &cursor) == TXINDEX_READ_FOUND &&
+             ti_location_with_hash_is(height, tx_n, located, 100, 0, block_hash));
+    hashes[100].data[0] ^= 0xff;
+    height = 7;
+    tx_n = 7;
+    memset(located, 0x55, sizeof(located));
+    TI_CHECK("reorg-stale read_locate fails soft instead of serving a location",
+             txindex_projection_read_locate(blk->vtx[0].hash.data, &height,
+                 located, &tx_n, &cursor) == TXINDEX_READ_BEHIND);
+    TI_CHECK("stale read_locate leaves location outputs untouched",
+             height == 7 && tx_n == 7 && located[0] == 0x55 &&
+             located[31] == 0x55 && cursor == 101);
+    app_runtime_set_current(NULL);
+    main_state_free(&ms);
+    return failures;
+}
+
+#define TI_CHAIN_TIP 128
+#define TI_BLOCK_TXS 16
+#define TI_PROFILE_DELAY_US 400
+
+static bool ti_install_chain(struct main_state *ms, const char *datadir,
+                             struct block_index chain[TI_CHAIN_TIP + 1],
+                             struct uint256 hashes[TI_CHAIN_TIP + 1])
+{
+    unsigned char magic[4] = {0x24, 0xe9, 0x27, 0x64};
+    for (int h = 0; h <= TI_CHAIN_TIP; h++) {
+        struct block b;
+        block_init(&b);
+        b.header.nVersion = 4;
+        b.header.nBits = 0x2000ffff;
+        b.num_vtx = TI_BLOCK_TXS;
+        b.vtx = zcl_calloc(TI_BLOCK_TXS, sizeof(struct transaction), "batch_tx");
+        for (int ti = 0; ti < TI_BLOCK_TXS; ti++) {
+            transaction_init(&b.vtx[ti]);
+            ti_set_txid(&b.vtx[ti], (uint8_t)ti);
+            b.vtx[ti].num_vout = 1;
+            b.vtx[ti].vout = zcl_calloc(1, sizeof(struct tx_out), "batch_out");
+            b.vtx[ti].vout[0].value = h * TI_BLOCK_TXS + ti + 1;
+        }
+        if (h) b.header.hashPrevBlock = hashes[h - 1];
+        struct disk_block_pos pos = {.nFile = -1, .nPos = 0};
+        bool ok = write_block_to_disk(&b, &pos, datadir, magic);
+        block_header_get_hash(&b.header, &hashes[h]);
+        block_free(&b);
+        block_index_init(&chain[h]);
+        chain[h].nHeight = h;
+        chain[h].nStatus |= BLOCK_HAVE_DATA;
+        chain[h].phashBlock = &hashes[h];
+        chain[h].pprev = h ? &chain[h - 1] : NULL;
+        block_index_disk_pos_store(&chain[h], pos.nFile, pos.nPos);
+        if (!ok || !active_chain_install_tip_slot(&ms->chain_active, &chain[h]))
+            return false;
+    }
+    return true;
+}
+
+static int ti_fold_delay(unsigned type, void *ctx, void *p, void *x)
+{
+    (void)ctx; (void)p; (void)x;
+    if (type == SQLITE_TRACE_PROFILE) {
+        int64_t end = platform_time_monotonic_us() + TI_PROFILE_DELAY_US;
+        while (platform_time_monotonic_us() < end) { }
+    }
+    return 0;
+}
+
+static bool ti_fold_both_to(sqlite3 *db, int64_t height)
+{
+    for (int i = 0; i < 4; i++) {
+        (void)address_index_service_tick_once();
+        (void)txindex_projection_service_tick_once();
+        int64_t ai = -1, tx = -1;
+        if (address_index_get_cursor(db, &ai) &&
+            txindex_projection_get_cursor(db, &tx) && ai == height && tx == height)
+            return true;
+    }
+    return false;
+}
+
+static int ti_count_sql(void *ctx, int action, const char *a, const char *b,
+                        const char *c, const char *d)
+{
+    (void)action; (void)a; (void)b; (void)c; (void)d;
+    (*(int *)ctx)++;
+    return SQLITE_OK;
+}
+
+static int ti_check_reorg_bypass(sqlite3 *db,
+                                 struct block_index chain[TI_CHAIN_TIP + 1],
+                                 const struct uint256 *orig_hash)
+{
+    int failures = 0;
+    int64_t ai = -1, tx = -1;
+    chain[1].phashBlock = orig_hash;
+    chain[1].nStatus |= BLOCK_HAVE_DATA;
+    int reorg_folded = address_index_service_tick_once();
+    reorg_folded += txindex_projection_service_tick_once();
+    TI_CHECK("reorg at blocked height bypasses 60s hold immediately",
+             reorg_folded > 0 &&
+             address_index_get_cursor(db, &ai) &&
+             txindex_projection_get_cursor(db, &tx) && ai == 2 && tx == 2);
+    return failures;
+}
+
+static int ti_check_missing_backoff(sqlite3 *db,
+                                    struct block_index chain[TI_CHAIN_TIP + 1])
+{
+    int failures = 0;
+    TI_CHECK("missing-body schemas", address_index_drop(db) &&
+             address_index_ensure_schema(db) && txindex_projection_drop(db) &&
+             txindex_projection_ensure_schema(db));
+    const struct uint256 *orig_hash = chain[1].phashBlock;
+    struct uint256 alt_hash = *orig_hash;
+    alt_hash.data[0] ^= 0xff;
+    chain[1].phashBlock = &alt_hash;
+    chain[1].nStatus &= ~BLOCK_HAVE_DATA;
+    setenv("ZCL_BODY_HISTORY_BACKFILL_MODE", "off", 1);
+    index_fold_absent_retry_reset_for_test();
+    address_index_service_set_hstar_for_test(2);
+    txindex_projection_service_set_hstar_for_test(2);
+    int first = address_index_service_tick_once();
+    first += txindex_projection_service_tick_once();
+    uint64_t probes = index_fold_body_read_probes_for_test();
+    sqlite3_int64 changes = sqlite3_total_changes64(db);
+    int folded = 0, sql_calls = 0;
+    sqlite3_set_authorizer(db, ti_count_sql, &sql_calls);
+    for (int i = 0; i < 16; i++) {
+        folded += address_index_service_tick_once();
+        folded += txindex_projection_service_tick_once();
+    }
+    sqlite3_set_authorizer(db, NULL, NULL);
+    int64_t ai = -1, tx = -1;
+    TI_CHECK("missing bodies commit only the readable prefix", first == 2 &&
+             address_index_get_cursor(db, &ai) &&
+             txindex_projection_get_cursor(db, &tx) && ai == 0 && tx == 0);
+    TI_CHECK("backfill-off ticks make no SQL, body probes, or writes",
+             folded == 0 && sql_calls == 0 &&
+             index_fold_body_read_probes_for_test() == probes &&
+             sqlite3_total_changes64(db) == changes);
+    /* A reorg replacing the absent block at height 1 must bypass the 60s hold
+     * immediately without resetting the timer. */
+    failures += ti_check_reorg_bypass(db, chain, orig_hash);
+    unsetenv("ZCL_BODY_HISTORY_BACKFILL_MODE");
+    index_fold_absent_retry_reset_for_test();
+    return failures;
+}
+
+static int ti_check_deep_reset(sqlite3 *db, struct main_state *ms)
+{
+    int failures = 0;
+    TI_CHECK("deep-reset schemas", address_index_drop(db) &&
+             address_index_ensure_schema(db) && txindex_projection_drop(db) &&
+             txindex_projection_ensure_schema(db));
+    address_index_service_set_hstar_for_test(TI_CHAIN_TIP);
+    txindex_projection_service_set_hstar_for_test(TI_CHAIN_TIP);
+    TI_CHECK("deep-reset original chain folds", ti_fold_both_to(db, TI_CHAIN_TIP));
+    int64_t ai_resets = ti_status_int(true, "resets");
+    int64_t tx_resets = ti_status_int(false, "resets");
+    struct block_index replacement[TI_CHAIN_TIP + 1];
+    struct uint256 hashes[TI_CHAIN_TIP + 1];
+    bool installed = true;
+    for (int h = 0; h <= TI_CHAIN_TIP; h++) {
+        memset(&hashes[h], 0xd5, sizeof(hashes[h]));
+        hashes[h].data[0] = (uint8_t)h;
+        block_index_init(&replacement[h]);
+        replacement[h].nHeight = h;
+        replacement[h].phashBlock = &hashes[h];
+        replacement[h].pprev = h ? &replacement[h - 1] : NULL;
+        if (!active_chain_install_tip_slot(&ms->chain_active, &replacement[h]))
+            installed = false;
+    }
+    TI_CHECK("deep-reset replacement chain installs", installed);
+    (void)address_index_service_tick_once();
+    (void)txindex_projection_service_tick_once();
+    int64_t ai = -2, tx = -2;
+    TI_CHECK("over-128 reorg resets the address cursor",
+             address_index_get_cursor(db, &ai) && ai == -1);
+    TI_CHECK("over-128 reorg resets the txindex cursor",
+             txindex_projection_get_cursor(db, &tx) && tx == -1);
+    TI_CHECK("over-128 reset removes all projection rows",
+             address_index_row_count(db) == 0 && txindex_projection_row_count(db) == 0);
+    TI_CHECK("over-128 reset is counted once per projection",
+             ti_status_int(true, "resets") == ai_resets + 1 &&
+             ti_status_int(false, "resets") == tx_resets + 1);
+    return failures;
+}
+
+static int ti_check_full_batch(sqlite3 *db, const char *dir)
+{
+    int failures = 0;
+    struct main_state ms;
+    struct app_runtime_context runtime = {0};
+    struct block_index chain[TI_CHAIN_TIP + 1];
+    struct uint256 hashes[TI_CHAIN_TIP + 1];
+    main_state_init(&ms);
+    runtime.main_state = &ms;
+    bool up = SetDataDir(dir);
+    char netdir[1024];
+    GetDataDir(true, netdir, sizeof(netdir));
+    app_runtime_set_current(&runtime);
+    index_fold_set_min_free_for_test(0);
+    TI_CHECK("full-batch datadir", up);
+    TI_CHECK("full-batch chain", ti_install_chain(&ms, netdir, chain, hashes));
+    TI_CHECK("full-batch schema", txindex_projection_drop(db) &&
+             txindex_projection_ensure_schema(db));
+    txindex_projection_service_set_hstar_for_test(TI_CHAIN_TIP);
+    sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, ti_fold_delay, NULL);
+    int folded = txindex_projection_service_tick_once();
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+    TI_CHECK("soft wall clock does not fragment the 128-block commit",
+             folded == TI_CHAIN_TIP);
+    TI_CHECK("full batch commits every row",
+             txindex_projection_row_count(db) == TI_CHAIN_TIP * TI_BLOCK_TXS);
+    failures += ti_check_missing_backoff(db, chain);
+    failures += ti_check_deep_reset(db, &ms);
+    address_index_service_set_hstar_for_test(-1);
+    txindex_projection_service_set_hstar_for_test(-1);
+    app_runtime_set_current(NULL);
+    index_fold_set_min_free_for_test(-1);
+    (void)SetDataDir(NULL);
+    main_state_free(&ms);
+    return failures;
+}
+
+static int ti_check_overwritten_spend(sqlite3 *db)
+{
+    int failures = 0;
+    TI_CHECK("undo schema", address_index_ensure_schema(db));
+    TI_CHECK("overwritten spend fixture", sqlite3_exec(db,
+        "DELETE FROM address_index;"
+        "INSERT INTO address_index(scripthash,txid,vout,height,value,script_type) "
+        "VALUES(x'aa',x'bb',0,100,1,0);"
+        "UPDATE address_index SET spent_height=101,spent_by_txid=x'cc';"
+        "UPDATE address_index SET spent_height=102,spent_by_txid=x'dd';",
+        NULL, NULL, NULL) == SQLITE_OK);
+    int64_t n = 0;
+    TI_CHECK("overwritten spend saves the first spend",
+             ti_sql_int(db, "SELECT count(*) FROM address_index_spend_undo "
+                 "WHERE old_height=101 AND old_txid=x'cc'", &n) && n == 1);
+    int64_t removed = 0;
+    TI_CHECK("overwritten-spend rewind succeeds",
+             index_fold_delete_tail(db, true, 102, 101, &removed));
+    TI_CHECK("overwritten-spend rewind restores the first spender",
+             ti_sql_int(db, "SELECT count(*) FROM address_index WHERE "
+                 "spent_height=101 AND spent_by_txid=x'cc'", &n) && n == 1);
+    TI_CHECK("overwritten-spend rewind consumes undo",
+             ti_sql_int(db, "SELECT count(*) FROM address_index_spend_undo", &n) &&
+             n == 0);
     return failures;
 }
 
@@ -435,7 +797,11 @@ int test_txindex_projection(void)
         blocker_reset_for_testing();
     }
 
+    failures += ti_check_stale_read(db, &blk100, bh100, digest_full);
     failures += ti_check_unknown_hstar_inert(db, dir);
+    failures += ti_check_full_batch(db, dir);
+    failures += ti_check_overwritten_spend(db);
+    failures += ti_check_write_amp(db, dir);
 
     /* cleanup */
     for (size_t i = 0; i < blk100.num_vtx; i++)
@@ -445,6 +811,6 @@ int test_txindex_projection(void)
     free(blk101.vtx);
     projection_store_close();
     progress_store_close();
-    test_cleanup_tmpdir(dir);
+    (void)test_rm_rf_recursive(dir);
     return failures;
 }
