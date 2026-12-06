@@ -3278,10 +3278,12 @@ ZCL_WINDOWS_ACCEPTANCE_AR ?= $(if \
 # acceptance dir from the same vendored amalgamation, so this gate depends on
 # nothing being installed on the host. Warnings are off for this translation
 # unit only -- it is vendored third-party source, and the strict flags below
-# still apply to every file we wrote.
+# still apply to every file we wrote. The compile goes through the compile
+# cache when one is wired (empty under ZCL_USE_CCACHE=0, so it is then direct);
+# the cache keys on the compiler identity and the exact flags.
 $(ZCL_WINDOWS_ACCEPTANCE_SQLITE): vendor/sqlite3.c
 	@mkdir -p $(@D)
-	$(ZCL_WINDOWS_ACCEPTANCE_CC) -std=c2x -O2 -w $(ZCL_WINDOWS_API_FLOOR) \
+	$(ZCL_CCACHE_BIN) $(ZCL_WINDOWS_ACCEPTANCE_CC) -std=c2x -O2 -w $(ZCL_WINDOWS_API_FLOOR) \
 		-DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_LOAD_EXTENSION \
 		-DSQLITE_THREADSAFE=1 -c vendor/sqlite3.c -o $(@D)/sqlite3.o
 	$(ZCL_WINDOWS_ACCEPTANCE_AR) rcs $@ $(@D)/sqlite3.o
