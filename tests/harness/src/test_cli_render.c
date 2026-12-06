@@ -2905,6 +2905,178 @@ static int test_pcn_gpu_unavailable(void)
     return failures;
 }
 
+static int test_pcn_pairing_render(void)
+{
+    static const struct {
+        const char *doc;
+        const char *title;
+        const char *detail;
+        size_t identifier_len;
+    } cases[] = {
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.fleet_nodes_table.v1\",\"data\":{"
+            "\"node_count\":0,\"pairing_count\":0,\"rows\":[]"
+            "}}",
+            "Paired machines", "No paired machines yet -- run",
+            0,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.fleet_nodes_table.v1\",\"data\":{"
+            "\"node_count\":1,\"pairing_count\":1,\"rows\":[{"
+            "\"peer_master_fingerprint\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"pairings\":[{"
+            "\"pairing_id\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"peer_noise_fingerprint\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"state\":\"revoked\",\"capability_mask\":3,\"expires_at\":1700000000}]}]"
+            "}}",
+            "State: revoked", "Scope: Confined terminal",
+            64,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.mesh.pairing.plan.v1\",\"data\":{"
+            "\"peer_addr\":\"host:8023\",\"peer_noise_fingerprint_sha3\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"peer_master_pubkey\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"pairing_id\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"would_expire_at\":1700000000,\"capability_mask\":1"
+            "}}",
+            "Pairing preview", "--fingerprint",
+            64,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.mesh.pairing.commit.v1\",\"data\":{"
+            "\"pairing\":{\"pairing_id\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"peer_master_fingerprint\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"peer_noise_fingerprint\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"state\":\"active\",\"capability_mask\":1,\"expires_at\":1700000000}"
+            "}}",
+            "State: active", "Next: z23 ops mesh pair list",
+            64,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.mesh.pairing.list.v1\",\"data\":{"
+            "\"total\":1,\"truncated\":false,\"pairings\":[{\"pairing_id\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"peer_master_fingerprint\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"peer_noise_fingerprint\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"state\":\"expired\",\"capability_mask\":1,\"expires_at\":1700000000}]"
+            "}}",
+            "Machine pairings: 1", "State: expired",
+            64,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.mesh.pairing.revoke.v1\",\"data\":{"
+            "\"status\":\"planned\",\"state\":\"active\",\"pairing_id\":"
+            "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+            ",\"expires_at\":1700000000,\"confirmation\":"
+            "\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\""
+            "}}",
+            "Revoke pairing preview", "Confirmation:",
+            112,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.ops_mesh_join_status.v1\",\"data\":{"
+            "\"endpoint\":\"host:8023\",\"state\":\"active\",\"peered\":true"
+            "}}",
+            "Peer handshake complete", "Next: z23 ops mesh pair plan",
+            0,
+        },
+        {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.ops_mesh_join_status.v1\",\"data\":{"
+            "\"endpoint\":\"host:8023\",\"state\":\"\",\"peered\":false"
+            "}}",
+            "Peer handshake pending", "join_status",
+            0,
+        },
+    };
+    int failures = 0;
+    TEST("PCN pairing cards preserve fingerprints and tokens at 40 and 80 columns") {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            for (int width = 40; width <= 80; width += 40) {
+                struct zcl_cli_render_env e = cr_env(width, false);
+                const char *doc = cases[i].doc;
+                char out[1024];
+                ASSERT(zcl_cli_render_doc(doc, strlen(doc), NULL, &e,
+                                          out, sizeof(out)) > 0);
+                ASSERT(cr_ascii_lines_within(out, (size_t)width));
+                ASSERT(strstr(out, cases[i].title) != NULL);
+                ASSERT(strstr(out, cases[i].detail) != NULL);
+                if (i == 0 && width == 80)
+                    ASSERT(strstr(out, "No paired machines yet -- run z23 ops mesh pair plan"));
+                if (cases[i].identifier_len == 64) {
+                    const char *fingerprint = width == 80
+                        ? "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        : "0123456789abcdef0123456789abcdef01234567\n89abcdef0123456789abcdef";
+                    ASSERT(strstr(out, fingerprint) != NULL);
+                }
+                if (cases[i].identifier_len == 112) {
+                    const char *token = width == 80
+                        ? "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\nfedcba9876543210fedcba9876543210"
+                        : "fedcba9876543210fedcba9876543210fedcba98\n"
+                          "76543210fedcba9876543210fedcba9876543210\nfedcba9876543210fedcba9876543210";
+                    ASSERT(strstr(out, token) != NULL);
+                }
+            }
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_pcn_pairing_refuse(void)
+{
+    const char *valid = "{\"data_schema\":\"zcl.ops_mesh_join_status.v1\","
+        "\"data\":{\"endpoint\":\"host:8023\",\"state\":\"active\",\"peered\":true}}";
+    const char *bad[] = {
+        "{\"data_schema\":\"zcl.ops_mesh_join_status.v1\","
+        "\"data\":{\"endpoint\":\"host:8023\",\"state\":\"active\",\"peered\":\"true\"}}",
+        "{\"data_schema\":\"zcl.ops_mesh_join_status.v2\","
+        "\"data\":{\"endpoint\":\"host:8023\",\"state\":\"active\",\"peered\":true}}",
+        "{\"data\":{\"schema\":\"zcl.ops_mesh_join_status.v1\","
+        "\"endpoint\":\"host:8023\",\"state\":\"active\",\"peered\":true}}",
+    };
+    int failures = 0;
+    TEST("PCN pairing cards decline machine output, short buffers and malformed shapes") {
+        struct zcl_cli_render_env e = cr_env(40, false);
+        struct json_value root = {0};
+        char out[256];
+        ASSERT(json_read(&root, valid, strlen(valid)));
+        e.human = false;
+        size_t machine = zcl_cli_render_pcn(&root, &e, out, sizeof(out));
+        e.human = true;
+        size_t short_buffer = zcl_cli_render_pcn(&root, &e, out, 8);
+        json_free(&root);
+        ASSERT_EQ(machine, 0);
+        ASSERT_EQ(short_buffer, 0);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+            ASSERT(json_read(&root, bad[i], strlen(bad[i])));
+            size_t wrote = zcl_cli_render_pcn(&root, &e, out, sizeof(out));
+            json_free(&root);
+            ASSERT_EQ(wrote, 0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_pcn_link_render(void)
 {
     int failures = 0;
@@ -2951,7 +3123,7 @@ static int test_pcn_link_render(void)
         ASSERT(strstr(out, "slow reason: packet loss detected (>=5%~") != NULL);
         PASS();
     } _test_next:;
-    return failures;
+    return failures + test_pcn_pairing_render() + test_pcn_pairing_refuse();
 }
 
 static int test_pcn_route_render(void)

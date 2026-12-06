@@ -2,7 +2,7 @@
  *
  * cli_render_pcn - bounded ASCII presentation of Z23 Personal Compute
  * Network machine vitals, one-box vitals, fleet doctor, connection
- * diagnostics and job placement.
+ * diagnostics, machine pairing and job placement.
  * Canonical JSON is computed first and remains unchanged. Unrecognized or
  * oversized output returns 0 so the caller prints that JSON. */
 
@@ -969,7 +969,298 @@ static bool pcn_place_schema(struct pcn_buf *b,
     return true;
 }
 
-static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env,
+static const char pcn_pair_empty[] =
+    "No paired machines yet -- run z23 ops mesh pair plan";
+
+static void pcn_pair_hint(struct pcn_buf *b, size_t width, const char *text)
+{
+    /* Leave room for pcn_wrapped's continuation indent. */
+    pcn_wrapped(b, "", text, width - 2);
+}
+
+static const char *pcn_pair_hex(const struct json_value *obj, const char *key,
+                                size_t length)
+{
+    const char *value = pcn_str(obj, key);
+    return value && strlen(value) == length &&
+           strspn(value, "0123456789abcdef") == length ? value : NULL;
+}
+
+static const struct json_value *pcn_pair_array(const struct json_value *obj,
+                                               const char *key)
+{
+    const struct json_value *value = json_get(obj, key);
+    return value && value->type == JSON_ARR ? value : NULL;
+}
+
+static bool pcn_pair_bool(const struct json_value *obj, const char *key,
+                          bool *out)
+{
+    const struct json_value *value = json_get(obj, key);
+    if (!value || value->type != JSON_BOOL)
+        return false;
+    *out = json_get_bool(value);
+    return true;
+}
+
+static bool pcn_pair_state(const char *state)
+{
+    return state && (strcmp(state, "active") == 0 ||
+                     strcmp(state, "expired") == 0 ||
+                     strcmp(state, "revoked") == 0);
+}
+
+/* Keep identifiers contiguous at 80 columns, and preserve every byte at
+ * narrower widths. Reject text that could inject terminal control bytes. */
+static bool pcn_pair_value(struct pcn_buf *b, size_t width, const char *label,
+                           const char *value)
+{
+    if (!value)
+        return false;
+    size_t length = strlen(value);
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x20 || c > 0x7e)
+            return false;
+    }
+    if (strlen(label) + 1 + length <= width) {
+        pcn_printf(b, "%s %s\n", label, value);
+        return true;
+    }
+    pcn_printf(b, "%s\n", label);
+    while (length && !b->overflow) {
+        size_t take = length < width ? length : width;
+        pcn_printf(b, "%.*s\n", (int)take, value);
+        value += take;
+        length -= take;
+    }
+    return true;
+}
+
+static bool pcn_pair_scope(struct pcn_buf *b, const struct json_value *record)
+{
+    /* Wire capability bits from models/mesh_pairing.h. */
+    const int64_t status_read = 1, terminal_exec = 2, guest_channel = 8;
+    int64_t mask;
+    if (!pcn_int(record, "capability_mask", &mask) || mask <= 0 ||
+        (mask & ~(status_read | terminal_exec | guest_channel)) != 0)
+        return false;
+    if (mask & status_read)
+        pcn_puts(b, "  Scope: Read status\n");
+    if (mask & terminal_exec)
+        pcn_puts(b, "  Scope: Confined terminal\n");
+    if (mask & guest_channel)
+        pcn_puts(b, "  Scope: Guest channel\n");
+    return true;
+}
+
+static bool pcn_pair_record(struct pcn_buf *b, size_t width,
+                            const struct json_value *record,
+                            const char *group_master)
+{
+    const char *master = group_master ? group_master :
+        pcn_pair_hex(record, "peer_master_fingerprint", 64);
+    const char *noise = pcn_pair_hex(record, "peer_noise_fingerprint", 64);
+    const char *id = pcn_pair_hex(record, "pairing_id", 64);
+    const char *state = pcn_str(record, "state");
+    int64_t expiry;
+    if (!master || !noise || !id || !pcn_pair_state(state) ||
+        !pcn_int(record, "expires_at", &expiry) || expiry <= 0)
+        return false;
+    if (!group_master)
+        (void)pcn_pair_value(b, width, "Master ID:", master);
+    (void)pcn_pair_value(b, width, "Noise ID:", noise);
+    (void)pcn_pair_value(b, width, "Pairing ID:", id);
+    pcn_printf(b, "  State: %s\n", state);
+    pcn_printf(b, "  Expires (Unix): %lld\n", (long long)expiry);
+    return pcn_pair_scope(b, record);
+}
+
+static bool pcn_pair_records(struct pcn_buf *b, size_t width,
+                             const struct json_value *records,
+                             const char *group_master)
+{
+    for (size_t i = 0; i < json_size(records); ++i) {
+        if (b->overflow ||
+            !pcn_pair_record(b, width, json_at(records, i), group_master))
+            return false;
+    }
+    return true;
+}
+
+static bool pcn_pair_machine(struct pcn_buf *b, size_t width,
+                             const struct json_value *row, size_t *remaining)
+{
+    const char *master = pcn_pair_hex(row, "peer_master_fingerprint", 64);
+    const struct json_value *records = pcn_pair_array(row, "pairings");
+    size_t count = json_size(records);
+    if (!master || !records || count == 0 || count > *remaining)
+        return false;
+    *remaining -= count;
+    pcn_puts(b, "\n");
+    (void)pcn_pair_value(b, width, "Master ID:", master);
+    return pcn_pair_records(b, width, records, master);
+}
+
+static bool pcn_pair_nodes(struct pcn_buf *b, size_t width,
+                           const struct json_value *data)
+{
+    const struct json_value *rows = pcn_pair_array(data, "rows");
+    int64_t nodes, count;
+    if (!rows || !pcn_int(data, "node_count", &nodes) ||
+        !pcn_int(data, "pairing_count", &count) ||
+        nodes < 0 || count < nodes || count > 64 ||
+        (size_t)nodes != json_size(rows))
+        return false;
+    pcn_puts(b, "Paired machines\n");
+    pcn_printf(b, "Machines: %lld   Pairings: %lld\n",
+               (long long)nodes, (long long)count);
+    if (count == 0)
+        pcn_pair_hint(b, width, pcn_pair_empty);
+    size_t remaining = (size_t)count;
+    for (size_t i = 0; i < json_size(rows); ++i) {
+        if (!pcn_pair_machine(b, width, json_at(rows, i), &remaining))
+            return false;
+    }
+    return remaining == 0;
+}
+
+static bool pcn_pair_list(struct pcn_buf *b, size_t width,
+                          const struct json_value *data)
+{
+    const struct json_value *records = pcn_pair_array(data, "pairings");
+    int64_t total;
+    bool truncated;
+    if (!records || !pcn_int(data, "total", &total) || total < 0 ||
+        !pcn_pair_bool(data, "truncated", &truncated))
+        return false;
+    size_t shown = json_size(records);
+    if (shown > 64 || (int64_t)shown > total ||
+        truncated != ((int64_t)shown < total))
+        return false;
+    pcn_printf(b, "Machine pairings: %lld\n", (long long)total);
+    if (total == 0)
+        pcn_pair_hint(b, width, pcn_pair_empty);
+    else if (truncated)
+        pcn_printf(b, "Showing %zu recorded pairings\n", shown);
+    return pcn_pair_records(b, width, records, NULL);
+}
+
+static bool pcn_pair_plan(struct pcn_buf *b, size_t width,
+                          const struct json_value *data)
+{
+    const char *addr = pcn_str(data, "peer_addr");
+    const char *noise = pcn_pair_hex(data, "peer_noise_fingerprint_sha3", 64);
+    const char *master = pcn_pair_hex(data, "peer_master_pubkey", 64);
+    const char *id = pcn_pair_hex(data, "pairing_id", 64);
+    const struct json_value *existing = json_get(data, "existing_state");
+    const char *state = pcn_str(data, "existing_state");
+    int64_t expiry;
+    if (!addr || !*addr || !noise || !master || !id ||
+        (existing && !pcn_pair_state(state)) ||
+        !pcn_int(data, "would_expire_at", &expiry) || expiry <= 0)
+        return false;
+    pcn_puts(b, "Pairing preview\n");
+    if (!pcn_pair_value(b, width, "Peer:", addr))
+        return false;
+    (void)pcn_pair_value(b, width, "Noise ID:", noise);
+    (void)pcn_pair_value(b, width, "Master key:", master);
+    (void)pcn_pair_value(b, width, "Pairing ID:", id);
+    pcn_printf(b, "Current state: %s\n", state ? state : "new pairing");
+    pcn_printf(b, "Would expire (Unix): %lld\n", (long long)expiry);
+    return pcn_pair_scope(b, data);
+}
+
+static bool pcn_pair_preview(struct pcn_buf *b, size_t width,
+                             const struct json_value *data)
+{
+    if (!pcn_pair_plan(b, width, data))
+        return false;
+    const char *role = pcn_pair_hex(data, "peer_online_key_role_fp", 64);
+    if (json_get(data, "peer_online_key_role_fp") && !role)
+        return false;
+    if (role)
+        (void)pcn_pair_value(b, width, "Online role ID:", role);
+    const char *state = pcn_str(data, "existing_state");
+    if (state && strcmp(state, "revoked") == 0) {
+        pcn_puts(b, "This pairing ID stays revoked.\n");
+        return true;
+    }
+    pcn_pair_hint(b, width, "On the other machine, run z23 ops mesh identity.");
+    pcn_pair_hint(b, width, "Compare the full Noise IDs out of band.");
+    pcn_pair_hint(b, width, "If they match, run z23 ops mesh pair commit "
+                  "with --peer and --fingerprint set to the Noise ID above.");
+    return true;
+}
+
+static bool pcn_pair_commit(struct pcn_buf *b, size_t width,
+                            const struct json_value *data)
+{
+    const struct json_value *record = json_get(data, "pairing");
+    pcn_puts(b, "Pairing saved\n");
+    if (record) {
+        if (!pcn_pair_record(b, width, record, NULL))
+            return false;
+    } else {
+        const char *id = pcn_pair_hex(data, "pairing_id", 64);
+        if (!pcn_pair_value(b, width, "Pairing ID:", id))
+            return false;
+        pcn_puts(b, "Saved record details unavailable.\n");
+    }
+    pcn_puts(b, "Next: z23 ops mesh pair list\n");
+    return true;
+}
+
+static bool pcn_pair_revoke(struct pcn_buf *b, size_t width,
+                            const struct json_value *data)
+{
+    const char *status = pcn_str(data, "status");
+    const char *state = pcn_str(data, "state");
+    const char *id = pcn_pair_hex(data, "pairing_id", 64);
+    const char *token = pcn_pair_hex(data, "confirmation", 112);
+    if (!status || !state || !id || !token)
+        return false;
+    if (strcmp(status, "revoked") == 0 && strcmp(state, "revoked") == 0) {
+        pcn_puts(b, "Pairing revoked\n");
+        (void)pcn_pair_value(b, width, "Pairing ID:", id);
+        pcn_puts(b, "Next: z23 ops mesh pair list\n");
+        return true;
+    }
+    int64_t expiry;
+    if (strcmp(status, "planned") != 0 || strcmp(state, "active") != 0 ||
+        !pcn_int(data, "expires_at", &expiry) || expiry <= 0)
+        return false;
+    pcn_puts(b, "Revoke pairing preview\nState: active\n");
+    (void)pcn_pair_value(b, width, "Pairing ID:", id);
+    pcn_printf(b, "Confirm by (Unix): %lld\n", (long long)expiry);
+    (void)pcn_pair_value(b, width, "Confirmation:", token);
+    pcn_pair_hint(b, width, "To revoke, run z23 ops mesh pair revoke with "
+                  "--pairing-id and --confirm set to the values above.");
+    return true;
+}
+
+static bool pcn_pair_join(struct pcn_buf *b, size_t width,
+                          const struct json_value *data)
+{
+    const char *endpoint = pcn_str(data, "endpoint");
+    const char *state = pcn_str(data, "state");
+    bool peered;
+    if (!endpoint || !state || !pcn_pair_bool(data, "peered", &peered))
+        return false;
+    pcn_puts(b, peered ? "Peer handshake complete\n" : "Peer handshake pending\n");
+    if (*endpoint && !pcn_pair_value(b, width, "Peer:", endpoint))
+        return false;
+    if (*state && !pcn_pair_value(b, width, "Connection state:", state))
+        return false;
+    if (peered)
+        pcn_puts(b, "Next: z23 ops mesh pair plan\n");
+    else
+        pcn_pair_hint(b, width, "Check the peer is online, then run "
+                      "z23 ops mesh join_status.");
+    return true;
+}
+
+static bool pcn_dispatch_legacy(struct pcn_buf *b, const struct zcl_cli_render_env *env,
                          const struct json_value *data, const char *schema)
 {
     if (strcmp(schema, "zcl.fleet_vitals_table.v1") == 0)
@@ -993,6 +1284,29 @@ static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env
     return pcn_place_schema(b, env, data, schema);
 }
 
+static bool pcn_dispatch(struct pcn_buf *b, const struct zcl_cli_render_env *env,
+                         const struct json_value *data, const char *schema)
+{
+    if (!schema) {
+        const char *legacy = pcn_str(data, "schema");
+        return legacy && pcn_dispatch_legacy(b, env, data, legacy);
+    }
+    size_t width = env->width >= 40 ? (size_t)env->width : 40u;
+    if (strcmp(schema, "zcl.fleet_nodes_table.v1") == 0)
+        return pcn_pair_nodes(b, width, data);
+    if (strcmp(schema, "zcl.mesh.pairing.plan.v1") == 0)
+        return pcn_pair_preview(b, width, data);
+    if (strcmp(schema, "zcl.mesh.pairing.commit.v1") == 0)
+        return pcn_pair_commit(b, width, data);
+    if (strcmp(schema, "zcl.mesh.pairing.list.v1") == 0)
+        return pcn_pair_list(b, width, data);
+    if (strcmp(schema, "zcl.mesh.pairing.revoke.v1") == 0)
+        return pcn_pair_revoke(b, width, data);
+    if (strcmp(schema, "zcl.ops_mesh_join_status.v1") == 0)
+        return pcn_pair_join(b, width, data);
+    return pcn_dispatch_legacy(b, env, data, schema);
+}
+
 static bool pcn_args_valid(const struct json_value *root,
                            const struct zcl_cli_render_env *env,
                            const char *out, size_t cap)
@@ -1010,10 +1324,6 @@ size_t zcl_cli_render_pcn(const struct json_value *root,
     if (!data || data->type != JSON_OBJ)
         return 0;
     const char *schema = pcn_str(root, "data_schema");
-    if (!schema)
-        schema = pcn_str(data, "schema");
-    if (!schema)
-        return 0;
     struct pcn_buf b = {.p = out, .cap = cap, .len = 0, .overflow = false};
     out[0] = '\0';
     if (!pcn_dispatch(&b, env, data, schema))
