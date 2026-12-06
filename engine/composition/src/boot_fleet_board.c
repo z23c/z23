@@ -982,7 +982,7 @@ static enum fleet_board_result fleet_board_review_publish(
     static const uint8_t zero[32];
     const uint8_t *expected = memcmp(post->supersedes, zero, 32) ? post->supersedes : NULL;
     struct db_fleet_board_post out;
-    enum fleet_board_result refusal;
+    enum fleet_board_result refusal = FLEET_BOARD_OK;
     enum fleet_board_wiki_write_status written =
         db_fleet_board_wiki_write(ndb, post, expected, now, &out, &refusal);
     if (written != FLEET_WIKI_WRITE_OK && written != FLEET_WIKI_WRITE_REPLAY)
