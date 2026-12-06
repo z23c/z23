@@ -16,6 +16,8 @@
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"
 #include "encoding/utilstrencodings.h"
+#include "net/acme_selfsigned.h"
+#include "platform/time_compat.h"
 #include "../../../engine/modules/rpc/src/httpserver_request.h"
 #include "../../../engine/modules/rpc/src/httpserver_auth.h"
 
@@ -677,6 +679,13 @@ static int test_post_framing(void)
         {"Content-Length: 10485761\r\n", "HTTP/1.1 413 Payload Too Large"},
         {"Content-Length: 999999999999999999999999999999\r\n", "HTTP/1.1 413 Payload Too Large"},
         {"Content-Length: 10485761\r\nContent-Length: 2\r\n", "HTTP/1.1 400 Bad Request"},
+        /* Field lines a lenient intermediary may honour as framing. */
+        {"Transfer-Encoding : chunked\r\nContent-Length: 2\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 2\r\n Transfer-Encoding: chunked\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 2\r\n\tTransfer-Encoding: chunked\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length\t: 2\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 2\r\nNoColonHere\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 2\r\n: empty-name\r\n", "HTTP/1.1 400 Bad Request"},
     };
     int failures = 0;
     rpc_http_auth_configure("u", "p", NULL, 0);
@@ -690,6 +699,201 @@ static int test_post_framing(void)
         failures += !ok;
     }
     rpc_http_auth_stop();
+    return failures;
+}
+
+/* Send raw request bytes (NULs included) to the production handler and
+ * report what came back: the received byte count, with the reply copied
+ * into out. 0 or less means the handler closed without answering (an
+ * AF_UNIX close with unread request bytes reads as a reset). */
+static int raw_reply(const char *raw, size_t len, char *out, size_t out_size)
+{
+    platform_socket_t pair[2];
+    if (!platform_socket_pair(pair)) return -1;
+    int received = -1;
+    if (platform_socket_send_all(pair[0], raw, len)) {
+        struct rpc_table table;
+        rpc_table_init(&table);
+        const struct rpc_http_request_context context = {.table = &table};
+        rpc_http_request_handle((struct rpc_conn){.fd = pair[1]}, &context);
+        pair[1] = PLATFORM_SOCKET_INVALID; /* handler closed its owned end */
+        (void)platform_socket_set_receive_timeout(pair[0], 2000);
+        received = platform_socket_receive(pair[0], out, out_size - 1);
+        out[received > 0 ? (size_t)received : 0] = '\0';
+    }
+    platform_socket_close(pair[0]);
+    if (pair[1] != PLATFORM_SOCKET_INVALID) platform_socket_close(pair[1]);
+    return received;
+}
+
+/* One header line holding exactly `content` bytes before its CRLF. */
+static size_t pad_line(char *at, size_t content)
+{
+    memcpy(at, "X-Pad: ", 7);
+    memset(at + 7, 'a', content - 7);
+    memcpy(at + content, "\r\n", 2);
+    return content + 2;
+}
+
+#define RAW_PREFIX "POST / HTTP/1.1\r\nAuthorization: Basic dTpw\r\n"
+
+/* read_line used to split an over-long line (its tail parsed as a fresh
+ * header; a 4094-byte field left its LF behind as an early end of the
+ * headers), take a NUL-led line as the blank line ending the headers, and
+ * pass a bare CR through. Each case below was answered from a body the
+ * headers never framed; each must now be refused. */
+static int test_header_line_smuggling(void)
+{
+    int failures = 0;
+    rpc_http_auth_configure("u", "p", NULL, 0);
+    char raw[12288];
+    char reply[1024];
+    size_t n = 0;
+
+    /* A NUL-led line is not the end of the headers. */
+    static const char nul_case[] = RAW_PREFIX "Content-Length: 2\r\n"
+        "\0\r\nTransfer-Encoding: chunked\r\n\r\n{}";
+    bool ok = raw_reply(nul_case, sizeof(nul_case) - 1, reply, sizeof(reply)) <= 0;
+    printf("header line: NUL-led line drops the request... %s\n", ok ? "OK" : "FAIL");
+    failures += !ok;
+
+    /* A NUL inside a field value is refused too. */
+    static const char nul_mid[] = RAW_PREFIX "Content-Length: 2\r\n"
+        "X-A: 1\0Transfer-Encoding: chunked\r\n\r\n{}";
+    ok = raw_reply(nul_mid, sizeof(nul_mid) - 1, reply, sizeof(reply)) <= 0;
+    printf("header line: embedded NUL drops the request... %s\n", ok ? "OK" : "FAIL");
+    failures += !ok;
+
+    /* A bare CR is not a line ending this parser may pass through. */
+    static const char cr_case[] = RAW_PREFIX "Content-Length: 2\r\n"
+        "X-A: 1\rTransfer-Encoding: chunked\r\n\r\n{}";
+    ok = raw_reply(cr_case, sizeof(cr_case) - 1, reply, sizeof(reply)) <= 0;
+    printf("header line: bare CR drops the request... %s\n", ok ? "OK" : "FAIL");
+    failures += !ok;
+
+    /* The longest admitted field (4094 bytes + CRLF) is read whole, so the
+     * Transfer-Encoding after it is seen and refused, never skipped. */
+    n = strlen(RAW_PREFIX "Content-Length: 2\r\n");
+    memcpy(raw, RAW_PREFIX "Content-Length: 2\r\n", n);
+    n += pad_line(raw + n, 4094);
+    static const char tail[] = "Transfer-Encoding: chunked\r\n\r\n{}";
+    memcpy(raw + n, tail, sizeof(tail) - 1);
+    n += sizeof(tail) - 1;
+    ok = raw_reply(raw, n, reply, sizeof(reply)) > 0 &&
+         strstr(reply, "HTTP/1.1 400 Bad Request") == reply;
+    printf("header line: 4094-byte field keeps the headers whole... %s\n",
+           ok ? "OK" : "FAIL");
+    failures += !ok;
+
+    /* One byte past that is refused, never split into two lines. */
+    n = strlen(RAW_PREFIX "Content-Length: 2\r\n");
+    n += pad_line(raw + n, 4095);
+    memcpy(raw + n, tail, sizeof(tail) - 1);
+    n += sizeof(tail) - 1;
+    ok = raw_reply(raw, n, reply, sizeof(reply)) <= 0;
+    printf("header line: 4095-byte field drops the request... %s\n",
+           ok ? "OK" : "FAIL");
+    failures += !ok;
+
+    /* A long field whose tail would read as Content-Length is refused. */
+    n = strlen(RAW_PREFIX);
+    memcpy(raw, RAW_PREFIX, n);
+    memcpy(raw + n, "X-Pad: ", 7);
+    memset(raw + n + 7, 'a', 4095 - 7);
+    n += 4095;
+    static const char split[] = "Content-Length: 2\r\n\r\n{}";
+    memcpy(raw + n, split, sizeof(split) - 1);
+    n += sizeof(split) - 1;
+    ok = raw_reply(raw, n, reply, sizeof(reply)) <= 0;
+    printf("header line: over-long field is never split... %s\n", ok ? "OK" : "FAIL");
+    failures += !ok;
+
+    rpc_http_auth_stop();
+    return failures;
+}
+
+/* The TLS handshake runs on a general worker. Its 5 s socket timeouts bound
+ * each read, not the handshake, so a client dripping one byte at a time held
+ * the worker indefinitely. The request watchdog must bound it as a whole. */
+static bool tls_drip_closed_within(uint16_t port, int64_t budget_ms)
+{
+    platform_socket_t fd = platform_socket_open(AF_INET, SOCK_STREAM, 0,
+                                                true, false);
+    if (fd == PLATFORM_SOCKET_INVALID) return false;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    bool closed = false;
+    if (platform_socket_connect(fd, (struct sockaddr *)&addr,
+                                sizeof(addr)) == 0) {
+        /* A handshake record header announcing 16 KiB, then one byte at a
+         * time: every server read succeeds well inside its 5 s timeout. */
+        static const unsigned char hdr[] = {0x16, 0x03, 0x01, 0x40, 0x00};
+        (void)platform_socket_send_all(fd, hdr, sizeof(hdr));
+        int64_t start = platform_time_monotonic_ms();
+        while (!closed && platform_time_monotonic_ms() - start < budget_ms) {
+            platform_socket_pollfd pfd = {
+                .fd = fd, .events = PLATFORM_SOCKET_POLL_READ, .revents = 0};
+            if (platform_socket_poll(&pfd, 1, 200) > 0) {
+                char byte;
+                closed = platform_socket_receive(fd, &byte, 1) <= 0;
+                continue;
+            }
+            const unsigned char drip = 0;
+            (void)platform_socket_send(fd, &drip, 1);
+        }
+    }
+    platform_socket_close(fd);
+    return closed;
+}
+
+static bool tls_handshake_bounded(const char *dir)
+{
+    char cert[640];
+    char key[640];
+    snprintf(cert, sizeof(cert), "%s/cert.pem", dir);
+    snprintf(key, sizeof(key), "%s/key.pem", dir);
+    if (!acme_selfsigned_write(cert, key, "rpc.example")) return false;
+    uint16_t tls_port = metrics_reserve_port();
+    char port_text[16];
+    snprintf(port_text, sizeof(port_text), "%u", (unsigned)tls_port);
+    setenv("ZCL_RPC_TLS_CERT", cert, 1);
+    setenv("ZCL_RPC_TLS_KEY", key, 1);
+    setenv("ZCL_RPC_TLS_PORT", port_text, 1);
+    setenv("ZCL_RPC_TIMEOUT_MS", "500", 1);
+    setenv("ZCL_RPC_TIMEOUT_SWEEP_MS", "50", 1);
+    setenv("ZCL_RPC_COOKIE_ROTATE_SEC", "0", 1);
+    rpc_http_forbid_tls(false);
+    bool ok = tls_port != 0 && rpc_http_set_tls_bind("127.0.0.1");
+    struct rpc_table table;
+    rpc_table_init(&table);
+    bool started = ok && rpc_http_start(&table, 0, NULL, NULL, dir);
+    ok = started && rpc_http_tls_active() &&
+         tls_drip_closed_within(tls_port, 3000);
+    if (started) rpc_http_stop();
+    (void)rpc_http_set_tls_bind(NULL);
+    unsetenv("ZCL_RPC_TLS_CERT");
+    unsetenv("ZCL_RPC_TLS_KEY");
+    unsetenv("ZCL_RPC_TLS_PORT");
+    unsetenv("ZCL_RPC_TIMEOUT_MS");
+    unsetenv("ZCL_RPC_TIMEOUT_SWEEP_MS");
+    return ok;
+}
+
+static int test_tls_handshake_watchdog(void)
+{
+    int failures = 0;
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir), "rpc_auth_hardening", "tls_drip");
+    TEST_CASE("auth_hardening: a dripping TLS handshake is cut by the request watchdog")
+    {
+        bool ok = tls_handshake_bounded(dir);
+        test_rm_rf(dir);
+        ASSERT(ok);
+    }
+    TEST_END
     return failures;
 }
 
@@ -714,6 +918,8 @@ int test_rpc_auth_hardening(void)
     failures += test_metrics_auth_required();
     failures += test_strict_content_length();
     failures += test_post_framing();
+    failures += test_header_line_smuggling();
+    failures += test_tls_handshake_watchdog();
 
     if (mw.initialized) rpc_http_middleware_destroy(&mw);
 

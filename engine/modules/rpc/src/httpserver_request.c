@@ -112,6 +112,24 @@ static bool http_request_preflight(
     return true;
 }
 
+/* Read the /metrics request headers up to the blank line, keeping the
+ * Authorization value when auth is non-NULL. False on the header-count
+ * guard or a failed or refused read (never an end of headers); both are
+ * terminal for the caller. */
+static bool http_metrics_read_headers(struct rpc_conn *conn, char *line,
+                                      size_t line_sz, char *auth,
+                                      size_t auth_sz)
+{
+    int hdrs = 0;
+    for (;;) {
+        if (!read_line(conn, line, line_sz)) return false;
+        if (line[0] == '\0') return true;
+        if (++hdrs > HTTP_MAX_REQUEST_HEADERS) return false;
+        if (auth && strncasecmp(line, "Authorization:", 14) == 0)
+            snprintf(auth, auth_sz, "%s", line + 14);
+    }
+}
+
 /* GET /metrics. Every path in here is terminal in the original, so the
  * caller unconditionally falls through to its single exit afterwards. */
 static void http_handle_metrics_route(
@@ -123,11 +141,8 @@ static void http_handle_metrics_route(
 {
     if (!context->metrics_http_enable) {
         /* Drain request headers so the socket closes cleanly. */
-        int drain_hdrs = 0;
-        while (read_line(conn, line, line_sz)) {
-            if (line[0] == '\0') break;
-            if (++drain_hdrs > HTTP_MAX_REQUEST_HEADERS) return;
-        }
+        if (!http_metrics_read_headers(conn, line, line_sz, NULL, 0))
+            return;
         const char *msg = "metrics endpoint disabled "
                           "(set ZCL_METRICS_HTTP_ENABLE=1)";
         rpc_conn_send_response_with_type(conn, 404, "Not Found",
@@ -137,14 +152,9 @@ static void http_handle_metrics_route(
     }
 
     char metrics_auth[512] = {0};
-    int metrics_hdrs = 0;
-    while (read_line(conn, line, line_sz)) {
-        if (line[0] == '\0') break;
-        if (++metrics_hdrs > HTTP_MAX_REQUEST_HEADERS) return;
-        if (strncasecmp(line, "Authorization:", 14) == 0)
-            snprintf(metrics_auth, sizeof(metrics_auth),
-                     "%s", line + 14);
-    }
+    if (!http_metrics_read_headers(conn, line, line_sz, metrics_auth,
+                                   sizeof(metrics_auth)))
+        return;
 
     if (!rpc_http_auth_check(metrics_auth[0] ? metrics_auth : NULL)) {
         if (context->middleware != NULL)
@@ -186,8 +196,10 @@ static bool http_path_is_events(const char *path)
            (path[7] == '\0' || path[7] == '?');
 }
 
-/* Read headers looking for WebSocket upgrade fields. Returns false only
- * on the header-count guard, which is terminal for the caller. This loop
+/* Read headers looking for WebSocket upgrade fields. Returns false on the
+ * header-count guard or when the headers do not end in a blank line (a
+ * failed or refused read is never an end of headers); both are terminal
+ * for the caller. This loop
  * keeps its own HTTP_MAX_REQUEST_HEADERS counter, exactly as the other
  * header readers in this file do. */
 static bool http_events_read_headers(
@@ -201,7 +213,8 @@ static bool http_events_read_headers(
     bool *is_upgrade)
 {
     int ws_hdrs = 0;
-    while (read_line(conn, line, line_sz)) {
+    for (;;) {
+        if (!read_line(conn, line, line_sz)) return false;
         if (line[0] == '\0') break;
         if (++ws_hdrs > HTTP_MAX_REQUEST_HEADERS) return false;
         if (strncasecmp(line, "Upgrade:", 8) == 0 &&
@@ -342,9 +355,32 @@ static void http_post_content_length(struct http_post_framing *framing,
     if (status == RPC_HTTP_LENGTH_TOO_LARGE) framing->body_too_large = true;
 }
 
+/* RFC 9110 token character, the only bytes a field name may hold. */
+static bool http_tchar(unsigned char c)
+{
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z'))
+        return true;
+    return c != '\0' && strchr("!#$%&'*+-.^_`|~", c) != NULL;
+}
+
+/* A field line is a token name followed directly by ':'. Obs-fold (a line
+ * opening with SP or HT), whitespace before the colon and a line with no
+ * colon must be refused (RFC 9112 5.1, 5.2): the substring matches below
+ * skip such a line, while a lenient intermediary may honour it as
+ * Transfer-Encoding or Content-Length and frame the body differently. */
+static bool http_field_line_valid(const char *line)
+{
+    size_t i = 0;
+    while (http_tchar((unsigned char)line[i])) i++;
+    return i > 0 && line[i] == ':';
+}
+
 /* Scan the POST request headers for framing and Authorization.
- * Returns false only on the header-count guard, which is terminal for
- * the caller. Keeps its own HTTP_MAX_REQUEST_HEADERS counter. */
+ * Returns false on the header-count guard or when the headers do not end
+ * in a blank line: a failed or refused read is never an end of headers,
+ * or the bytes after it would be framed as the body. Both are terminal
+ * for the caller. Keeps its own HTTP_MAX_REQUEST_HEADERS counter. */
 static bool http_post_read_headers(
     struct rpc_conn *conn,
     char *line,
@@ -355,9 +391,14 @@ static bool http_post_read_headers(
     struct http_post_framing *framing)
 {
     int post_hdrs = 0;
-    while (read_line(conn, line, line_sz)) {
+    for (;;) {
+        if (!read_line(conn, line, line_sz)) return false;
         if (line[0] == '\0') break;
         if (++post_hdrs > HTTP_MAX_REQUEST_HEADERS) return false;
+        if (!http_field_line_valid(line)) {
+            framing->invalid_framing = true;
+            continue;
+        }
         if (strncasecmp(line, "Content-Length:", 15) == 0) {
             http_post_content_length(framing, line + 15, content_length);
         }

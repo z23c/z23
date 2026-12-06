@@ -150,21 +150,8 @@ static struct thread_liveness_child g_rpc_worker_liveness = { .id = SUPERVISOR_I
 static struct thread_liveness_child g_rpc_listen_liveness = { .id = SUPERVISOR_INVALID_ID };
 static struct thread_liveness_child g_rpc_tls_liveness    = { .id = SUPERVISOR_INVALID_ID };
 
-/* The TLS handshake for a connection the accept loop queued pre-handshake.
- * Runs on a worker: the accept loop never blocks in SSL_accept, so one
- * slowloris TLS client cannot stall every other TLS RPC connection.
- * Blocking-socket timeouts bound its internal reads/writes (5 s), and the
- * queue's residency deadline already bounded the wait before this worker
- * took it. False means the connection is closed. */
-static bool rpc_tls_handshake(struct rpc_conn *conn)
+static bool rpc_tls_accept(struct rpc_conn *conn, SSL *ssl)
 {
-    rpc_conn_set_deadlines(conn->fd);
-    SSL *ssl = SSL_new(g_tls_ctx);
-    if (!ssl) {
-        fprintf(stderr, "RPC TLS: SSL_new failed\n");  // obs-ok:helper-context-logged
-        rpc_conn_close(conn);
-        return false;
-    }
     /* Computed into a variable rather than split across the #if arms of a
      * single `if (`: the split form opens a brace in each arm and closes
      * it in neither, so any tool counting braces without evaluating the
@@ -177,10 +164,36 @@ static bool rpc_tls_handshake(struct rpc_conn *conn)
 #else
     const bool fd_bound = SSL_set_fd(ssl, conn->fd) == 1;
 #endif
-    if (!fd_bound || SSL_accept(ssl) <= 0) {
+    return fd_bound && SSL_accept(ssl) > 0;
+}
+
+/* The TLS handshake for a connection the accept loop queued pre-handshake.
+ * Runs on a worker: the accept loop never blocks in SSL_accept, so one
+ * slowloris TLS client cannot stall every other TLS RPC connection.
+ * Blocking-socket timeouts bound each read/write (5 s) but not the whole
+ * handshake: a client dripping one byte every few seconds would hold the
+ * worker for hours, and four such clients wedge every general worker. The
+ * request watchdog therefore bounds the handshake as a whole, as it does
+ * the request that follows. False means the connection is closed. */
+static bool rpc_tls_handshake(struct rpc_conn *conn)
+{
+    rpc_conn_set_deadlines(conn->fd);
+    struct rpc_timeout_mgr *timeout = g_request_context.timeout;
+    int slot = timeout != NULL
+        ? rpc_timeout_register(timeout, conn->fd,
+                               rpc_http_middleware_peer_ipv4_be(&conn->peer))
+        : -1;
+    SSL *ssl = SSL_new(g_tls_ctx);
+    bool ok = ssl != NULL && rpc_tls_accept(conn, ssl);
+    if (slot >= 0)
+        rpc_timeout_unregister(timeout, slot);
+    if (!ssl)
+        fprintf(stderr, "RPC TLS: SSL_new failed\n");  // obs-ok:helper-context-logged
+    if (!ok) {
         /* TLS handshake failure: drop silently (common with port
          * scanners and misconfigured clients). */
-        SSL_free(ssl);
+        if (ssl)
+            SSL_free(ssl);
         rpc_conn_close(conn);
         return false;
     }

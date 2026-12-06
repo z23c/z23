@@ -39,12 +39,23 @@ bool conn_write_all(const struct rpc_conn *conn, const void *data, size_t size)
     return true;
 }
 
+/* One request line or header field line. Fails closed on an over-long line
+ * (it is never split: the tail of a long field used to be parsed as a fresh
+ * header, and a field of exactly capacity-2 bytes left its LF behind as an
+ * early end of headers), on a NUL byte (a line starting with NUL read as the
+ * blank line ending the headers) and on a bare CR (an intermediary that ends
+ * lines at CR would see different header fields than this parser). */
 bool read_line(const struct rpc_conn *conn, char *line, size_t capacity)
 {
     if (!conn || !line || capacity == 0)
         return false;
+    if (capacity == 1) {
+        /* Room for the terminator only: the empty line, nothing read. */
+        line[0] = '\0';
+        return true;
+    }
     size_t length = 0;
-    while (length < capacity - 1) {
+    for (;;) {
         char byte;
         int result = conn_read(conn, &byte, 1);
         if (result <= 0)
@@ -55,10 +66,14 @@ bool read_line(const struct rpc_conn *conn, char *line, size_t capacity)
             line[length] = '\0';
             return true;
         }
+        if (byte == '\0')
+            return false;
+        if (length > 0 && line[length - 1] == '\r')
+            return false;
+        if (length >= capacity - 1)
+            return false;
         line[length++] = byte;
     }
-    line[length] = '\0';
-    return true;
 }
 
 bool read_exact(const struct rpc_conn *conn, char *data, size_t size)
