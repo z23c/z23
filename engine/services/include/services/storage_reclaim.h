@@ -41,6 +41,8 @@ struct storage_reclaim_result {
     int     sources_ok;         /* checkpoints that succeeded         */
     int     tmp_files_removed;  /* stale *.tmp crash orphans unlinked */
     int64_t tmp_bytes_removed;  /* bytes returned by the *.tmp sweep  */
+    int     superseded_files_removed; /* stale preinstall/old bundles */
+    int64_t superseded_bytes_removed; /* bytes returned by that sweep  */
 };
 
 /* Reclaim DERIVED bytes NOW (the disk_full_pause remedy entry point):

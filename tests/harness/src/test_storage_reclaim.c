@@ -19,6 +19,7 @@
 
 #include "test/test_core.h"
 
+#include "config/boot_consensus_bundle_marker.h"
 #include "platform/time_compat.h"
 #include "services/storage_reclaim.h"
 #include "services/disk_monitor.h"
@@ -73,6 +74,82 @@ static void sr_age_file(const char *path, int seconds_old)
 #endif
 }
 
+/* Superseded preinstall backups and old bundles: removed only after a
+ * verified flip, never via symlinks. Returns the failure count. */
+static int sr_superseded_checks(void)
+{
+    int failures = 0;
+    /* -- 1b. Superseded preinstall backups and old bundles ----------- */
+    {
+        const char *d = SR_DIR;
+        const char *old_files[] = {
+            SR_DIR "/consensus.db.preinstall.1700.42.1",
+            SR_DIR "/consensus.db.preinstall.1700.42.1-wal",
+            SR_DIR "/consensus-state-bundle-50.sqlite",
+        };
+        const char *kept_files[] = {
+            SR_DIR "/consensus-state-bundle-100.sqlite",
+            SR_DIR "/consensus-state-bundle-150.sqlite",
+            SR_DIR "/consensus.db.preinstall.x",
+            SR_DIR "/consensus-state-bundle-60.sqlite.part",
+            SR_DIR "/consensus.db.preinstall.9.9.9",
+        };
+        int n_old = (int)(sizeof(old_files) / sizeof(old_files[0]));
+        int n_kept = (int)(sizeof(kept_files) / sizeof(kept_files[0]));
+        uint8_t digest[32] = {1};
+        bool old_gone = true, kept_all = true;
+
+        for (int i = 0; i < n_old; i++) {
+            sr_write_file(old_files[i], "superseded-bytes");
+            sr_age_file(old_files[i], 5000);
+        }
+        for (int i = 0; i < n_kept; i++)
+            sr_write_file(kept_files[i], "must-survive");
+        for (int i = 0; i < 3; i++)
+            sr_age_file(kept_files[i], 5000);
+        sr_age_file(SR_DIR "/consensus.db.preinstall.x", 5000);
+
+        /* No install marker: the flip is unproven, so nothing is removed. */
+        unlink(SR_DIR "/" BOOT_CONSENSUS_BUNDLE_MARKER_NAME);
+        struct storage_reclaim_result r0 = storage_reclaim_derived(d);
+        for (int i = 0; i < n_old; i++)
+            kept_all = kept_all && sr_exists(old_files[i]);
+        SR_CHECK("sr: no marker -> every backup and bundle preserved",
+                 r0.superseded_files_removed == 0 && kept_all);
+
+        /* Verified flip at height 100; marker is newer than the backups. */
+        SR_CHECK("sr: marker written",
+                 boot_consensus_bundle_marker_write(d, 100, digest));
+        sr_age_file(SR_DIR "/" BOOT_CONSENSUS_BUNDLE_MARKER_NAME, 500);
+#if !defined(_WIN32)
+        sr_write_file(SR_DIR "/outside-target.dat", "symlink-target");
+        sr_age_file(SR_DIR "/outside-target.dat", 5000);
+        unlink(SR_DIR "/consensus.db.preinstall.7.7.7");
+        SR_CHECK("sr: symlink fixture created",
+                 symlink("outside-target.dat",
+                         SR_DIR "/consensus.db.preinstall.7.7.7") == 0);
+#endif
+        struct storage_reclaim_result r1 = storage_reclaim_derived(d);
+        for (int i = 0; i < n_old; i++)
+            old_gone = old_gone && !sr_exists(old_files[i]);
+        kept_all = true;
+        for (int i = 0; i < n_kept; i++)
+            kept_all = kept_all && sr_exists(kept_files[i]);
+        SR_CHECK("sr: verified flip removed backup, sidecar and old bundle",
+                 old_gone && r1.superseded_files_removed == n_old &&
+                 r1.superseded_bytes_removed > 0);
+        SR_CHECK("sr: current/newer bundles, odd names and in-progress "
+                 "backup preserved", kept_all);
+#if !defined(_WIN32)
+        SR_CHECK("sr: symlink and its target were never followed",
+                 sr_exists(SR_DIR "/consensus.db.preinstall.7.7.7") &&
+                 sr_exists(SR_DIR "/outside-target.dat"));
+#endif
+    }
+
+    return failures;
+}
+
 int test_storage_reclaim(void)
 {
     printf("\n=== storage_reclaim / disk-full survival tests ===\n");
@@ -113,6 +190,8 @@ int test_storage_reclaim(void)
         SR_CHECK("sr: both DB WAL sources attempted (best-effort)",
                  r.sources_total == 2 && r.sources_ok >= 0 && r.sources_ok <= 2);
     }
+
+    failures += sr_superseded_checks();
 
     /* ── 2. CRITICAL disk → writes back off ────────────────────── */
     {

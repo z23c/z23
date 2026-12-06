@@ -1732,9 +1732,56 @@ static int test_bh_backfill_yields_to_node_pace(void)
     return failures;
 }
 
+static int test_bh_backfill_floor_stops_below_birthday(void)
+{
+    int failures = 0;
+    TEST("backfill never requests bodies below the birthday floor") {
+        struct main_state *ms = calloc(1, sizeof(*ms));
+        ASSERT(ms);
+        main_state_init(ms);
+        ASSERT(bh_service_chain(ms, 100, 30));
+        struct download_manager dm;
+        dl_init(&dm);
+        body_history_reset();
+        body_backfill_set_floor_height(-5);
+        ASSERT(body_backfill_floor_height() == 0);
+        body_backfill_set_floor_height(20);
+        ASSERT(body_backfill_floor_height() == 20);
+        ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 11);
+        ASSERT(dm.queue_len == 11);
+        struct uint256 got[DL_MAX_HISTORY_IN_FLIGHT];
+        size_t n_got = dl_assign_to_peer(&dm, 7, got, DL_MAX_HISTORY_IN_FLIGHT);
+        ASSERT(n_got > 0 && n_got <= 11);
+        for (size_t i = 0; i < n_got; i++) {
+            for (int h = 1; h < 20; h++) {
+                struct uint256 below;
+                bh_fake_hash(&below, h);
+                ASSERT(!uint256_eq(&got[i], &below));
+            }
+        }
+        /* Nothing is left below the floor to request. */
+        ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 0);
+        /* A floor above the tip requests nothing at all. */
+        dl_free(&dm);
+        dl_init(&dm);
+        body_backfill_set_floor_height(1000);
+        ASSERT(body_backfill_pass(ms, &dm, false, false, NULL, NULL) == 0);
+        ASSERT(dm.queue_len == 0);
+        body_backfill_set_floor_height(0);
+        dl_free(&dm);
+        main_state_free(ms);
+        free(ms);
+        body_history_reset();
+        PASS();
+    } _test_next:;
+    body_backfill_set_floor_height(0);
+    return failures;
+}
+
 int test_body_history(void)
 {
     int failures = 0;
+    failures += test_bh_backfill_floor_stops_below_birthday();
     failures += test_bh_backfill_yields_to_node_pace();
     failures += test_bh_service_abort_resume_rewind();
     failures += test_bh_service_boundary(4095, 2);

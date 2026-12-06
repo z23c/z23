@@ -53,6 +53,7 @@
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -188,6 +189,43 @@ static bool bb_queue_has_room(struct download_manager *dm,
            in_flight < dl_get_max_in_flight_total() / 4;
 }
 
+/* Birthday floor: bodies below this height are never requested. Default 0
+ * (whole chain). Set once at wiring time by a caller that knows a wallet
+ * birthday; read atomically by every pass. */
+static _Atomic int64_t g_bb_floor_height;
+
+void body_backfill_set_floor_height(int64_t height)
+{
+    atomic_store(&g_bb_floor_height, height > 0 ? height : 0);
+}
+
+int64_t body_backfill_floor_height(void)
+{
+    return atomic_load(&g_bb_floor_height);
+}
+
+/* Collect missing entries of the window at or above the floor only: the
+ * below-floor prefix is skipped BEFORE the collect cap applies, so heights
+ * under the floor can never consume the enqueue budget. */
+static size_t bb_collect_above_floor(int64_t lo, const uint8_t *classes,
+                                     const struct uint256 *hashes, size_t n,
+                                     struct uint256 *eh, int32_t *ehh,
+                                     size_t cap)
+{
+    int64_t floor_h = body_backfill_floor_height();
+    size_t skip = 0;
+
+    if (lo < floor_h) {
+        int64_t gap = floor_h - lo;
+        if (gap >= (int64_t)n)
+            return 0;
+        skip = (size_t)gap;
+    }
+    return body_history_census_collect_missing(lo + (int64_t)skip,
+                                               classes + skip, hashes + skip,
+                                               n - skip, eh, ehh, cap);
+}
+
 static size_t bb_drop_in_flight(struct download_manager *dm,
                                 struct uint256 *hashes, int32_t *heights,
                                 size_t n)
@@ -286,8 +324,8 @@ static int bb_try_enqueue(struct download_manager *dm,
 
     keep = bb_drop_in_flight(
         dm, eh, ehh,
-        body_history_census_collect_missing(lo, classes, hashes, n, eh, ehh,
-                                            enq_cap));
+        bb_collect_above_floor(lo, classes, hashes, n, eh, ehh,
+                               enq_cap));
     added = 0;
     if (keep > 0)
         added = dl_queue_blocks_class(dm, eh, ehh, keep, DL_WORK_HISTORY);
@@ -352,6 +390,13 @@ static int bb_enqueue_range(struct main_state *ms, struct download_manager *dm,
     return enqueued;
 }
 
+/* A hole below the birthday floor is not ours to fill: aim at the floor. */
+static int64_t bb_clamp_lowest(int64_t lowest)
+{
+    int64_t floor_h = body_backfill_floor_height();
+    return (lowest >= 0 && lowest < floor_h) ? floor_h : lowest;
+}
+
 /* Request missing bodies after one census pass. Prefer the current window
  * when it contains the lowest hole; otherwise probe that hole without
  * moving the census cursor. */
@@ -371,7 +416,9 @@ static int bb_enqueue_after_census(
 
     if (!may_enqueue || !res)
         return 0;
-    lowest = verdict ? verdict->lowest_missing : -1;
+    lowest = bb_clamp_lowest(verdict ? verdict->lowest_missing : -1);
+    if (lowest > (int64_t)tip_h)
+        return 0; /* floor above the tip: nothing to request */
     lowest_in_window = lowest >= lo && lowest <= hi;
     if (res->missing > 0 && (lowest < 0 || lowest_in_window))
         enqueued = bb_try_enqueue(dm, classes, hashes, n, lo, tip_h, mode,

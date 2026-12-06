@@ -15,6 +15,7 @@
 
 #include "services/storage_reclaim.h"
 
+#include "config/boot_consensus_bundle_marker.h"
 #include "platform/directory_compat.h"
 #include "platform/positioned_file.h"
 #include "platform/private_file.h"
@@ -144,6 +145,150 @@ static int sweep_stale_tmp(const char *datadir, int64_t *bytes_out)
     return removed;
 }
 
+/* ---- Superseded install leftovers ------------------------------------
+ * After a verified bundle flip two kinds of multi-GB files stay behind:
+ *   consensus.db.preinstall.<stamp>.<pid>.<seq>[-wal|-shm|-journal]
+ *       the prior-generation rollback backup, and
+ *   consensus-state-bundle-<height>.sqlite
+ *       downloaded bundles older than the installed one.
+ * Both are removed ONLY when the install marker (written after the post-flip
+ * reconciliation verified the installed state) exists and reads back. A
+ * backup newer than the marker belongs to a later, unfinished install and is
+ * kept. Fail-closed: any doubt keeps the file. Regular files only, resolved
+ * beneath the datadir, retired by exact file identity (no symlink follow). */
+
+#define SR_PREINSTALL_PFX "consensus.db.preinstall."
+#define SR_BUNDLE_PFX "consensus-state-bundle-"
+#define SR_BUNDLE_SFX ".sqlite"
+
+/* True for a non-empty run of ASCII digits of length 1..max_len. */
+static bool sr_all_digits(const char *s, size_t len, size_t max_len)
+{
+    bool ok = len > 0 && len <= max_len;
+
+    for (size_t i = 0; ok && i < len; i++)
+        ok = s[i] >= '0' && s[i] <= '9';
+    return ok;
+}
+
+/* Strip one known sqlite sidecar suffix from [s, s+*len). */
+static void sr_strip_sidecar(const char *s, size_t *len)
+{
+    static const char *const sfx[] = { "-wal", "-shm", "-journal" };
+    for (size_t i = 0; i < sizeof(sfx) / sizeof(sfx[0]); i++) {
+        size_t sl = strlen(sfx[i]);
+        if (*len > sl && memcmp(s + *len - sl, sfx[i], sl) == 0) {
+            *len -= sl;
+            return;
+        }
+    }
+}
+
+/* "consensus.db.preinstall.<digits>.<digits>.<digits>" + optional sidecar. */
+static bool sr_is_preinstall_name(const char *name)
+{
+    size_t pl = strlen(SR_PREINSTALL_PFX);
+    if (strncmp(name, SR_PREINSTALL_PFX, pl) != 0)
+        return false;
+    const char *s = name + pl;
+    size_t len = strlen(s);
+    sr_strip_sidecar(s, &len);
+    size_t start = 0;
+    int fields = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i < len && s[i] != '.')
+            continue;
+        if (!sr_all_digits(s + start, i - start, 20))
+            return false; // raw-return-ok:pure-name-predicate
+        fields++;
+        start = i + 1;
+    }
+    return fields == 3;
+}
+
+/* Height of "consensus-state-bundle-<digits>.sqlite", or -1. */
+static int64_t sr_bundle_height(const char *name)
+{
+    size_t pl = strlen(SR_BUNDLE_PFX), sl = strlen(SR_BUNDLE_SFX);
+    size_t n = strlen(name);
+    if (n <= pl + sl || strncmp(name, SR_BUNDLE_PFX, pl) != 0 ||
+        strcmp(name + n - sl, SR_BUNDLE_SFX) != 0 ||
+        !sr_all_digits(name + pl, n - pl - sl, 9))
+        return -1; // raw-return-ok:not-a-bundle-name
+    int64_t h = 0;
+    for (size_t i = pl; i < n - sl; i++)
+        h = h * 10 + (name[i] - '0');
+    return h;
+}
+
+/* Marker proof: readable height and a snapshot of the marker file itself. */
+static bool sr_flip_proof(const char *datadir, int32_t *height,
+                          int64_t *marker_mtime)
+{
+    struct platform_positioned_file_snapshot snap;
+    if (!boot_consensus_bundle_marker_height(datadir, height) || *height < 0)
+        return false; // raw-return-ok:flip-unproven-keeps-files
+    if (!snapshot_file_beneath(datadir, BOOT_CONSENSUS_BUNDLE_MARKER_NAME,
+                               &snap))
+        return false; // raw-return-ok:flip-unproven-keeps-files
+    *marker_mtime = snap.modified_seconds;
+    return true;
+}
+
+/* True when entry is a superseded leftover given the flip proof. */
+static bool sr_entry_superseded(const struct platform_directory_entry *e,
+                                int32_t flip_height, int64_t marker_mtime)
+{
+    int64_t h = sr_bundle_height(e->name);
+    if (h >= 0)
+        return h < (int64_t)flip_height && e->modified_seconds < marker_mtime;
+    return sr_is_preinstall_name(e->name) && e->modified_seconds < marker_mtime;
+}
+
+/* Retire one superseded entry; accumulate counts on success. */
+static void sr_retire_entry(const char *datadir,
+                            const struct platform_directory_entry *e,
+                            struct storage_reclaim_result *r)
+{
+    char path[2048];
+    struct platform_positioned_file_snapshot snap;
+    int pn = snprintf(path, sizeof(path), "%s/%s", datadir, e->name);
+    if (pn <= 0 || pn >= (int)sizeof(path) ||
+        !snapshot_file_beneath(datadir, e->name, &snap) ||
+        tmp_snapshot_size_or_id_overflows(&snap))
+        return;
+    if (retire_tmp_if_identity_matches(path, &snap)) {
+        r->superseded_files_removed++;
+        r->superseded_bytes_removed += (int64_t)snap.size;
+    } else {
+        LOG_WARN("storage_reclaim",
+                 "[reclaim] exact-file retirement refused: %s", path);
+    }
+}
+
+static void sweep_superseded_installs(const char *datadir,
+                                      struct storage_reclaim_result *r)
+{
+    int32_t flip_height = -1;
+    int64_t marker_mtime = 0;
+    struct platform_directory_list entries;
+    if (!datadir || !*datadir ||
+        !sr_flip_proof(datadir, &flip_height, &marker_mtime))
+        return; /* flip not proven: keep every backup and bundle */
+    if (!platform_directory_list_regular_sorted(datadir, &entries)) {
+        LOG_WARN("storage_reclaim",
+                 "[reclaim] directory enumeration failed: %s", datadir);
+        return;
+    }
+    for (size_t i = 0; i < entries.count; i++) {
+        const struct platform_directory_entry *e = &entries.entries[i];
+        if (e->snapshot_valid &&
+            sr_entry_superseded(e, flip_height, marker_mtime))
+            sr_retire_entry(datadir, e, r);
+    }
+    platform_directory_list_free(&entries);
+}
+
 struct storage_reclaim_result storage_reclaim_derived(const char *datadir)
 {
     struct storage_reclaim_result r = {0};
@@ -161,13 +306,18 @@ struct storage_reclaim_result storage_reclaim_derived(const char *datadir)
     /* 3. Sweep stale *.tmp crash orphans under the datadir. */
     r.tmp_files_removed = sweep_stale_tmp(datadir, &r.tmp_bytes_removed);
 
+    /* 4. Superseded install backups and bundles, after a proven flip. */
+    sweep_superseded_installs(datadir, &r);
+
     atomic_fetch_add(&g_reclaim_runs, 1);
 
     LOG_INFO("storage_reclaim",
              "[reclaim] cleanup finished: sources_ok=%d/%d tmp_removed=%d "
-             "tmp_bytes=%lld datadir=%s; if disk space is still low, free space "
+             "tmp_bytes=%lld superseded_removed=%d superseded_bytes=%lld "
+             "datadir=%s; if disk space is still low, free space "
              "outside the node data directory before retrying",
              r.sources_ok, r.sources_total, r.tmp_files_removed,
-             (long long)r.tmp_bytes_removed, datadir ? datadir : "");
+             (long long)r.tmp_bytes_removed, r.superseded_files_removed,
+             (long long)r.superseded_bytes_removed, datadir ? datadir : "");
     return r;
 }

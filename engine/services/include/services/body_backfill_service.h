@@ -18,6 +18,7 @@
 #define ZCL_BODY_BACKFILL_SERVICE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct main_state;
 struct download_manager;
@@ -56,6 +57,14 @@ typedef void (*body_backfill_wake_fn)(void *ctx);
 int body_backfill_pass(struct main_state *ms, struct download_manager *dm,
                        bool tip_work_pending, bool census_only,
                        body_backfill_wake_fn wake, void *wake_ctx);
+
+/* Birthday floor: below-tip bodies under `height` are never requested, so a
+ * personal node can stop historic backfill at its wallet birthday. Default 0
+ * (whole chain); negative values clamp to 0. The census still measures the
+ * whole range, so the coverage verdict stays honest (heights under the floor
+ * remain reported as missing). No CLI flag: callers wire this at startup. */
+void body_backfill_set_floor_height(int64_t height);
+int64_t body_backfill_floor_height(void);
 
 /* Asked between catch-up slices; true means "shut down now". NULL is legal
  * (the burst then ends only on its own bounds). */
