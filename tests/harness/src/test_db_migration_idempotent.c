@@ -27,7 +27,7 @@
 #include <unistd.h>
 
 #if defined(_WIN32)
-#include <windows.h>
+#include "platform/windows_path.h"
 #include <winioctl.h>
 #endif
 
@@ -3156,10 +3156,13 @@ static int t_numeric_migration_ledger_preflight(void)
     return failures;
 }
 
-#if defined(_WIN32)
-static bool db_mig_extend_sparse(const wchar_t *path, LONGLONG bytes)
+static bool db_mig_extend_sparse(const char *path, int64_t bytes)
 {
-    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide))
+        return false;
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE)
         return false;
@@ -3172,24 +3175,31 @@ static bool db_mig_extend_sparse(const wchar_t *path, LONGLONG bytes)
               SetEndOfFile(file) && GetFileSizeEx(file, &size) &&
               size.QuadPart == bytes;
     return CloseHandle(file) && ok;
+#else
+    return truncate(path, (off_t)bytes) == 0;
+#endif
 }
 
+#if defined(_WIN32)
 static int t_sparse_database_preflight(const char *leaf)
 {
     int failures = 0;
     char dir[] = "./test-tmp/db_mig_sparse_XXXXXX";
     char *tmp = mkdtemp(dir);
-    wchar_t wide[MAX_PATH] = {0};
+    wchar_t wide[32768] = {0};
     TEST("db_mig: Windows preflight accepts a sparse SQLite file above 2 GiB") {
         ASSERT(tmp);
         char path[256];
         int n = snprintf(path, sizeof(path), "%s/%s", tmp, leaf);
         ASSERT(n > 0 && (size_t)n < sizeof(path));
-        ASSERT(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                                   wide, MAX_PATH) > 0);
+        ASSERT(platform_windows_wide_path(path, wide));
         ASSERT(db_mig_numeric_ledger_fixture(path, "'1'"));
-        const LONGLONG bytes = 2200LL * 1024 * 1024;
-        ASSERT(db_mig_extend_sparse(wide, bytes));
+        const int64_t bytes = 2200LL * 1024 * 1024;
+        ASSERT(db_mig_extend_sparse(path, bytes));
+        struct node_db_file_stat st;
+        ASSERT_EQ(node_db_stat_path(path, &st), 0);
+        ASSERT(st.is_regular);
+        ASSERT_EQ(st.size, bytes);
 
         struct node_db_schema_preflight pf = node_db_schema_preflight_existing(path);
         fprintf(stderr, "sparse preflight: file=%s size=%lld detail=%s\n",
@@ -3209,6 +3219,45 @@ static int t_sparse_database_preflight(const char *leaf)
 }
 #endif
 
+static bool db_mig_sparse_mesh_fixture(const char *path, int64_t bytes)
+{
+    sqlite3 *source = NULL;
+    bool ok = sqlite3_open(path, &source) == SQLITE_OK && db_mig_exec_raw(source,
+        "CREATE TABLE fleet_board_threads(root_id,scope,room,reply_count,"
+        "last_reply_at,updated_at);"
+        "INSERT INTO fleet_board_threads VALUES(zeroblob(32),0,'',7,1,1)");
+    return sqlite3_close(source) == SQLITE_OK && ok && db_mig_extend_sparse(path, bytes);
+}
+
+static int t_sparse_database_mesh_backfill(void)
+{
+    int failures = 0;
+    char dir[512], path[sizeof(dir) + sizeof("/node.db")];
+    char *tmp = test_mkdtemp(dir, sizeof(dir), "db_mig_sparse_mesh");
+    struct node_db mesh = {0};
+    TEST("db_mig: mesh backfills a sparse node.db above 2 GiB") {
+        ASSERT(tmp);
+        snprintf(path, sizeof(path), "%s/node.db", tmp);
+        const int64_t bytes = 2200LL * 1024 * 1024;
+        ASSERT(db_mig_sparse_mesh_fixture(path, bytes));
+        struct node_db_file_stat st;
+        ASSERT_EQ(node_db_stat_path(path, &st), 0);
+        ASSERT(st.is_regular);
+        ASSERT_EQ(st.size, bytes);
+        ASSERT_EQ(sqlite3_open_v2(":memory:", &mesh.db, SQLITE_OPEN_READWRITE |
+                                 SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, NULL), SQLITE_OK);
+        mesh.open = true;
+        ASSERT(create_mesh_schema(&mesh));
+        ASSERT(mesh_db_backfill_from_node_db(&mesh, tmp));
+        ASSERT_EQ(db_mig_count(mesh.db, "SELECT reply_count FROM fleet_board_threads"), 7);
+        PASS();
+    } _test_next:;
+    db_mig_close_raw_handle(&mesh);
+    if (tmp)
+        test_cleanup_tmpdir(tmp);
+    return failures;
+}
+
 int test_db_migration_idempotent(void);
 
 int test_db_migration_idempotent(void)
@@ -3217,6 +3266,7 @@ int test_db_migration_idempotent(void)
     int failures = 0;
     mkdir_p("./test-tmp");
     failures += t_numeric_migration_ledger_preflight();
+    failures += t_sparse_database_mesh_backfill();
 #if defined(_WIN32)
     failures += t_sparse_database_preflight("node.db");
     failures += t_sparse_database_preflight("node-\xE7\xAF\x80.db");

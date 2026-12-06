@@ -30,7 +30,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 /* ── UTXO Lifecycle ────────────────────────────────────────────── */
 
@@ -545,18 +544,18 @@ bool node_db_turbo_maybe_checkpoint(struct node_db *ndb,
     int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", main_path);
     if (n < 0 || (size_t)n >= sizeof(wal_path))
         LOG_FAIL("db", "turbo_maybe_checkpoint: db path too long");
-    struct stat fst;
-    if (stat(wal_path, &fst) != 0)
+    struct node_db_file_stat fst;
+    if (node_db_stat_path(wal_path, &fst) != 0)
         return false;
-    if ((int64_t)fst.st_size <= wal_max_bytes)
+    if (fst.size <= wal_max_bytes)
         return false;
     LOG_INFO("db", "turbo_maybe_checkpoint: WAL %lld bytes over ceiling "
              "%lld — checkpointing mid-run",
-             (long long)fst.st_size, (long long)wal_max_bytes);
+             (long long)fst.size, (long long)wal_max_bytes);
     if (!node_db_wal_checkpoint(ndb)) {
         LOG_WARN("db", "turbo_maybe_checkpoint: mid-run checkpoint failed "
                  "(WAL %lld bytes, ceiling %lld)",
-                 (long long)fst.st_size, (long long)wal_max_bytes);
+                 (long long)fst.size, (long long)wal_max_bytes);
         return false;
     }
     return true;

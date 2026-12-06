@@ -17,7 +17,6 @@
 
 #include <errno.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -724,13 +723,13 @@ bool mesh_db_backfill_from_node_db(struct node_db *mdb, const char *datadir)
     int len = snprintf(path, sizeof(path), "%s/node.db", datadir);
     if (len < 0 || (size_t)len >= sizeof(path))
         LOG_FAIL("db", "mesh backfill: node.db path is too long");
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    struct node_db_file_stat st;
+    if (node_db_stat_path(path, &st) != 0) {
         if (errno == ENOENT)
             return mesh_copy_and_stamp(mdb, false);
         LOG_FAIL("db", "mesh backfill: cannot stat node.db: %s", strerror(errno));
     }
-    if (!S_ISREG(st.st_mode) || st.st_size <= 0)
+    if (!st.is_regular || st.size <= 0)
         LOG_FAIL("db", "mesh backfill: expected a nonempty regular node.db");
     char uri[3 * sizeof(path) + 24];
     mesh_source_uri(path, uri);

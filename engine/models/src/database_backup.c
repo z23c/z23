@@ -27,7 +27,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 /* A fixed slack beyond the source file's own size. The destination file
  * SQLite writes back is at minimum the source's page count, but the backup
@@ -59,11 +58,11 @@ static bool backup_has_room(uint64_t available_bytes, uint64_t db_size_bytes)
 static bool backup_check_space(struct node_db *ndb, int old_schema_version,
                                 uint64_t *out_db_size)
 {
-    struct stat st;
-    if (stat(ndb->path, &st) != 0)
+    struct node_db_file_stat st;
+    if (node_db_stat_path(ndb->path, &st) != 0 || st.size < 0)
         LOG_FAIL("db", "migrate: backup: Cannot read database file details for %s before upgrading from version %d. Check that the file exists and is accessible, then retry.",
                  ndb->path, old_schema_version);
-    uint64_t db_size = (uint64_t)st.st_size;
+    uint64_t db_size = (uint64_t)st.size;
 
     uint64_t available = 0;
     if (g_free_bytes_override_for_test >= 0) {

@@ -18,6 +18,16 @@
 #include "util/log_macros.h"
 #include <sqlite3.h>
 
+struct node_db_file_stat {
+    bool is_regular;
+    int64_t size;
+    uint64_t dev;
+    uint64_t ino;
+};
+
+/* Read file metadata through a UTF-8 path. Returns 0 or -1 with errno set. */
+int node_db_stat_path(const char *path, struct node_db_file_stat *out);
+
 /* ── WAL bounds ────────────────────────────────────────────────────────
  *
  * Two settings, and they do DIFFERENT jobs. Getting one without the other is

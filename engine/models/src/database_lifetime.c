@@ -13,7 +13,7 @@
 
 #include <errno.h>
 #if defined(_WIN32)
-#include <windows.h>
+#include "platform/windows_path.h"
 #else
 #include <execinfo.h>
 #endif
@@ -206,6 +206,25 @@ static void lifetime_backtrace(char out[1024])
 #endif
 }
 
+static bool lifetime_stat_path(const char *path, uint64_t *dev, uint64_t *ino)
+{
+    if (!path)
+        return false; // raw-return-ok:trace-reports-path-absent
+#if defined(_WIN32)
+    struct __stat64 st;
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide) || _wstat64(wide, &st) != 0)
+        return false; // raw-return-ok:trace-reports-path-absent
+#else
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return false; // raw-return-ok:trace-reports-path-absent
+#endif
+    *dev = (uint64_t)st.st_dev;
+    *ino = (uint64_t)st.st_ino;
+    return true;
+}
+
 static void lifetime_log(const char *event, const char *path,
                          uint64_t handle_id, uint64_t generation,
                          int flags, unsigned refs, bool unauthorized,
@@ -216,8 +235,8 @@ static void lifetime_log(const char *event, const char *path,
     if (!lifetime_trace_enabled() && !unauthorized)
         return;
     char caller[1024];
-    struct stat path_stat;
-    bool path_present = path && stat(path, &path_stat) == 0;
+    uint64_t path_dev = 0, path_ino = 0;
+    bool path_present = lifetime_stat_path(path, &path_dev, &path_ino);
     lifetime_backtrace(caller);
     fprintf(stderr,  // obs-ok:vfs-boundary-cannot-reenter-event-persistence
             "[db-lifetime] schema=zcl.db_lifetime.v1 event=%s "
@@ -230,9 +249,8 @@ static void lifetime_log(const char *event, const char *path,
             (unsigned long long)handle_id,
             (unsigned long long)generation, lifetime_owner(),
             lifetime_authority_name(g_scope_authority),
-            path ? path : "(null)", path_present ? 1 : 0,
-            path_present ? (unsigned long long)path_stat.st_dev : 0u,
-            path_present ? (unsigned long long)path_stat.st_ino : 0u,
+            path, path_present ? 1 : 0,
+            (unsigned long long)path_dev, (unsigned long long)path_ino,
             flags, refs,
             unauthorized ? 1 : 0, rc, caller[0] ? caller : "unavailable");
     fflush(stderr);

@@ -59,6 +59,24 @@ static int preflight_stat_path(const char *path, preflight_stat_t *st)
 #endif
 }
 
+int node_db_stat_path(const char *path, struct node_db_file_stat *out)
+{
+    if (!out) {
+        errno = EINVAL;
+        return -1; // raw-return-ok:stat-contract
+    }
+    preflight_stat_t st;
+    if (preflight_stat_path(path, &st) != 0)
+        return -1; // raw-return-ok:stat-contract
+    *out = (struct node_db_file_stat){
+        .is_regular = S_ISREG(st.st_mode),
+        .size = (int64_t)st.st_size,
+        .dev = (uint64_t)st.st_dev,
+        .ino = (uint64_t)st.st_ino,
+    };
+    return 0;
+}
+
 static int preflight_open_fd(const char *path)
 {
 #if defined(_WIN32)
