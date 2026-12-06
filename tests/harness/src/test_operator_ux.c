@@ -1345,6 +1345,71 @@ static int test_money_journey_status_one_line_contract(void)
         ASSERT(strstr(buf, "xxxxxxxx") == NULL);
         json_free(&d);
         PASS();
+    }
+    TEST("money journey names every legal blocker id and health reason") {
+        /* A 63-byte typed blocker id (util/blocker.h BLOCKER_ID_MAX - 1)
+         * and a "chain_advance_" health reason with its 100-byte detail
+         * both read verbatim, never as status_detail_too_long. */
+        char id[64];
+        memset(id, 'b', sizeof(id) - 1);
+        id[sizeof(id) - 1] = '\0';
+        char reason[115];
+        memcpy(reason, "chain_advance_", 14);
+        memset(reason + 14, 'r', sizeof(reason) - 15);
+        reason[sizeof(reason) - 1] = '\0';
+        const char *names[2] = { id, reason };
+        for (size_t i = 0; i < 2; i++) {
+            struct json_value d;
+            json_init(&d);
+            json_set_object(&d);
+            json_push_kv_bool(&d, "node_healthy", false);
+            json_push_kv_str(&d, "primary_blocker", names[i]);
+            json_push_kv_str(&d, "next_action", "z23 core sync diagnose");
+            char buf[1024];
+            zcl_native_status_journey_render(&d, buf, sizeof(buf));
+            json_free(&d);
+            char want[160];
+            (void)snprintf(want, sizeof(want), "blocker=%s ", names[i]);
+            ASSERT(strlen(buf) <= 320);
+            ASSERT(strstr(buf, "node=blocked") != NULL);
+            ASSERT(strstr(buf, want) != NULL);
+            ASSERT(strstr(buf, "status_detail_too_long") == NULL);
+            ASSERT(strstr(buf, "next_action=z23 core sync diagnose") != NULL);
+        }
+        PASS();
+    }
+    TEST("money journey keeps the blocker when every field is at its widest") {
+        char reason[115];
+        memcpy(reason, "chain_advance_", 14);
+        memset(reason + 14, 'w', sizeof(reason) - 15);
+        reason[sizeof(reason) - 1] = '\0';
+        char action[80];
+        memset(action, 'a', sizeof(action) - 1);
+        action[sizeof(action) - 1] = '\0';
+        struct json_value d;
+        json_init(&d);
+        json_set_object(&d);
+        json_push_kv_bool(&d, "node_healthy", false);
+        json_push_kv_int(&d, "spendable_zat", INT64_C(2100000000000000));
+        json_push_kv_int(&d, "pending_zat", INT64_C(2100000000000000));
+        json_push_kv_int(&d, "reserved_zat", INT64_C(2100000000000000));
+        json_push_kv_str(&d, "primary_blocker", reason);
+        json_push_kv_str(&d, "next_action", action);
+        json_push_kv_str(&d, "status_source", "status_frontdoor");
+        json_push_kv_int(&d, "tip_height", INT64_C(9999999999));
+        json_push_kv_int(&d, "tip_age_s", INT64_C(9999999999));
+        char buf[1024];
+        zcl_native_status_journey_render(&d, buf, sizeof(buf));
+        json_free(&d);
+        char want[160];
+        (void)snprintf(want, sizeof(want), "blocker=%s ", reason);
+        ASSERT(strchr(buf, '\n') == NULL);
+        ASSERT(strlen(buf) <= 320);
+        ASSERT(strstr(buf, "node=blocked") != NULL);
+        ASSERT(strstr(buf, want) != NULL);
+        ASSERT(strstr(buf, "status_detail_too_long") == NULL);
+        ASSERT(strstr(buf, action) != NULL);
+        PASS();
     } _test_next:;
     return failures;
 }

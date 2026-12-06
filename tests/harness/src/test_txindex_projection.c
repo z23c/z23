@@ -6,8 +6,10 @@
 #include "test/test_core.h"
 
 #include "core/uint256.h"
+#include "config/runtime.h"
 #include "encoding/utilstrencodings.h"
 #include "jobs/reducer_frontier.h"
+#include "jobs/tip_finalize_stage.h"
 #include "jobs/txindex_projection.h"
 #include "json/json.h"
 #include "primitives/block.h"
@@ -19,6 +21,7 @@
 #include "util/blocker.h"
 #include "util/safe_alloc.h"
 #include "util/util.h"
+#include "validation/main_state.h"
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -124,6 +127,41 @@ static bool ti_below_seed_blocker_is_dependency(void)
 }
 
 int test_txindex_projection(void);
+
+/* No tip_finalize stage binds in this process: an unknown frontier, never
+ * H* = 0. Repeated ticks against a cursor past that 0 must not run the
+ * deep-rewind drop (which refolds the whole index from genesis) and must
+ * write nothing to progress.kv. */
+static int ti_check_unknown_hstar_inert(sqlite3 *db, const char *dir)
+{
+    int failures = 0;
+    struct main_state ms;
+    struct app_runtime_context runtime;
+    memset(&runtime, 0, sizeof(runtime));
+    main_state_init(&ms);
+    runtime.main_state = &ms;
+    uint8_t digest[32] = {0};
+    bool up = SetDataDir(dir) && txindex_projection_set_cursor(db, 5, digest);
+    app_runtime_set_current(&runtime);
+    int64_t rows = txindex_projection_row_count(db);
+    sqlite3_int64 changes = sqlite3_total_changes64(db);
+    int folded = 0;
+    for (int i = 0; i < 16; i++)
+        folded += txindex_projection_service_tick_once();
+    TI_CHECK("unknown H*: runtime up, no tip_finalize stage bound",
+             up && tip_finalize_stage_ready_cursor() == -1);
+    TI_CHECK("unknown H*: repeated ticks fold nothing", folded == 0);
+    TI_CHECK("unknown H*: cursor 5 kept, no deep-rewind drop",
+             ti_cursor_reads_as(db, 5) &&
+             txindex_projection_row_count(db) == rows);
+    TI_CHECK("unknown H*: zero progress.kv changes",
+             sqlite3_total_changes64(db) == changes);
+    app_runtime_set_current(NULL);
+    (void)SetDataDir(NULL);
+    main_state_free(&ms);
+    return failures;
+}
+
 int test_txindex_projection(void)
 {
     int failures = 0;
@@ -396,6 +434,8 @@ int test_txindex_projection(void)
 
         blocker_reset_for_testing();
     }
+
+    failures += ti_check_unknown_hstar_inert(db, dir);
 
     /* cleanup */
     for (size_t i = 0; i < blk100.num_vtx; i++)

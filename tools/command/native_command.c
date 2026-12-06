@@ -3719,6 +3719,14 @@ static void nc_journey_degraded_tail(const struct json_value *d, char *tail,
     (void)snprintf(tail, cap, " tip=%s tip_age_s=%s", tip, age);
 }
 
+/* Room for the blocker the journey names: any typed blocker id (util/blocker.h
+ * BLOCKER_ID_MAX is 64 with its NUL) and the node-health reason a status body
+ * may carry instead ("chain_advance_" plus at most 100 reason bytes). Only
+ * longer free text reads as status_detail_too_long. With every other field at
+ * its widest the line still fits its 320-byte budget through the compact
+ * fallback in zcl_native_status_journey_render. */
+#define NC_JOURNEY_BLOCKER_CAP 128
+
 void zcl_native_status_journey_render(const struct json_value *d, char *buf,
                                       size_t cap)
 {
@@ -3735,7 +3743,7 @@ void zcl_native_status_journey_render(const struct json_value *d, char *buf,
     char spendable_text[32] = "unknown";
     char pending_text[32] = "unknown";
     char reserved_text[32] = "unknown";
-    char blocker_text[48] = "unknown";
+    char blocker_text[NC_JOURNEY_BLOCKER_CAP] = "unknown";
     char next_action_text[80] = "unknown";
     nc_journey_amount_text(spendable, spendable_text, sizeof(spendable_text));
     nc_journey_amount_text(pending, pending_text, sizeof(pending_text));
@@ -3762,8 +3770,9 @@ void zcl_native_status_journey_render(const struct json_value *d, char *buf,
         blocker_text, next_action_text, tail);
     if (n < 0 || (size_t)n >= sizeof(line))
         (void)snprintf(line, sizeof(line),
-                       "node=blocked blocker=status_render_overflow "
-                       "next_action=%s", next_action_text);
+                       "node=%s blocker=%s next_action=%s",
+                       nc_bool_answer(d, "node_healthy", "healthy", "blocked"),
+                       blocker_text, next_action_text);
     (void)snprintf(buf, cap, "%s", line);
 }
 

@@ -31,6 +31,7 @@
 
 #include <pthread.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +42,11 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct main_state *g_ms = NULL;
 static stage_t *g_stage = NULL;
+/* True only while a bound stage holds its hydrated durable cursor. The plain
+ * cursor accessor reads 0 for an unbound or still-binding stage, which is
+ * indistinguishable from a real H* of 0; tip_finalize_stage_ready_cursor()
+ * answers -1 instead so a projection never mistakes boot for a rewind. */
+static atomic_bool g_cursor_ready;
 
 /* The provable-tip (H*) cache helpers — tf_refresh_provable_tip,
  * tf_warm_provable_tip_once, tf_advance_provable_tip — own their own TU
@@ -803,6 +809,7 @@ static bool get_hash(uint8_t hash[32])
 static bool tip_finalize_stage_reanchor_locked(sqlite3 *db,
                                                struct block_index *existing_tip)
 {
+    atomic_store(&g_cursor_ready, false);
     if (existing_tip && existing_tip->phashBlock &&
         !tip_finalize_anchor_cursor_to_authority(db, existing_tip->nHeight,
             existing_tip->phashBlock->data, false, false, "init_existing_tip_reanchor"))
@@ -810,6 +817,7 @@ static bool tip_finalize_stage_reanchor_locked(sqlite3 *db,
     if (!tip_finalize_stage_hydrate_cursor_from_store(
             db, g_stage, "init_existing_tip_reanchor"))
         return false;
+    atomic_store(&g_cursor_ready, true);
     tip_finalize_stage_publish_resolved_or_fresh_tip(
         db, existing_tip, "init_existing_tip_reanchor");
     tf_warm_provable_tip_once(db, "init_existing_tip_reanchor");
@@ -829,6 +837,7 @@ static bool tip_finalize_stage_bind_locked(sqlite3 *db, struct main_state *ms,
         LOG_FAIL("tip_finalize", "init: stage_create failed");
 
     g_ms = ms;
+    atomic_store(&g_cursor_ready, false);
     g_stage = s;
     /* The active-chain cache is a served-tip authority, not reducer progress.
      * On recovered datadirs it may sit above H-star/coins while upstream stage
@@ -844,6 +853,7 @@ static bool tip_finalize_stage_bind_locked(sqlite3 *db, struct main_state *ms,
         g_stage = NULL;
         return false;
     }
+    atomic_store(&g_cursor_ready, true);
     tip_finalize_stage_publish_resolved_or_fresh_tip(
         db, existing_tip, "init_existing_tip");
     tf_warm_provable_tip_once(db, "init_existing_tip");
@@ -945,6 +955,7 @@ void tip_finalize_stage_shutdown(void)
     tip_finalize_evidence_clear();
     pthread_mutex_lock(&g_lock);
     tip_finalize_visible_body_reset();
+    atomic_store(&g_cursor_ready, false);
     if (g_stage) {
         stage_destroy(g_stage);
         g_stage = NULL;
@@ -965,6 +976,14 @@ void tip_finalize_stage_shutdown(void)
  * live in tip_finalize_stage_hooks.c. */
 
 uint64_t tip_finalize_stage_cursor(void) { return g_stage ? stage_cursor(g_stage) : 0; }
+
+int64_t tip_finalize_stage_ready_cursor(void)
+{
+    if (!atomic_load(&g_cursor_ready) || !g_stage)
+        return -1;  // raw-return-ok:unknown-frontier-sentinel-not-an-error
+    uint64_t cursor = stage_cursor(g_stage);
+    return cursor > (uint64_t)INT64_MAX ? -1 : (int64_t)cursor;
+}
 int64_t tip_finalize_stage_step_us_ewma(void)
 {
     return g_stage ? stage_step_us_ewma(g_stage) : 0;

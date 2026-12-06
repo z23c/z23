@@ -781,8 +781,9 @@ static bool ai_tick_fixture_chain(struct ai_tick_fixture *f,
 }
 
 /* The runtime one tick needs: datadir, main state with the fixture chain, no
- * disk floor, and H* = 0 (no tip_finalize stage in this process) until a
- * check pins it. */
+ * disk floor, and H* pinned to 0 until a check pins another height. No
+ * tip_finalize stage binds in this process, and an unbound stage is an
+ * unknown frontier (-1), never H* = 0. */
 static bool ai_tick_fixture_open(struct ai_tick_fixture *f, const char *dir)
 {
     char netdir[1024];
@@ -796,8 +797,10 @@ static bool ai_tick_fixture_open(struct ai_tick_fixture *f, const char *dir)
     GetDataDir(true, netdir, sizeof(netdir));
     index_fold_set_min_free_for_test(0);
     app_runtime_set_current(&f->runtime);
+    address_index_service_set_hstar_for_test(0);
     return netdir[0] && ai_tick_fixture_chain(f, netdir) &&
-           tip_finalize_stage_cursor() == 0;
+           tip_finalize_stage_cursor() == 0 &&
+           tip_finalize_stage_ready_cursor() == -1;
 }
 
 static void ai_tick_fixture_close(struct ai_tick_fixture *f)
@@ -990,6 +993,91 @@ static int ai_check_part_written_block(sqlite3 *db, struct ai_tick_fixture *f)
     return failures;
 }
 
+/* Bytes in `path`; -1 when it cannot be opened (an absent WAL reads -1). */
+static long ai_file_bytes(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return -1;
+    long n = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+    fclose(fp);
+    return n;
+}
+
+/* Everything an idle tick could disturb in the projection store. */
+struct ai_store_mark {
+    sqlite3_int64 changes;
+    long db_bytes;
+    long wal_bytes;
+    int64_t cursor;
+    int64_t rows;
+    int64_t resets;
+};
+
+static void ai_store_mark_take(sqlite3 *db, const char *dir,
+                               struct ai_store_mark *m)
+{
+    char path[1024];
+    m->changes = sqlite3_total_changes64(db);
+    snprintf(path, sizeof(path), "%s/progress.kv", dir);
+    m->db_bytes = ai_file_bytes(path);
+    snprintf(path, sizeof(path), "%s/progress.kv-wal", dir);
+    m->wal_bytes = ai_file_bytes(path);
+    m->cursor = ai_cursor(db);
+    m->rows = address_index_row_count(db);
+    m->resets = ai_dump_int("resets");
+}
+
+static bool ai_store_mark_same(const struct ai_store_mark *a,
+                               const struct ai_store_mark *b)
+{
+    return a->changes == b->changes && a->db_bytes == b->db_bytes &&
+           a->wal_bytes == b->wal_bytes && a->cursor == b->cursor &&
+           a->rows == b->rows && a->resets == b->resets;
+}
+
+#define AI_IDLE_TICKS 16
+
+/* Repeated supervisor ticks of the fold; returns the blocks they folded. */
+static int ai_idle_ticks(void)
+{
+    int folded = 0;
+    for (int i = 0; i < AI_IDLE_TICKS; i++)
+        folded += address_index_service_tick_once();
+    return folded;
+}
+
+/* Idle at tip, and the unknown frontier of boot (no tip_finalize stage bound
+ * yet), each write nothing to progress.kv: zero changes on the handle, the
+ * file and its WAL keep their size, no deep-rewind reset, no cursor move. */
+static int ai_check_idle_ticks_write_nothing(sqlite3 *db, const char *dir)
+{
+    int failures = 0;
+    struct ai_store_mark before, after;
+    address_index_service_set_hstar_for_test(2);
+    ai_store_mark_take(db, dir, &before);
+    int folded = ai_idle_ticks();
+    ai_store_mark_take(db, dir, &after);
+    AI_CHECK("idle at tip: the fold is caught up to H* 2", before.cursor == 2);
+    AI_CHECK("idle at tip: repeated ticks fold nothing", folded == 0);
+    AI_CHECK("idle at tip: zero progress.kv changes, file and WAL unchanged",
+             ai_store_mark_same(&before, &after));
+
+    address_index_service_set_hstar_for_test(-1);
+    ai_store_mark_take(db, dir, &before);
+    folded = ai_idle_ticks();
+    ai_store_mark_take(db, dir, &after);
+    AI_CHECK("unknown H*: no tip_finalize stage is bound",
+             tip_finalize_stage_ready_cursor() == -1 &&
+             tip_finalize_stage_cursor() == 0);
+    AI_CHECK("unknown H*: cursor 2 sits past the unbound stage's 0",
+             before.cursor == 2);
+    AI_CHECK("unknown H*: repeated ticks fold nothing", folded == 0);
+    AI_CHECK("unknown H*: no deep-rewind reset, zero progress.kv writes",
+             ai_store_mark_same(&before, &after));
+    return failures;
+}
+
 static int ai_check_row_gauge(sqlite3 *db, const char *dir)
 {
     int failures = 0;
@@ -1001,6 +1089,7 @@ static int ai_check_row_gauge(sqlite3 *db, const char *dir)
         failures += ai_check_reset_refold(db);
         failures += ai_check_rolled_back_batch(db);
         failures += ai_check_part_written_block(db, &f);
+        failures += ai_check_idle_ticks_write_nothing(db, dir);
     }
     ai_tick_fixture_close(&f);
     return failures;

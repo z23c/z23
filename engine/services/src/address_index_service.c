@@ -66,11 +66,13 @@ void address_index_service_set_hstar_for_test(int64_t hstar)
     atomic_store(&g_ai_hstar_override, hstar);
 }
 
-/* The fold frontier H*: the tip_finalize cursor, or the height a test pinned. */
+/* The fold frontier H*: the tip_finalize cursor, or the height a test pinned.
+ * -1 while the stage is unbound or still hydrating its durable cursor: an
+ * unknown frontier, never a real H* of 0. */
 static int64_t ai_finalized_height(void)
 {
     int64_t o = atomic_load(&g_ai_hstar_override);
-    return o >= 0 ? o : (int64_t)tip_finalize_stage_cursor();
+    return o >= 0 ? o : tip_finalize_stage_ready_cursor();
 }
 
 /* Census of a store folded before the row count was persisted. Touched only
@@ -241,6 +243,13 @@ static int ai_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
     int64_t hstar = ai_finalized_height();
     atomic_store(&g_ai_hstar, hstar);
     atomic_store(&g_ai_cursor, cursor);
+
+    /* Unknown frontier (boot before tip_finalize binds, a re-anchor, or
+     * shutdown): touch nothing. Reading that window as H* = 0 made the
+     * deep-rewind net below drop the whole index and refold it from genesis,
+     * a sustained progress.kv rewrite on the supervisor tick runner. */
+    if (hstar < 0)
+        return 0;
 
     if (ai_reset_after_deep_rewind(db, hstar, cursor))
         return 0;

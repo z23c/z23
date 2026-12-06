@@ -226,9 +226,16 @@ static int tx_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
 
     int64_t cursor = -1;
     (void)txindex_projection_get_cursor(db, &cursor);
-    int64_t hstar = (int64_t)tip_finalize_stage_cursor();
+    int64_t hstar = tip_finalize_stage_ready_cursor();
     atomic_store(&g_tx_hstar, hstar);
     atomic_store(&g_tx_cursor, cursor);
+
+    /* Unknown frontier (boot before tip_finalize binds, a re-anchor, or
+     * shutdown): touch nothing. Reading that window as H* = 0 made the
+     * deep-rewind net below drop the whole index and refold it from genesis,
+     * a sustained progress.kv rewrite on the supervisor tick runner. */
+    if (hstar < 0)
+        return 0;
 
     /* Deep-rewind safety net: H* only advances under normal operation, so
      * cursor > H* means a reorg/rewind dropped finalized history below us. A

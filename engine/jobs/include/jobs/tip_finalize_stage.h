@@ -141,6 +141,11 @@ job_result_t tip_finalize_stage_step_once(void);
 int tip_finalize_stage_drain(int max_steps);
 
 uint64_t tip_finalize_stage_cursor(void);
+/* The finalized cursor only once a bound stage has hydrated it from the
+ * store; -1 while the stage is unbound, binding, re-anchoring or shut down.
+ * tip_finalize_stage_cursor() reads 0 in those windows, which a projection
+ * fold would otherwise take for a real H* of 0 (a deep rewind). */
+int64_t  tip_finalize_stage_ready_cursor(void);
 /* Step-timing EWMA (us); see util/stage.h. 0 if never stepped. */
 int64_t  tip_finalize_stage_step_us_ewma(void);
 int64_t  tip_finalize_stage_last_height(void);
