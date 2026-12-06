@@ -14,6 +14,7 @@
 #include "config/command_catalog.h"
 #include "config/command_handler_index.h"
 #include "kernel/command_registry.h"
+#include "kernel/command_schema_desc.h"
 #include "command/native_command.h"
 #include "command/native_code_brief.h"
 #include "json/json.h"
@@ -36,6 +37,7 @@
 #include "test_group_catalog.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <time.h>
 
 #include <stdio.h>
@@ -8700,9 +8702,322 @@ static int test_discover_validate_input(void)
     return failures;
 }
 
+/* -- command_schema_desc.h: declarative schema proof ---------------------
+ *
+ * One field list compiles into a typed request struct plus a metadata
+ * table whose offset is the exact offsetof of its member, and the same
+ * row constructors drive the registry's leaf tables in
+ * command_registry_input_schemas.def. */
+#define SCHEMA_PROBE_FIELDS \
+    ZCL_DESC_REQ(ZCL_DESC_STR(path, 1, 64)), \
+    ZCL_DESC_INT(offset, 0, 4096), \
+    ZCL_DESC_BOOL(verbose), \
+    ZCL_DESC_OBJ(birthday, 2), \
+    ZCL_DESC_ARR(files, 0, 8)
+
+ZCL_DEFINE_REQ(schema_probe_req, SCHEMA_PROBE_FIELDS);
+
+static int test_command_schema_desc_define_req(void)
+{
+    int failures = 0;
+    TEST("command_schema_desc: ZCL_DEFINE_REQ rows carry exact offsetof") {
+        ASSERT_STR_EQ(schema_probe_req_schema[0].name, "path");
+        ASSERT_EQ((int)schema_probe_req_schema[0].kind, (int)ZCL_SF_STR);
+        ASSERT(schema_probe_req_schema[0].required);
+        ASSERT_EQ(schema_probe_req_schema[0].offset,
+                  offsetof(struct schema_probe_req, path));
+        ASSERT_EQ(schema_probe_req_schema[0].width,
+                  sizeof(((struct schema_probe_req *)0)->path));
+        ASSERT_EQ(schema_probe_req_schema[0].min_len_or_val, 1);
+        ASSERT_EQ(schema_probe_req_schema[0].max_len_or_val, 64);
+        ASSERT_EQ(schema_probe_req_schema[1].offset,
+                  offsetof(struct schema_probe_req, offset));
+        ASSERT_EQ(schema_probe_req_schema[1].width, sizeof(int64_t));
+        ASSERT(!schema_probe_req_schema[1].required);
+        ASSERT_EQ(schema_probe_req_schema[1].min_len_or_val, 0);
+        ASSERT_EQ(schema_probe_req_schema[1].max_len_or_val, 4096);
+        ASSERT_EQ((int)schema_probe_req_schema[2].kind, (int)ZCL_SF_BOOL);
+        ASSERT_EQ(schema_probe_req_schema[2].width, sizeof(bool));
+        ASSERT_EQ((int)schema_probe_req_schema[3].kind, (int)ZCL_SF_OBJ);
+        ASSERT_EQ(schema_probe_req_schema[3].max_len_or_val, 2);
+        ASSERT_EQ((int)schema_probe_req_schema[4].kind, (int)ZCL_SF_ARR);
+        ASSERT_EQ(schema_probe_req_schema[4].max_len_or_val, 8);
+        /* the struct the same list declared has the typed members */
+        ASSERT(sizeof(((struct schema_probe_req *)0)->birthday) ==
+               sizeof(const struct json_value *));
+        ASSERT(sizeof(((struct schema_probe_req *)0)->files) ==
+               sizeof(const struct json_value *));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_command_schema_desc_bind(void)
+{
+    int failures = 0;
+    TEST("command_schema_desc: bind_json fills typed slots fail-closed") {
+        struct schema_probe_req req;
+        char why[128];
+        struct json_value doc, nested;
+        json_init(&doc);
+        json_set_object(&doc);
+        ASSERT(json_push_kv_str(&doc, "path", "fleet.invite"));
+        ASSERT(json_push_kv_int(&doc, "offset", 4096));
+        ASSERT(json_push_kv_bool(&doc, "verbose", true));
+        json_init(&nested);
+        json_set_object(&nested);
+        ASSERT(json_push_kv_int(&nested, "height", 1));
+        ASSERT(json_push_kv_int(&nested, "hash", 2));
+        ASSERT(json_push_kv(&doc, "birthday", &nested));
+        json_free(&nested);
+        json_init(&nested);
+        json_set_array(&nested);
+        {
+            struct json_value item;
+            json_init(&item);
+            json_set_str(&item, "a.c");
+            ASSERT(json_push_back(&nested, &item));
+            json_free(&item);
+        }
+        ASSERT(json_push_kv(&doc, "files", &nested));
+        json_free(&nested);
+        ASSERT(zcl_schema_bind_json(&doc, schema_probe_req_schema,
+                                    sizeof schema_probe_req_schema /
+                                        sizeof schema_probe_req_schema[0],
+                                    &req, sizeof req, why, sizeof why));
+        ASSERT_STR_EQ(req.path, "fleet.invite");
+        ASSERT_EQ(req.offset, 4096);
+        ASSERT(req.verbose);
+        ASSERT(req.birthday != NULL && json_size(req.birthday) == 2);
+        ASSERT(req.files != NULL && json_size(req.files) == 1);
+        json_free(&doc);
+
+        /* a missing required field refuses and names the field */
+        json_init(&doc);
+        json_set_object(&doc);
+        ASSERT(json_push_kv_int(&doc, "offset", 1));
+        ASSERT(!zcl_schema_bind_json(&doc, schema_probe_req_schema,
+                                     sizeof schema_probe_req_schema /
+                                         sizeof schema_probe_req_schema[0],
+                                     &req, sizeof req, why, sizeof why));
+        ASSERT(strstr(why, "path") != NULL);
+        json_free(&doc);
+
+        /* a kind mismatch and an out-of-range value both refuse */
+        json_init(&doc);
+        json_set_object(&doc);
+        ASSERT(json_push_kv_str(&doc, "path", "fleet.invite"));
+        ASSERT(json_push_kv_str(&doc, "offset", "7"));
+        ASSERT(!zcl_schema_bind_json(&doc, schema_probe_req_schema,
+                                     sizeof schema_probe_req_schema /
+                                         sizeof schema_probe_req_schema[0],
+                                     &req, sizeof req, why, sizeof why));
+        json_free(&doc);
+        json_init(&doc);
+        json_set_object(&doc);
+        ASSERT(json_push_kv_str(&doc, "path", "fleet.invite"));
+        ASSERT(json_push_kv_int(&doc, "offset", 4097));
+        ASSERT(!zcl_schema_bind_json(&doc, schema_probe_req_schema,
+                                     sizeof schema_probe_req_schema /
+                                         sizeof schema_probe_req_schema[0],
+                                     &req, sizeof req, why, sizeof why));
+        json_free(&doc);
+
+        /* an absent optional field reads back as a zeroed slot */
+        json_init(&doc);
+        json_set_object(&doc);
+        ASSERT(json_push_kv_str(&doc, "path", "fleet.invite"));
+        ASSERT(zcl_schema_bind_json(&doc, schema_probe_req_schema,
+                                    sizeof schema_probe_req_schema /
+                                        sizeof schema_probe_req_schema[0],
+                                    &req, sizeof req, why, sizeof why));
+        ASSERT(req.files == NULL && req.birthday == NULL && !req.verbose);
+        json_free(&doc);
+
+        /* a non-object document refuses without touching the output */
+        json_init(&doc);
+        json_set_array(&doc);
+        ASSERT(!zcl_schema_bind_json(&doc, schema_probe_req_schema,
+                                     sizeof schema_probe_req_schema /
+                                         sizeof schema_probe_req_schema[0],
+                                     &req, sizeof req, why, sizeof why));
+        json_free(&doc);
+        ASSERT(!zcl_schema_bind_json(NULL, schema_probe_req_schema,
+                                     sizeof schema_probe_req_schema /
+                                         sizeof schema_probe_req_schema[0],
+                                     &req, sizeof req, why, sizeof why));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* One row per migrated leaf family: the bounds the hand-written helper
+ * produced before command_registry_input_schemas.def, the validation
+ * verdicts at both edges and one past each, and whether the descriptor
+ * arm publishes the key (match rows are enforced but never published). */
+struct schema_parity_row {
+    const char *path;
+    const char *key;
+    int64_t lo;
+    int64_t hi;
+    bool published;
+};
+
+static const struct schema_parity_row k_schema_parity[] = {
+    { "ops.mesh.device.pair.renew", "grant_days", 1, 30, true },
+    { "ops.mesh.device.pair.status", "renew_before_s", 3600, 2592000, true },
+    { "ops.mesh.device.pair.renew", "renew_before_s", 3600, 2592000, true },
+    { "core.consensus.utxo.compare.offline", "example_limit", 0, 32, true },
+    { "fleet.invite", "ttl_hours", 1, 168, true },
+    { "plugin.attest_verify", "threshold", 1, 256, true },
+    { "dev.fleet.job", "timeout_s", 1, 230, true },
+    { "dev.loop.job.wait", "timeout_s", 1, 1000000, true },
+    { "dev.loop.job.wait", "tail_lines", 1, 1000000, true },
+    { "dev.android.status", "timeout_s", 1, 1000000, true },
+    { "dev.cx.next", "count", 1, 1000000, true },
+    { "plugin.pack", "interface", 1, 2, true },
+    { "lab.run", "timeout_ms", 1, 60000, true },
+    { "lab.run", "mem_mb", 1, 2048, true },
+    { "plugin.call", "timeout_ms", 1, 60000, true },
+    { "plugin.dev", "mem_mb", 1, 2048, true },
+    { "fleet.vitals.history", "after_seq", 0, INT64_MAX, true },
+    { "fleet.vitals.history", "limit", 1, 64, true },
+    { "discover.read", "offset", 0, INT64_MAX, true },
+    { "discover.read", "bytes", 1, 16384, true },
+    { "fleet.board.thread", "offset", 0, 10000, true },
+    { "fleet.board.thread", "limit", 1, 32, true },
+    { "app.adopt", "kept_generation", 1, INT64_MAX, true },
+    { "app.personalize", "expected_revision", 1, INT64_MAX, true },
+    { "app.edit", "offset", 0, 1024 * 1024, true },
+    { "app.edit", "delete_length", 0, 1024 * 1024, true },
+    { "app.customize", "expected_revision", 0, INT64_MAX, true },
+    { "app.customize", "offset", 0, 1024 * 1024, true },
+    { "app.customize", "limit", 1, 2048, true },
+    { "app.customize", "page", 0, 16384, true },
+    { "ops.mesh.device.plan", "backend", 1, UINT32_MAX, true },
+    { "ops.mesh.device.commit", "inbound_port", 0, UINT16_MAX, true },
+    { "ops.mesh.device.host.client", "connect_ms", 1, 10000, true },
+    { "ops.mesh.device.host.client", "session_ms", 1, 28800000, true },
+    { "ops.mesh.device.host.receiver", "max_active", 1, 4, true },
+    { "ops.mesh.device.host.receiver", "max_sessions", 1, 64, true },
+    { "ops.mesh.device.host.package.run", "launch_ms", 1, 10000, true },
+    { "ops.mesh.device.host.package.run", "execution_ms", 1, 600000, true },
+    { "ops.mesh.device.host.package.run", "cleanup_ms", 1, 10000, true },
+    /* match rows: enforced by the validator, never published */
+    { "core.wallet.security.unlock", "timeout_seconds", 1, 3600, false },
+    { "core.network.onion.remote-status", "timeout_secs", 5, 60, false },
+    { "fleet.wiki.read", "offset", 0, 16384, false },
+    { "fleet.wiki.read", "bytes", 1, 1024, false },
+    { "fleet.steer.wiki-read", "offset", 0, 16384, false },
+    { "fleet.steer.wiki-read", "bytes", 1, 1024, false },
+    { "core.network.onion.vanity", "threads", 1, 64, false },
+    { "core.network.onion.vanity", "max_tries", 1, INT64_MAX, false },
+    { "core.network.onion.vanity", "timeout_s", 1, 31536000, false },
+    { "fleet.bundle.fetch", "size", 1, 5242880, false },
+    { "fleet.bundle.fetch", "timeout_s", 1, 1800, false },
+    { "dev.land.attach_publish", "wait_ms", 1, 900000, false },
+    { "dev.app.machine.data", "size_mib", 1, INT64_MAX, false },
+    { "fleet.steer.deliver", "size", INT64_MIN, INT64_MAX, false },
+    { "fleet.steer.deliver", "offset", INT64_MIN, INT64_MAX, false },
+    { "fleet.objectives.step", "max_in_flight", INT64_MIN, INT64_MAX, false },
+    { "fleet.machines", "offset", 0, INT64_MAX, false },
+};
+
+static bool schema_int_case(const struct zcl_command_spec *spec,
+                            const char *key, int64_t value)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool built = json_push_kv_int(&input, key, value);
+    bool ok = built && zcl_command_registry_input_validate(spec, &input,
+                                                            NULL, 0);
+    json_free(&input);
+    return ok;
+}
+
+static bool schema_str_case(const struct zcl_command_spec *spec,
+                            const char *key)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool built = json_push_kv_str(&input, key, "1");
+    bool ok = built && zcl_command_registry_input_validate(spec, &input,
+                                                            NULL, 0);
+    json_free(&input);
+    return ok;
+}
+
+static int test_command_schema_desc_registry_parity(void)
+{
+    int failures = 0;
+    TEST("command_schema_desc: migrated leaf rows keep their bounds and verdicts") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        for (size_t i = 0;
+             i < sizeof k_schema_parity / sizeof k_schema_parity[0]; i++) {
+            const struct schema_parity_row *row = &k_schema_parity[i];
+            const struct zcl_command_spec *spec = find_spec(reg, row->path);
+            ASSERT(spec != NULL);
+            struct zcl_command_input_descriptor d;
+            bool described = zcl_command_registry_input_descriptor(
+                spec, row->key, &d);
+            ASSERT(described == row->published);
+            if (row->published) {
+                ASSERT_EQ((int)d.type, (int)JSON_INT);
+                ASSERT_EQ(d.minimum, row->lo);
+                ASSERT_EQ(d.maximum, row->hi);
+            }
+            ASSERT(schema_int_case(spec, row->key, row->lo));
+            ASSERT(schema_int_case(spec, row->key, row->hi));
+            if (row->lo > INT64_MIN)
+                ASSERT(!schema_int_case(spec, row->key, row->lo - 1));
+            if (row->hi < INT64_MAX)
+                ASSERT(!schema_int_case(spec, row->key, row->hi + 1));
+            ASSERT(!schema_str_case(spec, row->key));
+        }
+        /* the birthday match row: a bounded object, not an integer */
+        {
+            const struct zcl_command_spec *spec =
+                find_spec(reg, "core.wallet.recovery.restore");
+            ASSERT(spec != NULL);
+            struct json_value input, birthday;
+            char why[128] = {0};
+            json_init(&input);
+            json_set_object(&input);
+            json_init(&birthday);
+            json_set_object(&birthday);
+            ASSERT(json_push_kv_int(&birthday, "height", 1));
+            ASSERT(json_push_kv_int(&birthday, "hash", 2));
+            ASSERT(json_push_kv(&input, "birthday", &birthday));
+            json_free(&birthday);
+            ASSERT(zcl_command_registry_input_validate(spec, &input, why,
+                                                        sizeof(why)));
+            json_free(&input);
+            json_init(&input);
+            json_set_object(&input);
+            json_init(&birthday);
+            json_set_object(&birthday);
+            ASSERT(json_push_kv_int(&birthday, "height", 1));
+            ASSERT(json_push_kv_int(&birthday, "hash", 2));
+            ASSERT(json_push_kv_int(&birthday, "extra", 3));
+            ASSERT(json_push_kv(&input, "birthday", &birthday));
+            json_free(&birthday);
+            ASSERT(!zcl_command_registry_input_validate(spec, &input, why,
+                                                         sizeof(why)));
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_command_registry_catalog(void)
 {
     int failures = 0;
+    failures += test_command_schema_desc_define_req();
+    failures += test_command_schema_desc_bind();
+    failures += test_command_schema_desc_registry_parity();
     failures += test_discover_validate_input();
     failures += test_compact_envelope_opt_in();
     failures += test_app_sync_unknown_topic_guidance();

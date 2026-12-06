@@ -1,0 +1,281 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * command_registry_input_schemas.def - the leaf-scoped command input
+ * schema rows behind command_registry_input_types.c, declared once each
+ * as field tuples (kernel/command_schema_desc.h) instead of hand-written
+ * bound helpers.
+ *
+ * Included ONLY by engine/modules/kernel/src/command_registry_input_types.c
+ * (after kernel/command_schema_desc.h); it defines two row lists and no
+ * functions:
+ *
+ *   CR_INPUT_DESC_BOUNDS   leaf fields whose bounds BOTH the descriptor
+ *                          arm publishes to discover.schema and the
+ *                          validator enforces;
+ *   CR_INPUT_MATCH_BOUNDS  leaf fields the validator enforces while the
+ *                          descriptor arm leaves them untyped, so they
+ *                          must never appear in a discover.schema
+ *                          document.
+ *
+ * A row's path is a CSV of command paths; a token ending in '*' matches
+ * every path with that prefix (lab.* covers every lab leaf, including
+ * lab.show and lab.brief). The validator consults the match rows first
+ * and then the descriptor rows, which preserves the old cr_match_* twins
+ * for the leaves both arms used to spell out separately.
+ *
+ * Bounds are exact: migrating a row is a move, not a review. Every number
+ * here was enforced by the hand-written helper it replaced.
+ */
+
+#define CR_DEVICE_HOST_PATHS \
+    "ops.mesh.device.plan,ops.mesh.device.commit," \
+    "ops.mesh.device.prepare-secret,ops.mesh.device.host.client," \
+    "ops.mesh.device.host.receiver"
+
+#define CR_INPUT_DESC_BOUNDS \
+    /* ops.mesh.device.pair: whole days to renew, seconds before expiry. */ \
+    { "ops.mesh.device.pair.renew", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(grant_days, 1, 30), \
+                   "pairing grant lifetime in whole days") }, \
+    { "ops.mesh.device.pair.renew,ops.mesh.device.pair.status", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(renew_before_s, 3600, 2592000), \
+                   "seconds before pairing expiry to warn or renew") }, \
+    /* core.consensus.utxo.compare.offline: examples per row. */ \
+    { "core.consensus.utxo.compare.offline", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(example_limit, 0, 32), \
+                   "number of comparison examples to return") }, \
+    /* fleet.invite: whole hours (FLEET_ENROL_TTL_HOURS_MIN/MAX). */ \
+    { "fleet.invite", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(ttl_hours, 1, 168), \
+                   "invitation lifetime in whole hours") }, \
+    /* plugin.attest_verify: attestation quorum threshold. */ \
+    { "plugin.attest_verify", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(threshold, 1, 256), \
+                   "attestation quorum threshold") }, \
+    /* dev.fleet.job: bounded CLI wait in seconds. */ \
+    { "dev.fleet.job", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 230), \
+                   "bounded wait for the job in seconds") }, \
+    /* dev.loop.job.wait: handler clamps (1..230 s, 1..40 lines); the
+     * transport admits the wider range it reports back. */ \
+    { "dev.loop.job.wait", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1000000), \
+                   "job wait timeout in seconds") }, \
+    { "dev.loop.job.wait", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(tail_lines, 1, 1000000), \
+                   "job log tail lines to report") }, \
+    /* dev.android.status: same bounded wait shape. */ \
+    { "dev.android.status", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1000000), \
+                   "status wait timeout in seconds") }, \
+    /* dev.cx.next: count is a whole number of units; the handler owns the
+     * 1..200 refusal so the transport admits any positive integer. */ \
+    { "dev.cx.next", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(count, 1, 1000000), \
+                   "number of next-step units to return") }, \
+    /* plugin.pack: package interface selector. */ \
+    { "plugin.pack", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(interface, 1, 2), \
+                   "package interface selector") }, \
+    /* Any lab.* spec (lab.show and lab.brief too): confined run caps. */ \
+    { "lab.*", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_ms, 1, 60000), \
+                   "confined run timeout in milliseconds") }, \
+    { "lab.*", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(mem_mb, 1, 2048), \
+                   "confined run memory cap in MiB") }, \
+    /* plugin.call and plugin.dev share the confined run caps. */ \
+    { "plugin.call", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_ms, 1, 60000), \
+                   "confined run timeout in milliseconds") }, \
+    { "plugin.call", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(mem_mb, 1, 2048), \
+                   "confined run memory cap in MiB") }, \
+    { "plugin.dev", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_ms, 1, 60000), \
+                   "confined run timeout in milliseconds") }, \
+    { "plugin.dev", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(mem_mb, 1, 2048), \
+                   "confined run memory cap in MiB") }, \
+    /* fleet.vitals.history paging. */ \
+    { "fleet.vitals.history", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(after_seq, 0, INT64_MAX), \
+                   "vitals snapshot sequence to page after") }, \
+    { "fleet.vitals.history", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(limit, 1, 64), \
+                   "vitals rows per page") }, \
+    /* discover.read doc chunk window. */ \
+    { "discover.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, INT64_MAX), \
+                   "byte offset into the document") }, \
+    { "discover.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bytes, 1, 16384), \
+                   "document chunk bytes to return") }, \
+    /* fleet.board.thread paging. */ \
+    { "fleet.board.thread", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 10000), \
+                   "thread posts to skip") }, \
+    { "fleet.board.thread", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(limit, 1, 32), \
+                   "thread posts per page") }, \
+    /* app.adopt / app.personalize: revision the caller already holds. */ \
+    { "app.adopt", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(kept_generation, 1, INT64_MAX), \
+                   "release generation the adopter already holds") }, \
+    { "app.personalize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(expected_revision, 1, INT64_MAX), \
+                   "personalization revision the caller already holds") }, \
+    /* app.edit: bounded content window (ZCL_COMMAND_APP_EDIT_CONTENT_MAX). */ \
+    { "app.edit", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, ZCL_COMMAND_APP_EDIT_CONTENT_MAX), \
+                   "byte offset into the editable content") }, \
+    { "app.edit", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(delete_length, 0, ZCL_COMMAND_APP_EDIT_CONTENT_MAX), \
+                   "bytes to delete at the edit offset") }, \
+    /* app.customize paging window. */ \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(expected_revision, 0, INT64_MAX), \
+                   "customization revision the caller already holds") }, \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 1024 * 1024), \
+                   "byte offset into the custom content") }, \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(limit, 1, 2048), \
+                   "custom content bytes per page") }, \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(page, 0, 16384), \
+                   "custom content page number") }, \
+    /* HOST integers are leaf-scoped: other commands may use string keys
+     * with the same names. */ \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(backend, 1, UINT32_MAX), \
+                   "numeric transport backend selector") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(inbound_port, 0, UINT16_MAX), \
+                   "inbound listen port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(outbound_port, 0, UINT16_MAX), \
+                   "outbound connect port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(paired_at, 1, INT64_MAX), \
+                   "pairing timestamp in unix seconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(key_epoch, 1, INT64_MAX), \
+                   "paired key epoch") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(target_port, 1, UINT16_MAX), \
+                   "target peer port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(route_port, 1, UINT16_MAX), \
+                   "routed peer port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(listen_port, 0, UINT16_MAX), \
+                   "host listener port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(connect_ms, 1, 10000), \
+                   "connect phase deadline in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(handshake_ms, 1, 10000), \
+                   "handshake phase deadline in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(session_ms, 1, 28800000), \
+                   "session lifetime ceiling in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(idle_ms, 1, 1800000), \
+                   "idle timeout in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(lifetime_ms, 1, 86400000), \
+                   "host session budget in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_sessions, 1, 64), \
+                   "maximum concurrent sessions") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_active, 1, 4), \
+                   "maximum simultaneously active sessions") }, \
+    /* ops.mesh.device.host.package.run: one package execution's phases. */ \
+    { "ops.mesh.device.host.package.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(launch_ms, 1, 10000), \
+                   "package launch deadline in milliseconds") }, \
+    { "ops.mesh.device.host.package.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(execution_ms, 1, 600000), \
+                   "package execution deadline in milliseconds") }, \
+    { "ops.mesh.device.host.package.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(cleanup_ms, 1, 10000), \
+                   "package cleanup deadline in milliseconds") }
+
+#define CR_INPUT_MATCH_BOUNDS \
+    /* core.wallet.security.unlock: the timeout the unlock arm enforces
+     * (same range wallet_lock_arm_timeout and walletunlock RPC use). */ \
+    { "core.wallet.security.unlock", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_seconds, 1, 3600), \
+                   "unlock timeout in seconds") }, \
+    /* core.wallet.recovery.restore: the {height, hash} birthday object a
+     * wallet create reply gave; the handler checks its members. */ \
+    { "core.wallet.recovery.restore", \
+      ZCL_DESC_ROW(ZCL_DESC_OBJ(birthday, 2), \
+                   "wallet birthday object {height, hash}") }, \
+    /* core.network.onion.remote-status: fetch deadline in seconds. */ \
+    { "core.network.onion.remote-status", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_secs, 5, 60), \
+                   "remote status fetch deadline in seconds") }, \
+    /* fleet.wiki chunk reads (both aliases of the same leaf). */ \
+    { "fleet.wiki.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 16384), \
+                   "wiki page byte offset") }, \
+    { "fleet.wiki.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bytes, 1, 1024), \
+                   "wiki page chunk bytes") }, \
+    { "fleet.steer.wiki-read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 16384), \
+                   "wiki page byte offset") }, \
+    { "fleet.steer.wiki-read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bytes, 1, 1024), \
+                   "wiki page chunk bytes") }, \
+    /* core.network.onion.vanity: bounds scoped to the leaf, since the
+     * names threads, max_tries and timeout_s are generic. */ \
+    { "core.network.onion.vanity", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(threads, 1, 64), \
+                   "vanity search worker threads") }, \
+    { "core.network.onion.vanity", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_tries, 1, INT64_MAX), \
+                   "vanity search try budget") }, \
+    { "core.network.onion.vanity", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 31536000), \
+                   "vanity search deadline in seconds") }, \
+    /* fleet.bundle.fetch: package size (1 B to the 5 MiB bundle cap) and
+     * the bounded wait. Leaf-scoped because size and timeout_s are
+     * generic names. */ \
+    { "fleet.bundle.fetch", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(size, 1, 5242880), \
+                   "bundle payload bytes to accept") }, \
+    { "fleet.bundle.fetch", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1800), \
+                   "bundle fetch wait in seconds") }, \
+    /* dev.land.attach_publish: bounded publish wait. */ \
+    { "dev.land.attach_publish", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(wait_ms, 1, 900000), \
+                   "publish attach wait in milliseconds") }, \
+    /* dev.app.machine.data: payload size in MiB. */ \
+    { "dev.app.machine.data", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(size_mib, 1, INT64_MAX), \
+                   "machine data payload size in MiB") }, \
+    /* fleet.steer.deliver: size and offset are integers; the handler owns
+     * the 1..262144 and alignment refusals so each gets its typed code. */ \
+    { "fleet.steer.deliver", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(size, INT64_MIN, INT64_MAX), \
+                   "deliver chunk size in bytes") }, \
+    { "fleet.steer.deliver", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, INT64_MIN, INT64_MAX), \
+                   "deliver chunk offset in bytes") }, \
+    /* fleet.objectives.step: max_in_flight is an integer; the handler owns
+     * the 1..4 refusal so it carries STEP_MAX_IN_FLIGHT. */ \
+    { "fleet.objectives.step", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_in_flight, INT64_MIN, INT64_MAX), \
+                   "maximum concurrent objective steps") }, \
+    /* fleet.machines: paging offset as an integer. */ \
+    { "fleet.machines", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, INT64_MAX), \
+                   "machines rows to skip") }
+
+/* CR_DEVICE_HOST_PATHS stays defined: row lists expand at their use site
+ * in command_registry_input_types.c, after this file ends. */

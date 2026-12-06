@@ -2,6 +2,7 @@
  * purpose: Validate and describe command input types and bounds. */
 
 #include "kernel/command_registry.h"
+#include "kernel/command_schema_desc.h"
 #include "base/hex.h"
 
 #include "command_registry_internal.h"
@@ -186,6 +187,72 @@ static const struct cr_int_bound *cr_bound_in(const char *key,
     for (size_t i = 0; i < count; i++)
         if (strcmp(key, bounds[i].key) == 0) return &bounds[i];
     return NULL;
+}
+
+/* Leaf-scoped schema rows (command_registry_input_schemas.def, built from
+ * kernel/command_schema_desc.h field tuples): one declaration per
+ * (command path, input key) bound. The descriptor rows are what
+ * discover.schema publishes AND the validator enforces; the match rows
+ * type values the descriptor arm deliberately leaves untyped, so they
+ * must never leak into a discover.schema document. Both arms read the
+ * same rows, so a bound cannot exist in two spellings that drift. */
+#include "command_registry_input_schemas.def"
+
+struct cr_schema_row {
+    /* Command path CSV; a token ending in '*' matches every path with
+     * that prefix (lab.* covers every lab leaf). */
+    const char *path;
+    struct zcl_schema_field_desc field;
+};
+
+static const struct cr_schema_row k_cr_desc_rows[] = {
+    CR_INPUT_DESC_BOUNDS
+};
+
+static const struct cr_schema_row k_cr_match_rows[] = {
+    CR_INPUT_MATCH_BOUNDS
+};
+
+/* True when `path` matches the row's path CSV: one token exactly, or a
+ * token ending in '*' as a proper prefix. */
+static bool cr_schema_row_path(const struct cr_schema_row *row,
+                               const char *path)
+{
+    size_t path_len = strlen(path);
+    const char *csv = row->path;
+    while (csv && *csv) {
+        const char *end = strchr(csv, ',');
+        size_t len = end ? (size_t)(end - csv) : strlen(csv);
+        if (len > 0 && csv[len - 1] == '*') {
+            if (path_len >= len && strncmp(csv, path, len - 1) == 0)
+                return true;
+        } else if (path_len == len && strncmp(csv, path, len) == 0) {
+            return true;
+        }
+        csv = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+static const struct cr_schema_row *cr_schema_row_find(
+    const struct cr_schema_row *rows, size_t count,
+    const char *path, const char *key)
+{
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(rows[i].field.name, key) == 0 &&
+            cr_schema_row_path(&rows[i], path))
+            return &rows[i];
+    return NULL;
+}
+
+/* The published leaf field for (path, key), or NULL. */
+static const struct zcl_schema_field_desc *cr_leaf_schema_field(
+    const char *path, const char *key)
+{
+    const struct cr_schema_row *row = cr_schema_row_find(
+        k_cr_desc_rows, sizeof k_cr_desc_rows / sizeof k_cr_desc_rows[0],
+        path, key);
+    return row ? &row->field : NULL;
 }
 
 static const struct cr_int_bound *cr_find_int_bound(const char *key)
@@ -422,173 +489,43 @@ static bool cr_match_fleet_steer(const char *path, const char *key,
     return true;
 }
 
-/* core.network.onion.vanity: bounds scoped to the leaf, since the names
- * threads, max_tries and timeout_s are generic. */
-static bool cr_match_vanity_ints(const char *path, const char *key,
-                                 const struct json_value *value, bool *type_ok)
+/* Leaf-scoped validation rows: the match rows first, then the descriptor
+ * rows - exactly the (path, key) leaves the old cr_match_scoped_ints
+ * chain, the cr_match_leaf_ints singles and their descriptor twins
+ * owned. An INT row is the inclusive value range; an OBJ row bounds the
+ * object's member count (0 leaves it unbounded). */
+static bool cr_match_schema_rows(const char *path, const char *key,
+                                 const struct json_value *value,
+                                 bool *type_ok)
 {
-    if (strcmp(path, "core.network.onion.vanity") != 0)
+    const struct cr_schema_row *row = cr_schema_row_find(
+        k_cr_match_rows, sizeof k_cr_match_rows / sizeof k_cr_match_rows[0],
+        path, key);
+    if (!row)
+        row = cr_schema_row_find(
+            k_cr_desc_rows, sizeof k_cr_desc_rows / sizeof k_cr_desc_rows[0],
+            path, key);
+    if (!row)
         return false;
-    if (strcmp(key, "threads") == 0)
-        *type_ok = cr_int_range(value, 1, 64);
-    else if (strcmp(key, "max_tries") == 0)
-        *type_ok = cr_int_range(value, 1, INT64_MAX);
-    else if (strcmp(key, "timeout_s") == 0)
-        *type_ok = cr_int_range(value, 1, 31536000);
+    if (row->field.kind == ZCL_SF_OBJ)
+        *type_ok = value->type == JSON_OBJ &&
+                   (row->field.max_len_or_val <= 0 ||
+                    value->num_children <= (size_t)row->field.max_len_or_val);
     else
-        return false;
+        *type_ok = cr_int_range(value, row->field.min_len_or_val,
+                                row->field.max_len_or_val);
     return true;
 }
 
 /* `limit` is an integer on every leaf except `fleet.ledger.add`, whose
- * limit is a string the default branch still types. `fleet.machines`
- * `offset` is an integer too; other leaves keep the string default so a
- * caller that already passes offset as text is unchanged. */
-static bool cr_match_wiki_chunk_ints(const char *path, const char *key,
-                                    const struct json_value *value, bool *type_ok)
-{
-    if (strcmp(path, "fleet.wiki.read") != 0 && strcmp(path, "fleet.steer.wiki-read") != 0) return false;
-    if (strcmp(key, "offset") == 0)
-        *type_ok = cr_int_range(value, 0, 16384);
-    else if (strcmp(key, "bytes") == 0)
-        *type_ok = cr_int_range(value, 1, 1024);
-    else return false;
-    return true;
-}
-
-/* core.wallet.security.unlock `timeout_seconds` is an integer 1..3600, the
- * same range wallet_lock_arm_timeout and the walletunlock RPC enforce. It is
- * leaf-scoped because zcode.node.verify takes a much larger timeout. */
-static bool cr_match_wallet_unlock(const char *path, const char *key,
-                                   const struct json_value *value,
-                                   bool *type_ok)
-{
-    if (strcmp(path, "core.wallet.security.unlock") != 0 ||
-        strcmp(key, "timeout_seconds") != 0)
-        return false;
-    *type_ok = cr_int_range(value, 1, 3600);
-    return true;
-}
-
-/* core.wallet.recovery.restore `birthday` is the {height, hash} object a wallet
- * create reply gave; the handler checks its members. */
-static bool cr_match_restore_birthday(const char *path, const char *key,
-                                      const struct json_value *value,
-                                      bool *type_ok)
-{
-    if (strcmp(path, "core.wallet.recovery.restore") != 0 ||
-        strcmp(key, "birthday") != 0)
-        return false;
-    *type_ok = value->type == JSON_OBJ && value->num_children <= 2u;
-    return true;
-}
-
-/* core.network.onion.remote-status `timeout_secs` is an integer 5..60, the
- * fetch deadline the handler passes to the embedded-Tor blocking fetch. */
-static bool cr_match_onion_remote_status(const char *path, const char *key,
-                                         const struct json_value *value,
-                                         bool *type_ok)
-{
-    if (strcmp(path, "core.network.onion.remote-status") != 0 ||
-        strcmp(key, "timeout_secs") != 0)
-        return false;
-    *type_ok = cr_int_range(value, 5, 60);
-    return true;
-}
-
-/* fleet.bundle.fetch: the package size (1 B to the 5 MiB bundle cap) and the
- * bounded wait. Leaf-scoped because `size` and `timeout_s` are generic. */
-static bool cr_match_fleet_bundle_ints(const char *path, const char *key,
-                                       const struct json_value *value,
-                                       bool *type_ok)
-{
-    if (strcmp(path, "fleet.bundle.fetch") != 0)
-        return false;
-    if (strcmp(key, "size") == 0)
-        *type_ok = cr_int_range(value, 1, 5242880);
-    else if (strcmp(key, "timeout_s") == 0)
-        *type_ok = cr_int_range(value, 1, 1800);
-    else
-        return false;
-    return true;
-}
-
-/* dev.loop.job.wait: timeout_s and tail_lines are clamped by the handler
- * (1..230 s, 1..40 lines) and reported back; the transport admits any
- * positive integer so an over-long request is clamped, not refused. */
-static bool cr_match_job_wait_ints(const char *path, const char *key,
-                                   const struct json_value *value,
-                                   bool *type_ok)
-{
-    if (strcmp(path, "dev.fleet.job") == 0 && strcmp(key, "timeout_s") == 0) {
-        *type_ok = cr_int_range(value, 1, 230);
-        return true;
-    }
-    if (strcmp(path, "dev.loop.job.wait") != 0 ||
-        (strcmp(key, "timeout_s") != 0 && strcmp(key, "tail_lines") != 0))
-        return false;
-    *type_ok = cr_int_range(value, 1, 1000000);
-    return true;
-}
-
-/* dev.cx.next: count is a whole number of units; the handler owns the 1..200
- * refusal so the transport admits any positive integer. */
-static bool cr_match_cx_next_ints(const char *path, const char *key,
-                                  const struct json_value *value,
-                                  bool *type_ok)
-{
-    if (strcmp(path, "dev.cx.next") != 0 || strcmp(key, "count") != 0)
-        return false;
-    *type_ok = cr_int_range(value, 1, 1000000);
-    return true;
-}
-
-static bool cr_match_scoped_ints(const char *path, const char *key,
-                                 const struct json_value *value, bool *type_ok)
-{
-    return cr_match_wallet_unlock(path, key, value, type_ok) ||
-           cr_match_restore_birthday(path, key, value, type_ok) ||
-           cr_match_onion_remote_status(path, key, value, type_ok) ||
-           cr_match_wiki_chunk_ints(path, key, value, type_ok) ||
-           cr_match_vanity_ints(path, key, value, type_ok) ||
-           cr_match_fleet_bundle_ints(path, key, value, type_ok) ||
-           cr_match_job_wait_ints(path, key, value, type_ok) ||
-           cr_match_cx_next_ints(path, key, value, type_ok);
-}
-
+ * limit is a string the default branch still types. */
 static bool cr_match_leaf_ints(const char *path, const char *key,
                                const struct json_value *value, bool *type_ok)
 {
-    if (cr_match_scoped_ints(path, key, value, type_ok))
+    if (cr_match_schema_rows(path, key, value, type_ok))
         return true;
-    if (strcmp(path, "dev.land.attach_publish") == 0 && strcmp(key, "wait_ms") == 0) {
-        *type_ok = cr_int_range(value, 1, 900000);
-        return true;
-    }
-    if (strcmp(path, "dev.app.machine.data") == 0 && strcmp(key, "size_mib") == 0) {
-        *type_ok = cr_int_range(value, 1, INT64_MAX);
-        return true;
-    }
     if (strcmp(key, "limit") == 0 && strcmp(path, "fleet.ledger.add") != 0) {
         *type_ok = cr_int_range(value, 1, 1000000);
-        return true;
-    }
-    /* fleet.steer.deliver: size and offset are integers; the handler owns the
-     * 1..262144 and alignment refusals so each gets its typed code. */
-    if (strcmp(path, "fleet.steer.deliver") == 0 &&
-        (strcmp(key, "size") == 0 || strcmp(key, "offset") == 0)) {
-        *type_ok = cr_int_range(value, INT64_MIN, INT64_MAX);
-        return true;
-    }
-    /* fleet.objectives.step: max_in_flight is an integer; the handler owns the
-     * 1..4 refusal so it carries STEP_MAX_IN_FLIGHT. */
-    if (strcmp(path, "fleet.objectives.step") == 0 &&
-        strcmp(key, "max_in_flight") == 0) {
-        *type_ok = cr_int_range(value, INT64_MIN, INT64_MAX);
-        return true;
-    }
-    if (strcmp(path, "fleet.machines") == 0 && strcmp(key, "offset") == 0) {
-        *type_ok = cr_int_range(value, 0, INT64_MAX);
         return true;
     }
     return false;
@@ -696,102 +633,6 @@ static bool cr_match_machine_boot(const char *path, const char *key,
     return true;
 }
 
-/* HOST integers are leaf-scoped: other commands may use string `backend`. */
-static const struct cr_int_bound *cr_device_package_bound(const char *path, const char *key)
-{
-    if (!path || strcmp(path, "ops.mesh.device.host.package.run")) return NULL;
-    static const struct cr_int_bound bounds[] = {
-        { "launch_ms", 1, 10000 }, { "execution_ms", 1, 600000 }, { "cleanup_ms", 1, 10000 }
-    };
-    return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
-}
-
-static const struct cr_int_bound *cr_device_host_bound(const char *path,
-                                                       const char *key)
-{
-    if (strcmp(path, "ops.mesh.device.plan") != 0 &&
-        strcmp(path, "ops.mesh.device.commit") != 0 &&
-        strcmp(path, "ops.mesh.device.prepare-secret") != 0 &&
-        strcmp(path, "ops.mesh.device.host.client") != 0 &&
-        strcmp(path, "ops.mesh.device.host.receiver") != 0)
-        return NULL;
-    static const struct cr_int_bound bounds[] = {
-        { "backend", 1, UINT32_MAX },
-        { "inbound_port", 0, UINT16_MAX },
-        { "outbound_port", 0, UINT16_MAX },
-        { "paired_at", 1, INT64_MAX },
-        { "key_epoch", 1, INT64_MAX },
-        { "target_port", 1, UINT16_MAX },
-        { "route_port", 1, UINT16_MAX },
-        { "listen_port", 0, UINT16_MAX },
-        { "connect_ms", 1, 10000 },
-        { "handshake_ms", 1, 10000 },
-        { "session_ms", 1, 28800000 },
-        { "idle_ms", 1, 1800000 },
-        { "lifetime_ms", 1, 86400000 },
-        { "max_sessions", 1, 64 },
-        { "max_active", 1, 4 },
-    };
-    return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
-}
-/* A descriptor owns both discovery and validation for these leaf-scoped
- * integers. Unrelated leaves retain the ordinary string default. */
-static const struct cr_int_bound *cr_app_customize_bound(const char *path,
-                                                        const char *key)
-{
-    static const struct cr_int_bound generation = { "kept_generation", 1, INT64_MAX };
-    if (strcmp(path, "app.adopt") == 0 && !strcmp(key, "kept_generation")) return &generation;
-    if (strcmp(path, "app.personalize") == 0 && !strcmp(key, "expected_revision")) {
-        static const struct cr_int_bound revision = { "expected_revision", 1, INT64_MAX };
-        return &revision;
-    }
-    if (!strcmp(path, "app.edit")) {
-        static const struct cr_int_bound edit[] = {{"offset", 0, ZCL_COMMAND_APP_EDIT_CONTENT_MAX}, {"delete_length", 0, ZCL_COMMAND_APP_EDIT_CONTENT_MAX}};
-        return cr_bound_in(key, edit, sizeof edit / sizeof edit[0]);
-    }
-    if (strcmp(path, "app.customize") != 0) return NULL;
-    static const struct cr_int_bound bounds[] = {
-        { "expected_revision", 0, INT64_MAX },
-        { "offset", 0, 1024 * 1024 },
-        { "limit", 1, 2048 },
-        { "page", 0, 16384 }
-    };
-    return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
-}
-
-static const struct cr_int_bound *cr_read_bound(const char *path, const char *key)
-{
-    static const struct cr_int_bound history[] = {{"after_seq", 0, INT64_MAX}, {"limit", 1, 64}};
-    static const struct cr_int_bound docs[] = {
-        {"offset", 0, INT64_MAX}, {"bytes", 1, 16384}
-    };
-    static const struct cr_int_bound thread[] = {{"offset", 0, 10000}, {"limit", 1, 32}};
-    if (strcmp(path, "fleet.vitals.history") == 0)
-        return cr_bound_in(key, history, sizeof history / sizeof history[0]);
-    if (strcmp(path, "discover.read") == 0)
-        return cr_bound_in(key, docs, sizeof docs / sizeof docs[0]);
-    if (strcmp(path, "fleet.board.thread") == 0)
-        return cr_bound_in(key, thread, sizeof thread / sizeof thread[0]);
-    return NULL;
-}
-
-/* Any lab.* spec (lab.show and lab.brief too) with timeout_ms or mem_mb, and
- * plugin.call, plugin.dev: the confined run's caps; plugin.pack: interface. */
-static const struct cr_int_bound *cr_lab_bound(const char *path, const char *key)
-{
-    static const struct cr_int_bound bounds[] = {
-        { "timeout_ms", 1, 60000 }, { "mem_mb", 1, 2048 }
-    };
-    static const struct cr_int_bound interface = { "interface", 1, 2 };
-    if (strcmp(path, "plugin.pack") == 0 && strcmp(key, interface.key) == 0)
-        return &interface;
-    if (strncmp(path, "lab.", 4) != 0 && strcmp(path, "plugin.call") != 0 &&
-        strcmp(path, "plugin.dev") != 0)
-        return NULL;
-    return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
-}
-
-
 /* Path keys of discover.wiki and discover.read are strings. */
 static bool cr_docs_path_key(const char *path, const char *key)
 {
@@ -802,69 +643,6 @@ static bool cr_docs_path_key(const char *path, const char *key)
            (strcmp(path, "discover.wiki") == 0 && strcmp(key, "topic") == 0);
 }
 
-static const struct cr_int_bound *cr_job_wait_bound(const char *path,
-                                                   const char *key)
-{
-    static const struct cr_int_bound job_wait = { "job_wait", 1, 1000000 };
-    static const struct cr_int_bound fleet_wait = { "timeout_s", 1, 230 };
-    if (strcmp(path, "dev.fleet.job") == 0 && strcmp(key, "timeout_s") == 0)
-        return &fleet_wait;
-    bool ints = strcmp(key, "timeout_s") == 0 || strcmp(key, "tail_lines") == 0;
-    return ints && (strcmp(path, "dev.loop.job.wait") == 0 ||
-                    (strcmp(path, "dev.android.status") == 0 && strcmp(key, "timeout_s") == 0))
-        ? &job_wait : NULL;
-}
-
-static const struct cr_int_bound *cr_cx_next_bound(const char *path,
-                                                  const char *key)
-{
-    static const struct cr_int_bound cx_next = { "cx_next", 1, 1000000 };
-    return strcmp(path, "dev.cx.next") == 0 && strcmp(key, "count") == 0
-        ? &cx_next : NULL;
-}
-
-static const struct cr_int_bound *cr_pair_bound(const char *path, const char *key)
-{
-    static const struct cr_int_bound renew = { "renew_before_s", 3600, 2592000 };
-    static const struct cr_int_bound grant_days = { "grant_days", 1, 30 };
-    if (strcmp(path, "ops.mesh.device.pair.renew") == 0 &&
-        strcmp(key, grant_days.key) == 0) return &grant_days;
-    if ((strcmp(path, "ops.mesh.device.pair.status") == 0 ||
-         strcmp(path, "ops.mesh.device.pair.renew") == 0) &&
-        strcmp(key, renew.key) == 0) return &renew;
-    return NULL;
-}
-
-static const struct cr_int_bound *cr_leaf_int_bound(const char *path,
-                                                   const char *key)
-{
-    static const struct cr_int_bound examples = { "example_limit", 0, 32 };
-    const struct cr_int_bound *pair = cr_pair_bound(path, key);
-    if (pair) return pair;
-    if (strcmp(path, "core.consensus.utxo.compare.offline") == 0 &&
-        strcmp(key, examples.key) == 0) return &examples;
-    /* fleet.invite ttl_hours: whole hours, 1 to 168 (FLEET_ENROL_TTL_HOURS_MIN/MAX). */
-    if (strcmp(path, "fleet.invite") == 0 && strcmp(key, "ttl_hours") == 0) {
-        static const struct cr_int_bound ttl = { "ttl_hours", 1, 168 };
-        return &ttl;
-    }
-    if (strcmp(path, "plugin.attest_verify") == 0 && strcmp(key, "threshold") == 0) {
-        static const struct cr_int_bound threshold = { "threshold", 1, 256 };
-        return &threshold;
-    }
-    const struct cr_int_bound *job = cr_job_wait_bound(path, key);
-    if (job) return job;
-    const struct cr_int_bound *cx = cr_cx_next_bound(path, key);
-    if (cx) return cx;
-    const struct cr_int_bound *lab = cr_lab_bound(path, key);
-    if (lab) return lab;
-    const struct cr_int_bound *read_bound = cr_read_bound(path, key);
-    if (read_bound) return read_bound;
-    const struct cr_int_bound *customize = cr_app_customize_bound(path, key);
-    if (customize) return customize;
-    const struct cr_int_bound *bound = cr_device_host_bound(path, key);
-    return bound ? bound : cr_device_package_bound(path, key);
-}
 /* lab.run, lab.test, lab.live and plugin.call: stdin may be empty; args and
  * cases are arrays. */
 static bool cr_match_lab(const char *path, const char *key,
@@ -1292,7 +1070,8 @@ static bool cr_general_descriptor(
         "after", "after_epoch", "timeout_ms", "heartbeat_ms",
         "before_seq", "after_seq"
     };
-    const struct cr_int_bound *host_bound = cr_leaf_int_bound(spec->path, key);
+    const struct zcl_schema_field_desc *host_bound =
+        cr_leaf_schema_field(spec->path, key);
     if (!strcmp(spec->path, "discover.docs") &&
         (!strcmp(key, "query") || !strcmp(key, "docsdir"))) {
         out->type = JSON_STR;
@@ -1303,8 +1082,8 @@ static bool cr_general_descriptor(
         /* Leaf-specific types share the same execution and discovery rule. */
     } else if (host_bound) {
         out->type = JSON_INT;
-        out->minimum = host_bound->lo;
-        out->maximum = host_bound->hi;
+        out->minimum = host_bound->min_len_or_val;
+        out->maximum = host_bound->max_len_or_val;
     } else if (command_registry_key_in_set(key, strings, sizeof(strings) / sizeof(strings[0])) ||
                cr_docs_path_key(spec->path, key) || cr_objectives_path_key(spec->path, key)) {
         out->type = JSON_STR;
