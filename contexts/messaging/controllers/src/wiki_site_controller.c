@@ -949,6 +949,25 @@ static size_t ws_serve_page(struct node_db *ndb, const struct ws_request *rq,
 
 /* ── router ───────────────────────────────────────────────────────── */
 
+static size_t ws_long_route(const char *method, const char *path,
+                            uint8_t *response, size_t max)
+{
+    const char *base;
+    const char *rest = ws_mount_rest(path, &base);
+    if (!rest || (*rest != '/' && *rest != '.'))
+        return 0;
+    return ws_error("414 URI Too Long", "uri_too_long", false,
+                    strcmp(method, "HEAD") == 0, response, max);
+}
+
+static size_t ws_route_length(const char *path, size_t cap)
+{
+    size_t len = 0;
+    while (len < cap && path[len] && path[len] != '?')
+        len++;
+    return len;
+}
+
 size_t wiki_site_handle_request(const char *method, const char *path,
                                 const uint8_t *body, size_t body_len,
                                 uint8_t *response, size_t response_max,
@@ -960,9 +979,9 @@ size_t wiki_site_handle_request(const char *method, const char *path,
     if (!method || !path || !response || response_max < 4096)
         return 0;
     char route[256];
-    size_t rlen = strcspn(path, "?");
-    if (rlen >= sizeof(route))
-        return 0;
+    size_t rlen = ws_route_length(path, sizeof(route));
+    if (rlen == sizeof(route))
+        return ws_long_route(method, path, response, response_max);
     memcpy(route, path, rlen);
     route[rlen] = '\0';
     struct ws_request rq;

@@ -97,17 +97,6 @@ static bool bs_path_eq(const char *path, const char *want)
     return path && strcmp(path, want) == 0;
 }
 
-/* One URL path segment, bounded. False on an empty or over-long segment. */
-static bool bs_copy_segment(char *out, size_t out_size, const char *input)
-{
-    size_t len = strcspn(input, "/");
-    if (len == 0 || len >= out_size)
-        return false;
-    memcpy(out, input, len);
-    out[len] = '\0';
-    return true;
-}
-
 static size_t bs_body_start(char *buf, size_t max, const char *title)
 {
     size_t off = site_emit_head(buf, max, title, site_css, "measure");
@@ -151,7 +140,9 @@ static size_t bs_simple_error(const char *status, const char *title,
                               const char *detail, uint8_t *resp, size_t max)
 {
     char body[8192];
-    size_t off = bs_body_start(body, sizeof(body), title);
+    size_t off = site_emit_head(body, sizeof(body), title, "", "measure");
+    off += site_emit_global_nav(body + off, sizeof(body) - off, NULL);
+    SITE_APPEND(off, body, sizeof(body), "<main id='content'>");
     char safe_detail[256];
     html_escape(safe_detail, sizeof(safe_detail), detail ? detail : "");
     SITE_APPEND(off, body, sizeof(body),
@@ -479,14 +470,12 @@ static size_t bs_handle_post(struct node_db *ndb, const char *seg,
 static size_t bs_route_room(struct node_db *ndb, const char *seg,
                             uint8_t *resp, size_t max)
 {
-    char room[FLEET_BOARD_ROOM_MAX + 1];
-    if (!bs_copy_segment(room, sizeof(room), seg) ||
-        !fleet_board_room_valid(room))
+    if (!fleet_board_room_valid(seg))
         return bs_simple_error("404 Not Found", "Room not found",
                                "no public room by that name is held "
                                "here; room names are [a-z0-9-]",
                                resp, max);
-    return bs_handle_room(ndb, room, resp, max);
+    return bs_handle_room(ndb, seg, resp, max);
 }
 
 /* Machine catalog frames are the canonical signed wire, not another signed

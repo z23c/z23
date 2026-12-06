@@ -16,6 +16,7 @@
  */
 
 #include "test/api_test_fixtures.h"
+#include "base/safe_alloc.h"
 #include "controllers/messaging_controller.h"
 #include "models/database.h"
 #include "models/zmsg.h"
@@ -197,7 +198,8 @@ static int zmsg_count_step_interrupted(void *stmt)
 }
 
 /* Call the registered exact-window inbox RPC with one bool arg. */
-static bool call_msg_inbox_index(bool unread_only, struct json_value *result)
+static bool call_msg_inbox_index_arg(bool unread_only, bool use_bool,
+                                    struct json_value *result)
 {
     struct rpc_table t;
     rpc_table_init(&t);
@@ -207,13 +209,55 @@ static bool call_msg_inbox_index(bool unread_only, struct json_value *result)
         return false;
     struct json_value params = {0}, arg = {0};
     json_set_array(&params);
-    if (unread_only) {
+    if (use_bool) {
+        json_set_bool(&arg, unread_only);
+        json_push_back(&params, &arg);
+    } else if (unread_only) {
         json_set_int(&arg, 1);
         json_push_back(&params, &arg);
     }
     json_free(&arg);
     bool ok = cmd->actor(&params, false, result);
     json_free(&params);
+    return ok;
+}
+
+static bool call_msg_inbox_index(bool unread_only, struct json_value *result)
+{
+    return call_msg_inbox_index_arg(unread_only, false, result);
+}
+
+static int message_peer_id_type_report(void)
+{
+    struct rpc_table table;
+    struct json_value params = {0}, arg = {0}, result = {0};
+    rpc_table_init(&table);
+    register_msg_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "msg_send");
+    rpc_msg_set_state(NULL, NULL);
+    json_set_array(&params);
+    json_set_real(&arg, 7.5);
+    bool ready = json_push_back(&params, &arg);
+    json_set_str(&arg, "peer id validation");
+    ready &= json_push_back(&params, &arg);
+    bool ok = ready && cmd && !cmd->actor(&params, false, &result) &&
+              strcmp(json_get_str(&result), "Peer ID must be an integer") == 0;
+    json_free(&params);
+    json_free(&arg);
+    json_free(&result);
+    printf("api: noninteger message peer ID refused... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static bool message_inbox_json_fault(bool indexed)
+{
+    struct json_value result = {0};
+    zcl_alloc_fault_fail_next("json_set_str");
+    bool called = indexed ? api_msg_inbox_index(&result) : api_msg_inbox(&result);
+    zcl_alloc_fault_clear();
+    bool ok = !called && result.type == JSON_STR &&
+              strstr(json_get_str(&result), "JSON construction failed") != NULL;
+    json_free(&result);
     return ok;
 }
 
@@ -792,6 +836,10 @@ static bool unread_filter_rpc(bool ok, struct json_value *root,
     *total = -1;
     *rows = 0;
     ok = inbox_index_matches(ok, true, root, rows, shown, total, 3, 3, 3);
+    ok = ok && call_msg_inbox_index_arg(true, true, root) &&
+         inbox_counts(root, shown, total, rows) &&
+         *rows == 3 && *shown == 3 && *total == 3;
+    json_free(root);
     *root = (struct json_value){0};
     return inbox_index_matches(ok, false, root, rows, shown, total, 5, 5, 5);
 }
@@ -875,6 +923,7 @@ int api_msg_routes_focused_tests(void)
 
     failures += message_model_boundaries_report();
     failures += message_p2p_refusal_report();
+    failures += message_peer_id_type_report();
 
     failures += named_message_save_report(true);
     failures += named_message_save_report(false);
@@ -905,6 +954,8 @@ int api_msg_routes_focused_tests(void)
         /* The established v1 route remains a bare array for callers that
          * predate the exact-window index contract. */
         size_t n = fitting_inbox_v1_array(&ok, resp, sizeof(resp), &root);
+        ok = ok && message_inbox_json_fault(false) &&
+             message_inbox_json_fault(true);
         rpc_msg_set_state(NULL, NULL);
         node_db_close(&ndb);
         if (ok) printf("OK\n");

@@ -41,6 +41,9 @@
 
 #include "test/test_core.h"
 
+#include "config/runtime.h"
+#include "controllers/board_site_controller.h"
+#include "controllers/wiki_site_controller.h"
 #include "net/onion_ratelimit.h"
 #include "net/site_routes.h"
 #include "models/database.h"
@@ -516,10 +519,56 @@ static bool sr_yardsale_section_boundaries(void)
     return true;
 }
 
+static bool sr_board_exact_room(void)
+{
+    struct node_db db = {0};
+    if (!node_db_open(&db, ":memory:"))
+        return false;
+    struct db_service service = {.node_db = &db, .started = true};
+    struct app_runtime_context runtime = {.db_service = &service};
+    app_runtime_set_current(&runtime);
+    uint8_t resp[32768];
+    size_t n = board_site_handle_request("GET", "/board/room/general",
+                                         NULL, 0, resp, sizeof(resp), NULL);
+    bool ok = n > 0 && strstr((char *)resp, "200 OK");
+    n = board_site_handle_request("GET", "/board/room/general/extra",
+                                  NULL, 0, resp, sizeof(resp), NULL);
+    ok = ok && n > 0 && strstr((char *)resp, "404 Not Found");
+    app_runtime_set_current(NULL);
+    node_db_close(&db);
+    return ok;
+}
+
+static bool sr_board_error_document(void)
+{
+    uint8_t resp[16384];
+    size_t n = board_site_handle_request("POST", "/board", NULL, 0,
+                                         resp, sizeof(resp), NULL);
+    return n > 0 && strstr((char *)resp, "405 Method Not Allowed") &&
+           strstr((char *)resp, "<h1>Read-only board</h1>") &&
+           strstr((char *)resp, "</body></html>");
+}
+
+static bool sr_wiki_route_limit(void)
+{
+    char path[300];
+    uint8_t resp[4096];
+    memset(path, 'a', sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    memcpy(path, "/wiki/", sizeof("/wiki/") - 1);
+    size_t n = wiki_site_handle_request("HEAD", path, NULL, 0, resp,
+                                        sizeof(resp), NULL);
+    return n >= 4 && strstr((char *)resp, "414 URI Too Long") &&
+           memcmp(resp + n - 4, "\r\n\r\n", 4) == 0;
+}
+
 int test_site_routes(void)
 {
     printf("\n=== site route registry tests ===\n");
     int failures = 0;
+    SR_CHECK("board room routes consume the whole path", sr_board_exact_room());
+    SR_CHECK("board error responses contain complete HTML", sr_board_error_document());
+    SR_CHECK("oversized wiki paths get a bounded error", sr_wiki_route_limit());
 
     /* 1. Pinned dispatch order. */
     SR_CHECK("registry row count", g_zcl_site_routes_count == K_ROW_COUNT);

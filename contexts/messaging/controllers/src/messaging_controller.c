@@ -74,21 +74,21 @@ static bool msg_body_fits(const char *body, struct json_value *result)
     return true;
 }
 
-static void msg_to_json(const struct zmsg_message *msg, struct json_value *obj)
+static bool msg_to_json(const struct zmsg_message *msg, struct json_value *obj)
 {
     json_set_object(obj);
     char hex[65];
     HexStr(msg->msg_id, 32, false, hex, sizeof(hex));
-    json_push_kv_str(obj, "msg_id", hex);
-    json_push_kv_str(obj, "direction",
-                     msg->direction == ZMSG_OUTBOUND ? "outbound" : "inbound");
-    json_push_kv_str(obj, "channel",
-                     msg->channel == ZMSG_CHANNEL_P2P ? "p2p" : "onchain");
-    json_push_kv_str(obj, "sender", msg->sender);
-    json_push_kv_str(obj, "recipient", msg->recipient);
-    json_push_kv_str(obj, "body", msg->body);
-    json_push_kv_int(obj, "timestamp", msg->timestamp);
-    json_push_kv_bool(obj, "read", msg->read);
+    return json_push_kv_str(obj, "msg_id", hex) &&
+           json_push_kv_str(obj, "direction",
+                            msg->direction == ZMSG_OUTBOUND ? "outbound" : "inbound") &&
+           json_push_kv_str(obj, "channel",
+                            msg->channel == ZMSG_CHANNEL_P2P ? "p2p" : "onchain") &&
+           json_push_kv_str(obj, "sender", msg->sender) &&
+           json_push_kv_str(obj, "recipient", msg->recipient) &&
+           json_push_kv_str(obj, "body", msg->body) &&
+           json_push_kv_int(obj, "timestamp", msg->timestamp) &&
+           json_push_kv_bool(obj, "read", msg->read);
 }
 
 /* ── msg_send (on-chain channel) ────────────────────────────────── */
@@ -329,7 +329,12 @@ static bool msg_p2p_deliver(struct p2p_node *target, const char *recipient,
 static bool msg_send_p2p(const struct json_value *params,
                          struct json_value *result)
 {
-    int64_t peer_id = json_get_int(json_at(params, 0));
+    const struct json_value *peer = json_at(params, 0);
+    if (!peer || peer->type != JSON_INT) {
+        json_set_str(result, "Peer ID must be an integer");
+        return false;
+    }
+    int64_t peer_id = json_get_int(peer);
     const char *body = json_get_str(json_at(params, 1));
     if (msg_text_empty(body)) {
         json_set_str(result, "Empty message");
@@ -456,7 +461,8 @@ static bool msg_inbox_unread_only(const struct json_value *params)
     if (!params || json_size(params) == 0)
         return false;
     const struct json_value *arg0 = json_at(params, 0);
-    return arg0 && json_get_int(arg0) != 0;
+    return json_get_bool(arg0) ||
+           (arg0 && arg0->type == JSON_INT && json_get_int(arg0) != 0);
 }
 
 static bool msg_inbox_array(const struct zmsg_message *msgs, size_t count,
@@ -465,11 +471,10 @@ static bool msg_inbox_array(const struct zmsg_message *msgs, size_t count,
     json_set_array(result);
     for (size_t i = 0; i < count; i++) {
         struct json_value entry = {0};
-        msg_to_json(&msgs[i], &entry);
-        if (!json_push_back(result, &entry)) {
+        if (!msg_to_json(&msgs[i], &entry) || !json_push_back(result, &entry)) {
             json_free(&entry);
-            json_free(result);
-            LOG_FAIL("zmsg", "inbox JSON row append failed at row %zu", i);
+            json_set_str(result, "Message inbox JSON construction failed");
+            LOG_FAIL("zmsg", "inbox JSON construction failed at row %zu", i);
         }
         json_free(&entry);
     }
@@ -531,7 +536,7 @@ static bool rpc_msg_inbox_index(const struct json_value *params, bool help,
         !json_push_kv_int(result, "shown", (int64_t)shown) ||
         !json_push_kv_int(result, "total", total)) {
         json_free(&arr);
-        json_free(result);
+        json_set_str(result, "Message inbox index JSON construction failed");
         LOG_FAIL("zmsg", "indexed inbox JSON construction failed");
     }
     json_free(&arr);
