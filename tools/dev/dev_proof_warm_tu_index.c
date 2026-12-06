@@ -1410,6 +1410,27 @@ static bool recipe_load(int dir, const char *name, struct zcl_dev_warm_tu_ledger
     return fclose(file) == 0 && ok;
 }
 #endif
+/* Prior producer ledger for (build, epoch); the caller frees the result.
+ * False when the store is not canonical private, or the ledger is absent
+ * or unreadable. */
+bool zcl_dev_warm_tu_producer_ledger(const char *store, const uint8_t build[32],
+    const char *epoch, struct zcl_dev_warm_tu_ledger *ledger)
+{
+#if defined(__linux__)
+    char name[RECIPE_NAME_SIZE];
+    const struct zcl_dev_warm_tu_producer producer = {store, NULL, epoch, NULL, build, NULL};
+    if (!ledger || !zcl_action_root_builtin_dir_canonical(store) ||
+        !recipe_name(&producer, name))
+        return false;
+    int dir = recipe_dir(store, false);
+    if (dir < 0) return false;
+    bool ok = recipe_load(dir, name, ledger) && close(dir) == 0;
+    if (!ok) zcl_dev_warm_tu_ledger_free(ledger);
+    return ok;
+#else
+    (void)store; (void)build; (void)epoch; (void)ledger; return false;
+#endif
+}
 
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_produced(
     const struct zcl_dev_warm_tu_producer *p)

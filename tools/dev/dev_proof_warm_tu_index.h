@@ -166,6 +166,12 @@ bool zcl_dev_warm_tu_produce_merge(
     const struct zcl_dev_warm_tu_recipe *delta, size_t delta_count,
     unsigned jobs);
 
+/* Prior producer ledger for (build, epoch); the caller frees the result.
+ * False when the store is not canonical private, or the ledger is absent
+ * or unreadable. */
+bool zcl_dev_warm_tu_producer_ledger(const char *store, const uint8_t build[32],
+    const char *epoch, struct zcl_dev_warm_tu_ledger *ledger);
+
 /* Same driver ownership and recipe-identity requirements as ledger replay.
  * Reads only the private producer ledger for this build identity and epoch. */
 struct zcl_dev_warm_tu_stats zcl_dev_warm_tu_seed_produced(

@@ -2016,6 +2016,7 @@ _test_next:
 
 static int test_warm_tu_zcc(void)
 {
+    int test_warm_tu_harvest_cases(void);
     char compiler[PATH_MAX], zcc[PATH_MAX], root[PATH_MAX - 150];
     if (!clang_23(compiler)) {
         fprintf(stderr, "SKIP warm TU zcc cases: CC must resolve to Clang 23\n");
@@ -2037,6 +2038,7 @@ static int test_warm_tu_zcc(void)
         failures += test_trusted_producer(root, compiler);
         failures += test_warm_tu_seed_bridge(root, compiler);
         failures += test_trusted_merge(root, compiler);
+        failures += test_warm_tu_harvest_cases();
         int rc = had_state ? setenv("XDG_STATE_HOME", saved, 1) : unsetenv("XDG_STATE_HOME");
         failures += rc != 0;
     }

@@ -194,6 +194,9 @@
 #include "dev_proof_budget.h"
 #include "devloop.h"
 #include "dev_proof_signer.h"
+#if defined(__linux__)
+#include "dev_proof_warm_tu_harvest.h"
+#endif
 #endif
 
 #include <ctype.h>
@@ -11210,6 +11213,37 @@ static void dl_push_checkpoint_failed(const struct dl_dirs *d, struct dl_row *ro
                    "z23 dev land step");
 }
 
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
+#if defined(__linux__)
+/* Post-land warm-TU harvest: origin/main now holds the pushed tip and the
+ * landing worktree still sits on it. Best effort by contract: a refused or
+ * failed harvest logs one warning and never fails or rolls back the push,
+ * because the landing is already published. */
+static void dl_warm_harvest(const struct dl_dirs *d, struct dl_row *row)
+{
+    const char *store = getenv("ZCL_DEV_PROOF_WARM_STORE");
+    struct zcl_dev_warm_tu_harvest_report report;
+    char why[128] = {0}, note[192];
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned jobs = cpus > 0 && cpus < 8 ? (unsigned)cpus : 8;
+    if (!store || !store[0] || !dl_sha_ok(row->local) ||
+        !zcl_dev_warm_tu_harvest_main(store, d->wt, d->root, row->local, jobs,
+                                      &report, why, sizeof(why))) {
+        dl_log(row, "post-land warm-TU harvest unavailable: ");
+        dl_log(row, why[0] ? why : "warm_store_not_armed");
+        dl_log(row, "\n");
+        return;
+    }
+    int n = snprintf(note, sizeof(note),
+        "post-land warm-TU harvest: epochs=%zu retained=%zu compiled=%zu "
+        "elapsed_ms=%llu\n",
+        report.epochs_harvested, report.tu_retained, report.tu_compiled,
+        (unsigned long long)report.elapsed_ms);
+    if (n > 0 && (size_t)n < sizeof(note)) dl_log(row, note);
+}
+#endif
+#endif
+
 static void dl_step_push(const struct dl_dirs *d, struct dl_row *row,
                           struct zcl_command_reply *reply)
 {
@@ -11309,6 +11343,14 @@ static void dl_step_push(const struct dl_dirs *d, struct dl_row *row,
                        "%s", "z23 dev land step");
         return;
     }
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
+#if defined(__linux__)
+    /* The push is acknowledged, so origin/main durably holds row->local and
+     * the landing worktree still sits on that exact tip: seed the warm TU
+     * store from it now. Best effort: the hook never fails the step. */
+    dl_warm_harvest(d, row);
+#endif
+#endif
 }
 
 static bool dl_resume_proof_read(const struct dl_dirs *d, struct dl_row *row,
