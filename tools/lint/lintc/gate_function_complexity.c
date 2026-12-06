@@ -298,9 +298,20 @@ static int cyc_pp_cond(struct cyc_lx *lx, const char *path, const char *line,
     return 0;
 }
 
+/* strcmp(t, kw) == 0 with a first-mismatch early exit: this predicate runs
+ * per identifier token over every scanned file, and nearly every token
+ * differs from the keyword in its first letter, so the short-circuit keeps
+ * the whole-tree cost off strcmp. The boolean result is identical for every
+ * pair of NUL-terminated strings: compare char by char, differ -> 0, equal
+ * prefix with both strings ending -> 1, keyword exhausted while t continues
+ * -> 0. It never reads past t's terminator (the mismatch returns first). */
 static int cyc_is_kw(const char *t, const char *kw)
 {
-    return strcmp(t, kw) == 0;
+    size_t i = 0;
+    for (; kw[i] != '\0'; i++)
+        if (t[i] != kw[i])
+            return 0;
+    return t[i] == '\0';
 }
 
 /* One decision point: inside a function body, or inside the body of a
@@ -324,7 +335,13 @@ static void cyc_tok_end(struct cyc_lx *lx)
             cyc_decide(lx);
         if (lx->mac && cyc_is_kw(lx->tok, "do") && lx->mac_m == 1)
             lx->mac_do = 1;
-        memcpy(lx->last_tok, lx->tok, (size_t)lx->toklen + 1);
+        /* Fixed-width copy of the whole token buffer, not toklen+1: the
+         * bytes past the NUL are never read by anything (every reader of
+         * these name buffers is NUL-bounded -- cyc_is_kw, strcmp and the
+         * on_func callbacks), so the observable string is byte-identical
+         * either way, and the constant width lets the compiler inline the
+         * copy instead of paying a libc call per identifier token. */
+        memcpy(lx->last_tok, lx->tok, sizeof lx->last_tok);
         lx->last_sig = 'i';
     }
     lx->toklen = 0;

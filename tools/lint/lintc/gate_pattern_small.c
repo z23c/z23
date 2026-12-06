@@ -201,6 +201,57 @@ static int mal_seam_verify(void)
 
 struct mal_acc { regex_t *hit; regex_t *excl; int hits; const char *nm; struct bln_set *found; };
 
+/* Raw-byte substring test for the pre-filter below (memmem is a GNU
+ * extension the Win32 build has no port of, so this is its portable core:
+ * memchr to the first letter, memcmp from there). Same boolean as
+ * strstr over a known-length haystack. */
+static int mal_raw_has(const char *h, size_t n, const char *nm)
+{
+    size_t nl = strlen(nm);
+    const char *end = h + n;
+    if (nl == 0 || n < nl)
+        return 0;
+    for (const char *p = memchr(h, nm[0], n);
+         p && (size_t)(end - p) >= nl;
+         p = memchr(p + 1, nm[0], (size_t)(end - p - 1)))
+        if (memcmp(p, nm, nl) == 0)
+            return 1;
+    return 0;
+}
+
+/* File-level pre-filter for scan_mal: the hit regex needs the name's
+ * letters in the comment-stripped line, and cstrip_line only blanks
+ * comment and literal characters with spaces (lib.c): it never inserts,
+ * moves or reorders letters, so any space-free substring of a stripped
+ * line (the name, the '(' that follows) is a substring of the raw line at
+ * the same offset. A file whose raw bytes hold no occurrence of the name
+ * can therefore hold no hit line, and its whole per-line pass is skipped.
+ * Reading stops at the first occurrence, so files that do carry the name
+ * pay one short read. A read error returns 1 (scan anyway) so the line
+ * loop surfaces it exactly where the unfiltered scan would. */
+enum { MAL_CHUNK = 16384, MAL_CARRY = 8 };
+
+static int mal_prescan(FILE *f, const char *nm)
+{
+    static char buf[MAL_CHUNK + MAL_CARRY];
+    size_t nl = strlen(nm), len = 0;
+    if (nl == 0 || nl - 1 > MAL_CARRY)
+        return 1;
+    for (;;) {
+        size_t got = fread(buf + len, 1, MAL_CHUNK, f);
+        if (ferror(f))
+            return 1;
+        len += got;
+        if (mal_raw_has(buf, len, nm))
+            return 1;
+        if (got == 0)
+            return 0;
+        size_t keep = len < nl ? len : nl - 1;
+        memmove(buf, buf + len - keep, keep);
+        len = keep;
+    }
+}
+
 static int compile_mal(regex_t *hit, regex_t *excl, const char *nm, const char *xtra)
 {
     char hp[64], ep[160];
@@ -243,6 +294,13 @@ static int scan_mal(const char *path, void *ctx)
     int lineno = 0, rc = 0;
     struct cstrip cs = {0};
     char coded[CSTRIP_LINE_MAX];
+    if (mal_prescan(f, a->nm) == 0)
+        return fin(f, NULL, path, 0);
+    clearerr(f);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        rc = die("z23-lint: read failed: %s\n", path);
+        return fin(f, NULL, path, rc);
+    }
     while ((n = getline(&line, &cap, f)) >= 0) {
         lineno++;
         if (n > 0 && line[n - 1] == '\n')
@@ -250,10 +308,15 @@ static int scan_mal(const char *path, void *ctx)
         /* Hit-test on the comment/literal-stripped copy (a call name that
          * only appears in prose or a string never fires); exclusion-test on
          * the ORIGINAL line, since a `// raw-alloc-ok` marker or a
-         * same-line `zcl_malloc(` lives in exactly the text this strips. */
+         * same-line `zcl_malloc(` lives in exactly the text this strips.
+         * cstrip still runs on lines the next test skips: the block-comment
+         * state it carries decides later lines, and a line whose stripped
+         * text lacks the name cannot hit (see mal_prescan's proof). */
         const char *coded_line = cstrip_line(&cs, line, (size_t)n, coded,
                                              sizeof coded)
                                       ? coded : line;
+        if (strstr(coded_line, a->nm) == NULL)
+            continue;
         if (regexec(a->hit, coded_line, 0, NULL, 0) != 0
             || regexec(a->excl, line, 0, NULL, 0) == 0)
             continue;
