@@ -1,17 +1,18 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: input-boundary and verdict-vocabulary coverage for
  * boot_mesh_status_begin(), the entry through which an operator asks one
- * paired peer for a bounded status snapshot. The deeper arms (not_paired,
- * revoked, expired, routing, send) need a composed boot context the unit
- * harness does not inject (mesh_status_service() has no test seam); what
- * IS reachable and load-bearing: the pairing-id boundary refuses malformed
- * input before any service state is touched, a valid id in a context-free
- * process degrades to UNAVAILABLE, and the closed verdict enum maps every
- * value to a stable wire-safe name. Zero test references existed. */
+ * paired peer for a bounded status snapshot. Routing and send need a composed
+ * boot context the unit harness does not inject. The pairing-id boundary,
+ * context-free degradation, closed verdict vocabulary, and owner-key pairing
+ * preflight are directly reachable. */
 
 #include "test/test_core.h"
 
 #include "config/boot_mesh_status.h"
+#include "../../../engine/composition/src/boot_mesh_status_internal.h"
+#include "crypto/sha3.h"
+#include "models/database.h"
+#include "models/zid_identity.h"
 
 #include <string.h>
 
@@ -117,12 +118,57 @@ static int test_msb_verdict_vocabulary(void)
     return failures;
 }
 
+static int test_msb_owner_revoked(void)
+{
+    int failures = 0;
+    char dir[256], path[320];
+    struct node_db ndb;
+    memset(&ndb, 0, sizeof(ndb));
+    test_make_tmpdir(dir, sizeof(dir), "mesh_status_begin", "owner_revoked");
+    TEST("mesh status begin: revoked owner pairing refuses without a ZID") {
+        snprintf(path, sizeof(path), "%s/node.db", dir);
+        ASSERT(node_db_open(&ndb, path));
+        struct db_mesh_pairing row;
+        memset(&row, 0, sizeof(row));
+        row.auth_mode = MESH_PAIR_AUTH_OWNER_KEY;
+        row.capability_mask = MESH_PAIRING_CAP_STATUS_READ;
+        row.delegation_sequence = 1;
+        row.paired_at = 1000;
+        row.expires_at = 2000;
+        uint8_t local_noise[32];
+        memset(local_noise, 0x22, 32);
+        memset(row.peer_master_pubkey, 0x33, 32);
+        memset(row.peer_noise_pubkey, 0x44, 32);
+        sha3_256(local_noise, 32, row.network_genesis);
+        ASSERT(mesh_pairing_id_derive(row.network_genesis,
+                                      row.peer_master_pubkey,
+                                      row.peer_noise_pubkey, row.pairing_id));
+        ASSERT(db_mesh_pairing_insert(&ndb, &row));
+        ASSERT_EQ(db_zid_identity_count(&ndb), 0);
+        struct db_mesh_pairing found;
+        ASSERT_EQ(mesh_status_begin_pairing_verdict(&ndb, row.pairing_id, 1500,
+                                                    &found),
+                  MESH_STATUS_BEGIN_OK);
+        ASSERT_EQ(mesh_pairing_service_revoke(&ndb, row.pairing_id, 1600),
+                  MESH_PAIRING_OK);
+        ASSERT_EQ(mesh_status_begin_pairing_verdict(&ndb, row.pairing_id, 1700,
+                                                    &found),
+                  MESH_STATUS_BEGIN_REVOKED);
+        PASS();
+    } _test_next:;
+    if (ndb.open)
+        node_db_close(&ndb);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 int test_mesh_status_begin(void)
 {
     int failures = 0;
     failures += test_msb_argument_boundary();
     failures += test_msb_no_service_unavailable();
     failures += test_msb_verdict_vocabulary();
+    failures += test_msb_owner_revoked();
     printf("=== mesh_status_begin: %d failures ===\n", failures);
     return failures;
 }

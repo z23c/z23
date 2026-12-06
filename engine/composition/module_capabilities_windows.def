@@ -46,6 +46,7 @@ ZCL_MODULE_CAPABILITY("engine/composition/src/boot_memory_guard.c", CAP_FS_WRITE
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mint_anchor_bundle_export.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mint_anchor_preflight.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_owner.c", CAP_NONE, "filesystem authority stays inside the existing pairing and identity helpers")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_status_requester.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_terminal.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_terminal_input.c", CAP_NONE, "")

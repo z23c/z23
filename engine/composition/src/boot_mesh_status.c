@@ -56,6 +56,7 @@ static uint64_t g_mesh_generation;
 struct mesh_status_pending {
     bool used;
     bool done;
+    bool owner_key;
     struct mesh_status_request_v1 request;
     uint8_t expected_responder_master[32];
     uint8_t expected_responder_online[32];
@@ -201,52 +202,6 @@ bool boot_mesh_status_test_responder_admit(
 
 /* ── Pure decision ───────────────────────────────────────────────────── */
 
-struct mesh_status_reason_row {
-    enum mesh_pairing_reason reason;
-    enum mesh_status_receipt_status status;
-};
-
-/* Every pairing reason maps to exactly one receipt status. A reason absent
- * from this table (none exists today) falls through to INTERNAL. */
-static enum mesh_status_receipt_status mesh_status_from_pairing_reason(
-    enum mesh_pairing_reason reason)
-{
-    static const struct mesh_status_reason_row rows[] = {
-        {MESH_PAIRING_OK, MESH_STATUS_RECEIPT_OK},
-        {MESH_PAIRING_NOT_FOUND, MESH_STATUS_RECEIPT_NOT_PAIRED},
-        /* A pairing is genesis-bound: a foreign-genesis request names no
-         * authority this node holds. */
-        {MESH_PAIRING_NETWORK_MISMATCH, MESH_STATUS_RECEIPT_NOT_PAIRED},
-        {MESH_PAIRING_ALREADY_REVOKED, MESH_STATUS_RECEIPT_REVOKED},
-        {MESH_PAIRING_EXPIRED, MESH_STATUS_RECEIPT_EXPIRED},
-        {MESH_PAIRING_SESSION_MISMATCH, MESH_STATUS_RECEIPT_SESSION_MISMATCH},
-        {MESH_PAIRING_AUTHORITY_CHANGED,
-         MESH_STATUS_RECEIPT_AUTHORITY_CHANGED},
-        {MESH_PAIRING_DELEGATION_INVALID,
-         MESH_STATUS_RECEIPT_DELEGATION_INVALID},
-        {MESH_PAIRING_MASTER_INACTIVE, MESH_STATUS_RECEIPT_DELEGATION_INVALID},
-        {MESH_PAIRING_BEACON_UNAVAILABLE,
-         MESH_STATUS_RECEIPT_DELEGATION_INVALID},
-        {MESH_PAIRING_BEACON_PROVISIONAL,
-         MESH_STATUS_RECEIPT_DELEGATION_INVALID},
-        {MESH_PAIRING_CAPABILITY_UNAVAILABLE,
-         MESH_STATUS_RECEIPT_CAPABILITY_UNAVAILABLE},
-        {MESH_PAIRING_BAD_ARGUMENT, MESH_STATUS_RECEIPT_INTERNAL},
-        {MESH_PAIRING_FINGERPRINT_MISMATCH, MESH_STATUS_RECEIPT_INTERNAL},
-        {MESH_PAIRING_WINDOW_INVALID, MESH_STATUS_RECEIPT_INTERNAL},
-        {MESH_PAIRING_IDENTITY_COLLISION, MESH_STATUS_RECEIPT_INTERNAL},
-        {MESH_PAIRING_PERSIST_FAILED, MESH_STATUS_RECEIPT_INTERNAL},
-        /* Revocation-ceremony verdicts; authorize_status never produces them. */
-        {MESH_PAIRING_CONFIRMATION_INVALID, MESH_STATUS_RECEIPT_INTERNAL},
-        {MESH_PAIRING_PLAN_EXPIRED, MESH_STATUS_RECEIPT_INTERNAL},
-    };
-    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        if (rows[i].reason == reason)
-            return rows[i].status;
-    }
-    return MESH_STATUS_RECEIPT_INTERNAL;
-}
-
 /* Request-shape gate: argument presence, capability, and the request's own
  * validation. Returns OK when every check passes, otherwise the refusal. */
 static enum mesh_status_receipt_status mesh_status_decide_request_gate(
@@ -287,19 +242,24 @@ static enum mesh_status_receipt_status mesh_status_decide_session_gate(
 }
 
 /* The one delegation whose noise static names the session's remote. Returns
- * NULL unless exactly one delegation matches. */
+ * NULL unless exactly one delegation matches and reports the match count. */
 static const struct vcs_zcode_dht_delegation *mesh_status_single_live_delegation(
     const struct vcs_zcode_dht_delegation *delegations, size_t delegation_count,
-    const uint8_t remote_static[32])
+    const uint8_t remote_static[32], size_t *live_count_out)
 {
     const struct vcs_zcode_dht_delegation *live = NULL;
     size_t live_count = 0;
+    if (!delegations && delegation_count != 0) {
+        *live_count_out = delegation_count;
+        return NULL;
+    }
     for (size_t i = 0; i < delegation_count; i++) {
         if (memcmp(delegations[i].noise_static_pubkey, remote_static, 32) == 0) {
             live = &delegations[i];
             live_count++;
         }
     }
+    *live_count_out = live_count;
     return live_count == 1 ? live : NULL;
 }
 
@@ -341,10 +301,14 @@ enum mesh_status_receipt_status boot_mesh_status_decide(
     const struct noise_transport_snapshot *session,
     const struct vcs_zcode_dht_delegation *delegations,
     size_t delegation_count, const uint8_t network_genesis[32],
-    uint64_t now_unix, uint64_t *revocation_generation_out)
+    uint64_t now_unix, uint64_t *revocation_generation_out,
+    const uint8_t local_noise_static[32],
+    struct db_mesh_pairing *owner_row_out)
 {
     if (revocation_generation_out)
         *revocation_generation_out = 0;
+    if (owner_row_out)
+        memset(owner_row_out, 0, sizeof(*owner_row_out));
     enum mesh_status_receipt_status verdict =
         mesh_status_decide_request_gate(request, session, network_genesis,
                                         now_unix);
@@ -356,13 +320,19 @@ enum mesh_status_receipt_status boot_mesh_status_decide(
         return verdict;
     if (!ndb || !app_runtime_node_db_handle_open(ndb))
         return MESH_STATUS_RECEIPT_INTERNAL;
+    size_t live_count = 0;
     const struct vcs_zcode_dht_delegation *live =
         mesh_status_single_live_delegation(delegations, delegation_count,
-                                           session->remote_static);
-    if (!live)
+                                           session->remote_static, &live_count);
+    if (live)
+        return mesh_status_decide_row_verdict(
+            ndb, network_genesis, live, session, now_unix,
+            revocation_generation_out);
+    if (live_count != 0 || !local_noise_static)
         return MESH_STATUS_RECEIPT_DELEGATION_INVALID;
-    return mesh_status_decide_row_verdict(ndb, network_genesis, live, session,
-                                          now_unix, revocation_generation_out);
+    return boot_mesh_status_owner_decide(
+        ndb, request, session, local_noise_static, now_unix, owner_row_out,
+        revocation_generation_out);
 }
 
 /* ── Pure receipt composition ────────────────────────────────────────── */
@@ -1022,14 +992,23 @@ static void mesh_respond(struct msg_processor *mp, struct p2p_node *node,
     (void)boot_zcode_dht_service_apply(mesh_collect_delegation, &collect);
 
     struct node_db *ndb = app_runtime_node_db();
+    struct db_mesh_pairing owner_row;
     uint64_t revocation_generation = 0;
     enum mesh_status_receipt_status status = boot_mesh_status_decide(
         ndb, &request, &session, collect.matched, collect.matched_count,
-        genesis, now, &revocation_generation);
+        genesis, now, &revocation_generation, mp->net_mgr->identity_pub,
+        &owner_row);
 
+    bool owner_key = owner_row.pairing_id[0] != '\0';
     uint8_t master[32], online_pub[32], online_seed[32];
-    if (!boot_mesh_local_identity(ndb, svc->datadir, master, online_pub,
-                                  online_seed))
+    bool have_identity;
+    if (owner_key)
+        have_identity = boot_mesh_status_owner_identity(
+            svc->datadir, &owner_row, master, online_pub, online_seed);
+    else
+        have_identity = boot_mesh_local_identity(
+            ndb, svc->datadir, master, online_pub, online_seed);
+    if (!have_identity)
         return; /* context logged inside; no honest receipt exists */
 
     uint8_t capsule[MESH_STATUS_CAPSULE_MAX];
@@ -1106,10 +1085,11 @@ bool mesh_status_request_id_free(const uint8_t request_id[32])
 bool mesh_status_pending_admit(const struct mesh_status_request_v1 *request,
                                const uint8_t expected_responder_master[32],
                                const uint8_t expected_responder_online[32],
-                               uint64_t generation)
+                               uint64_t generation, bool owner_key)
 {
-    if (!request || !expected_responder_master ||
-        !expected_responder_online || generation == 0) {
+    if (!request || !expected_responder_master || generation == 0 ||
+        (!owner_key && !expected_responder_online) ||
+        (owner_key && expected_responder_online)) {
         LOG_ERROR("net.mesh_status", "pending admit: invalid binding input");
         return false;
     }
@@ -1125,9 +1105,12 @@ bool mesh_status_pending_admit(const struct mesh_status_request_v1 *request,
     if (slot) {
         memset(slot, 0, sizeof(*slot));
         slot->used = true;
+        slot->owner_key = owner_key;
         slot->request = *request;
         memcpy(slot->expected_responder_master, expected_responder_master, 32);
-        memcpy(slot->expected_responder_online, expected_responder_online, 32);
+        if (!owner_key)
+            memcpy(slot->expected_responder_online,
+                   expected_responder_online, 32);
         slot->generation = generation;
         slot->expires_mono =
             now_mono + MESH_STATUS_REQUEST_LIFETIME_SECONDS + 5u;
@@ -1177,10 +1160,14 @@ static void mesh_receive(struct p2p_node *node, const uint8_t *wire,
         atomic_fetch_add(&g_mesh_receipts_unsolicited, 1);
         return;
     }
-    bool accepted = boot_mesh_status_receipt_accept(
-        &receipt, &entry->request, &session,
-        entry->expected_responder_master,
-        entry->expected_responder_online);
+    bool accepted = entry->owner_key
+        ? boot_mesh_status_owner_receipt_accept(
+              &receipt, &entry->request, &session,
+              entry->expected_responder_master)
+        : boot_mesh_status_receipt_accept(
+              &receipt, &entry->request, &session,
+              entry->expected_responder_master,
+              entry->expected_responder_online);
     if (accepted) {
         entry->receipt = receipt;
         entry->done = true;

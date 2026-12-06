@@ -6,9 +6,9 @@
  * no listener, no port. It inherits the Noise session, the onion path, and
  * connman session management. Every request is answered with a signed
  * mesh_status_receipt_v1 (OK or a named refusal) only when the session is an
- * established Noise session bound to a live ZID delegation; anything less
- * is dropped quietly without a receipt, so no responder key material ever
- * crosses an unauthenticated channel.
+ * established Noise session bound to a live ZID delegation or a unique active
+ * owner-key pairing; anything less is dropped quietly without a receipt, so
+ * no responder key material ever crosses an unauthenticated channel.
  *
  * Session binding note: noise_transport_snapshot's transcript_hash and
  * connection_generation are transcript-derived and identical on both sides;
@@ -28,6 +28,7 @@
 #include <stdint.h>
 
 struct boot_svc_ctx;
+struct db_mesh_pairing;
 struct db_service;
 struct json_value;
 struct msg_processor;
@@ -126,15 +127,18 @@ enum boot_mesh_status_poll_state boot_mesh_status_poll(
 
 /* Pure responder decision: no sockets, no locks, no I/O beyond the pairing
  * reads on ndb. `delegations` is the held-delegation snapshot; `session` must
- * be an established Noise snapshot. revocation_generation_out is set on OK.
- * Exported (not static) so the wire group test drives the exact production
- * decision without sockets. */
+ * be an established Noise snapshot. A unique live chain delegation wins.
+ * Only zero matches permit the owner-key fallback, which binds the reciprocal
+ * row to local_noise_static and returns it through owner_row_out when non-NULL.
+ * revocation_generation_out is set on OK. Exported for focused wire tests. */
 enum mesh_status_receipt_status boot_mesh_status_decide(
     struct node_db *ndb, const struct mesh_status_request_v1 *request,
     const struct noise_transport_snapshot *session,
     const struct vcs_zcode_dht_delegation *delegations,
     size_t delegation_count, const uint8_t network_genesis[32],
-    uint64_t now_unix, uint64_t *revocation_generation_out);
+    uint64_t now_unix, uint64_t *revocation_generation_out,
+    const uint8_t local_noise_static[32],
+    struct db_mesh_pairing *owner_row_out);
 
 /* Pure receipt composition + online-key signature. Capsule bytes are
  * required iff status is OK. */
@@ -158,6 +162,15 @@ bool boot_mesh_status_receipt_accept(
     const struct noise_transport_snapshot *session,
     const uint8_t expected_responder_master[32],
     const uint8_t expected_responder_online[32]);
+
+/* Owner-key mode has no pinned online key. Require a nonzero embedded key,
+ * revalidate its receipt signature, then apply the same request and session
+ * bindings as chain mode. */
+bool boot_mesh_status_owner_receipt_accept(
+    const struct mesh_status_receipt_v1 *receipt,
+    const struct mesh_status_request_v1 *request,
+    const struct noise_transport_snapshot *session,
+    const uint8_t expected_responder_master[32]);
 
 /* Durable-evidence handoff, synchronous: persist one verified terminal
  * receipt (OK or a named refusal) as the pairing's latest machine

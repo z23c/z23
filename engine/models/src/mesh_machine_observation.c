@@ -85,8 +85,9 @@ static bool mesh_machine_observation_matches_pairing(
 {
     char pairing_id[MESH_PAIRING_ID_HEX + 1];
     zcl_hex_encode(receipt->pairing_id, 32, pairing_id);
-    return strcmp(pairing->pairing_id, pairing_id) == 0 &&
-           memcmp(pairing->network_genesis, receipt->network_genesis, 32) == 0 &&
+    bool network_matches = pairing->auth_mode == MESH_PAIR_AUTH_OWNER_KEY ||
+        memcmp(pairing->network_genesis, receipt->network_genesis, 32) == 0;
+    return strcmp(pairing->pairing_id, pairing_id) == 0 && network_matches &&
            memcmp(pairing->peer_master_pubkey,
                   receipt->responder_master_pubkey, 32) == 0 &&
            memcmp(pairing->peer_noise_pubkey,

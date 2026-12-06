@@ -2,21 +2,22 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Purpose: the mesh-status lane's private cross-TU contract. The combined
- * file passed the 800-line shape ceiling, so the requester lane (begin:
- * pairing preflight, session lookup, pending admission, request send) lives
- * in boot_mesh_status_requester.c while boot_mesh_status.c keeps the shared
- * state, the pure helpers, the responder lane, receipt ingress, poll, and
- * lifecycle. Production code outside those two translation units must not
- * include this header; the focused wire test includes it to exercise the
- * exact bounded-table contract.
+ * file passed the 800-line shape ceiling, so the requester lane lives in
+ * boot_mesh_status_requester.c, owner-key helpers live in
+ * boot_mesh_status_owner.c, and boot_mesh_status.c keeps shared state,
+ * chain authorization, receipt ingress, poll, and lifecycle. Production
+ * code outside those three translation units must not include this header;
+ * focused tests include it to exercise the exact bounded-table contract.
  */
 
 #ifndef ZCL_CONFIG_BOOT_MESH_STATUS_INTERNAL_H
 #define ZCL_CONFIG_BOOT_MESH_STATUS_INTERNAL_H
 
+#include "config/boot_mesh_status.h"
 #include "models/mesh_pairing.h"
 #include "plugin/plugin_store.h"
 #include "session/mesh_status_proto.h"
+#include "services/mesh_pairing_service.h"
 #include "vcs/zcode_dht_delegation.h"
 
 #include <stdbool.h>
@@ -42,8 +43,30 @@ bool mesh_status_request_id_free(const uint8_t request_id[32]);
 bool mesh_status_pending_admit(const struct mesh_status_request_v1 *request,
                                const uint8_t expected_responder_master[32],
                                const uint8_t expected_responder_online[32],
-                               uint64_t generation);
+                               uint64_t generation, bool owner_key);
 void mesh_status_pending_retract(const uint8_t request_id[32]);
+
+/* Owner-key helpers never consult a chain identity or held delegation. */
+enum mesh_status_receipt_status mesh_status_from_pairing_reason(
+    enum mesh_pairing_reason reason);
+enum boot_mesh_status_begin_result mesh_status_begin_pairing_verdict(
+    struct node_db *ndb, const char *pairing_id_hex, int64_t now,
+    struct db_mesh_pairing *row_out);
+bool boot_mesh_status_owner_request_fill(
+    struct mesh_status_request_v1 *request, const uint8_t network_genesis[32],
+    const uint8_t requester_noise_static[32],
+    const struct db_mesh_pairing *row, const uint8_t pairing_id[32],
+    const struct noise_transport_snapshot *session, uint64_t now_unix);
+enum mesh_status_receipt_status boot_mesh_status_owner_decide(
+    struct node_db *ndb, const struct mesh_status_request_v1 *request,
+    const struct noise_transport_snapshot *session,
+    const uint8_t local_noise_static[32], uint64_t now_unix,
+    struct db_mesh_pairing *owner_row_out,
+    uint64_t *revocation_generation_out);
+bool boot_mesh_status_owner_identity(
+    const char *datadir, const struct db_mesh_pairing *owner_row,
+    uint8_t master_out[32], uint8_t online_pub_out[32],
+    uint8_t online_seed_out[32]);
 
 /* Prefix+kind frame send on zpkgswm. Defined in boot_mesh_status.c. */
 bool mesh_status_send(struct msg_processor *mp, struct p2p_node *node,

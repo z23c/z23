@@ -41,6 +41,8 @@
 
 #define MESH_WIRE_NOW 2500
 
+int mesh_status_owner_cases(void);
+
 static pthread_mutex_t refresh_test_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t refresh_test_cond = PTHREAD_COND_INITIALIZER;
 static bool refresh_test_entered, refresh_test_release;
@@ -763,8 +765,8 @@ int test_mesh_status_wire(void)
         uint64_t revocation_generation = 99;
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW,
-                                          &revocation_generation),
+                                          MESH_WIRE_NOW, &revocation_generation, NULL,
+                                          NULL),
                   MESH_STATUS_RECEIPT_NOT_PAIRED);
         ASSERT_EQ(revocation_generation, 0);
         struct mesh_status_receipt_v1 receipt;
@@ -815,8 +817,8 @@ int test_mesh_status_wire(void)
         uint64_t revocation_generation = 99;
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &received, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW,
-                                          &revocation_generation),
+                                          MESH_WIRE_NOW, &revocation_generation, NULL,
+                                          NULL),
                   MESH_STATUS_RECEIPT_OK);
         ASSERT_EQ(revocation_generation, 0);
 
@@ -889,14 +891,14 @@ int test_mesh_status_wire(void)
                           MESH_WIRE_NOW - 30, &request);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_EXPIRED);
         /* Not-yet-issued request window. */
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW + 10,
                           MESH_WIRE_NOW + 30, &request);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_EXPIRED);
         /* Lifetime above the 60-second ceiling is rejected at validate. */
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW - 10,
@@ -906,7 +908,7 @@ int test_mesh_status_wire(void)
                   MESH_STATUS_PROTO_TIME);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_BAD_REQUEST);
         /* Capability other than status-read. */
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW - 10,
@@ -914,7 +916,7 @@ int test_mesh_status_wire(void)
         request.capability = UINT64_C(2);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_CAPABILITY_UNAVAILABLE);
         /* Session binding: wrong transcript, generation, or static. */
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW - 10,
@@ -922,41 +924,41 @@ int test_mesh_status_wire(void)
         request.transcript_hash[0] ^= 1;
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_SESSION_MISMATCH);
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW - 10,
                           MESH_WIRE_NOW + 20, &request);
         request.connection_generation++;
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_SESSION_MISMATCH);
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW - 10,
                           MESH_WIRE_NOW + 20, &request);
         request.requester_noise_static[0] ^= 1;
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_SESSION_MISMATCH);
         /* No held delegation for the session identity. */
         mesh_wire_request(&f, pairing_id, MESH_WIRE_NOW - 10,
                           MESH_WIRE_NOW + 20, &request);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap, NULL,
-                                          0, f.genesis, MESH_WIRE_NOW, &rg),
+                                          0, f.genesis, MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_DELEGATION_INVALID);
         struct vcs_zcode_dht_delegation ambiguous[2] = {
             f.peer_delegation, f.peer_delegation,
         };
         ASSERT_EQ(boot_mesh_status_decide(
                       &f.ndb, &request, &f.res_snap, ambiguous, 2,
-                      f.genesis, MESH_WIRE_NOW, &rg),
+                      f.genesis, MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_DELEGATION_INVALID);
         /* Foreign network genesis names no local authority. */
         uint8_t foreign[32];
         mesh_fill32(foreign, 0x42);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, foreign,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_NOT_PAIRED);
         PASS();
     }
@@ -1057,7 +1059,7 @@ int test_mesh_status_wire(void)
     failures += mpl_case_receipt(dir, &f);
     failures += mpl_case_option_off(dir);
     failures += mpl_case_cached_only(dir);
-
+    failures += mesh_status_owner_cases();
 
     TEST("mesh status wire: a full pending table returns BUSY without "
          "evicting a live request") {
@@ -1074,12 +1076,12 @@ int test_mesh_status_wire(void)
             memset(request.request_id, 0, sizeof(request.request_id));
             request.request_id[0] = (uint8_t)(i + 1u);
             admitted_all = admitted_all && mesh_status_pending_admit(
-                &request, master, online, generation);
+                &request, master, online, generation, false);
         }
         memset(request.request_id, 0, sizeof(request.request_id));
         request.request_id[0] = 0xF1;
         bool overflow_admitted = mesh_status_pending_admit(
-            &request, master, online, generation);
+            &request, master, online, generation, false);
         uint8_t first_id[32] = {1};
         enum boot_mesh_status_poll_state first_state =
             boot_mesh_status_poll(first_id, NULL);
@@ -1170,7 +1172,7 @@ int test_mesh_status_wire(void)
         uint64_t rg;
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_OK);
         /* Revoke AFTER the accept: the same request must now fail closed. */
         ASSERT_EQ(mesh_pairing_service_revoke(&f.ndb, f.pairing.pairing_id,
@@ -1178,7 +1180,7 @@ int test_mesh_status_wire(void)
                   MESH_PAIRING_OK);
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_REVOKED);
         struct mesh_status_receipt_v1 receipt;
         ASSERT(mesh_wire_sign_roundtrip(&f, &request, MESH_STATUS_RECEIPT_REVOKED,
@@ -1189,7 +1191,7 @@ int test_mesh_status_wire(void)
         ASSERT(node_db_open(&f.ndb, path));
         ASSERT_EQ(boot_mesh_status_decide(&f.ndb, &request, &f.res_snap,
                                           &f.peer_delegation, 1, f.genesis,
-                                          MESH_WIRE_NOW, &rg),
+                                          MESH_WIRE_NOW, &rg, NULL, NULL),
                   MESH_STATUS_RECEIPT_REVOKED);
         PASS();
     }

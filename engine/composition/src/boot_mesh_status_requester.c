@@ -114,7 +114,7 @@ static bool mesh_status_begin_db_clock_ok(struct node_db *ndb, int64_t *now)
 }
 
 /* Verdict for the pairing row: found and currently allowing status read. */
-static enum boot_mesh_status_begin_result mesh_status_begin_pairing_verdict(
+enum boot_mesh_status_begin_result mesh_status_begin_pairing_verdict(
     struct node_db *ndb, const char *pairing_id_hex, int64_t now,
     struct db_mesh_pairing *row_out)
 {
@@ -207,6 +207,25 @@ static bool mesh_status_begin_responder_ok(
                session->remote_static, now) == MESH_PAIRING_OK;
 }
 
+static enum boot_mesh_status_begin_result mesh_status_begin_responder_authority(
+    struct node_db *ndb, const struct db_mesh_pairing *row,
+    const char *pairing_id_hex, const struct noise_transport_snapshot *session,
+    int64_t now, bool owner_key,
+    struct vcs_zcode_dht_delegation *responder_delegation)
+{
+    if (owner_key) {
+        return mesh_pairing_service_authorize_status(
+                   ndb, NULL, pairing_id_hex, NULL, session->remote_static,
+                   now) == MESH_PAIRING_OK
+                   ? MESH_STATUS_BEGIN_OK
+                   : MESH_STATUS_BEGIN_PEER_IDENTITY_UNAVAILABLE;
+    }
+    return mesh_status_begin_responder_ok(
+               ndb, row, pairing_id_hex, session, now, responder_delegation)
+               ? MESH_STATUS_BEGIN_OK
+               : MESH_STATUS_BEGIN_PEER_IDENTITY_UNAVAILABLE;
+}
+
 /* Draws a free request id. 0 ok, 1 random source failed, 2 collisions. */
 static int mesh_status_begin_draw_request_id(
     struct mesh_status_request_v1 *request)
@@ -262,7 +281,7 @@ static enum boot_mesh_status_begin_result mesh_status_begin_deliver(
     struct msg_processor *mp, struct p2p_node *peer,
     const struct mesh_status_request_v1 *request,
     const uint8_t peer_master_pubkey[32], const uint8_t online_pubkey[32],
-    uint64_t generation, uint8_t request_id_out[32])
+    uint64_t generation, bool owner_key, uint8_t request_id_out[32])
 {
     uint8_t wire[MESH_STATUS_REQUEST_V1_WIRE_BYTES];
     enum mesh_status_proto_error encoded =
@@ -280,7 +299,7 @@ static enum boot_mesh_status_begin_result mesh_status_begin_deliver(
      * arrive to a missing slot. */
     if (!mesh_status_pending_admit((struct mesh_status_request_v1 *)request,
                                    peer_master_pubkey, online_pubkey,
-                                   generation)) {
+                                   generation, owner_key)) {
         p2p_node_release(peer);
         return MESH_STATUS_BEGIN_BUSY;
     }
@@ -322,10 +341,11 @@ enum boot_mesh_status_begin_result boot_mesh_status_begin(
     if (verdict != MESH_STATUS_BEGIN_OK)
         return verdict;
 
-    /* The request names OUR anchored master identity from the filed local
-     * delegation; without it no honest request can be composed. */
+    bool owner_key = row.auth_mode == MESH_PAIR_AUTH_OWNER_KEY;
+    /* Chain mode names OUR anchored master identity from the filed local
+     * delegation; owner mode names the agreed key from the pairing row. */
     struct vcs_zcode_dht_delegation local;
-    if (!mesh_status_begin_local_identity(svc->datadir, &local))
+    if (!owner_key && !mesh_status_begin_local_identity(svc->datadir, &local))
         return MESH_STATUS_BEGIN_IDENTITY_UNAVAILABLE;
 
     struct noise_transport_snapshot session;
@@ -336,10 +356,12 @@ enum boot_mesh_status_begin_result boot_mesh_status_begin(
         return verdict;
 
     struct vcs_zcode_dht_delegation responder_delegation;
-    if (!mesh_status_begin_responder_ok(ndb, &row, pairing_id_hex, &session,
-                                        now, &responder_delegation)) {
+    verdict = mesh_status_begin_responder_authority(
+        ndb, &row, pairing_id_hex, &session, now, owner_key,
+        &responder_delegation);
+    if (verdict != MESH_STATUS_BEGIN_OK) {
         p2p_node_release(peer);
-        return MESH_STATUS_BEGIN_PEER_IDENTITY_UNAVAILABLE;
+        return verdict;
     }
 
     struct mesh_status_request_v1 request;
@@ -353,10 +375,22 @@ enum boot_mesh_status_begin_result boot_mesh_status_begin(
         p2p_node_release(peer);
         return verdict;
     }
-    mesh_status_begin_fill_request(&request, mp, &row, &local, &session,
-                                   pairing_id, now);
+    if (owner_key) {
+        if (!boot_mesh_status_owner_request_fill(
+                &request, mp->params->consensus.hashGenesisBlock.data,
+                mp->net_mgr->identity_pub, &row, pairing_id, &session,
+                (uint64_t)now)) {
+            p2p_node_release(peer);
+            return MESH_STATUS_BEGIN_UNAVAILABLE;
+        }
+    } else {
+        mesh_status_begin_fill_request(&request, mp, &row, &local, &session,
+                                       pairing_id, now);
+    }
 
+    const uint8_t *expected_online =
+        owner_key ? NULL : responder_delegation.online_pubkey;
     return mesh_status_begin_deliver(
-        mp, peer, &request, row.peer_master_pubkey,
-        responder_delegation.online_pubkey, generation, request_id_out);
+        mp, peer, &request, row.peer_master_pubkey, expected_online, generation,
+        owner_key, request_id_out);
 }
