@@ -10,6 +10,7 @@
 #include "core/uint256.h"
 #include "crypto/sha3.h"
 #include "jobs/address_index.h"
+#include "jobs/txindex_projection.h"
 #include "jobs/reducer_frontier.h"
 #include "jobs/tip_finalize_stage.h"
 #include "json/json.h"
@@ -19,6 +20,7 @@
 #include "primitives/transaction.h"
 #include "script/script.h"
 #include "services/address_index_service.h"
+#include "services/txindex_projection_service.h"
 #include "services/index_fold_guard.h"
 #include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
@@ -739,8 +741,7 @@ static void ai_make_block(struct block *b, const struct uint256 *prev,
     transaction_compute_hash(&b->vtx[0]);
 }
 
-/* Appends `b` under `datadir` and indexes it at `height`. No phashBlock: the
- * read skips the hash comparison. */
+/* Append a fixture body and attach its header identity to the block index. */
 static bool ai_store_block(const char *datadir, struct block *b, int height,
                            struct block_index *bi)
 {
@@ -759,6 +760,7 @@ struct ai_tick_fixture {
     struct app_runtime_context runtime;
     struct block blocks[AI_CHAIN_BLOCKS];
     struct block_index chain[AI_CHAIN_BLOCKS];
+    struct uint256 hashes[AI_CHAIN_BLOCKS];
 };
 
 /* Readable bodies at heights 0..2 in the active chain. Genesis pays
@@ -773,8 +775,14 @@ static bool ai_tick_fixture_chain(struct ai_tick_fixture *f,
         ai_make_block(&f->blocks[h], prev,
                       h == 0 ? AI_GENESIS_OUTS : AI_BLOCK_OUTS,
                       (unsigned char)(0x51 + 3 * h));
-        if (!ai_store_block(datadir, &f->blocks[h], h, &f->chain[h]) ||
-            !active_chain_install_tip_slot(&f->ms.chain_active, &f->chain[h]))
+        if (h)
+            f->blocks[h].header.hashPrevBlock = f->hashes[h - 1];
+        if (!ai_store_block(datadir, &f->blocks[h], h, &f->chain[h]))
+            return false;
+        block_header_get_hash(&f->blocks[h].header, &f->hashes[h]);
+        f->chain[h].phashBlock = &f->hashes[h];
+        f->chain[h].pprev = h ? &f->chain[h - 1] : NULL;
+        if (            !active_chain_install_tip_slot(&f->ms.chain_active, &f->chain[h]))
             return false;
     }
     return true;
@@ -1095,6 +1103,269 @@ static int ai_check_row_gauge(sqlite3 *db, const char *dir)
     return failures;
 }
 
+#define AI_REORG_TIP 4
+
+struct ai_reorg_branch {
+    struct block bodies[AI_REORG_TIP + 1];
+    struct block_index indexes[AI_REORG_TIP + 1];
+    struct uint256 hashes[AI_REORG_TIP + 1];
+};
+
+static bool ai_reorg_install(struct ai_reorg_branch *branch,
+                             struct main_state *ms, const char *datadir,
+                             struct block_index *parent, int common,
+                             bool replacement)
+{
+    for (int h = parent ? parent->nHeight + 1 : 0; h <= AI_REORG_TIP; h++) {
+        struct block *body = &branch->bodies[h];
+        const struct uint256 *spend = !replacement && h == common + 1
+            ? &branch->bodies[common].vtx[0].hash : NULL;
+        ai_make_block(body, spend, 1,
+                      (unsigned char)(0x30 + h + (replacement ? 16 : 0)));
+        if (parent)
+            body->header.hashPrevBlock = *parent->phashBlock;
+        body->header.nTime = (uint32_t)(1 + h + (replacement ? 16 : 0));
+        struct block_index *bi = &branch->indexes[h];
+        if (!ai_store_block(datadir, body, h, bi))
+            return false;
+        block_header_get_hash(&body->header, &branch->hashes[h]);
+        bi->phashBlock = &branch->hashes[h];
+        bi->pprev = parent;
+        if (!active_chain_install_tip_slot(&ms->chain_active, bi))
+            return false;
+        parent = bi;
+    }
+    return true;
+}
+
+static bool ai_reorg_exec(sqlite3 *db, const char *sql)
+{
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static bool ai_reorg_empty(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
+              sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static bool ai_reorg_equivalent(sqlite3 *db, const char *table)
+{
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT * FROM %s EXCEPT SELECT * FROM temp.want_%s",
+             table, table);
+    if (!ai_reorg_empty(db, sql))
+        return false;
+    snprintf(sql, sizeof(sql),
+             "SELECT * FROM temp.want_%s EXCEPT SELECT * FROM %s",
+             table, table);
+    return ai_reorg_empty(db, sql);
+}
+
+static int64_t ai_tx_resets(void)
+{
+    struct json_value out;
+    json_init(&out);
+    txindex_dump_state_json(&out, NULL);
+    int64_t resets = json_get_int(json_get(&out, "resets"));
+    json_free(&out);
+    return resets;
+}
+
+static bool ai_reorg_at(sqlite3 *db, int64_t height)
+{
+    int64_t tx = -2;
+    return ai_cursor(db) == height &&
+           txindex_projection_get_cursor(db, &tx) && tx == height;
+}
+
+static bool ai_reorg_fold(sqlite3 *db, int height)
+{
+    for (int i = 0; i <= AI_REORG_TIP + 1; i++) {
+        (void)address_index_service_tick_once();
+        (void)txindex_projection_service_tick_once();
+        if (ai_reorg_at(db, height))
+            return true;
+    }
+    return false;
+}
+
+static bool ai_reorg_tip_removed(sqlite3 *db, int common)
+{
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "SELECT 1 FROM address_index WHERE height>%d OR spent_height>%d "
+             "UNION ALL SELECT 1 FROM txindex WHERE height>%d",
+             common, common, common);
+    return ai_reorg_empty(db, sql) &&
+           address_index_row_count(db) == common + 1 &&
+           txindex_projection_row_count(db) == common + 1;
+}
+
+static int ai_reorg_compare_fresh(sqlite3 *db)
+{
+    int failures = 0;
+    static const char *const tables[] = {
+        "address_index", "txindex", "address_index_state", "txindex_state",
+        "address_index_checkpoints", "txindex_checkpoints",
+        "address_index_spend_undo",
+    };
+    char sql[256];
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        snprintf(sql, sizeof(sql), "CREATE TEMP TABLE want_%s AS SELECT * FROM %s",
+                 tables[i], tables[i]);
+        AI_CHECK("snapshot reconciled projection table", ai_reorg_exec(db, sql));
+    }
+    AI_CHECK("fresh comparison: clear both projection schemas",
+             address_index_drop(db) && address_index_ensure_schema(db) &&
+             txindex_projection_drop(db) && txindex_projection_ensure_schema(db));
+    AI_CHECK("fresh comparison: fold replacement chain from genesis",
+             ai_reorg_fold(db, AI_REORG_TIP));
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        AI_CHECK("every projection row and metadata value matches fresh fold",
+                 ai_reorg_equivalent(db, tables[i]));
+        snprintf(sql, sizeof(sql), "DROP TABLE temp.want_%s", tables[i]);
+        AI_CHECK("drop comparison table", ai_reorg_exec(db, sql));
+    }
+    return failures;
+}
+
+static int ai_reorg_corrupt_cursor(sqlite3 *db, bool legacy)
+{
+    int failures = 0;
+    int64_t resets = ai_dump_int("resets");
+    int64_t tx_resets = ai_tx_resets();
+    const char *sql = legacy
+        ? "DELETE FROM address_index_checkpoints; DELETE FROM txindex_checkpoints; "
+          "DELETE FROM txindex_state WHERE k='digest'"
+        : "UPDATE address_index_state SET v=x'ff' WHERE k='cursor'; "
+          "DELETE FROM txindex_checkpoints; DELETE FROM txindex_state";
+    if (legacy)
+        address_index_service_set_hstar_for_test(AI_REORG_TIP - 1);
+    AI_CHECK("prepare corrupt cursor or unprovable legacy state", ai_reorg_exec(db, sql));
+    (void)address_index_service_tick_once();
+    (void)txindex_projection_service_tick_once();
+    AI_CHECK("unprovable cursors reset both projections cleanly",
+             ai_reorg_at(db, -1) && address_index_row_count(db) == 0 &&
+             txindex_projection_row_count(db) == 0 &&
+             ai_dump_int("resets") == resets + 1 &&
+             ai_tx_resets() == tx_resets + 1);
+    return failures;
+}
+
+static int ai_reorg_rollback_fault(sqlite3 *db, int common)
+{
+    int failures = 0;
+    AI_CHECK("inject a failure after both rollback paths delete tip rows",
+             ai_reorg_exec(db,
+                "CREATE TEMP TRIGGER ai_rewind_fault BEFORE UPDATE ON address_index "
+                "BEGIN SELECT RAISE(ABORT,'rewind fault'); END;"
+                "CREATE TEMP TRIGGER tx_rewind_fault BEFORE INSERT ON txindex_state "
+                "BEGIN SELECT RAISE(ABORT,'rewind fault'); END;"));
+    (void)address_index_service_tick_once();
+    (void)txindex_projection_service_tick_once();
+    AI_CHECK("failed rollback preserves both original indexes and cursors",
+             ai_reorg_at(db, AI_REORG_TIP) &&
+             ai_reorg_tip_removed(db, AI_REORG_TIP));
+    AI_CHECK("permit suffix rollback and reject any prefix delete",
+             ai_reorg_exec(db,
+                 "DROP TRIGGER ai_rewind_fault; DROP TRIGGER tx_rewind_fault;"));
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "CREATE TEMP TRIGGER ai_keep_prefix BEFORE DELETE ON address_index "
+             "WHEN OLD.height<=%d BEGIN SELECT RAISE(ABORT,'prefix delete'); END;"
+             "CREATE TEMP TRIGGER tx_keep_prefix BEFORE DELETE ON txindex "
+             "WHEN OLD.height<=%d BEGIN SELECT RAISE(ABORT,'prefix delete'); END;",
+             common, common);
+    AI_CHECK("protect every common-prefix row", ai_reorg_exec(db, sql));
+    return failures;
+}
+
+static void ai_reorg_hstar(int height)
+{
+    address_index_service_set_hstar_for_test(height);
+    txindex_projection_service_set_hstar_for_test(height);
+}
+
+static bool ai_reorg_upgrade(sqlite3 *db, int common)
+{
+    int64_t resets = ai_dump_int("resets"), tx_resets = ai_tx_resets();
+    ai_reorg_hstar(common);
+    if (!ai_reorg_fold(db, common) ||
+        !ai_reorg_exec(db, "DELETE FROM address_index_checkpoints; "
+                         "DELETE FROM txindex_checkpoints; "
+                         "DROP INDEX address_index_height; "
+                         "DROP INDEX address_index_spent_height"))
+        return false;
+    return address_index_service_tick_once() == 0 &&
+           txindex_projection_service_tick_once() == 0 &&
+           ai_reorg_at(db, common) && ai_reorg_tip_removed(db, common) &&
+           ai_dump_int("resets") == resets && ai_tx_resets() == tx_resets &&
+           ai_reorg_empty(db, "SELECT 1 WHERE "
+               "(SELECT count(*) FROM address_index_checkpoints)!=1 OR "
+               "(SELECT count(*) FROM txindex_checkpoints)!=1");
+}
+
+static int ai_check_reorg(sqlite3 *db, const char *dir, int depth, bool legacy)
+{
+    int failures = 0;
+    struct ai_tick_fixture f;
+    struct ai_reorg_branch old = {0}, fork = {0};
+    int common = AI_REORG_TIP - depth;
+    char netdir[1024];
+    bool ready = ai_tick_fixture_open(&f, dir);
+    GetDataDir(true, netdir, sizeof(netdir));
+    AI_CHECK("reorg fixture starts with empty indexes",
+             ready && address_index_drop(db) && address_index_ensure_schema(db) &&
+             txindex_projection_drop(db) && txindex_projection_ensure_schema(db));
+    ai_reorg_hstar(AI_REORG_TIP);
+    int64_t resets = ai_dump_int("resets"), tx_resets = ai_tx_resets();
+    AI_CHECK("install original branch",
+             ai_reorg_install(&old, &f.ms, netdir, NULL, common, false));
+    if (legacy) {
+        AI_CHECK("adopt legacy cursors without resetting", ai_reorg_upgrade(db, common));
+        ai_reorg_hstar(AI_REORG_TIP);
+    }
+    AI_CHECK("fold original branch", ai_reorg_fold(db, AI_REORG_TIP));
+    AI_CHECK("install same-height replacement branch",
+             ai_reorg_install(&fork, &f.ms, netdir, &old.indexes[common],
+                              common, true));
+    if (depth == 1) {
+        ai_reorg_hstar(common);
+    }
+    failures += ai_reorg_rollback_fault(db, common);
+    (void)address_index_service_tick_once();
+    (void)txindex_projection_service_tick_once();
+    AI_CHECK("only disconnected rows and their spend markers are removed",
+             ai_reorg_at(db, common) && ai_reorg_tip_removed(db, common) &&
+             ai_dump_int("resets") == resets && ai_tx_resets() == tx_resets);
+    AI_CHECK("remove prefix protection after rollback",
+             ai_reorg_exec(db, "DROP TRIGGER ai_keep_prefix;"
+                               "DROP TRIGGER tx_keep_prefix;"));
+    ai_reorg_hstar(AI_REORG_TIP);
+    AI_CHECK("replacement branch folds with zero full resets",
+             ai_reorg_fold(db, AI_REORG_TIP) && ai_dump_int("resets") == resets &&
+             ai_tx_resets() == tx_resets);
+    if (legacy)
+        AI_CHECK("legacy rewind created both address range indexes",
+                 ai_reorg_empty(db, "SELECT 1 WHERE (SELECT count(*) FROM sqlite_schema "
+                     "WHERE name IN ('address_index_height','address_index_spent_height'))!=2"));
+    else
+        failures += ai_reorg_compare_fresh(db);
+    failures += ai_reorg_corrupt_cursor(db, legacy);
+    txindex_projection_service_set_hstar_for_test(-1);
+    ai_tick_fixture_close(&f);
+    for (int h = 0; h <= AI_REORG_TIP; h++) {
+        block_free(&old.bodies[h]);
+        block_free(&fork.bodies[h]);
+    }
+    return failures;
+}
+
 int test_address_index(void);
 int test_address_index(void)
 {
@@ -1209,6 +1480,9 @@ int test_address_index(void)
     failures += ai_check_backfill_safety(db, dir);
 
     failures += ai_check_row_gauge(db, dir);
+    failures += ai_check_reorg(db, dir, 1, false);
+    failures += ai_check_reorg(db, dir, 1, true);
+    failures += ai_check_reorg(db, dir, 3, false);
 
     /* cleanup */
     for (size_t i = 0; i < blk100.num_vtx; i++)

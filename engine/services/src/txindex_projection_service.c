@@ -61,6 +61,12 @@ static char g_tx_digest_hex[65];
 
 static struct liveness_contract g_tx_contract;
 static _Atomic supervisor_child_id g_tx_id = SUPERVISOR_INVALID_ID;
+static _Atomic int64_t g_tx_hstar_override = -1;
+
+void txindex_projection_service_set_hstar_for_test(int64_t height)
+{
+    atomic_store(&g_tx_hstar_override, height);
+}
 
 enum txindex_read_status txindex_projection_classify(bool found, int64_t cursor,
                                                      int64_t hstar)
@@ -103,19 +109,42 @@ static int tx_init_schema_once(sqlite3 *db)
     return ok ? 0 : -1;
 }
 
-/* Deep-rewind recovery: drop the projection, recreate the empty schema and
- * clear every derived artifact (cursor, rows, digest) so the next batch
- * rederives from height 0. */
-static void tx_reset_after_deep_rewind(sqlite3 *db)
+static bool tx_reconcile(sqlite3 *db, struct block_index *tip, int64_t cursor)
 {
-    if (txindex_projection_drop(db) && txindex_projection_ensure_schema(db)) {
-        atomic_fetch_add(&g_tx_resets, 1);
-        atomic_store(&g_tx_cursor, -1);
-        atomic_store(&g_tx_rows, 0);
-        pthread_mutex_lock(&g_tx_digest_lock);
-        g_tx_digest_hex[0] = '\0';
-        pthread_mutex_unlock(&g_tx_digest_lock);
+    struct index_fold_anchor anchor = { .height = -1 };
+    enum index_fold_reorg action = index_fold_check(db, false, tip, cursor,
+                                                   &anchor);
+    if (action == INDEX_FOLD_CURRENT)
+        return false;
+    if (action == INDEX_FOLD_RETRY ||
+        sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return true;
+
+    int64_t removed = 0;
+    bool ok = action == INDEX_FOLD_RESET
+        ? txindex_projection_drop(db) && txindex_projection_ensure_schema(db)
+        : index_fold_delete_tail(db, false, cursor, anchor.height, &removed) &&
+          txindex_projection_set_cursor(db, anchor.height, anchor.digest);
+    if (!ok || sqlite3_get_autocommit(db) ||
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return true;
     }
+
+    atomic_store(&g_tx_cursor, anchor.height);
+    pthread_mutex_lock(&g_tx_digest_lock);
+    if (action == INDEX_FOLD_RESET) {
+        atomic_fetch_add(&g_tx_resets, 1);
+        atomic_store(&g_tx_rows, 0);
+        g_tx_digest_hex[0] = '\0';
+    } else {
+        int64_t rows = atomic_load(&g_tx_rows);
+        atomic_store(&g_tx_rows, rows > removed ? rows - removed : 0);
+        HexStr(anchor.digest, 32, false, g_tx_digest_hex,
+               sizeof(g_tx_digest_hex));
+    }
+    pthread_mutex_unlock(&g_tx_digest_lock);
+    return true;
 }
 
 /* Load the persisted fold digest. A projection that has folded nothing yet
@@ -133,7 +162,7 @@ static int tx_load_fold_digest(sqlite3 *db, uint8_t digest[32])
 /* Fold up to TXINDEX_BATCH_BLOCKS verified bodies above the cursor,
  * chaining each into the running digest. Stops at the first absent body
  * (coverage floor), the first DB error, or a spent wall-time budget. */
-static struct tx_fold_state tx_fold_batch(struct main_state *ms, sqlite3 *db,
+static struct tx_fold_state tx_fold_batch(struct block_index *tip, sqlite3 *db,
                                           const char *datadir, int64_t cursor,
                                           int64_t hstar, uint8_t digest[32])
 {
@@ -147,10 +176,10 @@ static struct tx_fold_state tx_fold_batch(struct main_state *ms, sqlite3 *db,
     };
     for (int64_t h = cursor + 1; h <= hstar && fs.folded < TXINDEX_BATCH_BLOCKS;
          h++) {
-        struct block_index *bi = active_chain_at(&ms->chain_active, (int)h);
+        struct block_index *bi = block_index_get_ancestor(tip, (int)h);
         struct block blk;
         block_init(&blk);
-        if (!index_fold_read_body(&blk, bi, h, datadir)) {
+        if (!bi || !bi->phashBlock || !index_fold_read_body(&blk, bi, h, datadir)) {
             block_free(&blk);
             fs.blocked = true;
             fs.blocked_h = h;
@@ -166,7 +195,8 @@ static struct tx_fold_state tx_fold_batch(struct main_state *ms, sqlite3 *db,
         bool put_ok = txindex_projection_put_block(db, &blk, (int)h, bh.data,
                                                    digest, &added);
         block_free(&blk);
-        if (!put_ok) {
+        if (!put_ok || !index_fold_save_block(db, false, bi, digest)) {
+            fs.folded = 0;
             fs.blocked = true;
             fs.blocked_h = h;
             break;                          /* real DB error — surface + stop */
@@ -186,7 +216,8 @@ static struct tx_fold_state tx_fold_batch(struct main_state *ms, sqlite3 *db,
 static int tx_commit_fold(sqlite3 *db, const struct tx_fold_state *fs,
                           uint8_t digest[32])
 {
-    bool ok = fs->folded > 0 &&
+    bool ok = fs->folded > 0 && !sqlite3_get_autocommit(db) &&
+              index_fold_trim(db, false, fs->last_good) &&
               txindex_projection_set_cursor(db, fs->last_good, digest) &&
               sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
     if (!ok)
@@ -225,8 +256,11 @@ static int tx_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
         return 0;
 
     int64_t cursor = -1;
-    (void)txindex_projection_get_cursor(db, &cursor);
-    int64_t hstar = tip_finalize_stage_ready_cursor();
+    if (!txindex_projection_get_cursor(db, &cursor))
+        return 0;
+    int64_t hstar = atomic_load(&g_tx_hstar_override);
+    if (hstar < 0)
+        hstar = tip_finalize_stage_ready_cursor();
     atomic_store(&g_tx_hstar, hstar);
     atomic_store(&g_tx_cursor, cursor);
 
@@ -237,14 +271,10 @@ static int tx_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
     if (hstar < 0)
         return 0;
 
-    /* Deep-rewind safety net: H* only advances under normal operation, so
-     * cursor > H* means a reorg/rewind dropped finalized history below us. A
-     * projection folded as a forward-only digest chain cannot partially unwind,
-     * so drop-and-rederive from height 0 (cheap, rebuildable by construction). */
-    if (hstar >= 0 && cursor > hstar) {
-        tx_reset_after_deep_rewind(db);
+    struct block_index *tip = index_fold_tip(
+        &ms->chain_active, cursor, hstar, TXINDEX_BATCH_BLOCKS);
+    if (!tip || tx_reconcile(db, tip, cursor))
         return 0;
-    }
     if (cursor >= hstar) {                  /* caught up to the finalized tip */
         atomic_store(&g_tx_blocked, false);
         atomic_store(&g_tx_last_batch_blocks, 0);
@@ -268,7 +298,7 @@ static int tx_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
         return 0;
     }
 
-    struct tx_fold_state fs = tx_fold_batch(ms, db, datadir, cursor, hstar,
+    struct tx_fold_state fs = tx_fold_batch(tip, db, datadir, cursor, tip->nHeight,
                                             digest);
     bool commit = tx_commit_fold(db, &fs, digest) == 0;
     int64_t elapsed = platform_time_monotonic_us() - fs.start_us;

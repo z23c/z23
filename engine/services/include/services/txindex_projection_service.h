@@ -37,6 +37,7 @@ bool txindex_projection_service_registered(void);
  * this; tests call it directly. Returns the number of blocks folded this call
  * (0 when caught up, disabled, unwired, or the store was busy). */
 int txindex_projection_service_tick_once(void);
+void txindex_projection_service_set_hstar_for_test(int64_t height);
 
 /* Read-path classification for a getrawtransaction-class lookup. The read is
  * NEVER silently wrong: a hit returns FOUND with the location; a miss below the

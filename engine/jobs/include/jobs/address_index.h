@@ -51,6 +51,7 @@ void address_index_scripthash(const uint8_t *script, size_t len,
 /* Create the address_index tables + secondary indexes if absent. Idempotent.
  * Returns false on a real SQLite error. Caller holds the tx lock. */
 bool address_index_ensure_schema(sqlite3 *db);
+bool address_index_ensure_rewind_indexes(sqlite3 *db);
 
 /* Drop-and-rederive: delete both tables so a fresh fold from height 0 rebuilds
  * the whole projection. Returns false on a real SQLite error. */

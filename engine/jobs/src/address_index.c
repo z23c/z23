@@ -71,6 +71,33 @@ void address_index_scripthash(const uint8_t *script, size_t len,
     sha3_256(script ? script : (const uint8_t *)"", script ? len : 0, out);
 }
 
+bool address_index_ensure_rewind_indexes(sqlite3 *db)
+{
+    int rc = sqlite3_exec(db,
+        "CREATE INDEX IF NOT EXISTS address_index_height "
+        "ON address_index(height);"
+        "CREATE INDEX IF NOT EXISTS address_index_spent_height "
+        "ON address_index(spent_height) WHERE spent_height IS NOT NULL;",
+        NULL, NULL, NULL);
+    if (rc != SQLITE_OK)
+        LOG_WARN("address_index", "create rewind indexes: %s", sqlite3_errmsg(db));
+    return rc == SQLITE_OK;
+}
+
+/* Avoid scanning a populated legacy table on the first tick. Its range
+ * indexes are installed if it later needs an incremental rewind. */
+static bool ai_ensure_empty_rewind_indexes(sqlite3 *db)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM address_index LIMIT 1",
+                           -1, &st, NULL) != SQLITE_OK)
+        return false;
+    int probe = sqlite3_step(st); // raw-sql-ok:progress-kv-kernel-store
+    sqlite3_finalize(st);
+    return probe == SQLITE_ROW ||
+           (probe == SQLITE_DONE && address_index_ensure_rewind_indexes(db));
+}
+
 bool address_index_ensure_schema(sqlite3 *db)
 {
     if (!db)
@@ -91,6 +118,23 @@ bool address_index_ensure_schema(sqlite3 *db)
         "  ON address_index(txid, vout);"
         "CREATE INDEX IF NOT EXISTS address_index_sh_height "
         "  ON address_index(scripthash, height);"
+        "CREATE TABLE IF NOT EXISTS address_index_checkpoints ("
+        "  height INTEGER PRIMARY KEY, hash BLOB NOT NULL, digest BLOB NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS address_index_spend_undo ("
+        "  height INTEGER NOT NULL, scripthash BLOB NOT NULL,"
+        "  txid BLOB NOT NULL, vout INTEGER NOT NULL,"
+        "  old_height INTEGER NOT NULL, old_txid BLOB,"
+        "  PRIMARY KEY(height,scripthash,txid,vout)"
+        ") WITHOUT ROWID;"
+        "CREATE TRIGGER IF NOT EXISTS address_index_save_spend "
+        "AFTER UPDATE OF spent_height ON address_index "
+        "WHEN OLD.spent_height < NEW.spent_height "
+        "BEGIN "
+        "  INSERT INTO address_index_spend_undo VALUES "
+        "    (NEW.spent_height, OLD.scripthash, OLD.txid, OLD.vout,"
+        "     OLD.spent_height, OLD.spent_by_txid);"
+        "END;"
         "CREATE TABLE IF NOT EXISTS address_index_state ("
         "  k TEXT PRIMARY KEY,"
         "  v BLOB"
@@ -102,7 +146,7 @@ bool address_index_ensure_schema(sqlite3 *db)
         if (err) sqlite3_free(err);
         return false;
     }
-    return true;
+    return ai_ensure_empty_rewind_indexes(db);
 }
 
 bool address_index_drop(sqlite3 *db)
@@ -111,6 +155,8 @@ bool address_index_drop(sqlite3 *db)
         LOG_FAIL("address_index", "drop: NULL db");
     static const char *const sql =
         "DROP TABLE IF EXISTS address_index;"
+        "DROP TABLE IF EXISTS address_index_checkpoints;"
+        "DROP TABLE IF EXISTS address_index_spend_undo;"
         "DROP TABLE IF EXISTS address_index_state;";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
@@ -312,11 +358,10 @@ static bool ai_state_get(sqlite3 *db, const char *key, void *out, int n,
 {
     *found = false;
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db,
-        "SELECT v FROM address_index_state WHERE k=?",
-        -1, &st, NULL) != SQLITE_OK) {
-        return true;                /* table may not exist yet */
-    }
+    int prepare = sqlite3_prepare_v2(db,
+        "SELECT v FROM address_index_state WHERE k=?", -1, &st, NULL);
+    if (prepare != SQLITE_OK)
+        return prepare == SQLITE_ERROR; /* The table can be absent. */
     sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
     if (rc == SQLITE_ROW) {

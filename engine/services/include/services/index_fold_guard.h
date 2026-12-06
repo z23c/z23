@@ -146,4 +146,28 @@ void index_fold_set_min_free_for_test(int64_t bytes);
  * is not. */
 uint64_t index_fold_seed_floor_yields(void);
 
+struct active_chain;
+
+struct index_fold_anchor {
+    int64_t height;
+    uint8_t digest[32];
+};
+
+enum index_fold_reorg {
+    INDEX_FOLD_CURRENT, INDEX_FOLD_REWIND, INDEX_FOLD_RESET, INDEX_FOLD_RETRY
+};
+
+struct block_index *index_fold_tip(struct active_chain *chain, int64_t cursor,
+                                   int64_t hstar, int batch);
+enum index_fold_reorg index_fold_check(sqlite3 *db, bool addresses,
+                                      struct block_index *tip, int64_t cursor,
+                                      struct index_fold_anchor *anchor);
+/* These writes share the caller's projection transaction. */
+bool index_fold_save_block(sqlite3 *db, bool addresses,
+                            const struct block_index *bi,
+                            const uint8_t digest[32]);
+bool index_fold_trim(sqlite3 *db, bool addresses, int64_t cursor);
+bool index_fold_delete_tail(sqlite3 *db, bool addresses, int64_t cursor,
+                            int64_t height, int64_t *removed);
+
 #endif /* ZCL_SERVICES_INDEX_FOLD_GUARD_H */

@@ -120,29 +120,60 @@ static bool ai_rows_refresh(sqlite3 *db, int64_t cursor, int64_t *rows)
     return ok;
 }
 
-/* Deep-rewind safety net: H* only advances under normal operation, so
- * cursor > H* means a reorg/rewind dropped finalized history below us. A
- * projection folded as a forward-only digest chain cannot partially unwind,
- * so drop-and-rederive from height 0 (cheap, rebuildable by construction). */
-static bool ai_reset_after_deep_rewind(sqlite3 *db, int64_t hstar,
-                                       int64_t cursor)
+static bool ai_begin_reconcile(sqlite3 *db, enum index_fold_reorg action)
 {
-    if (hstar >= 0 && cursor > hstar) {
-        if (address_index_drop(db) && address_index_ensure_schema(db)) {
-            atomic_fetch_add(&g_ai_resets, 1);
-            atomic_store(&g_ai_cursor, -1);
-            atomic_store(&g_ai_rows, 0);
-            g_ai_census.active = false;
-            pthread_mutex_lock(&g_ai_digest_lock);
-            g_ai_digest_hex[0] = '\0';
-            pthread_mutex_unlock(&g_ai_digest_lock);
-        }
-        return true;
-    }
-    return false;
+    if (action == INDEX_FOLD_RETRY)
+        return false;
+    if (action == INDEX_FOLD_REWIND && !address_index_ensure_rewind_indexes(db))
+        return false;
+    return sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
 }
 
-static void ai_fold_pending_blocks(struct main_state *ms, const char *datadir,
+static bool ai_reconcile(sqlite3 *db, struct block_index *tip, int64_t cursor)
+{
+    struct index_fold_anchor anchor = { .height = -1 };
+    enum index_fold_reorg action = index_fold_check(db, true, tip, cursor,
+                                                   &anchor);
+    if (action == INDEX_FOLD_CURRENT)
+        return false;
+    if (!ai_begin_reconcile(db, action))
+        return true;
+
+    int64_t rows = 0;
+    bool ok;
+    if (action == INDEX_FOLD_RESET) {
+        ok = address_index_drop(db) && address_index_ensure_schema(db);
+    } else {
+        int64_t removed = 0;
+        bool found = false;
+        ok = index_fold_delete_tail(db, true, cursor, anchor.height, &removed) &&
+             address_index_get_rows(db, &rows, &found) &&
+             address_index_set_cursor(db, anchor.height, anchor.digest);
+        rows = found ? rows - removed : -1;
+        if (ok && found)
+            ok = address_index_set_rows(db, rows);
+    }
+    if (!ok || sqlite3_get_autocommit(db) ||
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return true;
+    }
+    g_ai_census.active = false;
+    atomic_store(&g_ai_rows, rows);
+    atomic_store(&g_ai_cursor, anchor.height);
+    pthread_mutex_lock(&g_ai_digest_lock);
+    if (action == INDEX_FOLD_RESET) {
+        atomic_fetch_add(&g_ai_resets, 1);
+        g_ai_digest_hex[0] = '\0';
+    } else {
+        HexStr(anchor.digest, 32, false, g_ai_digest_hex,
+               sizeof(g_ai_digest_hex));
+    }
+    pthread_mutex_unlock(&g_ai_digest_lock);
+    return true;
+}
+
+static bool ai_fold_pending_blocks(struct block_index *tip, const char *datadir,
                                    sqlite3 *db, int64_t cursor, int64_t hstar,
                                    uint8_t digest[32], int64_t start_us,
                                    int *folded, int *total_added,
@@ -151,10 +182,10 @@ static void ai_fold_pending_blocks(struct main_state *ms, const char *datadir,
 {
     for (int64_t h = cursor + 1;
          h <= hstar && *folded < ADDRESS_INDEX_BATCH_BLOCKS; h++) {
-        struct block_index *bi = active_chain_at(&ms->chain_active, (int)h);
+        struct block_index *bi = block_index_get_ancestor(tip, (int)h);
         struct block blk;
         block_init(&blk);
-        if (!index_fold_read_body(&blk, bi, h, datadir)) {
+        if (!bi || !bi->phashBlock || !index_fold_read_body(&blk, bi, h, datadir)) {
             block_free(&blk);
             *blocked = true;
             *blocked_h = h;
@@ -168,10 +199,10 @@ static void ai_fold_pending_blocks(struct main_state *ms, const char *datadir,
         bool put_ok = address_index_put_block(db, &blk, (int)h, digest,
                                               &added);
         block_free(&blk);
-        if (!put_ok) {
+        if (!put_ok || !index_fold_save_block(db, true, bi, digest)) {
             *blocked = true;
             *blocked_h = h;
-            break;                          /* real DB error — surface + stop */
+            return false;                 /* Abort even earlier blocks. */
         }
         *total_added += added;
         *last_good = h;
@@ -179,6 +210,7 @@ static void ai_fold_pending_blocks(struct main_state *ms, const char *datadir,
         if (platform_time_monotonic_us() - start_us >= ADDRESS_INDEX_BATCH_US)
             break;                          /* wall-time budget spent */
     }
+    return true;
 }
 
 /* `rows` is the persisted count before this batch, -1 while it is unknown.
@@ -192,6 +224,7 @@ static bool ai_try_commit_fold(sqlite3 *db, int folded, int64_t last_good,
     bool commit = false;
     if (folded > 0 && !sqlite3_get_autocommit(db) &&
         address_index_set_cursor(db, last_good, digest) &&
+        index_fold_trim(db, true, last_good) &&
         (rows < 0 || address_index_set_rows(db, rows + total_added)) &&
         sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
         commit = true;
@@ -230,41 +263,9 @@ static void ai_publish_fold_result(int64_t last_good, int folded,
 }
 
 /* ── one bounded fold batch (tx lock held by caller) ────────────────── */
-static int ai_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
+static int ai_fold_from(sqlite3 *db, const char *datadir, struct block_index *tip,
+                        int64_t cursor, int64_t rows)
 {
-    if (!atomic_load(&g_ai_schema_ready)) {
-        if (!address_index_ensure_schema(db))
-            return 0;
-        atomic_store(&g_ai_schema_ready, true);
-    }
-
-    int64_t cursor = -1;
-    (void)address_index_get_cursor(db, &cursor);
-    int64_t hstar = ai_finalized_height();
-    atomic_store(&g_ai_hstar, hstar);
-    atomic_store(&g_ai_cursor, cursor);
-
-    /* Unknown frontier (boot before tip_finalize binds, a re-anchor, or
-     * shutdown): touch nothing. Reading that window as H* = 0 made the
-     * deep-rewind net below drop the whole index and refold it from genesis,
-     * a sustained progress.kv rewrite on the supervisor tick runner. */
-    if (hstar < 0)
-        return 0;
-
-    if (ai_reset_after_deep_rewind(db, hstar, cursor))
-        return 0;
-    int64_t rows = -1;
-    bool rows_ok = ai_rows_refresh(db, cursor, &rows);
-    atomic_store(&g_ai_rows, rows);
-    if (!rows_ok)
-        return 0;
-    if (cursor >= hstar) {                 /* caught up to the finalized tip */
-        atomic_store(&g_ai_blocked, false);
-        atomic_store(&g_ai_last_batch_blocks, 0);
-        index_fold_clear_seed_blocker("address_index");
-        return 0;
-    }
-
     /* Free-disk precheck: never start/continue the historical fold when disk
      * headroom is low — it raises a named address_index.disk_low blocker and
      * yields, so consensus writes keep their last bytes instead of the catalog
@@ -290,11 +291,13 @@ static int ai_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
     bool blocked = false;
     int64_t blocked_h = -1, last_good = cursor;
 
-    ai_fold_pending_blocks(ms, datadir, db, cursor, hstar, digest, start_us,
+    bool clean = ai_fold_pending_blocks(tip, datadir, db, cursor,
+                                        tip->nHeight, digest, start_us,
                            &folded, &total_added, &blocked, &blocked_h,
                            &last_good);
 
-    bool commit = ai_try_commit_fold(db, folded, last_good, digest, rows,
+    bool commit = ai_try_commit_fold(db, clean ? folded : 0, last_good,
+                                     digest, rows,
                                      total_added);
 
     int64_t elapsed = platform_time_monotonic_us() - start_us;
@@ -302,6 +305,47 @@ static int ai_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
     if (commit)
         ai_publish_fold_result(last_good, folded, rows, total_added, digest);
     return commit ? folded : 0;
+}
+
+static int ai_do_batch(struct main_state *ms, const char *datadir, sqlite3 *db)
+{
+    if (!atomic_load(&g_ai_schema_ready)) {
+        if (!address_index_ensure_schema(db))
+            return 0;
+        atomic_store(&g_ai_schema_ready, true);
+    }
+
+    int64_t cursor = -1;
+    if (!address_index_get_cursor(db, &cursor))
+        return 0;
+    int64_t hstar = ai_finalized_height();
+    atomic_store(&g_ai_hstar, hstar);
+    atomic_store(&g_ai_cursor, cursor);
+
+    /* Unknown frontier (boot before tip_finalize binds, a re-anchor, or
+     * shutdown): touch nothing. Reading that window as H* = 0 made the
+     * deep-rewind net below drop the whole index and refold it from genesis,
+     * a sustained progress.kv rewrite on the supervisor tick runner. */
+    if (hstar < 0)
+        return 0;
+
+    struct block_index *tip = index_fold_tip(
+        &ms->chain_active, cursor, hstar, ADDRESS_INDEX_BATCH_BLOCKS);
+    if (!tip || ai_reconcile(db, tip, cursor))
+        return 0;
+    int64_t rows = -1;
+    bool rows_ok = ai_rows_refresh(db, cursor, &rows);
+    atomic_store(&g_ai_rows, rows);
+    if (!rows_ok)
+        return 0;
+    if (cursor >= hstar) {                 /* caught up to the finalized tip */
+        atomic_store(&g_ai_blocked, false);
+        atomic_store(&g_ai_last_batch_blocks, 0);
+        index_fold_clear_seed_blocker("address_index");
+        return 0;
+    }
+
+    return ai_fold_from(db, datadir, tip, cursor, rows);
 }
 
 int address_index_service_tick_once(void)

@@ -1,23 +1,20 @@
-// one-result-type-ok:gate-predicate — this file owns no orchestration result.
-// Its only bool export (index_fold_disk_ok) is a simple go/no-go gate; the
-// other exports are void blocker-raisers/clearers and a test setter. There is
-// no fallible service lifecycle whose failure reason must travel via
-// struct zcl_result — every failure surfaces as a NAMED util/blocker.h record.
+// one-result-type-ok:projection-guard - helpers share bound SQL and report
+// outcomes to the service that owns the projection transaction.
 
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * index_fold_guard — see services/index_fold_guard.h. Two safety rails shared
- * by the address_index and txindex index folds; each names a typed blocker
- * rather than failing silently or spinning. NOT a repair rung: it never
- * re-derives or heals state — it REFUSES to start the fold (disk headroom) or
- * NAMES a structural coverage floor (snapshot seed), so the writer never
- * produces bad state in the first place. */
+ * Shared coverage guards and branch checkpoints for the address and
+ * transaction projection services. The caller owns the projection lock
+ * and groups every rewind with the cursor update in one transaction. */
 
 #include "services/index_fold_guard.h"
 
 #include "jobs/reducer_frontier.h"          /* REDUCER_TRUSTED_BASE_HEIGHT_KEY */
 #include "services/disk_monitor.h"
 #include "primitives/block.h"
+#include "validation/chainstate.h"
+#include <sqlite3.h>
+#include <limits.h>
 #include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
 #include "util/blocker.h"
@@ -376,4 +373,244 @@ void index_fold_clear_seed_blocker(const char *index_id)
      * zeroed suppressed count instead of waiting out the keep-alive window. */
     log_throttle_reset(
         &g_seed_throttle[fnv1a(index_id) % INDEX_FOLD_THROTTLE_SLOTS]);
+}
+
+#define INDEX_FOLD_REWIND_DEPTH 128
+
+static const char *fold_table(bool addresses)
+{
+    return addresses ? "address_index" : "txindex";
+}
+
+static sqlite3_stmt *fold_prepare(sqlite3 *db, const char *sql,
+                                  bool addresses)
+{
+    char query[512];
+    int n = snprintf(query, sizeof(query), sql, fold_table(addresses),
+                     fold_table(addresses));
+    if (n < 0 || (size_t)n >= sizeof(query))
+        return NULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, query, -1, &st, NULL) != SQLITE_OK)
+        LOG_WARN("index_fold", "prepare %s: %s", query, sqlite3_errmsg(db));
+    return st;
+}
+
+static bool fold_write(sqlite3_stmt *st)
+{
+    if (!st)
+        return false;
+    int rc = sqlite3_step(st); // raw-sql-ok:progress-kv-kernel-store
+    if (rc != SQLITE_DONE)
+        LOG_WARN("index_fold", "%s: %s", sqlite3_sql(st),
+                 sqlite3_errmsg(sqlite3_db_handle(st)));
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+static bool fold_write_height(sqlite3 *db, const char *sql, bool addresses,
+                              int64_t height)
+{
+    sqlite3_stmt *st = fold_prepare(db, sql, addresses);
+    if (st)
+        sqlite3_bind_int64(st, 1, height);
+    return fold_write(st);
+}
+
+bool index_fold_save_block(sqlite3 *db, bool addresses,
+                            const struct block_index *bi,
+                            const uint8_t digest[32])
+{
+    sqlite3_stmt *st = fold_prepare(db,
+        "INSERT INTO %s_checkpoints(height,hash,digest) VALUES(?,?,?)",
+        addresses);
+    if (st) {
+        sqlite3_bind_int(st, 1, bi->nHeight);
+        sqlite3_bind_blob(st, 2, bi->phashBlock->data, 32, SQLITE_STATIC);
+        sqlite3_bind_blob(st, 3, digest, 32, SQLITE_STATIC);
+    }
+    return fold_write(st);
+}
+
+bool index_fold_trim(sqlite3 *db, bool addresses, int64_t cursor)
+{
+    int64_t floor = cursor - INDEX_FOLD_REWIND_DEPTH;
+    if (floor < 0)
+        return true;
+    return fold_write_height(db, "DELETE FROM %s_checkpoints WHERE height<?",
+                             addresses, floor) &&
+           (!addresses || fold_write_height(db,
+               "DELETE FROM address_index_spend_undo WHERE height<=?",
+               true, floor));
+}
+
+static int index_fold_limit(int64_t cursor, int64_t hstar, int batch)
+{
+    int64_t limit = hstar < INT_MAX ? hstar : INT_MAX;
+    if (cursor >= -1 && cursor < limit && limit - cursor > batch)
+        limit = cursor + batch;
+    return (int)limit;
+}
+
+struct block_index *index_fold_tip(struct active_chain *chain, int64_t cursor,
+                                   int64_t hstar, int batch)
+{
+    int height = index_fold_limit(cursor, hstar, batch);
+    int64_t minimum = cursor < hstar ? cursor : hstar;
+    if (cursor > INT_MAX)
+        minimum = -1;
+    int cached = active_chain_cached_height(chain);
+    int at = cached < height ? cached : height;
+    if (at < minimum)
+        return NULL;
+    /* One slot gives us a single immutable branch for the entire batch. */
+    return active_chain_at(chain, at);
+}
+
+static bool fold_checkpoint_valid(sqlite3_stmt *st, int64_t height)
+{
+    return height >= 0 && height <= INT_MAX &&
+           sqlite3_column_int64(st, 0) == height &&
+           sqlite3_column_type(st, 1) == SQLITE_BLOB &&
+           sqlite3_column_bytes(st, 1) == 32 &&
+           sqlite3_column_type(st, 2) == SQLITE_BLOB &&
+           sqlite3_column_bytes(st, 2) == 32;
+}
+
+static bool fold_checkpoint_matches(sqlite3_stmt *st, struct block_index *bi,
+                                    int64_t height)
+{
+    return bi && bi->nHeight == height && bi->phashBlock &&
+           memcmp(bi->phashBlock->data, sqlite3_column_blob(st, 1), 32) == 0;
+}
+
+/* Walk one immutable branch and the contiguous committed checkpoints. */
+static enum index_fold_reorg fold_find_ancestor(
+    sqlite3_stmt *st, struct block_index *tip, int64_t cursor,
+    struct index_fold_anchor *anchor)
+{
+    if (!fold_checkpoint_valid(st, cursor) ||
+        !sqlite3_column_int(st, 3))
+        return INDEX_FOLD_RESET;
+    if (!tip)
+        return INDEX_FOLD_RETRY;
+    struct block_index *bi = block_index_get_ancestor(
+        tip, tip->nHeight < cursor ? tip->nHeight : (int)cursor);
+    for (int64_t h = cursor; h >= 0 && cursor - h <= INDEX_FOLD_REWIND_DEPTH; h--) {
+        if (!fold_checkpoint_valid(st, h))
+            return INDEX_FOLD_RESET;
+        if (fold_checkpoint_matches(st, bi, h)) {
+            anchor->height = h;
+            memcpy(anchor->digest, sqlite3_column_blob(st, 2), 32);
+            return h == cursor ? INDEX_FOLD_CURRENT : INDEX_FOLD_REWIND;
+        }
+        if (bi && bi->nHeight == h)
+            bi = bi->pprev;
+        int rc = sqlite3_step(st); // raw-sql-ok:progress-kv-kernel-store
+        if (rc != SQLITE_ROW)
+            return rc == SQLITE_DONE ? INDEX_FOLD_RESET : INDEX_FOLD_RETRY;
+    }
+    return INDEX_FOLD_RESET;
+}
+
+/* Legacy projections recorded a digest but no cursor hash. Adopt their
+ * finalized cursor as the earliest available rewind checkpoint. */
+static enum index_fold_reorg fold_adopt_legacy(sqlite3 *db, bool addresses,
+                                               struct block_index *tip,
+                                               int64_t cursor)
+{
+    if (cursor > tip->nHeight)
+        return INDEX_FOLD_RESET;
+
+    sqlite3_stmt *st = fold_prepare(db,
+        "SELECT d.v FROM %s_state AS d JOIN %s_state AS c ON c.k='cursor' "
+        "WHERE d.k='digest' AND typeof(d.v)='blob' AND length(d.v)=32 "
+        "AND typeof(c.v)='blob' AND length(c.v)=8", addresses);
+    if (!st)
+        return INDEX_FOLD_RETRY;
+    uint8_t digest[32];
+    int rc = sqlite3_step(st); // raw-sql-ok:progress-kv-kernel-store
+    if (rc == SQLITE_ROW)
+        memcpy(digest, sqlite3_column_blob(st, 0), sizeof(digest));
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW)
+        return rc == SQLITE_DONE ? INDEX_FOLD_RESET : INDEX_FOLD_RETRY;
+
+    struct block_index *bi = block_index_get_ancestor(tip, (int)cursor);
+    if (!bi || bi->nHeight != cursor || !bi->phashBlock)
+        return INDEX_FOLD_RETRY;
+    return index_fold_save_block(db, addresses, bi, digest)
+        ? INDEX_FOLD_CURRENT : INDEX_FOLD_RETRY;
+}
+
+static enum index_fold_reorg fold_without_checkpoints(sqlite3 *db,
+                                                      bool addresses)
+{
+    /* A metadata wipe must not leave old rows active during genesis replay.
+     * Address census may carry imported rows below genesis. */
+    const char *sql = addresses
+        ? "SELECT 1 FROM %s WHERE height>=0 UNION ALL SELECT 1 FROM %s_state "
+          "WHERE k IN ('cursor','digest') LIMIT 1"
+        : "SELECT 1 FROM %s UNION ALL SELECT 1 FROM %s_state "
+          "WHERE k IN ('cursor','digest') LIMIT 1";
+    sqlite3_stmt *st = fold_prepare(db, sql, addresses);
+    if (!st)
+        return INDEX_FOLD_RETRY;
+    int rc = sqlite3_step(st); // raw-sql-ok:progress-kv-kernel-store
+    sqlite3_finalize(st);
+    if (rc == SQLITE_ROW)
+        return INDEX_FOLD_RESET;
+    return rc == SQLITE_DONE ? INDEX_FOLD_CURRENT : INDEX_FOLD_RETRY;
+}
+
+enum index_fold_reorg index_fold_check(sqlite3 *db, bool addresses,
+                                      struct block_index *tip, int64_t cursor,
+                                      struct index_fold_anchor *anchor)
+{
+    sqlite3_stmt *st = fold_prepare(db,
+        "SELECT height,hash,digest,digest=(SELECT v FROM %s_state "
+        "WHERE k='digest') FROM %s_checkpoints ORDER BY height DESC",
+        addresses);
+    if (!st)
+        return INDEX_FOLD_RETRY;
+    int rc = sqlite3_step(st); // raw-sql-ok:progress-kv-kernel-store
+    enum index_fold_reorg result = INDEX_FOLD_RETRY;
+    if (rc == SQLITE_ROW)
+        result = fold_find_ancestor(st, tip, cursor, anchor);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_DONE && tip)
+        return cursor >= 0 ? fold_adopt_legacy(db, addresses, tip, cursor)
+                           : fold_without_checkpoints(db, addresses);
+    return result;
+}
+
+/* Restore overwritten spend markers as well as first spends. At most one
+ * disconnected overwrite per outpoint can have an old height <= the fork. */
+static bool fold_restore_spends(sqlite3 *db, int64_t height)
+{
+    return fold_write_height(db,
+        "UPDATE address_index SET spent_height=NULL,spent_by_txid=NULL "
+        "WHERE spent_height>?", true, height) &&
+        fold_write_height(db,
+        "UPDATE address_index AS a SET spent_height=u.old_height,"
+        "spent_by_txid=u.old_txid FROM address_index_spend_undo AS u "
+        "WHERE u.height>?1 AND u.old_height<=?1 AND "
+        "(a.scripthash,a.txid,a.vout)=(u.scripthash,u.txid,u.vout)",
+        true, height) &&
+        fold_write_height(db, "DELETE FROM address_index_spend_undo "
+                          "WHERE height>?", true, height);
+}
+
+bool index_fold_delete_tail(sqlite3 *db, bool addresses, int64_t cursor,
+                            int64_t height, int64_t *removed)
+{
+    if (!fold_write_height(db, "DELETE FROM %s WHERE height>?", addresses,
+                           cursor) ||
+        !fold_write_height(db, "DELETE FROM %s WHERE height>?", addresses,
+                           height))
+        return false;
+    *removed = sqlite3_changes(db);
+    return (!addresses || fold_restore_spends(db, height)) &&
+           fold_write_height(db, "DELETE FROM %s_checkpoints WHERE height>?",
+                             addresses, height);
 }

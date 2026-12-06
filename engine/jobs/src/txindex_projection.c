@@ -67,6 +67,9 @@ bool txindex_projection_ensure_schema(sqlite3 *db)
         "  PRIMARY KEY (txid)"
         ") WITHOUT ROWID;"
         "CREATE INDEX IF NOT EXISTS txindex_height ON txindex(height);"
+        "CREATE TABLE IF NOT EXISTS txindex_checkpoints ("
+        "  height INTEGER PRIMARY KEY, hash BLOB NOT NULL, digest BLOB NOT NULL"
+        ");"
         "CREATE TABLE IF NOT EXISTS txindex_state ("
         "  k TEXT PRIMARY KEY,"
         "  v BLOB"
@@ -87,6 +90,7 @@ bool txindex_projection_drop(sqlite3 *db)
         LOG_FAIL("txindex", "drop: NULL db");
     static const char *const sql =
         "DROP TABLE IF EXISTS txindex;"
+        "DROP TABLE IF EXISTS txindex_checkpoints;"
         "DROP TABLE IF EXISTS txindex_state;";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
@@ -170,22 +174,21 @@ bool txindex_projection_get_cursor(sqlite3 *db, int64_t *cursor_out)
     if (!db || !cursor_out)
         LOG_FAIL("txindex", "get_cursor: NULL db/out");
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db,
-        "SELECT v FROM txindex_state WHERE k='cursor'",
-        -1, &st, NULL) != SQLITE_OK) {
-        /* table may not exist yet — clean cursor=-1, not an error. */
-        return true;
-    }
+    int prepare = sqlite3_prepare_v2(db,
+        "SELECT v FROM txindex_state WHERE k='cursor'", -1, &st, NULL);
+    if (prepare != SQLITE_OK)
+        return prepare == SQLITE_ERROR; /* The table can be absent. */
     int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
     if (rc == SQLITE_ROW) {
         const void *b = sqlite3_column_blob(st, 0);
         int n = sqlite3_column_bytes(st, 0);
         if (b && n == 8) {
-            int64_t v = 0;
+            uint64_t v = 0;
             const uint8_t *p = b;
             for (int i = 0; i < 8; i++)
-                v |= (int64_t)p[i] << (8 * i);
-            *cursor_out = v;
+                v |= (uint64_t)p[i] << (8 * i);
+            if (v <= INT64_MAX)
+                *cursor_out = (int64_t)v;
         }
     } else if (rc != SQLITE_DONE) {
         LOG_WARN("txindex", "[txindex] get_cursor step rc=%d: %s",
