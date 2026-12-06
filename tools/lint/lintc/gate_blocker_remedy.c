@@ -376,7 +376,8 @@ static int brf_macros_file(const char *path, const regex_t *def,
             break;
         }
         regmatch_t m[1];
-        if (regexec(def, line, 1, m, 0) == 0) {
+        if (strstr(line, "_BLOCKER_ID") &&
+            regexec(def, line, 1, m, 0) == 0) {
             const char *s = line + m[0].rm_so;
             const char *np = s + 7;
             while (*np == ' ' || *np == '\t')
@@ -417,6 +418,8 @@ static int brf_markers_file(const char *path, int fidx, const regex_t *mk,
         return rc;
     for (int i = 0; rc == 0 && i < l.n; i++) {
         const char *line = l.v[i];
+        if (!strstr(line, "blocker-id:"))
+            continue;
         regmatch_t m[1];
         size_t off = 0;
         while (regexec(mk, line + off, 1, m, 0) == 0) {
@@ -623,6 +626,12 @@ static int brf_emit(int fidx, int startline, int fn, const char *args,
 static int brf_calls_file(const char *path, int fidx, const regex_t *decl,
                           FILE *err)
 {
+    char needles[4][80];
+    for (int k = 0; k < 4; k++) {
+        if (ovf(snprintf(needles[k], sizeof needles[k], "%s(", k_fns[k]),
+                sizeof needles[k]))
+            return 2;
+    }
     struct brf_lines l;
     int rc = brf_load_lines(path, &l, err);
     if (rc)
@@ -632,12 +641,7 @@ static int brf_calls_file(const char *path, int fidx, const regex_t *decl,
         int ln0 = cursor++;
         const char *line = l.v[ln0];
         for (int k = 0; rc == 0 && k < 4; k++) {
-            char needle[80];
-            if (ovf(snprintf(needle, sizeof needle, "%s(", k_fns[k]),
-                    sizeof needle)) {
-                rc = 2;
-                break;
-            }
+            const char *needle = needles[k];
             const char *hit = strstr(line, needle);
             if (!hit)
                 continue;
@@ -787,7 +791,8 @@ static int brf_conds_file(const char *path, const regex_t *cond,
         return rc;
     for (int i = 0; rc == 0 && i < l.n; i++) {
         regmatch_t m[1];
-        if (regexec(cond, l.v[i], 1, m, 0) == 0) {
+        if (strstr(l.v[i], "ZCL_CONDITION(") &&
+            regexec(cond, l.v[i], 1, m, 0) == 0) {
             char name[BRF_VAL];
             size_t n = (size_t)(m[0].rm_eo - m[0].rm_so) - 15;
             if (n == 0 || n >= sizeof name) {
@@ -798,7 +803,8 @@ static int brf_conds_file(const char *path, const regex_t *cond,
             name[n] = '\0';
             rc = brf_set_add(g.conds, &g.ncond, BRF_MAX_IDS, name);
         }
-        if (rc == 0 && regexec(def, l.v[i], 1, m, 0) == 0) {
+        if (rc == 0 && strstr(l.v[i], "_COND_NAME") &&
+            regexec(def, l.v[i], 1, m, 0) == 0) {
             regmatch_t q[1];
             if (regexec(quote, l.v[i] + m[0].rm_so, 1, q, 0) == 0) {
                 size_t n = (size_t)(q[0].rm_eo - q[0].rm_so);
@@ -825,6 +831,8 @@ static int brf_escapes_file(const char *path, const regex_t *esc, FILE *err)
         return rc;
     for (int i = 0; rc == 0 && i < l.n; i++) {
         const char *line = l.v[i];
+        if (!strstr(line, "blocker_register_escape("))
+            continue;
         regmatch_t m[1];
         size_t off = 0;
         while (regexec(esc, line + off, 1, m, 0) == 0) {

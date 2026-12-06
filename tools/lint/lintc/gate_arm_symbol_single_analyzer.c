@@ -63,10 +63,9 @@ static void asa_reset_sig(struct asa_ctx *c)
 
 /* First unescaped occurrence of `quote` at or after `start`; awk's own
  * ERE alternation ([^quote\]|\\.)* necessarily stops at it. */
-static int asa_find_close(const char *line, size_t start, char quote,
+static int asa_find_close(const char *line, size_t n, size_t start, char quote,
                           size_t *close_idx)
 {
-    size_t n = strlen(line);
     size_t j = start;
     while (j < n) {
         if (line[j] == '\\' && j + 1 < n) { j += 2; continue; }
@@ -78,17 +77,19 @@ static int asa_find_close(const char *line, size_t start, char quote,
 
 static void asa_strip_literals(char *line)
 {
+    if (!strpbrk(line, "\"'"))
+        return;
     char out[ASA_LINE];
     size_t oi = 0, n = strlen(line), i = 0;
     while (i < n && oi + 1 < sizeof out) {
         size_t close;
-        if (line[i] == '"' && asa_find_close(line, i + 1, '"', &close)) {
+        if (line[i] == '"' && asa_find_close(line, n, i + 1, '"', &close)) {
             out[oi++] = '"';
             if (oi + 1 < sizeof out) out[oi++] = '"';
             i = close + 1;
             continue;
         }
-        if (line[i] == '\'' && asa_find_close(line, i + 1, '\'', &close)) {
+        if (line[i] == '\'' && asa_find_close(line, n, i + 1, '\'', &close)) {
             if (oi + 2 < sizeof out) { out[oi++] = 'C'; out[oi++] = 'H'; }
             i = close + 1;
             continue;
@@ -96,7 +97,7 @@ static void asa_strip_literals(char *line)
         out[oi++] = line[i++];
     }
     out[oi] = '\0';
-    snprintf(line, ASA_LINE, "%s", out);
+    memcpy(line, out, oi + 1);
 }
 
 /* ── trimming / predicates ──────────────────────────────────────────────── */
@@ -489,7 +490,7 @@ int asy_analyze_file(const char *path, asy_emit_fn emit, void *ctx)
             rc = 2;
             break;
         }
-        snprintf(buf, sizeof buf, "%s", line);
+        memcpy(buf, line, (size_t)n + 1);
         rc = asa_process_line(path, &c, fnr, buf, emit, ctx);
     }
     if (ferror(f) || (rc == 0 && !feof(f))) {
