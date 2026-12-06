@@ -195,6 +195,12 @@ bool node_db_open_existing_runtime(struct node_db *ndb, const char *path,
  * should use this instead of hard-coding a window that can force reclaim. */
 int64_t node_db_recommended_mmap_bytes(void);
 
+/* SQLite page-cache KiB for bulk modes, sized from the smaller of measured
+ * RAM and cgroup limits: 64 MiB at or below 4 GiB or when RAM is unreadable,
+ * and 512 MiB above 4 GiB. */
+int64_t node_db_turbo_cache_kib(void);
+int64_t node_db_turbo_cache_kib_for_ram(int64_t ram);
+
 /* Restore the steady-state page cache (PRAGMA cache_size) on an open handle to
  * the budget for this process's memory lane. Used when leaving bulk-sync
  * modes so a constrained lane never keeps a bulk-sized cache. */

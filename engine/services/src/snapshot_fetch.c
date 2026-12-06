@@ -150,12 +150,20 @@ static bool snapsync_enter_receive_mode_write(struct node_db *ndb, void *ctx)
         LOG_FAIL("snapshot_sync", "enter_receive_mode: ndb null or not open");
     }
 
+    int64_t cache_kib = node_db_turbo_cache_kib();
+    char cache_sql[48];
+    int cache_sql_len = snprintf(cache_sql, sizeof(cache_sql),
+                                 "PRAGMA cache_size=-%lld",
+                                 (long long)cache_kib);
+
     /* Use synchronous=NORMAL (not OFF) for crash safety.  In WAL mode,
      * NORMAL only fsyncs at WAL checkpoint, not every write — nearly as
      * fast as OFF but the database survives a process crash.  With OFF,
      * a crash during receive leaves the DB in an indeterminate state. */
-    if (!node_db_exec(ndb, "PRAGMA synchronous=NORMAL") ||
-        !node_db_exec(ndb, "PRAGMA cache_size=-524288") ||
+    if (cache_kib <= 0 || cache_sql_len <= 0 ||
+        (size_t)cache_sql_len >= sizeof(cache_sql) ||
+        !node_db_exec(ndb, "PRAGMA synchronous=NORMAL") ||
+        !node_db_exec(ndb, cache_sql) ||
         !node_db_exec(ndb, "PRAGMA wal_autocheckpoint=0")) {
         if (ok)
             *ok = false;
@@ -168,7 +176,8 @@ static bool snapsync_enter_receive_mode_write(struct node_db *ndb, void *ctx)
             (void)store.set_busy_timeout(store.self, 10000);
     }
     snapsync_set_db_mode_flag(ndb, true);
-    printf("db: snapshot receive mode (synchronous=NORMAL, WAL deferred, 512MB cache)\n");
+    printf("db: snapshot receive mode (synchronous=NORMAL, WAL deferred, "
+           "%lld MiB cache)\n", (long long)(cache_kib / 1024));
     if (ok)
         *ok = true;
     return true;

@@ -15,6 +15,7 @@
 #include "util/log_macros.h"
 #include "util/ar_step_readonly.h"
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ── Column mapping ───────────────────────────────────────────────
@@ -251,8 +252,13 @@ bool db_tx_prepare_bulk_load(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
         return false;
-    bool ok = node_db_exec(ndb, "PRAGMA synchronous=OFF");
-    ok &= node_db_exec(ndb, "PRAGMA cache_size=-524288");
+    char cache_sql[64];
+    int n = snprintf(cache_sql, sizeof(cache_sql), "PRAGMA cache_size=-%lld",
+                     (long long)node_db_turbo_cache_kib());
+    bool ok = n > 0 && (size_t)n < sizeof(cache_sql);
+    ok &= node_db_exec(ndb, "PRAGMA synchronous=OFF");
+    if (ok)
+        ok &= node_db_exec(ndb, cache_sql);
     ok &= node_db_exec(ndb, "PRAGMA wal_autocheckpoint=0");
     ok &= sqlite3_busy_timeout(ndb->db, 30000) == SQLITE_OK;
     ok &= node_db_exec(ndb, "DROP INDEX IF EXISTS idx_tx_block");

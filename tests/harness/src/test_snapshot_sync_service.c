@@ -4,6 +4,8 @@
 #include "test/test_core.h"
 #include "test/test_block_map.h"
 #include "models/database.h"
+#include "models/database_internal.h"
+#include "platform/os_proc.h"
 #include "net/snapshot_sync_contract.h"
 #include "services/snapshot_manifest.h"
 #include "config/db_service.h"
@@ -1102,6 +1104,93 @@ static int test_snapshot_sync_service_db_service_runtime(void)
         ASSERT(marker == 2);
 
         node_db_close(&ndb);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
+static int64_t snapshot_test_cache_size(struct node_db *ndb)
+{
+    sqlite3_stmt *stmt = NULL;
+    int64_t value = 0;
+
+    if (sqlite3_prepare_v2(ndb->db, "PRAGMA cache_size", -1, &stmt, NULL) ==
+            SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW)  // raw-sql-ok:read-only-introspection
+        value = sqlite3_column_int64(stmt, 0);
+    if (stmt)
+        sqlite3_finalize(stmt);
+    return value;
+}
+
+static bool snapshot_test_receive_cache_cycle(int64_t ram, int64_t turbo_kib)
+{
+    struct snapshot_sync_service svc = {0};
+    struct node_db ndb = {0};
+    struct db_service dbsvc;
+    struct app_runtime_context runtime = {0};
+    int64_t steady;
+    bool started = false;
+    bool ok = false;
+
+    node_db_test_set_host_ram(ram);
+    if (!node_db_open(&ndb, ":memory:"))
+        goto done;
+    steady = snapshot_test_cache_size(&ndb);
+    if (steady >= 0)
+        goto done;
+    db_service_init(&dbsvc);
+    if (!db_service_attach(&dbsvc, &ndb))
+        goto done;
+    if (!db_service_start(&dbsvc))
+        goto done;
+    started = true;
+    runtime.db_service = &dbsvc;
+    app_runtime_set_current(&runtime);
+
+    snapsync_init(&svc, &ndb);
+    svc.state = SNAPSYNC_NEGOTIATING;
+    if (!snapsync_begin_receive(&svc).ok)
+        goto done;
+    if (snapshot_test_cache_size(&ndb) != -turbo_kib)
+        goto done;
+    snapsync_reset(&svc);
+    if (svc.state != SNAPSYNC_IDLE || svc.turbo_active ||
+        snapshot_test_cache_size(&ndb) != steady)
+        goto done;
+    ok = true;
+
+done:
+    app_runtime_set_current(NULL);
+    if (started)
+        db_service_stop(&dbsvc);
+    if (ndb.open)
+        node_db_close(&ndb);
+    node_db_test_clear_host_ram();
+    return ok;
+}
+
+static int test_snapshot_receive_cache_respects_ram(void)
+{
+    int failures = 0;
+
+    TEST("snapshot receive cache follows effective RAM and restores on exit") {
+        struct os_proc_mem uncapped = {0};
+        os_proc_mem_set_override(&uncapped);
+        bool small = snapshot_test_receive_cache_cycle(
+            2LL * 1024 * 1024 * 1024, 64 * 1024);
+        bool unreadable = snapshot_test_receive_cache_cycle(0, 64 * 1024);
+        bool boundary = snapshot_test_receive_cache_cycle(
+            4LL * 1024 * 1024 * 1024, 64 * 1024);
+        bool large = snapshot_test_receive_cache_cycle(
+            4LL * 1024 * 1024 * 1024 + 1, 512 * 1024);
+        os_proc_mem_set_override(NULL);
+
+        ASSERT(small);
+        ASSERT(unreadable);
+        ASSERT(boundary);
+        ASSERT(large);
         PASS();
     } _test_next:;
 
@@ -2475,6 +2564,7 @@ int test_snapshot_sync_service(void)
     failures += test_snapshot_sync_service_verify_flyclient_begin_failure();
     failures += test_snapshot_sync_service_offer_churn();
     failures += test_snapshot_sync_service_db_service_runtime();
+    failures += test_snapshot_receive_cache_respects_ram();
     failures += test_snapshot_turbo_cleanup_retries_after_db_reopens();
     failures += test_snapshot_sync_service_runtime_accessor();
     failures += test_snapshot_sync_service_db_service_chunk_contained();

@@ -2719,12 +2719,13 @@ static bool sqlite_test_tx_bulk_failures(struct node_db *ndb, int64_t steady,
 static bool sqlite_test_tx_bulk_cache(struct node_db *ndb)
 {
     int64_t steady = sqlite_test_cache_pages(ndb);
+    int64_t want_bulk = -node_db_turbo_cache_kib();
     int shrinks = 0;
-    bool ok = steady < 0 && steady > -524288;
+    bool ok = steady < 0 && want_bulk < steady;
     ok = ok && sqlite3_set_authorizer(ndb->db, sqlite_test_bulk_pragma,
                                       &shrinks) == SQLITE_OK;
     ok = ok && db_tx_prepare_bulk_load(ndb) &&
-         sqlite_test_cache_pages(ndb) == -524288;
+         sqlite_test_cache_pages(ndb) == want_bulk;
     ok = ok && db_tx_finalize_bulk_load(ndb) &&
          sqlite_test_cache_pages(ndb) == steady && shrinks == 1;
     if (ok)
