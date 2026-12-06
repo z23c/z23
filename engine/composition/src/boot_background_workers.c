@@ -24,6 +24,7 @@
 #include "config/boot_background_workers.h"
 #include "config/boot_projection_hole_scan.h"
 #include "config/boot_snapshot_import.h"
+#include "conditions/block_height_census.h"
 #include "consensus/params.h"
 #include "services/hodl_history_service.h"
 #include "services/utxo_recovery_service.h"
@@ -919,6 +920,46 @@ void boot_join_tx_index_service(struct boot_svc_ctx *svc)
  * self-attributed verdict (bad PoW / bad sapling root / consensus reject) that
  * a blind retry every 300s would re-admit as a forgery — leave it for the
  * re-derivation invariant (sticky-node plan #2/#11) to repair from peers. */
+#ifdef ZCL_TESTING
+static bool g_watchdog_test_force_stall;
+static int g_watchdog_test_stall_height;
+static _Atomic unsigned g_watchdog_test_map_scans;
+#endif
+
+struct watchdog_child_ctx {
+    int h;
+    int64_t elapsed;
+};
+
+static bool watchdog_clear_transient_child(const struct block_index *bi,
+                                           void *arg)
+{
+    struct watchdog_child_ctx *ctx = arg;
+    if (block_is_dependency_failed(bi) && !block_is_permanently_failed(bi)) {
+        block_index_status_clear_bits((struct block_index *)bi,
+                                      BLOCK_FAILED_CHILD);
+        fprintf(stderr, "WATCHDOG: stuck at h=%d for %llds; "
+                "cleared transient BLOCK_FAILED_CHILD on h=%d to retry\n",
+                ctx->h, (long long)ctx->elapsed, bi->nHeight);
+    }
+    return true;
+}
+
+static void watchdog_clear_transient_map_children(struct boot_svc_ctx *svc,
+                                                  int h, int64_t now,
+                                                  int64_t last_height_change)
+{
+#ifdef ZCL_TESTING
+    atomic_fetch_add(&g_watchdog_test_map_scans, 1);
+#endif
+    struct watchdog_child_ctx ctx = {
+        .h = h,
+        .elapsed = now - last_height_change,
+    };
+    (void)block_height_foreach(svc->state, h + 1,
+                               watchdog_clear_transient_child, &ctx);
+}
+
 static void watchdog_check_stuck(struct boot_svc_ctx *svc)
 {
     static int64_t last_height_change = 0;
@@ -926,6 +967,13 @@ static void watchdog_check_stuck(struct boot_svc_ctx *svc)
 
     int h = active_chain_height(&svc->state->chain_active);
     int64_t now = (int64_t)platform_time_wall_time_t();
+#ifdef ZCL_TESTING
+    if (g_watchdog_test_force_stall) {
+        last_height = g_watchdog_test_stall_height;
+        last_height_change = now - 301;
+        g_watchdog_test_force_stall = false;
+    }
+#endif
 
     if (h != last_height) {
         last_height = h;
@@ -942,22 +990,9 @@ static void watchdog_check_stuck(struct boot_svc_ctx *svc)
         struct block_index *next = active_chain_at(
             &svc->state->chain_active, h + 1);
         if (!next) {
-            /* Not in active chain — scan block map for height h+1 */
-            size_t iter = 0;
-            struct block_index *bi = NULL;
-            while (block_map_next(&svc->state->map_block_index,
-                                   &iter, NULL, &bi)) {
-                if (bi && bi->nHeight == h + 1 &&
-                    block_is_dependency_failed(bi) &&
-                    !block_is_permanently_failed(bi)) {
-                    block_index_status_clear_bits(bi, BLOCK_FAILED_CHILD);
-                    fprintf(stderr, "WATCHDOG: stuck at h=%d for %llds; "
-                            "cleared transient BLOCK_FAILED_CHILD on h=%d "
-                            "to retry\n", h,
-                            (long long)(now - last_height_change),
-                            bi->nHeight);
-                }
-            }
+            /* Not in active chain: scan block map for height h+1 */
+            watchdog_clear_transient_map_children(svc, h, now,
+                                                  last_height_change);
         } else if (block_is_dependency_failed(next) &&
                    !block_is_permanently_failed(next)) {
             block_index_status_clear_bits(next, BLOCK_FAILED_CHILD);
@@ -973,9 +1008,28 @@ static void watchdog_check_stuck(struct boot_svc_ctx *svc)
                     "deferring to re-derivation\n", h,
                     (long long)(now - last_height_change), next->nHeight);
         }
-        last_height_change = now; /* don't spam — wait another 5 min */
+        last_height_change = now; /* don't spam: wait another 5 min */
     }
 }
+
+#ifdef ZCL_TESTING
+void boot_watchdog_test_force_stall(struct boot_svc_ctx *svc, int height)
+{
+    g_watchdog_test_stall_height = height;
+    g_watchdog_test_force_stall = true;
+    watchdog_check_stuck(svc);
+}
+
+void boot_watchdog_test_reset_scans(void)
+{
+    atomic_store(&g_watchdog_test_map_scans, 0);
+}
+
+unsigned boot_watchdog_test_map_scans(void)
+{
+    return atomic_load(&g_watchdog_test_map_scans);
+}
+#endif
 
 static void *payment_processor_thread(void *arg)
 {

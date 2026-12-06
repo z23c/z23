@@ -7,6 +7,7 @@
 #define ZCL_CONDITIONS_BLOCK_HEIGHT_CENSUS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 struct block_index;
 struct main_state;
@@ -29,13 +30,19 @@ typedef bool (*block_height_pred_fn)(const struct block_index *p, void *ctx);
  * the census can store use the full scan. */
 struct block_index *block_height_find(struct main_state *ms, int height,
                                       block_height_pred_fn pred, void *ctx);
+/* Visit entries at `height` in bucket order until `visit` returns false.
+ * Returns the number visited, including the entry on which iteration stopped. */
+size_t block_height_foreach(struct main_state *ms, int height,
+                            block_height_pred_fn visit, void *ctx);
 
 #ifdef ZCL_TESTING
 #include <stdint.h>
 /* Full scans performed since the last reset, for cache-hit assertions. */
 unsigned long block_height_census_test_scans(void);
+unsigned long block_height_census_test_cold_skips(void);
 /* Replace the seconds clock the 30 s expiry reads; reset restores it. */
 void block_height_census_test_set_clock(int64_t (*fn)(void));
+void block_height_census_test_set_hot_tail(int height);
 void block_height_census_test_reset(void);
 /* -1 disables, -2 always refuses, nonnegative refuses once after N batches. */
 void block_height_census_test_fail_batch_after(int count);

@@ -2,6 +2,7 @@
 // one-result-type-ok:monitor-operations-use-zcl-result — state accessors are
 // pure; both fallible operation executors return contextual zcl_result values.
 #include "services/sync_monitor.h"
+#include "conditions/block_height_census.h"
 #include "util/log_macros.h"
 #include "config/state_offer_peer.h"   /* the held-rung-fetch exemption */
 
@@ -759,32 +760,56 @@ static struct block_index *sync_monitor_near_ancestor(struct block_index *bi,
     return bi && bi->nHeight == height ? bi : NULL;
 }
 
+static bool sync_monitor_best_next_child_exists(struct main_state *ms,
+                                                struct block_index *tip,
+                                                int next_h)
+{
+    struct block_index *best = ms->pindex_best_header;
+    if (sync_monitor_is_next_child(best, tip, next_h) &&
+        block_map_find(&ms->map_block_index, best->phashBlock) == best)
+        return true;
+    if (!best || best->nHeight <= next_h)
+        return false;
+    struct block_index *child = sync_monitor_near_ancestor(best, next_h);
+    return sync_monitor_is_next_child(child, tip, next_h) &&
+           block_map_find(&ms->map_block_index, child->phashBlock) == child;
+}
+
+struct sync_next_child_ctx {
+    const struct block_index *tip;
+    int next_h;
+    bool found;
+};
+
+static bool sync_monitor_visit_next_child(const struct block_index *bi,
+                                          void *arg)
+{
+    struct sync_next_child_ctx *ctx = arg;
+    if (sync_monitor_is_next_child(bi, ctx->tip, ctx->next_h)) {
+        ctx->found = true;
+        return false;
+    }
+    return true;
+}
+
+static bool sync_monitor_map_next_child_exists(struct main_state *ms,
+                                               struct block_index *tip,
+                                               int next_h)
+{
+    struct sync_next_child_ctx ctx = { .tip = tip, .next_h = next_h };
+    (void)block_height_foreach(ms, next_h, sync_monitor_visit_next_child, &ctx);
+    return ctx.found;
+}
+
 bool sync_monitor_active_next_child_exists(struct main_state *ms,
                                            struct block_index *tip,
                                            int next_h)
 {
     if (!ms || !tip)
         return false;
-
-    struct block_index *best = ms->pindex_best_header;
-    if (sync_monitor_is_next_child(best, tip, next_h) &&
-        block_map_find(&ms->map_block_index, best->phashBlock) == best)
+    if (sync_monitor_best_next_child_exists(ms, tip, next_h))
         return true;
-
-    if (best && best->nHeight > next_h) {
-        struct block_index *child = sync_monitor_near_ancestor(best, next_h);
-        if (sync_monitor_is_next_child(child, tip, next_h) &&
-            block_map_find(&ms->map_block_index, child->phashBlock) == child)
-            return true;
-    }
-
-    size_t iter = 0;
-    struct block_index *bi = NULL;
-    while (block_map_next(&ms->map_block_index, &iter, NULL, &bi)) {
-        if (sync_monitor_is_next_child(bi, tip, next_h))
-            return true;
-    }
-    return false;
+    return sync_monitor_map_next_child_exists(ms, tip, next_h);
 }
 
 static bool local_refill_peer_eligible(const struct p2p_node *n, int next_h)
@@ -1127,4 +1152,5 @@ void sync_monitor_test_set_tip_advance_ts(int64_t ts)
     atomic_store(&g_tip_advance_test_override, true);
     atomic_store(&g_last_block_connected_ts, ts);
 }
+
 #endif

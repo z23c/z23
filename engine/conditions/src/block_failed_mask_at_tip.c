@@ -623,4 +623,14 @@ void block_failed_mask_at_tip_test_mark_no_advance_exhausted(
     atomic_store(&s->attempts, c_block_failed_mask_at_tip.max_attempts);
     atomic_store(&s->last_outcome, COND_REMEDY_UNWITNESSED);
 }
+
+bool block_failed_mask_at_tip_test_detect(void)
+{
+    return detect_block_failed_mask_at_tip();
+}
+
+enum condition_remedy_result block_failed_mask_at_tip_test_remedy(void)
+{
+    return remedy_block_failed_mask_at_tip();
+}
 #endif

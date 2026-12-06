@@ -9,14 +9,32 @@
 #include "test/test_core.h"
 
 #include "conditions/block_height_census.h"
+#include "conditions/have_data_unreadable.h"
+#include "config/boot_background_workers.h"
+#include "config/boot_internal.h"
 #include "core/arith_uint256.h"
 #include "core/uint256.h"
+#include "event/event.h"
+#include "framework/condition.h"
+#include "jobs/reducer_frontier.h"
+#include "services/quorum_oracle_service.h"
+#include "services/sync_monitor.h"
+#include "util/blocker.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+void register_block_failed_mask_at_tip(void);
+void block_failed_mask_at_tip_test_reset(void);
+bool block_failed_mask_at_tip_test_detect(void);
+enum condition_remedy_result block_failed_mask_at_tip_test_remedy(void);
 
 #define BHC_CHECK(name, expr) do {                       \
     printf("block_height_census: %s... ", (name));       \
@@ -305,6 +323,8 @@ static int bhc_case_sparse_batches(void)
     return failures;
 }
 
+static int bhc_case_protected_cold_span(void);
+
 int test_block_height_census(void)
 {
     printf("\n=== block_height_census tests ===\n");
@@ -316,5 +336,314 @@ int test_block_height_census(void)
     failures += bhc_case_expiry_rescans();
     failures += bhc_case_batch_lock_refusal();
     failures += bhc_case_sparse_batches();
+    failures += bhc_case_protected_cold_span();
     return failures;
 }
+
+
+#if !defined(_WIN32)
+#define BHC_COLD_BLOCKS 4096
+#define BHC_COLD_HOT_TAIL 64
+#define BHC_COLD_MAX_HEIGHT (BHC_COLD_BLOCKS - BHC_COLD_HOT_TAIL - 1)
+#define BHC_COLD_TARGET BHC_COLD_BLOCKS
+
+struct bhc_cold_fixture {
+    struct main_state ms;
+    struct block_index *arena;
+    struct block_index *tip;
+    size_t bytes;
+    size_t page;
+    uintptr_t protect_lo;
+    uintptr_t protect_hi;
+    bool protected;
+};
+
+static void bhc_cold_unprotect(struct bhc_cold_fixture *f)
+{
+    if (!f->protected)
+        return;
+    if (mprotect((void *)f->protect_lo, f->protect_hi - f->protect_lo,
+                 PROT_READ | PROT_WRITE) == 0)
+        f->protected = false;
+}
+
+static void bhc_cold_destroy(struct bhc_cold_fixture *f)
+{
+    bhc_cold_unprotect(f);
+    condition_engine_set_main_state(NULL);
+    condition_engine_reset_for_testing();
+    sync_monitor_set_context(NULL, NULL, NULL);
+    reducer_frontier_body_read_note_reset_for_testing();
+    blocker_reset_for_testing();
+    quorum_oracle_config_reset_for_test();
+    quorum_oracle_peer_votes_reset_for_test();
+    block_height_census_test_reset();
+    event_clear_all_observers();
+    main_state_free(&f->ms);
+    if (f->arena && !f->protected)
+        (void)munmap(f->arena, f->bytes);
+}
+
+static bool bhc_cold_fill_blocks(struct bhc_cold_fixture *f)
+{
+    for (size_t i = 0; i < BHC_COLD_BLOCKS; i++) {
+        struct block_index *bi = &f->arena[i];
+        block_index_init(bi);
+        bi->nHeight = (int)i;
+        bi->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA;
+        bi->nFile = 0;
+        bi->nDataPos = 8;
+        bi->nTx = 1;
+        bi->nChainTx = (uint32_t)i + 1;
+        bi->pprev = i ? &f->arena[i - 1] : NULL;
+        memset(&bi->hashBlock, 0, sizeof(bi->hashBlock));
+        bi->hashBlock.data[0] = (uint8_t)i;
+        bi->hashBlock.data[1] = (uint8_t)(i >> 8);
+        bi->hashBlock.data[2] = (uint8_t)(i >> 16);
+        bi->hashBlock.data[3] = (uint8_t)(i >> 24);
+        bi->hashBlock.data[4] = 0xA5;
+        bi->phashBlock = &bi->hashBlock;
+        arith_uint256_set_u64(&bi->nChainWork, i + 1);
+        if (!block_map_insert(&f->ms.map_block_index, &bi->hashBlock, bi))
+            return false;
+    }
+    return true;
+}
+
+static bool bhc_cold_init(struct bhc_cold_fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    main_state_init(&f->ms);
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        return false;
+    f->page = (size_t)page;
+    f->bytes = BHC_COLD_BLOCKS * sizeof(struct block_index);
+    f->arena = mmap(NULL, f->bytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (f->arena == MAP_FAILED) {
+        f->arena = NULL;
+        return false;
+    }
+    if (!bhc_cold_fill_blocks(f))
+        return false;
+    f->tip = &f->arena[BHC_COLD_BLOCKS - 1];
+    if (!active_chain_move_window_tip(&f->ms.chain_active, f->tip))
+        return false;
+    f->arena[1].nHeight = 0;
+    f->arena[1].pprev = NULL;
+    block_height_census_test_reset();
+    block_height_census_test_set_hot_tail(BHC_COLD_HOT_TAIL);
+    g_fake_secs = 1000;
+    block_height_census_test_set_clock(bhc_fake_clock);
+    return block_height_find(&f->ms, BHC_COLD_TARGET, pred_any, NULL) == NULL;
+}
+
+static bool bhc_cold_protect(struct bhc_cold_fixture *f)
+{
+    uintptr_t lo = (uintptr_t)&f->arena[1];
+    uintptr_t hi = (uintptr_t)&f->arena[BHC_COLD_MAX_HEIGHT];
+    f->protect_lo = (lo + f->page - 1) & ~(f->page - 1);
+    f->protect_hi = hi & ~(f->page - 1);
+    if (f->protect_hi <= f->protect_lo)
+        return false;
+    if (mprotect((void *)f->protect_lo, f->protect_hi - f->protect_lo,
+                 PROT_NONE) != 0)
+        return false;
+    f->protected = true;
+    return true;
+}
+
+static bool bhc_cold_scenario_init(struct bhc_cold_fixture *f)
+{
+    event_log_init();
+    event_clear_all_observers();
+    condition_engine_reset_for_testing();
+    block_failed_mask_at_tip_test_reset();
+    have_data_unreadable_test_reset();
+    reducer_frontier_body_read_note_reset_for_testing();
+    blocker_reset_for_testing();
+    sync_monitor_init();
+    quorum_oracle_config_reset_for_test();
+    quorum_oracle_peer_votes_reset_for_test();
+    return bhc_cold_init(f);
+}
+
+static struct block_index *bhc_cold_insert(struct bhc_cold_fixture *f,
+                                           unsigned status)
+{
+    struct uint256 hash;
+    memset(&hash, 0, sizeof(hash));
+    hash.data[0] = (uint8_t)BHC_COLD_TARGET;
+    hash.data[1] = (uint8_t)(BHC_COLD_TARGET >> 8);
+    hash.data[2] = (uint8_t)(BHC_COLD_TARGET >> 16);
+    hash.data[4] = 0xB6;
+    struct block_index *bi =
+        chainstate_insert_block_index((struct chainstate *)&f->ms, &hash);
+    if (!bi)
+        return NULL;
+    bi->nHeight = BHC_COLD_TARGET;
+    bi->nStatus = status;
+    bi->pprev = f->tip;
+    bi->nFile = -1;
+    bi->nDataPos = 0;
+    bi->nTx = 1;
+    bi->nChainTx = BHC_COLD_TARGET + 1;
+    return bi;
+}
+
+static int bhc_cold_case_failed_valid(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("failed-valid protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    condition_engine_set_main_state(&f.ms);
+    register_block_failed_mask_at_tip();
+    struct block_index *bi = bhc_cold_insert(
+        &f, BLOCK_VALID_TREE | BLOCK_FAILED_VALID);
+    f.ms.pindex_best_header = f.tip;
+    g_fake_secs += 60;
+    bool found = bi && block_height_find(&f.ms, BHC_COLD_TARGET,
+                                         pred_failed, NULL) == bi;
+    bool detected = block_failed_mask_at_tip_test_detect();
+    unsigned long skips = block_height_census_test_cold_skips();
+    bhc_cold_unprotect(&f);
+
+    char hex[65] = "";
+    if (bi)
+        uint256_get_hex(bi->phashBlock, hex);
+    (void)quorum_oracle_init(&(struct quorum_oracle_config){ .min_agree = 1 });
+    quorum_oracle_record_peer_header_vote(7, BHC_COLD_TARGET, hex);
+    enum condition_remedy_result rr = block_failed_mask_at_tip_test_remedy();
+    bool healed = bi && !(bi->nStatus & BLOCK_FAILED_MASK);
+    BHC_CHECK("PROT_NONE failed-valid detection and exact recovery",
+              found && detected && skips > 0 && healed && rr == COND_REMEDY_OK);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_failed_child(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("failed-child protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *bi = bhc_cold_insert(
+        &f, BLOCK_VALID_TREE | BLOCK_FAILED_CHILD);
+    f.ms.pindex_best_header = f.tip;
+    g_fake_secs += 60;
+    struct boot_svc_ctx svc = {0};
+    svc.state = &f.ms;
+    boot_watchdog_test_reset_scans();
+    boot_watchdog_test_force_stall(&svc, BHC_COLD_TARGET - 1);
+    bool healed = bi && !(bi->nStatus & BLOCK_FAILED_CHILD);
+    BHC_CHECK("PROT_NONE failed-child watchdog clears exact child",
+              healed && boot_watchdog_test_map_scans() == 1 &&
+              block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_unreadable(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("unreadable protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    condition_engine_set_main_state(&f.ms);
+    register_have_data_unreadable();
+    sync_monitor_test_set_tip_advance_ts(0);
+    struct block_index *bi = bhc_cold_insert(
+        &f, BLOCK_VALID_TREE | BLOCK_HAVE_DATA);
+    f.ms.pindex_best_header = f.tip;
+    g_fake_secs += 60;
+    condition_engine_tick();
+    bool healed = bi && !(bi->nStatus & BLOCK_HAVE_DATA);
+    BHC_CHECK("PROT_NONE unreadable successor clears HAVE_DATA",
+              healed && have_data_unreadable_test_remedy_calls() == 1 &&
+              block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_next_child(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("next-child protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *bi = bhc_cold_insert(&f, BLOCK_VALID_TREE);
+    g_fake_secs += 60;
+    zcl_mutex_lock(&f.ms.cs_main);
+    f.ms.pindex_best_header = f.tip;
+    bool found = bi && sync_monitor_active_next_child_exists(
+        &f.ms, f.tip, BHC_COLD_TARGET);
+    zcl_mutex_unlock(&f.ms.cs_main);
+    BHC_CHECK("PROT_NONE next-child probe finds valid successor",
+              found && block_height_census_test_cold_skips() > 0);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_cold_case_exception(void)
+{
+    int failures = 0;
+    struct bhc_cold_fixture f;
+    if (!bhc_cold_scenario_init(&f) || !bhc_cold_protect(&f)) {
+        BHC_CHECK("exception protected fixture", false);
+        bhc_cold_destroy(&f);
+        return 1;
+    }
+    struct block_index *bi = &f.arena[1];
+    bi->nHeight = BHC_COLD_TARGET;
+    bi->pprev = f.tip;
+    bi->nStatus = BLOCK_VALID_TREE | BLOCK_FAILED_VALID;
+    g_fake_secs += 60;
+    bool first = block_height_find(&f.ms, BHC_COLD_TARGET,
+                                   pred_failed, NULL) == bi;
+    bhc_cold_unprotect(&f);
+    bool rehashed = block_map_reserve(
+        &f.ms.map_block_index, f.ms.map_block_index.capacity * 2);
+    bool reprotected = bhc_cold_protect(&f);
+    g_fake_secs += 60;
+    bool second = block_height_find(&f.ms, BHC_COLD_TARGET,
+                                    pred_failed, NULL) == bi;
+    BHC_CHECK("PROT_NONE relinked exception survives expiry and rehash",
+              first && second && rehashed && reprotected &&
+              block_height_census_test_cold_skips() > 0);
+    bhc_cold_unprotect(&f);
+    BHC_CHECK("exception matches the exact full scan",
+              bhc_scan(&f.ms, BHC_COLD_TARGET, pred_failed) == bi);
+    bhc_cold_destroy(&f);
+    return failures;
+}
+
+static int bhc_case_protected_cold_span(void)
+{
+    int failures = 0;
+    failures += bhc_cold_case_failed_valid();
+    failures += bhc_cold_case_failed_child();
+    failures += bhc_cold_case_unreadable();
+    failures += bhc_cold_case_next_child();
+    failures += bhc_cold_case_exception();
+    return failures;
+}
+#else
+static int bhc_case_protected_cold_span(void)
+{
+    return 0;
+}
+#endif

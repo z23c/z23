@@ -15,9 +15,12 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define CENSUS_CAP 32
 #define CENSUS_BUCKET_BATCH 128
+#define CENSUS_COLD_EXCEPTIONS 64
+#define CENSUS_HOT_TAIL 16384
 /* A census older than this is rebuilt even when nothing visible changed.
  * `nHeight` is written after map insertion and rewritten by header relinks
  * and height repair (in sealed core/ and in many engine files), so there is
@@ -38,17 +41,43 @@ struct census {
     int64_t born;
     size_t n;
     bool valid;
-    bool overflow; /* more than CENSUS_CAP blocks: scan, do not store */
+    bool overflow;
     struct block_index *items[CENSUS_CAP];
+};
+
+struct census_cold_span {
+    const struct block_map *map;
+    const struct block_map_entry *build_buckets;
+    size_t build_capacity;
+    const struct block_index *p_lo;
+    const struct block_index *p_hi;
+    uintptr_t lo;
+    uintptr_t hi;
+    size_t expected_slots;
+    size_t seen_slots;
+    int max_height;
+    size_t built_size;
+    struct block_index *exceptions[CENSUS_COLD_EXCEPTIONS];
+    size_t n_exceptions;
+    bool valid;
+};
+
+enum census_cold_mode {
+    CENSUS_COLD_INACTIVE = 0,
+    CENSUS_COLD_ACTIVE,
+    CENSUS_COLD_BUILD,
 };
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 #define CENSUS_SLOTS 4
 static struct census g_census[CENSUS_SLOTS];
+static struct census_cold_span g_cold;
 static unsigned g_next_slot;
 #ifdef ZCL_TESTING
 static unsigned long g_scans;
+static unsigned long g_cold_skips;
 static int64_t (*g_test_clock)(void);
+static int g_test_hot_tail = CENSUS_HOT_TAIL;
 static _Thread_local int g_test_fail_batch_after = -1;
 #endif
 
@@ -61,16 +90,22 @@ static int64_t mono_secs(void)
     return platform_time_monotonic_ms() / 1000;
 }
 
-/* The map's bucket array, capacity and size, read together under its read
- * lock. insert and grow write them under the write lock, so a plain load would
- * race with them. The lock is released before the caller walks the map.
- * Returns false, reading nothing, when the read lock cannot be taken. */
+static int census_hot_tail(void)
+{
+#ifdef ZCL_TESTING
+    return g_test_hot_tail;
+#else
+    return CENSUS_HOT_TAIL;
+#endif
+}
+
 struct census_map_view {
     const struct block_map_entry *buckets;
     size_t capacity;
     size_t size;
 };
 
+/* Read the map fingerprint under its lock, then drop the lock before walking. */
 static bool census_map_view_read(const struct block_map *m,
                                  struct census_map_view *v)
 {
@@ -87,6 +122,28 @@ static bool census_map_view_read(const struct block_map *m,
     return true;
 }
 
+/* A contended owner lock means no safe fingerprint: use the exact scan. */
+static bool census_best_header_read(struct main_state *ms,
+                                    const struct block_index **out)
+{
+    *out = NULL;
+    if (!zcl_mutex_trylock(&ms->cs_main))
+        return false;  // raw-return-ok:contention forces the exact scan
+    *out = ms->pindex_best_header;
+    zcl_mutex_unlock(&ms->cs_main);
+    return true;
+}
+
+static bool census_fingerprint_matches(const struct census *c,
+                                       const struct census_map_view *v,
+                                       int height, const struct block_index *tip,
+                                       const struct block_index *best)
+{
+    return c->buckets == v->buckets && c->capacity == v->capacity &&
+           c->size == v->size && c->tip == tip && c->best_header == best &&
+           c->height == height && mono_secs() - c->born < CENSUS_MAX_AGE_SECS;
+}
+
 static bool census_current(const struct census *c, struct main_state *ms,
                            int height, const struct block_index *tip)
 {
@@ -95,12 +152,11 @@ static bool census_current(const struct census *c, struct main_state *ms,
         return false;
     struct census_map_view v;
     if (!census_map_view_read(m, &v))
-        return false;  // raw-return-ok:census_map_view_read logged it; stale census
-    return c->buckets == v.buckets && c->capacity == v.capacity &&
-           c->size == v.size && c->tip == tip &&
-           c->best_header == ms->pindex_best_header &&
-           c->height == height &&
-           mono_secs() - c->born < CENSUS_MAX_AGE_SECS;
+        return false;  // raw-return-ok:fall back to an exact scan
+    const struct block_index *best;
+    if (!census_best_header_read(ms, &best))
+        return false;  // raw-return-ok:fall back to an exact scan
+    return census_fingerprint_matches(c, &v, height, tip, best);
 }
 
 struct census_walk {
@@ -149,20 +205,166 @@ static int census_walk_batch(struct census_walk *walk, const struct block_map *m
     }
 }
 
+static bool cold_in_span(uintptr_t addr)
+{
+    return addr >= g_cold.lo && addr < g_cold.hi;
+}
+
+static bool cold_query_active(struct main_state *ms, int height, size_t size)
+{
+    if (!g_cold.valid || g_cold.map != &ms->map_block_index)
+        return false;
+    bool endpoints = active_chain_at(&ms->chain_active, 1) == g_cold.p_lo &&
+        active_chain_at(&ms->chain_active, g_cold.max_height) == g_cold.p_hi;
+    if (size < g_cold.built_size || !endpoints) {
+        g_cold.valid = false;
+        return false;
+    }
+    return height > g_cold.max_height;
+}
+
+static enum census_cold_mode cold_start(struct main_state *ms, int height,
+                                        const struct census_map_view *v)
+{
+    int tip_h = active_chain_cached_height(&ms->chain_active);
+    int max_height = tip_h - census_hot_tail();
+    if (max_height < 1 || height <= max_height)
+        return CENSUS_COLD_INACTIVE;
+    const struct block_index *p_lo = active_chain_at(&ms->chain_active, 1);
+    const struct block_index *p_hi = active_chain_at(&ms->chain_active, max_height);
+    uintptr_t lo = (uintptr_t)p_lo;
+    uintptr_t hi = (uintptr_t)p_hi;
+    if (!p_lo || !p_hi || hi <= lo)
+        return CENSUS_COLD_INACTIVE;
+    size_t span = (size_t)(hi - lo);
+    size_t bound = ((size_t)max_height + 4096) * sizeof(struct block_index) * 2;
+    if (span > bound || (span % sizeof(struct block_index)) != 0)
+        return CENSUS_COLD_INACTIVE;
+    memset(&g_cold, 0, sizeof(g_cold));
+    g_cold.map = &ms->map_block_index;
+    g_cold.build_buckets = v->buckets;
+    g_cold.build_capacity = v->capacity;
+    g_cold.p_lo = p_lo;
+    g_cold.p_hi = p_hi;
+    g_cold.lo = lo;
+    g_cold.hi = hi;
+    g_cold.expected_slots = span / sizeof(struct block_index);
+    g_cold.max_height = max_height;
+    g_cold.built_size = v->size;
+    return CENSUS_COLD_BUILD;
+}
+
+static enum census_cold_mode cold_begin(struct main_state *ms, int height,
+                                        const struct census_map_view *v)
+{
+    if (cold_query_active(ms, height, v->size))
+        return CENSUS_COLD_ACTIVE;
+    return cold_start(ms, height, v);
+}
+
+static void cold_note_exception(enum census_cold_mode mode,
+                                struct block_index *p)
+{
+    if (mode != CENSUS_COLD_BUILD || !cold_in_span((uintptr_t)p))
+        return;
+    if ((((uintptr_t)p - g_cold.lo) % sizeof(struct block_index)) == 0)
+        g_cold.seen_slots++;
+    if (p->nHeight >= 1 && p->nHeight <= g_cold.max_height && p->pprev &&
+        !(block_index_status_load(p) & BLOCK_FAILED_MASK))
+        return;
+    if (g_cold.n_exceptions >= CENSUS_COLD_EXCEPTIONS) {
+        g_cold.n_exceptions = CENSUS_COLD_EXCEPTIONS + 1;
+        return;
+    }
+    g_cold.exceptions[g_cold.n_exceptions++] = p;
+}
+
+static bool cold_skip(enum census_cold_mode mode, const struct block_index *p)
+{
+    if (mode != CENSUS_COLD_ACTIVE || !cold_in_span((uintptr_t)p))
+        return false;
+    for (size_t i = 0; i < g_cold.n_exceptions; i++)
+        if (g_cold.exceptions[i] == p)
+            return false;
+#ifdef ZCL_TESTING
+    g_cold_skips++;
+#endif
+    return true;
+}
+
+static void cold_finish(const struct block_map *map, enum census_cold_mode mode,
+                        bool complete)
+{
+    if (mode != CENSUS_COLD_BUILD)
+        return;
+    struct census_map_view v_after;
+    bool stable = complete &&
+        census_map_view_read(map, &v_after) &&
+        v_after.buckets == g_cold.build_buckets &&
+        v_after.capacity == g_cold.build_capacity &&
+        g_cold.seen_slots == g_cold.expected_slots &&
+        g_cold.n_exceptions <= CENSUS_COLD_EXCEPTIONS;
+    g_cold.valid = stable;
+}
+
+enum census_walk_result {
+    CENSUS_WALK_ERROR = -1,
+    CENSUS_WALK_COMPLETE = 0,
+    CENSUS_WALK_STOPPED = 1,
+};
+
+static enum census_walk_result census_walk_matching(
+    const struct block_map *map, enum census_cold_mode mode,
+    bool (*visit)(struct block_index *p, void *ctx), void *ctx)
+{
+    struct census_walk walk = {0};
+    bool stopped = false;
+    int step;
+    while ((step = census_walk_batch(&walk, map)) > 0) {
+        for (size_t i = 0; i < walk.count; i++) {
+            struct block_index *p = walk.items[i];
+            cold_note_exception(mode, p);
+            if (cold_skip(mode, p))
+                continue;
+            if (!visit(p, ctx)) {
+                stopped = true;
+                break;
+            }
+        }
+        if (stopped)
+            break;
+    }
+    cold_finish(map, mode, step == 0 && !stopped);
+    if (step < 0)
+        return CENSUS_WALK_ERROR;
+    return stopped ? CENSUS_WALK_STOPPED : CENSUS_WALK_COMPLETE;
+}
+
+static bool census_fill_visit(struct block_index *p, void *ctx)
+{
+    struct census *c = ctx;
+    if (p->nHeight != c->height)
+        return true;
+    if (c->n == CENSUS_CAP) {
+        c->overflow = true;
+        return false;
+    }
+    c->items[c->n++] = p;
+    return true;
+}
+
 /* Gather every block at `height`. A height holding more blocks than the census
- * stores is recorded as an overflow marker, valid until the map size changes,
- * so the caller scans once per call instead of twice. The map size is
- * recorded before the walk so an insertion during it forces the next call to
- * rescan. */
+ * stores is recorded as an overflow marker, valid until the map size changes. */
 static void census_fill(struct census *c, struct main_state *ms, int height,
                         const struct block_index *tip)
 {
     struct census_map_view v;
+    const struct block_index *best;
     c->valid = false;
     c->map = &ms->map_block_index;
-    if (!census_map_view_read(c->map, &v)) {
-        /* No census without a consistent fingerprint: the caller scans. */
-        c->n = 0;
+    c->n = 0;
+    if (!census_map_view_read(c->map, &v) ||
+        !census_best_header_read(ms, &best)) {
         c->overflow = true;
         return;
     }
@@ -170,31 +372,17 @@ static void census_fill(struct census *c, struct main_state *ms, int height,
     c->capacity = v.capacity;
     c->size = v.size;
     c->tip = tip;
-    c->best_header = ms->pindex_best_header;
+    c->best_header = best;
     c->height = height;
     c->born = mono_secs();
-    c->n = 0;
     c->overflow = false;
 #ifdef ZCL_TESTING
     g_scans++;
 #endif
-
-    struct census_walk walk = {0};
-    int step;
-    while ((step = census_walk_batch(&walk, c->map)) > 0) {
-        for (size_t i = 0; i < walk.count; i++) {
-            struct block_index *p = walk.items[i];
-            if (p->nHeight != height)
-                continue;
-            if (c->n == CENSUS_CAP) {
-                c->overflow = true;
-                break;
-            }
-            c->items[c->n++] = p;
-        }
-        if (c->overflow) break;
-    }
-    if (step < 0) {
+    enum census_cold_mode mode = cold_begin(ms, height, &v);
+    enum census_walk_result wr = census_walk_matching(
+        c->map, mode, census_fill_visit, c);
+    if (wr == CENSUS_WALK_ERROR) {
         c->n = 0;
         c->overflow = true;
         return;
@@ -202,18 +390,33 @@ static void census_fill(struct census *c, struct main_state *ms, int height,
     c->valid = true;
 }
 
+struct census_find_ctx {
+    int height;
+    block_height_pred_fn pred;
+    void *ctx;
+    struct block_index *found;
+};
+
+static bool census_find_visit(struct block_index *p, void *ctx)
+{
+    struct census_find_ctx *f = ctx;
+    if (p->nHeight != f->height || !f->pred(p, f->ctx))
+        return true;
+    f->found = p;
+    return false;
+}
+
+/* Called with g_mu held so the cold-span view remains stable. */
 static struct block_index *scan_find(struct main_state *ms, int height,
                                      block_height_pred_fn pred, void *ctx)
 {
-    struct census_walk walk = {0};
-    while (census_walk_batch(&walk, &ms->map_block_index) > 0) {
-        for (size_t i = 0; i < walk.count; i++) {
-            struct block_index *p = walk.items[i];
-            if (p->nHeight == height && pred(p, ctx))
-                return p;
-        }
-    }
-    return NULL;
+    struct census_map_view v;
+    if (!census_map_view_read(&ms->map_block_index, &v))
+        return NULL;  // raw-return-ok:batch locking also fails closed below
+    enum census_cold_mode mode = cold_begin(ms, height, &v);
+    struct census_find_ctx f = { .height = height, .pred = pred, .ctx = ctx };
+    (void)census_walk_matching(&ms->map_block_index, mode, census_find_visit, &f);
+    return f.found;
 }
 
 struct block_index *block_height_find(struct main_state *ms, int height,
@@ -233,14 +436,97 @@ struct block_index *block_height_find(struct main_state *ms, int height,
         c = &g_census[g_next_slot++ % CENSUS_SLOTS];
         census_fill(c, ms, height, tip);
     }
-    bool scan = c->overflow;
-    for (size_t i = 0; !scan && i < c->n && !found; i++) {
-        /* Live re-check: a relink or height repair may have moved the block. */
-        if (c->items[i]->nHeight == height && pred(c->items[i], ctx))
-            found = c->items[i];
+    if (c->overflow) {
+        found = scan_find(ms, height, pred, ctx);
+    } else {
+        for (size_t i = 0; i < c->n && !found; i++) {
+            if (c->items[i]->nHeight == height && pred(c->items[i], ctx))
+                found = c->items[i];
+        }
     }
     pthread_mutex_unlock(&g_mu);
-    return scan ? scan_find(ms, height, pred, ctx) : found;
+    return found;
+}
+
+struct census_collect_ctx {
+    int height;
+    size_t n;
+    bool overflow;
+    struct block_index *items[CENSUS_CAP];
+};
+
+static bool census_collect_visit(struct block_index *p, void *ctx)
+{
+    struct census_collect_ctx *c = ctx;
+    if (p->nHeight != c->height)
+        return true;
+    if (c->n == CENSUS_CAP) {
+        c->overflow = true;
+        return false;
+    }
+    c->items[c->n++] = p;
+    return true;
+}
+
+struct census_foreach_ctx {
+    int height;
+    block_height_pred_fn visit;
+    void *ctx;
+    size_t matches;
+};
+
+static bool census_foreach_visit(struct block_index *p, void *ctx)
+{
+    struct census_foreach_ctx *f = ctx;
+    if (p->nHeight != f->height)
+        return true;
+    f->matches++;
+    return f->visit(p, f->ctx);
+}
+
+/* Snapshot-and-release avoids holding g_mu across callbacks in the common
+ * <= CENSUS_CAP case; overflow heights (>32 competing blocks) fall back to
+ * streaming under g_mu, so callers must not re-enter block_height_census or
+ * acquire cs_main inside visit(). */
+size_t block_height_foreach(struct main_state *ms, int height,
+                            block_height_pred_fn visit, void *ctx)
+{
+    if (!ms || !visit)
+        return 0;
+    pthread_mutex_lock(&g_mu);
+    struct census_map_view v;
+    if (!census_map_view_read(&ms->map_block_index, &v)) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;  // raw-return-ok:no visit is possible without a map view
+    }
+    enum census_cold_mode mode = cold_begin(ms, height, &v);
+    struct census_collect_ctx c = { .height = height };
+    enum census_walk_result wr = census_walk_matching(
+        &ms->map_block_index, mode, census_collect_visit, &c);
+    if (wr == CENSUS_WALK_ERROR) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;  // raw-return-ok:census_walk_batch logged the lock error
+    }
+    if (c.overflow) {
+        enum census_cold_mode ov_mode = cold_begin(ms, height, &v);
+        struct census_foreach_ctx f = {
+            .height = height, .visit = visit, .ctx = ctx
+        };
+        (void)census_walk_matching(&ms->map_block_index, ov_mode,
+                                   census_foreach_visit, &f);
+        pthread_mutex_unlock(&g_mu);
+        return f.matches;
+    }
+    pthread_mutex_unlock(&g_mu);
+    size_t matches = 0;
+    for (size_t i = 0; i < c.n; i++) {
+        if (c.items[i]->nHeight != height)
+            continue;
+        matches++;
+        if (!visit(c.items[i], ctx))
+            break;
+    }
+    return matches;
 }
 
 #ifdef ZCL_TESTING
@@ -257,10 +543,25 @@ unsigned long block_height_census_test_scans(void)
     return n;
 }
 
+unsigned long block_height_census_test_cold_skips(void)
+{
+    pthread_mutex_lock(&g_mu);
+    unsigned long n = g_cold_skips;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
 void block_height_census_test_set_clock(int64_t (*fn)(void))
 {
     pthread_mutex_lock(&g_mu);
     g_test_clock = fn;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void block_height_census_test_set_hot_tail(int height)
+{
+    pthread_mutex_lock(&g_mu);
+    g_test_hot_tail = height > 0 ? height : CENSUS_HOT_TAIL;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -269,9 +570,12 @@ void block_height_census_test_reset(void)
     pthread_mutex_lock(&g_mu);
     g_test_clock = NULL;
     g_test_fail_batch_after = -1;
+    g_test_hot_tail = CENSUS_HOT_TAIL;
     for (int i = 0; i < CENSUS_SLOTS; i++)
         g_census[i].valid = false;
+    memset(&g_cold, 0, sizeof(g_cold));
     g_scans = 0;
+    g_cold_skips = 0;
     pthread_mutex_unlock(&g_mu);
 }
 #endif
