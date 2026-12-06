@@ -777,6 +777,152 @@ static int t_census_dumper_smoke(void)
     return failures;
 }
 
+/* -- failed-dial census frames that fold to nothing are never appended -- */
+
+static bool census_emit(const uint8_t ip[16], bool success, int64_t t)
+{
+    return peers_projection_emit_census_observed(ip, 8033,
+        EV_CENSUS_SOURCE_CRAWLER, success, success ? "/MagicBean:f/" : "",
+        success ? 170008 : 0, success ? 1 : 0, success ? 900 : -1, t);
+}
+
+/* dial_fail_count of the row, or -1 when the row is absent. */
+static int64_t census_fail_count(peers_projection_t *p, const uint8_t ip[16])
+{
+    struct census_row_view row;
+    char uabuf[64];
+    if (!peers_projection_test_census_row(p, ip, 8033, &row, uabuf,
+                                          sizeof(uabuf)))
+        return -1;
+    return row.dial_fail_count;
+}
+
+/* An unknown endpoint's failed dial is skipped (log bytes unchanged, emit
+ * still true); a failed dial after an in-process success is appended. */
+static int census_skip_live(event_log_t *log, peers_projection_t *p,
+                            const uint8_t ipa[16], const uint8_t ipb[16])
+{
+    int failures = 0;
+    uint64_t size0 = event_log_size(log);
+    uint64_t skipped0 = peers_projection_census_noop_fail_skipped();
+    PP_CHECK("noop fail: unknown endpoint emit true",
+             census_emit(ipa, false, 1700001000LL));
+    PP_CHECK("noop fail: log bytes unchanged", event_log_size(log) == size0);
+    PP_CHECK("noop fail: skip counted",
+             peers_projection_census_noop_fail_skipped() == skipped0 + 1);
+    PP_CHECK("noop fail: success appended",
+             census_emit(ipb, true, 1700001100LL));
+    uint64_t size1 = event_log_size(log);
+    PP_CHECK("noop fail: success grew log", size1 > size0);
+    PP_CHECK("noop fail: fail after in-process success appended",
+             census_emit(ipb, false, 1700001200LL) &&
+             event_log_size(log) > size1);
+    PP_CHECK("noop fail: catch up", peers_projection_catch_up(p) != UINT64_MAX);
+    PP_CHECK("noop fail: known row bumped once",
+             census_fail_count(p, ipb) == 1);
+    PP_CHECK("noop fail: unknown row absent", census_fail_count(p, ipa) == -1);
+    return failures;
+}
+
+/* A rebind leaves an unfolded success below the new base: until catch-up
+ * covers that base every failed dial is appended (fail closed); after it,
+ * only the row lookup decides. */
+static int census_skip_lagging(event_log_t *log, peers_projection_t *p,
+                               const uint8_t ipc[16], const uint8_t ipd[16])
+{
+    int failures = 0;
+    PP_CHECK("lag: success before rebind", census_emit(ipc, true, 1700002000LL));
+    peers_projection_set_event_log(NULL);
+    peers_projection_set_event_log(log);
+    uint64_t size0 = event_log_size(log);
+    PP_CHECK("lag: fail on unfolded success appended",
+             census_emit(ipc, false, 1700002100LL) &&
+             event_log_size(log) > size0);
+    uint64_t size1 = event_log_size(log);
+    PP_CHECK("lag: unknown endpoint appended while cursor lags",
+             census_emit(ipd, false, 1700002200LL) &&
+             event_log_size(log) > size1);
+    PP_CHECK("lag: catch up", peers_projection_catch_up(p) != UINT64_MAX);
+    uint64_t size2 = event_log_size(log);
+    PP_CHECK("lag: unknown endpoint skipped once folded",
+             census_emit(ipd, false, 1700002300LL) &&
+             event_log_size(log) == size2);
+    PP_CHECK("lag: known endpoint still appended",
+             census_emit(ipc, false, 1700002400LL) &&
+             event_log_size(log) > size2);
+    return failures;
+}
+
+/* A fresh projection rebuilt from offset 0 matches the live fold exactly, and
+ * the retained frames reopen bit-identically. */
+static int census_skip_replay(const char *dir, const char *elog_path,
+                              event_log_t **logp, const uint8_t ips[4][16])
+{
+    int failures = 0;
+    uint8_t fp_before[32], fp_after[32];
+    PP_CHECK("replay: fingerprint", event_log_fingerprint(*logp, fp_before) == 0);
+    uint64_t size_before = event_log_size(*logp);
+    peers_projection_set_event_log(NULL);
+    event_log_close(*logp);
+    *logp = event_log_open(elog_path);
+    PP_CHECK("replay: reopen", *logp != NULL);
+    if (!*logp) return failures;
+    PP_CHECK("replay: size identical", event_log_size(*logp) == size_before);
+    PP_CHECK("replay: frames bit-identical",
+             event_log_fingerprint(*logp, fp_after) == 0 &&
+             memcmp(fp_before, fp_after, 32) == 0);
+    char proj2[400];
+    snprintf(proj2, sizeof(proj2), "%s/peers_rebuilt.db", dir);
+    peers_projection_t *p2 = peers_projection_open(proj2, *logp);
+    PP_CHECK("replay: rebuilt projection opens", p2 != NULL);
+    if (!p2) return failures;
+    PP_CHECK("replay: rebuild from 0", peers_projection_catch_up(p2) != UINT64_MAX);
+    PP_CHECK("replay: two census rows", peers_projection_census_count(p2) == 2);
+    PP_CHECK("replay: unknown A absent", census_fail_count(p2, ips[0]) == -1);
+    PP_CHECK("replay: B fail count 1", census_fail_count(p2, ips[1]) == 1);
+    PP_CHECK("replay: C fail count 2", census_fail_count(p2, ips[2]) == 2);
+    PP_CHECK("replay: unknown D absent", census_fail_count(p2, ips[3]) == -1);
+    peers_projection_close(p2);
+    return failures;
+}
+
+static int t_census_noop_fail_skip(void)
+{
+    int failures = 0;
+    char dir[256], elog_path[300], proj_path[300];
+    uint8_t ips[5][16];
+    for (int i = 0; i < 5; i++) fill_ip(ips[i], (uint8_t)(150 + i));
+    test_make_tmpdir(dir, sizeof(dir), "peers_projection", "census_skip");
+    test_projection_paths(dir, "peers", elog_path, sizeof(elog_path),
+                          proj_path, sizeof(proj_path));
+    event_log_t *log = event_log_open(elog_path);
+    peers_projection_t *p = log ? peers_projection_open(proj_path, log) : NULL;
+    PP_CHECK("census skip fixture opens", log && p);
+    if (!log || !p) {
+        peers_projection_close(p);
+        event_log_close(log);
+        test_cleanup_tmpdir(dir);
+        return failures;
+    }
+    peers_projection_set_event_log(log);
+    PP_CHECK("census skip initial catch up",
+             peers_projection_catch_up(p) != UINT64_MAX);
+    failures += census_skip_live(log, p, ips[0], ips[1]);
+    failures += census_skip_lagging(log, p, ips[2], ips[3]);
+    /* No open projection: nothing can prove a no-op, so append. */
+    peers_projection_close(p);
+    uint64_t size0 = event_log_size(log);
+    PP_CHECK("no projection: unknown endpoint appended",
+             census_emit(ips[4], false, 1700003000LL) &&
+             event_log_size(log) > size0);
+    failures += census_skip_replay(dir, elog_path, &log,
+                                   (const uint8_t (*)[16])ips);
+    peers_projection_set_event_log(NULL);
+    event_log_close(log);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 static void count_reputation(const uint8_t ip[16], uint16_t port,
                               const struct peer_reputation *rep, void *ctx)
 {
@@ -882,6 +1028,7 @@ int test_peers_projection(void)
     failures += t_census_pedantic_ua();
     failures += t_census_retention();
     failures += t_census_dumper_smoke();
+    failures += t_census_noop_fail_skip();
     failures += t_close_with_global_reader();
     printf("peers_projection: %d failures\n", failures);
     return failures;

@@ -13,6 +13,7 @@
 #endif
 
 #include "storage/peers_projection.h"
+#include "peers_census_filter.h"
 
 #include "json/json.h"
 #include "platform/thread_compat.h"
@@ -20,6 +21,7 @@
 #include "storage/event_log_payloads.h"
 #include "storage/projection_consumer.h"
 #include "storage/projection_util.h"
+#include "util/ar_step_readonly.h"
 #include "util/safe_alloc.h"
 
 #include <sqlite3.h>
@@ -52,6 +54,10 @@ struct peers_projection {
     bool closing;
     projection_consumer_t *pc;
     sqlite3 *db;  /* == projection_consumer_db(pc); cached for read accessors */
+    event_log_t *log;  /* the log this projection folds */
+    /* Cursor after the last committed catch_up: every event below it is
+     * folded into committed rows. Read by the census fail filter. */
+    _Atomic uint64_t census_folded_end;
     uint64_t peer_observed_total;
     uint64_t peer_dropped_total;
     uint64_t replace_collisions_total;
@@ -97,6 +103,9 @@ static _Atomic uint64_t g_emit_census_observed_total = 0;
 /* Census observations rejected at the pedantic input gate (malformed UA). */
 static _Atomic uint64_t g_census_reject_total = 0;
 static _Atomic uint64_t g_emit_fail_total = 0;
+/* Failed-dial census observations proven to fold to nothing (no success for
+ * the endpoint precedes them in the log) and therefore never appended. */
+static _Atomic uint64_t g_census_noop_fail_skipped_total = 0;
 
 /* Runtime ledger retention caps (default to the compile-time constants; a
  * ZCL_TESTING hook lowers them so the delete-oldest path is provable without
@@ -294,6 +303,8 @@ peers_projection_t *peers_projection_open(const char *projection_path,
         return NULL;
     }
     p->db = projection_consumer_db(p->pc);
+    p->log = log;
+    atomic_init(&p->census_folded_end, 0);
     pthread_mutex_lock(&g_projection_lock);
     g_projection = p;
     pthread_mutex_unlock(&g_projection_lock);
@@ -681,7 +692,10 @@ static bool apply_event(sqlite3 *db, enum event_log_type type,
 uint64_t peers_projection_catch_up(peers_projection_t *p)
 {
     if (!p) return UINT64_MAX;
-    return projection_consumer_catch_up(p->pc);
+    uint64_t end = projection_consumer_catch_up(p->pc);
+    if (end != UINT64_MAX)
+        atomic_store_explicit(&p->census_folded_end, end, memory_order_release);
+    return end;
 }
 
 bool peers_projection_get(peers_projection_t *p,
@@ -744,6 +758,7 @@ uint64_t peers_projection_census_count(peers_projection_t *p)
 
 void peers_projection_set_event_log(event_log_t *log)
 {
+    peers_census_filter_rebind(log);  /* before an emitter can see `log` */
     atomic_store_explicit(&g_event_log, log, memory_order_release);
 }
 
@@ -916,6 +931,50 @@ static size_t census_ua_validated_len(const char *ua)
     return EV_CENSUS_UA_MAX + 1u;     /* over-long → caller truncates + flags */
 }
 
+/* Failed-dial census frames that provably fold to nothing are never appended
+ * (peers_census_filter.c states the proof). The crawler re-dials every
+ * unreachable address each round: on a 1.49 GB mainnet log 8.3M of its 10.4M
+ * census frames (~48% of the file) were such no-ops. Skip only when the
+ * in-process record vouches for the endpoint since the binding base, this
+ * projection folds the same log with rows committed through that base, and
+ * the row lookup answers a definitive SQLITE_DONE. Otherwise append. */
+static enum zcl_step census_row_lookup(sqlite3 *db, const uint8_t ip[16],
+                                       uint16_t port)
+{
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+        "SELECT 1 FROM node_census WHERE ip=? AND port=?",
+        -1, &s, NULL) != SQLITE_OK)
+        return ZCL_STEP_ERROR;
+    sqlite3_bind_blob(s, 1, ip, 16, SQLITE_TRANSIENT);
+    sqlite3_bind_int(s, 2, port);
+    enum zcl_step st = ar_step_checked(s, "peers_projection census lookup",
+                                       NULL);
+    sqlite3_finalize(s);
+    return st;
+}
+
+static bool census_fail_is_noop(event_log_t *log, const uint8_t ip[16],
+                                uint16_t port)
+{
+    uint64_t base = peers_census_filter_unseen_base(log, ip, port);
+    if (base == UINT64_MAX)
+        return false;
+    peers_projection_t *p = projection_pin();
+    bool noop = p && p->log == log && p->db &&
+        atomic_load_explicit(&p->census_folded_end, memory_order_acquire) >=
+            base &&
+        census_row_lookup(p->db, ip, port) == ZCL_STEP_DONE;
+    projection_unpin(p);
+    return noop;
+}
+
+uint64_t peers_projection_census_noop_fail_skipped(void)
+{
+    return atomic_load_explicit(&g_census_noop_fail_skipped_total,
+                                memory_order_relaxed);
+}
+
 bool peers_projection_emit_census_observed(const uint8_t ip[16], uint16_t port,
                                            uint8_t source, bool success,
                                            const char *user_agent,
@@ -959,6 +1018,13 @@ bool peers_projection_emit_census_observed(const uint8_t ip[16], uint16_t port,
         memcpy(ev.user_agent, user_agent, ua_len);
     ev.user_agent[ua_len] = '\0';
 
+    if (!success && census_fail_is_noop(log, ip, port)) {
+        atomic_fetch_add_explicit(&g_census_noop_fail_skipped_total, 1,
+                                  memory_order_relaxed);
+        return true;  /* folds to nothing; the projection is unchanged */
+    }
+    if (success)
+        peers_census_filter_note_success(log, ip, port);
     if (!ev_node_census_observed_serialize(&ev, buf, sizeof(buf), &len)) {
         atomic_fetch_add_explicit(&g_emit_fail_total, 1, memory_order_relaxed);
         return false;
@@ -1136,6 +1202,8 @@ bool peers_projection_dump_state_json(struct json_value *out, const char *key)
     json_push_kv_int(out, "census_reject_total",
                  (int64_t)atomic_load_explicit(&g_census_reject_total,
                                                memory_order_relaxed));
+    json_push_kv_int(out, "census_noop_fail_skipped_total",
+                 (int64_t)peers_projection_census_noop_fail_skipped());
     json_push_kv_int(out, "peer_sessions_rows",
                  ledger_count(p->db, "peer_sessions"));
     json_push_kv_int(out, "fork_events_rows",

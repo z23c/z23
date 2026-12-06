@@ -74,7 +74,11 @@ bool peers_projection_emit_fork_observed(int64_t height, int64_t observed_unix,
  *    ua_overflow flag set (partial-with-flag, never a silent truncation).
  *  - success=false records a failed dial: it only bumps dial_fail_count on an
  *    EXISTING census row and never inserts a new one nor appends a time-series
- *    row (a failed dial carries no identity).
+ *    row (a failed dial carries no identity). When no success for the
+ *    endpoint can precede it in the log (proven against this process's
+ *    success record and the committed rows of the projection folding the
+ *    same log), the frame would fold to nothing: it returns true WITHOUT
+ *    appending and bumps census_noop_fail_skipped_total. Unproven: appended.
  *
  * user_agent may be NULL/"" (treated as empty, valid). NULL/absent event log
  * → no-op returning false (fail-open). */
@@ -85,6 +89,9 @@ bool peers_projection_emit_census_observed(const uint8_t ip[16], uint16_t port,
                                            uint64_t services,
                                            int64_t reported_height,
                                            int64_t observed_unix);
+
+/* Failed-dial census frames skipped as provable no-ops (process-wide). */
+uint64_t peers_projection_census_noop_fail_skipped(void);
 
 /* ── the UNMEASURED half of the census (peers_census_unprobed.c) ────────
  * Note an address we KNOW but did NOT measure — the crawler could not dial it
