@@ -731,6 +731,10 @@ static struct zcl_result wbs_prepare_start_locked(
                         *cfg->encrypt_password;
     struct zcl_result policy = wbs_backup_policy_admit(
         db, encrypt_file, cfg->allow_plaintext);
+    if (policy.code == -33)
+        return ZCL_ERR(policy.code,
+            "Scheduled wallet backups paused: encrypted wallet requires "
+            "WALLET_BACKUP_PASSWORD or explicit WALLET_BACKUP_ALLOW_PLAINTEXT=1");
     if (!policy.ok)
         return policy;
     /* Refuse to back up into the same datadir as the source — the
@@ -801,6 +805,8 @@ struct zcl_result wallet_backup_start(const struct wallet_backup_config *cfg,
     }
     struct zcl_result prepare_r = wbs_prepare_start_locked(cfg, db);
     if (!prepare_r.ok) {
+        snprintf(g_wbs.last_error, sizeof(g_wbs.last_error), "%s",
+                 prepare_r.message);
         pthread_mutex_unlock(&g_wbs.lock);
         LOG_WARN("wallet_backup", "%s", prepare_r.message);
         return prepare_r;

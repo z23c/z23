@@ -75,6 +75,7 @@ struct wallet_sqlite_health {
 struct wallet_sqlite {
     sqlite3 *db;  /* borrowed handle to node.db */
     bool open;
+    bool scrub_pending;  /* committed row upgrades awaiting storage cleanup */
 
     /* Prepared statements */
     sqlite3_stmt *stmt_key_write;
@@ -228,10 +229,16 @@ void wallet_sqlite_flush_set_begin_budget_ms(int64_t ms);
  * wallet DEK, while wallet_sapling_keys.xsk and wallet_seed.seed retain WKS1.
  * Byte content is preserved and no wallet row is deleted. Without a
  * passphrase, raw secrets are the legitimate unencrypted format. Row upgrades
- * run in one BEGIN IMMEDIATE transaction. After commit, a checked WAL
- * checkpoint(TRUNCATE), needed VACUUM, and second checkpoint remove old
- * plaintext storage remnants; every failure is returned as WSQL_*. */
+ * run in one BEGIN IMMEDIATE transaction with secure_delete enabled.
+ * Committed upgrades trigger a checked WAL truncate. A standalone wallet
+ * also runs VACUUM and truncates again. Shared DB reader contention defers
+ * truncation with a warning. */
 struct zcl_result wallet_sqlite_scrub_plaintext_r(struct wallet_sqlite *ws);
+/* RPC encryption commits loaded and residual secret rows together. The
+ * caller locks the wallet before running the passphrase-free cleanup. */
+struct zcl_result wallet_sqlite_encrypt_rows_r(struct wallet_sqlite *ws,
+                                                struct wallet *wallet);
+struct zcl_result wallet_sqlite_scrub_committed_r(struct wallet_sqlite *ws);
 /* Rewrite loaded transparent keys under WKD1 in one transaction. This is the
  * one-time bridge from legacy WKS1 without paying its KDF twice: boot first
  * decrypts those rows into `w`, then this function persists the same keys

@@ -81,12 +81,17 @@ bool wallet_sqlite_key_crypto_dek_page_locked_for_test(void)
 }
 #endif
 
-bool wallet_sqlite_key_is_envelope(const void *blob, size_t blob_len)
+static bool wkey_is_wkd1(const void *blob, size_t blob_len)
 {
-    bool wrapped = blob && blob_len >= WSQL_KEY_ENVELOPE_OVERHEAD &&
+    return blob && blob_len >= WSQL_KEY_ENVELOPE_OVERHEAD &&
         memcmp(blob, WSQL_KEY_ENVELOPE_MAGIC,
                WSQL_KEY_ENVELOPE_MAGIC_LEN) == 0 &&
         zcl_read_u32_be((const uint8_t *)blob + 4) == WKEY_VERSION;
+}
+
+bool wallet_sqlite_key_is_envelope(const void *blob, size_t blob_len)
+{
+    bool wrapped = wkey_is_wkd1(blob, blob_len);
     if (wrapped)
         wallet_lock_note_encrypted_at_rest();
     return wrapped;
@@ -152,15 +157,13 @@ static bool wkey_decrypt_dek(const uint8_t *wrapped, size_t wrapped_len,
 static bool wkey_insert_new_dek(bool ok, sqlite3 *db, const char *pass,
                                 uint8_t (*dek)[WKEY_DEK_LEN],
                                 uint8_t (*wrapped)[WKS_HEADER_LEN + WKEY_DEK_LEN],
-                                bool *reread)
+                                bool *reread, bool own_transaction)
 {
     *reread = false;
     if (!ok)
         return ok;
-    /* Creating the wrapped DEK inside somebody else's transaction could
-     * cache material whose row is later rolled back. Callers prepare
-     * before BEGIN; fail closed if a new caller violates that contract. */
-    ok = sqlite3_get_autocommit(db) != 0 &&
+    /* Only the scrub transaction owns rollback and invalidates its DEK. */
+    ok = (own_transaction || sqlite3_get_autocommit(db) != 0) &&
          RAND_bytes(*dek, sizeof(*dek)) == 1;
     size_t created_len = 0;
     if (ok)
@@ -189,7 +192,7 @@ static bool wkey_reread_authoritative_dek(
     return ok;
 }
 
-bool wallet_sqlite_key_crypto_prepare(sqlite3 *db)
+static bool wkey_prepare_dek(sqlite3 *db, bool own_transaction)
 {
     if (!db)
         return false;
@@ -225,7 +228,8 @@ bool wallet_sqlite_key_crypto_prepare(sqlite3 *db)
         ok = wkey_decrypt_dek(wrapped, wrapped_len, pass, &dek);
     } else {
         bool reread = false;
-        ok = wkey_insert_new_dek(ok, db, pass, &dek, &wrapped, &reread);
+        ok = wkey_insert_new_dek(ok, db, pass, &dek, &wrapped, &reread,
+                                 own_transaction);
         if (reread) {
             memory_cleanse(dek, sizeof(dek));
             ok = wkey_reread_authoritative_dek(db, pass, &dek, &wrapped,
@@ -244,9 +248,14 @@ bool wallet_sqlite_key_crypto_prepare(sqlite3 *db)
     memory_cleanse(wrapped, sizeof(wrapped));
     pthread_mutex_unlock(&g_key_crypto_mu);
     memory_cleanse(pass, sizeof(pass));
-    if (ok)
+    if (ok && !own_transaction)
         wallet_lock_note_encrypted_at_rest();
     return ok;
+}
+
+bool wallet_sqlite_key_crypto_prepare(sqlite3 *db)
+{
+    return wkey_prepare_dek(db, false);
 }
 
 static bool copy_dek(sqlite3 *db, uint8_t out[WKEY_DEK_LEN])
@@ -490,6 +499,30 @@ static bool wkey_legacy_decrypt(const uint8_t *wrapped, size_t wrapped_len,
 static struct zcl_result wkey_scrub_fail(struct wallet_sqlite *ws,
                                          struct zcl_result result);
 
+static bool wkey_shared_db(sqlite3 *db, bool *shared);
+
+#define WKEY_SCRUB_PENDING "'wallet_secret_wal_scrub_pending'"
+
+static int wkey_write_scrub_pending(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return rc;
+    rc = AR_STEP_WRITE(stmt);
+    int finalized = sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? finalized : rc;
+}
+
+static bool wkey_mark_shared_scrub(sqlite3 *db)
+{
+    bool shared = false;
+    return wkey_shared_db(db, &shared) &&
+        (!shared || wkey_write_scrub_pending(db,
+            "INSERT OR IGNORE INTO node_state(key,value) "
+            "VALUES(" WKEY_SCRUB_PENDING ",1)") == SQLITE_OK);
+}
+
 static bool wkey_transparent_migration_needed(sqlite3 *db)
 {
     sqlite3_stmt *scan = NULL;
@@ -528,6 +561,9 @@ static struct zcl_result wkey_migrate_precheck(struct wallet_sqlite *ws,
     if (!wallet_lock_effective_passphrase() ||
         !wkey_transparent_migration_needed(ws->db))
         return ZCL_OK;
+    struct zcl_result secure = wsql_secure_delete(ws->db);
+    if (!secure.ok)
+        return wkey_scrub_fail(ws, secure);
     if (!wallet_sqlite_key_crypto_prepare(ws->db))
         return wkey_scrub_fail(ws, ZCL_ERR(WSQL_WRITE_FAIL,
             "key migration: wallet data-encryption key unavailable"));
@@ -585,6 +621,12 @@ struct zcl_result wallet_sqlite_migrate_transparent_keys_r(
         return wkey_scrub_fail(ws, first_failure);
     }
 
+    if (!wkey_mark_shared_scrub(ws->db)) {
+        sqlite3_exec(ws->db, "ROLLBACK", NULL, NULL, NULL);
+        return wkey_scrub_fail(ws, ZCL_ERR(WSQL_WRITE_FAIL,
+            "key migration: could not record pending storage cleanup"));
+    }
+
     error = NULL;
     if (sqlite3_exec(ws->db, "COMMIT", NULL, NULL, &error) != SQLITE_OK) {
         struct zcl_result result = ZCL_ERR(WSQL_TXN_COMMIT_FAIL,
@@ -594,6 +636,7 @@ struct zcl_result wallet_sqlite_migrate_transparent_keys_r(
         sqlite3_exec(ws->db, "ROLLBACK", NULL, NULL, NULL);
         return wkey_scrub_fail(ws, result);
     }
+    ws->scrub_pending = true;
     return ZCL_OK;
 }
 
@@ -674,7 +717,7 @@ static int wkey_scrub_transparent(struct wallet_sqlite *ws)
             failed = true;
             break;
         }
-        if (wallet_sqlite_key_is_envelope(blob, (size_t)blob_len))
+        if (wkey_is_wkd1(blob, (size_t)blob_len))
             continue;
 
         uint8_t *legacy_plain = NULL;
@@ -789,9 +832,6 @@ static struct zcl_result wkey_scrub_precheck(struct wallet_sqlite *ws,
         return wkey_scrub_fail(ws, secure);
     if (!wallet_lock_effective_passphrase())
         return ZCL_OK;
-    if (!wallet_sqlite_key_crypto_prepare(ws->db))
-        return wkey_scrub_fail(ws, ZCL_ERR(WSQL_WRITE_FAIL,
-            "scrub: wallet key data-encryption key unavailable"));
     *proceed = true;
     return ZCL_OK;
 }
@@ -812,99 +852,179 @@ static bool wkey_scrub_upgrade_rows(struct wallet_sqlite *ws,
     return true;
 }
 
-static bool wkey_checkpoint_truncated(sqlite3 *db)
+static int wkey_checkpoint_truncate(sqlite3 *db)
 {
     int log_frames = -1;
     int checkpointed = -1;
-    int rc = sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+    int rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE,
                                        &log_frames, &checkpointed);
-    return rc == SQLITE_OK && log_frames == checkpointed;
+    if (rc == SQLITE_OK && log_frames != checkpointed)
+        return SQLITE_ERROR;
+    return rc;
 }
 
-static bool wkey_freelist_pending(sqlite3 *db, bool *pending)
+static bool wkey_shared_db(sqlite3 *db, bool *shared)
 {
-    *pending = false;
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA freelist_count", -1, &stmt, NULL) !=
-            SQLITE_OK || !stmt) {
-        if (stmt) sqlite3_finalize(stmt);
+    if (sqlite3_prepare_v2(db,
+            "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND "
+            "name COLLATE NOCASE IN ('blocks','utxos','block_headers') LIMIT 1",
+            -1, &stmt, NULL) != SQLITE_OK)
         return false;
-    }
     int rc = AR_STEP_ROW_READONLY(stmt);
-    bool ok = rc == SQLITE_ROW && sqlite3_column_int64(stmt, 0) >= 0;
-    if (ok)
-        *pending = sqlite3_column_int64(stmt, 0) > 0;
-    if (AR_STEP_ROW_READONLY(stmt) != SQLITE_DONE)
-        ok = false;
-    if (sqlite3_finalize(stmt) != SQLITE_OK)
-        ok = false;
-    return ok;
+    *shared = rc == SQLITE_ROW;
+    if (*shared)
+        rc = AR_STEP_ROW_READONLY(stmt);
+    return sqlite3_finalize(stmt) == SQLITE_OK && rc == SQLITE_DONE;
+}
+
+static bool wkey_read_scrub_pending(sqlite3 *db, bool *pending)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT 1 FROM node_state WHERE key=" WKEY_SCRUB_PENDING,
+            -1, &stmt, NULL) != SQLITE_OK)
+        return false;
+    int rc = AR_STEP_ROW_READONLY(stmt);
+    *pending = rc == SQLITE_ROW;
+    if (*pending)
+        rc = AR_STEP_ROW_READONLY(stmt);
+    return sqlite3_finalize(stmt) == SQLITE_OK && rc == SQLITE_DONE;
+}
+
+static struct zcl_result wkey_scrub_standalone(sqlite3 *db)
+{
+    if (sqlite3_exec(db, "VACUUM main", NULL, NULL, NULL) != SQLITE_OK)
+        return ZCL_ERR(WSQL_WRITE_FAIL, "scrub: VACUUM failed: %s",
+                       sqlite3_errmsg(db));
+    int rc = wkey_checkpoint_truncate(db);
+    if (rc != SQLITE_OK)
+        return ZCL_ERR(WSQL_WRITE_FAIL,
+            "scrub: final WAL checkpoint(TRUNCATE) failed: %s",
+            sqlite3_errstr(rc));
+    return ZCL_OK;
 }
 
 static struct zcl_result wkey_scrub_storage(struct wallet_sqlite *ws,
-                                            int upgraded)
+                                            bool defer_shared_busy)
 {
+    bool persisted = false;
+    if (!wkey_read_scrub_pending(ws->db, &persisted))
+        return ZCL_ERR(WSQL_READ_FAIL, "scrub: cleanup state could not be read");
+    if (!ws->scrub_pending && !persisted)
+        return ZCL_OK;
     wallet_sqlite_reset_all_statements(ws);
     if (!sqlite3_get_autocommit(ws->db))
         return ZCL_ERR(WSQL_WRITE_FAIL,
             "scrub: storage cleanup requires an idle connection");
-    if (!wkey_checkpoint_truncated(ws->db))
+    bool shared = false;
+    if (!wkey_shared_db(ws->db, &shared))
+        return ZCL_ERR(WSQL_READ_FAIL, "scrub: database schema could not be read");
+    /* TRUNCATE already waits for readers through the connection busy handler.
+     * RESTART leaves the WAL bytes on disk and cannot certify erasure. */
+    int rc = wkey_checkpoint_truncate(ws->db);
+    if (shared && rc == SQLITE_BUSY) {
+        LOG_WARN("wallet_sqlite", "Shared database wallet scrub incomplete: "
+                 "WAL truncation is blocked by another connection");
+        if (defer_shared_busy)
+            return ZCL_OK;
+    }
+    if (rc != SQLITE_OK)
         return ZCL_ERR(WSQL_WRITE_FAIL,
             "scrub: initial WAL checkpoint(TRUNCATE) failed: %s",
-            sqlite3_errmsg(ws->db));
-    bool vacuum = upgraded > 0;
-    if (!vacuum && !wkey_freelist_pending(ws->db, &vacuum))
-        return ZCL_ERR(WSQL_READ_FAIL,
-            "scrub: freelist state could not be read");
-    if (vacuum && sqlite3_exec(ws->db, "VACUUM", NULL, NULL, NULL) != SQLITE_OK)
-        return ZCL_ERR(WSQL_WRITE_FAIL, "scrub: VACUUM failed: %s",
-                       sqlite3_errmsg(ws->db));
-    if (!wkey_checkpoint_truncated(ws->db))
-        return ZCL_ERR(WSQL_WRITE_FAIL,
-            "scrub: final WAL checkpoint(TRUNCATE) failed: %s",
-            sqlite3_errmsg(ws->db));
+            sqlite3_errstr(rc));
+    if (!shared) {
+        struct zcl_result rebuilt = wkey_scrub_standalone(ws->db);
+        if (!rebuilt.ok)
+            return rebuilt;
+    }
+    if (persisted) {
+        rc = wkey_write_scrub_pending(ws->db,
+            "DELETE FROM node_state WHERE key=" WKEY_SCRUB_PENDING);
+        if (rc != SQLITE_OK)
+            LOG_WARN("wallet_sqlite", "Wallet WAL scrub finished; could not clear "
+                     "its retry marker: %s", sqlite3_errstr(rc));
+    }
+    ws->scrub_pending = false;
     return ZCL_OK;
 }
 
-struct zcl_result wallet_sqlite_scrub_plaintext_r(struct wallet_sqlite *ws)
+struct zcl_result wallet_sqlite_scrub_committed_r(struct wallet_sqlite *ws)
 {
-    bool proceed = false;
-    struct zcl_result pre = wkey_scrub_precheck(ws, &proceed);
-    if (!proceed)
+    if (!ws || !ws->open)
+        return wkey_scrub_fail(ws, ZCL_ERR(WSQL_DB_NOT_OPEN,
+            "scrub: wallet_sqlite is not open"));
+    struct zcl_result storage = wkey_scrub_storage(ws, false);
+    return storage.ok ? storage : wkey_scrub_fail(ws, storage);
+}
+
+static struct zcl_result wkey_scrub_rollback(struct wallet_sqlite *ws,
+                                              struct zcl_result error)
+{
+    sqlite3_exec(ws->db, "ROLLBACK", NULL, NULL, NULL);
+    wallet_sqlite_key_crypto_reset();
+    return wkey_scrub_fail(ws, error);
+}
+
+static struct zcl_result wkey_scrub_write_rows(struct wallet_sqlite *ws,
+                                               struct wallet *wallet,
+                                               bool *proceed)
+{
+    struct zcl_result pre = wkey_scrub_precheck(ws, proceed);
+    if (!*proceed)
         return pre;
 
-    char *error = NULL;
-    if (sqlite3_exec(ws->db, "BEGIN IMMEDIATE", NULL, NULL, &error)
-            != SQLITE_OK) {
-        struct zcl_result result = ZCL_ERR(WSQL_TXN_BEGIN_FAIL,
-            "scrub: BEGIN IMMEDIATE failed: %s",
-            error ? error : "(unknown)");
-        if (error) sqlite3_free(error);
-        return wkey_scrub_fail(ws, result);
-    }
+    if (sqlite3_exec(ws->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return wkey_scrub_fail(ws, ZCL_ERR(WSQL_TXN_BEGIN_FAIL,
+            "scrub: BEGIN IMMEDIATE failed: %s", sqlite3_errmsg(ws->db)));
+    if (!wkey_prepare_dek(ws->db, true))
+        return wkey_scrub_rollback(ws, ZCL_ERR(WSQL_WRITE_FAIL,
+            "scrub: wallet key data-encryption key unavailable"));
+    bool migrate_loaded = wallet && wkey_transparent_migration_needed(ws->db);
+    struct zcl_result migrated = migrate_loaded
+        ? wkey_migrate_loaded_keys(ws, wallet) : ZCL_OK;
     int transparent = 0;
     int sapling = 0;
     int seed = 0;
-    if (!wkey_scrub_upgrade_rows(ws, &transparent, &sapling, &seed)) {
-        sqlite3_exec(ws->db, "ROLLBACK", NULL, NULL, NULL);
-        return wkey_scrub_fail(ws, ZCL_ERR(WSQL_WRITE_FAIL,
-            "scrub: at-rest upgrade failed: %s", sqlite3_errmsg(ws->db)));
-    }
-    error = NULL;
-    if (sqlite3_exec(ws->db, "COMMIT", NULL, NULL, &error) != SQLITE_OK) {
-        struct zcl_result result = ZCL_ERR(WSQL_TXN_COMMIT_FAIL,
-            "scrub: COMMIT failed: %s", error ? error : "(unknown)");
-        if (error) sqlite3_free(error);
-        sqlite3_exec(ws->db, "ROLLBACK", NULL, NULL, NULL);
-        return wkey_scrub_fail(ws, result);
-    }
+    if (!migrated.ok || !wkey_scrub_upgrade_rows(ws, &transparent, &sapling, &seed))
+        return wkey_scrub_rollback(ws, migrated.ok
+            ? ZCL_ERR(WSQL_WRITE_FAIL, "scrub: at-rest upgrade failed: %s",
+                      sqlite3_errmsg(ws->db)) : migrated);
+
     int upgraded = transparent + sapling + seed;
-    struct zcl_result storage = wkey_scrub_storage(ws, upgraded);
-    if (!storage.ok)
-        return wkey_scrub_fail(ws, storage);
+    bool changed = migrate_loaded || upgraded > 0;
+    if (changed && !wkey_mark_shared_scrub(ws->db))
+        return wkey_scrub_rollback(ws, ZCL_ERR(WSQL_WRITE_FAIL,
+            "scrub: could not record pending storage cleanup"));
+    if (sqlite3_exec(ws->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        return wkey_scrub_rollback(ws, ZCL_ERR(WSQL_TXN_COMMIT_FAIL,
+            "scrub: COMMIT failed: %s", sqlite3_errmsg(ws->db)));
+    ws->scrub_pending |= changed;
+    wallet_lock_note_encrypted_at_rest();
     if (upgraded > 0)
         printf("wallet_sqlite: upgraded %d secret row(s) " // wallet-log-ok:row-count
                "(transparent_wkd1=%d sapling_wks1=%d seed_wks1=%d)\n",
                upgraded, transparent, sapling, seed);
     return ZCL_OK;
+}
+
+struct zcl_result wallet_sqlite_encrypt_rows_r(struct wallet_sqlite *ws,
+                                                struct wallet *wallet)
+{
+    bool proceed = false;
+    struct zcl_result rows = wkey_scrub_write_rows(ws, wallet, &proceed);
+    if (rows.ok && !proceed)
+        return wkey_scrub_fail(ws, ZCL_ERR(WSQL_WRITE_FAIL,
+            "wallet encryption requires an active passphrase"));
+    return rows;
+}
+
+struct zcl_result wallet_sqlite_scrub_plaintext_r(struct wallet_sqlite *ws)
+{
+    bool proceed = false;
+    struct zcl_result rows = wkey_scrub_write_rows(ws, NULL, &proceed);
+    if (!rows.ok || !proceed)
+        return rows;
+    struct zcl_result storage = wkey_scrub_storage(ws, true);
+    return storage.ok ? storage : wkey_scrub_fail(ws, storage);
 }

@@ -1703,16 +1703,17 @@ static int test_scrub_eliminates_file_and_wal_secrets(void)
 
         set_passphrase("file-and-wal-scrub-passphrase");
         ASSERT(wallet_sqlite_scrub_plaintext_r(&ws).ok);
+        /* Inspect DB and -wal while open so close-time WAL unlink cannot mask a missed checkpoint. */
+        for (size_t i = 0; i < 3; i++) {
+            ASSERT(wse_file_contains(path, secrets[i], secret_lens[i]) == 0);
+            ASSERT(wse_file_contains(wal_path, secrets[i], secret_lens[i]) == 0);
+        }
         wallet_sqlite_close(&ws);
         ASSERT(sqlite3_close(db) == SQLITE_OK);
         db = NULL;
         FILE *main_file = fopen(path, "rb");
         ASSERT(main_file != NULL);
         fclose(main_file);
-        for (size_t i = 0; i < 3; i++) {
-            ASSERT(wse_file_contains(path, secrets[i], secret_lens[i]) == 0);
-            ASSERT(wse_file_contains(wal_path, secrets[i], secret_lens[i]) == 0);
-        }
         set_passphrase(NULL);
         PASS();
     } _test_next:;
@@ -1725,15 +1726,13 @@ static int test_scrub_eliminates_file_and_wal_secrets(void)
     return failures;
 }
 
+int test_wallet_sqlite_enc_scrub_regressions(void);
 int test_wallet_sqlite_enc(void);
-
 int test_wallet_sqlite_enc(void)
 {
     int failures = 0;
-
     /* Start from a clean lock state; tests opt in through explicit unlock. */
     wallet_lock_reset_for_test();
-
     failures += test_diagnostic_checked_readers();
     failures += test_shielded_empty_proof();
     failures += test_notes_empty_proof();
@@ -1750,6 +1749,7 @@ int test_wallet_sqlite_enc(void)
     failures += test_secret_page_lock_accounting();
     failures += test_scrub_upgrades_plaintext_rows();
     failures += test_scrub_eliminates_file_and_wal_secrets();
+    failures += test_wallet_sqlite_enc_scrub_regressions();
     failures += test_scrub_noop_without_passphrase();
     failures += test_legacy_wks1_migrates_and_restarts();
     failures += test_plaintext_migration_preserves_keypool();

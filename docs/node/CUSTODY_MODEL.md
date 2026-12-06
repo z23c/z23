@@ -258,9 +258,15 @@ fails authentication. The password KDF is paid once per unlocked database,
 not once per address; explicit lock, auto-lock, passphrase changes, and
 database close wipe the cached DEK.
 
-Wallet SQLite connections require `PRAGMA secure_delete=ON`. After a plaintext
-migration commits, checked WAL checkpoints and a needed `VACUUM` remove old
-plaintext pages; a checkpoint or rebuild failure fails the scrub.
+Wallet SQLite connections require `PRAGMA secure_delete=ON` to zero wallet
+payloads overwritten or freed during migration. After row upgrades commit, a
+standalone wallet database truncates its WAL, runs `VACUUM`, and truncates
+again. A shared node database truncates its WAL without rebuilding chain
+tables. If another connection blocks truncation on the shared database,
+boot logs that the scrub is incomplete and continues. A pending cleanup
+marker in the shared database retries truncation on the next credentialed
+boot. The encryption RPC locks the wallet after committing row encryption
+and reports the subsequent storage cleanup outcome separately.
 <!-- claim: symbol-present wsql_secure_delete contexts/wallet/modules/wallet/src/wallet_sqlite_support.c # wallet connections require secure_delete -->
 <!-- claim: symbol-present wkey_scrub_storage contexts/wallet/modules/wallet/src/wallet_sqlite_key_crypto.c # post-migration WAL and page cleanup -->
 The runtime passphrase and cached DEK use the shared pagelocker when the OS

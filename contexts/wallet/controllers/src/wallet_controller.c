@@ -317,25 +317,28 @@ static bool rpc_walletencrypt(const struct json_value *params, bool help,
         LOG_FAIL("wallet", "walletencrypt: unlock code=%d", unlocked.code);
     }
     struct zcl_result migrated =
-        wallet_sqlite_migrate_transparent_keys_r(ctx->wallet_db, ctx->wallet);
+        wallet_sqlite_encrypt_rows_r(ctx->wallet_db, ctx->wallet);
     if (!migrated.ok) {
         wallet_lock_lock(ctx->wallet);
         json_set_str(result, "Error: wallet key encryption transaction failed");
         LOG_FAIL("wallet", "walletencrypt: key migration code=%d",
                  migrated.code);
     }
-    struct zcl_result scrubbed =
-        wallet_sqlite_scrub_plaintext_r(ctx->wallet_db);
-    if (!scrubbed.ok) {
-        wallet_lock_lock(ctx->wallet);
-        json_set_str(result, "Error: wallet encryption transaction failed");
-        LOG_FAIL("wallet", "walletencrypt: scrub code=%d", scrubbed.code);
-    }
     wallet_lock_note_encrypted_at_rest();
     wallet_lock_lock(ctx->wallet);
+    struct zcl_result scrubbed = wallet_sqlite_scrub_committed_r(ctx->wallet_db);
     json_set_object(result);
     wallet_lock_status_json(result);
     json_push_kv_bool(result, "encrypted", true);
+    json_push_kv_bool(result, "scrub_complete", scrubbed.ok);
+    if (!scrubbed.ok) {
+        char warning[ZCL_RESULT_MSG_MAX + 128];
+        snprintf(warning, sizeof(warning),
+                 "The wallet IS encrypted. KEEP YOUR PASSPHRASE. "
+                 "Post-commit storage scrub failed: %s", scrubbed.message);
+        LOG_WARN("wallet", "walletencrypt: %s", warning);
+        json_push_kv_str(result, "warning", warning);
+    }
     return true;
 }
 
