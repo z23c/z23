@@ -2941,6 +2941,50 @@ static bool dlx_sp_none(const char *reason, const char *detail_part)
     return dlx_sp_none_width(DLX_SP_SOLO, reason, detail_part);
 }
 
+static bool dlx_spec_plan_call(struct dlx_call *c, const char *out, const char *root)
+{
+    static const char hash[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static const char *const keys[] = {
+        "source_id", "signer_pubkey", "source_root", "source_cas_root",
+        "changed_set_root", "impact_policy_root"
+    };
+    struct json_value pins;
+    char why[256] = {0};
+    dlx_begin(c, "speculate");
+    json_init(&pins);
+    json_set_object(&pins);
+    bool ok = json_push_kv_str(&pins, "repository", root) &&
+        json_push_kv_str(&pins, "destination", root);
+    for (size_t i = 0; ok && i < sizeof(keys) / sizeof(keys[0]); i++)
+        ok = json_push_kv_str(&pins, keys[i], hash);
+    ok = ok && json_push_kv_str(&c->input, "bundle_out", out) &&
+        json_push_kv(&c->input, "remote_pins", &pins) &&
+        zcl_command_registry_input_validate(c->request.spec, &c->input, why, sizeof(why));
+    json_free(&pins);
+    if (ok) {
+        zcl_native_handle_dev_land_speculate(&c->request, &c->reply);
+        if (!dlx_ok(c)) printf("[plan refused: %s] ", dlx_err_code(c));
+    } else {
+        printf("[plan input rejected: %s] ", why);
+    }
+    return ok && dlx_ok(c);
+}
+
+static bool dlx_sp_no_plan(const struct dlx_rig *rig, const char *reason)
+{
+    struct dlx_call c;
+    char path[1400];
+    (void)snprintf(path, sizeof(path), "%s/refused.bundle", g_dlx_state);
+    bool ok = dlx_spec_plan_call(&c, path, rig->clone);
+    const struct json_value *sp = json_get(&c.reply.data, "speculative_pair");
+    ok = ok && strcmp(dlx_jstr(sp, "status"), "none") == 0 &&
+        strcmp(dlx_jstr(sp, "reason"), reason) == 0 &&
+        !json_get(sp, "remote_plan") && access(path, F_OK) != 0;
+    dlx_end(&c);
+    return ok;
+}
+
 static int test_dev_land_speculative_no_pair(void)
 {
     int failures = 0;
@@ -2954,6 +2998,7 @@ static int test_dev_land_speculative_no_pair(void)
         ASSERT(dlx_sp_tmpdir(tmp));
         ASSERT(dlx_tr_rig(&rig, "spec_none_idle_rig", "running", "b.txt", b, c3));
         ASSERT(dlx_sp_locks() && dlx_sp_none("nothing_in_flight", NULL));
+        ASSERT(dlx_sp_no_plan(&rig, "nothing_in_flight"));
         /* An empty queue after the rows landed. */
         setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
         for (int i = 0; i < 12; i++) {
@@ -2979,6 +3024,7 @@ static int test_dev_land_speculative_no_pair(void)
             }
         }
         ASSERT(dlx_sp_none("nothing_queued", NULL));
+        ASSERT(dlx_sp_no_plan(&rig, "nothing_queued"));
         dlx_sp_env_end();
         /* The next row cannot start as a first attempt: it is held. */
         dlx_isolate("spec_none_held");
@@ -3014,6 +3060,7 @@ static int test_dev_land_speculative_no_pair(void)
         ASSERT(dlx_sp_rig(&rig, "spec_none_prebuild_rig", false, b, c3, d));
         ASSERT(dlx_sp_phase("prove", "prebuild"));
         ASSERT(dlx_sp_none("in_flight_pair_not_final", "rebasing or preparing"));
+        ASSERT(dlx_sp_no_plan(&rig, "in_flight_not_proving"));
         PASS();
     }
 _test_next:;
@@ -3290,8 +3337,65 @@ _test_next:;
     return failures;
 }
 
-/* The width is the driver's, never a guess: refused when unknown, and named
- * with where it came from when given. */
+static int test_dev_land_speculative_persisted_plan(void)
+{
+    int failures = 0;
+    TEST("land: the driver atomically persists width and speculation stages a pinned plan") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        struct dlx_sp_pair p;
+        char b[64], c3[64], d[64], tmp[1200], land[1200], path[1400], out[1400], prior[1400];
+        struct stat before, after;
+        dlx_isolate("spec_config_plan");
+        ASSERT(dlx_sp_tmpdir(tmp));
+        ASSERT_EQ(unsetenv("ZCL_LAND_TRAIN_WIDTH"), 0);
+        ASSERT(dlx_sp_rig(&rig, "spec_config_plan_rig", true, b, c3, d));
+        dlx_landdir(land, sizeof(land));
+        (void)snprintf(path, sizeof(path), "%s/config.json", land);
+        (void)snprintf(out, sizeof(out), "%s/spec.bundle", land);
+        (void)snprintf(prior, sizeof(prior), "%s/previous-config.json", land);
+        ASSERT(dlx_qp_file_has(path, "{\"train_width\":1}"));
+        ASSERT_EQ(stat(path, &before), 0);
+        ASSERT_EQ(link(path, prior), 0);
+        ASSERT_EQ(setenv("ZCL_LAND_TRAIN_WIDTH", "2", 1), 0);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        dlx_end(&c);
+        ASSERT_EQ(stat(path, &after), 0);
+        ASSERT(before.st_ino != after.st_ino);
+        ASSERT(dlx_qp_file_has(prior, "{\"train_width\":1}"));
+        ASSERT(dlx_qp_file_has(path, "{\"train_width\":2}"));
+        ASSERT_EQ(unsetenv("ZCL_LAND_TRAIN_WIDTH"), 0);
+        ASSERT(dlx_spec_plan_call(&c, out, rig.clone));
+        dlx_sp_read(&c, &p);
+        const struct json_value *sp = json_get(&c.reply.data, "speculative_pair");
+        const struct json_value *plan = json_get(sp, "remote_plan");
+        const struct json_value *input = json_get(plan, "input");
+        ASSERT_STR_EQ(dlx_jstr(sp, "train_width_source"), "config");
+        ASSERT_STR_EQ(dlx_jstr(plan, "command"), "dev.proof.remote");
+        ASSERT_STR_EQ(dlx_jstr(input, "operation"), "execute");
+        ASSERT_STR_EQ(dlx_jstr(input, "local_commit"), p.local);
+        ASSERT_STR_EQ(dlx_jstr(input, "remote_base"), p.flight_local);
+        ASSERT_STR_EQ(dlx_jstr(input, "git_tree"), p.tree);
+        ASSERT_EQ(p.nrows, 2);
+        ASSERT_EQ(p.seq[0], 2);
+        ASSERT_EQ(p.seq[1], 3);
+        dlx_end(&c);
+        ASSERT(dlx_write(path, "{\"train_width\":24,\"train_width\":1}\n"));
+        ASSERT(dlx_sp_none_width(0, "width_unknown", "train_width"));
+        ASSERT(dlx_write(path, "{\"train_width\":25}\n"));
+        ASSERT(dlx_sp_none_width(0, "width_unknown", "train_width"));
+        ASSERT_EQ(unlink(path), 0);
+        ASSERT_EQ(symlink(prior, path), 0);
+        ASSERT(dlx_sp_none_width(0, "width_unknown", "train_width"));
+        PASS();
+    }
+_test_next:;
+    dlx_sp_env_end();
+    return failures;
+}
+
+/* Report the source of explicitly supplied widths. */
 static int test_dev_land_speculative_width(void)
 {
     int failures = 0;
@@ -3303,8 +3407,11 @@ static int test_dev_land_speculative_width(void)
         dlx_isolate("spec_width");
         ASSERT(dlx_sp_tmpdir(tmp));
         ASSERT(dlx_sp_rig(&rig, "spec_width_rig", true, b, c3, d));
-        /* Neither input.train_width nor the environment: the driver's width
-         * is not visible to this process, so no pair is made up. */
+        char land[1200], config[1400];
+        dlx_landdir(land, sizeof(land));
+        (void)snprintf(config, sizeof(config), "%s/config.json", land);
+        ASSERT(unlink(config) == 0);
+        /* Simulate a queue that has never persisted its driver configuration. */
         unsetenv("ZCL_LAND_TRAIN_WIDTH");
         ASSERT(dlx_sp_none_width(0, "width_unknown", "train_width"));
         ASSERT(dlx_sp_dir_empty(tmp));
@@ -3599,6 +3706,7 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_speculative_budget_in_rebase();
     failures += test_dev_land_speculative_row_leaves();
     failures += test_dev_land_speculative_width();
+    failures += test_dev_land_speculative_persisted_plan();
     failures += test_dev_land_speculative_solo_head();
     failures += test_dev_land_speculative_unsigned();
     failures += test_dev_land_speculative_stale_scratch();

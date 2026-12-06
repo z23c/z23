@@ -96,9 +96,8 @@ bool command_registry_key_in_set(const char *key, const char *const *keys,
     return false;
 }
 
-/* dev.land.speculate's options: two bounded
- * integers, the width a train would be formed at and the time budget. Every
- * other key of the leaf (seq, bundle_out) types as it always has. */
+/* Speculation bounds its timing and train width here. The coordinator
+ * validates the independent verifier pins in the remote_pins object. */
 static bool command_registry_land_decision_descriptor(
     const struct zcl_command_spec *spec, const char *key,
     struct zcl_command_input_descriptor *out)
@@ -112,6 +111,10 @@ static bool command_registry_land_decision_descriptor(
     }
     if (strcmp(spec->path, "dev.land.speculate") != 0)
         return false;
+    if (strcmp(key, "remote_pins") == 0) {
+        out->type = JSON_OBJ;
+        return true;
+    }
     bool width = strcmp(key, "train_width") == 0;
     if (!width && strcmp(key, "budget_ms") != 0)
         return false;

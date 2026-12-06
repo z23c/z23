@@ -34,12 +34,8 @@
  * reason, and N itself failing: the pair is a prediction that holds only if
  * N lands unchanged, and it names the in-flight (local, base) it came from.
  *
- * WIDTH. The driver's train width is the lander service's
- * ZCL_LAND_TRAIN_WIDTH, which is in that process's environment and in no
- * state this one can read. The caller therefore passes train_width (1 is a
- * stated solo proof) or exports the lander's value; the reply names the width
- * assumed and its source (input or environment), and with neither no pair is
- * made up (reason width_unknown).
+ * WIDTH. Explicit input takes precedence, followed by the environment
+ * and land/config.json. Missing or invalid width refuses prediction.
  *
  * WRITES. It reads a snapshot the caller took under the decision's shared
  * locks and holds no lock itself, so the driver's beats are never delayed. It
@@ -53,7 +49,12 @@
  * Every git spawn is held to one deadline (dl_deadline_set), and a deadline
  * that passes anywhere is reported as budget_exhausted, never as a conflict. */
 
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "command/native_dev_land_internal.h"
+#include "dev_land_spec_runner.h"
 #include "command/native_dev_land_remote_shared.h"
 
 #include "base/safe_alloc.h"
@@ -85,6 +86,8 @@
 
 struct dl_spec {
     const struct dl_dirs *landing;
+    const struct dl_row *snapshot_rows;
+    size_t snapshot_count;
     struct dl_spec_args args;
     struct dl_dirs d; /* the landing dirs with `wt` the scratch worktree */
     char dir[PLATFORM_TEMP_PATH_MAX];
@@ -137,6 +140,10 @@ static bool dl_spec_flight(struct dl_spec *s, const struct dl_row *rows,
         return false;
     }
     const struct dl_row *f = &s->flight;
+    if (s->args.remote_pins && strcmp(f->phase, "prove") != 0) {
+        dl_spec_none(s, "in_flight_not_proving", "remote plans require an active proof");
+        return false;
+    }
     if ((strcmp(f->phase, "prove") != 0 && strcmp(f->phase, "push") != 0) ||
         !dl_sha_ok(f->local) || !dl_sha_ok(f->base)) {
         dl_spec_none(s, "in_flight_pair_not_final",
@@ -201,8 +208,6 @@ static bool dl_spec_head(struct dl_spec *s, const struct dl_row *after,
     return false;
 }
 
-/* The driver's width: what the caller states, else the environment the
- * caller really has the lander's in. Never a default. */
 static bool dl_spec_width(struct dl_spec *s)
 {
     if (s->args.width) {
@@ -211,16 +216,17 @@ static bool dl_spec_width(struct dl_spec *s)
         return true;
     }
     if (getenv("ZCL_LAND_TRAIN_WIDTH")) {
-        s->width = dl_train_width();
+        s->width = dl_train_width_parse(getenv("ZCL_LAND_TRAIN_WIDTH"));
         s->width_source = "environment";
-        return true;
+    } else {
+        s->width = dl_spec_width_load(s->landing->land);
+        s->width_source = "config";
     }
+    if (s->width) return true;
     s->width_source = "none";
     dl_spec_none(s, "width_unknown",
                  "pass input.train_width (1 for a solo proof, 2.." DL_STR(DL_TRAIN_MAX) " for a "
-                 "train): the driver's width is the lander service's "
-                 "ZCL_LAND_TRAIN_WIDTH, which this process does not have, "
-                 "and no width is assumed");
+                 "train), or use a valid driver environment or land/config.json");
     return false;
 }
 
@@ -368,6 +374,32 @@ static bool dl_spec_row_same(const struct dl_row *rows, size_t n,
     return false;
 }
 
+static bool dl_spec_row_inputs_same(const struct dl_row *a, const struct dl_row *b)
+{
+    return a->seq == b->seq && a->priority_seq == b->priority_seq &&
+        a->attempt == b->attempt && a->train_solo == b->train_solo &&
+        a->publication_hold == b->publication_hold &&
+        a->predecessor_seq == b->predecessor_seq && a->fence_peer == b->fence_peer &&
+        strcmp(a->tip, b->tip) == 0 && strcmp(a->state, b->state) == 0 &&
+        strcmp(a->phase, b->phase) == 0 && strcmp(a->train_group, b->train_group) == 0 &&
+        strcmp(a->proof_intent, b->proof_intent) == 0;
+}
+
+static bool dl_spec_queue_inputs_same(const struct dl_spec *s,
+                                      const struct dl_row *rows, size_t n)
+{
+    if (n != s->snapshot_count) return false;
+    for (size_t i = 0; i < n; i++)
+        if (!dl_spec_row_inputs_same(&s->snapshot_rows[i], &rows[i])) return false;
+    return dl_spec_width_load(s->landing->land) == s->width;
+}
+
+static bool dl_spec_flight_same(const struct dl_spec *s, const struct dl_row *r)
+{
+    return strcmp(r->state, "inflight") == 0 && r->attempt == s->flight.attempt &&
+        strcmp(r->local, s->flight.local) == 0 && strcmp(r->base, s->flight.base) == 0;
+}
+
 /* The queue still holds the in-flight row, in flight on the same attempt with
  * the same (local, base), and every row of the pair as read. A row that is
  * gone, or changed, is a queue that moved. */
@@ -383,13 +415,12 @@ static bool dl_spec_current(const struct dl_spec *s)
     for (size_t i = 0; ok && i < n; i++) {
         if (rows[i].seq != s->flight.seq)
             continue;
-        flight = strcmp(rows[i].state, "inflight") == 0 &&
-                 rows[i].attempt == s->flight.attempt &&
-                 strcmp(rows[i].local, s->flight.local) == 0 &&
-                 strcmp(rows[i].base, s->flight.base) == 0;
+        flight = dl_spec_flight_same(s, &rows[i]);
         break;
     }
     ok = ok && flight && dl_spec_row_same(rows, n, &s->head, "queued");
+    if (ok && s->args.remote_pins)
+        ok = dl_spec_queue_inputs_same(s, rows, n);
     for (size_t j = 0; ok && j < s->train.n; j++)
         ok = dl_spec_row_same(rows, n, &s->train.m[j], "queued");
     free(rows);
@@ -983,6 +1014,22 @@ static void dl_spec_bundle(struct dl_spec *s)
     free(sub);
 }
 
+static bool dl_spec_remote_pair(const struct dl_spec *s)
+{
+#if defined(_WIN32)
+    (void)s;
+    return false;
+#else
+    char live[4096];
+    const char *destination = json_get_str(json_get(s->args.remote_pins, "destination"));
+    if (!realpath(s->landing->wt, live) || strcmp(live, destination) == 0) return false;
+    const char *ancestor[] = { "merge-base", "--is-ancestor", s->base, s->local, NULL };
+    return strcmp(s->base, s->flight.local) == 0 && strcmp(s->base, s->local) != 0 &&
+        s->train.n < s->width &&
+        dl_git(s->d.wt, ancestor, NULL, 0, DL_GIT_TIMEOUT_MS) == 0;
+#endif
+}
+
 static void dl_spec_build(struct dl_spec *s, const struct dl_row *after,
                           size_t count)
 {
@@ -1003,6 +1050,10 @@ static void dl_spec_build(struct dl_spec *s, const struct dl_row *after,
         dl_spec_none(s, "queue_moved",
                      "the in-flight row or a row of the pair changed or left "
                      "the queue while the pair was built");
+    }
+    if (s->pair && s->args.remote_pins && !dl_spec_remote_pair(s)) {
+        s->pair = false;
+        dl_spec_none(s, "remote_pair_unavailable", "candidate ancestry or isolated verifier destination unavailable");
     }
     if (s->pair && s->args.bundle_out)
         dl_spec_bundle(s);
@@ -1117,6 +1168,9 @@ static void dl_spec_encode(const struct dl_spec *s, struct json_value *out)
         dl_spec_encode_flight(s, out);
     if (s->pair) {
         dl_spec_encode_pair(s, out);
+        if (s->args.remote_pins &&
+            !dl_spec_remote_plan(s->args.remote_pins, &s->bundle, s->local, s->base, s->tree, out))
+            (void)json_push_kv_str(out, "remote_plan_error", "bundle or plan unavailable");
         if (s->args.tip) dl_spec_encode_tip(s, out);
     } else {
         (void)json_push_kv_str(out, "reason", s->reason);
@@ -1138,6 +1192,8 @@ void dl_train_speculate(const struct dl_dirs *d, const struct dl_row *rows,
         return;
     }
     s->landing = d;
+    s->snapshot_rows = rows;
+    s->snapshot_count = n;
     s->args = *args;
     json_init(&s->bundle);
     json_init(&s->conflicts);
@@ -1158,6 +1214,10 @@ void dl_train_speculate(const struct dl_dirs *d, const struct dl_row *rows,
     dl_deadline_set(0);
     dl_spec_close(s);
     dl_unsigned_scratch_set(false);
+    if (s->pair && s->args.remote_pins && !dl_spec_current(s)) {
+        s->pair = false;
+        dl_spec_none(s, "queue_moved", "queue or width changed while staging the remote bundle");
+    }
     if (!args->forecast_seq)
         dl_spec_encode(s, out);
     json_free(&s->bundle);

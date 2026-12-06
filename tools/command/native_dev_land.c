@@ -189,6 +189,7 @@
 #include "util/file_tree_ops.h"
 
 #include "command/native_dev_loop_command.h"
+#include "dev_land_spec_runner.h"
 #if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
 #include "dev_proof.h"
 #include "dev_proof_budget.h"
@@ -13418,8 +13419,14 @@ static bool dl_step_enter(const struct zcl_command_request *req,
 #if defined(__linux__) && (defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING))
     if (!dl_su_step_identity(req, reply, qpath)) return false;
 #endif
-    if (!dl_step_scope(req, reply, qpath) ||
-        dl_fence_step(d, reply, json_get_int(json_get(req->input, "seq"))))
+    if (!dl_step_scope(req, reply, qpath))
+        return false;
+    if (!dl_spec_width_store(d->land, dl_train_width())) {
+        dl_fail(reply, "LAND_CONFIG_WRITE_FAILED", "slot",
+                "cannot persist active train width", "land/config.json");
+        return false;
+    }
+    if (dl_fence_step(d, reply, json_get_int(json_get(req->input, "seq"))))
         return false;
     if (!json_get(req->input, "seq"))
         dl_pool_sweep_and_log(d);
@@ -13820,9 +13827,6 @@ static bool dl_decision_spec_in(const struct zcl_command_request *req,
     spec->want = true;
     if (!dl_decision_tip_in(req, spec, reply) ||
         !dl_decision_forecast_in(req, spec, reply)) return false;
-    /* 1 is a stated solo width; the driver's own width is the lander
-     * service's ZCL_LAND_TRAIN_WIDTH, which this process only sees if the
-     * caller exported it (dl_train_speculate names which it used). */
     if (!dl_decision_int_in(req, "train_width", 1, DL_TRAIN_MAX, &width, &given_width) ||
         !dl_decision_int_in(req, "budget_ms", 1000, 600000, &budget,
                             &given_budget)) {
@@ -13834,6 +13838,8 @@ static bool dl_decision_spec_in(const struct zcl_command_request *req,
     spec->args.width = (size_t)width;
     spec->args.budget_ms = budget;
     if (!dl_decision_bundle_in(req, spec, reply)) return false;
+    if (!dl_spec_dispatch_input(&spec->args, json_get(req->input, "remote_pins"), reply))
+        return false;
     if (spec->args.forecast_seq && (spec->args.bundle_out || spec->args.width)) {
         dl_fail(reply, "BAD_INPUT", "speculate", "forecast cannot be combined with pair prediction inputs", "input.forecast_seq");
         return false;

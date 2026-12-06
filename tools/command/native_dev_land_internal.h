@@ -449,8 +449,8 @@ bool dl_train_stack_rows(const struct dl_dirs *d, const struct dl_row *head,
  * (native_dev_land_speculative.c):
  * the pair the queue will prove NEXT, predicted while the in-flight row is
  * still proving. `width` is the train width to assume (1 solo, 2..DL_TRAIN_MAX; 0 when
- * the caller gave none: the process environment's ZCL_LAND_TRAIN_WIDTH, as
- * the driver reads it, and with neither no pair is made up), `budget_ms` bounds the whole
+ * the caller gave none: read ZCL_LAND_TRAIN_WIDTH or the persisted width),
+ * `budget_ms` bounds the whole
  * prediction, `bundle_out` (absolute path or NULL) also writes the pair's git
  * bundle and offer. */
 #define DL_SPEC_BUDGET_MS (2 * 60 * 1000)
@@ -458,11 +458,14 @@ struct dl_spec_args {
     size_t width;
     int64_t budget_ms;
     const char *bundle_out;
+    const struct json_value *remote_pins;
     const char *tip;
     const char *forecast_base;
     const char *forecast_snapshot;
     long long forecast_seq, forecast_cursor;
 };
+bool dl_spec_dispatch_input(struct dl_spec_args *args, const struct json_value *pins,
+                            struct zcl_command_reply *reply);
 /* `rows` is a queue snapshot the caller read under the decision's shared
  * locks and has released; the prediction takes no lock and writes no queue,
  * ledger or ref. `out` is an initialized JSON object this fills. */

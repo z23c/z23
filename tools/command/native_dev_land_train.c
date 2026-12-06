@@ -68,6 +68,7 @@
  * train_member_count. */
 
 #include "command/native_dev_land_internal.h"
+#include "dev_land_spec_runner.h"
 
 #include "base/safe_alloc.h"
 #include "base/hex.h"
@@ -135,16 +136,8 @@ bool dl_train_group_valid(const struct dl_row *r)
 
 size_t dl_train_width(void)
 {
-    const char *s = getenv("ZCL_LAND_TRAIN_WIDTH");
-    size_t width = 0;
-    if (!s || *s < '1' || *s > '9') return 1;
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9') return 1;
-        /* The previous iteration left width at most DL_TRAIN_MAX. */
-        width = width * 10 + (size_t)(*s - '0');
-        if (width > DL_TRAIN_MAX) return 1;
-    }
-    return width;
+    size_t width = dl_train_width_parse(getenv("ZCL_LAND_TRAIN_WIDTH"));
+    return width ? width : 1;
 }
 
 /* A row that may head a train or ride in one. */

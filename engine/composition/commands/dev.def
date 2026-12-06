@@ -2539,9 +2539,11 @@ ZCL_COMMAND_DEV_COMMAND(
     "Snapshots the queue, then predicts the next proof pair (local, base, "
     "tree, rows) conditional on the in-flight pair landing unchanged. "
     "The commits are unsigned; compare base and tree, not commit IDs. "
-    "Pass train_width (1 solo, 2..16), or export the lander's width; absent "
-    "width reports unknown. budget_ms limits the prediction. Optional tip "
-    "checks a full lowercase commit against the predicted pair. "
+    "Pass train_width (1 solo, 2..16), or use the environment or driver config. "
+    "budget_ms limits prediction. With bundle_out, remote_pins "
+    "supplies repository, destination, source_id, signer_pubkey, source_root, "
+    "source_cas_root, changed_set_root and impact_policy_root for an execute "
+    "plan during prove. Optional tip checks a full lowercase commit against the predicted pair. "
     "forecast_seq and forecast_base instead compare up to eight preceding "
     "rows separately with the selected queued tip. Continue a partial page "
     "using its forecast_cursor and forecast_snapshot. Each page names its "
@@ -2557,7 +2559,7 @@ ZCL_COMMAND_DEV_COMMAND(
     "bundle and offer exclusively and refuses existing paths.", 65536,
     "land,speculate,queue,prediction,bundle",
     "zcl.land_speculate_input.v1", "zcl.land.v1",
-    "seq,bundle_out,train_width,budget_ms,tip,forecast_seq,forecast_cursor,forecast_base,forecast_snapshot", "",
+    "seq,bundle_out,train_width,budget_ms,tip,forecast_seq,forecast_cursor,forecast_base,forecast_snapshot,remote_pins", "",
     "z23-dev dev land speculate --train_width=8",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
