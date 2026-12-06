@@ -434,10 +434,10 @@ int check_core_seal_root_mirror_selftest(void)
     char cwd[4096];
     if (!getcwd(cwd, sizeof cwd))
         return die("z23-lint: getcwd failed\n", "");
-    char tmpl[] = "/tmp/z23-lint-csr-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "csr"))
+        return 2;
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);
@@ -926,10 +926,10 @@ static int pf_st_clean(FILE *out, FILE *err, const char *clean, char *ob, size_t
 
 int check_peer_floor_single_source_selftest(void)
 {
-    char tmpl[] = "/tmp/z23-lint-pf-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "pf"))
+        return 2;
     char trip[256], clean[256], ob[512], eb[512];
     int n = snprintf(trip, sizeof trip, "%s/trip.c", root);
     if (ovf(n, sizeof trip))
@@ -1161,10 +1161,10 @@ int check_proof_server_pin_selftest(void)
     char cwd[4096];
     if (!getcwd(cwd, sizeof cwd))
         return die("z23-lint: getcwd failed\n", "");
-    char tmpl[] = "/tmp/z23-lint-psp-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "psp"))
+        return 2;
     FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
@@ -1425,10 +1425,10 @@ int check_stopwatch_skip_detector_selftest(void)
     char cwd[4096];
     if (!getcwd(cwd, sizeof cwd))
         return die("z23-lint: getcwd failed\n", "");
-    char tmpl[] = "/tmp/z23-lint-ssd-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "ssd"))
+        return 2;
     FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);

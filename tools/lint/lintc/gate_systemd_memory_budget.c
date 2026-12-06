@@ -461,11 +461,11 @@ static int smb_st_write(const char *path, const char *text)
 static int smb_st_one(const char *name, int want_fail, const char *a,
                       const char *drop)
 {
-    char tmp[] = "/tmp/zcl-smb-XXXXXX";
+    char tmp[4096];
     char unit[4096], dconf[4096];
     int rc, got;
-    if (!mkdtemp(tmp))
-        return die("z23-lint: mkdtemp failed\n", "");
+    if (lint_mkdtemp(tmp, sizeof tmp, "smb"))
+        return 2;
     if (ovf(snprintf(unit, sizeof unit, "%s/deploy/a.service", tmp),
             sizeof unit)
         || smb_st_write(unit, a)) {

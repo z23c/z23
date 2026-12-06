@@ -604,11 +604,11 @@ static int cp_st_pair(const char *path, const char *reg, const char *unreg_msg,
 
 int check_consensus_parity_selftest(void)
 {
-    char tmp[] = "/tmp/zcl-cp-XXXXXX";
+    char tmp[4096];
     char hf[4096], cf[4096], rg[4096];
     int bad = 0;
-    if (!mkdtemp(tmp))
-        return die("z23-lint: mkdtemp failed\n", "");
+    if (lint_mkdtemp(tmp, sizeof tmp, "cp"))
+        return 2;
     if (ovf(snprintf(hf, sizeof hf, "%s/subsidy_fixture.c", tmp), sizeof hf)
         || ovf(snprintf(cf, sizeof cf, "%s/clock_fixture.c", tmp), sizeof cf)
         || ovf(snprintf(rg, sizeof rg, "%s/FLAG_DAYS.txt", tmp), sizeof rg)

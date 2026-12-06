@@ -79,10 +79,10 @@ int check_tu_random_seed_selftest(void)
     char cwd[4096];
     if (!getcwd(cwd, sizeof cwd))
         return die("z23-lint: getcwd failed\n", "");
-    char tmpl[] = "/tmp/z23-lint-trs-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "trs"))
+        return 2;
     FILE *out = lintc_tmpfile();
     if (!out) {
         rmdir(root);
@@ -266,10 +266,10 @@ static int ptr_case_public_leaf_fatal(const char *defs, const char *base,
 
 int check_privileged_transition_receipt_selftest(void)
 {
-    char tmpl[] = "/tmp/z23-lint-ptr-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "ptr"))
+        return 2;
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out) fclose(out);

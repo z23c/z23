@@ -451,11 +451,11 @@ static int gh_quiet(void)
 
 int check_git_hooks_installed_selftest(void)
 {
-    char tmp[] = "/tmp/zcl-gh-XXXXXX";
+    char tmp[4096];
     char git[4096], cfg[4096];
     int rc, bad = 0;
-    if (!mkdtemp(tmp))
-        return die("z23-lint: mkdtemp failed\n", "");
+    if (lint_mkdtemp(tmp, sizeof tmp, "gh"))
+        return 2;
     if (setenv("ZCL_GIT_HOOK_ROOT", tmp, 1)
         || setenv("ZCL_GIT_HOOK_SOURCE_ROOT", ".", 1)) {
         rap_rm_rf(tmp);

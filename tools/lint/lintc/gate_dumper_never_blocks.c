@@ -539,8 +539,8 @@ static int dnb_st_rm(const char *dir, const char *name)
 static int dnb_st_prep(char *tmp, char *root, char *empty, char *basep,
                        size_t cap)
 {
-    if (!mkdtemp(tmp))
-        return die("z23-lint: mkdtemp failed\n", "");
+    if (lint_mkdtemp(tmp, cap, "dnb"))
+        return 2;
     if (ovf(snprintf(root, cap, "%s/scanroot", tmp), cap))
         return 2;
     if (ovf(snprintf(empty, cap, "%s/emptyroot", tmp), cap))
@@ -556,7 +556,7 @@ static int dnb_st_prep(char *tmp, char *root, char *empty, char *basep,
 }
 int check_dumper_never_blocks_selftest(void)
 {
-    char tmp[] = "/tmp/zcl-dnb-XXXXXX";
+    char tmp[4096];
     char root[4096], empty[4096], basep[4096];
     int bad = 0, rc;
     if (dnb_st_prep(tmp, root, empty, basep, sizeof root)) {

@@ -474,10 +474,10 @@ static int nws_fx_stat_errors(FILE *cap, const char *tmp, const char *repo, char
 
 static int nws_fixtures(void)
 {
-    char tmpl[] = "/tmp/z23-lint-nws-XXXXXX";
-    char *tmp = mkdtemp(tmpl);
-    if (!tmp)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *tmp = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "nws"))
+        return 2;
     FILE *cap = lintc_tmpfile();
     if (!cap) {
         (void)rap_rm_rf(tmp);

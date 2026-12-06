@@ -12309,6 +12309,19 @@ static bool dp_dim_compile(struct dp_worker *w,
     return true;
 }
 
+/* Where lint writes its timing artifacts. Rootless it is the ignored
+ * <generation>/.cache, never an untracked lint-timing/ in the generation
+ * root; otherwise the proof logs. False when it cannot be made. */
+static bool dp_lint_timing_root(const struct dp_worker *w, char root[PATH_MAX])
+{
+    char state[PATH_MAX];
+    if (!zcl_dev_rootless_confinement_armed() ||
+        !dp_landing_worktree(w->paths->root, state))
+        return snprintf(root, PATH_MAX, "%s", w->paths->logs) < PATH_MAX;
+    return snprintf(root, PATH_MAX, "%s/.cache", w->generation) < PATH_MAX &&
+           platform_private_directory_ensure(root);
+}
+
 /* The lint dimension's argv, budget and targets, and the two dimensions
  * that are not selected marked unused. */
 static bool dp_worker_lint_plan(struct dp_worker *w,
@@ -12319,10 +12332,11 @@ static bool dp_worker_lint_plan(struct dp_worker *w,
     w->lint_targets = zcl_dev_proof_doc_fastpath_lint_target(
         w->paths->doc_fastpath, w->plan.docs_only, w->plan.closure_universal,
         w->plan.consensus_risk, w->plan.sealed_core, test->selected);
-    char state[PATH_MAX];
-    const char *timing_root =
-        zcl_dev_rootless_confinement_armed() && dp_landing_worktree(w->paths->root, state)
-        ? w->generation : w->paths->logs;
+    char timing_root[PATH_MAX];
+    if (!dp_lint_timing_root(w, timing_root)) {
+        proof_why(why, why_len, "lint_argv_or_diagnostics_unavailable");
+        return false;
+    }
     if (!zcl_dev_proof_lint_argv_prepare(timing_root, w->make_jobs,
             w->lint_timing_env, sizeof(w->lint_timing_env), w->lint_argv,
             PROOF_LINT_ARGV_CAP, w->lint_targets)) {

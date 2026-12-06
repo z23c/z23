@@ -1383,10 +1383,10 @@ int check_blocker_remedy_selftest(void)
     char cwd[4096];
     if (!getcwd(cwd, sizeof cwd))
         return die("z23-lint: getcwd failed\n", "");
-    char tmpl[] = "/tmp/z23-lint-brf-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "brf"))
+        return 2;
     int step = 1;
     int bad = brf_st_clean_cases(root, &step, cwd)
         | brf_st_violation_cases(root, &step, cwd)

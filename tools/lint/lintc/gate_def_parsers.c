@@ -362,10 +362,10 @@ static int hush_run(int (*fn)(int, char **))
 
 static int empty_run_is_2(const char *env, int (*fn)(int, char **))
 {
-    char tmpl[] = "/tmp/z23-lint-def-XXXXXX";
-    char *tmp = mkdtemp(tmpl), empty[256];
+    char tmpl[4096];
+    char *tmp = tmpl, empty[256];
     int bad = 0;
-    if (!tmp) return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "def")) return 2;
     if (ovf(snprintf(empty, sizeof empty, "%s/empty.def", tmp), sizeof empty)
         || csr_write(empty, "") || setenv(env, empty, 1) != 0
         || hush_run(fn) != 2)

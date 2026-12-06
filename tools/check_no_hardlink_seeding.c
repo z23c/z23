@@ -207,6 +207,15 @@ struct selftest_fixtures {
     char linked[ZCL_DEPENDENCY_LINK_PATH_MAX];
 };
 
+/* Name a scratch template under $TMPDIR (else /tmp): tag then XXXXXX. */
+static bool selftest_base_template(char *buf, size_t cap, const char *tag)
+{
+    const char *dir = getenv("TMPDIR");
+    int n = snprintf(buf, cap, "%s/z23-hardlink-%s.XXXXXX",
+                     dir && dir[0] ? dir : "/tmp", tag);
+    return n > 0 && (size_t)n < cap;
+}
+
 /* Create the temporary root directory the selftest fixtures live in. */
 static bool selftest_make_base(char base[ZCL_DEPENDENCY_LINK_PATH_MAX])
 {
@@ -373,9 +382,9 @@ static void selftest_remove_scan_roots(const struct selftest_fixtures *fx)
 
 static int selftest(void)
 {
-    char base[ZCL_DEPENDENCY_LINK_PATH_MAX] =
-        "/tmp/z23-hardlink-seeding.XXXXXX";
-    if (!selftest_make_base(base))
+    char base[ZCL_DEPENDENCY_LINK_PATH_MAX];
+    if (!selftest_base_template(base, sizeof base, "seeding") ||
+        !selftest_make_base(base))
         return 1;
     struct selftest_fixtures fx = {0};
     bool ok = selftest_join_fixture_paths(&fx, base)
@@ -545,8 +554,8 @@ static bool selftest_repair_leaves_git_objects(const char *base)
 
 static int selftest_repair(void)
 {
-    char base[] = "/tmp/z23-hardlink-repair.XXXXXX";
-    if (!mkdtemp(base))
+    char base[ZCL_DEPENDENCY_LINK_PATH_MAX];
+    if (!selftest_base_template(base, sizeof base, "repair") || !mkdtemp(base))
         return 1;
     bool ok = selftest_repair_success(base) &&
         selftest_repair_refusal(base) &&
@@ -595,8 +604,8 @@ static bool selftest_walk_error(const char *base)
 
 static int selftest_walk_error_suite(void)
 {
-    char base[] = "/tmp/z23-hardlink-walk-error.XXXXXX";
-    if (!mkdtemp(base))
+    char base[ZCL_DEPENDENCY_LINK_PATH_MAX];
+    if (!selftest_base_template(base, sizeof base, "walk-error") || !mkdtemp(base))
         return 1;
     bool ok = selftest_walk_error(base);
     (void)rmdir(base);

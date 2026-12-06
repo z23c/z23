@@ -1081,10 +1081,10 @@ static int vcs_st_git_cases(const char *root, const char **failmsg)
 
 static int vcs_fixture_selftest(const char **failmsg)
 {
-    char tmpl[] = "/tmp/z23-lint-vcssha1-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "vcssha1"))
+        return 2;
     int bad = vcs_fx_build(root) || vcs_fx_authority_files(root);
     if (!bad && vcs_st_case(root, NULL, NULL, 0)) {
         bad = 1;

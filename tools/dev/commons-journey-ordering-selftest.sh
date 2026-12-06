@@ -411,7 +411,7 @@ ASSERT_FN="$(awk '/^dht_assert_port\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$LIFE
 grep -qF 'holder unknown' <<<"$ASSERT_FN" ||
     fail "a failed remote port probe no longer reports holder uncertainty"
 
-ORPH="$(mktemp -d /tmp/z23-orphan-selftest-XXXXXXXX)"
+ORPH="$(mktemp -d "${TMPDIR:-/tmp}/z23-orphan-selftest-XXXXXXXX")"
 mkdir -p "$ORPH/bin" "$ORPH/dd" "$ORPH/work"
 cp "$REPO_ROOT_SELFTEST/build/bin/process-group-exec" "$ORPH/bin/"
 cp "$REPO_ROOT_SELFTEST/build/bin/arena_product_journey_c23" "$ORPH/bin/"

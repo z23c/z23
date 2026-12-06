@@ -234,10 +234,10 @@ static int cbf_st_plant_fx(const char *defp, const char *fx, const char *sym,
 
 int check_no_new_coin_backfill_caller_selftest(void)
 {
-    char tmpl[] = "/tmp/z23-lint-cbf-XXXXXX";
-    char *root = mkdtemp(tmpl);
-    if (!root)
-        return die("z23-lint: mkdir failed: %s\n", "/tmp");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "cbf"))
+        return 2;
     FILE *cap = lintc_tmpfile();
     if (!cap) {
         (void)rap_rm_rf(root);
