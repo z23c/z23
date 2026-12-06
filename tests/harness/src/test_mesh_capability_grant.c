@@ -112,6 +112,42 @@ static int exact_and_geometry(struct node_db *ndb,
     return failures;
 }
 
+static int malformed_records(struct node_db *ndb,
+                             const struct db_mesh_pairing *pairing)
+{
+    int failures = 0;
+    TEST_CASE("mesh grant rejects invalid windows, row coercion and failed inserts") {
+        struct db_mesh_capability_grant grant, trial;
+        struct ar_errors errors;
+        ASSERT(capability_grant(pairing, 0x81, &grant));
+        trial = grant;
+        memset(trial.pairing_id, 'a', sizeof(trial.pairing_id));
+        ASSERT(!mesh_capability_grant_id_derive(&trial, trial.grant_id));
+        ASSERT(!db_mesh_capability_grant_insert(ndb, &trial));
+        trial = grant;
+        trial.issued_at = INT64_MIN;
+        ASSERT(mesh_capability_grant_id_derive(&trial, trial.grant_id));
+        ASSERT(!db_mesh_capability_grant_validate(&trial, &errors));
+        trial = grant;
+        trial.revoked_at = trial.issued_at;
+        trial.revocation_generation = (uint64_t)INT64_MAX + 1;
+        ASSERT(!db_mesh_capability_grant_validate(&trial, &errors));
+
+        ASSERT(db_mesh_capability_grant_insert(ndb, &grant));
+        ASSERT(node_db_exec(ndb, "CREATE TEMP TRIGGER reject_grant BEFORE INSERT "
+            "ON mesh_capability_grants BEGIN SELECT RAISE(ABORT, 'test refusal'); END"));
+        ASSERT(!db_mesh_capability_grant_insert(ndb, &grant));
+        ASSERT(node_db_exec(ndb, "DROP TRIGGER reject_grant"));
+        ASSERT(node_db_exec(ndb, "UPDATE mesh_capability_grants SET "
+            "wall_limit_seconds=60.5 WHERE wall_limit_seconds=60"));
+        ASSERT(!db_mesh_capability_grant_find(ndb, grant.grant_id, &trial));
+        ASSERT(node_db_exec(ndb, "UPDATE mesh_capability_grants SET "
+            "wall_limit_seconds=60 WHERE wall_limit_seconds=60.5"));
+        ASSERT(db_mesh_capability_grant_find(ndb, grant.grant_id, &trial));
+    } TEST_END
+    return failures;
+}
+
 static int claim_complete_restart(struct node_db *ndb, const char *path,
                                   const struct db_mesh_pairing *pairing)
 {
@@ -212,6 +248,7 @@ int test_mesh_capability_grant(void)
         goto done;
     }
     failures += exact_and_geometry(&ndb, &pairing);
+    failures += malformed_records(&ndb, &pairing);
     failures += claim_complete_restart(&ndb, path, &pairing);
     failures += revocation_races(&ndb, &pairing);
 done:

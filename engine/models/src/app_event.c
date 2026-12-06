@@ -14,7 +14,11 @@
 #include <sqlite3.h>
 #include <string.h>
 
-DEFINE_MODEL_CALLBACKS(app_event)
+struct ar_callbacks *db_app_event_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 /* Three projections, each matching one row reader below. Naming the column
  * order once is the point: a reader and its SELECT can no longer drift. */
@@ -127,36 +131,61 @@ bool db_app_event_validate(const struct db_app_event *record,
     return !ar_errors_any(errors);
 }
 
+static bool column_blob_width(sqlite3_stmt *s, int column, size_t len)
+{
+    return sqlite3_column_type(s, column) == SQLITE_BLOB &&
+        AR_COL_BYTES(s, column) == (int)len &&
+        (len == 0 || sqlite3_column_blob(s, column));
+}
+
 static bool column_blob_equals(sqlite3_stmt *s, int column,
                                const void *bytes, size_t len)
 {
-    const void *stored = sqlite3_column_blob(s, column);
-    int stored_len = sqlite3_column_bytes(s, column);
-    return stored_len == (int)len &&
-        (len == 0 || (stored && memcmp(stored, bytes, len) == 0));
+    return column_blob_width(s, column, len) &&
+        (len == 0 || memcmp(sqlite3_column_blob(s, column), bytes, len) == 0);
 }
 
-static bool column_text_equals(sqlite3_stmt *s, int column, const char *text)
+static const char *column_text_token(sqlite3_stmt *s, int column, size_t max)
 {
-    const char *stored = (const char *)sqlite3_column_text(s, column);
-    return stored && text && strcmp(stored, text) == 0;
+    if (sqlite3_column_type(s, column) != SQLITE_TEXT)
+        return NULL;
+    const char *text = AR_COL_TEXT(s, column);
+    int len = AR_COL_BYTES(s, column);
+    if (!text || len <= 0 || (size_t)len > max ||
+        memchr(text, 0, (size_t)len) || !bounded_token(text, max))
+        return NULL;
+    return text;
+}
+
+static bool column_integer_range(sqlite3_stmt *s, int column, int64_t max)
+{
+    return sqlite3_column_type(s, column) == SQLITE_INTEGER &&
+        AR_COL_INT(s, column) > 0 && AR_COL_INT(s, column) <= max;
+}
+
+static bool column_integer_equals(sqlite3_stmt *s, int column, int64_t value)
+{
+    return sqlite3_column_type(s, column) == SQLITE_INTEGER &&
+        AR_COL_INT(s, column) == value;
 }
 
 static bool app_event_row_matches_event(
     sqlite3_stmt *s, const struct zcl_app_signed_event_v1 *event)
 {
-    return column_text_equals(s, 0, event->app_id) &&
-        column_text_equals(s, 1, event->topic) &&
-        AR_COL_INT(s, 2) == (int64_t)event->kind &&
+    const char *app_id = column_text_token(s, 0, ZCL_APP_ID_MAX);
+    const char *topic = column_text_token(s, 1, ZCL_APP_TOPIC_MAX);
+    return app_id && topic && strcmp(app_id, event->app_id) == 0 &&
+        strcmp(topic, event->topic) == 0 &&
+        column_integer_equals(s, 2, event->kind) &&
         column_blob_equals(s, 3, event->chain_id, 32) &&
         column_blob_equals(s, 4, event->author_key_id, 20) &&
         column_blob_equals(s, 5, event->author_pubkey, 33) &&
-        AR_COL_INT(s, 6) == (int64_t)event->sequence &&
+        column_integer_equals(s, 6, (int64_t)event->sequence) &&
         column_blob_equals(s, 7, event->previous_event_id, 32) &&
-        AR_COL_INT(s, 8) == (int64_t)event->created_at &&
+        column_integer_equals(s, 8, (int64_t)event->created_at) &&
         column_blob_equals(s, 9, event->payload.data, event->payload.len) &&
         column_blob_equals(s, 10, event->signature, event->signature_len) &&
-        AR_COL_INT(s, 11) == (int64_t)event->signature_len;
+        column_integer_equals(s, 11, event->signature_len);
 }
 
 enum app_event_existing_state {
@@ -243,8 +272,10 @@ bool db_app_event_save(struct node_db *ndb,
                  qb_error(&q));
     int rc = sqlite3_step(s); // raw-sql-ok:ar-lifecycle-conflict-returning
     bool inserted = rc == SQLITE_ROW;
+    if (inserted)
+        rc = sqlite3_step(s); // raw-sql-ok:ar-lifecycle-conflict-returning
     AR_FINALIZE(s);
-    if (!inserted && rc != SQLITE_DONE)
+    if (rc != SQLITE_DONE)
         LOG_FAIL("app_event", "atomic event insert failed rc=%d: %s",
                  rc, sqlite3_errmsg(ndb->db));
     if (!inserted) {
@@ -261,13 +292,23 @@ bool db_app_event_save(struct node_db *ndb,
 
 static bool app_event_column_widths_valid(sqlite3_stmt *s)
 {
-    return AR_COL_BYTES(s, 1) == 32 && AR_COL_BYTES(s, 5) == 32 &&
-        AR_COL_BYTES(s, 6) == 20 && AR_COL_BYTES(s, 7) == 33 &&
-        AR_COL_BYTES(s, 9) == 32;
+    return column_blob_width(s, 1, 32) && column_blob_width(s, 5, 32) &&
+        column_blob_width(s, 6, 20) && column_blob_width(s, 7, 33) &&
+        column_blob_width(s, 9, 32);
+}
+
+static bool app_event_integer_columns_valid(sqlite3_stmt *s)
+{
+    return column_integer_range(s, 0, INT64_MAX) &&
+        column_integer_range(s, 4, UINT32_MAX) &&
+        column_integer_range(s, 8, INT64_MAX) &&
+        column_integer_range(s, 10, INT64_MAX) &&
+        column_integer_range(s, 13, ZCL_APP_EVENT_SIGNATURE_MAX) &&
+        column_integer_range(s, 14, INT64_MAX);
 }
 
 static bool app_event_lengths_fit_buffers(
-    int payload_len, int signature_len, int signature_len_column,
+    int payload_len, int signature_len, int64_t signature_len_column,
     const uint8_t *payload, size_t payload_capacity,
     const void *payload_blob)
 {
@@ -283,13 +324,17 @@ static bool app_event_lengths_fit_buffers(
 static bool app_event_read(sqlite3_stmt *s, struct db_app_event *out,
                            uint8_t *payload, size_t payload_capacity)
 {
-    if (!s || !out)
+    if (!s || !out || sqlite3_column_type(s, 11) != SQLITE_BLOB ||
+        sqlite3_column_type(s, 12) != SQLITE_BLOB ||
+        !app_event_integer_columns_valid(s))
         return false;
+    const char *app_id = column_text_token(s, 2, ZCL_APP_ID_MAX);
+    const char *topic = column_text_token(s, 3, ZCL_APP_TOPIC_MAX);
     int payload_len = AR_COL_BYTES(s, 11);
     int signature_len = AR_COL_BYTES(s, 12);
-    int signature_len_column = (int)AR_COL_INT(s, 13);
+    int64_t signature_len_column = AR_COL_INT(s, 13);
     const void *payload_blob = sqlite3_column_blob(s, 11);
-    bool row_ok = app_event_column_widths_valid(s) &&
+    bool row_ok = app_id && topic && app_event_column_widths_valid(s) &&
         app_event_lengths_fit_buffers(payload_len, signature_len,
                                       signature_len_column, payload,
                                       payload_capacity, payload_blob);
@@ -368,9 +413,20 @@ int db_app_event_count(struct node_db *ndb, const char *app_id,
     QB_QUERY_COUNT(ndb, &q, s);
 }
 
-static void app_event_ref_read(sqlite3_stmt *s,
+static bool app_event_ref_read(sqlite3_stmt *s,
                                struct db_app_event_ref *out)
 {
+    if (!column_integer_range(s, 0, INT64_MAX) ||
+        !column_blob_width(s, 1, 32) ||
+        !column_text_token(s, 2, ZCL_APP_ID_MAX) ||
+        !column_text_token(s, 3, ZCL_APP_TOPIC_MAX) ||
+        !column_integer_range(s, 4, UINT32_MAX) ||
+        !column_blob_width(s, 5, 20) ||
+        !column_integer_range(s, 6, INT64_MAX) ||
+        !column_blob_width(s, 7, 32) ||
+        !column_integer_range(s, 8, INT64_MAX) ||
+        !column_integer_range(s, 9, INT64_MAX))
+        return false;
     memset(out, 0, sizeof(*out));
     out->receive_cursor = AR_COL_INT(s, 0);
     AR_READ_BLOB(s, 1, out->event_id, 32);
@@ -382,6 +438,24 @@ static void app_event_ref_read(sqlite3_stmt *s,
     AR_READ_BLOB(s, 7, out->previous_event_id, 32);
     out->created_at = AR_COL_INT(s, 8);
     out->received_at = AR_COL_INT(s, 9);
+    return true;
+}
+
+static int app_event_ref_list(struct node_db *ndb, struct qb *q,
+                              struct db_app_event_ref *out, size_t max)
+{
+    sqlite3_stmt *s = NULL;
+    if (!QB_PREPARE(ndb, q, s))
+        return 0;
+    int count = 0;
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) { // raw-sql-ok:checked-read-status
+        if ((size_t)count >= max || !app_event_ref_read(s, &out[count]))
+            break;
+        ++count;
+    }
+    AR_FINALIZE(s);
+    return rc == SQLITE_DONE ? count : 0;
 }
 
 int db_app_event_topic_after(struct node_db *ndb,
@@ -389,7 +463,8 @@ int db_app_event_topic_after(struct node_db *ndb,
                              int64_t after_cursor,
                              struct db_app_event_ref *out, size_t max)
 {
-    if (!ndb || !ndb->open || !out || max == 0 || after_cursor < 0 ||
+    if (!ndb || !ndb->open || !out || max == 0 || max > INT_MAX ||
+        after_cursor < 0 ||
         !bounded_token(app_id, ZCL_APP_ID_MAX) ||
         !bounded_token(topic, ZCL_APP_TOPIC_MAX))
         return 0;
@@ -402,7 +477,7 @@ int db_app_event_topic_after(struct node_db *ndb,
     qb_where_int(&q, QB_C_app_events_receive_cursor, QB_GT, after_cursor);
     qb_order_by(&q, QB_C_app_events_receive_cursor, QB_ASC);
     qb_limit(&q, (int64_t)max);
-    QB_QUERY_LIST(ndb, &q, s, out, max, app_event_ref_read(s, &out[count]));
+    return app_event_ref_list(ndb, &q, out, max);
 }
 
 bool db_app_event_topic_frontier(struct node_db *ndb,
@@ -431,14 +506,15 @@ bool db_app_event_topic_frontier(struct node_db *ndb,
         AR_FINALIZE(s);
         return false; // raw-return-ok:absent-frontier-is-not-an-error
     }
-    bool ok = AR_COL_BYTES(s, 1) == 32;
+    bool ok = column_integer_range(s, 0, INT64_MAX) &&
+        column_blob_width(s, 1, 32);
     if (ok) {
         *out_cursor = AR_COL_INT(s, 0);
         AR_READ_BLOB(s, 1, out_event_id, 32);
     }
     AR_FINALIZE(s);
     if (!ok)
-        LOG_FAIL("app_event", "stored frontier event id is not 32 bytes");
+        LOG_FAIL("app_event", "stored frontier cursor or event id is invalid");
     return true;
 }
 
@@ -468,9 +544,11 @@ bool db_app_event_topic_cursor_of(struct node_db *ndb,
         AR_FINALIZE(s);
         return false; // raw-return-ok:absent-row-is-not-an-error
     }
-    *out_cursor = AR_COL_INT(s, 0);
+    bool valid = column_integer_range(s, 0, INT64_MAX);
+    if (valid)
+        *out_cursor = AR_COL_INT(s, 0);
     AR_FINALIZE(s);
-    return true;
+    return valid;
 }
 
 bool db_app_event_previous(struct node_db *ndb,
@@ -503,6 +581,7 @@ int db_app_event_successors(struct node_db *ndb,
                             struct db_app_event_ref *out, size_t max)
 {
     if (!ndb || !ndb->open || !record || !scope || !out || max == 0 ||
+        max > INT_MAX ||
         record->event.sequence >= (uint64_t)INT64_MAX ||
         !app_event_signature_valid(&record->event, scope))
         return 0;
@@ -522,5 +601,5 @@ int db_app_event_successors(struct node_db *ndb,
                  (int64_t)(record->event.sequence + 1));
     qb_order_by(&q, QB_C_app_events_event_id, QB_ASC);
     qb_limit(&q, (int64_t)max);
-    QB_QUERY_LIST(ndb, &q, s, out, max, app_event_ref_read(s, &out[count]));
+    return app_event_ref_list(ndb, &q, out, max);
 }

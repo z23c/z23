@@ -3,7 +3,10 @@
 #include "test/test_core.h"
 #include "crypto/ed25519.h"
 #include "models/app_host_intent.h"
+#include "models/app_event.h"
+#include "models/auth_challenge.h"
 #include "models/database.h"
+#include "models/mesh_capability_grant.h"
 #include "json/json.h"
 #include "vcs/app_offer.h"
 #include <limits.h>
@@ -41,9 +44,33 @@ static bool hi_wire(const struct app_host_binding *b, const uint8_t seed[32],
     memcpy(id, p.id, 32); return true;
 }
 
-int model_app_host_intent_tests(void)
+static int host_callback_registries(void)
 {
     int failures = 0;
+    TEST("hosting, challenge, grant and event callbacks have stable isolated storage") {
+        struct ar_callbacks *host = db_app_host_intent_callbacks();
+        struct ar_callbacks *challenge = db_auth_challenge_callbacks();
+        struct ar_callbacks *grant = db_mesh_capability_grant_callbacks();
+        struct ar_callbacks *event = db_app_event_callbacks();
+        ASSERT(host != challenge && host != grant && host != event);
+        ASSERT(challenge != grant && challenge != event && grant != event);
+        int marker = 0;
+        void *old_ctx = host->ctx;
+        ar_callbacks_set_ctx(host, &marker);
+        bool retained = db_app_host_intent_callbacks() == host && host->ctx == &marker;
+        ar_callbacks_set_ctx(host, old_ctx);
+        ASSERT(retained);
+        ASSERT(db_auth_challenge_callbacks() == challenge);
+        ASSERT(db_mesh_capability_grant_callbacks() == grant);
+        ASSERT(db_app_event_callbacks() == event);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+int model_app_host_intent_tests(void)
+{
+    int failures = host_callback_registries();
     TEST("app hosting consent, exact reservations and recovery survive reopen") {
         char dir[512], path[640]; struct node_db db = {0};
         uint8_t seed[32] = {1}, sk[32], host[32], id1[32], id2[32], badid[32] = {1};

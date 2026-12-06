@@ -977,6 +977,62 @@ static int test_app_sync_payload_framing(void)
     return failures;
 }
 
+static int refuse_event_commit(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static int test_app_event_storage_edges(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    struct sync_test_signer signer = {0};
+    TEST("app events refuse failed commits and lossy row conversions") {
+        struct zcl_app_event_scope_v1 scope = sync_test_scope("social.events.v1");
+        struct zcl_app_signed_event_v1 event;
+        struct db_app_event held;
+        struct db_app_event_ref ref;
+        int64_t cursor = 0;
+        uint8_t id[32];
+        uint8_t payload[] = {42};
+        ASSERT(node_db_open(&db, ":memory:"));
+        ASSERT(sync_test_signer_open(&signer, &scope, 8));
+        ASSERT(sync_test_sign(&signer, 1, NULL, payload, sizeof(payload), &event));
+        sqlite3_commit_hook(db.db, refuse_event_commit, NULL);
+        bool saved = sync_test_store(&db, &scope, &event);
+        sqlite3_commit_hook(db.db, NULL, NULL);
+        ASSERT(!saved);
+        ASSERT_EQ(db_app_event_count(&db, event.app_id, event.topic), 0);
+        ASSERT(sync_test_store(&db, &scope, &event));
+        ASSERT(sync_test_store(&db, &scope, &event));
+        ASSERT(db_app_event_find(&db, event.event_id, &scope, &held, payload, sizeof(payload)));
+        ASSERT_EQ(db_app_event_topic_after(&db, event.app_id, event.topic, 0, &ref, SIZE_MAX), 0);
+
+        ASSERT(node_db_exec(&db, "PRAGMA ignore_check_constraints=ON"));
+        ASSERT(node_db_exec(&db, "UPDATE app_events SET signature_len=signature_len+4294967296"));
+        ASSERT(!db_app_event_find(&db, event.event_id, &scope, &held, payload, sizeof(payload)));
+        ASSERT(node_db_exec(&db, "UPDATE app_events SET signature_len=signature_len-4294967296, kind=kind+4294967296"));
+        ASSERT(!db_app_event_find(&db, event.event_id, &scope, &held, payload, sizeof(payload)));
+        ASSERT_EQ(db_app_event_topic_after(&db, event.app_id, event.topic, 0, &ref, 1), 0);
+
+        ASSERT(node_db_exec(&db, "UPDATE app_events SET kind=kind-4294967296, payload=CAST(payload AS TEXT)"));
+        ASSERT(!sync_test_store(&db, &scope, &event));
+        ASSERT(!db_app_event_find(&db, event.event_id, &scope, &held, payload, sizeof(payload)));
+        ASSERT(node_db_exec(&db, "UPDATE app_events SET payload=CAST(payload AS BLOB), app_id=app_id||char(0)||'tail'"));
+        ASSERT(!sync_test_store(&db, &scope, &event));
+        ASSERT(!db_app_event_find(&db, event.event_id, &scope, &held, payload, sizeof(payload)));
+        ASSERT(node_db_exec(&db, "UPDATE app_events SET app_id='social', receive_cursor=-1"));
+        ASSERT(!db_app_event_topic_frontier(&db, event.app_id, event.topic, &cursor, id));
+        ASSERT(!db_app_event_topic_cursor_of(&db, event.app_id, event.topic, event.event_id, &cursor));
+        PASS();
+    } _test_next:;
+    sync_test_signer_close(&signer);
+    if (db.open)
+        node_db_close(&db);
+    return failures;
+}
+
 int test_app_event_sync(void)
 {
     int failures = 0;
@@ -993,5 +1049,6 @@ int test_app_event_sync(void)
     failures += test_app_sync_bad_framing();
     failures += test_app_sync_reader_recovery();
     failures += test_app_sync_payload_framing();
+    failures += test_app_event_storage_edges();
     return failures;
 }

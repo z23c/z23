@@ -165,6 +165,51 @@ static int test_nonce_single_use_and_expiry(void)
     return failures;
 }
 
+static int refuse_nonce_commit(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static int test_nonce_model_rejects_malformed_records(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST("nonce model refuses unterminated fields, corrupt rows and reuse") {
+        struct ar_errors errors;
+        struct db_auth_challenge row = {
+            .nonce_hex = "ab", .address = "address", .issued_at = 1, .expires_at = 3,
+        };
+        struct db_auth_challenge trial = row;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(!db_auth_challenge_validate(NULL, &errors));
+        memset(trial.nonce_hex, 'a', sizeof(trial.nonce_hex));
+        ASSERT(!db_auth_challenge_save(&ndb, &trial));
+        trial = row;
+        memset(trial.address, 'a', sizeof(trial.address));
+        ASSERT(!db_auth_challenge_save(&ndb, &trial));
+        ASSERT(db_auth_challenge_save(&ndb, &row));
+        sqlite3_commit_hook(ndb.db, refuse_nonce_commit, NULL);
+        bool consumed = db_auth_challenge_consume(&ndb, "ab", "address", 2);
+        sqlite3_commit_hook(ndb.db, NULL, NULL);
+        ASSERT(!consumed);
+        ASSERT(db_auth_challenge_consume(&ndb, "ab", "address", 2));
+        ASSERT(!db_auth_challenge_save(&ndb, &row));
+        ASSERT(!db_auth_challenge_consume(&ndb, "ab", "address", 2));
+        ASSERT(node_db_exec(&ndb,
+            "UPDATE auth_challenges SET address=CAST(X'616464726573730078' AS TEXT)"));
+        ASSERT(!db_auth_challenge_find(&ndb, "ab", &trial));
+        ASSERT(node_db_exec(&ndb,
+            "UPDATE auth_challenges SET address='address', expires_at=3.5, consumed=0"));
+        ASSERT(!db_auth_challenge_find(&ndb, "ab", &trial));
+        ASSERT(!db_auth_challenge_consume(&ndb, "ab", "address", 2));
+        PASS();
+    } _test_next:;
+    if (ndb.open)
+        node_db_close(&ndb);
+    return failures;
+}
+
 int test_auth_login(void)
 {
     int failures = 0;
@@ -172,6 +217,7 @@ int test_auth_login(void)
     failures += test_roundtrip_and_single_use();
     failures += test_wrong_server_and_tamper();
     failures += test_nonce_single_use_and_expiry();
+    failures += test_nonce_model_rejects_malformed_records();
     printf("=== auth_login: %d failures ===\n", failures);
     return failures;
 }

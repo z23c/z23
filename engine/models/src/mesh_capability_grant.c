@@ -7,17 +7,23 @@
 #include "base/hex.h"
 #include "base/serialize_le.h"
 #include "crypto/sha3.h"
+#include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 
 #include <limits.h>
 #include <string.h>
 
-DEFINE_MODEL_CALLBACKS(mesh_capability_grant)
+struct ar_callbacks *db_mesh_capability_grant_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 static bool capability_hex_id(const char *value)
 {
     uint8_t decoded[32];
-    return value && strlen(value) == MESH_CAPABILITY_GRANT_ID_HEX &&
+    const char *end = value ? memchr(value, 0, MESH_CAPABILITY_GRANT_ID_HEX + 1) : NULL;
+    return end && end - value == MESH_CAPABILITY_GRANT_ID_HEX &&
            zcl_hex_decode_lower(value, decoded, sizeof(decoded));
 }
 
@@ -99,7 +105,7 @@ static bool capability_storage_bounded(
 static bool capability_validity_window_bounded(
     const struct db_mesh_capability_grant *grant)
 {
-    return grant->not_before >= grant->issued_at &&
+    return grant->issued_at > 0 && grant->not_before >= grant->issued_at &&
         grant->expires_at > grant->not_before &&
         grant->expires_at - grant->issued_at <=
             MESH_CAPABILITY_GRANT_MAX_LIFETIME_SECONDS;
@@ -124,7 +130,8 @@ static bool capability_revocation_consistent(
     return (grant->revoked_at == 0 &&
             grant->revocation_generation == 0) ||
         (grant->revoked_at >= grant->issued_at &&
-         grant->revocation_generation > 0);
+         grant->revocation_generation > 0 &&
+         grant->revocation_generation <= INT64_MAX);
 }
 
 bool db_mesh_capability_grant_validate(
@@ -194,9 +201,42 @@ bool db_mesh_capability_grant_validate(
     "wall_limit_seconds,nonce,deny_mask,issued_at,not_before,expires_at," \
     "transfer_id,claimed_at,consumed_at,revoked_at,revocation_generation"
 
-static void capability_read(struct db_mesh_capability_grant *out,
+static bool capability_row_types_valid(sqlite3_stmt *st)
+{
+    static const int ints[] = {4, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17,
+                              18, 20, 21, 22, 23};
+    static const int blobs[] = {2, 3, 5, 6, 14};
+    for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); ++i)
+        if (sqlite3_column_type(st, ints[i]) != SQLITE_INTEGER ||
+            AR_COL_INT(st, ints[i]) < 0)
+            return false;
+    for (size_t i = 0; i < sizeof(blobs) / sizeof(blobs[0]); ++i)
+        if (sqlite3_column_type(st, blobs[i]) != SQLITE_BLOB ||
+            AR_COL_BYTES(st, blobs[i]) != 32)
+            return false;
+    for (int col = 0; col < 2; ++col) {
+        if (sqlite3_column_type(st, col) != SQLITE_TEXT)
+            return false;
+        const char *id = AR_COL_TEXT(st, col);
+        if (AR_COL_BYTES(st, col) != MESH_CAPABILITY_GRANT_ID_HEX ||
+            !capability_hex_id(id))
+            return false;
+    }
+    return true;
+}
+
+static bool capability_read(struct db_mesh_capability_grant *out,
                             sqlite3_stmt *st)
 {
+    if (!capability_row_types_valid(st) ||
+        AR_COL_INT(st, 4) != MESH_CAPABILITY_PRIVATE_OBJECT_RECEIVE ||
+        AR_COL_INT(st, 11) > UINT32_MAX || AR_COL_INT(st, 12) > UINT32_MAX ||
+        AR_COL_INT(st, 13) > UINT32_MAX ||
+        sqlite3_column_type(st, 19) != SQLITE_BLOB)
+        return false;
+    int transfer_len = AR_COL_BYTES(st, 19);
+    if (transfer_len != (AR_COL_INT(st, 20) == 0 ? 0 : 32))
+        return false;
     memset(out, 0, sizeof(*out));
     AR_READ_STR(st, 0, out->grant_id, sizeof(out->grant_id));
     AR_READ_STR(st, 1, out->pairing_id, sizeof(out->pairing_id));
@@ -217,13 +257,14 @@ static void capability_read(struct db_mesh_capability_grant *out,
     out->issued_at = AR_COL_INT(st, 16);
     out->not_before = AR_COL_INT(st, 17);
     out->expires_at = AR_COL_INT(st, 18);
-    int transfer_len = AR_COL_BYTES(st, 19);
     if (transfer_len == 32)
         AR_READ_BLOB(st, 19, out->transfer_id, 32);
     out->claimed_at = AR_COL_INT(st, 20);
     out->consumed_at = AR_COL_INT(st, 21);
     out->revoked_at = AR_COL_INT(st, 22);
     out->revocation_generation = (uint64_t)AR_COL_INT(st, 23);
+    struct ar_errors errors;
+    return db_mesh_capability_grant_validate(out, &errors);
 }
 
 bool db_mesh_capability_grant_find(
@@ -233,10 +274,17 @@ bool db_mesh_capability_grant_find(
     sqlite3_stmt *st = NULL;
     if (!ndb || !ndb->open || !capability_hex_id(grant_id) || !out)
         return false;
-    AR_QUERY_ONE_BOOL(ndb, st,
+    AR_PREPARE_BOOL(ndb, st,
         "SELECT " MESH_CAPABILITY_COLS
-        " FROM mesh_capability_grants WHERE grant_id=?",
-        AR_BIND_TEXT(st, 1, grant_id), capability_read(out, st));
+        " FROM mesh_capability_grants WHERE grant_id=?");
+    struct db_mesh_capability_grant row;
+    bool found = AR_BIND_TEXT(st, 1, grant_id) == SQLITE_OK &&
+        ar_step_checked(st, "find mesh capability grant", NULL) == ZCL_STEP_ROW &&
+        capability_read(&row, st);
+    AR_FINALIZE(st);
+    if (found)
+        *out = row;
+    return found;
 }
 
 static bool capability_immutable_identity_equal(
@@ -297,11 +345,64 @@ static bool capability_grant_within_pairing(
            grant->expires_at <= pairing->expires_at;
 }
 
+static bool capability_bind_identity(sqlite3_stmt *st,
+                                     const struct db_mesh_capability_grant *grant)
+{
+    return AR_BIND_TEXT(st, 1, grant->grant_id) == SQLITE_OK &&
+        AR_BIND_TEXT(st, 2, grant->pairing_id) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 3, grant->target_master_pubkey, 32) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 4, grant->target_noise_static, 32) == SQLITE_OK &&
+        AR_BIND_INT(st, 5, grant->operation) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 6, grant->plaintext_root, 32) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 7, grant->ciphertext_root, 32) == SQLITE_OK;
+}
+
+static bool capability_bind_limits(sqlite3_stmt *st,
+                                   const struct db_mesh_capability_grant *grant)
+{
+    return AR_BIND_INT(st, 8, grant->object_size_bytes) == SQLITE_OK &&
+        AR_BIND_INT(st, 9, grant->ciphertext_size_bytes) == SQLITE_OK &&
+        AR_BIND_INT(st, 10, grant->storage_limit_bytes) == SQLITE_OK &&
+        AR_BIND_INT(st, 11, grant->transfer_limit_bytes) == SQLITE_OK &&
+        AR_BIND_INT(st, 12, grant->max_chunk_bytes) == SQLITE_OK &&
+        AR_BIND_INT(st, 13, grant->chunk_count) == SQLITE_OK &&
+        AR_BIND_INT(st, 14, grant->wall_limit_seconds) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 15, grant->nonce, 32) == SQLITE_OK &&
+        AR_BIND_INT(st, 16, grant->deny_mask) == SQLITE_OK;
+}
+
+static bool capability_bind_times(sqlite3_stmt *st,
+                                  const struct db_mesh_capability_grant *grant)
+{
+    return AR_BIND_INT(st, 17, grant->issued_at) == SQLITE_OK &&
+        AR_BIND_INT(st, 18, grant->not_before) == SQLITE_OK &&
+        AR_BIND_INT(st, 19, grant->expires_at) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 20, grant->transfer_id, 0) == SQLITE_OK &&
+        AR_BIND_TEXT(st, 21, grant->pairing_id) == SQLITE_OK &&
+        AR_BIND_INT(st, 22, grant->issued_at) == SQLITE_OK &&
+        AR_BIND_INT(st, 23, grant->expires_at) == SQLITE_OK;
+}
+
+static enum zcl_step capability_insert_step(
+    sqlite3_stmt *st, const struct db_mesh_capability_grant *grant)
+{
+    if (!capability_bind_identity(st, grant) ||
+        !capability_bind_limits(st, grant) ||
+        !capability_bind_times(st, grant))
+        return ZCL_STEP_ERROR;
+    if (AR_STEP_ROW(st))
+        return ar_step_checked(st, "insert mesh capability grant", NULL) ==
+            ZCL_STEP_DONE ? ZCL_STEP_ROW : ZCL_STEP_ERROR;
+    /* Reset reports any error from the first step, even without a row. */
+    return sqlite3_reset(st) == SQLITE_OK ? ZCL_STEP_DONE : ZCL_STEP_ERROR;
+}
+
 bool db_mesh_capability_grant_insert(
     struct node_db *ndb, const struct db_mesh_capability_grant *grant)
 {
     if (!ndb || !ndb->open || !grant ||
-        capability_grant_has_mutable_state(grant))
+        capability_grant_has_mutable_state(grant) ||
+        !capability_hex_id(grant->pairing_id))
         LOG_FAIL("mesh_capability", "insert: bad arguments or mutable state");
     struct db_mesh_pairing pairing;
     if (!db_mesh_pairing_find(ndb, grant->pairing_id, &pairing) ||
@@ -317,40 +418,14 @@ bool db_mesh_capability_grant_insert(
     sqlite3_stmt *st = NULL;
     AR_PREPARE_BOOL(ndb, st,
         "INSERT OR IGNORE INTO mesh_capability_grants(" MESH_CAPABILITY_COLS
-        ") SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
+        ") SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,0 "
         "WHERE EXISTS(SELECT 1 FROM mesh_pairings p WHERE p.pairing_id=? "
         "AND p.revoked_at=0 AND p.paired_at<=? AND p.expires_at>=?) "
         "RETURNING grant_id");
-    AR_BIND_TEXT(st, 1, grant->grant_id);
-    AR_BIND_TEXT(st, 2, grant->pairing_id);
-    AR_BIND_BLOB(st, 3, grant->target_master_pubkey, 32);
-    AR_BIND_BLOB(st, 4, grant->target_noise_static, 32);
-    AR_BIND_INT(st, 5, grant->operation);
-    AR_BIND_BLOB(st, 6, grant->plaintext_root, 32);
-    AR_BIND_BLOB(st, 7, grant->ciphertext_root, 32);
-    AR_BIND_INT(st, 8, (int64_t)grant->object_size_bytes);
-    AR_BIND_INT(st, 9, (int64_t)grant->ciphertext_size_bytes);
-    AR_BIND_INT(st, 10, (int64_t)grant->storage_limit_bytes);
-    AR_BIND_INT(st, 11, (int64_t)grant->transfer_limit_bytes);
-    AR_BIND_INT(st, 12, grant->max_chunk_bytes);
-    AR_BIND_INT(st, 13, grant->chunk_count);
-    AR_BIND_INT(st, 14, grant->wall_limit_seconds);
-    AR_BIND_BLOB(st, 15, grant->nonce, 32);
-    AR_BIND_INT(st, 16, (int64_t)grant->deny_mask);
-    AR_BIND_INT(st, 17, grant->issued_at);
-    AR_BIND_INT(st, 18, grant->not_before);
-    AR_BIND_INT(st, 19, grant->expires_at);
-    AR_BIND_BLOB(st, 20, grant->transfer_id, 0);
-    AR_BIND_INT(st, 21, 0);
-    AR_BIND_INT(st, 22, 0);
-    AR_BIND_INT(st, 23, 0);
-    AR_BIND_INT(st, 24, 0);
-    AR_BIND_TEXT(st, 25, grant->pairing_id);
-    AR_BIND_INT(st, 26, grant->issued_at);
-    AR_BIND_INT(st, 27, grant->expires_at);
-    bool saved = AR_STEP_ROW(st);
+    enum zcl_step step = capability_insert_step(st, grant);
     AR_FINALIZE(st);
-    if (!saved) {
+    bool saved = step == ZCL_STEP_ROW;
+    if (step == ZCL_STEP_DONE) {
         struct db_mesh_capability_grant existing;
         saved = db_mesh_capability_grant_find(ndb, grant->grant_id,
                                               &existing) &&
@@ -393,11 +468,13 @@ bool db_mesh_capability_grant_revoke(
         "UPDATE mesh_capability_grants SET revoked_at=?,"
         "revocation_generation=? WHERE grant_id=? AND revoked_at=0 AND "
         "revocation_generation=? RETURNING grant_id");
-    AR_BIND_INT(st, 1, row.revoked_at);
-    AR_BIND_INT(st, 2, (int64_t)row.revocation_generation);
-    AR_BIND_TEXT(st, 3, row.grant_id);
-    AR_BIND_INT(st, 4, (int64_t)prior_generation);
-    bool saved = AR_STEP_ROW(st);
+    bool saved =
+        AR_BIND_INT(st, 1, row.revoked_at) == SQLITE_OK &&
+        AR_BIND_INT(st, 2, (int64_t)row.revocation_generation) == SQLITE_OK &&
+        AR_BIND_TEXT(st, 3, row.grant_id) == SQLITE_OK &&
+        AR_BIND_INT(st, 4, (int64_t)prior_generation) == SQLITE_OK &&
+        AR_STEP_ROW(st) &&
+        ar_step_checked(st, "revoke mesh capability grant", NULL) == ZCL_STEP_DONE;
     AR_FINALIZE(st);
     AR_FINISH_SAVE(callbacks, &row, saved);
 }
@@ -421,15 +498,17 @@ static bool capability_claim_new(
         "mesh_pairings p WHERE p.pairing_id=mesh_capability_grants.pairing_id "
         "AND p.revoked_at=0 AND p.revocation_generation=? AND "
         "p.expires_at>?) RETURNING grant_id");
-    AR_BIND_BLOB(st, 1, transfer_id, 32);
-    AR_BIND_INT(st, 2, now);
-    AR_BIND_TEXT(st, 3, row->grant_id);
-    AR_BIND_INT(st, 4, (int64_t)grant_generation);
-    AR_BIND_INT(st, 5, now);
-    AR_BIND_INT(st, 6, now);
-    AR_BIND_INT(st, 7, (int64_t)pairing_generation);
-    AR_BIND_INT(st, 8, now);
-    bool saved = AR_STEP_ROW(st);
+    bool saved =
+        AR_BIND_BLOB(st, 1, transfer_id, 32) == SQLITE_OK &&
+        AR_BIND_INT(st, 2, now) == SQLITE_OK &&
+        AR_BIND_TEXT(st, 3, row->grant_id) == SQLITE_OK &&
+        AR_BIND_INT(st, 4, (int64_t)grant_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 5, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 6, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 7, (int64_t)pairing_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 8, now) == SQLITE_OK &&
+        AR_STEP_ROW(st) &&
+        ar_step_checked(st, "claim mesh capability grant", NULL) == ZCL_STEP_DONE;
     AR_FINALIZE(st);
     AR_FINISH_SAVE(callbacks, row, saved);
 }
@@ -440,20 +519,24 @@ static bool capability_resume_authorized(
     uint64_t grant_generation, int64_t now)
 {
     sqlite3_stmt *st = NULL;
-    AR_QUERY_EXISTS(ndb, st,
+    AR_PREPARE_BOOL(ndb, st,
         "SELECT 1 FROM mesh_capability_grants g WHERE g.grant_id=? AND "
         "g.transfer_id=? AND g.claimed_at>0 AND g.consumed_at=0 AND "
         "g.revoked_at=0 AND g.revocation_generation=? AND g.not_before<=? "
         "AND g.expires_at>? AND EXISTS(SELECT 1 FROM mesh_pairings p WHERE "
         "p.pairing_id=g.pairing_id AND p.revoked_at=0 AND "
-        "p.revocation_generation=? AND p.expires_at>?)",
-        AR_BIND_TEXT(st, 1, grant_id);
-        AR_BIND_BLOB(st, 2, transfer_id, 32);
-        AR_BIND_INT(st, 3, (int64_t)grant_generation);
-        AR_BIND_INT(st, 4, now);
-        AR_BIND_INT(st, 5, now);
-        AR_BIND_INT(st, 6, (int64_t)pairing_generation);
-        AR_BIND_INT(st, 7, now));
+        "p.revocation_generation=? AND p.expires_at>?)");
+    bool found =
+        AR_BIND_TEXT(st, 1, grant_id) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 2, transfer_id, 32) == SQLITE_OK &&
+        AR_BIND_INT(st, 3, (int64_t)grant_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 4, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 5, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 6, (int64_t)pairing_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 7, now) == SQLITE_OK &&
+        ar_step_checked(st, "mesh capability grant", NULL) == ZCL_STEP_ROW;
+    AR_FINALIZE(st);
+    return found;
 }
 
 enum mesh_capability_claim_result db_mesh_capability_grant_claim(
@@ -497,15 +580,17 @@ static bool capability_complete_new(
         "expires_at>? AND EXISTS(SELECT 1 FROM mesh_pairings p WHERE "
         "p.pairing_id=mesh_capability_grants.pairing_id AND p.revoked_at=0 "
         "AND p.revocation_generation=? AND p.expires_at>?) RETURNING grant_id");
-    AR_BIND_INT(st, 1, now);
-    AR_BIND_TEXT(st, 2, row->grant_id);
-    AR_BIND_BLOB(st, 3, transfer_id, 32);
-    AR_BIND_INT(st, 4, (int64_t)grant_generation);
-    AR_BIND_INT(st, 5, now);
-    AR_BIND_INT(st, 6, now);
-    AR_BIND_INT(st, 7, (int64_t)pairing_generation);
-    AR_BIND_INT(st, 8, now);
-    bool saved = AR_STEP_ROW(st);
+    bool saved =
+        AR_BIND_INT(st, 1, now) == SQLITE_OK &&
+        AR_BIND_TEXT(st, 2, row->grant_id) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 3, transfer_id, 32) == SQLITE_OK &&
+        AR_BIND_INT(st, 4, (int64_t)grant_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 5, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 6, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 7, (int64_t)pairing_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 8, now) == SQLITE_OK &&
+        AR_STEP_ROW(st) &&
+        ar_step_checked(st, "complete mesh capability grant", NULL) == ZCL_STEP_DONE;
     AR_FINALIZE(st);
     AR_FINISH_SAVE(callbacks, row, saved);
 }
@@ -516,19 +601,23 @@ static bool capability_completion_replay_authorized(
     uint64_t grant_generation, int64_t now)
 {
     sqlite3_stmt *st = NULL;
-    AR_QUERY_EXISTS(ndb, st,
+    AR_PREPARE_BOOL(ndb, st,
         "SELECT 1 FROM mesh_capability_grants g WHERE g.grant_id=? AND "
         "g.transfer_id=? AND g.claimed_at>0 AND g.consumed_at>0 AND "
         "g.revoked_at=0 AND g.revocation_generation=? AND g.expires_at>? "
         "AND EXISTS(SELECT 1 FROM mesh_pairings p WHERE "
         "p.pairing_id=g.pairing_id AND p.revoked_at=0 AND "
-        "p.revocation_generation=? AND p.expires_at>?)",
-        AR_BIND_TEXT(st, 1, grant_id);
-        AR_BIND_BLOB(st, 2, transfer_id, 32);
-        AR_BIND_INT(st, 3, (int64_t)grant_generation);
-        AR_BIND_INT(st, 4, now);
-        AR_BIND_INT(st, 5, (int64_t)pairing_generation);
-        AR_BIND_INT(st, 6, now));
+        "p.revocation_generation=? AND p.expires_at>?)");
+    bool found =
+        AR_BIND_TEXT(st, 1, grant_id) == SQLITE_OK &&
+        AR_BIND_BLOB(st, 2, transfer_id, 32) == SQLITE_OK &&
+        AR_BIND_INT(st, 3, (int64_t)grant_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 4, now) == SQLITE_OK &&
+        AR_BIND_INT(st, 5, (int64_t)pairing_generation) == SQLITE_OK &&
+        AR_BIND_INT(st, 6, now) == SQLITE_OK &&
+        ar_step_checked(st, "mesh capability grant", NULL) == ZCL_STEP_ROW;
+    AR_FINALIZE(st);
+    return found;
 }
 
 static bool capability_complete_args_valid(

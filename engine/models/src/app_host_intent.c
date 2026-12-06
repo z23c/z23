@@ -16,7 +16,11 @@
 #define HOST_SLOT_SECONDS INT64_C(43200)
 #define HOST_TTL_SECONDS 86400u
 
-DEFINE_MODEL_CALLBACKS(app_host_intent)
+struct ar_callbacks *db_app_host_intent_callbacks(void)
+{
+    static struct ar_callbacks callbacks;
+    return &callbacks;
+}
 
 static bool host_nonzero(const uint8_t *p, size_t n)
 {
