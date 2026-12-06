@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "zw.h"
+#include "zw_node_chart.h"
 
 #define RPC_WARMING (-28)
 #define FRESH_TIP_S 7200
@@ -26,6 +27,8 @@ void zw_model_init(struct zw_model *m, enum zw_profile requested)
 
 void zw_model_free(struct zw_model *m)
 {
+    zw_names_clear(m);
+    zw_tokens_clear(m);
     free(m->bal);
     m->bal = NULL;
     zw_receive_forget(&m->rcv, false);
@@ -45,12 +48,25 @@ static void retire_submitted(struct zw_model *m)
     if (m->submitted.txid[0]) zw_status_message(m, "");
 }
 
+static void retire_endpoint_observations(struct zw_model *m)
+{
+    m->info.names_enabled = m->info.names_synced = false;
+    zw_names_clear(m);
+    zw_tokens_clear(m);
+    zw_receive_forget(&m->rcv, false);
+    m->node_blocks_open = false;
+    m->node_chart_open = false;
+    m->node_blocks = (struct zw_node_blocks){0};
+    m->node_history = (struct zw_node_history){0};
+    m->node_scan = (struct zw_node_scan){0};
+}
+
 /* R9 watchdog: no result for 6 s. A node that was (or was about to be) online
  * is shown as unreachable on its port, and the generation moves on so a late
  * reply of the stuck request is dropped instead of applied. */
 void zw_model_watchdog(struct zw_model *m, uint16_t port)
 {
-    zw_receive_forget(&m->rcv, false);
+    retire_endpoint_observations(m);
     retire_submitted(m);
     if (m->conn == ZW_CONN_STARTING || m->conn == ZW_CONN_ONLINE) {
         m->conn = ZW_CONN_REFUSED;
@@ -145,6 +161,7 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
     if (r->profile != ZW_PROFILE_AUTO) m->profile = r->profile;
     switch (r->kind) {
     case ZW_Q_CHAIN:
+        zw_tokens_tip_changed(m, &r->chain);
         m->chain = r->chain;
         m->have_chain = true;
         if (r->chain.blocks + 2 >= r->chain.headers && !r->chain.ibd && r->chain.headers > 0) m->ever_synced = true;
@@ -166,7 +183,7 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
 }
 
 /* Activity owns the page state. Home owns the connection state. */
-static bool same_endpoint(const struct zw_model *m, const struct zw_result *r)
+bool zw_result_same_endpoint(const struct zw_model *m, const struct zw_result *r)
 {
     return r->port == m->port && !strcmp(r->datadir, m->datadir) && r->profile == m->profile &&
            r->testnet == m->testnet && r->regtest == m->regtest;
@@ -205,7 +222,7 @@ static bool finish_issuance(struct zw_receive *receive, const struct zw_result *
 static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
 {
     int network = zw_receive_chain_index(m);
-    if (!same_endpoint(m, r)) return false;
+    if (!zw_result_same_endpoint(m, r)) return false;
     if (m->conn != ZW_CONN_ONLINE || network < 0) {
         if (r->kind != ZW_Q_CREATE_ADDRESS || !m->rcv.creating) return false;
         m->rcv.creating = false;
@@ -226,7 +243,7 @@ static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
 
 static bool apply_activity_result(struct zw_model *m, struct zw_result *r)
 {
-    if (!same_endpoint(m, r)) {
+    if (!zw_result_same_endpoint(m, r)) {
         zw_q_activity_done(r->generation);
         zw_q_activity_force();
         zw_result_release(r);
@@ -249,7 +266,7 @@ static bool node_changed(const struct zw_model *m, const struct zw_result *r)
 
 static void retire_network(struct zw_model *m)
 {
-    zw_receive_forget(&m->rcv, false);
+    retire_endpoint_observations(m);
     retire_submitted(m);
     m->generation++;
     m->have_chain = m->have_net = m->have_wallet = m->have_info = false;
@@ -265,35 +282,48 @@ static void retire_network(struct zw_model *m)
     zw_q_activity_force();
 }
 
+static void update_offline_wallet(struct zw_model *m, const struct zw_model *before)
+{
+    if (m->conn == ZW_CONN_ONLINE) return;
+    m->info.names_enabled = m->info.names_synced = false;
+    m->wallet_cached = m->have_wallet;
+    retire_submitted(m);
+    if (before->conn == ZW_CONN_ONLINE && before->generation == m->generation) {
+        retire_endpoint_observations(m);
+        m->generation++;
+    }
+}
+
+static bool apply_connection_result(struct zw_model *m, struct zw_result *r)
+{
+    struct zw_model before = *m;
+    if (node_changed(m, r)) retire_network(m);
+    bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
+    if (r->err != ZW_OK) apply_error(m, r);
+    else apply_ok(m, r);
+    if (!zw_names_available(m) || !m->info.names_synced) zw_names_clear(m);
+    update_offline_wallet(m, &before);
+    zw_result_release(r);
+    before.bal = m->bal; /* the table pointer alone is compared by bal_changed */
+    return bal_changed || memcmp(&before, m, sizeof(*m)) != 0;
+}
+
 bool zw_model_apply(struct zw_model *m, struct zw_result *r)
 {
+    if (r->kind == ZW_Q_TOKENS || r->kind == ZW_Q_TOKEN_INDEX) return zw_tokens_apply(m, r);
     if (r->generation != m->generation) { /* stale after a reconnect */
         if (r->kind == ZW_Q_ACTIVITY) zw_q_activity_done(r->generation);
         zw_result_release(r);
         return false;
     }
+    if (r->kind == ZW_Q_NAMES) return zw_names_apply(m, r);
     if (r->kind == ZW_Q_ACTIVITY) return apply_activity_result(m, r);
     if (r->kind == ZW_Q_RECEIVE || r->kind == ZW_Q_CREATE_ADDRESS) {
         bool changed = apply_receive_result(m, r);
         zw_result_release(r);
         return changed;
     }
-    struct zw_model before = *m;
-    if (node_changed(m, r)) retire_network(m);
-    bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
-    if (r->err != ZW_OK) apply_error(m, r);
-    else apply_ok(m, r);
-    if (m->conn != ZW_CONN_ONLINE) {
-        m->wallet_cached = m->have_wallet;
-        retire_submitted(m);
-    }
-    if (before.conn == ZW_CONN_ONLINE && m->conn != ZW_CONN_ONLINE && before.generation == m->generation) {
-        zw_receive_forget(&m->rcv, false);
-        m->generation++;
-    }
-    zw_result_release(r);
-    before.bal = m->bal; /* the table pointer alone is compared by bal_changed */
-    return bal_changed || memcmp(&before, m, sizeof(*m)) != 0;
+    return apply_connection_result(m, r);
 }
 
 /* ---- sync verdict ---- */
@@ -360,6 +390,13 @@ bool zw_mainnet_explorer(const struct zw_model *m)
     return m->requested != ZW_PROFILE_RELEASE2 && m->have_chain && !strcmp(m->chain.chain, "main");
 }
 
+bool zw_model_can_export(const struct zw_model *m)
+{
+    return m->can_save_report && (m->exporting ||
+           (m->conn == ZW_CONN_ONLINE && m->have_chain && m->requested != ZW_PROFILE_RELEASE2 &&
+            m->profile != ZW_PROFILE_RELEASE2 && !zw_ironwood_network_name(m)));
+}
+
 bool zw_test_coin_units(const struct zw_model *m)
 {
     /* Legacy getinfo.testnet is false for main and regtest, true for test. */
@@ -420,8 +457,27 @@ static uint32_t home_bits(const struct zw_model *m)
            bit(m->have_wallet && m->have_chain, 15);
 }
 
+static uint64_t node_view_bits(const struct zw_model *m, size_t screen)
+{
+    if (screen != ZW_SCREEN_ADVANCED) return 0;
+    return ((uint64_t)m->node_scan.started << 34) |
+           ((uint64_t)m->node_scan.completed << 35) |
+           ((uint64_t)zw_node_chart_available(&m->node_history) << 36) |
+           ((uint64_t)m->node_chart_open << 37) |
+           ((uint64_t)m->node_short_window << 38) |
+           ((uint64_t)m->chain.have_tip_hash << 39);
+}
+
+static uint64_t token_view_bits(const struct zw_model *m, size_t screen)
+{
+    return ((uint64_t)zw_tokens_available(m) << 48) |
+           (screen == ZW_SCREEN_TOKENS ? (uint64_t)m->tokens_revision << 49 : 0);
+}
+
 uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
 {
+    /* ZW_MENU_SHORTCUTS uses bit 9 with bits 6-8 clear. Activity borrows
+     * bit 9 for an address only with ZW_MENU_TXROW in bits 6-8. */
     uint32_t k = (uint32_t)m->conn | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
     k |= bit(m->conn != ZW_CONN_ONLINE && (m->have_wallet || m->have_chain), 16);
     k |= bit(m->conn == ZW_CONN_WARMING && m->warm_percent >= 0, 17);
@@ -431,12 +487,15 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
     uint64_t sync_key = (uint64_t)zw_sync_classify(m, m->now_s) << 40;
     if (screen == ZW_SCREEN_ACTIVITY) k |= zw_activity_key_bits(m);
     return sync_key | k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
+           bit(m->menu == ZW_MENU_FILE && zw_model_can_export(m), 24) |
+           bit(m->menu == ZW_MENU_FILE && m->exporting, 25) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
            bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |
            ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32) |
            ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_create(m)) << 33) |
            ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_issue(m)) << 34) |
-           (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0);
+           (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0) |
+           node_view_bits(m, screen) | token_view_bits(m, screen);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

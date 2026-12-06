@@ -554,9 +554,13 @@ ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_SOURCES := \
 	$(filter-out apps/z23wallet/src/main.c,$(wildcard apps/z23wallet/src/*.c)) \
 	apps/z23android/payment_code.c contexts/commons/packages/zutf8/src/zutf8.c \
 	platform/modules/encoding/src/qr.c platform/modules/encoding/src/qrcodegen_backend.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/platform/src/private_destination.c \
+	platform/modules/platform/src/private_file.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS)
 ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_FLAGS := -Icontexts/commons/packages/zutf8/include
-ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBS := -luser32 -lgdi32 -lshell32 -lws2_32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBS := -luser32 -lgdi32 -lshell32 -lcomdlg32 -ladvapi32 -lws2_32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBDEPS := $(ZCL_WINDOWS_ACCEPTANCE_GUI_HEADERS)
 # ── The Windows-only headless process launcher ──────────────────────────────
 # tools/dev/windows_headless_run.c is NOT a platform-seam acceptance program

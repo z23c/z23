@@ -36,7 +36,11 @@ struct app {
     struct gui_tree *tree;
     struct gui_ui *ui;
     struct zw_model model;
-    struct zw_worker *worker;
+    struct gui_table_source optional_source, tokens_source;
+    struct zw_worker *worker, *export_worker;
+    struct zw_options export_options;
+    struct zw_csv_destination export_destination;
+    uint32_t export_generation;
     struct zw_bench bench;
     bool bench_wallet_fresh, uri_requested, uri_bound;
     const char *launch_uri;
@@ -57,6 +61,8 @@ static bool shield_snapshot(struct app *a);
 static bool switch_connection(struct app *a, enum zw_connection_choice choice);
 static void page_poll(struct app *a);
 static void open_uri(struct app *a);
+static void finish_export(struct app *a);
+static void cancel_export(struct app *a);
 
 static const char *zw_window_title(const struct zw_model *m)
 {
@@ -78,6 +84,14 @@ static void update_window_title(struct app *a)
     }
 }
 
+static void bind_optional_table(struct app *a)
+{
+    /* Names and token outputs never share a page. Reuse their source slot. */
+    if (a->screen == ZW_SCREEN_TOKENS)
+        zw_token_output_source(a->ui, &a->optional_source, &a->model);
+    else zw_names_source(a->ui, &a->optional_source, &a->model);
+}
+
 static bool rebuild(struct app *a)
 {
     if (a->screen == ZW_SCREEN_RECEIVE) a->receive_generation = a->model.generation;
@@ -87,6 +101,8 @@ static bool rebuild(struct app *a)
      * Rebuild it on model changes until the first history table replaces it. */
     bool cacheable = a->screen != ZW_SCREEN_ACTIVITY || a->model.av.loaded;
     if (cacheable && a->have_key && key == a->key && skey == a->send_key) return true;
+    if (!strncmp(a->ui->pressed, "block.copy", 10) && !zw_node_block_copy(&a->model, a->ui, a->ui->pressed))
+        a->ui->pressed[0] = 0;
     char err[96];
     zw_shell_build(a->tree, &a->model, a->screen);
     if (!gui_tree_end(a->tree, err, sizeof(err))) {
@@ -96,6 +112,7 @@ static bool rebuild(struct app *a)
     a->key = key;
     a->send_key = skey;
     a->have_key = cacheable;
+    bind_optional_table(a);
     gui_ui_rebind(a->ui);
     return true;
 }
@@ -157,15 +174,28 @@ static void sync_receive_request(struct app *a)
     }
 }
 
+static void layout_wallet(struct app *a, int32_t w, int32_t h, float sc)
+{
+    gui_ui_set_scale(a->ui, sc);
+    if (a->ui->layout_dirty || a->ui->w != w || a->ui->h != h) gui_ui_layout(a->ui, w, h);
+    if (a->model.node_blocks_open && zw_node_blocks_fit(&a->model, a->ui)) gui_ui_layout(a->ui, w, h);
+}
+
 static void render(struct app *a)
 {
     int32_t w, h;
     float sc;
     gui_window_size(a->win, &w, &h, &sc);
     update_narrow(a, w, sc);
+    bool short_window = sc > 0 && (float)h / sc < 620.0f;
+    if (a->model.node_short_window != short_window) {
+        a->model.node_short_window = short_window;
+        a->model_dirty = true;
+    }
     sync_send_before_render(a);
     sync_receive_request(a);
     if (a->model_dirty) {
+        if (!zw_optional_screen_available(&a->model, a->screen)) a->screen = ZW_SCREEN_HOME;
         update_window_title(a);
         a->model.now_s = wall_s();
         rebuild(a);
@@ -173,8 +203,7 @@ static void render(struct app *a)
         a->model_dirty = false;
     }
     if (a->screen == ZW_SCREEN_ACTIVITY && zw_activity_grow(&a->model, a->ui)) page_poll(a); /* scrolled near the end: load more */
-    gui_ui_set_scale(a->ui, sc);
-    if (a->ui->layout_dirty || a->ui->w != w || a->ui->h != h) gui_ui_layout(a->ui, w, h);
+    layout_wallet(a, w, h, sc);
     struct gui_rect dirty[8];
     size_t n = gui_ui_take_dirty(a->ui, dirty, 8);
     if (!n) return;
@@ -220,12 +249,29 @@ static uint32_t poll_delay_ms(const struct app *a)
     return m->have_chain && m->chain.blocks + 1 < m->chain.headers ? POLL_SYNCING_MS : POLL_SYNCED_MS;
 }
 
+static void poll_tokens(struct app *a)
+{
+    const struct zw_model *m = &a->model;
+    if (!zw_tokens_connected(m)) return;
+    bool probe = m->profile == ZW_PROFILE_ZCLASSICD && a->screen != ZW_SCREEN_TOKENS;
+    enqueue(a, probe ? ZW_Q_TOKEN_INDEX : ZW_Q_TOKENS);
+}
+
 static void page_poll(struct app *a)
 {
     switch (a->screen) {
+    case ZW_SCREEN_TOKENS: poll_tokens(a); break;
     case ZW_SCREEN_SEND: zw_q_send_poll(a->worker, &a->model); break;
     case ZW_SCREEN_RECEIVE: zw_q_receive_poll(a->worker, &a->model); break;
     case ZW_SCREEN_ACTIVITY: zw_q_activity_poll(a->worker, &a->model); break;
+    case ZW_SCREEN_NAMES:
+        if (zw_names_available(&a->model)) enqueue(a, ZW_Q_NAMES);
+        break;
+    case ZW_SCREEN_ADVANCED:
+        if (a->model.node_blocks_open) zw_node_blocks_poll(a->worker, &a->model);
+        else zw_node_poll(a->worker, &a->model);
+        a->model_dirty = true;
+        break;
     default: break;
     }
 }
@@ -262,6 +308,7 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 
 static void wallet_handover(struct app *a)
 {
+    zw_tokens_clear(&a->model);
     if (a->uri_bound) {
         a->uri_requested = false;
         a->launch_uri = NULL;
@@ -287,6 +334,14 @@ static void update_wallet_freshness(struct app *a, enum zw_query kind, bool curr
 static void record_successful_query(struct app *a, enum zw_query kind, int64_t previous_height)
 {
     a->model.last_update_s = wall_s();
+    if (kind == ZW_Q_WALLET) poll_tokens(a);
+    if (kind == ZW_Q_CHAIN && a->model.node_blocks_open) {
+        uint32_t batch = a->model.node_blocks.batch;
+        zw_node_blocks_poll(a->worker, &a->model);
+        if (batch != a->model.node_blocks.batch) a->have_key = false;
+    }
+    if (kind == ZW_Q_CHAIN && a->screen == ZW_SCREEN_ADVANCED && !a->model.node_blocks_open)
+        page_poll(a);
     if (kind == ZW_Q_CHAIN && a->model.chain.blocks != previous_height) a->need_wallet = true;
     if (!a->bench_data) {
         a->bench_data = true;
@@ -296,10 +351,16 @@ static void record_successful_query(struct app *a, enum zw_query kind, int64_t p
 
 static void publish_result_change(struct app *a, struct zw_result *r)
 {
+    bool filtered = r->act && a->model.av.search[0];
+    bool had_names = zw_names_available(&a->model);
     if (!zw_model_apply(&a->model, r)) return;
+    bool names_page_changed = a->screen == ZW_SCREEN_NAMES && (r->kind == ZW_Q_NAMES || r->kind == ZW_Q_INFO);
+    if (names_page_changed || had_names != zw_names_available(&a->model)) a->have_key = false;
     a->model_dirty = true;
-    if (a->ui && r->kind == ZW_Q_ACTIVITY && a->screen == ZW_SCREEN_ACTIVITY)
-        gui_ui_mark_node(a->ui, "a_table");
+    if (a->ui && r->kind == ZW_Q_ACTIVITY && a->screen == ZW_SCREEN_ACTIVITY) {
+        if (filtered) zw_activity_search_reset_table(a->ui);
+        else gui_ui_mark_node(a->ui, "a_table");
+    }
 }
 
 static void resume_payment_uri(struct app *a)
@@ -309,8 +370,32 @@ static void resume_payment_uri(struct app *a)
     if (zw_send_uri_ready(&a->model)) open_uri(a);
 }
 
+static bool drain_page_result(struct app *a, struct zw_result *r)
+{
+    if (r->kind == ZW_Q_TOKENS || r->kind == ZW_Q_TOKEN_INDEX) {
+        a->model_dirty |= zw_model_apply(&a->model, r);
+        return true;
+    }
+    if (r->kind == ZW_Q_NODE_BLOCK || r->kind == ZW_Q_NODE_LOOKUP) {
+        if (zw_node_blocks_apply(a->worker, &a->model, r, a->model.node_blocks_open)) {
+            a->have_key = false;
+            a->model_dirty = true;
+        }
+        return true;
+    }
+    if (r->kind == ZW_Q_NODE_SAMPLE) {
+        if (zw_node_apply(a->worker, &a->model, r, a->screen == ZW_SCREEN_ADVANCED && !a->model.node_blocks_open)) {
+            gui_ui_mark_node(a->ui, "node_chart");
+            a->model_dirty = true;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void drain_result(struct app *a, struct zw_result *r)
 {
+    if (drain_page_result(a, r)) return;
     int64_t before = a->model.chain.blocks;
     bool ok = r->err == ZW_OK;
     enum zw_query kind = r->kind;
@@ -343,6 +428,7 @@ static void drain(struct app *a)
     while ((n = zw_worker_drain(a->worker, r, 16)) > 0)
         for (size_t i = 0; i < n; i++, total++) drain_result(a, &r[i]);
     free(r);
+    finish_export(a);
     if (total) { /* a result arrived: the watchdog restarts only if work is still queued */
         gui_window_timer_cancel(a->win, T_WATCHDOG);
         a->watchdog_armed = false;
@@ -378,6 +464,7 @@ static void watchdog_fired(struct app *a)
     zw_watchdog_line(zw_worker_phase(a->worker), zw_worker_port(a->worker), line, sizeof(line));
     zw_log("%s", line);
     zw_model_watchdog(&a->model, zw_worker_port(a->worker));
+    cancel_export(a);
     zw_worker_restart(a->worker);
     wallet_handover(a);
     enqueue_all(a);
@@ -488,14 +575,28 @@ static void home_shield(struct app *a, const char *issued)
     }
 }
 
+static void close_node_views(struct app *a)
+{
+    const uint32_t batch = a->model.node_blocks.batch + 1;
+    const uint32_t lookup_ticket = a->model.node_blocks.lookup_ticket + 1;
+    a->model.node_blocks = (struct zw_node_blocks){.generation = a->model.generation, .batch = batch,
+                                                  .lookup_ticket = lookup_ticket};
+    a->model.node_chart_open = false;
+    a->model.node_blocks_open = false;
+    if (zw_worker_drop_node_reads(a->worker)) a->model.node_scan.waiting = false;
+}
+
 static void set_screen(struct app *a, size_t s)
 {
     if (s >= ZW_SCREEN_COUNT || s == a->screen) return;
+    if (!zw_optional_screen_available(&a->model, s)) return;
     if (s == ZW_SCREEN_ADVANCED && a->model.conn != ZW_CONN_ONLINE) { /* the rail check snaps back */
         show_msg(a, "Advanced (node stats) opens once you're connected to a node.");
         return;
     }
+    if (a->screen == ZW_SCREEN_ADVANCED) close_node_views(a);
     if (a->screen == ZW_SCREEN_SEND) zw_send_cancel_review(a->model.send, a->ui);
+    if (a->screen == ZW_SCREEN_ACTIVITY) zw_activity_search_close(&a->model, a->ui);
     a->screen = s;
     a->model.menu = ZW_MENU_NONE;
     a->model_dirty = true;
@@ -515,7 +616,26 @@ static bool close_guarded(struct app *a)
 
 static void refresh_now(struct app *a)
 {
+    cancel_export(a);
     a->model.generation++;
+    a->model.av.search_grow_at = 0;
+    zw_names_clear(&a->model);
+    a->model_dirty |= a->model.tokens_enabled;
+    zw_tokens_clear(&a->model);
+    if (a->screen == ZW_SCREEN_NAMES) {
+        a->have_key = false;
+        a->model_dirty = true;
+    }
+    if (a->screen == ZW_SCREEN_ADVANCED) {
+        bool blocks_open = a->model.node_blocks_open, chart_open = a->model.node_chart_open;
+        close_node_views(a);
+        a->model.node_blocks_open = blocks_open;
+        a->model.node_chart_open = chart_open;
+        a->model.node_history = (struct zw_node_history){0};
+        a->model.node_scan = (struct zw_node_scan){0};
+        a->have_key = false;
+        a->model_dirty = true;
+    }
     invalidate_spend_snapshot(a, true);
     enqueue_all(a);
 }
@@ -549,6 +669,36 @@ static void copy_details(struct app *a)
     copy_text(a, buf, "Copied to clipboard");
 }
 
+static void copy_row(struct app *a, int64_t row)
+{
+    switch (a->screen) {
+    case ZW_SCREEN_HOME: {
+        char address[100];
+        if (zw_home_row_address(&a->model, row, address, sizeof(address)))
+            copy_text(a, address, "Address copied to clipboard");
+        break;
+    }
+    case ZW_SCREEN_ACTIVITY: {
+        const char *txid = zw_activity_row_txid(&a->model, row);
+        if (txid[0]) copy_text(a, txid, "Transaction id copied to clipboard");
+        break;
+    }
+    case ZW_SCREEN_NAMES: {
+        bool has_target;
+        const char *text = zw_name_row_text(&a->model, row, &has_target);
+        if (text && text[0])
+            copy_text(a, text, has_target ? "Address copied to clipboard" : "Name copied to clipboard");
+        break;
+    }
+    case ZW_SCREEN_TOKENS: {
+        const char *id = zw_token_row_id(&a->model, row);
+        if (id && id[0]) copy_text(a, id, "Token ID copied to clipboard");
+        break;
+    }
+    default: break;
+    }
+}
+
 static bool dispatch_row(struct app *a, const struct gui_action *act)
 {
     char addr[100];
@@ -569,6 +719,9 @@ static bool dispatch_row(struct app *a, const struct gui_action *act)
         if (a->model.send && zw_home_row_address(&a->model, row, addr, sizeof(addr)))
             zw_send_prefill_from(a->model.send, addr); /* "Send from <address>" */
         set_screen(a, ZW_SCREEN_SEND);
+    } else if ((a->screen == ZW_SCREEN_NAMES && !strcmp(act->name, "names.owned.open")) ||
+               (a->screen == ZW_SCREEN_TOKENS && !strcmp(act->name, "wallet.tokens.open"))) {
+        copy_row(a, act->row);
     } else {
         return false;
     }
@@ -577,6 +730,10 @@ static bool dispatch_row(struct app *a, const struct gui_action *act)
 
 static bool dispatch_activity(struct app *a, const struct gui_action *act)
 {
+    if (a->screen == ZW_SCREEN_ACTIVITY && zw_activity_search_action(&a->model, a->ui, act->name)) {
+        a->model_dirty = true;
+        return true;
+    }
     static struct zw_act_effect fx;
     memset(&fx, 0, sizeof(fx));
     if (!zw_activity_action(&a->model, act, &fx)) return false;
@@ -654,27 +811,104 @@ static void toggle_menu(struct app *a, enum zw_menu m)
     set_menu(a, a->model.menu == m ? ZW_MENU_NONE : m);
 }
 
+static void close_export(struct app *a)
+{
+    zw_export_close(&a->export_destination);
+    zw_worker_stop(a->export_worker);
+    a->export_worker = NULL;
+    a->model.exporting = false;
+    a->have_key = false;
+    a->model_dirty = true;
+}
+
+static void cancel_export(struct app *a)
+{
+    if (!a->export_worker) return;
+    close_export(a);
+    show_msg(a, "Transaction export cancelled.");
+}
+
+static bool export_matches(const struct zw_model *m, const struct zw_result *r)
+{
+    return m->have_chain && !strcmp(m->chain.chain, r->chain.chain) &&
+           m->profile == r->profile && m->port == r->port && !strcmp(m->datadir, r->datadir) &&
+           m->testnet == r->testnet && m->regtest == r->regtest;
+}
+
+static void finish_export(struct app *a)
+{
+    if (!a->export_worker) return;
+    if (a->model.generation != a->export_generation || a->model.conn != ZW_CONN_ONLINE) {
+        cancel_export(a);
+        return;
+    }
+    struct zw_result r;
+    if (!zw_worker_drain(a->export_worker, &r, 1)) return;
+    if (r.err != ZW_OK || !r.act) show_msg(a, "Could not verify the full transaction history. No CSV was saved.");
+    else if (!export_matches(&a->model, &r)) show_msg(a, "Wallet connection changed. Export cancelled.");
+    else if (zw_export_publish(&a->export_destination, &a->model, r.act)) show_msg(a, "Transactions exported.");
+    else show_msg(a, "Could not save the transaction export.");
+    close_export(a);
+    zw_result_release(&r);
+}
+
+static bool launch_export(struct app *a)
+{
+    /* Use the foreground wallet's explicit endpoint with a fresh read cache. */
+    a->export_options = *a->o;
+    a->export_options.export_history = true;
+    a->export_options.profile = a->model.profile;
+    a->export_options.rpcport = a->model.port;
+    snprintf(a->export_options.datadir, sizeof(a->export_options.datadir), "%s", a->model.datadir);
+    a->export_generation = a->model.generation;
+    a->export_worker = zw_worker_start(a->win, &a->export_options);
+    return a->export_worker && zw_worker_enqueue(a->export_worker, ZW_Q_ACTIVITY, a->export_generation);
+}
+
+static void start_export(struct app *a)
+{
+    if (!zw_model_can_export(&a->model)) return;
+    set_menu(a, ZW_MENU_NONE);
+    if (a->export_worker) { cancel_export(a); return; }
+    render(a);
+    enum zw_csv_selection picked = zw_export_csv_dialog(a->win, &a->export_destination);
+    if (picked != ZW_CSV_SELECTED) {
+        zw_export_close(&a->export_destination);
+        show_msg(a, picked == ZW_CSV_ERROR ? "Could not select an export destination." : "Transaction export cancelled.");
+    } else if (!launch_export(a)) {
+        close_export(a);
+        show_msg(a, "Could not start transaction export.");
+    } else {
+        a->model.exporting = true;
+        show_msg(a, "Reading transaction history. Use File to cancel export.");
+    }
+}
+
+static void open_address_book(struct app *a, const char *name)
+{
+    struct zw_send_out out = {0};
+    if (a->screen != ZW_SCREEN_SEND) set_screen(a, ZW_SCREEN_SEND);
+    a->have_key = false;
+    if (!zw_send_menu_book(&a->model, a->tree, a->ui, a->win, a->o, name, &out))
+        a->model_dirty = true;
+    else send_apply(a, &out);
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
     if (!strcmp(name, "menu.file")) toggle_menu(a, ZW_MENU_FILE);
     else if (!strcmp(name, "menu.customfees")) toggle_custom_fees(a);
     else if (!strcmp(name, "menu.edit")) toggle_menu(a, ZW_MENU_EDIT);
     else if (!strcmp(name, "menu.help")) toggle_menu(a, ZW_MENU_HELP);
+    else if (!strcmp(name, "help.shortcuts")) set_menu(a, ZW_MENU_SHORTCUTS);
     else if (!strncmp(name, "status.", 7)) status_action(a, name);
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
     else if (!strcmp(name, "menu.uri")) open_uri(a);
     else if (!strcmp(name, "app.exit")) a->running = false;
     else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
     else if (!strcmp(name, "about.close")) { a->model.about_open = false; a->model_dirty = true; }
-    else if (!strcmp(name, "menu.book")) {
-        struct zw_send_out out;
-        memset(&out, 0, sizeof out);
-        if (a->screen != ZW_SCREEN_SEND) set_screen(a, ZW_SCREEN_SEND);
-        a->have_key = false;
-        if (!zw_send_menu_book(&a->model, a->tree, a->ui, a->win, a->o, name, &out))
-            a->model_dirty = true;
-        else send_apply(a, &out);
-    } else return false;
+    else if (!strcmp(name, "menu.book")) open_address_book(a, name);
+    else return false;
     return true;
 }
 
@@ -747,13 +981,58 @@ static void receive_action(struct app *a, const struct gui_action *action)
     create_receive_address(a, name);
 }
 
+static void block_action(struct app *a, const char *name)
+{
+    if (a->screen != ZW_SCREEN_ADVANCED || a->model.conn != ZW_CONN_ONLINE) return;
+    if (!strcmp(name, "block.open") || !strcmp(name, "block.back")) {
+        close_node_views(a);
+        a->model.node_blocks_open = !strcmp(name, "block.open");
+        page_poll(a);
+    } else if (a->model.node_blocks_open && !strcmp(name, "block.lookup")) {
+        char text[100] = "";
+        if (gui_ui_input_text(a->ui, "node_lookup", text, sizeof(text)))
+            zw_node_lookup(a->worker, &a->model, text);
+    } else if (a->model.node_blocks_open) {
+        const char *hash = zw_node_block_copy(&a->model, a->ui, name);
+        if (hash) copy_text(a, hash, "Copied to clipboard");
+    }
+    a->have_key = false;
+    a->model_dirty = true;
+}
+
+static void chart_action(struct app *a, const char *name)
+{
+    if (a->screen != ZW_SCREEN_ADVANCED || a->model.conn != ZW_CONN_ONLINE) return;
+    if (!strcmp(name, "node.chart.sample")) {
+        struct zw_node_history *h = &a->model.node_history;
+        h->selected = h->selected <= 1 ? h->count : h->selected - 1;
+        gui_ui_mark_node(a->ui, "node_chart");
+    } else {
+        a->model.node_chart_open = !strcmp(name, "node.chart.open");
+    }
+    a->model_dirty = true;
+}
+
+static bool dispatch_node(struct app *a, const struct gui_action *act)
+{
+    if (!strncmp(act->name, "block.", 6)) block_action(a, act->name);
+    else if (!strncmp(act->name, "node.chart.", 11)) chart_action(a, act->name);
+    else if (!strcmp(act->name, "node.copy")) {
+        char buf[1200];
+        zw_diagnostics(&a->model, buf, sizeof(buf));
+        copy_text(a, buf, "Copied to clipboard");
+    } else return false;
+    return true;
+}
+
 static void dispatch(struct app *a, const struct gui_action *act)
 {
-    char buf[1200];
+    if (dispatch_node(a, act)) return;
     if (!strcmp(act->name, "connection.open")) set_menu(a, ZW_MENU_CONNECTION);
     else if (!strncmp(act->name, "connection.", 11)) choose_connection(a, act->name);
     else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
+    else if (!strcmp(act->name, "menu.export")) start_export(a);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
     else if (!strncmp(act->name, "receive.", 8)) receive_action(a, act);
     else if (!strncmp(act->name, "home.", 5)) home_action(a, act->name);
@@ -762,10 +1041,7 @@ static void dispatch(struct app *a, const struct gui_action *act)
         a->model.fail_count = 0;
         refresh_now(a);
     } else if (!strcmp(act->name, "connect.copy")) copy_details(a);
-    else if (!strcmp(act->name, "node.copy")) {
-        zw_diagnostics(&a->model, buf, sizeof(buf));
-        copy_text(a, buf, "Copied to clipboard");
-    } else zw_log("unhandled action %s", act->name);
+    else zw_log("unhandled action %s", act->name);
 }
 
 static void write_shot(struct app *a, const char *path)
@@ -785,7 +1061,8 @@ static void write_shot(struct app *a, const char *path)
 
 static bool modal_open(const struct app *a)
 {
-    if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION) return true;
+    if (a->model.about_open || a->model.menu == ZW_MENU_CONNECTION || a->model.menu == ZW_MENU_SHORTCUTS)
+        return true;
     if (a->screen == ZW_SCREEN_ACTIVITY && a->model.av.dialog != ZW_ACT_DLG_NONE) return true;
     return a->screen == ZW_SCREEN_SEND && a->model.send && zw_send_dialog_title(a->model.send)[0] != 0;
 }
@@ -820,10 +1097,12 @@ static bool menubar_switch_click(struct app *a, const struct gui_event *ev)
     return false;
 }
 
-static bool alt_menu_key(struct app *a, const struct gui_event *ev)
+static bool menu_key(struct app *a, const struct gui_event *ev)
 {
+    enum gui_key k = ev->key.key;
+    if ((k == GUI_KEY_LEFT || k == GUI_KEY_RIGHT) && step_top_menu(a, k == GUI_KEY_RIGHT)) return true;
     if (!(ev->mods & GUI_MOD_ALT)) return false;
-    switch (ev->key.key) {
+    switch (k) {
     case GUI_KEY_F: toggle_menu(a, ZW_MENU_FILE); return true;
     case GUI_KEY_E: toggle_menu(a, ZW_MENU_EDIT); return true;
     case GUI_KEY_H: toggle_menu(a, ZW_MENU_HELP); return true;
@@ -831,15 +1110,74 @@ static bool alt_menu_key(struct app *a, const struct gui_event *ev)
     }
 }
 
-static void on_key(struct app *a, const struct gui_event *ev)
+static bool copy_key(struct app *a, uint32_t mods)
 {
-    if (!ev->key.down || modal_open(a)) return;
+    if (mods == (GUI_MOD_CTRL | GUI_MOD_SHIFT) && a->screen == ZW_SCREEN_RECEIVE) {
+        copy_receive_address(a);
+        return true;
+    }
+    static const char *const table_ids[ZW_SCREEN_COUNT] = {
+        [ZW_SCREEN_HOME] = "h_balances", [ZW_SCREEN_ACTIVITY] = "a_table",
+        [ZW_SCREEN_NAMES] = "names_table", [ZW_SCREEN_TOKENS] = "tokens_table",
+    };
+    if (mods != GUI_MOD_CTRL || a->screen >= ZW_SCREEN_COUNT) return false;
+    const char *id = table_ids[a->screen];
+    if (!id || strcmp(id, a->ui->focus)) return false;
+    const struct gui_table_state *table = gui_ui_table_find(a->ui, id);
+    if (table) copy_row(a, table->selected);
+    return true;
+}
+
+static void open_block_lookup(struct app *a)
+{
+    set_screen(a, ZW_SCREEN_ADVANCED);
+    if (a->screen != ZW_SCREEN_ADVANCED || a->model.conn != ZW_CONN_ONLINE) return;
+    set_menu(a, ZW_MENU_NONE);
+    if (!a->model.node_blocks_open) block_action(a, "block.open");
+    gui_ui_focus(a->ui, "node_lookup");
+}
+
+static bool shortcut_key(struct app *a, const struct gui_event *ev)
+{
     enum gui_key k = ev->key.key;
-    if ((k == GUI_KEY_LEFT || k == GUI_KEY_RIGHT) && step_top_menu(a, k == GUI_KEY_RIGHT)) return;
-    if (alt_menu_key(a, ev)) return;
+    if (k != GUI_KEY_C && ev->mods != (k == GUI_KEY_F1 ? 0u : GUI_MOD_CTRL)) return false;
+    int at = gui_tree_find(a->tree, a->ui->focus);
+    if (at >= 0 && a->tree->nodes[at].kind == GUI_INPUT) return false;
+    switch (k) {
+    case GUI_KEY_F1: set_menu(a, ZW_MENU_SHORTCUTS); return true;
+    case GUI_KEY_C: return copy_key(a, ev->mods);
+    case GUI_KEY_E:
+        if (!ev->key.repeat && !a->model.exporting) start_export(a);
+        return true;
+    case GUI_KEY_L: open_block_lookup(a); return true;
+    default: return false;
+    }
+}
+
+static bool lookup_enter(const struct app *a, const struct gui_event *ev)
+{
+    return a->model.node_blocks_open && a->model.menu == ZW_MENU_NONE &&
+           !ev->mods && ev->key.key == GUI_KEY_ENTER && !strcmp(a->ui->focus, "node_lookup");
+}
+
+static bool on_key(struct app *a, const struct gui_event *ev)
+{
+    if (!ev->key.down || modal_open(a)) return false;
+    if (lookup_enter(a, ev)) {
+        block_action(a, "block.lookup");
+        return true;
+    }
+    if (a->screen == ZW_SCREEN_ACTIVITY && zw_activity_search_key(&a->model, a->ui, ev)) {
+        a->model_dirty = true;
+        return true;
+    }
+    enum gui_key k = ev->key.key;
+    if (menu_key(a, ev)) return false;
+    if (shortcut_key(a, ev)) return true;
     if (k == GUI_KEY_F5 || ((ev->mods & GUI_MOD_CTRL) && k == GUI_KEY_R)) refresh_now(a);
     else if ((ev->mods & GUI_MOD_CTRL) && k >= GUI_KEY_1 && k < GUI_KEY_1 + ZW_SCREEN_COUNT)
         set_screen(a, (size_t)(k - GUI_KEY_1));
+    return false;
 }
 
 static void on_timer(struct app *a, uint32_t id)
@@ -871,17 +1209,23 @@ static void handle_event(struct app *a, const struct gui_event *ev)
     case GUI_EV_CLOSE: a->running = close_guarded(a); return;
     case GUI_EV_TIMER: on_timer(a, ev->timer.id); return;
     case GUI_EV_WAKE: drain(a); send_wake(a); return;
-    case GUI_EV_KEY: on_key(a, ev); break;
+    case GUI_EV_KEY:
+        if (on_key(a, ev)) return;
+        break;
     default: break;
     }
     if (menubar_switch_click(a, ev)) return;
     if (gui_ui_event(a->ui, ev, &act)) dispatch(a, &act);
     else if (gui_ui_context_press(a->ui, ev, "statusbar")) set_menu(a, ZW_MENU_STATUS);
+    if (a->screen == ZW_SCREEN_ACTIVITY && zw_activity_search_sync(&a->model, a->ui))
+        a->model_dirty = true;
     gui_window_set_cursor(a->win, gui_ui_cursor(a->ui));
-    bool blink = gui_ui_wants_blink(a->ui), blinking = a->blinking;
-    if (blink && !blinking) gui_window_timer_set(a->win, T_BLINK, 530, true);
-    if (!blink && blinking) gui_window_timer_cancel(a->win, T_BLINK);
-    a->blinking = blink;
+    bool blink = gui_ui_wants_blink(a->ui);
+    if (blink != a->blinking) {
+        if (blink) gui_window_timer_set(a->win, T_BLINK, 530, true);
+        else gui_window_timer_cancel(a->win, T_BLINK);
+        a->blinking = blink;
+    }
 }
 
 /* Run until the worker is idle and no event is queued (headless settling). */
@@ -992,6 +1336,9 @@ static void log_exit(const struct app *a)
 static bool prepare_session(struct app *a)
 {
     zw_model_init(&a->model, a->o->profile);
+#if defined(_WIN32)
+    a->model.can_save_report = a->o->backend != GUI_BACKEND_HEADLESS;
+#endif
     a->model.launch_profile = a->connections->launch->profile;
     a->tree = gui_tree_new();
     a->ui = a->tree ? gui_ui_new(a->tree) : NULL;
@@ -1010,6 +1357,7 @@ static void start_session(struct app *a)
     gui_window_set_live_hook(a->win, live_tick, a);
     zw_home_sources(a->ui, &a->model);
     zw_activity_sources(a->ui, &a->model);
+    zw_tokens_source(a->ui, &a->tokens_source, &a->model);
     a->model_dirty = true;
     render(a);
     enqueue_all(a);
@@ -1018,6 +1366,7 @@ static void start_session(struct app *a)
 
 static void release_session(struct app *a)
 {
+    close_export(a);
     zw_worker_stop(a->worker); /* joins: nothing touches the window after this line */
     zw_send_free(a->model.send); /* joins a send runner the same way */
     a->model.send = NULL;
@@ -1063,10 +1412,12 @@ static bool switch_connection(struct app *a, enum zw_connection_choice choice)
     gui_window_timer_cancel(a->win, T_WATCHDOG);
     gui_window_timer_cancel(a->win, T_MSG);
     gui_window_timer_cancel(a->win, T_BLINK);
+    bool was_exporting = a->model.exporting;
     release_session(a); /* cancel and join before the new worker receives its first request */
     *a = *next;
     free(next);
     start_session(a);
+    if (was_exporting) show_msg(a, "Wallet connection changed. Export cancelled.");
     return true;
 }
 

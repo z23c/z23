@@ -12,6 +12,8 @@
 #include "gui/ui.h"
 #include "gui/window.h"
 #include "json/json.h"
+#include "zw_node_history.h"
+#include "zw_node_blocks.h"
 
 #define ZW_PATH 512
 #define ZW_MAX_MONEY INT64_C(2100000000000000) /* 21e6 ZCL in zatoshi */
@@ -39,6 +41,7 @@ struct zw_options {
     const char *payment_uri; /* Borrowed UTF-8 argv for this launch only. */
     int32_t shot_after_ms, qa_frames;
     bool exit_after_shot, version, help;
+    bool export_history; /* The independent CSV worker uses strict, uncached Activity reads. */
 };
 
 /* ---- log ---- */
@@ -163,6 +166,8 @@ struct zw_activity {
     size_t scanned;     /* history entries covered by this read, including filtered legacy rows */
     size_t cap;         /* rows allocated */
     struct zw_tx *rows; /* newest first */
+    uint16_t *matches;  /* Activity view's filtered row indices, in display order */
+    size_t nmatch;
     char *pool;         /* memo text, NUL separated; pool[0] is a reserved NUL */
     size_t pool_used, pool_cap;
     bool more;          /* the node has older history than what is loaded */
@@ -179,6 +184,19 @@ void zw_tx_date(int64_t time, char *buf, size_t cap);        /* "yyyy-MM-dd hh:m
 void zw_tx_date_long(int64_t time, char *buf, size_t cap);   /* "Tue Nov 14 22:13:20 2023" */
 bool zw_tx_memo_reply(const char *memo, char *addr, size_t cap); /* last line is a z-address */
 size_t zw_activity_csv(const struct zw_activity *a, bool testnet, char *buf, size_t cap);
+struct platform_private_file;
+struct zw_model;
+bool zw_activity_complete(const struct zw_activity *a);
+bool zw_activity_csv_write(struct platform_private_file *file, const struct zw_model *report);
+bool zw_activity_export_name(char *name, size_t cap);
+bool zw_activity_export_selected(const struct zw_model *report, const char *path, bool create_only,
+                                 bool (*before_replace)(void *), void *ctx);
+enum zw_csv_selection { ZW_CSV_CANCELLED, ZW_CSV_SELECTED, ZW_CSV_ERROR };
+#define ZW_CSV_PATH 4096
+struct zw_csv_destination { char path[ZW_CSV_PATH]; void *held; };
+enum zw_csv_selection zw_export_csv_dialog(struct gui_window *win, struct zw_csv_destination *dst);
+void zw_export_close(struct zw_csv_destination *dst);
+bool zw_export_publish(struct zw_csv_destination *dst, const struct zw_model *active, struct zw_activity *history);
 void zw_activity_free(struct zw_activity *a);
 bool zw_activity_push(struct zw_activity *a, const struct zw_tx *t, const char *memo);
 uint32_t zw_activity_memo_add(struct zw_activity *a, const char *s); /* offset of a stored memo; 0 on failure */
@@ -193,9 +211,22 @@ bool zw_act_signed_amount(const struct json_value *v, int64_t *zat);
 bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 
 /* ---- queries, worker, model ---- */
-enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_COUNT, ZW_Q_CREATE_ADDRESS };
+enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY,
+                ZW_Q_RECEIVE, ZW_Q_NAMES, ZW_Q_COUNT, ZW_Q_TOKEN_INDEX = ZW_Q_COUNT,
+                ZW_Q_TOKENS, ZW_Q_CREATE_ADDRESS, ZW_Q_NODE_LOOKUP,
+                ZW_Q_NODE_BLOCK, ZW_Q_NODE_SAMPLE };
+
+struct zw_node_scan {
+    struct zw_node_history draft;
+    uint32_t generation, ticket;
+    unsigned next;
+    uint8_t tip_hash[32];
+    bool started, waiting, completed, have_tip_hash;
+};
 
 struct zw_chain {
+    uint8_t tip_hash[32];
+    bool have_tip_hash;
     int64_t blocks, headers, tiptime;
     int32_t progress_permille;
     bool application_held;
@@ -203,7 +234,10 @@ struct zw_chain {
     bool provisional, ibd, reports_genesis;
 };
 struct zw_net { int64_t connections, inbound, outbound, version; char subversion[64]; };
-struct zw_info { int64_t connections, version, solps, unlocked_until; bool has_solps, reports_encryption; };
+struct zw_info {
+    int64_t connections, version, solps, unlocked_until;
+    bool has_solps, reports_encryption, names_enabled, names_synced;
+};
 enum zw_ownership_coverage { ZW_OWNERSHIP_UNKNOWN, ZW_OWNERSHIP_UNOBSERVED, ZW_OWNERSHIP_OBSERVED };
 struct zw_wallet {
     int64_t spendable, pending, publicf, immature, total, scanned, behind;
@@ -233,6 +267,14 @@ struct zw_receive_request {
     bool testnet, regtest, transparent;
 };
 struct zw_result {
+    struct zw_tokens *tokens; /* owned until accepted by the model */
+    bool token_index_enabled;
+    int64_t sample_height;
+    char block_query[ZW_BLOCK_HASH];
+    uint32_t block_ticket;
+    struct zw_block block;
+    bool have_node_rate;
+    double node_rate;
     enum zw_query kind;
     uint32_t generation;
     enum zw_err err;
@@ -242,6 +284,7 @@ struct zw_result {
     struct zw_chain chain;
     struct zw_net net;
     struct zw_info info;
+    struct json_value name_rows; /* owned until accepted by the model */
     struct zw_wallet wallet;
     struct zw_balances *bal; /* heap; ownership moves to the model on apply */
     struct zw_activity *act; /* heap; ownership moves to the model on apply (lane P3) */
@@ -268,6 +311,14 @@ enum zw_err zw_q_activity_run(struct zw_rpc *r, struct zw_result *out);
 struct zw_worker;
 struct zw_worker *zw_worker_start(struct gui_window *win, const struct zw_options *o);
 bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation);
+void zw_worker_enqueue_sample(struct zw_worker *w, uint32_t generation, uint32_t ticket, int64_t height);
+bool zw_node_result_current(const struct zw_model *m, const struct zw_result *r);
+bool zw_result_same_endpoint(const struct zw_model *m, const struct zw_result *r);
+bool zw_node_read_number(const struct json_value *v, double *out);
+enum zw_err zw_q_block(struct zw_rpc *rpc, struct zw_result *out);
+void zw_worker_enqueue_block(struct zw_worker *w, enum zw_query kind, uint32_t generation, uint32_t ticket, const char *query);
+bool zw_worker_drop_node_reads(struct zw_worker *w);
+enum zw_err zw_node_query(struct zw_rpc *rpc, struct zw_result *out);
 size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap);
 bool zw_worker_busy(struct zw_worker *w);
 /* ms since the worker last made progress (a finished call or a job start); 0 when idle. */
@@ -287,7 +338,8 @@ enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WAR
                ZW_CONN_AUTH, ZW_CONN_BAD_REPLY, ZW_CONN_ONLINE };
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
-enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW, ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS };
+enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW,
+               ZW_MENU_CONNECTION, ZW_MENU_TXROW, ZW_MENU_STATUS, ZW_MENU_SHORTCUTS };
 
 struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
@@ -309,12 +361,15 @@ struct zw_send; /* the Send page state (zw_send.h) */
 enum zw_act_dialog { ZW_ACT_DLG_NONE, ZW_ACT_DLG_DETAILS, ZW_ACT_DLG_MEMO };
 struct zw_act_view {
     bool loaded, loading, failed;
+    bool search_open;
     uint8_t dialog;             /* enum zw_act_dialog */
     struct zw_tx selected;      /* output facts at the click, independent of live history */
     char selected_memo[ZW_ACT_MEMO_TEXT];
     char err[160];
     char reply[ZW_ACT_ADDR];    /* recipient supplied by the selected memo */
     size_t want;                /* rows the user has asked to have loaded */
+    size_t search_grow_at;      /* scanned + 1 when search last asked for older rows */
+    char search[ZW_ACT_MEMO_TEXT];
 };
 
 struct zw_submitted_tx {
@@ -322,6 +377,15 @@ struct zw_submitted_tx {
 };
 
 struct zw_model {
+    struct zw_tokens *tokens;
+    uint32_t tokens_revision;
+    bool tokens_enabled, tokens_read;
+    bool can_save_report, exporting;
+    struct zw_node_history node_history;
+    struct zw_node_scan node_scan;
+    struct zw_node_blocks node_blocks;
+    bool node_blocks_open;
+    bool node_short_window, node_chart_open;
     enum zw_conn conn;
     enum zw_profile requested; /* --node, for wording before anything answers */
     enum zw_profile launch_profile;
@@ -330,10 +394,12 @@ struct zw_model {
     int fail_count;
     uint32_t generation;
     bool owner_interactive;
+    bool names_failed;
     bool have_chain, have_net, have_wallet, have_info, wallet_cached;
     struct zw_chain chain;
     struct zw_net net;
     struct zw_info info;
+    struct json_value name_rows; /* owned rows from the current local index */
     struct zw_wallet wallet;
     struct zw_balances *bal; /* owned; NULL until both unspent lists answered */
     struct zw_receive rcv;   /* Private addresses already known; Receive does not create one */
@@ -360,6 +426,8 @@ struct zw_model {
 };
 
 void zw_model_init(struct zw_model *m, enum zw_profile requested);
+void zw_node_poll(struct zw_worker *w, struct zw_model *m);
+bool zw_node_apply(struct zw_worker *w, struct zw_model *m, const struct zw_result *r, bool visible);
 void zw_model_free(struct zw_model *m);
 void zw_model_watchdog(struct zw_model *m, uint16_t port);
 /* Returns true when the model changed. Takes r->bal either way. */
@@ -374,6 +442,7 @@ bool zw_home_send_limit_visible(const struct zw_model *m);
 bool zw_ironwood_chain(const struct zw_model *m);
 /* Display and Sapling availability on reported research networks. */
 bool zw_ironwood_release2_chain(const struct zw_model *m);
+bool zw_model_can_export(const struct zw_model *m);
 const char *zw_ironwood_network_name(const struct zw_model *m);
 uint64_t zw_structure_key(const struct zw_model *m, size_t screen);
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap);
@@ -410,6 +479,27 @@ bool zw_receive_request_publish(const struct zw_model *m, struct gui_ui *ui);
 void zw_receive_publish(const struct zw_model *m, struct gui_ui *ui);
 void zw_screen_activity_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m);
+void zw_screen_names_build(struct gui_tree *t, const struct zw_model *m);
+void zw_names_source(struct gui_ui *ui, struct gui_table_source *source, const struct zw_model *m);
+const char *zw_name_row_text(const struct zw_model *m, int64_t row, bool *has_target);
+void zw_names_probe(struct zw_rpc *r, struct zw_info *info);
+enum zw_err zw_names_read(struct zw_rpc *r, struct zw_result *out);
+bool zw_names_available(const struct zw_model *m);
+bool zw_names_apply(struct zw_model *m, struct zw_result *r);
+void zw_names_clear(struct zw_model *m);
+void zw_screen_tokens_build(struct gui_tree *t, const struct zw_model *m);
+void zw_tokens_source(struct gui_ui *ui, struct gui_table_source *source, const struct zw_model *m);
+const char *zw_token_row_id(const struct zw_model *m, int64_t row);
+void zw_token_output_source(struct gui_ui *ui, struct gui_table_source *source, const struct zw_model *m);
+bool zw_tokens_available(const struct zw_model *m);
+bool zw_optional_screen_available(const struct zw_model *m, size_t screen);
+bool zw_tokens_connected(const struct zw_model *m);
+bool zw_tokens_apply(struct zw_model *m, struct zw_result *r);
+void zw_tokens_clear(struct zw_model *m);
+void zw_tokens_tip_changed(struct zw_model *m, const struct zw_chain *chain);
+enum zw_err zw_tokens_query(struct zw_rpc *r, struct zw_result *out);
+enum zw_err zw_rpc_inventory_read(struct zw_rpc *r, const char *method, const char *params,
+                                  struct json_value *v, struct zw_rpc_error *e);
 void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, const char *body);
 /* Bound text for each part of the window (zw_model_publish calls all). */
 void zw_shell_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s);
@@ -446,7 +536,14 @@ void zw_activity_sources(struct gui_ui *ui, const struct zw_model *m);
 void zw_activity_menu(struct gui_tree *t, const struct zw_model *m);
 void zw_activity_dialogs(struct gui_tree *t, const struct zw_model *m);
 void zw_activity_publish(const struct zw_model *m, struct gui_ui *ui);
+const char *zw_activity_row_txid(const struct zw_model *m, int64_t row);
 uint32_t zw_activity_key_bits(const struct zw_model *m);
+void zw_activity_refilter(struct zw_model *m);
+void zw_activity_search_reset_table(struct gui_ui *ui);
+bool zw_activity_search_sync(struct zw_model *m, struct gui_ui *ui);
+bool zw_activity_search_key(struct zw_model *m, struct gui_ui *ui, const struct gui_event *ev);
+bool zw_activity_search_action(struct zw_model *m, struct gui_ui *ui, const char *name);
+void zw_activity_search_close(struct zw_model *m, struct gui_ui *ui);
 bool zw_activity_action(struct zw_model *m, const struct gui_action *act, struct zw_act_effect *fx);
 bool zw_activity_grow(struct zw_model *m, struct gui_ui *ui); /* true: ask the worker for more rows */
 bool zw_activity_apply(struct zw_model *m, struct zw_result *r); /* true when the view changed */

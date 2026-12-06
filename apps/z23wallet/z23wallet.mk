@@ -11,7 +11,8 @@
 Z23WALLET_DIR := apps/z23wallet
 Z23WALLET_APP_SRCS := $(sort $(wildcard $(Z23WALLET_DIR)/src/*.c)) apps/z23android/payment_code.c
 Z23WALLET_SRCS := $(Z23WALLET_APP_SRCS) $(GUI_SRCS) $(GUI_DEP_SRCS) \
-    contexts/commons/packages/zutf8/src/zutf8.c platform/modules/encoding/src/qr.c platform/modules/encoding/src/qrcodegen_backend.c
+    contexts/commons/packages/zutf8/src/zutf8.c platform/modules/encoding/src/qr.c platform/modules/encoding/src/qrcodegen_backend.c \
+    $(addprefix platform/modules/platform/src/,directory_compat.c private_acl_internal.c private_destination.c private_file.c)
 # main.c owns main(); the test binary supplies its own.
 Z23WALLET_TEST_SRCS := $(filter-out $(Z23WALLET_DIR)/src/main.c,$(Z23WALLET_APP_SRCS))
 Z23WALLET_TEST_INCLUDES = -I$(Z23WALLET_DIR)/src
@@ -116,7 +117,7 @@ Z23WALLET_PROFILE_LDFLAGS += $(Z23WALLET_TARGET_FLAGS) $(ZCL_WINDOWS_CLANG_LINKE
 Z23WALLET_UCRT = $(eval Z23WALLET_UCRT := $(shell $(CC) $(Z23WALLET_TARGET_FLAGS) -dM -E -include stdio.h -x c /dev/null 2>/dev/null | grep -c '^.define _UCRT$$\|^.define _UCRT '))$(Z23WALLET_UCRT)
 Z23WALLET_CFLAGS += -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE \
 	$(if $(filter-out 0,$(Z23WALLET_UCRT)),,-D__USE_MINGW_ANSI_STDIO=1)
-Z23WALLET_LIBS = -mwindows -static -luser32 -lgdi32 -lshell32 -lws2_32 -lpthread
+Z23WALLET_LIBS = -mwindows -static -luser32 -lgdi32 -lshell32 -lcomdlg32 -ladvapi32 -lws2_32 -lpthread
 Z23WALLET_WINDRES := $(if $(ZCL_CROSS_TRIPLE),$(ZCL_CROSS_TRIPLE)-windres,windres)
 Z23WALLET_RES := $(Z23WALLET_OBJ_DIR)/z23wallet_res.o
 else
@@ -128,6 +129,7 @@ endif
 
 Z23WALLET_HEADERS := $(wildcard $(Z23WALLET_DIR)/src/*.h $(GUI_DIR)/include/gui/*.h $(GUI_DIR)/src/*.h)
 Z23WALLET_FONT_DIR := $(Z23WALLET_OBJ_DIR)/font-data
+# The host packer verifies both decoding stages before publishing the include.
 $(Z23WALLET_FONT_DIR)/wallet_font_bytes.inc: $(Z23WALLET_DIR)/size/pack_fonts.c $(GUI_DIR)/src/font_block.h \
     vendor/typography/inter_medium_ascii.inc vendor/typography/inter_semibold_ascii.inc
 	@mkdir -p $(dir $@)

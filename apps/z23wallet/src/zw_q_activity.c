@@ -164,9 +164,22 @@ static enum zw_err call_arr(struct zw_rpc *r, const char *method, const char *pa
 }
 
 /* One job: the connection, where its result goes and what it may still spend. */
-struct job { struct zw_rpc *r; struct zw_result *out; uint64_t t0; int budget; };
+struct job { struct zw_rpc *r; struct zw_result *out; uint64_t t0; int budget; bool exporting; };
 
-static bool time_up(const struct job *j) { return zw_monotonic_ms() - j->t0 >= atomic_load(&g_job_ms); }
+static bool time_up(const struct job *j)
+{
+    return zw_monotonic_ms() - j->t0 >= (j->exporting ? 60000u : atomic_load(&g_job_ms));
+}
+
+static int lookup_budget(const struct job *j)
+{
+    return j->exporting ? (int)ZW_ACT_MAX : atomic_load(&g_lookups);
+}
+
+static uint64_t history_stamp(const struct job *j)
+{
+    return j->exporting ? 1 : atomic_load(&g_stamp);
+}
 
 /* Who answers: a cache entry made against another node, profile or network is not ours. */
 static uint32_t ep_ident(const struct zw_rpc *r)
@@ -295,7 +308,9 @@ static enum zw_err fetch_page(struct job *j, struct hist *h, size_t take)
     size_t n = json_size(&v);
     if (e == ZW_OK && n > take + overlap) e = bad(j->out, "listtransactions page too large");
     if (e == ZW_OK) e = check_boundary(j, h, &v);
+    size_t previous = h->n;
     if (e == ZW_OK) e = append_page(h, &v, n - overlap);
+    if (e == ZW_OK && j->exporting && h->n - previous != n - overlap) e = bad(j->out, "Invalid transaction history row");
     if (e == ZW_OK) h->end = n < take + overlap;
     json_free(&v);
     return e;
@@ -330,7 +345,7 @@ static int64_t hist_to_act(const struct hist *h, size_t want, struct zw_activity
 static enum zw_err list_phase(struct job *j, size_t want, struct zw_activity *act, int64_t *oldest)
 {
     struct hist *h = &j->r->history_cache->history;
-    uint64_t stamp = atomic_load(&g_stamp);
+    uint64_t stamp = history_stamp(j);
     if (h->stamp != stamp) {
         hist_free(h);
         h->stamp = stamp;
@@ -388,7 +403,7 @@ static enum zw_err lookup_tx(struct job *j, const char *txid, uint64_t stamp, st
         info->confs = confs_of(&v);
         info->expired = !strcmp(jstr(&v, "status"), "expired");
         info->unknown = false;
-    } else if (e == ZW_ERR_RPC && j->out->rpc.code == -5 &&
+    } else if (!j->exporting && e == ZW_ERR_RPC && j->out->rpc.code == -5 &&
                !strcmp(j->out->rpc.message, "Invalid or non-wallet transaction id")) {
         info->unknown = true;
         j->out->rpc = (struct zw_rpc_error){0};
@@ -409,11 +424,11 @@ static enum zw_err lookup_tx(struct job *j, const char *txid, uint64_t stamp, st
 static const struct tx_info *tx_facts(struct job *j, const char *txid, bool *unknown,
                                       enum zw_err *e)
 {
-    uint64_t stamp = atomic_load(&g_stamp);
+    uint64_t stamp = history_stamp(j);
     struct tx_info *c = cache_slot(j->r->history_cache, stamp, txid);
     if (!c) { *e = ZW_ERR_NOMEM; return NULL; }
     if (!c->used || c->stamp != stamp) {
-        if (j->budget <= 0 || (j->budget < atomic_load(&g_lookups) && time_up(j))) return NULL;
+        if (j->budget <= 0 || (j->budget < lookup_budget(j) && time_up(j))) return NULL;
         j->budget--;
         *e = lookup_tx(j, txid, stamp, c);
         if (*e != ZW_OK) return NULL;
@@ -454,11 +469,12 @@ static void sweep_free(struct shielded_sweep *s)
     free(s);
 }
 
-static bool z_add(struct z_list *l, const char *zaddr, const struct json_value *it)
+static bool z_add(struct z_list *l, const char *zaddr, const struct json_value *it, bool strict)
 {
-    if (it->type != JSON_OBJ || !txid_ok(jstr(it, "txid")) || flag(it, "change")) return true; /* change is not a payment to you */
+    if (it->type != JSON_OBJ || !txid_ok(jstr(it, "txid"))) return !strict;
+    if (flag(it, "change")) return true; /* change is not a payment to you */
     int64_t zat = 0;
-    if (!zw_act_signed_amount(json_get(it, "amount"), &zat)) return true;
+    if (!zw_act_signed_amount(json_get(it, "amount"), &zat)) return !strict;
     if (l->n >= ZW_ACT_MAX) { l->limited = true; return true; }
     if (l->n == l->cap) {
         size_t cap = l->cap ? l->cap * 2 : 64;
@@ -488,7 +504,7 @@ static enum zw_err z_one(struct job *j, struct z_list *l, const char *zaddr)
     enum zw_err e = call_arr(j->r, "z_listreceivedbyaddress", params, &v, j->out);
     size_t start = l->n, pool_start = l->memos.pool_used;
     for (size_t k = 0; e == ZW_OK && k < json_size(&v); k++)
-        if (!z_add(l, zaddr, json_at(&v, k))) e = ZW_ERR_NOMEM;
+        if (!z_add(l, zaddr, json_at(&v, k), j->exporting)) e = ZW_ERR_NOMEM;
     if (e != ZW_OK) {
         l->n = start;
         l->memos.pool_used = pool_start;
@@ -501,7 +517,7 @@ static enum zw_err sweep_start(struct job *j, struct shielded_sweep **slot)
 {
     struct shielded_sweep *s = zcl_calloc(1, sizeof(*s), "zw_shielded_sweep");
     if (!s) return ZW_ERR_NOMEM;
-    s->stamp = atomic_load(&g_stamp);
+    s->stamp = history_stamp(j);
     enum zw_err e = call_arr(j->r, "z_listaddresses", "[]", &s->addresses, j->out);
     if (e != ZW_OK) { sweep_free(s); return e; }
     if (*slot) {
@@ -522,9 +538,9 @@ static enum zw_err z_collect(struct job *j, struct shielded_sweep *s)
         const struct json_value *a = json_at(&s->addresses, s->next);
         if (a && a->type == JSON_STR && zaddr_ok(a->val.s)) {
             enum zw_err e = z_one(j, &s->receives, a->val.s);
-            if (e == ZW_ERR_RPC) s->missing = true;
+            if (!j->exporting && e == ZW_ERR_RPC) s->missing = true;
             else if (e != ZW_OK) return e;
-        }
+        } else if (j->exporting) return bad(j->out, "Invalid shielded address in wallet list");
         s->next++;
         if (time_up(j)) break;
     }
@@ -534,7 +550,7 @@ static enum zw_err z_collect(struct job *j, struct shielded_sweep *s)
 
 static enum zw_err resolve_receives(struct job *j, struct shielded_sweep *s)
 {
-    j->budget = atomic_load(&g_lookups);
+    j->budget = lookup_budget(j);
     while (s->resolved < s->receives.n) {
         struct z_recv *z = &s->receives.e[s->resolved];
         bool unknown = false;
@@ -571,7 +587,7 @@ static bool sweep_complete(const struct shielded_sweep *s) { return s->done && s
 static enum zw_err z_rows(struct job *j, struct zw_activity *act, int64_t oldest)
 {
     struct shielded_sweep **slot = &j->r->history_cache->sweep;
-    bool refresh = *slot && sweep_complete(*slot) && (*slot)->stamp != atomic_load(&g_stamp);
+    bool refresh = *slot && sweep_complete(*slot) && (*slot)->stamp != history_stamp(j);
     enum zw_err e = !*slot || refresh ? sweep_start(j, slot) : ZW_OK;
     if (e != ZW_OK) return e;
     struct shielded_sweep *s = *slot;
@@ -592,55 +608,51 @@ static enum zw_err z_rows(struct job *j, struct zw_activity *act, int64_t oldest
 static bool store_path(bool testnet, char *out, size_t cap)
 {
     const char *name = testnet ? "testnet-senttxstore.dat" : "senttxstore.dat";
-    char base[ZW_PATH - 32];
+    const char *key, *suffix;
+    /* A set but empty profile must never fall back to the real profile. */
 #if defined(_WIN32)
-    /* Preserve set-but-empty refusal while decoding Unicode Windows paths as UTF-8. */
-    if (_wgetenv(L"ZCLWALLET_PROFILE_DIR") != NULL) {
-        if (!zw_env_utf8("ZCLWALLET_PROFILE_DIR", base, sizeof(base))[0]) return false;
-        snprintf(out, cap, "%s/appdata/%s", base, name);
-        return true;
-    }
-    char a[ZW_PATH - 64];
-    if (!zw_env_utf8("APPDATA", a, sizeof(a))[0]) return false;
-    snprintf(base, sizeof(base), "%s/zcl-qt-wallet-org/zcl-qt-wallet", a);
+    bool explicit_profile = _wgetenv(L"ZCLWALLET_PROFILE_DIR") != NULL;
 #else
-    const char *prof = getenv("ZCLWALLET_PROFILE_DIR");
-    /* A profile directory that is set but empty is a mistake, never the real profile
-     * (beta13's profilepaths.h refuses it too): an isolated run cannot reach real data. */
-    if (prof) {
-        if (!prof[0]) return false;
-        snprintf(out, cap, "%s/appdata/%s", prof, name);
-        return true;
-    }
-#if defined(__APPLE__)
-    const char *h = getenv("HOME");
-    if (!h || !h[0]) return false;
-    snprintf(base, sizeof(base), "%s/Library/Application Support/zcl-qt-wallet-org/zcl-qt-wallet", h);
+    bool explicit_profile = getenv("ZCLWALLET_PROFILE_DIR") != NULL;
+#endif
+    if (explicit_profile) {
+        key = "ZCLWALLET_PROFILE_DIR";
+        suffix = "/appdata";
+    } else {
+#if defined(_WIN32)
+        key = "APPDATA";
+        suffix = "/zcl-qt-wallet-org/zcl-qt-wallet";
+#elif defined(__APPLE__)
+        key = "HOME";
+        suffix = "/Library/Application Support/zcl-qt-wallet-org/zcl-qt-wallet";
 #else
-    const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
-    if (x && x[0]) snprintf(base, sizeof(base), "%s/zcl-qt-wallet-org/zcl-qt-wallet", x);
-    else if (h && h[0]) snprintf(base, sizeof(base), "%s/.local/share/zcl-qt-wallet-org/zcl-qt-wallet", h);
-    else return false;
+        const char *xdg = getenv("XDG_DATA_HOME");
+        bool xdg_set = xdg && *xdg;
+        key = xdg_set ? "XDG_DATA_HOME" : "HOME";
+        suffix = xdg_set ? "/zcl-qt-wallet-org/zcl-qt-wallet" : "/.local/share/zcl-qt-wallet-org/zcl-qt-wallet";
 #endif
-#endif
-    snprintf(out, cap, "%s/%s", base, name);
-    return true;
+    }
+    char base[ZW_PATH];
+    if (!zw_env_utf8(key, base, sizeof(base))[0]) return false;
+    int n = snprintf(out, cap, "%s%s/%s", base, suffix, name);
+    return n > 0 && (size_t)n < cap;
 }
 
-static char *slurp(const char *path, size_t *len)
+static enum zw_err read_store(const char *path, char **buf, size_t *len)
 {
+    errno = 0;
     FILE *f = zw_fopen_read(path);
-    if (!f) return NULL;
-    char *buf = zcl_malloc(STORE_MAX + 1, "zw_sentstore");
-    size_t n = buf ? fread(buf, 1, STORE_MAX, f) : 0;
+    if (!f) return errno == ENOENT ? ZW_OK : ZW_ERR_IO;
+    *buf = zcl_malloc(STORE_MAX + 1, "zw_sentstore");
+    if (!*buf) { fclose(f); return ZW_ERR_NOMEM; }
+    *len = fread(*buf, 1, STORE_MAX + 1, f);
+    bool ok = !ferror(f) && *len <= STORE_MAX;
     fclose(f);
-    if (!buf) return NULL;
-    buf[n] = 0;
-    *len = n;
-    return buf;
+    if (ok) (*buf)[*len] = 0;
+    return ok ? ZW_OK : ZW_ERR_IO;
 }
 
-static void sent_row(const struct json_value *e, struct zw_tx *t)
+static bool sent_row(const struct json_value *e, struct zw_tx *t)
 {
     memset(t, 0, sizeof(*t));
     t->kind = ZW_TX_SENT;
@@ -649,11 +661,12 @@ static void sent_row(const struct json_value *e, struct zw_tx *t)
     cpy(t->addr, sizeof(t->addr), jstr(e, "address"));
     t->time = zw_geti(e, "datetime", 0);
     int64_t amount = 0, fee = 0;
-    (void)zw_act_signed_amount(json_get(e, "amount"), &amount);
-    (void)zw_act_signed_amount(json_get(e, "fee"), &fee);
+    bool amount_ok = zw_act_signed_amount(json_get(e, "amount"), &amount);
+    bool fee_ok = zw_act_signed_amount(json_get(e, "fee"), &fee);
     t->zat = amount + fee;
     t->from_known = true;
     t->from_shielded = jstr(e, "from")[0] == 'z';
+    return amount_ok && fee_ok && strlen(jstr(e, "address")) < sizeof(t->addr);
 }
 
 /* One store entry: its facts from the node, then its row. */
@@ -662,8 +675,9 @@ static enum zw_err sent_one(struct job *j, struct zw_activity *act, const struct
     struct zw_tx t;
     enum zw_err e = ZW_OK;
     bool unknown = false;
-    if (!it || it->type != JSON_OBJ || !txid_ok(jstr(it, "txid"))) return ZW_OK;
-    sent_row(it, &t);
+    if (!it || it->type != JSON_OBJ || !txid_ok(jstr(it, "txid")))
+        return j->exporting ? bad(j->out, "Invalid entry in local transaction history") : ZW_OK;
+    if (!sent_row(it, &t) && j->exporting) return bad(j->out, "Invalid local payment amount or address");
     const struct tx_info *c = tx_facts(j, t.txid, &unknown, &e);
     if (!c) {
         if (e == ZW_OK && !unknown) act->partial = true;
@@ -676,29 +690,53 @@ static enum zw_err sent_one(struct job *j, struct zw_activity *act, const struct
 
 static enum zw_err sent_rows(struct job *j, struct zw_activity *act)
 {
-    char path[ZW_PATH], *text;
+    char path[ZW_PATH], *text = NULL;
     size_t len = 0;
-    if (!store_path(j->r->ep.testnet || j->r->ep.regtest, path, sizeof(path)) || !(text = slurp(path, &len)))
-        return ZW_OK; /* no store: nothing was ever sent from a z-address here */
-    struct json_value v;
-    json_init(&v);
-    enum zw_err e = ZW_OK;
-    j->budget = atomic_load(&g_lookups);
-    if (json_read(&v, text, len) && v.type == JSON_ARR)
-        for (size_t i = 0; e == ZW_OK && i < json_size(&v) && i < ZW_ACT_MAX; i++) e = sent_one(j, act, json_at(&v, i));
+    if (!store_path(j->r->ep.testnet || j->r->ep.regtest, path, sizeof(path)))
+        return j->exporting ? bad(j->out, "Local transaction history path unavailable") : ZW_OK;
+    enum zw_err e = read_store(path, &text, &len);
+    if (e != ZW_OK || !text) { free(text); return j->exporting ? e : ZW_OK; }
+    struct json_value v = {0};
+    j->budget = lookup_budget(j);
+    if (!json_read(&v, text, len) || v.type != JSON_ARR || (j->exporting && json_size(&v) > ZW_ACT_MAX))
+        e = j->exporting ? bad(j->out, "Invalid local transaction history") : ZW_OK;
+    else for (size_t i = 0; e == ZW_OK && i < json_size(&v) && i < ZW_ACT_MAX; i++)
+        e = sent_one(j, act, json_at(&v, i));
     json_free(&v);
     free(text);
     return e;
 }
 
+/* Re-read every offset against the original row. A replacement inside a
+ * previously returned page leaves the overlap with its neighbour unchanged. */
+static enum zw_err verify_legacy_pages(struct job *j)
+{
+    const struct hist *first = &j->r->history_cache->history;
+    struct hist second = {0};
+    enum zw_err e = ZW_OK;
+    while (e == ZW_OK && !second.end) {
+        size_t start = second.raw;
+        second.n = 0; /* reuse one page of storage while retaining its raw boundary */
+        if (time_up(j)) { e = bad(j->out, "Timed out verifying transaction history"); break; }
+        e = fetch_page(j, &second, ZW_ACT_PAGE);
+        if (e == ZW_OK && (second.raw > first->n ||
+            (second.n && memcmp(second.rows, first->rows + start, second.n * sizeof(*first->rows)))))
+            e = bad(j->out, "Wallet history changed while exporting");
+    }
+    if (e == ZW_OK && second.raw != first->n) e = bad(j->out, "Wallet history changed while exporting");
+    hist_free(&second);
+    return e;
+}
+
 static enum zw_err legacy_history(struct job *j, struct zw_activity *act)
 {
-    size_t want = atomic_load(&g_want);
+    size_t want = j->exporting ? ZW_ACT_MAX : atomic_load(&g_want);
     want = want < ZW_ACT_PAGE ? ZW_ACT_PAGE : want > ZW_ACT_MAX ? ZW_ACT_MAX : want;
     int64_t oldest = INT64_MAX;
     enum zw_err e = list_phase(j, want, act, &oldest);
     if (e == ZW_OK) e = z_rows(j, act, oldest);
     if (e == ZW_OK && j->r->ep.profile == ZW_PROFILE_ZCLASSICD) e = sent_rows(j, act);
+    if (e == ZW_OK && j->exporting && !act->more && !act->cut) e = verify_legacy_pages(j);
     return e;
 }
 
@@ -784,10 +822,11 @@ static enum zw_err z23_detail(struct job *j, struct zw_activity *page, size_t in
 
 static enum zw_err z23_attach_memos(struct job *j, struct native_history *h)
 {
-    int budget = Z23_DETAILS_PER_JOB;
+    int limit = j->exporting ? (int)ZW_ACT_MAX : Z23_DETAILS_PER_JOB;
+    int budget = limit;
     while (h->detail < h->page.n) {
         if (h->needs_detail[h->detail]) {
-            if (budget == 0 || (budget < Z23_DETAILS_PER_JOB && time_up(j))) break;
+            if (budget == 0 || (budget < limit && time_up(j))) break;
             enum zw_err e = z23_detail(j, &h->page, h->detail);
             if (e != ZW_OK) return e;
             budget--;
@@ -927,6 +966,9 @@ static enum zw_err z23_page(struct job *j, struct native_history *h)
     if (e == ZW_OK && !strcmp(jstr(&v, "shielded_state"), "keys_unavailable"))
         h->page.shielded_unavailable = true;
     if (e == ZW_OK && (!list || list->type != JSON_ARR)) e = bad(j->out, "wallethistory");
+    if (e == ZW_OK && j->exporting && (strcmp(jstr(&v, "shielded_state"), "ok") ||
+        !int_in_range(json_get(&v, "count"), (int64_t)json_size(list), (int64_t)json_size(list))))
+        e = bad(j->out, "Cannot verify native transaction history coverage");
     if (e == ZW_OK) e = z23_rows_of(h, list, limit, j->out);
     if (e == ZW_OK) e = advance_cursor(&v, h->cursor, j->out);
     json_free(&v);
@@ -951,10 +993,10 @@ static enum zw_err native_read(struct job *j, struct native_history *h, size_t w
 
 static enum zw_err z23_history(struct job *j, struct zw_activity *act)
 {
-    size_t want = atomic_load(&g_want);
+    size_t want = j->exporting ? ZW_ACT_MAX : atomic_load(&g_want);
     want = want < Z23_PAGE ? Z23_PAGE : want > ZW_ACT_MAX ? ZW_ACT_MAX : want;
     struct zw_history_cache *cache = j->r->history_cache;
-    uint64_t stamp = atomic_load(&g_stamp);
+    uint64_t stamp = history_stamp(j);
     struct native_history *h = cache->native;
     if (h && h->stamp != stamp) {
         native_free(h);
@@ -1034,25 +1076,81 @@ static bool prepare_cache(struct zw_rpc *r, uint32_t generation)
     return true;
 }
 
-enum zw_err zw_q_activity_run(struct zw_rpc *r, struct zw_result *out)
+static enum zw_err read_activity(struct zw_rpc *r, struct zw_result *out, bool exporting)
 {
-    if (!zw_rpc_ensure(r)) { out->rpc.kind = ZW_ERR_SEARCHING; return ZW_ERR_SEARCHING; }
     if (!prepare_cache(r, out->generation)) return ZW_ERR_NOMEM;
     struct zw_activity *act = zcl_calloc(1, sizeof(*act), "zw_activity");
     if (!act) return ZW_ERR_NOMEM;
-    struct job j = { r, out, zw_monotonic_ms(), atomic_load(&g_lookups) };
+    struct job j = { .r = r, .out = out, .t0 = zw_monotonic_ms(), .exporting = exporting };
+    j.budget = lookup_budget(&j);
     enum zw_err e = history(&j, &act);
     if (!cache_matches(r, out->generation)) {
         zw_activity_cache_free(r);
         e = bad(out, "wallet connection changed while reading activity");
     }
+    if (exporting && e == ZW_OK && !zw_activity_complete(act))
+        e = bad(out, "Full transaction history is unavailable");
     if (e != ZW_OK) { zw_activity_free(act); return e; }
     zw_activity_finish(act);
-    if (act->fp == (uint64_t)atomic_load(&g_known_fp) && !act->partial && !act->cut) {
+    if (!exporting && act->fp == (uint64_t)atomic_load(&g_known_fp) && !act->partial && !act->cut) {
         zw_activity_free(act);
         out->act_same = true;
         return ZW_OK;
     }
     out->act = act;
     return ZW_OK;
+}
+
+struct export_tip {
+    char chain[sizeof(((struct zw_chain *)0)->chain)];
+    uint8_t hash[32];
+    int64_t blocks, time;
+};
+
+static enum zw_err read_export_tip(struct zw_rpc *r, struct zw_result *out, struct export_tip *tip)
+{
+    struct json_value reply = {0};
+    enum zw_err e = zw_rpc_call(r, "getblockchaininfo", "[]", &reply, &out->rpc);
+    const char *chain = jstr(&reply, "chain");
+    const struct json_value *blocks = json_get(&reply, "blocks");
+    if (e == ZW_OK && (!chain[0] || strlen(chain) >= sizeof(tip->chain) ||
+        !int_in_range(blocks, 0, INT64_MAX) ||
+        !zcl_hex_decode(jstr(&reply, "bestblockhash"), tip->hash, sizeof(tip->hash))))
+        e = bad(out, "Node did not identify the chain tip for export");
+    if (e == ZW_OK) {
+        memcpy(tip->chain, chain, strlen(chain) + 1);
+        tip->blocks = blocks->val.i;
+        tip->time = zw_geti(&reply, "tiptime", zw_geti(&reply, "mediantime", 0));
+    }
+    json_free(&reply);
+    return e;
+}
+
+static enum zw_err read_export(struct zw_rpc *r, struct zw_result *out)
+{
+    struct export_tip first, last;
+    enum zw_err e = read_export_tip(r, out, &first);
+    if (e != ZW_OK) return e;
+    out->chain = (struct zw_chain){0};
+    memcpy(out->chain.chain, first.chain, strlen(first.chain) + 1);
+    const struct zw_model network = {.have_chain = true, .chain = out->chain, .requested = r->opt->profile};
+    if (network.requested == ZW_PROFILE_RELEASE2 || zw_ironwood_network_name(&network))
+        return bad(out, "Full Ironwood transaction history is unavailable");
+    zw_activity_cache_free(r);
+    e = read_activity(r, out, true);
+    if (e != ZW_OK) return e;
+    e = read_export_tip(r, out, &last);
+    if (e == ZW_OK && (strcmp(first.chain, last.chain) || first.blocks != last.blocks ||
+        first.time != last.time || memcmp(first.hash, last.hash, sizeof(first.hash)) ||
+        !cache_matches(r, out->generation)))
+        e = bad(out, "Wallet chain changed while exporting");
+    if (e != ZW_OK) zw_result_release(out);
+    return e;
+}
+
+enum zw_err zw_q_activity_run(struct zw_rpc *r, struct zw_result *out)
+{
+    if (!zw_rpc_ensure(r)) { out->rpc.kind = ZW_ERR_SEARCHING; return ZW_ERR_SEARCHING; }
+    if (r->opt->export_history) return read_export(r, out);
+    return read_activity(r, out, false);
 }

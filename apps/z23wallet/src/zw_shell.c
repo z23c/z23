@@ -131,7 +131,36 @@ static void status_menu(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
-static void menu_popup(struct gui_tree *t, const struct zw_model *m)
+static void shortcuts_dialog(struct gui_tree *t)
+{
+    gui_dialog(t, "shortcuts", "Keyboard shortcuts", "menu.close");
+    gui_attr(t, GUI_A_W, 500);
+    static const struct { const char *title, *keys; } groups[] = {
+        { "Navigation", "Ctrl+1 to Ctrl+5   Home, Send, Receive, Activity, Advanced\n"
+                        "Alt+F/E/H + arrow keys   Navigate menus" },
+        { "Actions", "F5 / Ctrl+R   Refresh\nCtrl+F   Find in Activity\n"
+                     "Ctrl+E   Export CSV\nCtrl+L   Open Block Lookup" },
+        { "Copy & Edit", "Ctrl+C   Copy selected address, name target, ID, or text\n"
+                         "Ctrl+Shift+C   Copy address on Receive\n"
+                         "Ctrl+Backspace / Ctrl+Delete   Delete a word\nEsc   Close or clear" },
+    };
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+        gui_box(t, NULL, GUI_COL, GS_BODY);
+        gui_attr(t, GUI_A_GAP, 4);
+        gui_text(t, NULL, GS_AMOUNT, groups[i].title);
+        gui_text(t, NULL, GS_MUTED, groups[i].keys);
+        gui_flag(t, GUI_F_WRAP);
+        gui_end(t);
+    }
+    gui_box(t, NULL, GUI_ROW, GS_BODY);
+    gui_spacer(t, 1);
+    gui_button(t, "shortcuts_ok", GS_BUTTON_PRIMARY, "OK", "menu.close");
+    gui_flag(t, GUI_F_DEFAULT);
+    gui_end(t);
+    gui_end(t);
+}
+
+static void menu_popup(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
     char label[96];
     switch (m->menu) {
@@ -139,13 +168,16 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
         gui_dialog(t, "menu_file_pop", "", "menu.close");
         gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
         gui_menu_item(t, "mf_backup", "Back up my wallet\xE2\x80\xA6 (coming)", "menu.none", false);
-        gui_menu_item(t, "mf_export", "Export transactions (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_export", m->exporting ? "Cancel transaction export" : "Export transactions\xE2\x80\xA6",
+                      "menu.export", zw_model_can_export(m));
         gui_menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
         gui_menu_item(t, "mf_exit", "Exit", "app.exit", true);
         gui_end(t);
         break;
     case ZW_MENU_EDIT:
         gui_dialog(t, "menu_edit_pop", "", "menu.close");
+        if (screen == ZW_SCREEN_ACTIVITY)
+            gui_menu_item(t, "me_find", "Find in Activity", "activity.find", true);
         gui_menu_item(t, "me_book", "Address book", "menu.book", true);
         gui_menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
         if (m->send && m->owner_interactive)
@@ -157,8 +189,10 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
     case ZW_MENU_HELP:
         gui_dialog(t, "menu_help_pop", "", "menu.close");
         gui_menu_item(t, "mh_about", "About", "help.about", true);
+        gui_menu_item(t, "mh_shortcuts", "Keyboard shortcuts", "help.shortcuts", true);
         gui_end(t);
         break;
+    case ZW_MENU_SHORTCUTS: shortcuts_dialog(t); break;
     case ZW_MENU_ROW:
         gui_dialog(t, "h_balances_pop", "", "menu.close");
         gui_menu_item(t, "mr_copy", "Copy address", "row.copy", true);
@@ -192,7 +226,20 @@ static void about_dialog(struct gui_tree *t)
 
 /* ---- rail ---- */
 
-static void rail(struct gui_tree *t, size_t screen)
+static void rail_item(struct gui_tree *t, size_t screen, size_t i)
+{
+    char id[GUI_ID_MAX], act[GUI_ID_MAX];
+    bool adv = i == ZW_SCREEN_ADVANCED, on = i == screen;
+    snprintf(id, sizeof(id), "nav_%s", zw_screens[i].name);
+    snprintf(act, sizeof(act), "nav.%s", zw_screens[i].name);
+    if (adv) gui_spacer(t, 1);
+    gui_button(t, id, adv ? (on ? GS_NAV_ADV_ACTIVE : GS_NAV_ADV) : (on ? GS_NAV_ITEM_ACTIVE : GS_NAV_ITEM),
+               zw_screens[i].label, act);
+    gui_attr(t, GUI_A_W, 152);
+    gui_attr(t, GUI_A_H, adv ? 42 : 48);
+}
+
+static void rail(struct gui_tree *t, size_t screen, const struct zw_model *m)
 {
     gui_box(t, "rail", GUI_COL, GS_RAIL);
     gui_attr(t, GUI_A_W, 168);
@@ -200,17 +247,10 @@ static void rail(struct gui_tree *t, size_t screen)
     gui_attr(t, GUI_A_GAP, 6);
     gui_spacer(t, 0);
     gui_attr(t, GUI_A_H, 2); /* 8 pad + 2 + 6 gap: the first item sits 16 below the top */
-    for (size_t i = 0; i < ZW_SCREEN_COUNT; i++) {
-        char id[GUI_ID_MAX], act[GUI_ID_MAX];
-        bool adv = i == ZW_SCREEN_ADVANCED, on = i == screen;
-        snprintf(id, sizeof(id), "nav_%s", zw_screens[i].name);
-        snprintf(act, sizeof(act), "nav.%s", zw_screens[i].name);
-        if (adv) gui_spacer(t, 1);
-        gui_button(t, id, adv ? (on ? GS_NAV_ADV_ACTIVE : GS_NAV_ADV) : (on ? GS_NAV_ITEM_ACTIVE : GS_NAV_ITEM),
-                   zw_screens[i].label, act);
-        gui_attr(t, GUI_A_W, 152);
-        gui_attr(t, GUI_A_H, adv ? 42 : 48);
-    }
+    for (size_t i = 0; i < ZW_SCREEN_ADVANCED; i++) rail_item(t, screen, i);
+    if (zw_names_available(m)) rail_item(t, screen, ZW_SCREEN_NAMES);
+    if (zw_tokens_available(m)) rail_item(t, screen, ZW_SCREEN_TOKENS);
+    rail_item(t, screen, ZW_SCREEN_ADVANCED);
     gui_spacer(t, 0);
     gui_attr(t, GUI_A_H, 2);
     gui_end(t);
@@ -261,15 +301,22 @@ static void network_banner(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+bool zw_optional_screen_available(const struct zw_model *m, size_t screen)
+{
+    if (screen == ZW_SCREEN_NAMES) return zw_names_available(m);
+    if (screen == ZW_SCREEN_TOKENS) return zw_tokens_available(m);
+    return true;
+}
+
 void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
-    if (screen >= ZW_SCREEN_COUNT) screen = ZW_SCREEN_HOME;
+    if (screen >= ZW_SCREEN_COUNT || !zw_optional_screen_available(m, screen)) screen = ZW_SCREEN_HOME;
     gui_tree_begin(t);
     gui_box(t, "root", GUI_COL, GS_SCREEN);
     menubar(t);
     gui_box(t, "body", GUI_ROW, GS_SCREEN);
     gui_attr(t, GUI_A_GROW, 1);
-    rail(t, screen);
+    rail(t, screen, m);
     gui_box(t, "page", GUI_COL, GS_PAGE);
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_PAD, 12);
@@ -279,7 +326,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     gui_end(t);
     gui_end(t);
     statusbar(t, m);
-    menu_popup(t, m);
+    menu_popup(t, m, screen);
     if (m->about_open) about_dialog(t);
     if (screen == ZW_SCREEN_ACTIVITY) zw_activity_dialogs(t, m);
     gui_end(t);

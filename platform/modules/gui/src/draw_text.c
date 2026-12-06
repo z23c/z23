@@ -42,13 +42,17 @@ static double gui_sqrt_compat(double v)
 #include <pthread.h>
 #include "font_block.h"
 #include "wallet_font_bytes.inc"
+static_assert(sizeof(gui_font_stream) == (GUI_FONT_STREAM_BITS + 7) / 8);
 static uint8_t inter_bytes[GUI_FONT_BYTES];
 static bool inter_loaded;
 static pthread_once_t inter_once = PTHREAD_ONCE_INIT;
 
 static void unpack_inter(void)
 {
-    inter_loaded = font_block_decode(gui_font_block, sizeof(gui_font_block), inter_bytes, sizeof(inter_bytes));
+    static uint8_t lz4[GUI_FONT_LZ4_BYTES];
+    inter_loaded = font_huffman_decode(gui_font_stream, GUI_FONT_STREAM_BITS,
+                                       gui_font_counts, gui_font_symbols, lz4, sizeof(lz4)) &&
+                   font_block_decode(lz4, sizeof(lz4), inter_bytes, sizeof(inter_bytes));
 }
 
 static const uint8_t *font_bytes(int strong)

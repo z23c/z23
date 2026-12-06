@@ -274,6 +274,15 @@ void gui_table(struct gui_tree *t, const char *id, const char *bind,
     if (!put_str(n->bind, sizeof(n->bind), bind)) fail(t, "bind key too long");
 }
 
+void gui_canvas(struct gui_tree *t, const char *id, gui_canvas_paint_fn paint, const void *ctx)
+{
+    struct gui_node *n = add(t, GUI_CANVAS, id, GS_BODY);
+    if (!n) return;
+    if (!paint) { fail(t, "missing canvas painter"); return; }
+    n->canvas_paint = paint;
+    n->canvas_ctx = ctx;
+}
+
 void gui_progress(struct gui_tree *t, const char *id, const char *bind)
 {
     add_bound(t, GUI_PROGRESS, id, GS_BODY, bind);
@@ -409,7 +418,7 @@ int gui_tree_find(const struct gui_tree *t, const char *id)
 /* ---- dump ------------------------------------------------------------ */
 
 static const char *const k_kind[] = { "box", "text", "button", "input", "table",
-    "progress", "qr", "tabs", "spacer", "dialog", "menu", "split" };
+    "progress", "qr", "tabs", "spacer", "dialog", "menu", "split", "canvas" };
 static const char *const k_style[GS_COUNT] = { "screen", "card", "card_warn",
     "title", "body", "muted", "hero", "amount", "badge_private", "badge_public",
     "badge_danger", "button", "button_primary", "button_danger", "input",

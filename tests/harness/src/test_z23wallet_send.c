@@ -1683,6 +1683,27 @@ static void sv_page_flow(void)
     page_down(&p);
 }
 
+static void page_recipient_network(void)
+{
+    struct page p;
+    if (!page_up(&p, "home_synced", false, 1.0f)) {
+        CHECK("native Send network fixture starts", false);
+        page_down(&p);
+        return;
+    }
+    type(&p, "s_addr1", ZR);
+    CHECK("native mainnet paints a checksummed regtest recipient invalid",
+          p.n.m.profile == ZW_PROFILE_Z23 && node_style(&p, "s_addr1", GS_INPUT_INVALID));
+    snprintf(p.n.m.chain.chain, sizeof(p.n.m.chain.chain), "regtest");
+    page_frame(&p, NULL);
+    CHECK("changing the observed chain revalidates the same draft recipient",
+          node_style(&p, "s_addr1", GS_INPUT_VALID));
+    type(&p, "s_addr1", T1);
+    CHECK("native regtest paints a mainnet transparent recipient invalid",
+          node_style(&p, "s_addr1", GS_INPUT_INVALID));
+    page_down(&p);
+}
+
 static void page_review_handover(void)
 {
     struct page p;
@@ -2438,6 +2459,7 @@ int test_z23wallet_send(void)
     sv_runner_executing();
     page_beta15_lock();
     sv_page_flow();
+    page_recipient_network();
     page_custom_fees();
     page_activity_reply();
     page_review_handover();

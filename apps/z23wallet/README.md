@@ -4,6 +4,13 @@
 
 Track Windows behavior against the pinned reference in the [beta15 wallet parity checklist](BETA15.md).
 
+Open **Advanced** to see the connected node's network hashrate history. The wallet
+requests up to 36 estimates, each covering 32 blocks, and plots the replies from
+oldest to newest. The time axis uses beta15's 75-second target block interval.
+Leaving Advanced stops further sampling. F5 refreshes the estimates.
+Use **Cycle samples** to inspect individual observations. Open **Latest blocks
+and lookup** to look up a block by height or full hash and copy its hash.
+
 A lightweight wallet window for a Z23 node or a legacy zclassicd, 100% C23: no
 C++, no Qt, no JavaScript, no web view. It draws its own pixels through
 `platform/modules/gui` and talks to the node over loopback JSON-RPC. It links
@@ -119,7 +126,15 @@ rejected, so a "not found" screen always lists what was searched.
   getpeerinfo, getnetworksolps, getwalletinfo, getwalletsummary,
   z_gettotalbalance, listunspent, z_listunspent, z_listaddresses,
   getaddressesbyaccount, listtransactions, z_listreceivedbyaddress,
-  gettransaction.
+  gettransaction, getblock, znam_getindexinfo, znam_listmine, zslp_getindexinfo
+  and zslp_listunspent.
+* When the local Beta15 name index is enabled, open **Names** to see the
+  wallet's names, targets, record types and registration heights.
+* **Tokens** appears when the connected wallet provides token inventory.
+  Z23 reports spendable balances through `zslp_wallet_inventory`. Beta15
+  reports confirmed balances, outputs, mint batons and protection flags
+  through `zslp_listunspent [1]` when its token index is enabled. The page
+  shows when the index is still catching up.
 * A 401 re-reads the cookie once, but only when the cookie supplied the
   credentials; refused conf credentials show "Your node refused the login in
   <conf path>." Secrets live only in memory; the log withholds any line that
@@ -194,9 +209,11 @@ windows measured 0.0 ms.
 
 ## Release profile
 
-The wallet embeds both complete Inter font faces in a lossless LZ4 block.
-The host build checks that unpacking reproduces every byte of both pinned fonts.
-The GUI unpacks them once on first use. Their license is in `vendor/typography/LICENSE.inter`.
+The wallet embeds both complete Inter font faces in a lossless LZ4 block with
+canonical Huffman coding. The host build decodes both stages and compares every
+byte with the pinned fonts. The wallet unpacks them once on first use. Other GUI
+consumers use the original embedded font bytes. The license is in
+`vendor/typography/LICENSE.inter`.
 
 `make z23-wallet` builds the release profile (`Z23WALLET_PROFILE=dev` keeps the
 old uniform `-O2 -s` link for quick rebuilds; both draw the same pixels). Cold

@@ -7,6 +7,8 @@
 #include <string.h>
 
 #include "zw.h"
+#include "zw_node_chart.h"
+#include "zw_node_tiles.h"
 
 #define MID "\xC2\xB7"
 #define DASH "\xE2\x80\x94"
@@ -26,10 +28,53 @@ static void label_row(struct gui_tree *t, const char *id, const char *label, con
     gui_end(t);
 }
 
+static void chart_contents(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_text(t, "node_chart_title", GS_BODY, "Network hashrate over the last day");
+    if (!zw_node_chart_available(&m->node_history)) {
+        gui_text(t, "node_chart_status", GS_MUTED, m->node_scan.completed ?
+                 "Not enough hashrate samples from this node." : "Collecting hashrate samples…");
+        return;
+    }
+    zw_node_chart_build(t, &m->node_history);
+    gui_box(t, NULL, GUI_ROW, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    gui_button(t, "node_chart_sample", GS_BUTTON_SECONDARY, "Cycle samples", "node.chart.sample");
+    gui_text_bind(t, "node_chart_value", GS_MUTED, "adv.sample");
+    gui_flag(t, GUI_F_WRAP);
+    gui_end(t);
+}
+
+static void publish_sample(const struct zw_node_history *h, struct gui_ui *ui)
+{
+    if (!h->selected || h->selected > h->count) {
+        gui_ui_set(ui, "adv.sample", "");
+        return;
+    }
+    const struct zw_node_point *p = &h->points[h->selected - 1];
+    char age[48], rate[64], label[128];
+    zw_node_format_age(p->age_seconds, age, sizeof(age));
+    zw_node_format_rate(p->solps, rate, sizeof(rate));
+    snprintf(label, sizeof(label), "%s · %s", p->age_seconds ? age : "Latest", rate);
+    gui_ui_set(ui, "adv.sample", label);
+}
+
 void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
 {
-    (void)m;
+    bool compact = m->narrow || m->node_short_window;
     zw_group_begin(t, "a_node", "Node", 26, 17, true);
+    if (m->node_blocks_open && m->conn == ZW_CONN_ONLINE) {
+        gui_button(t, "a_blocks_back", GS_BUTTON_SECONDARY, "Back to node details", "block.back");
+        zw_node_blocks_build(t, m);
+        zw_group_end(t, 25, 12);
+        return;
+    }
+    if (compact && m->node_chart_open && m->conn == ZW_CONN_ONLINE) {
+        gui_button(t, "a_chart_back", GS_BUTTON_SECONDARY, "Back to node details", "node.chart.back");
+        chart_contents(t, m);
+        zw_group_end(t, 25, 12);
+        return;
+    }
     gui_text_bind(t, "a_nodeline", GS_BODY, "adv.node");
     gui_flag(t, GUI_F_ELLIPSIS);
     label_row(t, "a_conn", "Connections", "adv.connections");
@@ -40,7 +85,12 @@ void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
     gui_flag(t, GUI_F_ELLIPSIS | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_box(t, "a_btns", GUI_ROW, GS_BODY);
     gui_button(t, "a_copy", GS_BUTTON_SECONDARY, "Copy diagnostics", "node.copy");
+    if (compact && m->conn == ZW_CONN_ONLINE && m->node_scan.started)
+        gui_button(t, "a_chart", GS_BUTTON_SECONDARY, "Hashrate history", "node.chart.open");
     gui_end(t);
+    if (m->conn == ZW_CONN_ONLINE && m->chain.have_tip_hash)
+        gui_button(t, "a_blocks", GS_BUTTON_SECONDARY, "Latest blocks and lookup", "block.open");
+    if (!compact && m->conn == ZW_CONN_ONLINE && m->node_scan.started) chart_contents(t, m);
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);
 }
@@ -71,6 +121,8 @@ static void solps_text(const struct zw_model *m, struct gui_ui *ui)
 
 void zw_advanced_publish(const struct zw_model *m, struct gui_ui *ui)
 {
+    if (m->node_blocks_open) zw_node_blocks_publish(m, ui, m->now_s);
+    publish_sample(&m->node_history, ui);
     char t[600], a[40];
     zw_node_line(m, t, sizeof(t));
     gui_ui_set(ui, "adv.node", t);

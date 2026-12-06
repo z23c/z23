@@ -27,7 +27,10 @@ static void record_window_title(struct gui_window *win, const char *title)
 #include "../../../apps/z23wallet/src/zw_app.c"
 #undef zw_app_run
 #undef gui_window_set_title
+#include "../../../apps/z23wallet/src/zw_node_chart.h"
 #include "gui_golden_png.h"
+#include <float.h>
+#include <math.h>
 #include "z23wallet_mock_node.h"
 #include "platform/time_compat.h"
 
@@ -35,6 +38,8 @@ static void record_window_title(struct gui_window *win, const char *title)
 int32_t gui_ui_fit_px(const struct gui_ui *ui, const struct gui_node *n, const char *s, size_t len,
                       int32_t avail);
 int32_t gui_ui_run_width(enum gui_font f, int32_t px, const char *s, size_t len);
+/* From ui_table.c (not in ui.h). */
+bool gui_ui_table_row_rect(struct gui_ui *ui, const struct gui_node *n, int64_t row, struct gui_rect *out);
 
 static int g_fail;
 #define CHECK(name, cond) \
@@ -1634,6 +1639,119 @@ static int checked_items(const struct scene *s)
     return active;
 }
 
+static void names_fetch(struct node *n, struct scene *s, enum zw_query q)
+{
+    struct zw_result r = {.generation = s->m.generation};
+    zw_query_run(n->rpc, q, &r);
+    zw_model_apply(&s->m, &r);
+}
+
+static bool names_status_is(const struct scene *s, const char *text)
+{
+    const struct gui_node *n = node_of(s, "names_status");
+    return n && !strcmp(gui_tree_text(s->t, n), text);
+}
+
+static bool name_cell_is(const struct scene *s, size_t col, const char *want)
+{
+    const struct gui_table_source *src = gui_ui_source(s->ui, "names.owned");
+    enum gui_style style;
+    char buf[160];
+    return src && src->rows(src->ctx) == 1 && src->cell(src->ctx, 0, col, buf, sizeof(buf), &style) && !strcmp(buf, want);
+}
+
+static void write_owned_name(struct node *n, const char *target, const char *height)
+{
+    char buf[192];
+    snprintf(buf, sizeof(buf), "[{\"name\":\"z23-parity\",\"type\":\"t-address\",\"value\":\"%s\",\"registeredheight\":%s}]",
+             target, height);
+    write_file(n->dir, "znam_listmine.json", buf);
+}
+
+static void test_owned_names(struct node *n, struct scene *s)
+{
+    write_owned_name(n, "old\\ntarget", "2147483647");
+    names_fetch(n, s, ZW_Q_NAMES);
+    scene_render(s, ZW_SCREEN_NAMES, 900, 600, 1.0f);
+    CHECK("Names shows the name, sanitized target, type and maximum height", node_of(s, "names_table") &&
+          name_cell_is(s, 0, "@z23-parity") && name_cell_is(s, 1, "old target") &&
+          name_cell_is(s, 2, "t-address") && name_cell_is(s, 3, "2147483647"));
+    write_owned_name(n, "new-target", "0");
+    names_fetch(n, s, ZW_Q_NAMES);
+    CHECK("the new target and height replace the old record", name_cell_is(s, 1, "new-target") && name_cell_is(s, 3, "0"));
+
+    static const char *const invalid_heights[] = { "1.9", "2147483648", "-1", "\"102\"", "null" };
+    for (size_t i = 0; i < sizeof(invalid_heights) / sizeof(invalid_heights[0]); i++) {
+        write_owned_name(n, "bad-height", invalid_heights[i]);
+        names_fetch(n, s, ZW_Q_NAMES);
+        CHECK("an invalid registration height clears the rows", s->m.names_failed && s->m.name_rows.type == JSON_NULL);
+    }
+    write_file(n->dir, "znam_listmine.json", "[{\"name\":\"z23-parity\",\"type\":\"t-address\",\"value\":42,\"registeredheight\":102}]");
+    names_fetch(n, s, ZW_Q_NAMES);
+    scene_render(s, ZW_SCREEN_NAMES, 900, 600, 1.0f);
+    CHECK("malformed rows show a read error without changing the connection",
+          names_status_is(s, "Could not read the wallet's names.") && s->m.conn == ZW_CONN_ONLINE);
+}
+
+static void test_names_offline(struct node *n, struct scene *s)
+{
+    write_owned_name(n, "target", "102");
+    names_fetch(n, s, ZW_Q_NAMES);
+    struct zw_result late = {.generation = s->m.generation};
+    zw_query_run(n->rpc, ZW_Q_NAMES, &late);
+    CHECK("an owned list is in flight at disconnect", late.name_rows.num_children == 1);
+    s->m.have_wallet = true;
+    s->m.wallet.spendable = 102;
+    struct zw_result offline = {.generation = s->m.generation, .kind = ZW_Q_CHAIN, .err = ZW_ERR_REFUSED, .port = s->m.port};
+    zw_model_apply(&s->m, &offline);
+    scene_render(s, ZW_SCREEN_NAMES, 900, 600, 1.0f);
+    CHECK("offline handover drops Names and preserves cached wallet data", !node_of(s, "nav_names") &&
+          !node_of(s, "names_table") && s->m.name_rows.type == JSON_NULL && !s->m.info.names_enabled &&
+          s->m.conn == ZW_CONN_REFUSED && s->m.wallet_cached && s->m.wallet.spendable == 102);
+    CHECK("a late owned list is released after handover", !zw_model_apply(&s->m, &late) && !late.name_rows.children);
+}
+
+static void test_names_rail(void)
+{
+    struct node n;
+    if (!legacy_start(&n, NULL, "names_rail", "rpcuser=namesuser\nrpcpassword=namesfixturesecret\n", "namesuser:namesfixturesecret")) {
+        CHECK("Names fixture starts", false);
+        return;
+    }
+    struct scene s = {0};
+    struct gui_table_source source;
+    zw_model_init(&s.m, ZW_PROFILE_ZCLASSICD);
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":103}");
+    write_file(n.dir, "getinfo.json", "{\"version\":2010214}");
+    write_file(n.dir, "getnetworksolps.json", "0");
+    write_file(n.dir, "znam_getindexinfo.json", "{\"enabled\":false}");
+    names_fetch(&n, &s, ZW_Q_CHAIN);
+    names_fetch(&n, &s, ZW_Q_INFO);
+    scene_render(&s, ZW_SCREEN_NAMES, 900, 600, 1.0f);
+    zw_names_source(s.ui, &source, &s.m);
+    CHECK("a disabled index hides Names and falls back to Home", !node_of(&s, "nav_names") &&
+          style_is(&s, "nav_home", GS_NAV_ITEM_ACTIVE) && !zw_mock_calls(n.mock, "znam_listmine"));
+    write_file(n.dir, "znam_getindexinfo.json", "{\"enabled\":true,\"synced\":false}");
+    names_fetch(&n, &s, ZW_Q_INFO);
+    names_fetch(&n, &s, ZW_Q_NAMES);
+    scene_render(&s, ZW_SCREEN_NAMES, 900, 600, 1.0f);
+    CHECK("a syncing index shows Names and waits to list", style_is(&s, "nav_names", GS_NAV_ITEM_ACTIVE) &&
+          names_status_is(&s, "The name index is syncing.") && !zw_mock_calls(n.mock, "znam_listmine"));
+    write_file(n.dir, "znam_getindexinfo.json", "{\"enabled\":true,\"synced\":true}");
+    write_file(n.dir, "znam_listmine.json", "[]");
+    names_fetch(&n, &s, ZW_Q_NAMES);
+    scene_render(&s, ZW_SCREEN_NAMES, 900, 600, 1.0f);
+    CHECK("an indexed wallet with no records shows the empty state", names_status_is(&s, "This wallet owns no names."));
+    test_owned_names(&n, &s);
+    test_names_offline(&n, &s);
+    write_file(n.dir, "znam_getindexinfo.json", "{\"enabled\":\"true\",\"synced\":true}");
+    names_fetch(&n, &s, ZW_Q_INFO);
+    scene_render(&s, ZW_SCREEN_HOME, 900, 600, 1.0f);
+    CHECK("an enabled flag of the wrong type hides Names", s.m.conn == ZW_CONN_ONLINE && !node_of(&s, "nav_names"));
+    scene_free(&s);
+    node_stop(&n);
+}
+
 static void test_shell_rail(const struct scene *s)
 {
     const struct gui_node *rail = node_of(s, "rail");
@@ -2335,6 +2453,123 @@ static bool chooser_click(struct app *a, const char *id)
     return true;
 }
 
+static void press_shortcut(struct app *a, enum gui_key key, uint32_t mods)
+{
+    struct gui_event ev = {.type = GUI_EV_KEY, .mods = mods, .key = {key, 0, true, false}};
+    handle_event(a, &ev);
+    render(a);
+}
+
+static bool clipboard_is(struct app *a, const char *want)
+{
+    char clip[128];
+    return gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(want) && !strcmp(clip, want);
+}
+
+static bool double_click_first_row(struct app *a, const char *id)
+{
+    int at = gui_tree_find(a->tree, id);
+    struct gui_rect row;
+    if (at < 0 || !gui_ui_table_row_rect(a->ui, &a->tree->nodes[at], 0, &row)) return false;
+    struct gui_event ev = {.type = GUI_EV_MOUSE_BUTTON};
+    ev.button.x = row.x + row.w / 2;
+    ev.button.y = row.y + row.h / 2;
+    ev.button.button = 1;
+    ev.button.down = true;
+    ev.button.clicks = 2;
+    handle_event(a, &ev);
+    render(a);
+    return true;
+}
+
+static void check_shortcuts_dialog(struct app *a)
+{
+    press_shortcut(a, GUI_KEY_F1, 0);
+    CHECK("F1 opens the keyboard shortcuts modal",
+          modal_open(a) && gui_tree_find(a->tree, "shortcuts") >= 0);
+    press_shortcut(a, GUI_KEY_L, GUI_MOD_CTRL);
+    CHECK("the shortcuts modal blocks Ctrl+L", a->screen == ZW_SCREEN_HOME);
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+    CHECK("Escape closes keyboard shortcuts", !modal_open(a) && gui_tree_find(a->tree, "shortcuts") < 0);
+    press_shortcut(a, GUI_KEY_H, GUI_MOD_ALT);
+    CHECK("Help opens keyboard shortcuts", chooser_click(a, "mh_shortcuts") && modal_open(a));
+    CHECK("OK closes keyboard shortcuts", chooser_click(a, "shortcuts_ok") && !modal_open(a));
+}
+
+static void check_shortcut_home_copy(struct app *a)
+{
+    char clip[100];
+    gui_ui_focus(a->ui, "h_balances");
+    press_shortcut(a, GUI_KEY_END, 0);
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("Ctrl+C copies the full selected Home address",
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(SEND_Z0) && !strcmp(clip, SEND_Z0));
+    CHECK("Home copy confirms success in the status bar", !strcmp(a->model.msg, "Address copied to clipboard"));
+    char first[100];
+    CHECK("Home double-click still opens Send with the clicked address",
+          zw_home_row_address(&a->model, 0, first, sizeof(first)) && double_click_first_row(a, "h_balances") &&
+          a->screen == ZW_SCREEN_SEND && !strcmp(a->model.send->form.from, first));
+}
+
+static void check_shortcut_activity_copy(struct app *a)
+{
+    const struct zw_tx other = {.txid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+    const struct zw_tx match = {.txid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};
+    zw_activity_free(a->model.act);
+    a->model.act = calloc(1, sizeof(*a->model.act));
+    bool ready = a->model.act && zw_activity_push(a->model.act, &other, "") &&
+                 zw_activity_push(a->model.act, &match, "");
+    CHECK("Activity shortcut fixture has two distinct transactions", ready);
+    if (!ready) return;
+    a->model.av.loaded = true;
+    press_shortcut(a, GUI_KEY_4, GUI_MOD_CTRL);
+    press_shortcut(a, GUI_KEY_F, GUI_MOD_CTRL);
+    gui_ui_input_set(a->ui, "a_search", "bbbb");
+    press_shortcut(a, GUI_KEY_L, GUI_MOD_CTRL);
+    CHECK("Ctrl+L leaves the focused search input alone", a->screen == ZW_SCREEN_ACTIVITY);
+    gui_ui_focus(a->ui, "a_table");
+    press_shortcut(a, GUI_KEY_HOME, 0);
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    char clip[100];
+    CHECK("Ctrl+C copies the exact txid of the selected filtered row",
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == 64 && !strcmp(clip, match.txid));
+    CHECK("Activity copy confirms success in the status bar",
+          !strcmp(a->model.msg, "Transaction id copied to clipboard"));
+}
+
+static void check_shortcut_block_lookup(struct app *a)
+{
+    press_shortcut(a, GUI_KEY_1, GUI_MOD_CTRL);
+    gui_ui_focus(a->ui, "nav_home");
+    press_shortcut(a, GUI_KEY_L, GUI_MOD_CTRL);
+    CHECK("Ctrl+L switches to Advanced and opens Block Lookup",
+          a->screen == ZW_SCREEN_ADVANCED && a->model.node_blocks_open &&
+          gui_tree_find(a->tree, "node_lookup") >= 0);
+    CHECK("Ctrl+L focuses the lookup field", !strcmp(a->ui->focus, "node_lookup"));
+    gui_ui_focus(a->ui, "node_lookup_go");
+    press_shortcut(a, GUI_KEY_L, GUI_MOD_CTRL);
+    CHECK("Ctrl+L refocuses the open lookup field", !strcmp(a->ui->focus, "node_lookup"));
+}
+
+static void test_wallet_shortcuts(void)
+{
+    struct app a;
+    struct node n = {0};
+    bool ready = app_case_up(&a, &n, "shortcuts");
+    CHECK("Shortcut fixture starts", ready);
+    if (ready) {
+        zw_home_sources(a.ui, &a.model);
+        zw_activity_sources(a.ui, &a.model);
+        a.model_dirty = true;
+        render(&a);
+        check_shortcuts_dialog(&a);
+        check_shortcut_home_copy(&a);
+        check_shortcut_activity_copy(&a);
+        check_shortcut_block_lookup(&a);
+    }
+    app_case_down(&a, &n);
+}
+
 static void check_payment_link_menu(struct app *a)
 {
     a->model_dirty = true;
@@ -2921,6 +3156,33 @@ static void fill_request_fields(struct app *a, const char *amount, const char *m
     render(a);
 }
 
+static void check_receive_shortcut(struct app *a)
+{
+    const uint32_t mods = GUI_MOD_CTRL | GUI_MOD_SHIFT;
+    a->screen = ZW_SCREEN_RECEIVE;
+    a->model_dirty = true;
+    snprintf(a->model.rcv.fresh_z, sizeof(a->model.rcv.fresh_z), "%s", SEND_Z0);
+    render(a);
+    fill_request_fields(a, "0.125", "");
+    gui_ui_focus(a->ui, "nav_receive");
+    gui_clipboard_set_text(a->win, "prior", 5);
+    press_shortcut(a, GUI_KEY_C, mods);
+    CHECK("Ctrl+Shift+C copies the active Receive address even with a payment request",
+          a->model.rcv.request_ready && clipboard_is(a, SEND_Z0) &&
+          !strcmp(a->model.msg, "Address copied to clipboard"));
+
+    gui_clipboard_set_text(a->win, "prior", 5);
+    gui_ui_focus(a->ui, "r_memo");
+    press_shortcut(a, GUI_KEY_C, mods);
+    CHECK("the Receive shortcut respects a focused text field", clipboard_is(a, "prior"));
+
+    gui_ui_focus(a->ui, "nav_receive");
+    press_shortcut(a, GUI_KEY_F1, 0);
+    press_shortcut(a, GUI_KEY_C, mods);
+    CHECK("the Receive shortcut respects a modal dialog", modal_open(a) && clipboard_is(a, "prior"));
+    press_shortcut(a, GUI_KEY_ESCAPE, 0);
+}
+
 static void check_receive_to_send(struct app *a)
 {
     static const char memo[] = "Hi & = \xc3\xa9";
@@ -2986,6 +3248,7 @@ static void test_receive_payment_request(void)
     bool up = app_case_up(&a, &n, "rcv_request");
     CHECK("Receive payment request fixture starts", up);
     if (!up) return;
+    check_receive_shortcut(&a);
     check_receive_to_send(&a);
     check_receive_request_limits(&a);
     CHECK("sharing and opening a request never submitted it", !zw_mock_saw(n.mock, "z_sendmany") &&
@@ -3603,6 +3866,575 @@ static void test_ironwood_addr_kind(void)
           zw_addr_kind_of("t1abc") == ZW_ADDR_PUBLIC);
 }
 
+enum { W = 320, H = 180, GREEN = 0x5fd38d, DIM = 0x9aa59d };
+
+static int green_y(const struct gui_surface *s, int32_t x)
+{
+    for (int32_t y = 0; y < s->h; y++)
+        if (s->px[y * s->stride + x] == GREEN) return y;
+    return -1;
+}
+
+static bool collecting(const struct gui_surface *s)
+{
+    bool text = false;
+    for (int32_t y = 0; y < s->h; y++) {
+        for (int32_t x = 0; x < s->w; x++) {
+            uint32_t c = s->px[y * s->stride + x];
+            if (c == GREEN) return false;
+            if (c == DIM && y > H / 3 && y < H * 2 / 3) text = true;
+        }
+    }
+    return text;
+}
+
+static bool render_chart(struct gui_ui *ui, struct gui_surface *s, struct zw_node_history *h)
+{
+    gui_ui_layout(ui, W, H);
+    gui_ui_paint(ui, s, NULL, 0);
+    bool empty = collecting(s);
+    h->count = 1;
+    gui_ui_paint(ui, s, NULL, 0);
+    bool single = collecting(s);
+    h->count = 2;
+    gui_ui_paint(ui, s, NULL, 0);
+    int flat = green_y(s, W / 4);
+    bool horizontal = flat > H / 3 && flat < H * 2 / 3 && flat == green_y(s, W * 3 / 4);
+    h->points[1].solps = 300;
+    gui_ui_paint(ui, s, NULL, 0);
+    int left = green_y(s, W / 4), right = green_y(s, W * 3 / 4);
+    bool rising = right > 0 && left > right + H / 5;
+    h->count = 3;
+    h->points[1].age_seconds = 3600;
+    h->points[2] = (struct zw_node_point){0, 100};
+    gui_ui_paint(ui, s, NULL, 0);
+    int peak = green_y(s, W * 9 / 10), middle = green_y(s, W / 2);
+    bool age_position = peak > 0 && middle > peak + H / 8;
+    printf("  Node chart collecting, single, flat, rising and time-spaced peak: %d %d %d %d %d\n",
+           empty, single, horizontal, rising, age_position);
+    return empty && single && horizontal && rising && age_position;
+}
+
+static bool chart_bounds(struct gui_ui *ui, struct gui_surface *s, struct zw_node_history *h)
+{
+    h->count = 2;
+    h->points[0] = (struct zw_node_point){84000, 0};
+    h->points[1] = (struct zw_node_point){0, 0};
+    gui_ui_paint(ui, s, NULL, 0);
+    int zero = green_y(s, W / 2);
+    bool centered = zero > H / 3 && zero < H * 2 / 3;
+    h->points[0].solps = DBL_MAX;
+    gui_ui_paint(ui, s, NULL, 0);
+    bool falling = green_y(s, W / 4) < green_y(s, W * 3 / 4);
+    h->points[1].solps = (double)NAN;
+    gui_ui_paint(ui, s, NULL, 0);
+    return centered && falling && collecting(s);
+}
+
+static bool node_chart_pixels(void)
+{
+    struct gui_tree *tree = gui_tree_new();
+    struct gui_ui *ui = tree ? gui_ui_new(tree) : NULL;
+    uint32_t *pixels = calloc(W * H, sizeof(*pixels));
+    bool ok = false;
+    if (ui && pixels) {
+        struct zw_node_history h = {.points = {{86400,100},{0,100}}};
+        struct gui_surface s = {.px = pixels, .w = W, .h = H, .stride = W, .clip = {0,0,W,H}};
+        gui_tree_begin(tree);
+        gui_box(tree, "root", GUI_COL, GS_SCREEN);
+        zw_node_chart_build(tree, &h);
+        gui_end(tree);
+        if (gui_tree_end(tree, NULL, 0)) {
+            gui_ui_rebind(ui);
+            ok = render_chart(ui, &s, &h) && chart_bounds(ui, &s, &h);
+        }
+    }
+    free(pixels);
+    gui_ui_free(ui);
+    gui_tree_free(tree);
+    return ok;
+}
+
+static void complete_node_history(struct zw_worker *w, struct zw_model *m)
+{
+    struct zw_result reply = {0};
+    uint64_t start = real_ms();
+    while (real_ms() - start < 5000 && !m->node_scan.completed) {
+        if (zw_worker_drain(w, &reply, 1)) (void)zw_node_apply(w, m, &reply, true);
+        else platform_sleep_ms(1); /* real-clock: wait for the loopback fixture */
+    }
+}
+
+static void check_chart_interaction(const struct zw_model *m)
+{
+    struct scene s = {.m = *m};
+    scene_render(&s, ZW_SCREEN_ADVANCED, 1100, 720, 1.0f);
+    struct app a = {.model = *m, .screen = ZW_SCREEN_ADVANCED, .ui = s.ui};
+    CHECK("the observed chart includes a keyboard-accessible sample control",
+          node_of(&s, "node_chart") && node_of(&s, "node_chart_sample"));
+    if (s.ui) {
+        chart_action(&a, "node.chart.sample");
+        zw_advanced_publish(&a.model, a.ui);
+        CHECK("selecting the newest observation displays its measured rate",
+              a.model.node_history.selected == 2 && strstr(gui_ui_get(s.ui, "adv.sample"), "926 Sol/s"));
+        chart_action(&a, "node.chart.sample");
+        zw_advanced_publish(&a.model, a.ui);
+        CHECK("cycling selects the older zero reading",
+              a.model.node_history.selected == 1 && strstr(gui_ui_get(s.ui, "adv.sample"), "0 Sol/s"));
+    }
+    /* This scene borrows the model's heap-backed wallet data. */
+    s.m = (struct zw_model){0};
+    scene_free(&s);
+}
+
+static void check_sparse_history(struct zw_worker *w, struct zw_model *m)
+{
+    const struct zw_node_history *h = &m->node_history;
+    uint64_t plotted = zw_structure_key(m, ZW_SCREEN_ADVANCED);
+    m->chain.blocks = 64;
+    zw_node_poll(w, m);
+    complete_node_history(w, m);
+    struct scene single = {.m.conn=m->conn, .m.node_scan=m->node_scan, .m.node_history=*h};
+    scene_render(&single, ZW_SCREEN_ADVANCED, 1100, 720, 1.0f);
+    const struct gui_node *status = node_of(&single, "node_chart_status");
+    CHECK("a completed one-point history replaces the graph with a final status",
+          m->node_scan.completed && h->count == 1 && status && !node_of(&single, "node_chart") &&
+          plotted != zw_structure_key(m, ZW_SCREEN_ADVANCED));
+    scene_free(&single);
+    m->chain.blocks = 32;
+    zw_node_poll(w, m);
+    CHECK("rewind below the sampling window clears the graph without another RPC",
+          m->node_scan.completed && !h->count && !zw_worker_busy(w) &&
+          plotted != zw_structure_key(m, ZW_SCREEN_ADVANCED));
+}
+
+static void test_node_chart_reads(void)
+{
+    struct node n;
+    if (!legacy_start(&n, "node_history", "chartwin", "rpcuser=chartfixture\nrpcpassword=chartfixturepass\n",
+                      "chartfixture:chartfixturepass")) {
+        CHECK("Node chart fixture starts", false);
+        node_stop(&n);
+        return;
+    }
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_ZCLASSICD);
+    struct zw_result r = {0};
+    (void)zw_query_run(n.rpc, ZW_Q_CHAIN, &r);
+    (void)zw_model_apply(&m, &r);
+    struct zw_worker *w = zw_worker_start(NULL, &n.opt);
+    CHECK("Node chart worker starts with no history reads", w && !zw_mock_calls(n.mock, "getnetworksolps"));
+    if (w) {
+        zw_node_poll(w, &m);
+        complete_node_history(w, &m);
+        const struct zw_node_history *h = &m.node_history;
+        CHECK("the chart samples three windows above the genesis boundary",
+              m.node_scan.completed && zw_mock_calls(n.mock, "getnetworksolps") == 3 &&
+              zw_mock_saw(n.mock, "[32,128]") && zw_mock_saw(n.mock, "[32,96]") && zw_mock_saw(n.mock, "[32,64]"));
+        CHECK("chart history retains observed zero and fractional samples in time order",
+              h->count == 2 && h->points[0].age_seconds == 4800 && h->points[0].solps == 0 &&
+              h->points[1].age_seconds == 0 && h->points[1].solps == 926.125);
+        check_chart_interaction(&m);
+        check_sparse_history(w, &m);
+        m.node_history.count = 1;
+        struct zw_result lost = {.kind = ZW_Q_CHAIN, .generation = m.generation, .err = ZW_ERR_AUTH};
+        (void)zw_model_apply(&m, &lost);
+        CHECK("a hard RPC disconnect retires samples before the next poll",
+              !m.node_history.count && !m.node_scan.started && m.conn == ZW_CONN_AUTH);
+        m.node_scan.started = true;
+        zw_model_watchdog(&m, m.port);
+        CHECK("disconnection clears the old graph", !m.node_history.count && !m.node_scan.started);
+        zw_worker_stop(w);
+    }
+    zw_model_free(&m);
+    node_stop(&n);
+}
+
+static void drain_block_fixture(struct zw_worker *w, struct zw_model *m)
+{
+    uint64_t start = real_ms();
+    struct zw_result r = {0};
+    while (real_ms() - start < 5000) {
+        if (zw_worker_drain(w, &r, 1)) {
+            (void)zw_node_blocks_apply(w, m, &r, true);
+            if (!m->node_blocks.waiting) break;
+        } else platform_sleep_ms(1); /* real-clock: waiting for the loopback worker */
+    }
+}
+
+static void check_lookup_copy(const struct zw_model *m);
+
+static void check_block_lookups(struct zw_worker *w, struct zw_model *m, struct zw_mock *mock)
+{
+    struct zw_node_blocks *b = &m->node_blocks;
+    zw_node_lookup(w, m, " 0003 ");
+    drain_block_fixture(w, m);
+    CHECK("padded height resolves to exact requested block", b->have_lookup && b->found.height == 3);
+    check_lookup_copy(m);
+    zw_node_lookup(w, m, b->rows[1].hash);
+    drain_block_fixture(w, m);
+    CHECK("full hash returns matching observed metadata", b->have_lookup && b->found.height == 6 &&
+          b->found.txs == 1 && b->found.bytes == 15360 && b->found.difficulty == 34.25);
+    zw_node_lookup(w, m, "bad-selector");
+    CHECK("invalid selector clears previous match without contacting node",
+          b->show_lookup && !b->have_lookup && zw_mock_calls(mock, "getblock") == 9);
+    zw_node_lookup(w, m, "90");
+    drain_block_fixture(w, m);
+    CHECK("missing height reports no match", b->show_lookup && !b->have_lookup && zw_mock_calls(mock, "getblock") == 10);
+}
+
+static void check_block_reorg(struct zw_worker *w, struct zw_model *m)
+{
+    struct zw_node_blocks *b = &m->node_blocks;
+    struct zw_result old = {.kind=ZW_Q_NODE_LOOKUP, .err=ZW_OK, .profile=m->profile,
+        .generation=m->generation, .port=m->port, .block_ticket=b->lookup_ticket, .block=b->rows[0]};
+    snprintf(old.datadir, sizeof(old.datadir), "%s", m->datadir);
+    b->found = old.block;
+    b->height_lookup = b->show_lookup = b->have_lookup = true;
+    b->tip++;
+    b->waiting = true;
+    b->attempted = UINT8_MAX;
+    struct zw_result replacement = old;
+    replacement.kind = ZW_Q_NODE_BLOCK;
+    replacement.block_ticket = b->batch;
+    replacement.block.height = b->tip;
+    memset(replacement.block.previous, 'a', 64);
+    CHECK("a new tip on a different parent retires the old numeric lookup",
+          zw_node_blocks_apply(w, m, &replacement, true) && !b->have_lookup && !b->show_lookup && b->count == 1);
+    CHECK("a displaced lookup reply is discarded", !zw_node_blocks_apply(w, m, &old, true));
+    old.block_ticket = b->lookup_ticket;
+    b->height_lookup = b->have_lookup = b->show_lookup = true;
+    m->chain.blocks = b->tip;
+    m->chain.have_tip_hash = b->have_tip_hash = true;
+    memset(m->chain.tip_hash, 0x42, sizeof(m->chain.tip_hash));
+    zw_node_blocks_poll(w, m);
+    CHECK("same-height replacement clears stale rows and numeric results",
+          !b->count && !b->show_lookup && !b->have_lookup && !zw_node_blocks_apply(w, m, &old, true));
+}
+
+static void check_lookup_copy(const struct zw_model *m)
+{
+    struct scene s = {.m = *m};
+    s.m.node_blocks_open = true;
+    scene_render(&s, ZW_SCREEN_ADVANCED, 1100, 720, 1.0f);
+    CHECK("lookup shows a dedicated copy control", node_of(&s, "block.copy_lookup"));
+    if (s.ui) {
+        const char *hash = zw_node_block_copy(&s.m, s.ui, "block.copy_lookup");
+        CHECK("lookup copy uses the full displayed hash", hash && !strcmp(hash, m->node_blocks.found.hash));
+        s.m.node_blocks.check_parent = true;
+        CHECK("a height result cannot be copied before extension verification",
+              !zw_node_block_copy(&s.m, s.ui, "block.copy_lookup"));
+    }
+    s.m = (struct zw_model){0};
+    scene_free(&s);
+}
+
+static void check_block_copy_identity(struct zw_model *m)
+{
+    struct app a = {.model=*m, .screen=ZW_SCREEN_ADVANCED};
+    a.model.node_blocks_open = true;
+    a.tree = gui_tree_new();
+    a.ui = a.tree ? gui_ui_new(a.tree) : NULL;
+    CHECK("block copy fixture initializes", a.ui);
+    if (a.ui && rebuild(&a)) {
+        gui_ui_layout(a.ui, 1100, 720);
+        (void)zw_node_blocks_fit(&a.model, a.ui);
+        int at = gui_tree_find(a.tree, "block.copy0");
+        CHECK("first observed block has a copy button", at >= 0);
+        if (at >= 0) {
+            struct gui_rect r = a.tree->nodes[at].frame;
+            struct gui_event ev = {.type=GUI_EV_MOUSE_BUTTON};
+            ev.button.x = r.x + r.w / 2;
+            ev.button.y = r.y + r.h / 2;
+            ev.button.button = 1;
+            ev.button.down = true;
+            struct gui_action act = {0};
+            (void)gui_ui_event(a.ui, &ev, &act);
+            CHECK("press binds the current displayed hash", !strcmp(a.ui->pressed, "block.copy0") &&
+                  zw_node_block_copy(&a.model, a.ui, "block.copy0"));
+            a.model.node_blocks.rows[0] = a.model.node_blocks.rows[1];
+            a.have_key = false;
+            CHECK("rebinding a displaced row cancels the active press", rebuild(&a) && !a.ui->pressed[0]);
+            gui_ui_layout(a.ui, 1100, 720);
+            ev.button.down = false;
+            (void)gui_ui_event(a.ui, &ev, &act);
+            CHECK("releasing the displaced row issues no copy action", !act.name[0]);
+        }
+    }
+    gui_ui_free(a.ui);
+    gui_tree_free(a.tree);
+}
+
+static void test_node_block_reads(void)
+{
+    struct node n;
+    if (!legacy_start(&n, "node_blocks", "blocklookup", "rpcuser=fixture\nrpcpassword=fixture\n", "fixture:fixture")) {
+        CHECK("block lookup fixture starts", false);
+        return;
+    }
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_ZCLASSICD);
+    m.conn = ZW_CONN_ONLINE;
+    m.have_chain = true;
+    m.chain.blocks = 6;
+    m.port = n.port;
+    snprintf(m.datadir, sizeof(m.datadir), "%s", n.dir);
+    struct zw_worker *w = zw_worker_start(NULL, &n.opt);
+    CHECK("block worker starts", w);
+    if (w) {
+        zw_node_blocks_poll(w, &m);
+        drain_block_fixture(w, &m);
+        CHECK("latest six heights are ordered", m.node_blocks.count == 6 && m.node_blocks.rows[0].height == 6 &&
+              m.node_blocks.rows[5].height == 1 && zw_mock_calls(n.mock, "getblock") == 6);
+        m.chain.blocks = 7;
+        zw_node_blocks_poll(w, &m);
+        drain_block_fixture(w, &m);
+        CHECK("new tip retains overlap and expires oldest", m.node_blocks.count == 6 &&
+              m.node_blocks.rows[0].height == 7 && m.node_blocks.rows[5].height == 2 && zw_mock_calls(n.mock, "getblock") == 7);
+        check_block_lookups(w, &m, n.mock);
+        check_block_copy_identity(&m);
+        check_block_reorg(w, &m);
+        zw_worker_stop(w);
+    }
+    zw_model_free(&m);
+    node_stop(&n);
+}
+
+static bool token_cell_is(struct gui_ui *ui, const char *table, size_t row, size_t col, const char *want)
+{
+    const struct gui_table_source *source = gui_ui_source(ui, table);
+    char text[160];
+    enum gui_style style;
+    return source && source->cell(source->ctx, row, col, text, sizeof(text), &style) && !strcmp(text, want);
+}
+
+#define TOKEN_ID "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define TOKEN_TX "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+static void native_token_fixture(struct node *n, const char *units)
+{
+    char reply[720];
+    snprintf(reply, sizeof(reply),
+             "{\"schema\":\"zcl.zslp_wallet_inventory.v1\",\"wallet_scope\":\"test\","
+             "\"wallet_instance_id\":\"22222222222222222222222222222222\","
+             "\"network_genesis\":\"" TOKEN_ID "\",\"money_snapshot_root\":\"" TOKEN_TX "\","
+             "\"tip_height\":119,\"tokens\":[{\"token_id\":\"" TOKEN_ID "\","
+             "\"ticker\":\"AUD\",\"name\":\"Audit\",\"available_units\":\"%s\",\"decimals\":2}]}",
+             units);
+    write_file(n->dir, "zslp_wallet_inventory.json", reply);
+}
+
+static bool token_fetch(struct node *n, struct zw_model *m, enum zw_err expected)
+{
+    struct zw_result r = {.generation = m->generation};
+    enum zw_err err = zw_query_run(n->rpc, ZW_Q_TOKENS, &r);
+    zw_model_apply(m, &r);
+    return err == expected;
+}
+
+static void check_native_token_handover(struct node *n, struct scene *s)
+{
+    struct zw_result late = {.generation = s->m.generation};
+    CHECK("native inventory is in flight before handover",
+          zw_query_run(n->rpc, ZW_Q_TOKENS, &late) == ZW_OK && late.tokens);
+    zw_model_watchdog(&s->m, n->port);
+    CHECK("handover releases inventory and rejects its late reply",
+          !s->m.tokens && !zw_model_apply(&s->m, &late) && !late.tokens);
+    names_fetch(n, s, ZW_Q_CHAIN);
+    names_fetch(n, s, ZW_Q_WALLET);
+    CHECK("a reconnected node must advertise Tokens again",
+          s->m.conn == ZW_CONN_ONLINE && !zw_tokens_available(&s->m));
+    remove_file(n->dir, "zslp_wallet_inventory.json");
+    CHECK("a native node with the RPC withdrawn keeps Tokens hidden",
+          token_fetch(n, &s->m, ZW_ERR_RPC) && !zw_tokens_available(&s->m));
+}
+
+static void check_ironwood_token_read(struct node *n)
+{
+    n->opt.profile = ZW_PROFILE_RELEASE2;
+    native_token_fixture(n, "1");
+    struct zw_result r = {0};
+    size_t calls = zw_mock_calls(n->mock, "zslp_wallet_inventory");
+    CHECK("Ironwood refuses a token read on the wrong chain before inventory leaves the node",
+          zw_query_run(n->rpc, ZW_Q_TOKENS, &r) == ZW_ERR_BAD_REPLY &&
+          zw_mock_calls(n->mock, "zslp_wallet_inventory") == calls);
+    zw_result_release(&r);
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":119}");
+    write_file(n->dir, "getblockhash.json", "\"0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7\"");
+    CHECK("Ironwood permits inventory after verifying its chain and genesis",
+          zw_query_run(n->rpc, ZW_Q_TOKENS, &r) == ZW_OK && r.tokens &&
+          zw_mock_calls(n->mock, "zslp_wallet_inventory") == calls + 1);
+    zw_result_release(&r);
+}
+
+static void test_native_tokens(void)
+{
+    struct node n;
+    if (!node_start(&n, NULL, "native_tokens")) {
+        CHECK("native token fixture starts", false);
+        node_stop(&n);
+        return;
+    }
+    struct scene s = {0};
+    struct gui_table_source source;
+    zw_model_init(&s.m, ZW_PROFILE_AUTO);
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":119}");
+    write_file(n.dir, "walletsummary.json", "{\"schema\":\"zcl.wallet_summary.v1\",\"spendable_zat\":0}");
+    names_fetch(&n, &s, ZW_Q_CHAIN);
+    names_fetch(&n, &s, ZW_Q_WALLET);
+    native_token_fixture(&n, "9007199254740993");
+    CHECK("a valid native inventory advertises Tokens", token_fetch(&n, &s.m, ZW_OK) &&
+          zw_tokens_available(&s.m) && zw_mock_saw(n.mock, "\"zslp_wallet_inventory\",\"params\":[]"));
+    scene_render(&s, ZW_SCREEN_TOKENS, 1100, 720, 1.0f);
+    zw_tokens_source(s.ui, &source, &s.m);
+    CHECK("native token balances preserve integer precision",
+          node_of(&s, "tokens_table") && !node_of(&s, "tokens_outputs") &&
+          token_cell_is(s.ui, "wallet.tokens", 0, 2, "90071992547409.93"));
+    native_token_fixture(&n, "9223372036854775808");
+    CHECK("overflowing native inventory is rejected without caching rows",
+          token_fetch(&n, &s.m, ZW_ERR_BAD_REPLY) && !s.m.tokens && s.m.conn == ZW_CONN_ONLINE);
+    native_token_fixture(&n, "1");
+    CHECK("a subsequent valid inventory restores Tokens",
+          token_fetch(&n, &s.m, ZW_OK) && zw_tokens_available(&s.m) && s.m.tokens);
+    check_native_token_handover(&n, &s);
+    check_ironwood_token_read(&n);
+    scene_free(&s);
+    node_stop(&n);
+}
+
+static void write_beta15_token_fixture(struct node *n)
+{
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":119}");
+    write_file(n->dir, "getnetworkinfo.json", "{\"connections\":1}");
+    write_file(n->dir, "getinfo.json", "{\"version\":2010215}");
+    write_file(n->dir, "getwalletsummary.json", "{\"private\":0,\"transparent\":0}");
+    write_file(n->dir, "listunspent.json", "[]");
+    write_file(n->dir, "z_listunspent.json", "[]");
+    write_file(n->dir, "znam_getindexinfo.json", "{\"enabled\":true,\"synced\":true}");
+    write_file(n->dir, "znam_listmine.json", "[{\"name\":\"fixture\",\"value\":\"target\","
+                                        "\"type\":\"t-address\",\"registeredheight\":100}]");
+    write_file(n->dir, "zslp_getindexinfo.json", "{\"enabled\":\"true\"}");
+    write_file(n->dir, "zslp_listunspent.json",
+        "{\"synced\":false,\"balances\":[{\"tokenid\":\"" TOKEN_ID "\","
+        "\"ticker\":\"AUD\",\"decimals\":2,\"amount\":\"184467440737095516.15\"}],"
+        "\"outputs\":[{\"tokenid\":\"" TOKEN_ID "\",\"ticker\":\"AUD\",\"decimals\":2,\"amount\":\"0.00\","
+        "\"txid\":\"" TOKEN_TX "\",\"vout\":3,\"address\":\"" SEND_T1 "\",\"role\":\"mintbaton\","
+        "\"confirmations\":8,\"protected\":true}]}");
+}
+
+static void check_beta15_token_tables(struct app *a)
+{
+    int notice = gui_tree_find(a->tree, "tokens_notice");
+    CHECK("Beta15 displays exact balances and the syncing index notice",
+          token_cell_is(a->ui, "wallet.tokens", 0, 2, "184467440737095516.15") &&
+          notice >= 0 && strstr(gui_tree_text(a->tree, &a->tree->nodes[notice]), "still building") &&
+          gui_tree_find(a->tree, "tokens_outputs") >= 0);
+    CHECK("wide inventory displays mint batons and protection",
+          token_cell_is(a->ui, "wallet.token_outputs", 0, 1, "Mint baton") &&
+          token_cell_is(a->ui, "wallet.token_outputs", 0, 6, "Yes"));
+    gui_headless_set_size(a->win, 900, 600, 1.0f);
+    render(a);
+    CHECK("narrow inventory keeps the output details visible",
+          token_cell_is(a->ui, "wallet.token_outputs", 1, 1, "Mint baton") &&
+          token_cell_is(a->ui, "wallet.token_outputs", 6, 0, "Protected") &&
+          token_cell_is(a->ui, "wallet.token_outputs", 6, 1, "Yes"));
+}
+
+static void check_token_copy(struct app *a)
+{
+    gui_ui_focus(a->ui, "tokens_table");
+    gui_clipboard_set_text(a->win, "prior", 5);
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("Ctrl+C leaves the clipboard alone without a selected token", clipboard_is(a, "prior"));
+    press_shortcut(a, GUI_KEY_HOME, 0);
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("Ctrl+C copies the full selected token ID and confirms it",
+          clipboard_is(a, TOKEN_ID) && !strcmp(a->model.msg, "Token ID copied to clipboard"));
+    gui_clipboard_set_text(a->win, "prior", 5);
+    CHECK("double-click copies the full token ID and confirms it",
+          double_click_first_row(a, "tokens_table") && clipboard_is(a, TOKEN_ID) &&
+          !strcmp(a->model.msg, "Token ID copied to clipboard"));
+}
+
+static void check_name_copy(struct app *a, struct node *n)
+{
+    write_owned_name(n, SEND_T1, "100");
+    enqueue(a, ZW_Q_NAMES);
+    settle(a);
+    gui_ui_focus(a->ui, "names_table");
+    press_shortcut(a, GUI_KEY_HOME, 0);
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("Ctrl+C copies the full selected name target and confirms it",
+          clipboard_is(a, SEND_T1) && !strcmp(a->model.msg, "Address copied to clipboard"));
+    gui_clipboard_set_text(a->win, "prior", 5);
+    CHECK("double-click copies the full name target and confirms it",
+          double_click_first_row(a, "names_table") && clipboard_is(a, SEND_T1) &&
+          !strcmp(a->model.msg, "Address copied to clipboard"));
+
+    write_owned_name(n, "", "100");
+    enqueue(a, ZW_Q_NAMES);
+    settle(a);
+    gui_ui_focus(a->ui, "names_table");
+    press_shortcut(a, GUI_KEY_HOME, 0);
+    press_shortcut(a, GUI_KEY_C, GUI_MOD_CTRL);
+    CHECK("Ctrl+C copies the name when its target is empty",
+          clipboard_is(a, "z23-parity") && !strcmp(a->model.msg, "Name copied to clipboard"));
+}
+
+static void check_beta15_token_navigation(struct app *a, struct node *n)
+{
+    CHECK("unsupported Tokens stays hidden beside Names",
+          gui_tree_find(a->tree, "nav_names") >= 0 && gui_tree_find(a->tree, "nav_tokens") < 0);
+    write_file(n->dir, "zslp_getindexinfo.json", "{\"enabled\":true}");
+    enqueue(a, ZW_Q_WALLET);
+    settle(a);
+    CHECK("advertising the index adds Tokens and leaves inventory unread until opened",
+          gui_tree_find(a->tree, "nav_tokens") >= 0 && !zw_mock_calls(n->mock, "zslp_listunspent"));
+    CHECK("Tokens opens from the conditional rail", chooser_click(a, "nav_tokens") && a->screen == ZW_SCREEN_TOKENS);
+    settle(a);
+    CHECK("Beta15 inventory requests confirmed outputs", zw_mock_saw(n->mock, "\"zslp_listunspent\",\"params\":[1]"));
+    check_token_copy(a);
+    check_beta15_token_tables(a);
+    write_file(n->dir, "zslp_getindexinfo.json", "{\"enabled\":false}");
+    page_poll(a);
+    settle(a);
+    CHECK("withdrawing Tokens returns to Home and clears its inventory",
+          a->screen == ZW_SCREEN_HOME && gui_tree_find(a->tree, "nav_tokens") < 0 && !a->model.tokens);
+    CHECK("Names remains selectable after Tokens withdraws", chooser_click(a, "nav_names"));
+    settle(a);
+    CHECK("Names retains its table source after visiting Tokens",
+          token_cell_is(a->ui, "names.owned", 0, 0, "@fixture"));
+    check_name_copy(a, n);
+}
+
+static void test_beta15_tokens(void)
+{
+    struct node n;
+    struct app a = {0};
+    if (legacy_start(&n, NULL, "beta15_tokens", "rpcuser=u\nrpcpassword=p\n", "u:p")) {
+        write_beta15_token_fixture(&n);
+        n.opt.width = 1100;
+        n.opt.height = 720;
+        n.opt.backend = GUI_BACKEND_HEADLESS;
+        n.opt.qa_frames = 1;
+        const struct connection_options connections = {.launch = &n.opt};
+        a.connections = &connections;
+        a.o = &n.opt;
+        char err[64];
+        bool ready = open_window(&a, err, sizeof(err)) && prepare_session(&a);
+        CHECK("Beta15 token fixture starts", ready);
+        if (ready) {
+            start_session(&a);
+            settle(&a);
+            check_beta15_token_navigation(&a, &n);
+        }
+    } else CHECK("Beta15 token fixture starts", false);
+    app_case_down(&a, &n);
+}
+
+#undef TOKEN_TX
+#undef TOKEN_ID
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -3631,6 +4463,9 @@ int test_z23wallet(void)
     test_hostile_peers();
     test_worker_shutdown();
     test_worker_coalescing();
+    test_node_chart_reads();
+    test_node_block_reads();
+    CHECK("historical hashrate pixels match the observed time and rate ranges", node_chart_pixels());
     test_activity_refresh_generation();
     test_activity_network_handover();
     test_activity_handover_before_chain();
@@ -3646,6 +4481,9 @@ int test_z23wallet(void)
     test_sync_texts();
     test_worker();
     test_shell();
+    test_names_rail();
+    test_native_tokens();
+    test_beta15_tokens();
     test_wallet_balance_reports();
     test_home_synced();
     test_reported_coin_units();
@@ -3655,6 +4493,7 @@ int test_z23wallet(void)
     test_home_no_node();
     test_home_layout();
     test_home_row_menu();
+    test_wallet_shortcuts();
     test_status_refresh_menu();
     test_submitted_status_menu();
     test_goldens();

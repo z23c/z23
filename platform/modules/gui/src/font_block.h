@@ -1,11 +1,36 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: decode the wallet's bounded LZ4 block of embedded Inter font bytes. */
+ * Purpose: decode the wallet's Huffman-coded LZ4 block of embedded Inter fonts. */
 #ifndef GUI_FONT_BLOCK_H
 #define GUI_FONT_BLOCK_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+enum { FONT_SYMBOLS = 256, FONT_CODE_BITS = 15 };
+
+/* Read canonical codes most-significant bit first. The running code is
+ * relative to the first code at its current length. */
+static bool font_huffman_decode(const uint8_t *stream, size_t bits,
+                                const uint16_t *counts, const uint8_t *symbols,
+                                uint8_t *out, size_t size)
+{
+    size_t pos = 0;
+    unsigned code = 0, base = 0, depth = 0;
+    for (size_t bit = 0; bit < bits; bit++) {
+        code = (code << 1) | ((stream[bit / 8] >> (7 - bit % 8)) & 1u);
+        if (code < counts[depth]) {
+            if (pos == size || base + code >= FONT_SYMBOLS) return false;
+            out[pos++] = symbols[base + code];
+            code = base = depth = 0;
+        } else {
+            code -= counts[depth];
+            base += counts[depth];
+            if (++depth == FONT_CODE_BITS) return false;
+        }
+    }
+    return pos == size && depth == 0;
+}
 
 /* A single LZ4 block with a known output size. Reject truncated input,
  * invalid back-references and any sequence that would exceed the destination. */

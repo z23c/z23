@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "base/safe_alloc.h"
+#include "base/hex.h"
 #include "zw.h"
 
 #define RPC_METHOD_NOT_FOUND (-32601)
@@ -51,6 +52,7 @@ static bool parse_chain(const struct json_value *r, struct zw_chain *c)
     if (!height) return false;
     c->reports_genesis = height->type == JSON_INT && json_get_int(height) == 0;
     c->blocks = zw_geti(r, "blocks", 0);
+    c->have_tip_hash = zcl_hex_decode(json_get_str(json_get(r, "bestblockhash")), c->tip_hash, sizeof(c->tip_hash));
     c->headers = zw_geti(r, "headers", c->blocks);
     c->tiptime = zw_geti(r, "tiptime", zw_geti(r, "mediantime", 0));
     c->ibd = json_flag(r, "initialblockdownload");
@@ -355,6 +357,7 @@ static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
         out->info.has_solps = v.type == JSON_INT || real_ok;
     }
     json_free(&v);
+    if (e == ZW_OK) zw_names_probe(r, &out->info);
     return e;
 }
 
@@ -375,6 +378,9 @@ static enum zw_err simple_query(struct zw_rpc *r, enum zw_query q, struct zw_res
 
 void zw_result_release(struct zw_result *r)
 {
+    free(r->tokens);
+    r->tokens = NULL;
+    json_set_null(&r->name_rows);
     free(r->receive_roster);
     r->receive_roster = NULL;
     r->receive_count = 0;
@@ -394,6 +400,12 @@ enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *ou
     case ZW_Q_BALANCES: e = balances_query(r, out); break;
     case ZW_Q_INFO: e = info_query(r, out); break;
     case ZW_Q_ACTIVITY: e = zw_q_activity_run(r, out); break;
+    case ZW_Q_NAMES: e = zw_names_read(r, out); break;
+    case ZW_Q_TOKEN_INDEX:
+    case ZW_Q_TOKENS: e = zw_tokens_query(r, out); break;
+    case ZW_Q_NODE_BLOCK:
+    case ZW_Q_NODE_LOOKUP: e = zw_q_block(r, out); break;
+    case ZW_Q_NODE_SAMPLE: e = zw_node_query(r, out); break;
     case ZW_Q_RECEIVE: e = zw_q_receive_run(r, out); break;
     default: e = wallet_query(r, out); break;
     }

@@ -12,6 +12,7 @@
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "platform/private_file.h"
 #include "zw.h"
 
 #define MEMO_MAX 1100 /* a 512 byte memo as hex is 1024 characters */
@@ -22,6 +23,7 @@ void zw_activity_free(struct zw_activity *a)
 {
     if (!a) return;
     free(a->rows);
+    free(a->matches);
     free(a->pool);
     free(a);
 }
@@ -362,6 +364,45 @@ size_t zw_activity_csv(const struct zw_activity *a, bool testnet, char *buf, siz
     return o.len;
 }
 
+bool zw_activity_complete(const struct zw_activity *a)
+{
+    return a && !a->more && !a->partial && !a->cut && !a->shielded_unavailable;
+}
+
+/* The same rows streamed to a file: no row is held in memory twice. */
+bool zw_activity_csv_write(struct platform_private_file *file, const struct zw_model *m)
+{
+    const struct zw_activity *a = m->act;
+    static const char head[] = "\"Type\",\"Address\",\"Date/Time\",\"Amount\",\"Memo\"\n";
+    char buf[8192]; /* one row: a memo is at most 1100 bytes, an address 255, quotes may double them */
+    char batch[32768];
+    memcpy(batch, head, sizeof(head) - 1);
+    size_t used = sizeof(head) - 1;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < a->n; i++) {
+        struct csv_out o = { buf, sizeof(buf), 0, false };
+        csv_row(&o, a, &a->rows[i], m->testnet);
+        if (o.full) return false;
+        if (o.len > sizeof(batch) - used) {
+            if (!platform_private_file_write_at(file, batch, used, offset)) return false;
+            offset += used;
+            used = 0;
+        }
+        memcpy(batch + used, buf, o.len);
+        used += o.len;
+    }
+    return platform_private_file_write_at(file, batch, used, offset);
+}
+
+bool zw_activity_export_name(char *name, size_t cap)
+{
+    struct tm tmv;
+    if (!local_tm((int64_t)time(NULL), &tmv)) return false;
+    int n = snprintf(name, cap, "zclassic-transactions-%04d%02d%02d.csv",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    return n > 0 && (size_t)n < cap;
+}
+
 /* ---- model glue ---- */
 
 /* A worker result for the Activity query. Errors never touch the connection
@@ -387,6 +428,7 @@ bool zw_activity_apply(struct zw_model *m, struct zw_result *r)
         zw_activity_free(m->act);
         m->act = r->act;
         r->act = NULL;
+        zw_activity_refilter(m);
         if (m->act->cut) {
             m->av.want = m->act->scanned;
             zw_q_activity_sync_want(m->act->scanned);

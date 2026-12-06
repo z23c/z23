@@ -13,7 +13,10 @@
 
 #define RESULT_CAP 64
 
+struct block_request { char query[ZW_BLOCK_HASH]; uint32_t ticket; };
+
 struct zw_worker {
+    struct block_request blocks[2];
     pthread_t thread;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -22,7 +25,9 @@ struct zw_worker {
     struct zw_receive_request receive_request;
     char check_transparent[36];
     uint32_t pending; /* bitmask of queries */
-    uint32_t gens[ZW_Q_CREATE_ADDRESS + 1];
+    uint32_t gens[ZW_Q_NODE_SAMPLE + 1];
+    uint32_t sample_ticket;
+    int64_t sample_height;
     struct zw_result *ring;
     size_t head, count;
     struct zw_cancel *cancel;
@@ -38,9 +43,11 @@ static void push_result(struct zw_worker *w, struct zw_result *r)
         w->count--;
     }
     w->ring[(w->head + w->count) % RESULT_CAP] = *r;
+    r->tokens = NULL;
     r->bal = NULL; /* ownership moved into the ring */
     r->act = NULL;
     r->receive_roster = NULL;
+    r->name_rows = (struct json_value){0};
     w->count++;
 }
 
@@ -66,6 +73,10 @@ static void *worker_main(void *arg)
         if (w->stop) break;
         enum zw_query q = next_job(w);
         uint32_t gen = w->gens[q];
+        struct block_request block = {0};
+        if (q == ZW_Q_NODE_BLOCK || q == ZW_Q_NODE_LOOKUP) block = w->blocks[q == ZW_Q_NODE_BLOCK];
+        if (q == ZW_Q_NODE_SAMPLE) block.ticket = w->sample_ticket;
+        int64_t sample_height = w->sample_height;
         w->busy = true;
         zw_rpc_progress(w->rpc); /* the job starts the watchdog clock afresh */
         zw_cancel_clear_abort(w->cancel); /* an abort ends one request, never the next */
@@ -79,7 +90,10 @@ static void *worker_main(void *arg)
         memset(res, 0, sizeof(*res));
         if (q == ZW_Q_RECEIVE) memcpy(res->checked_transparent, w->check_transparent, sizeof(w->check_transparent));
         pthread_mutex_unlock(&w->mu);
+        memcpy(res->block_query, block.query, sizeof(block.query));
+        res->block_ticket = block.ticket;
         res->generation = gen;
+        if (q == ZW_Q_NODE_SAMPLE) res->sample_height = sample_height;
         if (q == ZW_Q_CREATE_ADDRESS) zw_create_address_run(w->rpc, &request, res);
         else (void)zw_query_run(w->rpc, q, res);
         atomic_store(&w->port, (int)w->rpc->ep.port);
@@ -137,11 +151,41 @@ static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t genera
 
 bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation)
 {
-    if ((unsigned)q >= ZW_Q_COUNT) return false;
+    if ((unsigned)q >= ZW_Q_CREATE_ADDRESS) return false;
     pthread_mutex_lock(&w->mu);
     bool queued = enqueue_locked(w, q, generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
+}
+
+void zw_worker_enqueue_sample(struct zw_worker *w, uint32_t generation, uint32_t ticket, int64_t height)
+{
+    pthread_mutex_lock(&w->mu);
+    w->sample_height = height;
+    w->sample_ticket = ticket;
+    (void)enqueue_locked(w, ZW_Q_NODE_SAMPLE, generation);
+    pthread_mutex_unlock(&w->mu);
+}
+
+void zw_worker_enqueue_block(struct zw_worker *w, enum zw_query q, uint32_t generation,
+                             uint32_t ticket, const char *query)
+{
+    if ((q != ZW_Q_NODE_BLOCK && q != ZW_Q_NODE_LOOKUP) || strlen(query) >= ZW_BLOCK_HASH) return;
+    pthread_mutex_lock(&w->mu);
+    struct block_request *request = &w->blocks[q == ZW_Q_NODE_BLOCK];
+    snprintf(request->query, sizeof(request->query), "%s", query);
+    request->ticket = ticket;
+    (void)enqueue_locked(w, q, generation);
+    pthread_mutex_unlock(&w->mu);
+}
+
+bool zw_worker_drop_node_reads(struct zw_worker *w)
+{
+    pthread_mutex_lock(&w->mu);
+    bool dropped = (w->pending & (1u << ZW_Q_NODE_SAMPLE)) != 0;
+    w->pending &= ~((1u << ZW_Q_NODE_SAMPLE) | (1u << ZW_Q_NODE_BLOCK) | (1u << ZW_Q_NODE_LOOKUP));
+    pthread_mutex_unlock(&w->mu);
+    return dropped;
 }
 
 bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, bool additional)
@@ -177,9 +221,11 @@ size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
     size_t n = w->count < cap ? w->count : cap;
     for (size_t i = 0; i < n; i++) {
         out[i] = w->ring[(w->head + i) % RESULT_CAP];
+        w->ring[(w->head + i) % RESULT_CAP].tokens = NULL;
         w->ring[(w->head + i) % RESULT_CAP].bal = NULL;
         w->ring[(w->head + i) % RESULT_CAP].act = NULL;
         w->ring[(w->head + i) % RESULT_CAP].receive_roster = NULL;
+        w->ring[(w->head + i) % RESULT_CAP].name_rows = (struct json_value){0};
     }
     w->head = (w->head + n) % RESULT_CAP;
     w->count -= n;

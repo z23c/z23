@@ -15,14 +15,20 @@ static const char *const k_legacy_allow[] = {
     "getinfo", "getblockchaininfo", "getnetworkinfo", "getpeerinfo", "getnetworksolps",
     "getwalletinfo", "getwalletsummary", "z_gettotalbalance", "listunspent", "z_listunspent",
     "z_listaddresses", "getaddressesbyaccount", "listtransactions", "z_listreceivedbyaddress",
-    "gettransaction",
+    "gettransaction", "getblock",
 };
 
-bool zw_rpc_legacy_allowed(const char *method)
+static bool common_read(const char *method)
 {
     for (size_t i = 0; i < sizeof(k_legacy_allow) / sizeof(k_legacy_allow[0]); i++)
         if (!strcmp(method, k_legacy_allow[i])) return true;
     return false;
+}
+
+bool zw_rpc_legacy_allowed(const char *method)
+{
+    return common_read(method) || !strcmp(method, "znam_getindexinfo") || !strcmp(method, "znam_listmine") ||
+           !strcmp(method, "zslp_getindexinfo") || !strcmp(method, "zslp_listunspent");
 }
 
 void zw_rpc_progress(struct zw_rpc *r) { atomic_store(&r->progress_ms, (long long)zw_monotonic_ms()); }
@@ -143,8 +149,9 @@ static bool after_failure(struct zw_rpc *r, enum zw_err err, int fail_phase)
 
 static bool release2_read_allowed(const char *method)
 {
-    return zw_rpc_legacy_allowed(method) || !strcmp(method, "walletsummary") ||
-           !strcmp(method, "wallethistory") || !strcmp(method, "getblockhash");
+    return common_read(method) || !strcmp(method, "walletsummary") ||
+           !strcmp(method, "wallethistory") || !strcmp(method, "getblockhash") ||
+           !strcmp(method, "zslp_wallet_inventory");
 }
 
 /* SEARCHING, a z_sendmany outside the send runner, or the client-side
@@ -337,6 +344,19 @@ static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const cha
     if (err != ZW_OK && e->kind == ZW_OK) set_err(e, err, 0, method);
     *handover = after_failure(r, err, fail_phase);
     return err;
+}
+
+enum zw_err zw_rpc_inventory_read(struct zw_rpc *r, const char *method, const char *params,
+                                  struct json_value *v, struct zw_rpc_error *e)
+{
+    if (strcmp(method, "zslp_wallet_inventory") && strcmp(method, "zslp_getindexinfo") &&
+        strcmp(method, "zslp_listunspent")) {
+        set_err(e, ZW_ERR_RPC, 0, "Unknown token inventory read");
+        return ZW_ERR_RPC;
+    }
+    /* Keep an inventory read on the endpoint selected by the wallet query. */
+    bool handover = false;
+    return rpc_call_once(r, method, params, v, e, &handover);
 }
 
 /* When the auto profile's Z23 port turns out dead, the same call is asked of

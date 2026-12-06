@@ -11,8 +11,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include "../../../apps/z23wallet/src/zw.h"
+#include "platform/private_file.h"
 #include "z23wallet_mock_node.h"
 
 static int g_fail;
@@ -577,7 +581,7 @@ static bool supply_outputs(struct zw_model *m, bool insert)
     if (!r.act) return false;
     struct zw_tx t = {.time = 1, .kind = ZW_TX_RECEIVED, .addr = ZA};
     snprintf(t.txid, sizeof(t.txid), "%s", tid("01"));
-    bool ok = zw_activity_push(r.act, &t, "First output");
+    bool ok = zw_activity_push(r.act, &t, "First output Caf\xC3\xA9");
     snprintf(t.addr, sizeof(t.addr), "%s", ZB);
     t.zat = 1;
     ok = ok && zw_activity_push(r.act, &t, "Second output\n" ZA);
@@ -644,6 +648,142 @@ static void test_menu(void)
     menu_items(&s);
     menu_picks(&s);
     menu_explorer(&s);
+    scene_free(&s);
+}
+
+static bool search_key(struct scene *s, enum gui_key key, uint32_t mods)
+{
+    const struct gui_event ev = { .type = GUI_EV_KEY, .mods = mods, .key = { .key = key, .down = true } };
+    bool handled = zw_activity_search_key(&s->m, s->ui, &ev);
+    scene_render(s, 1100, 720, 1.0f);
+    return handled;
+}
+
+static size_t search_count(const struct scene *s)
+{
+    const struct gui_table_source *src = gui_ui_source(s->ui, "activity.tx");
+    return src->rows(src->ctx);
+}
+
+static size_t search_edit(struct scene *s, const char *query)
+{
+    gui_ui_input_set(s->ui, "a_search", query);
+    zw_activity_search_sync(&s->m, s->ui);
+    scene_render(s, 1100, 720, 1.0f);
+    return search_count(s);
+}
+
+static void search_open_checks(struct scene *s)
+{
+    uint64_t closed = zw_structure_key(&s->m, ZW_SCREEN_ACTIVITY);
+    CHECK("Activity starts with the search controls hidden", !node_of(s, "a_search") &&
+          !search_key(s, GUI_KEY_F, 0));
+    CHECK("Ctrl+F opens and focuses the search field", search_key(s, GUI_KEY_F, GUI_MOD_CTRL) &&
+          node_of(s, "a_search") && !strcmp(s->ui->focus, "a_search"));
+    CHECK("opening search changes the Activity structure key", closed != zw_structure_key(&s->m, ZW_SCREEN_ACTIVITY));
+    CHECK("empty query shows the full history and a Clear button", search_count(s) == 11 &&
+          !strcmp(gui_ui_get(s->ui, "activity.matches"), "11 of 11") && node_of(s, "a_clear"));
+}
+
+static void search_live_checks(struct scene *s)
+{
+    uint64_t open = zw_structure_key(&s->m, ZW_SCREEN_ACTIVITY);
+    CHECK("address search is case-insensitive and keeps newest-first order", search_edit(s, "T1FiXtUrEaDdReSsB") == 3 &&
+          cell_is(s, 0, 1, "De-shield\t" T2, GS_PILL_DESHIELD));
+    CHECK("search publishes the match count", !strcmp(gui_ui_get(s->ui, "activity.matches"), "3 of 11"));
+    CHECK("txid is searchable by mixed-case substring", search_edit(s, "f1C7ec504") == 1 &&
+          cell_is(s, 0, 0, "   Mined (maturing)", GS_BODY));
+    CHECK("text memo is searchable by mixed-case substring", search_edit(s, "FoR LuNcH") == 1 &&
+          cell_is(s, 0, 1, "Private\t" ZA, GS_PILL_PRIVATE));
+    CHECK("mined and maturing both match their type word", search_edit(s, "mInEd") == 2);
+    CHECK("expired matches its displayed type", search_edit(s, "eXpIrEd") == 1 &&
+          cell_is(s, 0, 0, "   Expired", GS_MUTED));
+    CHECK("shielded finds private outputs with known addresses", search_edit(s, "sHiElDeD") >= 2 &&
+          cell_is(s, 1, 1, "Private\t" ZB, GS_PILL_PRIVATE));
+    CHECK("hex memo bytes are skipped by text search", search_edit(s, "ffd8ffe0") == 0);
+    CHECK("no matches publishes an empty table and status", search_edit(s, "missing payment") == 0 &&
+          !strcmp(gui_ui_get(s->ui, "activity.matches"), "No matching transactions"));
+    CHECK("query changes preserve the widget tree structure", open == zw_structure_key(&s->m, ZW_SCREEN_ACTIVITY));
+}
+
+static void search_edit_checks(struct scene *s)
+{
+    CHECK("start an edit with a known type prefix", search_edit(s, "Sen") == 3);
+    struct gui_event ev = { .type = GUI_EV_TEXT, .text = { .codepoint = 'x' } };
+    struct gui_action act;
+    gui_ui_event(s->ui, &ev, &act);
+    CHECK("typing filters immediately", zw_activity_search_sync(&s->m, s->ui) && search_count(s) == 0);
+    ev = (struct gui_event){ .type = GUI_EV_KEY, .key = { .key = GUI_KEY_BACKSPACE, .down = true } };
+    gui_ui_event(s->ui, &ev, &act);
+    CHECK("backspace restores the matches immediately", zw_activity_search_sync(&s->m, s->ui) && search_count(s) == 3);
+    CHECK("an unchanged edit leaves the index alone", !zw_activity_search_sync(&s->m, s->ui));
+    CHECK("Clear keeps the bar open and returns focus to its input",
+          zw_activity_search_action(&s->m, s->ui, "activity.clear") && s->m.av.search_open &&
+          search_count(s) == 11 && !strcmp(s->ui->focus, "a_search"));
+}
+
+static void search_details(struct scene *s)
+{
+    struct gui_action act = {0};
+    struct zw_act_effect fx;
+    CHECK("filter puts the maturing payment at displayed row zero", search_edit(s, "f1c7ec504") == 1);
+    click_row(s, 0, 1, 1, &act);
+    struct gui_table_state *st = gui_ui_table_find(s->ui, "a_table");
+    CHECK("single-click selects the displayed match", st && st->selected == 0);
+    const struct gui_event enter = { .type = GUI_EV_KEY, .key = { .key = GUI_KEY_ENTER, .down = true } };
+    CHECK("Enter opens Details for the exact filtered transaction", gui_ui_event(s->ui, &enter, &act) &&
+          act_do(s, &act, &fx) && node_of(s, "txd") && !strcmp(s->m.av.selected.txid, tid("04")));
+    const struct gui_action copy = { .name = "tx.dlg_copy" };
+    CHECK("Details copies the filtered payment's txid", act_do(s, &copy, &fx) && !strcmp(fx.copy, tid("04")));
+}
+
+static void test_live_search(void)
+{
+    struct scene s = {0};
+    hermetic(true);
+    CHECK("search fixture supplies 11 payments", load_model(&s.m, "activity_legacy", "search", true, 200) &&
+          s.m.act && s.m.act->n == 11);
+    scene_render(&s, 1100, 720, 1.0f);
+    search_open_checks(&s);
+    search_live_checks(&s);
+    search_edit_checks(&s);
+    search_details(&s);
+    CHECK("Escape clears the query, removes the bar, and restores the table", search_key(&s, GUI_KEY_ESCAPE, 0) &&
+          !s.m.av.search[0] && !node_of(&s, "a_search") && search_count(&s) == 11);
+    s.m.menu = ZW_MENU_EDIT;
+    scene_render(&s, 1100, 720, 1.0f);
+    const struct gui_node *find = node_of(&s, "me_find");
+    CHECK("Edit's Find command reopens a clean query", find && !strcmp(find->action, "activity.find") &&
+          zw_activity_search_action(&s.m, s.ui, find->action) && s.m.av.search_open && !s.m.av.search[0]);
+    scene_free(&s);
+}
+
+static void test_search_outputs(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_ZCLASSICD);
+    CHECK("search fixture supplies two outputs with one txid", supply_outputs(&s.m, false));
+    scene_render(&s, 1100, 720, 1.0f);
+    search_key(&s, GUI_KEY_F, GUI_MOD_CTRL);
+#if defined(_WIN32)
+    CHECK("Windows memo matching folds accented letters in mixed-case text",
+          search_edit(&s, "oUtPuT cAF\xC3\x89") == 1);
+#endif
+    CHECK("memo query isolates the second output", search_edit(&s, "sEcOnD") == 1);
+    struct gui_action act = {0}, close = { .name = "tx.dlg_close" };
+    struct zw_act_effect fx;
+    CHECK("double-click opens the memo of the filtered output", click_row(&s, 0, 1, 2, &act) &&
+          act_do(&s, &act, &fx) && !strcmp(s.m.av.selected.addr, ZB) &&
+          !strcmp(gui_ui_get(s.ui, "activity.d_memo"), "Second output\n" ZA));
+    act_do(&s, &close, &fx);
+    CHECK("right-click opens the filtered output's menu", click_row(&s, 0, 2, 1, &act) &&
+          act_do(&s, &act, &fx) && node_of(&s, "ma_memo") && node_of(&s, "ma_reply"));
+    CHECK("history replacement refreshes the index without changing the clicked output",
+          supply_outputs(&s.m, true) && search_count(&s) == 1 && s.m.act->matches[0] != 0 &&
+          !strcmp(s.m.av.selected.addr, ZB));
+    const struct gui_action reply = { .name = "tx.reply" };
+    CHECK("Reply uses the exact clicked output's memo after refresh", act_do(&s, &reply, &fx) &&
+          fx.open_send && !strcmp(s.m.av.reply, ZA));
     scene_free(&s);
 }
 
@@ -899,7 +1039,7 @@ static void big_load(void)
     node_stop(&n);
 }
 
-static void big_scroll(struct scene *s)
+static void big_scroll(struct scene *s, const char *label)
 {
     g_cnt.real = gui_ui_source(s->ui, "activity.tx");
     static struct gui_table_source wrap = { "activity.tx", cnt_rows, cnt_cell, NULL, NULL };
@@ -922,8 +1062,9 @@ static void big_scroll(struct scene *s)
         paint_again(s);
     }
     double per = (double)(zw_monotonic_ms() - f0) / frames;
-    printf("    scroll frame time at 10,000 rows: %.2f ms per frame (%d frames)\n", per, frames);
+    printf("    %s scroll at 10,000 history rows: %.2f ms per frame (%d frames)\n", label, per, frames);
     CHECK("[33] a scroll frame at 10,000 rows stays under one 60 Hz frame", per < 16.0 && g_cnt.outside == 0);
+    gui_ui_table_source(s->ui, g_cnt.real);
 }
 
 static void big_input(struct scene *s)
@@ -967,6 +1108,19 @@ static void big_grow(void)
     zw_model_free(&m);
 }
 
+static void big_search(struct scene *s)
+{
+    search_key(s, GUI_KEY_F, GUI_MOD_CTRL);
+    gui_ui_input_set(s->ui, "a_search", "rEcEiVeD");
+    uint64_t start = zw_monotonic_ms();
+    bool changed = zw_activity_search_sync(&s->m, s->ui);
+    printf("    search index for 10,000 rows: %llu ms\n", (unsigned long long)(zw_monotonic_ms() - start));
+    CHECK("10,000-row history maps 6,666 matching rows", changed && search_count(s) == 6666 &&
+          s->m.act->matches[5000] > 5000);
+    scene_render(s, 1100, 720, 1.0f);
+    big_scroll(s, "Filtered");
+}
+
 static void test_big(void)
 {
     big_load();
@@ -975,8 +1129,9 @@ static void test_big(void)
     load_model(&s.m, "activity_big", "bigm", true, 10000);
     CHECK("model holds 10,000 rows", s.m.act && s.m.act->n == 10000);
     scene_render(&s, 1100, 720, 1.0f);
-    big_scroll(&s);
+    big_scroll(&s, "Unfiltered");
     big_input(&s);
+    big_search(&s);
     scene_free(&s);
     big_grow();
 }
@@ -1022,6 +1177,33 @@ static void test_filtered_scroll(void)
     snprintf(oldest, sizeof(oldest), "%057df1c7ec5", 400);
     CHECK("the valid payment after the filtered page becomes visible", read_requested_page(&s, &n) &&
           s.m.act && s.m.act->n == 400 && !strcmp(s.m.act->rows[399].txid, oldest));
+    scene_free(&s);
+    node_stop(&n);
+}
+
+static void test_search_paging(void)
+{
+    struct node n;
+    struct scene s = {0};
+    hermetic(false);
+    if (!node_start(&n, "activity_filtered", "search_pages", true)) {
+        CHECK("search paging fixture starts", false);
+        return;
+    }
+    zw_model_init(&s.m, ZW_PROFILE_ZCLASSICD);
+    s.m.port = n.port;
+    s.m.conn = ZW_CONN_ONLINE;
+    snprintf(s.m.datadir, sizeof(s.m.datadir), "%s", n.dir);
+    s.m.av.want = 200;
+    CHECK("search paging loads its first page", read_requested_page(&s, &n));
+    scene_render(&s, 1100, 720, 1.0f);
+    search_key(&s, GUI_KEY_F, GUI_MOD_CTRL);
+    CHECK("an empty result still requests older history", search_edit(&s, "T1FIXTURE00000400") == 0 &&
+          zw_activity_grow(&s.m, s.ui) && s.m.av.want == 400);
+    CHECK("search continues across pages without scrolling", read_requested_page(&s, &n) &&
+          search_count(&s) == 0 && zw_activity_grow(&s.m, s.ui) && s.m.av.want == 600);
+    CHECK("the active query finds the older payment when it arrives", read_requested_page(&s, &n) &&
+          search_count(&s) == 1 && s.m.act->matches[0] == 399);
     scene_free(&s);
     node_stop(&n);
 }
@@ -1487,6 +1669,182 @@ static void test_shifted_legacy_page(void)
     node_stop(&n);
 }
 
+#define EXPORT_CHAIN "{\"chain\":\"main\",\"blocks\":1,\"bestblockhash\":\"" TXID06 "\"}"
+
+static enum zw_err run_export(struct node *node, struct zw_result *result)
+{
+    node->opt.export_history = true;
+    return zw_query_run(node->rpc, ZW_Q_ACTIVITY, result);
+}
+
+static bool export_test_path(const char *relative, char *path, size_t cap)
+{
+#if defined(_WIN32)
+    /* Save As supplies an absolute path, including in restricted worktrees. */
+    wchar_t input[ZW_CSV_PATH], full[ZW_CSV_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, relative, -1, input, ZW_CSV_PATH))
+        return false;
+    DWORD n = GetFullPathNameW(input, ZW_CSV_PATH, full, NULL);
+    return n && n < ZW_CSV_PATH &&
+           WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, path, (int)cap, NULL, NULL);
+#else
+    int n = snprintf(path, cap, "%s", relative);
+    return n > 0 && (size_t)n < cap;
+#endif
+}
+
+static void export_file_checks(struct zw_activity *history)
+{
+    char path[ZW_CSV_PATH];
+    if (!export_test_path(TMP "/saved-transactions-\xE5\x8C\x97-\xF0\x9F\x9A\x80.csv", path, sizeof(path))) {
+        CHECK("absolute Unicode destination is available", false);
+        return;
+    }
+    (void)platform_private_file_unlink_missing_ok(path);
+    struct zw_model report = {.act = history};
+    CHECK("all complete rows publish to a Unicode filename", zw_activity_export_selected(&report, path, true, NULL, NULL));
+    FILE *f = zw_fopen_read(path);
+    size_t rows = 0;
+    int c;
+    if (f) {
+        while ((c = fgetc(f)) != EOF) if (c == '\n') rows++;
+        fclose(f);
+    }
+    CHECK("on-disk report includes the header and each older payment", rows == history->n + 1);
+    CHECK("a destination created after the dialog cannot be overwritten",
+          !zw_activity_export_selected(&report, path, true, NULL, NULL));
+    history->cut = true;
+    CHECK("an incomplete retry cannot replace an existing report", !zw_activity_export_selected(&report, path, false, NULL, NULL));
+    history->cut = false;
+    (void)platform_private_file_unlink_missing_ok(path);
+}
+
+static void test_complete_export(void)
+{
+    const char *dir = TMP "/complete_export";
+    hermetic(false);
+    mkdirs(dir);
+    write_file(dir, "getblockchaininfo.json", EXPORT_CHAIN);
+    write_file(dir, "z_listaddresses.json", "[]");
+    write_file(dir, "listtransactions.gen", "550");
+    struct node n;
+    if (!node_start_at(&n, dir, "export_all", true)) { CHECK("complete export fixture starts", false); return; }
+    struct zw_result r = {0};
+    zw_q_activity_want(200);
+    enum zw_err e = run_export(&n, &r);
+    CHECK("export reads beyond the current display and verifies each older page",
+          e == ZW_OK && r.act && r.act->n == 550 && !r.act->more && zw_mock_calls(n.mock, "listtransactions") >= 6);
+    if (e == ZW_OK && r.act) export_file_checks(r.act);
+    zw_result_release(&r);
+    node_stop(&n);
+}
+
+static void reject_export(const char *tag, const char *script, bool native)
+{
+    const char *dir = TMP "/export_rejections";
+    hermetic(false);
+    mkdirs(dir);
+    write_file(dir, "getblockchaininfo.json", EXPORT_CHAIN);
+    write_file(dir, "fork.json", "{\"chain\":\"main\",\"blocks\":1,\"bestblockhash\":\"" TXID_PFX "07\"}");
+    write_file(dir, "z_listaddresses.json", "[]");
+    write_file(dir, "listtransactions.json", "[]");
+    write_file(dir, "wallethistory.json", "{\"count\":0,\"entries\":[],\"next_cursor\":null,\"shielded_state\":\"keys_unavailable\"}");
+    write_file(dir, "row.json", "[{\"txid\":\"" TXID06 "\",\"category\":\"receive\",\"amount\":1}]");
+    write_file(dir, "invalid.json", "[{}]");
+    write_file(dir, "_script.tsv", script);
+    struct node n;
+    if (!node_start_at(&n, dir, tag, !native)) { CHECK("export rejection fixture starts", false); return; }
+    struct zw_result r = {0};
+    CHECK(tag, run_export(&n, &r) == ZW_ERR_BAD_REPLY && !r.act);
+    zw_result_release(&r);
+    node_stop(&n);
+}
+
+static void test_native_export(void)
+{
+    const char *dir = TMP "/native_export";
+    mkdirs(dir);
+    write_file(dir, "getblockchaininfo.json", EXPORT_CHAIN);
+    write_file(dir, "_script.tsv", "wallethistory\t200\t0\t1\tpage.json\nwallethistory\t200\t0\t1\tend.json\n"
+               "wallethistory\t200\t0\t1\tdetail.json\n");
+    write_file(dir, "page.json", "{\"entries\":[" NATIVE_ROW "],\"count\":1,\"shielded_state\":\"ok\",\"next_cursor\":\"p:" WIRE06 "\"}");
+    write_file(dir, "end.json", "{\"entries\":[],\"count\":0,\"next_cursor\":null,\"shielded_state\":\"ok\"}");
+    write_file(dir, "detail.json", "{\"entry\":{\"txid\":\"" TXID06 "\",\"memo\":\"Native CSV memo\"}}");
+    struct node n;
+    if (!node_start_at(&n, dir, "export_native", false)) { CHECK("native export fixture starts", false); return; }
+    struct zw_result r = {0};
+    enum zw_err e = run_export(&n, &r);
+    CHECK("native complete export binds cursor continuation and detail memo to the selected transaction",
+          e == ZW_OK && r.act && r.act->n == 1 && !strcmp(r.act->rows[0].txid, TXID06) &&
+          !strcmp(zw_act_memo(r.act, &r.act->rows[0]), "Native CSV memo") && zw_mock_calls(n.mock, "wallethistory") == 3);
+    zw_result_release(&r);
+    node_stop(&n);
+}
+
+static void export_units(const char *chain, bool transport_testnet, const char *unit)
+{
+    struct zw_model model = {.have_chain = true, .testnet = transport_testnet};
+    snprintf(model.chain.chain, sizeof(model.chain.chain), "%s", chain);
+    struct zw_tx row = {.zat = 100000000, .kind = ZW_TX_RECEIVED};
+    struct zw_activity history = {.n = 1, .rows = &row};
+    struct zw_csv_destination dst = {0};
+    if (!export_test_path(TMP "/export-units.csv", dst.path, sizeof(dst.path))) {
+        CHECK("absolute export units destination is available", false);
+        return;
+    }
+    (void)platform_private_file_unlink_missing_ok(dst.path);
+    CHECK("CSV units fixture writes one row", zw_export_publish(&dst, &model, &history));
+    FILE *file = zw_fopen_read(dst.path);
+    char row_text[256] = "";
+    bool read = file && fgets(row_text, sizeof(row_text), file) && fgets(row_text, sizeof(row_text), file);
+    if (file) fclose(file);
+    CHECK(unit, read && strstr(row_text, unit));
+    (void)platform_private_file_unlink_missing_ok(dst.path);
+}
+
+static void test_export_ironwood(void)
+{
+    const char *dir = TMP "/export_ironwood";
+    mkdirs(dir);
+    write_file(dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":1,\"bestblockhash\":\"" TXID06 "\"}");
+    write_file(dir, "wallethistory.json", "{\"count\":0,\"entries\":[],\"next_cursor\":null,\"shielded_state\":\"ok\"}");
+    struct node node;
+    if (!node_start_at(&node, dir, "history_unobserved", false)) { CHECK("Ironwood fixture starts", false); return; }
+    struct zw_result r = {0};
+    CHECK("Sapling key availability cannot establish complete Ironwood transaction history",
+          run_export(&node, &r) == ZW_ERR_BAD_REPLY && !r.act && strstr(r.rpc.message, "Ironwood") &&
+          !zw_mock_calls(node.mock, "wallethistory"));
+    zw_result_release(&r);
+    node_stop(&node);
+}
+
+static void test_changed_export(void)
+{
+    reject_export("same-height replacement cannot publish",
+                  "getblockchaininfo\t200\t0\t1\tgetblockchaininfo.json\ngetblockchaininfo\t200\t0\t1\tfork.json\n", false);
+    reject_export("same-tip removal cannot publish", "listtransactions\t200\t0\t1\trow.json\n", false);
+    reject_export("a filtered malformed row cannot publish", "listtransactions\t200\t0\t1\tinvalid.json\n", false);
+    reject_export("inaccessible native shielded history cannot publish", "", true);
+}
+
+static void test_export_enabled(void)
+{
+    struct zw_model m = {.can_save_report = true, .menu = ZW_MENU_FILE, .conn = ZW_CONN_ONLINE};
+    uint64_t before = zw_structure_key(&m, ZW_SCREEN_HOME);
+    CHECK("export stays disabled until the node identifies its network", !zw_model_can_export(&m));
+    m.have_chain = true;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "main");
+    CHECK("File enables export after the network is known and rebuilds the popup",
+          zw_model_can_export(&m) && before != zw_structure_key(&m, ZW_SCREEN_HOME));
+    m.profile = ZW_PROFILE_RELEASE2;
+    CHECK("File disables export for the read-only profile", !zw_model_can_export(&m));
+    m.profile = ZW_PROFILE_Z23;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "ironwood-rel2");
+    CHECK("File also disables export when a regular connection discovers Ironwood", !zw_model_can_export(&m));
+    m.exporting = true;
+    CHECK("File keeps cancellation available during an export", zw_model_can_export(&m));
+}
+
 int test_z23wallet_activity(void)
 {
     printf("\n=== z23wallet_activity ===\n");
@@ -1498,6 +1856,8 @@ int test_z23wallet_activity(void)
     test_boxes();
     test_menu();
     test_menu_output_refresh();
+    test_live_search();
+    test_search_outputs();
     test_z23();
     test_locked_history();
     test_public_memo();
@@ -1505,6 +1865,7 @@ int test_z23wallet_activity(void)
     test_csv();
     test_big();
     test_filtered_scroll();
+    test_search_paging();
     test_goldens();
     test_native_protocol();
     test_native_confirmation_overlap();
@@ -1515,5 +1876,12 @@ int test_z23wallet_activity(void)
     test_shallow_pages();
     test_unknown_sent_lookup();
     test_shifted_legacy_page();
+    test_complete_export();
+    test_changed_export();
+    test_native_export();
+    test_export_ironwood();
+    test_export_enabled();
+    export_units("regtest", true, "1 ZCL");
+    export_units("ironwood-rel2", false, "1 ZCT");
     return g_fail;
 }

@@ -29,7 +29,7 @@ enum gui_kind {
     GUI_TABS, /* native action-emitting tab strip */
     GUI_SPACER, GUI_DIALOG,
     GUI_MENU, /* reserved: context menus land with the Activity screen */
-    GUI_SPLIT
+    GUI_SPLIT, GUI_CANVAS
 };
 
 /* Closed style vocabulary; markup may only name these tokens. */
@@ -77,7 +77,10 @@ struct gui_column {
     bool right, sortable;
 };
 
+typedef void (*gui_canvas_paint_fn)(struct gui_surface *, struct gui_rect, float scale, const void *ctx);
 struct gui_node {
+    gui_canvas_paint_fn canvas_paint;
+    const void *canvas_ctx;
     enum gui_kind kind;
     uint16_t parent, first, next, last;
     char id[GUI_ID_MAX];
@@ -133,6 +136,8 @@ void gui_input(struct gui_tree *t, const char *id, enum gui_input_kind kind,
 void gui_table(struct gui_tree *t, const char *id, const char *bind,
                const struct gui_column *cols, size_t n);
 void gui_progress(struct gui_tree *t, const char *id, const char *bind);
+/* ctx remains valid through the last paint of the current tree. */
+void gui_canvas(struct gui_tree *t, const char *id, gui_canvas_paint_fn paint, const void *ctx);
 /* Paint the current bound payload at the laid-out physical size. */
 void gui_qr(struct gui_tree *t, const char *id, const char *bind, int16_t side,
             void (*paint)(struct gui_surface *, struct gui_rect, const char *));
