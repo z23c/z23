@@ -508,10 +508,9 @@ static void tpp_transition(const char *before, const char *after, const char *na
     printf("PASS %s\n", name);
 }
 
-static void tpp_controls(void)
+static void tpp_seed_and_empty(void)
 {
-    char tor[8192], bin[8192]; tpp_path(tor, tpp_root, "vendor/tor");
-    tpp_path(bin, tpp_root, "build/bin/z23-tor-provenance");
+    char tor[8192]; tpp_path(tor, tpp_root, "vendor/tor");
     /* Seed actual unmapped object/archive with same build graph; production
      * must clean it rather than relabel existing archive bytes as mapped. */
     tpp_require(tpp_RUN(tor, NULL, "./configure") == 0, "seed configure");
@@ -529,13 +528,24 @@ static void tpp_controls(void)
         "actual archive member replaced");
     puts("PASS unmapped-seed-replaced");
     tpp_transition("", NULL, "empty-to-unset");
+}
+
+static void tpp_transitions_and_warm(void)
+{
     tpp_transition("-g -O0 -DFIXTURE_CUSTOM=7", NULL, "custom-to-unset");
     tpp_transition(NULL, "", "unset-to-empty");
-    unsigned c = tpp_events("configure\n"); clean = tpp_events("clean\n"); compile = tpp_events("compile\n");
+    unsigned c = tpp_events("configure\n"), clean = tpp_events("clean\n"), compile = tpp_events("compile\n");
     tpp_produce("", true);
     tpp_require(tpp_events("configure\n") == c && tpp_events("clean\n") == clean && tpp_events("compile\n") == compile,
         "unchanged warm producer preserves object and configure cache");
     puts("PASS warm-unchanged");
+}
+
+static void tpp_override_and_recovery(void)
+{
+    char tor[8192], bin[8192]; tpp_path(tor, tpp_root, "vendor/tor");
+    tpp_path(bin, tpp_root, "build/bin/z23-tor-provenance");
+    tpp_produce("", true);
     char mf[8192]; tpp_path(mf, tpp_root, "vendor/tor/Makefile");
     FILE *f = fopen(mf, "ab"); tpp_require(f != NULL, "append later override");
     bool ok = fputs("\noverride CFLAGS = -O0\n", f) >= 0;
@@ -544,7 +554,7 @@ static void tpp_controls(void)
     tpp_require(tpp_RUN(tpp_root, NULL, bin, "check-build-path", tor, tpp_root) == 1, "later override refused by native policy check");
     puts("PASS later-override-refused");
     tpp_write_file("vendor/tor/fail-build", 0600, "fail\n");
-    clean = tpp_events("clean\n"); compile = tpp_events("compile\n");
+    unsigned clean = tpp_events("clean\n"), compile = tpp_events("compile\n");
     tpp_produce("-g -O1", false);
     char diagnostic[80]; snprintf(diagnostic, sizeof(diagnostic), "logs/%03d.log", tpp_serial - 1);
     tpp_require(tpp_contains(diagnostic, "tiny.o] Error 1") && tpp_events("clean\n") == clean + 1 &&
@@ -565,7 +575,8 @@ static void tpp_controls(void)
 
 
 /* Assertions/body above are called only in this private child. */
-static int tpp_body(const char *actual_root, const char *fixture)
+static void tpp_body(const char *actual_root, const char *fixture,
+                     void (*controls)(void))
 {
     tpp_require(strlen(actual_root) < sizeof(tpp_source) &&
         strlen(fixture) < sizeof(tpp_root), "producer fixture path length");
@@ -578,8 +589,53 @@ static int tpp_body(const char *actual_root, const char *fixture)
         "build/bin/z23-tor-provenance", "tools/scripts/build_tor_full.sh",
         "tools/scripts/tor_provenance_lib.sh", "tools/dev/build-epoch-key.sh") == 0,
         "actual producer and helper identities");
-    tpp_controls();
-    return 0;
+    controls();
+}
+
+static pid_t tpp_start(const char *actual, const char *parent, const char *name,
+                       void (*controls)(void))
+{
+    char fixture[8192], log[8192];
+    tpp_path(fixture, parent, name);
+    tpp_path(log, fixture, "output.log");
+    if (mkdir(fixture, 0700) != 0)
+        return -1;
+    pid_t child = fork();
+    if (child == 0) {
+        int fd = open(log, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
+            tpp_die("redirect producer fixture output");
+        close(fd);
+        tpp_body(actual, fixture, controls);
+        _exit(fflush(NULL) == 0 ? 0 : 1);
+    }
+    return child;
+}
+
+static int tpp_wait(pid_t child, const char *parent, const char *name)
+{
+    if (child < 0)
+        return -1;
+    int status;
+    pid_t got;
+    do { got = waitpid(child, &status, 0); } while (got < 0 && errno == EINTR);
+    char fixture[8192], log[8192];
+    tpp_path(fixture, parent, name);
+    tpp_path(log, fixture, "output.log");
+    FILE *f = fopen(log, "rb");
+    if (!f)
+        return -1;
+    char buf[4096];
+    size_t n;
+    int rc = 0;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        if (fwrite(buf, 1, n, stdout) != n)
+            rc = -1;
+    if (ferror(f) || got != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        rc = -1;
+    if (fclose(f) != 0 || fflush(stdout) != 0)
+        rc = -1;
+    return rc;
 }
 
 static int tpp_producer(void)
@@ -591,16 +647,19 @@ static int tpp_producer(void)
             >= (int)sizeof fixture || !mkdtemp(fixture))
         return tps_fail("cannot allocate actual producer fixture");
     fflush(NULL);
-    pid_t child = fork();
-    if (child == 0) {
-        int rc = tpp_body(actual, fixture);
-        fflush(NULL);
-        _exit(rc);
-    }
-    int status = 0; pid_t got = -1;
-    if (child > 0)
-        do { got = waitpid(child, &status, 0); } while (got < 0 && errno == EINTR);
-    if (got != child || child < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+    /* Each sequence keeps its warm state within one private fixture. */
+    const struct { const char *name; void (*controls)(void); } cases[] = {
+        { "seed-and-empty", tpp_seed_and_empty },
+        { "transitions-and-warm", tpp_transitions_and_warm },
+        { "override-and-recovery", tpp_override_and_recovery },
+    };
+    pid_t children[sizeof cases / sizeof cases[0]];
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        children[i] = tpp_start(actual, fixture, cases[i].name, cases[i].controls);
+    int failed = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        failed |= tpp_wait(children[i], fixture, cases[i].name);
+    if (failed) {
         fprintf(stderr, "actual producer selftest failed; retained fixture: %s\n", fixture);
         return tps_fail("actual producer controls failed");
     }

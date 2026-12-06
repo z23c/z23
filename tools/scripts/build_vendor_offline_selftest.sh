@@ -179,7 +179,6 @@ fi
 [[ "$(awk '{ n++ } END { print n + 0 }' "$VENDOR_LOCK_KEY_TRACE")" == 1 ]] ||
     fail 'lock handoff repeated compiler identity derivation'
 
-# Freeze the qualified driver before relative fixtures override HOSTCC.
 fixture_host_cc="${HOSTCC:-${HOST_CC:-cc}}"
 case "$(uname -s 2>/dev/null)" in
     MSYS*|MINGW*|CYGWIN*) fixture_host_cc="${HOSTCC:-${HOST_CC:-${ZCL_BOOTSTRAP_CC:-/usr/bin/cc}}}" ;;
@@ -221,7 +220,9 @@ case_compiler_selftest()
     local w="$1"
     "${HOST_CC:-cc}" -std=c23 -Wall -Wextra -Werror -pedantic \
         "$ROOT/tools/dev/vendor_compiler_selftest.c" -o "$w/vendor-compiler-selftest"
-    "$w/vendor-compiler-selftest" "$w" "$fixture_machine"
+    # The external compiler fixture stays outside its synthetic HOME.
+    mkdir -p "$w/fixture-home"
+    HOME="$w/fixture-home" TMPDIR="$SANDBOX" "$w/vendor-compiler-selftest" "$w" "$fixture_machine"
 }
 
 case_host_selector()
@@ -363,7 +364,6 @@ start_bg_case failed-serial case_failed_group serial 1
 start_bg_case failcc-tor-stub case_failcc_tor_stub
 start_bg_case read-only-vendor case_read_only_vendor
 
-# Each row lists machine spellings, then their one key (see vendor_machine_key).
 eval "$(sed -n '/^vendor_machine_key()/,/^}/p' "$ROOT/tools/scripts/build_vendor.sh")"
 while read -r row; do
     want="${row##* }"
@@ -503,7 +503,7 @@ if [ -f "$zlib_tarball" ]; then
     mkdir -p "$leak"
     rm -rf "$VENDOR_ARCHIVE_CACHE"
     cp "$zlib_tarball" "$SANDBOX/vendor/.cache/"
-    cp "$ROOT"/vendor/.cache/sqlite-amalgamation-*.zip "$SANDBOX/vendor/.cache/" 2>/dev/null || :
+    cp "$ROOT/vendor/tor_stub.c" "$SANDBOX/vendor/"
     printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$leak/vendor-cc.log'" \
         "exec '$(command -v cc)' \"\$@\"" > "$leak/vendor-cc"
     printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$leak/foreign-cc.log'" \
@@ -512,10 +512,11 @@ if [ -f "$zlib_tarball" ]; then
         "printf 'MAKEFLAGS=[%s] args=[%s]\\n' \"\${MAKEFLAGS-<unset>}\" \"\$*\" >> '$leak/make.log'" \
         "exec '$real_make' \"\$@\"" > "$SANDBOX/bin/make"
     chmod +x "$leak/vendor-cc" "$leak/foreign-cc" "$SANDBOX/bin/make"
-    printf '%s\n' 'probe:' '	VENDOR_MAX_PARALLEL=2 tools/scripts/build_vendor.sh libz.a libsqlite3.a' \
+    printf '%s\n\t%s\n' 'probe:' 'VENDOR_MAX_PARALLEL=2 tools/scripts/build_vendor.sh libz.a libtor_stub.a' \
         > "$SANDBOX/parent.mk"
     (cd "$SANDBOX" && PATH="$SANDBOX/bin:$PATH" make --no-print-directory -f parent.mk -j4 JOBS=4 \
-        CC="$leak/foreign-cc" VENDOR_CC="$leak/vendor-cc" ZCL_VENDOR_OFFLINE=1 probe > "$leak/vendor.log" 2>&1) || :
+        CC="$leak/foreign-cc" VENDOR_CC="$leak/vendor-cc" ZCL_VENDOR_OFFLINE=1 probe > "$leak/vendor.log" 2>&1) ||
+        fail "parallel compiler isolation probe failed: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
     rm "$SANDBOX/bin/make"
     submake="$(awk '/ libz\.a\]$/ { print; exit }' "$leak/make.log" 2>/dev/null || true)"
     [ ! -s "$leak/foreign-cc.log" ] ||
@@ -523,7 +524,6 @@ if [ -f "$zlib_tarball" ]; then
     [ -s "$leak/vendor-cc.log" ] && [[ "$submake" == 'MAKEFLAGS=[] args=[-j2 '* ]] ||
         fail "the vendor compiler did not build zlib alone with its share of the jobs: sub-make '${submake:-not run}'; build_vendor.sh said: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
 fi
-
 wait_bg_tasks
 wait_lock_selftest || fail 'vendor lock selftest failed'
 printf '%s\n' \

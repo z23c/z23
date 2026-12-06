@@ -16,9 +16,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# SCRIPT_ROOT stays in the real checkout; selftests reassign ROOT to fixtures.
-# z23-tor-provenance's source and binary remain under SCRIPT_ROOT.
+# ROOT names the archive tree. SCRIPT_ROOT supplies the verifier and pin.
 SCRIPT_ROOT="$ROOT"
+selftest_tool_root=
 cd "$ROOT"
 
 # shellcheck source=tools/scripts/tor_provenance_lib.sh
@@ -58,6 +58,7 @@ tor_expected_pin() {
 
 have_all() {
     archives_all_present || return 1
+    local tool_root="${selftest_tool_root:-$SCRIPT_ROOT}"
     # Bind archives to their Tor commit, compiler and configure flags
     # (tools/tor_provenance.c); mismatches are not ready.
     if [ "${1:-}" = probe ]; then
@@ -67,7 +68,7 @@ have_all() {
         # Make's parse-time zcc bootstrap can compile even with -q; disable it.
         make -q -s -C "$SCRIPT_ROOT" "${bin#"$SCRIPT_ROOT"/}" ZCL_USE_CCACHE=0 >/dev/null 2>&1 || return 1
     else
-        zcl_tor_provenance_ensure_bin "$SCRIPT_ROOT" || return 1
+        zcl_tor_provenance_ensure_bin "$tool_root" || return 1
     fi
     local cc cid pin
     pin="$(tor_expected_pin)" && [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || return 1
@@ -76,8 +77,8 @@ have_all() {
     # Match build_tor_full.sh's probe directory too: Apple Clang's verbose
     # preprocessing output includes its compilation directory.
     cid="$(zcl_tor_compiler_identity_for_cc "$SCRIPT_ROOT" "$cc" 2>/dev/null)" || return 1
-    "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" check "$ROOT/$TOR_TREE" --tor-commit "$pin" --compiler-id "$cid" >/dev/null 2>&1 || \
-        tor_alias_check "$cc" "$pin"
+    "$(zcl_tor_provenance_bin "$tool_root")" check "$ROOT/$TOR_TREE" --tor-commit "$pin" --compiler-id "$cid" >/dev/null 2>&1 || \
+        tor_alias_check "$cc" "$pin" "$tool_root"
 }
 
 # Copied trees lack the producer's Makefile, so compiler names can differ
@@ -89,7 +90,7 @@ tor_same_compiler_file() {
 }
 
 tor_alias_check() {
-    local primary_cc="$1" pin="$2" primary_path cand cand_path tried cid
+    local primary_cc="$1" pin="$2" tool_root="$3" primary_path cand cand_path tried cid
     primary_path="$(command -v "${primary_cc%% *}" 2>/dev/null)" || return 1
     primary_path="$(realpath -- "$primary_path" 2>/dev/null)" || return 1
     tried=" $primary_cc "
@@ -101,7 +102,7 @@ tor_alias_check() {
         cand_path="$(realpath -- "$cand_path" 2>/dev/null)" || continue
         tor_same_compiler_file "$cand_path" "$primary_path" || continue
         cid="$(zcl_tor_compiler_identity_for_cc "$SCRIPT_ROOT" "$cand" 2>/dev/null)" || continue
-        "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" check "$ROOT/$TOR_TREE" --tor-commit "$pin" --compiler-id "$cid" >/dev/null 2>&1 && return 0
+        "$(zcl_tor_provenance_bin "$tool_root")" check "$ROOT/$TOR_TREE" --tor-commit "$pin" --compiler-id "$cid" >/dev/null 2>&1 && return 0
     done
     return 1
 }
@@ -360,10 +361,9 @@ case "${1:-ready}" in
         }
         # Consumer fallback (and Mac's subsequent donor probe) has no Makefile.
         rm -f -- "$fake_primary/$TOR_TREE/Makefile"
-        # Exercise have_all's real non-building freshness query and the
-        # provenance verifier against private copies, never the live helper.
+        # Exercise the real Make freshness query against private copies.
+        probe_root="$fixture/probe-root"
         (
-            probe_root="$fixture/probe-root"
             mkdir -p "$probe_root/build/bin" "$probe_root/input" "$probe_root/$TOR_TREE"
             cp "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" "$probe_root/build/bin/z23-tor-provenance"
             touch -t 200101010000 "$probe_root/build/bin/z23-tor-provenance"
@@ -403,6 +403,12 @@ PROBE_MAKE
             echo 'tor_archives_ready: selftest FAILED — non-building readiness probe' >&2
             exit 1
         }
+        # Reuse the qualified private helper and its Make fixture for donor cases.
+        selftest_tool_root="$probe_root"
+        for input in tools/tor_provenance.c contexts/commons/packages/zsha256/src/zsha256.c; do
+            mkdir -p "$selftest_tool_root/${input%/*}"
+            cp -p "$SCRIPT_ROOT/$input" "$selftest_tool_root/$input"
+        done
         (
             ROOT="$fake_wt"
             cd "$fake_wt"
@@ -596,13 +602,7 @@ PROBE_MAKE
             echo "tor_archives_ready: selftest SKIP — gcc and cc are not the same binary on this host, cannot exercise the alias path"
         fi
 
-        # The actual defect this file was written to close: compiler_id must
-        # be bound to the compiler's BYTES, not to transient environment
-        # variables that differ between an interactive shell and a systemd
-        # unit running the exact same toolchain (CPATH, LD_LIBRARY_PATH,
-        # COMPILER_PATH, CCACHE_*/SCCACHE_*, ...). Two regression checks on
-        # zcl_tor_compiler_identity_for_cc itself, independent of have_all()'s
-        # manifest plumbing above.
+        # Check compiler bytes and environment independence directly.
         probe_cc="$(command -v cc 2>/dev/null || command -v gcc 2>/dev/null || true)"
         if [ -n "$probe_cc" ]; then
             probe_cc="$(realpath -- "$probe_cc" 2>/dev/null || printf '%s' "$probe_cc")"
