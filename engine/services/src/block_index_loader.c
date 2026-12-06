@@ -61,6 +61,7 @@
 #include <fcntl.h>
 #if defined(_WIN32)
 #include <io.h>
+#include "platform/windows_path.h"
 #else
 #include <unistd.h>
 #include <sys/mman.h>
@@ -899,8 +900,8 @@ size_t block_index_flat_paced_reage(struct main_state *ms, int tip_height,
  * ftruncate extension reads as zeros, which is why bil_flat_load needs
  * no pre-fault memset. The fd is closed immediately after mmap — the
  * mapping holds the file open. On failure the scratch file is unlinked
- * and the caller falls back to a zcl_calloc arena: no POSIX mmap
- * (Windows), an unusable datadir path, or open/ftruncate/mmap refusal.
+ * and the caller falls back to a zcl_calloc arena if the path or
+ * mapping is unavailable.
  * On success the file is left in place — the simpler portable shape:
  * the next boot's O_TRUNC reuses it (it never accumulates), while
  * unlink-after-mmap (also correct, the mapping pins the inode) would
@@ -927,25 +928,53 @@ static int bil_arena_reserve(int fd, off_t bytes)
 }
 #endif
 
+#if defined(_WIN32)
+static struct block_index *bil_arena_win_map(const char *path, size_t bytes)
+{
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide))
+        return NULL;
+    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE,
+                              0, NULL, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+                              NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return NULL;
+    uint64_t length = bytes;
+    HANDLE section = CreateFileMappingW(file, NULL, PAGE_READWRITE,
+                                        (DWORD)(length >> 32), (DWORD)length,
+                                        NULL);
+    void *view = NULL;
+    if (section) {
+        view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes);
+        CloseHandle(section);
+    }
+    CloseHandle(file);
+    /* File extension does not promise zero-filled contents on Win32. */
+    if (view)
+        memset(view, 0, bytes);
+    return view;
+}
+#endif
+
 static bool bil_arena_file_map(const char *datadir, size_t count,
                                struct block_index **arena_out,
                                char *path_out, size_t path_cap)
 {
     *arena_out = NULL;
     path_out[0] = '\0';
-#if defined(_WIN32)
-    /* No writable POSIX mmap here; the caller keeps the zcl_calloc arena. */
-    (void)datadir; (void)count; (void)path_cap;
-    return false;
-#else
     size_t bytes = count * sizeof(struct block_index);
-    if (!datadir || !datadir[0])
+    if (!bytes || !datadir || !datadir[0])
         return false;
     int n = snprintf(path_out, path_cap, "%s/.block_index.arena", datadir);
     if (n < 0 || (size_t)n >= path_cap) {
         path_out[0] = '\0';
         return false;
     }
+#if defined(_WIN32)
+    *arena_out = bil_arena_win_map(path_out, bytes);
+    return *arena_out != NULL;
+#else
     int afd = open(path_out, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (afd < 0)
         return false;
@@ -1022,8 +1051,11 @@ static void bil_arena_release(struct block_index *arena, bool mapped,
     if (!failed)
         return;
 #if defined(_WIN32)
-    (void)mapped; (void)bytes; (void)path; /* mapped is never true here */
-    free(arena);
+    (void)bytes; (void)path;
+    if (mapped)
+        UnmapViewOfFile(arena);
+    else
+        free(arena);
 #else
     if (mapped) {
         munmap(arena, bytes);
