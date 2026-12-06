@@ -65,6 +65,23 @@ static struct send_segment *tunnel_sentinel(struct p2p_node *node)
     return sentinel;
 }
 
+static thread_local platform_socket_t tunnel_noise_tcp[2] = {
+    PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID,
+};
+
+static bool tunnel_read_exact(platform_socket_t sock, char *out, size_t want);
+
+static bool tunnel_noise_tcp_transfer(const struct p2p_node *from,
+                                      const struct send_segment *seg,
+                                      uint8_t *received, size_t cap)
+{
+    unsigned side = from->inbound ? 1u : 0u;
+    return seg->size <= cap &&
+           platform_socket_send(tunnel_noise_tcp[side], seg->data, seg->size) ==
+               (int)seg->size &&
+           tunnel_read_exact(tunnel_noise_tcp[1u - side], (char *)received, seg->size);
+}
+
 static size_t tunnel_take(struct p2p_node *from, struct send_segment *sentinel,
                           struct noise_transport *to_transport, uint8_t *out,
                           size_t out_cap, bool *more)
@@ -85,7 +102,16 @@ static size_t tunnel_take(struct p2p_node *from, struct send_segment *sentinel,
 
     uint8_t *wire = NULL, *plain = NULL;
     size_t wire_len = 0, plain_len = 0, moved = 0;
-    if (noise_transport_feed(to_transport, seg->data, seg->size, &wire,
+    uint8_t received[TUNNEL_TEST_WIRE_MAX];
+    const uint8_t *ciphertext = seg->data;
+    if (tunnel_noise_tcp[0] != PLATFORM_SOCKET_INVALID) {
+        if (!tunnel_noise_tcp_transfer(from, seg, received, sizeof(received))) {
+            send_segment_free(seg);
+            return 0;
+        }
+        ciphertext = received;
+    }
+    if (noise_transport_feed(to_transport, ciphertext, seg->size, &wire,
                              &wire_len, &plain, &plain_len) &&
         wire_len == 0 && plain_len > MSG_HEADER_SIZE &&
         memcmp(plain + MESSAGE_START_SIZE, "zpkgswm", 7) == 0) {
@@ -298,7 +324,7 @@ static bool tunnel_file_equals(const char *path, const char *expected,
 
 static bool tunnel_failed_open_refused(struct tunnel_test_wire *wire,
                                        uint16_t port, uint64_t stream_id,
-                                       platform_socket_t target)
+                                       platform_socket_t target, const char *token)
 {
     uint8_t payload[8], frame[TUNNEL_TEST_WIRE_MAX];
     size_t payload_len = tunnel_open_payload(port, payload);
@@ -314,7 +340,6 @@ static bool tunnel_failed_open_refused(struct tunnel_test_wire *wire,
                                     wire->f->term_peer.ini, answer,
                                     sizeof(answer), &more);
     uint8_t kind = 0;
-    const char *token = "tunnel_target_not_allowed";
     if (!more || answer_len < TUNNEL_TEST_CLOSE_PAYLOAD + strlen(token) ||
         !mesh_stream_test_read_header(answer, answer_len, &kind, NULL))
         return false;
@@ -402,7 +427,7 @@ static int tunnel_allow_transaction_case(struct tunnel_test_wire *wire,
         ASSERT_EQ(mesh_tunnel_allow(peer, port, "must not persist"),
                   MESH_TUNNEL_REFUSED_UNAVAILABLE);
         /* Production OPEN precedes every rollback list assertion. */
-        ASSERT(tunnel_failed_open_refused(wire, port, 4, target));
+        ASSERT(tunnel_failed_open_refused(wire, port, 4, target, "tunnel_target_not_allowed"));
         ASSERT(tunnel_allow_snapshot_matches(&c, peer));
         ASSERT_EQ(mesh_tunnel_allow(peer, c.committed_port, "changed reason"),
                   MESH_TUNNEL_REFUSED_UNAVAILABLE);
@@ -609,6 +634,74 @@ static bool tunnel_live_accept(struct tunnel_live_conn *c)
 
 /* Deny removes the rows of one peer and port; the streams that row
  * admitted end before it returns, and nothing else does. */
+static bool tunnel_owner_row(struct mesh_term_fixture *f, const uint8_t key[32],
+                             uint8_t owner, uint64_t mask, struct db_mesh_pairing *row)
+{
+    uint8_t local[32] = {owner};
+    uint8_t secret[32], hash[32];
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    return mesh_pairing_owner_invite_create(&f->ndb, local, mask, 0, now, secret, hash) &&
+           mesh_pairing_owner_invite_accept(&f->ndb, secret, local, key, NULL, now, row);
+}
+
+static bool tunnel_noise_tcp_open(void)
+{
+    uint16_t port;
+    platform_socket_t listener = tunnel_listen_local(&port, 0);
+    if (listener == PLATFORM_SOCKET_INVALID)
+        return false;
+    tunnel_noise_tcp[0] = tunnel_dial_local(port);
+    if (tunnel_noise_tcp[0] != PLATFORM_SOCKET_INVALID)
+        tunnel_noise_tcp[1] = tunnel_accept_local(listener);
+    tunnel_drop(&listener);
+    return tunnel_noise_tcp[1] != PLATFORM_SOCKET_INVALID;
+}
+
+static int tunnel_owner_capability_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct tunnel_live_conn c;
+    tunnel_live_init(&c);
+    struct mesh_term_fixture *f = wire->f;
+    struct db_mesh_pairing row, responder;
+    TEST("mesh tunnel: owner-key opt-in gates forwarding over loopback Noise TCP") {
+        ASSERT(tunnel_noise_tcp_open());
+        ASSERT(tunnel_owner_row(f, f->term_peer.noise_pub, 1, 0, &row));
+        c.target = tunnel_listen_local(&c.port, 0);
+        ASSERT(c.target != PLATFORM_SOCKET_INVALID);
+        ASSERT_EQ(mesh_tunnel_allow(row.pairing_id, c.port, "owner default"),
+                  MESH_TUNNEL_OK);
+        ASSERT(tunnel_failed_open_refused(wire, c.port, 20, c.target,
+                                          "tunnel_capability_not_granted"));
+        ASSERT(mesh_tunnel_deny(row.pairing_id, c.port));
+        ASSERT(db_mesh_pairing_revoke(&f->ndb, row.pairing_id, row.paired_at));
+        tunnel_drop(&c.target);
+        ASSERT(tunnel_owner_row(f, f->term_peer.noise_pub, 2,
+            MESH_PAIRING_CAP_OWNER_KNOWN, &row));
+        ASSERT(tunnel_owner_row(f, f->resp_noise_pub, 3, 0, &responder));
+        mesh_stream_test_reset();
+        ASSERT(tunnel_live_open(row.pairing_id, responder.pairing_id, "owner opt-in", &c));
+        tunnel_beat(wire, 2);
+        ASSERT(tunnel_live_accept(&c));
+        ASSERT(tunnel_roundtrip(wire, c.client, c.served));
+        ASSERT(mesh_tunnel_close(c.id));
+        c.id = 0;
+        tunnel_beat(wire, 2);
+        ASSERT(mesh_tunnel_deny(row.pairing_id, c.port));
+        ASSERT(db_mesh_pairing_revoke(&f->ndb, row.pairing_id, row.paired_at));
+        ASSERT(db_mesh_pairing_revoke(&f->ndb, responder.pairing_id, responder.paired_at));
+        PASS();
+    }
+_test_next:
+    if (c.id)
+        (void)mesh_tunnel_close(c.id);
+    tunnel_live_drop(&c);
+    tunnel_drop(&tunnel_noise_tcp[0]);
+    tunnel_drop(&tunnel_noise_tcp[1]);
+    mesh_stream_test_reset();
+    return failures;
+}
+
 static int tunnel_deny_live_case(struct tunnel_test_wire *wire,
                                  const char *peer_b)
 {
@@ -1578,6 +1671,10 @@ int test_mesh_tunnel(void)
                   MESH_STREAM_REFUSED_PEER_UNPAIRED);
         ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME),
                   (size_t)0);
+
+        failures += tunnel_owner_capability_case(&wire);
+        if (failures)
+            goto _test_next;
 
         /* b) Paired but unauthorized OPEN is refused by name and never dials. */
         ASSERT(mesh_term_pair_row(&f, &f.term_peer,

@@ -22,6 +22,7 @@
 #include "models/mesh_machine_observation.h"
 #include "models/mesh_pairing.h"
 #include "models/zid_identity.h"
+#include "net/onion_v3_address.h"
 #include "net/v2_identity.h"
 #include "platform/time_compat.h"
 #include "services/mesh_pairing_service.h"
@@ -957,7 +958,8 @@ static bool mesh_pairing_malformed_fixture(struct node_db *ndb,
         "pairing_id TEXT,network_genesis BLOB,peer_master_pubkey BLOB,"
         "peer_noise_pubkey BLOB,capability_mask INTEGER,"
         "delegation_sequence INTEGER,paired_at INTEGER,expires_at INTEGER,"
-        "revoked_at INTEGER,revocation_generation INTEGER,auth_mode INTEGER);"
+        "revoked_at INTEGER,revocation_generation INTEGER,auth_mode INTEGER,"
+        "peer_endpoint TEXT,owner_capabilities INTEGER);"
         "INSERT INTO mesh_pairings SELECT * FROM mesh_pairing_saved;"
         "DROP TABLE mesh_pairing_saved;"))
         return false;
@@ -1392,17 +1394,40 @@ static int test_mesh_owner_migration(void)
                       MESH_PAIRING_CAP_STATUS_READ, 2000, 3000, &row),
                   MESH_PAIRING_OK);
         ASSERT_EQ(row.auth_mode, MESH_PAIR_AUTH_ZID_CHAIN);
-        ASSERT(node_db_exec(&ndb, "ALTER TABLE mesh_pairings DROP COLUMN auth_mode;"
+        ASSERT(node_db_exec(&ndb, "DROP INDEX idx_mesh_pairings_endpoint;"
+                                  "DROP INDEX idx_mesh_pairings_noise;"
+                                  "ALTER TABLE mesh_pairings DROP COLUMN peer_endpoint;"
+                                  "ALTER TABLE mesh_pairings DROP COLUMN owner_capabilities;"
+                                  "ALTER TABLE mesh_pairings DROP COLUMN auth_mode;"
                                   "DROP TABLE mesh_pair_invites;"
-                                  "DELETE FROM schema_migrations WHERE version='095'"));
+                                  "DELETE FROM schema_migrations WHERE version IN ('095','096')"));
         int32_t old_version = 94;
         ASSERT(node_db_state_set(&ndb, "schema_version", &old_version, sizeof(old_version)));
         node_db_close(&ndb);
         ASSERT(node_db_open(&ndb, path));
-        ASSERT_EQ(node_db_schema_version(&ndb), 95);
+        ASSERT_EQ(node_db_schema_version(&ndb), 96);
         ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &restored));
         ASSERT_EQ(restored.auth_mode, MESH_PAIR_AUTH_ZID_CHAIN);
+        ASSERT_STR_EQ(restored.peer_endpoint, "");
         ASSERT_EQ(restored.capability_mask, row.capability_mask);
+        ASSERT_EQ(restored.expires_at, row.expires_at);
+        ASSERT_EQ(mesh_pairing_service_accept_endpoint(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2500, 2900, "[0000:0000:0000:0000:0000:0000:0000:0001]:8033", &restored),
+                  MESH_PAIRING_OK);
+        ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &restored));
+        ASSERT_STR_EQ(restored.peer_endpoint, "[0000:0000:0000:0000:0000:0000:0000:0001]:8033");
+        char host[ONION_V3_ADDRESS_LEN + 1], endpoint[MESH_PAIRING_ENDPOINT_SIZE];
+        ASSERT(onion_v3_address_from_pubkey(row.peer_noise_pubkey, host));
+        snprintf(endpoint, sizeof(endpoint), "%s:8033", host);
+        ASSERT_EQ(mesh_pairing_service_accept_endpoint(
+                      &ndb, genesis, &delegation, fingerprint,
+                      delegation.noise_static_pubkey, true,
+                      MESH_PAIRING_CAP_STATUS_READ, 2500, 2900, endpoint, &restored),
+                  MESH_PAIRING_OK);
+        ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &restored));
+        ASSERT_STR_EQ(restored.peer_endpoint, endpoint);
         ASSERT_EQ(restored.expires_at, row.expires_at);
         ASSERT_EQ(mesh_pairing_service_authorize_status(
                       &ndb, genesis, row.pairing_id, &delegation,
@@ -1469,10 +1494,10 @@ int test_mesh_pairing(void)
                       MESH_PAIRING_CAP_STATUS_READ, 2000, 3000, &row),
                   MESH_PAIRING_NETWORK_MISMATCH);
         ASSERT_EQ(db_mesh_pairing_list(&ndb, &row, 1), 0);
-        ASSERT_EQ(mesh_pairing_service_accept(
+        ASSERT_EQ(mesh_pairing_service_accept_endpoint(
                       &ndb, genesis, &delegation, fingerprint,
                       delegation.noise_static_pubkey, true,
-                      MESH_PAIRING_CAP_STATUS_READ, 2000, 3000, &row),
+                      MESH_PAIRING_CAP_STATUS_READ, 2000, 3000, "127.0.0.1:8033", &row),
                   MESH_PAIRING_OK);
         ASSERT(mesh_pairing_allows(&row, MESH_PAIRING_CAP_STATUS_READ, 2500));
         ASSERT(!mesh_pairing_allows(&row, MESH_PAIRING_CAP_STATUS_READ, 3000));
@@ -1494,6 +1519,10 @@ int test_mesh_pairing(void)
         struct db_mesh_pairing persisted;
         ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &persisted));
         ASSERT_EQ(persisted.delegation_sequence, 7);
+        ASSERT_STR_EQ(persisted.peer_endpoint, "127.0.0.1:8033");
+        ASSERT(db_mesh_pairing_next_endpoint(&ndb, "", 2500, &persisted));
+        ASSERT_STR_EQ(persisted.peer_endpoint, "127.0.0.1:8033");
+        ASSERT(!db_mesh_pairing_next_endpoint(&ndb, "", 3000, &persisted));
         PASS();
     }
 

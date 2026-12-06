@@ -152,6 +152,8 @@ const char *mesh_tunnel_refusal_string(enum mesh_tunnel_refusal reason)
     case MESH_TUNNEL_REFUSED_NO_SUCH_TUNNEL: return "tunnel_no_such_tunnel";
     case MESH_TUNNEL_ENDED_LOCAL_CLOSE: return "tunnel_local_closed";
     case MESH_TUNNEL_ENDED_TARGET_DENIED: return "tunnel_target_denied";
+    case MESH_TUNNEL_REFUSED_CAPABILITY_NOT_GRANTED:
+        return "tunnel_capability_not_granted";
     case MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH:
         return "tunnel_peer_identity_mismatch";
     }
@@ -201,27 +203,16 @@ static bool tunnel_peer_matches(const uint8_t a[32], const uint8_t b[32])
     return diff == 0;
 }
 
-/* The live pairing row for one Noise static, rendered as the pairing id
- * the operator sees everywhere else. No row means the node cannot name
- * the peer, and every decision that needs a name fails closed. */
-static bool tunnel_peer_id(const uint8_t peer_static[32], int64_t now,
-                           char out[65])
+static enum mesh_tunnel_refusal tunnel_inbound_pairing(
+    const uint8_t peer_static[32], int64_t now, struct db_mesh_pairing *row)
 {
-    out[0] = '\0';
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb)
-        return false;
-    struct db_mesh_pairing rows[64];
-    int count = db_mesh_pairing_list(ndb, rows, sizeof(rows) / sizeof(rows[0]));
-    for (int i = 0; i < count; i++) {
-        if (!tunnel_peer_matches(rows[i].peer_noise_pubkey, peer_static))
-            continue;
-        if (!mesh_pairing_allows(&rows[i], MESH_PAIRING_CAP_STATUS_READ, now))
-            continue;
-        snprintf(out, 65, "%s", rows[i].pairing_id);
-        return true;
-    }
-    return false;
+    if (!db_mesh_pairing_find_live_noise(app_runtime_node_db(), peer_static, now, row) ||
+        !mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now))
+        return MESH_TUNNEL_REFUSED_PEER_UNPAIRED;
+    if (row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
+        !mesh_pairing_allows(row, MESH_PAIRING_CAP_TUNNEL, now))
+        return MESH_TUNNEL_REFUSED_CAPABILITY_NOT_GRANTED;
+    return MESH_TUNNEL_OK;
 }
 
 /* The reverse: the Noise static one pairing id names. */
@@ -561,11 +552,11 @@ static enum mesh_stream_refusal tunnel_service_open(
         return MESH_STREAM_REFUSED_MALFORMED;
     }
     int64_t now = (int64_t)platform_time_wall_time_t();
-    char peer[65];
-    if (!tunnel_peer_id(st->peer_static, now, peer)) {
-        atomic_fetch_add(&g_tun_opens_refused, 1);
-        return MESH_STREAM_REFUSED_PEER_UNPAIRED;
-    }
+    struct db_mesh_pairing row;
+    enum mesh_tunnel_refusal pairing = tunnel_inbound_pairing(st->peer_static, now, &row);
+    if (pairing != MESH_TUNNEL_OK)
+        return tunnel_refuse(pairing, reply, reply_cap, reply_len);
+    const char *peer = row.pairing_id;
     tunnel_lock();
     bool allowed = tunnel_allowed_locked(peer, port);
     tunnel_unlock();
@@ -660,6 +651,9 @@ static void tunnel_stream_tick(struct mesh_stream *st, int64_t now)
         s->next_pairing_check_unix = now + MESH_TUNNEL_PAIRING_RECHECK_SECONDS;
         enum mesh_tunnel_refusal pairing =
             tunnel_pairing_check(s->peer, st->peer_static);
+        struct db_mesh_pairing row;
+        if (pairing == MESH_TUNNEL_OK)
+            pairing = tunnel_inbound_pairing(st->peer_static, now, &row);
         if (pairing != MESH_TUNNEL_OK) {
             LOG_WARN(TUN_TAG, "%s: pairing no longer grants stream %llu",
                      mesh_tunnel_refusal_string(pairing),
@@ -709,7 +703,7 @@ static const char *tunnel_end_name(enum mesh_stream_refusal reason,
     if (reason != MESH_STREAM_CLOSED_BY_SERVICE)
         return mesh_stream_refusal_string(reason);
     for (int v = MESH_TUNNEL_REFUSED_MALFORMED;
-         v <= MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH; v++) {
+         v <= MESH_TUNNEL_REFUSED_CAPABILITY_NOT_GRANTED; v++) {
         const char *token = mesh_tunnel_refusal_string(
             (enum mesh_tunnel_refusal)v);
         if (payload && len == strlen(token) && memcmp(payload, token, len) == 0) {
@@ -788,10 +782,7 @@ static bool tunnel_register_service(void)
     struct mesh_stream_service service;
     memset(&service, 0, sizeof(service));
     service.name = MESH_TUNNEL_SERVICE_NAME;
-    /* The primitive proves the peer is a paired machine at all and
-     * refuses `stream_peer_unpaired` before on_open runs. The AUTHORITY
-     * that admits a target is the allow row, which names one peer and one
-     * port — strictly narrower than any capability bit. */
+    /* The service checks the owner grant and the exact loopback port. */
     service.required_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
     service.on_open = tunnel_service_open;
     service.on_data = tunnel_service_data;

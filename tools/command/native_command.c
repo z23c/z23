@@ -132,7 +132,7 @@ bool zcl_native_command_is_root(const char *word)
          * Both are bare aliases of zcode.node.* (engine/composition/commands/zcode.def)
          * for exactly the reason above: a four-word canonical path is not
          * what someone types on their first day. */
-        "join", "update",
+        "join", "update", "pair", "tunnel",
         "wallet",
         /* `general` is the dispatch brief for one territory (engine/composition/commands/
          * code.def). It is a root rather than a `code.*` child because it is

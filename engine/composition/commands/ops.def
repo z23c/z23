@@ -732,10 +732,11 @@ ZCL_COMMAND_READY_COMMAND(
     "ops.mesh.pair.invite", "ops.mesh.pair", "pair,pair.invite",
     "Invite another machine",
     "Creates a single-use, status-read invite for this node's Noise identity. "
-    "Share the token privately. The endpoint defaults to the node's onion.",
+    "Share the token privately. The endpoint defaults to the node's onion. "
+    "--allow=tunnel opts in to tunnel requests from the redeemer; ports still require an allow rule.",
     ZCL_COMMAND_RESULT_BUDGET, "mesh,pair,invite,noise",
     "zcl.ops_mesh_pair_invite.input.v1", "zcl.mesh.pairing.invite.v1",
-    "endpoint", "", "z23 pair invite [--endpoint=127.0.0.1:8033]",
+    "endpoint,allow", "", "z23 pair invite [--endpoint=127.0.0.1:8033] [--allow=tunnel]",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
     ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,

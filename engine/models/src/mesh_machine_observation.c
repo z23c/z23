@@ -146,33 +146,6 @@ bool db_mesh_machine_observation_save(
     AR_FINISH_SAVE(callbacks, row, saved);
 }
 
-static bool mesh_machine_pairing_read(struct db_mesh_pairing *out,
-                                      sqlite3_stmt *st)
-{
-    if (sqlite3_column_type(st, 10) != SQLITE_INTEGER)
-        return false;
-    int64_t auth_mode = sqlite3_column_int64(st, 10);
-    if (auth_mode < 0 || auth_mode > MESH_PAIR_AUTH_OWNER_KEY)
-        return false;
-
-    AR_READ_STR(st, 0, out->pairing_id, sizeof(out->pairing_id));
-    AR_READ_BLOB(st, 1, out->network_genesis, 32);
-    AR_READ_BLOB(st, 2, out->peer_master_pubkey, 32);
-    AR_READ_BLOB(st, 3, out->peer_noise_pubkey, 32);
-    out->capability_mask = (uint64_t)AR_COL_INT(st, 4);
-    out->delegation_sequence = (uint64_t)AR_COL_INT(st, 5);
-    out->paired_at = AR_COL_INT(st, 6);
-    out->expires_at = AR_COL_INT(st, 7);
-    out->revoked_at = AR_COL_INT(st, 8);
-    out->revocation_generation = (uint64_t)AR_COL_INT(st, 9);
-    out->auth_mode = (enum mesh_pairing_auth_mode)auth_mode;
-    if (out->auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
-        sqlite3_column_type(st, 4) != SQLITE_INTEGER)
-        return false;
-    struct ar_errors errors;
-    return db_mesh_pairing_validate(out, &errors);
-}
-
 static bool mesh_machine_observation_read(
     struct db_mesh_machine_observation *out, sqlite3_stmt *st, int first)
 {
@@ -213,6 +186,7 @@ int db_mesh_machine_observation_list_after(
         "SELECT p.pairing_id,p.network_genesis,p.peer_master_pubkey,"
         "p.peer_noise_pubkey,p.capability_mask,p.delegation_sequence,"
         "p.paired_at,p.expires_at,p.revoked_at,p.revocation_generation,p.auth_mode,"
+        "p.peer_endpoint,p.owner_capabilities,"
         "o.pairing_id,o.receipt_wire,o.receipt_root,o.status,"
         "o.observed_unix,o.expires_unix,o.received_unix "
         "FROM mesh_pairings p LEFT JOIN mesh_machine_observations o "
@@ -231,14 +205,14 @@ int db_mesh_machine_observation_list_after(
             return -1;
         }
         memset(&out[count], 0, sizeof(out[count]));
-        if (!mesh_machine_pairing_read(&out[count].pairing, st)) {
+        if (!db_mesh_pairing_read_row(&out[count].pairing, st)) {
             LOG_ERROR("mesh_machine_observation", "list: malformed pairing authority");
             AR_FINALIZE(st);
             return -1;
         }
-        if (sqlite3_column_type(st, 11) != SQLITE_NULL) {
+        if (sqlite3_column_type(st, 13) != SQLITE_NULL) {
             out[count].has_observation = mesh_machine_observation_read(
-                &out[count].observation, st, 11);
+                &out[count].observation, st, 13);
             if (!out[count].has_observation) {
                 LOG_ERROR("mesh_machine_observation",
                           "list: malformed durable row for pairing %.64s",

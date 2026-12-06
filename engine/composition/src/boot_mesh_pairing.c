@@ -444,6 +444,17 @@ enum boot_mesh_pairing_plan_result boot_mesh_pairing_plan(
     return MESH_PAIR_PLAN_OK;
 }
 
+static void mesh_pair_connected_endpoint(
+    const struct p2p_node *node, char out[MESH_PAIRING_ENDPOINT_SIZE])
+{
+    if (node->inbound || !node->addr.svc.port ||
+        !net_addr_is_valid(&node->addr.svc.addr))
+        return;
+    int size = net_service_to_string(&node->addr.svc, out, MESH_PAIRING_ENDPOINT_SIZE);
+    if (size <= 0 || size >= MESH_PAIRING_ENDPOINT_SIZE)
+        out[0] = '\0';
+}
+
 enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
     const char *selector, const uint8_t expected_fingerprint[32],
     int64_t days, bool days_given, bool grant_terminal,
@@ -465,6 +476,8 @@ enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
         mesh_pair_derive(selector, &node, &session, &delegation);
     if (derived != MESH_PAIR_PLAN_OK)
         return (enum boot_mesh_pairing_commit_result)derived;
+    char endpoint[MESH_PAIRING_ENDPOINT_SIZE] = {0};
+    mesh_pair_connected_endpoint(node, endpoint);
     p2p_node_release(node);
     struct node_db *ndb = app_runtime_node_db();
     if (!ndb || !app_runtime_node_db_handle_open(ndb)) {
@@ -491,10 +504,10 @@ enum boot_mesh_pairing_commit_result boot_mesh_pairing_commit(
                   "commit: local network genesis unavailable");
         return MESH_PAIR_COMMIT_UNAVAILABLE;
     }
-    enum mesh_pairing_reason reason = mesh_pairing_service_accept(
+    enum mesh_pairing_reason reason = mesh_pairing_service_accept_endpoint(
         ndb, network_genesis, &delegation, expected_fingerprint,
         session.remote_static, session.established, capability_mask, now,
-        boot_mesh_pairing_expiry(now, days), out);
+        boot_mesh_pairing_expiry(now, days), endpoint, out);
     if (reason != MESH_PAIRING_OK) {
         if (service_reason_out)
             *service_reason_out = reason;

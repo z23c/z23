@@ -1251,10 +1251,12 @@ void boot_mesh_status_wire(struct boot_svc_ctx *svc)
     memset(g_seen_requests, 0, sizeof(g_seen_requests));
     zcl_mutex_unlock(&g_mesh_lock);
     boot_mesh_status_refresh_start(svc);
+    boot_mesh_redial_start(svc);
 }
 
 void boot_mesh_status_shutdown(void)
 {
+    boot_mesh_redial_shutdown();
     boot_mesh_status_refresh_shutdown();
     boot_mesh_route_reset();
     mesh_lock();

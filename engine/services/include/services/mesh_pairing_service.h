@@ -81,9 +81,8 @@ const char *mesh_pairing_reason_token(enum mesh_pairing_reason reason);
  *
  * Pass wall time from the platform clock as `now`. Re-running for the same
  * peer identity, scope and delegation sequence while the pairing is active
- * is idempotent: the stored record is returned unchanged when its window
- * already reaches `expires_at`, and its expiry alone is extended (never
- * shortened) when `expires_at` is later. Pairing time, scope and identity are
+ * is idempotent: its expiry is extended when `expires_at` is later. An
+ * authenticated outbound endpoint may refresh the route. Pairing time, scope and identity are
  * never rewritten; a different scope or sequence under the same id is
  * IDENTITY_COLLISION. Revoked IDs stay revoked and an expired identical
  * pairing returns EXPIRED. `out` is written only on success. */
@@ -94,6 +93,14 @@ enum mesh_pairing_reason mesh_pairing_service_accept(
     const uint8_t authenticated_session_noise_static[32],
     bool session_authenticated, uint64_t capability_mask, int64_t now,
     int64_t expires_at, struct db_mesh_pairing *out);
+
+enum mesh_pairing_reason mesh_pairing_service_accept_endpoint(
+    struct node_db *ndb, const uint8_t network_genesis[32],
+    const struct vcs_zcode_dht_delegation *delegation,
+    const uint8_t expected_noise_fingerprint[32],
+    const uint8_t authenticated_session_noise_static[32],
+    bool session_authenticated, uint64_t capability_mask, int64_t now,
+    int64_t expires_at, const char *peer_endpoint, struct db_mesh_pairing *out);
 
 enum mesh_pairing_reason mesh_pairing_service_revoke(
     struct node_db *ndb, const char *pairing_id, int64_t now);

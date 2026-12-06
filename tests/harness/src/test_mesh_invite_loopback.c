@@ -13,6 +13,7 @@
 #include "net/v2_identity.h"
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
+#include "services/p2p_node_noise.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +62,7 @@ static void machine_close(struct invite_machine *m)
         connman_free(&m->conn);
 }
 
-static bool listen_loopback(zcl_socket_t *listener, char endpoint[64])
+static bool listen_loopback(zcl_socket_t *listener, char endpoint[64], uint16_t requested)
 {
     *listener = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
     if (*listener == ZCL_INVALID_SOCKET)
@@ -70,7 +71,8 @@ static bool listen_loopback(zcl_socket_t *listener, char endpoint[64])
     socklen_t size;
     char host[48];
     uint16_t port;
-    if (!platform_socket_listen_address("127.0.0.1", 0, false, &addr, &size) ||
+    if (platform_socket_set_reuse_address(*listener, true) != 0 ||
+        !platform_socket_listen_address("127.0.0.1", requested, false, &addr, &size) ||
         platform_socket_bind(*listener, (const struct sockaddr *)&addr, size) != 0 ||
         platform_socket_listen(*listener, 4) != 0 ||
         !platform_socket_local_name(*listener, host, sizeof(host), &port))
@@ -206,6 +208,57 @@ static bool owner_row(struct invite_machine *machine,
            mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now);
 }
 
+static bool retry_noise(struct invite_machine *issuer, struct invite_machine *joiner,
+                        zcl_socket_t listener, struct p2p_node **inbound)
+{
+    int64_t deadline = platform_time_monotonic_ms() + 10000;
+    while (platform_time_monotonic_ms() < deadline) {
+        if (!*inbound)
+            *inbound = accept_machine(issuer, listener);
+        struct p2p_node *peer = outbound_peer(joiner);
+        if (!pump_machine(issuer, *inbound) || !pump_machine(joiner, peer))
+            return false;
+        struct noise_transport_snapshot session;
+        if (boot_mesh_redial_snapshot().connected == 1 && peer &&
+            p2p_node_noise_snapshot(peer, &session) && session.established)
+            return memcmp(session.remote_static, issuer->conn.manager.identity_pub, 32) == 0;
+    }
+    return false;
+}
+
+static bool redial_restarted_listener(struct invite_machine *issuer,
+                                     struct invite_machine *joiner,
+                                     zcl_socket_t *listener,
+                                     struct p2p_node **inbound)
+{
+    char host[48], endpoint[64];
+    uint16_t port;
+    if (!platform_socket_local_name(*listener, host, sizeof(host), &port))
+        return false;
+    struct net_manager *nm = &joiner->conn.manager;
+    close_socket(listener);
+    p2p_node_free(*inbound);
+    *inbound = NULL;
+    for (size_t i = 0; i < nm->num_nodes; i++)
+        p2p_node_free(nm->nodes[i]);
+    nm->num_nodes = 0;
+    atomic_bool running = true;
+    joiner->svc.running = &running;
+    boot_mesh_redial_start(&joiner->svc);
+    int64_t offline_deadline = platform_time_monotonic_ms() + 4000;
+    while (boot_mesh_redial_snapshot().failures == 0 &&
+           platform_time_monotonic_ms() < offline_deadline)
+        platform_sleep_ms(10);
+    bool ok = boot_mesh_redial_snapshot().failures == 1 &&
+              listen_loopback(listener, endpoint, port) &&
+              retry_noise(issuer, joiner, *listener, inbound);
+    boot_mesh_redial_shutdown();
+    joiner->svc.running = NULL;
+    return ok && !boot_mesh_redial_snapshot().running &&
+           boot_mesh_redial_snapshot().attempts == 2 &&
+           nm->num_nodes == 1 && p2p_node_get_ref(nm->nodes[0]) == 1;
+}
+
 int mesh_invite_loopback_check(void);
 int mesh_invite_loopback_check(void)
 {
@@ -223,7 +276,7 @@ int mesh_invite_loopback_check(void)
         ASSERT(machine_open(issuer, "issuer"));
         ASSERT(machine_open(joiner, "joiner"));
         char endpoint[64];
-        ASSERT(listen_loopback(&listener, endpoint));
+        ASSERT(listen_loopback(&listener, endpoint, 0));
         one_param(&params, "endpoint", endpoint);
         ASSERT(boot_mesh_invite_test_rpc(&issuer->svc, false, &params, &issued));
         ASSERT(json_get_bool(json_get(&issued, "ok")));
@@ -252,6 +305,9 @@ int mesh_invite_loopback_check(void)
         ASSERT_STR_EQ(json_get_str(json_get(&reply, "code")), "REDEMPTION_REFUSED");
         ASSERT(owner_row(issuer, joiner));
         ASSERT(owner_row(joiner, issuer));
+        ASSERT_EQ(db_mesh_pairing_list_after_checked(&joiner->ndb, &row, 1, 0), 1);
+        ASSERT_STR_EQ(row.peer_endpoint, endpoint);
+        ASSERT(redial_restarted_listener(issuer, joiner, &listener, &inbound));
     }
     _test_next:
     p2p_node_free(inbound);

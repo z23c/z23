@@ -449,8 +449,8 @@ static uint64_t stream_local_parity(const struct p2p_node *node)
 }
 
 /* The peer's live pairing row for this Noise static, when one grants the
- * capability the service asked for. The scan is bounded by the pairing
- * list ceiling; an unreadable list fails closed. */
+ * capability the service asked for. Unbounded DB lookup covers regular
+ * pairings; OWNER_KEY-gated fallback preserves shell's stricter rule. */
 static bool stream_peer_pairing_allows(const struct mesh_stream_service *service,
                                        int64_t now_unix,
                                        const uint8_t peer_static[32])
@@ -460,18 +460,19 @@ static bool stream_peer_pairing_allows(const struct mesh_stream_service *service
     struct node_db *ndb = app_runtime_node_db();
     if (!ndb)
         return false;
+    if (db_mesh_pairing_noise_allows(ndb, peer_static, now_unix,
+                                     service->required_pairing_capability))
+        return true;
+    if (service->owner_key_pairing_capability == 0)
+        return false;
     struct db_mesh_pairing rows[64];
     int count = db_mesh_pairing_list(ndb, rows, sizeof(rows) / sizeof(rows[0]));
-    if (count <= 0)
-        return false;
     for (int i = 0; i < count; i++) {
-        if (memcmp(rows[i].peer_noise_pubkey, peer_static, 32) != 0)
-            continue;
-        uint64_t capability = service->required_pairing_capability;
         if (rows[i].auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
-            service->owner_key_pairing_capability)
-            capability = service->owner_key_pairing_capability;
-        if (mesh_pairing_allows(&rows[i], capability, now_unix))
+            memcmp(rows[i].peer_noise_pubkey, peer_static, 32) == 0 &&
+            mesh_pairing_allows(&rows[i],
+                                service->owner_key_pairing_capability,
+                                now_unix))
             return true;
     }
     return false;

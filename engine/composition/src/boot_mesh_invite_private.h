@@ -15,6 +15,17 @@ struct json_value;
 struct msg_processor;
 struct p2p_node;
 
+struct boot_mesh_redial_status {
+    bool running;
+    int64_t attempts;
+    int64_t connected;
+    int64_t failures;
+};
+
+struct boot_mesh_redial_status boot_mesh_redial_snapshot(void);
+void boot_mesh_redial_start(struct boot_svc_ctx *svc);
+void boot_mesh_redial_shutdown(void);
+
 void boot_mesh_invite_frame(struct msg_processor *mp, struct p2p_node *peer,
                             uint8_t kind, const uint8_t *wire, size_t size,
                             struct boot_svc_ctx *svc);

@@ -6,6 +6,7 @@
 #include "base/bytes.h"
 #include "base/hex.h"
 #include "crypto/sha3.h"
+#include "net/netbase.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 #include "util/path_util.h"
@@ -52,11 +53,44 @@ static bool mesh_pairing_before_validate(void *record, void *ctx)
 DEFINE_MODEL_BEFORE_VALIDATE_READY(mesh_pairing,
                                    mesh_pairing_before_validate)
 
+bool mesh_pairing_endpoint_parse(const char *text, struct net_service *endpoint,
+                                 char canonical[MESH_PAIRING_ENDPOINT_SIZE])
+{
+    if (!text || !*text || strlen(text) >= MESH_PAIRING_ENDPOINT_SIZE ||
+        strspn(text, "0123456789abcdefghijklmnopqrstuvwxyz"
+                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ.[]:") != strlen(text))
+        return false;
+    bool parsed = net_name_is_onion(text) ? lookup_onion(text, endpoint, 0)
+                                          : lookup_numeric(text, endpoint, 0);
+    if (!parsed || !endpoint->port || !net_addr_is_valid(&endpoint->addr))
+        return false;
+    int len = net_service_to_string(endpoint, canonical, MESH_PAIRING_ENDPOINT_SIZE);
+    return len > 0 && len < MESH_PAIRING_ENDPOINT_SIZE;
+}
+
+static bool mesh_pairing_endpoint_valid(const struct db_mesh_pairing *row)
+{
+    if (!memchr(row->peer_endpoint, 0, sizeof(row->peer_endpoint)))
+        LOG_FAIL("mesh_pairing", "validate: peer endpoint is unterminated");
+    if (!row->peer_endpoint[0])
+        return true;
+    struct net_service endpoint;
+    char canonical[MESH_PAIRING_ENDPOINT_SIZE];
+    return mesh_pairing_endpoint_parse(row->peer_endpoint, &endpoint, canonical) &&
+           strcmp(row->peer_endpoint, canonical) == 0;
+}
+
+bool mesh_pairing_owner_mask_valid(uint64_t mask)
+{
+    return (mask & MESH_PAIRING_CAP_STATUS_READ) != 0 &&
+           (mask & ~MESH_PAIRING_CAP_OWNER_KNOWN) == 0;
+}
+
 static bool mesh_pairing_auth_valid(const struct db_mesh_pairing *row)
 {
     return row->auth_mode == MESH_PAIR_AUTH_ZID_CHAIN ||
            (row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
-            row->capability_mask == MESH_PAIRING_CAP_STATUS_READ);
+            mesh_pairing_owner_mask_valid(row->capability_mask));
 }
 
 bool db_mesh_pairing_validate(const struct db_mesh_pairing *row,
@@ -82,6 +116,8 @@ bool db_mesh_pairing_validate(const struct db_mesh_pairing *row,
     validates_custom(errors, row->capability_mask != 0 &&
                      (row->capability_mask & ~MESH_PAIRING_CAP_KNOWN) == 0,
                      "capability_mask", "contains an unavailable capability");
+    validates_custom(errors, mesh_pairing_endpoint_valid(row),
+                     "peer_endpoint", "must be a canonical numeric or onion endpoint");
     validates_custom(errors, mesh_pairing_auth_valid(row),
                      "auth_mode", "invalid authority or owner-key capability");
     validates_custom(errors, row->delegation_sequence > 0 &&
@@ -106,24 +142,28 @@ bool db_mesh_pairing_insert(struct node_db *ndb,
     sqlite3_stmt *st = NULL;
     if (!ndb || !ndb->open || !row)
         LOG_FAIL("mesh_pairing", "insert: bad args");
+    bool owner = row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY;
     AR_ADHOC_SAVE(ndb, st,
         "INSERT INTO mesh_pairings(pairing_id,network_genesis,"
         "peer_master_pubkey,peer_noise_pubkey,capability_mask,"
         "delegation_sequence,paired_at,expires_at,revoked_at,"
-        "revocation_generation,auth_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "revocation_generation,auth_mode,peer_endpoint,owner_capabilities) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         mesh_pairing_callbacks_ready(), "mesh_pairing", row,
         db_mesh_pairing_validate,
         AR_BIND_TEXT(st, 1, row->pairing_id);
         AR_BIND_BLOB(st, 2, row->network_genesis, 32);
         AR_BIND_BLOB(st, 3, row->peer_master_pubkey, 32);
         AR_BIND_BLOB(st, 4, row->peer_noise_pubkey, 32);
-        AR_BIND_INT(st, 5, (int64_t)row->capability_mask);
+        AR_BIND_INT(st, 5, owner ? MESH_PAIRING_CAP_STATUS_READ : row->capability_mask);
         AR_BIND_INT(st, 6, (int64_t)row->delegation_sequence);
         AR_BIND_INT(st, 7, row->paired_at);
         AR_BIND_INT(st, 8, row->expires_at);
         AR_BIND_INT(st, 9, row->revoked_at);
         AR_BIND_INT(st, 10, (int64_t)row->revocation_generation);
-        AR_BIND_INT(st, 11, row->auth_mode));
+        AR_BIND_INT(st, 11, row->auth_mode);
+        AR_BIND_TEXT(st, 12, row->peer_endpoint);
+        AR_BIND_INT(st, 13, owner ? row->capability_mask & ~MESH_PAIRING_CAP_STATUS_READ : 0));
 }
 
 static bool mesh_pairing_columns_valid(sqlite3_stmt *st)
@@ -142,7 +182,28 @@ static bool mesh_pairing_columns_valid(sqlite3_stmt *st)
     return sqlite3_column_int64(st, 10) <= MESH_PAIR_AUTH_OWNER_KEY;
 }
 
-static bool mesh_pairing_read(struct db_mesh_pairing *published, sqlite3_stmt *st)
+static bool mesh_pairing_read_options(sqlite3_stmt *st, struct db_mesh_pairing *row)
+{
+    if (sqlite3_column_type(st, 11) != SQLITE_TEXT ||
+        sqlite3_column_type(st, 12) != SQLITE_INTEGER)
+        return false;
+    int bytes = sqlite3_column_bytes(st, 11);
+    const unsigned char *text = sqlite3_column_text(st, 11);
+    if (!text || bytes < 0 || bytes >= MESH_PAIRING_ENDPOINT_SIZE ||
+        memchr(text, 0, (size_t)bytes))
+        return false;
+    memcpy(row->peer_endpoint, text, (size_t)bytes);
+    int64_t options = AR_COL_INT(st, 12);
+    if (row->auth_mode != MESH_PAIR_AUTH_OWNER_KEY)
+        return options == 0;
+    if ((options != 0 && options != (int64_t)MESH_PAIRING_CAP_TUNNEL) ||
+        row->capability_mask != MESH_PAIRING_CAP_STATUS_READ)
+        return false;
+    row->capability_mask |= (uint64_t)options;
+    return true;
+}
+
+bool db_mesh_pairing_read_row(struct db_mesh_pairing *published, sqlite3_stmt *st)
 {
     if (!mesh_pairing_columns_valid(st))
         LOG_FAIL("mesh_pairing", "read: stored authority columns refused");
@@ -160,7 +221,7 @@ static bool mesh_pairing_read(struct db_mesh_pairing *published, sqlite3_stmt *s
     out->revocation_generation = (uint64_t)AR_COL_INT(st, 9);
     out->auth_mode = (enum mesh_pairing_auth_mode)AR_COL_INT(st, 10);
     struct ar_errors errors;
-    if (!db_mesh_pairing_validate(out, &errors))
+    if (!mesh_pairing_read_options(st, out) || !db_mesh_pairing_validate(out, &errors))
         LOG_FAIL("mesh_pairing", "read: invalid pairing authority");
     *published = decoded;
     return true;
@@ -169,7 +230,7 @@ static bool mesh_pairing_read(struct db_mesh_pairing *published, sqlite3_stmt *s
 #define MESH_PAIRING_COLS \
     "pairing_id,network_genesis,peer_master_pubkey,peer_noise_pubkey," \
     "capability_mask,delegation_sequence,paired_at,expires_at,revoked_at," \
-    "revocation_generation,auth_mode"
+    "revocation_generation,auth_mode,peer_endpoint,owner_capabilities"
 
 bool db_mesh_pairing_find(struct node_db *ndb, const char *pairing_id,
                           struct db_mesh_pairing *out)
@@ -180,9 +241,68 @@ bool db_mesh_pairing_find(struct node_db *ndb, const char *pairing_id,
     AR_QUERY_ONE_BOOL(ndb, st,
         "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings WHERE pairing_id=?",
         AR_BIND_TEXT(st, 1, pairing_id),
-        if (!mesh_pairing_read(out, st)) {
+        if (!db_mesh_pairing_read_row(out, st)) {
             AR_FINALIZE(st);
             LOG_FAIL("mesh_pairing", "find: malformed stored pairing authority");
+        });
+}
+
+bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
+                                     int64_t now, struct db_mesh_pairing *out)
+{
+    sqlite3_stmt *st = NULL;
+    if (!ndb || !ndb->open || !key || !out || now <= 0)
+        return false;
+    AR_PREPARE_BOOL(ndb, st,
+        "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
+        "WHERE peer_noise_pubkey=? AND revoked_at=0 AND expires_at>? LIMIT 2");
+    struct db_mesh_pairing row;
+    bool ok = AR_BIND_BLOB(st, 1, key, 32) == SQLITE_OK &&
+              AR_BIND_INT(st, 2, now) == SQLITE_OK &&
+              ar_step_checked(st, "find live Noise pairing", NULL) == ZCL_STEP_ROW &&
+              db_mesh_pairing_read_row(&row, st) &&
+              ar_step_checked(st, "check unique Noise pairing", NULL) == ZCL_STEP_DONE;
+    if (sqlite3_finalize(st) != SQLITE_OK || !ok)
+        return false;
+    *out = row;
+    return true;
+}
+
+bool db_mesh_pairing_noise_allows(struct node_db *ndb, const uint8_t key[32],
+                                  int64_t now, uint64_t capability)
+{
+    sqlite3_stmt *st = NULL;
+    if (!ndb || !ndb->open || !key || now <= 0 || !capability ||
+        (capability & ~MESH_PAIRING_CAP_KNOWN) != 0)
+        return false;
+    AR_PREPARE_BOOL(ndb, st,
+        "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
+        "WHERE peer_noise_pubkey=? AND revoked_at=0 AND expires_at>? "
+        "AND ((capability_mask | owner_capabilities) & ?3)=?3 LIMIT 1");
+    struct db_mesh_pairing row;
+    bool allowed = AR_BIND_BLOB(st, 1, key, 32) == SQLITE_OK &&
+                   AR_BIND_INT(st, 2, now) == SQLITE_OK &&
+                   AR_BIND_INT(st, 3, capability) == SQLITE_OK &&
+                   ar_step_checked(st, "check Noise capability", NULL) == ZCL_STEP_ROW &&
+                   db_mesh_pairing_read_row(&row, st) &&
+                   mesh_pairing_allows(&row, capability, now);
+    return sqlite3_finalize(st) == SQLITE_OK && allowed;
+}
+
+bool db_mesh_pairing_next_endpoint(struct node_db *ndb, const char *after,
+                                    int64_t now, struct db_mesh_pairing *out)
+{
+    sqlite3_stmt *st = NULL;
+    if (!ndb || !ndb->open || !after || !out || now <= 0)
+        return false;
+    AR_QUERY_ONE_BOOL(ndb, st,
+        "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
+        "WHERE peer_endpoint<>'' AND revoked_at=0 AND expires_at>? "
+        "AND pairing_id>? ORDER BY pairing_id LIMIT 1",
+        AR_BIND_INT(st, 1, now); AR_BIND_TEXT(st, 2, after),
+        if (!db_mesh_pairing_read_row(out, st)) {
+            AR_FINALIZE(st);
+            LOG_FAIL("mesh_pairing", "next endpoint: invalid stored authority");
         });
 }
 
@@ -206,13 +326,7 @@ int db_mesh_pairing_list_after(struct node_db *ndb, struct db_mesh_pairing *out,
             AR_BIND_INT(st, 1, (int64_t)max);
             AR_BIND_INT(st, 2, (int64_t)skip);
         } while (0),
-        if (!mesh_pairing_read(&out[count], st)) continue);
-}
-
-static bool mesh_pairing_read_checked(struct db_mesh_pairing *out,
-                                      sqlite3_stmt *st)
-{
-    return mesh_pairing_read(out, st);
+        if (!db_mesh_pairing_read_row(&out[count], st)) continue);
 }
 
 int db_mesh_pairing_list_after_checked(
@@ -237,7 +351,7 @@ int db_mesh_pairing_list_after_checked(
     }
     int count = 0;
     while ((status = AR_STEP_ROW_READONLY(st)) == SQLITE_ROW && (size_t)count < max) {
-        if (!mesh_pairing_read_checked(&out[count], st))
+        if (!db_mesh_pairing_read_row(&out[count], st))
             break;
         count++;
     }
@@ -311,33 +425,58 @@ bool db_mesh_pairing_revoke(struct node_db *ndb, const char *pairing_id,
     AR_FINISH_SAVE(mesh_pairing_callbacks_ready(), &row, ok);
 }
 
+static bool mesh_pairing_renew_save(struct node_db *ndb,
+                                    const struct db_mesh_pairing *before,
+                                    struct db_mesh_pairing *next)
+{
+    sqlite3_stmt *st = NULL;
+    struct ar_callbacks *callbacks = mesh_pairing_callbacks_ready();
+    AR_BEGIN_SAVE(callbacks, "mesh_pairing", next, db_mesh_pairing_validate);
+    AR_PREPARE_BOOL(ndb, st,
+        "UPDATE mesh_pairings SET expires_at=?1,peer_endpoint=?2 "
+        "WHERE pairing_id=?3 AND revoked_at=0 AND expires_at=?4 AND peer_endpoint=?5 "
+        "RETURNING pairing_id");
+    bool saved = AR_BIND_INT(st, 1, next->expires_at) == SQLITE_OK &&
+                 AR_BIND_TEXT(st, 2, next->peer_endpoint) == SQLITE_OK &&
+                 AR_BIND_TEXT(st, 3, before->pairing_id) == SQLITE_OK &&
+                 AR_BIND_INT(st, 4, before->expires_at) == SQLITE_OK &&
+                 AR_BIND_TEXT(st, 5, before->peer_endpoint) == SQLITE_OK &&
+                 ar_step_checked(st, "mesh_pairing renew", NULL) == ZCL_STEP_ROW &&
+                 ar_step_checked(st, "mesh_pairing renew end", NULL) == ZCL_STEP_DONE;
+    saved = sqlite3_finalize(st) == SQLITE_OK && saved;
+    AR_FINISH_SAVE(callbacks, next, saved);
+}
+
+bool db_mesh_pairing_renew(struct node_db *ndb, const struct db_mesh_pairing *before,
+                           int64_t expires_at, const char *endpoint,
+                           struct db_mesh_pairing *out)
+{
+    if (!ndb || !ndb->open || !before || !out || before->revoked_at != 0)
+        LOG_FAIL("mesh_pairing", "renew: missing or revoked pairing");
+    struct db_mesh_pairing next = *before;
+    if (expires_at > next.expires_at)
+        next.expires_at = expires_at;
+    if (endpoint && *endpoint) {
+        size_t size = strlen(endpoint);
+        if (size >= sizeof(next.peer_endpoint))
+            LOG_FAIL("mesh_pairing", "renew: endpoint exceeds bound");
+        memcpy(next.peer_endpoint, endpoint, size + 1);
+    }
+    if ((next.expires_at != before->expires_at ||
+         strcmp(next.peer_endpoint, before->peer_endpoint) != 0) &&
+        !mesh_pairing_renew_save(ndb, before, &next))
+        LOG_FAIL("mesh_pairing", "renew: ActiveRecord compare-and-save failed");
+    *out = next;
+    return true;
+}
+
 bool db_mesh_pairing_extend(struct node_db *ndb, const char *pairing_id,
                             int64_t expires_at)
 {
     struct db_mesh_pairing row;
-    if (!ndb || !ndb->open || !pairing_id ||
-        !db_mesh_pairing_find(ndb, pairing_id, &row))
-        LOG_FAIL("mesh_pairing", "extend: pairing not found or bad args");
-    if (row.revoked_at != 0 || expires_at <= row.expires_at)
-        LOG_FAIL("mesh_pairing",
-                 "extend: revoked row or expiry %lld not after %lld",
-                 (long long)expires_at, (long long)row.expires_at);
-    int64_t prior_expires_at = row.expires_at;
-    row.expires_at = expires_at;
-    sqlite3_stmt *st = NULL;
-    AR_BEGIN_SAVE(mesh_pairing_callbacks_ready(), "mesh_pairing", &row,
-                  db_mesh_pairing_validate);
-    AR_PREPARE_BOOL(ndb, st,
-        "UPDATE mesh_pairings SET expires_at=? "
-        "WHERE pairing_id=? AND revoked_at=0 AND expires_at=? "
-        "RETURNING pairing_id");
-    AR_BIND_INT(st, 1, row.expires_at);
-    AR_BIND_TEXT(st, 2, row.pairing_id);
-    AR_BIND_INT(st, 3, prior_expires_at);
-    bool ok = ar_step_checked(st, "mesh_pairing extend", NULL) ==
-              ZCL_STEP_ROW;
-    AR_FINALIZE(st);
-    AR_FINISH_SAVE(mesh_pairing_callbacks_ready(), &row, ok);
+    if (!db_mesh_pairing_find(ndb, pairing_id, &row) || expires_at <= row.expires_at)
+        LOG_FAIL("mesh_pairing", "extend: pairing missing or expiry not later");
+    return db_mesh_pairing_renew(ndb, &row, expires_at, NULL, &row);
 }
 
 bool mesh_pairing_allows(const struct db_mesh_pairing *row,
@@ -359,8 +498,8 @@ static bool mesh_pair_invite_validate(const struct db_mesh_pair_invite *invite,
     ar_errors_clear(errors);
     validates_custom(errors, zcl_bytes_any_set(invite->owner_pubkey, 32),
                      "owner_pubkey", "must be a non-zero public key");
-    validates_custom(errors, invite->capability_mask == MESH_PAIRING_CAP_STATUS_READ,
-                     "capability_mask", "only status is available");
+    validates_custom(errors, mesh_pairing_owner_mask_valid(invite->capability_mask),
+                     "capability_mask", "invalid owner grant");
     validates_custom(errors, invite->created_at > 0 &&
                      invite->expires_at > invite->created_at,
                      "expires_at", "must be after creation");
@@ -373,14 +512,15 @@ static bool mesh_pair_invite_save(struct node_db *ndb,
     sqlite3_stmt *st = NULL;
     AR_ADHOC_SAVE(ndb, st,
         "INSERT INTO mesh_pair_invites(invite_hash,owner_pubkey,capability_mask,"
-        "created_at,expires_at) VALUES(?,?,?,?,?)",
+        "created_at,expires_at,owner_capabilities) VALUES(?,?,?,?,?,?)",
         &mesh_pair_invite_callbacks, "mesh_pair_invite", invite,
         mesh_pair_invite_validate,
         AR_BIND_BLOB(st, 1, invite->invite_hash, 32);
         AR_BIND_BLOB(st, 2, invite->owner_pubkey, 32);
-        AR_BIND_INT(st, 3, invite->capability_mask);
+        AR_BIND_INT(st, 3, MESH_PAIRING_CAP_STATUS_READ);
         AR_BIND_INT(st, 4, invite->created_at);
-        AR_BIND_INT(st, 5, invite->expires_at));
+        AR_BIND_INT(st, 5, invite->expires_at);
+        AR_BIND_INT(st, 6, invite->capability_mask & ~MESH_PAIRING_CAP_STATUS_READ));
 }
 
 bool db_mesh_pair_invite_insert(struct node_db *ndb,
@@ -395,29 +535,57 @@ bool db_mesh_pair_invite_insert(struct node_db *ndb,
     return ok;
 }
 
+struct mesh_pair_invite_claim {
+    const uint8_t *hash;
+    int64_t now;
+};
+
+static bool mesh_pair_invite_claim_validate(const struct mesh_pair_invite_claim *claim,
+                                            struct ar_errors *errors)
+{
+    ar_errors_clear(errors);
+    validates_custom(errors, claim->hash && claim->now > 0,
+                     "claim", "requires an invite hash and a valid time");
+    return !ar_errors_any(errors);
+}
+
+static bool mesh_pair_invite_read_grant(sqlite3_stmt *st, struct db_mesh_pairing *row)
+{
+    if (sqlite3_column_type(st, 0) != SQLITE_BLOB ||
+        sqlite3_column_bytes(st, 0) != 32 ||
+        sqlite3_column_type(st, 1) != SQLITE_INTEGER ||
+        AR_COL_INT(st, 1) != MESH_PAIRING_CAP_STATUS_READ ||
+        sqlite3_column_type(st, 2) != SQLITE_INTEGER)
+        return false;
+    int64_t options = AR_COL_INT(st, 2);
+    if (options != 0 && options != (int64_t)MESH_PAIRING_CAP_TUNNEL)
+        return false;
+    AR_READ_BLOB(st, 0, row->peer_master_pubkey, 32);
+    row->capability_mask = MESH_PAIRING_CAP_STATUS_READ | (uint64_t)options;
+    return true;
+}
+
 static bool mesh_pair_invite_consume(struct node_db *ndb,
                                      const uint8_t invite_hash[32],
                                      struct db_mesh_pairing *row)
 {
     sqlite3_stmt *st = NULL;
+    struct mesh_pair_invite_claim claim = {.hash = invite_hash, .now = row->paired_at};
+    static struct ar_callbacks callbacks;
+    AR_BEGIN_SAVE(&callbacks, "mesh_pair_invite_claim", &claim,
+                  mesh_pair_invite_claim_validate);
     AR_PREPARE_BOOL(ndb, st,
         "UPDATE mesh_pair_invites SET consumed_at=?1 "
         "WHERE invite_hash=?2 AND consumed_at=0 AND expires_at>?1 "
-        "AND created_at<=?1 RETURNING owner_pubkey,capability_mask");
-    bool ok = AR_BIND_INT(st, 1, row->paired_at) == SQLITE_OK &&
-              AR_BIND_BLOB(st, 2, invite_hash, 32) == SQLITE_OK &&
+        "AND created_at<=?1 RETURNING owner_pubkey,capability_mask,owner_capabilities");
+    bool ok = AR_BIND_INT(st, 1, claim.now) == SQLITE_OK &&
+              AR_BIND_BLOB(st, 2, claim.hash, 32) == SQLITE_OK &&
               ar_step_checked(st, "mesh invite consume", NULL) == ZCL_STEP_ROW &&
-              sqlite3_column_type(st, 0) == SQLITE_BLOB &&
-              sqlite3_column_bytes(st, 0) == 32 &&
-              sqlite3_column_type(st, 1) == SQLITE_INTEGER &&
-              AR_COL_INT(st, 1) == MESH_PAIRING_CAP_STATUS_READ;
-    if (ok) {
-        AR_READ_BLOB(st, 0, row->peer_master_pubkey, 32);
-        row->capability_mask = (uint64_t)AR_COL_INT(st, 1);
-        ok = ar_step_checked(st, "mesh invite consume end", NULL) == ZCL_STEP_DONE &&
-             sqlite3_changes(ndb->db) == 1;
-    }
-    return sqlite3_finalize(st) == SQLITE_OK && ok;
+              mesh_pair_invite_read_grant(st, row) &&
+              ar_step_checked(st, "mesh invite consume end", NULL) == ZCL_STEP_DONE &&
+              sqlite3_changes(ndb->db) == 1;
+    ok = sqlite3_finalize(st) == SQLITE_OK && ok;
+    AR_FINISH_SAVE(&callbacks, &claim, ok);
 }
 
 static bool mesh_pair_invite_accept_transaction(struct node_db *ndb,

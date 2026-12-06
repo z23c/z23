@@ -6357,6 +6357,8 @@ static int test_is_root_ownership(void)
         ASSERT(zcl_native_command_is_root("vault"));
         ASSERT(zcl_native_command_is_root("zses"));
         ASSERT(zcl_native_command_is_root("story"));
+        ASSERT(zcl_native_command_is_root("pair"));
+        ASSERT(zcl_native_command_is_root("tunnel"));
         ASSERT(!zcl_native_command_is_root("getblockcount"));
         /* Dotted first-token form: `<root>.<rest>` is owned too (the
          * canonical documented invocation), split into segments by

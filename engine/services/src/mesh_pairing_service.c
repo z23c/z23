@@ -217,8 +217,7 @@ static enum mesh_pairing_reason mesh_pairing_existing_verdict(
     return MESH_PAIRING_OK;
 }
 
-/* Renew only a live pairing. The ActiveRecord update guards revocation
- * and expiry with a compare-and-set before the result is published. */
+/* Renew only after verifying the same live authority and session. */
 static enum mesh_pairing_reason mesh_pairing_accept_existing(
     struct node_db *ndb, const struct db_mesh_pairing *existing,
     const struct db_mesh_pairing *next, struct db_mesh_pairing *out)
@@ -227,24 +226,18 @@ static enum mesh_pairing_reason mesh_pairing_accept_existing(
         mesh_pairing_existing_verdict(existing, next);
     if (verdict != MESH_PAIRING_OK)
         return verdict;
-    struct db_mesh_pairing accepted = *existing;
-    if (next->expires_at > existing->expires_at) {
-        if (!db_mesh_pairing_extend(ndb, existing->pairing_id, next->expires_at))
-            LOG_RETURN(MESH_PAIRING_PERSIST_FAILED, "mesh_pairing",
-                       "accept: expiry update failed");
-        accepted.expires_at = next->expires_at;
-    }
-    *out = accepted;
+    if (!db_mesh_pairing_renew(ndb, existing, next->expires_at, next->peer_endpoint, out))
+        LOG_RETURN(MESH_PAIRING_PERSIST_FAILED, "mesh_pairing", "accept: renewal failed");
     return MESH_PAIRING_OK;
 }
 
-enum mesh_pairing_reason mesh_pairing_service_accept(
+enum mesh_pairing_reason mesh_pairing_service_accept_endpoint(
     struct node_db *ndb, const uint8_t network_genesis[32],
     const struct vcs_zcode_dht_delegation *delegation,
     const uint8_t expected_noise_fingerprint[32],
     const uint8_t authenticated_session_noise_static[32],
     bool session_authenticated, uint64_t capability_mask, int64_t now,
-    int64_t expires_at, struct db_mesh_pairing *out)
+    int64_t expires_at, const char *peer_endpoint, struct db_mesh_pairing *out)
 {
     if (!mesh_pairing_accept_arguments_valid(
             ndb, network_genesis, delegation, expected_noise_fingerprint,
@@ -272,6 +265,12 @@ enum mesh_pairing_reason mesh_pairing_service_accept(
     struct db_mesh_pairing next = {0};
     mesh_pairing_accept_row(delegation, capability_mask, now, expires_at,
                             &next);
+    if (peer_endpoint) {
+        size_t size = strlen(peer_endpoint);
+        if (size >= sizeof(next.peer_endpoint))
+            return MESH_PAIRING_BAD_ARGUMENT;
+        memcpy(next.peer_endpoint, peer_endpoint, size + 1);
+    }
     if (!mesh_pairing_id_derive(
             next.network_genesis, next.peer_master_pubkey,
             next.peer_noise_pubkey, next.pairing_id))
@@ -284,6 +283,19 @@ enum mesh_pairing_reason mesh_pairing_service_accept(
                    "accept: insert failed");
     *out = next;
     return MESH_PAIRING_OK;
+}
+
+enum mesh_pairing_reason mesh_pairing_service_accept(
+    struct node_db *ndb, const uint8_t network_genesis[32],
+    const struct vcs_zcode_dht_delegation *delegation,
+    const uint8_t expected_noise_fingerprint[32],
+    const uint8_t authenticated_session_noise_static[32],
+    bool session_authenticated, uint64_t capability_mask, int64_t now,
+    int64_t expires_at, struct db_mesh_pairing *out)
+{
+    return mesh_pairing_service_accept_endpoint(ndb, network_genesis, delegation,
+        expected_noise_fingerprint, authenticated_session_noise_static,
+        session_authenticated, capability_mask, now, expires_at, NULL, out);
 }
 
 enum mesh_pairing_reason mesh_pairing_service_revoke(
@@ -613,11 +625,11 @@ bool mesh_pairing_owner_invite_create(
         !out_invite_hash_32 || out_secret_32 == out_invite_hash_32 ||
         ttl <= 0 || ttl > 3600 || now <= 0 || now > INT64_MAX - ttl)
         return false;
-    if (capability_mask != 0 && capability_mask != MESH_PAIRING_CAP_STATUS_READ)
+    if (capability_mask != 0 && !mesh_pairing_owner_mask_valid(capability_mask))
         return false;
 
     struct db_mesh_pair_invite invite = {
-        .capability_mask = MESH_PAIRING_CAP_STATUS_READ,
+        .capability_mask = capability_mask | MESH_PAIRING_CAP_STATUS_READ,
         .created_at = now,
         .expires_at = now + ttl,
     };

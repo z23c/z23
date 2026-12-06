@@ -788,6 +788,41 @@ static int db_migrate_owner_pairing(struct node_db *ndb, int *current_ver,
         ddl, "INSERT OR IGNORE INTO schema_migrations(version) VALUES('095')");
 }
 
+static int db_migrate_pcn_pairing(struct node_db *ndb, int *version,
+                                  int *floor, int *applied)
+{
+    if (*version >= 96)
+        return 0;
+    int pairing_columns = 0, invite_columns = 0;
+    if (!db_migrate_inspect_scalar(ndb,
+            "SELECT count(*) FROM pragma_table_xinfo('mesh_pairings','main') "
+            "WHERE name IN ('peer_endpoint','owner_capabilities')",
+            &pairing_columns) ||
+        !db_migrate_inspect_scalar(ndb,
+            "SELECT count(*) FROM pragma_table_xinfo('mesh_pair_invites','main') "
+            "WHERE name='owner_capabilities'", &invite_columns) ||
+        pairing_columns == 1)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    const char *pairing = pairing_columns ? "" :
+        "ALTER TABLE mesh_pairings ADD COLUMN peer_endpoint TEXT NOT NULL DEFAULT '' "
+        "CHECK(length(CAST(peer_endpoint AS BLOB))<71);"
+        "ALTER TABLE mesh_pairings ADD COLUMN owner_capabilities INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(owner_capabilities IN (0,16));";
+    const char *invite = invite_columns ? "" :
+        "ALTER TABLE mesh_pair_invites ADD COLUMN owner_capabilities INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(owner_capabilities IN (0,16));";
+    char ddl[768];
+    int len = snprintf(ddl, sizeof(ddl), "%s%s%s", pairing, invite,
+        "CREATE INDEX IF NOT EXISTS idx_mesh_pairings_noise "
+        "ON mesh_pairings(peer_noise_pubkey,revoked_at,expires_at);"
+        "CREATE INDEX IF NOT EXISTS idx_mesh_pairings_endpoint "
+        "ON mesh_pairings(pairing_id) WHERE peer_endpoint<>'' AND revoked_at=0");
+    if (len < 0 || (size_t)len >= sizeof(ddl))
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    return db_migrate_additive_sql(ndb, version, floor, applied, 96, ddl,
+        "INSERT OR IGNORE INTO schema_migrations(version) VALUES('096')");
+}
+
 static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
                                 int *floor_ver, int *applied,
                                 int *version_out, int *floor_out)
@@ -848,6 +883,8 @@ static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
     if (db_migrate_board_transport(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     if (db_migrate_owner_pairing(ndb, current_ver, floor_ver, applied) < 0)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    if (db_migrate_pcn_pairing(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     *version_out = *current_ver;
     *floor_out = *floor_ver;

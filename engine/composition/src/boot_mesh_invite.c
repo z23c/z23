@@ -7,6 +7,7 @@
 #include "base/hex.h"
 #include "base/serialize_le.h"
 #include "config/boot_internal.h"
+#include "config/boot_background_workers.h"
 #include "config/db_service.h"
 #include "crypto/sha3.h"
 #include "json/json.h"
@@ -18,6 +19,7 @@
 #include "platform/time_compat.h"
 #include "services/mesh_pairing_service.h"
 #include "services/p2p_node_noise.h"
+#include "util/log_macros.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -25,13 +27,16 @@
 
 #define INVITE_PREFIX "z23pair1:"
 #define INVITE_PREFIX_LEN (sizeof(INVITE_PREFIX) - 1u)
-#define ENDPOINT_SIZE (NET_ADDR_STR_MAX + 9u)
+#define ENDPOINT_SIZE MESH_PAIRING_ENDPOINT_SIZE
 #define TOKEN_SIZE (INVITE_PREFIX_LEN + 130u + ENDPOINT_SIZE)
 #define INVITE_TTL 900
 #define JOIN_NOISE_WAIT_MS INT64_C(5000)
 #define JOIN_REPLY_WAIT_MS INT64_C(4000)
 #define JOIN_ONION_DIAL_MS 20000
 #define JOIN_DIRECT_DIAL_MS 3000
+#define REDIAL_INTERVAL_MS 1000
+#define REDIAL_BACKOFF_MAX_MS 60000
+#define REDIAL_SLOTS 32u
 #define NONCE_SIZE 32u
 #define REQUEST_FIXED (NONCE_SIZE + 32u)
 #define LABEL_MAX 64u
@@ -43,6 +48,7 @@
 
 struct invite_token {
     struct net_address endpoint;
+    char canonical[ENDPOINT_SIZE];
     uint8_t host[32];
     uint8_t secret[32];
 };
@@ -75,15 +81,7 @@ static void exchange_leave(void)
 static bool endpoint_parse(const char *text, struct net_address *endpoint,
                            char canonical[ENDPOINT_SIZE])
 {
-    if (!text || !*text || strlen(text) >= ENDPOINT_SIZE ||
-        strspn(text, "0123456789abcdefghijklmnopqrstuvwxyz"
-                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ.[]:") != strlen(text))
-        return false;
-    if (!lookup_numeric(text, &endpoint->svc, 0) || !endpoint->svc.port ||
-        !net_addr_is_valid(&endpoint->svc.addr))
-        return false;
-    int n = net_service_to_string(&endpoint->svc, canonical, ENDPOINT_SIZE);
-    return n > 0 && (size_t)n < ENDPOINT_SIZE;
+    return mesh_pairing_endpoint_parse(text, &endpoint->svc, canonical);
 }
 
 static bool token_keys(const char *text, struct invite_token *token)
@@ -104,10 +102,9 @@ static bool token_decode(const char *text, struct invite_token *token)
         strncmp(text, INVITE_PREFIX, INVITE_PREFIX_LEN) != 0)
         return false;
     const char *fields = text + INVITE_PREFIX_LEN;
-    char canonical[ENDPOINT_SIZE];
     return fields[64] == ':' && fields[129] == ':' &&
-           endpoint_parse(fields + 130, &token->endpoint, canonical) &&
-           strcmp(fields + 130, canonical) == 0 && token_keys(fields, token);
+           endpoint_parse(fields + 130, &token->endpoint, token->canonical) &&
+           strcmp(fields + 130, token->canonical) == 0 && token_keys(fields, token);
 }
 
 static struct net_manager *invite_manager(struct boot_svc_ctx *svc)
@@ -192,12 +189,21 @@ static bool invite_issue(struct boot_svc_ctx *svc, const struct json_value *para
     if (!issuer_endpoint(in ? json_get(in, "endpoint") : NULL, endpoint))
         return invite_refuse(out, "ENDPOINT_REQUIRED",
                              "Supply a reachable numeric or onion endpoint with a port.");
+    const struct json_value *allow = in ? json_get(in, "allow") : NULL;
+    const char *name = allow ? json_get_str(allow) : NULL;
+    if (allow && (!name || strcmp(name, "tunnel") != 0))
+        return invite_refuse(out, "CAPABILITY_UNAVAILABLE", "The available opt-in is tunnel.");
+    uint64_t mask = MESH_PAIRING_CAP_STATUS_READ;
+    if (allow)
+        mask |= MESH_PAIRING_CAP_TUNNEL;
     int64_t now = (int64_t)platform_time_wall_time_t();
     uint8_t secret[32], hash[32];
     bool issued = mesh_pairing_owner_invite_create(ndb, nm->identity_pub,
-        MESH_PAIRING_CAP_STATUS_READ, INVITE_TTL, now, secret, hash);
-    if (issued)
+        mask, INVITE_TTL, now, secret, hash);
+    if (issued) {
         invite_render(out, endpoint, nm->identity_pub, secret, hash, now + INVITE_TTL);
+        json_push_kv_int(out, "capability_mask", (int64_t)mask);
+    }
     memory_cleanse(secret, sizeof(secret));
     return issued || invite_refuse(out, "INVITE_UNAVAILABLE", "Could not save a pairing invite.");
 }
@@ -274,28 +280,42 @@ void boot_mesh_invite_frame(struct msg_processor *mp, struct p2p_node *peer,
         exchange_receive(peer, &session, wire);
 }
 
+static bool join_dial_cancelled(void *ctx)
+{
+    atomic_bool *stop = ctx;
+    return stop && atomic_load_explicit(stop, memory_order_acquire);
+}
+
 static struct p2p_node *join_dial(struct net_manager *nm,
                                   const struct net_address *target,
-                                  bool *created)
+                                  int onion_timeout_ms, atomic_bool *stop, bool *created)
 {
     struct net_address endpoint = *target;
     if (!netbase_clearnet_dial_allowed(&endpoint.svc))
         return NULL;
     zcl_socket_t sock = ZCL_INVALID_SOCKET;
     bool connected = net_addr_is_tor(&endpoint.svc.addr)
-        ? onion_stream_connect(&endpoint.svc, &sock, JOIN_ONION_DIAL_MS)
+        ? onion_stream_connect_cancelable(&endpoint.svc, &sock, onion_timeout_ms,
+                                          join_dial_cancelled, stop)
         : connect_socket_directly(&endpoint.svc, &sock, JOIN_DIRECT_DIAL_MS);
     if (!connected)
         return NULL;
+    if (join_dial_cancelled(stop)) {
+        close_socket(&sock);
+        return NULL;
+    }
     endpoint.nServices |= NODE_NOISE_HYBRID;
     return connect_node_from_socket(nm, &endpoint, NULL, sock, created);
 }
 
 static bool join_session(struct p2p_node *peer,
-                         struct noise_transport_snapshot *session)
+                         struct noise_transport_snapshot *session,
+                         const atomic_bool *stop)
 {
     int64_t deadline = platform_time_monotonic_ms() + JOIN_NOISE_WAIT_MS;
     while (!peer->disconnect && platform_time_monotonic_ms() < deadline) {
+        if (stop && atomic_load_explicit(stop, memory_order_acquire))
+            return false;
         if (atomic_load_explicit(&peer->state, memory_order_acquire) >=
             PEER_HANDSHAKE_COMPLETE)
             return p2p_node_noise_snapshot(peer, session);
@@ -351,7 +371,7 @@ static bool join_reply_expiry(const uint8_t reply[REPLY_SIZE],
 {
     char pairing_id[65] = {0};
     memcpy(pairing_id, reply + REPLY_ID, MESH_PAIRING_ID_HEX);
-    if (reply[REPLY_OK] != 1 || reply[REPLY_CAP] != MESH_PAIRING_CAP_STATUS_READ ||
+    if (reply[REPLY_OK] != 1 || !mesh_pairing_owner_mask_valid(reply[REPLY_CAP]) ||
         strspn(pairing_id, "0123456789abcdef") != MESH_PAIRING_ID_HEX)
         return false;
     uint64_t expiry = zcl_read_u64_le(reply + REPLY_EXPIRY);
@@ -370,7 +390,7 @@ static bool join_insert(struct node_db *ndb, void *ctx)
 }
 
 static bool join_save(struct db_service *dbsvc, const uint8_t local[32],
-                      const uint8_t host[32], const uint8_t reply[REPLY_SIZE],
+                      const struct invite_token *token, const uint8_t reply[REPLY_SIZE],
                       struct json_value *out)
 {
     struct db_mesh_pairing row = {
@@ -381,9 +401,10 @@ static bool join_save(struct db_service *dbsvc, const uint8_t local[32],
     };
     if (!join_reply_expiry(reply, row.paired_at, &row.expires_at))
         return invite_refuse(out, "REDEMPTION_REFUSED", "The issuer refused the pairing or returned an invalid grant.");
+    memcpy(row.peer_endpoint, token->canonical, sizeof(row.peer_endpoint));
     sha3_256(local, 32, row.network_genesis);
-    memcpy(row.peer_noise_pubkey, host, 32);
-    memcpy(row.peer_master_pubkey, host, 32);
+    memcpy(row.peer_noise_pubkey, token->host, 32);
+    memcpy(row.peer_master_pubkey, token->host, 32);
     if (!mesh_pairing_id_derive(row.network_genesis, row.peer_master_pubkey,
                                row.peer_noise_pubkey, row.pairing_id) ||
         !db_service_run_write(dbsvc, join_insert, &row))
@@ -394,6 +415,8 @@ static bool join_save(struct db_service *dbsvc, const uint8_t local[32],
     json_push_kv_int(out, "expires_at", row.expires_at);
     json_push_kv_int(out, "capability_mask", (int64_t)row.capability_mask);
     json_push_kv_str(out, "capability", "status_read");
+    json_push_kv_str(out, "peer_endpoint", row.peer_endpoint);
+    json_push_kv_int(out, "remote_capability_mask", reply[REPLY_CAP]);
     return true;
 }
 
@@ -402,6 +425,159 @@ static void join_release(struct net_manager *nm, struct p2p_node *peer)
     zcl_mutex_lock(&nm->cs_nodes);
     p2p_node_release(peer);
     zcl_mutex_unlock(&nm->cs_nodes);
+}
+
+struct redial_slot {
+    char id[MESH_PAIRING_ID_HEX + 1];
+    int64_t retry_at;
+    int delay_ms;
+};
+
+static struct redial_slot redial_slots[REDIAL_SLOTS];
+static atomic_bool redial_stop;
+static atomic_bool redial_running;
+static atomic_int_fast64_t redial_attempts;
+static atomic_int_fast64_t redial_connected;
+static atomic_int_fast64_t redial_failures;
+
+struct boot_mesh_redial_status boot_mesh_redial_snapshot(void)
+{
+    return (struct boot_mesh_redial_status){
+        .running = atomic_load(&redial_running),
+        .attempts = atomic_load(&redial_attempts),
+        .connected = atomic_load(&redial_connected),
+        .failures = atomic_load(&redial_failures),
+    };
+}
+static pthread_t redial_thread;
+static bool redial_started;
+
+static struct redial_slot *redial_slot_for(const char *id)
+{
+    struct redial_slot *earliest = &redial_slots[0];
+    for (size_t i = 0; i < REDIAL_SLOTS; i++) {
+        struct redial_slot *slot = &redial_slots[i];
+        if (strcmp(slot->id, id) == 0)
+            return slot;
+        if (slot->retry_at < earliest->retry_at)
+            earliest = slot;
+    }
+    *earliest = (struct redial_slot){0};
+    memcpy(earliest->id, id, sizeof(earliest->id));
+    return earliest;
+}
+
+static bool redial_have_capacity(struct net_manager *nm)
+{
+    zcl_mutex_lock(&nm->cs_nodes);
+    bool capacity = nm->max_connections > 0 &&
+                    nm->num_nodes < (size_t)nm->max_connections;
+    zcl_mutex_unlock(&nm->cs_nodes);
+    return capacity;
+}
+
+static const char *redial_connect(struct net_manager *nm, struct node_db *ndb,
+                                  const struct db_mesh_pairing *row)
+{
+    struct net_address target = {0};
+    char canonical[ENDPOINT_SIZE];
+    if (!endpoint_parse(row->peer_endpoint, &target, canonical))
+        return "invalid_endpoint";
+    bool created = false;
+    struct p2p_node *peer = join_dial(nm, &target, ONION_STREAM_CONNECT_TIMEOUT_MS,
+                                      &redial_stop, &created);
+    if (!peer)
+        return "unreachable";
+    struct noise_transport_snapshot session;
+    bool pinned = join_session(peer, &session, &redial_stop) &&
+                  memcmp(session.remote_static, row->peer_noise_pubkey, 32) == 0;
+    struct db_mesh_pairing current;
+    bool active = pinned && db_mesh_pairing_find(ndb, row->pairing_id, &current) &&
+        mesh_pairing_allows(&current, MESH_PAIRING_CAP_STATUS_READ,
+                            (int64_t)platform_time_wall_time_t());
+    if (created && !active)
+        (void)p2p_node_request_disconnect(peer, P2P_DISCONNECT_APPLICATION,
+            P2P_DISCONNECT_SOURCE_APPLICATION, peer->endpoint_generation);
+    join_release(nm, peer);
+    if (!pinned)
+        return "noise_not_authenticated";
+    return active ? NULL : "pairing_inactive";
+}
+
+static void redial_pairing(struct net_manager *nm, struct node_db *ndb,
+                           const struct db_mesh_pairing *row)
+{
+    struct redial_slot *slot = redial_slot_for(row->pairing_id);
+    if (slot->retry_at > platform_time_monotonic_ms())
+        return;
+    struct noise_transport_snapshot session;
+    struct p2p_node *live = boot_mesh_find_session_peer(nm, row->peer_noise_pubkey, &session);
+    if (live) {
+        join_release(nm, live);
+        slot->delay_ms = 0;
+        return;
+    }
+    if (!redial_have_capacity(nm))
+        return;
+    atomic_fetch_add(&redial_attempts, 1);
+    const char *failure = redial_connect(nm, ndb, row);
+    if (!failure) {
+        slot->delay_ms = 0;
+        slot->retry_at = 0;
+        atomic_fetch_add(&redial_connected, 1);
+        LOG_INFO("net.mesh_redial", "pairing=%s state=connected", row->pairing_id);
+        return;
+    }
+    atomic_fetch_add(&redial_failures, 1);
+    int next = slot->delay_ms ? slot->delay_ms * 2 : 2000;
+    slot->delay_ms = next < REDIAL_BACKOFF_MAX_MS ? next : REDIAL_BACKOFF_MAX_MS;
+    slot->retry_at = platform_time_monotonic_ms() + slot->delay_ms;
+    LOG_INFO("net.mesh_redial", "pairing=%s state=%s retry_ms=%d",
+             row->pairing_id, failure, slot->delay_ms);
+}
+
+static void *redial_main(void *arg)
+{
+    struct boot_svc_ctx *svc = arg;
+    char cursor[MESH_PAIRING_ID_HEX + 1] = {0};
+    atomic_store(&redial_running, true);
+    while (!atomic_load_explicit(&redial_stop, memory_order_acquire)) {
+        struct net_manager *nm = boot_running(svc) ? invite_manager(svc) : NULL;
+        struct node_db *ndb = nm ? boot_node_db(svc) : NULL;
+        struct db_mesh_pairing row;
+        int64_t now = (int64_t)platform_time_wall_time_t();
+        if (db_mesh_pairing_next_endpoint(ndb, cursor, now, &row)) {
+            memcpy(cursor, row.pairing_id, sizeof(cursor));
+            redial_pairing(nm, ndb, &row);
+        } else {
+            cursor[0] = '\0';
+        }
+        platform_sleep_ms(REDIAL_INTERVAL_MS);
+    }
+    atomic_store(&redial_running, false);
+    return NULL;
+}
+
+void boot_mesh_redial_start(struct boot_svc_ctx *svc)
+{
+    if (redial_started || !invite_manager(svc))
+        return;
+    memset(redial_slots, 0, sizeof(redial_slots));
+    atomic_store(&redial_attempts, 0);
+    atomic_store(&redial_connected, 0);
+    atomic_store(&redial_failures, 0);
+    atomic_store_explicit(&redial_stop, false, memory_order_release);
+    if (!boot_start_thread_service(&redial_thread, &redial_started, redial_main, svc))
+        LOG_ERROR("net.mesh_redial", "Could not start pairing redial worker");
+}
+
+void boot_mesh_redial_shutdown(void)
+{
+    if (!redial_started)
+        return;
+    atomic_store_explicit(&redial_stop, true, memory_order_release);
+    (void)boot_join_thread_bounded(redial_thread, "mesh redial", 8);
+    redial_started = false;
 }
 
 static bool join_run(struct boot_svc_ctx *svc, const struct invite_token *token,
@@ -414,11 +590,11 @@ static bool join_run(struct boot_svc_ctx *svc, const struct invite_token *token,
     if (memcmp(nm->identity_pub, token->host, 32) == 0)
         return invite_refuse(out, "SELF_PAIRING", "Redeem the invite on the other machine.");
     bool created = false;
-    struct p2p_node *peer = join_dial(nm, &token->endpoint, &created);
+    struct p2p_node *peer = join_dial(nm, &token->endpoint, JOIN_ONION_DIAL_MS, NULL, &created);
     if (!peer)
         return invite_refuse(out, "HOST_UNREACHABLE", "Could not reach the issuing node.");
     struct noise_transport_snapshot session;
-    if (!join_session(peer, &session) || memcmp(session.remote_static, token->host, 32) != 0) {
+    if (!join_session(peer, &session, NULL) || memcmp(session.remote_static, token->host, 32) != 0) {
         if (created)
             (void)p2p_node_request_disconnect(peer, P2P_DISCONNECT_APPLICATION,
                 P2P_DISCONNECT_SOURCE_APPLICATION, peer->endpoint_generation);
@@ -430,7 +606,7 @@ static bool join_run(struct boot_svc_ctx *svc, const struct invite_token *token,
     join_release(nm, peer);
     if (!received)
         return invite_refuse(out, "NO_REDEMPTION_REPLY", "The issuer did not confirm redemption.");
-    return join_save(boot_db_service(svc), nm->identity_pub, token->host, reply, out);
+    return join_save(boot_db_service(svc), nm->identity_pub, token, reply, out);
 }
 
 static bool invite_join(struct boot_svc_ctx *svc, const struct json_value *params,

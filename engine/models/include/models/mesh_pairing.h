@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #define MESH_PAIRING_ID_HEX 64
+#define MESH_PAIRING_ENDPOINT_SIZE 71
 #define MESH_PAIRING_CAP_STATUS_READ UINT64_C(1)
 /* Confined interactive terminal (fbsh PTY worker) on the paired machine. */
 #define MESH_PAIRING_CAP_TERMINAL_EXEC UINT64_C(2)
@@ -19,8 +20,11 @@
  * capability-gated host-exec grant; it is deliberately not implemented and
  * stays outside the known set, so no accept path can record it. */
 #define MESH_PAIRING_CAP_GUEST_CHAN (UINT64_C(8))
+#define MESH_PAIRING_CAP_TUNNEL UINT64_C(16)
+#define MESH_PAIRING_CAP_OWNER_KNOWN \
+    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL)
 #define MESH_PAIRING_CAP_KNOWN \
-    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC | MESH_PAIRING_CAP_GUEST_CHAN)
+    (MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TERMINAL_EXEC | MESH_PAIRING_CAP_GUEST_CHAN | MESH_PAIRING_CAP_TUNNEL)
 
 enum mesh_pairing_auth_mode {
     MESH_PAIR_AUTH_ZID_CHAIN = 0,
@@ -39,6 +43,7 @@ struct db_mesh_pairing {
     int64_t revoked_at;
     uint64_t revocation_generation;
     enum mesh_pairing_auth_mode auth_mode;
+    char peer_endpoint[MESH_PAIRING_ENDPOINT_SIZE];
 };
 
 struct db_mesh_pair_invite {
@@ -65,6 +70,8 @@ struct db_mesh_pairing_counts {
 };
 
 struct ar_callbacks *db_mesh_pairing_callbacks(void);
+/* Decode a SELECT whose first columns are the pairing record in schema order. */
+bool db_mesh_pairing_read_row(struct db_mesh_pairing *out, sqlite3_stmt *st);
 
 /* Stable local key for one network/master/static-key tuple. No mutable policy
  * or time field participates in this identity. */
@@ -73,19 +80,37 @@ bool mesh_pairing_id_derive(
     const uint8_t peer_noise_pubkey[32],
     char out[MESH_PAIRING_ID_HEX + 1]);
 
+struct net_service;
+bool mesh_pairing_endpoint_parse(const char *text, struct net_service *endpoint,
+                                 char canonical[MESH_PAIRING_ENDPOINT_SIZE]);
+bool mesh_pairing_owner_mask_valid(uint64_t mask);
+
 bool db_mesh_pairing_validate(const struct db_mesh_pairing *row,
                               struct ar_errors *errors);
 
 /* Insert-only: a prior record cannot be widened or resurrected through save;
- * only db_mesh_pairing_extend moves expires_at, and only later. */
+ * renewal can extend the window or refresh an authenticated endpoint. */
 bool db_mesh_pairing_insert(struct node_db *ndb,
                             const struct db_mesh_pairing *row);
 bool db_mesh_pairing_find(struct node_db *ndb, const char *pairing_id,
                           struct db_mesh_pairing *out);
+/* Require a unique live authority for protocols that name a pairing row. */
+bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
+                                     int64_t now, struct db_mesh_pairing *out);
+bool db_mesh_pairing_noise_allows(struct node_db *ndb, const uint8_t key[32],
+                                  int64_t now, uint64_t capability);
+/* Return the next live endpoint in pairing-id order. */
+bool db_mesh_pairing_next_endpoint(struct node_db *ndb, const char *after,
+                                    int64_t now, struct db_mesh_pairing *out);
 /* Moves only expires_at, and only later, on an unrevoked row. False when the
  * row is missing, revoked, or expires_at does not exceed the stored value. */
 bool db_mesh_pairing_extend(struct node_db *ndb, const char *pairing_id,
                             int64_t expires_at);
+/* Compare-and-save a live row after reauthentication. An empty endpoint
+ * preserves the stored route. Expiry can only move later. */
+bool db_mesh_pairing_renew(struct node_db *ndb, const struct db_mesh_pairing *before,
+                           int64_t expires_at, const char *endpoint,
+                           struct db_mesh_pairing *out);
 int db_mesh_pairing_list(struct node_db *ndb, struct db_mesh_pairing *out,
                          size_t max);
 /* Same order as db_mesh_pairing_list, starting skip rows in. skip 0 is that

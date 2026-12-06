@@ -5,6 +5,7 @@
  * them. Every refusal is the tunnel's own named token. */
 
 #include "config/mesh_tunnel.h"
+#include "boot_mesh_invite_private.h"
 #include "boot_rpc_json_helpers.h"
 
 #include "json/json.h"
@@ -167,6 +168,11 @@ static bool rpc_tunnel_list(const struct json_value *params, bool help,
     json_push_kv(result, "allow", &rules);
     json_free(&rules);
     json_push_kv_int(result, "allow_total", (int64_t)allow_total);
+    struct boot_mesh_redial_status redial = boot_mesh_redial_snapshot();
+    json_push_kv_bool(result, "redial_running", redial.running);
+    json_push_kv_int(result, "redial_attempts", redial.attempts);
+    json_push_kv_int(result, "redial_connected", redial.connected);
+    json_push_kv_int(result, "redial_failures", redial.failures);
     return true;
 }
 

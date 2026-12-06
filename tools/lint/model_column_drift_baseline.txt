@@ -36,7 +36,6 @@ contexts/market/models/src/market_payment_claim.c
 contexts/market/models/src/market_seller_key.c
 engine/models/src/mempool_entry.c
 engine/models/src/mesh_capability_grant.c
-engine/models/src/mesh_machine_observation.c
 engine/models/src/mesh_pairing.c
 engine/models/src/onion_announcement.c
 engine/models/src/onion_directory.c

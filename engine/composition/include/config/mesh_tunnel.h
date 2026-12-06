@@ -106,6 +106,7 @@ enum mesh_tunnel_refusal {
     MESH_TUNNEL_ENDED_TARGET_DENIED = 10,
     /* The current pairing key differs from the bound Noise peer. */
     MESH_TUNNEL_REFUSED_PEER_IDENTITY_MISMATCH = 11,
+    MESH_TUNNEL_REFUSED_CAPABILITY_NOT_GRANTED = 12,
 };
 
 /* "tunnel_target_not_allowed", "tunnel_peer_unpaired",
