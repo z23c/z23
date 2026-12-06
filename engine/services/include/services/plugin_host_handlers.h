@@ -1,8 +1,12 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: node-backed READ-ONLY handlers for the plugin host-call protocol
- * (plugin/plugin_hostcall.h). Fills the handler vtable for chain.tip,
- * chain.header_by_height and log.write. state.get, state.put and event.append
- * stay NULL and answer UNAVAILABLE; wallet.request stays PLANNED.
+ * (plugin/plugin_hostcall.h), plus the confined per-plugin state and event
+ * handlers of plugin_host_store.c. plugin_host_node_handlers fills
+ * chain.tip, chain.header_by_height and log.write; state.get, state.put and
+ * event.append stay NULL there and answer UNAVAILABLE. The store table
+ * (plugin_host_store_handlers) fills those three and optionally forwards the
+ * node methods, so one table can serve a whole run; wallet.request stays
+ * PLANNED everywhere.
  *
  * Reads reuse existing paths only: the served authority pair or canonical RPC,
  * plus the block model's hash-and-height header read. Nothing here writes
@@ -24,11 +28,53 @@
  * connection; canonical heights come from the lock-free active chain index and
  * must agree with the authority tip, so a stored fork block is never served.
  * log.write drops C0/DEL/C1 controls and malformed UTF-8; it keeps valid
- * UTF-8 text. */
+ * UTF-8 text.
+ *
+ * The confined store (plugin_host_store, below) follows the same owner-thread
+ * rule: plugin_host_store_open binds the calling thread, and every store
+ * handler refuses on any other.
+ *
+ * Confined per-plugin state and events (plugin_host_store.c):
+ *   state.get     klen u8, key            -> value bytes; an EMPTY OK reply
+ *                                           means no value is stored
+ *   state.put     klen u8, key, value     -> empty; an empty value is refused
+ *   event.append  tlen u8, topic, event   -> empty; an empty topic or event is
+ *                                           refused
+ *
+ * Isolation: the store is rooted at ROOT/NAME (the signed plugin store's own
+ * per-plugin directory), and every file it touches lives under the reserved
+ * NAME/state directory the plugin store's uninstall never removes. All file
+ * access is through retained, owner-verified directory handles
+ * (platform/directory_transaction.h): no path is re-resolved after the open,
+ * so a key is never a filename. A key's file name is the lowercase hex
+ * SHA3-256 of a domain-separated digest of the key bytes, so no key can
+ * traverse out of the state directory and no two plugins share a directory.
+ *
+ * Durability: values are written to an exclusive staging file, fsynced and
+ * atomically renamed over the destination, then the directory is flushed.
+ * Events are appended to NAME/state/events.log as a hash chain: each record
+ * carries a domain-separated SHA3-512 digest ("z23.plugin.event.v1", the
+ * plugin name, sequence, topic, event bytes and the previous record's
+ * digest), which attributes the record to the plugin identity and makes the
+ * log tamper-evident without new classical crypto (tools/lint/hash_pq_only).
+ * Each append fsyncs the log. At open the log is walked: the longest
+ * digest-valid prefix is kept, a torn trailing record (a crashed append) is
+ * truncated, and a complete record that fails verification marks the log
+ * corrupt and event.append refuses from then on while state keeps working.
+ *
+ * Quotas (defaults in the constants below; the struct fields may only be
+ * lowered by the embedding host, never raised above the defaults): bounded
+ * key count, bounded value size, bounded total state bytes, bounded event
+ * count, bounded event size and bounded total event bytes. A put or append
+ * past a quota is refused. The counters are re-read from the directory at
+ * open, so they survive restarts; one supervisor per plugin is enforced by
+ * the store's run registration, and a concurrent one-shot writer can at most
+ * overshoot a quota by one value. */
 #ifndef ZCL_SERVICES_PLUGIN_HOST_HANDLERS_H
 #define ZCL_SERVICES_PLUGIN_HOST_HANDLERS_H
 
 #include "base/result.h"
+#include "platform/directory_transaction.h"
 #include "plugin/plugin_hostcall.h"
 
 #include <stdbool.h>
@@ -119,5 +165,65 @@ struct zcl_result plugin_host_node_init_external(
  * other method NULL. Refuses a null argument without writing. */
 struct zcl_result plugin_host_node_handlers(struct plugin_hostcall_handlers *out,
                                struct plugin_host_node *node);
+
+/* ---- Confined per-plugin state and events (plugin_host_store.c) ---- */
+
+/* Quota defaults. The struct fields start at these values and may only be
+ * lowered; the handler treats anything above a default as the default. */
+#define PLUGIN_HOST_STATE_ENTRIES_MAX 1024u
+#define PLUGIN_HOST_STATE_VALUE_MAX 65536u
+#define PLUGIN_HOST_STATE_TOTAL_MAX 1048576u
+#define PLUGIN_HOST_EVENTS_MAX 4096u
+#define PLUGIN_HOST_EVENT_BYTES_MAX 65536u
+#define PLUGIN_HOST_EVENTS_TOTAL_MAX 4194304u
+/* Fixed leaves inside NAME/state: values are 64 lowercase hex characters, the
+ * log name is not valid hex of that length, so the two never collide. */
+#define PLUGIN_HOST_EVENTS_LEAF "events.log"
+
+struct plugin_host_store {
+    struct platform_directory_transaction plugdir; /* ROOT/NAME, retained */
+    struct platform_directory_transaction state;   /* NAME/state, lazy */
+    struct platform_directory_child log;           /* events.log, lazy */
+    const struct plugin_hostcall_handlers *base;   /* optional node table */
+    char plugin[PLUGIN_HOST_NAME_MAX + 1];
+    pthread_t owner;
+    uint64_t next_seq;      /* one past the last verified event */
+    uint8_t last_digest[64]; /* digest of the last verified event, zeros when none */
+    size_t state_entries;   /* hex-named value files seen or written */
+    size_t state_bytes;     /* their total bytes */
+    size_t event_count;     /* verified records in the log */
+    size_t event_bytes;     /* verified log bytes, the append offset */
+    bool log_bad;           /* a complete record failed verification */
+    unsigned long stage;    /* staging-file counter */
+    size_t max_state_entries, max_state_value, max_state_total;
+    size_t max_events, max_event_bytes, max_events_total;
+};
+
+/* Zero the store and release its retained handles; safe on any store the
+ * inits below have touched, and on one whose open refused. */
+void plugin_host_store_init(struct plugin_host_store *st);
+
+/* Bind the store to ROOT/NAME on the CALLING thread, which becomes the only
+ * thread allowed to run its handlers. ROOT must be absolute and NAME must
+ * match the plugin store grammar (lowercase letters, digits and hyphens, at
+ * most PLUGIN_NAME_MAX bytes). The plugin directory must already exist as a
+ * real owner-private directory; nothing is created here. Quotas start at the
+ * defaults above. The state directory is created lazily by the first
+ * successful state.put or event.append. */
+struct zcl_result plugin_host_store_open(struct plugin_host_store *st,
+                                         const char *root, const char *name);
+void plugin_host_store_close(struct plugin_host_store *st);
+
+/* Forward the node table's methods through the store table (see below). The
+ * table is borrowed and must outlive the store. */
+struct zcl_result plugin_host_store_attach(struct plugin_host_store *st,
+                              const struct plugin_hostcall_handlers *base);
+
+/* Fill out with state.get, state.put and event.append (context = st) and,
+ * when a base table was attached, forwarders for its chain.tip,
+ * chain.header_by_height and log.write. Every other method stays NULL.
+ * Refuses a null argument or an unopened store without writing. */
+struct zcl_result plugin_host_store_handlers(struct plugin_hostcall_handlers *out,
+                              struct plugin_host_store *st);
 
 #endif

@@ -125,6 +125,8 @@ static bool prh_restarted(struct plugin_run *run, unsigned timeout_ms)
 struct prh_ctx {
     struct prh_chain chain;
     struct prt_env env;
+    struct plugin_host_store store;
+    struct plugin_hostcall_handlers merged;
 };
 
 /* Status values in the fixture's log line: OK 0, DENIED 9, PLANNED 10, UNAVAILABLE 11. */
@@ -356,6 +358,57 @@ static int prh_case_rate(struct prh_ctx *c)
     return failures;
 }
 
+/* The store table of API 4 wraps the node table, so a real confined run
+ * serves chain.tip through the same handlers that own the plugin's state.
+ * The child is installed first so the store's plugin directory exists. */
+static struct plugin_run *prh_start_merged(struct prh_ctx *c, const char *name,
+                                           const char *mode, const char *caps)
+{
+    size_t len = 0;
+    char gen[PRT_HEX];
+    unsigned char *img = prt_image_of(PRH_FIXTURE, PRH_MARKER, mode, "h9", &len);
+    bool ok = img && prt_publish_bytes(&c->env, name, img, len, caps, gen) &&
+              plugin_store_switch(c->env.root, name, gen) == PLUGIN_OK;
+    free(img);
+    struct plugin_run *run = NULL;
+    if (ok && plugin_host_store_open(&c->store, c->env.root, name).ok) {
+        (void)plugin_host_store_attach(&c->store, &c->chain.handlers);
+        ok = plugin_host_store_handlers(&c->merged, &c->store).ok;
+    }
+    if (!ok) {
+        plugin_host_store_close(&c->store);
+        return NULL;
+    }
+    struct plugin_run_options o = {
+        .root = c->env.root, .name = name,
+        .ping_interval_ms = 40, .ping_deadline_ms = 2000, .ping_miss_limit = 2,
+        .backoff_initial_ms = 20, .backoff_max_ms = 2000, .stable_ms = 60000,
+        .hostcall = &c->merged, .hostcall_per_second = 0,
+    };
+    if (plugin_run_open(&o, &run, NULL) != PLUGIN_RUN_OK)
+        return NULL;
+    return run;
+}
+
+static int prh_case_merged_store(struct prh_ctx *c)
+{
+    int failures = 0;
+    char line[160];
+    TEST_CASE("a resident plugin reads the chain tip through the store's merged table") {
+        struct plugin_run *run = prh_start_merged(c, "merged", "tip",
+                                                  "\"chain.read\",\"state\",\"events.append\"");
+        ASSERT(run != NULL);
+        ASSERT(prh_outcome(run, line, sizeof(line), 8000));
+        ASSERT_STR_EQ(line, "hostcall tip=0 height=7 wallet=10");
+        plugin_run_close(run);
+        /* The confined store stays open on this thread; its state and event
+         * handlers are the same table the run served. */
+        ASSERT(c->store.plugin[0] != '\0');
+        plugin_host_store_close(&c->store);
+    } TEST_END
+    return failures;
+}
+
 int test_plugin_run_hostcall(void)
 {
     int failures = 0;
@@ -379,6 +432,7 @@ int test_plugin_run_hostcall(void)
     failures += prh_case_rate(&c);
     failures += prh_case_silent_reader(&c);
     failures += prh_case_slow_reader(&c);
+    failures += prh_case_merged_store(&c);
     prh_chain_close(&c.chain);
     prt_env_close(&c.env);
     return failures;

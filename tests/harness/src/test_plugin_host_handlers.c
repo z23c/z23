@@ -9,6 +9,7 @@
 #include "test/test_core.h"
 #include "test/plugin_rv64_fixture.h"
 
+#include "base/hex.h"
 #include "base/serialize_le.h"
 #include "core/serialize.h"
 #include "core/uint256.h"
@@ -22,14 +23,18 @@
 #include "command/native_plugin_host.h"
 #include "controllers/rpc_client.h"
 #include "primitives/block.h"
+#include "sha3/sha3.h"
 #include "validation/chainstate.h"
 #include "services/plugin_host_handlers.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <pthread.h>
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #define PHH_CHAIN_LEN 5 /* one block beyond the served tip */
@@ -748,7 +753,8 @@ static char *phh_rpc_hook(const char *method, const char *params)
 }
 
 static bool phh_rv_live_open(struct phh_fixture *f, struct plg_live_host *live,
-                             char *saved, size_t saved_cap, int *saved_port)
+                             const char *plugin_root, char *saved, size_t saved_cap,
+                             int *saved_port)
 {
     snprintf(saved, saved_cap, "%s", zcl_native_command_datadir());
     *saved_port = zcl_native_command_rpc_port();
@@ -756,7 +762,7 @@ static bool phh_rv_live_open(struct phh_fixture *f, struct plg_live_host *live,
     phh_rpc_state.fixture = f;
     zcl_native_bridge_bind_rpc(f->dir, 0);
     node_rpc_client_set_test_hook(phh_rpc_hook);
-    return plg_live_host_open(live, f->dir, "rv64");
+    return plg_live_host_open(live, f->dir, plugin_root, "rv64");
 }
 
 static void phh_rv_live_close(struct plg_live_host *live, const char *saved,
@@ -808,7 +814,7 @@ static int phh_case_rvuser_live(void)
     int saved_port = 0;
     TEST_CASE("interface 3 queries the live node only with chain.read") {
         ASSERT(phh_open(&f));
-        ASSERT(phh_rv_live_open(&f, &live, saved, sizeof saved, &saved_port));
+        ASSERT(phh_rv_live_open(&f, &live, NULL, saved, sizeof saved, &saved_port));
         unsigned capabilities = 0;
         ASSERT(plugin_capability_add("chain.read", strlen("chain.read"), &capabilities));
         ASSERT(plugin_capability_add("wallet.request", strlen("wallet.request"), &capabilities));
@@ -840,7 +846,7 @@ static int phh_case_rvuser_denied(void)
     int saved_port = 0;
     TEST_CASE("interface 3 denies withheld capabilities before any node read") {
         ASSERT(phh_open(&f));
-        ASSERT(phh_rv_live_open(&f, &live, saved, sizeof saved, &saved_port));
+        ASSERT(phh_rv_live_open(&f, &live, NULL, saved, sizeof saved, &saved_port));
         ASSERT(phh_rv_run(&live, 0, 0, &result));
         ASSERT_STR_EQ(result.out,
                       "tip=9\nheight=0\nheader=9\nheader_bytes=0\nwallet=10\nbadptr=14\n");
@@ -850,6 +856,574 @@ static int phh_case_rvuser_denied(void)
         plugin_rvuser_result_free(&result);
         phh_rv_live_close(&live, saved, saved_port);
         phh_close(&f);
+    } TEST_END
+    return failures;
+}
+
+/* ---- Confined per-plugin state and event store (plugin_host_store.c) ---- */
+
+/* A temp plugin store root whose plugin subdirectories the tests create. */
+static bool phs_env_open(char *root, size_t cap)
+{
+    return test_mkdtemp(root, cap, "phs");
+}
+
+static bool phs_plugin_dir(const char *root, const char *name, int mode)
+{
+    char dir[320];
+    snprintf(dir, sizeof dir, "%s/%s", root, name);
+    return mkdir(dir, mode) == 0;
+}
+
+static void phs_rm_tree(const char *path)
+{
+    (void)test_rm_rf_recursive(path);
+}
+
+/* Encode and dispatch one request through a caller-chosen handler table. */
+static enum plugin_hostcall_status phs_call(
+    const struct plugin_hostcall_handlers *h, uint16_t method,
+    const uint8_t *payload, size_t n, uint32_t granted, uint8_t *reply,
+    size_t cap, struct plugin_hostcall_frame *rep)
+{
+    uint8_t wire[PLUGIN_HOSTCALL_MAX_FRAME];
+    size_t w = 0, used = 0, rl = 0, rc = 0;
+    struct plugin_hostcall_frame req = { PLUGIN_HOSTCALL_KIND_REQUEST, 77u, method, payload, n };
+    struct plugin_hostcall_frame dec;
+    memset(rep, 0, sizeof *rep);
+    if (plugin_hostcall_encode(&req, wire, sizeof wire, &w) != PLUGIN_HOSTCALL_OK ||
+        plugin_hostcall_decode(wire, w, &dec, &used) != PLUGIN_HOSTCALL_OK || used != w)
+        return PLUGIN_HOSTCALL_ERR_ARGUMENT;
+    enum plugin_hostcall_status s = plugin_hostcall_dispatch(&dec, granted, h, reply, cap, &rl);
+    if (rl > 0 && plugin_hostcall_decode(reply, rl, rep, &rc) != PLUGIN_HOSTCALL_OK)
+        return PLUGIN_HOSTCALL_ERR_ARGUMENT;
+    return s;
+}
+
+static bool phs_open(struct plugin_host_store *st, const char *root, const char *name,
+                     struct plugin_hostcall_handlers *h)
+{
+    return plugin_host_store_open(st, root, name).ok &&
+           plugin_host_store_handlers(h, st).ok;
+}
+
+#define PHS_GRANT (PLUGIN_HOSTCALL_CAP_STATE | PLUGIN_HOSTCALL_CAP_EVENTS)
+
+/* One state.put payload: klen, key, value. */
+static size_t phs_put_req(uint8_t *out, const char *key, const char *value)
+{
+    size_t klen = strlen(key), vlen = strlen(value);
+    out[0] = (uint8_t)klen;
+    memcpy(out + 1, key, klen);
+    memcpy(out + 1 + klen, value, vlen);
+    return 1 + klen + vlen;
+}
+
+static int phs_case_put_get(void)
+{
+    int failures = 0;
+    char root[256];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t req[80], reply[PLUGIN_HOSTCALL_MAX_FRAME];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("state.put then state.get answers the value; a missing key answers empty") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        size_t n = phs_put_req(req, "hits", "42");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        n = phs_put_req(req, "hits", "43");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        req[0] = 4;
+        memcpy(req + 1, "hits", 4);
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_GET, req, 5, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.code, PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 2u);
+        ASSERT(memcmp(rep.payload, "43", 2) == 0);
+        memcpy(req + 1, "miss", 4);
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_GET, req, 5, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 0u);
+        plugin_host_store_close(&st);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_gating(void)
+{
+    int failures = 0;
+    char root[256];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t req[80], reply[256];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("state and events are denied without the manifest grants; malformed payloads are refused") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        size_t n = phs_put_req(req, "k", "v");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, 0, reply,
+                           sizeof reply, &rep), PLUGIN_HOSTCALL_DENIED);
+        uint8_t ev[5] = { 1, 't', 'e', 'v', '1' };
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 5,
+                           PLUGIN_HOSTCALL_CAP_STATE, reply, sizeof reply, &rep),
+                  PLUGIN_HOSTCALL_DENIED);
+        char state_dir[320];
+        snprintf(state_dir, sizeof state_dir, "%s/alpha/state", root);
+        ASSERT(access(state_dir, F_OK) != 0); /* no write ran before the grants */
+        static const char manifest[] =
+            "{\"schema\":\"z23.plugin.v1\",\"name\":\"alpha\",\"version\":\"1.0.0\","
+            "\"interface_version\":1,\"sha3_512\":\"%s\","
+            "\"capabilities\":[\"state\",\"events.append\"]}";
+        char hex[PLUGIN_HEX_SHA3_512 + 1], text[512];
+        memset(hex, 'a', PLUGIN_HEX_SHA3_512);
+        hex[PLUGIN_HEX_SHA3_512] = '\0';
+        snprintf(text, sizeof text, manifest, hex);
+        struct plugin_manifest m;
+        ASSERT_EQ(plugin_manifest_parse(text, strlen(text), &m), PLUGIN_OK);
+        ASSERT_EQ(plugin_hostcall_grants_from_manifest(m.capabilities), PHS_GRANT);
+        /* An empty value and a klen that overruns the payload are refused. */
+        uint8_t empty_value[3] = { 2, 'k', 'v' };
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, empty_value, 3, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_HANDLER);
+        uint8_t klen_overruns[3] = { 3, 'k', 'v' };
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, klen_overruns, 3, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_HANDLER);
+        /* A payload below the method's minimum is refused by the table. */
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, empty_value, 2, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_PAYLOAD);
+        plugin_host_store_close(&st);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_persist(void)
+{
+    int failures = 0;
+    char root[256];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t req[80], reply[PLUGIN_HOSTCALL_MAX_FRAME];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("state persists across close and reopen, and overwrites keep one entry") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        size_t n = phs_put_req(req, "keep", "v1");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        n = phs_put_req(req, "other", "v2");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        plugin_host_store_close(&st);
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ASSERT_EQ(st.state_entries, 2u); /* the reopen re-read the counters */
+        req[0] = 4;
+        memcpy(req + 1, "keep", 4);
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_GET, req, 5, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 2u);
+        ASSERT(memcmp(rep.payload, "v1", 2) == 0);
+        n = phs_put_req(req, "keep", "v3");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(st.state_entries, 2u);
+        plugin_host_store_close(&st);
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ASSERT_EQ(st.state_entries, 2u);
+        ASSERT_EQ(st.state_bytes, 4u);
+        plugin_host_store_close(&st);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+/* Every leaf in one plugin's state directory is hex or the event log. */
+static bool phs_leaves_confined(const char *state_dir)
+{
+    DIR *d = opendir(state_dir);
+    if (!d)
+        return false;
+    struct dirent *e;
+    bool ok = true;
+    while (ok && (e = readdir(d)) != NULL) {
+        uint8_t raw[32];
+        size_t n = strlen(e->d_name);
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (n == 64 && zcl_hex_decode_lower(e->d_name, raw, sizeof raw))
+            continue;
+        ok = strcmp(e->d_name, "events.log") == 0;
+    }
+    closedir(d);
+    return ok;
+}
+
+static int phs_case_isolation(void)
+{
+    int failures = 0;
+    char root[256], state_dir[320];
+    struct plugin_host_store a, b;
+    struct plugin_hostcall_handlers ha, hb;
+    uint8_t req[64], reply[PLUGIN_HOSTCALL_MAX_FRAME];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("plugins cannot read or overwrite each other's state; hostile keys stay confined") {
+        ASSERT(phs_env_open(root, sizeof root));
+        ASSERT(phs_plugin_dir(root, "alpha", 0700) && phs_plugin_dir(root, "beta", 0700));
+        ASSERT(phs_open(&a, root, "alpha", &ha) && phs_open(&b, root, "beta", &hb));
+        /* A key that would traverse as a filename stays a hex leaf. */
+        req[0] = 6;
+        memcpy(req + 1, "a/../b", 6);
+        memcpy(req + 7, "A", 1);
+        ASSERT_EQ(phs_call(&ha, PLUGIN_HOSTCALL_M_STATE_PUT, req, 8, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(phs_call(&hb, PLUGIN_HOSTCALL_M_STATE_GET, req, 7, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 0u); /* beta sees nothing of alpha's key */
+        ASSERT_EQ(phs_call(&hb, PLUGIN_HOSTCALL_M_STATE_PUT, req, 8, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(phs_call(&ha, PLUGIN_HOSTCALL_M_STATE_GET, req, 7, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 1u);
+        ASSERT(rep.payload[0] == 'A'); /* alpha's value survived beta's write */
+        snprintf(state_dir, sizeof state_dir, "%s/alpha/state", root);
+        ASSERT(phs_leaves_confined(state_dir));
+        snprintf(state_dir, sizeof state_dir, "%s/beta/state", root);
+        ASSERT(phs_leaves_confined(state_dir));
+        plugin_host_store_close(&a);
+        plugin_host_store_close(&b);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_quota(void)
+{
+    int failures = 0;
+    char root[256];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t req[80], reply[256];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("entry, byte and event quotas refuse the next write and keep reads working") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        st.max_state_entries = 2;
+        size_t n = phs_put_req(req, "one", "1");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        n = phs_put_req(req, "two", "2");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        n = phs_put_req(req, "three", "3");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_HANDLER);
+        n = phs_put_req(req, "one", "99"); /* an overwrite keeps two entries */
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        st.max_state_total = 4;
+        n = phs_put_req(req, "two", "2222");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_HANDLER);
+        req[0] = 3;
+        memcpy(req + 1, "one", 3);
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_GET, req, 4, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 2u);
+        st.max_events = 1;
+        uint8_t ev[5] = { 1, 't', 'e', '1', '!' };
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 5, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ev[4] = '?';
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 5, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_HANDLER);
+        plugin_host_store_close(&st);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+/* The independent event-log oracle: re-derive every record digest and chain
+ * link off the raw file bytes, exactly as the header contract documents. */
+static bool phs_log_oracle(const char *path, const char *plugin, size_t *count)
+{
+    uint8_t buf[4096];
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    size_t size = fread(buf, 1, sizeof buf, f);
+    bool more = fread(buf + size, 1, 1, f) == 1;
+    fclose(f);
+    if (more)
+        return false;
+    uint8_t prev[64] = { 0 };
+    size_t off = 0;
+    *count = 0;
+    while (off < size) {
+        if (size - off < 19 || memcmp(buf + off, "z23e", 4) != 0 || buf[off + 4] != 1)
+            return false;
+        size_t topic = ((uint16_t)buf[off + 13] << 8) | buf[off + 14];
+        size_t event = ((uint32_t)buf[off + 15] << 24) | ((uint32_t)buf[off + 16] << 16) |
+                       ((uint32_t)buf[off + 17] << 8) | buf[off + 18];
+        size_t len = 19 + topic + event + 128;
+        if (topic < 1 || event < 1 || size - off < len)
+            return false;
+        uint8_t digest[64];
+        struct sha3_512_ctx c;
+        sha3_512_init(&c);
+        sha3_512_write(&c, (const unsigned char *)"z23.plugin.event.v1", 20);
+        sha3_512_write(&c, (const unsigned char *)plugin, strlen(plugin) + 1);
+        sha3_512_write(&c, buf + off, len - 64);
+        sha3_512_finalize(&c, digest);
+        if (memcmp(buf + off + len - 64, digest, 64) != 0 ||
+            memcmp(buf + off + len - 128, prev, 64) != 0)
+            return false;
+        memcpy(prev, buf + off + len - 64, 64);
+        (*count)++;
+        off += len;
+    }
+    return true;
+}
+
+static int phs_case_events(void)
+{
+    int failures = 0;
+    char root[256], log[320];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t ev[64], reply[256];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("event.append persists a verified hash chain attributed to the plugin") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        for (unsigned i = 0; i < 3; i++) {
+            ev[0] = 5;
+            memcpy(ev + 1, "topic", 5);
+            ev[6] = (uint8_t)('a' + i);
+            ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 7, PHS_GRANT,
+                               reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        }
+        ASSERT_EQ(st.event_count, 3u);
+        ASSERT_EQ(st.next_seq, 4u);
+        ASSERT(st.log_bad == false);
+        plugin_host_store_close(&st);
+        snprintf(log, sizeof log, "%s/alpha/state/events.log", root);
+        size_t count = 0;
+        ASSERT(phs_log_oracle(log, "alpha", &count));
+        ASSERT_EQ(count, 3u);
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ASSERT_EQ(st.event_count, 3u);
+        ASSERT_EQ(st.next_seq, 4u);
+        ev[0] = 2;
+        memcpy(ev + 1, "t2", 2);
+        ev[3] = 'z';
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 4, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(st.next_seq, 5u);
+        plugin_host_store_close(&st);
+        ASSERT(phs_log_oracle(log, "alpha", &count));
+        ASSERT_EQ(count, 4u);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_torn_and_corrupt(void)
+{
+    int failures = 0;
+    char root[256], log[320];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t ev[64], reply[256];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("a torn log tail is truncated on reopen; a corrupted record refuses appends") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ev[0] = 1;
+        ev[1] = 't';
+        ev[2] = 'e';
+        for (unsigned i = 0; i < 2; i++) {
+            ev[3] = (uint8_t)('0' + i);
+            ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 4, PHS_GRANT,
+                               reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        }
+        size_t whole = st.event_bytes;
+        plugin_host_store_close(&st);
+        snprintf(log, sizeof log, "%s/alpha/state/events.log", root);
+        ASSERT(truncate(log, (off_t)(whole + 9)) == 0); /* a crashed append */
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ASSERT_EQ(st.event_count, 2u);
+        ASSERT_EQ(st.event_bytes, whole);
+        ev[3] = '2';
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 4, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        plugin_host_store_close(&st);
+        /* Corrupt one byte inside the first record's event bytes. */
+        FILE *f = fopen(log, "r+b");
+        ASSERT(f != NULL);
+        ASSERT(fseek(f, 24, SEEK_SET) == 0);
+        ASSERT(fputc('X', f) != EOF);
+        fclose(f);
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ASSERT(st.log_bad);
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_EVENT_APPEND, ev, 4, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_HANDLER);
+        size_t n = phs_put_req(ev, "k", "v");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, ev, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        plugin_host_store_close(&st);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+struct phs_thread_job {
+    struct plugin_hostcall_handlers *h;
+    enum plugin_hostcall_status status;
+};
+
+static void *phs_thread_main(void *arg)
+{
+    struct phs_thread_job *j = arg;
+    uint8_t req[2] = { 1, 'k' };
+    uint8_t reply[64];
+    struct plugin_hostcall_frame rep;
+    j->status = phs_call(j->h, PLUGIN_HOSTCALL_M_STATE_GET, req, 2, PHS_GRANT,
+                         reply, sizeof reply, &rep);
+    return NULL;
+}
+
+static int phs_case_thread(void)
+{
+    int failures = 0;
+    char root[256];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    TEST_CASE("store handlers refuse a call from any thread but the opener") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        struct phs_thread_job job = { &h, PLUGIN_HOSTCALL_OK };
+        pthread_t t;
+        ASSERT(pthread_create(&t, NULL, phs_thread_main, &job) == 0);
+        ASSERT(pthread_join(t, NULL) == 0);
+        ASSERT_EQ(job.status, PLUGIN_HOSTCALL_ERR_HANDLER);
+        plugin_host_store_close(&st);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_merged(void)
+{
+    int failures = 0;
+    char root[256];
+    struct phh_fixture f;
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    uint8_t req[80], reply[PLUGIN_HOSTCALL_MAX_FRAME];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("one store table forwards chain reads and serves state together") {
+        ASSERT(phh_open(&f));
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(phs_open(&st, root, "alpha", &h));
+        ASSERT(plugin_host_store_attach(&st, &f.handlers).ok);
+        ASSERT(plugin_host_store_handlers(&h, &st).ok);
+        uint32_t grants = PLUGIN_HOSTCALL_CAP_CHAIN_READ | PHS_GRANT;
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_CHAIN_TIP, NULL, 0, grants,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, (size_t)PLUGIN_HOST_TIP_REPLY_BYTES);
+        ASSERT_EQ(rep.code, PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload[3], (uint8_t)PHH_TIP);
+        size_t n = phs_put_req(req, "k", "v");
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        /* Without the attach, the node methods answer unavailable. */
+        ASSERT(plugin_host_store_attach(&st, NULL).ok);
+        ASSERT(plugin_host_store_handlers(&h, &st).ok);
+        ASSERT_EQ(phs_call(&h, PLUGIN_HOSTCALL_M_CHAIN_TIP, NULL, 0, grants,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_ERR_UNAVAILABLE);
+        plugin_host_store_close(&st);
+        phh_close(&f);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_open_refusals(void)
+{
+    int failures = 0;
+    char root[256];
+    struct plugin_host_store st;
+    struct plugin_hostcall_handlers h;
+    TEST_CASE("the store refuses bad names, missing plugins and open directories") {
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "alpha", 0700));
+        ASSERT(!plugin_host_store_open(&st, root, "Alpha").ok);
+        ASSERT(!plugin_host_store_open(&st, root, "a/b").ok);
+        ASSERT(!plugin_host_store_open(&st, root, "").ok);
+        ASSERT(!plugin_host_store_open(&st, root, NULL).ok);
+        ASSERT(!plugin_host_store_open(&st, root, "missing").ok);
+        ASSERT(!plugin_host_store_open(&st, NULL, "alpha").ok);
+        ASSERT(!plugin_host_store_handlers(&h, &st).ok);
+        ASSERT(phs_plugin_dir(root, "wide", 0700));
+        char wide[320];
+        snprintf(wide, sizeof wide, "%s/wide", root);
+        ASSERT(chmod(wide, 0755) == 0); /* group-readable, never owner-private */
+        ASSERT(!plugin_host_store_open(&st, root, "wide").ok);
+        phs_rm_tree(root);
+    } TEST_END
+    return failures;
+}
+
+static int phs_case_live_host(void)
+{
+    int failures = 0;
+    struct phh_fixture f;
+    struct plg_live_host live, offline;
+    char root[256], saved[512];
+    int saved_port = 0;
+    uint8_t req[80], reply[PLUGIN_HOSTCALL_MAX_FRAME];
+    struct plugin_hostcall_frame rep;
+    TEST_CASE("the command attach path serves chain reads and state from one table, node or not") {
+        ASSERT(phh_open(&f));
+        ASSERT(phs_env_open(root, sizeof root) && phs_plugin_dir(root, "rv64", 0700));
+        ASSERT(phh_rv_live_open(&f, &live, root, saved, sizeof saved, &saved_port));
+        const struct plugin_hostcall_handlers *h = plg_live_host_handlers(&live);
+        ASSERT(h != NULL);
+        uint32_t grants = PLUGIN_HOSTCALL_CAP_CHAIN_READ | PHS_GRANT;
+        ASSERT_EQ(phs_call(h, PLUGIN_HOSTCALL_M_CHAIN_TIP, NULL, 0, grants,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, (size_t)PLUGIN_HOST_TIP_REPLY_BYTES);
+        ASSERT_EQ(rep.payload[3], (uint8_t)PHH_TIP);
+        size_t n = phs_put_req(req, "key", "val");
+        ASSERT_EQ(phs_call(h, PLUGIN_HOSTCALL_M_STATE_PUT, req, n, PHS_GRANT,
+                           reply, sizeof reply, &rep), PLUGIN_HOSTCALL_OK);
+        phh_rv_live_close(&live, saved, saved_port);
+        /* No node datadir: the store alone still serves state, never chain. */
+        ASSERT(plg_live_host_open(&offline, "/nonexistent-node-datadir", root, "rv64"));
+        ASSERT(plg_live_host_handlers(&offline) != NULL);
+        req[0] = 3;
+        memcpy(req + 1, "key", 3);
+        ASSERT_EQ(phs_call(plg_live_host_handlers(&offline), PLUGIN_HOSTCALL_M_STATE_GET,
+                           req, 4, PHS_GRANT, reply, sizeof reply, &rep),
+                  PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 3u);
+        ASSERT(memcmp(rep.payload, "val", 3) == 0);
+        ASSERT_EQ(phs_call(plg_live_host_handlers(&offline), PLUGIN_HOSTCALL_M_CHAIN_TIP,
+                           NULL, 0, grants, reply, sizeof reply, &rep),
+                  PLUGIN_HOSTCALL_ERR_UNAVAILABLE);
+        plg_live_host_close(&offline);
+        /* An empty datadir (no --datadir at all) is the same store-only host. */
+        ASSERT(plg_live_host_open(&offline, "", root, "rv64"));
+        ASSERT_EQ(phs_call(plg_live_host_handlers(&offline), PLUGIN_HOSTCALL_M_STATE_GET,
+                           req, 4, PHS_GRANT, reply, sizeof reply, &rep),
+                  PLUGIN_HOSTCALL_OK);
+        ASSERT_EQ(rep.payload_len, 3u);
+        plg_live_host_close(&offline);
+        phh_close(&f);
+        phs_rm_tree(root);
     } TEST_END
     return failures;
 }
@@ -864,7 +1438,7 @@ static int phh_case_rvuser_budget(void)
     int saved_port = 0;
     TEST_CASE("interface 3 exhausts its work budget before a hostcall") {
         ASSERT(phh_open(&f));
-        ASSERT(phh_rv_live_open(&f, &live, saved, sizeof saved, &saved_port));
+        ASSERT(phh_rv_live_open(&f, &live, NULL, saved, sizeof saved, &saved_port));
         unsigned capabilities = 0;
         ASSERT(plugin_capability_add("chain.read", strlen("chain.read"), &capabilities));
         ASSERT(phh_rv_run(&live, capabilities, 1, &result));
@@ -903,5 +1477,16 @@ int test_plugin_host_handlers(void)
     failures += phh_case_rvuser_live();
     failures += phh_case_rvuser_denied();
     failures += phh_case_rvuser_budget();
+    failures += phs_case_put_get();
+    failures += phs_case_gating();
+    failures += phs_case_persist();
+    failures += phs_case_isolation();
+    failures += phs_case_quota();
+    failures += phs_case_events();
+    failures += phs_case_torn_and_corrupt();
+    failures += phs_case_thread();
+    failures += phs_case_merged();
+    failures += phs_case_open_refusals();
+    failures += phs_case_live_host();
     return failures;
 }

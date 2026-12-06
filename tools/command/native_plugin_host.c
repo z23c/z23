@@ -4,6 +4,7 @@
 #include "native_plugin_host.h"
 
 #include "base/hex.h"
+#include "base/log_macros.h"
 #include "command/native_command.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
@@ -95,32 +96,57 @@ static struct zcl_result plg_live_init_rpc(struct plugin_host_node *node,
                                           phr_canonical, NULL);
 }
 
+/* The node side: the read-only connection plus the canonical RPC authority.
+ * False leaves the host without chain methods. */
+static bool plg_live_node_open(struct plg_live_host *host, const char *datadir,
+                               const char *plugin_name)
+{
+    zcl_native_bridge_ensure_rpc();
+    if (zcl_native_node_db_open_readonly(datadir, &host->db, &host->ndb, NULL, 0) !=
+        ZCL_NODE_DB_RO_OK)
+        return false;
+    if (!plg_live_init_rpc(&host->node, &host->ndb, plugin_name).ok ||
+        !plugin_host_node_handlers(&host->node_handlers, &host->node).ok) {
+        zcl_native_node_db_close_readonly(&host->db, &host->ndb);
+        return false;
+    }
+    return true;
+}
+
 bool plg_live_host_open(struct plg_live_host *host, const char *datadir,
-                        const char *plugin_name)
+                        const char *plugin_root, const char *plugin_name)
 {
     if (!host)
         return false;
     memset(host, 0, sizeof *host);
-    if (!datadir || !datadir[0] || !plugin_name)
+    plugin_host_store_init(&host->store);
+    if (!plugin_name)
         return false;
-    zcl_native_bridge_ensure_rpc();
-    enum zcl_node_db_ro_status st = zcl_native_node_db_open_readonly(
-        datadir, &host->db, &host->ndb, NULL, 0);
-    if (st != ZCL_NODE_DB_RO_OK)
-        return false;
-    if (!plg_live_init_rpc(&host->node, &host->ndb, plugin_name).ok ||
-        !plugin_host_node_handlers(&host->handlers, &host->node).ok) {
-        plg_live_host_close(host);
-        return false;
-    }
-    host->ready = true;
-    return true;
+    /* No datadir configured: no node, so no chain methods; the confined
+     * state store does not need one. */
+    bool node_ok = datadir != nullptr && datadir[0] != '\0' &&
+                   plg_live_node_open(host, datadir, plugin_name);
+    bool store_ok = plugin_root != nullptr && plugin_root[0] != '\0' &&
+                    plugin_host_store_open(&host->store, plugin_root,
+                                           plugin_name).ok;
+    if (!store_ok && plugin_root != nullptr && plugin_root[0] != '\0')
+        LOG_WARN("plugin", "plugin state store unavailable: host calls for state "
+                           "and events will answer unavailable");
+    if (node_ok && store_ok)
+        (void)plugin_host_store_attach(&host->store, &host->node_handlers);
+    if (store_ok)
+        (void)plugin_host_store_handlers(&host->handlers, &host->store);
+    else if (node_ok)
+        host->handlers = host->node_handlers;
+    host->ready = node_ok || store_ok;
+    return host->ready;
 }
 
 void plg_live_host_close(struct plg_live_host *host)
 {
     if (!host)
         return;
+    plugin_host_store_close(&host->store);
     zcl_native_node_db_close_readonly(&host->db, &host->ndb);
     memset(host, 0, sizeof *host);
 }

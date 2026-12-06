@@ -753,7 +753,7 @@ void zcl_native_handle_plugin_run(const struct zcl_command_request *request,
         return;
     }
     struct plg_live_host live;
-    bool live_open = plg_live_host_open(&live, zcl_native_command_datadir(), name);
+    bool live_open = plg_live_host_open(&live, zcl_native_command_datadir(), root, name);
     options.hostcall = live_open ? &live.handlers : NULL;
     enum plugin_run_status st = plugin_run_open(&options, &run, &store);
     if (st != PLUGIN_RUN_OK) {
@@ -986,10 +986,11 @@ static bool plg_rvuser_metadata(struct zcl_command_reply *reply,
 }
 
 static void plg_call_rvuser(struct zcl_command_reply *reply, const struct plg_call_in *in,
-                            const struct plugin_manifest *m, const char *exe)
+                            const struct plugin_manifest *m, const char *exe,
+                            const char *root)
 {
     struct plg_live_host live;
-    (void)plg_live_host_open(&live, zcl_native_command_datadir(), m->name);
+    (void)plg_live_host_open(&live, zcl_native_command_datadir(), root, m->name);
     struct plugin_rvuser_options options = {
         .name = m->name, .args = in->args, .arg_count = in->n_args,
         .stdin_data = (const uint8_t *)in->stdin_data,
@@ -1037,7 +1038,7 @@ static void plg_call_current(const char *root, const struct plg_call_in *in,
         return;
     }
     if (m.interface_version == 3)
-        plg_call_rvuser(reply, in, &m, exe);
+        plg_call_rvuser(reply, in, &m, exe, root);
     else
         plg_call_native(reply, in, &m, exe);
 }
