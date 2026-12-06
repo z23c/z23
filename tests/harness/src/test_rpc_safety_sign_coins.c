@@ -705,6 +705,48 @@ static int scs_sign_hex_limit(struct scs_fx *fx)
     return ok ? 0 : 1;
 }
 
+/* createrawtransaction must refuse a vout or sequence that would wrap to a
+ * different prevout index, and an input entry it cannot read, rather than
+ * building a transaction that spends something else. */
+static bool scs_create_input_rejected(struct rpc_table *table,
+                                      const char *input_json, const char *error)
+{
+    char text[512];
+    snprintf(text, sizeof(text), "[[%s],{}]", input_json);
+    struct json_value params = {0}, result = {0};
+    bool parsed = json_read(&params, text, strlen(text));
+    bool accepted = parsed && rpc_table_execute(table, "createrawtransaction", &params, &result);
+    const char *message = json_get_str(&result);
+    bool ok = parsed && !accepted && message && strcmp(message, error) == 0;
+    json_free(&params); json_free(&result);
+    return ok;
+}
+
+static int scs_create_input_bounds(struct rpc_table *table)
+{
+    static const char id[] = "\"txid\":\"0000000000000000000000000000000000000000000000000000000000000002\"";
+    static const char *vouts[] = {
+        "-1", "4294967296", "1.5", "\"0\"", "true", "null"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(vouts) / sizeof(vouts[0]); i++) {
+        char in[256];
+        snprintf(in, sizeof(in), "{%s,\"vout\":%s}", id, vouts[i]);
+        failures += !scs_create_input_rejected(table, in, "Invalid vout in inputs");
+    }
+    char in[256];
+    snprintf(in, sizeof(in), "{%s,\"vout\":0,\"sequence\":-1}", id);
+    failures += !scs_create_input_rejected(table, in, "Invalid sequence in inputs");
+    snprintf(in, sizeof(in), "{%s,\"vout\":0,\"sequence\":4294967296}", id);
+    failures += !scs_create_input_rejected(table, in, "Invalid sequence in inputs");
+    snprintf(in, sizeof(in), "{%s}", id);
+    failures += !scs_create_input_rejected(table, in,
+                                           "Invalid input entry (need txid and vout)");
+    failures += !scs_create_input_rejected(table, "5",
+                                           "Invalid input entry (need txid and vout)");
+    return failures;
+}
+
 static int scs_security_regressions(void)
 {
     struct scs_spec sp = {0};
@@ -714,6 +756,7 @@ static int scs_security_regressions(void)
     if (opened) {
         failures += scs_create_security(&fx->tbl);
         failures += scs_create_money_bounds(&fx->tbl);
+        failures += scs_create_input_bounds(&fx->tbl);
         failures += scs_bad_prevouts(fx);
         failures += scs_sign_failures(fx);
         failures += scs_send_without_backend(fx);

@@ -695,11 +695,23 @@ static bool rpc_createrawtransaction_find_input_refs(
     return *txid_v && *vout_v;
 }
 
-static void rpc_createrawtransaction_set_input_sequence(
+/* A JSON integer in [0, UINT32_MAX]; anything else would silently wrap to
+ * a different prevout index or sequence. */
+static bool rpc_createrawtransaction_u32(const struct json_value *v,
+                                         uint32_t *out)
+{
+    if (!v || v->type != JSON_INT) return false;
+    int64_t n = json_get_int(v);
+    if (n < 0 || n > (int64_t)UINT32_MAX) return false;
+    *out = (uint32_t)n;
+    return true;
+}
+
+static bool rpc_createrawtransaction_set_input_sequence(
     const struct json_value *inp, struct tx_in *vin)
 {
     const struct json_value *seq_v = json_get(inp, "sequence");
-    if (seq_v) vin->sequence = (uint32_t)json_get_int(seq_v);
+    return !seq_v || rpc_createrawtransaction_u32(seq_v, &vin->sequence);
 }
 
 static bool rpc_createrawtransaction_parse_amount(
@@ -763,8 +775,10 @@ static bool rawtx_create_inputs(struct transaction *tx,
         const struct json_value *inp = json_at(inputs, i);
         const struct json_value *txid_v = NULL;
         const struct json_value *vout_v = NULL;
-        if (!rpc_createrawtransaction_find_input_refs(inp, &txid_v, &vout_v))
-            continue;
+        if (!rpc_createrawtransaction_find_input_refs(inp, &txid_v, &vout_v)) {
+            json_set_str(result, "Invalid input entry (need txid and vout)");
+            return false;
+        }
 
         struct tx_in vin;
         tx_in_init(&vin);
@@ -773,9 +787,14 @@ static bool rawtx_create_inputs(struct transaction *tx,
             LOG_ERROR("tx", "createrawtransaction: invalid txid at input %zu", i);
             return false;
         }
-        vin.prevout.n = (uint32_t)json_get_int(vout_v);
-
-        rpc_createrawtransaction_set_input_sequence(inp, &vin);
+        if (!rpc_createrawtransaction_u32(vout_v, &vin.prevout.n)) {
+            json_set_str(result, "Invalid vout in inputs");
+            return false;
+        }
+        if (!rpc_createrawtransaction_set_input_sequence(inp, &vin)) {
+            json_set_str(result, "Invalid sequence in inputs");
+            return false;
+        }
 
         size_t new_count = tx->num_vin + 1;
         struct tx_in *new_vin = zcl_realloc(tx->vin, new_count * sizeof(struct tx_in), "tx_vin");
