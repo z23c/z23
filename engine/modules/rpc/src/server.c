@@ -46,6 +46,7 @@ void json_request_init(struct json_request *req)
 
 void json_request_free(struct json_request *req)
 {
+    json_cleanse_strings(&req->params);
     json_free(&req->id);
     json_free(&req->params);
 }

@@ -34,7 +34,7 @@ section 4. Do not boot a damaged copy just to see a status line.
 <!-- claim: symbol-present core.wallet.backup.status engine/composition/commands/core.def # wallet backup status leaf -->
 <!-- claim: symbol-present wallet_backup_status_to_json contexts/wallet/controllers/src/wallet_diagnostic_backup.c # status JSON omits backup paths and key material -->
 
-**Never share these.** The twelve recovery words. The wallet passphrase.
+**Never share these.** The recovery words. The wallet passphrase.
 `WALLET_BACKUP_PASSWORD`. A backup file. `node.db`. A photo or paste of any
 of those. Anyone who has the words, the passphrase, or an unencrypted backup
 can spend the coins. The status reply above is safe to read. The files are
@@ -203,6 +203,27 @@ If `core wallet rescan` reports `complete: false`, this node has no block body
 for some heights in the range (the usual cause is a snapshot bootstrap, which
 clears `BLOCK_HAVE_DATA`). A zero result there says nothing about the wallet —
 sync full history first, then rescan again.
+
+## 4b. Beta15 recovery phrase RPCs
+
+`z_getphraseinfo` reports whether the active 32-byte seed can be exported
+and lists spendable addresses whose keys the node cannot verify against
+that seed. `z_getrecoveryphrase` exports the seed as 24 BIP39 English words
+from an unlocked wallet. For a wallet initialized with Z23's twelve-word
+phrase, the 24 words encode the seed that the twelve words derived.
+
+`z_restorefromphrase` accepts those 24 words and an optional starting
+block height, which defaults to zero. It retains the existing keys,
+installs the seed, and rescans with the first 20 external and 20 change
+keys and the first five Sapling accounts. The address lists report that
+initial derivation range. An offline restore records the height for a
+later rescan.
+
+Standard first-run creation installs a 32-byte seed before minting wallet
+keys. The first-run backup-waiver path, including unattended development
+wallet creation, can create a legacy wallet with random transparent keys
+and no Sapling seed. Such a wallet reports phrase availability as false
+until a seed is installed. Its legacy keys remain uncovered by the phrase.
 
 ## 5. What not to do
 

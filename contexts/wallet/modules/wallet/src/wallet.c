@@ -207,8 +207,8 @@ bool wallet_mint_next_hd_key(struct wallet *w, uint32_t change,
         LOG_FAIL("wallet", "mint_next_hd_key: refused, wallet is locked");
     }
     uint32_t index = *counter;
-    bool ok = bip44_derive_keypair(&w->master_key, &priv, &pub,
-                                   w->hd_account, change, index)
+    bool ok = bip44_derive_keypair_for_coin(&w->master_key, &priv, &pub,
+                        w->hd_coin_type, w->hd_account, change, index)
               && keystore_add_key(&w->keystore, &priv);
     if (ok)
         (*counter)++;

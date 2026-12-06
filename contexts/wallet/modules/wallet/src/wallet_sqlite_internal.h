@@ -32,6 +32,8 @@ bool wsql_sapling_key_row_exists(struct wallet_sqlite *ws,
 
 /* True when a Sapling seed row is stored; the seed is not opened. */
 bool wsql_sapling_seed_row_exists(struct wallet_sqlite *ws);
+bool wallet_sqlite_replace_sapling_seed(struct wallet_sqlite *ws,
+    const uint8_t seed[32], const uint8_t *expected);
 
 /* Counters and the first write error from one flush attempt. */
 struct wsql_flush_halt {

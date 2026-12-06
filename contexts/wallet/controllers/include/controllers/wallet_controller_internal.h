@@ -64,6 +64,10 @@ void wallet_readiness_append_scan(struct json_value *result);
 
 /* wallet_controller_keys.c — key/address import-export */
 
+bool rpc_z_getphraseinfo(const struct json_value *params, bool help, struct json_value *result);
+bool rpc_z_getrecoveryphrase(const struct json_value *params, bool help, struct json_value *result);
+bool rpc_z_restorefromphrase(const struct json_value *params, bool help, struct json_value *result);
+
 /* Mint a receive address that is PERSISTED before it is returned. The one
  * implementation behind both getnewaddress and wallet_direct_getnewaddress:
  * an address handed out but not persisted loses every coin paid to it on the

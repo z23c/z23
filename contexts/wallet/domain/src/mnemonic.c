@@ -2246,6 +2246,7 @@ struct zcl_result domain_wallet_mnemonic_from_entropy(
     sha256_init(&ctx);
     sha256_write(&ctx, entropy, entropy_len);
     sha256_finalize(&ctx, hash);
+    memory_cleanse(&ctx, sizeof(ctx));
 
     /* Build combined buffer: entropy || one byte of checksum. cs_bits
      * is at most 8 (entropy_len ≤ 32 → cs_bits ≤ 8), so 1 byte suffices. */
@@ -2417,6 +2418,7 @@ static struct zcl_result mnemonic_decode_core(
     sha256_init(&ctx);
     sha256_write(&ctx, entropy, entropy_len);
     sha256_finalize(&ctx, hash);
+    memory_cleanse(&ctx, sizeof(ctx));
 
     uint8_t actual_cs = data[entropy_len];
     uint8_t expected_cs = hash[0];

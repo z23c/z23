@@ -61,6 +61,11 @@ bool bip44_derive_keypair(const struct ext_key *master,
                           struct pubkey *pub_out,
                           uint32_t account, uint32_t change, uint32_t index);
 
+bool bip44_derive_keypair_for_coin(const struct ext_key *master,
+                                  struct privkey *priv, struct pubkey *pub,
+                                  uint32_t coin, uint32_t account,
+                                  uint32_t change, uint32_t index);
+
 /* ── Path formatting ───────────────────────────────────────────────── */
 
 /* Format a BIP44 path string into buf. Returns bytes written (excl NUL)

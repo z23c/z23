@@ -131,6 +131,7 @@ static bool fastlane_body_allowed(const char *body, size_t len)
                    json_request_parse(&req, &request) &&
                    rpc_http_fastlane_allows(req.method, &req.params);
     json_request_free(&req);
+    json_cleanse_strings(&request);
     json_free(&request);
     return allowed;
 }
@@ -184,6 +185,8 @@ bool rpc_http_fastlane_conn_matches(const struct rpc_conn *conn)
     if (got < 0)
         return false;
     buf[got] = 0;
-    return fastlane_peek_matches(buf, (size_t)got);
+    bool matches = fastlane_peek_matches(buf, (size_t)got);
+    memory_cleanse(buf, sizeof(buf));
+    return matches;
 #endif
 }

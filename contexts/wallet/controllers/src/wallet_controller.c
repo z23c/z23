@@ -915,6 +915,9 @@ void register_wallet_rpc_commands(struct rpc_table *t)
         { "wallet", "walletunlock",         rpc_walletunlock,         false },
         { "wallet", "walletencrypt",        rpc_walletencrypt,        false },
         { "wallet", "walletlockstatus",     rpc_walletlockstatus,     false },
+        { "wallet", "z_getphraseinfo",      rpc_z_getphraseinfo,      true },
+        { "wallet", "z_getrecoveryphrase", rpc_z_getrecoveryphrase,  true },
+        { "wallet", "z_restorefromphrase", rpc_z_restorefromphrase,  false },
     };
 
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)

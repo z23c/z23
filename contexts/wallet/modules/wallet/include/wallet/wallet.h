@@ -214,6 +214,7 @@ struct wallet {
 
     struct block_index *best_block;
     int best_block_height;
+    uint32_t hd_coin_type;         /* 147 for legacy Z23 paths */
 
     /* Scan coverage, kept apart from best_block_height. Every stored
      * `confirms` is measured from best_block_height, so a rescan must move it

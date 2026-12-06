@@ -37,6 +37,7 @@ static bool rpc_http_method_returns_key_material(const char *method)
     if (!method) return false;
     return strcmp(method, "dumpprivkey") == 0 ||
            strcmp(method, "z_exportkey") == 0 ||
+           strcmp(method, "z_getrecoveryphrase") == 0 ||
            strcmp(method, "z_exportviewingkey") == 0;
 }
 

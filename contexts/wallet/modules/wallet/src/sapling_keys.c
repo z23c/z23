@@ -3,6 +3,7 @@
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
 #include "wallet/sapling_keys.h"
+#include "wallet/bip44.h"
 #include "wallet/wallet_lock.h"
 #include "core/random.h"
 #include "domain/encoding/bech32.h"
@@ -19,6 +20,7 @@ void sapling_keystore_init(struct sapling_keystore *sks)
     memset(sks->seed, 0, 32);
     sks->has_seed = false;
     sks->next_child_index = 0;
+    sks->coin_type = BIP44_ZCL_COIN;
     sks->locked = false;
     sks->follows_wallet_lock = false;
     sks->num_unscannable = 0;
@@ -138,7 +140,8 @@ enum sapling_merge_result sapling_keystore_merge_entry(
         return SAPLING_MERGE_FULL;
     }
     sks->keys[sks->num_keys++] = *row;
-    if (row->child_index >= sks->next_child_index)
+    if (row->child_index < ZIP32_HARDENED_KEY_LIMIT &&
+        row->child_index >= sks->next_child_index)
         sks->next_child_index = row->child_index + 1;
     zcl_mutex_unlock(&sks->cs);
     return result;
@@ -164,6 +167,51 @@ void sapling_keystore_settle_lock(struct sapling_keystore *sks,
     sks->num_damaged = damaged;
     sks->num_unscannable = num_unscannable;
     zcl_mutex_unlock(&sks->cs);
+}
+
+void sapling_derive_coin_key(const struct zip32_xsk *master, uint32_t coin,
+                            struct zip32_xsk *out)
+{
+    struct zip32_xsk purpose;
+    zip32_xsk_derive(&purpose, master, 32 | ZIP32_HARDENED_KEY_LIMIT);
+    zip32_xsk_derive(out, &purpose, coin | ZIP32_HARDENED_KEY_LIMIT);
+    memory_cleanse(&purpose, sizeof(purpose));
+}
+
+bool sapling_derive_account_entry(const struct zip32_xsk *coin,
+                                  uint32_t index, struct sapling_key_entry *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (index >= ZIP32_HARDENED_KEY_LIMIT)
+        return false;
+    zip32_xsk_derive(&out->xsk, coin, index | ZIP32_HARDENED_KEY_LIMIT);
+    zip32_xsk_to_xfvk(&out->xfvk, &out->xsk);
+    if (!zip32_xfvk_address(&out->xfvk, out->diversifier, out->pk_d)) {
+        memory_cleanse(out, sizeof(*out));
+        return false;
+    }
+    sapling_crh_ivk(out->xfvk.fvk.ak, out->xfvk.fvk.nk, out->ivk);
+    out->child_index = index;
+    out->used = true;
+    return true;
+}
+
+bool sapling_account_matches(const struct zip32_xsk *coin,
+                             const struct sapling_key_entry *entry)
+{
+    if (entry->xfvk.depth != 3)
+        return false;
+    struct zip32_xsk child;
+    struct zip32_xfvk xfvk;
+    uint8_t ivk[32];
+    zip32_xsk_derive(&child, coin, entry->xfvk.child_index);
+    zip32_xsk_to_xfvk(&xfvk, &child);
+    sapling_crh_ivk(xfvk.fvk.ak, xfvk.fvk.nk, ivk);
+    bool matches = memcmp(ivk, entry->ivk, sizeof(ivk)) == 0;
+    memory_cleanse(&child, sizeof(child));
+    memory_cleanse(&xfvk, sizeof(xfvk));
+    memory_cleanse(ivk, sizeof(ivk));
+    return matches;
 }
 
 bool sapling_keystore_new_address_transactional(
@@ -202,41 +250,15 @@ bool sapling_keystore_new_address_transactional(
         return false;
     }
 
-    /* Derive child: m/32'/coin_type'/account'
-     * ZClassic uses coin_type = 147 (registered in SLIP-0044) */
-    struct zip32_xsk purpose_key, coin_key, account_key;
-    zip32_xsk_derive(&purpose_key, &sks->master_xsk,
-                     32 | ZIP32_HARDENED_KEY_LIMIT);
-    zip32_xsk_derive(&coin_key, &purpose_key,
-                     147 | ZIP32_HARDENED_KEY_LIMIT);
-    zip32_xsk_derive(&account_key, &coin_key,
-                     sks->next_child_index | ZIP32_HARDENED_KEY_LIMIT);
-
-    struct zip32_xfvk xfvk;
-    zip32_xsk_to_xfvk(&xfvk, &account_key);
-
-    uint8_t diversifier[ZC_DIVERSIFIER_SIZE];
-    uint8_t pk_d[32];
-    if (!zip32_xfvk_address(&xfvk, diversifier, pk_d)) {
-        memory_cleanse(&purpose_key, sizeof(purpose_key));
-        memory_cleanse(&coin_key, sizeof(coin_key));
-        memory_cleanse(&account_key, sizeof(account_key));
+    struct zip32_xsk coin;
+    struct sapling_key_entry *entry = &sks->keys[sks->num_keys];
+    sapling_derive_coin_key(&sks->master_xsk, sks->coin_type, &coin);
+    bool ok = sapling_derive_account_entry(&coin, sks->next_child_index, entry);
+    memory_cleanse(&coin, sizeof(coin));
+    if (!ok) {
         zcl_mutex_unlock(&sks->cs);
         return false;
     }
-
-    /* Compute IVK for this key */
-    uint8_t ivk[32];
-    sapling_crh_ivk(xfvk.fvk.ak, xfvk.fvk.nk, ivk);
-
-    struct sapling_key_entry *entry = &sks->keys[sks->num_keys];
-    entry->xsk = account_key;
-    entry->xfvk = xfvk;
-    memcpy(entry->diversifier, diversifier, ZC_DIVERSIFIER_SIZE);
-    memcpy(entry->pk_d, pk_d, 32);
-    memcpy(entry->ivk, ivk, 32);
-    entry->child_index = sks->next_child_index;
-    entry->used = true;
     sks->num_keys++;
     sks->next_child_index++;
 
@@ -246,12 +268,8 @@ bool sapling_keystore_new_address_transactional(
         undo_out->valid = true;
     }
 
-    memcpy(diversifier_out, diversifier, ZC_DIVERSIFIER_SIZE);
-    memcpy(pk_d_out, pk_d, 32);
-
-    memory_cleanse(&purpose_key, sizeof(purpose_key));
-    memory_cleanse(&coin_key, sizeof(coin_key));
-    memory_cleanse(&account_key, sizeof(account_key));
+    memcpy(diversifier_out, entry->diversifier, ZC_DIVERSIFIER_SIZE);
+    memcpy(pk_d_out, entry->pk_d, 32);
 
     zcl_mutex_unlock(&sks->cs);
     return true;

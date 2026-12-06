@@ -147,22 +147,32 @@ static int wsql_seed_conditional_write(sqlite3_stmt *stmt, const uint8_t *seed,
     return rc;
 }
 
-bool wallet_sqlite_write_sapling_seed(struct wallet_sqlite *ws,
-                                      const uint8_t seed[32])
+static bool wpr_seed_matches(enum wallet_seed_state state,
+    const uint8_t *observed, size_t observed_len, const uint8_t *expected)
+{
+    if (state == WALLET_SEED_ABSENT)
+        return true;
+    if (state != WALLET_SEED_PLAINTEXT || !expected)
+        return false;
+    uint8_t plain[32];
+    state = wsql_seed_classify(observed, observed_len, plain);
+    bool same = (state == WALLET_SEED_PLAINTEXT || state == WALLET_SEED_UNLOCKED) &&
+                memcmp(plain, expected, sizeof(plain)) == 0;
+    memory_cleanse(plain, sizeof(plain));
+    return same;
+}
+
+static bool wpr_write_seed(struct wallet_sqlite *ws, const uint8_t seed[32],
+                            const uint8_t *expected)
 {
     if (!ws || !ws->open || !seed)
         LOG_FAIL("wallet_sqlite", "write_sapling_seed: invalid input");
-    uint8_t observed[512] = {0}, plain[32] = {0};
+    uint8_t observed[512] = {0};
     size_t observed_len = 0;
     int observed_type = SQLITE_NULL;
     enum wallet_seed_state state = wsql_seed_fetch(ws, observed, &observed_len,
                                                     &observed_type);
-    if (state == WALLET_SEED_PLAINTEXT)
-        state = wsql_seed_classify(observed, observed_len, plain);
-    bool same = (state == WALLET_SEED_PLAINTEXT || state == WALLET_SEED_UNLOCKED) &&
-                memcmp(plain, seed, sizeof(plain)) == 0;
-    memory_cleanse(plain, sizeof(plain));
-    if (state != WALLET_SEED_ABSENT && !same) {
+    if (!wpr_seed_matches(state, observed, observed_len, expected)) {
         memory_cleanse(observed, sizeof(observed));
         LOG_FAIL("wallet_sqlite", "write_sapling_seed: refused, stored seed unavailable or different");
     }
@@ -184,6 +194,20 @@ bool wallet_sqlite_write_sapling_seed(struct wallet_sqlite *ws,
     if (!matched)
         LOG_FAIL("wallet_sqlite", "write_sapling_seed: stored seed changed during write");
     return true;
+}
+
+bool wallet_sqlite_write_sapling_seed(struct wallet_sqlite *ws,
+                                      const uint8_t seed[32])
+{
+    return wpr_write_seed(ws, seed, seed);
+}
+
+bool wallet_sqlite_replace_sapling_seed(struct wallet_sqlite *ws,
+    const uint8_t seed[32], const uint8_t *expected)
+{
+    if (!ws || !ws->open || sqlite3_get_autocommit(ws->db))
+        LOG_FAIL("wallet_sqlite", "replace Sapling seed requires a write transaction");
+    return wpr_write_seed(ws, seed, expected);
 }
 
 /* Copy the seed row out, then reset the cursor IMMEDIATELY and

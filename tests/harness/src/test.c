@@ -2240,6 +2240,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
       *failures += test_wallet_boot_birthday(); }
     { extern int test_wallet_phrase_never_logged(void);
       *failures += test_wallet_phrase_never_logged(); }
+    { extern int test_wallet_phrase_rpc(void);
+      *failures += test_wallet_phrase_rpc(); }
     { extern int test_wallet_recovery_safety(void);
       *failures += test_wallet_recovery_safety(); }
     *failures += test_wallet_lock_shielded();

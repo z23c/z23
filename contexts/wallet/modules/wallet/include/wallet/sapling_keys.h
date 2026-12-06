@@ -45,6 +45,7 @@ struct sapling_keystore {
      * once the process-wide lock is published, before the wipe sets locked.
      * A scratch keystore that only derives public values leaves it clear. */
     bool follows_wallet_lock;
+    uint32_t coin_type;
     /* Stored rows with neither a readable spending key nor a stored full
      * viewing key. They cannot scan until the wallet is unlocked. */
     size_t num_unscannable;
@@ -137,6 +138,15 @@ bool sapling_keystore_is_locked(struct sapling_keystore *sks);
 bool sapling_keystore_new_address(struct sapling_keystore *sks,
                                    uint8_t diversifier_out[ZC_DIVERSIFIER_SIZE],
                                    uint8_t pk_d_out[32]);
+
+/* Derive m/32'/coin' and derive or verify its account entries. Callers
+ * cleanse the extended spending key and any derived entry they own. */
+void sapling_derive_coin_key(const struct zip32_xsk *master, uint32_t coin,
+                            struct zip32_xsk *out);
+bool sapling_derive_account_entry(const struct zip32_xsk *coin,
+                                  uint32_t index, struct sapling_key_entry *out);
+bool sapling_account_matches(const struct zip32_xsk *coin,
+                             const struct sapling_key_entry *entry);
 
 /* Transactional sibling used by receive-address creation. `undo_out` names
  * the exact appended child and whether this call created the seed. A caller

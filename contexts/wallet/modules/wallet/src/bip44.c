@@ -82,6 +82,27 @@ bool bip44_derive_keypair(const struct ext_key *master,
     return true;
 }
 
+bool bip44_derive_keypair_for_coin(const struct ext_key *master,
+                                  struct privkey *priv, struct pubkey *pub,
+                                  uint32_t coin, uint32_t account,
+                                  uint32_t change, uint32_t index)
+{
+    if (coin == BIP44_ZCL_COIN)
+        return bip44_derive_keypair(master, priv, pub, account, change, index);
+
+    const uint32_t hard = DOMAIN_WALLET_BIP32_HARDENED;
+    const uint32_t path[] = {44 | hard, coin | hard, account | hard,
+                             change, index};
+    struct ext_key child;
+    struct zcl_result derived =
+        domain_wallet_derive_path(master, &child, path, 5);
+    bool ok = derived.ok && privkey_get_pubkey(&child.key, pub);
+    if (ok)
+        *priv = child.key;
+    memory_cleanse(&child, sizeof(child));
+    return ok;
+}
+
 int bip44_format_path(char *buf, size_t buf_size,
                       uint32_t account, uint32_t change, uint32_t index)
 {

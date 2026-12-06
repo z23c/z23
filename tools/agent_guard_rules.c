@@ -834,6 +834,7 @@ static bool is_method(const char *s, size_t n)
         "z_shieldcoinbase",
         "z_mergetoaddress", "sendrawtransaction", "dumpprivkey", "dumpwallet",
         "z_exportkey", "z_exportwallet", "z_exportviewingkey", "backupwallet",
+        "z_getrecoveryphrase", "z_restorefromphrase",
         "walletpassphrase"};
     for (size_t k = 0; k < sizeof methods / sizeof methods[0]; k++)
         if (strlen(methods[k]) == n && memcmp(s, methods[k], n) == 0) return true;

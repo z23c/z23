@@ -15,6 +15,7 @@
 #include "net/ws_events.h"
 #include "rpc/httpserver.h"
 #include "rpc/protocol.h"
+#include "support/cleanse.h"
 #include "util/safe_alloc.h"
 #include "util/trace.h"
 #include <stdio.h>
@@ -498,6 +499,7 @@ static void http_dispatch_json_rpc(
     if (!body) return;
 
     if (!read_exact(conn, body, content_length)) {
+        memory_cleanse(body, content_length + 1);
         free(body);
         return;
     }
@@ -505,8 +507,11 @@ static void http_dispatch_json_rpc(
 
     struct json_value request;
     json_init(&request);
-    if (!json_read(&request, body, content_length)) {
-        free(body);
+    bool parsed = json_read(&request, body, content_length);
+    memory_cleanse(body, content_length + 1);
+    free(body);
+    if (!parsed) {
+        json_cleanse_strings(&request);
         json_free(&request);
         char errbuf[256];
         size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
@@ -514,12 +519,12 @@ static void http_dispatch_json_rpc(
         rpc_conn_send_response(conn, 200, "OK", errbuf, elen);
         return;
     }
-    free(body);
-
     struct json_request req;
     json_request_init(&req);
-    if (!json_request_parse(&req, &request)) {
-        json_free(&request);
+    parsed = json_request_parse(&req, &request);
+    json_cleanse_strings(&request);
+    json_free(&request);
+    if (!parsed) {
         json_request_free(&req);
         char errbuf[256];
         size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
@@ -527,8 +532,6 @@ static void http_dispatch_json_rpc(
         rpc_conn_send_response(conn, 200, "OK", errbuf, elen);
         return;
     }
-    json_free(&request);
-
     if (context->fast_lane &&
         !rpc_http_fastlane_allows(req.method, &req.params)) {
         http_send_lane_refusal(conn);

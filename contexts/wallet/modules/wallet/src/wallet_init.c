@@ -2,6 +2,7 @@
  * Purpose: wallet struct initialisation, heap and pre-zeroed-storage variants. */
 
 #include "wallet/wallet.h"
+#include "wallet/bip44.h"
 #include "wallet/keystore.h"
 #include "wallet/sapling_keys.h"
 
@@ -35,6 +36,7 @@ void wallet_init_zeroed(struct wallet *w)
     w->hd_external_counter = 0;
     w->hd_internal_counter = 0;
     w->hd_account = 0;
+    w->hd_coin_type = BIP44_ZCL_COIN;
     w->default_fee = WALLET_DEFAULT_FEE_ZAT;
     w->min_fee = WALLET_MIN_FEE_ZAT;
     w->spend_zero_conf_change = true;
