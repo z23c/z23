@@ -28,6 +28,7 @@
 #include "storage/progress_store.h"     /* progress_store_db() handle */
 #include "util/log_macros.h"
 #include "validation/main_state.h"
+#include "blockchain_controller_treestate.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -464,6 +465,7 @@ void register_blockchain_rpc_commands(struct rpc_table *t)
         { "blockchain", "verifycheckpoint",    rpc_verifycheckpoint,      true },
         { "blockchain", "getdataintegrity",    rpc_getdataintegrity,      true },
         { "blockchain", "rebuildsaplingtree", rpc_rebuildsaplingtree,    false },
+        { "blockchain", "z_gettreestate",     rpc_z_gettreestate,        true },
         /* Long-poll waitfor* (additive, read-only; ok_safe_mode=true) */
         { "blockchain", "waitforheight",       rpc_waitforheight,         true },
         { "blockchain", "waitforhalt",         rpc_waitforhalt,           true },

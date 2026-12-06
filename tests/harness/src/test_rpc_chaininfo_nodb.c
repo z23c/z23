@@ -374,6 +374,7 @@ static int rcn_phase_application(int height)
     return failures;
 }
 int test_rpc_chaininfo_nodb(void);
+int run_rpc_treestate_checks(void);
 int test_rpc_chaininfo_nodb(void)
 {
     printf("\n=== chain-height RPCs without node.db / cs_main ===\n");
@@ -401,5 +402,6 @@ int test_rpc_chaininfo_nodb(void)
 
     rpc_blockchain_set_node_db(NULL);
     node_db_close(&f.ndb);
+    failures += run_rpc_treestate_checks();
     return failures;
 }

@@ -95,6 +95,7 @@ ZCL_MODULE_CAPABILITY("engine/services/src/miner_ballot_template.c", CAP_FS_WRIT
 ZCL_MODULE_CAPABILITY("engine/controllers/src/blockchain_controller_ballot.c", CAP_FS_WRITE, "Checked allocation reports ballot snapshot allocation failure on stderr.")
 ZCL_MODULE_CAPABILITY("engine/controllers/src/blockchain_controller_blocks.c", CAP_FS_WRITE|CAP_CLOCK, "")
 ZCL_MODULE_CAPABILITY("engine/controllers/src/blockchain_controller_chain.c", CAP_FS_WRITE|CAP_CLOCK, "")
+ZCL_MODULE_CAPABILITY("engine/controllers/src/blockchain_controller_treestate.c", CAP_FS_WRITE|CAP_CLOCK, "Read-only SQLite anchor connection and bounded busy retry sleep.")
 ZCL_MODULE_CAPABILITY("engine/controllers/src/blockchain_controller_wait.c", CAP_CLOCK, "")
 ZCL_MODULE_CAPABILITY("engine/controllers/src/blog_post_controller.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/controllers/src/chain_inspect_controller.c", CAP_FS_READ, "")
